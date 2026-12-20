@@ -454,6 +454,32 @@ fn package_mixed_and_replay() {
 }
 
 #[test]
+#[ignore = "requires iOS Rust target, SDK, Xcode Metal tools and the host runner"]
+fn package_ios_from_mac_capture() {
+    let tmp = make_temp_dir("mobile-capture");
+    let dir = &tmp.0;
+    capture(dir, false);
+    let cache = dir.join("ShaderCache");
+    fs::create_dir_all(cache.join("pso")).unwrap();
+    fs::rename(dir.join("requests"), cache.join("manifest")).unwrap();
+    fs::rename(dir.join("recipes"), cache.join("pso/pso_manifest")).unwrap();
+    let app = dir.join("Mobile.app");
+    run(factory(dir, "native")
+        .env_remove("PORT_SHADER_COMPILER")
+        .args(["ios-bundle", "--debug", "--allow-adhoc", "--from-mac-capture"])
+        .arg(&cache)
+        .args(["--gpu-family", "apple7", "--profile", "balanced"])
+        .arg(dir.join("Game/ColdTest.exe"))
+        .arg("--out")
+        .arg(&app));
+    run(factory(dir, "native").args(["ios-verify", "--allow-adhoc"]).arg(&app));
+    let report = Bundle::verify_for(&app.join("ShaderCache"), Platform::Ios).unwrap();
+    assert_eq!(report.bundle.gpu_family, 1007);
+    assert_eq!((report.bundle.requests, report.bundle.recipes), (3, 1));
+    assert_eq!(report.producers["native-dxbc"], 1);
+}
+
+#[test]
 #[ignore = "requires both iOS Rust targets, SDKs, Xcode Metal tools and the host runner"]
 fn package_ios_for_device_and_simulator() {
     let tmp = make_temp_dir("precompiled-ios");
@@ -461,18 +487,6 @@ fn package_ios_for_device_and_simulator() {
     capture(dir, false);
     let pairs = sm13_pair(dir);
     add_gl_programs(&pairs);
-    let unsupported = dir.join("unsupported.app");
-    fails(
-        factory(dir, "native")
-            .args(["ios-bundle", "--allow-adhoc"])
-            .arg(dir.join("Game/ColdTest.exe"))
-            .args(["--deployment-target", "26.0", "--pso-manifest"])
-            .arg(dir.join("recipes"))
-            .arg("--out")
-            .arg(&unsupported),
-        "requires pipeline replay unavailable",
-    );
-    assert!(!unsupported.exists());
     for (target, platform) in [("device", Platform::Ios), ("sim", Platform::IosSimulator)] {
         let only = dir.join(format!("pair-{target}.app"));
         run(factory(dir, "native")
@@ -489,7 +503,7 @@ fn package_ios_for_device_and_simulator() {
             .arg(&pairs)
             .arg("--out")
             .arg(&only));
-        let project = fs::read_to_string(dir.join("ColdTest.project.yml")).unwrap();
+        let project = fs::read_to_string(dir.join("GameHost.project.yml")).unwrap();
         let plist = only.canonicalize().unwrap().join("Info.plist");
         assert!(project.contains(&format!("INFOPLIST_FILE: \"{}\"", plist.display())));
         let pair = Bundle::verify_for(&only.join("ShaderCache"), platform).unwrap();

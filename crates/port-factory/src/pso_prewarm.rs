@@ -724,6 +724,7 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
 
 /// Only the explicitly selected tools and captures may contribute to a release export.
 pub(crate) struct IsolatedBuild {
+    pub gpu_family: Option<dxil_metal::GpuFamily>,
     pub home: PathBuf,
     pub policy: CompilerPolicy,
     pub msc: Option<ConverterTools>,
@@ -788,8 +789,11 @@ impl IsolatedBuild {
 
     pub fn command(&self, runner: &Path) -> Command {
         let mut cmd = Command::new(runner);
-        cmd.env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        cmd.env_clear();
+        if let Some(family) = self.gpu_family {
+            cmd.env("PORT_PRECOMPILED_GPU_FAMILY", (family as u32).to_string());
+        }
+        cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("HOME", &self.home)
             .env("TMPDIR", &self.home)
             .env("PORT_LOG_DIR", self.home.join("logs"))
@@ -1778,6 +1782,7 @@ mod tests {
             ("PORT_SHADERD", Some(Path::new("host-worker"))),
         ]);
         let mut build = IsolatedBuild {
+            gpu_family: None,
             home: tmp.path().to_owned(),
             policy: CompilerPolicy::PreferNative,
             msc: Some(ConverterTools {
@@ -1829,6 +1834,7 @@ mod tests {
     fn isolated_build_forwards_shader_profile_and_precedence() {
         let tmp = TempDirGuard::create_unique("profile-build").unwrap();
         let build = IsolatedBuild {
+            gpu_family: None,
             home: tmp.path().to_owned(),
             policy: CompilerPolicy::Native,
             msc: None,

@@ -11,7 +11,7 @@ use std::{
     process::Command,
 };
 
-fn checked(cmd: &mut Command) -> Result<String> {
+pub(crate) fn checked(cmd: &mut Command) -> Result<String> {
     let out = cmd.output().with_context(|| format!("running {cmd:?}"))?;
     ensure!(
         out.status.success(),
@@ -23,13 +23,13 @@ fn checked(cmd: &mut Command) -> Result<String> {
 }
 
 #[derive(Default)]
-struct Links {
-    id: Option<String>,
-    deps: Vec<String>,
-    rpaths: Vec<String>,
+pub(crate) struct Links {
+    pub(crate) id: Option<String>,
+    pub(crate) deps: Vec<String>,
+    pub(crate) rpaths: Vec<String>,
 }
 
-fn inspect(file: &Path) -> Result<Links> {
+pub(crate) fn inspect(file: &Path) -> Result<Links> {
     let text = checked(
         Command::new("otool")
             .args(["-arch", "arm64", "-l"])

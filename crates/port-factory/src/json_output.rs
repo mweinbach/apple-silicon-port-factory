@@ -1398,6 +1398,7 @@ pub fn bundle_verify_item_json(rep: &BundleVerifyReport) -> JsonValue {
         .count();
     JsonObj::new()
         .str("app_path", rep.app_path.display().to_string())
+        .opt_str("gpu_family", rep.gpu_family.map(|v| format!("{v:?}")))
         .bool("passed", rep.passed())
         .usize("pass_count", pass_count)
         .usize("warn_count", rep.warn_count())
@@ -1461,6 +1462,8 @@ pub fn ios_verify_data_json(rep: &IosBundleVerifyReport) -> JsonValue {
         .bool("has_game_dir", rep.has_game_dir)
         .bool("bundled_exe_present", rep.bundled_exe_present)
         .usize("portable_shader_files", rep.portable_shader_files)
+        .opt_str("gpu_family", rep.gpu_family.map(|v| format!("{v:?}")))
+        .bool("has_moltenvk", rep.has_moltenvk)
         .opt_str("shader_namespace", rep.shader_namespace.clone())
         .val("shader_producers", producers.build())
         .usize("verified_shader_requests", rep.verified_shader_requests)

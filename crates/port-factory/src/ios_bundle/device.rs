@@ -150,14 +150,43 @@ impl Device {
         Ok(())
     }
 }
-pub(super) fn select(id: &str, min: &str, app: &Path) -> Result<Device> {
-    let dev = list()?
+pub fn lookup(id: &str) -> Result<Device> {
+    list()?
         .into_iter()
         .find(|d| {
             id != "unknown"
                 && (d.identifier.eq_ignore_ascii_case(id) || d.udid.eq_ignore_ascii_case(id))
         })
-        .context("unknown device identifier or UDID, run ios-devices")?;
+        .context("unknown device identifier or UDID, run ios-devices")
+}
+
+// Enumerate known identifiers only. A future product number isn't a capability.
+pub fn gpu_family(product: &str) -> Option<u32> {
+    match product {
+        "iPhone13,1" | "iPhone13,2" | "iPhone13,3" | "iPhone13,4" => Some(1007),
+        "iPhone14,2" | "iPhone14,3" | "iPhone14,4" | "iPhone14,5" | "iPhone14,6" | "iPhone14,7"
+        | "iPhone14,8" | "iPhone15,2" | "iPhone15,3" | "iPhone15,4" | "iPhone15,5" => Some(1008),
+        "iPhone16,1" | "iPhone16,2" | "iPhone17,1" | "iPhone17,2" | "iPhone17,3" | "iPhone17,4"
+        | "iPhone17,5" => Some(1009),
+        _ => None,
+    }
+}
+
+pub(super) fn check_family(product: &str, required: u32) -> Result<()> {
+    if let Some(actual) = gpu_family(product) {
+        ensure!(
+            actual >= required,
+            "{product} supports Apple{}, bundle requires Apple{}. Rebuild with --gpu-family apple{}",
+            actual - 1000, required - 1000, actual - 1000
+        );
+    } else {
+        eprintln!("GPU family unknown for {product}. Compatibility will be checked on device");
+    }
+    Ok(())
+}
+
+pub(super) fn select(id: &str, min: &str, app: &Path) -> Result<Device> {
+    let dev = lookup(id)?;
     dev.validate(min, 0)?;
     if dev.free_bytes.is_some() {
         dev.validate(min, crate::storage_opt::dir_size_bytes(app))?;
@@ -187,6 +216,9 @@ pub fn install(app: &Path, id: &str, launch: bool, bundle: Option<&str>) -> Resu
         bundle.is_none_or(|b| b == rep.bundle_id),
         "--bundle-id differs from Info.plist"
     );
+    if let Some(family) = rep.gpu_family {
+        check_family(&dev.product_type, family as u32)?;
+    }
     signing::check_device(
         &signing::decode(&app.join("embedded.mobileprovision"))?,
         &dev.udid,
@@ -220,6 +252,14 @@ pub fn install(app: &Path, id: &str, launch: bool, bundle: Option<&str>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn known_models_have_a_conservative_family_floor() {
+        assert!(check_family("iPhone13,2", 1009).is_err());
+        assert!(check_family("iPhone15,2", 1008).is_ok());
+        assert_eq!(gpu_family("iPhone16,2"), Some(1009));
+        assert_eq!(gpu_family("iPhone99,7"), None);
+    }
+
     #[test]
     fn coredevice_schemas_and_preflight() {
         let mut json = serde_json::json!({"result":{"devices":[

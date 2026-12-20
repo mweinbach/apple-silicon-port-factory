@@ -45,6 +45,7 @@ const BUNDLE_LAUNCHER_TEMPLATE: &str = include_str!("../../assets/bundle_launche
 /// Package only the verified shader outputs and their portable pipeline recipes.
 #[derive(Debug, Clone, Default)]
 pub struct PrecompiledOptions {
+    pub gpu_family: Option<dxil_metal::GpuFamily>,
     /// With an explicit v2 PSO manifest, omit this for a recipe-only build.
     /// Rebuilding a historical v1 app requires its original standalone capture.
     pub shader_manifest: Option<PathBuf>,

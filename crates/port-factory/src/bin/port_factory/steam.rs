@@ -378,7 +378,7 @@ steam-convert TARGET [--format app|aot-crate|shaders] [--out PATH] [--sign-ident
   and --no-host-pso-prewarm. Sealed apps require full replay.
 
 For a sealed macOS app select Direct3D, direct Vulkan, or both.
-  --precompiled-shaders [--pso-manifest DIR] [--shader-manifest DIR]
+  --precompiled-shaders [--gpu-family apple7|apple8|apple9] [--pso-manifest DIR] [--shader-manifest DIR]
       Add standalone requests when needed. PORT_SHADER_COMPILER defaults to msc.
       Optional --native-pipelines host|family. Workspace-only --with-moltenvk
       selects host passthrough and cannot be combined with direct Vulkan.
@@ -450,6 +450,11 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
             }
             "--no-shaders" => precompile_shaders = false,
             "--no-static-aot" => emit_static_aot = false,
+            "--gpu-family" => {
+                release.gpu_family = Some(super::bundle::gpu_family(
+                    cur.next_or_err("--gpu-family requires FAMILY")?,
+                )?)
+            }
             "--precompiled-shaders" => precompiled = true,
             "--with-moltenvk" => release.include_moltenvk = true,
             "--out" | "-o" | "--shader-kit" | "--manifest" | "--shader-manifest"
@@ -537,10 +542,13 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
         return Err(usage_err("missing <APPID_OR_NAME_OR_DIR>"));
     };
     if !precompiled
-        && (release.shader_manifest.is_some() || release.include_moltenvk || release.native.is_some())
+        && (release.gpu_family.is_some()
+            || release.shader_manifest.is_some()
+            || release.include_moltenvk
+            || release.native.is_some())
     {
         return Err(usage_err(
-            "--shader-manifest, --native-pipelines and --with-moltenvk require --precompiled-shaders",
+            "--gpu-family, --shader-manifest, --native-pipelines and --with-moltenvk require --precompiled-shaders",
         ));
     }
     let vulkan = if store.is_some() || capture.is_some() || driver.is_some() || notices.is_some() {

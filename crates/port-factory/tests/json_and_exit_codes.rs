@@ -538,3 +538,67 @@ fn audit_and_verify_commands_emit_valid_json_and_canonical_exit_codes() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&fake_ws);
 }
+
+#[test]
+fn capture_to_ios_plan_uses_v1_and_creates_no_product() {
+    use dxil_metal::{manifest::ManifestWriter, ShaderStage};
+    let tmp = port_factory::bundle_common::TempDirGuard::new(unique_temp_dir("capture"));
+    let game = tmp.path().join("Game");
+    let cache = tmp.path().join("ShaderCache");
+    let out = tmp.path().join("Fixture.app");
+    std::fs::create_dir(&game).unwrap();
+    std::fs::write(game.join("Fixture.exe"), build_minimal_pe(&[])).unwrap();
+    let manifest = cache.join("manifest");
+    ManifestWriter::open(&manifest)
+        .unwrap()
+        .record_opengl("void main(){}", ShaderStage::Compute, true)
+        .unwrap();
+    for args in [
+        vec!["shader-capture-inspect", cache.to_str().unwrap(), "--json"],
+        vec![
+            "shader-capture-inspect",
+            "--shader-manifest",
+            manifest.to_str().unwrap(),
+            "--json",
+        ],
+    ] {
+        let (code, result) = run_pf(&args);
+        assert_eq!(code, 0, "{result:?}");
+        assert_eq!(
+            result
+                .get("data")
+                .unwrap()
+                .get("ios_supported")
+                .unwrap()
+                .as_u64(),
+            Some(1)
+        );
+    }
+    let game = game.to_str().unwrap();
+    for mut args in [
+        vec!["estimate-storage", game],
+        vec![
+            "ios-bundle",
+            game,
+            "--from-mac-capture",
+            cache.to_str().unwrap(),
+            "--gpu-family",
+            "apple7",
+            "--plan",
+        ],
+    ] {
+        args.extend([
+            "--profile",
+            "balanced",
+            "--out",
+            out.to_str().unwrap(),
+            "--json",
+        ]);
+        let (code, result) = run_pf(&args);
+        assert_eq!(code, 0, "{result:?}");
+        let data = result.get("data").unwrap();
+        assert_eq!(data.get("profile").unwrap().as_str(), Some("balanced"));
+        assert_eq!(data.get("source_bytes").unwrap().as_u64(), Some(0xc00));
+        assert!(!out.exists());
+    }
+}

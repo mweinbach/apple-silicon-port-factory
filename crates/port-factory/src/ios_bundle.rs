@@ -17,16 +17,19 @@
 //!    platform tags, embedded static AOT modules, zero macOS framework leaks, zero host-specific
 //!    `*.mtl4a` shader cache bloat, valid `game.toml`, and valid code signature.
 
+pub mod capture;
 pub mod device;
 mod shaders;
 pub mod signing;
+#[cfg(target_os = "macos")]
+mod vulkan;
 
 use crate::bundle_common::{
     build_release_binary, cargo_target_dir, clone_or_copy, codesign_verify_deep_strict,
-    copy_dir_recursive, copy_ios_shader_cache, extract_plist_string, otool_linked_libs,
-    publish_app, scan_shader_cache, TempDirGuard,
+    copy_dir_recursive, extract_plist_string, otool_linked_libs, publish_app, scan_shader_cache,
+    TempDirGuard,
 };
-use crate::gpu_shaders::precompile_shaders_for_paths;
+
 use crate::steam_library::build_plan::{BuildInput, BuildPlan};
 use crate::storage_opt::{
     optimize_game_assets, parse_manifest_storage_config, StorageOptOptions, StorageOptReport,
@@ -138,14 +141,15 @@ pub struct IosBundleOptions {
     pub aot_max_funcs: usize,
     /// Optional additional `.aot.o` object files to link directly into the iOS executable.
     pub extra_aot_objs: Vec<PathBuf>,
-    /// Precompile embedded PE shaders into `<App>.app/ShaderCache` (default: `true`).
+    /// Allow the isolated native shader prewarm (default: true).
     pub precompile_shaders: bool,
+    pub gpu_family: Option<dxil_metal::GpuFamily>,
+    pub moltenvk: Option<PathBuf>,
     /// Replay a captured records.aw2m for this iOS target using strict native compilation.
     pub shader_manifest: Option<PathBuf>,
     /// Portable recipes whose complete stage set can be checked offline.
     pub pso_manifest: Option<PathBuf>,
-    /// Optional existing host shader cache root (e.g. `~/Translator/ShaderCache`) whose portable
-    /// Tier-1 `.aw2s` shaders & manifests are copied into `<App>.app/ShaderCache` (no `*.mtl4a`).
+    /// Optional sealed shader cache for the exact platform and deployment.
     pub bundle_shader_cache_from: Option<PathBuf>,
     /// Optional `codesign` identity (default: `"-"` ad-hoc; pass an Apple Development /
     /// Distribution identity for real device sideloading/TestFlight).
@@ -181,6 +185,8 @@ impl IosBundleOptions {
             aot_max_funcs: 0,
             extra_aot_objs: Vec::new(),
             precompile_shaders: true,
+            gpu_family: None,
+            moltenvk: None,
             shader_manifest: None,
             pso_manifest: None,
             bundle_shader_cache_from: None,
@@ -225,6 +231,8 @@ pub struct IosBundleVerifyReport {
     pub has_game_dir: bool,
     pub bundled_exe_present: bool,
     pub portable_shader_files: usize,
+    pub gpu_family: Option<dxil_metal::GpuFamily>,
+    pub has_moltenvk: bool,
     pub shader_namespace: Option<String>,
     pub shader_producers: std::collections::BTreeMap<&'static str, usize>,
     /// Checked portable inputs. Device pipeline creation needs a separate run.
@@ -562,6 +570,32 @@ fn resolve_input(opts: &IosBundleOptions) -> Result<(PathBuf, BuildPlan)> {
     Ok((root.to_owned(), plan))
 }
 
+pub fn plan_storage(opts: &IosBundleOptions) -> Result<serde_json::Value> {
+    let (root, plan) = resolve_input(opts)?;
+    let mut storage = opts.storage_opt.clone().unwrap_or_default();
+    storage.apply_manifest_config(&parse_manifest_storage_config(&plan.manifest.to_toml()));
+    let dev = opts.device.as_deref().map(device::lookup).transpose()?;
+    let mut data = crate::storage_opt::estimate_storage(
+        &root,
+        &opts.out_path,
+        &storage,
+        dev.as_ref().and_then(|d| d.free_bytes),
+    )?;
+    let family = shaders::target_family(opts)?;
+    let device_family = dev
+        .as_ref()
+        .and_then(|d| device::gpu_family(&d.product_type));
+    data["gpu_family"] = serde_json::json!(family.map(|v| format!("{v:?}")));
+    data["device_gpu_family"] =
+        serde_json::json!(device_family.map(|v| format!("Apple{}", v - 1000)));
+    data["gpu_compatible"] = serde_json::json!(device_family
+        .zip(family)
+        .map(|(host, target)| host >= target as u32));
+    data["exe"] = serde_json::json!(plan.exe_rel);
+    data["bundle_id"] = serde_json::json!(plan.bundle_id);
+    Ok(data)
+}
+
 fn ensure_ios_staticlib(
     workspace_root: &Path,
     target: IosTarget,
@@ -646,6 +680,13 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
     };
     let primary_exe = game_dir.join(&plan.exe_rel);
     let parsed_manifest = &plan.manifest;
+    #[cfg(target_os = "macos")]
+    vulkan::require_driver(
+        &game_dir,
+        &primary_exe,
+        parsed_manifest,
+        opts.moltenvk.is_some(),
+    )?;
     // Check before replacing an existing output. Never remove or stage into
     // the signed source app when importing its cache.
     for src in opts
@@ -668,8 +709,27 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
             .context("missing output parent")?,
     )?;
     let input = shaders::resolve(opts, parsed_manifest)?;
+    let family = match &input {
+        Some(shaders::Input::Import(v)) => v.bundle.gpu_family,
+        Some(shaders::Input::Capture) => shaders::target_family(opts)?.map_or(0, |f| f as u32),
+        None => 0,
+    };
+    if family != 0 {
+        eprintln!("iOS shaders require Apple{} or newer", family - 1000);
+        if let Some(dev) = &device {
+            device::check_family(&dev.product_type, family)?;
+        }
+    }
     let title = plan.clean_title.clone();
-    let exec_name = plan.exec_ident.clone();
+    // The flat iOS layout puts the host beside the payload and frameworks.
+    // A common install directory name ("Game") can be the inferred title.
+    let mut exec_name = plan.exec_ident.clone();
+    if ["Game", "ShaderCache", "Frameworks", "PkgInfo"]
+        .iter()
+        .any(|reserved| exec_name.eq_ignore_ascii_case(reserved))
+    {
+        exec_name.push_str("Host");
+    }
     let bundle_id = plan.bundle_id.clone();
 
     let is_ipa = opts
@@ -696,6 +756,10 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
         output.clone()
     };
     fs::create_dir_all(&app_dir)?;
+    #[cfg(target_os = "macos")]
+    if let Some(src) = &opts.moltenvk {
+        vulkan::stage(src, &app_dir, opts.target, &opts.deployment_target)?;
+    }
 
     // 1. Write or copy `game.toml` (and any `[ios] seed_file` assets) into `<App>.app/`.
     let bundled_manifest = app_dir.join("game.toml");
@@ -900,6 +964,12 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
     for fw in frameworks {
         swift.arg("-framework").arg(fw);
     }
+    swift.args([
+        "-Xlinker",
+        "-rpath",
+        "-Xlinker",
+        "@executable_path/Frameworks",
+    ]);
     swift.arg("-o").arg(&exec_path);
 
     let link_out = swift
@@ -1003,24 +1073,12 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
     plan.stage_metadata(&app_dir)?;
 
     // 7. Precompile embedded PE shaders & copy optional portable Tier-1 ShaderCache (no `*.mtl4a`).
-    let mut shaders_bundled = sealed.as_ref().map_or(0, |s| s.producers.values().sum());
+    let shaders_bundled = sealed.as_ref().map_or(0, |s| s.producers.values().sum());
     if sealed.is_none() && opts.precompile_shaders {
-        if let Ok(stats) = precompile_shaders_for_paths(
-            std::slice::from_ref(&game_dir),
-            Some(shader_cache_dir.clone()),
-            1024,
-        ) {
-            shaders_bundled += stats.active_wave32_converted;
-        }
-    }
-    if let Some(src_cache) = opts
-        .bundle_shader_cache_from
-        .as_ref()
-        .filter(|_| sealed.is_none())
-    {
-        if src_cache.is_dir() {
-            shaders_bundled += copy_ios_shader_cache(src_cache, &shader_cache_dir)?;
-        }
+        eprintln!(
+            "warning: skipping embedded shader scan. {}",
+            shaders::LOOSE_MSC
+        );
     }
 
     signing::sign(
@@ -1440,16 +1498,26 @@ pub fn verify_with_options(path: &Path, allow_adhoc: bool) -> Result<IosBundleVe
                 issues.push("unsafe launch_env or arguments in game.toml".into());
             }
             if root == &app_dir {
-                bundled_exe_present = has_game_dir
-                    && m.exe
-                        .as_deref()
-                        .and_then(|rel| crate::steam_library::build_plan::valid_exe(&game_dir, rel))
-                        .and_then(|p| fs::read(p).ok())
-                        .is_some_and(|b| pe_image::Pe::parse(&b).is_ok());
+                let primary = m.exe.as_deref().filter(|_|has_game_dir)
+                    .and_then(|rel| crate::steam_library::build_plan::valid_exe(&game_dir, rel));
+                bundled_exe_present = primary.as_ref()
+                    .and_then(|p| fs::read(p).ok())
+                    .is_some_and(|b| pe_image::Pe::parse(&b).is_ok());
                 if !bundled_exe_present {
                     issues.push(
                         "game.toml must select an AMD64 PE32+ executable inside Game/".into(),
                     );
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(exe) = primary.filter(|_| bundled_exe_present) {
+                    if let Err(e) = vulkan::require_driver(
+                        &game_dir,
+                        &exe,
+                        &m,
+                        app_dir.join(vulkan::DRIVER).is_file(),
+                    ) {
+                        issues.push(e.to_string());
+                    }
                 }
                 if let Some(cwd) = m.working_dir {
                     let dir = game_dir.join(cwd.replace('\\', "/"));
@@ -1468,6 +1536,18 @@ pub fn verify_with_options(path: &Path, allow_adhoc: bool) -> Result<IosBundleVe
         }
     }
 
+    #[cfg(target_os = "macos")]
+    if app_dir.join(vulkan::DRIVER).symlink_metadata().is_ok() {
+        let target = if macho_platform_id == 2 {
+            IosTarget::Device
+        } else {
+            IosTarget::Simulator
+        };
+        let min = extract_plist_string(&plist_xml, "MinimumOSVersion").unwrap_or_default();
+        if let Err(e) = vulkan::verify(&app_dir, &exec_path, target, &min) {
+            issues.push(format!("invalid MoltenVK: {e:#}"));
+        }
+    }
     let shader_scan = scan_shader_cache(&app_dir.join("ShaderCache"), &app_dir);
     let portable_shader_files = shader_scan.aw2s_files;
     let host_mtl4a_files = shader_scan.mtl4a_files.len();
@@ -1495,6 +1575,7 @@ pub fn verify_with_options(path: &Path, allow_adhoc: bool) -> Result<IosBundleVe
         }
     }
     let pin = extract_plist_string(&plist_xml, shaders::PLIST_KEY);
+    let mut gpu_family = None;
     let mut shader_namespace = None;
     let mut shader_producers = Default::default();
     let mut verified_shader_requests = 0;
@@ -1523,6 +1604,13 @@ pub fn verify_with_options(path: &Path, allow_adhoc: bool) -> Result<IosBundleVe
                     issues
                         .push("Info.plist MinimumOSVersion differs from the shader target".into());
                 }
+                #[cfg(target_os = "macos")]
+                if let Err(e) =
+                    d3d12_metal::metal::pso_manifest::verify_mobile_stages(&profile.bundle)
+                {
+                    issues.push(e);
+                }
+                gpu_family = dxil_metal::GpuFamily::apple_target(profile.bundle.gpu_family);
                 verified_shader_requests = profile.bundle.requests;
                 verified_pipeline_recipes = profile.bundle.recipes;
                 shader_namespace = Some(profile.bundle.namespace);
@@ -1531,6 +1619,7 @@ pub fn verify_with_options(path: &Path, allow_adhoc: bool) -> Result<IosBundleVe
             Ok(None) if pin.is_some() => {
                 issues.push("missing required iOS shader inventory".into())
             }
+            Ok(None) if portable_shader_files > 0 => issues.push(shaders::LOOSE_MSC.into()),
             Ok(None) => {}
             Err(e) => issues.push(format!("invalid iOS shader inventory: {e}")),
         }
@@ -1549,6 +1638,8 @@ pub fn verify_with_options(path: &Path, allow_adhoc: bool) -> Result<IosBundleVe
         has_game_dir,
         bundled_exe_present,
         portable_shader_files,
+        gpu_family,
+        has_moltenvk: app_dir.join("Frameworks/libMoltenVK.dylib").is_file(),
         shader_namespace,
         shader_producers,
         verified_shader_requests,
@@ -1603,6 +1694,12 @@ pub fn format_ios_bundle_verify_report(r: &IosBundleVerifyReport) -> String {
         "  ShaderCache         : {} portable .aw2s, {} host .mtl4a\n",
         r.portable_shader_files, r.host_mtl4a_files
     ));
+    if r.has_moltenvk {
+        s.push_str("  Vulkan              : embedded MoltenVK\n");
+    }
+    if let Some(family) = &r.gpu_family {
+        s.push_str(&format!("  GPU family minimum    : {family:?}\n"));
+    }
     if let Some(namespace) = &r.shader_namespace {
         s.push_str(&format!(
             "  Shader inventory    : {namespace}, {} standalone requests, {} portable recipes, libraries by producer {:?}\n",
@@ -1884,6 +1981,14 @@ args = "-lang=en -epicuserid=Default-Epic-User --secret=private-secret"
         }
         let offline = verify_with_options(&app, true).unwrap();
         assert!(offline.ok(), "{:?}", offline.issues);
+        fs::create_dir_all(app.join("ShaderCache")).unwrap();
+        fs::write(app.join("ShaderCache/loose.aw2s"), b"desktop").unwrap();
+        assert!(verify_with_options(&app, true)
+            .unwrap()
+            .issues
+            .iter()
+            .any(|s| s.contains("macosx27.0.0")));
+        fs::remove_file(app.join("ShaderCache/loose.aw2s")).unwrap();
         fs::write(app.join("Game/Client.exe"), b"MZ").unwrap();
         fs::write(
             app.join("Info.plist"),
@@ -2021,7 +2126,7 @@ args = "-lang=en -epicuserid=Default-Epic-User --secret=private-secret"
         fs::write(src.join("manifest/raw.dxil"), b"dxil").unwrap();
         fs::write(src.join("pso/pso_manifest/p.bin"), b"pso").unwrap();
 
-        let copied = copy_ios_shader_cache(&src, &dst).unwrap();
+        let copied = crate::bundle_common::copy_ios_shader_cache(&src, &dst).unwrap();
         assert_eq!(copied, 1);
         assert!(dst.join("ir4.0.1-test/abc.aw2s").is_file());
         assert!(!dst.join("ir4.0.1-test/bad.mtl4a").exists());

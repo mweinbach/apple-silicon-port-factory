@@ -468,6 +468,16 @@ pub fn cmd_ios_device(command: &str, args: &[String]) -> Result<i32> {
     Ok(exit_codes::OK)
 }
 
+pub(super) fn gpu_family(value: &str) -> Result<dxil_metal::GpuFamily> {
+    use dxil_metal::GpuFamily::*;
+    match value {
+        "apple7" => Ok(Apple7),
+        "apple8" => Ok(Apple8),
+        "apple9" => Ok(Apple9),
+        _ => Err(usage_err("--gpu-family requires apple7|apple8|apple9")),
+    }
+}
+
 pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
     let mut source: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
@@ -479,6 +489,13 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
     let mut release = true;
     let mut deployment_target = "26.0".to_string();
     let mut team = None;
+    let (mut plan, mut json) = (false, false);
+    let mut named_profile = None;
+    let mut legacy_profile = false;
+    let mut keep_lang = None;
+    let mut family = None;
+    let mut moltenvk = None;
+    let mut from_mac = None;
     let mut device_id = None;
     let mut install = false;
     let mut launch = false;
@@ -500,6 +517,23 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
     while let Some(a) = cur.next() {
         match a {
             "--out" | "-o" => out_path = Some(cur.next_path_or_err("--out requires PATH")?),
+            "--plan" => plan = true,
+            "--json" => json = true,
+            "--profile" => {
+                let name = cur.next_or_err("--profile requires full|balanced|compact")?;
+                storage_opt =
+                    StorageOptOptions::ios_profile(name).map_err(|e| usage_err(e.to_string()))?;
+                named_profile = Some(name);
+            }
+            "--gpu-family" => {
+                family = Some(gpu_family(
+                    cur.next_or_err("--gpu-family requires FAMILY")?,
+                )?)
+            }
+            "--moltenvk" => moltenvk = Some(cur.next_path_or_err("--moltenvk requires PATH")?),
+            "--from-mac-capture" => {
+                from_mac = Some(cur.next_path_or_err("--from-mac-capture requires PATH")?)
+            }
             "--target" | "--platform" => {
                 let raw = cur.next_or_err("--target requires device|sim")?;
                 target = IosTarget::parse(raw)
@@ -552,6 +586,7 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
                 );
             }
             "--optimize-storage" | "--storage-profile" => {
+                legacy_profile = true;
                 let raw = cur.next_or_err("--optimize-storage requires PROFILE")?;
                 let prof = StorageOptProfile::parse(raw).ok_or_else(|| {
                     usage_err(format!(
@@ -588,7 +623,7 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
             }
             "--strip-unused-dlls" => storage_opt.strip_unused_dlls = true,
             "--keep-lang" => {
-                storage_opt.keep_lang = Some(cur.next_or_err("--keep-lang requires CODE")?.to_string());
+                keep_lang = Some(cur.next_or_err("--keep-lang requires CODE")?.to_string());
                 storage_opt.repack_archives = true;
             }
             "--strip-dlc" => {
@@ -616,6 +651,18 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
         }
     }
 
+    if json && !plan {
+        return Err(usage_err("--json requires --plan for ios-bundle"));
+    }
+    if let Some(lang) = keep_lang {
+        storage_opt.keep_lang = Some(lang);
+    }
+    if named_profile.is_some() {
+        if legacy_profile {
+            return Err(usage_err("choose --profile or --optimize-storage"));
+        }
+        storage_opt.repack_archives = false;
+    }
     let Some(source) = source else {
         return Err(usage_err(
             "usage: port-factory ios-bundle <PE_OR_DIR_OR_TOML> --out <PATH.app|PATH.ipa>",
@@ -635,6 +682,26 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
     }
 
     let mut opts = IosBundleOptions::new(workspace_root(), source, out_path);
+    let _capture_dir = if let Some(src) = from_mac {
+        if shader_manifest.is_some() || pso_manifest.is_some() || bundle_shader_cache_from.is_some()
+        {
+            bail!("--from-mac-capture conflicts with explicit shader or PSO inputs");
+        }
+        dxil_metal::precompiled::ensure_outside_bundle(&src, &opts.out_path)?;
+        if std::env::var_os("PORT_SHADER_COMPILER").is_none() {
+            std::env::set_var("PORT_SHADER_COMPILER", "native");
+        } else if dxil_metal::CompilerPolicy::from_env()? != dxil_metal::CompilerPolicy::Native {
+            bail!("--from-mac-capture requires PORT_SHADER_COMPILER=native");
+        }
+        let dir = port_factory::bundle_common::TempDirGuard::create_unique("ios-capture")?;
+        let sources = port_factory::ios_bundle::capture::Sources::discover(&src, &home()?)?;
+        (shader_manifest, pso_manifest) = sources.merge(dir.path())?;
+        Some(dir)
+    } else {
+        None
+    };
+    opts.gpu_family = family;
+    opts.moltenvk = moltenvk;
     opts.team = team;
     opts.device = device_id;
     opts.memory_entitlements = memory;
@@ -660,6 +727,15 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
         opts.storage_opt = Some(storage_opt.clone());
     }
 
+    if plan {
+        let mut data = port_factory::ios_bundle::plan_storage(&opts)?;
+        data["profile"] = serde_json::json!(named_profile.unwrap_or(if storage_opt.is_enabled() {
+            storage_opt.profile.as_str()
+        } else {
+            "full"
+        }));
+        return print_report("ios-bundle", json, data);
+    }
     let rep = build_ios_bundle(&opts)?;
     if install {
         device::install(&rep.output_path, opts.device.as_deref().unwrap(), launch, Some(&rep.bundle_id))?;
@@ -961,4 +1037,130 @@ pub fn cmd_bundle_export(args: &[String]) -> Result<i32> {
     }
     export_app_bundle(&positional[0], &positional[1], force)?;
     Ok(exit_codes::OK)
+}
+
+fn home() -> Result<PathBuf> {
+    Ok(PathBuf::from(
+        std::env::var_os("HOME").context("missing HOME")?,
+    ))
+}
+
+pub fn capture(command: &str, args: &[String]) -> Result<i32> {
+    use port_factory::ios_bundle::capture::{self, Sources};
+    let record = command == "capture-shaders";
+    let (mut source, mut output, mut json) = (None, None, false);
+    let mut inputs = Sources::default();
+    let mut cur = ArgCursor::new(args);
+    while let Some(a) = cur.next() {
+        match a {
+            "--json" => json = true,
+            "--out" if record => output = Some(cur.next_path_or_err("--out requires DIR")?),
+            "--shader-manifest" if !record => inputs
+                .shaders
+                .push(cur.next_path_or_err("--shader-manifest requires DIR")?),
+            "--pso-manifest" if !record => inputs
+                .pipelines
+                .push(cur.next_path_or_err("--pso-manifest requires DIR")?),
+            p if !p.starts_with('-') && source.is_none() => source = Some(PathBuf::from(p)),
+            _ => return Err(usage_err(format!("unexpected argument {a}"))),
+        }
+    }
+    if record {
+        use std::process::{Command, Stdio};
+        let src = source
+            .context("capture-shaders requires a macOS .app or game.toml")?
+            .canonicalize()?;
+        let app = src.extension().is_some_and(|s| s == "app");
+        let mut cmd = if app {
+            Command::new(capture::executable(&src)?)
+        } else {
+            let mut c = Command::new(find_or_build_host_port_runner(&workspace_root())?);
+            c.arg("--manifest").arg(&src);
+            c
+        };
+        let dst = std::path::absolute(match output {
+            Some(dir) => dir,
+            None if app => capture::container(&src, &home()?)?,
+            None => PathBuf::from("ShaderCache"),
+        })?;
+        if app {
+            dxil_metal::precompiled::ensure_outside_bundle(&src, &dst)?;
+        }
+        dxil_metal::precompiled::ensure_unsealed_destination(&dst)?;
+        std::fs::create_dir_all(&dst)?;
+        let status = cmd
+            .env("PORT_SHADER_CACHE", &dst)
+            .env("PORT_PSO_CACHE", dst.join("pso"))
+            .env("PORT_SHADER_MANIFEST", dst.join("manifest"))
+            .env("PORT_PSO_MANIFEST", dst.join("pso/pso_manifest"))
+            .env("PORT_SHADER_CACHE_FALLBACK", "0")
+            .env("PORT_SHADER_MANIFEST_FALLBACK", "0")
+            .env("PORT_PSO_MANIFEST_FALLBACK", "0")
+            .stdout(if json {
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            })
+            .status()?;
+        if !status.success() {
+            bail!(
+                "capture exited {status}. Inspect partial output with shader-capture-inspect {}",
+                dst.display()
+            );
+        }
+        source = Some(dst);
+    }
+    if let Some(src) = source {
+        if !inputs.shaders.is_empty() || !inputs.pipelines.is_empty() {
+            bail!("choose a capture path or explicit manifests");
+        }
+        inputs = Sources::discover(&src, &home()?)?;
+    } else if inputs.shaders.is_empty() && inputs.pipelines.is_empty() {
+        return Err(usage_err(
+            "shader-capture-inspect requires PATH or explicit manifests",
+        ));
+    }
+    let mut data = serde_json::to_value(inputs.inspect()?)?;
+    data["sources"] = serde_json::to_value(inputs)?;
+    print_report(command, json, data)
+}
+
+fn print_report(command: &str, json: bool, data: serde_json::Value) -> Result<i32> {
+    if json {
+        let value =
+            port_factory::json_output::parse_json(&data.to_string()).map_err(anyhow::Error::msg)?;
+        return Ok(emit_json(&JsonEnvelope::ok(command, value)));
+    }
+    println!("{}", serde_json::to_string_pretty(&data)?);
+    Ok(exit_codes::OK)
+}
+
+pub fn estimate(args: &[String]) -> Result<i32> {
+    let (mut src, mut out, mut device_id, mut json, mut profile) =
+        (None, PathBuf::from("out/app.app"), None, false, "full");
+    let mut cur = ArgCursor::new(args);
+    while let Some(a) = cur.next() {
+        match a {
+            "--device" => device_id = Some(cur.next_or_err("--device requires ID")?),
+            "--out" => out = cur.next_path_or_err("--out requires PATH")?,
+            "--json" => json = true,
+            "--profile" => profile = cur.next_or_err("--profile requires full|balanced|compact")?,
+            p if !p.starts_with('-') && src.is_none() => src = Some(PathBuf::from(p)),
+            _ => return Err(usage_err(format!("unexpected argument {a}"))),
+        }
+    }
+    let dir = src.context("estimate-storage requires a game directory")?;
+    let mut opts = StorageOptOptions::ios_profile(profile)?;
+    if dir.join("game.toml").is_file() {
+        opts.apply_manifest_config(&parse_manifest_storage_config(&std::fs::read_to_string(
+            dir.join("game.toml"),
+        )?));
+    }
+    let free = device_id
+        .map(device::lookup)
+        .transpose()?
+        .and_then(|d| d.free_bytes);
+    let mut data = port_factory::storage_opt::estimate_storage(&dir, &out, &opts, free)?;
+    data["profile"] = serde_json::json!(profile);
+    print_report("estimate-storage", json, data)
 }

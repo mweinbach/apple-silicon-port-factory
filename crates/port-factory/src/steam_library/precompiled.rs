@@ -386,7 +386,7 @@ pub(super) fn bake(
     // With an explicit v2 recipe capture, only include standalone requests
     // explicitly supplied alongside it. A recipe-only build (e.g. SM1–3)
     // must never pick up a developer's unrelated host records.aw2m.
-    let shader_src = options.shader_manifest.clone().or_else(|| {
+    let mut shader_src = options.shader_manifest.clone().or_else(|| {
         if pso_override.is_some() && policy != CompilerPolicy::Msc {
             return None;
         }
@@ -396,13 +396,24 @@ pub(super) fn bake(
         .map(PathBuf::from)
         .or_else(|| discover_per_game_pso_manifest(&default_pso_cache_root(None), app_id?))
         .context("precompiled packaging needs recorded pipelines, pass --pso-manifest DIR")?;
+    let work = TempDirGuard::create_unique("port-precompiled")?;
+    let mut target = CompileOptions::default();
+    if let Some(family) = options.gpu_family {
+        ensure!(options.native.is_none() || family == target.min_gpu_family,
+            "binary archive verification requires an exact-family Mac. Omit --native-pipelines to build portable AIR for {family:?}");
+        target.min_gpu_family = family;
+        if let Some(src) = &shader_src {
+            let dst = work.path().join("target-requests");
+            Manifest::load_strict(src)?.retarget(&dst, family)?;
+            shader_src = Some(dst);
+        }
+    }
     let shaders = shader_src.as_ref().map(Manifest::load_strict).transpose()?;
     let entries = shaders.as_ref().map_or(&[][..], |s| &s.entries);
     let requests = entries.iter().map(|e| e.key).collect::<HashSet<_>>().len();
     if requests == 0 {
         eprintln!("packaging recorded pipelines only. Use --shader-manifest DIR to include standalone stages");
     }
-    let target = CompileOptions::default();
     for entry in entries {
         if entry.kind != dxil_metal::manifest::ManifestKind::Direct3D {
             ensure!(policy != CompilerPolicy::Msc, "typed stage {:032x} requires PORT_SHADER_COMPILER=native or prefer-native", entry.key);
@@ -429,7 +440,6 @@ pub(super) fn bake(
         "invalid or empty pipeline capture: {summary:?}"
     );
 
-    let work = TempDirGuard::create_unique("port-precompiled")?;
     let msc = if policy == CompilerPolicy::Native {
         None
     } else {
@@ -463,6 +473,7 @@ pub(super) fn bake(
         })
     };
     let build = IsolatedBuild {
+        gpu_family: Some(target.min_gpu_family),
         home: work.path().to_owned(),
         policy,
         msc,

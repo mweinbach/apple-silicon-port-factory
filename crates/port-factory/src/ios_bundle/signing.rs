@@ -294,6 +294,15 @@ pub(super) fn sign(
     } else if memory(opts) {
         entitlements = Some(ent);
     }
+    #[cfg(target_os = "macos")]
+    if opts.moltenvk.is_some() {
+        let out = codesign_with_identity(&app.join(super::vulkan::DRIVER), &signer, None)?;
+        ensure!(
+            out.status.success(),
+            "signing MoltenVK: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     let out = codesign_with_identity(app, &signer, entitlements.as_deref())?;
     ensure!(
         out.status.success(),

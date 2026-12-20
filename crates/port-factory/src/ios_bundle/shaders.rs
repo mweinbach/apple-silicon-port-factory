@@ -4,7 +4,9 @@
 use super::{IosBundleOptions, IosTarget};
 use crate::{
     bundle_common::{copy_portable_shader_cache, TempDirGuard},
-    pso_prewarm::{check_package_target, checked_runner_prewarm_json, package_policy, IsolatedBuild},
+    pso_prewarm::{
+        check_package_target, checked_runner_prewarm_json, package_policy, IsolatedBuild,
+    },
 };
 use anyhow::{bail, ensure, Context, Result};
 use dxil_metal::{
@@ -29,6 +31,7 @@ impl IosTarget {
     }
 }
 
+pub(super) const LOOSE_MSC: &str = "loose MSC outputs macosx27.0.0 AIR, not verified iOS AIR. Use PORT_SHADER_COMPILER=native and --from-mac-capture DIR";
 pub(super) const PLIST_KEY: &str = "PortShaderNamespace";
 
 pub(super) enum Input {
@@ -36,11 +39,17 @@ pub(super) enum Input {
     Import(VerifiedBundle),
 }
 
-/// Resolve the input before touching any output. Only loose MSC builds use
-/// the original embedded PE scan and optional cache copy.
+/// Resolve before staging. A loose desktop library cannot prove iOS compatibility.
 pub(super) fn resolve(opts: &IosBundleOptions, manifest: &GameManifest) -> Result<Option<Input>> {
     let policy = package_policy(manifest)?;
     let platform = opts.target.shader_platform();
+    if opts.gpu_family.is_some()
+        && opts.shader_manifest.is_none()
+        && opts.pso_manifest.is_none()
+        && opts.bundle_shader_cache_from.is_none()
+    {
+        bail!("--gpu-family requires sealed shaders. Use --from-mac-capture");
+    }
     let input = if opts.shader_manifest.is_some() || opts.pso_manifest.is_some() {
         ensure!(
             policy == CompilerPolicy::Native && opts.precompile_shaders
@@ -53,7 +62,7 @@ pub(super) fn resolve(opts: &IosBundleOptions, manifest: &GameManifest) -> Resul
         let Some(sealed) = precompiled::verify_ios_if_present(src, platform)? else {
             ensure!(policy == CompilerPolicy::Msc,
                 "a loose shader cache cannot supply a native iOS profile. Pass the original --shader-manifest or a sealed iOS cache");
-            return Ok(None);
+            bail!("{LOOSE_MSC}");
         };
         ensure!(
             std::env::var_os("PORT_SHADER_COMPILER").is_none() || policy == sealed.bundle.policy(),
@@ -62,6 +71,11 @@ pub(super) fn resolve(opts: &IosBundleOptions, manifest: &GameManifest) -> Resul
         ensure!(
             os_version(&opts.deployment_target)? == os_version(&sealed.minimum_os)?,
             "imported shader deployment target differs. Rebuild from --shader-manifest"
+        );
+        ensure!(
+            opts.gpu_family
+                .is_none_or(|f| f as u32 == sealed.bundle.gpu_family),
+            "--gpu-family differs from sealed cache. Rebuild from a Mac capture"
         );
         Input::Import(sealed)
     } else {
@@ -94,7 +108,10 @@ impl Input {
         runner: Option<&Path>,
     ) -> Result<VerifiedBundle> {
         let (profile, source_index) = match self {
-            Self::Capture => (cross_compile(opts, game, root, runner.context("missing host runner")?)?, None),
+            Self::Capture => (
+                cross_compile(opts, game, root, runner.context("missing host runner")?)?,
+                None,
+            ),
             Self::Import(sealed) => {
                 // Rebind the copied libraries to the destination game.toml.
                 let index = fs::read_to_string(sealed.bundle.root.join(precompiled::INDEX))?;
@@ -118,6 +135,9 @@ impl Input {
             }
         };
         let verified = profile.seal_for(opts.target.shader_platform(), &opts.deployment_target)?;
+        #[cfg(target_os = "macos")]
+        d3d12_metal::metal::pso_manifest::verify_mobile_stages(&verified.bundle)
+            .map_err(anyhow::Error::msg)?;
         if let Some(source) = source_index {
             // The copy helper can skip filesystem entries. Require every
             // source row, including its digest and actual producer, unchanged.
@@ -131,44 +151,16 @@ impl Input {
     }
 }
 
-fn export_standalone(src: &Path, dst: &Path) -> Result<(usize, Option<GpuFamily>)> {
-    let capture = Manifest::load_strict(src)?;
-    let defaults = CompileOptions::default();
-    // Only Direct3D requests use the historical options and root signature.
-    // Standalone typed stages derive their keys from their own input contract.
-    let direct = capture
-        .entries
-        .iter()
-        .filter(|e| e.kind == ManifestKind::Direct3D);
-    let family = direct.clone().next().map(|e| e.options.min_gpu_family);
-    for e in direct {
-        // Keep the captured request ABI, including the historical min_macos
-        // field in its key. PORT_SHADER_TARGET selects the actual AIR target.
-        ensure!(
-            Some(e.options.min_gpu_family) == family && e.options.min_macos == defaults.min_macos,
-            "shader {:032x} has incompatible compile options. Recapture for this runtime",
-            e.key
-        );
-        ensure!(
-            e.options.stage_in_mode != dxil_metal::StageInMode::SeparateFunction
-                && e.options.ray_tracing.is_none()
-                && e.options.hit_group_type.is_none()
-                && e.local_root_signature.is_none(),
-            "iOS shader {:032x} requires linked Direct3D functions unavailable in this exporter",
-            e.key
-        );
-    }
-    if capture.entries.is_empty() {
-        return Ok((0, family));
-    }
-    let (count, _) = Manifest::export_portable(&[src.to_owned()], dst)?;
-    Ok((count, family))
-}
-
-/// Preserve the neutral recipes exactly for on-device draw validation. Feed
-/// just their stage dependencies to the host compiler through its ordinary
-/// request reader. This extra work list stays outside the signed app.
-fn export_recipes(src: &Path, dst: &Path, stages: &ManifestWriter) -> Result<usize> {
+// Keep D3D stage requests in the signed manifest so inventory verification
+// binds each root, option set, stage and producer to the actual library.
+// SM1-3 and GL have independent link checks and need only private work items.
+fn export_recipes(
+    src: &Path,
+    dst: &Path,
+    stages: &ManifestWriter,
+    manifest: &Path,
+    family: &mut Option<GpuFamily>,
+) -> Result<usize> {
     let original = PortablePsoManifest::load(src).map_err(anyhow::Error::msg)?;
     ensure!(
         original.clean_tail,
@@ -182,12 +174,28 @@ fn export_recipes(src: &Path, dst: &Path, stages: &ManifestWriter) -> Result<usi
             && report.content_digest == original.content_digest(),
         "empty or incomplete iOS pipeline capture: {report:?}"
     );
+    // Re-encoding older graphics frames normalizes the ICB tag. Preserve
+    // their original request identity when the source needs no deduplication.
+    if original.entries.len() == report.recipes_written {
+        fs::copy(src.join("records.p2m"), dst.join("records.p2m"))?;
+    }
     let recipes = PortablePsoManifest::load(dst).map_err(anyhow::Error::msg)?;
+    ensure!(
+        recipes.clean_tail && recipes.content_digest() == original.content_digest(),
+        "pipeline capture changed during export"
+    );
+    #[cfg(not(target_os = "macos"))]
+    let _ = (manifest, family);
+    #[cfg(target_os = "macos")]
+    let mut retained = None;
     for entry in &recipes.entries {
         let read = |hash| recipes.read_blob(hash).map_err(anyhow::Error::msg);
         match &entry.recipe {
             PsoRecipe::Sm13 { state } => {
-                for (request, stage) in [(state.vs, ShaderStage::Vertex), (state.ps, ShaderStage::Fragment)] {
+                for (request, stage) in [
+                    (state.vs, ShaderStage::Vertex),
+                    (state.ps, ShaderStage::Fragment),
+                ] {
                     stages.record_sm13(&read(request.hash)?, stage, request.optimize)?;
                 }
             }
@@ -196,10 +204,35 @@ fn export_recipes(src: &Path, dst: &Path, stages: &ManifestWriter) -> Result<usi
                     stages.record_portable(&stage, &read(stage.dxil_hash)?)?;
                 }
             }
-            _ => bail!(
-                "iOS recipe {:032x} requires pipeline replay unavailable on the build Mac for this target. Supply SM1–3 or OpenGL recipes",
-                entry.key,
-            ),
+            PsoRecipe::Compute { .. } | PsoRecipe::Graphics { .. } | PsoRecipe::Mesh { .. } => {
+                #[cfg(target_os = "macos")]
+                {
+                    if retained.is_none() {
+                        retained = Some(ManifestWriter::open(manifest)?);
+                    }
+                    let selected =
+                        *family.get_or_insert_with(|| CompileOptions::default().min_gpu_family);
+                    d3d12_metal::metal::pso_manifest::visit_mobile_stages(
+                        &recipes,
+                        &entry.recipe,
+                        selected,
+                        |req| {
+                            stages.record(req).map_err(|e| e.to_string())?;
+                            retained
+                                .as_ref()
+                                .unwrap()
+                                .record(req)
+                                .map_err(|e| e.to_string())?;
+                            Ok(())
+                        },
+                    )
+                    .map_err(anyhow::Error::msg)
+                    .with_context(|| format!("iOS pipeline {:032x}", entry.key))?;
+                }
+                #[cfg(not(target_os = "macos"))]
+                bail!("Direct3D stage export requires macOS");
+            }
+            _ => bail!("unsupported iOS pipeline {:032x}", entry.key),
         }
     }
     Ok(report.recipes_written)
@@ -213,19 +246,84 @@ struct Capture {
     family: Option<GpuFamily>,
 }
 
+pub(super) fn target_family(opts: &IosBundleOptions) -> Result<Option<GpuFamily>> {
+    if let Some(f) = opts.gpu_family {
+        return Ok(Some(f));
+    }
+    if let Some(dir) = &opts.bundle_shader_cache_from {
+        return Ok(
+            precompiled::verify_ios_if_present(dir, opts.target.shader_platform())?
+                .and_then(|v| GpuFamily::apple_target(v.bundle.gpu_family)),
+        );
+    }
+    if let Some(dir) = &opts.shader_manifest {
+        if let Some(e) = Manifest::load_strict(dir)?
+            .entries
+            .iter()
+            .find(|e| e.kind == ManifestKind::Direct3D)
+        {
+            return Ok(Some(e.options.min_gpu_family));
+        }
+    }
+    if let Some(dir) = &opts.pso_manifest {
+        if PortablePsoManifest::load(dir)
+            .map_err(anyhow::Error::msg)?
+            .entries
+            .iter()
+            .any(|e| precompiled::uses_dxbc_inputs(&e.recipe))
+        {
+            return Ok(Some(CompileOptions::default().min_gpu_family));
+        }
+    }
+    Ok(None)
+}
+
 fn capture(opts: &IosBundleOptions, root: &Path, work: &Path) -> Result<Capture> {
     let manifest = root.join("manifest");
-    let (requests, family) = match &opts.shader_manifest {
-        Some(src) => export_standalone(src, &manifest)?,
-        None => (0, None),
-    };
+    super::capture::Sources {
+        shaders: opts.shader_manifest.clone().into_iter().collect(),
+        pipelines: opts.pso_manifest.clone().into_iter().collect(),
+    }
+    .inspect()?
+    .require_supported()?;
+    let mut family = opts.gpu_family;
+    let mut requests = 0;
+    if let Some(src) = &opts.shader_manifest {
+        let original = Manifest::load_strict(src)?;
+        if let Some(target) = family {
+            requests = original.retarget(&manifest, target)?;
+        } else {
+            for e in original
+                .entries
+                .iter()
+                .filter(|e| e.kind == ManifestKind::Direct3D)
+            {
+                ensure!(
+                    *family.get_or_insert(e.options.min_gpu_family) == e.options.min_gpu_family,
+                    "mixed capture families. Select --gpu-family apple7|apple8|apple9"
+                );
+            }
+            if !original.entries.is_empty() {
+                requests = Manifest::export_portable(&[src.to_owned()], &manifest)?.0;
+            }
+        }
+    }
     if let Some(src) = &opts.pso_manifest {
         let private = work.join("stages");
         if requests > 0 {
-            Manifest::export_portable(&[manifest], &private)?;
+            Manifest::export_portable(std::slice::from_ref(&manifest), &private)?;
         }
         let writer = ManifestWriter::open(&private)?;
-        let recipes = export_recipes(src, &root.join(precompiled::RECIPES), &writer)?;
+        let recipes = export_recipes(
+            src,
+            &root.join(precompiled::RECIPES),
+            &writer,
+            &manifest,
+            &mut family,
+        )?;
+        if manifest.is_dir() {
+            requests = Manifest::load_strict(&manifest)?.entries.len();
+        }
         Ok(Capture {
             manifest: private,
             stages: writer.len(),
@@ -248,7 +346,12 @@ fn capture(opts: &IosBundleOptions, root: &Path, work: &Path) -> Result<Capture>
     }
 }
 
-fn cross_compile(opts: &IosBundleOptions, game: &Path, root: &Path, runner: &Path) -> Result<Bundle> {
+fn cross_compile(
+    opts: &IosBundleOptions,
+    game: &Path,
+    root: &Path,
+    runner: &Path,
+) -> Result<Bundle> {
     let platform = opts.target.shader_platform();
     let [major, minor, _] = os_version(&opts.deployment_target)?;
     let target = format!("{}-{major}.{minor}", platform.as_str());
@@ -262,6 +365,7 @@ fn cross_compile(opts: &IosBundleOptions, game: &Path, root: &Path, runner: &Pat
     } = capture(opts, root, work.path())?;
 
     let build = IsolatedBuild {
+        gpu_family: family,
         home: work.path().to_owned(),
         policy: CompilerPolicy::Native,
         msc: None,
@@ -296,8 +400,11 @@ fn cross_compile(opts: &IosBundleOptions, game: &Path, root: &Path, runner: &Pat
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        checked_runner_prewarm_json(&String::from_utf8_lossy(&output.stdout), namespace.is_some())
-            .context("missing iOS shader replay report")
+        checked_runner_prewarm_json(
+            &String::from_utf8_lossy(&output.stdout),
+            namespace.is_some(),
+        )
+        .context("missing iOS shader replay report")
     };
     let warm = run(None)?;
     let ns = &warm.shader_namespace;
@@ -409,5 +516,225 @@ mod tests {
         fs::write(&blob, source).unwrap();
         fs::write(recipes.join("records.p2m"), &records[..records.len() - 1]).unwrap();
         assert!(capture(&opts, &dir.join("torn"), &dir.join("torn-work")).is_err());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mobile_tests {
+    use super::*;
+    use dxil_metal::{
+        pso_manifest::{
+            blob_path, encode_framed_payload, encode_recipe, write_atomic_once, PortableBlendDesc,
+            RayStateRecipe,
+        },
+        CompileRequest, RootSignature, RootSignatureDesc,
+    };
+
+    fn inputs(dir: &Path) -> IosBundleOptions {
+        let src = dir.join("source");
+        let blob = |b: &[u8]| {
+            let h = hash128(b);
+            write_atomic_once(&blob_path(&src, h), b).unwrap();
+            h
+        };
+        let cs = include_bytes!("../../../dxil-metal/tests/fixtures/dispatch_axis.cs.dxil");
+        let vs = include_bytes!("../../../d3d12-metal/tests/fixtures/rov.vs.dxil");
+        let ps = include_bytes!("../../../d3d12-metal/tests/fixtures/rov_plain.ps.dxil");
+        let mut blend = PortableBlendDesc::default();
+        blend.render_target[0].render_target_write_mask = 15;
+        let root = RootSignatureDesc::covering_dxil(cs).unwrap();
+        let rs_hash = blob(&root.to_rts0());
+        let recipes = [
+            PsoRecipe::Compute {
+                rs_hash,
+                cs_hash: blob(cs),
+                pin_tg: false,
+                immut_opt: false,
+            },
+            PsoRecipe::Graphics {
+                rs_hash,
+                vs_hash: blob(vs),
+                ps_hash: Some(blob(ps)),
+                blend,
+                sample_mask: u32::MAX,
+                input_layout: vec![],
+                strip_cut: 0,
+                topology_type: 3,
+                rtv_formats: vec![28],
+                dsv_format: 0,
+                sample_count: 1,
+                lazy_icb: false,
+                with_icb: false,
+                immut_opt: false,
+                pso_opt_v2: false,
+            },
+        ];
+        let records: Vec<u8> = recipes
+            .iter()
+            .flat_map(|r| encode_framed_payload(&encode_recipe(r)))
+            .collect();
+        fs::write(src.join("records.p2m"), records).unwrap();
+        let mut opts = IosBundleOptions::new(dir.into(), dir.into(), dir.join("unused"));
+        opts.pso_manifest = Some(src);
+        opts.gpu_family = Some(GpuFamily::Apple7);
+        opts
+    }
+
+    #[test]
+    fn mesh_group_uses_original_root_and_pixel_contract() -> Result<()> {
+        let t = TempDirGuard::create_unique("mobile-mesh")?;
+        let opts = inputs(t.path());
+        let src = opts.pso_manifest.as_ref().unwrap();
+        let blob = |bytes: &[u8]| {
+            let key = hash128(bytes);
+            write_atomic_once(&blob_path(src, key), bytes).unwrap();
+            key
+        };
+        let mesh = include_bytes!("../../../d3d12-metal/tests/fixtures/mesh.ms.dxil");
+        let root = RootSignatureDesc::from_blob(mesh)?;
+        let mut blend = PortableBlendDesc::default();
+        blend.render_target[0].render_target_write_mask = 15;
+        let recipe = PsoRecipe::Mesh {
+            rs_hash: blob(&root.to_rts0()),
+            as_hash: Some(blob(include_bytes!(
+                "../../../d3d12-metal/tests/fixtures/mesh.as.dxil"
+            ))),
+            ms_hash: blob(mesh),
+            ps_hash: Some(blob(include_bytes!(
+                "../../../d3d12-metal/tests/fixtures/mesh.ps.dxil"
+            ))),
+            blend,
+            sample_mask: u32::MAX,
+            rtv_formats: vec![28],
+            dsv_format: 0,
+            sample_count: 1,
+            with_icb: false,
+            immut_opt: false,
+            pso_opt_v2: false,
+        };
+        fs::write(
+            src.join("records.p2m"),
+            encode_framed_payload(&encode_recipe(&recipe)),
+        )?;
+        let list = capture(&opts, &t.path().join("out"), &t.path().join("work"))?;
+        let stages = Manifest::load_strict(&list.manifest)?;
+        assert_eq!(stages.entries.len(), 3);
+        assert!(stages
+            .entries
+            .iter()
+            .all(|e| e.root_signature == Some(root.canonical_hash())
+                && e.options.min_gpu_family == GpuFamily::Apple7));
+        Ok(())
+    }
+
+    #[test]
+    fn mobile_native_stage_keys_and_recipes() -> Result<()> {
+        let t = TempDirGuard::create_unique("mobile-d3d")?;
+        let opts = inputs(t.path());
+        let root = t.path().join("ShaderCache");
+        let list = capture(&opts, &root, &t.path().join("work"))?;
+        assert_eq!((list.requests, list.recipes, list.stages), (3, 2, 3));
+        assert_eq!(
+            fs::read(root.join(precompiled::RECIPES).join("records.p2m"))?,
+            fs::read(t.path().join("source/records.p2m"))?
+        );
+        let manifest = Manifest::load_strict(&list.manifest)?;
+        for e in &manifest.entries {
+            let bytes = manifest.input(e)?;
+            let rs = RootSignature::new_deferred(RootSignatureDesc::from_blob(
+                &manifest.root_signature_blob(e.root_signature.unwrap())?,
+            )?);
+            let stage = e.expected_stage.unwrap();
+            let mut options = CompileOptions::default();
+            if stage == ShaderStage::Fragment {
+                let mut blend = dxil_metal::pso_manifest::PortableBlendDesc::default();
+                blend.render_target[0].render_target_write_mask = 15;
+                options = d3d12_metal::metal::pipeline::portable_pixel_options(
+                    &d3d12_metal::metal::pso_manifest::blend_from_portable(blend),
+                    &[28],
+                    1,
+                    u32::MAX,
+                )
+                .unwrap();
+            }
+            options.min_gpu_family = GpuFamily::Apple7;
+            assert_eq!(
+                e.key,
+                CompileRequest::new(&bytes, Some(&rs), &options)
+                    .stage(stage)
+                    .cache_key("")
+            );
+        }
+        for family in [GpuFamily::Apple8, GpuFamily::Apple9] {
+            let dst = t.path().join(format!("{family:?}"));
+            assert_eq!(manifest.retarget(&dst, family)?, 3);
+            for e in Manifest::load_strict(dst)?.entries {
+                assert_eq!(e.options.min_gpu_family, family);
+                assert!(manifest.entries.iter().all(|old| old.key != e.key));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires built port-runner and Xcode Metal toolchain"]
+    fn native_ios_prewarm_and_verify() -> Result<()> {
+        let t = TempDirGuard::create_unique("mobile-air")?;
+        let opts = inputs(t.path());
+        let game = t.path().join("game.toml");
+        fs::write(&game, "name = \"Fixture\"\nexe = \"fixture.exe\"\n")?;
+        let root = t.path().join("ShaderCache");
+        fs::create_dir_all(&root)?;
+        let runner = PathBuf::from(std::env::var_os("PORT_RUNNER").context("set PORT_RUNNER")?);
+        let bundle = Input::Capture.prepare(&opts, &game, &root, Some(&runner))?;
+        assert_eq!(bundle.bundle.gpu_family, 1007);
+        let check = Bundle::verify_for(&root, Platform::Ios)?;
+        d3d12_metal::metal::pso_manifest::verify_mobile_stages(&check.bundle)
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(check.producers.values().sum::<usize>(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn incompatible_requests_are_reported_together() -> Result<()> {
+        let tmp = TempDirGuard::create_unique("mobile-reasons")?;
+        let mut opts = inputs(tmp.path());
+        let ray = PsoRecipe::Raytracing {
+            state: Box::new(RayStateRecipe {
+                ty: 3,
+                ..Default::default()
+            }),
+        };
+        fs::write(
+            tmp.path().join("source/records.p2m"),
+            encode_framed_payload(&encode_recipe(&ray)),
+        )?;
+        let dir = tmp.path().join("manifest");
+        let mut options = CompileOptions::default();
+        options.stage_in_mode = dxil_metal::StageInMode::SeparateFunction;
+        ManifestWriter::open(&dir)?.record(&CompileRequest::new(b"input", None, &options))?;
+        opts.shader_manifest = Some(dir);
+        let err = capture(&opts, &tmp.path().join("out"), tmp.path())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("Raytracing")
+                && err.contains("SeparateFunction")
+                && err.contains("sample_hashes"),
+            "{err}"
+        );
+        opts.shader_manifest = None;
+        opts.pso_manifest = None;
+        opts.bundle_shader_cache_from = Some(tmp.path().into());
+        let err = resolve(&opts, &GameManifest::parse(""))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("macosx27.0.0") || err.contains("loose shader cache"),
+            "{err}"
+        );
+        Ok(())
     }
 }

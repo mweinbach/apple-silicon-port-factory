@@ -100,6 +100,8 @@ fn main() {
         "app-audit" | "gpu-audit" => scan::cmd_app_audit(rest),
         "dotnet-audit" | "clr-audit" => scan::cmd_dotnet_audit(rest),
         "shader-formats" => db::cmd_shader_formats(rest),
+        "estimate-storage" => bundle::estimate(rest),
+        "shader-capture-inspect" | "capture-shaders" => bundle::capture(cmd, rest),
         "shader-inspect" => shader::inspect(rest),
         "shader-merge" => shader::merge(rest),
         "shader-convert" => shader::convert(rest),

@@ -41,6 +41,7 @@ pub struct BundleCheck {
 /// Full portability and self-containment verification report for a macOS `.app` bundle.
 #[derive(Debug, Clone)]
 pub struct BundleVerifyReport {
+    pub gpu_family: Option<dxil_metal::GpuFamily>,
     pub app_path: PathBuf,
     pub checks: Vec<BundleCheck>,
 }
@@ -115,7 +116,7 @@ fn probe_runner(runner: &Path, manifest: &Path) -> Result<()> {
 fn portability(required: &str, family: Option<String>) -> String {
     let gpu = family.map_or_else(
         || "GPU family compatibility unverified".to_owned(),
-        |id| format!("precompiled for GPU family {id}, other families unverified"),
+        |id| format!("precompiled for GPU family {id}"),
     );
     format!("Notarization not verified. Requires macOS {required}+ and Metal 4. {gpu}")
 }
@@ -154,6 +155,7 @@ pub fn verify_app_bundle_with_options(
         );
         return Ok(BundleVerifyReport {
             app_path: app_path.to_path_buf(),
+            gpu_family: None,
             checks,
         });
     }
@@ -314,6 +316,7 @@ pub fn verify_app_bundle_with_options(
     let has_vulkan = dxil_metal::vulkan_bundle::required(&contents)?;
     let sealed = precompiled || has_vulkan;
     let mut profile = None;
+    let mut gpu_family = None;
     if sealed {
         if let Err(e) = crate::bundle_common::check_sealed_extras(app_path, &cache_root) {
             push(&mut checks, "precompiled_payload", BundleCheckStatus::Fail, e.to_string());
@@ -338,6 +341,7 @@ pub fn verify_app_bundle_with_options(
                     "{} verified, compiler {}, libraries by producer {:?}, {} recorded shader requests, {} recipes, GPU family {}, requires port-runner and macOS {target} (plist {min_os:?})",
                     bundle.namespace, bundle.policy().as_str(), verified.producers,
                     bundle.requests, bundle.recipes, bundle.gpu_family));
+                gpu_family = dxil_metal::GpuFamily::apple_target(bundle.gpu_family);
                 profile = Some(bundle);
             }
             Err(e) => push(
@@ -883,7 +887,20 @@ pub fn verify_app_bundle_with_options(
             &mut checks,
             "portability",
             BundleCheckStatus::Warn,
-            portability(required, profile.as_ref().map(|b| b.gpu_family.to_string())),
+            portability(
+                required,
+                profile.as_ref().map(|b| {
+                    format!(
+                        "Apple{} {}",
+                        b.gpu_family - 1000,
+                        if b.native_archives().next().is_some() {
+                            "(exact archives)"
+                        } else {
+                            "or newer"
+                        }
+                    )
+                }),
+            ),
         );
     }
 
@@ -959,6 +976,7 @@ pub fn verify_app_bundle_with_options(
         if checks.iter().any(|c| c.status == BundleCheckStatus::Fail) {
             return Ok(BundleVerifyReport {
                 app_path: app_path.to_owned(),
+                gpu_family,
                 checks,
             });
         }
@@ -981,6 +999,7 @@ pub fn verify_app_bundle_with_options(
                 );
                 return Ok(BundleVerifyReport {
                     app_path: app_path.to_owned(),
+                    gpu_family,
                     checks,
                 });
             }
@@ -1077,6 +1096,7 @@ pub fn verify_app_bundle_with_options(
 
     Ok(BundleVerifyReport {
         app_path: app_path.to_path_buf(),
+        gpu_family,
         checks,
     })
 }
@@ -1688,6 +1708,7 @@ mod tests {
     fn local_success_does_not_claim_cross_gpu_or_distribution_readiness() {
         let report = BundleVerifyReport {
             app_path: "Local.app".into(),
+            gpu_family: Some(dxil_metal::GpuFamily::Apple9),
             checks: vec![
                 BundleCheck {
                     name: "signing".into(),

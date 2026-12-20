@@ -18,7 +18,7 @@ mod download;
 mod html;
 mod macos_bundle;
 #[cfg(target_os = "macos")]
-mod macho;
+pub(crate) mod macho;
 mod precompiled;
 mod shader_kit;
 mod vdf;
