@@ -107,6 +107,7 @@ fn register_completion_listener(ev: &MtlEvent, state: Arc<FenceCompletionState>,
     let block = block2::RcBlock::new(
         move |_e_ptr: NonNull<ProtocolObject<dyn MTLSharedEvent>>, signaled_val: u64| {
             let actual = signaled_val.max(target);
+            super::query::drain_ready_cpu_ts_resolves();
             let prev = state.completed.fetch_max(actual, Ordering::AcqRel);
             if actual > prev {
                 bump_any_fence_completed_epoch();
@@ -173,6 +174,9 @@ impl Fence {
 
     #[inline]
     fn record_observed(&self, v: u64) -> u64 {
+        if v > self.state.completed.load(Ordering::Acquire) {
+            super::query::drain_ready_cpu_ts_resolves();
+        }
         let prev = self.state.completed.fetch_max(v, Ordering::AcqRel);
         if v > prev {
             bump_any_fence_completed_epoch();
@@ -378,6 +382,7 @@ impl Fence {
         let cell = std::sync::Mutex::new(Some(f));
         let block = block2::RcBlock::new(move |_e: NonNull<ProtocolObject<dyn MTLSharedEvent>>, signaled_val: u64| {
             let actual = signaled_val.max(v);
+            super::query::drain_ready_cpu_ts_resolves();
             let prev = state.completed.fetch_max(actual, Ordering::AcqRel);
             if actual > prev {
                 bump_any_fence_completed_epoch();

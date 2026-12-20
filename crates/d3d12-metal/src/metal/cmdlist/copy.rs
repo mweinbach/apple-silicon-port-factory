@@ -304,6 +304,7 @@ impl CommandList {
             }
         }
         let touch = [dst as *const Resource as usize, src as *const Resource as usize];
+        self.note_gpu_readback_write(dst);
         self.flush_clears_for(&touch)?;
         let e = self.compute_blit_touch(&touch).ok_or("compute encoder")?;
         self.pt_note_util(pt::synth::COPY_BLIT, 0);
@@ -355,6 +356,7 @@ impl CommandList {
         dst.mark_gpu_used();
         let touch = [dst as *const Resource as usize];
         self.disc_unmark(touch[0]);
+        self.note_gpu_readback_write(dst);
         self.flush_clears_for(&touch)?;
         let e = self.compute_blit_touch(&touch).ok_or("compute encoder")?;
         self.pt_note_util(pt::synth::COPY_BLIT, 0);
@@ -388,6 +390,9 @@ impl CommandList {
         s.register_ptr();
         let touch = [d as *const Resource as usize, s as *const Resource as usize];
         self.disc_unmark(touch[0]);
+        if matches!(dst, CopyLoc::Footprint(..)) {
+            self.note_gpu_readback_write(d);
+        }
         self.flush_clears_for(&touch)?;
         let e = self.compute_blit_touch(&touch).ok_or("compute encoder")?;
         self.pt_note_util(pt::synth::COPY_BLIT, 0);
@@ -759,6 +764,7 @@ impl CommandList {
             || (dst.desc.Flags & crate::types::resource_flags::ALLOW_SIMULTANEOUS_ACCESS != 0);
         if let (Some(d), Some(s)) = (dst.buffer(), src.buffer()) {
             let n = d.length().min(s.length());
+            self.note_gpu_readback_write(dst);
             if dst.cpu_ptr().is_none() {
                 if let Some(bytes) = src.cpu_bytes(0, n) {
                     dst.record_cpu_copy(0, &bytes);
@@ -1280,6 +1286,172 @@ impl CommandList {
         self.need_full(FullWhy::Internal);
     }
 
+    /// Record a GPU write targeting `dst`. When `dst` is a `READBACK` buffer, mark
+    /// it permanently GPU-written (so later staged timestamp resolves stay on the GPU
+    /// path) and, if any deferred CPU timestamp resolve previously targeted `dst`,
+    /// materialize same-list entries onto the GPU and schedule a pre-commit drain for
+    /// any in-flight earlier command buffers (preventing WAW races).
+    #[inline]
+    pub(crate) fn note_gpu_readback_write(&mut self, dst: &Resource) {
+        if dst.heap.Type != crate::types::heap_type::READBACK {
+            return;
+        }
+        let prev = dst.ts_rb_flags.fetch_or(
+            crate::metal::resource::TS_RB_GPU_WRITTEN,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        if prev & crate::metal::resource::TS_RB_CPU_TS_DST != 0 {
+            if let Some(b) = dst.buffer() {
+                let ptr = b as *const MtlBuffer as usize;
+                if !self.pending_cpu_ts.is_empty()
+                    && self
+                        .pending_cpu_ts
+                        .iter()
+                        .any(|e| Retained::as_ptr(&e.dst_buf) as usize == ptr)
+                {
+                    self.flush_cpu_ts_to_gpu();
+                }
+                if !self.cpu_ts_drain_bufs.contains(&ptr) {
+                    self.cpu_ts_drain_bufs.push(ptr);
+                }
+            }
+        }
+    }
+
+    /// Guard a GPU `copy_timestamp_buffer` read of `heap.timestamp_buffer` against
+    /// any prior deferred CPU timestamp resolves targeting the same backing buffer.
+    #[inline]
+    pub(crate) fn note_gpu_ts_backing_read(&mut self, heap: &crate::metal::query::QueryHeap) {
+        if !heap.cpu_ts_backing.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if let Some(b) = &heap.timestamp_buffer {
+            let ptr = Retained::as_ptr(b) as usize;
+            if !self.pending_cpu_ts.is_empty()
+                && self
+                    .pending_cpu_ts
+                    .iter()
+                    .any(|e| Retained::as_ptr(&e.backing_buf) as usize == ptr)
+            {
+                self.flush_cpu_ts_to_gpu();
+            }
+            if !self.cpu_ts_drain_bufs.contains(&ptr) {
+                self.cpu_ts_drain_bufs.push(ptr);
+            }
+        }
+    }
+
+    /// Materialize all deferred CPU-resolved staged timestamps recorded so far on
+    /// this command list onto the GPU Blit timeline (rare fallback triggered by
+    /// scratch-lease wraparound under pool exhaustion or a conflicting same-list
+    /// GPU readback write / backing-buffer read).
+    pub(crate) fn flush_cpu_ts_to_gpu(&mut self) {
+        let entries = std::mem::take(&mut self.pending_cpu_ts);
+        if entries.is_empty() {
+            return;
+        }
+        let masked = !legacy_barriers() && barrier_masks();
+        if masked {
+            self.end_encoder();
+        } else {
+            match &self.enc {
+                Encoder::Render(e) => {
+                    e.barrierAfterStages_beforeQueueStages_visibilityOptions(
+                        MTLStages::All,
+                        MTLStages::Blit,
+                        MTL4VisibilityOptions::Device,
+                    );
+                }
+                Encoder::Compute(e) => {
+                    self.bar.ts_buf_blit_read = false;
+                    e.barrierAfterStages_beforeQueueStages_visibilityOptions(
+                        MTLStages::All,
+                        MTLStages::Blit,
+                        MTL4VisibilityOptions::Device,
+                    );
+                }
+                Encoder::None => {}
+            }
+            self.end_encoder();
+        }
+        self.bar.has_gpu_work = true;
+        if masked
+            && (self.bar.ts_cb_written || !self.bar.ts_blit_list_synced || self.bar.ts_buf_resolved)
+        {
+            let pre_after = if self.bar.ts_cb_written {
+                MTLStages::All
+            } else {
+                MTLStages::Blit
+            };
+            self.emit_pre_resolve_blit_barrier(pre_after);
+            self.bar.ts_blit_list_synced = true;
+            if pre_after == MTLStages::All {
+                self.bar.ts_cb_written = false;
+            }
+        }
+        let mut seen_ranges: Vec<(u64, u64)> = Vec::with_capacity(entries.len() * 2);
+        for entry in &entries {
+            let heap = entry.lease.heap_retained();
+            let range = objc2_foundation::NSRange::new(entry.scratch_slot as usize, 1);
+            if entry.write_backing {
+                let va = entry.backing_buf.gpuAddress() + entry.backing_off as u64;
+                if masked && seen_ranges.iter().any(|&(lo, hi)| va < hi && lo < va + 8) {
+                    self.emit_pre_resolve_blit_barrier(MTLStages::Blit);
+                    seen_ranges.clear();
+                }
+                seen_ranges.push((va, va + 8));
+                let dst = MTL4BufferRange { bufferAddress: va, length: 8 };
+                stats::inc(&stats::c::q_resolve);
+                unsafe {
+                    self.cb
+                        .resolveCounterHeap_withRange_intoBuffer_waitFence_updateFence(
+                            &heap, range, dst, None, None,
+                        );
+                }
+            }
+            let dst_va = entry.dst_buf.gpuAddress() + entry.dst_off as u64;
+            if masked && seen_ranges.iter().any(|&(lo, hi)| dst_va < hi && lo < dst_va + 8) {
+                self.emit_pre_resolve_blit_barrier(MTLStages::Blit);
+                seen_ranges.clear();
+            }
+            seen_ranges.push((dst_va, dst_va + 8));
+            let dst = MTL4BufferRange { bufferAddress: dst_va, length: 8 };
+            stats::inc(&stats::c::q_resolve);
+            unsafe {
+                self.cb
+                    .resolveCounterHeap_withRange_intoBuffer_waitFence_updateFence(
+                        &heap, range, dst, None, None,
+                    );
+            }
+            if masked {
+                self.bar.ts_resolved_slots.push((
+                    entry.lease.heap_ptr(),
+                    entry.scratch_slot as usize,
+                    entry.scratch_slot as usize + 1,
+                ));
+            }
+        }
+        if masked {
+            let had_non_ts_blit = !self.bar.split_pend.blit_after.is_empty()
+                && !self.bar.split_pend.blit_from_ts_resolve_only;
+            self.bar.ts_buf_resolved = true;
+            self.bar.stage_sync[STAGE_BLIT] = StageSync::default();
+            self.bar.stage_gen[STAGE_BLIT] = self.bar.stage_gen[STAGE_BLIT].wrapping_add(1);
+            self.add_pend(MTLStages::Blit, MTLStages::Blit);
+            if !had_non_ts_blit {
+                self.bar.split_pend.blit_from_ts_resolve_only = true;
+            }
+        } else {
+            self.need_full(FullWhy::Internal);
+        }
+        if let Some(keep) = &self.ts_scratch_keep {
+            let mut k = keep.lock().unwrap();
+            for entry in entries {
+                k.push(entry.lease);
+            }
+        }
+    }
+
     /// Flush all pending staged GPU timestamps from this command list's
     /// exclusively-leased scratch `MTL4CounterHeap` slice into their `QueryHeap`
     /// backing `MTLBuffer`s. Under stage-masked barriers, `ts_scratch_cursor`
@@ -1325,6 +1497,24 @@ impl CommandList {
         }
         self.bar.has_gpu_work = true;
         let pending = std::mem::take(&mut self.pending_staged_ts);
+        if !pending.is_empty() {
+            for p in &pending {
+                let bp = Retained::as_ptr(&p._dst_buf) as usize;
+                if p.heap_cpu_ts_backing.load(std::sync::atomic::Ordering::Acquire)
+                    && !self.cpu_ts_drain_bufs.contains(&bp)
+                {
+                    self.cpu_ts_drain_bufs.push(bp);
+                }
+                if !self.pending_cpu_ts.is_empty() {
+                    let off = p.query_index as usize * 8;
+                    for e in &mut self.pending_cpu_ts {
+                        if Retained::as_ptr(&e.backing_buf) as usize == bp && e.backing_off == off {
+                            e.write_backing = false;
+                        }
+                    }
+                }
+            }
+        }
         if !masked {
             self.ts_scratch_cursor = 0;
         }
@@ -1587,6 +1777,7 @@ impl CommandList {
         let d = dst.buffer().ok_or("resolve destination is not a buffer")?;
         self.placed_access(dst);
         dst.register_ptr();
+        self.note_gpu_readback_write(dst);
         let dst_id = dst as *const Resource as usize;
         let src_ptr = src as *const MtlBuffer as usize;
         if !legacy_barriers() && barrier_masks() {
@@ -1773,6 +1964,7 @@ impl CommandList {
         self.placed_access(dst);
         dst.register_ptr();
         dst.mark_gpu_used();
+        self.note_gpu_readback_write(dst);
         let dst_id = dst as *const Resource as usize;
         let src_ptr = src as *const MtlBuffer as usize;
         self.flush_clears_for(&[dst_id])?;

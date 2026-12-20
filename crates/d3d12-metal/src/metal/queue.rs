@@ -165,6 +165,13 @@ pub struct Queue {
     /// MetalFX `preCommit` calls (or residency updates deferred behind them) never
     /// stall `d3d12-metal-cs`.
     commit_worker: Option<Arc<CommitWorker>>,
+    /// Dedicated lazily-created `MTLSharedEvent` witnessing deferred CPU timestamp
+    /// resolves whenever a guest fence signal is emitted alongside them (cannot be
+    /// advanced by guest `ID3D12Fence::Signal`).
+    ts_witness_ev: OnceLock<Retained<MtlEvent>>,
+    ts_witness_val: AtomicU64,
+    has_unwitnessed_cpu_ts: AtomicBool,
+    ts_unwitnessed: Mutex<Vec<super::query::CommittedCpuTsRecording>>,
 }
 unsafe impl Send for Queue {}
 unsafe impl Sync for Queue {}
@@ -1209,6 +1216,10 @@ impl Queue {
             sync_committing: AtomicBool::new(false),
             async_commit_all,
             commit_worker,
+            ts_witness_ev: OnceLock::new(),
+            ts_witness_val: AtomicU64::new(0),
+            has_unwitnessed_cpu_ts: AtomicBool::new(false),
+            ts_unwitnessed: Mutex::new(Vec::new()),
         })
     }
 
@@ -1317,23 +1328,211 @@ impl Queue {
         }
     }
 
+    /// Attach a monotonically-increasing GPU witness `(ev, val)` to every
+    /// unwitnessed deferred CPU timestamp recording queued on this queue, reusing
+    /// `self.timeline.ev` when it is the sole signal in the batch (zero extra
+    /// `signalEvent` calls) and otherwise prepending `self.ts_witness_ev` before
+    /// the first guest/timeline signal. Caller must hold `self.submit`.
+    #[inline]
+    fn witness_cpu_ts_locked(
+        &self,
+        signals: &mut Vec<(Retained<MtlEvent>, u64)>,
+        final_ev: Option<(&MtlEvent, u64)>,
+    ) {
+        if !self.has_unwitnessed_cpu_ts.load(Ordering::Acquire) {
+            return;
+        }
+        let recordings = {
+            let mut u = self.ts_unwitnessed.lock().unwrap();
+            self.has_unwitnessed_cpu_ts.store(false, Ordering::Release);
+            std::mem::take(&mut *u)
+        };
+        if recordings.is_empty() {
+            return;
+        }
+        let tl_ptr = Retained::as_ptr(&self.timeline.ev);
+        let (ev, val) = if signals.is_empty()
+            && final_ev.is_some_and(|(fe, _)| std::ptr::eq(fe as *const MtlEvent, tl_ptr))
+        {
+            (self.timeline.ev.clone(), final_ev.unwrap().1)
+        } else if final_ev.is_none()
+            && signals.len() == 1
+            && std::ptr::eq(Retained::as_ptr(&signals[0].0), tl_ptr)
+        {
+            (signals[0].0.clone(), signals[0].1)
+        } else {
+            let ev = self
+                .ts_witness_ev
+                .get_or_init(|| {
+                    super::device()
+                        .expect("Metal 4 device")
+                        .dev
+                        .newSharedEvent()
+                        .expect("timestamp witness shared event")
+                })
+                .clone();
+            let wv = self.ts_witness_val.fetch_add(1, Ordering::Relaxed) + 1;
+            signals.insert(0, (ev.clone(), wv));
+            (ev, wv)
+        };
+        super::query::enqueue_witnessed_cpu_ts(ev, val, recordings);
+    }
+
+    #[inline]
+    fn record_cpu_ts_rec_locked(&self, rec: &super::query::CpuTsRecording) {
+        if let Some(committed) = rec.upgrade_for_commit() {
+            self.ts_unwitnessed.lock().unwrap().push(committed);
+            self.has_unwitnessed_cpu_ts.store(true, Ordering::Release);
+        }
+    }
+
+    /// Witness any buffered/unwitnessed deferred CPU timestamp batches across all
+    /// live queues when the scratch pool is momentarily exhausted.
+    pub(crate) fn flush_all_unwitnessed_cpu_ts() {
+        let aq = active_queues().lock().unwrap();
+        for &p in aq.iter() {
+            // SAFETY: `active_queues` lock prevents any listed `Queue` from completing `Drop`.
+            let q = unsafe { &*(p as *const Queue) };
+            if q.has_pending_cbs.load(Ordering::Acquire)
+                || q.has_unwitnessed_cpu_ts.load(Ordering::Acquire)
+            {
+                if let Ok(_g) = q.submit.try_lock() {
+                    if q.has_pending_cbs.load(Ordering::Acquire) {
+                        q.flush_pending_cbs_locked();
+                    }
+                    if q.has_unwitnessed_cpu_ts.load(Ordering::Acquire) {
+                        q.flush_unwitnessed_cpu_ts_signal_locked();
+                    }
+                }
+            }
+        }
+    }
+
+    fn flush_unwitnessed_cpu_ts_signal_locked(&self) {
+        let mut sigs = Vec::new();
+        self.witness_cpu_ts_locked(&mut sigs, None);
+        if sigs.is_empty() {
+            return;
+        }
+        if let Some(cw) = self.use_commit_worker_locked(false, false) {
+            for (ev, val) in sigs {
+                cw.enqueue_signal(ev, val);
+            }
+        } else {
+            for (ev, val) in sigs {
+                self.q.signalEvent_value(ProtocolObject::from_ref(&*ev), val);
+            }
+        }
+    }
+
+    /// Commit any prefix preceding a CB that requires a WAW/RAW CPU-timestamp drain
+    /// and collect deferred CPU timestamp resolves for the remaining retained CBs.
+    /// Caller must hold `self.submit`.
+    fn stage_cpu_ts_retained_locked(
+        &self,
+        cbs: &mut Vec<(Retained<MtlCommandBuffer>, usize)>,
+        has_ml: bool,
+    ) {
+        if !super::query::has_cb_cpu_ts_attachments() {
+            return;
+        }
+        let mut start = 0usize;
+        while start < cbs.len() {
+            if let Some(rec) = super::query::cb_cpu_ts_recording(&cbs[start].0) {
+                if !rec.drain_bufs.is_empty() {
+                    if start > 0 {
+                        let prefix: Vec<_> = cbs.drain(..start).collect();
+                        record_test_commit(prefix.len());
+                        if let Some(cw) = self.use_commit_worker_locked(has_ml, true) {
+                            cw.enqueue_commit(prefix, has_ml);
+                        } else {
+                            let _guard = SyncCommitGuard::enter(self, prefix.len());
+                            commit_retained_cbs(
+                                &self.temporal,
+                                &self.q,
+                                &prefix,
+                                self.kind,
+                                self.is_swapchain_internal,
+                                has_ml,
+                            );
+                        }
+                        start = 0;
+                    }
+                    self.flush_unwitnessed_cpu_ts_signal_locked();
+                    super::query::wait_and_drain_cpu_ts_for_bufs(&rec.drain_bufs);
+                }
+                self.record_cpu_ts_rec_locked(&rec);
+            }
+            start += 1;
+        }
+    }
+
+    /// Same as [`Self::stage_cpu_ts_retained_locked`] for borrowed CB slices inside
+    /// inline `submit_eager`. Caller must hold `self.submit`.
+    fn commit_refs_with_cpu_ts_locked(&self, refs: &[&MtlCommandBuffer], has_ml: bool) {
+        if !super::query::has_cb_cpu_ts_attachments() {
+            record_test_commit(refs.len());
+            commit_cbs(&self.temporal, &self.q, refs, self.kind, self.is_swapchain_internal, has_ml);
+            return;
+        }
+        let mut seg_start = 0usize;
+        for (i, &cb) in refs.iter().enumerate() {
+            if let Some(rec) = super::query::cb_cpu_ts_recording(cb) {
+                if !rec.drain_bufs.is_empty() {
+                    if i > seg_start {
+                        let seg = &refs[seg_start..i];
+                        record_test_commit(seg.len());
+                        commit_cbs(&self.temporal, &self.q, seg, self.kind, self.is_swapchain_internal, has_ml);
+                        seg_start = i;
+                    }
+                    self.flush_unwitnessed_cpu_ts_signal_locked();
+                    super::query::wait_and_drain_cpu_ts_for_bufs(&rec.drain_bufs);
+                }
+                self.record_cpu_ts_rec_locked(&rec);
+            }
+        }
+        if seg_start < refs.len() {
+            let seg = &refs[seg_start..];
+            record_test_commit(seg.len());
+            commit_cbs(&self.temporal, &self.q, seg, self.kind, self.is_swapchain_internal, has_ml);
+        }
+    }
+
     #[inline]
     fn dispatch_commit_locked(&self, mut taken: TakenPendingCbs<'_>) {
         if taken.is_empty() {
             return;
         }
         self.stamp_pending_pass_logs_locked();
-        let n = taken.cbs.len();
-        record_test_commit(n);
         let has_ml = taken.has_ml;
+        self.stage_cpu_ts_retained_locked(&mut taken.cbs, has_ml);
+        let n = taken.cbs.len();
+        if n == 0 {
+            taken.release_pending_accounting();
+            return;
+        }
+        record_test_commit(n);
+        let mut witness_sigs = Vec::new();
+        if self.has_unwitnessed_cpu_ts.load(Ordering::Acquire)
+            && self.ts_unwitnessed.lock().unwrap().len() >= 16
+        {
+            self.witness_cpu_ts_locked(&mut witness_sigs, None);
+        }
         if let Some(cw) = self.use_commit_worker_locked(has_ml, true) {
             let cbs = std::mem::take(&mut taken.cbs);
-            cw.enqueue_commit(cbs, has_ml);
+            if witness_sigs.is_empty() {
+                cw.enqueue_commit(cbs, has_ml);
+            } else {
+                cw.enqueue_commit_and_signals(cbs, witness_sigs, has_ml);
+            }
             taken.release_pending_accounting();
         } else {
             let _sync_guard = SyncCommitGuard::enter(self, n);
             let cbs = taken.into_vec();
             commit_retained_cbs(&self.temporal, &self.q, &cbs, self.kind, self.is_swapchain_internal, has_ml);
+            for (ev, val) in witness_sigs {
+                self.q.signalEvent_value(ProtocolObject::from_ref(&*ev), val);
+            }
         }
     }
 
@@ -1344,17 +1543,23 @@ impl Queue {
     fn dispatch_commit_and_signals_locked(
         &self,
         mut taken: TakenPendingCbs<'_>,
-        signals: Vec<(Retained<MtlEvent>, u64)>,
+        mut signals: Vec<(Retained<MtlEvent>, u64)>,
     ) {
         if taken.is_empty() && signals.is_empty() {
             return;
         }
+        let has_ml = taken.has_ml;
+        if !taken.is_empty() {
+            self.stamp_pending_pass_logs_locked();
+            self.stage_cpu_ts_retained_locked(&mut taken.cbs, has_ml);
+        }
         let n = taken.cbs.len();
         if n > 0 {
-            self.stamp_pending_pass_logs_locked();
             record_test_commit(n);
         }
-        let has_ml = taken.has_ml;
+        if !signals.is_empty() {
+            self.witness_cpu_ts_locked(&mut signals, None);
+        }
         if let Some(cw) = self.use_commit_worker_locked(has_ml, n > 0) {
             let cbs = std::mem::take(&mut taken.cbs);
             cw.enqueue_commit_and_signals(cbs, signals, has_ml);
@@ -1823,7 +2028,7 @@ impl Queue {
             }
         }
         let (v, was_unsignaled) = Self::unpack_timeline_state(self.timeline_state.load(Ordering::Acquire));
-        if !was_unsignaled && logs.is_empty() {
+        if !was_unsignaled && logs.is_empty() && !self.has_unwitnessed_cpu_ts.load(Ordering::Acquire) {
             self.dispatch_commit_and_signals_locked(cbs, sigs);
             return v - 1;
         }
@@ -2076,23 +2281,21 @@ impl Queue {
                     let _sync_guard = SyncCommitGuard::enter(self, total);
                     let pending_vec = pending.into_vec();
                     if pending_vec.is_empty() {
-                        record_test_commit(cbs.len());
-                        commit_cbs(&self.temporal, &self.q, cbs, self.kind, self.is_swapchain_internal, batch_has_ml);
+                        self.commit_refs_with_cpu_ts_locked(cbs, batch_has_ml);
                         SUBMIT_EPOCH.fetch_add(1, Ordering::AcqRel);
                     } else if cbs.is_empty() {
                         let refs: Vec<&MtlCommandBuffer> = pending_vec.iter().map(|(c, _)| &**c).collect();
-                        record_test_commit(refs.len());
-                        commit_cbs(&self.temporal, &self.q, &refs, self.kind, self.is_swapchain_internal, batch_has_ml);
+                        self.commit_refs_with_cpu_ts_locked(&refs, batch_has_ml);
                     } else {
                         let mut combined: Vec<&MtlCommandBuffer> =
                             Vec::with_capacity(pending_vec.len() + cbs.len());
                         combined.extend(pending_vec.iter().map(|(c, _)| &**c));
                         combined.extend_from_slice(cbs);
-                        record_test_commit(combined.len());
-                        commit_cbs(&self.temporal, &self.q, &combined, self.kind, self.is_swapchain_internal, batch_has_ml);
+                        self.commit_refs_with_cpu_ts_locked(&combined, batch_has_ml);
                         SUBMIT_EPOCH.fetch_add(1, Ordering::AcqRel);
                     }
                 }
+                self.witness_cpu_ts_locked(&mut sigs, Some((event, value)));
                 for (ev, sv) in sigs {
                     self.q.signalEvent_value(ProtocolObject::from_ref(&*ev), sv);
                 }
@@ -2610,6 +2813,7 @@ impl Queue {
             || self.is_unsignaled()
             || self.pending_log_count.load(Ordering::Acquire) > 0
             || self.has_deferred_signals.load(Ordering::Acquire)
+            || self.has_unwitnessed_cpu_ts.load(Ordering::Acquire)
         {
             let v = {
                 let _g = self.submit.lock().unwrap();
@@ -2838,6 +3042,7 @@ impl Drop for Queue {
             || self.is_unsignaled()
             || self.pending_log_count.load(Ordering::Acquire) > 0
             || self.has_deferred_signals.load(Ordering::Acquire)
+            || self.has_unwitnessed_cpu_ts.load(Ordering::Acquire)
         {
             let _g = self.submit.lock().unwrap();
             let _ = self.flush_timeline_locked();

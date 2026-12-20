@@ -958,6 +958,13 @@ pub const fn widen_uav0_alias_families(mut m: u32) -> u32 {
     m
 }
 
+/// `Resource::ts_rb_flags` bit: at least one deferred CPU `resolveCounterRange`
+/// has targeted this `READBACK` buffer.
+pub(crate) const TS_RB_CPU_TS_DST: u8 = 1 << 0;
+/// `Resource::ts_rb_flags` bit: at least one GPU copy/resolve has targeted this
+/// `READBACK` buffer (subsequent staged timestamp resolves stay on the GPU path).
+pub(crate) const TS_RB_GPU_WRITTEN: u8 = 1 << 1;
+
 pub struct Resource {
     pub desc: ResourceDesc,
     pub heap: HeapProperties,
@@ -979,6 +986,7 @@ pub struct Resource {
     created_epoch: u64,
     view_epoch: std::sync::atomic::AtomicU64,
     gpu_used: std::sync::atomic::AtomicBool,
+    pub(crate) ts_rb_flags: std::sync::atomic::AtomicU8,
     base_handle_kinds: u32,
     extra_view_kinds: std::sync::atomic::AtomicU32,
     placed_uid: u64,
@@ -1369,6 +1377,7 @@ impl Resource {
             created_epoch: super::queue::submit_epoch(),
             view_epoch: std::sync::atomic::AtomicU64::new(u64::MAX),
             gpu_used: std::sync::atomic::AtomicBool::new(false),
+            ts_rb_flags: std::sync::atomic::AtomicU8::new(0),
             base_handle_kinds,
             extra_view_kinds: std::sync::atomic::AtomicU32::new(0),
             placed_uid: 0,
@@ -1527,6 +1536,7 @@ impl Resource {
             created_epoch: 0,
             view_epoch: std::sync::atomic::AtomicU64::new(0),
             gpu_used: std::sync::atomic::AtomicBool::new(true),
+            ts_rb_flags: std::sync::atomic::AtomicU8::new(0),
             base_handle_kinds,
             extra_view_kinds: std::sync::atomic::AtomicU32::new(0),
             placed_uid,

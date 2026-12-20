@@ -27,7 +27,7 @@ mod exact_binds;
 mod indirect;
 mod metalfx_rt;
 mod native;
-mod opts;
+pub(super) mod opts;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -225,7 +225,11 @@ impl CommandAllocator {
         self.rt_keep.lock().unwrap().clear();
         self.icbs.lock().unwrap().reset();
         self.mfx_fences.lock().unwrap().reset();
-        self.ts_scratch_leases.lock().unwrap().clear();
+        let drained_leases = std::mem::take(&mut *self.ts_scratch_leases.lock().unwrap());
+        if !drained_leases.is_empty() {
+            super::query::drain_ready_cpu_ts_resolves();
+            drop(drained_leases);
+        }
     }
 
     #[cfg(test)]
@@ -319,10 +323,20 @@ pub struct CommandList {
     /// Staged GPU timestamps written into this list's exclusively-leased scratch
     /// `MTL4CounterHeap` slice and awaiting `resolveCounterHeap` into their `QueryHeap` backing buffers.
     pub(super) pending_staged_ts: Vec<super::query::PendingStagedTimestamp>,
+    /// Staged `TIMESTAMP` resolves targeting `READBACK` buffers deferred for CPU
+    /// `MTL4CounterHeap::resolveCounterRange:` after GPU completion of this CB.
+    pub(super) pending_cpu_ts: Vec<super::query::CpuTsResolve>,
+    /// `MTLBuffer` pointers whose in-flight deferred CPU timestamp resolves must
+    /// complete and drain before this command buffer is committed (WAW/RAW guard).
+    pub(super) cpu_ts_drain_bufs: Vec<usize>,
     /// Exclusively-owned scratch `MTL4CounterHeap` slice for staged timestamps on the open recording.
     pub(super) ts_scratch_lease: Option<super::query::TimestampScratchLease>,
     /// Next slot offset within `ts_scratch_lease` (`0..SCRATCH_SLICE_LEN`).
     pub(super) ts_scratch_cursor: usize,
+    /// True once scratch pool exhaustion forced `ts_scratch_cursor` to wrap onto
+    /// the same lease within this recording (disables CPU-deferred resolves for
+    /// the remainder of the recording).
+    pub(super) ts_scratch_wrapped: bool,
     /// Bound `CommandAllocator`'s scratch-lease retention list (transferred on `close()` or lease rollover).
     pub(super) ts_scratch_keep: Option<Arc<Mutex<Vec<super::query::TimestampScratchLease>>>>,
     /// Number of D3D12 `writeTimestampWithGranularity` calls issued on the open encoder
@@ -429,8 +443,11 @@ impl CommandList {
             enc_vis_reset: false,
             enc_vis_used_indices: Vec::new(),
             pending_staged_ts: Vec::new(),
+            pending_cpu_ts: Vec::new(),
+            cpu_ts_drain_bufs: Vec::new(),
             ts_scratch_lease: None,
             ts_scratch_cursor: 0,
+            ts_scratch_wrapped: false,
             ts_scratch_keep: None,
             enc_ts_count: 0,
             predication: None,
@@ -492,6 +509,16 @@ impl CommandList {
         self.has_ml_work
     }
 
+    #[inline]
+    pub(super) fn is_predicated(&self) -> bool {
+        self.predication.is_some()
+    }
+
+    #[inline]
+    pub(super) fn mark_ts_resolved_range(&mut self, heap_ptr: usize, lo: usize, hi: usize) {
+        self.bar.ts_resolved_slots.push((heap_ptr, lo, hi));
+    }
+
     /// Raw pointer identity of the `MTL4CommandAllocator` used for the current/most-recent recording.
     #[inline]
     pub(super) fn alloc_key(&self) -> usize {
@@ -523,8 +550,11 @@ impl CommandList {
                 // its internal `HeapUsageTable` across `beginCommandBufferWithAllocator:` reuse,
                 // crashing in `preCommit:` if any previously-resident heap has since been freed.
                 if let Some(fresh) = super::device().and_then(|d| d.dev.newCommandBuffer()) {
-                    if !busy.cbs.contains(cur_cb_ptr) && crate::mesh::has_active_mesh_icbs() {
-                        crate::mesh::release_mesh_icbs_for_cb(cur_cb_ptr);
+                    if !busy.cbs.contains(cur_cb_ptr) {
+                        super::query::clear_cb_cpu_ts(&self.cb);
+                        if crate::mesh::has_active_mesh_icbs() {
+                            crate::mesh::release_mesh_icbs_for_cb(cur_cb_ptr);
+                        }
                     }
                     self.cb = fresh;
                 } else if busy.cbs.contains(cur_cb_ptr) {
@@ -580,11 +610,27 @@ impl CommandList {
                     crate::mesh::release_mesh_icbs_for_cb(Retained::as_ptr(&self.cb) as usize);
                 }
             }
-        } else if self.alloc_key != 0 && sv {
-            if let Some(fresh) = super::device().and_then(|d| d.dev.newCommandBuffer()) {
-                self.cb = fresh;
+            if super::query::has_cb_cpu_ts_attachments() {
+                for c in &self.spare_cbs {
+                    if !busy.cbs.contains(Retained::as_ptr(c) as usize) {
+                        super::query::clear_cb_cpu_ts(c);
+                    }
+                }
+            }
+        } else {
+            if super::query::has_cb_cpu_ts_attachments() {
+                for c in &self.spare_cbs {
+                    super::query::clear_cb_cpu_ts(c);
+                }
+            }
+            if self.alloc_key != 0 && sv {
+                if let Some(fresh) = super::device().and_then(|d| d.dev.newCommandBuffer()) {
+                    super::query::clear_cb_cpu_ts(&self.cb);
+                    self.cb = fresh;
+                }
             }
         }
+        super::query::clear_cb_cpu_ts(&self.cb);
         self.native_view_chunks = super::native::begin(&mut self.cb)?;
         self.copy_pass = None;
         self.native_checks = None;
@@ -650,8 +696,11 @@ impl CommandList {
         self.enc_vis_reset = false;
         self.enc_vis_used_indices.clear();
         self.pending_staged_ts.clear();
+        self.pending_cpu_ts.clear();
+        self.cpu_ts_drain_bufs.clear();
         self.ts_scratch_lease = None;
         self.ts_scratch_cursor = 0;
+        self.ts_scratch_wrapped = false;
         self.enc_ts_count = 0;
         self.set_predication(None);
         self.gfx = GfxState::default();
@@ -712,7 +761,7 @@ impl CommandList {
         }
         self.write_timestamp(heap, slot)?;
         self.timing_barrier(MTLStages::All, MTLStages::Blit)?;
-        self.resolve_timestamps(heap, slot, 1, readback, u64::from(slot) * 8)?;
+        self.resolve_timestamps_gpu(heap, slot, 1, readback, u64::from(slot) * 8)?;
         self.end_encoder(); // Staged timestamp heaps finish the resolve with a buffer copy.
         self.timing_barrier(MTLStages::Blit, MTLStages::All)
     }
@@ -748,6 +797,11 @@ impl CommandList {
         let mut result = self.flush_clears(&stats::c::cf_close, |_| true)
             .and_then(|()| self.flush_depth_handoff());
         self.flush_pending_mfx_wait_fence_on_close();
+        if !self.pending_cpu_ts.is_empty() && self.ts_scratch_keep.is_none() {
+            // Without an allocator lease list, weak attachment handles would expire at
+            // close; materialize onto the GPU timeline instead.
+            self.flush_cpu_ts_to_gpu();
+        }
         if !self.pending_staged_ts.is_empty() {
             self.flush_staged_timestamps();
         }
@@ -803,6 +857,13 @@ impl CommandList {
                 std::mem::swap(&mut self.cb, &mut segment.cb);
             }
             super::temporal_queue::attach_recording(&self.cb, std::mem::take(&mut self.temporal_segments));
+        }
+        if !self.pending_cpu_ts.is_empty() || !self.cpu_ts_drain_bufs.is_empty() {
+            super::query::attach_cb_cpu_ts(
+                &self.cb,
+                std::mem::take(&mut self.pending_cpu_ts),
+                std::mem::take(&mut self.cpu_ts_drain_bufs),
+            );
         }
         if let Some(mut checks) = self.native_checks.take() {
             if let Some(e) = &checks.error {

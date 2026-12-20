@@ -1923,6 +1923,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["port-loader", "port-manifest", "win32-rt"],
     },
     KnobSpec {
+        name: "PORT_CPU_TS_RESOLVE",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "1",
+        description: "Resolve same-list staged TIMESTAMP queries targeting READBACK buffers on the CPU via MTL4CounterHeap::resolveCounterRange once witnessed complete on the GPU (default 1; set 0 to force GPU resolve).",
+        affects_aot_key: false,
+        crates: &["d3d12-metal"],
+    },
+    KnobSpec {
         name: "PORT_CRASH_DIR",
         aliases: &["AW2_CRASH_DIR"],
         kind: KnobType::Path,

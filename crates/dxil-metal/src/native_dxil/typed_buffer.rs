@@ -245,6 +245,20 @@ pub(super) fn preamble() -> &'static str {
         writeln!(s, "inline uint prefix(ulong m) {{ return uint(m >> {TEX_VIEW_OFFSET}) & {TEX_VIEW_MASK}u; }}").unwrap();
         writeln!(s, "inline uint mapping(ulong m) {{ return uint(m >> {SWIZZLE_OFFSET}) & {SWIZZLE_MASK}u; }}").unwrap();
         writeln!(s, "constant uint identity = {DEFAULT_SWIZZLE}u;").unwrap();
+        writeln!(
+            s,
+            "constant uint native_hi = 1u << {};",
+            TYPED_BUFFER_OFFSET - 32
+        )
+        .unwrap();
+        writeln!(
+            s,
+            "constexpr uint sw_hi(uint f) {{ return (f << {}) | (identity << {}) | (1u << {}); }}",
+            SW_FORMAT_OFFSET - 32,
+            SWIZZLE_OFFSET - 32,
+            TYPED_BUFFER_OFFSET - 32,
+        )
+        .unwrap();
         s.push_str("enum : uint {\n");
         for (fmt, _) in formats() {
             writeln!(s, "{fmt:?} = {}u,", fmt as u32).unwrap();

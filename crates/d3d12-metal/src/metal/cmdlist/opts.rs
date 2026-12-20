@@ -148,8 +148,8 @@ pub(crate) fn opt_fast_bind_pso_env() -> bool {
 }
 
 // Core barrier & render-pass mode env readers (internal to cmdlist).
-opt_default_on!(pub(super) barrier_masks, "AW2_BARRIER_MASKS");
-opt_default_off_nonzero!(pub(super) legacy_barriers, "AW2_LEGACY_BARRIERS");
+opt_default_on!(pub(crate) barrier_masks, "AW2_BARRIER_MASKS");
+opt_default_off_nonzero!(pub(crate) legacy_barriers, "AW2_LEGACY_BARRIERS");
 opt_default_off_nonzero!(pub(super) rp_discard, "AW2_RP_DISCARD");
 opt_default_on!(pub(super) barrier_r2r_elide, "AW2_BARRIER_R2R_ELIDE");
 opt_default_on!(pub(super) barrier_tight_stages, "AW2_BARRIER_TIGHT_STAGES");

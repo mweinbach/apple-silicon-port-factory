@@ -320,6 +320,10 @@ fn compat_typed_buffer_drops_terminal_fence_and_marks_slow_helpers_cold() {
         .unwrap();
         assert!(t.msl.contains("noinline, cold"));
         assert!(t.msl.contains("__attribute__((always_inline)) inline uint stride("));
+        assert!(t.msl.contains("constexpr uint sw_hi(uint f)"));
+        assert!(t.msl.contains("unpack_unorm4x8_to_float("));
+        assert!(t.msl.contains("load_sw_fast("));
+        assert!(t.msl.contains("store_sw_fast("));
         assert!(
             t.msl.lines().any(|l| l.contains("pf_tb::store(") && !l.trim_end().ends_with(", false);")),
             "expected non-terminal read-after-write typed-buffer store to keep fence:\n{}",
@@ -368,6 +372,36 @@ fn compat_typed_buffer_drops_terminal_fence_and_marks_slow_helpers_cold() {
         plan.terminal_texture_writes.contains(&store_loc),
         "expected terminal typed-buffer store at {store_loc} to be recorded"
     );
+    // Verify the upper-word fast-path tag constants match buffer_metadata/buffer_metadata_sw.
+    let expected_native_hi = (buffer_metadata(0, 0, true) >> 32) as u32;
+    assert_eq!(expected_native_hi, 1u32 << (TYPED_BUFFER_OFFSET - 32));
+    for fmt in [
+        R32Uint,
+        R16Uint,
+        R32G32B32Uint,
+        R32Sint,
+        R16Sint,
+        R32G32B32Sint,
+        R32Float,
+        R32G32B32Float,
+        R8G8B8A8Unorm,
+        R10G10B10A2Unorm,
+    ] {
+        let sw_hi = ((fmt as u32) << (SW_FORMAT_OFFSET - 32))
+            | (DEFAULT_SWIZZLE << (SWIZZLE_OFFSET - 32))
+            | (1u32 << (TYPED_BUFFER_OFFSET - 32));
+        assert_eq!(
+            sw_hi,
+            (buffer_metadata_sw(128, fmt, DEFAULT_SWIZZLE) >> 32) as u32,
+            "sw_hi mismatch for {fmt:?}"
+        );
+        assert_ne!(sw_hi, expected_native_hi);
+        // Non-identity swizzle must not collide with sw_hi.
+        assert_ne!(sw_hi, (buffer_metadata_sw(128, fmt, 0) >> 32) as u32);
+    }
+    // Strict profile keeps compat=false on pf_tb::load/store call sites.
+    let strict = native_dxil::translate(&CompileRequest::new(bytes, Some(&root), &opts)).unwrap();
+    assert!(!strict.msl.contains(", true);"));
 }
 
 #[test]
@@ -504,9 +538,15 @@ fn compile_typed_libraries() {
         {
             let root =
                 RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());
-            let t =
-                native_dxil::translate(&CompileRequest::new(bytes, Some(&root), &opts)).unwrap();
-            tools.compile(&t.msl).unwrap();
+            for profile in [native_dxil::Profile::Strict, native_dxil::Profile::Compat] {
+                let t = native_dxil::translate_with_profile(
+                    &CompileRequest::new(bytes, Some(&root), &opts),
+                    profile,
+                    false,
+                )
+                .unwrap();
+                tools.compile(&t.msl).unwrap();
+            }
         }
     }
 }
