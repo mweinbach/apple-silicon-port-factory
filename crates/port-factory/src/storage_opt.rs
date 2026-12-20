@@ -19,6 +19,8 @@
 //!    keeping `crates/` 100% game-agnostic.
 
 use anyhow::{bail, Context, Result};
+mod estimate;
+pub use estimate::estimate_storage;
 use bink2_codec::hevc_container::{
     transcode_bink2_to_kb2v, HevcTranscodeOptions, TranscodeOutcome,
 };
@@ -155,6 +157,63 @@ impl Default for StorageOptOptions {
 }
 
 impl StorageOptOptions {
+    pub fn ios_profile(name: &str) -> Result<Self> {
+        let profile = match name {
+            "full" => StorageOptProfile::None,
+            "balanced" => StorageOptProfile::High,
+            "compact" => StorageOptProfile::Compact,
+            _ => bail!("expected --profile full|balanced|compact"),
+        };
+        let mut opts = Self::from_profile(profile);
+        // Named profiles never invoke an external archive repacker.
+        opts.repack_archives = false;
+        Ok(opts)
+    }
+
+    fn omit(&self, rel: &Path) -> bool {
+        let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".dll")
+            && (lower.starts_with("oo2core_")
+                || lower.contains("zstd")
+                || lower.contains("lz4")
+                || self.keep_dlls.contains(&lower))
+        {
+            return false;
+        }
+        if self.strip_unused_dlls
+            && (macos_installer(rel)
+                || match &self.routing {
+                    Some(routing) => routing.should_strip_pc_dll(name, &self.keep_dlls),
+                    None => should_strip_pc_dll(name, &self.keep_dlls),
+                })
+        {
+            return true;
+        }
+        // Only well-defined loose localization formats. Never prune an
+        // arbitrary directory just because its name resembles a locale.
+        if let Some(lang) = &self.keep_lang {
+            if lower.ends_with(".locres") || lower.ends_with(".mo") {
+                let parts: Vec<_> = rel.iter().filter_map(|p| p.to_str()).collect();
+                for pair in parts.windows(2) {
+                    if pair[0].eq_ignore_ascii_case("localization")
+                        || pair[0].eq_ignore_ascii_case("locale")
+                    {
+                        let code = pair[1].split(['-', '_']).next().unwrap_or("");
+                        if code.len() == 2 && code.bytes().all(|c| c.is_ascii_alphabetic()) {
+                            return !lang
+                                .split(['-', '_'])
+                                .next()
+                                .unwrap_or("")
+                                .eq_ignore_ascii_case(code);
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn from_profile(profile: StorageOptProfile) -> Self {
         let jobs = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 8))
@@ -269,6 +328,7 @@ impl StorageOptOptions {
 #[derive(Debug, Clone, Default)]
 pub struct StorageOptReport {
     pub files_copied: usize,
+    pub other_files_pruned: usize,
     pub dlls_stripped: usize,
     pub dll_bytes_saved: u64,
     pub videos_transcoded: usize,
@@ -398,6 +458,19 @@ fn mip_byte_size(w: u32, h: u32, is_bc: bool, bpe: u32) -> (u32, usize) {
 /// Returns `None` if the texture is already within `max_dim`, has `<= 1` mip level, is a
 /// cubemap / 3D volume / array texture, or uses an unrecognized format.
 pub fn cap_dds_mipmaps(bytes: &[u8], max_dim: u32) -> Option<DdsCapResult> {
+    let (mut result, hdr_len, new_pitch_or_linear) = dds_plan(bytes, bytes.len(), max_dim)?;
+    let mut out = Vec::with_capacity(bytes.len() - result.bytes_dropped);
+    out.extend_from_slice(&bytes[..hdr_len]);
+    out.extend_from_slice(&bytes[hdr_len + result.bytes_dropped..]);
+    out[12..16].copy_from_slice(&result.new_height.to_le_bytes());
+    out[16..20].copy_from_slice(&result.new_width.to_le_bytes());
+    out[20..24].copy_from_slice(&new_pitch_or_linear.to_le_bytes());
+    out[28..32].copy_from_slice(&result.new_mips.to_le_bytes());
+    result.bytes = out;
+    Some(result)
+}
+
+fn dds_plan(bytes: &[u8], file_len: usize, max_dim: u32) -> Option<(DdsCapResult, usize, u32)> {
     if max_dim == 0 || bytes.len() < 128 || &bytes[0..4] != b"DDS " {
         return None;
     }
@@ -416,7 +489,7 @@ pub fn cap_dds_mipmaps(bytes: &[u8], max_dim: u32) -> Option<DdsCapResult> {
     }
 
     let (hdr_len, is_bc, bpe) = dds_format_metrics(bytes)?;
-    let payload = bytes.get(hdr_len..)?;
+    let payload_len = file_len.checked_sub(hdr_len)?;
 
     let mut w = orig_width;
     let mut h = orig_height;
@@ -442,31 +515,24 @@ pub fn cap_dds_mipmaps(bytes: &[u8], max_dim: u32) -> Option<DdsCapResult> {
         return None;
     }
     let (new_pitch_or_linear, new_top_sz) = mip_byte_size(w, h, is_bc, bpe);
-    if bytes_dropped + new_top_sz > payload.len() {
+    if bytes_dropped.checked_add(new_top_sz)? > payload_len {
         return None;
     }
-
-    let mut out = Vec::with_capacity(hdr_len + (payload.len() - bytes_dropped));
-    out.extend_from_slice(&bytes[..hdr_len]);
-    out.extend_from_slice(&payload[bytes_dropped..]);
-
-    // Update DDS_HEADER fields: dwHeight (+12), dwWidth (+16), dwPitchOrLinearSize (+20), dwMipMapCount (+28).
-    out[12..16].copy_from_slice(&h.to_le_bytes());
-    out[16..20].copy_from_slice(&w.to_le_bytes());
-    out[20..24].copy_from_slice(&new_pitch_or_linear.to_le_bytes());
-    out[28..32].copy_from_slice(&rem_mips.to_le_bytes());
-
-    Some(DdsCapResult {
-        bytes: out,
-        orig_width,
-        orig_height,
-        new_width: w,
-        new_height: h,
-        orig_mips,
-        new_mips: rem_mips,
-        mips_dropped,
-        bytes_dropped,
-    })
+    Some((
+        DdsCapResult {
+            bytes: Vec::new(),
+            orig_width,
+            orig_height,
+            new_width: w,
+            new_height: h,
+            orig_mips,
+            new_mips: rem_mips,
+            mips_dropped,
+            bytes_dropped,
+        },
+        hdr_len,
+        new_pitch_or_linear,
+    ))
 }
 
 fn find_or_build_repacker(workspace_root: Option<&Path>, bin_name: &str) -> Result<PathBuf> {
@@ -600,13 +666,14 @@ pub fn optimize_game_assets(
 
     for (sp, rel, len) in all_files {
         report.total_bytes_before = report.total_bytes_before.saturating_add(len);
-        let fname = rel.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let strip_dll = opts.strip_unused_dlls
-            && match &opts.routing {
-                Some(routing) => routing.should_strip_pc_dll(fname, &opts.keep_dlls),
-                None => should_strip_pc_dll(fname, &opts.keep_dlls),
-            };
-        if strip_dll {
+        if opts.omit(&rel) {
+            if !rel
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("dll"))
+            {
+                report.other_files_pruned += 1;
+                continue;
+            }
             report.dlls_stripped += 1;
             report.dll_bytes_saved = report.dll_bytes_saved.saturating_add(len);
             continue;
@@ -827,6 +894,9 @@ pub fn format_storage_opt_report(r: &StorageOptReport, opts: &StorageOptOptions)
         if opts.dry_run { ", dry-run" } else { "" }
     ));
     s.push_str(&format!("  Loose Files Staged : {}\n", r.files_copied));
+    if r.other_files_pruned > 0 {
+        s.push_str(&format!("  Other files pruned : {}\n", r.other_files_pruned));
+    }
     if r.dlls_stripped > 0 {
         s.push_str(&format!(
             "  PC DLLs Stripped   : {} (-{:.1} MB)\n",

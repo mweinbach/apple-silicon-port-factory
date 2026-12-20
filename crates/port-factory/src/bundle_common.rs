@@ -1649,6 +1649,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn macos_payload_clone_and_existing_file_fallback() {
+        let t = TempDirGuard::create_unique("mac-clone").unwrap();
+        let src = t.path().join("src");
+        let dst = t.path().join("Game");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("data.pak"), b"untouched").unwrap();
+        copy_macos_payload(&src, &dst).unwrap();
+        fs::write(dst.join("data.pak"), b"edit").unwrap();
+        assert_eq!(fs::read(src.join("data.pak")).unwrap(), b"untouched");
+        copy_macos_payload(&src, &dst).unwrap();
+        assert_eq!(fs::read(dst.join("data.pak")).unwrap(), b"untouched");
+    }
+
+    #[test]
     fn temp_dir_guard_cleans_up_on_drop() {
         let path = {
             let guard = TempDirGuard::create_unique("port-factory-common-test").unwrap();
