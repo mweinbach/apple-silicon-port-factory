@@ -213,32 +213,7 @@ pub fn run_launcher(opts: LauncherOptions) -> Result<()> {
 
 /// Package a double-clickable `Port Factory.app` bundle that launches this interactive UI.
 pub fn build_launcher_app_bundle(workspace_root: &Path, out_app: &Path) -> Result<PathBuf> {
-    let build = Command::new("cargo")
-        .current_dir(workspace_root)
-        .args([
-            "build",
-            "--release",
-            "--target",
-            "aarch64-apple-darwin",
-            "-p",
-            "port-factory",
-            "--bin",
-            "port-factory",
-        ])
-        .status()
-        .context("building release port-factory binary")?;
-    if !build.success() {
-        bail!("cargo build --release -p port-factory failed (status {build})");
-    }
-
-    let pf_bin = [
-        workspace_root.join("target/aarch64-apple-darwin/release/port-factory"),
-        workspace_root.join("target/release/port-factory"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())
-    .context("built port-factory release binary not found")?;
-
+    let pf_bin = crate::bundle_common::build_release_binary(workspace_root, "port-factory")?;
     let contents = out_app.join("Contents");
     let macos = contents.join("MacOS");
     let resources = contents.join("Resources");
@@ -251,51 +226,64 @@ pub fn build_launcher_app_bundle(workspace_root: &Path, out_app: &Path) -> Resul
         contents.join("Info.plist"),
         generate_info_plist("Port Factory", "PortFactoryLauncher", "1"),
     )?;
-    fs::copy(&pf_bin, macos.join("port-factory"))?;
+    let launcher = macos.join("PortFactoryLauncher");
+    fs::copy(pf_bin, &launcher)?;
+    set_executable_mode(&launcher)?;
+    fs::write(
+        resources.join("factory-root"),
+        workspace_root.canonicalize()?.to_string_lossy().as_bytes(),
+    )?;
+    #[cfg(target_os = "macos")]
+    {
+        let sign_id = resolve_macos_codesign_identity(None)?;
+        let sign_opts = MacOsSignOptions::for_identity(&sign_id);
+        codesign_macos_target(out_app, &sign_opts, None, true)?;
+    }
+    Ok(out_app.to_path_buf())
+}
 
-    // Compile a lightweight native ARM64 launcher that reuses an already-running local
-    // launcher server or starts `port-factory launcher` cleanly in the background.
-    let ws_canon = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
-    let launcher_rs = resources.join("launcher_main.rs");
-    let launcher_src = format!(
-        r#"fn main() {{
-    use std::io::{{Read, Write}};
+/// Finder entry point for the legacy local web launcher.
+pub fn open_launcher_app(exe: &Path) -> Result<()> {
     use std::net::TcpStream;
-    use std::path::PathBuf;
-    use std::process::{{Command, Stdio}};
-    use std::time::Duration;
-
-    let current_exe = std::env::current_exe().expect("current_exe");
-    let macos_dir = current_exe.parent().expect("Contents/MacOS");
-    let pf_bin = macos_dir.join("port-factory");
-    let ws = std::env::var("PORT_FACTORY_WORKSPACE").unwrap_or_else(|_| {ws_str:?}.to_string());
-
+    let root = match crate::runtime_sdk::env_path("PORT_RUNTIME_SDK")
+        .or_else(|| crate::runtime_sdk::env_path("PORT_FACTORY_WORKSPACE"))
+    {
+        Some(path) => path,
+        None => fs::read_to_string(
+            exe.parent()
+                .context("missing MacOS directory")?
+                .join("../Resources/factory-root"),
+        )?
+        .into(),
+    };
     let port: u16 = std::env::var("PORT_FACTORY_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(7420);
-    let url = format!("http://127.0.0.1:{{port}}/");
+    let url = format!("http://127.0.0.1:{port}/");
 
-    let is_alive = |p: u16| -> bool {{
+    let is_alive = |p: u16| -> bool {
         let Ok(mut s) = TcpStream::connect_timeout(
             &std::net::SocketAddr::from(([127, 0, 0, 1], p)),
             Duration::from_millis(200),
-        ) else {{
+        ) else {
             return false;
-        }};
+        };
         let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
-        if s.write_all(b"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").is_err() {{
+        if s.write_all(b"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .is_err()
+        {
             return false;
-        }}
+        }
         let mut resp = String::new();
         let _ = s.read_to_string(&mut resp);
         resp.contains("port-factory-ok")
-    }};
+    };
 
-    if is_alive(port) {{
+    if is_alive(port) {
         let _ = Command::new("/usr/bin/open").arg(&url).status();
-        return;
-    }}
+        return Ok(());
+    }
 
     let log_dir = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -304,51 +292,24 @@ pub fn build_launcher_app_bundle(workspace_root: &Path, out_app: &Path) -> Resul
     let _ = std::fs::create_dir_all(&log_dir);
     let log_file = std::fs::File::create(log_dir.join("launcher.log")).ok();
 
-    let mut cmd = Command::new(&pf_bin);
-    cmd.args(["launcher", "--workspace", &ws, "--port", &port.to_string()]);
-    if let Some(f) = log_file {{
-        if let Ok(f2) = f.try_clone() {{
+    let flag = if crate::runtime_sdk::is_sdk(&root) {
+        "--runtime-sdk"
+    } else {
+        "--workspace"
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg("launcher")
+        .arg(flag)
+        .arg(root)
+        .arg("--port")
+        .arg(port.to_string());
+    if let Some(f) = log_file {
+        if let Ok(f2) = f.try_clone() {
             cmd.stdout(Stdio::from(f)).stderr(Stdio::from(f2));
-        }}
-    }}
-    let _ = cmd.spawn();
-}}
-"#,
-        ws_str = ws_canon.to_string_lossy()
-    );
-    fs::write(&launcher_rs, launcher_src)?;
-
-    let launcher_bin = macos.join("PortFactoryLauncher");
-    let compile = Command::new("rustc")
-        .args([
-            "--edition=2021",
-            "-C",
-            "opt-level=2",
-            &launcher_rs.to_string_lossy(),
-            "-o",
-            &launcher_bin.to_string_lossy(),
-        ])
-        .status()
-        .context("compiling PortFactoryLauncher executable")?;
-    if !compile.success() {
-        bail!("rustc failed compiling {}", launcher_bin.display());
+        }
     }
-
-    for bin in [&launcher_bin, &macos.join("port-factory")] {
-        let _ = set_executable_mode(bin);
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        // Sign nested helper binaries first, then sign the `.app` bundle once (signing the
-        // bundle signs `CFBundleExecutable` and seals `CodeResources` in a single pass).
-        let sign_id = resolve_macos_codesign_identity(None)?;
-        let sign_opts = MacOsSignOptions::for_identity(&sign_id);
-        codesign_macos_target(&macos.join("port-factory"), &sign_opts, None, true)?;
-        codesign_macos_target(out_app, &sign_opts, None, true)?;
-    }
-
-    Ok(out_app.to_path_buf())
+    cmd.spawn()?;
+    Ok(())
 }
 
 // ============================================================================
@@ -847,7 +808,14 @@ fn spawn_pf_job(state: &Arc<SharedState>, title: &str, args: Vec<String>) -> u64
     thread::spawn(move || {
         let mut cmd = Command::new(&st.self_exe);
         cmd.current_dir(&st.workspace_root)
-            .env("PORT_FACTORY_WORKSPACE", &st.workspace_root)
+            .env(
+                if crate::runtime_sdk::is_sdk(&st.workspace_root) {
+                    "PORT_RUNTIME_SDK"
+                } else {
+                    "PORT_FACTORY_WORKSPACE"
+                },
+                &st.workspace_root,
+            )
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -965,7 +933,12 @@ fn launch_in_macos_terminal(
         now_unix()
     ));
     let mut cmd_line = format!(
-        "PORT_FACTORY_WORKSPACE={} {}",
+        "{}={} {}",
+        if crate::runtime_sdk::is_sdk(workspace_root) {
+            "PORT_RUNTIME_SDK"
+        } else {
+            "PORT_FACTORY_WORKSPACE"
+        },
         shell_quote(&workspace_root.to_string_lossy()),
         shell_quote(&self_exe.to_string_lossy())
     );

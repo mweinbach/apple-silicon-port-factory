@@ -192,7 +192,7 @@ fn rejects_inconsistent_options_tools_and_manifests_without_publishing() {
 }
 
 #[test]
-#[ignore = "build the matching port-runner and libport_loader.a beside port-factory first. Needs Xcode, rustc, signing and Metal 4"]
+#[ignore = "build the matching port-runner and libport_loader.a beside port-factory first. Needs Xcode, signing and Metal 4"]
 fn relocates_and_signs_without_cargo_or_workspace_access() {
     let tmp = make_temp_dir("kit-relocated");
     let dir = tmp.0.canonicalize().unwrap();
@@ -201,7 +201,7 @@ fn relocates_and_signs_without_cargo_or_workspace_access() {
     let cwd = dir.join("empty");
     fs::create_dir(&kit).unwrap();
     fs::create_dir(&cwd).unwrap();
-    let inputs = ["port-factory", "port-runner", "libport_loader.a"];
+    let inputs = ["port-factory", "port-game-launcher", "port-runner", "libport_loader.a"];
     for name in inputs {
         fs::copy(Path::new(FACTORY).with_file_name(name), kit.join(name)).unwrap();
     }
@@ -215,7 +215,7 @@ fn relocates_and_signs_without_cargo_or_workspace_access() {
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
         cmd.current_dir(&cwd)
             .env_clear()
-            .env("PATH", env::var_os("PATH").unwrap())
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("HOME", &dir)
             .env("CFFIXED_USER_HOME", &dir)
             .env("TMPDIR", &dir)
@@ -227,17 +227,11 @@ fn relocates_and_signs_without_cargo_or_workspace_access() {
                 "-p",
                 r#"(version 1) (allow default)
                     (deny file-read* (subpath (param "ROOT")))
-                    (deny process-exec (regex #"/cargo$"))
+                    (deny process-exec (regex #"/(cargo|rustc|python3[^/]*)$"))
                     (deny network-outbound (remote ip "*:*"))"#,
             ]);
-        // Keep rustc usable when it is a rustup shim under the caller's HOME.
-        if let Some(home) = env::var_os("HOME") {
-            cmd.env("RUSTUP_HOME", Path::new(&home).join(".rustup"));
-        }
-        for key in ["RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "DEVELOPER_DIR"] {
-            if let Some(value) = env::var_os(key) {
-                cmd.env(key, value);
-            }
+        if let Some(value) = env::var_os("DEVELOPER_DIR") {
+            cmd.env("DEVELOPER_DIR", value);
         }
         cmd
     };

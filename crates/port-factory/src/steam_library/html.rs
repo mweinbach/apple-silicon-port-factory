@@ -43,11 +43,11 @@ pub fn write_steam_browser_html(report: &SteamLibraryScanReport, out_path: &Path
             .and_then(|s| s.to_str())
             .unwrap_or("macOS Bundle");
         let cmd_app = format!(
-            "cargo opsdb -- steam-convert {} --format app",
+            "port-factory steam-convert {} --format app",
             g.app_id
         );
         let cmd_aot = format!(
-            "cargo opsdb -- steam-convert {} --format aot-crate",
+            "port-factory steam-convert {} --format aot-crate",
             g.app_id
         );
         installed_rows.push_str(&format!(
@@ -104,7 +104,7 @@ pub fn write_steam_browser_html(report: &SteamLibraryScanReport, out_path: &Path
         };
         let hours = (o.playtime_minutes as f64) / 60.0;
         let dl_cmd = format!(
-            "cargo opsdb -- steam-download {} && cargo opsdb -- steam-convert {} --format app",
+            "port-factory steam-download {} && port-factory steam-convert {} --format app",
             o.app_id, o.app_id
         );
         owned_rows.push_str(&format!(

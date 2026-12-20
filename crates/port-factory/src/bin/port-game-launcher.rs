@@ -1,19 +1,16 @@
-mod bundle_paths {
-__BUNDLE_PATHS__
-}
+#[path = "../launcher_metadata.rs"]
+mod launcher_metadata;
+use port_manifest::bundle_paths;
 
-fn main() {
-    let current_exe = std::env::current_exe().expect("resolve current_exe");
-    let vulkan_package: &str = __VULKAN_PACKAGE_DEBUG__;
-    let direct_vulkan = !vulkan_package.is_empty();
-    let current_exe = if direct_vulkan {
-        current_exe.canonicalize().expect("resolve signed Vulkan launcher")
-    } else {
-        current_exe
-    };
+fn main() -> anyhow::Result<()> {
+    let current_exe = std::env::current_exe()?.canonicalize()?;
     let macos_dir = current_exe.parent().expect("Contents/MacOS");
     let contents_dir = macos_dir.parent().expect("Contents");
     let resources_dir = contents_dir.join("Resources");
+    let meta: launcher_metadata::LauncherMetadata =
+        serde_json::from_slice(&std::fs::read(resources_dir.join("launcher.json"))?)?;
+    let vulkan_package = meta.vulkan.as_str();
+    let direct_vulkan = !vulkan_package.is_empty();
     let frameworks_dir = contents_dir.join("Frameworks");
 
     let bundled_manifest = resources_dir.join("game.toml");
@@ -23,32 +20,42 @@ fn main() {
     let bundled_msc = frameworks_dir.join("libmetalirconverter.dylib");
     let bundled_dxilconv = frameworks_dir.join("libdxilconv.dylib");
     let bundled_moltenvk = frameworks_dir.join("libMoltenVK.dylib");
-    let shader_namespace: &str = __SHADER_NAMESPACE_DEBUG__;
-    let shader_compiler: &str = __SHADER_COMPILER_DEBUG__;
-    let shader_profile: &str = __SHADER_PROFILE_DEBUG__;
+    let shader_namespace: &str = meta.namespace.as_str();
+    let shader_compiler: &str = meta.compiler.as_str();
+    let shader_profile: &str = meta.profile.as_str();
     let precompiled = !shader_namespace.is_empty() || direct_vulkan;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--aot-info") {
         println!(
             "=== Native ARM64 Game Bundle Launcher: {} ===",
-            __CLEAN_TITLE_DEBUG__
+            meta.title.as_str()
         );
-        println!("  Store                  : {}", __STORE_DEBUG__);
-        println!("  AppID                  : {}", __APP_ID_DEBUG__);
-        println!("  Steam AppID            : {}", __STEAM_APP_ID_DEBUG__);
-        println!("  Original PE Executable : {}", __EXE_REL_DEBUG__);
-        println!("  Preferred ImageBase    : 0x__IMAGE_BASE_HEX__ (SizeOfImage: 0x__SIZE_OF_IMAGE_HEX__)");
-        println!("  Signed ARM64 Modules   : __STATIC_AOT_MODULES__");
-        println!("  AOT Dylib Functions    : __AOT_FN_COUNT__");
-        println!("  AOT Dylib              : {}", __AOT_DYLIB_NAME_DEBUG__);
+        println!("  Store                  : {}", meta.store.as_str());
+        println!("  AppID                  : {}", meta.app_id.as_str());
+        println!("  Steam AppID            : {}", meta.steam_id.as_str());
+        println!("  Original PE Executable : {}", meta.exe_rel.as_str());
+        println!(
+            "  Preferred ImageBase    : 0x{:016X} (SizeOfImage: 0x{:08X})",
+            meta.image_base, meta.size_of_image
+        );
+        println!("  Signed ARM64 Modules   : {}", meta.static_modules);
+        println!("  AOT Dylib Functions    : {}", meta.aot_count);
+        println!("  AOT Dylib              : {}", meta.aot_dylib.as_str());
         println!("  Bundled Manifest (TOML): {}", bundled_manifest.is_file());
         println!("  Bundled AotCache Dir   : {}", bundled_aot_dir.is_dir());
         println!("  Bundled Shader Helper  : {}", bundled_shaderd.is_file());
         println!("  Bundled Metal IR Conv  : {}", bundled_msc.is_file());
         println!("  Bundled DXILConv (DX11): {}", bundled_dxilconv.is_file());
         println!("  Bundled MoltenVK (VK)  : {}", bundled_moltenvk.is_file());
-        println!("  Shader Mode            : {}", if precompiled { "precompiled" } else { "runtime" });
+        println!(
+            "  Shader Mode            : {}",
+            if precompiled {
+                "precompiled"
+            } else {
+                "runtime"
+            }
+        );
         if !shader_namespace.is_empty() {
             println!("  Shader Namespace       : {shader_namespace}");
             println!("  Shader Compiler        : {shader_compiler}");
@@ -59,24 +66,23 @@ fn main() {
         if direct_vulkan {
             println!("  Vulkan Package         : {vulkan_package}");
         }
-        return;
+        return Ok(());
     }
 
     let game_dir = resources_dir.join("Game");
-    let target_pe = game_dir.join(__EXE_REL_DEBUG__);
+    let target_pe = game_dir.join(meta.exe_rel.as_str());
     let loader_bin = macos_dir.join("port-runner");
     let has_bundled_game = target_pe.is_file();
 
     let mut aot_dylibs = Vec::new();
-    let primary_aot_name: &str = __AOT_DYLIB_NAME_DEBUG__;
+    let primary_aot_name: &str = meta.aot_dylib.as_str();
     if !primary_aot_name.is_empty() {
         let primary_aot = frameworks_dir.join(primary_aot_name);
         if primary_aot.is_file() {
             aot_dylibs.push(primary_aot.to_string_lossy().into_owned());
         }
     }
-    let extra_list: &[&str] = &__EXTRA_AOT_DYLIBS_DEBUG__;
-    for &extra in extra_list {
+    for extra in &meta.extra_dylibs {
         let p = frameworks_dir.join(extra);
         if p.is_file() {
             aot_dylibs.push(p.to_string_lossy().into_owned());
@@ -97,15 +103,10 @@ fn main() {
         Ok(existing) if !existing.trim().is_empty() => {
             format!("{}:{existing}", macos_dir.display())
         }
-        _ => format!(
-            "{}:/usr/bin:/bin:/usr/sbin:/sbin",
-            macos_dir.display()
-        ),
+        _ => format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", macos_dir.display()),
     };
 
-    let env_unset = |key: &str| {
-        std::env::var_os(key).filter(|v| !v.is_empty()).is_none()
-    };
+    let env_unset = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty()).is_none();
 
     let mut cmd = std::process::Command::new(&loader_bin);
     if direct_vulkan {
@@ -116,23 +117,24 @@ fn main() {
         // Native children invoke port-runner directly. An app invocation is
         // always the primary launch, even with inherited child settings.
         cmd.env_remove("PORT_CHILD_PROCESS")
-            .arg("--require-vulkan-package").arg(vulkan_package);
+            .arg("--require-vulkan-package")
+            .arg(vulkan_package);
     }
     if has_bundled_game {
         cmd.arg("--game-dir")
             .arg(&game_dir)
             .arg("--exe")
-            .arg(__EXE_REL_DEBUG__);
+            .arg(meta.exe_rel.as_str());
     } else {
         // External game directory outside the `.app` bundle: pass `--exe` and let `port-runner`
         // resolve the user-chosen folder via persisted security-scoped bookmark or `NSOpenPanel`.
-        cmd.arg("--exe").arg(__EXE_REL_DEBUG__);
+        cmd.arg("--exe").arg(meta.exe_rel.as_str());
     }
     cmd.args(&args)
         .env("PATH", &bundled_path)
         .env("DYLD_FALLBACK_LIBRARY_PATH", &dyld_fallback);
 
-    let bundled_steam_app_id: &str = __STEAM_APP_ID_DEBUG__;
+    let bundled_steam_app_id: &str = meta.steam_id.as_str();
     if !bundled_steam_app_id.is_empty()
         && bundled_steam_app_id != "0"
         && bundled_steam_app_id.chars().all(|c| c.is_ascii_digit())
@@ -148,7 +150,10 @@ fn main() {
     if bundled_manifest.is_file() && (precompiled || env_unset("PORT_MANIFEST")) {
         cmd.env("PORT_MANIFEST", &bundled_manifest);
     }
-    cmd.envs(bundle_paths::runtime_paths(contents_dir, __CACHE_KEY_DEBUG__));
+    cmd.envs(bundle_paths::runtime_paths(
+        contents_dir,
+        meta.cache_key.as_str(),
+    ));
     if !aot_dylibs.is_empty() && env_unset("PORT_AOT_DYLIB") {
         cmd.env("PORT_AOT_DYLIB", aot_dylibs.join(":"));
     }
@@ -166,8 +171,16 @@ fn main() {
             cmd.env("AW2_SHADERD", &bundled_shaderd);
         }
     }
-    if bundled_msc.is_file() && env_unset("METAL_IRCONVERTER_DYLIB") {
-        cmd.env("METAL_IRCONVERTER_DYLIB", &bundled_msc);
+    if !precompiled && env_unset("METAL_IRCONVERTER_DYLIB") {
+        if bundled_msc.is_file() {
+            cmd.env("METAL_IRCONVERTER_DYLIB", &bundled_msc);
+        } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let host = std::path::PathBuf::from(home)
+                .join(".local/opt/metal-shaderconverter/lib/libmetalirconverter.dylib");
+            if host.is_file() {
+                cmd.env("METAL_IRCONVERTER_DYLIB", host);
+            }
+        }
     }
     if bundled_dxilconv.is_file() && env_unset("AW2_DXILCONV") {
         cmd.env("AW2_DXILCONV", &bundled_dxilconv);
@@ -178,9 +191,9 @@ fn main() {
     if !shader_namespace.is_empty() {
         // The runner validates the signed inventory and pins all cache paths after
         // applying manifest knobs. Requiring the namespace also catches a lost index.
-        if std::env::var_os("PORT_SHADER_COMPILER").is_some_and(|v| {
-            v.to_str().map(str::trim) != Some(shader_compiler)
-        }) {
+        if std::env::var_os("PORT_SHADER_COMPILER")
+            .is_some_and(|v| v.to_str().map(str::trim) != Some(shader_compiler))
+        {
             eprintln!("This app requires PORT_SHADER_COMPILER={shader_compiler}. Unset the override or rebuild the app.");
             std::process::exit(1);
         }

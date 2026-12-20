@@ -86,7 +86,7 @@ fn resolve(dep: &str, loader: &Path, macos: &Path, paths: &[PathBuf]) -> Option<
     }
 }
 
-fn check_image(file: &Path) -> Result<()> {
+pub(crate) fn check_image(file: &Path) -> Result<()> {
     ensure!(is_macho_file(file), "not a Mach-O file: {}", file.display());
     let archs = checked(Command::new("lipo").arg("-archs").arg(file))?;
     ensure!(

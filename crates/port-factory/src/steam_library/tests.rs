@@ -7,6 +7,50 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn test_launcher() -> &'static Path {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        if let Some(file) = crate::runtime_sdk::env_path("PORT_GAME_LAUNCHER") {
+            return file;
+        }
+        let adjacent = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("port-game-launcher");
+        if adjacent.is_file() {
+            return adjacent;
+        }
+        let output = Command::new("cargo")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args([
+                "build",
+                "--bin",
+                "port-game-launcher",
+                "--message-format=json-render-diagnostics",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| {
+                let event: serde_json::Value = serde_json::from_str(line).ok()?;
+                (event["target"]["name"] == "port-game-launcher")
+                    .then(|| event["executable"].as_str().map(PathBuf::from))
+                    .flatten()
+            })
+            .unwrap()
+    })
+}
+
 fn make_temp_dir(tag: &str) -> TempDirGuard {
     let dir = std::env::temp_dir().join(format!(
         "port_factory_steam_test_{}_{}",
@@ -22,6 +66,7 @@ fn make_temp_dir(tag: &str) -> TempDirGuard {
 fn precompiled_rejects_partial_or_mixed_exports_before_staging() {
     let tmp = make_temp_dir("precompiled_options");
     let base = SteamConvertOptions {
+        bundle_msc: false,
         target: "unused".into(),
         format: ConversionFormat::MacOsApp,
         output_path: Some(tmp.path().join("Release.app")),
@@ -307,43 +352,13 @@ fn generates_and_executes_self_contained_launcher_with_empty_env() {
         aot_dylib_name: "libtestgame_aot.dylib",
         extra_aot_dylibs: &[],
     };
-    let src = generate_bundle_launcher_source(&cfg);
-    assert!(src.contains("METAL_IRCONVERTER_DYLIB"));
-    assert!(src.contains("AW2_DXILCONV"));
-    assert!(src.contains("PORT_VULKAN_DYLIB"));
-    assert!(src.contains("PORT_MANIFEST"));
-    assert!(src.contains("PORT_AOT_DIR"));
-    assert!(src.contains("PORT_SHADERD"));
-    assert!(src.contains("DYLD_FALLBACK_LIBRARY_PATH"));
-    assert!(src.contains("libmetalirconverter.dylib"));
-    assert!(src.contains("libdxilconv.dylib"));
-    assert!(src.contains("libMoltenVK.dylib"));
-    assert!(!src.contains("__CLEAN_TITLE_DEBUG__"));
-    assert!(!src.contains("__STORE_DEBUG__"));
-    assert!(!src.contains("__APP_ID_DEBUG__"));
-    assert!(!src.contains("__STEAM_APP_ID_DEBUG__"));
-    assert!(!src.contains("__CACHE_KEY_DEBUG__"));
-    assert!(!src.contains("__EXE_REL_DEBUG__"));
-
-    // Compile the generated launcher with rustc and run it with an EMPTY environment
-    // (`env_clear()`, matching a cold launch from Finder) against a stub `port-runner`.
-    let launcher_rs = root.path().join("launcher.rs");
     let launcher_bin = macos_dir.join("TestGame");
-    fs::write(&launcher_rs, &src).unwrap();
-    let compile = Command::new("rustc")
-        .args([
-            "--edition=2021",
-            &launcher_rs.to_string_lossy(),
-            "-o",
-            &launcher_bin.to_string_lossy(),
-        ])
-        .output()
-        .expect("invoke rustc for generated bundle launcher");
-    assert!(
-        compile.status.success(),
-        "generated launcher failed to compile:\n{}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
+    fs::write(
+        resources_dir.join("launcher.json"),
+        generate_bundle_launcher_metadata(&cfg),
+    )
+    .unwrap();
+    fs::copy(test_launcher(), &launcher_bin).unwrap();
 
     // Compile a tiny native stub `port-runner` (instead of `/bin/sh`, which macOS SIP strips
     // `DYLD_*` env vars from) so we can verify both `PORT_*` and `DYLD_FALLBACK_LIBRARY_PATH`.
@@ -546,6 +561,18 @@ fn generates_and_executes_self_contained_launcher_with_empty_env() {
         canon_fw.join("libmetalirconverter.dylib")
     );
 
+    let host = fake_home.join(".local/opt/metal-shaderconverter/lib/libmetalirconverter.dylib");
+    fs::create_dir_all(host.parent().unwrap()).unwrap();
+    fs::rename(&fw_msc, &host).unwrap();
+    let run = Command::new(&launcher_bin)
+        .env_clear()
+        .env("HOME", &fake_home)
+        .output()
+        .unwrap();
+    assert_eq!(
+        parse_env_dump(&String::from_utf8_lossy(&run.stdout))["METAL_IRCONVERTER_DYLIB"],
+        host.to_string_lossy()
+    );
     let drive = |id: &str| {
         fs::write(
             contents_dir.join("Info.plist"),
@@ -574,7 +601,7 @@ fn generates_and_executes_self_contained_launcher_with_empty_env() {
     assert!(info_out.contains("Bundled Manifest (TOML): true"));
     assert!(info_out.contains("Bundled AotCache Dir   : true"));
     assert!(info_out.contains("Bundled Shader Helper  : true"));
-    assert!(info_out.contains("Bundled Metal IR Conv  : true"));
+    assert!(info_out.contains("Bundled Metal IR Conv  : false"));
     assert!(info_out.contains("Bundled DXILConv (DX11): true"));
     assert!(info_out.contains("Bundled MoltenVK (VK)  : false"));
 }
@@ -710,7 +737,10 @@ fn copies_only_portable_shader_cache_and_flags_nonportable_bundles() {
         .collect();
     assert!(failed_names.contains("game_payload"));
     assert!(failed_names.contains("external_symlinks"));
-    assert!(failed_names.contains("frameworks"));
+    assert!(report
+        .checks
+        .iter()
+        .any(|c| c.name == "msc_mode" && c.detail == "host-msc"));
     assert!(failed_names.contains("shader_cache_portability"));
 
     // `export_app_bundle` must refuse to export a failing bundle unless `force == true`.
@@ -1067,7 +1097,7 @@ fn build_plan_and_discovery_prioritize_shipping_then_explicit_overrides() {
     assert_eq!(plan.exe_rel, nested);
     assert_eq!(plan.manifest.working_dir.as_deref(), Some("Binaries/Win64"));
     assert_eq!(plan.bundle_id, "com.portfactory.standalone.client-shipping");
-    let db = Win32Database::from_tsv(include_str!("../../../../db/win32_apis.tsv")).unwrap();
+    let db = Win32Database::embedded().unwrap();
     let discover = || {
         super::discovery::inspect_game_directory(
             "custom",
@@ -1630,6 +1660,14 @@ fn conversion_workspace(tmp: &TempDirGuard) -> PathBuf {
     let root = tmp.path().join("ws");
     crate::win32_db::test_pe_fixture::build_synthetic_win32_workspace(&root);
     fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+    fs::create_dir_all(root.join("db")).unwrap();
+    fs::write(
+        root.join("db/win32_apis.tsv"),
+        Win32Database::from_workspace_src(&root)
+            .unwrap()
+            .format_tsv(),
+    )
+    .unwrap();
     root
 }
 
@@ -1673,6 +1711,7 @@ fn in_conversion_fixture() -> bool {
         .arg("--exact")
         .arg(std::thread::current().name().unwrap())
         .env("PORT_TEST_CONVERSION_CHILD", "1")
+        .env("PORT_GAME_LAUNCHER", test_launcher())
         .env("CARGO_TARGET_DIR", tmp.path().join("alternate-target"))
         .env("METAL_IRCONVERTER_DYLIB", lib)
         .status()
@@ -1784,6 +1823,7 @@ args = "-epicuserid=Default-Epic-User -lang=en"
     fs::create_dir_all(stale.parent().unwrap()).unwrap();
     fs::write(&stale, "old").unwrap();
     let mut options = SteamConvertOptions {
+        bundle_msc: true,
         vulkan: None,
         precompiled: None,
         target: game_dir.to_string_lossy().into_owned(),
@@ -1946,6 +1986,7 @@ fn steam_convert_sanitizes_bundled_acquire_manifests_and_gates_non_steam_numeric
     let res = convert_steam_game(
         &fake_ws,
         &SteamConvertOptions {
+            bundle_msc: false,
             vulkan: None,
             precompiled: None,
             target: game_dir.to_string_lossy().into_owned(),
@@ -2080,7 +2121,7 @@ fn steam_convert_sanitizes_bundled_acquire_manifests_and_gates_non_steam_numeric
     fs::create_dir_all(steam_app.join("Contents/Resources/Game")).unwrap();
     fs::create_dir_all(steam_app.join("Contents/Frameworks")).unwrap();
     fs::copy(&probe_runner, steam_app.join("Contents/MacOS/port-runner")).unwrap();
-    let steam_src = generate_bundle_launcher_source(&BundleLauncherConfig {
+    let steam_src = generate_bundle_launcher_metadata(&BundleLauncherConfig {
         clean_title: "SteamProbe",
         store: Some("steam"),
         app_id: "2357570",
@@ -2092,23 +2133,13 @@ fn steam_convert_sanitizes_bundled_acquire_manifests_and_gates_non_steam_numeric
         aot_dylib_name: "",
         extra_aot_dylibs: &[],
     });
-    let steam_rs = tmp.path().join("steam_probe.rs");
     let steam_bin = steam_app.join("Contents/MacOS/SteamProbe");
-    fs::write(&steam_rs, &steam_src).unwrap();
-    let st3 = Command::new("rustc")
-        .args([
-            "--edition=2021",
-            &steam_rs.to_string_lossy(),
-            "-o",
-            &steam_bin.to_string_lossy(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        st3.status.success(),
-        "{}",
-        String::from_utf8_lossy(&st3.stderr)
-    );
+    fs::write(
+        steam_app.join("Contents/Resources/launcher.json"),
+        steam_src,
+    )
+    .unwrap();
+    fs::copy(test_launcher(), &steam_bin).unwrap();
     let steam_run = Command::new(&steam_bin).env_clear().output().unwrap();
     assert!(steam_run.status.success());
     let steam_stdout = String::from_utf8_lossy(&steam_run.stdout);
@@ -2118,7 +2149,7 @@ fn steam_convert_sanitizes_bundled_acquire_manifests_and_gates_non_steam_numeric
 }
 
 #[test]
-fn rejects_unsafe_acquire_manifest_ids_and_escapes_all_launcher_template_fields() {
+fn rejects_unsafe_acquire_manifest_ids_and_preserves_literal_launcher_fields() {
     // 1. `parse_acquire_manifest` must reject code-injection / traversal syntax in `app_id`,
     //    `store`, and `executable`.
     let injected_app_id = r#"{
@@ -2154,7 +2185,7 @@ fn rejects_unsafe_acquire_manifest_ids_and_escapes_all_launcher_template_fields(
     fs::create_dir_all(app.join("Contents/Frameworks")).unwrap();
 
     let payload = "\"); } std::process::exit(99); if true { println!(\"__APP_ID_DEBUG__ {0}";
-    let src = generate_bundle_launcher_source(&BundleLauncherConfig {
+    let src = generate_bundle_launcher_metadata(&BundleLauncherConfig {
         clean_title: payload,
         store: Some(payload),
         app_id: payload,
@@ -2166,25 +2197,9 @@ fn rejects_unsafe_acquire_manifest_ids_and_escapes_all_launcher_template_fields(
         aot_dylib_name: payload,
         extra_aot_dylibs: &[],
     });
-    let rs_path = tmp.path().join("safe_launcher.rs");
     let bin_path = app.join("Contents/MacOS/Safe");
-    fs::write(&rs_path, &src).unwrap();
-    let st = Command::new("rustc")
-        .args([
-            "--edition=2021",
-            &rs_path.to_string_lossy(),
-            "-o",
-            &bin_path.to_string_lossy(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        st.status.success(),
-        "escaped launcher failed to compile:\n{}\n--- source ---\n{}",
-        String::from_utf8_lossy(&st.stderr),
-        src
-    );
-
+    fs::write(app.join("Contents/Resources/launcher.json"), src).unwrap();
+    fs::copy(test_launcher(), &bin_path).unwrap();
     let out = Command::new(&bin_path)
         .arg("--aot-info")
         .env_clear()
@@ -2313,19 +2328,7 @@ fn bundle_verify_audits_privacy_usage_descriptions_and_quarantine_stripping() {
         "{broad_issues:?}"
     );
 
-    // 5. Generated launcher source contains zero quarantine-stripping code.
-    let launcher_src = generate_bundle_launcher_source(&BundleLauncherConfig {
-        clean_title: "Sample Game",
-        store: Some("steam"),
-        app_id: "12345",
-        steam_app_id: Some("12345"),
-        exe_rel: "Sample.exe",
-        image_base: 0x1_4000_0000,
-        size_of_image: 0x10000,
-        aot_fn_count: 0,
-        aot_dylib_name: "",
-        extra_aot_dylibs: &[],
-    });
+    let launcher_src = include_str!("../bin/port-game-launcher.rs");
     let quarantine_attr = format!("{}{}", "com.apple.", "quarantine");
     assert!(
         !launcher_src.contains(&quarantine_attr),

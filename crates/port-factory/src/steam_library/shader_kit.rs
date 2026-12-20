@@ -60,6 +60,12 @@ impl BuildTools<'_> {
     pub fn static_runner_inputs(&self) -> Result<(PathBuf, PathBuf)> {
         match self {
             Self::Workspace(root) => {
+                if crate::runtime_sdk::is_sdk(root) {
+                    return Ok((
+                        build_release_binary(root, "port-runner")?,
+                        crate::runtime_sdk::artifact(root, "lib/macos/libport_loader.a", None)?,
+                    ));
+                }
                 let status = std::process::Command::new("cargo")
                     .current_dir(root)
                     .args([

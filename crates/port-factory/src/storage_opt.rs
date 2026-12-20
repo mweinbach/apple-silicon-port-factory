@@ -537,6 +537,9 @@ fn dds_plan(bytes: &[u8], file_len: usize, max_dim: u32) -> Option<(DdsCapResult
 
 fn find_or_build_repacker(workspace_root: Option<&Path>, bin_name: &str) -> Result<PathBuf> {
     if let Some(root) = workspace_root {
+        if crate::runtime_sdk::is_sdk(root) {
+            bail!("archive repacker {bin_name} is not included in the Runtime SDK");
+        }
         for rel in [
             format!("target/aarch64-apple-darwin/release/{bin_name}"),
             format!("target/release/{bin_name}"),

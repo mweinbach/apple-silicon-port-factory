@@ -207,6 +207,10 @@ pub extern "win64" fn SynthZstdStub() -> usize {
 "#,
     )
     .unwrap();
+    // Runtime commands consume the same export snapshot as the SDK.
+    let db = port_factory::win32_db::Win32Database::from_workspace_src(ws_root).unwrap();
+    std::fs::create_dir_all(ws_root.join("db")).unwrap();
+    std::fs::write(ws_root.join("db/win32_apis.tsv"), db.format_tsv()).unwrap();
 }
 
 fn run_pf_json(ws: &std::path::Path, args: &[&str]) -> (i32, JsonValue) {

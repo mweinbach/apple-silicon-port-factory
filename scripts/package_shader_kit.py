@@ -16,7 +16,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = {
-    "port-factory", "port-runner", "dxil-metald", "d3d12-replay",
+    "port-factory", "port-game-launcher", "port-runner", "dxil-metald", "d3d12-replay",
     "vulkan-program", "vulkan-store", "native-coverage", "standalone-coverage",
     "vulkan-coverage", "portable_selection", "shader_inputs",
 }

@@ -87,6 +87,13 @@ pub(crate) fn publish_app(staged: &Path, output: &Path) -> Result<()> {
         output.is_dir() && !output.is_symlink() && output.extension().is_some_and(|s| s == "app"),
         "expected a regular .app destination"
     );
+    publish_directory(staged, output)
+}
+
+pub(crate) fn publish_directory(staged: &Path, output: &Path) -> Result<()> {
+    if !output.try_exists()? {
+        return Ok(fs::rename(staged, output)?);
+    }
     #[cfg(target_os = "macos")]
     {
         use std::ffi::{c_char, CString};
@@ -1268,6 +1275,9 @@ pub(crate) fn cargo_target_dir(workspace_root: &Path) -> PathBuf {
 /// `target/`, or sibling of `current_exe()`), building a debug `aarch64-apple-darwin` binary
 /// via `cargo` if none is present.
 pub fn find_or_build_host_port_runner(workspace_root: &Path) -> Result<PathBuf> {
+    if crate::runtime_sdk::is_sdk(workspace_root) {
+        return build_release_binary(workspace_root, "port-runner");
+    }
     if let Some(p) = std::env::var_os("PORT_RUNNER").filter(|v| !v.is_empty()) {
         let pb = PathBuf::from(p);
         if pb.is_file() {
@@ -1306,6 +1316,9 @@ pub fn find_or_build_host_port_runner(workspace_root: &Path) -> Result<PathBuf> 
 /// For cross-compilation, use the same source revision as the destination
 /// reader even if a different host runner happens to have a newer mtime.
 pub(crate) fn build_host_port_runner(workspace_root: &Path) -> Result<PathBuf> {
+    if crate::runtime_sdk::is_sdk(workspace_root) {
+        return build_release_binary(workspace_root, "port-runner");
+    }
     let status = Command::new("cargo")
         .current_dir(workspace_root)
         .args([
@@ -1334,12 +1347,35 @@ pub fn find_or_build_release_binary(workspace_root: &Path, bin_name: &str) -> Re
 
 /// A precompiled release must run exactly the current cache reader and helper.
 pub(crate) fn build_release_binary(workspace_root: &Path, bin_name: &str) -> Result<PathBuf> {
+    use crate::runtime_sdk::{artifact, env_path, is_sdk};
+    let external = match bin_name {
+        "port-runner" => env_path("PORT_RUNNER"),
+        "port-game-launcher" => env_path("PORT_GAME_LAUNCHER"),
+        _ => None,
+    };
+    if is_sdk(workspace_root) || external.is_some() {
+        return artifact(workspace_root, &format!("bin/{bin_name}"), external);
+    }
+    if bin_name == "port-game-launcher" {
+        let sibling = std::env::current_exe()?.with_file_name(bin_name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+        anyhow::ensure!(
+            crate::runtime_sdk::checkout(workspace_root),
+            "provide PORT_GAME_LAUNCHER or a Runtime SDK"
+        );
+    }
     let pkg = match bin_name {
         "dxil-metald" => "dxil-metal",
-        "port-factory" => "port-factory",
+        "port-factory" | "port-game-launcher" => "port-factory",
         _ => "port-loader",
     };
-    let status = Command::new("cargo")
+    let mut cargo = Command::new("cargo");
+    if bin_name == "port-game-launcher" {
+        cargo.env("MACOSX_DEPLOYMENT_TARGET", "27.0");
+    }
+    let status = cargo
         .current_dir(workspace_root)
         .args([
             "build",

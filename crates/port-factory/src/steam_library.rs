@@ -7,7 +7,7 @@
 //! - `vdf`: Valve KeyValues (`.vdf` / `.acf`) parser & post-install registry extractor
 //! - `discovery`: multi-source Steam / CrossOver / Heroic / external volume discovery
 //! - `download`: `DepotDownloader` setup, depot downloads, `steam-port`, bundle listing/export
-//! - `macos_bundle`: framework staging, manifest generation, launcher codegen, `.app` conversion
+//! - `macos_bundle`: framework staging, manifest generation, launcher settings, `.app` conversion
 //! - `verify`: `.app` self-containment & portability verifier
 //! - `html`: interactive HTML library browser & CLI report formatting
 
@@ -16,6 +16,7 @@ pub(crate) mod build_plan;
 mod discovery;
 mod download;
 mod html;
+mod icon;
 mod macos_bundle;
 #[cfg(target_os = "macos")]
 pub(crate) mod macho;
@@ -51,10 +52,10 @@ pub use download::{
 };
 pub use html::{format_steam_scan_report, write_steam_browser_html};
 pub use macos_bundle::{
-    convert_steam_game, convert_steam_game_with_kit, convert_steam_game_with_manifest, dxilconv_candidates, find_repo_game_manifest,
-    generate_bundle_game_manifest_toml, generate_bundle_launcher_source,
-    generate_game_manifest_toml, generate_info_plist, is_macho_file,
-    metal_irconverter_candidates, moltenvk_candidates, parse_vtool_macos_versions,
+    convert_steam_game, convert_steam_game_with_kit, convert_steam_game_with_manifest,
+    dxilconv_candidates, find_repo_game_manifest, generate_bundle_game_manifest_toml,
+    generate_bundle_launcher_metadata, generate_game_manifest_toml, generate_info_plist,
+    is_macho_file, metal_irconverter_candidates, moltenvk_candidates, parse_vtool_macos_versions,
     stage_bundle_frameworks, stage_bundle_frameworks_with_env, BundleLauncherConfig,
     BundleManifestInput, BundleStageTimings, ConversionFormat, FrameworkDiscoveryEnv,
     NativePipelines, PrecompiledOptions, StagedFrameworks, SteamConvertOptions, SteamConvertResult,

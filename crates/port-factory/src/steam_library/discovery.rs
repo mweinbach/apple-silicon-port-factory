@@ -196,6 +196,9 @@ pub fn default_steam_downloads_dir() -> PathBuf {
 
 /// Default directory where packaged `.app` bundles live inside the workspace (`<ws>/out/apps`).
 pub fn default_apps_dir(workspace_root: &Path) -> PathBuf {
+    if crate::runtime_sdk::is_sdk(workspace_root) {
+        return default_steam_downloads_dir().with_file_name("Apps");
+    }
     workspace_root.join("out/apps")
 }
 
@@ -243,7 +246,7 @@ pub(super) fn dir_size_bytes_shallow_fast(dir: &Path) -> u64 {
 /// Scan all Steam installations (macOS Steam, CrossOver Windows Steam bottles,
 /// external drives), Heroic/Epic libraries, and Windows `steam.exe` on the host.
 pub fn scan_all_steam_libraries(workspace_root: &Path) -> Result<SteamLibraryScanReport> {
-    let db = Win32Database::from_workspace_src(workspace_root)?;
+    let db = Win32Database::runtime(workspace_root)?;
     let home = std::env::var("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/Users/Shared"));

@@ -152,6 +152,12 @@ fn slice(src: &Path, target: IosTarget) -> Result<PathBuf> {
         .context("no matching dynamic iOS MoltenVK slice. Static .a frameworks cannot be loaded")
 }
 
+pub(crate) fn probe_moltenvk(src: &Path) -> Result<()> {
+    let file = slice(src, IosTarget::Device)?;
+    validate(&file, IosTarget::Device, "26.0", false)?;
+    Ok(())
+}
+
 pub(super) fn stage(src: &Path, app: &Path, target: IosTarget, min: &str) -> Result<()> {
     let file = slice(src, target)?;
     let thin = validate(&file, target, min, false)?;

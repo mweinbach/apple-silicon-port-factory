@@ -56,3 +56,7 @@ pub mod storage_opt;
 pub mod stub_inventory;
 pub mod vfs;
 pub mod win32_db;
+
+mod launcher_metadata;
+pub mod runtime_sdk;
+pub mod setup;

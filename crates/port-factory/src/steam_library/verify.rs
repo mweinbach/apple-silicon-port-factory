@@ -632,6 +632,19 @@ pub fn verify_app_bundle_with_options(
     let msc = frameworks_dir.join("libmetalirconverter.dylib");
     let dxilconv = frameworks_dir.join("libdxilconv.dylib");
     let moltenvk = frameworks_dir.join("libMoltenVK.dylib");
+    let mode = if sealed {
+        "sealed-no-msc"
+    } else if msc.is_file() {
+        "bundled-msc-local-only"
+    } else {
+        "host-msc"
+    };
+    push(
+        &mut checks,
+        "msc_mode",
+        BundleCheckStatus::Pass,
+        mode.into(),
+    );
     if sealed {
         let valid = !msc.exists()
             && !dxilconv.exists()
@@ -668,8 +681,8 @@ pub fn verify_app_bundle_with_options(
         push(
             &mut checks,
             "frameworks",
-            BundleCheckStatus::Fail,
-            "missing Contents/Frameworks/libmetalirconverter.dylib".to_string(),
+            BundleCheckStatus::Pass,
+            "host MSC required for runtime shader conversion".to_string(),
         );
     }
 
@@ -947,19 +960,21 @@ pub fn verify_app_bundle_with_options(
                 ),
             }
         }
-        match probe_shader_helper(&shaderd_path) {
-            Ok(version) => push(
-                &mut checks,
-                "cold_dxil_metald",
-                BundleCheckStatus::Pass,
-                version,
-            ),
-            Err(e) => push(
-                &mut checks,
-                "cold_dxil_metald",
-                BundleCheckStatus::Fail,
-                format!("{e:#}"),
-            ),
+        if msc.is_file() {
+            match probe_shader_helper(&shaderd_path) {
+                Ok(version) => push(
+                    &mut checks,
+                    "cold_dxil_metald",
+                    BundleCheckStatus::Pass,
+                    version,
+                ),
+                Err(e) => push(
+                    &mut checks,
+                    "cold_dxil_metald",
+                    BundleCheckStatus::Fail,
+                    format!("{e:#}"),
+                ),
+            }
         }
     }
 
@@ -1054,13 +1069,16 @@ pub fn verify_app_bundle_with_options(
                                 format!("launcher disagrees with precompiled profile: {}", stdout.trim())
                             },
                         );
-                    } else if msc_ok && helper_ok {
+                    } else if helper_ok
+                        && stdout.lines().any(|line| {
+                            line.trim() == format!("Bundled Metal IR Conv  : {}", msc.is_file())
+                        })
+                    {
                         push(
                             &mut checks,
                             "cold_launcher_info",
                             BundleCheckStatus::Pass,
-                            "env_clear() --aot-info verified bundled helper + Metal IR converter"
-                                .to_string(),
+                            format!("env_clear() --aot-info verified bundled helper and {mode}"),
                         );
                     } else {
                         push(

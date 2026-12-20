@@ -14,14 +14,16 @@
 # - `Contents/Resources/ShaderCache`: prewarmed DXIL -> Metal shader cache
 #
 # Usage:
-#   ./scripts/package_app.sh [--copy-to /Volumes/MySSD] [--symlink-game]
+#   ./scripts/package_app.sh [--copy-to /Volumes/MySSD] [--symlink-game] [--bundle-msc]
 set -euo pipefail
 
 COPY_TO="${AW2_COPY_TO:-}"
 SYMLINK_GAME="${AW2_SYMLINK_GAME:-0}"
+BUNDLE_MSC=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --bundle-msc) BUNDLE_MSC=1; shift ;;
         --copy-to)
             COPY_TO="$2"
             shift 2
@@ -202,20 +204,11 @@ if [[ -d "$ROOT_DIR/out/symbols" ]]; then
     echo "  Bundled symbol tables into Contents/Resources/symbols"
 fi
 
-for cand in \
-    "${METAL_IRCONVERTER_DYLIB:-}" \
-    "$HOME/.local/opt/metal-shaderconverter/lib/libmetalirconverter.dylib" \
-    "/usr/local/lib/libmetalirconverter.dylib" \
-    "/opt/metal-shaderconverter/lib/libmetalirconverter.dylib" \
-    "/Applications/Parallels Desktop.app/Contents/Frameworks/libmetalirconverter.dylib" \
-    "/Library/Application Support/Apple/GamePortingToolkit/lib/libmetalirconverter.dylib"
-do
-    if [[ -n "$cand" && -f "$cand" ]]; then
-        cp -p "$cand" "$FRAMEWORKS_DIR/libmetalirconverter.dylib"
-        echo "  Bundled libmetalirconverter.dylib from $cand"
-        break
-    fi
-done
+if [[ "$BUNDLE_MSC" == 1 ]]; then
+    echo "WARNING: bundling non-redistributable Apple MSC for local use only" >&2
+    cp -p "${METAL_IRCONVERTER_DYLIB:-$HOME/.local/opt/metal-shaderconverter/lib/libmetalirconverter.dylib}" \
+        "$FRAMEWORKS_DIR/libmetalirconverter.dylib"
+fi
 
 for cand in \
     "${AW2_DXILCONV:-}" \

@@ -55,7 +55,7 @@ pub fn cmd_sync(args: &[String]) -> Result<i32> {
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub fn cmd_isa_coverage(args: &[String]) -> Result<i32> {
-    let root = workspace_root();
+    let root = workspace_root()?;
     let mut sync = false;
     let mut json = false;
     let mut tsv_path = root.join(DEFAULT_ISA_COVERAGE_TSV);
@@ -226,7 +226,7 @@ pub fn cmd_win32_sync(args: &[String]) -> Result<i32> {
             _ => return Err(usage_err(format!("unknown argument {a:?}"))),
         }
     }
-    let root = workspace_root();
+    let root = workspace_root()?;
     let db = Win32Database::from_workspace_src(&root)?;
     db.write_tsv(&path)?;
 
@@ -258,8 +258,8 @@ pub fn cmd_win32_stats(args: &[String]) -> Result<i32> {
             _ => return Err(usage_err(format!("unknown argument {a:?}"))),
         }
     }
-    let root = workspace_root();
-    let db = Win32Database::from_workspace_src(&root)?;
+    let root = workspace_root()?;
+    let db = Win32Database::runtime(&root)?;
 
     if json {
         let data = win32_stats_data_json(&db.entries, search.as_deref());
@@ -317,7 +317,7 @@ pub fn cmd_win32_stats(args: &[String]) -> Result<i32> {
 }
 
 pub fn cmd_game_profiles(args: &[String]) -> Result<i32> {
-    let root = workspace_root();
+    let root = workspace_root()?;
     let mut sync = false;
     let mut json = false;
     let mut tsv_path = root.join(DEFAULT_GAME_PROFILES_TSV);
@@ -337,7 +337,7 @@ pub fn cmd_game_profiles(args: &[String]) -> Result<i32> {
         }
     }
 
-    let win_db = Win32Database::from_workspace_src(&root)?;
+    let win_db = Win32Database::runtime(&root)?;
     let report = sync_and_format_game_profiles(sync.then_some(tsv_path.as_path()), &win_db)?;
 
     let mut detected = Vec::new();
@@ -395,7 +395,7 @@ pub fn cmd_shader_formats(args: &[String]) -> Result<i32> {
     ) {
         return Ok(code);
     }
-    let root = workspace_root();
+    let root = workspace_root()?;
     let mut sync = false;
     let mut json = false;
     let mut tsv_path = root.join(DEFAULT_SHADER_FORMATS_TSV);
@@ -513,7 +513,7 @@ pub fn cmd_scaffold_dll(args: &[String]) -> Result<i32> {
         ));
     };
 
-    let root = workspace_root();
+    let root = workspace_root()?;
     let db = Win32Database::from_workspace_src(&root)?;
     let (stem, src, count) = generate_dll_scaffold(&dll_name, &pe_files, &db)?;
 
@@ -659,7 +659,7 @@ fn parse_doctor_args(args: &[String]) -> Result<(bool, bool, Vec<String>)> {
 
 pub fn cmd_doctor(args: &[String]) -> Result<i32> {
     let (fix, json, pe_args) = parse_doctor_args(args)?;
-    let root = workspace_root();
+    let root = workspace_root()?;
 
     let db_report = check_workspace_catalogs(&root, fix)?;
 
@@ -750,7 +750,7 @@ pub fn cmd_stub_sync(args: &[String]) -> Result<i32> {
             _ => return Err(usage_err(format!("unknown argument {a:?}"))),
         }
     }
-    let root = workspace_root();
+    let root = workspace_root()?;
     let entries = scan_workspace_stubs(&root)?;
     let abs_tsv = if tsv_path.is_absolute() {
         tsv_path.clone()
@@ -798,7 +798,7 @@ pub fn cmd_stub_backlog(args: &[String]) -> Result<i32> {
             _ => return Err(usage_err(format!("unknown argument {a:?}"))),
         }
     }
-    let root = workspace_root();
+    let root = workspace_root()?;
     let entries = scan_workspace_stubs(&root)?;
     let md = render_stub_backlog_md(&root, &entries)?;
     if write {

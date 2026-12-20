@@ -365,8 +365,9 @@ checks the running factory and the tools it takes from that inventory.
 Start with a trusted kit. These checks detect inconsistent files and do
 not authenticate the publisher.
 
-This path can run outside a checkout. Keep `rustc` on the build Mac for
-the small per-app launcher, along with Xcode's macOS SDK, linker, Metal and signing tools.
+The kit includes `port-game-launcher`. App packaging needs Xcode's macOS SDK,
+linker, Metal and signing tools. It works outside the checkout without Rust.
+For iOS or unsealed builds, use the [Runtime SDK](OPS_DB.md#runtime-sdk).
 The full kit supplies a matching `port-runner` and `libport_loader.a`. The builder checks
 both hashes, compiles the Windows modules and links their ARM64 code into the runner
 before signing. Use `--no-static-aot` for disk-cache prewarming and JIT with an older kit.

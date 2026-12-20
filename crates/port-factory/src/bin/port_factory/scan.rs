@@ -49,7 +49,7 @@ pub fn cmd_readiness(args: &[String]) -> Result<i32> {
         }
     }
     let input = path.ok_or_else(|| usage_err("readiness requires a game directory or PE"))?;
-    let report = port_factory::readiness::analyze(input, &workspace_root().join("db"))?;
+    let report = port_factory::readiness::analyze(input, &workspace_root()?.join("db"))?;
     if json {
         let error = match report.exit_code {
             exit_codes::INCOMPATIBLE => Some("unimplemented guest instructions found".into()),
@@ -272,8 +272,8 @@ pub fn cmd_audit_game(args: &[String]) -> Result<i32> {
         )));
     }
 
-    let root = workspace_root();
-    let db = Win32Database::from_workspace_src(&root)?;
+    let root = workspace_root()?;
+    let db = Win32Database::runtime(&root)?;
     let opts = AuditGameOptions {
         main_exe,
         game_id,
@@ -342,8 +342,8 @@ pub fn cmd_audit_game(args: &[String]) -> Result<i32> {
 pub(crate) fn run_win32_audit_files(
     files: &[PathBuf],
 ) -> Result<(Vec<port_factory::win32_db::Win32ImportAudit>, usize, usize, usize)> {
-    let root = workspace_root();
-    let db = Win32Database::from_workspace_src(&root)?;
+    let root = workspace_root()?;
+    let db = Win32Database::runtime(&root)?;
 
     let mut sibling_exports: HashMap<(String, String), u32> = HashMap::new();
     for f in files {
@@ -420,8 +420,8 @@ pub fn cmd_aot(args: &[String]) -> Result<i32> {
         ));
     };
 
-    let root = workspace_root();
-    let db = Win32Database::from_workspace_src(&root)?;
+    let root = workspace_root()?;
+    let db = Win32Database::runtime(&root)?;
     let res = compile_pe_file_to_rust(&pe_path, &db, &opts)?;
 
     let iat_thunks = res
@@ -499,8 +499,8 @@ pub fn cmd_aot_crate(args: &[String]) -> Result<i32> {
         ));
     };
 
-    let root = workspace_root();
-    let db = Win32Database::from_workspace_src(&root)?;
+    let root = workspace_root()?;
+    let db = Win32Database::runtime(&root)?;
     let summary = generate_embeddable_aot_crate(&pe_path, &out_dir, crate_name.as_deref(), &db)?;
 
     println!(

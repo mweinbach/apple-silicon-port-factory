@@ -23,6 +23,12 @@ mod shaders;
 pub mod signing;
 #[cfg(target_os = "macos")]
 mod vulkan;
+#[cfg(target_os = "macos")]
+pub(crate) use vulkan::probe_moltenvk;
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn probe_moltenvk(_: &std::path::Path) -> anyhow::Result<()> {
+    anyhow::bail!("iOS MoltenVK inspection requires macOS")
+}
 
 use crate::bundle_common::{
     build_release_binary, cargo_target_dir, clone_or_copy, codesign_verify_deep_strict,
@@ -113,6 +119,7 @@ impl IosTarget {
 #[derive(Debug, Clone)]
 pub struct IosBundleOptions {
     pub workspace_root: PathBuf,
+    pub staticlib: Option<PathBuf>,
     /// Input Windows `.exe`, game directory, or `game.toml` manifest.
     pub source: PathBuf,
     /// Optional executable filename inside the game directory (required only when `source` is
@@ -168,6 +175,7 @@ impl IosBundleOptions {
     pub fn new(workspace_root: PathBuf, source: PathBuf, out_path: PathBuf) -> Self {
         Self {
             workspace_root,
+            staticlib: None,
             source,
             exe_override: None,
             manifest_override: None,
@@ -186,7 +194,7 @@ impl IosBundleOptions {
             extra_aot_objs: Vec::new(),
             precompile_shaders: true,
             gpu_family: None,
-            moltenvk: None,
+            moltenvk: crate::runtime_sdk::env_path("PORT_IOS_MOLTENVK"),
             shader_manifest: None,
             pso_manifest: None,
             bundle_shader_cache_from: None,
@@ -402,8 +410,16 @@ pub fn render_xcodegen_spec(
     let profile = if opts.release { "release" } else { "debug" };
     let port_host_dir = workspace_root.join("ios/PortHost");
     let target_dir = cargo_target_dir(workspace_root);
-    let lib_dir_device = target_dir.join(format!("aarch64-apple-ios/{profile}"));
-    let lib_dir_sim = target_dir.join(format!("aarch64-apple-ios-sim/{profile}"));
+    let lib_dir_device = if crate::runtime_sdk::is_sdk(workspace_root) {
+        workspace_root.join("lib/ios")
+    } else {
+        target_dir.join(format!("aarch64-apple-ios/{profile}"))
+    };
+    let lib_dir_sim = if crate::runtime_sdk::is_sdk(workspace_root) {
+        workspace_root.join("lib/ios-sim")
+    } else {
+        target_dir.join(format!("aarch64-apple-ios-sim/{profile}"))
+    };
     let plist = game_toml.with_file_name("Info.plist");
     let mut signing = String::new();
     if signing::memory(opts) {
@@ -597,11 +613,21 @@ pub fn plan_storage(opts: &IosBundleOptions) -> Result<serde_json::Value> {
 }
 
 fn ensure_ios_staticlib(
+    explicit: Option<PathBuf>,
     workspace_root: &Path,
     target: IosTarget,
     release: bool,
     deployment_target: &str,
 ) -> Result<PathBuf> {
+    use crate::runtime_sdk::{artifact, env_path, is_sdk};
+    let explicit = explicit.or_else(|| env_path("PORT_IOS_STATICLIB"));
+    if explicit.is_some() || is_sdk(workspace_root) {
+        return artifact(
+            workspace_root,
+            &format!("lib/{}/libport_loader.a", target.static_macho_platform()),
+            explicit,
+        );
+    }
     let profile = if release { "release" } else { "debug" };
     let lib_path = cargo_target_dir(workspace_root)
         .join(target.rust_target())
@@ -789,14 +815,20 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
     let shader_cache_dir = app_dir.join("ShaderCache");
     fs::create_dir_all(&shader_cache_dir)?;
     let runner = if opts.emit_static_aot || matches!(input, Some(shaders::Input::Capture)) {
-        Some(
-            match std::env::var_os("PORT_RUNNER").filter(|s| !s.is_empty()) {
-                Some(file) => PathBuf::from(file)
-                    .canonicalize()
-                    .context("invalid PORT_RUNNER")?,
-                None => build_release_binary(&opts.workspace_root, "port-runner")?,
-            },
-        )
+        if !crate::runtime_sdk::is_sdk(&opts.workspace_root)
+            && (opts.staticlib.is_some()
+                || crate::runtime_sdk::env_path("PORT_IOS_STATICLIB").is_some())
+            && crate::runtime_sdk::env_path("PORT_RUNNER").is_none()
+        {
+            let adjacent = std::env::current_exe()?.with_file_name("port-runner");
+            ensure!(
+                adjacent.is_file(),
+                "set PORT_RUNNER to the host binary paired with --ios-staticlib"
+            );
+            Some(adjacent)
+        } else {
+            Some(build_release_binary(&opts.workspace_root, "port-runner")?)
+        }
     } else {
         None
     };
@@ -813,15 +845,12 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
 
     // 2. Build (or reuse) `libport_loader.a` for the requested iOS target.
     let staticlib = ensure_ios_staticlib(
+        opts.staticlib.clone(),
         &opts.workspace_root,
         opts.target,
         opts.release,
         &opts.deployment_target,
     )?;
-    let lib_dir = staticlib
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("staticlib has no parent directory"))?;
-
     // 3. Offline-compile mapped PEs into signed-ready ARM64 Mach-O `.aot.o` objects.
     let mut aot_objects: Vec<PathBuf> = opts.extra_aot_objs.clone();
     let aot_stage_dir = stage_root.join("aot_objs");
@@ -935,9 +964,7 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
         swift.arg(obj);
     }
     swift
-        .arg("-L")
-        .arg(lib_dir)
-        .arg("-lport_loader")
+        .arg(&staticlib)
         .arg("-lz")
         .args(["-Xlinker", "-dead_strip"]);
     for arg in crate::static_aot::builtin_link::FLAGS {

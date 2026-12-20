@@ -153,10 +153,9 @@ def kit_hashes(transcript, release, crate, programs, examples):
             if (tool.is_symlink() or not tool.is_file() or not os.access(tool, os.X_OK)
                     or Path(row["executable"]).resolve() != tool.resolve()):
                 raise ValueError(f"unexpected Cargo output for {name}")
-            # This example writes fixture inputs. It does not run a
-            # compiler or carry its cache identity after dead stripping.
-            inputs = kind == "example" and name == "shader_inputs"
-            hashes[name] = program_hash(tool, None if inputs else result["compiler"])
+            # Neither the fixture writer nor the launcher links a shader compiler.
+            standalone = (kind, name) in {("example", "shader_inputs"), ("bin", "port-game-launcher")}
+            hashes[name] = program_hash(tool, None if standalone else result["compiler"])
             if kind == "bin" and name == "port-runner":
                 # A full kit links signed apps with the static library from
                 # the very same port-loader build as the offline compiler.

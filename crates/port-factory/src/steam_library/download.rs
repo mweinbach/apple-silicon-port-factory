@@ -420,6 +420,7 @@ fn download_depot(
 /// Options for the one-command end-to-end Steam -> SSD-portable `.app` workflow (`steam-port`).
 #[derive(Debug, Clone)]
 pub struct SteamPortOptions {
+    pub bundle_msc: bool,
     pub manifest: Option<PathBuf>,
     pub target: String,
     pub download_dir: Option<PathBuf>,
@@ -533,6 +534,7 @@ pub fn port_steam_game(workspace_root: &Path, opts: &SteamPortOptions) -> Result
     };
 
     let convert_opts = SteamConvertOptions {
+        bundle_msc: opts.bundle_msc,
         vulkan: None,
         precompiled: None,
         target: convert_target,

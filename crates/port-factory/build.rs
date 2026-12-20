@@ -69,6 +69,16 @@ fn handler<'a>(items: &'a [Item], name: &str) -> &'a Block {
 }
 
 fn main() {
+    let catalog = "../../db/win32_apis.tsv";
+    println!("cargo:rerun-if-changed={catalog}");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("win32.z");
+    let mut encoder = flate2::write::ZlibEncoder::new(
+        fs::File::create(out).unwrap(),
+        flate2::Compression::fast(),
+    );
+    std::io::copy(&mut fs::File::open(catalog).unwrap(), &mut encoder).unwrap();
+    encoder.finish().unwrap();
+
     let mut names = BTreeSet::new();
     let mut predicates = String::new();
     for (file, name) in [

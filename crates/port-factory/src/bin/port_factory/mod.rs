@@ -11,7 +11,8 @@ pub mod steam;
 
 use anyhow::Result;
 use port_factory::json_output::{exit_codes, JsonEnvelope};
-use std::path::{Path, PathBuf};
+use port_factory::runtime_sdk;
+use std::path::PathBuf;
 
 pub const DEFAULT_OPS_TSV: &str = "db/ops_x86_to_arm64.tsv";
 pub const DEFAULT_ISA_COVERAGE_TSV: &str = "db/isa_coverage.tsv";
@@ -54,6 +55,9 @@ pub fn usage() -> ! {
          \n\
          x86-64 -> ARM64 Ops Database Commands:\n\
            sync [--tsv PATH]                    Export canonical x86-64 -> ARM64 ops catalog to TSV\n\
+           sdk-info | setup-check [--runtime-sdk DIR] [--json]\n\
+           sdk-verify DIR [--json]\n\
+           install-msc PKG [--dest DIR] [--json]\n\
            stats [--json]                       Print summary statistics of the x86-64 -> ARM64 database\n\
            list [--category CAT] [--search STR] List translated op families and their ARM64 patterns\n\
            explain <MNEMONIC_OR_ID>             Show full x86-64 -> ARM64 translation recipe & semantics\n\
@@ -96,7 +100,7 @@ pub fn usage() -> ! {
            shader-capture-inspect [APP_OR_CACHE | --shader-manifest DIR --pso-manifest DIR] [--json]\n\
            capture-shaders <APP_OR_TOML> [--out DIR] [--json]\n\
            estimate-storage GAME_DIR [--out PATH] [--profile full|balanced|compact] [--device ID] [--json]\n\
-           ios-bundle <PE_OR_DIR_OR_TOML> [--plan --json] [--profile full|balanced|compact] [--from-mac-capture PATH] [--gpu-family apple7|apple8|apple9] [--moltenvk PATH] --out <PATH.app|PATH.ipa> [--target device|sim] [--title NAME] [--bundle-id ID] [--exe NAME] [--manifest FILE] [--debug|--release] [--deployment-target 26.0] [--team ID] [--device ID] [--install] [--launch] [--memory-entitlements] [--allow-adhoc] [--no-static-aot] [--aot-max-funcs N] [--extra-aot-obj FILE.o] [--no-precompile-shaders] [--shader-manifest DIR] [--pso-manifest DIR] [--bundle-shader-cache [DIR]] [--optimize-storage none|lossless|high|compact] [--hevc-videos] [--no-hevc-videos] [--video-max-height N] [--video-bitrate KBPS] [--max-tex-dim N] [--strip-unused-dlls] [--keep-lang CODE] [--strip-dlc] [--opt-jobs N] [--opt-dry-run] [--sign ID] [--provisioning-profile FILE] [--xcode-project]\n\
+           ios-bundle <PE_OR_DIR_OR_TOML> [--ios-staticlib FILE] [--plan --json] [--profile full|balanced|compact] [--from-mac-capture PATH] [--gpu-family apple7|apple8|apple9] [--moltenvk PATH] --out <PATH.app|PATH.ipa> [--target device|sim] [--title NAME] [--bundle-id ID] [--exe NAME] [--manifest FILE] [--debug|--release] [--deployment-target 26.0] [--team ID] [--device ID] [--install] [--launch] [--memory-entitlements] [--allow-adhoc] [--no-static-aot] [--aot-max-funcs N] [--extra-aot-obj FILE.o] [--no-precompile-shaders] [--shader-manifest DIR] [--pso-manifest DIR] [--bundle-shader-cache [DIR]] [--optimize-storage none|lossless|high|compact] [--hevc-videos] [--no-hevc-videos] [--video-max-height N] [--video-bitrate KBPS] [--max-tex-dim N] [--strip-unused-dlls] [--keep-lang CODE] [--strip-dlc] [--opt-jobs N] [--opt-dry-run] [--sign ID] [--provisioning-profile FILE] [--xcode-project]\n\
                                                 One-command iOS / iOS Simulator .app or .ipa packager with signed static .aot.o, Tier-1 shaders & optional storage optimization\n\
                                                 For native cache-only shaders set PORT_SHADER_COMPILER=native and pass --deployment-target 26.0 and --shader-manifest DIR and/or --pso-manifest DIR (Compute, Graphics, Mesh, SM1-3 and OpenGL recipes)\n\
            ios-devices [--json]\n\
@@ -118,12 +122,12 @@ pub fn usage() -> ! {
                                                 Download or repair a Windows x64 Steam depot & run post-install setup\n\
            steam-postinstall <GAME_DIR> [--appid ID] [--out DIR]\n\
                                                 Extract installscript.vdf registry & satisfy _CommonRedist\n\
-           steam-convert <APPID_OR_NAME_OR_DIR> [--format app|aot-crate|shaders] [--no-static-aot] [--out PATH] [--max-fns N] [--shader-limit N] [--no-shaders] [--pso-manifest DIR] [--no-host-pso-prewarm] [--bundle-shader-cache [DIR]] [--precompiled-shaders [--shader-manifest DIR] [--native-pipelines host|family] [--with-moltenvk]] [--sign-identity ID]\n\
+           steam-convert <APPID_OR_NAME_OR_DIR> [--runtime-sdk DIR] [--bundle-msc] [--format app|aot-crate|shaders] [--no-static-aot] [--out PATH] [--max-fns N] [--shader-limit N] [--no-shaders] [--pso-manifest DIR] [--no-host-pso-prewarm] [--bundle-shader-cache [DIR]] [--precompiled-shaders [--shader-manifest DIR] [--native-pipelines host|family] [--with-moltenvk]] [--sign-identity ID]\n\
                                                 One-click convert a Steam/Epic/store game or directory to macOS .app / AOT\n\
-                                                For sealed apps only, --shader-kit DIR --out NEW.app [--manifest FILE] uses trusted kit tools without a checkout or Cargo. Requires rustc for the launcher. See steam-convert --help\n\
+                                                For sealed apps only, --shader-kit DIR --out NEW.app [--manifest FILE] uses trusted kit tools without a checkout or Cargo. See steam-convert --help\n\
                                                 --precompiled-shaders uses PORT_SHADER_COMPILER=msc (default), native or prefer-native. With native or prefer-native, --pso-manifest alone packages only recipes. Add --shader-manifest for standalone stages\n\
                                                 For direct Vulkan app playback pass --vulkan-store DIR or --vulkan-capture DIR, plus --moltenvk FILE and --moltenvk-notices FILE. Both directories together check an imported store against the capture. PORT_SHADER_TARGET selects the exact deployment. Combine with --precompiled-shaders for Direct3D\n\
-           steam-port <APPID_OR_NAME> [--qr | --user ACCOUNT] [--validate] [--skip-download] [--shader-limit N] [--no-shaders] [--no-static-aot] [--out PATH.app] [--copy-to /Volumes/SSD] [--dry-run]\n\
+           steam-port <APPID_OR_NAME> [--runtime-sdk DIR] [--bundle-msc] [--qr | --user ACCOUNT] [--validate] [--skip-download] [--shader-limit N] [--no-shaders] [--no-static-aot] [--out PATH.app] [--copy-to /Volumes/SSD] [--dry-run]\n\
                                                 Full end-to-end pipeline: Steam download -> .app bundle -> verify -> optional SSD copy\n\
            bundles [--json]                     List macOS and iOS .app/.ipa bundles and mounted external SSDs\n\
            bundle-verify <PATH.app...> [--full] [--json]\n\
@@ -183,15 +187,76 @@ pub fn usage() -> ! {
     std::process::exit(exit_codes::USAGE_ERROR);
 }
 
-pub fn workspace_root() -> PathBuf {
-    if let Some(ws) = std::env::var_os("PORT_FACTORY_WORKSPACE").filter(|v| !v.is_empty()) {
-        return PathBuf::from(ws);
+#[derive(Default)]
+struct Roots {
+    sdk: Option<PathBuf>,
+    workspace: Option<PathBuf>,
+}
+static ROOTS: std::sync::OnceLock<Roots> = std::sync::OnceLock::new();
+
+pub fn root_options(args: &mut Vec<String>) -> Result<()> {
+    let mut roots = Roots::default();
+    let mut i = 0;
+    while i < args.len() {
+        let opt = match args[i].as_str() {
+            "--" => break,
+            "--runtime-sdk" => &mut roots.sdk,
+            "--shader-kit" if args.get(i + 1).is_some_and(|dir| {
+                runtime_sdk::is_sdk(std::path::Path::new(dir))
+            }) => &mut roots.sdk,
+            "--workspace" => &mut roots.workspace,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if opt.is_some() || i + 1 >= args.len() {
+            return Err(usage_err(format!("expected one {} DIR", args[i])));
+        }
+        *opt = Some(args.remove(i + 1).into());
+        args.remove(i);
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."))
+    ROOTS.set(roots).ok();
+    Ok(())
+}
+
+fn selected_root() -> Result<PathBuf> {
+    let roots = ROOTS.get().expect("CLI roots initialized");
+    runtime_sdk::resolve(roots.sdk.clone(), roots.workspace.clone())
+}
+
+pub fn workspace_root() -> Result<PathBuf> {
+    let root = selected_root()?;
+    if runtime_sdk::is_sdk(&root) {
+        runtime_sdk::verify(&root)?;
+    }
+    Ok(root)
+}
+
+pub fn runtime_command(cmd: &str, args: &[String]) -> Result<i32> {
+    let json = args.iter().any(|s| s == "--json");
+    let args: Vec<_> = args
+        .iter()
+        .filter(|s| *s != "--json")
+        .map(String::as_str)
+        .collect();
+    let data = match (cmd, args.as_slice()) {
+        ("setup-check", []) => port_factory::setup::check(selected_root()),
+        ("sdk-info", []) => runtime_sdk::info(&selected_root()?)?,
+        ("sdk-verify", [dir]) => {
+            let root = PathBuf::from(dir);
+            if !runtime_sdk::is_sdk(&root) {
+                anyhow::bail!("missing sdk-manifest.json in {dir}")
+            }
+            runtime_sdk::info(&root.canonicalize()?)?
+        }
+        ("install-msc", [pkg]) => port_factory::setup::install(pkg.as_ref(), None)?,
+        ("install-msc", [pkg, "--dest", dir]) => {
+            port_factory::setup::install(pkg.as_ref(), Some(dir.as_ref()))?
+        }
+        _ => return Err(usage_err(format!("invalid arguments for {cmd}"))),
+    };
+    bundle::print_report(cmd, json, data)
 }
 
 /// Lightweight cursor over CLI argument slices (`&[String]`) to simplify flag parsing.

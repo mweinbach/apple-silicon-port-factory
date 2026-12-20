@@ -31,9 +31,15 @@ pub fn cmd_steam_scan(args: &[String]) -> Result<i32> {
         }
     }
 
-    let root = workspace_root();
+    let root = workspace_root()?;
     let report = scan_all_steam_libraries(&root)?;
-    let html_path = html_out.unwrap_or_else(|| root.join(DEFAULT_STEAM_BROWSER_HTML));
+    let html_path = html_out.unwrap_or_else(|| {
+        if port_factory::runtime_sdk::is_sdk(&root) {
+            default_apps_dir(&root).with_file_name("steam_library_browser.html")
+        } else {
+            root.join(DEFAULT_STEAM_BROWSER_HTML)
+        }
+    });
     write_steam_browser_html(&report, &html_path)?;
 
     if open_browser {
@@ -55,7 +61,7 @@ pub fn cmd_steam_scan(args: &[String]) -> Result<i32> {
 pub fn cmd_launcher(args: &[String]) -> Result<i32> {
     let mut port: u16 = 7420;
     let mut open_browser = true;
-    let mut ws = workspace_root();
+    let mut ws = workspace_root()?;
 
     let mut cur = ArgCursor::new(args);
     while let Some(a) = cur.next() {
@@ -83,7 +89,7 @@ pub fn cmd_launcher(args: &[String]) -> Result<i32> {
 }
 
 pub fn cmd_launcher_app(args: &[String]) -> Result<i32> {
-    let root = workspace_root();
+    let root = workspace_root()?;
     let mut out_app = default_apps_dir(&root).join("Port Factory.app");
     let mut cur = ArgCursor::new(args);
     while let Some(a) = cur.next() {
@@ -171,7 +177,7 @@ pub fn cmd_steam_download(args: &[String]) -> Result<i32> {
     let Some(target) = target else {
         return Err(usage_err("missing Steam <APPID_OR_NAME>"));
     };
-    let root = workspace_root();
+    let root = workspace_root()?;
     let scan = scan_all_steam_libraries(&root)?;
     let (app_id, title, existing_win_dir) = resolve_steam_target_app_id(&scan, &target)?;
     let clean_title = sanitize_game_title(&title);
@@ -211,6 +217,7 @@ pub fn cmd_steam_port(args: &[String]) -> Result<i32> {
     let mut validate = false;
     let mut skip_download = false;
     let mut precompile_shaders = true;
+    let mut bundle_msc = false;
     let mut emit_static_aot = true;
     let mut shader_limit: Option<usize> = None;
     let mut copy_to: Option<PathBuf> = None;
@@ -240,6 +247,7 @@ pub fn cmd_steam_port(args: &[String]) -> Result<i32> {
             "--manifest" => manifest = Some(cur.next_path_or_err("--manifest requires FILE")?),
             "--skip-download" => skip_download = true,
             "--no-shaders" => precompile_shaders = false,
+            "--bundle-msc" => bundle_msc = true,
             "--no-static-aot" => emit_static_aot = false,
             "--shader-limit" | "--limit" => {
                 let raw = cur.next_or_err("--shader-limit requires N")?;
@@ -259,10 +267,11 @@ pub fn cmd_steam_port(args: &[String]) -> Result<i32> {
     let Some(target) = target else {
         return Err(usage_err("missing <APPID_OR_NAME>"));
     };
-    let root = workspace_root();
+    let root = workspace_root()?;
     let res = port_steam_game(
         &root,
         &SteamPortOptions {
+            bundle_msc,
             manifest,
             target,
             download_dir,
@@ -369,10 +378,10 @@ pub fn cmd_steam_postinstall(args: &[String]) -> Result<i32> {
 
 const CONVERT_HELP: &str = "\
 steam-convert TARGET [--format app|aot-crate|shaders] [--out PATH] [--sign-identity ID]
-  By default build from the workspace. TARGET can be a store ID, name or local path.
+  Use --runtime-sdk DIR or a development checkout. TARGET can be a store ID, name or local path.
   Apps link signed ARM64 blocks into port-runner by default. --no-static-aot
-  selects the older disk cache and writable JIT. --max-fns N controls the separate
-  prototype Rust translation (off for all apps unless explicitly requested).
+  selects disk caching and JIT. Use the aot or aot-crate commands for prototype
+  Rust translation. App builds accept only --max-fns 0.
   Use --manifest FILE to supply game settings with or without --shader-kit.
   Development options include --no-shaders, --shader-limit N, --bundle-shader-cache [DIR]
   and --no-host-pso-prewarm. Sealed apps require full replay.
@@ -392,7 +401,8 @@ To package without a checkout or Cargo, use a trusted scripts/build_shader_kit.s
   dxil-metald. Install any required converter
   libraries separately. For Vulkan, select both files from one inventoried moltenvk/
   build or supply your own driver and notices outside the kit.
-  Xcode tools, Metal and rustc for the app launcher are still required.
+  Xcode and Metal tools are still required. The kit supplies port-game-launcher.
+  --runtime-sdk DIR supports all builds. --bundle-msc is local-only for unsealed apps.
   Only --max-fns 0 is supported (the kit default). Older kits need --no-static-aot.
   For PE or DIR, supply --pso-manifest for Direct3D and --shader-manifest for standalone
   stages. There is no checkout profile or host capture discovery. A PE copies its parent.
@@ -416,6 +426,7 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
     let mut format = ConversionFormat::MacOsApp;
     let mut output_path: Option<PathBuf> = None;
     let mut precompile_shaders = true;
+    let mut bundle_msc = false;
     let mut emit_static_aot = true;
     let mut shader_limit: Option<usize> = None;
     let mut max_aot_functions = None;
@@ -449,6 +460,7 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
                 // Self-contained copy into `Contents/Resources/Game` is always enabled.
             }
             "--no-shaders" => precompile_shaders = false,
+            "--bundle-msc" => bundle_msc = true,
             "--no-static-aot" => emit_static_aot = false,
             "--gpu-family" => {
                 release.gpu_family = Some(super::bundle::gpu_family(
@@ -567,6 +579,7 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
         None
     };
     let opts = SteamConvertOptions {
+        bundle_msc,
         vulkan,
         precompiled: precompiled.then_some(release),
         target,
@@ -591,7 +604,7 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
     let res = if let Some(kit) = shader_kit {
         convert_steam_game_with_kit(&kit, manifest.as_deref(), &opts)?
     } else {
-        convert_steam_game_with_manifest(&workspace_root(), manifest.as_deref(), &opts)?
+        convert_steam_game_with_manifest(&workspace_root()?, manifest.as_deref(), &opts)?
     };
     let store_tag = match res.store.as_deref() {
         Some(s) => format!("{s}:{}", res.app_id),

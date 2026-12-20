@@ -118,7 +118,7 @@ pub(super) fn tools() -> Result<()> {
     Ok(())
 }
 impl Device {
-    fn validate(&self, min: &str, bytes: u64) -> Result<()> {
+    pub(crate) fn validate(&self, min: &str, bytes: u64) -> Result<()> {
         ensure!(
             self.fidelity == "physical" && self.platform == "iOS" && self.udid != "unknown",
             "select a physical iPhone or iPad with a UDID"

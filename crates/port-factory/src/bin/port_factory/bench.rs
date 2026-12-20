@@ -39,7 +39,7 @@ pub fn cmd_bench(args: &[String]) -> Result<i32> {
         return Ok(exit_codes::OK);
     }
 
-    let root = workspace_root();
+    let root = workspace_root()?;
     let mut mode = BenchMode::Aot;
     let mut only: Vec<String> = Vec::new();
     let mut tolerance = DEFAULT_TOLERANCE;

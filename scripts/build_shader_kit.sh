@@ -58,7 +58,7 @@ host=aarch64-apple-darwin
 # even though the app links its static runner for macOS 27.
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
 target=${CARGO_TARGET_DIR:-"$PWD/target"}
-programs="port-factory port-runner dxil-metald d3d12-replay vulkan-program vulkan-store"
+programs="port-factory port-game-launcher port-runner dxil-metald d3d12-replay vulkan-program vulkan-store"
 examples="native-coverage standalone-coverage vulkan-coverage portable_selection shader_inputs"
 set -- -p port-factory -p port-loader -p dxil-metal -p d3d12-metal -p d3d12-replay
 for tool in $programs; do

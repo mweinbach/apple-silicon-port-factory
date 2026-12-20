@@ -172,18 +172,56 @@ cargo opsdb -- optimize-assets /path/to/Game --out /path/to/Game_Optimized \
   --manifest games/alan-wake-2/game.toml --profile compact --dry-run
 ```
 
+### Runtime SDK
+
+Build the developer distribution with Rust, Python 3, Xcode and its Metal toolchain.
+The device archive is included when the Rust iOS target is installed. Use
+`--with-ios` to require it, `--without-ios` to omit it or `--with-ios-sim` to add
+the separate simulator archive.
+
+```sh
+scripts/build_runtime_sdk.sh --with-ios out/Runtime
+out/Runtime/bin/port-factory sdk-verify out/Runtime --json
+PORT_RUNTIME_SDK="$PWD/out/Runtime" cargo test -p port-factory --test bundle_cold_launch runtime_sdk_off_checkout -- --ignored --test-threads=1
+```
+
+Keep the entire directory together, for example under
+`ASPF.app/Contents/Resources/Runtime`. Run its `bin/port-factory` from any directory.
+Use `--runtime-sdk DIR`, `--shader-kit DIR` or `PORT_RUNTIME_SDK` to select it explicitly.
+Legacy flat shader kits still use `--shader-kit` and their own SHA256SUMS inventory.
+Development commands can select a checkout with `--workspace DIR` or `PORT_WORKSPACE`.
+
+`sdk-info --json` reports the active mode and verification result. SDK verification
+checks the file inventory and ARM64 targets, plus the loader ABI and compiler
+identity in the host runner and each archive. The recorded shader namespace is
+the strict macOS 27 native namespace for the build toolchain. Mobile shader
+recipes retain their target-specific namespaces. Authenticate the distribution
+separately. Recreate the inventory after any signing change to an SDK binary.
+
+`setup-check --json` reports prerequisites in `data.prerequisites`. Its USB flag
+requires a paired, available wired device in Developer Mode. Signing and storage
+are checked for each app. Device bundles can be verified offline with
+`ios-verify Game.app --allow-adhoc`. An ad-hoc app cannot be installed on an iPhone.
+`--ios-staticlib FILE` or `PORT_IOS_STATICLIB` can select an archive and `PORT_RUNNER`
+selects the host runner. SDK overrides must match the recorded digests.
+
 ### macOS app requirements and runtime state
 
 Both development and sealed apps target Apple Silicon, Metal 4 and macOS 27.0 or later.
-Development builds need a local Apple Metal Shader Converter library. Set
-`METAL_IRCONVERTER_DYLIB` if discovery fails. Legacy DXBC conversion needs
+Development builds use host MSC for shader conversion. Install an Apple-signed
+package with `port-factory install-msc FILE.pkg --json` or set `METAL_IRCONVERTER_DYLIB`.
+The default install updates `~/.local/opt/metal-shaderconverter`. With `--dest DIR`,
+the symlink lives alongside DIR. Use `--bundle-msc` only for local use. The
+bundled Apple software cannot be redistributed. `bundle-verify` reports
+`host-msc`, `bundled-msc-local-only` or `sealed-no-msc` in the `msc_mode` check. Legacy DXBC conversion needs
 `libdxilconv.dylib` and Vulkan needs `libMoltenVK.dylib`. Sealed builds omit compiler libraries.
 
 Both `steam-port` and `steam-convert` accept `--manifest FILE`. Use game-relative paths for
 `exe` and `working_dir`. The guest starts in the executable's directory when `working_dir`
 is absent. The `[launch_env]` table supplies guest variables only. Use `--no-static-aot`
-to select disk caching and JIT. Prototype Rust translation requires an explicit positive
-`--max-fns` for app builds.
+to select disk caching and JIT. Use `aot` or `aot-crate` for prototype Rust translation.
+App builds use the prebuilt launcher with signed `Contents/Resources/launcher.json`.
+Set `PORT_GAME_LAUNCHER` to override the launcher during development.
 
 The packager filters redistributable installers and writes Steam metadata into the
 staged payload. Rebuilding an existing development app requires a volume supporting

@@ -99,7 +99,7 @@ pub fn cmd_verify_x86(args: &[String]) -> Result<i32> {
         );
         return Ok(exit_codes::OK);
     }
-    let root = workspace_root();
+    let root = workspace_root()?;
     let mut run_oracle = false;
     let mut force_build = false;
     let mut json = false;
@@ -257,7 +257,7 @@ pub fn cmd_verify_x86(args: &[String]) -> Result<i32> {
 }
 
 fn run_debug_python(script_name: &str, args: &[String]) -> Result<i32> {
-    let root = workspace_root();
+    let root = workspace_root()?;
     let script = resolve_debug_script(&root, script_name)?;
     let status = std::process::Command::new("python3")
         .arg(&script)
@@ -300,7 +300,7 @@ pub fn cmd_nan_trace(args: &[String]) -> Result<i32> {
         );
         return Ok(exit_codes::OK);
     }
-    let root = workspace_root();
+    let root = workspace_root()?;
     let mut target: Option<PathBuf> = None;
     let mut game_dir: Option<PathBuf> = None;
     let mut control_dir: Option<PathBuf> = None;
@@ -463,7 +463,7 @@ pub fn cmd_boot_triage(args: &[String]) -> Result<i32> {
     }
 
     let mut opts = BootTriageOptions {
-        workspace_root: workspace_root(),
+        workspace_root: workspace_root()?,
         ..BootTriageOptions::default()
     };
     let mut json_only = false;

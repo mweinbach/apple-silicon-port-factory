@@ -47,9 +47,21 @@ fn canonical_command_name(cmd: &str) -> &str {
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        if let Ok(exe) = std::env::current_exe() {
+            if exe.ends_with("Contents/MacOS/PortFactoryLauncher") {
+                if let Err(e) = ::port_factory::launcher::open_launcher_app(&exe) {
+                    eprintln!("{e:#}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+        }
+    }
     if args.first().is_some_and(|s| s == "--") {
         args.remove(0);
     }
+    let roots = port_factory::root_options(&mut args);
     let Some(cmd) = args.first().map(|s| s.as_str()) else {
         usage();
     };
@@ -57,7 +69,10 @@ fn main() {
     let want_json = rest.iter().any(|a| a == "--json");
     let canonical = canonical_command_name(cmd);
 
-    let res = match cmd {
+    let res = roots.and_then(|_| match cmd {
+        "sdk-info" | "sdk-verify" | "setup-check" | "install-msc" => {
+            port_factory::runtime_command(cmd, rest)
+        }
         "sync" => db::cmd_sync(rest),
         "stats" => db::cmd_stats(rest),
         "list" => db::cmd_list(rest),
@@ -121,13 +136,15 @@ fn main() {
         "bench" | "benchmark" => bench::cmd_bench(rest),
         "-h" | "--help" | "help" => usage(),
         other => Err(usage_err(format!("unknown subcommand {other:?}"))),
-    };
+    });
 
     match res {
         Ok(code) => std::process::exit(code),
         Err(err) => {
             let code = if err.downcast_ref::<UsageError>().is_some() {
                 exit_codes::USAGE_ERROR
+            } else if cmd == "sdk-verify" {
+                exit_codes::VERIFICATION_FAILED
             } else {
                 exit_codes::RUNTIME_ERROR
             };

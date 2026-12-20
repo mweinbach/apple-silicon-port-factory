@@ -134,7 +134,7 @@ pub fn cmd_aot_prewarm(args: &[String]) -> Result<i32> {
         }
     }
 
-    let ws = workspace_root();
+    let ws = workspace_root()?;
     let runner = find_or_build_host_port_runner(&ws)?;
     let mut cmd = std::process::Command::new(&runner);
     if let Some(ref mp) = manifest_path {
@@ -203,7 +203,7 @@ pub fn cmd_aot_prewarm(args: &[String]) -> Result<i32> {
 }
 
 pub fn cmd_pso_prewarm(args: &[String]) -> Result<i32> {
-    let mut opts = PsoPrewarmOptions::new(workspace_root());
+    let mut opts = PsoPrewarmOptions::new(workspace_root()?);
     let mut json = false;
     let mut sm13_libraries_only = false;
 
@@ -367,7 +367,7 @@ pub fn cmd_aot_static_obj(args: &[String]) -> Result<i32> {
         }
     });
 
-    let runner = find_or_build_host_port_runner(&workspace_root())?;
+    let runner = find_or_build_host_port_runner(&workspace_root()?)?;
     let mut cmd = std::process::Command::new(&runner);
     if is_aot {
         cmd.arg("--aot-to-o")
@@ -481,6 +481,7 @@ pub(super) fn gpu_family(value: &str) -> Result<dxil_metal::GpuFamily> {
 pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
     let mut source: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut staticlib = None;
     let mut target = IosTarget::Device;
     let mut title_override: Option<String> = None;
     let mut bundle_id: Option<String> = None;
@@ -517,6 +518,9 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
     while let Some(a) = cur.next() {
         match a {
             "--out" | "-o" => out_path = Some(cur.next_path_or_err("--out requires PATH")?),
+            "--ios-staticlib" => {
+                staticlib = Some(cur.next_path_or_err("--ios-staticlib requires FILE")?)
+            }
             "--plan" => plan = true,
             "--json" => json = true,
             "--profile" => {
@@ -681,7 +685,8 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
         bail!("--install/--launch requires --device ID and a signed device .app");
     }
 
-    let mut opts = IosBundleOptions::new(workspace_root(), source, out_path);
+    let mut opts = IosBundleOptions::new(workspace_root()?, source, out_path);
+    opts.staticlib = staticlib;
     let _capture_dir = if let Some(src) = from_mac {
         if shader_manifest.is_some() || pso_manifest.is_some() || bundle_shader_cache_from.is_some()
         {
@@ -701,7 +706,7 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
         None
     };
     opts.gpu_family = family;
-    opts.moltenvk = moltenvk;
+    opts.moltenvk = moltenvk.or(opts.moltenvk);
     opts.team = team;
     opts.device = device_id;
     opts.memory_entitlements = memory;
@@ -895,7 +900,7 @@ pub fn cmd_optimize_assets(args: &[String]) -> Result<i32> {
         return Err(usage_err("optimize-assets requires --out <DST_DIR>"));
     };
 
-    opts.workspace_root = Some(workspace_root());
+    opts.workspace_root = Some(workspace_root()?);
     if manifest_path.is_none() {
         let sibling = src_dir.join("game.toml");
         if sibling.is_file() {
@@ -922,7 +927,7 @@ pub fn cmd_bundles(args: &[String]) -> Result<i32> {
             other => return Err(usage_err(format!("unknown bundles flag {other:?}"))),
         }
     }
-    let root = workspace_root();
+    let root = workspace_root()?;
     let bundles = list_packaged_bundles(&root);
     let vols = list_external_volumes();
     if json {
@@ -1074,7 +1079,7 @@ pub fn capture(command: &str, args: &[String]) -> Result<i32> {
         let mut cmd = if app {
             Command::new(capture::executable(&src)?)
         } else {
-            let mut c = Command::new(find_or_build_host_port_runner(&workspace_root())?);
+            let mut c = Command::new(find_or_build_host_port_runner(&workspace_root()?)?);
             c.arg("--manifest").arg(&src);
             c
         };
@@ -1125,7 +1130,7 @@ pub fn capture(command: &str, args: &[String]) -> Result<i32> {
     print_report(command, json, data)
 }
 
-fn print_report(command: &str, json: bool, data: serde_json::Value) -> Result<i32> {
+pub(super) fn print_report(command: &str, json: bool, data: serde_json::Value) -> Result<i32> {
     if json {
         let value =
             port_factory::json_output::parse_json(&data.to_string()).map_err(anyhow::Error::msg)?;

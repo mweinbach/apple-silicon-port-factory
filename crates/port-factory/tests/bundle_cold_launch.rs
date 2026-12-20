@@ -24,7 +24,7 @@ use port_factory::bundle_common::{
     codesign_macos_target, generate_macos_runtime_entitlements_plist, MacOsSignOptions,
 };
 use port_factory::steam_library::{
-    format_bundle_verify_report, generate_bundle_launcher_source, generate_game_manifest_toml,
+    format_bundle_verify_report, generate_bundle_launcher_metadata, generate_game_manifest_toml,
     generate_info_plist, stage_bundle_frameworks, verify_app_bundle, BundleCheckStatus,
     BundleLauncherConfig,
 };
@@ -421,23 +421,13 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
         aot_dylib_name: "libcoldtest_aot.dylib",
         extra_aot_dylibs: &[],
     };
-    let launcher_rs = tmp.0.join("coldtest_launcher.rs");
     let launcher_bin = macos_dir.join("ColdTest");
-    fs::write(&launcher_rs, generate_bundle_launcher_source(&launcher_cfg)).unwrap();
-    let rustc_launcher = Command::new("rustc")
-        .args([
-            "--edition=2021",
-            &launcher_rs.to_string_lossy(),
-            "-o",
-            &launcher_bin.to_string_lossy(),
-        ])
-        .output()
-        .expect("compile bundle launcher");
-    assert!(
-        rustc_launcher.status.success(),
-        "bundle launcher compile failed:\n{}",
-        String::from_utf8_lossy(&rustc_launcher.stderr)
-    );
+    fs::write(
+        resources_dir.join("launcher.json"),
+        generate_bundle_launcher_metadata(&launcher_cfg),
+    )
+    .unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_port-game-launcher"), &launcher_bin).unwrap();
 
     // 5. Phase A: Verify exact empty-env (`env_clear()`) resolution via a compiled probe runner.
     let probe_rs = tmp.0.join("probe_runner.rs");
@@ -915,3 +905,157 @@ mod shader_kit;
 #[cfg(target_os = "macos")]
 #[path = "bundle_cold_launch/vulkan.rs"]
 mod vulkan;
+
+/// Set PORT_RUNTIME_SDK to a build_runtime_sdk.sh output with device support.
+/// Clone first so negative checks cannot alter the original release.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a complete Runtime SDK, macOS and iPhoneOS SDKs"]
+fn runtime_sdk_off_checkout() {
+    let sdk = PathBuf::from(std::env::var_os("PORT_RUNTIME_SDK").expect("set PORT_RUNTIME_SDK"));
+    let tmp = make_temp_dir("runtime");
+    let root = tmp.0.canonicalize().unwrap();
+    let runtime = root.join("ASPF.app/Contents/Resources/Runtime");
+    fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+    assert!(Command::new("/bin/cp")
+        .arg("-cR")
+        .arg(sdk)
+        .arg(&runtime)
+        .status()
+        .unwrap()
+        .success());
+    let cwd = root.join("separate");
+    fs::create_dir_all(cwd.join("Game/bin")).unwrap();
+    fs::write(
+        cwd.join("Game/bin/ColdTest.exe"),
+        build_synthetic_pe32plus(),
+    )
+    .unwrap();
+    fs::write(
+        cwd.join("settings.toml"),
+        "name = \"ColdTest\"\nexe = \"bin/ColdTest.exe\"\nworking_dir = \"bin\"\n",
+    )
+    .unwrap();
+
+    let policy = format!(
+        r#"(version 1)(allow default)
+        (deny file-read* (subpath {:?}))
+        (deny process-exec (regex #"/(cargo|rustc|python3[^/]*)$"))"#,
+        workspace_root().canonicalize().unwrap()
+    );
+    let run = |args: &[&str], ok: bool| {
+        let out = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &policy,
+                "/bin/sh",
+                "-c",
+                r#"if command -v cargo || command -v rustc; then exit 99; fi
+            exec "$@""#,
+                "smoke",
+            ])
+            .arg(runtime.join("bin/port-factory"))
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &root)
+            .current_dir(&cwd)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            out.status.success(),
+            ok,
+            "{args:?} {}\n{text}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if args.contains(&"--json") {
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(json["schema_version"], 1);
+            assert_eq!(json["ok"], ok);
+        }
+        text
+    };
+    let verify = ["sdk-verify", runtime.to_str().unwrap(), "--json"];
+    run(&verify, true);
+    let data = run(&["setup-check", "--json"], true);
+    let setup: serde_json::Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(setup["data"]["requires_rust"], false);
+    assert_eq!(setup["data"]["requires_python"], false);
+    assert_eq!(setup["data"]["prerequisites"].as_array().unwrap().len(), 10);
+    let catalog = runtime.join("db/game_profiles.tsv");
+    let mut original = fs::read(&catalog).unwrap();
+    original[0] ^= 1;
+    fs::write(&catalog, &original).unwrap();
+    assert!(run(&verify, false).contains("SHA-256"));
+    fs::remove_file(&catalog).unwrap();
+    assert!(run(&verify, false).contains("game_profiles.tsv"));
+    original[0] ^= 1;
+    fs::write(&catalog, &original).unwrap();
+    let index = runtime.join("sdk-manifest.json");
+    let bytes = fs::read(&index).unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    manifest["shader_namespace"] = "wrong".into();
+    fs::write(&index, manifest.to_string()).unwrap();
+    assert!(run(&verify, false).contains("shader_namespace"));
+    fs::write(index, bytes).unwrap();
+
+    run(&["win32-audit", "Game", "--json"], true);
+    run(&["scan", "Game", "--json"], true);
+    run(&["audit-game", "Game", "--json"], true);
+    run(
+        &[
+            "steam-convert",
+            "Game",
+            "--manifest",
+            "settings.toml",
+            "--no-shaders",
+            "--sign-identity",
+            "-",
+            "--out",
+            "Mac.app",
+        ],
+        true,
+    );
+    assert!(run(&["bundle-verify", "Mac.app", "--full", "--json"], true).contains("host-msc"));
+    let contents = cwd.join("Mac.app/Contents");
+    assert!(!contents
+        .join("Frameworks/libmetalirconverter.dylib")
+        .exists());
+    let res = contents.join("Resources");
+    assert!(fs::read_to_string(res.join("game.toml"))
+        .unwrap()
+        .contains("working_dir = \"bin\""));
+    assert!(fs::read_dir(res.join("AOT")).unwrap().next().is_none());
+    let info = fs::read_to_string(contents.join("Info.plist")).unwrap();
+    let exe =
+        port_factory::bundle_common::extract_plist_string(&info, "CFBundleExecutable").unwrap();
+    let output = Command::new(contents.join("MacOS").join(exe))
+        .arg("--aot-info")
+        .env_clear()
+        .current_dir(&cwd)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("bin/ColdTest.exe"));
+    run(
+        &[
+            "ios-bundle",
+            "Game",
+            "--manifest",
+            "settings.toml",
+            "--target",
+            "device",
+            "--no-precompile-shaders",
+            "--allow-adhoc",
+            "--out",
+            "Phone.app",
+        ],
+        true,
+    );
+    run(
+        &["ios-verify", "Phone.app", "--allow-adhoc", "--json"],
+        true,
+    );
+}

@@ -276,9 +276,34 @@ fn scan_wine_declarations(root: &Path, entries: &mut Vec<Win32ApiEntry>) -> Resu
 }
 
 impl Win32Database {
+    pub fn runtime(root: &Path) -> Result<Self> {
+        let path = root.join("db/win32_apis.tsv");
+        if root.join("db").is_dir() || crate::runtime_sdk::is_sdk(root) || crate::runtime_sdk::checkout(root)
+        {
+            return Self::from_tsv(
+                &fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?,
+            );
+        }
+        Self::embedded()
+    }
+
+    pub(crate) fn embedded() -> Result<Self> {
+        use std::io::Read;
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/win32.z"));
+        let mut text = String::new();
+        flate2::read::ZlibDecoder::new(&bytes[..]).read_to_string(&mut text)?;
+        Self::from_tsv(&text)
+    }
+
     /// Scan `crates/win32-rt/src` to build the canonical [`Win32Database`].
     pub fn from_workspace_src(workspace_root: &Path) -> Result<Self> {
         let src_root = workspace_root.join("crates/win32-rt/src");
+        anyhow::ensure!(
+            src_root.is_dir(),
+            "missing Win32 source directory {}",
+            src_root.display()
+        );
         let mut entries = Vec::new();
 
         // 1. Core DLLs scanned just like `crates/win32-rt/build.rs`.
@@ -429,6 +454,7 @@ impl Win32Database {
         }
 
         scan_wine_declarations(workspace_root, &mut entries)?;
+        anyhow::ensure!(!entries.is_empty(), "empty Win32 API catalog");
         Ok(Self::from_entries(entries))
     }
 
@@ -539,6 +565,7 @@ impl Win32Database {
                 source_file: source_file.into(),
             });
         }
+        anyhow::ensure!(!entries.is_empty(), "empty Win32 API catalog");
         Ok(Self::from_entries(entries))
     }
 
@@ -2074,6 +2101,27 @@ extern "win64" fn synth_bridge_stub_impl() -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_source_and_standalone_catalog() -> anyhow::Result<()> {
+        let tmp = crate::bundle_common::TempDirGuard::create_unique("win32-sdk")?;
+        let root = tmp.path();
+        assert!(Win32Database::from_workspace_src(root).is_err());
+        fs::create_dir_all(root.join("crates/win32-rt/src"))?;
+        assert!(Win32Database::from_workspace_src(root).is_err());
+        fs::write(root.join("sdk-manifest.json"), "{}")?;
+        assert!(Win32Database::runtime(root).is_err());
+        fs::create_dir(root.join("db"))?;
+        let header = "dll\tsymbol\tordinal\tcategory\timpl_kind\trust_path\tsource_file\n";
+        assert!(Win32Database::from_tsv(header).is_err());
+        let tsv = Win32Database::embedded()?.format_tsv();
+        fs::write(
+            root.join("db/win32_apis.tsv"),
+            tsv.lines().take(2).collect::<Vec<_>>().join("\n"),
+        )?;
+        assert_eq!(Win32Database::runtime(root)?.entries.len(), 1);
+        Ok(())
+    }
+
     use super::*;
 
     #[test]

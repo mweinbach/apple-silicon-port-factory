@@ -1101,7 +1101,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Comma-separated paths to precompiled native AOT dylibs to load.",
         affects_aot_key: false,
-        crates: &["port-loader", "win32-rt"],
+        crates: &["port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_AOT_FALLBACK_DIR",
@@ -2751,6 +2751,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal", "dxil-metal", "pe-image", "port-factory", "port-loader", "win32-rt", "wwise-audio"],
     },
     KnobSpec {
+        name: "PORT_GAME_LAUNCHER",
+        aliases: &[],
+        kind: KnobType::Path,
+        default: "",
+        description: "Prebuilt macOS game launcher.",
+        affects_aot_key: false,
+        crates: &["port-factory"],
+    },
+    KnobSpec {
         name: "PORT_GFX_DESC_TABLE_EXACT",
         aliases: &["AW2_GFX_DESC_TABLE_EXACT"],
         kind: KnobType::Bool,
@@ -3129,6 +3138,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal"],
     },
     KnobSpec {
+        name: "PORT_IOS_MOLTENVK",
+        aliases: &[],
+        kind: KnobType::Path,
+        default: "",
+        description: "Prebuilt iOS MoltenVK library.",
+        affects_aot_key: false,
+        crates: &["port-factory"],
+    },
+    KnobSpec {
         name: "PORT_IOS_NORMAL_QOS",
         aliases: &[],
         kind: KnobType::Bool,
@@ -3163,6 +3181,15 @@ pub const KNOBS: &[KnobSpec] = &[
         description: "Reset MTL4Compiler scratch after N cold PSO compiles (default 12 on iOS, 0 on macOS).",
         affects_aot_key: false,
         crates: &["dxil-metal"],
+    },
+    KnobSpec {
+        name: "PORT_IOS_STATICLIB",
+        aliases: &[],
+        kind: KnobType::Path,
+        default: "",
+        description: "Prebuilt iOS port-loader archive.",
+        affects_aot_key: false,
+        crates: &["port-factory"],
     },
     KnobSpec {
         name: "PORT_JIT",
@@ -4395,7 +4422,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Path to additional Windows registry key/value TSV file to import.",
         affects_aot_key: false,
-        crates: &["port-loader", "win32-rt"],
+        crates: &["port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_RENDER_DOM_EXACT",
@@ -4513,6 +4540,15 @@ pub const KNOBS: &[KnobSpec] = &[
         description: "Override path to port-runner executable used when spawning Windows child processes.",
         affects_aot_key: false,
         crates: &["win32-rt"],
+    },
+    KnobSpec {
+        name: "PORT_RUNTIME_SDK",
+        aliases: &[],
+        kind: KnobType::Path,
+        default: "",
+        description: "Verified standalone Runtime directory.",
+        affects_aot_key: false,
+        crates: &["port-factory"],
     },
     KnobSpec {
         name: "PORT_SCREENSHOT",
@@ -5136,6 +5172,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["win32-rt"],
     },
     KnobSpec {
+        name: "PORT_WORKSPACE",
+        aliases: &[],
+        kind: KnobType::Path,
+        default: "",
+        description: "Development workspace root.",
+        affects_aot_key: false,
+        crates: &["port-factory"],
+    },
+    KnobSpec {
         name: "PORT_WPAD_URL",
         aliases: &["WPAD_URL"],
         kind: KnobType::String,
@@ -5232,6 +5277,7 @@ mod tests {
         // dxil-metal/build.rs supplies this identity to env! at compile time.
         ("PORT_SHADER_BUILD", Build, &["dxil-metal"]),
         // Apple tool settings used by the target probe, timing reports and tests.
+        ("DYLD_FALLBACK_LIBRARY_PATH", Host, &["port-factory"]),
         ("IPHONEOS_DEPLOYMENT_TARGET", Host, &["dxil-metal", "port-factory", "x86-runtime"]),
         ("MACOSX_DEPLOYMENT_TARGET", Host, &["dxil-metal", "port-factory"]),
         ("MTL_DEBUG_LAYER", Host, &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"]),
