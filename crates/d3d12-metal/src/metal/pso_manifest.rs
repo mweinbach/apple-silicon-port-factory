@@ -15,6 +15,9 @@
 //!   PSO in parallel across CPU cores directly into the local device's `MTL4Archive`, while
 //!   warm launches optionally hydrate archives into memory in the background (`PORT_PSO_HYDRATE`).
 
+mod mobile;
+pub use mobile::{visit_mobile_stages, verify_mobile_stages};
+
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;

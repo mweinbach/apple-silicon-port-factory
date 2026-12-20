@@ -402,7 +402,9 @@ impl Bundle {
                 return Err(invalid("incomplete precompiled pipeline manifest"));
             }
             for entry in &manifest.entries {
-                if !mac && uses_dxbc_inputs(&entry.recipe) {
+                if !mac && uses_dxbc_inputs(&entry.recipe)
+                    && (self.gpu_family == 0 || self.requests == 0 ||
+                        !matches!(entry.recipe, PsoRecipe::Compute { .. } | PsoRecipe::Graphics { .. } | PsoRecipe::Mesh { .. })) {
                     return Err(invalid(format!(
                         "unsupported iOS pipeline recipe {:032x}",
                         entry.key
@@ -803,6 +805,14 @@ pub fn activate_for_ios_executable(exe: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn check_family(target: u32, host: u32, archives: bool) -> io::Result<()> {
+    if target != 0 && (host < target || (archives && host != target)) {
+        let requirement = if archives { "binary archives require exactly" } else { "shaders require at least" };
+        return Err(invalid(format!("precompiled {requirement} Apple{}, device selects Apple{}", target - 1000, host - 1000)));
+    }
+    Ok(())
+}
+
 fn activate(verified: VerifiedBundle, cache_base: Option<&Path>) -> io::Result<()> {
     let mut bundle = verified.bundle;
     bundle.root = bundle.root.canonicalize()?;
@@ -825,12 +835,16 @@ fn activate(verified: VerifiedBundle, cache_base: Option<&Path>) -> io::Result<(
             policy.as_str()
         )));
     }
-    let family = crate::CompileOptions::default().min_gpu_family as u32;
-    if bundle.gpu_family != 0 && family != bundle.gpu_family {
-        return Err(invalid(format!(
-            "precompiled shaders target GPU family {}, this runtime selects {family}",
-            bundle.gpu_family
-        )));
+    let host = crate::compiler::default_min_gpu_family() as u32;
+    check_family(bundle.gpu_family, host, bundle.native_archives().next().is_some())?;
+    #[cfg(feature = "metal")]
+    if bundle.gpu_family != 0 {
+        use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily};
+        if let Some(device) = MTLCreateSystemDefaultDevice() {
+            if !device.supportsFamily(MTLGPUFamily::Apple7) {
+                return Err(invalid("sealed shaders require Apple7 or newer"));
+            }
+        }
     }
     #[cfg(feature = "metal")]
     if bundle.utility_path().is_some() {

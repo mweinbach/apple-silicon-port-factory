@@ -1980,6 +1980,10 @@ fn run_with_args(mut args: Args, embedded_host: bool, linked_static: bool) -> an
     #[cfg(target_os = "ios")]
     dxil_metal::precompiled::activate_for_ios_executable(&std::env::current_exe()?)
         .map_err(|e| anyhow::anyhow!("precompiled iOS shaders: {e}"))?;
+    #[cfg(target_os = "ios")]
+    if let Some(bundle) = dxil_metal::precompiled::active() {
+        d3d12_metal::metal::pso_manifest::verify_mobile_stages(bundle).map_err(anyhow::Error::msg)?;
+    }
     let is_bringup_run = !embedded_host && target::bundled_game_dir().is_none();
     let fail_on_unimpl = resolve_fail_on_unimpl_op(
         args.fail_on_unimpl_op,

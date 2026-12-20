@@ -153,7 +153,7 @@ pub struct CompileOptions {
 /// Uses `Apple9` on Apple9+ devices (M3, M4, M5/Apple10, M6/Apple11+, and headless builds)
 /// so prebuilt `.aw2s` caches stay compatible across M3/M4/M5/M6+, while automatically
 /// stepping down to `Apple8` (M2) or `Apple7` (M1) when running on older Apple Silicon Macs.
-fn default_min_gpu_family() -> GpuFamily {
+pub(crate) fn default_min_gpu_family() -> GpuFamily {
     #[cfg(feature = "metal")]
     {
         static FAMILY: std::sync::OnceLock<GpuFamily> = std::sync::OnceLock::new();
@@ -179,9 +179,31 @@ fn default_min_gpu_family() -> GpuFamily {
     }
 }
 
+impl GpuFamily {
+    pub fn apple_target(id: u32) -> Option<Self> {
+        match id {
+            1007 => Some(Self::Apple7),
+            1008 => Some(Self::Apple8),
+            1009 => Some(Self::Apple9),
+            _ => None,
+        }
+    }
+}
+
 impl Default for CompileOptions {
     fn default() -> Self {
-        Self::for_family(default_min_gpu_family())
+        // Activation has precedence over the isolated packaging worker's target.
+        let family = match crate::precompiled::active() {
+            Some(bundle) => GpuFamily::apple_target(bundle.gpu_family),
+            None => {
+                static BUILD_TARGET: std::sync::OnceLock<Option<GpuFamily>> = std::sync::OnceLock::new();
+                *BUILD_TARGET.get_or_init(|| {
+                    std::env::var("PORT_PRECOMPILED_GPU_FAMILY").ok()
+                        .and_then(|s| GpuFamily::apple_target(s.parse().ok()?))
+                })
+            }
+        };
+        Self::for_family(family.unwrap_or_else(default_min_gpu_family))
     }
 }
 

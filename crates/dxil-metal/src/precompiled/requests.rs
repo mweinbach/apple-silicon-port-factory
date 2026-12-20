@@ -108,6 +108,9 @@ impl Requests {
                         local_root_signature: local.as_deref(),
                         options: &e.options,
                     };
+                    if !matches!(bundle.gpu_family, 1007..=1009) || request.manifest_key_version(e.key).is_none() {
+                        return Err(invalid(format!("invalid recorded shader key {:032x}", e.key)));
+                    }
                     let (header, lower) = *direct.get_or_insert_with(|| {
                         // The mixed policy can contain opaque MSC inputs. Only the
                         // native provenance path requires a supported header.

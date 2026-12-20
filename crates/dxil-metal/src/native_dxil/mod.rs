@@ -24,6 +24,11 @@ mod inspect;
 mod math;
 mod memory;
 pub(crate) mod mesh;
+
+/// Validate original mesh interfaces without creating a Metal pipeline.
+pub fn check_mesh_link(amplification: Option<&[u8]>, mesh: &[u8], pixel: Option<&[u8]>) -> std::result::Result<(), crate::Error> {
+    mesh::check_link(amplification, mesh, pixel).map(drop)
+}
 mod metadata;
 mod guarded;
 pub mod inactive;

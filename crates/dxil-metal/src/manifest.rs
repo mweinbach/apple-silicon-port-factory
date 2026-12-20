@@ -388,6 +388,36 @@ impl Manifest {
         out
     }
 
+    /// Re-record original requests with one changed target, using the same
+    /// root canonicalization and converter-independent key as live recording.
+    pub fn retarget(&self, dst: &Path, family: crate::GpuFamily) -> Result<usize, Error> {
+        let writer = ManifestWriter::open(dst)?;
+        for e in &self.entries {
+            let bytes = self.input(e)?;
+            if e.kind != ManifestKind::Direct3D {
+                writer.record_portable(e, &bytes)?;
+                continue;
+            }
+            let root = |h| self.root_signature_blob(h).and_then(|b|
+                crate::RootSignatureDesc::from_blob(&b).map(RootSignature::new_deferred));
+            let global = e.root_signature.map(root).transpose()?;
+            let local = e.local_root_signature.map(root).transpose()?;
+            let mut options = e.options.clone();
+            let mut req = CompileRequest {
+                dxil: &bytes, entry_point: e.entry_point.as_deref(),
+                expected_stage: e.expected_stage, root_signature: global.as_deref(),
+                local_root_signature: local.as_deref(), options: &e.options,
+            };
+            if req.manifest_key_version(e.key).is_none() {
+                return Err(Error::Io(format!("invalid original shader key {:032x}", e.key)));
+            }
+            options.min_gpu_family = family;
+            req.options = &options;
+            writer.record(&req)?;
+        }
+        Ok(writer.len())
+    }
+
     /// Merge and deduplicate Tier-1 requests into `dst_dir`. Resolve each
     /// referenced stage input and optional root signature across the source
     /// directories. Fail if no valid copy exists. Write `records.aw2m` atomically.

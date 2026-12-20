@@ -677,7 +677,7 @@ fn legacy_reflection_is_required_for_reference_and_forbidden_for_strict() {
 #[test]
 fn sealed_activation_is_cache_only_and_never_writes_to_the_input() {
     const CHILD: &str = "PORT_TEST_ACTIVATE_INVENTORY";
-    let opts = CompileOptions::default();
+    let opts = CompileOptions::for_family(crate::GpuFamily::Apple7);
     let req = CompileRequest::new(COMPUTE, None, &opts).stage(ShaderStage::Compute);
     if let Some(root) = env::var_os(CHILD) {
         let root = PathBuf::from(root);
@@ -696,6 +696,9 @@ fn sealed_activation_is_cache_only_and_never_writes_to_the_input() {
             assert!(activate_for_replay(&root, Some(&home.join("alias/new"))).is_err());
         }
         activate_for_replay(&root, Some(&home)).unwrap();
+        let bound = CompileOptions::default();
+        assert_eq!(bound.min_gpu_family, crate::GpuFamily::Apple7);
+        let req = CompileRequest::new(COMPUTE, None, &bound).stage(ShaderStage::Compute);
         let report = Bundle::verify_for(&root, Platform::MacOS).unwrap();
         let writable = home
             .join(format!("{:032x}", report.inventory_hash))
@@ -750,6 +753,7 @@ fn sealed_activation_is_cache_only_and_never_writes_to_the_input() {
     }
     for ns in [NATIVE, MIXED] {
         let mut f = Fixture::new(ns, Platform::MacOS);
+        f.1.gpu_family = 1007;
         if ns == MIXED {
             f.standalone(&req);
         }
@@ -786,4 +790,12 @@ fn sealed_activation_is_cache_only_and_never_writes_to_the_input() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn forward_compatible_air_but_exact_archives() {
+    assert!(super::check_family(1007, 1009, false).is_ok());
+    assert!(super::check_family(1009, 1007, false).is_err());
+    assert!(super::check_family(1007, 1009, true).is_err());
+    assert!(super::check_family(1008, 1008, true).is_ok());
 }
