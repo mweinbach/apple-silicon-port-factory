@@ -265,8 +265,14 @@ fn dump_dir() -> Option<PathBuf> {
 }
 
 /// Resolve whether `mma.sync.aligned.m16n8k16` FP16 ops should lower to Metal
-/// Performance Primitives `mpp::tensor_ops::matmul2d` (driving per-core GPU
-/// Neural Accelerators / NAX on `Apple10`+ GPUs: M5 / A19 / M6 / A20 Pro+).
+/// Performance Primitives `mpp::tensor_ops::matmul2d`.
+///
+/// `auto` (default) enables it on `Apple9`+ Metal 4 GPUs: `Apple10`+ (M5 / A19 /
+/// M6 / A20 Pro+) routes `matmul2d` to the per-core GPU Neural Accelerators, and
+/// `Apple9` (M3 / M4 / A17 / A18) still gains ~1.1–1.4× on `nvngx_dlssg.dll` by
+/// replacing per-MMA `simd_shuffle` transposes with fused wider `matmul2d` tiles
+/// (at the cost of a one-time cold Metal compile). `Apple7–8` (M1 / M2 / A14–A16)
+/// stay on `simdgroup_half8x8` unless forced with `PORT_CUBIN_NAX=1`.
 pub fn nax_mma_enabled() -> bool {
     if let Ok(raw) = std::env::var("PORT_CUBIN_NAX") {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -275,7 +281,7 @@ pub fn nax_mma_enabled() -> bool {
             _ => {}
         }
     }
-    super::device().is_some_and(|d| d.has_neural_accelerators())
+    super::device().is_some_and(|d| d.apple_gpu_family >= 9 && d.metal4)
 }
 
 /// Compile MSL source into a Metal library with `Safe`/`Precise` IEEE math.
@@ -1850,6 +1856,9 @@ NO:
             }
         }
         let _r = Restore(prev);
+
+        std::env::remove_var("PORT_CUBIN_NAX");
+        assert_eq!(nax_mma_enabled(), d.apple_gpu_family >= 9 && d.metal4);
 
         // Non-MMA kernel keeps an identical msl_name and does not pull in MPP headers.
         let plain = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry noop() { ret; }\n";

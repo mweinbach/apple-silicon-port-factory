@@ -2098,7 +2098,7 @@ pub const KNOBS: &[KnobSpec] = &[
         aliases: &[],
         kind: KnobType::Enum(&["", "auto", "0", "1", "off", "on", "false", "true"]),
         default: "auto",
-        description: "Lower PTX mma.sync.aligned.m16n8k16 FP16 operations to Metal Performance Primitives matmul2d (Apple GPU Neural Accelerators / NAX): auto (default, enabled on Apple10+ M5/A19/M6/A20 Pro+, simdgroup_half8x8 on Apple7-9), 1 (force MPP matmul2d), or 0 (force simdgroup_half8x8).",
+        description: "Lower PTX mma.sync.aligned.m16n8k16 FP16 operations to Metal Performance Primitives matmul2d: auto (default, enabled on Apple9+ Metal 4 GPUs — hits per-core Neural Accelerators on Apple10+ M5/A19/M6/A20 Pro+ and eliminates per-MMA simd_shuffle transposes on Apple9 M3/M4/A17/A18; simdgroup_half8x8 on Apple7-8), 1 (force MPP matmul2d), or 0 (force simdgroup_half8x8).",
         affects_aot_key: false,
         crates: &["d3d12-metal"],
     },

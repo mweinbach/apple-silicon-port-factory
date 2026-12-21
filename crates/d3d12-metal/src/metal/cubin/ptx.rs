@@ -34,8 +34,9 @@
 //!   `mma.sync.aligned.m16n8k{8,16}.row.col.f16.f16.f16.f16` (matching Apple
 //!   Silicon's 32-wide SIMD group 1:1), or `mpp::tensor_ops::matmul2d` over a
 //!   per-warp `threadgroup` staging tile (with `N`-sharing and `K`-chaining
-//!   fusion up to `16×32×16` and `16×8×48`) on `Apple10`+ GPUs with per-core
-//!   Neural Accelerators (M5 / A19 / M6 / A20 Pro+).
+//!   fusion up to `16×32×16` and `16×8×48`) on `Apple9`+ GPUs (driving per-core
+//!   Neural Accelerators on `Apple10`+ M5 / A19 / M6 / A20 Pro+, and fused
+//!   transpose-free matrix pipelines on `Apple9` M3 / M4 / A17 / A18).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
