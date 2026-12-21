@@ -29,7 +29,7 @@ use super::pipeline::{compute_pipeline_from_function_tg, MtlComputePipeline};
 use super::resource::MtlBuffer;
 
 /// Bump whenever `ptx.rs` codegen changes so on-disk PSO archives stay fresh.
-pub(crate) const TRANSLATOR_VERSION: &str = "v5";
+pub(crate) const TRANSLATOR_VERSION: &str = "v6";
 
 const MAX_TEX_SLOTS: usize = 8192;
 const MAX_SURF_SLOTS: usize = 4096;
@@ -2661,6 +2661,176 @@ DONE:
                 let got = f16_to_f32(wg[r * 16 + n]);
                 assert!((got - acc).abs() <= 0.125, "wmma[{r},{n}]: got={got} ref={acc}");
             }
+        }
+    }
+
+    #[test]
+    fn gpu_ptx_f64_exact_binary64_and_rejects_unsupported() {
+        // Unsupported f64 ops and directed rounding modes fail honestly at translation time.
+        for bad in [
+            "fma.rn.f64 %fd0, %fd1, %fd2, %fd3;",
+            "sin.approx.f64 %fd0, %fd1;",
+            "ex2.approx.f64 %fd0, %fd1;",
+            "add.rz.f64 %fd0, %fd1, %fd2;",
+            "cvt.rzi.s64.f64 %rd0, %fd1;",
+        ] {
+            let ptx = format!(
+                ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() {{ .reg .f64 %fd<4>; .reg .s64 %rd<2>; {bad} ret; }}\n"
+            );
+            assert!(
+                ptx::translate_entry_with_opts(&ptx, Some("e"), &ptx::TranslateOpts::default()).is_err(),
+                "expected rejection for `{bad}`"
+            );
+        }
+
+        // Non-f64 kernels omit F64_HELPERS.
+        let plain = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry noop() { ret; }\n";
+        let tk_plain = ptx::translate_entry_with_opts(plain, Some("noop"), &ptx::TranslateOpts::default()).unwrap();
+        assert!(!tk_plain.msl.contains("ptx_f64_add"));
+
+        if crate::metal::device().is_none() {
+            return;
+        }
+        let d = crate::metal::device().unwrap();
+        let inputs: [u64; 12] = [
+            1.0f64.to_bits(),                                  // 0
+            f64::powi(2.0, -30).to_bits(),                     // 1
+            f64::powi(2.0, -52).to_bits(),                     // 2
+            f64::powi(2.0, -53).to_bits(),                     // 3
+            f64::powi(2.0, -54).to_bits(),                     // 4
+            2.0f64.to_bits(),                                  // 5
+            3.0f64.to_bits(),                                  // 6
+            1e-300f64.to_bits(),                               // 7
+            1e300f64.to_bits(),                                // 8
+            (-0.0f64).to_bits(),                               // 9
+            f64::NAN.to_bits(),                                // 10
+            (f64::MIN_POSITIVE / 4.0).to_bits(),               // 11 (subnormal)
+        ];
+        let in_buf = d
+            .dev
+            .newBufferWithLength_options(inputs.len() * 8, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                inputs.as_ptr() as *const u8,
+                in_buf.contents().as_ptr() as *mut u8,
+                inputs.len() * 8,
+            );
+        }
+        d.add_resident(ProtocolObject::from_ref(&*in_buf));
+
+        let ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_f64(.param .u64 out_ptr, .param .u64 in_ptr) {
+    .reg .pred %p<6>;
+    .reg .u32 %r<4>;
+    .reg .b64 %rd<4>;
+    .reg .f64 %fd<16>;
+    .reg .f64 %fa<16>;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u64 %rd1, [in_ptr];
+    ld.global.u64 %fd0, [%rd1+0];   // 1.0
+    ld.global.u64 %fd1, [%rd1+8];   // 2^-30
+    ld.global.u64 %fd2, [%rd1+16];  // 2^-52
+    ld.global.u64 %fd3, [%rd1+24];  // 2^-53
+    ld.global.u64 %fd4, [%rd1+32];  // 2^-54
+    ld.global.u64 %fd5, [%rd1+40];  // 2.0
+    ld.global.u64 %fd6, [%rd1+48];  // 3.0
+    ld.global.u64 %fd7, [%rd1+56];  // 1e-300
+    ld.global.u64 %fd8, [%rd1+64];  // 1e300
+    ld.global.u64 %fd9, [%rd1+72];  // -0.0
+    ld.global.u64 %fd10, [%rd1+80]; // NaN
+    ld.global.u64 %fd11, [%rd1+88]; // MIN_POSITIVE / 4
+
+    // 0: 1.0 + 2^-30
+    add.rn.f64 %fa0, %fd0, %fd1;
+    st.global.u64 [%rd0+0], %fa0;
+    // 1: 1.0 + 2^-53 (tie to even -> 1.0)
+    add.rn.f64 %fa1, %fd0, %fd3;
+    st.global.u64 [%rd0+8], %fa1;
+    // 2: (1.0 + 2^-52) + 2^-53 (tie to even -> 1.0 + 2^-51)
+    add.rn.f64 %fa2, %fd0, %fd2;
+    add.rn.f64 %fa3, %fa2, %fd3;
+    st.global.u64 [%rd0+16], %fa3;
+    // 3: 1.0 - 2^-54 (tie to even -> 1.0)
+    sub.rn.f64 %fa4, %fd0, %fd4;
+    st.global.u64 [%rd0+24], %fa4;
+    // 4: 1.0 - 2^-53
+    sub.rn.f64 %fa5, %fd0, %fd3;
+    st.global.u64 [%rd0+32], %fa5;
+    // 5: 1.0 / 3.0
+    div.rn.f64 %fa6, %fd0, %fd6;
+    st.global.u64 [%rd0+40], %fa6;
+    // 6: sqrt(2.0)
+    sqrt.rn.f64 %fa7, %fd5;
+    st.global.u64 [%rd0+48], %fa7;
+    // 7: sqrt(MIN_POSITIVE / 4) (subnormal input)
+    sqrt.rn.f64 %fa8, %fd11;
+    st.global.u64 [%rd0+56], %fa8;
+    // 8: sqrt(-0.0) -> -0.0
+    sqrt.rn.f64 %fa9, %fd9;
+    st.global.u64 [%rd0+64], %fa9;
+    // 9: 1.0 / 1e-300 (full f64 exponent range)
+    div.rn.f64 %fa10, %fd0, %fd7;
+    st.global.u64 [%rd0+72], %fa10;
+    // 10: (1.0 + 2^-52) * (1.0 + 2^-52)
+    mul.rn.f64 %fa11, %fa2, %fa2;
+    st.global.u64 [%rd0+80], %fa11;
+    // 11: max(NaN, 1e-300) -> 1e-300
+    max.f64 %fa12, %fd10, %fd7;
+    st.global.u64 [%rd0+88], %fa12;
+    // 12: min(-0.0, 0.0) -> -0.0
+    mov.u64 %fa13, 0;
+    min.f64 %fa14, %fd9, %fa13;
+    st.global.u64 [%rd0+96], %fa14;
+    // 13: cvt.rn.f64.s64((1 << 50) + 123)
+    mov.u64 %rd2, 1125899906842747;
+    cvt.rn.f64.s64 %fa15, %rd2;
+    st.global.u64 [%rd0+104], %fa15;
+    // 14: comparison bitmask (gt, eq -0/+0, nan, ltu nan) -> 0xf
+    setp.gt.f64 %p0, %fa2, %fd0;
+    setp.eq.f64 %p1, %fd9, %fa13;
+    setp.nan.f64 %p2, %fd10, %fd0;
+    setp.ltu.f64 %p3, %fd10, %fd0;
+    setp.lt.f64 %p4, %fd10, %fd0;
+    selp.u32 %r0, 1, 0, %p0;
+    selp.u32 %r1, 2, 0, %p1;
+    or.b32 %r0, %r0, %r1;
+    selp.u32 %r1, 4, 0, %p2;
+    or.b32 %r0, %r0, %r1;
+    selp.u32 %r1, 8, 0, %p3;
+    or.b32 %r0, %r0, %r1;
+    selp.u32 %r1, 16, 0, %p4;
+    or.b32 %r0, %r0, %r1;
+    cvt.u64.u32 %rd3, %r0;
+    st.global.u64 [%rd0+112], %rd3;
+    ret;
+}
+"#;
+        let out = run_ptx_buf(ptx, "test_f64", [1, 1, 1], [1, 1, 1], 15 * 8, &in_buf.gpuAddress().to_le_bytes());
+        let got: Vec<u64> = out.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        let one_plus_eps = 1.0f64 + f64::powi(2.0, -52);
+        let expected: [(u64, &str); 15] = [
+            ((1.0f64 + f64::powi(2.0, -30)).to_bits(), "1 + 2^-30"),
+            ((1.0f64 + f64::powi(2.0, -53)).to_bits(), "1 + 2^-53 RNE"),
+            ((one_plus_eps + f64::powi(2.0, -53)).to_bits(), "(1+eps) + 2^-53 RNE"),
+            ((1.0f64 - f64::powi(2.0, -54)).to_bits(), "1 - 2^-54 RNE"),
+            ((1.0f64 - f64::powi(2.0, -53)).to_bits(), "1 - 2^-53"),
+            ((1.0f64 / 3.0f64).to_bits(), "1 / 3"),
+            (2.0f64.sqrt().to_bits(), "sqrt(2)"),
+            ((f64::MIN_POSITIVE / 4.0).sqrt().to_bits(), "sqrt(subnormal)"),
+            ((-0.0f64).sqrt().to_bits(), "sqrt(-0)"),
+            ((1.0f64 / 1e-300f64).to_bits(), "1 / 1e-300"),
+            ((one_plus_eps * one_plus_eps).to_bits(), "(1+eps)^2"),
+            (1e-300f64.to_bits(), "max(NaN, 1e-300)"),
+            ((-0.0f64).to_bits(), "min(-0, +0)"),
+            ((1125899906842747i64 as f64).to_bits(), "cvt s64->f64"),
+            (0xf, "f64 cmp bitmask"),
+        ];
+        for (i, &(exp, label)) in expected.iter().enumerate() {
+            assert_eq!(got[i], exp, "f64 {label}: got={:#018x} exp={:#018x}", got[i], exp);
         }
     }
 }

@@ -471,6 +471,17 @@ pub fn translate_entry_with_opts(
         msl.push_str("#define PTX_MMA_ATTR inline\n");
     }
     msl.push_str(MSL_PREAMBLE);
+    let needs_f64 = cfg_code.contains("ptx_f64_")
+        || cfg_code.contains("ptx_f32_to_f64")
+        || cfg_code.contains("ptx_u64_to_f64")
+        || cfg_code.contains("ptx_i64_to_f64")
+        || helpers_msl.contains("ptx_f64_")
+        || helpers_msl.contains("ptx_f32_to_f64")
+        || helpers_msl.contains("ptx_u64_to_f64")
+        || helpers_msl.contains("ptx_i64_to_f64");
+    if needs_f64 {
+        msl.push_str(F64_HELPERS);
+    }
     if !const_bytes.is_empty() {
         let aligned = align_up(const_bytes.len(), 16);
         let _ = writeln!(msl, "static constant uchar _cmem[{aligned}] __attribute__((aligned(16))) = {{");
@@ -578,6 +589,216 @@ pub fn translate_entry_with_opts(
         max_threads,
     })
 }
+
+const F64_HELPERS: &str = r#"// Software IEEE-754 binary64 (round-to-nearest-even, full exponent range, subnormals).
+static inline uint64_t ptx_f64_norm(uint64_t bits, int fraction, int bias, thread int& exponent) {
+    int field = int(bits >> fraction);
+    uint64_t leading = 1ull << fraction;
+    uint64_t sig = (bits & (leading - 1ull)) | (field ? leading : 0ull);
+    int shift = int(metal::clz(sig));
+    exponent = metal::max(field, 1) - bias + (63 - shift - fraction);
+    return sig << shift;
+}
+
+static inline uint64_t ptx_f64_round_even(uint64_t sig, int shift) {
+    if (shift > 64) return 0ull;
+    if (shift == 64) return uint64_t(sig > (1ull << 63u));
+    uint64_t kept = sig >> shift;
+    uint64_t halfway = 1ull << (shift - 1);
+    uint64_t tail = sig & ((1ull << shift) - 1ull);
+    return kept + uint64_t(tail > halfway || (tail == halfway && (kept & 1ull) != 0ull));
+}
+
+static inline uint64_t ptx_f64_pack(uint64_t sig, int exponent, int fraction, int bias) {
+    int field = exponent + bias;
+    int infinity = 2 * bias + 1;
+    if (field >= infinity) return uint64_t(infinity) << fraction;
+    int shift = 63 - fraction + metal::max(1 - field, 0);
+    return (uint64_t(metal::max(field - 1, 0)) << fraction) + ptx_f64_round_even(sig, shift);
+}
+
+static inline bool ptx_f64_is_nan(uint64_t a) {
+    return (a & 0x7fffffffffffffffull) > 0x7ff0000000000000ull;
+}
+
+static inline uint64_t ptx_f64_order_key(uint64_t a) {
+    return (a >> 63u) ? ~a : (a ^ 0x8000000000000000ull);
+}
+
+static inline uint32_t ptx_f64_cmp_mask(uint64_t a, uint64_t b) {
+    if (ptx_f64_is_nan(a) || ptx_f64_is_nan(b)) return 8u;
+    if (((a | b) & 0x7fffffffffffffffull) == 0ull) return 2u;
+    uint64_t ka = ptx_f64_order_key(a);
+    uint64_t kb = ptx_f64_order_key(b);
+    return (ka < kb) ? 1u : ((ka > kb) ? 4u : 2u);
+}
+
+static inline uint64_t ptx_f64_min(uint64_t a, uint64_t b) {
+    if (ptx_f64_is_nan(a)) return ptx_f64_is_nan(b) ? (a | (1ull << 51u)) : b;
+    if (ptx_f64_is_nan(b)) return a;
+    return ptx_f64_order_key(a) <= ptx_f64_order_key(b) ? a : b;
+}
+
+static inline uint64_t ptx_f64_max(uint64_t a, uint64_t b) {
+    if (ptx_f64_is_nan(a)) return ptx_f64_is_nan(b) ? (a | (1ull << 51u)) : b;
+    if (ptx_f64_is_nan(b)) return a;
+    return ptx_f64_order_key(a) >= ptx_f64_order_key(b) ? a : b;
+}
+
+static inline uint64_t ptx_f64_sat(uint64_t a) {
+    if (ptx_f64_is_nan(a) || (a >> 63u) != 0ull) return 0ull;
+    return a > 0x3ff0000000000000ull ? 0x3ff0000000000000ull : a;
+}
+
+static inline uint64_t ptx_f64_add(uint64_t a, uint64_t b) {
+    constexpr uint64_t signBit = 1ull << 63u, inf = 0x7ff0000000000000ull, quiet = 1ull << 51u;
+    uint64_t sa = a & signBit, sb = b & signBit;
+    uint64_t ax = a & ~signBit, bx = b & ~signBit;
+    if (ax > inf) return a | quiet;
+    if (bx > inf) return b | quiet;
+    if (ax == inf && bx == inf) return (sa == sb) ? a : (inf | quiet);
+    if (ax == inf) return a;
+    if (bx == inf) return b;
+    if (ax == 0ull && bx == 0ull) return sa & sb;
+    if (ax == 0ull) return b;
+    if (bx == 0ull) return a;
+    if (ax < bx) {
+        uint64_t tx = ax; ax = bx; bx = tx;
+        uint64_t ts = sa; sa = sb; sb = ts;
+    }
+    if (sa != sb && ax == bx) return 0ull;
+    int ea, eb;
+    uint64_t ma = ptx_f64_norm(ax, 52, 1023, ea) >> 1u; // bit 62, 10 trailing zero bits
+    uint64_t mb = ptx_f64_norm(bx, 52, 1023, eb) >> 1u;
+    int diff = ea - eb;
+    uint64_t mbs = (diff >= 64) ? 1ull : ((diff == 0) ? mb : ((mb >> diff) | uint64_t((mb << (64 - diff)) != 0ull)));
+    uint64_t res = (sa == sb) ? (ma + mbs) : (ma - mbs);
+    int lz = int(metal::clz(res));
+    return sa | ptx_f64_pack(res << lz, ea + (1 - lz), 52, 1023);
+}
+
+static inline uint64_t ptx_f64_sub(uint64_t a, uint64_t b) {
+    return ptx_f64_add(a, b ^ (1ull << 63u));
+}
+
+static inline uint64_t ptx_f64_mul(uint64_t a, uint64_t b) {
+    constexpr uint64_t signBit = 1ull << 63u, inf = 0x7ff0000000000000ull, quiet = 1ull << 51u;
+    uint64_t sign = (a ^ b) & signBit;
+    uint64_t x = a & ~signBit, y = b & ~signBit;
+    if (x > inf) return a | quiet;
+    if (y > inf) return b | quiet;
+    if (x == inf || y == inf) return (x == 0ull || y == 0ull) ? (inf | quiet) : (sign | inf);
+    if (x == 0ull || y == 0ull) return sign;
+    int ex, ey;
+    x = ptx_f64_norm(x, 52, 1023, ex);
+    y = ptx_f64_norm(y, 52, 1023, ey);
+    uint64_t hi = metal::mulhi(x, y), lo = x * y;
+    int carry = int(hi >> 63u);
+    uint64_t sig = (hi << (1 - carry)) | uint64_t(lo != 0ull);
+    return sign | ptx_f64_pack(sig, ex + ey + carry, 52, 1023);
+}
+
+static inline uint64_t ptx_f64_div(uint64_t a, uint64_t b) {
+    constexpr uint64_t signBit = 1ull << 63u, inf = 0x7ff0000000000000ull, quiet = 1ull << 51u;
+    uint64_t sign = (a ^ b) & signBit;
+    uint64_t ax = a & ~signBit, bx = b & ~signBit;
+    if (ax > inf) return a | quiet;
+    if (bx > inf) return b | quiet;
+    if ((ax == inf && bx == inf) || (ax == 0ull && bx == 0ull)) return inf | quiet;
+    if (ax == inf || bx == 0ull) return sign | inf;
+    if (ax == 0ull || bx == inf) return sign;
+    int ea, eb;
+    uint64_t ma = ptx_f64_norm(ax, 52, 1023, ea) >> 11u;
+    uint64_t mb = ptx_f64_norm(bx, 52, 1023, eb) >> 11u;
+    int e = ea - eb;
+    if (ma < mb) { ma <<= 1u; e -= 1; }
+    uint64_t q = 0ull, rem = ma;
+    for (int i = 0; i < 55; ++i) {
+        q <<= 1u;
+        if (rem >= mb) { rem -= mb; q |= 1ull; }
+        rem <<= 1u;
+    }
+    uint64_t sig = (q << 9u) | uint64_t(rem != 0ull);
+    return sign | ptx_f64_pack(sig, e, 52, 1023);
+}
+
+static inline uint64_t ptx_f64_sqrt(uint64_t a) {
+    constexpr uint64_t signBit = 1ull << 63u, inf = 0x7ff0000000000000ull, quiet = 1ull << 51u;
+    uint64_t ax = a & ~signBit;
+    if (ax > inf) return a | quiet;
+    if (ax == 0ull) return a;
+    if ((a & signBit) != 0ull) return inf | quiet;
+    if (ax == inf) return a;
+    int ea;
+    uint64_t ma = ptx_f64_norm(ax, 52, 1023, ea) >> 11u;
+    if ((ea & 1) != 0) { ma <<= 1u; ea -= 1; }
+    uint64_t q = 0ull, rem = 0ull;
+    for (int k = 0; k < 55; ++k) {
+        uint64_t pair = (k < 27) ? ((ma >> (52 - 2 * k)) & 3ull) : 0ull;
+        rem = (rem << 2u) | pair;
+        uint64_t trial = (q << 2u) | 1ull;
+        q <<= 1u;
+        if (rem >= trial) { rem -= trial; q |= 1ull; }
+    }
+    uint64_t sig = (q << 9u) | uint64_t(rem != 0ull);
+    return ptx_f64_pack(sig, ea >> 1, 52, 1023);
+}
+
+static inline float ptx_f64_to_f32(uint64_t bits) {
+    constexpr uint64_t inf = 0x7ff0000000000000ull;
+    uint32_t sign = uint32_t((bits >> 32u) & 0x80000000ull);
+    uint64_t x = bits & 0x7fffffffffffffffull;
+    if (x == 0ull) return as_type<float>(sign);
+    if (x >= inf) {
+        uint32_t payload = x == inf ? 0u : (0x00400000u | uint32_t((x - inf) >> 29u));
+        return as_type<float>(sign | 0x7f800000u | payload);
+    }
+    int e;
+    uint64_t sig = ptx_f64_norm(x, 52, 1023, e);
+    return as_type<float>(sign | uint32_t(ptx_f64_pack(sig, e, 23, 127)));
+}
+
+static inline half ptx_f64_to_f16(uint64_t bits) {
+    constexpr uint64_t inf = 0x7ff0000000000000ull;
+    uint16_t sign = uint16_t((bits >> 48u) & 0x8000ull);
+    uint64_t x = bits & 0x7fffffffffffffffull;
+    if (x == 0ull) return as_type<half>(sign);
+    if (x >= inf) {
+        uint16_t payload = x == inf ? uint16_t(0u) : uint16_t(0x0200u | uint16_t((x - inf) >> 42u));
+        return as_type<half>(uint16_t(sign | 0x7c00u | payload));
+    }
+    int e;
+    uint64_t sig = ptx_f64_norm(x, 52, 1023, e);
+    return as_type<half>(uint16_t(sign | uint16_t(ptx_f64_pack(sig, e, 10, 15))));
+}
+
+static inline uint64_t ptx_f32_to_f64(float x) {
+    uint32_t bits = as_type<uint32_t>(x);
+    uint64_t sign = uint64_t(bits & 0x80000000u) << 32u;
+    uint32_t ax = bits & 0x7fffffffu;
+    if (ax == 0u) return sign;
+    if (ax >= 0x7f800000u) {
+        uint64_t payload = ax == 0x7f800000u ? 0ull : ((uint64_t(ax & 0x007fffffu) << 29u) | (1ull << 51u));
+        return sign | 0x7ff0000000000000ull | payload;
+    }
+    int e;
+    uint64_t sig = ptx_f64_norm(uint64_t(ax), 23, 127, e);
+    return sign | ((uint64_t(e + 1022) << 52u) + (sig >> 11u));
+}
+
+static inline uint64_t ptx_u64_to_f64(uint64_t v) {
+    if (v == 0ull) return 0ull;
+    int lz = int(metal::clz(v));
+    return ptx_f64_pack(v << lz, 63 - lz, 52, 1023);
+}
+
+static inline uint64_t ptx_i64_to_f64(int64_t v) {
+    uint64_t sign = v < 0 ? (1ull << 63u) : 0ull;
+    uint64_t mag = v < 0 ? (0ull - uint64_t(v)) : uint64_t(v);
+    return sign | ptx_u64_to_f64(mag);
+}
+
+"#;
 
 const NAX_MMA_INCLUDES: &str = r#"#include <metal_stdlib>
 #if defined(__HAVE_TENSOR__)
@@ -4230,27 +4451,38 @@ impl<'f> EmitCtx<'f> {
         let dst_f64 = raw_tys[0] == "f64";
         let src_f64 = raw_tys[1] == "f64";
         let expr = if src_f64 && dst_f64 {
-            sv
+            if sat { format!("ptx_f64_sat({sv})") } else { sv }
         } else if src_f64 && dst_ty.is_float() {
-            let mut conv = format!("ptx_f64_to_f32({sv})");
-            if sat {
-                conv = format!("metal::saturate({conv})");
+            if matches!(rnd, "rz" | "rm" | "rp" | "rzi" | "rmi" | "rpi") {
+                return Err(format!("unsupported cvt rounding {rnd:?} from f64"));
             }
-            if dst_ty == ValTy::F32 {
-                conv
-            } else {
-                format!("{}({conv})", dst_ty.msl_type())
-            }
-        } else if dst_f64 {
-            let mut conv = if src_ty == ValTy::F32 {
-                sv
-            } else {
-                format!("float({sv})")
+            let mut conv = match dst_ty {
+                ValTy::F32 => format!("ptx_f64_to_f32({sv})"),
+                ValTy::F16 => format!("ptx_f64_to_f16({sv})"),
+                _ => return Err(format!("unsupported cvt to {dst_ty:?} from f64")),
             };
             if sat {
                 conv = format!("metal::saturate({conv})");
             }
-            format!("ptx_f32_to_f64({conv})")
+            conv
+        } else if src_f64 {
+            return Err(format!("unsupported cvt to {dst_ty:?} from f64"));
+        } else if dst_f64 {
+            if matches!(rnd, "rz" | "rm" | "rp" | "rzi" | "rmi" | "rpi")
+                && matches!(src_ty, ValTy::S64 | ValTy::U64)
+            {
+                return Err(format!("unsupported cvt rounding {rnd:?} to f64"));
+            }
+            let mut conv = match src_ty {
+                ValTy::F32 => format!("ptx_f32_to_f64({sv})"),
+                ValTy::F16 => format!("ptx_f32_to_f64(float({sv}))"),
+                t if t.is_signed() => format!("ptx_i64_to_f64(int64_t({sv}))"),
+                _ => format!("ptx_u64_to_f64(uint64_t({sv}))"),
+            };
+            if sat {
+                conv = format!("ptx_f64_sat({conv})");
+            }
+            conv
         } else if src_ty.is_float() && dst_ty.is_float() {
             let rounded = match rnd {
                 "rmi" | "rm" => format!("metal::floor(float({sv}))"),
@@ -4264,12 +4496,8 @@ impl<'f> EmitCtx<'f> {
                 conv = format!("metal::saturate({conv})");
             }
             conv
-        } else if (src_ty.is_float() || src_f64) && !dst_ty.is_float() {
-            let rf = if src_f64 {
-                format!("ptx_f64_to_f32({sv})")
-            } else {
-                format!("float({sv})")
-            };
+        } else if src_ty.is_float() && !dst_ty.is_float() {
+            let rf = format!("float({sv})");
             let r = match rnd {
                 "rm" | "rmi" => format!("metal::floor({rf})"),
                 "rp" | "rpi" => format!("metal::ceil({rf})"),
@@ -4842,25 +5070,24 @@ impl<'f> EmitCtx<'f> {
         let dst = arg(args, 0, base)?;
 
         if is_f64 {
-            let a = format!("ptx_f64_to_f32({})", self.read_val(arg(args, 1, base)?, ValTy::U64)?);
-            let b = format!("ptx_f64_to_f32({})", self.read_val(arg(args, 2, base)?, ValTy::U64)?);
-            let mut fexpr = match base {
-                "add" => format!("(({a}) + ({b}))"),
-                "sub" => format!("(({a}) - ({b}))"),
-                "mul" => format!("(({a}) * ({b}))"),
-                "mad" | "fma" => {
-                    let c = format!("ptx_f64_to_f32({})", self.read_val(arg(args, 3, base)?, ValTy::U64)?);
-                    format!("metal::fma({a}, {b}, {c})")
-                }
-                "div" => format!("(({a}) / ({b}))"),
-                "min" => format!("metal::fmin({a}, {b})"),
-                "max" => format!("metal::fmax({a}, {b})"),
+            if let Some(rm) = mods.iter().find(|m| matches!(**m, "rz" | "rm" | "rp")) {
+                return Err(format!("unsupported {base}.{rm}.f64 rounding mode"));
+            }
+            let a = self.read_val(arg(args, 1, base)?, ValTy::U64)?;
+            let b = self.read_val(arg(args, 2, base)?, ValTy::U64)?;
+            let mut expr = match base {
+                "add" => format!("ptx_f64_add({a}, {b})"),
+                "sub" => format!("ptx_f64_sub({a}, {b})"),
+                "mul" => format!("ptx_f64_mul({a}, {b})"),
+                "div" => format!("ptx_f64_div({a}, {b})"),
+                "min" => format!("ptx_f64_min({a}, {b})"),
+                "max" => format!("ptx_f64_max({a}, {b})"),
                 _ => return Err(format!("unsupported {base}.f64")),
             };
             if sat {
-                fexpr = format!("metal::saturate({fexpr})");
+                expr = format!("ptx_f64_sat({expr})");
             }
-            return self.write_val(dst, ValTy::U64, &format!("ptx_f32_to_f64({fexpr})"));
+            return self.write_val(dst, ValTy::U64, &expr);
         }
 
         if (base == "mul" || base == "mad") && is_wide {
@@ -4960,30 +5187,21 @@ impl<'f> EmitCtx<'f> {
         let sat = mods.contains(&"sat");
         let a = self.read_val(arg(args, 1, base)?, ty)?;
         if is_f64 {
-            if base == "abs" && !sat {
-                return self.write_val(arg(args, 0, base)?, ValTy::U64, &format!("(({a}) & 0x7fffffffffffffffull)"));
+            if let Some(rm) = mods.iter().find(|m| matches!(**m, "rz" | "rm" | "rp")) {
+                return Err(format!("unsupported {base}.{rm}.f64 rounding mode"));
             }
-            if base == "neg" && !sat {
-                return self.write_val(arg(args, 0, base)?, ValTy::U64, &format!("(({a}) ^ 0x8000000000000000ull)"));
-            }
-            let fa = format!("ptx_f64_to_f32({a})");
-            let mut fexpr = match base {
-                "abs" => format!("metal::fabs({fa})"),
-                "neg" => format!("(-({fa}))"),
-                "rcp" => format!("(1.0f / ({fa}))"),
-                "ex2" => format!("metal::exp2({fa})"),
-                "lg2" => format!("metal::log2({fa})"),
-                "sqrt" => format!("metal::sqrt({fa})"),
-                "rsqrt" => format!("metal::rsqrt({fa})"),
-                "sin" => format!("metal::sin({fa})"),
-                "cos" => format!("metal::cos({fa})"),
-                "tanh" => format!("metal::tanh({fa})"),
-                _ => unreachable!(),
+            let mut expr = match base {
+                "abs" => format!("(({a}) & 0x7fffffffffffffffull)"),
+                "neg" => format!("(({a}) ^ 0x8000000000000000ull)"),
+                "rcp" => format!("ptx_f64_div(0x3ff0000000000000ull, {a})"),
+                "sqrt" => format!("ptx_f64_sqrt({a})"),
+                "rsqrt" => format!("ptx_f64_div(0x3ff0000000000000ull, ptx_f64_sqrt({a}))"),
+                _ => return Err(format!("unsupported {base}.f64")),
             };
             if sat {
-                fexpr = format!("metal::saturate({fexpr})");
+                expr = format!("ptx_f64_sat({expr})");
             }
-            return self.write_val(arg(args, 0, base)?, ValTy::U64, &format!("ptx_f32_to_f64({fexpr})"));
+            return self.write_val(arg(args, 0, base)?, ValTy::U64, &expr);
         }
         let mut expr = match base {
             "abs" => format!("metal::abs(({a}))"),
@@ -5084,7 +5302,7 @@ impl<'f> EmitCtx<'f> {
         let a = self.read_val(arg(args, 1, op)?, ty)?;
         let b = self.read_val(arg(args, 2, op)?, ty)?;
         let mut cond = if is_f64 {
-            emit_cmp(cmp, &format!("ptx_f64_to_f32({a})"), &format!("ptx_f64_to_f32({b})"), ValTy::F32, op)?
+            emit_cmp_f64(cmp, &a, &b, op)?
         } else {
             emit_cmp(cmp, &a, &b, ty, op)?
         };
@@ -5149,7 +5367,7 @@ impl<'f> EmitCtx<'f> {
             return Ok(out);
         }
         let c = if src_f64 {
-            emit_cmp(cmp, &format!("ptx_f64_to_f32({a})"), &format!("ptx_f64_to_f32({b})"), ValTy::F32, op)?
+            emit_cmp_f64(cmp, &a, &b, op)?
         } else {
             emit_cmp(cmp, &a, &b, src_ty, op)?
         };
@@ -6158,6 +6376,28 @@ fn wrapping_neg(a: &str, ty: ValTy) -> String {
     }
 }
 
+fn emit_cmp_f64(cmp: &str, a: &str, b: &str, op: &str) -> Result<String, String> {
+    // Bitmask returned by `ptx_f64_cmp_mask`: 1=lt, 2=eq (incl. -0==+0), 4=gt, 8=unordered (NaN).
+    let mask: u32 = match cmp {
+        "eq" => 2,
+        "ne" => 5,
+        "lt" => 1,
+        "le" => 3,
+        "gt" => 4,
+        "ge" => 6,
+        "equ" => 10,
+        "neu" => 13,
+        "ltu" => 9,
+        "leu" => 11,
+        "gtu" => 12,
+        "geu" => 14,
+        "num" => 7,
+        "nan" => 8,
+        _ => return Err(format!("unsupported f64 cmp {cmp:?} in {op}")),
+    };
+    Ok(format!("((ptx_f64_cmp_mask(({a}), ({b})) & {mask}u) != 0u)"))
+}
+
 fn emit_cmp(cmp: &str, a: &str, b: &str, ty: ValTy, op: &str) -> Result<String, String> {
     if ty.is_float() {
         let s = match cmp {
@@ -6442,40 +6682,6 @@ static inline uint32_t ptx_f2i_u32(float x) {
     if (metal::isnan(x) || x <= 0.0f) return 0u;
     if (x >= 4294967040.0f) return 0xffffffffu;
     return uint32_t(x);
-}
-
-static inline float ptx_f64_to_f32(uint64_t bits) {
-    uint32_t sign = uint32_t((bits >> 32u) & 0x80000000ull);
-    int32_t exp = int32_t((bits >> 52u) & 0x7ffull);
-    uint64_t frac = bits & 0x000fffffffffffffull;
-    if (exp == 0) return as_type<float>(sign);
-    if (exp == 0x7ff) return as_type<float>(sign | 0x7f800000u | (frac ? 0x00400000u : 0u));
-    int32_t fexp = exp - 1023 + 127;
-    if (fexp >= 255) return as_type<float>(sign | 0x7f800000u);
-    if (fexp <= 0) {
-        if (fexp < -23) return as_type<float>(sign);
-        uint64_t m = frac | 0x0010000000000000ull;
-        uint32_t shift = uint32_t(30 - fexp);
-        return as_type<float>(sign | uint32_t(m >> shift));
-    }
-    uint32_t mant = uint32_t(frac >> 29u);
-    return as_type<float>(sign | (uint32_t(fexp) << 23u) | mant);
-}
-
-static inline uint64_t ptx_f32_to_f64(float x) {
-    uint32_t bits = as_type<uint32_t>(x);
-    uint64_t sign = uint64_t(bits & 0x80000000u) << 32u;
-    uint32_t exp = (bits >> 23u) & 0xffu;
-    uint32_t frac = bits & 0x007fffffu;
-    if (exp == 0u && frac == 0u) return sign;
-    if (exp == 0xffu) return sign | 0x7ff0000000000000ull | (uint64_t(frac) << 29u);
-    if (exp == 0u) {
-        uint32_t lz = metal::clz(frac) - 9u;
-        uint64_t dexp = uint64_t(1023 - 127 - int32_t(lz));
-        uint64_t dfrac = uint64_t((frac << (lz + 1u)) & 0x007fffffu) << 29u;
-        return sign | (dexp << 52u) | dfrac;
-    }
-    return sign | (uint64_t(exp + 1023u - 127u) << 52u) | (uint64_t(frac) << 29u);
 }
 
 static inline uint32_t ptx_shfl_down(uint32_t a, uint32_t b, uint32_t c, uint lane, thread bool& pval) {

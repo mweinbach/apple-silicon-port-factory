@@ -599,6 +599,7 @@ unsafe fn run_present_dlssg(st: &mut State, queue: *mut c_void, sync: u32) -> Op
         return None;
     }
 
+    let mut mfx_encoded: Option<Arc<AtomicBool>> = None;
     let produced = if job.use_real_dll {
         match crate::dlssg_host::evaluate_streamline_fg(list, &job.dll_inputs, &outs[..want]) {
             Ok(n) => n,
@@ -612,15 +613,32 @@ unsafe fn run_present_dlssg(st: &mut State, queue: *mut c_void, sync: u32) -> Op
         }
     } else if let Some(mut desc) = job.mfx_desc {
         desc.output = outs[0];
-        if super::cmdlist::frame_interpolate(list, desc) { 1 } else { 0 }
+        let flag = Arc::new(AtomicBool::new(false));
+        if super::cmdlist::frame_interpolate_tracked(list, desc, Arc::clone(&flag)) {
+            mfx_encoded = Some(flag);
+            1
+        } else {
+            0
+        }
     } else {
         0
     };
-    let _ = super::cmdlist::close_list(list);
-    super::queue::submit_one_list(queue, list);
-    // Ensure the command-stream worker has encoded the FG command list before
-    // `present_aux_resource` references its output textures on the present queue.
+    let close_hr = super::cmdlist::close_list(list);
+    // Flush the command-stream worker so MetalFX's actual encode result is
+    // visible before submitting/presenting `outs[0]` (avoiding presenting an
+    // unwritten or stale auxiliary texture when MetalFX returns `Ok(false)`).
     super::cs::flush();
+    let produced = if close_hr != S_OK {
+        0
+    } else if let Some(flag) = mfx_encoded {
+        usize::from(flag.load(Ordering::Acquire))
+    } else {
+        produced
+    };
+    if close_hr == S_OK && (produced > 0 || job.use_real_dll) {
+        super::queue::submit_one_list(queue, list);
+        super::cs::flush();
+    }
 
     if produced == 0 {
         st.fg.slots[si].token = (st.sc.queue.flush_timeline(), 0);

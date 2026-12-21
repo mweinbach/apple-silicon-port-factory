@@ -1554,6 +1554,25 @@ pub struct FrameInterpolateDesc {
 }
 
 pub unsafe fn frame_interpolate(list: *mut c_void, desc: FrameInterpolateDesc) -> bool {
+    frame_interpolate_inner(list, desc, None)
+}
+
+/// Like [`frame_interpolate`], setting `encoded` to `true` once the command-stream
+/// worker confirms MetalFX actually encoded an interpolated frame (`Ok(true)`).
+/// Callers must call `super::cs::flush()` after `close_list` before reading `encoded`.
+pub(super) unsafe fn frame_interpolate_tracked(
+    list: *mut c_void,
+    desc: FrameInterpolateDesc,
+    encoded: Arc<AtomicBool>,
+) -> bool {
+    frame_interpolate_inner(list, desc, Some(encoded))
+}
+
+unsafe fn frame_interpolate_inner(
+    list: *mut c_void,
+    desc: FrameInterpolateDesc,
+    encoded: Option<Arc<AtomicBool>>,
+) -> bool {
     let Some(this) = Obj::<CommandList>::from_iface(list) else {
         log::error!(target: "d3d", "frame_interpolate: foreign command list {list:?}");
         return false;
@@ -1598,7 +1617,11 @@ pub unsafe fn frame_interpolate(list: *mut c_void, desc: FrameInterpolateDesc) -
         params.aspect_ratio = desc.aspect_ratio;
         params.ui_composited = desc.ui_composited;
         match l.l.frame_interpolate(&params) {
-            Ok(true) => {}
+            Ok(true) => {
+                if let Some(flag) = encoded {
+                    flag.store(true, Ordering::Release);
+                }
+            }
             Ok(false) => {
                 log::debug!(target: "d3d", "frame_interpolate: MetalFX frame interpolator unavailable; skipping frame");
             }
