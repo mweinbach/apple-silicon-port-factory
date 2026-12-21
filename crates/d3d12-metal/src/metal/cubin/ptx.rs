@@ -151,13 +151,31 @@ pub fn translate_entry_with_opts(
 
     let mut mod_shared = Vec::new();
     let mut mod_consts = Vec::new();
+    let mut mod_globals = HashSet::new();
     let mut raw_funcs: HashMap<String, RawFunc<'_>> = HashMap::new();
-    let chosen = scan_ptx_module(&clean, want, true, &mut mod_shared, &mut mod_consts, &mut raw_funcs)?;
+    let chosen = scan_ptx_module(
+        &clean,
+        want,
+        true,
+        &mut mod_shared,
+        &mut mod_consts,
+        &mut mod_globals,
+        &mut raw_funcs,
+    )?;
     for ec in &extra_cleans {
         let mut sibling_funcs: HashMap<String, RawFunc<'_>> = HashMap::new();
         let mut _ignored_shared = Vec::new();
         let mut _ignored_consts = Vec::new();
-        let _ = scan_ptx_module(ec, None, false, &mut _ignored_shared, &mut _ignored_consts, &mut sibling_funcs)?;
+        let mut _ignored_globals = HashSet::new();
+        let _ = scan_ptx_module(
+            ec,
+            None,
+            false,
+            &mut _ignored_shared,
+            &mut _ignored_consts,
+            &mut _ignored_globals,
+            &mut sibling_funcs,
+        )?;
         for (k, v) in sibling_funcs {
             raw_funcs.entry(k).or_insert(v);
         }
@@ -294,8 +312,8 @@ pub fn translate_entry_with_opts(
     }
     let kernel_uses_func_exit = any_func_exit || any_recursive_scc;
 
-    // Pack only module-scope `.const` / `.global` initialized variables actually
-    // referenced by the entry or a reachable `.func` into one constant byte table.
+    // Pack only module-scope `.const` initialized variables actually referenced
+    // by the entry or a reachable `.func` into one constant byte table.
     let (const_offsets, const_bytes) = if mod_consts.is_empty() {
         (HashMap::new(), Vec::new())
     } else {
@@ -343,6 +361,7 @@ pub fn translate_entry_with_opts(
         nax_max_nb,
         nax_max_nk,
         consts: &const_offsets,
+        globals: &mod_globals,
         funcs: &func_sigs,
         func_ids: &func_ids,
         addr_taken_order: &addr_taken_order,
@@ -1026,6 +1045,7 @@ fn scan_ptx_module<'a>(
     collect_globals: bool,
     mod_shared: &mut Vec<MemDecl>,
     mod_consts: &mut Vec<ConstDecl>,
+    mod_globals: &mut HashSet<String>,
     raw_funcs: &mut HashMap<String, RawFunc<'a>>,
 ) -> Result<Option<(String, &'a str, &'a str, &'a str)>, String> {
     let mut scan = 0usize;
@@ -1042,14 +1062,14 @@ fn scan_ptx_module<'a>(
             (None, None) => {
                 if collect_globals {
                     collect_shared_decls_in_slice(&clean[scan..], mod_shared)?;
-                    collect_const_decls_in_slice(&clean[scan..], mod_consts)?;
+                    collect_const_decls_in_slice(&clean[scan..], mod_consts, mod_globals)?;
                 }
                 break;
             }
         };
         if collect_globals {
             collect_shared_decls_in_slice(&clean[scan..idx], mod_shared)?;
-            collect_const_decls_in_slice(&clean[scan..idx], mod_consts)?;
+            collect_const_decls_in_slice(&clean[scan..idx], mod_consts, mod_globals)?;
         }
         if is_entry {
             let name_start = skip_ws(clean, idx + 6);
@@ -1337,6 +1357,7 @@ struct KernelEnv<'f> {
     nax_max_nb: usize,
     nax_max_nk: usize,
     consts: &'f HashMap<String, usize>,
+    globals: &'f HashSet<String>,
     funcs: &'f HashMap<String, FuncSig>,
     func_ids: &'f HashMap<String, u64>,
     addr_taken_order: &'f [String],
@@ -3097,13 +3118,17 @@ fn parse_ptx_int_u64(raw: &str) -> Option<u64> {
     Some(if neg { v.wrapping_neg() } else { v })
 }
 
-fn collect_const_decls_in_slice(src: &str, out: &mut Vec<ConstDecl>) -> Result<(), String> {
+fn collect_const_decls_in_slice(
+    src: &str,
+    out: &mut Vec<ConstDecl>,
+    globals: &mut HashSet<String>,
+) -> Result<(), String> {
     for part in split_top_level(src, b';') {
         let s = part.trim();
-        let pos = match (find_keyword(s, 0, ".const"), find_keyword(s, 0, ".global")) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
+        let (is_global, pos) = match (find_keyword(s, 0, ".const"), find_keyword(s, 0, ".global")) {
+            (Some(a), Some(b)) if b < a => (true, b),
+            (Some(a), _) => (false, a),
+            (None, Some(b)) => (true, b),
             (None, None) => continue,
         };
         let tail = s[pos..].trim();
@@ -3136,6 +3161,18 @@ fn collect_const_decls_in_slice(src: &str, out: &mut Vec<ConstDecl>) -> Result<(
                 continue;
             }
             break;
+        }
+        if is_global {
+            // Module-scope `.global` variables require writable, context-lifetime
+            // device storage rather than read-only `_cmem`. Keep unreferenced
+            // declarations harmless (nvcc emits dead constants in `.global`), while
+            // recording their names so any reference fails cleanly in `read_val`.
+            let decl = toks[i..].join("");
+            let name = decl.split('[').next().unwrap_or("").trim();
+            if !name.is_empty() {
+                globals.insert(name.to_string());
+            }
+            continue;
         }
         if elem_bytes == 0 || i >= toks.len() {
             continue;
@@ -4163,6 +4200,11 @@ impl<'f> EmitCtx<'f> {
         if let Some(&off) = self.env.consts.get(s) {
             return Ok(cast_imm_u64(off as u64, ty));
         }
+        if self.env.globals.contains(s) {
+            return Err(format!(
+                "unsupported module-scope .global variable {s:?} (writable context-lifetime storage is not supported)"
+            ));
+        }
         if let Some(&fid) = self.env.func_ids.get(s) {
             return Ok(cast_imm_u64(fid, ty));
         }
@@ -4179,6 +4221,11 @@ impl<'f> EmitCtx<'f> {
             }
             if let Some(&base) = self.env.consts.get(sym) {
                 return Ok(cast_imm_u64((base as i64 + off) as u64, ty));
+            }
+            if self.env.globals.contains(sym) {
+                return Err(format!(
+                    "unsupported module-scope .global variable {sym:?} (writable context-lifetime storage is not supported)"
+                ));
             }
         }
         // Literals
@@ -4390,6 +4437,15 @@ impl<'f> EmitCtx<'f> {
         self.write_val(dst, ty, &sv)
     }
 
+    fn is_const_sym_op(&self, op: &str) -> bool {
+        let inner = op.trim().trim_start_matches('[').trim_end_matches(']').trim();
+        let sym = split_sym_offset(inner).map_or(inner, |(s, _)| s);
+        self.env.consts.contains_key(sym)
+            && !self.shared.contains_key(sym)
+            && !self.local.contains_key(sym)
+            && !self.params.contains_key(sym)
+    }
+
     fn lower_cvta(&mut self, mods: &[&str], args: &[&str]) -> Result<String, String> {
         // Generic pointers in this translator are global GPU virtual addresses, so
         // only `.global` / `.to.global` conversions are identity; reject other spaces
@@ -4398,8 +4454,12 @@ impl<'f> EmitCtx<'f> {
             ["global", "u32" | "u64"] | ["to", "global", "u32" | "u64"] => {}
             _ => return Err(format!("unsupported cvta address space/modifiers {mods:?}")),
         }
+        let src_op = arg(args, 1, "cvta")?;
+        if self.is_const_sym_op(src_op) {
+            return Err("cvta on module-scope .const variable is not supported".into());
+        }
         let ty = last_ty(mods, "cvta")?;
-        let sv = self.read_val(arg(args, 1, "cvta")?, ty)?;
+        let sv = self.read_val(src_op, ty)?;
         self.write_val(arg(args, 0, "cvta")?, ty, &sv)
     }
 
@@ -5070,12 +5130,11 @@ impl<'f> EmitCtx<'f> {
             }
             return Ok(out);
         }
-        let is_const_sym = space == MemSpace::Global && {
-            let inner = addr_op.trim().trim_start_matches('[').trim_end_matches(']').trim();
-            self.env.consts.contains_key(inner)
-                || split_sym_offset(inner).is_some_and(|(sym, _)| self.env.consts.contains_key(sym))
+        let eff_space = if space == MemSpace::Global && self.is_const_sym_op(addr_op) {
+            MemSpace::Const
+        } else {
+            space
         };
-        let eff_space = if is_const_sym { MemSpace::Const } else { space };
         let addr_ty = match eff_space {
             MemSpace::Shared | MemSpace::Const => ValTy::U32,
             MemSpace::Global | MemSpace::Local => ValTy::U64,
@@ -5147,6 +5206,9 @@ impl<'f> EmitCtx<'f> {
                 let _ = write!(out, "*(thread {mt}*)({base} + {byte_off}u) = {sv}; ");
             }
             return Ok(out);
+        }
+        if space == MemSpace::Global && self.is_const_sym_op(addr_op) {
+            return Err("st to module-scope .const variable is not supported".into());
         }
         let addr_ty = match space {
             MemSpace::Shared | MemSpace::Const => ValTy::U32,
@@ -5943,7 +6005,11 @@ impl<'f> EmitCtx<'f> {
         }
         if mods.contains(&"shared") && mods.contains(&"global") {
             let dst = self.parse_mem_addr(arg(args, 0, op)?, ValTy::U32)?;
-            let src = self.parse_mem_addr(arg(args, 1, op)?, ValTy::U64)?;
+            let src_op = arg(args, 1, op)?;
+            if self.is_const_sym_op(src_op) {
+                return Err(format!("{op} from module-scope .const variable is not supported"));
+            }
+            let src = self.parse_mem_addr(src_op, ValTy::U64)?;
             let sz: u32 = parse_ptx_int_u64(arg(args, 2, op)?)
                 .ok_or_else(|| format!("{op}: expected constant copy size"))?
                 as u32;
@@ -6176,8 +6242,12 @@ impl<'f> EmitCtx<'f> {
         let (dst, addr_i, val_i) = if is_red { (None, 0, 1) } else { (Some(arg(args, 0, op)?), 1, 2) };
         let ty = last_ty(mods, op)?;
         let is_shared = mods.contains(&"shared");
+        let addr_op = arg(args, addr_i, op)?;
+        if !is_shared && self.is_const_sym_op(addr_op) {
+            return Err(format!("{op} on module-scope .const variable is not supported"));
+        }
         let addr_ty = if is_shared { ValTy::U32 } else { ValTy::U64 };
-        let addr = self.parse_mem_addr(arg(args, addr_i, op)?, addr_ty)?;
+        let addr = self.parse_mem_addr(addr_op, addr_ty)?;
         let val = self.read_val(arg(args, val_i, op)?, ty)?;
         let sm_sp = if self.env.shared_in_device { "device" } else { "threadgroup" };
         let ptr_expr = |aty: &str| {

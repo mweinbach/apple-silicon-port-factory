@@ -3431,6 +3431,43 @@ exit_early:
                 "expected rejection for {bad_cvta}"
             );
         }
+        // Unreferenced module-scope `.global` declarations (e.g. dead nvcc constants) remain
+        // harmless, and a local/param/shared symbol of the same name shadows them, while any
+        // actual reference to a module-scope `.global` variable is rejected cleanly instead of
+        // aliasing read-only `_cmem` offsets as device pointers.
+        let ok_global_unused = ".version 8.3\n.target sm_89\n.address_size 64\n.global .u32 unused_g = 5;\n.global .u32 shadowed = 7;\n.visible .entry e(.param .u64 shadowed) { .reg .u64 %rd0; ld.param.u64 %rd0, [shadowed]; ret; }\n";
+        assert!(ptx::translate_entry_with_opts(ok_global_unused, Some("e"), &ptx::TranslateOpts::default()).is_ok());
+        for bad_global in [
+            "atom.global.add.u32 %r0, [counter], 1;",
+            "red.global.add.u32 [counter], 1;",
+            "st.global.u32 [counter], %r0;",
+            "st.global.u32 [counter+4], %r0;",
+            "ld.global.u32 %r0, [counter];",
+            "ld.u32 %r0, [counter];",
+            "mov.u64 %rd0, counter;",
+            "mov.u64 %rd0, counter+4;",
+            "cvta.to.global.u64 %rd0, counter;",
+            "cp.async.ca.shared.global [s], [counter], 4;",
+            "st.global.u32 [c_lut], %r0;",
+            "atom.global.add.u32 %r0, [c_lut], 1;",
+            "red.global.add.u32 [c_lut], 1;",
+            "cvta.global.u64 %rd0, c_lut;",
+            "cp.async.ca.shared.global [s], [c_lut], 4;",
+        ] {
+            let p = format!(
+                ".version 8.3\n.target sm_89\n.address_size 64\n.global .align 4 .u32 counter[2] = {{ 5, 6 }};\n.const .align 4 .u32 c_lut[2] = {{ 1, 2 }};\n.visible .entry e() {{ .shared .align 4 .b8 s[16]; .reg .u32 %r<2>; .reg .u64 %rd<2>; {bad_global} ret; }}\n"
+            );
+            let err = ptx::translate_entry_with_opts(&p, Some("e"), &ptx::TranslateOpts::default())
+                .expect_err(&format!("expected rejection for {bad_global}"));
+            if bad_global.contains("counter") {
+                assert!(
+                    err.contains(".global"),
+                    "expected .global diagnostic for {bad_global}, got: {err}"
+                );
+            }
+        }
+        let bad_global_in_func = ".version 8.3\n.target sm_89\n.address_size 64\n.global .u32 counter = 5;\n.func bump() { .reg .u32 %r0; atom.global.add.u32 %r0, [counter], 1; ret; }\n.visible .entry e() { call bump; ret; }\n";
+        assert!(ptx::translate_entry_with_opts(bad_global_in_func, Some("e"), &ptx::TranslateOpts::default()).is_err());
 
         if crate::metal::device().is_none() {
             return;
