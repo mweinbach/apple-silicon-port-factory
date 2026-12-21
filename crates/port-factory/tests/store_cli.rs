@@ -9,6 +9,10 @@ use std::{
     process::{Command, Stdio},
 };
 
+fn steam_id(account: u32) -> u64 {
+    76_561_197_960_265_728 + u64::from(account)
+}
+
 fn fixture() -> TempDirGuard {
     TempDirGuard::create_unique("store-cli").unwrap()
 }
@@ -75,7 +79,10 @@ fn steam_scopes_clients_and_caches_without_truncation() {
     let client = h.join("client");
     put(
         client.join("config/loginusers.vdf"),
-        r#""users" { "76561197960265729" { "AccountName" "first" "Timestamp" "999" } "76561197960265730" { "AccountName" "second" "MostRecent" "1" "RememberPassword" "1" } }"#,
+        format!(
+            r#""users" {{ "{}" {{ "AccountName" "first" "Timestamp" "999" }} "{}" {{ "AccountName" "second" "MostRecent" "1" "RememberPassword" "1" }} }}"#,
+            steam_id(1), steam_id(2)
+        ),
     );
     for (user, start, end) in [(1, 10, 11), (2, 1000, 1160)] {
         let apps = (start..end)
@@ -99,7 +106,7 @@ fn steam_scopes_clients_and_caches_without_truncation() {
     assert!(!v["warnings"].as_array().unwrap().is_empty());
     let first = call(
         h,
-        "list-owned --store steam --steam-id 76561197960265729 --offline --offset 1 --limit 1",
+        &format!("list-owned --store steam --steam-id {} --offline --offset 1 --limit 1", steam_id(1)),
     );
     assert_eq!(first["total"], 2);
     assert_eq!(first["games"][0]["app_id"], "777");
@@ -259,7 +266,7 @@ esac"#,
     let v = rows(
         command(
             h,
-            "login --store steam --qr --steam-id 76561197960265729 --progress-json",
+            &format!("login --store steam --qr --steam-id {} --progress-json", steam_id(1)),
         ),
         "",
         true,

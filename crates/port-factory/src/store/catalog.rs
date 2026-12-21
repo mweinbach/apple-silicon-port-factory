@@ -203,13 +203,14 @@ mod tests {
     }
     #[test]
     fn catalog_auth_modes_read_credentials_from_stdin_without_client() {
+        let steam_id = (76_561_197_960_265_728_u64 + 1).to_string();
         let request = Request::parse(
             &[
                 "list-owned",
                 "--store",
                 "steam",
                 "--steam-id",
-                "76561197960265729",
+                steam_id.as_str(),
             ]
             .map(str::to_owned),
         )
@@ -228,7 +229,7 @@ mod tests {
             assert!(args
                 .last()
                 .unwrap()
-                .contains("steamid=76561197960265729&include_appinfo=1"));
+                .contains(&format!("steamid={steam_id}&include_appinfo=1")));
         }
     }
     #[test]
