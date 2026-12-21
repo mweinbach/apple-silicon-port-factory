@@ -204,6 +204,11 @@ fn export_recipes(
                     stages.record_portable(&stage, &read(stage.dxil_hash)?)?;
                 }
             }
+            PsoRecipe::Vulkan { state } => {
+                for stage in state.entries() {
+                    stages.record_portable(&stage, &read(stage.dxil_hash)?)?;
+                }
+            }
             PsoRecipe::Compute { .. } | PsoRecipe::Graphics { .. } | PsoRecipe::Mesh { .. } => {
                 #[cfg(target_os = "macos")]
                 {
@@ -537,6 +542,39 @@ mod tests {
         fs::write(recipes.join("records.p2m"), &records[..records.len() - 1]).unwrap();
         assert!(capture(&opts, &dir.join("torn"), &dir.join("torn-work")).is_err());
     }
+
+    #[test]
+    fn mobile_work_list_handles_vulkan_recipes_without_moltenvk() {
+        use dxil_metal::pso_manifest::{VulkanRecipe, VulkanStageRef};
+        let tmp = TempDirGuard::create_unique("mobile-vk-inputs").unwrap();
+        let dir = tmp.path();
+        let recipes = dir.join("source");
+        let spirv = dxil_metal::spirv_metal::sample_vulkan_compute_spirv();
+        let hash = hash128(&spirv);
+        write_atomic_once(&blob_path(&recipes, hash), &spirv).unwrap();
+        let recipe = PsoRecipe::Vulkan {
+            state: Box::new(VulkanRecipe::Compute {
+                compute: VulkanStageRef {
+                    spirv_hash: hash,
+                    entry: "main".into(),
+                    specialization: vec![],
+                    optimize: true,
+                    flip_y: false,
+                    point_size: false,
+                },
+            }),
+        };
+        let records = encode_framed_payload(&encode_recipe(&recipe));
+        fs::write(recipes.join("records.p2m"), &records).unwrap();
+        let mut opts = IosBundleOptions::new(dir.into(), dir.into(), dir.join("unused"));
+        opts.pso_manifest = Some(recipes);
+        assert!(opts.moltenvk.is_none());
+        let root = dir.join("only");
+        let list = capture(&opts, &root, &dir.join("work")).unwrap();
+        assert_eq!((list.requests, list.recipes, list.stages), (0, 1, 1));
+        assert_eq!(list.family, None);
+        assert!(!root.join("manifest").exists());
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -712,6 +750,64 @@ mod mobile_tests {
         d3d12_metal::metal::pso_manifest::verify_mobile_stages(&check.bundle)
             .map_err(anyhow::Error::msg)?;
         assert_eq!(check.producers.values().sum::<usize>(), 3);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires built port-runner and Xcode Metal toolchain"]
+    fn native_ios_prewarm_and_verify_vulkan() -> Result<()> {
+        use dxil_metal::pso_manifest::{VulkanRecipe, VulkanStageRef};
+        let t = TempDirGuard::create_unique("mobile-vk-air")?;
+        let src = t.path().join("source");
+        let spirv = dxil_metal::spirv_metal::sample_vulkan_compute_spirv();
+        let hash = hash128(&spirv);
+        write_atomic_once(&blob_path(&src, hash), &spirv).map_err(anyhow::Error::msg)?;
+        let recipe = PsoRecipe::Vulkan {
+            state: Box::new(VulkanRecipe::Compute {
+                compute: VulkanStageRef {
+                    spirv_hash: hash,
+                    entry: "main".into(),
+                    specialization: vec![],
+                    optimize: true,
+                    flip_y: false,
+                    point_size: false,
+                },
+            }),
+        };
+        fs::write(
+            src.join("records.p2m"),
+            encode_framed_payload(&encode_recipe(&recipe)),
+        )?;
+        let game = t.path().join("game.toml");
+        fs::write(&game, "name = \"VkFixture\"\nexe = \"vk.exe\"\n")?;
+        let runner = PathBuf::from(std::env::var_os("PORT_RUNNER").context("set PORT_RUNNER")?);
+        for (target, platform, label) in [
+            (IosTarget::Device, Platform::Ios, "ios"),
+            (IosTarget::Simulator, Platform::IosSimulator, "ios-sim"),
+        ] {
+            let mut opts = IosBundleOptions::new(
+                t.path().into(),
+                t.path().into(),
+                t.path().join(format!("{label}.app")),
+            );
+            opts.target = target;
+            opts.pso_manifest = Some(src.clone());
+            assert!(opts.moltenvk.is_none());
+            let root = t.path().join(format!("ShaderCache-{label}"));
+            fs::create_dir_all(&root)?;
+            let bundle = Input::Capture.prepare(&opts, &game, &root, Some(&runner))?;
+            assert!(!bundle.bundle.moltenvk);
+            assert_eq!(bundle.bundle.gpu_family, 0);
+            let check = Bundle::verify_for(&root, platform)?;
+            d3d12_metal::metal::pso_manifest::verify_mobile_stages(&check.bundle)
+                .map_err(anyhow::Error::msg)?;
+            assert_eq!(
+                check
+                    .producers
+                    .get(dxil_metal::ShaderProducer::Naga.as_str()),
+                Some(&1)
+            );
+        }
         Ok(())
     }
 

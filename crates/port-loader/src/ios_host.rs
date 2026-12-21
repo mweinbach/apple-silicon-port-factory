@@ -144,6 +144,7 @@ pub extern "C" fn port_ios_set_active(active: bool) {
 #[cfg(target_os = "ios")]
 #[no_mangle]
 pub extern "C" fn port_ios_drain_gpu() {
+    win32_rt::misc::vulkan_1::drain_native_devices();
     if !d3d12_metal::lifecycle::drain() {
         eprintln!("PortHost: GPU work still pending after background deadline");
     }

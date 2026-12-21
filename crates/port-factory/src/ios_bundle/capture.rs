@@ -167,6 +167,7 @@ impl Sources {
                 let kind = match e.kind {
                     ManifestKind::Sm13 { .. } => "Sm13",
                     ManifestKind::OpenGl { .. } => "OpenGl",
+                    ManifestKind::Vulkan { .. } => "Vulkan",
                     ManifestKind::Direct3D => {
                         let o = &e.options;
                         r.gpu_families.insert(format!("{:?}", o.min_gpu_family));
@@ -227,6 +228,7 @@ impl Sources {
                     PsoRecipe::Graphics { .. } => ("Graphics", true),
                     PsoRecipe::Mesh { .. } => ("Mesh", true),
                     PsoRecipe::OpenGl { .. } => ("OpenGl", true),
+                    PsoRecipe::Vulkan { .. } => ("Vulkan", true),
                     PsoRecipe::Sm13 { .. } => ("Sm13", true),
                     PsoRecipe::Tessellation { .. } => ("Tessellation", false),
                     PsoRecipe::Geometry { .. } => ("Geometry", false),

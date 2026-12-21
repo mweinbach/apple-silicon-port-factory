@@ -16,13 +16,13 @@ pub fn set_active(active: bool) {
     }
 }
 
-pub(crate) fn enter() -> MutexGuard<'static, bool> {
+pub fn enter() -> MutexGuard<'static, bool> {
     RESUME
         .wait_while(ACTIVE.lock().unwrap(), |active| !*active)
         .unwrap()
 }
 
-pub(crate) fn presented() {
+pub fn presented() {
     PRESENTED.store(true, Ordering::Release);
 }
 
@@ -37,7 +37,7 @@ static IN_FLIGHT: Mutex<usize> = Mutex::new(0);
 static DRAINED: Condvar = Condvar::new();
 
 #[cfg(target_os = "ios")]
-pub(crate) fn track(options: &objc2_metal::MTL4CommitOptions) {
+pub fn track(options: &objc2_metal::MTL4CommitOptions) {
     use objc2::runtime::ProtocolObject;
     use objc2_metal::MTL4CommitFeedback;
     *IN_FLIGHT.lock().unwrap() += 1;

@@ -25,6 +25,10 @@ pub mod ray;
 pub use ray::RayStateRecipe;
 pub mod sm13;
 pub use sm13::Sm13Recipe;
+pub mod vulkan;
+pub use vulkan::{
+    VulkanBlendAttachment, VulkanRecipe, VulkanStageRef, VulkanVertexAttr, VulkanVertexBinding,
+};
 
 /// Filename of the framed append-only PSO recipe log inside a manifest directory.
 pub const RECORDS_FILE: &str = "records.p2m";
@@ -39,6 +43,7 @@ pub const KIND_TESSELLATION: u8 = 7;
 pub const KIND_RAYTRACING: u8 = 8;
 pub const KIND_SM13: u8 = 9;
 pub const KIND_OPENGL: u8 = 10;
+pub const KIND_VULKAN: u8 = 11;
 
 /// Portable mirror of `D3D12_RENDER_TARGET_BLEND_DESC`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -71,6 +76,9 @@ pub enum PsoRecipe {
     },
     OpenGl {
         state: Box<OpenGlRecipe>,
+    },
+    Vulkan {
+        state: Box<VulkanRecipe>,
     },
     Raytracing {
         state: Box<RayStateRecipe>,
@@ -177,6 +185,7 @@ impl PsoRecipe {
             Self::Tessellation { .. } => "tessellation",
             Self::Raytracing { .. } => "raytracing",
             Self::OpenGl { .. } => "opengl",
+            Self::Vulkan { .. } => "vulkan",
             Self::Sm13 { .. } => "sm13",
         }
     }
@@ -188,6 +197,7 @@ impl PsoRecipe {
             Self::Raytracing { state } => state.global_rs.unwrap_or(0),
             Self::Sm13 { .. } => 0,
             Self::OpenGl { .. } => 0,
+            Self::Vulkan { .. } => 0,
             Self::Compute { rs_hash, .. }
             | Self::Graphics { rs_hash, .. }
             | Self::Mesh { rs_hash, .. }
@@ -208,6 +218,11 @@ impl PsoRecipe {
             Self::OpenGl { state } => {
                 for e in state.entries() {
                     f(e.dxil_hash);
+                }
+            }
+            Self::Vulkan { state } => {
+                for (_, s) in state.stage_refs() {
+                    f(s.spirv_hash);
                 }
             }
             Self::Compute { rs_hash, cs_hash, .. } => {
@@ -458,6 +473,10 @@ pub fn encode_recipe(recipe: &PsoRecipe) -> Vec<u8> {
             w.u8(KIND_OPENGL);
             state.encode(&mut w);
         }
+        PsoRecipe::Vulkan { state } => {
+            w.u8(KIND_VULKAN);
+            state.encode(&mut w);
+        }
         PsoRecipe::Raytracing { state } => {
             w.u8(KIND_RAYTRACING);
             state.encode(&mut w);
@@ -620,6 +639,7 @@ pub fn decode_recipe(payload: &[u8]) -> Result<PsoManifestEntry, String> {
     let kind = r.u8()?;
     let recipe = match kind {
         KIND_OPENGL => PsoRecipe::OpenGl { state: Box::new(OpenGlRecipe::decode(&mut r)?) },
+        KIND_VULKAN => PsoRecipe::Vulkan { state: Box::new(VulkanRecipe::decode(&mut r)?) },
         KIND_RAYTRACING => PsoRecipe::Raytracing { state: Box::new(RayStateRecipe::decode(&mut r)?) },
         KIND_SM13 => PsoRecipe::Sm13 { state: Box::new(Sm13Recipe::decode(&mut r)?) },
         KIND_COMPUTE => PsoRecipe::Compute {
@@ -920,6 +940,7 @@ pub struct PsoManifestSummary {
     pub raytracing: usize,
     pub sm13: usize,
     pub opengl: usize,
+    pub vulkan: usize,
     pub unique_blobs: usize,
     pub present_blobs: usize,
     pub missing_blobs: usize,
@@ -1016,6 +1037,7 @@ impl PortablePsoManifest {
                 PsoRecipe::Raytracing { .. } => s.raytracing += 1,
                 PsoRecipe::Sm13 { .. } => s.sm13 += 1,
                 PsoRecipe::OpenGl { .. } => s.opengl += 1,
+                PsoRecipe::Vulkan { .. } => s.vulkan += 1,
             }
             e.recipe.visit_blob_hashes(|h| {
                 unique_blobs.insert(h);

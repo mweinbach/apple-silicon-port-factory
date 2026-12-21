@@ -111,6 +111,19 @@ fn stage_hashes(recipe: &PsoRecipe) -> J {
                 ("fragment", Some(fragment.source_hash)),
             ],
         },
+        Vulkan { ref state } => state
+            .stage_refs()
+            .into_iter()
+            .map(|(st, r)| {
+                let name = match st {
+                    dxil_metal::ShaderStage::Vertex => "vertex",
+                    dxil_metal::ShaderStage::Fragment => "fragment",
+                    dxil_metal::ShaderStage::Compute => "compute",
+                    _ => "stage",
+                };
+                (name, Some(r.spirv_hash))
+            })
+            .collect(),
         Raytracing { ref state } => {
             return J::Object(state.exports.iter().map(|(alias, export)| {
                 (alias.clone(), J::Str(hex(export.dxil_hash)))
@@ -142,6 +155,7 @@ fn original(manifest: &PortablePsoManifest, recipe: &PsoRecipe) -> Result<J> {
     let mut unknown = Vec::new();
     let global = match recipe {
         PsoRecipe::OpenGl { .. } => None,
+        PsoRecipe::Vulkan { .. } => None,
         PsoRecipe::Raytracing { state } => state.global_rs,
         PsoRecipe::Sm13 { .. } => None,
         _ => Some(recipe.root_sig_hash()),
@@ -179,6 +193,23 @@ fn original(manifest: &PortablePsoManifest, recipe: &PsoRecipe) -> Result<J> {
                 )
             }
             OpenGlRecipe::Graphics { .. } => {
+                excluded.insert("non_compute_pipeline".into());
+                (J::Null, J::Null)
+            }
+        }
+    } else if let PsoRecipe::Vulkan { state } = recipe {
+        match state.as_ref() {
+            dxil_metal::pso_manifest::VulkanRecipe::Compute { compute } => {
+                excluded.insert("vulkan_compute".into());
+                (
+                    JsonObj::new()
+                        .str("format", "spirv")
+                        .str("entry_point", &compute.entry)
+                        .build(),
+                    JsonObj::new().bool("optimize", compute.optimize).build(),
+                )
+            }
+            dxil_metal::pso_manifest::VulkanRecipe::Graphics { .. } => {
                 excluded.insert("non_compute_pipeline".into());
                 (J::Null, J::Null)
             }

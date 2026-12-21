@@ -40,6 +40,7 @@ const OP_SM13: u8 = 4;
 // can use this additional operation. Historical MSC messages are unchanged.
 const OP_OPENGL: u8 = 5;
 const OP_MIXED_TARGET: u8 = 6;
+const OP_VULKAN: u8 = 7;
 /// Makes the worker abort (exercises crash recovery in tests).
 const OP_ABORT: u8 = 0xFF;
 /// Makes the worker sleep `u32` ms (exercises the request timeout in tests).
@@ -223,6 +224,19 @@ fn handle(
             }
             let shader = crate::spirv_metal::opengl::compile_in_namespace(
                 compiler.fingerprint(), &source, stage, optimize, compiler.native_tools()?,
+            )?;
+            wire::put_shader(&mut w, &shader);
+        }
+        OP_VULKAN => {
+            let compiler = compiler.as_ref().ok_or_else(|| Error::Helper("missing compiler negotiation".into()))?;
+            let stage = ShaderStage::from_raw(r.u32()?);
+            let opts = crate::spirv_metal::vulkan::StageOptions::read_from(&mut r)?;
+            let spirv = r.bytes()?;
+            if r.remaining() != 0 {
+                return Err(Error::Helper("trailing Vulkan request bytes".into()));
+            }
+            let shader = crate::spirv_metal::vulkan::compile_in_namespace(
+                compiler.fingerprint(), spirv, stage, &opts, compiler.native_tools()?,
             )?;
             wire::put_shader(&mut w, &shader);
         }
@@ -957,6 +971,8 @@ impl HelperClient {
                 let shader = wire::get_shader(&mut r, key)?;
                 let accepted = if payload.first() == Some(&OP_OPENGL) {
                     crate::spirv_metal::opengl::metadata(&shader).is_ok()
+                } else if payload.first() == Some(&OP_VULKAN) {
+                    crate::spirv_metal::vulkan::metadata(&shader).is_ok()
                 } else {
                     self.policy.accepts(shader.producer)
                 };
@@ -987,6 +1003,20 @@ impl HelperClient {
     pub(crate) fn compile_opengl(&self, source: &str, stage: ShaderStage, optimize: bool, key: u128) -> Result<CompiledShader, Error> {
         let mut w = Writer::with_capacity(source.len() + 16);
         w.u8(OP_OPENGL).u32(stage.to_raw()).bool(optimize).str(source);
+        self.request(&w.buf, key)
+    }
+
+    pub(crate) fn compile_vulkan(
+        &self,
+        spirv: &[u8],
+        stage: ShaderStage,
+        opts: &crate::spirv_metal::vulkan::StageOptions,
+        key: u128,
+    ) -> Result<CompiledShader, Error> {
+        let mut w = Writer::with_capacity(spirv.len() + 64);
+        w.u8(OP_VULKAN).u32(stage.to_raw());
+        opts.write_to(&mut w);
+        w.bytes(spirv);
         self.request(&w.buf, key)
     }
 

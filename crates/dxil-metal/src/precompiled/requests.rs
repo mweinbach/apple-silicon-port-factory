@@ -136,6 +136,25 @@ impl Requests {
                     opengl::request_key(ns, e.dxil_hash, stage()?, optimize),
                     Expected::Portable(ShaderProducer::Naga),
                 ),
+                ManifestKind::Vulkan {
+                    ref entry,
+                    ref specialization,
+                    optimize,
+                    flip_y,
+                    point_size,
+                } => {
+                    let opts = crate::spirv_metal::vulkan::StageOptions {
+                        entry: entry.clone(),
+                        specialization: specialization.clone(),
+                        optimize,
+                        flip_y,
+                        point_size,
+                    };
+                    (
+                        crate::spirv_metal::vulkan::request_key(ns, e.dxil_hash, stage()?, &opts),
+                        Expected::Portable(ShaderProducer::Naga),
+                    )
+                }
             };
             if let Some(map) = keys.as_deref_mut() {
                 map.requests.insert(
@@ -242,6 +261,26 @@ pub(super) fn check_gl_link(bundle: &Bundle, state: &OpenGlRecipe) -> io::Result
     Ok(shaders.iter().map(|s| s.key).collect())
 }
 
+pub(super) fn check_vulkan_link(
+    bundle: &Bundle,
+    state: &crate::pso_manifest::VulkanRecipe,
+) -> io::Result<Vec<u128>> {
+    let mut shaders = Vec::new();
+    for (stage, sref) in state.stage_refs() {
+        let opts = sref.options().map_err(invalid)?;
+        let key =
+            crate::spirv_metal::vulkan::request_key(&bundle.namespace, sref.spirv_hash, stage, &opts);
+        let file = native_sm13::artifact_path(&bundle.namespace, key);
+        let data = read_regular_file_nofollow(&bundle.root, &file)
+            .map_err(|e| invalid(format!("{}: {e}", file.display())))?;
+        shaders.push(crate::cache::decode_entry(&data, key).map_err(io::Error::other)?);
+    }
+    state
+        .validate_prepared(&shaders.iter().collect::<Vec<_>>())
+        .map_err(invalid)?;
+    Ok(shaders.iter().map(|s| s.key).collect())
+}
+
 /// Direct3D policy alone cannot admit Naga. Only a validated OpenGL artifact
 /// with the exact build namespace and deployment can enter a v2 package.
 pub(super) fn check_producer(
@@ -253,15 +292,32 @@ pub(super) fn check_producer(
 ) -> io::Result<()> {
     let (built, target) = match shader.producer {
         ShaderProducer::Naga if policy != CompilerPolicy::Msc => {
-            let meta = opengl::validate_artifact(shader).map_err(io::Error::other)?;
-            let b = meta
-                .build
-                .as_ref()
-                .ok_or_else(|| invalid("missing OpenGL build"))?;
-            (
-                &b.namespace,
-                crate::native::parse_target(&b.target).map_err(io::Error::other)?,
-            )
+            match &shader.native_bindings {
+                Some(crate::native::NativeBindings::OpenGl(_)) => {
+                    let meta = opengl::validate_artifact(shader).map_err(io::Error::other)?;
+                    let b = meta
+                        .build
+                        .as_ref()
+                        .ok_or_else(|| invalid("missing OpenGL build"))?;
+                    (
+                        &b.namespace,
+                        crate::native::parse_target(&b.target).map_err(io::Error::other)?,
+                    )
+                }
+                Some(crate::native::NativeBindings::Vulkan(_)) => {
+                    let meta = crate::spirv_metal::vulkan::validate_artifact(shader)
+                        .map_err(io::Error::other)?;
+                    let b = meta
+                        .build
+                        .as_ref()
+                        .ok_or_else(|| invalid("missing Vulkan build"))?;
+                    (
+                        &b.namespace,
+                        crate::native::parse_target(&b.target).map_err(io::Error::other)?,
+                    )
+                }
+                _ => return Err(invalid("Naga artifact lacks OpenGL or Vulkan metadata")),
+            }
         }
         p if !policy.accepts(p) => {
             return Err(invalid(format!(

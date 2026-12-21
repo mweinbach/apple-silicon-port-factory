@@ -559,6 +559,25 @@ impl PsoManifestWriter {
         self.append_encoded_record(key, &payload)
     }
 
+    /// Record a successfully linked native Vulkan pipeline with its original SPIR-V blobs.
+    pub fn record_vulkan(
+        &self,
+        state: &dxil_metal::pso_manifest::VulkanRecipe,
+        blobs: &[(u128, &[u8])],
+    ) -> Result<bool, String> {
+        let payload = encode_recipe(&PsoRecipe::Vulkan {
+            state: Box::new(state.clone()),
+        });
+        let key = hash128(&payload);
+        if self.seen.read().unwrap().contains(&key) {
+            return Ok(false);
+        }
+        for &(hash, bytes) in blobs {
+            self.ensure_blob_with_hash(hash, bytes)?;
+        }
+        self.append_encoded_record(key, &payload)
+    }
+
     /// Record a resolved executable state, including all local roots and linked libraries.
     pub fn record_raytracing(&self, desc: &StateObjectDesc) -> Result<bool, String> {
         self.record_ray_capture(&RayCapture::new(desc)?)
@@ -1251,6 +1270,11 @@ fn unseen_pso_dirs_with_digests(
                     ExpectedCacheKey::Compute(k) => cache.has_indexed_compute_key(k),
                     ExpectedCacheKey::Render(k) => cache.has_indexed_render_key(k),
                 }),
+            PsoRecipe::Vulkan { state } => expected_vulkan_key(state, |h| m.read_blob(h))
+                .is_ok_and(|key| match key {
+                    ExpectedCacheKey::Compute(k) => cache.has_indexed_compute_key(k),
+                    ExpectedCacheKey::Render(k) => cache.has_indexed_render_key(k),
+                }),
             _ => true,
         });
         if d != 0 && (!is_prewarmed(cache, d) || !links_covered()) {
@@ -1304,6 +1328,47 @@ fn expected_opengl_key(
     })
 }
 
+/// Callbacks registered by `vulkan-metal` so `PsoRecipe::Vulkan` participates in
+/// the unified `PipelineCache` (`MTL4Archive`) without a circular dependency on `vulkan-metal`.
+#[derive(Clone, Copy)]
+pub struct VulkanPsoHooks {
+    pub expected_key: fn(
+        &dxil_metal::pso_manifest::VulkanRecipe,
+        &[&dxil_metal::CompiledShader],
+    ) -> Result<ExpectedCacheKey, String>,
+    pub replay: fn(
+        &PipelineCache,
+        &dxil_metal::pso_manifest::VulkanRecipe,
+        &[&dxil_metal::CompiledShader],
+    ) -> Result<(), String>,
+}
+
+static VULKAN_PSO_HOOKS: std::sync::OnceLock<VulkanPsoHooks> = std::sync::OnceLock::new();
+
+pub fn register_vulkan_pso_hooks(hooks: VulkanPsoHooks) {
+    let _ = VULKAN_PSO_HOOKS.set(hooks);
+}
+
+fn vulkan_pso_hooks() -> Result<VulkanPsoHooks, String> {
+    VULKAN_PSO_HOOKS
+        .get()
+        .copied()
+        .ok_or_else(|| "vulkan-metal PSO hooks are not registered".to_string())
+}
+
+fn expected_vulkan_key(
+    state: &dxil_metal::pso_manifest::VulkanRecipe,
+    read: impl FnMut(u128) -> Result<Vec<u8>, String>,
+) -> Result<ExpectedCacheKey, String> {
+    let hooks = vulkan_pso_hooks()?;
+    let shaders = dxil_metal::cache::run_cache_only(|| {
+        let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
+        state.compile(pipe, read)
+    })?;
+    let stages: Vec<_> = shaders.iter().map(AsRef::as_ref).collect();
+    (hooks.expected_key)(state, &stages)
+}
+
 fn expected_keys_for_recipe(
     m: &PsoManifest,
     entry: &PsoManifestEntry,
@@ -1315,6 +1380,7 @@ fn expected_keys_for_recipe(
             Ok(vec![ExpectedCacheKey::Render(key)])
         }
         PsoRecipe::OpenGl { state } => Ok(vec![expected_opengl_key(state, |h| m.read_blob(h))?]),
+        PsoRecipe::Vulkan { state } => Ok(vec![expected_vulkan_key(state, |h| m.read_blob(h))?]),
         PsoRecipe::Raytracing { state } => {
             let key = ray_link::expected_key(state, entry.key, |h| m.read_blob(h))?;
             Ok(vec![ExpectedCacheKey::Compute(key)])
@@ -1800,6 +1866,13 @@ fn replay_one_recipe(
             let shaders = state.compile(pipe, |h| m.read_blob(h))?;
             let stages = shaders.iter().map(AsRef::as_ref).collect::<Vec<_>>();
             super::opengl::Program::link_prepared(cache, state, &stages).map(|_| ())
+        }
+        PsoRecipe::Vulkan { state } => {
+            let hooks = vulkan_pso_hooks()?;
+            let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
+            let shaders = state.compile(pipe, |h| m.read_blob(h))?;
+            let stages = shaders.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+            (hooks.replay)(cache, state, &stages)
         }
         PsoRecipe::Raytracing { state } => ray_link::replay(cache, state, entry.key, |h| m.read_blob(h)),
         PsoRecipe::Compute { rs_hash, cs_hash, pin_tg, immut_opt } => {

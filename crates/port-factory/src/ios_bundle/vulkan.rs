@@ -12,7 +12,7 @@ use std::{
 
 pub(super) const DRIVER: &str = "Frameworks/libMoltenVK.dylib";
 const ID: &str = "@rpath/libMoltenVK.dylib";
-const MISSING: &str = "the game imports vulkan-1.dll. Supply --moltenvk /path/to/iOS/libMoltenVK.dylib or a dynamic MoltenVK.xcframework";
+const MISSING: &str = "the game selects PORT_VULKAN_BACKEND=moltenvk and imports vulkan-1.dll. Supply --moltenvk /path/to/iOS/libMoltenVK.dylib or a dynamic MoltenVK.xcframework (or omit PORT_VULKAN_BACKEND to use the built-in vulkan-metal backend)";
 
 pub(super) fn require_driver(
     root: &Path,
@@ -21,6 +21,13 @@ pub(super) fn require_driver(
     present: bool,
 ) -> Result<()> {
     if present {
+        return Ok(());
+    }
+    let wants_moltenvk = manifest
+        .knobs
+        .get("PORT_VULKAN_BACKEND")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("moltenvk"));
+    if !wants_moltenvk {
         return Ok(());
     }
     let routes = manifest.routing_table(&[], None);
@@ -221,11 +228,15 @@ mod tests {
             ),
         )?;
         let manifest = port_manifest::GameManifest::parse("");
-        assert!(require_driver(tmp.path(), &exe, &manifest, false)
+        // Native vulkan-metal requires no external MoltenVK dylib by default.
+        require_driver(tmp.path(), &exe, &manifest, false)?;
+        let mvk_manifest =
+            port_manifest::GameManifest::parse("[knobs]\nPORT_VULKAN_BACKEND = \"moltenvk\"\n");
+        assert!(require_driver(tmp.path(), &exe, &mvk_manifest, false)
             .unwrap_err()
             .to_string()
             .contains("--moltenvk"));
-        require_driver(tmp.path(), &exe, &manifest, true)
+        require_driver(tmp.path(), &exe, &mvk_manifest, true)
     }
 
     #[test]

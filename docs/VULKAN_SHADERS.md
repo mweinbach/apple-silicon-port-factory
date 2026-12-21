@@ -1,5 +1,16 @@
 # Live Windows Vulkan shader processing
 
+> **Default native backend (`crates/vulkan-metal`):** Unless `PORT_VULKAN_DYLIB`
+> (or a signed `vulkan-bundle` / legacy `moltenvk` bundle) is set, or
+> `PORT_VULKAN_BACKEND=moltenvk` is selected explicitly, `vulkan-1.dll` now runs
+> on the built-in `vulkan-metal` Metal 4 runtime with **zero MoltenVK** on both
+> macOS and iOS. In native mode, SPIR-V stages and pipelines flow through the
+> unified `dxil-metal` / `d3d12-metal` cache (`ManifestKind::Vulkan`,
+> `PsoRecipe::Vulkan`, `ShaderCache/`, `precompiled.tsv`, and `MTL4Archive`) —
+> the same pipeline used by Direct3D, SM 1–3, and desktop OpenGL. The
+> `PORT_VULKAN_SHADER_MODE` options below apply only to the optional external
+> MoltenVK driver path.
+
 The Windows `vulkan-1.dll` bridge can process the guest's own SPIR-V at
 compute and graphics pipeline creation. **Leave `PORT_VULKAN_SHADER_MODE`
 unset for ordinary driver passthrough.** Choose the mode before launch.

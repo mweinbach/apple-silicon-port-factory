@@ -7,6 +7,7 @@ pub mod extensions;
 mod frontend;
 mod metadata;
 pub mod opengl;
+pub mod vulkan;
 mod optimize;
 mod spv;
 mod spv_opt;

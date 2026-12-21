@@ -63,6 +63,7 @@ const OPENGL_V1: u8 = 14;
 // A graphics directory never has the compute argument layout. Persist
 // the entry stage alongside each guarded link, even on a raw-only draw.
 const DXIL_INDEXED_DRAW: u8 = 15;
+const VULKAN_V1: u8 = 16;
 // Wrap an ordinary plan with a separate stream of sampler links. The
 // image kind also has to opt in, so adding or losing a header cannot
 // silently promote a legacy library. Keep all existing row widths.
@@ -293,6 +294,7 @@ pub(super) fn put(w: &mut Writer, stage: ShaderStage, bindings: &NativeBindings)
             crate::native_sm13::encode_metadata(w, meta);
         }
         NativeBindings::OpenGl(meta) => meta.encode(w.u8(OPENGL_V1)),
+        NativeBindings::Vulkan(meta) => meta.encode(w.u8(VULKAN_V1)),
         NativeBindings::Dxil(entries) => {
             let floor_stage = floor_stage(stage, entries);
             let mut links = Writer::default();
@@ -938,6 +940,10 @@ pub(super) fn get(
     if tag == OPENGL_V1 && producer == ShaderProducer::Naga {
         return crate::spirv_metal::opengl::StageMetadata::decode(r)
             .map(Box::new).map(NativeBindings::OpenGl);
+    }
+    if tag == VULKAN_V1 && producer == ShaderProducer::Naga {
+        return crate::spirv_metal::vulkan::StageMetadata::decode(r, stage)
+            .map(Box::new).map(NativeBindings::Vulkan);
     }
     let wrapper = (matches!(
         tag,

@@ -177,7 +177,10 @@ pub fn legacy_path(root: &Path, dxbc: &[u8]) -> PathBuf {
 
 /// Only Direct3D container captures can need a DXILConv reflection sidecar.
 pub fn uses_dxbc_inputs(recipe: &PsoRecipe) -> bool {
-    !matches!(recipe, PsoRecipe::Sm13 { .. } | PsoRecipe::OpenGl { .. })
+    !matches!(
+        recipe,
+        PsoRecipe::Sm13 { .. } | PsoRecipe::OpenGl { .. } | PsoRecipe::Vulkan { .. }
+    )
 }
 
 fn invalid(msg: impl Into<String>) -> io::Error {
@@ -429,6 +432,12 @@ impl Bundle {
                     PsoRecipe::OpenGl { state } => {
                         let keys = requests::check_gl_link(self, state).map_err(|e| {
                             invalid(format!("OpenGL recipe {:032x}: {e}", entry.key))
+                        })?;
+                        linked.extend(keys);
+                    }
+                    PsoRecipe::Vulkan { state } => {
+                        let keys = requests::check_vulkan_link(self, state).map_err(|e| {
+                            invalid(format!("Vulkan recipe {:032x}: {e}", entry.key))
                         })?;
                         linked.extend(keys);
                     }

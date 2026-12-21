@@ -20,6 +20,7 @@ use crate::Error;
 mod groups;
 mod sm13;
 mod opengl;
+mod vulkan;
 pub(crate) mod provenance;
 mod reuse;
 pub(crate) use reuse::MslReuse;

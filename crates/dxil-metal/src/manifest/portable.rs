@@ -12,6 +12,7 @@ use std::{path::PathBuf, sync::Arc};
 pub(super) const VERSION: u8 = 2;
 const SM13: u8 = 13;
 const OPENGL: u8 = 14;
+const VULKAN: u8 = 15;
 
 /// Direct3D denotes the original DXIL/DXBC request (including its roots and
 /// CompileOptions). Portable variants carry their own options here instead.
@@ -20,6 +21,13 @@ pub enum ManifestKind {
     Direct3D,
     Sm13 { optimize: bool },
     OpenGl { optimize: bool },
+    Vulkan {
+        entry: String,
+        specialization: Vec<(u32, u32)>,
+        optimize: bool,
+        flip_y: bool,
+        point_size: bool,
+    },
 }
 
 impl ManifestEntry {
@@ -62,6 +70,30 @@ impl ManifestEntry {
                 return Err(Error::InvalidInput(
                     "expected OpenGL vertex, fragment or compute".into(),
                 ))
+            }
+            ManifestKind::Vulkan {
+                ref entry,
+                ref specialization,
+                optimize,
+                flip_y,
+                point_size,
+            } => {
+                if !matches!(
+                    stage,
+                    ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute
+                ) {
+                    return Err(Error::InvalidInput(
+                        "expected Vulkan vertex, fragment or compute".into(),
+                    ));
+                }
+                crate::spirv_metal::vulkan::StageOptions {
+                    entry: entry.clone(),
+                    specialization: specialization.clone(),
+                    optimize,
+                    flip_y,
+                    point_size,
+                }
+                .validate()?;
             }
             _ => (),
         }
@@ -106,6 +138,22 @@ impl ManifestEntry {
                 stage,
                 optimize,
             ),
+            ManifestKind::Vulkan {
+                ref entry,
+                ref specialization,
+                optimize,
+                flip_y,
+                point_size,
+            } => {
+                let opts = crate::spirv_metal::vulkan::StageOptions {
+                    entry: entry.clone(),
+                    specialization: specialization.clone(),
+                    optimize,
+                    flip_y,
+                    point_size,
+                };
+                pipe.compile_vulkan(bytes, stage, &opts)
+            }
             ManifestKind::Direct3D => Err(Error::InvalidInput(
                 "expected a portable stage request".into(),
             )),
@@ -127,6 +175,23 @@ pub(super) fn encode(entry: &ManifestEntry) -> Vec<u8> {
         }
         ManifestKind::OpenGl { optimize } => {
             w.u8(OPENGL).bool(optimize);
+        }
+        ManifestKind::Vulkan {
+            ref entry,
+            ref specialization,
+            optimize,
+            flip_y,
+            point_size,
+        } => {
+            w.u8(VULKAN);
+            crate::spirv_metal::vulkan::StageOptions {
+                entry: entry.clone(),
+                specialization: specialization.clone(),
+                optimize,
+                flip_y,
+                point_size,
+            }
+            .write_to(&mut w);
         }
         ManifestKind::Direct3D => unreachable!("DXBC/DXIL uses the v1 codec"),
     }
@@ -151,6 +216,16 @@ pub(super) fn decode(r: &mut Reader<'_>) -> Result<ManifestEntry, Error> {
                 _ => return Err(Error::Io("bad OpenGL optimization flag".into())),
             },
         },
+        VULKAN => {
+            let opts = crate::spirv_metal::vulkan::StageOptions::read_from(r)?;
+            ManifestKind::Vulkan {
+                entry: opts.entry,
+                specialization: opts.specialization,
+                optimize: opts.optimize,
+                flip_y: opts.flip_y,
+                point_size: opts.point_size,
+            }
+        }
         tag => return Err(Error::Io(format!("unknown portable stage kind {tag}"))),
     };
     if r.remaining() != 0 {
@@ -171,6 +246,27 @@ impl ManifestWriter {
         let entry =
             ManifestEntry::portable(ManifestKind::OpenGl { optimize }, hash128(bytes), stage)?;
         self.record_portable(&entry, bytes)
+    }
+
+    pub fn record_vulkan(
+        &self,
+        spirv: &[u8],
+        stage: ShaderStage,
+        opts: &crate::spirv_metal::vulkan::StageOptions,
+    ) -> Result<bool, Error> {
+        opts.validate()?;
+        let entry = ManifestEntry::portable(
+            ManifestKind::Vulkan {
+                entry: opts.entry.clone(),
+                specialization: opts.specialization.clone(),
+                optimize: opts.optimize,
+                flip_y: opts.flip_y,
+                point_size: opts.point_size,
+            },
+            hash128(spirv),
+            stage,
+        )?;
+        self.record_portable(&entry, spirv)
     }
 
     pub fn record_portable(&self, entry: &ManifestEntry, bytes: &[u8]) -> Result<bool, Error> {

@@ -192,6 +192,7 @@ unsafe extern "C" fn no_module(
 #[test]
 fn inline_spirv_keeps_guest_chain_and_specialization_alive_and_unchanged() {
     let vk = VulkanBackend {
+        is_native: false,
         handle: 0,
         get_instance_proc_addr: no_instance,
         get_device_proc_addr: None,

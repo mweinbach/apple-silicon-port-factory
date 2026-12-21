@@ -318,17 +318,23 @@ bytes separately. Neither predicts peak device memory. APFS clone estimates
 exclude metadata and subsequent writes. Budget for a full copy when clones
 are unavailable, and allow extra space for the runtime, AOT and shaders.
 
-### Vulkan driver
+### Vulkan runtime and optional MoltenVK driver
 
-Supply `--moltenvk PATH` when the executable or its guest dependencies
-import `vulkan-1.dll`. Use an arm64 dynamic library built for the selected
-SDK or a dynamic xcframework with an `ios-arm64`, `ios-arm64-simulator`
-or universal `ios-arm64_x86_64-simulator` slice. Each slice must contain
+Executables importing `vulkan-1.dll` default to the built-in `vulkan-metal`
+runtime (Metal 4, zero MoltenVK). Captured Vulkan shaders and pipelines flow
+through the same `ManifestKind::Vulkan` / `PsoRecipe::Vulkan` unified pipeline
+as Direct3D, SM 1–3, and OpenGL (`ShaderCache/` + `precompiled.tsv` +
+`pso/pso_manifest/records.p2m`), cross-compiled for `ios-26.0` or
+`ios-simulator-26.0` with no external driver dylib required.
+
+Set `PORT_VULKAN_BACKEND=moltenvk` and supply `--moltenvk PATH` only if you
+explicitly want to bundle an external MoltenVK driver instead. When passed, use
+an arm64 dynamic library built for the selected SDK or a dynamic xcframework
+with an `ios-arm64`, `ios-arm64-simulator` or universal
+`ios-arm64_x86_64-simulator` slice. Each slice must contain
 `libMoltenVK.dylib` or `MoltenVK.framework/MoltenVK`, export
 `vkGetInstanceProcAddr`, depend only on system libraries and support the
 chosen minimum OS. Static archives cannot be loaded by this runtime.
-The repository driver build script targets macOS. Driver verification
-alone cannot establish Vulkan shader coverage or device rendering.
 
 An `.ipa` output is also supported. Use an `.app` output for the optional
 `--xcode-project` so its generated project can reference the persistent

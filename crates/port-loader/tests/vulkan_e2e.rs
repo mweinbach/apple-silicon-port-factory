@@ -2003,6 +2003,42 @@ fn windows_x86_64_vulkan_headless_present_resize_and_readback() {
     }
 }
 
+#[test]
+fn windows_x86_64_vulkan_native_headless_present_resize_and_readback() {
+    let Some(zig) = find_zig() else {
+        eprintln!("skipping native vulkan_e2e: zig not found");
+        return;
+    };
+    let tmp = TempDirGuard::new("port-vulkan-e2e-native");
+    let exe = compile_windows_vulkan_exe(&zig, tmp.path());
+    let (code, log, ctl_dir) = run_configured(
+        &exe,
+        Path::new(""),
+        tmp.path(),
+        true,
+        Duration::from_secs(90),
+        None,
+        |cmd| {
+            cmd.env_remove("PORT_VULKAN_DYLIB")
+                .env_remove("PORT_MOLTENVK_DYLIB")
+                .env_remove("MOLTENVK_DYLIB")
+                .env("PORT_VULKAN_BACKEND", "native")
+                .env("PORT_SHADER_COMPILER", "native");
+        },
+    );
+    assert!(
+        log.contains("vulkan-metal"),
+        "native E2E must load the built-in vulkan-metal backend:\n{log}"
+    );
+    assert!(
+        log.contains("created headless offscreen CAMetalLayer"),
+        "native headless E2E must exercise headless offscreen CAMetalLayer:\n{log}"
+    );
+    assert_vulkan_e2e_markers("native-headless", code, &log);
+    assert_compute(&log);
+    assert_vulkan_control_channel_answered(&ctl_dir, "native-headless", &log);
+}
+
 fn assert_compute(log: &str) {
     for layout in 0..2 {
         for spec in 0..2 {

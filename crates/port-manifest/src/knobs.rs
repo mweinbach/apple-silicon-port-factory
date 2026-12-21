@@ -4314,7 +4314,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Writable Tier-2 MTL4Archive PSO cache directory (0/off disables).",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "vulkan-metal", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_PSO_HYDRATE",
@@ -4638,7 +4638,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Writable Tier-1 shader cache root for .aw2s libraries and metadata. Set 0 or off to disable disk caching.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "port-manifest", "win32-rt"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "port-manifest", "vulkan-metal", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_SHADER_CACHE_FALLBACK",
@@ -4665,7 +4665,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "native",
         description: "Direct3D compiler policy. Use native (default), msc (reference) or prefer-native (opt in to MSC fallback on macOS). Leave unset to inherit a sealed policy.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "vulkan-metal", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_SHADER_FINGERPRINT",
@@ -5143,6 +5143,15 @@ pub const KNOBS: &[KnobSpec] = &[
         description: "Defer vertex-buffer transition barriers to exact vertex stage consumption.",
         affects_aot_key: false,
         crates: &["d3d12-metal"],
+    },
+    KnobSpec {
+        name: "PORT_VULKAN_BACKEND",
+        aliases: &[],
+        kind: KnobType::Enum(&["auto", "native", "moltenvk", "none", "off"]),
+        default: "auto",
+        description: "Select Vulkan backend for vulkan-1.dll: auto (built-in vulkan-metal unless PORT_VULKAN_DYLIB or a signed MoltenVK package is set), native (built-in vulkan-metal, zero MoltenVK), moltenvk (external ICD dylib), or none/off.",
+        affects_aot_key: false,
+        crates: &["port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_VULKAN_DYLIB",

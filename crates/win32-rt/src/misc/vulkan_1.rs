@@ -382,6 +382,7 @@ type PfnVkGetPhysicalDeviceQueueFamilyProperties =
 // ---------------------------------------------------------------------------
 
 struct VulkanBackend {
+    is_native: bool,
     handle: usize,
     get_instance_proc_addr: PfnVkGetInstanceProcAddr,
     get_device_proc_addr: Option<PfnVkGetDeviceProcAddr>,
@@ -783,9 +784,60 @@ impl VulkanBackend {
         let env_port_vk = std::env::var("PORT_VULKAN_DYLIB").ok();
         let env_mvk = std::env::var("MOLTENVK_DYLIB").ok();
         let env_port_mvk = std::env::var("PORT_MOLTENVK_DYLIB").ok();
+        let backend_pref = std::env::var("PORT_VULKAN_BACKEND")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "auto".to_string());
+        let has_explicit_dylib = [&env_port_vk, &env_mvk, &env_port_mvk]
+            .iter()
+            .any(|v| v.as_deref().is_some_and(|s| !s.trim().is_empty()));
         let exe_path = std::env::current_exe().ok();
         let exe_dir = exe_path.as_deref().and_then(Path::parent);
         let vulkan_sdk = std::env::var("VULKAN_SDK").ok();
+
+        let use_native = dxil_metal::vulkan_bundle::active().is_none()
+            && (backend_pref == "native"
+                || (backend_pref == "auto"
+                    && !has_explicit_dylib
+                    && dxil_metal::precompiled::active().is_none_or(|b| !b.moltenvk)));
+        if dxil_metal::vulkan_bundle::active().is_none()
+            && matches!(backend_pref.as_str(), "none" | "off")
+        {
+            return None;
+        }
+        if use_native {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            {
+                if !vulkan_metal::is_available() {
+                    log::warn!(
+                        target: "vulkan",
+                        "Native vulkan-metal backend requested, but no Metal 4 device is available"
+                    );
+                    return None;
+                }
+                vulkan_metal::register_pso_hooks();
+                let mut backend = Self {
+                    is_native: true,
+                    handle: 0,
+                    get_instance_proc_addr: vulkan_metal::vk_get_instance_proc_addr,
+                    get_device_proc_addr: Some(vulkan_metal::vk_get_device_proc_addr),
+                    supports_metal_surface: false,
+                    supports_macos_surface: false,
+                    supports_portability_enumeration: false,
+                };
+                backend.probe_instance_extensions();
+                log::info!(
+                    target: "vulkan",
+                    "Loaded native Vulkan-on-Metal 4 backend (vulkan-metal, zero MoltenVK; metal_surface={}, portability_enum={})",
+                    backend.supports_metal_surface,
+                    backend.supports_portability_enumeration
+                );
+                return Some(backend);
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            return None;
+        }
 
         let candidates = if let Some(package) = dxil_metal::vulkan_bundle::active() {
             vec![package.driver.to_str()?.to_owned()]
@@ -793,10 +845,11 @@ impl VulkanBackend {
             if !bundle.moltenvk {
                 return None;
             }
-            vec![exe_dir?
-                .join("../Frameworks/libMoltenVK.dylib")
-                .to_string_lossy()
-                .into_owned()]
+            #[cfg(target_os = "ios")]
+            let rel = "Frameworks/libMoltenVK.dylib";
+            #[cfg(not(target_os = "ios"))]
+            let rel = "../Frameworks/libMoltenVK.dylib";
+            vec![exe_dir?.join(rel).to_string_lossy().into_owned()]
         } else {
             build_loader_candidates(
                 env_port_vk.as_deref(),
@@ -840,6 +893,7 @@ impl VulkanBackend {
             };
 
             let mut backend = Self {
+                is_native: false,
                 handle: h as usize,
                 get_instance_proc_addr,
                 get_device_proc_addr,
@@ -894,6 +948,15 @@ impl VulkanBackend {
 
     #[inline]
     unsafe fn dlsym_ptr(&self, name: &CStr) -> Option<*const c_void> {
+        if self.is_native {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            return vulkan_metal::dlsym_compat(name);
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            return None;
+        }
+        if self.handle == 0 {
+            return None;
+        }
         let p = libc::dlsym(self.handle as *mut c_void, name.as_ptr());
         (!p.is_null()).then_some(p as *const c_void)
     }
@@ -990,6 +1053,12 @@ impl VulkanBackend {
 fn vulkan_backend() -> Option<&'static VulkanBackend> {
     static BACKEND: OnceLock<Option<VulkanBackend>> = OnceLock::new();
     BACKEND.get_or_init(|| unsafe { VulkanBackend::load() }).as_ref()
+}
+
+/// Drain any in-flight work on live native `vulkan-metal` devices (no-op if unused).
+pub fn drain_native_devices() {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    vulkan_metal::drain_all_devices();
 }
 
 // dyld can redirect even an absolute dlopen. Check the actual loaded image
@@ -1235,6 +1304,9 @@ fn sync_surface_layer(surface: u64) {
             (rec.hwnd, rec.layer)
         };
 
+        #[cfg(not(target_os = "macos"))]
+        let _ = windowed_target;
+        #[cfg(target_os = "macos")]
         if crate::macos::active() {
             let (hwnd, expected_layer) = windowed_target;
             let _ = crate::macos::run_sync(move || {
@@ -1880,8 +1952,11 @@ pub unsafe extern "win64" fn vkCreateInstance(
                 FALLBACK_GDPA.store(p as usize, Ordering::Release);
             }
         }
-        let shader_abi =
-            shaders::instance_abi(vk, req_refs.contains(&"VK_EXT_layer_settings"));
+        let shader_abi = if vk.is_native {
+            None
+        } else {
+            shaders::instance_abi(vk, req_refs.contains(&"VK_EXT_layer_settings"))
+        };
         live_instances().lock().unwrap().insert(
             out_inst,
             InstanceProcs {
@@ -2294,7 +2369,7 @@ pub unsafe extern "win64" fn vkCreateShaderModule(
     let f: PfnVkCreateShaderModule = std::mem::transmute(ptr);
     let mut info = std::ptr::read_unaligned(create_info);
     let saved;
-    if shaders::replay() {
+    if !vk.is_native && shaders::replay() {
         // A direct MSL envelope can compile inside the driver's module
         // constructor. Only pass the exact checked SPIR-V bytes through.
         saved = match shaders::replay_module(&info) {
@@ -2308,7 +2383,7 @@ pub unsafe extern "win64" fn vkCreateShaderModule(
     }
     let mut out_mod = 0u64;
     let res = f(device, &info, sanitize_allocator(allocator), &mut out_mod);
-    if res == VK_SUCCESS {
+    if res == VK_SUCCESS && !vk.is_native {
         shaders::created(
             device,
             out_mod,
@@ -4347,7 +4422,11 @@ unsafe fn forward_device_create_u64(
     if device == 0 || create_info.is_null() || out_handle.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if name == c"vkCreatePipelineCache" && shaders::replay() && !shaders::empty_cache(create_info) {
+    if name == c"vkCreatePipelineCache"
+        && vulkan_backend().is_none_or(|vk| !vk.is_native)
+        && shaders::replay()
+        && !shaders::empty_cache(create_info)
+    {
         log::error!(target: "vulkan", "PORT_VK_SHADER cache-only rejected pipeline cache initial data or chain");
         return shaders::VK_ERROR_UNKNOWN;
     }
@@ -4490,14 +4569,26 @@ unsafe fn forward_create_pipelines(
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     };
     let mut out = vec![0u64; create_info_count as usize];
-    let res = shaders::Call {
-        f: std::mem::transmute::<*const c_void, shaders::CreatePipelines>(ptr),
-        device,
-        cache: pipeline_cache,
-        allocator: sanitize_allocator(allocator),
-        out: &mut out,
-    }
-    .run(vk, name == c"vkCreateGraphicsPipelines", create_infos);
+    let res = if vk.is_native {
+        let f = std::mem::transmute::<*const c_void, shaders::CreatePipelines>(ptr);
+        f(
+            device,
+            pipeline_cache,
+            create_info_count,
+            create_infos,
+            sanitize_allocator(allocator),
+            out.as_mut_ptr(),
+        )
+    } else {
+        shaders::Call {
+            f: std::mem::transmute::<*const c_void, shaders::CreatePipelines>(ptr),
+            device,
+            cache: pipeline_cache,
+            allocator: sanitize_allocator(allocator),
+            out: &mut out,
+        }
+        .run(vk, name == c"vkCreateGraphicsPipelines", create_infos)
+    };
     for (i, &h) in out.iter().enumerate() {
         std::ptr::write_unaligned(pipelines.add(i), h);
     }
