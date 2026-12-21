@@ -29,7 +29,7 @@ use super::pipeline::{compute_pipeline_from_function_tg, MtlComputePipeline};
 use super::resource::MtlBuffer;
 
 /// Bump whenever `ptx.rs` codegen changes so on-disk PSO archives stay fresh.
-pub(crate) const TRANSLATOR_VERSION: &str = "v15";
+pub(crate) const TRANSLATOR_VERSION: &str = "v16";
 
 const MAX_TEX_SLOTS: usize = 8192;
 const MAX_SURF_SLOTS: usize = 4096;
@@ -228,24 +228,21 @@ impl ObjTable {
         })
     }
 
-    fn insert_tex(&mut self, tex_id: u64, smp_id: u64) -> u32 {
+    fn insert_tex(&mut self, tex_id: u64, smp_id: u64) -> Result<u32, String> {
         if tex_id == 0 {
-            return 0;
+            return Ok(0);
         }
         let smp = if smp_id != 0 { smp_id } else { self.default_sampler_id };
         if let Some(&idx) = self.tex_map.get(&(tex_id, smp)) {
-            return idx;
+            return Ok(idx);
         }
-        let idx = if (self.tex_next as usize) < MAX_TEX_SLOTS {
-            let i = self.tex_next;
-            self.tex_next += 1;
-            i
-        } else {
-            // Wrap around after slot 1 and drop the stale reverse mapping for that slot.
-            self.tex_next = 2;
-            self.tex_map.retain(|_, v| *v != 1);
-            1
-        };
+        if (self.tex_next as usize) >= MAX_TEX_SLOTS {
+            return Err(format!(
+                "cubin: CUDA texture object table exhausted ({MAX_TEX_SLOTS} slots)"
+            ));
+        }
+        let idx = self.tex_next;
+        self.tex_next += 1;
         let slot = CudaTexSlot { tex_id, smp_id: smp, valid: 1, pad: 0 };
         unsafe {
             let dst = self.cpu.add(TEX_OFFSET + (idx as usize) * std::mem::size_of::<CudaTexSlot>());
@@ -253,12 +250,12 @@ impl ObjTable {
         }
         self.tex_map.insert((tex_id, smp), idx);
         let _ = (&self.buf, &self.default_sampler);
-        idx
+        Ok(idx)
     }
 
-    fn insert_surf(&mut self, rw_id: u64, fmt: u32) -> u32 {
+    fn insert_surf(&mut self, rw_id: u64, fmt: u32) -> Result<u32, String> {
         if rw_id == 0 {
-            return 0;
+            return Ok(0);
         }
         if let Some(&idx) = self.surf_map.get(&rw_id) {
             if fmt != 0 {
@@ -271,24 +268,22 @@ impl ObjTable {
                     }
                 }
             }
-            return idx;
+            return Ok(idx);
         }
-        let idx = if (self.surf_next as usize) < MAX_SURF_SLOTS {
-            let i = self.surf_next;
-            self.surf_next += 1;
-            i
-        } else {
-            self.surf_next = 2;
-            self.surf_map.retain(|_, v| *v != 1);
-            1
-        };
+        if (self.surf_next as usize) >= MAX_SURF_SLOTS {
+            return Err(format!(
+                "cubin: CUDA surface object table exhausted ({MAX_SURF_SLOTS} slots)"
+            ));
+        }
+        let idx = self.surf_next;
+        self.surf_next += 1;
         let slot = CudaSurfSlot { rw_id, valid: 1, fmt };
         unsafe {
             let dst = self.cpu.add(SURF_OFFSET + (idx as usize) * std::mem::size_of::<CudaSurfSlot>());
             std::ptr::write_unaligned(dst as *mut CudaSurfSlot, slot);
         }
         self.surf_map.insert(rw_id, idx);
-        idx
+        Ok(idx)
     }
 }
 
@@ -616,7 +611,7 @@ pub fn destroy_shader(handle: CubinHandle) -> bool {
 /// Register a `(texture MTLResourceID, sampler MTLResourceID)` pair and return
 /// its 32-bit CUDA texture-object handle (1-based; 0 = invalid).
 pub fn register_texture_id(tex_id: u64, smp_id: u64) -> Result<u32, String> {
-    Ok(obj_table()?.lock().unwrap().insert_tex(tex_id, smp_id))
+    obj_table()?.lock().unwrap().insert_tex(tex_id, smp_id)
 }
 
 /// Register a UAV `MTLResourceID` and return its 32-bit CUDA surface-object handle.
@@ -627,7 +622,7 @@ pub fn register_surface_id(rw_id: u64) -> Result<u32, String> {
 /// Like [`register_surface_id`], recording the UAV's `DXGI_FORMAT` so raw
 /// `sust.b.2d.b32` byte-addressed stores unpack packed 32-bit formats accurately.
 pub fn register_surface_id_with_format(rw_id: u64, dxgi_fmt: u32) -> Result<u32, String> {
-    Ok(obj_table()?.lock().unwrap().insert_surf(rw_id, dxgi_fmt))
+    obj_table()?.lock().unwrap().insert_surf(rw_id, dxgi_fmt)
 }
 
 /// Register a CUDA texture object from D3D12 CPU descriptor handles
@@ -3776,6 +3771,8 @@ exit_early:
             "suld.b.2d.v4.b8.zero  {%rs0, %rs1, %rs2, %rs3}, [%rd0, {%r0, %r1}];",
             "suld.b.2d.v4.b32.trap {%r0, %r1, %r2, %r3}, [%rd0, {%r0, %r1}];",
             "suld.p.2d.v4.u32.zero {%r0, %r1, %r2, %r3}, [%rd0, {%r0, %r1}];",
+            "sust.p.2d.v4.b32.clamp.zero [%rd0, {%r0, %r1}], {%r0, %r1, %r2, %r3};",
+            "sust.b.2d.b32.clamp   [%rd0, {%r0, %r1}], %r0;",
         ] {
             let p = format!(
                 ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() {{ .reg .b16 %rs<4>; .reg .b32 %r<4>; .reg .u64 %rd0; {bad_suld} ret; }}\n"
@@ -3785,5 +3782,33 @@ exit_early:
                 "expected rejection for {bad_suld}"
             );
         }
+        let sust_clamp = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() { .reg .b32 %r<4>; .reg .u64 %rd0; sust.p.2d.v4.b32.clamp [%rd0, {%r0, %r1}], {%r0, %r1, %r2, %r3}; ret; }\n";
+        let tk_sc = ptx::translate_entry_with_opts(sust_clamp, Some("e"), &ptx::TranslateOpts::default()).unwrap();
+        assert!(tk_sc.msl.split_once("kernel void ").unwrap().1.contains(", true);"));
+        let sust_zero = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() { .reg .b32 %r<4>; .reg .u64 %rd0; sust.p.2d.v4.b32.zero [%rd0, {%r0, %r1}], {%r0, %r1, %r2, %r3}; ret; }\n";
+        let tk_sz = ptx::translate_entry_with_opts(sust_zero, Some("e"), &ptx::TranslateOpts::default()).unwrap();
+        assert!(tk_sz.msl.split_once("kernel void ").unwrap().1.contains("(void)ptx_sust_2d("));
+        let sust_trap = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() { .reg .b32 %r<4>; .reg .u64 %rd0; sust.p.2d.v4.b32.trap [%rd0, {%r0, %r1}], {%r0, %r1, %r2, %r3}; ret; }\n";
+        let tk_st = ptx::translate_entry_with_opts(sust_trap, Some("e"), &ptx::TranslateOpts::default()).unwrap();
+        assert!(tk_st.msl.split_once("kernel void ").unwrap().1.contains("if (!ptx_sust_2d("));
+    }
+
+    #[test]
+    fn obj_table_rejects_exhaustion_without_overwriting_live_handles() {
+        if crate::metal::device().is_none() {
+            return;
+        }
+        let mut tbl = ObjTable::new().unwrap();
+        for i in 1..MAX_SURF_SLOTS {
+            assert_eq!(tbl.insert_surf(0x10_0000 + i as u64, 0).unwrap(), i as u32);
+        }
+        assert!(tbl.insert_surf(0x20_0000, 0).is_err());
+        assert_eq!(tbl.insert_surf(0x10_0002, 0).unwrap(), 2);
+
+        for i in 1..MAX_TEX_SLOTS {
+            assert_eq!(tbl.insert_tex(0x30_0000 + i as u64, 0).unwrap(), i as u32);
+        }
+        assert!(tbl.insert_tex(0x40_0000, 0).is_err());
+        assert_eq!(tbl.insert_tex(0x30_0002, 0).unwrap(), 2);
     }
 }

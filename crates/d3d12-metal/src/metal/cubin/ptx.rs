@@ -6362,9 +6362,35 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn lower_sust(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
+        check_mods(op, mods, |m| {
+            matches!(
+                m,
+                "b" | "p" | "2d" | "v2" | "v4" | "b8" | "b16" | "b32" | "f32" | "zero" | "clamp"
+                    | "trap" | "wb" | "cg" | "cs" | "wt" | "weak"
+            )
+        })?;
         if !mods.contains(&"2d") {
             return Err(format!("unsupported sust form {op}"));
         }
+        let clamp = mods.contains(&"clamp");
+        let zero = mods.contains(&"zero");
+        let has_trap = mods.contains(&"trap");
+        if (clamp as u8) + (zero as u8) + (has_trap as u8) > 1 {
+            return Err(format!("conflicting sust boundary modes in {op}"));
+        }
+        let is_trap = has_trap || (!clamp && !zero);
+        let emit_call = |call: String| {
+            if is_trap {
+                let trap = if self.env.kernel_uses_func_exit {
+                    "_exited = true; return;"
+                } else {
+                    "return;"
+                };
+                format!("if (!{call}) {{ {trap} }}")
+            } else {
+                format!("(void){call};")
+            }
+        };
         let vec_n = if mods.contains(&"v4") {
             4usize
         } else if mods.contains(&"v2") {
@@ -6390,8 +6416,11 @@ impl<'f> EmitCtx<'f> {
         let x = self.read_val(coords[0], ValTy::S32)?;
         let y = self.read_val(coords[1], ValTy::S32)?;
         if is_byte && vec_n == 1 && !is_b8 && !is_b16 {
+            if clamp {
+                return Err(format!("unsupported sust.b.2d.b32.clamp form {op}"));
+            }
             let bits = self.read_val(vs[0], ValTy::U32)?;
-            return Ok(format!("ptx_sust_b32_2d(_objs, {h}, {x}, {y}, {bits});"));
+            return Ok(emit_call(format!("ptx_sust_b32_2d(_objs, {h}, {x}, {y}, {bits})")));
         }
         if is_b16 {
             let px = if is_byte {
@@ -6404,10 +6433,10 @@ impl<'f> EmitCtx<'f> {
                 let hv = self.read_val(vs[k], ValTy::F16)?;
                 comps[k] = format!("float({hv})");
             }
-            return Ok(format!(
-                "ptx_sust_2d(_objs, {h}, {px}, {y}, float4({}, {}, {}, {}));",
+            return Ok(emit_call(format!(
+                "ptx_sust_2d(_objs, {h}, {px}, {y}, float4({}, {}, {}, {}), {clamp})",
                 comps[0], comps[1], comps[2], comps[3]
-            ));
+            )));
         }
         if is_b8 {
             let px = if is_byte {
@@ -6420,10 +6449,10 @@ impl<'f> EmitCtx<'f> {
                 let bv = self.read_val(vs[k], ValTy::U8)?;
                 comps[k] = format!("(float({bv}) * (1.0f / 255.0f))");
             }
-            return Ok(format!(
-                "ptx_sust_2d(_objs, {h}, {px}, {y}, float4({}, {}, {}, {}));",
+            return Ok(emit_call(format!(
+                "ptx_sust_2d(_objs, {h}, {px}, {y}, float4({}, {}, {}, {}), {clamp})",
                 comps[0], comps[1], comps[2], comps[3]
-            ));
+            )));
         }
         let px = if is_byte {
             if vec_n == 4 { format!("(({x}) >> 4)") } else if vec_n == 2 { format!("(({x}) >> 3)") } else { format!("(({x}) >> 2)") }
@@ -6434,10 +6463,10 @@ impl<'f> EmitCtx<'f> {
         for k in 0..vec_n {
             comps[k] = self.read_val(vs[k], ValTy::F32)?;
         }
-        Ok(format!(
-            "ptx_sust_2d(_objs, {h}, {px}, {y}, float4({}, {}, {}, {}));",
+        Ok(emit_call(format!(
+            "ptx_sust_2d(_objs, {h}, {px}, {y}, float4({}, {}, {}, {}), {clamp})",
             comps[0], comps[1], comps[2], comps[3]
-        ))
+        )))
     }
 }
 
@@ -7365,15 +7394,21 @@ static inline float4 ptx_suld_2d(constant CudaObjTable& objs, uint64_t h, int32_
     return s.rw.read(uint2(x, y));
 }
 
-static inline void ptx_sust_2d(constant CudaObjTable& objs, uint64_t h, int32_t x, int32_t y, float4 val) {
+static inline bool ptx_sust_2d(constant CudaObjTable& objs, uint64_t h, int32_t x, int32_t y, float4 val, bool clamp) {
     uint32_t idx = uint32_t(h);
-    if (idx == 0u || idx >= objs.surf_cap) return;
+    if (idx == 0u || idx >= objs.surf_cap) return true;
     device const CudaSurfSlot& s = objs.surf[idx];
-    if (s.valid == 0u) return;
+    if (s.valid == 0u) return true;
     uint32_t w = s.rw.get_width();
     uint32_t hh = s.rw.get_height();
-    if (x < 0 || y < 0 || uint32_t(x) >= w || uint32_t(y) >= hh) return;
+    if (w == 0u || hh == 0u) return false;
+    if (x < 0 || y < 0 || uint32_t(x) >= w || uint32_t(y) >= hh) {
+        if (!clamp) return false;
+        x = metal::clamp(x, 0, int32_t(w) - 1);
+        y = metal::clamp(y, 0, int32_t(hh) - 1);
+    }
     s.rw.write(val, uint2(x, y));
+    return true;
 }
 
 static inline float ptx_uf11_to_f32(uint32_t v) {
@@ -7392,14 +7427,14 @@ static inline float ptx_uf10_to_f32(uint32_t v) {
     return as_type<float>(((e + 112u) << 23u) | (m << 18u));
 }
 
-static inline void ptx_sust_b32_2d(constant CudaObjTable& objs, uint64_t h, int32_t bx, int32_t y, uint32_t bits) {
+static inline bool ptx_sust_b32_2d(constant CudaObjTable& objs, uint64_t h, int32_t bx, int32_t y, uint32_t bits) {
     uint32_t idx = uint32_t(h);
-    if (idx == 0u || idx >= objs.surf_cap) return;
+    if (idx == 0u || idx >= objs.surf_cap) return true;
     device const CudaSurfSlot& s = objs.surf[idx];
-    if (s.valid == 0u) return;
+    if (s.valid == 0u) return true;
     uint32_t w = s.rw.get_width();
     uint32_t hh = s.rw.get_height();
-    if (bx < 0 || y < 0 || uint32_t(y) >= hh) return;
+    if (bx < 0 || y < 0 || uint32_t(y) >= hh) return false;
     // Sub-32-bit texel formats receive packed adjacent texels from a 32-bit sust.b.2d.b32.
     switch (s.fmt) {
         case 54u: { // DXGI_FORMAT_R16_FLOAT (2 B/texel)
@@ -7407,37 +7442,37 @@ static inline void ptx_sust_b32_2d(constant CudaObjTable& objs, uint64_t h, int3
             half2 hv = as_type<half2>(bits);
             if (tx < w) s.rw.write(float4(float(hv.x), 0.0f, 0.0f, 1.0f), uint2(tx, y));
             if (tx + 1u < w) s.rw.write(float4(float(hv.y), 0.0f, 0.0f, 1.0f), uint2(tx + 1u, y));
-            return;
+            return tx + 1u < w;
         }
         case 56u: { // DXGI_FORMAT_R16_UNORM (2 B/texel)
             uint32_t tx = uint32_t(bx) >> 1u;
             if (tx < w) s.rw.write(float4(float(bits & 0xffffu) * (1.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(tx, y));
             if (tx + 1u < w) s.rw.write(float4(float(bits >> 16u) * (1.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(tx + 1u, y));
-            return;
+            return tx + 1u < w;
         }
         case 58u: { // DXGI_FORMAT_R16_SNORM (2 B/texel)
             uint32_t tx = uint32_t(bx) >> 1u;
             if (tx < w) s.rw.write(float4(metal::clamp(float(int16_t(bits & 0xffffu)) / 32767.0f, -1.0f, 1.0f), 0.0f, 0.0f, 1.0f), uint2(tx, y));
             if (tx + 1u < w) s.rw.write(float4(metal::clamp(float(int16_t(bits >> 16u)) / 32767.0f, -1.0f, 1.0f), 0.0f, 0.0f, 1.0f), uint2(tx + 1u, y));
-            return;
+            return tx + 1u < w;
         }
         case 49u: { // DXGI_FORMAT_R8G8_UNORM (2 B/texel)
             uint32_t tx = uint32_t(bx) >> 1u;
             if (tx < w) s.rw.write(float4(float(bits & 0xffu) * (1.0f / 255.0f), float((bits >> 8u) & 0xffu) * (1.0f / 255.0f), 0.0f, 1.0f), uint2(tx, y));
             if (tx + 1u < w) s.rw.write(float4(float((bits >> 16u) & 0xffu) * (1.0f / 255.0f), float((bits >> 24u) & 0xffu) * (1.0f / 255.0f), 0.0f, 1.0f), uint2(tx + 1u, y));
-            return;
+            return tx + 1u < w;
         }
         case 61u: { // DXGI_FORMAT_R8_UNORM (1 B/texel)
             uint32_t tx = uint32_t(bx);
             for (uint32_t k = 0u; k < 4u; ++k) {
                 if (tx + k < w) s.rw.write(float4(float((bits >> (k * 8u)) & 0xffu) * (1.0f / 255.0f), 0.0f, 0.0f, 1.0f), uint2(tx + k, y));
             }
-            return;
+            return tx + 3u < w;
         }
         default: break;
     }
     uint32_t x = uint32_t(bx) >> 2u;
-    if (x >= w) return;
+    if (x >= w) return false;
     float4 val;
     switch (s.fmt) {
         case 34u: { // DXGI_FORMAT_R16G16_FLOAT
@@ -7471,6 +7506,7 @@ static inline void ptx_sust_b32_2d(constant CudaObjTable& objs, uint64_t h, int3
         } break;
     }
     s.rw.write(val, uint2(x, y));
+    return true;
 }
 
 static inline float4 ptx_tld4_2d(constant CudaObjTable& objs, uint64_t h, float u, float v, uint32_t comp) {
