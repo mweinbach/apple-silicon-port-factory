@@ -3,6 +3,11 @@
 This is an honest snapshot of what works today, what is tested on real Apple Silicon hardware, and
 what still has gaps.
 
+**[Standalone ASPF](RELEASE.md)** has local tooling for Steps 2–4 and 6–10,
+including inside-out signing, release manifests and verified SDK installation.
+Remaining gates include Step 1 owned canaries, Step 5 physical iPhone execution
+and live Developer ID signing, notarization and Gatekeeper validation.
+
 Related docs: [End Goal](END_GOAL.md) · [What's Needed](WHATS_NEEDED.md) ·
 [What's Next](WHATS_NEXT.md) · [ToDos](TODOS.md) · [Roadmap](ROADMAP.md)
 

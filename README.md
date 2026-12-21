@@ -2,6 +2,10 @@
 
 [![CI](https://github.com/mweinbach/apple-silicon-port-factory/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mweinbach/apple-silicon-port-factory/actions/workflows/ci.yml)
 
+**[Standalone ASPF and release guide](docs/RELEASE.md)** · Steps 2–4 and 6–10 cover
+packaging, the Runtime SDK, stores, SwiftUI and local DMG builds. Public signing
+and notarization, owned canaries (Step 1) and USB iPhone execution (Step 5) remain open.
+
 **[Project board](https://mweinbach.craft.me/aspc-whats-next)** — what is being worked on, known
 issues, and proposed optimizations, each tied to the code it would touch.
 

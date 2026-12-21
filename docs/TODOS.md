@@ -286,6 +286,11 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
 
 ## Factory CLI & Packaging (`crates/port-factory/`)
 
+- [x] **Standalone ASPF engineering (Steps 2–4, 6–10)** — [DMG pipeline](RELEASE.md),
+      SDK updates, licensing and release workflow.
+- [ ] Verify owned canaries (Step 1), USB iPhone execution (Step 5), live storefronts,
+      Apple MSC installation, GPU families and Developer ID notarization on a second Mac.
+
 - [x] **Interactive Steam Launcher & One-Command CLI (`crates/port-factory/src/{launcher,steam_library}.rs`):**
       Added `steam-setup` (auto-installs official native Apple Silicon `SteamRE/DepotDownloader`),
       enhanced `steam-download` (`--qr` Steam Mobile QR sign-in, `--validate` in-place repair,
@@ -295,9 +300,9 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
 - [x] **Native [ASPF.app](OPS_DB.md#aspf-for-macos)** — SwiftUI storefronts, library,
       builds, verification, device management, storage, persistent jobs and embedded Runtime SDK.
       Distribution signing, notarization and physical-device validation remain separate.
-- [x] **Self-contained `.app` frameworks (`steam_library.rs`):** `steam-convert --format app` now
-      copies `libmetalirconverter.dylib` (and optional `libdxilconv.dylib` / `libMoltenVK.dylib`)
-      into `Contents/Frameworks/` and generates a native launcher that resolves them with an empty
+- [x] **Self-contained `.app` frameworks (`steam_library.rs`):** `steam-convert --format app`
+      uses external Apple MSC by default. Local development builds can explicitly opt into
+      staging it. The native launcher resolves staged libraries with an empty
       environment (verified by compiling and executing the generated launcher under `env_clear()`;
       cold Finder launch of a full converted game remains tracked in [the cold-launch milestone](WHATS_NEXT.md#package-and-relaunch)).
 - [x] **Verify `cargo opsdb -- doctor`:** Checks five generated TSVs, catalog source references, the zero-new-stub policy and the

@@ -188,10 +188,10 @@ PORT_FACTORY_BIN="$PWD/out/Runtime/bin/port-factory" swift test --package-path m
 ```
 
 `launcher-app` delegates to the first command from a checkout. The default signature is
-ad hoc. `--sign IDENTITY` signs the outer app only. Distribution requires signing
-nested tools first, rebuilding the SDK inventory, and notarizing the release.
-The app looks for Runtime in its resources, then the trusted folder chosen in
-Settings, then `PORT_RUNTIME_SDK`. Developers can instead set `PORT_FACTORY_BIN`.
+ad hoc. `--sign IDENTITY` signs nested tools, refreshes the SDK inventory and
+seals ASPF. See [release and update checks](RELEASE.md) for DMG notarization.
+A trusted folder explicitly chosen in Settings takes priority over the bundled
+Runtime, followed by `PORT_RUNTIME_SDK`. Developers can instead set `PORT_FACTORY_BIN`.
 For the live Swift test use a CLI that belongs to a checkout or a verified SDK.
 
 Use Settings to check prerequisites and sign in. The Steam Web API key is optional
