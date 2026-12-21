@@ -817,6 +817,9 @@ impl VulkanBackend {
                     return None;
                 }
                 vulkan_metal::register_pso_hooks();
+                crate::process::register_exit_hook(
+                    metal_core::pipeline::flush_pso_cache_if_initialized,
+                );
                 let mut backend = Self {
                     is_native: true,
                     handle: 0,

@@ -1,7 +1,7 @@
 //! Compare optimized and reference GLSL on Metal, including device readback.
 //! The Windows guest path is exercised separately by port-loader's opengl_e2e.
 #![cfg(target_os = "macos")]
-use d3d12_metal::metal::opengl::{pipeline_key, Cull, Draw, Program, Resources};
+use opengl_metal::{pipeline_key, Cull, Draw, Program, Resources};
 use dxil_metal::pso_manifest::OpenGlRecipe;
 use dxil_metal::{BackendKind, CacheConfig, CompilerPolicy, ShaderPipeline, ShaderStage::*};
 

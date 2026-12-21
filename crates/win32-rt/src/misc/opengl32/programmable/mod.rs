@@ -8,7 +8,7 @@ mod uniforms;
 
 use super::state::*;
 use buffers::*;
-use d3d12_metal::metal::opengl as gpu;
+use opengl_metal as gpu;
 use dxil_metal::{spirv_metal::opengl as gl, CompiledShader, ShaderStage};
 use objects::*;
 use std::{

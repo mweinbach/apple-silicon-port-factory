@@ -3,15 +3,15 @@
 //! lookup for a linked portable library, even with identical D3D tokens.
 
 use super::{gpu, pipeline, Object, Result, Shader};
-use crate::{metal::pso_manifest, state};
 use dxil_metal::{
     hash::{hash128, KeyHasher},
     native_sm13 as sm, precompiled,
-    pso_cache::{self, PipelineCache},
+    pso_cache::PipelineCache,
     pso_manifest::{sm13::StageRequest, PortablePsoManifest, PsoRecipe, Sm13Recipe},
     spirv_metal::{ApplePlatform, MetalTarget},
     CacheConfig, CompiledShader, ShaderPipeline, ShaderStage,
 };
+use metal_core::recipes::{self, Sm13Hooks, RECORDS_FILE};
 use objc2_foundation::{NSProcessInfo, NSString};
 use objc2_metal::*;
 use std::{
@@ -92,14 +92,7 @@ impl Shader {
         // Also support descriptor export for destination archive tools. Reopen
         // the checked bytes here so a process-wide library under a request key
         // cannot hide a replaced or malformed artifact in strict verification.
-        let library = match pso_cache::export_library(dev, s).map_err(|e| e.to_string())? {
-            Some(lib) => lib,
-            None => {
-                let data = dispatch2::DispatchData::from_bytes(&s.metallib);
-                dev.newLibraryWithData_error(&data)
-                    .map_err(|e| format!("SM1–3 library {:032x}: {e}", s.key))?
-            }
-        };
+        let library = pipeline::exact_library_on(dev, s, "SM1–3")?;
         let function = library
             .newFunctionWithName(&NSString::from_str(&s.function_name))
             .ok_or_else(|| format!("missing SM1–3 entry {}", s.function_name))?;
@@ -128,16 +121,16 @@ impl Shader {
 }
 
 fn raw_recipe_dirs() -> Vec<PathBuf> {
-    let mut dirs = pso_manifest::discover_warm_launch_pso_dirs();
+    let mut dirs = recipes::discover_warm_launch_pso_dirs();
     // Turning off a recording destination must still allow a read-only pack
     // with its own recipes and a separate writable device archive directory.
     if let Some(root) = CacheConfig::from_env().disk_dir {
         let dir = root.join(precompiled::RECIPES);
-        if dir.join(pso_manifest::RECORDS_FILE).is_file() && !dirs.contains(&dir) {
+        if dir.join(RECORDS_FILE).is_file() && !dirs.contains(&dir) {
             dirs.push(dir);
         }
     }
-    for dir in pso_manifest::PsoManifest::discover_fallback_dirs() {
+    for dir in recipes::discover_fallback_dirs() {
         if !dirs.contains(&dir) {
             dirs.push(dir);
         }
@@ -227,27 +220,79 @@ fn vertex_format(format: u8) -> Result<MTLVertexFormat> {
     })
 }
 
-fn blend_state(recipe: &Sm13Recipe) -> Result<state::ColorBlend> {
-    let mut color = state::ColorBlend {
-        write_mask: state::write_mask(recipe.effective_mask()?),
-        ..Default::default()
-    };
+fn d3d_blend_factor(b: u32) -> Option<MTLBlendFactor> {
+    use MTLBlendFactor as F;
+    Some(match b {
+        1 => F::Zero,
+        2 => F::One,
+        3 => F::SourceColor,
+        4 => F::OneMinusSourceColor,
+        5 => F::SourceAlpha,
+        6 => F::OneMinusSourceAlpha,
+        7 => F::DestinationAlpha,
+        8 => F::OneMinusDestinationAlpha,
+        9 => F::DestinationColor,
+        10 => F::OneMinusDestinationColor,
+        11 => F::SourceAlphaSaturated,
+        _ => return None,
+    })
+}
+
+fn d3d_blend_op(op: u32) -> Option<MTLBlendOperation> {
+    (1..=5)
+        .contains(&op)
+        .then(|| MTLBlendOperation(op as usize - 1))
+}
+
+fn d3d_write_mask(m: u8) -> MTLColorWriteMask {
+    let mut out = MTLColorWriteMask::None;
+    for (bit, mtl) in [
+        (1, MTLColorWriteMask::Red),
+        (2, MTLColorWriteMask::Green),
+        (4, MTLColorWriteMask::Blue),
+        (8, MTLColorWriteMask::Alpha),
+    ] {
+        if m & bit != 0 {
+            out |= mtl;
+        }
+    }
+    out
+}
+
+fn apply_blend_state(
+    ca: &MTL4RenderPipelineColorAttachmentDescriptor,
+    recipe: &Sm13Recipe,
+) -> Result<()> {
+    ca.setWriteMask(d3d_write_mask(recipe.effective_mask()?));
     if let Some(b) = recipe.blend {
-        // The checked D3DBLEND 1..11 and D3DBLENDOP 1..5 share D3D12 numbering.
         let channel = |[src, dst, op]: [u32; 3]| {
             Ok::<_, String>((
-                state::blend_factor(src)
+                d3d_blend_factor(src)
                     .ok_or_else(|| format!("unsupported source blend {src}"))?,
-                state::blend_factor(dst)
+                d3d_blend_factor(dst)
                     .ok_or_else(|| format!("unsupported destination blend {dst}"))?,
-                state::blend_op(op).ok_or_else(|| format!("unsupported blend operation {op}"))?,
+                d3d_blend_op(op).ok_or_else(|| format!("unsupported blend operation {op}"))?,
             ))
         };
-        color.enabled = true;
-        (color.src_rgb, color.dst_rgb, color.op_rgb) = channel(b.rgb)?;
-        (color.src_alpha, color.dst_alpha, color.op_alpha) = channel(b.alpha)?;
+        let (src_rgb, dst_rgb, op_rgb) = channel(b.rgb)?;
+        let (src_alpha, dst_alpha, op_alpha) = channel(b.alpha)?;
+        ca.setBlendingState(MTL4BlendState::Enabled);
+        ca.setSourceRGBBlendFactor(src_rgb);
+        ca.setDestinationRGBBlendFactor(dst_rgb);
+        ca.setRgbBlendOperation(op_rgb);
+        ca.setSourceAlphaBlendFactor(src_alpha);
+        ca.setDestinationAlphaBlendFactor(dst_alpha);
+        ca.setAlphaBlendOperation(op_alpha);
+    } else {
+        ca.setBlendingState(MTL4BlendState::Disabled);
+        ca.setSourceRGBBlendFactor(MTLBlendFactor::One);
+        ca.setDestinationRGBBlendFactor(MTLBlendFactor::Zero);
+        ca.setRgbBlendOperation(MTLBlendOperation::Add);
+        ca.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+        ca.setDestinationAlphaBlendFactor(MTLBlendFactor::Zero);
+        ca.setAlphaBlendOperation(MTLBlendOperation::Add);
     }
-    Ok(color)
+    Ok(())
 }
 
 fn render_key(recipe: u128, vs: u128, ps: u128) -> u128 {
@@ -295,7 +340,7 @@ fn create(
     desc.setVertexDescriptor(Some(&layout));
     let ca = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
     ca.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-    blend_state(recipe)?.apply_to(&ca);
+    apply_blend_state(&ca, recipe)?;
     unsafe { desc.setRasterSampleCount(1) };
     cache
         .render_pipeline(Some(render_key(key, vs.key, ps.key)), &desc)
@@ -318,7 +363,7 @@ pub(super) fn draw_pipeline(
                 );
             }
             let pipeline = create(pipeline::pso_cache()?, state, key, vs, ps)?;
-            if let Some(writer) = pso_manifest::global_writer() {
+            if let Some(writer) = recipes::global_writer() {
                 if let Err(e) =
                     writer.record_sm13(key, &payload, [(state.vs.hash, v), (state.ps.hash, p)])
                 {
@@ -360,6 +405,7 @@ pub fn link_prepared(
     vs: &CompiledShader,
     ps: &CompiledShader,
 ) -> Result<u128> {
+    register_pso_hooks();
     // The offline linker also accepts caller-owned values that did not pass
     // through the cache decoder. Check the same evidence before using them.
     vs.validate_sm13().map_err(|e| e.to_string())?;
@@ -383,7 +429,17 @@ pub fn link_prepared(
     Ok(render_key(key, vs.key, ps.key))
 }
 
-pub(crate) fn expected_key(
+/// Register `sm13-metal` callbacks with `metal-core` so `PsoRecipe::Sm13` and
+/// `ManifestKind::Sm13` participate in unified prewarming and verification.
+pub fn register_pso_hooks() {
+    recipes::register_sm13_hooks(Sm13Hooks {
+        expected_key: |state, recipe, read_blob| expected_key(state, recipe, read_blob),
+        replay: |cache, state, recipe, read_blob| replay(cache, state, recipe, read_blob),
+        replay_stage,
+    });
+}
+
+fn expected_key(
     state: &Sm13Recipe,
     recipe: u128,
     read_blob: impl Fn(u128) -> Result<Vec<u8>>,
@@ -392,7 +448,7 @@ pub(crate) fn expected_key(
     Ok(render_key(recipe, identity(&vs)?.2, identity(&ps)?.2))
 }
 
-pub(crate) fn replay(
+fn replay(
     cache: &PipelineCache,
     state: &Sm13Recipe,
     recipe: u128,

@@ -132,20 +132,20 @@ pub extern "C" fn port_ios_error() -> *const c_char {
 #[cfg(target_os = "ios")]
 #[no_mangle]
 pub extern "C" fn port_ios_has_frame() -> bool {
-    d3d12_metal::lifecycle::has_frame()
+    metal_core::lifecycle::has_frame()
 }
 
 #[cfg(target_os = "ios")]
 #[no_mangle]
 pub extern "C" fn port_ios_set_active(active: bool) {
-    d3d12_metal::lifecycle::set_active(active);
+    metal_core::lifecycle::set_active(active);
 }
 
 #[cfg(target_os = "ios")]
 #[no_mangle]
 pub extern "C" fn port_ios_drain_gpu() {
     win32_rt::misc::vulkan_1::drain_native_devices();
-    if !d3d12_metal::lifecycle::drain() {
+    if !metal_core::lifecycle::drain() {
         eprintln!("PortHost: GPU work still pending after background deadline");
     }
 }

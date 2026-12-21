@@ -128,7 +128,7 @@ fn rejects_bad_gl_link_malformed_source_and_unknown_abi() {
 }
 
 pub fn verify_device_programs(c: &Capture, pipe: &ShaderPipeline, report: &Report) {
-    use d3d12_metal::metal::opengl::pipeline_key;
+    use opengl_metal::pipeline_key;
     let m = dxil_metal::pso_manifest::PortablePsoManifest::load(&c.0).unwrap();
     for recipe in recipes(c) {
         let key = Key(hash128(&encode_recipe(&recipe)));

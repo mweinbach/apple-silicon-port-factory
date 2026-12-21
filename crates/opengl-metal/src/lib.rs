@@ -1,17 +1,22 @@
 //! Synchronous Metal 4 execution for the WGL shim's CPU-backed default framebuffer.
 //! The guest owns object names and mutability. Each submission snapshots its inputs
 //! and publishes results only after successful Metal commit feedback.
+#![cfg(any(target_os = "macos", target_os = "ios"))]
 
 mod resources;
 pub use resources::{Resources, Texture};
 
-use super::{device, pipeline, Device};
 use dxil_metal::{
     hash::{hash128, KeyHasher},
-    pso_cache::{self, ComputePipeline, Library, PipelineCache, RenderPipeline},
+    pso_cache::{self, ComputePipeline, PipelineCache, RenderPipeline},
     pso_manifest::OpenGlRecipe,
     spirv_metal::opengl as gl,
     CompiledShader,
+};
+use metal_core::{
+    device, pipeline,
+    recipes::{self, OpenGlHooks},
+    Device,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::*;
@@ -58,25 +63,24 @@ pub fn pipeline_key(stages: &[&CompiledShader]) -> u128 {
     key.finish()
 }
 
-// The global library map is keyed by source request alone. Load the exact
-// bytes supplied to this link, retaining the kit's file-backed export route.
-fn exact_library(shader: &CompiledShader) -> Result<Library> {
-    let d = gpu()?;
-    objc2::rc::autoreleasepool(|_| {
-        if let Some(lib) = pso_cache::export_library(&d.dev, shader).map_err(|e| e.to_string())? {
-            return Ok(lib);
-        }
-        let data = dispatch2::DispatchData::from_bytes(&shader.metallib);
-        d.dev
-            .newLibraryWithData_error(&data)
-            .map_err(|e| format!("OpenGL library: {e}"))
-    })
+/// Register `opengl-metal` callbacks with `metal-core` so `PsoRecipe::OpenGl`
+/// participates in unified prewarming and archive verification.
+pub fn register_pso_hooks() {
+    recipes::register_opengl_hooks(OpenGlHooks {
+        pipeline_key,
+        replay: |cache, state, stages| Program::link_prepared(cache, state, stages).map(|_| ()),
+    });
+}
+
+fn exact_library(shader: &CompiledShader) -> Result<pso_cache::Library> {
+    pipeline::exact_library(shader, "OpenGL")
 }
 
 impl Program {
     /// Sealed guest links require a prewarmed device archive. Explicit
     /// prewarming uses link_prepared to prepare it from portable libraries.
     pub fn link(stages: &[&CompiledShader]) -> Result<Self> {
+        register_pso_hooks();
         // Report source and interface errors before opening a device, even
         // during sealed playback where only a cold archive calls for prewarm.
         let interfaces = stages
@@ -109,7 +113,7 @@ impl Program {
         let stages = sources.iter().map(|(s, _)| *s).collect::<Vec<_>>();
         let program = Self::link(&stages)?;
         if !dxil_metal::cache::source_compilation_disabled() {
-            if let Some(writer) = super::pso_manifest::global_writer() {
+            if let Some(writer) = recipes::global_writer() {
                 if let Err(e) = writer.record_opengl(sources) {
                     log::warn!(target: "shaders", "OpenGL PSO manifest: {e}");
                 }
@@ -126,6 +130,7 @@ impl Program {
         state: &OpenGlRecipe,
         stages: &[&CompiledShader],
     ) -> Result<Self> {
+        register_pso_hooks();
         let layout = state.validate_prepared(stages)?;
         Self::link_validated(cache, stages, layout)
     }

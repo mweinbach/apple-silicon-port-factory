@@ -49,6 +49,7 @@ pub fn track(options: &objc2_metal::MTL4CommitOptions) {
     unsafe { options.addFeedbackHandler(&*done as *const _ as *mut _) };
 }
 
+#[cfg(any(target_os = "ios", test))]
 fn completed() {
     let mut count = IN_FLIGHT.lock().unwrap();
     *count -= 1;
@@ -71,6 +72,7 @@ pub fn drain() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn pauses_submission_until_foreground() {
         set_active(false);

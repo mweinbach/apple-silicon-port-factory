@@ -3,7 +3,7 @@
 use crate::format::*;
 use crate::memory::{VkDeviceMemoryObj, BUFFER_ALIGNMENT, MEM_TYPE_ALL_BITS};
 use crate::vk::*;
-use d3d12_metal::metal::Device;
+use metal_core::Device;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSRange;

@@ -2,7 +2,8 @@
 //! or developer tools from masking a missing portable dependency.
 #![cfg(target_os = "macos")]
 
-use d3d12_metal::metal::{pipeline::pso_cache, pso_manifest as replay, sm13::*};
+use d3d12_metal::metal::{pipeline::pso_cache, pso_manifest as replay};
+use sm13_metal::*;
 use dxil_metal::{
     hash::hash128,
     manifest::Manifest,
@@ -166,6 +167,7 @@ fn expect_failure(message: &str, want: &str) {
 }
 
 fn player(phase: &str, base: &Path, root: &Path) {
+    sm13_metal::register_pso_hooks();
     let pipe = ShaderPipeline::global().unwrap();
     assert_eq!(pipe.backend(), BackendKind::CacheOnly);
     let recipes = [root.join(RECIPES)];

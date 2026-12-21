@@ -2847,7 +2847,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Output .gputrace path for programmatic Metal GPU frame capture.",
         affects_aot_key: false,
-        crates: &["d3d12-metal"],
+        crates: &["metal-core"],
     },
     KnobSpec {
         name: "PORT_GPU_CAPTURE_AT",
@@ -2856,7 +2856,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "600",
         description: "Frame index at which to start programmatic Metal GPU capture.",
         affects_aot_key: false,
-        crates: &["d3d12-metal"],
+        crates: &["metal-core"],
     },
     KnobSpec {
         name: "PORT_GPU_CAPTURE_FRAMES",
@@ -2865,7 +2865,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "1",
         description: "Number of consecutive frames to include in Metal GPU capture.",
         affects_aot_key: false,
-        crates: &["d3d12-metal"],
+        crates: &["metal-core"],
     },
     KnobSpec {
         name: "PORT_HEADLESS",
@@ -4332,7 +4332,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Writable directory for portable pipeline recipes (records.p2m and blobs). Set 0 or off to disable recording.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "metal-core", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_PSO_MANIFEST_FALLBACK",
@@ -4341,7 +4341,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Additional read-only pipeline recipe directory. Unset it to exclude this input even when automatic cache discovery is disabled.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "port-manifest", "win32-rt"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "metal-core", "port-factory", "port-loader", "port-manifest", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_PSO_MAX_ARCHIVES",
@@ -4647,7 +4647,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Read-only Tier-1 shader cache root. Set 0, off or none to disable discovery outside sealed bundles. Explicit manifest paths remain separate.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "port-manifest", "win32-rt"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "metal-core", "port-factory", "port-loader", "port-manifest", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_SHADER_CACHE_MEM_MB",
@@ -4674,7 +4674,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Select an exact precompiled shader namespace for cache-only lookup. It must match any explicit compiler policy. Sealed bundles supply their own namespace.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "metal-core", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_SHADER_IMMUTABLE_OPT",
@@ -4701,7 +4701,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Writable Tier-1 request directory containing records.aw2m and input blobs. Set 0 or off to disable recording.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "metal-core", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_SHADER_MANIFEST_FALLBACK",
@@ -5124,7 +5124,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "0",
         description: "Override reported dedicated GPU VRAM in MiB (0 = device default).",
         affects_aot_key: false,
-        crates: &["d3d12-metal"],
+        crates: &["metal-core"],
     },
     KnobSpec {
         name: "PORT_VSYNC",
@@ -5353,7 +5353,7 @@ mod tests {
         // pso-prewarm passes a verified inventory root, an optional writable
         // cache base, or a destination for legacy reflection to its runner.
         ("PORT_PRECOMPILED_GPU_FAMILY", Internal, &["dxil-metal", "port-factory"]),
-        ("PORT_PRECOMPILED_IOS_STAGE_REPLAY", Internal, &["d3d12-metal", "port-factory"]),
+        ("PORT_PRECOMPILED_IOS_STAGE_REPLAY", Internal, &["d3d12-metal", "port-factory", "sm13-metal"]),
         ("PORT_PRECOMPILED_REPLAY_ROOT", Internal, &["port-factory", "port-loader"]),
         ("PORT_PRECOMPILED_REPLAY_CACHE", Internal, &["port-factory", "port-loader"]),
         ("PORT_PRECOMPILED_EXPORT_REFLECTION", Internal, &["dxil-metal", "port-factory", "port-loader"]),

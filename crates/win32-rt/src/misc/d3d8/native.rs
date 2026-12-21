@@ -1,7 +1,7 @@
 //! Direct3D 8 uses DWORD shader handles. The vertex declaration has its
 //! own token language and assigns streams directly to vN, without semantics.
 use super::*;
-use d3d12_metal::metal::sm13 as gpu;
+use sm13_metal as gpu;
 use dxil_metal::native_sm13 as sm;
 use sm13::{Draw, Indices, Vertices};
 

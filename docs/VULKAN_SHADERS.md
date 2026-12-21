@@ -4,9 +4,11 @@
 > (or a signed `vulkan-bundle` / legacy `moltenvk` bundle) is set, or
 > `PORT_VULKAN_BACKEND=moltenvk` is selected explicitly, `vulkan-1.dll` now runs
 > on the built-in `vulkan-metal` Metal 4 runtime with **zero MoltenVK** on both
-> macOS and iOS. In native mode, SPIR-V stages and pipelines flow through the
-> unified `dxil-metal` / `d3d12-metal` cache (`ManifestKind::Vulkan`,
-> `PsoRecipe::Vulkan`, `ShaderCache/`, `precompiled.tsv`, and `MTL4Archive`) —
+> macOS and iOS (sharing `metal-core` with D3D12, D3D11, SM 1–3, and OpenGL,
+> with no dependency on `d3d12-metal`). In native mode, SPIR-V stages and
+> pipelines flow through the unified `dxil-metal` / `metal-core` cache
+> (`ManifestKind::Vulkan`, `PsoRecipe::Vulkan`, `ShaderCache/`,
+> `precompiled.tsv`, and `MTL4Archive`) —
 > the same pipeline used by Direct3D, SM 1–3, and desktop OpenGL. The
 > `PORT_VULKAN_SHADER_MODE` options below apply only to the optional external
 > MoltenVK driver path.

@@ -1,7 +1,7 @@
 //! Vulkan-to-Metal 4 pixel format, vertex format, sampler, and state enum conversions.
 
 use crate::vk::*;
-use d3d12_metal::metal::Device;
+use metal_core::Device;
 use objc2_metal::*;
 
 pub fn vk_format_to_mtl(fmt: u32) -> Option<MTLPixelFormat> {

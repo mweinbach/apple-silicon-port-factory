@@ -1,10 +1,10 @@
 //! Vulkan device memory allocations on Apple Silicon unified memory.
 //!
-//! Shares `d3d12-metal`'s global [`MTLResidencySet`] via `Device::add_resident` /
+//! Shares `metal-core`'s global [`MTLResidencySet`] via `Device::add_resident` /
 //! `remove_resident` so every buffer and image is made resident before commit.
 
 use crate::vk::*;
-use d3d12_metal::metal::Device;
+use metal_core::Device;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;

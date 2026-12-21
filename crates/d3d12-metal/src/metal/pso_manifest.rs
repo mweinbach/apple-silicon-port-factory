@@ -19,7 +19,9 @@ mod mobile;
 pub use mobile::{visit_mobile_stages, verify_mobile_stages};
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, OpenOptions};
+#[cfg(test)]
+use std::fs::OpenOptions;
+#[cfg(test)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -32,12 +34,18 @@ use dxil_metal::pso_cache::{PipelineCache, PipelineCacheConfig};
 pub use dxil_metal::pso_manifest::{
     PortableBlendDesc, PortableRtBlendDesc, PsoManifestEntry, PsoRecipe, RECORDS_FILE,
 };
-use dxil_metal::pso_manifest::{
-    blob_path, compute_entries_digest, compute_keys_digest, encode_framed_payload, encode_recipe,
-    manifest_dir_digest, parse_records, write_atomic_once,
-};
+use dxil_metal::pso_manifest::{blob_path, compute_entries_digest, encode_recipe, parse_records};
+#[cfg(test)]
+use dxil_metal::pso_manifest::manifest_dir_digest;
 use dxil_metal::root_signature::RootSignature;
 use dxil_metal::{CompileRequest, ShaderPipeline};
+pub use metal_core::recipes::{scope_default_manifests_for_app_id, ExpectedCacheKey};
+#[cfg(test)]
+use metal_core::recipes::ledger_key;
+use metal_core::recipes::{
+    self, discover_warm_launch_pso_dirs, is_prewarmed, mark_prewarmed, RecipeWriter,
+    AUTO_SCOPED_PSO_MANIFEST, AUTO_SCOPED_SHADER_MANIFEST,
+};
 
 use crate::mesh::{MeshDesc, MeshPipeline};
 use crate::metal::pipeline::{ComputePipeline, GraphicsDesc, GraphicsPipeline};
@@ -286,170 +294,59 @@ pub(crate) fn tessellation_recipe_key(
 // Writer (runtime recording) + Reader (new-device prewarming)
 // ---------------------------------------------------------------------------
 
-/// Append-only, deduplicated writer for GPU/OS-independent PSO recipes.
+/// Append-only, deduplicated writer for GPU/OS-independent PSO recipes, wrapping
+/// the shared [`metal_core::recipes::RecipeWriter`] with D3D12-specific
+/// root-signature hash and lazy-ICB caches.
 pub struct PsoManifestWriter {
-    dir: PathBuf,
-    fallback_dirs: Vec<PathBuf>,
-    file: Mutex<File>,
-    seen: RwLock<HashSet<u128>>,
-    /// Content digest of `dir/records.p2m` at open (`0` if empty/new).
-    initial_own_digest: u128,
-    /// Exact set of unique recipe keys present in `dir/records.p2m` (initial + appended by this
-    /// writer), used to verify whether clean-exit archive flush can safely advance
-    /// `prewarmed_manifests.txt` without a coverage scan on the next launch.
-    own_keys: Mutex<HashSet<u128>>,
-    appended_in_session: AtomicUsize,
-    recorded_with_nonzero_tbuf: AtomicBool,
-    /// In-memory set of blob hashes already persisted under `blobs/`, eliminating `stat()`
-    /// syscalls on warm runs and shared root signatures/shaders.
-    stored_blobs: Mutex<HashSet<u128>>,
-    /// Maps `RootSignature::hash()` (canonical O(1) hash) to its RTS0 blob `hash128`, avoiding
-    /// repeated `to_rts0()` allocations on every PSO creation.
+    inner: Arc<RecipeWriter>,
     rs_hash_cache: RwLock<HashMap<u128, u128>>,
-    /// Maps lazy graphics and mesh ICB PSO keys (`base_key`) to their ready-to-record
-    /// `with_icb: true` recipes (whose blobs were already persisted when the primary
-    /// PSO was created), so first-demand `icb_pso()` calls can append the ICB
-    /// recipe in O(1) without retaining raw DXIL buffers on the pipeline.
     pending_icb: Mutex<HashMap<u128, PsoRecipe>>,
 }
 
 impl PsoManifestWriter {
-    pub fn open(dir: impl Into<PathBuf>) -> Result<Self, String> {
-        Self::open_with_fallbacks(dir, Vec::new())
+    fn from_inner(inner: Arc<RecipeWriter>) -> Self {
+        Self {
+            inner,
+            rs_hash_cache: RwLock::new(HashMap::new()),
+            pending_icb: Mutex::new(HashMap::new()),
+        }
     }
 
-    /// Opens the writable manifest at `dir`, pre-seeding its deduplication set (`seen`) with
-    /// recipe keys already shipped in read-only `fallback_dirs` (e.g. a bundled `.app`
-    /// `PsoManifest`). This avoids rewriting megabytes of already-bundled shader blobs on
-    /// Frame 0 of warm launches while keeping `dir` self-contained for any newly discovered PSOs.
+    pub fn open(dir: impl Into<PathBuf>) -> Result<Self, String> {
+        RecipeWriter::open(dir).map(|w| Self::from_inner(Arc::new(w)))
+    }
+
     pub fn open_with_fallbacks(
         dir: impl Into<PathBuf>,
         fallback_dirs: Vec<PathBuf>,
     ) -> Result<Self, String> {
-        let dir = dir.into();
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let path = dir.join(RECORDS_FILE);
-        let existing = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        };
-        let (entries, clean) = parse_records(&existing);
-        if !clean {
-            log::warn!(
-                target: "d3d",
-                "pso manifest {}: ignoring torn tail after {} record(s)",
-                path.display(),
-                entries.len()
-            );
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut seen = HashSet::with_capacity(entries.len());
-        let mut own_keys = HashSet::with_capacity(entries.len());
-        let mut stored_blobs = HashSet::new();
-        for e in &entries {
-            seen.insert(e.key);
-            own_keys.insert(e.key);
-            e.recipe.visit_blob_hashes(|h| {
-                stored_blobs.insert(h);
-            });
-        }
-        let initial_own_digest = compute_entries_digest(&entries);
-        let mut active_fallbacks = Vec::new();
-        for fb in fallback_dirs {
-            if fb == dir {
-                continue;
-            }
-            if let Ok(m) = PsoManifest::load(&fb) {
-                seen.reserve(m.entries.len());
-                for e in &m.entries {
-                    seen.insert(e.key);
-                }
-                active_fallbacks.push(fb);
-            }
-        }
-        Ok(Self {
-            dir,
-            fallback_dirs: active_fallbacks,
-            file: Mutex::new(file),
-            seen: RwLock::new(seen),
-            initial_own_digest,
-            own_keys: Mutex::new(own_keys),
-            appended_in_session: AtomicUsize::new(0),
-            recorded_with_nonzero_tbuf: AtomicBool::new(false),
-            stored_blobs: Mutex::new(stored_blobs),
-            rs_hash_cache: RwLock::new(HashMap::new()),
-            pending_icb: Mutex::new(HashMap::new()),
-        })
+        RecipeWriter::open_with_fallbacks(dir, fallback_dirs).map(|w| Self::from_inner(Arc::new(w)))
     }
 
     /// `PORT_PSO_MANIFEST` / `AW2_PSO_MANIFEST` = dir or `off`/`0`/empty to disable.
     /// Default: `<pso cache root>/pso_manifest` when disk PSO caching is enabled.
     pub fn from_env() -> Option<Self> {
-        if dxil_metal::precompiled::active().is_some() {
-            return None;
-        }
-        let dir = match std::env::var_os("PORT_PSO_MANIFEST")
-            .or_else(|| std::env::var_os("AW2_PSO_MANIFEST"))
-        {
-            Some(v) if v.is_empty() || v == "0" || v == "off" => return None,
-            Some(v) => PathBuf::from(v),
-            None => PipelineCacheConfig::from_env().dir?.join("pso_manifest"),
-        };
-        match Self::open_with_fallbacks(&dir, PsoManifest::discover_fallback_dirs()) {
-            Ok(w) => Some(w),
-            Err(e) => {
-                log::warn!(target: "d3d", "pso manifest disabled: {e}");
-                None
-            }
-        }
+        RecipeWriter::from_env().map(|w| Self::from_inner(Arc::new(w)))
     }
 
     pub fn dir(&self) -> &Path {
-        &self.dir
+        self.inner.dir()
     }
 
     pub fn len(&self) -> usize {
-        self.seen.read().unwrap().len()
+        self.inner.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.inner.is_empty()
     }
 
     fn ensure_blob_with_hash(&self, h: u128, bytes: &[u8]) -> Result<(), String> {
-        if self.stored_blobs.lock().unwrap().contains(&h) {
-            return Ok(());
-        }
-        write_atomic_once(&blob_path(&self.dir, h), bytes)?;
-        self.stored_blobs.lock().unwrap().insert(h);
-        Ok(())
+        self.inner.ensure_blob_with_hash(h, bytes)
     }
 
     fn ensure_blob_from_fallbacks(&self, h: u128) -> Result<(), String> {
-        if self.stored_blobs.lock().unwrap().contains(&h) {
-            return Ok(());
-        }
-        let dst = blob_path(&self.dir, h);
-        if dst.is_file() {
-            self.stored_blobs.lock().unwrap().insert(h);
-            return Ok(());
-        }
-        for fb in &self.fallback_dirs {
-            let src = blob_path(fb, h);
-            if let Ok(bytes) = std::fs::read(&src) {
-                if hash128(&bytes) == h {
-                    write_atomic_once(&dst, &bytes)?;
-                    self.stored_blobs.lock().unwrap().insert(h);
-                    return Ok(());
-                }
-            }
-        }
-        Err(format!("missing blob {:032x} in {} and fallback manifests", h, self.dir.display()))
+        self.inner.ensure_blob_from_fallbacks(h)
     }
 
     fn resolve_rs_hash(&self, rs: &RootSignature) -> u128 {
@@ -464,16 +361,13 @@ impl PsoManifestWriter {
     }
 
     fn ensure_rs_blob(&self, rs: &RootSignature, rs_hash: u128) -> Result<(), String> {
-        if self.stored_blobs.lock().unwrap().contains(&rs_hash) {
+        if self.inner.has_stored_blob(rs_hash) {
             return Ok(());
         }
         let rs_blob = rs.desc().to_rts0();
         self.ensure_blob_with_hash(rs_hash, &rs_blob)
     }
 
-    /// Fast-path deduplication: checks `seen` BEFORE writing root-signature or shader blobs to
-    /// disk, so warm runs (including bundled fallback manifests) do zero `stat()`/`write()`
-    /// syscalls and zero `to_rts0()` allocations per PSO.
     fn record_recipe_with_blobs(
         &self,
         rs: &RootSignature,
@@ -483,7 +377,7 @@ impl PsoManifestWriter {
     ) -> Result<bool, String> {
         let payload = encode_recipe(&recipe);
         let key = hash128(&payload);
-        if self.seen.read().unwrap().contains(&key) {
+        if self.inner.has_seen(key) {
             return Ok(false);
         }
         self.ensure_rs_blob(rs, rs_hash)?;
@@ -496,7 +390,7 @@ impl PsoManifestWriter {
     fn record_recipe_with_fallback_blobs(&self, recipe: PsoRecipe) -> Result<bool, String> {
         let payload = encode_recipe(&recipe);
         let key = hash128(&payload);
-        if self.seen.read().unwrap().contains(&key) {
+        if self.inner.has_seen(key) {
             return Ok(false);
         }
         let mut hashes = Vec::new();
@@ -508,37 +402,8 @@ impl PsoManifestWriter {
     }
 
     fn append_encoded_record(&self, key: u128, payload: &[u8]) -> Result<bool, String> {
-        let rec = encode_framed_payload(payload);
-        let mut seen = self.seen.write().unwrap();
-        if !seen.insert(key) {
-            return Ok(false);
-        }
-        self.file
-            .lock()
-            .unwrap()
-            .write_all(&rec)
-            .map_err(|e| format!("{}: {e}", self.dir.join(RECORDS_FILE).display()))?;
-        if crate::metal::views::active_sw_typed_masks() != (0, 0) {
-            self.recorded_with_nonzero_tbuf.store(true, Ordering::Release);
-        }
-        self.own_keys.lock().unwrap().insert(key);
-        self.appended_in_session.fetch_add(1, Ordering::AcqRel);
-        Ok(true)
-    }
-
-    pub(crate) fn record_sm13(
-        &self,
-        key: u128,
-        payload: &[u8],
-        stages: [(u128, &[u8]); 2],
-    ) -> Result<bool, String> {
-        if self.seen.read().unwrap().contains(&key) {
-            return Ok(false);
-        }
-        for (hash, bytes) in stages {
-            self.ensure_blob_with_hash(hash, bytes)?;
-        }
-        self.append_encoded_record(key, payload)
+        let taint = crate::metal::views::active_sw_typed_masks() != (0, 0);
+        self.inner.append_encoded_record(key, payload, taint)
     }
 
     /// Record a successfully linked GL program with its original source bytes.
@@ -546,17 +411,7 @@ impl PsoManifestWriter {
         &self,
         stages: &[(&dxil_metal::CompiledShader, &str)],
     ) -> Result<bool, String> {
-        let state = dxil_metal::pso_manifest::OpenGlRecipe::from_compiled(stages)?;
-        let payload = encode_recipe(&PsoRecipe::OpenGl { state: Box::new(state) });
-        let key = hash128(&payload);
-        if self.seen.read().unwrap().contains(&key) {
-            return Ok(false);
-        }
-        for (_, source) in stages {
-            let bytes = source.as_bytes();
-            self.ensure_blob_with_hash(hash128(bytes), bytes)?;
-        }
-        self.append_encoded_record(key, &payload)
+        self.inner.record_opengl(stages)
     }
 
     /// Record a successfully linked native Vulkan pipeline with its original SPIR-V blobs.
@@ -565,17 +420,7 @@ impl PsoManifestWriter {
         state: &dxil_metal::pso_manifest::VulkanRecipe,
         blobs: &[(u128, &[u8])],
     ) -> Result<bool, String> {
-        let payload = encode_recipe(&PsoRecipe::Vulkan {
-            state: Box::new(state.clone()),
-        });
-        let key = hash128(&payload);
-        if self.seen.read().unwrap().contains(&key) {
-            return Ok(false);
-        }
-        for &(hash, bytes) in blobs {
-            self.ensure_blob_with_hash(hash, bytes)?;
-        }
-        self.append_encoded_record(key, &payload)
+        self.inner.record_vulkan(state, blobs)
     }
 
     /// Record a resolved executable state, including all local roots and linked libraries.
@@ -584,7 +429,7 @@ impl PsoManifestWriter {
     }
 
     pub(crate) fn record_ray_capture(&self, capture: &RayCapture) -> Result<bool, String> {
-        if self.seen.read().unwrap().contains(&capture.key) {
+        if self.inner.has_seen(capture.key) {
             return Ok(false);
         }
         for (&hash, bytes) in &capture.blobs {
@@ -846,113 +691,17 @@ impl PsoManifestWriter {
 /// Scopes default writable `PORT_PSO_MANIFEST` and `PORT_SHADER_MANIFEST` per game
 /// (`<pso_cache>/pso_manifests/<sanitized_id>` and `<shader_cache>/manifests/<sanitized_id>`)
 /// when a `game.toml` `[app] id` is present and neither env var was explicitly overridden.
-static AUTO_SCOPED_PSO_MANIFEST: AtomicBool = AtomicBool::new(false);
-static AUTO_SCOPED_SHADER_MANIFEST: AtomicBool = AtomicBool::new(false);
-
-pub fn scope_default_manifests_for_app_id(app_id: &str) {
-    let trimmed = app_id.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    if std::env::var_os("PORT_PSO_MANIFEST").is_none()
-        && std::env::var_os("AW2_PSO_MANIFEST").is_none()
-    {
-        if let Some(pso_root) = PipelineCacheConfig::from_env().dir {
-            let per_game = dxil_metal::pso_manifest::per_game_manifest_dir(&pso_root, trimmed);
-            std::env::set_var("PORT_PSO_MANIFEST", &per_game);
-            std::env::set_var("AW2_PSO_MANIFEST", &per_game);
-            AUTO_SCOPED_PSO_MANIFEST.store(true, Ordering::Relaxed);
-        }
-    } else {
-        AUTO_SCOPED_PSO_MANIFEST.store(false, Ordering::Relaxed);
-    }
-    if std::env::var_os("PORT_SHADER_MANIFEST").is_none()
-        && std::env::var_os("AW2_SHADER_MANIFEST").is_none()
-    {
-        if let Some(shader_root) = dxil_metal::CacheConfig::from_env().disk_dir {
-            let per_game =
-                dxil_metal::pso_manifest::per_game_shader_manifest_dir(&shader_root, trimmed);
-            std::env::set_var("PORT_SHADER_MANIFEST", &per_game);
-            std::env::set_var("AW2_SHADER_MANIFEST", &per_game);
-            AUTO_SCOPED_SHADER_MANIFEST.store(true, Ordering::Relaxed);
-        }
-    } else {
-        AUTO_SCOPED_SHADER_MANIFEST.store(false, Ordering::Relaxed);
-    }
-}
-
 static GLOBAL_WRITER: OnceLock<Option<PsoManifestWriter>> = OnceLock::new();
 
-/// Process-wide PSO manifest writer (returns `None` when disabled or unwritable).
+/// Process-wide PSO manifest writer backed by `metal_core::recipes::global_writer_arc()`.
 pub fn global_writer() -> Option<&'static PsoManifestWriter> {
-    GLOBAL_WRITER.get_or_init(PsoManifestWriter::from_env).as_ref()
-}
-
-// A portable recipe digest deliberately excludes compiler choices. In a shared
-// development PSO cache a warm marker must also name the exact pf2 tool set.
-// Keep MSC's existing ledger and the portable capture digest byte-compatible.
-fn ledger_key(digest: u128, namespace: &str) -> u128 {
-    if digest == 0 || dxil_metal::CompilerPolicy::from_namespace(namespace).is_none() {
-        return digest;
-    }
-    let mut h = dxil_metal::hash::KeyHasher::new("port-factory/prewarmed/v2");
-    h.bytes(namespace.as_bytes()).u128(digest);
-    h.finish()
-}
-
-fn active_ledger_key(digest: u128) -> Result<u128, dxil_metal::Error> {
-    let namespace = match dxil_metal::precompiled::active() {
-        Some(bundle) => bundle.namespace.as_str(),
-        // The default MSC ledger predates namespaces. Preserve its warm
-        // fast path without starting a compiler just to read the marker.
-        None if dxil_metal::CompilerPolicy::from_env()? == dxil_metal::CompilerPolicy::Msc
-            && std::env::var_os("PORT_SHADER_FINGERPRINT").is_none()
-            && std::env::var_os("AW2_SHADER_FINGERPRINT").is_none() =>
-        {
-            return Ok(digest)
-        }
-        None => ShaderPipeline::global()?.converter_fingerprint(),
-    };
-    Ok(ledger_key(digest, namespace))
-}
-
-fn is_prewarmed(cache: &PipelineCache, digest: u128) -> bool {
-    active_ledger_key(digest).is_ok_and(|key| cache.is_manifest_prewarmed(key))
-}
-
-fn mark_prewarmed(cache: &PipelineCache, digest: u128) -> Result<(), dxil_metal::Error> {
-    cache.mark_manifest_prewarmed(active_ledger_key(digest)?)
-}
-
-/// Called after a clean final [`PipelineCache::flush`] at process exit: if the writable manifest
-/// started either empty or already prewarmed on this device, appended new recipes whose Metal
-/// pipelines were built and just durably flushed (with default `(0, 0)` typed-buffer masks), and
-/// suffered no concurrent external appends, advances `prewarmed_manifests.txt` to the new digest
-/// so the next launch hits the <1 ms warm fast path without rescanning.
-pub(crate) fn note_session_flushed(cache: &PipelineCache) {
-    let Some(Some(w)) = GLOBAL_WRITER.get() else {
-        return;
-    };
-    if w.appended_in_session.load(Ordering::Acquire) == 0
-        || w.recorded_with_nonzero_tbuf.load(Ordering::Acquire)
-    {
-        return;
-    }
-    if w.initial_own_digest != 0 && !is_prewarmed(cache, w.initial_own_digest) {
-        return;
-    }
-    let expected_digest = {
-        let keys = w.own_keys.lock().unwrap();
-        compute_keys_digest(keys.iter().copied())
-    };
-    if expected_digest == 0 || is_prewarmed(cache, expected_digest) {
-        return;
-    }
-    if manifest_dir_digest(w.dir()).ok() == Some(expected_digest) {
-        if let Err(e) = mark_prewarmed(cache, expected_digest) {
-            log::warn!(target: "d3d", "pso manifest: advance prewarmed ledger on exit failed: {e}");
-        }
-    }
+    GLOBAL_WRITER
+        .get_or_init(|| {
+            recipes::global_writer_arc()
+                .cloned()
+                .map(PsoManifestWriter::from_inner)
+        })
+        .as_ref()
 }
 
 pub(crate) fn note_compute(rs: &RootSignature, cs_dxil: &[u8], pin_tg: bool, immut_opt: bool) {
@@ -1063,84 +812,12 @@ pub struct PsoManifest {
 }
 
 impl PsoManifest {
-    /// Discovers read-only bundled/fallback PSO manifest directories (`PORT_PSO_MANIFEST_FALLBACK`,
-    /// `<PORT_SHADER_CACHE_FALLBACK>/pso/pso_manifest`, and app-bundle `Resources/ShaderCache`).
     pub fn discover_fallback_dirs() -> Vec<PathBuf> {
-        if let Some(bundle) = dxil_metal::precompiled::active() {
-            return (bundle.recipes != 0)
-                .then(|| bundle.root.join(dxil_metal::precompiled::RECIPES))
-                .into_iter()
-                .collect();
-        }
-        let mut out = Vec::new();
-        let mut push_if_valid = |d: PathBuf| {
-            if d.join(RECORDS_FILE).is_file() && !out.contains(&d) {
-                out.push(d);
-            }
-        };
-        if let Some(v) = std::env::var_os("PORT_PSO_MANIFEST_FALLBACK").filter(|v| !v.is_empty()) {
-            push_if_valid(PathBuf::from(v));
-        }
-        if let Some(v) = std::env::var_os("PORT_SHADER_CACHE_FALLBACK").filter(|v| !v.is_empty()) {
-            let disabled = v.to_str().is_some_and(|s| {
-                let t = s.trim();
-                t == "0" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none")
-            });
-            if disabled {
-                return out;
-            }
-            push_if_valid(PathBuf::from(v).join("pso/pso_manifest"));
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(parent) = exe.parent() {
-                push_if_valid(parent.join("ShaderCache/pso/pso_manifest"));
-                push_if_valid(parent.join("../Resources/ShaderCache/pso/pso_manifest"));
-            }
-        }
-        out
+        recipes::discover_fallback_dirs()
     }
 
-    /// Discovers existing PSO manifest directories in priority order: writable user manifest(s)
-    /// (`PORT_PSO_MANIFEST` / `AW2_PSO_MANIFEST`, or `<pso cache>/pso_manifest` + per-game
-    /// `<pso cache>/pso_manifests/<id>`) plus any read-only bundled fallback directories.
     pub fn discover_dirs() -> Vec<PathBuf> {
-        if dxil_metal::precompiled::active().is_some() {
-            return Self::discover_fallback_dirs();
-        }
-        let mut out = Vec::new();
-        let mut push_if_valid = |d: PathBuf| {
-            if d.join(RECORDS_FILE).is_file() && !out.contains(&d) {
-                out.push(d);
-            }
-        };
-        match std::env::var_os("PORT_PSO_MANIFEST")
-            .or_else(|| std::env::var_os("AW2_PSO_MANIFEST"))
-        {
-            Some(v) if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off") => {
-                return out;
-            }
-            Some(v) => push_if_valid(PathBuf::from(v)),
-            None => {
-                if let Some(d) = PipelineCacheConfig::from_env().dir {
-                    push_if_valid(d.join("pso_manifest"));
-                    if let Ok(rd) = std::fs::read_dir(d.join("pso_manifests")) {
-                        let mut subs: Vec<PathBuf> = rd
-                            .flatten()
-                            .map(|e| e.path())
-                            .filter(|p| p.is_dir())
-                            .collect();
-                        subs.sort();
-                        for sub in subs {
-                            push_if_valid(sub);
-                        }
-                    }
-                }
-            }
-        }
-        for fb in Self::discover_fallback_dirs() {
-            push_if_valid(fb);
-        }
-        out
+        recipes::discover_dirs()
     }
 
     pub fn load(dir: impl Into<PathBuf>) -> Result<Self, String> {
@@ -1207,41 +884,6 @@ pub struct PrewarmProgress {
     pub device_identity: String,
 }
 
-/// Discovers PSO manifest directories eligible for automatic warm-launch selective repair:
-/// the active writable manifest (`PORT_PSO_MANIFEST` / `AW2_PSO_MANIFEST`, which
-/// `scope_default_manifests_for_app_id` scopes per game when a `game.toml` `[app] id` is set,
-/// or the unscoped default `<pso cache>/pso_manifest`) plus all read-only bundled fallback
-/// directories. When `PORT_PSO_MANIFEST` is unset, unrelated per-game `<pso cache>/pso_manifests/*`
-/// directories are intentionally excluded so raw `--pe` runs do not prewarm other titles.
-pub(crate) fn discover_warm_launch_pso_dirs() -> Vec<PathBuf> {
-    if dxil_metal::precompiled::active().is_some() {
-        return PsoManifest::discover_dirs();
-    }
-    let mut out = Vec::new();
-    let mut push_if_valid = |d: PathBuf| {
-        if d.join(RECORDS_FILE).is_file() && !out.contains(&d) {
-            out.push(d);
-        }
-    };
-    match std::env::var_os("PORT_PSO_MANIFEST")
-        .or_else(|| std::env::var_os("AW2_PSO_MANIFEST"))
-    {
-        Some(v) if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off") => {
-            return out;
-        }
-        Some(v) => push_if_valid(PathBuf::from(v)),
-        None => {
-            if let Some(d) = PipelineCacheConfig::from_env().dir {
-                push_if_valid(d.join("pso_manifest"));
-            }
-        }
-    }
-    for fb in PsoManifest::discover_fallback_dirs() {
-        push_if_valid(fb);
-    }
-    out
-}
-
 fn unseen_pso_dirs_with_digests(
     cache: &PipelineCache,
     candidate_dirs: &[PathBuf],
@@ -1263,7 +905,8 @@ fn unseen_pso_dirs_with_digests(
             PsoRecipe::Raytracing { state } => {
                 ray_link::warm_link_covered(cache, state, entry.key, |h| m.read_blob(h))
             }
-            PsoRecipe::Sm13 { state } => super::sm13::expected_key(state, entry.key, |h| m.read_blob(h))
+            PsoRecipe::Sm13 { state } => recipes::sm13_hooks()
+                .and_then(|h| (h.expected_key)(state, entry.key, &|bh| m.read_blob(bh)))
                 .is_ok_and(|key| cache.has_indexed_render_key(key)),
             PsoRecipe::OpenGl { state } => expected_opengl_key(state, |h| m.read_blob(h))
                 .is_ok_and(|key| match key {
@@ -1287,14 +930,6 @@ fn unseen_pso_dirs_with_digests(
 mod keys;
 pub use keys::{sealed_recipe_keys, RecipeKeys};
 
-/// Key namespace and value for one expected device pipeline.
-/// Equality includes the namespace, even when both hashes are identical.
-#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
-pub enum ExpectedCacheKey {
-    Compute(u128),
-    Render(u128),
-}
-
 struct SelectiveRepairPlan {
     manifests: Vec<PsoManifest>,
     total_items: usize,
@@ -1316,11 +951,12 @@ fn expected_opengl_key(
     state: &dxil_metal::pso_manifest::OpenGlRecipe,
     read: impl FnMut(u128) -> Result<Vec<u8>, String>,
 ) -> Result<ExpectedCacheKey, String> {
+    let hooks = recipes::opengl_hooks()?;
     let shaders = dxil_metal::cache::run_cache_only(|| {
         let pipe = ShaderPipeline::opengl_global().map_err(|e| e.to_string())?;
         state.compile(pipe, read)
     })?;
-    let key = super::opengl::pipeline_key(&shaders.iter().map(AsRef::as_ref).collect::<Vec<_>>());
+    let key = (hooks.pipeline_key)(&shaders.iter().map(AsRef::as_ref).collect::<Vec<_>>());
     Ok(if state.is_compute() {
         ExpectedCacheKey::Compute(key)
     } else {
@@ -1328,39 +964,11 @@ fn expected_opengl_key(
     })
 }
 
-/// Callbacks registered by `vulkan-metal` so `PsoRecipe::Vulkan` participates in
-/// the unified `PipelineCache` (`MTL4Archive`) without a circular dependency on `vulkan-metal`.
-#[derive(Clone, Copy)]
-pub struct VulkanPsoHooks {
-    pub expected_key: fn(
-        &dxil_metal::pso_manifest::VulkanRecipe,
-        &[&dxil_metal::CompiledShader],
-    ) -> Result<ExpectedCacheKey, String>,
-    pub replay: fn(
-        &PipelineCache,
-        &dxil_metal::pso_manifest::VulkanRecipe,
-        &[&dxil_metal::CompiledShader],
-    ) -> Result<(), String>,
-}
-
-static VULKAN_PSO_HOOKS: std::sync::OnceLock<VulkanPsoHooks> = std::sync::OnceLock::new();
-
-pub fn register_vulkan_pso_hooks(hooks: VulkanPsoHooks) {
-    let _ = VULKAN_PSO_HOOKS.set(hooks);
-}
-
-fn vulkan_pso_hooks() -> Result<VulkanPsoHooks, String> {
-    VULKAN_PSO_HOOKS
-        .get()
-        .copied()
-        .ok_or_else(|| "vulkan-metal PSO hooks are not registered".to_string())
-}
-
 fn expected_vulkan_key(
     state: &dxil_metal::pso_manifest::VulkanRecipe,
     read: impl FnMut(u128) -> Result<Vec<u8>, String>,
 ) -> Result<ExpectedCacheKey, String> {
-    let hooks = vulkan_pso_hooks()?;
+    let hooks = recipes::vulkan_hooks()?;
     let shaders = dxil_metal::cache::run_cache_only(|| {
         let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
         state.compile(pipe, read)
@@ -1376,7 +984,8 @@ fn expected_keys_for_recipe(
 ) -> Result<Vec<ExpectedCacheKey>, String> {
     match &entry.recipe {
         PsoRecipe::Sm13 { state } => {
-            let key = super::sm13::expected_key(state, entry.key, |h| m.read_blob(h))?;
+            let hooks = recipes::sm13_hooks()?;
+            let key = (hooks.expected_key)(state, entry.key, &|h| m.read_blob(h))?;
             Ok(vec![ExpectedCacheKey::Render(key)])
         }
         PsoRecipe::OpenGl { state } => Ok(vec![expected_opengl_key(state, |h| m.read_blob(h))?]),
@@ -1848,7 +1457,8 @@ fn replay_portable_stage(
     let bytes = manifest.input(entry).map_err(|e| e.to_string())?;
     let shader = entry.compile_portable(pipe, &bytes).map_err(|e| e.to_string())?;
     if matches!(entry.kind, dxil_metal::manifest::ManifestKind::Sm13 { .. }) {
-        super::sm13::replay_stage(&shader)?;
+        let hooks = recipes::sm13_hooks()?;
+        (hooks.replay_stage)(&shader)?;
     }
     Ok(())
 }
@@ -1860,15 +1470,19 @@ fn replay_one_recipe(
     load_rs: &impl Fn(&PsoManifest, u128) -> Result<Arc<RootSignature>, String>,
 ) -> Result<(), String> {
     match &entry.recipe {
-        PsoRecipe::Sm13 { state } => super::sm13::replay(cache, state, entry.key, |h| m.read_blob(h)),
+        PsoRecipe::Sm13 { state } => {
+            let hooks = recipes::sm13_hooks()?;
+            (hooks.replay)(cache, state, entry.key, &|h| m.read_blob(h))
+        }
         PsoRecipe::OpenGl { state } => {
+            let hooks = recipes::opengl_hooks()?;
             let pipe = ShaderPipeline::opengl_global().map_err(|e| e.to_string())?;
             let shaders = state.compile(pipe, |h| m.read_blob(h))?;
             let stages = shaders.iter().map(AsRef::as_ref).collect::<Vec<_>>();
-            super::opengl::Program::link_prepared(cache, state, &stages).map(|_| ())
+            (hooks.replay)(cache, state, &stages)
         }
         PsoRecipe::Vulkan { state } => {
-            let hooks = vulkan_pso_hooks()?;
+            let hooks = recipes::vulkan_hooks()?;
             let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
             let shaders = state.compile(pipe, |h| m.read_blob(h))?;
             let stages = shaders.iter().map(AsRef::as_ref).collect::<Vec<_>>();

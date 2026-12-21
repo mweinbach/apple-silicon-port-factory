@@ -1,9 +1,9 @@
-//! Vulkan fences, binary/timeline semaphores, and events backed by `d3d12-metal`'s
-//! `MTLSharedEvent`-based [`d3d12_metal::metal::fence::Fence`].
+//! Vulkan fences, binary/timeline semaphores, and events backed by `metal-core`'s
+//! `MTLSharedEvent`-based [`metal_core::sync::SharedEvent`].
 
-use d3d12_metal::metal::fence::Fence as MtlFence;
+use metal_core::sync::SharedEvent as MtlFence;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTL4CommandQueue, MTLEvent};
+use objc2_metal::MTL4CommandQueue;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -55,7 +55,7 @@ impl VkFenceObj {
         st.submitted = true;
         let v = st.target;
         drop(st);
-        queue.signalEvent_value(ProtocolObject::from_ref(&*self.mtl.ev), v);
+        self.mtl.signal_gpu(queue, v);
     }
 
     fn wait_target(&self) -> Option<u64> {
@@ -206,30 +206,28 @@ impl VkSemaphoreObj {
     }
 
     pub fn enqueue_signal(&self, queue: &ProtocolObject<dyn MTL4CommandQueue>, value: u64) {
-        let ev: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*self.mtl.ev);
         match &self.kind {
             SemaphoreKind::Binary { next_signal } => {
                 let v = next_signal.fetch_add(1, Ordering::AcqRel) + 1;
-                queue.signalEvent_value(ev, v);
+                self.mtl.signal_gpu(queue, v);
             }
             SemaphoreKind::Timeline => {
-                queue.signalEvent_value(ev, value);
+                self.mtl.signal_gpu(queue, value);
             }
         }
     }
 
     pub fn enqueue_wait(&self, queue: &ProtocolObject<dyn MTL4CommandQueue>, value: u64) {
-        let ev: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*self.mtl.ev);
         match &self.kind {
             SemaphoreKind::Binary { next_signal } => {
                 let v = next_signal.load(Ordering::Acquire);
                 if v > 0 {
-                    queue.waitForEvent_value(ev, v);
+                    self.mtl.wait_gpu(queue, v);
                 }
             }
             SemaphoreKind::Timeline => {
                 if value > 0 {
-                    queue.waitForEvent_value(ev, value);
+                    self.mtl.wait_gpu(queue, value);
                 }
             }
         }

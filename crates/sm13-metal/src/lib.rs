@@ -4,8 +4,8 @@
 //! Every call uploads current data and preserves the previous target contents.
 //! Readback follows successful command completion, so LockRect and subsequent
 //! draws observe the same storage even when the render target is a texture.
+#![cfg(any(target_os = "macos", target_os = "ios"))]
 
-use super::{device, pipeline, Device};
 pub use dxil_metal::pso_manifest::sm13::Blend;
 use dxil_metal::{
     hash::{hash128, KeyHasher},
@@ -16,14 +16,14 @@ use dxil_metal::{
     },
     ShaderPipeline, ShaderStage,
 };
+use metal_core::{device, pipeline, Device};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::*;
 use std::ptr::NonNull;
 
 mod portable;
-pub use portable::link_prepared;
-pub(crate) use portable::{expected_key, replay, replay_stage};
+pub use portable::{link_prepared, register_pso_hooks};
 #[cfg(test)]
 mod tests;
 mod upload;
@@ -49,6 +49,7 @@ pub struct Shader {
 
 impl Shader {
     pub fn compile(bytes: &[u8], expected: ShaderStage, optimize: bool) -> Result<Self> {
+        register_pso_hooks();
         if ShaderPipeline::sm13_requires_cache() {
             let artifact = ShaderPipeline::load_sm13(bytes, expected, optimize)
                 .map_err(|e| format!("SM1–3 cache-only or archive-only load: {e}"))?;
@@ -332,72 +333,48 @@ fn draw_inner(
     } else {
         None
     };
-    upload.residency.commit();
-
-    let queue = d.dev.newMTL4CommandQueue().ok_or("Metal 4 command queue")?;
-    let alloc = d.dev.newCommandAllocator().ok_or("Metal 4 allocator")?;
-    let cb = d.dev.newCommandBuffer().ok_or("Metal 4 command buffer")?;
-    cb.beginCommandBufferWithAllocator(&alloc);
-    cb.useResidencySet(&upload.residency);
-    let pass = MTL4RenderPassDescriptor::new();
-    let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-    color.setTexture(Some(&rt));
-    color.setLoadAction(MTLLoadAction::Load);
-    color.setStoreAction(MTLStoreAction::Store);
-    let enc = cb
-        .renderCommandEncoderWithDescriptor(&pass)
-        .ok_or("Metal 4 render encoder")?;
-    enc.setRenderPipelineState(&pso);
-    enc.setViewport(viewport);
-    enc.setScissorRect(scissor);
-    enc.setFrontFacingWinding(MTLWinding::Clockwise);
-    enc.setCullMode(cull);
-    enc.setArgumentTable_atStages(&vertex, MTLRenderStages::Vertex);
-    enc.setArgumentTable_atStages(&pixel, MTLRenderStages::Fragment);
-    let topology = if geometry.strip {
-        MTLPrimitiveType::TriangleStrip
-    } else {
-        MTLPrimitiveType::Triangle
-    };
-    // All fetch ranges and indices were checked before allocating the tables.
-    unsafe {
-        if let Some((addr, count)) = indices {
-            enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferLength(
-                topology,
-                count,
-                MTLIndexType::UInt32,
-                addr,
-                count * 4,
-            );
+    d.run_sync(&upload.residency, "SM1–3", |cb| {
+        let pass = MTL4RenderPassDescriptor::new();
+        let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        color.setTexture(Some(&rt));
+        color.setLoadAction(MTLLoadAction::Load);
+        color.setStoreAction(MTLStoreAction::Store);
+        let enc = cb
+            .renderCommandEncoderWithDescriptor(&pass)
+            .ok_or("Metal 4 render encoder")?;
+        enc.setRenderPipelineState(&pso);
+        enc.setViewport(viewport);
+        enc.setScissorRect(scissor);
+        enc.setFrontFacingWinding(MTLWinding::Clockwise);
+        enc.setCullMode(cull);
+        enc.setArgumentTable_atStages(&vertex, MTLRenderStages::Vertex);
+        enc.setArgumentTable_atStages(&pixel, MTLRenderStages::Fragment);
+        let topology = if geometry.strip {
+            MTLPrimitiveType::TriangleStrip
         } else {
-            enc.drawPrimitives_vertexStart_vertexCount(topology, 0, geometry.vertex_count as usize);
+            MTLPrimitiveType::Triangle
+        };
+        // All fetch ranges and indices were checked before allocating the tables.
+        unsafe {
+            if let Some((addr, count)) = indices {
+                enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferLength(
+                    topology,
+                    count,
+                    MTLIndexType::UInt32,
+                    addr,
+                    count * 4,
+                );
+            } else {
+                enc.drawPrimitives_vertexStart_vertexCount(
+                    topology,
+                    0,
+                    geometry.vertex_count as usize,
+                );
+            }
         }
-    }
-    enc.endEncoding();
-    cb.endCommandBuffer();
-
-    let (tx, rx) = std::sync::mpsc::channel();
-    let block = block2::RcBlock::new(
-        move |feedback: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
-            let error = unsafe { feedback.as_ref() }.error().map(|e| e.to_string());
-            let _ = tx.send(error);
-        },
-    );
-    let opts = MTL4CommitOptions::new();
-    let mut ptr = NonNull::from(&*cb);
-    unsafe {
-        opts.addFeedbackHandler(&*block as *const _ as *mut _);
-        #[cfg(target_os = "ios")]
-        let _submission = crate::lifecycle::enter();
-        #[cfg(target_os = "ios")]
-        crate::lifecycle::track(&opts);
-        queue.commit_count_options(NonNull::from(&mut ptr), 1, &opts);
-    }
-    // Do not drop residency, tables, library objects or uploads on an
-    // arbitrary timeout while the GPU might still be using their addresses.
-    if let Some(error) = rx.recv().map_err(|_| "missing Metal commit feedback")? {
-        return Err(format!("SM1–3 GPU execution failed: {error}"));
-    }
+        enc.endEncoding();
+        Ok(())
+    })?;
     // Upload::target checked the exact BGRA8 footprint before submission.
     unsafe {
         rt.getBytes_bytesPerRow_fromRegion_mipmapLevel(

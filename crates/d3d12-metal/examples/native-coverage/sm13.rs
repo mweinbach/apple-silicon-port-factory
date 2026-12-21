@@ -5,7 +5,7 @@ use crate::{
     requests::Blobs,
     validate::{check_linked, link_error, Validator},
 };
-use d3d12_metal::metal::sm13::link_prepared;
+use sm13_metal::link_prepared;
 use dxil_metal::{
     hash::hash128,
     manifest::{ManifestEntry, ManifestKind},

@@ -15,7 +15,7 @@ pub mod format;
 pub mod format_ext;
 pub mod layout;
 #[cfg(any(target_os = "ios", test))]
-pub mod lifecycle;
+pub use metal_core::lifecycle;
 pub mod mesh;
 pub mod metal;
 pub mod rootsig;

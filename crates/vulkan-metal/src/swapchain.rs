@@ -10,7 +10,7 @@ use crate::format::vk_format_to_mtl;
 use crate::resource::VkImageObj;
 use crate::sync::{VkFenceObj, VkSemaphoreObj};
 use crate::vk::*;
-use d3d12_metal::metal::Device;
+use metal_core::Device;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::CGSize;

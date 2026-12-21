@@ -224,50 +224,7 @@ impl<'a> Upload<'a> {
         &self,
         encode: impl FnOnce(&ProtocolObject<dyn MTL4CommandBuffer>) -> Result<()>,
     ) -> Result<()> {
-        self.resident.commit();
-        let queue = self
-            .device
-            .dev
-            .newMTL4CommandQueue()
-            .ok_or("Metal 4 command queue")?;
-        let alloc = self
-            .device
-            .dev
-            .newCommandAllocator()
-            .ok_or("Metal 4 allocator")?;
-        let cb = self
-            .device
-            .dev
-            .newCommandBuffer()
-            .ok_or("Metal 4 command buffer")?;
-        cb.beginCommandBufferWithAllocator(&alloc);
-        cb.useResidencySet(&self.resident);
-        let result = encode(&cb);
-        cb.endCommandBuffer();
-        result?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let callback = block2::RcBlock::new(
-            move |feedback: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
-                let error = unsafe { feedback.as_ref() }.error().map(|e| e.to_string());
-                let _ = tx.send(error);
-            },
-        );
-        let opts = MTL4CommitOptions::new();
-        let mut ptr = NonNull::from(&*cb);
-        unsafe {
-            opts.addFeedbackHandler(&*callback as *const _ as *mut _);
-            #[cfg(target_os = "ios")]
-            let _submission = crate::lifecycle::enter();
-            #[cfg(target_os = "ios")]
-            crate::lifecycle::track(&opts);
-            queue.commit_count_options(NonNull::from(&mut ptr), 1, &opts);
-        }
-        // Tables contain raw addresses. Keep all allocations, the allocator and
-        // samplers alive until completion, even when execution takes a long time.
-        if let Some(e) = rx.recv().map_err(|_| "missing Metal commit feedback")? {
-            return Err(format!("OpenGL GPU execution failed: {e}"));
-        }
-        Ok(())
+        self.device.run_sync(&self.resident, "OpenGL", encode)
     }
 
     pub fn outputs(&self) -> Vec<(u32, Vec<u8>)> {

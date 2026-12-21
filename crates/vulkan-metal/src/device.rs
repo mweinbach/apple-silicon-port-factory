@@ -14,7 +14,7 @@ use crate::resource::{VkBufferObj, VkImageObj, VkImageViewObj, VkSamplerObj};
 use crate::swapchain::{VkSurfaceObj, VkSwapchainObj};
 use crate::sync::{VkEventObj, VkFenceObj, VkSemaphoreObj};
 use crate::vk::*;
-use d3d12_metal::metal::{device, Device};
+use metal_core::{device, Device};
 use dxil_metal::hash::hash128;
 use objc2_metal::MTLDevice;
 use std::collections::HashSet;

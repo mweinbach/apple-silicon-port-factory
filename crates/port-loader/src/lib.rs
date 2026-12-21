@@ -1954,7 +1954,11 @@ fn run_with_args(mut args: Args, embedded_host: bool, linked_static: bool) -> an
         std::env::set_var("PORT_EXEC_MODE", "static-aot");
     }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    vulkan_metal::register_pso_hooks();
+    {
+        sm13_metal::register_pso_hooks();
+        opengl_metal::register_pso_hooks();
+        vulkan_metal::register_pso_hooks();
+    }
     #[cfg(target_os = "macos")]
     if !embedded_host {
         let exe = vulkan_package::activate(

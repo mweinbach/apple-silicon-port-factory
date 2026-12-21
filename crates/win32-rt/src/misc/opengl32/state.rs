@@ -856,7 +856,7 @@ impl GlContext {
                 // A WGL-only process never creates the D3D device that would
                 // otherwise register the final device archive flush.
                 crate::process::register_exit_hook(
-                    d3d12_metal::metal::pipeline::flush_pso_cache_if_initialized,
+                    metal_core::pipeline::flush_pso_cache_if_initialized,
                 );
                 Default::default()
             }),

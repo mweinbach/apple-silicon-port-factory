@@ -58,9 +58,11 @@ Read these before changing code. Every rule here comes from something that actua
    under `games/alan-wake-2/`.
 
 2. **Never import `objc2-metal` in `win32-rt`.**
-   All Metal 4 calls belong inside `d3d12-metal` (and `dxil-metal` for PSO archives). Even D3D11
-   runs through `d3d12-metal`'s safe Rust types, and Vulkan loads `libMoltenVK.dylib` dynamically.
-   Keeping Metal behind `d3d12-metal` stops COM shims from turning into a tangle of raw Objective-C
+   All Metal 4 calls belong inside `metal-core` (shared primitives), the API backend crates
+   (`d3d12-metal`, `vulkan-metal`, `opengl-metal`, `sm13-metal`), and `dxil-metal` (PSO archives).
+   Even D3D11 runs through `d3d12-metal`'s safe Rust types, and `vulkan-1.dll` defaults to
+   `vulkan-metal` (with optional `PORT_VULKAN_BACKEND=moltenvk` / `PORT_VULKAN_DYLIB`).
+   Keeping Metal behind those crates stops COM shims from turning into a tangle of raw Objective-C
    calls.
 
 3. **Be honest about stubs, errors, and test results.**
@@ -104,9 +106,11 @@ Use this lookup table before you create or edit a file:
 | Missing or broken Win32/CRT/COM/middleware export (`UNIMPLEMENTED foo.dll!Bar`) | `crates/win32-rt/src/` (then run `cargo opsdb -- win32-sync`) |
 | Windowing, AppKit, mouse/keyboard/raw input, XInput, DualSense HID | `crates/win32-rt/src/user32/`, `macos/`, `misc/{xinput1_4,hid,setupapi}.rs` |
 | WASAPI / CoreAudio / `mmdevapi` / `avrt` | `crates/win32-rt/src/audio/`, `misc/{mmdevapi,avrt}.rs` |
+| Shared Metal 4 device, residency set, lifecycle, `SharedEvent`, PSO cache, recipe hooks | `crates/metal-core/` |
 | Direct3D 12 COM shim vs Metal 4 implementation | COM vtables in `crates/win32-rt/src/d3d12/`; Metal 4 + MetalFX in `crates/d3d12-metal/` |
 | Direct3D 11.0/11.1 runtime | `crates/win32-rt/src/d3d11/` (backed by `d3d12-metal` + `dxil-metal`) |
-| Vulkan loader & `VK_KHR_win32_surface` bridge | `crates/win32-rt/src/misc/vulkan_1.rs` (loads `libMoltenVK.dylib`) |
+| Direct3D 8/9 SM 1–3 & desktop OpenGL backends | `crates/sm13-metal/` and `crates/opengl-metal/` (backed by `metal-core` + `dxil-metal`) |
+| Vulkan runtime & `VK_KHR_win32_surface` bridge | Native Metal 4 runtime in `crates/vulkan-metal/`; Win64 bridge in `crates/win32-rt/src/misc/vulkan_1.rs` |
 | Shader translation (DXIL, FXC SM 4/5, SPIR-V, WGSL) or PSO cache | `crates/dxil-metal/` |
 | x86-64 decoder, ARM64/NEON block JIT, `.aot` cache, FH4/SEH unwinding | `crates/x86-runtime/` |
 | PE32+ / .NET metadata parsing | `crates/pe-image/` |

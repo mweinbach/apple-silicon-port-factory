@@ -3,7 +3,7 @@
 use super::{D3DERR_INVALIDCALL, D3DERR_MOREDATA, D3DVIEWPORT9, D3D_OK};
 use crate::types::HRESULT;
 use crate::user32::RECT;
-use d3d12_metal::metal::sm13 as gpu;
+use sm13_metal as gpu;
 use dxil_metal::{native_sm13 as sm, ShaderStage};
 use std::{collections::HashMap, ffi::c_void};
 
@@ -35,7 +35,7 @@ pub fn enable_device() -> bool {
     if !enabled() {
         return false;
     }
-    crate::process::register_exit_hook(d3d12_metal::metal::pipeline::flush_pso_cache_if_initialized);
+    crate::process::register_exit_hook(metal_core::pipeline::flush_pso_cache_if_initialized);
     true
 }
 

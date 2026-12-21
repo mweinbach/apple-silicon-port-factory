@@ -16,7 +16,7 @@ use crate::pipeline::{
 use crate::resource::{VkBufferObj, VkImageObj, VkImageViewObj, VkSamplerObj};
 use crate::sync::VkEventObj;
 use crate::vk::*;
-use d3d12_metal::metal::Device;
+use metal_core::Device;
 use dxil_metal::spirv_metal::vulkan::{self as vk_shader, ResourceKind, StageMetadata};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;

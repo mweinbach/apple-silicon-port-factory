@@ -1,7 +1,7 @@
 //! Native programmable draws. All borrowed COM children below are retained
 //! by Device9State for the duration of the locked draw.
 use super::*;
-use d3d12_metal::metal::sm13 as gpu;
+use sm13_metal as gpu;
 use dxil_metal::{native_sm13 as sm, ShaderStage};
 use sm13::{Draw, Indices, Vertices};
 

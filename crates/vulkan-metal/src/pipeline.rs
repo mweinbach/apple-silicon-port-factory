@@ -4,8 +4,8 @@
 use crate::format::*;
 use crate::resource::VkImageViewObj;
 use crate::vk::*;
-use d3d12_metal::metal::pso_manifest::{self, ExpectedCacheKey, VulkanPsoHooks};
-use d3d12_metal::metal::{device, pipeline as d3d_pipe, Device};
+use metal_core::recipes::{self, ExpectedCacheKey, VulkanHooks};
+use metal_core::{device, pipeline as mc_pipe, Device};
 use dxil_metal::hash::{hash128, KeyHasher};
 use dxil_metal::pso_cache::{self, ComputePipeline, Library, PipelineCache, RenderPipeline};
 use dxil_metal::pso_manifest::{
@@ -161,7 +161,7 @@ pub fn pipeline_key(recipe: &VulkanRecipe, stages: &[&CompiledShader]) -> u128 {
 }
 
 pub fn register_pso_hooks() {
-    pso_manifest::register_vulkan_pso_hooks(VulkanPsoHooks {
+    recipes::register_vulkan_hooks(VulkanHooks {
         expected_key: |recipe, stages| {
             let k = pipeline_key(recipe, stages);
             Ok(if recipe.is_compute() {
@@ -214,15 +214,7 @@ pub fn register_pso_hooks() {
 }
 
 fn exact_library(dev: &Device, shader: &CompiledShader) -> Result<Library, String> {
-    objc2::rc::autoreleasepool(|_| {
-        if let Some(lib) = pso_cache::export_library(&dev.dev, shader).map_err(|e| e.to_string())? {
-            return Ok(lib);
-        }
-        let data = dispatch2::DispatchData::from_bytes(&shader.metallib);
-        dev.dev
-            .newLibraryWithData_error(&data)
-            .map_err(|e| format!("Vulkan Metal library: {e}"))
-    })
+    mc_pipe::exact_library_on(&dev.dev, shader, "Vulkan Metal")
 }
 
 fn link_compute(
@@ -323,14 +315,14 @@ fn link_graphics(
 
     let desc = MTL4RenderPipelineDescriptor::new();
     let vs_lib = exact_library(dev, vs)?;
-    desc.setVertexFunctionDescriptor(Some(&d3d_pipe::function_descriptor(
+    desc.setVertexFunctionDescriptor(Some(&mc_pipe::function_descriptor(
         &vs_lib,
         &vs.function_name,
     )));
     if let Some(f) = fs {
         if !rasterizer_discard {
             let fs_lib = exact_library(dev, f)?;
-            desc.setFragmentFunctionDescriptor(Some(&d3d_pipe::function_descriptor(
+            desc.setFragmentFunctionDescriptor(Some(&mc_pipe::function_descriptor(
                 &fs_lib,
                 &f.function_name,
             )));
@@ -501,7 +493,7 @@ fn compile_stage_live_or_cached(
 
 fn record_recipe_if_live(recipe: &VulkanRecipe, blobs: &[(u128, &[u8])]) {
     if !dxil_metal::cache::source_compilation_disabled() {
-        if let Some(writer) = pso_manifest::global_writer() {
+        if let Some(writer) = recipes::global_writer() {
             if let Err(e) = writer.record_vulkan(recipe, blobs) {
                 log::warn!(target: "vulkan", "Vulkan PSO manifest record: {e}");
             }
@@ -523,7 +515,7 @@ pub unsafe fn create_compute_pipeline(
     };
     let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
     let compiled = compile_stage_live_or_cached(pipe, module, stage, &sref)?;
-    let cache = d3d_pipe::pso_cache()?;
+    let cache = mc_pipe::pso_cache()?;
     let link = || link_compute(dev, cache, &recipe, &compiled);
     let (pso, meta) = if dxil_metal::cache::source_compilation_disabled() {
         pso_cache::run_archive_only(link)
@@ -774,7 +766,7 @@ pub unsafe fn create_graphics_pipeline(
         .map(|(m, r)| compile_stage_live_or_cached(pipe, m, ShaderStage::Fragment, r))
         .transpose()?;
 
-    let cache = d3d_pipe::pso_cache()?;
+    let cache = mc_pipe::pso_cache()?;
     let link = || {
         link_graphics(
             dev,

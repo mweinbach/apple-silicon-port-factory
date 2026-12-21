@@ -1,12 +1,12 @@
-//! Vulkan queue backed by `MTL4CommandQueue`, sharing `d3d12-metal`'s residency
-//! set, `Fence` (`MTLSharedEvent`), and iOS backgrounding `lifecycle` gate.
+//! Vulkan queue backed by `MTL4CommandQueue`, sharing `metal-core`'s residency
+//! set, `SharedEvent` (`MTLSharedEvent`), and iOS backgrounding `lifecycle` gate.
 
 use crate::command::{replay_into_metal, Cmd, SubmissionKeepAlive};
 use crate::swapchain::{copy_swapchain_to_drawable, VkSwapchainObj};
 use crate::sync::{VkFenceObj, VkSemaphoreObj};
 use crate::vk::*;
-use d3d12_metal::metal::fence::Fence as MtlFence;
-use d3d12_metal::metal::Device;
+use metal_core::sync::SharedEvent as MtlFence;
+use metal_core::Device;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
@@ -125,17 +125,15 @@ impl VkQueueObj {
                     self.dev.with_committed_residency(|| {
                         let opts = MTL4CommitOptions::new();
                         #[cfg(target_os = "ios")]
-                        let _submission = d3d12_metal::lifecycle::enter();
+                        let _submission = metal_core::lifecycle::enter();
                         #[cfg(target_os = "ios")]
-                        d3d12_metal::lifecycle::track(&opts);
+                        metal_core::lifecycle::track(&opts);
                         let mut ptr = NonNull::from(&*cb);
                         unsafe {
                             self.mtl.commit_count_options(NonNull::from(&mut ptr), 1, &opts);
                         }
                     });
-                    let ev: &ProtocolObject<dyn MTLEvent> =
-                        ProtocolObject::from_ref(&*self.timeline.ev);
-                    self.mtl.signalEvent_value(ev, seq);
+                    self.timeline.signal_gpu(&self.mtl, seq);
                     self.in_flight.lock().unwrap().push_back(InFlight {
                         seq,
                         allocator,
@@ -179,7 +177,7 @@ impl VkQueueObj {
                     // Unattached/headless CAMetalLayer may yield no drawable; the swapchain
                     // image itself is already rendered and readable on GPU/CPU.
                     #[cfg(target_os = "ios")]
-                    d3d12_metal::lifecycle::presented();
+                    metal_core::lifecycle::presented();
                     results.push(VK_SUCCESS);
                     continue;
                 };
@@ -200,9 +198,9 @@ impl VkQueueObj {
                 self.dev.with_committed_residency(|| {
                     let opts = MTL4CommitOptions::new();
                     #[cfg(target_os = "ios")]
-                    let _submission = d3d12_metal::lifecycle::enter();
+                    let _submission = metal_core::lifecycle::enter();
                     #[cfg(target_os = "ios")]
-                    d3d12_metal::lifecycle::track(&opts);
+                    metal_core::lifecycle::track(&opts);
                     self.mtl.waitForDrawable(md);
                     let mut ptr = NonNull::from(&*cb);
                     unsafe {
@@ -211,10 +209,9 @@ impl VkQueueObj {
                     self.mtl.signalDrawable(md);
                     md.present();
                     #[cfg(target_os = "ios")]
-                    d3d12_metal::lifecycle::presented();
+                    metal_core::lifecycle::presented();
                 });
-                let ev: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*self.timeline.ev);
-                self.mtl.signalEvent_value(ev, seq);
+                self.timeline.signal_gpu(&self.mtl, seq);
                 sc.note_presented(*idx as usize, seq);
                 let mut keep = SubmissionKeepAlive::default();
                 keep.images.push(Arc::clone(img));

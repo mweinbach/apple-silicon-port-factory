@@ -1,14 +1,14 @@
 //! Native Vulkan 1.0–1.3 runtime on Metal 4 (macOS & iOS, zero MoltenVK).
 //!
-//! Shares the exact same underlying infrastructure as Direct3D 12, Direct3D 11,
+//! Shares the exact same [`metal_core`] infrastructure as Direct3D 12, Direct3D 11,
 //! Direct3D 8/9 (SM 1–3), and desktop OpenGL:
-//! - Single Metal 4 [`d3d12_metal::metal::Device`] and `MTLResidencySet`.
-//! - Shared [`d3d12_metal::lifecycle`] iOS foreground/background gate and present signal.
-//! - Shared [`d3d12_metal::metal::pipeline::pso_cache`] (`MTL4Compiler` + `MTL4Archive`).
-//! - Shared [`d3d12_metal::metal::fence::Fence`] (`MTLSharedEvent`) for fences, binary
+//! - Single Metal 4 [`metal_core::Device`] and `MTLResidencySet`.
+//! - Shared [`metal_core::lifecycle`] iOS foreground/background gate and present signal.
+//! - Shared [`metal_core::pipeline::pso_cache`] (`MTL4Compiler` + `MTL4Archive`).
+//! - Shared [`metal_core::sync::SharedEvent`] (`MTLSharedEvent`) for fences, binary
 //!   semaphores, timeline semaphores, and queue timelines.
-//! - Unified [`dxil_metal::ShaderPipeline`] (`.aw2s`), `ManifestKind::Vulkan`, and
-//!   `PsoRecipe::Vulkan` (`records.p2m`), so offline cross-compilation for `ios-26.0`
+//! - Unified [`dxil_metal::ShaderPipeline`] (`.aw2s`), [`metal_core::recipes`],
+//!   `ManifestKind::Vulkan`, and `PsoRecipe::Vulkan` (`records.p2m`), so offline cross-compilation for `ios-26.0`
 //!   and `ios-simulator-26.0` and cold-device `MTL4Archive` prewarming run through the
 //!   same `ShaderCache/` and `ios-bundle` pipeline as every other API.
 #![cfg(any(target_os = "macos", target_os = "ios"))]

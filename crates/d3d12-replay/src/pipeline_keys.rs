@@ -124,6 +124,12 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     precompiled::activate_for_replay(&root, cache.as_deref())
         .context("verify precompiled shader inventory")?;
     let bundle = precompiled::active().context("no active precompiled inventory")?;
+    #[cfg(target_os = "macos")]
+    {
+        sm13_metal::register_pso_hooks();
+        opengl_metal::register_pso_hooks();
+        vulkan_metal::register_pso_hooks();
+    }
     let entries = sealed_recipe_keys().map_err(|e| anyhow!(e))?;
     let index = if cache.is_some() {
         // Activation scopes this directory to the sealed inventory hash.

@@ -6,7 +6,7 @@ use crate::{
     requests::Blobs,
     validate::{link_error, Validator},
 };
-use d3d12_metal::metal::opengl::{pipeline_key, Program};
+use opengl_metal::{pipeline_key, Program};
 use dxil_metal::{
     hash::hash128, manifest::ManifestKind, native::native_target, pso_manifest::OpenGlRecipe,
     spirv_metal::opengl as gl, Error, ShaderProducer, ShaderStage,

@@ -20,6 +20,7 @@ use dxil_metal::pso_cache::PipelineCache;
 use dxil_metal::root_signature::RootSignature;
 use dxil_metal::{CompileOptions, CompiledShader, ShaderPipeline, ShaderStage};
 use objc2::rc::Retained;
+#[cfg(test)]
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::*;
@@ -70,9 +71,12 @@ pub use reflection::{
     MscUsedResource, READS_BUF, READS_TEX,
 };
 
-pub type MtlLibrary = ProtocolObject<dyn MTLLibrary>;
-pub type MtlComputePipeline = ProtocolObject<dyn MTLComputePipelineState>;
-pub type MtlRenderPipeline = ProtocolObject<dyn MTLRenderPipelineState>;
+pub use metal_core::pipeline::{
+    apply_immutable_pipeline_options, flush_pso_cache, flush_pso_cache_if_burst,
+    flush_pso_cache_if_initialized, function_descriptor, library_from_source_with_opts,
+    pso_cache_stats_if_initialized, shader_report_stats_if_initialized, MtlComputePipeline,
+    MtlLibrary, MtlRenderPipeline, PsoRef, ShaderReportStats,
+};
 
 /// Resolve portable render targets with the same assumptions as native
 /// preflight. Live creation checks capabilities on the actual device.
@@ -107,46 +111,15 @@ pub fn portable_graphics_options(
     Ok(graphics::graphics_options(d, &state))
 }
 
-struct Cache(PipelineCache);
-unsafe impl Send for Cache {}
-unsafe impl Sync for Cache {}
-
-static PSO_CACHE: OnceLock<Result<Cache, String>> = OnceLock::new();
-
-/// The process-wide PSO cache (`PORT_PSO_CACHE` / `AW2_PSO_CACHE`, archives per GPU/OS).
+/// The process-wide PSO cache (`PORT_PSO_CACHE` / `AW2_PSO_CACHE`, archives per GPU/OS),
+/// registering D3D12's iOS post-batch library-eviction hook on `metal-core`.
 pub fn pso_cache() -> Result<&'static PipelineCache, String> {
-    PSO_CACHE
-        .get_or_init(|| {
-            let d = super::device().ok_or("no device")?;
-            PipelineCache::from_env(&d.dev)
-                .map(|c| {
-                    if cfg!(target_os = "ios") {
-                        c.set_post_batch_hook(on_ios_pso_batch);
-                    }
-                    Cache(c)
-                })
-                .map_err(|e| format!("PSO cache: {e}"))
-        })
-        .as_ref()
-        .map(|c| &c.0)
-        .map_err(Clone::clone)
+    metal_core::pipeline::register_ios_post_batch_hook(on_ios_pso_batch);
+    metal_core::pipeline::pso_cache()
 }
-
-#[cfg(target_vendor = "apple")]
-fn release_malloc_pressure() {
-    extern "C" {
-        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
-    }
-    unsafe {
-        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
-    }
-}
-
-#[cfg(not(target_vendor = "apple"))]
-fn release_malloc_pressure() {}
 
 /// Invoked automatically on iOS after each mid-frame PSO batch flush + `MTL4Compiler` reset:
-/// evict transient `MTLLibrary` / metallib caches, purge libmalloc magazines, and log footprint.
+/// evict D3D12's transient `MTLLibrary` map and log the D3D12 memory snapshot.
 fn on_ios_pso_batch() {
     let dropped_libs = LIBS_CACHE
         .get()
@@ -157,100 +130,11 @@ fn on_ios_pso_batch() {
             n
         })
         .unwrap_or(0);
-    let dropped_shader_bytes = dxil_metal::ShaderPipeline::trim_memory_if_initialized();
-    release_malloc_pressure();
     log::info!(
         target: "d3d",
-        "pipeline::pso_batch: reset MTL4Compiler, evicted {dropped_libs} MTLLibrary handles and {:.1} MiB of cached metallibs",
-        dropped_shader_bytes as f64 / (1024.0 * 1024.0)
+        "pipeline::pso_batch: evicted {dropped_libs} MTLLibrary handles"
     );
     super::device::log_memory_snapshot("pso-batch");
-}
-
-/// Flush newly compiled pipelines mid-session to an incremental on-disk archive (never wipes
-/// existing archives during a compacting session).
-pub fn flush_pso_cache() {
-    if let Ok(c) = pso_cache() {
-        match c.flush_incremental() {
-            Ok(Some(p)) => log::info!(target: "d3d", "PSO cache: wrote {}", p.display()),
-            Ok(None) => {}
-            Err(e) => log::warn!(target: "d3d", "PSO cache flush: {e}"),
-        }
-    }
-}
-
-/// Flush newly compiled pipelines ONLY if at least `min_compiles` cold compilations
-/// have accumulated since the last flush (avoids losing compiled level PSOs on iOS).
-pub fn flush_pso_cache_if_burst(min_compiles: u64) {
-    if let Some(Ok(c)) = PSO_CACHE.get() {
-        match c.0.flush_if_dirty_compiles(min_compiles) {
-            Ok(Some(p)) => log::info!(target: "d3d", "PSO cache (burst): wrote {}", p.display()),
-            Ok(None) => {}
-            Err(e) => log::warn!(target: "d3d", "PSO cache burst flush: {e}"),
-        }
-    }
-}
-
-/// Final flush at process exit: writes newly compiled pipelines and completes compaction if active.
-/// Safe to invoke from process exit hooks without lazily initializing Metal on non-GPU runs.
-pub fn flush_pso_cache_if_initialized() {
-    if let Some(Ok(c)) = PSO_CACHE.get() {
-        match c.0.flush() {
-            Ok(Some(p)) => {
-                log::info!(target: "d3d", "PSO cache (exit): wrote {}", p.display());
-                super::pso_manifest::note_session_flushed(&c.0);
-            }
-            Ok(None) => {
-                super::pso_manifest::note_session_flushed(&c.0);
-            }
-            Err(e) => log::warn!(target: "d3d", "PSO cache flush (exit): {e}"),
-        }
-    }
-}
-
-/// Plain snapshot of Tier-1 shader converter and Tier-2 Metal 4 PSO cache counters
-/// for boot reports (`port-runner --report-json`). Never lazily initializes Metal or `dxil-metald`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ShaderReportStats {
-    pub tier1_initialized: bool,
-    pub tier1_memory_hits: u64,
-    pub tier1_disk_hits: u64,
-    pub tier1_compiles: u64,
-    pub tier1_failures: u64,
-    pub tier1_compile_ms: u64,
-    pub pso_initialized: bool,
-    pub pso_memory_hits: u64,
-    pub pso_archive_hits: u64,
-    pub pso_compiles: u64,
-    pub pso_failures: u64,
-    pub pso_compile_ms: u64,
-}
-
-/// Snapshot Tier-2 Metal 4 PSO cache stats if initialized (never lazily initializes Metal).
-pub fn pso_cache_stats_if_initialized() -> Option<dxil_metal::pso_cache::PipelineCacheStats> {
-    PSO_CACHE.get().and_then(|r| r.as_ref().ok()).map(|c| c.0.stats())
-}
-
-/// Combined Tier-1 + Tier-2 shader stats snapshot without lazily initializing either subsystem.
-pub fn shader_report_stats_if_initialized() -> ShaderReportStats {
-    let mut s = ShaderReportStats::default();
-    if let Some(t1) = dxil_metal::ShaderPipeline::stats_if_initialized() {
-        s.tier1_initialized = true;
-        s.tier1_memory_hits = t1.memory_hits;
-        s.tier1_disk_hits = t1.disk_hits;
-        s.tier1_compiles = t1.compiles;
-        s.tier1_failures = t1.compile_failures;
-        s.tier1_compile_ms = t1.compile_nanos / 1_000_000;
-    }
-    if let Some(t2) = pso_cache_stats_if_initialized() {
-        s.pso_initialized = true;
-        s.pso_memory_hits = t2.memory_hits;
-        s.pso_archive_hits = t2.archive_hits;
-        s.pso_compiles = t2.compiles;
-        s.pso_failures = t2.failures;
-        s.pso_compile_ms = t2.compile_nanos / 1_000_000;
-    }
-    s
 }
 
 struct Libs(Mutex<HashMap<u128, Retained<MtlLibrary>>>);
@@ -291,17 +175,17 @@ pub fn trim_caches() {
         super::binding::trim_pool_keep(16 << 20)
     };
     let reaped_deferred = super::queue::collect_all();
-    if let Some(Ok(c)) = PSO_CACHE.get() {
+    if let Some(c) = metal_core::pipeline::pso_cache_if_initialized() {
         let res = if cfg!(target_os = "ios") {
-            c.0.flush_and_reset_compiler()
+            c.flush_and_reset_compiler()
         } else {
-            c.0.flush_incremental()
+            c.flush_incremental()
         };
         if let Err(e) = res {
             log::warn!(target: "d3d", "PSO cache flush (trim): {e}");
         }
     }
-    release_malloc_pressure();
+    metal_core::device::release_malloc_pressure();
     log::info!(
         target: "d3d",
         "pipeline::trim_caches (hard={hard_pressure}): evicted {dropped_libs} MTLLibrary handles, {dropped_icbs} idle ICBs, {dropped_rings} ring buffers, {reaped_deferred} deferred drops, and {:.1} MiB of cached metallibs",
@@ -353,48 +237,6 @@ pub fn library(s: &CompiledShader) -> Result<Retained<MtlLibrary>, String> {
 /// targeting Metal 4.1 (`MTLLanguageVersion4_1` / macOS 27).
 pub fn library_from_source(name: &str, source: &str) -> Result<Retained<MtlLibrary>, String> {
     library_from_source_with_opts(name, source, shader_immutable_opt())
-}
-
-/// Like [`library_from_source`], with explicit `fast_math` control (`AW2_SHADER_IMMUTABLE_OPT=1`).
-pub fn library_from_source_with_opts(
-    name: &str,
-    source: &str,
-    fast_math: bool,
-) -> Result<Retained<MtlLibrary>, String> {
-    pso_cache()?
-        .library_from_source_with_opts(name, source, fast_math)
-        .map_err(|e| format!("{e}"))
-}
-
-/// Applies `AW2_SHADER_IMMUTABLE_OPT=1` compile-time options to any `MTL4PipelineDescriptor`.
-pub fn apply_immutable_pipeline_options(desc: &MTL4PipelineDescriptor) {
-    let opts = MTL4PipelineOptions::new();
-    opts.setShaderValidation(if super::device::shader_validation_enabled() {
-        MTLShaderValidation::Enabled
-    } else {
-        MTLShaderValidation::Disabled
-    });
-    opts.setShaderReflection(MTL4ShaderReflection::None);
-    desc.setOptions(Some(&opts));
-}
-
-/// Zero-overhead pipeline state reference: borrows `&self.pso` on the common steady-state path
-/// and holds a cloned `Retained<T>` only after a pipeline has been lazily re-specialized for a
-/// newly created software typed-buffer format.
-pub enum PsoRef<'a, T: ?Sized + objc2::Message> {
-    Borrowed(&'a T),
-    Owned(Retained<T>),
-}
-
-impl<T: ?Sized + objc2::Message> std::ops::Deref for PsoRef<'_, T> {
-    type Target = T;
-    #[inline(always)]
-    fn deref(&self) -> &T {
-        match self {
-            Self::Borrowed(r) => r,
-            Self::Owned(r) => r,
-        }
-    }
 }
 
 /// Computes the initial `air_tbuf` function-constant specialization state for a pipeline built
@@ -496,15 +338,7 @@ pub(crate) fn mix_tbuf_cache_key(
     k.finish()
 }
 
-pub fn function_descriptor(
-    lib: &MtlLibrary,
-    name: &str,
-) -> Retained<MTL4LibraryFunctionDescriptor> {
-    let f = MTL4LibraryFunctionDescriptor::new();
-    f.setName(Some(&NSString::from_str(name)));
-    f.setLibrary(Some(lib));
-    f
-}
+
 
 /// Builds a `MTL4FunctionDescriptor` for `name` in `lib` with explicit function constant
 /// overrides (`(name, MTLDataType, raw_bytes)`), `air_tbuf` software typed-buffer specialization
