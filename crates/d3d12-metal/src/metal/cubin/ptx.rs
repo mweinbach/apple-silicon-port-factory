@@ -5947,8 +5947,23 @@ impl<'f> EmitCtx<'f> {
             let sz: u32 = parse_ptx_int_u64(arg(args, 2, op)?)
                 .ok_or_else(|| format!("{op}: expected constant copy size"))?
                 as u32;
+            if !matches!(sz, 4 | 8 | 16) {
+                return Err(format!("{op}: unsupported cp.async copy size {sz}"));
+            }
+            if mods.contains(&"L2::cache_hint") && args.len() == 4 {
+                return Err(format!("{op}: unsupported L2::cache_hint operand form"));
+            }
             let src_sz = if let Some(s3) = args.get(3) {
-                self.read_val(s3, ValTy::U32)?
+                let raw = s3.trim();
+                let bare = raw.strip_prefix('!').unwrap_or(raw).trim();
+                if self.lookup_reg(bare).is_some_and(|r| r.kind == RegKind::Pred) {
+                    // PTX ISA: optional 4th operand is `ignore-src` (pred): true zero-fills
+                    // without reading `src`; false copies the full `cp-size` bytes.
+                    let ign = self.eval_pred(raw)?;
+                    format!("(({ign}) ? 0u : {sz}u)")
+                } else {
+                    self.read_val(raw, ValTy::U32)?
+                }
             } else {
                 format!("{sz}u")
             };

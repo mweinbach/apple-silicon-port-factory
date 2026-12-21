@@ -712,6 +712,7 @@ fn build_frame_interp_desc(
     b: &NgxParameterBlock,
     create_flags: i64,
     out_size: [u32; 2],
+    context_id: u64,
     first_eval: bool,
 ) -> Option<crate::d3d12::cmdlist::FrameInterpolateDesc> {
     let color = param_ptr(
@@ -780,7 +781,7 @@ fn build_frame_interp_desc(
         || b.ptrs.contains_key("HUDLessColor");
     let ui_composited = ui != 0 && !color_is_hudless;
     Some(crate::d3d12::cmdlist::FrameInterpolateDesc {
-        context_id: 0,
+        context_id,
         output: output as *mut c_void,
         color: color as *mut c_void,
         prev_color: std::ptr::null_mut(),
@@ -1060,7 +1061,7 @@ pub extern "win64" fn NVSDK_NGX_D3D12_EvaluateFeature(
             .lock()
             .unwrap()
             .get(&params)
-            .and_then(|b| build_frame_interp_desc(b, create_flags, out_size, first_eval));
+            .and_then(|b| build_frame_interp_desc(b, create_flags, out_size, context_id, first_eval));
         if let Some(desc) = eval {
             if cmd_list != 0 {
                 unsafe {
@@ -1547,9 +1548,14 @@ mod tests {
             let (denoised, has_temporal) =
                 build_denoised_desc(block, 0, NGX_DLSS_FLAG_DEPTH_INVERTED, true, [2560, 1440], 0, true)
                     .unwrap();
-            let fg =
-                build_frame_interp_desc(block, NGX_DLSS_FLAG_DEPTH_INVERTED, [2560, 1440], true)
-                    .unwrap();
+            let fg = build_frame_interp_desc(
+                block,
+                NGX_DLSS_FLAG_DEPTH_INVERTED,
+                [2560, 1440],
+                ngx_context_id(0x42),
+                true,
+            )
+            .unwrap();
             (denoised, has_temporal, fg)
         };
         assert!(has_temporal);
@@ -1558,6 +1564,7 @@ mod tests {
         assert_eq!(denoised.base.motion_vector_scale, [-1.0, 1.0]);
         assert_eq!(denoised.base.jitter_offset, [0.5, -0.25]);
         assert_eq!(denoised.base.context_id, 0);
+        assert_eq!(fg.context_id, ngx_context_id(0x42));
         assert_eq!(denoised.diffuse_albedo as usize, 0x5000);
         assert_eq!(denoised.specular_albedo as usize, 0x6000);
         assert_eq!(denoised.normal as usize, 0x7000);

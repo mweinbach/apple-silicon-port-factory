@@ -29,7 +29,7 @@ use super::pipeline::{compute_pipeline_from_function_tg, MtlComputePipeline};
 use super::resource::MtlBuffer;
 
 /// Bump whenever `ptx.rs` codegen changes so on-disk PSO archives stay fresh.
-pub(crate) const TRANSLATOR_VERSION: &str = "v14";
+pub(crate) const TRANSLATOR_VERSION: &str = "v15";
 
 const MAX_TEX_SLOTS: usize = 8192;
 const MAX_SURF_SLOTS: usize = 4096;
@@ -3720,5 +3720,54 @@ exit_early:
         let ftz_out = run_ptx_buf(ptx_ftz, "test_ftz", [1, 1, 1], [1, 1, 1], 24, &[]);
         let fv: Vec<u32> = ftz_out.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
         assert_eq!(fv, [1, u32::MAX, 0, 0x8000_0000, 0x0000_0000, 0x8000_0000]);
+
+        // `cp.async` with 4th operand as `ignore-src` predicate (false -> copy, true -> zero-fill
+        // without dereferencing null src) vs integer `src-size`.
+        let ptx_cp = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_cp_pred(.param .u64 out_ptr) {
+    .shared .align 16 .b8 s[48];
+    .reg .pred %p<2>;
+    .reg .u64 %rd<3>;
+    .reg .u32 %r<8>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %r0, 0x11223344;
+    mov.u32 %r1, 0x55667788;
+    mov.u32 %r2, 0x99aabbcc;
+    mov.u32 %r3, 0xddeeff00;
+    st.global.u32 [%rd0+0], %r0;
+    st.global.u32 [%rd0+4], %r1;
+    st.global.u32 [%rd0+8], %r2;
+    st.global.u32 [%rd0+12], %r3;
+    // Pre-fill slot 1 in shared memory with sentinel to verify true `ignore-src` zeroes it.
+    st.shared.u32 [s+16], %r0;
+    st.shared.u32 [s+20], %r1;
+    st.shared.u32 [s+24], %r2;
+    st.shared.u32 [s+28], %r3;
+    st.shared.u32 [s+32], %r0;
+    st.shared.u32 [s+36], %r1;
+    setp.eq.u32 %p0, 0, 1; // false -> copy full 16B
+    setp.eq.u32 %p1, 1, 1; // true  -> zero-fill, do NOT read %rd1 (null)
+    mov.u64 %rd1, 0;
+    cp.async.ca.shared.global [s+0],  [%rd0], 16, %p0;
+    cp.async.ca.shared.global [s+16], [%rd1], 16, %p1;
+    mov.u32 %r4, 4;
+    cp.async.ca.shared.global [s+32], [%rd0], 8, %r4; // src-size=4 -> first 4B copied, next 4B zeroed
+    cp.async.commit_group;
+    cp.async.wait_all;
+    ld.shared.u32 %r5, [s+0];  st.global.u32 [%rd0+16], %r5;
+    ld.shared.u32 %r5, [s+12]; st.global.u32 [%rd0+20], %r5;
+    ld.shared.u32 %r5, [s+16]; st.global.u32 [%rd0+24], %r5;
+    ld.shared.u32 %r5, [s+28]; st.global.u32 [%rd0+28], %r5;
+    ld.shared.u32 %r5, [s+32]; st.global.u32 [%rd0+32], %r5;
+    ld.shared.u32 %r5, [s+36]; st.global.u32 [%rd0+36], %r5;
+    ret;
+}
+"#;
+        let cp_out = run_ptx_buf(ptx_cp, "test_cp_pred", [1, 1, 1], [1, 1, 1], 40, &[]);
+        let cv: Vec<u32> = cp_out[16..40].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(cv, [0x1122_3344, 0xddee_ff00, 0, 0, 0x1122_3344, 0]);
     }
 }
