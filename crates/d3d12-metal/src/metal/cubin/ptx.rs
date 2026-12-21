@@ -6323,17 +6323,33 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn lower_suld(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
-        if !mods.contains(&"2d") || !mods.contains(&"v4") {
+        // `CudaSurfSlot::rw` is `texture2d<float, access::read_write>`, so only
+        // 32-bit unformatted (`suld.b.2d.v4.b32`) and formatted float (`suld.p.2d.v4.f32`)
+        // 2D loads are supported; reject narrower/unmapped element widths instead of
+        // converting decoded floats numerically into integer registers.
+        check_mods(op, mods, |m| {
+            matches!(m, "b" | "p" | "2d" | "v4" | "b32" | "f32" | "zero" | "clamp")
+        })?;
+        let is_byte = mods.contains(&"b");
+        let is_fmt = mods.contains(&"p");
+        if !mods.contains(&"2d")
+            || !mods.contains(&"v4")
+            || (is_byte == is_fmt)
+            || (is_byte && !mods.contains(&"b32"))
+            || (is_fmt && !mods.contains(&"f32"))
+        {
             return Err(format!("unsupported suld form {op}"));
         }
         let ds = parse_vec_operands(arg(args, 0, op)?)?;
         let (handle_op, coord_op) = split_tex_bracket(arg(args, 1, op)?)?;
         let coords = parse_vec_operands(coord_op)?;
+        if ds.len() != 4 || coords.len() != 2 {
+            return Err(format!("{op}: expected 4 destinations and 2 coordinates"));
+        }
         let h = self.read_val(handle_op, ValTy::U64)?;
         let bx = self.read_val(coords[0], ValTy::S32)?;
         let y = self.read_val(coords[1], ValTy::S32)?;
         let tv = self.next_tmp("sl");
-        let is_byte = mods.contains(&"b");
         let px = if is_byte { format!("(({bx}) >> 4)") } else { bx };
         let clamp = mods.contains(&"clamp");
         let mut out = format!("float4 {tv} = ptx_suld_2d(_objs, {h}, {px}, {y}, {clamp}); ");

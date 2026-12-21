@@ -3769,5 +3769,21 @@ exit_early:
         let cp_out = run_ptx_buf(ptx_cp, "test_cp_pred", [1, 1, 1], [1, 1, 1], 40, &[]);
         let cv: Vec<u32> = cp_out[16..40].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
         assert_eq!(cv, [0x1122_3344, 0xddee_ff00, 0, 0, 0x1122_3344, 0]);
+
+        // Reject narrower/unmapped `suld` forms whose binary layout `texture2d<float>` cannot preserve.
+        for bad_suld in [
+            "suld.b.2d.v4.b16.zero {%rs0, %rs1, %rs2, %rs3}, [%rd0, {%r0, %r1}];",
+            "suld.b.2d.v4.b8.zero  {%rs0, %rs1, %rs2, %rs3}, [%rd0, {%r0, %r1}];",
+            "suld.b.2d.v4.b32.trap {%r0, %r1, %r2, %r3}, [%rd0, {%r0, %r1}];",
+            "suld.p.2d.v4.u32.zero {%r0, %r1, %r2, %r3}, [%rd0, {%r0, %r1}];",
+        ] {
+            let p = format!(
+                ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() {{ .reg .b16 %rs<4>; .reg .b32 %r<4>; .reg .u64 %rd0; {bad_suld} ret; }}\n"
+            );
+            assert!(
+                ptx::translate_entry_with_opts(&p, Some("e"), &ptx::TranslateOpts::default()).is_err(),
+                "expected rejection for {bad_suld}"
+            );
+        }
     }
 }
