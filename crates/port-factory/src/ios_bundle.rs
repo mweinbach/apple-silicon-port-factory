@@ -480,16 +480,11 @@ pub fn render_xcodegen_spec(
             }
         }
     }
-    if let Some(gd) = game_dir {
+    let licenses = game_toml.with_file_name("Licenses");
+    for dir in [Some(licenses.as_path()), game_dir, shader_cache_dir].into_iter().flatten() {
         resources.push(format!(
             "      - path: \"{}\"\n        type: folder\n        buildPhase: resources",
-            gd.display()
-        ));
-    }
-    if let Some(sc) = shader_cache_dir {
-        resources.push(format!(
-            "      - path: \"{}\"\n        type: folder\n        buildPhase: resources",
-            sc.display()
+            dir.display()
         ));
     }
     format!(
@@ -1897,6 +1892,7 @@ args = "-lang=en -epicuserid=Default-Epic-User --secret=private-secret"
             crate::static_aot::builtin_link::FLAGS.join(",")
         )));
         assert!(yaml.contains("foo.dll.aot.o"));
+        assert!(yaml.contains("/workspace/out/Licenses\"\n        type: folder"));
         assert!(yaml.contains("aarch64-apple-ios/release"));
         assert!(yaml.contains("INFOPLIST_FILE: \"/workspace/out/Info.plist\""));
         assert!(!yaml.contains("CODE_SIGN_ENTITLEMENTS"));
