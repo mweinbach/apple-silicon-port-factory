@@ -648,13 +648,15 @@ unsafe fn run_present_dlssg(
     } else {
         produced
     };
-    if close_hr == S_OK && !cubin_failed && (produced > 0 || (job.use_real_dll && !dll_failed)) {
+    let submitted =
+        close_hr == S_OK && !cubin_failed && (produced > 0 || (job.use_real_dll && !dll_failed));
+    if submitted {
         super::queue::submit_one_list(queue, list);
         super::cs::flush();
     }
 
     if produced == 0 {
-        st.fg.slots[si].token = (st.sc.queue.flush_timeline(), 0);
+        st.fg.slots[si].token = if submitted { (st.sc.queue.flush_timeline(), 0) } else { (0, 0) };
         crate::slstub::record_dlssg_presented(job.vp_id, 1);
         return None;
     }
@@ -682,10 +684,15 @@ unsafe fn run_present_dlssg(
     };
 
     let mut last_tok = (0u64, 0u64);
+    let mut presented = 0usize;
     for &out_ptr in &outs[..produced] {
         if let Some(arc) = super::cmdlist::resource_arc(out_ptr) {
             match st.sc.present_aux_resource(&arc, min_dur) {
-                Ok(tok) => last_tok = tok,
+                Ok(tok) => {
+                    last_tok.0 = last_tok.0.max(tok.0);
+                    last_tok.1 = last_tok.1.max(tok.1);
+                    presented += 1;
+                }
                 Err(e) => {
                     static LOGGED_AUX_ERR: AtomicBool = AtomicBool::new(false);
                     if !LOGGED_AUX_ERR.swap(true, Ordering::Relaxed) {
@@ -698,9 +705,18 @@ unsafe fn run_present_dlssg(
             }
         }
     }
+    // Always keep a main-queue completion token when `list` was submitted so a
+    // failed (or headless) auxiliary present never lets `reset_allocator` reuse
+    // this ring slot while the frame-generation dispatch is still in flight.
+    if submitted && last_tok.0 == 0 {
+        last_tok.0 = st.sc.queue.flush_timeline();
+    }
     st.fg.slots[si].token = last_tok;
-    st.fg.total_generated += produced as u64;
-    crate::slstub::record_dlssg_presented(job.vp_id, (produced as u32) + 1);
+    st.fg.total_generated += presented as u64;
+    crate::slstub::record_dlssg_presented(job.vp_id, (presented as u32) + 1);
+    if presented == 0 {
+        return None;
+    }
     // Return `Some(1e-6)` even when pacing is disabled so the real frame stays
     // on the synchronous FIFO present path right behind the generated frames.
     Some(min_dur.unwrap_or(1e-6))
