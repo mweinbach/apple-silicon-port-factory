@@ -61,4 +61,5 @@ pub mod win32_db;
 
 mod launcher_metadata;
 pub mod runtime_sdk;
+pub mod updates;
 pub mod setup;

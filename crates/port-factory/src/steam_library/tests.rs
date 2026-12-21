@@ -1005,6 +1005,7 @@ fn copy_game_payload_produces_bundle_passing_external_symlinks_check() {
         true,
     )
     .unwrap();
+    crate::bundle_common::stage_licenses(Path::new("../.."), &resources_dir).unwrap();
     codesign_macos_target(&app_dir, &sign_opts, Some(&ent_path), true).unwrap();
 
     // Fresh `--copy-game` bundle must pass `game_payload`, `external_symlinks`, `codesign`,
@@ -1016,6 +1017,10 @@ fn copy_game_payload_produces_bundle_passing_external_symlinks_check() {
             .find(|c| c.name == name)
             .map(|c| (c.status, c.detail.clone()))
     };
+    assert_eq!(
+        check_status(&report, "licenses").map(|(s, _)| s),
+        Some(BundleCheckStatus::Pass)
+    );
     assert_eq!(
         check_status(&report, "game_payload").map(|(s, _)| s),
         Some(BundleCheckStatus::Pass)

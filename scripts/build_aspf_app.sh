@@ -1,6 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
+source "$root/scripts/aspf_common.sh"
+version=0.1.0
+build_number=
+update_url=
+ios=auto
 pkg=$root/macos/ASPF
 out=$root/out/apps/ASPF.app
 config=release
@@ -8,12 +13,16 @@ identity=-
 sdk=
 mode=
 usage() {
-    echo "Usage: $0 (--runtime-sdk DIR | --build-runtime-sdk | --skip-runtime) [--debug] [--out PATH.app] [--sign IDENTITY]" >&2
+    echo "Usage: $0 (--runtime-sdk DIR | --build-runtime-sdk | --skip-runtime) [--version SEMVER] [--build-number N] [--update-url HTTPS] [--no-ios] [--debug] [--out PATH.app] [--sign IDENTITY]" >&2
     exit 2
 }
 while (( $# )); do
     case "$1" in
         --out) out=$2; shift ;;
+        --version) version=$2; shift ;;
+        --build-number) build_number=$2; shift ;;
+        --update-url) update_url=$2; shift ;;
+        --no-ios) ios=no ;;
         --debug) config=debug ;;
         --sign) identity=$2; shift ;;
         --runtime-sdk|--build-runtime-sdk|--skip-runtime)
@@ -25,6 +34,11 @@ while (( $# )); do
     shift
 done
 [[ -n "$mode" && "$out" == *.app && "$out" != -* && ! -L "$out" ]] || usage
+check_version "$version"
+short=${version%%[-+]*}
+build_number=${build_number:-$short}
+[[ "$build_number" =~ ^[0-9]+([.][0-9]+){0,2}$ ]] || usage
+[[ -z "$update_url" || "$update_url" == https://* ]] || usage
 if [[ -e "$out" ]]; then
     [[ $(plutil -extract CFBundleIdentifier raw "$out/Contents/Info.plist") == com.portfactory.ASPF ]] || usage
 fi
@@ -39,8 +53,15 @@ if [[ "$mode" == --skip-runtime ]]; then
 else
     if [[ "$mode" == --build-runtime-sdk ]]; then
         sdk=$stage/Runtime
-        "$root/scripts/build_runtime_sdk.sh" "$sdk"
+        flags=(--version "$version")
+        if [[ "$ios" == no ]]; then
+            flags+=(--without-ios)
+        elif [[ -d "$(rustc --print target-libdir --target aarch64-apple-ios)" ]]; then
+            flags+=(--with-ios)
+        fi
+        "$root/scripts/build_runtime_sdk.sh" "${flags[@]}" "$sdk"
     fi
+    reject_msc "$sdk"
     "$sdk/bin/port-factory" sdk-verify "$sdk" --json
     cp -cR "$sdk/." "$resources/Runtime" || {
         rm -rf "$resources/Runtime"
@@ -58,12 +79,37 @@ strip -S "$app/Contents/MacOS/ASPF"
 cp "$pkg/Resources/Info.plist" "$app/Contents/"
 swift "$pkg/Scripts/generate_icon.swift" "$stage/AppIcon.iconset"
 iconutil -c icns "$stage/AppIcon.iconset" -o "$resources/AppIcon.icns"
-plutil -lint "$app/Contents/Info.plist"
-if LC_ALL=C grep -raqF -e "$root/" -e "$HOME/" "$app"; then
-    echo "Local build path in product. Rebuild the SDK with scripts/build_runtime_sdk.sh." >&2
-    exit 1
+plist=$app/Contents/Info.plist
+plutil -replace CFBundleShortVersionString -string "$short" "$plist"
+plutil -replace CFBundleVersion -string "$build_number" "$plist"
+plutil -insert ASPFVersion -string "$version" "$plist"
+if [[ -n "$update_url" ]]; then plutil -insert ASPFUpdateURL -string "$update_url" "$plist"; fi
+runtime=$resources/Runtime
+license_root=$root
+if [[ -d "$runtime" ]]; then license_root=$runtime/licenses; fi
+mkdir -p "$resources/Licenses"
+for name in "${licenses[@]}"; do cp "$license_root/$name" "$resources/Licenses/"; done
+reject_msc "$app"
+sign=(codesign --force --sign "$identity")
+if [[ "$identity" != - ]]; then sign+=(--options runtime --timestamp); fi
+if [[ -d "$runtime" ]]; then
+    find "$runtime" -type f -print0 > "$stage/files"
+    while IFS= read -r -d '' item; do
+        case "$(file -b "$item")" in
+            *Mach-O*executable*|*Mach-O*"dynamically linked shared library"*) ;;
+            *) continue ;;
+        esac
+        if [[ "$item" == "$runtime/bin/port-runner" ]]; then
+            "${sign[@]}" --entitlements "$pkg/Resources/Runner.entitlements" "$item"
+        else
+            "${sign[@]}" "$item"
+        fi
+        codesign --verify --strict "$item"
+    done < "$stage/files"
+    "$runtime/bin/port-factory" sdk-refresh-manifest "$runtime" --json
 fi
-codesign --force --sign "$identity" "$app"
-codesign --verify --deep --strict "$app"
+"${sign[@]}" --entitlements "$pkg/Resources/ASPF.entitlements" "$app/Contents/MacOS/ASPF"
+"${sign[@]}" --entitlements "$pkg/Resources/ASPF.entitlements" "$app"
+verify_aspf "$app"
 swift "$pkg/Scripts/publish.swift" "$app" "$out"
 echo "Built $out"

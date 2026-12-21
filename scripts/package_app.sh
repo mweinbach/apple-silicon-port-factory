@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Legacy development-only script. Never distribute local game or MSC payloads.
 # Package a self-contained Alan Wake 2 macOS application bundle (`Alan Wake 2.app`):
 # - `Contents/MacOS/AlanWake2`: native Apple Silicon (arm64) AOT runtime by default
 #   (all 244,795 AOT-compiled Rust functions, 38 native Win32/middleware builtins,
@@ -17,6 +18,7 @@
 #   ./scripts/package_app.sh [--copy-to /Volumes/MySSD] [--symlink-game] [--bundle-msc]
 set -euo pipefail
 
+BUNDLE_ID="${BUNDLE_ID:-com.portfactory.local.alanwake2}"
 COPY_TO="${AW2_COPY_TO:-}"
 SYMLINK_GAME="${AW2_SYMLINK_GAME:-0}"
 BUNDLE_MSC=0
@@ -70,6 +72,8 @@ echo "[3/6] Creating 'Alan Wake 2.app' bundle structure ($APP_ARCH)..."
 rm -rf "$CONTENTS_DIR/_CodeSignature" "$MACOS_DIR" "$FRAMEWORKS_DIR"
 mkdir -p "$MACOS_DIR" "$FRAMEWORKS_DIR" "$RESOURCES_DIR"
 
+mkdir -p "$RESOURCES_DIR/Licenses"
+cp LICENSE-LGPL-2.1 LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "$RESOURCES_DIR/Licenses/"
 cat > "$CONTENTS_DIR/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -84,7 +88,7 @@ cat > "$CONTENTS_DIR/Info.plist" << EOF
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.remedy.AlanWake2.macos</string>
+    <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -98,7 +102,7 @@ cat > "$CONTENTS_DIR/Info.plist" << EOF
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.games</string>
     <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
+    <string>27.0</string>
     <key>LSArchitecturePriority</key>
     <array>
         <string>${FIRST_ARCH}</string>
@@ -219,8 +223,8 @@ do
     if [[ -n "$cand" && -f "$cand" ]]; then
         cp -p "$cand" "$FRAMEWORKS_DIR/libdxilconv.dylib"
         chmod 755 "$FRAMEWORKS_DIR/libdxilconv.dylib"
-        vtool -set-build-version macos 14.0 27.2 -replace -output "$FRAMEWORKS_DIR/libdxilconv.dylib" "$FRAMEWORKS_DIR/libdxilconv.dylib" 2>/dev/null || true
-        echo "  Bundled libdxilconv.dylib from $cand (minos set to 14.0)"
+        vtool -set-build-version macos 27.0 27.2 -replace -output "$FRAMEWORKS_DIR/libdxilconv.dylib" "$FRAMEWORKS_DIR/libdxilconv.dylib" 2>/dev/null || true
+        echo "  Bundled libdxilconv.dylib from $cand (minos set to 27.0)"
         break
     fi
 done

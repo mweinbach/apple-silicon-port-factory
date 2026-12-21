@@ -86,7 +86,7 @@ fn main() {
     let canonical = canonical_command_name(cmd);
 
     let res = roots.and_then(|_| match cmd {
-        "sdk-info" | "sdk-verify" | "setup-check" | "install-msc" => {
+        "check-updates" | "sdk-install-update" | "sdk-refresh-manifest" | "sdk-info" | "sdk-verify" | "setup-check" | "install-msc" => {
             port_factory::runtime_command(cmd, rest)
         }
         "sync" => db::cmd_sync(rest),

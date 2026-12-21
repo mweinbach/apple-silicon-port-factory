@@ -61,13 +61,13 @@ struct PortFactoryClient: Sendable {
             {
                 try identifier(args.dropFirst(2).first ?? "")
             }
-        } else if !["setup-check", "sdk-info", "ios-devices", "ios-identities", "bundles"].contains(op) {
+        } else if !["check-updates", "sdk-install-update", "setup-check", "sdk-info", "ios-devices", "ios-identities", "bundles"].contains(op) {
             try identifier(args.dropFirst().first ?? "")
         }
         if op == "bundle-export" { try identifier(args.dropFirst(2).first ?? "") }
         for (index, arg) in args.enumerated()
         where [
-            "--device", "--account", "--user", "--steam-id", "--dlc", "--branch", "--team", "--dir", "--out",
+            "--archive", "--sha256", "--manifest-url", "--app-version", "--device", "--account", "--user", "--steam-id", "--dlc", "--branch", "--team", "--dir", "--out",
             "--store", "--from-mac-capture", "--moltenvk",
         ].contains(arg) {
             try identifier(args.dropFirst(index + 1).first ?? "")

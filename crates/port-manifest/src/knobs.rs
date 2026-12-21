@@ -4551,6 +4551,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["win32-rt"],
     },
     KnobSpec {
+        name: "PORT_UPDATE_URL",
+        aliases: &[],
+        kind: KnobType::String,
+        default: "",
+        description: "HTTPS URL of the ASPF release manifest.",
+        affects_aot_key: false,
+        crates: &["port-factory"],
+    },
+    KnobSpec {
         name: "PORT_RUNTIME_SDK",
         aliases: &[],
         kind: KnobType::Path,

@@ -56,7 +56,9 @@ pub fn usage() -> ! {
          x86-64 -> ARM64 Ops Database Commands:\n\
            sync [--tsv PATH]                    Export canonical x86-64 -> ARM64 ops catalog to TSV\n\
            sdk-info | setup-check [--runtime-sdk DIR] [--json]\n\
-           sdk-verify DIR [--json]\n\
+           sdk-verify | sdk-refresh-manifest DIR [--json]\n\
+           check-updates [--manifest-url HTTPS | --manifest-file PATH] [--app-version VERSION] [--runtime-sdk DIR] [--json]\n\
+           sdk-install-update --archive FILE --sha256 HEX [--dest DIR] [--json]\n\
            install-msc PKG [--dest DIR] [--json]\n\
            stats [--json]                       Print summary statistics of the x86-64 -> ARM64 database\n\
            list [--category CAT] [--search STR] List translated op families and their ARM64 patterns\n\
@@ -246,6 +248,29 @@ pub fn runtime_command(cmd: &str, args: &[String]) -> Result<i32> {
     let data = match (cmd, args.as_slice()) {
         ("setup-check", []) => port_factory::setup::check(selected_root()),
         ("sdk-info", []) => runtime_sdk::info(&selected_root()?)?,
+        ("sdk-refresh-manifest", [dir]) => runtime_sdk::refresh(dir.as_ref())?,
+        ("check-updates" | "sdk-install-update", options) => {
+            let mut values = std::collections::BTreeMap::new();
+            for pair in options.chunks(2) {
+                let [key, value] = pair else { return Err(usage_err("missing option value")); };
+                if values.insert(*key, *value).is_some() {
+                    return Err(usage_err(format!("duplicate {key}")));
+                }
+            }
+            if cmd == "check-updates" {
+                let app = values.remove("--app-version").unwrap_or(env!("CARGO_PKG_VERSION"));
+                let url = values.remove("--manifest-url");
+                let file = values.remove("--manifest-file");
+                if !values.is_empty() { return Err(usage_err("invalid check-updates option")); }
+                port_factory::updates::check(&selected_root()?, app, url, file)?
+            } else {
+                let archive = values.remove("--archive").ok_or_else(|| usage_err("missing --archive"))?;
+                let hash = values.remove("--sha256").ok_or_else(|| usage_err("missing --sha256"))?;
+                let dest = values.remove("--dest").map(std::path::Path::new);
+                if !values.is_empty() { return Err(usage_err("invalid sdk-install-update option")); }
+                port_factory::updates::install(archive.as_ref(), hash, dest)?
+            }
+        }
         ("sdk-verify", [dir]) => {
             let root = PathBuf::from(dir);
             if !runtime_sdk::is_sdk(&root) {

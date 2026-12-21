@@ -1357,6 +1357,7 @@ fn package_macos_game_bundle(
     fs::create_dir_all(&macos_dir)?;
     fs::create_dir_all(&frameworks_dir)?;
     fs::create_dir_all(&resources_dir)?;
+    crate::bundle_common::stage_licenses(workspace_root, &resources_dir)?;
     fs::create_dir_all(&shader_cache_dir)?;
     fs::create_dir_all(&aot_cache_dir)?;
     fs::create_dir_all(&aot_dir)?;

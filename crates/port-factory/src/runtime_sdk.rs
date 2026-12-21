@@ -2,7 +2,7 @@
 use crate::bundle_codesign::{hex_encode, sha256_file};
 use anyhow::{bail, ensure, Context, Result};
 use dxil_metal::native::{recorded_native_namespace, COMPILER_ID, SDK_SHADER_ABI};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -76,17 +76,17 @@ pub fn resolve(sdk: Option<PathBuf>, workspace: Option<PathBuf>) -> Result<PathB
     )
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct File {
     size: u64,
     sha256: String,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Manifest {
     schema_version: u32,
     pub sdk_version: String,
     git_commit: String,
-    shader_namespace: String,
+    pub shader_namespace: String,
     native_compiler_id: String,
     metal_toolchain_id: String,
     min_macos: String,
@@ -96,13 +96,13 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    fn read(root: &Path) -> Result<Self> {
+    pub(crate) fn read(root: &Path) -> Result<Self> {
         let bytes = fs::read(root.join(MANIFEST))
             .with_context(|| format!("reading {MANIFEST} in {}", root.display()))?;
         let m: Self = serde_json::from_slice(&bytes).context("invalid sdk-manifest.json")?;
         ensure!(
             m.schema_version == 1
-                && !m.sdk_version.is_empty()
+                && semver::Version::parse(&m.sdk_version).is_ok()
                 && m.git_commit.len() == 40
                 && m.git_commit.bytes().all(|c| c.is_ascii_hexdigit())
                 && m.min_macos == "27.0"
@@ -118,14 +118,19 @@ impl Manifest {
         Ok(m)
     }
     fn check(&self, name: &str, path: &Path) -> Result<()> {
-        let f = self
-            .files
+        self.files
             .get(name)
-            .with_context(|| format!("missing Runtime SDK inventory entry {name}"))?;
+            .with_context(|| format!("missing Runtime SDK inventory entry {name}"))?
+            .check(name, path)
+    }
+}
+
+impl File {
+    fn check(&self, name: &str, path: &Path) -> Result<()> {
         ensure!(
-            f.size > 0
-                && path.metadata()?.len() == f.size
-                && hex_encode(&sha256_file(path)?) == f.sha256,
+            self.size > 0
+                && path.metadata()?.len() == self.size
+                && hex_encode(&sha256_file(path)?) == self.sha256,
             "Runtime SDK size or SHA-256 mismatch for {name}"
         );
         Ok(())
@@ -175,46 +180,69 @@ fn check_abi(file: &Path, target: &str) -> Result<()> {
 }
 
 pub fn verify(root: &Path) -> Result<Manifest> {
+    validate(root, false)
+}
+
+pub fn refresh(root: &Path) -> Result<Value> {
+    let m = validate(root, true)?;
+    let mut temp = tempfile::NamedTempFile::new_in(root)?;
+    serde_json::to_writer_pretty(&mut temp, &m)?;
+    temp.as_file()
+        .set_permissions(fs::metadata(root.join(MANIFEST))?.permissions())?;
+    temp.persist(root.join(MANIFEST))?;
+    Ok(
+        json!({"sdk_version":m.sdk_version, "files":m.files.len(), "shader_namespace":m.shader_namespace}),
+    )
+}
+
+const REQUIRED: &[&str] = &[
+    "bin/d3d12-replay",
+    "bin/vulkan-program",
+    "bin/vulkan-store",
+    "bin/native-coverage",
+    "bin/standalone-coverage",
+    "bin/vulkan-coverage",
+    "bin/portable_selection",
+    "bin/shader_inputs",
+    "bin/port-factory",
+    "bin/port-runner",
+    "bin/port-game-launcher",
+    "bin/dxil-metald",
+    "db/win32_apis.tsv",
+    "db/ops_x86_to_arm64.tsv",
+    "db/isa_coverage.tsv",
+    "db/wine12_exports.tsv",
+    "db/shader_formats.tsv",
+    "db/game_profiles.tsv",
+    "db/compatibility.tsv",
+    "db/stub_inventory.tsv",
+    "ios/PortHost/PortHost.xcodeproj/project.pbxproj",
+    "ios/PortHost/Info.plist",
+    "ios/PortHost/PortHost.entitlements",
+    "ios/PortHost/PortHost-Bridging-Header.h",
+    "ios/PortHost/PortHostApp.swift",
+    "ios/PortHost/MetalSurfaceView.swift",
+    "ios/PortHost/KeyboardBridge.swift",
+    "ios/PortHost/PhoneHaptics.swift",
+    "ios/PortHost/TouchOverlayView.swift",
+    "licenses/LICENSE-LGPL-2.1",
+    "licenses/LICENSE-MIT",
+    "licenses/LICENSE-APACHE",
+    "licenses/THIRD_PARTY_NOTICES.md",
+];
+
+fn validate(root: &Path, refresh: bool) -> Result<Manifest> {
     let root = root.canonicalize()?;
-    let m = Manifest::read(&root)?;
-    for name in [
-        "bin/d3d12-replay",
-        "bin/vulkan-program",
-        "bin/vulkan-store",
-        "bin/native-coverage",
-        "bin/standalone-coverage",
-        "bin/vulkan-coverage",
-        "bin/portable_selection",
-        "bin/shader_inputs",
-        "bin/port-factory",
-        "bin/port-runner",
-        "bin/port-game-launcher",
-        "bin/dxil-metald",
-        "db/win32_apis.tsv",
-        "db/ops_x86_to_arm64.tsv",
-        "db/isa_coverage.tsv",
-        "db/wine12_exports.tsv",
-        "db/shader_formats.tsv",
-        "db/game_profiles.tsv",
-        "db/compatibility.tsv",
-        "db/stub_inventory.tsv",
-        "ios/PortHost/PortHost.xcodeproj/project.pbxproj",
-        "ios/PortHost/Info.plist",
-        "ios/PortHost/PortHost.entitlements",
-        "ios/PortHost/PortHost-Bridging-Header.h",
-        "ios/PortHost/PortHostApp.swift",
-        "ios/PortHost/MetalSurfaceView.swift",
-        "ios/PortHost/KeyboardBridge.swift",
-        "ios/PortHost/PhoneHaptics.swift",
-        "ios/PortHost/TouchOverlayView.swift",
-        "licenses/LICENSE-LGPL-2.1",
-    ] {
+    let mut m = Manifest::read(&root)?;
+    for &name in REQUIRED {
         ensure!(
             m.files.contains_key(name),
             "missing required SDK entry {name}"
         );
     }
-    crate::compatibility::validate_catalog(&fs::read_to_string(root.join("db/compatibility.tsv"))?)?;
+    crate::compatibility::validate_catalog(&fs::read_to_string(
+        root.join("db/compatibility.tsv"),
+    )?)?;
     ensure!(
         m.files
             .keys()
@@ -238,6 +266,12 @@ pub fn verify(root: &Path) -> Result<Manifest> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let file = entry.path();
+            ensure!(
+                !entry
+                    .file_name()
+                    .eq_ignore_ascii_case("libmetalirconverter.dylib"),
+                "Apple Metal Shader Converter cannot be redistributed in Runtime"
+            );
             if entry.file_type()?.is_dir() {
                 pending.push(file);
                 continue;
@@ -252,15 +286,22 @@ pub fn verify(root: &Path) -> Result<Manifest> {
             );
         }
     }
-    for name in m.files.keys() {
+    for (name, record) in &mut m.files {
         let file = root.join(name);
         ensure!(
-            name.split('/').all(|p| !matches!(p, "" | "." | ".."))
+            name != MANIFEST
+                && name.split('/').all(|p| !matches!(p, "" | "." | ".."))
                 && file.is_file()
                 && file.canonicalize()? == file,
             "missing or invalid Runtime SDK file {name}"
         );
-        m.check(name, &file)?;
+        if refresh {
+            record.size = file.metadata()?.len();
+            ensure!(record.size > 0, "empty SDK file {name}");
+            record.sha256 = hex_encode(&sha256_file(&file)?);
+        } else {
+            record.check(name, &file)?;
+        }
         let bin = name.starts_with("bin/");
         if bin {
             #[cfg(target_os = "macos")]
@@ -300,14 +341,12 @@ pub fn verify(root: &Path) -> Result<Manifest> {
 pub fn info(root: &Path) -> Result<Value> {
     if is_sdk(root) {
         let m = verify(root)?;
-        Ok(
-            json!({
-                "mode": "sdk", "path": root, "verified": true,
-                "sdk_version": m.sdk_version, "git_commit": m.git_commit,
-                "shader_namespace": m.shader_namespace, "native_compiler_id": m.native_compiler_id,
-                "targets": m.targets, "files": m.files.len()
-            }),
-        )
+        Ok(json!({
+            "mode": "sdk", "path": root, "verified": true,
+            "sdk_version": m.sdk_version, "git_commit": m.git_commit,
+            "shader_namespace": m.shader_namespace, "native_compiler_id": m.native_compiler_id,
+            "targets": m.targets, "files": m.files.len()
+        }))
     } else {
         use dxil_metal::spirv_metal::{MetalTarget, MetalToolchain};
         let tools = MetalToolchain::discover(MetalTarget::macos(27, 0))
@@ -320,15 +359,13 @@ pub fn info(root: &Path) -> Result<Value> {
             .ok()
             .filter(|v| v.status.success())
             .map(|v| String::from_utf8_lossy(&v.stdout).trim().to_owned());
-        Ok(
-            json!({
-                "mode": "workspace", "path": root, "verified": false, "targets": [],
-                "git_commit": commit, "sdk_version": env!("CARGO_PKG_VERSION"),
-                "native_compiler_id": COMPILER_ID,
-                "metal_toolchain_id": tools.map(|v|format!("{v:032x}")),
-                "shader_namespace": tools.map(|v| recorded_native_namespace(COMPILER_ID,v))
-            }),
-        )
+        Ok(json!({
+            "mode": "workspace", "path": root, "verified": false, "targets": [],
+            "git_commit": commit, "sdk_version": env!("CARGO_PKG_VERSION"),
+            "native_compiler_id": COMPILER_ID,
+            "metal_toolchain_id": tools.map(|v|format!("{v:032x}")),
+            "shader_namespace": tools.map(|v| recorded_native_namespace(COMPILER_ID,v))
+        }))
     }
 }
 
@@ -350,5 +387,95 @@ mod tests {
             sdk.canonicalize().unwrap()
         );
         assert!(verify(&sdk).is_err());
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn refresh_and_install() -> Result<()> {
+        // Small arm64 fixture with real build-version commands and ABI markers.
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("Runtime");
+        let source = tmp.path().join("fixture.c");
+        let version = x86_runtime::emu::exec_mem::STATIC_AOT_DESC_VERSION;
+        fs::write(&source, format!(
+            "const char abi[] = \"{SDK_SHADER_ABI} aspf-loader-aot{version}:macos\"; int main(void) {{return 0;}}"
+        ))?;
+        let bin = tmp.path().join("tool");
+        ensure!(Command::new("clang")
+            .arg(source)
+            .arg("-o")
+            .arg(&bin)
+            .status()?
+            .success());
+        let mut files = BTreeMap::new();
+        for &name in REQUIRED
+            .iter()
+            .chain(&["games/test/game.toml", "lib/macos/libport_loader.a"])
+        {
+            let file = root.join(name);
+            fs::create_dir_all(file.parent().unwrap())?;
+            if name.starts_with("bin/") || name.ends_with(".a") {
+                fs::copy(&bin, &file)?;
+            } else if name == "db/compatibility.tsv" {
+                fs::write(&file, include_bytes!("../../../db/compatibility.tsv"))?;
+            } else {
+                fs::write(&file, "fixture")?;
+            }
+            files.insert(
+                name.to_string(),
+                File {
+                    size: 0,
+                    sha256: String::new(),
+                },
+            );
+        }
+        let m = Manifest {
+            schema_version: 1,
+            sdk_version: "0.2.0".into(),
+            git_commit: "a".repeat(40),
+            shader_namespace: recorded_native_namespace(COMPILER_ID, 1),
+            native_compiler_id: COMPILER_ID.into(),
+            metal_toolchain_id: "1".into(),
+            min_macos: "27.0".into(),
+            min_ios: "26.0".into(),
+            targets: vec!["macos".into()],
+            files,
+        };
+        fs::write(root.join(MANIFEST), serde_json::to_vec(&m)?)?;
+        refresh(&root)?;
+        let file = root.join("db/game_profiles.tsv");
+        fs::write(&file, "modified fixture")?;
+        assert!(verify(&root).is_err());
+        refresh(&root)?;
+        let updated = verify(&root)?;
+        let mut before = serde_json::to_value(&m)?;
+        before["files"] = serde_json::to_value(&updated.files)?;
+        assert_eq!(before, serde_json::to_value(&updated)?);
+        let archive = tmp.path().join("sdk.tar.gz");
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            fs::File::create(&archive)?,
+            Default::default(),
+        ));
+        tar.append_dir_all("Runtime", &root)?;
+        tar.into_inner()?.finish()?;
+        let dest = tmp.path().join("installed/0.2.0");
+        assert!(crate::updates::install(&archive, &"0".repeat(64), Some(&dest)).is_err());
+        assert!(!dest.parent().unwrap().exists());
+        crate::updates::install(&archive, &hex_encode(&sha256_file(&archive)?), Some(&dest))?;
+        assert_eq!(
+            verify(&dest.with_file_name("current"))?.sdk_version,
+            m.sdk_version
+        );
+        let msc = root.join("ios/libmetalirconverter.dylib");
+        fs::write(&msc, "forbidden")?;
+        assert!(verify(&root)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("Metal Shader Converter"));
+        fs::remove_file(msc)?;
+        fs::remove_file(file)?;
+        assert!(refresh(&root).is_err());
+        Ok(())
     }
 }

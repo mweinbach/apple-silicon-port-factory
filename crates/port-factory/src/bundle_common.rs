@@ -11,6 +11,42 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+// Standalone shader kits have neither a checkout nor an SDK inventory.
+const LICENSES: [(&str, &[u8]); 4] = [
+    ("LICENSE-LGPL-2.1", include_bytes!("../../../LICENSE-LGPL-2.1")),
+    ("LICENSE-MIT", include_bytes!("../../../LICENSE-MIT")),
+    ("LICENSE-APACHE", include_bytes!("../../../LICENSE-APACHE")),
+    ("THIRD_PARTY_NOTICES.md", include_bytes!("../../../THIRD_PARTY_NOTICES.md")),
+];
+
+pub(crate) fn stage_licenses(root: &Path, resources: &Path) -> Result<()> {
+    let dir = resources.join("Licenses");
+    fs::create_dir_all(&dir)?;
+    for (name, embedded) in LICENSES {
+        let dest = dir.join(name);
+        if crate::runtime_sdk::is_sdk(root) {
+            let src = crate::runtime_sdk::artifact(root, &format!("licenses/{name}"), None)?;
+            fs::copy(src, dest)?;
+        } else if root.join(name).is_file() {
+            fs::copy(root.join(name), dest)?;
+        } else {
+            fs::write(dest, embedded)?;
+        }
+    }
+    verify_licenses(resources)
+}
+
+pub(crate) fn verify_licenses(resources: &Path) -> Result<()> {
+    let dir = resources.join("Licenses");
+    for (name, _) in LICENSES {
+        anyhow::ensure!(
+            !dir.is_symlink() && dir.join(name).symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0),
+            "missing or invalid Licenses/{name}"
+        );
+    }
+    Ok(())
+}
+
 /// Clone regular payload files on APFS. Existing destinations retain copy semantics.
 pub(crate) fn clone_or_copy(src: &Path, dst: &Path) -> std::io::Result<u64> {
     #[cfg(target_os = "macos")]

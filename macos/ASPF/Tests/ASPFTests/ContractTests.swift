@@ -10,6 +10,12 @@ private func fixture<T>(_ name: String, _ type: T.Type) throws -> T where T: Dec
     return try #require(env.data)
 }
 @Test func contracts() throws {
+    let updates = try fixture("check-updates", Updates.self)
+    #expect(updates.status == "both_updates_available")
+    #expect(updates.latest?.runtimeSdk?.sdkVersion == "1.1.0")
+    #expect(updates.latest?.releaseUrl == "https://example.org/v1.1.0")
+    try PortFactoryClient.validate(["check-updates", "--app-version", "1.0.0"])
+    try PortFactoryClient.validate(["sdk-install-update", "--archive", "/tmp/sdk.tar.gz", "--sha256", "abc"])
     #expect(try fixture("setup-check", Setup.self).prerequisites.contains { $0.id == "runtime_sdk" })
     #expect(try fixture("sdk-info", SDK.self).targets.contains("macos"))
     #expect(try fixture("status", Stores.self).stores.count == 2)

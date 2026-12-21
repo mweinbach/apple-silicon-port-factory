@@ -3,8 +3,10 @@
 set -eu
 ios=auto
 sim=no
+version=
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --version) version=$2; shift ;;
         --with-ios) ios=yes ;;
         --without-ios) ios=no ;;
         --with-ios-sim) sim=yes ;;
@@ -47,7 +49,7 @@ if [ "$sim" = yes ]; then build_ios ios-sim; fi
 for archive in "$stage"/lib/*/libport_loader.a; do
     strip -S "$archive"
 done
-python3 -B - "$stage" <<'PY'
+python3 -B - "$stage" "$version" <<'PY'
 import json, shutil, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, "scripts")
@@ -69,13 +71,14 @@ for name in subprocess.check_output(["git", "ls-files", "games/*/game.toml"], te
 for path in subprocess.check_output(["git", "ls-files", "ios/PortHost"], text=True).splitlines():
     copy(path)
 for name in ("LICENSE-LGPL-2.1", "LICENSE-APACHE", "LICENSE-MIT", "THIRD_PARTY_NOTICES.md"):
-    if Path(name).is_file():
-        copy(name, "licenses/" + name)
+    copy(name, "licenses/" + name)
 info = json.loads(subprocess.check_output([root/"bin/port-factory", "sdk-info", "--workspace", ".", "--json"]))["data"]
 if not info["shader_namespace"] or info["mode"] != "workspace":
     sys.exit("A local Metal toolchain and checkout are required to build Runtime")
 manifest = {key: info[key] for key in ("sdk_version", "git_commit", "shader_namespace",
                                      "native_compiler_id", "metal_toolchain_id")}
+if sys.argv[2]:
+    manifest["sdk_version"] = sys.argv[2]
 manifest.update(schema_version=1, min_macos="27.0", min_ios="26.0",
                 targets=sorted(p.name for p in (root/"lib").iterdir()), files={})
 for path in sorted(root.rglob("*")):

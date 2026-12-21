@@ -788,6 +788,7 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
     }
 
     // 1. Write or copy `game.toml` (and any `[ios] seed_file` assets) into `<App>.app/`.
+    crate::bundle_common::stage_licenses(&opts.workspace_root, &app_dir)?;
     let bundled_manifest = app_dir.join("game.toml");
     fs::write(&bundled_manifest, parsed_manifest.to_toml())?;
     if let Some(ref src_m) = plan.manifest_path {
@@ -1484,6 +1485,9 @@ pub fn verify_with_options(path: &Path, allow_adhoc: bool) -> Result<IosBundleVe
         }
     }
 
+    if let Err(e) = crate::bundle_common::verify_licenses(&app_dir) {
+        issues.push(e.to_string());
+    }
     let game_toml_path = app_dir.join("game.toml");
     let has_game_toml = game_toml_path.is_file();
     if !has_game_toml {
@@ -1981,6 +1985,7 @@ args = "-lang=en -epicuserid=Default-Epic-User --secret=private-secret"
             "26.0",
             IosTarget::Device,
         );
+        crate::bundle_common::stage_licenses(Path::new("../.."), &app).unwrap();
         fs::write(app.join("Info.plist"), &info).unwrap();
         fs::write(app.join("game.toml"), "[app]\nexe = \"Client.exe\"\n").unwrap();
         fs::write(

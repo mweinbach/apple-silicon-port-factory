@@ -313,6 +313,10 @@ pub fn verify_app_bundle_with_options(
         );
     }
 
+    match crate::bundle_common::verify_licenses(&resources_dir) {
+        Ok(()) => push(&mut checks, "licenses", BundleCheckStatus::Pass, "License files present".into()),
+        Err(e) => push(&mut checks, "licenses", BundleCheckStatus::Fail, e.to_string()),
+    }
     let shaderd_path = macos_dir.join("dxil-metald");
     let cache_root = resources_dir.join("ShaderCache");
     let precompiled = dxil_metal::precompiled::macos_inventory_required(&cache_root)?;

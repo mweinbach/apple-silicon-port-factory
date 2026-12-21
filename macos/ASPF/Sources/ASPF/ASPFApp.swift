@@ -29,6 +29,7 @@ enum Page: String, CaseIterable, Identifiable {
     var sdk: SDK?
     var setupError: String?
     var onboarding = false
+    var showUpdates = false
     var local: [Game] = []
     var products: [Product] = []
     var devices: [Devices.Device] = []
@@ -130,6 +131,9 @@ enum Page: String, CaseIterable, Identifiable {
             Root(model: delegate.model).environment(delegate.model)
         }.defaultSize(width: 1210, height: 790)
             .commands {
+                CommandGroup(after: .appInfo) {
+                    Button("Check for Updates…") { delegate.model.showUpdates = true }
+                }
                 CommandGroup(replacing: .appSettings) {
                     Button("Settings…") { delegate.model.page = .settings }.keyboardShortcut(",")
                 }
@@ -182,6 +186,7 @@ struct Root: View {
         .task { if !model.queue.ready { await model.queue.load() } }
         .task(id: model.revision) { await model.inventory() }
         .onChange(of: model.queue.finished) { model.refresh() }
+        .sheet(isPresented: $model.showUpdates) { UpdatesView().environment(model) }
         .sheet(isPresented: $model.onboarding) {
             VStack {
                 HStack {

@@ -23,7 +23,9 @@ private func temporary() throws -> URL {
         try Data().write(to: url.appending(path: "sdk-manifest.json"))
     }
     let first = try await RuntimeLocator.resolve(resources: resources, custom: custom.path, environment: env)
-    #expect(first.root?.path == bundle.path)
+    #expect(first.root?.path == custom.path)
+    let reset = try await RuntimeLocator.resolve(resources: resources, custom: "", environment: env)
+    #expect(reset.root?.path == bundle.path)
     let second = try await RuntimeLocator.resolve(
         resources: nil, custom: custom.path, environment: ["PORT_RUNTIME_SDK": bundle.path])
     #expect(second.root?.path == custom.path)

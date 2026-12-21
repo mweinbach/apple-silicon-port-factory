@@ -12,7 +12,7 @@ struct RuntimeLocator: Sendable {
         resources: URL? = Bundle.main.resourceURL, custom: String,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) async throws -> Self {
-        let paths = [resources?.appending(path: "Runtime").path, custom, environment["PORT_RUNTIME_SDK"]]
+        let paths = [custom, resources?.appending(path: "Runtime").path, environment["PORT_RUNTIME_SDK"]]
         let fm = FileManager.default
         for path in paths.compactMap({ $0 }) where !path.isEmpty {
             let root = URL(filePath: path)

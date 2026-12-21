@@ -54,6 +54,9 @@ struct SettingsView: View {
                 TextField("Steam username", text: $settings.value.steamUser)
                 TextField("SteamID64", text: $settings.value.steamID)
             }
+            Section("Dependencies & SDK") {
+                Button("Check for Updates…") { model.showUpdates = true }
+            }
             SetupView()
         }.formStyle(.grouped)
             .onChange(of: settings.value.apps) { model.refresh() }

@@ -222,3 +222,42 @@ or game assets**. All product names, logos, and brands (including Apple, macOS, 
 Microsoft, Windows, DirectX, Remedy Entertainment, Alan Wake, Blizzard Entertainment, Overwatch,
 Valve, Steam, NVIDIA, AMD, Audiokinetic, Wwise, and RAD Game Tools) are the property of their
 respective owners and are used strictly for interoperability identification.
+
+## Static linking and rebuilding ASPF
+
+The Wine and ReactOS portions described above are statically linked into
+`port-runner` and `libport_loader.a`. Under [LGPL 2.1 §6](LICENSE-LGPL-2.1),
+you may modify the work for your own use and reverse engineer it to debug
+those modifications. ASPF uses direct distribution outside the Apple App
+Store to preserve these freedoms and permit local rebuilding and re-signing.
+
+For a published binary, download the matching source from the same
+[release](https://github.com/mweinbach/apple-silicon-port-factory/releases)
+or check out the exact `git_commit` recorded in Runtime/sdk-manifest.json.
+The source route supplies both the modified library and the other code needed
+to relink it. With the Rust targets and Apple tools described in docs/RELEASE.md,
+edit the library sources, then run `scripts/build_runtime_sdk.sh --with-ios NewRuntime`.
+This rebuilds the runner and generates the linkable objects in
+`NewRuntime/lib/{macos,ios}/libport_loader.a`. Rebuild your own app using the
+new SDK and your own signing identity. Game content and proprietary tools are
+separate. Redistributors must provide matching source and relinking materials
+alongside their binaries, including any additional changes.
+
+## Optional integrations
+
+* [DepotDownloader](https://github.com/SteamRE/DepotDownloader) 3.4.0
+  (GPL-2.0) and [legendary](https://github.com/legendary-gl/legendary)
+  0.21.1 (GPL-3.0) are independent subprocesses. Neither is linked into
+  or bundled with ASPF. On request the installer downloads pinned macOS
+  ARM64 builds and checks their SHA-256 digests. The Steam metadata lookup
+  may query the public steamcmd.net service by app ID.
+* [vgmstream](https://github.com/vgmstream/vgmstream) is an optional build
+  input. When its vorbis_codebooks_wwise.h is present, wwise-audio generates
+  embedded Wwise Vorbis codebook tables. Without the header the tables
+  are empty. Official builds omit this input. Review the upstream notices
+  and rights to the data before redistributing a build that includes it.
+* ASPF and the Runtime SDK do not redistribute Apple's proprietary Metal
+  Shader Converter. Obtain the signed .pkg separately from Apple Developer.
+  Optional local game builds may incorporate MoltenVK or libdxilconv as
+  described above. Retain the licenses and notices for the exact builds
+  used. Local packaging does not confer redistribution rights.

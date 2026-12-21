@@ -926,6 +926,8 @@ fn runtime_sdk_off_checkout() {
         .success());
     let cwd = root.join("separate");
     fs::create_dir_all(cwd.join("Game/bin")).unwrap();
+    let home = root.join("home");
+    fs::create_dir(&home).unwrap();
     fs::write(
         cwd.join("Game/bin/ColdTest.exe"),
         build_synthetic_pe32plus(),
@@ -958,7 +960,7 @@ fn runtime_sdk_off_checkout() {
             .args(args)
             .env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("HOME", &root)
+            .env("HOME", &home)
             .current_dir(&cwd)
             .output()
             .unwrap();
@@ -984,6 +986,12 @@ fn runtime_sdk_off_checkout() {
     assert_eq!(setup["data"]["requires_rust"], false);
     assert_eq!(setup["data"]["requires_python"], false);
     assert_eq!(setup["data"]["prerequisites"].as_array().unwrap().len(), 10);
+    let mut pe32 = build_synthetic_pe32plus();
+    pe32[0x84..0x86].copy_from_slice(&0x14cu16.to_le_bytes());
+    pe32[0x98..0x9a].copy_from_slice(&0x10bu16.to_le_bytes());
+    fs::write(cwd.join("Unsupported.exe"), pe32).unwrap();
+    let report = run(&["compatibility", "Unsupported.exe", "--json"], true);
+    assert!(report.contains("blocked") && report.contains("pe32"));
     let catalog = runtime.join("db/game_profiles.tsv");
     let mut original = fs::read(&catalog).unwrap();
     original[0] ^= 1;
@@ -1060,4 +1068,17 @@ fn runtime_sdk_off_checkout() {
         &["ios-verify", "Phone.app", "--allow-adhoc", "--json"],
         true,
     );
+    for (dir, args) in [
+        (res, &["bundle-verify", "Mac.app", "--full", "--json"][..]),
+        (cwd.join("Phone.app"), &["ios-verify", "Phone.app", "--allow-adhoc", "--json"][..]),
+    ] {
+        for name in ["LICENSE-LGPL-2.1", "THIRD_PARTY_NOTICES.md"] {
+            let path = dir.join("Licenses").join(name);
+            let original = fs::read(&path).unwrap();
+            assert!(!original.is_empty());
+            fs::remove_file(&path).unwrap();
+            assert!(run(args, false).contains(name));
+            fs::write(path, original).unwrap();
+        }
+    }
 }

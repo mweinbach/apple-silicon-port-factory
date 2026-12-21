@@ -25,7 +25,7 @@ struct SetupView: View {
                     model.refresh()
                 }
             }
-            Text("A bundled Runtime takes precedence. Choose only trusted SDKs.").foregroundStyle(.secondary)
+            Text("A selected SDK overrides the bundled Runtime. Choose only trusted SDKs.").foregroundStyle(.secondary)
             Button("Choose Storage Folder…") {
                 if let path = choose("Managed games") {
                     model.settings.value.games = path

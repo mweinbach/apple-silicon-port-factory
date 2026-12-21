@@ -1,0 +1,117 @@
+name: ASPF release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Semantic version without the v prefix
+        type: string
+        required: true
+      notarize:
+        description: Sign and notarize (required for publication)
+        type: boolean
+        default: true
+      draft:
+        description: Keep the release as a draft
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # Align with CI. Use macos-27 or a self-hosted macOS 27/Xcode 27 image
+    # if the hosted image cannot run the macOS 27 tools or supply Metal.
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+      NOTARIZE: ${{ github.event_name == 'push' || inputs.notarize }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Validate release inputs
+        env:
+          REQUESTED: ${{ inputs.version }}
+          SIGNING_READY: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 != '' && secrets.MACOS_DEVELOPER_ID_PASSWORD != '' && secrets.MACOS_DEVELOPER_ID != '' }}
+          NOTARY_READY: ${{ secrets.APPLE_NOTARY_KEY_BASE64 != '' && secrets.APPLE_NOTARY_KEY_ID != '' && secrets.APPLE_NOTARY_ISSUER_ID != '' }}
+        run: |
+          source scripts/aspf_common.sh
+          version=${REQUESTED:-${GITHUB_REF_NAME#v}}
+          check_version "$version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          if [[ "$NOTARIZE" == true && ( "$SIGNING_READY" != true || "$NOTARY_READY" != true ) ]]; then
+            fail "Missing Developer ID or Apple notarization secrets required for publication"
+          fi
+      - run: scripts/audit_repo_hygiene.sh
+      - run: rustup target add aarch64-apple-ios
+      - run: cargo opsdb -- doctor
+      - run: swift test --package-path macos/ASPF
+      - name: Prepare temporary signing material
+        env:
+          P12: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
+          PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
+          IDENTITY: ${{ secrets.MACOS_DEVELOPER_ID }}
+          API_KEY: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+        run: |
+          umask 077
+          cd "$RUNNER_TEMP"
+          if [[ -n "$P12" ]]; then
+            : "${IDENTITY:?Missing MACOS_DEVELOPER_ID}"
+            keychain="$RUNNER_TEMP/aspf.keychain-db"
+            password=$(openssl rand -hex 32)
+            printf '%s' "$P12" | base64 -D > aspf.p12
+            security create-keychain -p "$password" "$keychain"
+            security set-keychain-settings -lut 10800 "$keychain"
+            security unlock-keychain -p "$password" "$keychain"
+            security import aspf.p12 -k "$keychain" -P "$PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+            security list-keychains -d user -s "$keychain"
+            rm aspf.p12
+          fi
+          if [[ "$NOTARIZE" == true ]]; then
+            printf '%s' "$API_KEY" | base64 -D > aspf.p8
+            chmod 600 aspf.p8
+          fi
+      - name: Package ASPF
+        env:
+          IDENTITY: ${{ secrets.MACOS_DEVELOPER_ID }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_NOTARY_KEY_PATH: ${{ runner.temp }}/aspf.p8
+        run: |
+          args=(--allow-unsigned-dmg)
+          if [[ -f "$RUNNER_TEMP/aspf.keychain-db" ]]; then args=(--sign "$IDENTITY"); fi
+          if [[ "$NOTARIZE" == true ]]; then args+=(--notarize); fi
+          base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases"
+          scripts/release_macos.sh --version "$VERSION" --build-runtime-sdk --out-dir dist/release \
+            --release-url "$base/tag/v$VERSION" --update-url "$base/latest/download/release-manifest.json" "${args[@]}"
+          (cd dist/release && shasum -a 256 -c SHA256SUMS.txt)
+      - name: Remove signing material
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/aspf.p8" "$RUNNER_TEMP/aspf.p12"
+          if [[ -f "$RUNNER_TEMP/aspf.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/aspf.keychain-db"
+          fi
+      - name: Create release with matching source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          tag="v$VERSION"
+          args=(--target "$GITHUB_SHA" --generate-notes)
+          if [[ "$DRAFT" == true || "$NOTARIZE" != true ]]; then args+=(--draft); fi
+          if [[ "$tag" == *-* ]]; then args+=(--prerelease); fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            git fetch --no-tags origin "refs/tags/$tag"
+            [[ $(git rev-parse 'FETCH_HEAD^{commit}') == "$GITHUB_SHA" ]] || exit 1
+          fi
+          git archive --format=tar.gz --prefix="ASPF-$VERSION/" -o "dist/release/ASPF-Source-$VERSION.tar.gz" HEAD
+          gh release create "$tag" "${args[@]}" "dist/release/ASPF-$VERSION-arm64.dmg" \
+            "dist/release/ASPF-Runtime-$VERSION-arm64.tar.gz" "dist/release/ASPF-Source-$VERSION.tar.gz" \
+            dist/release/release-manifest.json dist/release/SHA256SUMS.txt LICENSE-LGPL-2.1 THIRD_PARTY_NOTICES.md
