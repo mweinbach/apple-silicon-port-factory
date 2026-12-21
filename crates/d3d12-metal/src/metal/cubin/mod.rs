@@ -29,7 +29,7 @@ use super::pipeline::{compute_pipeline_from_function_tg, MtlComputePipeline};
 use super::resource::MtlBuffer;
 
 /// Bump whenever `ptx.rs` codegen changes so on-disk PSO archives stay fresh.
-pub(crate) const TRANSLATOR_VERSION: &str = "v16";
+pub(crate) const TRANSLATOR_VERSION: &str = "v17";
 
 const MAX_TEX_SLOTS: usize = 8192;
 const MAX_SURF_SLOTS: usize = 4096;
@@ -3791,6 +3791,60 @@ exit_early:
         let sust_trap = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() { .reg .b32 %r<4>; .reg .u64 %rd0; sust.p.2d.v4.b32.trap [%rd0, {%r0, %r1}], {%r0, %r1, %r2, %r3}; ret; }\n";
         let tk_st = ptx::translate_entry_with_opts(sust_trap, Some("e"), &ptx::TranslateOpts::default()).unwrap();
         assert!(tk_st.msl.split_once("kernel void ").unwrap().1.contains("if (!ptx_sust_2d("));
+
+        // `tex.base` applies optional integer offset; unsupported extra `tex`/`tld4` operands are rejected.
+        let tex_off = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() { .reg .b32 %r<4>; .reg .u64 %rd0; tex.base.2d.v4.f32.s32 {%r0,%r1,%r2,%r3}, [%rd0, {0, 0}], {1, -2}; ret; }\n";
+        let tk_to = ptx::translate_entry_with_opts(tex_off, Some("e"), &ptx::TranslateOpts::default()).unwrap();
+        let body_to = tk_to.msl.split_once("kernel void ").unwrap().1;
+        assert!(
+            body_to.contains("ptx_tex_base_2d(")
+                && body_to.contains("int32_t(1u)")
+                && (body_to.contains("-2") || body_to.contains("4294967294u")),
+            "body: {body_to}"
+        );
+        for bad_tex in [
+            "tex.2d.v4.f32.f32 {%r0,%r1,%r2,%r3}, [%rd0, {%f0,%f1}], {1, 0};",
+            "tex.level.2d.v4.f32.f32 {%r0,%r1,%r2,%r3}, [%rd0, {%f0,%f1}], %f0, {1, 0};",
+            "tld4.r.2d.v4.f32.f32 {%r0,%r1,%r2,%r3}, [%rd0, {%f0,%f1}], {1, 0};",
+        ] {
+            let p = format!(".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() {{ .reg .b32 %r<4>; .reg .f32 %f<2>; .reg .u64 %rd0; {bad_tex} ret; }}\n");
+            assert!(ptx::translate_entry_with_opts(&p, Some("e"), &ptx::TranslateOpts::default()).is_err(), "expected rejection for {bad_tex}");
+        }
+
+        // Numerically stable `__nv_log1pf`, `__nv_expm1f`, and `__nv_hypotf`.
+        let ptx_ld = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.extern .func (.param .f32 r) __nv_log1pf(.param .f32 a);
+.extern .func (.param .f32 r) __nv_expm1f(.param .f32 a);
+.extern .func (.param .f32 r) __nv_hypotf(.param .f32 a, .param .f32 b);
+.visible .entry test_nv_math(.param .u64 out_ptr) {
+    .reg .u64 %rd<2>;
+    .reg .f32 %f<8>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.f32 %f0, 0f33000000; // 2^-25
+    mov.f32 %f1, 0f80000000; // -0.0
+    mov.f32 %f2, 0fbf800000; // -1.0
+    mov.f32 %f3, 0f71c00000; // exact 3 * 2^99
+    mov.f32 %f4, 0f72000000; // exact 4 * 2^99
+    { .param .f32 pa; .param .f32 pr; st.param.f32 [pa], %f0; call (pr), __nv_log1pf, (pa); ld.param.f32 %f5, [pr]; st.global.f32 [%rd0+0], %f5; }
+    { .param .f32 pa; .param .f32 pr; st.param.f32 [pa], %f0; call (pr), __nv_expm1f, (pa); ld.param.f32 %f5, [pr]; st.global.f32 [%rd0+4], %f5; }
+    { .param .f32 pa; .param .f32 pr; st.param.f32 [pa], %f1; call (pr), __nv_log1pf, (pa); ld.param.f32 %f5, [pr]; st.global.f32 [%rd0+8], %f5; }
+    { .param .f32 pa; .param .f32 pr; st.param.f32 [pa], %f1; call (pr), __nv_expm1f, (pa); ld.param.f32 %f5, [pr]; st.global.f32 [%rd0+12], %f5; }
+    { .param .f32 pa; .param .f32 pr; st.param.f32 [pa], %f2; call (pr), __nv_log1pf, (pa); ld.param.f32 %f5, [pr]; st.global.f32 [%rd0+16], %f5; }
+    { .param .f32 pa; .param .f32 pb; .param .f32 pr; st.param.f32 [pa], %f3; st.param.f32 [pb], %f4; call (pr), __nv_hypotf, (pa, pb); ld.param.f32 %f5, [pr]; st.global.f32 [%rd0+20], %f5; }
+    ret;
+}
+"#;
+        let lout = run_ptx_buf(ptx_ld, "test_nv_math", [1, 1, 1], [1, 1, 1], 24, &[]);
+        let lv: Vec<u32> = lout.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(lv[0], 0x3300_0000, "log1pf(2^-25) must not cancel to 0");
+        assert_eq!(lv[1], 0x3300_0000, "expm1f(2^-25) must not cancel to 0");
+        assert_eq!(lv[2], 0x8000_0000, "log1pf(-0.0) preserves sign");
+        assert_eq!(lv[3], 0x8000_0000, "expm1f(-0.0) preserves sign");
+        assert_eq!(lv[4], 0xff80_0000, "log1pf(-1.0) == -inf");
+        assert_eq!(lv[5], 0x7220_0000, "hypotf(3*2^99, 4*2^99) == 5*2^99");
     }
 
     #[test]

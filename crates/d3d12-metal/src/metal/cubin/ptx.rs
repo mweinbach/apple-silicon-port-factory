@@ -2137,11 +2137,11 @@ fn lookup_libdevice(name: &str) -> Option<LibdeviceBuiltin> {
         "__nv_expf" | "__nv_fast_expf" => f1("metal::exp(a)"),
         "__nv_exp2f" => f1("metal::exp2(a)"),
         "__nv_exp10f" | "__nv_fast_exp10f" => f1("metal::exp10(a)"),
-        "__nv_expm1f" => f1("(metal::exp(a) - 1.0f)"),
+        "__nv_expm1f" => f1("ptx_expm1f(a)"),
         "__nv_logf" | "__nv_fast_logf" => f1("metal::log(a)"),
         "__nv_log2f" | "__nv_fast_log2f" => f1("metal::log2(a)"),
         "__nv_log10f" | "__nv_fast_log10f" => f1("metal::log10(a)"),
-        "__nv_log1pf" => f1("metal::log(1.0f + a)"),
+        "__nv_log1pf" => f1("ptx_log1pf(a)"),
         "__nv_sqrtf" | "__nv_fsqrt_rn" => f1("metal::sqrt(a)"),
         "__nv_rsqrtf" | "__nv_frsqrt_rn" => f1("metal::rsqrt(a)"),
         "__nv_rcpf" | "__nv_frcp_rn" => f1("(1.0f / a)"),
@@ -2158,7 +2158,7 @@ fn lookup_libdevice(name: &str) -> Option<LibdeviceBuiltin> {
         "__nv_fmaxf" => f2("metal::fmax(a, b)"),
         "__nv_fmodf" => f2("metal::fmod(a, b)"),
         "__nv_copysignf" => f2("metal::copysign(a, b)"),
-        "__nv_hypotf" => f2("metal::sqrt(a * a + b * b)"),
+        "__nv_hypotf" => f2("ptx_hypotf(a, b)"),
         "__nv_fdimf" => f2("(metal::isnan(a) || metal::isnan(b) ? a + b : (a > b ? a - b : 0.0f))"),
         "__nv_fmaf" | "__nv_fmaf_rn" => f3("metal::fma(a, b, c)"),
         "__nv_isnanf" => fi("(metal::isnan(a) ? 1 : 0)"),
@@ -6246,34 +6246,62 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn lower_tex(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
+        check_mods(op, mods, |m| {
+            matches!(m, "2d" | "v4" | "level" | "base" | "zero" | "f32" | "f16" | "s32")
+        })?;
         let is_level = mods.contains(&"level");
         let is_base = mods.contains(&"base");
         if !mods.contains(&"2d") || !mods.contains(&"v4") {
             return Err(format!("unsupported tex form {op}"));
         }
+        let raw_tys: Vec<&str> = mods.iter().copied().filter(|m| ValTy::from_ptx(m).is_some()).collect();
+        if raw_tys.len() != 2 || !matches!(raw_tys[0], "f32" | "f16") {
+            return Err(format!("unsupported tex types in {op}"));
+        }
         let ds = parse_vec_operands(arg(args, 0, op)?)?;
         let (handle_op, coord_op) = split_tex_bracket(arg(args, 1, op)?)?;
         let coords = parse_vec_operands(coord_op)?;
+        if ds.len() != 4 || coords.len() != 2 {
+            return Err(format!("{op}: expected 4 destinations and 2 coordinates"));
+        }
         let h = self.read_val(handle_op, ValTy::U64)?;
-        let is_s32_coord = mods.last().copied() == Some("s32");
+        let is_s32_coord = raw_tys[1] == "s32";
         let tv = self.next_tmp("tx");
         let mut out = if is_level && !is_s32_coord {
+            if args.len() != 3 {
+                return Err(format!("{op}: unsupported extra tex.level operands ({})", args.len()));
+            }
             let u = self.read_val(coords[0], ValTy::F32)?;
             let v = self.read_val(coords[1], ValTy::F32)?;
             let lod = self.read_val(arg(args, 2, op)?, ValTy::F32)?;
             format!("float4 {tv} = ptx_tex_level_2d(_objs, {h}, {u}, {v}, {lod}); ")
         } else if is_base && is_s32_coord {
-            let x = self.read_val(coords[0], ValTy::S32)?;
-            let y = self.read_val(coords[1], ValTy::S32)?;
+            let mut x = self.read_val(coords[0], ValTy::S32)?;
+            let mut y = self.read_val(coords[1], ValTy::S32)?;
+            if args.len() == 3 {
+                let offs = parse_vec_operands(arg(args, 2, op)?)?;
+                if offs.len() != 2 {
+                    return Err(format!("{op}: expected 2D integer offset"));
+                }
+                let ox = self.read_val(offs[0], ValTy::S32)?;
+                let oy = self.read_val(offs[1], ValTy::S32)?;
+                x = format!("(({x}) + ({ox}))");
+                y = format!("(({y}) + ({oy}))");
+            } else if args.len() != 2 {
+                return Err(format!("{op}: unsupported extra tex.base operands ({})", args.len()));
+            }
             format!("float4 {tv} = ptx_tex_base_2d(_objs, {h}, {x}, {y}); ")
         } else if !is_s32_coord {
+            if args.len() != 2 {
+                return Err(format!("{op}: unsupported extra tex operands ({})", args.len()));
+            }
             let u = self.read_val(coords[0], ValTy::F32)?;
             let v = self.read_val(coords[1], ValTy::F32)?;
             format!("float4 {tv} = ptx_tex_level_2d(_objs, {h}, {u}, {v}, 0.0f); ")
         } else {
             return Err(format!("unsupported tex modifier combo {op}"));
         };
-        let is_f16_dst = mods.contains(&"f16");
+        let is_f16_dst = raw_tys[0] == "f16";
         for (k, d) in ds.iter().enumerate() {
             let c = ["x", "y", "z", "w"][k];
             if is_f16_dst {
@@ -6287,8 +6315,14 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn lower_tld4(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
+        check_mods(op, mods, |m| {
+            matches!(m, "2d" | "v4" | "r" | "g" | "b" | "a" | "f32" | "f16")
+        })?;
         if !mods.contains(&"2d") || !mods.contains(&"v4") {
             return Err(format!("unsupported tld4 form {op}"));
+        }
+        if args.len() != 2 {
+            return Err(format!("{op}: unsupported extra tld4 operands ({})", args.len()));
         }
         let comp: u32 = if mods.contains(&"r") {
             0
@@ -7130,6 +7164,41 @@ static inline uint64_t ptx_f2i_u64(float x) {
     if (metal::isnan(x) || x <= 0.0f) return uint64_t(0);
     if (x >= 0x1p64f) return 0xffffffffffffffffull;
     return uint64_t(x);
+}
+
+// Numerically stable `expm1f`, `log1pf`, and `hypotf` for libdevice lowering.
+static inline float ptx_expm1f(float x) {
+    if (x == 0.0f || metal::isnan(x)) return x;
+    if (metal::fabs(x) < 0.5f) {
+        float t = metal::fma(x, 1.0f / 40320.0f, 1.0f / 5040.0f);
+        t = metal::fma(x, t, 1.0f / 720.0f);
+        t = metal::fma(x, t, 1.0f / 120.0f);
+        t = metal::fma(x, t, 1.0f / 24.0f);
+        t = metal::fma(x, t, 1.0f / 6.0f);
+        t = metal::fma(x, t, 0.5f);
+        return metal::fma(x * x, t, x);
+    }
+    return metal::exp(x) - 1.0f;
+}
+
+static inline float ptx_log1pf(float x) {
+    if (x == 0.0f || metal::isnan(x)) return x;
+    float u = 1.0f + x;
+    if (u == 1.0f) return x;
+    if (u <= 0.0f) return (u == 0.0f) ? -INFINITY : NAN;
+    if (metal::isinf(u)) return x;
+    return metal::log(u) * (x / (u - 1.0f));
+}
+
+static inline float ptx_hypotf(float a, float b) {
+    a = metal::fabs(a);
+    b = metal::fabs(b);
+    if (metal::isinf(a) || metal::isinf(b)) return INFINITY;
+    if (metal::isnan(a) || metal::isnan(b)) return NAN;
+    float hi = metal::fmax(a, b);
+    if (hi == 0.0f) return 0.0f;
+    float r = metal::fmin(a, b) / hi;
+    return hi * metal::sqrt(1.0f + r * r);
 }
 
 // PTX `.ftz`: flush subnormals to sign-preserving zero.
