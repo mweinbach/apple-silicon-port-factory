@@ -30,7 +30,7 @@ impl CommandList {
         if grid[0] == 0 || grid[1] == 0 || grid[2] == 0 {
             return Ok(());
         }
-        let shader = cubin::get_shader(handle)
+        let (shader, dyn_shared_bytes) = cubin::get_shader_with_dyn(handle)
             .ok_or_else(|| format!("launch_cubin: unknown cubin handle {handle:#x}"))?;
 
         self.flush_pending_mfx_wait_fence();
@@ -45,7 +45,7 @@ impl CommandList {
         self.pt_split();
         self.need_full(FullWhy::ClearUav);
         let e = self.compute_touch(None).ok_or("launch_cubin: failed to open compute encoder")?;
-        let res = cubin::encode_launch(&e, &table, &ring, &shader, grid, params);
+        let res = cubin::encode_launch(&e, &table, &ring, &shader, dyn_shared_bytes, grid, params);
         // Always restore the main argument table and invalidate cached compute PSO.
         e.setArgumentTable(Some(&self.table));
         self.note_stage_ran(MTLStages::Dispatch);

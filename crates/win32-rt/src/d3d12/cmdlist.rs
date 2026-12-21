@@ -1618,7 +1618,7 @@ pub fn uav_linear_dxgi_format(dxgi: u32) -> u32 {
     match dxgi {
         29 => 28, // R8G8B8A8_UNORM_SRGB -> R8G8B8A8_UNORM
         91 => 87, // B8G8R8A8_UNORM_SRGB -> B8G8R8A8_UNORM
-        93 => 92, // B8G8R8X8_UNORM_SRGB -> B8G8R8X8_TYPELESS (wait: 87 is safe)
+        93 => 87, // B8G8R8X8_UNORM_SRGB -> B8G8R8A8_UNORM
         other => other,
     }
 }
@@ -1629,10 +1629,7 @@ pub unsafe fn create_fg_output_resource(w: u32, h: u32, dxgi_fmt: u32) -> Option
     if w == 0 || h == 0 {
         return None;
     }
-    let fmt = match uav_linear_dxgi_format(dxgi_fmt) {
-        92 => 87,
-        f => f,
-    };
+    let fmt = uav_linear_dxgi_format(dxgi_fmt);
     let desc = d3d12_metal::types::ResourceDesc {
         Dimension: d3d12_metal::types::dim::TEXTURE2D,
         Width: w as u64,

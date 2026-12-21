@@ -1299,6 +1299,10 @@ impl CaptureSchedule {
     pub fn path_for(&self, frame: u64) -> String {
         format!("{}_{frame}.png", self.base)
     }
+
+    pub fn path_for_suffix(&self, frame: u64, suffix: &str) -> String {
+        format!("{}_{frame}_{suffix}.png", self.base)
+    }
 }
 
 /// Parse a comma-separated frame list supporting single frames (`1,30,120`),
@@ -1357,6 +1361,17 @@ pub fn is_due_for_frame(frame: u64) -> bool {
         return true;
     }
     schedule().is_some_and(|s| s.matches(frame))
+}
+
+/// Create a scheduled capture request for an auxiliary (e.g. frame-generated)
+/// image presented ahead of real present `frame`, without consuming any pending
+/// on-demand capture request reserved for the real backbuffer.
+pub fn take_aux_request_for_frame(frame: u64, suffix: &str) -> Option<PendingCaptureRequest> {
+    let sched = schedule()?;
+    if sched.matches(frame) {
+        return Some(global().create_scheduled_request(sched.path_for_suffix(frame, suffix)));
+    }
+    None
 }
 
 /// Claim the pending on-demand request (preferred) or create a scheduled request

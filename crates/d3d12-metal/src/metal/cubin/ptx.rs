@@ -1,24 +1,31 @@
 //! Clean-room PTX-to-MSL 4.0 translator for CUDA compute kernels.
 //!
-//! Translates flat PTX `.entry` kernels (no user-defined `.func` calls) into
-//! self-contained Metal Shading Language 4.0 compute functions backed by:
+//! Translates PTX `.entry` kernels (including module-local `.func` helpers and
+//! dynamic `.extern .shared` arrays) into self-contained Metal Shading Language
+//! 4.0 compute functions backed by:
 //! - `constant uchar* _params [[buffer(0)]]` — flat NvAPI cubin parameter buffer
 //! - `constant CudaObjTable& _objs [[buffer(1)]]` — resident bindless table of
 //!   sampled 2D textures and read-write 2D surfaces
+//! - optional `constant uint32_t& _dyn_smem_size [[buffer(2)]]` when reading
+//!   `%dynamic_smem_size` (or `%total_smem_size` with dynamic shared memory)
 //! - 64-bit GPU virtual addresses (`(device T*)(uintptr_t)addr`) for global
 //!   memory, directly matching D3D12 `GetGPUVirtualAddress()`
-//! - Byte-addressed `threadgroup` and `thread` scratch arrays for `.shared`
-//!   and `.local` declarations
+//! - Byte-addressed `threadgroup` and `thread` scratch arrays for static `.shared`
+//!   and `.local` declarations, or a unified `threadgroup uchar* _smem [[threadgroup(0)]]`
+//!   when `.extern .shared ... []` is declared
 //! - Structured RPO nested-interval control flow (MSL forbids `goto` and labels)
 //!   preserving warp/threadgroup convergence at forward merges and loop exits
-//! - 32-lane `simd_shuffle` lowering for `shfl.sync`, `ldmatrix.sync.aligned`,
-//!   and `mma.sync.aligned.m16n8k{8,16}.row.col.f16.f16.f16.f16` (matching
-//!   Apple Silicon's 32-wide SIMD group 1:1).
+//! - Non-recursive module-local `.func` definitions lowered to `static inline void`
+//!   helpers taking byte-addressed `thread uchar*` parameter buffers
+//! - 32-lane `simd_shuffle` lowering for `shfl.sync` and `ldmatrix.sync.aligned`,
+//!   and hardware `simdgroup_half8x8` lowering for
+//!   `mma.sync.aligned.m16n8k{8,16}.row.col.f16.f16.f16.f16` (matching Apple
+//!   Silicon's 32-wide SIMD group 1:1).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
-/// Maximum static threadgroup memory supported on Apple Silicon GPUs.
+/// Maximum static/dynamic threadgroup memory supported on Apple Silicon GPUs.
 pub const MAX_THREADGROUP_BYTES: usize = 32 * 1024;
 
 /// Translated MSL compute kernel plus metadata extracted from the PTX entry.
@@ -32,8 +39,16 @@ pub struct TranslatedKernel {
     pub msl: String,
     /// Total aligned size in bytes of the PTX `.param` block.
     pub param_bytes: usize,
-    /// Total packed static `.shared` bytes inside the entry.
+    /// Total packed static `.shared` bytes across the entry and reachable `.func`s.
     pub shared_bytes: usize,
+    /// Aligned byte offset of dynamic `.extern .shared` arrays inside `_smem`
+    /// (valid when `uses_dynamic_shared` is true; `0` otherwise).
+    pub dyn_shared_offset: usize,
+    /// True when the kernel declares `.extern .shared ... []` and expects `_smem`
+    /// bound via `setThreadgroupMemoryLength_atIndex(..., 0)`.
+    pub uses_dynamic_shared: bool,
+    /// True when the kernel or a reachable `.func` reads `_dyn_smem_size` at `[[buffer(2)]]`.
+    pub uses_dyn_smem_size: bool,
     /// Total packed `.local` bytes inside the entry.
     pub local_bytes: usize,
     /// Optional `.maxntid` / `.reqntid` hint from the PTX entry.
@@ -62,37 +77,101 @@ pub fn translate_entry(ptx: &str, entry_name: Option<&str>) -> Result<Translated
     let clean = strip_comments(ptx);
     let want = entry_name.filter(|s| !s.is_empty());
 
-    // Collect module-scope `.shared` declarations (outside any `.entry` body).
+    // Collect module-scope `.shared` declarations and top-level `.entry` / `.func`
+    // items without descending into function bodies.
     let mut mod_shared = Vec::new();
+    let mut raw_funcs: HashMap<String, RawFunc<'_>> = HashMap::new();
     let mut scan = 0usize;
     let mut chosen: Option<(String, &str, &str, &str)> = None;
     while scan < clean.len() {
-        let Some(idx) = find_keyword(&clean, scan, ".entry") else {
-            collect_shared_decls_in_slice(&clean[scan..], &mut mod_shared)?;
-            break;
+        let next_entry = find_keyword(&clean, scan, ".entry");
+        let next_func = find_keyword(&clean, scan, ".func");
+        let (is_entry, idx) = match (next_entry, next_func) {
+            (Some(e), Some(f)) => {
+                if e < f { (true, e) } else { (false, f) }
+            }
+            (Some(e), None) => (true, e),
+            (None, Some(f)) => (false, f),
+            (None, None) => {
+                collect_shared_decls_in_slice(&clean[scan..], &mut mod_shared)?;
+                break;
+            }
         };
         collect_shared_decls_in_slice(&clean[scan..idx], &mut mod_shared)?;
-        let name_start = skip_ws(&clean, idx + 6);
-        let (name, name_end) = read_ident(&clean, name_start);
-        let lp = skip_ws(&clean, name_end);
-        if clean.as_bytes().get(lp) != Some(&b'(') {
-            return Err(format!("expected '(' after .entry {name}"));
+        if is_entry {
+            let name_start = skip_ws(&clean, idx + 6);
+            let (name, name_end) = read_ident(&clean, name_start);
+            let lp = skip_ws(&clean, name_end);
+            if clean.as_bytes().get(lp) != Some(&b'(') {
+                return Err(format!("expected '(' after .entry {name}"));
+            }
+            let rp = match_delim(&clean, lp, b'(', b')')
+                .ok_or_else(|| format!("unterminated parameter list for .entry {name}"))?;
+            let params_src = &clean[lp + 1..rp];
+            let lb = clean[rp + 1..]
+                .find('{')
+                .map(|o| rp + 1 + o)
+                .ok_or_else(|| format!("missing '{{' body for .entry {name}"))?;
+            let header_dirs = &clean[rp + 1..lb];
+            let rb = match_delim(&clean, lb, b'{', b'}')
+                .ok_or_else(|| format!("unterminated body for .entry {name}"))?;
+            let body_src = &clean[lb + 1..rb];
+            if chosen.is_none() && (want.is_none() || want == Some(name)) {
+                chosen = Some((name.to_string(), params_src, header_dirs, body_src));
+            }
+            scan = rb + 1;
+        } else {
+            let mut p = skip_ws(&clean, idx + 5);
+            let rets_src = if clean.as_bytes().get(p) == Some(&b'(') {
+                let rp = match_delim(&clean, p, b'(', b')')
+                    .ok_or_else(|| "unterminated return list for .func".to_string())?;
+                let slice = &clean[p + 1..rp];
+                p = skip_ws(&clean, rp + 1);
+                slice
+            } else {
+                ""
+            };
+            let (fname, name_end) = read_ident(&clean, p);
+            if fname.is_empty() {
+                return Err("expected identifier after .func".into());
+            }
+            let lp = skip_ws(&clean, name_end);
+            let (args_src, after_args) = if clean.as_bytes().get(lp) == Some(&b'(') {
+                let rp = match_delim(&clean, lp, b'(', b')')
+                    .ok_or_else(|| format!("unterminated parameter list for .func {fname}"))?;
+                (&clean[lp + 1..rp], rp + 1)
+            } else {
+                ("", name_end)
+            };
+            let tail = &clean[after_args..];
+            let semi = tail.find(';').map(|o| after_args + o);
+            let lbrace = tail.find('{').map(|o| after_args + o);
+            match (semi, lbrace) {
+                (Some(s), Some(b)) if s < b => {
+                    scan = s + 1;
+                }
+                (Some(s), None) => {
+                    scan = s + 1;
+                }
+                (_, Some(lb)) => {
+                    let rb = match_delim(&clean, lb, b'{', b'}')
+                        .ok_or_else(|| format!("unterminated body for .func {fname}"))?;
+                    raw_funcs.insert(
+                        fname.to_string(),
+                        RawFunc {
+                            name: fname.to_string(),
+                            rets_src,
+                            args_src,
+                            body_src: &clean[lb + 1..rb],
+                        },
+                    );
+                    scan = rb + 1;
+                }
+                (None, None) => {
+                    return Err(format!("missing ';' or '{{' after .func {fname}"));
+                }
+            }
         }
-        let rp = match_delim(&clean, lp, b'(', b')')
-            .ok_or_else(|| format!("unterminated parameter list for .entry {name}"))?;
-        let params_src = &clean[lp + 1..rp];
-        let lb = clean[rp + 1..]
-            .find('{')
-            .map(|o| rp + 1 + o)
-            .ok_or_else(|| format!("missing '{{' body for .entry {name}"))?;
-        let header_dirs = &clean[rp + 1..lb];
-        let rb = match_delim(&clean, lb, b'{', b'}')
-            .ok_or_else(|| format!("unterminated body for .entry {name}"))?;
-        let body_src = &clean[lb + 1..rb];
-        if chosen.is_none() && (want.is_none() || want == Some(name)) {
-            chosen = Some((name.to_string(), params_src, header_dirs, body_src));
-        }
-        scan = rb + 1;
     }
 
     let (name, params_src, header_dirs, body_src) = chosen.ok_or_else(|| {
@@ -106,37 +185,142 @@ pub fn translate_entry(ptx: &str, entry_name: Option<&str>) -> Result<Translated
     let max_threads = parse_maxntid(header_dirs);
     let ast = parse_block(body_src)?;
 
-    let mut ctx = EmitCtx::new(params);
+    // Parse reachable `.func` definitions in post-order (callees before callers)
+    // and reject direct/indirect recursion (MSL forbids recursive compute calls).
+    let mut parsed_funcs: HashMap<String, ParsedFunc<'_>> = HashMap::new();
+    let mut post_order: Vec<String> = Vec::new();
+    let mut state_map: HashMap<String, u8> = HashMap::new(); // 1=visiting, 2=done
+    collect_reachable_funcs(
+        &ast,
+        &raw_funcs,
+        &mut parsed_funcs,
+        &mut state_map,
+        &mut post_order,
+    )?;
+
+    // Build shared-memory layout across module scope, reachable `.func`s, and the entry.
+    let mut shared_layout = SharedLayout::default();
     for sd in mod_shared {
-        ctx.add_shared(sd)?;
+        shared_layout.add_module(sd);
     }
-    // Pre-scan entry body for `.shared` and `.local` declarations so symbols
-    // are known before emitting statements (even inside nested blocks).
-    ctx.collect_mem_decls(&ast)?;
-    if ctx.shared_bytes > MAX_THREADGROUP_BYTES {
+    for fname in &post_order {
+        let mut decls = Vec::new();
+        scan_mem_decls(&parsed_funcs[fname].ast, &mut decls)?;
+        for d in decls {
+            if d.is_shared {
+                shared_layout.add_func(fname, d);
+            }
+        }
+    }
+    let mut entry_mem = Vec::new();
+    scan_mem_decls(&ast, &mut entry_mem)?;
+    for d in &entry_mem {
+        if d.is_shared {
+            shared_layout.add_entry(d.clone());
+        }
+    }
+    shared_layout.finalize();
+    if shared_layout.static_bytes > MAX_THREADGROUP_BYTES
+        || (shared_layout.has_dyn && shared_layout.dyn_offset > MAX_THREADGROUP_BYTES)
+    {
         return Err(format!(
             "entry {name}: static .shared size {} exceeds Apple Silicon 32 KiB limit",
-            ctx.shared_bytes
+            shared_layout.static_bytes.max(shared_layout.dyn_offset)
         ));
+    }
+
+    let mut reads_dyn = false;
+    let mut reads_total = false;
+    scan_smem_specials(&ast, &mut reads_dyn, &mut reads_total);
+    for fname in &post_order {
+        scan_smem_specials(&parsed_funcs[fname].ast, &mut reads_dyn, &mut reads_total);
+    }
+    let kernel_has_shared = shared_layout.has_dyn || shared_layout.static_bytes > 0;
+    let uses_dyn_smem_size = reads_dyn || (reads_total && shared_layout.has_dyn);
+
+    let mut func_sigs: HashMap<String, FuncSig> = HashMap::new();
+    for (idx, fname) in post_order.iter().enumerate() {
+        let pf = &parsed_funcs[fname];
+        func_sigs.insert(
+            fname.clone(),
+            FuncSig {
+                msl_name: format!("ptx_fn_{idx}_{}", sanitize_ident(fname)),
+                rets: pf.rets.clone(),
+                args: pf.args.clone(),
+            },
+        );
+    }
+
+    let mut helpers_msl = String::new();
+    let mut funcs_hash = 0u64;
+    for fname in &post_order {
+        let pf = &parsed_funcs[fname];
+        let sig = func_sigs[fname].clone();
+        funcs_hash = funcs_hash.rotate_left(13)
+            ^ super::fatbin::fnv1a_64(pf.raw_body.as_bytes())
+            ^ super::fatbin::fnv1a_64(pf.raw_rets.as_bytes()).rotate_left(7)
+            ^ super::fatbin::fnv1a_64(pf.raw_args.as_bytes()).rotate_left(23);
+        let f_msl = lower_func(
+            pf,
+            &sig,
+            &shared_layout.map_for_func(fname),
+            &shared_layout,
+            kernel_has_shared,
+            uses_dyn_smem_size,
+            &func_sigs,
+        )?;
+        helpers_msl.push_str(&f_msl);
+        helpers_msl.push('\n');
+    }
+
+    let mut ctx = EmitCtx::new(
+        params,
+        shared_layout.map_for_entry(),
+        &shared_layout,
+        false,
+        kernel_has_shared,
+        uses_dyn_smem_size,
+        &func_sigs,
+    );
+    for d in entry_mem {
+        if !d.is_shared {
+            ctx.add_local(d)?;
+        }
     }
 
     // Build basic blocks at top level (inline `{ ... }` blocks stay intact).
     let (blocks, entry_decls) = ctx.lower_top_level(&ast)?;
     let cfg_code = emit_structured_cfg(&blocks);
 
+    let mut name_hash = super::fatbin::fnv1a_64(body_src.as_bytes())
+        ^ super::fatbin::fnv1a_64(params_src.as_bytes()).rotate_left(17)
+        ^ super::fatbin::fnv1a_64(name.as_bytes()).rotate_left(33);
+    if !post_order.is_empty() {
+        name_hash ^= funcs_hash.rotate_left(5);
+    }
+    if shared_layout.has_dyn {
+        name_hash ^= (shared_layout.dyn_offset as u64).rotate_left(41) ^ 0x517cc1b727220a95;
+    }
     let msl_name = format!(
         "ptx_{}_{:016x}",
         super::TRANSLATOR_VERSION,
-        super::fatbin::fnv1a_64(body_src.as_bytes())
-            ^ super::fatbin::fnv1a_64(params_src.as_bytes()).rotate_left(17)
-            ^ super::fatbin::fnv1a_64(name.as_bytes()).rotate_left(33)
+        name_hash
     );
-    let mut msl = String::with_capacity(body_src.len() * 2 + 4096);
+    let mut msl = String::with_capacity(body_src.len() * 2 + helpers_msl.len() + 4096);
     msl.push_str(MSL_PREAMBLE);
+    if !helpers_msl.is_empty() {
+        msl.push_str(&helpers_msl);
+    }
     let _ = writeln!(msl, "// PTX entry: {name}");
     let _ = writeln!(msl, "kernel void {msl_name}(");
     msl.push_str("    constant uchar* _params [[buffer(0)]],\n");
     msl.push_str("    constant CudaObjTable& _objs [[buffer(1)]],\n");
+    if uses_dyn_smem_size {
+        msl.push_str("    constant uint32_t& _dyn_smem_size [[buffer(2)]],\n");
+    }
+    if shared_layout.has_dyn {
+        msl.push_str("    threadgroup uchar* _smem [[threadgroup(0)]],\n");
+    }
     msl.push_str("    uint3 _tid [[thread_position_in_threadgroup]],\n");
     msl.push_str("    uint3 _ntid [[threads_per_threadgroup]],\n");
     msl.push_str("    uint3 _ctaid [[threadgroup_position_in_grid]],\n");
@@ -146,8 +330,13 @@ pub fn translate_entry(ptx: &str, entry_name: Option<&str>) -> Result<Translated
     msl.push_str("    uint _nwarp [[simdgroups_per_threadgroup]]\n");
     msl.push_str(") {\n");
     msl.push_str("    (void)_params; (void)_objs; (void)_tid; (void)_ntid; (void)_ctaid; (void)_nctaid; (void)_lane; (void)_warp; (void)_nwarp;\n");
-    if ctx.shared_bytes > 0 {
-        let aligned = align_up(ctx.shared_bytes, 16);
+    if uses_dyn_smem_size {
+        msl.push_str("    (void)_dyn_smem_size;\n");
+    }
+    if shared_layout.has_dyn {
+        msl.push_str("    (void)_smem;\n");
+    } else if shared_layout.static_bytes > 0 {
+        let aligned = align_up(shared_layout.static_bytes, 16);
         let _ = writeln!(
             msl,
             "    threadgroup uchar _smem[{aligned}] __attribute__((aligned(16)));"
@@ -172,7 +361,10 @@ pub fn translate_entry(ptx: &str, entry_name: Option<&str>) -> Result<Translated
         msl_name,
         msl,
         param_bytes,
-        shared_bytes: ctx.shared_bytes,
+        shared_bytes: shared_layout.static_bytes,
+        dyn_shared_offset: if shared_layout.has_dyn { shared_layout.dyn_offset } else { 0 },
+        uses_dynamic_shared: shared_layout.has_dyn,
+        uses_dyn_smem_size,
         local_bytes: ctx.local_bytes,
         max_threads,
     })
@@ -330,6 +522,15 @@ fn parse_maxntid(dirs: &str) -> Option<[u32; 3]> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
+struct ParamSpec {
+    name: String,
+    is_reg: bool,
+    offset: usize,
+    size: usize,
+    elem_ty: ValTy,
+}
+
+#[derive(Debug, Clone)]
 struct ParamInfo {
     offset: usize,
     #[allow(dead_code)]
@@ -337,8 +538,129 @@ struct ParamInfo {
 }
 
 #[derive(Debug, Clone)]
+struct LocalParam {
+    msl_name: String,
+    #[allow(dead_code)]
+    size: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RawFunc<'a> {
+    name: String,
+    rets_src: &'a str,
+    args_src: &'a str,
+    body_src: &'a str,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedFunc<'a> {
+    name: String,
+    rets: Vec<ParamSpec>,
+    args: Vec<ParamSpec>,
+    ast: Vec<Stmt<'a>>,
+    raw_rets: &'a str,
+    raw_args: &'a str,
+    raw_body: &'a str,
+}
+
+#[derive(Debug, Clone)]
+struct FuncSig {
+    msl_name: String,
+    rets: Vec<ParamSpec>,
+    args: Vec<ParamSpec>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct SharedLayout {
+    mod_offsets: HashMap<String, usize>,
+    fn_offsets: HashMap<String, HashMap<String, usize>>,
+    entry_offsets: HashMap<String, usize>,
+    static_bytes: usize,
+    dyn_names: Vec<String>,
+    dyn_align: usize,
+    dyn_offset: usize,
+    has_dyn: bool,
+}
+
+impl SharedLayout {
+    fn record_dyn(&mut self, name: String, align: usize) {
+        self.has_dyn = true;
+        self.dyn_align = self.dyn_align.max(align.max(16));
+        if !self.dyn_names.contains(&name) {
+            self.dyn_names.push(name);
+        }
+    }
+
+    fn alloc_static(&mut self, align: usize, bytes: usize) -> usize {
+        let off = align_up(self.static_bytes, align.max(1));
+        self.static_bytes = off + bytes;
+        off
+    }
+
+    fn add_module(&mut self, d: MemDecl) {
+        if d.is_dynamic {
+            self.record_dyn(d.name, d.align);
+        } else if !self.mod_offsets.contains_key(&d.name) {
+            let off = self.alloc_static(d.align, d.bytes);
+            self.mod_offsets.insert(d.name, off);
+        }
+    }
+
+    fn add_func(&mut self, fname: &str, d: MemDecl) {
+        if d.is_dynamic {
+            self.record_dyn(d.name, d.align);
+        } else {
+            let exists = self
+                .fn_offsets
+                .get(fname)
+                .is_some_and(|m| m.contains_key(&d.name));
+            if !exists {
+                let off = self.alloc_static(d.align, d.bytes);
+                self.fn_offsets
+                    .entry(fname.to_string())
+                    .or_default()
+                    .insert(d.name, off);
+            }
+        }
+    }
+
+    fn add_entry(&mut self, d: MemDecl) {
+        if d.is_dynamic {
+            self.record_dyn(d.name, d.align);
+        } else if !self.entry_offsets.contains_key(&d.name) {
+            let off = self.alloc_static(d.align, d.bytes);
+            self.entry_offsets.insert(d.name, off);
+        }
+    }
+
+    fn finalize(&mut self) {
+        if self.has_dyn {
+            self.dyn_offset = align_up(self.static_bytes, self.dyn_align.max(16));
+            for nm in &self.dyn_names {
+                self.mod_offsets.insert(nm.clone(), self.dyn_offset);
+            }
+        }
+    }
+
+    fn map_for_entry(&self) -> HashMap<String, usize> {
+        let mut m = self.mod_offsets.clone();
+        m.extend(self.entry_offsets.iter().map(|(k, &v)| (k.clone(), v)));
+        m
+    }
+
+    fn map_for_func(&self, fname: &str) -> HashMap<String, usize> {
+        let mut m = self.mod_offsets.clone();
+        if let Some(fm) = self.fn_offsets.get(fname) {
+            m.extend(fm.iter().map(|(k, &v)| (k.clone(), v)));
+        }
+        m
+    }
+}
+
+#[derive(Debug, Clone)]
 struct MemDecl {
     is_shared: bool,
+    is_dynamic: bool,
     name: String,
     align: usize,
     bytes: usize,
@@ -363,75 +685,116 @@ fn type_size_bytes(ty: &str) -> Option<usize> {
     }
 }
 
-fn parse_params(src: &str) -> Result<(HashMap<String, ParamInfo>, usize), String> {
-    let mut map = HashMap::new();
+fn parse_single_param(s: &str, allow_reg: bool, allow_anon: bool, anon_idx: usize) -> Result<ParamSpec, String> {
+    let toks: Vec<&str> = s.split_whitespace().collect();
+    let is_reg = match toks.first().copied() {
+        Some(".param") => false,
+        Some(".reg") if allow_reg => true,
+        _ => return Err(format!("expected .param in parameter declaration, got {s:?}")),
+    };
+    let mut align: Option<usize> = None;
+    let mut elem_sz: Option<usize> = None;
+    let mut elem_ty: Option<ValTy> = None;
+    let mut in_ptr = false;
+    let mut i = 1;
+    let mut name_tok = "";
+    while i < toks.len() {
+        let t = toks[i];
+        if t == ".align" {
+            i += 1;
+            let a = toks
+                .get(i)
+                .and_then(|v| v.parse::<usize>().ok())
+                .ok_or_else(|| format!("bad .align in param {s:?}"))?;
+            if !in_ptr {
+                align = Some(a);
+            }
+        } else if t == ".ptr" {
+            in_ptr = true;
+        } else if matches!(t, ".global" | ".const" | ".local" | ".shared" | ".volatile" | ".generic") {
+            // state-space qualifier on .ptr
+        } else if let Some(sz) = type_size_bytes(t) {
+            elem_sz = Some(sz);
+            elem_ty = t.strip_prefix('.').and_then(ValTy::from_ptx);
+        } else if !t.starts_with('.') {
+            name_tok = t;
+        }
+        i += 1;
+    }
+    let esz = elem_sz.ok_or_else(|| format!("missing type in param {s:?}"))?;
+    let (pname, count) = split_array_suffix(name_tok)?;
+    let name = if pname.is_empty() || pname == "_" {
+        if allow_anon {
+            format!("__anon_{anon_idx}")
+        } else {
+            return Err(format!("missing name in param {s:?}"));
+        }
+    } else {
+        pname.to_string()
+    };
+    let a = align.unwrap_or(esz).max(1);
+    let size = esz * count;
+    Ok(ParamSpec {
+        name,
+        is_reg,
+        offset: a,
+        size,
+        elem_ty: elem_ty.unwrap_or(ValTy::U64),
+    })
+}
+
+fn parse_param_list(src: &str, allow_reg: bool, allow_anon: bool) -> Result<(Vec<ParamSpec>, usize), String> {
+    let mut list = Vec::new();
     let mut off = 0usize;
-    for raw in split_top_level(src, b',') {
+    for (idx, raw) in split_top_level(src, b',').into_iter().enumerate() {
         let s = raw.trim();
         if s.is_empty() {
             continue;
         }
-        let toks: Vec<&str> = s.split_whitespace().collect();
-        if toks.first().copied() != Some(".param") {
-            return Err(format!("expected .param in entry signature, got {s:?}"));
-        }
-        let mut align: Option<usize> = None;
-        let mut elem_sz: Option<usize> = None;
-        let mut in_ptr = false;
-        let mut i = 1;
-        let mut name_tok = "";
-        while i < toks.len() {
-            let t = toks[i];
-            if t == ".align" {
-                i += 1;
-                let a = toks
-                    .get(i)
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .ok_or_else(|| format!("bad .align in param {s:?}"))?;
-                if !in_ptr {
-                    align = Some(a);
-                }
-            } else if t == ".ptr" {
-                in_ptr = true;
-            } else if matches!(t, ".global" | ".const" | ".local" | ".shared" | ".volatile") {
-                // state-space qualifier on .ptr
-            } else if let Some(sz) = type_size_bytes(t) {
-                elem_sz = Some(sz);
-            } else if !t.starts_with('.') {
-                name_tok = t;
-            }
-            i += 1;
-        }
-        let esz = elem_sz.ok_or_else(|| format!("missing type in param {s:?}"))?;
-        let (pname, count) = split_array_suffix(name_tok)?;
-        if pname.is_empty() {
-            return Err(format!("missing name in param {s:?}"));
-        }
-        let a = align.unwrap_or(esz);
-        let size = esz * count;
+        let mut spec = parse_single_param(s, allow_reg, allow_anon, idx)?;
+        let a = spec.offset;
         off = align_up(off, a);
-        map.insert(pname.to_string(), ParamInfo { offset: off, size });
-        off += size;
+        spec.offset = off;
+        off += spec.size;
+        list.push(spec);
     }
+    Ok((list, off))
+}
+
+fn parse_params(src: &str) -> Result<(HashMap<String, ParamInfo>, usize), String> {
+    let (list, off) = parse_param_list(src, false, false)?;
+    let map = list
+        .into_iter()
+        .map(|p| (p.name, ParamInfo { offset: p.offset, size: p.size }))
+        .collect();
     Ok((map, off))
 }
 
-fn split_array_suffix(tok: &str) -> Result<(&str, usize), String> {
+fn split_array_suffix_opt(tok: &str) -> Result<(&str, Option<usize>), String> {
     if let Some(lb) = tok.find('[') {
         let rb = tok
             .find(']')
             .ok_or_else(|| format!("unterminated '[' in {tok:?}"))?;
         let inner = tok[lb + 1..rb].trim();
         let count = if inner.is_empty() {
-            return Err(format!("unsized dynamic array {tok:?} is not supported"));
+            None
         } else {
-            inner
-                .parse::<usize>()
-                .map_err(|_| format!("bad array length in {tok:?}"))?
+            Some(
+                inner
+                    .parse::<usize>()
+                    .map_err(|_| format!("bad array length in {tok:?}"))?,
+            )
         };
         Ok((tok[..lb].trim(), count))
     } else {
-        Ok((tok.trim(), 1))
+        Ok((tok.trim(), Some(1)))
+    }
+}
+
+fn split_array_suffix(tok: &str) -> Result<(&str, usize), String> {
+    match split_array_suffix_opt(tok)? {
+        (name, Some(n)) => Ok((name, n)),
+        (_, None) => Err(format!("unsized dynamic array {tok:?} is only valid on .extern .shared")),
     }
 }
 
@@ -441,7 +804,11 @@ fn parse_mem_decl(s: &str) -> Result<Option<MemDecl>, String> {
         return Ok(None);
     }
     let mut i = 0;
+    let mut is_extern = false;
     while i < toks.len() && matches!(toks[i], ".visible" | ".extern" | ".weak" | ".common") {
+        if toks[i] == ".extern" {
+            is_extern = true;
+        }
         i += 1;
     }
     let is_shared = match toks.get(i).copied() {
@@ -476,25 +843,321 @@ fn parse_mem_decl(s: &str) -> Result<Option<MemDecl>, String> {
         i += 1;
     }
     let esz = elem_sz.ok_or_else(|| format!("missing element type in {s:?}"))? * vec_mult;
-    let (name, count) = split_array_suffix(name_tok)?;
+    let (name, count_opt) = split_array_suffix_opt(name_tok)?;
     if name.is_empty() {
         return Err(format!("missing name in {s:?}"));
     }
+    let (is_dynamic, bytes) = match count_opt {
+        Some(c) => (false, esz * c),
+        None => {
+            if !is_shared || !is_extern {
+                return Err(format!(
+                    "unsized dynamic array {name_tok:?} is only valid on .extern .shared"
+                ));
+            }
+            (true, 0)
+        }
+    };
     Ok(Some(MemDecl {
         is_shared,
+        is_dynamic,
         name: name.to_string(),
         align: align.unwrap_or(esz).min(16).max(1),
-        bytes: esz * count,
+        bytes,
     }))
+}
+
+fn is_mem_decl_directive(s: &str) -> bool {
+    for t in s.split_whitespace() {
+        if matches!(t, ".visible" | ".extern" | ".weak" | ".common") {
+            continue;
+        }
+        return matches!(t, ".shared" | ".local");
+    }
+    false
+}
+
+fn scan_mem_decls(stmts: &[Stmt<'_>], out: &mut Vec<MemDecl>) -> Result<(), String> {
+    for st in stmts {
+        match st {
+            Stmt::Directive(s) => {
+                if let Some(d) = parse_mem_decl(s)? {
+                    out.push(d);
+                }
+            }
+            Stmt::Block(inner) => scan_mem_decls(inner, out)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn scan_smem_specials(stmts: &[Stmt<'_>], reads_dyn: &mut bool, reads_total: &mut bool) {
+    for st in stmts {
+        match st {
+            Stmt::Instr(s) => {
+                if s.contains("%dynamic_smem_size") {
+                    *reads_dyn = true;
+                }
+                if s.contains("%total_smem_size") {
+                    *reads_total = true;
+                }
+            }
+            Stmt::Block(inner) => scan_smem_specials(inner, reads_dyn, reads_total),
+            _ => {}
+        }
+    }
+}
+
+fn extract_call_target<'a>(instr: &'a str) -> Option<&'a str> {
+    let (_, body) = split_pred(instr).ok()?;
+    let (op, rest) = split_opcode(body).ok()?;
+    if op != "call" && !op.starts_with("call.") {
+        return None;
+    }
+    let parts = split_top_level(rest, b',');
+    let first = parts.first()?.trim();
+    if first.starts_with('(') {
+        Some(parts.get(1)?.trim())
+    } else {
+        Some(first)
+    }
+}
+
+fn collect_reachable_funcs<'a>(
+    stmts: &[Stmt<'a>],
+    raw_funcs: &HashMap<String, RawFunc<'a>>,
+    parsed: &mut HashMap<String, ParsedFunc<'a>>,
+    state: &mut HashMap<String, u8>,
+    post_order: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut callees = Vec::new();
+    collect_direct_callees(stmts, &mut callees);
+    for target in callees {
+        if target.starts_with('%') {
+            return Err(format!("indirect PTX call via {target:?} is not supported"));
+        }
+        match state.get(target).copied().unwrap_or(0) {
+            2 => continue,
+            1 => {
+                return Err(format!(
+                    "recursive PTX .func call to {target:?} is not supported in Metal compute"
+                ));
+            }
+            _ => {}
+        }
+        let Some(rf) = raw_funcs.get(target) else {
+            return Err(format!(
+                "undefined PTX .func {target:?} (external device-function calls are not supported)"
+            ));
+        };
+        if !parsed.contains_key(target) {
+            let (rets, _) = parse_param_list(rf.rets_src, true, true)?;
+            let (args, _) = parse_param_list(rf.args_src, true, true)?;
+            let ast = parse_block(rf.body_src)?;
+            parsed.insert(
+                target.to_string(),
+                ParsedFunc {
+                    name: rf.name.clone(),
+                    rets,
+                    args,
+                    ast,
+                    raw_rets: rf.rets_src,
+                    raw_args: rf.args_src,
+                    raw_body: rf.body_src,
+                },
+            );
+        }
+        state.insert(target.to_string(), 1);
+        let child_ast = parsed[target].ast.clone();
+        collect_reachable_funcs(&child_ast, raw_funcs, parsed, state, post_order)?;
+        state.insert(target.to_string(), 2);
+        post_order.push(target.to_string());
+    }
+    Ok(())
+}
+
+fn collect_direct_callees<'a>(stmts: &[Stmt<'a>], out: &mut Vec<&'a str>) {
+    for st in stmts {
+        match st {
+            Stmt::Instr(s) => {
+                if let Some(t) = extract_call_target(s) {
+                    if !t.is_empty() && !out.contains(&t) {
+                        out.push(t);
+                    }
+                }
+            }
+            Stmt::Block(inner) => collect_direct_callees(inner, out),
+            _ => {}
+        }
+    }
+}
+
+fn val_ty_to_reg_kind(ty: ValTy) -> RegKind {
+    match ty {
+        ValTy::Pred => RegKind::Pred,
+        ValTy::S8 | ValTy::U8 | ValTy::S16 | ValTy::U16 | ValTy::F16 => RegKind::U16,
+        ValTy::S32 | ValTy::U32 | ValTy::F16x2 => RegKind::U32,
+        ValTy::F32 => RegKind::F32,
+        ValTy::S64 | ValTy::U64 => RegKind::U64,
+    }
+}
+
+fn sanitize_ident(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("fn");
+    }
+    out
+}
+
+fn lower_func(
+    pf: &ParsedFunc<'_>,
+    sig: &FuncSig,
+    shared_map: &HashMap<String, usize>,
+    layout: &SharedLayout,
+    kernel_has_shared: bool,
+    kernel_uses_dyn_smem_size: bool,
+    funcs: &HashMap<String, FuncSig>,
+) -> Result<String, String> {
+    let mut ctx = EmitCtx::new(
+        HashMap::new(),
+        shared_map.clone(),
+        layout,
+        true,
+        kernel_has_shared,
+        kernel_uses_dyn_smem_size,
+        funcs,
+    );
+    let mut decls = Vec::new();
+    scan_mem_decls(&pf.ast, &mut decls)?;
+    for d in decls {
+        if !d.is_shared {
+            ctx.add_local(d)?;
+        }
+    }
+
+    let mut reg_inits = String::new();
+    let mut reg_writebacks = String::new();
+    let mut sig_params = String::new();
+    let mut slot = 0usize;
+    for p in &pf.rets {
+        let fp = format!("_fp_{slot}");
+        slot += 1;
+        let _ = write!(sig_params, ",\n    thread uchar* {fp}");
+        if p.is_reg {
+            let rk = val_ty_to_reg_kind(p.elem_ty);
+            let rname = sanitize_reg(&p.name, None);
+            let _ = writeln!(reg_inits, "    {} {rname} = {};", rk.msl_decl(), rk.zero_lit());
+            let cast = cast_reg_to_val(&rname, rk, p.elem_ty);
+            let _ = writeln!(
+                reg_writebacks,
+                "    *(thread {}*)({fp}) = {cast};",
+                p.elem_ty.msl_type()
+            );
+            ctx.scopes[0].insert(p.name.clone(), RegEntry { msl_name: rname, kind: rk });
+        } else {
+            ctx.param_scopes[0].insert(p.name.clone(), LocalParam { msl_name: fp, size: p.size });
+        }
+    }
+    for p in &pf.args {
+        let fp = format!("_fp_{slot}");
+        slot += 1;
+        let _ = write!(sig_params, ",\n    thread uchar* {fp}");
+        if p.is_reg {
+            let rk = val_ty_to_reg_kind(p.elem_ty);
+            let rname = sanitize_reg(&p.name, None);
+            let load = format!("*(thread const {}*)({fp})", p.elem_ty.msl_type());
+            let _ = writeln!(
+                reg_inits,
+                "    {} {rname} = {};",
+                rk.msl_decl(),
+                cast_val_to_reg(&load, p.elem_ty, rk)
+            );
+            ctx.scopes[0].insert(p.name.clone(), RegEntry { msl_name: rname, kind: rk });
+        } else {
+            ctx.param_scopes[0].insert(p.name.clone(), LocalParam { msl_name: fp, size: p.size });
+        }
+    }
+
+    let (blocks, fn_decls) = ctx.lower_top_level(&pf.ast)?;
+    let cfg_code = emit_structured_cfg(&blocks);
+
+    let mut out = String::new();
+    let _ = writeln!(out, "// PTX func: {}", pf.name);
+    let _ = write!(
+        out,
+        "static inline void {}(\n    constant CudaObjTable& _objs",
+        sig.msl_name
+    );
+    if kernel_has_shared {
+        out.push_str(",\n    threadgroup uchar* _smem");
+    }
+    if kernel_uses_dyn_smem_size {
+        out.push_str(",\n    uint32_t _dyn_smem_size");
+    }
+    out.push_str(",\n    uint3 _tid, uint3 _ntid, uint3 _ctaid, uint3 _nctaid,\n    uint _lane, uint _warp, uint _nwarp");
+    out.push_str(&sig_params);
+    out.push_str("\n) {\n");
+    out.push_str("    (void)_objs; (void)_tid; (void)_ntid; (void)_ctaid; (void)_nctaid; (void)_lane; (void)_warp; (void)_nwarp;\n");
+    if kernel_has_shared {
+        out.push_str("    (void)_smem;\n");
+    }
+    if kernel_uses_dyn_smem_size {
+        out.push_str("    (void)_dyn_smem_size;\n");
+    }
+    for k in 0..slot {
+        let _ = writeln!(out, "    (void)_fp_{k};");
+    }
+    if ctx.local_bytes > 0 {
+        let aligned = align_up(ctx.local_bytes, 16);
+        let _ = writeln!(
+            out,
+            "    thread uchar _lmem[{aligned}] __attribute__((aligned(16)));"
+        );
+    }
+    if ctx.uses_spl {
+        out.push_str("    uint64_t _spl = 0ull;\n");
+    }
+    out.push_str(&reg_inits);
+    out.push_str(&fn_decls);
+    out.push_str(&cfg_code);
+    out.push_str(&reg_writebacks);
+    out.push_str("}\n");
+    Ok(out)
 }
 
 fn collect_shared_decls_in_slice(src: &str, out: &mut Vec<MemDecl>) -> Result<(), String> {
     for part in src.split(';') {
         let s = part.trim();
-        if s.contains(".shared") {
-            if let Some(d) = parse_mem_decl(s)? {
-                out.push(d);
+        let Some(pos) = find_keyword(s, 0, ".shared") else {
+            continue;
+        };
+        // Header directives (`.version`, `.target`, `.address_size`, `.file`)
+        // have no trailing `;`, so walk back from `.shared` only across
+        // adjacent linkage qualifiers (`.extern`, `.visible`, `.weak`, `.common`).
+        let mut start = pos;
+        loop {
+            let prefix = s[..start].trim_end();
+            let tok_start = prefix
+                .rfind(|c: char| c.is_ascii_whitespace())
+                .map_or(0, |i| i + 1);
+            let tok = &prefix[tok_start..];
+            if matches!(tok, ".extern" | ".visible" | ".weak" | ".common") {
+                start = tok_start;
+            } else {
+                break;
             }
+        }
+        if let Some(d) = parse_mem_decl(s[start..].trim())? {
+            out.push(d);
         }
     }
     Ok(())
@@ -689,28 +1352,56 @@ struct BasicBlock {
     term: Term,
 }
 
-struct EmitCtx {
+enum ParamLoc {
+    EntryConst(usize),
+    EntryExpr(String),
+    LocalPtr(String, i64),
+}
+
+struct EmitCtx<'f> {
     params: HashMap<String, ParamInfo>,
     shared: HashMap<String, usize>,
-    shared_bytes: usize,
+    static_shared_bytes: usize,
+    dyn_shared_offset: usize,
+    has_dyn_shared: bool,
+    is_func: bool,
+    kernel_has_shared: bool,
+    kernel_uses_dyn_smem_size: bool,
+    funcs: &'f HashMap<String, FuncSig>,
     local: HashMap<String, usize>,
     local_bytes: usize,
     uses_spl: bool,
     scopes: Vec<HashMap<String, RegEntry>>,
+    param_scopes: Vec<HashMap<String, LocalParam>>,
     tmp_id: usize,
     inline_id: usize,
 }
 
-impl EmitCtx {
-    fn new(params: HashMap<String, ParamInfo>) -> Self {
+impl<'f> EmitCtx<'f> {
+    fn new(
+        params: HashMap<String, ParamInfo>,
+        shared: HashMap<String, usize>,
+        layout: &SharedLayout,
+        is_func: bool,
+        kernel_has_shared: bool,
+        kernel_uses_dyn_smem_size: bool,
+        funcs: &'f HashMap<String, FuncSig>,
+    ) -> Self {
         Self {
             params,
-            shared: HashMap::new(),
-            shared_bytes: 0,
+            shared,
+            static_shared_bytes: layout.static_bytes,
+            dyn_shared_offset: layout.dyn_offset,
+            has_dyn_shared: layout.has_dyn,
+            is_func,
+            kernel_has_shared,
+            kernel_uses_dyn_smem_size,
+            funcs,
             local: HashMap::new(),
             local_bytes: 0,
             uses_spl: false,
             scopes: vec![HashMap::new()],
+            param_scopes: vec![HashMap::new()],
             tmp_id: 0,
             inline_id: 0,
         }
@@ -720,16 +1411,6 @@ impl EmitCtx {
         let id = self.tmp_id;
         self.tmp_id += 1;
         format!("_{prefix}_{id}")
-    }
-
-    fn add_shared(&mut self, d: MemDecl) -> Result<(), String> {
-        if self.shared.contains_key(&d.name) {
-            return Ok(());
-        }
-        let off = align_up(self.shared_bytes, d.align.max(1));
-        self.shared.insert(d.name, off);
-        self.shared_bytes = off + d.bytes;
-        Ok(())
     }
 
     fn add_local(&mut self, d: MemDecl) -> Result<(), String> {
@@ -742,22 +1423,28 @@ impl EmitCtx {
         Ok(())
     }
 
-    fn collect_mem_decls(&mut self, stmts: &[Stmt<'_>]) -> Result<(), String> {
-        for st in stmts {
-            match st {
-                Stmt::Directive(s) => {
-                    if let Some(d) = parse_mem_decl(s)? {
-                        if d.is_shared {
-                            self.add_shared(d)?;
-                        } else {
-                            self.add_local(d)?;
-                        }
-                    }
-                }
-                Stmt::Block(inner) => self.collect_mem_decls(inner)?,
-                _ => {}
+    fn lookup_local_param(&self, ptx_name: &str) -> Option<&LocalParam> {
+        for sc in self.param_scopes.iter().rev() {
+            if let Some(p) = sc.get(ptx_name) {
+                return Some(p);
             }
         }
+        None
+    }
+
+    fn declare_param_directive(&mut self, s: &str, out_decl: &mut String, indent: &str) -> Result<(), String> {
+        let spec = parse_single_param(s, false, false, 0)?;
+        let id = self.next_tmp("lp");
+        let mname = format!("{id}_{}", sanitize_ident(&spec.name));
+        let aligned = align_up(spec.size.max(1), 16);
+        let _ = writeln!(
+            out_decl,
+            "{indent}thread uchar {mname}[{aligned}] __attribute__((aligned(16)));"
+        );
+        self.param_scopes
+            .last_mut()
+            .unwrap()
+            .insert(spec.name, LocalParam { msl_name: mname, size: spec.size });
         Ok(())
     }
 
@@ -873,12 +1560,14 @@ impl EmitCtx {
                 Stmt::Directive(s) => {
                     if s.starts_with(".reg") {
                         self.declare_reg_directive(s, &mut decls, "    ")?;
-                    } else if s.starts_with(".shared")
-                        || s.starts_with(".local")
+                    } else if s.starts_with(".param") {
+                        self.declare_param_directive(s, &mut decls, "    ")?;
+                    } else if is_mem_decl_directive(s)
                         || s.starts_with(".pragma")
                         || s.starts_with(".loc")
                         || s.starts_with(".file")
                         || s.starts_with(".section")
+                        || s.starts_with(".callprototype")
                     {
                         // Already collected or metadata.
                     } else {
@@ -919,6 +1608,9 @@ impl EmitCtx {
                             term: RawTerm::Fallthrough,
                         });
                     } else if op == "ret" || op == "exit" || op.starts_with("ret.") {
+                        if op == "exit" && self.is_func {
+                            return Err("PTX 'exit' inside a .func is not supported".into());
+                        }
                         let cur = raw_blocks.last_mut().unwrap();
                         cur.term = match pred {
                             None => RawTerm::Return,
@@ -980,16 +1672,20 @@ impl EmitCtx {
     fn lower_inline_block(&mut self, stmts: &[Stmt<'_>]) -> Result<String, String> {
         self.inline_id += 1;
         self.scopes.push(HashMap::new());
+        self.param_scopes.push(HashMap::new());
         let mut out = String::from("{ ");
         let res: Result<(), String> = (|| {
-            for st in stmts {
+            for (idx, st) in stmts.iter().enumerate() {
                 match st {
                     Stmt::Directive(s) => {
                         if s.starts_with(".reg") {
                             self.declare_reg_directive(s, &mut out, "")?;
-                        } else if s.starts_with(".pragma")
-                            || s.starts_with(".shared")
-                            || s.starts_with(".local")
+                        } else if s.starts_with(".param") {
+                            self.declare_param_directive(s, &mut out, "")?;
+                        } else if is_mem_decl_directive(s)
+                            || s.starts_with(".pragma")
+                            || s.starts_with(".loc")
+                            || s.starts_with(".callprototype")
                         {
                         } else {
                             return Err(format!("unsupported inline PTX directive: {s:?}"));
@@ -1000,7 +1696,13 @@ impl EmitCtx {
                         out.push(' ');
                     }
                     Stmt::Label(l) => {
-                        return Err(format!("unsupported label {l:?} inside inline PTX block"));
+                        let next_is_proto = matches!(
+                            stmts.get(idx + 1),
+                            Some(Stmt::Directive(d)) if d.starts_with(".callprototype")
+                        );
+                        if !next_is_proto {
+                            return Err(format!("unsupported label {l:?} inside inline PTX block"));
+                        }
                     }
                     Stmt::Instr(s) => {
                         let (pred, body) = split_pred(s)?;
@@ -1019,6 +1721,7 @@ impl EmitCtx {
             }
             Ok(())
         })();
+        self.param_scopes.pop();
         self.scopes.pop();
         res?;
         out.push('}');
@@ -1060,6 +1763,15 @@ impl EmitCtx {
             "%lanemask_le" => ("((2u << _lane) - 1u)".into(), RegKind::U32),
             "%lanemask_gt" => ("(~((2u << _lane) - 1u))".into(), RegKind::U32),
             "%lanemask_ge" => ("(~((1u << _lane) - 1u))".into(), RegKind::U32),
+            "%dynamic_smem_size" => ("_dyn_smem_size".into(), RegKind::U32),
+            "%total_smem_size" => {
+                let expr = if self.has_dyn_shared {
+                    format!("({}u + _dyn_smem_size)", self.dyn_shared_offset)
+                } else {
+                    format!("{}u", align_up(self.static_shared_bytes, 16))
+                };
+                (expr, RegKind::U32)
+            }
             "%SPL" | "%SP" => {
                 self.uses_spl = true;
                 ("_spl".into(), RegKind::U64)
@@ -1219,6 +1931,7 @@ impl EmitCtx {
             "tex" => self.lower_tex(mods, &args, op),
             "suld" => self.lower_suld(mods, &args, op),
             "sust" => self.lower_sust(mods, &args, op),
+            "call" => self.lower_call(&args),
             _ => Err(format!("unsupported PTX opcode {op:?} (args: {rest})")),
         }
     }
@@ -1376,15 +2089,154 @@ impl EmitCtx {
         self.write_val(dst, dst_ty, &expr)
     }
 
+    fn resolve_param_loc(&mut self, addr_op: &str) -> Result<ParamLoc, String> {
+        let s = addr_op.trim();
+        let inner = s
+            .strip_prefix('[')
+            .and_then(|t| t.strip_suffix(']'))
+            .ok_or_else(|| format!("expected '[param]' operand, got {s:?}"))?
+            .trim();
+        let (sym, off) = split_sym_offset(inner).unwrap_or((inner, 0));
+        if let Some(lp) = self.lookup_local_param(sym).cloned() {
+            return Ok(ParamLoc::LocalPtr(lp.msl_name, off));
+        }
+        if let Some(p) = self.params.get(sym) {
+            return Ok(ParamLoc::EntryConst((p.offset as i64 + off) as usize));
+        }
+        if self.is_func {
+            return Err(format!("unknown .func parameter {inner:?}"));
+        }
+        Ok(ParamLoc::EntryExpr(self.parse_mem_addr(addr_op, ValTy::U32)?))
+    }
+
+    fn lower_call(&mut self, args: &[&str]) -> Result<String, String> {
+        if args.is_empty() {
+            return Err("malformed PTX call: missing target".into());
+        }
+        let (ret_raw, callee, arg_raw) = if args[0].starts_with('(') {
+            let target = args.get(1).copied().ok_or("malformed PTX call: missing target")?;
+            let a = args.get(2).copied().unwrap_or("");
+            (args[0], target, a)
+        } else {
+            let a = args.get(1).copied().unwrap_or("");
+            ("", args[0], a)
+        };
+        if callee.starts_with('%') {
+            return Err(format!("indirect PTX call via {callee:?} is not supported"));
+        }
+        let sig = self
+            .funcs
+            .get(callee)
+            .cloned()
+            .ok_or_else(|| format!("undefined PTX .func {callee:?}"))?;
+
+        fn parse_parens(raw: &str) -> Result<Vec<&str>, String> {
+            let t = raw.trim();
+            if t.is_empty() {
+                return Ok(Vec::new());
+            }
+            let inner = t
+                .strip_prefix('(')
+                .and_then(|x| x.strip_suffix(')'))
+                .ok_or_else(|| format!("expected '(...)' in call, got {t:?}"))?;
+            Ok(split_top_level(inner, b',')
+                .into_iter()
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .collect())
+        }
+        let actual_rets = parse_parens(ret_raw)?;
+        let actual_args = parse_parens(arg_raw)?;
+        if actual_rets.len() != sig.rets.len() {
+            return Err(format!(
+                "call {callee}: expected {} return(s), got {}",
+                sig.rets.len(),
+                actual_rets.len()
+            ));
+        }
+        if actual_args.len() != sig.args.len() {
+            return Err(format!(
+                "call {callee}: expected {} argument(s), got {}",
+                sig.args.len(),
+                actual_args.len()
+            ));
+        }
+
+        let mut out = String::from("{ ");
+        let mut call_ptrs = Vec::with_capacity(actual_rets.len() + actual_args.len());
+        let mut post_writes = Vec::new();
+        let mut ret_msl_names = Vec::new();
+
+        for (op, spec) in actual_rets.iter().zip(&sig.rets) {
+            let aligned = align_up(spec.size.max(1), 16);
+            if *op == "_" {
+                let tmp = self.next_tmp("csink");
+                let _ = write!(out, "thread uchar {tmp}[{aligned}] __attribute__((aligned(16))); ");
+                call_ptrs.push(tmp);
+            } else if let Some(lp) = self.lookup_local_param(op).cloned() {
+                ret_msl_names.push(lp.msl_name.clone());
+                call_ptrs.push(lp.msl_name);
+            } else {
+                let tmp = self.next_tmp("cret");
+                let _ = write!(out, "thread uchar {tmp}[{aligned}] __attribute__((aligned(16))); ");
+                let load = format!("*(thread const {}*)({tmp})", spec.elem_ty.msl_type());
+                post_writes.push(self.write_val(op, spec.elem_ty, &load)?);
+                call_ptrs.push(tmp);
+            }
+        }
+
+        for (op, spec) in actual_args.iter().zip(&sig.args) {
+            let aligned = align_up(spec.size.max(1), 16);
+            if let Some(lp) = self.lookup_local_param(op).cloned() {
+                if ret_msl_names.contains(&lp.msl_name) {
+                    // Copy aliased in/out param to preserve PTX call-by-value semantics.
+                    let tmp = self.next_tmp("carg");
+                    let sz = spec.size.max(1);
+                    let _ = write!(
+                        out,
+                        "thread uchar {tmp}[{aligned}] __attribute__((aligned(16))); for (uint _ci = 0u; _ci < {sz}u; ++_ci) {{ {tmp}[_ci] = {}[_ci]; }} ",
+                        lp.msl_name
+                    );
+                    call_ptrs.push(tmp);
+                } else {
+                    call_ptrs.push(lp.msl_name);
+                }
+            } else {
+                let tmp = self.next_tmp("carg");
+                let sv = self.read_val(op, spec.elem_ty)?;
+                let _ = write!(
+                    out,
+                    "thread uchar {tmp}[{aligned}] __attribute__((aligned(16))); *(thread {}*)({tmp}) = {sv}; ",
+                    spec.elem_ty.msl_type()
+                );
+                call_ptrs.push(tmp);
+            }
+        }
+
+        let _ = write!(out, "{}(_objs", sig.msl_name);
+        if self.kernel_has_shared {
+            out.push_str(", _smem");
+        }
+        if self.kernel_uses_dyn_smem_size {
+            out.push_str(", _dyn_smem_size");
+        }
+        out.push_str(", _tid, _ntid, _ctaid, _nctaid, _lane, _warp, _nwarp");
+        for p in &call_ptrs {
+            let _ = write!(out, ", {p}");
+        }
+        out.push_str("); ");
+        for w in post_writes {
+            out.push_str(&w);
+            out.push(' ');
+        }
+        out.push('}');
+        Ok(out)
+    }
+
     fn lower_ld(&mut self, mods: &[&str], args: &[&str]) -> Result<String, String> {
         let (space, vec_n, volatile, ty) = parse_mem_mods(mods, "ld")?;
         let dst = arg(args, 0, "ld")?;
         let addr_op = arg(args, 1, "ld")?;
-        let addr_ty = match space {
-            MemSpace::Shared | MemSpace::Param => ValTy::U32,
-            MemSpace::Global | MemSpace::Local => ValTy::U64,
-        };
-        let addr = self.parse_mem_addr(addr_op, addr_ty)?;
         let dsts = if vec_n == 1 {
             vec![dst]
         } else {
@@ -1394,9 +2246,43 @@ impl EmitCtx {
             }
             v
         };
-        let at = self.next_tmp("la");
         let esz = ty.bytes();
         let mt = ty.msl_type();
+        if space == MemSpace::Param {
+            let loc = self.resolve_param_loc(addr_op)?;
+            let mut out = String::new();
+            let mut tmps = Vec::with_capacity(vec_n);
+            for k in 0..vec_n {
+                let vt = self.next_tmp("lv");
+                let off = k * esz;
+                let load_expr = match &loc {
+                    ParamLoc::EntryConst(base) => {
+                        format!("*(constant {mt}*)(_params + {}u)", base + off)
+                    }
+                    ParamLoc::EntryExpr(expr) => {
+                        format!("*(constant {mt}*)(_params + (({expr}) + {off}u))")
+                    }
+                    ParamLoc::LocalPtr(base, boff) => {
+                        let byte_off = (*boff + off as i64) as u32;
+                        format!("*(thread const {mt}*)({base} + {byte_off}u)")
+                    }
+                };
+                let _ = write!(out, "{mt} {vt} = {load_expr}; ");
+                tmps.push(vt);
+            }
+            for (d, vt) in dsts.into_iter().zip(tmps) {
+                out.push_str(&self.write_val(d, ty, &vt)?);
+                out.push(' ');
+            }
+            return Ok(out);
+        }
+        let addr_ty = match space {
+            MemSpace::Shared => ValTy::U32,
+            MemSpace::Global | MemSpace::Local => ValTy::U64,
+            MemSpace::Param => unreachable!(),
+        };
+        let addr = self.parse_mem_addr(addr_op, addr_ty)?;
+        let at = self.next_tmp("la");
         let mut out = format!("{} {at} = {addr}; ", addr_ty.msl_type());
         // Load into temporaries first so dst can safely alias the address reg.
         let mut tmps = Vec::with_capacity(vec_n);
@@ -1410,7 +2296,7 @@ impl EmitCtx {
                 }
                 MemSpace::Shared => format!("*(threadgroup const {mt}*)(_smem + ({at} + {off}u))"),
                 MemSpace::Local => format!("*(thread const {mt}*)(_lmem + (uint32_t({at}) + {off}u))"),
-                MemSpace::Param => format!("*(constant {mt}*)(_params + ({at} + {off}u))"),
+                MemSpace::Param => unreachable!(),
             };
             let _ = write!(out, "{mt} {vt} = {load_expr}; ");
             tmps.push(vt);
@@ -1426,11 +2312,6 @@ impl EmitCtx {
         let (space, vec_n, volatile, ty) = parse_mem_mods(mods, "st")?;
         let addr_op = arg(args, 0, "st")?;
         let src = arg(args, 1, "st")?;
-        let addr_ty = match space {
-            MemSpace::Shared | MemSpace::Param => ValTy::U32,
-            MemSpace::Global | MemSpace::Local => ValTy::U64,
-        };
-        let addr = self.parse_mem_addr(addr_op, addr_ty)?;
         let srcs = if vec_n == 1 {
             vec![src]
         } else {
@@ -1440,9 +2321,28 @@ impl EmitCtx {
             }
             v
         };
-        let at = self.next_tmp("sa");
         let esz = ty.bytes();
         let mt = ty.msl_type();
+        if space == MemSpace::Param {
+            let loc = self.resolve_param_loc(addr_op)?;
+            let ParamLoc::LocalPtr(base, boff) = loc else {
+                return Err("st.param into kernel .entry parameter is not supported".into());
+            };
+            let mut out = String::new();
+            for (k, s) in srcs.into_iter().enumerate() {
+                let sv = self.read_val(s, ty)?;
+                let byte_off = (boff + (k * esz) as i64) as u32;
+                let _ = write!(out, "*(thread {mt}*)({base} + {byte_off}u) = {sv}; ");
+            }
+            return Ok(out);
+        }
+        let addr_ty = match space {
+            MemSpace::Shared => ValTy::U32,
+            MemSpace::Global | MemSpace::Local => ValTy::U64,
+            MemSpace::Param => unreachable!(),
+        };
+        let addr = self.parse_mem_addr(addr_op, addr_ty)?;
+        let at = self.next_tmp("sa");
         let mut out = format!("{} {at} = {addr}; ", addr_ty.msl_type());
         for (k, s) in srcs.into_iter().enumerate() {
             let sv = self.read_val(s, ty)?;
@@ -1460,7 +2360,7 @@ impl EmitCtx {
                 MemSpace::Local => {
                     let _ = write!(out, "*(thread {mt}*)(_lmem + (uint32_t({at}) + {off}u)) = {sv}; ");
                 }
-                MemSpace::Param => return Err("st.param is not supported".into()),
+                MemSpace::Param => unreachable!(),
             }
         }
         Ok(out)

@@ -56,8 +56,8 @@ struct FgSwapchainState {
     width: u32,
     height: u32,
     format: u32,
-    last_real_ns: u64,
-    ema_dt_s: f64,
+    last_present_done_ns: u64,
+    ema_render_s: f64,
     total_generated: u64,
 }
 
@@ -550,11 +550,17 @@ unsafe fn run_present_dlssg(st: &mut State, queue: *mut c_void, sync: u32) -> Op
     let job = crate::slstub::take_present_dlssg_job(curr_bb, w, h, fmt)?;
 
     let now_ns = crate::hitch::now_ns();
-    if st.fg.last_real_ns != 0 && now_ns > st.fg.last_real_ns {
-        let dt = ((now_ns - st.fg.last_real_ns) as f64 / 1e9).clamp(1.0 / 240.0, 0.1);
-        st.fg.ema_dt_s = if st.fg.ema_dt_s == 0.0 { dt } else { st.fg.ema_dt_s * 0.8 + dt * 0.2 };
+    // Measure interval outside the prior `Present`'s blocking `nextDrawable()`
+    // wait so display-queue pacing cannot feed back into itself and snap down
+    // to a lower refresh divisor after a single hitch.
+    if st.fg.last_present_done_ns != 0 && now_ns > st.fg.last_present_done_ns {
+        let dt = ((now_ns - st.fg.last_present_done_ns) as f64 / 1e9).clamp(1.0 / 240.0, 0.1);
+        st.fg.ema_render_s = if st.fg.ema_render_s == 0.0 {
+            dt
+        } else {
+            st.fg.ema_render_s * 0.8 + dt * 0.2
+        };
     }
-    st.fg.last_real_ns = now_ns;
 
     let want = (job.num_frames_to_generate as usize).clamp(1, FG_MAX_OUT);
     if st.fg.width != w || st.fg.height != h || st.fg.format != fmt {
@@ -632,14 +638,14 @@ unsafe fn run_present_dlssg(st: &mut State, queue: *mut c_void, sync: u32) -> Op
     }
 
     let min_dur = if crate::dlssg_host::pacing_enabled() {
+        let hz_period = 1.0 / (st.sc.refresh_hz().max(1) as f64);
         let base = if sync > 0 {
             d3d12_metal::metal::swapchain::present_min_duration(sync, st.sc.refresh_hz())
-                .unwrap_or(st.fg.ema_dt_s.max(1.0 / 120.0))
+                .unwrap_or(hz_period * (sync.min(4) as f64))
         } else {
-            st.fg.ema_dt_s.max(1.0 / 240.0)
+            st.fg.ema_render_s.max(hz_period)
         };
-        let hz_floor = 1.0 / (st.sc.refresh_hz().max(60) as f64);
-        Some((base / (produced as f64 + 1.0)).max(hz_floor * 0.9))
+        Some(((base / (produced as f64 + 1.0)) * 0.9).max(hz_period * 0.85))
     } else {
         None
     };
@@ -650,7 +656,12 @@ unsafe fn run_present_dlssg(st: &mut State, queue: *mut c_void, sync: u32) -> Op
             match st.sc.present_aux_resource(&arc, min_dur) {
                 Ok(tok) => last_tok = tok,
                 Err(e) => {
-                    log::debug!(target: "d3d", "dlssg present_aux_resource: {e}");
+                    static LOGGED_AUX_ERR: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED_AUX_ERR.swap(true, Ordering::Relaxed) {
+                        log::warn!(target: "d3d", "dlssg present_aux_resource: {e}");
+                    } else {
+                        log::debug!(target: "d3d", "dlssg present_aux_resource: {e}");
+                    }
                     break;
                 }
             }
@@ -682,6 +693,12 @@ unsafe fn present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
     };
     let present_ns = present_scope.elapsed_ns();
     drop(present_scope);
+    if fg_paced_min_dur.is_some() {
+        st.fg.last_present_done_ns = crate::hitch::now_ns();
+    } else {
+        st.fg.last_present_done_ns = 0;
+        st.fg.ema_render_s = 0.0;
+    }
     match res {
         Ok(pr) => {
             let v = pr.timeline_value;

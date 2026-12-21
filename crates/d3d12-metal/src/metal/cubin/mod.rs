@@ -44,6 +44,9 @@ pub struct CompiledCubin {
     pub block: [u32; 3],
     pub param_bytes: usize,
     pub shared_bytes: usize,
+    pub dyn_shared_offset: usize,
+    pub uses_threadgroup_param: bool,
+    pub uses_dyn_smem_size: bool,
     pub local_bytes: usize,
     pub arch: u32,
     pso: Retained<MtlComputePipeline>,
@@ -215,7 +218,9 @@ struct CacheKey {
 
 struct Runtime {
     pso_cache: HashMap<CacheKey, Arc<CompiledCubin>>,
-    handles: HashMap<CubinHandle, Arc<CompiledCubin>>,
+    /// Maps each caller handle to `(compiled PSO, dyn_shared_bytes)` so multiple
+    /// dynamic-shared-memory sizes share the same compiled PSO.
+    handles: HashMap<CubinHandle, (Arc<CompiledCubin>, u32)>,
     next_handle: CubinHandle,
 }
 
@@ -298,11 +303,19 @@ pub fn compile_blob(
         block: norm_block,
         param_bytes: translated.param_bytes,
         shared_bytes: translated.shared_bytes,
+        dyn_shared_offset: translated.dyn_shared_offset,
+        uses_threadgroup_param: translated.uses_dynamic_shared,
+        uses_dyn_smem_size: translated.uses_dyn_smem_size,
         local_bytes: translated.local_bytes,
         arch: ptx_entry.arch,
         pso,
     });
     Ok((compiled, translated))
+}
+
+#[inline]
+fn align_up_16(v: usize) -> usize {
+    (v + 15) & !15
 }
 
 /// Create (or fetch from cache) a cubin compute shader and return its handle.
@@ -312,11 +325,6 @@ pub fn create_shader(
     entry_name: Option<&str>,
     dyn_shared_bytes: u32,
 ) -> Result<CubinHandle, String> {
-    if dyn_shared_bytes != 0 {
-        return Err(format!(
-            "cubin: dynamic shared memory ({dyn_shared_bytes} B) is not supported yet"
-        ));
-    }
     let norm_block = [block[0].max(1), block[1].max(1), block[2].max(1)];
     let name_key = entry_name.unwrap_or("").to_string();
     let hash = fatbin::fnv1a_128(blob, &format!("{TRANSLATOR_VERSION}:{name_key}"));
@@ -331,7 +339,7 @@ pub fn create_shader(
             let (compiled, _) = compile_blob(blob, entry_name, norm_block)?;
             log::debug!(
                 target: "d3d",
-                "cubin: compiled {} (sm_{}, block={}x{}x{}, params={}B, smem={}B, lmem={}B)",
+                "cubin: compiled {} (sm_{}, block={}x{}x{}, params={}B, smem={}B, dyn_off={}B, lmem={}B)",
                 compiled.entry_name,
                 compiled.arch,
                 norm_block[0],
@@ -339,22 +347,45 @@ pub fn create_shader(
                 norm_block[2],
                 compiled.param_bytes,
                 compiled.shared_bytes,
+                compiled.dyn_shared_offset,
                 compiled.local_bytes,
             );
             let mut rt = runtime().lock().unwrap();
             rt.pso_cache.entry(key).or_insert_with(|| compiled.clone()).clone()
         }
     };
+    let max_tg = super::device()
+        .map(|d| d.dev.maxThreadgroupMemoryLength())
+        .unwrap_or(ptx::MAX_THREADGROUP_BYTES);
+    let base_smem = if shader.uses_threadgroup_param {
+        shader.dyn_shared_offset
+    } else {
+        align_up_16(shader.shared_bytes)
+    };
+    let total_smem = base_smem
+        .checked_add(dyn_shared_bytes as usize)
+        .map(align_up_16)
+        .ok_or("cubin: threadgroup memory size overflow")?;
+    if total_smem > max_tg {
+        return Err(format!(
+            "cubin: total threadgroup memory {total_smem} B (static {base_smem} B + dynamic {dyn_shared_bytes} B) exceeds device limit {max_tg} B"
+        ));
+    }
     let mut rt = runtime().lock().unwrap();
     let h = rt.next_handle;
     rt.next_handle = rt.next_handle.wrapping_add(1).max(1);
-    rt.handles.insert(h, shader);
+    rt.handles.insert(h, (shader, dyn_shared_bytes));
     Ok(h)
 }
 
 /// Look up a compiled shader by handle.
 pub fn get_shader(handle: CubinHandle) -> Option<Arc<CompiledCubin>> {
-    runtime().lock().unwrap().handles.get(&handle).cloned()
+    runtime().lock().unwrap().handles.get(&handle).map(|(s, _)| s.clone())
+}
+
+/// Look up a compiled shader and its creation-time dynamic shared memory size.
+pub(crate) fn get_shader_with_dyn(handle: CubinHandle) -> Option<(Arc<CompiledCubin>, u32)> {
+    runtime().lock().unwrap().handles.get(&handle).map(|(s, d)| (s.clone(), *d))
 }
 
 /// Release a previously created cubin shader handle (keeps compiled PSO cached).
@@ -435,11 +466,11 @@ pub unsafe fn read_texture_id_from_cpu_handle(desc_cpu: usize) -> u64 {
     u64::from_le_bytes(bytes[8..16].try_into().unwrap())
 }
 
-/// Allocate a 2-buffer Metal 4 argument table (`[params, obj_table]`).
+/// Allocate a 3-buffer Metal 4 argument table (`[params, obj_table, dyn_smem_size]`).
 pub(crate) fn new_cubin_table(label: &str) -> Result<Retained<MtlArgumentTable>, String> {
     let d = super::device().ok_or("cubin: no Metal device")?;
     let desc = MTL4ArgumentTableDescriptor::new();
-    desc.setMaxBufferBindCount(2);
+    desc.setMaxBufferBindCount(3);
     desc.setMaxTextureBindCount(0);
     desc.setInitializeBindings(true);
     desc.setLabel(Some(&NSString::from_str(label)));
@@ -454,6 +485,7 @@ pub(crate) fn encode_launch(
     table: &MtlArgumentTable,
     ring: &Mutex<UploadRing>,
     shader: &CompiledCubin,
+    dyn_shared_bytes: u32,
     grid: [u32; 3],
     params: &[u8],
 ) -> Result<(), String> {
@@ -462,19 +494,34 @@ pub(crate) fn encode_launch(
     }
     let obj_va = obj_table()?.lock().unwrap().gpu_va;
     let pad_len = params.len().max(shader.param_bytes).max(16);
-    let params_addr = {
+    let (params_addr, dyn_size_addr) = {
         let mut r = ring.lock().unwrap();
-        if params.len() >= pad_len {
+        let pa = if params.len() >= pad_len {
             r.upload(params, PARAM_ALIGN)?
         } else {
             let mut padded = vec![0u8; pad_len];
             padded[..params.len()].copy_from_slice(params);
             r.upload(&padded, PARAM_ALIGN)?
-        }
+        };
+        let da = if shader.uses_dyn_smem_size {
+            Some(r.upload(&dyn_shared_bytes.to_le_bytes(), 16)?)
+        } else {
+            None
+        };
+        (pa, da)
     };
     unsafe {
         table.setAddress_atIndex(params_addr, 0);
         table.setAddress_atIndex(obj_va, 1);
+        if let Some(da) = dyn_size_addr {
+            table.setAddress_atIndex(da, 2);
+        }
+    }
+    if shader.uses_threadgroup_param {
+        let total_tg = align_up_16(shader.dyn_shared_offset + dyn_shared_bytes as usize).max(16);
+        unsafe {
+            enc.setThreadgroupMemoryLength_atIndex(total_tg, 0);
+        }
     }
     enc.setArgumentTable(Some(table));
     enc.setComputePipelineState(&shader.pso);
@@ -563,7 +610,19 @@ mod tests {
     use crate::metal::queue::{ListType, Queue};
 
     fn run_ptx_buf(ptx: &str, entry: &str, grid: [u32; 3], block: [u32; 3], out_bytes: usize, extra_params: &[u8]) -> Vec<u8> {
-        let h = create_shader(ptx.as_bytes(), block, Some(entry), 0).expect("create_shader");
+        run_ptx_buf_smem(ptx, entry, grid, block, 0, out_bytes, extra_params)
+    }
+
+    fn run_ptx_buf_smem(
+        ptx: &str,
+        entry: &str,
+        grid: [u32; 3],
+        block: [u32; 3],
+        dyn_shared_bytes: u32,
+        out_bytes: usize,
+        extra_params: &[u8],
+    ) -> Vec<u8> {
+        let h = create_shader(ptx.as_bytes(), block, Some(entry), dyn_shared_bytes).expect("create_shader");
         let d = crate::metal::device().expect("device");
         let buf = d
             .dev
@@ -971,5 +1030,219 @@ DONE_LOOP:
         }
         assert!(rep.fatbins > 0);
         assert_eq!(rep.failures.len(), 0, "first failure: {:?}", rep.failures.first());
+    }
+
+    #[test]
+    fn gpu_ptx_dynamic_shared_memory_and_aliasing() {
+        if crate::metal::device().is_none() {
+            return;
+        }
+        // Combines static `.shared`, two aliasing `.extern .shared` arrays,
+        // `%dynamic_smem_size`, and `%total_smem_size`.
+        let ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.extern .shared .align 16 .b8 dyn_a[];
+.extern .shared .align 16 .u32 dyn_b[];
+.visible .entry test_dyn_smem(.param .u64 out_ptr) {
+    .shared .align 4 .u32 stat[4];
+    .reg .u32 %r<12>;
+    .reg .u64 %rd<4>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %r0, %tid.x;
+    shl.b32 %r1, %r0, 2;
+    // Write static[tid] = tid + 100
+    add.u32 %r2, %r0, 100;
+    mov.u32 %r3, stat;
+    add.u32 %r3, %r3, %r1;
+    st.shared.u32 [%r3], %r2;
+    // Write dyn_a[tid] = tid * 7
+    mul.lo.u32 %r4, %r0, 7;
+    mov.u32 %r5, dyn_a;
+    add.u32 %r5, %r5, %r1;
+    st.shared.u32 [%r5], %r4;
+    bar.sync 0;
+    // Read reversed via dyn_b (must alias dyn_a) and add static[tid]
+    sub.u32 %r6, 3, %r0;
+    shl.b32 %r6, %r6, 2;
+    mov.u32 %r7, dyn_b;
+    add.u32 %r7, %r7, %r6;
+    ld.shared.u32 %r8, [%r7];
+    ld.shared.u32 %r9, [%r3];
+    add.u32 %r8, %r8, %r9;
+    cvt.u64.u32 %rd1, %r1;
+    add.u64 %rd2, %rd0, %rd1;
+    st.global.u32 [%rd2], %r8;
+    // Lane 0 records (%dynamic_smem_size, %total_smem_size) at out[4..6]
+    .reg .pred %p0;
+    setp.eq.u32 %p0, %r0, 0;
+    @!%p0 bra DONE;
+    mov.u32 %r10, %dynamic_smem_size;
+    mov.u32 %r11, %total_smem_size;
+    st.global.u32 [%rd0+16], %r10;
+    st.global.u32 [%rd0+20], %r11;
+DONE:
+    ret;
+}
+"#;
+        for dyn_sz in [64u32, 256u32] {
+            let bytes = run_ptx_buf_smem(ptx, "test_dyn_smem", [1, 1, 1], [4, 1, 1], dyn_sz, 24, &[]);
+            let got: Vec<u32> = bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(&got[..4], &[100 + 21, 101 + 14, 102 + 7, 103]);
+            assert_eq!(got[4], dyn_sz);
+            assert_eq!(got[5], 16 + dyn_sz);
+        }
+        // Oversized dynamic shared memory must fail honestly.
+        let err = create_shader(ptx.as_bytes(), [4, 1, 1], Some("test_dyn_smem"), 65536).unwrap_err();
+        assert!(err.contains("exceeds device limit"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn gpu_ptx_func_calls_and_errors() {
+        if crate::metal::device().is_none() {
+            return;
+        }
+        let ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.extern .shared .align 16 .u32 dyn[];
+.visible .func (.param .u32 _) fwd_decl(.param .u32 _);
+
+.func (.reg .u32 %ro) double_reg(.reg .u32 %ri) {
+    shl.b32 %ro, %ri, 1;
+    ret;
+}
+
+.func (.param .u32 out_sum, .param .u32 out_diff) pair_op(.param .align 8 .b8 pair[8]) {
+    .reg .u32 %a, %b, %s, %d;
+    ld.param.u32 %a, [pair+0];
+    ld.param.u32 %b, [pair+4];
+    add.u32 %s, %a, %b;
+    sub.u32 %d, %a, %b;
+    st.param.u32 [out_sum+0], %s;
+    st.param.u32 [out_diff+0], %d;
+    ret;
+}
+
+.func (.param .u32 r) nested_and_shared(.param .u32 x) {
+    .reg .u32 %v, %t, %off, %nbr, %d;
+    ld.param.u32 %v, [x];
+    mov.u32 %t, %tid.x;
+    shl.b32 %off, %t, 2;
+    add.u32 %off, %off, dyn;
+    st.shared.u32 [%off], %v;
+    bar.sync 0;
+    xor.b32 %nbr, %t, 1;
+    shl.b32 %nbr, %nbr, 2;
+    add.u32 %nbr, %nbr, dyn;
+    ld.shared.u32 %d, [%nbr];
+    {
+        .param .u32 p0;
+        .param .u32 rv;
+        st.param.u32 [p0], %d;
+        call.uni (rv), double_reg, (p0);
+        ld.param.u32 %d, [rv];
+    }
+    add.u32 %v, %v, %d;
+    st.param.u32 [r], %v;
+    ret;
+}
+
+.visible .entry test_funcs(.param .u64 out_ptr) {
+    .reg .u32 %t, %x, %s, %d;
+    .reg .pred %p;
+    .reg .u64 %rd0, %rd1;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %t, %tid.x;
+    add.u32 %x, %t, 10;
+    {
+        .param .u32 px;
+        .param .u32 pr;
+        st.param.u32 [px], %x;
+        call.uni (pr), nested_and_shared, (px);
+        ld.param.u32 %x, [pr];
+    }
+    // Aliased in/out param + discarded second return via `_`
+    {
+        .param .align 8 .b8 pp[8];
+        .param .u32 rs;
+        st.param.u32 [pp+0], %x;
+        st.param.u32 [pp+4], 3;
+        call.uni (rs, _), pair_op, (pp);
+        ld.param.u32 %s, [rs];
+    }
+    // Predicated call only on odd lanes
+    and.b32 %d, %t, 1;
+    setp.ne.u32 %p, %d, 0;
+    @%p call (%s), double_reg, (%s);
+    shl.b32 %d, %t, 2;
+    cvt.u64.u32 %rd1, %d;
+    add.u64 %rd1, %rd0, %rd1;
+    st.global.u32 [%rd1], %s;
+    ret;
+}
+"#;
+        let bytes = run_ptx_buf_smem(ptx, "test_funcs", [1, 1, 1], [4, 1, 1], 64, 16, &[]);
+        let got: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        // t=0: x=10, nbr=11 -> 10+22=32 -> +3=35 (even)
+        // t=1: x=11, nbr=10 -> 11+20=31 -> +3=34 -> *2=68 (odd)
+        // t=2: x=12, nbr=13 -> 12+26=38 -> +3=41 (even)
+        // t=3: x=13, nbr=12 -> 13+24=37 -> +3=40 -> *2=80 (odd)
+        assert_eq!(got, vec![35, 68, 41, 80]);
+
+        // Recursive `.func` must be rejected honestly.
+        let rec_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.func a() { call a, (); ret; }
+.visible .entry e() { call a, (); ret; }
+"#;
+        assert!(ptx::translate_entry(rec_ptx, Some("e")).unwrap_err().contains("recursive"));
+
+        // Indirect call must be rejected honestly.
+        let ind_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry e(.param .u64 fp) {
+    .reg .u64 %rd0;
+    ld.param.u64 %rd0, [fp];
+    {
+        proto: .callprototype _ ();
+        call %rd0, (), proto;
+    }
+    ret;
+}
+"#;
+        assert!(ptx::translate_entry(ind_ptx, Some("e")).unwrap_err().contains("indirect"));
+
+        // Undefined external `.func` must be rejected honestly.
+        let ext_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.extern .func missing();
+.visible .entry e() { call missing, (); ret; }
+"#;
+        assert!(ptx::translate_entry(ext_ptx, Some("e")).unwrap_err().contains("undefined"));
+
+        // `exit` inside `.func` must be rejected honestly.
+        let exit_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.func bad() { exit; }
+.visible .entry e() { call bad, (); ret; }
+"#;
+        assert!(ptx::translate_entry(exit_ptx, Some("e")).unwrap_err().contains("exit"));
     }
 }
