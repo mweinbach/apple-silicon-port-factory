@@ -899,8 +899,10 @@ impl Dlss45Config {
     pub fn from_env() -> Result<Self, String> {
         let dll = env_nonempty("PORT_DLSS45_DLL")
             .or_else(|| env_nonempty("PORT_DLSS45_PATH"))
+            .or_else(|| env_nonempty("PORT_DLSS_DLL"))
+            .or_else(|| DISCOVERED_DLL.get().map(|p| p.to_string_lossy().into_owned()))
             .ok_or_else(|| {
-                "dlss45: PORT_DLSS45=1 requires PORT_DLSS45_DLL=/path/to/nvngx_dlss.dll".to_string()
+                "dlss45: PORT_DLSS45=1 requires PORT_DLSS45_DLL=/path/to/nvngx_dlss.dll (or a bundled 310.7+ nvngx_dlss.dll)".to_string()
             })?;
         let preset_mode = env_nonempty("PORT_DLSS45_PRESET")
             .map(|s| PresetMode::parse(&s))
@@ -1823,6 +1825,44 @@ pub(crate) fn install_test_engine(engine: Arc<Engine>) -> TestEngineGuard {
     TestEngineGuard { prev }
 }
 
+static DISCOVERED_DLL: OnceLock<PathBuf> = OnceLock::new();
+
+thread_local! {
+    static AUTO_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Record an auto-discovered `nvngx_dlss.dll` path (used as fallback when
+/// `PORT_DLSS45_DLL` is omitted or when [`try_activate_for_dll`] probes it).
+pub fn register_discovered_dll(path: PathBuf) {
+    let _ = DISCOVERED_DLL.set(path);
+}
+
+/// Run `f` with the native DLSS 4.5 engine enabled strictly for this thread
+/// (used by NGX/Streamline DLSS Super Resolution so FSR/XeSS callers on
+/// `upscale_temporal` are unaffected when `PORT_DLSS45` is not globally `1`).
+pub fn with_auto_enabled<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            AUTO_ENABLED.with(|c| c.set(self.0));
+        }
+    }
+    let prev = AUTO_ENABLED.with(|c| {
+        let p = c.get();
+        c.set(true);
+        p
+    });
+    let _g = Guard(prev);
+    f()
+}
+
+fn explicit_disabled_flag() -> bool {
+    std::env::var("PORT_DLSS45")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .is_some_and(|v| !parse_bool_knob(&v))
+}
+
 fn global_enabled_flag() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -1842,7 +1882,39 @@ pub fn is_enabled() -> bool {
     {
         return true;
     }
-    global_enabled_flag()
+    global_enabled_flag() || AUTO_ENABLED.with(std::cell::Cell::get)
+}
+
+/// Probe `path` for DLSS 4.5 rrlite (preset M/L) tables and initialize the
+/// shared [`Engine`] once when compatible (unless `PORT_DLSS45=0` is explicitly
+/// set). Returns `true` only when the native DLSS 4.5 engine is ready; older
+/// `nvngx_dlss.dll` versions log at debug level so callers can host them via
+/// the PTX-to-MSL cubin runtime instead.
+pub fn try_activate_for_dll(path: &Path) -> bool {
+    #[cfg(test)]
+    if TEST_ENGINE_OVERRIDE
+        .get()
+        .is_some_and(|m| m.lock().unwrap().is_some())
+    {
+        return true;
+    }
+    if explicit_disabled_flag() {
+        return false;
+    }
+    register_discovered_dll(path.to_path_buf());
+    global_engine_slot()
+        .get_or_init(|| {
+            let res = Dlss45Config::from_env().and_then(Engine::from_config);
+            if let Err(ref e) = res {
+                log::debug!(
+                    target: "d3d",
+                    "dlss45 auto-probe ({}): {e}; will use cubin host or MetalFX",
+                    path.display()
+                );
+            }
+            res
+        })
+        .is_ok()
 }
 
 fn global_engine_slot() -> &'static OnceLock<Result<Engine, String>> {
@@ -1875,7 +1947,7 @@ pub(crate) fn active_engine() -> Option<ActiveEngine> {
     if let Some(ov) = TEST_ENGINE_OVERRIDE.get().and_then(|m| m.lock().unwrap().clone()) {
         return Some(ActiveEngine::Override(ov));
     }
-    if !global_enabled_flag() {
+    if !is_enabled() {
         return None;
     }
     match global_engine_slot().get_or_init(|| {

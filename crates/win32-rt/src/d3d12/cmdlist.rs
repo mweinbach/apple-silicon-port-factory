@@ -1263,9 +1263,26 @@ pub fn frame_interpolate_enabled() -> bool {
     d3d12_metal::metal::metalfx::is_frame_interpolator_enabled()
 }
 
-/// True when the opt-in native Metal DLSS 4.5 (rrlite M/L) backend is enabled.
+/// True when the native Metal DLSS 4.5 (rrlite M/L) backend is enabled globally
+/// or for the current scoped auto-DLSS call.
 pub fn dlss45_enabled() -> bool {
     d3d12_metal::metal::dlss45::is_enabled()
+}
+
+/// Register an auto-discovered `nvngx_dlss.dll` path with the DLSS 4.5 backend.
+pub fn dlss45_register_discovered_dll(path: std::path::PathBuf) {
+    d3d12_metal::metal::dlss45::register_discovered_dll(path);
+}
+
+/// Probe and lazily initialize the native DLSS 4.5 engine for `path` (when it
+/// contains 310.7+ rrlite preset M/L tables and `PORT_DLSS45` is not `0`).
+pub fn dlss45_try_activate_for_dll(path: &std::path::Path) -> bool {
+    d3d12_metal::metal::dlss45::try_activate_for_dll(path)
+}
+
+/// Run `f` with the native DLSS 4.5 engine enabled strictly for this thread.
+pub fn dlss45_with_auto_enabled<R>(f: impl FnOnce() -> R) -> R {
+    d3d12_metal::metal::dlss45::with_auto_enabled(f)
 }
 
 /// Evict all cached `MTL4FXTemporalScaler` history entries associated with `context_id`.
@@ -1355,6 +1372,7 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
     let camera_near = desc.camera_near;
     let camera_far = desc.camera_far;
     let camera_fov_deg = desc.camera_fov_deg;
+    let auto_dlss45 = dlss45_enabled();
     rec(this, move |l| {
         let mut params = d3d12_metal::metal::metalfx::TemporalUpscaleParams::new(
             &d,
@@ -1387,7 +1405,12 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
         params.camera_near = camera_near;
         params.camera_far = camera_far;
         params.camera_fov_deg = camera_fov_deg;
-        if let Err(e) = l.l.upscale_temporal(&params) {
+        let res = if auto_dlss45 {
+            dlss45_with_auto_enabled(|| l.l.upscale_temporal(&params))
+        } else {
+            l.l.upscale_temporal(&params)
+        };
+        if let Err(e) = res {
             log::warn!(target: "d3d", "upscale_temporal: {e}");
         }
     });
@@ -1712,9 +1735,13 @@ pub unsafe fn cubin_register_texture(srv_cpu: usize, smp_cpu: usize) -> Result<u
     d3d12_metal::metal::cubin::register_texture_from_cpu_handles(srv_cpu, smp_cpu)
 }
 
-/// Register a CUDA surface object from a D3D12 UAV CPU descriptor handle.
-pub unsafe fn cubin_register_surface(uav_cpu: usize) -> Result<u32, String> {
-    d3d12_metal::metal::cubin::register_surface_from_cpu_handle(uav_cpu)
+/// Register a CUDA surface object from a D3D12 UAV CPU descriptor handle,
+/// optionally passing the UAV's `DXGI_FORMAT` for packed `sust.b.2d.b32` stores.
+pub unsafe fn cubin_register_surface_with_format(
+    uav_cpu: usize,
+    dxgi_fmt: u32,
+) -> Result<u32, String> {
+    d3d12_metal::metal::cubin::register_surface_from_cpu_handle_with_format(uav_cpu, dxgi_fmt)
 }
 
 /// Read the raw sampler GPU resource ID from a D3D12 sampler CPU descriptor handle.

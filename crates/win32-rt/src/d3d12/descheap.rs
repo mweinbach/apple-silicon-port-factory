@@ -228,8 +228,13 @@ pub unsafe extern "win64" fn create_unordered_access_view(_dev: *mut c_void, res
     if let Err(e) = resource_heap::write_uav(handle, r.map(|r| &*r.r), c.map(|c| (&*c.r, 0)), d.as_ref()) {
         log::warn!(target: "d3d", "CreateUnorderedAccessView: {e} (null descriptor written)");
     } else if crate::misc::nvapi64::in_dlssg_call() {
-        let (va, sz) = r.map_or((0, 0), |r| (r.r.gpu_va, r.r.desc.Width));
-        crate::misc::nvapi64::note_uav_created(handle, va, sz);
+        let (va, sz, rfmt) = r.map_or((0, 0, 0), |r| (r.r.gpu_va, r.r.desc.Width, r.r.desc.Format));
+        let fmt = d
+            .as_ref()
+            .map(|u| u32::from_le_bytes([u[0], u[1], u[2], u[3]]))
+            .filter(|&f| f != 0)
+            .unwrap_or(rfmt);
+        crate::misc::nvapi64::note_uav_created(handle, va, sz, fmt);
     }
 }
 

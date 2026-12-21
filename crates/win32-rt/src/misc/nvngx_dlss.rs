@@ -76,8 +76,10 @@ struct NgxFeatureState {
     out_size: [u32; 2],
     render_preset: u32,
     first_eval: bool,
-    /// Non-zero when delegated to the real `nvngx_dlssg.dll` host (`PORT_DLSSG=1`).
-    dlssg_dll_handle: usize,
+    /// Hosted NGX snippet kind and feature handle when delegated to the real
+    /// `nvngx_dlss.dll`, `nvngx_dlssd.dll`, or `nvngx_dlssg.dll`.
+    hosted_kind: Option<crate::dlssg_host::NgxKind>,
+    hosted_handle: usize,
 }
 
 fn read_ngx_render_preset(b: &NgxParameterBlock) -> u32 {
@@ -896,21 +898,6 @@ pub extern "win64" fn NVSDK_NGX_D3D12_CreateFeature(
         | NVSDK_NGX_FEATURE_IMAGE_SIGNAL_PROCESSING
         | NVSDK_NGX_FEATURE_FRAME_GENERATION
         | NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION => {
-            let dlssg_dll_handle = if feature_id == NVSDK_NGX_FEATURE_FRAME_GENERATION
-                && crate::dlssg_host::is_enabled()
-                && cmd_list != 0
-            {
-                match unsafe { crate::dlssg_host::ngx_create_feature(cmd_list, params) } {
-                    Ok(h) => h,
-                    Err(code) => {
-                        log::warn!(target: "d3d", "dlssg: direct NGX CreateFeature failed ({code:#x}); falling back to MetalFX");
-                        0
-                    }
-                }
-            } else {
-                0
-            };
-            let handle = NEXT_NGX_HANDLE.fetch_add(1, Ordering::Relaxed);
             let (create_flags, has_create_flags, out_size, render_preset) = ngx_params()
                 .lock()
                 .unwrap()
@@ -923,6 +910,40 @@ pub extern "win64" fn NVSDK_NGX_D3D12_CreateFeature(
                     (flags, raw_flags.is_some(), [ow, oh], read_ngx_render_preset(b))
                 })
                 .unwrap_or((0, false, [0, 0], 0));
+            let want_kind = if cmd_list == 0 {
+                None
+            } else if feature_id == NVSDK_NGX_FEATURE_FRAME_GENERATION
+                && crate::dlssg_host::is_enabled()
+            {
+                Some(crate::dlssg_host::NgxKind::FrameGeneration)
+            } else if feature_id == NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION
+                && crate::dlssg_host::rr_enabled()
+            {
+                Some(crate::dlssg_host::NgxKind::RayReconstruction)
+            } else if feature_id == NVSDK_NGX_FEATURE_SUPER_SAMPLING
+                && crate::dlssg_host::sr_enabled()
+                && !crate::d3d12::cmdlist::dlss45_enabled()
+                && !crate::dlssg_host::try_use_native_dlss45(render_preset)
+            {
+                Some(crate::dlssg_host::NgxKind::SuperResolution)
+            } else {
+                None
+            };
+            let (hosted_kind, hosted_handle) = if let Some(kind) = want_kind {
+                match unsafe { crate::dlssg_host::ngx_create_feature_for(kind, cmd_list, params) } {
+                    Ok(h) => (Some(kind), h),
+                    Err(code) => {
+                        log::warn!(
+                            target: "d3d",
+                            "ngx({kind:?}): direct CreateFeature failed ({code:#x}); falling back to MetalFX"
+                        );
+                        (None, 0)
+                    }
+                }
+            } else {
+                (None, 0)
+            };
+            let handle = NEXT_NGX_HANDLE.fetch_add(1, Ordering::Relaxed);
             ngx_features().lock().unwrap().insert(
                 handle,
                 NgxFeatureState {
@@ -932,7 +953,8 @@ pub extern "win64" fn NVSDK_NGX_D3D12_CreateFeature(
                     out_size,
                     render_preset,
                     first_eval: true,
-                    dlssg_dll_handle,
+                    hosted_kind,
+                    hosted_handle,
                 },
             );
             unsafe { std::ptr::write_unaligned(out_handle, handle) };
@@ -956,7 +978,7 @@ pub extern "win64" fn NVSDK_NGX_D3D12_EvaluateFeature(
     params: usize,
     callback: usize,
 ) -> i32 {
-    let Some((feature_id, create_flags, has_create_flags, out_size, render_preset, first_eval, dlssg_dll_handle)) = ({
+    let Some((feature_id, create_flags, has_create_flags, out_size, render_preset, first_eval, hosted_kind, hosted_handle)) = ({
         let mut f = ngx_features().lock().unwrap();
         f.get_mut(&feature_handle).map(|st| {
             let first = st.first_eval;
@@ -968,13 +990,29 @@ pub extern "win64" fn NVSDK_NGX_D3D12_EvaluateFeature(
                 st.out_size,
                 st.render_preset,
                 first,
-                st.dlssg_dll_handle,
+                st.hosted_kind,
+                st.hosted_handle,
             )
         })
     }) else {
         return NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_FOUND;
     };
     let context_id = ngx_context_id(feature_handle);
+
+    if let (Some(kind), h) = (hosted_kind, hosted_handle) {
+        if h != 0 && cmd_list != 0 {
+            let rc = unsafe {
+                crate::dlssg_host::ngx_evaluate_feature_for(kind, cmd_list, h, params, callback)
+            };
+            if rc == NVSDK_NGX_RESULT_SUCCESS {
+                return rc;
+            }
+            if kind == crate::dlssg_host::NgxKind::FrameGeneration {
+                return rc;
+            }
+            log::warn!(target: "d3d", "ngx({kind:?}): EvaluateFeature failed ({rc:#x}); falling back to MetalFX");
+        }
+    }
 
     if feature_id == NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION {
         let eval = ngx_params()
@@ -1018,11 +1056,6 @@ pub extern "win64" fn NVSDK_NGX_D3D12_EvaluateFeature(
         return NVSDK_NGX_RESULT_SUCCESS;
     }
     if feature_id == NVSDK_NGX_FEATURE_FRAME_GENERATION {
-        if dlssg_dll_handle != 0 && cmd_list != 0 {
-            return unsafe {
-                crate::dlssg_host::ngx_evaluate_feature(cmd_list, dlssg_dll_handle, params, callback)
-            };
-        }
         let eval = ngx_params()
             .lock()
             .unwrap()
@@ -1057,8 +1090,17 @@ pub extern "win64" fn NVSDK_NGX_D3D12_EvaluateFeature(
     if let Some((desc, has_temporal_inputs)) = eval {
         if cmd_list != 0 {
             if crate::d3d12::cmdlist::temporal_upscale_enabled() && has_temporal_inputs {
+                let auto_45 = feature_id == NVSDK_NGX_FEATURE_SUPER_SAMPLING
+                    && crate::dlssg_host::sr_enabled()
+                    && crate::dlssg_host::try_use_native_dlss45(desc.render_preset);
                 unsafe {
-                    crate::d3d12::cmdlist::upscale_temporal(cmd_list as *mut c_void, desc);
+                    if auto_45 {
+                        crate::d3d12::cmdlist::dlss45_with_auto_enabled(|| {
+                            crate::d3d12::cmdlist::upscale_temporal(cmd_list as *mut c_void, desc);
+                        });
+                    } else {
+                        crate::d3d12::cmdlist::upscale_temporal(cmd_list as *mut c_void, desc);
+                    }
                 }
             } else {
                 unsafe {
@@ -1080,9 +1122,11 @@ pub extern "win64" fn NVSDK_NGX_D3D12_ReleaseFeature(feature_handle: usize) -> i
     let Some(st) = ngx_features().lock().unwrap().remove(&feature_handle) else {
         return NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_FOUND;
     };
-    if st.dlssg_dll_handle != 0 {
-        unsafe {
-            let _ = crate::dlssg_host::ngx_release_feature(st.dlssg_dll_handle);
+    if let Some(kind) = st.hosted_kind {
+        if st.hosted_handle != 0 {
+            unsafe {
+                let _ = crate::dlssg_host::ngx_release_feature_for(kind, st.hosted_handle);
+            }
         }
     }
     crate::d3d12::cmdlist::evict_temporal_scaler_context(ngx_context_id(feature_handle));

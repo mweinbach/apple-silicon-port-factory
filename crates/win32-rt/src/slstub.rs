@@ -551,6 +551,7 @@ struct DlssDOpts {
     world_to_camera_view: [f32; 16],
     camera_view_to_world: [f32; 16],
     alpha_upscaling_enabled: bool,
+    render_preset: u32,
 }
 
 impl Default for DlssDOpts {
@@ -566,6 +567,7 @@ impl Default for DlssDOpts {
             world_to_camera_view: identity_matrix(),
             camera_view_to_world: identity_matrix(),
             alpha_upscaling_enabled: false,
+            render_preset: 0,
         }
     }
 }
@@ -1170,6 +1172,15 @@ unsafe fn read_dlssd_options(ptr: *const c_void) -> DlssDOpts {
         world_to_camera_view: w2c,
         camera_view_to_world: c2w,
         alpha_upscaling_enabled: raw.alpha_upscaling_enabled == SL_BOOL_TRUE,
+        render_preset: match raw.mode {
+            1 => raw.performance_preset,
+            2 => raw.balanced_preset,
+            3 => raw.quality_preset,
+            4 => raw.ultra_performance_preset,
+            5 => raw.ultra_quality_preset,
+            6 => raw.dlaa_preset,
+            _ => 0,
+        },
     }
 }
 
@@ -1816,6 +1827,8 @@ pub unsafe extern "win64" fn slShutdown() -> i32 {
         crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_context_id(vp_id));
         crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_fg_context_id(vp_id));
         crate::dlssg_host::release_viewport(vp_id);
+        crate::dlssg_host::release_viewport_sr(vp_id);
+        crate::dlssg_host::release_viewport_rr(vp_id);
     }
     drop(dropped_viewports);
     OK
@@ -1825,11 +1838,20 @@ pub unsafe extern "win64" fn slIsFeatureSupported(feature: u32, _adapter: *const
     let api = state().lock().unwrap().render_api;
     if feature_supported_for_api(feature, api) {
         let path = match feature {
+            K_FEATURE_DLSS if crate::d3d12::cmdlist::dlss45_enabled() => {
+                "native Metal DLSS 4.5 (rrlite M/L)"
+            }
+            K_FEATURE_DLSS if crate::dlssg_host::sr_enabled() => {
+                "nvngx_dlss.dll host (auto DLSS 4.5 / PTX-to-MSL cubin)"
+            }
             K_FEATURE_DLSS => "MetalFX temporal bridge",
             K_FEATURE_DLSS_G if crate::dlssg_host::is_enabled() => {
                 "nvngx_dlssg.dll PTX-to-MSL host (2x-4x MFG)"
             }
             K_FEATURE_DLSS_G => "MetalFX frame-interpolator bridge",
+            K_FEATURE_DLSS_RR if crate::dlssg_host::rr_enabled() => {
+                "nvngx_dlssd.dll PTX-to-MSL host (Ray Reconstruction)"
+            }
             K_FEATURE_DLSS_RR => "MetalFX denoised-temporal bridge",
             K_FEATURE_REFLEX => "NVAPI Reflex bridge",
             K_FEATURE_PCL => "NVAPI PCL bridge",
@@ -1918,6 +1940,7 @@ pub unsafe extern "win64" fn slFreeResources(feature: u32, vp: *const u32) -> i3
     match feature {
         K_FEATURE_DLSS => {
             crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_context_id(vp_id));
+            crate::dlssg_host::release_viewport_sr(vp_id);
             let mut st = state().lock().unwrap();
             if let Some(entry) = st.viewports.get_mut(&vp_id) {
                 entry.opts = DlssOpts::default();
@@ -1926,6 +1949,7 @@ pub unsafe extern "win64" fn slFreeResources(feature: u32, vp: *const u32) -> i3
         }
         K_FEATURE_DLSS_RR => {
             crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_context_id(vp_id));
+            crate::dlssg_host::release_viewport_rr(vp_id);
             let mut st = state().lock().unwrap();
             if let Some(entry) = st.viewports.get_mut(&vp_id) {
                 entry.dlssd_opts = DlssDOpts::default();
@@ -2339,9 +2363,13 @@ pub unsafe extern "win64" fn slEvaluateFeature(
 
         let has_temporal = depth.is_some() && mvec.is_some();
         let use_temporal = crate::d3d12::cmdlist::temporal_upscale_enabled() && has_temporal;
+        let real_sr = crate::dlssg_host::sr_enabled();
+        let use_native_45 = crate::d3d12::cmdlist::dlss45_enabled()
+            || (real_sr && crate::dlssg_host::try_use_native_dlss45(opts.render_preset));
 
         // `cameraMotionIncluded == eFalse` supplies object-only motion vectors and requires
-        // reconstructing camera motion from depth + `clipToPrevClip`, which MetalFX does not do.
+        // reconstructing camera motion from depth + `clipToPrevClip`, which neither MetalFX
+        // nor direct NGX evaluation (without Streamline's MV pass) performs.
         // Reject honestly rather than silently feeding object-only MVs to temporal reprojection.
         if use_temporal && consts.camera_motion_included == Some(false) {
             log::warn!(
@@ -2356,7 +2384,8 @@ pub unsafe extern "win64" fn slEvaluateFeature(
         // running temporal accumulation with the wrong exposure normalization.
         if use_temporal
             && (opts.exposure_scale - 1.0).abs() > 1e-4
-            && !crate::d3d12::cmdlist::dlss45_enabled()
+            && !use_native_45
+            && !real_sr
         {
             log::warn!(
                 target: "d3d",
@@ -2413,7 +2442,60 @@ pub unsafe extern "win64" fn slEvaluateFeature(
         }
 
         let encoded = if use_temporal {
-            crate::d3d12::cmdlist::upscale_temporal(cmd, desc)
+            if use_native_45 {
+                crate::d3d12::cmdlist::dlss45_with_auto_enabled(|| {
+                    crate::d3d12::cmdlist::upscale_temporal(cmd, desc)
+                })
+            } else if real_sr {
+                let sr_in = crate::dlssg_host::SrEvalInputs {
+                    vp_id,
+                    perf_quality: opts.mode.saturating_sub(1).min(5) as i32,
+                    render_preset: opts.render_preset,
+                    render_size: desc.render_size,
+                    out_size: desc.upscale_size,
+                    color: color_in.native as *mut c_void,
+                    color_rect: to_subrect(Some(color_in)),
+                    output: color_out.native as *mut c_void,
+                    output_rect: to_subrect(Some(color_out)),
+                    depth: depth.map_or(std::ptr::null_mut(), |b| b.native as *mut c_void),
+                    depth_rect: to_subrect(depth),
+                    mvec: mvec.map_or(std::ptr::null_mut(), |b| b.native as *mut c_void),
+                    mvec_rect: to_subrect(mvec),
+                    exposure: exposure.map_or(std::ptr::null_mut(), |b| b.native as *mut c_void),
+                    reactive: reactive.map_or(std::ptr::null_mut(), |b| b.native as *mut c_void),
+                    reactive_rect: to_subrect(reactive),
+                    jitter: desc.jitter_offset,
+                    mv_scale: desc.motion_vector_scale,
+                    pre_exposure: desc.pre_exposure,
+                    exposure_scale: opts.exposure_scale,
+                    is_hdr: opts.color_buffers_hdr,
+                    auto_exposure: desc.auto_exposure,
+                    depth_inverted: desc.depth_reversed,
+                    mv_low_res: !desc.output_resolution_motion_vectors,
+                    mv_jittered: desc.jittered_motion_vectors,
+                    alpha_upscaling: opts.alpha_upscaling_enabled,
+                    reset: desc.reset,
+                };
+                match crate::dlssg_host::evaluate_streamline_sr(cmd, &sr_in) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        if (opts.exposure_scale - 1.0).abs() > 1e-4 {
+                            log::warn!(
+                                target: "d3d",
+                                "{e}; non-unit exposureScale={:.4} cannot fall back to MetalFX -> eErrorFeatureNotSupported",
+                                opts.exposure_scale,
+                            );
+                            return ERROR_FEATURE_NOT_SUPPORTED;
+                        }
+                        if should_log {
+                            log::warn!(target: "d3d", "{e}; falling back to MetalFX");
+                        }
+                        crate::d3d12::cmdlist::upscale_temporal(cmd, desc)
+                    }
+                }
+            } else {
+                crate::d3d12::cmdlist::upscale_temporal(cmd, desc)
+            }
         } else {
             crate::d3d12::cmdlist::upscale_resources_subrect(
                 cmd,
@@ -2439,10 +2521,10 @@ pub unsafe extern "win64" fn slEvaluateFeature(
         let Some(color_out) = tags.get(&K_BUFFER_TYPE_SCALING_OUTPUT_COLOR).copied() else {
             return ERROR_INVALID_PARAMETER;
         };
-        let depth = tags
-            .get(&K_BUFFER_TYPE_DEPTH)
-            .or_else(|| tags.get(&K_BUFFER_TYPE_LINEAR_DEPTH))
-            .copied();
+        let hw_depth = tags.get(&K_BUFFER_TYPE_DEPTH).copied();
+        let linear_depth = tags.get(&K_BUFFER_TYPE_LINEAR_DEPTH).copied();
+        let use_hw_depth = hw_depth.is_some();
+        let depth = hw_depth.or(linear_depth);
         let mvec = tags.get(&K_BUFFER_TYPE_MOTION_VECTORS).copied();
         let exposure = tags.get(&K_BUFFER_TYPE_EXPOSURE).copied();
         let reactive = tags
@@ -2451,10 +2533,15 @@ pub unsafe extern "win64" fn slEvaluateFeature(
             .copied();
         let albedo = tags.get(&K_BUFFER_TYPE_ALBEDO).copied();
         let specular_albedo = tags.get(&K_BUFFER_TYPE_SPECULAR_ALBEDO).copied();
-        let normal = tags
-            .get(&K_BUFFER_TYPE_NORMALS)
-            .or_else(|| tags.get(&K_BUFFER_TYPE_NORMAL_ROUGHNESS))
-            .copied();
+        let normal = if opts_d.normal_roughness_mode != 0 {
+            tags.get(&K_BUFFER_TYPE_NORMAL_ROUGHNESS)
+                .or_else(|| tags.get(&K_BUFFER_TYPE_NORMALS))
+                .copied()
+        } else {
+            tags.get(&K_BUFFER_TYPE_NORMALS)
+                .or_else(|| tags.get(&K_BUFFER_TYPE_NORMAL_ROUGHNESS))
+                .copied()
+        };
         let roughness = tags.get(&K_BUFFER_TYPE_ROUGHNESS).copied();
         let hit_distance = tags.get(&K_BUFFER_TYPE_SPECULAR_HIT_DISTANCE).copied();
         let specular_mvec = tags.get(&K_BUFFER_TYPE_SPECULAR_MOTION_VECTORS).copied();
@@ -2465,6 +2552,7 @@ pub unsafe extern "win64" fn slEvaluateFeature(
         }
         let has_temporal = depth.is_some() && mvec.is_some();
         let use_temporal = crate::d3d12::cmdlist::temporal_upscale_enabled() && has_temporal;
+        let real_rr = crate::dlssg_host::rr_enabled();
         if use_temporal && consts.camera_motion_included == Some(false) {
             log::warn!(
                 target: "d3d",
@@ -2472,7 +2560,7 @@ pub unsafe extern "win64" fn slEvaluateFeature(
             );
             return ERROR_FEATURE_NOT_SUPPORTED;
         }
-        if use_temporal && (opts_d.exposure_scale - 1.0).abs() > 1e-4 {
+        if use_temporal && (opts_d.exposure_scale - 1.0).abs() > 1e-4 && !real_rr {
             log::warn!(
                 target: "d3d",
                 "slEvaluateFeature(DLSS_RR, vp={vp_id}): non-unit DLSSDOptions::exposureScale={:.4} is not supported -> eErrorFeatureNotSupported",
@@ -2489,7 +2577,7 @@ pub unsafe extern "win64" fn slEvaluateFeature(
             color_buffers_hdr: opts_d.color_buffers_hdr,
             use_auto_exposure: false,
             alpha_upscaling_enabled: opts_d.alpha_upscaling_enabled,
-            render_preset: 0,
+            render_preset: opts_d.render_preset,
         };
         let base = build_dlss_temporal_desc(
             vp_id,
@@ -2550,7 +2638,79 @@ pub unsafe extern "win64" fn slEvaluateFeature(
             );
         }
         let encoded = if use_temporal {
-            crate::d3d12::cmdlist::upscale_temporal_denoised(cmd, denoised)
+            if real_rr {
+                let rr_in = crate::dlssg_host::RrEvalInputs {
+                    base: crate::dlssg_host::SrEvalInputs {
+                        vp_id,
+                        perf_quality: opts_d.mode.saturating_sub(1).min(5) as i32,
+                        render_preset: opts_d.render_preset,
+                        render_size,
+                        out_size: upscale_size,
+                        color: color_in.native as *mut c_void,
+                        color_rect: to_subrect(Some(color_in)),
+                        output: color_out.native as *mut c_void,
+                        output_rect: to_subrect(Some(color_out)),
+                        depth: depth.map_or(std::ptr::null_mut(), |b| b.native as *mut c_void),
+                        depth_rect: to_subrect(depth),
+                        mvec: mvec.map_or(std::ptr::null_mut(), |b| b.native as *mut c_void),
+                        mvec_rect: to_subrect(mvec),
+                        exposure: exposure.map_or(std::ptr::null_mut(), |b| b.native as *mut c_void),
+                        reactive: reactive.map_or(std::ptr::null_mut(), |b| b.native as *mut c_void),
+                        reactive_rect: to_subrect(reactive),
+                        jitter: denoised.base.jitter_offset,
+                        mv_scale: denoised.base.motion_vector_scale,
+                        pre_exposure: denoised.base.pre_exposure,
+                        exposure_scale: opts_d.exposure_scale,
+                        is_hdr: opts_d.color_buffers_hdr,
+                        auto_exposure: denoised.base.auto_exposure,
+                        depth_inverted: denoised.base.depth_reversed,
+                        mv_low_res: !denoised.base.output_resolution_motion_vectors,
+                        mv_jittered: denoised.base.jittered_motion_vectors,
+                        alpha_upscaling: opts_d.alpha_upscaling_enabled,
+                        reset: denoised.base.reset,
+                    },
+                    diffuse_albedo: albedo.map_or(std::ptr::null_mut(), |b| b.native as *mut c_void),
+                    diffuse_rect: to_subrect(albedo),
+                    specular_albedo: specular_albedo.map_or(std::ptr::null_mut(), |b| b.native as *mut c_void),
+                    specular_rect: to_subrect(specular_albedo),
+                    normals: normal.map_or(std::ptr::null_mut(), |b| b.native as *mut c_void),
+                    normals_rect: to_subrect(normal),
+                    roughness: if opts_d.normal_roughness_mode != 0 {
+                        std::ptr::null_mut()
+                    } else {
+                        roughness.map_or(std::ptr::null_mut(), |b| b.native as *mut c_void)
+                    },
+                    roughness_rect: to_subrect(roughness),
+                    specular_hit_dist: hit_distance.map_or(std::ptr::null_mut(), |b| b.native as *mut c_void),
+                    specular_hit_rect: to_subrect(hit_distance),
+                    specular_mvec: specular_mvec.map_or(std::ptr::null_mut(), |b| b.native as *mut c_void),
+                    transparency_layer: overlay.map_or(std::ptr::null_mut(), |b| b.native as *mut c_void),
+                    transparency_rect: to_subrect(overlay),
+                    normal_roughness_mode: opts_d.normal_roughness_mode,
+                    use_hw_depth,
+                    world_to_view: opts_d.world_to_camera_view,
+                    view_to_clip: consts.camera_view_to_clip,
+                };
+                match crate::dlssg_host::evaluate_streamline_rr(cmd, &rr_in) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        if (opts_d.exposure_scale - 1.0).abs() > 1e-4 {
+                            log::warn!(
+                                target: "d3d",
+                                "{e}; non-unit exposureScale={:.4} cannot fall back to MetalFX -> eErrorFeatureNotSupported",
+                                opts_d.exposure_scale,
+                            );
+                            return ERROR_FEATURE_NOT_SUPPORTED;
+                        }
+                        if should_log {
+                            log::warn!(target: "d3d", "{e}; falling back to MetalFX");
+                        }
+                        crate::d3d12::cmdlist::upscale_temporal_denoised(cmd, denoised)
+                    }
+                }
+            } else {
+                crate::d3d12::cmdlist::upscale_temporal_denoised(cmd, denoised)
+            }
         } else {
             crate::d3d12::cmdlist::upscale_resources_subrect(
                 cmd,

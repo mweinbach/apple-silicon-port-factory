@@ -100,11 +100,16 @@ pub struct TranslateOpts<'a> {
     pub force_device_shared: bool,
     /// Sibling same-arch PTX modules from the same fatbin providing `.func` bodies.
     pub extra_func_ptx: &'a [&'a str],
-    /// Lower `mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16` to Metal
-    /// Performance Primitives `mpp::tensor_ops::matmul2d` (`execution_simdgroup`)
-    /// when a per-warp `threadgroup` staging tile fits within 32 KiB alongside
-    /// static `.shared` memory (automatically disabled when it would overflow).
+    /// Lower `mma.sync.aligned.m16n8k{16,32}` and `wmma.mma...m16n16k16` FP16/FP8
+    /// ops to Metal Performance Primitives `mpp::tensor_ops::matmul2d`
+    /// (`execution_simdgroup`) when a per-warp `threadgroup` staging tile fits
+    /// within 32 KiB alongside static `.shared` memory (automatically disabled
+    /// when it would overflow).
     pub use_nax_mma: bool,
+    /// When `use_nax_mma` is true, execute FP8 E4M3 `m16n8k32` directly on MPP's
+    /// `metal_fp8_e4m3_format` path (`Apple10`+ NAX); otherwise widen E4M3 to
+    /// `half` before calling `matmul2d` (faster on `Apple9` without native FP8).
+    pub use_fp8_nax: bool,
     /// Total 32-lane SIMD groups per threadgroup (`ceil(bx * by * bz / 32)`).
     pub block_warps: usize,
 }
@@ -145,12 +150,14 @@ pub fn translate_entry_with_opts(
     let want = entry_name.filter(|s| !s.is_empty());
 
     let mut mod_shared = Vec::new();
+    let mut mod_consts = Vec::new();
     let mut raw_funcs: HashMap<String, RawFunc<'_>> = HashMap::new();
-    let chosen = scan_ptx_module(&clean, want, true, &mut mod_shared, &mut raw_funcs)?;
+    let chosen = scan_ptx_module(&clean, want, true, &mut mod_shared, &mut mod_consts, &mut raw_funcs)?;
     for ec in &extra_cleans {
         let mut sibling_funcs: HashMap<String, RawFunc<'_>> = HashMap::new();
         let mut _ignored_shared = Vec::new();
-        let _ = scan_ptx_module(ec, None, false, &mut _ignored_shared, &mut sibling_funcs)?;
+        let mut _ignored_consts = Vec::new();
+        let _ = scan_ptx_module(ec, None, false, &mut _ignored_shared, &mut _ignored_consts, &mut sibling_funcs)?;
         for (k, v) in sibling_funcs {
             raw_funcs.entry(k).or_insert(v);
         }
@@ -286,15 +293,25 @@ pub fn translate_entry_with_opts(
         }
     }
     let kernel_uses_func_exit = any_func_exit || any_recursive_scc;
+
+    // Pack only module-scope `.const` / `.global` initialized variables actually
+    // referenced by the entry or a reachable `.func` into one constant byte table.
+    let (const_offsets, const_bytes) = if mod_consts.is_empty() {
+        (HashMap::new(), Vec::new())
+    } else {
+        pack_referenced_consts(&mod_consts, &ast, &reach)
+    };
+
     let block_warps = opts.block_warps.max(1);
-    let has_m16n8k16 = opts.use_nax_mma
-        && (ast_has_m16n8k16(&ast)
-            || reach.order.iter().any(|f| ast_has_m16n8k16(&reach.parsed[f].ast)));
+    let has_nax_mma = opts.use_nax_mma
+        && (ast_has_nax_mma(&ast)
+            || reach.order.iter().any(|f| ast_has_nax_mma(&reach.parsed[f].ast)));
     let static_tg_used = if shared_in_device { 0 } else { align_up(base_smem, 16) };
     let per_warp_tg_budget = MAX_THREADGROUP_BYTES.saturating_sub(static_tg_used) / block_warps;
     // Never spill `.shared` to slow device memory just for NAX staging: fall back
     // to `simdgroup_half8x8` when even a single 16x8x16 tile (1024 B/warp) doesn't fit.
-    let active_nax_mma = has_m16n8k16 && per_warp_tg_budget >= 1024;
+    let active_nax_mma = has_nax_mma && per_warp_tg_budget >= 1024;
+    let use_fp8_nax = active_nax_mma && opts.use_fp8_nax;
     let (nax_max_nb, nax_max_nk) = if active_nax_mma {
         let max_nb = if per_warp_tg_budget >= 2560 {
             4
@@ -325,6 +342,7 @@ pub fn translate_entry_with_opts(
         use_nax_mma: active_nax_mma,
         nax_max_nb,
         nax_max_nk,
+        consts: &const_offsets,
         funcs: &func_sigs,
         func_ids: &func_ids,
         addr_taken_order: &addr_taken_order,
@@ -425,18 +443,49 @@ pub fn translate_entry_with_opts(
     if active_nax_mma {
         name_hash ^= (block_warps as u64).rotate_left(19)
             ^ (mma_tg_halves as u64).rotate_left(7)
+            ^ if use_fp8_nax { 0x369d_ea0f_31a5_3f85 } else { 0 }
             ^ 0x94d0_49bb_1331_11eb;
+    }
+    if !const_bytes.is_empty() {
+        name_hash ^= super::fatbin::fnv1a_64(&const_bytes).rotate_left(29);
     }
     let msl_name = format!(
         "ptx_{}_{:016x}",
         super::TRANSLATOR_VERSION,
         name_hash
     );
-    let mut msl = String::with_capacity(body_src.len() * 2 + helpers_msl.len() + 4096);
+    let mut msl = String::with_capacity(body_src.len() * 2 + helpers_msl.len() + const_bytes.len() * 4 + 4096);
     if active_nax_mma {
+        if use_fp8_nax {
+            msl.push_str("#define PTX_USE_FP8_MPP 1\n");
+        }
         msl.push_str(NAX_MMA_INCLUDES);
     }
+    // Keep small kernels (e.g. DLSS-G <= 32, DLSS CNN <= 64 MMA calls) inlined
+    // for zero call overhead; outline huge unrolled Transformer kernels (500–
+    // 1,600+ MMA calls) so AGX compilation stays ~2s instead of going quadratic.
+    let mma_calls = cfg_code.matches("ptx_mma_").count() + helpers_msl.matches("ptx_mma_").count();
+    if mma_calls > 64 {
+        msl.push_str("#define PTX_MMA_ATTR __attribute__((noinline))\n");
+    } else {
+        msl.push_str("#define PTX_MMA_ATTR inline\n");
+    }
     msl.push_str(MSL_PREAMBLE);
+    if !const_bytes.is_empty() {
+        let aligned = align_up(const_bytes.len(), 16);
+        let _ = writeln!(msl, "static constant uchar _cmem[{aligned}] __attribute__((aligned(16))) = {{");
+        for chunk in const_bytes.chunks(16) {
+            msl.push_str("    ");
+            for (ci, &b) in chunk.iter().enumerate() {
+                if ci > 0 {
+                    msl.push(',');
+                }
+                let _ = write!(msl, "{b}u");
+            }
+            msl.push_str(",\n");
+        }
+        msl.push_str("};\n\n");
+    }
     if active_nax_mma {
         msl.push_str(NAX_MMA_HELPERS);
         let _ = writeln!(msl, "static constant uint _MMA_TG_STRIDE = {mma_tg_halves}u;\n");
@@ -535,10 +584,13 @@ const NAX_MMA_INCLUDES: &str = r#"#include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #endif
+#if defined(__HAVE_METAL_FP8_E4M3_FORMAT_TYPE__)
+#include <metal_packed_numeric>
+#endif
 "#;
 
 const NAX_MMA_HELPERS: &str = r#"template <int NB, int NK>
-static inline void ptx_mma_nax_16_f16(
+static PTX_MMA_ATTR void ptx_mma_nax_16_f16(
     threadgroup half* tg,
     thread const uint32_t* a,
     thread const uint32_t* b,
@@ -608,6 +660,118 @@ static inline void ptx_mma_nax_16_f16(
 #endif
 }
 
+static PTX_MMA_ATTR uint2 ptx_mma_nax_e4m3_16n8k32_f16(
+    threadgroup half* tg,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    uint32_t c0, uint32_t c1,
+    uint lane
+) {
+#if defined(__HAVE_TENSOR__) && defined(__HAVE_METAL_FP8_E4M3_FORMAT_TYPE__) && defined(PTX_USE_FP8_MPP)
+    threadgroup uchar* base = (threadgroup uchar*)tg;
+    threadgroup uchar* sa = base;         // 16 x 32 bytes = 512 B
+    threadgroup uchar* sb = base + 512u;  // 8 x 32 bytes  = 256 B
+    threadgroup half* sc = (threadgroup half*)(base + 768u); // 16 x 8 halves = 256 B (total 1024 B)
+    uint g = lane >> 2u;
+    uint t = lane & 3u;
+    *(threadgroup uint32_t*)(sa + g * 32u + t * 4u) = a0;
+    *(threadgroup uint32_t*)(sa + (g + 8u) * 32u + t * 4u) = a1;
+    *(threadgroup uint32_t*)(sa + g * 32u + t * 4u + 16u) = a2;
+    *(threadgroup uint32_t*)(sa + (g + 8u) * 32u + t * 4u + 16u) = a3;
+    *(threadgroup uint32_t*)(sb + g * 32u + t * 4u) = b0;
+    *(threadgroup uint32_t*)(sb + g * 32u + t * 4u + 16u) = b1;
+    *(threadgroup uint32_t*)(sc + g * 8u + t * 2u) = c0;
+    *(threadgroup uint32_t*)(sc + (g + 8u) * 8u + t * 2u) = c1;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 8, 32, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto tA = metal::tensor<threadgroup metal::metal_fp8_e4m3_format, metal::dextents<int, 2>, metal::tensor_inline>(
+        sa, metal::dextents<int, 2>(32, 16));
+    auto tB = metal::tensor<threadgroup metal::metal_fp8_e4m3_format, metal::dextents<int, 2>, metal::tensor_inline>(
+        sb, metal::dextents<int, 2>(32, 8));
+    auto tC = metal::tensor<threadgroup half, metal::extents<int, 8, 16>, metal::tensor_inline>(
+        sc, metal::extents<int, 8, 16>());
+    op.run(tA, tB, tC);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    uint32_t d0 = *(threadgroup uint32_t*)(sc + g * 8u + t * 2u);
+    uint32_t d1 = *(threadgroup uint32_t*)(sc + (g + 8u) * 8u + t * 2u);
+    return uint2(d0, d1);
+#else
+    // Lane t holds k = t*4 .. t*4+3 (4 E4M3 bytes per u32); stage widened half2
+    // directly into sa[16x16], sb[8x16] for k=0..15 then k=16..31.
+    threadgroup half* sa = tg;
+    threadgroup half* sb = sa + 256u;
+    threadgroup half* sc = sb + 128u;
+    uint g = lane >> 2u;
+    uint t = lane & 3u;
+    *(threadgroup uint32_t*)(sc + g * 8u + t * 2u) = c0;
+    *(threadgroup uint32_t*)(sc + (g + 8u) * 8u + t * 2u) = c1;
+    // k = 0..15 from a0, a1, b0
+    *(threadgroup uint32_t*)(sa + g * 16u + t * 4u) = ptx_e4m3x2_to_f16x2(uint16_t(a0 & 0xffffu));
+    *(threadgroup uint32_t*)(sa + g * 16u + t * 4u + 2u) = ptx_e4m3x2_to_f16x2(uint16_t(a0 >> 16u));
+    *(threadgroup uint32_t*)(sa + (g + 8u) * 16u + t * 4u) = ptx_e4m3x2_to_f16x2(uint16_t(a1 & 0xffffu));
+    *(threadgroup uint32_t*)(sa + (g + 8u) * 16u + t * 4u + 2u) = ptx_e4m3x2_to_f16x2(uint16_t(a1 >> 16u));
+    *(threadgroup uint32_t*)(sb + g * 16u + t * 4u) = ptx_e4m3x2_to_f16x2(uint16_t(b0 & 0xffffu));
+    *(threadgroup uint32_t*)(sb + g * 16u + t * 4u + 2u) = ptx_e4m3x2_to_f16x2(uint16_t(b0 >> 16u));
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+#if defined(__HAVE_TENSOR__)
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 8, 16, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto tA = metal::tensor<threadgroup half, metal::extents<int, 16, 16>, metal::tensor_inline>(
+        sa, metal::extents<int, 16, 16>());
+    auto tB = metal::tensor<threadgroup half, metal::extents<int, 16, 8>, metal::tensor_inline>(
+        sb, metal::extents<int, 16, 8>());
+    auto tC = metal::tensor<threadgroup half, metal::extents<int, 8, 16>, metal::tensor_inline>(
+        sc, metal::extents<int, 8, 16>());
+    op.run(tA, tB, tC);
+#else
+    {
+        uint32_t ka0 = *(threadgroup uint32_t*)(sa + g * 16u + t * 2u);
+        uint32_t ka1 = *(threadgroup uint32_t*)(sa + (g + 8u) * 16u + t * 2u);
+        uint32_t ka2 = *(threadgroup uint32_t*)(sa + g * 16u + t * 2u + 8u);
+        uint32_t ka3 = *(threadgroup uint32_t*)(sa + (g + 8u) * 16u + t * 2u + 8u);
+        uint32_t kb0 = *(threadgroup uint32_t*)(sb + g * 16u + t * 2u);
+        uint32_t kb1 = *(threadgroup uint32_t*)(sb + g * 16u + t * 2u + 8u);
+        uint2 md = ptx_mma_m16n8k16_f16(ka0, ka1, ka2, ka3, kb0, kb1, c0, c1, lane);
+        *(threadgroup uint32_t*)(sc + g * 8u + t * 2u) = md.x;
+        *(threadgroup uint32_t*)(sc + (g + 8u) * 8u + t * 2u) = md.y;
+    }
+#endif
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    // k = 16..31 from a2, a3, b1
+    *(threadgroup uint32_t*)(sa + g * 16u + t * 4u) = ptx_e4m3x2_to_f16x2(uint16_t(a2 & 0xffffu));
+    *(threadgroup uint32_t*)(sa + g * 16u + t * 4u + 2u) = ptx_e4m3x2_to_f16x2(uint16_t(a2 >> 16u));
+    *(threadgroup uint32_t*)(sa + (g + 8u) * 16u + t * 4u) = ptx_e4m3x2_to_f16x2(uint16_t(a3 & 0xffffu));
+    *(threadgroup uint32_t*)(sa + (g + 8u) * 16u + t * 4u + 2u) = ptx_e4m3x2_to_f16x2(uint16_t(a3 >> 16u));
+    *(threadgroup uint32_t*)(sb + g * 16u + t * 4u) = ptx_e4m3x2_to_f16x2(uint16_t(b1 & 0xffffu));
+    *(threadgroup uint32_t*)(sb + g * 16u + t * 4u + 2u) = ptx_e4m3x2_to_f16x2(uint16_t(b1 >> 16u));
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+#if defined(__HAVE_TENSOR__)
+    op.run(tA, tB, tC);
+#else
+    {
+        uint32_t ka0 = *(threadgroup uint32_t*)(sa + g * 16u + t * 2u);
+        uint32_t ka1 = *(threadgroup uint32_t*)(sa + (g + 8u) * 16u + t * 2u);
+        uint32_t ka2 = *(threadgroup uint32_t*)(sa + g * 16u + t * 2u + 8u);
+        uint32_t ka3 = *(threadgroup uint32_t*)(sa + (g + 8u) * 16u + t * 2u + 8u);
+        uint32_t kb0 = *(threadgroup uint32_t*)(sb + g * 16u + t * 2u);
+        uint32_t kb1 = *(threadgroup uint32_t*)(sb + g * 16u + t * 2u + 8u);
+        uint32_t cc0 = *(threadgroup uint32_t*)(sc + g * 8u + t * 2u);
+        uint32_t cc1 = *(threadgroup uint32_t*)(sc + (g + 8u) * 8u + t * 2u);
+        uint2 md = ptx_mma_m16n8k16_f16(ka0, ka1, ka2, ka3, kb0, kb1, cc0, cc1, lane);
+        *(threadgroup uint32_t*)(sc + g * 8u + t * 2u) = md.x;
+        *(threadgroup uint32_t*)(sc + (g + 8u) * 8u + t * 2u) = md.y;
+    }
+#endif
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    return uint2(*(threadgroup uint32_t*)(sc + g * 8u + t * 2u), *(threadgroup uint32_t*)(sc + (g + 8u) * 8u + t * 2u));
+#endif
+}
+
 "#;
 
 const DEVICE_LDMATRIX_HELPERS: &str = r#"static inline uint32_t ptx_ldmatrix_m8n8(device const uchar* smem, uint32_t addr, uint lane, uint m) {
@@ -629,11 +793,18 @@ static inline uint32_t ptx_ldmatrix_m8n8_trans(device const uchar* smem, uint32_
 
 "#;
 
+struct ConstDecl {
+    name: String,
+    align: usize,
+    bytes: Vec<u8>,
+}
+
 fn scan_ptx_module<'a>(
     clean: &'a str,
     want: Option<&str>,
-    collect_shared: bool,
+    collect_globals: bool,
     mod_shared: &mut Vec<MemDecl>,
+    mod_consts: &mut Vec<ConstDecl>,
     raw_funcs: &mut HashMap<String, RawFunc<'a>>,
 ) -> Result<Option<(String, &'a str, &'a str, &'a str)>, String> {
     let mut scan = 0usize;
@@ -648,14 +819,16 @@ fn scan_ptx_module<'a>(
             (Some(e), None) => (true, e),
             (None, Some(f)) => (false, f),
             (None, None) => {
-                if collect_shared {
+                if collect_globals {
                     collect_shared_decls_in_slice(&clean[scan..], mod_shared)?;
+                    collect_const_decls_in_slice(&clean[scan..], mod_consts)?;
                 }
                 break;
             }
         };
-        if collect_shared {
+        if collect_globals {
             collect_shared_decls_in_slice(&clean[scan..idx], mod_shared)?;
+            collect_const_decls_in_slice(&clean[scan..idx], mod_consts)?;
         }
         if is_entry {
             let name_start = skip_ws(clean, idx + 6);
@@ -942,6 +1115,7 @@ struct KernelEnv<'f> {
     use_nax_mma: bool,
     nax_max_nb: usize,
     nax_max_nk: usize,
+    consts: &'f HashMap<String, usize>,
     funcs: &'f HashMap<String, FuncSig>,
     func_ids: &'f HashMap<String, u64>,
     addr_taken_order: &'f [String],
@@ -1303,23 +1477,36 @@ fn is_m16n8k16_f16_op(op: &str) -> bool {
     tys == [ValTy::F16, ValTy::F16, ValTy::F16, ValTy::F16]
 }
 
-fn ast_has_m16n8k16(stmts: &[Stmt<'_>]) -> bool {
+fn is_wmma_m16n16k16_f16_op(op: &str) -> bool {
+    op == "wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16"
+        || op == "wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16.satfinite"
+}
+
+fn is_mma_m16n8k32_e4m3_op(op: &str) -> bool {
+    op == "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16"
+        || op == "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16.satfinite"
+}
+
+fn ast_has_nax_mma(stmts: &[Stmt<'_>]) -> bool {
     for st in stmts {
         match st {
             Stmt::Instr(s) => {
-                if !s.contains("m16n8k16") {
+                if !s.contains("mma") {
                     continue;
                 }
                 if let Ok((_, body)) = split_pred(s) {
                     if let Ok((op, _)) = split_opcode(body) {
-                        if is_m16n8k16_f16_op(op) {
+                        if is_m16n8k16_f16_op(op)
+                            || is_wmma_m16n16k16_f16_op(op)
+                            || is_mma_m16n8k32_e4m3_op(op)
+                        {
                             return true;
                         }
                     }
                 }
             }
             Stmt::Block(inner) => {
-                if ast_has_m16n8k16(inner) {
+                if ast_has_nax_mma(inner) {
                     return true;
                 }
             }
@@ -2671,6 +2858,151 @@ fn lower_recursive_scc(
     Ok(out)
 }
 
+fn parse_ptx_int_u64(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(r) => (true, r.trim()),
+        None => (false, s),
+    };
+    let v = if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        u64::from_str_radix(hex.trim_end_matches(['U', 'u']), 16).ok()?
+    } else if let Some(hex) = body.strip_prefix("0f").or_else(|| body.strip_prefix("0F")) {
+        u32::from_str_radix(hex, 16).ok()? as u64
+    } else if let Some(hex) = body.strip_prefix("0d").or_else(|| body.strip_prefix("0D")) {
+        u64::from_str_radix(hex, 16).ok()?
+    } else {
+        body.trim_end_matches(['U', 'u']).parse::<u64>().ok()?
+    };
+    Some(if neg { v.wrapping_neg() } else { v })
+}
+
+fn collect_const_decls_in_slice(src: &str, out: &mut Vec<ConstDecl>) -> Result<(), String> {
+    for part in split_top_level(src, b';') {
+        let s = part.trim();
+        let pos = match (find_keyword(s, 0, ".const"), find_keyword(s, 0, ".global")) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => continue,
+        };
+        let tail = s[pos..].trim();
+        let (lhs, rhs) = match tail.split_once('=') {
+            Some((l, r)) => (l.trim(), Some(r.trim())),
+            None => (tail, None),
+        };
+        let toks: Vec<&str> = lhs.split_whitespace().collect();
+        let mut i = 1usize; // skip .const / .global
+        let mut align = 1usize;
+        let mut elem_bytes = 0usize;
+        while i < toks.len() {
+            let t = toks[i];
+            if t == ".align" {
+                if let Some(a) = toks.get(i + 1).and_then(|x| x.parse::<usize>().ok()) {
+                    align = a.max(1);
+                }
+                i += 2;
+                continue;
+            }
+            if t.starts_with('.') {
+                elem_bytes = match t {
+                    ".b8" | ".u8" | ".s8" => 1,
+                    ".b16" | ".u16" | ".s16" | ".f16" => 2,
+                    ".b32" | ".u32" | ".s32" | ".f32" => 4,
+                    ".b64" | ".u64" | ".s64" | ".f64" => 8,
+                    _ => elem_bytes,
+                };
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if elem_bytes == 0 || i >= toks.len() {
+            continue;
+        }
+        let decl = toks[i..].join("");
+        let (name, count) = if let Some(lb) = decl.find('[') {
+            let rb = decl.find(']').unwrap_or(decl.len());
+            let cnt = decl[lb + 1..rb].trim().parse::<usize>().unwrap_or(0);
+            (decl[..lb].trim(), cnt)
+        } else {
+            (decl.as_str(), 1)
+        };
+        if name.is_empty() || count == 0 || count.saturating_mul(elem_bytes) > (4 << 20) {
+            continue;
+        }
+        let mut bytes = vec![0u8; count * elem_bytes];
+        if let Some(init) = rhs {
+            let inner = init
+                .strip_prefix('{')
+                .and_then(|x| x.strip_suffix('}'))
+                .unwrap_or(init);
+            for (k, item) in inner.split(',').enumerate() {
+                if k >= count {
+                    break;
+                }
+                let Some(v) = parse_ptx_int_u64(item) else { continue };
+                let le = v.to_le_bytes();
+                bytes[k * elem_bytes..(k + 1) * elem_bytes].copy_from_slice(&le[..elem_bytes]);
+            }
+        }
+        if !out.iter().any(|c| c.name == name) {
+            out.push(ConstDecl { name: name.to_string(), align, bytes });
+        }
+    }
+    Ok(())
+}
+
+fn pack_referenced_consts(
+    mod_consts: &[ConstDecl],
+    entry_ast: &[Stmt<'_>],
+    reach: &Reachable<'_>,
+) -> (HashMap<String, usize>, Vec<u8>) {
+    let names: HashSet<&str> = mod_consts.iter().map(|c| c.name.as_str()).collect();
+    let mut used: HashSet<String> = HashSet::new();
+    fn scan(stmts: &[Stmt<'_>], names: &HashSet<&str>, used: &mut HashSet<String>) {
+        for st in stmts {
+            match st {
+                Stmt::Instr(s) => {
+                    let b = s.as_bytes();
+                    let mut i = 0usize;
+                    while i < b.len() {
+                        if is_ident_char(b[i]) {
+                            let start = i;
+                            while i < b.len() && is_ident_char(b[i]) {
+                                i += 1;
+                            }
+                            let tok = &s[start..i];
+                            if names.contains(tok) {
+                                used.insert(tok.to_string());
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                Stmt::Block(inner) => scan(inner, names, used),
+                _ => {}
+            }
+        }
+    }
+    scan(entry_ast, &names, &mut used);
+    for fname in &reach.order {
+        scan(&reach.parsed[fname].ast, &names, &mut used);
+    }
+    let mut offsets = HashMap::new();
+    let mut buf = Vec::new();
+    for c in mod_consts {
+        if !used.contains(&c.name) {
+            continue;
+        }
+        let off = align_up(buf.len(), c.align.max(1));
+        buf.resize(off, 0);
+        offsets.insert(c.name.clone(), off);
+        buf.extend_from_slice(&c.bytes);
+    }
+    (offsets, buf)
+}
+
 fn collect_shared_decls_in_slice(src: &str, out: &mut Vec<MemDecl>) -> Result<(), String> {
     for part in src.split(';') {
         let s = part.trim();
@@ -3008,11 +3340,16 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn declare_reg_directive(&mut self, s: &str, out_decl: &mut String, indent: &str) -> Result<(), String> {
-        let toks: Vec<&str> = s.split_whitespace().collect();
-        if toks.len() < 3 || toks[0] != ".reg" {
+        let rest_after_reg = s
+            .trim()
+            .strip_prefix(".reg")
+            .ok_or_else(|| format!("bad .reg directive: {s:?}"))?
+            .trim_start();
+        let toks: Vec<&str> = rest_after_reg.split_whitespace().collect();
+        if toks.len() < 2 {
             return Err(format!("bad .reg directive: {s:?}"));
         }
-        let mut ti = 1;
+        let mut ti = 0;
         // Skip optional vector width (rare on .reg).
         let mut vec_n = 1usize;
         if toks[ti] == ".v2" {
@@ -3034,7 +3371,7 @@ impl<'f> EmitCtx<'f> {
         if vec_n != 1 {
             return Err(format!("unsupported vector .reg directive: {s:?}"));
         }
-        let names_part = s[s.find(ty_tok).unwrap() + ty_tok.len()..].trim();
+        let names_part = rest_after_reg[rest_after_reg.find(ty_tok).unwrap() + ty_tok.len()..].trim();
         let is_inline = self.scopes.len() > 1;
         let inline_tag = self.inline_id;
         let mut decl_items = Vec::new();
@@ -3556,6 +3893,7 @@ impl<'f> EmitCtx<'f> {
             "%laneid" => ("_lane".into(), RegKind::U32),
             "%warpid" => ("_warp".into(), RegKind::U32),
             "%nwarpid" => ("_nwarp".into(), RegKind::U32),
+            "WARP_SZ" => ("32u".into(), RegKind::U32),
             "%lanemask_eq" => ("(1u << _lane)".into(), RegKind::U32),
             "%lanemask_lt" => ("((1u << _lane) - 1u)".into(), RegKind::U32),
             "%lanemask_le" => ("((2u << _lane) - 1u)".into(), RegKind::U32),
@@ -3601,6 +3939,9 @@ impl<'f> EmitCtx<'f> {
         if let Some(p) = self.params.get(s) {
             return Ok(cast_imm_u64(p.offset as u64, ty));
         }
+        if let Some(&off) = self.env.consts.get(s) {
+            return Ok(cast_imm_u64(off as u64, ty));
+        }
         if let Some(&fid) = self.env.func_ids.get(s) {
             return Ok(cast_imm_u64(fid, ty));
         }
@@ -3614,6 +3955,9 @@ impl<'f> EmitCtx<'f> {
             }
             if let Some(p) = self.params.get(sym) {
                 return Ok(cast_imm_u64((p.offset as i64 + off) as u64, ty));
+            }
+            if let Some(&base) = self.env.consts.get(sym) {
+                return Ok(cast_imm_u64((base as i64 + off) as u64, ty));
             }
         }
         // Literals
@@ -3690,8 +4034,13 @@ impl<'f> EmitCtx<'f> {
             "add" | "sub" | "mul" | "mad" | "fma" | "div" | "rem" | "min" | "max" => {
                 self.lower_arith(base, mods, &args)
             }
-            "abs" | "neg" | "rcp" | "ex2" | "sqrt" | "rsqrt" | "lg2" | "sin" | "cos" => {
+            "abs" | "neg" | "rcp" | "ex2" | "sqrt" | "rsqrt" | "lg2" | "sin" | "cos" | "tanh" => {
                 self.lower_unary(base, mods, &args)
+            }
+            "popc" => {
+                let ty = last_ty(mods, op)?;
+                let a = self.read_val(arg(&args, 1, op)?, ty)?;
+                self.write_val(arg(&args, 0, op)?, ValTy::U32, &format!("uint32_t(metal::popcount({a}))"))
             }
             "copysign" => {
                 let ty = last_ty(mods, op)?;
@@ -3728,12 +4077,25 @@ impl<'f> EmitCtx<'f> {
             "bar" => self.lower_bar(mods),
             "membar" | "fence" => Ok("threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);".into()),
             "shfl" => self.lower_shfl(mods, &args, op),
+            "vote" => self.lower_vote(mods, &args, op),
+            "prmt" => self.lower_prmt(mods, &args, op),
+            "dp2a" => self.lower_dp2a(mods, &args, op),
+            "dp4a" => self.lower_dp4a(mods, &args, op),
+            "cp" => self.lower_cp(mods, &args, op),
+            "movmatrix" => self.lower_movmatrix(mods, &args, op),
             "ldmatrix" => self.lower_ldmatrix(mods, &args, op),
             "mma" => self.lower_mma(mods, &args, op),
+            "wmma" => self.lower_wmma(mods, &args, op),
             "atom" | "red" => self.lower_atom(base, mods, &args, op),
             "tex" => self.lower_tex(mods, &args, op),
+            "tld4" => self.lower_tld4(mods, &args, op),
             "suld" => self.lower_suld(mods, &args, op),
             "sust" => self.lower_sust(mods, &args, op),
+            "trap" => Ok(if self.env.kernel_uses_func_exit {
+                "_exited = true; return;".into()
+            } else {
+                "return;".into()
+            }),
             "call" => self.lower_call(&args),
             _ => Err(format!("unsupported PTX opcode {op:?} (args: {rest})")),
         }
@@ -3814,6 +4176,27 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn lower_cvt(&mut self, mods: &[&str], args: &[&str]) -> Result<String, String> {
+        if mods.contains(&"e4m3x2") {
+            let dst = arg(args, 0, "cvt")?;
+            let relu = mods.contains(&"relu");
+            if mods.ends_with(&["f16x2", "e4m3x2"]) {
+                let sv = self.read_val(arg(args, 1, "cvt")?, ValTy::U16)?;
+                return self.write_val(dst, ValTy::U32, &format!("ptx_e4m3x2_to_f16x2({sv})"));
+            }
+            if mods.ends_with(&["e4m3x2", "f16x2"]) {
+                let sv = self.read_val(arg(args, 1, "cvt")?, ValTy::U32)?;
+                return self.write_val(dst, ValTy::U16, &format!("ptx_f16x2_to_e4m3x2({sv}, {relu})"));
+            }
+            if mods.ends_with(&["e4m3x2", "f32"]) {
+                let a = self.read_val(arg(args, 1, "cvt")?, ValTy::F32)?;
+                let b = self.read_val(arg(args, 2, "cvt")?, ValTy::F32)?;
+                return self.write_val(
+                    dst,
+                    ValTy::U16,
+                    &format!("ptx_f16x2_to_e4m3x2(as_type<uint32_t>(half2(half({b}), half({a}))), {relu})"),
+                );
+            }
+        }
         // Last two type modifiers are dst_ty, src_ty.
         let mut tys = Vec::new();
         let mut rnd = "";
@@ -3844,10 +4227,30 @@ impl<'f> EmitCtx<'f> {
         }
 
         let sv = self.read_val(arg(args, 1, "cvt")?, src_ty)?;
-        let expr = if raw_tys[1] == "f64" && dst_ty == ValTy::F32 {
-            format!("ptx_f64_to_f32({sv})")
-        } else if src_ty == ValTy::F32 && raw_tys[0] == "f64" {
-            format!("ptx_f32_to_f64({sv})")
+        let dst_f64 = raw_tys[0] == "f64";
+        let src_f64 = raw_tys[1] == "f64";
+        let expr = if src_f64 && dst_f64 {
+            sv
+        } else if src_f64 && dst_ty.is_float() {
+            let mut conv = format!("ptx_f64_to_f32({sv})");
+            if sat {
+                conv = format!("metal::saturate({conv})");
+            }
+            if dst_ty == ValTy::F32 {
+                conv
+            } else {
+                format!("{}({conv})", dst_ty.msl_type())
+            }
+        } else if dst_f64 {
+            let mut conv = if src_ty == ValTy::F32 {
+                sv
+            } else {
+                format!("float({sv})")
+            };
+            if sat {
+                conv = format!("metal::saturate({conv})");
+            }
+            format!("ptx_f32_to_f64({conv})")
         } else if src_ty.is_float() && dst_ty.is_float() {
             let rounded = match rnd {
                 "rmi" | "rm" => format!("metal::floor(float({sv}))"),
@@ -3861,8 +4264,12 @@ impl<'f> EmitCtx<'f> {
                 conv = format!("metal::saturate({conv})");
             }
             conv
-        } else if src_ty.is_float() && !dst_ty.is_float() {
-            let rf = format!("float({sv})");
+        } else if (src_ty.is_float() || src_f64) && !dst_ty.is_float() {
+            let rf = if src_f64 {
+                format!("ptx_f64_to_f32({sv})")
+            } else {
+                format!("float({sv})")
+            };
             let r = match rnd {
                 "rm" | "rmi" => format!("metal::floor({rf})"),
                 "rp" | "rpi" => format!("metal::ceil({rf})"),
@@ -4323,8 +4730,14 @@ impl<'f> EmitCtx<'f> {
             }
             return Ok(out);
         }
-        let addr_ty = match space {
-            MemSpace::Shared => ValTy::U32,
+        let is_const_sym = space == MemSpace::Global && {
+            let inner = addr_op.trim().trim_start_matches('[').trim_end_matches(']').trim();
+            self.env.consts.contains_key(inner)
+                || split_sym_offset(inner).is_some_and(|(sym, _)| self.env.consts.contains_key(sym))
+        };
+        let eff_space = if is_const_sym { MemSpace::Const } else { space };
+        let addr_ty = match eff_space {
+            MemSpace::Shared | MemSpace::Const => ValTy::U32,
             MemSpace::Global | MemSpace::Local => ValTy::U64,
             MemSpace::Param => unreachable!(),
         };
@@ -4338,12 +4751,13 @@ impl<'f> EmitCtx<'f> {
         for k in 0..vec_n {
             let vt = self.next_tmp("lv");
             let off = k * esz;
-            let load_expr = match space {
+            let load_expr = match eff_space {
                 MemSpace::Global => format!("*(device const {mt}*)(uintptr_t)({at} + {off}ull)"),
                 MemSpace::Shared if volatile => {
                     format!("*(volatile {sm_sp} {mt}*)(_smem + ({at} + {off}u))")
                 }
                 MemSpace::Shared => format!("*({sm_sp} const {mt}*)(_smem + ({at} + {off}u))"),
+                MemSpace::Const => format!("*(constant {mt}*)(_cmem + ({at} + {off}u))"),
                 MemSpace::Local => format!("*(thread const {mt}*)({lmem} + (uint32_t({at}) + {off}u))"),
                 MemSpace::Param => unreachable!(),
             };
@@ -4386,7 +4800,7 @@ impl<'f> EmitCtx<'f> {
             return Ok(out);
         }
         let addr_ty = match space {
-            MemSpace::Shared => ValTy::U32,
+            MemSpace::Shared | MemSpace::Const => ValTy::U32,
             MemSpace::Global | MemSpace::Local => ValTy::U64,
             MemSpace::Param => unreachable!(),
         };
@@ -4411,7 +4825,9 @@ impl<'f> EmitCtx<'f> {
                 MemSpace::Local => {
                     let _ = write!(out, "*(thread {mt}*)({lmem} + (uint32_t({at}) + {off}u)) = {sv}; ");
                 }
-                MemSpace::Param => unreachable!(),
+                MemSpace::Const | MemSpace::Param => {
+                    return Err("st.const is not supported".into());
+                }
             }
         }
         Ok(out)
@@ -4419,10 +4835,33 @@ impl<'f> EmitCtx<'f> {
 
     fn lower_arith(&mut self, base: &str, mods: &[&str], args: &[&str]) -> Result<String, String> {
         let ty = last_ty(mods, base)?;
+        let is_f64 = mods.contains(&"f64");
         let sat = mods.contains(&"sat");
         let is_wide = mods.contains(&"wide");
         let is_hi = mods.contains(&"hi");
         let dst = arg(args, 0, base)?;
+
+        if is_f64 {
+            let a = format!("ptx_f64_to_f32({})", self.read_val(arg(args, 1, base)?, ValTy::U64)?);
+            let b = format!("ptx_f64_to_f32({})", self.read_val(arg(args, 2, base)?, ValTy::U64)?);
+            let mut fexpr = match base {
+                "add" => format!("(({a}) + ({b}))"),
+                "sub" => format!("(({a}) - ({b}))"),
+                "mul" => format!("(({a}) * ({b}))"),
+                "mad" | "fma" => {
+                    let c = format!("ptx_f64_to_f32({})", self.read_val(arg(args, 3, base)?, ValTy::U64)?);
+                    format!("metal::fma({a}, {b}, {c})")
+                }
+                "div" => format!("(({a}) / ({b}))"),
+                "min" => format!("metal::fmin({a}, {b})"),
+                "max" => format!("metal::fmax({a}, {b})"),
+                _ => return Err(format!("unsupported {base}.f64")),
+            };
+            if sat {
+                fexpr = format!("metal::saturate({fexpr})");
+            }
+            return self.write_val(dst, ValTy::U64, &format!("ptx_f32_to_f64({fexpr})"));
+        }
 
         if (base == "mul" || base == "mad") && is_wide {
             let (out_ty, cast_fn) = match ty {
@@ -4517,8 +4956,35 @@ impl<'f> EmitCtx<'f> {
 
     fn lower_unary(&mut self, base: &str, mods: &[&str], args: &[&str]) -> Result<String, String> {
         let ty = last_ty(mods, base)?;
+        let is_f64 = mods.contains(&"f64");
         let sat = mods.contains(&"sat");
         let a = self.read_val(arg(args, 1, base)?, ty)?;
+        if is_f64 {
+            if base == "abs" && !sat {
+                return self.write_val(arg(args, 0, base)?, ValTy::U64, &format!("(({a}) & 0x7fffffffffffffffull)"));
+            }
+            if base == "neg" && !sat {
+                return self.write_val(arg(args, 0, base)?, ValTy::U64, &format!("(({a}) ^ 0x8000000000000000ull)"));
+            }
+            let fa = format!("ptx_f64_to_f32({a})");
+            let mut fexpr = match base {
+                "abs" => format!("metal::fabs({fa})"),
+                "neg" => format!("(-({fa}))"),
+                "rcp" => format!("(1.0f / ({fa}))"),
+                "ex2" => format!("metal::exp2({fa})"),
+                "lg2" => format!("metal::log2({fa})"),
+                "sqrt" => format!("metal::sqrt({fa})"),
+                "rsqrt" => format!("metal::rsqrt({fa})"),
+                "sin" => format!("metal::sin({fa})"),
+                "cos" => format!("metal::cos({fa})"),
+                "tanh" => format!("metal::tanh({fa})"),
+                _ => unreachable!(),
+            };
+            if sat {
+                fexpr = format!("metal::saturate({fexpr})");
+            }
+            return self.write_val(arg(args, 0, base)?, ValTy::U64, &format!("ptx_f32_to_f64({fexpr})"));
+        }
         let mut expr = match base {
             "abs" => format!("metal::abs(({a}))"),
             "neg" => {
@@ -4535,6 +5001,7 @@ impl<'f> EmitCtx<'f> {
             "rsqrt" => format!("metal::rsqrt(({a}))"),
             "sin" => format!("metal::sin(({a}))"),
             "cos" => format!("metal::cos(({a}))"),
+            "tanh" => format!("metal::tanh(({a}))"),
             _ => unreachable!(),
         };
         if sat && ty.is_float() {
@@ -4608,6 +5075,7 @@ impl<'f> EmitCtx<'f> {
 
     fn lower_setp(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
         let ty = last_ty(mods, op)?;
+        let is_f64 = mods.contains(&"f64");
         let cmp = mods.first().copied().ok_or_else(|| format!("missing cmp in {op}"))?;
         let bool_op = mods
             .iter()
@@ -4615,7 +5083,11 @@ impl<'f> EmitCtx<'f> {
             .find(|m| matches!(*m, "and" | "or" | "xor"));
         let a = self.read_val(arg(args, 1, op)?, ty)?;
         let b = self.read_val(arg(args, 2, op)?, ty)?;
-        let mut cond = emit_cmp(cmp, &a, &b, ty, op)?;
+        let mut cond = if is_f64 {
+            emit_cmp(cmp, &format!("ptx_f64_to_f32({a})"), &format!("ptx_f64_to_f32({b})"), ValTy::F32, op)?
+        } else {
+            emit_cmp(cmp, &a, &b, ty, op)?
+        };
         if let Some(bo) = bool_op {
             let c = self.eval_pred(arg(args, 3, op)?)?;
             cond = match bo {
@@ -4640,11 +5112,14 @@ impl<'f> EmitCtx<'f> {
 
     fn lower_set(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
         let cmp = mods.first().copied().ok_or_else(|| format!("missing cmp in {op}"))?;
-        let tys: Vec<ValTy> = mods.iter().filter_map(|m| ValTy::from_ptx(m)).collect();
+        let raw_tys: Vec<&str> = mods.iter().copied().filter(|m| ValTy::from_ptx(m).is_some()).collect();
+        let tys: Vec<ValTy> = raw_tys.iter().filter_map(|m| ValTy::from_ptx(m)).collect();
         if tys.len() != 2 {
             return Err(format!("unsupported set modifiers in {op}"));
         }
         let (dst_ty, src_ty) = (tys[0], tys[1]);
+        let dst_f64 = raw_tys[0] == "f64";
+        let src_f64 = raw_tys[1] == "f64";
         let a = self.read_val(arg(args, 1, op)?, src_ty)?;
         let b = self.read_val(arg(args, 2, op)?, src_ty)?;
         if dst_ty == ValTy::F16x2 && src_ty == ValTy::F16x2 {
@@ -4660,8 +5135,27 @@ impl<'f> EmitCtx<'f> {
             )?);
             return Ok(out);
         }
-        let c = emit_cmp(cmp, &a, &b, src_ty, op)?;
-        let expr = if dst_ty.is_float() {
+        if src_ty == ValTy::F16x2 && (dst_ty == ValTy::U32 || dst_ty == ValTy::S32) {
+            let ta = self.next_tmp("sa");
+            let tb = self.next_tmp("sb");
+            let cx = emit_cmp(cmp, &format!("{ta}.x"), &format!("{tb}.x"), ValTy::F16, op)?;
+            let cy = emit_cmp(cmp, &format!("{ta}.y"), &format!("{tb}.y"), ValTy::F16, op)?;
+            let mut out = format!("half2 {ta} = {a}; half2 {tb} = {b}; ");
+            out.push_str(&self.write_val(
+                arg(args, 0, op)?,
+                ValTy::U32,
+                &format!("((({cx}) ? 0xffffu : 0u) | (({cy}) ? 0xffff0000u : 0u))"),
+            )?);
+            return Ok(out);
+        }
+        let c = if src_f64 {
+            emit_cmp(cmp, &format!("ptx_f64_to_f32({a})"), &format!("ptx_f64_to_f32({b})"), ValTy::F32, op)?
+        } else {
+            emit_cmp(cmp, &a, &b, src_ty, op)?
+        };
+        let expr = if dst_f64 {
+            format!("(({c}) ? 0x3ff0000000000000ull : 0ull)")
+        } else if dst_ty.is_float() {
             format!("(({c}) ? {}(1.0f) : {}(0.0f))", dst_ty.msl_type(), dst_ty.msl_type())
         } else {
             format!("(({c}) ? {}(-1) : {}(0))", dst_ty.msl_type(), dst_ty.msl_type())
@@ -4821,7 +5315,253 @@ impl<'f> EmitCtx<'f> {
         Ok(out)
     }
 
+    fn lower_vote(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
+        let is_sync = mods.contains(&"sync");
+        let dst = arg(args, 0, op)?;
+        let pred = self.eval_pred(arg(args, 1, op)?)?;
+        let mask = if is_sync {
+            self.read_val(arg(args, 2, op)?, ValTy::U32)?
+        } else {
+            "0xffffffffu".into()
+        };
+        let tv = self.next_tmp("vb");
+        let tm = self.next_tmp("vm");
+        let mut out = format!(
+            "uint32_t {tm} = {mask}; uint32_t {tv} = uint32_t(metal::simd_vote::vote_t(metal::simd_ballot({pred}))) & {tm}; "
+        );
+        if mods.contains(&"ballot") {
+            out.push_str(&self.write_val(dst, ValTy::U32, &tv)?);
+        } else if mods.contains(&"any") {
+            out.push_str(&self.write_val(dst, ValTy::Pred, &format!("({tv} != 0u)"))?);
+        } else if mods.contains(&"all") {
+            out.push_str(&self.write_val(dst, ValTy::Pred, &format!("({tv} == {tm})"))?);
+        } else if mods.contains(&"uni") {
+            out.push_str(&self.write_val(dst, ValTy::Pred, &format!("({tv} == 0u || {tv} == {tm})"))?);
+        } else {
+            return Err(format!("unsupported vote mode in {op}"));
+        }
+        Ok(out)
+    }
+
+    fn lower_prmt(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
+        let mode: u32 = if mods.contains(&"f4e") {
+            1
+        } else if mods.contains(&"b4e") {
+            2
+        } else if mods.contains(&"rc8") {
+            3
+        } else if mods.contains(&"ecl") {
+            4
+        } else if mods.contains(&"ecr") {
+            5
+        } else if mods.contains(&"rc16") {
+            6
+        } else {
+            0
+        };
+        let a = self.read_val(arg(args, 1, op)?, ValTy::U32)?;
+        let b = self.read_val(arg(args, 2, op)?, ValTy::U32)?;
+        let sel = self.read_val(arg(args, 3, op)?, ValTy::U32)?;
+        self.write_val(arg(args, 0, op)?, ValTy::U32, &format!("ptx_prmt_b32({a}, {b}, {sel}, {mode}u)"))
+    }
+
+    fn lower_dp2a(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
+        let hi = mods.contains(&"hi");
+        let tys: Vec<ValTy> = mods.iter().filter_map(|m| ValTy::from_ptx(m)).collect();
+        if tys.len() != 2 {
+            return Err(format!("unsupported dp2a modifiers in {op}"));
+        }
+        let a_signed = tys[0] == ValTy::S32;
+        let b_signed = tys[1] == ValTy::S32;
+        let a = self.read_val(arg(args, 1, op)?, ValTy::U32)?;
+        let b = self.read_val(arg(args, 2, op)?, ValTy::U32)?;
+        let c = self.read_val(arg(args, 3, op)?, ValTy::U32)?;
+        self.write_val(
+            arg(args, 0, op)?,
+            ValTy::U32,
+            &format!("ptx_dp2a({a}, {b}, {c}, {hi}, {a_signed}, {b_signed})"),
+        )
+    }
+
+    fn lower_dp4a(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
+        let tys: Vec<ValTy> = mods.iter().filter_map(|m| ValTy::from_ptx(m)).collect();
+        if tys.len() != 2 {
+            return Err(format!("unsupported dp4a modifiers in {op}"));
+        }
+        let a_signed = tys[0] == ValTy::S32;
+        let b_signed = tys[1] == ValTy::S32;
+        let a = self.read_val(arg(args, 1, op)?, ValTy::U32)?;
+        let b = self.read_val(arg(args, 2, op)?, ValTy::U32)?;
+        let c = self.read_val(arg(args, 3, op)?, ValTy::U32)?;
+        self.write_val(
+            arg(args, 0, op)?,
+            ValTy::U32,
+            &format!("ptx_dp4a({a}, {b}, {c}, {a_signed}, {b_signed})"),
+        )
+    }
+
+    fn lower_cp(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
+        if !mods.contains(&"async") {
+            return Err(format!("unsupported cp form {op}"));
+        }
+        if mods.contains(&"commit_group")
+            || mods.contains(&"wait_group")
+            || mods.contains(&"wait_all")
+        {
+            // All cp.async copies are executed synchronously by the issuing thread,
+            // so per-thread completion is already guaranteed.
+            return Ok(String::new());
+        }
+        if mods.contains(&"shared") && mods.contains(&"global") {
+            let dst = self.parse_mem_addr(arg(args, 0, op)?, ValTy::U32)?;
+            let src = self.parse_mem_addr(arg(args, 1, op)?, ValTy::U64)?;
+            let sz: u32 = parse_ptx_int_u64(arg(args, 2, op)?)
+                .ok_or_else(|| format!("{op}: expected constant copy size"))?
+                as u32;
+            let src_sz = if let Some(s3) = args.get(3) {
+                self.read_val(s3, ValTy::U32)?
+            } else {
+                format!("{sz}u")
+            };
+            let sm_sp = if self.env.shared_in_device { "device" } else { "threadgroup" };
+            let td = self.next_tmp("cpd");
+            let ts = self.next_tmp("cps");
+            let tn = self.next_tmp("cpn");
+            if args.get(3).is_none() && (sz == 4 || sz == 8 || sz == 16) {
+                let words = sz / 4;
+                let mut out = format!(
+                    "uint32_t {td} = {dst}; uint64_t {ts} = {src}; "
+                );
+                for w in 0..words {
+                    let off = w * 4;
+                    let _ = write!(
+                        out,
+                        "*({sm_sp} uint32_t*)(_smem + ({td} + {off}u)) = *(device const uint32_t*)(uintptr_t)({ts} + {off}ull); "
+                    );
+                }
+                return Ok(out);
+            }
+            return Ok(format!(
+                "{{ uint32_t {td} = {dst}; uint64_t {ts} = {src}; uint32_t {tn} = {src_sz}; \
+                 if ({tn} >= {sz}u) {{ for (uint32_t _ci = 0u; _ci < {sz}u; _ci += 4u) {{ *({sm_sp} uint32_t*)(_smem + {td} + _ci) = *(device const uint32_t*)(uintptr_t)({ts} + uint64_t(_ci)); }} }} \
+                 else {{ for (uint32_t _ci = 0u; _ci < {sz}u; ++_ci) {{ _smem[{td} + _ci] = (_ci < {tn}) ? *(device const uchar*)(uintptr_t)({ts} + uint64_t(_ci)) : uchar(0u); }} }} }}"
+            ));
+        }
+        Err(format!("unsupported cp.async form {op}"))
+    }
+
+    fn lower_movmatrix(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
+        if !mods.contains(&"m8n8") || !mods.contains(&"b16") {
+            return Err(format!("unsupported movmatrix form {op}"));
+        }
+        let a = self.read_val(arg(args, 1, op)?, ValTy::U32)?;
+        self.write_val(arg(args, 0, op)?, ValTy::U32, &format!("ptx_movmatrix_m8n8_trans({a}, _lane)"))
+    }
+
+    fn lower_wmma(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
+        if !is_wmma_m16n16k16_f16_op(op) {
+            return Err(format!("unsupported wmma form {op} (mods {mods:?})"));
+        }
+        // On sm_75/sm_80/sm_89, wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16
+        // reads only a[0..4] and b[0..4] (a[4..8]/b[4..8] are legacy Volta slots)
+        // and computes two adjacent m16n8k16.row.col.f16.f16.f16.f16 tiles sharing A:
+        //   {d0, d1} = A * {b0, b1} + {c0, c1}
+        //   {d2, d3} = A * {b2, b3} + {c2, c3}
+        let ds = parse_vec_operands(arg(args, 0, op)?)?;
+        let as_ = parse_vec_operands(arg(args, 1, op)?)?;
+        let bs = parse_vec_operands(arg(args, 2, op)?)?;
+        let cs = parse_vec_operands(arg(args, 3, op)?)?;
+        if ds.len() != 4 || as_.len() != 8 || bs.len() != 8 || cs.len() != 4 {
+            return Err(format!("{op}: unexpected operand lengths"));
+        }
+        let a0 = self.read_val(as_[0], ValTy::U32)?;
+        let a1 = self.read_val(as_[1], ValTy::U32)?;
+        let a2 = self.read_val(as_[2], ValTy::U32)?;
+        let a3 = self.read_val(as_[3], ValTy::U32)?;
+        let b0 = self.read_val(bs[0], ValTy::U32)?;
+        let b1 = self.read_val(bs[1], ValTy::U32)?;
+        let b2 = self.read_val(bs[2], ValTy::U32)?;
+        let b3 = self.read_val(bs[3], ValTy::U32)?;
+        let c0 = self.read_val(cs[0], ValTy::U32)?;
+        let c1 = self.read_val(cs[1], ValTy::U32)?;
+        let c2 = self.read_val(cs[2], ValTy::U32)?;
+        let c3 = self.read_val(cs[3], ValTy::U32)?;
+        if self.env.use_nax_mma && self.env.nax_max_nb >= 2 {
+            self.mma_tg_halves = self.mma_tg_halves.max(768);
+            let mut out = format!(
+                "{{ uint32_t _ma[4] = {{ {a0}, {a1}, {a2}, {a3} }}; uint32_t _mb[4] = {{ {b0}, {b1}, {b2}, {b3} }}; uint32_t _mc[4] = {{ {c0}, {c1}, {c2}, {c3} }}; ptx_mma_nax_16_f16<2, 1>(_mma_tg + _warp * _MMA_TG_STRIDE, _ma, _mb, _mc, _lane); "
+            );
+            for (k, d) in ds.iter().enumerate() {
+                out.push_str(&self.write_val(d, ValTy::U32, &format!("_mc[{k}]"))?);
+                out.push(' ');
+            }
+            out.push('}');
+            return Ok(out);
+        }
+        if self.env.use_nax_mma {
+            self.mma_tg_halves = self.mma_tg_halves.max(512);
+            let mut out = format!(
+                "{{ uint32_t _ma[4] = {{ {a0}, {a1}, {a2}, {a3} }}; uint32_t _mb0[2] = {{ {b0}, {b1} }}; uint32_t _mc0[2] = {{ {c0}, {c1} }}; ptx_mma_nax_16_f16<1, 1>(_mma_tg + _warp * _MMA_TG_STRIDE, _ma, _mb0, _mc0, _lane); uint32_t _mb1[2] = {{ {b2}, {b3} }}; uint32_t _mc1[2] = {{ {c2}, {c3} }}; ptx_mma_nax_16_f16<1, 1>(_mma_tg + _warp * _MMA_TG_STRIDE, _ma, _mb1, _mc1, _lane); "
+            );
+            out.push_str(&self.write_val(ds[0], ValTy::U32, "_mc0[0]")?);
+            out.push(' ');
+            out.push_str(&self.write_val(ds[1], ValTy::U32, "_mc0[1]")?);
+            out.push(' ');
+            out.push_str(&self.write_val(ds[2], ValTy::U32, "_mc1[0]")?);
+            out.push(' ');
+            out.push_str(&self.write_val(ds[3], ValTy::U32, "_mc1[1]")?);
+            out.push_str(" }");
+            return Ok(out);
+        }
+        let td0 = self.next_tmp("wd");
+        let td1 = self.next_tmp("wd");
+        let mut out = format!(
+            "uint2 {td0} = ptx_mma_m16n8k16_f16({a0}, {a1}, {a2}, {a3}, {b0}, {b1}, {c0}, {c1}, _lane); \
+             uint2 {td1} = ptx_mma_m16n8k16_f16({a0}, {a1}, {a2}, {a3}, {b2}, {b3}, {c2}, {c3}, _lane); "
+        );
+        out.push_str(&self.write_val(ds[0], ValTy::U32, &format!("{td0}.x"))?);
+        out.push(' ');
+        out.push_str(&self.write_val(ds[1], ValTy::U32, &format!("{td0}.y"))?);
+        out.push(' ');
+        out.push_str(&self.write_val(ds[2], ValTy::U32, &format!("{td1}.x"))?);
+        out.push(' ');
+        out.push_str(&self.write_val(ds[3], ValTy::U32, &format!("{td1}.y"))?);
+        Ok(out)
+    }
+
     fn lower_mma(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
+        if is_mma_m16n8k32_e4m3_op(op) {
+            let ds = parse_vec_operands(arg(args, 0, op)?)?;
+            let as_ = parse_vec_operands(arg(args, 1, op)?)?;
+            let bs = parse_vec_operands(arg(args, 2, op)?)?;
+            let cs = parse_vec_operands(arg(args, 3, op)?)?;
+            if ds.len() != 2 || as_.len() != 4 || bs.len() != 2 || cs.len() != 2 {
+                return Err(format!("{op}: unexpected operand lengths"));
+            }
+            let a0 = self.read_val(as_[0], ValTy::U32)?;
+            let a1 = self.read_val(as_[1], ValTy::U32)?;
+            let a2 = self.read_val(as_[2], ValTy::U32)?;
+            let a3 = self.read_val(as_[3], ValTy::U32)?;
+            let b0 = self.read_val(bs[0], ValTy::U32)?;
+            let b1 = self.read_val(bs[1], ValTy::U32)?;
+            let c0 = self.read_val(cs[0], ValTy::U32)?;
+            let c1 = self.read_val(cs[1], ValTy::U32)?;
+            let td = self.next_tmp("md");
+            let mut out = if self.env.use_nax_mma {
+                self.mma_tg_halves = self.mma_tg_halves.max(512);
+                format!(
+                    "uint2 {td} = ptx_mma_nax_e4m3_16n8k32_f16(_mma_tg + _warp * _MMA_TG_STRIDE, {a0}, {a1}, {a2}, {a3}, {b0}, {b1}, {c0}, {c1}, _lane); "
+                )
+            } else {
+                format!(
+                    "uint2 {td} = ptx_mma_e4m3_16n8k32_f16({a0}, {a1}, {a2}, {a3}, {b0}, {b1}, {c0}, {c1}, _lane); "
+                )
+            };
+            out.push_str(&self.write_val(ds[0], ValTy::U32, &format!("{td}.x"))?);
+            out.push(' ');
+            out.push_str(&self.write_val(ds[1], ValTy::U32, &format!("{td}.y"))?);
+            return Ok(out);
+        }
         let is_k16 = mods.contains(&"m16n8k16");
         let is_k8 = mods.contains(&"m16n8k8");
         if (!is_k16 && !is_k8)
@@ -4887,24 +5627,44 @@ impl<'f> EmitCtx<'f> {
         let is_red = base == "red";
         let (dst, addr_i, val_i) = if is_red { (None, 0, 1) } else { (Some(arg(args, 0, op)?), 1, 2) };
         let ty = last_ty(mods, op)?;
-        let addr = self.parse_mem_addr(arg(args, addr_i, op)?, ValTy::U64)?;
-        let val = self.read_val(arg(args, val_i, op)?, ty)?;
         let is_shared = mods.contains(&"shared");
-        if is_shared {
-            return Err(format!("shared atomic {op} not yet implemented"));
+        let addr_ty = if is_shared { ValTy::U32 } else { ValTy::U64 };
+        let addr = self.parse_mem_addr(arg(args, addr_i, op)?, addr_ty)?;
+        let val = self.read_val(arg(args, val_i, op)?, ty)?;
+        let sm_sp = if self.env.shared_in_device { "device" } else { "threadgroup" };
+        let ptr_expr = |aty: &str| {
+            if is_shared {
+                format!("({sm_sp} {aty}*)(_smem + ({addr}))")
+            } else {
+                format!("(device {aty}*)(uintptr_t)({addr})")
+            }
+        };
+        if mods.contains(&"add") && ty == ValTy::F32 {
+            let helper = if is_shared && !self.env.shared_in_device {
+                "ptx_atomic_add_f32_tg"
+            } else {
+                "ptx_atomic_add_f32_dev"
+            };
+            let call = format!("{helper}({}, {val})", ptr_expr("metal::atomic_uint"));
+            return match dst {
+                Some(d) => self.write_val(d, ValTy::F32, &call),
+                None => Ok(format!("(void){call};")),
+            };
         }
-        if mods.contains(&"min") && (ty == ValTy::S64 || ty == ValTy::U64) {
+        if mods.contains(&"min") && (ty == ValTy::S64 || ty == ValTy::U64) && !is_shared {
             let mut out = format!(
-                "metal::atomic_min_explicit((device metal::atomic_ulong*)(uintptr_t)({addr}), as_type<uint64_t>({val}), metal::memory_order_relaxed); "
+                "metal::atomic_min_explicit({}, as_type<uint64_t>({val}), metal::memory_order_relaxed); ",
+                ptr_expr("metal::atomic_ulong")
             );
             if let Some(d) = dst {
                 out.push_str(&self.write_val(d, ty, "0")?);
             }
             return Ok(out);
         }
-        if mods.contains(&"max") && (ty == ValTy::S64 || ty == ValTy::U64) {
+        if mods.contains(&"max") && (ty == ValTy::S64 || ty == ValTy::U64) && !is_shared {
             let mut out = format!(
-                "metal::atomic_max_explicit((device metal::atomic_ulong*)(uintptr_t)({addr}), as_type<uint64_t>({val}), metal::memory_order_relaxed); "
+                "metal::atomic_max_explicit({}, as_type<uint64_t>({val}), metal::memory_order_relaxed); ",
+                ptr_expr("metal::atomic_ulong")
             );
             if let Some(d) = dst {
                 out.push_str(&self.write_val(d, ty, "0")?);
@@ -4933,7 +5693,7 @@ impl<'f> EmitCtx<'f> {
             ValTy::S32 => "metal::atomic_int",
             _ => return Err(format!("unsupported atomic type {ty:?} in {op}")),
         };
-        let call = format!("metal::{fn_name}((device {aty}*)(uintptr_t)({addr}), {val}, metal::memory_order_relaxed)");
+        let call = format!("metal::{fn_name}({}, {val}, metal::memory_order_relaxed)", ptr_expr(aty));
         match dst {
             Some(d) => self.write_val(d, ty, &call),
             None => Ok(format!("(void){call};")),
@@ -4968,9 +5728,50 @@ impl<'f> EmitCtx<'f> {
         } else {
             return Err(format!("unsupported tex modifier combo {op}"));
         };
+        let is_f16_dst = mods.contains(&"f16");
         for (k, d) in ds.iter().enumerate() {
             let c = ["x", "y", "z", "w"][k];
-            out.push_str(&self.write_val(d, ValTy::F32, &format!("{tv}.{c}"))?);
+            if is_f16_dst {
+                out.push_str(&self.write_val(d, ValTy::F16, &format!("half({tv}.{c})"))?);
+            } else {
+                out.push_str(&self.write_val(d, ValTy::F32, &format!("{tv}.{c}"))?);
+            }
+            out.push(' ');
+        }
+        Ok(out)
+    }
+
+    fn lower_tld4(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
+        if !mods.contains(&"2d") || !mods.contains(&"v4") {
+            return Err(format!("unsupported tld4 form {op}"));
+        }
+        let comp: u32 = if mods.contains(&"r") {
+            0
+        } else if mods.contains(&"g") {
+            1
+        } else if mods.contains(&"b") {
+            2
+        } else if mods.contains(&"a") {
+            3
+        } else {
+            return Err(format!("missing component in {op}"));
+        };
+        let ds = parse_vec_operands(arg(args, 0, op)?)?;
+        let (handle_op, coord_op) = split_tex_bracket(arg(args, 1, op)?)?;
+        let coords = parse_vec_operands(coord_op)?;
+        let h = self.read_val(handle_op, ValTy::U64)?;
+        let u = self.read_val(coords[0], ValTy::F32)?;
+        let v = self.read_val(coords[1], ValTy::F32)?;
+        let tv = self.next_tmp("tg");
+        let is_f16_dst = mods.contains(&"f16");
+        let mut out = format!("float4 {tv} = ptx_tld4_2d(_objs, {h}, {u}, {v}, {comp}u); ");
+        for (k, d) in ds.iter().enumerate() {
+            let c = ["x", "y", "z", "w"][k];
+            if is_f16_dst {
+                out.push_str(&self.write_val(d, ValTy::F16, &format!("half({tv}.{c})"))?);
+            } else {
+                out.push_str(&self.write_val(d, ValTy::F32, &format!("{tv}.{c}"))?);
+            }
             out.push(' ');
         }
         Ok(out)
@@ -5000,22 +5801,82 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn lower_sust(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
-        if !mods.contains(&"2d") || !mods.contains(&"v4") {
+        if !mods.contains(&"2d") {
             return Err(format!("unsupported sust form {op}"));
         }
+        let vec_n = if mods.contains(&"v4") {
+            4usize
+        } else if mods.contains(&"v2") {
+            2usize
+        } else {
+            1usize
+        };
+        let is_byte = mods.contains(&"b");
+        let is_b8 = mods.contains(&"b8");
+        let is_b16 = mods.contains(&"b16");
         let (handle_op, coord_op) = split_tex_bracket(arg(args, 0, op)?)?;
         let coords = parse_vec_operands(coord_op)?;
-        let vs = parse_vec_operands(arg(args, 1, op)?)?;
+        let val_op = arg(args, 1, op)?.trim();
+        let vs = if val_op.starts_with('{') {
+            parse_vec_operands(val_op)?
+        } else {
+            vec![val_op]
+        };
+        if vs.len() < vec_n {
+            return Err(format!("{op}: expected {vec_n} values, got {}", vs.len()));
+        }
         let h = self.read_val(handle_op, ValTy::U64)?;
         let x = self.read_val(coords[0], ValTy::S32)?;
         let y = self.read_val(coords[1], ValTy::S32)?;
-        let is_byte = mods.contains(&"b");
-        let px = if is_byte { format!("(({x}) >> 4)") } else { x };
-        let r = self.read_val(vs[0], ValTy::F32)?;
-        let g = self.read_val(vs[1], ValTy::F32)?;
-        let b = self.read_val(vs[2], ValTy::F32)?;
-        let a = self.read_val(vs[3], ValTy::F32)?;
-        Ok(format!("ptx_sust_2d(_objs, {h}, {px}, {y}, float4({r}, {g}, {b}, {a}));"))
+        if is_byte && vec_n == 1 && !is_b8 && !is_b16 {
+            let bits = self.read_val(vs[0], ValTy::U32)?;
+            return Ok(format!("ptx_sust_b32_2d(_objs, {h}, {x}, {y}, {bits});"));
+        }
+        if is_b16 {
+            let px = if is_byte {
+                if vec_n == 4 { format!("(({x}) >> 3)") } else if vec_n == 2 { format!("(({x}) >> 2)") } else { format!("(({x}) >> 1)") }
+            } else {
+                x
+            };
+            let mut comps = [String::from("0.0f"), String::from("0.0f"), String::from("0.0f"), String::from("0.0f")];
+            for k in 0..vec_n {
+                let hv = self.read_val(vs[k], ValTy::F16)?;
+                comps[k] = format!("float({hv})");
+            }
+            return Ok(format!(
+                "ptx_sust_2d(_objs, {h}, {px}, {y}, float4({}, {}, {}, {}));",
+                comps[0], comps[1], comps[2], comps[3]
+            ));
+        }
+        if is_b8 {
+            let px = if is_byte {
+                if vec_n == 4 { format!("(({x}) >> 2)") } else if vec_n == 2 { format!("(({x}) >> 1)") } else { x }
+            } else {
+                x
+            };
+            let mut comps = [String::from("0.0f"), String::from("0.0f"), String::from("0.0f"), String::from("0.0f")];
+            for k in 0..vec_n {
+                let bv = self.read_val(vs[k], ValTy::U8)?;
+                comps[k] = format!("(float({bv}) * (1.0f / 255.0f))");
+            }
+            return Ok(format!(
+                "ptx_sust_2d(_objs, {h}, {px}, {y}, float4({}, {}, {}, {}));",
+                comps[0], comps[1], comps[2], comps[3]
+            ));
+        }
+        let px = if is_byte {
+            if vec_n == 4 { format!("(({x}) >> 4)") } else if vec_n == 2 { format!("(({x}) >> 3)") } else { format!("(({x}) >> 2)") }
+        } else {
+            x
+        };
+        let mut comps = [String::from("0.0f"), String::from("0.0f"), String::from("0.0f"), String::from("0.0f")];
+        for k in 0..vec_n {
+            comps[k] = self.read_val(vs[k], ValTy::F32)?;
+        }
+        Ok(format!(
+            "ptx_sust_2d(_objs, {h}, {px}, {y}, float4({}, {}, {}, {}));",
+            comps[0], comps[1], comps[2], comps[3]
+        ))
     }
 }
 
@@ -5029,6 +5890,7 @@ enum MemSpace {
     Shared,
     Local,
     Param,
+    Const,
 }
 
 fn parse_mem_mods(mods: &[&str], op: &str) -> Result<(MemSpace, usize, bool, ValTy), String> {
@@ -5042,6 +5904,7 @@ fn parse_mem_mods(mods: &[&str], op: &str) -> Result<(MemSpace, usize, bool, Val
             "shared" => space = MemSpace::Shared,
             "local" => space = MemSpace::Local,
             "param" => space = MemSpace::Param,
+            "const" => space = MemSpace::Const,
             "volatile" => volatile = true,
             "v2" => vec_n = 2,
             "v4" => vec_n = 4,
@@ -5527,7 +6390,7 @@ struct CudaTexSlot {
 struct CudaSurfSlot {
     texture2d<float, access::read_write> rw;
     uint32_t valid;
-    uint32_t pad;
+    uint32_t fmt;
 };
 
 struct CudaObjTable {
@@ -5708,7 +6571,7 @@ static inline uint32_t ptx_sg_to_row(metal::simdgroup_half8x8 m, uint to_ptx) {
     return simd_shuffle(as_type<uint32_t>(h), to_ptx);
 }
 
-static inline uint2 ptx_mma_m16n8k16_f16(
+static PTX_MMA_ATTR uint2 ptx_mma_m16n8k16_f16(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1,
     uint32_t c0, uint32_t c1,
@@ -5731,7 +6594,7 @@ static inline uint2 ptx_mma_m16n8k16_f16(
     return uint2(ptx_sg_to_row(md0, to_ptx), ptx_sg_to_row(md1, to_ptx));
 }
 
-static inline uint2 ptx_mma_m16n8k8_f16(
+static PTX_MMA_ATTR uint2 ptx_mma_m16n8k8_f16(
     uint32_t a0, uint32_t a1,
     uint32_t b0,
     uint32_t c0, uint32_t c1,
@@ -5794,6 +6657,282 @@ static inline void ptx_sust_2d(constant CudaObjTable& objs, uint64_t h, int32_t 
     uint32_t hh = s.rw.get_height();
     if (x < 0 || y < 0 || uint32_t(x) >= w || uint32_t(y) >= hh) return;
     s.rw.write(val, uint2(x, y));
+}
+
+static inline float ptx_uf11_to_f32(uint32_t v) {
+    uint32_t e = (v >> 6u) & 0x1fu;
+    uint32_t m = v & 0x3fu;
+    if (e == 0u) return m == 0u ? 0.0f : (float(m) * (1.0f / 1048576.0f));
+    if (e == 31u) return as_type<float>(0x7f800000u | (m << 17u));
+    return as_type<float>(((e + 112u) << 23u) | (m << 17u));
+}
+
+static inline float ptx_uf10_to_f32(uint32_t v) {
+    uint32_t e = (v >> 5u) & 0x1fu;
+    uint32_t m = v & 0x1fu;
+    if (e == 0u) return m == 0u ? 0.0f : (float(m) * (1.0f / 524288.0f));
+    if (e == 31u) return as_type<float>(0x7f800000u | (m << 18u));
+    return as_type<float>(((e + 112u) << 23u) | (m << 18u));
+}
+
+static inline void ptx_sust_b32_2d(constant CudaObjTable& objs, uint64_t h, int32_t bx, int32_t y, uint32_t bits) {
+    uint32_t idx = uint32_t(h);
+    if (idx == 0u || idx >= objs.surf_cap) return;
+    device const CudaSurfSlot& s = objs.surf[idx];
+    if (s.valid == 0u) return;
+    uint32_t w = s.rw.get_width();
+    uint32_t hh = s.rw.get_height();
+    if (bx < 0 || y < 0 || uint32_t(y) >= hh) return;
+    // Sub-32-bit texel formats receive packed adjacent texels from a 32-bit sust.b.2d.b32.
+    switch (s.fmt) {
+        case 54u: { // DXGI_FORMAT_R16_FLOAT (2 B/texel)
+            uint32_t tx = uint32_t(bx) >> 1u;
+            half2 hv = as_type<half2>(bits);
+            if (tx < w) s.rw.write(float4(float(hv.x), 0.0f, 0.0f, 1.0f), uint2(tx, y));
+            if (tx + 1u < w) s.rw.write(float4(float(hv.y), 0.0f, 0.0f, 1.0f), uint2(tx + 1u, y));
+            return;
+        }
+        case 56u: { // DXGI_FORMAT_R16_UNORM (2 B/texel)
+            uint32_t tx = uint32_t(bx) >> 1u;
+            if (tx < w) s.rw.write(float4(float(bits & 0xffffu) * (1.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(tx, y));
+            if (tx + 1u < w) s.rw.write(float4(float(bits >> 16u) * (1.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(tx + 1u, y));
+            return;
+        }
+        case 58u: { // DXGI_FORMAT_R16_SNORM (2 B/texel)
+            uint32_t tx = uint32_t(bx) >> 1u;
+            if (tx < w) s.rw.write(float4(metal::clamp(float(int16_t(bits & 0xffffu)) / 32767.0f, -1.0f, 1.0f), 0.0f, 0.0f, 1.0f), uint2(tx, y));
+            if (tx + 1u < w) s.rw.write(float4(metal::clamp(float(int16_t(bits >> 16u)) / 32767.0f, -1.0f, 1.0f), 0.0f, 0.0f, 1.0f), uint2(tx + 1u, y));
+            return;
+        }
+        case 49u: { // DXGI_FORMAT_R8G8_UNORM (2 B/texel)
+            uint32_t tx = uint32_t(bx) >> 1u;
+            if (tx < w) s.rw.write(float4(float(bits & 0xffu) * (1.0f / 255.0f), float((bits >> 8u) & 0xffu) * (1.0f / 255.0f), 0.0f, 1.0f), uint2(tx, y));
+            if (tx + 1u < w) s.rw.write(float4(float((bits >> 16u) & 0xffu) * (1.0f / 255.0f), float((bits >> 24u) & 0xffu) * (1.0f / 255.0f), 0.0f, 1.0f), uint2(tx + 1u, y));
+            return;
+        }
+        case 61u: { // DXGI_FORMAT_R8_UNORM (1 B/texel)
+            uint32_t tx = uint32_t(bx);
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                if (tx + k < w) s.rw.write(float4(float((bits >> (k * 8u)) & 0xffu) * (1.0f / 255.0f), 0.0f, 0.0f, 1.0f), uint2(tx + k, y));
+            }
+            return;
+        }
+        default: break;
+    }
+    uint32_t x = uint32_t(bx) >> 2u;
+    if (x >= w) return;
+    float4 val;
+    switch (s.fmt) {
+        case 34u: { // DXGI_FORMAT_R16G16_FLOAT
+            half2 hv = as_type<half2>(bits);
+            val = float4(float(hv.x), float(hv.y), 0.0f, 1.0f);
+        } break;
+        case 26u: { // DXGI_FORMAT_R11G11B10_FLOAT
+            val = float4(ptx_uf11_to_f32(bits & 0x7ffu), ptx_uf11_to_f32((bits >> 11u) & 0x7ffu), ptx_uf10_to_f32((bits >> 22u) & 0x3ffu), 1.0f);
+        } break;
+        case 24u: { // DXGI_FORMAT_R10G10B10A2_UNORM
+            val = float4(float(bits & 0x3ffu) / 1023.0f, float((bits >> 10u) & 0x3ffu) / 1023.0f, float((bits >> 20u) & 0x3ffu) / 1023.0f, float((bits >> 30u) & 3u) / 3.0f);
+        } break;
+        case 28u: case 29u: case 27u: { // R8G8B8A8_UNORM / SRGB
+            val = float4(float(bits & 0xffu), float((bits >> 8u) & 0xffu), float((bits >> 16u) & 0xffu), float((bits >> 24u) & 0xffu)) * (1.0f / 255.0f);
+        } break;
+        case 87u: case 91u: case 90u: { // B8G8R8A8_UNORM / SRGB
+            val = float4(float((bits >> 16u) & 0xffu), float((bits >> 8u) & 0xffu), float(bits & 0xffu), float((bits >> 24u) & 0xffu)) * (1.0f / 255.0f);
+        } break;
+        case 35u: { // R16G16_UNORM
+            val = float4(float(bits & 0xffffu), float(bits >> 16u), 0.0f, 65535.0f) * (1.0f / 65535.0f);
+        } break;
+        case 37u: { // R16G16_SNORM
+            val = float4(metal::clamp(float(int16_t(bits & 0xffffu)) / 32767.0f, -1.0f, 1.0f), metal::clamp(float(int16_t(bits >> 16u)) / 32767.0f, -1.0f, 1.0f), 0.0f, 1.0f);
+        } break;
+        case 41u: case 42u: case 43u: { // R32_FLOAT / UINT / SINT
+            val = float4(as_type<float>(bits), 0.0f, 0.0f, 1.0f);
+        } break;
+        default: {
+            // Fall back to raw R32_FLOAT when fmt is unset (matches sust.p.2d.b32).
+            val = float4(as_type<float>(bits), 0.0f, 0.0f, 1.0f);
+        } break;
+    }
+    s.rw.write(val, uint2(x, y));
+}
+
+static inline float4 ptx_tld4_2d(constant CudaObjTable& objs, uint64_t h, float u, float v, uint32_t comp) {
+    uint32_t idx = uint32_t(h);
+    if (idx == 0u || idx >= objs.tex_cap) return float4(0.0f);
+    device const CudaTexSlot& s = objs.tex[idx];
+    if (s.valid == 0u) return float4(0.0f);
+    switch (comp) {
+        case 0u: return s.tex.gather(s.smp, float2(u, v), int2(0), metal::component::x);
+        case 1u: return s.tex.gather(s.smp, float2(u, v), int2(0), metal::component::y);
+        case 2u: return s.tex.gather(s.smp, float2(u, v), int2(0), metal::component::z);
+        default: return s.tex.gather(s.smp, float2(u, v), int2(0), metal::component::w);
+    }
+}
+
+static inline float ptx_atomic_add_f32_tg(threadgroup metal::atomic_uint* addr, float v) {
+    uint32_t old = metal::atomic_load_explicit(addr, metal::memory_order_relaxed);
+    while (true) {
+        uint32_t next = as_type<uint32_t>(as_type<float>(old) + v);
+        if (metal::atomic_compare_exchange_weak_explicit(addr, &old, next, metal::memory_order_relaxed, metal::memory_order_relaxed)) {
+            return as_type<float>(old);
+        }
+    }
+}
+
+static inline float ptx_atomic_add_f32_dev(device metal::atomic_uint* addr, float v) {
+    uint32_t old = metal::atomic_load_explicit(addr, metal::memory_order_relaxed);
+    while (true) {
+        uint32_t next = as_type<uint32_t>(as_type<float>(old) + v);
+        if (metal::atomic_compare_exchange_weak_explicit(addr, &old, next, metal::memory_order_relaxed, metal::memory_order_relaxed)) {
+            return as_type<float>(old);
+        }
+    }
+}
+
+static inline uint32_t ptx_prmt_b32(uint32_t a, uint32_t b, uint32_t sel, uint32_t mode) {
+    uint32_t out = 0u;
+    if (mode == 0u) {
+        uint64_t ab = uint64_t(a) | (uint64_t(b) << 32u);
+        for (uint i = 0u; i < 4u; ++i) {
+            uint32_t s = (sel >> (i * 4u)) & 0xfu;
+            uint32_t byte = uint32_t((ab >> ((s & 7u) * 8u)) & 0xffu);
+            if ((s & 8u) != 0u) byte = ((byte & 0x80u) != 0u) ? 0xffu : 0u;
+            out |= byte << (i * 8u);
+        }
+        return out;
+    }
+    uint32_t m = sel & 3u;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint32_t idx = i;
+        if (mode == 1u) idx = m + i;                         // f4e
+        else if (mode == 2u) idx = 7u - ((m + i) & 7u);      // b4e
+        else if (mode == 3u) idx = m;                        // rc8
+        else if (mode == 4u) idx = (i < m) ? m : i;          // ecl
+        else if (mode == 5u) idx = (i > m) ? m : i;          // ecr
+        else if (mode == 6u) idx = ((m & 1u) != 0u) ? (2u + (i & 1u)) : (i & 1u); // rc16
+        uint32_t byte = (idx < 4u) ? ((a >> (idx * 8u)) & 0xffu) : ((b >> ((idx - 4u) * 8u)) & 0xffu);
+        out |= byte << (i * 8u);
+    }
+    return out;
+}
+
+static inline uint32_t ptx_dp2a(uint32_t a, uint32_t b, uint32_t c, bool hi, bool a_sig, bool b_sig) {
+    int32_t a0 = a_sig ? int32_t(int16_t(a & 0xffffu)) : int32_t(a & 0xffffu);
+    int32_t a1 = a_sig ? int32_t(int16_t(a >> 16u)) : int32_t(a >> 16u);
+    uint32_t bs = hi ? (b >> 16u) : b;
+    int32_t b0 = b_sig ? int32_t(int8_t(bs & 0xffu)) : int32_t(bs & 0xffu);
+    int32_t b1 = b_sig ? int32_t(int8_t((bs >> 8u) & 0xffu)) : int32_t((bs >> 8u) & 0xffu);
+    return uint32_t(a0 * b0 + a1 * b1 + int32_t(c));
+}
+
+static inline uint32_t ptx_dp4a(uint32_t a, uint32_t b, uint32_t c, bool a_sig, bool b_sig) {
+    int32_t acc = int32_t(c);
+    for (uint i = 0u; i < 4u; ++i) {
+        uint32_t ab = (a >> (i * 8u)) & 0xffu;
+        uint32_t bb = (b >> (i * 8u)) & 0xffu;
+        int32_t av = a_sig ? int32_t(int8_t(ab)) : int32_t(ab);
+        int32_t bv = b_sig ? int32_t(int8_t(bb)) : int32_t(bb);
+        acc += av * bv;
+    }
+    return uint32_t(acc);
+}
+
+static inline uint32_t ptx_movmatrix_m8n8_trans(uint32_t a, uint lane) {
+    uint g = lane >> 2u;
+    uint t = lane & 3u;
+    uint l0 = (t * 2u) * 4u + (g >> 1u);
+    uint l1 = (t * 2u + 1u) * 4u + (g >> 1u);
+    uint32_t v0 = simd_shuffle(a, l0);
+    uint32_t v1 = simd_shuffle(a, l1);
+    bool odd = (g & 1u) != 0u;
+    uint32_t lo = odd ? (v0 >> 16u) : (v0 & 0xffffu);
+    uint32_t hi = odd ? (v1 >> 16u) : (v1 & 0xffffu);
+    return lo | (hi << 16u);
+}
+
+static inline uint16_t ptx_e4m3_to_f16_bits(uint8_t x) {
+    uint16_t s = uint16_t(x & 0x80u) << 8u;
+    uint32_t e = (x >> 3u) & 0xfu;
+    uint32_t m = x & 0x7u;
+    if (e == 0xfu && m == 0x7u) return s | 0x7e00u;
+    if (e == 0u) {
+        if (m == 0u) return s;
+        uint32_t lz = metal::clz(m) - 29u;
+        uint32_t nm = (m << (lz + 1u)) & 0x7u;
+        uint32_t ne = 8u - lz;
+        return s | uint16_t((ne << 10u) | (nm << 7u));
+    }
+    return s | uint16_t(((e + 8u) << 10u) | (m << 7u));
+}
+
+static inline uint32_t ptx_e4m3x2_to_f16x2(uint16_t v) {
+    return uint32_t(ptx_e4m3_to_f16_bits(uint8_t(v & 0xffu)))
+        | (uint32_t(ptx_e4m3_to_f16_bits(uint8_t(v >> 8u))) << 16u);
+}
+
+static inline uint32_t ptx_rshift_rne(uint32_t val, uint32_t shift) {
+    if (shift == 0u) return val;
+    if (shift >= 32u) return 0u;
+    uint32_t q = val >> shift;
+    uint32_t rem = val & ((1u << shift) - 1u);
+    uint32_t half_bit = 1u << (shift - 1u);
+    if (rem > half_bit || (rem == half_bit && (q & 1u) != 0u)) q += 1u;
+    return q;
+}
+
+static inline uint8_t ptx_f16_to_e4m3_bits(uint16_t h, bool relu) {
+    uint32_t sign = (h >> 8u) & 0x80u;
+    uint32_t e = (h >> 10u) & 0x1fu;
+    uint32_t m = h & 0x3ffu;
+    if (e == 31u && m != 0u) return uint8_t(sign | 0x7fu);
+    if (relu && sign != 0u) return 0u;
+    if ((h & 0x7fffu) == 0u) return uint8_t(sign);
+    uint32_t code;
+    if (e == 31u) {
+        code = 0x7eu;
+    } else if (e <= 8u) {
+        uint32_t sig = (e == 0u) ? m : (1024u + m);
+        uint32_t sh = (e == 0u) ? 15u : (16u - e);
+        code = metal::min(ptx_rshift_rne(sig, sh), 8u);
+    } else {
+        uint32_t ne = e - 8u;
+        uint32_t nm = ptx_rshift_rne(m, 7u);
+        if (nm == 8u) { nm = 0u; ne += 1u; }
+        code = (ne > 15u || (ne == 15u && nm > 6u)) ? 0x7eu : ((ne << 3u) | nm);
+    }
+    return uint8_t(sign | code);
+}
+
+static inline uint16_t ptx_f16x2_to_e4m3x2(uint32_t v, bool relu) {
+    return uint16_t(ptx_f16_to_e4m3_bits(uint16_t(v & 0xffffu), relu))
+        | (uint16_t(ptx_f16_to_e4m3_bits(uint16_t(v >> 16u), relu)) << 8u);
+}
+
+static inline uint2 ptx_e4m3_k16_repack(uint32_t v, uint lane) {
+    uint g = lane >> 2u;
+    uint t = lane & 3u;
+    uint32_t v_lo = simd_shuffle(v, g * 4u + (t >> 1u));
+    uint32_t v_hi = simd_shuffle(v, g * 4u + (t >> 1u) + 2u);
+    bool odd = (t & 1u) != 0u;
+    uint16_t p0 = odd ? uint16_t(v_lo >> 16u) : uint16_t(v_lo & 0xffffu);
+    uint16_t p1 = odd ? uint16_t(v_hi >> 16u) : uint16_t(v_hi & 0xffffu);
+    return uint2(ptx_e4m3x2_to_f16x2(p0), ptx_e4m3x2_to_f16x2(p1));
+}
+
+static PTX_MMA_ATTR uint2 ptx_mma_e4m3_16n8k32_f16(
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    uint32_t c0, uint32_t c1,
+    uint lane
+) {
+    uint2 ra0 = ptx_e4m3_k16_repack(a0, lane);
+    uint2 ra1 = ptx_e4m3_k16_repack(a1, lane);
+    uint2 rb0 = ptx_e4m3_k16_repack(b0, lane);
+    uint2 d = ptx_mma_m16n8k16_f16(ra0.x, ra1.x, ra0.y, ra1.y, rb0.x, rb0.y, c0, c1, lane);
+    uint2 ra2 = ptx_e4m3_k16_repack(a2, lane);
+    uint2 ra3 = ptx_e4m3_k16_repack(a3, lane);
+    uint2 rb1 = ptx_e4m3_k16_repack(b1, lane);
+    return ptx_mma_m16n8k16_f16(ra2.x, ra3.x, ra2.y, ra3.y, rb1.x, rb1.y, d.x, d.y, lane);
 }
 
 "#;

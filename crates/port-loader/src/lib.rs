@@ -263,10 +263,14 @@ struct Args {
     upscaler: Option<port_manifest::UpscalerMode>,
     nr: bool,
     nr_model: Option<std::path::PathBuf>,
+    dlss: Option<String>,
+    dlss_dll: Option<std::path::PathBuf>,
     dlss45: bool,
     dlss45_dll: Option<std::path::PathBuf>,
     dlss45_preset: Option<String>,
     dlss45_precision: Option<String>,
+    dlssd: Option<String>,
+    dlssd_dll: Option<std::path::PathBuf>,
     dlssg: bool,
     dlssg_dll: Option<std::path::PathBuf>,
     dlssg_multiplier: Option<u32>,
@@ -278,7 +282,7 @@ struct Args {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: port-runner [--manifest FILE] [--game-dir DIR] [--exe NAME] [--pe PATH] [--drive-c DIR] [--mount WIN=HOST] [--upscaler MODE] [--nr] [--nr-model DIR] [--dlss45] [--dlss45-dll FILE] [--dlss45-preset MODE] [--dlss45-precision MODE] [--dlssg] [--dlssg-dll FILE] [--dlssg-multiplier N] [--knobs [--json]] [--prewarm-aot] [--prewarm-shaders] [--aot-max-funcs N] [--aot-dir DIR] [--trace] [--no-run] [--json] [--report-json PATH] [--timeout-secs SECS] [--max-frames N] [--ops-report] [--list-exports] [--call-export SYM] [--no-builtin-overrides] [--no-game-hooks] [--no-avx] [--fail-on-unimpl-op | --no-fail-on-unimpl-op] [--audio-harness] [--diff-test] [-- ARGS...]\n\
+        "usage: port-runner [--manifest FILE] [--game-dir DIR] [--exe NAME] [--pe PATH] [--drive-c DIR] [--mount WIN=HOST] [--upscaler MODE] [--nr] [--nr-model DIR] [--dlss MODE] [--dlss-dll FILE] [--dlss45] [--dlss45-dll FILE] [--dlss45-preset MODE] [--dlss45-precision MODE] [--dlssd MODE] [--dlssd-dll FILE] [--dlssg] [--dlssg-dll FILE] [--dlssg-multiplier N] [--knobs [--json]] [--prewarm-aot] [--prewarm-shaders] [--aot-max-funcs N] [--aot-dir DIR] [--trace] [--no-run] [--json] [--report-json PATH] [--timeout-secs SECS] [--max-frames N] [--ops-report] [--list-exports] [--call-export SYM] [--no-builtin-overrides] [--no-game-hooks] [--no-avx] [--fail-on-unimpl-op | --no-fail-on-unimpl-op] [--audio-harness] [--diff-test] [-- ARGS...]\n\
          \n\
            --manifest FILE         declarative game.toml manifest (default: auto-discover ../Resources/game.toml or $PORT_MANIFEST)\n\
            --game-dir DIR          game/library directory (default: bundled ../Resources/Game, $PORT_GAME_DIR / $AW2_GAME_DIR, or current dir)\n\
@@ -290,11 +294,15 @@ fn usage() -> ! {
            --upscaler MODE         MetalFX upscaler mode: temporal (default), spatial (no temporal AA), or off (bilinear / 1:1 blit; $PORT_UPSCALER)\n\
            --nr                    enable opt-in post-upscale OpenDLSS-NR neural rendering ($PORT_NR=1; requires --nr-model / $PORT_NR_MODEL)\n\
            --nr-model DIR          OpenDLSS-NR model directory containing manifest.json and model/ stages ($PORT_NR_MODEL; implies --nr)\n\
-           --dlss45                enable opt-in native Metal DLSS 4.5 (rrlite M/L) Super Resolution ($PORT_DLSS45=1; requires --dlss45-dll)\n\
+           --dlss MODE             DLSS Super Resolution backend: auto (default, discovers nvngx_dlss.dll), 1 (force DLL), or 0 (MetalFX; $PORT_DLSS)\n\
+           --dlss-dll FILE         path to NVIDIA's nvngx_dlss.dll for any supported DLSS version ($PORT_DLSS_DLL; implies --dlss 1)\n\
+           --dlss45                globally enable native Metal DLSS 4.5 (rrlite M/L) Super Resolution ($PORT_DLSS45=1; auto-discovers 310.7+ DLL)\n\
            --dlss45-dll FILE       path to NVIDIA's nvngx_dlss.dll 310.7+ / 310.9.16 ($PORT_DLSS45_DLL; implies --dlss45)\n\
            --dlss45-preset MODE    DLSS 4.5 preset: auto (default), M, or L ($PORT_DLSS45_PRESET)\n\
            --dlss45-precision MODE DLSS 4.5 precision: auto (default), fast, half, or exact ($PORT_DLSS45_PRECISION)\n\
-           --dlssg                 enable opt-in real nvngx_dlssg.dll (310.x, 2x-4x MFG) via PTX-to-MSL cubin compute ($PORT_DLSSG=1)\n\
+           --dlssd MODE            DLSS Ray Reconstruction backend: auto (default, discovers nvngx_dlssd.dll), 1 (force DLL), or 0 (MetalFX; $PORT_DLSSD)\n\
+           --dlssd-dll FILE        path to NVIDIA's nvngx_dlssd.dll for real DLSS Ray Reconstruction ($PORT_DLSSD_DLL; implies --dlssd 1)\n\
+           --dlssg                 force real nvngx_dlssg.dll (310.x, 2x-4x MFG) via PTX-to-MSL cubin compute ($PORT_DLSSG=1; default auto)\n\
            --dlssg-dll FILE        path to NVIDIA's nvngx_dlssg.dll 310.x ($PORT_DLSSG_DLL; implies --dlssg)\n\
            --dlssg-multiplier N    override DLSS-G multiplier: 2, 3, or 4 ($PORT_DLSSG_MULTIPLIER)\n\
            --knobs                 list all registered runtime knobs with effective values and provenance, then exit\n\
@@ -422,10 +430,14 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
         upscaler: None,
         nr: false,
         nr_model: None,
+        dlss: None,
+        dlss_dll: None,
         dlss45: false,
         dlss45_dll: None,
         dlss45_preset: None,
         dlss45_precision: None,
+        dlssd: None,
+        dlssd_dll: None,
         dlssg: false,
         dlssg_dll: None,
         dlssg_multiplier: None,
@@ -607,6 +619,44 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
                 let raw = next_val(&mut it, "--nr-model")?;
                 a.nr = true;
                 a.nr_model = Some(std::path::PathBuf::from(raw));
+            }
+            "--dlss" => {
+                let raw = next_val(&mut it, "--dlss")?;
+                let norm = match raw.trim().to_ascii_lowercase().as_str() {
+                    "auto" => "auto",
+                    "1" | "on" | "true" => "1",
+                    "0" | "off" | "false" => "0",
+                    _ => {
+                        return Err(anyhow::anyhow!(
+                            "invalid --dlss value {raw:?} (expected auto, 1, or 0)"
+                        ));
+                    }
+                };
+                a.dlss = Some(norm.to_string());
+            }
+            "--dlss-dll" => {
+                let raw = next_val(&mut it, "--dlss-dll")?;
+                a.dlss = Some("1".to_string());
+                a.dlss_dll = Some(std::path::PathBuf::from(raw));
+            }
+            "--dlssd" => {
+                let raw = next_val(&mut it, "--dlssd")?;
+                let norm = match raw.trim().to_ascii_lowercase().as_str() {
+                    "auto" => "auto",
+                    "1" | "on" | "true" => "1",
+                    "0" | "off" | "false" => "0",
+                    _ => {
+                        return Err(anyhow::anyhow!(
+                            "invalid --dlssd value {raw:?} (expected auto, 1, or 0)"
+                        ));
+                    }
+                };
+                a.dlssd = Some(norm.to_string());
+            }
+            "--dlssd-dll" => {
+                let raw = next_val(&mut it, "--dlssd-dll")?;
+                a.dlssd = Some("1".to_string());
+                a.dlssd_dll = Some(std::path::PathBuf::from(raw));
             }
             "--dlss45" => a.dlss45 = true,
             "--dlss45-dll" => {
@@ -1652,6 +1702,18 @@ fn apply_cli_nr_env(args: &Args) {
     }
     if let Some(ref dir) = args.nr_model {
         std::env::set_var("PORT_NR_MODEL", dir);
+    }
+    if let Some(ref mode) = args.dlss {
+        std::env::set_var("PORT_DLSS", mode);
+    }
+    if let Some(ref dll) = args.dlss_dll {
+        std::env::set_var("PORT_DLSS_DLL", dll);
+    }
+    if let Some(ref mode) = args.dlssd {
+        std::env::set_var("PORT_DLSSD", mode);
+    }
+    if let Some(ref dll) = args.dlssd_dll {
+        std::env::set_var("PORT_DLSSD_DLL", dll);
     }
     if args.dlss45 {
         std::env::set_var("PORT_DLSS45", "1");

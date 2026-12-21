@@ -20,7 +20,7 @@
 #![allow(non_snake_case, unused_variables)]
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -75,11 +75,45 @@ pub(crate) fn in_dlssg_call() -> bool {
     DLSSG_CALL_DEPTH.with(|c| c.get() > 0)
 }
 
-/// Record the most recently created UAV during a scoped DLSS-G call for
-/// `NvAPI_D3D12_CaptureUAVInfo`.
+fn uav_formats() -> &'static Mutex<HashMap<u64, u32>> {
+    static MAP: OnceLock<Mutex<HashMap<u64, u32>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+unsafe fn read_uav_key(cpu_handle: usize) -> u64 {
+    if cpu_handle == 0 {
+        return 0;
+    }
+    // Key by the 64-bit MTLResourceID inside the descriptor entry so format
+    // tracking survives CopyDescriptors / CopyDescriptorsSimple across heaps.
+    let bytes = std::ptr::read_unaligned(cpu_handle as *const [u8; 24]);
+    let rw_id = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    if rw_id != 0 { rw_id } else { cpu_handle as u64 }
+}
+
+unsafe fn lookup_uav_format(cpu_handle: usize) -> u32 {
+    let key = read_uav_key(cpu_handle);
+    if key == 0 {
+        return 0;
+    }
+    uav_formats().lock().unwrap().get(&key).copied().unwrap_or(0)
+}
+
+/// Record the most recently created UAV during a scoped NGX snippet call for
+/// `NvAPI_D3D12_CaptureUAVInfo` and `sust.b.2d.b32` packed format decoding.
 #[inline]
-pub(crate) fn note_uav_created(cpu_handle: usize, gpu_va: u64, size: u64) {
+pub(crate) fn note_uav_created(cpu_handle: usize, gpu_va: u64, size: u64, dxgi_fmt: u32) {
     LAST_UAV.with(|c| c.set((cpu_handle, gpu_va, size)));
+    if cpu_handle != 0 && dxgi_fmt != 0 {
+        let key = unsafe { read_uav_key(cpu_handle) };
+        if key != 0 {
+            let mut m = uav_formats().lock().unwrap();
+            if m.len() >= 16_384 {
+                m.clear();
+            }
+            m.insert(key, dxgi_fmt);
+        }
+    }
 }
 
 // Known NVAPI QueryInterface Function IDs (from `nvapi_interface.h`)
@@ -607,7 +641,7 @@ unsafe extern "win64" fn nvapi_d3d12_get_cuda_surface_object(
     if out_handle.is_null() {
         return NVAPI_INVALID_ARGUMENT;
     }
-    match crate::d3d12::cmdlist::cubin_register_surface(uav_desc) {
+    match crate::d3d12::cmdlist::cubin_register_surface_with_format(uav_desc, lookup_uav_format(uav_desc)) {
         Ok(h) => {
             std::ptr::write_unaligned(out_handle, h);
             NVAPI_OK
@@ -670,7 +704,7 @@ unsafe extern "win64" fn nvapi_d3d12_get_cuda_indep_desc(params: *mut IndepDescP
     }
     let p = std::ptr::read_unaligned(params);
     let handle = match p.kind {
-        0 => crate::d3d12::cmdlist::cubin_register_surface(p.desc).map(|h| h as u64),
+        0 => crate::d3d12::cmdlist::cubin_register_surface_with_format(p.desc, lookup_uav_format(p.desc)).map(|h| h as u64),
         1 => crate::d3d12::cmdlist::cubin_register_texture(p.desc, 0).map(|h| h as u64),
         2 => Ok(crate::d3d12::cmdlist::cubin_read_sampler_id(p.desc)),
         other => Err(format!("unknown independent descriptor kind {other}")),
@@ -721,7 +755,7 @@ unsafe extern "win64" fn nvapi_d3d12_capture_uav_info(
     let ver = std::ptr::read_unaligned(std::ptr::addr_of!((*info).version));
     let (cpu_h, va, sz) = LAST_UAV.with(Cell::get);
     let surf = if va == 0 && cpu_h != 0 {
-        crate::d3d12::cmdlist::cubin_register_surface(cpu_h).unwrap_or(0)
+        crate::d3d12::cmdlist::cubin_register_surface_with_format(cpu_h, lookup_uav_format(cpu_h)).unwrap_or(0)
     } else {
         0
     };

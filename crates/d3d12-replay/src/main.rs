@@ -145,7 +145,7 @@ fn run() -> anyhow::Result<()> {
     if args.peek().is_some_and(|a| a == "--dlss45-compare") {
         return dlss45_cli::run(dlss45_cli::Mode::Compare, args.skip(1));
     }
-    if args.peek().is_some_and(|a| a == "--dlssg-audit") {
+    if args.peek().is_some_and(|a| a == "--dlssg-audit" || a == "--ngx-audit") {
         let mut dll: Option<PathBuf> = None;
         let mut compile = true;
         let mut rest = args.skip(1);

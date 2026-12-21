@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -30,8 +30,65 @@ use crate::misc::nvapi64::with_dlssg_call;
 use crate::misc::nvngx_dlss::{
     alloc_raw_params, destroy_raw_params, param_get_i, param_get_ui, param_reset, param_set_f,
     param_set_i, param_set_ptr, param_set_ui, param_set_ull, NVSDK_NGX_FEATURE_FRAME_GENERATION,
+    NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION, NVSDK_NGX_FEATURE_SUPER_SAMPLING,
     NVSDK_NGX_RESULT_SUCCESS,
 };
+
+/// Which NVIDIA NGX snippet DLL / feature to discover and host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NgxKind {
+    SuperResolution,
+    RayReconstruction,
+    FrameGeneration,
+}
+
+impl NgxKind {
+    fn dll_name(self) -> &'static str {
+        match self {
+            Self::SuperResolution => "nvngx_dlss.dll",
+            Self::RayReconstruction => "nvngx_dlssd.dll",
+            Self::FrameGeneration => "nvngx_dlssg.dll",
+        }
+    }
+
+    fn tag(self) -> &'static str {
+        match self {
+            Self::SuperResolution => "dlss",
+            Self::RayReconstruction => "dlssd",
+            Self::FrameGeneration => "dlssg",
+        }
+    }
+
+    fn feature_id(self) -> u32 {
+        match self {
+            Self::SuperResolution => NVSDK_NGX_FEATURE_SUPER_SAMPLING,
+            Self::RayReconstruction => NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION,
+            Self::FrameGeneration => NVSDK_NGX_FEATURE_FRAME_GENERATION,
+        }
+    }
+
+    fn env_mode(self) -> &'static str {
+        match self {
+            Self::SuperResolution => "PORT_DLSS",
+            Self::RayReconstruction => "PORT_DLSSD",
+            Self::FrameGeneration => "PORT_DLSSG",
+        }
+    }
+
+    fn explicit_dll_env(self) -> Option<PathBuf> {
+        let keys: &[&str] = match self {
+            Self::SuperResolution => &["PORT_DLSS_DLL", "PORT_DLSS_PATH", "PORT_DLSS45_DLL", "PORT_DLSS45_PATH"],
+            Self::RayReconstruction => &["PORT_DLSSD_DLL", "PORT_DLSSD_PATH"],
+            Self::FrameGeneration => &["PORT_DLSSG_DLL", "PORT_DLSSG_PATH"],
+        };
+        for key in keys {
+            if let Some(v) = std::env::var_os(key).filter(|s| !s.is_empty()) {
+                return Some(PathBuf::from(v));
+            }
+        }
+        None
+    }
+}
 
 const NVSDK_NGX_VERSION_API: u64 = 0x15;
 
@@ -109,16 +166,264 @@ fn parse_bool_env(name: &str) -> Option<bool> {
     ))
 }
 
-/// True when the user opted into running the real `nvngx_dlssg.dll` host
-/// (`PORT_DLSSG=1` or non-empty `PORT_DLSSG_DLL` / `PORT_DLSSG_PATH`).
-pub fn is_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        if let Some(b) = parse_bool_env("PORT_DLSSG") {
-            return b;
+fn parse_tri_env(name: &str) -> Option<bool> {
+    let v = std::env::var(name).ok()?;
+    let t = v.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    Some(!matches!(
+        t.to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    ))
+}
+
+/// True when `path` is a real x86-64 PE DLL large enough (`>= 64 KiB`) to hold
+/// an NVIDIA NGX snippet (filters out 0-byte or tiny synthetic placeholder files).
+fn is_real_ngx_dll(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 64 * 1024 {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut dos = [0u8; 64];
+    if f.read_exact(&mut dos).is_err() || &dos[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_off = u32::from_le_bytes(dos[60..64].try_into().unwrap()) as u64;
+    if pe_off + 6 > meta.len() {
+        return false;
+    }
+    if f.seek(SeekFrom::Start(pe_off)).is_err() {
+        return false;
+    }
+    let mut hdr = [0u8; 6];
+    if f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    &hdr[0..4] == b"PE\0\0" && u16::from_le_bytes([hdr[4], hdr[5]]) == 0x8664
+}
+
+/// Search `roots` (direct entries first, then a bounded breadth-first scan up
+/// to depth 8 / 16,384 entries, skipping symlinks) for `file_name` passing
+/// [`is_real_ngx_dll`].
+fn discover_dll_in_roots(roots: &[PathBuf], file_name: &str) -> Option<PathBuf> {
+    const MAX_DEPTH: usize = 8;
+    const MAX_ENTRIES: usize = 16_384;
+    let mut queue = std::collections::VecDeque::new();
+    let mut visited = std::collections::HashSet::new();
+    for r in roots {
+        if !r.is_dir() {
+            continue;
         }
-        resolve_dll_path_explicit().is_some()
-    })
+        let direct = r.join(file_name);
+        if is_real_ngx_dll(&direct) {
+            return Some(direct);
+        }
+        if let Ok(canon) = std::fs::canonicalize(r) {
+            if visited.insert(canon) {
+                queue.push_back((r.clone(), 0usize));
+            }
+        }
+    }
+    let mut scanned = 0usize;
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth > MAX_DEPTH || scanned >= MAX_ENTRIES {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs = Vec::new();
+        for entry in rd.flatten() {
+            scanned += 1;
+            if scanned > MAX_ENTRIES {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            if ft.is_file() {
+                if name.to_string_lossy().eq_ignore_ascii_case(file_name) {
+                    let p = entry.path();
+                    if is_real_ngx_dll(&p) {
+                        return Some(p);
+                    }
+                }
+            } else if ft.is_dir() && depth < MAX_DEPTH {
+                let ns = name.to_string_lossy();
+                if matches!(ns.as_ref(), ".git" | "node_modules" | "__pycache__") {
+                    continue;
+                }
+                subdirs.push(entry.path());
+            }
+        }
+        subdirs.sort();
+        for sd in subdirs {
+            if let Ok(canon) = std::fs::canonicalize(&sd) {
+                if visited.insert(canon) {
+                    queue.push_back((sd, depth + 1));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn exe_dir_to_roots(dir: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![dir.to_path_buf()];
+    let name_lower = |p: &Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default()
+    };
+    let mut push_unique = |p: &Path| {
+        if p.components().count() >= 3 && !roots.iter().any(|r| r == p) {
+            roots.push(p.to_path_buf());
+        }
+    };
+    let leaf = name_lower(dir);
+    let is_arch_bin = matches!(leaf.as_str(), "win64" | "x64" | "x86_64" | "bin" | "bin64" | "shipping");
+    if is_arch_bin {
+        if let Some(p1) = dir.parent() {
+            push_unique(p1);
+            let p1_name = name_lower(p1);
+            if matches!(p1_name.as_str(), "binaries" | "bin" | "bin64") {
+                if let Some(p2) = p1.parent() {
+                    push_unique(p2);
+                    // Unreal layout: `<GameRoot>/<Project>/Binaries/Win64/` with sibling `Engine/`.
+                    if let Some(p3) = p2.parent() {
+                        if p3.join("Engine").is_dir() {
+                            push_unique(p3);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    roots
+}
+
+fn discovery_roots() -> (Vec<PathBuf>, bool) {
+    let mut roots = Vec::new();
+    let mut loader_ready = false;
+    if let Some(loader) = crate::try_loader() {
+        loader_ready = true;
+        if let Some(win_exe) = loader.module_path(None) {
+            if let Some(host_exe) = crate::path::to_host(&win_exe) {
+                if let Some(dir) = host_exe.parent() {
+                    roots.extend(exe_dir_to_roots(dir));
+                }
+            }
+        }
+    }
+    for key in ["PORT_GAME_DIR", "AW2_GAME_DIR"] {
+        if let Some(v) = std::env::var_os(key).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(v);
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+    }
+    (roots, loader_ready)
+}
+
+fn discovery_cache(kind: NgxKind) -> &'static OnceLock<Option<PathBuf>> {
+    static SR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static RR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static FG: OnceLock<Option<PathBuf>> = OnceLock::new();
+    match kind {
+        NgxKind::SuperResolution => &SR,
+        NgxKind::RayReconstruction => &RR,
+        NgxKind::FrameGeneration => &FG,
+    }
+}
+
+/// Resolve the host path to an NVIDIA NGX snippet DLL (`PORT_DLSS{,D,G}_DLL`
+/// override, otherwise auto-discovered from the game executable directory, its
+/// parent, and `PORT_GAME_DIR`).
+pub fn discover_dll(kind: NgxKind) -> Option<PathBuf> {
+    if let Some(p) = kind.explicit_dll_env() {
+        return Some(p);
+    }
+    let cache = discovery_cache(kind);
+    if let Some(hit) = cache.get() {
+        return hit.clone();
+    }
+    let (roots, loader_ready) = discovery_roots();
+    let found = discover_dll_in_roots(&roots, kind.dll_name());
+    if let Some(ref p) = found {
+        log::info!(target: "d3d", "{}: auto-discovered {}", kind.tag(), p.display());
+    }
+    if loader_ready {
+        let _ = cache.set(found.clone());
+    }
+    found
+}
+
+/// True when hosting the real NVIDIA NGX snippet DLL for `kind` is enabled
+/// (`PORT_DLSS{,D,G}` = `1`, explicit DLL override set, or `auto` with a real
+/// DLL discovered in the game directory).
+pub fn kind_enabled(kind: NgxKind) -> bool {
+    if let Some(b) = parse_tri_env(kind.env_mode()) {
+        return b;
+    }
+    if kind.explicit_dll_env().is_some() {
+        return true;
+    }
+    discover_dll(kind).is_some()
+}
+
+/// True when the real `nvngx_dlssg.dll` host is enabled (explicitly or via `auto` discovery).
+pub fn is_enabled() -> bool {
+    kind_enabled(NgxKind::FrameGeneration)
+}
+
+/// True when real DLSS Super Resolution (`nvngx_dlss.dll`) is enabled (explicitly or via `auto`).
+pub fn sr_enabled() -> bool {
+    kind_enabled(NgxKind::SuperResolution)
+}
+
+/// True when real DLSS Ray Reconstruction (`nvngx_dlssd.dll`) is enabled (explicitly or via `auto`).
+pub fn rr_enabled() -> bool {
+    kind_enabled(NgxKind::RayReconstruction)
+}
+
+/// Register any discovered `nvngx_dlss.dll` with the native Metal DLSS 4.5 engine
+/// so explicit `PORT_DLSS45=1` works without `PORT_DLSS45_DLL`.
+pub fn register_discovered_sr_with_dlss45() {
+    if let Some(p) = discover_dll(NgxKind::SuperResolution) {
+        crate::d3d12::cmdlist::dlss45_register_discovered_dll(p);
+    }
+}
+
+/// True when the discovered `nvngx_dlss.dll` supports native Metal DLSS 4.5
+/// (rrlite preset M/L) and the caller requested `auto` (`0`), `L` (`12`), or
+/// `M` (`13`). Older DLLs and presets A–K return `false` so callers run the
+/// unmodified `nvngx_dlss.dll` via the PTX-to-MSL cubin host instead.
+pub(crate) fn try_use_native_dlss45(render_preset: u32) -> bool {
+    if !matches!(render_preset, 0 | 12 | 13) {
+        return false;
+    }
+    let Some(p) = discover_dll(NgxKind::SuperResolution) else {
+        return false;
+    };
+    crate::d3d12::cmdlist::dlss45_try_activate_for_dll(&p)
+}
+
+/// Resolve the host path to `nvngx_dlssg.dll`.
+pub fn resolve_dll_path() -> Option<PathBuf> {
+    discover_dll(NgxKind::FrameGeneration)
 }
 
 /// Optional override for the total frame-rate multiplier (`0` = follow game,
@@ -143,42 +448,15 @@ pub fn pacing_enabled() -> bool {
     *ON.get_or_init(|| parse_bool_env("PORT_DLSSG_PACING").unwrap_or(true))
 }
 
-fn resolve_dll_path_explicit() -> Option<PathBuf> {
-    for key in ["PORT_DLSSG_DLL", "PORT_DLSSG_PATH"] {
-        if let Some(v) = std::env::var_os(key).filter(|s| !s.is_empty()) {
-            return Some(PathBuf::from(v));
-        }
-    }
-    None
-}
-
-/// Resolve the host path to `nvngx_dlssg.dll` (`PORT_DLSSG_DLL` / `PORT_DLSSG_PATH`,
-/// or `nvngx_dlssg.dll` next to the guest executable when `PORT_DLSSG=1`).
-pub fn resolve_dll_path() -> Option<PathBuf> {
-    if let Some(p) = resolve_dll_path_explicit() {
-        return Some(p);
-    }
-    if let Some(loader) = crate::try_loader() {
-        if let Some(win_exe) = loader.module_path(None) {
-            if let Some(host_exe) = crate::path::to_host(&win_exe) {
-                if let Some(dir) = host_exe.parent() {
-                    let cand = dir.join("nvngx_dlssg.dll");
-                    if cand.is_file() {
-                        return Some(cand);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
 static D3D_DEVICE: AtomicUsize = AtomicUsize::new(0);
 
 /// Record the `ID3D12Device*` provided by `slSetD3DDevice` or `NVSDK_NGX_D3D12_Init*`.
 pub(crate) fn set_device(dev: *mut c_void) {
     if !dev.is_null() {
         D3D_DEVICE.store(dev as usize, Ordering::Release);
+    }
+    if sr_enabled() || crate::d3d12::cmdlist::dlss45_enabled() {
+        register_discovered_sr_with_dlss45();
     }
 }
 
@@ -222,20 +500,43 @@ unsafe fn proc_addr(loader: &dyn crate::LoaderOps, hmod: usize, name: &str) -> R
         .ok_or_else(|| format!("dlssg: missing export {name} in nvngx_dlssg.dll"))
 }
 
-/// Load and initialize `nvngx_dlssg.dll` once against `dev` (or the recorded/singleton
-/// `ID3D12Device`). Failures are logged once and cached so frames never retry-stall.
+/// Load and initialize `nvngx_dlssg.dll` once against `dev`.
 pub unsafe fn ensure_loaded(dev: *mut c_void) -> Result<&'static DlssgDll, String> {
-    static INIT: OnceLock<Result<DlssgDll, String>> = OnceLock::new();
-    INIT.get_or_init(|| init_once(dev)).as_ref().map_err(Clone::clone)
+    ensure_kind_loaded(NgxKind::FrameGeneration, dev)
 }
 
-unsafe fn init_once(dev: *mut c_void) -> Result<DlssgDll, String> {
-    let path = resolve_dll_path()
-        .ok_or_else(|| "dlssg: PORT_DLSSG enabled but nvngx_dlssg.dll path not found (set PORT_DLSSG_DLL)".to_string())?;
-    let loader = crate::try_loader()
-        .ok_or_else(|| "dlssg: Win32 PE loader is not initialized".to_string())?;
+/// Load and initialize the requested NGX snippet DLL (`SR`, `RR`, or `FG`) once
+/// against `dev` (or the recorded/singleton `ID3D12Device`). Failures are logged
+/// once and cached per feature so frames never retry-stall.
+pub unsafe fn ensure_kind_loaded(kind: NgxKind, dev: *mut c_void) -> Result<&'static DlssgDll, String> {
+    static INIT_SR: OnceLock<Result<DlssgDll, String>> = OnceLock::new();
+    static INIT_RR: OnceLock<Result<DlssgDll, String>> = OnceLock::new();
+    static INIT_FG: OnceLock<Result<DlssgDll, String>> = OnceLock::new();
+    let slot = match kind {
+        NgxKind::SuperResolution => &INIT_SR,
+        NgxKind::RayReconstruction => &INIT_RR,
+        NgxKind::FrameGeneration => &INIT_FG,
+    };
+    slot.get_or_init(|| init_once(kind, dev)).as_ref().map_err(Clone::clone)
+}
 
-    let mut owned_dev = false;
+unsafe fn init_once(kind: NgxKind, dev: *mut c_void) -> Result<DlssgDll, String> {
+    let tag = kind.tag();
+    let path = discover_dll(kind).ok_or_else(|| {
+        format!("{tag}: {} not found in game directory (set {}_DLL)", kind.dll_name(), kind.env_mode())
+    })?;
+    let loader = crate::try_loader()
+        .ok_or_else(|| format!("{tag}: Win32 PE loader is not initialized"))?;
+
+    struct OwnedDev(*mut c_void);
+    impl Drop for OwnedDev {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { crate::d3d12::com::com_release(self.0) };
+            }
+        }
+    }
+    let mut _owned_dev = OwnedDev(std::ptr::null_mut());
     let device = if !dev.is_null() {
         dev
     } else {
@@ -245,18 +546,26 @@ unsafe fn init_once(dev: *mut c_void) -> Result<DlssgDll, String> {
         } else {
             let cur = crate::d3d12::device::current_device_iface();
             if cur.is_null() {
-                return Err("dlssg: no active ID3D12Device".into());
+                return Err(format!("{tag}: no active ID3D12Device"));
             }
-            owned_dev = true;
+            _owned_dev.0 = cur;
             cur
         }
     };
 
     let t0 = std::time::Instant::now();
     let hmod = with_dlssg_call(|| loader.load_host_library(&path))
-        .map_err(|e| format!("dlssg: load_host_library({}) failed (win32 err {e})", path.display()))?;
+        .map_err(|e| format!("{tag}: load_host_library({}) failed (win32 err {e})", path.display()))?;
 
-    let fn_init_ext = proc_addr(loader, hmod, "NVSDK_NGX_D3D12_Init_Ext")?;
+    let fn_init_ext = loader
+        .get_proc_address(hmod, crate::ProcName::Name("NVSDK_NGX_D3D12_Init_Ext"))
+        .unwrap_or(0);
+    let fn_init_legacy = loader
+        .get_proc_address(hmod, crate::ProcName::Name("NVSDK_NGX_D3D12_Init"))
+        .unwrap_or(0);
+    if fn_init_ext == 0 && fn_init_legacy == 0 {
+        return Err(format!("{tag}: missing NVSDK_NGX_D3D12_Init[_Ext] in {}", kind.dll_name()));
+    }
     let fn_shutdown1 = loader
         .get_proc_address(hmod, crate::ProcName::Name("NVSDK_NGX_D3D12_Shutdown1"))
         .unwrap_or(0);
@@ -284,26 +593,40 @@ unsafe fn init_once(dev: *mut c_void) -> Result<DlssgDll, String> {
     param_set_ui(init_params, "Context.GPU.ArchID", 0x1B0);
     param_set_ui(init_params, "LoggingLevel", 1);
 
-    let init_res = with_dlssg_call(|| {
-        crate::call_guest8(
-            fn_init_ext,
-            1, // InApplicationId
-            app_data_w.as_ptr() as u64,
-            device as u64,
-            NVSDK_NGX_VERSION_API,
-            init_params as u64,
-            0,
-            0,
-            0,
-        ) as i32
-    });
-    if owned_dev {
-        crate::d3d12::com::com_release(device);
-    }
+    let init_res = if fn_init_ext != 0 {
+        with_dlssg_call(|| {
+            crate::call_guest8(
+                fn_init_ext,
+                1, // InApplicationId
+                app_data_w.as_ptr() as u64,
+                device as u64,
+                NVSDK_NGX_VERSION_API,
+                init_params as u64,
+                0,
+                0,
+                0,
+            ) as i32
+        })
+    } else {
+        with_dlssg_call(|| {
+            crate::call_guest8(
+                fn_init_legacy,
+                1,
+                app_data_w.as_ptr() as u64,
+                device as u64,
+                0, // InFeatureInfo
+                NVSDK_NGX_VERSION_API,
+                0,
+                0,
+                0,
+            ) as i32
+        })
+    };
+    drop(_owned_dev);
     if init_res != NVSDK_NGX_RESULT_SUCCESS {
         destroy_raw_params(init_params);
         let msg = format!(
-            "dlssg: NVSDK_NGX_D3D12_Init_Ext({}) failed: {init_res:#x}",
+            "{tag}: NVSDK_NGX_D3D12_Init_Ext({}) failed: {init_res:#x}",
             path.display()
         );
         log::warn!(target: "d3d", "{msg}");
@@ -317,9 +640,17 @@ unsafe fn init_once(dev: *mut c_void) -> Result<DlssgDll, String> {
     if fn_pop_dev_params != 0 {
         let _ = with_dlssg_call(|| crate::call_guest8(fn_pop_dev_params, cap_params as u64, 0, 0, 0, 0, 0, 0, 0));
     }
-    let avail = param_get_i(cap_params, "DLSSG.Available")
-        .or_else(|| param_get_i(cap_params, "FrameGeneration.Available"))
-        .unwrap_or(1);
+    let avail = match kind {
+        NgxKind::SuperResolution => param_get_i(cap_params, "SuperSampling.Available")
+            .or_else(|| param_get_i(cap_params, "DLSS.Available"))
+            .unwrap_or(1),
+        NgxKind::RayReconstruction => param_get_i(cap_params, "SuperSamplingDenoising.Available")
+            .or_else(|| param_get_i(cap_params, "DLSSD.Available"))
+            .unwrap_or(1),
+        NgxKind::FrameGeneration => param_get_i(cap_params, "DLSSG.Available")
+            .or_else(|| param_get_i(cap_params, "FrameGeneration.Available"))
+            .unwrap_or(1),
+    };
     let max_mfg = param_get_ui(cap_params, "DLSSG.MultiFrameCountMax")
         .unwrap_or(3)
         .clamp(1, 5);
@@ -328,9 +659,14 @@ unsafe fn init_once(dev: *mut c_void) -> Result<DlssgDll, String> {
 
     log::info!(
         target: "d3d",
-        "dlssg: loaded {} in {:.0} ms (available={avail}, max_frames_to_generate={max_mfg})",
+        "{tag}: loaded {} in {:.0} ms (available={avail}{})",
         path.display(),
         t0.elapsed().as_secs_f64() * 1000.0,
+        if kind == NgxKind::FrameGeneration {
+            format!(", max_frames_to_generate={max_mfg}")
+        } else {
+            String::new()
+        },
     );
 
     Ok(DlssgDll {
@@ -645,13 +981,13 @@ pub(crate) unsafe fn release_viewport(vp_id: u32) {
     }
 }
 
-/// Direct NGX passthrough for `NVSDK_NGX_D3D12_CreateFeature(FrameGeneration)`
-/// when `PORT_DLSSG=1`.
-pub(crate) unsafe fn ngx_create_feature(
+/// Direct NGX passthrough for `NVSDK_NGX_D3D12_CreateFeature` on any hosted snippet.
+pub(crate) unsafe fn ngx_create_feature_for(
+    kind: NgxKind,
     cmd_list: usize,
     params: usize,
 ) -> Result<usize, i32> {
-    let Ok(dll) = ensure_loaded(std::ptr::null_mut()) else {
+    let Ok(dll) = ensure_kind_loaded(kind, std::ptr::null_mut()) else {
         return Err(0xBAD0_0001u32 as i32);
     };
     let mut handle: usize = 0;
@@ -659,7 +995,7 @@ pub(crate) unsafe fn ngx_create_feature(
         crate::call_guest8(
             dll.fn_create,
             cmd_list as u64,
-            NVSDK_NGX_FEATURE_FRAME_GENERATION as u64,
+            kind.feature_id() as u64,
             params as u64,
             (&mut handle as *mut usize) as u64,
             0,
@@ -675,14 +1011,15 @@ pub(crate) unsafe fn ngx_create_feature(
     }
 }
 
-/// Direct NGX passthrough for `NVSDK_NGX_D3D12_EvaluateFeature(FrameGeneration)`.
-pub(crate) unsafe fn ngx_evaluate_feature(
+/// Direct NGX passthrough for `NVSDK_NGX_D3D12_EvaluateFeature` on any hosted snippet.
+pub(crate) unsafe fn ngx_evaluate_feature_for(
+    kind: NgxKind,
     cmd_list: usize,
     handle: usize,
     params: usize,
     callback: usize,
 ) -> i32 {
-    let Ok(dll) = ensure_loaded(std::ptr::null_mut()) else {
+    let Ok(dll) = ensure_kind_loaded(kind, std::ptr::null_mut()) else {
         return 0xBAD0_0001u32 as i32;
     };
     with_dlssg_call(|| {
@@ -700,10 +1037,427 @@ pub(crate) unsafe fn ngx_evaluate_feature(
     })
 }
 
-/// Direct NGX passthrough for `NVSDK_NGX_D3D12_ReleaseFeature(FrameGeneration)`.
-pub(crate) unsafe fn ngx_release_feature(handle: usize) -> i32 {
-    let Ok(dll) = ensure_loaded(std::ptr::null_mut()) else {
+/// Direct NGX passthrough for `NVSDK_NGX_D3D12_ReleaseFeature` on any hosted snippet.
+pub(crate) unsafe fn ngx_release_feature_for(kind: NgxKind, handle: usize) -> i32 {
+    let Ok(dll) = ensure_kind_loaded(kind, std::ptr::null_mut()) else {
         return NVSDK_NGX_RESULT_SUCCESS;
     };
     with_dlssg_call(|| crate::call_guest8(dll.fn_release, handle as u64, 0, 0, 0, 0, 0, 0, 0) as i32)
+}
+
+/// Inputs for Streamline `kFeatureDLSS` (Super Resolution) evaluated via `nvngx_dlss.dll`.
+#[derive(Clone, Copy)]
+pub(crate) struct SrEvalInputs {
+    pub vp_id: u32,
+    pub perf_quality: i32,
+    pub render_preset: u32,
+    pub render_size: [u32; 2],
+    pub out_size: [u32; 2],
+    pub color: *mut c_void,
+    pub color_rect: Subrect,
+    pub output: *mut c_void,
+    pub output_rect: Subrect,
+    pub depth: *mut c_void,
+    pub depth_rect: Subrect,
+    pub mvec: *mut c_void,
+    pub mvec_rect: Subrect,
+    pub exposure: *mut c_void,
+    pub reactive: *mut c_void,
+    pub reactive_rect: Subrect,
+    pub jitter: [f32; 2],
+    pub mv_scale: [f32; 2],
+    pub pre_exposure: f32,
+    pub exposure_scale: f32,
+    pub is_hdr: bool,
+    pub auto_exposure: bool,
+    pub depth_inverted: bool,
+    pub mv_low_res: bool,
+    pub mv_jittered: bool,
+    pub alpha_upscaling: bool,
+    pub reset: bool,
+}
+
+/// Inputs for Streamline `kFeatureDLSS_RR` (Ray Reconstruction) evaluated via `nvngx_dlssd.dll`.
+#[derive(Clone, Copy)]
+pub(crate) struct RrEvalInputs {
+    pub base: SrEvalInputs,
+    pub diffuse_albedo: *mut c_void,
+    pub diffuse_rect: Subrect,
+    pub specular_albedo: *mut c_void,
+    pub specular_rect: Subrect,
+    pub normals: *mut c_void,
+    pub normals_rect: Subrect,
+    pub roughness: *mut c_void,
+    pub roughness_rect: Subrect,
+    pub specular_hit_dist: *mut c_void,
+    pub specular_hit_rect: Subrect,
+    pub specular_mvec: *mut c_void,
+    pub transparency_layer: *mut c_void,
+    pub transparency_rect: Subrect,
+    pub normal_roughness_mode: u32,
+    pub use_hw_depth: bool,
+    pub world_to_view: [f32; 16],
+    pub view_to_clip: [f32; 16],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UpscaleKey {
+    in_w: u32,
+    in_h: u32,
+    out_w: u32,
+    out_h: u32,
+    pq: i32,
+    flags: u32,
+    preset: u32,
+    rr_roughness_mode: u32,
+    rr_hw_depth: bool,
+}
+
+struct UpscaleSession {
+    handle: usize,
+    params: usize,
+    matrices: Box<[[f32; 16]; 2]>,
+    key: UpscaleKey,
+}
+unsafe impl Send for UpscaleSession {}
+
+fn sr_sessions() -> &'static Mutex<HashMap<u32, UpscaleSession>> {
+    static MAP: OnceLock<Mutex<HashMap<u32, UpscaleSession>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn rr_sessions() -> &'static Mutex<HashMap<u32, UpscaleSession>> {
+    static MAP: OnceLock<Mutex<HashMap<u32, UpscaleSession>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn preset_key(kind: NgxKind, pq: i32) -> &'static str {
+    match (kind, pq) {
+        (NgxKind::RayReconstruction, 0) => "RayReconstruction.Hint.Render.Preset.Performance",
+        (NgxKind::RayReconstruction, 1) => "RayReconstruction.Hint.Render.Preset.Balanced",
+        (NgxKind::RayReconstruction, 2) => "RayReconstruction.Hint.Render.Preset.Quality",
+        (NgxKind::RayReconstruction, 3) => "RayReconstruction.Hint.Render.Preset.UltraPerformance",
+        (NgxKind::RayReconstruction, 4) => "RayReconstruction.Hint.Render.Preset.UltraQuality",
+        (NgxKind::RayReconstruction, 5) => "RayReconstruction.Hint.Render.Preset.DLAA",
+        (NgxKind::RayReconstruction, _) => "RayReconstruction.Hint.Render.Preset.Quality",
+        (_, 0) => "DLSS.Hint.Render.Preset.Performance",
+        (_, 1) => "DLSS.Hint.Render.Preset.Balanced",
+        (_, 2) => "DLSS.Hint.Render.Preset.Quality",
+        (_, 3) => "DLSS.Hint.Render.Preset.UltraPerformance",
+        (_, 4) => "DLSS.Hint.Render.Preset.UltraQuality",
+        (_, 5) => "DLSS.Hint.Render.Preset.DLAA",
+        (_, _) => "DLSS.Hint.Render.Preset.Quality",
+    }
+}
+
+fn build_create_flags(b: &SrEvalInputs) -> u32 {
+    let mut f = 0u32;
+    if b.is_hdr { f |= 1 << 0; }
+    if b.mv_low_res { f |= 1 << 1; }
+    if b.mv_jittered { f |= 1 << 2; }
+    if b.depth_inverted { f |= 1 << 3; }
+    if b.auto_exposure { f |= 1 << 6; }
+    if b.alpha_upscaling { f |= 1 << 7; }
+    f
+}
+
+fn set_dlss_subrect_base(params: usize, prefix: &str, r: Subrect) {
+    param_set_ui(params, &format!("{prefix}.Subrect.Base.X"), r.left);
+    param_set_ui(params, &format!("{prefix}.Subrect.Base.Y"), r.top);
+}
+
+unsafe fn evaluate_streamline_upscale(
+    kind: NgxKind,
+    cmd_list: *mut c_void,
+    b: &SrEvalInputs,
+    rr: Option<&RrEvalInputs>,
+) -> Result<(), String> {
+    if cmd_list.is_null() || b.color.is_null() || b.output.is_null() {
+        return Err(format!("{}: null command list or color/output", kind.tag()));
+    }
+    let dll = ensure_kind_loaded(kind, std::ptr::null_mut())?;
+    let in_w = b.render_size[0].max(1);
+    let in_h = b.render_size[1].max(1);
+    let out_w = b.out_size[0].max(1);
+    let out_h = b.out_size[1].max(1);
+    let flags = build_create_flags(b);
+    let key = UpscaleKey {
+        in_w,
+        in_h,
+        out_w,
+        out_h,
+        pq: b.perf_quality,
+        flags,
+        preset: b.render_preset,
+        rr_roughness_mode: rr.map_or(0, |r| u32::from(r.normal_roughness_mode != 0)),
+        rr_hw_depth: rr.is_some_and(|r| r.use_hw_depth),
+    };
+    let map_lock = if kind == NgxKind::RayReconstruction {
+        rr_sessions()
+    } else {
+        sr_sessions()
+    };
+    let mut map = map_lock.lock().unwrap();
+    if map.get(&b.vp_id).is_none_or(|s| s.key != key) {
+        if let Some(old) = map.remove(&b.vp_id) {
+            if old.handle != 0 {
+                let _ = with_dlssg_call(|| {
+                    crate::call_guest8(dll.fn_release, old.handle as u64, 0, 0, 0, 0, 0, 0, 0)
+                });
+            }
+            destroy_raw_params(old.params);
+        }
+        let params = alloc_raw_params(false);
+        param_set_ui(params, "Width", in_w);
+        param_set_ui(params, "Height", in_h);
+        param_set_ui(params, "OutWidth", out_w);
+        param_set_ui(params, "OutHeight", out_h);
+        param_set_i(params, "PerfQualityValue", b.perf_quality);
+        param_set_i(params, "DLSS.Feature.Create.Flags", flags as i32);
+        param_set_ui(params, "CreationNodeMask", 1);
+        param_set_ui(params, "VisibilityNodeMask", 1);
+        param_set_i(params, "FreeMemOnReleaseFeature", 1);
+        param_set_ui(
+            params,
+            "DLSS.Enable.Output.Subrects",
+            u32::from(b.output_rect.left != 0 || b.output_rect.top != 0),
+        );
+        if b.render_preset != 0 {
+            param_set_ui(params, preset_key(kind, b.perf_quality), b.render_preset);
+        }
+        if let Some(ri) = rr {
+            param_set_ui(params, "DLSS.Denoise.Mode", 1); // DLUnified
+            param_set_ui(params, "DLSS.Roughness.Mode", u32::from(ri.normal_roughness_mode != 0));
+            param_set_ui(params, "DLSS.Use.HW.Depth", u32::from(ri.use_hw_depth));
+        }
+        let mut handle: usize = 0;
+        let t0 = std::time::Instant::now();
+        let res = with_dlssg_call(|| {
+            crate::call_guest8(
+                dll.fn_create,
+                cmd_list as u64,
+                kind.feature_id() as u64,
+                params as u64,
+                (&mut handle as *mut usize) as u64,
+                0,
+                0,
+                0,
+                0,
+            ) as i32
+        });
+        if res != NVSDK_NGX_RESULT_SUCCESS || handle == 0 {
+            destroy_raw_params(params);
+            return Err(format!(
+                "{}: CreateFeature({in_w}x{in_h}->{out_w}x{out_h}, pq={}, flags={flags:#x}) failed: {res:#x}",
+                kind.tag(),
+                b.perf_quality,
+            ));
+        }
+        log::info!(
+            target: "d3d",
+            "{}: created feature vp={} {in_w}x{in_h}->{out_w}x{out_h} pq={} preset={} flags={flags:#x} in {:.0} ms",
+            kind.tag(),
+            b.vp_id,
+            b.perf_quality,
+            b.render_preset,
+            t0.elapsed().as_secs_f64() * 1000.0,
+        );
+        map.insert(
+            b.vp_id,
+            UpscaleSession {
+                handle,
+                params,
+                matrices: Box::new([[0.0; 16]; 2]),
+                key,
+            },
+        );
+    }
+    let sess = map.get_mut(&b.vp_id).unwrap();
+    let p = sess.params;
+    param_reset(p);
+    param_set_ptr(p, "Color", b.color as usize);
+    param_set_ptr(p, "Output", b.output as usize);
+    if !b.depth.is_null() {
+        param_set_ptr(p, "Depth", b.depth as usize);
+        set_dlss_subrect_base(p, "DLSS.Input.Depth", b.depth_rect);
+    }
+    if !b.mvec.is_null() {
+        param_set_ptr(p, "MotionVectors", b.mvec as usize);
+        set_dlss_subrect_base(p, "DLSS.Input.MV", b.mvec_rect);
+    }
+    if !b.exposure.is_null() {
+        param_set_ptr(p, "ExposureTexture", b.exposure as usize);
+    }
+    if !b.reactive.is_null() {
+        param_set_ptr(p, "DLSS.Input.Bias.Current.Color.Mask", b.reactive as usize);
+        set_dlss_subrect_base(p, "DLSS.Input.Bias.Current.Color", b.reactive_rect);
+    }
+    set_dlss_subrect_base(p, "DLSS.Input.Color", b.color_rect);
+    set_dlss_subrect_base(p, "DLSS.Output", b.output_rect);
+    param_set_ui(p, "DLSS.Render.Subrect.Dimensions.Width", in_w);
+    param_set_ui(p, "DLSS.Render.Subrect.Dimensions.Height", in_h);
+    param_set_f(p, "Jitter.Offset.X", b.jitter[0]);
+    param_set_f(p, "Jitter.Offset.Y", b.jitter[1]);
+    param_set_f(p, "MV.Scale.X", b.mv_scale[0]);
+    param_set_f(p, "MV.Scale.Y", b.mv_scale[1]);
+    param_set_f(p, "DLSS.Pre.Exposure", b.pre_exposure);
+    param_set_f(p, "DLSS.Exposure.Scale", b.exposure_scale);
+    param_set_f(p, "Sharpness", 0.0);
+    param_set_i(p, "Reset", i32::from(b.reset));
+
+    if let Some(ri) = rr {
+        if !ri.diffuse_albedo.is_null() {
+            param_set_ptr(p, "DLSS.Input.DiffuseAlbedo", ri.diffuse_albedo as usize);
+            set_dlss_subrect_base(p, "DLSS.Input.DiffuseAlbedo", ri.diffuse_rect);
+        }
+        if !ri.specular_albedo.is_null() {
+            param_set_ptr(p, "DLSS.Input.SpecularAlbedo", ri.specular_albedo as usize);
+            set_dlss_subrect_base(p, "DLSS.Input.SpecularAlbedo", ri.specular_rect);
+        }
+        if !ri.normals.is_null() {
+            param_set_ptr(p, "GBuffer.Normals", ri.normals as usize);
+            set_dlss_subrect_base(p, "DLSS.Input.Normals", ri.normals_rect);
+        }
+        if !ri.roughness.is_null() {
+            param_set_ptr(p, "GBuffer.Roughness", ri.roughness as usize);
+            set_dlss_subrect_base(p, "DLSS.Input.Roughness", ri.roughness_rect);
+        }
+        if !ri.specular_hit_dist.is_null() {
+            param_set_ptr(p, "DLSSD.SpecularHitDistance", ri.specular_hit_dist as usize);
+            set_dlss_subrect_base(p, "DLSSD.SpecularHitDistance", ri.specular_hit_rect);
+        }
+        if !ri.specular_mvec.is_null() {
+            param_set_ptr(p, "GBuffer.SpecularMvec", ri.specular_mvec as usize);
+        }
+        if !ri.transparency_layer.is_null() {
+            param_set_ptr(p, "DLSS.TransparencyLayer", ri.transparency_layer as usize);
+            set_dlss_subrect_base(p, "DLSS.TransparencyLayer", ri.transparency_rect);
+        }
+        sess.matrices[0] = ri.world_to_view;
+        sess.matrices[1] = ri.view_to_clip;
+        param_set_ptr(p, "WorldToViewMatrix", sess.matrices[0].as_ptr() as usize);
+        param_set_ptr(p, "ViewToClipMatrix", sess.matrices[1].as_ptr() as usize);
+    }
+
+    let handle = sess.handle;
+    let res = with_dlssg_call(|| {
+        crate::call_guest8(dll.fn_evaluate, cmd_list as u64, handle as u64, p as u64, 0, 0, 0, 0, 0)
+            as i32
+    });
+    if res == NVSDK_NGX_RESULT_SUCCESS {
+        Ok(())
+    } else {
+        Err(format!("{}: EvaluateFeature failed: {res:#x}", kind.tag()))
+    }
+}
+
+pub(crate) unsafe fn evaluate_streamline_sr(cmd_list: *mut c_void, inp: &SrEvalInputs) -> Result<(), String> {
+    evaluate_streamline_upscale(NgxKind::SuperResolution, cmd_list, inp, None)
+}
+
+pub(crate) unsafe fn evaluate_streamline_rr(cmd_list: *mut c_void, inp: &RrEvalInputs) -> Result<(), String> {
+    evaluate_streamline_upscale(NgxKind::RayReconstruction, cmd_list, &inp.base, Some(inp))
+}
+
+unsafe fn release_viewport_upscale(kind: NgxKind, vp_id: u32) {
+    let map_lock = if kind == NgxKind::RayReconstruction {
+        rr_sessions()
+    } else {
+        sr_sessions()
+    };
+    let Some(sess) = map_lock.lock().unwrap().remove(&vp_id) else {
+        return;
+    };
+    if sess.handle != 0 {
+        if let Ok(dll) = ensure_kind_loaded(kind, std::ptr::null_mut()) {
+            let _ = with_dlssg_call(|| {
+                crate::call_guest8(dll.fn_release, sess.handle as u64, 0, 0, 0, 0, 0, 0, 0)
+            });
+        }
+    }
+    destroy_raw_params(sess.params);
+}
+
+pub(crate) unsafe fn release_viewport_sr(vp_id: u32) {
+    release_viewport_upscale(NgxKind::SuperResolution, vp_id);
+}
+
+pub(crate) unsafe fn release_viewport_rr(vp_id: u32) {
+    release_viewport_upscale(NgxKind::RayReconstruction, vp_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_fake_pe64(path: &Path, size: usize, machine: u16) {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let mut buf = vec![0u8; size];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        buf[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn discovers_real_ngx_dlls_and_skips_stubs() {
+        let base = std::env::temp_dir().join(format!("port_ngx_disc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("Game");
+        let stub = root.join("nvngx_dlss.dll");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&stub, b"MZtiny").unwrap();
+        assert!(!is_real_ngx_dll(&stub));
+
+        let x86 = root.join("x86").join("nvngx_dlss.dll");
+        make_fake_pe64(&x86, 128 * 1024, 0x014c);
+        assert!(!is_real_ngx_dll(&x86));
+
+        let nested = root
+            .join("Engine/Plugins/Runtime/Nvidia/DLSS/Binaries/ThirdParty/Win64/NVNGX_DLSS.dll");
+        make_fake_pe64(&nested, 128 * 1024, 0x8664);
+        assert!(is_real_ngx_dll(&nested));
+
+        let found = discover_dll_in_roots(std::slice::from_ref(&root), "nvngx_dlss.dll").unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&found).unwrap(),
+            std::fs::canonicalize(&nested).unwrap()
+        );
+        assert!(discover_dll_in_roots(std::slice::from_ref(&root), "nvngx_dlssd.dll").is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn exe_dir_roots_climb_bin_folders_only() {
+        let base = std::env::temp_dir().join(format!("port_ngx_roots_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Flat install must NOT climb to the parent launcher directory.
+        let flat = base.join("Heroic").join("SomeGame");
+        std::fs::create_dir_all(&flat).unwrap();
+        assert_eq!(exe_dir_to_roots(&flat), vec![flat.clone()]);
+
+        // Standard Unreal install (`MyGame/Proj/Binaries/Win64` + `MyGame/Engine`).
+        let ue_root = base.join("MyGame");
+        let ue_proj = ue_root.join("Proj");
+        let ue_bin = ue_proj.join("Binaries");
+        let ue_win64 = ue_bin.join("Win64");
+        std::fs::create_dir_all(&ue_win64).unwrap();
+        std::fs::create_dir_all(ue_root.join("Engine")).unwrap();
+        let roots = exe_dir_to_roots(&ue_win64);
+        assert_eq!(roots, vec![ue_win64, ue_bin, ue_proj, ue_root]);
+
+        // `bin/x64` layout without `Engine/` stops at the game folder, not `base`.
+        let game = base.join("OtherGame");
+        let bin = game.join("bin");
+        let x64 = bin.join("x64");
+        std::fs::create_dir_all(&x64).unwrap();
+        assert_eq!(exe_dir_to_roots(&x64), vec![x64, bin, game]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

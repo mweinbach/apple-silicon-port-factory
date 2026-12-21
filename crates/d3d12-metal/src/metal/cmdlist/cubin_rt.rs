@@ -32,6 +32,9 @@ impl CommandList {
         }
         let (shader, dyn_shared_bytes) = cubin::get_shader_with_dyn(handle)
             .ok_or_else(|| format!("launch_cubin: unknown cubin handle {handle:#x}"))?;
+        // Compile before opening a compute encoder so first-use compilation does
+        // not hold encoder state or leave partial mutations on failure.
+        let _ = shader.pipeline()?;
 
         self.flush_pending_mfx_wait_fence();
         self.flush_icb_prepass_if_pending();

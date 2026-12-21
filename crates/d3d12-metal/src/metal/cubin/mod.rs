@@ -16,7 +16,7 @@ pub mod ptx;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use objc2::rc::Retained;
@@ -29,7 +29,7 @@ use super::pipeline::{compute_pipeline_from_function_tg, MtlComputePipeline};
 use super::resource::MtlBuffer;
 
 /// Bump whenever `ptx.rs` codegen changes so on-disk PSO archives stay fresh.
-pub(crate) const TRANSLATOR_VERSION: &str = "v2";
+pub(crate) const TRANSLATOR_VERSION: &str = "v5";
 
 const MAX_TEX_SLOTS: usize = 8192;
 const MAX_SURF_SLOTS: usize = 4096;
@@ -55,10 +55,54 @@ pub struct CompiledCubin {
     pub mma_tg_bytes: usize,
     pub local_bytes: usize,
     pub arch: u32,
-    pso: Retained<MtlComputePipeline>,
+    pending: Mutex<Option<(String, String, String)>>, // (msl, msl_name, label) freed once compiled
+    pso: OnceLock<Result<Retained<MtlComputePipeline>, String>>,
 }
 unsafe impl Send for CompiledCubin {}
 unsafe impl Sync for CompiledCubin {}
+
+impl CompiledCubin {
+    /// Ensure the Metal compute pipeline state is compiled (lazy on first launch
+    /// so eagerly registered but unused DLL shader variants are never compiled).
+    pub fn pipeline(&self) -> Result<&MtlComputePipeline, String> {
+        self.pso
+            .get_or_init(|| {
+                let (msl, msl_name, label) = self
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| format!("cubin: missing MSL for {}", self.entry_name))?;
+                let t0 = std::time::Instant::now();
+                let lib = compile_msl(&msl, &label)?;
+                let pso = compute_pipeline_from_function_tg(&lib, &msl_name, Some(self.block))
+                    .map_err(|e| format!("cubin: PSO {label}: {e}"))?;
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if ms >= 250.0 {
+                    log::info!(
+                        target: "d3d",
+                        "cubin: compiled {label} in {ms:.0} ms (params={}B, smem={}B, nax={}, mma_tg={}B)",
+                        self.param_bytes,
+                        self.shared_bytes,
+                        self.uses_nax_mma,
+                        self.mma_tg_bytes,
+                    );
+                } else {
+                    log::debug!(
+                        target: "d3d",
+                        "cubin: compiled {label} in {ms:.0} ms (params={}B, smem={}B, nax={}, mma_tg={}B)",
+                        self.param_bytes,
+                        self.shared_bytes,
+                        self.uses_nax_mma,
+                        self.mma_tg_bytes,
+                    );
+                }
+                Ok(pso)
+            })
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -83,7 +127,7 @@ struct CudaTexSlot {
 struct CudaSurfSlot {
     rw_id: u64,
     valid: u32,
-    pad: u32,
+    fmt: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<CudaObjTableHeader>() == 24);
@@ -189,11 +233,21 @@ impl ObjTable {
         idx
     }
 
-    fn insert_surf(&mut self, rw_id: u64) -> u32 {
+    fn insert_surf(&mut self, rw_id: u64, fmt: u32) -> u32 {
         if rw_id == 0 {
             return 0;
         }
         if let Some(&idx) = self.surf_map.get(&rw_id) {
+            if fmt != 0 {
+                unsafe {
+                    let dst = self.cpu.add(SURF_OFFSET + (idx as usize) * std::mem::size_of::<CudaSurfSlot>());
+                    let mut cur = std::ptr::read_unaligned(dst as *const CudaSurfSlot);
+                    if cur.fmt == 0 {
+                        cur.fmt = fmt;
+                        std::ptr::write_unaligned(dst as *mut CudaSurfSlot, cur);
+                    }
+                }
+            }
             return idx;
         }
         let idx = if (self.surf_next as usize) < MAX_SURF_SLOTS {
@@ -205,7 +259,7 @@ impl ObjTable {
             self.surf_map.retain(|_, v| *v != 1);
             1
         };
-        let slot = CudaSurfSlot { rw_id, valid: 1, pad: 0 };
+        let slot = CudaSurfSlot { rw_id, valid: 1, fmt };
         unsafe {
             let dst = self.cpu.add(SURF_OFFSET + (idx as usize) * std::mem::size_of::<CudaSurfSlot>());
             std::ptr::write_unaligned(dst as *mut CudaSurfSlot, slot);
@@ -316,10 +370,12 @@ pub fn compile_blob(
     entry_name: Option<&str>,
     block: [u32; 3],
 ) -> Result<(Arc<CompiledCubin>, ptx::TranslatedKernel), String> {
-    compile_blob_with_opts(blob, entry_name, block, false, nax_mma_enabled())
+    let (compiled, tk) = translate_blob_with_opts(blob, entry_name, block, false, nax_mma_enabled())?;
+    let _ = compiled.pipeline()?;
+    Ok((compiled, tk))
 }
 
-fn compile_blob_with_opts(
+fn translate_blob_with_opts(
     blob: &[u8],
     entry_name: Option<&str>,
     block: [u32; 3],
@@ -348,6 +404,7 @@ fn compile_blob_with_opts(
         force_device_shared,
         extra_func_ptx: &siblings,
         use_nax_mma,
+        use_fp8_nax: use_nax_mma && super::device().is_some_and(|d| d.has_neural_accelerators()),
         block_warps,
     };
     let translated = ptx::translate_entry_with_opts(&ptx_entry.ptx, entry_name, &topts)?;
@@ -360,9 +417,6 @@ fn compile_blob_with_opts(
         let _ = std::fs::write(dir.join(fname), &translated.msl);
     }
     let label = format!("{} (sm_{}, {}x{}x{})", translated.entry_name, ptx_entry.arch, bx, by, bz);
-    let lib = compile_msl(&translated.msl, &label)?;
-    let pso = compute_pipeline_from_function_tg(&lib, &translated.msl_name, Some(norm_block))
-        .map_err(|e| format!("cubin: PSO {label}: {e}"))?;
     let compiled = Arc::new(CompiledCubin {
         entry_name: translated.entry_name.clone(),
         block: norm_block,
@@ -376,7 +430,8 @@ fn compile_blob_with_opts(
         mma_tg_bytes: translated.mma_tg_bytes,
         local_bytes: translated.local_bytes,
         arch: ptx_entry.arch,
-        pso,
+        pending: Mutex::new(Some((translated.msl.clone(), translated.msl_name.clone(), label))),
+        pso: OnceLock::new(),
     });
     Ok((compiled, translated))
 }
@@ -406,7 +461,7 @@ fn get_or_compile_shader(
         return Ok(s);
     }
     let (compiled, _) =
-        compile_blob_with_opts(blob, entry_name, norm_block, force_device_shared, use_nax_mma)?;
+        translate_blob_with_opts(blob, entry_name, norm_block, force_device_shared, use_nax_mma)?;
     if compiled.uses_device_shared {
         log::info!(
             target: "d3d",
@@ -424,7 +479,7 @@ fn get_or_compile_shader(
     } else {
         log::debug!(
             target: "d3d",
-            "cubin: compiled {} (sm_{}, block={}x{}x{}, params={}B, smem={}B, dyn_off={}B, lmem={}B, nax={}, mma_tg={}B)",
+            "cubin: translated {} (sm_{}, block={}x{}x{}, params={}B, smem={}B, dyn_off={}B, lmem={}B, nax={}, mma_tg={}B)",
             compiled.entry_name,
             compiled.arch,
             norm_block[0],
@@ -543,7 +598,13 @@ pub fn register_texture_id(tex_id: u64, smp_id: u64) -> Result<u32, String> {
 
 /// Register a UAV `MTLResourceID` and return its 32-bit CUDA surface-object handle.
 pub fn register_surface_id(rw_id: u64) -> Result<u32, String> {
-    Ok(obj_table()?.lock().unwrap().insert_surf(rw_id))
+    register_surface_id_with_format(rw_id, 0)
+}
+
+/// Like [`register_surface_id`], recording the UAV's `DXGI_FORMAT` so raw
+/// `sust.b.2d.b32` byte-addressed stores unpack packed 32-bit formats accurately.
+pub fn register_surface_id_with_format(rw_id: u64, dxgi_fmt: u32) -> Result<u32, String> {
+    Ok(obj_table()?.lock().unwrap().insert_surf(rw_id, dxgi_fmt))
 }
 
 /// Register a CUDA texture object from D3D12 CPU descriptor handles
@@ -576,12 +637,23 @@ pub unsafe fn register_texture_from_cpu_handles(
 /// # Safety
 /// `uav_cpu` (if non-zero) must point to a live 24-byte descriptor heap entry.
 pub unsafe fn register_surface_from_cpu_handle(uav_cpu: usize) -> Result<u32, String> {
+    register_surface_from_cpu_handle_with_format(uav_cpu, 0)
+}
+
+/// Like [`register_surface_from_cpu_handle`], also recording the UAV's `DXGI_FORMAT`.
+///
+/// # Safety
+/// Same requirements as [`register_surface_from_cpu_handle`].
+pub unsafe fn register_surface_from_cpu_handle_with_format(
+    uav_cpu: usize,
+    dxgi_fmt: u32,
+) -> Result<u32, String> {
     if uav_cpu == 0 {
         return Ok(0);
     }
     let uav_bytes = std::ptr::read_unaligned(uav_cpu as *const [u8; 24]);
     let rw_id = u64::from_le_bytes(uav_bytes[8..16].try_into().unwrap());
-    register_surface_id(rw_id)
+    register_surface_id_with_format(rw_id, dxgi_fmt)
 }
 
 /// Read the raw sampler `MTLResourceID` from a D3D12 sampler CPU descriptor handle.
@@ -697,8 +769,9 @@ pub(crate) fn encode_launch(
             enc.setThreadgroupMemoryLength_atIndex(tg_stride, 0);
         }
     }
+    let pso = shader.pipeline()?;
     enc.setArgumentTable(Some(table));
-    enc.setComputePipelineState(&shader.pso);
+    enc.setComputePipelineState(pso);
     enc.dispatchThreadgroups_threadsPerThreadgroup(
         MTLSize {
             width: grid[0] as usize,
@@ -737,6 +810,7 @@ pub fn audit_dll(dll_path: &Path, compile: bool) -> Result<DllAuditReport, Strin
         compiled_ok: 0,
         failures: Vec::new(),
     };
+    let mut to_compile: Vec<(String, String, String, [u32; 3])> = Vec::new();
     for (idx, (off, slice)) in fbs.iter().enumerate() {
         let ptx_entries = match fatbin::extract_ptx_entries(slice) {
             Ok(v) => v,
@@ -763,6 +837,8 @@ pub fn audit_dll(dll_path: &Path, compile: bool) -> Result<DllAuditReport, Strin
                     force_device_shared: false,
                     extra_func_ptx: &siblings,
                     use_nax_mma,
+                    use_fp8_nax: use_nax_mma
+                        && super::device().is_some_and(|d| d.has_neural_accelerators()),
                     block_warps: 1,
                 };
                 match ptx::translate_entry_with_opts(&pe.ptx, Some(&nm), &topts).and_then(|tk| {
@@ -785,18 +861,12 @@ pub fn audit_dll(dll_path: &Path, compile: bool) -> Result<DllAuditReport, Strin
                             let _ = std::fs::create_dir_all(&dir);
                             let s_dev = if tk.uses_device_shared { "_devsmem" } else { "" };
                             let s_nax = if tk.uses_nax_mma { "_nax" } else { "" };
-                            let fname = format!("fb{idx}_{}{s_dev}{s_nax}.metal", tk.entry_name);
+                            let fname = format!("fb{idx}_sm{}_{}{s_dev}{s_nax}.metal", pe.arch, tk.entry_name);
                             let _ = std::fs::write(dir.join(fname), &tk.msl);
                         }
                         if compile {
                             let label = format!("fb[{idx}]@{off:#x}:sm_{}:{nm}", pe.arch);
-                            match compile_msl(&tk.msl, &label).and_then(|lib| {
-                                compute_pipeline_from_function_tg(&lib, &tk.msl_name, Some(block))
-                                    .map_err(|e| format!("{label}: PSO: {e}"))
-                            }) {
-                                Ok(_) => rep.compiled_ok += 1,
-                                Err(e) => rep.failures.push(e),
-                            }
+                            to_compile.push((label, tk.msl, tk.msl_name, block));
                         }
                     }
                     Err(e) => {
@@ -804,6 +874,41 @@ pub fn audit_dll(dll_path: &Path, compile: bool) -> Result<DllAuditReport, Strin
                             .push(format!("fb[{idx}]@{off:#x}:sm_{}:{nm}: {e}", pe.arch));
                     }
                 }
+            }
+        }
+    }
+    if compile && !to_compile.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 8))
+            .unwrap_or(1)
+            .min(to_compile.len());
+        let next = AtomicUsize::new(0);
+        let results: Mutex<Vec<(usize, Option<String>)>> =
+            Mutex::new(Vec::with_capacity(to_compile.len()));
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= to_compile.len() {
+                        break;
+                    }
+                    let (label, msl, msl_name, block) = &to_compile[i];
+                    let err = compile_msl(msl, label)
+                        .and_then(|lib| {
+                            compute_pipeline_from_function_tg(&lib, msl_name, Some(*block))
+                                .map_err(|e| format!("{label}: PSO: {e}"))
+                        })
+                        .err();
+                    results.lock().unwrap().push((i, err));
+                });
+            }
+        });
+        let mut results = results.into_inner().unwrap();
+        results.sort_by_key(|(i, _)| *i);
+        for (_, err) in results {
+            match err {
+                None => rep.compiled_ok += 1,
+                Some(e) => rep.failures.push(e),
             }
         }
     }
@@ -2107,5 +2212,455 @@ NO:
         let sh_dyn = runtime().lock().unwrap().handles.get(&h_dyn).unwrap().0.clone();
         assert!(!sh_dyn.uses_nax_mma && !sh_dyn.uses_device_shared);
         destroy_shader(h_dyn);
+    }
+
+    #[test]
+    fn gpu_ptx_dlss_sr_rr_opcodes_and_f64() {
+        if crate::metal::device().is_none() {
+            return;
+        }
+        let d = crate::metal::device().unwrap();
+        // Module .const, .reg.b32 (no space), WARP_SZ, trap (false pred), popc, tanh,
+        // vote.sync, prmt, dp2a, dp4a, cp.async, atom.shared.add.f32, set.equ.u32.f16x2,
+        // cvt.*e4m3x2*, f64 (max.f64 on negative value + sqrt.f64 + add.f64 + setp.gt.f64).
+        let src_vals: [u32; 4] = [10, 20, 30, 40];
+        let src_buf = d
+            .dev
+            .newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_vals.as_ptr() as *const u8, src_buf.contents().as_ptr() as *mut u8, 16);
+        }
+        d.add_resident(ProtocolObject::from_ref(&*src_buf));
+
+        let ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.const .align 4 .u32 c_lut[4] = { 100, 200, 300, 400 };
+.visible .entry test_ops(.param .u64 out_ptr, .param .u64 src_ptr) {
+    .shared .align 16 .b8 smem[64];
+    .reg .pred %p<4>;
+    .reg.b32 %r<24>;
+    .reg .b16 %rs<4>;
+    .reg .f32 %f<12>;
+    .reg .f64 %fd<8>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u64 %rd1, [src_ptr];
+    mov.u32 %r0, %tid.x;
+    // Initialize shared accumulator and cp.async 16 bytes on lane 0.
+    setp.eq.u32 %p0, %r0, 0;
+    mov.u32 %r1, 0;
+    @%p0 st.shared.u32 [smem+16], %r1;
+    @%p0 cp.async.cg.shared.global [smem], [%rd1], 16;
+    cp.async.wait_all;
+    bar.sync 0;
+    // Each of 32 lanes atomically adds 0.5f -> 16.0f
+    atom.shared.add.f32 %f0, [smem+16], 0f3f000000;
+    bar.sync 0;
+    // vote.sync: lanes with tid < 4 have %p1 = true -> ballot = 0xf, any = 1, all = 0
+    setp.lt.u32 %p1, %r0, 4;
+    vote.sync.ballot.b32 %r2, %p1, 0xffffffff;
+    vote.sync.any.pred %p2, %p1, 0xffffffff;
+    vote.sync.all.pred %p3, %p1, 0xffffffff;
+    @%p3 trap;
+    @!%p0 bra DONE;
+    // out[0]: WARP_SZ (32)
+    mov.u32 %r3, WARP_SZ;
+    st.global.u32 [%rd0+0], %r3;
+    // out[1]: c_lut[2] (300)
+    mov.u64 %rd2, c_lut;
+    ld.const.u32 %r4, [%rd2+8];
+    st.global.u32 [%rd0+4], %r4;
+    // out[2]: popc(0x0f0f00ff) = 16
+    popc.b32 %r5, 0x0f0f00ff;
+    st.global.u32 [%rd0+8], %r5;
+    // out[3]: ballot (0xf)
+    st.global.u32 [%rd0+12], %r2;
+    // out[4]: any (1) | (all << 1) (0)
+    selp.u32 %r6, 1, 0, %p2;
+    st.global.u32 [%rd0+16], %r6;
+    // out[5]: prmt.b32(0x11223344, 0x55667788, 0x7610) -> 0x55663344
+    prmt.b32 %r7, 0x11223344, 0x55667788, 0x7610;
+    st.global.u32 [%rd0+20], %r7;
+    // out[6]: dp2a.lo.s32.s32(a={-2, 3}, b={4, 5, ...}, c=10) -> -8 + 15 + 10 = 17
+    dp2a.lo.s32.s32 %r8, 0x0003fffe, 0x00000504, 10;
+    st.global.u32 [%rd0+24], %r8;
+    // out[7]: dp4a.s32.s32(a={1, -2, 3, -4}, b={2, 2, 2, 2}, c=100) -> 2-4+6-8+100 = 96
+    dp4a.s32.s32 %r9, 0xfc03fe01, 0x02020202, 100;
+    st.global.u32 [%rd0+28], %r9;
+    // out[8]: cp.async smem[12] (40)
+    ld.shared.u32 %r10, [smem+12];
+    st.global.u32 [%rd0+32], %r10;
+    // out[9]: atom.shared.add.f32 (16.0f -> 16)
+    ld.shared.f32 %f1, [smem+16];
+    cvt.rni.u32.f32 %r11, %f1;
+    st.global.u32 [%rd0+36], %r11;
+    // out[10]: set.equ.u32.f16x2({1.0, 2.0}, {1.0, 3.0}) -> 0x0000ffff
+    set.equ.u32.f16x2 %r12, 0x40003c00, 0x42003c00;
+    st.global.u32 [%rd0+40], %r12;
+    // out[11]: tanh(0.0f) == 0.0f -> bits 0
+    tanh.approx.f32 %f2, 0f00000000;
+    mov.b32 %r13, %f2;
+    st.global.u32 [%rd0+44], %r13;
+    // out[12]: cvt e4m3x2 roundtrip on {1.5, -2.0} (0x3e00, 0xc000)
+    cvt.rn.satfinite.e4m3x2.f16x2 %rs0, 0xc0003e00;
+    cvt.rn.f16x2.e4m3x2 %r14, %rs0;
+    st.global.u32 [%rd0+48], %r14;
+    // out[13]: max.f64(-9.0, 4.0) -> 4.0, sqrt.f64 -> 2.0 (f32 bits 0x40000000)
+    cvt.f64.f32 %fd0, 0fc1100000;
+    cvt.f64.f32 %fd1, 0f40800000;
+    max.f64 %fd2, %fd0, %fd1;
+    sqrt.rn.f64 %fd3, %fd2;
+    cvt.rn.f32.f64 %f3, %fd3;
+    mov.b32 %r15, %f3;
+    st.global.u32 [%rd0+52], %r15;
+    // out[14]: abs.f64(-9.0) + 7.0 = 16.0 -> sqrt = 4.0 (0x40800000)
+    abs.f64 %fd4, %fd0;
+    cvt.f64.f32 %fd5, 0f40e00000;
+    add.f64 %fd6, %fd4, %fd5;
+    sqrt.rn.f64 %fd7, %fd6;
+    cvt.rn.f32.f64 %f4, %fd7;
+    mov.b32 %r16, %f4;
+    st.global.u32 [%rd0+56], %r16;
+DONE:
+    ret;
+}
+"#;
+        let extra = src_buf.gpuAddress().to_le_bytes();
+        let out = run_ptx_buf(ptx, "test_ops", [1, 1, 1], [32, 1, 1], 15 * 4, &extra);
+        let u: Vec<u32> = out.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(u[0], 32, "WARP_SZ");
+        assert_eq!(u[1], 300, "ld.const");
+        assert_eq!(u[2], 16, "popc");
+        assert_eq!(u[3], 0xf, "vote.ballot");
+        assert_eq!(u[4], 1, "vote.any");
+        assert_eq!(u[5], 0x55663344, "prmt");
+        assert_eq!(u[6], 17, "dp2a.lo");
+        assert_eq!(u[7], 96, "dp4a");
+        assert_eq!(u[8], 40, "cp.async");
+        assert_eq!(u[9], 16, "atom.shared.add.f32");
+        assert_eq!(u[10], 0x0000ffff, "set.equ.u32.f16x2");
+        assert_eq!(u[11], 0, "tanh(0)");
+        assert_eq!(u[12], 0xc0003e00, "e4m3x2 roundtrip");
+        assert_eq!(u[13], 2.0f32.to_bits(), "max.f64(-9,4)+sqrt.f64");
+        assert_eq!(u[14], 4.0f32.to_bits(), "abs.f64+add.f64+sqrt.f64");
+
+        // Packed sust.b.2d.b32 with DXGI_FORMAT_R16G16_FLOAT (34) + tld4.r.2d
+        let td = MTLTextureDescriptor::new();
+        td.setTextureType(MTLTextureType::Type2D);
+        td.setPixelFormat(MTLPixelFormat::RG16Float);
+        unsafe { td.setWidth(2); td.setHeight(2); }
+        td.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+        td.setStorageMode(MTLStorageMode::Shared);
+        let tex = d.dev.newTextureWithDescriptor(&td).unwrap();
+        d.add_resident(ProtocolObject::from_ref(&*tex));
+        let sd = MTLSamplerDescriptor::new();
+        sd.setMinFilter(MTLSamplerMinMagFilter::Nearest);
+        sd.setMagFilter(MTLSamplerMinMagFilter::Nearest);
+        sd.setSupportArgumentBuffers(true);
+        let smp = d.dev.newSamplerStateWithDescriptor(&sd).unwrap();
+        let tex_id: u64 = unsafe { std::mem::transmute(tex.gpuResourceID()) };
+        let smp_id: u64 = unsafe { std::mem::transmute(smp.gpuResourceID()) };
+        let th = register_texture_id(tex_id, smp_id).unwrap() as u64;
+        let sh = register_surface_id_with_format(tex_id, 34).unwrap() as u64;
+
+        let surf_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_sust(.param .u64 out_ptr, .param .u64 sh, .param .u64 th) {
+    .reg .u32 %r<4>;
+    .reg .f32 %f<4>;
+    .reg .u64 %rd<4>;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u64 %rd1, [sh];
+    ld.param.u64 %rd2, [th];
+    // Write {1.5h, -0.5h} = {0x3e00, 0xb800} to (0,0) and {2.0h, 0.25h} to (1,0)
+    sust.b.2d.b32.trap [%rd1, {0, 0}], 0xb8003e00;
+    sust.b.2d.b32.trap [%rd1, {4, 0}], 0x34004000;
+    sust.b.2d.b32.trap [%rd1, {0, 1}], 0x3c004200;
+    sust.b.2d.b32.trap [%rd1, {4, 1}], 0x3c004400;
+    ret;
+}
+"#;
+        let mut sx = Vec::new();
+        sx.extend_from_slice(&sh.to_le_bytes());
+        sx.extend_from_slice(&th.to_le_bytes());
+        let _ = run_ptx_buf(surf_ptx, "test_sust", [1, 1, 1], [1, 1, 1], 16, &sx);
+        let mut got = [0u16; 8];
+        let region = MTLRegion {
+            origin: MTLOrigin { x: 0, y: 0, z: 0 },
+            size: MTLSize { width: 2, height: 2, depth: 1 },
+        };
+        unsafe {
+            tex.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                std::ptr::NonNull::new(got.as_mut_ptr() as *mut std::ffi::c_void).unwrap(),
+                8,
+                region,
+                0,
+            );
+        }
+        assert_eq!(got[0], 0x3e00, "sust R16G16F (0,0).r");
+        assert_eq!(got[1], 0xb800, "sust R16G16F (0,0).g");
+        assert_eq!(got[2], 0x4000, "sust R16G16F (1,0).r");
+        assert_eq!(got[3], 0x3400, "sust R16G16F (1,0).g");
+
+        // Packed sust.b.2d.b32 onto 2-byte DXGI_FORMAT_R16_FLOAT (54) writes 2 adjacent texels.
+        let td16 = MTLTextureDescriptor::new();
+        td16.setTextureType(MTLTextureType::Type2D);
+        td16.setPixelFormat(MTLPixelFormat::R16Float);
+        unsafe { td16.setWidth(4); td16.setHeight(1); }
+        td16.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+        td16.setStorageMode(MTLStorageMode::Shared);
+        let tex16 = d.dev.newTextureWithDescriptor(&td16).unwrap();
+        d.add_resident(ProtocolObject::from_ref(&*tex16));
+        let tex16_id: u64 = unsafe { std::mem::transmute(tex16.gpuResourceID()) };
+        let sh16 = register_surface_id_with_format(tex16_id, 54).unwrap() as u64;
+        let sust16_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_sust16(.param .u64 out_ptr, .param .u64 sh) {
+    .reg .u64 %rd<2>;
+    ld.param.u64 %rd1, [sh];
+    sust.b.2d.b32.trap [%rd1, {0, 0}], 0x40003c00;
+    sust.b.2d.b32.trap [%rd1, {4, 0}], 0x44004200;
+    ret;
+}
+"#;
+        let _ = run_ptx_buf(sust16_ptx, "test_sust16", [1, 1, 1], [1, 1, 1], 4, &sh16.to_le_bytes());
+        let mut got16 = [0u16; 4];
+        unsafe {
+            tex16.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                std::ptr::NonNull::new(got16.as_mut_ptr() as *mut std::ffi::c_void).unwrap(),
+                8,
+                MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize { width: 4, height: 1, depth: 1 },
+                },
+                0,
+            );
+        }
+        assert_eq!(got16, [0x3c00, 0x4000, 0x4200, 0x4400], "sust.b.2d.b32 R16_FLOAT pair write");
+    }
+
+    #[test]
+    fn gpu_ptx_wmma_movmatrix_and_fp8_mma() {
+        let Some(d) = crate::metal::device() else {
+            return;
+        };
+        // 1) movmatrix.sync.aligned.m8n8.trans.b16
+        let mm_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_mm(.param .u64 out_ptr) {
+    .reg .u32 %r<8>;
+    .reg .u64 %rd<4>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %r0, %tid.x;
+    shr.u32 %r1, %r0, 2;      // row 0..7
+    and.b32 %r2, %r0, 3;
+    shl.b32 %r2, %r2, 1;      // col 0,2,4,6
+    mul.lo.u32 %r3, %r1, 10;
+    add.u32 %r3, %r3, %r2;    // val(r, c) = r*10 + c
+    add.u32 %r4, %r3, 1;      // val(r, c+1)
+    shl.b32 %r4, %r4, 16;
+    or.b32 %r5, %r3, %r4;
+    movmatrix.sync.aligned.m8n8.trans.b16 %r6, %r5;
+    shl.b32 %r7, %r0, 2;
+    cvt.u64.u32 %rd1, %r7;
+    add.u64 %rd1, %rd0, %rd1;
+    st.global.u32 [%rd1], %r6;
+    ret;
+}
+"#;
+        let out_mm = run_ptx_buf(mm_ptx, "test_mm", [1, 1, 1], [32, 1, 1], 128, &[]);
+        for tid in 0..32usize {
+            let r = tid / 4;
+            let c = (tid % 4) * 2;
+            let v = u32::from_le_bytes(out_mm[tid * 4..tid * 4 + 4].try_into().unwrap());
+            assert_eq!(v & 0xffff, (c * 10 + r) as u32, "movmatrix lo tid={tid}");
+            assert_eq!(v >> 16, ((c + 1) * 10 + r) as u32, "movmatrix hi tid={tid}");
+        }
+
+        // 2) mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 (both NAX=0 and NAX=1)
+        // E4M3 encodings: 1.0 = 0x38, 0.5 = 0x30, -0.5 = 0xb0, 0.0 = 0x00, 1.5 = 0x3c.
+        let lut: [(u8, f32); 4] = [(0x38, 1.0), (0x30, 0.5), (0xb0, -0.5), (0x00, 0.0)];
+        let mut a8 = vec![0u8; 16 * 32];
+        let mut af = vec![0.0f32; 16 * 32];
+        let mut b8 = vec![0u8; 8 * 32];
+        let mut bf = vec![0.0f32; 8 * 32];
+        for r in 0..16 {
+            for k in 0..32 {
+                let (e, f) = lut[(r * 5 + k * 3) & 3];
+                a8[r * 32 + k] = e;
+                af[r * 32 + k] = f;
+            }
+        }
+        for n in 0..8 {
+            for k in 0..32 {
+                let (e, f) = lut[(n * 7 + k * 11) & 3];
+                b8[n * 32 + k] = e;
+                bf[n * 32 + k] = f;
+            }
+        }
+        let mk_u8 = |vals: &[u8]| {
+            let buf = d.dev.newBufferWithLength_options(vals.len(), MTLResourceOptions::StorageModeShared).unwrap();
+            unsafe { std::ptr::copy_nonoverlapping(vals.as_ptr(), buf.contents().as_ptr() as *mut u8, vals.len()); }
+            d.add_resident(ProtocolObject::from_ref(&*buf));
+            buf
+        };
+        let ab = mk_u8(&a8);
+        let bb = mk_u8(&b8);
+        let fp8_ptx = r#"
+.version 8.4
+.target sm_89
+.address_size 64
+.visible .entry test_fp8(.param .u64 out_ptr, .param .u64 a_ptr, .param .u64 b_ptr) {
+    .reg .u32 %r<16>;
+    .reg .u64 %rd<8>;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u64 %rd1, [a_ptr];
+    ld.param.u64 %rd2, [b_ptr];
+    mov.u32 %r0, %tid.x;
+    shr.u32 %r1, %r0, 2;       // g = 0..7
+    and.b32 %r2, %r0, 3;       // t = 0..3
+    shl.b32 %r3, %r1, 5;       // g * 32
+    shl.b32 %r4, %r2, 2;       // t * 4
+    add.u32 %r5, %r3, %r4;
+    cvt.u64.u32 %rd3, %r5;
+    add.u64 %rd4, %rd1, %rd3;
+    add.u64 %rd5, %rd2, %rd3;
+    ld.global.u32 %r6, [%rd4];
+    ld.global.u32 %r7, [%rd4+256];
+    ld.global.u32 %r8, [%rd4+16];
+    ld.global.u32 %r9, [%rd4+272];
+    ld.global.u32 %r10, [%rd5];
+    ld.global.u32 %r11, [%rd5+16];
+    mov.u32 %r12, 0;
+    mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%r13,%r14}, {%r6,%r7,%r8,%r9}, {%r10,%r11}, {%r12,%r12};
+    shl.b32 %r15, %r1, 4;      // g * 16B
+    add.u32 %r15, %r15, %r4;   // + t * 4B
+    cvt.u64.u32 %rd6, %r15;
+    add.u64 %rd6, %rd0, %rd6;
+    st.global.u32 [%rd6], %r13;
+    st.global.u32 [%rd6+128], %r14;
+    ret;
+}
+"#;
+        // Verify Apple10+ native FP8 flag emits PTX_USE_FP8_MPP.
+        let tk_fp8 = ptx::translate_entry_with_opts(
+            fp8_ptx,
+            Some("test_fp8"),
+            &ptx::TranslateOpts { use_nax_mma: true, use_fp8_nax: true, block_warps: 1, ..Default::default() },
+        )
+        .unwrap();
+        assert!(tk_fp8.msl.contains("PTX_USE_FP8_MPP"));
+
+        let mut ex = Vec::new();
+        ex.extend_from_slice(&ab.gpuAddress().to_le_bytes());
+        ex.extend_from_slice(&bb.gpuAddress().to_le_bytes());
+        let prev = std::env::var_os("PORT_CUBIN_NAX");
+        for mode in ["0", "1"] {
+            std::env::set_var("PORT_CUBIN_NAX", mode);
+            let out = run_ptx_buf(fp8_ptx, "test_fp8", [1, 1, 1], [32, 1, 1], 16 * 8 * 2, &ex);
+            let g: Vec<u16> = out.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect();
+            for r in 0..16 {
+                for n in 0..8 {
+                    let mut acc = 0.0f32;
+                    for k in 0..32 {
+                        acc += af[r * 32 + k] * bf[n * 32 + k];
+                    }
+                    let got = f16_to_f32(g[r * 8 + n]);
+                    assert!((got - acc).abs() <= 0.0625, "fp8 mma(nax={mode})[{r},{n}]: got={got} ref={acc}");
+                }
+            }
+        }
+        match prev {
+            Some(v) => std::env::set_var("PORT_CUBIN_NAX", v),
+            None => std::env::remove_var("PORT_CUBIN_NAX"),
+        }
+
+        // 3) wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 (a[0..4], b[0..4])
+        let mut wa = vec![0u16; 16 * 16];
+        let mut wb = vec![0u16; 16 * 16];
+        for r in 0..16 {
+            for k in 0..16 {
+                wa[r * 16 + k] = f16_bits((((r + k * 2) % 7) as f32 - 3.0) * 0.25);
+                wb[r * 16 + k] = f16_bits((((r * 3 + k) % 5) as f32 - 2.0) * 0.25);
+            }
+        }
+        let mk_u16 = |vals: &[u16]| {
+            let buf = d.dev.newBufferWithLength_options(vals.len() * 2, MTLResourceOptions::StorageModeShared).unwrap();
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.contents().as_ptr() as *mut u8, bytes.len()); }
+            d.add_resident(ProtocolObject::from_ref(&*buf));
+            buf
+        };
+        let wab = mk_u16(&wa);
+        let wbb = mk_u16(&wb);
+        let wmma_ptx = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry test_wmma(.param .u64 out_ptr, .param .u64 a_ptr, .param .u64 b_ptr) {
+    .reg .u32 %r<20>;
+    .reg .u64 %rd<8>;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u64 %rd1, [a_ptr];
+    ld.param.u64 %rd2, [b_ptr];
+    mov.u32 %r0, %tid.x;
+    shr.u32 %r1, %r0, 2;
+    and.b32 %r2, %r0, 3;
+    shl.b32 %r3, %r1, 5;       // g * 32B
+    shl.b32 %r4, %r2, 2;       // t * 4B
+    add.u32 %r5, %r3, %r4;
+    cvt.u64.u32 %rd3, %r5;
+    add.u64 %rd4, %rd1, %rd3;
+    add.u64 %rd5, %rd2, %rd3;
+    ld.global.u32 %r6, [%rd4];
+    ld.global.u32 %r7, [%rd4+256];
+    ld.global.u32 %r8, [%rd4+16];
+    ld.global.u32 %r9, [%rd4+272];
+    ld.global.u32 %r10, [%rd5];
+    ld.global.u32 %r11, [%rd5+16];
+    ld.global.u32 %r12, [%rd5+256];
+    ld.global.u32 %r13, [%rd5+272];
+    mov.u32 %r14, 0;
+    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16
+        {%r15,%r16,%r17,%r18},
+        {%r6,%r7,%r8,%r9,%r14,%r14,%r14,%r14},
+        {%r10,%r11,%r12,%r13,%r14,%r14,%r14,%r14},
+        {%r14,%r14,%r14,%r14};
+    // Store out[16, 16] row-major (stride 32B)
+    shl.b32 %r19, %r1, 5;
+    add.u32 %r19, %r19, %r4;
+    cvt.u64.u32 %rd6, %r19;
+    add.u64 %rd6, %rd0, %rd6;
+    st.global.u32 [%rd6], %r15;
+    st.global.u32 [%rd6+256], %r16;
+    st.global.u32 [%rd6+16], %r17;
+    st.global.u32 [%rd6+272], %r18;
+    ret;
+}
+"#;
+        let mut wex = Vec::new();
+        wex.extend_from_slice(&wab.gpuAddress().to_le_bytes());
+        wex.extend_from_slice(&wbb.gpuAddress().to_le_bytes());
+        let wout = run_ptx_buf(wmma_ptx, "test_wmma", [1, 1, 1], [32, 1, 1], 16 * 16 * 2, &wex);
+        let wg: Vec<u16> = wout.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect();
+        for r in 0..16 {
+            for n in 0..16 {
+                let mut acc = 0.0f32;
+                for k in 0..16 {
+                    acc += f16_to_f32(wa[r * 16 + k]) * f16_to_f32(wb[n * 16 + k]);
+                }
+                let got = f16_to_f32(wg[r * 16 + n]);
+                assert!((got - acc).abs() <= 0.125, "wmma[{r},{n}]: got={got} ref={acc}");
+            }
+        }
     }
 }
