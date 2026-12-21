@@ -101,6 +101,19 @@ protocol in [ReactOS rxact.c](https://github.com/reactos/reactos/blob/master/sdk
 Copyright 2014 Timo Kreuzer. The [MIT permission notice and disclaimer](LICENSE-MIT)
 apply to that upstream work.
 
+### OpenDLSS-NR (opt-in Metal 4.1 neural rendering backend)
+
+- **Upstream:** https://github.com/maanHimself/OpenDLSS-NR (consulted/ported from commit `9d08f41` and 31-block topology layout)
+- **Copyright:** Copyright (c) 2026 maan
+- **License:** MIT License (`LICENSE-MIT`)
+- **Scope & Modifications:** The opt-in neural rendering backend in
+  `crates/d3d12-metal/src/metal/nr/` (model loader, geometry/topology rules, exact Ada F13/F24
+  fixed-point numeric definitions, fixture parity verifier, and MSL 4.1 kernels including a
+  Metal 4.1 MPP FP8 fast path, streamed ViT global attention, and lifetime-aliased activation pool)
+  is ported from `OpenDLSS-NR`. Not affiliated with, endorsed by, or supported by NVIDIA
+  Corporation. "DLSS" is a trademark of NVIDIA Corporation. No NVIDIA software, headers, weights,
+  or weight-extraction instructions are included in this repository.
+
 ### Khronos Vulkan Registry declarations (via Wine 12)
 
 - **Copyright:** Copyright (c) 2015–2026 The Khronos Group Inc.

@@ -45,6 +45,16 @@ fn metalfx_temporal_allowed() -> bool {
     port_upscaler_env_allows().1 && crate::metal::metalfx::is_temporal_enabled()
 }
 
+#[inline]
+fn metalfx_denoised_allowed() -> bool {
+    port_upscaler_env_allows().1 && crate::metal::metalfx::is_denoised_temporal_enabled()
+}
+
+#[inline]
+fn metalfx_frame_interp_allowed() -> bool {
+    port_upscaler_env_allows().1 && crate::metal::metalfx::is_frame_interpolator_enabled()
+}
+
 pub(super) const UTIL_STAGES: MTLStages = PRE_RASTER
     .union(MTLStages::Fragment)
     .union(MTLStages::Dispatch)
@@ -347,7 +357,19 @@ impl CommandList {
             }
             self.need_full(FullWhy::ClearUav);
         }
-        let temporal_backend = if metalfx_temporal_allowed()
+        let temporal_backend = if crate::metal::dlss45::is_enabled()
+            && match self.try_upscale_temporal_dlss45(
+                params, &sv, &dv, x0, y0, w, h, d_fmt, &touch, tight_stages,
+            ) {
+                Ok(ran) => ran,
+                Err(e) => {
+                    log::warn!(target: "d3d", "dlss45: {e}; falling back to MetalFX/TAAU");
+                    false
+                }
+            }
+        {
+            Some(UpscaleBackend::TemporalDlss45)
+        } else if metalfx_temporal_allowed()
             && crate::metal::taau::preferred_for(params)
             && self.try_upscale_temporal_compute(
                 params,
@@ -381,6 +403,20 @@ impl CommandList {
             None
         };
         if let Some(backend) = temporal_backend {
+            if let Some(engine) = crate::metal::nr::active_engine() {
+                if let Err(e) = self.run_post_upscale_nr(
+                    &engine,
+                    params,
+                    &dv,
+                    x0,
+                    y0,
+                    w,
+                    h,
+                    d_fmt,
+                ) {
+                    log::warn!(target: "d3d", "nr: post-upscale pass skipped: {e}");
+                }
+            }
             if crate::metal::framegen::enabled()
                 && self.open
                 && self.kind == crate::metal::queue::ListType::Direct
@@ -393,10 +429,10 @@ impl CommandList {
                 let _ = crate::metal::gpunan::encode_scan_resource(
                     &self.cb,
                     params.output,
-                    if backend == UpscaleBackend::TemporalCompute {
-                        "upscale_out_taau"
-                    } else {
-                        "upscale_out_tmfx"
+                    match backend {
+                        UpscaleBackend::TemporalDlss45 => "upscale_out_dlss45",
+                        UpscaleBackend::TemporalCompute => "upscale_out_taau",
+                        _ => "upscale_out_tmfx",
                     },
                     "upscale",
                     0,
@@ -505,10 +541,573 @@ impl CommandList {
         Ok(UpscaleBackend::BilinearCompute)
     }
 
+    /// Denoising temporal upscale (DLSS Ray Reconstruction equivalent) using
+    /// `MTL4FXTemporalDenoisedScaler` when available, falling back to the standard
+    /// temporal path (MetalFX temporal / TAAU / spatial / bilinear) otherwise.
+    pub fn upscale_temporal_denoised(
+        &mut self,
+        params: &crate::metal::metalfx::DenoisedUpscaleParams<'_>,
+    ) -> Result<crate::metal::metalfx::UpscaleBackend, String> {
+        let tight_stages = barrier_tight_stages();
+        if self.try_upscale_temporal_denoised(params, tight_stages)? {
+            return Ok(crate::metal::metalfx::UpscaleBackend::TemporalDenoisedMetalFx);
+        }
+        self.upscale_temporal_with(&params.base, tight_stages)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_upscale_temporal_denoised(
+        &mut self,
+        params: &crate::metal::metalfx::DenoisedUpscaleParams<'_>,
+        tight_stages: bool,
+    ) -> Result<bool, String> {
+        use crate::metal::metalfx::{DenoisedEncodeInputs, DenoisedScalerKey};
+        use objc2_metal::MTLPixelFormat;
+        let base = &params.base;
+        if !self.open || !metalfx_denoised_allowed() {
+            return Ok(false);
+        }
+        let (Some(st), Some(dt)) = (base.color.texture(), base.output.texture()) else {
+            return Ok(false);
+        };
+        if st.textureType() != MTLTextureType::Type2D || dt.textureType() != MTLTextureType::Type2D {
+            return Ok(false);
+        }
+        if base.color_origin != [0, 0]
+            || base.depth_origin != [0, 0]
+            || base.motion_origin != [0, 0]
+            || base.reactive_origin != [0, 0]
+            || base.output_origin != [0, 0]
+        {
+            return Ok(false);
+        }
+        let st_w = st.width() as u32;
+        let st_h = st.height() as u32;
+        let dt_w = dt.width() as u32;
+        let dt_h = dt.height() as u32;
+        let in_w = if base.render_size[0] > 0 { base.render_size[0] } else { st_w };
+        let in_h = if base.render_size[1] > 0 { base.render_size[1] } else { st_h };
+        let out_w = if base.upscale_size[0] > 0 { base.upscale_size[0] } else { dt_w };
+        let out_h = if base.upscale_size[1] > 0 { base.upscale_size[1] } else { dt_h };
+        if in_w != st_w || in_h != st_h || out_w != dt_w || out_h != dt_h {
+            return Ok(false);
+        }
+        let s_fmt = crate::format::view_format(base.color.desc.Format, base.color.mtl_format);
+        let d_fmt = crate::format::view_format(base.output.desc.Format, base.output.mtl_format);
+        let depth_fmt = crate::format::view_format(base.depth.desc.Format, base.depth.mtl_format);
+        let motion_fmt = crate::format::view_format(base.motion.desc.Format, base.motion.mtl_format);
+        let Some(sv) = base.color.texture_view(s_fmt, MTLTextureType::Type2D, (0, 1), (0, 1))
+        else {
+            return Ok(false);
+        };
+        let Some(dv) = base.output.texture_view(d_fmt, MTLTextureType::Type2D, (0, 1), (0, 1))
+        else {
+            return Ok(false);
+        };
+        let Some(depth_v) =
+            base.depth.texture_view(depth_fmt, MTLTextureType::Type2D, (0, 1), (0, 1))
+        else {
+            return Ok(false);
+        };
+        let Some(motion_v) =
+            base.motion.texture_view(motion_fmt, MTLTextureType::Type2D, (0, 1), (0, 1))
+        else {
+            return Ok(false);
+        };
+        if depth_v.width() as u32 != in_w
+            || depth_v.height() as u32 != in_h
+            || motion_v.width() as u32 != in_w
+            || motion_v.height() as u32 != in_h
+        {
+            return Ok(false);
+        }
+
+        let mut exp_v = if !base.auto_exposure {
+            base.exposure.and_then(|exp| {
+                let ef = crate::format::view_format(exp.desc.Format, exp.mtl_format);
+                exp.texture_view(ef, MTLTextureType::Type2D, (0, 1), (0, 1))
+            })
+        } else {
+            None
+        };
+        let mut exp_convert_src: Option<(Retained<MtlTexture>, usize)> = None;
+        if let Some(ev) = &exp_v {
+            if ev.pixelFormat() != MTLPixelFormat::R16Float {
+                if matches!(
+                    ev.pixelFormat(),
+                    MTLPixelFormat::R32Float
+                        | MTLPixelFormat::RG16Float
+                        | MTLPixelFormat::RG32Float
+                        | MTLPixelFormat::RGBA16Float
+                        | MTLPixelFormat::RGBA32Float
+                        | MTLPixelFormat::RG11B10Float
+                ) {
+                    if let Some(scratch_exp) =
+                        crate::metal::metalfx::scratch_output_texture_with_usage(
+                            1,
+                            1,
+                            MTLPixelFormat::R16Float,
+                            MTLTextureUsage::ShaderWrite,
+                        )
+                    {
+                        let exp_ptr = base.exposure.map_or(0, |r| r as *const Resource as usize);
+                        exp_convert_src = Some((ev.clone(), exp_ptr));
+                        exp_v = Some(scratch_exp);
+                    } else {
+                        return Ok(false);
+                    }
+                } else {
+                    return Ok(false);
+                }
+            }
+        }
+        let reactive_v = base.reactive_mask.and_then(|rm| {
+            let rf = crate::format::view_format(rm.desc.Format, rm.mtl_format);
+            rm.texture_view(rf, MTLTextureType::Type2D, (0, 1), (0, 1))
+                .map(|v| (v, rf))
+        });
+        let aov_view = |r: Option<&Resource>| -> Option<(Retained<MtlTexture>, MTLPixelFormat)> {
+            r.and_then(|res| {
+                let f = crate::format::view_format(res.desc.Format, res.mtl_format);
+                res.texture_view(f, MTLTextureType::Type2D, (0, 1), (0, 1))
+                    .filter(|v| v.width() as u32 == in_w && v.height() as u32 == in_h)
+                    .map(|v| (v, f))
+            })
+        };
+        let diffuse_v = aov_view(params.diffuse_albedo);
+        let specular_v = aov_view(params.specular_albedo);
+        let normal_v = aov_view(params.normal);
+        let roughness_v = aov_view(params.roughness);
+        let hit_v = aov_view(params.specular_hit_distance);
+        let overlay_v = aov_view(params.transparency_overlay);
+        // MetalFX's denoising temporal scaler asserts unless the full material
+        // guide set (diffuse/specular albedo, normals, roughness) is bound.
+        // Partial guide sets fall back to the standard temporal upscaler.
+        if diffuse_v.is_none()
+            || specular_v.is_none()
+            || normal_v.is_none()
+            || roughness_v.is_none()
+        {
+            return Ok(false);
+        }
+
+        let key = DenoisedScalerKey::new(
+            in_w, in_h, out_w, out_h, s_fmt, depth_fmt, motion_fmt, d_fmt,
+        )
+        .with_context_id(base.context_id)
+        .with_auto_exposure(base.auto_exposure)
+        .with_reactive_format(reactive_v.as_ref().map(|(_, f)| *f))
+        .with_diffuse_albedo_format(diffuse_v.as_ref().map(|(_, f)| *f))
+        .with_specular_albedo_format(specular_v.as_ref().map(|(_, f)| *f))
+        .with_normal_format(normal_v.as_ref().map(|(_, f)| *f))
+        .with_roughness_format(roughness_v.as_ref().map(|(_, f)| *f))
+        .with_specular_hit_distance_format(hit_v.as_ref().map(|(_, f)| *f))
+        .with_transparency_overlay_format(overlay_v.as_ref().map(|(_, f)| *f));
+        let Some(scaler_arc) = crate::metal::metalfx::get_or_create_denoised_scaler(key) else {
+            return Ok(false);
+        };
+        let mut scaler = scaler_arc.lock().unwrap();
+        let opt_usage_ok = |v: &Option<(Retained<MtlTexture>, MTLPixelFormat)>,
+                            req: Option<MTLTextureUsage>| {
+            match (v, req) {
+                (Some((t, _)), Some(u)) => t.usage().contains(u),
+                _ => true,
+            }
+        };
+        let usage_ok = sv.usage().contains(scaler.color_usage)
+            && depth_v.usage().contains(scaler.depth_usage)
+            && motion_v.usage().contains(scaler.motion_usage)
+            && reactive_v
+                .as_ref()
+                .zip(scaler.reactive_usage)
+                .is_none_or(|((v, _), req)| v.usage().contains(req))
+            && opt_usage_ok(&diffuse_v, scaler.diffuse_albedo_usage)
+            && opt_usage_ok(&specular_v, scaler.specular_albedo_usage)
+            && opt_usage_ok(&normal_v, scaler.normal_usage)
+            && opt_usage_ok(&roughness_v, scaler.roughness_usage)
+            && opt_usage_ok(&hit_v, scaler.specular_hit_distance_usage)
+            && opt_usage_ok(&overlay_v, scaler.transparency_overlay_usage);
+        if !usage_ok {
+            log::warn!(
+                target: "d3d",
+                "metalfx: denoised temporal input usage mismatch (color={:?}/{:?}, depth={:?}/{:?}, motion={:?}/{:?})",
+                sv.usage(), scaler.color_usage,
+                depth_v.usage(), scaler.depth_usage,
+                motion_v.usage(), scaler.motion_usage,
+            );
+            return Ok(false);
+        }
+        let output_usage = scaler.output_usage;
+        let has_fence = scaler.has_fence();
+        let direct_ok = dv.storageMode() == MTLStorageMode::Private
+            && dv.usage().contains(output_usage);
+        let scratch = if direct_ok {
+            None
+        } else {
+            let Some(st) = crate::metal::metalfx::scratch_output_texture_with_usage(
+                out_w, out_h, d_fmt, output_usage,
+            ) else {
+                return Ok(false);
+            };
+            Some(st)
+        };
+
+        self.flush_icb_prepass_if_pending();
+        self.flush_depth_handoff()?;
+        let mut touch = Vec::with_capacity(16);
+        for (index, r) in [base.output, base.color, base.depth, base.motion]
+            .into_iter()
+            .enumerate()
+        {
+            self.placed_access(r);
+            if index == 2 {
+                if let Some(plan) = &mut self.native_checks {
+                    plan.temporal_depth(r);
+                }
+            }
+            r.register_ptr();
+            r.mark_gpu_used();
+            touch.push(r as *const Resource as usize);
+        }
+        for r in [
+            base.exposure,
+            base.reactive_mask,
+            params.diffuse_albedo,
+            params.specular_albedo,
+            params.normal,
+            params.roughness,
+            params.specular_hit_distance,
+            params.transparency_overlay,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.placed_access(r);
+            r.register_ptr();
+            r.mark_gpu_used();
+            touch.push(r as *const Resource as usize);
+        }
+        self.disc_unmark(touch[0]);
+        self.flush_clears_for(&touch)?;
+        self.flush_clear_tex_cs_touch(&touch);
+        if !self.icb.icb_segs.is_empty() {
+            self.flush_draw_batch(false);
+        }
+        if let (Some((src_exp, exp_ptr)), Some(dst_exp)) = (&exp_convert_src, &exp_v) {
+            self.convert_exposure_to_r16f(src_exp, dst_exp, *exp_ptr, tight_stages)?;
+        }
+        let has_scratch_blit = scratch.is_some();
+        let (mfx_fence, pre_sync, was_full) = self.sync_queue_before_metalfx(
+            output_usage,
+            has_fence,
+            tight_stages,
+            pt::synth::METALFX_DENOISED,
+            out_w,
+            out_h,
+        );
+        let used_fence = base.fence.or(mfx_fence.as_deref());
+        let effective_has_fence = has_fence && used_fence.is_some();
+        let mfx_dst: &MtlTexture = scratch.as_deref().unwrap_or(&dv);
+        let inputs = DenoisedEncodeInputs {
+            color: &sv,
+            depth: &depth_v,
+            motion: &motion_v,
+            output: mfx_dst,
+            exposure: exp_v.as_deref(),
+            reactive_mask: reactive_v.as_ref().map(|(v, _)| &**v),
+            diffuse_albedo: diffuse_v.as_ref().map(|(v, _)| &**v),
+            specular_albedo: specular_v.as_ref().map(|(v, _)| &**v),
+            normal: normal_v.as_ref().map(|(v, _)| &**v),
+            roughness: roughness_v.as_ref().map(|(v, _)| &**v),
+            specular_hit_distance: hit_v.as_ref().map(|(v, _)| &**v),
+            denoise_strength_mask: None,
+            transparency_overlay: overlay_v.as_ref().map(|(v, _)| &**v),
+            jitter_offset: base.jitter_offset,
+            motion_vector_scale: base.motion_vector_scale,
+            reset: base.reset,
+            depth_reversed: base.depth_reversed,
+            pre_exposure: base.pre_exposure,
+            fence: used_fence,
+        };
+        scaler.encode(&self.cb, &inputs);
+        drop(scaler);
+        self.finish_opaque_metalfx_pass(
+            used_fence,
+            output_usage,
+            effective_has_fence,
+            has_scratch_blit,
+            touch[0],
+            pre_sync,
+            was_full,
+            tight_stages,
+        );
+        self.finish_metalfx_output_blit(
+            scratch,
+            &dv,
+            [0, 0],
+            out_w,
+            out_h,
+            &touch,
+            tight_stages,
+            "metalfx denoised scratch blit encoder",
+        )?;
+        Ok(true)
+    }
+
+    /// Frame interpolation (DLSS Frame Generation equivalent) using
+    /// `MTL4FXFrameInterpolator`. Returns `Ok(false)` when unsupported/unavailable so
+    /// the caller can skip presenting an interpolated frame.
+    pub fn frame_interpolate(
+        &mut self,
+        params: &crate::metal::metalfx::FrameInterpolateParams<'_>,
+    ) -> Result<bool, String> {
+        let tight_stages = barrier_tight_stages();
+        if !self.open || !metalfx_frame_interp_allowed() {
+            return Ok(false);
+        }
+        let (Some(ct), Some(dt), Some(dpt), Some(mt)) = (
+            params.color.texture(),
+            params.output.texture(),
+            params.depth.texture(),
+            params.motion.texture(),
+        ) else {
+            return Ok(false);
+        };
+        if ct.textureType() != MTLTextureType::Type2D
+            || dt.textureType() != MTLTextureType::Type2D
+            || dpt.textureType() != MTLTextureType::Type2D
+            || mt.textureType() != MTLTextureType::Type2D
+        {
+            return Ok(false);
+        }
+        let ct_w = ct.width() as u32;
+        let ct_h = ct.height() as u32;
+        let dt_w = dt.width() as u32;
+        let dt_h = dt.height() as u32;
+        let out_w = if params.output_size[0] > 0 { params.output_size[0] } else { ct_w };
+        let out_h = if params.output_size[1] > 0 { params.output_size[1] } else { ct_h };
+        if ct_w != out_w || ct_h != out_h || dt_w != out_w || dt_h != out_h {
+            return Ok(false);
+        }
+        let color_fmt = crate::format::view_format(params.color.desc.Format, params.color.mtl_format);
+        let output_fmt =
+            crate::format::view_format(params.output.desc.Format, params.output.mtl_format);
+        let depth_fmt = crate::format::view_format(params.depth.desc.Format, params.depth.mtl_format);
+        let motion_fmt =
+            crate::format::view_format(params.motion.desc.Format, params.motion.mtl_format);
+        let Some(color_v) = params
+            .color
+            .texture_view(color_fmt, MTLTextureType::Type2D, (0, 1), (0, 1))
+        else {
+            return Ok(false);
+        };
+        let Some(output_v) = params
+            .output
+            .texture_view(output_fmt, MTLTextureType::Type2D, (0, 1), (0, 1))
+        else {
+            return Ok(false);
+        };
+        let Some(depth_v) = params
+            .depth
+            .texture_view(depth_fmt, MTLTextureType::Type2D, (0, 1), (0, 1))
+        else {
+            return Ok(false);
+        };
+        let Some(motion_v) = params
+            .motion
+            .texture_view(motion_fmt, MTLTextureType::Type2D, (0, 1), (0, 1))
+        else {
+            return Ok(false);
+        };
+        let in_w = depth_v.width() as u32;
+        let in_h = depth_v.height() as u32;
+        if motion_v.width() as u32 != in_w || motion_v.height() as u32 != in_h {
+            return Ok(false);
+        }
+        if params.input_size[0] > 0
+            && (params.input_size[0] != in_w || params.input_size[1] != in_h)
+        {
+            return Ok(false);
+        }
+        let prev_v = params.prev_color.and_then(|r| {
+            let f = crate::format::view_format(r.desc.Format, r.mtl_format);
+            r.texture_view(f, MTLTextureType::Type2D, (0, 1), (0, 1))
+        });
+        let ui_view = params.ui.and_then(|r| {
+            let f = crate::format::view_format(r.desc.Format, r.mtl_format);
+            r.texture_view(f, MTLTextureType::Type2D, (0, 1), (0, 1))
+                .filter(|v| v.width() as u32 == out_w && v.height() as u32 == out_h)
+                .map(|v| (v, f))
+        });
+        let distortion_view = params.distortion.and_then(|r| {
+            let f = crate::format::view_format(r.desc.Format, r.mtl_format);
+            r.texture_view(f, MTLTextureType::Type2D, (0, 1), (0, 1))
+        });
+        let internal_history = crate::metal::metalfx::frame_interpolator_supports_internal_history();
+        let mut key = crate::metal::metalfx::FrameInterpolatorKey::new(
+            in_w, in_h, out_w, out_h, color_fmt, depth_fmt, motion_fmt, output_fmt,
+        )
+        .with_context_id(params.context_id)
+        .with_ui_format(ui_view.as_ref().map(|(_, f)| *f))
+        .with_distortion(distortion_view.is_some())
+        .with_internal_history(internal_history);
+        let mut scaler_arc = crate::metal::metalfx::get_or_create_frame_interpolator(key);
+        if scaler_arc.is_none() && ui_view.is_some() {
+            // Retry without the optional UI texture if the format was rejected.
+            key.ui_fmt = None;
+            scaler_arc = crate::metal::metalfx::get_or_create_frame_interpolator(key);
+        }
+        if scaler_arc.is_none() && key.distortion {
+            key.distortion = false;
+            scaler_arc = crate::metal::metalfx::get_or_create_frame_interpolator(key);
+        }
+        let Some(scaler_arc) = scaler_arc else {
+            return Ok(false);
+        };
+        let mut scaler = scaler_arc.lock().unwrap();
+        let mut ui_ok = match (&ui_view, scaler.ui_usage) {
+            (Some((v, _)), Some(u)) => v.usage().contains(u),
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        if ui_ok && ui_view.is_some() && scaler.ui_usage.is_none() {
+            ui_ok = false;
+        }
+        let ui_use = if ui_ok { ui_view.as_ref().map(|(v, _)| v) } else { None };
+        let prev_ok = prev_v
+            .as_ref()
+            .is_none_or(|v| v.usage().contains(scaler.color_usage));
+        let distortion_ok = match (&distortion_view, scaler.distortion_usage) {
+            (Some(v), Some(u)) => v.usage().contains(u),
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        let usage_ok = color_v.usage().contains(scaler.color_usage)
+            && depth_v.usage().contains(scaler.depth_usage)
+            && motion_v.usage().contains(scaler.motion_usage)
+            && prev_ok;
+        if !usage_ok {
+            log::warn!(
+                target: "d3d",
+                "metalfx: frame interpolator input usage mismatch (color={:?}/{:?}, depth={:?}/{:?}, motion={:?}/{:?})",
+                color_v.usage(), scaler.color_usage,
+                depth_v.usage(), scaler.depth_usage,
+                motion_v.usage(), scaler.motion_usage,
+            );
+            return Ok(false);
+        }
+        let output_usage = scaler.output_usage;
+        let has_fence = scaler.has_fence();
+        let direct_ok = output_v.storageMode() == MTLStorageMode::Private
+            && output_v.usage().contains(output_usage);
+        let scratch = if direct_ok {
+            None
+        } else {
+            let Some(st) = crate::metal::metalfx::scratch_output_texture_with_usage(
+                out_w, out_h, output_fmt, output_usage,
+            ) else {
+                return Ok(false);
+            };
+            Some(st)
+        };
+
+        self.flush_icb_prepass_if_pending();
+        self.flush_depth_handoff()?;
+        let mut touch = Vec::with_capacity(8);
+        for r in [params.output, params.color, params.depth, params.motion] {
+            self.placed_access(r);
+            r.register_ptr();
+            r.mark_gpu_used();
+            touch.push(r as *const Resource as usize);
+        }
+        for r in [params.prev_color, params.ui, params.distortion]
+            .into_iter()
+            .flatten()
+        {
+            self.placed_access(r);
+            r.register_ptr();
+            r.mark_gpu_used();
+            touch.push(r as *const Resource as usize);
+        }
+        self.disc_unmark(touch[0]);
+        self.flush_clears_for(&touch)?;
+        self.flush_clear_tex_cs_touch(&touch);
+        if !self.icb.icb_segs.is_empty() {
+            self.flush_draw_batch(false);
+        }
+        let has_scratch_blit = scratch.is_some();
+        let (mfx_fence, pre_sync, was_full) = self.sync_queue_before_metalfx(
+            output_usage,
+            has_fence,
+            tight_stages,
+            pt::synth::METALFX_FRAME_INTERP,
+            out_w,
+            out_h,
+        );
+        let used_fence = params.fence.or(mfx_fence.as_deref());
+        let effective_has_fence = has_fence && used_fence.is_some();
+        let mfx_dst: &MtlTexture = scratch.as_deref().unwrap_or(&output_v);
+        let prev_tex: Option<&MtlTexture> = if scaler.internal_history {
+            None
+        } else if let Some(v) = &prev_v {
+            Some(&**v)
+        } else {
+            log::warn!(
+                target: "d3d",
+                "metalfx: frame interpolator has no internal color history on this OS and no prev_color was provided; reusing current color"
+            );
+            Some(&*color_v)
+        };
+        let inputs = crate::metal::metalfx::FrameInterpolateInputs {
+            color: &color_v,
+            prev_color: prev_tex,
+            depth: &depth_v,
+            motion: &motion_v,
+            output: mfx_dst,
+            ui: ui_use.map(|v| &**v),
+            distortion: if distortion_ok { distortion_view.as_deref() } else { None },
+            content_size: [0, 0],
+            motion_vector_scale: params.motion_vector_scale,
+            jitter_offset: params.jitter_offset,
+            delta_time: params.delta_time,
+            near_plane: params.near_plane,
+            far_plane: params.far_plane,
+            field_of_view: params.field_of_view,
+            aspect_ratio: params.aspect_ratio,
+            reset: params.reset,
+            depth_reversed: params.depth_reversed,
+            ui_composited: params.ui_composited,
+            fence: used_fence,
+        };
+        scaler.encode(&self.cb, &inputs);
+        drop(scaler);
+        self.finish_opaque_metalfx_pass(
+            used_fence,
+            output_usage,
+            effective_has_fence,
+            has_scratch_blit,
+            touch[0],
+            pre_sync,
+            was_full,
+            tight_stages,
+        );
+        self.finish_metalfx_output_blit(
+            scratch,
+            &output_v,
+            [0, 0],
+            out_w,
+            out_h,
+            &touch,
+            tight_stages,
+            "metalfx frame-interp scratch blit encoder",
+        )?;
+        Ok(true)
+    }
+
     /// Blit a `[origin.x .. origin.x + w, origin.y .. origin.y + h]` subrect
     /// from `src` into a dedicated MetalFX staging texture (`slot`) at `(0, 0)`.
     #[allow(clippy::too_many_arguments)]
-    fn blit_subrect_to_scratch(
+    pub(super) fn blit_subrect_to_scratch(
         &mut self,
         src: &MtlTexture,
         origin: [u32; 2],
@@ -572,10 +1171,200 @@ impl CommandList {
         Ok(Some(dst))
     }
 
+    /// Optional post-upscale OpenDLSS-NR pass (`PORT_NR=1` + `PORT_NR_MODEL`).
+    #[allow(clippy::too_many_arguments)]
+    fn run_post_upscale_nr(
+        &mut self,
+        engine: &crate::metal::nr::Engine,
+        params: &crate::metal::metalfx::TemporalUpscaleParams<'_>,
+        dv: &MtlTexture,
+        x0: u32,
+        y0: u32,
+        w: u32,
+        h: u32,
+        d_fmt: MTLPixelFormat,
+    ) -> Result<(), String> {
+        crate::metal::nr::geometry::Geometry::from_valid(w, h)?;
+        let work_fmt = match d_fmt {
+            MTLPixelFormat::RGBA8Unorm_sRGB => MTLPixelFormat::RGBA8Unorm,
+            MTLPixelFormat::BGRA8Unorm_sRGB => MTLPixelFormat::BGRA8Unorm,
+            other => other,
+        };
+        if !crate::metal::taau::is_writable_color_format(work_fmt) {
+            return Err(format!("unsupported output pixel format {d_fmt:?}"));
+        }
+        if dv.textureType() != MTLTextureType::Type2D {
+            return Err("output texture must be 2D".to_string());
+        }
+        let dst_scratch = crate::metal::metalfx::scratch_texture_slot(
+            5,
+            w,
+            h,
+            work_fmt,
+            MTLTextureUsage::ShaderWrite,
+        )
+        .ok_or_else(|| "failed to allocate NR output scratch texture".to_string())?;
+        let need_src_copy = d_fmt != work_fmt || !dv.usage().contains(MTLTextureUsage::ShaderRead);
+        let src_scratch = if need_src_copy {
+            Some(
+                crate::metal::metalfx::scratch_texture_slot(
+                    6,
+                    w,
+                    h,
+                    work_fmt,
+                    MTLTextureUsage::ShaderRead,
+                )
+                .ok_or_else(|| "failed to allocate NR input scratch texture".to_string())?,
+            )
+        } else {
+            None
+        };
+
+        let (mv_w, mv_h) = if params.output_resolution_motion_vectors { (w, h) } else { (x0, y0) };
+        let motion_v = if mv_w > 0 && mv_h > 0 {
+            let mf = crate::format::view_format(params.motion.desc.Format, params.motion.mtl_format);
+            if crate::metal::metalfx::temporal_motion_format_supported(mf) {
+                params
+                    .motion
+                    .texture_view(mf, MTLTextureType::Type2D, (0, 1), (0, 1))
+                    .filter(|v| {
+                        v.usage().contains(MTLTextureUsage::ShaderRead)
+                            && params.motion_origin[0].saturating_add(mv_w) <= v.width() as u32
+                            && params.motion_origin[1].saturating_add(mv_h) <= v.height() as u32
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let exp_v = if !params.auto_exposure {
+            params.exposure.and_then(|exp| {
+                let ef = crate::format::view_format(exp.desc.Format, exp.mtl_format);
+                matches!(
+                    ef,
+                    MTLPixelFormat::R16Float
+                        | MTLPixelFormat::R32Float
+                        | MTLPixelFormat::RG16Float
+                        | MTLPixelFormat::RG32Float
+                        | MTLPixelFormat::RGBA16Float
+                        | MTLPixelFormat::RGBA32Float
+                        | MTLPixelFormat::RG11B10Float
+                )
+                .then(|| exp.texture_view(ef, MTLTextureType::Type2D, (0, 1), (0, 1)))
+                .flatten()
+                .filter(|v| v.usage().contains(MTLTextureUsage::ShaderRead))
+            })
+        } else {
+            None
+        };
+
+        self.flush_pending_mfx_wait_fence();
+        if !self.icb.icb_segs.is_empty() {
+            self.flush_draw_batch(false);
+        }
+        let ring = self.ring.clone().ok_or("command list is not open")?;
+        let util_table = self.ensure_util_table()?;
+        self.need_full(FullWhy::ClearUav);
+        let e = self.compute_touch(None).ok_or("nr compute encoder")?;
+
+        if let Some(ref ss) = src_scratch {
+            unsafe {
+                e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    dv,
+                    0,
+                    0,
+                    MTLOrigin {
+                        x: params.output_origin[0] as usize,
+                        y: params.output_origin[1] as usize,
+                        z: 0,
+                    },
+                    MTLSize { width: w as usize, height: h as usize, depth: 1 },
+                    ss,
+                    0,
+                    0,
+                    MTLOrigin { x: 0, y: 0, z: 0 },
+                );
+            }
+            e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                MTLStages::Blit,
+                MTLStages::Dispatch,
+                MTL4VisibilityOptions::Device,
+            );
+        }
+
+        let (src_tex, src_origin) = match src_scratch.as_deref() {
+            Some(ss) => (ss, [0, 0]),
+            None => (dv, params.output_origin),
+        };
+        let input = crate::metal::nr::FrameHookInput {
+            context_id: params.context_id,
+            render_size: [x0, y0],
+            out_size: [w, h],
+            src_tex,
+            src_origin,
+            dst_tex: &dst_scratch,
+            dst_origin: [0, 0],
+            fmt: work_fmt,
+            motion_tex: motion_v.as_deref(),
+            motion_origin: params.motion_origin,
+            mv_max: [mv_w.saturating_sub(1), mv_h.saturating_sub(1)],
+            motion_vector_scale: params.motion_vector_scale,
+            out_res_mv: params.output_resolution_motion_vectors,
+            jitter_offset: params.jitter_offset,
+            jittered_mv: params.jittered_motion_vectors,
+            exposure_tex: exp_v.as_deref(),
+            reset: params.reset,
+        };
+        let res = engine.encode_frame(&e, &util_table, &ring, &input);
+        if res.is_ok() {
+            e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                MTLStages::Dispatch,
+                MTLStages::Blit,
+                MTL4VisibilityOptions::Device,
+            );
+            unsafe {
+                e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    &dst_scratch,
+                    0,
+                    0,
+                    MTLOrigin { x: 0, y: 0, z: 0 },
+                    MTLSize { width: w as usize, height: h as usize, depth: 1 },
+                    dv,
+                    0,
+                    0,
+                    MTLOrigin {
+                        x: params.output_origin[0] as usize,
+                        y: params.output_origin[1] as usize,
+                        z: 0,
+                    },
+                );
+            }
+            let out_key = params.output as *const Resource as usize;
+            if !self.bar.written.contains(&out_key) {
+                self.bar.written.push(out_key);
+            }
+            if !self.ib.ib_blit_dst.contains(&out_key) {
+                self.ib.ib_blit_dst.push(out_key);
+            }
+        }
+        e.setArgumentTable(Some(&self.table));
+        self.note_stage_ran(MTLStages::Dispatch);
+        if res.is_ok() || src_scratch.is_some() {
+            self.note_stage_ran(MTLStages::Blit);
+        }
+        self.compute_pso_bound = false;
+        self.bar.has_gpu_work = true;
+        self.bar.uav_passthrough.clear();
+        self.bar.cs_disp_passthrough.clear();
+        self.need_full(FullWhy::ClearUav);
+        res
+    }
+
     /// Shared post-encode scratch-blit and barrier epilogue for both temporal
     /// and spatial MetalFX passes.
     #[allow(clippy::too_many_arguments)]
-    fn finish_metalfx_output_blit(
+    pub(super) fn finish_metalfx_output_blit(
         &mut self,
         scratch: Option<Retained<MtlTexture>>,
         dv: &MtlTexture,
@@ -1240,7 +2029,7 @@ impl CommandList {
         touch: &[usize],
         tight_stages: bool,
     ) -> Result<bool, String> {
-        if !self.open || !metalfx_temporal_allowed() {
+        if !self.open || !metalfx_temporal_allowed() || (params.exposure_scale - 1.0).abs() > 1e-4 {
             return Ok(false);
         }
         if x0 == 0

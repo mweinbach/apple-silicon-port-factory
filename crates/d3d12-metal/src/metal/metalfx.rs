@@ -29,8 +29,13 @@ const MAX_SCRATCH_CACHE: usize = 16;
 pub enum UpscaleBackend {
     /// Native Metal 4 `MTL4FXTemporalScaler`.
     TemporalMetalFx,
+    /// Native Metal 4 `MTL4FXTemporalDenoisedScaler` (denoising temporal upscaler,
+    /// backing DLSS Ray Reconstruction / NGX `RayReconstruction`).
+    TemporalDenoisedMetalFx,
     /// Native Metal 4 GPU-compute temporal anti-aliasing & upscaling (`port_taau_*`).
     TemporalCompute,
+    /// Real DLSS 4.5 (rrlite preset M/L) GPU-compute inference (`PORT_DLSS45=1`).
+    TemporalDlss45,
     /// Native Metal 4 `MTL4FXSpatialScaler`.
     SpatialMetalFx,
     /// Built-in compute bilinear upscale kernel (`port_upscale_2d_f`).
@@ -116,6 +121,8 @@ impl SpatialScaler {
 
 static ENCODE_COUNT: AtomicU64 = AtomicU64::new(0);
 static TEMPORAL_ENCODE_COUNT: AtomicU64 = AtomicU64::new(0);
+static DENOISED_ENCODE_COUNT: AtomicU64 = AtomicU64::new(0);
+static FRAME_INTERP_ENCODE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Total number of MetalFX spatial scaler encodes performed in this process.
 pub fn encode_count() -> u64 {
@@ -125,6 +132,16 @@ pub fn encode_count() -> u64 {
 /// Total number of MetalFX temporal scaler encodes performed in this process.
 pub fn temporal_encode_count() -> u64 {
     TEMPORAL_ENCODE_COUNT.load(Ordering::Relaxed)
+}
+
+/// Total number of `MTL4FXTemporalDenoisedScaler` (DLSS-RR equivalent) encodes.
+pub fn denoised_encode_count() -> u64 {
+    DENOISED_ENCODE_COUNT.load(Ordering::Relaxed)
+}
+
+/// Total number of `MTL4FXFrameInterpolator` (DLSS-G equivalent) encodes.
+pub fn frame_interpolate_encode_count() -> u64 {
+    FRAME_INTERP_ENCODE_COUNT.load(Ordering::Relaxed)
 }
 
 /// Cache key / creation descriptor for `MTL4FXTemporalScaler` instances:
@@ -295,10 +312,18 @@ pub struct TemporalUpscaleParams<'a> {
     pub reset: bool,
     pub depth_reversed: bool,
     pub pre_exposure: f32,
+    /// Optional multiplier applied to the HDR exposure texture / exposure state
+    /// (`SL::DLSSOptions::exposureScale` / `NGX DLSS.Exposure.Scale`, default `1.0`).
+    pub exposure_scale: f32,
     pub auto_exposure: bool,
     pub dynamic_resolution: bool,
     pub output_resolution_motion_vectors: bool,
     pub jittered_motion_vectors: bool,
+    /// Explicit HDR/LDR hint from NGX (`IS_HDR`) or Streamline (`colorBuffersHDR`).
+    /// When `None`, backends infer from the input color pixel format.
+    pub color_is_hdr: Option<bool>,
+    /// Optional NGX/Streamline render preset hint (e.g. `12` = L, `13` = M, `0` = auto).
+    pub render_preset: u32,
     pub color_origin: [u32; 2],
     pub depth_origin: [u32; 2],
     pub motion_origin: [u32; 2],
@@ -334,10 +359,13 @@ impl<'a> TemporalUpscaleParams<'a> {
             reset: false,
             depth_reversed: false,
             pre_exposure: 1.0,
+            exposure_scale: 1.0,
             auto_exposure: false,
             dynamic_resolution: false,
             output_resolution_motion_vectors: false,
             jittered_motion_vectors: false,
+            color_is_hdr: None,
+            render_preset: 0,
             color_origin: [0, 0],
             depth_origin: [0, 0],
             motion_origin: [0, 0],
@@ -481,6 +509,574 @@ impl TemporalScaler {
     }
 }
 
+// ============================================================================
+// MTL4FXTemporalDenoisedScaler (DLSS-RR equivalent: denoise + temporal upscale)
+// ============================================================================
+
+/// Cache key / creation descriptor for `MTL4FXTemporalDenoisedScaler` instances.
+///
+/// MetalFX declares every optional AOV pixel format at scaler-creation time, so
+/// the set of present AOV formats is part of the key (a change in the tagged AOV
+/// set creates a fresh scaler and resets temporal history).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DenoisedScalerKey {
+    pub context_id: u64,
+    pub input_w: u32,
+    pub input_h: u32,
+    pub output_w: u32,
+    pub output_h: u32,
+    pub color_fmt: usize,
+    pub depth_fmt: usize,
+    pub motion_fmt: usize,
+    pub output_fmt: usize,
+    pub diffuse_albedo_fmt: Option<usize>,
+    pub specular_albedo_fmt: Option<usize>,
+    pub normal_fmt: Option<usize>,
+    pub roughness_fmt: Option<usize>,
+    pub specular_hit_distance_fmt: Option<usize>,
+    pub denoise_strength_mask_fmt: Option<usize>,
+    pub transparency_overlay_fmt: Option<usize>,
+    pub reactive_fmt: Option<usize>,
+    pub auto_exposure: bool,
+}
+
+impl DenoisedScalerKey {
+    pub fn new(
+        input_w: u32,
+        input_h: u32,
+        output_w: u32,
+        output_h: u32,
+        color_fmt: MTLPixelFormat,
+        depth_fmt: MTLPixelFormat,
+        motion_fmt: MTLPixelFormat,
+        output_fmt: MTLPixelFormat,
+    ) -> Self {
+        Self {
+            context_id: 0,
+            input_w,
+            input_h,
+            output_w,
+            output_h,
+            color_fmt: color_fmt.0,
+            depth_fmt: depth_fmt.0,
+            motion_fmt: motion_fmt.0,
+            output_fmt: output_fmt.0,
+            diffuse_albedo_fmt: None,
+            specular_albedo_fmt: None,
+            normal_fmt: None,
+            roughness_fmt: None,
+            specular_hit_distance_fmt: None,
+            denoise_strength_mask_fmt: None,
+            transparency_overlay_fmt: None,
+            reactive_fmt: None,
+            auto_exposure: false,
+        }
+    }
+
+    pub fn with_context_id(mut self, context_id: u64) -> Self {
+        self.context_id = context_id;
+        self
+    }
+
+    pub fn with_diffuse_albedo_format(mut self, fmt: Option<MTLPixelFormat>) -> Self {
+        self.diffuse_albedo_fmt = fmt.map(|f| f.0);
+        self
+    }
+
+    pub fn with_specular_albedo_format(mut self, fmt: Option<MTLPixelFormat>) -> Self {
+        self.specular_albedo_fmt = fmt.map(|f| f.0);
+        self
+    }
+
+    pub fn with_normal_format(mut self, fmt: Option<MTLPixelFormat>) -> Self {
+        self.normal_fmt = fmt.map(|f| f.0);
+        self
+    }
+
+    pub fn with_roughness_format(mut self, fmt: Option<MTLPixelFormat>) -> Self {
+        self.roughness_fmt = fmt.map(|f| f.0);
+        self
+    }
+
+    pub fn with_specular_hit_distance_format(mut self, fmt: Option<MTLPixelFormat>) -> Self {
+        self.specular_hit_distance_fmt = fmt.map(|f| f.0);
+        self
+    }
+
+    pub fn with_denoise_strength_mask_format(mut self, fmt: Option<MTLPixelFormat>) -> Self {
+        self.denoise_strength_mask_fmt = fmt.map(|f| f.0);
+        self
+    }
+
+    pub fn with_transparency_overlay_format(mut self, fmt: Option<MTLPixelFormat>) -> Self {
+        self.transparency_overlay_fmt = fmt.map(|f| f.0);
+        self
+    }
+
+    pub fn with_reactive_format(mut self, fmt: Option<MTLPixelFormat>) -> Self {
+        self.reactive_fmt = fmt.map(|f| f.0);
+        self
+    }
+
+    pub fn with_auto_exposure(mut self, enabled: bool) -> Self {
+        self.auto_exposure = enabled;
+        self
+    }
+}
+
+/// Low-level Metal texture inputs for a single `DenoisedScaler::encode` pass.
+pub struct DenoisedEncodeInputs<'a> {
+    pub color: &'a MtlTexture,
+    pub depth: &'a MtlTexture,
+    pub motion: &'a MtlTexture,
+    pub output: &'a MtlTexture,
+    pub exposure: Option<&'a MtlTexture>,
+    pub reactive_mask: Option<&'a MtlTexture>,
+    pub diffuse_albedo: Option<&'a MtlTexture>,
+    pub specular_albedo: Option<&'a MtlTexture>,
+    pub normal: Option<&'a MtlTexture>,
+    pub roughness: Option<&'a MtlTexture>,
+    pub specular_hit_distance: Option<&'a MtlTexture>,
+    pub denoise_strength_mask: Option<&'a MtlTexture>,
+    pub transparency_overlay: Option<&'a MtlTexture>,
+    pub jitter_offset: [f32; 2],
+    pub motion_vector_scale: [f32; 2],
+    pub reset: bool,
+    pub depth_reversed: bool,
+    pub pre_exposure: f32,
+    pub fence: Option<&'a ProtocolObject<dyn MTLFence>>,
+}
+
+/// A cached `MTL4FXTemporalDenoisedScaler` instance and its hardware texture-usage requirements.
+pub struct DenoisedScaler {
+    obj: Retained<AnyObject>,
+    pub input_w: u32,
+    pub input_h: u32,
+    pub output_w: u32,
+    pub output_h: u32,
+    pub color_usage: MTLTextureUsage,
+    pub depth_usage: MTLTextureUsage,
+    pub motion_usage: MTLTextureUsage,
+    pub output_usage: MTLTextureUsage,
+    pub reactive_usage: Option<MTLTextureUsage>,
+    pub diffuse_albedo_usage: Option<MTLTextureUsage>,
+    pub specular_albedo_usage: Option<MTLTextureUsage>,
+    pub normal_usage: Option<MTLTextureUsage>,
+    pub roughness_usage: Option<MTLTextureUsage>,
+    pub specular_hit_distance_usage: Option<MTLTextureUsage>,
+    pub denoise_strength_mask_usage: Option<MTLTextureUsage>,
+    pub transparency_overlay_usage: Option<MTLTextureUsage>,
+    pub auto_exposure: bool,
+    has_exposure_setter: bool,
+    has_pre_exposure_setter: bool,
+    has_fence_setter: bool,
+}
+
+// SAFETY: `DenoisedScaler` is only mutated while holding its enclosing `Mutex`,
+// and `MTL4FXTemporalDenoisedScaler` objects may be encoded from any thread when externally synchronized.
+unsafe impl Send for DenoisedScaler {}
+unsafe impl Sync for DenoisedScaler {}
+
+impl DenoisedScaler {
+    pub(crate) fn has_fence(&self) -> bool {
+        self.has_fence_setter
+    }
+
+    /// Encode MetalFX denoising + temporal upscaling directly into an open `MTL4CommandBuffer`
+    /// (caller must ensure no active command encoder is open on `cb` and that
+    /// prior/subsequent GPU stages are synchronized with Metal 4 queue barriers).
+    pub fn encode(&mut self, cb: &MtlCommandBuffer, inputs: &DenoisedEncodeInputs<'_>) {
+        let pre_exp = if inputs.pre_exposure.is_finite() && inputs.pre_exposure > 0.0 {
+            inputs.pre_exposure
+        } else {
+            1.0
+        };
+        unsafe {
+            let _: () = msg_send![&*self.obj, setColorTexture: inputs.color];
+            let _: () = msg_send![&*self.obj, setDepthTexture: inputs.depth];
+            let _: () = msg_send![&*self.obj, setMotionTexture: inputs.motion];
+            let _: () = msg_send![&*self.obj, setOutputTexture: inputs.output];
+            if self.has_exposure_setter {
+                let exp = if self.auto_exposure { None } else { inputs.exposure };
+                let _: () = msg_send![&*self.obj, setExposureTexture: exp];
+            }
+            if self.reactive_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setReactiveMaskTexture: inputs.reactive_mask];
+            }
+            if self.diffuse_albedo_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setDiffuseAlbedoTexture: inputs.diffuse_albedo];
+            }
+            if self.specular_albedo_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setSpecularAlbedoTexture: inputs.specular_albedo];
+            }
+            if self.normal_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setNormalTexture: inputs.normal];
+            }
+            if self.roughness_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setRoughnessTexture: inputs.roughness];
+            }
+            if self.specular_hit_distance_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setSpecularHitDistanceTexture: inputs.specular_hit_distance];
+            }
+            if self.denoise_strength_mask_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setDenoiseStrengthMaskTexture: inputs.denoise_strength_mask];
+            }
+            if self.transparency_overlay_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setTransparencyOverlayTexture: inputs.transparency_overlay];
+            }
+            let _: () = msg_send![&*self.obj, setJitterOffsetX: inputs.jitter_offset[0]];
+            let _: () = msg_send![&*self.obj, setJitterOffsetY: inputs.jitter_offset[1]];
+            let _: () = msg_send![&*self.obj, setMotionVectorScaleX: inputs.motion_vector_scale[0]];
+            let _: () = msg_send![&*self.obj, setMotionVectorScaleY: inputs.motion_vector_scale[1]];
+            let _: () = msg_send![&*self.obj, setShouldResetHistory: Bool::new(inputs.reset)];
+            let _: () = msg_send![&*self.obj, setDepthReversed: Bool::new(inputs.depth_reversed)];
+            if self.has_pre_exposure_setter {
+                let _: () = msg_send![&*self.obj, setPreExposure: pre_exp];
+            }
+            if self.has_fence_setter {
+                let _: () = msg_send![&*self.obj, setFence: inputs.fence];
+            }
+            let _: () = msg_send![&*self.obj, encodeToCommandBuffer: cb];
+            // Release texture/fence references immediately so cached scalers never pin
+            // transient render targets across resizes or resource destruction.
+            let _: () = msg_send![&*self.obj, setColorTexture: None::<&MtlTexture>];
+            let _: () = msg_send![&*self.obj, setDepthTexture: None::<&MtlTexture>];
+            let _: () = msg_send![&*self.obj, setMotionTexture: None::<&MtlTexture>];
+            let _: () = msg_send![&*self.obj, setOutputTexture: None::<&MtlTexture>];
+            if self.has_exposure_setter {
+                let _: () = msg_send![&*self.obj, setExposureTexture: None::<&MtlTexture>];
+            }
+            if self.reactive_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setReactiveMaskTexture: None::<&MtlTexture>];
+            }
+            if self.diffuse_albedo_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setDiffuseAlbedoTexture: None::<&MtlTexture>];
+            }
+            if self.specular_albedo_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setSpecularAlbedoTexture: None::<&MtlTexture>];
+            }
+            if self.normal_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setNormalTexture: None::<&MtlTexture>];
+            }
+            if self.roughness_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setRoughnessTexture: None::<&MtlTexture>];
+            }
+            if self.specular_hit_distance_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setSpecularHitDistanceTexture: None::<&MtlTexture>];
+            }
+            if self.denoise_strength_mask_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setDenoiseStrengthMaskTexture: None::<&MtlTexture>];
+            }
+            if self.transparency_overlay_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setTransparencyOverlayTexture: None::<&MtlTexture>];
+            }
+            if self.has_fence_setter {
+                let _: () = msg_send![&*self.obj, setFence: None::<&ProtocolObject<dyn MTLFence>>];
+            }
+        }
+        DENOISED_ENCODE_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// High-level D3D12 `Resource` parameters for `CommandList::upscale_temporal_denoised`.
+/// `base` carries the standard color/depth/motion/exposure/reactive inputs and
+/// conventions; the optional AOVs feed the denoiser.
+pub struct DenoisedUpscaleParams<'a> {
+    pub base: TemporalUpscaleParams<'a>,
+    pub diffuse_albedo: Option<&'a Resource>,
+    pub specular_albedo: Option<&'a Resource>,
+    pub normal: Option<&'a Resource>,
+    pub roughness: Option<&'a Resource>,
+    pub specular_hit_distance: Option<&'a Resource>,
+    pub transparency_overlay: Option<&'a Resource>,
+}
+
+impl<'a> DenoisedUpscaleParams<'a> {
+    pub fn new(base: TemporalUpscaleParams<'a>) -> Self {
+        Self {
+            base,
+            diffuse_albedo: None,
+            specular_albedo: None,
+            normal: None,
+            roughness: None,
+            specular_hit_distance: None,
+            transparency_overlay: None,
+        }
+    }
+}
+
+// ============================================================================
+// MTL4FXFrameInterpolator (DLSS-G equivalent: frame interpolation)
+// ============================================================================
+
+/// Cache key / creation descriptor for `MTL4FXFrameInterpolator` instances.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FrameInterpolatorKey {
+    pub context_id: u64,
+    /// Width/height of the depth and motion input textures.
+    pub input_w: u32,
+    pub input_h: u32,
+    /// Width/height of the color input, UI overlay and output textures.
+    pub output_w: u32,
+    pub output_h: u32,
+    pub color_fmt: usize,
+    pub depth_fmt: usize,
+    pub motion_fmt: usize,
+    pub output_fmt: usize,
+    pub ui_fmt: Option<usize>,
+    pub distortion: bool,
+    /// True when MetalFX manages previous-color history internally
+    /// (`requiresPrevColorTexture = NO`, macOS 27+).
+    pub internal_history: bool,
+}
+
+impl FrameInterpolatorKey {
+    pub fn new(
+        input_w: u32,
+        input_h: u32,
+        output_w: u32,
+        output_h: u32,
+        color_fmt: MTLPixelFormat,
+        depth_fmt: MTLPixelFormat,
+        motion_fmt: MTLPixelFormat,
+        output_fmt: MTLPixelFormat,
+    ) -> Self {
+        Self {
+            context_id: 0,
+            input_w,
+            input_h,
+            output_w,
+            output_h,
+            color_fmt: color_fmt.0,
+            depth_fmt: depth_fmt.0,
+            motion_fmt: motion_fmt.0,
+            output_fmt: output_fmt.0,
+            ui_fmt: None,
+            distortion: false,
+            internal_history: false,
+        }
+    }
+
+    pub fn with_context_id(mut self, context_id: u64) -> Self {
+        self.context_id = context_id;
+        self
+    }
+
+    pub fn with_ui_format(mut self, fmt: Option<MTLPixelFormat>) -> Self {
+        self.ui_fmt = fmt.map(|f| f.0);
+        self
+    }
+
+    pub fn with_distortion(mut self, enabled: bool) -> Self {
+        self.distortion = enabled;
+        self
+    }
+
+    pub fn with_internal_history(mut self, enabled: bool) -> Self {
+        self.internal_history = enabled;
+        self
+    }
+}
+
+/// Low-level Metal texture inputs for a single `FrameInterpolator::encode` pass.
+pub struct FrameInterpolateInputs<'a> {
+    /// Current frame color texture (output resolution).
+    pub color: &'a MtlTexture,
+    /// Previous frame color texture (ignored when MetalFX owns history internally).
+    pub prev_color: Option<&'a MtlTexture>,
+    /// Depth texture (input resolution).
+    pub depth: &'a MtlTexture,
+    /// Motion-vector texture (input resolution).
+    pub motion: &'a MtlTexture,
+    /// Interpolated output frame (output resolution).
+    pub output: &'a MtlTexture,
+    /// Optional UI texture (output resolution).
+    pub ui: Option<&'a MtlTexture>,
+    /// Optional bidirectional distortion field.
+    pub distortion: Option<&'a MtlTexture>,
+    pub motion_vector_scale: [f32; 2],
+    pub jitter_offset: [f32; 2],
+    pub delta_time: f32,
+    pub near_plane: f32,
+    pub far_plane: f32,
+    pub field_of_view: f32,
+    pub aspect_ratio: f32,
+    pub reset: bool,
+    pub depth_reversed: bool,
+    /// True when `ui` is a precomposition of `color` and UI (so MetalFX
+    /// decomposites `color` before recompositing UI onto the generated frame).
+    pub ui_composited: bool,
+    /// Active content region inside the input textures (0 = full texture).
+    pub content_size: [u32; 2],
+    pub fence: Option<&'a ProtocolObject<dyn MTLFence>>,
+}
+
+/// A cached `MTL4FXFrameInterpolator` instance and its hardware texture-usage requirements.
+pub struct FrameInterpolator {
+    obj: Retained<AnyObject>,
+    pub input_w: u32,
+    pub input_h: u32,
+    pub output_w: u32,
+    pub output_h: u32,
+    pub color_usage: MTLTextureUsage,
+    pub depth_usage: MTLTextureUsage,
+    pub motion_usage: MTLTextureUsage,
+    pub output_usage: MTLTextureUsage,
+    pub ui_usage: Option<MTLTextureUsage>,
+    pub distortion_usage: Option<MTLTextureUsage>,
+    pub internal_history: bool,
+    has_fence_setter: bool,
+    has_content_size: bool,
+    has_ui_composited: bool,
+    has_distortion_setter: bool,
+}
+
+// SAFETY: `FrameInterpolator` is only mutated while holding its enclosing `Mutex`,
+// and `MTL4FXFrameInterpolator` objects may be encoded from any thread when externally synchronized.
+unsafe impl Send for FrameInterpolator {}
+unsafe impl Sync for FrameInterpolator {}
+
+impl FrameInterpolator {
+    pub(crate) fn has_fence(&self) -> bool {
+        self.has_fence_setter
+    }
+
+    /// Encode MetalFX frame interpolation directly into an open `MTL4CommandBuffer`
+    /// (caller must ensure no active command encoder is open on `cb` and that
+    /// prior/subsequent GPU stages are synchronized with Metal 4 queue barriers).
+    pub fn encode(&mut self, cb: &MtlCommandBuffer, inputs: &FrameInterpolateInputs<'_>) {
+        let delta_time = if inputs.delta_time.is_finite() && inputs.delta_time > 0.0 {
+            inputs.delta_time
+        } else {
+            1.0 / 60.0
+        };
+        let sanitize = |v: f32, fallback: f32| if v.is_finite() && v > 0.0 { v } else { fallback };
+        unsafe {
+            let _: () = msg_send![&*self.obj, setColorTexture: inputs.color];
+            if !self.internal_history {
+                if let Some(prev) = inputs.prev_color {
+                    let _: () = msg_send![&*self.obj, setPrevColorTexture: prev];
+                }
+            }
+            let _: () = msg_send![&*self.obj, setDepthTexture: inputs.depth];
+            let _: () = msg_send![&*self.obj, setMotionTexture: inputs.motion];
+            let _: () = msg_send![&*self.obj, setOutputTexture: inputs.output];
+            if self.ui_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setUITexture: inputs.ui];
+                if self.has_ui_composited {
+                    let _: () = msg_send![&*self.obj, setIsUITextureComposited: Bool::new(inputs.ui.is_some() && inputs.ui_composited)];
+                }
+            }
+            if self.has_distortion_setter && self.distortion_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setDistortionTexture: inputs.distortion];
+            }
+            let _: () = msg_send![&*self.obj, setMotionVectorScaleX: inputs.motion_vector_scale[0]];
+            let _: () = msg_send![&*self.obj, setMotionVectorScaleY: inputs.motion_vector_scale[1]];
+            let _: () = msg_send![&*self.obj, setJitterOffsetX: inputs.jitter_offset[0]];
+            let _: () = msg_send![&*self.obj, setJitterOffsetY: inputs.jitter_offset[1]];
+            let _: () = msg_send![&*self.obj, setDeltaTime: delta_time];
+            let _: () = msg_send![&*self.obj, setNearPlane: sanitize(inputs.near_plane, 0.1)];
+            let _: () = msg_send![&*self.obj, setFarPlane: sanitize(inputs.far_plane, 1000.0)];
+            let _: () = msg_send![&*self.obj, setFieldOfView: sanitize(inputs.field_of_view, 60.0)];
+            let _: () = msg_send![&*self.obj, setAspectRatio: sanitize(inputs.aspect_ratio, 16.0 / 9.0)];
+            let _: () = msg_send![&*self.obj, setShouldResetHistory: Bool::new(inputs.reset)];
+            let _: () = msg_send![&*self.obj, setDepthReversed: Bool::new(inputs.depth_reversed)];
+            if self.has_content_size && inputs.content_size[0] > 0 && inputs.content_size[1] > 0 {
+                let _: () = msg_send![&*self.obj, setContentWidth: inputs.content_size[0] as usize];
+                let _: () = msg_send![&*self.obj, setContentHeight: inputs.content_size[1] as usize];
+            }
+            if self.has_fence_setter {
+                let _: () = msg_send![&*self.obj, setFence: inputs.fence];
+            }
+            let _: () = msg_send![&*self.obj, encodeToCommandBuffer: cb];
+            // Release texture/fence references immediately so cached interpolators never pin
+            // transient render targets across resizes or resource destruction.
+            if self.has_content_size && inputs.content_size[0] > 0 && inputs.content_size[1] > 0 {
+                let _: () = msg_send![&*self.obj, setContentWidth: 0usize];
+                let _: () = msg_send![&*self.obj, setContentHeight: 0usize];
+            }
+            let _: () = msg_send![&*self.obj, setColorTexture: None::<&MtlTexture>];
+            if !self.internal_history {
+                let _: () = msg_send![&*self.obj, setPrevColorTexture: None::<&MtlTexture>];
+            }
+            let _: () = msg_send![&*self.obj, setDepthTexture: None::<&MtlTexture>];
+            let _: () = msg_send![&*self.obj, setMotionTexture: None::<&MtlTexture>];
+            let _: () = msg_send![&*self.obj, setOutputTexture: None::<&MtlTexture>];
+            if self.ui_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setUITexture: None::<&MtlTexture>];
+                if self.has_ui_composited {
+                    let _: () = msg_send![&*self.obj, setIsUITextureComposited: Bool::NO];
+                }
+            }
+            if self.has_distortion_setter && self.distortion_usage.is_some() {
+                let _: () = msg_send![&*self.obj, setDistortionTexture: None::<&MtlTexture>];
+            }
+            if self.has_fence_setter {
+                let _: () = msg_send![&*self.obj, setFence: None::<&ProtocolObject<dyn MTLFence>>];
+            }
+        }
+        FRAME_INTERP_ENCODE_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// High-level D3D12 `Resource` parameters for `CommandList::frame_interpolate`.
+pub struct FrameInterpolateParams<'a> {
+    pub context_id: u64,
+    pub output: &'a Resource,
+    pub color: &'a Resource,
+    pub prev_color: Option<&'a Resource>,
+    pub depth: &'a Resource,
+    pub motion: &'a Resource,
+    pub ui: Option<&'a Resource>,
+    pub distortion: Option<&'a Resource>,
+    pub output_size: [u32; 2],
+    pub input_size: [u32; 2],
+    pub motion_vector_scale: [f32; 2],
+    pub jitter_offset: [f32; 2],
+    pub reset: bool,
+    pub depth_reversed: bool,
+    pub delta_time: f32,
+    pub near_plane: f32,
+    pub far_plane: f32,
+    pub field_of_view: f32,
+    pub aspect_ratio: f32,
+    pub ui_composited: bool,
+    pub fence: Option<&'a ProtocolObject<dyn MTLFence>>,
+}
+
+impl<'a> FrameInterpolateParams<'a> {
+    pub fn new(
+        output: &'a Resource,
+        color: &'a Resource,
+        depth: &'a Resource,
+        motion: &'a Resource,
+    ) -> Self {
+        Self {
+            context_id: 0,
+            output,
+            color,
+            prev_color: None,
+            depth,
+            motion,
+            ui: None,
+            distortion: None,
+            output_size: [0, 0],
+            input_size: [0, 0],
+            motion_vector_scale: [1.0, 1.0],
+            jitter_offset: [0.0, 0.0],
+            reset: false,
+            depth_reversed: false,
+            delta_time: 1.0 / 60.0,
+            near_plane: 0.1,
+            far_plane: 1000.0,
+            field_of_view: 60.0,
+            aspect_ratio: 16.0 / 9.0,
+            ui_composited: false,
+            fence: None,
+        }
+    }
+}
+
 /// Returns the `ColorProcessingMode` for a color-renderable floating-point or
 /// normalized format supported by `MTL4FXSpatialScaler`, or `None` for integer,
 /// depth/stencil, compressed, or non-renderable formats.
@@ -590,6 +1186,7 @@ struct FrameInterpKey {
 struct MetalFxRuntime {
     spatial_desc_cls: Option<&'static AnyClass>,
     temporal_desc_cls: Option<&'static AnyClass>,
+    denoised_desc_cls: Option<&'static AnyClass>,
     frame_interp_desc_cls: Option<&'static AnyClass>,
     temporal_min_scale: f32,
     temporal_max_scale: f32,
@@ -601,7 +1198,9 @@ struct MetalFxRuntime {
     compiler: Retained<ProtocolObject<dyn MTL4Compiler>>,
     scalers: Mutex<HashMap<ScalerKey, Option<Arc<Mutex<SpatialScaler>>>>>,
     temporal_scalers: Mutex<HashMap<(TemporalScalerKey, bool), Option<Arc<Mutex<TemporalScaler>>>>>,
-    frame_interpolators: Mutex<HashMap<FrameInterpKey, Option<Arc<Mutex<FrameInterpolatorEntry>>>>>,
+    framegen_interpolators: Mutex<HashMap<FrameInterpKey, Option<Arc<Mutex<FrameInterpolatorEntry>>>>>,
+    denoised_scalers: Mutex<HashMap<DenoisedScalerKey, Option<Arc<Mutex<DenoisedScaler>>>>>,
+    frame_interpolators: Mutex<HashMap<FrameInterpolatorKey, Option<Arc<Mutex<FrameInterpolator>>>>>,
     scratch: Mutex<HashMap<(u32, u32, usize, usize, u8), SendTex>>,
 }
 
@@ -652,9 +1251,23 @@ fn runtime() -> Option<&'static MetalFxRuntime> {
             probe_m4_descriptor_class(c"MTLFXSpatialScalerDescriptor", &*d.dev, "spatial", &d.name);
         let temporal_desc_cls =
             probe_m4_descriptor_class(c"MTLFXTemporalScalerDescriptor", &*d.dev, "temporal", &d.name);
-        let frame_interp_desc_cls =
-            probe_m4_descriptor_class(c"MTLFXFrameInterpolatorDescriptor", &*d.dev, "frame-interp", &d.name);
-        if spatial_desc_cls.is_none() && temporal_desc_cls.is_none() && frame_interp_desc_cls.is_none() {
+        let denoised_desc_cls = probe_m4_descriptor_class(
+            c"MTLFXTemporalDenoisedScalerDescriptor",
+            &*d.dev,
+            "denoised temporal",
+            &d.name,
+        );
+        let frame_interp_desc_cls = probe_m4_descriptor_class(
+            c"MTLFXFrameInterpolatorDescriptor",
+            &*d.dev,
+            "frame interpolation",
+            &d.name,
+        );
+        if spatial_desc_cls.is_none()
+            && temporal_desc_cls.is_none()
+            && denoised_desc_cls.is_none()
+            && frame_interp_desc_cls.is_none()
+        {
             return None;
         }
         let cdesc = MTL4CompilerDescriptor::new();
@@ -688,22 +1301,27 @@ fn runtime() -> Option<&'static MetalFxRuntime> {
         };
         log::info!(
             target: "d3d",
-            "metalfx: Metal 4 FX ready on {} (spatial={}, temporal={}, scale=[{:.2}, {:.2}])",
+            "metalfx: Metal 4 FX ready on {} (spatial={}, temporal={}, denoised={}, frame-interp={}, scale=[{:.2}, {:.2}])",
             d.name,
             spatial_desc_cls.is_some(),
             temporal_desc_cls.is_some(),
+            denoised_desc_cls.is_some(),
+            frame_interp_desc_cls.is_some(),
             temporal_min_scale,
             temporal_max_scale,
         );
         Some(MetalFxRuntime {
             spatial_desc_cls,
             temporal_desc_cls,
+            denoised_desc_cls,
             frame_interp_desc_cls,
             temporal_min_scale,
             temporal_max_scale,
             compiler,
             scalers: Mutex::new(HashMap::new()),
             temporal_scalers: Mutex::new(HashMap::new()),
+            framegen_interpolators: Mutex::new(HashMap::new()),
+            denoised_scalers: Mutex::new(HashMap::new()),
             frame_interpolators: Mutex::new(HashMap::new()),
             scratch: Mutex::new(HashMap::new()),
         })
@@ -747,7 +1365,7 @@ pub fn frame_interpolator_supported() -> bool {
 /// Evict any cached `MTL4FXFrameInterpolator` owned by `context_id`.
 pub(super) fn evict_frame_interpolator(context_id: u64) {
     if let Some(rt) = runtime() {
-        rt.frame_interpolators
+        rt.framegen_interpolators
             .lock()
             .unwrap()
             .retain(|k, _| k.context_id != context_id);
@@ -827,7 +1445,7 @@ pub(super) fn encode_frame_interpolator(
         motion_fmt: motion_fmt.0,
     };
     let entry_opt = {
-        let mut map = rt.frame_interpolators.lock().unwrap();
+        let mut map = rt.framegen_interpolators.lock().unwrap();
         if let Some(existing) = map.get(&key) {
             existing.clone()
         } else {
@@ -927,6 +1545,17 @@ pub(super) fn encode_frame_interpolator(
     true
 }
 
+/// True when MetalFX.framework loaded and this GPU supports Metal 4
+/// `MTL4FXTemporalDenoisedScaler` (DLSS Ray Reconstruction equivalent).
+pub fn is_denoised_temporal_available() -> bool {
+    runtime().is_some_and(|rt| rt.denoised_desc_cls.is_some())
+}
+
+/// True when MetalFX.framework loaded and this GPU supports Metal 4
+/// `MTL4FXFrameInterpolator` (DLSS Frame Generation equivalent).
+pub fn is_frame_interpolator_available() -> bool {
+    runtime().is_some_and(|rt| rt.frame_interp_desc_cls.is_some())
+}
 /// Supported `(min_scale, max_scale)` dynamic-resolution bounds for `MTL4FXTemporalScaler`.
 pub fn temporal_scale_limits() -> Option<(f32, f32)> {
     let rt = runtime()?;
@@ -944,6 +1573,16 @@ pub fn is_enabled() -> bool {
 /// `PORT_METALFX_TEMPORAL` != `0`) and supported by the active Metal 4 device.
 pub fn is_temporal_enabled() -> bool {
     env_enabled() && temporal_env_enabled() && is_temporal_available()
+}
+
+/// True when MetalFX denoised temporal scaling is enabled and supported.
+pub fn is_denoised_temporal_enabled() -> bool {
+    env_enabled() && temporal_env_enabled() && is_denoised_temporal_available()
+}
+
+/// True when MetalFX frame interpolation is enabled and supported.
+pub fn is_frame_interpolator_enabled() -> bool {
+    env_enabled() && temporal_env_enabled() && is_frame_interpolator_available()
 }
 
 /// Fetch or create a cached `MTL4FXSpatialScaler` for `(input_w, input_h, color_fmt)`
@@ -1046,6 +1685,8 @@ pub fn has_cached_temporal_scaler(key: TemporalScalerKey) -> bool {
 /// (e.g. when a Streamline viewport or upscaler context is freed).
 pub fn evict_temporal_scaler_context(context_id: u64) {
     super::taau::evict_context(context_id);
+    super::nr::evict_context(context_id);
+    super::dlss45::evict_context(context_id);
     let Some(rt) = runtime() else {
         return;
     };
@@ -1053,6 +1694,14 @@ pub fn evict_temporal_scaler_context(context_id: u64) {
         .lock()
         .unwrap()
         .retain(|(k, _), _| k.context_id != context_id);
+    rt.denoised_scalers
+        .lock()
+        .unwrap()
+        .retain(|k, _| k.context_id != context_id);
+    rt.frame_interpolators
+        .lock()
+        .unwrap()
+        .retain(|k, _| k.context_id != context_id);
 }
 
 #[cfg(test)]
@@ -1289,6 +1938,403 @@ pub(super) fn temporal_scaler(key: TemporalScalerKey, classic: bool) -> Option<A
 
     let mut cache = rt.temporal_scalers.lock().unwrap();
     cache.entry((key, classic)).or_insert(created).clone()
+}
+
+macro_rules! opt_texture_usage {
+    ($obj:expr, $enabled:expr, $sel:ident) => {{
+        let enabled: bool = $enabled;
+        if enabled {
+            let has: Bool = {
+                let b: Bool = msg_send![$obj, respondsToSelector: objc2::sel!($sel)];
+                b
+            };
+            if has.as_bool() {
+                let u: MTLTextureUsage = msg_send![$obj, $sel];
+                Some(u)
+            } else {
+                Some(MTLTextureUsage::ShaderRead)
+            }
+        } else {
+            None
+        }
+    }};
+}
+
+fn responds_to(obj: &AnyObject, sel: objc2::runtime::Sel) -> bool {
+    unsafe {
+        let b: Bool = msg_send![obj, respondsToSelector: sel];
+        b.as_bool()
+    }
+}
+
+/// Fetch or create a cached `MTL4FXTemporalDenoisedScaler` for `key`.
+/// Unsupported format/dimension combinations are logged and negative-cached so
+/// callers fall back cleanly to standard temporal upscaling.
+pub fn get_or_create_denoised_scaler(
+    key: DenoisedScalerKey,
+) -> Option<Arc<Mutex<DenoisedScaler>>> {
+    if key.input_w == 0 || key.input_h == 0 || key.output_w == 0 || key.output_h == 0 {
+        return None;
+    }
+    let rt = runtime()?;
+    let desc_cls = rt.denoised_desc_cls?;
+    if let Some(cached) = rt.denoised_scalers.lock().unwrap().get(&key) {
+        return cached.clone();
+    }
+    let d = super::device()?;
+    let created: Option<Arc<Mutex<DenoisedScaler>>> = objc2::rc::autoreleasepool(|_| {
+        let desc: Retained<AnyObject> = unsafe { msg_send![desc_cls, new] };
+        let has_m4_ctor: Bool = unsafe {
+            msg_send![&*desc, respondsToSelector: objc2::sel!(newTemporalDenoisedScalerWithDevice:compiler:)]
+        };
+        if !has_m4_ctor.as_bool() {
+            log::warn!(target: "d3d", "metalfx: MTLFXTemporalDenoisedScalerDescriptor lacks newTemporalDenoisedScalerWithDevice:compiler:");
+            return None;
+        }
+        unsafe {
+            let _: () = msg_send![&*desc, setInputWidth: key.input_w as usize];
+            let _: () = msg_send![&*desc, setInputHeight: key.input_h as usize];
+            let _: () = msg_send![&*desc, setOutputWidth: key.output_w as usize];
+            let _: () = msg_send![&*desc, setOutputHeight: key.output_h as usize];
+            let _: () = msg_send![&*desc, setColorTextureFormat: MTLPixelFormat(key.color_fmt)];
+            let _: () = msg_send![&*desc, setDepthTextureFormat: MTLPixelFormat(key.depth_fmt)];
+            let _: () = msg_send![&*desc, setMotionTextureFormat: MTLPixelFormat(key.motion_fmt)];
+            let _: () = msg_send![&*desc, setOutputTextureFormat: MTLPixelFormat(key.output_fmt)];
+            if let Some(f) = key.diffuse_albedo_fmt {
+                let _: () = msg_send![&*desc, setDiffuseAlbedoTextureFormat: MTLPixelFormat(f)];
+            }
+            if let Some(f) = key.specular_albedo_fmt {
+                let _: () = msg_send![&*desc, setSpecularAlbedoTextureFormat: MTLPixelFormat(f)];
+            }
+            if let Some(f) = key.normal_fmt {
+                let _: () = msg_send![&*desc, setNormalTextureFormat: MTLPixelFormat(f)];
+            }
+            if let Some(f) = key.roughness_fmt {
+                let _: () = msg_send![&*desc, setRoughnessTextureFormat: MTLPixelFormat(f)];
+            }
+            if let Some(f) = key.specular_hit_distance_fmt {
+                let has_en: Bool = msg_send![&*desc, respondsToSelector: objc2::sel!(setSpecularHitDistanceTextureEnabled:)];
+                if has_en.as_bool() {
+                    let _: () = msg_send![&*desc, setSpecularHitDistanceTextureEnabled: Bool::YES];
+                }
+                let _: () = msg_send![&*desc, setSpecularHitDistanceTextureFormat: MTLPixelFormat(f)];
+            }
+            if let Some(f) = key.denoise_strength_mask_fmt {
+                let has_en: Bool = msg_send![&*desc, respondsToSelector: objc2::sel!(setDenoiseStrengthMaskTextureEnabled:)];
+                if has_en.as_bool() {
+                    let _: () = msg_send![&*desc, setDenoiseStrengthMaskTextureEnabled: Bool::YES];
+                }
+                let _: () = msg_send![&*desc, setDenoiseStrengthMaskTextureFormat: MTLPixelFormat(f)];
+            }
+            if let Some(f) = key.transparency_overlay_fmt {
+                let has_en: Bool = msg_send![&*desc, respondsToSelector: objc2::sel!(setTransparencyOverlayTextureEnabled:)];
+                if has_en.as_bool() {
+                    let _: () = msg_send![&*desc, setTransparencyOverlayTextureEnabled: Bool::YES];
+                }
+                let _: () = msg_send![&*desc, setTransparencyOverlayTextureFormat: MTLPixelFormat(f)];
+            }
+            if let Some(f) = key.reactive_fmt {
+                let _: () = msg_send![&*desc, setReactiveMaskTextureEnabled: Bool::YES];
+                let _: () = msg_send![&*desc, setReactiveMaskTextureFormat: MTLPixelFormat(f)];
+            }
+            let has_auto: Bool = msg_send![&*desc, respondsToSelector: objc2::sel!(setAutoExposureEnabled:)];
+            if has_auto.as_bool() {
+                let _: () = msg_send![&*desc, setAutoExposureEnabled: Bool::new(key.auto_exposure)];
+            }
+            let has_sync: Bool = msg_send![&*desc, respondsToSelector: objc2::sel!(setRequiresSynchronousInitialization:)];
+            if has_sync.as_bool() {
+                let _: () = msg_send![&*desc, setRequiresSynchronousInitialization: Bool::YES];
+            }
+        }
+        let compiler = rt.compiler()?;
+        let obj: Option<Retained<AnyObject>> = unsafe {
+            msg_send![&*desc, newTemporalDenoisedScalerWithDevice: &*d.dev, compiler: &*compiler]
+        };
+        let Some(obj) = obj else {
+            log::warn!(
+                target: "d3d",
+                "metalfx: MTL4FXTemporalDenoisedScaler unsupported for {}x{} (color={:?}, depth={:?}, motion={:?}, reactive={:?}, albedo={:?}/{:?}, normal={:?}, roughness={:?}) -> {}x{} ({:?}); falling back",
+                key.input_w,
+                key.input_h,
+                MTLPixelFormat(key.color_fmt),
+                MTLPixelFormat(key.depth_fmt),
+                MTLPixelFormat(key.motion_fmt),
+                key.reactive_fmt.map(MTLPixelFormat),
+                key.diffuse_albedo_fmt.map(MTLPixelFormat),
+                key.specular_albedo_fmt.map(MTLPixelFormat),
+                key.normal_fmt.map(MTLPixelFormat),
+                key.roughness_fmt.map(MTLPixelFormat),
+                key.output_w,
+                key.output_h,
+                MTLPixelFormat(key.output_fmt),
+            );
+            return None;
+        };
+        unsafe {
+            let color_usage: MTLTextureUsage = msg_send![&*obj, colorTextureUsage];
+            let depth_usage: MTLTextureUsage = msg_send![&*obj, depthTextureUsage];
+            let motion_usage: MTLTextureUsage = msg_send![&*obj, motionTextureUsage];
+            let output_usage: MTLTextureUsage = msg_send![&*obj, outputTextureUsage];
+            let reactive_usage = if key.reactive_fmt.is_some() {
+                let u: MTLTextureUsage = if responds_to(&obj, objc2::sel!(reactiveMaskTextureUsage)) {
+                    msg_send![&*obj, reactiveMaskTextureUsage]
+                } else if responds_to(&obj, objc2::sel!(reactiveTextureUsage)) {
+                    msg_send![&*obj, reactiveTextureUsage]
+                } else {
+                    MTLTextureUsage::ShaderRead
+                };
+                Some(u)
+            } else {
+                None
+            };
+            let diffuse_albedo_usage = opt_texture_usage!(
+                &*obj,
+                key.diffuse_albedo_fmt.is_some(),
+                diffuseAlbedoTextureUsage
+            );
+            let specular_albedo_usage = opt_texture_usage!(
+                &*obj,
+                key.specular_albedo_fmt.is_some(),
+                specularAlbedoTextureUsage
+            );
+            let normal_usage = opt_texture_usage!(&*obj, key.normal_fmt.is_some(), normalTextureUsage);
+            let roughness_usage =
+                opt_texture_usage!(&*obj, key.roughness_fmt.is_some(), roughnessTextureUsage);
+            let specular_hit_distance_usage = opt_texture_usage!(
+                &*obj,
+                key.specular_hit_distance_fmt.is_some(),
+                specularHitDistanceTextureUsage
+            );
+            let denoise_strength_mask_usage = opt_texture_usage!(
+                &*obj,
+                key.denoise_strength_mask_fmt.is_some(),
+                denoiseStrengthMaskTextureUsage
+            );
+            let transparency_overlay_usage = opt_texture_usage!(
+                &*obj,
+                key.transparency_overlay_fmt.is_some(),
+                transparencyOverlayTextureUsage
+            );
+            let has_exposure_setter = responds_to(&obj, objc2::sel!(setExposureTexture:));
+            let has_pre_exposure_setter = responds_to(&obj, objc2::sel!(setPreExposure:));
+            let has_fence_setter = responds_to(&obj, objc2::sel!(setFence:));
+            log::debug!(
+                target: "d3d",
+                "metalfx: created temporal-denoised scaler {}x{} -> {}x{} (color={:?}, depth={:?}, motion={:?}, out={:?}, reactive={:?}, auto_exp={}) usages=(c={:?}, d={:?}, m={:?}, o={:?}, albedo={:?}/{:?}, normal={:?}, roughness={:?})",
+                key.input_w,
+                key.input_h,
+                key.output_w,
+                key.output_h,
+                MTLPixelFormat(key.color_fmt),
+                MTLPixelFormat(key.depth_fmt),
+                MTLPixelFormat(key.motion_fmt),
+                MTLPixelFormat(key.output_fmt),
+                key.reactive_fmt.map(MTLPixelFormat),
+                key.auto_exposure,
+                color_usage,
+                depth_usage,
+                motion_usage,
+                output_usage,
+                diffuse_albedo_usage,
+                specular_albedo_usage,
+                normal_usage,
+                roughness_usage,
+            );
+            Some(Arc::new(Mutex::new(DenoisedScaler {
+                obj,
+                input_w: key.input_w,
+                input_h: key.input_h,
+                output_w: key.output_w,
+                output_h: key.output_h,
+                color_usage,
+                depth_usage,
+                motion_usage,
+                output_usage,
+                reactive_usage,
+                diffuse_albedo_usage,
+                specular_albedo_usage,
+                normal_usage,
+                roughness_usage,
+                specular_hit_distance_usage,
+                denoise_strength_mask_usage,
+                transparency_overlay_usage,
+                auto_exposure: key.auto_exposure,
+                has_exposure_setter,
+                has_pre_exposure_setter,
+                has_fence_setter,
+            })))
+        }
+    });
+    let mut cache = rt.denoised_scalers.lock().unwrap();
+    cache.entry(key).or_insert(created).clone()
+}
+
+/// Fetch or create a cached `MTL4FXFrameInterpolator` for `key`.
+pub fn get_or_create_frame_interpolator(
+    key: FrameInterpolatorKey,
+) -> Option<Arc<Mutex<FrameInterpolator>>> {
+    if key.input_w == 0 || key.input_h == 0 || key.output_w == 0 || key.output_h == 0 {
+        return None;
+    }
+    let rt = runtime()?;
+    let desc_cls = rt.frame_interp_desc_cls?;
+    if let Some(cached) = rt.frame_interpolators.lock().unwrap().get(&key) {
+        return cached.clone();
+    }
+    let d = super::device()?;
+    let created: Option<Arc<Mutex<FrameInterpolator>>> = objc2::rc::autoreleasepool(|_| {
+        let desc: Retained<AnyObject> = unsafe { msg_send![desc_cls, new] };
+        let has_m4_ctor: Bool = unsafe {
+            msg_send![&*desc, respondsToSelector: objc2::sel!(newFrameInterpolatorWithDevice:compiler:)]
+        };
+        if !has_m4_ctor.as_bool() {
+            log::warn!(target: "d3d", "metalfx: MTLFXFrameInterpolatorDescriptor lacks newFrameInterpolatorWithDevice:compiler:");
+            return None;
+        }
+        unsafe {
+            let _: () = msg_send![&*desc, setInputWidth: key.input_w as usize];
+            let _: () = msg_send![&*desc, setInputHeight: key.input_h as usize];
+            let _: () = msg_send![&*desc, setOutputWidth: key.output_w as usize];
+            let _: () = msg_send![&*desc, setOutputHeight: key.output_h as usize];
+            let _: () = msg_send![&*desc, setColorTextureFormat: MTLPixelFormat(key.color_fmt)];
+            let _: () = msg_send![&*desc, setDepthTextureFormat: MTLPixelFormat(key.depth_fmt)];
+            let _: () = msg_send![&*desc, setMotionTextureFormat: MTLPixelFormat(key.motion_fmt)];
+            let _: () = msg_send![&*desc, setOutputTextureFormat: MTLPixelFormat(key.output_fmt)];
+            if let Some(f) = key.ui_fmt {
+                let has_ui: Bool = msg_send![&*desc, respondsToSelector: objc2::sel!(setUITextureFormat:)];
+                if has_ui.as_bool() {
+                    let _: () = msg_send![&*desc, setUITextureFormat: MTLPixelFormat(f)];
+                }
+            }
+            if key.distortion {
+                let has_dist: Bool = msg_send![&*desc, respondsToSelector: objc2::sel!(setDistortionTextureEnabled:)];
+                if has_dist.as_bool() {
+                    let _: () = msg_send![&*desc, setDistortionTextureEnabled: Bool::YES];
+                }
+            }
+            if key.internal_history {
+                let has_prev: Bool = msg_send![&*desc, respondsToSelector: objc2::sel!(setRequiresPrevColorTexture:)];
+                if has_prev.as_bool() {
+                    let _: () = msg_send![&*desc, setRequiresPrevColorTexture: Bool::NO];
+                }
+            }
+        }
+        let compiler = rt.compiler()?;
+        let obj: Option<Retained<AnyObject>> = unsafe {
+            msg_send![&*desc, newFrameInterpolatorWithDevice: &*d.dev, compiler: &*compiler]
+        };
+        let Some(obj) = obj else {
+            log::warn!(
+                target: "d3d",
+                "metalfx: MTL4FXFrameInterpolator unsupported for in={}x{} color={:?} depth={:?} motion={:?} -> out={}x{} ({:?}) ui={:?}",
+                key.input_w,
+                key.input_h,
+                MTLPixelFormat(key.color_fmt),
+                MTLPixelFormat(key.depth_fmt),
+                MTLPixelFormat(key.motion_fmt),
+                key.output_w,
+                key.output_h,
+                MTLPixelFormat(key.output_fmt),
+                key.ui_fmt.map(MTLPixelFormat),
+            );
+            return None;
+        };
+        unsafe {
+            let color_usage: MTLTextureUsage = msg_send![&*obj, colorTextureUsage];
+            let depth_usage: MTLTextureUsage = msg_send![&*obj, depthTextureUsage];
+            let motion_usage: MTLTextureUsage = msg_send![&*obj, motionTextureUsage];
+            let output_usage: MTLTextureUsage = msg_send![&*obj, outputTextureUsage];
+            let ui_usage = opt_texture_usage!(&*obj, key.ui_fmt.is_some(), uiTextureUsage);
+            let distortion_usage = if key.distortion
+                && responds_to(&obj, objc2::sel!(setDistortionTexture:))
+            {
+                Some(MTLTextureUsage::ShaderRead)
+            } else {
+                None
+            };
+            log::debug!(
+                target: "d3d",
+                "metalfx: created frame interpolator in={}x{} -> out={}x{} (color={:?}, depth={:?}, motion={:?}, out={:?}, ui={:?}, internal_history={}) usages=(c={:?}, d={:?}, m={:?}, o={:?}, ui={:?})",
+                key.input_w,
+                key.input_h,
+                key.output_w,
+                key.output_h,
+                MTLPixelFormat(key.color_fmt),
+                MTLPixelFormat(key.depth_fmt),
+                MTLPixelFormat(key.motion_fmt),
+                MTLPixelFormat(key.output_fmt),
+                key.ui_fmt.map(MTLPixelFormat),
+                key.internal_history,
+                color_usage,
+                depth_usage,
+                motion_usage,
+                output_usage,
+                ui_usage,
+            );
+            let has_fence_setter = responds_to(&obj, objc2::sel!(setFence:));
+            let has_content_size = responds_to(&obj, objc2::sel!(setContentWidth:));
+            let has_ui_composited = responds_to(&obj, objc2::sel!(setIsUITextureComposited:));
+            let has_distortion_setter = responds_to(&obj, objc2::sel!(setDistortionTexture:));
+            Some(Arc::new(Mutex::new(FrameInterpolator {
+                obj,
+                input_w: key.input_w,
+                input_h: key.input_h,
+                output_w: key.output_w,
+                output_h: key.output_h,
+                color_usage,
+                depth_usage,
+                motion_usage,
+                output_usage,
+                ui_usage,
+                distortion_usage,
+                internal_history: key.internal_history,
+                has_fence_setter,
+                has_content_size,
+                has_ui_composited,
+                has_distortion_setter,
+            })))
+        }
+    });
+    let mut cache = rt.frame_interpolators.lock().unwrap();
+    cache.entry(key).or_insert(created).clone()
+}
+
+/// True when `MTLFXFrameInterpolatorDescriptor` supports `requiresPrevColorTexture = NO`
+/// (macOS 27+), letting MetalFX manage previous-frame color history internally.
+pub fn frame_interpolator_supports_internal_history() -> bool {
+    static HAS_INTERNAL_HISTORY: OnceLock<bool> = OnceLock::new();
+    *HAS_INTERNAL_HISTORY.get_or_init(|| {
+        let Some(rt) = runtime() else {
+            return false;
+        };
+        let Some(cls) = rt.frame_interp_desc_cls else {
+            return false;
+        };
+        let desc: Retained<AnyObject> = unsafe { msg_send![cls, new] };
+        responds_to(&desc, objc2::sel!(setRequiresPrevColorTexture:))
+    })
+}
+
+/// Remove all cached denoised temporal scalers belonging to `context_id`.
+pub fn evict_denoised_scaler_context(context_id: u64) {
+    let Some(rt) = runtime() else {
+        return;
+    };
+    rt.denoised_scalers
+        .lock()
+        .unwrap()
+        .retain(|k, _| k.context_id != context_id);
+}
+
+/// Remove all cached frame interpolators belonging to `context_id`.
+pub fn evict_frame_interpolator_context(context_id: u64) {
+    let Some(rt) = runtime() else {
+        return;
+    };
+    rt.frame_interpolators
+        .lock()
+        .unwrap()
+        .retain(|k, _| k.context_id != context_id);
 }
 
 /// Cached private `RenderTarget` output texture for UAV-only D3D12 upscale targets
@@ -2707,5 +3753,256 @@ mod tests {
 
         evict_temporal_scaler_context(ctx_id);
         evict_temporal_scaler_context(ctx_out_mv);
+    }
+
+    #[test]
+    fn metalfx_temporal_denoised_scaler_encodes_on_gpu() {
+        if super::super::device().is_none() || !is_denoised_temporal_enabled() {
+            return;
+        }
+        let q = Queue::new(ListType::Direct, "metalfx denoised test").unwrap();
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut l = CommandList::new(ListType::Direct).unwrap();
+        let color = make_tex(64, 64, RGBA16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "denoised color");
+        let out = make_tex(96, 96, RGBA16_FLOAT, resource_flags::ALLOW_UNORDERED_ACCESS, "denoised out");
+        let depth = make_tex(64, 64, D32_FLOAT, resource_flags::ALLOW_DEPTH_STENCIL, "denoised depth");
+        let motion = make_tex(64, 64, RG16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "denoised mv");
+        let albedo = make_tex(64, 64, RGBA16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "denoised albedo");
+        let spec_albedo = make_tex(64, 64, RGBA16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "denoised spec albedo");
+        let normal = make_tex(64, 64, RGBA16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "denoised normal");
+        let rough = make_tex(64, 64, RGBA16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "denoised rough");
+        let rtv_c = TargetView::rtv(&color, None).unwrap();
+        let rtv_m = TargetView::rtv(&motion, None).unwrap();
+        let rtv_sa = TargetView::rtv(&spec_albedo, None).unwrap();
+        let rtv_a = TargetView::rtv(&albedo, None).unwrap();
+        let rtv_n = TargetView::rtv(&normal, None).unwrap();
+        let rtv_r = TargetView::rtv(&rough, None).unwrap();
+        let dsv = TargetView::dsv(&depth, None).unwrap();
+        let c0 = denoised_encode_count();
+        l.begin(&alloc).unwrap();
+        unsafe {
+            l.clear_rtv(&rtv_c, [0.5, 0.25, 0.75, 1.0], &[]).unwrap();
+            l.clear_rtv(&rtv_m, [0.0, 0.0, 0.0, 0.0], &[]).unwrap();
+            l.clear_rtv(&rtv_a, [0.5, 0.5, 0.5, 1.0], &[]).unwrap();
+            l.clear_rtv(&rtv_sa, [0.5, 0.5, 0.5, 1.0], &[]).unwrap();
+            l.clear_rtv(&rtv_n, [0.0, 0.0, 1.0, 1.0], &[]).unwrap();
+            l.clear_rtv(&rtv_r, [0.5, 0.0, 0.0, 0.0], &[]).unwrap();
+            l.clear_dsv(&dsv, true, 0.5, false, 0, &[]).unwrap();
+        }
+        let mut base = TemporalUpscaleParams::new(&out, &color, &depth, &motion, [64, 64], [96, 96]);
+        base.context_id = 0x4e52_0001;
+        base.reset = true;
+        base.auto_exposure = true;
+        let mut p = DenoisedUpscaleParams::new(base);
+        p.diffuse_albedo = Some(&albedo);
+        p.specular_albedo = Some(&spec_albedo);
+        p.normal = Some(&normal);
+        p.roughness = Some(&rough);
+        let backend = l.upscale_temporal_denoised(&p).unwrap();
+        assert_eq!(
+            backend,
+            UpscaleBackend::TemporalDenoisedMetalFx,
+            "MTL4FXTemporalDenoisedScaler should accept RGBA16F color/output + D32F depth + RG16F motion + AOVs"
+        );
+        assert_eq!(denoised_encode_count(), c0 + 1);
+        l.close().unwrap();
+        q.execute_command_lists(&mut [&mut l]);
+        q.wait_idle();
+        evict_denoised_scaler_context(0x4e52_0001);
+    }
+
+    #[test]
+    fn metalfx_frame_interpolator_encodes_on_gpu() {
+        if super::super::device().is_none() || !is_frame_interpolator_enabled() {
+            return;
+        }
+        let q = Queue::new(ListType::Direct, "metalfx frame interp test").unwrap();
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut l = CommandList::new(ListType::Direct).unwrap();
+        let color = make_tex(128, 128, RGBA16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "frameinterp color");
+        let out = make_tex(128, 128, RGBA16_FLOAT, resource_flags::ALLOW_UNORDERED_ACCESS, "frameinterp out");
+        let depth = make_tex(128, 128, D32_FLOAT, resource_flags::ALLOW_DEPTH_STENCIL, "frameinterp depth");
+        let motion = make_tex(128, 128, RG16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "frameinterp mv");
+        let rtv_c = TargetView::rtv(&color, None).unwrap();
+        let rtv_m = TargetView::rtv(&motion, None).unwrap();
+        let dsv = TargetView::dsv(&depth, None).unwrap();
+        let c0 = frame_interpolate_encode_count();
+        l.begin(&alloc).unwrap();
+        unsafe {
+            l.clear_rtv(&rtv_c, [0.25, 0.5, 0.75, 1.0], &[]).unwrap();
+            l.clear_rtv(&rtv_m, [0.0, 0.0, 0.0, 0.0], &[]).unwrap();
+            l.clear_dsv(&dsv, true, 0.5, false, 0, &[]).unwrap();
+        }
+        let mut p = FrameInterpolateParams::new(&out, &color, &depth, &motion);
+        p.context_id = 0x4e47_0001;
+        p.reset = true;
+        p.delta_time = 1.0 / 60.0;
+        let ok = l.frame_interpolate(&p).unwrap();
+        assert!(
+            ok,
+            "MTL4FXFrameInterpolator should accept RGBA16F 128x128 color/output + D32F depth + RG16F motion"
+        );
+        assert_eq!(frame_interpolate_encode_count(), c0 + 1);
+        l.close().unwrap();
+        q.execute_command_lists(&mut [&mut l]);
+        q.wait_idle();
+        evict_frame_interpolator_context(0x4e47_0001);
+    }
+
+    #[test]
+    fn dlss45_gpu_smoke_on_gpu() {
+        use super::super::dlss45::{
+            install_test_engine, Dlss45Config, Engine, ExposureMode, Precision, Preset, PresetMode,
+        };
+        if super::super::device().is_none() { return; }
+        const D32_FLOAT_S8X24_UINT: u32 = 20;
+        const RGBA8_UNORM: u32 = 28;
+        let engine = match std::env::var("PORT_DLSS45_DLL") {
+            Ok(dll) if !dll.trim().is_empty() => Arc::new(
+                Engine::from_config(Dlss45Config {
+                    dll_path: std::path::PathBuf::from(dll),
+                    preset_mode: PresetMode::Auto,
+                    precision: Precision::Auto,
+                    exposure_mode: ExposureMode::Auto,
+                    use_reactive: true,
+                })
+                .expect("load official dlss45 engine"),
+            ),
+            _ => {
+                let wm = super::super::dlss45::model::synthetic_weights(Preset::M, 7);
+                let wl = super::super::dlss45::model::synthetic_weights(Preset::L, 9);
+                Arc::new(
+                    Engine::from_weights(Some(&wm), Some(&wl), PresetMode::Auto, Precision::Auto)
+                        .expect("load synthetic dlss45 engine"),
+                )
+            }
+        };
+        let _guard = install_test_engine(engine);
+        let q = Queue::new(ListType::Direct, "dlss45 smoke queue").unwrap();
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut l = CommandList::new(ListType::Direct).unwrap();
+        let color = make_tex(64, 64, RGBA16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "dlss45 color");
+        let depth = make_tex(64, 64, D32_FLOAT, resource_flags::ALLOW_DEPTH_STENCIL, "dlss45 depth");
+        let depth_s8 = make_tex(64, 64, D32_FLOAT_S8X24_UINT, resource_flags::ALLOW_DEPTH_STENCIL, "dlss45 depth s8");
+        let motion = make_tex(64, 64, RG16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "dlss45 motion");
+        let out = make_tex(128, 128, RGBA16_FLOAT, resource_flags::ALLOW_UNORDERED_ACCESS, "dlss45 out");
+        let out_rt = make_tex(128, 128, RGBA16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "dlss45 out rt");
+        let color_ldr = make_tex(64, 64, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET, "dlss45 color ldr");
+        let out_ldr = make_tex(128, 128, RGBA8_UNORM, resource_flags::ALLOW_UNORDERED_ACCESS, "dlss45 out ldr");
+        let rtv_c = TargetView::rtv(&color, None).unwrap();
+        let rtv_cl = TargetView::rtv(&color_ldr, None).unwrap();
+        let rtv_m = TargetView::rtv(&motion, None).unwrap();
+        let dsv = TargetView::dsv(&depth, None).unwrap();
+        let dsv_s8 = TargetView::dsv(&depth_s8, None).unwrap();
+        let rb = make_readback(128 * 8 * 128);
+        let fp = PlacedFootprint { offset: 0, format: RGBA16_FLOAT, width: 128, height: 128, depth: 1, row_pitch: 1024, _pad: 0 };
+        l.begin(&alloc).unwrap();
+        unsafe {
+            l.clear_rtv(&rtv_c, [1.6, 0.4, 0.2, 1.0], &[crate::types::Rect { left: 0, top: 0, right: 32, bottom: 64 }]).unwrap();
+            l.clear_rtv(&rtv_c, [0.2, 0.6, 1.4, 1.0], &[crate::types::Rect { left: 32, top: 0, right: 64, bottom: 64 }]).unwrap();
+            l.clear_rtv(&rtv_cl, [0.8, 0.3, 0.2, 1.0], &[]).unwrap();
+            l.clear_rtv(&rtv_m, [0.0, 0.0, 0.0, 0.0], &[]).unwrap();
+            l.clear_dsv(&dsv, true, 0.5, false, 0, &[]).unwrap();
+            l.clear_dsv(&dsv_s8, true, 0.5, true, 0, &[]).unwrap();
+        }
+        let mut p = TemporalUpscaleParams::new(&out, &color, &depth, &motion, [64, 64], [128, 128]);
+        p.context_id = 0x444c_5345;
+        p.reset = true;
+        p.depth_reversed = true;
+        p.color_is_hdr = Some(true);
+        let backend = l.upscale_temporal_with_backend(&p).unwrap();
+        assert_eq!(backend, UpscaleBackend::TemporalDlss45, "dlss45 backend should run (direct UAV)");
+        l.copy_texture_region(CopyLoc::Footprint(&rb, fp), [0, 0, 0], CopyLoc::Subresource(&out, 0), None).unwrap();
+        l.close().unwrap();
+        q.execute_command_lists(&mut [&mut l]);
+        q.wait_idle();
+        let px = unsafe { std::slice::from_raw_parts(rb.cpu_ptr().unwrap() as *const u16, 128 * 128 * 4) };
+        let mut nonzero = 0usize;
+        let mut finite = true;
+        for i in 0..(128 * 128) {
+            let r = f16_to_f32(px[4 * i]);
+            let g = f16_to_f32(px[4 * i + 1]);
+            let b = f16_to_f32(px[4 * i + 2]);
+            if !(r.is_finite() && g.is_finite() && b.is_finite()) { finite = false; }
+            if r + g + b > 0.01 { nonzero += 1; }
+        }
+        let at = |x: usize, y: usize| (f16_to_f32(px[4*(y*128+x)]), f16_to_f32(px[4*(y*128+x)+1]), f16_to_f32(px[4*(y*128+x)+2]));
+        eprintln!("dlss45 smoke: finite={finite} nonzero={nonzero} left={:?} right={:?} c={:?}", at(48,64), at(104,64), at(64,64));
+        assert!(finite, "dlss45 output has non-finite values");
+        assert!(nonzero > 1000, "dlss45 output mostly black ({nonzero})");
+
+        // Second temporal frame (non-reset) + RT-only scratch output + D32_FLOAT_S8X24_UINT + preset L hint (12) + LDR.
+        l.begin(&alloc).unwrap();
+        let mut p2 = TemporalUpscaleParams::new(&out, &color, &depth_s8, &motion, [64, 64], [128, 128]);
+        p2.context_id = 0x444c_5345;
+        p2.reset = false;
+        p2.jitter_offset = [0.25, -0.25];
+        p2.depth_reversed = true;
+        p2.color_is_hdr = Some(true);
+        assert_eq!(l.upscale_temporal_with_backend(&p2).unwrap(), UpscaleBackend::TemporalDlss45);
+
+        let mut p_rt = TemporalUpscaleParams::new(&out_rt, &color, &depth_s8, &motion, [64, 64], [128, 128]);
+        p_rt.context_id = 0x444c_5348;
+        p_rt.reset = true;
+        p_rt.depth_reversed = true;
+        p_rt.render_preset = 12; // Preset L via NGX hint
+        assert_eq!(l.upscale_temporal_with_backend(&p_rt).unwrap(), UpscaleBackend::TemporalDlss45);
+
+        let mut p_ldr = TemporalUpscaleParams::new(&out_ldr, &color_ldr, &depth, &motion, [64, 64], [128, 128]);
+        p_ldr.context_id = 0x444c_5349;
+        p_ldr.reset = true;
+        p_ldr.color_is_hdr = Some(false);
+        assert_eq!(l.upscale_temporal_with_backend(&p_ldr).unwrap(), UpscaleBackend::TemporalDlss45);
+
+        let motion_disp = make_tex(128, 128, RG16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "dlss45 motion disp");
+        let rtv_md = TargetView::rtv(&motion_disp, None).unwrap();
+        unsafe { l.clear_rtv(&rtv_md, [0.0, 0.0, 0.0, 0.0], &[]).unwrap(); }
+        let mut pd = TemporalUpscaleParams::new(&out, &color, &depth, &motion_disp, [64, 64], [128, 128]);
+        pd.context_id = 0x444c_5346;
+        pd.reset = true;
+        pd.depth_reversed = true;
+        pd.output_resolution_motion_vectors = true;
+        assert_eq!(l.upscale_temporal_with_backend(&pd).unwrap(), UpscaleBackend::TemporalDlss45);
+
+        l.copy_texture_region(CopyLoc::Footprint(&rb, fp), [0, 0, 0], CopyLoc::Subresource(&out_rt, 0), None).unwrap();
+        l.close().unwrap();
+        q.execute_command_lists(&mut [&mut l]);
+        q.wait_idle();
+        let px_rt = unsafe { std::slice::from_raw_parts(rb.cpu_ptr().unwrap() as *const u16, 128 * 128 * 4) };
+        let mut finite_rt = true;
+        let mut nonzero_rt = 0usize;
+        for i in 0..(128 * 128) {
+            let r = f16_to_f32(px_rt[4 * i]);
+            let g = f16_to_f32(px_rt[4 * i + 1]);
+            let b = f16_to_f32(px_rt[4 * i + 2]);
+            if !(r.is_finite() && g.is_finite() && b.is_finite()) { finite_rt = false; }
+            if r + g + b > 0.01 { nonzero_rt += 1; }
+        }
+        assert!(finite_rt && nonzero_rt > 1000, "dlss45 preset L scratch/D32S8 invalid: finite={finite_rt} nonzero={nonzero_rt}");
+        for id in [0x444c_5345u64, 0x444c_5346, 0x444c_5348, 0x444c_5349] {
+            super::super::dlss45::evict_context(id);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn dlss45_gpu_perf_probe() {
+        use super::super::dlss45::{Precision, Preset, Session};
+        if super::super::device().is_none() { return; }
+        let Ok(dll) = std::env::var("PORT_DLSS45_DLL") else { return; };
+        let mut sess = Session::open(std::path::Path::new(&dll)).unwrap();
+        for preset in [Preset::M, Preset::L] {
+            for (rw, rh, ow, oh) in [(640, 360, 1280, 720), (1280, 720, 2560, 1440), (1920, 1080, 3840, 2160)] {
+                let r = sess.bench(preset, Precision::Auto, rw, rh, ow, oh, true, 3, 10).unwrap();
+                eprintln!(
+                    "dlss45 bench {} {} {}x{}->{}x{}: min={:.3} ms median={:.3} ms mean={:.3} ms scratch={:.1} MiB",
+                    r.preset.as_str(),
+                    r.precision.as_str(),
+                    rw, rh, ow, oh,
+                    r.min_ms, r.median_ms, r.mean_ms,
+                    r.scratch_bytes as f64 / (1024.0 * 1024.0),
+                );
+            }
+        }
     }
 }

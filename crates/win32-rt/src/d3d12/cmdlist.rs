@@ -1251,6 +1251,23 @@ pub fn temporal_upscale_enabled() -> bool {
     d3d12_metal::metal::metalfx::is_temporal_enabled()
 }
 
+/// Whether the MetalFX denoising temporal scaler (`MTL4FXTemporalDenoisedScaler`,
+/// DLSS Ray Reconstruction equivalent) is enabled and supported.
+pub fn denoised_upscale_enabled() -> bool {
+    d3d12_metal::metal::metalfx::is_denoised_temporal_enabled()
+}
+
+/// Whether the MetalFX frame interpolator (`MTL4FXFrameInterpolator`, DLSS Frame
+/// Generation equivalent) is enabled and supported.
+pub fn frame_interpolate_enabled() -> bool {
+    d3d12_metal::metal::metalfx::is_frame_interpolator_enabled()
+}
+
+/// True when the opt-in native Metal DLSS 4.5 (rrlite M/L) backend is enabled.
+pub fn dlss45_enabled() -> bool {
+    d3d12_metal::metal::dlss45::is_enabled()
+}
+
 /// Evict all cached `MTL4FXTemporalScaler` history entries associated with `context_id`.
 pub fn evict_temporal_scaler_context(context_id: u64) {
     d3d12_metal::metal::metalfx::evict_temporal_scaler_context(context_id);
@@ -1271,10 +1288,13 @@ pub struct TemporalUpscaleDesc {
     pub reset: bool,
     pub depth_reversed: bool,
     pub pre_exposure: f32,
+    pub exposure_scale: f32,
     pub auto_exposure: bool,
     pub dynamic_resolution: bool,
     pub output_resolution_motion_vectors: bool,
     pub jittered_motion_vectors: bool,
+    pub color_is_hdr: Option<bool>,
+    pub render_preset: u32,
     pub color_origin: [u32; 2],
     pub depth_origin: [u32; 2],
     pub motion_origin: [u32; 2],
@@ -1320,10 +1340,13 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
     let reset = desc.reset;
     let depth_reversed = desc.depth_reversed;
     let pre_exposure = desc.pre_exposure;
+    let exposure_scale = desc.exposure_scale;
     let auto_exposure = desc.auto_exposure;
     let dynamic_resolution = desc.dynamic_resolution;
     let output_resolution_motion_vectors = desc.output_resolution_motion_vectors;
     let jittered_motion_vectors = desc.jittered_motion_vectors;
+    let color_is_hdr = desc.color_is_hdr;
+    let render_preset = desc.render_preset;
     let color_origin = desc.color_origin;
     let depth_origin = desc.depth_origin;
     let motion_origin = desc.motion_origin;
@@ -1349,10 +1372,13 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
         params.reset = reset;
         params.depth_reversed = depth_reversed;
         params.pre_exposure = pre_exposure;
+        params.exposure_scale = exposure_scale;
         params.auto_exposure = auto_exposure;
         params.dynamic_resolution = dynamic_resolution;
         params.output_resolution_motion_vectors = output_resolution_motion_vectors;
         params.jittered_motion_vectors = jittered_motion_vectors;
+        params.color_is_hdr = color_is_hdr;
+        params.render_preset = render_preset;
         params.color_origin = color_origin;
         params.depth_origin = depth_origin;
         params.motion_origin = motion_origin;
@@ -1363,6 +1389,197 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
         params.camera_fov_deg = camera_fov_deg;
         if let Err(e) = l.l.upscale_temporal(&params) {
             log::warn!(target: "d3d", "upscale_temporal: {e}");
+        }
+    });
+    true
+}
+
+/// Parameters for a denoising temporal upscale (DLSS Ray Reconstruction equivalent).
+/// `base` mirrors [`TemporalUpscaleDesc`]; the extra AOV pointers are optional (`null`
+/// when not tagged).
+pub struct DenoisedUpscaleDesc {
+    pub base: TemporalUpscaleDesc,
+    pub diffuse_albedo: *mut c_void,
+    pub specular_albedo: *mut c_void,
+    pub normal: *mut c_void,
+    pub roughness: *mut c_void,
+    pub specular_hit_distance: *mut c_void,
+    pub transparency_overlay: *mut c_void,
+}
+
+pub unsafe fn upscale_temporal_denoised(list: *mut c_void, desc: DenoisedUpscaleDesc) -> bool {
+    let Some(this) = Obj::<CommandList>::from_iface(list) else {
+        log::error!(target: "d3d", "upscale_temporal_denoised: foreign command list {list:?}");
+        return false;
+    };
+    let base = desc.base;
+    let (Some(d), Some(c)) = (res_arc(this, base.output), res_arc(this, base.color)) else {
+        log::error!(
+            target: "d3d",
+            "upscale_temporal_denoised: foreign resource (output={:?}, color={:?})",
+            base.output,
+            base.color
+        );
+        return false;
+    };
+    let (Some(depth), Some(motion)) = (res_arc(this, base.depth), res_arc(this, base.motion)) else {
+        return upscale_resources_subrect(
+            list,
+            base.output,
+            base.color,
+            base.render_size,
+            base.upscale_size,
+            base.color_origin,
+            base.output_origin,
+        );
+    };
+    let exposure = if base.exposure.is_null() { None } else { res_arc(this, base.exposure) };
+    let reactive =
+        if base.reactive_mask.is_null() { None } else { res_arc(this, base.reactive_mask) };
+    let aov = |p: *mut c_void| if p.is_null() { None } else { res_arc(this, p) };
+    let diffuse_albedo = aov(desc.diffuse_albedo);
+    let specular_albedo = aov(desc.specular_albedo);
+    let normal = aov(desc.normal);
+    let roughness = aov(desc.roughness);
+    let specular_hit_distance = aov(desc.specular_hit_distance);
+    let transparency_overlay = aov(desc.transparency_overlay);
+    let context_id = base.context_id;
+    let render_size = base.render_size;
+    let upscale_size = base.upscale_size;
+    let jitter_offset = base.jitter_offset;
+    let motion_vector_scale = base.motion_vector_scale;
+    let reset = base.reset;
+    let depth_reversed = base.depth_reversed;
+    let pre_exposure = base.pre_exposure;
+    let exposure_scale = base.exposure_scale;
+    let auto_exposure = base.auto_exposure;
+    let dynamic_resolution = base.dynamic_resolution;
+    let output_resolution_motion_vectors = base.output_resolution_motion_vectors;
+    let jittered_motion_vectors = base.jittered_motion_vectors;
+    let color_is_hdr = base.color_is_hdr;
+    let render_preset = base.render_preset;
+    let color_origin = base.color_origin;
+    let depth_origin = base.depth_origin;
+    let motion_origin = base.motion_origin;
+    let reactive_origin = base.reactive_origin;
+    let output_origin = base.output_origin;
+    rec(this, move |l| {
+        let mut params = d3d12_metal::metal::metalfx::TemporalUpscaleParams::new(
+            &d,
+            &c,
+            &depth,
+            &motion,
+            render_size,
+            upscale_size,
+        );
+        params.context_id = context_id;
+        params.exposure = exposure.as_deref();
+        params.reactive_mask = reactive.as_deref();
+        params.jitter_offset = jitter_offset;
+        params.motion_vector_scale = motion_vector_scale;
+        params.reset = reset;
+        params.depth_reversed = depth_reversed;
+        params.pre_exposure = pre_exposure;
+        params.exposure_scale = exposure_scale;
+        params.auto_exposure = auto_exposure;
+        params.dynamic_resolution = dynamic_resolution;
+        params.output_resolution_motion_vectors = output_resolution_motion_vectors;
+        params.jittered_motion_vectors = jittered_motion_vectors;
+        params.color_is_hdr = color_is_hdr;
+        params.render_preset = render_preset;
+        params.color_origin = color_origin;
+        params.depth_origin = depth_origin;
+        params.motion_origin = motion_origin;
+        params.reactive_origin = reactive_origin;
+        params.output_origin = output_origin;
+        let mut denoised = d3d12_metal::metal::metalfx::DenoisedUpscaleParams::new(params);
+        denoised.diffuse_albedo = diffuse_albedo.as_deref();
+        denoised.specular_albedo = specular_albedo.as_deref();
+        denoised.normal = normal.as_deref();
+        denoised.roughness = roughness.as_deref();
+        denoised.specular_hit_distance = specular_hit_distance.as_deref();
+        denoised.transparency_overlay = transparency_overlay.as_deref();
+        if let Err(e) = l.l.upscale_temporal_denoised(&denoised) {
+            log::warn!(target: "d3d", "upscale_temporal_denoised: {e}");
+        }
+    });
+    true
+}
+
+/// Parameters for a frame interpolation pass (DLSS Frame Generation equivalent).
+pub struct FrameInterpolateDesc {
+    pub context_id: u64,
+    pub output: *mut c_void,
+    pub color: *mut c_void,
+    pub prev_color: *mut c_void,
+    pub depth: *mut c_void,
+    pub motion: *mut c_void,
+    pub ui: *mut c_void,
+    pub distortion: *mut c_void,
+    pub output_size: [u32; 2],
+    pub input_size: [u32; 2],
+    pub motion_vector_scale: [f32; 2],
+    pub jitter_offset: [f32; 2],
+    pub reset: bool,
+    pub depth_reversed: bool,
+    pub delta_time: f32,
+    pub near_plane: f32,
+    pub far_plane: f32,
+    pub field_of_view: f32,
+    pub aspect_ratio: f32,
+    pub ui_composited: bool,
+}
+
+pub unsafe fn frame_interpolate(list: *mut c_void, desc: FrameInterpolateDesc) -> bool {
+    let Some(this) = Obj::<CommandList>::from_iface(list) else {
+        log::error!(target: "d3d", "frame_interpolate: foreign command list {list:?}");
+        return false;
+    };
+    let (Some(o), Some(c), Some(depth), Some(motion)) = (
+        res_arc(this, desc.output),
+        res_arc(this, desc.color),
+        res_arc(this, desc.depth),
+        res_arc(this, desc.motion),
+    ) else {
+        log::error!(
+            target: "d3d",
+            "frame_interpolate: foreign resource (output={:?}, color={:?}, depth={:?}, motion={:?})",
+            desc.output,
+            desc.color,
+            desc.depth,
+            desc.motion
+        );
+        return false;
+    };
+    let opt = |p: *mut c_void| if p.is_null() { None } else { res_arc(this, p) };
+    let prev = opt(desc.prev_color);
+    let ui = opt(desc.ui);
+    let distortion = opt(desc.distortion);
+    rec(this, move |l| {
+        let mut params =
+            d3d12_metal::metal::metalfx::FrameInterpolateParams::new(&o, &c, &depth, &motion);
+        params.context_id = desc.context_id;
+        params.prev_color = prev.as_deref();
+        params.ui = ui.as_deref();
+        params.distortion = distortion.as_deref();
+        params.output_size = desc.output_size;
+        params.input_size = desc.input_size;
+        params.motion_vector_scale = desc.motion_vector_scale;
+        params.jitter_offset = desc.jitter_offset;
+        params.reset = desc.reset;
+        params.depth_reversed = desc.depth_reversed;
+        params.delta_time = desc.delta_time;
+        params.near_plane = desc.near_plane;
+        params.far_plane = desc.far_plane;
+        params.field_of_view = desc.field_of_view;
+        params.aspect_ratio = desc.aspect_ratio;
+        params.ui_composited = desc.ui_composited;
+        match l.l.frame_interpolate(&params) {
+            Ok(true) => {}
+            Ok(false) => {
+                log::debug!(target: "d3d", "frame_interpolate: MetalFX frame interpolator unavailable; skipping frame");
+            }
+            Err(e) => log::warn!(target: "d3d", "frame_interpolate: {e}"),
         }
     });
     true

@@ -4,12 +4,16 @@
 //! * Forwards the D3D12/DXGI exports games delay-import from `sl.interposer.dll`
 //!   (`CreateDXGIFactory1`, `D3D12CreateDevice`, ...) straight to our native
 //!   dxgi/d3d12 builtins — no proxies.
-//! * Implements `kFeatureDLSS` (0, Super Resolution) on D3D12 backed by
-//!   `MTL4FXTemporalScaler` (`crate::d3d12::cmdlist::upscale_temporal`, with
-//!   spatial fallback when temporal inputs are absent or disabled).
-//! * Honestly reports NVIDIA-only features (`DLSS_G`, `DLSS_RR`, `Reflex`,
-//!   `PCL`, `DeepDVC`, `NIS`, `Latewarp`, `DirectSR`) and non-D3D12 render APIs
-//!   as `eErrorFeatureNotSupported`.
+//! * Implements on D3D12:
+//!   - `kFeatureDLSS` (0, Super Resolution) backed by `MTL4FXTemporalScaler`
+//!     (`crate::d3d12::cmdlist::upscale_temporal`, with spatial fallback).
+//!   - `kFeatureDLSS_RR` (1001, Ray Reconstruction) backed by
+//!     `MTL4FXTemporalDenoisedScaler` (`upscale_temporal_denoised`).
+//!   - `kFeatureDLSS_G` (1000, Frame Generation) backed by
+//!     `MTL4FXFrameInterpolator` (`frame_interpolate`, explicit-evaluate path).
+//! * Honestly reports other NVIDIA-only features (`Reflex`, `PCL`, `DeepDVC`,
+//!   `NIS`, `Latewarp`, `DirectSR`, `DLSS_NR`) and non-D3D12 render APIs as
+//!   `eErrorFeatureNotSupported`.
 //!
 //! ABI & struct layouts match `third_party/streamline/include/{sl_core_api.h,
 //! sl_core_types.h,sl_consts.h,sl_dlss.h,sl_struct.h,sl_version.h,sl_result.h}`.
@@ -30,14 +34,30 @@ pub mod result {
 use result::*;
 
 pub const K_FEATURE_DLSS: u32 = 0;
+pub const K_FEATURE_DLSS_G: u32 = 1000;
+pub const K_FEATURE_DLSS_RR: u32 = 1001;
 
 const K_BUFFER_TYPE_DEPTH: u32 = 0;
 const K_BUFFER_TYPE_MOTION_VECTORS: u32 = 1;
+const K_BUFFER_TYPE_HUDLESS_COLOR: u32 = 2;
 const K_BUFFER_TYPE_SCALING_INPUT_COLOR: u32 = 3;
 const K_BUFFER_TYPE_SCALING_OUTPUT_COLOR: u32 = 4;
+const K_BUFFER_TYPE_NORMALS: u32 = 5;
+const K_BUFFER_TYPE_ROUGHNESS: u32 = 6;
+const K_BUFFER_TYPE_ALBEDO: u32 = 7;
+const K_BUFFER_TYPE_SPECULAR_ALBEDO: u32 = 8;
+const K_BUFFER_TYPE_SPECULAR_MOTION_VECTORS: u32 = 10;
 const K_BUFFER_TYPE_EXPOSURE: u32 = 13;
+const K_BUFFER_TYPE_NORMAL_ROUGHNESS: u32 = 14;
+const K_BUFFER_TYPE_UI_COLOR_AND_ALPHA: u32 = 23;
 const K_BUFFER_TYPE_BIAS_CURRENT_COLOR_HINT: u32 = 29;
 const K_BUFFER_TYPE_REACTIVE_MASK_HINT: u32 = 36;
+const K_BUFFER_TYPE_SPECULAR_HIT_DISTANCE: u32 = 42;
+const K_BUFFER_TYPE_LINEAR_DEPTH: u32 = 49;
+const K_BUFFER_TYPE_BIDIRECTIONAL_DISTORTION: u32 = 50;
+const K_BUFFER_TYPE_TRANSPARENCY_LAYER: u32 = 51;
+const K_BUFFER_TYPE_BACKBUFFER: u32 = 53;
+const K_BUFFER_TYPE_UI_ALPHA: u32 = 69;
 
 const RENDER_API_D3D12: u32 = 1;
 
@@ -58,6 +78,8 @@ const VIEWPORT_HANDLE_TYPE: Guid = guid("171b6435-9b3c-4fc8-9994-fbe52569aaa4");
 const RESOURCE_TAG_TYPE: Guid = guid("4c6a5aad-b445-496c-87ff-1af3845be653");
 const CONSTANTS_TYPE: Guid = guid("dcd35ad7-4e4a-4bad-a90c-e0c49eb23afe");
 const DLSS_OPTIONS_TYPE: Guid = guid("6ac826e4-4c61-4101-a92d-638d421057b8");
+const DLSS_D_OPTIONS_TYPE: Guid = guid("0ad87504-774e-4bf3-9633-a44d1f7f9cb8");
+const DLSS_G_OPTIONS_TYPE: Guid = guid("fac5f1cb-2dfd-4f36-a1e6-3a9e865256c5");
 
 static REQUIRED_DLSS_TAGS: [u32; 4] = [
     K_BUFFER_TYPE_DEPTH,
@@ -65,6 +87,19 @@ static REQUIRED_DLSS_TAGS: [u32; 4] = [
     K_BUFFER_TYPE_SCALING_INPUT_COLOR,
     K_BUFFER_TYPE_SCALING_OUTPUT_COLOR,
 ];
+
+static REQUIRED_DLSS_RR_TAGS: [u32; 8] = [
+    K_BUFFER_TYPE_DEPTH,
+    K_BUFFER_TYPE_MOTION_VECTORS,
+    K_BUFFER_TYPE_SCALING_INPUT_COLOR,
+    K_BUFFER_TYPE_SCALING_OUTPUT_COLOR,
+    K_BUFFER_TYPE_ALBEDO,
+    K_BUFFER_TYPE_SPECULAR_ALBEDO,
+    K_BUFFER_TYPE_NORMALS,
+    K_BUFFER_TYPE_ROUGHNESS,
+];
+
+static REQUIRED_DLSS_G_TAGS: [u32; 2] = [K_BUFFER_TYPE_DEPTH, K_BUFFER_TYPE_MOTION_VECTORS];
 
 pub static EXPORTS: &[crate::Export] = exports![
     slInit, slShutdown, slIsFeatureSupported, slIsFeatureLoaded, slSetFeatureLoaded, slEvaluateFeature,
@@ -212,6 +247,105 @@ struct SlDlssState {
     estimated_vram_usage_in_bytes: u64,
 }
 
+/// `sl::DLSSDOptions` (`sl_dlss_d.h`, `kStructVersion3`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SlDlssDOptionsV1 {
+    base: SlBaseStructure,
+    mode: u32,
+    output_width: u32,
+    output_height: u32,
+    sharpness: f32,
+    pre_exposure: f32,
+    exposure_scale: f32,
+    color_buffers_hdr: u8,
+    indicator_invert_axis_x: u8,
+    indicator_invert_axis_y: u8,
+    _pad0: u8,
+    normal_roughness_mode: u32,
+    world_to_camera_view: [f32; 16],
+    camera_view_to_world: [f32; 16],
+    alpha_upscaling_enabled: u8,
+    _pad1: [u8; 3],
+    dlaa_preset: u32,
+    quality_preset: u32,
+    balanced_preset: u32,
+    performance_preset: u32,
+    ultra_performance_preset: u32,
+    ultra_quality_preset: u32,
+}
+
+/// `sl::DLSSDOptimalSettings` (`sl_dlss_d.h`, `kStructVersion1`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SlDlssDOptimalSettings {
+    base: SlBaseStructure,
+    optimal_render_width: u32,
+    optimal_render_height: u32,
+    optimal_sharpness: f32,
+    render_width_min: u32,
+    render_height_min: u32,
+    render_width_max: u32,
+    render_height_max: u32,
+}
+
+/// `sl::DLSSDState` (`sl_dlss_d.h`, `kStructVersion1`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SlDlssDState {
+    base: SlBaseStructure,
+    estimated_vram_usage_in_bytes: u64,
+}
+
+/// `sl::DLSSGOptions` (`sl_dlss_g.h`, `kStructVersion5`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SlDlssGOptionsV1 {
+    base: SlBaseStructure,
+    mode: u32,
+    num_frames_to_generate: u32,
+    flags: u32,
+    dynamic_res_width: u32,
+    dynamic_res_height: u32,
+    num_back_buffers: u32,
+    mvec_depth_width: u32,
+    mvec_depth_height: u32,
+    color_width: u32,
+    color_height: u32,
+    color_buffer_format: u32,
+    mvec_buffer_format: u32,
+    depth_buffer_format: u32,
+    hudless_buffer_format: u32,
+    ui_buffer_format: u32,
+    _pad0: u32,
+    on_error_callback: *const c_void,
+    b_reserved15: u8,
+    _pad1: [u8; 3],
+    queue_parallelism_mode: u32,
+    enable_user_interface_recomposition: u8,
+    _pad2: [u8; 3],
+    dynamic_target_frame_rate: f32,
+}
+
+/// `sl::DLSSGState` (`sl_dlss_g.h`, `kStructVersion4`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SlDlssGState {
+    base: SlBaseStructure,
+    estimated_vram_usage_in_bytes: u64,
+    status: u32,
+    min_width_or_height: u32,
+    num_frames_actually_presented: u32,
+    num_frames_to_generate_max: u32,
+    b_reserved4: u8,
+    b_is_vsync_support_available: u8,
+    _pad0: [u8; 6],
+    inputs_processing_completion_fence: *mut c_void,
+    last_present_inputs_processing_completion_fence_value: u64,
+    b_is_dynamic_mfg_supported: u8,
+    _pad1: [u8; 7],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SlConstantsV1 {
@@ -283,6 +417,36 @@ const _: () = {
     assert!(std::mem::size_of::<SlDlssOptionsV1>() == 0x58);
     assert!(std::mem::offset_of!(SlDlssOptimalSettings, optimal_render_width) == 0x20);
     assert!(std::mem::offset_of!(SlDlssState, estimated_vram_usage_in_bytes) == 0x20);
+    assert!(std::mem::size_of::<SlDlssDOptionsV1>() == 0xE0);
+    assert!(std::mem::offset_of!(SlDlssDOptionsV1, color_buffers_hdr) == 0x38);
+    assert!(std::mem::offset_of!(SlDlssDOptionsV1, normal_roughness_mode) == 0x3C);
+    assert!(std::mem::offset_of!(SlDlssDOptionsV1, world_to_camera_view) == 0x40);
+    assert!(std::mem::offset_of!(SlDlssDOptionsV1, camera_view_to_world) == 0x80);
+    assert!(std::mem::offset_of!(SlDlssDOptionsV1, alpha_upscaling_enabled) == 0xC0);
+    assert!(std::mem::offset_of!(SlDlssDOptionsV1, dlaa_preset) == 0xC4);
+    assert!(std::mem::offset_of!(SlDlssDOptionsV1, ultra_quality_preset) == 0xD8);
+    assert!(std::mem::size_of::<SlDlssDOptimalSettings>() == 0x40);
+    assert!(std::mem::offset_of!(SlDlssDOptimalSettings, optimal_render_width) == 0x20);
+    assert!(std::mem::size_of::<SlDlssDState>() == 0x28);
+    assert!(std::mem::offset_of!(SlDlssDState, estimated_vram_usage_in_bytes) == 0x20);
+    assert!(std::mem::size_of::<SlDlssGOptionsV1>() == 0x78);
+    assert!(std::mem::offset_of!(SlDlssGOptionsV1, mode) == 0x20);
+    assert!(std::mem::offset_of!(SlDlssGOptionsV1, flags) == 0x28);
+    assert!(std::mem::offset_of!(SlDlssGOptionsV1, color_height) == 0x44);
+    assert!(std::mem::offset_of!(SlDlssGOptionsV1, on_error_callback) == 0x60);
+    assert!(std::mem::offset_of!(SlDlssGOptionsV1, b_reserved15) == 0x68);
+    assert!(std::mem::offset_of!(SlDlssGOptionsV1, queue_parallelism_mode) == 0x6C);
+    assert!(std::mem::offset_of!(SlDlssGOptionsV1, enable_user_interface_recomposition) == 0x70);
+    assert!(std::mem::offset_of!(SlDlssGOptionsV1, dynamic_target_frame_rate) == 0x74);
+    assert!(std::mem::size_of::<SlDlssGState>() == 0x58);
+    assert!(std::mem::offset_of!(SlDlssGState, estimated_vram_usage_in_bytes) == 0x20);
+    assert!(std::mem::offset_of!(SlDlssGState, status) == 0x28);
+    assert!(std::mem::offset_of!(SlDlssGState, num_frames_to_generate_max) == 0x34);
+    assert!(std::mem::offset_of!(SlDlssGState, b_reserved4) == 0x38);
+    assert!(std::mem::offset_of!(SlDlssGState, b_is_vsync_support_available) == 0x39);
+    assert!(std::mem::offset_of!(SlDlssGState, inputs_processing_completion_fence) == 0x40);
+    assert!(std::mem::offset_of!(SlDlssGState, last_present_inputs_processing_completion_fence_value) == 0x48);
+    assert!(std::mem::offset_of!(SlDlssGState, b_is_dynamic_mfg_supported) == 0x50);
     assert!(std::mem::offset_of!(SlConstantsV1, jitter_offset) == 0x160);
     assert!(std::mem::offset_of!(SlConstantsV1, mvec_scale) == 0x168);
     assert!(std::mem::offset_of!(SlConstantsV1, depth_inverted) == 0x1BC);
@@ -352,6 +516,8 @@ struct DlssOpts {
     exposure_scale: f32,
     color_buffers_hdr: bool,
     use_auto_exposure: bool,
+    alpha_upscaling_enabled: bool,
+    render_preset: u32,
 }
 
 impl Default for DlssOpts {
@@ -364,8 +530,84 @@ impl Default for DlssOpts {
             exposure_scale: 1.0,
             color_buffers_hdr: true,
             use_auto_exposure: false,
+            alpha_upscaling_enabled: false,
+            render_preset: 0,
         }
     }
+}
+
+/// Parsed `sl::DLSSDOptions` (DLSS Ray Reconstruction / DLSS 4.5 presets).
+#[derive(Clone, Copy)]
+struct DlssDOpts {
+    mode: u32,
+    output_width: u32,
+    output_height: u32,
+    pre_exposure: f32,
+    exposure_scale: f32,
+    color_buffers_hdr: bool,
+    normal_roughness_mode: u32,
+    world_to_camera_view: [f32; 16],
+    camera_view_to_world: [f32; 16],
+    alpha_upscaling_enabled: bool,
+}
+
+impl Default for DlssDOpts {
+    fn default() -> Self {
+        Self {
+            mode: 3, // eMaxQuality
+            output_width: 0,
+            output_height: 0,
+            pre_exposure: 1.0,
+            exposure_scale: 1.0,
+            color_buffers_hdr: true,
+            normal_roughness_mode: 0,
+            world_to_camera_view: identity_matrix(),
+            camera_view_to_world: identity_matrix(),
+            alpha_upscaling_enabled: false,
+        }
+    }
+}
+
+/// Parsed `sl::DLSSGOptions` (DLSS Frame Generation / DLSS 4.5 dynamic MFG).
+#[derive(Clone, Copy)]
+struct DlssGOpts {
+    mode: u32,
+    num_frames_to_generate: u32,
+    flags: u32,
+    dynamic_res_width: u32,
+    dynamic_res_height: u32,
+    num_back_buffers: u32,
+    mvec_depth_width: u32,
+    mvec_depth_height: u32,
+    color_width: u32,
+    color_height: u32,
+    enable_user_interface_recomposition: bool,
+    dynamic_target_frame_rate: f32,
+}
+
+impl Default for DlssGOpts {
+    fn default() -> Self {
+        Self {
+            mode: 0, // eOff
+            num_frames_to_generate: 1,
+            flags: 0,
+            dynamic_res_width: 0,
+            dynamic_res_height: 0,
+            num_back_buffers: 0,
+            mvec_depth_width: 0,
+            mvec_depth_height: 0,
+            color_width: 0,
+            color_height: 0,
+            enable_user_interface_recomposition: false,
+            dynamic_target_frame_rate: 0.0,
+        }
+    }
+}
+
+fn identity_matrix() -> [f32; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ]
 }
 
 #[derive(Clone, Copy, Default)]
@@ -376,25 +618,34 @@ struct SlConsts {
     camera_motion_included: Option<bool>,
     reset: bool,
     motion_vectors_jittered: bool,
-    camera_near: Option<f32>,
-    camera_far: Option<f32>,
+    camera_near: f32,
+    camera_far: f32,
+    camera_fov: f32,
+    camera_aspect_ratio: f32,
+    camera_near_opt: Option<f32>,
+    camera_far_opt: Option<f32>,
     camera_fov_deg: Option<f32>,
 }
 
 #[derive(Default)]
 struct ViewportState {
     opts: DlssOpts,
+    dlssd_opts: DlssDOpts,
+    dlssg_opts: DlssGOpts,
     tags: HashMap<u32, TaggedBuf>,
     volatile_snapshots: HashMap<u32, SnapshotRing>,
     consts_by_frame: HashMap<u32, SlConsts>,
     latest_consts: Option<SlConsts>,
     first_eval: bool,
     logged_first_eval: bool,
+    last_dlssg_ns: u64,
 }
 
 struct SlState {
     render_api: u32,
     dlss_loaded: bool,
+    dlss_g_loaded: bool,
+    dlss_rr_loaded: bool,
     viewports: HashMap<u32, ViewportState>,
 }
 
@@ -403,6 +654,8 @@ impl Default for SlState {
         Self {
             render_api: RENDER_API_D3D12,
             dlss_loaded: true,
+            dlss_g_loaded: true,
+            dlss_rr_loaded: true,
             viewports: HashMap::new(),
         }
     }
@@ -411,10 +664,17 @@ impl Default for SlState {
 /// Namespace tag separating Streamline viewport temporal-scaler histories from
 /// other upscaler bridges (`0` = shared default context).
 const STREAMLINE_CONTEXT_TAG: u64 = 0x534C_0000_0000_0000;
+/// Separate history namespace for `kFeatureDLSS_G` frame interpolators.
+const STREAMLINE_FG_CONTEXT_TAG: u64 = 0x534C_4700_0000_0000;
 
 #[inline]
 fn streamline_context_id(vp_id: u32) -> u64 {
     STREAMLINE_CONTEXT_TAG | (vp_id as u64)
+}
+
+#[inline]
+fn streamline_fg_context_id(vp_id: u32) -> u64 {
+    STREAMLINE_FG_CONTEXT_TAG | (vp_id as u64)
 }
 
 static STATE: OnceLock<Mutex<SlState>> = OnceLock::new();
@@ -451,6 +711,22 @@ fn is_valid_sl_float(v: f32) -> bool {
 
 fn dlss_supported_for_api(render_api: u32) -> bool {
     render_api == RENDER_API_D3D12
+}
+
+/// True for Streamline features backed by this builtin's MetalFX bridges on D3D12:
+/// DLSS Super Resolution (0), DLSS Frame Generation (1000), DLSS Ray Reconstruction (1001).
+fn feature_supported_for_api(feature: u32, render_api: u32) -> bool {
+    matches!(feature, K_FEATURE_DLSS | K_FEATURE_DLSS_G | K_FEATURE_DLSS_RR)
+        && dlss_supported_for_api(render_api)
+}
+
+fn dlss_feature_loaded(st: &SlState, feature: u32) -> Option<bool> {
+    match feature {
+        K_FEATURE_DLSS => Some(st.dlss_loaded),
+        K_FEATURE_DLSS_G => Some(st.dlss_g_loaded),
+        K_FEATURE_DLSS_RR => Some(st.dlss_rr_loaded),
+        _ => None,
+    }
 }
 
 fn dlss_mode_scale(mode: u32) -> Option<f32> {
@@ -522,6 +798,20 @@ unsafe fn read_dlss_options(ptr: *const c_void) -> DlssOpts {
     } else {
         false
     };
+    let alpha_upscaling_enabled = if ver >= 3 {
+        std::ptr::read_unaligned((ptr as *const u8).add(0x55)) == SL_BOOL_TRUE
+    } else {
+        false
+    };
+    let render_preset = match raw.mode {
+        1 => raw.performance_preset,
+        2 => raw.balanced_preset,
+        3 => raw.quality_preset,
+        4 => raw.ultra_performance_preset,
+        5 => raw.ultra_quality_preset,
+        6 => raw.dlaa_preset,
+        _ => 0,
+    };
     DlssOpts {
         mode: raw.mode,
         output_width: if raw.output_width == u32::MAX { 0 } else { raw.output_width },
@@ -538,6 +828,70 @@ unsafe fn read_dlss_options(ptr: *const c_void) -> DlssOpts {
         },
         color_buffers_hdr: raw.color_buffers_hdr != SL_BOOL_FALSE,
         use_auto_exposure,
+        alpha_upscaling_enabled,
+        render_preset,
+    }
+}
+
+unsafe fn read_dlssd_options(ptr: *const c_void) -> DlssDOpts {
+    let raw = std::ptr::read_unaligned(ptr as *const SlDlssDOptionsV1);
+    let mut w2c = [0.0f32; 16];
+    let mut c2w = [0.0f32; 16];
+    for i in 0..16 {
+        w2c[i] = if is_valid_sl_float(raw.world_to_camera_view[i]) {
+            raw.world_to_camera_view[i]
+        } else {
+            0.0
+        };
+        c2w[i] = if is_valid_sl_float(raw.camera_view_to_world[i]) {
+            raw.camera_view_to_world[i]
+        } else {
+            0.0
+        };
+    }
+    DlssDOpts {
+        mode: raw.mode,
+        output_width: if raw.output_width == u32::MAX { 0 } else { raw.output_width },
+        output_height: if raw.output_height == u32::MAX { 0 } else { raw.output_height },
+        pre_exposure: if is_valid_sl_float(raw.pre_exposure) && raw.pre_exposure > 0.0 {
+            raw.pre_exposure
+        } else {
+            1.0
+        },
+        exposure_scale: if is_valid_sl_float(raw.exposure_scale) && raw.exposure_scale > 0.0 {
+            raw.exposure_scale
+        } else {
+            1.0
+        },
+        color_buffers_hdr: raw.color_buffers_hdr != SL_BOOL_FALSE,
+        normal_roughness_mode: raw.normal_roughness_mode,
+        world_to_camera_view: w2c,
+        camera_view_to_world: c2w,
+        alpha_upscaling_enabled: raw.alpha_upscaling_enabled == SL_BOOL_TRUE,
+    }
+}
+
+unsafe fn read_dlssg_options(ptr: *const c_void) -> DlssGOpts {
+    let raw = std::ptr::read_unaligned(ptr as *const SlDlssGOptionsV1);
+    DlssGOpts {
+        mode: raw.mode,
+        num_frames_to_generate: raw.num_frames_to_generate.max(1),
+        flags: raw.flags,
+        dynamic_res_width: if raw.dynamic_res_width == u32::MAX { 0 } else { raw.dynamic_res_width },
+        dynamic_res_height: if raw.dynamic_res_height == u32::MAX { 0 } else { raw.dynamic_res_height },
+        num_back_buffers: raw.num_back_buffers,
+        mvec_depth_width: raw.mvec_depth_width,
+        mvec_depth_height: raw.mvec_depth_height,
+        color_width: raw.color_width,
+        color_height: raw.color_height,
+        enable_user_interface_recomposition: raw.enable_user_interface_recomposition == SL_BOOL_TRUE,
+        dynamic_target_frame_rate: if is_valid_sl_float(raw.dynamic_target_frame_rate)
+            && raw.dynamic_target_frame_rate >= 0.0
+        {
+            raw.dynamic_target_frame_rate
+        } else {
+            0.0
+        },
     }
 }
 
@@ -561,8 +915,30 @@ unsafe fn read_sl_constants(ptr: *const c_void) -> SlConsts {
         camera_motion_included,
         reset: raw.reset == SL_BOOL_TRUE,
         motion_vectors_jittered: raw.motion_vectors_jittered == SL_BOOL_TRUE,
-        camera_near: is_valid_sl_float(raw.camera_near).then_some(raw.camera_near),
-        camera_far: is_valid_sl_float(raw.camera_far).then_some(raw.camera_far),
+        camera_near: if is_valid_sl_float(raw.camera_near) && raw.camera_near > 0.0 {
+            raw.camera_near
+        } else {
+            0.1
+        },
+        camera_far: if is_valid_sl_float(raw.camera_far) && raw.camera_far > 0.0 {
+            raw.camera_far
+        } else {
+            1000.0
+        },
+        camera_fov: if is_valid_sl_float(raw.camera_fov) && raw.camera_fov > 0.0 {
+            raw.camera_fov
+        } else {
+            60.0
+        },
+        camera_aspect_ratio: if is_valid_sl_float(raw.camera_aspect_ratio)
+            && raw.camera_aspect_ratio > 0.0
+        {
+            raw.camera_aspect_ratio
+        } else {
+            16.0 / 9.0
+        },
+        camera_near_opt: is_valid_sl_float(raw.camera_near).then_some(raw.camera_near),
+        camera_far_opt: is_valid_sl_float(raw.camera_far).then_some(raw.camera_far),
         camera_fov_deg: (is_valid_sl_float(raw.camera_fov) && raw.camera_fov > 0.05)
             .then(|| if raw.camera_fov <= std::f32::consts::PI { raw.camera_fov.to_degrees() } else { raw.camera_fov }),
     }
@@ -604,6 +980,7 @@ fn feature_name(f: u32) -> String {
         1001 => "DLSS_RR",
         1002 => "NvPerf",
         1003 => "DirectSR",
+        1004 => "DLSS_NR",
         9999 => "ImGUI",
         u32::MAX => "Common",
         _ => "",
@@ -711,12 +1088,193 @@ unsafe extern "win64" fn sl_dlss_get_state(
 }
 
 // ---------------------------------------------------------------------------
+// DLSS Ray Reconstruction feature functions (`kFeatureDLSS_RR`, 1001)
+// ---------------------------------------------------------------------------
+
+unsafe extern "win64" fn sl_dlssd_get_optimal_settings(
+    options: *const c_void,
+    settings: *mut c_void,
+) -> i32 {
+    if options.is_null() || settings.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let opts = read_dlssd_options(options);
+    let (opt_w, opt_h, min_w, min_h, max_w, max_h) =
+        compute_optimal_settings(opts.mode, opts.output_width, opts.output_height);
+    let base = std::ptr::read_unaligned(settings as *const SlBaseStructure);
+    std::ptr::write_unaligned(
+        settings as *mut SlDlssDOptimalSettings,
+        SlDlssDOptimalSettings {
+            base,
+            optimal_render_width: opt_w,
+            optimal_render_height: opt_h,
+            optimal_sharpness: 0.0,
+            render_width_min: min_w,
+            render_height_min: min_h,
+            render_width_max: max_w,
+            render_height_max: max_h,
+        },
+    );
+    OK
+}
+
+unsafe extern "win64" fn sl_dlssd_set_options(
+    viewport: *const c_void,
+    options: *const c_void,
+) -> i32 {
+    if viewport.is_null() || options.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let vp_id = read_viewport_id(viewport);
+    let opts = read_dlssd_options(options);
+    let mut st = state().lock().unwrap();
+    let vp = st.viewports.entry(vp_id).or_insert_with(|| ViewportState {
+        first_eval: true,
+        ..Default::default()
+    });
+    if vp.dlssd_opts.mode != opts.mode
+        || vp.dlssd_opts.output_width != opts.output_width
+        || vp.dlssd_opts.output_height != opts.output_height
+    {
+        vp.first_eval = true;
+    }
+    vp.dlssd_opts = opts;
+    log::info!(
+        target: "d3d",
+        "slDLSSDSetOptions(vp={vp_id}): mode={} out={}x{} hdr={} pre_exp={:.3} exp_scale={:.3} normal_roughness_mode={} alpha_upscale={}",
+        opts.mode,
+        opts.output_width,
+        opts.output_height,
+        opts.color_buffers_hdr,
+        opts.pre_exposure,
+        opts.exposure_scale,
+        opts.normal_roughness_mode,
+        opts.alpha_upscaling_enabled,
+    );
+    OK
+}
+
+unsafe extern "win64" fn sl_dlssd_get_state(
+    viewport: *const c_void,
+    out_state: *mut c_void,
+) -> i32 {
+    if viewport.is_null() || out_state.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let vp_id = read_viewport_id(viewport);
+    let est_bytes = {
+        let st = state().lock().unwrap();
+        let (w, h) = st
+            .viewports
+            .get(&vp_id)
+            .map(|v| (v.dlssd_opts.output_width.max(1920), v.dlssd_opts.output_height.max(1080)))
+            .unwrap_or((1920, 1080));
+        (w as u64) * (h as u64) * 20
+    };
+    let base = std::ptr::read_unaligned(out_state as *const SlBaseStructure);
+    std::ptr::write_unaligned(
+        out_state as *mut SlDlssDState,
+        SlDlssDState {
+            base,
+            estimated_vram_usage_in_bytes: est_bytes,
+        },
+    );
+    OK
+}
+
+// ---------------------------------------------------------------------------
+// DLSS Frame Generation feature functions (`kFeatureDLSS_G`, 1000)
+// ---------------------------------------------------------------------------
+
+unsafe extern "win64" fn sl_dlssg_set_options(
+    viewport: *const c_void,
+    options: *const c_void,
+) -> i32 {
+    if viewport.is_null() || options.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let vp_id = read_viewport_id(viewport);
+    let opts = read_dlssg_options(options);
+    let mut st = state().lock().unwrap();
+    let vp = st.viewports.entry(vp_id).or_insert_with(|| ViewportState {
+        first_eval: true,
+        ..Default::default()
+    });
+    vp.dlssg_opts = opts;
+    vp.last_dlssg_ns = 0;
+    log::info!(
+        target: "d3d",
+        "slDLSSGSetOptions(vp={vp_id}): mode={} frames_to_generate={} flags={:#x} dynamic_res={}x{} back_buffers={} dynamic_target_fps={:.1} ui_recomp={}",
+        opts.mode,
+        opts.num_frames_to_generate,
+        opts.flags,
+        opts.dynamic_res_width,
+        opts.dynamic_res_height,
+        opts.num_back_buffers,
+        opts.dynamic_target_frame_rate,
+        opts.enable_user_interface_recomposition,
+    );
+    OK
+}
+
+unsafe extern "win64" fn sl_dlssg_get_state(
+    viewport: *const c_void,
+    out_state: *mut c_void,
+    options: *const c_void,
+) -> i32 {
+    if viewport.is_null() || out_state.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let vp_id = read_viewport_id(viewport);
+    let req_opts = if options.is_null() { None } else { Some(read_dlssg_options(options)) };
+    let (w, h) = {
+        let st = state().lock().unwrap();
+        let vp = st.viewports.get(&vp_id);
+        let (ow, oh) = vp
+            .map(|v| {
+                (
+                    v.opts.output_width.max(v.dlssg_opts.color_width).max(1920),
+                    v.opts.output_height.max(v.dlssg_opts.color_height).max(1080),
+                )
+            })
+            .unwrap_or((1920, 1080));
+        (ow, oh)
+    };
+    let request_estimate = req_opts.is_some_and(|o| (o.flags & (1 << 2)) != 0);
+    let est_bytes = if request_estimate { (w as u64) * (h as u64) * 32 } else { 0 };
+    let base = std::ptr::read_unaligned(out_state as *const SlBaseStructure);
+    std::ptr::write_unaligned(
+        out_state as *mut SlDlssGState,
+        SlDlssGState {
+            base,
+            estimated_vram_usage_in_bytes: est_bytes,
+            status: 0, // eOk
+            min_width_or_height: 64,
+            num_frames_actually_presented: 0,
+            num_frames_to_generate_max: 1,
+            b_reserved4: SL_BOOL_FALSE,
+            b_is_vsync_support_available: SL_BOOL_TRUE,
+            _pad0: [0; 6],
+            inputs_processing_completion_fence: std::ptr::null_mut(),
+            last_present_inputs_processing_completion_fence_value: 0,
+            // We generate a single interpolated frame per evaluation; dynamic MFG
+            // selection is not implemented so report it honestly.
+            b_is_dynamic_mfg_supported: SL_BOOL_FALSE,
+            _pad1: [0; 7],
+        },
+    );
+    OK
+}
+
+// ---------------------------------------------------------------------------
 // Core Streamline API exports
 // ---------------------------------------------------------------------------
 
 pub unsafe extern "win64" fn slInit(pref: *const c_void, sdk_version: u64) -> i32 {
     let mut render_api = RENDER_API_D3D12;
     let mut dlss_loaded = true;
+    let mut dlss_g_loaded = true;
+    let mut dlss_rr_loaded = true;
     if !pref.is_null() {
         let p = std::ptr::read_unaligned(pref as *const SlPreferencesPrefix);
         if p.base.struct_type == PREFERENCES_TYPE {
@@ -724,15 +1282,25 @@ pub unsafe extern "win64" fn slInit(pref: *const c_void, sdk_version: u64) -> i3
             if !p.features_to_load.is_null() && p.num_features_to_load > 0 {
                 let count = (p.num_features_to_load as usize).min(64);
                 let mut has_dlss = false;
+                let mut has_dlss_g = false;
+                let mut has_dlss_rr = false;
                 for i in 0..count {
-                    if std::ptr::read_unaligned(p.features_to_load.add(i)) == K_FEATURE_DLSS {
-                        has_dlss = true;
-                        break;
+                    match std::ptr::read_unaligned(p.features_to_load.add(i)) {
+                        K_FEATURE_DLSS => has_dlss = true,
+                        K_FEATURE_DLSS_G => has_dlss_g = true,
+                        K_FEATURE_DLSS_RR => has_dlss_rr = true,
+                        _ => {}
                     }
                 }
-                dlss_loaded = dlss_supported_for_api(render_api) && has_dlss;
+                let supported = dlss_supported_for_api(render_api);
+                dlss_loaded = supported && has_dlss;
+                dlss_g_loaded = supported && has_dlss_g;
+                dlss_rr_loaded = supported && has_dlss_rr;
             } else {
-                dlss_loaded = dlss_supported_for_api(render_api);
+                let supported = dlss_supported_for_api(render_api);
+                dlss_loaded = supported;
+                dlss_g_loaded = supported;
+                dlss_rr_loaded = supported;
             }
         }
     }
@@ -740,14 +1308,17 @@ pub unsafe extern "win64" fn slInit(pref: *const c_void, sdk_version: u64) -> i3
         let mut st = state().lock().unwrap();
         st.render_api = render_api;
         st.dlss_loaded = dlss_loaded;
+        st.dlss_g_loaded = dlss_g_loaded;
+        st.dlss_rr_loaded = dlss_rr_loaded;
         std::mem::take(&mut st.viewports)
     };
     for &vp_id in dropped_viewports.keys() {
         crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_context_id(vp_id));
+        crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_fg_context_id(vp_id));
     }
     drop(dropped_viewports);
     log::info!(
-        "sl.interposer (builtin): slInit(sdk={sdk_version:#x}, render_api={render_api}) -> eOk (kFeatureDLSS MetalFX bridge loaded={dlss_loaded})"
+        "sl.interposer (builtin): slInit(sdk={sdk_version:#x}, render_api={render_api}) -> eOk (DLSS loaded={dlss_loaded}, DLSS_G loaded={dlss_g_loaded}, DLSS_RR loaded={dlss_rr_loaded}; MetalFX bridges)"
     );
     OK
 }
@@ -756,10 +1327,13 @@ pub unsafe extern "win64" fn slShutdown() -> i32 {
     let dropped_viewports = {
         let mut st = state().lock().unwrap();
         st.dlss_loaded = false;
+        st.dlss_g_loaded = false;
+        st.dlss_rr_loaded = false;
         std::mem::take(&mut st.viewports)
     };
     for &vp_id in dropped_viewports.keys() {
         crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_context_id(vp_id));
+        crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_fg_context_id(vp_id));
     }
     drop(dropped_viewports);
     OK
@@ -767,9 +1341,16 @@ pub unsafe extern "win64" fn slShutdown() -> i32 {
 
 pub unsafe extern "win64" fn slIsFeatureSupported(feature: u32, _adapter: *const c_void) -> i32 {
     let api = state().lock().unwrap().render_api;
-    if feature == K_FEATURE_DLSS && dlss_supported_for_api(api) {
+    if feature_supported_for_api(feature, api) {
+        let path = match feature {
+            K_FEATURE_DLSS => "MetalFX temporal bridge",
+            K_FEATURE_DLSS_G => "MetalFX frame-interpolator bridge",
+            K_FEATURE_DLSS_RR => "MetalFX denoised-temporal bridge",
+            _ => "MetalFX bridge",
+        };
         log::info!(
-            "sl.interposer (builtin): slIsFeatureSupported(DLSS (0)) -> eOk (MetalFX Temporal bridge)"
+            "sl.interposer (builtin): slIsFeatureSupported({}) -> eOk ({path})",
+            feature_name(feature)
         );
         return OK;
     }
@@ -785,9 +1366,11 @@ pub unsafe extern "win64" fn slIsFeatureLoaded(feature: u32, loaded: *mut bool) 
         return ERROR_INVALID_PARAMETER;
     }
     let st = state().lock().unwrap();
-    if feature == K_FEATURE_DLSS && dlss_supported_for_api(st.render_api) {
-        std::ptr::write_unaligned(loaded, st.dlss_loaded);
-        return OK;
+    if feature_supported_for_api(feature, st.render_api) {
+        if let Some(v) = dlss_feature_loaded(&st, feature) {
+            std::ptr::write_unaligned(loaded, v);
+            return OK;
+        }
     }
     std::ptr::write_unaligned(loaded, false);
     log::debug!("slIsFeatureLoaded({}) -> not loaded", feature_name(feature));
@@ -796,8 +1379,13 @@ pub unsafe extern "win64" fn slIsFeatureLoaded(feature: u32, loaded: *mut bool) 
 
 pub unsafe extern "win64" fn slSetFeatureLoaded(feature: u32, loaded: bool) -> i32 {
     let mut st = state().lock().unwrap();
-    if feature == K_FEATURE_DLSS && dlss_supported_for_api(st.render_api) {
-        st.dlss_loaded = loaded;
+    if feature_supported_for_api(feature, st.render_api) {
+        match feature {
+            K_FEATURE_DLSS => st.dlss_loaded = loaded,
+            K_FEATURE_DLSS_G => st.dlss_g_loaded = loaded,
+            K_FEATURE_DLSS_RR => st.dlss_rr_loaded = loaded,
+            _ => {}
+        }
         return OK;
     }
     if loaded {
@@ -817,7 +1405,7 @@ pub unsafe extern "win64" fn slAllocateResources(
     vp: *const u32,
 ) -> i32 {
     let mut st = state().lock().unwrap();
-    if feature != K_FEATURE_DLSS || !dlss_supported_for_api(st.render_api) {
+    if !feature_supported_for_api(feature, st.render_api) {
         log::warn!(
             "sl.interposer (builtin): slAllocateResources({}) on an unsupported feature",
             feature_name(feature)
@@ -834,15 +1422,13 @@ pub unsafe extern "win64" fn slAllocateResources(
 }
 
 pub unsafe extern "win64" fn slFreeResources(feature: u32, vp: *const u32) -> i32 {
-    let dropped = if feature == K_FEATURE_DLSS {
+    if matches!(feature, K_FEATURE_DLSS | K_FEATURE_DLSS_G | K_FEATURE_DLSS_RR) {
         let vp_id = read_viewport_id(vp as *const c_void);
         crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_context_id(vp_id));
+        crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_fg_context_id(vp_id));
         let mut st = state().lock().unwrap();
-        st.viewports.remove(&vp_id)
-    } else {
-        None
-    };
-    drop(dropped);
+        drop(st.viewports.remove(&vp_id));
+    }
     log::debug!("slFreeResources({})", feature_name(feature));
     OK
 }
@@ -1002,13 +1588,18 @@ pub unsafe extern "win64" fn slGetFeatureRequirements(feature: u32, req: *mut c_
         return ERROR_INVALID_PARAMETER;
     }
     let api = state().lock().unwrap().render_api;
-    if feature != K_FEATURE_DLSS || !dlss_supported_for_api(api) {
+    if !feature_supported_for_api(feature, api) {
         log::info!(
             "sl.interposer (builtin): slGetFeatureRequirements({}) -> eErrorFeatureNotSupported",
             feature_name(feature)
         );
         return ERROR_FEATURE_NOT_SUPPORTED;
     }
+    let tags: &'static [u32] = match feature {
+        K_FEATURE_DLSS_G => &REQUIRED_DLSS_G_TAGS,
+        K_FEATURE_DLSS_RR => &REQUIRED_DLSS_RR_TAGS,
+        _ => &REQUIRED_DLSS_TAGS,
+    };
     let base = std::ptr::read_unaligned(req as *const SlBaseStructure);
     std::ptr::write_unaligned(
         req as *mut SlFeatureRequirementsPrefix,
@@ -1017,8 +1608,8 @@ pub unsafe extern "win64" fn slGetFeatureRequirements(feature: u32, req: *mut c_
             flags: FEATURE_REQ_D3D12_SUPPORTED,
             max_num_cpu_threads: 0,
             max_num_viewports: 16,
-            num_required_tags: REQUIRED_DLSS_TAGS.len() as u32,
-            required_tags: REQUIRED_DLSS_TAGS.as_ptr(),
+            num_required_tags: tags.len() as u32,
+            required_tags: tags.as_ptr(),
             os_version_detected: SlVersion { major: 10, minor: 0, build: 19045 },
             os_version_required: SlVersion { major: 10, minor: 0, build: 19041 },
             driver_version_detected: SlVersion { major: 560, minor: 0, build: 0 },
@@ -1033,7 +1624,7 @@ pub unsafe extern "win64" fn slGetFeatureVersion(feature: u32, ver: *mut c_void)
         return ERROR_INVALID_PARAMETER;
     }
     let api = state().lock().unwrap().render_api;
-    if feature != K_FEATURE_DLSS || !dlss_supported_for_api(api) {
+    if !feature_supported_for_api(feature, api) {
         log::info!(
             "sl.interposer (builtin): slGetFeatureVersion({}) -> eErrorFeatureNotSupported",
             feature_name(feature)
@@ -1045,7 +1636,7 @@ pub unsafe extern "win64" fn slGetFeatureVersion(feature: u32, ver: *mut c_void)
         ver as *mut SlFeatureVersion,
         SlFeatureVersion {
             base,
-            version_sl: SlVersion { major: 2, minor: 7, build: 2 },
+            version_sl: SlVersion { major: 2, minor: 14, build: 16 },
             version_ngx: SlVersion { major: 3, minor: 7, build: 0 },
         },
     );
@@ -1060,7 +1651,9 @@ pub unsafe extern "win64" fn slEvaluateFeature(
     cmd: *mut c_void,
 ) -> i32 {
     let api = state().lock().unwrap().render_api;
-    if feature != K_FEATURE_DLSS || !dlss_supported_for_api(api) {
+    if !matches!(feature, K_FEATURE_DLSS | K_FEATURE_DLSS_G | K_FEATURE_DLSS_RR)
+        || !dlss_supported_for_api(api)
+    {
         log::warn!(
             "sl.interposer (builtin): slEvaluateFeature({}) on an unsupported feature",
             feature_name(feature)
@@ -1069,10 +1662,12 @@ pub unsafe extern "win64" fn slEvaluateFeature(
     }
 
     // Parse inputs[] array + chained `.next` structures (ViewportHandle, local ResourceTags,
-    // optional local DLSSOptions / Constants).
+    // optional local DLSSOptions / DLSSDOptions / DLSSGOptions / Constants).
     let mut vp_id = 0u32;
     let mut local_tags: HashMap<u32, Option<TaggedBuf>> = HashMap::new();
     let mut local_opts: Option<DlssOpts> = None;
+    let mut local_dlssd: Option<DlssDOpts> = None;
+    let mut local_dlssg: Option<DlssGOpts> = None;
     let mut local_consts: Option<SlConsts> = None;
 
     if !inputs.is_null() && n > 0 {
@@ -1090,6 +1685,10 @@ pub unsafe extern "win64" fn slEvaluateFeature(
                     local_tags.insert(bt, buf);
                 } else if hdr.struct_type == DLSS_OPTIONS_TYPE {
                     local_opts = Some(read_dlss_options(cur as *const c_void));
+                } else if hdr.struct_type == DLSS_D_OPTIONS_TYPE {
+                    local_dlssd = Some(read_dlssd_options(cur as *const c_void));
+                } else if hdr.struct_type == DLSS_G_OPTIONS_TYPE {
+                    local_dlssg = Some(read_dlssg_options(cur as *const c_void));
                 } else if hdr.struct_type == CONSTANTS_TYPE {
                     local_consts = Some(read_sl_constants(cur as *const c_void));
                 }
@@ -1100,7 +1699,7 @@ pub unsafe extern "win64" fn slEvaluateFeature(
 
     let frame_idx = read_frame_index(frame);
     let cur_epoch = crate::present::present_count();
-    let (opts, consts, mut tags, first_eval, should_log) = {
+    let (opts, opts_d, opts_g, consts, mut tags, first_eval, should_log, last_g_ns) = {
         let mut st = state().lock().unwrap();
         let entry = st.viewports.entry(vp_id).or_insert_with(|| ViewportState {
             first_eval: true,
@@ -1112,6 +1711,8 @@ pub unsafe extern "win64" fn slEvaluateFeature(
             b.lifecycle == LIFECYCLE_VALID_UNTIL_EVALUATE || b.present_epoch == cur_epoch
         });
         let opts = local_opts.unwrap_or(entry.opts);
+        let opts_d = local_dlssd.unwrap_or(entry.dlssd_opts);
+        let opts_g = local_dlssg.unwrap_or(entry.dlssg_opts);
         let consts = local_consts
             .or_else(|| entry.consts_by_frame.get(&frame_idx).copied())
             .or(entry.latest_consts)
@@ -1121,10 +1722,22 @@ pub unsafe extern "win64" fn slEvaluateFeature(
         // before returning to the caller.
         let snapshot = entry.tags.clone();
         entry.tags.retain(|_, b| b.lifecycle != LIFECYCLE_VALID_UNTIL_EVALUATE);
-        (opts, consts, snapshot, entry.first_eval, !entry.logged_first_eval)
+        (
+            opts,
+            opts_d,
+            opts_g,
+            consts,
+            snapshot,
+            entry.first_eval,
+            !entry.logged_first_eval,
+            entry.last_dlssg_ns,
+        )
     };
 
-    if opts.mode == 0 {
+    if (feature == K_FEATURE_DLSS && opts.mode == 0)
+        || (feature == K_FEATURE_DLSS_RR && opts_d.mode == 0)
+        || (feature == K_FEATURE_DLSS_G && opts_g.mode == 0)
+    {
         // DLSSMode::eOff -> no-op.
         return OK;
     }
@@ -1140,116 +1753,453 @@ pub unsafe extern "win64" fn slEvaluateFeature(
         }
     }
 
-    let Some(color_in) = tags.get(&K_BUFFER_TYPE_SCALING_INPUT_COLOR).copied() else {
-        return ERROR_INVALID_PARAMETER;
-    };
-    let Some(color_out) = tags.get(&K_BUFFER_TYPE_SCALING_OUTPUT_COLOR).copied() else {
-        return ERROR_INVALID_PARAMETER;
-    };
-    let depth = tags.get(&K_BUFFER_TYPE_DEPTH).copied();
-    let mvec = tags.get(&K_BUFFER_TYPE_MOTION_VECTORS).copied();
-    let exposure = tags.get(&K_BUFFER_TYPE_EXPOSURE).copied();
-    let reactive = tags
-        .get(&K_BUFFER_TYPE_REACTIVE_MASK_HINT)
-        .or_else(|| tags.get(&K_BUFFER_TYPE_BIAS_CURRENT_COLOR_HINT))
-        .copied();
+    if feature == K_FEATURE_DLSS {
+        let Some(color_in) = tags.get(&K_BUFFER_TYPE_SCALING_INPUT_COLOR).copied() else {
+            return ERROR_INVALID_PARAMETER;
+        };
+        let Some(color_out) = tags.get(&K_BUFFER_TYPE_SCALING_OUTPUT_COLOR).copied() else {
+            return ERROR_INVALID_PARAMETER;
+        };
+        let depth = tags.get(&K_BUFFER_TYPE_DEPTH).copied();
+        let mvec = tags.get(&K_BUFFER_TYPE_MOTION_VECTORS).copied();
+        let exposure = tags.get(&K_BUFFER_TYPE_EXPOSURE).copied();
+        let reactive = tags
+            .get(&K_BUFFER_TYPE_REACTIVE_MASK_HINT)
+            .or_else(|| tags.get(&K_BUFFER_TYPE_BIAS_CURRENT_COLOR_HINT))
+            .copied();
 
-    let has_temporal = depth.is_some() && mvec.is_some();
-    let use_temporal = crate::d3d12::cmdlist::temporal_upscale_enabled() && has_temporal;
+        let has_temporal = depth.is_some() && mvec.is_some();
+        let use_temporal = crate::d3d12::cmdlist::temporal_upscale_enabled() && has_temporal;
 
-    // `cameraMotionIncluded == eFalse` supplies object-only motion vectors and requires
-    // reconstructing camera motion from depth + `clipToPrevClip`, which MetalFX does not do.
-    // Reject honestly rather than silently feeding object-only MVs to temporal reprojection.
-    if use_temporal && consts.camera_motion_included == Some(false) {
-        log::warn!(
-            target: "d3d",
-            "slEvaluateFeature(DLSS, vp={vp_id}): cameraMotionIncluded=eFalse (object-only motion vectors) is not supported -> eErrorFeatureNotSupported"
+        // `cameraMotionIncluded == eFalse` supplies object-only motion vectors and requires
+        // reconstructing camera motion from depth + `clipToPrevClip`, which MetalFX does not do.
+        // Reject honestly rather than silently feeding object-only MVs to temporal reprojection.
+        if use_temporal && consts.camera_motion_included == Some(false) {
+            log::warn!(
+                target: "d3d",
+                "slEvaluateFeature(DLSS, vp={vp_id}): cameraMotionIncluded=eFalse (object-only motion vectors) is not supported -> eErrorFeatureNotSupported"
+            );
+            return ERROR_FEATURE_NOT_SUPPORTED;
+        }
+
+        // MetalFX applies `preExposure` directly, but does not expose a separate `exposureScale`
+        // multiplier for `exposureTexture`. Reject non-unit values honestly rather than silently
+        // running temporal accumulation with the wrong exposure normalization.
+        if use_temporal
+            && (opts.exposure_scale - 1.0).abs() > 1e-4
+            && !crate::d3d12::cmdlist::dlss45_enabled()
+        {
+            log::warn!(
+                target: "d3d",
+                "slEvaluateFeature(DLSS, vp={vp_id}): non-unit DLSSOptions::exposureScale={:.4} is not supported -> eErrorFeatureNotSupported",
+                opts.exposure_scale,
+            );
+            return ERROR_FEATURE_NOT_SUPPORTED;
+        }
+
+        if cmd.is_null() {
+            return ERROR_INVALID_PARAMETER;
+        }
+
+        let desc = build_dlss_temporal_desc(
+            vp_id,
+            color_in,
+            color_out,
+            depth,
+            mvec,
+            exposure,
+            reactive,
+            opts,
+            consts,
+            first_eval,
+            |p| crate::d3d12::cmdlist::resource_dimensions(p as *mut c_void),
         );
-        return ERROR_FEATURE_NOT_SUPPORTED;
-    }
 
-    // MetalFX applies `preExposure` directly, but does not expose a separate `exposureScale`
-    // multiplier for `exposureTexture`. Reject non-unit values honestly rather than silently
-    // running temporal accumulation with the wrong exposure normalization.
-    if use_temporal && (opts.exposure_scale - 1.0).abs() > 1e-4 {
-        log::warn!(
-            target: "d3d",
-            "slEvaluateFeature(DLSS, vp={vp_id}): non-unit DLSSOptions::exposureScale={:.4} is not supported -> eErrorFeatureNotSupported",
-            opts.exposure_scale,
+        if should_log {
+            log::info!(
+                target: "d3d",
+                "slEvaluateFeature(DLSS, vp={vp_id}): temporal={use_temporal} mode={} render={}x{} upscale={}x{} jitter=({:.3},{:.3}) mv_scale=({:.2},{:.2}) pre_exp={:.3} auto_exp={} depth_rev={} cam_mv={:?} drs={} out_res_mv={} jit_mv={} depth={} mv={} exp={} reactive={} alpha_upscale={}",
+                opts.mode,
+                desc.render_size[0],
+                desc.render_size[1],
+                desc.upscale_size[0],
+                desc.upscale_size[1],
+                desc.jitter_offset[0],
+                desc.jitter_offset[1],
+                desc.motion_vector_scale[0],
+                desc.motion_vector_scale[1],
+                desc.pre_exposure,
+                desc.auto_exposure,
+                desc.depth_reversed,
+                consts.camera_motion_included,
+                desc.dynamic_resolution,
+                desc.output_resolution_motion_vectors,
+                desc.jittered_motion_vectors,
+                depth.is_some(),
+                mvec.is_some(),
+                exposure.is_some(),
+                reactive.is_some(),
+                opts.alpha_upscaling_enabled,
+            );
+        }
+
+        let encoded = if use_temporal {
+            crate::d3d12::cmdlist::upscale_temporal(cmd, desc)
+        } else {
+            crate::d3d12::cmdlist::upscale_resources_subrect(
+                cmd,
+                desc.output,
+                desc.color,
+                desc.render_size,
+                desc.upscale_size,
+                desc.color_origin,
+                desc.output_origin,
+            )
+        };
+
+        if encoded {
+            mark_sl_eval_done(vp_id);
+            OK
+        } else {
+            ERROR_INVALID_PARAMETER
+        }
+    } else if feature == K_FEATURE_DLSS_RR {
+        let Some(color_in) = tags.get(&K_BUFFER_TYPE_SCALING_INPUT_COLOR).copied() else {
+            return ERROR_INVALID_PARAMETER;
+        };
+        let Some(color_out) = tags.get(&K_BUFFER_TYPE_SCALING_OUTPUT_COLOR).copied() else {
+            return ERROR_INVALID_PARAMETER;
+        };
+        let depth = tags
+            .get(&K_BUFFER_TYPE_DEPTH)
+            .or_else(|| tags.get(&K_BUFFER_TYPE_LINEAR_DEPTH))
+            .copied();
+        let mvec = tags.get(&K_BUFFER_TYPE_MOTION_VECTORS).copied();
+        let exposure = tags.get(&K_BUFFER_TYPE_EXPOSURE).copied();
+        let reactive = tags
+            .get(&K_BUFFER_TYPE_REACTIVE_MASK_HINT)
+            .or_else(|| tags.get(&K_BUFFER_TYPE_BIAS_CURRENT_COLOR_HINT))
+            .copied();
+        let albedo = tags.get(&K_BUFFER_TYPE_ALBEDO).copied();
+        let specular_albedo = tags.get(&K_BUFFER_TYPE_SPECULAR_ALBEDO).copied();
+        let normal = tags
+            .get(&K_BUFFER_TYPE_NORMALS)
+            .or_else(|| tags.get(&K_BUFFER_TYPE_NORMAL_ROUGHNESS))
+            .copied();
+        let roughness = tags.get(&K_BUFFER_TYPE_ROUGHNESS).copied();
+        let hit_distance = tags.get(&K_BUFFER_TYPE_SPECULAR_HIT_DISTANCE).copied();
+        let specular_mvec = tags.get(&K_BUFFER_TYPE_SPECULAR_MOTION_VECTORS).copied();
+        let overlay = tags.get(&K_BUFFER_TYPE_TRANSPARENCY_LAYER).copied();
+
+        if cmd.is_null() {
+            return ERROR_INVALID_PARAMETER;
+        }
+        let has_temporal = depth.is_some() && mvec.is_some();
+        let use_temporal = crate::d3d12::cmdlist::temporal_upscale_enabled() && has_temporal;
+        if use_temporal && consts.camera_motion_included == Some(false) {
+            log::warn!(
+                target: "d3d",
+                "slEvaluateFeature(DLSS_RR, vp={vp_id}): cameraMotionIncluded=eFalse (object-only motion vectors) is not supported -> eErrorFeatureNotSupported"
+            );
+            return ERROR_FEATURE_NOT_SUPPORTED;
+        }
+        if use_temporal && (opts_d.exposure_scale - 1.0).abs() > 1e-4 {
+            log::warn!(
+                target: "d3d",
+                "slEvaluateFeature(DLSS_RR, vp={vp_id}): non-unit DLSSDOptions::exposureScale={:.4} is not supported -> eErrorFeatureNotSupported",
+                opts_d.exposure_scale,
+            );
+            return ERROR_FEATURE_NOT_SUPPORTED;
+        }
+        let base_opts = DlssOpts {
+            mode: opts_d.mode,
+            output_width: opts_d.output_width,
+            output_height: opts_d.output_height,
+            pre_exposure: opts_d.pre_exposure,
+            exposure_scale: opts_d.exposure_scale,
+            color_buffers_hdr: opts_d.color_buffers_hdr,
+            use_auto_exposure: false,
+            alpha_upscaling_enabled: opts_d.alpha_upscaling_enabled,
+            render_preset: 0,
+        };
+        let base = build_dlss_temporal_desc(
+            vp_id,
+            color_in,
+            color_out,
+            depth,
+            mvec,
+            exposure,
+            reactive,
+            base_opts,
+            consts,
+            first_eval,
+            |p| crate::d3d12::cmdlist::resource_dimensions(p as *mut c_void),
         );
-        return ERROR_FEATURE_NOT_SUPPORTED;
-    }
-
-    if cmd.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-
-    let desc = build_dlss_temporal_desc(
-        vp_id,
-        color_in,
-        color_out,
-        depth,
-        mvec,
-        exposure,
-        reactive,
-        opts,
-        consts,
-        first_eval,
-        |p| crate::d3d12::cmdlist::resource_dimensions(p as *mut c_void),
-    );
-
-    if should_log {
-        log::info!(
-            target: "d3d",
-            "slEvaluateFeature(DLSS, vp={vp_id}): temporal={use_temporal} mode={} render={}x{} upscale={}x{} jitter=({:.3},{:.3}) mv_scale=({:.2},{:.2}) pre_exp={:.3} auto_exp={} depth_rev={} cam_mv={:?} drs={} out_res_mv={} jit_mv={} depth={} mv={} exp={} reactive={}",
-            opts.mode,
-            desc.render_size[0],
-            desc.render_size[1],
-            desc.upscale_size[0],
-            desc.upscale_size[1],
-            desc.jitter_offset[0],
-            desc.jitter_offset[1],
-            desc.motion_vector_scale[0],
-            desc.motion_vector_scale[1],
-            desc.pre_exposure,
-            desc.auto_exposure,
-            desc.depth_reversed,
-            consts.camera_motion_included,
-            desc.dynamic_resolution,
-            desc.output_resolution_motion_vectors,
-            desc.jittered_motion_vectors,
-            depth.is_some(),
-            mvec.is_some(),
-            exposure.is_some(),
-            reactive.is_some(),
+        let (output, color, render_size, upscale_size, color_origin, output_origin) = (
+            base.output,
+            base.color,
+            base.render_size,
+            base.upscale_size,
+            base.color_origin,
+            base.output_origin,
         );
-    }
-
-    let encoded = if use_temporal {
-        crate::d3d12::cmdlist::upscale_temporal(cmd, desc)
+        let denoised = build_dlss_denoised_desc(
+            base,
+            albedo,
+            specular_albedo,
+            normal,
+            roughness,
+            hit_distance,
+            overlay,
+        );
+        if should_log {
+            log::info!(
+                target: "d3d",
+                "slEvaluateFeature(DLSS_RR, vp={vp_id}): temporal={use_temporal} mode={} render={}x{} upscale={}x{} jitter=({:.3},{:.3}) mv_scale=({:.2},{:.2}) pre_exp={:.3} depth_rev={} normal_roughness_mode={} albedo={} spec_albedo={} normal={} roughness={} spec_mvec={} hit={} overlay={} w2c[15]={:.3} c2w[15]={:.3} denoised={}",
+                opts_d.mode,
+                render_size[0],
+                render_size[1],
+                upscale_size[0],
+                upscale_size[1],
+                consts.jitter_offset[0],
+                consts.jitter_offset[1],
+                denoised.base.motion_vector_scale[0],
+                denoised.base.motion_vector_scale[1],
+                opts_d.pre_exposure,
+                consts.depth_inverted,
+                opts_d.normal_roughness_mode,
+                albedo.is_some(),
+                specular_albedo.is_some(),
+                normal.is_some(),
+                roughness.is_some(),
+                specular_mvec.is_some(),
+                hit_distance.is_some(),
+                overlay.is_some(),
+                opts_d.world_to_camera_view[15],
+                opts_d.camera_view_to_world[15],
+                crate::d3d12::cmdlist::denoised_upscale_enabled(),
+            );
+        }
+        let encoded = if use_temporal {
+            crate::d3d12::cmdlist::upscale_temporal_denoised(cmd, denoised)
+        } else {
+            crate::d3d12::cmdlist::upscale_resources_subrect(
+                cmd,
+                output,
+                color,
+                render_size,
+                upscale_size,
+                color_origin,
+                output_origin,
+            )
+        };
+        if encoded {
+            mark_sl_eval_done(vp_id);
+            OK
+        } else {
+            ERROR_INVALID_PARAMETER
+        }
     } else {
-        crate::d3d12::cmdlist::upscale_resources_subrect(
-            cmd,
-            desc.output,
-            desc.color,
-            desc.render_size,
-            desc.upscale_size,
-            desc.color_origin,
-            desc.output_origin,
-        )
-    };
-
-    // Mark first evaluation complete once encoding succeeded (`eValidUntilEvaluate` tags were
-    // already consumed on entry so every return path expires them).
-    if encoded {
-        let mut st = state().lock().unwrap();
-        if let Some(entry) = st.viewports.get_mut(&vp_id) {
-            entry.first_eval = false;
-            entry.logged_first_eval = true;
+        // K_FEATURE_DLSS_G (1000): explicit evaluate path for frame interpolation.
+        let hudless = tags.get(&K_BUFFER_TYPE_HUDLESS_COLOR).copied();
+        let backbuffer = tags.get(&K_BUFFER_TYPE_BACKBUFFER).copied();
+        let scaling_in = tags.get(&K_BUFFER_TYPE_SCALING_INPUT_COLOR).copied();
+        let scaling_out = tags.get(&K_BUFFER_TYPE_SCALING_OUTPUT_COLOR).copied();
+        let color_in = hudless.or(scaling_in).or(backbuffer);
+        let color_out = scaling_out.or(backbuffer).or(scaling_in);
+        let depth = tags
+            .get(&K_BUFFER_TYPE_DEPTH)
+            .or_else(|| tags.get(&K_BUFFER_TYPE_LINEAR_DEPTH))
+            .copied();
+        let mvec = tags.get(&K_BUFFER_TYPE_MOTION_VECTORS).copied();
+        let ui = tags
+            .get(&K_BUFFER_TYPE_UI_COLOR_AND_ALPHA)
+            .or_else(|| tags.get(&K_BUFFER_TYPE_UI_ALPHA))
+            .copied();
+        let distortion = tags.get(&K_BUFFER_TYPE_BIDIRECTIONAL_DISTORTION).copied();
+        let (Some(color_in), Some(color_out), Some(depth), Some(mvec)) =
+            (color_in, color_out, depth, mvec)
+        else {
+            log::warn!(
+                target: "d3d",
+                "slEvaluateFeature(DLSS_G, vp={vp_id}): missing required color/output/depth/motion tags -> eErrorInvalidParameter"
+            );
+            return ERROR_INVALID_PARAMETER;
+        };
+        if cmd.is_null() {
+            return ERROR_INVALID_PARAMETER;
+        }
+        let now_ns = crate::hitch::now_ns();
+        let delta_time = if last_g_ns != 0 && now_ns > last_g_ns {
+            (((now_ns - last_g_ns) as f64) / 1e9).clamp(1.0 / 240.0, 0.1) as f32
+        } else {
+            1.0 / 60.0
+        };
+        let desc = build_dlssg_desc(
+            vp_id,
+            color_in,
+            color_out,
+            depth,
+            mvec,
+            ui,
+            distortion,
+            hudless.is_some(),
+            opts_g,
+            consts,
+            first_eval || last_g_ns == 0,
+            delta_time,
+            |p| crate::d3d12::cmdlist::resource_dimensions(p as *mut c_void),
+        );
+        if should_log {
+            log::info!(
+                target: "d3d",
+                "slEvaluateFeature(DLSS_G, vp={vp_id}): mode={} frames={} render={}x{} out={}x{} mv_scale=({:.2},{:.2}) jitter=({:.3},{:.3}) delta_t={:.4} depth_rev={} ui={} ui_composited={} distortion={} dynamic_fps={:.1} ui_recomp={} frame_interp={}",
+                opts_g.mode,
+                opts_g.num_frames_to_generate,
+                desc.input_size[0],
+                desc.input_size[1],
+                desc.output_size[0],
+                desc.output_size[1],
+                desc.motion_vector_scale[0],
+                desc.motion_vector_scale[1],
+                desc.jitter_offset[0],
+                desc.jitter_offset[1],
+                desc.delta_time,
+                desc.depth_reversed,
+                ui.is_some(),
+                desc.ui_composited,
+                distortion.is_some(),
+                opts_g.dynamic_target_frame_rate,
+                opts_g.enable_user_interface_recomposition,
+                crate::d3d12::cmdlist::frame_interpolate_enabled(),
+            );
+        }
+        let encoded = crate::d3d12::cmdlist::frame_interpolate(cmd, desc);
+        if encoded {
+            mark_sl_eval_done(vp_id);
+            let mut st = state().lock().unwrap();
+            if let Some(entry) = st.viewports.get_mut(&vp_id) {
+                entry.last_dlssg_ns = now_ns;
+            }
+            OK
+        } else {
+            ERROR_INVALID_PARAMETER
         }
     }
+}
 
-    if encoded { OK } else { ERROR_INVALID_PARAMETER }
+unsafe fn mark_sl_eval_done(vp_id: u32) {
+    let mut st = state().lock().unwrap();
+    if let Some(entry) = st.viewports.get_mut(&vp_id) {
+        entry.first_eval = false;
+        entry.logged_first_eval = true;
+    }
+}
+
+fn tagged_ptr(b: Option<TaggedBuf>) -> *mut c_void {
+    b.map_or(std::ptr::null_mut(), |b| b.native as *mut c_void)
+}
+
+fn build_dlss_denoised_desc(
+    base: crate::d3d12::cmdlist::TemporalUpscaleDesc,
+    albedo: Option<TaggedBuf>,
+    specular_albedo: Option<TaggedBuf>,
+    normal: Option<TaggedBuf>,
+    roughness: Option<TaggedBuf>,
+    specular_hit_distance: Option<TaggedBuf>,
+    transparency_overlay: Option<TaggedBuf>,
+) -> crate::d3d12::cmdlist::DenoisedUpscaleDesc {
+    crate::d3d12::cmdlist::DenoisedUpscaleDesc {
+        base,
+        diffuse_albedo: tagged_ptr(albedo),
+        specular_albedo: tagged_ptr(specular_albedo),
+        normal: tagged_ptr(normal),
+        roughness: tagged_ptr(roughness),
+        specular_hit_distance: tagged_ptr(specular_hit_distance),
+        transparency_overlay: tagged_ptr(transparency_overlay),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dlssg_desc<F>(
+    vp_id: u32,
+    color_in: TaggedBuf,
+    color_out: TaggedBuf,
+    depth: TaggedBuf,
+    mvec: TaggedBuf,
+    ui: Option<TaggedBuf>,
+    distortion: Option<TaggedBuf>,
+    color_is_hudless: bool,
+    opts: DlssGOpts,
+    consts: SlConsts,
+    first_eval: bool,
+    delta_time: f32,
+    mut query_dims: F,
+) -> crate::d3d12::cmdlist::FrameInterpolateDesc
+where
+    F: FnMut(usize) -> Option<[u32; 2]>,
+{
+    let color_dims = if color_in.res_size[0] > 0 && color_in.res_size[1] > 0 {
+        color_in.res_size
+    } else {
+        query_dims(color_in.native).unwrap_or([0, 0])
+    };
+    let output_size = if color_out.extent.width > 0 && color_out.extent.height > 0 {
+        [color_out.extent.width, color_out.extent.height]
+    } else if color_out.res_size[0] > 0 && color_out.res_size[1] > 0 {
+        color_out.res_size
+    } else if opts.color_width > 0 && opts.color_height > 0 {
+        [opts.color_width, opts.color_height]
+    } else {
+        color_dims
+    };
+    let depth_dims = if depth.res_size[0] > 0 && depth.res_size[1] > 0 {
+        depth.res_size
+    } else {
+        query_dims(depth.native).unwrap_or([0, 0])
+    };
+    let input_size = if depth.extent.width > 0 && depth.extent.height > 0 {
+        [depth.extent.width, depth.extent.height]
+    } else if opts.mvec_depth_width > 0 && opts.mvec_depth_height > 0 {
+        [opts.mvec_depth_width, opts.mvec_depth_height]
+    } else {
+        depth_dims
+    };
+    let mv_scale = if consts.mvec_scale[0].is_finite()
+        && consts.mvec_scale[1].is_finite()
+        && input_size[0] > 0
+        && input_size[1] > 0
+    {
+        [
+            consts.mvec_scale[0] * input_size[0] as f32,
+            consts.mvec_scale[1] * input_size[1] as f32,
+        ]
+    } else {
+        [1.0, 1.0]
+    };
+    let ui_composited = !color_is_hudless && ui.is_some();
+    crate::d3d12::cmdlist::FrameInterpolateDesc {
+        context_id: streamline_fg_context_id(vp_id),
+        output: color_out.native as *mut c_void,
+        color: color_in.native as *mut c_void,
+        prev_color: std::ptr::null_mut(),
+        depth: depth.native as *mut c_void,
+        motion: mvec.native as *mut c_void,
+        ui: tagged_ptr(ui),
+        distortion: tagged_ptr(distortion),
+        output_size,
+        input_size,
+        motion_vector_scale: mv_scale,
+        jitter_offset: consts.jitter_offset,
+        reset: consts.reset || first_eval,
+        depth_reversed: consts.depth_inverted,
+        delta_time,
+        near_plane: consts.camera_near,
+        far_plane: consts.camera_far,
+        field_of_view: consts.camera_fov,
+        aspect_ratio: consts.camera_aspect_ratio,
+        ui_composited,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1350,17 +2300,20 @@ where
         reset: consts.reset || first_eval,
         depth_reversed: consts.depth_inverted,
         pre_exposure: opts.pre_exposure,
+        exposure_scale: opts.exposure_scale,
         auto_exposure,
         dynamic_resolution,
         output_resolution_motion_vectors: out_res_mv,
         jittered_motion_vectors: consts.motion_vectors_jittered,
+        color_is_hdr: Some(opts.color_buffers_hdr),
+        render_preset: opts.render_preset,
         color_origin: [color_in.extent.left, color_in.extent.top],
         depth_origin: depth.map_or([0, 0], |b| [b.extent.left, b.extent.top]),
         motion_origin: mvec.map_or([0, 0], |b| [b.extent.left, b.extent.top]),
         reactive_origin: reactive.map_or([0, 0], |b| [b.extent.left, b.extent.top]),
         output_origin: [color_out.extent.left, color_out.extent.top],
-        camera_near: consts.camera_near,
-        camera_far: consts.camera_far,
+        camera_near: consts.camera_near_opt,
+        camera_far: consts.camera_far_opt,
         camera_fov_deg: consts.camera_fov_deg,
     }
 }
@@ -1380,6 +2333,11 @@ pub(crate) fn register_host_thunks() {
         sl_dlss_get_optimal_settings as *const () as usize,
         sl_dlss_set_options as *const () as usize,
         sl_dlss_get_state as *const () as usize,
+        sl_dlssd_get_optimal_settings as *const () as usize,
+        sl_dlssd_set_options as *const () as usize,
+        sl_dlssd_get_state as *const () as usize,
+        sl_dlssg_set_options as *const () as usize,
+        sl_dlssg_get_state as *const () as usize,
     ] {
         crate::register_native_va(addr as u64, addr);
     }
@@ -1409,11 +2367,24 @@ pub unsafe extern "win64" fn slGetFeatureFunction(
         CStr::from_ptr(name).to_string_lossy().into_owned()
     };
     let api = state().lock().unwrap().render_api;
-    if feature == K_FEATURE_DLSS && dlss_supported_for_api(api) {
-        let ptr: Option<*mut c_void> = match n.as_str() {
-            "slDLSSGetOptimalSettings" => Some(sl_dlss_get_optimal_settings as *mut c_void),
-            "slDLSSSetOptions" => Some(sl_dlss_set_options as *mut c_void),
-            "slDLSSGetState" => Some(sl_dlss_get_state as *mut c_void),
+    if feature_supported_for_api(feature, api) {
+        let ptr: Option<*mut c_void> = match (feature, n.as_str()) {
+            (K_FEATURE_DLSS, "slDLSSGetOptimalSettings") => {
+                Some(sl_dlss_get_optimal_settings as *mut c_void)
+            }
+            (K_FEATURE_DLSS, "slDLSSSetOptions") => Some(sl_dlss_set_options as *mut c_void),
+            (K_FEATURE_DLSS, "slDLSSGetState") => Some(sl_dlss_get_state as *mut c_void),
+            (K_FEATURE_DLSS_RR, "slDLSSDGetOptimalSettings") => {
+                Some(sl_dlssd_get_optimal_settings as *mut c_void)
+            }
+            (K_FEATURE_DLSS_RR, "slDLSSDSetOptions") => {
+                Some(sl_dlssd_set_options as *mut c_void)
+            }
+            (K_FEATURE_DLSS_RR, "slDLSSDGetState") => Some(sl_dlssd_get_state as *mut c_void),
+            (K_FEATURE_DLSS_G, "slDLSSGSetOptions") => {
+                Some(sl_dlssg_set_options as *mut c_void)
+            }
+            (K_FEATURE_DLSS_G, "slDLSSGGetState") => Some(sl_dlssg_get_state as *mut c_void),
             _ => None,
         };
         if let Some(p) = ptr {
@@ -1424,7 +2395,8 @@ pub unsafe extern "win64" fn slGetFeatureFunction(
             return OK;
         }
         log::info!(
-            "sl.interposer (builtin): slGetFeatureFunction(DLSS (0), {n:?}) -> null, eErrorFeatureMissing"
+            "sl.interposer (builtin): slGetFeatureFunction({}, {n:?}) -> null, eErrorFeatureMissing",
+            feature_name(feature)
         );
         return ERROR_FEATURE_MISSING;
     }
@@ -1553,16 +2525,23 @@ mod tests {
             let f: unsafe extern "win64" fn(*const c_void) -> u32 = std::mem::transmute(*vt);
             assert_eq!(f(t), 41);
 
-            // DLSS is supported & loaded on D3D12; NVIDIA-only features remain unsupported.
+            // DLSS SR / Frame Generation / Ray Reconstruction are supported on D3D12;
+            // NVIDIA-only features (Reflex, etc.) remain unsupported.
             assert_eq!(slIsFeatureSupported(K_FEATURE_DLSS, std::ptr::null()), OK);
             assert_eq!(slIsFeatureSupported(3, std::ptr::null()), ERROR_FEATURE_NOT_SUPPORTED);
-            assert_eq!(slIsFeatureSupported(1000, std::ptr::null()), ERROR_FEATURE_NOT_SUPPORTED);
-            assert_eq!(slIsFeatureSupported(1001, std::ptr::null()), ERROR_FEATURE_NOT_SUPPORTED);
+            assert_eq!(slIsFeatureSupported(K_FEATURE_DLSS_G, std::ptr::null()), OK);
+            assert_eq!(slIsFeatureSupported(K_FEATURE_DLSS_RR, std::ptr::null()), OK);
+            assert_eq!(slIsFeatureSupported(1002, std::ptr::null()), ERROR_FEATURE_NOT_SUPPORTED);
 
             let mut loaded = false;
             assert_eq!(slIsFeatureLoaded(K_FEATURE_DLSS, &mut loaded), OK);
             assert!(loaded);
-            assert_eq!(slIsFeatureLoaded(1000, &mut loaded), ERROR_FEATURE_NOT_SUPPORTED);
+            // DLSS_G was requested in the slInit feature list, DLSS_RR was not.
+            assert_eq!(slIsFeatureLoaded(K_FEATURE_DLSS_G, &mut loaded), OK);
+            assert!(loaded);
+            assert_eq!(slIsFeatureLoaded(K_FEATURE_DLSS_RR, &mut loaded), OK);
+            assert!(!loaded);
+            assert_eq!(slIsFeatureLoaded(1002, &mut loaded), ERROR_FEATURE_NOT_SUPPORTED);
             assert!(!loaded);
 
             // Feature requirements & version for DLSS.
@@ -1582,6 +2561,10 @@ mod tests {
             assert_eq!(req.flags, FEATURE_REQ_D3D12_SUPPORTED);
             assert_eq!(req.num_required_tags, 4);
             assert!(!req.required_tags.is_null());
+            assert_eq!(slGetFeatureRequirements(K_FEATURE_DLSS_RR, &mut req as *mut _ as *mut c_void), OK);
+            assert_eq!(req.num_required_tags, 8);
+            assert_eq!(slGetFeatureRequirements(K_FEATURE_DLSS_G, &mut req as *mut _ as *mut c_void), OK);
+            assert_eq!(req.num_required_tags, 2);
 
             let mut ver = SlFeatureVersion {
                 base: mk_base(guid("6d5b51f0-076b-486d-9995-5a561043f5c1"), 1),
@@ -1590,9 +2573,10 @@ mod tests {
             };
             assert_eq!(slGetFeatureVersion(K_FEATURE_DLSS, &mut ver as *mut _ as *mut c_void), OK);
             assert_eq!(ver.version_sl.major, 2);
+            assert_eq!(ver.version_sl.minor, 14);
             assert_eq!(ver.version_ngx.major, 3);
 
-            // Feature functions resolve for DLSS, fail cleanly for unsupported features.
+            // Feature functions resolve for DLSS / DLSS_RR / DLSS_G, fail cleanly for unsupported features.
             let mut fn_opt: *mut c_void = std::ptr::null_mut();
             let mut fn_set: *mut c_void = std::ptr::null_mut();
             let mut fn_state: *mut c_void = std::ptr::null_mut();
@@ -1601,8 +2585,22 @@ mod tests {
             assert_eq!(slGetFeatureFunction(K_FEATURE_DLSS, c"slDLSSGetState".as_ptr(), &mut fn_state), OK);
             assert!(!fn_opt.is_null() && !fn_set.is_null() && !fn_state.is_null());
 
+            let mut d_opt: *mut c_void = std::ptr::null_mut();
+            let mut d_set: *mut c_void = std::ptr::null_mut();
+            let mut d_state: *mut c_void = std::ptr::null_mut();
+            assert_eq!(slGetFeatureFunction(K_FEATURE_DLSS_RR, c"slDLSSDGetOptimalSettings".as_ptr(), &mut d_opt), OK);
+            assert_eq!(slGetFeatureFunction(K_FEATURE_DLSS_RR, c"slDLSSDSetOptions".as_ptr(), &mut d_set), OK);
+            assert_eq!(slGetFeatureFunction(K_FEATURE_DLSS_RR, c"slDLSSDGetState".as_ptr(), &mut d_state), OK);
+            assert!(!d_opt.is_null() && !d_set.is_null() && !d_state.is_null());
+
+            let mut g_set: *mut c_void = std::ptr::null_mut();
+            let mut g_state: *mut c_void = std::ptr::null_mut();
+            assert_eq!(slGetFeatureFunction(K_FEATURE_DLSS_G, c"slDLSSGSetOptions".as_ptr(), &mut g_set), OK);
+            assert_eq!(slGetFeatureFunction(K_FEATURE_DLSS_G, c"slDLSSGGetState".as_ptr(), &mut g_state), OK);
+            assert!(!g_set.is_null() && !g_state.is_null());
+
             let mut bad_fn: *mut c_void = 1 as *mut c_void;
-            assert_eq!(slGetFeatureFunction(1000, c"slDLSSGSetOptions".as_ptr(), &mut bad_fn), ERROR_FEATURE_NOT_SUPPORTED);
+            assert_eq!(slGetFeatureFunction(3, c"slReflexSleep".as_ptr(), &mut bad_fn), ERROR_FEATURE_NOT_SUPPORTED);
             assert!(bad_fn.is_null());
 
             // Invoke slDLSSGetOptimalSettings for Quality (3) at 1920x1080 -> 1280x720.
@@ -1653,6 +2651,121 @@ mod tests {
             };
             assert_eq!(get_state(&vp as *const _ as *const c_void, &mut dlss_st as *mut _ as *mut c_void), OK);
             assert!(dlss_st.estimated_vram_usage_in_bytes > 0);
+
+            // DLSS 4.5 options v3: useAutoExposure (0x54) and alphaUpscalingEnabled (0x55).
+            let mut opts_v3 = SlDlssOptionsV1 {
+                base: mk_base(DLSS_OPTIONS_TYPE, 3),
+                mode: 3,
+                output_width: 1920,
+                output_height: 1080,
+                sharpness: 0.0,
+                pre_exposure: 1.0,
+                exposure_scale: 1.0,
+                color_buffers_hdr: SL_BOOL_TRUE,
+                indicator_invert_axis_x: SL_BOOL_FALSE,
+                indicator_invert_axis_y: SL_BOOL_FALSE,
+                _pad0: 0,
+                dlaa_preset: 0,
+                quality_preset: 0,
+                balanced_preset: 0,
+                performance_preset: 0,
+                ultra_performance_preset: 0,
+                ultra_quality_preset: 0,
+            };
+            let opts_v3_bytes = &mut opts_v3 as *mut SlDlssOptionsV1 as *mut u8;
+            *opts_v3_bytes.add(0x54) = SL_BOOL_TRUE;
+            *opts_v3_bytes.add(0x55) = SL_BOOL_TRUE;
+            let parsed_v3 = read_dlss_options(&opts_v3 as *const _ as *const c_void);
+            assert!(parsed_v3.use_auto_exposure);
+            assert!(parsed_v3.alpha_upscaling_enabled);
+
+            // DLSS Ray Reconstruction: DLSSDOptions / OptimalSettings / State.
+            let mut d_opts: SlDlssDOptionsV1 = std::mem::zeroed();
+            d_opts.base = mk_base(DLSS_D_OPTIONS_TYPE, 3);
+            d_opts.mode = 3; // eMaxQuality
+            d_opts.output_width = 1920;
+            d_opts.output_height = 1080;
+            d_opts.color_buffers_hdr = SL_BOOL_TRUE;
+            d_opts.pre_exposure = 1.0;
+            d_opts.exposure_scale = 1.0;
+            d_opts.normal_roughness_mode = 1; // ePacked
+            d_opts.world_to_camera_view = identity_matrix();
+            d_opts.camera_view_to_world = identity_matrix();
+            d_opts.alpha_upscaling_enabled = SL_BOOL_TRUE;
+            d_opts.dlaa_preset = 12; // ePresetL
+            d_opts.quality_preset = 13; // ePresetM
+            let parsed_d = read_dlssd_options(&d_opts as *const _ as *const c_void);
+            assert_eq!(parsed_d.mode, 3);
+            assert_eq!(parsed_d.normal_roughness_mode, 1);
+            assert!(parsed_d.alpha_upscaling_enabled);
+            assert_eq!(parsed_d.world_to_camera_view, identity_matrix());
+            let get_d_opt: unsafe extern "win64" fn(*const c_void, *mut c_void) -> i32 = std::mem::transmute(d_opt);
+            let set_d: unsafe extern "win64" fn(*const c_void, *const c_void) -> i32 = std::mem::transmute(d_set);
+            let get_d_state: unsafe extern "win64" fn(*const c_void, *mut c_void) -> i32 = std::mem::transmute(d_state);
+            let mut d_opt_out: SlDlssDOptimalSettings = std::mem::zeroed();
+            d_opt_out.base = mk_base(guid("fbd0c637-a28f-41f2-bc91-b421faee8e1e"), 1);
+            assert_eq!(get_d_opt(&d_opts as *const _ as *const c_void, &mut d_opt_out as *mut _ as *mut c_void), OK);
+            assert_eq!((d_opt_out.optimal_render_width, d_opt_out.optimal_render_height), (1280, 720));
+            assert_eq!(set_d(&vp as *const _ as *const c_void, &d_opts as *const _ as *const c_void), OK);
+            assert_eq!(slAllocateResources(std::ptr::null_mut(), K_FEATURE_DLSS_RR, &vp as *const _ as *const u32), OK);
+            let mut d_state_out: SlDlssDState = std::mem::zeroed();
+            d_state_out.base = mk_base(guid("71873c14-f8ca-4767-9eaf-3b4393ea98fa"), 1);
+            assert_eq!(get_d_state(&vp as *const _ as *const c_void, &mut d_state_out as *mut _ as *mut c_void), OK);
+            assert!(d_state_out.estimated_vram_usage_in_bytes > 0);
+            {
+                let st = state().lock().unwrap();
+                let stored = st.viewports.get(&7).unwrap().dlssd_opts;
+                assert_eq!(stored.mode, 3);
+                assert_eq!(stored.normal_roughness_mode, 1);
+            }
+
+            // DLSS 4.5 Frame Generation: DLSSGOptions v5 (dynamic MFG target FPS) + State v4.
+            let mut g_opts: SlDlssGOptionsV1 = std::mem::zeroed();
+            g_opts.base = mk_base(DLSS_G_OPTIONS_TYPE, 5);
+            g_opts.mode = 3; // eDynamic
+            g_opts.num_frames_to_generate = 2;
+            g_opts.flags = 1 << 2; // eRequestVRAMEstimate
+            g_opts.color_width = 2560;
+            g_opts.color_height = 1440;
+            g_opts.dynamic_target_frame_rate = 120.0;
+            g_opts.enable_user_interface_recomposition = SL_BOOL_TRUE;
+            let parsed_g = read_dlssg_options(&g_opts as *const _ as *const c_void);
+            assert_eq!(parsed_g.mode, 3);
+            assert_eq!(parsed_g.num_frames_to_generate, 2);
+            assert_eq!(parsed_g.flags, 1 << 2);
+            assert_eq!(parsed_g.dynamic_target_frame_rate, 120.0);
+            assert!(parsed_g.enable_user_interface_recomposition);
+            let set_g: unsafe extern "win64" fn(*const c_void, *const c_void) -> i32 = std::mem::transmute(g_set);
+            let get_g_state: unsafe extern "win64" fn(*const c_void, *mut c_void, *const c_void) -> i32 =
+                std::mem::transmute(g_state);
+            assert_eq!(set_g(&vp as *const _ as *const c_void, &g_opts as *const _ as *const c_void), OK);
+            let mut g_state_out: SlDlssGState = std::mem::zeroed();
+            g_state_out.base = mk_base(guid("cc8ac8e1-a179-44f5-97fa-e74112f9bc61"), 4);
+            assert_eq!(
+                get_g_state(
+                    &vp as *const _ as *const c_void,
+                    &mut g_state_out as *mut _ as *mut c_void,
+                    &g_opts as *const _ as *const c_void,
+                ),
+                OK
+            );
+            assert_eq!(g_state_out.status, 0); // eOk
+            assert_eq!(g_state_out.num_frames_to_generate_max, 1);
+            assert_eq!(g_state_out.b_is_dynamic_mfg_supported, SL_BOOL_FALSE);
+            assert_eq!(g_state_out.b_is_vsync_support_available, SL_BOOL_TRUE);
+            assert!(g_state_out.estimated_vram_usage_in_bytes > 0);
+            // Without eRequestVRAMEstimate the estimate stays zero (cheap per-frame query).
+            g_opts.flags = 0;
+            g_state_out.estimated_vram_usage_in_bytes = 1;
+            assert_eq!(
+                get_g_state(
+                    &vp as *const _ as *const c_void,
+                    &mut g_state_out as *mut _ as *mut c_void,
+                    &g_opts as *const _ as *const c_void,
+                ),
+                OK
+            );
+            assert_eq!(g_state_out.estimated_vram_usage_in_bytes, 0);
 
             // Parameter validation on slSetTag / slSetConstants.
             assert_eq!(slSetTag(std::ptr::null(), std::ptr::null(), 1, std::ptr::null_mut()), ERROR_INVALID_PARAMETER);
@@ -1711,6 +2824,8 @@ mod tests {
             exposure_scale: 1.0,
             color_buffers_hdr: true,
             use_auto_exposure: false,
+            alpha_upscaling_enabled: false,
+            render_preset: 0,
         };
         // Streamline mvecScale = (-1.0, 1.0) in [-1, 1] UV space -> (-1280.0, 720.0) in pixel space.
         let consts = SlConsts {
@@ -1720,6 +2835,10 @@ mod tests {
             camera_motion_included: Some(true),
             reset: false,
             motion_vectors_jittered: true,
+            camera_near: 0.1,
+            camera_far: 1000.0,
+            camera_fov: 60.0,
+            camera_aspect_ratio: 16.0 / 9.0,
             ..Default::default()
         };
         let desc = build_dlss_temporal_desc(
@@ -1769,6 +2888,152 @@ mod tests {
         assert!(!is_valid_sl_float(f32::MAX));
         assert!(!is_valid_sl_float(-f32::MAX));
         assert!(is_valid_sl_float(-0.5));
+    }
+
+    #[test]
+    fn dlss_denoised_and_framegen_desc_builders_map_tags_and_scales() {
+        let mk = |native: usize, w: u32, h: u32, left: u32, top: u32, ew: u32, eh: u32| TaggedBuf {
+            native,
+            res_size: [w, h],
+            extent: SlExtent { top, left, width: ew, height: eh },
+            lifecycle: LIFECYCLE_VALID_UNTIL_PRESENT,
+            present_epoch: 0,
+        };
+        let color_in = mk(0x1000, 1280, 720, 0, 0, 1280, 720);
+        let color_out = mk(0x2000, 1920, 1080, 0, 0, 1920, 1080);
+        let depth = mk(0x3000, 1280, 720, 0, 0, 1280, 720);
+        let mvec = mk(0x4000, 1280, 720, 0, 0, 1280, 720);
+        let albedo = mk(0x5000, 1280, 720, 0, 0, 1280, 720);
+        let spec_albedo = mk(0x6000, 1280, 720, 0, 0, 1280, 720);
+        let normal = mk(0x7000, 1280, 720, 0, 0, 1280, 720);
+        let roughness = mk(0x8000, 1280, 720, 0, 0, 1280, 720);
+        let hit = mk(0x9000, 1280, 720, 0, 0, 1280, 720);
+        let overlay = mk(0xa000, 1280, 720, 0, 0, 1280, 720);
+        let consts = SlConsts {
+            jitter_offset: [0.25, -0.5],
+            mvec_scale: [-1.0, 1.0],
+            depth_inverted: true,
+            camera_motion_included: Some(true),
+            reset: false,
+            motion_vectors_jittered: false,
+            camera_near: 0.1,
+            camera_far: 1000.0,
+            camera_fov: 75.0,
+            camera_aspect_ratio: 16.0 / 9.0,
+            ..Default::default()
+        };
+        let base_opts = DlssOpts {
+            mode: 3,
+            output_width: 1920,
+            output_height: 1080,
+            pre_exposure: 1.0,
+            exposure_scale: 1.0,
+            color_buffers_hdr: true,
+            use_auto_exposure: false,
+            alpha_upscaling_enabled: false,
+            render_preset: 0,
+        };
+        let base = build_dlss_temporal_desc(
+            5,
+            color_in,
+            color_out,
+            Some(depth),
+            Some(mvec),
+            None,
+            None,
+            base_opts,
+            consts,
+            true,
+            |_| None,
+        );
+        let denoised = build_dlss_denoised_desc(
+            base,
+            Some(albedo),
+            Some(spec_albedo),
+            Some(normal),
+            Some(roughness),
+            Some(hit),
+            Some(overlay),
+        );
+        assert_eq!(denoised.base.render_size, [1280, 720]);
+        assert_eq!(denoised.base.upscale_size, [1920, 1080]);
+        assert_eq!(denoised.base.motion_vector_scale, [-1280.0, 720.0]);
+        assert_eq!(denoised.base.context_id, streamline_context_id(5));
+        assert_eq!(denoised.diffuse_albedo as usize, 0x5000);
+        assert_eq!(denoised.specular_albedo as usize, 0x6000);
+        assert_eq!(denoised.normal as usize, 0x7000);
+        assert_eq!(denoised.roughness as usize, 0x8000);
+        assert_eq!(denoised.specular_hit_distance as usize, 0x9000);
+        assert_eq!(denoised.transparency_overlay as usize, 0xa000);
+
+        let hudless = mk(0xb000, 1920, 1080, 0, 0, 1920, 1080);
+        let output = mk(0xc000, 1920, 1080, 0, 0, 1920, 1080);
+        let ui = mk(0xd000, 1920, 1080, 0, 0, 1920, 1080);
+        let distortion = mk(0xe000, 960, 540, 0, 0, 960, 540);
+        let gopts = DlssGOpts {
+            mode: 1,
+            num_frames_to_generate: 1,
+            flags: 0,
+            dynamic_res_width: 0,
+            dynamic_res_height: 0,
+            num_back_buffers: 2,
+            mvec_depth_width: 0,
+            mvec_depth_height: 0,
+            color_width: 1920,
+            color_height: 1080,
+            enable_user_interface_recomposition: true,
+            dynamic_target_frame_rate: 0.0,
+        };
+        let g = build_dlssg_desc(
+            7,
+            hudless,
+            output,
+            depth,
+            mvec,
+            Some(ui),
+            Some(distortion),
+            true,
+            gopts,
+            consts,
+            true,
+            1.0 / 60.0,
+            |_| None,
+        );
+        assert_eq!(g.context_id, streamline_fg_context_id(7));
+        assert_ne!(g.context_id, streamline_context_id(7));
+        assert_eq!(g.output_size, [1920, 1080]);
+        assert_eq!(g.input_size, [1280, 720]);
+        assert_eq!(g.motion_vector_scale, [-1280.0, 720.0]);
+        assert_eq!(g.jitter_offset, [0.25, -0.5]);
+        assert!(g.reset);
+        assert!(g.depth_reversed);
+        assert!(!g.ui_composited);
+        assert_eq!(g.color as usize, 0xb000);
+        assert_eq!(g.output as usize, 0xc000);
+        assert_eq!(g.ui as usize, 0xd000);
+        assert_eq!(g.distortion as usize, 0xe000);
+        assert!((g.delta_time - 1.0 / 60.0).abs() < 1e-6);
+        assert_eq!(g.near_plane, 0.1);
+        assert_eq!(g.field_of_view, 75.0);
+
+        // Final-color input + UI overlay is reported as composited UI.
+        let g2 = build_dlssg_desc(
+            7,
+            output,
+            output,
+            depth,
+            mvec,
+            Some(ui),
+            None,
+            false,
+            gopts,
+            consts,
+            false,
+            1.0 / 60.0,
+            |_| None,
+        );
+        assert!(g2.ui_composited);
+        assert!(!g2.reset);
     }
 
     #[test]

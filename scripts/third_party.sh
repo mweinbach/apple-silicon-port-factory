@@ -28,6 +28,7 @@ ALL_DEPS=(
   "fidelityfx-sdk|https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git|branch|main"
   "nvcloth|https://github.com/NVIDIAGameWorks/NvCloth.git|branch|1.1.6"
   "physx-3.4|https://github.com/NVIDIAGameWorks/PhysX-3.4.git|branch|master"
+  "opendlss-nr|https://github.com/maanHimself/OpenDLSS-NR.git|branch|main"
 )
 
 MINIMAL_NAMES=(directx-headers vgmstream)

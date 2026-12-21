@@ -9,9 +9,14 @@
 //! * D3D12 `SuperSampling` (`NVSDK_NGX_Feature_SuperSampling = 1`) is supported
 //!   and dispatched through MetalFX Temporal (`upscale_temporal`, with spatial
 //!   fallback when depth or motion vectors are absent).
-//! * `FrameGeneration` (`11`), `DeepDVC` (`12`), `RayReconstruction` (`13`), and
-//!   all Vulkan NGX features are honestly reported unavailable (`Available = 0`)
-//!   and rejected with `NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED` (`0xBAD0_0001`).
+//! * D3D12 `RayReconstruction` (`13`) is backed by
+//!   `MTL4FXTemporalDenoisedScaler` (`upscale_temporal_denoised`), with standard
+//!   temporal upscaling as its fallback.
+//! * D3D12 `FrameGeneration` (`11`) is backed by `MTL4FXFrameInterpolator`
+//!   (`frame_interpolate`) and emits one interpolated frame per evaluate call.
+//! * `DeepDVC` (`12`) and all Vulkan NGX features are honestly reported
+//!   unavailable (`Available = 0`) and rejected with
+//!   `NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED` (`0xBAD0_0001`).
 
 #![allow(non_snake_case)]
 
@@ -37,6 +42,14 @@ pub const NVSDK_NGX_FEATURE_DEEP_DVC: u32 = 12;
 pub const NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION: u32 = 13;
 
 static NEXT_NGX_HANDLE: AtomicUsize = AtomicUsize::new(0x4E47_5801);
+/// Namespace tag separating direct NGX feature histories from Streamline
+/// (`0x534C_...`) and the default shared context (`0`).
+const NGX_CONTEXT_TAG: u64 = 0x4E47_5800_0000_0000;
+
+#[inline]
+fn ngx_context_id(handle: usize) -> u64 {
+    NGX_CONTEXT_TAG | ((handle as u64) & 0x0000_FFFF_FFFF_FFFF)
+}
 
 const NGX_DLSS_FLAG_IS_HDR: i64 = 1 << 0;
 const NGX_DLSS_FLAG_MV_LOW_RES: i64 = 1 << 1;
@@ -57,9 +70,26 @@ fn ngx_feature_name(feature_id: u32) -> &'static str {
 
 #[derive(Clone, Copy, Default)]
 struct NgxFeatureState {
+    feature_id: u32,
     create_flags: i64,
+    has_create_flags: bool,
     out_size: [u32; 2],
+    render_preset: u32,
     first_eval: bool,
+}
+
+fn read_ngx_render_preset(b: &NgxParameterBlock) -> u32 {
+    let pq = b.ints.get("PerfQualityValue").copied().unwrap_or(2);
+    let key = match pq {
+        0 => "DLSS.Hint.Render.Preset.Performance",
+        1 => "DLSS.Hint.Render.Preset.Balanced",
+        2 => "DLSS.Hint.Render.Preset.Quality",
+        3 => "DLSS.Hint.Render.Preset.UltraPerformance",
+        4 => "DLSS.Hint.Render.Preset.UltraQuality",
+        5 => "DLSS.Hint.Render.Preset.DLAA",
+        _ => "DLSS.Hint.Render.Preset.Quality",
+    };
+    b.ints.get(key).copied().unwrap_or(0).max(0) as u32
 }
 
 fn ngx_features() -> &'static Mutex<HashMap<usize, NgxFeatureState>> {
@@ -409,32 +439,37 @@ fn alloc_ngx_parameter_block(super_sampling_available: bool) -> usize {
     block
         .ints
         .insert("SuperSampling.FeatureInitResult".to_string(), sr_init_result);
-    block
-        .ints
-        .insert("RayReconstruction.Available".to_string(), 0);
-    block
-        .ints
-        .insert("SuperSamplingDenoising.Available".to_string(), 0);
+    let d3d12_available = i64::from(super_sampling_available);
+    let d3d12_init_result = if super_sampling_available {
+        NVSDK_NGX_RESULT_SUCCESS as i64
+    } else {
+        NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED as i64
+    };
+    // Ray Reconstruction (denoising temporal upscale) and Frame Generation (frame
+    // interpolation) are backed by MTL4FXTemporalDenoisedScaler / MTL4FXFrameInterpolator
+    // on D3D12 and fall back gracefully when MetalFX is unavailable.
+    block.ints.insert("RayReconstruction.Available".to_string(), d3d12_available);
+    block.ints.insert("SuperSamplingDenoising.Available".to_string(), d3d12_available);
     block.ints.insert(
         "SuperSamplingDenoising.FeatureInitResult".to_string(),
-        NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED as i64,
+        d3d12_init_result,
     );
-    block
-        .ints
-        .insert("FrameGeneration.Available".to_string(), 0);
-    block
-        .ints
-        .insert("FrameInterpolation.Available".to_string(), 0);
+    block.ints.insert("FrameGeneration.Available".to_string(), d3d12_available);
+    block.ints.insert("FrameInterpolation.Available".to_string(), d3d12_available);
     block.ints.insert(
         "FrameInterpolation.FeatureInitResult".to_string(),
-        NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED as i64,
+        d3d12_init_result,
     );
-    block.ints.insert("DLSSG.Available".to_string(), 0);
-    block.ints.insert("DLSSD.Available".to_string(), 0);
+    block.ints.insert("DLSSG.Available".to_string(), d3d12_available);
+    block.ints.insert("DLSSD.Available".to_string(), d3d12_available);
     block.ints.insert("DeepDVC.Available".to_string(), 0);
     if super_sampling_available {
         block.ptrs.insert(
             "DLSSOptimalSettingsCallback".to_string(),
+            ngx_dlss_optimal_settings_callback as *const () as usize,
+        );
+        block.ptrs.insert(
+            "DLSSDOptimalSettingsCallback".to_string(),
             ngx_dlss_optimal_settings_callback as *const () as usize,
         );
     }
@@ -442,10 +477,14 @@ fn alloc_ngx_parameter_block(super_sampling_available: bool) -> usize {
     obj
 }
 
-fn build_temporal_desc(
+#[allow(clippy::too_many_arguments)]
+fn build_temporal_desc_ctx(
     b: &NgxParameterBlock,
+    context_id: u64,
     create_flags: i64,
+    has_create_flags: bool,
     out_size: [u32; 2],
+    create_preset: u32,
     first_eval: bool,
 ) -> Option<(crate::d3d12::cmdlist::TemporalUpscaleDesc, bool)> {
     let color_in = b.ptrs.get("Color").copied().unwrap_or(0);
@@ -466,6 +505,7 @@ fn build_temporal_desc(
     let mv_sx = b.floats.get("MV.Scale.X").copied().unwrap_or(1.0) as f32;
     let mv_sy = b.floats.get("MV.Scale.Y").copied().unwrap_or(1.0) as f32;
     let raw_pre_exp = b.floats.get("DLSS.Pre.Exposure").copied().unwrap_or(1.0) as f32;
+    let raw_exp_scale = b.floats.get("DLSS.Exposure.Scale").copied().unwrap_or(1.0) as f32;
     let desc_reset = b.ints.get("Reset").copied().unwrap_or(0) != 0;
     let rw = b
         .ints
@@ -486,13 +526,21 @@ fn build_temporal_desc(
     } else {
         1.0
     };
+    let exposure_scale = if raw_exp_scale.is_finite() && raw_exp_scale > 0.0 {
+        raw_exp_scale
+    } else {
+        1.0
+    };
     let is_hdr = (create_flags & NGX_DLSS_FLAG_IS_HDR) != 0;
     let auto_exposure = (create_flags & NGX_DLSS_FLAG_AUTO_EXPOSURE) != 0
         || (is_hdr && exposure == 0 && (pre_exposure - 1.0).abs() < 1e-4);
     let out_res_mv = (create_flags & NGX_DLSS_FLAG_MV_LOW_RES) == 0 && create_flags != 0;
 
+    let eval_preset = read_ngx_render_preset(b);
+    let render_preset = if eval_preset != 0 { eval_preset } else { create_preset };
+
     let desc = crate::d3d12::cmdlist::TemporalUpscaleDesc {
-        context_id: 0,
+        context_id,
         output: color_out as *mut c_void,
         color: color_in as *mut c_void,
         depth: depth as *mut c_void,
@@ -512,10 +560,13 @@ fn build_temporal_desc(
         reset: desc_reset || first_eval,
         depth_reversed: (create_flags & NGX_DLSS_FLAG_DEPTH_INVERTED) != 0,
         pre_exposure,
+        exposure_scale,
         auto_exposure,
         dynamic_resolution: render_size != [0, 0],
         output_resolution_motion_vectors: out_res_mv,
         jittered_motion_vectors: (create_flags & NGX_DLSS_FLAG_MV_JITTERED) != 0,
+        color_is_hdr: has_create_flags.then_some(is_hdr),
+        render_preset,
         color_origin: [0, 0],
         depth_origin: [0, 0],
         motion_origin: [0, 0],
@@ -527,6 +578,162 @@ fn build_temporal_desc(
     };
     let has_temporal_inputs = depth != 0 && motion != 0;
     Some((desc, has_temporal_inputs))
+}
+
+fn param_ptr(b: &NgxParameterBlock, keys: &[&str]) -> usize {
+    for k in keys {
+        if let Some(&v) = b.ptrs.get(*k) {
+            if v != 0 {
+                return v;
+            }
+        }
+    }
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_denoised_desc(
+    b: &NgxParameterBlock,
+    context_id: u64,
+    create_flags: i64,
+    has_create_flags: bool,
+    out_size: [u32; 2],
+    create_preset: u32,
+    first_eval: bool,
+) -> Option<(crate::d3d12::cmdlist::DenoisedUpscaleDesc, bool)> {
+    let (base, has_temporal_inputs) = build_temporal_desc_ctx(
+        b,
+        context_id,
+        create_flags,
+        has_create_flags,
+        out_size,
+        create_preset,
+        first_eval,
+    )?;
+    let diffuse = param_ptr(b, &["DLSS.Input.DiffuseAlbedo", "DiffuseAlbedo"]);
+    let specular = param_ptr(b, &["DLSS.Input.SpecularAlbedo", "SpecularAlbedo"]);
+    let normal = param_ptr(b, &["DLSS.Input.Normals", "Normals"]);
+    let roughness = param_ptr(b, &["DLSS.Input.Roughness", "Roughness"]);
+    let hit = param_ptr(b, &["DLSSD.SpecularHitDistance", "SpecularHitDistance"]);
+    let overlay = param_ptr(b, &["DLSSD.TransparencyLayer", "TransparencyLayer"]);
+    Some((
+        crate::d3d12::cmdlist::DenoisedUpscaleDesc {
+            base,
+            diffuse_albedo: diffuse as *mut c_void,
+            specular_albedo: specular as *mut c_void,
+            normal: normal as *mut c_void,
+            roughness: roughness as *mut c_void,
+            specular_hit_distance: hit as *mut c_void,
+            transparency_overlay: overlay as *mut c_void,
+        },
+        has_temporal_inputs,
+    ))
+}
+
+fn build_frame_interp_desc(
+    b: &NgxParameterBlock,
+    create_flags: i64,
+    out_size: [u32; 2],
+    first_eval: bool,
+) -> Option<crate::d3d12::cmdlist::FrameInterpolateDesc> {
+    let color = param_ptr(
+        b,
+        &[
+            "Hudless",
+            "HUDLessColor",
+            "FrameGeneration.Hudless",
+            "Color",
+            "DLSS.Input.Color",
+            "FrameGeneration.Color",
+            "Backbuffer",
+        ],
+    );
+    let output = param_ptr(
+        b,
+        &[
+            "Output",
+            "DLSS.Output.Color",
+            "FrameGeneration.Output",
+            "Backbuffer",
+        ],
+    );
+    let depth = param_ptr(b, &["Depth", "DLSS.Input.Depth"]);
+    let motion = param_ptr(b, &["MotionVectors", "DLSS.Input.MotionVectors"]);
+    if color == 0 || output == 0 || depth == 0 || motion == 0 {
+        return None;
+    }
+    let ui = param_ptr(
+        b,
+        &[
+            "UIColorAndAlpha",
+            "UIAlpha",
+            "DLSS.GUI.ColorAndAlpha",
+            "FrameGeneration.UI",
+        ],
+    );
+    let distortion = param_ptr(
+        b,
+        &["BidirectionalDistortionField", "DistortionField"],
+    );
+    let rw = b
+        .ints
+        .get("DLSS.Render.Subrect.Dimensions.Width")
+        .copied()
+        .unwrap_or(0)
+        .max(0) as u32;
+    let rh = b
+        .ints
+        .get("DLSS.Render.Subrect.Dimensions.Height")
+        .copied()
+        .unwrap_or(0)
+        .max(0) as u32;
+    let jx = b.floats.get("Jitter.Offset.X").copied().unwrap_or(0.0) as f32;
+    let jy = b.floats.get("Jitter.Offset.Y").copied().unwrap_or(0.0) as f32;
+    let mv_sx = b.floats.get("MV.Scale.X").copied().unwrap_or(1.0) as f32;
+    let mv_sy = b.floats.get("MV.Scale.Y").copied().unwrap_or(1.0) as f32;
+    let desc_reset = b.ints.get("Reset").copied().unwrap_or(0) != 0;
+    let delta_time = b
+        .floats
+        .get("FrameGeneration.DeltaTime")
+        .or_else(|| b.floats.get("DeltaTime"))
+        .copied()
+        .unwrap_or(1.0 / 60.0) as f32;
+    let color_is_hudless = b.ptrs.contains_key("Hudless")
+        || b.ptrs.contains_key("HUDLessColor");
+    let ui_composited = ui != 0 && !color_is_hudless;
+    Some(crate::d3d12::cmdlist::FrameInterpolateDesc {
+        context_id: 0,
+        output: output as *mut c_void,
+        color: color as *mut c_void,
+        prev_color: std::ptr::null_mut(),
+        depth: depth as *mut c_void,
+        motion: motion as *mut c_void,
+        ui: ui as *mut c_void,
+        distortion: distortion as *mut c_void,
+        output_size: out_size,
+        input_size: [rw, rh],
+        motion_vector_scale: [
+            if mv_sx.is_finite() { mv_sx } else { 1.0 },
+            if mv_sy.is_finite() { mv_sy } else { 1.0 },
+        ],
+        jitter_offset: [
+            if jx.is_finite() { jx } else { 0.0 },
+            if jy.is_finite() { jy } else { 0.0 },
+        ],
+        reset: desc_reset || first_eval,
+        depth_reversed: (create_flags & NGX_DLSS_FLAG_DEPTH_INVERTED) != 0
+            || b.ints.get("DepthInverted").copied().unwrap_or(0) != 0,
+        delta_time: if delta_time.is_finite() && delta_time > 0.0 {
+            delta_time
+        } else {
+            1.0 / 60.0
+        },
+        near_plane: 0.1,
+        far_plane: 1000.0,
+        field_of_view: 60.0,
+        aspect_ratio: 16.0 / 9.0,
+        ui_composited,
+    })
 }
 
 // ============================================================================
@@ -606,28 +813,31 @@ pub extern "win64" fn NVSDK_NGX_D3D12_CreateFeature(
         return NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER;
     }
     match feature_id {
-        NVSDK_NGX_FEATURE_SUPER_SAMPLING | NVSDK_NGX_FEATURE_IMAGE_SIGNAL_PROCESSING => {
+        NVSDK_NGX_FEATURE_SUPER_SAMPLING
+        | NVSDK_NGX_FEATURE_IMAGE_SIGNAL_PROCESSING
+        | NVSDK_NGX_FEATURE_FRAME_GENERATION
+        | NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION => {
             let handle = NEXT_NGX_HANDLE.fetch_add(1, Ordering::Relaxed);
-            let (create_flags, out_size) = ngx_params()
+            let (create_flags, has_create_flags, out_size, render_preset) = ngx_params()
                 .lock()
                 .unwrap()
                 .get(&params)
                 .map(|b| {
-                    let flags = b
-                        .ints
-                        .get("DLSS.Feature.Create.Flags")
-                        .copied()
-                        .unwrap_or(0);
+                    let raw_flags = b.ints.get("DLSS.Feature.Create.Flags").copied();
+                    let flags = raw_flags.unwrap_or(0);
                     let ow = b.ints.get("OutWidth").copied().unwrap_or(0).max(0) as u32;
                     let oh = b.ints.get("OutHeight").copied().unwrap_or(0).max(0) as u32;
-                    (flags, [ow, oh])
+                    (flags, raw_flags.is_some(), [ow, oh], read_ngx_render_preset(b))
                 })
-                .unwrap_or((0, [0, 0]));
+                .unwrap_or((0, false, [0, 0], 0));
             ngx_features().lock().unwrap().insert(
                 handle,
                 NgxFeatureState {
+                    feature_id,
                     create_flags,
+                    has_create_flags,
                     out_size,
+                    render_preset,
                     first_eval: true,
                 },
             );
@@ -636,9 +846,6 @@ pub extern "win64" fn NVSDK_NGX_D3D12_CreateFeature(
         }
         other => {
             unsafe { std::ptr::write_unaligned(out_handle, 0) };
-            // Native-unsupported (NVIDIA NGX SDK `nvsdk_ngx_defs.h`): NVIDIA-only
-            // hardware features (FrameGeneration, DeepDVC, RayReconstruction) are
-            // unavailable on non-NVIDIA GPUs (`NVSDK_NGX_Result_FAIL_FeatureNotSupported`).
             log::debug!(
                 target: "d3d",
                 "NVSDK_NGX_D3D12_CreateFeature: unsupported feature_id={other} ({}) -> FAIL_FeatureNotSupported",
@@ -655,22 +862,97 @@ pub extern "win64" fn NVSDK_NGX_D3D12_EvaluateFeature(
     params: usize,
     _callback: usize,
 ) -> i32 {
-    let Some((create_flags, out_size, first_eval)) = ({
+    let Some((feature_id, create_flags, has_create_flags, out_size, render_preset, first_eval)) = ({
         let mut f = ngx_features().lock().unwrap();
         f.get_mut(&feature_handle).map(|st| {
             let first = st.first_eval;
             st.first_eval = false;
-            (st.create_flags, st.out_size, first)
+            (
+                st.feature_id,
+                st.create_flags,
+                st.has_create_flags,
+                st.out_size,
+                st.render_preset,
+                first,
+            )
         })
     }) else {
         return NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_FOUND;
     };
+    let context_id = ngx_context_id(feature_handle);
+
+    if feature_id == NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION {
+        let eval = ngx_params()
+            .lock()
+            .unwrap()
+            .get(&params)
+            .and_then(|b| {
+                build_denoised_desc(
+                    b,
+                    context_id,
+                    create_flags,
+                    has_create_flags,
+                    out_size,
+                    render_preset,
+                    first_eval,
+                )
+            });
+        if let Some((desc, has_temporal_inputs)) = eval {
+            if cmd_list != 0 {
+                if crate::d3d12::cmdlist::temporal_upscale_enabled() && has_temporal_inputs {
+                    unsafe {
+                        crate::d3d12::cmdlist::upscale_temporal_denoised(
+                            cmd_list as *mut c_void,
+                            desc,
+                        );
+                    }
+                } else {
+                    let base = desc.base;
+                    unsafe {
+                        crate::d3d12::cmdlist::upscale_resources(
+                            cmd_list as *mut c_void,
+                            base.output,
+                            base.color,
+                            base.render_size,
+                            base.upscale_size,
+                        );
+                    }
+                }
+            }
+        }
+        return NVSDK_NGX_RESULT_SUCCESS;
+    }
+    if feature_id == NVSDK_NGX_FEATURE_FRAME_GENERATION {
+        let eval = ngx_params()
+            .lock()
+            .unwrap()
+            .get(&params)
+            .and_then(|b| build_frame_interp_desc(b, create_flags, out_size, first_eval));
+        if let Some(desc) = eval {
+            if cmd_list != 0 {
+                unsafe {
+                    crate::d3d12::cmdlist::frame_interpolate(cmd_list as *mut c_void, desc);
+                }
+            }
+        }
+        return NVSDK_NGX_RESULT_SUCCESS;
+    }
 
     let eval = ngx_params()
         .lock()
         .unwrap()
         .get(&params)
-        .and_then(|b| build_temporal_desc(b, create_flags, out_size, first_eval));
+        .and_then(|b| {
+            build_temporal_desc_ctx(
+                b,
+                context_id,
+                create_flags,
+                has_create_flags,
+                out_size,
+                render_preset,
+                first_eval,
+            )
+        });
 
     if let Some((desc, has_temporal_inputs)) = eval {
         if cmd_list != 0 {
@@ -698,6 +980,7 @@ pub extern "win64" fn NVSDK_NGX_D3D12_ReleaseFeature(feature_handle: usize) -> i
     if ngx_features().lock().unwrap().remove(&feature_handle).is_none() {
         return NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_FOUND;
     }
+    crate::d3d12::cmdlist::evict_temporal_scaler_context(ngx_context_id(feature_handle));
     NVSDK_NGX_RESULT_SUCCESS
 }
 
@@ -816,15 +1099,30 @@ mod tests {
                 b"FrameInterpolation.Available\0".as_slice(),
                 b"DLSSG.Available\0".as_slice(),
                 b"DLSSD.Available\0".as_slice(),
-                b"DeepDVC.Available\0".as_slice(),
             ] {
                 val = 99;
                 assert_eq!(
                     ngx_param_get_i(params, key.as_ptr(), &mut val),
                     NVSDK_NGX_RESULT_SUCCESS
                 );
-                assert_eq!(val, 0, "key {:?} must be 0", CStr::from_bytes_with_nul(key));
+                assert_eq!(val, 1, "key {:?} must be 1 (MetalFX bridge)", CStr::from_bytes_with_nul(key));
             }
+            val = 99;
+            assert_eq!(
+                ngx_param_get_i(params, b"DeepDVC.Available\0".as_ptr(), &mut val),
+                NVSDK_NGX_RESULT_SUCCESS
+            );
+            assert_eq!(val, 0);
+            // DLSSDOptimalSettingsCallback is published alongside the DLSS callback.
+            let vtbl = std::ptr::read_unaligned(params as *const *const usize);
+            let get_void_ptr: unsafe extern "win64" fn(usize, *const u8, *mut usize) -> i32 =
+                std::mem::transmute(std::ptr::read_unaligned(vtbl.add(15)));
+            let mut d_cb = 0usize;
+            assert_eq!(
+                get_void_ptr(params, b"DLSSDOptimalSettingsCallback\0".as_ptr(), &mut d_cb),
+                NVSDK_NGX_RESULT_SUCCESS
+            );
+            assert_eq!(d_cb, ngx_dlss_optimal_settings_callback as *const () as usize);
 
             // Missing keys MUST NOT default to 1; they return INVALID_PARAMETER and write 0.
             let mut u64_out = 77u64;
@@ -923,13 +1221,8 @@ mod tests {
             ngx_param_set_ui(params, b"OutHeight\0".as_ptr(), 1440);
         }
 
-        // Unsupported features are honestly rejected.
-        for bad_feat in [
-            NVSDK_NGX_FEATURE_FRAME_GENERATION,
-            NVSDK_NGX_FEATURE_DEEP_DVC,
-            NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION,
-            99,
-        ] {
+        // DeepDVC (and unknown ids) remain unsupported.
+        for bad_feat in [NVSDK_NGX_FEATURE_DEEP_DVC, 99] {
             let mut h = 0xDEADusize;
             assert_eq!(
                 NVSDK_NGX_D3D12_CreateFeature(0, bad_feat, params, &mut h),
@@ -938,7 +1231,7 @@ mod tests {
             assert_eq!(h, 0);
         }
 
-        // SuperSampling and ImageSignalProcessing succeed.
+        // SuperSampling, ImageSignalProcessing, RayReconstruction and FrameGeneration succeed.
         let mut sr_handle = 0usize;
         assert_eq!(
             NVSDK_NGX_D3D12_CreateFeature(0, NVSDK_NGX_FEATURE_SUPER_SAMPLING, params, &mut sr_handle),
@@ -958,6 +1251,29 @@ mod tests {
         );
         assert_ne!(isp_handle, 0);
 
+        let mut rr_handle = 0usize;
+        assert_eq!(
+            NVSDK_NGX_D3D12_CreateFeature(
+                0,
+                NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION,
+                params,
+                &mut rr_handle
+            ),
+            NVSDK_NGX_RESULT_SUCCESS
+        );
+        assert_ne!(rr_handle, 0);
+        let mut fg_handle = 0usize;
+        assert_eq!(
+            NVSDK_NGX_D3D12_CreateFeature(
+                0,
+                NVSDK_NGX_FEATURE_FRAME_GENERATION,
+                params,
+                &mut fg_handle
+            ),
+            NVSDK_NGX_RESULT_SUCCESS
+        );
+        assert_ne!(fg_handle, 0);
+
         unsafe {
             ngx_param_set_ptr(params, b"Color\0".as_ptr(), 0x1000);
             ngx_param_set_ptr(params, b"Output\0".as_ptr(), 0x2000);
@@ -976,7 +1292,15 @@ mod tests {
         let st = *ngx_features().lock().unwrap().get(&sr_handle).unwrap();
         let (desc, has_temporal) = {
             let guard = ngx_params().lock().unwrap();
-            build_temporal_desc(guard.get(&params).unwrap(), st.create_flags, st.out_size, st.first_eval)
+            build_temporal_desc_ctx(
+                guard.get(&params).unwrap(),
+                ngx_context_id(sr_handle),
+                st.create_flags,
+                st.has_create_flags,
+                st.out_size,
+                st.render_preset,
+                st.first_eval,
+            )
                 .unwrap()
         };
         assert!(has_temporal);
@@ -994,6 +1318,8 @@ mod tests {
         assert!(desc.auto_exposure);
         assert!(desc.jittered_motion_vectors);
         assert!(!desc.output_resolution_motion_vectors);
+        assert_eq!(desc.context_id, ngx_context_id(sr_handle));
+        assert_eq!(desc.color_is_hdr, Some(true));
         assert!(desc.reset);
 
         // Evaluating with an unknown handle fails honestly.
@@ -1014,6 +1340,93 @@ mod tests {
             NVSDK_NGX_D3D12_ReleaseFeature(isp_handle),
             NVSDK_NGX_RESULT_SUCCESS
         );
+        assert_eq!(
+            NVSDK_NGX_D3D12_ReleaseFeature(rr_handle),
+            NVSDK_NGX_RESULT_SUCCESS
+        );
+        assert_eq!(
+            NVSDK_NGX_D3D12_ReleaseFeature(fg_handle),
+            NVSDK_NGX_RESULT_SUCCESS
+        );
+        assert_eq!(
+            NVSDK_NGX_D3D12_DestroyParameters(params),
+            NVSDK_NGX_RESULT_SUCCESS
+        );
+    }
+
+    #[test]
+    fn ngx_ray_reconstruction_and_frame_generation_desc_builders() {
+        let mut params = 0usize;
+        assert_eq!(
+            NVSDK_NGX_D3D12_AllocateParameters(&mut params),
+            NVSDK_NGX_RESULT_SUCCESS
+        );
+        unsafe {
+            ngx_param_set_i(
+                params,
+                b"DLSS.Feature.Create.Flags\0".as_ptr(),
+                NGX_DLSS_FLAG_DEPTH_INVERTED as i32,
+            );
+            ngx_param_set_ui(params, b"OutWidth\0".as_ptr(), 2560);
+            ngx_param_set_ui(params, b"OutHeight\0".as_ptr(), 1440);
+            ngx_param_set_ptr(params, b"Color\0".as_ptr(), 0x1000);
+            ngx_param_set_ptr(params, b"Output\0".as_ptr(), 0x2000);
+            ngx_param_set_ptr(params, b"Depth\0".as_ptr(), 0x3000);
+            ngx_param_set_ptr(params, b"MotionVectors\0".as_ptr(), 0x4000);
+            ngx_param_set_ptr(params, b"DLSS.Input.DiffuseAlbedo\0".as_ptr(), 0x5000);
+            ngx_param_set_ptr(params, b"DLSS.Input.SpecularAlbedo\0".as_ptr(), 0x6000);
+            ngx_param_set_ptr(params, b"DLSS.Input.Normals\0".as_ptr(), 0x7000);
+            ngx_param_set_ptr(params, b"DLSS.Input.Roughness\0".as_ptr(), 0x8000);
+            ngx_param_set_ptr(params, b"DLSSD.SpecularHitDistance\0".as_ptr(), 0x9000);
+            ngx_param_set_ptr(params, b"DLSSD.TransparencyLayer\0".as_ptr(), 0xa000);
+            ngx_param_set_ptr(params, b"Hudless\0".as_ptr(), 0xb000);
+            ngx_param_set_ptr(params, b"UIColorAndAlpha\0".as_ptr(), 0xc000);
+            ngx_param_set_ptr(params, b"BidirectionalDistortionField\0".as_ptr(), 0xd000);
+            ngx_param_set_f(params, b"Jitter.Offset.X\0".as_ptr(), 0.5);
+            ngx_param_set_f(params, b"Jitter.Offset.Y\0".as_ptr(), -0.25);
+            ngx_param_set_f(params, b"MV.Scale.X\0".as_ptr(), -1.0);
+            ngx_param_set_f(params, b"MV.Scale.Y\0".as_ptr(), 1.0);
+            ngx_param_set_f(params, b"FrameGeneration.DeltaTime\0".as_ptr(), 1.0 / 120.0);
+            ngx_param_set_ui(params, b"DLSS.Render.Subrect.Dimensions.Width\0".as_ptr(), 1280);
+            ngx_param_set_ui(params, b"DLSS.Render.Subrect.Dimensions.Height\0".as_ptr(), 720);
+        }
+
+        let (denoised, has_temporal, fg) = {
+            let guard = ngx_params().lock().unwrap();
+            let block = guard.get(&params).unwrap();
+            let (denoised, has_temporal) =
+                build_denoised_desc(block, 0, NGX_DLSS_FLAG_DEPTH_INVERTED, true, [2560, 1440], 0, true)
+                    .unwrap();
+            let fg =
+                build_frame_interp_desc(block, NGX_DLSS_FLAG_DEPTH_INVERTED, [2560, 1440], true)
+                    .unwrap();
+            (denoised, has_temporal, fg)
+        };
+        assert!(has_temporal);
+        assert_eq!(denoised.base.render_size, [1280, 720]);
+        assert_eq!(denoised.base.upscale_size, [2560, 1440]);
+        assert_eq!(denoised.base.motion_vector_scale, [-1.0, 1.0]);
+        assert_eq!(denoised.base.jitter_offset, [0.5, -0.25]);
+        assert_eq!(denoised.base.context_id, 0);
+        assert_eq!(denoised.diffuse_albedo as usize, 0x5000);
+        assert_eq!(denoised.specular_albedo as usize, 0x6000);
+        assert_eq!(denoised.normal as usize, 0x7000);
+        assert_eq!(denoised.roughness as usize, 0x8000);
+        assert_eq!(denoised.specular_hit_distance as usize, 0x9000);
+        assert_eq!(denoised.transparency_overlay as usize, 0xa000);
+
+        assert_eq!(fg.color as usize, 0xb000, "hudless color preferred when present");
+        assert_eq!(fg.output as usize, 0x2000);
+        assert_eq!(fg.ui as usize, 0xc000);
+        assert_eq!(fg.distortion as usize, 0xd000);
+        assert_eq!(fg.output_size, [2560, 1440]);
+        assert_eq!(fg.input_size, [1280, 720]);
+        assert_eq!(fg.motion_vector_scale, [-1.0, 1.0]);
+        assert!((fg.delta_time - 1.0 / 120.0).abs() < 1e-6);
+        assert!(fg.depth_reversed);
+        assert!(fg.reset);
+        assert!(!fg.ui_composited, "hudless + separate UI is not composited");
+
         assert_eq!(
             NVSDK_NGX_D3D12_DestroyParameters(params),
             NVSDK_NGX_RESULT_SUCCESS
