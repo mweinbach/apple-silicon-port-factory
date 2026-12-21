@@ -5051,6 +5051,9 @@ impl<'f> EmitCtx<'f> {
             let vt = self.next_tmp("lv");
             let off = k * esz;
             let load_expr = match eff_space {
+                MemSpace::Global if volatile => {
+                    format!("*(volatile device const {mt}*)(uintptr_t)({at} + {off}ull)")
+                }
                 MemSpace::Global => format!("*(device const {mt}*)(uintptr_t)({at} + {off}ull)"),
                 MemSpace::Shared if volatile => {
                     format!("*(volatile {sm_sp} {mt}*)(_smem + ({at} + {off}u))")
@@ -5112,6 +5115,9 @@ impl<'f> EmitCtx<'f> {
             let sv = self.read_val(s, ty)?;
             let off = k * esz;
             match space {
+                MemSpace::Global if volatile => {
+                    let _ = write!(out, "*(volatile device {mt}*)(uintptr_t)({at} + {off}ull) = {sv}; ");
+                }
                 MemSpace::Global => {
                     let _ = write!(out, "*(device {mt}*)(uintptr_t)({at} + {off}ull) = {sv}; ");
                 }
@@ -7327,7 +7333,7 @@ static inline uint32_t ptx_prmt_b32(uint32_t a, uint32_t b, uint32_t sel, uint32
     for (uint i = 0u; i < 4u; ++i) {
         uint32_t idx = i;
         if (mode == 1u) idx = m + i;                         // f4e
-        else if (mode == 2u) idx = 7u - ((m + i) & 7u);      // b4e
+        else if (mode == 2u) idx = (m - i) & 7u;             // b4e
         else if (mode == 3u) idx = m;                        // rc8
         else if (mode == 4u) idx = (i < m) ? m : i;          // ecl
         else if (mode == 5u) idx = (i > m) ? m : i;          // ecr

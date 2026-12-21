@@ -29,7 +29,7 @@ use super::pipeline::{compute_pipeline_from_function_tg, MtlComputePipeline};
 use super::resource::MtlBuffer;
 
 /// Bump whenever `ptx.rs` codegen changes so on-disk PSO archives stay fresh.
-pub(crate) const TRANSLATOR_VERSION: &str = "v11";
+pub(crate) const TRANSLATOR_VERSION: &str = "v12";
 
 const MAX_TEX_SLOTS: usize = 8192;
 const MAX_SURF_SLOTS: usize = 4096;
@@ -3569,5 +3569,37 @@ exit_early:
         assert_eq!(u64_at(40) as i64, 0x7fff_ff80_0000_0000u64 as i64);
         assert_eq!(u64_at(48) as i64, 0);
         assert_eq!(u64_at(56), u64::MAX);
+
+        // `prmt.b32.b4e` across all 4 selectors + `ld/st.volatile.global`.
+        let ptx_prmt = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_prmt_vol(.param .u64 out_ptr) {
+    .reg .u64 %rd<2>;
+    .reg .b32 %r<8>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.b32 %r0, 0x03020100;
+    mov.b32 %r1, 0x07060504;
+    prmt.b32.b4e %r2, %r0, %r1, 0; // 0x05060700
+    prmt.b32.b4e %r3, %r0, %r1, 1; // 0x06070001
+    prmt.b32.b4e %r4, %r0, %r1, 2; // 0x07000102
+    prmt.b32.b4e %r5, %r0, %r1, 3; // 0x00010203
+    st.volatile.global.u32 [%rd0+0], %r2;
+    ld.volatile.global.u32 %r6, [%rd0+0];
+    st.global.u32 [%rd0+4], %r3;
+    st.global.u32 [%rd0+8], %r4;
+    st.global.u32 [%rd0+12], %r5;
+    st.global.u32 [%rd0+16], %r6;
+    ret;
+}
+"#;
+        let tk_pv = ptx::translate_entry_with_opts(ptx_prmt, Some("test_prmt_vol"), &ptx::TranslateOpts::default()).unwrap();
+        let body_pv = tk_pv.msl.split_once("kernel void ").expect("kernel void").1;
+        assert!(body_pv.contains("*(volatile device uint32_t*)"), "missing volatile global store");
+        assert!(body_pv.contains("*(volatile device const uint32_t*)"), "missing volatile global load");
+        let pout = run_ptx_buf(ptx_prmt, "test_prmt_vol", [1, 1, 1], [1, 1, 1], 20, &[]);
+        let pv: Vec<u32> = pout.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(pv, [0x0506_0700, 0x0607_0001, 0x0700_0102, 0x0001_0203, 0x0506_0700]);
     }
 }
