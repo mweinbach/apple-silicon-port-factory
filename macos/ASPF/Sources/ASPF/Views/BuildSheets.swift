@@ -142,6 +142,10 @@ struct BuildSheet: View {
                     Text(output).font(.caption).textSelection(.enabled)
                     if !ios {
                         Toggle("Sealed build with precompiled shaders", isOn: $sealed)
+                        if !sealed {
+                            Text("The built-in shader converter uses Xcode’s Metal tools as you play.")
+                                .foregroundStyle(.secondary)
+                        }
                         if !sealed && game.store == "steam" {
                             Toggle("Allow Steam IPC", isOn: $ipc)
                             Text(

@@ -35,7 +35,7 @@ struct SetupView: View {
             Text(model.prefs.games).font(.caption)
         }
         Section("Prerequisites") {
-            ForEach(model.setup?.prerequisites ?? []) { row in
+            ForEach(model.setup?.prerequisitesForSetup ?? []) { row in
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(row.name).bold()
@@ -63,11 +63,6 @@ struct SetupView: View {
             if let job = model.queue.active {
                 Text(job.target)
                 ProgressView(value: model.queue.progress?.percent, total: 100)
-            }
-            Button("Install Apple MSC .pkg…") {
-                if let path = choose("Apple Metal Shader Converter", type: "pkg") {
-                    model.queue.enqueue(.installMsc, path, ["install-msc", path])
-                }
             }
             Button("Check Again") { model.refresh() }
         }

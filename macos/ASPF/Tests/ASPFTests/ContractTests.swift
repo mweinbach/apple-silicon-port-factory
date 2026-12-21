@@ -16,7 +16,14 @@ private func fixture<T>(_ name: String, _ type: T.Type) throws -> T where T: Dec
     #expect(updates.latest?.releaseUrl == "https://example.org/v1.1.0")
     try PortFactoryClient.validate(["check-updates", "--app-version", "1.0.0"])
     try PortFactoryClient.validate(["sdk-install-update", "--archive", "/tmp/sdk.tar.gz", "--sha256", "abc"])
-    #expect(try fixture("setup-check", Setup.self).prerequisites.contains { $0.id == "runtime_sdk" })
+    let setup = try fixture("setup-check", Setup.self)
+    #expect(setup.prerequisitesForSetup.contains { $0.id == "runtime_sdk" })
+    #expect(setup.canBuildMacosUnsealed && setup.canBuildMacosSealed)
+    for id in ["metal_shader_converter", "dxilconv"] {
+        let item = try #require(setup.prerequisites.first { $0.id == id })
+        #expect(item.optional == true && item.status == "missing")
+        #expect(!setup.prerequisitesForSetup.contains { $0.id == id })
+    }
     #expect(try fixture("sdk-info", SDK.self).targets.contains("macos"))
     #expect(try fixture("status", Stores.self).stores.count == 2)
     #expect(try fixture("accounts", Stores.self).stores.first?.active == "default")
@@ -34,7 +41,11 @@ private func fixture<T>(_ name: String, _ type: T.Type) throws -> T where T: Dec
     #expect(try fixture("bundles", Products.self).bundles.first?.mac == true)
     #expect(try fixture("shader-capture-inspect", Capture.self).iosSupported == 0)
     #expect(try fixture("estimate-storage", Estimate.self).sourceBytes == 0)
-    #expect(try fixture("bundle-verify", Verification.self).bundles.first?.checks.first?.status == "fail")
+    let reports = try fixture("bundle-verify", Verification.self).bundles
+    #expect(reports.first?.checks.first?.status == "fail")
+    let native = try #require(reports.first { $0.passed && $0.shaderMode == "Built-in shader converter" })
+    #expect(native.checks.contains { $0.name == "cold_dxil_metald" && $0.status == "pass" })
+    #expect(reports.contains { $0.passed && $0.shaderMode == "Precompiled shaders" })
 }
 
 @Test func progress() throws {

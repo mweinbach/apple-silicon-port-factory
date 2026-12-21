@@ -27,8 +27,9 @@ struct Event: Codable, Sendable {
 struct Setup: Decodable {
     struct Item: Decodable, Identifiable {
         let id: String, name: String, status: String, version: String?, detail: String, remediation: String,
-            requiredFor: [String]
+            requiredFor: [String], optional: Bool?
     }
+    var prerequisitesForSetup: [Item] { prerequisites.filter { $0.optional != true } }
     let prerequisites: [Item], canBuildIosSealed: Bool, canBuildMacosSealed: Bool, canBuildMacosUnsealed: Bool
 }
 struct SDK: Decodable {
@@ -131,6 +132,15 @@ struct Verification: Decodable {
     struct Check: Decodable { let name: String, status: String, detail: String }
     struct Report: Decodable {
         let appPath: String, steamIpc: String, gpuFamily: String?, passed: Bool, checks: [Check]
+        var shaderMode: String? {
+            switch checks.first(where: { $0.name == "msc_mode" })?.detail {
+            case "native-no-msc": "Built-in shader converter"
+            case "sealed-no-msc": "Precompiled shaders"
+            case "host-msc-opt-in", "host-msc": "Host MSC"
+            case "bundled-msc-local-only": "Bundled MSC · Local only"
+            case let mode: mode
+            }
+        }
     }
     let bundles: [Report]
 }

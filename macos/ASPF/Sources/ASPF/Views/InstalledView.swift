@@ -101,7 +101,7 @@ struct VerificationSummary: View {
     nonisolated static func read(_ job: Job, _ mac: Bool) async -> String {
         guard let data = try? Data(contentsOf: job.log) else { return "" }
         if mac, let r = try? Envelope<Verification>.parse(data).data?.bundles.first {
-            return ["Steam IPC · " + r.steamIpc, r.gpuFamily, r.checks.first { $0.name == "msc_mode" }?.detail]
+            return ["Steam IPC · " + r.steamIpc, r.gpuFamily, r.shaderMode]
                 .compactMap { $0 }.joined(separator: "   ")
         }
         struct IOS: Decodable { let gpuFamily: String? }

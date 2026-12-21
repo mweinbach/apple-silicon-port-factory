@@ -70,7 +70,7 @@ enum Page: String, CaseIterable, Identifiable {
         if !UserDefaults.standard.bool(forKey: "didShowSetup") && !Task.isCancelled {
             onboarding =
                 setup == nil
-                || setup?.prerequisites.contains { $0.status != "ok" && !$0.requiredFor.isEmpty } == true
+                || setup?.prerequisitesForSetup.contains { $0.status != "ok" && !$0.requiredFor.isEmpty } == true
             UserDefaults.standard.set(true, forKey: "didShowSetup")
         }
         do {

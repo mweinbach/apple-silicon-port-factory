@@ -88,7 +88,6 @@ struct PortFactoryClient: Sendable {
     ) async throws -> Data {
         try Self.validate(args)
         var env = environment
-        if args.contains("--precompiled-shaders") { env["PORT_SHADER_COMPILER"] = "native" }
         env["PORT_RUNTIME_SDK"] = runtime.root?.path
         let auth = args.starts(with: ["store", "login"])
         let store = args.first == "store"
