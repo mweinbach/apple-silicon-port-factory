@@ -94,6 +94,10 @@ pub struct CommandList {
     // Guard the hot recording path without taking a second mutex per command.
     open: AtomicBool,
     has_native: AtomicBool,
+    /// Set when a `launch_cubin` encode failed on this recording (cleared on Reset
+    /// or `take_cubin_failed`); kept separate from `Recording::failed` so hosted NGX
+    /// callers can cleanly fall back to MetalFX without poisoning the command list.
+    cubin_failed: AtomicBool,
     /// Calling-thread state. Reset may precede CS replay of a previous list.
     recording: Mutex<Recording>,
     /// Metal-side state, touched only by replayed commands (CS thread).
@@ -285,6 +289,7 @@ unsafe fn new_list(ty: u32, alloc: Option<*mut c_void>, pso: *mut c_void, riid: 
         health: current_health(),
         open: AtomicBool::new(false),
         has_native: AtomicBool::new(false),
+        cubin_failed: AtomicBool::new(false),
         recording: Mutex::default(),
         state: Mutex::new(ListState { l, gfx: GfxState::default(), error: None, close_hr: S_OK }),
         pending: Mutex::default(),
@@ -531,6 +536,7 @@ unsafe fn begin_list(this: PL, alloc: *mut c_void, pso: *mut c_void) -> HRESULT 
     let is_native = p.as_ref().is_some_and(PsoCmd::native);
     r.native = is_native;
     list.has_native.store(is_native, Ordering::Relaxed);
+    list.cubin_failed.store(false, Ordering::Release);
     r.submitted = false;
     list.open.store(true, Ordering::Relaxed);
     drop(r);
@@ -1787,7 +1793,17 @@ pub fn cubin_register_surface_id(rw_id: u64) -> Result<u32, String> {
     d3d12_metal::metal::cubin::register_surface_id(rw_id)
 }
 
+/// Return and clear whether any [`launch_cubin`] call failed on `list`.
+pub(crate) unsafe fn take_cubin_failed(list: *mut c_void) -> bool {
+    Obj::<CommandList>::from_iface(list)
+        .is_some_and(|this| Obj::get(this).cubin_failed.swap(false, Ordering::AcqRel))
+}
+
 /// Record a compiled CUDA cubin compute dispatch on a D3D12 command list.
+///
+/// Waits for command-stream replay so encode failures (for example unknown
+/// handles, shader compile errors, or spilled-shared-memory pool limits) are
+/// returned directly instead of reported as `NVAPI_OK`.
 pub unsafe fn launch_cubin(
     list: *mut c_void,
     handle: u64,
@@ -1797,13 +1813,54 @@ pub unsafe fn launch_cubin(
     let Some(this) = Obj::<CommandList>::from_iface(list) else {
         return Err(format!("launch_cubin: foreign command list {list:?}"));
     };
-    let owned = params.to_vec();
-    rec(this, move |l| {
-        if let Err(e) = l.l.launch_cubin(handle, grid, &owned) {
-            log::warn!(target: "d3d", "launch_cubin({handle:#x}, {grid:?}): {e}");
+    let cl = Obj::get(this);
+    if !cl.open.load(Ordering::Relaxed) {
+        let mut r = cl.recording.lock().unwrap();
+        if r.failed == S_OK {
+            r.failed = failed!(E_FAIL, "command recorded outside Begin/Close");
         }
+        cl.cubin_failed.store(true, Ordering::Release);
+        return Err("launch_cubin: command list is not open".into());
+    }
+    let owned = params.to_vec();
+    let res: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+    let res_out = Arc::clone(&res);
+    let run = move |l: &mut ListState| {
+        let r = l.l.launch_cubin(handle, grid, &owned);
+        *res_out.lock().unwrap() = Some(r);
+    };
+    if cs::enabled() && !cs::on_cs() {
+        let target = {
+            let mut pending = cl.pending.lock().unwrap();
+            pending.push(run);
+            send(this, &mut pending)
+        };
+        cs::wait_for_replay(target);
+    } else {
+        let batch = {
+            let mut pending = cl.pending.lock().unwrap();
+            if pending.is_empty() {
+                None
+            } else {
+                let fresh = buf_pool().lock().unwrap().pop().unwrap_or_default();
+                Some(std::mem::replace(&mut *pending, fresh))
+            }
+        };
+        let mut s = st(this);
+        if let Some(mut batch) = batch {
+            batch.run(&mut s);
+            buf_pool().lock().unwrap().push(batch);
+        }
+        run(&mut s);
+    }
+    let out = res.lock().unwrap().take().unwrap_or_else(|| {
+        Err(format!("launch_cubin({handle:#x}, {grid:?}): replay did not complete"))
     });
-    Ok(())
+    if let Err(ref e) = out {
+        cl.cubin_failed.store(true, Ordering::Release);
+        log::warn!(target: "d3d", "launch_cubin({handle:#x}, {grid:?}): {e}");
+    }
+    out
 }
 
 /// Returns `true` when `iface` is a valid D3D12 `CommandList` COM object created by us.
@@ -2768,6 +2825,42 @@ mod tests {
             assert_eq!(close_fn(list), S_OK);
             cs::flush();
             assert!(cl.state.lock().unwrap().l.sample_positions().is_empty());
+
+            com_release(list);
+            com_release(alloc);
+        }
+    }
+
+    #[test]
+    fn launch_cubin_propagates_backend_failure() {
+        if d3d12_metal::metal::device().is_none() {
+            return;
+        }
+        unsafe {
+            assert!(launch_cubin(std::ptr::null_mut(), 1, [1, 1, 1], &[]).is_err());
+
+            let mut alloc: *mut c_void = std::ptr::null_mut();
+            assert_eq!(queue::create_allocator(0, &IID_ID3D12CommandAllocator, &mut alloc), S_OK);
+            let mut list: *mut c_void = std::ptr::null_mut();
+            assert_eq!(create(0, alloc, std::ptr::null_mut(), &IID_ID3D12GraphicsCommandList, &mut list), S_OK);
+
+            // Unknown cubin handle must return Err synchronously and set `cubin_failed`
+            // without poisoning the command list for MetalFX fallback.
+            assert!(launch_cubin(list, 0xdead_beef, [1, 1, 1], &[]).is_err());
+            assert!(take_cubin_failed(list));
+            assert!(!take_cubin_failed(list));
+
+            // Oversized spilled-shared-memory pool (> MAX_SPILLED_SMEM_POOL_BYTES) must also fail.
+            let ptx = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() { .shared .b8 s[40960]; st.shared.u8 [s], 0; ret; }\n";
+            let h = cubin_create_shader(ptx.as_bytes(), [32, 1, 1], Some("e"), 0).unwrap();
+            assert!(launch_cubin(list, h, [16384, 1, 1], &[]).is_err());
+            assert!(take_cubin_failed(list));
+            assert!(cubin_destroy_shader(h));
+
+            // Closing remains valid; launching on a closed list fails and sets the flag.
+            assert_eq!(close_list(list), S_OK);
+            assert!(launch_cubin(list, 0xdead_beef, [1, 1, 1], &[]).is_err());
+            assert!(take_cubin_failed(list));
 
             com_release(list);
             com_release(alloc);

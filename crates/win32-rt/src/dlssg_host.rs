@@ -919,19 +919,7 @@ pub(crate) unsafe fn evaluate_streamline_fg(
         }
         param_set_i(p, "DLSSG.OutputDisableInterpolation", 0);
 
-        let res = with_dlssg_call(|| {
-            crate::call_guest8(
-                dll.fn_evaluate,
-                cmd_list as u64,
-                sess.handle as u64,
-                p as u64,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ) as i32
-        });
+        let res = call_evaluate(dll.fn_evaluate, cmd_list, sess.handle, p, 0);
         if res != NVSDK_NGX_RESULT_SUCCESS {
             return Err(format!("dlssg: EvaluateFeature(idx={idx}/{mfc}) failed: {res:#x}"));
         }
@@ -1011,6 +999,38 @@ pub(crate) unsafe fn ngx_create_feature_for(
     }
 }
 
+/// `NVSDK_NGX_Result_Fail_PlatformError`, returned if a hosted DLL reports success
+/// after swallowing an `NVAPI_ERROR` from a failed cubin encode.
+const NVSDK_NGX_RESULT_FAIL_PLATFORM_ERROR: i32 = 0xBAD0_0002u32 as i32;
+
+unsafe fn call_evaluate(
+    fn_evaluate: usize,
+    cmd_list: *mut c_void,
+    handle: usize,
+    params: usize,
+    callback: usize,
+) -> i32 {
+    let _ = crate::d3d12::cmdlist::take_cubin_failed(cmd_list);
+    let res = with_dlssg_call(|| {
+        crate::call_guest8(
+            fn_evaluate,
+            cmd_list as u64,
+            handle as u64,
+            params as u64,
+            callback as u64,
+            0,
+            0,
+            0,
+            0,
+        ) as i32
+    });
+    if res == NVSDK_NGX_RESULT_SUCCESS && crate::d3d12::cmdlist::take_cubin_failed(cmd_list) {
+        NVSDK_NGX_RESULT_FAIL_PLATFORM_ERROR
+    } else {
+        res
+    }
+}
+
 /// Direct NGX passthrough for `NVSDK_NGX_D3D12_EvaluateFeature` on any hosted snippet.
 pub(crate) unsafe fn ngx_evaluate_feature_for(
     kind: NgxKind,
@@ -1022,19 +1042,7 @@ pub(crate) unsafe fn ngx_evaluate_feature_for(
     let Ok(dll) = ensure_kind_loaded(kind, std::ptr::null_mut()) else {
         return 0xBAD0_0001u32 as i32;
     };
-    with_dlssg_call(|| {
-        crate::call_guest8(
-            dll.fn_evaluate,
-            cmd_list as u64,
-            handle as u64,
-            params as u64,
-            callback as u64,
-            0,
-            0,
-            0,
-            0,
-        ) as i32
-    })
+    call_evaluate(dll.fn_evaluate, cmd_list as *mut c_void, handle, params, callback)
 }
 
 /// Direct NGX passthrough for `NVSDK_NGX_D3D12_ReleaseFeature` on any hosted snippet.
@@ -1340,10 +1348,7 @@ unsafe fn evaluate_streamline_upscale(
     }
 
     let handle = sess.handle;
-    let res = with_dlssg_call(|| {
-        crate::call_guest8(dll.fn_evaluate, cmd_list as u64, handle as u64, p as u64, 0, 0, 0, 0, 0)
-            as i32
-    });
+    let res = call_evaluate(dll.fn_evaluate, cmd_list, handle, p, 0);
     if res == NVSDK_NGX_RESULT_SUCCESS {
         Ok(())
     } else {

@@ -600,10 +600,12 @@ unsafe fn run_present_dlssg(st: &mut State, queue: *mut c_void, sync: u32) -> Op
     }
 
     let mut mfx_encoded: Option<Arc<AtomicBool>> = None;
+    let mut dll_failed = false;
     let produced = if job.use_real_dll {
         match crate::dlssg_host::evaluate_streamline_fg(list, &job.dll_inputs, &outs[..want]) {
             Ok(n) => n,
             Err(e) => {
+                dll_failed = true;
                 static LOGGED_ERR: AtomicBool = AtomicBool::new(false);
                 if !LOGGED_ERR.swap(true, Ordering::Relaxed) {
                     log::warn!(target: "d3d", "{e} (skipping real DLSS-G frame)");
@@ -628,14 +630,15 @@ unsafe fn run_present_dlssg(st: &mut State, queue: *mut c_void, sync: u32) -> Op
     // visible before submitting/presenting `outs[0]` (avoiding presenting an
     // unwritten or stale auxiliary texture when MetalFX returns `Ok(false)`).
     super::cs::flush();
-    let produced = if close_hr != S_OK {
+    let cubin_failed = super::cmdlist::take_cubin_failed(list);
+    let produced = if close_hr != S_OK || cubin_failed {
         0
     } else if let Some(flag) = mfx_encoded {
         usize::from(flag.load(Ordering::Acquire))
     } else {
         produced
     };
-    if close_hr == S_OK && (produced > 0 || job.use_real_dll) {
+    if close_hr == S_OK && !cubin_failed && (produced > 0 || (job.use_real_dll && !dll_failed)) {
         super::queue::submit_one_list(queue, list);
         super::cs::flush();
     }

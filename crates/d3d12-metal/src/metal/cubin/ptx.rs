@@ -4295,7 +4295,7 @@ impl<'f> EmitCtx<'f> {
             }
             "setp" => self.lower_setp(mods, &args, op),
             "set" => self.lower_set(mods, &args, op),
-            "bar" => self.lower_bar(mods),
+            "bar" => self.lower_bar(mods, &args, op),
             "membar" | "fence" => self.lower_membar_fence(base, mods, op),
             "shfl" => self.lower_shfl(mods, &args, op),
             "vote" => self.lower_vote(mods, &args, op),
@@ -5115,6 +5115,9 @@ impl<'f> EmitCtx<'f> {
                 ValTy::U32 => (ValTy::U64, "uint64_t"),
                 _ => return Err(format!("unsupported {base}.wide type {ty:?}")),
             };
+            if sat {
+                return Err(format!("unsupported saturating {base}.wide {mods:?}"));
+            }
             let a = self.read_val(arg(args, 1, base)?, ty)?;
             let b = self.read_val(arg(args, 2, base)?, ty)?;
             let prod = format!("({cast_fn}({a}) * {cast_fn}({b}))");
@@ -5133,6 +5136,8 @@ impl<'f> EmitCtx<'f> {
             "add" => {
                 if ty.is_float() {
                     format!("(({a}) + ({b}))")
+                } else if sat && ty == ValTy::S32 {
+                    format!("metal::addsat(({a}), ({b}))")
                 } else {
                     wrapping_bin("+", &a, &b, ty)
                 }
@@ -5140,6 +5145,8 @@ impl<'f> EmitCtx<'f> {
             "sub" => {
                 if ty.is_float() {
                     format!("(({a}) - ({b}))")
+                } else if sat && ty == ValTy::S32 {
+                    format!("metal::subsat(({a}), ({b}))")
                 } else {
                     wrapping_bin("-", &a, &b, ty)
                 }
@@ -5165,7 +5172,11 @@ impl<'f> EmitCtx<'f> {
                     ValTy::U32 => format!("uint32_t((uint64_t({a}) * uint64_t({b})) >> 32u)"),
                     _ => format!("metal::mulhi(({a}), ({b}))"),
                 };
-                wrapping_bin("+", &hi, &c, ty)
+                if sat && ty == ValTy::S32 {
+                    format!("metal::addsat(({hi}), ({c}))")
+                } else {
+                    wrapping_bin("+", &hi, &c, ty)
+                }
             }
             "mad" | "fma" => {
                 let c = self.read_val(arg(args, 3, base)?, ty)?;
@@ -5194,6 +5205,10 @@ impl<'f> EmitCtx<'f> {
         };
         if sat && ty.is_float() {
             expr = format!("metal::saturate({expr})");
+        } else if sat
+            && !(ty == ValTy::S32 && (matches!(base, "add" | "sub") || (base == "mad" && is_hi)))
+        {
+            return Err(format!("unsupported integer saturation in {base} {mods:?}"));
         }
         self.write_val(dst, ty, &expr)
     }
@@ -5241,6 +5256,8 @@ impl<'f> EmitCtx<'f> {
         };
         if sat && ty.is_float() {
             expr = format!("metal::saturate({expr})");
+        } else if sat {
+            return Err(format!("unsupported integer saturation in {base} {mods:?}"));
         }
         self.write_val(arg(args, 0, base)?, ty, &expr)
     }
@@ -5410,11 +5427,23 @@ impl<'f> EmitCtx<'f> {
         self.write_val(arg(args, 0, op)?, dst_ty, &expr)
     }
 
-    fn lower_bar(&self, mods: &[&str]) -> Result<String, String> {
-        if mods.contains(&"warp") {
-            Ok("simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);".into())
-        } else {
-            Ok("threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);".into())
+    fn lower_bar(&self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
+        match mods {
+            ["warp", "sync"] if args.len() == 1 => {
+                // `simdgroup_barrier` synchronizes the entire warp; reject partial or dynamic masks.
+                if !matches!(parse_literal(args[0].trim(), ValTy::U32), Ok(Some(ref s)) if s == "4294967295u") {
+                    return Err(format!("unsupported partial-warp barrier {op} {args:?}"));
+                }
+                Ok("simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);".into())
+            }
+            ["sync"] | ["sync", "aligned"] | ["cta", "sync"] | ["cta", "sync", "aligned"]
+                if args.len() == 1 =>
+            {
+                // Single-operand `bar.sync a` waits for all threads in the CTA.
+                // Counted (`bar.sync a, b`), `bar.arrive`, and `bar.red` forms are rejected below.
+                Ok("threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);".into())
+            }
+            _ => Err(format!("unsupported barrier {op} {args:?}")),
         }
     }
 

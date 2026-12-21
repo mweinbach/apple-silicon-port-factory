@@ -29,7 +29,7 @@ use super::pipeline::{compute_pipeline_from_function_tg, MtlComputePipeline};
 use super::resource::MtlBuffer;
 
 /// Bump whenever `ptx.rs` codegen changes so on-disk PSO archives stay fresh.
-pub(crate) const TRANSLATOR_VERSION: &str = "v7";
+pub(crate) const TRANSLATOR_VERSION: &str = "v8";
 
 const MAX_TEX_SLOTS: usize = 8192;
 const MAX_SURF_SLOTS: usize = 4096;
@@ -3159,5 +3159,71 @@ skip:
         }
         let out = run_ptx_buf(ptx, "test_fence", [1, 1, 1], [32, 1, 1], 4, &[]);
         assert_eq!(u32::from_le_bytes(out.try_into().unwrap()), 0x1234_5678);
+    }
+
+    #[test]
+    fn gpu_ptx_bar_and_int_sat() {
+        for ok in ["bar.sync 0;", "bar.sync.aligned 1;", "bar.cta.sync 0;", "bar.warp.sync 0xffffffff;", "bar.warp.sync -1;"] {
+            let p = format!(".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() {{ {ok} ret; }}\n");
+            assert!(
+                ptx::translate_entry_with_opts(&p, Some("e"), &ptx::TranslateOpts::default()).is_ok(),
+                "expected acceptance for {ok}"
+            );
+        }
+        for bad in [
+            "bar.sync 1, 32;",
+            "bar.sync.aligned 0, 64;",
+            "bar.arrive 0, 32;",
+            "bar.red.and.pred %p0, 0, %p1;",
+            "bar.warp.sync 0x0000ffff;",
+            "bar.warp.sync %r0;",
+            "add.sat.u32 %r0, %r1, %r2;",
+            "sub.sat.s64 %rd0, %rd1, %rd2;",
+            "mul.lo.sat.s32 %r0, %r1, %r2;",
+            "mad.lo.sat.s32 %r0, %r1, %r2, %r3;",
+            "mad.wide.sat.s32 %rd0, %r1, %r2, %rd3;",
+        ] {
+            let p = format!(
+                ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() {{\n  .reg .pred %p<2>; .reg .s32 %r<4>; .reg .s64 %rd<4>;\n  {bad}\n  ret;\n}}\n"
+            );
+            assert!(
+                ptx::translate_entry_with_opts(&p, Some("e"), &ptx::TranslateOpts::default()).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+        if crate::metal::device().is_none() {
+            return;
+        }
+        let ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_sat(.param .u64 out_ptr) {
+    .reg .u64 %rd<2>;
+    .reg .s32 %r<10>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.s32 %r0, 2147483647;
+    mov.s32 %r1, -2147483648;
+    add.sat.s32 %r2, %r0, 1;      // INT32_MAX
+    add.sat.s32 %r3, %r1, -1;     // INT32_MIN
+    add.sat.s32 %r4, 10, -3;      // 7
+    sub.sat.s32 %r5, %r1, 1;      // INT32_MIN
+    sub.sat.s32 %r6, %r0, -1;     // INT32_MAX
+    sub.sat.s32 %r7, -10, -3;     // -7
+    // (INT32_MAX * INT32_MAX) >> 32 = 0x3fffffff; + INT32_MAX saturates to INT32_MAX.
+    mad.hi.sat.s32 %r8, %r0, %r0, %r0;
+    st.global.s32 [%rd0+0], %r2;
+    st.global.s32 [%rd0+4], %r3;
+    st.global.s32 [%rd0+8], %r4;
+    st.global.s32 [%rd0+12], %r5;
+    st.global.s32 [%rd0+16], %r6;
+    st.global.s32 [%rd0+20], %r7;
+    st.global.s32 [%rd0+24], %r8;
+    ret;
+}
+"#;
+        let out = run_ptx_buf(ptx, "test_sat", [1, 1, 1], [1, 1, 1], 28, &[]);
+        let vals: Vec<i32> = out.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(vals, [i32::MAX, i32::MIN, 7, i32::MIN, i32::MAX, -7, i32::MAX]);
     }
 }
