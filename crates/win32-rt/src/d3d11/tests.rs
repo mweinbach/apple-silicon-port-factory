@@ -1984,6 +1984,18 @@ fn copy_structure_count_and_gpu_uav_counter_on_metal() {
             std::mem::transmute(vtbl_slot(dev, 8));
         let create_cs: unsafe extern "win64" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
             std::mem::transmute(vtbl_slot(dev, 18));
+        if dxil_metal::CompilerPolicy::from_env().unwrap() == dxil_metal::CompilerPolicy::Native {
+            // Validation-only creation must surface the unsupported
+            // UAV counter declaration even without an output object.
+            let opts = dxil_metal::CompileOptions::default();
+            let request = dxil_metal::CompileRequest::new(&cs_dxbc, None, &opts);
+            let error = dxil_metal::native_dxbc::translate(&request).err().unwrap();
+            assert!(error.is_unsupported() && error.to_string().contains("counter"), "{error}");
+            assert_eq!(create_cs(dev, cs_dxbc.as_ptr().cast(), cs_dxbc.len(), std::ptr::null_mut(), std::ptr::null_mut()), E_FAIL);
+            com_release(ctx);
+            com_release(dev);
+            return;
+        }
         let create_def: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT =
             std::mem::transmute(vtbl_slot(dev, 27));
 
@@ -2939,6 +2951,16 @@ fn gpu_driven_append_uav_copy_structure_count_into_draw_instanced_indirect_on_me
             std::mem::transmute(vtbl_slot(dev, 15));
         let create_cs: unsafe extern "win64" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
             std::mem::transmute(vtbl_slot(dev, 18));
+        if dxil_metal::CompilerPolicy::from_env().unwrap() == dxil_metal::CompilerPolicy::Native {
+            // Native DXBC rejects the counter declaration at creation. The reference
+            // path below must still execute the complete counter workload.
+            let mut rejected = std::ptr::dangling_mut();
+            assert_eq!(create_cs(dev, cs_dxbc.as_ptr().cast(), cs_dxbc.len(), std::ptr::null_mut(), &mut rejected), E_FAIL);
+            assert!(rejected.is_null());
+            com_release(ctx);
+            com_release(dev);
+            return;
+        }
         let create_rs: unsafe extern "win64" fn(*mut c_void, *const D3D11_RASTERIZER_DESC, *mut *mut c_void) -> HRESULT =
             std::mem::transmute(vtbl_slot(dev, 22));
 
@@ -4682,6 +4704,19 @@ fn sm5_hull_domain_tessellation_draw_and_pipeline_stats_on_metal() {
 
         copy_res(ctx, stg, rt);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE { pData: std::ptr::null_mut(), RowPitch: 0, DepthPitch: 0 };
+        if dxil_metal::CompilerPolicy::from_env().unwrap() == dxil_metal::CompilerPolicy::Native {
+            // FXC hull/domain shaders cannot yet be linked natively. Draw
+            // has no HRESULT, so readback must expose the failed pipeline.
+            let reason: unsafe extern "win64" fn(*mut c_void) -> HRESULT =
+                std::mem::transmute(vtbl_slot(dev, 39));
+            assert_eq!(reason(dev), DXGI_ERROR_DRIVER_INTERNAL_ERROR);
+            assert_eq!(map_fn(ctx, stg, 0, map_type::READ, 0, &mut mapped), DXGI_ERROR_DEVICE_REMOVED);
+            assert!(mapped.pData.is_null());
+            for obj in [q_stats, rs, il, ps, ds, hs, vs, rtv, stg, rt, vb, ctx, dev] {
+                com_release(obj);
+            }
+            return;
+        }
         assert_eq!(map_fn(ctx, stg, 0, map_type::READ, 0, &mut mapped), S_OK);
         // Solid magenta (255, 0, 255, 255) = 0xFFFF_00FF in RGBA8_UNORM.
         let px0 = std::ptr::read_unaligned(mapped.pData as *const u32);

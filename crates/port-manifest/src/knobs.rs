@@ -11,8 +11,8 @@
 //!
 //! ## Shader builds
 //!
-//! Set `PORT_SHADER_COMPILER` to `native` to require native translation or to
-//! `prefer-native` to allow MSC compatibility on macOS. The default is `msc`.
+//! `PORT_SHADER_COMPILER` defaults to `native`. Explicitly select `msc` for
+//! reference testing or `prefer-native` to permit MSC fallback on macOS.
 //! `PORT_SHADER_BACKEND` independently selects execution. A cache-only miss
 //! fails. Leave the compiler unset to let a sealed inventory supply its policy.
 //! The runner reports startup inputs before bundle activation or tool discovery.
@@ -4653,8 +4653,8 @@ pub const KNOBS: &[KnobSpec] = &[
         name: "PORT_SHADER_COMPILER",
         aliases: &[],
         kind: KnobType::Enum(&["msc", "native", "prefer-native"]),
-        default: "msc",
-        description: "Direct3D compiler policy. Use msc (default), native (require support) or prefer-native (allow MSC compatibility on macOS). Leave unset to inherit a sealed policy.",
+        default: "native",
+        description: "Direct3D compiler policy. Use native (default), msc (reference) or prefer-native (opt in to MSC fallback on macOS). Leave unset to inherit a sealed policy.",
         affects_aot_key: false,
         crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
@@ -5442,6 +5442,7 @@ mod tests {
         ("PORT_TEST_ACTIVATE_INVENTORY", TestChild, &["dxil-metal"]),
         ("PORT_TEST_GL_CONTEXT_CHILD", TestChild, &["win32-rt"]),
         ("PORT_TEST_CONVERSION_CHILD", TestChild, &["port-factory"]),
+        ("PORT_TEST_POLICY_CHILD", TestChild, &["dxil-metal"]),
         ("PORT_TEST_GRAPHICS_CHILD", TestChild, &["dxil-metal"]),
         ("PORT_TEST_MESH_CACHE_CHILD", TestChild, &["d3d12-metal"]),
         ("PORT_TEST_NATIVE_CHILD", TestChild, &["d3d12-metal", "d3d12-replay", "dxil-metal", "win32-rt"]),
@@ -5861,7 +5862,7 @@ mod tests {
             compiler.kind,
             KnobType::Enum(&["msc", "native", "prefer-native"])
         );
-        assert_eq!(compiler.default, "msc");
+        assert_eq!(compiler.default, "native");
         let gl = lookup("PORT_GL_PROGRAMMABLE").unwrap();
         assert_eq!(gl.kind, KnobType::Enum(&["0", "1"]));
         assert_eq!(gl.default, "0");

@@ -823,15 +823,18 @@ impl ErrorCode {
 }
 
 impl RootSignature {
-    /// Parses a serialized blob (see [`RootSignatureDesc::from_blob`]) and creates the converter object.
+    /// Parses a serialized blob (see [`RootSignatureDesc::from_blob`]) and prepares the root signature.
     pub fn from_blob(blob: &[u8]) -> Result<Arc<Self>, Error> {
         Self::new(RootSignatureDesc::from_blob(blob)?)
     }
 
-    /// Creates the root signature and validates it with the converter right away.
+    /// Native compilers validate the layout against each shader. Only the
+    /// explicit MSC policy needs eager creation of an Apple IR object.
     pub fn new(desc: RootSignatureDesc) -> Result<Arc<Self>, Error> {
         let rs = Self::new_deferred(desc);
-        rs.raw()?;
+        if crate::CompilerPolicy::from_env()? == crate::CompilerPolicy::Msc && !crate::cache::build_disabled() {
+            rs.raw()?;
+        }
         Ok(rs)
     }
 

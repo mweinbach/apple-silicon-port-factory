@@ -702,7 +702,7 @@ impl Worker {
             return Err(Error::Helper("worker changed the requested recipe selection".into()));
         }
         if r.u32()? != pid || r.remaining() != 0 || fingerprint.is_empty()
-            || CompilerPolicy::from_namespace(&fingerprint).unwrap_or_default() != policy {
+            || CompilerPolicy::from_namespace(&fingerprint).unwrap_or(CompilerPolicy::Msc) != policy {
             return Err(Error::Helper("invalid worker identity".into()));
         }
         if let Some(target) = mixed_target {

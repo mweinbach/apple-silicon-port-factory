@@ -69,8 +69,12 @@ impl BundleVerifyReport {
     }
 }
 
-pub(super) fn probe_shader_helper(helper: &Path) -> Result<String> {
-    let out = Command::new(helper).arg("--version").env_clear().output()?;
+pub(super) fn probe_shader_helper(helper: &Path, compiler: &str) -> Result<String> {
+    let out = Command::new(helper)
+        .arg("--version")
+        .env_clear()
+        .env("PORT_SHADER_COMPILER", compiler)
+        .output()?;
     anyhow::ensure!(
         out.status.success(),
         "bundled dxil-metald failed ({}): {}",
@@ -639,12 +643,17 @@ pub fn verify_app_bundle_with_options(
     let msc = frameworks_dir.join("libmetalirconverter.dylib");
     let dxilconv = frameworks_dir.join("libdxilconv.dylib");
     let moltenvk = frameworks_dir.join("libMoltenVK.dylib");
-    let mode = if sealed {
-        "sealed-no-msc"
-    } else if msc.is_file() {
+    let compiler = fs::read(resources_dir.join("launcher.json")).ok()
+        .and_then(|bytes| serde_json::from_slice::<crate::launcher_metadata::LauncherMetadata>(&bytes).ok())
+        .map(|meta| meta.compiler).unwrap_or_default();
+    let mode = if msc.is_file() {
         "bundled-msc-local-only"
+    } else if sealed {
+        "sealed-no-msc"
+    } else if matches!(compiler.as_str(), "msc" | "prefer-native") {
+        "host-msc-opt-in"
     } else {
-        "host-msc"
+        "native-no-msc"
     };
     push(
         &mut checks,
@@ -689,7 +698,11 @@ pub fn verify_app_bundle_with_options(
             &mut checks,
             "frameworks",
             BundleCheckStatus::Pass,
-            "host MSC required for runtime shader conversion".to_string(),
+            if mode == "native-no-msc" {
+                "built-in native shader conversion".into()
+            } else {
+                format!("host MSC opted in ({compiler})")
+            },
         );
     }
 
@@ -965,8 +978,15 @@ pub fn verify_app_bundle_with_options(
                 ),
             }
         }
-        if msc.is_file() {
-            match probe_shader_helper(&shaderd_path) {
+        if msc.is_file() || mode == "native-no-msc" {
+            let policy = if msc.is_file() && compiler.is_empty() {
+                "msc"
+            } else if compiler.is_empty() {
+                "native"
+            } else {
+                &compiler
+            };
+            match probe_shader_helper(&shaderd_path, policy) {
                 Ok(version) => push(
                     &mut checks,
                     "cold_dxil_metald",

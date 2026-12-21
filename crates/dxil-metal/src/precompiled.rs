@@ -798,7 +798,7 @@ pub fn activate_for_ios_executable(exe: &Path) -> io::Result<()> {
     if let Some(verified) = verify_ios_if_present(&root, platform)? {
         activate(verified, None)?;
     } else if std::env::var_os("PORT_REQUIRED_SHADER_NAMESPACE").is_some()
-        || CompilerPolicy::from_env().map_err(|e| invalid(e.to_string()))? != CompilerPolicy::Msc
+        || CompilerPolicy::from_env().map_err(|e| invalid(e.to_string()))? == CompilerPolicy::PreferNative
     {
         return Err(invalid("missing required precompiled iOS shader inventory"));
     }

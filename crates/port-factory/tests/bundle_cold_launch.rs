@@ -7,7 +7,7 @@
 //! 2. `Contents/Resources/game.toml`, `Contents/Resources/AotCache`, `Contents/MacOS/dxil-metald`,
 //!    and `Contents/Frameworks/*.dylib` all resolve cleanly under `env_clear()`.
 //! 3. When real `dxil-metald` and `libmetalirconverter.dylib` are present on the host, the bundled
-//!    `Contents/MacOS/dxil-metald --version` cold-launches under `env_clear()` and loads
+//!    `Contents/MacOS/dxil-metald --version` cold-launches with explicit MSC policy and loads
 //!    `Contents/Frameworks/libmetalirconverter.dylib`.
 //! 4. When real `port-runner` is built in workspace `target/`, cold-launching
 //!    `Contents/MacOS/<Launcher>` under `env_clear()` loads `Contents/Resources/game.toml`,
@@ -25,7 +25,7 @@ use port_factory::bundle_common::{
 };
 use port_factory::steam_library::{
     format_bundle_verify_report, generate_bundle_launcher_metadata, generate_game_manifest_toml,
-    generate_info_plist, stage_bundle_frameworks, verify_app_bundle, BundleCheckStatus,
+    generate_info_plist, stage_bundle_frameworks_with_env, FrameworkDiscoveryEnv, verify_app_bundle, BundleCheckStatus,
     BundleLauncherConfig,
 };
 
@@ -232,7 +232,7 @@ fn info_plist_and_manifest_are_valid_for_finder_cold_launch() {
 /// PE. A second launch supplies a changed copy without altering the signed app.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
-#[ignore = "requires release host builds, the macOS SDK, signing and the Metal converter"]
+#[ignore = "requires release host builds, the macOS SDK and signing"]
 fn signed_static_app_launches_without_jit_and_rejects_stale_code() {
     use port_factory::bundle_common::extract_plist_string;
 
@@ -375,7 +375,9 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
 
     // 2. Stage real host frameworks into Contents/Frameworks/ (using temporary mock markers only
     //    during Phase A for any optional framework not installed on this machine).
-    let real_staged = stage_bundle_frameworks(&frameworks_dir, &ws_root).unwrap();
+    let real_staged = stage_bundle_frameworks_with_env(
+        &frameworks_dir, &ws_root, &FrameworkDiscoveryEnv::from_process_env(),
+    ).unwrap();
     let has_real_msc = real_staged.metal_irconverter.is_some();
     let fw_msc = frameworks_dir.join("libmetalirconverter.dylib");
     let fw_dxilconv = frameworks_dir.join("libdxilconv.dylib");
@@ -422,11 +424,11 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
         extra_aot_dylibs: &[],
     };
     let launcher_bin = macos_dir.join("ColdTest");
-    fs::write(
-        resources_dir.join("launcher.json"),
-        generate_bundle_launcher_metadata(&launcher_cfg),
-    )
-    .unwrap();
+    // Historical launchers left the compiler empty and staged MSC locally.
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&generate_bundle_launcher_metadata(&launcher_cfg)).unwrap();
+    meta["compiler"] = "".into();
+    fs::write(resources_dir.join("launcher.json"), meta.to_string()).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_port-game-launcher"), &launcher_bin).unwrap();
 
     // 5. Phase A: Verify exact empty-env (`env_clear()`) resolution via a compiled probe runner.
@@ -567,7 +569,7 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
     }
 
     // 6. Phase B: Real `dxil-metald` inside `Contents/MacOS/` cold-launched under `env_clear()`
-    //    must find and dlopen `Contents/Frameworks/libmetalirconverter.dylib` with ZERO env vars.
+    //    must find and dlopen `Contents/Frameworks/libmetalirconverter.dylib` with only the compiler policy set.
     if real_shaderd.is_some() && has_real_msc {
         #[cfg(target_os = "macos")]
         {
@@ -600,8 +602,9 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
         let ver = Command::new(&bundled_shaderd)
             .arg("--version")
             .env_clear()
+            .env("PORT_SHADER_COMPILER", "msc")
             .output()
-            .expect("run bundled dxil-metald --version with empty env");
+            .expect("run bundled dxil-metald --version in reference mode");
         assert!(
             ver.status.success(),
             "bundled dxil-metald --version failed under env_clear(): {}",
@@ -977,12 +980,18 @@ fn runtime_sdk_off_checkout() {
             assert_eq!(json["schema_version"], 1);
             assert_eq!(json["ok"], ok);
         }
-        text
+        if ok { text } else { format!("{text}\n{}", String::from_utf8_lossy(&out.stderr)) }
     };
     let verify = ["sdk-verify", runtime.to_str().unwrap(), "--json"];
     run(&verify, true);
     let data = run(&["setup-check", "--json"], true);
     let setup: serde_json::Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(setup["data"]["can_build_macos_unsealed"], true);
+    for id in ["metal_shader_converter", "dxilconv"] {
+        let row = setup["data"]["prerequisites"].as_array().unwrap().iter()
+            .find(|row| row["id"] == id).unwrap();
+        assert_eq!(row["optional"], true);
+    }
     assert_eq!(setup["data"]["requires_rust"], false);
     assert_eq!(setup["data"]["requires_python"], false);
     assert_eq!(setup["data"]["prerequisites"].as_array().unwrap().len(), 10);
@@ -1012,13 +1021,14 @@ fn runtime_sdk_off_checkout() {
     run(&["win32-audit", "Game", "--json"], true);
     run(&["scan", "Game", "--json"], true);
     run(&["audit-game", "Game", "--json"], true);
+    assert!(run(&["steam-convert", "Game", "--bundle-msc", "--out", "Rejected.app", "--json"], false)
+        .contains("--bundle-msc requires an explicit"));
     run(
         &[
             "steam-convert",
             "Game",
             "--manifest",
             "settings.toml",
-            "--no-shaders",
             "--sign-identity",
             "-",
             "--out",
@@ -1027,7 +1037,9 @@ fn runtime_sdk_off_checkout() {
         ],
         true,
     );
-    assert!(run(&["bundle-verify", "Mac.app", "--full", "--json"], true).contains("host-msc"));
+    let verified = run(&["bundle-verify", "Mac.app", "--full", "--json"], true);
+    assert!(verified.contains("native-no-msc"));
+    assert!(!verified.contains("host MSC"));
     let contents = cwd.join("Mac.app/Contents");
     assert!(!contents
         .join("Frameworks/libmetalirconverter.dylib")

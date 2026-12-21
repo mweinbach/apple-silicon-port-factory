@@ -82,6 +82,13 @@ fn precompiled_rejects_partial_or_mixed_exports_before_staging() {
         vulkan: None,
         precompiled: Some(PrecompiledOptions::default()),
     };
+    let unsealed = SteamConvertOptions {
+        bundle_msc: true,
+        precompiled: None,
+        ..base.clone()
+    };
+    let error = convert_steam_game(tmp.path(), &unsealed).unwrap_err();
+    assert!(error.to_string().contains("--bundle-msc requires an explicit"));
     for invalid in [
         SteamConvertOptions {
             format: ConversionFormat::MetalShaders,
@@ -354,11 +361,10 @@ fn generates_and_executes_self_contained_launcher_with_empty_env() {
         extra_aot_dylibs: &[],
     };
     let launcher_bin = macos_dir.join("TestGame");
-    fs::write(
-        resources_dir.join("launcher.json"),
-        generate_bundle_launcher_metadata(&cfg),
-    )
-    .unwrap();
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&generate_bundle_launcher_metadata(&cfg)).unwrap();
+    meta["compiler"] = "msc".into();
+    fs::write(resources_dir.join("launcher.json"), meta.to_string()).unwrap();
     fs::copy(test_launcher(), &launcher_bin).unwrap();
 
     // Compile a tiny native stub `port-runner` (instead of `/bin/sh`, which macOS SIP strips
@@ -369,6 +375,7 @@ fn generates_and_executes_self_contained_launcher_with_empty_env() {
         &fake_runner_rs,
         r#"fn main() {
     for k in [
+        "PORT_SHADER_COMPILER",
         "METAL_IRCONVERTER_DYLIB",
         "AW2_DXILCONV",
         "PORT_VULKAN_DYLIB",
@@ -574,6 +581,28 @@ fn generates_and_executes_self_contained_launcher_with_empty_env() {
         parse_env_dump(&String::from_utf8_lossy(&run.stdout))["METAL_IRCONVERTER_DYLIB"],
         host.to_string_lossy()
     );
+    fs::write(resources_dir.join("launcher.json"), generate_bundle_launcher_metadata(&cfg)).unwrap();
+    for policy in [None, Some("native"), Some("msc"), Some("prefer-native")] {
+        let mut cmd = Command::new(&launcher_bin);
+        cmd.env_clear().env("HOME", &fake_home);
+        if let Some(value) = policy {
+            cmd.env("PORT_SHADER_COMPILER", value);
+        }
+        if policy == Some("native") {
+            cmd.env("METAL_IRCONVERTER_DYLIB", &host);
+        }
+        let run = cmd.output().unwrap();
+        assert!(run.status.success());
+        let vars = parse_env_dump(&String::from_utf8_lossy(&run.stdout));
+        let policy = policy.unwrap_or("native");
+        assert_eq!(vars["PORT_SHADER_COMPILER"], policy);
+        if policy == "native" {
+            assert_eq!(vars["METAL_IRCONVERTER_DYLIB"], "");
+            assert_eq!(vars["AW2_DXILCONV"], "");
+        } else {
+            assert_eq!(vars["METAL_IRCONVERTER_DYLIB"], host.to_string_lossy());
+        }
+    }
     let drive = |id: &str| {
         fs::write(
             contents_dir.join("Info.plist"),
@@ -741,7 +770,7 @@ fn copies_only_portable_shader_cache_and_flags_nonportable_bundles() {
     assert!(report
         .checks
         .iter()
-        .any(|c| c.name == "msc_mode" && c.detail == "host-msc"));
+        .any(|c| c.name == "msc_mode" && c.detail == "native-no-msc"));
     assert!(failed_names.contains("shader_cache_portability"));
 
     // `export_app_bundle` must refuse to export a failing bundle unless `force == true`.
@@ -1730,6 +1759,7 @@ fn in_conversion_fixture() -> bool {
         .env("PORT_TEST_CONVERSION_CHILD", "1")
         .env("PORT_GAME_LAUNCHER", test_launcher())
         .env("CARGO_TARGET_DIR", tmp.path().join("alternate-target"))
+        .env("PORT_SHADER_COMPILER", "msc")
         .env("METAL_IRCONVERTER_DYLIB", lib)
         .status()
         .unwrap();

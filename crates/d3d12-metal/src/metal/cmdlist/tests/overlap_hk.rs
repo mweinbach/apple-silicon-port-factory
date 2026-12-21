@@ -1246,6 +1246,7 @@ fn g50_placed_heap_tracker_disjoint_vs_overlapping_and_retired() {
 
 #[test]
 fn g50_a_sm66_handle_kind_flt_vs_int_and_tex2d_vs_3d_gpu_readback() {
+    if !crate::metal::run_compat_test() { return; }
     use crate::metal::pipeline::{
         register_shader_hk_profile_for_test, ComputeAccess, ComputeBind, ComputePipeline,
         HandleKindProfile, READS_BUF, READS_TEX,
@@ -1469,6 +1470,7 @@ fn g50_a_sm66_handle_kind_flt_vs_int_and_tex2d_vs_3d_gpu_readback() {
 
 #[test]
 fn g50_b_ps_to_cs_placed_non_alias_and_uav0_unpoison_gpu_readback() {
+    if !crate::metal::run_compat_test() { return; }
     use crate::metal::pipeline::{ComputeAccess, ComputeBind, ComputePipeline, READS_BUF, READS_TEX};
     use dxil_metal::root_signature::{
         DescriptorRange, DescriptorRangeType, RootDescriptor, RootDescriptorKind, RootParameter,
@@ -1792,6 +1794,7 @@ fn g50_c_gfx_overlap_placed_liststart_and_chain_cap_gpu_readback() {
 
 #[test]
 fn g50_d_cs_fast_bind_placed_exact_no_enc_barrier_inflation_gpu_readback() {
+    if !crate::metal::run_compat_test() { return; }
     use crate::metal::pipeline::{ComputeAccess, ComputeBind, ComputePipeline, READS_BUF, READS_TEX};
     use dxil_metal::root_signature::{
         DescriptorRange, DescriptorRangeType, RootDescriptor, RootDescriptorKind, RootParameter,
@@ -1856,35 +1859,26 @@ fn g50_d_cs_fast_bind_placed_exact_no_enc_barrier_inflation_gpu_readback() {
             ComputeBind::TableEntry { param: 0, byte_offset: 24 },
         ],
     };
-    let pso_unb_buf = Arc::new(ComputePipeline {
-        axis: None,
-        linear: None,
-        tbuf_spec: None,
-        uid: crate::metal::pipeline::next_pso_uid(),
-        contrib_id: std::sync::atomic::AtomicU32::new(0),
-        pso: pso_raw.pso.clone(),
-        rs: pso_raw.rs.clone(),
-        shader: pso_raw.shader.clone(),
-        threadgroup: pso_raw.threadgroup,
-        hk_profile: pso_raw.hk_profile,
-        slot_plans: Default::default(),
-        access: ComputeAccess {
-            touches_textures: true,
-            heap_indexed_or_unknown: false,
-            msc_refined: true,
-            uav_classes: READS_BUF,
-            read_classes: READS_BUF | READS_TEX,
-            msc_exact_classes: READS_BUF | READS_TEX,
-            uav_srv_classes: READS_BUF | READS_TEX,
-            unbounded_srv_classes: READS_BUF,
-            uav_slots: None,
-            read_slots: None,
-            bounded_read_slots: vec![
-                ComputeBind::TableEntry { param: 0, byte_offset: 0 },
-                ComputeBind::TableEntry { param: 0, byte_offset: 24 },
-            ],
-        },
-    });
+    // Keep the real compiler's specialization and admission state for
+    // both pipelines. Only the simulated resource-access summary differs.
+    let mut unbounded = ComputePipeline::new(rs.clone(), &dxil, "g50_d_unbounded").unwrap();
+    unbounded.access = ComputeAccess {
+        touches_textures: true,
+        heap_indexed_or_unknown: false,
+        msc_refined: true,
+        uav_classes: READS_BUF,
+        read_classes: READS_BUF | READS_TEX,
+        msc_exact_classes: READS_BUF | READS_TEX,
+        uav_srv_classes: READS_BUF | READS_TEX,
+        unbounded_srv_classes: READS_BUF,
+        uav_slots: None,
+        read_slots: None,
+        bounded_read_slots: vec![
+            ComputeBind::TableEntry { param: 0, byte_offset: 0 },
+            ComputeBind::TableEntry { param: 0, byte_offset: 24 },
+        ],
+    };
+    let pso_unb_buf = Arc::new(unbounded);
     let pso = Arc::new(pso_raw);
 
     // Disjoint placed texture `tex_other` + disjoint placed buffers `b_srv`, `b0`, `b1`.

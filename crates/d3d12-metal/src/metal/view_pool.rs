@@ -410,12 +410,15 @@ mod tests {
         let tex_key = &tex as *const Resource as usize;
         let buf_key = &buf as *const Resource as usize;
 
-        // 1. Identity SRV uses the base texture's gpuResourceID directly (0 pool slots).
+        // Native bindings publish even the identity view in the pool.
+        // The MSC layout can use the base texture ID directly.
+        let identity_slots = usize::from(tex.native.is_some());
         let id_entry = views::srv_entry(Some(&tex), None).unwrap();
         let id_tex = u64::from_le_bytes(id_entry[8..16].try_into().unwrap());
         assert_ne!(id_tex, 0);
         let after_identity = stats();
-        assert_eq!(after_identity.total_texture_views, before.total_texture_views);
+        assert_eq!(after_identity.total_texture_views, before.total_texture_views + identity_slots as u64);
+        assert_eq!(after_identity.active_views, before.active_views + identity_slots);
 
         // 2. Non-identity SRV (mip 1, slice 1, custom BGRA swizzle) allocates 1 pooled texture view.
         //    Shader4ComponentMapping: R<-B(2), G<-G(1), B<-R(0), A<-A(3) = 2 | (1<<3) | (0<<6) | (3<<9) = 0x060A.
@@ -434,8 +437,8 @@ mod tests {
         assert_ne!(pooled_tex_id, id_tex);
 
         let after_tex_view = stats();
-        assert_eq!(after_tex_view.total_texture_views, before.total_texture_views + 1);
-        assert_eq!(after_tex_view.active_views, before.active_views + 1);
+        assert_eq!(after_tex_view.total_texture_views, after_identity.total_texture_views + 1);
+        assert_eq!(after_tex_view.active_views, after_identity.active_views + 1);
         assert_eq!(
             with_resource_registry(|r| r.lookup_texture_id(pooled_tex_id)),
             Some(tex_key),
@@ -460,7 +463,7 @@ mod tests {
         assert_ne!(pooled_buf_id, 0);
         let after_buf_view = stats();
         assert_eq!(after_buf_view.total_buffer_views, before.total_buffer_views + 1);
-        assert_eq!(after_buf_view.active_views, before.active_views + 2);
+        assert_eq!(after_buf_view.active_views, after_identity.active_views + 2);
         assert_eq!(
             with_resource_registry(|r| r.lookup_texture_id(pooled_buf_id)),
             Some(buf_key),
@@ -475,8 +478,8 @@ mod tests {
         assert_eq!(with_resource_registry(|r| r.lookup_texture_id(pooled_buf_id)), None);
         let after_drop = stats();
         assert_eq!(after_drop.active_views, before.active_views);
-        assert!(after_drop.total_recycled >= before.total_recycled + 2);
-        assert!(after_drop.free_slots >= 2);
+        assert!(after_drop.total_recycled >= before.total_recycled + 2 + identity_slots as u64);
+        assert!(after_drop.free_slots >= 2 + identity_slots);
     }
 
     #[test]

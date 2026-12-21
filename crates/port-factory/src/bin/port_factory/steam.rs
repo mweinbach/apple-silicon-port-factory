@@ -401,7 +401,7 @@ steam-convert TARGET [--format app|aot-crate|shaders] [--out PATH] [--sign-ident
 
 For a sealed macOS app select Direct3D, direct Vulkan, or both.
   --precompiled-shaders [--gpu-family apple7|apple8|apple9] [--pso-manifest DIR] [--shader-manifest DIR]
-      Add standalone requests when needed. PORT_SHADER_COMPILER defaults to msc.
+      Add standalone requests when needed. PORT_SHADER_COMPILER defaults to native.
       Optional --native-pipelines host|family. Workspace-only --with-moltenvk
       selects host passthrough and cannot be combined with direct Vulkan.
   --vulkan-store DIR and/or --vulkan-capture DIR --moltenvk FILE --moltenvk-notices FILE
@@ -415,7 +415,7 @@ To package without a checkout or Cargo, use a trusted scripts/build_shader_kit.s
   libraries separately. For Vulkan, select both files from one inventoried moltenvk/
   build or supply your own driver and notices outside the kit.
   Xcode and Metal tools are still required. The kit supplies port-game-launcher.
-  --runtime-sdk DIR supports all builds. --bundle-msc is local-only for unsealed apps.
+  --runtime-sdk DIR supports all builds. --bundle-msc is local-only for unsealed apps with PORT_SHADER_COMPILER=msc or prefer-native.
   Only --max-fns 0 is supported (the kit default). Older kits need --no-static-aot.
   For PE or DIR, supply --pso-manifest for Direct3D and --shader-manifest for standalone
   stages. There is no checkout profile or host capture discovery. A PE copies its parent.

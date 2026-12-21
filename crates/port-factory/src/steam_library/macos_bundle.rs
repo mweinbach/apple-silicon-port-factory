@@ -399,10 +399,14 @@ fn stage_frameworks(
     } else {
         None
     };
-    let dxilconv = stage_first_existing(
-        &dxilconv_candidates(workspace_root, env),
-        &frameworks_dir.join("libdxilconv.dylib"),
-    )?;
+    let dxilconv = if bundle_msc {
+        stage_first_existing(
+            &dxilconv_candidates(workspace_root, env),
+            &frameworks_dir.join("libdxilconv.dylib"),
+        )?
+    } else {
+        None
+    };
     let moltenvk = stage_first_existing(
         &moltenvk_candidates(env),
         &frameworks_dir.join("libMoltenVK.dylib"),
@@ -577,7 +581,7 @@ pub fn find_repo_game_manifest(
 
 /// Serialize per-game settings for the signed generic launcher.
 pub fn generate_bundle_launcher_metadata(cfg: &BundleLauncherConfig<'_>) -> String {
-    launcher_metadata(cfg, "", "", "", 0)
+    launcher_metadata(cfg, "", "", "", 0, dxil_metal::CompilerPolicy::default())
 }
 
 fn launcher_metadata(
@@ -586,9 +590,10 @@ fn launcher_metadata(
     profile: &str,
     vulkan: &str,
     static_aot_modules: usize,
+    compiler: dxil_metal::CompilerPolicy,
 ) -> String {
     let policy = dxil_metal::precompiled::namespace_policy(namespace)
-        .map_or("", dxil_metal::CompilerPolicy::as_str);
+        .unwrap_or(compiler).as_str();
     let is_non_steam_store = cfg
         .store
         .map(str::trim)
@@ -840,13 +845,10 @@ pub(super) fn convert_game(
         opts.format != ConversionFormat::MacOsApp || opts.max_aot_functions == 0,
         "use aot-crate for prototype Rust --max-fns output. Apps use static ARM64 AOT"
     );
-    if opts.format == ConversionFormat::MacOsApp
-        && !sealed
-        && (dxil_metal::CompilerPolicy::from_env()? != dxil_metal::CompilerPolicy::Msc
-            || std::env::var_os("PORT_SHADER_SELECTION").is_some())
-    {
-        bail!("development apps use host MSC. Use --precompiled-shaders with the captured requests and recipes to package a native or mixed compiler");
-    }
+    anyhow::ensure!(
+        !opts.bundle_msc || dxil_metal::CompilerPolicy::from_env()? != dxil_metal::CompilerPolicy::Native,
+        "--bundle-msc requires an explicit PORT_SHADER_COMPILER=msc or prefer-native"
+    );
     if sealed
         && (opts.format != ConversionFormat::MacOsApp
             || !opts.precompile_shaders
@@ -1338,9 +1340,7 @@ fn package_macos_game_bundle(
             super::icon::extract(&pe),
         )
     };
-    if precompile_shaders && !sealed {
-        crate::setup::require_msc()?;
-    }
+    let compiler = dxil_metal::CompilerPolicy::from_env()?;
     let mut stage_timings = BundleStageTimings::default();
     let resolved_sign_identity = resolve_macos_codesign_identity(codesign_identity)?;
     let sign_opts = MacOsSignOptions::for_identity(&resolved_sign_identity);
@@ -1452,7 +1452,7 @@ fn package_macos_game_bundle(
             !bundle_msc || staged.metal_irconverter.is_some(),
             "--bundle-msc requires the Apple Metal Shader Converter. Run install-msc <pkg>"
         );
-        if staged.dxilconv.is_none() {
+        if bundle_msc && staged.dxilconv.is_none() {
             warnings.push(
                 "optional libdxilconv.dylib absent, legacy DXBC conversion unavailable".into(),
             );
@@ -1472,7 +1472,7 @@ fn package_macos_game_bundle(
                 &resources_dir,
                 // A source app already supplied its own captures, including
                 // an intentionally absent standalone manifest. Do not merge
-                // in a host recording when rebuilding with the default MSC.
+                // in a host recording when rebuilding from a captured app.
                 manifest_app_id
                     .as_deref()
                     .filter(|_| !rebaking && matches!(tools, BuildTools::Workspace(_))),
@@ -1749,7 +1749,7 @@ fn package_macos_game_bundle(
         set_executable_mode(&shaderd_bin_dst)?;
         codesign_macos_target(&shaderd_bin_dst, &sign_opts, None, true)?;
         if bundle_msc {
-            super::verify::probe_shader_helper(&shaderd_bin_dst)
+            super::verify::probe_shader_helper(&shaderd_bin_dst, compiler.as_str())
                 .context("checking the staged Metal Shader Converter and shader helper")?;
         }
     }
@@ -1788,6 +1788,7 @@ fn package_macos_game_bundle(
             .map_or("", |b| b.profile.as_str()),
         package.as_ref().map_or("", |p| p.id.as_str()),
         static_aot_modules,
+        compiler,
     );
     fs::write(resources_dir.join("launcher.json"), metadata)?;
     fs::copy(

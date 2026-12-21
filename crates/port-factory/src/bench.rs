@@ -228,27 +228,6 @@ fn find_zig() -> Result<PathBuf> {
     bail!("zig compiler not found (install zig or set ZIG=/path/to/zig)")
 }
 
-fn has_shader_converters() -> bool {
-    let has_dxilconv = std::env::var_os("AW2_DXILCONV")
-        .filter(|v| !v.is_empty())
-        .is_some_and(|p| Path::new(&p).is_file())
-        || std::env::var_os("HOME")
-            .is_some_and(|h| PathBuf::from(h).join(".local/lib/libdxilconv.dylib").is_file())
-        || Path::new("/opt/homebrew/lib/libdxilconv.dylib").is_file()
-        || Path::new("/usr/local/lib/libdxilconv.dylib").is_file();
-    let has_ir = std::env::var_os("METAL_IRCONVERTER_DYLIB")
-        .filter(|v| !v.is_empty())
-        .is_some_and(|p| Path::new(&p).is_file())
-        || std::env::var_os("HOME").is_some_and(|h| {
-            PathBuf::from(h)
-                .join(".local/opt/metal-shaderconverter/lib/libmetalirconverter.dylib")
-                .is_file()
-        })
-        || Path::new("/usr/local/lib/libmetalirconverter.dylib").is_file()
-        || Path::new("/opt/metal-shaderconverter/lib/libmetalirconverter.dylib").is_file();
-    has_dxilconv && has_ir
-}
-
 fn compile_workload(zig: &Path, work_dir: &Path, spec: &WorkloadSpec) -> Result<PathBuf> {
     let src_path = work_dir.join(format!("{}.c", spec.id));
     let exe_path = work_dir.join(format!("{}.exe", spec.id));
@@ -972,14 +951,12 @@ pub fn run_benchmarks(opts: &BenchOptions) -> Result<BenchReport> {
     let aot_dir = tmp.path().join("aot-cache");
     fs::create_dir_all(&aot_dir)?;
 
-    let shaders_ok = has_shader_converters();
     let mut measurements = Vec::with_capacity(selected.len());
     for spec in &selected {
-        if spec.requires_gpu_shaders && !shaders_ok {
-            bail!(
-                "workload {} requires libdxilconv.dylib and libmetalirconverter.dylib (set AW2_DXILCONV / METAL_IRCONVERTER_DYLIB or filter with --only)",
-                spec.id
-            );
+        if spec.requires_gpu_shaders {
+            let policy = dxil_metal::CompilerPolicy::from_env()?;
+            dxil_metal::native::compiler_fingerprint(policy)
+                .with_context(|| format!("workload {} needs the {} shader toolchain", spec.id, policy.as_str()))?;
         }
         let exe = compile_workload(&zig, tmp.path(), spec)?;
         let m = run_workload(&runner, tmp.path(), spec, &exe, &aot_dir, opts.mode)?;

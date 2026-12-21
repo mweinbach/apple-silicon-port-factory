@@ -208,7 +208,7 @@ fn typed_array() {
     const CHILD: &str = "PORT_TEST_LINE_CONVERTER";
     if let Some(root) = env::var_os(CHILD) {
         let q = Queue::new(ListType::Direct, "line comparison").unwrap();
-        let (producer, bytes) = if env::var("PORT_SHADER_COMPILER").as_deref() == Ok("native") {
+        let (producer, bytes) = if dxil_metal::CompilerPolicy::from_env().unwrap() == dxil_metal::CompilerPolicy::Native {
             let pixels = colors(&q, &pipeline(PS));
             converters::assert_no_converters();
             ("native", pixels)
@@ -228,6 +228,8 @@ fn typed_array() {
         if producer == "native" {
             cmd.env("PORT_SHADER_COMPILER", "native")
                 .env("METAL_IRCONVERTER_DYLIB", root.join("absent.dylib"));
+        } else {
+            cmd.env("PORT_SHADER_COMPILER", "msc");
         }
         assert!(
             cmd.status().unwrap().success(),

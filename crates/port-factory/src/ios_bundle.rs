@@ -1098,10 +1098,11 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
     // 7. Precompile embedded PE shaders & copy optional portable Tier-1 ShaderCache (no `*.mtl4a`).
     let shaders_bundled = sealed.as_ref().map_or(0, |s| s.producers.values().sum());
     if sealed.is_none() && opts.precompile_shaders {
-        eprintln!(
-            "warning: skipping embedded shader scan. {}",
-            shaders::LOOSE_MSC
-        );
+        if crate::pso_prewarm::package_policy(parsed_manifest)? == dxil_metal::CompilerPolicy::Msc {
+            eprintln!("warning: skipping embedded shader scan. {}", shaders::LOOSE_MSC);
+        } else {
+            eprintln!("No shader inventory supplied. For games with shaders use ios-bundle --from-mac-capture DIR.");
+        }
     }
 
     signing::sign(

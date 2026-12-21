@@ -156,7 +156,7 @@ pub fn check(root: Result<PathBuf>) -> Value {
             if tool == "clang" {
                 &["macos", "ios"]
             } else {
-                &["macos_sealed", "ios_sealed"]
+                &["macos_sealed", "macos_unsealed", "ios_sealed"]
             },
             path.as_deref(),
             result,
@@ -184,11 +184,12 @@ pub fn check(root: Result<PathBuf>) -> Value {
     let mut row = probe(
         "metal_shader_converter",
         "Metal Shader Converter",
-        &["macos_unsealed"],
+        &["msc_reference_opt_in"],
         msc.as_deref(),
         result,
-        "Run install-msc with the official Apple MSC 4.0.1 package",
+        "Optional for MSC reference comparisons. ASPF uses its built-in shader converter by default.",
     );
+    row["optional"] = json!(true);
     row["has_sample_mask"] = json!(converter);
     rows.push(row);
     let env = FrameworkDiscoveryEnv::from_process_env();
@@ -203,7 +204,7 @@ pub fn check(root: Result<PathBuf>) -> Value {
         (
             "dxilconv",
             "DXIL converter",
-            "d3d11_fxc",
+            "msc_dxbc_reference_opt_in",
             first(steam_library::dxilconv_candidates(
                 dir.unwrap_or(Path::new(".")),
                 &env,
@@ -249,17 +250,24 @@ pub fn check(root: Result<PathBuf>) -> Value {
                 }
                 Ok(None)
             });
-        rows.push(probe(
+        let mut row = probe(
             id,
             name,
             &[req],
             file.as_deref(),
             result,
             &format!("Install {name} for {req}"),
-        ));
+        );
+        if id == "dxilconv" {
+            row["optional"] = json!(true);
+            if row["status"] != "ok" {
+                row["remediation"] = json!("Optional for MSC reference comparisons of SM4/5 shaders. Native DXBC is built in.");
+            }
+        }
+        rows.push(row);
     }
     json!({"prerequisites":rows,"can_build_macos_sealed":mac && os_tools && clang && metal,
-        "can_build_macos_unsealed":mac && os_tools && clang && converter,
+        "can_build_macos_unsealed":mac && os_tools && clang && metal,
         "can_build_ios_sealed":ios && ios_tools && clang && metal,"can_deploy_ios_usb":ready_device && ios_tools,
         "requires_rust":false,"requires_python":false})
 }

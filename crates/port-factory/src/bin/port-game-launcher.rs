@@ -56,9 +56,9 @@ fn main() -> anyhow::Result<()> {
                 "runtime"
             }
         );
+        println!("  Shader Compiler        : {shader_compiler}");
         if !shader_namespace.is_empty() {
             println!("  Shader Namespace       : {shader_namespace}");
-            println!("  Shader Compiler        : {shader_compiler}");
             if !shader_profile.is_empty() {
                 println!("  Shader Profile         : {shader_profile}");
             }
@@ -171,7 +171,23 @@ fn main() -> anyhow::Result<()> {
             cmd.env("AW2_SHADERD", &bundled_shaderd);
         }
     }
-    if !precompiled && env_unset("METAL_IRCONVERTER_DYLIB") {
+    let mut reference = false;
+    if !precompiled {
+        let policy = match std::env::var("PORT_SHADER_COMPILER") {
+            Ok(value) => value.trim().to_owned(),
+            Err(std::env::VarError::NotPresent) => match shader_compiler {
+                "" if bundled_msc.is_file() => "msc",
+                "" => "native",
+                policy => policy,
+            }.to_owned(),
+            Err(e) => return Err(e.into()),
+        };
+        reference = matches!(policy.as_str(), "msc" | "prefer-native");
+        cmd.env("PORT_SHADER_COMPILER", policy);
+    }
+    if !reference {
+        cmd.env_remove("METAL_IRCONVERTER_DYLIB").env_remove("AW2_DXILCONV");
+    } else if env_unset("METAL_IRCONVERTER_DYLIB") {
         if bundled_msc.is_file() {
             cmd.env("METAL_IRCONVERTER_DYLIB", &bundled_msc);
         } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
@@ -182,7 +198,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
-    if bundled_dxilconv.is_file() && env_unset("AW2_DXILCONV") {
+    if reference && bundled_dxilconv.is_file() && env_unset("AW2_DXILCONV") {
         cmd.env("AW2_DXILCONV", &bundled_dxilconv);
     }
     if bundled_moltenvk.is_file() && env_unset("PORT_VULKAN_DYLIB") {

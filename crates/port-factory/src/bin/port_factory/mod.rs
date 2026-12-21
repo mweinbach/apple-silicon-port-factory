@@ -59,7 +59,7 @@ pub fn usage() -> ! {
            sdk-verify | sdk-refresh-manifest DIR [--json]\n\
            check-updates [--manifest-url HTTPS | --manifest-file PATH] [--app-version VERSION] [--runtime-sdk DIR] [--json]\n\
            sdk-install-update --archive FILE --sha256 HEX [--dest DIR] [--json]\n\
-           install-msc PKG [--dest DIR] [--json]\n\
+           install-msc PKG [--dest DIR] [--json]   Optional MSC reference tool\n\
            stats [--json]                       Print summary statistics of the x86-64 -> ARM64 database\n\
            list [--category CAT] [--search STR] List translated op families and their ARM64 patterns\n\
            explain <MNEMONIC_OR_ID>             Show full x86-64 -> ARM64 translation recipe & semantics\n\
@@ -105,7 +105,7 @@ pub fn usage() -> ! {
            estimate-storage GAME_DIR [--out PATH] [--profile full|balanced|compact] [--device ID] [--json]\n\
            ios-bundle <PE_OR_DIR_OR_TOML> [--ios-staticlib FILE] [--plan --json] [--profile full|balanced|compact] [--from-mac-capture PATH] [--gpu-family apple7|apple8|apple9] [--moltenvk PATH] --out <PATH.app|PATH.ipa> [--target device|sim] [--title NAME] [--bundle-id ID] [--exe NAME] [--manifest FILE] [--debug|--release] [--deployment-target 26.0] [--team ID] [--device ID] [--install] [--launch] [--memory-entitlements] [--allow-adhoc] [--no-static-aot] [--aot-max-funcs N] [--extra-aot-obj FILE.o] [--no-precompile-shaders] [--shader-manifest DIR] [--pso-manifest DIR] [--bundle-shader-cache [DIR]] [--optimize-storage none|lossless|high|compact] [--hevc-videos] [--no-hevc-videos] [--video-max-height N] [--video-bitrate KBPS] [--max-tex-dim N] [--strip-unused-dlls] [--keep-lang CODE] [--strip-dlc] [--opt-jobs N] [--opt-dry-run] [--sign ID] [--provisioning-profile FILE] [--xcode-project]\n\
                                                 One-command iOS / iOS Simulator .app or .ipa packager with signed static .aot.o, Tier-1 shaders & optional storage optimization\n\
-                                                For native cache-only shaders set PORT_SHADER_COMPILER=native and pass --deployment-target 26.0 and --shader-manifest DIR and/or --pso-manifest DIR (Compute, Graphics, Mesh, SM1-3 and OpenGL recipes)\n\
+                                                For native cache-only shaders pass --deployment-target 26.0 and --shader-manifest DIR and/or --pso-manifest DIR (Compute, Graphics, Mesh, SM1-3 and OpenGL recipes)\n\
            ios-devices [--json]\n\
            ios-identities [--json]\n\
            ios-install <PATH.app> --device ID [--launch] [--bundle-id ID] [--json]\n\
@@ -130,7 +130,7 @@ pub fn usage() -> ! {
            steam-convert <APPID_OR_NAME_OR_DIR> [--runtime-sdk DIR] [--allow-steam-ipc] [--bundle-msc] [--format app|aot-crate|shaders] [--no-static-aot] [--out PATH] [--max-fns N] [--shader-limit N] [--no-shaders] [--pso-manifest DIR] [--no-host-pso-prewarm] [--bundle-shader-cache [DIR]] [--precompiled-shaders [--shader-manifest DIR] [--native-pipelines host|family] [--with-moltenvk]] [--sign-identity ID]\n\
                                                 One-click convert a Steam/Epic/store game or directory to macOS .app / AOT\n\
                                                 For sealed apps only, --shader-kit DIR --out NEW.app [--manifest FILE] uses trusted kit tools without a checkout or Cargo. See steam-convert --help\n\
-                                                --precompiled-shaders uses PORT_SHADER_COMPILER=msc (default), native or prefer-native. With native or prefer-native, --pso-manifest alone packages only recipes. Add --shader-manifest for standalone stages\n\
+                                                --precompiled-shaders uses PORT_SHADER_COMPILER=native (default), msc or prefer-native. With native or prefer-native, --pso-manifest alone packages only recipes. Add --shader-manifest for standalone stages\n\
                                                 For direct Vulkan app playback pass --vulkan-store DIR or --vulkan-capture DIR, plus --moltenvk FILE and --moltenvk-notices FILE. Both directories together check an imported store against the capture. PORT_SHADER_TARGET selects the exact deployment. Combine with --precompiled-shaders for Direct3D\n\
            steam-port <APPID_OR_NAME> [--runtime-sdk DIR] [--allow-steam-ipc] [--bundle-msc] [--qr | --user ACCOUNT] [--validate] [--skip-download] [--shader-limit N] [--no-shaders] [--no-static-aot] [--out PATH.app] [--copy-to /Volumes/SSD] [--dry-run]\n\
                                                 Full end-to-end pipeline: Steam download -> .app bundle -> verify -> optional SSD copy\n\

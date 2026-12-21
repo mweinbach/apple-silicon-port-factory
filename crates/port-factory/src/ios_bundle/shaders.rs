@@ -31,7 +31,7 @@ impl IosTarget {
     }
 }
 
-pub(super) const LOOSE_MSC: &str = "loose MSC outputs macosx27.0.0 AIR, not verified iOS AIR. Use PORT_SHADER_COMPILER=native and --from-mac-capture DIR";
+pub(super) const LOOSE_MSC: &str = "loose MSC outputs macosx27.0.0 AIR, not verified iOS AIR. Use the native default with ios-bundle --from-mac-capture DIR";
 pub(super) const PLIST_KEY: &str = "PortShaderNamespace";
 
 pub(super) enum Input {
@@ -79,8 +79,8 @@ pub(super) fn resolve(opts: &IosBundleOptions, manifest: &GameManifest) -> Resul
         );
         Input::Import(sealed)
     } else {
-        ensure!(policy == CompilerPolicy::Msc,
-            "iOS native builds need --shader-manifest, --pso-manifest, or a sealed target --bundle-shader-cache. Mixed MSC and native builds require macOS");
+        ensure!(policy != CompilerPolicy::PreferNative,
+            "Mixed builds require macOS. Use ios-bundle --from-mac-capture DIR with the native default");
         return Ok(None);
     };
     if let Some(value) = manifest.knobs.get("PORT_SHADER_COMPILER") {
@@ -459,6 +459,26 @@ mod tests {
         blob_path, encode_framed_payload, encode_recipe, write_atomic_once, OpenGlRecipe,
         OpenGlStage,
     };
+
+    #[test]
+    fn native_capture_and_shaderless_packages_need_no_reference_tools() -> Result<()> {
+        let tmp = TempDirGuard::create_unique("mobile-policy")?;
+        let mut opts = IosBundleOptions::new(PathBuf::new(), PathBuf::new(), PathBuf::new());
+        let mut manifest = GameManifest::default();
+        assert_eq!(package_policy(&manifest)?, CompilerPolicy::Native);
+        assert!(resolve(&opts, &manifest)?.is_none());
+        opts.precompile_shaders = false;
+        assert!(resolve(&opts, &manifest)?.is_none());
+        opts.precompile_shaders = true;
+        opts.shader_manifest = Some(tmp.path().to_owned());
+        assert!(matches!(resolve(&opts, &manifest)?, Some(Input::Capture)));
+        opts.shader_manifest = None;
+        opts.bundle_shader_cache_from = Some(tmp.path().to_owned());
+        assert!(resolve(&opts, &manifest).err().unwrap().to_string().contains("loose shader cache"));
+        manifest.knobs.insert("PORT_SHADER_COMPILER".into(), "msc".into());
+        assert_eq!(resolve(&opts, &manifest).err().unwrap().to_string(), LOOSE_MSC);
+        Ok(())
+    }
 
     #[test]
     fn mobile_work_list_keeps_recipe_only_stages_private() {

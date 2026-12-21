@@ -2500,7 +2500,8 @@ mod tests {
             assert_eq!(caps.pixel_shader_version, D3DPS_VERSION_1_4);
 
             // ValidateVertexShader & ValidatePixelShader
-            let good_vs = [D3DVS_VERSION_1_1, 0x0000_FFFF];
+            // vs_1_1 mov oPos, v0
+            let good_vs = [D3DVS_VERSION_1_1, 1, 0xc00f0000, 0x90e40000, 0xffff];
             let bad_vs = [0xFFFE_0300u32, 0x0000_FFFF];
             let good_ps = [D3DPS_VERSION_1_4, 0x0000_FFFF];
             assert_eq!(
@@ -2550,7 +2551,7 @@ mod tests {
             assert!(!dev.is_null());
 
             // CreateVertexShader (slot 75), Set/Get/Delete
-            let decl = [0xFFFF_FFFFu32];
+            let decl = [0x20000000u32, 0x40030000, 0xffffffff]; // stream 0, float4 v0, end
             let mut h_vs = 0u32;
             assert_eq!(
                 com_call_slot(

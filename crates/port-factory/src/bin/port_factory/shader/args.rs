@@ -13,7 +13,7 @@ Select one original shader
   --stage STAGE                vertex, fragment, compute, mesh, amplification, geometry,
                                hull, domain or a ray stage. Short names such as vs/ps/cs work
   --offset N                   Embedded PE shader at this byte offset (decimal or 0x...)
-  --compiler NAME              DXIL/SM4-5 use msc (default), native (strict) or prefer-native
+  --compiler NAME              DXIL/SM4-5 use native (default, strict), msc (reference) or prefer-native
                                SM1-3 uses native, including in mixed caches. SPIR-V/WGSL use naga.
                                GLSL uses naga (Vulkan-style default) or opengl (desktop GL stage).
                                MSL uses metal

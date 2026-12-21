@@ -56,9 +56,12 @@ impl ShaderProducer {
 /// helper or cache-only execution. Strict native mode must never fall back to MSC.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum CompilerPolicy {
-    #[default]
+    /// Explicit Apple reference path, including legacy MSC caches.
     Msc,
+    /// Built-in translation only. Unsupported shaders fail without loading MSC.
+    #[default]
     Native,
+    /// Explicitly allow MSC fallback for unsupported native requests.
     PreferNative,
 }
 
@@ -141,6 +144,26 @@ pub(crate) fn require_reference_allowed(library: &str) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_and_environment_policy() {
+        assert_eq!(CompilerPolicy::default(), CompilerPolicy::Native);
+        // Isolate process-wide environment changes from other shader tests.
+        if let Ok(expected) = std::env::var("PORT_TEST_POLICY_CHILD") {
+            assert_eq!(CompilerPolicy::from_env().unwrap().as_str(), expected);
+            return;
+        }
+        for policy in [None, Some("msc"), Some("prefer-native"), Some("native")] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "producer::tests::default_and_environment_policy"])
+                .env_remove("PORT_SHADER_COMPILER")
+                .env("PORT_TEST_POLICY_CHILD", policy.unwrap_or("native"));
+            if let Some(value) = policy {
+                cmd.env("PORT_SHADER_COMPILER", value);
+            }
+            assert!(cmd.status().unwrap().success());
+        }
+    }
 
     #[test]
     fn policies_are_explicit_and_namespaces_are_exact() {

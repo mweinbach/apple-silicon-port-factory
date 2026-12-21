@@ -365,7 +365,7 @@ fn isolated(exe: impl AsRef<Path>, dir: &Path) -> Command {
         .env("PORT_SHADER_MANIFEST", "0")
         .env("AW2_CS_PSO_TG", "1")
         .env("AW2_SHADER_IMMUTABLE_OPT", "1")
-        .env_remove("PORT_SHADER_COMPILER")
+        .env("PORT_SHADER_COMPILER", "msc")
         .env_remove("PORT_SHADER_FINGERPRINT")
         .env("PORT_SHADER_BACKEND", "inprocess")
         .env_remove("PORT_D3D12_DISPATCH_CAPTURE")

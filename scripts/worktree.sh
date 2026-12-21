@@ -159,7 +159,7 @@ cmd_setup() {
     if [[ -n "$msc" ]]; then
         ok "Metal Shader Converter: $msc"
     else
-        warn "Metal Shader Converter not found (optional for CPU/Win32 tests; run ./scripts/install_metal_shader_converter.sh)"
+        ok "Using the native shader converter (Apple MSC is optional for reference tests)"
     fi
 
     note "target/ stays isolated per worktree (required by win64-abi mirroring & Cargo locking)"

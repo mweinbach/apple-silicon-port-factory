@@ -112,6 +112,12 @@ fn strict_native_round_trip() {
                 exercise(&dir.join("local"), BackendKind::CacheOnly);
             }
             _ => {
+                let auto = ShaderPipeline::new(CacheConfig {
+                    disk_dir: Some(dir.join("auto")),
+                    memory_limit_bytes: 1 << 20,
+                }).expect("auto should discover the native worker");
+                assert_eq!(auto.policy(), CompilerPolicy::Native);
+                assert_eq!(auto.backend(), BackendKind::Helper);
                 let a = exercise(&dir.join("local"), BackendKind::InProcess);
                 let b = exercise(&dir.join("worker"), BackendKind::Helper);
                 assert_eq!(a, b);
@@ -134,7 +140,9 @@ fn strict_native_round_trip() {
         child
             .args(["--exact", "strict_native_round_trip", "--nocapture"])
             .env("PORT_TEST_NATIVE_CHILD", &dir)
-            .env("PORT_SHADER_COMPILER", "native")
+            .env_remove("PORT_SHADER_COMPILER")
+            .env("METAL_IRCONVERTER_DYLIB", dir.join("missing-msc"))
+            .env("AW2_DXILCONV", dir.join("missing-dxilconv"))
             .env("PORT_SHADER_TARGET", "macos-26.0")
             .env("PORT_SHADER_CACHE_FALLBACK", "0")
             .env("PORT_SHADERD", env!("CARGO_BIN_EXE_dxil-metald"))

@@ -11,7 +11,7 @@
 //!    - Networking / HTTP / TLS (`winhttp.dll`, `ws2_32.dll`, `crypt32.dll`, `bcrypt.dll`)
 //! 2. **Multi-API GPU Graphics & Compute Acceleration**:
 //!    - `D3D12` Graphics + Compute + Mesh + DXR 1.1 (`d3d12.dll` -> `d3d12-metal` Metal 4 backend)
-//!    - `D3D11 / D3DCompiler` (`d3d11.dll`, `d3dcompiler_47.dll` -> SM4/5 DXBC -> `libdxilconv` -> DXIL -> Metal)
+//!    - `D3D11 / D3DCompiler` (`d3d11.dll`, `d3dcompiler_47.dll` -> SM4/5 DXBC -> NativeDxbc -> Metal)
 //!    - `Vulkan` (`vulkan-1.dll` -> `dxil_metal::spirv_metal` + `libMoltenVK.dylib` on Metal)
 //!    - `DirectML` (`directml.dll` -> D3D12 Compute / Apple Silicon MPSGraph)
 //!    - `OpenCL` (`opencl.dll` -> Metal Compute)
@@ -355,21 +355,8 @@ pub fn format_app_capability_report(profiles: &[AppCapabilityProfile]) -> String
     );
     let _ = writeln!(
         out,
-        "  DirectX 12 DXIL -> Metal    : {}",
-        if dxil_metal::converter_available() {
-            "AVAILABLE (libmetalirconverter.dylib)"
-        } else {
-            "NOT LOADED"
-        }
-    );
-    let _ = writeln!(
-        out,
-        "  DirectX 11 DXBC -> DXIL     : {}",
-        if dxil_metal::dxilconv::available() {
-            "AVAILABLE (libdxilconv.dylib)"
-        } else {
-            "NOT LOADED"
-        }
+        "  Direct3D shader policy      : {}",
+        dxil_metal::CompilerPolicy::from_env().map_or("invalid", |p| p.as_str())
     );
     let _ = writeln!(
         out,
@@ -1360,7 +1347,10 @@ mod tests {
         assert!(!prof.console_pipe_ipc_apis.is_empty());
         assert!(!prof.desktop_ui_clipboard_dpi_apis.is_empty());
 
-        if dxil_metal::converter_available() && dxil_metal::dxilconv::available() {
+        let compiler = dxil_metal::CompilerPolicy::from_env().unwrap();
+        if compiler == dxil_metal::CompilerPolicy::Native
+            || (dxil_metal::converter_available() && dxil_metal::dxilconv::available())
+        {
             let summary = precompile_shaders_for_paths(&[exe.clone()], None, 23)
                 .expect("precompile AlanWake2.exe shaders");
             assert_eq!(summary.active_wave32_exports, 23);

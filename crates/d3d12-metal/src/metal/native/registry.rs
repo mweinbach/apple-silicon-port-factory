@@ -94,18 +94,18 @@ fn native_policy() -> bool {
     }
     static NATIVE: OnceLock<bool> = OnceLock::new();
     *NATIVE.get_or_init(|| {
-        if std::env::var_os("PORT_SHADER_COMPILER").is_some() {
-            return CompilerPolicy::from_env().ok() == Some(CompilerPolicy::Native);
-        }
         // Only cache-only players inherit a policy from a loose fingerprint.
-        // An ordinary build may still compile MSC with that variable present.
-        if !cfg!(target_os = "ios")
-            && dxil_metal::BackendKind::from_env() != Some(dxil_metal::BackendKind::CacheOnly)
+        if std::env::var_os("PORT_SHADER_COMPILER").is_none()
+            && (cfg!(target_os = "ios")
+                || dxil_metal::BackendKind::from_env() == Some(dxil_metal::BackendKind::CacheOnly))
         {
-            return false;
+            if let Some(ns) = crate::metal::env_canonical_or_alias(
+                "PORT_SHADER_FINGERPRINT", "AW2_SHADER_FINGERPRINT",
+            ).filter(|s| !s.trim().is_empty()) {
+                return CompilerPolicy::from_namespace(ns.trim()) == Some(CompilerPolicy::Native);
+            }
         }
-        crate::metal::env_canonical_or_alias("PORT_SHADER_FINGERPRINT", "AW2_SHADER_FINGERPRINT")
-            .and_then(|s| CompilerPolicy::from_namespace(s.trim())) == Some(CompilerPolicy::Native)
+        CompilerPolicy::from_env().ok() == Some(CompilerPolicy::Native)
     })
 }
 

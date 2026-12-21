@@ -668,9 +668,17 @@ pub fn cmd_doctor(args: &[String]) -> Result<i32> {
     let _ = WinFs::ensure_drive_c_dirs(&translator_root);
     let vfs = WinFs::with_standard_layout(&translator_root, None, None);
     let shader_cache = WinFs::default_shader_cache_dir();
-    let dx12_avail = dxil_metal::converter_available();
-    let dx11_avail = dxil_metal::dxilconv::available();
     let vk_spirv_avail = dxil_metal::spirv_metal::metal_toolchain_available();
+    let (dx12_avail, dx11_avail) = match dxil_metal::CompilerPolicy::from_env()? {
+        dxil_metal::CompilerPolicy::Msc => (
+            dxil_metal::converter_available(),
+            dxil_metal::converter_available() && dxil_metal::dxilconv::available(),
+        ),
+        _ => {
+            let native = dxil_metal::spirv_metal::metal_toolchain_supports_4_0();
+            (native, native)
+        }
+    };
 
     if json {
         let pe_audits = if !pe_args.is_empty() {

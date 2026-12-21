@@ -4018,6 +4018,7 @@ fn list_start_explicit_blit_narrowing_and_cross_list_trailing_guard_on_gpu() {
 
 #[test]
 fn elide_non_open_trailing_producer_barrier_handles_in_order_out_of_order_and_placed_alias_on_gpu() {
+    if !crate::metal::run_compat_test() { return; }
     use std::sync::atomic::Ordering::Relaxed;
 
     if crate::metal::device().is_none() {

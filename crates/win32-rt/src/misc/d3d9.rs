@@ -1408,7 +1408,13 @@ mod tests {
             assert_eq!(com_call_slot(vb, 12, 0, 0, 0), D3D_OK);
 
             // CreateVertexShader (slot 91) & GetFunction
-            let vs_tokens: [u32; 2] = [0xFFFE_0300, 0x0000_FFFF];
+            let vs_tokens = [
+                0xfffe0300u32,
+                0x0200001f, 0x80000000, 0x900f0000, // dcl_position v0
+                0x0200001f, 0x80000000, 0xe00f0000, // dcl_position o0
+                0x02000001, 0xe00f0000, 0x90e40000, // mov o0, v0
+                0xffff,
+            ];
             let mut vs: *mut c_void = std::ptr::null_mut();
             assert_eq!(
                 com_call_slot(
@@ -1422,7 +1428,7 @@ mod tests {
             );
             let mut sz = 0u32;
             assert_eq!(com_call_slot(vs, 4, 0, &mut sz as *mut u32 as u64, 0), D3D_OK);
-            assert_eq!(sz, 8);
+            assert_eq!(sz as usize, std::mem::size_of_val(&vs_tokens));
 
             // CreateQuery (slot 118) -> EVENT query
             let mut qry: *mut c_void = std::ptr::null_mut();

@@ -38,8 +38,8 @@ fn guest(name: &str, source: &str, d3d9: bool, markers: &[&str]) {
 
 fn require_native() {
     assert_eq!(
-        std::env::var("PORT_SHADER_COMPILER").as_deref(),
-        Ok("native"),
+        dxil_metal::CompilerPolicy::from_env().unwrap(),
+        dxil_metal::CompilerPolicy::Native,
         "run with PORT_SHADER_COMPILER=native"
     );
 }
@@ -47,8 +47,7 @@ fn require_native() {
 #[test]
 #[ignore = "requires Zig and a Metal device. Use an empty cache for the native cache-only miss"]
 fn device_policy() {
-    let native = std::env::var("PORT_SHADER_COMPILER")
-        .is_ok_and(|s| s.trim().eq_ignore_ascii_case("native"));
+    let native = dxil_metal::CompilerPolicy::from_env().unwrap() == dxil_metal::CompilerPolicy::Native;
     let sealed = dxil_metal::BackendKind::from_env() == Some(dxil_metal::BackendKind::CacheOnly);
     let src = format!(
         "#define EXPECT_NATIVE {}\n#define EXPECT_SEALED {}\n{}",

@@ -51,6 +51,8 @@ fn rejects_inconsistent_options_tools_and_manifests_without_publishing() {
                 .env("HOME", &dir)
                 .env("TMPDIR", &dir)
                 .env("PATH", "/usr/bin:/bin")
+                // The reference producer requires a verified helper even for sealed output.
+                .env("PORT_SHADER_COMPILER", "msc")
                 .env("PORT_RUNNER", FACTORY)
                 .env("PORT_SHADERD", FACTORY)
                 .args([

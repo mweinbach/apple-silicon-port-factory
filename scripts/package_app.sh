@@ -7,7 +7,7 @@
 #   hybrid build.
 # - `Contents/MacOS/dxil-metald`: native Apple Silicon (arm64) multi-process
 #   DXIL -> Metal shader compiler worker daemon.
-# - `Contents/Frameworks/libmetalirconverter.dylib` + `libdxilconv.dylib`
+# - Only with --bundle-msc and explicit msc or prefer-native, stage reference libraries.
 # - `Contents/Resources/Game`: full `AlanWake2.exe`, DLLs, and `data/` + `data_pack2/`
 #   assets (cloned via APFS copy-on-write on local volumes, or copied across volumes;
 #   set `AW2_SYMLINK_GAME=1` for a lightweight dev symlink).
@@ -40,6 +40,17 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+compiler=${PORT_SHADER_COMPILER:-native}
+case "$compiler" in
+    native)
+        if [[ "$BUNDLE_MSC" == 1 ]]; then
+            echo "--bundle-msc requires PORT_SHADER_COMPILER=msc or prefer-native" >&2
+            exit 1
+        fi ;;
+    msc|prefer-native) ;;
+    *) echo "Unknown PORT_SHADER_COMPILER: $compiler" >&2; exit 1 ;;
+esac
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_BUNDLE="${AW2_APP_OUT:-$ROOT_DIR/Alan Wake 2.app}"
@@ -136,8 +147,8 @@ if [[ -f "$ROOT_DIR/games/alan-wake-2/game.toml" ]]; then
     cp -p "$ROOT_DIR/games/alan-wake-2/game.toml" "$RESOURCES_DIR/game.toml"
 fi
 
-cat > "$MACOS_DIR/AlanWake2" << 'WRAPEOF'
-#!/bin/sh
+printf '#!/bin/sh\nexport PORT_SHADER_COMPILER="${PORT_SHADER_COMPILER:-%s}"\n' "$compiler" > "$MACOS_DIR/AlanWake2"
+cat >> "$MACOS_DIR/AlanWake2" << 'WRAPEOF'
 # Pre-dyld boot wrapper for Alan Wake 2.app.
 # Creates ~/Library/Logs/AW2Port/AlanWake2.log (and /tmp/AlanWake2.log) before
 # launching the Mach-O runtime so that dyld errors, OS version mismatches,
@@ -176,11 +187,15 @@ export PORT_SHADER_MANIFEST_FALLBACK="${PORT_SHADER_MANIFEST_FALLBACK:-$CONTENTS
 export PORT_PSO_MANIFEST_FALLBACK="${PORT_PSO_MANIFEST_FALLBACK:-$CONTENTS_DIR/Resources/ShaderCache/pso/pso_manifest}"
 export PORT_SHADERD="${PORT_SHADERD:-$MACOS_DIR/dxil-metald}"
 export AW2_SHADERD="${AW2_SHADERD:-$MACOS_DIR/dxil-metald}"
-if [ -f "$CONTENTS_DIR/Frameworks/libmetalirconverter.dylib" ]; then
-    export METAL_IRCONVERTER_DYLIB="${METAL_IRCONVERTER_DYLIB:-$CONTENTS_DIR/Frameworks/libmetalirconverter.dylib}"
-fi
-if [ -f "$CONTENTS_DIR/Frameworks/libdxilconv.dylib" ]; then
-    export AW2_DXILCONV="${AW2_DXILCONV:-$CONTENTS_DIR/Frameworks/libdxilconv.dylib}"
+if [ "$PORT_SHADER_COMPILER" = msc ] || [ "$PORT_SHADER_COMPILER" = prefer-native ]; then
+    if [ -f "$CONTENTS_DIR/Frameworks/libmetalirconverter.dylib" ]; then
+        export METAL_IRCONVERTER_DYLIB="${METAL_IRCONVERTER_DYLIB:-$CONTENTS_DIR/Frameworks/libmetalirconverter.dylib}"
+    fi
+    if [ -f "$CONTENTS_DIR/Frameworks/libdxilconv.dylib" ]; then
+        export AW2_DXILCONV="${AW2_DXILCONV:-$CONTENTS_DIR/Frameworks/libdxilconv.dylib}"
+    fi
+else
+    unset METAL_IRCONVERTER_DYLIB AW2_DXILCONV
 fi
 export AW2_LOG_APPEND=1
 export ROSETTA_ADVERTISE_AVX="${ROSETTA_ADVERTISE_AVX:-1}"
@@ -212,21 +227,20 @@ if [[ "$BUNDLE_MSC" == 1 ]]; then
     echo "WARNING: bundling non-redistributable Apple MSC for local use only" >&2
     cp -p "${METAL_IRCONVERTER_DYLIB:-$HOME/.local/opt/metal-shaderconverter/lib/libmetalirconverter.dylib}" \
         "$FRAMEWORKS_DIR/libmetalirconverter.dylib"
+    for cand in \
+        "${AW2_DXILCONV:-}" \
+        "$HOME/.local/lib/libdxilconv.dylib" \
+        "/opt/homebrew/lib/libdxilconv.dylib" \
+        "/usr/local/lib/libdxilconv.dylib"
+    do
+        if [[ -n "$cand" && -f "$cand" ]]; then
+            cp -p "$cand" "$FRAMEWORKS_DIR/libdxilconv.dylib"
+            chmod 755 "$FRAMEWORKS_DIR/libdxilconv.dylib"
+            echo "  Bundled libdxilconv.dylib from $cand"
+            break
+        fi
+    done
 fi
-
-for cand in \
-    "${AW2_DXILCONV:-}" \
-    "$HOME/.local/lib/libdxilconv.dylib" \
-    "/opt/homebrew/lib/libdxilconv.dylib" \
-    "/usr/local/lib/libdxilconv.dylib"
-do
-    if [[ -n "$cand" && -f "$cand" ]]; then
-        cp -p "$cand" "$FRAMEWORKS_DIR/libdxilconv.dylib"
-        chmod 755 "$FRAMEWORKS_DIR/libdxilconv.dylib"
-        echo "  Bundled libdxilconv.dylib from $cand"
-        break
-    fi
-done
 
 echo "[5/6] Bundling game assets, extracting icon, and bundling prewarmed Metal shaders..."
 GAME_DIR="${PORT_GAME_DIR:-${AW2_GAME_DIR:-}}"

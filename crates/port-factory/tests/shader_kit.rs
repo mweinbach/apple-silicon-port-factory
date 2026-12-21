@@ -57,6 +57,10 @@ impl Kit {
     }
 
     fn run(&self, command: &str, args: &[&str], expected: i32) -> Value {
+        self.run_with_policy(command, args, expected, None)
+    }
+
+    fn run_with_policy(&self, command: &str, args: &[&str], expected: i32, policy: Option<&str>) -> Value {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_port-factory"));
         cmd.current_dir(&self.dir)
             .arg(command)
@@ -81,6 +85,9 @@ impl Kit {
             "AW2_SHADER_FINGERPRINT",
         ] {
             cmd.env_remove(name);
+        }
+        if let Some(policy) = policy {
+            cmd.env("PORT_SHADER_COMPILER", policy);
         }
         if self.cache_only {
             cmd.env("PORT_SHADER_TARGET", "not-a-build-target");
@@ -197,12 +204,13 @@ fn strict_token_streams_keep_instruction_boundaries_and_stage_identity() {
     for name in ["wrong.vso", "after.cso", "extra.pso", "short.pso"] {
         assert!(issues.iter().any(|x| x.as_str().unwrap().contains(name)));
     }
-    // The unqualified default producer is MSC, which has no token route.
+    // The explicit MSC producer has no token route.
     // A failed token-only batch cannot initialize a converter or fallback.
-    let refusal = k.run(
+    let refusal = k.run_with_policy(
         "precompile-shaders",
         &["--cache", "private", "--strict", "pixel.pso"],
         4,
+        Some("msc"),
     );
     let r = field(&refusal, "data");
     assert_eq!(field(r, "failed").as_u64(), Some(1));
@@ -221,10 +229,11 @@ fn artifact_report_never_invents_a_library_for_a_failed_or_omitted_export() {
     let mut second = sm1();
     second.splice(4..4, words(&[0x0001fffe, 0x0000ffff]));
     k.put("other.pso", &second);
-    let rejected = k.run(
+    let rejected = k.run_with_policy(
         "precompile-shaders",
         &["pixel.pso", "other.pso", "--artifacts", "--jobs", "1", "--cache", "test-cache"],
         4,
+        Some("msc"),
     );
     let data = field(&rejected, "data");
     let rows = array(data, "artifacts");
@@ -1047,7 +1056,7 @@ fn msc_never_claims_msl_and_mixed_reports_the_actual_producer() {
     let mut k = Kit::new();
     k.tools = true;
     k.put("compute", DXIL);
-    let m = k.convert(&["compute", "--out", "msc.metallib"]);
+    let m = k.convert(&["compute", "--compiler", "msc", "--out", "msc.metallib"]);
     assert_eq!(text(&m, "producer"), "msc");
     assert_eq!(text(field(&m, "direct3d"), "root_origin"), "covering");
     assert_eq!(field(&m, "msl_hash"), &Value::Null);

@@ -155,7 +155,7 @@ pub const SHADER_FORMAT_CATALOG: &[ShaderFormatSpec] = &[
         magic_signature: "44 58 42 43 ('DXBC' @ +0) + 'DXIL' (44 58 49 4C) part",
         header_layout: "32B DXBC Header: magic[4]='DXBC', md5_digest[16], ver=1.0(u16x2), total_size(u32), part_count(u32), part_offsets[part_count]",
         inner_chunks_or_sections: "DXIL (24B ProgramHeader + 'BC\\xc0\\xde' LLVM 3.7 bitcode), PSV0 (Pipeline State Validation + resources + wave size), RTS0 (Root Signature), RDAT (DXR Library Runtime Data), SFI0 (Feature Flags), HASH",
-        native_metal_pipeline: "Original DXIL + root signature -> MSC (default) or native subset -> Metal library. Native translation can emit MSL",
+        native_metal_pipeline: "Original DXIL + root signature -> native subset (default) or opt-in MSC -> Metal library. Native translation can emit MSL",
         status: "msc_or_native_subset",
     },
     ShaderFormatSpec {
@@ -177,7 +177,7 @@ pub const SHADER_FORMAT_CATALOG: &[ShaderFormatSpec] = &[
         magic_signature: "44 58 42 43 ('DXBC' @ +0) + 'SHEX' (53 48 45 58) or 'SHDR' (53 48 44 52) part",
         header_layout: "32B DXBC Header + SHEX/SHDR token stream (VersionToken u32 = kind<<16 | major<<4 | minor, LengthInDwords u32, D3D10_SB_OPCODE_* tokens)",
         inner_chunks_or_sections: "SHEX/SHDR (SM4/5 Opcode Stream), ISGN (Input Signature), OSGN (Output Signature), PCSG (Patch Constant Signature), RDEF (Resource Definitions), STAT",
-        native_metal_pipeline: "Original SHDR/SHEX -> DXILConv and MSC (default) or native subset -> Metal library",
+        native_metal_pipeline: "Original SHDR/SHEX -> native subset (default) or opt-in DXILConv and MSC -> Metal library",
         status: "msc_or_native_subset",
     },
     ShaderFormatSpec {

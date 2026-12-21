@@ -35,7 +35,12 @@ else
   warn "third_party/vgmstream not fetched (optional; run ./scripts/third_party.sh for Wwise Vorbis decoding)"
 fi
 
-# 4. Metal Shader Converter
+# 4. Native shader toolchain and optional reference compiler
+if xcrun metal --version >/dev/null 2>&1 && xcrun metallib --version >/dev/null 2>&1; then
+  ok "Xcode Metal toolchain"
+else
+  fail "Install the Metal Toolchain in Xcode Components"
+fi
 MSC=""
 for c in "${METAL_IRCONVERTER_DYLIB:-}" "$HOME/.local/opt/metal-shaderconverter/lib/libmetalirconverter.dylib" \
          /opt/homebrew/lib/libmetalirconverter.dylib \
@@ -46,7 +51,7 @@ done
 if [[ -n "$MSC" ]]; then
   ok "Metal Shader Converter: $MSC"
 else
-  fail "Metal Shader Converter not found: scripts/install_metal_shader_converter.sh <pkg>"
+  ok "Using the native shader converter (Apple MSC is optional for reference tests)"
 fi
 
 # 5. Optional user-supplied game install check

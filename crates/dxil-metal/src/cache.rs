@@ -332,7 +332,8 @@ fn precompiled_profile(
     let explicit = crate::precompiled::active().is_some()
         || ["PORT_SHADER_FINGERPRINT", "AW2_SHADER_FINGERPRINT"].iter()
             .any(|k| std::env::var(k).is_ok_and(|s| !s.trim().is_empty()));
-    let ns = if explicit || requested.unwrap_or_default() == CompilerPolicy::Msc {
+    let policy = requested.unwrap_or_default();
+    let ns = if explicit || policy == CompilerPolicy::Msc {
         discover_precompiled_namespace(config).unwrap_or_else(|| "cache-only".into())
     } else {
         let mut names = std::collections::BTreeSet::new();
@@ -340,7 +341,7 @@ fn precompiled_profile(
             let Ok(dirs) = std::fs::read_dir(root) else { continue };
             for dir in dirs.flatten() {
                 let name = dir.file_name().to_string_lossy().into_owned();
-                if CompilerPolicy::from_namespace(&name) == requested && dir.path().is_dir() {
+                if CompilerPolicy::from_namespace(&name) == Some(policy) && dir.path().is_dir() {
                     names.insert(name);
                 }
             }
@@ -353,7 +354,7 @@ fn precompiled_profile(
         names.pop_first().unwrap()
     };
     let parsed = CompilerPolicy::from_namespace(&ns);
-    let policy = parsed.unwrap_or_default();
+    let policy = parsed.unwrap_or(CompilerPolicy::Msc);
     if (ns.starts_with("pf2-") && parsed.is_none()) || requested.is_some_and(|want| want != policy) {
         return Err(Error::InvalidInput(format!("incompatible shader namespace {ns:?} for policy {requested:?}")));
     }
@@ -884,8 +885,8 @@ pub enum BackendKind {
 
 impl BackendKind {
     /// `PORT_SHADER_BACKEND` / `AW2_SHADER_BACKEND` = `inprocess` | `helper` | `cache-only` | `auto` (default).
-    /// `auto` uses `cache-only` on iOS, otherwise the helper when found, else in-process (falling
-    /// back to `cache-only` if a precompiled cache exists when MSC is absent).
+    /// `auto` uses `cache-only` on iOS, otherwise the helper when found, else in-process.
+    /// Only explicit MSC mode can fall back to a legacy cache when the converter is absent.
     pub fn from_env() -> Option<Self> {
         let raw = std::env::var("PORT_SHADER_BACKEND")
             .or_else(|_| std::env::var("AW2_SHADER_BACKEND"))
@@ -1602,7 +1603,7 @@ mod cache_only_tests {
         std::fs::create_dir_all(tmp.join(ns)).unwrap();
 
         let cfg = CacheConfig { disk_dir: Some(tmp.clone()), memory_limit_bytes: 16 << 20 };
-        let pipe = ShaderPipeline::with_backend(cfg, BackendKind::CacheOnly).expect("cache-only open");
+        let pipe = ShaderPipeline::with_policy(cfg, BackendKind::CacheOnly, CompilerPolicy::Msc).expect("cache-only open");
         assert_eq!(pipe.backend(), BackendKind::CacheOnly);
         assert_eq!(pipe.converter_fingerprint(), ns);
 
@@ -1664,7 +1665,7 @@ mod cache_only_tests {
         let prev_fb = std::env::var_os("PORT_SHADER_CACHE_FALLBACK");
         std::env::set_var("PORT_SHADER_CACHE_FALLBACK", &fallback_root);
         let cfg = CacheConfig { disk_dir: Some(primary_root.clone()), memory_limit_bytes: 16 << 20 };
-        let pipe = ShaderPipeline::with_backend(cfg, BackendKind::CacheOnly).expect("open pipeline");
+        let pipe = ShaderPipeline::with_policy(cfg, BackendKind::CacheOnly, CompilerPolicy::Msc).expect("open pipeline");
         if let Some(v) = prev_fb {
             std::env::set_var("PORT_SHADER_CACHE_FALLBACK", v);
         } else {
@@ -1738,9 +1739,10 @@ mod cache_only_tests {
         // must hit from the re-keyed primary cache.
         let prev_fb2 = std::env::var_os("PORT_SHADER_CACHE_FALLBACK");
         std::env::set_var("PORT_SHADER_CACHE_FALLBACK", "0");
-        let pipe2 = ShaderPipeline::with_backend(
+        let pipe2 = ShaderPipeline::with_policy(
             CacheConfig { disk_dir: Some(primary_root.clone()), memory_limit_bytes: 16 << 20 },
             BackendKind::CacheOnly,
+            CompilerPolicy::Msc,
         )
         .expect("reopen primary-only pipeline");
         if let Some(v) = prev_fb2 {
@@ -1833,7 +1835,7 @@ mod cache_only_tests {
         }
         std::env::set_var("PORT_SHADER_CACHE_FALLBACK", "0");
         let cfg = CacheConfig { disk_dir: Some(primary_root.clone()), memory_limit_bytes: 16 << 20 };
-        let pipe = ShaderPipeline::with_backend(cfg, BackendKind::CacheOnly).expect("open pipeline");
+        let pipe = ShaderPipeline::with_policy(cfg, BackendKind::CacheOnly, CompilerPolicy::Msc).expect("open pipeline");
         if let Some(v) = prev_fb {
             std::env::set_var("PORT_SHADER_CACHE_FALLBACK", v);
         } else {

@@ -40,8 +40,7 @@ pub fn enable_device() -> bool {
 }
 
 fn enabled() -> bool {
-    if std::env::var("PORT_SHADER_COMPILER").is_ok_and(|s| s.trim().eq_ignore_ascii_case("native"))
-    {
+    if dxil_metal::CompilerPolicy::from_env().ok() == Some(dxil_metal::CompilerPolicy::Native) {
         return true;
     }
     // A sealed player inherits its compiler policy from the package. Decide

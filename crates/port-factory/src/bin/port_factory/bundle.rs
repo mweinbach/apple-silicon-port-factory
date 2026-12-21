@@ -699,9 +699,7 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
             bail!("--from-mac-capture conflicts with explicit shader or PSO inputs");
         }
         dxil_metal::precompiled::ensure_outside_bundle(&src, &opts.out_path)?;
-        if std::env::var_os("PORT_SHADER_COMPILER").is_none() {
-            std::env::set_var("PORT_SHADER_COMPILER", "native");
-        } else if dxil_metal::CompilerPolicy::from_env()? != dxil_metal::CompilerPolicy::Native {
+        if dxil_metal::CompilerPolicy::from_env()? != dxil_metal::CompilerPolicy::Native {
             bail!("--from-mac-capture requires PORT_SHADER_COMPILER=native");
         }
         let dir = port_factory::bundle_common::TempDirGuard::create_unique("ios-capture")?;

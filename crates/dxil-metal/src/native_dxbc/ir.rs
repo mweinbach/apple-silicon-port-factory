@@ -527,6 +527,9 @@ impl Program {
                         (a.handle(if op == 88 { Class::Srv } else { Class::Uav })?, resource)
                     }
                     157 | 158 | 161 | 162 => {
+                        if op == 158 && flags & 0x0080_0000 != 0 {
+                            return Err(Unsupported("structured UAV with order-preserving counter".into()));
+                        }
                         controls(flags, 0)?;
                         let resource = if matches!(op, 158 | 162) {
                             Resource::StructuredBuffer { stride: stride(r.word()?)? }

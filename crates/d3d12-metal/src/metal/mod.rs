@@ -73,3 +73,23 @@ pub(crate) fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// These tests exercise barrier narrowing and null-fragment removal. Strict
+/// native admission intentionally disables these compatibility optimizations.
+/// Run the same assertions in a fresh process before pipeline initialization.
+#[cfg(test)]
+fn run_compat_test() -> bool {
+    if dxil_metal::CompilerPolicy::from_env().unwrap() == dxil_metal::CompilerPolicy::Msc
+        || std::env::var("PORT_SHADER_PROFILE").as_deref() == Ok("compat")
+    {
+        return true;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(std::thread::current().name().unwrap())
+        .env("PORT_SHADER_PROFILE", "compat")
+        .env("PORT_NATIVE_ADMISSION", "auto")
+        .status().unwrap();
+    assert!(status.success(), "native compatibility profile failed");
+    false
+}
