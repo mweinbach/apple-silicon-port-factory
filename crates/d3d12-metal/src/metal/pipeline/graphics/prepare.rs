@@ -130,6 +130,12 @@ pub(super) fn full_sample_mask(samples: u32) -> u32 {
     }
 }
 
+/// Returns `Some(mask & full)` when `mask` disables at least one active sample.
+pub(crate) fn partial_sample_mask(samples: u32, mask: u32) -> Option<u32> {
+    let full = full_sample_mask(samples);
+    (mask & full != full).then_some(mask & full)
+}
+
 pub(crate) fn pixel_options(
     blend: &BlendState,
     formats: &[u32],
@@ -137,9 +143,8 @@ pub(crate) fn pixel_options(
     mask: u32,
 ) -> CompileOptions {
     let mut opts = crate::state::pixel_compile_options(blend, formats);
-    let full = full_sample_mask(samples);
-    if mask & full != full {
-        opts.sample_mask = Some(mask);
+    if let Some(m) = partial_sample_mask(samples, mask) {
+        opts.sample_mask = Some(m);
     }
     opts
 }
@@ -314,6 +319,11 @@ impl PreparedGraphics {
             KeyHasher::new("d3d12-metal graphics pso v3")
         };
         key.u128(vs.key).u128(ps.as_ref().map_or(0, |p| p.key));
+        if ps.is_none() {
+            if let Some(mask) = partial_sample_mask(d.sample_count, d.sample_mask) {
+                key.u32(0x534d_534b).u32(mask);
+            }
+        }
         for fetch in &fetches {
             fetch.write_key(&mut key);
         }

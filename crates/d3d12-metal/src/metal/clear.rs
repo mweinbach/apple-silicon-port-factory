@@ -839,6 +839,13 @@ pub fn source() -> String {
     s.push_str(include_str!("image_store.metal"));
     s.push_str(include_str!("taau.metal"));
     s.push_str(include_str!("framegen.metal"));
+    s.push_str(
+        "constant uint pf_static_sample_mask [[function_constant(0)]];\n\
+         struct PFStaticSampleMaskOut { uint coverage [[sample_mask]]; };\n\
+         fragment PFStaticSampleMaskOut port_static_sample_mask_fs_v1() {\n\
+             return PFStaticSampleMaskOut{ pf_static_sample_mask };\n\
+         }\n",
+    );
     for (cls, t, val) in [("f", "float", "p.f"), ("u", "uint", "p.u"), ("i", "int", "as_type<int4>(p.u)")] {
         for (name, tex, coord) in [
             ("1d", "texture1d", "x"),
@@ -981,6 +988,40 @@ fn kernels() -> &'static Kernels {
 /// or compiled once from [`source`]).
 pub(super) fn utility_library() -> Result<&'static ProtocolObject<dyn MTLLibrary>, String> {
     kernels().lib.as_deref().map_err(Clone::clone)
+}
+
+/// Depth/stencil-only fragment helper applying a static `SampleMask` when a
+/// graphics, geometry, tessellation or mesh PSO has no guest pixel shader.
+/// Fails closed if an older precompiled utility library omits the entry.
+pub(crate) fn static_sample_mask_fragment(
+    mask: u32,
+) -> Result<Retained<objc2_metal::MTL4FunctionDescriptor>, String> {
+    const NAME: &str = "port_static_sample_mask_fs_v1";
+    let lib = utility_library()?;
+    if dxil_metal::pso_cache::utility_library_path().is_some()
+        && !lib
+            .functionNames()
+            .containsObject(&objc2_foundation::NSString::from_str(NAME))
+    {
+        return Err(
+            "bundled utility library lacks port_static_sample_mask_fs_v1 for null-PS partial sample mask"
+                .into(),
+        );
+    }
+    let base = super::pipeline::function_descriptor(lib, NAME);
+    let vals = objc2_metal::MTLFunctionConstantValues::new();
+    let ptr = std::ptr::NonNull::from(&mask).cast::<std::ffi::c_void>();
+    unsafe {
+        vals.setConstantValue_type_withName(
+            ptr,
+            objc2_metal::MTLDataType::UInt,
+            &objc2_foundation::NSString::from_str("pf_static_sample_mask"),
+        );
+    }
+    let spec = objc2_metal::MTL4SpecializedFunctionDescriptor::new();
+    spec.setFunctionDescriptor(Some(&base));
+    spec.setConstantValues(Some(&vals));
+    Ok(Retained::into_super(spec))
 }
 
 /// Older bundles still support ordinary dispatches and any existing

@@ -3271,20 +3271,9 @@ fn null_fragment_elision_preserves_5mrt_depth_stencil_and_occlusion_on_gpu() {
             sample_count: 1,
         },
         "null_ps_gfx_kept_smask",
-    );
-    if dxil_metal::CompilerPolicy::from_env().unwrap() == dxil_metal::CompilerPolicy::Native {
-        // Native linking declines partial masks before elision. Check the
-        // guard separately against the real compiled color fragment.
-        let error = gfx_kept_smask.err().expect("partial mask must fail native linking");
-        assert!(error.contains("unsupported shader: partial sample mask"), "{error}");
-        let ps = gfx_kept_mask.ps.as_deref().unwrap();
-        let rtvs = [MTLPixelFormat::RGBA8Unorm; 8];
-        assert!(!super::can_elide_null_fragment(
-            PS_DXIL, ps, &rs_gfx, &gfx_stencil_eq.blend, &rtvs, 5, true,
-        ));
-    } else {
-        assert!(gfx_kept_smask.unwrap().ps.is_some(), "non-full sample_mask must keep PS");
-    }
+    )
+    .unwrap();
+    assert!(gfx_kept_smask.ps.is_some(), "non-full sample_mask must keep PS");
 
     // 2) Real-GPU execution of the elided 5-MRT GraphicsPipeline under Metal validation:
     //    verifies zero API validation errors, depth updated to VS z=0.0, stencil written,

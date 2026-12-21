@@ -33,6 +33,7 @@ Related docs: [End Goal](END_GOAL.md) · [What's Next](WHATS_NEXT.md) · [ToDos]
 ### Optional host libraries (needed for specific backends)
 | Backend / Feature | What you need | How to get it |
 |---|---|---|
+| **Optional runtime HLSL fallback & `lib_*` linking (`D3DCompile*` / `ID3D11Linker`)** | `libdxcompiler.dylib` or `dxc` CLI | Only needed outside the built-in pure-Rust SM 4.0/4.1/5.0 VS/PS/GS/HS/DS/CS + `rootsig_1_0`/`1_1` subset (override `DXC_DYLIB` or install to `~/.local/lib` / Homebrew; disabled by `PORT_HLSL_COMPILER=native`) |
 | **Compatibility conversion of FXC shader model 4/5** | `libdxilconv.dylib` | `crates/dxil-metal/tools/dxilconv/build.sh` (installs to `~/.local/lib`, override `AW2_DXILCONV`) |
 | **Live Vulkan games** | `libMoltenVK.dylib` | `brew install molten-vk` (override `PORT_VULKAN_DYLIB`) |
 | **Native Direct3D, OpenGL and offline SPIR-V / WGSL → `.metallib`** | Xcode Metal Toolchain (`xcrun -sdk macosx metal`) | `xcodebuild -downloadComponent MetalToolchain` |
@@ -54,9 +55,10 @@ tracked in [docs/TODOS.md](TODOS.md).
 
 ### Graphics on shipping games
 
-- Validate D3D11 mip generation, indirect draws, geometry shaders, depth readback and shared
-  resources on another engine. `DrawAuto` and hull/domain shader creation still have explicit
-  stub paths. The fixture and unit coverage is recorded in [Status](STATUS.md).
+- Validate D3D11 mip generation, indirect draws, geometry shaders, tessellation, depth readback and
+  shared resources on another engine. `DrawAuto` still has an explicit stub path; SM 5.0 hull/domain
+  tessellation runs natively across full and compact/multi-patch compact layouts.
+  The fixture and unit coverage is recorded in [Status](STATUS.md).
 - The Vulkan guest fixture presents and resizes on live MoltenVK. Exercise the same path with
   a shipping Vulkan title.
 - Check D3D12 barrier and residency behavior on a non-Northlight engine. Spatial MetalFX has

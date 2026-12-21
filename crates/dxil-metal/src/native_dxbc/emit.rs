@@ -1,13 +1,14 @@
 //! Emit one statement group per verified instruction. Capture all operands
 //! before either result is written (including masked self moves and imul).
-use super::ir::{Condition, Dest, Jump, Op, Program};
-use super::operand::{Index, Local, Modifier, Operand, Reg};
+use super::ir::{Condition, Dest, Jump, Op, Program, Step};
+use super::operand::{Index, IndexReg, Local, Modifier, Operand, Reg};
 use super::registers::Source;
 use super::resource_msl;
 use super::signature::suffix;
 use super::stage::Stage;
 use super::{Binding, Error, Scalar, Translation};
 use crate::{CompileOptions, ShaderReflection};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 pub(super) fn literal(v: [u32; 4]) -> String {
@@ -33,16 +34,30 @@ pub(super) fn swizzle(lanes: [u8; 4]) -> String {
 fn index(i: Index) -> String {
     match i.relative {
         None => format!("{}u", i.base),
-        Some((local, l)) => format!("({}u + {}.{})", i.base, local.name(), lane(l)),
+        Some((reg, l)) => {
+            let r = match reg {
+                IndexReg::Temp(n) => format!("r{n}.{}", lane(l)),
+                IndexReg::OutputControlPointId => "pointID".into(),
+                IndexReg::ForkInstanceId => "forkInstanceID".into(),
+                IndexReg::JoinInstanceId => "joinInstanceID".into(),
+            };
+            format!("({}u + {r})", i.base)
+        }
     }
 }
 
 fn selected(a: Operand) -> String {
     let mut v = match a.reg {
+        Reg::Local(Local::IndexedTemp(slot, i)) => {
+            format!("pf_xload(x{slot}, pf_x{slot}_len, {})", index(i))
+        }
         Reg::Local(local) => local.name(),
         Reg::Literal(v) => literal(v),
         Reg::Constant(slot, i) => format!("pf_cb(b{slot}_data, b{slot}_words, {})", index(i)),
         Reg::ImmediateBuffer(i) => format!("pf_immediate({})", index(i)),
+        Reg::InputControlPoint(cp, reg) => format!("pf_vicp(pf_icp, {}, {reg}u)", index(cp)),
+        Reg::OutputControlPoint(cp, reg) => format!("pf_vocp(pf_ocp, {}, {reg}u)", index(cp)),
+        Reg::PatchConstant(reg) => format!("pf_vpc(pf_vpc_in, {})", index(reg)),
         _ => unreachable!("validated source"),
     };
     v.push_str(&swizzle(a.lanes().expect("validated source swizzle")));
@@ -86,7 +101,23 @@ fn test(c: &Condition) -> String {
 
 pub(super) fn assign(s: &mut String, d: Dest, expr: &str) {
     let mask = suffix(d.mask);
-    writeln!(s, "{}.{} = ({}).{};", d.local.name(), mask, expr, mask).unwrap();
+    if let Local::IndexedOutput(base, reg, l) = d.local {
+        let idx = index(Index { base, relative: Some((reg, l)) });
+        writeln!(
+            s,
+            "{{ const uint pf_oi = {idx}; const uint4 pf_ov = ({expr}); if (pf_oi < 32u) pf_out.row[pf_oi].{mask} = pf_ov.{mask}; }}"
+        )
+        .unwrap();
+    } else if let Local::IndexedTemp(slot, i) = d.local {
+        let idx = index(i);
+        writeln!(
+            s,
+            "{{ const uint pf_xi = {idx}; const uint4 pf_xv = ({expr}); if (pf_xi < pf_x{slot}_len) x{slot}[pf_xi].{mask} = pf_xv.{mask}; }}"
+        )
+        .unwrap();
+    } else {
+        writeln!(s, "{}.{} = ({}).{};", d.local.name(), mask, expr, mask).unwrap();
+    }
 }
 
 pub(super) fn generate(
@@ -148,6 +179,41 @@ pub(super) fn body(
     rtz_half_pack: bool,
     compat_flags: u32,
 ) -> Result<Source, Error> {
+    body_in(
+        p,
+        &p.locals,
+        &p.indexable_temps,
+        &p.code,
+        false,
+        bindings,
+        input_init,
+        on_return,
+        on_emit,
+        on_cut,
+        compat,
+        compat_fast,
+        rtz_half_pack,
+        compat_flags,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn body_in(
+    p: &Program,
+    locals: &BTreeMap<Local, u8>,
+    xtemps: &BTreeMap<u32, (u32, u32)>,
+    code: &[Step],
+    shared_out: bool,
+    bindings: &[Binding],
+    input_init: &str,
+    on_return: &str,
+    on_emit: &str,
+    on_cut: &str,
+    compat: bool,
+    compat_fast: bool,
+    rtz_half_pack: bool,
+    compat_flags: u32,
+) -> Result<Source, Error> {
     if on_return.trim().is_empty() {
         return Err(Error::Invalid("missing return hook".into()));
     }
@@ -160,6 +226,9 @@ pub(super) fn body(
         }
     }
     msl.push_str(include_str!("math.metal"));
+    if !p.indexable_temps.is_empty() || p.phases.iter().any(|ph| !ph.indexable_temps.is_empty()) {
+        msl.push_str("[[maybe_unused]] inline uint4 pf_xload(thread const uint4 *x, uint n, uint i) { return i < n ? x[i] : uint4(0u); }\n");
+    }
     if !p.immediate.is_empty() {
         msl.push_str("constant uint4 pf_icb[] = {\n");
         for &v in &p.immediate {
@@ -181,16 +250,27 @@ pub(super) fn body(
     resource_msl::declarations(bindings, &mut msl, &mut init, cfg);
     let prelude = msl;
     let mut msl = init;
+    for (&id, &(count, _)) in xtemps {
+        writeln!(msl, "  const uint pf_x{id}_len = {count}u;\n  uint4 x{id}[{count}] = {{}};").unwrap();
+    }
     for (&id, g) in &p.shared {
         let ty = if g.atomic { "atomic_uint" } else { "uint" };
         writeln!(msl, "  threadgroup {ty} g{id}[{}];", g.bytes / 4).unwrap();
     }
-    for local in p.locals.keys() {
+    for local in locals.keys() {
         if matches!(local, Local::Input(_)) && p.stage == crate::ShaderStage::Geometry {
             writeln!(msl, "  uint4 {}[{}] = {{}};", local.name(), p.geometry.info.input_vertices).unwrap();
+        } else if matches!(local, Local::Output(_)) && shared_out {
+            let Local::Output(r) = local else { unreachable!() };
+            writeln!(msl, "  thread uint4& o{r} = pf_out.row[{r}];").unwrap();
         } else if matches!(
             local,
-            Local::Temp(_) | Local::ConstantValue(..) | Local::Input(_) | Local::Output(_) | Local::Depth
+            Local::Temp(_)
+                | Local::ConstantValue(..)
+                | Local::Input(_)
+                | Local::Output(_)
+                | Local::Depth
+                | Local::DomainLocation
         ) {
             writeln!(msl, "  uint4 {} = uint4(0);", local.name()).unwrap();
         }
@@ -199,7 +279,7 @@ pub(super) fn body(
     msl.push('\n');
     let finish = format!("{{ {on_return} }}");
     let mut indent = 1;
-    for step in &p.code {
+    for step in code {
         if matches!(step.op, Op::Else | Op::End) {
             indent -= 1;
         }
@@ -240,7 +320,31 @@ pub(super) fn body(
             Op::Case(Some(label)) => write!(s, "case {label}u: ;").unwrap(),
             Op::Case(None) => s.push_str("default: ;"),
             Op::End => s.push('}'),
-            Op::GroupBarrier => s.push_str("threadgroup_barrier(mem_flags::mem_threadgroup);"),
+            Op::Barrier { sync, shared, uav, device } => {
+                let flags = match (*shared, *uav) {
+                    (true, true) => "mem_flags::mem_threadgroup | mem_flags::mem_device | mem_flags::mem_texture",
+                    (true, false) => "mem_flags::mem_threadgroup",
+                    (false, true) => "mem_flags::mem_device | mem_flags::mem_texture",
+                    (false, false) => "mem_flags::mem_none",
+                };
+                let scope = if *device {
+                    "thread_scope_device"
+                } else {
+                    "thread_scope_threadgroup"
+                };
+                let dev_fence = "atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_device);";
+                if *sync {
+                    if *device {
+                        writeln!(s, "{dev_fence}").unwrap();
+                    }
+                    write!(s, "threadgroup_barrier({flags}, {scope});").unwrap();
+                    if *device {
+                        write!(s, "\n{dev_fence}").unwrap();
+                    }
+                } else {
+                    write!(s, "atomic_thread_fence({flags}, memory_order_seq_cst, {scope});").unwrap();
+                }
+            }
             Op::Stream { emit, cut } => {
                 for (active, kind, hook) in [(*emit, "emit", on_emit), (*cut, "cut", on_cut)] {
                     if active {

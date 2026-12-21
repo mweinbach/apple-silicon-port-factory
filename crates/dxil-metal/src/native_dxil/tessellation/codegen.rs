@@ -12,7 +12,7 @@ use crate::StageInfo;
 use std::fmt::Write;
 
 // Bytes 28..32 of the native buffer-5 record hold layer and viewport counts.
-const ROUTE_DRAW: &str = ", constant ushort* pf_draw [[buffer(5)]]";
+pub(super) const ROUTE_DRAW: &str = ", constant ushort* pf_draw [[buffer(5)]]";
 
 pub(in crate::native_dxil) fn is_adapter(req: &CompileRequest<'_>, stage: ShaderStage) -> bool {
     let opts = req.options;
@@ -101,11 +101,15 @@ extern "C" [[visible]] PFRegisters {VERTEX_ENTRY}(constant uint* root,
     Ok(t)
 }
 
-fn payload(s: &mut String, layout: Layout, domain: Option<u32>) {
+pub(super) fn payload(s: &mut String, layout: Layout, domain: Option<u32>) {
+    s.push_str(geometry::REGISTER_MSL);
+    payload_body(s, layout, domain);
+}
+
+pub(super) fn payload_body(s: &mut String, layout: Layout, domain: Option<u32>) {
     let rows = layout.rows();
     let bytes = layout.bytes();
     let width = layout.width();
-    s.push_str(geometry::REGISTER_MSL);
     if let Some(d) = domain {
         writeln!(s, "#define PF_TESS_DOMAIN {d}u").unwrap();
     }
@@ -352,7 +356,7 @@ extern "C" [[visible]] PFRegisters {domain_entry}(constant uint* root, constant 
         ))
     }
 
-    fn raster(&self, s: &mut String, width: u32, topology: &str, layout: Layout) -> Result<()> {
+    pub(super) fn raster(&self, s: &mut String, width: u32, topology: &str, layout: Layout) -> Result<()> {
         let vertex = format!("PFTessVertex{width}");
         writeln!(s, "struct {vertex} {{").unwrap();
         // All generated primitives inherit the input patch ID. Use the same

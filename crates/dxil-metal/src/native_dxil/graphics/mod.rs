@@ -42,6 +42,7 @@ pub(super) fn shader_flags(kind: ProgramKind) -> u64 {
 pub(super) struct Interface {
     pub(super) vertex: bool,
     early_depth: bool,
+    pub(in crate::native_dxil) sample_mask: Option<u32>,
     linked: Option<crate::FragmentOutputs>,
     standalone: Option<crate::StandaloneOutputs>,
     pub inputs: Vec<Field>,
@@ -183,7 +184,7 @@ impl Interface {
             || opts.stage_in_mode != StageInMode::MetalVertexFetch
             || opts.dual_source_blending == Tristate::ForceEnabled
             || opts.depth_feedback == Tristate::ForceEnabled
-            || opts.sample_mask.is_some_and(|m| m != u32::MAX)
+            || (self.vertex && opts.sample_mask.is_some())
         {
             return Err(unsupported(format!("graphics compile options {opts:?}")));
         }

@@ -23,6 +23,7 @@ impl Binding {
         self.class == Class::Srv
             && self.read
             && !self.write
+            && !self.comparison
             && matches!(
                 self.resource,
                 Resource::Texture2D(Float)
@@ -61,18 +62,19 @@ impl super::ir::Program {
             ir::Op,
             memory::{Action, Memory, Sample, Target},
         };
-        if !rows.iter().any(|b| b.resource == Resource::Sampler) {
+        if !rows.iter().any(|b| b.resource == Resource::Sampler && !b.comparison) {
             return Ok(());
         }
         let mut masks = std::collections::BTreeMap::new();
-        for i in &self.code {
+        let steps = self.code.iter().chain(self.phases.iter().flat_map(|ph| ph.code.iter()));
+        for i in steps {
             if let Op::Memory(Memory {
                 target: Target::Binding(image),
                 action: Action::Sample { sampler, mode, .. },
                 ..
             }) = &i.op
             {
-                if !matches!(mode, Sample::Gather(..)) {
+                if !matches!(mode, Sample::Gather(..) | Sample::Compare { .. } | Sample::GatherCompare { .. }) {
                     *masks.entry(image.1).or_insert(0u16) |= 1u16
                         .checked_shl(sampler.1)
                         .ok_or_else(|| Invalid("DXBC sampler register".into()))?;
@@ -106,8 +108,10 @@ pub(super) fn resolve(
     };
     let (visibility, deny) = match stage {
         ShaderStage::Vertex => (1, 0x2),
-        ShaderStage::Fragment => (5, 0x20),
+        ShaderStage::Hull => (2, 0x4),
+        ShaderStage::Domain => (3, 0x8),
         ShaderStage::Geometry => (4, 0x10),
+        ShaderStage::Fragment => (5, 0x20),
         ShaderStage::Compute => (0, 0),
         _ => return Err(Unsupported(format!("root visibility for {stage:?}"))),
     };

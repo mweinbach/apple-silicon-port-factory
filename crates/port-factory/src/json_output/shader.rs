@@ -438,6 +438,9 @@ fn bindings(plan: &NativeBindings) -> Value {
                 .str("resource", format!("{:?}", a.resource))
                 .bool("read", a.read)
                 .bool("write", a.write)
+                .bool("counter", a.counter)
+                .bool("comparison", a.comparison)
+                .bool("atomic", a.atomic)
                 .val(
                     "float16_sampler_mask",
                     a.filter_samplers
@@ -731,6 +734,9 @@ mod tests {
                 },
                 read: true,
                 write: false,
+                counter: false,
+                comparison: false,
+                atomic: false,
                 filter_samplers,
             }]));
             let image = &report.as_array().unwrap()[0];

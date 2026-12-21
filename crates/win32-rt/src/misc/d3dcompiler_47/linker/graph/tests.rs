@@ -176,6 +176,7 @@ fn dxil_module_survives_original_and_rebinds_the_linked_shader() {
             Ok((bytes, _)) => bytes,
             Err(reason)
                 if reason.contains("No HLSL compiler available")
+                    || reason.contains("optional DXC")
                     || reason.contains("precompiled app") =>
             {
                 eprintln!("Skipping runtime DXC linking: {reason}");

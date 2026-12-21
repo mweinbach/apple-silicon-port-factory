@@ -125,7 +125,9 @@ vertex PFOutput pf_vertex_main({args}) {{
     pub(in crate::native_dxil) fn rejected_pixel(&self) -> &'static str {
         // The diagnostic precedes discard, which suppresses subsequent
         // stores. A discarded output still needs the entry's return type.
-        if self.outputs.iter().any(|f| self.output_mask(f) != 0) {
+        if self.outputs.iter().any(|f| self.output_mask(f) != 0)
+            || (!self.vertex && self.sample_mask.is_some())
+        {
             "    discard_fragment(); return {};\n"
         } else {
             "    discard_fragment(); return;\n"
@@ -192,7 +194,15 @@ vertex PFOutput pf_vertex_main({args}) {{
         if let Some(params) = super::super::wave::parameters(ir).strip_prefix(", ") {
             args.push(params.into());
         }
-        let has_outputs = self.outputs.iter().any(|f| self.output_mask(f) != 0);
+        let coverage_field = self
+            .outputs
+            .iter()
+            .find(|f| f.semantic == Semantic::Coverage)
+            .map(Field::member);
+        let static_mask = if self.vertex { None } else { self.sample_mask };
+        let synthetic_coverage = static_mask.is_some() && coverage_field.is_none();
+        let has_outputs =
+            self.outputs.iter().any(|f| self.output_mask(f) != 0) || synthetic_coverage;
         let result = if !has_outputs {
             "void"
         } else {
@@ -208,6 +218,9 @@ vertex PFOutput pf_vertex_main({args}) {{
                     s.push_str(&f.declaration_as(false, component, width)?);
                 }
             }
+            if synthetic_coverage {
+                s.push_str("  uint pf_static_sample_mask [[sample_mask]];\n");
+            }
             s.push_str("};\n");
             "PFOutput"
         };
@@ -221,6 +234,7 @@ vertex PFOutput pf_vertex_main({args}) {{
             super::super::indexed::draw::visibility::declare(s);
         }
         let auto_early_depth = !self.vertex
+            && static_mask.is_none()
             && plan.no_fragment_faults
             && !plan.fragment_visibility
             && !uses(ir, 82)
@@ -244,7 +258,7 @@ vertex PFOutput pf_vertex_main({args}) {{
             }
         );
         super::super::memory::constant_declarations(s, ir, &lut_scope);
-        if self.early_depth || auto_early_depth {
+        if (self.early_depth && static_mask.is_none()) || auto_early_depth {
             s.push_str("[[early_fragment_tests]]\n");
         }
         // Keep a caller-selected library name (including MSL keywords) separate
@@ -267,16 +281,22 @@ vertex PFOutput pf_vertex_main({args}) {{
                 "  if (pf_hidden_quad(pf_textures, pf_position)) { discard_fragment(); return {}; }\n",
             );
         }
+        let exit_owned: String;
         let exit = if !has_outputs {
             "return;"
         } else {
             // A discarded path may reach the syntactic return without any
             // outputs. Otherwise initialize only padding and the documented
             // choices. Actual stores always run in their original order.
-            if super::uses(ir, 82) {
+            let ordered_zero_mask =
+                static_mask == Some(0) && plan.access.iter().any(|a| a.raster_ordered);
+            if super::uses(ir, 82) || ordered_zero_mask {
                 s.push_str("  PFOutput pf_out = {};\n");
             } else {
                 s.push_str("  PFOutput pf_out;\n");
+            }
+            if synthetic_coverage {
+                writeln!(s, "  pf_out.pf_static_sample_mask = {}u;", static_mask.unwrap()).unwrap();
             }
             for f in self.outputs.iter().filter(|f| f.semantic == Target) {
                 let slot = f.index as usize;
@@ -313,8 +333,31 @@ vertex PFOutput pf_vertex_main({args}) {{
                     }
                 }
             }
-            "return pf_out;"
+            if let (Some(mask), Some(cov)) = (static_mask, coverage_field.as_deref()) {
+                exit_owned = format!("pf_out.{cov} &= {mask}u; return pf_out;");
+                exit_owned.as_str()
+            } else {
+                "return pf_out;"
+            }
         };
+        let ordered_zero_mask =
+            static_mask == Some(0) && plan.access.iter().any(|a| a.raster_ordered);
+        if ordered_zero_mask {
+            // D3D11.3 §15.4.1: with single-sample coverage and SampleMask = 0,
+            // zero samples survive, so suppress RTV, DSV and ROV writes before
+            // the body while still validating the shader IR below.
+            s.push_str("  discard_fragment();\n  return pf_out;\n");
+            let mut discarded = String::new();
+            let (flow, sites) =
+                emit::body_with_gradients_in(&mut discarded, ir, plan, exit, Some(&lut_scope))?;
+            if flow == emit::ControlFlow::BlockSelector && super::uses_derivatives(ir) {
+                return Err(unsupported(
+                    "fragment derivatives require structured control flow",
+                ));
+            }
+            s.push_str("}\n");
+            return Ok(sites);
+        }
         let (flow, sites) =
             emit::body_with_gradients_in(s, ir, plan, exit, Some(&lut_scope))?;
         if flow == emit::ControlFlow::BlockSelector && super::uses_derivatives(ir) {

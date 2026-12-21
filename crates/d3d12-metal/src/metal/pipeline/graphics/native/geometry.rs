@@ -142,6 +142,7 @@ pub fn preflight_native_geometry(
         &d.rtv_formats,
         d.dsv_format,
         d.sample_count,
+        d.sample_mask,
         &mut limits,
     )
     .map_err(Invalid)?;

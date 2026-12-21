@@ -288,6 +288,7 @@ mod tests {
             Ok((bytes, _)) => bytes,
             Err(reason)
                 if reason.contains("No HLSL compiler available")
+                    || reason.contains("optional DXC")
                     || reason.contains("precompiled app") =>
             {
                 eprintln!("Skipping runtime DXC reflection: {reason}");

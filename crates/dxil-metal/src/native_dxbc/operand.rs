@@ -6,15 +6,29 @@ use super::{Error, Key};
 use crate::DescriptorRangeType as Class;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum IndexReg {
+    Temp(u32),
+    OutputControlPointId,
+    ForkInstanceId,
+    JoinInstanceId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Local {
     Temp(u32),
+    IndexedTemp(u32, Index),
     /// Internal temporary for repeated static CB reads in one arithmetic run.
     ConstantValue(u32, u32),
     Input(u32),
     Vertex(u32, u32),
     PrimitiveId,
     GsInstanceId,
+    OutputControlPointId,
+    ForkInstanceId,
+    JoinInstanceId,
+    DomainLocation,
     Output(u32),
+    IndexedOutput(u32, IndexReg, u8),
     Depth,
     Dispatch,
     Group,
@@ -26,12 +40,18 @@ impl Local {
     pub fn name(self) -> String {
         match self {
             Self::Temp(i) => format!("r{i}"),
+            Self::IndexedTemp(..) => unreachable!("indexed temp is emitted via selected/assign"),
             Self::ConstantValue(slot, vector) => format!("pf_b{slot}_v{vector}"),
             Self::Input(i) => format!("v{i}"),
             Self::Vertex(v, i) => format!("v{i}[{v}]"),
             Self::PrimitiveId => "uint4(primitiveID)".into(),
             Self::GsInstanceId => "uint4(gsInstanceID)".into(),
+            Self::OutputControlPointId => "uint4(pointID)".into(),
+            Self::ForkInstanceId => "uint4(forkInstanceID)".into(),
+            Self::JoinInstanceId => "uint4(joinInstanceID)".into(),
+            Self::DomainLocation => "vDomain".into(),
             Self::Output(i) => format!("o{i}"),
+            Self::IndexedOutput(..) => unreachable!("indexed output is emitted via assign"),
             Self::Depth => "depth_out".into(),
             Self::Dispatch => "dispatch_id".into(),
             Self::Group => "group_id".into(),
@@ -41,10 +61,10 @@ impl Local {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Index {
     pub base: u32,
-    pub relative: Option<(Local, u8)>,
+    pub relative: Option<(IndexReg, u8)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +73,9 @@ pub(super) enum Reg {
     Literal([u32; 4]),
     Constant(u32, Index),
     ImmediateBuffer(Index),
+    InputControlPoint(Index, u32),
+    OutputControlPoint(Index, u32),
+    PatchConstant(Index),
     Handle(Key),
     Shared(u32),
     Stream(u32),
@@ -97,7 +120,15 @@ impl Operand {
             Select::Mask(mask @ 1..=15) => Ok(mask),
             Select::Scalar if matches!(
                 self.reg,
-                Reg::Local(Local::Depth | Local::Flat | Local::PrimitiveId | Local::GsInstanceId)
+                Reg::Local(
+                    Local::Depth
+                        | Local::Flat
+                        | Local::PrimitiveId
+                        | Local::GsInstanceId
+                        | Local::OutputControlPointId
+                        | Local::ForkInstanceId
+                        | Local::JoinInstanceId
+                )
             ) => Ok(1),
             _ => Err(Invalid(format!("expected a write mask on {:?}", self.reg))),
         }
@@ -173,9 +204,9 @@ impl Reader<'_> {
         let dimensions = (token >> 20) & 3;
         let expected = match kind {
             1 if dimensions == 2 => 2,
-            0..=2 | 6 | 7 | 9 | 16 | 30 | 31 => 1,
-            8 => 2,
-            4 | 11..=13 | 32..=34 | 36 | 37 => 0,
+            3 | 8 | 25 | 26 => 2,
+            0..=2 | 6 | 7 | 9 | 16 | 27 | 30 | 31 => 1,
+            4 | 11..=13 | 22..=24 | 28 | 32..=34 | 36 | 37 => 0,
             _ => return Err(Unsupported(format!("operand register file {kind}"))),
         };
         if dimensions != expected {
@@ -197,13 +228,17 @@ impl Reader<'_> {
             let relative = if repr == 0 {
                 None
             } else {
-                if nested || !matches!((kind, i), (8, 1) | (9, 0)) {
+                if nested || !matches!((kind, i), (2, 0) | (3, 1) | (8, 1) | (9, 0) | (25, 0) | (26, 0) | (27, 0)) {
                     return Err(Unsupported(format!("relative addressing of register file {kind}, index {i}")));
                 }
                 let rel = self.decode(true)?;
                 rel.plain()?;
-                let Reg::Local(reg @ Local::Temp(_)) = rel.reg else {
-                    return Err(Invalid("relative index must use a temporary register".into()));
+                let reg = match rel.reg {
+                    Reg::Local(Local::Temp(n)) => IndexReg::Temp(n),
+                    Reg::Local(Local::OutputControlPointId) => IndexReg::OutputControlPointId,
+                    Reg::Local(Local::ForkInstanceId) => IndexReg::ForkInstanceId,
+                    Reg::Local(Local::JoinInstanceId) => IndexReg::JoinInstanceId,
+                    _ => return Err(Invalid("relative index must use a temporary or phase instance register".into())),
                 };
                 let lanes = rel.lanes()?;
                 if lanes != [lanes[0]; 4] {
@@ -218,7 +253,11 @@ impl Reader<'_> {
             0 => Reg::Local(Local::Temp(slot)),
             1 if dimensions == 2 => Reg::Local(Local::Vertex(slot, indices[1].base)),
             1 => Reg::Local(Local::Input(slot)),
-            2 => Reg::Local(Local::Output(slot)),
+            2 => Reg::Local(match indices[0].relative {
+                Some((r, l)) => Local::IndexedOutput(indices[0].base, r, l),
+                None => Local::Output(slot),
+            }),
+            3 => Reg::Local(Local::IndexedTemp(slot, indices[1])),
             4 => Reg::Literal(match select {
                 Select::Scalar => [self.word()?; 4],
                 Select::Mask(0) => [self.word()?, self.word()?, self.word()?, self.word()?],
@@ -232,6 +271,13 @@ impl Reader<'_> {
             12 => Reg::Local(Local::Depth),
             13 => Reg::Null,
             16 => Reg::Stream(slot),
+            22 => Reg::Local(Local::OutputControlPointId),
+            23 => Reg::Local(Local::ForkInstanceId),
+            24 => Reg::Local(Local::JoinInstanceId),
+            25 => Reg::InputControlPoint(indices[0], indices[1].base),
+            26 => Reg::OutputControlPoint(indices[0], indices[1].base),
+            27 => Reg::PatchConstant(indices[0]),
+            28 => Reg::Local(Local::DomainLocation),
             30 => Reg::Handle((Class::Uav, slot)),
             31 => Reg::Shared(slot),
             32 => Reg::Local(Local::Dispatch),

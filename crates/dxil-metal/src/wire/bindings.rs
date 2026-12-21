@@ -517,7 +517,13 @@ pub(super) fn put(w: &mut Writer, stage: ShaderStage, bindings: &NativeBindings)
                 };
                 w.u32(e.class as u32).u32(e.register).u8(kind).u32(param);
                 location(w, e.location);
-                w.u8(e.read as u8 | (e.write as u8) << 1);
+                w.u8(
+                    e.read as u8
+                        | (e.write as u8) << 1
+                        | (e.counter as u8) << 2
+                        | (e.comparison as u8) << 3
+                        | (e.atomic as u8) << 4,
+                );
             }
         }
     }
@@ -858,16 +864,62 @@ fn dxbc(r: &mut Reader<'_>, stage: ShaderStage) -> Result<bc::Binding, Error> {
     };
     let location = read_location(r)?;
     let flags = r.u8()?;
-    if flags & !3 != 0 {
+    if flags & !31 != 0 {
         return Err(bad("DXBC access flags"));
+    }
+    let read = flags & 1 != 0;
+    let write = flags & 2 != 0;
+    let counter = flags & 4 != 0;
+    let comparison = flags & 8 != 0;
+    let atomic = flags & 16 != 0;
+    if counter
+        && (!matches!(
+            stage,
+            ShaderStage::Compute | ShaderStage::Vertex | ShaderStage::Fragment
+        ) || class != DescriptorRangeType::Uav
+            || !matches!(
+                resource,
+                R::StructuredBuffer { stride }
+                    if (4..=2048).contains(&stride) && stride % 4 == 0 && stride != 256
+            )
+            || !matches!(location, L::Table { .. } | L::Linear { .. })
+            || !(read || write))
+    {
+        return Err(bad("DXBC UAV counter contract"));
+    }
+    if comparison
+        && (!read
+            || write
+            || filter_samplers.is_some()
+            || !(class == DescriptorRangeType::Sampler && resource == R::Sampler
+                || class == DescriptorRangeType::Srv
+                    && matches!(
+                        resource,
+                        R::Texture2D(Scalar::Float)
+                            | R::Texture2DArray(Scalar::Float)
+                            | R::TextureCube(Scalar::Float)
+                    )))
+    {
+        return Err(bad("DXBC comparison sampling contract"));
+    }
+    if atomic
+        && (class != DescriptorRangeType::Uav
+            || !matches!(resource, R::RawBuffer | R::StructuredBuffer { .. })
+            || !read
+            || !write)
+    {
+        return Err(bad("DXBC atomic buffer contract"));
     }
     Ok(bc::Binding {
         class,
         register,
         resource,
         location,
-        read: flags & 1 != 0,
-        write: flags & 2 != 0,
+        read,
+        write,
+        counter,
+        comparison,
+        atomic,
         filter_samplers,
     })
 }
@@ -1042,6 +1094,86 @@ mod tests {
     use crate::{wire, CompiledShader, ShaderReflection, ShaderStage as S, StageInfo};
 
     #[test]
+    fn dxbc_uav_counter_wire_round_trip_and_validation() {
+        let valid = bc::Binding {
+            class: DescriptorRangeType::Uav,
+            register: 0,
+            resource: R::StructuredBuffer { stride: 16 },
+            location: L::Table { offset: 8, index: 3 },
+            read: true,
+            write: true,
+            counter: true,
+            comparison: false,
+            atomic: false,
+            filter_samplers: None,
+        };
+        let encode = |stage: S, rows: &[bc::Binding]| {
+            let mut w = Writer::default();
+            super::put(&mut w, stage, &NativeBindings::Dxbc(rows.to_vec()));
+            w.buf
+        };
+        let bytes = encode(S::Compute, &[valid.clone()]);
+        assert_eq!(*bytes.last().unwrap(), 7);
+        for stage in [S::Compute, S::Vertex, S::Fragment] {
+            let decoded = get(&mut Reader::new(&bytes), ShaderProducer::NativeDxbc, stage).unwrap();
+            assert_eq!(decoded, NativeBindings::Dxbc(vec![valid.clone()]));
+        }
+        // Linked pre-raster stages still reject counters.
+        assert!(get(&mut Reader::new(&bytes), ShaderProducer::NativeDxbc, S::Geometry).is_err());
+        assert!(get(&mut Reader::new(&bytes), ShaderProducer::NativeDxbc, S::Hull).is_err());
+        // Non-counter entries keep bit 2 clear.
+        let plain = bc::Binding { counter: false, ..valid.clone() };
+        assert_eq!(*encode(S::Compute, &[plain.clone()]).last().unwrap(), 3);
+        // Atomic and comparison flags round-trip in bits 3 and 4.
+        let atomic = bc::Binding { atomic: true, ..plain.clone() };
+        let abytes = encode(S::Compute, &[atomic.clone()]);
+        assert_eq!(*abytes.last().unwrap(), 3 | 16);
+        assert_eq!(
+            get(&mut Reader::new(&abytes), ShaderProducer::NativeDxbc, S::Compute).unwrap(),
+            NativeBindings::Dxbc(vec![atomic])
+        );
+        let cmp_tex = bc::Binding {
+            class: DescriptorRangeType::Srv,
+            register: 0,
+            resource: R::Texture2D(Scalar::Float),
+            location: L::Linear { offset: 0 },
+            read: true,
+            write: false,
+            counter: false,
+            comparison: true,
+            atomic: false,
+            filter_samplers: None,
+        };
+        let cmp_sam = bc::Binding {
+            class: DescriptorRangeType::Sampler,
+            resource: R::Sampler,
+            location: L::Linear { offset: 24 },
+            ..cmp_tex.clone()
+        };
+        let cbytes = encode(S::Fragment, &[cmp_tex.clone(), cmp_sam.clone()]);
+        assert_eq!(*cbytes.last().unwrap(), 1 | 8);
+        assert_eq!(
+            get(&mut Reader::new(&cbytes), ShaderProducer::NativeDxbc, S::Fragment).unwrap(),
+            NativeBindings::Dxbc(vec![cmp_tex.clone(), cmp_sam])
+        );
+        // Invalid counter/atomic/comparison combinations must fail closed.
+        for bad_row in [
+            bc::Binding { class: DescriptorRangeType::Srv, write: false, ..valid.clone() },
+            bc::Binding { resource: R::RawBuffer, ..valid.clone() },
+            bc::Binding { resource: R::StructuredBuffer { stride: 256 }, ..valid.clone() },
+            bc::Binding { location: L::RootDescriptor { offset: 0 }, ..valid.clone() },
+            bc::Binding { read: false, write: false, ..valid },
+            bc::Binding { atomic: true, write: false, ..plain.clone() },
+            bc::Binding { atomic: true, resource: R::TypedBuffer(Scalar::Uint), ..plain },
+            bc::Binding { filter_samplers: Some(0), ..cmp_tex.clone() },
+            bc::Binding { write: true, ..cmp_tex },
+        ] {
+            let raw = encode(S::Compute, &[bad_row]);
+            assert!(get(&mut Reader::new(&raw), ShaderProducer::NativeDxbc, S::Compute).is_err());
+        }
+    }
+
+    #[test]
     fn token_half_links_are_checked_and_old_plans_remain_old() {
         let image = bc::Binding {
             class: DescriptorRangeType::Srv,
@@ -1050,6 +1182,9 @@ mod tests {
             location: L::Linear { offset: 0 },
             read: true,
             write: false,
+            counter: false,
+            comparison: false,
+            atomic: false,
             filter_samplers: Some(1 << 15),
         };
         let sampler = bc::Binding {

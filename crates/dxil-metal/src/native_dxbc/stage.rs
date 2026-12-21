@@ -43,6 +43,9 @@ impl Stage {
         if root {
             args.push(format!("constant uint *root [[buffer({})]]", crate::runtime::ARGUMENT_BUFFER_BIND_POINT));
         }
+        if p.stage != ShaderStage::Fragment && opts.sample_mask.is_some() {
+            return Err(Unsupported("sample mask on non-pixel stage".into()));
+        }
         if p.stage == ShaderStage::Compute {
             let mut init = String::new();
             for (local, attr) in [
@@ -125,6 +128,11 @@ impl Stage {
                 (false, 9) if s.scalar == Scalar::Uint && width(s) == 1 => {
                     args.push("bool front [[front_facing]]".into());
                     "front ? ~0u : 0u".into()
+                }
+                (false, 4 | 5) if s.scalar == Scalar::Uint && width(s) == 1 && s.interpolation == 1 => {
+                    let attr = if s.system_value == 4 { "render_target_array_index" } else { "viewport_array_index" };
+                    args.push(format!("uint sys{i} [[{attr}]]"));
+                    format!("sys{i}")
                 }
                 (false, 7 | 10) if s.scalar == Scalar::Uint && width(s) == 1 => {
                     let attr = if s.system_value == 7 { "primitive_id" } else { "sample_id" };
@@ -288,7 +296,7 @@ impl Stage {
                 }
                 _ => false,
             };
-        if p.early_depth || stage_early_depth {
+        if (p.early_depth && opts.sample_mask.is_none()) || stage_early_depth {
             header.push_str("[[early_fragment_tests]]\n");
         }
         let kind = if vs { "vertex" } else { "fragment" };

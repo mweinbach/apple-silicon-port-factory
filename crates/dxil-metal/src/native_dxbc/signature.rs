@@ -78,9 +78,14 @@ pub(super) fn suffix(mask: u8) -> String {
 }
 
 pub(super) fn parse(c: &Container<'_>, stage: ShaderStage, input: bool) -> Result<Vec<SignatureElement>, Error> {
+    let kind = if input { SignatureKind::Input } else { SignatureKind::Output };
+    parse_kind(c, stage, kind)
+}
+
+pub(super) fn parse_kind(c: &Container<'_>, stage: ShaderStage, kind: SignatureKind) -> Result<Vec<SignatureElement>, Error> {
+    let input = kind == SignatureKind::Input;
     // Compute bytecode may omit both tables entirely. If present, the same
     // checked decoder used for guest reflection must accept each empty table.
-    let kind = if input { SignatureKind::Input } else { SignatureKind::Output };
     if stage == ShaderStage::Compute
         && !c
             .parts
@@ -114,14 +119,14 @@ pub(super) fn parse(c: &Container<'_>, stage: ShaderStage, input: bool) -> Resul
             t => return Err(Unsupported(format!("signature component type {t} for {semantic_name}"))),
         };
         // The dedicated vPrim operand has no physical signature register.
-        let primitive = stage == ShaderStage::Geometry
+        let primitive = matches!(stage, ShaderStage::Geometry | ShaderStage::Hull | ShaderStage::Domain)
             && input
             && register == u32::MAX
             && row.matches("SV_PrimitiveID", 0)
             && row.system_value_type == 7
             && scalar == Scalar::Uint
             && mask == 1;
-        let special_output = !input && register == u32::MAX;
+        let special_output = kind == SignatureKind::Output && register == u32::MAX;
         if !(1..=15).contains(&mask) || (register >= 32 && !special_output && !primitive) {
             return Err(Invalid(format!("invalid signature register or mask for {semantic_name}{semantic_index}")));
         }

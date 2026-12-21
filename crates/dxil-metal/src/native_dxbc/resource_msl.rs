@@ -4,7 +4,7 @@
 use super::binding::name;
 use super::emit::{assign, bits, float, lane, swizzle};
 use super::ir::Program;
-use super::memory::{Action, Memory, Sample, Target};
+use super::memory::{Action, AtomicOp, Memory, Sample, Target};
 use super::signature::lanes;
 use super::{Binding, Error, Location, Resource};
 use crate::DescriptorRangeType as Class;
@@ -41,9 +41,17 @@ pub(super) fn declarations(bindings: &[Binding], types: &mut String, init: &mut 
     if bindings.iter().any(|b| matches!(b.resource, Resource::TypedBuffer(_))) {
         super::typed::helpers(types);
     }
+    if bindings.iter().any(|b| b.counter) {
+        types.push_str(
+            "struct PFCounter { device uint *data; texture_buffer<uint, access::read_write, memory_coherence_device> counter; ulong meta; };\n\
+             static_assert(sizeof(PFCounter) == 24, \"counter ABI\");\n",
+        );
+    }
+    let stage_atomic = bindings.iter().any(|b| b.atomic);
     for b in bindings {
         let n = name((b.class, b.register));
         let cb_words = if let Resource::ConstantBuffer { vectors } = b.resource { vectors * 4 } else { 0 };
+        let buf_atomic = stage_atomic && matches!(b.resource, Resource::RawBuffer | Resource::StructuredBuffer { .. });
         match b.location {
             Location::Constants { offset, words } => {
                 writeln!(
@@ -56,7 +64,9 @@ pub(super) fn declarations(bindings: &[Binding], types: &mut String, init: &mut 
                 continue;
             }
             Location::RootDescriptor { offset } => {
-                let ptr_ty = if cfg.compat_fast && cb_words != 0 {
+                let ptr_ty = if buf_atomic {
+                    "device atomic_uint"
+                } else if cfg.compat_fast && cb_words != 0 {
                     "constant uint4"
                 } else if cfg.compat_fast && !b.write {
                     "const device uint"
@@ -99,7 +109,12 @@ pub(super) fn declarations(bindings: &[Binding], types: &mut String, init: &mut 
         let space = if cfg.compat_fast || matches!(b.location, Location::Linear { .. }) { "constant" } else { "device const" };
         match b.resource {
             Resource::RawBuffer | Resource::StructuredBuffer { .. } | Resource::ConstantBuffer { .. } => {
-                if cfg.compat_fast && cb_words != 0 {
+                if buf_atomic && cfg.compat_fast {
+                    writeln!(init, "  auto {n}_data = reinterpret_cast<device atomic_uint *>({n}->data);").unwrap();
+                } else if buf_atomic {
+                    writeln!(init, "  auto {n}_data = {n} ? reinterpret_cast<device atomic_uint *>({n}->data) : nullptr;")
+                        .unwrap();
+                } else if cfg.compat_fast && cb_words != 0 {
                     writeln!(init, "  auto {n}_data = reinterpret_cast<constant uint4 *>(reinterpret_cast<constant PFReadEntry *>({n})->data);")
                         .unwrap();
                 } else if cfg.compat_fast && !b.write {
@@ -116,6 +131,9 @@ pub(super) fn declarations(bindings: &[Binding], types: &mut String, init: &mut 
                 } else {
                     writeln!(init, "  const ulong {n}_bytes = {n} ? uint({n}->meta) : 0u;").unwrap();
                 }
+                if b.counter {
+                    writeln!(init, "  auto {n}_counter = reinterpret_cast<{space} PFCounter *>({n});").unwrap();
+                }
             }
             Resource::Sampler => {
                 writeln!(init, "  auto {n}_view = reinterpret_cast<{space} PFSampler *>({n});").unwrap();
@@ -128,6 +146,9 @@ pub(super) fn declarations(bindings: &[Binding], types: &mut String, init: &mut 
             | Resource::TextureCube(t) => {
                 let (ty, base) = match b.resource {
                     Resource::TypedBuffer(_) => ("texture_buffer", "read"),
+                    Resource::Texture2D(_) if b.comparison => ("depth2d", "sample"),
+                    Resource::Texture2DArray(_) if b.comparison => ("depth2d_array", "sample"),
+                    Resource::TextureCube(_) if b.comparison => ("depthcube", "sample"),
                     Resource::Texture2D(_) => ("texture2d", "sample"),
                     Resource::Texture2DArray(_) => ("texture2d_array", "sample"),
                     Resource::TextureCube(_) => ("texturecube", "sample"),
@@ -159,15 +180,23 @@ pub(super) fn emit(p: &Program, bindings: &[Binding], m: &Memory, s: &mut String
     if let Action::Store { value, .. } | Action::Atomic { value, .. } = &m.action {
         writeln!(s, "const uint4 value = {};", bits(*value, false)).unwrap();
     }
+    if let Action::Atomic { compare: Some(cmp), .. } = &m.action {
+        writeln!(s, "const uint4 expected = {};", bits(*cmp, false)).unwrap();
+    }
     // A texture fence orders this thread's store before a subsequent load
-    // of the same read_write view. Other synchronization scopes need explicit
-    // lowering and are rejected at decode.
-    let fence = matches!(m.target,Target::Binding(k) if p.resources[&k].read && p.resources[&k].write);
+    // of the same read_write view.
+    let (fence, comparison) = match m.target {
+        Target::Binding(k) => {
+            let d = &p.resources[&k];
+            (d.read && d.write, d.comparison)
+        }
+        Target::Shared(_) => (false, false),
+    };
     match m.resource {
         Resource::RawBuffer | Resource::StructuredBuffer { .. } => buffer(p, bindings, m, s, cfg)?,
         Resource::TypedBuffer(t) => typed(m, s, t.msl(), fence, cfg),
         Resource::Texture2D(t) | Resource::Texture2DArray(t) | Resource::TextureCube(t) => {
-            texture(m, s, t.msl(), fence, cfg)
+            texture(m, s, t.msl(), fence, comparison, cfg)
         }
         _ => unreachable!(),
     }
@@ -178,6 +207,41 @@ pub(super) fn emit(p: &Program, bindings: &[Binding], m: &Memory, s: &mut String
 }
 
 fn buffer(p: &Program, bindings: &[Binding], m: &Memory, s: &mut String, cfg: Config) -> Result<(), Error> {
+    if let Action::Counter { increment } = m.action {
+        let n = binding(m);
+        let (op, adjust) = if increment { ("add", "") } else { ("sub", " - 1u") };
+        let helper = p.stage == crate::ShaderStage::Fragment;
+        let cond = match (!cfg.compat_fast, helper) {
+            (true, true) => Some(format!("!simd_is_helper_thread() && {n} && {n}->id != 0ul")),
+            (true, false) => Some(format!("{n} && {n}->id != 0ul")),
+            (false, true) => Some("!simd_is_helper_thread()".into()),
+            (false, false) => None,
+        };
+        if let Some(c) = &cond {
+            writeln!(s, "if ({c}) {{").unwrap();
+        }
+        let pad = if cond.is_some() { "  " } else { "" };
+        writeln!(
+            s,
+            "{pad}const uint index = uint({n}->meta >> {}) & {}u;",
+            crate::runtime::TEX_VIEW_OFFSET,
+            crate::runtime::TEX_VIEW_MASK
+        )
+        .unwrap();
+        writeln!(
+            s,
+            "{pad}const uint ticket = {n}_counter->counter.atomic_fetch_{op}(index, uint4(1u, 0u, 0u, 0u)).x{adjust};"
+        )
+        .unwrap();
+        if m.result.is_some() {
+            writeln!(s, "{pad}result = uint4(ticket);").unwrap();
+        }
+        if cond.is_some() {
+            s.push_str("}\n");
+        }
+        return Ok(());
+    }
+    let stage_atomic = bindings.iter().any(|b| b.atomic);
     let (ptr, len, atomic, valid) = match m.target {
         Target::Binding(key) => {
             let n = name(key);
@@ -188,7 +252,7 @@ fn buffer(p: &Program, bindings: &[Binding], m: &Memory, s: &mut String, cfg: Co
             {
                 return Err(Error::Unsupported(format!("bufinfo needs a length for root descriptor {n}")));
             }
-            (format!("{n}_data"), format!("{n}_bytes"), false, format!("{n}_data && "))
+            (format!("{n}_data"), format!("{n}_bytes"), stage_atomic, format!("{n}_data && "))
         }
         Target::Shared(id) => {
             let g = p.shared[&id];
@@ -218,7 +282,7 @@ fn buffer(p: &Program, bindings: &[Binding], m: &Memory, s: &mut String, cfg: Co
         // Prevent a malformed member offset from escaping into the next element.
         format!("min(ulong({len}), ulong(addr.x) * {stride}u + {stride}u)")
     };
-    let unchecked = cfg.compat_fast && matches!(m.target, Target::Binding(_));
+    let unchecked = cfg.compat_fast && matches!(m.target, Target::Binding(_)) && !matches!(m.action, Action::Atomic { .. });
     if !unchecked {
         writeln!(s, "if ({valid}(pos & 3ul) == 0ul) {{\n  const ulong end = {count};").unwrap();
     }
@@ -240,7 +304,42 @@ fn buffer(p: &Program, bindings: &[Binding], m: &Memory, s: &mut String, cfg: Co
                 format!("atomic_store_explicit(&{elem}, value.{ch}, memory_order_relaxed)")
             }
             Action::Store { .. } => format!("{elem} = value.{ch}"),
-            Action::Atomic { op, .. } => format!("atomic_fetch_{op}_explicit(&{elem}, value.x, memory_order_relaxed)"),
+            Action::Atomic { op, .. } => {
+                let save = if m.result.is_some() { " result = uint4(pf_old);" } else { "" };
+                let body = match op {
+                    AtomicOp::CmpStore => format!(
+                        "{{ uint pf_old = expected.x; bool pf_ok; do {{ pf_ok = atomic_compare_exchange_weak_explicit(&{elem}, &pf_old, value.x, memory_order_relaxed, memory_order_relaxed); }} while (!pf_ok && pf_old == expected.x);{save} }}"
+                    ),
+                    AtomicOp::IMin | AtomicOp::IMax => {
+                        let f = if *op == AtomicOp::IMin { "min" } else { "max" };
+                        format!(
+                            "{{ uint pf_old = atomic_load_explicit(&{elem}, memory_order_relaxed); uint pf_next; do {{ pf_next = as_type<uint>({f}(as_type<int>(pf_old), as_type<int>(value.x))); }} while (!atomic_compare_exchange_weak_explicit(&{elem}, &pf_old, pf_next, memory_order_relaxed, memory_order_relaxed));{save} }}"
+                        )
+                    }
+                    AtomicOp::Exch => format!(
+                        "{{ uint pf_old = atomic_exchange_explicit(&{elem}, value.x, memory_order_relaxed); (void)pf_old;{save} }}"
+                    ),
+                    _ => {
+                        let f = match op {
+                            AtomicOp::And => "and",
+                            AtomicOp::Or => "or",
+                            AtomicOp::Xor => "xor",
+                            AtomicOp::Add => "add",
+                            AtomicOp::UMin => "min",
+                            AtomicOp::UMax => "max",
+                            _ => unreachable!(),
+                        };
+                        format!(
+                            "{{ uint pf_old = atomic_fetch_{f}_explicit(&{elem}, value.x, memory_order_relaxed); (void)pf_old;{save} }}"
+                        )
+                    }
+                };
+                if matches!(m.target, Target::Binding(_)) && p.stage == crate::ShaderStage::Fragment {
+                    format!("if (!simd_is_helper_thread()) {body}")
+                } else {
+                    body
+                }
+            }
             _ if atomic => format!("result.{ch} = atomic_load_explicit(&{elem}, memory_order_relaxed)"),
             _ => format!("result.{ch} = {elem}"),
         };
@@ -364,7 +463,7 @@ fn half_sample(
     s.push_str("      result = as_type<uint4>(pf_packed_filter(pf_state, pf_word, pf_image, float(tex.get_num_mip_levels()-1u), min_lod, pf_requested, false, 0.0f, pf_level_color, [&]() { return pf_mapped_color(pf_image, 0u); }));\n    } else\n");
 }
 
-fn texture(m: &Memory, s: &mut String, ty: &str, fence: bool, cfg: Config) {
+fn texture(m: &Memory, s: &mut String, ty: &str, fence: bool, comparison: bool, cfg: Config) {
     let n = binding(m);
     let array = matches!(m.resource, Resource::Texture2DArray(_));
     let cube = matches!(m.resource, Resource::TextureCube(_));
@@ -376,7 +475,11 @@ fn texture(m: &Memory, s: &mut String, ty: &str, fence: bool, cfg: Config) {
         writeln!(s, "if ({n} && {n}->id != 0ul) {{\n  auto tex = {n}_view->tex;").unwrap();
     }
     let zero_slice = if array || cube { ", 0u" } else { "" };
-    let out_of_bounds = format!("tex.read(uint2(tex.get_width(),0u){zero_slice}, 0u)");
+    let out_of_bounds = if comparison {
+        "float4(0.0f)".to_owned()
+    } else {
+        format!("tex.read(uint2(tex.get_width(),0u){zero_slice}, 0u)")
+    };
     // The legacy descriptor has no base-mip field. The native binding
     // contract requires the clamp in the view's mip number space.
     let clamp = if cfg.zero_bias_min_lod {
@@ -453,15 +556,35 @@ fn texture(m: &Memory, s: &mut String, ty: &str, fence: bool, cfg: Config) {
             } else {
                 format!("as_type<float>(uint({sam}->meta))")
             };
-            let (extra, missing) = if let Sample::Gather(ch, _) = mode {
-                (" && min_lod < 1.0f", format!("{ty}4({out_of_bounds}.{})", lane(*ch)))
-            } else {
-                ("", out_of_bounds)
+            let (extra, missing) = match mode {
+                Sample::Gather(ch, _) => (" && min_lod < 1.0f", format!("{ty}4({out_of_bounds}.{})", lane(*ch))),
+                Sample::GatherCompare { .. } => (" && min_lod < 1.0f", out_of_bounds),
+                _ => ("", out_of_bounds),
             };
             if !cfg.zero_bias_min_lod || !cfg.compat_fast {
-                writeln!(s, "    const float min_lod = {clamp};").unwrap();
+                writeln!(s, "    [[maybe_unused]] const float min_lod = {clamp};").unwrap();
             }
-            let method = match mode {
+            let call = match mode {
+                Sample::Compare { reference, level_zero } => {
+                    let r = format!("{}.x", float(*reference));
+                    let lod = if *level_zero {
+                        "level(0.0f)".to_owned()
+                    } else if cfg.zero_bias_min_lod {
+                        "bias(0.0f)".to_owned()
+                    } else {
+                        format!("bias({bias}), min_lod_clamp(min_lod)")
+                    };
+                    format!("float4(tex.sample_compare(state, {uv}, {r}, {lod}{texel_offset}))")
+                }
+                Sample::GatherCompare { reference, offset: programmable } => {
+                    let r = format!("{}.x", float(*reference));
+                    let off = if let Some(v) = programmable {
+                        format!(", (int2(({}.xy & 63u) ^ 32u) - 32)", bits(*v, false))
+                    } else {
+                        texel_offset
+                    };
+                    format!("tex.gather_compare(state, {uv}, {r}{off})")
+                }
                 Sample::Gather(ch, programmable) => {
                     // D3D sign extends the low six bits. Analysis proved both
                     // components fit the narrower Metal range on every path.
@@ -470,15 +593,15 @@ fn texture(m: &Memory, s: &mut String, ty: &str, fence: bool, cfg: Config) {
                     } else {
                         texel_offset
                     };
-                    format!("gather(state, {uv}{offset}, component::{})", lane(*ch))
+                    format!("tex.gather(state, {uv}{offset}, component::{})", lane(*ch))
                 }
                 Sample::Level(lod) => {
                     if cfg.zero_bias_min_lod {
-                        format!("sample(state, {uv}, level({}.x){texel_offset})", float(*lod))
+                        format!("tex.sample(state, {uv}, level({}.x){texel_offset})", float(*lod))
                     } else {
                         // D3D11 sections 7.18 and 22.4.18 apply sampler bias
                         // even when the instruction supplies an explicit LOD.
-                        format!("sample(state, {uv}, level(max({}.x + {bias}, min_lod)){texel_offset})", float(*lod))
+                        format!("tex.sample(state, {uv}, level(max({}.x + {bias}, min_lod)){texel_offset})", float(*lod))
                     }
                 }
                 Sample::Implicit | Sample::Bias(_) | Sample::Grad(..) => {
@@ -498,21 +621,21 @@ fn texture(m: &Memory, s: &mut String, ty: &str, fence: bool, cfg: Config) {
                         _ => unreachable!(),
                     };
                     if cfg.zero_bias_min_lod {
-                        format!("sample(state, {uv}, {lod}{texel_offset})")
+                        format!("tex.sample(state, {uv}, {lod}{texel_offset})")
                     } else {
-                        format!("sample(state, {uv}, {lod}, min_lod_clamp(min_lod){texel_offset})")
+                        format!("tex.sample(state, {uv}, {lod}, min_lod_clamp(min_lod){texel_offset})")
                     }
                 }
             };
             if cfg.compat_fast {
-                writeln!(s, "    result = as_type<uint4>(tex.{method});").unwrap();
+                writeln!(s, "    result = as_type<uint4>({call});").unwrap();
             } else {
-                if !cfg.compat && !matches!(mode, Sample::Gather(..)) {
+                if !cfg.compat && !matches!(mode, Sample::Gather(..) | Sample::Compare { .. } | Sample::GatherCompare { .. }) {
                     half_sample(s, &n, &sam, mode, cube, array, &offset);
                 }
                 writeln!(
                     s,
-                    "    if (min_lod <= float(tex.get_num_mip_levels()-1u){extra}) result = as_type<uint4>(tex.{method});"
+                    "    if (min_lod <= float(tex.get_num_mip_levels()-1u){extra}) result = as_type<uint4>({call});"
                 )
                 .unwrap();
                 writeln!(s, "    else result = as_type<uint4>({missing});\n  }}").unwrap();

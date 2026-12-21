@@ -268,7 +268,7 @@ fn invalid_link(vs: &[u8], ps: &[u8]) {
     let wrong = signed(&wrong);
     let mut d = legacy::desc(vs, &wrong, 4);
     // Even an earlier capability decline must not turn an invalid link into a retry.
-    d.sample_mask = 0;
+    d.blend.AlphaToCoverageEnable = 1;
     rejection(&d, "has no vertex output");
 }
 
@@ -278,9 +278,9 @@ fn strict_declines(vs: &[u8], ps: &[u8]) {
     d.input_layout[1].instance_data_step_rate = 2;
     rejection(&d, "instance step rate");
     d.input_layout[1].instance_data_step_rate = 1;
-    d.sample_mask = 0;
-    rejection(&d, "partial sample mask");
-    d.sample_mask = u32::MAX;
+    d.blend.AlphaToCoverageEnable = 1;
+    rejection(&d, "alpha-to-coverage");
+    d.blend.AlphaToCoverageEnable = 0;
     d.rtv_formats[0] = 57; // R16_UINT
     rejection(&d, "incompatible render target");
     d.rtv_formats[0] = RGBA32_FLOAT;
@@ -420,6 +420,7 @@ fn run_child(dir: &Path, mode: &str, replay: bool, vs: &[u8], ps: &[u8]) {
             exports::run(dir, replay, vs);
             layered::run(ShaderProducer::NativeDxil);
             multisample(vs);
+            partial_sample_mask(vs, ps);
             depth_only(dir, replay, vs, ps);
             if !replay {
                 archive_round_trip(&dir.join("dxil"), &desc(vs, ps));

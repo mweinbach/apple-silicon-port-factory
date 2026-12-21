@@ -186,10 +186,11 @@ fn dxbc(b: &legacy::Binding, rows: &[legacy::Binding]) -> Result<ResourceAccess,
     });
     let sampled = b.class == Class::Srv
         && kind.texture_component() == Some(9)
-        && links.as_ref().map_or_else(
-            || rows.iter().any(|s| s.class == Class::Sampler),
-            |s| !s.is_empty(),
-        );
+        && (b.comparison
+            || links.as_ref().map_or_else(
+                || rows.iter().any(|s| s.class == Class::Sampler),
+                |s| !s.is_empty(),
+            ));
     // Only linked pairs can consume bias or anisotropy. Submission checks
     // every image using that sampler, including hardware-only siblings.
     let linked = b.class == Class::Sampler
@@ -215,13 +216,13 @@ fn dxbc(b: &legacy::Binding, rows: &[legacy::Binding]) -> Result<ResourceAccess,
         flags: 0,
         read: b.read,
         write: b.write,
-        atomic: false,
+        atomic: b.atomic,
         globally_coherent: false,
         raster_ordered: false,
-        counter: false,
+        counter: b.counter,
         sampled,
-        texel_load: b.read,
-        comparison: false,
+        texel_load: b.read && !b.comparison,
+        comparison: b.comparison,
         zero_bias: false,
         sampler_lod: if linked {
             dxil_metal::native_dxil::SamplerLod::DimensionAware
@@ -357,10 +358,12 @@ impl Arguments<'_> {
             return Err("device-coherent UAVs require native compute on Apple silicon".into());
         }
         if a.counter
-            && (stage != ShaderStage::Compute
-                || !matches!(a.binding, Binding::Table { .. } | Binding::Heap { .. }))
+            && (!matches!(
+                stage,
+                ShaderStage::Compute | ShaderStage::Vertex | ShaderStage::Fragment
+            ) || !matches!(a.binding, Binding::Table { .. } | Binding::Heap { .. }))
         {
-            return Err("native counter requires a compute UAV slot".into());
+            return Err("native counter requires a compute, vertex or fragment UAV slot".into());
         }
         if a.raster_ordered && (stage != ShaderStage::Fragment || a.class != Class::Uav || a.atomic)
         {
@@ -690,8 +693,16 @@ pub(in crate::metal) fn record_with<'a>(
             }
             (ShaderProducer::NativeDxbc, Some(NativeBindings::Dxbc(list))) => {
                 legacy::check_filter_links(list).map_err(|e| e.to_string())?;
-                for (row, b) in list.iter().enumerate() {
-                    add(row, &dxbc(b, list)?, &[], b.read && b.write, None)?;
+                let converted: Vec<ResourceAccess> = list
+                    .iter()
+                    .map(|b| dxbc(b, list))
+                    .collect::<Result<_, _>>()?;
+                let atomic = converted
+                    .iter()
+                    .any(|a| a.atomic)
+                    .then(|| Arc::from(converted.as_slice()));
+                for (row, (b, a)) in list.iter().zip(&converted).enumerate() {
+                    add(row, a, &converted, b.read && b.write, atomic.clone())?;
                 }
             }
             _ => {

@@ -178,17 +178,19 @@ PORT_SHADER_COMPILER=native PORT_SHADER_BACKEND=inprocess \
 
 ### Coverage limits and mixed replay
 
-At revision `191d5029`, the full `d3d11` filter under
-`PORT_SHADER_COMPILER=native` passed 58 tests and failed three positive
-readback tests. Both counter tests use the same SM5 shader. The native
-translator rejects its order-preserving UAV counter flag at declaration.
-The hull/domain test needs legacy stages, which the native tessellation linker
-declines. Compute creation fails in the first two cases. In the third, the
-draw fails to link and the staging map reports device removal. The tests
-retain their original success and readback assertions.
+Historically (at revision `191d5029`), the three `d3d11` counter and
+hull/domain tessellation tests failed under `PORT_SHADER_COMPILER=native`.
+Native DXBC now supports compute, vertex and fragment structured UAV counters
+(`dcl_uav_structured_opc`, `imm_atomic_alloc`, `imm_atomic_consume`, excluding
+linked GS/HS/DS counters, root descriptors and 256-byte NVAPI-ambiguous strides),
+device-scope/returning raw and structured UAV atomics, full compute `sync`
+scopes, comparison sampling/gather, fine derivatives, indexable `x#` temp arrays,
+and SM 5.0 hull/domain tessellation (plus legacy VS/GS tessellation stages
+across both full and compact/multi-patch compact layouts, with non-counter HS/DS
+UAVs). All three D3D11 tests now run and pass natively.
 
 With the reference tools installed, use the following commands to reproduce
-the mixed execution cases. The first pass can put native compute and reference
+optional mixed execution cases (for shaders outside the native subset). The first pass can put native compute and reference
 counter and tessellation entries in one namespace. The second pass inherits
 that exact policy. Passing these three tests proves readback. Use the guest
 harness above for per-stage producer verification.

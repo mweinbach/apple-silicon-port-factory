@@ -106,6 +106,9 @@ fn dxbc_float2_can_supply_xyz_without_widening_the_fetch() {
 fn layout_and_state_declines_are_distinct_from_invalid_recipes() {
     let valid = desc();
     preflight_native_graphics(&valid).unwrap();
+    let mut masked = desc();
+    masked.sample_mask = 0;
+    preflight_native_graphics(&masked).unwrap();
     let check = |mutate: fn(&mut GraphicsDesc<'static>)| {
         let mut d = desc();
         mutate(&mut d);
@@ -115,7 +118,6 @@ fn layout_and_state_declines_are_distinct_from_invalid_recipes() {
         check(|d| d.input_layout[0].input_slot = 24),
         check(|d| d.input_layout[0].format = 17), // integer data for a float input
         check(|d| d.blend.AlphaToCoverageEnable = 1),
-        check(|d| d.sample_mask = 0),
         check(|d| {
             d.blend.RenderTarget[0].LogicOpEnable = 1;
             d.blend.RenderTarget[0].LogicOp = 6;
@@ -138,7 +140,7 @@ fn layout_and_state_declines_are_distinct_from_invalid_recipes() {
         check(|d| d.blend.RenderTarget[0].RenderTargetWriteMask = 16),
         check(|d| d.ps = Some(d.vs)),
         check(|d| {
-            d.sample_mask = 0;
+            d.blend.AlphaToCoverageEnable = 1;
             d.input_layout.clear();
         }),
     ] {
@@ -278,7 +280,7 @@ fn sparse_integer_targets_require_exact_reflection() {
     ps.outputs[0].component_type = UINT;
     let blend = crate::state::blend_state(&d.blend);
     let fragment =
-        NativeFragment::new(Some(&ps), &d.blend, &blend, &[0, 0, 42], 0, 1, &mut limits).unwrap();
+        NativeFragment::new(Some(&ps), &d.blend, &blend, &[0, 0, 42], 0, 1, !0, &mut limits).unwrap();
     limits.finish(()).unwrap();
     let mut shader = pixel();
     assert!(fragment.validate(Some(&shader)).is_err());

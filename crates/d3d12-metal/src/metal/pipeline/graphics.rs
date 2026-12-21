@@ -14,7 +14,7 @@ pub use geometry::GeometryRequests;
 pub use native::geometry::{preflight_native_geometry, NativeGeometry};
 pub use native::{preflight_native_fragment, preflight_native_graphics, NativeFragment, NativeGraphicsError};
 use prepare::PreparedGraphics;
-pub(crate) use prepare::{graphics_options, pixel_options};
+pub(crate) use prepare::{graphics_options, partial_sample_mask, pixel_options};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -775,6 +775,11 @@ impl GraphicsPipeline {
             .u128(stage_in_key)
             .u128(ps_key)
             .u32(vertex_output_size);
+        if ps_key == 0 {
+            if let Some(mask) = partial_sample_mask(d.sample_count, d.sample_mask) {
+                key.u32(0x534d_534b).u32(mask);
+            }
+        }
         RenderPsoStateKey::new(blend, &d.rtv_formats, d.sample_count, d.topology_type)
             .write_to(&mut key);
         let mut pso_key = key.finish();
@@ -828,6 +833,12 @@ impl GraphicsPipeline {
         let pso_key = stages.key(d, blend, immut_opt, pso_opt_v2);
         let desc = MTL4MeshRenderPipelineDescriptor::new();
         stages.functions(&desc)?;
+        if stages.ps.is_none() {
+            if let Some(mask) = partial_sample_mask(d.sample_count, d.sample_mask) {
+                let frag = crate::metal::clear::static_sample_mask_fragment(mask)?;
+                desc.setFragmentFunctionDescriptor(Some(&frag));
+            }
+        }
         let geometry::Stages {
             vs, gs, ps, stage_in, vertex_slots, native_fetch, vertex_output_size,
             needs_draw_params, max_input_prims, gs_instance_count,
@@ -1081,6 +1092,11 @@ impl GraphicsPipeline {
             .u32(vertex_output_size)
             .u32(output_primitive)
             .u32(max_tess_factor.to_bits());
+        if ps_key == 0 {
+            if let Some(mask) = partial_sample_mask(d.sample_count, d.sample_mask) {
+                key.u32(0x534d_534b).u32(mask);
+            }
+        }
         RenderPsoStateKey::new(blend, &d.rtv_formats, d.sample_count, d.topology_type)
             .write_to(&mut key);
         let mut pso_key = key.finish();
@@ -1143,6 +1159,12 @@ impl GraphicsPipeline {
         let desc = MTL4MeshRenderPipelineDescriptor::new();
         prepared.configure(&desc)?;
         let tessellation::Prepared { vs, ps, emulation, vertex_slots, needs_draw_params } = prepared;
+        if ps.is_none() {
+            if let Some(mask) = partial_sample_mask(d.sample_count, d.sample_mask) {
+                let frag = crate::metal::clear::static_sample_mask_fragment(mask)?;
+                desc.setFragmentFunctionDescriptor(Some(&frag));
+            }
+        }
         let (hs, ds, gs) = (&emulation.hs, &emulation.ds, &emulation.gs);
 
         if !label.is_empty() {
@@ -1447,6 +1469,9 @@ impl GraphicsPipeline {
                 ps,
                 (init_r, init_w),
             )));
+        } else if let Some(mask) = partial_sample_mask(d.sample_count, d.sample_mask) {
+            let frag = crate::metal::clear::static_sample_mask_fragment(mask)?;
+            desc.setFragmentFunctionDescriptor(Some(&frag));
         }
         if !label.is_empty() {
             desc.setLabel(Some(&NSString::from_str(label)));

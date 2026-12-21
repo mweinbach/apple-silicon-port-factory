@@ -1081,7 +1081,7 @@ VSOut VSMain(VSIn input) {
     ];
 
     unsafe {
-        // Auto-upgrade legacy vs_5_0 -> vs_6_0 and compile via DXC
+        // Compile vs_5_0 natively to signed SM 5.0 DXBC (no external DXC required)
         let mut code_blob: *mut c_void = std::ptr::null_mut();
         let mut err_blob: *mut c_void = std::ptr::null_mut();
         let hr = D3DCompile(
@@ -1097,20 +1097,29 @@ VSOut VSMain(VSIn input) {
             &mut code_blob,
             &mut err_blob,
         );
-        if !err_blob.is_null() {
-            let _ = take_blob_bytes(err_blob);
-        }
-        assert_eq!(hr, S_OK, "D3DCompile should succeed via DXC on macOS");
-        let dxil_bytes = take_blob_bytes(code_blob);
-        assert!(dxil_bytes.len() > 64 && &dxil_bytes[0..4] == b"DXBC");
-        assert!(dxil_metal::dxbc::verify_checksum(&dxil_bytes));
+        let vs_diag = if !err_blob.is_null() {
+            String::from_utf8_lossy(&take_blob_bytes(err_blob)).into_owned()
+        } else {
+            String::new()
+        };
+        assert_eq!(hr, S_OK, "D3DCompile should succeed natively: {vs_diag}");
+        let dxbc_bytes = take_blob_bytes(code_blob);
+        assert!(dxbc_bytes.len() > 64 && &dxbc_bytes[0..4] == b"DXBC");
+        assert!(dxil_metal::dxbc::verify_checksum(&dxbc_bytes));
+        let opts = dxil_metal::CompileOptions::default();
+        dxil_metal::native_dxbc::translate(&dxil_metal::CompileRequest::new(
+            &dxbc_bytes,
+            None,
+            &opts,
+        ))
+        .expect("native_dxbc must translate natively compiled vs_5_0");
 
-        // Reflect the DXC-compiled DXIL+PSV0+ISG1+OSG1 container using pure-Rust D3DReflect
+        // Reflect the compiled RDEF+ISG1+OSG1+SHEX container using pure-Rust D3DReflect
         let mut refl_ptr: *mut c_void = std::ptr::null_mut();
         assert_eq!(
             D3DReflect(
-                dxil_bytes.as_ptr().cast(),
-                dxil_bytes.len(),
+                dxbc_bytes.as_ptr().cast(),
+                dxbc_bytes.len(),
                 (&IID_ID3D12_SHADER_REFLECTION as *const Guid) as *const u8,
                 &mut refl_ptr,
             ),
@@ -1126,7 +1135,7 @@ VSOut VSMain(VSIn input) {
         let mut sdesc: D3d12ShaderDesc = std::mem::zeroed();
         assert_eq!(get_desc(refl_ptr, &mut sdesc), S_OK);
         assert_eq!((sdesc.version >> 16) & 0xFFFF, 1); // Vertex shader
-        assert_eq!((sdesc.version >> 4) & 0xF, 6); // SM 6.x
+        assert_eq!((sdesc.version >> 4) & 0xF, 5); // SM 5.0
         assert_eq!(sdesc.input_parameters, 2);
         assert_eq!(sdesc.output_parameters, 3);
         assert!(sdesc.bound_resources >= 1); // FrameCB
@@ -1179,6 +1188,12 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         }
         let cs_bytes = take_blob_bytes(cs_blob);
         assert!(dxil_metal::dxbc::verify_checksum(&cs_bytes));
+        dxil_metal::native_dxbc::translate(&dxil_metal::CompileRequest::new(
+            &cs_bytes,
+            None,
+            &opts,
+        ))
+        .expect("native_dxbc must translate natively compiled cs_5_0");
         let mut cs_refl: *mut c_void = std::ptr::null_mut();
         assert_eq!(
             D3DReflect(
@@ -1723,7 +1738,6 @@ fn compile_from_file_routes_guest_paths_includes_and_diagnostics() {
     assert!(diagnostic.contains("guest diagnostic"));
     assert!(!diagnostic.contains("wrong include directory"));
 
-    #[cfg(target_os = "macos")]
     unsafe {
         std::fs::write(
             dir.join("config.hlsli"),
@@ -1933,5 +1947,316 @@ fn retail_debug_entry_points_are_inert_and_failure_injection_starts_at_sdk_38() 
         }
         assert_eq!(crate::teb::last_error(), 0x1234_5678);
         crate::teb::set_last_error(previous);
+    }
+}
+
+#[test]
+fn native_hlsl_compile_translate_reflect_and_honest_rejects() {
+    let compile = |src: &str, name: &str, entry: &str, target: &str| -> Result<Vec<u8>, String> {
+        let cname = std::ffi::CString::new(name).unwrap();
+        let centry = std::ffi::CString::new(entry).unwrap();
+        let ctarget = std::ffi::CString::new(target).unwrap();
+        let mut code: *mut c_void = std::ptr::null_mut();
+        let mut err: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            let hr = D3DCompile(
+                src.as_ptr().cast(),
+                src.len(),
+                cname.as_ptr().cast(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                centry.as_ptr().cast(),
+                ctarget.as_ptr().cast(),
+                0,
+                0,
+                &mut code,
+                &mut err,
+            );
+            let diag = if err.is_null() {
+                String::new()
+            } else {
+                String::from_utf8_lossy(&take_blob_bytes(err)).into_owned()
+            };
+            if hr == S_OK {
+                assert!(!code.is_null());
+                Ok(take_blob_bytes(code))
+            } else {
+                assert!(code.is_null());
+                Err(diag)
+            }
+        }
+    };
+    let check_dxbc = |bytes: &[u8], stage: dxil_metal::ShaderStage| {
+        assert!(dxil_metal::dxbc::verify_checksum(bytes));
+        let opts = dxil_metal::CompileOptions::default();
+        let mut req = dxil_metal::CompileRequest::new(bytes, None, &opts);
+        req.expected_stage = Some(stage);
+        let tr = dxil_metal::native_dxbc::translate(&req).unwrap_or_else(|e| panic!("native_dxbc failed: {e}"));
+        assert!(tr.msl.contains(&tr.reflection.function_name));
+        unsafe {
+            let mut dis: *mut c_void = std::ptr::null_mut();
+            assert_eq!(D3DDisassemble(bytes.as_ptr().cast(), bytes.len(), 0, std::ptr::null(), &mut dis), S_OK);
+            let text = String::from_utf8_lossy(&take_blob_bytes(dis)).into_owned();
+            assert!(!text.is_empty());
+        }
+    };
+
+    // 1. Rich VS with static const ICB array, row_major + column_major mul, helper with out/inout
+    let vs = r#"
+cbuffer PerDraw : register(b0) {
+    float4x4 colMat;
+    row_major float4x4 rowMat;
+    float4 scale : packoffset(c8);
+};
+static const float2 kTri[3] = { float2(-1, -1), float2(3, -1), float2(-1, 3) };
+struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; nointerpolation uint id : TEXCOORD1; };
+void adjust(inout float2 uv, out float w) {
+    uv = uv * 0.5f + 0.5f;
+    w = 1.0f;
+}
+VSOut main(uint vid : SV_VertexID) {
+    VSOut o = (VSOut)0;
+    float2 p = kTri[vid % 3u];
+    float w;
+    float2 uv = p;
+    adjust(uv, w);
+    o.pos = mul(colMat, mul(float4(p, 0.0f, w), rowMat)) * scale;
+    o.uv = uv;
+    o.id = vid;
+    return o;
+}
+"#;
+    check_dxbc(&compile(vs, "rich_vs.hlsl", "main", "vs_4_0").unwrap(), dxil_metal::ShaderStage::Vertex);
+
+    // 2. Rich PS with Texture2D.Sample, Load, for/switch/if, early-return helper, discard, SV_Depth
+    let ps = r#"
+Texture2D<float4> gTex : register(t0);
+SamplerState gSam : register(s0);
+struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; nointerpolation uint id : TEXCOORD1; };
+struct PSOut { float4 c0 : SV_Target0; float depth : SV_Depth; };
+float pick(int k) {
+    for (int i = 0; i < 4; ++i) {
+        if (i == k) return float(i) * 0.25f;
+    }
+    return 1.0f;
+}
+[earlydepthstencil]
+PSOut PSMain(PSIn i) {
+    if (i.uv.x < -10.0f) discard;
+    float4 s = gTex.Sample(gSam, i.uv, int2(1, -1));
+    float4 l = gTex.Load(int3(0, 0, 0));
+    float gain = 0.0f;
+    switch (i.id) {
+        case 0: gain = pick(1); break;
+        case 1:
+        case 2: gain = pick(2); break;
+        default: gain = 0.75f; break;
+    }
+    PSOut o;
+    o.c0 = saturate(lerp(s, l, gain));
+    o.depth = 0.5f;
+    return o;
+}
+"#;
+    check_dxbc(&compile(ps, "rich_ps.hlsl", "PSMain", "ps_5_0").unwrap(), dxil_metal::ShaderStage::Fragment);
+
+    // 3. Rich CS with RWStructuredBuffer counter, Append/Consume, raw buffer, groupshared + InterlockedAdd
+    let cs = r#"
+struct Item { float4 v; uint tag; };
+RWStructuredBuffer<Item> gOut : register(u0);
+AppendStructuredBuffer<uint> gApp : register(u1);
+ConsumeStructuredBuffer<uint> gCon : register(u2);
+ByteAddressBuffer gRawIn : register(t0);
+RWByteAddressBuffer gRawOut : register(u3);
+groupshared uint gShared[64];
+groupshared uint gTotal;
+[numthreads(64, 1, 1)]
+void CSMain(uint3 tid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
+    if (gidx == 0) gTotal = 0;
+    uint x = gRawIn.Load(tid.x * 4u);
+    gShared[gidx] = x;
+    GroupMemoryBarrierWithGroupSync();
+    InterlockedAdd(gTotal, gShared[gidx]);
+    GroupMemoryBarrierWithGroupSync();
+    uint c = gCon.Consume();
+    uint slot = gOut.IncrementCounter();
+    Item it;
+    it.v = float4(asfloat(x), float(c), float(gTotal), 1.0f);
+    it.tag = slot;
+    gOut[slot] = it;
+    gApp.Append(slot);
+    gRawOut.Store(tid.x * 4u, gTotal);
+}
+"#;
+    let cs_bytes = compile(cs, "rich_cs.hlsl", "CSMain", "cs_5_0").unwrap();
+    let opts = dxil_metal::CompileOptions::default();
+    let tr = dxil_metal::native_dxbc::translate(&dxil_metal::CompileRequest::new(&cs_bytes, None, &opts)).unwrap();
+    assert_eq!(tr.bindings.iter().filter(|b| b.counter).count(), 3);
+    check_dxbc(&cs_bytes, dxil_metal::ShaderStage::Compute);
+
+    // 4. rootsig_1_0 / rootsig_1_1 (macro + string concat) & embedded [RootSignature]
+    let rs_src = r#"
+#define MyRS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT | DENY_HULL_SHADER_ROOT_ACCESS), " \
+             "RootConstants(num32BitConstants=4, b0, visibility=SHADER_VISIBILITY_VERTEX), " \
+             "CBV(b1, flags=DATA_STATIC_WHILE_SET_AT_EXECUTE), " \
+             "DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0, numDescriptors=unbounded, flags=DESCRIPTORS_VOLATILE), visibility=SHADER_VISIBILITY_PIXEL), " \
+             "StaticSampler(s0, filter=FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, comparisonFunc=COMPARISON_LESS_EQUAL, maxLOD=FLT_MAX)"
+"#;
+    let rs_blob = compile(rs_src, "rs.hlsl", "MyRS", "rootsig_1_1").unwrap();
+    let rs_desc = dxil_metal::RootSignatureDesc::from_blob(&rs_blob).unwrap();
+    assert_eq!(rs_desc.parameters.len(), 3);
+    assert_eq!(rs_desc.static_samplers.len(), 1);
+    assert_eq!(rs_desc.flags, 0x1 | 0x4);
+    assert_eq!(rs_desc.static_samplers[0].filter, 0x94);
+    let rs10_blob = compile("#define R0 \"RootFlags(0), CBV(b0)\"", "rs10.hlsl", "R0", "rootsig_1_0").unwrap();
+    assert_eq!(dxil_metal::RootSignatureDesc::from_blob(&rs10_blob).unwrap().version, dxil_metal::root_signature::RootSignatureVersion::V1_0);
+    let emb_ps = compile(
+        "cbuffer C : register(b0) { float4 c; };\n[RootSignature(\"RootFlags(0), RootConstants(num32BitConstants=4, b0)\")]\nfloat4 main() : SV_Target { return c; }",
+        "emb.hlsl",
+        "main",
+        "ps_5_0",
+    ).unwrap();
+    assert!(dxil_metal::dxbc::Container::parse(&emb_ps).unwrap().part(dxil_metal::dxbc::FOURCC_RTS0).is_some());
+    check_dxbc(&emb_ps, dxil_metal::ShaderStage::Fragment);
+
+    // 5. Phase 2 intrinsics: SampleCmp*, GatherCmp*, ddx_fine/ddy_fine, PS counter, all barriers,
+    //    all Interlocked* (with orig, TGSM/structured/byte-address), dynamically-indexed local x#.
+    let ps2 = r#"
+Texture2D<float> gShadow : register(t0);
+SamplerComparisonState gCmp : register(s0);
+RWStructuredBuffer<uint> gHits : register(u0);
+struct In { float4 pos : SV_Position; float2 uv : TEXCOORD0; nointerpolation uint layer : SV_RenderTargetArrayIndex; };
+float4 main(In i) : SV_Target0 {
+    float a = gShadow.SampleCmp(gCmp, i.uv, 0.5f, int2(1, 0));
+    float b = gShadow.SampleCmpLevelZero(gCmp, i.uv, 0.25f);
+    float4 g = gShadow.GatherCmpRed(gCmp, i.uv, 0.5f);
+    float df = ddx_fine(a) + ddy_fine(b);
+    uint slot = gHits.IncrementCounter();
+    gHits[slot] = i.layer;
+    return float4(a + df, b, g.x, 1.0f);
+}
+"#;
+    let ps2_bc = compile(ps2, "ps2.hlsl", "main", "ps_5_0").unwrap();
+    let ps2_tr = dxil_metal::native_dxbc::translate(&dxil_metal::CompileRequest::new(&ps2_bc, None, &opts)).unwrap();
+    assert!(ps2_tr.bindings.iter().any(|b| b.counter));
+    assert!(ps2_tr.bindings.iter().filter(|b| b.comparison).count() == 2);
+    assert!(ps2_tr.msl.contains("simd_is_helper_thread") && ps2_tr.msl.contains("sample_compare"));
+
+    let cs2 = r#"
+RWStructuredBuffer<int> gS : register(u0);
+RWStructuredBuffer<uint> gU : register(u1);
+RWByteAddressBuffer gRaw : register(u2);
+groupshared int gG[4];
+[numthreads(4, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    uint local[4];
+    local[0] = 10u; local[1] = 20u; local[2] = 30u; local[3] = 40u;
+    uint picked = local[tid.x & 3u];
+    int origI = 0;
+    uint origU = 0;
+    InterlockedAdd(gS[0], int(picked), origI);
+    InterlockedMin(gS[1], -int(tid.x), origI);
+    InterlockedMax(gS[1], int(tid.x), origI);
+    InterlockedAnd(gU[0], picked, origU);
+    InterlockedOr(gU[0], picked, origU);
+    InterlockedXor(gU[0], picked, origU);
+    InterlockedMin(gU[1], picked, origU);
+    InterlockedMax(gU[1], picked, origU);
+    InterlockedExchange(gU[2], picked, origU);
+    InterlockedCompareStore(gU[3], 0u, 1u);
+    InterlockedCompareExchange(gU[3], 1u, 2u, origU);
+    InterlockedAdd(gG[tid.x], 1, origI);
+    gRaw.InterlockedAdd(0u, picked, origU);
+    gRaw.InterlockedCompareExchange(4u, 0u, 9u, origU);
+    GroupMemoryBarrier();
+    GroupMemoryBarrierWithGroupSync();
+    DeviceMemoryBarrier();
+    DeviceMemoryBarrierWithGroupSync();
+    AllMemoryBarrier();
+    AllMemoryBarrierWithGroupSync();
+}
+"#;
+    let cs2_bc = compile(cs2, "cs2.hlsl", "main", "cs_5_0").unwrap();
+    let cs2_tr = dxil_metal::native_dxbc::translate(&dxil_metal::CompileRequest::new(&cs2_bc, None, &opts)).unwrap();
+    assert!(cs2_tr.bindings.iter().filter(|b| b.atomic).count() == 3);
+    assert!(cs2_tr.msl.contains("pf_xload") && cs2_tr.msl.contains("thread_scope_device"));
+
+    // 6. gs_5_0, hs_5_0, ds_5_0 compilation + native_dxbc + tessellation link check
+    let gs_src = r#"
+struct V { float4 pos : SV_Position; };
+struct G { float4 pos : SV_Position; uint rt : SV_RenderTargetArrayIndex; };
+[maxvertexcount(3)]
+[instance(2)]
+void GSMain(triangle V inp[3], uint pid : SV_PrimitiveID, uint iid : SV_GSInstanceID, inout TriangleStream<G> tri) {
+    for (int i = 0; i < 3; ++i) {
+        G o;
+        o.pos = inp[i].pos;
+        o.rt = pid + iid;
+        tri.Append(o);
+    }
+    tri.RestartStrip();
+}
+"#;
+    let gs_bc = compile(gs_src, "gs.hlsl", "GSMain", "gs_5_0").unwrap();
+    let mut gs_opts = dxil_metal::CompileOptions::default();
+    gs_opts.geometry_tessellation_emulation = true;
+    assert!(dxil_metal::native_dxbc::translate(&dxil_metal::CompileRequest::new(&gs_bc, None, &gs_opts)).is_ok());
+
+    let t_vs = compile("struct V { float4 pos : POSITION; }; V main(V i) { return i; }", "tvs.hlsl", "main", "vs_5_0").unwrap();
+    let t_hs = compile(r#"
+struct CP { float4 pos : POSITION; };
+struct PC { float edges[3] : SV_TessFactor; float inside : SV_InsideTessFactor; };
+PC PCF(InputPatch<CP, 3> p) {
+    PC o;
+    o.edges[0] = 2.0f; o.edges[1] = 2.0f; o.edges[2] = 2.0f; o.inside = 2.0f;
+    return o;
+}
+[domain("tri")]
+[partitioning("integer")]
+[outputtopology("triangle_cw")]
+[outputcontrolpoints(3)]
+[patchconstantfunc("PCF")]
+CP HSMain(InputPatch<CP, 3> p, uint id : SV_OutputControlPointID) {
+    return p[id];
+}
+"#, "ths.hlsl", "HSMain", "hs_5_0").unwrap();
+    let t_ds = compile(r#"
+struct CP { float4 pos : POSITION; };
+struct PC { float edges[3] : SV_TessFactor; float inside : SV_InsideTessFactor; };
+struct Out { float4 pos : SV_Position; };
+[domain("tri")]
+Out DSMain(PC pc, float3 uvw : SV_DomainLocation, const OutputPatch<CP, 3> p) {
+    Out o;
+    o.pos = p[0].pos * uvw.x + p[1].pos * uvw.y + p[2].pos * uvw.z;
+    return o;
+}
+"#, "tds.hlsl", "DSMain", "ds_5_0").unwrap();
+    let link = dxil_metal::native_dxil::tessellation::check_link(&t_vs, &t_hs, &t_ds, None, None).unwrap();
+    assert_eq!((link.inputs, link.outputs, link.domain, link.topology), (3, 3, 2, 3));
+    let (hs_opts, ds_opts) = link.native_compat_pair_options();
+    assert!(dxil_metal::native_dxbc::translate(&dxil_metal::CompileRequest::new(&t_hs, None, &hs_opts)).is_ok());
+    assert!(dxil_metal::native_dxbc::translate(&dxil_metal::CompileRequest::new(&t_ds, None, &ds_opts)).is_ok());
+
+    // 7. Honest #line diagnostic preservation
+    let err = compile("#line 42 \"C:\\\\shaders\\\\bad.hlsl\"\nfloat4 main() : SV_Target { return nope; }", "x.hlsl", "main", "ps_5_0").unwrap_err();
+    assert!(err.contains(r"C:\shaders\bad.hlsl") && err.contains("42") && err.contains("nope"), "{err}");
+
+    // 8. Honest Unsupported rejections (forced native so optional DXC doesn't mask them)
+    let prev = std::env::var_os("PORT_HLSL_COMPILER");
+    std::env::set_var("PORT_HLSL_COMPILER", "native");
+    for (src, entry, target, needle) in [
+        ("[numthreads(1,1,1)] void main() {}", "main", "cs_6_0", "unsupported"),
+        ("export float f(float x) { return x; }", "f", "lib_6_3", "unsupported"),
+        ("float4 main() : COLOR { return 0; }", "main", "ps_3_0", "unsupported"),
+        ("[numthreads(1,1,1)] void main() {}", "main", "cs_5_1", "unsupported"),
+        ("float4 main() : SV_Target { double d = 1.0; return float4(d,0,0,1); }", "main", "ps_5_0", "double"),
+        ("float f(float x) { return f(x); } float4 main() : SV_Target { return f(1.0); }", "main", "ps_5_0", "recursive"),
+    ] {
+        let msg = compile(src, "unsup.hlsl", entry, target).unwrap_err();
+        assert!(msg.to_ascii_lowercase().contains(needle), "target={target}: {msg}");
+    }
+    match prev {
+        Some(v) => std::env::set_var("PORT_HLSL_COMPILER", v),
+        None => std::env::remove_var("PORT_HLSL_COMPILER"),
     }
 }

@@ -504,6 +504,7 @@ fn inspect_stages(
         &d.rtv_formats,
         d.dsv_format,
         d.sample_count,
+        d.sample_mask,
         limits,
     )?;
     Ok(Contract { producer: vs.producer, inputs, fragment, ordered_route })

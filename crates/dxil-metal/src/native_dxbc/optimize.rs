@@ -4,10 +4,10 @@
 use super::alu::Alu;
 use super::ir::{Dest, Op, Program, Step};
 use super::memory::{Action, Sample};
-use super::operand::{Index, Local, Modifier, Operand, Reg, Select};
+use super::operand::{Index, IndexReg, Local, Modifier, Operand, Reg, Select};
 use super::signature::lanes;
 use super::Error;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Source transformations and proofs. These counts do not predict GPU time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -128,9 +128,24 @@ impl Facts {
 }
 
 pub(super) fn run(p: &mut Program) -> Result<Optimizations, Error> {
+    if p.stage == crate::ShaderStage::Hull {
+        let mut total = Optimizations::default();
+        for phase in &mut p.phases {
+            let s = run_block(&mut phase.code, &mut phase.locals)?;
+            total.folded_instructions += s.folded_instructions;
+            total.removed_instructions += s.removed_instructions;
+            total.reused_constant_loads += s.reused_constant_loads;
+            total.proven_gather_offsets += s.proven_gather_offsets;
+        }
+        return Ok(total);
+    }
+    run_block(&mut p.code, &mut p.locals)
+}
+
+fn run_block(code: &mut Vec<Step>, locals: &mut BTreeMap<Local, u8>) -> Result<Optimizations, Error> {
     let mut stats = Optimizations::default();
     let mut facts = Facts::default();
-    for step in &mut p.code {
+    for step in code.iter_mut() {
         match &mut step.op {
             Op::Alu { op, dst, args, saturate } => {
                 if *saturate || op.second().is_some() {
@@ -164,7 +179,11 @@ pub(super) fn run(p: &mut Program) -> Result<Optimizations, Error> {
                 }
             }
             Op::Memory(m) => {
-                if let Action::Sample { mode: Sample::Gather(_, Some(offset)), .. } = &m.action {
+                if let Action::Sample {
+                    mode: Sample::Gather(_, Some(offset)) | Sample::GatherCompare { offset: Some(offset), .. },
+                    ..
+                } = &m.action
+                {
                     for i in 0..2 {
                         let v = facts.read(*offset, i);
                         if !v.fits_gather() {
@@ -187,8 +206,8 @@ pub(super) fn run(p: &mut Program) -> Result<Optimizations, Error> {
     // after a later overwrite with no intervening read. Include address
     // operands and read all sources before changing either destination.
     let mut dead = HashMap::<u32, u8>::new();
-    p.code.reverse();
-    p.code.retain(|step| {
+    code.reverse();
+    code.retain(|step| {
         let Op::Alu { op, dst, args, .. } = &step.op else {
             dead.clear();
             return true;
@@ -204,8 +223,13 @@ pub(super) fn run(p: &mut Program) -> Result<Optimizations, Error> {
         let mut mask = 0;
         for d in dst.iter().flatten() {
             mask |= d.mask;
-            if let Local::Temp(n) = d.local {
-                *dead.entry(n).or_default() |= d.mask;
+            match d.local {
+                Local::Temp(n) => *dead.entry(n).or_default() |= d.mask,
+                Local::IndexedOutput(_, IndexReg::Temp(n), i)
+                | Local::IndexedTemp(_, Index { relative: Some((IndexReg::Temp(n), i)), .. }) => {
+                    *dead.entry(n).or_default() &= !(1 << i);
+                }
+                _ => (),
             }
         }
         for a in args {
@@ -216,8 +240,13 @@ pub(super) fn run(p: &mut Program) -> Result<Optimizations, Error> {
                         *dead.entry(n).or_default() &= !(1 << sw[i as usize]);
                     }
                 }
-                Reg::Constant(_, idx) | Reg::ImmediateBuffer(idx) => {
-                    if let Some((Local::Temp(n), i)) = idx.relative {
+                Reg::Local(Local::IndexedTemp(_, idx))
+                | Reg::Constant(_, idx)
+                | Reg::ImmediateBuffer(idx)
+                | Reg::InputControlPoint(idx, _)
+                | Reg::OutputControlPoint(idx, _)
+                | Reg::PatchConstant(idx) => {
+                    if let Some((IndexReg::Temp(n), i)) = idx.relative {
                         *dead.entry(n).or_default() &= !(1 << i);
                     }
                 }
@@ -226,15 +255,15 @@ pub(super) fn run(p: &mut Program) -> Result<Optimizations, Error> {
         }
         true
     });
-    p.code.reverse();
-    stats.reused_constant_loads = reuse_constants(p);
+    code.reverse();
+    stats.reused_constant_loads = reuse_constants(code, locals);
     Ok(stats)
 }
 
 /// Materialize a repeatedly used vector at its first read, before any swizzle
 /// or modifier. Never speculate a load into an untaken path or reuse it across
 /// a memory operation, barrier, loop back edge or caller-owned geometry hook.
-fn reuse_constants(p: &mut Program) -> usize {
+fn reuse_constants(code: &mut Vec<Step>, locals: &mut BTreeMap<Local, u8>) -> usize {
     #[derive(Default)]
     struct Uses {
         count: usize,
@@ -244,7 +273,7 @@ fn reuse_constants(p: &mut Program) -> usize {
         Reg::Constant(slot, Index { base, relative: None }) => Some((slot, base)),
         _ => None,
     };
-    let mut input = std::mem::take(&mut p.code).into_iter().peekable();
+    let mut input = std::mem::take(code).into_iter().peekable();
     let mut run = Vec::new();
     let mut uses = HashMap::<(u32, u32), Uses>::new();
     let mut reused = 0;
@@ -270,8 +299,8 @@ fn reuse_constants(p: &mut Program) -> usize {
                     reused += 1;
                 } else {
                     usage.loaded = true;
-                    p.locals.insert(local, 15);
-                    p.code.push(Step {
+                    locals.insert(local, 15);
+                    code.push(Step {
                         word: step.word,
                         opcode: step.opcode,
                         op: Op::Alu {
@@ -288,10 +317,10 @@ fn reuse_constants(p: &mut Program) -> usize {
                 }
                 arg.reg = Reg::Local(local);
             }
-            p.code.push(step);
+            code.push(step);
         }
         if let Some(boundary) = input.next() {
-            p.code.push(boundary);
+            code.push(boundary);
         }
     }
     reused

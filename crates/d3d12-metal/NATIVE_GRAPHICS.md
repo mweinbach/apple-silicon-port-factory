@@ -96,11 +96,16 @@ for stage attributes.
 
 ## Current limits
 
-The ordinary linker handles line and triangle pipelines. It declines mixed
+The ordinary linker handles line and triangle pipelines. Static partial sample
+masks are supported across DXIL (ANDed with explicit `SV_Coverage` when
+present), DXBC, null-PS pipelines (via a specialized `[[sample_mask]]`
+utility fragment shader, including geometry, tessellation and mesh), and
+single-sample raster-order views (ROVs) when `SampleMask & 1 == 0` (suppressing
+RTV, DSV and ROV writes via early discard/return per D3D11.3 §15.4.1). The linker declines mixed
 DXIL/DXBC pairs, unsupported system values or precision, width conversions
-outside the tested fetch cases, non-unit instance rates, ROVs, unbound color
-exports, dual-source blend, unsupported logic operations, alpha-to-coverage
-and partial static sample masks. Individual importers can have stricter limits.
+outside the tested fetch cases, non-unit instance rates, ROVs (in the
+ordinary linker or with MSAA / conservative depth / explicit `SV_Coverage`), unbound color exports,
+dual-source blend, unsupported logic operations and alpha-to-coverage. Individual importers can have stricter limits.
 A float DXIL export to R32_UINT explicitly requires reference compatibility.
 On the tested reference path a 0.5 red value arrived as `0x3f000000`. No
 portable numeric conversion is inferred from that observation.

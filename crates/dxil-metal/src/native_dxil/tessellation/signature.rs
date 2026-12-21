@@ -116,7 +116,7 @@ impl Interface {
         Ok(t)
     }
 
-    fn validate(&self, fields: &[SignatureRow], kind: SignatureKind) -> Result<u32> {
+    pub(super) fn validate(&self, fields: &[SignatureRow], kind: SignatureKind) -> Result<u32> {
         let patch = kind == SignatureKind::PatchConstant;
         let mut occupied = [0u32; 32];
         let mut names = BTreeSet::new();

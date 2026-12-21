@@ -310,6 +310,8 @@ impl MeshPipeline {
         key.u128(mesh_key);
         if let Some(p) = pixel_key {
             key.u128(p);
+        } else if let Some(mask) = crate::metal::pipeline::partial_sample_mask(d.sample_count, d.sample_mask) {
+            key.u32(0x534d_534b).u32(mask);
         }
         crate::metal::pipeline::RenderPsoStateKey::new(blend, &d.rtv_formats, d.sample_count, payload_bytes)
             .write_to(&mut key);
@@ -458,7 +460,9 @@ impl MeshPipeline {
         let mesh_fn = shader_function_descriptor_with_tbuf(&mlib, &mesh, (init_r, init_w));
         let frag_fn = match (&pixel, &plib) {
             (Some(p), Some(l)) => Some(shader_function_descriptor_with_tbuf(l, p, (init_r, init_w))),
-            _ => None,
+            _ => crate::metal::pipeline::partial_sample_mask(d.sample_count, d.sample_mask)
+                .map(crate::metal::clear::static_sample_mask_fragment)
+                .transpose()?,
         };
         let colors =
             crate::metal::pipeline::NativeFragment::linked_colors(&mesh, pixel.as_deref())?;

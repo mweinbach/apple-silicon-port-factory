@@ -170,7 +170,7 @@ fn rejects_truncation_bad_flow_registers_and_unsupported_operands() {
         let e = run(&shader(0x50050, &[], &[], &stream), None).unwrap_err();
         assert!(!e.is_unsupported(), "{e}");
     }
-    let e = run(&shader(0x50050, &[], &[], &[0x010040be, 0x0100003e]), None).unwrap_err();
+    let e = run(&shader(0x50050, &[], &[], &[0x010080be, 0x0100003e]), None).unwrap_err();
     assert!(e.is_unsupported());
     assert!(e.to_string().contains("word 2 (opcode 0xbe)"));
     // A bare geometry return lacks the required primitive, topology and vertex
@@ -312,12 +312,12 @@ fn corrupted_containers_cannot_request_reference_fallback() {
     assert!(err.to_string().contains("overlapping"));
 
     // A well-framed unsupported opcode must not hide truncation at the end.
-    let bad = shader(0x50050, &[], &[], &[0x010040be, 0x0400009b]);
+    let bad = shader(0x50050, &[], &[], &[0x010080be, 0x0400009b]);
     assert!(!run(&bad, None).unwrap_err().is_unsupported());
     let opts = CompileOptions { stage_in_mode: StageInMode::SeparateFunction, ..Default::default() };
     assert!(!translate(&CompileRequest::new(&bad, None, &opts)).unwrap_err().is_unsupported());
     for reserved in [107, 112, 209, 218, 235, 0x7ff] {
-        let bad = shader(0x50050, &[], &[], &[0x010040be, 0x01000000 | reserved, 0x0100003e]);
+        let bad = shader(0x50050, &[], &[], &[0x010080be, 0x01000000 | reserved, 0x0100003e]);
         let error = run(&bad, None).unwrap_err();
         assert!(!error.is_unsupported());
         assert!(error.to_string().contains("reserved opcode"));
@@ -546,10 +546,12 @@ fn unnamed_emulated_stages_use_the_same_checked_geometry_abi() {
     decline(&CompileOptions { metal_function_name: Some("other".into()), ..opts.clone() });
     decline(&CompileOptions { geometry_tessellation_emulation: false, ..opts.clone() });
     decline(&CompileOptions { stage_in_mode: StageInMode::MetalVertexFetch, ..opts.clone() });
-    for t in [None, Some(InputTopology::Patch), Some(InputTopology::Undefined)] {
+    for t in [None, Some(InputTopology::Undefined)] {
         opts.input_topology = t;
         decline(&opts);
     }
+    opts.input_topology = Some(InputTopology::Patch);
+    check(&vs, &opts, native_dxil::tessellation::VERTEX_ENTRY);
     opts.stage_in_mode = StageInMode::MetalVertexFetch;
     opts.input_topology = None;
     check(&gs, &opts, MESH_ENTRY);

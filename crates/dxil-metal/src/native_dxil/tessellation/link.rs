@@ -11,6 +11,10 @@ pub struct Link {
     pub outputs: u32,
     pub domain: u32,
     pub topology: u32,
+    vertex: ShaderProducer,
+    hull: ShaderProducer,
+    domain_producer: ShaderProducer,
+    geometry_producer: Option<ShaderProducer>,
     stride: u32,
     patch_bytes: u32,
     geometry: bool,
@@ -19,18 +23,32 @@ pub struct Link {
     attributes: Vec<String>,
 }
 
+fn producer(c: &Container<'_>) -> ShaderProducer {
+    if c.is_sm4_bytecode() {
+        ShaderProducer::NativeDxbc
+    } else {
+        ShaderProducer::NativeDxil
+    }
+}
+
 fn stage(bytes: &[u8], expected: Stage) -> Result<Container<'_>> {
     let c = Container::parse(bytes).map_err(|e| invalid(e.to_string()))?;
     if c.program().is_none_or(|p| p.kind != expected) {
         return Err(invalid(format!("expected {expected:?} container")));
     }
-    if c.is_sm4_bytecode() && expected != Stage::Pixel {
-        return Err(unsupported(format!("legacy {expected:?} in tessellation")));
-    }
     Ok(c)
 }
 
 fn state(c: &Container<'_>) -> Result<[u32; 4]> {
+    if c.is_sm4_bytecode() {
+        return crate::native_dxbc::tess::legacy_state(c).map_err(|e| {
+            if e.is_unsupported() {
+                unsupported(e.to_string())
+            } else {
+                invalid(e.to_string())
+            }
+        });
+    }
     let p = c
         .part(dxbc::FOURCC_PSV0)
         .ok_or_else(|| unsupported("linked tessellation needs PSV0"))?;
@@ -179,9 +197,11 @@ pub fn check_link(
         &signature(&ds, Kind::PatchConstant)?,
         Target::Packed,
     )?;
+    let mut geometry_producer = None;
     let mut raster = signature(&ds, Kind::Output)?;
     if let Some(bytes) = gs {
         let gs = stage(bytes, Stage::Geometry)?;
+        geometry_producer = Some(producer(&gs));
         if state(&gs)?[0] != topology.min(3) {
             return Err(invalid("GS input disagrees with hull topology"));
         }
@@ -220,6 +240,10 @@ pub fn check_link(
         outputs,
         domain,
         topology,
+        vertex: producer(&vs),
+        hull: producer(&hs),
+        domain_producer: producer(&ds),
+        geometry_producer,
         stride: size(&points)?,
         patch_bytes: size(&patch)?,
         raster_fields: raster.len(),
@@ -298,13 +322,15 @@ impl Link {
         ds: &CompiledShader,
         gs: Option<&CompiledShader>,
     ) -> Result<()> {
-        let check = |s: &CompiledShader, stage, name: &str| {
+        let check = |s: &CompiledShader, stage, expected: ShaderProducer, name: &str| {
             let r = &s.reflection;
-            if s.producer != ShaderProducer::NativeDxil
-                || !matches!(
-                    s.native_bindings,
-                    Some(crate::native::NativeBindings::Dxil(_))
-                )
+            let bindings_ok = match (expected, &s.native_bindings) {
+                (ShaderProducer::NativeDxil, Some(crate::native::NativeBindings::Dxil(_))) => true,
+                (ShaderProducer::NativeDxbc, Some(crate::native::NativeBindings::Dxbc(_))) => true,
+                _ => false,
+            };
+            if s.producer != expected
+                || !bindings_ok
                 || s.stage != stage
                 || r.stage != stage
                 || s.function_name != name
@@ -317,7 +343,7 @@ impl Link {
             }
             Ok(())
         };
-        check(vs, ShaderStage::Vertex, VERTEX_ENTRY)?;
+        check(vs, ShaderStage::Vertex, self.vertex, VERTEX_ENTRY)?;
         let layout = match Layout::from_object(&hs.function_name) {
             Some(l) if l != Layout::Full => {
                 if !self.fits_layout(l) {
@@ -327,8 +353,8 @@ impl Link {
             }
             _ => Layout::Full,
         };
-        check(hs, ShaderStage::Hull, layout.object())?;
-        check(ds, ShaderStage::Domain, layout.domain())?;
+        check(hs, ShaderStage::Hull, self.hull, layout.object())?;
+        check(ds, ShaderStage::Domain, self.domain_producer, layout.domain())?;
         if gs.is_some() != self.geometry {
             return Err(invalid("missing or unexpected linked geometry stage"));
         }
@@ -383,7 +409,12 @@ impl Link {
             ));
         }
         if let Some(g) = gs {
-            check(g, ShaderStage::Geometry, GEOMETRY_ENTRY)?;
+            check(
+                g,
+                ShaderStage::Geometry,
+                self.geometry_producer.unwrap_or(ShaderProducer::NativeDxil),
+                GEOMETRY_ENTRY,
+            )?;
             if !matches!(g.reflection.info,StageInfo::Geometry {input_primitive,instance_count:1..=32,max_input_primitives_per_mesh_threadgroup:1,..}
                 if input_primitive==self.topology.min(3))
             {

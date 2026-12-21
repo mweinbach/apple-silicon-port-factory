@@ -3,6 +3,7 @@
 //! A decoded GS body alone is insufficient for a standalone Metal pipeline.
 mod writes;
 pub(super) use writes::check as check_writes;
+pub use super::tess::{PhaseKind, Tessellation};
 
 use super::Error::{Invalid, Unsupported};
 use super::{
@@ -72,8 +73,22 @@ pub(super) fn translate_with_profile(
         rtz_half_pack,
         compat_flags,
     };
-    writes::check(&program.p, None)?;
-    let (msl, info) = crate::native_dxil::geometry::legacy(&program, entry)?;
+    if program.stage() == ShaderStage::Hull {
+        writes::check_hull(&program.p)?;
+    } else {
+        writes::check(&program.p, None)?;
+    }
+    let (msl, info) = match (program.stage(), entry) {
+        (ShaderStage::Hull, _) => crate::native_dxil::tessellation::legacy_hull(&program, entry)?,
+        (ShaderStage::Domain, _) => crate::native_dxil::tessellation::legacy_domain(&program, entry)?,
+        (ShaderStage::Vertex, crate::native_dxil::tessellation::VERTEX_ENTRY) => {
+            crate::native_dxil::tessellation::legacy_vertex(&program, entry)?
+        }
+        (ShaderStage::Geometry, crate::native_dxil::tessellation::GEOMETRY_ENTRY) => {
+            crate::native_dxil::tessellation::legacy_geometry(&program, entry)?
+        }
+        _ => crate::native_dxil::geometry::legacy(&program, entry)?,
+    };
     Ok(super::Translation {
         msl,
         reflection: crate::ShaderReflection {
@@ -101,6 +116,41 @@ impl Program {
     }
     pub fn outputs(&self) -> &[SignatureElement] {
         &self.p.outputs
+    }
+    pub fn patch_constants(&self) -> &[SignatureElement] {
+        &self.p.patch_constants
+    }
+    pub fn tessellation(&self) -> Option<Tessellation> {
+        self.p.tess
+    }
+    pub(crate) fn has_domain_location(&self) -> bool {
+        self.p.locals.contains_key(&super::operand::Local::DomainLocation)
+    }
+    pub(crate) fn phase_count(&self) -> usize {
+        self.p.phases.len()
+    }
+    pub(crate) fn phase_meta(&self, index: usize) -> (PhaseKind, u32) {
+        let ph = &self.p.phases[index];
+        (ph.kind, ph.instances)
+    }
+    pub(crate) fn emit_phase(&self, index: usize, init: &str, on_return: &str, shared_out: bool) -> Result<Source, Error> {
+        let ph = &self.p.phases[index];
+        emit::body_in(
+            &self.p,
+            &ph.locals,
+            &ph.indexable_temps,
+            &ph.code,
+            shared_out,
+            &self.bindings,
+            init,
+            on_return,
+            "",
+            "",
+            self.compat,
+            self.compat_fast,
+            self.rtz_half_pack,
+            self.compat_flags,
+        )
     }
     pub fn optimizations(&self) -> super::Optimizations {
         self.p.optimizations

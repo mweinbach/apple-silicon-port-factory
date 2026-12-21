@@ -142,9 +142,9 @@ mod tests {
         assert!(t.reflection.json.is_empty());
         assert!(t.msl.contains(&t.reflection.function_name));
         assert!(!run(&noop, Some(ShaderStage::Vertex)).unwrap_err().is_unsupported());
-        let device_sync = [0x0400009b, 1, 1, 1, 0x010040be, 0x0100003e];
-        assert!(run(&device_sync, None).unwrap_err().is_unsupported());
-        let bad = run(&[0x010040be, 0x0400009b], None).unwrap_err();
+        let bad_sync = [0x0400009b, 1, 1, 1, 0x010080be, 0x0100003e];
+        assert!(run(&bad_sync, None).unwrap_err().is_unsupported());
+        let bad = run(&[0x010080be, 0x0400009b], None).unwrap_err();
         assert!(!bad.is_unsupported());
         assert!(bad.to_string().contains("word 3"));
     }

@@ -166,16 +166,35 @@ events end the sequence. The optimizer preserves floating-point evaluation order
 compiler also optimizes generated MSL. The counters do not measure speed.
 
 Supported memory operations include raw, structured and typed buffers,
-2D and 2D-array textures, cube SRVs, float sampling (including level, bias and
-gradients), gather, loads, stores and size queries. Group-shared memory supports selected
-integer atomics (add, and, or, xor) and `sync_g_t`. A same-thread texture fence
-orders writes to a read/write view. Keep the runtime's inter-dispatch barriers.
+compute, vertex and fragment structured UAV counters (`dcl_uav_structured_opc`,
+`imm_atomic_alloc`, `imm_atomic_consume`, guarded by `simd_is_helper_thread()`
+in fragment shaders; excluding linked pre-raster GS/HS/DS stages, root
+descriptors, and 256-byte NVAPI-ambiguous strides), 2D and 2D-array textures,
+cube SRVs, float sampling (including level, bias and gradients), depth
+comparison sampling and gather (`sample_c`, `sample_c_lz`, `gather4_c`,
+`gather4_po_c` on separate `depth*` views, including D32S8), gather, loads,
+stores, size queries, and indexable temporary arrays (`dcl_indexableTemp` `x#`).
+Group-shared memory and raw/structured UAVs support all SM5 integer atomics
+(`atomic_*` and value-returning `imm_atomic_*`, including signed min/max and
+strong compare-exchange CAS loops; aliasing raw/structured buffers are promoted
+to `device atomic_uint*`), and compute shaders support all valid `sync`
+barrier/fence scopes (`_t`, `_g`, `_ugroup`, `_uglobal`). Fine derivatives
+(`deriv_rtx_fine`, `deriv_rty_fine`) lower to `dfdx`/`dfdy`. A same-thread
+texture fence orders writes to a read/write view. Keep the runtime's
+inter-dispatch barriers.
+
+SM 5.0 hull and domain shaders (plus legacy VS/GS tessellation stages) are
+supported when linked through `native_dxil::tessellation` across both `Full`
+and compact/multi-patch compact layouts. Non-counter UAVs are permitted in HS
+and DS (UAV counters in linked tessellation stages and UAVs in linked VS/GS
+remain rejected).
 
 Examples outside this subset include SM5.1 register spaces, standalone hull,
-domain and geometry stages, dynamic descriptor selection, indexable temporary
-arrays, interfaces, double and minimum precision, comparison sampling, MSAA
-texture operations, cube arrays and volume textures, fine derivatives, UAV counters,
-device atomics and other synchronization scopes. Coarse derivatives use the
+domain and geometry stages outside the tessellation/geometry linkers, dynamic
+descriptor selection, interfaces, double and minimum precision, mixing
+comparison and ordinary access on the same texture/sampler, typed/texture
+atomics, MSAA texture operations, cube arrays and volume textures, and
+256-byte or pre-raster/root-descriptor UAV counters. Coarse derivatives use the
 first active quad lane. Filter precision, divergent derivatives, exceptional
 floating-point cases, sampler state combinations and every software view format
 have not all been checked against other implementations.

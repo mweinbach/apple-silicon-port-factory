@@ -101,6 +101,12 @@ fn vertex_inputs(p: &Program, init: &mut String) -> Result<Vec<VertexAttribute>,
 }
 
 pub(crate) fn legacy(p: &Program, entry: &str) -> Result<(String, StageInfo), Error> {
+    let (mut s, info) = legacy_body(p)?;
+    codegen::entry(&mut s, p.stage(), entry, &Default::default(), &info);
+    Ok((s, info))
+}
+
+pub(in crate::native_dxil) fn legacy_body(p: &Program) -> Result<(String, StageInfo), Error> {
     if p.bindings()
         .iter()
         .any(|b| b.class == DescriptorRangeType::Uav)
@@ -183,6 +189,5 @@ inline PFRegisters pf_run_vertex(constant uint* root, constant PFVertexInputs& i
         }
     };
     s.push_str("}\n");
-    codegen::entry(&mut s, p.stage(), entry, &Default::default(), &info);
     Ok((s, info))
 }

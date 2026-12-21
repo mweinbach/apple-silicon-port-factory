@@ -4,12 +4,16 @@
 use super::alu::Alu;
 use super::binding;
 use super::memory::Memory;
-use super::operand::{Extensions, Index, Local, Operand, Reader, Reg, Select};
+use super::operand::{Extensions, Index, IndexReg, Local, Operand, Reader, Reg, Select};
 use super::signature::{self, lanes, SignatureElement};
+use super::tess::{HullPhase, PhaseKind, TessDecls, Tessellation};
 use super::tokens::{self, Instruction};
 use super::Error::{Invalid, Unsupported};
 use super::{Binding, Error, Key, Resource, Scalar};
-use crate::{dxbc::Container, DescriptorRangeType as Class, RootSignature, ShaderStage};
+use crate::{
+    dxbc::Container, signature::SignatureKind, DescriptorRangeType as Class, RootSignature,
+    ShaderStage,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug)]
@@ -18,6 +22,10 @@ pub(super) struct Decl {
     pub returns: Option<u32>,
     pub read: bool,
     pub write: bool,
+    pub counter: bool,
+    pub comparison: bool,
+    pub non_comparison: bool,
+    pub atomic: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -58,7 +66,7 @@ pub(super) enum Op {
     Case(Option<u32>),
     End,
     Jump(Jump, Option<Condition>),
-    GroupBarrier,
+    Barrier { sync: bool, shared: bool, uav: bool, device: bool },
     Stream { emit: bool, cut: bool },
 }
 
@@ -82,10 +90,14 @@ pub(super) struct Program {
     pub stage: ShaderStage,
     pub optimizations: super::Optimizations,
     pub geometry: super::registers::Declarations,
+    pub tess: Option<Tessellation>,
+    pub phases: Vec<HullPhase>,
     pub group: Option<[u32; 3]>,
     pub inputs: Vec<SignatureElement>,
     pub outputs: Vec<SignatureElement>,
+    pub patch_constants: Vec<SignatureElement>,
     pub locals: BTreeMap<Local, u8>,
+    pub indexable_temps: BTreeMap<u32, (u32, u32)>,
     pub resources: HashMap<Key, Decl>,
     pub shared: BTreeMap<u32, Shared>,
     pub immediate: Vec<[u32; 4]>,
@@ -95,6 +107,15 @@ pub(super) struct Program {
     temps: Option<u32>,
     globals: bool,
     written: BTreeMap<Local, u8>,
+    tess_decls: TessDecls,
+    phase: PhaseKind,
+    phase_instances: Option<u32>,
+    phase_vicp: [u8; 32],
+    phase_vocp: [u8; 32],
+    phase_vpc: [u8; 32],
+    phase_out: [u8; 32],
+    phase_indexed_output: bool,
+    phase_vicp_count: Option<u32>,
 }
 
 const SAT: u32 = 1 << 13;
@@ -110,15 +131,27 @@ pub(super) fn controls(actual: u32, allowed: u32) -> Result<(), Error> {
 
 impl Program {
     pub fn decode(stage: ShaderStage, c: &Container<'_>, words: &[u32]) -> Result<Self, Error> {
+        if matches!(stage, ShaderStage::Hull | ShaderStage::Domain) && (words[0] & 0xffff) != 0x50 {
+            return Err(Invalid("hull and domain shaders require SM5.0".into()));
+        }
         let instructions = tokens::instructions(words)?;
+        let patch_constants = if matches!(stage, ShaderStage::Hull | ShaderStage::Domain) {
+            signature::parse_kind(c, stage, SignatureKind::PatchConstant)?
+        } else {
+            vec![]
+        };
         let mut p = Self {
             stage,
             geometry: Default::default(),
+            tess: None,
+            phases: vec![],
             optimizations: Default::default(),
             group: None,
             inputs: signature::parse(c, stage, true)?,
             outputs: signature::parse(c, stage, false)?,
+            patch_constants,
             locals: BTreeMap::new(),
+            indexable_temps: BTreeMap::new(),
             resources: HashMap::new(),
             shared: BTreeMap::new(),
             immediate: vec![],
@@ -128,6 +161,15 @@ impl Program {
             temps: None,
             globals: false,
             written: BTreeMap::new(),
+            tess_decls: TessDecls::default(),
+            phase: if stage == ShaderStage::Hull { PhaseKind::None } else { PhaseKind::Main },
+            phase_instances: None,
+            phase_vicp: [0; 32],
+            phase_vocp: [0; 32],
+            phase_vpc: [0; 32],
+            phase_out: [0; 32],
+            phase_indexed_output: false,
+            phase_vicp_count: None,
         };
         let mut blocks = vec![];
         for i in instructions {
@@ -135,6 +177,48 @@ impl Program {
         }
         if !blocks.is_empty() {
             return Err(Invalid(format!("unterminated block {:?}", blocks.last().unwrap())));
+        }
+        if stage == ShaderStage::Hull {
+            if matches!(p.phase, PhaseKind::None | PhaseKind::HullDecls) {
+                return Err(Invalid("hull shader missing phase".into()));
+            }
+            p.finish_hull_phase(&blocks)?;
+            p.tess_decls.validate(stage)?;
+            let tess = p.tess_decls.info;
+            p.tess = Some(tess);
+            let has_cp = p.phases.iter().any(|ph| ph.kind == PhaseKind::ControlPoint);
+            if !has_cp {
+                if tess.inputs != tess.outputs {
+                    return Err(Invalid("pass-through hull shader requires equal input and output control point counts".into()));
+                }
+                for out in &mut p.outputs {
+                    let Some(inp) = p.inputs.iter_mut().find(|i| {
+                        i.register == out.register && i.scalar == out.scalar && out.mask & !i.mask == 0
+                    }) else {
+                        return Err(Invalid(format!(
+                            "pass-through hull output {}{} has no matching input",
+                            out.semantic_name, out.semantic_index
+                        )));
+                    };
+                    out.declared_mask = out.mask;
+                    inp.declared_mask |= out.mask;
+                }
+            }
+            return Ok(p);
+        }
+        if stage == ShaderStage::Domain {
+            p.tess_decls.validate(stage)?;
+            let tess = p.tess_decls.info;
+            if p.phase_vicp_count.is_some_and(|n| n != tess.inputs) {
+                return Err(Invalid("domain vicp count disagrees with dcl_input_control_point_count".into()));
+            }
+            if let Some(&mask) = p.locals.get(&Local::DomainLocation) {
+                let valid = if tess.domain == 2 { 7 } else { 3 };
+                if mask & !valid != 0 {
+                    return Err(Invalid(format!("vDomain mask {mask:#x} invalid for domain {}", tess.domain)));
+                }
+            }
+            p.tess = Some(tess);
         }
         if stage == ShaderStage::Geometry {
             p.geometry.validate()?;
@@ -163,6 +247,16 @@ impl Program {
                 )));
             }
         }
+        if stage == ShaderStage::Domain {
+            for row in &p.patch_constants {
+                if row.read_write_mask & row.mask & !row.declared_mask != 0 {
+                    return Err(Invalid(format!(
+                        "missing patch constant declaration for {}{}",
+                        row.semantic_name, row.semantic_index
+                    )));
+                }
+            }
+        }
         for row in &p.outputs {
             let written = p.written.get(&row.local(false)).copied().unwrap_or(0);
             if row.mask & !row.read_write_mask & !written != 0 {
@@ -178,7 +272,22 @@ impl Program {
         used.into_iter()
             .enumerate()
             .map(|(i, (&key, d))| {
+                if d.counter {
+                    if !matches!(self.stage, ShaderStage::Compute | ShaderStage::Vertex | ShaderStage::Fragment) {
+                        return Err(Unsupported("UAV counter in linked pre-raster stage".into()));
+                    }
+                    if matches!(d.resource, Resource::StructuredBuffer { stride: 256 }) {
+                        return Err(Unsupported(
+                            "256-byte counter UAV may encode NVAPI shader extensions (unknown extension slot)".into(),
+                        ));
+                    }
+                }
                 let location = binding::resolve(root, self.stage, key, d.resource, i)?;
+                if d.counter
+                    && !matches!(location, super::Location::Table { .. } | super::Location::Linear { .. })
+                {
+                    return Err(Invalid(format!("UAV counter {} needs a descriptor slot", binding::name(key))));
+                }
                 Ok(Binding {
                     class: key.0,
                     register: key.1,
@@ -186,10 +295,75 @@ impl Program {
                     location,
                     read: d.read,
                     write: d.write,
+                    counter: d.counter,
+                    comparison: d.comparison,
+                    atomic: d.atomic,
                     filter_samplers: None,
                 })
             })
             .collect()
+    }
+
+    fn finish_hull_phase(&mut self, blocks: &[Block]) -> Result<(), Error> {
+        if !blocks.is_empty() {
+            return Err(Invalid("unterminated block at hull phase boundary".into()));
+        }
+        if matches!(self.phase, PhaseKind::ControlPoint | PhaseKind::Fork | PhaseKind::Join) {
+            if !matches!(self.code.last().map(|s| &s.op), Some(Op::Jump(Jump::Return, None))) {
+                return Err(Invalid("hull phase missing trailing ret".into()));
+            }
+            if let Some(n) = self.phase_vicp_count {
+                if n != self.tess_decls.info.inputs {
+                    return Err(Invalid("hull vicp count disagrees with dcl_input_control_point_count".into()));
+                }
+            }
+            let instances = self.phase_instances.unwrap_or(1);
+            self.phases.push(HullPhase {
+                kind: self.phase,
+                instances,
+                locals: std::mem::take(&mut self.locals),
+                indexable_temps: std::mem::take(&mut self.indexable_temps),
+                code: std::mem::take(&mut self.code),
+                has_indexed_output: self.phase_indexed_output,
+            });
+            self.temps = None;
+            self.written.clear();
+            self.phase_instances = None;
+            self.phase_vicp = [0; 32];
+            self.phase_vocp = [0; 32];
+            self.phase_vpc = [0; 32];
+            self.phase_out = [0; 32];
+            self.phase_indexed_output = false;
+            self.phase_vicp_count = None;
+        }
+        Ok(())
+    }
+
+    fn index_reg(&mut self, reg: IndexReg, lane: u8) -> Result<(), Error> {
+        match reg {
+            IndexReg::Temp(n) => self.local(Local::Temp(n), 1 << lane),
+            IndexReg::OutputControlPointId => {
+                if self.stage == ShaderStage::Hull && self.phase == PhaseKind::ControlPoint {
+                    Ok(())
+                } else {
+                    Err(Invalid("vOutputControlPointID outside hull control-point phase".into()))
+                }
+            }
+            IndexReg::ForkInstanceId => {
+                if self.stage == ShaderStage::Hull && self.phase == PhaseKind::Fork {
+                    Ok(())
+                } else {
+                    Err(Invalid("vForkInstanceID outside hull fork phase".into()))
+                }
+            }
+            IndexReg::JoinInstanceId => {
+                if self.stage == ShaderStage::Hull && self.phase == PhaseKind::Join {
+                    Ok(())
+                } else {
+                    Err(Invalid("vJoinInstanceID outside hull join phase".into()))
+                }
+            }
+        }
     }
 
     fn instruction(&mut self, i: &Instruction<'_>, blocks: &mut Vec<Block>) -> Result<(), Error> {
@@ -199,7 +373,10 @@ impl Program {
         if opcode == 53 {
             return match token >> 11 {
                 0 | 1 => Ok(()), // comments and debug metadata
-                3 if self.code.is_empty() && self.immediate.is_empty() => {
+                3 if self.code.is_empty()
+                    && self.immediate.is_empty()
+                    && (self.stage != ShaderStage::Hull || self.phase == PhaseKind::HullDecls) =>
+                {
                     let data = &i.words[2..];
                     if data.is_empty() || !data.len().is_multiple_of(4) || data.len() > 4096 * 4 {
                         return Err(Invalid("invalid immediate constant buffer length".into()));
@@ -211,8 +388,38 @@ impl Program {
                 class => Err(Unsupported(format!("custom data class {class}"))),
             };
         }
+        if matches!(opcode, 113..=116) {
+            if self.stage != ShaderStage::Hull {
+                return Err(Invalid("hull phase opcode outside hull shader".into()));
+            }
+            if token >> 31 != 0 || flags != 0 || i.words.len() != 1 {
+                return Err(Invalid("malformed hull phase marker".into()));
+            }
+            let next = match (opcode, self.phase) {
+                (113, PhaseKind::None) => PhaseKind::HullDecls,
+                (114, PhaseKind::HullDecls) => {
+                    self.tess_decls.validate(ShaderStage::Hull)?;
+                    PhaseKind::ControlPoint
+                }
+                (115, PhaseKind::HullDecls | PhaseKind::ControlPoint | PhaseKind::Fork) => {
+                    self.tess_decls.validate(ShaderStage::Hull)?;
+                    PhaseKind::Fork
+                }
+                (116, PhaseKind::HullDecls | PhaseKind::ControlPoint | PhaseKind::Fork | PhaseKind::Join) => {
+                    self.tess_decls.validate(ShaderStage::Hull)?;
+                    PhaseKind::Join
+                }
+                _ => return Err(Invalid(format!("unexpected hull phase {opcode:#x} after {:?}", self.phase))),
+            };
+            self.finish_hull_phase(blocks)?;
+            self.phase = next;
+            return Ok(());
+        }
+        if self.stage == ShaderStage::Hull && self.phase == PhaseKind::None {
+            return Err(Invalid("hull shader must begin with hs_decls".into()));
+        }
         let mut r = Reader(&i.words[1..]);
-        if matches!(opcode,88..=90 | 92..=104 | 106 | 143 | 155..=162 | 206) {
+        if matches!(opcode, 88..=106 | 143 | 147..=162 | 206) {
             if !self.code.is_empty() {
                 return Err(Invalid("declaration after executable code".into()));
             }
@@ -222,18 +429,21 @@ impl Program {
             self.declare(opcode, flags, &mut r)?;
             return r.finish();
         }
+        if self.stage == ShaderStage::Hull && self.phase == PhaseKind::HullDecls {
+            return Err(Invalid("executable instruction inside hs_decls".into()));
+        }
         if matches!(blocks.last(),Some(Block::Switch(labels)) if labels.is_empty()) && !matches!(opcode, 6 | 10 | 23) {
             return Err(Invalid("instruction before first switch label".into()));
         }
-        let op = if matches!(opcode,45 | 61 | 69 | 72..=74 | 109 | 121 | 127 | 163..=171 | 173) {
+        let op = if matches!(opcode, 45 | 61 | 69..=74 | 109 | 121 | 126..=128 | 163..=189) {
             let ext = Extensions::read(token, &mut r)?;
             Op::Memory(Memory::decode(self, opcode, flags, ext, &mut r)?)
-        } else if matches!(opcode, 70 | 71 | 126 | 128) {
-            return Err(Unsupported("comparison sample or comparison gather".into()));
         } else if token >> 31 != 0 {
             return Err(Unsupported("extended non-resource instruction".into()));
         } else if let Some(alu) = Alu::decode(opcode) {
-            if matches!(alu, Alu::Ddx | Alu::Ddy | Alu::CoarseX | Alu::CoarseY) && self.stage != ShaderStage::Fragment {
+            if matches!(alu, Alu::Ddx | Alu::Ddy | Alu::CoarseX | Alu::CoarseY | Alu::FineX | Alu::FineY)
+                && self.stage != ShaderStage::Fragment
+            {
                 return Err(Invalid("derivative outside pixel shader".into()));
             }
             controls(flags, SAT | PRECISE)?;
@@ -262,7 +472,7 @@ impl Program {
                 if conditional {
                     TEST_NONZERO
                 } else if opcode == 190 {
-                    0x1800
+                    0x7800
                 } else {
                     0
                 },
@@ -353,11 +563,21 @@ impl Program {
                 18 | 21 | 22 => return Err(Invalid("mismatched else/endif/endloop".into())),
                 58 => return r.finish(),
                 62 | 63 => Op::Jump(Jump::Return, cond),
-                190 if self.stage == ShaderStage::Compute && flags == 0x1800 => Op::GroupBarrier,
-                190 => return Err(Unsupported(format!("sync scope {flags:#x}"))),
-                123 | 125 => return Err(Unsupported("fine derivatives".into())),
-                105 => return Err(Unsupported("indexable temporary arrays".into())),
-                178 | 179 => return Err(Unsupported("UAV append/consume counter".into())),
+                190 if self.stage == ShaderStage::Compute => {
+                    if flags == 0 {
+                        return Err(Invalid("sync requires at least one scope flag".into()));
+                    }
+                    if flags & 0x6000 == 0x6000 {
+                        return Err(Invalid("sync cannot combine group and global UAV scopes".into()));
+                    }
+                    Op::Barrier {
+                        sync: flags & 0x0800 != 0,
+                        shared: flags & 0x1000 != 0,
+                        uav: flags & 0x6000 != 0,
+                        device: flags & 0x4000 != 0,
+                    }
+                }
+                190 => return Err(Invalid("sync outside compute shader".into())),
                 191..=202 => return Err(Unsupported("double precision".into())),
                 _ => return Err(Unsupported(format!("unimplemented instruction {opcode}"))),
             }
@@ -380,10 +600,184 @@ impl Program {
         Ok(src)
     }
 
+    fn declare_tess_sig(
+        rows: &mut [SignatureElement],
+        reg: u32,
+        mask: u8,
+        system: u32,
+        allow_plain_sysval: bool,
+    ) -> Result<(), Error> {
+        let mut covered = 0u8;
+        for row in rows.iter_mut().filter(|s| s.register == reg && s.mask & mask != 0) {
+            let bits = row.mask & mask;
+            if system != 0 && row.system_value != system {
+                return Err(Invalid(format!(
+                    "conflicting system value {system} for {}{} (expected {})",
+                    row.semantic_name, row.semantic_index, row.system_value
+                )));
+            }
+            if system == 0 && !allow_plain_sysval && row.system_value != 0 {
+                return Err(Invalid(format!(
+                    "missing system value declaration for {}{}",
+                    row.semantic_name, row.semantic_index
+                )));
+            }
+            row.declared_mask |= bits;
+            covered |= bits;
+        }
+        if covered != mask {
+            return Err(Invalid(format!("signature does not cover register {reg} mask {mask:#x}")));
+        }
+        Ok(())
+    }
+
     fn declare(&mut self, op: u32, flags: u32, r: &mut Reader<'_>) -> Result<(), Error> {
+        if self.stage == ShaderStage::Hull {
+            let is_global = matches!(op, 88..=90 | 106 | 147..=152 | 156..=162);
+            if self.phase == PhaseKind::HullDecls && !is_global {
+                return Err(Invalid(format!("declaration {op:#x} disallowed inside hs_decls")));
+            }
+            if self.phase != PhaseKind::HullDecls && is_global {
+                return Err(Invalid(format!("global declaration {op:#x} outside hs_decls")));
+            }
+        }
         match op {
+            91 => {
+                controls(flags, 0)?;
+                let a = r.operand()?;
+                let _mask = a.mask()?;
+                let count = r.word()?;
+                let base = match a.reg {
+                    Reg::Local(Local::Input(b) | Local::Output(b) | Local::Vertex(_, b))
+                    | Reg::InputControlPoint(Index { relative: None, .. }, b)
+                    | Reg::OutputControlPoint(Index { relative: None, .. }, b)
+                    | Reg::PatchConstant(Index { base: b, relative: None }) => b,
+                    _ => return Err(Invalid("invalid dcl_indexrange operand".into())),
+                };
+                if count == 0 || base.checked_add(count).is_none_or(|e| e > 32) {
+                    return Err(Invalid(format!("invalid dcl_indexrange {base}..+{count}")));
+                }
+            }
             92..=94 | 143 | 206 if self.stage == ShaderStage::Geometry => self.geometry.declare(op, flags, r)?,
             92..=94 | 143 | 206 => return Err(Invalid("geometry declaration outside geometry shader".into())),
+            147..=152 if matches!(self.stage, ShaderStage::Hull | ShaderStage::Domain) => {
+                self.tess_decls.declare(self.stage, op, flags, r)?;
+            }
+            147..=152 => return Err(Invalid("tessellation declaration outside hull/domain shader".into())),
+            153 if self.stage == ShaderStage::Hull && self.phase == PhaseKind::Fork => {
+                controls(flags, 0)?;
+                let n = r.word()?;
+                if !(1..=1024).contains(&n) || self.phase_instances.replace(n).is_some() {
+                    return Err(Invalid(format!("invalid or duplicate fork phase instance count {n}")));
+                }
+            }
+            154 if self.stage == ShaderStage::Hull && self.phase == PhaseKind::Join => {
+                controls(flags, 0)?;
+                let n = r.word()?;
+                if !(1..=1024).contains(&n) || self.phase_instances.replace(n).is_some() {
+                    return Err(Invalid(format!("invalid or duplicate join phase instance count {n}")));
+                }
+            }
+            153 | 154 => return Err(Invalid("hull instance count declaration in wrong phase".into())),
+            95..=103 if matches!(self.stage, ShaderStage::Hull | ShaderStage::Domain) => {
+                let input = op <= 100;
+                if matches!(op, 98..=100) {
+                    return Err(Invalid("pixel input declaration outside pixel shader".into()));
+                }
+                controls(flags, 0)?;
+                let a = r.operand()?;
+                let mask = a.mask()?;
+                let system = if matches!(op, 96 | 97 | 102 | 103) { r.word()? } else { 0 };
+                if input {
+                    match a.reg {
+                        Reg::Local(Local::PrimitiveId) => {
+                            if op != 95 || a.select != Select::Scalar {
+                                return Err(Invalid("invalid vPrim declaration".into()));
+                            }
+                            self.locals.insert(Local::PrimitiveId, 1);
+                            if let Some(row) = self.inputs.iter_mut().find(|s| s.register == u32::MAX) {
+                                row.declared_mask = 1;
+                            }
+                        }
+                        Reg::Local(Local::OutputControlPointId)
+                            if self.stage == ShaderStage::Hull && self.phase == PhaseKind::ControlPoint =>
+                        {
+                            if op != 95 || a.select != Select::Scalar {
+                                return Err(Invalid("invalid vOutputControlPointID declaration".into()));
+                            }
+                            self.locals.insert(Local::OutputControlPointId, 1);
+                        }
+                        Reg::Local(Local::ForkInstanceId)
+                            if self.stage == ShaderStage::Hull && self.phase == PhaseKind::Fork =>
+                        {
+                            if op != 95 || a.select != Select::Scalar {
+                                return Err(Invalid("invalid vForkInstanceID declaration".into()));
+                            }
+                            self.locals.insert(Local::ForkInstanceId, 1);
+                        }
+                        Reg::Local(Local::JoinInstanceId)
+                            if self.stage == ShaderStage::Hull && self.phase == PhaseKind::Join =>
+                        {
+                            if op != 95 || a.select != Select::Scalar {
+                                return Err(Invalid("invalid vJoinInstanceID declaration".into()));
+                            }
+                            self.locals.insert(Local::JoinInstanceId, 1);
+                        }
+                        Reg::Local(Local::DomainLocation) if self.stage == ShaderStage::Domain => {
+                            if op != 95 || self.locals.insert(Local::DomainLocation, mask).is_some() {
+                                return Err(Invalid("invalid or duplicate vDomain declaration".into()));
+                            }
+                        }
+                        Reg::InputControlPoint(Index { base: count, relative: None }, reg) if reg < 32 => {
+                            if !(1..=32).contains(&count)
+                                || self.phase_vicp_count.is_some_and(|old| old != count)
+                            {
+                                return Err(Invalid(format!("invalid or conflicting vicp count {count}")));
+                            }
+                            self.phase_vicp_count = Some(count);
+                            Self::declare_tess_sig(&mut self.inputs, reg, mask, system, true)?;
+                            self.phase_vicp[reg as usize] |= mask;
+                        }
+                        Reg::OutputControlPoint(Index { base: count, relative: None }, reg)
+                            if self.stage == ShaderStage::Hull
+                                && matches!(self.phase, PhaseKind::Fork | PhaseKind::Join)
+                                && reg < 32 =>
+                        {
+                            if count != self.tess_decls.info.outputs {
+                                return Err(Invalid(format!("vocp count {count} disagrees with hull outputs")));
+                            }
+                            Self::declare_tess_sig(&mut self.outputs, reg, mask, system, true)?;
+                            self.phase_vocp[reg as usize] |= mask;
+                        }
+                        Reg::PatchConstant(Index { base: reg, relative: None })
+                            if reg < 32
+                                && (self.stage == ShaderStage::Domain
+                                    || (self.stage == ShaderStage::Hull && self.phase == PhaseKind::Join)) =>
+                        {
+                            Self::declare_tess_sig(&mut self.patch_constants, reg, mask, system, true)?;
+                            self.phase_vpc[reg as usize] |= mask;
+                        }
+                        _ => return Err(Invalid(format!("invalid tessellation input {:?} in {:?}", a.reg, self.phase))),
+                    }
+                } else {
+                    let Reg::Local(Local::Output(reg)) = a.reg else {
+                        return Err(Invalid(format!("invalid tessellation output {:?}", a.reg)));
+                    };
+                    if reg >= 32 {
+                        return Err(Invalid(format!("tessellation output o{reg} out of range")));
+                    }
+                    let target = if self.stage == ShaderStage::Hull
+                        && matches!(self.phase, PhaseKind::Fork | PhaseKind::Join)
+                    {
+                        &mut self.patch_constants
+                    } else {
+                        &mut self.outputs
+                    };
+                    signature::declare(target, false, Local::Output(reg), mask, system, 0)?;
+                    self.phase_out[reg as usize] |= mask;
+                    *self.locals.entry(Local::Output(reg)).or_default() |= mask;
+                }
+            }
             95..=103 => {
                 let input = op <= 100;
                 let ps = matches!(op, 98..=100);
@@ -449,6 +843,23 @@ impl Program {
                     return Err(Invalid("invalid or duplicate dcl_temps".into()));
                 }
             }
+            105 => {
+                controls(flags, 0)?;
+                let slot = r.word()?;
+                let count = r.word()?;
+                let comps = r.word()?;
+                let used: u32 = self.indexable_temps.values().map(|&(c, _)| c).sum();
+                if slot >= 4096
+                    || count == 0
+                    || !(1..=4).contains(&comps)
+                    || count > 4096 - used
+                    || self.indexable_temps.insert(slot, (count, comps)).is_some()
+                {
+                    return Err(Invalid(format!(
+                        "invalid or duplicate dcl_indexableTemp x{slot}[{count}], {comps}"
+                    )));
+                }
+            }
             106 => {
                 // Conservatively keep instruction order and precision even if
                 // refactoring is permitted. Raw/structured enablement is a cap.
@@ -493,6 +904,7 @@ impl Program {
                 let a = r.operand()?;
                 a.plain()?;
                 let mut returns = None;
+                let mut counter = false;
                 let (key, resource) = match op {
                     89 => {
                         controls(flags, 0x800)?;
@@ -527,10 +939,8 @@ impl Program {
                         (a.handle(if op == 88 { Class::Srv } else { Class::Uav })?, resource)
                     }
                     157 | 158 | 161 | 162 => {
-                        if op == 158 && flags & 0x0080_0000 != 0 {
-                            return Err(Unsupported("structured UAV with order-preserving counter".into()));
-                        }
-                        controls(flags, 0)?;
+                        controls(flags, if op == 158 { 0x0080_0000 } else { 0 })?;
+                        counter = op == 158 && flags & 0x0080_0000 != 0;
                         let resource = if matches!(op, 158 | 162) {
                             Resource::StructuredBuffer { stride: stride(r.word()?)? }
                         } else {
@@ -540,7 +950,23 @@ impl Program {
                     }
                     _ => unreachable!(),
                 };
-                if self.resources.insert(key, Decl { resource, returns, read: false, write: false }).is_some() {
+                if self
+                    .resources
+                    .insert(
+                        key,
+                        Decl {
+                            resource,
+                            returns,
+                            read: false,
+                            write: false,
+                            counter,
+                            comparison: false,
+                            non_comparison: false,
+                            atomic: false,
+                        },
+                    )
+                    .is_some()
+                {
                     return Err(Invalid(format!("duplicate declaration for {}", binding::name(key))));
                 }
             }
@@ -557,11 +983,33 @@ impl Program {
             (ShaderStage::Geometry, Local::Vertex(i, reg)) if i < self.geometry.info.input_vertices => {
                 Local::Input(reg)
             }
+            (ShaderStage::Hull, Local::OutputControlPointId)
+                if self.phase == PhaseKind::ControlPoint && mask == 1 => return Ok(()),
+            (ShaderStage::Hull, Local::ForkInstanceId)
+                if self.phase == PhaseKind::Fork && mask == 1 => return Ok(()),
+            (ShaderStage::Hull, Local::JoinInstanceId)
+                if self.phase == PhaseKind::Join && mask == 1 => return Ok(()),
             (_, Local::Vertex(..)) | (ShaderStage::Geometry, Local::Input(_)) => {
                 return Err(Invalid(format!("invalid primitive input {local:?}")))
             }
             _ => local,
         };
+        if let Local::IndexedTemp(slot, idx) = local {
+            let Some(&(count, comps)) = self.indexable_temps.get(&slot) else {
+                return Err(Invalid(format!("undeclared x{slot}")));
+            };
+            let valid_mask = (1u8 << comps) - 1;
+            if mask & !valid_mask != 0 {
+                return Err(Invalid(format!("x{slot} lanes {mask:#x} exceed {comps} components")));
+            }
+            if idx.relative.is_none() && idx.base >= count {
+                return Err(Invalid(format!("x{slot}[{}] exceeds {count}", idx.base)));
+            }
+            if let Some((reg, lane)) = idx.relative {
+                self.index_reg(reg, lane)?;
+            }
+            return Ok(());
+        }
         if let Local::Temp(i) = local {
             if i >= self.temps.unwrap_or(0) {
                 return Err(Invalid(format!("r{i} outside dcl_temps")));
@@ -579,13 +1027,28 @@ impl Program {
         if allow_null && a.reg == Reg::Null && a.select == Select::None {
             return Ok(None);
         }
-        let Reg::Local(local @ (Local::Temp(_) | Local::Output(_) | Local::Depth)) = a.reg else {
-            return Err(Invalid(format!("invalid destination {:?}", a.reg)));
-        };
         let mask = a.mask()?;
-        self.local(local, mask)?;
-        *self.written.entry(local).or_default() |= mask;
-        Ok(Some(Dest { local, mask }))
+        match a.reg {
+            Reg::Local(local @ (Local::Temp(_) | Local::IndexedTemp(..) | Local::Output(_) | Local::Depth)) => {
+                self.local(local, mask)?;
+                if !matches!(local, Local::IndexedTemp(..)) {
+                    *self.written.entry(local).or_default() |= mask;
+                }
+                Ok(Some(Dest { local, mask }))
+            }
+            Reg::Local(local @ Local::IndexedOutput(base, idx_reg, lane))
+                if self.stage == ShaderStage::Hull
+                    && matches!(self.phase, PhaseKind::Fork | PhaseKind::Join) =>
+            {
+                if base >= 32 {
+                    return Err(Invalid(format!("indexed output base o{base} out of range")));
+                }
+                self.index_reg(idx_reg, lane)?;
+                self.phase_indexed_output = true;
+                Ok(Some(Dest { local, mask }))
+            }
+            _ => Err(Invalid(format!("invalid destination {:?}", a.reg))),
+        }
     }
 
     pub fn source(&mut self, r: &mut Reader<'_>, mask: u8) -> Result<Operand, Error> {
@@ -617,15 +1080,59 @@ impl Program {
                 }
                 Some(index)
             }
+            Reg::InputControlPoint(cp, reg) => {
+                if !matches!(self.stage, ShaderStage::Hull | ShaderStage::Domain) || reg >= 32 {
+                    return Err(Invalid(format!("invalid vicp[{cp:?}][{reg}]")));
+                }
+                let limit = self.phase_vicp_count.unwrap_or(self.tess_decls.info.inputs);
+                if cp.relative.is_none() && cp.base >= limit {
+                    return Err(Invalid(format!("vicp control point {} exceeds {limit}", cp.base)));
+                }
+                if self.phase_vicp[reg as usize] & used != used {
+                    return Err(Invalid(format!("undeclared vicp[*][{reg}] lanes {used:#x}")));
+                }
+                Some(cp)
+            }
+            Reg::OutputControlPoint(cp, reg) => {
+                if self.stage != ShaderStage::Hull
+                    || !matches!(self.phase, PhaseKind::Fork | PhaseKind::Join)
+                    || reg >= 32
+                {
+                    return Err(Invalid(format!("invalid vocp[{cp:?}][{reg}]")));
+                }
+                let limit = self.tess_decls.info.outputs;
+                if cp.relative.is_none() && cp.base >= limit {
+                    return Err(Invalid(format!("vocp control point {} exceeds {limit}", cp.base)));
+                }
+                if self.phase_vocp[reg as usize] & used != used {
+                    return Err(Invalid(format!("undeclared vocp[*][{reg}] lanes {used:#x}")));
+                }
+                Some(cp)
+            }
+            Reg::PatchConstant(idx) => {
+                if !(self.stage == ShaderStage::Domain
+                    || (self.stage == ShaderStage::Hull && self.phase == PhaseKind::Join))
+                {
+                    return Err(Invalid("vpc read outside domain or hull join phase".into()));
+                }
+                if idx.relative.is_none() {
+                    if idx.base >= 32 || self.phase_vpc[idx.base as usize] & used != used {
+                        return Err(Invalid(format!("undeclared vpc{} lanes {used:#x}", idx.base)));
+                    }
+                } else if idx.base >= 32 || self.phase_vpc.iter().all(|&m| m & used == 0) {
+                    return Err(Invalid(format!("undeclared indexed vpc lanes {used:#x}")));
+                }
+                Some(idx)
+            }
             _ => return Err(Invalid(format!("invalid value source {:?}", a.reg))),
         };
-        if let Some(Index { relative: Some((local, lane)), .. }) = index {
-            self.local(local, 1 << lane)?;
+        if let Some(Index { relative: Some((reg, lane)), .. }) = index {
+            self.index_reg(reg, lane)?;
         }
         Ok(a)
     }
 
-    pub fn access(&mut self, key: Key, read: bool, write: bool) -> Result<&Decl, Error> {
+    pub fn access(&mut self, key: Key, read: bool, write: bool) -> Result<&mut Decl, Error> {
         let d = self.resources.get_mut(&key).ok_or_else(|| Invalid(format!("undeclared {}", binding::name(key))))?;
         d.read |= read;
         d.write |= write;

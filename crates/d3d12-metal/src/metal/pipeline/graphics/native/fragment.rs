@@ -44,9 +44,17 @@ pub fn preflight_native_fragment(
         .map(|b| stage(b, ProgramKind::Pixel, &mut limits))
         .transpose()
         .map_err(NativeGraphicsError::Invalid)?;
-    let fragment =
-        NativeFragment::new(stage.as_ref(), blend_desc, &blend, rtvs, dsv, samples, &mut limits)
-            .map_err(NativeGraphicsError::Invalid)?;
+    let fragment = NativeFragment::new(
+        stage.as_ref(),
+        blend_desc,
+        &blend,
+        rtvs,
+        dsv,
+        samples,
+        sample_mask,
+        &mut limits,
+    )
+    .map_err(NativeGraphicsError::Invalid)?;
     fragment.require_unordered(&mut limits);
     limits.finish(fragment)
 }
@@ -67,10 +75,13 @@ impl NativeFragment {
         rtvs: &[u32],
         dsv: u32,
         samples: u32,
+        sample_mask: u32,
         limits: &mut Limits,
     ) -> Result<Self, String> {
         let raster_ordered = stage.is_some_and(|s| s.raster_ordered);
-        let stage = match stage {
+        let partial_mask =
+            super::super::prepare::partial_sample_mask(samples, sample_mask).is_some();
+        let mut stage = match stage {
             Some(stage) => Some((
                 stage.producer,
                 fragment_outputs(blend_desc, blend, rtvs, dsv, samples, stage, limits)?,
@@ -86,6 +97,11 @@ impl NativeFragment {
             })
         {
             limits.decline("raster order with conservative depth or explicit coverage export");
+        }
+        if partial_mask {
+            if let Some((_, outputs)) = &mut stage {
+                outputs.coverage = true;
+            }
         }
         Ok(Self {
             stage,
@@ -192,8 +208,9 @@ fn fragment_outputs(
             if p.read_write_mask & 1 != 0 {
                 limits.decline("unwritten fragment coverage output");
             }
-            // Static sample masks and alpha-to-coverage require separate composition
-            // with the shader mask. portable_state already declines those cases.
+            // Alpha-to-coverage requires separate composition with the shader
+            // mask (declined by portable_state). Static sample_mask is ANDed
+            // into the emitted [[sample_mask]] output.
             if samples == 1 {
                 limits.decline("single-sample fragment coverage output");
             }
@@ -277,10 +294,7 @@ pub(super) fn portable_state(
     if samples == 0 || !matches!(dsv, 0 | 20 | 40 | 45 | 55) {
         return Err("invalid sample count or depth/stencil format".into());
     }
-    let mask = super::super::prepare::full_sample_mask(samples);
-    if sample_mask & mask != mask {
-        limits.decline("partial sample mask");
-    }
+    let _ = sample_mask;
     if blend.alpha_to_coverage || blend.dual_source || !blend.unsupported_logic_ops.is_empty() {
         limits.decline("alpha-to-coverage, dual-source blending or logic operation");
     }
@@ -417,7 +431,7 @@ mod tests {
         let mut stage = stage(ps, ProgramKind::Pixel, &mut limits).unwrap();
         stage.outputs[1].read_write_mask |= 8;
         let b = portable_blend(&d, &[54, 34], 1).unwrap();
-        NativeFragment::new(Some(&stage), &d, &b, &[54, 34], 0, 1, &mut limits).unwrap();
+        NativeFragment::new(Some(&stage), &d, &b, &[54, 34], 0, 1, !0, &mut limits).unwrap();
         assert!(matches!(limits.finish(()), Err(NativeGraphicsError::Unsupported(_))));
     }
 
@@ -504,8 +518,21 @@ mod tests {
     }
 
     #[test]
-    fn malformed_fragment_wins_over_unsupported_sample_mask() {
-        let check = |ps| preflight_native_fragment(ps, &BlendDesc::default(), &[28], 0, 4, 3);
+    fn partial_sample_mask_sets_coverage_and_allows_absent_stage() {
+        let mut d = additive();
+        d.RenderTarget[0].RenderTargetWriteMask = 7;
+        let frag = preflight_native_fragment(Some(EXPORTS), &d, &[10], 40, 4, 0b0101).unwrap();
+        assert!(frag.stage.unwrap().1.coverage);
+        let null_frag = preflight_native_fragment(None, &BlendDesc::default(), &[28], 0, 4, 3).unwrap();
+        assert!(null_frag.stage.is_none());
+        null_frag.validate(None).unwrap();
+    }
+
+    #[test]
+    fn malformed_fragment_wins_over_unsupported_blend_state() {
+        let mut d = BlendDesc::default();
+        d.AlphaToCoverageEnable = 1;
+        let check = |ps| preflight_native_fragment(ps, &d, &[28], 0, 4, !0);
         assert!(matches!(check(None), Err(NativeGraphicsError::Unsupported(_))));
         assert!(matches!(check(Some(b"bad PS")), Err(NativeGraphicsError::Invalid(_))));
     }

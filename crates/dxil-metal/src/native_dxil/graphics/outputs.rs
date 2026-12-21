@@ -140,6 +140,9 @@ impl Interface {
                 )
                 .map_err(unsupported)
         })?;
+        if self.sample_mask.is_some() {
+            outputs.coverage = true;
+        }
         self.linked = Some(outputs);
         self.standalone = None;
         Ok(())
@@ -167,6 +170,9 @@ impl Interface {
             });
             Ok(())
         })?;
+        if self.sample_mask.is_some() {
+            outputs.coverage = true;
+        }
         self.standalone = Some(outputs);
         self.linked = None;
         Ok(())

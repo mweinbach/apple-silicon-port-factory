@@ -37,6 +37,7 @@ Existing sealed inventories identify their own compiler namespace.
 | Supported DXIL (SM 6.x) | NativeDxil → MSL | Xcode `metal` and `metallib` |
 | Supported FXC DXBC (SM 4/5) | NativeDxbc → MSL | Xcode Metal tools |
 | Supported SM 1–3 tokens | NativeSm13 → MSL | Xcode Metal tools |
+| Runtime HLSL (`D3DCompile*`, supported VS/PS/GS/HS/DS/CS SM 4.0/4.1/5.0 + `rootsig_1_0`/`1_1`) | Pure-Rust HLSL compiler → signed SM 4/5 DXBC → NativeDxbc → MSL | Built in (macOS & iOS when unsealed); optional `libdxcompiler.dylib` / `dxc` on macOS only for profiles/constructs outside the native subset (SM 6.x DXIL, `lib_*` / `ID3D11Linker` / `D3DLoadModule`, SM 1–3, SM 5.1, `double`) unless `PORT_HLSL_COMPILER=native` |
 | Desktop OpenGL GLSL | Naga with the project’s programmable GL linker | Xcode Metal tools for libraries |
 | **Vulkan SPIR-V (`.spv`) & WebGPU WGSL (`.wgsl`)** | `naga` (`spv-in`/`wgsl-in` → IR → `msl-out`) → `.metal` → `xcrun -sdk macosx metal` + `metallib` → `.metallib` | `naga` is built in. Offline `.metallib` emission requires Xcode's Metal Toolchain; when absent, returns honest `Error::Load` (never fake `MTLB` bytes). Live Vulkan defaults to forwarding SPIR-V to MoltenVK. See [live Vulkan](VULKAN_SHADERS.md) for optional processing. |
 

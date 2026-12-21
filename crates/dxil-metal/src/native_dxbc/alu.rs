@@ -97,7 +97,9 @@ alu! {
     86 => Utof(U) -> F = "float4(a)";
     87 => Xor(U,U) -> U = "a ^ b";
     122 => CoarseX(F) -> F = "quad_broadcast_first(dfdx(a))";
+    123 => FineX(F) -> F = "dfdx(a)";
     124 => CoarseY(F) -> F = "quad_broadcast_first(dfdy(a))";
+    125 => FineY(F) -> F = "dfdy(a)";
     129 => Rcp(F) -> F = "1.0f / a";
     130 => F32to16(F) -> U = "pf_pack_half(a)";
     131 => F16to32(U) -> F = "pf_unpack_half(a)";

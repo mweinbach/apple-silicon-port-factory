@@ -2931,6 +2931,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["win32-rt"],
     },
     KnobSpec {
+        name: "PORT_HLSL_COMPILER",
+        aliases: &[],
+        kind: KnobType::Enum(&["auto", "native"]),
+        default: "auto",
+        description: "Runtime HLSL compiler policy for D3DCompile*. Default auto uses the built-in pure-Rust SM 4/5 compiler with optional DXC fallback on macOS; set native to disable DXC fallback.",
+        affects_aot_key: false,
+        crates: &["win32-rt"],
+    },
+    KnobSpec {
         name: "PORT_HOOK_LINT",
         aliases: &["AW2_HOOK_LINT"],
         kind: KnobType::Bool,

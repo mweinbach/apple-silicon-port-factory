@@ -24,7 +24,7 @@ for legacy FXC inputs, DXILConv. Never fall back to them in native mode.
 | **Supported DXIL (SM 6.x)** | NativeDxil → MSL → `.metallib` | Xcode Metal tools |
 | **Supported FXC DXBC (SM 4/5)** | NativeDxbc → MSL → `.metallib` | Xcode Metal tools |
 | **Supported SM 1–3** | NativeSm13 → MSL → `.metallib` | Xcode Metal tools |
-| **Runtime HLSL (`d3dcompiler_47.rs`)** | Pure-Rust `D3DPreprocess` + `D3DReflect` (macOS & iOS); `D3DCompile[2]` via `libdxcompiler.dylib` (SM 4/5 auto-upgraded to SM 6.0 + retail MD5 re-sign) | Optional `libdxcompiler.dylib` (`DXC_DYLIB`, `~/.local/lib`, Homebrew) or `dxc` CLI |
+| **Runtime HLSL (`d3dcompiler_47.rs`)** | Pure-Rust `D3DPreprocess`, `D3DReflect`, and native SM 4.0/4.1/5.0 DXBC `D3DCompile[2]` / `D3DCompileFromFile` for supported VS/PS/GS/HS/DS/CS plus `rootsig_1_0`/`1_1` and embedded `[RootSignature]` (macOS & iOS when unsealed); optional DXC fallback on macOS for profiles/constructs outside the native subset (SM 6.x DXIL, `lib_*` / `ID3D11Linker` / `D3DLoadModule`, SM 1–3, SM 5.1, `double`) | None for native subset; optional `libdxcompiler.dylib` (`DXC_DYLIB`, `~/.local/lib`, Homebrew) or `dxc` CLI (disabled by `PORT_HLSL_COMPILER=native`) |
 | **SPIR-V (`.spv`) / WGSL (`.wgsl`)** | `naga` → MSL → `xcrun -sdk macosx metal` + `metallib` | Built-in `naga`; offline `.metallib` needs Xcode Metal Toolchain. Live Vulkan forwards SPIR-V straight to MoltenVK. |
 
 ### Key Cache & Pipeline Invariants

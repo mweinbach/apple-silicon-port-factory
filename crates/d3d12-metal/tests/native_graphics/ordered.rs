@@ -138,6 +138,10 @@ impl Case {
     }
 
     fn build(self) -> Result<GraphicsPipeline, String> {
+        self.build_with_mask(!0)
+    }
+
+    fn build_with_mask(self, sample_mask: u32) -> Result<GraphicsPipeline, String> {
         let (vs, ps) = self.shaders();
         let mut blend = BlendDesc::default();
         blend.RenderTarget[0].RenderTargetWriteMask = u8::from(self == Self::Heap);
@@ -145,7 +149,7 @@ impl Case {
             vs: &vs,
             ps: Some(&ps),
             blend,
-            sample_mask: !0,
+            sample_mask,
             raster: RasterState {
                 cull: MTLCullMode::None,
                 ..Default::default()
@@ -664,6 +668,76 @@ pub(super) fn reject(stale: bool) {
     eprintln!("rejected as expected: {e}");
 }
 
+fn draw_zero_sample_mask(case: Case, sample_mask: u32) {
+    let p = Arc::new(case.build_with_mask(sample_mask).unwrap_or_else(|e| panic!("{case:?} mask={sample_mask:#x}: {e}")));
+    let ps = p.ps.as_ref().unwrap();
+    assert_eq!(ps.producer, ShaderProducer::NativeDxil);
+    let StageInfo::LinkedFragment { outputs, .. } = ps.reflection.info else { panic!() };
+    assert!(outputs.coverage, "{case:?} mask={sample_mask:#x} must expose coverage");
+    let q = Queue::new(ListType::Direct, "ordered-zero-mask").unwrap();
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut list = CommandList::new(ListType::Direct).unwrap();
+    list.begin(&alloc).unwrap();
+    let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 11, true, "ordered zero desc").unwrap();
+    let zero = upload(&vec![0; (H * ROW / 4) as usize]);
+    let mut planes = match case {
+        Case::Classic => vec![Plane::new(0, Some(4), R32_UINT, 1)],
+        Case::Late => vec![
+            Plane::new(0, Some(4), RGBA32_UINT, 4),
+            Plane::new(2, Some(5), RGBA32_UINT, 4),
+            Plane::new(4, Some(6), RGBA32_FLOAT, 4),
+        ],
+        _ => unreachable!(),
+    };
+    for v in &planes {
+        v.initialize(&mut list, &zero, 8);
+        if let Some(slot) = v.slot {
+            put(&heap, slot, v.descriptor());
+        }
+    }
+    let attachment = Plane::new(6, None, case.attachment(), 1);
+    if case.depth() {
+        let view = TargetView::dsv(&attachment.gpu, None).unwrap();
+        unsafe { list.clear_dsv(&view, true, 0.5, false, 0, &[]).unwrap() };
+        list.set_render_targets(vec![], Some(view));
+    } else {
+        let view = TargetView::rtv(&attachment.gpu, None).unwrap();
+        unsafe { list.clear_rtv(&view, [0.; 4], &[]).unwrap() };
+        list.set_render_targets(vec![view], None);
+    }
+    planes.push(attachment);
+    list.set_viewports(vec![MTLViewport { originX: 0., originY: 0., width: W as f64, height: H as f64, znear: 0., zfar: 1. }]);
+    list.set_scissors(vec![Rect { left: 1, top: 1, right: W as i32 - 1, bottom: H as i32 - 1 }]);
+    list.set_descriptor_heaps(heap.gpu_base, 0);
+    list.gfx_root.set_root_signature(p.rs.clone()).unwrap();
+    list.gfx_root.set_constants(0, 0, &[1, W]).unwrap();
+    list.gfx_root.set_table(1, heap.gpu_base + 2 * 24).unwrap();
+    list.gfx.topology = d3d::TRIANGLELIST;
+    list.set_graphics_pipeline(p);
+    if case == Case::Classic {
+        list.draw(3, LAYERS, 0, 0).unwrap();
+    } else {
+        list.draw(3 * LAYERS, 1, 0, 0).unwrap();
+    }
+    for v in &planes {
+        v.copy(&mut list);
+    }
+    list.close().unwrap();
+    q.try_submit(&[&list.cb]).unwrap();
+    q.wait_idle();
+    let mut untouched = [0u32; 7];
+    if case.depth() {
+        untouched[6] = 0.5f32.to_bits();
+    }
+    for y in 0..H {
+        for x in 0..W {
+            for v in &planes {
+                v.compare(case, x, y, &untouched);
+            }
+        }
+    }
+}
+
 pub(super) fn run(dir: &Path, replay: bool, instrumented: bool) {
     let cache = pipeline::pso_cache().unwrap();
     let paired = cache.device_identity_str() == "Apple M3 Ultra | Version 27.3 (Build 26C5047e)";
@@ -681,6 +755,9 @@ pub(super) fn run(dir: &Path, replay: bool, instrumented: bool) {
         ] {
             draw(case);
         }
+        draw_zero_sample_mask(Case::Classic, 0);
+        draw_zero_sample_mask(Case::Late, 0);
+        draw_zero_sample_mask(Case::Classic, 0x2);
         if paired {
             draw(Case::Pairs);
             draw(Case::Half);

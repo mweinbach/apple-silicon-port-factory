@@ -347,7 +347,10 @@ pub(crate) fn initial_compute_admission(
     }
     let access = match &shader.native_bindings {
         Some(NativeBindings::Dxil(access)) => access,
-        Some(NativeBindings::Dxbc(_)) if !has_axis_guard && mode != AdmissionMode::Compute => {
+        Some(NativeBindings::Dxbc(bindings)) if !has_axis_guard && mode != AdmissionMode::Compute => {
+            if bindings.iter().any(|b| b.counter || b.atomic || b.comparison) {
+                return ADMIT_ALWAYS;
+            }
             return DIRECT_ALWAYS;
         }
         _ => return ADMIT_ALWAYS,
@@ -432,6 +435,9 @@ pub(crate) fn initial_graphics_admission<'a>(
             }
             Some(NativeBindings::Dxbc(bindings)) => {
                 use dxil_metal::native_dxbc::{Location, Resource};
+                if bindings.iter().any(|b| b.counter || b.atomic || b.comparison) {
+                    return ADMIT_ALWAYS;
+                }
                 needs_probe |= bindings.iter().any(|b| {
                     matches!(b.location, Location::Table { .. })
                         && matches!(

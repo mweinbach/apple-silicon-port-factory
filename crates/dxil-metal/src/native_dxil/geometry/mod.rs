@@ -20,6 +20,7 @@ mod codegen;
 mod legacy;
 mod ordered;
 pub(crate) use legacy::legacy;
+pub(in crate::native_dxil) use legacy::legacy_body;
 pub(in crate::native_dxil) use ordered::vertex as ordered_vertex;
 mod stream;
 pub(super) use stream::routed;

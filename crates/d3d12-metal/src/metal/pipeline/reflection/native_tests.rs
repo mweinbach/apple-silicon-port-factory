@@ -354,6 +354,9 @@ fn cube_access_requires_the_original_cube_declaration() {
     };
     let mut sh = native(ShaderStage::Fragment);
     sh.native_bindings = Some(NativeBindings::Dxbc(vec![Binding {
+        counter: false,
+        comparison: false,
+        atomic: false,
         filter_samplers: None,
         class: DescriptorRangeType::Srv,
         register: 7,
@@ -384,6 +387,9 @@ fn persisted_access_cannot_be_hidden_by_empty_or_disagreeing_declarations() {
     };
     let mut sh = native(ShaderStage::Fragment);
     sh.native_bindings = Some(NativeBindings::Dxbc(vec![Binding {
+        counter: false,
+        comparison: false,
+        atomic: false,
         filter_samplers: None,
         class: DescriptorRangeType::Uav,
         register: 2,

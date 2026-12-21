@@ -438,6 +438,11 @@ impl Check {
     }
 
     fn words(&self, slot: Option<&Slot>) -> bool {
+        if self.producer == dxil_metal::ShaderProducer::NativeDxbc
+            && !matches!(self.access.kind, Kind::Raw | Kind::Structured { .. })
+        {
+            return false;
+        }
         self.atomic_stage
             .as_ref()
             .is_some_and(|stage| self.access.uses_atomic_buffer_words(stage, slot))
@@ -886,7 +891,11 @@ impl Check {
                         (22, Some(5)) => !a.comparison && !a.sampled && a.texel_load,
                         _ => false,
                     };
-                    if self.producer != dxil_metal::ShaderProducer::NativeDxil
+                    if !matches!(
+                        self.producer,
+                        dxil_metal::ShaderProducer::NativeDxil
+                            | dxil_metal::ShaderProducer::NativeDxbc
+                    )
                         || !matches!(self.stage, ShaderStage::Compute | ShaderStage::Vertex | ShaderStage::Fragment)
                         || a.class != Class::Srv
                         || !a.read
@@ -897,7 +906,7 @@ impl Check {
                         || a.counter
                         || !supported
                     {
-                        return Err("D32S8 requires a native DXIL compute, vertex or fragment float depth read, depth comparison or unsigned stencil load".into());
+                        return Err("D32S8 requires a native compute, vertex or fragment float depth read, depth comparison or unsigned stencil load".into());
                     }
                     aliases.texture_from(owner, *mips, *slices, Mode::Read, origin);
                     return Ok(());

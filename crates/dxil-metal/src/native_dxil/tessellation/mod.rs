@@ -3,9 +3,11 @@
 //! See the adjacent README for the linked ABI and reproducible GPU tests.
 mod codegen;
 mod intrinsic;
+mod legacy;
 mod link;
 mod signature;
 
+pub(crate) use legacy::{legacy_domain, legacy_geometry, legacy_hull, legacy_vertex};
 pub use link::{check_link, Link};
 
 use super::{

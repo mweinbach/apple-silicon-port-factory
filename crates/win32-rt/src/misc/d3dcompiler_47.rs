@@ -1,4 +1,5 @@
-//! d3dcompiler_47.dll: HLSL preprocessing, runtime compilation (via DXC on macOS),
+//! d3dcompiler_47.dll: HLSL preprocessing, pure-Rust native SM 4/5 HLSL compilation
+//! (with optional DXC fallback on macOS for unsupported profiles/constructs),
 //! pure-Rust DXBC/DXIL COM shader reflection, DXBC blob part manipulation/stripping
 //! with retail MD5 re-signing, and structured disassembly.
 //!
@@ -11,6 +12,7 @@ mod compile;
 mod compress;
 mod dxbc;
 mod files;
+mod hlsl;
 mod linker;
 mod trace;
 pub(super) mod fx;
@@ -468,7 +470,10 @@ pub unsafe extern "win64" fn D3DCompile(
         return E_INVALIDARG;
     };
 
-    let preprocessed = match preproc::preprocess_hlsl_source(&src_str, &src_name, &defs, include) {
+    let rs_wrapped = hlsl::rootsig_sentinel_suffix(&target_str, &entry_str)
+        .map(|suffix| format!("{src_str}\n{suffix}\n"));
+    let src_for_preproc = rs_wrapped.as_deref().unwrap_or(&src_str);
+    let preprocessed = match preproc::preprocess_hlsl_source(src_for_preproc, &src_name, &defs, include) {
         Ok(s) => s,
         Err(err) => {
             if writable_blob(error_msgs) {

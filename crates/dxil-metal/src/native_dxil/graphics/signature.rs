@@ -51,6 +51,7 @@ impl Interface {
         Ok(Self {
             vertex,
             early_depth,
+            sample_mask: None,
             linked: None,
             standalone: None,
             inputs,

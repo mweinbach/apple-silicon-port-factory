@@ -14,6 +14,7 @@ pub mod registers;
 mod resource_msl;
 mod signature;
 mod stage;
+pub(crate) mod tess;
 mod tokens;
 mod typed;
 
@@ -82,6 +83,12 @@ pub struct Binding {
     pub location: Location,
     pub read: bool,
     pub write: bool,
+    /// Structured UAV accesses or declares an atomic counter word.
+    pub counter: bool,
+    /// Sampler or float SRV used for depth comparison sampling/gather.
+    pub comparison: bool,
+    /// Raw or structured UAV accessed by interlocked atomic instructions.
+    pub atomic: bool,
     /// s0..s15 used for ordinary samples of this float SRV. Some(0)
     /// proves loads, queries or gathers only. Older objects lack this
     /// proof and the corresponding signed half filter.
@@ -94,6 +101,7 @@ pub fn check_filter_links(rows: &[Binding]) -> Result<(), Error> {
     if !rows.iter().any(|b| b.filter_samplers.is_some()) {
         return Ok(());
     }
+    let mut seen = 0u16;
     let mut samplers = 0u16;
     for b in rows
         .iter()
@@ -106,11 +114,14 @@ pub fn check_filter_links(rows: &[Binding]) -> Result<(), Error> {
             || b.resource != Resource::Sampler
             || !b.read
             || b.write
-            || samplers & bit != 0
+            || seen & bit != 0
         {
             return Err(Error::Invalid("invalid DXBC sampler row".into()));
         }
-        samplers |= bit;
+        seen |= bit;
+        if !b.comparison {
+            samplers |= bit;
+        }
     }
     for b in rows {
         if b.filter_samplers.is_some() != b.float_image()
@@ -175,7 +186,10 @@ impl std::error::Error for Error {}
 // Leave missing topology and patch linkage unresolved. An explicit name
 // still selects exactly the requested ABI.
 fn entry_name(stage: crate::ShaderStage, opts: &crate::CompileOptions) -> &str {
-    use crate::{native_dxil::geometry, InputTopology, ShaderStage};
+    use crate::{
+        native_dxil::{geometry, tessellation},
+        InputTopology, ShaderStage,
+    };
     if let Some(name) = &opts.metal_function_name {
         return name;
     }
@@ -183,11 +197,20 @@ fn entry_name(stage: crate::ShaderStage, opts: &crate::CompileOptions) -> &str {
         if stage == ShaderStage::Geometry {
             return geometry::MESH_ENTRY;
         }
-        if stage == ShaderStage::Vertex
-            && opts.stage_in_mode == StageInMode::SeparateFunction
-            && matches!(opts.input_topology, Some(InputTopology::Point | InputTopology::Line | InputTopology::Triangle))
-        {
-            return geometry::OBJECT_ENTRY;
+        if stage == ShaderStage::Hull {
+            return tessellation::OBJECT_ENTRY;
+        }
+        if stage == ShaderStage::Domain {
+            return tessellation::DOMAIN_ENTRY;
+        }
+        if stage == ShaderStage::Vertex && opts.stage_in_mode == StageInMode::SeparateFunction {
+            match opts.input_topology {
+                Some(InputTopology::Point | InputTopology::Line | InputTopology::Triangle) => {
+                    return geometry::OBJECT_ENTRY;
+                }
+                Some(InputTopology::Patch) => return tessellation::VERTEX_ENTRY,
+                Some(InputTopology::Undefined) | None => {}
+            }
         }
     }
     "port_dxbc_main"
@@ -214,7 +237,9 @@ pub fn translate_with_profile(
     {
         return Err(Error::Invalid(format!("invalid Metal entry identifier {entry:?}")));
     }
-    if p.stage == crate::ShaderStage::Geometry || opts.geometry_tessellation_emulation {
+    if matches!(p.stage, crate::ShaderStage::Geometry | crate::ShaderStage::Hull | crate::ShaderStage::Domain)
+        || opts.geometry_tessellation_emulation
+    {
         if opts.sample_mask.is_some() {
             return Err(Error::Unsupported("sample mask on linked pre-raster stage".into()));
         }
@@ -230,10 +255,22 @@ fn decode(req: &CompileRequest<'_>, register_body: bool) -> Result<(ir::Program,
     if !matches!(req.entry_point, None | Some("main")) {
         return Err(Error::Invalid("legacy bytecode has one implicit entry (main)".into()));
     }
-    let register_body = register_body || stage == ShaderStage::Geometry
-        || (stage == ShaderStage::Vertex && req.options.geometry_tessellation_emulation
-            && entry_name(stage, req.options) == crate::native_dxil::geometry::OBJECT_ENTRY);
-    if (register_body && !matches!(stage, ShaderStage::Vertex | ShaderStage::Geometry))
+    let register_body = register_body
+        || stage == ShaderStage::Geometry
+        || (matches!(stage, ShaderStage::Hull | ShaderStage::Domain)
+            && req.options.geometry_tessellation_emulation)
+        || (stage == ShaderStage::Vertex
+            && req.options.geometry_tessellation_emulation
+            && matches!(
+                entry_name(stage, req.options),
+                crate::native_dxil::geometry::OBJECT_ENTRY
+                    | crate::native_dxil::tessellation::VERTEX_ENTRY
+            ));
+    if (register_body
+        && !matches!(
+            stage,
+            ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Hull | ShaderStage::Domain
+        ))
         || (!register_body && !matches!(stage, ShaderStage::Compute | ShaderStage::Vertex | ShaderStage::Fragment))
     {
         tokens::instructions(&words)?;

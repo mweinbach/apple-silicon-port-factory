@@ -6,10 +6,30 @@ Use `PORT_SHADER_COMPILER=msc` for reference runs and `prefer-native` to
 explicitly allow mixed compilation on macOS. Historical results below
 describe the tested revisions, including workloads where MSC was faster.
 
-Known limits include native DXBC structured UAV counters and hull/domain
-tessellation, and partial sample masks on native graphics pipelines. The
-negative tests check that these requests fail. They provide no evidence of
-successful playback. Runtime HLSL source compilation still uses DXC.
+Native DXBC supports compute, vertex and fragment structured UAV counters
+(`dcl_uav_structured_opc`, `imm_atomic_alloc`, `imm_atomic_consume`, helper-lane
+guarded in fragment shaders; root descriptors are disallowed by D3D12, linked
+GS/HS/DS counters are rejected, and 256-byte NVAPI-ambiguous counter strides
+remain declined), device-scope and value-returning SM 5.0 raw/structured UAV and
+TGSM atomics, full compute `sync` barrier scopes, `ddx_fine`/`ddy_fine`, depth
+comparison sampling/gather (`sample_c`, `sample_c_lz`, `gather4_c`,
+`gather4_po_c`), indexable `x#` temporary arrays, and SM 5.0 hull/domain
+tessellation (plus legacy VS/GS tessellation stages) across both `Full` and
+compact/multi-patch compact layouts with non-counter HS/DS UAVs. Native graphics
+pipelines support static partial sample masks across DXIL (including composition
+with explicit `SV_Coverage`), DXBC, null-PS pipelines (including geometry,
+tessellation and mesh), and single-sample raster-order views (ROVs) when
+`SampleMask & 1 == 0`. Runtime HLSL source compilation (`D3DCompile`,
+`D3DCompile2`, `D3DCompileFromFile`) uses a built-in pure-Rust compiler on macOS
+and iOS (when not sealed) supporting SM 4.0/4.1/5.0 VS/PS/GS/HS/DS/CS,
+`rootsig_1_0`/`1_1`, embedded `[RootSignature]`, dynamically-indexed local
+arrays (`x#`), comparison sampling, fine derivatives, all six memory barriers,
+all nine `Interlocked*` intrinsics (including original-value output and
+`RWByteAddressBuffer` methods), and compute/vertex/pixel UAV counters. Profiles
+and constructs outside that subset (SM 6.x DXIL emission, `lib_*` /
+`ID3D11Linker` / `D3DLoadModule`, SM 1–3, SM 5.1 register spaces, IEEE `double`,
+and HLSL SM 4/5-disallowed recursion) fail honestly or fall back to optional DXC
+on macOS unless `PORT_HLSL_COMPILER=native` is set.
 
 Keep the previous signed package and caches until a candidate passes cold
 preparation, a fresh cache-only launch and representative gameplay. Verify

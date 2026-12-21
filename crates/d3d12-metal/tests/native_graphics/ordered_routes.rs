@@ -97,10 +97,7 @@ fn build(both: bool, read_only: bool, check: bool) -> Result<GraphicsPipeline, S
             .contains("single-sample"));
         d.sample_count = 1;
         d.sample_mask = 0;
-        assert!(preflight_native_graphics(&d)
-            .unwrap_err()
-            .to_string()
-            .contains("partial sample mask"));
+        preflight_native_graphics(&d).unwrap();
         d.sample_mask = !0;
         d.topology_type = topology_type::LINE;
         assert!(preflight_native_graphics(&d)

@@ -818,6 +818,22 @@ fn compile(
             "raster order through an emulated pre-raster stage",
         ));
     }
+    let static_sample_mask = if stage == ShaderStage::Fragment {
+        opts.sample_mask.filter(|&m| m != u32::MAX)
+    } else {
+        None
+    };
+    if ordered && static_sample_mask.is_some_and(|m| m != 0) {
+        return Err(unsupported(
+            "raster order requires single-sample coverage (sample_mask 0 or 1)",
+        ));
+    }
+    if stage == ShaderStage::Fragment {
+        ir.graphics
+            .as_mut()
+            .ok_or_else(|| invalid("missing pixel interface"))?
+            .sample_mask = static_sample_mask;
+    }
     if let Some(targets) = opts.native_fragment {
         crate::fragment::validate(&targets, opts.int_rt_mask).map_err(invalid)?;
         ir.graphics
@@ -889,6 +905,7 @@ fn compile(
         && stage == ShaderStage::Fragment
         && !ordered_routing
         && !opts.geometry_tessellation_emulation
+        && static_sample_mask.is_none()
     {
         indexed::draw::visibility::derive(&ir, &plan, function_name, &mut optimizations)
     } else {
@@ -908,6 +925,7 @@ fn compile(
         && stage == ShaderStage::Fragment
         && !ordered_routing
         && !opts.geometry_tessellation_emulation
+        && static_sample_mask.is_none()
     {
         indexed::draw::prepared::emit(
             &mut msl,

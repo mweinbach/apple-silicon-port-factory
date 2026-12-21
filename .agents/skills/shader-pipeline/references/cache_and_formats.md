@@ -42,5 +42,5 @@ and `_46`), which is now a full native implementation (zero `stub!` calls, works
 |---|---|---|
 | Optional reference Metal Shader Converter 4.0.1 (`libmetalirconverter.dylib`) | `./scripts/install_metal_shader_converter.sh` (`~/.local/opt/metal-shaderconverter`) | `METAL_IRCONVERTER_DYLIB` |
 | Optional reference FXC SM 4/5 → DXIL (`libdxilconv.dylib`) | `crates/dxil-metal/tools/dxilconv/build.sh` (`~/.local/lib`) | `AW2_DXILCONV` |
-| DXC (`libdxcompiler.dylib`, runtime `D3DCompile`) | Built alongside DirectXShaderCompiler or Homebrew | `DXC_DYLIB` |
+| Optional DXC (`libdxcompiler.dylib`, runtime `D3DCompile` fallback outside native SM 4/5 + `rootsig_1_0`/`1_1` subset & `ID3D11Linker`) | Built alongside DirectXShaderCompiler or Homebrew (disabled by `PORT_HLSL_COMPILER=native`) | `DXC_DYLIB` |
 | Xcode Metal Toolchain (offline SPIR-V/WGSL → `.metallib`) | `xcodebuild -downloadComponent MetalToolchain` | — |

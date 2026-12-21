@@ -394,6 +394,11 @@ pub fn declarations_cover_native_bindings(resources: &[PsvResource], sh: &Compil
     // unknown kind widens tracking until its correspondence is established.
     match (&sh.native_bindings, sh.producer) {
         (Some(NativeBindings::Dxbc(bindings)), ShaderProducer::NativeDxbc) => bindings.iter().all(|b| {
+            // The additional writable counter texture can live in a separate
+            // allocation. A structured declaration cannot narrow its hazards.
+            if b.counter {
+                return false;
+            }
             (!b.write || b.class == DescriptorRangeType::Uav)
                 && resources.iter().any(|r| {
                     covers(r, b.class, 0, b.register)
@@ -1261,6 +1266,11 @@ fn native_compat_reflection(
         Some(NativeBindings::Dxbc(bindings)) => {
             use dxil_metal::native_dxbc::{Location, Resource};
             for b in bindings {
+                if b.counter {
+                    ru |= 4;
+                    heap_unused = false;
+                    used_ok = false;
+                }
                 match b.resource {
                     Resource::Sampler => continue,
                     Resource::ConstantBuffer { .. } => {

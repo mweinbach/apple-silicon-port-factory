@@ -1,4 +1,6 @@
-//! HLSL compiler backend (macOS: `libdxcompiler.dylib` + `dxc` CLI fallback).
+//! HLSL compiler backend: pure-Rust native SM 4/5 DXBC compiler first on all
+//! platforms, with optional DXC (`libdxcompiler.dylib` / `dxc` CLI) fallback on
+//! macOS when a profile or construct is outside the native subset.
 
 pub(super) struct CompileOutcome {
     pub(super) bytecode: Vec<u8>,
@@ -437,26 +439,24 @@ mod dxc_backend {
         }
     }
 
+    fn find_dxc_bin() -> Option<PathBuf> {
+        for cand in candidate_dxc_bins() {
+            if cand.components().count() == 1 || cand.is_file() {
+                if Command::new(&cand).arg("--version").output().is_ok() {
+                    return Some(cand);
+                }
+            }
+        }
+        None
+    }
+
     fn compile_via_cli(
+        bin: &Path,
         source: &str,
         entrypoint: &str,
         profile: &str,
         flags1: u32,
     ) -> Result<CompileOutcome, String> {
-        let mut dxc_bin: Option<PathBuf> = None;
-        for cand in candidate_dxc_bins() {
-            if cand.components().count() == 1 || cand.is_file() {
-                if Command::new(&cand).arg("--version").output().is_ok() {
-                    dxc_bin = Some(cand);
-                    break;
-                }
-            }
-        }
-        let Some(bin) = dxc_bin else {
-            return Err(
-                "No HLSL compiler available (libdxcompiler.dylib and dxc CLI not found)".to_string(),
-            );
-        };
 
         let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
@@ -472,7 +472,7 @@ mod dxc_backend {
         args.push(out_path.to_string_lossy().into_owned());
         args.push(in_path.to_string_lossy().into_owned());
 
-        let output = Command::new(&bin).args(&args).output();
+        let output = Command::new(bin).args(&args).output();
         let _ = std::fs::remove_file(&in_path);
 
         match output {
@@ -512,18 +512,13 @@ mod dxc_backend {
         }
     }
 
-    pub(super) fn compile_hlsl(
+    pub(super) fn try_compile_hlsl(
         source: &str,
         source_name: &str,
         entrypoint: &str,
         target: &str,
         flags1: u32,
-    ) -> Result<CompileOutcome, String> {
-        if dxil_metal::precompiled::sealed() {
-            return Err(format!(
-                "runtime HLSL compilation is unavailable in this precompiled app ({entrypoint}, {target}). Use a development build for this shader path"
-            ));
-        }
+    ) -> Option<Result<CompileOutcome, String>> {
         let profile = upgrade_target_profile(target);
         // A drive-qualified positional argument makes macOS DXC try to open
         // the Windows path on the host, even though we supplied a DxcBuffer.
@@ -540,25 +535,15 @@ mod dxc_backend {
             (source, source_name)
         };
         if let Some(lib) = load_dxc_lib() {
-            compile_via_dylib(lib, source, source_name, entrypoint, &profile, flags1)
+            Some(compile_via_dylib(lib, source, source_name, entrypoint, &profile, flags1))
+        } else if let Some(bin) = find_dxc_bin() {
+            Some(compile_via_cli(&bin, source, entrypoint, &profile, flags1))
         } else {
-            compile_via_cli(source, entrypoint, &profile, flags1)
+            None
         }
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub(super) fn compile_hlsl_platform(
-    _source: &str,
-    _source_name: &str,
-    _entrypoint: &str,
-    _target: &str,
-    _flags1: u32,
-) -> Result<CompileOutcome, String> {
-    Err("Runtime HLSL compilation via DXC is unavailable on this platform".to_string())
-}
-
-#[cfg(target_os = "macos")]
 pub(super) fn compile_hlsl_platform(
     source: &str,
     source_name: &str,
@@ -566,7 +551,37 @@ pub(super) fn compile_hlsl_platform(
     target: &str,
     flags1: u32,
 ) -> Result<CompileOutcome, String> {
-    dxc_backend::compile_hlsl(source, source_name, entrypoint, target, flags1)
+    if dxil_metal::precompiled::sealed() {
+        return Err(format!(
+            "runtime HLSL compilation is unavailable in this precompiled app ({entrypoint}, {target}). Use a development build for this shader path"
+        ));
+    }
+    match super::hlsl::compile(source, source_name, entrypoint, target, flags1) {
+        Ok(outcome) => Ok(outcome),
+        Err(super::hlsl::HlslError::Diagnostic(msg)) => Err(msg),
+        Err(super::hlsl::HlslError::Unsupported(reason)) => {
+            #[cfg(target_os = "macos")]
+            {
+                if std::env::var("PORT_HLSL_COMPILER").as_deref() == Ok("native") {
+                    return Err(format!(
+                        "unsupported by native HLSL compiler ({reason}); PORT_HLSL_COMPILER=native disables optional DXC fallback"
+                    ));
+                }
+                if let Some(res) = dxc_backend::try_compile_hlsl(source, source_name, entrypoint, target, flags1) {
+                    return res;
+                }
+                Err(format!(
+                    "unsupported by native HLSL compiler ({reason}); optional DXC (libdxcompiler.dylib / dxc) not found"
+                ))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err(format!(
+                    "unsupported by native HLSL compiler ({reason}); optional DXC is unavailable on this platform"
+                ))
+            }
+        }
+    }
 }
 
 
