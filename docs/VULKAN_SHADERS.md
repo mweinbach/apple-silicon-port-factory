@@ -29,9 +29,11 @@
 > and GPU-clamped `StorageModePrivate` `vkCmdDrawMeshTasksIndirectCountEXT`;
 > the standalone `vulkan-mesh/v1` API remains strict), and linked multi-stage
 > Vulkan pipelines (`VulkanRecipe::{Geometry, Tessellation, TessellationGeometry,
-> RayTracing}` via `NativeBindings::VulkanProgram`): geometry shaders
-> (`VS + GS + FS?` with GPU vertex unpacking and indirect draws), tessellation
-> shaders (`VS + TCS + TES + FS?` with `equal_spacing`, `fractional_even_spacing`,
+> `RayTracing}` via `NativeBindings::VulkanProgram`): geometry shaders
+> (`VS + GS + FS?` with GPU vertex unpacking, non-uniform SIMD-packed expansion
+> via `dispatchThreads`, and deterministic parallel prefix-scan compaction into a
+> single submission-ordered indirect draw), tessellation shaders
+> (`VS + TCS + TES + FS?` with `equal_spacing`, `fractional_even_spacing`,
 > and `fractional_odd_spacing`, Naga VS-to-compute lowering, dynamic
 > `vkCmdSetPatchControlPointsEXT`, fragment descriptor arrays bound through
 > `MTLResidencySet`s, and an `MTLSharedEvent`-synchronized Metal 3
@@ -39,12 +41,24 @@
 > patch tessellation), combined tessellation + geometry pipelines
 > (`VS + TCS + TES + GS + FS?`, executed purely on Metal 4 via
 > `equal_spacing` / `fractional_even_spacing` / `fractional_odd_spacing`
-> triangle/quad GPU tessellation, a compute `pf_tess_evaluate_cs_*` evaluation
-> kernel preserving Vulkan clip-space Y, and downstream `[G, F?]` expansion), and
-> `VK_KHR_ray_tracing_pipeline` (`vkCreateRayTracingPipelinesKHR`,
-> `vkGetRayTracingShaderGroupHandlesKHR`, `vkCmdTraceRaysKHR`, and
-> `vkCmdTraceRaysIndirectKHR` including `StorageModePrivate` SBTs and indirect
-> buffers). When unsealed, `pipelineStatisticsQuery` is `VK_TRUE` and
+> triangle/quad GPU tessellation, a 256-wide SIMD/threadgroup exclusive prefix
+> scan, a zero-stall GPU-indirect path when worst-case output fits the
+> per-generation inline scratch budget, a compute `pf_tess_evaluate_cs_*`
+> evaluation kernel preserving Vulkan clip-space Y, SIMD-packed `[G, F?]`
+> expansion, and single-draw compaction), and `VK_KHR_ray_tracing_pipeline`
+> (`vkCreateRayTracingPipelinesKHR`, `vkGetRayTracingShaderGroupHandlesKHR`,
+> `vkCmdTraceRaysKHR`, and `vkCmdTraceRaysIndirectKHR` including
+> `StorageModePrivate` SBTs and indirect buffers, dispatched as coherent 2D
+> tiles via `dispatchThreads` / `dispatchThreadsWithIndirectBuffer`, with
+> recursion depth specialized to `maxPipelineRayRecursionDepth` up to `3` on
+> `Apple7`/`Apple8` and `8` on `Apple9+` via `translate_groups_with_depth`).
+> Shared per-generation tuning lives in `metal_core::AppleGpuProfile` (covering
+> `Apple7`–`Apple11+`: mesh-grid ceilings, preferred task/mesh workgroup sizes,
+> SIMD-aligned 1D utility widths, geometry expansion widths, coherent 2D ray
+> tiles, ray recursion cap, and inline tessellation scratch budgets), alongside
+> `MTL4ComputePipelineDescriptor` static threadgroup / SIMD-width / non-ICB
+> hints (`port-factory/vulkan-pso/v2`, `port-factory/vulkan-program-pso/v2`) and
+> parallel atomic pipeline-statistics kernels behind a single trailing barrier. When unsealed, `pipelineStatisticsQuery` is `VK_TRUE` and
 > `VK_QUERY_TYPE_PIPELINE_STATISTICS` supports all 11 core counters (`0x07FF`):
 > bits 0–5 and 8–10 via exact GPU/draw-observable counters (`IA_VERTICES`,
 > `IA_PRIMITIVES`, `VS_INVOCATIONS`, `GS_INVOCATIONS`, `GS_PRIMITIVES`,
@@ -72,8 +86,9 @@
 > writes to reads, while `coherent(device)` and `atomic_*` buffers read `0`);
 > `Apple7`/`Apple8` stay capped at a 1024-threadgroup mesh grid; and individual
 > linked GS/TS/RT stages remain subject to the `dxil-metal::vulkan_shader::program`
-> `v1` compiler subsets (with `fractional_even`/`fractional_odd` limited to the
-> Vulkan pipeline entry point; standalone `tessellation::translate` stays strict). The `PORT_VULKAN_SHADER_MODE` options below apply only to
+> `v1` compiler subsets (with `fractional_even`/`fractional_odd` and depth `0..=8`
+> limited to the Vulkan pipeline entry points; standalone `tessellation::translate`
+> and `ray::translate_groups` stay strict at `equal_spacing` and depth `3`). The `PORT_VULKAN_SHADER_MODE` options below apply only to
 > the optional external MoltenVK driver path.
 
 The Windows `vulkan-1.dll` bridge can process the guest's own SPIR-V at

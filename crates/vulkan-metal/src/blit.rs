@@ -254,15 +254,21 @@ kernel void vk_clamp_mesh_indirect(constant vk_clamp_mesh_indirect_params& p [[b
 struct vk_patch_ray_indirect_params {
     ulong indirect_addr; // 0 => use inline_grid
     ulong args_addr;
-    ulong out_grid_addr; // optional 3*u32 indirect dispatch buffer (0 => skip)
+    ulong out_grid_addr; // 6*u32 MTLDispatchThreadsIndirectArguments (0 => skip)
     ulong rgen_addr;     // optional SBT entry address for multi-raygen selection (0 => always active)
     uint  want_group;
     uint  inline_x;
     uint  inline_y;
     uint  inline_z;
+    uint  tile_x;
+    uint  tile_y;
+    uint  max_tg;
+    uint  _pad;
 };
 
-kernel void vk_patch_ray_indirect(constant vk_patch_ray_indirect_params& p [[buffer(0)]]) {
+kernel void vk_patch_ray_indirect(constant vk_patch_ray_indirect_params& p [[buffer(0)]],
+                                  uint gid [[thread_position_in_grid]]) {
+    if (gid != 0u) return;
     uint gx = p.inline_x;
     uint gy = p.inline_y;
     uint gz = p.inline_z;
@@ -288,6 +294,34 @@ kernel void vk_patch_ray_indirect(constant vk_patch_ray_indirect_params& p [[buf
         og[0] = gx;
         og[1] = gy;
         og[2] = gz;
+        if (gx == 0u || gy == 0u || gz == 0u) {
+            og[3] = 1u;
+            og[4] = 1u;
+            og[5] = 1u;
+        } else {
+            uint max_t = metal::max(p.max_tg, 1u);
+            uint tx = metal::max(p.tile_x, 1u);
+            uint ty = metal::max(p.tile_y, 1u);
+            if (gy == 1u && gz == 1u) {
+                tx = metal::min(gx, metal::max(1u, metal::min(max_t, tx * ty)));
+                ty = 1u;
+            } else {
+                while (tx * ty > max_t && (tx > 1u || ty > 1u)) {
+                    if (tx >= ty && tx > 1u) tx = metal::max(tx >> 1u, 1u);
+                    else ty = metal::max(ty >> 1u, 1u);
+                }
+                while (ty > gy && ty > 1u) {
+                    uint ny = metal::max(ty >> 1u, 1u);
+                    if (tx < gx && (tx << 1u) * ny <= max_t) tx <<= 1u;
+                    ty = ny;
+                }
+                tx = metal::clamp(tx, 1u, gx);
+                ty = metal::clamp(ty, 1u, gy);
+            }
+            og[3] = tx;
+            og[4] = ty;
+            og[5] = 1u;
+        }
     }
 }
 
@@ -784,25 +818,164 @@ kernel void vk_tess_count(constant vk_tess_count_params& p [[buffer(0)]],
     reinterpret_cast<device uint*>(p.counts_addr)[pid] = t;
 }
 
-kernel void vk_tess_prefix(constant vk_tess_count_params& p [[buffer(0)]]) {
-    const device uint* counts = reinterpret_cast<const device uint*>(p.counts_addr);
-    device uint* offsets = reinterpret_cast<device uint*>(p.offsets_addr);
-    uint running = 0u;
-    uint overflow = 0u;
-    for (uint i = 0u; i < p.patch_count; ++i) {
-        offsets[i] = running;
-        uint c = counts[i];
-        if (0xFFFFFFFFu - running < c) {
-            overflow = 1u;
-            running = 0xFFFFFFFFu;
-        } else {
-            running += c;
+struct vk_scan_params {
+    ulong src_addr;
+    ulong dst_addr;
+    ulong sums_addr;
+    ulong totals_addr; // optional uint[2] { total, overflow } (must start zeroed)
+    ulong count_addr;  // optional indirect u32 count (0 => use count)
+    uint  count;
+    uint  count_mul;
+    uint  src_stride;
+    uint  is_top;
+};
+
+// Deterministic 256-wide (8 x 32-lane SIMD) exact exclusive prefix scan with u32 overflow tracking.
+kernel void vk_scan_blocks(constant vk_scan_params& p [[buffer(0)]],
+                           uint gid [[thread_position_in_grid]],
+                           uint lid [[thread_position_in_threadgroup]],
+                           uint bid [[threadgroup_position_in_grid]]) {
+    uint n = (p.count_addr != 0ul)
+        ? (reinterpret_cast<const device uint*>(p.count_addr)[0] * p.count_mul)
+        : p.count;
+    uint v = (gid < n)
+        ? reinterpret_cast<const device uint*>(p.src_addr)[ulong(gid) * ulong(p.src_stride)]
+        : 0u;
+    uint hi_v = v >> 16u;
+    uint lo_v = v & 0xFFFFu;
+    ulong sg_total = (ulong(metal::simd_sum(hi_v)) << 16ul) + ulong(metal::simd_sum(lo_v));
+    uint hi_ex = metal::simd_prefix_exclusive_sum(hi_v);
+    uint lo_ex = metal::simd_prefix_exclusive_sum(lo_v);
+    threadgroup ulong tg_sums[8];
+    threadgroup ulong tg_offs[8];
+    uint lane = lid & 31u;
+    uint sg = lid >> 5u;
+    if (lane == 0u) tg_sums[sg] = sg_total;
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    if (lid == 0u) {
+        ulong acc = 0ul;
+        for (uint i = 0u; i < 8u; ++i) {
+            tg_offs[i] = acc;
+            acc += tg_sums[i];
+        }
+        bool ov = acc > 0xFFFFFFFFul;
+        uint sat = ov ? 0xFFFFFFFFu : uint(acc);
+        if (p.sums_addr != 0ul) {
+            reinterpret_cast<device uint*>(p.sums_addr)[bid] = sat;
+        }
+        if (p.totals_addr != 0ul) {
+            device metal::atomic_uint* tot =
+                reinterpret_cast<device metal::atomic_uint*>(p.totals_addr);
+            if (p.is_top != 0u && bid == 0u) {
+                metal::atomic_store_explicit(&tot[0], sat, metal::memory_order_relaxed);
+            }
+            if (ov) {
+                metal::atomic_fetch_or_explicit(&tot[1], 1u, metal::memory_order_relaxed);
+            }
         }
     }
-    device uint* totals = reinterpret_cast<device uint*>(p.totals_addr);
-    totals[0] = running;
-    totals[1] = overflow;
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    if (gid < n) {
+        ulong local_ex = (ulong(hi_ex) << 16ul) + ulong(lo_ex) + tg_offs[sg];
+        reinterpret_cast<device uint*>(p.dst_addr)[gid] =
+            (local_ex > 0xFFFFFFFFul) ? 0xFFFFFFFFu : uint(local_ex);
+    }
 }
+
+struct vk_scan_add_params {
+    ulong dst_addr;
+    ulong block_offs_addr;
+    ulong totals_addr;
+    ulong count_addr;
+    uint  count;
+    uint  count_mul;
+};
+
+kernel void vk_scan_add(constant vk_scan_add_params& p [[buffer(0)]],
+                        uint gid [[thread_position_in_grid]],
+                        uint bid [[threadgroup_position_in_grid]]) {
+    if (bid == 0u) return;
+    uint n = (p.count_addr != 0ul)
+        ? (reinterpret_cast<const device uint*>(p.count_addr)[0] * p.count_mul)
+        : p.count;
+    if (gid >= n) return;
+    ulong add = ulong(reinterpret_cast<const device uint*>(p.block_offs_addr)[bid]);
+    device uint* dst = reinterpret_cast<device uint*>(p.dst_addr);
+    ulong sum = ulong(dst[gid]) + add;
+    if (sum > 0xFFFFFFFFul) {
+        dst[gid] = 0xFFFFFFFFu;
+        if (p.totals_addr != 0ul) {
+            metal::atomic_fetch_or_explicit(
+                reinterpret_cast<device metal::atomic_uint*>(p.totals_addr) + 1u,
+                1u,
+                metal::memory_order_relaxed);
+        }
+    } else {
+        dst[gid] = uint(sum);
+    }
+}
+
+struct vk_geom_compact_params {
+    ulong draws_addr;
+    ulong offsets_addr;
+    ulong src_idx_addr;
+    ulong dst_idx_addr;
+    ulong totals_addr;
+    ulong compact_draw_addr; // 4*u32 MTLDrawPrimitivesIndirectArguments
+    ulong clip_ind_addr;     // optional 3*u32 MTLDispatchThreadgroupsIndirectArguments
+    ulong count_addr;        // optional indirect primitive count (0 => use threads)
+    uint  threads;
+    uint  count_mul;
+    uint  out_arity;
+    uint  clip_tg;
+};
+
+kernel void vk_geom_compact(constant vk_geom_compact_params& p [[buffer(0)]],
+                            uint gid [[thread_position_in_grid]]) {
+    uint n = (p.count_addr != 0ul)
+        ? (reinterpret_cast<const device uint*>(p.count_addr)[0] * p.count_mul)
+        : p.threads;
+    if (gid == 0u) {
+        uint tv = reinterpret_cast<const device uint*>(p.totals_addr)[0];
+        device uint* cd = reinterpret_cast<device uint*>(p.compact_draw_addr);
+        cd[0] = tv;
+        cd[1] = 1u;
+        cd[2] = 0u;
+        cd[3] = 0u;
+        if (p.clip_ind_addr != 0ul && p.out_arity != 0u) {
+            uint tp = tv / p.out_arity;
+            uint tg = metal::max(p.clip_tg, 1u);
+            device uint* ci = reinterpret_cast<device uint*>(p.clip_ind_addr);
+            ci[0] = (tp + tg - 1u) / tg;
+            ci[1] = 1u;
+            ci[2] = 1u;
+        }
+    }
+    if (gid >= n) return;
+    const device uint* d = reinterpret_cast<const device uint*>(p.draws_addr) + ulong(gid) * 6ul;
+    uint cnt = d[0];
+    if (cnt == 0u) return;
+    uint src_off = d[2];
+    uint dst_off = reinterpret_cast<const device uint*>(p.offsets_addr)[gid];
+    const device uint* src = reinterpret_cast<const device uint*>(p.src_idx_addr) + ulong(src_off);
+    device uint* dst = reinterpret_cast<device uint*>(p.dst_idx_addr) + ulong(dst_off);
+    for (uint i = 0u; i < cnt; ++i) {
+        dst[i] = src[i];
+    }
+}
+
+struct vk_tess_prepare_indirect_params {
+    ulong totals_addr;
+    ulong eval_params_addr;
+    ulong eval_ind_addr;   // 3*u32 MTLDispatchThreadgroupsIndirectArguments (tg=64)
+    ulong expand_ind_addr; // optional 6*u32 MTLDispatchThreadsIndirectArguments
+    ulong clip_ind_addr;   // optional 3*u32 MTLDispatchThreadgroupsIndirectArguments (tg=util_tg)
+    ulong pstats_dst;      // optional active pipeline-stats query slot base
+    uint  invocations;
+    uint  geom_tg;
+    uint  util_tg;
+    uint  write_pstats;
+};
 
 struct vk_tess_emit_params {
     ulong factors_addr;
@@ -923,15 +1096,81 @@ kernel void vk_tess_emit(constant vk_tess_emit_params& p [[buffer(0)]],
     }
 }
 
+static inline void vk_atomic_add64(device metal::atomic_uint* c, uint v) {
+    if (v == 0u) return;
+    uint prev = metal::atomic_fetch_add_explicit(&c[0], v, metal::memory_order_relaxed);
+    if (prev > 0xFFFFFFFFu - v) {
+        metal::atomic_fetch_add_explicit(&c[1], 1u, metal::memory_order_relaxed);
+    }
+}
+
+static inline void vk_atomic_add64_u64(device metal::atomic_uint* c, ulong v) {
+    uint lo = uint(v);
+    uint hi = uint(v >> 32ul);
+    if (lo != 0u) {
+        uint prev = metal::atomic_fetch_add_explicit(&c[0], lo, metal::memory_order_relaxed);
+        if (prev > 0xFFFFFFFFu - lo) hi += 1u;
+    }
+    if (hi != 0u) {
+        metal::atomic_fetch_add_explicit(&c[1], hi, metal::memory_order_relaxed);
+    }
+}
+
+static inline ulong vk_simd_sum_u64(ulong v) {
+    ulong s0 = ulong(metal::simd_sum(uint(v & 0xFFFFul)));
+    ulong s1 = ulong(metal::simd_sum(uint((v >> 16ul) & 0xFFFFul)));
+    ulong s2 = ulong(metal::simd_sum(uint((v >> 32ul) & 0xFFFFul)));
+    ulong s3 = ulong(metal::simd_sum(uint((v >> 48ul) & 0xFFFFul)));
+    return s0 + (s1 << 16ul) + (s2 << 32ul) + (s3 << 48ul);
+}
+
+kernel void vk_tess_prepare_indirect(constant vk_tess_prepare_indirect_params& p [[buffer(0)]],
+                                     uint gid [[thread_position_in_grid]]) {
+    if (gid != 0u) return;
+    uint tt = reinterpret_cast<const device uint*>(p.totals_addr)[0];
+    uint tv = tt * 3u;
+    reinterpret_cast<device uint*>(p.eval_params_addr)[6] = tv; // TessEvalParams.vertex_count
+    device uint* ei = reinterpret_cast<device uint*>(p.eval_ind_addr);
+    ei[0] = (tv + 63u) / 64u;
+    ei[1] = 1u;
+    ei[2] = 1u;
+    if (p.expand_ind_addr != 0ul) {
+        uint gt = tt * p.invocations;
+        uint gtg = (gt == 0u) ? 1u : metal::min(gt, metal::max(p.geom_tg, 1u));
+        device uint* xi = reinterpret_cast<device uint*>(p.expand_ind_addr);
+        xi[0] = gt;
+        xi[1] = 1u;
+        xi[2] = 1u;
+        xi[3] = gtg;
+        xi[4] = 1u;
+        xi[5] = 1u;
+    }
+    if (p.clip_ind_addr != 0ul) {
+        uint utg = metal::max(p.util_tg, 1u);
+        device uint* ci = reinterpret_cast<device uint*>(p.clip_ind_addr);
+        ci[0] = (tt + utg - 1u) / utg;
+        ci[1] = 1u;
+        ci[2] = 1u;
+    }
+    if (p.write_pstats != 0u && p.pstats_dst != 0ul) {
+        device metal::atomic_uint* dst =
+            reinterpret_cast<device metal::atomic_uint*>(p.pstats_dst);
+        vk_atomic_add64(dst + 3u * 2u, tt * p.invocations);
+        vk_atomic_add64(dst + 9u * 2u, tv);
+    }
+}
+
 struct vk_pstats_const_params {
     ulong dst;
     ulong d[11];
 };
 
-kernel void vk_pstats_add_const(constant vk_pstats_const_params& p [[buffer(0)]]) {
-    device ulong* dst = reinterpret_cast<device ulong*>(p.dst);
+kernel void vk_pstats_add_const(constant vk_pstats_const_params& p [[buffer(0)]],
+                                uint gid [[thread_position_in_grid]]) {
+    if (gid != 0u) return;
+    device metal::atomic_uint* dst = reinterpret_cast<device metal::atomic_uint*>(p.dst);
     for (uint i = 0u; i < 11u; ++i) {
-        if (p.d[i] != 0ul) dst[i] += p.d[i];
+        if (p.d[i] != 0ul) vk_atomic_add64_u64(dst + i * 2u, p.d[i]);
     }
 }
 
@@ -944,23 +1183,30 @@ struct vk_pstats_indirect_draw_params {
     uint  clip;
 };
 
-kernel void vk_pstats_add_indirect_draw(constant vk_pstats_indirect_draw_params& p [[buffer(0)]]) {
-    ulong v_sum = 0ul;
-    ulong p_sum = 0ul;
-    for (uint i = 0u; i < p.draw_count; ++i) {
-        const device uint* cmd = reinterpret_cast<const device uint*>(p.src + ulong(i) * ulong(p.stride));
+kernel void vk_pstats_add_indirect_draw(constant vk_pstats_indirect_draw_params& p [[buffer(0)]],
+                                        uint gid [[thread_position_in_grid]]) {
+    ulong v_local = 0ul;
+    ulong p_local = 0ul;
+    if (gid < p.draw_count) {
+        const device uint* cmd =
+            reinterpret_cast<const device uint*>(p.src + ulong(gid) * ulong(p.stride));
         ulong vc = ulong(cmd[0]);
         ulong ic = ulong(cmd[1]);
-        ulong pc = ulong(vk_prim_count(p.topology, cmd[0]));
-        v_sum += vc * ic;
-        p_sum += pc * ic;
+        v_local = vc * ic;
+        p_local = ulong(vk_prim_count(p.topology, cmd[0])) * ic;
     }
-    device ulong* dst = reinterpret_cast<device ulong*>(p.dst);
-    dst[0] += v_sum;
-    dst[1] += p_sum;
-    dst[2] += v_sum;
-    if (p.clip != 0u) {
-        dst[5] += p_sum;
+    ulong v_sum = vk_simd_sum_u64(v_local);
+    ulong p_sum = vk_simd_sum_u64(p_local);
+    if (metal::simd_is_first()) {
+        device metal::atomic_uint* dst = reinterpret_cast<device metal::atomic_uint*>(p.dst);
+        if (v_sum != 0ul) {
+            vk_atomic_add64_u64(dst + 0u, v_sum);
+            vk_atomic_add64_u64(dst + 2u * 2u, v_sum);
+        }
+        if (p_sum != 0ul) {
+            vk_atomic_add64_u64(dst + 1u * 2u, p_sum);
+            if (p.clip != 0u) vk_atomic_add64_u64(dst + 5u * 2u, p_sum);
+        }
     }
 }
 
@@ -971,10 +1217,12 @@ struct vk_pstats_indirect_dispatch_params {
 };
 
 kernel void vk_pstats_add_indirect_dispatch(
-    constant vk_pstats_indirect_dispatch_params& p [[buffer(0)]]) {
+    constant vk_pstats_indirect_dispatch_params& p [[buffer(0)]],
+    uint gid [[thread_position_in_grid]]) {
+    if (gid != 0u) return;
     const device uint* g = reinterpret_cast<const device uint*>(p.src);
-    device ulong* dst = reinterpret_cast<device ulong*>(p.dst);
-    dst[10] += ulong(g[0]) * ulong(g[1]) * ulong(g[2]) * p.wg_total;
+    ulong total = ulong(g[0]) * ulong(g[1]) * ulong(g[2]) * p.wg_total;
+    vk_atomic_add64_u64(reinterpret_cast<device metal::atomic_uint*>(p.dst) + 10u * 2u, total);
 }
 
 struct vk_pstats_geom_params {
@@ -983,20 +1231,31 @@ struct vk_pstats_geom_params {
     uint  threads;
     uint  out_arity;
     uint  clip;
-    uint  _pad;
+    uint  compact; // 1 => draw_addr points to single compacted MTLDrawPrimitivesIndirectArguments
 };
 
-kernel void vk_pstats_add_geom_prims(constant vk_pstats_geom_params& p [[buffer(0)]]) {
+kernel void vk_pstats_add_geom_prims(constant vk_pstats_geom_params& p [[buffer(0)]],
+                                     uint gid [[thread_position_in_grid]]) {
     if (p.out_arity == 0u) return;
-    const device uint* draws = reinterpret_cast<const device uint*>(p.draw_addr);
-    ulong prims = 0ul;
-    for (uint t = 0u; t < p.threads; ++t) {
-        prims += ulong(draws[t * 6u] / p.out_arity);
+    if (p.compact != 0u) {
+        if (gid != 0u) return;
+        uint prims = reinterpret_cast<const device uint*>(p.draw_addr)[0] / p.out_arity;
+        if (prims == 0u) return;
+        device metal::atomic_uint* dst = reinterpret_cast<device metal::atomic_uint*>(p.dst);
+        vk_atomic_add64(dst + 4u * 2u, prims);
+        if (p.clip != 0u) vk_atomic_add64(dst + 5u * 2u, prims);
+        return;
     }
-    device ulong* dst = reinterpret_cast<device ulong*>(p.dst);
-    dst[4] += prims;
-    if (p.clip != 0u) {
-        dst[5] += prims;
+    ulong local = 0ul;
+    if (gid < p.threads) {
+        const device uint* draws = reinterpret_cast<const device uint*>(p.draw_addr);
+        local = ulong(draws[ulong(gid) * 6ul] / p.out_arity);
+    }
+    ulong prims = vk_simd_sum_u64(local);
+    if (prims != 0ul && metal::simd_is_first()) {
+        device metal::atomic_uint* dst = reinterpret_cast<device metal::atomic_uint*>(p.dst);
+        vk_atomic_add64_u64(dst + 4u * 2u, prims);
+        if (p.clip != 0u) vk_atomic_add64_u64(dst + 5u * 2u, prims);
     }
 }
 
@@ -1009,20 +1268,19 @@ struct vk_pstats_tess_params {
     uint  spacing;
 };
 
-kernel void vk_pstats_add_tess(constant vk_pstats_tess_params& p [[buffer(0)]]) {
-    const device half* factors = reinterpret_cast<const device half*>(p.factors_addr);
-    ulong verts = 0ul;
-    ulong tris = 0ul;
-    for (uint pid = 0u; pid < p.patch_count; ++pid) {
-        uint v = 0u, t = 0u;
-        vk_tess_patch_counts(factors, pid, p.is_quad != 0u, p.spacing, v, t);
-        verts += ulong(v);
-        tris += ulong(t);
+kernel void vk_pstats_add_tess(constant vk_pstats_tess_params& p [[buffer(0)]],
+                               uint gid [[thread_position_in_grid]]) {
+    uint v = 0u, t = 0u;
+    if (gid < p.patch_count) {
+        const device half* factors = reinterpret_cast<const device half*>(p.factors_addr);
+        vk_tess_patch_counts(factors, gid, p.is_quad != 0u, p.spacing, v, t);
     }
-    device ulong* dst = reinterpret_cast<device ulong*>(p.dst);
-    dst[9] += verts;
-    if (p.clip != 0u) {
-        dst[5] += tris;
+    uint v_sum = metal::simd_sum(v);
+    uint t_sum = metal::simd_sum(t);
+    if (metal::simd_is_first()) {
+        device metal::atomic_uint* dst = reinterpret_cast<device metal::atomic_uint*>(p.dst);
+        if (v_sum != 0u) vk_atomic_add64(dst + 9u * 2u, v_sum);
+        if (p.clip != 0u && t_sum != 0u) vk_atomic_add64(dst + 5u * 2u, t_sum);
     }
 }
 
@@ -1086,14 +1344,6 @@ static inline uint vk_clip_count_prim(thread const float4* v, uint arity, bool d
     return n - 2u;
 }
 
-static inline void vk_atomic_add64(device metal::atomic_uint* c, uint v) {
-    if (v == 0u) return;
-    uint prev = metal::atomic_fetch_add_explicit(&c[0], v, metal::memory_order_relaxed);
-    if (prev > 0xFFFFFFFFu - v) {
-        metal::atomic_fetch_add_explicit(&c[1], 1u, metal::memory_order_relaxed);
-    }
-}
-
 struct vk_pstats_clip_prims_params {
     ulong dst;
     ulong pos_addr;
@@ -1101,12 +1351,16 @@ struct vk_pstats_clip_prims_params {
     uint  arity;
     uint  stride_words;
     uint  depth_clamp;
+    ulong count_addr; // optional indirect prim_count (0 => use prim_count)
 };
 
 kernel void vk_pstats_clip_prims(constant vk_pstats_clip_prims_params& p [[buffer(0)]],
                                  uint gid [[thread_position_in_grid]]) {
+    uint prims = (p.count_addr != 0ul)
+        ? reinterpret_cast<const device uint*>(p.count_addr)[0]
+        : p.prim_count;
     uint local = 0u;
-    if (gid < p.prim_count) {
+    if (gid < prims) {
         const device uint* base = reinterpret_cast<const device uint*>(p.pos_addr);
         float4 v[3];
         for (uint k = 0u; k < p.arity && k < 3u; ++k) {
@@ -1132,31 +1386,56 @@ struct vk_pstats_clip_geom_params {
     uint  vert_stride;
     uint  out_arity;
     uint  depth_clamp;
-    uint  _pad;
+    uint  compact; // 1 => draw_addr is single compacted MTLDrawPrimitivesIndirectArguments
 };
 
-kernel void vk_pstats_clip_geom(constant vk_pstats_clip_geom_params& p [[buffer(0)]]) {
+kernel void vk_pstats_clip_geom(constant vk_pstats_clip_geom_params& p [[buffer(0)]],
+                                uint gid [[thread_position_in_grid]]) {
     if (p.out_arity == 0u) return;
     const device uint* verts = reinterpret_cast<const device uint*>(p.vert_addr);
     const device uint* idxs = reinterpret_cast<const device uint*>(p.idx_addr);
-    const device uint* draws = reinterpret_cast<const device uint*>(p.draw_addr);
-    ulong total = 0ul;
-    for (uint t = 0u; t < p.threads; ++t) {
-        uint vcnt = draws[t * 6u];
-        uint vstart = draws[t * 6u + 2u];
+    if (p.compact != 0u) {
+        uint total_prims = reinterpret_cast<const device uint*>(p.draw_addr)[0] / p.out_arity;
+        uint local = 0u;
+        if (gid < total_prims) {
+            float4 v[3];
+            for (uint k = 0u; k < p.out_arity && k < 3u; ++k) {
+                uint vi = idxs[ulong(gid) * ulong(p.out_arity) + k];
+                const device uint* vp =
+                    verts + ulong(vi) * ulong(p.vert_stride) + ulong(p.pos_word_off);
+                v[k] = float4(as_type<float>(vp[0]), as_type<float>(vp[1]),
+                              as_type<float>(vp[2]), as_type<float>(vp[3]));
+            }
+            local = vk_clip_count_prim(v, p.out_arity, p.depth_clamp != 0u);
+        }
+        uint sg = metal::simd_sum(local);
+        if (sg != 0u && metal::simd_is_first()) {
+            vk_atomic_add64(reinterpret_cast<device metal::atomic_uint*>(p.dst + 6ul * 8ul), sg);
+        }
+        return;
+    }
+    ulong local = 0ul;
+    if (gid < p.threads) {
+        const device uint* draws = reinterpret_cast<const device uint*>(p.draw_addr);
+        uint vcnt = draws[ulong(gid) * 6ul];
+        uint vstart = draws[ulong(gid) * 6ul + 2ul];
         uint pcnt = vcnt / p.out_arity;
         for (uint pi = 0u; pi < pcnt; ++pi) {
             float4 v[3];
             for (uint k = 0u; k < p.out_arity && k < 3u; ++k) {
                 uint vi = idxs[vstart + pi * p.out_arity + k];
-                const device uint* vp = verts + ulong(vi) * ulong(p.vert_stride) + ulong(p.pos_word_off);
+                const device uint* vp =
+                    verts + ulong(vi) * ulong(p.vert_stride) + ulong(p.pos_word_off);
                 v[k] = float4(as_type<float>(vp[0]), as_type<float>(vp[1]),
                               as_type<float>(vp[2]), as_type<float>(vp[3]));
             }
-            total += ulong(vk_clip_count_prim(v, p.out_arity, p.depth_clamp != 0u));
+            local += ulong(vk_clip_count_prim(v, p.out_arity, p.depth_clamp != 0u));
         }
     }
-    reinterpret_cast<device ulong*>(p.dst)[6] += total;
+    ulong total = vk_simd_sum_u64(local);
+    if (total != 0ul && metal::simd_is_first()) {
+        vk_atomic_add64_u64(reinterpret_cast<device metal::atomic_uint*>(p.dst + 6ul * 8ul), total);
+    }
 }
 "#;
 
@@ -1240,6 +1519,10 @@ pub struct PatchRayIndirectParams {
     pub inline_x: u32,
     pub inline_y: u32,
     pub inline_z: u32,
+    pub tile_x: u32,
+    pub tile_y: u32,
+    pub max_tg: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
@@ -1344,13 +1627,70 @@ pub struct PstatsIndirectDispatchParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct ScanParams {
+    pub src_addr: u64,
+    pub dst_addr: u64,
+    pub sums_addr: u64,
+    pub totals_addr: u64,
+    pub count_addr: u64,
+    pub count: u32,
+    pub count_mul: u32,
+    pub src_stride: u32,
+    pub is_top: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ScanAddParams {
+    pub dst_addr: u64,
+    pub block_offs_addr: u64,
+    pub totals_addr: u64,
+    pub count_addr: u64,
+    pub count: u32,
+    pub count_mul: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GeomCompactParams {
+    pub draws_addr: u64,
+    pub offsets_addr: u64,
+    pub src_idx_addr: u64,
+    pub dst_idx_addr: u64,
+    pub totals_addr: u64,
+    pub compact_draw_addr: u64,
+    pub clip_ind_addr: u64,
+    pub count_addr: u64,
+    pub threads: u32,
+    pub count_mul: u32,
+    pub out_arity: u32,
+    pub clip_tg: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TessPrepareIndirectParams {
+    pub totals_addr: u64,
+    pub eval_params_addr: u64,
+    pub eval_ind_addr: u64,
+    pub expand_ind_addr: u64,
+    pub clip_ind_addr: u64,
+    pub pstats_dst: u64,
+    pub invocations: u32,
+    pub geom_tg: u32,
+    pub util_tg: u32,
+    pub write_pstats: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct PstatsGeomParams {
     pub dst: u64,
     pub draw_addr: u64,
     pub threads: u32,
     pub out_arity: u32,
     pub clip: u32,
-    pub _pad: u32,
+    pub compact: u32,
 }
 
 #[repr(C)]
@@ -1373,6 +1713,7 @@ pub struct PstatsClipPrimsParams {
     pub arity: u32,
     pub stride_words: u32,
     pub depth_clamp: u32,
+    pub count_addr: u64,
 }
 
 #[repr(C)]
@@ -1387,7 +1728,7 @@ pub struct PstatsClipGeomParams {
     pub vert_stride: u32,
     pub out_arity: u32,
     pub depth_clamp: u32,
-    pub _pad: u32,
+    pub compact: u32,
 }
 
 pub fn struct_bytes<T: Copy>(v: &T) -> &[u8] {
@@ -1432,6 +1773,19 @@ fn state(dev: &Device) -> Result<&'static BlitState, String> {
                     && lib
                         .newFunctionWithName(&objc2_foundation::NSString::from_str(
                             "vk_pstats_clip_prims",
+                        ))
+                        .is_some()
+                    && lib
+                        .newFunctionWithName(&objc2_foundation::NSString::from_str("vk_scan_blocks"))
+                        .is_some()
+                    && lib
+                        .newFunctionWithName(&objc2_foundation::NSString::from_str(
+                            "vk_geom_compact",
+                        ))
+                        .is_some()
+                    && lib
+                        .newFunctionWithName(&objc2_foundation::NSString::from_str(
+                            "vk_tess_prepare_indirect",
                         ))
                         .is_some()
                 {
@@ -1562,8 +1916,12 @@ pub fn compute_pipeline_for(
         return Ok(p.clone());
     }
     let cache = mc_pipe::pso_cache()?;
-    let pso = cache
-        .compute_pipeline_from_function(None, &st.library, name)
+    let req_tg = match name {
+        "vk_scan_blocks" | "vk_scan_add" => Some([crate::programs::SCAN_BLOCK, 1, 1]),
+        "vk_ycbcr_to_rgba" => Some([8, 8, 1]),
+        _ => None,
+    };
+    let pso = crate::programs::compute_pipeline_tuned(cache, None, &*st.library, name, req_tg, true)
         .map_err(|e| format!("vulkan utility compute PSO ({name}): {e}"))?;
     st.compute_psos.lock().unwrap().insert(name, pso.clone());
     Ok(pso)

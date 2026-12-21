@@ -521,7 +521,11 @@ impl VulkanRecipe {
         h.finish()
     }
 
-    fn ray_pass_request_hash(stages: &[(u32, VulkanStageRef)], pass: &RayPassPlan) -> u128 {
+    fn ray_pass_request_hash(
+        stages: &[(u32, VulkanStageRef)],
+        pass: &RayPassPlan,
+        max_depth: u32,
+    ) -> u128 {
         let mut h = KeyHasher::new("port-factory/vk-ray/v1");
         h.u32(pass.stage_indices.len() as u32);
         for &si in &pass.stage_indices {
@@ -541,6 +545,9 @@ impl VulkanRecipe {
         h.u32(pass.groups.callable.len() as u32);
         for &i in &pass.groups.callable {
             h.u32(i as u32);
+        }
+        if max_depth != crate::vulkan_shader::program::ray::MAX_DEPTH {
+            h.u32(max_depth);
         }
         h.finish()
     }
@@ -624,7 +631,11 @@ impl VulkanRecipe {
                     Self::geom_only_request_hash(geometry, fragment.as_ref()),
                 ),
             ]),
-            Self::RayTracing { stages, .. } => {
+            Self::RayTracing {
+                stages,
+                max_recursion_depth,
+                ..
+            } => {
                 let passes = self.ray_passes()?;
                 Ok(passes
                     .iter()
@@ -632,7 +643,7 @@ impl VulkanRecipe {
                         vk::program_key(
                             namespace,
                             vk::VulkanProgramKind::RayTracing,
-                            Self::ray_pass_request_hash(stages, p),
+                            Self::ray_pass_request_hash(stages, p, *max_recursion_depth),
                         )
                     })
                     .collect())
@@ -749,7 +760,11 @@ impl VulkanRecipe {
                     Self::geom_only_request_hash(geometry, fragment.as_ref()),
                 )
             }
-            Self::RayTracing { stages: st, .. } => {
+            Self::RayTracing {
+                stages: st,
+                max_recursion_depth,
+                ..
+            } => {
                 let passes = self.ray_passes()?;
                 if stages.len() != passes.len() {
                     return Err("Vulkan ray tracing recipe artifact count mismatch".into());
@@ -758,7 +773,7 @@ impl VulkanRecipe {
                     check_prog(
                         shader,
                         vk::VulkanProgramKind::RayTracing,
-                        Self::ray_pass_request_hash(st, pass),
+                        Self::ray_pass_request_hash(st, pass, *max_recursion_depth),
                     )?;
                 }
                 Ok(())
@@ -963,7 +978,11 @@ impl VulkanRecipe {
                     .map_err(|e| e.to_string())?,
                 );
             }
-            Self::RayTracing { stages, .. } => {
+            Self::RayTracing {
+                stages,
+                max_recursion_depth,
+                ..
+            } => {
                 let passes = self.ray_passes()?;
                 let blobs: Vec<Vec<u8>> = stages
                     .iter()
@@ -983,13 +1002,13 @@ impl VulkanRecipe {
                             }
                         })
                         .collect();
-                    let req = Self::ray_pass_request_hash(stages, pass);
+                    let req = Self::ray_pass_request_hash(stages, pass, *max_recursion_depth);
                     out.push(
-                        pipe.compile_vulkan_program(
-                            vk::VulkanProgramKind::RayTracing,
+                        pipe.compile_vulkan_ray_program(
                             req,
                             &inputs,
-                            Some(&pass.groups),
+                            &pass.groups,
+                            *max_recursion_depth,
                         )
                         .map_err(|e| e.to_string())?,
                     );

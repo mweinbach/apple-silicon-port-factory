@@ -83,7 +83,7 @@ pub struct Groups {
 /// A lone self-contained non-raygen stage uses the invocation buffer ABI.
 pub fn translate(stages: &[Stage<'_>]) -> Result<Translation> {
     let groups = positional_groups(&stages.iter().map(|s| s.model).collect::<Vec<_>>())?;
-    compile(stages, groups.as_ref())
+    compile(stages, groups.as_ref(), MAX_DEPTH)
 }
 
 pub(crate) fn positional_groups(models: &[Option<Model>]) -> Result<Option<Groups>> {
@@ -123,10 +123,23 @@ pub(crate) fn positional_groups(models: &[Option<Model>]) -> Result<Option<Group
 }
 
 pub fn translate_groups(stages: &[Stage<'_>], groups: &Groups) -> Result<Translation> {
-    compile(stages, Some(groups))
+    compile(stages, Some(groups), MAX_DEPTH)
 }
 
-fn compile(stages: &[Stage<'_>], groups: Option<&Groups>) -> Result<Translation> {
+/// Like [`translate_groups`], specializing the recursion-depth bound (`0..=MAX_EXTENDED_DEPTH`).
+pub fn translate_groups_with_depth(
+    stages: &[Stage<'_>],
+    groups: &Groups,
+    max_depth: u32,
+) -> Result<Translation> {
+    ensure(
+        max_depth <= MAX_EXTENDED_DEPTH,
+        "ray recursion depth exceeds supported maximum",
+    )?;
+    compile(stages, Some(groups), max_depth)
+}
+
+fn compile(stages: &[Stage<'_>], groups: Option<&Groups>, max_depth: u32) -> Result<Translation> {
     ensure(
         (1..=64).contains(&stages.len()),
         "expected 1..64 ray entries",
@@ -136,9 +149,9 @@ fn compile(stages: &[Stage<'_>], groups: Option<&Groups>) -> Result<Translation>
         .enumerate()
         .map(|(i, s)| Module::parse(i, s))
         .collect::<Result<_>>()?;
-    let interface = Interface::build(stages, &modules, groups)?;
+    let interface = Interface::build_with_depth(stages, &modules, groups, max_depth)?;
     let function = interface.function()?;
-    let msl = stages::emit(&modules, &interface, &function.name)?;
+    let msl = stages::emit(&modules, &interface, &function.name, max_depth)?;
     let interface = serde_json::to_value(interface).map_err(|e| invalid(e.to_string()))?;
     Ok(Translation {
         msl,

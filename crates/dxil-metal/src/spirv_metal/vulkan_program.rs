@@ -256,6 +256,7 @@ pub(crate) fn compile_program_in_namespace(
     request_hash: u128,
     stages: &[ProgramStageInput<'_>],
     ray_groups: Option<&program::ray::Groups>,
+    ray_max_depth: Option<u32>,
     tools: &MetalToolchain,
 ) -> Result<CompiledShader, Error> {
     if crate::cache::source_compilation_disabled() {
@@ -410,7 +411,10 @@ pub(crate) fn compile_program_in_namespace(
                 }
                 VulkanProgramKind::RayTracing => {
                     let g = ray_groups.ok_or_else(|| invalid("missing ray tracing groups"))?;
-                    program::ray::translate_groups(&pstages, g)
+                    match ray_max_depth {
+                        Some(d) => program::ray::translate_groups_with_depth(&pstages, g, d),
+                        None => program::ray::translate_groups(&pstages, g),
+                    }
                 }
                 VulkanProgramKind::TessVertex
                 | VulkanProgramKind::FragmentStats

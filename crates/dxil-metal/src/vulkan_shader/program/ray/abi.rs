@@ -5,6 +5,9 @@ use spirv::Decoration as D;
 
 pub const SCHEMA: &str = "vulkan-ray/v1";
 pub const MAX_DEPTH: u32 = 3;
+/// Upper bound accepted by `translate_groups_with_depth` (used by `vulkan-metal`
+/// for `Apple9+` pipelines requesting `maxPipelineRayRecursionDepth > 3`).
+pub const MAX_EXTENDED_DEPTH: u32 = 8;
 pub const PAYLOAD_WORDS: u32 = 64;
 pub const ATTRIBUTE_WORDS: u32 = 8;
 pub const INVOCATION_WORDS: u32 = 65 + PAYLOAD_WORDS;
@@ -100,10 +103,10 @@ pub struct Interface {
     pub wire: serde_json::Value,
 }
 
-fn wire() -> serde_json::Value {
+fn wire_with_depth(max_depth: u32) -> serde_json::Value {
     let mut wire: serde_json::Value = serde_json::from_str(include_str!("wire.json"))
         .expect("embedded Vulkan ray wire description");
-    wire["max_nested_shader_calls"] = MAX_DEPTH.into();
+    wire["max_nested_shader_calls"] = max_depth.into();
     wire["max_payload_words"] = PAYLOAD_WORDS.into();
     wire["max_attribute_words"] = ATTRIBUTE_WORDS.into();
     wire["invocation_stride_u32"] = INVOCATION_WORDS.into();
@@ -390,10 +393,11 @@ impl Entry {
 }
 
 impl Interface {
-    pub(super) fn build(
+    pub(super) fn build_with_depth(
         stages: &[Stage<'_>],
         modules: &[Module],
         groups: Option<&Groups>,
+        max_depth: u32,
     ) -> Result<Self> {
         let mut bindings = vec![];
         let mut entries = modules
@@ -524,7 +528,7 @@ impl Interface {
             record_min_bytes: records,
             physical_reads: modules.iter().any(|m| m.physical),
             triangle_positions: positions,
-            wire: wire(),
+            wire: wire_with_depth(max_depth),
         })
     }
     pub(super) fn signature(&self, layout: &Layout) -> Result<usize> {
@@ -547,6 +551,14 @@ impl Interface {
         })
     }
     pub fn decode(value: &serde_json::Value, functions: &[Function]) -> Result<Self> {
+        Self::decode_with_depth(value, functions, MAX_DEPTH)
+    }
+
+    pub fn decode_with_depth(
+        value: &serde_json::Value,
+        functions: &[Function],
+        max_depth: u32,
+    ) -> Result<Self> {
         let plan: Self =
             serde_json::from_value(value.clone()).map_err(|e| invalid(e.to_string()))?;
         ensure(
@@ -554,7 +566,9 @@ impl Interface {
             "incomplete or noncanonical interface fields",
         )?;
         ensure(
-            plan.schema == SCHEMA && plan.wire == wire() && functions == [plan.function()?],
+            plan.schema == SCHEMA
+                && plan.wire == wire_with_depth(max_depth)
+                && functions == [plan.function()?],
             "interface, layout or export mismatch",
         )?;
         Ok(plan)

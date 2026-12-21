@@ -471,9 +471,9 @@ impl VkPhysicalDeviceObj {
                 }
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR => {
                     let base = (p_next as *mut u8).add(16) as *mut u32;
-                    wr(base.add(0), 32);       // shaderGroupHandleSize
-                    wr(base.add(1), 3);        // maxRayRecursionDepth
-                    wr(base.add(2), 4096);     // maxShaderGroupStride
+                    wr(base.add(0), 32); // shaderGroupHandleSize
+                    wr(base.add(1), self.dev.profile.max_ray_recursion_depth); // maxRayRecursionDepth
+                    wr(base.add(2), 4096); // maxShaderGroupStride
                     wr(base.add(3), 64);       // shaderGroupBaseAlignment
                     wr(base.add(4), 0);        // shaderGroupHandleCaptureReplaySize
                     wr(base.add(5), 1 << 24);  // maxRayDispatchInvocationCount
@@ -482,11 +482,8 @@ impl VkPhysicalDeviceObj {
                 }
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT => {
                     let base = (p_next as *mut u8).add(16) as *mut u32;
-                    let (mesh_total, mesh_dim) = if self.dev.apple_gpu_family >= 9 {
-                        (1_048_575u32, 65_535u32)
-                    } else {
-                        (1024u32, 1024u32)
-                    };
+                    let prof = self.dev.profile;
+                    let (mesh_total, mesh_dim) = (prof.max_mesh_grid_total, prof.max_mesh_grid_dim);
                     let vals: [u32; 35] = [
                         1 << 22,       // maxTaskWorkGroupTotalCount
                         65535, 65535, 65535, // maxTaskWorkGroupCount[3]
@@ -510,8 +507,8 @@ impl VkPhysicalDeviceObj {
                         1,             // maxMeshMultiviewViewCount
                         1,             // meshOutputPerVertexGranularity
                         1,             // meshOutputPerPrimitiveGranularity
-                        32,            // maxPreferredTaskWorkGroupInvocations
-                        32,            // maxPreferredMeshWorkGroupInvocations
+                        prof.preferred_task_workgroup_size, // maxPreferredTaskWorkGroupInvocations
+                        prof.preferred_mesh_workgroup_size, // maxPreferredMeshWorkGroupInvocations
                         VK_FALSE,      // prefersLocalInvocationVertexOutput
                         VK_FALSE,      // prefersLocalInvocationPrimitiveOutput
                         VK_FALSE,      // prefersCompactVertexOutput

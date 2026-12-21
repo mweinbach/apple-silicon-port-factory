@@ -278,6 +278,7 @@ fn handle(
             } else {
                 None
             };
+            let ray_max_depth = r.opt_u32()?;
             if r.remaining() != 0 {
                 return Err(Error::Helper("trailing Vulkan program request bytes".into()));
             }
@@ -296,6 +297,7 @@ fn handle(
                 request_hash,
                 &stages,
                 ray_groups.as_ref(),
+                ray_max_depth,
                 compiler.native_tools()?,
             )?;
             wire::put_shader(&mut w, &shader);
@@ -1088,6 +1090,7 @@ impl HelperClient {
         request_hash: u128,
         stages: &[crate::spirv_metal::vulkan::ProgramStageInput<'_>],
         ray_groups: Option<&crate::vulkan_shader::program::ray::Groups>,
+        ray_max_depth: Option<u32>,
         key: u128,
     ) -> Result<CompiledShader, Error> {
         let cap: usize = 64 + stages.iter().map(|s| s.spirv.len() + s.entry.len() + 16).sum::<usize>();
@@ -1111,6 +1114,7 @@ impl HelperClient {
                 .map_err(|e| Error::InvalidInput(format!("ray groups: {e}")))?;
             w.str(&json);
         }
+        w.opt_u32(ray_max_depth);
         self.request(&w.buf, key)
     }
 

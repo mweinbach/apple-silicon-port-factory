@@ -4,10 +4,10 @@
 use crate::format::*;
 use crate::programs::{
     alloc_rt_pipeline_id, compile_fragment_stats, compile_mesh_stats, compile_tess_vertex,
-    link_geometry, link_ray_tracing, link_tess_geom, link_tess_vertex_program, link_tessellation,
-    sub_pipeline_key, tess_vs_stage_metadata, GeometryPipelineData, RayTracingPipelineData,
-    RenderTargetCfg, StageSrc, TessGeomPipelineData, TessellationPipelineData,
-    TessellationStatsSrc,
+    compute_pipeline_tuned, link_geometry, link_ray_tracing, link_tess_geom,
+    link_tess_vertex_program, link_tessellation, sub_pipeline_key, tess_vs_stage_metadata,
+    GeometryPipelineData, RayTracingPipelineData, RenderTargetCfg, StageSrc, TessGeomPipelineData,
+    TessellationPipelineData, TessellationStatsSrc,
 };
 use crate::resource::VkImageViewObj;
 use crate::vk::*;
@@ -297,7 +297,7 @@ pub fn pipeline_key(recipe: &VulkanRecipe, stages: &[&CompiledShader]) -> u128 {
     let encoded = encode_recipe(&PsoRecipe::Vulkan {
         state: Box::new(recipe.clone()),
     });
-    let mut h = KeyHasher::new("port-factory/vulkan-pso/v1");
+    let mut h = KeyHasher::new("port-factory/vulkan-pso/v2");
     h.bytes(&encoded);
     for s in stages {
         h.u32(s.stage.to_raw())
@@ -561,8 +561,7 @@ fn link_compute(
     }
     let key = Some(pipeline_key(recipe, &[cs]));
     let lib = exact_library(dev, cs)?;
-    let pso = cache
-        .compute_pipeline_from_function(key, &*lib, &cs.function_name)
+    let pso = compute_pipeline_tuned(cache, key, &*lib, &cs.function_name, Some([x, y, z]), false)
         .map_err(|e| format!("Vulkan compute PSO: {e}"))?;
     let dyn_tg: usize = meta.threadgroup.iter().map(|&(_, n)| n as usize).sum();
     if total as usize > pso.maxTotalThreadsPerThreadgroup()
@@ -890,11 +889,7 @@ fn link_mesh_inner(
         )));
         let [tx, ty, tz] = tm.workgroup_size;
         let total = (tx as usize).saturating_mul(ty as usize).saturating_mul(tz as usize).max(1);
-        desc.setMaxTotalThreadgroupsPerMeshGrid(if dev.apple_gpu_family >= 9 {
-            1_048_575
-        } else {
-            1024
-        });
+        desc.setMaxTotalThreadgroupsPerMeshGrid(dev.profile.max_mesh_grid_total as usize);
         desc.setMaxTotalThreadsPerObjectThreadgroup(total);
         desc.setRequiredThreadsPerObjectThreadgroup(MTLSize {
             width: tx as usize,
@@ -1909,7 +1904,9 @@ pub unsafe fn create_ray_tracing_pipeline(
     let recipe = VulkanRecipe::RayTracing {
         stages,
         groups,
-        max_recursion_depth: ci.max_pipeline_ray_recursion_depth.min(3),
+        max_recursion_depth: ci
+            .max_pipeline_ray_recursion_depth
+            .min(dev.profile.max_ray_recursion_depth),
     };
     let blobs: Vec<(u128, &[u8])> = modules
         .iter()

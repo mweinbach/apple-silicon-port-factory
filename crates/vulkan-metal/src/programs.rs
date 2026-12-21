@@ -159,6 +159,45 @@ pub fn geom_position_word_offset(iface: &geometry::Interface) -> Option<u32> {
         .map(|(off, _)| *off)
 }
 
+pub const SCAN_BLOCK: u32 = 256;
+
+/// Builds a Metal 4 compute PSO with Apple Silicon SIMD-width and static-linking
+/// hints. Pass `req_tg = Some([x, y, z])` only when every dispatch uses that exact
+/// threadgroup size; pass `multiple_of_simd = true` only when every dispatch uses a
+/// threadgroup size whose product is a multiple of 32 (never for non-uniform
+/// `dispatchThreads` grids).
+pub fn compute_pipeline_tuned(
+    cache: &PipelineCache,
+    key: Option<u128>,
+    lib: &ProtocolObject<dyn MTLLibrary>,
+    function_name: &str,
+    req_tg: Option<[u32; 3]>,
+    multiple_of_simd: bool,
+) -> Result<ComputePipeline, String> {
+    let desc = MTL4ComputePipelineDescriptor::new();
+    desc.setComputeFunctionDescriptor(Some(&mc_pipe::function_descriptor(lib, function_name)));
+    desc.setLabel(Some(&NSString::from_str(function_name)));
+    if let Some([x, y, z]) = req_tg {
+        let total = (x as usize)
+            .saturating_mul(y as usize)
+            .saturating_mul(z as usize);
+        if total > 0 && total <= 1024 {
+            desc.setMaxTotalThreadsPerThreadgroup(total);
+            desc.setRequiredThreadsPerThreadgroup(MTLSize {
+                width: x as usize,
+                height: y as usize,
+                depth: z as usize,
+            });
+            desc.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(total.is_multiple_of(32));
+        }
+    } else if multiple_of_simd {
+        desc.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(true);
+    }
+    desc.setSupportBinaryLinking(false);
+    desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
+    cache.compute_pipeline(key, &desc).map_err(|e| e.to_string())
+}
+
 pub fn link_tess_vertex_program(
     dev: &Device,
     prog: &CompiledShader,
@@ -171,8 +210,7 @@ pub fn link_tess_vertex_program(
         .map_err(|e| format!("tess vertex interface: {e}"))?;
     let lib = exact_library(dev, prog)?;
     let cache = mc_pipe::pso_cache()?;
-    let pso = cache
-        .compute_pipeline_from_function(None, &*lib, &prog.function_name)
+    let pso = compute_pipeline_tuned(cache, None, &*lib, &prog.function_name, Some([64, 1, 1]), true)
         .map_err(|e| format!("Vulkan vertex clip-stats PSO: {e}"))?;
     let stage_meta = tess_vs_stage_metadata(&iface);
     Ok((pso, iface, stage_meta))
@@ -204,7 +242,7 @@ pub fn sub_pipeline_key(
     let encoded = encode_recipe(&PsoRecipe::Vulkan {
         state: Box::new(recipe.clone()),
     });
-    let mut h = KeyHasher::new("port-factory/vulkan-program-pso/v1");
+    let mut h = KeyHasher::new("port-factory/vulkan-program-pso/v2");
     h.bytes(tag.as_bytes()).u32(index).bytes(&encoded);
     for s in stages {
         h.u32(s.stage.to_raw())
@@ -343,8 +381,7 @@ impl TessellationPipelineData {
                 .ok_or("compute tessellation evaluation program missing kernel")?;
             let lib = exact_library(dev, &prog)?;
             let cache = mc_pipe::pso_cache()?;
-            cache
-                .compute_pipeline_from_function(None, &*lib, &kernel.name)
+            compute_pipeline_tuned(cache, None, &*lib, &kernel.name, Some([64, 1, 1]), true)
                 .map_err(|e| format!("Vulkan tessellation eval clip-stats PSO: {e}"))
         });
         res.as_ref().map_err(Clone::clone)
@@ -658,8 +695,7 @@ pub fn link_geometry(
         .find(|f| f.kind == FunctionKind::Kernel)
         .ok_or("geometry program missing expand kernel")?;
     let cs_key = Some(sub_pipeline_key(recipe, &[prog], "geom-cs", 0));
-    let expand_pso = cache
-        .compute_pipeline_from_function(cs_key, &*lib, &expand_fn.name)
+    let expand_pso = compute_pipeline_tuned(cache, cs_key, &*lib, &expand_fn.name, None, false)
         .map_err(|e| format!("Vulkan geometry compute PSO: {e}"))?;
 
     let render_pso = if iface.renders() {
@@ -741,20 +777,21 @@ pub fn link_tessellation(
         stage_list.push(f);
     }
 
+    let probe_draw = iface.draw(1, 1).map_err(|e| e.to_string())?;
+    let tpp = probe_draw.threads_per_patch.max(1);
     let vs_lib = exact_library(dev, vs_prog)?;
     let vs_key = Some(sub_pipeline_key(recipe, &stage_list, "tess-vs", 0));
-    let vs_pso = cache
-        .compute_pipeline_from_function(vs_key, &*vs_lib, &vs_prog.function_name)
-        .map_err(|e| format!("Vulkan tessellation vertex PSO: {e}"))?;
+    let vs_pso =
+        compute_pipeline_tuned(cache, vs_key, &*vs_lib, &vs_prog.function_name, Some([64, 1, 1]), true)
+            .map_err(|e| format!("Vulkan tessellation vertex PSO: {e}"))?;
 
     let tess_lib = exact_library(dev, tess_prog)?;
     let ctrl_key = Some(sub_pipeline_key(recipe, &stage_list, "tess-cs", 0));
-    let ctrl_pso = cache
-        .compute_pipeline_from_function(ctrl_key, &*tess_lib, &ctrl_fn.name)
-        .map_err(|e| format!("Vulkan tessellation control PSO: {e}"))?;
+    let ctrl_pso =
+        compute_pipeline_tuned(cache, ctrl_key, &*tess_lib, &ctrl_fn.name, Some([tpp, 1, 1]), false)
+            .map_err(|e| format!("Vulkan tessellation control PSO: {e}"))?;
 
     // Metal 3 render pipeline for fixed-function hardware patch tessellation.
-    let probe_draw = iface.draw(1, 1).map_err(|e| e.to_string())?;
     let eval_pso = build_tess_eval_pso(
         dev,
         &tess_lib,
@@ -896,24 +933,34 @@ pub fn link_tess_geom(
         });
     }
 
+    let tpp = tess_iface
+        .control
+        .as_ref()
+        .map_or(1, |c| c.threads_per_patch.max(1));
     let stage_list = [vs_prog, tess_prog, eval_cs_prog, geom_prog];
     let vs_lib = exact_library(dev, vs_prog)?;
     let vs_key = Some(sub_pipeline_key(recipe, &stage_list, "tess-vs", 0));
-    let vs_pso = cache
-        .compute_pipeline_from_function(vs_key, &*vs_lib, &vs_prog.function_name)
-        .map_err(|e| format!("Vulkan tess+geom vertex PSO: {e}"))?;
+    let vs_pso =
+        compute_pipeline_tuned(cache, vs_key, &*vs_lib, &vs_prog.function_name, Some([64, 1, 1]), true)
+            .map_err(|e| format!("Vulkan tess+geom vertex PSO: {e}"))?;
 
     let tess_lib = exact_library(dev, tess_prog)?;
     let ctrl_key = Some(sub_pipeline_key(recipe, &stage_list, "tess-cs", 0));
-    let ctrl_pso = cache
-        .compute_pipeline_from_function(ctrl_key, &*tess_lib, &ctrl_fn.name)
-        .map_err(|e| format!("Vulkan tess+geom control PSO: {e}"))?;
+    let ctrl_pso =
+        compute_pipeline_tuned(cache, ctrl_key, &*tess_lib, &ctrl_fn.name, Some([tpp, 1, 1]), false)
+            .map_err(|e| format!("Vulkan tess+geom control PSO: {e}"))?;
 
     let eval_lib = exact_library(dev, eval_cs_prog)?;
     let eval_key = Some(sub_pipeline_key(recipe, &stage_list, "tess-es-cs", 0));
-    let eval_cs_pso = cache
-        .compute_pipeline_from_function(eval_key, &*eval_lib, &eval_cs_fn.name)
-        .map_err(|e| format!("Vulkan tess+geom evaluation compute PSO: {e}"))?;
+    let eval_cs_pso = compute_pipeline_tuned(
+        cache,
+        eval_key,
+        &*eval_lib,
+        &eval_cs_fn.name,
+        Some([64, 1, 1]),
+        true,
+    )
+    .map_err(|e| format!("Vulkan tess+geom evaluation compute PSO: {e}"))?;
 
     Ok((
         vs_pso,
@@ -941,18 +988,25 @@ pub fn link_ray_tracing(
     if plans.len() != stages.len() {
         return Err("ray tracing artifact count mismatch".into());
     }
+    let max_depth = match recipe {
+        VulkanRecipe::RayTracing {
+            max_recursion_depth,
+            ..
+        } => *max_recursion_depth,
+        _ => ray::MAX_DEPTH,
+    };
     let mut passes = Vec::with_capacity(plans.len());
     for (idx, (plan, &shader)) in plans.into_iter().zip(stages).enumerate() {
         let (fns, iface_val, meta) = decode_program_parts(shader)?;
         if meta.kind != vk_shader::VulkanProgramKind::RayTracing {
             return Err("expected ray_tracing VulkanProgram artifact".into());
         }
-        let iface = ray::Interface::decode(&iface_val, &fns).map_err(|e| e.to_string())?;
+        let iface = ray::Interface::decode_with_depth(&iface_val, &fns, max_depth)
+            .map_err(|e| e.to_string())?;
         let kernel = fns.first().ok_or("ray tracing program missing kernel")?;
         let lib = exact_library(dev, shader)?;
         let key = Some(sub_pipeline_key(recipe, stages, "ray-cs", idx as u32));
-        let pso = cache
-            .compute_pipeline_from_function(key, &*lib, &kernel.name)
+        let pso = compute_pipeline_tuned(cache, key, &*lib, &kernel.name, None, false)
             .map_err(|e| format!("Vulkan ray tracing PSO[{idx}]: {e}"))?;
         passes.push(RayPassData {
             raygen_group: plan.raygen_group,

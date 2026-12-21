@@ -17,4 +17,4 @@ pub mod pipeline;
 pub mod recipes;
 pub mod sync;
 
-pub use device::{device, Device};
+pub use device::{device, AppleGpuProfile, Device};

@@ -8,11 +8,11 @@
 //! array size tables, and `vkCmdUpdateBuffer`.
 
 use crate::blit::{
-    self, struct_bytes, BlitParams, ClampMeshIndirectParams, PatchRayIndirectParams,
-    PstatsClipGeomParams, PstatsClipPrimsParams, PstatsConstParams, PstatsGeomParams,
-    PstatsIndirectDispatchParams, PstatsIndirectDrawParams, PstatsTessParams, RtInstancesParams,
-    SampleKind, SrcDim, TessCountParams, TessEmitParams, UnpackAttr, UnpackVertsParams,
-    YcbcrParams,
+    self, struct_bytes, BlitParams, ClampMeshIndirectParams, GeomCompactParams,
+    PatchRayIndirectParams, PstatsClipGeomParams, PstatsClipPrimsParams, PstatsConstParams,
+    PstatsGeomParams, PstatsIndirectDispatchParams, PstatsIndirectDrawParams, PstatsTessParams,
+    RtInstancesParams, SampleKind, ScanAddParams, ScanParams, SrcDim, TessCountParams,
+    TessEmitParams, TessPrepareIndirectParams, UnpackAttr, UnpackVertsParams, YcbcrParams,
 };
 use crate::descriptor::{DescriptorValue, VkDescriptorSetObj};
 use crate::format::*;
@@ -23,7 +23,7 @@ use crate::pipeline::{
 use crate::programs::{
     self, GeometryPipelineData, MeshStatsParams, RayTracingPipelineData, TessEvalParams,
     TessGeomFieldMap, TessGeomPipelineData, TessellationPipelineData, RAY_GROUP_HANDLE_SIZE,
-    RAY_HANDLE_MAGIC,
+    RAY_HANDLE_MAGIC, SCAN_BLOCK,
 };
 use crate::query::{QueryBacking, VkQueryPoolObj, PIPELINE_STAT_SLOTS};
 use crate::raytracing::{self, PreparedBuild, RecordedAsBuild, VkAccelerationStructureObj};
@@ -639,6 +639,7 @@ enum PstatOp {
         threads: u32,
         out_arity: u32,
         clip: bool,
+        compact: bool,
     },
     Tess {
         dst: u64,
@@ -658,6 +659,9 @@ enum PstatOp {
         vert_stride: u32,
         out_arity: u32,
         depth_clamp: bool,
+        /// When non-zero, `draw_addr` points to a single compacted indirect draw and
+        /// this holds `(clip_ind_addr, clip_tg)` for indirect parallel clipping.
+        compact_indirect: Option<(u64, u32)>,
     },
 }
 
@@ -1061,7 +1065,10 @@ impl<'a> Encoder<'a> {
         e.setComputePipelineState(&pso);
         e.setArgumentTable(Some(&table));
         let n = (threads as usize).max(1);
-        let tg = n.min(64);
+        let tg = self
+            .dev
+            .profile
+            .util_tg_for(n.min(u32::MAX as usize) as u32, pso.maxTotalThreadsPerThreadgroup());
         let groups = n.div_ceil(tg);
         e.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize {
@@ -1077,6 +1084,200 @@ impl<'a> Encoder<'a> {
         );
         self.scratch.keep.tables.push(table);
         Ok(())
+    }
+
+    fn dispatch_util_groups(
+        &mut self,
+        name: &'static str,
+        params: &[u8],
+        groups: u32,
+        tg: u32,
+    ) -> Result<(), String> {
+        let pso = blit::compute_pipeline_for(self.dev, name)?;
+        let addr = self.scratch.alloc_addr(params)?;
+        let atd = MTL4ArgumentTableDescriptor::new();
+        atd.setInitializeBindings(true);
+        atd.setMaxBufferBindCount(1);
+        let table = self
+            .dev
+            .dev
+            .newArgumentTableWithDescriptor_error(&atd)
+            .map_err(|e| format!("util argument table ({name}): {e}"))?;
+        unsafe { table.setAddress_atIndex(addr, 0) };
+        self.ensure_compute()?;
+        let ActiveEncoder::Compute(ref e) = self.enc else {
+            unreachable!();
+        };
+        e.setComputePipelineState(&pso);
+        e.setArgumentTable(Some(&table));
+        e.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: groups.max(1) as usize,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: tg.max(1) as usize,
+                height: 1,
+                depth: 1,
+            },
+        );
+        self.scratch.keep.tables.push(table);
+        Ok(())
+    }
+
+    fn dispatch_util_indirect(
+        &mut self,
+        name: &'static str,
+        params: &[u8],
+        ind_addr: u64,
+        tg: u32,
+    ) -> Result<(), String> {
+        let pso = blit::compute_pipeline_for(self.dev, name)?;
+        let addr = self.scratch.alloc_addr(params)?;
+        let atd = MTL4ArgumentTableDescriptor::new();
+        atd.setInitializeBindings(true);
+        atd.setMaxBufferBindCount(1);
+        let table = self
+            .dev
+            .dev
+            .newArgumentTableWithDescriptor_error(&atd)
+            .map_err(|e| format!("util argument table ({name}): {e}"))?;
+        unsafe { table.setAddress_atIndex(addr, 0) };
+        self.ensure_compute()?;
+        let ActiveEncoder::Compute(ref e) = self.enc else {
+            unreachable!();
+        };
+        e.setComputePipelineState(&pso);
+        e.setArgumentTable(Some(&table));
+        unsafe {
+            e.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(
+                ind_addr,
+                MTLSize {
+                    width: tg.max(1) as usize,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        }
+        self.scratch.keep.tables.push(table);
+        Ok(())
+    }
+
+    fn util_indirect_tg(&self, name: &'static str) -> Result<u32, String> {
+        let pso = blit::compute_pipeline_for(self.dev, name)?;
+        Ok(self
+            .dev
+            .profile
+            .util_tg_for(u32::MAX, pso.maxTotalThreadsPerThreadgroup()) as u32)
+    }
+
+    /// Deterministic multi-level SIMD/threadgroup exclusive prefix scan (block = 256).
+    /// `totals_addr` must point to a zeroed `u32[2]` (`[total, overflow]`).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_prefix_scan(
+        &mut self,
+        src_addr: u64,
+        dst_addr: u64,
+        max_count: u32,
+        count_addr: u64,
+        count_mul: u32,
+        src_stride: u32,
+        totals_addr: u64,
+    ) -> Result<(), String> {
+        if max_count == 0 {
+            return Ok(());
+        }
+        let groups = max_count.div_ceil(SCAN_BLOCK);
+        let (sums_addr, block_offs_addr) = if groups > 1 {
+            let bytes = (groups as usize)
+                .checked_mul(4)
+                .ok_or("prefix scan scratch overflow")?;
+            (self.scratch.alloc_zeroed(bytes)?, self.scratch.alloc_zeroed(bytes)?)
+        } else {
+            (0, 0)
+        };
+        let sp = ScanParams {
+            src_addr,
+            dst_addr,
+            sums_addr,
+            totals_addr,
+            count_addr,
+            count: max_count,
+            count_mul,
+            src_stride,
+            is_top: u32::from(groups == 1),
+        };
+        self.dispatch_util_groups("vk_scan_blocks", struct_bytes(&sp), groups, SCAN_BLOCK)?;
+        self.compute_dispatch_barrier();
+        if groups > 1 {
+            self.encode_prefix_scan(sums_addr, block_offs_addr, groups, 0, 1, 1, totals_addr)?;
+            let ap = ScanAddParams {
+                dst_addr,
+                block_offs_addr,
+                totals_addr,
+                count_addr,
+                count: max_count,
+                count_mul,
+            };
+            self.dispatch_util_groups("vk_scan_add", struct_bytes(&ap), groups, SCAN_BLOCK)?;
+            self.compute_dispatch_barrier();
+        }
+        Ok(())
+    }
+
+    /// Compacts per-invocation geometry index slices into one submission-ordered
+    /// index buffer + one `MTLDrawPrimitivesIndirectArguments` (plus an optional
+    /// indirect dispatch record for parallel primitive clipping).
+    #[allow(clippy::too_many_arguments)]
+    fn compact_geometry_draws(
+        &mut self,
+        draws_addr: u64,
+        src_idx_addr: u64,
+        idx_bytes: usize,
+        max_threads: u32,
+        count_addr: u64,
+        count_mul: u32,
+        out_arity: u32,
+        clip_tg: Option<u32>,
+    ) -> Result<(u64, u64, u64), String> {
+        let offsets_bytes = (max_threads.max(1) as usize)
+            .checked_mul(4)
+            .ok_or("geometry compaction offset overflow")?;
+        let offsets_addr = self.scratch.alloc_zeroed(offsets_bytes)?;
+        let totals_addr = self.scratch.alloc_zeroed(8)?;
+        let compact_idx_addr = self.scratch.alloc_zeroed(idx_bytes)?;
+        let compact_draw_addr = self.scratch.alloc_zeroed(16)?;
+        let clip_ind_addr = if clip_tg.is_some() {
+            self.scratch.alloc_zeroed(12)?
+        } else {
+            0
+        };
+        self.encode_prefix_scan(
+            draws_addr,
+            offsets_addr,
+            max_threads,
+            count_addr,
+            count_mul,
+            6,
+            totals_addr,
+        )?;
+        let cp = GeomCompactParams {
+            draws_addr,
+            offsets_addr,
+            src_idx_addr,
+            dst_idx_addr: compact_idx_addr,
+            totals_addr,
+            compact_draw_addr,
+            clip_ind_addr,
+            count_addr,
+            threads: max_threads,
+            count_mul,
+            out_arity,
+            clip_tg: clip_tg.unwrap_or(0),
+        };
+        self.dispatch_util_1d("vk_geom_compact", struct_bytes(&cp), max_threads.max(1))?;
+        Ok((compact_draw_addr, compact_idx_addr, clip_ind_addr))
     }
     fn end_encoder(&mut self) {
         let had_ts = std::mem::take(&mut self.encoder_had_ts);
@@ -1242,6 +1443,8 @@ impl<'a> Encoder<'a> {
         }
         let pstat_ops = std::mem::take(&mut self.pending_pstat_ops);
         if !pstat_ops.is_empty() {
+            // Every pipeline-statistics utility kernel accumulates atomically, so all
+            // pending ops execute concurrently behind a single trailing Dispatch->Blit barrier.
             for op in pstat_ops {
                 match op {
                     PstatOp::Const { dst, deltas } => {
@@ -1267,7 +1470,7 @@ impl<'a> Encoder<'a> {
                         self.dispatch_util_1d(
                             "vk_pstats_add_indirect_draw",
                             struct_bytes(&p),
-                            1,
+                            draw_count.max(1),
                         )?;
                     }
                     PstatOp::GeomPrims {
@@ -1276,6 +1479,7 @@ impl<'a> Encoder<'a> {
                         threads,
                         out_arity,
                         clip,
+                        compact,
                     } => {
                         let p = PstatsGeomParams {
                             dst,
@@ -1283,9 +1487,13 @@ impl<'a> Encoder<'a> {
                             threads,
                             out_arity,
                             clip: u32::from(clip),
-                            _pad: 0,
+                            compact: u32::from(compact),
                         };
-                        self.dispatch_util_1d("vk_pstats_add_geom_prims", struct_bytes(&p), 1)?;
+                        self.dispatch_util_1d(
+                            "vk_pstats_add_geom_prims",
+                            struct_bytes(&p),
+                            if compact { 1 } else { threads.max(1) },
+                        )?;
                     }
                     PstatOp::Tess {
                         dst,
@@ -1303,7 +1511,11 @@ impl<'a> Encoder<'a> {
                             clip: u32::from(clip),
                             spacing,
                         };
-                        self.dispatch_util_1d("vk_pstats_add_tess", struct_bytes(&p), 1)?;
+                        self.dispatch_util_1d(
+                            "vk_pstats_add_tess",
+                            struct_bytes(&p),
+                            patch_count.max(1),
+                        )?;
                     }
                     PstatOp::ClipGeom {
                         dst,
@@ -1315,6 +1527,7 @@ impl<'a> Encoder<'a> {
                         vert_stride,
                         out_arity,
                         depth_clamp,
+                        compact_indirect,
                     } => {
                         let p = PstatsClipGeomParams {
                             dst,
@@ -1326,12 +1539,24 @@ impl<'a> Encoder<'a> {
                             vert_stride,
                             out_arity,
                             depth_clamp: u32::from(depth_clamp),
-                            _pad: 0,
+                            compact: u32::from(compact_indirect.is_some()),
                         };
-                        self.dispatch_util_1d("vk_pstats_clip_geom", struct_bytes(&p), 1)?;
+                        if let Some((clip_ind_addr, clip_tg)) = compact_indirect {
+                            self.dispatch_util_indirect(
+                                "vk_pstats_clip_geom",
+                                struct_bytes(&p),
+                                clip_ind_addr,
+                                clip_tg,
+                            )?;
+                        } else {
+                            self.dispatch_util_1d(
+                                "vk_pstats_clip_geom",
+                                struct_bytes(&p),
+                                threads.max(1),
+                            )?;
+                        }
                     }
                 }
-                self.compute_dispatch_barrier();
             }
             if let ActiveEncoder::Compute(ref e) = self.enc {
                 e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
@@ -2594,9 +2819,9 @@ impl<'a> Encoder<'a> {
                 arity,
                 stride_words: 4,
                 depth_clamp: u32::from(depth_clamp),
+                count_addr: 0,
             };
             self.dispatch_util_1d("vk_pstats_clip_prims", struct_bytes(&cp), prims)?;
-            self.compute_dispatch_barrier();
         }
         self.end_encoder();
         self.scratch.keep.pipelines.push(pipe_arc);
@@ -2865,6 +3090,12 @@ impl<'a> Encoder<'a> {
             (4 + g.iface.bindings.len()).max(4)
         };
 
+        let expand_tg = self
+            .dev
+            .profile
+            .geom_expand_tg_for(plan.threads, g.expand_pso.maxTotalThreadsPerThreadgroup());
+        let out_arity = g.iface.modes.output.arity();
+
         for inst in 0..instance_count {
             let in_addr = self.scratch.alloc_zeroed(plan.bytes[0] as usize)?;
             let vert_addr = self.scratch.alloc_zeroed(plan.bytes[1] as usize)?;
@@ -2912,21 +3143,48 @@ impl<'a> Encoder<'a> {
                 };
                 e.setComputePipelineState(&g.expand_pso);
                 e.setArgumentTable(Some(&table));
-                e.dispatchThreadgroups_threadsPerThreadgroup(
+                e.dispatchThreads_threadsPerThreadgroup(
                     MTLSize {
                         width: plan.threads as usize,
                         height: 1,
                         depth: 1,
                     },
                     MTLSize {
-                        width: 1,
+                        width: expand_tg,
                         height: 1,
                         depth: 1,
                     },
                 );
             }
+            let pstats = self.active_pstats_addr();
+            let want_clip = pstats.is_some_and(|(m, _)| {
+                m & VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT != 0
+            }) && !discard
+                && g.render_pso.is_some();
+            let do_compact = g.render_pso.is_some() && !discard && plan.threads > 1;
+            let compacted = if do_compact {
+                let clip_tg = if want_clip {
+                    Some(self.util_indirect_tg("vk_pstats_clip_geom")?)
+                } else {
+                    None
+                };
+                self.compute_dispatch_barrier();
+                let (cd, ci, cind) = self.compact_geometry_draws(
+                    draw_addr,
+                    idx_addr,
+                    plan.bytes[2] as usize,
+                    plan.threads,
+                    0,
+                    1,
+                    out_arity,
+                    clip_tg,
+                )?;
+                Some((cd, ci, clip_tg.map(|tg| (cind, tg))))
+            } else {
+                None
+            };
             self.end_encoder();
-            if let Some((mask, dst)) = self.active_pstats_addr() {
+            if let Some((mask, dst)) = pstats {
                 let mut d = [0u64; 11];
                 d[0] = u64::from(count);
                 d[1] = u64::from(primitives);
@@ -2938,29 +3196,36 @@ impl<'a> Encoder<'a> {
                         | VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT)
                     != 0
                 {
+                    let (src_draw, compact) = match compacted {
+                        Some((cd, _, _)) => (cd, true),
+                        None => (draw_addr, false),
+                    };
                     self.pending_pstat_ops.push(PstatOp::GeomPrims {
                         dst,
-                        draw_addr,
+                        draw_addr: src_draw,
                         threads: plan.threads,
-                        out_arity: g.iface.modes.output.arity(),
+                        out_arity,
                         clip: !discard && g.render_pso.is_some(),
+                        compact,
                     });
                 }
-                if mask & VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT != 0
-                    && !discard
-                    && g.render_pso.is_some()
-                {
+                if want_clip {
                     if let Some(pos_word_off) = programs::geom_position_word_offset(&g.iface) {
+                        let (src_draw, src_idx, compact_indirect) = match compacted {
+                            Some((cd, ci, cind)) => (cd, ci, cind),
+                            None => (draw_addr, idx_addr, None),
+                        };
                         self.pending_pstat_ops.push(PstatOp::ClipGeom {
                             dst,
                             vert_addr,
-                            idx_addr,
-                            draw_addr,
+                            idx_addr: src_idx,
+                            draw_addr: src_draw,
                             threads: plan.threads,
                             pos_word_off,
                             vert_stride: g.iface.vertex.words,
-                            out_arity: g.iface.modes.output.arity(),
+                            out_arity,
                             depth_clamp,
+                            compact_indirect,
                         });
                     }
                 }
@@ -2973,18 +3238,47 @@ impl<'a> Encoder<'a> {
                     rpso
                 };
                 if self.apply_raster_state(rpso_ref, &g.raster)? {
-                    let ActiveEncoder::Render(ref e, _, _) = self.enc else {
-                        unreachable!();
-                    };
-                    e.setArgumentTable_atStages(
-                        &table,
-                        MTLRenderStages::Vertex | MTLRenderStages::Fragment,
-                    );
-                    for t in 0..plan.threads {
-                        e.drawPrimitives_indirectBuffer(
-                            out_prim,
-                            draw_addr.wrapping_add(24 * u64::from(t)),
+                    if let Some((compact_draw_addr, compact_idx_addr, _)) = compacted {
+                        let render_table = self
+                            .dev
+                            .dev
+                            .newArgumentTableWithDescriptor_error(&atd)
+                            .map_err(|e| format!("geometry render argument table: {e}"))?;
+                        unsafe {
+                            render_table.setAddress_atIndex(vert_addr, 1);
+                            render_table.setAddress_atIndex(compact_idx_addr, 2);
+                            for &(slot, addr) in &user_addrs {
+                                render_table.setAddress_atIndex(addr, slot);
+                            }
+                            if use_frag_stats {
+                                if let Some((_, _, _, faddr)) = &frag_slot {
+                                    render_table.setAddress_atIndex(*faddr, STATS_BUFFER as usize);
+                                }
+                            }
+                        }
+                        let ActiveEncoder::Render(ref e, _, _) = self.enc else {
+                            unreachable!();
+                        };
+                        e.setArgumentTable_atStages(
+                            &render_table,
+                            MTLRenderStages::Vertex | MTLRenderStages::Fragment,
                         );
+                        e.drawPrimitives_indirectBuffer(out_prim, compact_draw_addr);
+                        self.scratch.keep.tables.push(render_table);
+                    } else {
+                        let ActiveEncoder::Render(ref e, _, _) = self.enc else {
+                            unreachable!();
+                        };
+                        e.setArgumentTable_atStages(
+                            &table,
+                            MTLRenderStages::Vertex | MTLRenderStages::Fragment,
+                        );
+                        for t in 0..plan.threads {
+                            e.drawPrimitives_indirectBuffer(
+                                out_prim,
+                                draw_addr.wrapping_add(24 * u64::from(t)),
+                            );
+                        }
                     }
                 }
             }
@@ -3371,44 +3665,36 @@ impl<'a> Encoder<'a> {
                         draw.patch_count,
                     )?;
                     self.compute_dispatch_barrier();
-                    self.dispatch_util_1d("vk_tess_prefix", struct_bytes(&count_params), 1)?;
-                    self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
-                    self.end_encoder();
-                    self.flush_pending_queries()?;
-                    self.end_encoder();
-                    let rset = self.scratch.take_for_flush();
-                    self.bridge
-                        .flush_and_wait(self.cb, rset, self.scratch.keep)?;
-                    self.pending_queue_barrier = true;
-                    self.paused_render = true;
-                    self.retain_active_pstats();
-                    {
-                        let fresh_rset = self.scratch.ensure_residency()?;
-                        for b in [&state_buf, &patches_buf, &factors_buf, &counts_buf, &offsets_buf]
-                        {
-                            fresh_rset.addAllocation(ProtocolObject::from_ref(&**b));
-                        }
-                    }
-                    for b in [&state_buf, &patches_buf, &factors_buf, &counts_buf, &offsets_buf] {
-                        self.scratch.keep.scratch.push(b.clone());
-                    }
-                    self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
-                    let (total_tris, overflow) = unsafe {
-                        let p = (totals_buf.contents().as_ptr() as *const u8).add(totals_off)
-                            as *const u32;
-                        (rd(p), rd(p.add(1)))
+                    self.encode_prefix_scan(
+                        counts_addr,
+                        offsets_addr,
+                        draw.patch_count,
+                        0,
+                        1,
+                        1,
+                        totals_addr,
+                    )?;
+                    let max_tris_per_patch: u32 = match (is_quad, spacing_code == 2) {
+                        (true, false) => 8192,
+                        (true, true) => 7938,
+                        (false, false) => 6144,
+                        (false, true) => 5953,
                     };
-                    if overflow != 0 {
-                        return Err("tess clip-stats triangle count overflow".into());
-                    }
-                    if total_tris > 0 {
+                    let inline_max = draw
+                        .patch_count
+                        .checked_mul(max_tris_per_patch)
+                        .filter(|&mt| {
+                            mt > 0
+                                && draw.patch_count <= 65_536
+                                && (mt as usize).checked_mul(96).is_some_and(|b| {
+                                    b <= self.dev.profile.tess_inline_scratch_budget
+                                })
+                        });
+                    if let Some(max_tris) = inline_max {
+                        // Zero-stall GPU-only indirect tessellation clip-stats path.
                         let eval_cs_pso = t.eval_cs_pipeline(self.dev)?;
-                        let total_verts = total_tris
-                            .checked_mul(3)
-                            .ok_or("tess clip-stats vertex count overflow")?;
-                        let buf_bytes = (total_verts as usize)
-                            .checked_mul(16)
-                            .ok_or("tess clip-stats buffer overflow")?;
+                        let clip_tg = self.util_indirect_tg("vk_pstats_clip_prims")?;
+                        let buf_bytes = (max_tris as usize) * 3 * 16;
                         let coords_addr = self.scratch.alloc_zeroed(buf_bytes)?;
                         let pos_addr = self.scratch.alloc_zeroed(buf_bytes)?;
                         let fm_entry = TessGeomFieldMap {
@@ -3422,28 +3708,28 @@ impl<'a> Encoder<'a> {
                             coords_addr,
                             field_map_addr,
                             out_words_addr: pos_addr,
-                            vertex_count: total_verts,
+                            vertex_count: 0,
                             dst_stride: 4,
                             field_count: 1,
                             _pad: 0,
                         };
                         let eval_params_addr =
                             self.scratch.alloc_addr(struct_bytes(&eval_params))?;
-                        let eval_table = self
-                            .dev
-                            .dev
-                            .newArgumentTableWithDescriptor_error(&atd)
-                            .map_err(|e| format!("tess clip-stats eval table: {e}"))?;
-                        unsafe {
-                            eval_table.setAddress_atIndex(state_addr, vk_tess::STATE);
-                            eval_table.setAddress_atIndex(eval_params_addr, TESS_EVAL_PARAMS_SLOT);
-                            eval_table.setAddress_atIndex(patches_addr, vk_tess::PATCHES);
-                        }
-                        self.bind_tess_stage_resources(
-                            &eval_table,
-                            &eval_layout.resources,
-                            "TES",
-                        )?;
+                        let eval_ind_addr = self.scratch.alloc_zeroed(12)?;
+                        let clip_ind_addr = self.scratch.alloc_zeroed(12)?;
+                        let prep = TessPrepareIndirectParams {
+                            totals_addr,
+                            eval_params_addr,
+                            eval_ind_addr,
+                            expand_ind_addr: 0,
+                            clip_ind_addr,
+                            pstats_dst: 0,
+                            invocations: 1,
+                            geom_tg: 1,
+                            util_tg: clip_tg,
+                            write_pstats: 0,
+                        };
+                        self.dispatch_util_1d("vk_tess_prepare_indirect", struct_bytes(&prep), 1)?;
                         let emit_params = TessEmitParams {
                             factors_addr,
                             counts_addr,
@@ -3459,6 +3745,21 @@ impl<'a> Encoder<'a> {
                             struct_bytes(&emit_params),
                             draw.patch_count,
                         )?;
+                        let eval_table = self
+                            .dev
+                            .dev
+                            .newArgumentTableWithDescriptor_error(&atd)
+                            .map_err(|e| format!("tess clip-stats eval table: {e}"))?;
+                        unsafe {
+                            eval_table.setAddress_atIndex(state_addr, vk_tess::STATE);
+                            eval_table.setAddress_atIndex(eval_params_addr, TESS_EVAL_PARAMS_SLOT);
+                            eval_table.setAddress_atIndex(patches_addr, vk_tess::PATCHES);
+                        }
+                        self.bind_tess_stage_resources(
+                            &eval_table,
+                            &eval_layout.resources,
+                            "TES",
+                        )?;
                         self.compute_dispatch_barrier();
                         {
                             let ActiveEncoder::Compute(ref e) = self.enc else {
@@ -3466,35 +3767,168 @@ impl<'a> Encoder<'a> {
                             };
                             e.setComputePipelineState(eval_cs_pso);
                             e.setArgumentTable(Some(&eval_table));
-                            e.dispatchThreadgroups_threadsPerThreadgroup(
-                                MTLSize {
-                                    width: (total_verts as usize).div_ceil(64).max(1),
-                                    height: 1,
-                                    depth: 1,
-                                },
-                                MTLSize {
-                                    width: 64,
-                                    height: 1,
-                                    depth: 1,
-                                },
-                            );
+                            unsafe {
+                                e.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(
+                                    eval_ind_addr,
+                                    MTLSize {
+                                        width: 64,
+                                        height: 1,
+                                        depth: 1,
+                                    },
+                                );
+                            }
                         }
                         self.compute_dispatch_barrier();
                         let cp = PstatsClipPrimsParams {
                             dst,
                             pos_addr,
-                            prim_count: total_tris,
+                            prim_count: 0,
                             arity: 3,
                             stride_words: 4,
                             depth_clamp: u32::from(!depth_clip),
+                            count_addr: totals_addr,
                         };
-                        self.dispatch_util_1d(
+                        self.dispatch_util_indirect(
                             "vk_pstats_clip_prims",
                             struct_bytes(&cp),
-                            total_tris,
+                            clip_ind_addr,
+                            clip_tg,
                         )?;
                         self.scratch.keep.tables.push(eval_table);
                         self.compute_dispatch_barrier();
+                    } else {
+                        self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
+                        self.end_encoder();
+                        self.flush_pending_queries()?;
+                        self.end_encoder();
+                        let rset = self.scratch.take_for_flush();
+                        self.bridge
+                            .flush_and_wait(self.cb, rset, self.scratch.keep)?;
+                        self.pending_queue_barrier = true;
+                        self.paused_render = true;
+                        self.retain_active_pstats();
+                        {
+                            let fresh_rset = self.scratch.ensure_residency()?;
+                            for b in [
+                                &state_buf,
+                                &patches_buf,
+                                &factors_buf,
+                                &counts_buf,
+                                &offsets_buf,
+                            ] {
+                                fresh_rset.addAllocation(ProtocolObject::from_ref(&**b));
+                            }
+                        }
+                        for b in [&state_buf, &patches_buf, &factors_buf, &counts_buf, &offsets_buf]
+                        {
+                            self.scratch.keep.scratch.push(b.clone());
+                        }
+                        self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
+                        let (total_tris, overflow) = unsafe {
+                            let p = (totals_buf.contents().as_ptr() as *const u8).add(totals_off)
+                                as *const u32;
+                            (rd(p), rd(p.add(1)))
+                        };
+                        if overflow != 0 {
+                            return Err("tess clip-stats triangle count overflow".into());
+                        }
+                        if total_tris > 0 {
+                            let eval_cs_pso = t.eval_cs_pipeline(self.dev)?;
+                            let total_verts = total_tris
+                                .checked_mul(3)
+                                .ok_or("tess clip-stats vertex count overflow")?;
+                            let buf_bytes = (total_verts as usize)
+                                .checked_mul(16)
+                                .ok_or("tess clip-stats buffer overflow")?;
+                            let coords_addr = self.scratch.alloc_zeroed(buf_bytes)?;
+                            let pos_addr = self.scratch.alloc_zeroed(buf_bytes)?;
+                            let fm_entry = TessGeomFieldMap {
+                                src_slot: 0,
+                                dst_word: 0,
+                                lanes: 4,
+                                _pad: 0,
+                            };
+                            let field_map_addr = self.scratch.alloc_addr(struct_bytes(&fm_entry))?;
+                            let eval_params = TessEvalParams {
+                                coords_addr,
+                                field_map_addr,
+                                out_words_addr: pos_addr,
+                                vertex_count: total_verts,
+                                dst_stride: 4,
+                                field_count: 1,
+                                _pad: 0,
+                            };
+                            let eval_params_addr =
+                                self.scratch.alloc_addr(struct_bytes(&eval_params))?;
+                            let eval_table = self
+                                .dev
+                                .dev
+                                .newArgumentTableWithDescriptor_error(&atd)
+                                .map_err(|e| format!("tess clip-stats eval table: {e}"))?;
+                            unsafe {
+                                eval_table.setAddress_atIndex(state_addr, vk_tess::STATE);
+                                eval_table
+                                    .setAddress_atIndex(eval_params_addr, TESS_EVAL_PARAMS_SLOT);
+                                eval_table.setAddress_atIndex(patches_addr, vk_tess::PATCHES);
+                            }
+                            self.bind_tess_stage_resources(
+                                &eval_table,
+                                &eval_layout.resources,
+                                "TES",
+                            )?;
+                            let emit_params = TessEmitParams {
+                                factors_addr,
+                                counts_addr,
+                                offsets_addr,
+                                out_coords_addr: coords_addr,
+                                patch_count: draw.patch_count,
+                                is_quad: u32::from(is_quad),
+                                is_cw: u32::from(is_cw),
+                                spacing: spacing_code,
+                            };
+                            self.dispatch_util_1d(
+                                "vk_tess_emit",
+                                struct_bytes(&emit_params),
+                                draw.patch_count,
+                            )?;
+                            self.compute_dispatch_barrier();
+                            {
+                                let ActiveEncoder::Compute(ref e) = self.enc else {
+                                    unreachable!();
+                                };
+                                e.setComputePipelineState(eval_cs_pso);
+                                e.setArgumentTable(Some(&eval_table));
+                                e.dispatchThreadgroups_threadsPerThreadgroup(
+                                    MTLSize {
+                                        width: (total_verts as usize).div_ceil(64).max(1),
+                                        height: 1,
+                                        depth: 1,
+                                    },
+                                    MTLSize {
+                                        width: 64,
+                                        height: 1,
+                                        depth: 1,
+                                    },
+                                );
+                            }
+                            self.compute_dispatch_barrier();
+                            let cp = PstatsClipPrimsParams {
+                                dst,
+                                pos_addr,
+                                prim_count: total_tris,
+                                arity: 3,
+                                stride_words: 4,
+                                depth_clamp: u32::from(!depth_clip),
+                                count_addr: 0,
+                            };
+                            self.dispatch_util_1d(
+                                "vk_pstats_clip_prims",
+                                struct_bytes(&cp),
+                                total_tris,
+                            )?;
+                            self.scratch.keep.tables.push(eval_table);
+                            self.compute_dispatch_barrier();
+                        }
                     }
                 }
             }
@@ -4147,54 +4581,95 @@ impl<'a> Encoder<'a> {
                 draw.patch_count,
             )?;
             self.compute_dispatch_barrier();
-            self.dispatch_util_1d("vk_tess_prefix", struct_bytes(&count_params), 1)?;
+            self.encode_prefix_scan(
+                counts_addr,
+                offsets_addr,
+                draw.patch_count,
+                0,
+                1,
+                1,
+                totals_addr,
+            )?;
 
-            self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
-            self.end_encoder();
-            self.flush_pending_queries()?;
-            self.end_encoder();
-            let rset = self.scratch.take_for_flush();
-            self.bridge
-                .flush_and_wait(self.cb, rset, self.scratch.keep)?;
-            self.pending_queue_barrier = true;
-            self.paused_render = true;
-            self.retain_active_pstats();
-
-            let (total_tris, overflow) = unsafe {
-                let p = (totals_buf.contents().as_ptr() as *const u8).add(totals_off) as *const u32;
-                (rd(p), rd(p.add(1)))
+            let max_tris_per_patch: u32 = match (is_quad, spacing_code == 2) {
+                (true, false) => 8192,
+                (true, true) => 7938,
+                (false, false) => 6144,
+                (false, true) => 5953,
             };
-            if overflow != 0 {
-                return Err("tess+geom tessellated triangle count overflow".into());
-            }
-            if total_tris == 0 {
-                let mut d = [0u64; 11];
-                d[0] = u64::from(used_verts);
-                d[1] = u64::from(draw.patch_count);
-                d[2] = u64::from(used_verts);
-                d[8] = u64::from(draw.patch_count);
-                self.record_pstat_const(d);
-                continue;
-            }
-            let total_verts = total_tris
-                .checked_mul(3)
-                .ok_or("tess+geom tessellated vertex count overflow")?;
-            let coords_bytes = (total_verts as usize)
-                .checked_mul(16)
-                .ok_or("tess+geom tess coord buffer overflow")?;
-            let plan = tg.geom_iface.plan(total_tris).map_err(|e| e.to_string())?;
-
-            // Re-attach stage-1 scratch buffers to the fresh command buffer's residency set.
-            {
-                let fresh_rset = self.scratch.ensure_residency()?;
-                for b in [&state_buf, &patches_buf, &factors_buf, &counts_buf, &offsets_buf] {
-                    fresh_rset.addAllocation(ProtocolObject::from_ref(&**b));
+            let inline_plan = draw.patch_count.checked_mul(max_tris_per_patch).and_then(|mt| {
+                if mt == 0 || draw.patch_count > 65_536 {
+                    return None;
                 }
-            }
-            for b in [&state_buf, &patches_buf, &factors_buf, &counts_buf, &offsets_buf] {
-                self.scratch.keep.scratch.push(b.clone());
-            }
-            self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
+                let tv = mt.checked_mul(3)?;
+                let cb = (tv as usize).checked_mul(16)?;
+                let p = tg.geom_iface.plan(mt).ok()?;
+                if p.threads > 65_536 {
+                    return None;
+                }
+                let total_b = cb
+                    .checked_add(p.bytes[0] as usize)?
+                    .checked_add(p.bytes[1] as usize)?
+                    .checked_add((p.bytes[2] as usize).checked_mul(2)?)?
+                    .checked_add(p.bytes[3] as usize)?
+                    .checked_add((p.threads as usize).checked_mul(4)?)?;
+                (total_b <= self.dev.profile.tess_inline_scratch_budget).then_some((tv, cb, p))
+            });
+            let (is_inline, total_verts, coords_bytes, plan) = if let Some((tv, cb, p)) =
+                inline_plan
+            {
+                self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
+                (true, tv, cb, p)
+            } else {
+                self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
+                self.end_encoder();
+                self.flush_pending_queries()?;
+                self.end_encoder();
+                let rset = self.scratch.take_for_flush();
+                self.bridge
+                    .flush_and_wait(self.cb, rset, self.scratch.keep)?;
+                self.pending_queue_barrier = true;
+                self.paused_render = true;
+                self.retain_active_pstats();
+
+                let (total_tris, overflow) = unsafe {
+                    let p =
+                        (totals_buf.contents().as_ptr() as *const u8).add(totals_off) as *const u32;
+                    (rd(p), rd(p.add(1)))
+                };
+                if overflow != 0 {
+                    return Err("tess+geom tessellated triangle count overflow".into());
+                }
+                if total_tris == 0 {
+                    let mut d = [0u64; 11];
+                    d[0] = u64::from(used_verts);
+                    d[1] = u64::from(draw.patch_count);
+                    d[2] = u64::from(used_verts);
+                    d[8] = u64::from(draw.patch_count);
+                    self.record_pstat_const(d);
+                    continue;
+                }
+                let tv = total_tris
+                    .checked_mul(3)
+                    .ok_or("tess+geom tessellated vertex count overflow")?;
+                let cb = (tv as usize)
+                    .checked_mul(16)
+                    .ok_or("tess+geom tess coord buffer overflow")?;
+                let p = tg.geom_iface.plan(total_tris).map_err(|e| e.to_string())?;
+
+                // Re-attach stage-1 scratch buffers to the fresh command buffer's residency set.
+                {
+                    let fresh_rset = self.scratch.ensure_residency()?;
+                    for b in [&state_buf, &patches_buf, &factors_buf, &counts_buf, &offsets_buf] {
+                        fresh_rset.addAllocation(ProtocolObject::from_ref(&**b));
+                    }
+                }
+                for b in [&state_buf, &patches_buf, &factors_buf, &counts_buf, &offsets_buf] {
+                    self.scratch.keep.scratch.push(b.clone());
+                }
+                self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
+                (false, tv, cb, p)
+            };
 
             let coords_addr = self.scratch.alloc_zeroed(coords_bytes)?;
             let geom_in_addr = self.scratch.alloc_zeroed(plan.bytes[0] as usize)?;
@@ -4206,7 +4681,7 @@ impl<'a> Encoder<'a> {
                 coords_addr,
                 field_map_addr,
                 out_words_addr: geom_in_addr,
-                vertex_count: total_verts,
+                vertex_count: if is_inline { 0 } else { total_verts },
                 dst_stride: tg.geom_iface.input.words,
                 field_count: tg.field_map.len() as u32,
                 _pad: 0,
@@ -4259,6 +4734,34 @@ impl<'a> Encoder<'a> {
                 }
             }
 
+            let pstats = self.active_pstats_addr();
+            let expand_tg = self
+                .dev
+                .profile
+                .geom_expand_tg_for(plan.threads, tg.expand_pso.maxTotalThreadsPerThreadgroup());
+            let invocations = tg.geom_iface.modes.invocations;
+            let out_arity = tg.geom_iface.modes.output.arity();
+            let ind_addrs = if is_inline {
+                let eval_ind_addr = self.scratch.alloc_zeroed(12)?;
+                let expand_ind_addr = self.scratch.alloc_zeroed(24)?;
+                let prep = TessPrepareIndirectParams {
+                    totals_addr,
+                    eval_params_addr,
+                    eval_ind_addr,
+                    expand_ind_addr,
+                    clip_ind_addr: 0,
+                    pstats_dst: pstats.map_or(0, |(_, d)| d),
+                    invocations,
+                    geom_tg: expand_tg as u32,
+                    util_tg: 1,
+                    write_pstats: u32::from(pstats.is_some()),
+                };
+                self.dispatch_util_1d("vk_tess_prepare_indirect", struct_bytes(&prep), 1)?;
+                Some((eval_ind_addr, expand_ind_addr))
+            } else {
+                None
+            };
+
             let emit_params = TessEmitParams {
                 factors_addr,
                 counts_addr,
@@ -4281,18 +4784,31 @@ impl<'a> Encoder<'a> {
                 };
                 e.setComputePipelineState(&tg.eval_cs_pso);
                 e.setArgumentTable(Some(&eval_table));
-                e.dispatchThreadgroups_threadsPerThreadgroup(
-                    MTLSize {
-                        width: (total_verts as usize).div_ceil(64).max(1),
-                        height: 1,
-                        depth: 1,
-                    },
-                    MTLSize {
-                        width: 64,
-                        height: 1,
-                        depth: 1,
-                    },
-                );
+                if let Some((eval_ind_addr, _)) = ind_addrs {
+                    unsafe {
+                        e.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(
+                            eval_ind_addr,
+                            MTLSize {
+                                width: 64,
+                                height: 1,
+                                depth: 1,
+                            },
+                        );
+                    }
+                } else {
+                    e.dispatchThreadgroups_threadsPerThreadgroup(
+                        MTLSize {
+                            width: (total_verts as usize).div_ceil(64).max(1),
+                            height: 1,
+                            depth: 1,
+                        },
+                        MTLSize {
+                            width: 64,
+                            height: 1,
+                            depth: 1,
+                        },
+                    );
+                }
             }
             self.compute_dispatch_barrier();
             {
@@ -4301,58 +4817,97 @@ impl<'a> Encoder<'a> {
                 };
                 e.setComputePipelineState(&tg.expand_pso);
                 e.setArgumentTable(Some(&geom_table));
-                e.dispatchThreadgroups_threadsPerThreadgroup(
-                    MTLSize {
-                        width: plan.threads as usize,
-                        height: 1,
-                        depth: 1,
-                    },
-                    MTLSize {
-                        width: 1,
-                        height: 1,
-                        depth: 1,
-                    },
-                );
+                if let Some((_, expand_ind_addr)) = ind_addrs {
+                    e.dispatchThreadsWithIndirectBuffer(expand_ind_addr);
+                } else {
+                    e.dispatchThreads_threadsPerThreadgroup(
+                        MTLSize {
+                            width: plan.threads as usize,
+                            height: 1,
+                            depth: 1,
+                        },
+                        MTLSize {
+                            width: expand_tg,
+                            height: 1,
+                            depth: 1,
+                        },
+                    );
+                }
             }
+            let want_clip = pstats.is_some_and(|(m, _)| {
+                m & VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT != 0
+            }) && !discard
+                && tg.render_pso.is_some();
+            let do_compact = tg.render_pso.is_some() && !discard && (is_inline || plan.threads > 1);
+            let compacted = if do_compact {
+                let clip_tg = if want_clip {
+                    Some(self.util_indirect_tg("vk_pstats_clip_geom")?)
+                } else {
+                    None
+                };
+                self.compute_dispatch_barrier();
+                let (cd, ci, cind) = self.compact_geometry_draws(
+                    geom_draw_addr,
+                    geom_idx_addr,
+                    plan.bytes[2] as usize,
+                    plan.threads,
+                    if is_inline { totals_addr } else { 0 },
+                    invocations,
+                    out_arity,
+                    clip_tg,
+                )?;
+                Some((cd, ci, clip_tg.map(|tg_w| (cind, tg_w))))
+            } else {
+                None
+            };
             self.end_encoder();
-            if let Some((mask, dst)) = self.active_pstats_addr() {
+            if let Some((mask, dst)) = pstats {
                 let mut d = [0u64; 11];
                 d[0] = u64::from(used_verts);
                 d[1] = u64::from(draw.patch_count);
                 d[2] = u64::from(used_verts);
-                d[3] = u64::from(plan.threads);
                 d[8] = u64::from(draw.patch_count);
-                d[9] = u64::from(total_verts);
+                if !is_inline {
+                    d[3] = u64::from(plan.threads);
+                    d[9] = u64::from(total_verts);
+                }
                 self.record_pstat_const(d);
                 if mask
                     & (VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT
                         | VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT)
                     != 0
                 {
+                    let (src_draw, compact) = match compacted {
+                        Some((cd, _, _)) => (cd, true),
+                        None => (geom_draw_addr, false),
+                    };
                     self.pending_pstat_ops.push(PstatOp::GeomPrims {
                         dst,
-                        draw_addr: geom_draw_addr,
+                        draw_addr: src_draw,
                         threads: plan.threads,
-                        out_arity: tg.geom_iface.modes.output.arity(),
+                        out_arity,
                         clip: !discard && tg.render_pso.is_some(),
+                        compact,
                     });
                 }
-                if mask & VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT != 0
-                    && !discard
-                    && tg.render_pso.is_some()
-                {
+                if want_clip {
                     if let Some(pos_word_off) = programs::geom_position_word_offset(&tg.geom_iface)
                     {
+                        let (src_draw, src_idx, compact_indirect) = match compacted {
+                            Some((cd, ci, cind)) => (cd, ci, cind),
+                            None => (geom_draw_addr, geom_idx_addr, None),
+                        };
                         self.pending_pstat_ops.push(PstatOp::ClipGeom {
                             dst,
                             vert_addr: geom_vert_addr,
-                            idx_addr: geom_idx_addr,
-                            draw_addr: geom_draw_addr,
+                            idx_addr: src_idx,
+                            draw_addr: src_draw,
                             threads: plan.threads,
                             pos_word_off,
                             vert_stride: tg.geom_iface.vertex.words,
-                            out_arity: tg.geom_iface.modes.output.arity(),
+                            out_arity,
                             depth_clamp: self.current_depth_clamp(&tg.raster),
+                            compact_indirect,
                         });
                     }
                 }
@@ -4365,18 +4920,47 @@ impl<'a> Encoder<'a> {
                     rpso
                 };
                 if self.apply_raster_state(rpso_ref, &tg.raster)? {
-                    let ActiveEncoder::Render(ref e, _, _) = self.enc else {
-                        unreachable!();
-                    };
-                    e.setArgumentTable_atStages(
-                        &geom_table,
-                        MTLRenderStages::Vertex | MTLRenderStages::Fragment,
-                    );
-                    for t in 0..plan.threads {
-                        e.drawPrimitives_indirectBuffer(
-                            out_prim,
-                            geom_draw_addr.wrapping_add(24 * u64::from(t)),
+                    if let Some((compact_draw_addr, compact_idx_addr, _)) = compacted {
+                        let render_table = self
+                            .dev
+                            .dev
+                            .newArgumentTableWithDescriptor_error(&g_atd)
+                            .map_err(|e| format!("tess+geom render argument table: {e}"))?;
+                        unsafe {
+                            render_table.setAddress_atIndex(geom_vert_addr, 1);
+                            render_table.setAddress_atIndex(compact_idx_addr, 2);
+                            for &(slot, addr) in &user_addrs {
+                                render_table.setAddress_atIndex(addr, slot);
+                            }
+                            if use_frag_stats {
+                                if let Some((_, _, _, faddr)) = &frag_slot {
+                                    render_table.setAddress_atIndex(*faddr, STATS_BUFFER as usize);
+                                }
+                            }
+                        }
+                        let ActiveEncoder::Render(ref e, _, _) = self.enc else {
+                            unreachable!();
+                        };
+                        e.setArgumentTable_atStages(
+                            &render_table,
+                            MTLRenderStages::Vertex | MTLRenderStages::Fragment,
                         );
+                        e.drawPrimitives_indirectBuffer(out_prim, compact_draw_addr);
+                        self.scratch.keep.tables.push(render_table);
+                    } else {
+                        let ActiveEncoder::Render(ref e, _, _) = self.enc else {
+                            unreachable!();
+                        };
+                        e.setArgumentTable_atStages(
+                            &geom_table,
+                            MTLRenderStages::Vertex | MTLRenderStages::Fragment,
+                        );
+                        for t in 0..plan.threads {
+                            e.drawPrimitives_indirectBuffer(
+                                out_prim,
+                                geom_draw_addr.wrapping_add(24 * u64::from(t)),
+                            );
+                        }
                     }
                 }
             }
@@ -4686,11 +5270,12 @@ impl<'a> Encoder<'a> {
             unsafe { table.setAddress_atIndex(args_addr, 0) };
 
             if indirect_addr.is_some() || multi_gpu {
-                let out_grid_addr = if multi_gpu {
-                    self.scratch.alloc_zeroed(12)?
-                } else {
-                    0
-                };
+                let out_grid_addr = self.scratch.alloc_zeroed(24)?;
+                let prof = self.dev.profile;
+                let max_tg = pass
+                    .pso
+                    .maxTotalThreadsPerThreadgroup()
+                    .clamp(1, u32::MAX as usize) as u32;
                 let params = PatchRayIndirectParams {
                     indirect_addr: indirect_addr.unwrap_or(0),
                     args_addr,
@@ -4700,6 +5285,10 @@ impl<'a> Encoder<'a> {
                     inline_x: dims.0,
                     inline_y: dims.1,
                     inline_z: dims.2,
+                    tile_x: prof.ray_tile_2d[0],
+                    tile_y: prof.ray_tile_2d[1],
+                    max_tg,
+                    _pad: 0,
                 };
                 self.dispatch_util_1d("vk_patch_ray_indirect", struct_bytes(&params), 1)?;
                 let ActiveEncoder::Compute(ref e) = self.enc else {
@@ -4712,38 +5301,28 @@ impl<'a> Encoder<'a> {
                 );
                 e.setComputePipelineState(&pass.pso);
                 e.setArgumentTable(Some(&table));
-                let dispatch_buf = if multi_gpu {
-                    out_grid_addr
-                } else {
-                    indirect_addr.unwrap()
-                };
-                unsafe {
-                    e.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(
-                        dispatch_buf,
-                        MTLSize {
-                            width: 1,
-                            height: 1,
-                            depth: 1,
-                        },
-                    );
-                }
+                e.dispatchThreadsWithIndirectBuffer(out_grid_addr);
             } else {
+                let (tx, ty, tz) = self
+                    .dev
+                    .profile
+                    .ray_tile_for(dims, pass.pso.maxTotalThreadsPerThreadgroup());
                 self.ensure_compute()?;
                 let ActiveEncoder::Compute(ref e) = self.enc else {
                     unreachable!();
                 };
                 e.setComputePipelineState(&pass.pso);
                 e.setArgumentTable(Some(&table));
-                e.dispatchThreadgroups_threadsPerThreadgroup(
+                e.dispatchThreads_threadsPerThreadgroup(
                     MTLSize {
                         width: dims.0 as usize,
                         height: dims.1 as usize,
                         depth: dims.2 as usize,
                     },
                     MTLSize {
-                        width: 1,
-                        height: 1,
-                        depth: 1,
+                        width: tx as usize,
+                        height: ty as usize,
+                        depth: tz as usize,
                     },
                 );
             }

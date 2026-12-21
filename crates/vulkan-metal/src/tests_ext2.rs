@@ -4953,3 +4953,615 @@ fn gpu_pipeline_statistics_clip_and_fragment() {
         vk_destroy_instance(inst, null());
     }
 }
+
+
+#[test]
+fn gpu_geometry_multi_prim_compaction_and_stats() {
+    if !is_available() {
+        return;
+    }
+    let _tmp = init_shader_env("geom-compact");
+    let vs = geom_vs_spirv();
+    let gs = geom_gs_spirv();
+    let fs = geom_fs_spirv();
+    let tcs0 = tess_tri_tcs_level_spirv(0.0);
+    let tcs1 = tess_tri_tcs_level_spirv(1.0);
+    let tes = tess_tes_spirv();
+    unsafe {
+        let (inst, _phys, dev, queue) = create_device_with_exts(&[]);
+        let vsm = make_sm(dev, &vs);
+        let gsm = make_sm(dev, &gs);
+        let fsm = make_sm(dev, &fs);
+        let tcs0m = make_sm(dev, &tcs0);
+        let tcs1m = make_sm(dev, &tcs1);
+        let tesm = make_sm(dev, &tes);
+        let pl = make_pl(dev, &[], 0);
+        let fmt = 37u32;
+        let dr = VkPipelineRenderingCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+            p_next: null(),
+            view_mask: 0,
+            color_attachment_count: 1,
+            p_color_attachment_formats: &fmt,
+            depth_attachment_format: 0,
+            stencil_attachment_format: 0,
+        };
+        let vb_desc = VkVertexInputBindingDescription {
+            binding: 0,
+            stride: 16,
+            input_rate: 0,
+        };
+        let va_desc = VkVertexInputAttributeDescription {
+            location: 0,
+            binding: 0,
+            format: 109,
+            offset: 0,
+        };
+        let vi = VkPipelineVertexInputStateCreateInfo {
+            s_type: 19,
+            p_next: null(),
+            flags: 0,
+            vertex_binding_description_count: 1,
+            p_vertex_binding_descriptions: &vb_desc,
+            vertex_attribute_description_count: 1,
+            p_vertex_attribute_descriptions: &va_desc,
+        };
+        let ia_tri = VkPipelineInputAssemblyStateCreateInfo {
+            s_type: 20,
+            p_next: null(),
+            flags: 0,
+            topology: 3,
+            primitive_restart_enable: 0,
+        };
+        let ia_patch = VkPipelineInputAssemblyStateCreateInfo {
+            topology: 10,
+            ..ia_tri
+        };
+        let ts = VkPipelineTessellationStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            patch_control_points: 3,
+        };
+        let mk = |stage, module| VkPipelineShaderStageCreateInfo {
+            s_type: 18,
+            p_next: null(),
+            flags: 0,
+            stage,
+            module,
+            p_name: c"main".as_ptr(),
+            p_specialization_info: null(),
+        };
+        let g_stages = [
+            mk(VK_SHADER_STAGE_VERTEX_BIT, vsm),
+            mk(VK_SHADER_STAGE_GEOMETRY_BIT, gsm),
+            mk(VK_SHADER_STAGE_FRAGMENT_BIT, fsm),
+        ];
+        let mut p_geom = 0u64;
+        assert_eq!(
+            vk_create_graphics_pipelines(
+                dev,
+                0,
+                1,
+                &VkGraphicsPipelineCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                    p_next: &dr as *const _ as *const c_void,
+                    flags: 0,
+                    stage_count: 3,
+                    p_stages: g_stages.as_ptr(),
+                    p_vertex_input_state: &vi,
+                    p_input_assembly_state: &ia_tri,
+                    p_tessellation_state: null(),
+                    p_viewport_state: null(),
+                    p_rasterization_state: null(),
+                    p_multisample_state: null(),
+                    p_depth_stencil_state: null(),
+                    p_color_blend_state: null(),
+                    p_dynamic_state: null(),
+                    layout: pl,
+                    render_pass: 0,
+                    subpass: 0,
+                    base_pipeline_handle: 0,
+                    base_pipeline_index: -1,
+                },
+                null(),
+                &mut p_geom,
+            ),
+            VK_SUCCESS
+        );
+        let mk_tg = |tcsm| {
+            let st = [
+                mk(VK_SHADER_STAGE_VERTEX_BIT, vsm),
+                mk(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, tcsm),
+                mk(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, tesm),
+                mk(VK_SHADER_STAGE_GEOMETRY_BIT, gsm),
+                mk(VK_SHADER_STAGE_FRAGMENT_BIT, fsm),
+            ];
+            let mut p = 0u64;
+            assert_eq!(
+                vk_create_graphics_pipelines(
+                    dev,
+                    0,
+                    1,
+                    &VkGraphicsPipelineCreateInfo {
+                        s_type: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                        p_next: &dr as *const _ as *const c_void,
+                        flags: 0,
+                        stage_count: 5,
+                        p_stages: st.as_ptr(),
+                        p_vertex_input_state: &vi,
+                        p_input_assembly_state: &ia_patch,
+                        p_tessellation_state: &ts as *const _ as *const c_void,
+                        p_viewport_state: null(),
+                        p_rasterization_state: null(),
+                        p_multisample_state: null(),
+                        p_depth_stencil_state: null(),
+                        p_color_blend_state: null(),
+                        p_dynamic_state: null(),
+                        layout: pl,
+                        render_pass: 0,
+                        subpass: 0,
+                        base_pipeline_handle: 0,
+                        base_pipeline_index: -1,
+                    },
+                    null(),
+                    &mut p,
+                ),
+                VK_SUCCESS
+            );
+            p
+        };
+        let p_tg0 = mk_tg(tcs0m);
+        let p_tg1 = mk_tg(tcs1m);
+
+        // 600 triangles (> 256 to exercise multi-level prefix scan + single-draw compaction):
+        // 300 fullscreen interleaved with 300 outside frustum.
+        let mut verts: Vec<[f32; 4]> = Vec::with_capacity(600 * 3);
+        for i in 0..600 {
+            if i % 2 == 0 {
+                verts.extend_from_slice(&[
+                    [-1.0, -1.0, 0.0, 1.0],
+                    [3.0, -1.0, 0.0, 1.0],
+                    [-1.0, 3.0, 0.0, 1.0],
+                ]);
+            } else {
+                verts.extend_from_slice(&[
+                    [2.0, 2.0, 0.0, 1.0],
+                    [4.0, 2.0, 0.0, 1.0],
+                    [2.0, 4.0, 0.0, 1.0],
+                ]);
+            }
+        }
+        let vbytes = std::slice::from_raw_parts(verts.as_ptr() as *const u8, verts.len() * 16);
+        let (vb, _) = alloc_typed_buffer(dev, vbytes.len() as u64, 0x82, 2);
+        copy_to_private(dev, queue, vb, vbytes);
+
+        let mut qp = 0u64;
+        assert_eq!(
+            vk_create_query_pool(
+                dev,
+                &VkQueryPoolCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                    p_next: null(),
+                    flags: 0,
+                    query_type: VK_QUERY_TYPE_PIPELINE_STATISTICS,
+                    query_count: 3,
+                    pipeline_statistics: VK_QUERY_PIPELINE_STATISTIC_ALL_CORE_MASK,
+                },
+                null(),
+                &mut qp,
+            ),
+            VK_SUCCESS
+        );
+        let (img, view) = make_simple_render_target(dev, 8, 8);
+        let (_cp, cmd) = new_cmd(dev);
+        assert_eq!(vk_begin_command_buffer(cmd, null()), VK_SUCCESS);
+        vk_cmd_reset_query_pool(cmd, qp, 0, 3);
+        let att = VkRenderingAttachmentInfo {
+            s_type: 0,
+            p_next: null(),
+            image_view: view,
+            image_layout: 2,
+            resolve_mode: 0,
+            resolve_image_view: 0,
+            resolve_image_layout: 0,
+            load_op: 1,
+            store_op: 0,
+            clear_value: VkClearValue {
+                color: VkClearColorValue { float32: [0.0; 4] },
+            },
+        };
+        vk_cmd_begin_rendering(
+            cmd,
+            &VkRenderingInfo {
+                s_type: 0,
+                p_next: null(),
+                flags: 0,
+                render_area: VkRect2D {
+                    offset: VkOffset2D::default(),
+                    extent: VkExtent2D {
+                        width: 8,
+                        height: 8,
+                    },
+                },
+                layer_count: 1,
+                view_mask: 0,
+                color_attachment_count: 1,
+                p_color_attachments: &att,
+                p_depth_attachment: null(),
+                p_stencil_attachment: null(),
+            },
+        );
+        vk_cmd_bind_vertex_buffers(cmd, 0, 1, &vb, &0u64);
+        // 0: 600-tri geometry shader compaction + indirect clip stats
+        vk_cmd_begin_query(cmd, qp, 0, 0);
+        vk_cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_geom);
+        vk_cmd_draw(cmd, 600 * 3, 1, 0, 0);
+        vk_cmd_end_query(cmd, qp, 0);
+        // 1: 0-triangle culled tess+geom patch on zero-stall inline indirect path
+        vk_cmd_begin_query(cmd, qp, 1, 0);
+        vk_cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_tg0);
+        vk_cmd_draw(cmd, 3, 1, 0, 0);
+        vk_cmd_end_query(cmd, qp, 1);
+        // 2: 600-patch tess+geom (level 1 -> exceeds inline worst-case budget; fallback + multi-level scan)
+        vk_cmd_begin_query(cmd, qp, 2, 0);
+        vk_cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_tg1);
+        vk_cmd_draw(cmd, 600 * 3, 1, 0, 0);
+        vk_cmd_end_query(cmd, qp, 2);
+        vk_cmd_end_rendering(cmd);
+        assert_eq!(vk_end_command_buffer(cmd), VK_SUCCESS);
+        submit_one_and_wait(dev, queue, cmd);
+        assert_ne!(readback_pixel_rgba8(dev, queue, img, 8, 8, 4, 4), [0, 0, 0, 0]);
+
+        let mut got = [[0u64; 11]; 3];
+        assert_eq!(
+            vk_get_query_pool_results(
+                dev,
+                qp,
+                0,
+                3,
+                std::mem::size_of_val(&got),
+                got.as_mut_ptr().cast(),
+                88,
+                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
+            ),
+            VK_SUCCESS
+        );
+        assert_eq!(
+            (got[0][3], got[0][4], got[0][5], got[0][6], got[0][7]),
+            (600, 600, 600, 600, 300 * 64),
+            "600-tri geom={:?}",
+            got[0]
+        );
+        assert_eq!(
+            (got[1][3], got[1][4], got[1][5], got[1][6], got[1][7], got[1][8], got[1][9]),
+            (0, 0, 0, 0, 0, 1, 0),
+            "culled inline tess+geom={:?}",
+            got[1]
+        );
+        assert_eq!(
+            (got[2][3], got[2][4], got[2][5], got[2][6], got[2][7], got[2][8], got[2][9]),
+            (600, 600, 600, 600, 300 * 64, 600, 1800),
+            "600-patch fallback tess+geom={:?}",
+            got[2]
+        );
+        vk_destroy_query_pool(dev, qp, null());
+        vk_destroy_device(dev, null());
+        vk_destroy_instance(inst, null());
+    }
+}
+
+fn rt_rgen_call_2d_spirv() -> Vec<u32> {
+    // Raygen: call callable(0) with payload = 0; store payload into ssbo[id.y * size.x + id.x].
+    let mut w = vec![0x0723_0203, 0x0001_0400, 0, 60, 0];
+    spv_push(&mut w, 17, &[4479]); // RayTracingKHR
+    spv_push(&mut w, 10, &spv_str("SPV_KHR_ray_tracing"));
+    spv_push(&mut w, 14, &[0, 1]);
+    let mut ep = vec![5313, 10];
+    ep.extend(spv_str("main"));
+    ep.extend_from_slice(&[20, 21, 22, 23]);
+    spv_push(&mut w, 15, &ep);
+    spv_push(&mut w, 71, &[20, 34, 0]);
+    spv_push(&mut w, 71, &[20, 33, 0]);
+    spv_push(&mut w, 71, &[12, 2]); // Block
+    spv_push(&mut w, 72, &[12, 0, 35, 0]);
+    spv_push(&mut w, 71, &[11, 6, 4]); // ArrayStride 4
+    spv_push(&mut w, 71, &[21, 11, 5319]); // LaunchIdKHR
+    spv_push(&mut w, 71, &[22, 11, 5320]); // LaunchSizeKHR
+    spv_push(&mut w, 71, &[23, 30, 0]); // Location 0
+    spv_push(&mut w, 19, &[1]); // void
+    spv_push(&mut w, 33, &[2, 1]);
+    spv_push(&mut w, 21, &[3, 32, 0]); // u32
+    spv_push(&mut w, 23, &[4, 3, 3]); // uvec3
+    spv_push(&mut w, 43, &[3, 5, 0]); // 0u
+    spv_push(&mut w, 43, &[3, 6, 256]); // 256u
+    spv_push(&mut w, 28, &[11, 3, 6]); // u32[256]
+    spv_push(&mut w, 30, &[12, 11]); // struct { u32[256] }
+    spv_push(&mut w, 32, &[13, 12, 12]); // ptr StorageBuffer struct
+    spv_push(&mut w, 32, &[14, 12, 3]); // ptr StorageBuffer u32
+    spv_push(&mut w, 32, &[15, 1, 4]); // ptr Input uvec3
+    spv_push(&mut w, 32, &[16, 5328, 3]); // ptr CallableDataKHR u32
+    spv_push(&mut w, 59, &[13, 20, 12]);
+    spv_push(&mut w, 59, &[15, 21, 1]);
+    spv_push(&mut w, 59, &[15, 22, 1]);
+    spv_push(&mut w, 59, &[16, 23, 5328]);
+    spv_push(&mut w, 54, &[1, 10, 0, 2]);
+    spv_push(&mut w, 248, &[30]);
+    spv_push(&mut w, 62, &[23, 5]); // payload = 0
+    spv_push(&mut w, 4446, &[5, 23]); // OpExecuteCallableKHR(0, payload)
+    spv_push(&mut w, 61, &[3, 31, 23]); // res
+    spv_push(&mut w, 61, &[4, 32, 21]); // id
+    spv_push(&mut w, 61, &[4, 33, 22]); // size
+    spv_push(&mut w, 81, &[3, 34, 32, 0]); // id.x
+    spv_push(&mut w, 81, &[3, 35, 32, 1]); // id.y
+    spv_push(&mut w, 81, &[3, 36, 33, 0]); // size.x
+    spv_push(&mut w, 132, &[3, 37, 35, 36]); // id.y * size.x
+    spv_push(&mut w, 128, &[3, 38, 37, 34]); // idx
+    spv_push(&mut w, 65, &[14, 39, 20, 5, 38]);
+    spv_push(&mut w, 62, &[39, 31]);
+    spv_push(&mut w, 253, &[]);
+    spv_push(&mut w, 56, &[]);
+    validate_spv(&w);
+    w
+}
+
+fn rt_callable_rec_spirv(target_depth: u32) -> Vec<u32> {
+    // Callable: n = incoming + 1; if (n < target_depth) { out = n; call(0, out); incoming = out; } else { incoming = n; }
+    let mut w = vec![0x0723_0203, 0x0001_0400, 0, 50, 0];
+    spv_push(&mut w, 17, &[4479]);
+    spv_push(&mut w, 10, &spv_str("SPV_KHR_ray_tracing"));
+    spv_push(&mut w, 14, &[0, 1]);
+    let mut ep = vec![5318, 10]; // CallableKHR
+    ep.extend(spv_str("main"));
+    ep.extend_from_slice(&[20, 21]);
+    spv_push(&mut w, 15, &ep);
+    spv_push(&mut w, 71, &[20, 30, 0]); // IncomingCallableDataKHR loc 0
+    spv_push(&mut w, 71, &[21, 30, 1]); // CallableDataKHR loc 1
+    spv_push(&mut w, 19, &[1]); // void
+    spv_push(&mut w, 20, &[2]); // bool
+    spv_push(&mut w, 33, &[3, 1]); // fn()
+    spv_push(&mut w, 21, &[4, 32, 0]); // u32
+    spv_push(&mut w, 43, &[4, 5, 0]); // 0u
+    spv_push(&mut w, 43, &[4, 6, 1]); // 1u
+    spv_push(&mut w, 43, &[4, 7, target_depth]);
+    spv_push(&mut w, 32, &[11, 5329, 4]); // ptr IncomingCallableDataKHR u32
+    spv_push(&mut w, 32, &[12, 5328, 4]); // ptr CallableDataKHR u32
+    spv_push(&mut w, 59, &[11, 20, 5329]);
+    spv_push(&mut w, 59, &[12, 21, 5328]);
+    spv_push(&mut w, 54, &[1, 10, 0, 3]);
+    spv_push(&mut w, 248, &[30]);
+    spv_push(&mut w, 61, &[4, 31, 20]); // incoming
+    spv_push(&mut w, 128, &[4, 32, 31, 6]); // n = incoming + 1
+    spv_push(&mut w, 176, &[2, 33, 32, 7]); // ULessThan n < target_depth
+    spv_push(&mut w, 247, &[36, 0]); // SelectionMerge
+    spv_push(&mut w, 250, &[33, 34, 35]);
+    spv_push(&mut w, 248, &[34]);
+    spv_push(&mut w, 62, &[21, 32]); // out = n
+    spv_push(&mut w, 4446, &[5, 21]); // OpExecuteCallableKHR(0, out)
+    spv_push(&mut w, 61, &[4, 37, 21]);
+    spv_push(&mut w, 62, &[20, 37]);
+    spv_push(&mut w, 249, &[36]);
+    spv_push(&mut w, 248, &[35]);
+    spv_push(&mut w, 62, &[20, 32]);
+    spv_push(&mut w, 249, &[36]);
+    spv_push(&mut w, 248, &[36]);
+    spv_push(&mut w, 253, &[]);
+    spv_push(&mut w, 56, &[]);
+    validate_spv(&w);
+    w
+}
+
+#[test]
+fn gpu_ray_tracing_recursive_depth_and_2d_tile() {
+    if !is_available() {
+        return;
+    }
+    let _tmp = init_shader_env("rt-depth-2d");
+    unsafe {
+        let (inst, phys, dev, queue) = create_device_with_exts(&[
+            c"VK_KHR_acceleration_structure".as_ptr(),
+            c"VK_KHR_ray_query".as_ptr(),
+            c"VK_KHR_ray_tracing_pipeline".as_ptr(),
+            c"VK_KHR_deferred_host_operations".as_ptr(),
+        ]);
+        if !supports_raytracing(phys) {
+            vk_destroy_device(dev, null());
+            vk_destroy_instance(inst, null());
+            return;
+        }
+        #[repr(C)]
+        struct RtProps {
+            s_type: u32,
+            p_next: *mut c_void,
+            vals: [u32; 8],
+        }
+        let mut rtp = RtProps {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR,
+            p_next: null_mut(),
+            vals: [0; 8],
+        };
+        let mut p2 = VkPhysicalDeviceProperties2 {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            p_next: (&mut rtp as *mut RtProps).cast(),
+            properties: std::mem::zeroed(),
+        };
+        vk_get_physical_device_properties2(phys, &mut p2);
+        let max_depth = rtp.vals[1];
+        assert!(max_depth >= 3, "unexpected maxRayRecursionDepth={max_depth}");
+        let target_depth = if max_depth >= 6 {
+            assert_eq!(max_depth, 8);
+            5u32
+        } else {
+            2u32
+        };
+
+        let rgen = rt_rgen_call_2d_spirv();
+        let call = rt_callable_rec_spirv(target_depth);
+        let (out_buf, out_mem) = alloc_host_buffer(dev, 256 * 4, 0x20);
+        let dsl = make_dsl(
+            dev,
+            &[VkDescriptorSetLayoutBinding {
+                binding: 0,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+                p_immutable_samplers: null(),
+            }],
+            null(),
+        );
+        let pl = make_pl(dev, &[dsl], 0);
+        let set = alloc_set(dev, dsl);
+        let bo = VkDescriptorBufferInfo {
+            buffer: out_buf,
+            offset: 0,
+            range: 256 * 4,
+        };
+        let wd = VkWriteDescriptorSet {
+            s_type: 35,
+            p_next: null(),
+            dst_set: set,
+            dst_binding: 0,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            p_image_info: null(),
+            p_buffer_info: &bo,
+            p_texel_buffer_view: null(),
+        };
+        vk_update_descriptor_sets(dev, 1, &wd, 0, null());
+        let sm_rg = make_sm(dev, &rgen);
+        let sm_c = make_sm(dev, &call);
+        let stages = [
+            VkPipelineShaderStageCreateInfo {
+                s_type: 18,
+                p_next: null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+                module: sm_rg,
+                p_name: c"main".as_ptr(),
+                p_specialization_info: null(),
+            },
+            VkPipelineShaderStageCreateInfo {
+                s_type: 18,
+                p_next: null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_CALLABLE_BIT_KHR,
+                module: sm_c,
+                p_name: c"main".as_ptr(),
+                p_specialization_info: null(),
+            },
+        ];
+        let groups = [
+            VkRayTracingShaderGroupCreateInfoKHR {
+                s_type: VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+                p_next: null(),
+                ty: VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+                general_shader: 0,
+                closest_hit_shader: VK_SHADER_UNUSED_KHR,
+                any_hit_shader: VK_SHADER_UNUSED_KHR,
+                intersection_shader: VK_SHADER_UNUSED_KHR,
+                p_shader_group_capture_replay_handle: null(),
+            },
+            VkRayTracingShaderGroupCreateInfoKHR {
+                s_type: VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+                p_next: null(),
+                ty: VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+                general_shader: 1,
+                closest_hit_shader: VK_SHADER_UNUSED_KHR,
+                any_hit_shader: VK_SHADER_UNUSED_KHR,
+                intersection_shader: VK_SHADER_UNUSED_KHR,
+                p_shader_group_capture_replay_handle: null(),
+            },
+        ];
+        let mut pipe = 0u64;
+        assert_eq!(
+            vk_create_ray_tracing_pipelines_khr(
+                dev,
+                0,
+                0,
+                1,
+                &VkRayTracingPipelineCreateInfoKHR {
+                    s_type: VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
+                    p_next: null(),
+                    flags: 0,
+                    stage_count: 2,
+                    p_stages: stages.as_ptr(),
+                    group_count: 2,
+                    p_groups: groups.as_ptr(),
+                    max_pipeline_ray_recursion_depth: target_depth,
+                    p_library_info: null(),
+                    p_library_interface: null(),
+                    p_dynamic_state: null(),
+                    layout: pl,
+                    base_pipeline_handle: 0,
+                    base_pipeline_index: -1,
+                },
+                null(),
+                &mut pipe,
+            ),
+            VK_SUCCESS
+        );
+        let mut handles = [0u8; 64];
+        assert_eq!(
+            vk_get_ray_tracing_shader_group_handles_khr(
+                dev,
+                pipe,
+                0,
+                2,
+                64,
+                handles.as_mut_ptr().cast()
+            ),
+            VK_SUCCESS
+        );
+        let mut sbt = [0u8; 128];
+        sbt[0..32].copy_from_slice(&handles[0..32]);
+        sbt[64..96].copy_from_slice(&handles[32..64]);
+        let (sbt_buf, _) = alloc_typed_buffer(dev, 128, 0x0402, 2);
+        copy_to_private(dev, queue, sbt_buf, &sbt);
+        let sbt_addr = buf_addr(dev, sbt_buf);
+        let r_rgen = VkStridedDeviceAddressRegionKHR {
+            device_address: sbt_addr,
+            stride: 64,
+            size: 64,
+        };
+        let r_call = VkStridedDeviceAddressRegionKHR {
+            device_address: sbt_addr + 64,
+            stride: 64,
+            size: 64,
+        };
+        let empty = VkStridedDeviceAddressRegionKHR::default();
+        let (w, h) = (19u32, 13u32); // non-multiple of 8x8 tile -> 247 rays
+        let zeros = vec![0u8; 256 * 4];
+        let want = vec![target_depth; (w * h) as usize];
+
+        // Direct 2D tiled traceRays.
+        write_mem(dev, out_mem, 0, &zeros);
+        let (_cp, cmd) = new_cmd(dev);
+        assert_eq!(vk_begin_command_buffer(cmd, null()), VK_SUCCESS);
+        vk_cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pipe);
+        vk_cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pl, 0, 1, &set, 0, null());
+        vk_cmd_trace_rays_khr(cmd, &r_rgen, &empty, &empty, &r_call, w, h, 1);
+        assert_eq!(vk_end_command_buffer(cmd), VK_SUCCESS);
+        submit_one_and_wait(dev, queue, cmd);
+        assert_eq!(read_mem_u32(dev, out_mem, (w * h) as usize), want);
+        assert_eq!(read_mem_u32(dev, out_mem, 256)[(w * h) as usize], 0);
+
+        // Indirect 2D tiled traceRays from StorageModePrivate indirect buffer.
+        write_mem(dev, out_mem, 0, &zeros);
+        let (ind_buf, _) = alloc_typed_buffer(dev, 64, 0x102, 2);
+        let dims = [w, h, 1u32];
+        copy_to_private(dev, queue, ind_buf, std::slice::from_raw_parts(dims.as_ptr() as *const u8, 12));
+        let (_cp2, cmd2) = new_cmd(dev);
+        assert_eq!(vk_begin_command_buffer(cmd2, null()), VK_SUCCESS);
+        vk_cmd_bind_pipeline(cmd2, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pipe);
+        vk_cmd_bind_descriptor_sets(cmd2, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pl, 0, 1, &set, 0, null());
+        vk_cmd_trace_rays_indirect_khr(cmd2, &r_rgen, &empty, &empty, &r_call, buf_addr(dev, ind_buf));
+        assert_eq!(vk_end_command_buffer(cmd2), VK_SUCCESS);
+        submit_one_and_wait(dev, queue, cmd2);
+        assert_eq!(read_mem_u32(dev, out_mem, (w * h) as usize), want);
+        assert_eq!(read_mem_u32(dev, out_mem, 256)[(w * h) as usize], 0);
+
+        vk_destroy_device(dev, null());
+        vk_destroy_instance(inst, null());
+    }
+}

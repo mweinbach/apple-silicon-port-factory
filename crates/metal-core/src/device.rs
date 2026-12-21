@@ -210,6 +210,162 @@ fn detect_gpu_core_count(_registry_id: u64) -> u32 {
     0
 }
 
+/// Per-Apple-Silicon-GPU-generation tuning profile shared across Metal 4 backends.
+///
+/// Families:
+/// - `7` (M1 / A14), `8` (M2 / A15–A16): static register file partitioning, `1024`
+///   mesh-grid ceiling, software ray tracing.
+/// - `9` (M3 / M4 / A17 Pro / A18): Dynamic Caching, hardware ray tracing,
+///   `1_048_575` (`65_535` per dim) mesh-grid ceiling.
+/// - `10` (M5 / A19 Pro), `11+` (M6 / A20+): Dynamic Caching, hardware ray tracing,
+///   sampler min/max reduction, and read-only RGB32 texture buffers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppleGpuProfile {
+    pub family: u32,
+    pub gpu_core_count: u32,
+    pub simd_width: u32,
+    pub dynamic_caching: bool,
+    pub hardware_ray_tracing: bool,
+    pub sampler_minmax: bool,
+    pub rgb32_texture_buffers: bool,
+    pub max_mesh_grid_total: u32,
+    pub max_mesh_grid_dim: u32,
+    pub preferred_task_workgroup_size: u32,
+    pub preferred_mesh_workgroup_size: u32,
+    pub util_tg_1d: u32,
+    pub geom_expand_tg: u32,
+    pub ray_tile_2d: [u32; 2],
+    pub max_ray_recursion_depth: u32,
+    pub tess_inline_scratch_budget: usize,
+}
+
+impl AppleGpuProfile {
+    pub fn for_family(
+        family: u32,
+        gpu_core_count: u32,
+        recommended_working_set: u64,
+        is_ios: bool,
+    ) -> Self {
+        let dynamic_caching = family >= 9;
+        let hardware_ray_tracing = family >= 9;
+        let sampler_minmax = family >= 10;
+        let rgb32_texture_buffers = family >= 10;
+        let (max_mesh_grid_total, max_mesh_grid_dim) = if family >= 9 {
+            (1_048_575, 65_535)
+        } else {
+            (1024, 1024)
+        };
+        let preferred_wg = if family >= 10 {
+            128
+        } else if family >= 9 {
+            64
+        } else {
+            32
+        };
+        let util_tg_1d = if family >= 9 { 256 } else { 128 };
+        let geom_expand_tg = if family >= 10 {
+            256
+        } else if family >= 9 {
+            128
+        } else {
+            64
+        };
+        let ray_tile_2d = if family >= 10 {
+            [16, 8]
+        } else if family >= 9 {
+            [8, 8]
+        } else {
+            [8, 4]
+        };
+        let max_ray_recursion_depth = if family >= 9 { 8 } else { 3 };
+        let base_budget: usize = match (family >= 10, family >= 9, is_ios) {
+            (true, _, false) => 32 << 20,
+            (true, _, true) => 8 << 20,
+            (false, true, false) => 16 << 20,
+            _ => 4 << 20,
+        };
+        let ws_cap = if recommended_working_set > 0 {
+            ((recommended_working_set / 64) as usize).max(1 << 20)
+        } else {
+            base_budget
+        };
+        Self {
+            family,
+            gpu_core_count,
+            simd_width: 32,
+            dynamic_caching,
+            hardware_ray_tracing,
+            sampler_minmax,
+            rgb32_texture_buffers,
+            max_mesh_grid_total,
+            max_mesh_grid_dim,
+            preferred_task_workgroup_size: preferred_wg,
+            preferred_mesh_workgroup_size: preferred_wg,
+            util_tg_1d,
+            geom_expand_tg,
+            ray_tile_2d,
+            max_ray_recursion_depth,
+            tess_inline_scratch_budget: base_budget.min(ws_cap),
+        }
+    }
+
+    /// SIMD-aligned (`% 32 == 0` when `pso_max_tg >= 32`) 1D threadgroup width for
+    /// bounded `dispatchThreadgroups` utility kernels.
+    #[inline]
+    pub fn util_tg_for(&self, threads: u32, pso_max_tg: usize) -> usize {
+        let cap = (self.util_tg_1d as usize).min(pso_max_tg.max(1));
+        if cap < 32 {
+            return (threads as usize).clamp(1, cap);
+        }
+        let aligned_cap = cap & !31;
+        let n = (threads as usize).max(1);
+        if n <= 32 {
+            32
+        } else {
+            n.next_multiple_of(32).min(aligned_cap).max(32)
+        }
+    }
+
+    /// Threadgroup width for non-uniform `dispatchThreads` geometry expansion.
+    #[inline]
+    pub fn geom_expand_tg_for(&self, threads: u32, pso_max_tg: usize) -> usize {
+        let cap = (self.geom_expand_tg as usize).min(pso_max_tg.max(1));
+        let aligned_cap = if cap >= 32 { cap & !31 } else { cap };
+        (threads as usize).clamp(1, aligned_cap.max(1))
+    }
+
+    /// Coherent 2D threadgroup tile for `dispatchThreads` ray tracing grids.
+    #[inline]
+    pub fn ray_tile_for(&self, dims: (u32, u32, u32), pso_max_tg: usize) -> (u32, u32, u32) {
+        let gx = dims.0.max(1);
+        let gy = dims.1.max(1);
+        let gz = dims.2.max(1);
+        let max_t = (pso_max_tg.max(1)).min(u32::MAX as usize) as u32;
+        if gy == 1 && gz == 1 {
+            let budget = (self.ray_tile_2d[0] * self.ray_tile_2d[1]).min(max_t).max(1);
+            let tx = gx.min(budget);
+            return (tx, 1, 1);
+        }
+        let mut tx = self.ray_tile_2d[0].max(1);
+        let mut ty = self.ray_tile_2d[1].max(1);
+        while tx.saturating_mul(ty) > max_t && (tx > 1 || ty > 1) {
+            if tx >= ty && tx > 1 {
+                tx = (tx / 2).max(1);
+            } else {
+                ty = (ty / 2).max(1);
+            }
+        }
+        while ty > gy && ty > 1 {
+            let ny = (ty / 2).max(1);
+            if tx < gx && tx.saturating_mul(2).saturating_mul(ny) <= max_t {
+                tx *= 2;
+            }
+            ty = ny;
+        }
+        (tx.min(gx).max(1), ty.min(gy).max(1), 1)
+    }
+}
+
 /// Thread-safe shared Metal 4 device (`MTLDevice` is documented as thread-safe).
 pub struct Device {
     pub dev: Retained<MtlDevice>,
@@ -232,6 +388,8 @@ pub struct Device {
     pub shader_validation: bool,
     /// Physical GPU core count (`0` when unavailable, e.g. iOS sandbox).
     pub gpu_core_count: u32,
+    /// Per-generation tuning parameters derived from `apple_gpu_family` and memory.
+    pub profile: AppleGpuProfile,
     /// Device-wide residency set shared across all backends (Metal 4 has no
     /// implicit residency). Commit is batched: see [`Device::commit_residency`].
     pub residency: Retained<ProtocolObject<dyn MTLResidencySet>>,
@@ -298,6 +456,12 @@ pub fn device() -> Option<&'static Device> {
             let registry_id = dev.registryID();
             let recommended_working_set = dev.recommendedMaxWorkingSetSize();
             let gpu_core_count = detect_gpu_core_count(registry_id);
+            let profile = AppleGpuProfile::for_family(
+                apple_gpu_family,
+                gpu_core_count,
+                recommended_working_set,
+                cfg!(target_os = "ios"),
+            );
             Some(Device {
                 name,
                 registry_id,
@@ -310,6 +474,7 @@ pub fn device() -> Option<&'static Device> {
                 float32_blend,
                 shader_validation,
                 gpu_core_count,
+                profile,
                 residency,
                 residency_staging: Mutex::new(StagedResidency::default()),
                 residency_metal: RwLock::new(0),
@@ -1064,5 +1229,51 @@ mod tests {
         assert!(!dev.has_pending_residency_add());
         dev.remove_resident(alloc);
         dev.commit_residency();
+    }
+
+    #[test]
+    fn apple_gpu_profile_matches_generations_and_tiles() {
+        let a7 = AppleGpuProfile::for_family(7, 8, 16 << 30, false);
+        assert!(!a7.dynamic_caching && !a7.hardware_ray_tracing && !a7.sampler_minmax);
+        assert_eq!((a7.max_mesh_grid_total, a7.max_mesh_grid_dim), (1024, 1024));
+        assert_eq!(a7.preferred_mesh_workgroup_size, 32);
+        assert_eq!(a7.max_ray_recursion_depth, 3);
+        assert_eq!(a7.util_tg_1d, 128);
+        assert_eq!(a7.geom_expand_tg, 64);
+        assert_eq!(a7.ray_tile_2d, [8, 4]);
+        assert_eq!(a7.tess_inline_scratch_budget, 4 << 20);
+
+        let a9 = AppleGpuProfile::for_family(9, 60, 128 << 30, false);
+        assert!(a9.dynamic_caching && a9.hardware_ray_tracing && !a9.sampler_minmax);
+        assert_eq!((a9.max_mesh_grid_total, a9.max_mesh_grid_dim), (1_048_575, 65_535));
+        assert_eq!(a9.preferred_mesh_workgroup_size, 64);
+        assert_eq!(a9.max_ray_recursion_depth, 8);
+        assert_eq!(a9.util_tg_1d, 256);
+        assert_eq!(a9.geom_expand_tg, 128);
+        assert_eq!(a9.ray_tile_2d, [8, 8]);
+        assert_eq!(a9.tess_inline_scratch_budget, 16 << 20);
+
+        let a9_ios = AppleGpuProfile::for_family(9, 0, 4 << 30, true);
+        assert_eq!(a9_ios.tess_inline_scratch_budget, 4 << 20);
+
+        let a10 = AppleGpuProfile::for_family(10, 16, 64 << 30, false);
+        assert!(a10.sampler_minmax && a10.rgb32_texture_buffers);
+        assert_eq!(a10.preferred_mesh_workgroup_size, 128);
+        assert_eq!(a10.geom_expand_tg, 256);
+        assert_eq!(a10.ray_tile_2d, [16, 8]);
+        assert_eq!(a10.tess_inline_scratch_budget, 32 << 20);
+
+        // SIMD alignment & tile clamping.
+        assert_eq!(a9.util_tg_for(1, 1024), 32);
+        assert_eq!(a9.util_tg_for(33, 1024), 64);
+        assert_eq!(a9.util_tg_for(10_000, 1024), 256);
+        assert_eq!(a9.util_tg_for(10_000, 192), 192);
+        assert_eq!(a9.geom_expand_tg_for(5, 1024), 5);
+        assert_eq!(a9.geom_expand_tg_for(500, 1024), 128);
+        assert_eq!(a9.ray_tile_for((2, 1, 1), 1024), (2, 1, 1));
+        assert_eq!(a9.ray_tile_for((100, 1, 1), 1024), (64, 1, 1));
+        assert_eq!(a9.ray_tile_for((19, 13, 1), 1024), (8, 8, 1));
+        assert_eq!(a9.ray_tile_for((19, 13, 1), 32), (4, 8, 1));
+        assert_eq!(a9.ray_tile_for((32, 2, 1), 1024), (32, 2, 1));
     }
 }

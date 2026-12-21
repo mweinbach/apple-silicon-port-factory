@@ -88,6 +88,33 @@ impl ShaderPipeline {
         stages: &[vk::ProgramStageInput<'_>],
         ray_groups: Option<&crate::vulkan_shader::program::ray::Groups>,
     ) -> Result<Arc<CompiledShader>, Error> {
+        self.compile_vulkan_program_inner(kind, request_hash, stages, ray_groups, None)
+    }
+
+    pub(crate) fn compile_vulkan_ray_program(
+        &self,
+        request_hash: u128,
+        stages: &[vk::ProgramStageInput<'_>],
+        ray_groups: &crate::vulkan_shader::program::ray::Groups,
+        max_depth: u32,
+    ) -> Result<Arc<CompiledShader>, Error> {
+        self.compile_vulkan_program_inner(
+            vk::VulkanProgramKind::RayTracing,
+            request_hash,
+            stages,
+            Some(ray_groups),
+            Some(max_depth),
+        )
+    }
+
+    fn compile_vulkan_program_inner(
+        &self,
+        kind: vk::VulkanProgramKind,
+        request_hash: u128,
+        stages: &[vk::ProgramStageInput<'_>],
+        ray_groups: Option<&crate::vulkan_shader::program::ray::Groups>,
+        ray_max_depth: Option<u32>,
+    ) -> Result<Arc<CompiledShader>, Error> {
         let ns = self.converter_fingerprint();
         let key = vk::program_key(ns, kind, request_hash);
         let read_only = source_compilation_disabled() || self.backend() == BackendKind::CacheOnly;
@@ -114,11 +141,17 @@ impl ShaderPipeline {
                     request_hash,
                     stages,
                     ray_groups,
+                    ray_max_depth,
                     c.native_tools()?,
                 ),
-                Backend::Helper(c) => {
-                    c.compile_vulkan_program(kind, request_hash, stages, ray_groups, key)
-                }
+                Backend::Helper(c) => c.compile_vulkan_program(
+                    kind,
+                    request_hash,
+                    stages,
+                    ray_groups,
+                    ray_max_depth,
+                    key,
+                ),
                 Backend::CacheOnly => unreachable!(),
             })?
         };

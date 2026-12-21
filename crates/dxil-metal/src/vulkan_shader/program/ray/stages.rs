@@ -130,7 +130,7 @@ impl Module {
     }
 }
 
-fn arguments(plan: &Interface, g: &Groups) -> String {
+fn arguments(plan: &Interface, g: &Groups, max_depth: u32) -> String {
     let mut out=String::from("struct Span { ulong address, bytes; };\nstruct Scene { PFAccelerationStructure as; ulong instances; };\nstatic_assert(__builtin_offsetof(Scene,instances)==64);\nstruct Args {\ndevice atomic_uint* status; const device Span* physical; ulong physicalCount; const device Span* records; ulong recordCount; device uint* invocations; ulong invocationCount, gridXY, gridZ;\n");
     for (i, b) in plan.bindings.iter().enumerate() {
         let ty = match b.kind {
@@ -160,7 +160,7 @@ fn arguments(plan: &Interface, g: &Groups) -> String {
     let hit_base = 1 + g.miss.len();
     let call_base = hit_base + g.hit.len();
     let triangles = g.hit.iter().all(|h| h.intersection.is_none());
-    writeln!(out,"enum : uint {{ maxDepth={MAX_DEPTH}, missCount={}, hitBase={hit_base}, hitCount={}, callBase={call_base}, callCount={}, triangleOnly={}, needPositions={} }};",
+    writeln!(out,"enum : uint {{ maxDepth={max_depth}, missCount={}, hitBase={hit_base}, hitCount={}, callBase={call_base}, callCount={}, triangleOnly={}, needPositions={} }};",
         g.miss.len(),g.hit.len(),g.callable.len(),u8::from(triangles),u8::from(plan.triangle_positions)).unwrap();
     out
 }
@@ -261,7 +261,7 @@ for (uint i=0;i<{n};++i) w[65+i]=data[i];\n"
     Ok(out)
 }
 
-pub(super) fn emit(modules: &[Module], plan: &Interface, name: &str) -> Result<String> {
+pub(super) fn emit(modules: &[Module], plan: &Interface, name: &str, max_depth: u32) -> Result<String> {
     let empty = Groups::default();
     let g = plan.groups.as_ref().unwrap_or(&empty);
     let mut out=String::from("#include <metal_stdlib>\n#include <metal_raytracing>\nusing namespace metal;\nusing namespace metal::raytracing;\n");
@@ -269,7 +269,7 @@ pub(super) fn emit(modules: &[Module], plan: &Interface, name: &str) -> Result<S
         "../../../native_dxil/ray_query/acceleration.metal"
     ));
     out.push_str(include_str!("../../../native_dxil/ray_query/query.metal"));
-    out.push_str(&arguments(plan, g));
+    out.push_str(&arguments(plan, g, max_depth));
     out.push_str(include_str!("runtime.metal"));
     for m in modules {
         out.push_str(&m.stage(plan)?);
