@@ -539,9 +539,17 @@ impl Wrapper {
             p.store(out, control);
         }
         if control {
-            out.push_str(
-                "    pfFactors(factors, pid, state[4], patches[base], patches[base + 1].xy);\n}\n",
-            );
+            match layout.modes.effective_spacing() {
+                Spacing::Equal => out.push_str(
+                    "    pfFactors(factors, pid, state[4], patches[base], patches[base + 1].xy);\n}\n",
+                ),
+                other => writeln!(
+                    out,
+                    "    pfFactorsSpaced(factors, pid, state[4], patches[base], patches[base + 1].xy, {}u);\n}}",
+                    other.code()
+                )
+                .unwrap(),
+            }
         } else if compute_eval {
             // Preserve Vulkan clip-space Y; downstream geometry fetch negates Y itself.
             out.push_str(

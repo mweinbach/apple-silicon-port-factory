@@ -4,24 +4,179 @@
 //! for fixed-function hardware patch tessellation).
 
 use crate::format::*;
-use crate::pipeline::GraphicsRasterState;
+use crate::pipeline::{GraphicsRasterState, VkShaderModuleObj};
 use dxil_metal::hash::{hash128, KeyHasher};
 use dxil_metal::pso_cache::{ComputePipeline, Library, PipelineCache, RenderPipeline};
 use dxil_metal::pso_manifest::{
-    encode_recipe, PsoRecipe, VulkanBlendAttachment, VulkanRecipe, VulkanVertexAttr,
-    VulkanVertexBinding,
+    encode_recipe, PsoRecipe, VulkanBlendAttachment, VulkanRecipe, VulkanStageRef,
+    VulkanVertexAttr, VulkanVertexBinding,
 };
 use dxil_metal::spirv_metal::vulkan::{
-    self as vk_shader, ResourceBinding, ResourceKind, StageMetadata, TessVertexInterface,
+    self as vk_shader, ProgramStageInput, ResourceBinding, ResourceKind, StageMetadata,
+    TessVertexInterface, VulkanProgramKind,
 };
 use dxil_metal::vulkan_shader::program::{geometry, ray, tessellation, Function, FunctionKind};
-use dxil_metal::CompiledShader;
+use dxil_metal::{CompiledShader, ShaderPipeline};
 use metal_core::{pipeline as mc_pipe, Device};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::*;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MeshStatsParams {
+    pub clip_inv_addr: u64,
+    pub clip_prim_addr: u64,
+    pub depth_clamp: u32,
+    pub _pad: u32,
+}
+
+#[derive(Clone)]
+pub struct StageSrc {
+    pub module: Arc<VkShaderModuleObj>,
+    pub sref: VulkanStageRef,
+}
+
+#[derive(Clone)]
+pub struct RenderTargetCfg {
+    pub sample_count: u8,
+    pub color_formats: Vec<u32>,
+    pub blend: Vec<VulkanBlendAttachment>,
+    pub depth_format: u32,
+    pub stencil_format: u32,
+    pub alpha_to_coverage: bool,
+    pub rasterizer_discard: bool,
+}
+
+fn hash_stage_ref(h: &mut KeyHasher, s: &VulkanStageRef) {
+    h.u128(s.spirv_hash)
+        .u32(s.entry.len() as u32)
+        .bytes(s.entry.as_bytes())
+        .u32(s.specialization.len() as u32);
+    for &(id, val) in &s.specialization {
+        h.u32(id).u32(val);
+    }
+    h.u32(u32::from(s.optimize) | (u32::from(s.flip_y) << 1) | (u32::from(s.point_size) << 2));
+}
+
+fn stage_input(src: &StageSrc, model: u32) -> ProgramStageInput<'_> {
+    ProgramStageInput {
+        spirv: &src.module.spirv,
+        model,
+        entry: &src.sref.entry,
+        specialization: &src.sref.specialization,
+    }
+}
+
+pub fn compile_fragment_stats(src: &StageSrc) -> Result<Arc<CompiledShader>, String> {
+    let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
+    let mut h = KeyHasher::new("port-factory/vk-frag-stats/v1");
+    hash_stage_ref(&mut h, &src.sref);
+    pipe.compile_vulkan_program(
+        VulkanProgramKind::FragmentStats,
+        h.finish(),
+        &[stage_input(src, 4)],
+        None,
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn compile_mesh_stats(src: &StageSrc) -> Result<Arc<CompiledShader>, String> {
+    let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
+    let mut h = KeyHasher::new("port-factory/vk-mesh-stats/v1");
+    hash_stage_ref(&mut h, &src.sref);
+    pipe.compile_vulkan_program(
+        VulkanProgramKind::MeshStats,
+        h.finish(),
+        &[stage_input(src, 5365)],
+        None,
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn compile_tess_vertex(src: &StageSrc) -> Result<Arc<CompiledShader>, String> {
+    let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
+    let mut h = KeyHasher::new("port-factory/vk-tess-vs/v1");
+    let mut sref = src.sref.clone();
+    sref.flip_y = false;
+    hash_stage_ref(&mut h, &sref);
+    pipe.compile_vulkan_program(
+        VulkanProgramKind::TessVertex,
+        h.finish(),
+        &[stage_input(src, 0)],
+        None,
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn compile_tess_eval_compute(
+    tcs: &StageSrc,
+    tes: &StageSrc,
+) -> Result<Arc<CompiledShader>, String> {
+    let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
+    let mut h = KeyHasher::new("port-factory/vk-tess-eval-cs/v1");
+    hash_stage_ref(&mut h, &tcs.sref);
+    hash_stage_ref(&mut h, &tes.sref);
+    pipe.compile_vulkan_program(
+        VulkanProgramKind::TessEvalCompute,
+        h.finish(),
+        &[stage_input(tcs, 1), stage_input(tes, 2)],
+        None,
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn compile_geometry_stats(
+    vs: Option<&StageSrc>,
+    gs: &StageSrc,
+    fs: &StageSrc,
+) -> Result<Arc<CompiledShader>, String> {
+    let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
+    let mut h = KeyHasher::new("port-factory/vk-geom-stats/v1");
+    h.u32(u32::from(vs.is_some()));
+    let mut inputs = Vec::with_capacity(3);
+    if let Some(v) = vs {
+        hash_stage_ref(&mut h, &v.sref);
+        inputs.push(stage_input(v, 0));
+    }
+    hash_stage_ref(&mut h, &gs.sref);
+    inputs.push(stage_input(gs, 3));
+    hash_stage_ref(&mut h, &fs.sref);
+    inputs.push(stage_input(fs, 4));
+    pipe.compile_vulkan_program(VulkanProgramKind::GeometryStats, h.finish(), &inputs, None)
+        .map_err(|e| e.to_string())
+}
+
+pub fn geom_position_word_offset(iface: &geometry::Interface) -> Option<u32> {
+    iface
+        .vertex
+        .fields
+        .iter()
+        .find(|(_, f)| f.semantic == geometry::Semantic::Position)
+        .map(|(off, _)| *off)
+}
+
+pub fn link_tess_vertex_program(
+    dev: &Device,
+    prog: &CompiledShader,
+) -> Result<(ComputePipeline, TessVertexInterface, StageMetadata), String> {
+    let meta = vk_shader::validate_program_artifact(prog).map_err(|e| e.to_string())?;
+    if meta.kind != VulkanProgramKind::TessVertex {
+        return Err("expected tess_vertex VulkanProgram artifact".into());
+    }
+    let iface: TessVertexInterface = serde_json::from_str(&meta.interface_json)
+        .map_err(|e| format!("tess vertex interface: {e}"))?;
+    let lib = exact_library(dev, prog)?;
+    let cache = mc_pipe::pso_cache()?;
+    let pso = cache
+        .compute_pipeline_from_function(None, &*lib, &prog.function_name)
+        .map_err(|e| format!("Vulkan vertex clip-stats PSO: {e}"))?;
+    let stage_meta = tess_vs_stage_metadata(&iface);
+    Ok((pso, iface, stage_meta))
+}
 
 pub const RAY_GROUP_HANDLE_SIZE: usize = 32;
 pub const RAY_HANDLE_MAGIC: u32 = 0x5046_5254; // "PFRT"
@@ -68,6 +223,49 @@ pub struct GeometryPipelineData {
     pub vertex_attrs: Vec<VulkanVertexAttr>,
     pub topology: u32,
     pub raster: GraphicsRasterState,
+    pub stats_src: Option<(StageSrc, StageSrc, StageSrc, RenderTargetCfg)>,
+    pub stats_render: OnceLock<Result<RenderPipeline, String>>,
+}
+
+impl GeometryPipelineData {
+    pub fn stats_render_pso(&self, dev: &Device) -> Result<&RenderPipeline, String> {
+        let res = self.stats_render.get_or_init(|| {
+            let (vs, gs, fs, rt) = self
+                .stats_src
+                .as_ref()
+                .ok_or_else(|| "fragment statistics unavailable for geometry pipeline".to_string())?;
+            let prog = compile_geometry_stats(Some(vs), gs, fs)?;
+            let (functions, iface_val, meta) = decode_program_parts(&prog)?;
+            if meta.kind != VulkanProgramKind::GeometryStats {
+                return Err("expected geometry_stats VulkanProgram artifact".into());
+            }
+            let iface =
+                geometry::Interface::read(&iface_val, &functions).map_err(|e| e.to_string())?;
+            let lib = exact_library(dev, &prog)?;
+            let cache = mc_pipe::pso_cache()?;
+            build_geometry_render_pso(
+                cache,
+                None,
+                &lib,
+                &functions,
+                &iface,
+                rt.sample_count,
+                &rt.color_formats,
+                &rt.blend,
+                rt.alpha_to_coverage,
+                rt.rasterizer_discard,
+            )
+        });
+        res.as_ref().map_err(Clone::clone)
+    }
+}
+
+pub struct TessellationStatsSrc {
+    pub tcs: StageSrc,
+    pub tes: StageSrc,
+    pub tess_compiled: Arc<CompiledShader>,
+    pub fs: Option<StageSrc>,
+    pub rt: RenderTargetCfg,
 }
 
 pub struct TessellationPipelineData {
@@ -84,6 +282,73 @@ pub struct TessellationPipelineData {
     pub vertex_attrs: Vec<VulkanVertexAttr>,
     pub patch_control_points: u32,
     pub raster: GraphicsRasterState,
+    pub stats_src: Option<TessellationStatsSrc>,
+    pub stats_eval: OnceLock<Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String>>,
+    pub eval_cs: OnceLock<Result<ComputePipeline, String>>,
+}
+
+impl TessellationPipelineData {
+    pub fn stats_eval_pso(
+        &self,
+        dev: &Device,
+    ) -> Result<&Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
+        let res = self.stats_eval.get_or_init(|| {
+            let src = self.stats_src.as_ref().ok_or_else(|| {
+                "fragment statistics unavailable for tessellation pipeline".to_string()
+            })?;
+            let fs_src = src
+                .fs
+                .as_ref()
+                .ok_or_else(|| "tessellation pipeline has no fragment stage".to_string())?;
+            let fs_prog = compile_fragment_stats(fs_src)?;
+            let eval_fn = self
+                .iface
+                .functions()
+                .into_iter()
+                .find(|f| f.kind == FunctionKind::Vertex)
+                .ok_or("tessellation program missing evaluation vertex function")?;
+            let tess_lib = exact_library(dev, &src.tess_compiled)?;
+            let probe_draw = self.iface.draw(1, 1).map_err(|e| e.to_string())?;
+            build_tess_eval_pso(
+                dev,
+                &tess_lib,
+                &eval_fn.name,
+                Some(&fs_prog),
+                &probe_draw,
+                src.rt.sample_count,
+                &src.rt.color_formats,
+                &src.rt.blend,
+                src.rt.depth_format,
+                src.rt.stencil_format,
+                src.rt.alpha_to_coverage,
+                src.rt.rasterizer_discard,
+            )
+        });
+        res.as_ref().map_err(Clone::clone)
+    }
+
+    pub fn eval_cs_pipeline(&self, dev: &Device) -> Result<&ComputePipeline, String> {
+        let res = self.eval_cs.get_or_init(|| {
+            let src = self.stats_src.as_ref().ok_or_else(|| {
+                "clipping statistics unavailable for tessellation pipeline".to_string()
+            })?;
+            let prog = compile_tess_eval_compute(&src.tcs, &src.tes)?;
+            let (fns, _, meta) = decode_program_parts(&prog)?;
+            if meta.kind != VulkanProgramKind::TessEvalCompute {
+                return Err("expected tess_eval_compute VulkanProgram artifact".into());
+            }
+            let kernel = fns
+                .iter()
+                .find(|f| f.kind == FunctionKind::Kernel)
+                .ok_or("compute tessellation evaluation program missing kernel")?;
+            let lib = exact_library(dev, &prog)?;
+            let cache = mc_pipe::pso_cache()?;
+            cache
+                .compute_pipeline_from_function(None, &*lib, &kernel.name)
+                .map_err(|e| format!("Vulkan tessellation eval clip-stats PSO: {e}"))
+        });
+        res.as_ref().map_err(Clone::clone)
+    }
 }
 
 #[repr(C)]
@@ -122,6 +387,40 @@ pub struct TessGeomPipelineData {
     pub vertex_attrs: Vec<VulkanVertexAttr>,
     pub patch_control_points: u32,
     pub raster: GraphicsRasterState,
+    pub stats_src: Option<(StageSrc, StageSrc, RenderTargetCfg)>,
+    pub stats_render: OnceLock<Result<RenderPipeline, String>>,
+}
+
+impl TessGeomPipelineData {
+    pub fn stats_render_pso(&self, dev: &Device) -> Result<&RenderPipeline, String> {
+        let res = self.stats_render.get_or_init(|| {
+            let (gs, fs, rt) = self.stats_src.as_ref().ok_or_else(|| {
+                "fragment statistics unavailable for tess+geom pipeline".to_string()
+            })?;
+            let prog = compile_geometry_stats(None, gs, fs)?;
+            let (functions, iface_val, meta) = decode_program_parts(&prog)?;
+            if meta.kind != VulkanProgramKind::GeometryStats {
+                return Err("expected geometry_stats VulkanProgram artifact".into());
+            }
+            let iface =
+                geometry::Interface::read(&iface_val, &functions).map_err(|e| e.to_string())?;
+            let lib = exact_library(dev, &prog)?;
+            let cache = mc_pipe::pso_cache()?;
+            build_geometry_render_pso(
+                cache,
+                None,
+                &lib,
+                &functions,
+                &iface,
+                rt.sample_count,
+                &rt.color_formats,
+                &rt.blend,
+                rt.alpha_to_coverage,
+                rt.rasterizer_discard,
+            )
+        });
+        res.as_ref().map_err(Clone::clone)
+    }
 }
 
 pub struct RayPassData {
@@ -197,6 +496,146 @@ fn decode_program_parts(shader: &CompiledShader) -> Result<(Vec<Function>, serde
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_geometry_render_pso(
+    cache: &PipelineCache,
+    rs_key: Option<u128>,
+    lib: &Library,
+    functions: &[Function],
+    iface: &geometry::Interface,
+    sample_count: u8,
+    color_formats: &[u32],
+    blend: &[VulkanBlendAttachment],
+    alpha_to_coverage: bool,
+    rasterizer_discard: bool,
+) -> Result<RenderPipeline, String> {
+    let vs_fn = functions
+        .iter()
+        .find(|f| f.kind == FunctionKind::Vertex)
+        .ok_or("geometry program missing fetch vertex function")?;
+    let fs_fn = functions
+        .iter()
+        .find(|f| f.kind == FunctionKind::Fragment)
+        .ok_or("geometry program missing shade fragment function")?;
+    let desc = MTL4RenderPipelineDescriptor::new();
+    desc.setVertexFunctionDescriptor(Some(&mc_pipe::function_descriptor(lib, &vs_fn.name)));
+    if !rasterizer_discard {
+        desc.setFragmentFunctionDescriptor(Some(&mc_pipe::function_descriptor(lib, &fs_fn.name)));
+    }
+    let out_cls = match iface.modes.output {
+        geometry::Output::Points => MTLPrimitiveTopologyClass::Point,
+        geometry::Output::LineStrip => MTLPrimitiveTopologyClass::Line,
+        geometry::Output::TriangleStrip => MTLPrimitiveTopologyClass::Triangle,
+    };
+    desc.setInputPrimitiveTopology(out_cls);
+    let samples = (sample_count as usize).clamp(1, 8);
+    unsafe { desc.setRasterSampleCount(samples) };
+    desc.setAlphaToCoverageState(if alpha_to_coverage {
+        MTL4AlphaToCoverageState::Enabled
+    } else {
+        MTL4AlphaToCoverageState::Disabled
+    });
+    for (i, &fmt) in color_formats.iter().enumerate().take(8) {
+        let ca = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
+        if fmt == 0 {
+            ca.setPixelFormat(MTLPixelFormat::Invalid);
+            continue;
+        }
+        let pf = vk_format_to_mtl(fmt)
+            .ok_or_else(|| format!("unsupported Vulkan color attachment format {fmt}"))?;
+        ca.setPixelFormat(pf);
+        if let Some(b) = blend.get(i) {
+            ca.setWriteMask(vk_color_write_mask(b.write_mask));
+            if b.enable {
+                ca.setBlendingState(MTL4BlendState::Enabled);
+                ca.setSourceRGBBlendFactor(vk_blend_factor(b.src_color));
+                ca.setDestinationRGBBlendFactor(vk_blend_factor(b.dst_color));
+                ca.setRgbBlendOperation(vk_blend_op(b.color_op));
+                ca.setSourceAlphaBlendFactor(vk_blend_factor(b.src_alpha));
+                ca.setDestinationAlphaBlendFactor(vk_blend_factor(b.dst_alpha));
+                ca.setAlphaBlendOperation(vk_blend_op(b.alpha_op));
+            } else {
+                ca.setBlendingState(MTL4BlendState::Disabled);
+            }
+        }
+    }
+    cache
+        .render_pipeline(rs_key, &desc)
+        .map_err(|e| format!("Vulkan geometry render PSO: {e}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tess_eval_pso(
+    dev: &Device,
+    tess_lib: &Library,
+    eval_fn_name: &str,
+    fs_shader: Option<&CompiledShader>,
+    probe_draw: &tessellation::Draw,
+    sample_count: u8,
+    color_formats: &[u32],
+    blend: &[VulkanBlendAttachment],
+    depth_format: u32,
+    stencil_format: u32,
+    alpha_to_coverage: bool,
+    rasterizer_discard: bool,
+) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
+    let eval_mtl_fn = tess_lib
+        .newFunctionWithName(&NSString::from_str(eval_fn_name))
+        .ok_or("missing tessellation evaluation MTLFunction")?;
+    let desc = MTLRenderPipelineDescriptor::new();
+    desc.setVertexFunction(Some(&eval_mtl_fn));
+    if let Some(f) = fs_shader {
+        if !rasterizer_discard {
+            let fs_lib = exact_library(dev, f)?;
+            let fs_mtl_fn = fs_lib
+                .newFunctionWithName(&NSString::from_str(&f.function_name))
+                .ok_or("missing tessellation fragment MTLFunction")?;
+            desc.setFragmentFunction(Some(&fs_mtl_fn));
+        }
+    }
+    tessellation::configure_render(&desc, probe_draw);
+    let samples = (sample_count as usize).clamp(1, 8);
+    desc.setRasterSampleCount(samples);
+    desc.setAlphaToCoverageEnabled(alpha_to_coverage);
+    for (i, &fmt) in color_formats.iter().enumerate().take(8) {
+        let ca = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
+        if fmt == 0 {
+            ca.setPixelFormat(MTLPixelFormat::Invalid);
+            continue;
+        }
+        let pf = vk_format_to_mtl(fmt)
+            .ok_or_else(|| format!("unsupported Vulkan color attachment format {fmt}"))?;
+        ca.setPixelFormat(pf);
+        if let Some(b) = blend.get(i) {
+            ca.setWriteMask(vk_color_write_mask(b.write_mask));
+            if b.enable {
+                ca.setBlendingEnabled(true);
+                ca.setSourceRGBBlendFactor(vk_blend_factor(b.src_color));
+                ca.setDestinationRGBBlendFactor(vk_blend_factor(b.dst_color));
+                ca.setRgbBlendOperation(vk_blend_op(b.color_op));
+                ca.setSourceAlphaBlendFactor(vk_blend_factor(b.src_alpha));
+                ca.setDestinationAlphaBlendFactor(vk_blend_factor(b.dst_alpha));
+                ca.setAlphaBlendOperation(vk_blend_op(b.alpha_op));
+            } else {
+                ca.setBlendingEnabled(false);
+            }
+        }
+    }
+    if depth_format != 0 {
+        if let Some(pf) = vk_format_to_mtl(depth_format) {
+            desc.setDepthAttachmentPixelFormat(pf);
+        }
+    }
+    if stencil_format != 0 {
+        if let Some(pf) = vk_format_to_mtl(stencil_format) {
+            desc.setStencilAttachmentPixelFormat(pf);
+        }
+    }
+    dev.dev
+        .newRenderPipelineStateWithDescriptor_error(&desc)
+        .map_err(|e| format!("Vulkan tessellation evaluation PSO: {e}"))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn link_geometry(
     dev: &Device,
     cache: &PipelineCache,
@@ -224,64 +663,19 @@ pub fn link_geometry(
         .map_err(|e| format!("Vulkan geometry compute PSO: {e}"))?;
 
     let render_pso = if iface.renders() {
-        let vs_fn = functions
-            .iter()
-            .find(|f| f.kind == FunctionKind::Vertex)
-            .ok_or("geometry program missing fetch vertex function")?;
-        let fs_fn = functions
-            .iter()
-            .find(|f| f.kind == FunctionKind::Fragment)
-            .ok_or("geometry program missing shade fragment function")?;
-        let desc = MTL4RenderPipelineDescriptor::new();
-        desc.setVertexFunctionDescriptor(Some(&mc_pipe::function_descriptor(&lib, &vs_fn.name)));
-        if !rasterizer_discard {
-            desc.setFragmentFunctionDescriptor(Some(&mc_pipe::function_descriptor(
-                &lib,
-                &fs_fn.name,
-            )));
-        }
-        let out_cls = match iface.modes.output {
-            geometry::Output::Points => MTLPrimitiveTopologyClass::Point,
-            geometry::Output::LineStrip => MTLPrimitiveTopologyClass::Line,
-            geometry::Output::TriangleStrip => MTLPrimitiveTopologyClass::Triangle,
-        };
-        desc.setInputPrimitiveTopology(out_cls);
-        let samples = (sample_count as usize).clamp(1, 8);
-        unsafe { desc.setRasterSampleCount(samples) };
-        desc.setAlphaToCoverageState(if alpha_to_coverage {
-            MTL4AlphaToCoverageState::Enabled
-        } else {
-            MTL4AlphaToCoverageState::Disabled
-        });
-        for (i, &fmt) in color_formats.iter().enumerate().take(8) {
-            let ca = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
-            if fmt == 0 {
-                ca.setPixelFormat(MTLPixelFormat::Invalid);
-                continue;
-            }
-            let pf = vk_format_to_mtl(fmt)
-                .ok_or_else(|| format!("unsupported Vulkan color attachment format {fmt}"))?;
-            ca.setPixelFormat(pf);
-            if let Some(b) = blend.get(i) {
-                ca.setWriteMask(vk_color_write_mask(b.write_mask));
-                if b.enable {
-                    ca.setBlendingState(MTL4BlendState::Enabled);
-                    ca.setSourceRGBBlendFactor(vk_blend_factor(b.src_color));
-                    ca.setDestinationRGBBlendFactor(vk_blend_factor(b.dst_color));
-                    ca.setRgbBlendOperation(vk_blend_op(b.color_op));
-                    ca.setSourceAlphaBlendFactor(vk_blend_factor(b.src_alpha));
-                    ca.setDestinationAlphaBlendFactor(vk_blend_factor(b.dst_alpha));
-                    ca.setAlphaBlendOperation(vk_blend_op(b.alpha_op));
-                } else {
-                    ca.setBlendingState(MTL4BlendState::Disabled);
-                }
-            }
-        }
         let rs_key = Some(sub_pipeline_key(recipe, &[prog], "geom-rs", 0));
-        let pso = cache
-            .render_pipeline(rs_key, &desc)
-            .map_err(|e| format!("Vulkan geometry render PSO: {e}"))?;
-        Some(pso)
+        Some(build_geometry_render_pso(
+            cache,
+            rs_key,
+            &lib,
+            &functions,
+            &iface,
+            sample_count,
+            color_formats,
+            blend,
+            alpha_to_coverage,
+            rasterizer_discard,
+        )?)
     } else {
         None
     };
@@ -360,63 +754,21 @@ pub fn link_tessellation(
         .map_err(|e| format!("Vulkan tessellation control PSO: {e}"))?;
 
     // Metal 3 render pipeline for fixed-function hardware patch tessellation.
-    let eval_mtl_fn = tess_lib
-        .newFunctionWithName(&NSString::from_str(&eval_fn.name))
-        .ok_or("missing tessellation evaluation MTLFunction")?;
-    let desc = MTLRenderPipelineDescriptor::new();
-    desc.setVertexFunction(Some(&eval_mtl_fn));
-    if let Some(f) = fs_shader {
-        if !rasterizer_discard {
-            let fs_lib = exact_library(dev, f)?;
-            let fs_mtl_fn = fs_lib
-                .newFunctionWithName(&NSString::from_str(&f.function_name))
-                .ok_or("missing tessellation fragment MTLFunction")?;
-            desc.setFragmentFunction(Some(&fs_mtl_fn));
-        }
-    }
     let probe_draw = iface.draw(1, 1).map_err(|e| e.to_string())?;
-    tessellation::configure_render(&desc, &probe_draw);
-    let samples = (sample_count as usize).clamp(1, 8);
-    desc.setRasterSampleCount(samples);
-    desc.setAlphaToCoverageEnabled(alpha_to_coverage);
-    for (i, &fmt) in color_formats.iter().enumerate().take(8) {
-        let ca = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
-        if fmt == 0 {
-            ca.setPixelFormat(MTLPixelFormat::Invalid);
-            continue;
-        }
-        let pf = vk_format_to_mtl(fmt)
-            .ok_or_else(|| format!("unsupported Vulkan color attachment format {fmt}"))?;
-        ca.setPixelFormat(pf);
-        if let Some(b) = blend.get(i) {
-            ca.setWriteMask(vk_color_write_mask(b.write_mask));
-            if b.enable {
-                ca.setBlendingEnabled(true);
-                ca.setSourceRGBBlendFactor(vk_blend_factor(b.src_color));
-                ca.setDestinationRGBBlendFactor(vk_blend_factor(b.dst_color));
-                ca.setRgbBlendOperation(vk_blend_op(b.color_op));
-                ca.setSourceAlphaBlendFactor(vk_blend_factor(b.src_alpha));
-                ca.setDestinationAlphaBlendFactor(vk_blend_factor(b.dst_alpha));
-                ca.setAlphaBlendOperation(vk_blend_op(b.alpha_op));
-            } else {
-                ca.setBlendingEnabled(false);
-            }
-        }
-    }
-    if depth_format != 0 {
-        if let Some(pf) = vk_format_to_mtl(depth_format) {
-            desc.setDepthAttachmentPixelFormat(pf);
-        }
-    }
-    if stencil_format != 0 {
-        if let Some(pf) = vk_format_to_mtl(stencil_format) {
-            desc.setStencilAttachmentPixelFormat(pf);
-        }
-    }
-    let eval_pso = dev
-        .dev
-        .newRenderPipelineStateWithDescriptor_error(&desc)
-        .map_err(|e| format!("Vulkan tessellation evaluation PSO: {e}"))?;
+    let eval_pso = build_tess_eval_pso(
+        dev,
+        &tess_lib,
+        &eval_fn.name,
+        fs_shader,
+        &probe_draw,
+        sample_count,
+        color_formats,
+        blend,
+        depth_format,
+        stencil_format,
+        alpha_to_coverage,
+        rasterizer_discard,
+    )?;
 
     Ok((vs_pso, vs_iface, ctrl_pso, eval_pso, iface, fs_meta))
 }

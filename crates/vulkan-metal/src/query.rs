@@ -112,11 +112,16 @@ impl VkQueryPoolObj {
                 QueryBacking::CompactedSize { results }
             }
             VK_QUERY_TYPE_PIPELINE_STATISTICS => {
-                let unsupported = pipeline_statistics & !VK_QUERY_PIPELINE_STATISTIC_SUPPORTED_MASK;
+                let allowed = if dxil_metal::cache::source_compilation_disabled() {
+                    VK_QUERY_PIPELINE_STATISTIC_SUPPORTED_MASK
+                } else {
+                    VK_QUERY_PIPELINE_STATISTIC_ALL_CORE_MASK
+                };
+                let unsupported = pipeline_statistics & !allowed;
                 if unsupported != 0 {
                     log::warn!(
                         target: "vulkan",
-                        "VK_QUERY_TYPE_PIPELINE_STATISTICS mask {pipeline_statistics:#x} requests unsupported bits {unsupported:#x} (Apple Silicon exposes no MTLCommonCounterSetStatistic for CLIPPING_PRIMITIVES or FRAGMENT_SHADER_INVOCATIONS)"
+                        "VK_QUERY_TYPE_PIPELINE_STATISTICS mask {pipeline_statistics:#x} requests unsupported bits {unsupported:#x} (allowed {allowed:#x})"
                     );
                     return Err(VK_ERROR_FEATURE_NOT_PRESENT);
                 }
@@ -198,6 +203,13 @@ impl VkQueryPoolObj {
             return None;
         }
         Some((*mask, results, query as usize * PIPELINE_STAT_SLOTS as usize * 8))
+    }
+
+    pub fn pipeline_stats_mask(&self) -> u32 {
+        match &self.backing {
+            QueryBacking::PipelineStatistics { mask, .. } => *mask,
+            _ => 0,
+        }
     }
 
     pub fn values_per_query(&self) -> usize {

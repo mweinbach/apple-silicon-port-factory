@@ -31,6 +31,12 @@ pub const TESS_VS_PARAMS_SLOT: u8 = 26;
 pub const TESS_VS_IN_SLOT: u8 = 27;
 pub const TESS_VS_OUT_SLOT: u8 = 28;
 pub const TESS_EVAL_PARAMS_SLOT: usize = 1;
+/// Reserved Metal buffer slot for lazily-compiled pipeline-statistics
+/// instrumentation (`FRAGMENT_SHADER_INVOCATIONS`, mesh `CLIPPING_INVOCATIONS`
+/// and `CLIPPING_PRIMITIVES`).
+pub const STATS_BUFFER: u8 = 28;
+/// Sentinel `TessVsInputField::location` denoting `BuiltIn::VertexIndex`.
+pub const TESS_VS_VERTEX_INDEX_LOC: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -40,6 +46,9 @@ pub enum VulkanProgramKind {
     RayTracing = 3,
     TessVertex = 4,
     TessEvalCompute = 5,
+    FragmentStats = 6,
+    GeometryStats = 7,
+    MeshStats = 8,
 }
 
 impl VulkanProgramKind {
@@ -50,6 +59,9 @@ impl VulkanProgramKind {
             3 => Ok(Self::RayTracing),
             4 => Ok(Self::TessVertex),
             5 => Ok(Self::TessEvalCompute),
+            6 => Ok(Self::FragmentStats),
+            7 => Ok(Self::GeometryStats),
+            8 => Ok(Self::MeshStats),
             _ => Err(invalid(format!("unknown Vulkan program kind {v}"))),
         }
     }
@@ -61,15 +73,22 @@ impl VulkanProgramKind {
             Self::RayTracing => "ray_tracing",
             Self::TessVertex => "tess_vertex",
             Self::TessEvalCompute => "tess_eval_compute",
+            Self::FragmentStats => "fragment_stats",
+            Self::GeometryStats => "geometry_stats",
+            Self::MeshStats => "mesh_stats",
         }
     }
 
     pub fn artifact_stage(self) -> ShaderStage {
         match self {
-            Self::Geometry | Self::RayTracing | Self::TessVertex | Self::TessEvalCompute => {
-                ShaderStage::Compute
-            }
+            Self::Geometry
+            | Self::GeometryStats
+            | Self::RayTracing
+            | Self::TessVertex
+            | Self::TessEvalCompute => ShaderStage::Compute,
             Self::Tessellation => ShaderStage::Vertex,
+            Self::FragmentStats => ShaderStage::Fragment,
+            Self::MeshStats => ShaderStage::Mesh,
         }
     }
 }
@@ -195,6 +214,8 @@ pub struct TessVertexInterface {
     pub push_constant_size: Option<u32>,
     pub sizes_words: u32,
     pub max_buffer_slot: Option<u8>,
+    #[serde(default)]
+    pub has_clip_distance: bool,
 }
 
 fn read_words(bytes: &[u8]) -> Result<Vec<u32>, Error> {
@@ -222,7 +243,7 @@ fn map_failure(e: Failure) -> Error {
     }
 }
 
-pub(crate) struct ProgramStageInput<'a> {
+pub struct ProgramStageInput<'a> {
     pub spirv: &'a [u8],
     pub model: u32,
     pub entry: &'a str,
@@ -271,7 +292,96 @@ pub(crate) fn compile_program_in_namespace(
                 },
             )
         }
+        VulkanProgramKind::FragmentStats => {
+            let s = stages
+                .first()
+                .ok_or_else(|| invalid("fragment stats requires 1 stage"))?;
+            let opts = super::StageOptions::from_parts(
+                s.entry.to_owned(),
+                s.specialization.to_vec(),
+                true,
+                false,
+                false,
+            )?;
+            let tr = super::translate(s.spirv, ShaderStage::Fragment, &opts, tools.msl_options())?;
+            if tr.metadata.max_buffer_slot.is_some_and(|m| m >= STATS_BUFFER) {
+                return Err(decline(
+                    "fragment shader uses slot 28; cannot attach fragment-invocation counter",
+                ));
+            }
+            let fn_name = tr.shader.output.reflection.function_name.clone();
+            let allow_early = !tr.metadata.resources.iter().any(|r| r.writable);
+            let msl = inject_frag_stats_msl(tr.shader.msl_source(), &fn_name, allow_early)?;
+            let fns = vec![program::Function {
+                name: fn_name.clone(),
+                kind: program::FunctionKind::Fragment,
+            }];
+            (
+                msl,
+                serde_json::to_string(&fns).map_err(|e| invalid(e.to_string()))?,
+                "{}".to_owned(),
+                fn_name,
+                tr.shader.output.reflection.info,
+            )
+        }
+        VulkanProgramKind::MeshStats => {
+            let s = stages
+                .first()
+                .ok_or_else(|| invalid("mesh stats requires 1 stage"))?;
+            let words = read_words(s.spirv)?;
+            let translated = program::mesh::translate_vulkan_stage(
+                Stage {
+                    words: &words,
+                    model: Some(ExecutionModel::MeshEXT),
+                    entry: s.entry,
+                    specialization: s.specialization,
+                },
+                PUSH_CONSTANT_BUFFER,
+                SIZES_BUFFER,
+                1024,
+            )
+            .map_err(map_failure)?;
+            for r in &translated.plan.resources {
+                if let MetalSlot::Buffer(idx) = r.slot {
+                    if idx >= STATS_BUFFER {
+                        return Err(decline(
+                            "mesh shader uses slot 28; cannot attach mesh pipeline-stats counter",
+                        ));
+                    }
+                }
+            }
+            let arity = match translated.topology.unwrap_or(program::mesh::Topology::Triangles) {
+                program::mesh::Topology::Points => 1,
+                program::mesh::Topology::Lines => 2,
+                program::mesh::Topology::Triangles => 3,
+            };
+            let msl = inject_mesh_stats_msl(
+                &translated.msl,
+                &translated.function_name,
+                arity,
+                translated.max_vertices,
+            )?;
+            let fns = vec![program::Function {
+                name: translated.function_name.clone(),
+                kind: program::FunctionKind::Mesh,
+            }];
+            let info = crate::StageInfo::Mesh {
+                max_vertex_output_count: translated.max_vertices,
+                max_primitive_output_count: translated.max_primitives,
+                primitive_topology: arity - 1,
+                max_payload_size_in_bytes: translated.payload_bytes,
+                threadgroup_size: translated.threads,
+            };
+            (
+                msl,
+                serde_json::to_string(&fns).map_err(|e| invalid(e.to_string()))?,
+                "{}".to_owned(),
+                translated.function_name,
+                info,
+            )
+        }
         VulkanProgramKind::Geometry
+        | VulkanProgramKind::GeometryStats
         | VulkanProgramKind::Tessellation
         | VulkanProgramKind::TessEvalCompute
         | VulkanProgramKind::RayTracing => {
@@ -290,9 +400,11 @@ pub(crate) fn compile_program_in_namespace(
                     specialization: s.specialization,
                 });
             }
-            let translated = match kind {
-                VulkanProgramKind::Geometry => program::geometry::translate(&pstages),
-                VulkanProgramKind::Tessellation => program::tessellation::translate(&pstages),
+            let mut translated = match kind {
+                VulkanProgramKind::Geometry | VulkanProgramKind::GeometryStats => {
+                    program::geometry::translate(&pstages)
+                }
+                VulkanProgramKind::Tessellation => program::tessellation::translate_vulkan(&pstages),
                 VulkanProgramKind::TessEvalCompute => {
                     program::tessellation::translate_evaluation_compute(&pstages)
                 }
@@ -300,9 +412,30 @@ pub(crate) fn compile_program_in_namespace(
                     let g = ray_groups.ok_or_else(|| invalid("missing ray tracing groups"))?;
                     program::ray::translate_groups(&pstages, g)
                 }
-                VulkanProgramKind::TessVertex => unreachable!(),
+                VulkanProgramKind::TessVertex
+                | VulkanProgramKind::FragmentStats
+                | VulkanProgramKind::MeshStats => unreachable!(),
             }
             .map_err(map_failure)?;
+            if kind == VulkanProgramKind::GeometryStats {
+                let iface = program::geometry::Interface::read(
+                    &translated.interface,
+                    &translated.functions,
+                )
+                .map_err(map_failure)?;
+                if iface.bindings.iter().any(|b| b.slot >= u32::from(STATS_BUFFER)) {
+                    return Err(decline(
+                        "geometry program uses slot 28; cannot attach fragment-invocation counter",
+                    ));
+                }
+                if let Some(fs_fn) = translated
+                    .functions
+                    .iter()
+                    .find(|f| f.kind == program::FunctionKind::Fragment)
+                {
+                    translated.msl = inject_frag_stats_msl(&translated.msl, &fs_fn.name, true)?;
+                }
+            }
             let first_fn = translated
                 .functions
                 .first()
@@ -311,6 +444,7 @@ pub(crate) fn compile_program_in_namespace(
                 .clone();
             let info = match kind {
                 VulkanProgramKind::Geometry
+                | VulkanProgramKind::GeometryStats
                 | VulkanProgramKind::RayTracing
                 | VulkanProgramKind::TessEvalCompute => crate::StageInfo::Compute {
                     threadgroup_size: if kind == VulkanProgramKind::TessEvalCompute {
@@ -326,7 +460,9 @@ pub(crate) fn compile_program_in_namespace(
                     needs_draw_params: false,
                     inputs: Vec::new(),
                 },
-                VulkanProgramKind::TessVertex => unreachable!(),
+                VulkanProgramKind::TessVertex
+                | VulkanProgramKind::FragmentStats
+                | VulkanProgramKind::MeshStats => unreachable!(),
             };
             (
                 translated.msl,
@@ -377,6 +513,322 @@ pub(crate) fn compile_program_in_namespace(
     };
     validate_program_artifact(&shader)?;
     Ok(shader)
+}
+
+fn find_matching_delim(s: &str, open_idx: usize, open: u8, close: u8) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.get(open_idx) != Some(&open) {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut i = open_idx;
+    while i < b.len() {
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        }
+        if b[i] == open {
+            depth += 1;
+        } else if b[i] == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_entry_signature(
+    msl: &str,
+    qualifier: &str,
+    fn_name: &str,
+) -> Result<(usize, usize, usize, usize), Error> {
+    let short = fn_name.rsplit("::").next().unwrap_or(fn_name);
+    let needle = format!("{short}(");
+    let mut search = 0usize;
+    while let Some(rel) = msl[search..].find(&needle) {
+        let name_pos = search + rel;
+        let prev_ok = name_pos == 0
+            || !msl.as_bytes()[name_pos - 1].is_ascii_alphanumeric()
+                && msl.as_bytes()[name_pos - 1] != b'_';
+        if prev_ok {
+            let floor = name_pos.saturating_sub(512);
+            let hdr_start = msl[floor..name_pos]
+                .rfind(|c| matches!(c, ';' | '{' | '}'))
+                .map_or(floor, |i| floor + i + 1);
+            let prefix = &msl[hdr_start..name_pos];
+            if let Some(q_rel) = prefix.rfind(qualifier) {
+                let q_pos = hdr_start + q_rel;
+                let open_paren = name_pos + short.len();
+                let close_paren = find_matching_delim(msl, open_paren, b'(', b')')
+                    .ok_or_else(|| decline("unterminated MSL entry parameter list"))?;
+                let after = msl[close_paren + 1..].trim_start();
+                if after.starts_with('{') {
+                    let open_brace = close_paren + 1 + (msl[close_paren + 1..].len() - after.len());
+                    return Ok((q_pos, open_paren, close_paren, open_brace));
+                }
+            }
+        }
+        search = name_pos + 1;
+    }
+    Err(decline(format!(
+        "could not locate MSL {qualifier} entry point '{fn_name}' for pipeline statistics"
+    )))
+}
+
+fn inject_frag_stats_msl(msl: &str, fn_name: &str, allow_early: bool) -> Result<String, Error> {
+    let (q_pos, open_paren, close_paren, open_brace) =
+        find_entry_signature(msl, "fragment ", fn_name)?;
+    let _close_brace = find_matching_delim(msl, open_brace, b'{', b'}')
+        .ok_or_else(|| decline("unterminated MSL fragment body"))?;
+    let floor = q_pos.saturating_sub(512);
+    let hdr_start = msl[floor..q_pos]
+        .rfind(|c| matches!(c, ';' | '{' | '}'))
+        .map_or(floor, |i| floor + i + 1);
+    let header_slice = &msl[hdr_start..open_brace];
+    let add_early = allow_early
+        && !msl.contains("[[depth(")
+        && !msl.contains("discard_fragment(")
+        && !header_slice.contains("early_fragment_tests");
+    let params_empty = msl[open_paren + 1..close_paren].trim().is_empty();
+    let param_insert = if params_empty {
+        format!("device metal::atomic_uint* pf_frag_stats [[buffer({STATS_BUFFER})]]")
+    } else {
+        format!(", device metal::atomic_uint* pf_frag_stats [[buffer({STATS_BUFFER})]]")
+    };
+    // Keep all SIMD-group ops in uniform control flow and elect the first *non-helper*
+    // lane: on Apple Silicon, `simd_is_first()` can pick a helper thread whose atomic
+    // memory write is silently dropped.
+    let prologue = "\n    if (pf_frag_stats != nullptr) { uint pf_live = uint(!metal::simd_is_helper_thread()); uint pf_fs_n = metal::simd_sum(pf_live); uint pf_fs_rank = metal::simd_prefix_exclusive_sum(pf_live); if (pf_live != 0u && pf_fs_rank == 0u) { uint pf_fs_prev = metal::atomic_fetch_add_explicit(&pf_frag_stats[0], pf_fs_n, metal::memory_order_relaxed); if (pf_fs_prev > 0xFFFFFFFFu - pf_fs_n) { metal::atomic_fetch_add_explicit(&pf_frag_stats[1], 1u, metal::memory_order_relaxed); } } }\n";
+    let mut out = String::with_capacity(msl.len() + 512);
+    out.push_str(&msl[..q_pos]);
+    if add_early {
+        out.push_str("[[early_fragment_tests]] ");
+    }
+    out.push_str(&msl[q_pos..close_paren]);
+    out.push_str(&param_insert);
+    out.push_str(&msl[close_paren..open_brace + 1]);
+    out.push_str(prologue);
+    out.push_str(&msl[open_brace + 1..]);
+    Ok(out)
+}
+
+const MESH_STATS_HELPERS: &str = r#"
+struct PfMeshStatsParams {
+    ulong clip_inv_addr;
+    ulong clip_prim_addr;
+    uint depth_clamp;
+    uint _pad;
+};
+static inline void pf_mesh_atomic_add64(ulong addr, uint v) {
+    if (addr == 0ul || v == 0u) return;
+    device metal::atomic_uint* c = reinterpret_cast<device metal::atomic_uint*>(addr);
+    uint prev = metal::atomic_fetch_add_explicit(&c[0], v, metal::memory_order_relaxed);
+    if (prev > 0xFFFFFFFFu - v) {
+        metal::atomic_fetch_add_explicit(&c[1], 1u, metal::memory_order_relaxed);
+    }
+}
+static inline float pf_mesh_clip_eval(metal::float4 p, uint plane) {
+    switch (plane) {
+        case 0u: return p.w + p.x;
+        case 1u: return p.w - p.x;
+        case 2u: return p.w + p.y;
+        case 3u: return p.w - p.y;
+        case 4u: return p.z;
+        default: return p.w - p.z;
+    }
+}
+static inline uint pf_mesh_clip_prim(thread const metal::float4* v, uint arity, bool depth_clamp) {
+    uint planes = depth_clamp ? 4u : 6u;
+    if (arity == 1u) {
+        for (uint pl = 0u; pl < planes; ++pl) {
+            if (pf_mesh_clip_eval(v[0], pl) < 0.0f) return 0u;
+        }
+        return 1u;
+    }
+    if (arity == 2u) {
+        float t0 = 0.0f, t1 = 1.0f;
+        for (uint pl = 0u; pl < planes; ++pl) {
+            float d0 = pf_mesh_clip_eval(v[0], pl);
+            float d1 = pf_mesh_clip_eval(v[1], pl);
+            if (d0 < 0.0f && d1 < 0.0f) return 0u;
+            if (d0 >= 0.0f && d1 >= 0.0f) continue;
+            float t = d0 / (d0 - d1);
+            if (d0 < 0.0f) t0 = metal::max(t0, t); else t1 = metal::min(t1, t);
+            if (t0 > t1) return 0u;
+        }
+        return 1u;
+    }
+    metal::float4 poly[12];
+    metal::float4 tmp[12];
+    uint n = 3u;
+    poly[0] = v[0]; poly[1] = v[1]; poly[2] = v[2];
+    for (uint pl = 0u; pl < planes; ++pl) {
+        uint out_n = 0u;
+        for (uint i = 0u; i < n; ++i) {
+            metal::float4 a = poly[i];
+            metal::float4 b = poly[(i + 1u == n) ? 0u : (i + 1u)];
+            float da = pf_mesh_clip_eval(a, pl);
+            float db = pf_mesh_clip_eval(b, pl);
+            bool ia = da >= 0.0f, ib = db >= 0.0f;
+            if (ia && ib) {
+                if (out_n < 12u) tmp[out_n++] = b;
+            } else if (ia && !ib) {
+                if (da > 0.0f && out_n < 12u) tmp[out_n++] = a + (b - a) * (da / (da - db));
+            } else if (!ia && ib) {
+                if (db > 0.0f && out_n < 12u) tmp[out_n++] = a + (b - a) * (da / (da - db));
+                if (out_n < 12u) tmp[out_n++] = b;
+            }
+        }
+        n = out_n;
+        if (n < 3u) return 0u;
+        for (uint i = 0u; i < n; ++i) poly[i] = tmp[i];
+    }
+    return n - 2u;
+}
+"#;
+
+fn inject_mesh_stats_msl(
+    msl: &str,
+    fn_name: &str,
+    arity: u32,
+    max_vertices: u32,
+) -> Result<String, Error> {
+    let (_q_pos, open_paren, close_paren, open_brace) =
+        find_entry_signature(msl, "[[mesh]]", fn_name)?;
+    let close_brace = find_matching_delim(msl, open_brace, b'{', b'}')
+        .ok_or_else(|| decline("unterminated MSL mesh body"))?;
+    let body = &msl[open_brace + 1..close_brace];
+    if msl[..open_brace].contains("[[clip_distance]]") {
+        return Err(decline(
+            "mesh stats: ClipDistance output is not supported",
+        ));
+    }
+
+    // Recover `<out_pos_field>` from `[[position]]` struct member and its `<in_arr>` / `<src_pos>`.
+    let pos_attr = msl[..open_brace]
+        .find("[[position]]")
+        .ok_or_else(|| decline("mesh stats: missing [[position]] output field"))?;
+    let out_pos_field = msl[..pos_attr]
+        .split_whitespace()
+        .last()
+        .ok_or_else(|| decline("mesh stats: malformed [[position]] member"))?
+        .trim_end_matches(';');
+    let assign_needle = format!(".{out_pos_field} = ");
+    let assign_pos = body
+        .find(&assign_needle)
+        .ok_or_else(|| decline("mesh stats: missing vertex position copy in mesh wrapper"))?;
+    let rhs_start = assign_pos + assign_needle.len();
+    let rhs_end = body[rhs_start..]
+        .find(';')
+        .ok_or_else(|| decline("mesh stats: unterminated position assignment"))?
+        + rhs_start;
+    let rhs = body[rhs_start..rhs_end].trim();
+    let bracket_open = rhs
+        .rfind('[')
+        .ok_or_else(|| decline("mesh stats: unexpected position RHS"))?;
+    let bracket_close = rhs[bracket_open..]
+        .find(']')
+        .ok_or_else(|| decline("mesh stats: unexpected position RHS bracket"))?
+        + bracket_open;
+    let v_arr_prefix = &rhs[..bracket_open];
+    let v_field_suffix = &rhs[bracket_close + 1..];
+
+    let set_prim_pos = body
+        .find(".set_primitive(")
+        .ok_or_else(|| decline("mesh stats: missing set_primitive call"))?;
+    let set_prim_line_start = body[..set_prim_pos].rfind('\n').map_or(0, |i| i + 1);
+    let mut idx_exprs: Vec<String> = Vec::with_capacity(arity as usize);
+    for line in body[..set_prim_line_start].lines().rev() {
+        if let Some(si) = line.find(".set_index(") {
+            if let Some(comma) = line[si..].find(',') {
+                let after = line[si + comma + 1..].trim();
+                if let Some(expr) = after.strip_suffix(");") {
+                    idx_exprs.push(expr.trim().to_owned());
+                    if idx_exprs.len() == arity as usize {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    idx_exprs.reverse();
+    if idx_exprs.len() != arity as usize {
+        return Err(decline("mesh stats: missing set_index calls in mesh wrapper"));
+    }
+
+    let set_pc_pos = body
+        .find(".set_primitive_count(")
+        .ok_or_else(|| decline("mesh stats: missing set_primitive_count call"))?;
+    let pc_line_start = body[..set_pc_pos].rfind('\n').map_or(0, |i| i + 1);
+    let pc_if_start = body[..pc_line_start.saturating_sub(1)]
+        .rfind("if (")
+        .ok_or_else(|| decline("mesh stats: missing lane-0 guard around set_primitive_count"))?;
+    let pc_arg_start = set_pc_pos + ".set_primitive_count(".len();
+    let pc_arg_end = body[pc_arg_start..]
+        .find(");")
+        .ok_or_else(|| decline("mesh stats: unterminated set_primitive_count"))?
+        + pc_arg_start;
+    let pc_expr = body[pc_arg_start..pc_arg_end].trim();
+
+    let clamp_max = max_vertices.saturating_sub(1);
+    let mut clip_stmt = String::from(
+        "        if (pf_mstats.clip_prim_addr != 0ul) { metal::float4 pf_mp[3];",
+    );
+    for (k, expr) in idx_exprs.iter().enumerate() {
+        clip_stmt.push_str(&format!(
+            " pf_mp[{k}] = {v_arr_prefix}[metal::min(uint({expr}), {clamp_max}u)]{v_field_suffix};"
+        ));
+    }
+    clip_stmt.push_str(&format!(
+        " pf_local_cp += pf_mesh_clip_prim(pf_mp, {arity}u, pf_mstats.depth_clamp != 0u); }}\n"
+    ));
+    let reduce_stmt = "    if (pf_mstats.clip_prim_addr != 0ul) { uint pf_sg = metal::simd_sum(pf_local_cp); if (pf_sg != 0u && metal::simd_is_first()) pf_mesh_atomic_add64(pf_mstats.clip_prim_addr, pf_sg); }\n";
+    let ci_stmt = format!(
+        "        if (pf_mstats.clip_inv_addr != 0ul) {{ pf_mesh_atomic_add64(pf_mstats.clip_inv_addr, uint({pc_expr})); }}\n"
+    );
+
+    let mut new_body = String::with_capacity(body.len() + 1024);
+    new_body.push_str("\n    uint pf_local_cp = 0u;\n");
+    new_body.push_str(&body[..set_prim_line_start]);
+    new_body.push_str(&clip_stmt);
+    new_body.push_str(&body[set_prim_line_start..pc_if_start]);
+    new_body.push_str(reduce_stmt);
+    new_body.push_str(&body[pc_if_start..pc_line_start]);
+    new_body.push_str(&ci_stmt);
+    new_body.push_str(&body[pc_line_start..]);
+
+    let params_empty = msl[open_paren + 1..close_paren].trim().is_empty();
+    let param_insert = if params_empty {
+        format!("constant PfMeshStatsParams& pf_mstats [[buffer({STATS_BUFFER})]]")
+    } else {
+        format!(", constant PfMeshStatsParams& pf_mstats [[buffer({STATS_BUFFER})]]")
+    };
+    let helper_anchor = msl
+        .find("#include <simd/simd.h>")
+        .map(|i| i + "#include <simd/simd.h>".len())
+        .unwrap_or(0);
+    let mut out = String::with_capacity(msl.len() + MESH_STATS_HELPERS.len() + 1024);
+    out.push_str(&msl[..helper_anchor]);
+    out.push_str(MESH_STATS_HELPERS);
+    out.push_str(&msl[helper_anchor..close_paren]);
+    out.push_str(&param_insert);
+    out.push_str(&msl[close_paren..open_brace + 1]);
+    out.push_str(&new_body);
+    out.push_str(&msl[close_brace..]);
+    Ok(out)
 }
 
 const INTERNAL_GROUP: u32 = 0x7FFF_FFFE;
@@ -667,17 +1119,6 @@ fn compile_tess_vertex_msl(
         span,
     );
 
-    let e_fv_ptr = emit_expr(&mut f, &mut blk, Expression::AccessIndex { base: e_params, index: 1 });
-    let e_fv = emit_expr(&mut f, &mut blk, Expression::Load { pointer: e_fv_ptr });
-    let e_vid_u = emit_expr(
-        &mut f,
-        &mut blk,
-        Expression::Binary {
-            op: BinaryOperator::Add,
-            left: e_idx,
-            right: e_fv,
-        },
-    );
     let e_iid_ptr = emit_expr(&mut f, &mut blk, Expression::AccessIndex { base: e_params, index: 2 });
     let e_iid_u = emit_expr(&mut f, &mut blk, Expression::Load { pointer: e_iid_ptr });
     let e_istr_ptr = emit_expr(&mut f, &mut blk, Expression::AccessIndex { base: e_params, index: 3 });
@@ -730,18 +1171,45 @@ fn compile_tess_vertex_msl(
                 if lanes != 1 {
                     return Err(invalid("VertexIndex must be scalar"));
                 }
+                let word_offset = next_word;
+                next_word += 1;
+                inputs.push(TessVsInputField {
+                    location: TESS_VS_VERTEX_INDEX_LOC,
+                    word_offset,
+                    lanes: 1,
+                    scalar: if scalar.kind == ScalarKind::Sint { 1 } else { 2 },
+                });
+                let e_off = emit_expr(f, blk, Expression::Literal(Literal::U32(word_offset)));
+                let e_pos = emit_expr(
+                    f,
+                    blk,
+                    Expression::Binary {
+                        op: BinaryOperator::Add,
+                        left: e_in_base,
+                        right: e_off,
+                    },
+                );
+                let e_ptr = emit_expr(
+                    f,
+                    blk,
+                    Expression::Access {
+                        base: e_in,
+                        index: e_pos,
+                    },
+                );
+                let e_raw = emit_expr(f, blk, Expression::Load { pointer: e_ptr });
                 Ok(if scalar.kind == ScalarKind::Sint {
                     emit_expr(
                         f,
                         blk,
                         Expression::As {
-                            expr: e_vid_u,
+                            expr: e_raw,
                             kind: ScalarKind::Sint,
-                            convert: Some(4),
+                            convert: None,
                         },
                     )
                 } else {
-                    e_vid_u
+                    e_raw
                 })
             }
             Binding::BuiltIn(BuiltIn::InstanceIndex) => {
@@ -872,6 +1340,7 @@ fn compile_tess_vertex_msl(
     );
 
     let mut out_slots = 1u32;
+    let mut has_clip_distance = false;
     let e_zero_f = emit_expr(&mut f, &mut blk, Expression::Literal(Literal::F32(0.0)));
     let store_out = |slot: u32,
                      val: Handle<Expression>,
@@ -976,10 +1445,10 @@ fn compile_tess_vertex_msl(
                     out_slots = out_slots.max(slot + 1);
                     store_out(slot, val, ty, &m, f, blk)?;
                 }
-                Some(Binding::BuiltIn(
-                    BuiltIn::PointSize | BuiltIn::ClipDistances | BuiltIn::CullDistance,
-                ))
-                | None => {}
+                Some(Binding::BuiltIn(BuiltIn::ClipDistances | BuiltIn::CullDistance)) => {
+                    has_clip_distance = true;
+                }
+                Some(Binding::BuiltIn(BuiltIn::PointSize)) | None => {}
                 Some(other) => {
                     return Err(decline(format!(
                         "unsupported tessellation vertex output builtin {other:?}"
@@ -1154,6 +1623,7 @@ fn compile_tess_vertex_msl(
         push_constant_size: plan.push_constants.map(|p| p.size),
         sizes_words: plan.sizes_word_count,
         max_buffer_slot,
+        has_clip_distance,
     };
     Ok((msl_src, iface, exported))
 }

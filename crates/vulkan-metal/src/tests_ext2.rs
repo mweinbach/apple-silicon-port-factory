@@ -3698,3 +3698,1258 @@ fn gpu_pipeline_statistics_query_pool() {
         vk_destroy_instance(inst, null());
     }
 }
+
+
+fn task_emit_grid_spirv(gx: u32, gy: u32, gz: u32) -> Vec<u32> {
+    let mut w = vec![0x0723_0203, 0x0001_0500, 0, 20, 0];
+    spv_push(&mut w, 17, &[5283]); // MeshShadingEXT
+    spv_push(&mut w, 10, &spv_str("SPV_EXT_mesh_shader"));
+    spv_push(&mut w, 14, &[0, 1]);
+    let mut ep = vec![5364, 10]; // TaskEXT
+    ep.extend(spv_str("main"));
+    spv_push(&mut w, 15, &ep);
+    spv_push(&mut w, 16, &[10, 17, 1, 1, 1]); // LocalSize 1 1 1
+    spv_push(&mut w, 19, &[1]); // void
+    spv_push(&mut w, 33, &[2, 1]); // fn()
+    spv_push(&mut w, 21, &[3, 32, 0]); // u32
+    spv_push(&mut w, 43, &[3, 4, gx]);
+    spv_push(&mut w, 43, &[3, 5, gy]);
+    spv_push(&mut w, 43, &[3, 6, gz]);
+    spv_push(&mut w, 54, &[1, 10, 0, 2]);
+    spv_push(&mut w, 248, &[11]);
+    spv_push(&mut w, 5294, &[4, 5, 6]); // OpEmitMeshTasksEXT
+    spv_push(&mut w, 56, &[]);
+    validate_spv(&w);
+    w
+}
+
+fn mesh_count_ssbo_spirv() -> Vec<u32> {
+    let mut w = vec![0x0723_0203, 0x0001_0500, 0, 70, 0];
+    spv_push(&mut w, 17, &[5283]); // MeshShadingEXT
+    spv_push(&mut w, 10, &spv_str("SPV_EXT_mesh_shader"));
+    spv_push(&mut w, 14, &[0, 1]);
+    let mut ep = vec![5365, 30]; // MeshEXT
+    ep.extend(spv_str("main"));
+    ep.extend_from_slice(&[20, 21, 50]);
+    spv_push(&mut w, 15, &ep);
+    spv_push(&mut w, 16, &[30, 17, 1, 1, 1]);
+    spv_push(&mut w, 16, &[30, 5298]); // OutputTrianglesEXT
+    spv_push(&mut w, 16, &[30, 26, 3]); // OutputVertices 3
+    spv_push(&mut w, 16, &[30, 5270, 1]); // OutputPrimitivesEXT 1
+    spv_push(&mut w, 72, &[10, 0, 11, 0]); // Position
+    spv_push(&mut w, 71, &[10, 2]); // Block
+    spv_push(&mut w, 71, &[21, 11, 5296]); // PrimitiveTriangleIndicesEXT
+    spv_push(&mut w, 71, &[52, 2]); // Block (SSBO)
+    spv_push(&mut w, 72, &[52, 0, 35, 0]); // Offset 0
+    spv_push(&mut w, 71, &[50, 34, 0]); // DescriptorSet 0
+    spv_push(&mut w, 71, &[50, 33, 0]); // Binding 0
+    spv_push(&mut w, 19, &[1]);
+    spv_push(&mut w, 33, &[2, 1]);
+    spv_push(&mut w, 21, &[3, 32, 0]);
+    spv_push(&mut w, 22, &[4, 32]);
+    spv_push(&mut w, 23, &[5, 4, 4]);
+    spv_push(&mut w, 23, &[6, 3, 3]);
+    spv_push(&mut w, 43, &[3, 7, 0]); // 0u
+    spv_push(&mut w, 43, &[3, 8, 1]); // 1u (Device scope & value)
+    spv_push(&mut w, 43, &[3, 9, 2]); // 2u
+    spv_push(&mut w, 43, &[3, 15, 3]); // 3u
+    spv_push(&mut w, 43, &[4, 16, 2.0f32.to_bits()]);
+    spv_push(&mut w, 43, &[4, 17, 4.0f32.to_bits()]);
+    spv_push(&mut w, 43, &[4, 18, 0.0f32.to_bits()]);
+    spv_push(&mut w, 43, &[4, 19, 1.0f32.to_bits()]);
+    spv_push(&mut w, 44, &[5, 40, 16, 16, 18, 19]); // offscreen (2, 2, 0, 1)
+    spv_push(&mut w, 44, &[5, 41, 17, 16, 18, 19]); // offscreen (4, 2, 0, 1)
+    spv_push(&mut w, 44, &[5, 42, 16, 17, 18, 19]); // offscreen (2, 4, 0, 1)
+    spv_push(&mut w, 44, &[6, 43, 7, 8, 9]); // (0, 1, 2)
+    spv_push(&mut w, 30, &[10, 5]);
+    spv_push(&mut w, 28, &[11, 10, 15]);
+    spv_push(&mut w, 32, &[12, 3, 11]);
+    spv_push(&mut w, 32, &[13, 3, 5]);
+    spv_push(&mut w, 28, &[22, 6, 8]);
+    spv_push(&mut w, 32, &[23, 3, 22]);
+    spv_push(&mut w, 32, &[24, 3, 6]);
+    spv_push(&mut w, 30, &[52, 3]); // struct { u32 }
+    spv_push(&mut w, 32, &[53, 12, 52]); // ptr StorageBuffer struct
+    spv_push(&mut w, 32, &[54, 12, 3]); // ptr StorageBuffer u32
+    spv_push(&mut w, 59, &[12, 20, 3]);
+    spv_push(&mut w, 59, &[23, 21, 3]);
+    spv_push(&mut w, 59, &[53, 50, 12]);
+    spv_push(&mut w, 54, &[1, 30, 0, 2]);
+    spv_push(&mut w, 248, &[31]);
+    spv_push(&mut w, 5295, &[15, 8]); // SetMeshOutputsEXT(3, 1)
+    spv_push(&mut w, 65, &[54, 55, 50, 7]);
+    spv_push(&mut w, 234, &[3, 56, 55, 8, 7, 8]); // AtomicIAdd
+    spv_push(&mut w, 65, &[13, 44, 20, 7, 7]);
+    spv_push(&mut w, 62, &[44, 40]);
+    spv_push(&mut w, 65, &[13, 45, 20, 8, 7]);
+    spv_push(&mut w, 62, &[45, 41]);
+    spv_push(&mut w, 65, &[13, 46, 20, 9, 7]);
+    spv_push(&mut w, 62, &[46, 42]);
+    spv_push(&mut w, 65, &[24, 47, 21, 7]);
+    spv_push(&mut w, 62, &[47, 43]);
+    spv_push(&mut w, 253, &[]);
+    spv_push(&mut w, 56, &[]);
+    validate_spv(&w);
+    w
+}
+
+fn mesh_two_tri_spirv() -> Vec<u32> {
+    let mut w = vec![0x0723_0203, 0x0001_0500, 0, 80, 0];
+    spv_push(&mut w, 17, &[5283]);
+    spv_push(&mut w, 10, &spv_str("SPV_EXT_mesh_shader"));
+    spv_push(&mut w, 14, &[0, 1]);
+    let mut ep = vec![5365, 30];
+    ep.extend(spv_str("main"));
+    ep.extend_from_slice(&[20, 21]);
+    spv_push(&mut w, 15, &ep);
+    spv_push(&mut w, 16, &[30, 17, 1, 1, 1]);
+    spv_push(&mut w, 16, &[30, 5298]);
+    spv_push(&mut w, 16, &[30, 26, 6]); // OutputVertices 6
+    spv_push(&mut w, 16, &[30, 5270, 2]); // OutputPrimitivesEXT 2
+    spv_push(&mut w, 72, &[10, 0, 11, 0]);
+    spv_push(&mut w, 71, &[10, 2]);
+    spv_push(&mut w, 71, &[21, 11, 5296]);
+    spv_push(&mut w, 19, &[1]);
+    spv_push(&mut w, 33, &[2, 1]);
+    spv_push(&mut w, 21, &[3, 32, 0]);
+    spv_push(&mut w, 22, &[4, 32]);
+    spv_push(&mut w, 23, &[5, 4, 4]);
+    spv_push(&mut w, 23, &[6, 3, 3]);
+    for (id, v) in [(7, 0u32), (8, 1), (9, 2), (14, 3), (15, 4), (25, 5), (26, 6)] {
+        spv_push(&mut w, 43, &[3, id, v]);
+    }
+    spv_push(&mut w, 43, &[4, 16, (-1.0f32).to_bits()]);
+    spv_push(&mut w, 43, &[4, 17, 3.0f32.to_bits()]);
+    spv_push(&mut w, 43, &[4, 18, 0.0f32.to_bits()]);
+    spv_push(&mut w, 43, &[4, 19, 1.0f32.to_bits()]);
+    spv_push(&mut w, 43, &[4, 27, 2.0f32.to_bits()]);
+    spv_push(&mut w, 43, &[4, 28, 4.0f32.to_bits()]);
+    spv_push(&mut w, 44, &[5, 40, 16, 16, 18, 19]); // (-1, -1, 0, 1)
+    spv_push(&mut w, 44, &[5, 41, 17, 16, 18, 19]); // ( 3, -1, 0, 1)
+    spv_push(&mut w, 44, &[5, 42, 16, 17, 18, 19]); // (-1,  3, 0, 1)
+    spv_push(&mut w, 44, &[5, 43, 27, 27, 18, 19]); // ( 2,  2, 0, 1)
+    spv_push(&mut w, 44, &[5, 44, 28, 27, 18, 19]); // ( 4,  2, 0, 1)
+    spv_push(&mut w, 44, &[5, 45, 27, 28, 18, 19]); // ( 2,  4, 0, 1)
+    spv_push(&mut w, 44, &[6, 46, 7, 8, 9]); // (0, 1, 2)
+    spv_push(&mut w, 44, &[6, 47, 14, 15, 25]); // (3, 4, 5)
+    spv_push(&mut w, 30, &[10, 5]);
+    spv_push(&mut w, 28, &[11, 10, 26]); // array<struct, 6>
+    spv_push(&mut w, 32, &[12, 3, 11]);
+    spv_push(&mut w, 32, &[13, 3, 5]);
+    spv_push(&mut w, 28, &[22, 6, 9]); // array<uvec3, 2>
+    spv_push(&mut w, 32, &[23, 3, 22]);
+    spv_push(&mut w, 32, &[24, 3, 6]);
+    spv_push(&mut w, 59, &[12, 20, 3]);
+    spv_push(&mut w, 59, &[23, 21, 3]);
+    spv_push(&mut w, 54, &[1, 30, 0, 2]);
+    spv_push(&mut w, 248, &[31]);
+    spv_push(&mut w, 5295, &[26, 9]); // SetMeshOutputsEXT(6, 2)
+    for (k, (idx_id, val_id)) in [
+        (7, 40),
+        (8, 41),
+        (9, 42),
+        (14, 43),
+        (15, 44),
+        (25, 45),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pid = 50 + k as u32;
+        spv_push(&mut w, 65, &[13, pid, 20, idx_id, 7]);
+        spv_push(&mut w, 62, &[pid, val_id]);
+    }
+    spv_push(&mut w, 65, &[24, 60, 21, 7]);
+    spv_push(&mut w, 62, &[60, 46]);
+    spv_push(&mut w, 65, &[24, 61, 21, 8]);
+    spv_push(&mut w, 62, &[61, 47]);
+    spv_push(&mut w, 253, &[]);
+    spv_push(&mut w, 56, &[]);
+    validate_spv(&w);
+    w
+}
+
+fn tess_tri_tcs_level_spirv(level: f32) -> Vec<u32> {
+    let mut w = vec![0x0723_0203, 0x0001_0000, 0, 50, 0];
+    spv_push(&mut w, 17, &[3]);
+    spv_push(&mut w, 14, &[0, 1]);
+    let mut ep = vec![1, 10];
+    ep.extend(spv_str("main"));
+    ep.extend_from_slice(&[20, 21, 22, 23, 24]);
+    spv_push(&mut w, 15, &ep);
+    spv_push(&mut w, 16, &[10, 26, 3]);
+    spv_push(&mut w, 71, &[20, 11, 0]);
+    spv_push(&mut w, 71, &[21, 11, 0]);
+    spv_push(&mut w, 71, &[22, 11, 8]);
+    spv_push(&mut w, 71, &[23, 15]);
+    spv_push(&mut w, 71, &[23, 11, 11]);
+    spv_push(&mut w, 71, &[24, 15]);
+    spv_push(&mut w, 71, &[24, 11, 12]);
+    spv_push(&mut w, 19, &[1]);
+    spv_push(&mut w, 33, &[2, 1]);
+    spv_push(&mut w, 22, &[3, 32]);
+    spv_push(&mut w, 23, &[4, 3, 4]);
+    spv_push(&mut w, 21, &[5, 32, 1]);
+    spv_push(&mut w, 43, &[5, 6, 3]);
+    spv_push(&mut w, 43, &[5, 7, 4]);
+    spv_push(&mut w, 43, &[5, 8, 2]);
+    spv_push(&mut w, 43, &[3, 9, level.to_bits()]);
+    spv_push(&mut w, 28, &[11, 4, 6]);
+    spv_push(&mut w, 28, &[12, 3, 7]);
+    spv_push(&mut w, 28, &[13, 3, 8]);
+    spv_push(&mut w, 32, &[14, 1, 11]);
+    spv_push(&mut w, 32, &[15, 3, 11]);
+    spv_push(&mut w, 32, &[16, 1, 4]);
+    spv_push(&mut w, 32, &[17, 3, 4]);
+    spv_push(&mut w, 32, &[18, 1, 5]);
+    spv_push(&mut w, 32, &[25, 3, 12]);
+    spv_push(&mut w, 32, &[26, 3, 13]);
+    spv_push(&mut w, 59, &[14, 20, 1]);
+    spv_push(&mut w, 59, &[15, 21, 3]);
+    spv_push(&mut w, 59, &[18, 22, 1]);
+    spv_push(&mut w, 59, &[25, 23, 3]);
+    spv_push(&mut w, 59, &[26, 24, 3]);
+    spv_push(&mut w, 54, &[1, 10, 0, 2]);
+    spv_push(&mut w, 248, &[30]);
+    spv_push(&mut w, 61, &[5, 31, 22]);
+    spv_push(&mut w, 65, &[16, 32, 20, 31]);
+    spv_push(&mut w, 61, &[4, 33, 32]);
+    spv_push(&mut w, 65, &[17, 34, 21, 31]);
+    spv_push(&mut w, 62, &[34, 33]);
+    spv_push(&mut w, 80, &[12, 35, 9, 9, 9, 9]);
+    spv_push(&mut w, 80, &[13, 36, 9, 9]);
+    spv_push(&mut w, 62, &[23, 35]);
+    spv_push(&mut w, 62, &[24, 36]);
+    spv_push(&mut w, 253, &[]);
+    spv_push(&mut w, 56, &[]);
+    validate_spv(&w);
+    w
+}
+
+fn tess_tri_tes_spacing_spirv(spacing_mode: u32) -> Vec<u32> {
+    let mut w = vec![0x0723_0203, 0x0001_0000, 0, 60, 0];
+    spv_push(&mut w, 17, &[3]);
+    spv_push(&mut w, 14, &[0, 1]);
+    let mut ep = vec![2, 10];
+    ep.extend(spv_str("main"));
+    ep.extend_from_slice(&[20, 21, 22]);
+    spv_push(&mut w, 15, &ep);
+    spv_push(&mut w, 16, &[10, 22]); // Triangles
+    spv_push(&mut w, 16, &[10, spacing_mode]); // 2=FractionalEven, 3=FractionalOdd
+    spv_push(&mut w, 16, &[10, 5]); // VertexOrderCcw
+    spv_push(&mut w, 71, &[20, 11, 0]);
+    spv_push(&mut w, 71, &[21, 11, 13]);
+    spv_push(&mut w, 71, &[22, 11, 0]);
+    spv_push(&mut w, 19, &[1]);
+    spv_push(&mut w, 33, &[2, 1]);
+    spv_push(&mut w, 22, &[3, 32]);
+    spv_push(&mut w, 23, &[4, 3, 4]);
+    spv_push(&mut w, 23, &[5, 3, 3]);
+    spv_push(&mut w, 21, &[6, 32, 0]);
+    spv_push(&mut w, 43, &[6, 7, 0]);
+    spv_push(&mut w, 43, &[6, 8, 1]);
+    spv_push(&mut w, 43, &[6, 9, 2]);
+    spv_push(&mut w, 43, &[6, 11, 3]);
+    spv_push(&mut w, 28, &[12, 4, 11]);
+    spv_push(&mut w, 32, &[13, 1, 12]);
+    spv_push(&mut w, 32, &[14, 1, 4]);
+    spv_push(&mut w, 32, &[15, 1, 5]);
+    spv_push(&mut w, 32, &[16, 3, 4]);
+    spv_push(&mut w, 59, &[13, 20, 1]);
+    spv_push(&mut w, 59, &[15, 21, 1]);
+    spv_push(&mut w, 59, &[16, 22, 3]);
+    spv_push(&mut w, 54, &[1, 10, 0, 2]);
+    spv_push(&mut w, 248, &[30]);
+    spv_push(&mut w, 61, &[5, 31, 21]);
+    spv_push(&mut w, 81, &[3, 32, 31, 0]);
+    spv_push(&mut w, 81, &[3, 33, 31, 1]);
+    spv_push(&mut w, 81, &[3, 34, 31, 2]);
+    spv_push(&mut w, 65, &[14, 35, 20, 7]);
+    spv_push(&mut w, 61, &[4, 36, 35]);
+    spv_push(&mut w, 65, &[14, 37, 20, 8]);
+    spv_push(&mut w, 61, &[4, 38, 37]);
+    spv_push(&mut w, 65, &[14, 39, 20, 9]);
+    spv_push(&mut w, 61, &[4, 40, 39]);
+    spv_push(&mut w, 142, &[4, 41, 36, 32]);
+    spv_push(&mut w, 142, &[4, 42, 38, 33]);
+    spv_push(&mut w, 142, &[4, 43, 40, 34]);
+    spv_push(&mut w, 129, &[4, 44, 41, 42]);
+    spv_push(&mut w, 129, &[4, 45, 44, 43]);
+    spv_push(&mut w, 62, &[22, 45]);
+    spv_push(&mut w, 253, &[]);
+    spv_push(&mut w, 56, &[]);
+    validate_spv(&w);
+    w
+}
+
+#[test]
+fn gpu_mesh_shader_apple9_large_grid() {
+    if !is_available() {
+        return;
+    }
+    let _tmp = init_shader_env("mesh-large-grid");
+    let ts_spv = task_emit_grid_spirv(2048, 1, 1);
+    let ms_spv = mesh_count_ssbo_spirv();
+    let fs_spv = wgsl_to_spirv(
+        "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(0.0, 0.0, 1.0, 1.0); }",
+        naga::ShaderStage::Fragment,
+        "main",
+    );
+    unsafe {
+        let (inst, phys, dev, queue) =
+            create_device_with_exts(&[c"VK_EXT_mesh_shader".as_ptr()]);
+        #[repr(C)]
+        struct MeshProps {
+            s_type: u32,
+            p_next: *mut c_void,
+            vals: [u32; 35],
+        }
+        let mut mp = MeshProps {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT,
+            p_next: null_mut(),
+            vals: [0; 35],
+        };
+        let mut p2 = VkPhysicalDeviceProperties2 {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            p_next: (&mut mp as *mut MeshProps).cast(),
+            properties: std::mem::zeroed(),
+        };
+        vk_get_physical_device_properties2(phys, &mut p2);
+        if mp.vals[11] < 2048 {
+            assert_eq!(mp.vals[11], 1024);
+            vk_destroy_device(dev, null());
+            vk_destroy_instance(inst, null());
+            return;
+        }
+        assert_eq!(mp.vals[11], 1_048_575);
+        assert_eq!([mp.vals[12], mp.vals[13], mp.vals[14]], [65_535; 3]);
+
+        let (ssbo, ssbo_mem) = alloc_host_buffer(dev, 64, 0x20); // STORAGE_BUFFER
+        write_mem(dev, ssbo_mem, 0, &0u32.to_le_bytes());
+        let dsl = make_dsl(
+            dev,
+            &[VkDescriptorSetLayoutBinding {
+                binding: 0,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_MESH_BIT_EXT,
+                p_immutable_samplers: null(),
+            }],
+            null(),
+        );
+        let ds = alloc_set(dev, dsl);
+        let bi = VkDescriptorBufferInfo {
+            buffer: ssbo,
+            offset: 0,
+            range: 4,
+        };
+        let wd = VkWriteDescriptorSet {
+            s_type: 35,
+            p_next: null(),
+            dst_set: ds,
+            dst_binding: 0,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            p_image_info: null(),
+            p_buffer_info: &bi,
+            p_texel_buffer_view: null(),
+        };
+        vk_update_descriptor_sets(dev, 1, &wd, 0, null());
+        let pl = make_pl(dev, &[dsl], 0);
+        let ts_sm = make_sm(dev, &ts_spv);
+        let ms_sm = make_sm(dev, &ms_spv);
+        let fs_sm = make_sm(dev, &fs_spv);
+        let fmt = 37u32;
+        let dr = VkPipelineRenderingCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+            p_next: null(),
+            view_mask: 0,
+            color_attachment_count: 1,
+            p_color_attachment_formats: &fmt,
+            depth_attachment_format: 0,
+            stencil_attachment_format: 0,
+        };
+        let stages = [
+            VkPipelineShaderStageCreateInfo {
+                s_type: 18,
+                p_next: null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_TASK_BIT_EXT,
+                module: ts_sm,
+                p_name: c"main".as_ptr(),
+                p_specialization_info: null(),
+            },
+            VkPipelineShaderStageCreateInfo {
+                s_type: 18,
+                p_next: null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_MESH_BIT_EXT,
+                module: ms_sm,
+                p_name: c"main".as_ptr(),
+                p_specialization_info: null(),
+            },
+            VkPipelineShaderStageCreateInfo {
+                s_type: 18,
+                p_next: null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_FRAGMENT_BIT,
+                module: fs_sm,
+                p_name: c"main".as_ptr(),
+                p_specialization_info: null(),
+            },
+        ];
+        let mut pipe = 0u64;
+        assert_eq!(
+            vk_create_graphics_pipelines(
+                dev,
+                0,
+                1,
+                &VkGraphicsPipelineCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                    p_next: &dr as *const _ as *const c_void,
+                    flags: 0,
+                    stage_count: 3,
+                    p_stages: stages.as_ptr(),
+                    p_vertex_input_state: null(),
+                    p_input_assembly_state: null(),
+                    p_tessellation_state: null(),
+                    p_viewport_state: null(),
+                    p_rasterization_state: null(),
+                    p_multisample_state: null(),
+                    p_depth_stencil_state: null(),
+                    p_color_blend_state: null(),
+                    p_dynamic_state: null(),
+                    layout: pl,
+                    render_pass: 0,
+                    subpass: 0,
+                    base_pipeline_handle: 0,
+                    base_pipeline_index: -1,
+                },
+                null(),
+                &mut pipe,
+            ),
+            VK_SUCCESS
+        );
+        let (_img, view) = make_simple_render_target(dev, 8, 8);
+        let (_cp, cmd) = new_cmd(dev);
+        assert_eq!(vk_begin_command_buffer(cmd, null()), VK_SUCCESS);
+        let att = VkRenderingAttachmentInfo {
+            s_type: 0,
+            p_next: null(),
+            image_view: view,
+            image_layout: 2,
+            resolve_mode: 0,
+            resolve_image_view: 0,
+            resolve_image_layout: 0,
+            load_op: 1,
+            store_op: 0,
+            clear_value: VkClearValue {
+                color: VkClearColorValue { float32: [0.0; 4] },
+            },
+        };
+        vk_cmd_begin_rendering(
+            cmd,
+            &VkRenderingInfo {
+                s_type: 0,
+                p_next: null(),
+                flags: 0,
+                render_area: VkRect2D {
+                    offset: VkOffset2D::default(),
+                    extent: VkExtent2D {
+                        width: 8,
+                        height: 8,
+                    },
+                },
+                layer_count: 1,
+                view_mask: 0,
+                color_attachment_count: 1,
+                p_color_attachments: &att,
+                p_depth_attachment: null(),
+                p_stencil_attachment: null(),
+            },
+        );
+        vk_cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vk_cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &ds, 0, null());
+        vk_cmd_draw_mesh_tasks_ext(cmd, 1, 1, 1);
+        vk_cmd_end_rendering(cmd);
+        assert_eq!(vk_end_command_buffer(cmd), VK_SUCCESS);
+        submit_one_and_wait(dev, queue, cmd);
+        assert_eq!(read_mem_u32(dev, ssbo_mem, 1)[0], 2048);
+        vk_destroy_device(dev, null());
+        vk_destroy_instance(inst, null());
+    }
+}
+
+#[test]
+fn gpu_tessellation_fractional_spacing() {
+    if !is_available() {
+        return;
+    }
+    let _tmp = init_shader_env("tess-frac");
+    let vs = geom_vs_spirv();
+    let tcs = tess_tri_tcs_level_spirv(2.5);
+    let tes_even = tess_tri_tes_spacing_spirv(2); // SpacingFractionalEven
+    let tes_odd = tess_tri_tes_spacing_spirv(3); // SpacingFractionalOdd
+    let gs = geom_gs_spirv();
+    let gfs = geom_fs_spirv();
+    let fs = wgsl_to_spirv(
+        "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(0.0, 1.0, 0.0, 1.0); }",
+        naga::ShaderStage::Fragment,
+        "main",
+    );
+    unsafe {
+        let (inst, _phys, dev, queue) = create_device_with_exts(&[]);
+        let vsm = make_sm(dev, &vs);
+        let tcsm = make_sm(dev, &tcs);
+        let gsm = make_sm(dev, &gs);
+        let gfsm = make_sm(dev, &gfs);
+        let fsm = make_sm(dev, &fs);
+        let pl = make_pl(dev, &[], 0);
+        let fmt = 37u32;
+        let dr = VkPipelineRenderingCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+            p_next: null(),
+            view_mask: 0,
+            color_attachment_count: 1,
+            p_color_attachment_formats: &fmt,
+            depth_attachment_format: 0,
+            stencil_attachment_format: 0,
+        };
+        let vb_desc = VkVertexInputBindingDescription {
+            binding: 0,
+            stride: 16,
+            input_rate: 0,
+        };
+        let va_desc = VkVertexInputAttributeDescription {
+            location: 0,
+            binding: 0,
+            format: 109,
+            offset: 0,
+        };
+        let vi = VkPipelineVertexInputStateCreateInfo {
+            s_type: 19,
+            p_next: null(),
+            flags: 0,
+            vertex_binding_description_count: 1,
+            p_vertex_binding_descriptions: &vb_desc,
+            vertex_attribute_description_count: 1,
+            p_vertex_attribute_descriptions: &va_desc,
+        };
+        let ia = VkPipelineInputAssemblyStateCreateInfo {
+            s_type: 20,
+            p_next: null(),
+            flags: 0,
+            topology: 10,
+            primitive_restart_enable: 0,
+        };
+        let ts = VkPipelineTessellationStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            patch_control_points: 3,
+        };
+        let verts: [[f32; 4]; 3] = [
+            [-1.0, -1.0, 0.0, 1.0],
+            [3.0, -1.0, 0.0, 1.0],
+            [-1.0, 3.0, 0.0, 1.0],
+        ];
+        let (vb, _) = alloc_typed_buffer(dev, 64, 0x82, 2);
+        copy_to_private(
+            dev,
+            queue,
+            vb,
+            std::slice::from_raw_parts(verts.as_ptr() as *const u8, 48),
+        );
+        let mut qp = 0u64;
+        assert_eq!(
+            vk_create_query_pool(
+                dev,
+                &VkQueryPoolCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                    p_next: null(),
+                    flags: 0,
+                    query_type: VK_QUERY_TYPE_PIPELINE_STATISTICS,
+                    query_count: 4,
+                    pipeline_statistics: VK_QUERY_PIPELINE_STATISTIC_ALL_CORE_MASK,
+                },
+                null(),
+                &mut qp,
+            ),
+            VK_SUCCESS
+        );
+        let mut pipes = Vec::new();
+        for tes_spv in [&tes_even, &tes_odd] {
+            let tesm = make_sm(dev, tes_spv);
+            let s4 = [
+                VkPipelineShaderStageCreateInfo {
+                    s_type: 18,
+                    p_next: null(),
+                    flags: 0,
+                    stage: VK_SHADER_STAGE_VERTEX_BIT,
+                    module: vsm,
+                    p_name: c"main".as_ptr(),
+                    p_specialization_info: null(),
+                },
+                VkPipelineShaderStageCreateInfo {
+                    s_type: 18,
+                    p_next: null(),
+                    flags: 0,
+                    stage: VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+                    module: tcsm,
+                    p_name: c"main".as_ptr(),
+                    p_specialization_info: null(),
+                },
+                VkPipelineShaderStageCreateInfo {
+                    s_type: 18,
+                    p_next: null(),
+                    flags: 0,
+                    stage: VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+                    module: tesm,
+                    p_name: c"main".as_ptr(),
+                    p_specialization_info: null(),
+                },
+                VkPipelineShaderStageCreateInfo {
+                    s_type: 18,
+                    p_next: null(),
+                    flags: 0,
+                    stage: VK_SHADER_STAGE_FRAGMENT_BIT,
+                    module: fsm,
+                    p_name: c"main".as_ptr(),
+                    p_specialization_info: null(),
+                },
+            ];
+            let s5 = [
+                s4[0],
+                s4[1],
+                s4[2],
+                VkPipelineShaderStageCreateInfo {
+                    s_type: 18,
+                    p_next: null(),
+                    flags: 0,
+                    stage: VK_SHADER_STAGE_GEOMETRY_BIT,
+                    module: gsm,
+                    p_name: c"main".as_ptr(),
+                    p_specialization_info: null(),
+                },
+                VkPipelineShaderStageCreateInfo {
+                    s_type: 18,
+                    p_next: null(),
+                    flags: 0,
+                    stage: VK_SHADER_STAGE_FRAGMENT_BIT,
+                    module: gfsm,
+                    p_name: c"main".as_ptr(),
+                    p_specialization_info: null(),
+                },
+            ];
+            for stages in [&s4[..], &s5[..]] {
+                let mut p = 0u64;
+                assert_eq!(
+                    vk_create_graphics_pipelines(
+                        dev,
+                        0,
+                        1,
+                        &VkGraphicsPipelineCreateInfo {
+                            s_type: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                            p_next: &dr as *const _ as *const c_void,
+                            flags: 0,
+                            stage_count: stages.len() as u32,
+                            p_stages: stages.as_ptr(),
+                            p_vertex_input_state: &vi,
+                            p_input_assembly_state: &ia,
+                            p_tessellation_state: &ts as *const _ as *const c_void,
+                            p_viewport_state: null(),
+                            p_rasterization_state: null(),
+                            p_multisample_state: null(),
+                            p_depth_stencil_state: null(),
+                            p_color_blend_state: null(),
+                            p_dynamic_state: null(),
+                            layout: pl,
+                            render_pass: 0,
+                            subpass: 0,
+                            base_pipeline_handle: 0,
+                            base_pipeline_index: -1,
+                        },
+                        null(),
+                        &mut p,
+                    ),
+                    VK_SUCCESS
+                );
+                pipes.push(p);
+            }
+        }
+        // (q_idx, expected_clip_inv, expected_tes_inv, expected_gs_prims)
+        let checks = [(0u32, 24u64, 19u64, 0u64), (1, 24, 72, 24), (2, 13, 12, 0), (3, 13, 39, 13)];
+        for (q_idx, exp_ci, exp_tes, exp_gp) in checks {
+            let (img, view) = make_simple_render_target(dev, 8, 8);
+            let (_cp, cmd) = new_cmd(dev);
+            assert_eq!(vk_begin_command_buffer(cmd, null()), VK_SUCCESS);
+            vk_cmd_reset_query_pool(cmd, qp, q_idx, 1);
+            let att = VkRenderingAttachmentInfo {
+                s_type: 0,
+                p_next: null(),
+                image_view: view,
+                image_layout: 2,
+                resolve_mode: 0,
+                resolve_image_view: 0,
+                resolve_image_layout: 0,
+                load_op: 1,
+                store_op: 0,
+                clear_value: VkClearValue {
+                    color: VkClearColorValue { float32: [0.0; 4] },
+                },
+            };
+            vk_cmd_begin_rendering(
+                cmd,
+                &VkRenderingInfo {
+                    s_type: 0,
+                    p_next: null(),
+                    flags: 0,
+                    render_area: VkRect2D {
+                        offset: VkOffset2D::default(),
+                        extent: VkExtent2D {
+                            width: 8,
+                            height: 8,
+                        },
+                    },
+                    layer_count: 1,
+                    view_mask: 0,
+                    color_attachment_count: 1,
+                    p_color_attachments: &att,
+                    p_depth_attachment: null(),
+                    p_stencil_attachment: null(),
+                },
+            );
+            vk_cmd_begin_query(cmd, qp, q_idx, 0);
+            vk_cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[q_idx as usize]);
+            vk_cmd_bind_vertex_buffers(cmd, 0, 1, &vb, &0u64);
+            vk_cmd_draw(cmd, 3, 1, 0, 0);
+            vk_cmd_end_query(cmd, qp, q_idx);
+            vk_cmd_end_rendering(cmd);
+            assert_eq!(vk_end_command_buffer(cmd), VK_SUCCESS);
+            submit_one_and_wait(dev, queue, cmd);
+            let px = readback_pixel_rgba8(dev, queue, img, 8, 8, 4, 4);
+            assert_ne!(px, [0, 0, 0, 0], "fractional spacing case {q_idx} drew blank pixel");
+            let mut got = [0u64; 11];
+            assert_eq!(
+                vk_get_query_pool_results(
+                    dev,
+                    qp,
+                    q_idx,
+                    1,
+                    std::mem::size_of_val(&got),
+                    got.as_mut_ptr().cast(),
+                    88,
+                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
+                ),
+                VK_SUCCESS
+            );
+            let mut lit = 0u32;
+            for py in 0..8 {
+                for px_i in 0..8 {
+                    if readback_pixel_rgba8(dev, queue, img, 8, 8, px_i, py) != [0, 0, 0, 0] {
+                        lit += 1;
+                    }
+                }
+            }
+            assert_eq!(lit, 64, "case {q_idx} lit={lit} got={got:?}");
+            assert_eq!(got[4], exp_gp, "case {q_idx} gs_prims");
+            assert_eq!(got[5], exp_ci, "case {q_idx} clip_inv");
+            assert!(got[6] > 0, "case {q_idx} clip_prims should be > 0, got {}", got[6]);
+            assert_eq!(got[7], 64, "case {q_idx} frag_inv (lit={lit} got={got:?})");
+            assert_eq!(got[9], exp_tes, "case {q_idx} tes_inv");
+        }
+        vk_destroy_query_pool(dev, qp, null());
+        vk_destroy_device(dev, null());
+        vk_destroy_instance(inst, null());
+    }
+}
+
+#[test]
+fn gpu_pipeline_statistics_clip_and_fragment() {
+    if !is_available() {
+        return;
+    }
+    let _tmp = init_shader_env("pstats-all11");
+    let vs_pos = geom_vs_spirv();
+    let vs_idx = wgsl_to_spirv(
+        r#"
+@vertex fn main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    var p = array<vec2<f32>, 4>(
+        vec2<f32>(9.0, 9.0),
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    return vec4<f32>(p[i], 0.0, 1.0);
+}
+"#,
+        naga::ShaderStage::Vertex,
+        "main",
+    );
+    let fs_solid = wgsl_to_spirv(
+        "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }",
+        naga::ShaderStage::Fragment,
+        "main",
+    );
+    let fs_discard = wgsl_to_spirv(
+        "@fragment fn main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> { if (p.x < 4.0) { discard; } return vec4<f32>(0.0, 1.0, 0.0, 1.0); }",
+        naga::ShaderStage::Fragment,
+        "main",
+    );
+    let gs = geom_gs_spirv();
+    let gfs = geom_fs_spirv();
+    let qtcs = tess_quad_tcs_spirv(2.0);
+    let qtes = tess_quad_tes_spirv();
+    let ms2 = mesh_two_tri_spirv();
+
+    unsafe {
+        let (inst, _phys, dev, queue) =
+            create_device_with_exts(&[c"VK_EXT_mesh_shader".as_ptr()]);
+        let pl = make_pl(dev, &[], 0);
+        let fmt = 37u32;
+        let dr = VkPipelineRenderingCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+            p_next: null(),
+            view_mask: 0,
+            color_attachment_count: 1,
+            p_color_attachment_formats: &fmt,
+            depth_attachment_format: 126, // D32_SFLOAT
+            stencil_attachment_format: 0,
+        };
+        let dr_nodepth = VkPipelineRenderingCreateInfo {
+            depth_attachment_format: 0,
+            ..dr
+        };
+        let vsm = make_sm(dev, &vs_pos);
+        let vidxm = make_sm(dev, &vs_idx);
+        let fsm = make_sm(dev, &fs_solid);
+        let fdism = make_sm(dev, &fs_discard);
+        let gsm = make_sm(dev, &gs);
+        let gfsm = make_sm(dev, &gfs);
+        let qtcsm = make_sm(dev, &qtcs);
+        let qtesm = make_sm(dev, &qtes);
+        let ms2m = make_sm(dev, &ms2);
+        let vb_desc = VkVertexInputBindingDescription {
+            binding: 0,
+            stride: 16,
+            input_rate: 0,
+        };
+        let va_desc = VkVertexInputAttributeDescription {
+            location: 0,
+            binding: 0,
+            format: 109,
+            offset: 0,
+        };
+        let vi = VkPipelineVertexInputStateCreateInfo {
+            s_type: 19,
+            p_next: null(),
+            flags: 0,
+            vertex_binding_description_count: 1,
+            p_vertex_binding_descriptions: &vb_desc,
+            vertex_attribute_description_count: 1,
+            p_vertex_attribute_descriptions: &va_desc,
+        };
+        let ia_tri = VkPipelineInputAssemblyStateCreateInfo {
+            s_type: 20,
+            p_next: null(),
+            flags: 0,
+            topology: 3,
+            primitive_restart_enable: 0,
+        };
+        let ia_patch = VkPipelineInputAssemblyStateCreateInfo {
+            topology: 10,
+            ..ia_tri
+        };
+        let ts_quad = VkPipelineTessellationStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            patch_control_points: 4,
+        };
+        let mk_stage = |stage: u32, module: u64| VkPipelineShaderStageCreateInfo {
+            s_type: 18,
+            p_next: null(),
+            flags: 0,
+            stage,
+            module,
+            p_name: c"main".as_ptr(),
+            p_specialization_info: null(),
+        };
+        let mk_pipe = |stages: &[VkPipelineShaderStageCreateInfo],
+                       vi_p: *const VkPipelineVertexInputStateCreateInfo,
+                       ia_p: *const VkPipelineInputAssemblyStateCreateInfo,
+                       ts_p: *const c_void,
+                       rs_p: *const VkPipelineRasterizationStateCreateInfo,
+                       ds_p: *const VkPipelineDepthStencilStateCreateInfo,
+                       dr_r: &VkPipelineRenderingCreateInfo|
+         -> u64 {
+            let mut p = 0u64;
+            assert_eq!(
+                vk_create_graphics_pipelines(
+                    dev,
+                    0,
+                    1,
+                    &VkGraphicsPipelineCreateInfo {
+                        s_type: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                        p_next: dr_r as *const _ as *const c_void,
+                        flags: 0,
+                        stage_count: stages.len() as u32,
+                        p_stages: stages.as_ptr(),
+                        p_vertex_input_state: vi_p,
+                        p_input_assembly_state: ia_p,
+                        p_tessellation_state: ts_p,
+                        p_viewport_state: null(),
+                        p_rasterization_state: rs_p,
+                        p_multisample_state: null(),
+                        p_depth_stencil_state: ds_p,
+                        p_color_blend_state: null(),
+                        p_dynamic_state: null(),
+                        layout: pl,
+                        render_pass: 0,
+                        subpass: 0,
+                        base_pipeline_handle: 0,
+                        base_pipeline_index: -1,
+                    },
+                    null(),
+                    &mut p,
+                ),
+                VK_SUCCESS
+            );
+            p
+        };
+        let rs_clamp = VkPipelineRasterizationStateCreateInfo {
+            s_type: 23,
+            p_next: null(),
+            flags: 0,
+            depth_clamp_enable: VK_TRUE,
+            rasterizer_discard_enable: VK_FALSE,
+            polygon_mode: 0,
+            cull_mode: 0,
+            front_face: 0,
+            depth_bias_enable: VK_FALSE,
+            depth_bias_constant_factor: 0.0,
+            depth_bias_clamp: 0.0,
+            depth_bias_slope_factor: 0.0,
+            line_width: 1.0,
+        };
+        let ds_less = VkPipelineDepthStencilStateCreateInfo {
+            s_type: 25,
+            p_next: null(),
+            flags: 0,
+            depth_test_enable: VK_TRUE,
+            depth_write_enable: VK_FALSE,
+            depth_compare_op: 1, // LESS
+            depth_bounds_test_enable: VK_FALSE,
+            stencil_test_enable: VK_FALSE,
+            front: VkStencilOpState::default(),
+            back: VkStencilOpState::default(),
+            min_depth_bounds: 0.0,
+            max_depth_bounds: 1.0,
+        };
+        let p_gfx = mk_pipe(
+            &[mk_stage(VK_SHADER_STAGE_VERTEX_BIT, vsm), mk_stage(VK_SHADER_STAGE_FRAGMENT_BIT, fsm)],
+            &vi, &ia_tri, null(), null(), null(), &dr,
+        );
+        let p_idx = mk_pipe(
+            &[mk_stage(VK_SHADER_STAGE_VERTEX_BIT, vidxm), mk_stage(VK_SHADER_STAGE_FRAGMENT_BIT, fsm)],
+            null(), &ia_tri, null(), null(), null(), &dr,
+        );
+        let p_dis = mk_pipe(
+            &[mk_stage(VK_SHADER_STAGE_VERTEX_BIT, vsm), mk_stage(VK_SHADER_STAGE_FRAGMENT_BIT, fdism)],
+            &vi, &ia_tri, null(), null(), null(), &dr,
+        );
+        let p_depth = mk_pipe(
+            &[mk_stage(VK_SHADER_STAGE_VERTEX_BIT, vsm), mk_stage(VK_SHADER_STAGE_FRAGMENT_BIT, fsm)],
+            &vi, &ia_tri, null(), null(), &ds_less, &dr,
+        );
+        let p_clamp = mk_pipe(
+            &[mk_stage(VK_SHADER_STAGE_VERTEX_BIT, vsm), mk_stage(VK_SHADER_STAGE_FRAGMENT_BIT, fsm)],
+            &vi, &ia_tri, null(), &rs_clamp, null(), &dr,
+        );
+        let p_geom = mk_pipe(
+            &[
+                mk_stage(VK_SHADER_STAGE_VERTEX_BIT, vsm),
+                mk_stage(VK_SHADER_STAGE_GEOMETRY_BIT, gsm),
+                mk_stage(VK_SHADER_STAGE_FRAGMENT_BIT, gfsm),
+            ],
+            &vi, &ia_tri, null(), null(), null(), &dr_nodepth,
+        );
+        let p_tess = mk_pipe(
+            &[
+                mk_stage(VK_SHADER_STAGE_VERTEX_BIT, vsm),
+                mk_stage(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, qtcsm),
+                mk_stage(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, qtesm),
+                mk_stage(VK_SHADER_STAGE_FRAGMENT_BIT, fsm),
+            ],
+            &vi, &ia_patch, &ts_quad as *const _ as *const c_void, null(), null(), &dr_nodepth,
+        );
+        let p_tg = mk_pipe(
+            &[
+                mk_stage(VK_SHADER_STAGE_VERTEX_BIT, vsm),
+                mk_stage(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, qtcsm),
+                mk_stage(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, qtesm),
+                mk_stage(VK_SHADER_STAGE_GEOMETRY_BIT, gsm),
+                mk_stage(VK_SHADER_STAGE_FRAGMENT_BIT, gfsm),
+            ],
+            &vi, &ia_patch, &ts_quad as *const _ as *const c_void, null(), null(), &dr_nodepth,
+        );
+        let p_mesh = mk_pipe(
+            &[mk_stage(VK_SHADER_STAGE_MESH_BIT_EXT, ms2m), mk_stage(VK_SHADER_STAGE_FRAGMENT_BIT, fsm)],
+            null(), null(), null(), null(), null(), &dr_nodepth,
+        );
+
+        let verts: [[f32; 4]; 22] = [
+            // 0..3: fullscreen triangle (clips to 2 tris)
+            [-1.0, -1.0, 0.0, 1.0], [3.0, -1.0, 0.0, 1.0], [-1.0, 3.0, 0.0, 1.0],
+            // 3..6: single pixel (0,0) center (-0.875, -0.875)
+            [-0.98, -0.98, 0.0, 1.0], [-0.72, -0.98, 0.0, 1.0], [-0.98, -0.72, 0.0, 1.0],
+            // 6..9: outside frustum
+            [2.0, 2.0, 0.0, 1.0], [4.0, 2.0, 0.0, 1.0], [2.0, 4.0, 0.0, 1.0],
+            // 9..12: behind depth 0.5 (z = 0.8)
+            [-1.0, -1.0, 0.8, 1.0], [3.0, -1.0, 0.8, 1.0], [-1.0, 3.0, 0.8, 1.0],
+            // 12..15: beyond far plane (z = 2.0)
+            [-1.0, -1.0, 2.0, 1.0], [3.0, -1.0, 2.0, 1.0], [-1.0, 3.0, 2.0, 1.0],
+            // 15..19: unit quad [-1, 1]^2
+            [-1.0, -1.0, 0.0, 1.0], [1.0, -1.0, 0.0, 1.0], [1.0, 1.0, 0.0, 1.0], [-1.0, 1.0, 0.0, 1.0],
+            // 19..22: single pixel (1,1) bottom-right of 2x2 quad (lane 0 is helper!)
+            [-0.73, -0.73, 0.0, 1.0], [-0.47, -0.73, 0.0, 1.0], [-0.73, -0.47, 0.0, 1.0],
+        ];
+        let (vb, _) = alloc_typed_buffer(dev, 512, 0x82, 2);
+        copy_to_private(
+            dev,
+            queue,
+            vb,
+            std::slice::from_raw_parts(verts.as_ptr() as *const u8, std::mem::size_of_val(&verts)),
+        );
+        let idxs: [u32; 3] = [0, 1, 2];
+        let (ib, _) = alloc_typed_buffer(dev, 64, 0x42, 2);
+        copy_to_private(dev, queue, ib, std::slice::from_raw_parts(idxs.as_ptr() as *const u8, 12));
+        let ind: [u32; 4] = [3, 1, 0, 0];
+        let (ind_buf, _) = alloc_typed_buffer(dev, 64, 0x102, 2);
+        copy_to_private(dev, queue, ind_buf, std::slice::from_raw_parts(ind.as_ptr() as *const u8, 16));
+
+        const NQ: u32 = 13;
+        let mut qp = 0u64;
+        assert_eq!(
+            vk_create_query_pool(
+                dev,
+                &VkQueryPoolCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                    p_next: null(),
+                    flags: 0,
+                    query_type: VK_QUERY_TYPE_PIPELINE_STATISTICS,
+                    query_count: NQ,
+                    pipeline_statistics: VK_QUERY_PIPELINE_STATISTIC_ALL_CORE_MASK,
+                },
+                null(),
+                &mut qp,
+            ),
+            VK_SUCCESS
+        );
+        let (_cimg, cview) = make_simple_render_target(dev, 8, 8);
+        let (_dimg, _, dview) =
+            alloc_image_2d(dev, 8, 8, 126, 1, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0);
+        let (_cp, cmd) = new_cmd(dev);
+        assert_eq!(vk_begin_command_buffer(cmd, null()), VK_SUCCESS);
+        vk_cmd_reset_query_pool(cmd, qp, 0, NQ);
+        let catt = VkRenderingAttachmentInfo {
+            s_type: 0,
+            p_next: null(),
+            image_view: cview,
+            image_layout: 2,
+            resolve_mode: 0,
+            resolve_image_view: 0,
+            resolve_image_layout: 0,
+            load_op: 1,
+            store_op: 0,
+            clear_value: VkClearValue {
+                color: VkClearColorValue { float32: [0.0; 4] },
+            },
+        };
+        let datt = VkRenderingAttachmentInfo {
+            s_type: 0,
+            p_next: null(),
+            image_view: dview,
+            image_layout: 3,
+            resolve_mode: 0,
+            resolve_image_view: 0,
+            resolve_image_layout: 0,
+            load_op: 1,
+            store_op: 0,
+            clear_value: VkClearValue {
+                depth_stencil: VkClearDepthStencilValue {
+                    depth: 0.5,
+                    stencil: 0,
+                },
+            },
+        };
+        let ri = VkRenderingInfo {
+            s_type: 0,
+            p_next: null(),
+            flags: 0,
+            render_area: VkRect2D {
+                offset: VkOffset2D::default(),
+                extent: VkExtent2D {
+                    width: 8,
+                    height: 8,
+                },
+            },
+            layer_count: 1,
+            view_mask: 0,
+            color_attachment_count: 1,
+            p_color_attachments: &catt,
+            p_depth_attachment: &datt,
+            p_stencil_attachment: null(),
+        };
+        vk_cmd_begin_rendering(cmd, &ri);
+        vk_cmd_bind_vertex_buffers(cmd, 0, 1, &vb, &0u64);
+        // 0: fullscreen gfx
+        vk_cmd_begin_query(cmd, qp, 0, 0);
+        vk_cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_gfx);
+        vk_cmd_draw(cmd, 3, 1, 0, 0);
+        vk_cmd_end_query(cmd, qp, 0);
+        // 1: single pixel gfx (excludes 2x2 quad helper threads)
+        vk_cmd_begin_query(cmd, qp, 1, 0);
+        vk_cmd_draw(cmd, 3, 1, 3, 0);
+        vk_cmd_end_query(cmd, qp, 1);
+        // 2: outside frustum gfx
+        vk_cmd_begin_query(cmd, qp, 2, 0);
+        vk_cmd_draw(cmd, 3, 1, 6, 0);
+        vk_cmd_end_query(cmd, qp, 2);
+        // 3: discard half of fullscreen (still counts all 64 invocations)
+        vk_cmd_begin_query(cmd, qp, 3, 0);
+        vk_cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_dis);
+        vk_cmd_draw(cmd, 3, 1, 0, 0);
+        vk_cmd_end_query(cmd, qp, 3);
+        // 4: occluded by depth 0.5 (early depth reject -> 0 fragments)
+        vk_cmd_begin_query(cmd, qp, 4, 0);
+        vk_cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_depth);
+        vk_cmd_draw(cmd, 3, 1, 9, 0);
+        vk_cmd_end_query(cmd, qp, 4);
+        // 5: beyond far plane without clamp -> 0 clipped prims
+        vk_cmd_begin_query(cmd, qp, 5, 0);
+        vk_cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_gfx);
+        vk_cmd_draw(cmd, 3, 1, 12, 0);
+        vk_cmd_end_query(cmd, qp, 5);
+        // 6: beyond far plane with depth clamp -> 2 clipped prims, 64 fragments
+        vk_cmd_begin_query(cmd, qp, 6, 0);
+        vk_cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_clamp);
+        vk_cmd_draw(cmd, 3, 1, 12, 0);
+        vk_cmd_end_query(cmd, qp, 6);
+        // 7: indexed with vertex_offset = 1 via VertexIndex
+        vk_cmd_begin_query(cmd, qp, 7, 0);
+        vk_cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_idx);
+        vk_cmd_bind_index_buffer(cmd, ib, 0, 1); // UINT32
+        vk_cmd_draw_indexed(cmd, 3, 1, 0, 1, 0);
+        vk_cmd_end_query(cmd, qp, 7);
+        // 8: indirect fullscreen draw
+        vk_cmd_begin_query(cmd, qp, 8, 0);
+        vk_cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_gfx);
+        vk_cmd_draw_indirect(cmd, ind_buf, 0, 1, 16);
+        vk_cmd_end_query(cmd, qp, 8);
+        // 12: single pixel (1,1) (bottom-right of 2x2 quad; lane 0 is a helper thread)
+        vk_cmd_begin_query(cmd, qp, 12, 0);
+        vk_cmd_draw(cmd, 3, 1, 19, 0);
+        vk_cmd_end_query(cmd, qp, 12);
+        vk_cmd_end_rendering(cmd);
+
+        let ri_nd = VkRenderingInfo {
+            p_depth_attachment: null(),
+            ..ri
+        };
+        vk_cmd_begin_rendering(cmd, &ri_nd);
+        vk_cmd_bind_vertex_buffers(cmd, 0, 1, &vb, &0u64);
+        // 9: geometry fullscreen
+        vk_cmd_begin_query(cmd, qp, 9, 0);
+        vk_cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_geom);
+        vk_cmd_draw(cmd, 3, 1, 0, 0);
+        vk_cmd_end_query(cmd, qp, 9);
+        // 10: tessellation unit quad (level 2 -> 8 tris inside frustum, 64 frags)
+        vk_cmd_begin_query(cmd, qp, 10, 0);
+        vk_cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_tess);
+        vk_cmd_draw(cmd, 4, 1, 15, 0);
+        vk_cmd_end_query(cmd, qp, 10);
+        // 11: mesh 2 tris (1 fullscreen -> 2 clipped, 1 outside -> 0 clipped)
+        vk_cmd_begin_query(cmd, qp, 11, 0);
+        vk_cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_mesh);
+        vk_cmd_draw_mesh_tasks_ext(cmd, 1, 1, 1);
+        vk_cmd_end_query(cmd, qp, 11);
+        vk_cmd_end_rendering(cmd);
+
+        assert_eq!(vk_end_command_buffer(cmd), VK_SUCCESS);
+        submit_one_and_wait(dev, queue, cmd);
+
+        let mut got = [[0u64; 11]; NQ as usize];
+        assert_eq!(
+            vk_get_query_pool_results(
+                dev,
+                qp,
+                0,
+                NQ,
+                std::mem::size_of_val(&got),
+                got.as_mut_ptr().cast(),
+                88,
+                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
+            ),
+            VK_SUCCESS
+        );
+        // (clip_inv, clip_prim, frag_inv)
+        let exp: [(u64, u64, u64); NQ as usize] = [
+            (1, 2, 64), // 0: fullscreen gfx
+            (1, 1, 1),  // 1: single pixel gfx
+            (1, 0, 0),  // 2: outside gfx
+            (1, 2, 64), // 3: discard half gfx
+            (1, 2, 0),  // 4: occluded depth gfx
+            (1, 0, 0),  // 5: beyond far no clamp
+            (1, 2, 64), // 6: beyond far with clamp
+            (1, 2, 64), // 7: indexed VertexIndex + vertex_offset
+            (1, 2, 64), // 8: indirect fullscreen
+            (1, 2, 64), // 9: geometry fullscreen
+            (8, 8, 64), // 10: tessellation unit quad
+            (2, 2, 64), // 11: mesh 2 tris
+            (1, 1, 1),  // 12: single pixel (1,1) helper-lane-0 quad
+        ];
+        for (i, &(ci, cp, fi)) in exp.iter().enumerate() {
+            assert_eq!(
+                (got[i][5], got[i][6], got[i][7]),
+                (ci, cp, fi),
+                "query {i} mismatch (full={:?})",
+                got[i]
+            );
+        }
+
+        // Verify combined tess+geom (reuse query 0).
+        let (_cp3, cmd3) = new_cmd(dev);
+        assert_eq!(vk_begin_command_buffer(cmd3, null()), VK_SUCCESS);
+        vk_cmd_reset_query_pool(cmd3, qp, 0, 1);
+        vk_cmd_begin_rendering(cmd3, &ri_nd);
+        vk_cmd_bind_vertex_buffers(cmd3, 0, 1, &vb, &0u64);
+        vk_cmd_begin_query(cmd3, qp, 0, 0);
+        vk_cmd_bind_pipeline(cmd3, VK_PIPELINE_BIND_POINT_GRAPHICS, p_tg);
+        vk_cmd_draw(cmd3, 4, 1, 15, 0);
+        vk_cmd_end_query(cmd3, qp, 0);
+        vk_cmd_end_rendering(cmd3);
+        assert_eq!(vk_end_command_buffer(cmd3), VK_SUCCESS);
+        submit_one_and_wait(dev, queue, cmd3);
+        let mut tg_got = [0u64; 11];
+        assert_eq!(
+            vk_get_query_pool_results(
+                dev,
+                qp,
+                0,
+                1,
+                std::mem::size_of_val(&tg_got),
+                tg_got.as_mut_ptr().cast(),
+                88,
+                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
+            ),
+            VK_SUCCESS
+        );
+        assert_eq!((tg_got[5], tg_got[6], tg_got[7]), (8, 8, 64), "tess+geom={tg_got:?}");
+
+        vk_destroy_query_pool(dev, qp, null());
+        vk_destroy_device(dev, null());
+        vk_destroy_instance(inst, null());
+    }
+}

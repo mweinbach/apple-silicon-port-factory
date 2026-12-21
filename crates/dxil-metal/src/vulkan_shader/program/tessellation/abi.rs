@@ -78,16 +78,43 @@ pub enum Order {
     Ccw,
 }
 
-/// Absent modes must come from the companion. V1 only implements equal spacing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Spacing {
+    #[default]
+    Equal,
+    FractionalEven,
+    FractionalOdd,
+}
+
+impl Spacing {
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Equal => 0,
+            Self::FractionalEven => 1,
+            Self::FractionalOdd => 2,
+        }
+    }
+}
+
+/// Absent modes must come from the companion. V1 only implements equal spacing;
+/// `spacing` is omitted from serialized JSON when `Equal` so v1 symbols/ABI stay
+/// byte-for-byte identical.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Modes {
     pub domain: Option<Domain>,
     pub order: Option<Order>,
     pub equal_spacing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacing: Option<Spacing>,
     pub output_points: Option<u32>,
 }
 impl Modes {
+    pub fn effective_spacing(self) -> Spacing {
+        self.spacing.unwrap_or(Spacing::Equal)
+    }
+
     pub(super) fn merge(self, other: Self) -> Result<Self> {
         fn agree<T: Copy + Eq>(a: Option<T>, b: Option<T>, name: &str) -> Result<Option<T>> {
             if a.is_some() && b.is_some() && a != b {
@@ -95,10 +122,21 @@ impl Modes {
             }
             Ok(a.or(b))
         }
+        let sp_a = self
+            .spacing
+            .or(self.equal_spacing.then_some(Spacing::Equal));
+        let sp_b = other
+            .spacing
+            .or(other.equal_spacing.then_some(Spacing::Equal));
+        let merged_sp = agree(sp_a, sp_b, "spacing")?;
         Ok(Self {
             domain: agree(self.domain, other.domain, "domains")?,
             order: agree(self.order, other.order, "winding")?,
-            equal_spacing: self.equal_spacing || other.equal_spacing,
+            equal_spacing: merged_sp == Some(Spacing::Equal),
+            spacing: match merged_sp {
+                None | Some(Spacing::Equal) => None,
+                other => other,
+            },
             output_points: agree(self.output_points, other.output_points, "output sizes")?,
         })
     }
@@ -348,6 +386,7 @@ pub struct Draw {
     pub factor_bytes: usize,
     pub domain: Domain,
     pub order: Order,
+    pub spacing: Spacing,
 }
 
 impl Interface {
@@ -409,7 +448,7 @@ impl Interface {
             }
         }
         if let (Some(c), Some(e)) = (&self.control, &self.evaluation) {
-            if !modes.equal_spacing || modes.order.is_none() {
+            if (!modes.equal_spacing && modes.spacing.is_none()) || modes.order.is_none() {
                 return Err(invalid("pair lacks spacing or winding"));
             }
             for field in &e.inputs {
@@ -469,6 +508,7 @@ impl Interface {
             factor_bytes: bytes(domain.factor_bytes() as u32 / 2, 2)?,
             domain,
             order: modes.order.unwrap(),
+            spacing: modes.effective_spacing(),
         })
     }
 }

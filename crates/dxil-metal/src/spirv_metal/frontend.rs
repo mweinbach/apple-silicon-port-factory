@@ -354,6 +354,10 @@ pub struct ShaderTranslation {
 }
 
 impl ShaderTranslation {
+    pub(super) fn msl_source(&self) -> &str {
+        &self.output.msl_source
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn from_program(
         msl_source: String,

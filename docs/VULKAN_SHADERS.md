@@ -21,44 +21,59 @@
 > YCbCr multi-planar and packed 4:2:2 sampler conversion
 > (`VK_KHR_sampler_ycbcr_conversion`, `VK_IMAGE_CREATE_DISJOINT_BIT`, linear
 > layouts, resolved via a cached `RGBA16Float` compute pass),
-> `VK_EXT_mesh_shader` (`TaskEXT`/`MeshEXT`, lowered via `dxil-metal/vulkan-mesh/v2`
+> `VK_EXT_mesh_shader` (`TaskEXT`/`MeshEXT`, lowered via `dxil-metal/vulkan-mesh/v3`
 > with up to 1024 invocations per task/mesh workgroup, push constants at slot 30,
-> textures/samplers, dynamic task child grids clamped to Metal 4's
-> 1024-threadgroup mesh-grid limit, 16368 B payload after 16-byte grid dims,
+> textures/samplers, dynamic task child grids clamped to `1_048_575` total
+> (`65_535` per dimension) on `Apple9+` and `1024` on `Apple7`/`Apple8`,
+> 16368 B payload after 16-byte grid dims,
 > and GPU-clamped `StorageModePrivate` `vkCmdDrawMeshTasksIndirectCountEXT`;
 > the standalone `vulkan-mesh/v1` API remains strict), and linked multi-stage
 > Vulkan pipelines (`VulkanRecipe::{Geometry, Tessellation, TessellationGeometry,
 > RayTracing}` via `NativeBindings::VulkanProgram`): geometry shaders
 > (`VS + GS + FS?` with GPU vertex unpacking and indirect draws), tessellation
-> shaders (`VS + TCS + TES + FS?` with Naga VS-to-compute lowering, dynamic
+> shaders (`VS + TCS + TES + FS?` with `equal_spacing`, `fractional_even_spacing`,
+> and `fractional_odd_spacing`, Naga VS-to-compute lowering, dynamic
 > `vkCmdSetPatchControlPointsEXT`, fragment descriptor arrays bound through
 > `MTLResidencySet`s, and an `MTLSharedEvent`-synchronized Metal 3
-> `MTLRenderCommandEncoder::drawPatches` pass since Metal 4 omits fixed-function
+> `MTLRenderCommandEncoder::drawPatches` pass since Metal 4 / 4.1 omit fixed-function
 > patch tessellation), combined tessellation + geometry pipelines
-> (`VS + TCS + TES + GS + FS?`, executed purely on Metal 4 via `equal_spacing`
+> (`VS + TCS + TES + GS + FS?`, executed purely on Metal 4 via
+> `equal_spacing` / `fractional_even_spacing` / `fractional_odd_spacing`
 > triangle/quad GPU tessellation, a compute `pf_tess_evaluate_cs_*` evaluation
 > kernel preserving Vulkan clip-space Y, and downstream `[G, F?]` expansion), and
 > `VK_KHR_ray_tracing_pipeline` (`vkCreateRayTracingPipelinesKHR`,
 > `vkGetRayTracingShaderGroupHandlesKHR`, `vkCmdTraceRaysKHR`, and
 > `vkCmdTraceRaysIndirectKHR` including `StorageModePrivate` SBTs and indirect
-> buffers). `VK_QUERY_TYPE_PIPELINE_STATISTICS` supports the 9 exact
-> GPU/draw-observable core counters (`0x073F`: `IA_VERTICES`, `IA_PRIMITIVES`,
-> `VS_INVOCATIONS`, `GS_INVOCATIONS`, `GS_PRIMITIVES`, `CLIPPING_INVOCATIONS`
-> for non-mesh draws, `TCS_PATCHES`, `TES_INVOCATIONS`, and `CS_INVOCATIONS`
-> across direct/indirect draws, dispatches, GS, TS, and TS+GS) and rejects
-> `CLIPPING_PRIMITIVES_BIT` (bit 6), `FRAGMENT_SHADER_INVOCATIONS_BIT` (bit 7),
-> and unknown bits with `VK_ERROR_FEATURE_NOT_PRESENT`. Remaining honest limits:
-> `pipelineStatisticsQuery` stays `VK_FALSE` (Vulkan requires all 11 core bits
-> when advertised, and Apple Silicon exposes no `MTLCommonCounterSetStatistic` —
-> only `GPUTimestamp` — and `MTL4CounterHeapType` exposes only `Invalid` and
-> `Timestamp`), `sparseResidencyNonResidentStrict` stays `VK_FALSE` (matching
-> `dxil-metal`'s `sparse_texture_v1` non-strict contract; on Apple Silicon,
-> same-kernel non-`coherent(device)` writes to unmapped placement-sparse
-> `MTLBuffer` pages — including `volatile` + device fence — still store-to-load
-> forward, while `coherent(device)` and `atomic_*` read `0`), and individual
+> buffers). When unsealed, `pipelineStatisticsQuery` is `VK_TRUE` and
+> `VK_QUERY_TYPE_PIPELINE_STATISTICS` supports all 11 core counters (`0x07FF`):
+> bits 0–5 and 8–10 via exact GPU/draw-observable counters (`IA_VERTICES`,
+> `IA_PRIMITIVES`, `VS_INVOCATIONS`, `GS_INVOCATIONS`, `GS_PRIMITIVES`,
+> `CLIPPING_INVOCATIONS`, `TCS_PATCHES`, `TES_INVOCATIONS`, `CS_INVOCATIONS`),
+> bit 6 (`CLIPPING_PRIMITIVES_BIT`) via exact GPU Sutherland-Hodgman frustum
+> clipping (4 planes when depth-clamped, 6 otherwise; returns an explicit error
+> if the vertex stage writes `ClipDistance`/`CullDistance`), bit 7
+> (`FRAGMENT_SHADER_INVOCATIONS_BIT`) via lazily-compiled SIMD-reduced wait-free
+> 64-bit fragment atomic counters (slot 28, excluding helper threads, counting
+> discarded fragments, adding `[[early_fragment_tests]]` when no depth output,
+> `discard_fragment`, or writable fragment resource is present), and mesh
+> `CLIPPING_INVOCATIONS`/`CLIPPING_PRIMITIVES` via lazily-compiled `MeshStats`
+> instrumentation. In sealed playback (`source_compilation_disabled()`),
+> `pipelineStatisticsQuery` stays `VK_FALSE` and `vkCreateQueryPool` only allows
+> the 9 uninstrumented core bits (`0x073F`); unknown bits (`>= 1 << 11`) are
+> always rejected with `VK_ERROR_FEATURE_NOT_PRESENT`. Remaining honest limits:
+> Metal 4.1 still exposes only `MTL4CounterHeapType::{Invalid, Timestamp}` (no
+> `MTLCommonCounterSetStatistic` — `MTLDevice.counterSets` contains only
+> `GPUTimestamp`), no `drawPatches` on `MTL4RenderCommandEncoder`, and a 16384 B
+> task payload limit (16368 B usable); `sparseResidencyNonResidentStrict` stays
+> `VK_FALSE` (matching `dxil-metal`'s `sparse_texture_v1` non-strict contract; on
+> Apple Silicon, including MSL 4.1, same-kernel non-`coherent(device)` writes to
+> unmapped placement-sparse `MTLBuffer` pages — including `volatile` + device
+> fence — and `texture2d::write` + `fence()` + `read` on unmapped tiles forward
+> writes to reads, while `coherent(device)` and `atomic_*` buffers read `0`);
+> `Apple7`/`Apple8` stay capped at a 1024-threadgroup mesh grid; and individual
 > linked GS/TS/RT stages remain subject to the `dxil-metal::vulkan_shader::program`
-> `v1` compiler subsets (plus Metal 4's 1024-threadgroup mesh-grid and 16368 B
-> task-payload hardware ceilings). The `PORT_VULKAN_SHADER_MODE` options below apply only to
+> `v1` compiler subsets (with `fractional_even`/`fractional_odd` limited to the
+> Vulkan pipeline entry point; standalone `tessellation::translate` stays strict). The `PORT_VULKAN_SHADER_MODE` options below apply only to
 > the optional external MoltenVK driver path.
 
 The Windows `vulkan-1.dll` bridge can process the guest's own SPIR-V at

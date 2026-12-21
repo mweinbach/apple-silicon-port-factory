@@ -41,7 +41,7 @@ fn name(out: &mut Vec<u32>, id: u32, value: &str) {
     push(out, Op::Name, &args);
 }
 
-fn mode(modes: &mut Modes, args: &[u32]) -> Result<()> {
+fn mode(modes: &mut Modes, args: &[u32], allow_fractional: bool) -> Result<()> {
     let (&tag, rest) = args
         .split_first()
         .ok_or_else(|| invalid("short execution mode"))?;
@@ -50,6 +50,12 @@ fn mode(modes: &mut Modes, args: &[u32]) -> Result<()> {
         (Some(M::Triangles), []) => m.domain = Some(Domain::Triangle),
         (Some(M::Quads), []) => m.domain = Some(Domain::Quad),
         (Some(M::SpacingEqual), []) => m.equal_spacing = true,
+        (Some(M::SpacingFractionalEven), []) if allow_fractional => {
+            m.spacing = Some(Spacing::FractionalEven);
+        }
+        (Some(M::SpacingFractionalOdd), []) if allow_fractional => {
+            m.spacing = Some(Spacing::FractionalOdd);
+        }
         (Some(M::VertexOrderCw), []) => m.order = Some(Order::Cw),
         (Some(M::VertexOrderCcw), []) => m.order = Some(Order::Ccw),
         (Some(M::OutputVertices), [n]) => m.output_points = Some(*n),
@@ -201,7 +207,7 @@ fn result_operand(op: Op) -> Result<Option<usize>> {
     Ok(Some(n))
 }
 
-fn facts(stage: &Stage<'_>, insts: &[Instruction<'_>]) -> Result<Facts> {
+fn facts(stage: &Stage<'_>, insts: &[Instruction<'_>], allow_fractional: bool) -> Result<Facts> {
     if super::super::entries(stage.words)? != [(stage.model, stage.entry.to_owned())] {
         return Err(unsupported("expected one matching tessellation entry"));
     }
@@ -277,7 +283,9 @@ fn facts(stage: &Stage<'_>, insts: &[Instruction<'_>]) -> Result<Facts> {
                     }
                 }
             }
-            (Op::ExecutionMode, [id, rest @ ..]) if *id == f.entry => mode(&mut f.modes, rest)?,
+            (Op::ExecutionMode, [id, rest @ ..]) if *id == f.entry => {
+                mode(&mut f.modes, rest, allow_fractional)?
+            }
             (Op::Decorate, [id, d, rest @ ..]) => {
                 let dec = f.decorations.entry(*id).or_default();
                 match (D::from_u32(*d), rest) {
@@ -625,8 +633,16 @@ impl Source<'_> {
 }
 
 pub(super) fn read<'a>(stage: &Stage<'a>) -> Result<Source<'a>> {
+    read_with(stage, false)
+}
+
+pub(super) fn read_extended<'a>(stage: &Stage<'a>) -> Result<Source<'a>> {
+    read_with(stage, true)
+}
+
+fn read_with<'a>(stage: &Stage<'a>, allow_fractional: bool) -> Result<Source<'a>> {
     let insts = instructions(stage.words)?;
-    let facts = facts(stage, &insts)?;
+    let facts = facts(stage, &insts, allow_fractional)?;
     Ok(Source {
         stage: *stage,
         insts,
@@ -652,6 +668,9 @@ pub(super) fn lower(source: Source<'_>, modes: Modes) -> Result<Body> {
             return Err(unsupported("control requires OutputVertices in 1..32"));
         }
         f.modes.output_points = modes.output_points;
+        if modes.spacing.is_some() {
+            f.modes.spacing = modes.spacing;
+        }
     } else {
         f.modes.domain = modes.domain;
     }

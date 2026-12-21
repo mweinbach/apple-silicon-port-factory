@@ -5,7 +5,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::*;
 
-fn configure(desc: &MTLRenderPipelineDescriptor, order: Order) {
+fn configure(desc: &MTLRenderPipelineDescriptor, order: Order, spacing: Spacing) {
     // V1 uses the upper-left Vulkan domain and negates clip Y for Metal's
     // positive-height viewport. Front-face and culling remain draw state.
     desc.setTessellationOutputWindingOrder(match order {
@@ -19,7 +19,11 @@ fn configure(desc: &MTLRenderPipelineDescriptor, order: Order) {
     // the Apple Silicon targets checked by link.
     unsafe {
         desc.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle);
-        desc.setTessellationPartitionMode(MTLTessellationPartitionMode::Integer);
+        desc.setTessellationPartitionMode(match spacing {
+            Spacing::Equal => MTLTessellationPartitionMode::Integer,
+            Spacing::FractionalEven => MTLTessellationPartitionMode::FractionalEven,
+            Spacing::FractionalOdd => MTLTessellationPartitionMode::FractionalOdd,
+        });
         desc.setMaxTessellationFactor(MAX_LEVEL);
         desc.setTessellationControlPointIndexType(MTLTessellationControlPointIndexType::None);
     }
@@ -28,7 +32,7 @@ fn configure(desc: &MTLRenderPipelineDescriptor, order: Order) {
 /// Apply the tessellator state to the caller's actual render descriptor.
 /// Supply its vertex function, fragment, attachment formats and sample count.
 pub fn configure_render(desc: &MTLRenderPipelineDescriptor, draw: &Draw) {
-    configure(desc, draw.order);
+    configure(desc, draw.order, draw.spacing);
 }
 
 pub(super) fn check_device(device: &ProtocolObject<dyn MTLDevice>) -> Result<()> {
@@ -91,7 +95,7 @@ pub fn link(
                 let desc = MTLRenderPipelineDescriptor::new();
                 desc.setVertexFunction(Some(&function));
                 desc.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
-                configure(&desc, order);
+                configure(&desc, order, modes.effective_spacing());
                 device
                     .newRenderPipelineStateWithDescriptor_error(&desc)
                     .map_err(|e| Failure::Compiler(format!("evaluation pipeline: {e}")))?;

@@ -209,8 +209,9 @@ impl VkPhysicalDeviceObj {
         l.non_coherent_atom_size = 64;
         p.sparse_properties.residency_aligned_mip_size = VK_FALSE;
         // Kept false: `dxil-metal` `sparse_texture_v1` requires non-strict filtering, and on
-        // Apple Silicon same-kernel non-`coherent(device)` writes to unmapped placement-sparse
-        // `MTLBuffer` pages (including `volatile` + device fence) can store-to-load forward.
+        // Apple Silicon (including MSL 4.1) same-kernel non-`coherent(device)` writes to unmapped
+        // placement-sparse `MTLBuffer` pages (including `volatile` + device fence) and
+        // `texture2d::write` + `fence()` + `read` on unmapped tiles forward writes to reads.
         p.sparse_properties.residency_non_resident_strict = VK_FALSE;
         p
     }
@@ -249,9 +250,16 @@ impl VkPhysicalDeviceObj {
             };
         }
         f.fields[23] = VK_TRUE; // occlusionQueryPrecise
-        // Kept false: Vulkan requires all 11 core bits when advertised. `vkCreateQueryPool`
-        // supports the 9 exact bits (`0x073F`) and rejects bits 6/7 (no `MTLCommonCounterSetStatistic`).
-        f.fields[24] = VK_FALSE; // pipelineStatisticsQuery
+        // Enabled when unsealed: all 11 core bits (`0x07FF`) are measured directly without
+        // `MTLCommonCounterSetStatistic` (bits 0..5 & 8..10 via exact draw/dispatch/stage
+        // counters, bit 6 via GPU Sutherland-Hodgman clipping, bit 7 via a lazily-compiled
+        // SIMD-reduced 64-bit fragment atomic counter). Sealed playback keeps `VK_FALSE` and
+        // only allows the 9 uninstrumented bits (`0x073F`).
+        f.fields[24] = if dxil_metal::cache::source_compilation_disabled() {
+            VK_FALSE
+        } else {
+            VK_TRUE
+        }; // pipelineStatisticsQuery
         f.fields[25] = VK_TRUE; // vertexPipelineStoresAndAtomics
         f.fields[26] = VK_TRUE; // fragmentStoresAndAtomics
         f.fields[29] = VK_TRUE; // shaderStorageImageExtendedFormats
@@ -474,6 +482,11 @@ impl VkPhysicalDeviceObj {
                 }
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT => {
                     let base = (p_next as *mut u8).add(16) as *mut u32;
+                    let (mesh_total, mesh_dim) = if self.dev.apple_gpu_family >= 9 {
+                        (1_048_575u32, 65_535u32)
+                    } else {
+                        (1024u32, 1024u32)
+                    };
                     let vals: [u32; 35] = [
                         1 << 22,       // maxTaskWorkGroupTotalCount
                         65535, 65535, 65535, // maxTaskWorkGroupCount[3]
@@ -482,8 +495,8 @@ impl VkPhysicalDeviceObj {
                         16384 - 16,    // maxTaskPayloadSize (Metal 16 KiB minus grid dims)
                         32768,         // maxTaskSharedMemorySize
                         49136,         // maxTaskPayloadAndSharedMemorySize
-                        1024,          // maxMeshWorkGroupTotalCount (Metal maxTotalThreadgroupsPerMeshGrid)
-                        1024, 1024, 1024, // maxMeshWorkGroupCount[3]
+                        mesh_total,    // maxMeshWorkGroupTotalCount (Apple9+: 2^20-1; Apple7/8: 1024)
+                        mesh_dim, mesh_dim, mesh_dim, // maxMeshWorkGroupCount[3]
                         1024,          // maxMeshWorkGroupInvocations (Apple7+ Metal 4)
                         1024, 1024, 1024, // maxMeshWorkGroupSize[3]
                         32768,         // maxMeshSharedMemorySize

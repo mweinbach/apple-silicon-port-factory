@@ -3,9 +3,11 @@
 
 use crate::format::*;
 use crate::programs::{
-    alloc_rt_pipeline_id, link_geometry, link_ray_tracing, link_tess_geom, link_tessellation,
+    alloc_rt_pipeline_id, compile_fragment_stats, compile_mesh_stats, compile_tess_vertex,
+    link_geometry, link_ray_tracing, link_tess_geom, link_tess_vertex_program, link_tessellation,
     sub_pipeline_key, tess_vs_stage_metadata, GeometryPipelineData, RayTracingPipelineData,
-    TessGeomPipelineData, TessellationPipelineData,
+    RenderTargetCfg, StageSrc, TessGeomPipelineData, TessellationPipelineData,
+    TessellationStatsSrc,
 };
 use crate::resource::VkImageViewObj;
 use crate::vk::*;
@@ -24,7 +26,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub struct VkShaderModuleObj {
     pub spirv: Vec<u8>,
@@ -134,14 +136,83 @@ pub struct GraphicsRasterState {
     pub dynamic_mask: u64,
 }
 
+pub struct GraphicsStatsSrc {
+    pub vs: StageSrc,
+    pub vs_compiled: Arc<CompiledShader>,
+    pub fs: Option<StageSrc>,
+    pub topology_class: u8,
+    pub rt: RenderTargetCfg,
+}
+
+pub type VsClipPipeline = (ComputePipeline, vk_shader::TessVertexInterface, vk_shader::StageMetadata);
+
 pub struct GraphicsPipelineData {
     pub pso: RenderPipeline,
     pub vs_meta: vk_shader::StageMetadata,
     pub fs_meta: Option<vk_shader::StageMetadata>,
     /// Sorted `(vk_binding, mtl_buffer_slot)` pairs (slots allocated downward from 28).
     pub vertex_slots: Vec<(u32, u8)>,
+    pub vertex_bindings: Vec<VulkanVertexBinding>,
+    pub vertex_attrs: Vec<VulkanVertexAttr>,
     pub topology: u32,
     pub raster: GraphicsRasterState,
+    pub stats_src: Option<GraphicsStatsSrc>,
+    pub stats_render: OnceLock<Result<RenderPipeline, String>>,
+    pub vs_clip: OnceLock<Result<VsClipPipeline, String>>,
+}
+
+impl GraphicsPipelineData {
+    pub fn stats_render_pso(&self, dev: &Device) -> Result<&RenderPipeline, String> {
+        let res = self.stats_render.get_or_init(|| {
+            let src = self.stats_src.as_ref().ok_or_else(|| {
+                "fragment statistics unavailable for graphics pipeline".to_string()
+            })?;
+            let fs_src = src
+                .fs
+                .as_ref()
+                .ok_or_else(|| "graphics pipeline has no fragment stage".to_string())?;
+            let fs_prog = compile_fragment_stats(fs_src)?;
+            let cache = mc_pipe::pso_cache()?;
+            link_graphics_inner(
+                dev,
+                cache,
+                None,
+                &src.vs_compiled,
+                Some(&fs_prog),
+                true,
+                src.topology_class,
+                src.rt.sample_count,
+                &src.rt.color_formats,
+                &src.rt.blend,
+                &self.vertex_bindings,
+                &self.vertex_attrs,
+                src.rt.alpha_to_coverage,
+                src.rt.rasterizer_discard,
+            )
+            .map(|(pso, _, _, _)| pso)
+        });
+        res.as_ref().map_err(Clone::clone)
+    }
+
+    pub fn vs_clip_pipeline(&self, dev: &Device) -> Result<&VsClipPipeline, String> {
+        let res = self.vs_clip.get_or_init(|| {
+            let src = self.stats_src.as_ref().ok_or_else(|| {
+                "clipping statistics unavailable for graphics pipeline".to_string()
+            })?;
+            let prog = compile_tess_vertex(&src.vs)?;
+            link_tess_vertex_program(dev, &prog)
+        });
+        res.as_ref().map_err(Clone::clone)
+    }
+}
+
+pub struct MeshStatsSrc {
+    pub ts_compiled: Option<Arc<CompiledShader>>,
+    pub ms: StageSrc,
+    pub ms_compiled: Arc<CompiledShader>,
+    pub fs: Option<StageSrc>,
+    pub fs_compiled: Option<Arc<CompiledShader>>,
+    pub rt: RenderTargetCfg,
 }
 
 pub struct MeshPipelineData {
@@ -150,6 +221,58 @@ pub struct MeshPipelineData {
     pub mesh_meta: vk_shader::StageMetadata,
     pub fs_meta: Option<vk_shader::StageMetadata>,
     pub raster: GraphicsRasterState,
+    pub stats_src: Option<MeshStatsSrc>,
+    /// Indexed by `(u8::from(need_mesh) | (u8::from(need_frag) << 1)) - 1`.
+    pub stats_render: [OnceLock<Result<RenderPipeline, String>>; 3],
+}
+
+impl MeshPipelineData {
+    pub fn stats_render_pso(
+        &self,
+        dev: &Device,
+        need_mesh: bool,
+        need_frag: bool,
+    ) -> Result<&RenderPipeline, String> {
+        let idx = ((usize::from(need_mesh)) | (usize::from(need_frag) << 1)).saturating_sub(1);
+        let res = self.stats_render[idx].get_or_init(|| {
+            let src = self
+                .stats_src
+                .as_ref()
+                .ok_or_else(|| "pipeline statistics unavailable for mesh pipeline".to_string())?;
+            let ms_prog = if need_mesh {
+                Some(compile_mesh_stats(&src.ms)?)
+            } else {
+                None
+            };
+            let fs_prog = if need_frag {
+                let fs_src = src
+                    .fs
+                    .as_ref()
+                    .ok_or_else(|| "mesh pipeline has no fragment stage".to_string())?;
+                Some(compile_fragment_stats(fs_src)?)
+            } else {
+                None
+            };
+            let cache = mc_pipe::pso_cache()?;
+            link_mesh_inner(
+                dev,
+                cache,
+                None,
+                src.ts_compiled.as_deref(),
+                ms_prog.as_deref().unwrap_or(&src.ms_compiled),
+                need_mesh.then_some(&self.mesh_meta),
+                fs_prog.as_deref().or(src.fs_compiled.as_deref()),
+                need_frag,
+                src.rt.sample_count,
+                &src.rt.color_formats,
+                &src.rt.blend,
+                src.rt.alpha_to_coverage,
+                src.rt.rasterizer_discard,
+            )
+            .map(|(pso, _, _, _)| pso)
+        });
+        res.as_ref().map_err(Clone::clone)
+    }
 }
 
 pub struct ComputePipelineData {
@@ -450,7 +573,7 @@ fn link_compute(
     Ok((pso, meta))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn link_graphics(
     dev: &Device,
     cache: &PipelineCache,
@@ -474,16 +597,68 @@ fn link_graphics(
     ),
     String,
 > {
+    link_graphics_inner(
+        dev,
+        cache,
+        Some(recipe),
+        vs,
+        fs,
+        false,
+        topology_class,
+        sample_count,
+        color_formats,
+        blend,
+        vertex_bindings,
+        vertex_attrs,
+        alpha_to_coverage,
+        rasterizer_discard,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn link_graphics_inner(
+    dev: &Device,
+    cache: &PipelineCache,
+    recipe: Option<&VulkanRecipe>,
+    vs: &CompiledShader,
+    fs: Option<&CompiledShader>,
+    fs_is_program: bool,
+    topology_class: u8,
+    sample_count: u8,
+    color_formats: &[u32],
+    blend: &[VulkanBlendAttachment],
+    vertex_bindings: &[VulkanVertexBinding],
+    vertex_attrs: &[VulkanVertexAttr],
+    alpha_to_coverage: bool,
+    rasterizer_discard: bool,
+) -> Result<
+    (
+        RenderPipeline,
+        vk_shader::StageMetadata,
+        Option<vk_shader::StageMetadata>,
+        Vec<(u32, u8)>,
+    ),
+    String,
+> {
     let vs_meta = vk_shader::validate_artifact(vs)
         .map_err(|e| e.to_string())?
         .clone();
-    let fs_meta = fs
-        .map(|f| {
+    let fs_meta = if fs_is_program {
+        if let Some(f) = fs {
+            let pm = vk_shader::validate_program_artifact(f).map_err(|e| e.to_string())?;
+            if pm.kind != vk_shader::VulkanProgramKind::FragmentStats {
+                return Err("expected fragment_stats VulkanProgram artifact".into());
+            }
+        }
+        None
+    } else {
+        fs.map(|f| {
             vk_shader::validate_artifact(f)
                 .map_err(|e| e.to_string())
                 .cloned()
         })
-        .transpose()?;
+        .transpose()?
+    };
 
     // Assign each unique vertex buffer binding downward from slot 28 so it never
     // overlaps descriptor buffers (allocated upward from 0), SIZES_BUFFER (29), or
@@ -602,18 +777,20 @@ fn link_graphics(
         desc.setVertexDescriptor(Some(&vd));
     }
 
-    let mut stage_list = vec![vs];
-    if let Some(f) = fs {
-        stage_list.push(f);
-    }
-    let key = Some(pipeline_key(recipe, &stage_list));
+    let key = recipe.map(|r| {
+        let mut stage_list = vec![vs];
+        if let Some(f) = fs {
+            stage_list.push(f);
+        }
+        pipeline_key(r, &stage_list)
+    });
     let pso = cache
         .render_pipeline(key, &desc)
         .map_err(|e| format!("Vulkan render PSO: {e}"))?;
     Ok((pso, vs_meta, fs_meta, vertex_slots))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn link_mesh(
     dev: &Device,
     cache: &PipelineCache,
@@ -635,15 +812,73 @@ fn link_mesh(
     ),
     String,
 > {
+    link_mesh_inner(
+        dev,
+        cache,
+        Some(recipe),
+        ts,
+        ms,
+        None,
+        fs,
+        false,
+        sample_count,
+        color_formats,
+        blend,
+        alpha_to_coverage,
+        rasterizer_discard,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn link_mesh_inner(
+    dev: &Device,
+    cache: &PipelineCache,
+    recipe: Option<&VulkanRecipe>,
+    ts: Option<&CompiledShader>,
+    ms: &CompiledShader,
+    ms_meta_override: Option<&vk_shader::StageMetadata>,
+    fs: Option<&CompiledShader>,
+    fs_is_program: bool,
+    sample_count: u8,
+    color_formats: &[u32],
+    blend: &[VulkanBlendAttachment],
+    alpha_to_coverage: bool,
+    rasterizer_discard: bool,
+) -> Result<
+    (
+        RenderPipeline,
+        Option<vk_shader::StageMetadata>,
+        vk_shader::StageMetadata,
+        Option<vk_shader::StageMetadata>,
+    ),
+    String,
+> {
     let task_meta = ts
         .map(|t| vk_shader::validate_artifact(t).map_err(|e| e.to_string()).cloned())
         .transpose()?;
-    let mesh_meta = vk_shader::validate_artifact(ms)
-        .map_err(|e| e.to_string())?
-        .clone();
-    let fs_meta = fs
-        .map(|f| vk_shader::validate_artifact(f).map_err(|e| e.to_string()).cloned())
-        .transpose()?;
+    let mesh_meta = if let Some(ov) = ms_meta_override {
+        let pm = vk_shader::validate_program_artifact(ms).map_err(|e| e.to_string())?;
+        if pm.kind != vk_shader::VulkanProgramKind::MeshStats {
+            return Err("expected mesh_stats VulkanProgram artifact".into());
+        }
+        ov.clone()
+    } else {
+        vk_shader::validate_artifact(ms)
+            .map_err(|e| e.to_string())?
+            .clone()
+    };
+    let fs_meta = if fs_is_program {
+        if let Some(f) = fs {
+            let pm = vk_shader::validate_program_artifact(f).map_err(|e| e.to_string())?;
+            if pm.kind != vk_shader::VulkanProgramKind::FragmentStats {
+                return Err("expected fragment_stats VulkanProgram artifact".into());
+            }
+        }
+        None
+    } else {
+        fs.map(|f| vk_shader::validate_artifact(f).map_err(|e| e.to_string()).cloned())
+            .transpose()?
+    };
 
     let desc = MTL4MeshRenderPipelineDescriptor::new();
     let mut stage_list: Vec<&CompiledShader> = Vec::new();
@@ -655,7 +890,11 @@ fn link_mesh(
         )));
         let [tx, ty, tz] = tm.workgroup_size;
         let total = (tx as usize).saturating_mul(ty as usize).saturating_mul(tz as usize).max(1);
-        desc.setMaxTotalThreadgroupsPerMeshGrid(1024);
+        desc.setMaxTotalThreadgroupsPerMeshGrid(if dev.apple_gpu_family >= 9 {
+            1_048_575
+        } else {
+            1024
+        });
         desc.setMaxTotalThreadsPerObjectThreadgroup(total);
         desc.setRequiredThreadsPerObjectThreadgroup(MTLSize {
             width: tx as usize,
@@ -722,7 +961,7 @@ fn link_mesh(
             }
         }
     }
-    let key = Some(pipeline_key(recipe, &stage_list));
+    let key = recipe.map(|r| pipeline_key(r, &stage_list));
     let pso = cache
         .render_pipeline(key, &desc)
         .map_err(|e| format!("Vulkan mesh render PSO: {e}"))?;
@@ -1139,6 +1378,16 @@ pub unsafe fn create_graphics_pipeline(
 
     let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
     let cache = mc_pipe::pso_cache()?;
+    let sealed = dxil_metal::cache::source_compilation_disabled();
+    let rt_cfg = RenderTargetCfg {
+        sample_count,
+        color_formats: color_formats.clone(),
+        blend: blend.clone(),
+        depth_format,
+        stencil_format,
+        alpha_to_coverage,
+        rasterizer_discard,
+    };
 
     if let (
         Some((tcs_module, tcs_ref)),
@@ -1228,6 +1477,23 @@ pub unsafe fn create_graphics_pipeline(
         };
         let vs_meta = tess_vs_stage_metadata(&vs_iface);
         record_recipe_if_live(&recipe, &blobs);
+        let stats_src = if !sealed {
+            fs_mod.as_ref().map(|(fm, fr)| {
+                (
+                    StageSrc {
+                        module: Arc::clone(gs_module),
+                        sref: gs_ref.clone(),
+                    },
+                    StageSrc {
+                        module: Arc::clone(fm),
+                        sref: fr.clone(),
+                    },
+                    rt_cfg,
+                )
+            })
+        } else {
+            None
+        };
         return Ok(VkPipelineObj::TessGeom(Box::new(TessGeomPipelineData {
             vs_pso,
             vs_iface,
@@ -1243,6 +1509,8 @@ pub unsafe fn create_graphics_pipeline(
             vertex_attrs,
             patch_control_points,
             raster,
+            stats_src,
+            stats_render: OnceLock::new(),
         })));
     }
 
@@ -1250,8 +1518,8 @@ pub unsafe fn create_graphics_pipeline(
         let (vs_module, mut vs_ref) = vs_mod.unwrap();
         vs_ref.flip_y = false;
         let recipe = VulkanRecipe::Geometry {
-            vertex: vs_ref,
-            geometry: gs_ref,
+            vertex: vs_ref.clone(),
+            geometry: gs_ref.clone(),
             fragment: fs_mod.as_ref().map(|(_, r)| r.clone()),
             topology_class,
             sample_count,
@@ -1299,6 +1567,27 @@ pub unsafe fn create_graphics_pipeline(
                 link()?
             };
         record_recipe_if_live(&recipe, &blobs);
+        let stats_src = if !sealed {
+            fs_mod.as_ref().map(|(fm, fr)| {
+                (
+                    StageSrc {
+                        module: Arc::clone(&vs_module),
+                        sref: vs_ref,
+                    },
+                    StageSrc {
+                        module: Arc::clone(&gs_module),
+                        sref: gs_ref,
+                    },
+                    StageSrc {
+                        module: Arc::clone(fm),
+                        sref: fr.clone(),
+                    },
+                    rt_cfg,
+                )
+            })
+        } else {
+            None
+        };
         return Ok(VkPipelineObj::Geometry(Box::new(GeometryPipelineData {
             expand_pso,
             render_pso,
@@ -1307,6 +1596,8 @@ pub unsafe fn create_graphics_pipeline(
             vertex_attrs,
             topology,
             raster,
+            stats_src,
+            stats_render: OnceLock::new(),
         })));
     }
 
@@ -1328,8 +1619,8 @@ pub unsafe fn create_graphics_pipeline(
         }
         let recipe = VulkanRecipe::Tessellation {
             vertex: vs_ref,
-            control: tcs_ref,
-            evaluation: tes_ref,
+            control: tcs_ref.clone(),
+            evaluation: tes_ref.clone(),
             fragment: fs_mod.as_ref().map(|(_, r)| r.clone()),
             patch_control_points,
             sample_count,
@@ -1383,6 +1674,22 @@ pub unsafe fn create_graphics_pipeline(
             };
         let vs_meta = tess_vs_stage_metadata(&vs_iface);
         record_recipe_if_live(&recipe, &blobs);
+        let stats_src = (!sealed).then(|| TessellationStatsSrc {
+            tcs: StageSrc {
+                module: Arc::clone(&tcs_module),
+                sref: tcs_ref,
+            },
+            tes: StageSrc {
+                module: Arc::clone(&tes_module),
+                sref: tes_ref,
+            },
+            tess_compiled: Arc::clone(&compiled[1]),
+            fs: fs_mod.as_ref().map(|(fm, fr)| StageSrc {
+                module: Arc::clone(fm),
+                sref: fr.clone(),
+            }),
+            rt: rt_cfg,
+        });
         return Ok(VkPipelineObj::Tessellation(Box::new(TessellationPipelineData {
             vs_pso,
             vs_iface,
@@ -1395,6 +1702,9 @@ pub unsafe fn create_graphics_pipeline(
             vertex_attrs,
             patch_control_points,
             raster,
+            stats_src,
+            stats_eval: OnceLock::new(),
+            eval_cs: OnceLock::new(),
         })));
     }
 
@@ -1453,12 +1763,28 @@ pub unsafe fn create_graphics_pipeline(
             blobs.push((m.hash, &m.spirv));
         }
         record_recipe_if_live(&recipe, &blobs);
+        let stats_src = (!sealed).then(|| MeshStatsSrc {
+            ts_compiled,
+            ms: StageSrc {
+                module: Arc::clone(&ms_module),
+                sref: ms_ref,
+            },
+            ms_compiled,
+            fs: fs_mod.as_ref().map(|(fm, fr)| StageSrc {
+                module: Arc::clone(fm),
+                sref: fr.clone(),
+            }),
+            fs_compiled,
+            rt: rt_cfg,
+        });
         return Ok(VkPipelineObj::Mesh(Box::new(MeshPipelineData {
             pso,
             task_meta,
             mesh_meta,
             fs_meta,
             raster,
+            stats_src,
+            stats_render: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
         })));
     }
 
@@ -1510,13 +1836,31 @@ pub unsafe fn create_graphics_pipeline(
     }
     record_recipe_if_live(&recipe, &blobs);
 
+    let stats_src = (!sealed).then(|| GraphicsStatsSrc {
+        vs: StageSrc {
+            module: Arc::clone(&vs_module),
+            sref: vs_ref,
+        },
+        vs_compiled,
+        fs: fs_mod.as_ref().map(|(fm, fr)| StageSrc {
+            module: Arc::clone(fm),
+            sref: fr.clone(),
+        }),
+        topology_class,
+        rt: rt_cfg,
+    });
     Ok(VkPipelineObj::Graphics(Box::new(GraphicsPipelineData {
         pso,
         vs_meta,
         fs_meta,
         vertex_slots,
+        vertex_bindings,
+        vertex_attrs,
         topology,
         raster,
+        stats_src,
+        stats_render: OnceLock::new(),
+        vs_clip: OnceLock::new(),
     })))
 }
 

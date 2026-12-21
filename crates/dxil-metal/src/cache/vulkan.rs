@@ -81,7 +81,7 @@ impl ShaderPipeline {
         Ok(shader)
     }
 
-    pub(crate) fn compile_vulkan_program(
+    pub fn compile_vulkan_program(
         &self,
         kind: vk::VulkanProgramKind,
         request_hash: u128,

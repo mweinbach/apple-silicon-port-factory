@@ -358,7 +358,7 @@ impl Source<'_> {
                         for (b, &id) in bound.iter_mut().zip(a) {
                             *b = match self.upper(id, 0, &mut known) {
                                 Some(v) => v,
-                                None if self.extended => MAX_GRID,
+                                None if self.extended => 65_535,
                                 None => {
                                     return Err(unsupported(format!(
                                         "cannot bound mesh child grid operand %{id}"

@@ -706,9 +706,11 @@ pub(super) fn emit_vulkan(
         fake_missing_bindings: false,
         zero_initialize_workgroup_memory: false,
         force_loop_bounding: false,
+        // Apple9+ supports up to 1,048,575 total mesh threadgroups (65,535 per dim);
+        // Apple7/8 stays bounded at 1,024 via the device properties and pipeline descriptor.
         task_dispatch_limits: Some(TaskDispatchLimits {
-            max_mesh_workgroups_per_dim: MAX_GRID,
-            max_mesh_workgroups_total: MAX_GRID,
+            max_mesh_workgroups_per_dim: 65_535,
+            max_mesh_workgroups_total: 1_048_575,
         }),
         ..Default::default()
     };

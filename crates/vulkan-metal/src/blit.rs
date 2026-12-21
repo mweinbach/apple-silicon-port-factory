@@ -607,57 +607,94 @@ static inline uint vk_prim_count(uint topology, uint count) {
     }
 }
 
-static inline uint vk_tess_level_u32(const device half* factors, uint idx) {
+static inline uint vk_tess_seg_count(const device half* factors, uint idx, uint spacing, thread float& raw_f) {
     float v = float(factors[idx]);
-    if (!(v > 0.0f)) return 0u;
-    return metal::clamp(uint(v), 1u, 64u);
+    if (!(v > 0.0f)) {
+        raw_f = 0.0f;
+        return 0u;
+    }
+    if (spacing == 1u) {
+        raw_f = metal::clamp(v, 2.0f, 64.0f);
+        uint c = uint(metal::ceil(raw_f));
+        return metal::min((c + 1u) & ~1u, 64u);
+    }
+    if (spacing == 2u) {
+        raw_f = metal::clamp(v, 1.0f, 63.0f);
+        uint c = uint(metal::ceil(raw_f));
+        return metal::min(c | 1u, 63u);
+    }
+    raw_f = metal::clamp(v, 1.0f, 64.0f);
+    return metal::clamp(uint(metal::ceil(raw_f)), 1u, 64u);
+}
+
+static inline float vk_tess_edge_t(uint i, uint n, float f, uint spacing) {
+    if (i == 0u || n == 0u) return 0.0f;
+    if (i >= n) return 1.0f;
+    if (spacing == 0u || f >= float(n)) return float(i) / float(n);
+    if (spacing == 1u) {
+        uint m = n / 2u;
+        if (i == m) return 0.5f;
+        if (i < m) return float(i) / f;
+        return 1.0f - float(n - i) / f;
+    }
+    // spacing == 2u: fractional_odd (n = 2m + 1 >= 3).
+    uint m = (n - 1u) / 2u;
+    if (i < m) return float(i) / f;
+    if (i == m) return 0.5f - 0.5f / f;
+    if (i == m + 1u) return 0.5f + 0.5f / f;
+    return 1.0f - float(n - i) / f;
 }
 
 static inline void vk_tess_patch_counts(const device half* factors,
                                         uint pid,
                                         bool is_quad,
+                                        uint spacing,
                                         thread uint& out_verts,
                                         thread uint& out_tris) {
+    float r = 0.0f;
     if (is_quad) {
         uint b = pid * 6u;
-        uint o0 = vk_tess_level_u32(factors, b + 0u);
-        uint o1 = vk_tess_level_u32(factors, b + 1u);
-        uint o2 = vk_tess_level_u32(factors, b + 2u);
-        uint o3 = vk_tess_level_u32(factors, b + 3u);
+        uint o0 = vk_tess_seg_count(factors, b + 0u, spacing, r);
+        uint o1 = vk_tess_seg_count(factors, b + 1u, spacing, r);
+        uint o2 = vk_tess_seg_count(factors, b + 2u, spacing, r);
+        uint o3 = vk_tess_seg_count(factors, b + 3u, spacing, r);
         if (o0 == 0u || o1 == 0u || o2 == 0u || o3 == 0u) {
             out_verts = 0u;
             out_tris = 0u;
             return;
         }
-        uint i0 = metal::max(vk_tess_level_u32(factors, b + 4u), 1u);
-        uint i1 = metal::max(vk_tess_level_u32(factors, b + 5u), 1u);
+        uint min_in = (spacing == 1u) ? 2u : 1u;
+        uint i0 = metal::max(vk_tess_seg_count(factors, b + 4u, spacing, r), min_in);
+        uint i1 = metal::max(vk_tess_seg_count(factors, b + 5u, spacing, r), min_in);
         if (o0 == 1u && o1 == 1u && o2 == 1u && o3 == 1u && i0 == 1u && i1 == 1u) {
             out_verts = 4u;
             out_tris = 2u;
             return;
         }
-        i0 = metal::max(i0, 2u);
-        i1 = metal::max(i1, 2u);
+        uint sub_min = (spacing == 2u) ? 3u : 2u;
+        i0 = metal::max(i0, sub_min);
+        i1 = metal::max(i1, sub_min);
         out_verts = o0 + o1 + o2 + o3 + (i0 - 1u) * (i1 - 1u);
         out_tris = o0 + o1 + o2 + o3 + 2u * (i0 * i1 - i0 - i1);
         return;
     }
     uint b = pid * 4u;
-    uint o0 = vk_tess_level_u32(factors, b + 0u);
-    uint o1 = vk_tess_level_u32(factors, b + 1u);
-    uint o2 = vk_tess_level_u32(factors, b + 2u);
+    uint o0 = vk_tess_seg_count(factors, b + 0u, spacing, r);
+    uint o1 = vk_tess_seg_count(factors, b + 1u, spacing, r);
+    uint o2 = vk_tess_seg_count(factors, b + 2u, spacing, r);
     if (o0 == 0u || o1 == 0u || o2 == 0u) {
         out_verts = 0u;
         out_tris = 0u;
         return;
     }
-    uint inn = metal::max(vk_tess_level_u32(factors, b + 3u), 1u);
+    uint min_in = (spacing == 1u) ? 2u : 1u;
+    uint inn = metal::max(vk_tess_seg_count(factors, b + 3u, spacing, r), min_in);
     if (o0 == 1u && o1 == 1u && o2 == 1u && inn == 1u) {
         out_verts = 3u;
         out_tris = 1u;
         return;
     }
-    inn = metal::max(inn, 2u);
+    inn = metal::max(inn, (spacing == 2u) ? 3u : 2u);
     uint verts = o0 + o1 + o2;
     uint k = inn - 2u;
     uint tris = o0 + o1 + o2 + 3u * k;
@@ -698,21 +735,24 @@ static inline void vk_tess_emit_strip(device float4* dst,
                                       float3 oa,
                                       float3 ob,
                                       uint no,
+                                      float fo,
                                       float3 ia,
                                       float3 ib,
                                       uint ni,
+                                      float fi,
+                                      uint spacing,
                                       bool cw) {
     uint i = 0u, j = 0u;
     while (i < no || j < ni) {
-        float3 po0 = (no > 0u) ? metal::mix(oa, ob, float(i) / float(no)) : oa;
-        float3 pi0 = (ni > 0u) ? metal::mix(ia, ib, float(j) / float(ni)) : ia;
+        float3 po0 = (no > 0u) ? metal::mix(oa, ob, vk_tess_edge_t(i, no, fo, spacing)) : oa;
+        float3 pi0 = (ni > 0u) ? metal::mix(ia, ib, vk_tess_edge_t(j, ni, fi, spacing)) : ia;
         bool step_o = (i < no) && (j == ni || (2u * i + 1u) * ni <= (2u * j + 1u) * no);
         if (step_o) {
-            float3 po1 = metal::mix(oa, ob, float(i + 1u) / float(no));
+            float3 po1 = metal::mix(oa, ob, vk_tess_edge_t(i + 1u, no, fo, spacing));
             vk_tess_emit_tri(dst, w, end_w, pid, po0, po1, pi0, cw);
             i += 1u;
         } else {
-            float3 pi1 = metal::mix(ia, ib, float(j + 1u) / float(ni));
+            float3 pi1 = metal::mix(ia, ib, vk_tess_edge_t(j + 1u, ni, fi, spacing));
             vk_tess_emit_tri(dst, w, end_w, pid, po0, pi1, pi0, cw);
             j += 1u;
         }
@@ -726,6 +766,8 @@ struct vk_tess_count_params {
     ulong totals_addr;
     uint  patch_count;
     uint  is_quad;
+    uint  spacing;
+    uint  _pad;
 };
 
 kernel void vk_tess_count(constant vk_tess_count_params& p [[buffer(0)]],
@@ -733,7 +775,12 @@ kernel void vk_tess_count(constant vk_tess_count_params& p [[buffer(0)]],
     if (pid >= p.patch_count) return;
     uint v = 0u, t = 0u;
     vk_tess_patch_counts(
-        reinterpret_cast<const device half*>(p.factors_addr), pid, p.is_quad != 0u, v, t);
+        reinterpret_cast<const device half*>(p.factors_addr),
+        pid,
+        p.is_quad != 0u,
+        p.spacing,
+        v,
+        t);
     reinterpret_cast<device uint*>(p.counts_addr)[pid] = t;
 }
 
@@ -765,7 +812,7 @@ struct vk_tess_emit_params {
     uint  patch_count;
     uint  is_quad;
     uint  is_cw;
-    uint  _pad;
+    uint  spacing;
 };
 
 kernel void vk_tess_emit(constant vk_tess_emit_params& p [[buffer(0)]],
@@ -779,14 +826,17 @@ kernel void vk_tess_emit(constant vk_tess_emit_params& p [[buffer(0)]],
     uint end_w = w + tri_count * 3u;
     const device half* factors = reinterpret_cast<const device half*>(p.factors_addr);
     bool cw = p.is_cw != 0u;
+    uint sp = p.spacing;
     if (p.is_quad != 0u) {
         uint b = pid * 6u;
-        uint o0 = vk_tess_level_u32(factors, b + 0u);
-        uint o1 = vk_tess_level_u32(factors, b + 1u);
-        uint o2 = vk_tess_level_u32(factors, b + 2u);
-        uint o3 = vk_tess_level_u32(factors, b + 3u);
-        uint i0 = metal::max(vk_tess_level_u32(factors, b + 4u), 1u);
-        uint i1 = metal::max(vk_tess_level_u32(factors, b + 5u), 1u);
+        float fo0, fo1, fo2, fo3, fi0, fi1;
+        uint o0 = vk_tess_seg_count(factors, b + 0u, sp, fo0);
+        uint o1 = vk_tess_seg_count(factors, b + 1u, sp, fo1);
+        uint o2 = vk_tess_seg_count(factors, b + 2u, sp, fo2);
+        uint o3 = vk_tess_seg_count(factors, b + 3u, sp, fo3);
+        uint min_in = (sp == 1u) ? 2u : 1u;
+        uint i0 = metal::max(vk_tess_seg_count(factors, b + 4u, sp, fi0), min_in);
+        uint i1 = metal::max(vk_tess_seg_count(factors, b + 5u, sp, fi1), min_in);
         float3 q00 = float3(0.0f, 0.0f, 0.0f);
         float3 q10 = float3(1.0f, 0.0f, 0.0f);
         float3 q11 = float3(1.0f, 1.0f, 0.0f);
@@ -796,28 +846,29 @@ kernel void vk_tess_emit(constant vk_tess_emit_params& p [[buffer(0)]],
             vk_tess_emit_tri(dst, w, end_w, pid, q00, q11, q01, cw);
             return;
         }
-        i0 = metal::max(i0, 2u);
-        i1 = metal::max(i1, 2u);
+        uint sub_min = (sp == 2u) ? 3u : 2u;
+        if (i0 < sub_min) { i0 = sub_min; fi0 = float(sub_min); }
+        if (i1 < sub_min) { i1 = sub_min; fi1 = float(sub_min); }
         uint m0 = i0 - 2u;
         uint m1 = i1 - 2u;
-        float inv0 = 1.0f / float(i0);
-        float inv1 = 1.0f / float(i1);
-        float u0 = inv0, u1 = float(i0 - 1u) * inv0;
-        float v0 = inv1, v1 = float(i1 - 1u) * inv1;
+        float u0 = vk_tess_edge_t(1u, i0, fi0, sp);
+        float u1 = vk_tess_edge_t(i0 - 1u, i0, fi0, sp);
+        float v0 = vk_tess_edge_t(1u, i1, fi1, sp);
+        float v1 = vk_tess_edge_t(i1 - 1u, i1, fi1, sp);
         float3 c00 = float3(u0, v0, 0.0f);
         float3 c10 = float3(u1, v0, 0.0f);
         float3 c11 = float3(u1, v1, 0.0f);
         float3 c01 = float3(u0, v1, 0.0f);
-        vk_tess_emit_strip(dst, w, end_w, pid, q00, q10, o1, c00, c10, m0, cw);
-        vk_tess_emit_strip(dst, w, end_w, pid, q10, q11, o2, c10, c11, m1, cw);
-        vk_tess_emit_strip(dst, w, end_w, pid, q11, q01, o3, c11, c01, m0, cw);
-        vk_tess_emit_strip(dst, w, end_w, pid, q01, q00, o0, c01, c00, m1, cw);
+        vk_tess_emit_strip(dst, w, end_w, pid, q00, q10, o1, fo1, c00, c10, m0, float(m0), sp, cw);
+        vk_tess_emit_strip(dst, w, end_w, pid, q10, q11, o2, fo2, c10, c11, m1, float(m1), sp, cw);
+        vk_tess_emit_strip(dst, w, end_w, pid, q11, q01, o3, fo3, c11, c01, m0, float(m0), sp, cw);
+        vk_tess_emit_strip(dst, w, end_w, pid, q01, q00, o0, fo0, c01, c00, m1, float(m1), sp, cw);
         for (uint y = 0u; y < m1; ++y) {
-            float ya = float(y + 1u) * inv1;
-            float yb = float(y + 2u) * inv1;
+            float ya = vk_tess_edge_t(y + 1u, i1, fi1, sp);
+            float yb = vk_tess_edge_t(y + 2u, i1, fi1, sp);
             for (uint x = 0u; x < m0; ++x) {
-                float xa = float(x + 1u) * inv0;
-                float xb = float(x + 2u) * inv0;
+                float xa = vk_tess_edge_t(x + 1u, i0, fi0, sp);
+                float xb = vk_tess_edge_t(x + 2u, i0, fi0, sp);
                 float3 p00 = float3(xa, ya, 0.0f);
                 float3 p10 = float3(xb, ya, 0.0f);
                 float3 p11 = float3(xb, yb, 0.0f);
@@ -829,10 +880,12 @@ kernel void vk_tess_emit(constant vk_tess_emit_params& p [[buffer(0)]],
         return;
     }
     uint b = pid * 4u;
-    uint o0 = vk_tess_level_u32(factors, b + 0u);
-    uint o1 = vk_tess_level_u32(factors, b + 1u);
-    uint o2 = vk_tess_level_u32(factors, b + 2u);
-    uint inn = metal::max(vk_tess_level_u32(factors, b + 3u), 1u);
+    float fo0, fo1, fo2, finn_raw;
+    uint o0 = vk_tess_seg_count(factors, b + 0u, sp, fo0);
+    uint o1 = vk_tess_seg_count(factors, b + 1u, sp, fo1);
+    uint o2 = vk_tess_seg_count(factors, b + 2u, sp, fo2);
+    uint min_in = (sp == 1u) ? 2u : 1u;
+    uint inn = metal::max(vk_tess_seg_count(factors, b + 3u, sp, finn_raw), min_in);
     float3 t0 = float3(1.0f, 0.0f, 0.0f);
     float3 t1 = float3(0.0f, 1.0f, 0.0f);
     float3 t2 = float3(0.0f, 0.0f, 1.0f);
@@ -840,16 +893,17 @@ kernel void vk_tess_emit(constant vk_tess_emit_params& p [[buffer(0)]],
         vk_tess_emit_tri(dst, w, end_w, pid, t0, t1, t2, cw);
         return;
     }
-    inn = metal::max(inn, 2u);
+    uint sub_min = (sp == 2u) ? 3u : 2u;
+    if (inn < sub_min) { inn = sub_min; }
     float finn = float(inn);
     uint k_in = inn - 2u;
     float s = (1.0f - float(k_in) / finn) / 3.0f;
     float3 c0 = float3(1.0f - 2.0f * s, s, s);
     float3 c1 = float3(s, 1.0f - 2.0f * s, s);
     float3 c2 = float3(s, s, 1.0f - 2.0f * s);
-    vk_tess_emit_strip(dst, w, end_w, pid, t1, t2, o0, c1, c2, k_in, cw);
-    vk_tess_emit_strip(dst, w, end_w, pid, t2, t0, o1, c2, c0, k_in, cw);
-    vk_tess_emit_strip(dst, w, end_w, pid, t0, t1, o2, c0, c1, k_in, cw);
+    vk_tess_emit_strip(dst, w, end_w, pid, t1, t2, o0, fo0, c1, c2, k_in, float(k_in), sp, cw);
+    vk_tess_emit_strip(dst, w, end_w, pid, t2, t0, o1, fo1, c2, c0, k_in, float(k_in), sp, cw);
+    vk_tess_emit_strip(dst, w, end_w, pid, t0, t1, o2, fo2, c0, c1, k_in, float(k_in), sp, cw);
     uint k = k_in;
     float3 r0 = c0, r1 = c1, r2 = c2;
     while (k >= 2u) {
@@ -858,9 +912,9 @@ kernel void vk_tess_emit(constant vk_tess_emit_params& p [[buffer(0)]],
         float3 n0 = float3(1.0f - 2.0f * sn, sn, sn);
         float3 n1 = float3(sn, 1.0f - 2.0f * sn, sn);
         float3 n2 = float3(sn, sn, 1.0f - 2.0f * sn);
-        vk_tess_emit_strip(dst, w, end_w, pid, r1, r2, k, n1, n2, kn, cw);
-        vk_tess_emit_strip(dst, w, end_w, pid, r2, r0, k, n2, n0, kn, cw);
-        vk_tess_emit_strip(dst, w, end_w, pid, r0, r1, k, n0, n1, kn, cw);
+        vk_tess_emit_strip(dst, w, end_w, pid, r1, r2, k, float(k), n1, n2, kn, float(kn), 0u, cw);
+        vk_tess_emit_strip(dst, w, end_w, pid, r2, r0, k, float(k), n2, n0, kn, float(kn), 0u, cw);
+        vk_tess_emit_strip(dst, w, end_w, pid, r0, r1, k, float(k), n0, n1, kn, float(kn), 0u, cw);
         k = kn;
         r0 = n0; r1 = n1; r2 = n2;
     }
@@ -877,7 +931,7 @@ struct vk_pstats_const_params {
 kernel void vk_pstats_add_const(constant vk_pstats_const_params& p [[buffer(0)]]) {
     device ulong* dst = reinterpret_cast<device ulong*>(p.dst);
     for (uint i = 0u; i < 11u; ++i) {
-        dst[i] += p.d[i];
+        if (p.d[i] != 0ul) dst[i] += p.d[i];
     }
 }
 
@@ -952,7 +1006,7 @@ struct vk_pstats_tess_params {
     uint  patch_count;
     uint  is_quad;
     uint  clip;
-    uint  _pad;
+    uint  spacing;
 };
 
 kernel void vk_pstats_add_tess(constant vk_pstats_tess_params& p [[buffer(0)]]) {
@@ -961,7 +1015,7 @@ kernel void vk_pstats_add_tess(constant vk_pstats_tess_params& p [[buffer(0)]]) 
     ulong tris = 0ul;
     for (uint pid = 0u; pid < p.patch_count; ++pid) {
         uint v = 0u, t = 0u;
-        vk_tess_patch_counts(factors, pid, p.is_quad != 0u, v, t);
+        vk_tess_patch_counts(factors, pid, p.is_quad != 0u, p.spacing, v, t);
         verts += ulong(v);
         tris += ulong(t);
     }
@@ -970,6 +1024,139 @@ kernel void vk_pstats_add_tess(constant vk_pstats_tess_params& p [[buffer(0)]]) 
     if (p.clip != 0u) {
         dst[5] += tris;
     }
+}
+
+static inline float vk_clip_eval(float4 p, uint plane) {
+    switch (plane) {
+        case 0u: return p.w + p.x;
+        case 1u: return p.w - p.x;
+        case 2u: return p.w + p.y;
+        case 3u: return p.w - p.y;
+        case 4u: return p.z;
+        default: return p.w - p.z;
+    }
+}
+
+static inline uint vk_clip_count_prim(thread const float4* v, uint arity, bool depth_clamp) {
+    uint planes = depth_clamp ? 4u : 6u;
+    if (arity == 1u) {
+        for (uint pl = 0u; pl < planes; ++pl) {
+            if (vk_clip_eval(v[0], pl) < 0.0f) return 0u;
+        }
+        return 1u;
+    }
+    if (arity == 2u) {
+        float t0 = 0.0f, t1 = 1.0f;
+        for (uint pl = 0u; pl < planes; ++pl) {
+            float d0 = vk_clip_eval(v[0], pl);
+            float d1 = vk_clip_eval(v[1], pl);
+            if (d0 < 0.0f && d1 < 0.0f) return 0u;
+            if (d0 >= 0.0f && d1 >= 0.0f) continue;
+            float t = d0 / (d0 - d1);
+            if (d0 < 0.0f) t0 = metal::max(t0, t); else t1 = metal::min(t1, t);
+            if (t0 > t1) return 0u;
+        }
+        return 1u;
+    }
+    float4 poly[12];
+    float4 tmp[12];
+    uint n = 3u;
+    poly[0] = v[0]; poly[1] = v[1]; poly[2] = v[2];
+    for (uint pl = 0u; pl < planes; ++pl) {
+        uint out_n = 0u;
+        for (uint i = 0u; i < n; ++i) {
+            float4 a = poly[i];
+            float4 b = poly[(i + 1u == n) ? 0u : (i + 1u)];
+            float da = vk_clip_eval(a, pl);
+            float db = vk_clip_eval(b, pl);
+            bool ia = da >= 0.0f, ib = db >= 0.0f;
+            if (ia && ib) {
+                if (out_n < 12u) tmp[out_n++] = b;
+            } else if (ia && !ib) {
+                if (da > 0.0f && out_n < 12u) tmp[out_n++] = a + (b - a) * (da / (da - db));
+            } else if (!ia && ib) {
+                if (db > 0.0f && out_n < 12u) tmp[out_n++] = a + (b - a) * (da / (da - db));
+                if (out_n < 12u) tmp[out_n++] = b;
+            }
+        }
+        n = out_n;
+        if (n < 3u) return 0u;
+        for (uint i = 0u; i < n; ++i) poly[i] = tmp[i];
+    }
+    return n - 2u;
+}
+
+static inline void vk_atomic_add64(device metal::atomic_uint* c, uint v) {
+    if (v == 0u) return;
+    uint prev = metal::atomic_fetch_add_explicit(&c[0], v, metal::memory_order_relaxed);
+    if (prev > 0xFFFFFFFFu - v) {
+        metal::atomic_fetch_add_explicit(&c[1], 1u, metal::memory_order_relaxed);
+    }
+}
+
+struct vk_pstats_clip_prims_params {
+    ulong dst;
+    ulong pos_addr;
+    uint  prim_count;
+    uint  arity;
+    uint  stride_words;
+    uint  depth_clamp;
+};
+
+kernel void vk_pstats_clip_prims(constant vk_pstats_clip_prims_params& p [[buffer(0)]],
+                                 uint gid [[thread_position_in_grid]]) {
+    uint local = 0u;
+    if (gid < p.prim_count) {
+        const device uint* base = reinterpret_cast<const device uint*>(p.pos_addr);
+        float4 v[3];
+        for (uint k = 0u; k < p.arity && k < 3u; ++k) {
+            const device uint* vp = base + ulong(gid * p.arity + k) * ulong(p.stride_words);
+            v[k] = float4(as_type<float>(vp[0]), as_type<float>(vp[1]),
+                          as_type<float>(vp[2]), as_type<float>(vp[3]));
+        }
+        local = vk_clip_count_prim(v, p.arity, p.depth_clamp != 0u);
+    }
+    uint sg = metal::simd_sum(local);
+    if (sg != 0u && metal::simd_is_first()) {
+        vk_atomic_add64(reinterpret_cast<device metal::atomic_uint*>(p.dst + 6ul * 8ul), sg);
+    }
+}
+
+struct vk_pstats_clip_geom_params {
+    ulong dst;
+    ulong vert_addr;
+    ulong idx_addr;
+    ulong draw_addr;
+    uint  threads;
+    uint  pos_word_off;
+    uint  vert_stride;
+    uint  out_arity;
+    uint  depth_clamp;
+    uint  _pad;
+};
+
+kernel void vk_pstats_clip_geom(constant vk_pstats_clip_geom_params& p [[buffer(0)]]) {
+    if (p.out_arity == 0u) return;
+    const device uint* verts = reinterpret_cast<const device uint*>(p.vert_addr);
+    const device uint* idxs = reinterpret_cast<const device uint*>(p.idx_addr);
+    const device uint* draws = reinterpret_cast<const device uint*>(p.draw_addr);
+    ulong total = 0ul;
+    for (uint t = 0u; t < p.threads; ++t) {
+        uint vcnt = draws[t * 6u];
+        uint vstart = draws[t * 6u + 2u];
+        uint pcnt = vcnt / p.out_arity;
+        for (uint pi = 0u; pi < pcnt; ++pi) {
+            float4 v[3];
+            for (uint k = 0u; k < p.out_arity && k < 3u; ++k) {
+                uint vi = idxs[vstart + pi * p.out_arity + k];
+                const device uint* vp = verts + ulong(vi) * ulong(p.vert_stride) + ulong(p.pos_word_off);
+                v[k] = float4(as_type<float>(vp[0]), as_type<float>(vp[1]),
+                              as_type<float>(vp[2]), as_type<float>(vp[3]));
+            }
+            total += ulong(vk_clip_count_prim(v, p.out_arity, p.depth_clamp != 0u));
+        }
+    }
+    reinterpret_cast<device ulong*>(p.dst)[6] += total;
 }
 "#;
 
@@ -1112,6 +1299,8 @@ pub struct TessCountParams {
     pub totals_addr: u64,
     pub patch_count: u32,
     pub is_quad: u32,
+    pub spacing: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
@@ -1124,7 +1313,7 @@ pub struct TessEmitParams {
     pub patch_count: u32,
     pub is_quad: u32,
     pub is_cw: u32,
-    pub _pad: u32,
+    pub spacing: u32,
 }
 
 #[repr(C)]
@@ -1172,6 +1361,32 @@ pub struct PstatsTessParams {
     pub patch_count: u32,
     pub is_quad: u32,
     pub clip: u32,
+    pub spacing: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PstatsClipPrimsParams {
+    pub dst: u64,
+    pub pos_addr: u64,
+    pub prim_count: u32,
+    pub arity: u32,
+    pub stride_words: u32,
+    pub depth_clamp: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PstatsClipGeomParams {
+    pub dst: u64,
+    pub vert_addr: u64,
+    pub idx_addr: u64,
+    pub draw_addr: u64,
+    pub threads: u32,
+    pub pos_word_off: u32,
+    pub vert_stride: u32,
+    pub out_arity: u32,
+    pub depth_clamp: u32,
     pub _pad: u32,
 }
 
@@ -1212,6 +1427,11 @@ fn state(dev: &Device) -> Result<&'static BlitState, String> {
                     && lib
                         .newFunctionWithName(&objc2_foundation::NSString::from_str(
                             "vk_pstats_add_const",
+                        ))
+                        .is_some()
+                    && lib
+                        .newFunctionWithName(&objc2_foundation::NSString::from_str(
+                            "vk_pstats_clip_prims",
                         ))
                         .is_some()
                 {

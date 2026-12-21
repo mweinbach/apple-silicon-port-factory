@@ -313,10 +313,12 @@ pub const VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT: u32 = 1 <
 pub const VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT: u32 = 1 << 8;
 pub const VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT: u32 = 1 << 9;
 pub const VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT: u32 = 1 << 10;
-/// Core pipeline-statistic bits observable without `MTLCommonCounterSetStatistic`
-/// (bits 0..=5 and 8..=10; excludes hardware-only `CLIPPING_PRIMITIVES` and
-/// `FRAGMENT_SHADER_INVOCATIONS`).
+/// Core pipeline-statistic bits observable without shader instrumentation or
+/// `MTLCommonCounterSetStatistic` (bits 0..=5 and 8..=10; used in sealed playback
+/// where on-demand instrumentation variants are not compiled).
 pub const VK_QUERY_PIPELINE_STATISTIC_SUPPORTED_MASK: u32 = 0x073F;
+/// All 11 core pipeline-statistic bits (`0..=10`).
+pub const VK_QUERY_PIPELINE_STATISTIC_ALL_CORE_MASK: u32 = 0x07FF;
 
 // Acceleration structures
 pub const VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR: u32 = 0;

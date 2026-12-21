@@ -452,7 +452,7 @@ fn feature_queries_ycbcr_and_eds3() {
         assert_eq!(feats.fields[5], VK_TRUE); // tessellationShader
         assert_eq!(feats.fields[14], VK_TRUE); // depthBounds
         assert_eq!(feats.fields[23], VK_TRUE); // occlusionQueryPrecise
-        assert_eq!(feats.fields[24], VK_FALSE); // pipelineStatisticsQuery
+        assert_eq!(feats.fields[24], VK_TRUE); // pipelineStatisticsQuery (unsealed)
         assert_eq!(feats.fields[33], VK_TRUE); // shaderUniformBufferArrayDynamicIndexing
         assert_eq!(feats.fields[44], VK_TRUE); // sparseBinding
         assert_eq!(feats.fields[45], VK_TRUE); // sparseResidencyBuffer
@@ -555,7 +555,7 @@ fn feature_queries_ycbcr_and_eds3() {
                     flags: 0,
                     query_type: VK_QUERY_TYPE_PIPELINE_STATISTICS,
                     query_count: 1,
-                    pipeline_statistics: VK_QUERY_PIPELINE_STATISTIC_SUPPORTED_MASK,
+                    pipeline_statistics: VK_QUERY_PIPELINE_STATISTIC_ALL_CORE_MASK,
                 },
                 null(),
                 &mut pstats,
@@ -563,27 +563,22 @@ fn feature_queries_ycbcr_and_eds3() {
             VK_SUCCESS
         );
         vk_destroy_query_pool(dev, pstats, null());
-        for bad_bit in [
-            VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT,
-            VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT,
-        ] {
-            assert_eq!(
-                vk_create_query_pool(
-                    dev,
-                    &VkQueryPoolCreateInfo {
-                        s_type: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-                        p_next: null(),
-                        flags: 0,
-                        query_type: VK_QUERY_TYPE_PIPELINE_STATISTICS,
-                        query_count: 1,
-                        pipeline_statistics: bad_bit,
-                    },
-                    null(),
-                    &mut pstats,
-                ),
-                VK_ERROR_FEATURE_NOT_PRESENT
-            );
-        }
+        assert_eq!(
+            vk_create_query_pool(
+                dev,
+                &VkQueryPoolCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                    p_next: null(),
+                    flags: 0,
+                    query_type: VK_QUERY_TYPE_PIPELINE_STATISTICS,
+                    query_count: 1,
+                    pipeline_statistics: 1 << 11,
+                },
+                null(),
+                &mut pstats,
+            ),
+            VK_ERROR_FEATURE_NOT_PRESENT
+        );
 
         // Extension-gated procs return null when extension is not enabled.
         assert!(vk_get_device_proc_addr(dev, c"vkCmdDrawMeshTasksEXT".as_ptr()).is_null());

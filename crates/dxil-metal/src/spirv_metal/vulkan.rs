@@ -24,11 +24,12 @@ use std::collections::{BTreeMap, BTreeSet};
 mod program;
 
 pub use program::{
-    program_key, validate_program_artifact, ProgramMetadata, TessVertexInterface,
-    TessVsInputField, TessVsResource, VulkanProgramKind, TESS_EVAL_PARAMS_SLOT, TESS_VS_IN_SLOT,
-    TESS_VS_OUT_SLOT, TESS_VS_PARAMS_SLOT,
+    program_key, validate_program_artifact, ProgramMetadata, ProgramStageInput,
+    TessVertexInterface, TessVsInputField, TessVsResource, VulkanProgramKind, STATS_BUFFER,
+    TESS_EVAL_PARAMS_SLOT, TESS_VS_IN_SLOT, TESS_VS_OUT_SLOT, TESS_VS_PARAMS_SLOT,
+    TESS_VS_VERTEX_INDEX_LOC,
 };
-pub(crate) use program::{compile_program_in_namespace, ProgramStageInput};
+pub(crate) use program::compile_program_in_namespace;
 
 /// Reserved Metal buffer slot for Vulkan push constants.
 pub const PUSH_CONSTANT_BUFFER: u8 = 30;
@@ -1191,7 +1192,7 @@ fn translate_mesh_stage(
         }
     };
     let original_hash = hash128(spirv);
-    let mut kh = KeyHasher::new("dxil-metal/vulkan-mesh/v2");
+    let mut kh = KeyHasher::new("dxil-metal/vulkan-mesh/v3");
     kh.u32(stage.to_raw())
         .u128(original_hash)
         .bytes(opts.entry.as_bytes())
@@ -1226,7 +1227,7 @@ fn translate_mesh_stage(
         translated.function_name,
         stage,
         info,
-        r#"{"schema":"vulkan-mesh/v2"}"#.to_owned(),
+        r#"{"schema":"vulkan-mesh/v3"}"#.to_owned(),
         msl,
         kh.finish(),
     );
