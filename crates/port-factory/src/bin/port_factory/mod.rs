@@ -113,9 +113,9 @@ pub fn usage() -> ! {
                                                 Optimize any Windows game directory for Apple Silicon / iOS storage (HEVC Bink2, DDS mip cap, DLL strip, game repacker)\n\
          \n\
          Steam & PC Game Library Launcher, Downloader & One-Click .app Converter:\n\
-           launcher [--port PORT] [--no-open] [--workspace DIR]\n\
+           launcher [--port PORT] [--no-open] [--workspace DIR] (development only)\n\
                                                 Start interactive local Launcher UI (manage Steam, convert .app, copy to SSD)\n\
-           launcher-app [--out PATH.app]        Build double-clickable `out/apps/Port Factory.app` launcher bundle\n\
+           launcher-app [--out PATH.app]        Build double-clickable `out/apps/ASPF.app` launcher bundle\n\
            steam-setup [--dir DIR]              Install/verify native Apple Silicon SteamRE/DepotDownloader\n\
            steam-scan [--html PATH] [--open] [--json]\n\
                                                 Scan macOS Steam, CrossOver Steam, Heroic & owned library\n\
@@ -132,10 +132,10 @@ pub fn usage() -> ! {
                                                 For direct Vulkan app playback pass --vulkan-store DIR or --vulkan-capture DIR, plus --moltenvk FILE and --moltenvk-notices FILE. Both directories together check an imported store against the capture. PORT_SHADER_TARGET selects the exact deployment. Combine with --precompiled-shaders for Direct3D\n\
            steam-port <APPID_OR_NAME> [--runtime-sdk DIR] [--allow-steam-ipc] [--bundle-msc] [--qr | --user ACCOUNT] [--validate] [--skip-download] [--shader-limit N] [--no-shaders] [--no-static-aot] [--out PATH.app] [--copy-to /Volumes/SSD] [--dry-run]\n\
                                                 Full end-to-end pipeline: Steam download -> .app bundle -> verify -> optional SSD copy\n\
-           bundles [--json]                     List macOS and iOS .app/.ipa bundles and mounted external SSDs\n\
+           bundles [--dir DIR] [--json]                     List macOS and iOS .app/.ipa bundles and mounted external SSDs\n\
            bundle-verify <PATH.app...> [--full] [--json]\n\
                                                 Verify an .app bundle is self-contained and portable (--full forces parallel re-hash; exit 4 on failure)\n\
-           bundle-export <PATH.app> <DEST> [--force]\n\
+           bundle-export <PATH.app|PATH.ipa> <DEST> [--force] [--json]\n\
                                                 Verify and copy an .app bundle to an external SSD or target folder\n\
          \n\
          Top Games, Non-Gaming App, GPU Acceleration, Shader & .NET / CLR Commands:\n\

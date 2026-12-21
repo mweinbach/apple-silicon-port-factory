@@ -291,8 +291,10 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       enhanced `steam-download` (`--qr` Steam Mobile QR sign-in, `--validate` in-place repair,
       title/AppID resolution, `~/Games/PortFactory/Steam` discovery), added one-command
       `steam-port` (download → `.app` → `bundle-verify` → optional SSD export), `bundles` +
-      `bundle-export`, and the zero-dependency local interactive Launcher UI (`cargo opsdb --
-      launcher` + double-clickable `out/apps/Port Factory.app` via `cargo opsdb -- launcher-app`).
+      `bundle-export`, and a development-only web launcher (`cargo opsdb -- launcher`).
+- [x] **Native [ASPF.app](OPS_DB.md#aspf-for-macos)** — SwiftUI storefronts, library,
+      builds, verification, device management, storage, persistent jobs and embedded Runtime SDK.
+      Distribution signing, notarization and physical-device validation remain separate.
 - [x] **Self-contained `.app` frameworks (`steam_library.rs`):** `steam-convert --format app` now
       copies `libmetalirconverter.dylib` (and optional `libdxilconv.dylib` / `libMoltenVK.dylib`)
       into `Contents/Frameworks/` and generates a native launcher that resolves them with an empty

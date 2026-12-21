@@ -47,19 +47,35 @@ fn canonical_command_name(cmd: &str) -> &str {
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() {
-        if let Ok(exe) = std::env::current_exe() {
-            if exe.ends_with("Contents/MacOS/PortFactoryLauncher") {
-                if let Err(e) = ::port_factory::launcher::open_launcher_app(&exe) {
-                    eprintln!("{e:#}");
-                    std::process::exit(1);
-                }
-                return;
-            }
-        }
-    }
     if args.first().is_some_and(|s| s == "--") {
         args.remove(0);
+    }
+    // These build tools and their descendants print diagnostics to stdout.
+    // Give them stderr and reserve this process's stdout for the envelope.
+    if let Some(command @ ("steam-convert" | "ios-bundle" | "bundle-export")) =
+        args.first().map(String::as_str)
+    {
+        if args.iter().any(|v| v == "--json") && !args.iter().any(|v| v == "--plan") {
+            use std::os::fd::AsFd;
+            let result = (|| -> std::io::Result<_> {
+                std::process::Command::new(std::env::current_exe()?)
+                    .args(args.iter().filter(|s| *s != "--json"))
+                    .stdout(std::io::stderr().as_fd().try_clone_to_owned()?)
+                    .status()
+            })();
+            let env = match result {
+                Ok(status) if status.success() => {
+                    JsonEnvelope::ok(command, ::port_factory::json_output::JsonValue::Bool(true))
+                }
+                Ok(status) => JsonEnvelope::error(
+                    command,
+                    status.code().unwrap_or(1),
+                    format!("{command} failed ({status}). See job log."),
+                ),
+                Err(err) => JsonEnvelope::error(command, 1, err.to_string()),
+            };
+            std::process::exit(port_factory::emit_json(&env));
+        }
     }
     let roots = port_factory::root_options(&mut args);
     let Some(cmd) = args.first().map(|s| s.as_str()) else {

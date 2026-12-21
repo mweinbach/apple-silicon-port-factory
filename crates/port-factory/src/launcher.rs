@@ -1,4 +1,4 @@
-//! Interactive Local Web Launcher & macOS `.app` Manager (`port-factory launcher`).
+//! Development-only local Web Launcher & macOS `.app` Manager (`port-factory launcher`).
 //!
 //! Zero extra crate dependencies: serves a single-page dark-mode management UI bound
 //! strictly to `127.0.0.1` with a per-session CSRF token (`X-PF-Token`), allowing you to:
@@ -11,14 +11,9 @@
 //!   any mounted external SSD under `/Volumes/`
 
 use crate::bundle_common::set_executable_mode;
-#[cfg(target_os = "macos")]
-use crate::bundle_common::{
-    codesign_macos_target, resolve_macos_codesign_identity, MacOsSignOptions,
-};
 use crate::steam_library::{
-    default_apps_dir, find_depot_downloader, generate_info_plist, list_external_volumes,
-    list_packaged_bundles, sanitize_game_title, scan_all_steam_libraries, verify_app_bundle,
-    BundleCheckStatus,
+    default_apps_dir, find_depot_downloader, list_external_volumes, list_packaged_bundles,
+    sanitize_game_title, scan_all_steam_libraries, verify_app_bundle, BundleCheckStatus,
 };
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
@@ -45,13 +40,14 @@ enum JobStatus {
     Running,
     Succeeded,
     Failed,
+    Cancelling,
     Cancelled,
 }
 
 impl JobStatus {
     fn as_str(self) -> &'static str {
         match self {
-            Self::Running => "running",
+            Self::Running | Self::Cancelling => "running",
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -120,7 +116,10 @@ fn generate_session_token() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{:032x}", nanos ^ (std::process::id() as u128).rotate_left(48))
+    format!(
+        "{:032x}",
+        nanos ^ (std::process::id() as u128).rotate_left(48)
+    )
 }
 
 fn now_unix() -> u64 {
@@ -182,15 +181,11 @@ pub fn run_launcher(opts: LauncherOptions) -> Result<()> {
     let open_browser = opts.open_browser;
     let launcher = start_launcher_server(opts)?;
 
-    // Record live URL so double-clicking `Port Factory.app` again reuses the running server.
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let cache_dir = home.join("Library/Caches/port-factory");
-        let _ = fs::create_dir_all(&cache_dir);
-        let _ = fs::write(cache_dir.join("launcher.url"), &launcher.url);
-    }
-
     println!("================================================================================");
-    println!("  Port Factory Launcher running at {}", launcher.url);
+    println!(
+        "  Development-only Port Factory launcher running at {}",
+        launcher.url
+    );
     println!("  Workspace : {}", launcher.state.workspace_root.display());
     println!("  Press Ctrl-C to stop.");
     println!("================================================================================");
@@ -211,110 +206,22 @@ pub fn run_launcher(opts: LauncherOptions) -> Result<()> {
     Ok(())
 }
 
-/// Package a double-clickable `Port Factory.app` bundle that launches this interactive UI.
+/// Build the native app only from a developer checkout.
 pub fn build_launcher_app_bundle(workspace_root: &Path, out_app: &Path) -> Result<PathBuf> {
-    let pf_bin = crate::bundle_common::build_release_binary(workspace_root, "port-factory")?;
-    let contents = out_app.join("Contents");
-    let macos = contents.join("MacOS");
-    let resources = contents.join("Resources");
-    let _ = fs::remove_dir_all(contents.join("_CodeSignature"));
-    let _ = fs::remove_dir_all(&macos);
-    fs::create_dir_all(&macos)?;
-    fs::create_dir_all(&resources)?;
-
-    fs::write(
-        contents.join("Info.plist"),
-        generate_info_plist("Port Factory", "PortFactoryLauncher", "1"),
-    )?;
-    let launcher = macos.join("PortFactoryLauncher");
-    fs::copy(pf_bin, &launcher)?;
-    set_executable_mode(&launcher)?;
-    fs::write(
-        resources.join("factory-root"),
-        workspace_root.canonicalize()?.to_string_lossy().as_bytes(),
-    )?;
-    #[cfg(target_os = "macos")]
-    {
-        let sign_id = resolve_macos_codesign_identity(None)?;
-        let sign_opts = MacOsSignOptions::for_identity(&sign_id);
-        codesign_macos_target(out_app, &sign_opts, None, true)?;
+    let script = workspace_root.join("scripts/build_aspf_app.sh");
+    if !script.is_file() {
+        bail!("launcher-app requires a source checkout. Use the prebuilt ASPF.app instead");
     }
-    Ok(out_app.to_path_buf())
+    let status = Command::new(script)
+        .arg("--build-runtime-sdk")
+        .arg("--out")
+        .arg(out_app)
+        .status()?;
+    if !status.success() {
+        bail!("ASPF build failed ({status})");
+    }
+    Ok(out_app.to_owned())
 }
-
-/// Finder entry point for the legacy local web launcher.
-pub fn open_launcher_app(exe: &Path) -> Result<()> {
-    use std::net::TcpStream;
-    let root = match crate::runtime_sdk::env_path("PORT_RUNTIME_SDK")
-        .or_else(|| crate::runtime_sdk::env_path("PORT_FACTORY_WORKSPACE"))
-    {
-        Some(path) => path,
-        None => fs::read_to_string(
-            exe.parent()
-                .context("missing MacOS directory")?
-                .join("../Resources/factory-root"),
-        )?
-        .into(),
-    };
-    let port: u16 = std::env::var("PORT_FACTORY_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(7420);
-    let url = format!("http://127.0.0.1:{port}/");
-
-    let is_alive = |p: u16| -> bool {
-        let Ok(mut s) = TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], p)),
-            Duration::from_millis(200),
-        ) else {
-            return false;
-        };
-        let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
-        if s.write_all(b"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-            .is_err()
-        {
-            return false;
-        }
-        let mut resp = String::new();
-        let _ = s.read_to_string(&mut resp);
-        resp.contains("port-factory-ok")
-    };
-
-    if is_alive(port) {
-        let _ = Command::new("/usr/bin/open").arg(&url).status();
-        return Ok(());
-    }
-
-    let log_dir = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Library/Logs/PortFactory");
-    let _ = std::fs::create_dir_all(&log_dir);
-    let log_file = std::fs::File::create(log_dir.join("launcher.log")).ok();
-
-    let flag = if crate::runtime_sdk::is_sdk(&root) {
-        "--runtime-sdk"
-    } else {
-        "--workspace"
-    };
-    let mut cmd = Command::new(exe);
-    cmd.arg("launcher")
-        .arg(flag)
-        .arg(root)
-        .arg("--port")
-        .arg(port.to_string());
-    if let Some(f) = log_file {
-        if let Ok(f2) = f.try_clone() {
-            cmd.stdout(Stdio::from(f)).stderr(Stdio::from(f2));
-        }
-    }
-    cmd.spawn()?;
-    Ok(())
-}
-
-// ============================================================================
-// Minimal HTTP/1.1 Router & JSON Helpers (Zero Extra Crate Dependencies)
-// ============================================================================
 
 struct HttpRequest {
     method: String,
@@ -352,7 +259,11 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
             if key == "content-length" {
                 content_length = val.parse().unwrap_or(0);
             }
-            headers.insert(key, val);
+            if headers.insert(key.clone(), val).is_some()
+                && matches!(key.as_str(), "host" | "origin")
+            {
+                bail!("duplicate request authority");
+            }
         }
     }
 
@@ -385,8 +296,57 @@ fn write_http_response(
     Ok(())
 }
 
+fn same_origin(req: &HttpRequest, port: u16) -> bool {
+    let Some(host) = req.headers.get("host") else {
+        return false;
+    };
+    (host == &format!("localhost:{port}") || host == &format!("127.0.0.1:{port}"))
+        && (req.method != "POST" || req.headers.get("origin") == Some(&format!("http://{host}")))
+}
+
+fn managed_app(root: &Path, app: &Path) -> bool {
+    let (Ok(dir), Ok(real)) = (default_apps_dir(root).canonicalize(), app.canonicalize()) else {
+        return false;
+    };
+    !app.is_symlink()
+        && real.parent() == Some(&dir)
+        && real.extension().is_some_and(|e| e == "app")
+        && real.join("Contents/MacOS/port-runner").is_file()
+        && real.join("Contents/Resources/game.toml").is_file()
+}
+
+fn export_directory(dest: &Path, app: &Path) -> bool {
+    let (Ok(dir), Ok(source), Some(name)) =
+        (dest.canonicalize(), app.canonicalize(), app.file_name())
+    else {
+        return false;
+    };
+    dir.is_dir()
+        && dir.parent().is_some()
+        && !dest.is_symlink()
+        && !dir
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        && !dest
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        && !dir.starts_with(source)
+        && dir
+            .join(name)
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) -> Result<()> {
     let req = read_http_request(&mut stream)?;
+    if !same_origin(&req, stream.local_addr()?.port()) {
+        return write_http_response(
+            &mut stream,
+            "403 Forbidden",
+            "application/json",
+            r#"{"error":"invalid host or origin"}"#,
+        );
+    }
 
     if req.method == "GET" && req.path == "/api/ping" {
         return write_http_response(
@@ -451,6 +411,17 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) -> Result<
         }
 
         let fields = parse_flat_json(&req.body);
+        if fields
+            .values()
+            .any(|v| v.trim_start().starts_with('-') || v.contains('\0'))
+        {
+            return write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                r#"{"error":"invalid argument"}"#,
+            );
+        }
         match req.path.as_str() {
             "/api/setup-steam" => {
                 let id = spawn_pf_job(
@@ -458,12 +429,7 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) -> Result<
                     "Install Native ARM64 DepotDownloader",
                     vec!["steam-setup".to_string()],
                 );
-                return write_http_response(
-                    &mut stream,
-                    "200 OK",
-                    "application/json; charset=utf-8",
-                    &format!("{{\"ok\":true,\"job_id\":{id}}}"),
-                );
+                return job_response(&mut stream, id);
             }
             "/api/download" => {
                 let target = fields.get("target").cloned().unwrap_or_default();
@@ -496,14 +462,17 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) -> Result<
                     args.push("--validate".to_string());
                 }
 
-                if terminal {
+                if terminal || use_qr {
                     match launch_in_macos_terminal(&state.self_exe, &state.workspace_root, &args) {
                         Ok(msg) => {
                             return write_http_response(
                                 &mut stream,
                                 "200 OK",
                                 "application/json; charset=utf-8",
-                                &format!("{{\"ok\":true,\"terminal\":true,\"message\":{}}}", json_str(&msg)),
+                                &format!(
+                                    "{{\"ok\":true,\"terminal\":true,\"message\":{}}}",
+                                    json_str(&msg)
+                                ),
                             );
                         }
                         Err(e) => {
@@ -523,16 +492,14 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) -> Result<
                     format!("Download Steam Game: {target}")
                 };
                 let id = spawn_pf_job(state, &label, args);
-                return write_http_response(
-                    &mut stream,
-                    "200 OK",
-                    "application/json; charset=utf-8",
-                    &format!("{{\"ok\":true,\"job_id\":{id}}}"),
-                );
+                return job_response(&mut stream, id);
             }
             "/api/convert" => {
                 let target = fields.get("target").cloned().unwrap_or_default();
-                let title = fields.get("title").cloned().unwrap_or_else(|| target.clone());
+                let title = fields
+                    .get("title")
+                    .cloned()
+                    .unwrap_or_else(|| target.clone());
                 if target.trim().is_empty() {
                     return write_http_response(
                         &mut stream,
@@ -564,12 +531,7 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) -> Result<
                     out_app,
                 ];
                 let id = spawn_pf_job(state, &format!("Convert to .app: {title}"), args);
-                return write_http_response(
-                    &mut stream,
-                    "200 OK",
-                    "application/json; charset=utf-8",
-                    &format!("{{\"ok\":true,\"job_id\":{id}}}"),
-                );
+                return job_response(&mut stream, id);
             }
             "/api/port" => {
                 let target = fields.get("target").cloned().unwrap_or_default();
@@ -605,14 +567,17 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) -> Result<
                     args.push(copy_to);
                 }
 
-                if terminal && !skip_download {
+                if (terminal || use_qr) && !skip_download {
                     match launch_in_macos_terminal(&state.self_exe, &state.workspace_root, &args) {
                         Ok(msg) => {
                             return write_http_response(
                                 &mut stream,
                                 "200 OK",
                                 "application/json; charset=utf-8",
-                                &format!("{{\"ok\":true,\"terminal\":true,\"message\":{}}}", json_str(&msg)),
+                                &format!(
+                                    "{{\"ok\":true,\"terminal\":true,\"message\":{}}}",
+                                    json_str(&msg)
+                                ),
                             );
                         }
                         Err(e) => {
@@ -627,12 +592,7 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) -> Result<
                 }
 
                 let id = spawn_pf_job(state, &format!("Download & Port to .app: {target}"), args);
-                return write_http_response(
-                    &mut stream,
-                    "200 OK",
-                    "application/json; charset=utf-8",
-                    &format!("{{\"ok\":true,\"job_id\":{id}}}"),
-                );
+                return job_response(&mut stream, id);
             }
             "/api/verify" => {
                 let app_path_str = fields.get("path").cloned().unwrap_or_default();
@@ -684,31 +644,23 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) -> Result<
             "/api/export" => {
                 let app_path = fields.get("path").cloned().unwrap_or_default();
                 let dest = fields.get("dest").cloned().unwrap_or_default();
-                if app_path.trim().is_empty() || dest.trim().is_empty() {
+                if !managed_app(&state.workspace_root, Path::new(&app_path))
+                    || !export_directory(Path::new(&dest), Path::new(&app_path))
+                {
                     return write_http_response(
                         &mut stream,
                         "400 Bad Request",
                         "application/json; charset=utf-8",
-                        "{\"error\":\"missing bundle path or destination SSD\"}",
+                        "{\"error\":\"expected managed app and existing destination directory without a conflicting bundle\"}",
                     );
                 }
                 let args = vec!["bundle-export".to_string(), app_path.clone(), dest.clone()];
                 let id = spawn_pf_job(state, &format!("Export to SSD: {dest}"), args);
-                return write_http_response(
-                    &mut stream,
-                    "200 OK",
-                    "application/json; charset=utf-8",
-                    &format!("{{\"ok\":true,\"job_id\":{id}}}"),
-                );
+                return job_response(&mut stream, id);
             }
             "/api/launch" => {
                 let app_path = PathBuf::from(fields.get("path").cloned().unwrap_or_default());
-                if !app_path.is_dir()
-                    || !app_path
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
-                {
+                if !managed_app(&state.workspace_root, &app_path) {
                     return write_http_response(
                         &mut stream,
                         "400 Bad Request",
@@ -751,13 +703,11 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) -> Result<
                 if let Ok(id) = id_str.parse::<u64>() {
                     let mut jobs = state.jobs.lock().unwrap();
                     if let Some(job) = jobs.iter_mut().find(|j| j.id == id) {
-                        if let Some(pid) = job.child_pid {
-                            let _ = Command::new("/bin/kill")
-                                .args(["-TERM", &pid.to_string()])
-                                .status();
-                        }
                         if job.status == JobStatus::Running {
-                            job.status = JobStatus::Cancelled;
+                            if let Some(pid) = job.child_pid {
+                                terminate_group(pid);
+                            }
+                            job.status = JobStatus::Cancelling;
                             job.logs.push_str("\n[cancelled by user]\n");
                         }
                         return write_http_response(
@@ -787,11 +737,49 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) -> Result<
     )
 }
 
-fn spawn_pf_job(state: &Arc<SharedState>, title: &str, args: Vec<String>) -> u64 {
+fn terminate_group(pid: u32) {
+    let group = -(pid as i32);
+    unsafe {
+        libc::kill(group, libc::SIGTERM);
+    }
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(2));
+        unsafe {
+            libc::kill(group, libc::SIGKILL);
+        }
+    });
+}
+
+fn has_active_job(jobs: &[JobEntry]) -> bool {
+    jobs.iter()
+        .any(|j| matches!(j.status, JobStatus::Running | JobStatus::Cancelling))
+}
+
+fn job_response(stream: &mut TcpStream, id: Option<u64>) -> Result<()> {
+    match id {
+        Some(id) => write_http_response(
+            stream,
+            "200 OK",
+            "application/json",
+            &serde_json::json!({"ok":true,"job_id":id}).to_string(),
+        ),
+        None => write_http_response(
+            stream,
+            "409 Conflict",
+            "application/json",
+            r#"{"error":"A launcher job is already running"}"#,
+        ),
+    }
+}
+
+fn spawn_pf_job(state: &Arc<SharedState>, title: &str, args: Vec<String>) -> Option<u64> {
     let id = state.next_job_id.fetch_add(1, Ordering::SeqCst);
     let preview = format!("port-factory {}", args.join(" "));
     {
         let mut jobs = state.jobs.lock().unwrap();
+        if has_active_job(&jobs) {
+            return None;
+        }
         jobs.push(JobEntry {
             id,
             title: title.to_string(),
@@ -806,7 +794,9 @@ fn spawn_pf_job(state: &Arc<SharedState>, title: &str, args: Vec<String>) -> u64
 
     let st = Arc::clone(state);
     thread::spawn(move || {
+        use std::os::unix::process::CommandExt;
         let mut cmd = Command::new(&st.self_exe);
+        cmd.process_group(0);
         cmd.current_dir(&st.workspace_root)
             .env(
                 if crate::runtime_sdk::is_sdk(&st.workspace_root) {
@@ -838,6 +828,9 @@ fn spawn_pf_job(state: &Arc<SharedState>, title: &str, args: Vec<String>) -> u64
             let mut jobs = st.jobs.lock().unwrap();
             if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
                 j.child_pid = Some(pid);
+                if j.status == JobStatus::Cancelling {
+                    terminate_group(pid);
+                }
             }
         }
 
@@ -868,7 +861,9 @@ fn spawn_pf_job(state: &Arc<SharedState>, title: &str, args: Vec<String>) -> u64
             match wait_res {
                 Ok(status) => {
                     j.exit_code = status.code();
-                    if j.status != JobStatus::Cancelled {
+                    if j.status == JobStatus::Cancelling {
+                        j.status = JobStatus::Cancelled;
+                    } else {
                         j.status = if status.success() {
                             JobStatus::Succeeded
                         } else {
@@ -885,7 +880,7 @@ fn spawn_pf_job(state: &Arc<SharedState>, title: &str, args: Vec<String>) -> u64
         }
     });
 
-    id
+    Some(id)
 }
 
 fn stream_pipe_to_job<R: Read>(mut pipe: R, state: &Arc<SharedState>, job_id: u64) {
@@ -972,8 +967,10 @@ fn launch_in_macos_terminal(
 fn build_state_json(state: &SharedState) -> String {
     let report = scan_all_steam_libraries(&state.workspace_root).ok();
     let dd_path = find_depot_downloader();
-    let bundles: Vec<_> = list_packaged_bundles(&state.workspace_root).into_iter()
-        .filter(|b| b.platform == "macOS").collect();
+    let bundles: Vec<_> = list_packaged_bundles(&state.workspace_root)
+        .into_iter()
+        .filter(|b| b.platform == "macOS")
+        .collect();
     let volumes = list_external_volumes();
 
     let users_json: Vec<String> = report
@@ -1166,88 +1163,15 @@ fn json_bool(fields: &HashMap<String, String>, key: &str, default: bool) -> bool
 
 /// Minimal flat JSON object parser (`{"key":"val","flag":true}`) with string unescaping.
 fn parse_flat_json(body: &str) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    let bytes = body.as_bytes();
-    let mut i = 0usize;
-    let skip_ws = |i: &mut usize| {
-        while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
-            *i += 1;
-        }
-    };
-    let read_str = |i: &mut usize| -> Option<String> {
-        if *i >= bytes.len() || bytes[*i] != b'"' {
-            return None;
-        }
-        *i += 1;
-        let mut s = String::new();
-        while *i < bytes.len() {
-            let b = bytes[*i];
-            if b == b'"' {
-                *i += 1;
-                return Some(s);
-            }
-            if b == b'\\' && *i + 1 < bytes.len() {
-                *i += 1;
-                match bytes[*i] {
-                    b'"' => s.push('"'),
-                    b'\\' => s.push('\\'),
-                    b'/' => s.push('/'),
-                    b'n' => s.push('\n'),
-                    b'r' => s.push('\r'),
-                    b't' => s.push('\t'),
-                    other => s.push(other as char),
-                }
-                *i += 1;
-            } else {
-                // Preserve full UTF-8 characters cleanly.
-                let rest = &body[*i..];
-                let ch = rest.chars().next()?;
-                s.push(ch);
-                *i += ch.len_utf8();
-            }
-        }
-        None
-    };
-
-    skip_ws(&mut i);
-    if i >= bytes.len() || bytes[i] != b'{' {
-        return out;
-    }
-    i += 1;
-    while i < bytes.len() {
-        skip_ws(&mut i);
-        if i >= bytes.len() || bytes[i] == b'}' {
-            break;
-        }
-        let Some(key) = read_str(&mut i) else {
-            break;
-        };
-        skip_ws(&mut i);
-        if i >= bytes.len() || bytes[i] != b':' {
-            break;
-        }
-        i += 1;
-        skip_ws(&mut i);
-        if i < bytes.len() && bytes[i] == b'"' {
-            if let Some(val) = read_str(&mut i) {
-                out.insert(key, val);
-            }
-        } else {
-            let start = i;
-            while i < bytes.len() && bytes[i] != b',' && bytes[i] != b'}' {
-                i += 1;
-            }
-            let raw = body[start..i].trim();
-            if raw != "null" {
-                out.insert(key, raw.to_string());
-            }
-        }
-        skip_ws(&mut i);
-        if i < bytes.len() && bytes[i] == b',' {
-            i += 1;
-        }
-    }
-    out
+    serde_json::from_str::<HashMap<String, serde_json::Value>>(body)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| match v {
+            serde_json::Value::String(s) => Some((k, s)),
+            serde_json::Value::Bool(_) | serde_json::Value::Number(_) => Some((k, v.to_string())),
+            _ => None,
+        })
+        .collect()
 }
 
 const LAUNCHER_HTML_TEMPLATE: &str = include_str!("../assets/launcher.html");
@@ -1258,7 +1182,14 @@ mod tests {
 
     fn http_req(addr: SocketAddr, req: &str) -> String {
         let mut s = TcpStream::connect(addr).expect("connect to launcher");
-        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(
+            req.replace(
+                "Host: 127.0.0.1\r\n",
+                &format!("Host: {addr}\r\nOrigin: http://{addr}\r\n"),
+            )
+            .as_bytes(),
+        )
+        .unwrap();
         s.flush().unwrap();
         let mut resp = String::new();
         s.read_to_string(&mut resp).unwrap();
@@ -1319,11 +1250,56 @@ mod tests {
         assert!(allowed.contains("\"passed\":false"));
         assert!(allowed.contains("\"bundle_root\""));
 
+        for req in [
+            "GET / HTTP/1.1\r\nHost: foreign.test\r\n\r\n".to_string(),
+            format!("POST /api/setup-steam HTTP/1.1\r\nHost: {}\r\nOrigin: http://foreign.test\r\nX-PF-Token: {}\r\n\r\n",srv.addr,srv.token),
+        ] {
+            assert!(http_req(srv.addr,&req).contains("403 Forbidden"));
+        }
+        for key in ["target", "dir", "out", "dest", "path"] {
+            let body = format!(r#"{{"{key}":"\u002d-option"}}"#);
+            let req = format!("POST /api/convert HTTP/1.1\r\nHost: 127.0.0.1\r\nX-PF-Token: {}\r\nContent-Length: {}\r\n\r\n{}",srv.token,body.len(),body);
+            assert!(http_req(srv.addr, &req).contains("400 Bad Request"));
+        }
+        let mut jobs = srv.state.jobs.lock().unwrap();
+        jobs.push(JobEntry {
+            id: 99,
+            title: String::new(),
+            command_preview: String::new(),
+            status: JobStatus::Running,
+            exit_code: None,
+            logs: String::new(),
+            child_pid: None,
+            started_unix: 0,
+        });
+        drop(jobs);
+        assert!(spawn_pf_job(&srv.state, "duplicate", vec![]).is_none());
         srv.shutdown();
     }
 
     #[test]
+    fn launch_and_export_require_managed_paths() {
+        let tmp = crate::bundle_common::TempDirGuard::create_unique("launcher-paths").unwrap();
+        let root = tmp.path();
+        let app = default_apps_dir(root).join("Sample.app");
+        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(app.join("Contents/Resources")).unwrap();
+        assert!(!managed_app(root, &app));
+        fs::write(app.join("Contents/MacOS/port-runner"), "").unwrap();
+        fs::write(app.join("Contents/Resources/game.toml"), "").unwrap();
+        assert!(managed_app(root, &app));
+        assert!(!export_directory(&app, &app));
+        assert!(!export_directory(app.parent().unwrap(), &app));
+        assert!(!export_directory(Path::new("/"), &app));
+        assert!(export_directory(root, &app));
+        let other = root.join("Other.app");
+        std::os::unix::fs::symlink(&app, &other).unwrap();
+        assert!(!managed_app(root, &other));
+    }
+
+    #[test]
     fn flat_json_parser_handles_strings_escapes_and_booleans() {
+        assert_eq!(parse_flat_json(r#"{"a":"\u00e9\ud83d\ude80"}"#)["a"], "é🚀");
         let parsed = parse_flat_json(
             r#"{"target":"2357570","qr":true,"validate":false,"dir":"/tmp/My \"Game\"\\Dir"}"#,
         );

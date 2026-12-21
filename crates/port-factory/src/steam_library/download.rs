@@ -333,7 +333,11 @@ fn bundle_metadata(app: &Path) -> (String, String, String, usize) {
 
 /// Enumerate packaged `.app` bundles in `<workspace>/out/apps/` and `~/Games/PortFactory/Apps/`.
 pub fn list_packaged_bundles(workspace_root: &Path) -> Vec<PackagedBundleInfo> {
-    let mut dirs = vec![default_apps_dir(workspace_root), workspace_root.join("out/ios")];
+    list_packaged_bundles_in(workspace_root, Vec::new())
+}
+
+pub fn list_packaged_bundles_in(workspace_root: &Path, mut dirs: Vec<PathBuf>) -> Vec<PackagedBundleInfo> {
+    dirs.extend([default_apps_dir(workspace_root), workspace_root.join("out/ios")]);
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         let user_apps = home.join("Games/PortFactory/Apps");
         if user_apps.is_dir() && !dirs.contains(&user_apps) {
@@ -376,7 +380,7 @@ pub fn list_packaged_bundles(workspace_root: &Path) -> Vec<PackagedBundleInfo> {
                 "port-runner".to_string()
             } else if macos.join("aw2-loader").is_file() {
                 "aw2-loader".to_string()
-            } else if macos.join("port-factory").is_file() {
+            } else if macos.join("port-factory").is_file() || macos.join("ASPF").is_file() {
                 // Skip the Port Factory launcher bundle itself when listing ported game apps.
                 continue;
             } else {
@@ -511,6 +515,24 @@ fn df_volume_bytes(path: &Path) -> Option<(u64, u64)> {
 /// Verify and copy a self-contained `.app` bundle to an external SSD or target folder.
 /// Refuses to export a non-portable bundle unless `force == true`.
 pub fn export_app_bundle(app_path: &Path, dest: &Path, force: bool) -> Result<PathBuf> {
+    if app_path.extension().is_some_and(|e| e == "ipa")
+        || (app_path.join("Info.plist").is_file() && !app_path.join("Contents").exists())
+    {
+        let report = crate::ios_bundle::verify_ios_bundle(app_path)?;
+        anyhow::ensure!(report.ok(), "iOS verification failed: {:?}", report.issues);
+        anyhow::ensure!(dest.is_dir(), "choose a destination directory");
+        let name = app_path.file_name().context("missing bundle name")?;
+        let output = dest.join(name);
+        anyhow::ensure!(!output.try_exists()?, "destination already exists");
+        dxil_metal::precompiled::ensure_outside_bundle(app_path, &output)?;
+        let stage = crate::bundle_common::TempDirGuard::beside(&output)?;
+        let copy = stage.path().join(name);
+        let status = Command::new("/bin/cp").arg("-R").arg(app_path).arg(&copy).status()?;
+        anyhow::ensure!(status.success() && crate::ios_bundle::verify_ios_bundle(&copy)?.ok(),
+            "iOS export failed verification");
+        fs::rename(copy, &output)?;
+        return Ok(output);
+    }
     if !app_path.is_dir() {
         bail!("source bundle does not exist: {}", app_path.display());
     }

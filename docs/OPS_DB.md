@@ -142,8 +142,8 @@ cargo opsdb -- precompile-shaders /path/to/Game/
 ### Interactive Launcher, Steam Management & `.app` Packaging
 ```sh
 # Launch the interactive local web UI (download Steam games, convert to .app, verify, copy to SSD)
-cargo opsdb -- launcher
-cargo opsdb -- launcher-app                          # builds double-clickable out/apps/Port Factory.app
+cargo opsdb -- launcher                              # development-only loopback web UI
+cargo opsdb -- launcher-app                          # builds double-clickable out/apps/ASPF.app
 
 # CLI workflow: install native ARM64 DepotDownloader, download/repair Win64 Steam depot, port to .app
 cargo opsdb -- steam-setup
@@ -171,6 +171,48 @@ cargo opsdb -- ios-bundle /path/to/Game --out out/ios/Game.ipa --target device -
 cargo opsdb -- optimize-assets /path/to/Game --out /path/to/Game_Optimized \
   --manifest games/alan-wake-2/game.toml --profile compact --dry-run
 ```
+
+### ASPF for macOS
+
+ASPF is a native SwiftUI front end for Apple Silicon on macOS 27 or later.
+The developer build uses SwiftPM, Xcode and the Runtime SDK builder below.
+
+```sh
+scripts/build_aspf_app.sh --build-runtime-sdk --out out/apps/ASPF.app
+# Reuse a trusted, previously built SDK
+scripts/build_aspf_app.sh --runtime-sdk out/Runtime --out out/apps/ASPF.app
+# Iterate on the UI without embedding the SDK
+scripts/build_aspf_app.sh --debug --skip-runtime --out out/dev/ASPF.app
+swift test --package-path macos/ASPF
+PORT_FACTORY_BIN="$PWD/out/Runtime/bin/port-factory" swift test --package-path macos/ASPF
+```
+
+`launcher-app` delegates to the first command from a checkout. The default signature is
+ad hoc. `--sign IDENTITY` signs the outer app only. Distribution requires signing
+nested tools first, rebuilding the SDK inventory, and notarizing the release.
+The app looks for Runtime in its resources, then the trusted folder chosen in
+Settings, then `PORT_RUNTIME_SDK`. Developers can instead set `PORT_FACTORY_BIN`.
+For the live Swift test use a CLI that belongs to a checkout or a verified SDK.
+
+Use Settings to check prerequisites and sign in. The Steam Web API key is optional
+and stored in Keychain. The Library can also inspect a standalone Windows folder.
+Build an unsealed Mac app to record shaders, then select its capture for sealed
+or iOS builds. The iOS device installer needs a signed device `.app`. An `.ipa`
+can be verified or exported. The Devices view reports matching profile dates,
+which can include expired profiles.
+
+`PORT_GAMES_DIR` overrides the managed storefront parent. Bundles default to
+`~/Games/PortFactory/Apps` in the SDK. Repeat `bundles --dir DIR --json`'s
+`--dir` option to include other output folders. For `steam-convert`, `ios-bundle`
+and `bundle-export`, `--json` returns a schema-v1 completion envelope with
+diagnostics on stderr. Use `estimate-storage --json` for the Mac payload
+and `ios-bundle --plan --json` for the device plan.
+
+One job runs at a time. Pending requests and history live in
+`~/Library/Application Support/PortFactory/jobs.json`. Interrupted work requires
+an explicit retry. Logs live in `~/Library/Logs/PortFactory/jobs`. Authentication
+is interactive and separate from job history. Clearing caches removes recorded
+shaders and AOT caches from app containers. Keep captures needed for future builds.
 
 ### Runtime SDK
 

@@ -2742,6 +2742,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["win32-rt"],
     },
     KnobSpec {
+        name: "PORT_GAMES_DIR",
+        aliases: &[],
+        kind: KnobType::Path,
+        default: "",
+        description: "Parent directory of managed Steam and Epic storefront installations.",
+        affects_aot_key: false,
+        crates: &["port-factory"],
+    },
+    KnobSpec {
         name: "PORT_GAME_DIR",
         aliases: &["AW2_GAME_DIR"],
         kind: KnobType::Path,

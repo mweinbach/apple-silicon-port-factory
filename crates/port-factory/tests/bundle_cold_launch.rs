@@ -1015,6 +1015,7 @@ fn runtime_sdk_off_checkout() {
             "-",
             "--out",
             "Mac.app",
+            "--json",
         ],
         true,
     );
@@ -1051,6 +1052,7 @@ fn runtime_sdk_off_checkout() {
             "--allow-adhoc",
             "--out",
             "Phone.app",
+            "--json",
         ],
         true,
     );

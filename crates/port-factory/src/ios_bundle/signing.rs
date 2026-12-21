@@ -15,6 +15,7 @@ pub struct Identity {
     pub sha1: String,
     pub name: String,
     pub team_ids: Vec<String>,
+    pub profile_expirations: Vec<String>,
 }
 
 fn parse_identities(text: &str) -> Vec<Identity> {
@@ -30,6 +31,7 @@ fn parse_identities(text: &str) -> Vec<Identity> {
                 sha1: sha.to_ascii_uppercase(),
                 name: name.into(),
                 team_ids: vec![],
+                profile_expirations: vec![],
             })
         })
         .collect()
@@ -57,8 +59,17 @@ pub fn identities() -> Result<Vec<Identity>> {
                 let Ok(p) = decode(&path) else { continue };
                 if let Some(team) = team_id(&p) {
                     for id in &mut ids {
-                        if has_cert(&p, &id.sha1) && !id.team_ids.iter().any(|s| s == team) {
+                        if !has_cert(&p, &id.sha1) {
+                            continue;
+                        }
+                        if !id.team_ids.iter().any(|s| s == team) {
                             id.team_ids.push(team.into());
+                        }
+                        if let Some(date) = p.get("ExpirationDate").and_then(Value::as_date) {
+                            let value = format!("{team} · {}", date.to_xml_format());
+                            if !id.profile_expirations.contains(&value) {
+                                id.profile_expirations.push(value);
+                            }
                         }
                     }
                 }

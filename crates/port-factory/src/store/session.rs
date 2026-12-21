@@ -56,7 +56,7 @@ pub fn directories(dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 pub fn downloads(store: &str) -> Vec<PathBuf> {
-    let parent = home().join("Games/PortFactory");
+    let parent = crate::runtime_sdk::env_path("PORT_GAMES_DIR").unwrap_or_else(|| home().join("Games/PortFactory"));
     let mut dirs = vec![parent.join(store)];
     if store == "steam" {
         let legacy = parent.join("Steam");

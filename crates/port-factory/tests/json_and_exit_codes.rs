@@ -603,3 +603,21 @@ fn capture_to_ios_plan_uses_v1_and_creates_no_product() {
         assert!(!out.exists());
     }
 }
+
+#[test]
+fn native_app_commands_use_schema_v1() {
+    let dir = unique_temp_dir("native");
+    let app = dir.join("Fixture.app");
+    std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+    std::fs::write(app.join("Contents/MacOS/port-runner"), "").unwrap();
+    let (code, report) = run_pf(&["bundles", "--dir", dir.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0);
+    let list = report.get("data").unwrap().get("bundles").unwrap().as_array().unwrap();
+    assert!(list.iter().any(|b| b.get("path").and_then(JsonValue::as_str) == app.to_str()));
+    for command in ["steam-convert", "ios-bundle", "bundle-export"] {
+        let (code, error) = run_pf(&[command, "--invalid-option", "--json"]);
+        assert_ne!(code, 0);
+        assert_eq!(error.get("command").and_then(JsonValue::as_str), Some(command));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

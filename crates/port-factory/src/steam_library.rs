@@ -46,7 +46,7 @@ pub use discovery::{
 };
 pub use download::{
     download_steam_game, export_app_bundle, find_depot_downloader, install_depot_downloader,
-    list_external_volumes, list_packaged_bundles, parse_depot_downloader_release_asset,
+    list_external_volumes, list_packaged_bundles, list_packaged_bundles_in, parse_depot_downloader_release_asset,
     port_steam_game, ExternalVolumeInfo, PackagedBundleInfo, SteamDownloadOptions,
     SteamPortOptions, SteamPortResult,
 };

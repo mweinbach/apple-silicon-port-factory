@@ -287,9 +287,7 @@ pub(super) fn dir_size_bytes_shallow_fast(dir: &Path) -> u64 {
 /// external drives), Heroic/Epic libraries, and Windows `steam.exe` on the host.
 pub fn scan_all_steam_libraries(workspace_root: &Path) -> Result<SteamLibraryScanReport> {
     let db = Win32Database::runtime(workspace_root)?;
-    let home = std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/Users/Shared"));
+    let home = std::env::home_dir().context("cannot locate home directory")?;
 
     let mut report = SteamLibraryScanReport::default();
     let mut seen_library_dirs = BTreeSet::new();

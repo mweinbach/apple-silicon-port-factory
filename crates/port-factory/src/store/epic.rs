@@ -71,6 +71,16 @@ impl Epic<'_> {
             _ => bail!("Legendary requires Windows or Mac"),
         }
     }
+    fn check_installation(&self) -> Result<()> {
+        let r = self.0.r;
+        if r.op != "download" {
+            if let Some(expected) = &r.out {
+                ensure!(self.current()["install_path"] == json!(expected),
+                    "selected installation does not match the active Legendary profile");
+            }
+        }
+        Ok(())
+    }
     fn current(&self) -> Value {
         read(&self.config().join("installed.json")).unwrap_or_default()[&self.0.r.id].clone()
     }
@@ -274,6 +284,7 @@ impl StoreBackend for Epic<'_> {
     }
     fn transfer(&self) -> Result<Value> {
         let r = self.0.r;
+        self.check_installation()?;
         let old = self.current();
         if r.op == "verify" {
             self.action(&["verify-game", &r.id])?;
@@ -365,6 +376,7 @@ impl StoreBackend for Epic<'_> {
     }
     fn uninstall(&self) -> Result<Value> {
         let r = self.0.r;
+        self.check_installation()?;
         ensure!(
             self.current()["install_path"].is_string(),
             "not registered with active Legendary profile"

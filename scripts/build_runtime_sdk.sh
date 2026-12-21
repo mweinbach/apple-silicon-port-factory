@@ -23,6 +23,12 @@ stage=$(mktemp -d "$(dirname "$dest")/.runtime.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 CDPATH='' cd "$(dirname "$0")/.."
 unset PORT_RUNTIME_SDK
+# Keep local Cargo paths and DWARF out of the shipped tools and static libraries.
+export CARGO_PROFILE_RELEASE_DEBUG=0
+for platform in DARWIN IOS IOS_SIM; do
+    key="CARGO_TARGET_AARCH64_APPLE_${platform}_RUSTFLAGS"
+    export "$key=$(printenv "$key" || true) --remap-path-prefix=$HOME=/build --remap-path-prefix=$PWD=/src"
+done
 export MACOSX_DEPLOYMENT_TARGET=27.0
 scripts/build_shader_kit.sh "$stage/bin"
 mkdir -p "$stage/lib/macos"
@@ -37,6 +43,10 @@ build_ios() {
 }
 if [ "$ios" = yes ]; then build_ios ios; fi
 if [ "$sim" = yes ]; then build_ios ios-sim; fi
+# Native dependencies and the toolchain can supply their own DWARF.
+for archive in "$stage"/lib/*/libport_loader.a; do
+    strip -S "$archive"
+done
 python3 -B - "$stage" <<'PY'
 import json, shutil, subprocess, sys
 from pathlib import Path

@@ -15,7 +15,7 @@ use port_factory::pso_prewarm::{
     format_pso_prewarm_report, run_pso_prewarm, PsoPrewarmOptions,
 };
 use port_factory::steam_library::{
-    export_app_bundle, format_bundle_verify_report, list_external_volumes, list_packaged_bundles,
+    export_app_bundle, format_bundle_verify_report, list_external_volumes,
     verify_app_bundle_with_options, VerifyBundleOptions,
 };
 use port_factory::storage_opt::{
@@ -440,7 +440,13 @@ pub fn cmd_ios_device(command: &str, args: &[String]) -> Result<i32> {
                         d.transport,d.tunnel,d.pairing,d.developer_mode,d.free_bytes);
                 }
             }
-            serde_json::json!({"devices":devices})
+            let mut data = serde_json::json!({"devices":devices});
+            for (i, d) in devices.iter().enumerate() {
+                data["devices"][i]["gpu_family"] = serde_json::json!(
+                    device::gpu_family(&d.product_type).map(|v| format!("Apple{}", v - 1000))
+                );
+            }
+            data
         }
         "ios-identities" => {
             let identities = signing::identities()?;
@@ -921,14 +927,17 @@ pub fn cmd_optimize_assets(args: &[String]) -> Result<i32> {
 
 pub fn cmd_bundles(args: &[String]) -> Result<i32> {
     let mut json = false;
-    for a in args {
-        match a.as_str() {
+    let mut dirs = Vec::new();
+    let mut cur = ArgCursor::new(args);
+    while let Some(a) = cur.next() {
+        match a {
+            "--dir" => dirs.push(cur.next_path_or_err("--dir requires DIR")?),
             "--json" => json = true,
             other => return Err(usage_err(format!("unknown bundles flag {other:?}"))),
         }
     }
     let root = workspace_root()?;
-    let bundles = list_packaged_bundles(&root);
+    let bundles = port_factory::steam_library::list_packaged_bundles_in(&root, dirs);
     let vols = list_external_volumes();
     if json {
         let data = bundles_list_data_json(&bundles, &vols);

@@ -90,7 +90,7 @@ pub fn cmd_launcher(args: &[String]) -> Result<i32> {
 
 pub fn cmd_launcher_app(args: &[String]) -> Result<i32> {
     let root = workspace_root()?;
-    let mut out_app = default_apps_dir(&root).join("Port Factory.app");
+    let mut out_app = default_apps_dir(&root).join("ASPF.app");
     let mut cur = ArgCursor::new(args);
     while let Some(a) = cur.next() {
         match a {
@@ -101,7 +101,7 @@ pub fn cmd_launcher_app(args: &[String]) -> Result<i32> {
         }
     }
     let built = build_launcher_app_bundle(&root, &out_app)?;
-    println!("Built interactive launcher app bundle: {}", built.display());
+    println!("Built native ASPF app: {}", built.display());
     println!(
         "Double-click it in Finder or run: open \"{}\"",
         built.display()

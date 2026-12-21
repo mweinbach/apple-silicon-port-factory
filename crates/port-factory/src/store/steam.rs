@@ -238,7 +238,7 @@ impl Steam<'_> {
                     .then_some(dir)
                 })
             })
-            .unwrap_or_else(|| lib::default_steam_downloads_dir().join(&r.id))
+            .unwrap_or_else(|| downloads("steam")[0].join(&r.id))
     }
     // Public PICS metadata mirror. No account identity or credentials are forwarded.
     fn metadata(&self) -> Result<Value> {
