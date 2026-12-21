@@ -178,6 +178,13 @@ impl Snapshot {
         }
     }
 
+    /// Iterate `(metal_buffer_slot, table_buffer)` for Metal 3 encoders that
+    /// bind argument-buffer `MTLBuffer`s directly instead of an
+    /// `MTL4ArgumentTable`.
+    pub fn table_buffers(&self) -> impl Iterator<Item = (u8, &Buffer)> {
+        self.tables.iter().map(|(&slot, buffer)| (slot, buffer))
+    }
+
     /// # Safety
     /// Use an argument table on the same device with space for the reflected
     /// slots. Bind the other resources independently. Synchronize all accesses,

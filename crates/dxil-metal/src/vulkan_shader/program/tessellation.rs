@@ -71,3 +71,33 @@ pub fn translate(stages: &[Stage<'_>]) -> Result<Translation> {
         interface: serde_json::to_value(interface).map_err(|e| invalid(e.to_string()))?,
     })
 }
+
+/// Translate the evaluation stage of a `[control, evaluation]` pair into a
+/// pure-compute Metal 4 kernel (`pf_tess_evaluate_cs_*`) that preserves Vulkan
+/// clip-space Y and packs selected `Position`/`Location(n)` outputs into the
+/// downstream `geometry` input record buffer.
+pub(crate) fn translate_evaluation_compute(stages: &[Stage<'_>]) -> Result<Translation> {
+    use Model::{TessellationControl as C, TessellationEvaluation as E};
+    let [c, e] = stages else {
+        return Err(unsupported(
+            "compute tessellation evaluation expects [control, evaluation]",
+        ));
+    };
+    if c.model != Some(C) || e.model != Some(E) {
+        return Err(unsupported(
+            "compute tessellation evaluation expects [control, evaluation]",
+        ));
+    }
+    let control = import::read(c)?;
+    let evaluation = import::read(e)?;
+    let modes = control.modes().merge(evaluation.modes())?;
+    let mut msl = String::from("#include <metal_stdlib>\n#include <simd/simd.h>\n");
+    let eval_layout = emit::stage_eval_compute(import::lower(evaluation, modes)?, &mut msl)?;
+    let eval_fn = eval_layout.compute_eval_function();
+    let interface = Interface::new(None, Some(eval_layout))?;
+    Ok(Translation {
+        msl,
+        functions: vec![eval_fn],
+        interface: serde_json::to_value(interface).map_err(|e| invalid(e.to_string()))?,
+    })
+}

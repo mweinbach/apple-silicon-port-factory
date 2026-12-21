@@ -218,6 +218,16 @@ impl StageLayout {
         }
     }
 
+    pub(crate) fn compute_eval_function(&self) -> Function {
+        let bytes = serde_json::to_vec(&(SCHEMA, "eval-compute/v1", self))
+            .expect("serializable stage layout");
+        let suffix = crate::hash::hash128(&bytes);
+        Function {
+            name: format!("pf_tess_evaluate_cs_{suffix:032x}"),
+            kind: FunctionKind::Kernel,
+        }
+    }
+
     pub fn input_slots(&self) -> u32 {
         point_slots(&self.inputs)
     }

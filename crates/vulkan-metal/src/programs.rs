@@ -86,6 +86,44 @@ pub struct TessellationPipelineData {
     pub raster: GraphicsRasterState,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TessGeomFieldMap {
+    pub src_slot: u32,
+    pub dst_word: u32,
+    pub lanes: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TessEvalParams {
+    pub coords_addr: u64,
+    pub field_map_addr: u64,
+    pub out_words_addr: u64,
+    pub vertex_count: u32,
+    pub dst_stride: u32,
+    pub field_count: u32,
+    pub _pad: u32,
+}
+
+pub struct TessGeomPipelineData {
+    pub vs_pso: ComputePipeline,
+    pub vs_iface: TessVertexInterface,
+    pub vs_meta: StageMetadata,
+    pub ctrl_pso: ComputePipeline,
+    pub eval_cs_pso: ComputePipeline,
+    pub tess_iface: tessellation::Interface,
+    pub expand_pso: ComputePipeline,
+    pub render_pso: Option<RenderPipeline>,
+    pub geom_iface: geometry::Interface,
+    pub field_map: Vec<TessGeomFieldMap>,
+    pub vertex_bindings: Vec<VulkanVertexBinding>,
+    pub vertex_attrs: Vec<VulkanVertexAttr>,
+    pub patch_control_points: u32,
+    pub raster: GraphicsRasterState,
+}
+
 pub struct RayPassData {
     pub raygen_group: u32,
     pub pso: ComputePipeline,
@@ -381,6 +419,161 @@ pub fn link_tessellation(
         .map_err(|e| format!("Vulkan tessellation evaluation PSO: {e}"))?;
 
     Ok((vs_pso, vs_iface, ctrl_pso, eval_pso, iface, fs_meta))
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn link_tess_geom(
+    dev: &Device,
+    cache: &PipelineCache,
+    recipe: &VulkanRecipe,
+    vs_prog: &CompiledShader,
+    tess_prog: &CompiledShader,
+    eval_cs_prog: &CompiledShader,
+    geom_prog: &CompiledShader,
+    sample_count: u8,
+    color_formats: &[u32],
+    blend: &[VulkanBlendAttachment],
+    alpha_to_coverage: bool,
+    rasterizer_discard: bool,
+) -> Result<
+    (
+        ComputePipeline,
+        TessVertexInterface,
+        ComputePipeline,
+        ComputePipeline,
+        tessellation::Interface,
+        ComputePipeline,
+        Option<RenderPipeline>,
+        geometry::Interface,
+        Vec<TessGeomFieldMap>,
+    ),
+    String,
+> {
+    let vs_meta_prog = vk_shader::validate_program_artifact(vs_prog).map_err(|e| e.to_string())?;
+    if vs_meta_prog.kind != vk_shader::VulkanProgramKind::TessVertex {
+        return Err("expected tess_vertex VulkanProgram artifact".into());
+    }
+    let vs_iface: TessVertexInterface = serde_json::from_str(&vs_meta_prog.interface_json)
+        .map_err(|e| format!("tess vertex interface: {e}"))?;
+
+    let (t_fns, t_iface_val, t_meta) = decode_program_parts(tess_prog)?;
+    if t_meta.kind != vk_shader::VulkanProgramKind::Tessellation {
+        return Err("expected tessellation VulkanProgram artifact".into());
+    }
+    let tess_iface = tessellation::Interface::parse(&t_iface_val).map_err(|e| e.to_string())?;
+    if tess_iface.functions() != t_fns {
+        return Err("tessellation function/layout mismatch".into());
+    }
+    let ctrl_fn = t_fns
+        .iter()
+        .find(|f| f.kind == FunctionKind::Kernel)
+        .ok_or("tessellation program missing control kernel")?;
+    let eval_layout = tess_iface
+        .evaluation
+        .as_ref()
+        .ok_or("tessellation program missing evaluation layout")?;
+    let _ = tess_iface.draw(1, 1).map_err(|e| e.to_string())?;
+
+    let (ec_fns, _ec_iface_val, ec_meta) = decode_program_parts(eval_cs_prog)?;
+    if ec_meta.kind != vk_shader::VulkanProgramKind::TessEvalCompute {
+        return Err("expected tess_eval_compute VulkanProgram artifact".into());
+    }
+    let eval_cs_fn = ec_fns
+        .iter()
+        .find(|f| f.kind == FunctionKind::Kernel)
+        .ok_or("compute tessellation evaluation program missing kernel")?;
+
+    let (expand_pso, render_pso, geom_iface) = link_geometry(
+        dev,
+        cache,
+        recipe,
+        geom_prog,
+        sample_count,
+        color_formats,
+        blend,
+        alpha_to_coverage,
+        rasterizer_discard,
+    )?;
+    if geom_iface.modes.input != geometry::Input::Triangles {
+        return Err(format!(
+            "combined tessellation + geometry requires Triangles geometry input (got {:?})",
+            geom_iface.modes.input
+        ));
+    }
+
+    let mut field_map = Vec::with_capacity(geom_iface.input.fields.len());
+    for (word_off, field) in &geom_iface.input.fields {
+        if field.scalar != geometry::Scalar::F32 {
+            return Err(format!(
+                "combined tessellation + geometry requires f32 TES->GS varyings (got {:?})",
+                field.scalar
+            ));
+        }
+        let src_slot = match field.semantic {
+            geometry::Semantic::Position => {
+                if field.lanes != 4 {
+                    return Err("TES->GS Position must have 4 components".into());
+                }
+                0u32
+            }
+            geometry::Semantic::Location(n) => {
+                let prod = eval_layout
+                    .outputs
+                    .iter()
+                    .find(|o| o.semantic == tessellation::Semantic::Location(n))
+                    .ok_or_else(|| format!("GS consumes Location({n}) not output by TES"))?;
+                if prod.components < field.lanes {
+                    return Err(format!(
+                        "TES Location({n}) has {} components but GS requires {}",
+                        prod.components, field.lanes
+                    ));
+                }
+                n + 1
+            }
+            other => {
+                return Err(format!(
+                    "unsupported TES->GS input semantic {other:?} in combined pipeline"
+                ));
+            }
+        };
+        field_map.push(TessGeomFieldMap {
+            src_slot,
+            dst_word: *word_off,
+            lanes: field.lanes,
+            _pad: 0,
+        });
+    }
+
+    let stage_list = [vs_prog, tess_prog, eval_cs_prog, geom_prog];
+    let vs_lib = exact_library(dev, vs_prog)?;
+    let vs_key = Some(sub_pipeline_key(recipe, &stage_list, "tess-vs", 0));
+    let vs_pso = cache
+        .compute_pipeline_from_function(vs_key, &*vs_lib, &vs_prog.function_name)
+        .map_err(|e| format!("Vulkan tess+geom vertex PSO: {e}"))?;
+
+    let tess_lib = exact_library(dev, tess_prog)?;
+    let ctrl_key = Some(sub_pipeline_key(recipe, &stage_list, "tess-cs", 0));
+    let ctrl_pso = cache
+        .compute_pipeline_from_function(ctrl_key, &*tess_lib, &ctrl_fn.name)
+        .map_err(|e| format!("Vulkan tess+geom control PSO: {e}"))?;
+
+    let eval_lib = exact_library(dev, eval_cs_prog)?;
+    let eval_key = Some(sub_pipeline_key(recipe, &stage_list, "tess-es-cs", 0));
+    let eval_cs_pso = cache
+        .compute_pipeline_from_function(eval_key, &*eval_lib, &eval_cs_fn.name)
+        .map_err(|e| format!("Vulkan tess+geom evaluation compute PSO: {e}"))?;
+
+    Ok((
+        vs_pso,
+        vs_iface,
+        ctrl_pso,
+        eval_cs_pso,
+        tess_iface,
+        expand_pso,
+        render_pso,
+        geom_iface,
+        field_map,
+    ))
 }
 
 pub fn link_ray_tracing(

@@ -255,6 +255,58 @@ impl VkQueueObj {
                             });
                             mtl3_res.map(|_| ())
                         }
+
+                        fn flush_and_wait(
+                            &mut self,
+                            cb: &mut Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+                            scratch_residency: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
+                            keep: &mut SubmissionKeepAlive,
+                        ) -> Result<(), String> {
+                            if let Some(ref r) = scratch_residency {
+                                cb.useResidencySet(r);
+                            }
+                            cb.endCommandBuffer();
+                            let seq = self.q.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                            self.q.dev.with_committed_residency(|| {
+                                let opts = MTL4CommitOptions::new();
+                                #[cfg(target_os = "ios")]
+                                let _submission = metal_core::lifecycle::enter();
+                                #[cfg(target_os = "ios")]
+                                metal_core::lifecycle::track(&opts);
+                                let mut ptr = NonNull::from(&**cb);
+                                unsafe {
+                                    self.q.mtl.commit_count_options(
+                                        NonNull::from(&mut ptr),
+                                        1,
+                                        &opts,
+                                    );
+                                }
+                            });
+                            for qp in &keep.query_pools {
+                                qp.note_submit(&self.q.timeline, seq);
+                            }
+                            self.q.timeline.signal_gpu(&self.q.mtl, seq);
+                            let _ = self.q.timeline.wait_cpu(seq, u64::MAX);
+                            let new_alloc = self.q.acquire_allocator()?;
+                            let new_cb = self
+                                .q
+                                .dev
+                                .dev
+                                .newCommandBuffer()
+                                .ok_or("failed to create Metal 4 command buffer")?;
+                            new_cb.beginCommandBufferWithAllocator(&new_alloc);
+                            let old_alloc = std::mem::replace(&mut self.allocator, new_alloc);
+                            let old_cb = std::mem::replace(cb, new_cb);
+                            let mut old_keep = std::mem::take(keep);
+                            old_keep.residency = scratch_residency;
+                            self.q.in_flight.lock().unwrap().push_back(InFlight {
+                                seq,
+                                allocator: old_alloc,
+                                _cb: old_cb,
+                                _keep: old_keep,
+                            });
+                            Ok(())
+                        }
                     }
                     let mut bridge = Bridge { q: self, allocator };
                     if let Err(e) = replay_into_metal(

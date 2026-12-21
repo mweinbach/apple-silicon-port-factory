@@ -27,25 +27,38 @@
 > 1024-threadgroup mesh-grid limit, 16368 B payload after 16-byte grid dims,
 > and GPU-clamped `StorageModePrivate` `vkCmdDrawMeshTasksIndirectCountEXT`;
 > the standalone `vulkan-mesh/v1` API remains strict), and linked multi-stage
-> Vulkan pipelines (`VulkanRecipe::{Geometry, Tessellation, RayTracing}` via
-> `NativeBindings::VulkanProgram`): geometry shaders (`VS + GS + FS?` with GPU
-> vertex unpacking and indirect draws), tessellation shaders (`VS + TCS + TES + FS?`
-> with Naga VS-to-compute lowering, dynamic `vkCmdSetPatchControlPointsEXT`, and
-> an `MTLSharedEvent`-synchronized Metal 3 `MTLRenderCommandEncoder::drawPatches`
-> pass since Metal 4 omits fixed-function patch tessellation), and
+> Vulkan pipelines (`VulkanRecipe::{Geometry, Tessellation, TessellationGeometry,
+> RayTracing}` via `NativeBindings::VulkanProgram`): geometry shaders
+> (`VS + GS + FS?` with GPU vertex unpacking and indirect draws), tessellation
+> shaders (`VS + TCS + TES + FS?` with Naga VS-to-compute lowering, dynamic
+> `vkCmdSetPatchControlPointsEXT`, fragment descriptor arrays bound through
+> `MTLResidencySet`s, and an `MTLSharedEvent`-synchronized Metal 3
+> `MTLRenderCommandEncoder::drawPatches` pass since Metal 4 omits fixed-function
+> patch tessellation), combined tessellation + geometry pipelines
+> (`VS + TCS + TES + GS + FS?`, executed purely on Metal 4 via `equal_spacing`
+> triangle/quad GPU tessellation, a compute `pf_tess_evaluate_cs_*` evaluation
+> kernel preserving Vulkan clip-space Y, and downstream `[G, F?]` expansion), and
 > `VK_KHR_ray_tracing_pipeline` (`vkCreateRayTracingPipelinesKHR`,
 > `vkGetRayTracingShaderGroupHandlesKHR`, `vkCmdTraceRaysKHR`, and
 > `vkCmdTraceRaysIndirectKHR` including `StorageModePrivate` SBTs and indirect
-> buffers). Remaining honest limits: `VK_QUERY_TYPE_PIPELINE_STATISTICS` stays
-> rejected (`pipelineStatisticsQuery = VK_FALSE`, returns
-> `VK_ERROR_FEATURE_NOT_PRESENT` because Metal 4 `MTL4CounterHeapType` exposes
-> only timestamp counters), `sparseResidencyNonResidentStrict` stays `VK_FALSE`
-> (matching `dxil-metal`'s `sparse_texture_v1` non-strict contract and
-> intra-kernel placement-sparse buffer store-to-load forwarding), combined
-> tessellation + geometry in one pipeline is rejected, tessellation fragment
-> descriptor arrays are rejected on the Metal 3 patch encoder, and linked
-> GS/TS/RT stages remain subject to the `dxil-metal::vulkan_shader::program`
-> compiler subsets. The `PORT_VULKAN_SHADER_MODE` options below apply only to
+> buffers). `VK_QUERY_TYPE_PIPELINE_STATISTICS` supports the 9 exact
+> GPU/draw-observable core counters (`0x073F`: `IA_VERTICES`, `IA_PRIMITIVES`,
+> `VS_INVOCATIONS`, `GS_INVOCATIONS`, `GS_PRIMITIVES`, `CLIPPING_INVOCATIONS`
+> for non-mesh draws, `TCS_PATCHES`, `TES_INVOCATIONS`, and `CS_INVOCATIONS`
+> across direct/indirect draws, dispatches, GS, TS, and TS+GS) and rejects
+> `CLIPPING_PRIMITIVES_BIT` (bit 6), `FRAGMENT_SHADER_INVOCATIONS_BIT` (bit 7),
+> and unknown bits with `VK_ERROR_FEATURE_NOT_PRESENT`. Remaining honest limits:
+> `pipelineStatisticsQuery` stays `VK_FALSE` (Vulkan requires all 11 core bits
+> when advertised, and Apple Silicon exposes no `MTLCommonCounterSetStatistic` —
+> only `GPUTimestamp` — and `MTL4CounterHeapType` exposes only `Invalid` and
+> `Timestamp`), `sparseResidencyNonResidentStrict` stays `VK_FALSE` (matching
+> `dxil-metal`'s `sparse_texture_v1` non-strict contract; on Apple Silicon,
+> same-kernel non-`coherent(device)` writes to unmapped placement-sparse
+> `MTLBuffer` pages — including `volatile` + device fence — still store-to-load
+> forward, while `coherent(device)` and `atomic_*` read `0`), and individual
+> linked GS/TS/RT stages remain subject to the `dxil-metal::vulkan_shader::program`
+> `v1` compiler subsets (plus Metal 4's 1024-threadgroup mesh-grid and 16368 B
+> task-payload hardware ceilings). The `PORT_VULKAN_SHADER_MODE` options below apply only to
 > the optional external MoltenVK driver path.
 
 The Windows `vulkan-1.dll` bridge can process the guest's own SPIR-V at

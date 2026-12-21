@@ -425,10 +425,15 @@ impl Wrapper {
         out: &mut String,
         layout: &StageLayout,
         control: bool,
+        compute_eval: bool,
         parallel: bool,
         ns: &str,
     ) {
-        let function = layout.function(control).name;
+        let function = if compute_eval {
+            layout.compute_eval_function().name
+        } else {
+            layout.function(control).name
+        };
         let mut params = vec![format!("constant uint* state [[buffer({STATE})]]")];
         if control {
             out.push_str(include_str!("factors.metal"));
@@ -442,6 +447,21 @@ impl Wrapper {
                 params.push("uint lane [[thread_index_in_threadgroup]]".into());
             }
             write!(out, "\nkernel void {function}").unwrap();
+        } else if compute_eval {
+            out.push_str(
+                "\nstruct PfEvalParams {\n    ulong coords_addr;\n    ulong field_map_addr;\n    ulong out_words_addr;\n    uint vertex_count;\n    uint dst_stride;\n    uint field_count;\n    uint _pad;\n};\nstruct PfEvalFieldMap {\n    uint src_slot;\n    uint dst_word;\n    uint lanes;\n    uint _pad;\n};\nstruct PfEvaluated {\n    float4 position;\n",
+            );
+            for f in &layout.outputs {
+                if let Semantic::Location(n) = f.semantic {
+                    writeln!(out, "    {} loc{n};", vector(f.components)).unwrap();
+                }
+            }
+            write!(out, "}};\nkernel void {function}").unwrap();
+            params.extend([
+                format!("constant PfEvalParams& pf_ep [[buffer({VERTICES})]]"),
+                format!("device const float4* patches [[buffer({PATCHES})]]"),
+                "uint pf_gid [[thread_position_in_grid]]".into(),
+            ]);
         } else {
             let (patch, coord) = match layout.modes.domain.unwrap() {
                 Domain::Triangle => ("triangle", "float3"),
@@ -462,6 +482,15 @@ impl Wrapper {
         }
         params.extend(self.params.iter().cloned());
         writeln!(out, "(\n    {}\n) {{", params.join(",\n    ")).unwrap();
+        if compute_eval {
+            out.push_str("    if (pf_gid >= pf_ep.vertex_count) return;\n");
+            out.push_str("    float4 pf_tc = reinterpret_cast<device const float4*>(pf_ep.coords_addr)[pf_gid];\n");
+            out.push_str("    uint pid = as_type<uint>(pf_tc.w);\n");
+            match layout.modes.domain.unwrap() {
+                Domain::Triangle => out.push_str("    float3 coord = pf_tc.xyz;\n"),
+                Domain::Quad => out.push_str("    float2 coord = pf_tc.xy;\n"),
+            }
+        }
         writeln!(
             out,
             "    uint count = state[{}];",
@@ -513,6 +542,25 @@ impl Wrapper {
             out.push_str(
                 "    pfFactors(factors, pid, state[4], patches[base], patches[base + 1].xy);\n}\n",
             );
+        } else if compute_eval {
+            // Preserve Vulkan clip-space Y; downstream geometry fetch negates Y itself.
+            out.push_str(
+                "    device uint* pf_dst = reinterpret_cast<device uint*>(pf_ep.out_words_addr) + ulong(pf_gid) * ulong(pf_ep.dst_stride);\n    device const PfEvalFieldMap* pf_fm = reinterpret_cast<device const PfEvalFieldMap*>(pf_ep.field_map_addr);\n    for (uint pf_i = 0u; pf_i < pf_ep.field_count; ++pf_i) {\n        PfEvalFieldMap pf_m = pf_fm[pf_i];\n        float4 pf_v = float4(0.0f);\n        switch (pf_m.src_slot) {\n            case 0u: pf_v = result.position; break;\n",
+            );
+            for f in &layout.outputs {
+                if let Semantic::Location(n) = f.semantic {
+                    let expr = match f.components {
+                        1 => format!("float4(result.loc{n}, 0.0f, 0.0f, 0.0f)"),
+                        2 => format!("float4(result.loc{n}, 0.0f, 0.0f)"),
+                        3 => format!("float4(result.loc{n}, 0.0f)"),
+                        _ => format!("result.loc{n}"),
+                    };
+                    writeln!(out, "            case {}u: pf_v = {expr}; break;", n + 1).unwrap();
+                }
+            }
+            out.push_str(
+                "            default: break;\n        }\n        for (uint pf_k = 0u; pf_k < pf_m.lanes && pf_k < 4u; ++pf_k) {\n            pf_dst[pf_m.dst_word + pf_k] = as_type<uint>(pf_v[pf_k]);\n        }\n    }\n}\n",
+            );
         } else {
             out.push_str("    result.position.y = -result.position.y;\n    return result;\n}\n");
         }
@@ -520,6 +568,19 @@ impl Wrapper {
 }
 
 pub(super) fn stage(body: import::Body, control: bool, out: &mut String) -> Result<StageLayout> {
+    stage_with_mode(body, control, false, out)
+}
+
+pub(super) fn stage_eval_compute(body: import::Body, out: &mut String) -> Result<StageLayout> {
+    stage_with_mode(body, false, true, out)
+}
+
+fn stage_with_mode(
+    body: import::Body,
+    control: bool,
+    compute_eval: bool,
+    out: &mut String,
+) -> Result<StageLayout> {
     let ns = if control { "pfControl" } else { "pfEvaluation" };
     let import::Body {
         bytes,
@@ -627,6 +688,6 @@ pub(super) fn stage(body: import::Body, control: bool, out: &mut String) -> Resu
         }
     }
     writeln!(out, "{}\n}}", wrapper.checks).unwrap();
-    wrapper.write(out, &layout, control, parallel, ns);
+    wrapper.write(out, &layout, control, compute_eval, parallel, ns);
     Ok(layout)
 }

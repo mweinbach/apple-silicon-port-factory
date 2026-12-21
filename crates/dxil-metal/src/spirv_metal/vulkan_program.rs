@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const TESS_VS_PARAMS_SLOT: u8 = 26;
 pub const TESS_VS_IN_SLOT: u8 = 27;
 pub const TESS_VS_OUT_SLOT: u8 = 28;
+pub const TESS_EVAL_PARAMS_SLOT: usize = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -38,6 +39,7 @@ pub enum VulkanProgramKind {
     Tessellation = 2,
     RayTracing = 3,
     TessVertex = 4,
+    TessEvalCompute = 5,
 }
 
 impl VulkanProgramKind {
@@ -47,6 +49,7 @@ impl VulkanProgramKind {
             2 => Ok(Self::Tessellation),
             3 => Ok(Self::RayTracing),
             4 => Ok(Self::TessVertex),
+            5 => Ok(Self::TessEvalCompute),
             _ => Err(invalid(format!("unknown Vulkan program kind {v}"))),
         }
     }
@@ -57,12 +60,15 @@ impl VulkanProgramKind {
             Self::Tessellation => "tessellation",
             Self::RayTracing => "ray_tracing",
             Self::TessVertex => "tess_vertex",
+            Self::TessEvalCompute => "tess_eval_compute",
         }
     }
 
     pub fn artifact_stage(self) -> ShaderStage {
         match self {
-            Self::Geometry | Self::RayTracing | Self::TessVertex => ShaderStage::Compute,
+            Self::Geometry | Self::RayTracing | Self::TessVertex | Self::TessEvalCompute => {
+                ShaderStage::Compute
+            }
             Self::Tessellation => ShaderStage::Vertex,
         }
     }
@@ -265,7 +271,10 @@ pub(crate) fn compile_program_in_namespace(
                 },
             )
         }
-        VulkanProgramKind::Geometry | VulkanProgramKind::Tessellation | VulkanProgramKind::RayTracing => {
+        VulkanProgramKind::Geometry
+        | VulkanProgramKind::Tessellation
+        | VulkanProgramKind::TessEvalCompute
+        | VulkanProgramKind::RayTracing => {
             let decoded: Vec<Vec<u32>> = stages
                 .iter()
                 .map(|s| read_words(s.spirv))
@@ -284,6 +293,9 @@ pub(crate) fn compile_program_in_namespace(
             let translated = match kind {
                 VulkanProgramKind::Geometry => program::geometry::translate(&pstages),
                 VulkanProgramKind::Tessellation => program::tessellation::translate(&pstages),
+                VulkanProgramKind::TessEvalCompute => {
+                    program::tessellation::translate_evaluation_compute(&pstages)
+                }
                 VulkanProgramKind::RayTracing => {
                     let g = ray_groups.ok_or_else(|| invalid("missing ray tracing groups"))?;
                     program::ray::translate_groups(&pstages, g)
@@ -298,11 +310,15 @@ pub(crate) fn compile_program_in_namespace(
                 .name
                 .clone();
             let info = match kind {
-                VulkanProgramKind::Geometry | VulkanProgramKind::RayTracing => {
-                    crate::StageInfo::Compute {
-                        threadgroup_size: [1, 1, 1],
-                    }
-                }
+                VulkanProgramKind::Geometry
+                | VulkanProgramKind::RayTracing
+                | VulkanProgramKind::TessEvalCompute => crate::StageInfo::Compute {
+                    threadgroup_size: if kind == VulkanProgramKind::TessEvalCompute {
+                        [64, 1, 1]
+                    } else {
+                        [1, 1, 1]
+                    },
+                },
                 VulkanProgramKind::Tessellation => crate::StageInfo::Vertex {
                     instance_id_index: -1,
                     vertex_id_index: -1,

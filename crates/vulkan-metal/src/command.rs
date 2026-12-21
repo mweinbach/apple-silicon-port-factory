@@ -9,7 +9,9 @@
 
 use crate::blit::{
     self, struct_bytes, BlitParams, ClampMeshIndirectParams, PatchRayIndirectParams,
-    RtInstancesParams, SampleKind, SrcDim, UnpackAttr, UnpackVertsParams, YcbcrParams,
+    PstatsConstParams, PstatsGeomParams, PstatsIndirectDispatchParams, PstatsIndirectDrawParams,
+    PstatsTessParams, RtInstancesParams, SampleKind, SrcDim, TessCountParams, TessEmitParams,
+    UnpackAttr, UnpackVertsParams, YcbcrParams,
 };
 use crate::descriptor::{DescriptorValue, VkDescriptorSetObj};
 use crate::format::*;
@@ -17,8 +19,11 @@ use crate::pipeline::{
     ComputePipelineData, DepthStencilCfg, GraphicsPipelineData, GraphicsRasterState,
     MeshPipelineData, VkFramebufferObj, VkPipelineObj, VkRenderPassObj,
 };
-use crate::programs::{self, GeometryPipelineData, RayTracingPipelineData, TessellationPipelineData, RAY_GROUP_HANDLE_SIZE, RAY_HANDLE_MAGIC};
-use crate::query::{QueryBacking, VkQueryPoolObj};
+use crate::programs::{
+    self, GeometryPipelineData, RayTracingPipelineData, TessEvalParams, TessGeomPipelineData,
+    TessellationPipelineData, RAY_GROUP_HANDLE_SIZE, RAY_HANDLE_MAGIC,
+};
+use crate::query::{QueryBacking, VkQueryPoolObj, PIPELINE_STAT_SLOTS};
 use crate::raytracing::{self, PreparedBuild, RecordedAsBuild, VkAccelerationStructureObj};
 use crate::resource::{VkBufferObj, VkImageObj, VkImageViewObj, VkSamplerObj};
 use crate::sync::VkEventObj;
@@ -26,8 +31,8 @@ use crate::vk::*;
 use dxil_metal::pso_manifest::{VulkanVertexAttr, VulkanVertexBinding};
 use dxil_metal::spirv_metal::extensions::arrays;
 use dxil_metal::spirv_metal::vulkan::{
-    self as vk_shader, ResourceKind, StageMetadata, TESS_VS_IN_SLOT, TESS_VS_OUT_SLOT,
-    TESS_VS_PARAMS_SLOT,
+    self as vk_shader, ResourceKind, StageMetadata, TESS_EVAL_PARAMS_SLOT, TESS_VS_IN_SLOT,
+    TESS_VS_OUT_SLOT, TESS_VS_PARAMS_SLOT,
 };
 use dxil_metal::vulkan_shader::program::{geometry as vk_geom, ray as vk_ray, tessellation as vk_tess};
 use metal_core::Device;
@@ -604,6 +609,42 @@ pub trait Mtl3Bridge {
         keep: &mut SubmissionKeepAlive,
         run: &mut dyn FnMut(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), String>,
     ) -> Result<(), String>;
+
+    fn flush_and_wait(
+        &mut self,
+        cb: &mut Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+        scratch_residency: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
+        keep: &mut SubmissionKeepAlive,
+    ) -> Result<(), String>;
+}
+
+enum PstatOp {
+    Const {
+        dst: u64,
+        deltas: [u64; 11],
+    },
+    IndirectDraw {
+        dst: u64,
+        src: u64,
+        draw_count: u32,
+        stride: u32,
+        topology: u32,
+        clip: bool,
+    },
+    GeomPrims {
+        dst: u64,
+        draw_addr: u64,
+        threads: u32,
+        out_arity: u32,
+        clip: bool,
+    },
+    Tess {
+        dst: u64,
+        factors_addr: u64,
+        patch_count: u32,
+        is_quad: bool,
+        clip: bool,
+    },
 }
 
 struct Encoder<'a> {
@@ -629,9 +670,11 @@ struct Encoder<'a> {
     has_depth_att: bool,
     has_stencil_att: bool,
     active_vis_chunk: Option<(usize, usize)>,
+    active_pstats: Option<(Arc<VkQueryPoolObj>, u32)>,
     encoder_had_ts: bool,
     render_ts_count: u32,
     pending_ts_resolves: Vec<(Arc<VkQueryPoolObj>, u32)>,
+    pending_pstat_ops: Vec<PstatOp>,
     pending_avail: Vec<(Arc<VkQueryPoolObj>, u32)>,
     resolved_ycbcr: HashSet<usize>,
 }
@@ -1044,8 +1087,68 @@ impl<'a> Encoder<'a> {
         }
     }
 
+    fn active_pstats_addr(&self) -> Option<(u32, u64)> {
+        let (pool, query) = self.active_pstats.as_ref()?;
+        let (mask, results, off) = pool.pipeline_stats_slot(*query)?;
+        Some((mask, results.gpuAddress().wrapping_add(off as u64)))
+    }
+
+    fn record_pstat_const(&mut self, deltas: [u64; 11]) {
+        let Some((mask, dst)) = self.active_pstats_addr() else {
+            return;
+        };
+        if mask == 0 || deltas.iter().all(|&v| v == 0) {
+            return;
+        }
+        if let Some(PstatOp::Const {
+            dst: prev_dst,
+            deltas: prev,
+        }) = self.pending_pstat_ops.last_mut()
+        {
+            if *prev_dst == dst {
+                for (a, b) in prev.iter_mut().zip(deltas) {
+                    *a = a.wrapping_add(b);
+                }
+                return;
+            }
+        }
+        self.pending_pstat_ops.push(PstatOp::Const { dst, deltas });
+    }
+
+    fn current_graphics_topology_and_discard(&self) -> Option<(u32, bool)> {
+        let VkPipelineObj::Graphics(ref g) = *self.graphics_pipe.as_deref()? else {
+            return None;
+        };
+        let topology = if g.raster.dynamic_mask & DYN_PRIMITIVE_TOPOLOGY != 0 {
+            self.dyn_state.topology.unwrap_or(g.topology)
+        } else {
+            g.topology
+        };
+        let discard = if g.raster.dynamic_mask & DYN_RASTERIZER_DISCARD_ENABLE != 0 {
+            self.dyn_state
+                .rasterizer_discard
+                .unwrap_or(g.raster.rasterizer_discard)
+        } else {
+            g.raster.rasterizer_discard
+        };
+        Some((topology, discard))
+    }
+
+    fn compute_dispatch_barrier(&self) {
+        if let ActiveEncoder::Compute(ref e) = self.enc {
+            e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                MTLStages::Dispatch,
+                MTLStages::Dispatch,
+                MTL4VisibilityOptions::Device,
+            );
+        }
+    }
+
     fn flush_pending_queries(&mut self) -> Result<(), String> {
-        if self.pending_ts_resolves.is_empty() && self.pending_avail.is_empty() {
+        if self.pending_ts_resolves.is_empty()
+            && self.pending_pstat_ops.is_empty()
+            && self.pending_avail.is_empty()
+        {
             return Ok(());
         }
         debug_assert!(matches!(self.enc, ActiveEncoder::None));
@@ -1071,6 +1174,82 @@ impl<'a> Encoder<'a> {
             }
         }
         if !resolves.is_empty() {
+            self.pending_queue_barrier = true;
+        }
+        let pstat_ops = std::mem::take(&mut self.pending_pstat_ops);
+        if !pstat_ops.is_empty() {
+            for op in pstat_ops {
+                match op {
+                    PstatOp::Const { dst, deltas } => {
+                        let p = PstatsConstParams { dst, d: deltas };
+                        self.dispatch_util_1d("vk_pstats_add_const", struct_bytes(&p), 1)?;
+                    }
+                    PstatOp::IndirectDraw {
+                        dst,
+                        src,
+                        draw_count,
+                        stride,
+                        topology,
+                        clip,
+                    } => {
+                        let p = PstatsIndirectDrawParams {
+                            dst,
+                            src,
+                            draw_count,
+                            stride,
+                            topology,
+                            clip: u32::from(clip),
+                        };
+                        self.dispatch_util_1d(
+                            "vk_pstats_add_indirect_draw",
+                            struct_bytes(&p),
+                            1,
+                        )?;
+                    }
+                    PstatOp::GeomPrims {
+                        dst,
+                        draw_addr,
+                        threads,
+                        out_arity,
+                        clip,
+                    } => {
+                        let p = PstatsGeomParams {
+                            dst,
+                            draw_addr,
+                            threads,
+                            out_arity,
+                            clip: u32::from(clip),
+                            _pad: 0,
+                        };
+                        self.dispatch_util_1d("vk_pstats_add_geom_prims", struct_bytes(&p), 1)?;
+                    }
+                    PstatOp::Tess {
+                        dst,
+                        factors_addr,
+                        patch_count,
+                        is_quad,
+                        clip,
+                    } => {
+                        let p = PstatsTessParams {
+                            dst,
+                            factors_addr,
+                            patch_count,
+                            is_quad: u32::from(is_quad),
+                            clip: u32::from(clip),
+                            _pad: 0,
+                        };
+                        self.dispatch_util_1d("vk_pstats_add_tess", struct_bytes(&p), 1)?;
+                    }
+                }
+                self.compute_dispatch_barrier();
+            }
+            if let ActiveEncoder::Compute(ref e) = self.enc {
+                e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                    MTLStages::Dispatch,
+                    MTLStages::Blit,
+                    MTL4VisibilityOptions::Device,
+                );
+            }
             self.pending_queue_barrier = true;
         }
         let avail = std::mem::take(&mut self.pending_avail);
@@ -1408,6 +1587,102 @@ impl<'a> Encoder<'a> {
         Ok(())
     }
 
+    fn build_descriptor_array_snapshot(
+        &mut self,
+        da: &arrays::DescriptorArrays,
+        is_compute: bool,
+        sizes: &mut [u32],
+    ) -> Result<arrays::metal::Snapshot, String> {
+        let snapshot = {
+            let desc_state = if is_compute {
+                &self.compute_desc
+            } else {
+                &self.graphics_desc
+            };
+            let mut keys = BTreeSet::new();
+            for t in &da.tables {
+                keys.insert((t.set, t.binding));
+            }
+            let mut storage: Vec<(u32, u32, u32, Vec<arrays::metal::Descriptor<'_>>)> =
+                Vec::with_capacity(keys.len());
+            for (set_idx, binding_idx) in keys {
+                let bs = desc_state
+                    .sets
+                    .get(&set_idx)
+                    .ok_or_else(|| format!("descriptor array missing bound set {set_idx}"))?;
+                let layout_count = bs.set.layout_count(binding_idx);
+                let alloc_count = bs.set.allocated_count(binding_idx);
+                let dyn_off = desc_state
+                    .dynamic_offsets
+                    .get(&(set_idx, binding_idx))
+                    .copied()
+                    .unwrap_or(0);
+                let mut elems = Vec::with_capacity(alloc_count as usize);
+                for elem in 0..alloc_count {
+                    let d = match bs.entries.get(&(binding_idx, elem)) {
+                        Some(DescriptorValue::Buffer {
+                            buffer,
+                            offset,
+                            range,
+                        }) => {
+                            let bound = buffer
+                                .binding()
+                                .ok_or("unbound VkBuffer referenced in descriptor array")?;
+                            let total_off = offset.saturating_add(dyn_off);
+                            let visible = if *range == VK_WHOLE_SIZE {
+                                buffer.size.saturating_sub(total_off)
+                            } else {
+                                (*range).min(buffer.size.saturating_sub(total_off))
+                            };
+                            arrays::metal::Descriptor::Buffer {
+                                resource: &bound.mtl,
+                                offset: (bound.offset + total_off) as usize,
+                                range: visible as usize,
+                            }
+                        }
+                        Some(DescriptorValue::Image {
+                            view: Some(v),
+                            sampler: Some(s),
+                        }) => arrays::metal::Descriptor::Combined(&v.texture, &s.array),
+                        Some(DescriptorValue::Image {
+                            view: Some(v),
+                            sampler: None,
+                        }) => arrays::metal::Descriptor::Texture(&v.texture),
+                        Some(DescriptorValue::Image {
+                            view: None,
+                            sampler: Some(s),
+                        }) => arrays::metal::Descriptor::Sampler(&s.array),
+                        _ => arrays::metal::Descriptor::Unbound,
+                    };
+                    elems.push(d);
+                }
+                storage.push((set_idx, binding_idx, layout_count, elems));
+            }
+            let bindings: Vec<arrays::metal::Binding<'_>> = storage
+                .iter()
+                .map(|(set, binding, layout_count, elems)| arrays::metal::Binding {
+                    set: *set,
+                    binding: *binding,
+                    layout_count: *layout_count,
+                    elements: elems.as_slice(),
+                })
+                .collect();
+            da.snapshot_with_partially_bound(&self.dev.dev, &bindings, |s, b| {
+                desc_state
+                    .sets
+                    .get(&s)
+                    .is_some_and(|bs| bs.set.is_partially_bound(b))
+            })
+            .map_err(|e| format!("descriptor array snapshot: {e}"))?
+        };
+        snapshot
+            .write_sizes(sizes)
+            .map_err(|e| format!("descriptor array sizes: {e}"))?;
+        let rset = self.scratch.ensure_residency()?;
+        snapshot.add_residency(rset);
+        Ok(snapshot)
+    }
+
     fn build_argument_table(
         &mut self,
         meta: &StageMetadata,
@@ -1540,92 +1815,7 @@ impl<'a> Encoder<'a> {
         }
 
         if let Some(da) = meta.descriptor_arrays().map_err(|e| e.to_string())? {
-            let snapshot = {
-                let desc_state = if is_compute {
-                    &self.compute_desc
-                } else {
-                    &self.graphics_desc
-                };
-                let mut keys = BTreeSet::new();
-                for t in &da.tables {
-                    keys.insert((t.set, t.binding));
-                }
-                let mut storage: Vec<(u32, u32, u32, Vec<arrays::metal::Descriptor<'_>>)> =
-                    Vec::with_capacity(keys.len());
-                for (set_idx, binding_idx) in keys {
-                    let bs = desc_state.sets.get(&set_idx).ok_or_else(|| {
-                        format!("descriptor array missing bound set {set_idx}")
-                    })?;
-                    let layout_count = bs.set.layout_count(binding_idx);
-                    let alloc_count = bs.set.allocated_count(binding_idx);
-                    let dyn_off = desc_state
-                        .dynamic_offsets
-                        .get(&(set_idx, binding_idx))
-                        .copied()
-                        .unwrap_or(0);
-                    let mut elems = Vec::with_capacity(alloc_count as usize);
-                    for elem in 0..alloc_count {
-                        let d = match bs.entries.get(&(binding_idx, elem)) {
-                            Some(DescriptorValue::Buffer {
-                                buffer,
-                                offset,
-                                range,
-                            }) => {
-                                let bound = buffer.binding().ok_or(
-                                    "unbound VkBuffer referenced in descriptor array",
-                                )?;
-                                let total_off = offset.saturating_add(dyn_off);
-                                let visible = if *range == VK_WHOLE_SIZE {
-                                    buffer.size.saturating_sub(total_off)
-                                } else {
-                                    (*range).min(buffer.size.saturating_sub(total_off))
-                                };
-                                arrays::metal::Descriptor::Buffer {
-                                    resource: &bound.mtl,
-                                    offset: (bound.offset + total_off) as usize,
-                                    range: visible as usize,
-                                }
-                            }
-                            Some(DescriptorValue::Image {
-                                view: Some(v),
-                                sampler: Some(s),
-                            }) => arrays::metal::Descriptor::Combined(&v.texture, &s.array),
-                            Some(DescriptorValue::Image {
-                                view: Some(v),
-                                sampler: None,
-                            }) => arrays::metal::Descriptor::Texture(&v.texture),
-                            Some(DescriptorValue::Image {
-                                view: None,
-                                sampler: Some(s),
-                            }) => arrays::metal::Descriptor::Sampler(&s.array),
-                            _ => arrays::metal::Descriptor::Unbound,
-                        };
-                        elems.push(d);
-                    }
-                    storage.push((set_idx, binding_idx, layout_count, elems));
-                }
-                let bindings: Vec<arrays::metal::Binding<'_>> = storage
-                    .iter()
-                    .map(|(set, binding, layout_count, elems)| arrays::metal::Binding {
-                        set: *set,
-                        binding: *binding,
-                        layout_count: *layout_count,
-                        elements: elems.as_slice(),
-                    })
-                    .collect();
-                da.snapshot_with_partially_bound(&self.dev.dev, &bindings, |s, b| {
-                    desc_state
-                        .sets
-                        .get(&s)
-                        .is_some_and(|bs| bs.set.is_partially_bound(b))
-                })
-                .map_err(|e| format!("descriptor array snapshot: {e}"))?
-            };
-            snapshot
-                .write_sizes(&mut sizes)
-                .map_err(|e| format!("descriptor array sizes: {e}"))?;
-            let rset = self.scratch.ensure_residency()?;
-            snapshot.add_residency(rset);
+            let snapshot = self.build_descriptor_array_snapshot(&da, is_compute, &mut sizes)?;
             unsafe {
                 snapshot.bind(&table);
             }
@@ -2096,6 +2286,155 @@ impl<'a> Encoder<'a> {
         attr
     }
 
+    fn resolve_geom_bindings(
+        &mut self,
+        bindings: &[vk_geom::Binding],
+    ) -> Result<Vec<(usize, u64)>, String> {
+        let mut user_addrs: Vec<(usize, u64)> = Vec::with_capacity(bindings.len());
+        for b in bindings {
+            let addr = match b.resource {
+                vk_geom::Resource::Uniform { set, binding } => {
+                    let val = self
+                        .graphics_desc
+                        .sets
+                        .get(&set)
+                        .and_then(|s| s.entries.get(&(binding, 0)))
+                        .cloned();
+                    let dyn_off = self
+                        .graphics_desc
+                        .dynamic_offsets
+                        .get(&(set, binding))
+                        .copied()
+                        .unwrap_or(0);
+                    let Some(DescriptorValue::Buffer {
+                        buffer,
+                        offset,
+                        range,
+                    }) = val
+                    else {
+                        return Err(format!(
+                            "geometry pipeline missing uniform buffer set={set} binding={binding}"
+                        ));
+                    };
+                    let total_off = offset.saturating_add(dyn_off);
+                    let visible = if range == VK_WHOLE_SIZE {
+                        buffer.size.saturating_sub(total_off)
+                    } else {
+                        range.min(buffer.size.saturating_sub(total_off))
+                    };
+                    if visible < u64::from(b.min_bytes) {
+                        return Err(format!(
+                            "geometry uniform buffer set={set} binding={binding} shorter than {} bytes",
+                            b.min_bytes
+                        ));
+                    }
+                    let base = buffer
+                        .gpu_address()
+                        .ok_or("unbound geometry uniform buffer")?;
+                    self.scratch.keep.buffers.push(buffer);
+                    base.wrapping_add(total_off)
+                }
+                vk_geom::Resource::Push => {
+                    let n = (b.min_bytes as usize).clamp(4, self.push_constants.len());
+                    let slice = self.push_constants[..n].to_vec();
+                    self.scratch.alloc_addr(&slice)?
+                }
+            };
+            user_addrs.push((b.slot as usize, addr));
+        }
+        Ok(user_addrs)
+    }
+
+    fn bind_tess_stage_resources(
+        &mut self,
+        table: &ProtocolObject<dyn MTL4ArgumentTable>,
+        resources: &[vk_tess::Resource],
+        stage_label: &str,
+    ) -> Result<(), String> {
+        for res in resources {
+            match res.kind {
+                vk_tess::ResourceKind::Push => {
+                    let n = (res.bytes as usize).clamp(4, self.push_constants.len());
+                    let slice = self.push_constants[..n].to_vec();
+                    let addr = self.scratch.alloc_addr(&slice)?;
+                    unsafe { table.setAddress_atIndex(addr, res.slot as usize) };
+                }
+                vk_tess::ResourceKind::Uniform => {
+                    let [set, binding] = res
+                        .descriptor
+                        .ok_or_else(|| format!("missing {stage_label} descriptor"))?;
+                    let val = self
+                        .graphics_desc
+                        .sets
+                        .get(&set)
+                        .and_then(|s| s.entries.get(&(binding, 0)))
+                        .cloned();
+                    let dyn_off = self
+                        .graphics_desc
+                        .dynamic_offsets
+                        .get(&(set, binding))
+                        .copied()
+                        .unwrap_or(0);
+                    let Some(DescriptorValue::Buffer { buffer, offset, .. }) = val else {
+                        return Err(format!(
+                            "{stage_label} missing uniform set={set} binding={binding}"
+                        ));
+                    };
+                    let addr = buffer
+                        .gpu_address()
+                        .ok_or_else(|| format!("unbound {stage_label} uniform buffer"))?
+                        .wrapping_add(offset.saturating_add(dyn_off));
+                    unsafe { table.setAddress_atIndex(addr, res.slot as usize) };
+                    self.scratch.keep.buffers.push(buffer);
+                }
+                vk_tess::ResourceKind::Texture2d => {
+                    let [set, binding] = res
+                        .descriptor
+                        .ok_or_else(|| format!("missing {stage_label} descriptor"))?;
+                    let val = self
+                        .graphics_desc
+                        .sets
+                        .get(&set)
+                        .and_then(|s| s.entries.get(&(binding, 0)))
+                        .cloned();
+                    let Some(DescriptorValue::Image { view: Some(v), .. }) = val else {
+                        return Err(format!(
+                            "{stage_label} missing texture set={set} binding={binding}"
+                        ));
+                    };
+                    unsafe {
+                        table.setTexture_atIndex(v.texture.gpuResourceID(), res.slot as usize);
+                    }
+                    self.scratch.keep.views.push(v);
+                }
+                vk_tess::ResourceKind::Sampler => {
+                    let [set, binding] = res
+                        .descriptor
+                        .ok_or_else(|| format!("missing {stage_label} descriptor"))?;
+                    let val = self
+                        .graphics_desc
+                        .sets
+                        .get(&set)
+                        .and_then(|s| s.entries.get(&(binding, 0)))
+                        .cloned();
+                    let Some(DescriptorValue::Image {
+                        sampler: Some(s), ..
+                    }) = val
+                    else {
+                        return Err(format!(
+                            "{stage_label} missing sampler set={set} binding={binding}"
+                        ));
+                    };
+                    unsafe {
+                        table.setSamplerState_atIndex(s.mtl.gpuResourceID(), res.slot as usize);
+                    }
+                    self.scratch.keep.samplers.push(s);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn exec_geometry_draw(
         &mut self,
         count: u32,
@@ -2181,56 +2520,7 @@ impl<'a> Encoder<'a> {
             }
         }
 
-        let mut user_addrs: Vec<(usize, u64)> = Vec::with_capacity(g.iface.bindings.len());
-        for b in &g.iface.bindings {
-            let addr = match b.resource {
-                vk_geom::Resource::Uniform { set, binding } => {
-                    let val = self
-                        .graphics_desc
-                        .sets
-                        .get(&set)
-                        .and_then(|s| s.entries.get(&(binding, 0)))
-                        .cloned();
-                    let dyn_off = self
-                        .graphics_desc
-                        .dynamic_offsets
-                        .get(&(set, binding))
-                        .copied()
-                        .unwrap_or(0);
-                    let Some(DescriptorValue::Buffer {
-                        buffer,
-                        offset,
-                        range,
-                    }) = val
-                    else {
-                        return Err(format!(
-                            "geometry pipeline missing uniform buffer set={set} binding={binding}"
-                        ));
-                    };
-                    let total_off = offset.saturating_add(dyn_off);
-                    let visible = if range == VK_WHOLE_SIZE {
-                        buffer.size.saturating_sub(total_off)
-                    } else {
-                        range.min(buffer.size.saturating_sub(total_off))
-                    };
-                    if visible < u64::from(b.min_bytes) {
-                        return Err(format!(
-                            "geometry uniform buffer set={set} binding={binding} shorter than {} bytes",
-                            b.min_bytes
-                        ));
-                    }
-                    let base = buffer.gpu_address().ok_or("unbound geometry uniform buffer")?;
-                    self.scratch.keep.buffers.push(buffer);
-                    base.wrapping_add(total_off)
-                }
-                vk_geom::Resource::Push => {
-                    let n = (b.min_bytes as usize).clamp(4, self.push_constants.len());
-                    let slice = self.push_constants[..n].to_vec();
-                    self.scratch.alloc_addr(&slice)?
-                }
-            };
-            user_addrs.push((b.slot as usize, addr));
-        }
+        let user_addrs = self.resolve_geom_bindings(&g.iface.bindings)?;
 
         let out_prim = match g.iface.modes.output {
             vk_geom::Output::Points => MTLPrimitiveType::Point,
@@ -2294,6 +2584,34 @@ impl<'a> Encoder<'a> {
                 );
             }
             self.end_encoder();
+            if let Some((mask, dst)) = self.active_pstats_addr() {
+                let mut d = [0u64; 11];
+                d[0] = u64::from(count);
+                d[1] = u64::from(primitives);
+                d[2] = u64::from(assembled_verts);
+                d[3] = u64::from(plan.threads);
+                self.record_pstat_const(d);
+                if mask
+                    & (VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT
+                        | VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT)
+                    != 0
+                {
+                    let discard = if g.raster.dynamic_mask & DYN_RASTERIZER_DISCARD_ENABLE != 0 {
+                        self.dyn_state
+                            .rasterizer_discard
+                            .unwrap_or(g.raster.rasterizer_discard)
+                    } else {
+                        g.raster.rasterizer_discard
+                    };
+                    self.pending_pstat_ops.push(PstatOp::GeomPrims {
+                        dst,
+                        draw_addr,
+                        threads: plan.threads,
+                        out_arity: g.iface.modes.output.arity(),
+                        clip: !discard && g.render_pso.is_some(),
+                    });
+                }
+            }
             self.resume_render_encoder()?;
             if let Some(ref rpso) = g.render_pso {
                 if self.apply_raster_state(rpso, &g.raster)? {
@@ -2363,16 +2681,6 @@ impl<'a> Encoder<'a> {
             .evaluation
             .as_ref()
             .ok_or("tessellation pipeline missing evaluation layout")?;
-
-        if t.fs_meta
-            .as_ref()
-            .is_some_and(|fm| fm.descriptor_arrays_json.is_some())
-        {
-            return Err(
-                "tessellation fragment descriptor arrays are not supported on Metal 3 patch encoder"
-                    .into(),
-            );
-        }
 
         let Some(saved_render) = self.saved_render.clone() else {
             return Err("tessellation draw outside active render pass".into());
@@ -2661,76 +2969,7 @@ impl<'a> Encoder<'a> {
                 ctrl_table.setAddress_atIndex(patches_addr, vk_tess::PATCHES);
                 ctrl_table.setAddress_atIndex(factors_addr, vk_tess::FACTORS);
             }
-            for res in &ctrl_layout.resources {
-                match res.kind {
-                    vk_tess::ResourceKind::Push => {
-                        let n = (res.bytes as usize).clamp(4, self.push_constants.len());
-                        let slice = self.push_constants[..n].to_vec();
-                        let addr = self.scratch.alloc_addr(&slice)?;
-                        unsafe { ctrl_table.setAddress_atIndex(addr, res.slot as usize) };
-                    }
-                    vk_tess::ResourceKind::Uniform => {
-                        let [set, binding] = res.descriptor.ok_or("missing TCS descriptor")?;
-                        let val = self
-                            .graphics_desc
-                            .sets
-                            .get(&set)
-                            .and_then(|s| s.entries.get(&(binding, 0)))
-                            .cloned();
-                        let dyn_off = self
-                            .graphics_desc
-                            .dynamic_offsets
-                            .get(&(set, binding))
-                            .copied()
-                            .unwrap_or(0);
-                        let Some(DescriptorValue::Buffer { buffer, offset, .. }) = val else {
-                            return Err(format!("TCS missing uniform set={set} binding={binding}"));
-                        };
-                        let addr = buffer
-                            .gpu_address()
-                            .ok_or("unbound TCS uniform buffer")?
-                            .wrapping_add(offset.saturating_add(dyn_off));
-                        unsafe { ctrl_table.setAddress_atIndex(addr, res.slot as usize) };
-                        self.scratch.keep.buffers.push(buffer);
-                    }
-                    vk_tess::ResourceKind::Texture2d => {
-                        let [set, binding] = res.descriptor.ok_or("missing TCS descriptor")?;
-                        let val = self
-                            .graphics_desc
-                            .sets
-                            .get(&set)
-                            .and_then(|s| s.entries.get(&(binding, 0)))
-                            .cloned();
-                        let Some(DescriptorValue::Image { view: Some(v), .. }) = val else {
-                            return Err(format!("TCS missing texture set={set} binding={binding}"));
-                        };
-                        unsafe {
-                            ctrl_table.setTexture_atIndex(v.texture.gpuResourceID(), res.slot as usize);
-                        }
-                        self.scratch.keep.views.push(v);
-                    }
-                    vk_tess::ResourceKind::Sampler => {
-                        let [set, binding] = res.descriptor.ok_or("missing TCS descriptor")?;
-                        let val = self
-                            .graphics_desc
-                            .sets
-                            .get(&set)
-                            .and_then(|s| s.entries.get(&(binding, 0)))
-                            .cloned();
-                        let Some(DescriptorValue::Image {
-                            sampler: Some(s), ..
-                        }) = val
-                        else {
-                            return Err(format!("TCS missing sampler set={set} binding={binding}"));
-                        };
-                        unsafe {
-                            ctrl_table
-                                .setSamplerState_atIndex(s.mtl.gpuResourceID(), res.slot as usize);
-                        }
-                        self.scratch.keep.samplers.push(s);
-                    }
-                }
-            }
+            self.bind_tess_stage_resources(&ctrl_table, &ctrl_layout.resources, "TCS")?;
             {
                 let ActiveEncoder::Compute(ref e) = self.enc else {
                     unreachable!();
@@ -2901,6 +3140,13 @@ impl<'a> Encoder<'a> {
                         _ => {}
                     }
                 }
+                if let Some(da) = fm.descriptor_arrays().map_err(|e| e.to_string())? {
+                    let snapshot = self.build_descriptor_array_snapshot(&da, false, &mut sizes)?;
+                    for (slot, buf) in snapshot.table_buffers() {
+                        fs_res.push(Mtl3Res::Buf(slot as usize, buf.clone(), 0));
+                    }
+                    self.scratch.keep.array_snapshots.push(snapshot);
+                }
                 if let Some(pc_size) = fm.push_constant_size {
                     let n = (pc_size as usize).min(self.push_constants.len());
                     let slice = self.push_constants[..n].to_vec();
@@ -2949,6 +3195,27 @@ impl<'a> Encoder<'a> {
                 }
             }
             self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
+            if let Some((mask, dst)) = self.active_pstats_addr() {
+                let mut d = [0u64; 11];
+                d[0] = u64::from(used_verts);
+                d[1] = u64::from(draw.patch_count);
+                d[2] = u64::from(used_verts);
+                d[8] = u64::from(draw.patch_count);
+                self.record_pstat_const(d);
+                if mask
+                    & (VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT
+                        | VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT)
+                    != 0
+                {
+                    self.pending_pstat_ops.push(PstatOp::Tess {
+                        dst,
+                        factors_addr,
+                        patch_count: draw.patch_count,
+                        is_quad: draw.domain == vk_tess::Domain::Quad,
+                        clip: !discard,
+                    });
+                }
+            }
             self.end_encoder();
             self.flush_pending_queries()?;
             self.end_encoder();
@@ -3148,6 +3415,412 @@ impl<'a> Encoder<'a> {
                 .flush_and_run_mtl3(self.cb, rset, self.scratch.keep, &mut run)?;
             self.pending_queue_barrier = true;
             self.paused_render = true;
+        }
+        Ok(())
+    }
+
+    fn exec_tess_geom_draw(
+        &mut self,
+        count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+        indexed: Option<(Arc<VkBufferObj>, u64, u32, i32)>,
+    ) -> Result<(), String> {
+        self.ensure_ycbcr_for_desc(VK_PIPELINE_BIND_POINT_GRAPHICS)?;
+        let Some(pipe_arc) = self.graphics_pipe.clone() else {
+            return Err("tess+geom draw without bound pipeline".into());
+        };
+        let VkPipelineObj::TessGeom(ref tg) = *pipe_arc else {
+            return Err("bound pipeline is not a tess+geom pipeline".into());
+        };
+        let tg: &TessGeomPipelineData = tg;
+        let input_points = if tg.raster.dynamic_mask & DYN_PATCH_CONTROL_POINTS != 0 {
+            self.dyn_state
+                .patch_control_points
+                .unwrap_or(tg.patch_control_points)
+        } else {
+            tg.patch_control_points
+        };
+        if !(1..=32).contains(&input_points) {
+            return Err(format!("invalid tessellation patchControlPoints {input_points}"));
+        }
+        let patch_count = count / input_points;
+        if patch_count == 0 {
+            return Ok(());
+        }
+        let used_verts = patch_count * input_points;
+        let draw = tg
+            .tess_iface
+            .draw(patch_count, input_points)
+            .map_err(|e| e.to_string())?;
+        let ctrl_layout = tg
+            .tess_iface
+            .control
+            .as_ref()
+            .ok_or("tess+geom pipeline missing control layout")?;
+        let eval_layout = tg
+            .tess_iface
+            .evaluation
+            .as_ref()
+            .ok_or("tess+geom pipeline missing evaluation layout")?;
+        let is_quad = draw.domain == vk_tess::Domain::Quad;
+        let is_cw = draw.order == vk_tess::Order::Cw;
+        let out_prim = match tg.geom_iface.modes.output {
+            vk_geom::Output::Points => MTLPrimitiveType::Point,
+            vk_geom::Output::LineStrip => MTLPrimitiveType::Line,
+            vk_geom::Output::TriangleStrip => MTLPrimitiveType::Triangle,
+        };
+        let discard = if tg.raster.dynamic_mask & DYN_RASTERIZER_DISCARD_ENABLE != 0 {
+            self.dyn_state
+                .rasterizer_discard
+                .unwrap_or(tg.raster.rasterizer_discard)
+        } else {
+            tg.raster.rasterizer_discard
+        };
+
+        let mut attrs = Vec::with_capacity(tg.vs_iface.inputs.len());
+        for inp in &tg.vs_iface.inputs {
+            attrs.push(self.resolve_vertex_attr(
+                inp.location,
+                inp.word_offset,
+                inp.lanes,
+                inp.scalar,
+                &tg.vertex_bindings,
+                &tg.vertex_attrs,
+            ));
+        }
+        let state_bytes: Vec<u8> = draw.state.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let field_map_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                tg.field_map.as_ptr() as *const u8,
+                std::mem::size_of_val(tg.field_map.as_slice()),
+            )
+        };
+
+        for inst in 0..instance_count {
+            self.pause_render_encoder();
+            let (state_buf, state_off) = self.scratch.alloc_bytes(&state_bytes)?;
+            let state_addr = state_buf.gpuAddress().wrapping_add(state_off as u64);
+            let in_addr = if !attrs.is_empty() {
+                let bytes = (used_verts as usize) * (tg.vs_iface.in_words as usize) * 4;
+                self.scratch.alloc_zeroed(bytes)?
+            } else {
+                0
+            };
+            let (verts_buf, verts_off) = self.scratch.alloc_zeroed_buf(draw.vertex_bytes)?;
+            let verts_addr = verts_buf.gpuAddress().wrapping_add(verts_off as u64);
+            let (patches_buf, patches_off) = self.scratch.alloc_zeroed_buf(draw.patch_bytes)?;
+            let patches_addr = patches_buf.gpuAddress().wrapping_add(patches_off as u64);
+            let (factors_buf, factors_off) = self.scratch.alloc_zeroed_buf(draw.factor_bytes)?;
+            let factors_addr = factors_buf.gpuAddress().wrapping_add(factors_off as u64);
+            let counts_bytes = (draw.patch_count as usize)
+                .checked_mul(4)
+                .ok_or("tess+geom counts buffer overflow")?;
+            let (counts_buf, counts_off) = self.scratch.alloc_zeroed_buf(counts_bytes)?;
+            let counts_addr = counts_buf.gpuAddress().wrapping_add(counts_off as u64);
+            let (offsets_buf, offsets_off) = self.scratch.alloc_zeroed_buf(counts_bytes)?;
+            let offsets_addr = offsets_buf.gpuAddress().wrapping_add(offsets_off as u64);
+            let (totals_buf, totals_off) = self.scratch.alloc_zeroed_buf(8)?;
+            let totals_addr = totals_buf.gpuAddress().wrapping_add(totals_off as u64);
+
+            self.unpack_vertices(
+                &attrs,
+                in_addr,
+                used_verts,
+                tg.vs_iface.in_words,
+                10,
+                first_vertex,
+                first_instance.wrapping_add(inst),
+                indexed.as_ref(),
+            )?;
+
+            let vs_params: [u32; 5] = [
+                used_verts,
+                first_vertex,
+                first_instance.wrapping_add(inst),
+                tg.vs_iface.in_words,
+                draw.input_slots,
+            ];
+            let vs_params_addr = self.scratch.alloc_addr(struct_bytes(&vs_params))?;
+            let vs_table = self.build_argument_table(&tg.vs_meta, false, &[])?;
+            unsafe {
+                vs_table.setAddress_atIndex(vs_params_addr, TESS_VS_PARAMS_SLOT as usize);
+                if in_addr != 0 {
+                    vs_table.setAddress_atIndex(in_addr, TESS_VS_IN_SLOT as usize);
+                }
+                vs_table.setAddress_atIndex(verts_addr, TESS_VS_OUT_SLOT as usize);
+            }
+            self.ensure_compute()?;
+            {
+                let ActiveEncoder::Compute(ref e) = self.enc else {
+                    unreachable!();
+                };
+                e.setComputePipelineState(&tg.vs_pso);
+                e.setArgumentTable(Some(&vs_table));
+                e.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize {
+                        width: (used_verts as usize).div_ceil(64).max(1),
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 64,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            }
+            self.compute_dispatch_barrier();
+
+            let atd = MTL4ArgumentTableDescriptor::new();
+            atd.setInitializeBindings(true);
+            atd.setMaxBufferBindCount(31);
+            atd.setMaxTextureBindCount(vk_shader::MAX_TEXTURES as usize);
+            atd.setMaxSamplerStateBindCount(vk_shader::MAX_SAMPLERS as usize);
+            let ctrl_table = self
+                .dev
+                .dev
+                .newArgumentTableWithDescriptor_error(&atd)
+                .map_err(|e| format!("tess+geom control argument table: {e}"))?;
+            unsafe {
+                ctrl_table.setAddress_atIndex(state_addr, vk_tess::STATE);
+                ctrl_table.setAddress_atIndex(verts_addr, vk_tess::VERTICES);
+                ctrl_table.setAddress_atIndex(patches_addr, vk_tess::PATCHES);
+                ctrl_table.setAddress_atIndex(factors_addr, vk_tess::FACTORS);
+            }
+            self.bind_tess_stage_resources(&ctrl_table, &ctrl_layout.resources, "TCS")?;
+            {
+                let ActiveEncoder::Compute(ref e) = self.enc else {
+                    unreachable!();
+                };
+                e.setComputePipelineState(&tg.ctrl_pso);
+                e.setArgumentTable(Some(&ctrl_table));
+                e.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize {
+                        width: draw.patch_count as usize,
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: draw.threads_per_patch.max(1) as usize,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            }
+            self.scratch.keep.tables.push(ctrl_table);
+            self.compute_dispatch_barrier();
+
+            let count_params = TessCountParams {
+                factors_addr,
+                counts_addr,
+                offsets_addr,
+                totals_addr,
+                patch_count: draw.patch_count,
+                is_quad: u32::from(is_quad),
+            };
+            self.dispatch_util_1d(
+                "vk_tess_count",
+                struct_bytes(&count_params),
+                draw.patch_count,
+            )?;
+            self.compute_dispatch_barrier();
+            self.dispatch_util_1d("vk_tess_prefix", struct_bytes(&count_params), 1)?;
+
+            self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
+            self.end_encoder();
+            self.flush_pending_queries()?;
+            self.end_encoder();
+            let rset = self.scratch.take_for_flush();
+            self.bridge
+                .flush_and_wait(self.cb, rset, self.scratch.keep)?;
+            self.pending_queue_barrier = true;
+            self.paused_render = true;
+
+            let (total_tris, overflow) = unsafe {
+                let p = (totals_buf.contents().as_ptr() as *const u8).add(totals_off) as *const u32;
+                (rd(p), rd(p.add(1)))
+            };
+            if overflow != 0 {
+                return Err("tess+geom tessellated triangle count overflow".into());
+            }
+            if total_tris == 0 {
+                let mut d = [0u64; 11];
+                d[0] = u64::from(used_verts);
+                d[1] = u64::from(draw.patch_count);
+                d[2] = u64::from(used_verts);
+                d[8] = u64::from(draw.patch_count);
+                self.record_pstat_const(d);
+                continue;
+            }
+            let total_verts = total_tris
+                .checked_mul(3)
+                .ok_or("tess+geom tessellated vertex count overflow")?;
+            let coords_bytes = (total_verts as usize)
+                .checked_mul(16)
+                .ok_or("tess+geom tess coord buffer overflow")?;
+            let plan = tg.geom_iface.plan(total_tris).map_err(|e| e.to_string())?;
+
+            // Re-attach stage-1 scratch buffers to the fresh command buffer's residency set.
+            {
+                let fresh_rset = self.scratch.ensure_residency()?;
+                for b in [&state_buf, &patches_buf, &factors_buf, &counts_buf, &offsets_buf] {
+                    fresh_rset.addAllocation(ProtocolObject::from_ref(&**b));
+                }
+            }
+            for b in [&state_buf, &patches_buf, &factors_buf, &counts_buf, &offsets_buf] {
+                self.scratch.keep.scratch.push(b.clone());
+            }
+            self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
+
+            let coords_addr = self.scratch.alloc_zeroed(coords_bytes)?;
+            let geom_in_addr = self.scratch.alloc_zeroed(plan.bytes[0] as usize)?;
+            let geom_vert_addr = self.scratch.alloc_zeroed(plan.bytes[1] as usize)?;
+            let geom_idx_addr = self.scratch.alloc_zeroed(plan.bytes[2] as usize)?;
+            let geom_draw_addr = self.scratch.alloc_zeroed(plan.bytes[3] as usize)?;
+            let field_map_addr = self.scratch.alloc_addr(field_map_bytes)?;
+            let eval_params = TessEvalParams {
+                coords_addr,
+                field_map_addr,
+                out_words_addr: geom_in_addr,
+                vertex_count: total_verts,
+                dst_stride: tg.geom_iface.input.words,
+                field_count: tg.field_map.len() as u32,
+                _pad: 0,
+            };
+            let eval_params_addr = self.scratch.alloc_addr(struct_bytes(&eval_params))?;
+            let user_addrs = self.resolve_geom_bindings(&tg.geom_iface.bindings)?;
+
+            let eval_table = self
+                .dev
+                .dev
+                .newArgumentTableWithDescriptor_error(&atd)
+                .map_err(|e| format!("tess+geom eval argument table: {e}"))?;
+            unsafe {
+                eval_table.setAddress_atIndex(state_addr, vk_tess::STATE);
+                eval_table.setAddress_atIndex(eval_params_addr, TESS_EVAL_PARAMS_SLOT);
+                eval_table.setAddress_atIndex(patches_addr, vk_tess::PATCHES);
+            }
+            self.bind_tess_stage_resources(&eval_table, &eval_layout.resources, "TES")?;
+
+            let g_atd = MTL4ArgumentTableDescriptor::new();
+            g_atd.setInitializeBindings(true);
+            g_atd.setMaxBufferBindCount((4 + tg.geom_iface.bindings.len()).max(4));
+            let geom_table = self
+                .dev
+                .dev
+                .newArgumentTableWithDescriptor_error(&g_atd)
+                .map_err(|e| format!("tess+geom geometry argument table: {e}"))?;
+            unsafe {
+                geom_table.setAddress_atIndex(geom_in_addr, 0);
+                geom_table.setAddress_atIndex(geom_vert_addr, 1);
+                geom_table.setAddress_atIndex(geom_idx_addr, 2);
+                geom_table.setAddress_atIndex(geom_draw_addr, 3);
+                for &(slot, addr) in &user_addrs {
+                    geom_table.setAddress_atIndex(addr, slot);
+                }
+            }
+
+            let emit_params = TessEmitParams {
+                factors_addr,
+                counts_addr,
+                offsets_addr,
+                out_coords_addr: coords_addr,
+                patch_count: draw.patch_count,
+                is_quad: u32::from(is_quad),
+                is_cw: u32::from(is_cw),
+                _pad: 0,
+            };
+            self.dispatch_util_1d(
+                "vk_tess_emit",
+                struct_bytes(&emit_params),
+                draw.patch_count,
+            )?;
+            self.compute_dispatch_barrier();
+            {
+                let ActiveEncoder::Compute(ref e) = self.enc else {
+                    unreachable!();
+                };
+                e.setComputePipelineState(&tg.eval_cs_pso);
+                e.setArgumentTable(Some(&eval_table));
+                e.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize {
+                        width: (total_verts as usize).div_ceil(64).max(1),
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 64,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            }
+            self.compute_dispatch_barrier();
+            {
+                let ActiveEncoder::Compute(ref e) = self.enc else {
+                    unreachable!();
+                };
+                e.setComputePipelineState(&tg.expand_pso);
+                e.setArgumentTable(Some(&geom_table));
+                e.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize {
+                        width: plan.threads as usize,
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 1,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            }
+            self.end_encoder();
+            if let Some((mask, dst)) = self.active_pstats_addr() {
+                let mut d = [0u64; 11];
+                d[0] = u64::from(used_verts);
+                d[1] = u64::from(draw.patch_count);
+                d[2] = u64::from(used_verts);
+                d[3] = u64::from(plan.threads);
+                d[8] = u64::from(draw.patch_count);
+                d[9] = u64::from(total_verts);
+                self.record_pstat_const(d);
+                if mask
+                    & (VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT
+                        | VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT)
+                    != 0
+                {
+                    self.pending_pstat_ops.push(PstatOp::GeomPrims {
+                        dst,
+                        draw_addr: geom_draw_addr,
+                        threads: plan.threads,
+                        out_arity: tg.geom_iface.modes.output.arity(),
+                        clip: !discard && tg.render_pso.is_some(),
+                    });
+                }
+            }
+            self.resume_render_encoder()?;
+            if let Some(ref rpso) = tg.render_pso {
+                if self.apply_raster_state(rpso, &tg.raster)? {
+                    let ActiveEncoder::Render(ref e, _, _) = self.enc else {
+                        unreachable!();
+                    };
+                    e.setArgumentTable_atStages(
+                        &geom_table,
+                        MTLRenderStages::Vertex | MTLRenderStages::Fragment,
+                    );
+                    for t in 0..plan.threads {
+                        e.drawPrimitives_indirectBuffer(
+                            out_prim,
+                            geom_draw_addr.wrapping_add(24 * u64::from(t)),
+                        );
+                    }
+                }
+            }
+            self.scratch.keep.tables.push(eval_table);
+            self.scratch.keep.tables.push(geom_table);
         }
         Ok(())
     }
@@ -3704,7 +4377,11 @@ impl<'a> Encoder<'a> {
                         || self.desc_has_ycbcr(false)
                         || matches!(
                             self.graphics_pipe.as_deref(),
-                            Some(VkPipelineObj::Geometry(_) | VkPipelineObj::Tessellation(_))
+                            Some(
+                                VkPipelineObj::Geometry(_)
+                                    | VkPipelineObj::Tessellation(_)
+                                    | VkPipelineObj::TessGeom(_),
+                            )
                         );
                     self.paused_render = false;
                     self.open_render_subpass(
@@ -3740,7 +4417,11 @@ impl<'a> Encoder<'a> {
                             || self.desc_has_ycbcr(false)
                             || matches!(
                                 self.graphics_pipe.as_deref(),
-                                Some(VkPipelineObj::Geometry(_) | VkPipelineObj::Tessellation(_))
+                                Some(
+                                VkPipelineObj::Geometry(_)
+                                    | VkPipelineObj::Tessellation(_)
+                                    | VkPipelineObj::TessGeom(_),
+                            )
                             );
                         self.paused_render = false;
                         self.open_render_subpass(
@@ -3781,7 +4462,11 @@ impl<'a> Encoder<'a> {
                         || self.desc_has_ycbcr(false)
                         || matches!(
                             self.graphics_pipe.as_deref(),
-                            Some(VkPipelineObj::Geometry(_) | VkPipelineObj::Tessellation(_))
+                            Some(
+                                VkPipelineObj::Geometry(_)
+                                    | VkPipelineObj::Tessellation(_)
+                                    | VkPipelineObj::TessGeom(_),
+                            )
                         );
                     self.paused_render = false;
                     self.open_dynamic_rendering(
@@ -3842,6 +4527,35 @@ impl<'a> Encoder<'a> {
                         )?;
                         continue;
                     }
+                    if matches!(
+                        self.graphics_pipe.as_deref(),
+                        Some(VkPipelineObj::TessGeom(_))
+                    ) {
+                        self.exec_tess_geom_draw(
+                            *vertex_count,
+                            *instance_count,
+                            *first_vertex,
+                            *first_instance,
+                            None,
+                        )?;
+                        continue;
+                    }
+                    if let Some((topology, discard)) = self.current_graphics_topology_and_discard() {
+                        if let Some((prims, _)) =
+                            programs::primitive_count_and_arity(topology, *vertex_count)
+                        {
+                            let vc = u64::from(*vertex_count) * u64::from(*instance_count);
+                            let pc = u64::from(prims) * u64::from(*instance_count);
+                            let mut d = [0u64; 11];
+                            d[0] = vc;
+                            d[1] = pc;
+                            d[2] = vc;
+                            if !discard {
+                                d[5] = pc;
+                            }
+                            self.record_pstat_const(d);
+                        }
+                    }
                     if let Some((prim, _)) = self.prepare_draw()? {
                         let ActiveEncoder::Render(ref e, _, _) = self.enc else {
                             unreachable!();
@@ -3895,6 +4609,36 @@ impl<'a> Encoder<'a> {
                         )?;
                         continue;
                     }
+                    if matches!(
+                        self.graphics_pipe.as_deref(),
+                        Some(VkPipelineObj::TessGeom(_))
+                    ) {
+                        let elem_sz = if idx_ty == 1 { 4u64 } else { 2u64 };
+                        self.exec_tess_geom_draw(
+                            *index_count,
+                            *instance_count,
+                            *vertex_offset as u32,
+                            *first_instance,
+                            Some((ib, ib_off + *first_index as u64 * elem_sz, idx_ty, *vertex_offset)),
+                        )?;
+                        continue;
+                    }
+                    if let Some((topology, discard)) = self.current_graphics_topology_and_discard() {
+                        if let Some((prims, _)) =
+                            programs::primitive_count_and_arity(topology, *index_count)
+                        {
+                            let vc = u64::from(*index_count) * u64::from(*instance_count);
+                            let pc = u64::from(prims) * u64::from(*instance_count);
+                            let mut d = [0u64; 11];
+                            d[0] = vc;
+                            d[1] = pc;
+                            d[2] = vc;
+                            if !discard {
+                                d[5] = pc;
+                            }
+                            self.record_pstat_const(d);
+                        }
+                    }
                     if let Some((prim, _)) = self.prepare_draw()? {
                         let (mtl_ty, elem_sz): (MTLIndexType, u64) = if idx_ty == 1 {
                             (MTLIndexType::UInt32, 4)
@@ -3934,6 +4678,29 @@ impl<'a> Encoder<'a> {
                     if *draw_count == 0 {
                         continue;
                     }
+                    if let (Some((mask, dst)), Some((topology, discard))) = (
+                        self.active_pstats_addr(),
+                        self.current_graphics_topology_and_discard(),
+                    ) {
+                        if mask
+                            & (VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT
+                                | VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT
+                                | VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT
+                                | VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT)
+                            != 0
+                        {
+                            let base = buffer.gpu_address().ok_or("unbound indirect buffer")?;
+                            self.pending_pstat_ops.push(PstatOp::IndirectDraw {
+                                dst,
+                                src: base.wrapping_add(*offset),
+                                draw_count: *draw_count,
+                                stride: *stride,
+                                topology,
+                                clip: !discard,
+                            });
+                            self.scratch.keep.buffers.push(Arc::clone(buffer));
+                        }
+                    }
                     if let Some((prim, _)) = self.prepare_draw()? {
                         let base = buffer.gpu_address().ok_or("unbound indirect buffer")?;
                         let ActiveEncoder::Render(ref e, _, _) = self.enc else {
@@ -3958,6 +4725,29 @@ impl<'a> Encoder<'a> {
                     let Some((ib, ib_off, idx_ty)) = self.index_buffer.clone() else {
                         return Err("vkCmdDrawIndexedIndirect without bound index buffer".into());
                     };
+                    if let (Some((mask, dst)), Some((topology, discard))) = (
+                        self.active_pstats_addr(),
+                        self.current_graphics_topology_and_discard(),
+                    ) {
+                        if mask
+                            & (VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT
+                                | VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT
+                                | VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT
+                                | VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT)
+                            != 0
+                        {
+                            let base = buffer.gpu_address().ok_or("unbound indirect buffer")?;
+                            self.pending_pstat_ops.push(PstatOp::IndirectDraw {
+                                dst,
+                                src: base.wrapping_add(*offset),
+                                draw_count: *draw_count,
+                                stride: *stride,
+                                topology,
+                                clip: !discard,
+                            });
+                            self.scratch.keep.buffers.push(Arc::clone(buffer));
+                        }
+                    }
                     if let Some((prim, _)) = self.prepare_draw()? {
                         let mtl_ty = if idx_ty == 1 {
                             MTLIndexType::UInt32
@@ -4109,6 +4899,17 @@ impl<'a> Encoder<'a> {
                         },
                         threads,
                     );
+                    if self.active_pstats.is_some() {
+                        let wg = (threads.width as u64)
+                            .wrapping_mul(threads.height as u64)
+                            .wrapping_mul(threads.depth as u64);
+                        let mut d = [0u64; 11];
+                        d[10] = u64::from(*x)
+                            .wrapping_mul(u64::from(*y))
+                            .wrapping_mul(u64::from(*z))
+                            .wrapping_mul(wg);
+                        self.record_pstat_const(d);
+                    }
                 }
                 Cmd::DispatchIndirect { buffer, offset } => {
                     let (_p, threads) = self.prepare_dispatch()?;
@@ -4123,6 +4924,25 @@ impl<'a> Encoder<'a> {
                         e.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(
                             addr, threads,
                         );
+                    }
+                    if let Some((mask, dst)) = self.active_pstats_addr() {
+                        if mask & VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT != 0 {
+                            let wg_total = (threads.width as u64)
+                                .wrapping_mul(threads.height as u64)
+                                .wrapping_mul(threads.depth as u64);
+                            let p = PstatsIndirectDispatchParams {
+                                dst,
+                                src: addr,
+                                wg_total,
+                            };
+                            self.compute_dispatch_barrier();
+                            self.dispatch_util_1d(
+                                "vk_pstats_add_indirect_dispatch",
+                                struct_bytes(&p),
+                                1,
+                            )?;
+                            self.compute_dispatch_barrier();
+                        }
                     }
                     self.scratch.keep.buffers.push(Arc::clone(buffer));
                 }
@@ -4919,6 +5739,17 @@ impl<'a> Encoder<'a> {
                                 0,
                             );
                         },
+                        QueryBacking::PipelineStatistics { results, .. } => unsafe {
+                            let stride = PIPELINE_STAT_SLOTS as usize * 8;
+                            e.fillBuffer_range_value(
+                                results,
+                                NSRange {
+                                    location: *first as usize * stride,
+                                    length: (end - *first) as usize * stride,
+                                },
+                                0,
+                            );
+                        },
                     }
                     retain_query_pool(&mut self.scratch.keep, pool);
                 }
@@ -4945,6 +5776,11 @@ impl<'a> Encoder<'a> {
                             }
                         }
                         retain_query_pool(&mut self.scratch.keep, pool);
+                    } else if pool.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS
+                        && *query < pool.count
+                    {
+                        self.active_pstats = Some((Arc::clone(pool), *query));
+                        retain_query_pool(&mut self.scratch.keep, pool);
                     }
                 }
                 Cmd::EndQuery { pool, query } => {
@@ -4959,6 +5795,22 @@ impl<'a> Encoder<'a> {
                         }
                         self.pending_avail.push((Arc::clone(pool), *query));
                         retain_query_pool(&mut self.scratch.keep, pool);
+                    } else if pool.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS
+                        && *query < pool.count
+                    {
+                        if self
+                            .active_pstats
+                            .as_ref()
+                            .is_some_and(|(p, q)| Arc::ptr_eq(p, pool) && *q == *query)
+                        {
+                            self.active_pstats = None;
+                        }
+                        self.pending_avail.push((Arc::clone(pool), *query));
+                        retain_query_pool(&mut self.scratch.keep, pool);
+                        if !matches!(self.enc, ActiveEncoder::Render(..)) {
+                            self.end_encoder();
+                            self.flush_pending_queries()?;
+                        }
                     }
                 }
                 Cmd::WriteTimestamp { pool, query, stage } => {
@@ -5023,8 +5875,9 @@ impl<'a> Encoder<'a> {
                     let is_64 = flags & VK_QUERY_RESULT_64_BIT != 0;
                     let with_avail = flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT != 0;
                     let elem = if is_64 { 8usize } else { 4usize };
+                    let val_count = pool.values_per_query();
                     let step = if *stride == 0 {
-                        (elem * if with_avail { 2 } else { 1 }) as u64
+                        (elem * (val_count + usize::from(with_avail))) as u64
                     } else {
                         *stride
                     };
@@ -5033,20 +5886,48 @@ impl<'a> Encoder<'a> {
                     };
                     for i in 0..*count {
                         let q = *first + i;
-                        let Some((src_buf, src_off)) = pool.result_buffer_and_offset(q) else {
+                        if q >= pool.count {
                             break;
-                        };
+                        }
                         let d_off = (db.offset + *dst_offset + i as u64 * step) as usize;
-                        unsafe {
-                            e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
-                                src_buf, src_off, &db.mtl, d_off, elem,
-                            );
-                            if with_avail {
+                        match &pool.backing {
+                            QueryBacking::PipelineStatistics { mask, results } => {
+                                let base_off = q as usize * PIPELINE_STAT_SLOTS as usize * 8;
+                                let mut out_idx = 0usize;
+                                for bit in 0..PIPELINE_STAT_SLOTS {
+                                    if (mask & (1 << bit)) != 0 {
+                                        unsafe {
+                                            e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                                                results,
+                                                base_off + bit as usize * 8,
+                                                &db.mtl,
+                                                d_off + out_idx * elem,
+                                                elem,
+                                            );
+                                        }
+                                        out_idx += 1;
+                                    }
+                                }
+                            }
+                            _ => {
+                                let Some((src_buf, src_off)) = pool.result_buffer_and_offset(q)
+                                else {
+                                    break;
+                                };
+                                unsafe {
+                                    e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                                        src_buf, src_off, &db.mtl, d_off, elem,
+                                    );
+                                }
+                            }
+                        }
+                        if with_avail {
+                            unsafe {
                                 e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
                                     &pool.availability,
                                     q as usize * 8,
                                     &db.mtl,
-                                    d_off + elem,
+                                    d_off + val_count * elem,
                                     elem,
                                 );
                             }
@@ -5454,9 +6335,11 @@ pub fn replay_into_metal(
         has_depth_att: false,
         has_stencil_att: false,
         active_vis_chunk: None,
+        active_pstats: None,
         encoder_had_ts: false,
         render_ts_count: 0,
         pending_ts_resolves: Vec::new(),
+        pending_pstat_ops: Vec::new(),
         pending_avail: Vec::new(),
         resolved_ycbcr: HashSet::new(),
     };

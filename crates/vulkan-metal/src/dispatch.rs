@@ -4048,7 +4048,7 @@ pub unsafe extern "C" fn vk_create_query_pool(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let ci = rd(p_ci);
-    match VkQueryPoolObj::new(dev.dev, ci.query_type, ci.query_count) {
+    match VkQueryPoolObj::new(dev.dev, ci.query_type, ci.query_count, ci.pipeline_statistics) {
         Ok(qp) => {
             wr(p_pool, dev.query_pools.insert(Arc::new(qp)));
             VK_SUCCESS

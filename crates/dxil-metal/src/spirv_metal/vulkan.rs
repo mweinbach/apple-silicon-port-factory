@@ -25,8 +25,8 @@ mod program;
 
 pub use program::{
     program_key, validate_program_artifact, ProgramMetadata, TessVertexInterface,
-    TessVsInputField, TessVsResource, VulkanProgramKind, TESS_VS_IN_SLOT, TESS_VS_OUT_SLOT,
-    TESS_VS_PARAMS_SLOT,
+    TessVsInputField, TessVsResource, VulkanProgramKind, TESS_EVAL_PARAMS_SLOT, TESS_VS_IN_SLOT,
+    TESS_VS_OUT_SLOT, TESS_VS_PARAMS_SLOT,
 };
 pub(crate) use program::{compile_program_in_namespace, ProgramStageInput};
 

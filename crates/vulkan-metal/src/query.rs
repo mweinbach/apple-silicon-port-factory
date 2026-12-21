@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 
 pub const MAX_VIS_CHUNK_ENTRIES: u32 = 32_768;
 pub const MAX_COUNTER_HEAP_ENTRIES: u32 = 4_096;
+pub const PIPELINE_STAT_SLOTS: u32 = 11;
 
 pub enum QueryBacking {
     Occlusion {
@@ -26,6 +27,11 @@ pub enum QueryBacking {
         results: Retained<ProtocolObject<dyn MTLBuffer>>,
     },
     CompactedSize {
+        results: Retained<ProtocolObject<dyn MTLBuffer>>,
+    },
+    PipelineStatistics {
+        mask: u32,
+        /// `count * PIPELINE_STAT_SLOTS` `u64` entries in bit order `0..=10`.
         results: Retained<ProtocolObject<dyn MTLBuffer>>,
     },
 }
@@ -63,7 +69,12 @@ fn alloc_shared_u64(
 }
 
 impl VkQueryPoolObj {
-    pub fn new(dev: &'static Device, query_type: u32, count: u32) -> Result<Self, VkResult> {
+    pub fn new(
+        dev: &'static Device,
+        query_type: u32,
+        count: u32,
+        pipeline_statistics: u32,
+    ) -> Result<Self, VkResult> {
         if count == 0 {
             return Err(VK_ERROR_INITIALIZATION_FAILED);
         }
@@ -101,7 +112,22 @@ impl VkQueryPoolObj {
                 QueryBacking::CompactedSize { results }
             }
             VK_QUERY_TYPE_PIPELINE_STATISTICS => {
-                return Err(VK_ERROR_FEATURE_NOT_PRESENT);
+                let unsupported = pipeline_statistics & !VK_QUERY_PIPELINE_STATISTIC_SUPPORTED_MASK;
+                if unsupported != 0 {
+                    log::warn!(
+                        target: "vulkan",
+                        "VK_QUERY_TYPE_PIPELINE_STATISTICS mask {pipeline_statistics:#x} requests unsupported bits {unsupported:#x} (Apple Silicon exposes no MTLCommonCounterSetStatistic for CLIPPING_PRIMITIVES or FRAGMENT_SHADER_INVOCATIONS)"
+                    );
+                    return Err(VK_ERROR_FEATURE_NOT_PRESENT);
+                }
+                let total = count
+                    .checked_mul(PIPELINE_STAT_SLOTS)
+                    .ok_or(VK_ERROR_OUT_OF_DEVICE_MEMORY)?;
+                let results = alloc_shared_u64(dev, total)?;
+                QueryBacking::PipelineStatistics {
+                    mask: pipeline_statistics,
+                    results,
+                }
             }
             _ => return Err(VK_ERROR_FEATURE_NOT_PRESENT),
         };
@@ -157,6 +183,27 @@ impl VkQueryPoolObj {
             }
             QueryBacking::Timestamp { results, .. }
             | QueryBacking::CompactedSize { results } => Some((results, query as usize * 8)),
+            QueryBacking::PipelineStatistics { .. } => None,
+        }
+    }
+
+    pub fn pipeline_stats_slot(
+        &self,
+        query: u32,
+    ) -> Option<(u32, &Retained<ProtocolObject<dyn MTLBuffer>>, usize)> {
+        let QueryBacking::PipelineStatistics { mask, results } = &self.backing else {
+            return None;
+        };
+        if query >= self.count {
+            return None;
+        }
+        Some((*mask, results, query as usize * PIPELINE_STAT_SLOTS as usize * 8))
+    }
+
+    pub fn values_per_query(&self) -> usize {
+        match &self.backing {
+            QueryBacking::PipelineStatistics { mask, .. } => mask.count_ones() as usize,
+            _ => 1,
         }
     }
 
@@ -185,6 +232,15 @@ impl VkQueryPoolObj {
                 | QueryBacking::CompactedSize { results } => {
                     let ptr = results.contents().as_ptr() as *mut u64;
                     std::ptr::write_bytes(ptr.add(first as usize), 0, (end - first) as usize);
+                }
+                QueryBacking::PipelineStatistics { results, .. } => {
+                    let ptr = results.contents().as_ptr() as *mut u64;
+                    let stride = PIPELINE_STAT_SLOTS as usize;
+                    std::ptr::write_bytes(
+                        ptr.add(first as usize * stride),
+                        0,
+                        (end - first) as usize * stride,
+                    );
                 }
             }
         }
@@ -222,7 +278,8 @@ impl VkQueryPoolObj {
         let with_avail = flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT != 0;
         let partial = flags & VK_QUERY_RESULT_PARTIAL_BIT != 0;
         let elem = if is_64 { 8usize } else { 4usize };
-        let needed = elem * if with_avail { 2 } else { 1 };
+        let val_count = self.values_per_query();
+        let needed = elem * (val_count + usize::from(with_avail));
         let step = if stride == 0 { needed as u64 } else { stride };
         if (count > 1 && (step as usize) < needed)
             || ((count as usize - 1) * step as usize + needed) > data_size
@@ -242,25 +299,55 @@ impl VkQueryPoolObj {
         let mut all_ready = true;
         let base = p_data as *mut u8;
         for i in 0..count {
-            let (val, avail) = self.read_value(first + i);
-            let ready = avail != 0;
+            let q = first + i;
+            let dst = base.add(i as usize * step as usize);
+            let ready = match &self.backing {
+                QueryBacking::PipelineStatistics { mask, results } => {
+                    let avail = *((self.availability.contents().as_ptr() as *const u64)
+                        .add(q as usize));
+                    let ready = avail != 0;
+                    if ready || partial {
+                        let src = (results.contents().as_ptr() as *const u64)
+                            .add(q as usize * PIPELINE_STAT_SLOTS as usize);
+                        let mut out_idx = 0usize;
+                        for bit in 0..PIPELINE_STAT_SLOTS {
+                            if (mask & (1 << bit)) != 0 {
+                                let val = *src.add(bit as usize);
+                                let out = dst.add(out_idx * elem);
+                                if is_64 {
+                                    wr(out as *mut u64, val);
+                                } else {
+                                    wr(out as *mut u32, val as u32);
+                                }
+                                out_idx += 1;
+                            }
+                        }
+                    }
+                    ready
+                }
+                _ => {
+                    let (val, avail) = self.read_value(q);
+                    let ready = avail != 0;
+                    if ready || partial {
+                        if is_64 {
+                            wr(dst as *mut u64, val);
+                        } else {
+                            wr(dst as *mut u32, val as u32);
+                        }
+                    }
+                    ready
+                }
+            };
             if !ready {
                 all_ready = false;
             }
-            let dst = base.add(i as usize * step as usize);
-            if ready || partial {
-                if is_64 {
-                    wr(dst as *mut u64, val);
-                } else {
-                    wr(dst as *mut u32, val as u32);
-                }
-            }
             if with_avail {
                 let a = u64::from(ready);
+                let out = dst.add(val_count * elem);
                 if is_64 {
-                    wr(dst.add(8) as *mut u64, a);
+                    wr(out as *mut u64, a);
                 } else {
-                    wr(dst.add(4) as *mut u32, a as u32);
+                    wr(out as *mut u32, a as u32);
                 }
             }
         }
@@ -283,7 +370,8 @@ impl Drop for VkQueryPoolObj {
                 }
             }
             QueryBacking::Timestamp { results, .. }
-            | QueryBacking::CompactedSize { results } => {
+            | QueryBacking::CompactedSize { results }
+            | QueryBacking::PipelineStatistics { results, .. } => {
                 self.dev
                     .remove_resident(ProtocolObject::from_ref(&**results));
             }

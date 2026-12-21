@@ -208,6 +208,9 @@ impl VkPhysicalDeviceObj {
         l.optimal_buffer_copy_row_pitch_alignment = 16;
         l.non_coherent_atom_size = 64;
         p.sparse_properties.residency_aligned_mip_size = VK_FALSE;
+        // Kept false: `dxil-metal` `sparse_texture_v1` requires non-strict filtering, and on
+        // Apple Silicon same-kernel non-`coherent(device)` writes to unmapped placement-sparse
+        // `MTLBuffer` pages (including `volatile` + device fence) can store-to-load forward.
         p.sparse_properties.residency_non_resident_strict = VK_FALSE;
         p
     }
@@ -246,6 +249,8 @@ impl VkPhysicalDeviceObj {
             };
         }
         f.fields[23] = VK_TRUE; // occlusionQueryPrecise
+        // Kept false: Vulkan requires all 11 core bits when advertised. `vkCreateQueryPool`
+        // supports the 9 exact bits (`0x073F`) and rejects bits 6/7 (no `MTLCommonCounterSetStatistic`).
         f.fields[24] = VK_FALSE; // pipelineStatisticsQuery
         f.fields[25] = VK_TRUE; // vertexPipelineStoresAndAtomics
         f.fields[26] = VK_TRUE; // fragmentStoresAndAtomics

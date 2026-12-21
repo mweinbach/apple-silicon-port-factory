@@ -326,7 +326,7 @@ through the same `ManifestKind::Vulkan` / `PsoRecipe::Vulkan` unified pipeline
 as Direct3D, SM 1–3, and OpenGL (`ShaderCache/` + `precompiled.tsv` +
 `pso/pso_manifest/records.p2m`), cross-compiled for `ios-26.0` or
 `ios-simulator-26.0` with no external driver dylib required. Linked Vulkan
-`Geometry`, `Tessellation`, and `RayTracing` recipes (`VulkanProgram`
+`Geometry`, `Tessellation`, `TessellationGeometry`, and `RayTracing` recipes (`VulkanProgram`
 artifacts) are exported into the `ios-bundle` ray-PSO manifest alongside D3D12
 `Raytracing` and cross-compiled through the same offline `ShaderCache/` pass.
 

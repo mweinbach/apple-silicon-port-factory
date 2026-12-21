@@ -213,6 +213,23 @@ pub enum VulkanRecipe {
         alpha_to_coverage: bool,
         rasterizer_discard: bool,
     },
+    TessellationGeometry {
+        vertex: VulkanStageRef,
+        control: VulkanStageRef,
+        evaluation: VulkanStageRef,
+        geometry: VulkanStageRef,
+        fragment: Option<VulkanStageRef>,
+        patch_control_points: u32,
+        sample_count: u8,
+        color_formats: Vec<u32>,
+        blend: Vec<VulkanBlendAttachment>,
+        depth_format: u32,
+        stencil_format: u32,
+        vertex_bindings: Vec<VulkanVertexBinding>,
+        vertex_attrs: Vec<VulkanVertexAttr>,
+        alpha_to_coverage: bool,
+        rasterizer_discard: bool,
+    },
     RayTracing {
         /// `(spirv::ExecutionModel as u32, VulkanStageRef)`.
         stages: Vec<(u32, VulkanStageRef)>,
@@ -256,7 +273,10 @@ impl VulkanRecipe {
     pub fn is_linked_program(&self) -> bool {
         matches!(
             self,
-            Self::Geometry { .. } | Self::Tessellation { .. } | Self::RayTracing { .. }
+            Self::Geometry { .. }
+                | Self::Tessellation { .. }
+                | Self::TessellationGeometry { .. }
+                | Self::RayTracing { .. }
         )
     }
 
@@ -405,6 +425,25 @@ impl VulkanRecipe {
                 }
                 v
             }
+            Self::TessellationGeometry {
+                vertex,
+                control,
+                evaluation,
+                geometry,
+                fragment,
+                ..
+            } => {
+                let mut v = vec![
+                    (ShaderStage::Vertex, vertex),
+                    (ShaderStage::Hull, control),
+                    (ShaderStage::Domain, evaluation),
+                    (ShaderStage::Geometry, geometry),
+                ];
+                if let Some(f) = fragment {
+                    v.push((ShaderStage::Fragment, f));
+                }
+                v
+            }
             Self::RayTracing { stages, .. } => stages
                 .iter()
                 .map(|(m, s)| (model_to_stage(*m), s))
@@ -424,7 +463,9 @@ impl VulkanRecipe {
                 .and_then(|f| f.entry(ShaderStage::Fragment).ok())
                 .into_iter()
                 .collect(),
-            Self::Geometry { .. } | Self::RayTracing { .. } => Vec::new(),
+            Self::Geometry { .. } | Self::TessellationGeometry { .. } | Self::RayTracing { .. } => {
+                Vec::new()
+            }
         }
     }
 
@@ -455,6 +496,28 @@ impl VulkanRecipe {
         let mut h = KeyHasher::new("port-factory/vk-tess/v1");
         hash_stage_ref(&mut h, EM_TESS_CONTROL, control);
         hash_stage_ref(&mut h, EM_TESS_EVAL, evaluation);
+        h.finish()
+    }
+
+    fn tess_eval_cs_request_hash(control: &VulkanStageRef, evaluation: &VulkanStageRef) -> u128 {
+        let mut h = KeyHasher::new("port-factory/vk-tess-eval-cs/v1");
+        hash_stage_ref(&mut h, EM_TESS_CONTROL, control);
+        hash_stage_ref(&mut h, EM_TESS_EVAL, evaluation);
+        h.finish()
+    }
+
+    fn geom_only_request_hash(
+        geometry: &VulkanStageRef,
+        fragment: Option<&VulkanStageRef>,
+    ) -> u128 {
+        let mut h = KeyHasher::new("port-factory/vk-geom-only/v1");
+        hash_stage_ref(&mut h, EM_GEOMETRY, geometry);
+        if let Some(f) = fragment {
+            h.u32(1);
+            hash_stage_ref(&mut h, EM_FRAGMENT, f);
+        } else {
+            h.u32(0);
+        }
         h.finish()
     }
 
@@ -532,6 +595,35 @@ impl VulkanRecipe {
                 }
                 Ok(keys)
             }
+            Self::TessellationGeometry {
+                vertex,
+                control,
+                evaluation,
+                geometry,
+                fragment,
+                ..
+            } => Ok(vec![
+                vk::program_key(
+                    namespace,
+                    vk::VulkanProgramKind::TessVertex,
+                    Self::tess_vs_request_hash(vertex),
+                ),
+                vk::program_key(
+                    namespace,
+                    vk::VulkanProgramKind::Tessellation,
+                    Self::tess_pair_request_hash(control, evaluation),
+                ),
+                vk::program_key(
+                    namespace,
+                    vk::VulkanProgramKind::TessEvalCompute,
+                    Self::tess_eval_cs_request_hash(control, evaluation),
+                ),
+                vk::program_key(
+                    namespace,
+                    vk::VulkanProgramKind::Geometry,
+                    Self::geom_only_request_hash(geometry, fragment.as_ref()),
+                ),
+            ]),
             Self::RayTracing { stages, .. } => {
                 let passes = self.ray_passes()?;
                 Ok(passes
@@ -622,6 +714,40 @@ impl VulkanRecipe {
                     check_single(stages[2], ShaderStage::Fragment, f)?;
                 }
                 Ok(())
+            }
+            Self::TessellationGeometry {
+                vertex,
+                control,
+                evaluation,
+                geometry,
+                fragment,
+                ..
+            } => {
+                if stages.len() != 4 {
+                    return Err(
+                        "Vulkan tessellation+geometry recipe expects 4 program artifacts".into(),
+                    );
+                }
+                check_prog(
+                    stages[0],
+                    vk::VulkanProgramKind::TessVertex,
+                    Self::tess_vs_request_hash(vertex),
+                )?;
+                check_prog(
+                    stages[1],
+                    vk::VulkanProgramKind::Tessellation,
+                    Self::tess_pair_request_hash(control, evaluation),
+                )?;
+                check_prog(
+                    stages[2],
+                    vk::VulkanProgramKind::TessEvalCompute,
+                    Self::tess_eval_cs_request_hash(control, evaluation),
+                )?;
+                check_prog(
+                    stages[3],
+                    vk::VulkanProgramKind::Geometry,
+                    Self::geom_only_request_hash(geometry, fragment.as_ref()),
+                )
             }
             Self::RayTracing { stages: st, .. } => {
                 let passes = self.ray_passes()?;
@@ -753,6 +879,89 @@ impl VulkanRecipe {
                             .map_err(|e| e.to_string())?,
                     );
                 }
+            }
+            Self::TessellationGeometry {
+                vertex,
+                control,
+                evaluation,
+                geometry,
+                fragment,
+                ..
+            } => {
+                let vb = read(vertex.spirv_hash)?;
+                let cb = read(control.spirv_hash)?;
+                let eb = read(evaluation.spirv_hash)?;
+                let gb = read(geometry.spirv_hash)?;
+                let fb = fragment.as_ref().map(|f| read(f.spirv_hash)).transpose()?;
+                out.push(
+                    pipe.compile_vulkan_program(
+                        vk::VulkanProgramKind::TessVertex,
+                        Self::tess_vs_request_hash(vertex),
+                        &[vk::ProgramStageInput {
+                            spirv: &vb,
+                            model: EM_VERTEX,
+                            entry: &vertex.entry,
+                            specialization: &vertex.specialization,
+                        }],
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?,
+                );
+                let pair = [
+                    vk::ProgramStageInput {
+                        spirv: &cb,
+                        model: EM_TESS_CONTROL,
+                        entry: &control.entry,
+                        specialization: &control.specialization,
+                    },
+                    vk::ProgramStageInput {
+                        spirv: &eb,
+                        model: EM_TESS_EVAL,
+                        entry: &evaluation.entry,
+                        specialization: &evaluation.specialization,
+                    },
+                ];
+                out.push(
+                    pipe.compile_vulkan_program(
+                        vk::VulkanProgramKind::Tessellation,
+                        Self::tess_pair_request_hash(control, evaluation),
+                        &pair,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?,
+                );
+                out.push(
+                    pipe.compile_vulkan_program(
+                        vk::VulkanProgramKind::TessEvalCompute,
+                        Self::tess_eval_cs_request_hash(control, evaluation),
+                        &pair,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?,
+                );
+                let mut g_inputs = vec![vk::ProgramStageInput {
+                    spirv: &gb,
+                    model: EM_GEOMETRY,
+                    entry: &geometry.entry,
+                    specialization: &geometry.specialization,
+                }];
+                if let (Some(f), Some(ref b)) = (fragment.as_ref(), &fb) {
+                    g_inputs.push(vk::ProgramStageInput {
+                        spirv: b,
+                        model: EM_FRAGMENT,
+                        entry: &f.entry,
+                        specialization: &f.specialization,
+                    });
+                }
+                out.push(
+                    pipe.compile_vulkan_program(
+                        vk::VulkanProgramKind::Geometry,
+                        Self::geom_only_request_hash(geometry, fragment.as_ref()),
+                        &g_inputs,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?,
+                );
             }
             Self::RayTracing { stages, .. } => {
                 let passes = self.ray_passes()?;
@@ -1010,6 +1219,61 @@ impl VulkanRecipe {
                         .u32(g.intersection);
                 }
                 w.u32(*max_recursion_depth);
+            }
+            Self::TessellationGeometry {
+                vertex,
+                control,
+                evaluation,
+                geometry,
+                fragment,
+                patch_control_points,
+                sample_count,
+                color_formats,
+                blend,
+                depth_format,
+                stencil_format,
+                vertex_bindings,
+                vertex_attrs,
+                alpha_to_coverage,
+                rasterizer_discard,
+            } => {
+                w.u8(7);
+                vertex.encode(w);
+                control.encode(w);
+                evaluation.encode(w);
+                geometry.encode(w);
+                w.bool(fragment.is_some());
+                if let Some(f) = fragment {
+                    f.encode(w);
+                }
+                w.u32(*patch_control_points)
+                    .u8(*sample_count)
+                    .u32_slice(color_formats)
+                    .u32(blend.len() as u32);
+                for b in blend {
+                    w.bool(b.enable)
+                        .u32(b.src_color)
+                        .u32(b.dst_color)
+                        .u32(b.color_op)
+                        .u32(b.src_alpha)
+                        .u32(b.dst_alpha)
+                        .u32(b.alpha_op)
+                        .u8(b.write_mask);
+                }
+                w.u32(*depth_format)
+                    .u32(*stencil_format)
+                    .u32(vertex_bindings.len() as u32);
+                for vb in vertex_bindings {
+                    w.u32(vb.binding).u32(vb.stride).bool(vb.per_instance);
+                }
+                w.u32(vertex_attrs.len() as u32);
+                for va in vertex_attrs {
+                    w.u32(va.location)
+                        .u32(va.binding)
+                        .u32(va.format)
+                        .u32(va.offset);
+                }
+                w.bool(*alpha_to_coverage).bool(*rasterizer_discard);
             }
         }
     }
@@ -1321,6 +1585,83 @@ impl VulkanRecipe {
                     max_recursion_depth,
                 })
             }
+            7 => {
+                let vertex = VulkanStageRef::decode(r)?;
+                let control = VulkanStageRef::decode(r)?;
+                let evaluation = VulkanStageRef::decode(r)?;
+                let geometry = VulkanStageRef::decode(r)?;
+                let fragment = if r.bool()? {
+                    Some(VulkanStageRef::decode(r)?)
+                } else {
+                    None
+                };
+                let patch_control_points = r.u32()?;
+                let sample_count = r.u8()?;
+                let color_formats = r.u32_vec(8)?;
+                let blend_len = r.u32()? as usize;
+                if blend_len > 8 {
+                    return Err("pso manifest: too many Vulkan blend attachments".into());
+                }
+                let mut blend = Vec::with_capacity(blend_len);
+                for _ in 0..blend_len {
+                    blend.push(VulkanBlendAttachment {
+                        enable: r.bool()?,
+                        src_color: r.u32()?,
+                        dst_color: r.u32()?,
+                        color_op: r.u32()?,
+                        src_alpha: r.u32()?,
+                        dst_alpha: r.u32()?,
+                        alpha_op: r.u32()?,
+                        write_mask: r.u8()?,
+                    });
+                }
+                let depth_format = r.u32()?;
+                let stencil_format = r.u32()?;
+                let vb_len = r.u32()? as usize;
+                if vb_len > 32 {
+                    return Err("pso manifest: too many Vulkan vertex bindings".into());
+                }
+                let mut vertex_bindings = Vec::with_capacity(vb_len);
+                for _ in 0..vb_len {
+                    vertex_bindings.push(VulkanVertexBinding {
+                        binding: r.u32()?,
+                        stride: r.u32()?,
+                        per_instance: r.bool()?,
+                    });
+                }
+                let va_len = r.u32()? as usize;
+                if va_len > 32 {
+                    return Err("pso manifest: too many Vulkan vertex attributes".into());
+                }
+                let mut vertex_attrs = Vec::with_capacity(va_len);
+                for _ in 0..va_len {
+                    vertex_attrs.push(VulkanVertexAttr {
+                        location: r.u32()?,
+                        binding: r.u32()?,
+                        format: r.u32()?,
+                        offset: r.u32()?,
+                    });
+                }
+                let alpha_to_coverage = r.bool()?;
+                let rasterizer_discard = r.bool()?;
+                Ok(Self::TessellationGeometry {
+                    vertex,
+                    control,
+                    evaluation,
+                    geometry,
+                    fragment,
+                    patch_control_points,
+                    sample_count,
+                    color_formats,
+                    blend,
+                    depth_format,
+                    stencil_format,
+                    vertex_bindings,
+                    vertex_attrs,
+                    alpha_to_coverage,
+                    rasterizer_discard,
+                })
+            }
             tag => Err(format!("pso manifest: unknown Vulkan recipe kind {tag}")),
         }
     }
@@ -1588,6 +1929,61 @@ mod tests {
                     max_recursion_depth: 1,
                 },
                 vec![0x91, 0x92, 0x93],
+            ),
+            (
+                VulkanRecipe::TessellationGeometry {
+                    vertex: VulkanStageRef {
+                        spirv_hash: 0xa1,
+                        entry: "vs".into(),
+                        specialization: vec![],
+                        optimize: true,
+                        flip_y: false,
+                        point_size: false,
+                    },
+                    control: VulkanStageRef {
+                        spirv_hash: 0xa2,
+                        entry: "tcs".into(),
+                        specialization: vec![],
+                        optimize: true,
+                        flip_y: false,
+                        point_size: false,
+                    },
+                    evaluation: VulkanStageRef {
+                        spirv_hash: 0xa3,
+                        entry: "tes".into(),
+                        specialization: vec![],
+                        optimize: true,
+                        flip_y: false,
+                        point_size: false,
+                    },
+                    geometry: VulkanStageRef {
+                        spirv_hash: 0xa4,
+                        entry: "gs".into(),
+                        specialization: vec![],
+                        optimize: true,
+                        flip_y: false,
+                        point_size: false,
+                    },
+                    fragment: Some(VulkanStageRef {
+                        spirv_hash: 0xa5,
+                        entry: "fs".into(),
+                        specialization: vec![],
+                        optimize: true,
+                        flip_y: false,
+                        point_size: false,
+                    }),
+                    patch_control_points: 4,
+                    sample_count: 1,
+                    color_formats: vec![37],
+                    blend: vec![],
+                    depth_format: 0,
+                    stencil_format: 0,
+                    vertex_bindings: vec![],
+                    vertex_attrs: vec![],
+                    alpha_to_coverage: false,
+                    rasterizer_discard: false,
+                },
+                vec![0xa1, 0xa2, 0xa3, 0xa4, 0xa5],
             ),
         ] {
             let recipe = PsoRecipe::Vulkan {

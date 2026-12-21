@@ -213,6 +213,7 @@ fn original(manifest: &PortablePsoManifest, recipe: &PsoRecipe) -> Result<J> {
             | dxil_metal::pso_manifest::VulkanRecipe::Mesh { .. }
             | dxil_metal::pso_manifest::VulkanRecipe::Geometry { .. }
             | dxil_metal::pso_manifest::VulkanRecipe::Tessellation { .. }
+            | dxil_metal::pso_manifest::VulkanRecipe::TessellationGeometry { .. }
             | dxil_metal::pso_manifest::VulkanRecipe::RayTracing { .. } => {
                 excluded.insert("non_compute_pipeline".into());
                 (J::Null, J::Null)
