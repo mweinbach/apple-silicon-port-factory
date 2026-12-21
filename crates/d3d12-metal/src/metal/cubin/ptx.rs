@@ -4538,8 +4538,8 @@ impl<'f> EmitCtx<'f> {
                 ValTy::U16 => format!("uint16_t(metal::min(ptx_f2i_u32({r}), 65535u))"),
                 ValTy::S8 => format!("int8_t(metal::clamp(ptx_f2i_s32({r}), -128, 127))"),
                 ValTy::U8 => format!("uint8_t(metal::min(ptx_f2i_u32({r}), 255u))"),
-                ValTy::S64 => format!("int64_t({r})"),
-                ValTy::U64 => format!("uint64_t(metal::max({r}, 0.0f))"),
+                ValTy::S64 => format!("ptx_f2i_s64({r})"),
+                ValTy::U64 => format!("ptx_f2i_u64({r})"),
                 _ => format!("{}({r})", dst_ty.msl_type()),
             }
         } else if dst_ty.is_float() {
@@ -6847,14 +6847,27 @@ static inline uint32_t ptx_bfind_s32(int32_t a, bool shiftamt) {
 static inline int32_t ptx_f2i_s32(float x) {
     if (metal::isnan(x)) return 0;
     if (x <= -2147483648.0f) return (-2147483647 - 1);
-    if (x >= 2147483520.0f) return 2147483647;
+    if (x >= 2147483648.0f) return 2147483647;
     return int32_t(x);
 }
 
 static inline uint32_t ptx_f2i_u32(float x) {
     if (metal::isnan(x) || x <= 0.0f) return 0u;
-    if (x >= 4294967040.0f) return 0xffffffffu;
+    if (x >= 4294967296.0f) return 0xffffffffu;
     return uint32_t(x);
+}
+
+static inline int64_t ptx_f2i_s64(float x) {
+    if (metal::isnan(x)) return int64_t(0);
+    if (x <= -0x1p63f) return int64_t(0x8000000000000000ull);
+    if (x >= 0x1p63f) return int64_t(0x7fffffffffffffffull);
+    return int64_t(x);
+}
+
+static inline uint64_t ptx_f2i_u64(float x) {
+    if (metal::isnan(x) || x <= 0.0f) return uint64_t(0);
+    if (x >= 0x1p64f) return 0xffffffffffffffffull;
+    return uint64_t(x);
 }
 
 // Exact directed binary32 add/sub/mul (mode: 0=rz, 1=rm, 2=rp) using Dekker TwoSum and FMA.

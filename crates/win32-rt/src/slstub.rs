@@ -693,6 +693,9 @@ struct ViewportState {
     latest_frame_idx: u32,
     first_eval: bool,
     fg_first_present: bool,
+    /// Swapchain currently associated with this viewport for present-time DLSS-G
+    /// (prevents a second swapchain from hijacking this viewport's history).
+    fg_swapchain_id: Option<u64>,
     fg_presented_since_query: u32,
     logged_first_eval: bool,
     logged_first_present_fg: bool,
@@ -786,14 +789,84 @@ fn to_subrect(b: Option<TaggedBuf>) -> crate::dlssg_host::Subrect {
     }
 }
 
+/// Clear any present-time DLSS-G viewport association pinned to `swapchain_id`.
+pub(crate) fn on_swapchain_destroyed(swapchain_id: u64) {
+    let Some(m) = STATE.get() else {
+        return;
+    };
+    let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
+    for v in st.viewports.values_mut() {
+        if v.fg_swapchain_id == Some(swapchain_id) {
+            v.fg_swapchain_id = None;
+        }
+    }
+}
+
+/// Select the enabled DLSS-G viewport belonging to `swapchain_id` / `bb_addr`.
+///
+/// 1. Prefer a unique enabled viewport whose active `kBufferTypeBackbuffer` tag
+///    explicitly names `bb_addr` (viewports tagged with a different non-null
+///    backbuffer are never eligible).
+/// 2. Otherwise, because Streamline permits omitting `kBufferTypeBackbuffer` or
+///    passing a null resource pointer when attached to a single swapchain, pick
+///    a unique enabled untagged viewport only if it is already pinned to
+///    `swapchain_id` or `sole_swapchain` is true — never guessing across
+///    multiple swapchains or multiple untagged viewports.
+fn select_present_dlssg_viewport(
+    viewports: &HashMap<u32, ViewportState>,
+    bb_addr: usize,
+    cur_epoch: u32,
+    swapchain_id: u64,
+    sole_swapchain: bool,
+) -> Option<u32> {
+    let mut exact: Option<u32> = None;
+    let mut exact_count = 0usize;
+    let mut untagged: Option<u32> = None;
+    let mut untagged_count = 0usize;
+    for (&vp_id, v) in viewports {
+        if v.dlssg_opts.mode == 0 {
+            continue;
+        }
+        let tagged_bb = v
+            .tags
+            .get(&K_BUFFER_TYPE_BACKBUFFER)
+            .filter(|b| b.lifecycle == LIFECYCLE_VALID_UNTIL_EVALUATE || b.present_epoch == cur_epoch)
+            .copied()
+            .or_else(|| v.fg_tags.get(&K_BUFFER_TYPE_BACKBUFFER).copied())
+            .filter(|b| b.native != 0);
+        if let Some(bb) = tagged_bb {
+            if bb.native == bb_addr {
+                exact = Some(vp_id);
+                exact_count += 1;
+            }
+            continue;
+        }
+        let matches_sc = match v.fg_swapchain_id {
+            Some(id) => id == swapchain_id,
+            None => sole_swapchain,
+        };
+        if matches_sc {
+            untagged = Some(vp_id);
+            untagged_count += 1;
+        }
+    }
+    if exact_count > 0 {
+        return (exact_count == 1).then_some(exact?);
+    }
+    (untagged_count == 1).then_some(untagged?)
+}
+
 /// Inspect active viewports for `kFeatureDLSS_G` with `mode != eOff` and build
 /// a present-time interpolation job for `backbuffer`. Returns `None` when
-/// DLSS-G is off or required depth/motion tags were not supplied this frame.
+/// DLSS-G is off, no unique matching viewport exists, or required depth/motion
+/// tags were not supplied this frame.
 pub(crate) unsafe fn take_present_dlssg_job(
     backbuffer: *mut c_void,
     bb_w: u32,
     bb_h: u32,
     bb_fmt: u32,
+    swapchain_id: u64,
+    sole_swapchain: bool,
 ) -> Option<PresentDlssgJob> {
     if !has_active_dlssg() || backbuffer.is_null() || bb_w == 0 || bb_h == 0 {
         return None;
@@ -805,7 +878,13 @@ pub(crate) unsafe fn take_present_dlssg_job(
     if !st.dlss_g_loaded {
         return None;
     }
-    let (&vp_id, _) = st.viewports.iter().find(|(_, v)| v.dlssg_opts.mode != 0)?;
+    let vp_id = select_present_dlssg_viewport(
+        &st.viewports,
+        backbuffer as usize,
+        cur_epoch,
+        swapchain_id,
+        sole_swapchain,
+    )?;
     let entry = st.viewports.get_mut(&vp_id)?;
     let opts_g = entry.dlssg_opts;
     let consts = entry.latest_consts.unwrap_or_default();
@@ -845,6 +924,7 @@ pub(crate) unsafe fn take_present_dlssg_job(
     }
     let first = entry.fg_first_present;
     entry.fg_first_present = false;
+    entry.fg_swapchain_id = Some(swapchain_id);
     let log_first = !entry.logged_first_present_fg;
     entry.logged_first_present_fg = true;
     let prev_ns = entry.last_dlssg_ns;
@@ -1574,7 +1654,9 @@ unsafe extern "win64" fn sl_dlssg_set_options(
         || vp.dlssg_opts.color_width != opts.color_width
         || vp.dlssg_opts.color_height != opts.color_height;
     vp.dlssg_opts = opts;
-    if !was_on && now_on {
+    if !now_on {
+        vp.fg_swapchain_id = None;
+    } else if !was_on {
         vp.fg_first_present = true;
         vp.logged_first_present_fg = false;
     }
@@ -1893,6 +1975,11 @@ pub unsafe extern "win64" fn slSetFeatureLoaded(feature: u32, loaded: bool) -> i
             K_FEATURE_DLSS => st.dlss_loaded = loaded,
             K_FEATURE_DLSS_G => {
                 st.dlss_g_loaded = loaded;
+                if !loaded {
+                    for v in st.viewports.values_mut() {
+                        v.fg_swapchain_id = None;
+                    }
+                }
                 refresh_active_dlssg(&st);
             }
             K_FEATURE_DLSS_RR => st.dlss_rr_loaded = loaded,
@@ -1963,6 +2050,7 @@ pub unsafe extern "win64" fn slFreeResources(feature: u32, vp: *const u32) -> i3
             if let Some(entry) = st.viewports.get_mut(&vp_id) {
                 entry.dlssg_opts = DlssGOpts::default();
                 entry.fg_first_present = true;
+                entry.fg_swapchain_id = None;
                 entry.fg_tags.clear();
             }
             refresh_active_dlssg(&st);
@@ -4531,5 +4619,42 @@ mod tests {
             }
             assert_eq!(slShutdown(), OK);
         }
+    }
+
+    #[test]
+    fn select_present_dlssg_viewport_matches_backbuffer_and_swapchain() {
+        let mut vps: HashMap<u32, ViewportState> = HashMap::new();
+        let mut v0 = ViewportState::default();
+        v0.dlssg_opts.mode = 1;
+        vps.insert(0, v0);
+
+        // Single untagged viewport allowed only on sole swapchain or after pinning.
+        assert_eq!(select_present_dlssg_viewport(&vps, 0x1000, 1, 10, true), Some(0));
+        assert_eq!(select_present_dlssg_viewport(&vps, 0x1000, 1, 10, false), None);
+
+        // Once pinned to swapchain 10, another swapchain (20) must not steal it.
+        vps.get_mut(&0).unwrap().fg_swapchain_id = Some(10);
+        assert_eq!(select_present_dlssg_viewport(&vps, 0x1000, 1, 10, false), Some(0));
+        assert_eq!(select_present_dlssg_viewport(&vps, 0x2000, 1, 20, false), None);
+
+        // Adding a second untagged viewport on the sole swapchain is ambiguous -> None.
+        vps.get_mut(&0).unwrap().fg_swapchain_id = None;
+        let mut v1 = ViewportState::default();
+        v1.dlssg_opts.mode = 1;
+        vps.insert(1, v1);
+        assert_eq!(select_present_dlssg_viewport(&vps, 0x1000, 1, 10, true), None);
+
+        // Explicit non-null backbuffer tags disambiguate viewports and reject unmatched buffers.
+        vps.get_mut(&0).unwrap().tags.insert(
+            K_BUFFER_TYPE_BACKBUFFER,
+            TaggedBuf { native: 0x1000, present_epoch: 5, ..Default::default() },
+        );
+        vps.get_mut(&1).unwrap().tags.insert(
+            K_BUFFER_TYPE_BACKBUFFER,
+            TaggedBuf { native: 0x2000, present_epoch: 5, ..Default::default() },
+        );
+        assert_eq!(select_present_dlssg_viewport(&vps, 0x1000, 5, 10, false), Some(0));
+        assert_eq!(select_present_dlssg_viewport(&vps, 0x2000, 5, 20, false), Some(1));
+        assert_eq!(select_present_dlssg_viewport(&vps, 0x3000, 5, 30, true), None);
     }
 }

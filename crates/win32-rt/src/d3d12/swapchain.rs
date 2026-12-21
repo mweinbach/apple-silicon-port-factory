@@ -18,7 +18,7 @@ use crate::dxgi::{Factory, IID_IDXGIObject};
 use crate::types::*;
 use d3d12_metal::metal::swapchain::Swapchain as MtlSwapchain;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use crate::handles::Semaphore;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -126,6 +126,7 @@ pub struct SwapChain {
 }
 
 static CLASS: OnceLock<Class> = OnceLock::new();
+static LIVE_SWAPCHAINS: AtomicUsize = AtomicUsize::new(0);
 
 
 impl ComClass for SwapChain {
@@ -187,6 +188,8 @@ impl ComClass for SwapChain {
     }
 
     fn final_release(&self) {
+        LIVE_SWAPCHAINS.fetch_sub(1, Ordering::AcqRel);
+        crate::slstub::on_swapchain_destroyed(self.id);
         crate::dxgi::unregister_swapchain_alt_enter(self.hwnd, self.id);
         crate::macos::clear_window_swapchain_size(self.hwnd);
         super::cs::flush();
@@ -460,6 +463,7 @@ pub unsafe fn create(factory: *mut Obj<Factory>, queue: *mut c_void, hwnd: usize
         latency.obj_id(),
         crate::wait_trace::ObjMeta::SwapchainLatency(id),
     );
+    LIVE_SWAPCHAINS.fetch_add(1, Ordering::AcqRel);
     let o = Obj::new(SwapChain {
         id,
         factory: factory as usize,
@@ -540,14 +544,20 @@ unsafe fn do_present_traced(this: PS, sync: u32, flags: u32) -> HRESULT {
 /// buffer, presenting `1..=3` generated frames ahead of the real frame without
 /// advancing `st.sc.current`. Returns the `presentAfterMinimumDuration` to pass
 /// when presenting the real frame (or `None` when DLSS-G is off / pacing disabled).
-unsafe fn run_present_dlssg(st: &mut State, queue: *mut c_void, sync: u32) -> Option<f64> {
+unsafe fn run_present_dlssg(
+    st: &mut State,
+    swapchain_id: u64,
+    queue: *mut c_void,
+    sync: u32,
+) -> Option<f64> {
     if !crate::slstub::has_active_dlssg() {
         return None;
     }
     let idx = st.sc.current_buffer_index();
     let curr_bb = (*st.buffers.get(idx)?) as *mut c_void;
     let (w, h, fmt) = (st.desc.width, st.desc.height, st.desc.format);
-    let job = crate::slstub::take_present_dlssg_job(curr_bb, w, h, fmt)?;
+    let sole_swapchain = LIVE_SWAPCHAINS.load(Ordering::Acquire) <= 1;
+    let job = crate::slstub::take_present_dlssg_job(curr_bb, w, h, fmt, swapchain_id, sole_swapchain)?;
 
     let now_ns = crate::hitch::now_ns();
     // Measure interval outside the prior `Present`'s blocking `nextDrawable()`
@@ -705,7 +715,7 @@ unsafe fn present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
         return S_OK;
     }
     let mut st = s.st.lock().unwrap();
-    let fg_paced_min_dur = run_present_dlssg(&mut st, s.queue as *mut c_void, sync);
+    let fg_paced_min_dur = run_present_dlssg(&mut st, s.id, s.queue as *mut c_void, sync);
     let present_scope = crate::hitch::Scope::enter(crate::hitch::ActKind::Present, sync as u64);
     let res = if fg_paced_min_dur.is_some() {
         st.sc.present_detailed_paced(sync, fg_paced_min_dur)

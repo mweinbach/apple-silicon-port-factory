@@ -29,7 +29,7 @@ use super::pipeline::{compute_pipeline_from_function_tg, MtlComputePipeline};
 use super::resource::MtlBuffer;
 
 /// Bump whenever `ptx.rs` codegen changes so on-disk PSO archives stay fresh.
-pub(crate) const TRANSLATOR_VERSION: &str = "v10";
+pub(crate) const TRANSLATOR_VERSION: &str = "v11";
 
 const MAX_TEX_SLOTS: usize = 8192;
 const MAX_SURF_SLOTS: usize = 4096;
@@ -3490,5 +3490,68 @@ exit_early:
             ],
             "directed f32 bits: {d:08x?}"
         );
+
+        // Float-to-integer boundary values: 2147483520.0f and 4294967040.0f are exact in-range ints;
+        // 2^31 and 2^32 clamp to INT32_MAX / UINT32_MAX; s64/u64 clamp at +/-2^63 and 2^64.
+        let ptx_f2i = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_f2i(.param .u64 out_ptr) {
+    .reg .u64 %rd<6>;
+    .reg .s64 %sd<4>;
+    .reg .s32 %r<4>;
+    .reg .u32 %u<4>;
+    .reg .f32 %f<10>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.f32 %f0, 0f4effffff; // 2147483520.0f (max f32 < 2^31)
+    mov.f32 %f1, 0f4f000000; // 2147483648.0f (2^31)
+    mov.f32 %f2, 0fcf000000; // -2147483648.0f (-2^31)
+    mov.f32 %f3, 0f4f7fffff; // 4294967040.0f (max f32 < 2^32)
+    mov.f32 %f4, 0f4f800000; // 4294967296.0f (2^32)
+    mov.f32 %f5, 0f7fc00000; // NaN
+    mov.f32 %f6, 0f5f000000; // 2^63
+    mov.f32 %f7, 0fdf000000; // -2^63
+    mov.f32 %f8, 0f5f800000; // 2^64
+    mov.f32 %f9, 0f5effffff; // 2^63 - 2^39 (max f32 < 2^63)
+    cvt.rzi.s32.f32 %r0, %f0;
+    cvt.rzi.s32.f32 %r1, %f1;
+    cvt.rzi.s32.f32 %r2, %f2;
+    cvt.rzi.s32.f32 %r3, %f5;
+    cvt.rzi.u32.f32 %u0, %f3;
+    cvt.rzi.u32.f32 %u1, %f4;
+    cvt.rzi.s64.f32 %sd0, %f6;
+    cvt.rzi.s64.f32 %sd1, %f7;
+    cvt.rzi.s64.f32 %sd2, %f9;
+    cvt.rzi.s64.f32 %sd3, %f5;
+    cvt.rzi.u64.f32 %rd1, %f8;
+    st.global.s32 [%rd0+0], %r0;
+    st.global.s32 [%rd0+4], %r1;
+    st.global.s32 [%rd0+8], %r2;
+    st.global.s32 [%rd0+12], %r3;
+    st.global.u32 [%rd0+16], %u0;
+    st.global.u32 [%rd0+20], %u1;
+    st.global.s64 [%rd0+24], %sd0;
+    st.global.s64 [%rd0+32], %sd1;
+    st.global.s64 [%rd0+40], %sd2;
+    st.global.s64 [%rd0+48], %sd3;
+    st.global.u64 [%rd0+56], %rd1;
+    ret;
+}
+"#;
+        let fout = run_ptx_buf(ptx_f2i, "test_f2i", [1, 1, 1], [1, 1, 1], 64, &[]);
+        let u32_at = |o: usize| u32::from_le_bytes(fout[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(fout[o..o + 8].try_into().unwrap());
+        assert_eq!(u32_at(0) as i32, 2_147_483_520);
+        assert_eq!(u32_at(4) as i32, i32::MAX);
+        assert_eq!(u32_at(8) as i32, i32::MIN);
+        assert_eq!(u32_at(12) as i32, 0);
+        assert_eq!(u32_at(16), 4_294_967_040);
+        assert_eq!(u32_at(20), u32::MAX);
+        assert_eq!(u64_at(24) as i64, i64::MAX);
+        assert_eq!(u64_at(32) as i64, i64::MIN);
+        assert_eq!(u64_at(40) as i64, 0x7fff_ff80_0000_0000u64 as i64);
+        assert_eq!(u64_at(48) as i64, 0);
+        assert_eq!(u64_at(56), u64::MAX);
     }
 }
