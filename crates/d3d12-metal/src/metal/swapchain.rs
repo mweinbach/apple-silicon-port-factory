@@ -151,6 +151,9 @@ pub struct Swapchain {
     buf_linear_views: Vec<Option<super::present_thread::SendTex>>,
     pub current: usize,
     pub presents: u64,
+    /// Number of auxiliary frames presented via `present_aux_resource` since
+    /// the last real `Present` (used to label scheduled `genN` captures).
+    aux_since_present: u32,
     /// Host display refresh rate in Hz used to compute `presentAfterMinimumDuration`
     /// for `sync_interval >= 2` (e.g. 60 fps on 120 Hz ProMotion panels).
     refresh_hz: u32,
@@ -697,6 +700,7 @@ impl Swapchain {
             buf_linear_views,
             current: 0,
             presents: 0,
+            aux_since_present: 0,
             refresh_hz: default_host_refresh_hz(),
             state: Mutex::new(PresentState {
                 allocs,
@@ -851,6 +855,183 @@ impl Swapchain {
         Ok(())
     }
 
+    /// Index of the current swapchain back buffer (`GetCurrentBackBufferIndex`).
+    pub fn current_buffer_index(&self) -> usize {
+        self.current
+    }
+
+    /// Wait until a prior [`present_aux_resource`] completion token finishes on
+    /// the present queue (or main queue when headless).
+    pub fn wait_aux_present(&self, token: (u64, u64)) {
+        if token.0 != 0 {
+            self.queue.timeline.wait_cpu(token.0, u64::MAX);
+        }
+        if token.1 != 0 {
+            if let Some(pq) = &self.pq {
+                pq.timeline.wait_cpu(token.1, u64::MAX);
+            }
+        }
+    }
+
+    #[inline]
+    fn apply_display_sync(&self, st: &mut PresentState, want_sync: bool) {
+        if st.display_sync != want_sync {
+            st.display_sync = want_sync;
+            #[cfg(target_os = "macos")]
+            if let Some(l) = &self.layer {
+                l.0.setDisplaySyncEnabled(want_sync);
+            }
+        }
+    }
+
+    /// Present an auxiliary (e.g. frame-generated) texture without advancing
+    /// `self.current` or disturbing the game's back-buffer index. Returns
+    /// `(main_queue_v, present_queue_v)` so the caller can safely recycle `res`.
+    pub fn present_aux_resource(
+        &mut self,
+        res: &Arc<Resource>,
+        min_duration: Option<f64>,
+    ) -> Result<(u64, u64), String> {
+        objc2::rc::autoreleasepool(|_| {
+            if self.async_mode {
+                if let Some(pt) = &self.pthread {
+                    pt.drain();
+                }
+                if let Some(sq) = self.sq.as_deref() {
+                    if sq.timeline.completed() < self.last_sv {
+                        self.queue.wait(&sq.timeline, self.last_sv);
+                    }
+                }
+                self.async_mode = false;
+            }
+            let src = res.texture().ok_or("aux present resource is not a texture")?;
+            let pq = self.pq.clone();
+            let aux_idx = self.aux_since_present;
+            self.aux_since_present = self.aux_since_present.wrapping_add(1);
+            let next_frame = self.presents + 1;
+            let want_sync = !vsync_disabled_by_env()
+                && min_duration.is_some_and(|d| d.is_finite() && d > 1e-4);
+            let mut st = self.state.lock().unwrap();
+            self.apply_display_sync(&mut st, want_sync);
+            let pres_q: &Queue = pq.as_deref().unwrap_or(&self.queue);
+            let i = st.ring;
+            let ring_q: &Queue = match st.ring_owner[i] {
+                RingOwner::Main => &self.queue,
+                RingOwner::Stage => self.sq.as_deref().unwrap_or(&self.queue),
+                RingOwner::Present => pres_q,
+            };
+            ring_q.timeline.wait_cpu(st.ring_values[i], u64::MAX);
+            st.allocs[i].reset();
+            if super::device::shader_validation_enabled() {
+                if let Some(fresh) = super::device().and_then(|d| d.dev.newCommandBuffer()) {
+                    st.cbs[i] = fresh;
+                }
+            }
+            let drawable = match &self.layer {
+                Some(l) => Some(l.0.nextDrawable().ok_or("nextDrawable returned nil (aux)")?),
+                None => None,
+            };
+            st.ring = (i + 1) % RING;
+            let cb = st.cbs[i].clone();
+            cb.beginCommandBufferWithAllocator(&st.allocs[i].a);
+            let keep_views = if let Some(dst) = drawable.as_ref().map(|d| d.texture()) {
+                super::present_thread::render_present_pass(
+                    &cb,
+                    src,
+                    None,
+                    &dst,
+                    MTLStages::All,
+                    None,
+                )?
+            } else {
+                Vec::new()
+            };
+            let capture = if self.capture_mgr.is_none() {
+                let suffix = format!("gen{aux_idx}");
+                super::capture::take_aux_request_for_frame(next_frame, &suffix).and_then(|req| {
+                    let cap = prepare_capture(super::capture::global(), req, res, next_frame)?;
+                    let e = cb.computeCommandEncoder()?;
+                    e.barrierAfterQueueStages_beforeStages_visibilityOptions(
+                        MTLStages::All,
+                        MTLStages::Blit,
+                        MTL4VisibilityOptions::Device,
+                    );
+                    cap.encode(&e, src);
+                    e.endEncoding();
+                    Some(cap)
+                })
+            } else {
+                None
+            };
+            cb.endCommandBuffer();
+            let (vm, pv, owner, cap_queue) = match &drawable {
+                Some(drawable) => {
+                    let md: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&**drawable);
+                    let pq = pq.as_ref().ok_or("no present queue")?;
+                    let vm = self.queue.flush_timeline();
+                    pq.wait(&self.queue.timeline, vm);
+                    pq.q.waitForDrawable(md);
+                    let pv = Self::submit_present_for(pq, &cb, res, Retained::as_ptr(&st.allocs[i].a) as usize);
+                    if !keep_views.is_empty() {
+                        pq.defer_release(Box::new(keep_views));
+                    }
+                    pq.q.signalDrawable(md);
+                    if let Some(dur) = min_duration.filter(|d| d.is_finite() && *d > 0.0) {
+                        md.presentAfterMinimumDuration(dur);
+                    } else {
+                        md.present();
+                    }
+                    self.last_pv = pv;
+                    (vm, pv, RingOwner::Present, Arc::clone(pq))
+                }
+                None => {
+                    let v = Self::submit_present_for(&self.queue, &cb, res, Retained::as_ptr(&st.allocs[i].a) as usize);
+                    (v, 0, RingOwner::Main, Arc::clone(&self.queue))
+                }
+            };
+            let done_v = if owner == RingOwner::Present { pv } else { vm };
+            st.ring_values[i] = done_v;
+            st.ring_owner[i] = owner;
+            drop(st);
+            if let Some(c) = capture {
+                c.submit(cap_queue, done_v);
+            }
+            Ok((vm, pv))
+        })
+    }
+
+    /// Present the current back buffer, honoring an optional minimum display
+    /// duration (used when pacing a real frame immediately after frame-generated
+    /// auxiliary frames so the mailbox never drops them).
+    pub fn present_detailed_paced(
+        &mut self,
+        sync_interval: u32,
+        min_duration: Option<f64>,
+    ) -> Result<PresentResult, String> {
+        if min_duration.is_none() {
+            return self.present_detailed(sync_interval);
+        }
+        objc2::rc::autoreleasepool(|_| {
+            // CoreAnimation only enforces `presentAfterMinimumDuration` FIFO
+            // pacing while `displaySyncEnabled` is true; release it when the
+            // user disables vsync or DLSS-G pacing (`1e-6` sentinel).
+            let want_sync = !vsync_disabled_by_env()
+                && (sync_interval > 0 || min_duration.is_some_and(|d| d.is_finite() && d > 1e-4));
+            {
+                let mut st = self.state.lock().unwrap();
+                self.apply_display_sync(&mut st, want_sync);
+            }
+            let r = self.present_sync_with_min_dur(sync_interval, want_sync, min_duration);
+            self.aux_since_present = 0;
+            if r.is_err() {
+                return r;
+            }
+            self.current = (self.current + 1) % self.buffers.len();
+            self.presents += 1;
+            r
+        })
+    }
+
     /// Present the current back buffer. Returns the swapchain queue's
     /// timeline value covering the frame's work (for the frame-latency
     /// waitable).
@@ -866,19 +1047,14 @@ impl Swapchain {
             let want_sync = sync_interval > 0 && !vsync_disabled_by_env();
             {
                 let mut st = self.state.lock().unwrap();
-                if st.display_sync != want_sync {
-                    st.display_sync = want_sync;
-                    #[cfg(target_os = "macos")]
-                    if let Some(l) = &self.layer {
-                        l.0.setDisplaySyncEnabled(want_sync);
-                    }
-                }
+                self.apply_display_sync(&mut st, want_sync);
             }
             let r = if !want_sync && self.pthread.is_some() {
                 self.present_async()
             } else {
                 self.present_sync(sync_interval, want_sync)
             };
+            self.aux_since_present = 0;
             if r.is_err() {
                 return r;
             }
@@ -1147,13 +1323,12 @@ impl Swapchain {
     // to a drawable, private staging texture or fresh capture buffer. The
     // optional linear views come from our own committed buffers. The public
     // buffers vector can change, so verify the actual source at each submit.
-    fn submit_present(
-        &self,
+    fn submit_present_for(
         q: &Queue,
         cb: &super::queue::MtlCommandBuffer,
+        r: &Resource,
         alloc_key: usize,
     ) -> u64 {
-        let r = &self.buffers[self.current];
         if r.native.is_some() && r.placed_in.is_none() && r.texture().is_some_and(|t| {
             t.heap().is_none() && t.parentTexture().is_none() && t.buffer().is_none()
         }) {
@@ -1163,9 +1338,27 @@ impl Swapchain {
         }
     }
 
+    fn submit_present(
+        &self,
+        q: &Queue,
+        cb: &super::queue::MtlCommandBuffer,
+        alloc_key: usize,
+    ) -> u64 {
+        Self::submit_present_for(q, cb, &self.buffers[self.current], alloc_key)
+    }
+
     /// Vsync'd on-screen present (blit on the present queue from this
     /// thread) or offscreen present.
     fn present_sync(&mut self, sync_interval: u32, want_sync: bool) -> Result<PresentResult, String> {
+        self.present_sync_with_min_dur(sync_interval, want_sync, None)
+    }
+
+    fn present_sync_with_min_dur(
+        &mut self,
+        sync_interval: u32,
+        want_sync: bool,
+        override_min_dur: Option<f64>,
+    ) -> Result<PresentResult, String> {
         if self.async_mode {
             if let Some(pt) = &self.pthread {
                 pt.drain();
@@ -1425,7 +1618,9 @@ impl Swapchain {
                 #[cfg(target_os = "ios")]
                 let submission = crate::lifecycle::enter();
                 pq.q.signalDrawable(md);
-                if want_sync {
+                if let Some(min_dur) = override_min_dur.filter(|d| d.is_finite() && *d > 0.0) {
+                    md.presentAfterMinimumDuration(min_dur);
+                } else if want_sync {
                     if let Some(min_dur) = present_min_duration(sync_interval, self.refresh_hz) {
                         md.presentAfterMinimumDuration(min_dur / fg_onscreen_mult as f64);
                     } else {
@@ -2530,6 +2725,45 @@ mod tests {
         assert_eq!(present_min_duration(8, 120), Some(4.0 / 120.0));
         let d2_60 = present_min_duration(2, 60).unwrap();
         assert!((d2_60 - (1.0 / 30.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn present_aux_resource_updates_display_sync_and_aux_counter_on_gpu() {
+        if super::super::device().is_none() {
+            return;
+        }
+        let q0 = Arc::new(Queue::new(ListType::Direct, "aux present test q").unwrap());
+        let layer = CAMetalLayer::new();
+        layer.setDrawableSize(objc2_core_foundation::CGSize::new(8.0, 8.0));
+        let layer_ptr = Retained::as_ptr(&layer) as *mut std::ffi::c_void;
+        let mut sc = unsafe { Swapchain::new(layer_ptr, q0, 8, 8, 28, 2, &|f| f()).unwrap() };
+        let aux = Arc::clone(&sc.buffers[0]);
+        let before = sc.current_buffer_index();
+
+        // Paced aux present enables displaySyncEnabled on macOS without advancing `current`.
+        sc.present_aux_resource(&aux, Some(0.014)).unwrap();
+        assert_eq!(sc.current_buffer_index(), before);
+        assert_eq!(sc.aux_since_present, 1);
+        #[cfg(target_os = "macos")]
+        assert!(layer.displaySyncEnabled());
+
+        // Real paced present advances `current` and resets `aux_since_present`.
+        sc.present_detailed_paced(0, Some(0.014)).unwrap();
+        assert_eq!(sc.current_buffer_index(), (before + 1) % 2);
+        assert_eq!(sc.aux_since_present, 0);
+
+        // Unpaced FIFO sentinel (`1e-6`) releases `displaySyncEnabled` when `sync_interval == 0`.
+        sc.present_aux_resource(&aux, None).unwrap();
+        sc.present_detailed_paced(0, Some(1e-6)).unwrap();
+        assert_eq!(sc.aux_since_present, 0);
+        #[cfg(target_os = "macos")]
+        assert!(!layer.displaySyncEnabled());
+
+        let sched = super::super::capture::CaptureSchedule {
+            base: "out/f".into(),
+            ranges: vec![10..=10],
+        };
+        assert_eq!(sched.path_for_suffix(10, "gen2"), "out/f_10_gen2.png");
     }
 
     #[test]

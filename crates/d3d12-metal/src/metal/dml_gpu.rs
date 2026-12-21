@@ -183,12 +183,12 @@ inline float dml_apply_act(float x, uint kind, float p0, float p1) {
     }
 }
 
-template <typename T, bool TRANS_A, bool TRANS_B>
+template <typename T, bool TRANS_A, bool TRANS_B, int TILE>
 static inline void dml_gemm_impl(constant GemmParams& p, uint3 tgid) {
     uint batch = tgid.z;
     if (batch >= p.batches) return;
-    uint tile_m = tgid.y * 32u;
-    uint tile_n = tgid.x * 32u;
+    uint tile_m = tgid.y * uint(TILE);
+    uint tile_n = tgid.x * uint(TILE);
     if (tile_m >= p.m || tile_n >= p.n) return;
 
     device T* a_base = reinterpret_cast<device T*>(p.a_va) + batch * p.a_batch_stride;
@@ -207,7 +207,7 @@ static inline void dml_gemm_impl(constant GemmParams& p, uint3 tgid) {
     auto mB = tB.slice(TRANS_B ? 0 : int(tile_n), TRANS_B ? int(tile_n) : 0);
 
     constexpr auto desc = tensor_ops::matmul2d_descriptor(
-        32, 32, tensor_ops::dynamic_length_v<int>,
+        TILE, TILE, tensor_ops::dynamic_length_v<int>,
         TRANS_A, TRANS_B, false,
         tensor_ops::matmul2d_descriptor::mode::multiply);
     tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
@@ -237,18 +237,28 @@ static inline void dml_gemm_impl(constant GemmParams& p, uint3 tgid) {
     }
 }
 
-kernel void dml_gemm_f32_nn(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<float, false, false>(p, tgid); }
-kernel void dml_gemm_f32_nt(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<float, false, true>(p, tgid); }
-kernel void dml_gemm_f32_tn(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<float, true, false>(p, tgid); }
-kernel void dml_gemm_f32_tt(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<float, true, true>(p, tgid); }
+kernel void dml_gemm_f32_nn(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<float, false, false, 32>(p, tgid); }
+kernel void dml_gemm_f32_nt(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<float, false, true, 32>(p, tgid); }
+kernel void dml_gemm_f32_tn(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<float, true, false, 32>(p, tgid); }
+kernel void dml_gemm_f32_tt(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<float, true, true, 32>(p, tgid); }
 
-kernel void dml_gemm_f16_nn(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<half, false, false>(p, tgid); }
-kernel void dml_gemm_f16_nt(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<half, false, true>(p, tgid); }
-kernel void dml_gemm_f16_tn(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<half, true, false>(p, tgid); }
-kernel void dml_gemm_f16_tt(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<half, true, true>(p, tgid); }
+kernel void dml_gemm_f16_nn(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<half, false, false, 32>(p, tgid); }
+kernel void dml_gemm_f16_nt(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<half, false, true, 32>(p, tgid); }
+kernel void dml_gemm_f16_tn(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<half, true, false, 32>(p, tgid); }
+kernel void dml_gemm_f16_tt(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<half, true, true, 32>(p, tgid); }
+
+kernel void dml_gemm_f32_nn_64(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<float, false, false, 64>(p, tgid); }
+kernel void dml_gemm_f32_nt_64(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<float, false, true, 64>(p, tgid); }
+kernel void dml_gemm_f32_tn_64(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<float, true, false, 64>(p, tgid); }
+kernel void dml_gemm_f32_tt_64(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<float, true, true, 64>(p, tgid); }
+
+kernel void dml_gemm_f16_nn_64(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<half, false, false, 64>(p, tgid); }
+kernel void dml_gemm_f16_nt_64(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<half, false, true, 64>(p, tgid); }
+kernel void dml_gemm_f16_tn_64(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<half, true, false, 64>(p, tgid); }
+kernel void dml_gemm_f16_tt_64(constant GemmParams& p [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) { dml_gemm_impl<half, true, true, 64>(p, tgid); }
 "#;
 
-const KERNEL_NAMES: [&str; 8] = [
+const KERNEL_NAMES: [&str; 16] = [
     "dml_gemm_f32_nn",
     "dml_gemm_f32_nt",
     "dml_gemm_f32_tn",
@@ -257,6 +267,14 @@ const KERNEL_NAMES: [&str; 8] = [
     "dml_gemm_f16_nt",
     "dml_gemm_f16_tn",
     "dml_gemm_f16_tt",
+    "dml_gemm_f32_nn_64",
+    "dml_gemm_f32_nt_64",
+    "dml_gemm_f32_tn_64",
+    "dml_gemm_f32_tt_64",
+    "dml_gemm_f16_nn_64",
+    "dml_gemm_f16_nt_64",
+    "dml_gemm_f16_tn_64",
+    "dml_gemm_f16_tt_64",
 ];
 
 struct Kernels(Result<HashMap<&'static str, Retained<MtlComputePipeline>>, String>);
@@ -316,16 +334,24 @@ fn runner() -> &'static Mutex<Option<Runner>> {
     R.get_or_init(|| Mutex::new(None))
 }
 
-fn kernel_name(dtype: DmlDataType, trans_a: bool, trans_b: bool) -> &'static str {
-    match (dtype, trans_a, trans_b) {
-        (DmlDataType::Float32, false, false) => "dml_gemm_f32_nn",
-        (DmlDataType::Float32, false, true) => "dml_gemm_f32_nt",
-        (DmlDataType::Float32, true, false) => "dml_gemm_f32_tn",
-        (DmlDataType::Float32, true, true) => "dml_gemm_f32_tt",
-        (DmlDataType::Float16, false, false) => "dml_gemm_f16_nn",
-        (DmlDataType::Float16, false, true) => "dml_gemm_f16_nt",
-        (DmlDataType::Float16, true, false) => "dml_gemm_f16_tn",
-        (DmlDataType::Float16, true, true) => "dml_gemm_f16_tt",
+fn kernel_name(dtype: DmlDataType, trans_a: bool, trans_b: bool, use_64: bool) -> &'static str {
+    match (dtype, trans_a, trans_b, use_64) {
+        (DmlDataType::Float32, false, false, false) => "dml_gemm_f32_nn",
+        (DmlDataType::Float32, false, true, false) => "dml_gemm_f32_nt",
+        (DmlDataType::Float32, true, false, false) => "dml_gemm_f32_tn",
+        (DmlDataType::Float32, true, true, false) => "dml_gemm_f32_tt",
+        (DmlDataType::Float16, false, false, false) => "dml_gemm_f16_nn",
+        (DmlDataType::Float16, false, true, false) => "dml_gemm_f16_nt",
+        (DmlDataType::Float16, true, false, false) => "dml_gemm_f16_tn",
+        (DmlDataType::Float16, true, true, false) => "dml_gemm_f16_tt",
+        (DmlDataType::Float32, false, false, true) => "dml_gemm_f32_nn_64",
+        (DmlDataType::Float32, false, true, true) => "dml_gemm_f32_nt_64",
+        (DmlDataType::Float32, true, false, true) => "dml_gemm_f32_tn_64",
+        (DmlDataType::Float32, true, true, true) => "dml_gemm_f32_tt_64",
+        (DmlDataType::Float16, false, false, true) => "dml_gemm_f16_nn_64",
+        (DmlDataType::Float16, false, true, true) => "dml_gemm_f16_nt_64",
+        (DmlDataType::Float16, true, false, true) => "dml_gemm_f16_tn_64",
+        (DmlDataType::Float16, true, true, true) => "dml_gemm_f16_tt_64",
     }
 }
 
@@ -350,13 +376,28 @@ pub fn try_execute_gemm(
 }
 
 /// Unconditionally runs the Metal 4.1 MPP `matmul2d` GEMM kernel (used by [`try_execute_gemm`]
-/// and GPU unit tests).
+/// and GPU unit tests). Uses `64×64` threadgroup tiles (`32×32` per simdgroup) on `Apple10`+
+/// GPUs with Neural Accelerators when `m >= 64 && n >= 64`, and `32×32` otherwise.
 pub fn execute_gemm_force(
     a: (&Resource, u64),
     b: (&Resource, u64),
     c: Option<(&Resource, u64)>,
     out: (&Resource, u64),
     desc: &DmlGemmDesc,
+) -> Result<(), String> {
+    let use_64 = super::device().is_some_and(|d| d.has_neural_accelerators())
+        && desc.m >= 64
+        && desc.n >= 64;
+    execute_gemm_with_tile(a, b, c, out, desc, use_64)
+}
+
+fn execute_gemm_with_tile(
+    a: (&Resource, u64),
+    b: (&Resource, u64),
+    c: Option<(&Resource, u64)>,
+    out: (&Resource, u64),
+    desc: &DmlGemmDesc,
+    use_64: bool,
 ) -> Result<(), String> {
     if desc.batches == 0 || desc.m == 0 || desc.n == 0 || desc.k == 0 {
         return Ok(());
@@ -374,7 +415,8 @@ pub fn execute_gemm_force(
         _ => 0,
     };
 
-    let pso = kernel(kernel_name(desc.dtype, desc.trans_a, desc.trans_b))?;
+    let tile = if use_64 { 64usize } else { 32usize };
+    let pso = kernel(kernel_name(desc.dtype, desc.trans_a, desc.trans_b, use_64))?;
     let (act_kind, act_p0, act_p1) = desc.activation.encode();
     let params = GemmParams {
         a_va: a.0.gpu_va.saturating_add(a.1),
@@ -433,8 +475,8 @@ pub fn execute_gemm_force(
     enc.setComputePipelineState(pso);
     enc.dispatchThreadgroups_threadsPerThreadgroup(
         MTLSize {
-            width: (desc.n as usize).div_ceil(32),
-            height: (desc.m as usize).div_ceil(32),
+            width: (desc.n as usize).div_ceil(tile),
+            height: (desc.m as usize).div_ceil(tile),
             depth: desc.batches as usize,
         },
         MTLSize { width: 128, height: 1, depth: 1 },
@@ -745,6 +787,59 @@ mod tests {
                     got_f16[i]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn mpp_matmul2d_gemm_64x64_nax_tile_matches_32x32() {
+        if crate::metal::device().is_none() {
+            return;
+        }
+        let (m, n, k) = (73usize, 69usize, 48usize);
+        let a_vals: Vec<u16> = (0..m * k)
+            .map(|i| f32_to_f16_bits((((i * 17 + 3) % 19) as f32 - 9.0) * 0.0625))
+            .collect();
+        let b_vals: Vec<u16> = (0..n * k)
+            .map(|i| f32_to_f16_bits((((i * 13 + 7) % 17) as f32 - 8.0) * 0.0625))
+            .collect();
+        let a_bytes: Vec<u8> = a_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b_bytes: Vec<u8> = b_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let a = make_buf(&a_bytes);
+        let b = make_buf(&b_bytes);
+        let out32 = make_buf(&vec![0u8; m * n * 2]);
+        let out64 = make_buf(&vec![0u8; m * n * 2]);
+        let desc = DmlGemmDesc {
+            dtype: DmlDataType::Float16,
+            batches: 1,
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+            trans_a: false,
+            trans_b: true,
+            alpha: 1.0,
+            beta: 0.0,
+            a_batch_stride_elems: 0,
+            b_batch_stride_elems: 0,
+            out_batch_stride_elems: 0,
+            c_batch_stride_elems: 0,
+            c_row_stride_elems: 0,
+            c_col_stride_elems: 0,
+            has_c: false,
+            activation: DmlFusedActivation::None,
+        };
+        execute_gemm_with_tile((&a, 0), (&b, 0), None, (&out32, 0), &desc, false)
+            .expect("32x32 f16 gemm");
+        execute_gemm_with_tile((&a, 0), (&b, 0), None, (&out64, 0), &desc, true)
+            .expect("64x64 f16 gemm");
+        let s32 = out32.shared_slice(0, m * n * 2).unwrap();
+        let s64 = out64.shared_slice(0, m * n * 2).unwrap();
+        for i in 0..m * n {
+            let v32 = f16_bits_to_f32(u16::from_le_bytes([s32[i * 2], s32[i * 2 + 1]]));
+            let v64 = f16_bits_to_f32(u16::from_le_bytes([s64[i * 2], s64[i * 2 + 1]]));
+            assert!(
+                (v32 - v64).abs() <= 0.015625,
+                "64x64 vs 32x32 mismatch at {i}: v32={v32}, v64={v64}"
+            );
         }
     }
 }

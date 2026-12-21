@@ -94,6 +94,10 @@ pub struct CommandList {
     // Guard the hot recording path without taking a second mutex per command.
     open: AtomicBool,
     has_native: AtomicBool,
+    /// Set when a `launch_cubin` encode failed on this recording (cleared on Reset
+    /// or `take_cubin_failed`); kept separate from `Recording::failed` so hosted NGX
+    /// callers can cleanly fall back to MetalFX without poisoning the command list.
+    cubin_failed: AtomicBool,
     /// Calling-thread state. Reset may precede CS replay of a previous list.
     recording: Mutex<Recording>,
     /// Metal-side state, touched only by replayed commands (CS thread).
@@ -285,6 +289,7 @@ unsafe fn new_list(ty: u32, alloc: Option<*mut c_void>, pso: *mut c_void, riid: 
         health: current_health(),
         open: AtomicBool::new(false),
         has_native: AtomicBool::new(false),
+        cubin_failed: AtomicBool::new(false),
         recording: Mutex::default(),
         state: Mutex::new(ListState { l, gfx: GfxState::default(), error: None, close_hr: S_OK }),
         pending: Mutex::default(),
@@ -531,6 +536,7 @@ unsafe fn begin_list(this: PL, alloc: *mut c_void, pso: *mut c_void) -> HRESULT 
     let is_native = p.as_ref().is_some_and(PsoCmd::native);
     r.native = is_native;
     list.has_native.store(is_native, Ordering::Relaxed);
+    list.cubin_failed.store(false, Ordering::Release);
     r.submitted = false;
     list.open.store(true, Ordering::Relaxed);
     drop(r);
@@ -1251,6 +1257,40 @@ pub fn temporal_upscale_enabled() -> bool {
     d3d12_metal::metal::metalfx::is_temporal_enabled()
 }
 
+/// Whether the MetalFX denoising temporal scaler (`MTL4FXTemporalDenoisedScaler`,
+/// DLSS Ray Reconstruction equivalent) is enabled and supported.
+pub fn denoised_upscale_enabled() -> bool {
+    d3d12_metal::metal::metalfx::is_denoised_temporal_enabled()
+}
+
+/// Whether the MetalFX frame interpolator (`MTL4FXFrameInterpolator`, DLSS Frame
+/// Generation equivalent) is enabled and supported.
+pub fn frame_interpolate_enabled() -> bool {
+    d3d12_metal::metal::metalfx::is_frame_interpolator_enabled()
+}
+
+/// True when the native Metal DLSS 4.5 (rrlite M/L) backend is enabled globally
+/// or for the current scoped auto-DLSS call.
+pub fn dlss45_enabled() -> bool {
+    d3d12_metal::metal::dlss45::is_enabled()
+}
+
+/// Register an auto-discovered `nvngx_dlss.dll` path with the DLSS 4.5 backend.
+pub fn dlss45_register_discovered_dll(path: std::path::PathBuf) {
+    d3d12_metal::metal::dlss45::register_discovered_dll(path);
+}
+
+/// Probe and lazily initialize the native DLSS 4.5 engine for `path` (when it
+/// contains 310.7+ rrlite preset M/L tables and `PORT_DLSS45` is not `0`).
+pub fn dlss45_try_activate_for_dll(path: &std::path::Path) -> bool {
+    d3d12_metal::metal::dlss45::try_activate_for_dll(path)
+}
+
+/// Run `f` with the native DLSS 4.5 engine enabled strictly for this thread.
+pub fn dlss45_with_auto_enabled<R>(f: impl FnOnce() -> R) -> R {
+    d3d12_metal::metal::dlss45::with_auto_enabled(f)
+}
+
 /// Evict all cached `MTL4FXTemporalScaler` history entries associated with `context_id`.
 pub fn evict_temporal_scaler_context(context_id: u64) {
     d3d12_metal::metal::metalfx::evict_temporal_scaler_context(context_id);
@@ -1271,10 +1311,13 @@ pub struct TemporalUpscaleDesc {
     pub reset: bool,
     pub depth_reversed: bool,
     pub pre_exposure: f32,
+    pub exposure_scale: f32,
     pub auto_exposure: bool,
     pub dynamic_resolution: bool,
     pub output_resolution_motion_vectors: bool,
     pub jittered_motion_vectors: bool,
+    pub color_is_hdr: Option<bool>,
+    pub render_preset: u32,
     pub color_origin: [u32; 2],
     pub depth_origin: [u32; 2],
     pub motion_origin: [u32; 2],
@@ -1320,10 +1363,13 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
     let reset = desc.reset;
     let depth_reversed = desc.depth_reversed;
     let pre_exposure = desc.pre_exposure;
+    let exposure_scale = desc.exposure_scale;
     let auto_exposure = desc.auto_exposure;
     let dynamic_resolution = desc.dynamic_resolution;
     let output_resolution_motion_vectors = desc.output_resolution_motion_vectors;
     let jittered_motion_vectors = desc.jittered_motion_vectors;
+    let color_is_hdr = desc.color_is_hdr;
+    let render_preset = desc.render_preset;
     let color_origin = desc.color_origin;
     let depth_origin = desc.depth_origin;
     let motion_origin = desc.motion_origin;
@@ -1332,6 +1378,7 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
     let camera_near = desc.camera_near;
     let camera_far = desc.camera_far;
     let camera_fov_deg = desc.camera_fov_deg;
+    let auto_dlss45 = dlss45_enabled();
     rec(this, move |l| {
         let mut params = d3d12_metal::metal::metalfx::TemporalUpscaleParams::new(
             &d,
@@ -1349,10 +1396,13 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
         params.reset = reset;
         params.depth_reversed = depth_reversed;
         params.pre_exposure = pre_exposure;
+        params.exposure_scale = exposure_scale;
         params.auto_exposure = auto_exposure;
         params.dynamic_resolution = dynamic_resolution;
         params.output_resolution_motion_vectors = output_resolution_motion_vectors;
         params.jittered_motion_vectors = jittered_motion_vectors;
+        params.color_is_hdr = color_is_hdr;
+        params.render_preset = render_preset;
         params.color_origin = color_origin;
         params.depth_origin = depth_origin;
         params.motion_origin = motion_origin;
@@ -1361,8 +1411,330 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
         params.camera_near = camera_near;
         params.camera_far = camera_far;
         params.camera_fov_deg = camera_fov_deg;
-        if let Err(e) = l.l.upscale_temporal(&params) {
+        let res = if auto_dlss45 {
+            dlss45_with_auto_enabled(|| l.l.upscale_temporal(&params))
+        } else {
+            l.l.upscale_temporal(&params)
+        };
+        if let Err(e) = res {
             log::warn!(target: "d3d", "upscale_temporal: {e}");
+        }
+    });
+    true
+}
+
+/// Parameters for a denoising temporal upscale (DLSS Ray Reconstruction equivalent).
+/// `base` mirrors [`TemporalUpscaleDesc`]; the extra AOV pointers are optional (`null`
+/// when not tagged).
+pub struct DenoisedUpscaleDesc {
+    pub base: TemporalUpscaleDesc,
+    pub diffuse_albedo: *mut c_void,
+    pub specular_albedo: *mut c_void,
+    pub normal: *mut c_void,
+    pub roughness: *mut c_void,
+    pub specular_hit_distance: *mut c_void,
+    pub transparency_overlay: *mut c_void,
+}
+
+pub unsafe fn upscale_temporal_denoised(list: *mut c_void, desc: DenoisedUpscaleDesc) -> bool {
+    let Some(this) = Obj::<CommandList>::from_iface(list) else {
+        log::error!(target: "d3d", "upscale_temporal_denoised: foreign command list {list:?}");
+        return false;
+    };
+    let base = desc.base;
+    let (Some(d), Some(c)) = (res_arc(this, base.output), res_arc(this, base.color)) else {
+        log::error!(
+            target: "d3d",
+            "upscale_temporal_denoised: foreign resource (output={:?}, color={:?})",
+            base.output,
+            base.color
+        );
+        return false;
+    };
+    let (Some(depth), Some(motion)) = (res_arc(this, base.depth), res_arc(this, base.motion)) else {
+        return upscale_resources_subrect(
+            list,
+            base.output,
+            base.color,
+            base.render_size,
+            base.upscale_size,
+            base.color_origin,
+            base.output_origin,
+        );
+    };
+    let exposure = if base.exposure.is_null() { None } else { res_arc(this, base.exposure) };
+    let reactive =
+        if base.reactive_mask.is_null() { None } else { res_arc(this, base.reactive_mask) };
+    let aov = |p: *mut c_void| if p.is_null() { None } else { res_arc(this, p) };
+    let diffuse_albedo = aov(desc.diffuse_albedo);
+    let specular_albedo = aov(desc.specular_albedo);
+    let normal = aov(desc.normal);
+    let roughness = aov(desc.roughness);
+    let specular_hit_distance = aov(desc.specular_hit_distance);
+    let transparency_overlay = aov(desc.transparency_overlay);
+    let context_id = base.context_id;
+    let render_size = base.render_size;
+    let upscale_size = base.upscale_size;
+    let jitter_offset = base.jitter_offset;
+    let motion_vector_scale = base.motion_vector_scale;
+    let reset = base.reset;
+    let depth_reversed = base.depth_reversed;
+    let pre_exposure = base.pre_exposure;
+    let exposure_scale = base.exposure_scale;
+    let auto_exposure = base.auto_exposure;
+    let dynamic_resolution = base.dynamic_resolution;
+    let output_resolution_motion_vectors = base.output_resolution_motion_vectors;
+    let jittered_motion_vectors = base.jittered_motion_vectors;
+    let color_is_hdr = base.color_is_hdr;
+    let render_preset = base.render_preset;
+    let color_origin = base.color_origin;
+    let depth_origin = base.depth_origin;
+    let motion_origin = base.motion_origin;
+    let reactive_origin = base.reactive_origin;
+    let output_origin = base.output_origin;
+    rec(this, move |l| {
+        let mut params = d3d12_metal::metal::metalfx::TemporalUpscaleParams::new(
+            &d,
+            &c,
+            &depth,
+            &motion,
+            render_size,
+            upscale_size,
+        );
+        params.context_id = context_id;
+        params.exposure = exposure.as_deref();
+        params.reactive_mask = reactive.as_deref();
+        params.jitter_offset = jitter_offset;
+        params.motion_vector_scale = motion_vector_scale;
+        params.reset = reset;
+        params.depth_reversed = depth_reversed;
+        params.pre_exposure = pre_exposure;
+        params.exposure_scale = exposure_scale;
+        params.auto_exposure = auto_exposure;
+        params.dynamic_resolution = dynamic_resolution;
+        params.output_resolution_motion_vectors = output_resolution_motion_vectors;
+        params.jittered_motion_vectors = jittered_motion_vectors;
+        params.color_is_hdr = color_is_hdr;
+        params.render_preset = render_preset;
+        params.color_origin = color_origin;
+        params.depth_origin = depth_origin;
+        params.motion_origin = motion_origin;
+        params.reactive_origin = reactive_origin;
+        params.output_origin = output_origin;
+        let mut denoised = d3d12_metal::metal::metalfx::DenoisedUpscaleParams::new(params);
+        denoised.diffuse_albedo = diffuse_albedo.as_deref();
+        denoised.specular_albedo = specular_albedo.as_deref();
+        denoised.normal = normal.as_deref();
+        denoised.roughness = roughness.as_deref();
+        denoised.specular_hit_distance = specular_hit_distance.as_deref();
+        denoised.transparency_overlay = transparency_overlay.as_deref();
+        if let Err(e) = l.l.upscale_temporal_denoised(&denoised) {
+            log::warn!(target: "d3d", "upscale_temporal_denoised: {e}");
+        }
+    });
+    true
+}
+
+/// Parameters for a frame interpolation pass (DLSS Frame Generation equivalent).
+pub struct FrameInterpolateDesc {
+    pub context_id: u64,
+    pub output: *mut c_void,
+    pub color: *mut c_void,
+    pub prev_color: *mut c_void,
+    pub depth: *mut c_void,
+    pub motion: *mut c_void,
+    pub ui: *mut c_void,
+    pub distortion: *mut c_void,
+    pub output_size: [u32; 2],
+    pub input_size: [u32; 2],
+    pub motion_vector_scale: [f32; 2],
+    pub jitter_offset: [f32; 2],
+    pub reset: bool,
+    pub depth_reversed: bool,
+    pub delta_time: f32,
+    pub near_plane: f32,
+    pub far_plane: f32,
+    pub field_of_view: f32,
+    pub aspect_ratio: f32,
+    pub ui_composited: bool,
+}
+
+/// Outcome of a synchronous MetalFX frame-interpolation encode request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameInterpolateStatus {
+    /// MetalFX encoded an interpolated frame (`Ok(true)`).
+    Encoded,
+    /// Foreign or closed command list, or foreign required resource.
+    InvalidArgs,
+    /// MetalFX frame interpolation is disabled/unavailable or rejected the inputs (`Ok(false)`).
+    Unavailable,
+    /// Backend encode failed (`Err(_)`) or command-stream replay did not complete.
+    Failed,
+}
+
+struct ResolvedFrameInterpolate {
+    output: Arc<Res>,
+    color: Arc<Res>,
+    depth: Arc<Res>,
+    motion: Arc<Res>,
+    prev: Option<Arc<Res>>,
+    ui: Option<Arc<Res>>,
+    distortion: Option<Arc<Res>>,
+    desc: FrameInterpolateDesc,
+}
+
+impl ResolvedFrameInterpolate {
+    unsafe fn resolve(list: *mut c_void, desc: FrameInterpolateDesc) -> Option<(PL, Self)> {
+        let Some(this) = Obj::<CommandList>::from_iface(list) else {
+            log::error!(target: "d3d", "frame_interpolate: foreign command list {list:?}");
+            return None;
+        };
+        let (Some(output), Some(color), Some(depth), Some(motion)) = (
+            res_arc(this, desc.output),
+            res_arc(this, desc.color),
+            res_arc(this, desc.depth),
+            res_arc(this, desc.motion),
+        ) else {
+            log::error!(
+                target: "d3d",
+                "frame_interpolate: foreign resource (output={:?}, color={:?}, depth={:?}, motion={:?})",
+                desc.output,
+                desc.color,
+                desc.depth,
+                desc.motion
+            );
+            return None;
+        };
+        let opt = |p: *mut c_void| if p.is_null() { None } else { res_arc(this, p) };
+        Some((
+            this,
+            Self {
+                output,
+                color,
+                depth,
+                motion,
+                prev: opt(desc.prev_color),
+                ui: opt(desc.ui),
+                distortion: opt(desc.distortion),
+                desc,
+            },
+        ))
+    }
+
+    fn encode(self, l: &mut ListState) -> FrameInterpolateStatus {
+        let mut params = d3d12_metal::metal::metalfx::FrameInterpolateParams::new(
+            &self.output,
+            &self.color,
+            &self.depth,
+            &self.motion,
+        );
+        params.context_id = self.desc.context_id;
+        params.prev_color = self.prev.as_deref();
+        params.ui = self.ui.as_deref();
+        params.distortion = self.distortion.as_deref();
+        params.output_size = self.desc.output_size;
+        params.input_size = self.desc.input_size;
+        params.motion_vector_scale = self.desc.motion_vector_scale;
+        params.jitter_offset = self.desc.jitter_offset;
+        params.reset = self.desc.reset;
+        params.depth_reversed = self.desc.depth_reversed;
+        params.delta_time = self.desc.delta_time;
+        params.near_plane = self.desc.near_plane;
+        params.far_plane = self.desc.far_plane;
+        params.field_of_view = self.desc.field_of_view;
+        params.aspect_ratio = self.desc.aspect_ratio;
+        params.ui_composited = self.desc.ui_composited;
+        match l.l.frame_interpolate(&params) {
+            Ok(true) => FrameInterpolateStatus::Encoded,
+            Ok(false) => {
+                log::debug!(target: "d3d", "frame_interpolate: MetalFX frame interpolator unavailable; skipping frame");
+                FrameInterpolateStatus::Unavailable
+            }
+            Err(e) => {
+                log::warn!(target: "d3d", "frame_interpolate: {e}");
+                FrameInterpolateStatus::Failed
+            }
+        }
+    }
+}
+
+/// Flush pending commands on `this`, execute `f` in stream order (on the CS
+/// thread when active and not already on it), and wait for its result.
+unsafe fn run_sync<T: Send + 'static, F: FnOnce(&mut ListState) -> T + 'static>(
+    this: PL,
+    f: F,
+) -> Option<T> {
+    let cl = Obj::get(this);
+    let res: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
+    let res_out = Arc::clone(&res);
+    let run = move |l: &mut ListState| {
+        *res_out.lock().unwrap() = Some(f(l));
+    };
+    if cs::enabled() && !cs::on_cs() {
+        let target = {
+            let mut pending = cl.pending.lock().unwrap();
+            pending.push(run);
+            send(this, &mut pending)
+        };
+        cs::wait_for_replay(target);
+    } else {
+        let batch = {
+            let mut pending = cl.pending.lock().unwrap();
+            if pending.is_empty() {
+                None
+            } else {
+                let fresh = buf_pool().lock().unwrap().pop().unwrap_or_default();
+                Some(std::mem::replace(&mut *pending, fresh))
+            }
+        };
+        let mut s = st(this);
+        if let Some(mut batch) = batch {
+            batch.run(&mut s);
+            buf_pool().lock().unwrap().push(batch);
+        }
+        run(&mut s);
+    }
+    let out = res.lock().unwrap().take();
+    out
+}
+
+/// Record a MetalFX frame-interpolation pass on `list` and wait for command-stream
+/// replay so callers observe whether an interpolated frame was actually encoded.
+pub unsafe fn frame_interpolate(
+    list: *mut c_void,
+    desc: FrameInterpolateDesc,
+) -> FrameInterpolateStatus {
+    let Some((this, resolved)) = ResolvedFrameInterpolate::resolve(list, desc) else {
+        return FrameInterpolateStatus::InvalidArgs;
+    };
+    let cl = Obj::get(this);
+    if !cl.open.load(Ordering::Relaxed) {
+        let mut r = cl.recording.lock().unwrap();
+        if r.failed == S_OK {
+            r.failed = failed!(E_FAIL, "command recorded outside Begin/Close");
+        }
+        return FrameInterpolateStatus::InvalidArgs;
+    }
+    if !frame_interpolate_enabled() {
+        return FrameInterpolateStatus::Unavailable;
+    }
+    run_sync(this, move |l| resolved.encode(l)).unwrap_or(FrameInterpolateStatus::Failed)
+}
+
+/// Async variant of [`frame_interpolate`] that sets `encoded` to `true` once the
+/// command-stream worker confirms MetalFX actually encoded a frame (`Ok(true)`).
+/// Callers must call `super::cs::flush()` after `close_list` before reading `encoded`.
+pub(super) unsafe fn frame_interpolate_tracked(
+    list: *mut c_void,
+    desc: FrameInterpolateDesc,
+    encoded: Arc<AtomicBool>,
+) -> bool {
+    let Some((this, resolved)) = ResolvedFrameInterpolate::resolve(list, desc) else {
+        return false;
+    };
+    rec(this, move |l| {
+        if resolved.encode(l) == FrameInterpolateStatus::Encoded {
+            encoded.store(true, Ordering::Release);
         }
     });
     true
@@ -1383,6 +1755,185 @@ pub unsafe fn upscale_resources(
 pub unsafe fn resource_dimensions(iface: *mut c_void) -> Option<[u32; 2]> {
     let d = resource::from_ptr(iface)?;
     Some([d.r.desc.Width as u32, d.r.desc.Height])
+}
+
+/// Return the DXGI format of a D3D12 `Resource` COM object, or `0` if invalid.
+pub unsafe fn resource_format(iface: *mut c_void) -> u32 {
+    resource::from_ptr(iface).map_or(0, |d| d.r.desc.Format)
+}
+
+/// Clone the backing `d3d12_metal` `Resource` handle for a COM `ID3D12Resource*`.
+pub(super) unsafe fn resource_arc(iface: *mut c_void) -> Option<Arc<Res>> {
+    resource::from_ptr(iface).map(|d| d.r.clone())
+}
+
+/// Map an `_SRGB` DXGI swapchain format to its UAV-compatible linear format
+/// so frame-generation compute kernels can bind it as an `OutputInterpolated` UAV.
+pub fn uav_linear_dxgi_format(dxgi: u32) -> u32 {
+    match dxgi {
+        29 => 28, // R8G8B8A8_UNORM_SRGB -> R8G8B8A8_UNORM
+        91 => 87, // B8G8R8A8_UNORM_SRGB -> B8G8R8A8_UNORM
+        93 => 87, // B8G8R8X8_UNORM_SRGB -> B8G8R8A8_UNORM
+        other => other,
+    }
+}
+
+/// Allocate a private committed 2D texture usable as a frame-generation output
+/// (both UAV and RTV, plus SRV for presentation). Caller releases with [`release_resource_iface`].
+pub unsafe fn create_fg_output_resource(w: u32, h: u32, dxgi_fmt: u32) -> Option<*mut c_void> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let fmt = uav_linear_dxgi_format(dxgi_fmt);
+    let desc = d3d12_metal::types::ResourceDesc {
+        Dimension: d3d12_metal::types::dim::TEXTURE2D,
+        Width: w as u64,
+        Height: h,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: fmt,
+        SampleCount: 1,
+        Flags: d3d12_metal::types::resource_flags::ALLOW_UNORDERED_ACCESS
+            | d3d12_metal::types::resource_flags::ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let hp = d3d12_metal::types::HeapProperties {
+        Type: d3d12_metal::types::heap_type::DEFAULT,
+        ..Default::default()
+    };
+    let mtl = match Res::new_committed_default(&desc, &hp, "dlssg_fg_output") {
+        Ok(r) => r,
+        Err(e) => {
+            log::warn!(target: "d3d", "create_fg_output_resource({w}x{h}, fmt={fmt}): {e:?}");
+            return None;
+        }
+    };
+    Some(resource::Resource::wrap(Arc::new(mtl), 0, 0) as *mut c_void)
+}
+
+/// Create a closed-on-demand direct `(ID3D12CommandAllocator*, ID3D12GraphicsCommandList*)`
+/// pair for internal present-time frame-generation work (initially closed).
+pub(crate) unsafe fn create_internal_direct_pair() -> Option<(*mut c_void, *mut c_void)> {
+    let mut alloc = std::ptr::null_mut();
+    if super::queue::create_allocator(0, &IID_ID3D12CommandAllocator, &mut alloc) != S_OK {
+        return None;
+    }
+    let mut list = std::ptr::null_mut();
+    if create(0, alloc, std::ptr::null_mut(), &IID_ID3D12GraphicsCommandList, &mut list) != S_OK {
+        com_release(alloc);
+        return None;
+    }
+    let _ = close_list(list);
+    Some((alloc, list))
+}
+
+pub(crate) unsafe fn reset_list(list: *mut c_void, alloc: *mut c_void) -> HRESULT {
+    let Some(this) = Obj::<CommandList>::from_iface(list) else {
+        return E_INVALIDARG;
+    };
+    reset(this, alloc, std::ptr::null_mut())
+}
+
+pub(crate) unsafe fn close_list(list: *mut c_void) -> HRESULT {
+    let Some(this) = Obj::<CommandList>::from_iface(list) else {
+        return E_INVALIDARG;
+    };
+    close(this)
+}
+
+pub(crate) unsafe fn release_com(iface: *mut c_void) {
+    if !iface.is_null() {
+        com_release(iface);
+    }
+}
+
+/// Compile or retrieve a cached CUDA fatbin/PTX compute shader.
+pub fn cubin_create_shader(
+    blob: &[u8],
+    block: [u32; 3],
+    entry_name: Option<&str>,
+    dyn_shared_bytes: u32,
+) -> Result<u64, String> {
+    d3d12_metal::metal::cubin::create_shader(blob, block, entry_name, dyn_shared_bytes)
+}
+
+/// Release a compiled cubin shader handle.
+pub fn cubin_destroy_shader(handle: u64) -> bool {
+    d3d12_metal::metal::cubin::destroy_shader(handle)
+}
+
+/// Register a CUDA texture object from D3D12 SRV + sampler CPU descriptor handles.
+pub unsafe fn cubin_register_texture(srv_cpu: usize, smp_cpu: usize) -> Result<u32, String> {
+    d3d12_metal::metal::cubin::register_texture_from_cpu_handles(srv_cpu, smp_cpu)
+}
+
+/// Register a CUDA surface object from a D3D12 UAV CPU descriptor handle,
+/// optionally passing the UAV's `DXGI_FORMAT` for packed `sust.b.2d.b32` stores.
+pub unsafe fn cubin_register_surface_with_format(
+    uav_cpu: usize,
+    dxgi_fmt: u32,
+) -> Result<u32, String> {
+    d3d12_metal::metal::cubin::register_surface_from_cpu_handle_with_format(uav_cpu, dxgi_fmt)
+}
+
+/// Read the raw sampler GPU resource ID from a D3D12 sampler CPU descriptor handle.
+pub unsafe fn cubin_read_sampler_id(smp_cpu: usize) -> u64 {
+    d3d12_metal::metal::cubin::read_sampler_id_from_cpu_handle(smp_cpu)
+}
+
+/// Read the raw texture GPU resource ID from a D3D12 SRV/UAV CPU descriptor handle.
+pub unsafe fn cubin_read_texture_id(desc_cpu: usize) -> u64 {
+    d3d12_metal::metal::cubin::read_texture_id_from_cpu_handle(desc_cpu)
+}
+
+/// Register a `(texture_id, sampler_id)` pair directly in the cubin object table.
+pub fn cubin_register_texture_id(tex_id: u64, smp_id: u64) -> Result<u32, String> {
+    d3d12_metal::metal::cubin::register_texture_id(tex_id, smp_id)
+}
+
+/// Register a surface texture GPU resource ID directly in the cubin object table.
+pub fn cubin_register_surface_id(rw_id: u64) -> Result<u32, String> {
+    d3d12_metal::metal::cubin::register_surface_id(rw_id)
+}
+
+/// Return and clear whether any [`launch_cubin`] call failed on `list`.
+pub(crate) unsafe fn take_cubin_failed(list: *mut c_void) -> bool {
+    Obj::<CommandList>::from_iface(list)
+        .is_some_and(|this| Obj::get(this).cubin_failed.swap(false, Ordering::AcqRel))
+}
+
+/// Record a compiled CUDA cubin compute dispatch on a D3D12 command list.
+///
+/// Waits for command-stream replay so encode failures (for example unknown
+/// handles, shader compile errors, or spilled-shared-memory pool limits) are
+/// returned directly instead of reported as `NVAPI_OK`.
+pub unsafe fn launch_cubin(
+    list: *mut c_void,
+    handle: u64,
+    grid: [u32; 3],
+    params: &[u8],
+) -> Result<(), String> {
+    let Some(this) = Obj::<CommandList>::from_iface(list) else {
+        return Err(format!("launch_cubin: foreign command list {list:?}"));
+    };
+    let cl = Obj::get(this);
+    if !cl.open.load(Ordering::Relaxed) {
+        let mut r = cl.recording.lock().unwrap();
+        if r.failed == S_OK {
+            r.failed = failed!(E_FAIL, "command recorded outside Begin/Close");
+        }
+        cl.cubin_failed.store(true, Ordering::Release);
+        return Err("launch_cubin: command list is not open".into());
+    }
+    let owned = params.to_vec();
+    let out = run_sync(this, move |l| l.l.launch_cubin(handle, grid, &owned)).unwrap_or_else(|| {
+        Err(format!("launch_cubin({handle:#x}, {grid:?}): replay did not complete"))
+    });
+    if let Err(ref e) = out {
+        cl.cubin_failed.store(true, Ordering::Release);
+        log::warn!(target: "d3d", "launch_cubin({handle:#x}, {grid:?}): {e}");
+    }
+    out
 }
 
 /// Returns `true` when `iface` is a valid D3D12 `CommandList` COM object created by us.
@@ -2347,6 +2898,42 @@ mod tests {
             assert_eq!(close_fn(list), S_OK);
             cs::flush();
             assert!(cl.state.lock().unwrap().l.sample_positions().is_empty());
+
+            com_release(list);
+            com_release(alloc);
+        }
+    }
+
+    #[test]
+    fn launch_cubin_propagates_backend_failure() {
+        if d3d12_metal::metal::device().is_none() {
+            return;
+        }
+        unsafe {
+            assert!(launch_cubin(std::ptr::null_mut(), 1, [1, 1, 1], &[]).is_err());
+
+            let mut alloc: *mut c_void = std::ptr::null_mut();
+            assert_eq!(queue::create_allocator(0, &IID_ID3D12CommandAllocator, &mut alloc), S_OK);
+            let mut list: *mut c_void = std::ptr::null_mut();
+            assert_eq!(create(0, alloc, std::ptr::null_mut(), &IID_ID3D12GraphicsCommandList, &mut list), S_OK);
+
+            // Unknown cubin handle must return Err synchronously and set `cubin_failed`
+            // without poisoning the command list for MetalFX fallback.
+            assert!(launch_cubin(list, 0xdead_beef, [1, 1, 1], &[]).is_err());
+            assert!(take_cubin_failed(list));
+            assert!(!take_cubin_failed(list));
+
+            // Oversized spilled-shared-memory pool (> MAX_SPILLED_SMEM_POOL_BYTES) must also fail.
+            let ptx = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() { .shared .b8 s[40960]; st.shared.u8 [s], 0; ret; }\n";
+            let h = cubin_create_shader(ptx.as_bytes(), [32, 1, 1], Some("e"), 0).unwrap();
+            assert!(launch_cubin(list, h, [16384, 1, 1], &[]).is_err());
+            assert!(take_cubin_failed(list));
+            assert!(cubin_destroy_shader(h));
+
+            // Closing remains valid; launching on a closed list fails and sets the flag.
+            assert_eq!(close_list(list), S_OK);
+            assert!(launch_cubin(list, 0xdead_beef, [1, 1, 1], &[]).is_err());
+            assert!(take_cubin_failed(list));
 
             com_release(list);
             com_release(alloc);

@@ -374,10 +374,15 @@ pub struct Device {
     pub unified_memory: bool,
     pub recommended_working_set: u64,
     pub metal4: bool,
-    /// Highest recognized Apple GPU family (`7` = M1, `8` = M2, `9` = M3/M4, `10` = M5, `11` = M6+).
+    /// Highest recognized Apple GPU family (`7` = M1/A14, `8` = M2/A15–A16,
+    /// `9` = M3/M4/A17–A18, `10` = M5/A19, `11` = M6/A20+).
     pub apple_gpu_family: u32,
-    /// True on Apple GPU Family 10+ (e.g. M5 / M6 / A19 Pro+).
+    /// True on Apple GPU Family 10+ (e.g. M5 / A19 / M6 / A20 Pro+), required for per-core
+    /// GPU Neural Accelerators (NAX) and macOS 27 `Apple10`+ graphics features.
     pub apple10: bool,
+    /// True on Apple GPU Family 11+ (e.g. M6 / A20 Pro+), which adds native double-rate
+    /// plain FP8 throughput on the per-core GPU Neural Accelerators.
+    pub apple11: bool,
     /// True when the GPU supports hardware fragment Raster Order Groups.
     pub raster_order_groups: bool,
     /// True when the GPU supports fixed-function color blending on 32-bit float
@@ -429,6 +434,7 @@ pub fn device() -> Option<&'static Device> {
             let metal4 = dev.supportsFamily(MTLGPUFamily::Metal4);
             let apple_gpu_family = detect_apple_gpu_family(&dev);
             let apple10 = apple_gpu_family >= 10;
+            let apple11 = apple_gpu_family >= 11;
             let raster_order_groups = dev.areRasterOrderGroupsSupported();
             #[allow(deprecated)]
             let float32_blend = dev.supportsFamily(MTLGPUFamily::Mac2);
@@ -470,6 +476,7 @@ pub fn device() -> Option<&'static Device> {
                 metal4,
                 apple_gpu_family,
                 apple10,
+                apple11,
                 raster_order_groups,
                 float32_blend,
                 shader_validation,
@@ -493,6 +500,21 @@ pub fn device() -> Option<&'static Device> {
 }
 
 impl Device {
+    /// True when the GPU includes per-core Neural Accelerators (NAX: `Apple10`+,
+    /// i.e. M5 / A19 / M6 / A20 Pro and later) on Metal 4, reached via
+    /// `mpp::tensor_ops::matmul2d` rather than legacy `simdgroup_multiply_accumulate`.
+    #[inline]
+    pub fn has_neural_accelerators(&self) -> bool {
+        self.apple10 && self.metal4
+    }
+
+    /// True on `Apple11`+ (M6 / A20 Pro and later) where the GPU Neural Accelerators
+    /// provide native double-rate plain FP8 throughput over FP16.
+    #[inline]
+    pub fn has_native_fp8_nax(&self) -> bool {
+        self.apple11 && self.metal4
+    }
+
     /// Reported dedicated VRAM / device-local heap budget in bytes: honors
     /// `PORT_VRAM_MB` / `AW2_VRAM_MB` if set; clamps to `MIN_REPORTED_VRAM` on iOS
     /// and `[MIN_REPORTED_VRAM, MAX_REPORTED_VRAM]` on macOS.

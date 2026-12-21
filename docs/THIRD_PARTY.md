@@ -36,6 +36,7 @@ Fetched via `./scripts/third_party.sh` (plain `git clone --depth 1`, no git subm
 | `faudio` | `FNA-XNA/FAudio` | Reference for XAudio2 semantics (today `xaudio2_9redist.dll` runs on our CoreAudio WASAPI shim). |
 | `vgmstream` | `vgmstream/vgmstream` | Wwise `.wem` Vorbis codebook tables (consumed at build time by `crates/wwise-audio/build.rs`) and decoder reference. |
 | `wwiser` | `bnnm/wwiser` | Wwise 2022.1 (v145) `.bnk` HIRC layout reference for `crates/wwise-audio`. |
+| `opendlss-nr` | `maanHimself/OpenDLSS-NR` (MIT) | Reference implementation and parity specifications for the opt-in Metal 4.1 neural rendering backend in `crates/d3d12-metal/src/metal/nr/` (contains no NVIDIA weights or headers). |
 | `DirectStorage` / `NVIDIA/libdeflate` | `microsoft/DirectStorage` (Apache-2.0) · `NVIDIA/libdeflate` (MIT / Apache-2.0, Eric Biggers & NVIDIA) | Microsoft GDeflate v1 specification, 32-way interleaved Deflate64 bitstream layout, and 2-level Huffman decode-table algorithm referenced by `crates/win32-rt/src/misc/dstorage/gdeflate.rs`. |
 
 ### Wine reference and export audit

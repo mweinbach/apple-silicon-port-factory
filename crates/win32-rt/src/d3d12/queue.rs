@@ -67,6 +67,24 @@ pub unsafe fn from_ptr<'a>(p: *mut c_void) -> Option<&'a CommandQueue> {
     Obj::<CommandQueue>::from_iface(p).map(|o| &(*o).inner)
 }
 
+/// Submit a single closed D3D12 command list on `queue` (used by internal
+/// present-time frame-generation hooks).
+pub(crate) unsafe fn submit_one_list(queue: *mut c_void, list: *mut c_void) {
+    let Some(q) = Obj::<CommandQueue>::from_iface(queue) else {
+        return;
+    };
+    let arr = [list];
+    execute_command_lists(q, 1, arr.as_ptr());
+}
+
+/// Reset a `CommandAllocator` COM interface owned by an internal caller.
+pub(crate) unsafe fn reset_allocator(alloc: *mut c_void) -> HRESULT {
+    let Some(a) = Obj::<CommandAllocator>::from_iface(alloc) else {
+        return E_INVALIDARG;
+    };
+    allocator_reset(a)
+}
+
 pub unsafe fn create(desc: *const CommandQueueDesc, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
     if desc.is_null() {
         return failed!(E_INVALIDARG, "CreateCommandQueue: null desc");

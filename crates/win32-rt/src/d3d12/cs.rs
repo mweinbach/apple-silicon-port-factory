@@ -351,6 +351,10 @@ pub fn flush() {
 /// Wait for CPU recording/admission results without forcing a Metal commit
 /// or waiting for the GPU. In particular a queue may be waiting on a fence
 /// the caller will signal only after ExecuteCommandLists returns.
+pub(super) fn on_cs() -> bool {
+    ON_CS.with(|c| c.get())
+}
+
 pub(super) fn wait_for_replay(target: u64) {
     if !enabled() || ON_CS.with(|c| c.get()) {
         return;

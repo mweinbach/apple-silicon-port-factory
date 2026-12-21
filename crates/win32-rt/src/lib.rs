@@ -59,6 +59,7 @@ win64_abi::win64_mods! {
     pub mod dxgi;
     pub mod d3d11;
     pub mod slstub;
+    pub mod dlssg_host;
     pub mod eossdk;
     pub mod native_module;
 }
@@ -1040,6 +1041,12 @@ pub trait LoaderOps: Send + Sync {
         bytes: Vec<u8>,
     ) -> Result<usize, u32> {
         let _ = (name, file, bytes);
+        Err(types::err::ERROR_NOT_SUPPORTED)
+    }
+    /// Map and initialize a host-filesystem PE DLL directly, bypassing builtin
+    /// routing overrides (used by opt-in middleware hosts such as DLSS-G).
+    fn load_host_library(&self, host_path: &std::path::Path) -> Result<usize, u32> {
+        let _ = host_path;
         Err(types::err::ERROR_NOT_SUPPORTED)
     }
     fn free_library(&self, hmod: usize) -> bool;
@@ -2312,14 +2319,19 @@ mod tests {
             assert_eq!(slstub::slInit(std::ptr::null(), 0), slstub::result::OK);
             // Clear the test registry to verify slGetFeatureFunction itself registers on demand.
             REG.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(HashSet::clear);
-            for name in [
-                c"slDLSSGetOptimalSettings",
-                c"slDLSSSetOptions",
-                c"slDLSSGetState",
+            for (feature, name) in [
+                (slstub::K_FEATURE_DLSS, c"slDLSSGetOptimalSettings"),
+                (slstub::K_FEATURE_DLSS, c"slDLSSSetOptions"),
+                (slstub::K_FEATURE_DLSS, c"slDLSSGetState"),
+                (slstub::K_FEATURE_DLSS_RR, c"slDLSSDGetOptimalSettings"),
+                (slstub::K_FEATURE_DLSS_RR, c"slDLSSDSetOptions"),
+                (slstub::K_FEATURE_DLSS_RR, c"slDLSSDGetState"),
+                (slstub::K_FEATURE_DLSS_G, c"slDLSSGSetOptions"),
+                (slstub::K_FEATURE_DLSS_G, c"slDLSSGGetState"),
             ] {
                 let mut fn_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
                 assert_eq!(
-                    slstub::slGetFeatureFunction(slstub::K_FEATURE_DLSS, name.as_ptr(), &mut fn_ptr),
+                    slstub::slGetFeatureFunction(feature, name.as_ptr(), &mut fn_ptr),
                     slstub::result::OK
                 );
                 assert!(!fn_ptr.is_null());

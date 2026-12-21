@@ -67,6 +67,9 @@ pub mod synth {
     pub const FILL_OCCL: u64 = 0xffff_ff00_0000_000a;
     pub const METALFX_TEMPORAL: u64 = 0xffff_ff00_0000_000b;
     pub const METALFX_SPATIAL: u64 = 0xffff_ff00_0000_000c;
+    pub const METALFX_DENOISED: u64 = 0xffff_ff00_0000_000d;
+    pub const METALFX_FRAME_INTERP: u64 = 0xffff_ff00_0000_000e;
+    pub const CUBIN: u64 = 0xffff_ff00_0000_000f;
 
     pub fn name(key: u64) -> Option<&'static str> {
         match key {
@@ -82,6 +85,9 @@ pub mod synth {
             FILL_OCCL => Some("aw2:fill_occl"),
             METALFX_TEMPORAL => Some("port:metalfx_temporal"),
             METALFX_SPATIAL => Some("port:metalfx_spatial"),
+            METALFX_DENOISED => Some("port:metalfx_denoised"),
+            METALFX_FRAME_INTERP => Some("port:metalfx_frame_interp"),
+            CUBIN => Some("port:cubin"),
             _ => None,
         }
     }
@@ -257,11 +263,11 @@ impl ContributorKey {
     }
 }
 
-/// First dynamic contributor ID (`1..=12` are pre-assigned to `synth::*` constants for
+/// First dynamic contributor ID (`1..=14` are pre-assigned to `synth::*` constants for
 /// lock-free hot-path attribution of internal utility/copy/clear/ML passes).
-const FIRST_DYNAMIC_CONTRIB_ID: u32 = 13;
+const FIRST_DYNAMIC_CONTRIB_ID: u32 = 16;
 
-/// Lock-free mapping from `synth::*` constants to fixed contributor IDs `1..=12`.
+/// Lock-free mapping from `synth::*` constants to fixed contributor IDs `1..=15`.
 #[inline]
 pub const fn synth_contrib_id(synth_key: u64) -> u32 {
     match synth_key {
@@ -277,6 +283,9 @@ pub const fn synth_contrib_id(synth_key: u64) -> u32 {
         synth::FILL_OCCL => 10,
         synth::METALFX_TEMPORAL => 11,
         synth::METALFX_SPATIAL => 12,
+        synth::METALFX_DENOISED => 13,
+        synth::METALFX_FRAME_INTERP => 14,
+        synth::CUBIN => 15,
         _ => 0,
     }
 }
@@ -295,6 +304,9 @@ const fn synth_key_from_contrib_id(id: u32) -> Option<u64> {
         10 => Some(synth::FILL_OCCL),
         11 => Some(synth::METALFX_TEMPORAL),
         12 => Some(synth::METALFX_SPATIAL),
+        13 => Some(synth::METALFX_DENOISED),
+        14 => Some(synth::METALFX_FRAME_INTERP),
+        15 => Some(synth::CUBIN),
         _ => None,
     }
 }
