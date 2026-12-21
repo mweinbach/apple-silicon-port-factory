@@ -7434,9 +7434,8 @@ static inline float4 ptx_tex_base_2d(constant CudaObjTable& objs, uint64_t h, in
     if (s.valid == 0u) return float4(0.0f);
     int32_t w = int32_t(s.tex.get_width());
     int32_t hh = int32_t(s.tex.get_height());
-    if (w <= 0 || hh <= 0) return float4(0.0f);
-    uint2 c = uint2(metal::clamp(x, 0, w - 1), metal::clamp(y, 0, hh - 1));
-    return s.tex.read(c, 0);
+    if (x < 0 || y < 0 || x >= w || y >= hh) return float4(0.0f);
+    return s.tex.read(uint2(uint32_t(x), uint32_t(y)), 0);
 }
 
 static inline float4 ptx_tex_level_2d(constant CudaObjTable& objs, uint64_t h, float u, float v, float lod) {

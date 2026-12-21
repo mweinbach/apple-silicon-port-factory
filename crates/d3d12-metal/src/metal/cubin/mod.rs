@@ -29,7 +29,7 @@ use super::pipeline::{compute_pipeline_from_function_tg, MtlComputePipeline};
 use super::resource::MtlBuffer;
 
 /// Bump whenever `ptx.rs` codegen changes so on-disk PSO archives stay fresh.
-pub(crate) const TRANSLATOR_VERSION: &str = "v17";
+pub(crate) const TRANSLATOR_VERSION: &str = "v18";
 
 const MAX_TEX_SLOTS: usize = 8192;
 const MAX_SURF_SLOTS: usize = 4096;
@@ -1337,6 +1337,32 @@ DONE_LOOP:
         }
         assert_eq!(out[2 * 4 + 3], [13.5, 22.25, 0.75, 0.75]);
         destroy_shader(h);
+
+        // Out-of-bounds integer `tex.base.2d.v4.f32.s32` fetches must return zero (not clamp to edge).
+        let oob_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_tex_oob(.param .u64 out_ptr, .param .u64 t) {
+    .reg .u64 %rd<2>;
+    .reg .f32 %f<12>;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u64 %rd1, [t];
+    tex.base.2d.v4.f32.s32 {%f0, %f1, %f2, %f3}, [%rd1, {0, 0}];
+    tex.base.2d.v4.f32.s32 {%f4, %f5, %f6, %f7}, [%rd1, {-1, 0}];
+    tex.base.2d.v4.f32.s32 {%f8, %f9, %f10, %f11}, [%rd1, {4, 0}];
+    st.global.f32 [%rd0+0], %f3;
+    st.global.f32 [%rd0+4], %f4;
+    st.global.f32 [%rd0+8], %f7;
+    st.global.f32 [%rd0+12], %f8;
+    st.global.f32 [%rd0+16], %f11;
+    ret;
+}
+"#;
+        let oob_out = run_ptx_buf(oob_ptx, "test_tex_oob", [1, 1, 1], [1, 1, 1], 20, &th.to_le_bytes());
+        let ov: Vec<f32> = oob_out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_ne!(ov[0], 0.0, "in-bounds texel (0,0) alpha must be nonzero");
+        assert_eq!(&ov[1..5], &[0.0, 0.0, 0.0, 0.0], "OOB integer tex fetch must return 0");
     }
 
     #[test]
