@@ -4391,6 +4391,13 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn lower_cvta(&mut self, mods: &[&str], args: &[&str]) -> Result<String, String> {
+        // Generic pointers in this translator are global GPU virtual addresses, so
+        // only `.global` / `.to.global` conversions are identity; reject other spaces
+        // (shared/local/const/param) rather than dropping their offset-vs-pointer space.
+        match mods {
+            ["global", "u32" | "u64"] | ["to", "global", "u32" | "u64"] => {}
+            _ => return Err(format!("unsupported cvta address space/modifiers {mods:?}")),
+        }
         let ty = last_ty(mods, "cvta")?;
         let sv = self.read_val(arg(args, 1, "cvta")?, ty)?;
         self.write_val(arg(args, 0, "cvta")?, ty, &sv)

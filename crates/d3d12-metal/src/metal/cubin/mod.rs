@@ -3391,9 +3391,25 @@ exit_early:
                 "expected rejection for {bad}"
             );
         }
-        // Exact int-to-float directed rounding still succeeds (u16 fits in f32's 24-bit mantissa).
-        let ok_p = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() { .reg .u16 %rs0; .reg .f32 %f0; cvt.rp.f32.u16 %f0, %rs0; ret; }\n";
+        // Exact int-to-float directed rounding still succeeds (u16 fits in f32's 24-bit mantissa),
+        // and global/to.global `cvta` are accepted while non-global spaces are rejected.
+        let ok_p = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() { .reg .u16 %rs0; .reg .f32 %f0; .reg .u64 %rd<2>; cvt.rp.f32.u16 %f0, %rs0; cvta.global.u64 %rd1, %rd0; cvta.to.global.u64 %rd0, %rd1; ret; }\n";
         assert!(ptx::translate_entry_with_opts(ok_p, Some("e"), &ptx::TranslateOpts::default()).is_ok());
+        for bad_cvta in [
+            "cvta.shared.u64 %rd0, s;",
+            "cvta.to.shared.u32 %r0, %rd0;",
+            "cvta.local.u64 %rd0, %rd1;",
+            "cvta.const.u64 %rd0, %rd1;",
+            "cvta.param.u64 %rd0, %rd1;",
+        ] {
+            let p = format!(
+                ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() {{ .shared .b8 s[16]; .reg .u32 %r<2>; .reg .u64 %rd<2>; {bad_cvta} ret; }}\n"
+            );
+            assert!(
+                ptx::translate_entry_with_opts(&p, Some("e"), &ptx::TranslateOpts::default()).is_err(),
+                "expected rejection for {bad_cvta}"
+            );
+        }
 
         if crate::metal::device().is_none() {
             return;
