@@ -4398,6 +4398,9 @@ impl<'f> EmitCtx<'f> {
 
     fn lower_cvt(&mut self, mods: &[&str], args: &[&str]) -> Result<String, String> {
         if mods.contains(&"e4m3x2") {
+            if let Some(rm) = mods.iter().find(|m| matches!(**m, "rz" | "rm" | "rp" | "rni" | "rzi" | "rmi" | "rpi")) {
+                return Err(format!("unsupported cvt rounding {rm:?} for e4m3x2"));
+            }
             let dst = arg(args, 0, "cvt")?;
             let relu = mods.contains(&"relu");
             if mods.ends_with(&["f16x2", "e4m3x2"]) {
@@ -4414,7 +4417,7 @@ impl<'f> EmitCtx<'f> {
                 return self.write_val(
                     dst,
                     ValTy::U16,
-                    &format!("ptx_f16x2_to_e4m3x2(as_type<uint32_t>(half2(half({b}), half({a}))), {relu})"),
+                    &format!("ptx_f32x2_to_e4m3x2({a}, {b}, {relu})"),
                 );
             }
         }
@@ -4440,6 +4443,9 @@ impl<'f> EmitCtx<'f> {
         let dst = arg(args, 0, "cvt")?;
 
         if dst_ty == ValTy::F16x2 && src_ty == ValTy::F32 {
+            if !matches!(rnd, "" | "rn") {
+                return Err(format!("unsupported cvt rounding {rnd:?} (F32 -> F16x2)"));
+            }
             // PTX ISA: cvt.rn.f16x2.f32 d, a, b -> d.lo = half(b), d.hi = half(a).
             let a = self.read_val(arg(args, 1, "cvt")?, ValTy::F32)?;
             let b = self.read_val(arg(args, 2, "cvt")?, ValTy::F32)?;
@@ -4451,6 +4457,9 @@ impl<'f> EmitCtx<'f> {
         let dst_f64 = raw_tys[0] == "f64";
         let src_f64 = raw_tys[1] == "f64";
         let expr = if src_f64 && dst_f64 {
+            if matches!(rnd, "rni" | "rzi" | "rmi" | "rpi") {
+                return Err(format!("unsupported cvt rounding {rnd:?} on f64"));
+            }
             if sat { format!("ptx_f64_sat({sv})") } else { sv }
         } else if src_f64 && dst_ty.is_float() {
             if matches!(rnd, "rz" | "rm" | "rp" | "rzi" | "rmi" | "rpi") {
@@ -4468,8 +4477,8 @@ impl<'f> EmitCtx<'f> {
         } else if src_f64 {
             return Err(format!("unsupported cvt to {dst_ty:?} from f64"));
         } else if dst_f64 {
-            if matches!(rnd, "rz" | "rm" | "rp" | "rzi" | "rmi" | "rpi")
-                && matches!(src_ty, ValTy::S64 | ValTy::U64)
+            if matches!(rnd, "rni" | "rzi" | "rmi" | "rpi")
+                || (matches!(rnd, "rz" | "rm" | "rp") && matches!(src_ty, ValTy::S64 | ValTy::U64))
             {
                 return Err(format!("unsupported cvt rounding {rnd:?} to f64"));
             }
@@ -4535,6 +4544,20 @@ impl<'f> EmitCtx<'f> {
             }
         } else if dst_ty.is_float() {
             // Int -> Float (sign/zero extension follows `src_ty`).
+            // Reject directed rounding whenever the integer width exceeds the destination
+            // significand (24 bits for f32, 11 bits for f16) so we never silently use RNE.
+            if matches!(rnd, "rz" | "rm" | "rp" | "rzi" | "rmi" | "rpi") {
+                let exact = matches!(
+                    (src_ty, dst_ty),
+                    (ValTy::S8 | ValTy::U8 | ValTy::S16 | ValTy::U16, ValTy::F32)
+                        | (ValTy::S8 | ValTy::U8, ValTy::F16)
+                );
+                if !exact || matches!(rnd, "rzi" | "rmi" | "rpi") {
+                    return Err(format!(
+                        "unsupported int-to-float cvt rounding {rnd:?} ({src_ty:?} -> {dst_ty:?})"
+                    ));
+                }
+            }
             let mut conv = format!("{}({sv})", dst_ty.msl_type());
             if sat {
                 conv = format!("metal::saturate({conv})");
@@ -5154,11 +5177,28 @@ impl<'f> EmitCtx<'f> {
             return self.write_val(dst, out_ty, &expr);
         }
 
+        let f32_dir_mode = if ty == ValTy::F32 && matches!(base, "add" | "sub" | "mul") {
+            match mods.iter().copied().find(|m| matches!(*m, "rz" | "rm" | "rp")) {
+                Some("rz") => Some(0u32),
+                Some("rm") => Some(1u32),
+                Some("rp") => Some(2u32),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if ty.is_float() && f32_dir_mode.is_none() {
+            if let Some(rm) = mods.iter().find(|m| matches!(**m, "rz" | "rm" | "rp")) {
+                return Err(format!("unsupported {base}.{rm} rounding mode for {ty:?}"));
+            }
+        }
         let a = self.read_val(arg(args, 1, base)?, ty)?;
         let b = self.read_val(arg(args, 2, base)?, ty)?;
         let mut expr = match base {
             "add" => {
-                if ty.is_float() {
+                if let Some(mode) = f32_dir_mode {
+                    format!("ptx_f32_add_dir(({a}), ({b}), {mode}u)")
+                } else if ty.is_float() {
                     format!("(({a}) + ({b}))")
                 } else if sat && ty == ValTy::S32 {
                     format!("metal::addsat(({a}), ({b}))")
@@ -5167,7 +5207,9 @@ impl<'f> EmitCtx<'f> {
                 }
             }
             "sub" => {
-                if ty.is_float() {
+                if let Some(mode) = f32_dir_mode {
+                    format!("ptx_f32_sub_dir(({a}), ({b}), {mode}u)")
+                } else if ty.is_float() {
                     format!("(({a}) - ({b}))")
                 } else if sat && ty == ValTy::S32 {
                     format!("metal::subsat(({a}), ({b}))")
@@ -5183,7 +5225,9 @@ impl<'f> EmitCtx<'f> {
                 _ => format!("metal::mulhi(({a}), ({b}))"),
             },
             "mul" => {
-                if ty.is_float() {
+                if let Some(mode) = f32_dir_mode {
+                    format!("ptx_f32_mul_dir(({a}), ({b}), {mode}u)")
+                } else if ty.is_float() {
                     format!("(({a}) * ({b}))")
                 } else {
                     wrapping_bin("*", &a, &b, ty)
@@ -5258,6 +5302,11 @@ impl<'f> EmitCtx<'f> {
                 expr = format!("ptx_f64_sat({expr})");
             }
             return self.write_val(arg(args, 0, base)?, ValTy::U64, &expr);
+        }
+        if ty.is_float() {
+            if let Some(rm) = mods.iter().find(|m| matches!(**m, "rz" | "rm" | "rp")) {
+                return Err(format!("unsupported {base}.{rm} rounding mode for {ty:?}"));
+            }
         }
         let mut expr = match base {
             "abs" => format!("metal::abs(({a}))"),
@@ -6808,6 +6857,63 @@ static inline uint32_t ptx_f2i_u32(float x) {
     return uint32_t(x);
 }
 
+// Exact directed binary32 add/sub/mul (mode: 0=rz, 1=rm, 2=rp) using Dekker TwoSum and FMA.
+static inline float ptx_f32_overflow_dir(bool neg, uint32_t mode) {
+    float maxf = as_type<float>(neg ? 0xff7fffffu : 0x7f7fffffu);
+    float inff = as_type<float>(neg ? 0xff800000u : 0x7f800000u);
+    if (mode == 0u) return maxf;
+    if (mode == 1u) return neg ? inff : maxf;
+    return neg ? maxf : inff;
+}
+
+static inline float ptx_f32_step_dir(float s, float err, uint32_t mode) {
+    if (err == 0.0f) return s;
+    uint32_t sb = as_type<uint32_t>(s);
+    bool neg = (sb >> 31u) != 0u;
+    if (err > 0.0f) {
+        if (mode == 0u) { if (neg) sb -= 1u; }
+        else if (mode == 2u) { sb = neg ? (sb - 1u) : (sb + 1u); }
+    } else {
+        if (mode == 0u) { if (!neg) sb -= 1u; }
+        else if (mode == 1u) { sb = neg ? (sb + 1u) : (sb - 1u); }
+    }
+    return as_type<float>(sb);
+}
+
+static inline float ptx_f32_add_dir(float a, float b, uint32_t mode) {
+    if (!metal::isfinite(a) || !metal::isfinite(b)) return a + b;
+    float s = a + b;
+    if (!metal::isfinite(s)) return ptx_f32_overflow_dir((as_type<uint32_t>(s) >> 31u) != 0u, mode);
+    if (s == 0.0f) {
+        if (a == 0.0f && b == 0.0f && as_type<uint32_t>(a) == as_type<uint32_t>(b)) return a;
+        return (mode == 1u) ? -0.0f : 0.0f;
+    }
+    if (metal::fabs(a) < metal::fabs(b)) { float t = a; a = b; b = t; }
+    float err = b - (s - a);
+    return ptx_f32_step_dir(s, err, mode);
+}
+
+static inline float ptx_f32_sub_dir(float a, float b, uint32_t mode) {
+    return ptx_f32_add_dir(a, as_type<float>(as_type<uint32_t>(b) ^ 0x80000000u), mode);
+}
+
+static inline float ptx_f32_mul_dir(float a, float b, uint32_t mode) {
+    float s = a * b;
+    if (!metal::isfinite(a) || !metal::isfinite(b)) return s;
+    bool neg = ((as_type<uint32_t>(a) ^ as_type<uint32_t>(b)) >> 31u) != 0u;
+    if (a == 0.0f || b == 0.0f) return neg ? -0.0f : 0.0f;
+    if (!metal::isfinite(s)) return ptx_f32_overflow_dir(neg, mode);
+    if (s == 0.0f) {
+        if (mode == 1u && neg) return as_type<float>(0x80000001u);
+        if (mode == 2u && !neg) return as_type<float>(0x00000001u);
+        return neg ? -0.0f : 0.0f;
+    }
+    float err = (metal::fabs(s) < 0x1p-80f)
+        ? metal::fma(a * 0x1p48f, b * 0x1p48f, -(s * 0x1p96f))
+        : metal::fma(a, b, -s);
+    return ptx_f32_step_dir(s, err, mode);
+}
+
 // Directed binary32 -> binary16 conversion (mode: 0=rz, 1=rm, 2=rp).
 static inline half ptx_f32_to_f16_dir(float x, uint32_t mode) {
     if (metal::isnan(x)) return half(x);
@@ -7302,6 +7408,35 @@ static inline uint8_t ptx_f16_to_e4m3_bits(uint16_t h, bool relu) {
 static inline uint16_t ptx_f16x2_to_e4m3x2(uint32_t v, bool relu) {
     return uint16_t(ptx_f16_to_e4m3_bits(uint16_t(v & 0xffffu), relu))
         | (uint16_t(ptx_f16_to_e4m3_bits(uint16_t(v >> 16u), relu)) << 8u);
+}
+
+// Direct binary32 -> E4M3FN (satfinite, RNE) without intermediate half rounding.
+static inline uint8_t ptx_f32_to_e4m3_bits(uint32_t f, bool relu) {
+    uint32_t sign = (f >> 24u) & 0x80u;
+    uint32_t e = (f >> 23u) & 0xffu;
+    uint32_t m = f & 0x7fffffu;
+    if (e == 255u && m != 0u) return uint8_t(sign | 0x7fu);
+    if (relu && sign != 0u) return 0u;
+    if ((f & 0x7fffffffu) == 0u) return uint8_t(sign);
+    uint32_t code;
+    if (e == 255u) {
+        code = 0x7eu;
+    } else if (e <= 116u) {
+        code = 0u;
+    } else if (e <= 120u) {
+        code = metal::min(ptx_rshift_rne(0x800000u + m, 141u - e), 8u);
+    } else {
+        uint32_t ne = e - 120u;
+        uint32_t nm = ptx_rshift_rne(m, 20u);
+        if (nm == 8u) { nm = 0u; ne += 1u; }
+        code = (ne > 15u || (ne == 15u && nm > 6u)) ? 0x7eu : ((ne << 3u) | nm);
+    }
+    return uint8_t(sign | code);
+}
+
+static inline uint16_t ptx_f32x2_to_e4m3x2(float a, float b, bool relu) {
+    return uint16_t(ptx_f32_to_e4m3_bits(as_type<uint32_t>(b), relu))
+        | (uint16_t(ptx_f32_to_e4m3_bits(as_type<uint32_t>(a), relu)) << 8u);
 }
 
 static inline uint2 ptx_e4m3_k16_repack(uint32_t v, uint lane) {

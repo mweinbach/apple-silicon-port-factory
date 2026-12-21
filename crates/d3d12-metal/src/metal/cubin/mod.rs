@@ -29,7 +29,7 @@ use super::pipeline::{compute_pipeline_from_function_tg, MtlComputePipeline};
 use super::resource::MtlBuffer;
 
 /// Bump whenever `ptx.rs` codegen changes so on-disk PSO archives stay fresh.
-pub(crate) const TRANSLATOR_VERSION: &str = "v9";
+pub(crate) const TRANSLATOR_VERSION: &str = "v10";
 
 const MAX_TEX_SLOTS: usize = 8192;
 const MAX_SURF_SLOTS: usize = 4096;
@@ -3364,5 +3364,131 @@ exit_early:
         assert_eq!(flags, 0b11_0011, "partial warp vote flags: {flags:#08b}");
         assert_eq!(b16, 0x0000_ffff);
         assert_eq!(b8, 0x0000_00ff);
+    }
+
+    #[test]
+    fn gpu_ptx_fp8_f32_and_directed_rounding_guards() {
+        for bad in [
+            "cvt.rp.f32.u32 %f0, %r0;",
+            "cvt.rz.f32.s32 %f0, %r0;",
+            "cvt.rm.f32.u64 %f0, %rd0;",
+            "cvt.rp.f16.u16 %rs0, %rs1;",
+            "cvt.rni.f64.f64 %fd0, %fd1;",
+            "cvt.rzi.f64.f32 %fd0, %f0;",
+            "cvt.rz.f16x2.f32 %r0, %f0, %f1;",
+            "cvt.rz.satfinite.e4m3x2.f32 %rs0, %f0, %f1;",
+            "div.rp.f32 %f0, %f1, %f2;",
+            "fma.rz.f32 %f0, %f1, %f2, %f3;",
+            "rcp.rm.f32 %f0, %f1;",
+            "sqrt.rp.f32 %f0, %f1;",
+            "add.rp.f16 %rs0, %rs1, %rs0;",
+        ] {
+            let p = format!(
+                ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() {{\n  .reg .b16 %rs<2>; .reg .u32 %r<2>; .reg .u64 %rd<2>; .reg .f32 %f<4>; .reg .f64 %fd<2>;\n  {bad}\n  ret;\n}}\n"
+            );
+            assert!(
+                ptx::translate_entry_with_opts(&p, Some("e"), &ptx::TranslateOpts::default()).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+        // Exact int-to-float directed rounding still succeeds (u16 fits in f32's 24-bit mantissa).
+        let ok_p = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() { .reg .u16 %rs0; .reg .f32 %f0; cvt.rp.f32.u16 %f0, %rs0; ret; }\n";
+        assert!(ptx::translate_entry_with_opts(ok_p, Some("e"), &ptx::TranslateOpts::default()).is_ok());
+
+        if crate::metal::device().is_none() {
+            return;
+        }
+        // Direct f32 -> E4M3FN without double rounding:
+        // 0x3f880347 (~1.06260002) > 1.0625 midpoint -> rounds directly to 1.125 (0x39), NOT 1.0 (0x38).
+        // 0x3f880000 (exact 1.0625) -> ties to even -> 1.0 (0x38).
+        // 0x3a800001 (just above 2^-10) -> 2^-9 (0x01); 0x3a800000 (exact 2^-10) -> 0x00.
+        // 0x3f7fffff (just below 1.0) -> 0x38; 0x43e80000 (464.0) -> 0x7e (448.0); -2.0 with relu -> 0x00.
+        let ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_fp8(.param .u64 out_ptr) {
+    .reg .u64 %rd<2>;
+    .reg .f32 %f<8>;
+    .reg .b16 %rs<4>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.f32 %f0, 0f3f880347; // a -> hi byte (0x39)
+    mov.f32 %f1, 0f3f880000; // b -> lo byte (0x38)
+    mov.f32 %f2, 0f3a800001; // hi (0x01)
+    mov.f32 %f3, 0f3a800000; // lo (0x00)
+    mov.f32 %f4, 0f43e80000; // hi (0x7e, 464 -> 448)
+    mov.f32 %f5, 0f7f800000; // lo (0x7e, +inf -> 448)
+    mov.f32 %f6, 0fc0000000; // hi (-2.0 -> 0x00 with relu)
+    mov.f32 %f7, 0f7fc00000; // lo (NaN -> 0x7f)
+    cvt.rn.satfinite.e4m3x2.f32 %rs0, %f0, %f1;
+    cvt.rn.satfinite.e4m3x2.f32 %rs1, %f2, %f3;
+    cvt.rn.satfinite.e4m3x2.f32 %rs2, %f4, %f5;
+    cvt.rn.relu.satfinite.e4m3x2.f32 %rs3, %f6, %f7;
+    st.global.u16 [%rd0+0], %rs0;
+    st.global.u16 [%rd0+2], %rs1;
+    st.global.u16 [%rd0+4], %rs2;
+    st.global.u16 [%rd0+6], %rs3;
+    ret;
+}
+"#;
+        let out = run_ptx_buf(ptx, "test_fp8", [1, 1, 1], [1, 1, 1], 8, &[]);
+        let u16_at = |o: usize| u16::from_le_bytes(out[o..o + 2].try_into().unwrap());
+        assert_eq!(u16_at(0), 0x3938, "avoid double rounding at 1.0626");
+        assert_eq!(u16_at(2), 0x0100, "subnormal boundary 2^-10");
+        assert_eq!(u16_at(4), 0x7e7e, "satfinite max and +inf");
+        assert_eq!(u16_at(6), 0x007f, "relu negative and NaN");
+
+        // Exact directed f32 add/sub/mul.
+        let ptx_dir = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_f32_dir(.param .u64 out_ptr) {
+    .reg .u64 %rd<2>;
+    .reg .f32 %f<18>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.f32 %f0, 0f3f800000; // 1.0
+    mov.f32 %f1, 0f33000000; // 2^-25
+    mov.f32 %f2, 0f7f7fffff; // FLT_MAX
+    mov.f32 %f3, 0f00000001; // min subnormal 2^-149
+    mov.f32 %f4, 0f3f800001; // 1.0 + 2^-23
+    mov.f32 %f5, 0f00000000; // +0.0
+    mov.f32 %f6, 0fbf800000; // -1.0
+    add.rp.f32 %f7, %f0, %f1;   // 1.0 + 2^-25 -> 0x3f800001
+    add.rz.f32 %f8, %f0, %f1;   // 1.0 + 2^-25 -> 0x3f800000
+    sub.rm.f32 %f9, %f0, %f1;   // 1.0 - 2^-25 -> 0x3f7fffff
+    sub.rp.f32 %f10, %f0, %f1;  // 1.0 - 2^-25 -> 0x3f800000
+    add.rz.f32 %f11, %f2, %f2;  // FLT_MAX + FLT_MAX -> FLT_MAX
+    add.rp.f32 %f12, %f2, %f2;  // FLT_MAX + FLT_MAX -> +inf
+    add.rm.f32 %f13, %f0, %f6;  // 1.0 + (-1.0) -> -0.0
+    add.rm.f32 %f14, %f5, %f5;  // (+0.0) + (+0.0) -> +0.0
+    mul.rp.f32 %f15, %f3, %f4;  // 2^-149 * (1 + 2^-23) -> 2 * 2^-149 (0x2)
+    mul.rz.f32 %f16, %f4, %f4;  // (1 + 2^-23)^2 = 1 + 2^-22 + 2^-46 -> 0x3f800002
+    mul.rp.f32 %f17, %f4, %f4;  // (1 + 2^-23)^2 -> 0x3f800003
+    st.global.f32 [%rd0+0], %f7;
+    st.global.f32 [%rd0+4], %f8;
+    st.global.f32 [%rd0+8], %f9;
+    st.global.f32 [%rd0+12], %f10;
+    st.global.f32 [%rd0+16], %f11;
+    st.global.f32 [%rd0+20], %f12;
+    st.global.f32 [%rd0+24], %f13;
+    st.global.f32 [%rd0+28], %f14;
+    st.global.f32 [%rd0+32], %f15;
+    st.global.f32 [%rd0+36], %f16;
+    st.global.f32 [%rd0+40], %f17;
+    ret;
+}
+"#;
+        let dout = run_ptx_buf(ptx_dir, "test_f32_dir", [1, 1, 1], [1, 1, 1], 44, &[]);
+        let d: Vec<u32> = dout.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(
+            d,
+            [
+                0x3f80_0001, 0x3f80_0000, 0x3f7f_ffff, 0x3f80_0000,
+                0x7f7f_ffff, 0x7f80_0000, 0x8000_0000, 0x0000_0000,
+                0x0000_0002, 0x3f80_0002, 0x3f80_0003,
+            ],
+            "directed f32 bits: {d:08x?}"
+        );
     }
 }
