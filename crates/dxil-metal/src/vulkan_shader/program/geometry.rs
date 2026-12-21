@@ -44,11 +44,11 @@ pub fn translate(stages: &[Stage<'_>]) -> Result<Translation> {
     ) {
         return Err(unsupported("expected [vertex,] geometry [, fragment]"));
     }
-    let mut bindings = Vec::new();
+    let mut resources = Resources::default();
     let mut compiled = Vec::new();
     for stage in stages {
         let module = import::read(*stage)?;
-        compiled.push(emit::stage(&module, compiled.last(), &mut bindings)?);
+        compiled.push(emit::stage(&module, compiled.last(), &mut resources)?);
     }
     let modes = compiled
         .iter()
@@ -57,7 +57,7 @@ pub fn translate(stages: &[Stage<'_>]) -> Result<Translation> {
     let mut interface = Interface::new(
         modes,
         compiled.iter().map(|s| s.info.clone()).collect(),
-        bindings,
+        resources,
     )?;
     let source = emit::program(&compiled, &interface)?;
     interface.template_sha256 = digest(source.as_bytes());

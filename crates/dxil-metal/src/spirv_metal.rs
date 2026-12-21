@@ -9,7 +9,7 @@ mod metadata;
 pub mod opengl;
 pub mod vulkan;
 mod optimize;
-mod spv;
+pub(crate) mod spv;
 mod spv_opt;
 mod toolchain;
 mod triangles;
@@ -23,6 +23,7 @@ pub use bindings::{
     BindingOptions, BindingPlan, MetalBinding, MetalBindingType, MetalLimits, MetalSlot,
     PushConstants, ResourceAccess, RuntimeArray, ThreadgroupMemory,
 };
+pub(crate) use bindings::SplitBindings;
 pub(crate) use frontend::legacy as translate_legacy;
 pub use frontend::{
     compile, entry_points, load_cached, prepare, translate, BoundsCheckPolicy, PreparedShader,

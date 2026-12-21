@@ -487,7 +487,7 @@ impl VulkanRecipe {
     }
 
     fn tess_vs_request_hash(vertex: &VulkanStageRef) -> u128 {
-        let mut h = KeyHasher::new("port-factory/vk-tess-vs/v1");
+        let mut h = KeyHasher::new("port-factory/vk-tess-vs/v2");
         hash_stage_ref(&mut h, EM_VERTEX, vertex);
         h.finish()
     }
@@ -500,7 +500,7 @@ impl VulkanRecipe {
     }
 
     fn tess_eval_cs_request_hash(control: &VulkanStageRef, evaluation: &VulkanStageRef) -> u128 {
-        let mut h = KeyHasher::new("port-factory/vk-tess-eval-cs/v1");
+        let mut h = KeyHasher::new("port-factory/vk-tess-eval-cs/v2");
         hash_stage_ref(&mut h, EM_TESS_CONTROL, control);
         hash_stage_ref(&mut h, EM_TESS_EVAL, evaluation);
         h.finish()
@@ -526,7 +526,7 @@ impl VulkanRecipe {
         pass: &RayPassPlan,
         max_depth: u32,
     ) -> u128 {
-        let mut h = KeyHasher::new("port-factory/vk-ray/v1");
+        let mut h = KeyHasher::new("port-factory/vk-ray/v2");
         h.u32(pass.stage_indices.len() as u32);
         for &si in &pass.stage_indices {
             let (m, s) = &stages[si];
@@ -546,9 +546,7 @@ impl VulkanRecipe {
         for &i in &pass.groups.callable {
             h.u32(i as u32);
         }
-        if max_depth != crate::vulkan_shader::program::ray::MAX_DEPTH {
-            h.u32(max_depth);
-        }
+        h.u32(max_depth);
         h.finish()
     }
 
@@ -589,6 +587,11 @@ impl VulkanRecipe {
                         namespace,
                         vk::VulkanProgramKind::Tessellation,
                         Self::tess_pair_request_hash(control, evaluation),
+                    ),
+                    vk::program_key(
+                        namespace,
+                        vk::VulkanProgramKind::TessEvalCompute,
+                        Self::tess_eval_cs_request_hash(control, evaluation),
                     ),
                 ];
                 if let Some(f) = fragment {
@@ -707,7 +710,7 @@ impl VulkanRecipe {
                 fragment,
                 ..
             } => {
-                let want = 2 + usize::from(fragment.is_some());
+                let want = 3 + usize::from(fragment.is_some());
                 if stages.len() != want {
                     return Err("Vulkan tessellation recipe artifact count mismatch".into());
                 }
@@ -721,8 +724,13 @@ impl VulkanRecipe {
                     vk::VulkanProgramKind::Tessellation,
                     Self::tess_pair_request_hash(control, evaluation),
                 )?;
+                check_prog(
+                    stages[2],
+                    vk::VulkanProgramKind::TessEvalCompute,
+                    Self::tess_eval_cs_request_hash(control, evaluation),
+                )?;
                 if let Some(f) = fragment {
-                    check_single(stages[2], ShaderStage::Fragment, f)?;
+                    check_single(stages[3], ShaderStage::Fragment, f)?;
                 }
                 Ok(())
             }
@@ -864,24 +872,34 @@ impl VulkanRecipe {
                     )
                     .map_err(|e| e.to_string())?,
                 );
+                let pair = [
+                    vk::ProgramStageInput {
+                        spirv: &cb,
+                        model: EM_TESS_CONTROL,
+                        entry: &control.entry,
+                        specialization: &control.specialization,
+                    },
+                    vk::ProgramStageInput {
+                        spirv: &eb,
+                        model: EM_TESS_EVAL,
+                        entry: &evaluation.entry,
+                        specialization: &evaluation.specialization,
+                    },
+                ];
                 out.push(
                     pipe.compile_vulkan_program(
                         vk::VulkanProgramKind::Tessellation,
                         Self::tess_pair_request_hash(control, evaluation),
-                        &[
-                            vk::ProgramStageInput {
-                                spirv: &cb,
-                                model: EM_TESS_CONTROL,
-                                entry: &control.entry,
-                                specialization: &control.specialization,
-                            },
-                            vk::ProgramStageInput {
-                                spirv: &eb,
-                                model: EM_TESS_EVAL,
-                                entry: &evaluation.entry,
-                                specialization: &evaluation.specialization,
-                            },
-                        ],
+                        &pair,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?,
+                );
+                out.push(
+                    pipe.compile_vulkan_program(
+                        vk::VulkanProgramKind::TessEvalCompute,
+                        Self::tess_eval_cs_request_hash(control, evaluation),
+                        &pair,
                         None,
                     )
                     .map_err(|e| e.to_string())?,

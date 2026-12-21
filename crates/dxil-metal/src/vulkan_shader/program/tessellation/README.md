@@ -24,8 +24,13 @@ Internally it sees a parameterless body with the stage interface detached.
 Its entry becomes an ordinary helper. The only exports are the actual
 control kernel and/or evaluation patch vertex function.
 
-* V1 covers triangle and quad patch lists with equal spacing, either winding,
-  upper-left domain origin and a positive-height Vulkan viewport. The domain,
+* Standalone `tessellation::translate` covers `triangles`, `quads`, and
+  `isolines` patch lists with `equal_spacing`, `fractional_even_spacing`, and
+  `fractional_odd_spacing`, either winding (optional for `isolines`), optional
+  `PointMode`, upper-left domain origin, and a positive-height Vulkan viewport.
+  (The Metal 3 `link` probe rejects `isolines` and `PointMode` because
+  `MTLPatchType` omits them; `isolines` exports `pf_tess_evaluate_cs_*` plus
+  `pf_tess_fetch_*` for pure Metal 4 compute execution.) The domain,
   winding, spacing and output count may be split between modules. Repeated
   modes must agree. A standalone control export needs `OutputVertices`.
   A standalone evaluation export needs its domain. Pairing closes any other
@@ -49,13 +54,15 @@ control kernel and/or evaluation patch vertex function.
   invocation zero and no possible cross-lane read of a field written in that
   phase. The last barrier precedes packing by lane zero. Other ownership or
   synchronization patterns fail closed.
-* Resources are read-only uniform blocks, push constants and sampled 2D
-  float textures with explicit LOD, including combined samplers. The
-  compiler checks native array and matrix layouts and emits Metal assertions
-  for struct offsets and sizes. Row-major matrices require member access so
-  the transpose survives. V1 rejects storage effects, atomics, extra host
-  lowerings, other execution models, point mode, isolines, fractional
-  spacing, unsupported built-ins and interpolation decorations.
+* Resources include read-only uniform blocks, push constants, fixed-size
+  read-only and read/write storage buffers (including 32-bit integer atomics),
+  sampled 2D float/uint/sint textures with explicit LOD or `OpImageFetch`
+  (including combined samplers), and 2D storage images (`read`, `write`,
+  `read_write`, including formatless views). The compiler checks native array
+  and matrix layouts and emits Metal assertions for struct offsets and sizes.
+  Row-major matrices require member access so the transpose survives. Runtime-sized
+  storage arrays, unsupported built-ins, and interpolation decorations are still
+  rejected.
 
 The caller must validate the original module for its Vulkan environment
 and provide a compatible pipeline. All source accesses must be in bounds.

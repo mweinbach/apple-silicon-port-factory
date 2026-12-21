@@ -41,7 +41,7 @@ fn name(out: &mut Vec<u32>, id: u32, value: &str) {
     push(out, Op::Name, &args);
 }
 
-fn mode(modes: &mut Modes, args: &[u32], allow_fractional: bool) -> Result<()> {
+fn mode(modes: &mut Modes, args: &[u32]) -> Result<()> {
     let (&tag, rest) = args
         .split_first()
         .ok_or_else(|| invalid("short execution mode"))?;
@@ -49,15 +49,13 @@ fn mode(modes: &mut Modes, args: &[u32], allow_fractional: bool) -> Result<()> {
     match (M::from_u32(tag), rest) {
         (Some(M::Triangles), []) => m.domain = Some(Domain::Triangle),
         (Some(M::Quads), []) => m.domain = Some(Domain::Quad),
+        (Some(M::Isolines), []) => m.domain = Some(Domain::Isoline),
         (Some(M::SpacingEqual), []) => m.equal_spacing = true,
-        (Some(M::SpacingFractionalEven), []) if allow_fractional => {
-            m.spacing = Some(Spacing::FractionalEven);
-        }
-        (Some(M::SpacingFractionalOdd), []) if allow_fractional => {
-            m.spacing = Some(Spacing::FractionalOdd);
-        }
+        (Some(M::SpacingFractionalEven), []) => m.spacing = Some(Spacing::FractionalEven),
+        (Some(M::SpacingFractionalOdd), []) => m.spacing = Some(Spacing::FractionalOdd),
         (Some(M::VertexOrderCw), []) => m.order = Some(Order::Cw),
         (Some(M::VertexOrderCcw), []) => m.order = Some(Order::Ccw),
+        (Some(M::PointMode), []) => m.point_mode = true,
         (Some(M::OutputVertices), [n]) => m.output_points = Some(*n),
         _ => {
             return Err(unsupported(format!(
@@ -126,8 +124,9 @@ fn result_operand(op: Op) -> Result<Option<usize>> {
     let n = match op {
         Nop | Capability | MemoryModel | EntryPoint | ExecutionMode | Source | SourceExtension
         | SourceContinued | Name | MemberName | Line | NoLine | ModuleProcessed | Decorate
-        | MemberDecorate | FunctionEnd | Store | ControlBarrier | Branch | BranchConditional
-        | Switch | SelectionMerge | LoopMerge | Return | ReturnValue | Unreachable => {
+        | MemberDecorate | FunctionEnd | Store | ImageWrite | AtomicStore | ControlBarrier
+        | Branch | BranchConditional | Switch | SelectionMerge | LoopMerge | Return | ReturnValue
+        | Unreachable => {
             return Ok(None)
         }
         ExtInstImport | String | TypeVoid | TypeBool | TypeInt | TypeFloat | TypeVector
@@ -166,7 +165,17 @@ fn result_operand(op: Op) -> Result<Option<usize>> {
         | IAdd
         | ISub
         | IMul
+        | UDiv
+        | SDiv
+        | UMod
         | SNegate
+        | ShiftRightLogical
+        | ShiftRightArithmetic
+        | ShiftLeftLogical
+        | BitwiseOr
+        | BitwiseXor
+        | BitwiseAnd
+        | Not
         | FAdd
         | FSub
         | FMul
@@ -195,19 +204,38 @@ fn result_operand(op: Op) -> Result<Option<usize>> {
         | UGreaterThan
         | UGreaterThanEqual
         | FOrdEqual
+        | FOrdNotEqual
         | FOrdLessThan
         | FOrdLessThanEqual
         | FOrdGreaterThan
         | FOrdGreaterThanEqual
         | ExtInst
         | SampledImage
-        | ImageSampleExplicitLod => 1,
+        | ImageSampleExplicitLod
+        | ImageFetch
+        | ImageRead
+        | ImageQuerySize
+        | ImageQuerySizeLod
+        | AtomicLoad
+        | AtomicExchange
+        | AtomicCompareExchange
+        | AtomicIIncrement
+        | AtomicIDecrement
+        | AtomicIAdd
+        | AtomicISub
+        | AtomicSMin
+        | AtomicUMin
+        | AtomicSMax
+        | AtomicUMax
+        | AtomicAnd
+        | AtomicOr
+        | AtomicXor => 1,
         _ => return Err(unsupported(format!("tessellation opcode {op:?}"))),
     };
     Ok(Some(n))
 }
 
-fn facts(stage: &Stage<'_>, insts: &[Instruction<'_>], allow_fractional: bool) -> Result<Facts> {
+fn facts(stage: &Stage<'_>, insts: &[Instruction<'_>]) -> Result<Facts> {
     if super::super::entries(stage.words)? != [(stage.model, stage.entry.to_owned())] {
         return Err(unsupported("expected one matching tessellation entry"));
     }
@@ -271,7 +299,17 @@ fn facts(stage: &Stage<'_>, insts: &[Instruction<'_>], allow_fractional: bool) -
                         )
                     ) => {}
             (Op::Capability, [n]) if *n == Capability::Tessellation as u32 => f.tess = true,
-            (Op::Capability, [n]) if *n == Capability::Shader as u32 => {}
+            (Op::Capability, [n])
+                if matches!(
+                    Capability::from_u32(*n),
+                    Some(
+                        Capability::Shader
+                            | Capability::StorageImageExtendedFormats
+                            | Capability::StorageImageReadWithoutFormat
+                            | Capability::StorageImageWriteWithoutFormat
+                            | Capability::ImageQuery
+                    )
+                ) => {}
             (Op::Capability, _) => {
                 return Err(unsupported(format!("tessellation capability {a:?}")))
             }
@@ -283,9 +321,7 @@ fn facts(stage: &Stage<'_>, insts: &[Instruction<'_>], allow_fractional: bool) -
                     }
                 }
             }
-            (Op::ExecutionMode, [id, rest @ ..]) if *id == f.entry => {
-                mode(&mut f.modes, rest, allow_fractional)?
-            }
+            (Op::ExecutionMode, [id, rest @ ..]) if *id == f.entry => mode(&mut f.modes, rest)?,
             (Op::Decorate, [id, d, rest @ ..]) => {
                 let dec = f.decorations.entry(*id).or_default();
                 match (D::from_u32(*d), rest) {
@@ -298,7 +334,18 @@ fn facts(stage: &Stage<'_>, insts: &[Instruction<'_>], allow_fractional: bool) -
                         f.spec.insert(*id, *v);
                     }
                     (Some(D::DescriptorSet | D::Binding | D::ArrayStride), [_])
-                    | (Some(D::Block | D::RelaxedPrecision), []) => {}
+                    | (
+                        Some(
+                            D::Block
+                                | D::BufferBlock
+                                | D::NonWritable
+                                | D::NonReadable
+                                | D::Coherent
+                                | D::Restrict
+                                | D::RelaxedPrecision
+                        ),
+                        [],
+                    ) => {}
                     _ => {
                         return Err(unsupported(format!(
                             "tessellation decoration {:?} {rest:?}",
@@ -323,7 +370,17 @@ fn facts(stage: &Stage<'_>, insts: &[Instruction<'_>], allow_fractional: bool) -
                 }
                 (Some(D::Offset), [_])
                 | (Some(D::MatrixStride), [16])
-                | (Some(D::ColMajor | D::RelaxedPrecision), []) => {}
+                | (
+                    Some(
+                        D::ColMajor
+                            | D::NonWritable
+                            | D::NonReadable
+                            | D::Coherent
+                            | D::Restrict
+                            | D::RelaxedPrecision
+                    ),
+                    [],
+                ) => {}
                 _ => {
                     return Err(unsupported(format!(
                         "tessellation member decoration {:?}",
@@ -339,6 +396,7 @@ fn facts(stage: &Stage<'_>, insts: &[Instruction<'_>], allow_fractional: bool) -
                         | S::Output
                         | S::Function
                         | S::Uniform
+                        | S::StorageBuffer
                         | S::UniformConstant
                         | S::PushConstant
                 ) {
@@ -380,6 +438,7 @@ fn facts(stage: &Stage<'_>, insts: &[Instruction<'_>], allow_fractional: bool) -
             (Op::FunctionEnd, []) if function.is_some() => function = None,
             (Op::FunctionParameter, _) if function == Some(f.entry) => return Err(bad()),
             (Op::Load, [_, _, _]) | (Op::Store, [_, _]) => {}
+            (Op::Load, [_, _, _, m, ..]) | (Op::Store, [_, _, m, ..]) if *m & 1 == 0 => {}
             (Op::ControlBarrier, [_, _, _])
                 if stage.model == Some(Model::TessellationControl) && function == Some(f.entry) =>
             {
@@ -391,7 +450,7 @@ fn facts(stage: &Stage<'_>, insts: &[Instruction<'_>], allow_fractional: bool) -
             {
                 return Err(unsupported("escaping tessellation interface pointer"))
             }
-            (Op::TypeImage, [_, _, 1, 0 | 2, 0, 0, 1, 0]) => {} // sampled 2D
+            (Op::TypeImage, [_, _, 1, 0 | 2, 0, 0, 1 | 2, _]) => {} // sampled or storage 2D
             (Op::ImageSampleExplicitLod, [_, _, _, _, 2, _]) => {}
             (
                 Op::MemoryModel
@@ -491,10 +550,10 @@ fn check_access(
             (Some(Op::Load), [ty, ..]) if aggregates.contains(ty) => {
                 return Err(unsupported("whole row-major block load"))
             }
-            (Some(Op::Load), [t, _, p]) if pointer(p)?.1 != *t => {
+            (Some(Op::Load), [t, _, p, ..]) if pointer(p)?.1 != *t => {
                 return Err(invalid("load type mismatch"))
             }
-            (Some(Op::Store), [p, v]) if pointer(p)?.1 != ty(v)? => {
+            (Some(Op::Store), [p, v, ..]) if pointer(p)?.1 != ty(v)? => {
                 return Err(invalid("store type mismatch"))
             }
             (Some(Op::AccessChain | Op::InBoundsAccessChain), [_, id, p, indices @ ..]) => {
@@ -633,16 +692,8 @@ impl Source<'_> {
 }
 
 pub(super) fn read<'a>(stage: &Stage<'a>) -> Result<Source<'a>> {
-    read_with(stage, false)
-}
-
-pub(super) fn read_extended<'a>(stage: &Stage<'a>) -> Result<Source<'a>> {
-    read_with(stage, true)
-}
-
-fn read_with<'a>(stage: &Stage<'a>, allow_fractional: bool) -> Result<Source<'a>> {
     let insts = instructions(stage.words)?;
-    let facts = facts(stage, &insts, allow_fractional)?;
+    let facts = facts(stage, &insts)?;
     Ok(Source {
         stage: *stage,
         insts,
@@ -671,8 +722,14 @@ pub(super) fn lower(source: Source<'_>, modes: Modes) -> Result<Body> {
         if modes.spacing.is_some() {
             f.modes.spacing = modes.spacing;
         }
+        if modes.domain == Some(Domain::Isoline) {
+            f.modes.domain = modes.domain;
+        }
     } else {
         f.modes.domain = modes.domain;
+        if modes.point_mode {
+            f.modes.point_mode = true;
+        }
     }
     let mut overrides: BTreeMap<_, _> = stage.specialization.iter().copied().collect();
     if overrides.len() != stage.specialization.len() {

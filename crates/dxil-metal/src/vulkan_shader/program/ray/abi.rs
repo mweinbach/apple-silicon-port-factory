@@ -4,9 +4,8 @@ use super::*;
 use spirv::Decoration as D;
 
 pub const SCHEMA: &str = "vulkan-ray/v1";
-pub const MAX_DEPTH: u32 = 3;
-/// Upper bound accepted by `translate_groups_with_depth` (used by `vulkan-metal`
-/// for `Apple9+` pipelines requesting `maxPipelineRayRecursionDepth > 3`).
+pub const MAX_DEPTH: u32 = 8;
+/// Upper bound accepted by `translate_with_depth` and `translate_groups_with_depth` (`0..=8`).
 pub const MAX_EXTENDED_DEPTH: u32 = 8;
 pub const PAYLOAD_WORDS: u32 = 64;
 pub const ATTRIBUTE_WORDS: u32 = 8;

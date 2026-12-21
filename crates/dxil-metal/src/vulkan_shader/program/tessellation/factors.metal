@@ -9,13 +9,14 @@ inline half pfLevel(float level, bool edge) {
 }
 
 inline void pfFactors(device half* dst, uint patchID, uint edges, float4 outer, float2 inner) {
-    uint base = patchID * (edges == 3u ? 4u : 6u);
+    uint base = patchID * (edges == 2u ? 2u : (edges == 3u ? 4u : 6u));
     bool subdivided = false;
     for (uint i = 0; i < edges; ++i) {
         half level = pfLevel(outer[i], true);
         dst[base + i] = level;
         subdivided |= level > half(1);
     }
+    if (edges == 2u) return;
     half a = pfLevel(inner.x, false);
     half b = edges == 4u ? pfLevel(inner.y, false) : half(1);
     // A unit inner level on a subdivided patch acts as 1 + epsilon.
@@ -43,13 +44,14 @@ inline void pfFactorsSpaced(device half* dst, uint patchID, uint edges, float4 o
     }
     float lo_v = (spacing == 1u) ? 2.0f : 1.0f;
     float hi_v = (spacing == 1u) ? 64.0f : 63.0f;
-    uint base = patchID * (edges == 3u ? 4u : 6u);
+    uint base = patchID * (edges == 2u ? 2u : (edges == 3u ? 4u : 6u));
     bool subdivided = (spacing == 1u);
     for (uint i = 0; i < edges; ++i) {
         half level = pfLevelFrac(outer[i], true, lo_v, hi_v);
         dst[base + i] = level;
         subdivided |= level > half(1);
     }
+    if (edges == 2u) return;
     half a = pfLevelFrac(inner.x, false, lo_v, hi_v);
     half b = edges == 4u ? pfLevelFrac(inner.y, false, lo_v, hi_v) : half(lo_v);
     // For fractional_odd on a subdivided patch, a unit inner factor behaves as 1 + epsilon.

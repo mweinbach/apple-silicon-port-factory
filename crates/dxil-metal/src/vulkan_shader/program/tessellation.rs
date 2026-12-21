@@ -36,17 +36,6 @@ fn unsupported(why: impl Into<String>) -> Failure {
 /// As elsewhere in `program`, the caller validates the original module for
 /// Vulkan first. No source file, previous pipeline or sample state is used.
 pub fn translate(stages: &[Stage<'_>]) -> Result<Translation> {
-    translate_with(stages, false)
-}
-
-/// Extended translation for `vulkan-metal` that additionally permits
-/// `SpacingFractionalEven` and `SpacingFractionalOdd` while leaving the strict
-/// `vulkan-tessellation/v1` [`translate`] contract unchanged.
-pub(crate) fn translate_vulkan(stages: &[Stage<'_>]) -> Result<Translation> {
-    translate_with(stages, true)
-}
-
-fn translate_with(stages: &[Stage<'_>], allow_fractional: bool) -> Result<Translation> {
     use Model::{TessellationControl as C, TessellationEvaluation as E};
     let (control, evaluation) = match stages {
         [c] if c.model == Some(C) => (Some(c), None),
@@ -58,13 +47,8 @@ fn translate_with(stages: &[Stage<'_>], allow_fractional: bool) -> Result<Transl
             ))
         }
     };
-    let reader = if allow_fractional {
-        import::read_extended
-    } else {
-        import::read
-    };
-    let control = control.map(reader).transpose()?;
-    let evaluation = evaluation.map(reader).transpose()?;
+    let control = control.map(import::read).transpose()?;
+    let evaluation = evaluation.map(import::read).transpose()?;
     let modes = control
         .as_ref()
         .map_or_else(Modes::default, import::Source::modes)
@@ -77,8 +61,16 @@ fn translate_with(stages: &[Stage<'_>], allow_fractional: bool) -> Result<Transl
     let control = control
         .map(|s| emit::stage(import::lower(s, modes)?, true, &mut msl))
         .transpose()?;
+    let isoline = modes.domain == Some(Domain::Isoline);
     let evaluation = evaluation
-        .map(|s| emit::stage(import::lower(s, modes)?, false, &mut msl))
+        .map(|s| {
+            let lowered = import::lower(s, modes)?;
+            if isoline {
+                emit::stage_eval_compute(lowered, &mut msl)
+            } else {
+                emit::stage(lowered, false, &mut msl)
+            }
+        })
         .transpose()?;
     let interface = Interface::new(control, evaluation)?;
     Ok(Translation {
@@ -91,7 +83,8 @@ fn translate_with(stages: &[Stage<'_>], allow_fractional: bool) -> Result<Transl
 /// Translate the evaluation stage of a `[control, evaluation]` pair into a
 /// pure-compute Metal 4 kernel (`pf_tess_evaluate_cs_*`) that preserves Vulkan
 /// clip-space Y and packs selected `Position`/`Location(n)` outputs into the
-/// downstream `geometry` input record buffer.
+/// destination word buffer, plus a matching Metal 4 fetch vertex shader
+/// (`pf_tess_fetch_*`) for standalone tessellation draws without `drawPatches`.
 pub(crate) fn translate_evaluation_compute(stages: &[Stage<'_>]) -> Result<Translation> {
     use Model::{TessellationControl as C, TessellationEvaluation as E};
     let [c, e] = stages else {
@@ -104,16 +97,17 @@ pub(crate) fn translate_evaluation_compute(stages: &[Stage<'_>]) -> Result<Trans
             "compute tessellation evaluation expects [control, evaluation]",
         ));
     }
-    let control = import::read_extended(c)?;
-    let evaluation = import::read_extended(e)?;
+    let control = import::read(c)?;
+    let evaluation = import::read(e)?;
     let modes = control.modes().merge(evaluation.modes())?;
     let mut msl = String::from("#include <metal_stdlib>\n#include <simd/simd.h>\n");
     let eval_layout = emit::stage_eval_compute(import::lower(evaluation, modes)?, &mut msl)?;
     let eval_fn = eval_layout.compute_eval_function();
+    let fetch_fn = eval_layout.fetch_function();
     let interface = Interface::new(None, Some(eval_layout))?;
     Ok(Translation {
         msl,
-        functions: vec![eval_fn],
+        functions: vec![eval_fn, fetch_fn],
         interface: serde_json::to_value(interface).map_err(|e| invalid(e.to_string()))?,
     })
 }

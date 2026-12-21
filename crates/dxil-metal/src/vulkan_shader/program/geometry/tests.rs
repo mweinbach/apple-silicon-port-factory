@@ -412,3 +412,169 @@ fn nested_array_contract_and_shared_uniform_stride() {
         .to_string()
         .contains("signedness"));
 }
+
+#[test]
+fn storage_runtime_array_combined_sampler_and_formatless_image_round_trip() {
+    use spirv::{
+        BuiltIn as B, Capability as C, Decoration as D, ExecutionMode as M, StorageClass as S,
+    };
+
+    // Uniform-only JSON omits the new optional fields for byte-for-byte v1 compatibility.
+    let legacy = fixture::array_program();
+    let obj = legacy.interface.as_object().unwrap();
+    assert!(!obj.contains_key("textures"));
+    assert!(!obj.contains_key("samplers"));
+    let b0 = legacy.interface["bindings"][0].as_object().unwrap();
+    assert!(!b0.contains_key("runtime_array"));
+    assert!(!b0["resource"]["uniform"].as_object().unwrap().contains_key("writable"));
+
+    let main = u32::from_le_bytes(*b"main");
+    let mut g = vec![spirv::MAGIC_NUMBER, 0x0001_0300, 0, 80, 0];
+    let mut pg = |k, a: &[u32]| fixture::op(&mut g, k, a);
+    pg(Op::Capability, &[C::Geometry as u32]);
+    pg(Op::Capability, &[C::StorageImageWriteWithoutFormat as u32]);
+    pg(Op::MemoryModel, &[0, 1]);
+    pg(Op::EntryPoint, &[Model::Geometry as u32, 1, main, 0, 20, 21, 22]);
+    pg(Op::ExecutionMode, &[1, M::Triangles as u32]);
+    pg(Op::ExecutionMode, &[1, M::OutputTriangleStrip as u32]);
+    pg(Op::ExecutionMode, &[1, M::OutputVertices as u32, 3]);
+    pg(Op::ExecutionMode, &[1, M::Invocations as u32, 1]);
+    pg(Op::Decorate, &[20, D::BuiltIn as u32, B::Position as u32]);
+    pg(Op::Decorate, &[21, D::BuiltIn as u32, B::Position as u32]);
+    pg(Op::Decorate, &[22, D::Location as u32, 0]);
+    pg(Op::Decorate, &[40, D::ArrayStride as u32, 4]);
+    pg(Op::Decorate, &[41, D::Block as u32]);
+    pg(Op::MemberDecorate, &[41, 0, D::Offset as u32, 0]);
+    pg(Op::MemberDecorate, &[41, 1, D::Offset as u32, 4]);
+    pg(Op::Decorate, &[44, D::DescriptorSet as u32, 0]);
+    pg(Op::Decorate, &[44, D::Binding as u32, 0]);
+    pg(Op::Decorate, &[52, D::DescriptorSet as u32, 0]);
+    pg(Op::Decorate, &[52, D::Binding as u32, 1]);
+    pg(Op::Decorate, &[55, D::DescriptorSet as u32, 0]);
+    pg(Op::Decorate, &[55, D::Binding as u32, 2]);
+    pg(Op::Decorate, &[55, D::NonReadable as u32]);
+    pg(Op::TypeVoid, &[2]);
+    pg(Op::TypeFunction, &[3, 2]);
+    pg(Op::TypeFloat, &[4, 32]);
+    pg(Op::TypeVector, &[5, 4, 4]);
+    pg(Op::TypeVector, &[6, 4, 2]);
+    pg(Op::TypeInt, &[7, 32, 0]);
+    pg(Op::TypeInt, &[8, 32, 1]);
+    pg(Op::TypeVector, &[9, 8, 2]);
+    pg(Op::Constant, &[7, 10, 0]);
+    pg(Op::Constant, &[7, 11, 1]);
+    pg(Op::Constant, &[7, 12, 2]);
+    pg(Op::Constant, &[7, 13, 3]);
+    pg(Op::Constant, &[4, 14, 0.0f32.to_bits()]);
+    pg(Op::ConstantComposite, &[6, 15, 14, 14]);
+    pg(Op::Constant, &[8, 16, 0]);
+    pg(Op::ConstantComposite, &[9, 17, 16, 16]);
+    pg(Op::TypeArray, &[18, 5, 13]);
+    pg(Op::TypePointer, &[19, S::Input as u32, 18]);
+    pg(Op::TypePointer, &[23, S::Input as u32, 5]);
+    pg(Op::TypePointer, &[24, S::Output as u32, 5]);
+    pg(Op::TypeRuntimeArray, &[40, 7]);
+    pg(Op::TypeStruct, &[41, 7, 40]);
+    pg(Op::TypePointer, &[42, S::StorageBuffer as u32, 41]);
+    pg(Op::TypePointer, &[43, S::StorageBuffer as u32, 7]);
+    pg(Op::TypeImage, &[49, 4, 1, 0, 0, 0, 1, 0]);
+    pg(Op::TypeSampledImage, &[50, 49]);
+    pg(Op::TypePointer, &[51, S::UniformConstant as u32, 50]);
+    pg(Op::TypeImage, &[53, 4, 1, 0, 0, 0, 2, 0]);
+    pg(Op::TypePointer, &[54, S::UniformConstant as u32, 53]);
+    pg(Op::Variable, &[19, 20, S::Input as u32]);
+    pg(Op::Variable, &[24, 21, S::Output as u32]);
+    pg(Op::Variable, &[24, 22, S::Output as u32]);
+    pg(Op::Variable, &[42, 44, S::StorageBuffer as u32]);
+    pg(Op::Variable, &[51, 52, S::UniformConstant as u32]);
+    pg(Op::Variable, &[54, 55, S::UniformConstant as u32]);
+    pg(Op::Function, &[2, 1, 0, 3]);
+    pg(Op::Label, &[25]);
+    pg(Op::AccessChain, &[43, 60, 44, 10]);
+    pg(Op::AtomicIAdd, &[7, 61, 60, 11, 10, 11]);
+    pg(Op::AccessChain, &[43, 62, 44, 11, 10]);
+    pg(Op::Store, &[62, 61]);
+    pg(Op::Load, &[50, 63, 52]);
+    pg(Op::ImageSampleExplicitLod, &[5, 64, 63, 15, 2, 14]);
+    pg(Op::Load, &[53, 65, 55]);
+    pg(Op::ImageWrite, &[65, 17, 64]);
+    for (k, cid) in [(0u32, 10u32), (1, 11), (2, 12)] {
+        let p = 66 + k * 2;
+        pg(Op::AccessChain, &[23, p, 20, cid]);
+        pg(Op::Load, &[5, p + 1, p]);
+        pg(Op::Store, &[21, p + 1]);
+        pg(Op::Store, &[22, 64]);
+        pg(Op::EmitVertex, &[]);
+    }
+    pg(Op::EndPrimitive, &[]);
+    pg(Op::Return, &[]);
+    pg(Op::FunctionEnd, &[]);
+    validate(&g);
+
+    let mut f = vec![spirv::MAGIC_NUMBER, 0x0001_0300, 0, 40, 0];
+    let mut pf = |k, a: &[u32]| fixture::op(&mut f, k, a);
+    pf(Op::Capability, &[C::Shader as u32]);
+    pf(Op::MemoryModel, &[0, 1]);
+    pf(Op::EntryPoint, &[Model::Fragment as u32, 1, main, 0, 10, 11]);
+    pf(Op::ExecutionMode, &[1, M::OriginUpperLeft as u32]);
+    pf(Op::Decorate, &[10, D::Location as u32, 0]);
+    pf(Op::Decorate, &[11, D::Location as u32, 0]);
+    pf(Op::TypeVoid, &[2]);
+    pf(Op::TypeFunction, &[3, 2]);
+    pf(Op::TypeFloat, &[4, 32]);
+    pf(Op::TypeVector, &[5, 4, 4]);
+    pf(Op::TypePointer, &[6, S::Input as u32, 5]);
+    pf(Op::TypePointer, &[7, S::Output as u32, 5]);
+    pf(Op::Variable, &[6, 10, S::Input as u32]);
+    pf(Op::Variable, &[7, 11, S::Output as u32]);
+    pf(Op::Function, &[2, 1, 0, 3]);
+    pf(Op::Label, &[12]);
+    pf(Op::Load, &[5, 13, 10]);
+    pf(Op::Store, &[11, 13]);
+    pf(Op::Return, &[]);
+    pf(Op::FunctionEnd, &[]);
+    validate(&f);
+
+    let t = translate(&[stage(&g, Model::Geometry), stage(&f, Model::Fragment)]).unwrap();
+    let iface = Interface::read(&t.interface, &t.functions).unwrap();
+    assert_eq!(iface.bindings.len(), 1);
+    assert_eq!(
+        iface.bindings[0].resource,
+        Resource::Storage {
+            set: 0,
+            binding: 0,
+            writable: true,
+        }
+    );
+    assert!(iface.bindings[0].runtime_array);
+    assert_eq!(iface.textures.len(), 2);
+    assert_eq!(
+        (
+            iface.textures[0].kind,
+            iface.textures[0].access,
+            iface.textures[0].combined,
+        ),
+        (TextureKind::Sampled2dFloat, TextureAccess::Sample, true)
+    );
+    assert_eq!(
+        (
+            iface.textures[1].kind,
+            iface.textures[1].access,
+            iface.textures[1].combined,
+        ),
+        (TextureKind::Storage2dFloat, TextureAccess::Write, false)
+    );
+    assert_eq!(iface.samplers.len(), 1);
+    assert!(iface.samplers[0].combined);
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice() {
+        use objc2_metal::MTLDevice as _;
+        let opts = objc2_metal::MTLCompileOptions::new();
+        opts.setLanguageVersion(objc2_metal::MTLLanguageVersion::Version4_0);
+        let src = objc2_foundation::NSString::from_str(&t.msl);
+        let lib = dev.newLibraryWithSource_options_error(&src, Some(&opts)).unwrap();
+        let pipes = Pipelines::build(&dev, &lib, &t.functions, &t.interface).unwrap();
+        assert!(matches!(pipes.bind(1, &[]), Err(Failure::Unsupported(_))));
+    }
+}

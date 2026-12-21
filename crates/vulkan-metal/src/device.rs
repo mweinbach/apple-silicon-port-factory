@@ -208,10 +208,14 @@ impl VkPhysicalDeviceObj {
         l.optimal_buffer_copy_row_pitch_alignment = 16;
         l.non_coherent_atom_size = 64;
         p.sparse_properties.residency_aligned_mip_size = VK_FALSE;
-        // Kept false: `dxil-metal` `sparse_texture_v1` requires non-strict filtering, and on
-        // Apple Silicon (including MSL 4.1) same-kernel non-`coherent(device)` writes to unmapped
-        // placement-sparse `MTLBuffer` pages (including `volatile` + device fence) and
-        // `texture2d::write` + `fence()` + `read` on unmapped tiles forward writes to reads.
+        // Kept false: `dxil-metal` `sparse_texture_v1` requires non-strict filtering, Metal 4.1
+        // defines no strict placement-sparse residency property, and live MSL 4.1 probes on
+        // Apple M3 Ultra show (1) same-kernel writes to unmapped placement-sparse `MTLBuffer`
+        // pages forward on the adjacent word `b[1]` (`0x22222222` / `0x44444444`) even under
+        // `device volatile coherent(device) uint*` unless bracketed by `thread_scope_device`
+        // `seq_cst` fences or `atomic_*`, (2) `texture2d::write` + `fence()` + `read` (and
+        // `sparse_read().value()`, even while `resident() == 0`) forwards written values on
+        // unmapped tiles, and (3) unmapped sampled `Depth32Float` reads `(0, 0, 0, 0)`.
         p.sparse_properties.residency_non_resident_strict = VK_FALSE;
         p
     }

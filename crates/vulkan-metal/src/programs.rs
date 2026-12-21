@@ -1,7 +1,7 @@
 //! Linked Vulkan multi-stage pipeline objects (geometry, tessellation, and
 //! `VK_KHR_ray_tracing_pipeline`) built from `dxil-metal`'s `VulkanProgram`
-//! artifacts and executed on Metal 4 (plus Metal 3 `MTLRenderCommandEncoder`
-//! for fixed-function hardware patch tessellation).
+//! artifacts and executed entirely on Metal 4 (including standalone tessellation
+//! via compute subdivision/evaluation + a Metal 4 fetch vertex shader).
 
 use crate::format::*;
 use crate::pipeline::{GraphicsRasterState, VkShaderModuleObj};
@@ -18,7 +18,6 @@ use dxil_metal::spirv_metal::vulkan::{
 use dxil_metal::vulkan_shader::program::{geometry, ray, tessellation, Function, FunctionKind};
 use dxil_metal::{CompiledShader, ShaderPipeline};
 use metal_core::{pipeline as mc_pipe, Device};
-use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::*;
@@ -45,8 +44,6 @@ pub struct RenderTargetCfg {
     pub sample_count: u8,
     pub color_formats: Vec<u32>,
     pub blend: Vec<VulkanBlendAttachment>,
-    pub depth_format: u32,
-    pub stencil_format: u32,
     pub alpha_to_coverage: bool,
     pub rasterizer_discard: bool,
 }
@@ -99,7 +96,7 @@ pub fn compile_mesh_stats(src: &StageSrc) -> Result<Arc<CompiledShader>, String>
 
 pub fn compile_tess_vertex(src: &StageSrc) -> Result<Arc<CompiledShader>, String> {
     let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
-    let mut h = KeyHasher::new("port-factory/vk-tess-vs/v1");
+    let mut h = KeyHasher::new("port-factory/vk-tess-vs/v2");
     let mut sref = src.sref.clone();
     sref.flip_y = false;
     hash_stage_ref(&mut h, &sref);
@@ -107,23 +104,6 @@ pub fn compile_tess_vertex(src: &StageSrc) -> Result<Arc<CompiledShader>, String
         VulkanProgramKind::TessVertex,
         h.finish(),
         &[stage_input(src, 0)],
-        None,
-    )
-    .map_err(|e| e.to_string())
-}
-
-pub fn compile_tess_eval_compute(
-    tcs: &StageSrc,
-    tes: &StageSrc,
-) -> Result<Arc<CompiledShader>, String> {
-    let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
-    let mut h = KeyHasher::new("port-factory/vk-tess-eval-cs/v1");
-    hash_stage_ref(&mut h, &tcs.sref);
-    hash_stage_ref(&mut h, &tes.sref);
-    pipe.compile_vulkan_program(
-        VulkanProgramKind::TessEvalCompute,
-        h.finish(),
-        &[stage_input(tcs, 1), stage_input(tes, 2)],
         None,
     )
     .map_err(|e| e.to_string())
@@ -299,10 +279,8 @@ impl GeometryPipelineData {
 }
 
 pub struct TessellationStatsSrc {
-    pub tcs: StageSrc,
-    pub tes: StageSrc,
-    pub tess_compiled: Arc<CompiledShader>,
-    pub fs: Option<StageSrc>,
+    pub eval_cs_compiled: Arc<CompiledShader>,
+    pub fs: StageSrc,
     pub rt: RenderTargetCfg,
 }
 
@@ -311,78 +289,50 @@ pub struct TessellationPipelineData {
     pub vs_iface: TessVertexInterface,
     pub vs_meta: StageMetadata,
     pub ctrl_pso: ComputePipeline,
-    /// Metal 3 `MTLRenderPipelineState` with fixed-function tessellation state
-    /// (Metal 4 has no `MTL4RenderCommandEncoder::drawPatches`).
-    pub eval_pso: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    pub eval_cs_pso: ComputePipeline,
+    pub render_pso: RenderPipeline,
     pub iface: tessellation::Interface,
+    pub field_map: Vec<TessGeomFieldMap>,
+    pub eval_stride_words: u32,
     pub fs_meta: Option<StageMetadata>,
     pub vertex_bindings: Vec<VulkanVertexBinding>,
     pub vertex_attrs: Vec<VulkanVertexAttr>,
     pub patch_control_points: u32,
     pub raster: GraphicsRasterState,
     pub stats_src: Option<TessellationStatsSrc>,
-    pub stats_eval: OnceLock<Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String>>,
-    pub eval_cs: OnceLock<Result<ComputePipeline, String>>,
+    pub stats_render: OnceLock<Result<RenderPipeline, String>>,
 }
 
 impl TessellationPipelineData {
-    pub fn stats_eval_pso(
-        &self,
-        dev: &Device,
-    ) -> Result<&Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
-        let res = self.stats_eval.get_or_init(|| {
+    pub fn stats_render_pso(&self, dev: &Device) -> Result<&RenderPipeline, String> {
+        let res = self.stats_render.get_or_init(|| {
             let src = self.stats_src.as_ref().ok_or_else(|| {
                 "fragment statistics unavailable for tessellation pipeline".to_string()
             })?;
-            let fs_src = src
-                .fs
-                .as_ref()
-                .ok_or_else(|| "tessellation pipeline has no fragment stage".to_string())?;
-            let fs_prog = compile_fragment_stats(fs_src)?;
-            let eval_fn = self
+            let fs_prog = compile_fragment_stats(&src.fs)?;
+            let eval_layout = self
                 .iface
-                .functions()
-                .into_iter()
-                .find(|f| f.kind == FunctionKind::Vertex)
-                .ok_or("tessellation program missing evaluation vertex function")?;
-            let tess_lib = exact_library(dev, &src.tess_compiled)?;
+                .evaluation
+                .as_ref()
+                .ok_or("tessellation program missing evaluation layout")?;
+            let fetch_fn = eval_layout.fetch_function();
+            let eval_lib = exact_library(dev, &src.eval_cs_compiled)?;
             let probe_draw = self.iface.draw(1, 1).map_err(|e| e.to_string())?;
-            build_tess_eval_pso(
+            let cache = mc_pipe::pso_cache()?;
+            build_tess_fetch_render_pso(
                 dev,
-                &tess_lib,
-                &eval_fn.name,
+                cache,
+                None,
+                &eval_lib,
+                &fetch_fn.name,
                 Some(&fs_prog),
                 &probe_draw,
                 src.rt.sample_count,
                 &src.rt.color_formats,
                 &src.rt.blend,
-                src.rt.depth_format,
-                src.rt.stencil_format,
                 src.rt.alpha_to_coverage,
                 src.rt.rasterizer_discard,
             )
-        });
-        res.as_ref().map_err(Clone::clone)
-    }
-
-    pub fn eval_cs_pipeline(&self, dev: &Device) -> Result<&ComputePipeline, String> {
-        let res = self.eval_cs.get_or_init(|| {
-            let src = self.stats_src.as_ref().ok_or_else(|| {
-                "clipping statistics unavailable for tessellation pipeline".to_string()
-            })?;
-            let prog = compile_tess_eval_compute(&src.tcs, &src.tes)?;
-            let (fns, _, meta) = decode_program_parts(&prog)?;
-            if meta.kind != VulkanProgramKind::TessEvalCompute {
-                return Err("expected tess_eval_compute VulkanProgram artifact".into());
-            }
-            let kernel = fns
-                .iter()
-                .find(|f| f.kind == FunctionKind::Kernel)
-                .ok_or("compute tessellation evaluation program missing kernel")?;
-            let lib = exact_library(dev, &prog)?;
-            let cache = mc_pipe::pso_cache()?;
-            compute_pipeline_tuned(cache, None, &*lib, &kernel.name, Some([64, 1, 1]), true)
-                .map_err(|e| format!("Vulkan tessellation eval clip-stats PSO: {e}"))
         });
         res.as_ref().map_err(Clone::clone)
     }
@@ -601,38 +551,46 @@ fn build_geometry_render_pso(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_tess_eval_pso(
+fn build_tess_fetch_render_pso(
     dev: &Device,
-    tess_lib: &Library,
-    eval_fn_name: &str,
+    cache: &PipelineCache,
+    rs_key: Option<u128>,
+    eval_lib: &Library,
+    fetch_fn_name: &str,
     fs_shader: Option<&CompiledShader>,
     probe_draw: &tessellation::Draw,
     sample_count: u8,
     color_formats: &[u32],
     blend: &[VulkanBlendAttachment],
-    depth_format: u32,
-    stencil_format: u32,
     alpha_to_coverage: bool,
     rasterizer_discard: bool,
-) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
-    let eval_mtl_fn = tess_lib
-        .newFunctionWithName(&NSString::from_str(eval_fn_name))
-        .ok_or("missing tessellation evaluation MTLFunction")?;
-    let desc = MTLRenderPipelineDescriptor::new();
-    desc.setVertexFunction(Some(&eval_mtl_fn));
+) -> Result<RenderPipeline, String> {
+    let desc = MTL4RenderPipelineDescriptor::new();
+    desc.setVertexFunctionDescriptor(Some(&mc_pipe::function_descriptor(eval_lib, fetch_fn_name)));
     if let Some(f) = fs_shader {
         if !rasterizer_discard {
             let fs_lib = exact_library(dev, f)?;
-            let fs_mtl_fn = fs_lib
-                .newFunctionWithName(&NSString::from_str(&f.function_name))
-                .ok_or("missing tessellation fragment MTLFunction")?;
-            desc.setFragmentFunction(Some(&fs_mtl_fn));
+            desc.setFragmentFunctionDescriptor(Some(&mc_pipe::function_descriptor(
+                &fs_lib,
+                &f.function_name,
+            )));
         }
     }
-    tessellation::configure_render(&desc, probe_draw);
+    let topo_cls = if probe_draw.point_mode {
+        MTLPrimitiveTopologyClass::Point
+    } else if probe_draw.domain == tessellation::Domain::Isoline {
+        MTLPrimitiveTopologyClass::Line
+    } else {
+        MTLPrimitiveTopologyClass::Triangle
+    };
+    desc.setInputPrimitiveTopology(topo_cls);
     let samples = (sample_count as usize).clamp(1, 8);
-    desc.setRasterSampleCount(samples);
-    desc.setAlphaToCoverageEnabled(alpha_to_coverage);
+    unsafe { desc.setRasterSampleCount(samples) };
+    desc.setAlphaToCoverageState(if alpha_to_coverage {
+        MTL4AlphaToCoverageState::Enabled
+    } else {
+        MTL4AlphaToCoverageState::Disabled
+    });
     for (i, &fmt) in color_formats.iter().enumerate().take(8) {
         let ca = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
         if fmt == 0 {
@@ -645,7 +603,7 @@ fn build_tess_eval_pso(
         if let Some(b) = blend.get(i) {
             ca.setWriteMask(vk_color_write_mask(b.write_mask));
             if b.enable {
-                ca.setBlendingEnabled(true);
+                ca.setBlendingState(MTL4BlendState::Enabled);
                 ca.setSourceRGBBlendFactor(vk_blend_factor(b.src_color));
                 ca.setDestinationRGBBlendFactor(vk_blend_factor(b.dst_color));
                 ca.setRgbBlendOperation(vk_blend_op(b.color_op));
@@ -653,23 +611,13 @@ fn build_tess_eval_pso(
                 ca.setDestinationAlphaBlendFactor(vk_blend_factor(b.dst_alpha));
                 ca.setAlphaBlendOperation(vk_blend_op(b.alpha_op));
             } else {
-                ca.setBlendingEnabled(false);
+                ca.setBlendingState(MTL4BlendState::Disabled);
             }
         }
     }
-    if depth_format != 0 {
-        if let Some(pf) = vk_format_to_mtl(depth_format) {
-            desc.setDepthAttachmentPixelFormat(pf);
-        }
-    }
-    if stencil_format != 0 {
-        if let Some(pf) = vk_format_to_mtl(stencil_format) {
-            desc.setStencilAttachmentPixelFormat(pf);
-        }
-    }
-    dev.dev
-        .newRenderPipelineStateWithDescriptor_error(&desc)
-        .map_err(|e| format!("Vulkan tessellation evaluation PSO: {e}"))
+    cache
+        .render_pipeline(rs_key, &desc)
+        .map_err(|e| format!("Vulkan tessellation Metal 4 render PSO: {e}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -725,12 +673,11 @@ pub fn link_tessellation(
     recipe: &VulkanRecipe,
     vs_prog: &CompiledShader,
     tess_prog: &CompiledShader,
+    eval_cs_prog: &CompiledShader,
     fs_shader: Option<&CompiledShader>,
     sample_count: u8,
     color_formats: &[u32],
     blend: &[VulkanBlendAttachment],
-    depth_format: u32,
-    stencil_format: u32,
     alpha_to_coverage: bool,
     rasterizer_discard: bool,
 ) -> Result<
@@ -738,8 +685,11 @@ pub fn link_tessellation(
         ComputePipeline,
         TessVertexInterface,
         ComputePipeline,
-        Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+        ComputePipeline,
+        RenderPipeline,
         tessellation::Interface,
+        Vec<TessGeomFieldMap>,
+        u32,
         Option<StageMetadata>,
     ),
     String,
@@ -763,16 +713,40 @@ pub fn link_tessellation(
         .iter()
         .find(|f| f.kind == FunctionKind::Kernel)
         .ok_or("tessellation program missing control kernel")?;
-    let eval_fn = t_fns
+    let eval_layout = iface
+        .evaluation
+        .as_ref()
+        .ok_or("tessellation program missing evaluation layout")?;
+
+    let (ec_fns, _ec_iface_val, ec_meta) = decode_program_parts(eval_cs_prog)?;
+    if ec_meta.kind != vk_shader::VulkanProgramKind::TessEvalCompute {
+        return Err("expected tess_eval_compute VulkanProgram artifact".into());
+    }
+    let eval_cs_fn = ec_fns
+        .iter()
+        .find(|f| f.kind == FunctionKind::Kernel)
+        .ok_or("compute tessellation evaluation program missing kernel")?;
+    let fetch_fn = ec_fns
         .iter()
         .find(|f| f.kind == FunctionKind::Vertex)
-        .ok_or("tessellation program missing evaluation vertex function")?;
+        .ok_or("compute tessellation evaluation program missing fetch vertex function")?;
+
+    let (raw_fields, eval_stride_words) = eval_layout.fetch_fields();
+    let field_map: Vec<TessGeomFieldMap> = raw_fields
+        .into_iter()
+        .map(|(src_slot, dst_word, lanes)| TessGeomFieldMap {
+            src_slot,
+            dst_word,
+            lanes,
+            _pad: 0,
+        })
+        .collect();
 
     let fs_meta = fs_shader
         .map(|f| vk_shader::validate_artifact(f).map_err(|e| e.to_string()).cloned())
         .transpose()?;
 
-    let mut stage_list = vec![vs_prog, tess_prog];
+    let mut stage_list = vec![vs_prog, tess_prog, eval_cs_prog];
     if let Some(f) = fs_shader {
         stage_list.push(f);
     }
@@ -791,23 +765,45 @@ pub fn link_tessellation(
         compute_pipeline_tuned(cache, ctrl_key, &*tess_lib, &ctrl_fn.name, Some([tpp, 1, 1]), false)
             .map_err(|e| format!("Vulkan tessellation control PSO: {e}"))?;
 
-    // Metal 3 render pipeline for fixed-function hardware patch tessellation.
-    let eval_pso = build_tess_eval_pso(
+    let eval_lib = exact_library(dev, eval_cs_prog)?;
+    let eval_key = Some(sub_pipeline_key(recipe, &stage_list, "tess-es-cs", 0));
+    let eval_cs_pso = compute_pipeline_tuned(
+        cache,
+        eval_key,
+        &*eval_lib,
+        &eval_cs_fn.name,
+        Some([64, 1, 1]),
+        true,
+    )
+    .map_err(|e| format!("Vulkan tessellation evaluation compute PSO: {e}"))?;
+
+    let rs_key = Some(sub_pipeline_key(recipe, &stage_list, "tess-rs", 0));
+    let render_pso = build_tess_fetch_render_pso(
         dev,
-        &tess_lib,
-        &eval_fn.name,
+        cache,
+        rs_key,
+        &eval_lib,
+        &fetch_fn.name,
         fs_shader,
         &probe_draw,
         sample_count,
         color_formats,
         blend,
-        depth_format,
-        stencil_format,
         alpha_to_coverage,
         rasterizer_discard,
     )?;
 
-    Ok((vs_pso, vs_iface, ctrl_pso, eval_pso, iface, fs_meta))
+    Ok((
+        vs_pso,
+        vs_iface,
+        ctrl_pso,
+        eval_cs_pso,
+        render_pso,
+        iface,
+        field_map,
+        eval_stride_words,
+        fs_meta,
+    ))
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -861,7 +857,7 @@ pub fn link_tess_geom(
         .evaluation
         .as_ref()
         .ok_or("tessellation program missing evaluation layout")?;
-    let _ = tess_iface.draw(1, 1).map_err(|e| e.to_string())?;
+    let probe_draw = tess_iface.draw(1, 1).map_err(|e| e.to_string())?;
 
     let (ec_fns, _ec_iface_val, ec_meta) = decode_program_parts(eval_cs_prog)?;
     if ec_meta.kind != vk_shader::VulkanProgramKind::TessEvalCompute {
@@ -883,9 +879,16 @@ pub fn link_tess_geom(
         alpha_to_coverage,
         rasterizer_discard,
     )?;
-    if geom_iface.modes.input != geometry::Input::Triangles {
+    let expected_input = if probe_draw.point_mode {
+        geometry::Input::Points
+    } else if probe_draw.domain == tessellation::Domain::Isoline {
+        geometry::Input::Lines
+    } else {
+        geometry::Input::Triangles
+    };
+    if geom_iface.modes.input != expected_input {
         return Err(format!(
-            "combined tessellation + geometry requires Triangles geometry input (got {:?})",
+            "combined tessellation + geometry requires {expected_input:?} geometry input (got {:?})",
             geom_iface.modes.input
         ));
     }

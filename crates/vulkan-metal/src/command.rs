@@ -10,8 +10,7 @@
 use crate::blit::{
     self, struct_bytes, BlitParams, ClampMeshIndirectParams, GeomCompactParams,
     PatchRayIndirectParams, PstatsClipGeomParams, PstatsClipPrimsParams, PstatsConstParams,
-    PstatsGeomParams, PstatsIndirectDispatchParams, PstatsIndirectDrawParams, PstatsTessParams,
-    RtInstancesParams, SampleKind, ScanAddParams, ScanParams, SrcDim, TessCountParams,
+    PstatsGeomParams, PstatsIndirectDispatchParams, PstatsIndirectDrawParams, RtInstancesParams, SampleKind, ScanAddParams, ScanParams, SrcDim, TessCountParams,
     TessEmitParams, TessPrepareIndirectParams, UnpackAttr, UnpackVertsParams, YcbcrParams,
 };
 use crate::descriptor::{DescriptorValue, VkDescriptorSetObj};
@@ -22,7 +21,7 @@ use crate::pipeline::{
 };
 use crate::programs::{
     self, GeometryPipelineData, MeshStatsParams, RayTracingPipelineData, TessEvalParams,
-    TessGeomFieldMap, TessGeomPipelineData, TessellationPipelineData, RAY_GROUP_HANDLE_SIZE,
+    TessGeomPipelineData, TessellationPipelineData, RAY_GROUP_HANDLE_SIZE,
     RAY_HANDLE_MAGIC, SCAN_BLOCK,
 };
 use crate::query::{QueryBacking, VkQueryPoolObj, PIPELINE_STAT_SLOTS};
@@ -600,18 +599,9 @@ enum ActiveEncoder {
 }
 
 /// Queue-owned synchronization bridge that flushes the active `MTL4CommandBuffer`,
-/// executes a Metal 3 `MTLCommandBuffer` (for fixed-function patch tessellation,
-/// which has no `MTL4` encoder API) gated by `MTLSharedEvent`, and begins a fresh
-/// `MTL4CommandBuffer`.
-pub trait Mtl3Bridge {
-    fn flush_and_run_mtl3(
-        &mut self,
-        cb: &mut Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
-        scratch_residency: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
-        keep: &mut SubmissionKeepAlive,
-        run: &mut dyn FnMut(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), String>,
-    ) -> Result<(), String>;
-
+/// waits for GPU completion when a dynamic-size readback fallback is required, and
+/// begins a fresh `MTL4CommandBuffer`.
+pub trait QueueFlushBridge {
     fn flush_and_wait(
         &mut self,
         cb: &mut Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
@@ -641,14 +631,6 @@ enum PstatOp {
         clip: bool,
         compact: bool,
     },
-    Tess {
-        dst: u64,
-        factors_addr: u64,
-        patch_count: u32,
-        is_quad: bool,
-        clip: bool,
-        spacing: u32,
-    },
     ClipGeom {
         dst: u64,
         vert_addr: u64,
@@ -668,7 +650,7 @@ enum PstatOp {
 struct Encoder<'a> {
     dev: &'static Device,
     cb: &'a mut Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
-    bridge: &'a mut dyn Mtl3Bridge,
+    bridge: &'a mut dyn QueueFlushBridge,
     scratch: UploadScratch<'a>,
     enc: ActiveEncoder,
     pending_queue_barrier: bool,
@@ -1493,28 +1475,6 @@ impl<'a> Encoder<'a> {
                             "vk_pstats_add_geom_prims",
                             struct_bytes(&p),
                             if compact { 1 } else { threads.max(1) },
-                        )?;
-                    }
-                    PstatOp::Tess {
-                        dst,
-                        factors_addr,
-                        patch_count,
-                        is_quad,
-                        clip,
-                        spacing,
-                    } => {
-                        let p = PstatsTessParams {
-                            dst,
-                            factors_addr,
-                            patch_count,
-                            is_quad: u32::from(is_quad),
-                            clip: u32::from(clip),
-                            spacing,
-                        };
-                        self.dispatch_util_1d(
-                            "vk_pstats_add_tess",
-                            struct_bytes(&p),
-                            patch_count.max(1),
                         )?;
                     }
                     PstatOp::ClipGeom {
@@ -2744,15 +2704,15 @@ impl<'a> Encoder<'a> {
         let assembled_verts = prims
             .checked_mul(arity)
             .ok_or("clip-stats assembled vertex count overflow")?;
-        let out_bytes = (assembled_verts as usize)
-            .checked_mul(16)
-            .ok_or("clip-stats position buffer overflow")?;
         let (vs_clip_pso, vs_iface, vs_meta) = g.vs_clip_pipeline(self.dev)?;
-        if vs_iface.has_clip_distance {
-            return Err(
-                "CLIPPING_PRIMITIVES_BIT with ClipDistance/CullDistance is not supported".into(),
-            );
-        }
+        let out_stride = if vs_iface.clip_distance_count > 0 || vs_iface.cull_distance_count > 0 {
+            vs_iface.out_slots.max(1)
+        } else {
+            1
+        };
+        let out_bytes = (assembled_verts as usize)
+            .checked_mul(out_stride as usize * 16)
+            .ok_or("clip-stats position buffer overflow")?;
         let depth_clamp = self.current_depth_clamp(&g.raster);
         let attrs =
             self.resolve_tess_vs_attrs(&vs_iface.inputs, &g.vertex_bindings, &g.vertex_attrs);
@@ -2780,7 +2740,7 @@ impl<'a> Encoder<'a> {
                 first_vertex,
                 first_instance.wrapping_add(inst),
                 vs_iface.in_words,
-                1,
+                out_stride,
             ];
             let vs_params_addr = self.scratch.alloc_addr(struct_bytes(&vs_params))?;
             let vs_table = self.build_argument_table(vs_meta, false, &[])?;
@@ -2817,9 +2777,13 @@ impl<'a> Encoder<'a> {
                 pos_addr,
                 prim_count: prims,
                 arity,
-                stride_words: 4,
+                stride_words: out_stride * 4,
                 depth_clamp: u32::from(depth_clamp),
                 count_addr: 0,
+                clip_word_off: vs_iface.clip_slot_base * 4,
+                clip_count: u32::from(vs_iface.clip_distance_count),
+                cull_word_off: vs_iface.cull_slot_base * 4,
+                cull_count: u32::from(vs_iface.cull_distance_count),
             };
             self.dispatch_util_1d("vk_pstats_clip_prims", struct_bytes(&cp), prims)?;
         }
@@ -2831,12 +2795,25 @@ impl<'a> Encoder<'a> {
 
     fn resolve_geom_bindings(
         &mut self,
-        bindings: &[vk_geom::Binding],
-    ) -> Result<Vec<(usize, u64)>, String> {
-        let mut user_addrs: Vec<(usize, u64)> = Vec::with_capacity(bindings.len());
-        for b in bindings {
+        iface: &vk_geom::Interface,
+    ) -> Result<
+        (
+            Vec<(usize, u64)>,
+            Vec<(usize, MTLResourceID)>,
+            Vec<(usize, MTLResourceID)>,
+        ),
+        String,
+    > {
+        let mut user_addrs: Vec<(usize, u64)> = Vec::with_capacity(iface.bindings.len());
+        for b in &iface.bindings {
             let addr = match b.resource {
-                vk_geom::Resource::Uniform { set, binding } => {
+                vk_geom::Resource::Uniform { set, binding }
+                | vk_geom::Resource::Storage { set, binding, .. } => {
+                    let kind = if b.resource.is_storage() {
+                        "storage"
+                    } else {
+                        "uniform"
+                    };
                     let val = self
                         .graphics_desc
                         .sets
@@ -2856,7 +2833,7 @@ impl<'a> Encoder<'a> {
                     }) = val
                     else {
                         return Err(format!(
-                            "geometry pipeline missing uniform buffer set={set} binding={binding}"
+                            "geometry pipeline missing {kind} buffer set={set} binding={binding}"
                         ));
                     };
                     let total_off = offset.saturating_add(dyn_off);
@@ -2867,13 +2844,13 @@ impl<'a> Encoder<'a> {
                     };
                     if visible < u64::from(b.min_bytes) {
                         return Err(format!(
-                            "geometry uniform buffer set={set} binding={binding} shorter than {} bytes",
+                            "geometry {kind} buffer set={set} binding={binding} shorter than {} bytes",
                             b.min_bytes
                         ));
                     }
                     let base = buffer
                         .gpu_address()
-                        .ok_or("unbound geometry uniform buffer")?;
+                        .ok_or("unbound geometry buffer")?;
                     self.scratch.keep.buffers.push(buffer);
                     base.wrapping_add(total_off)
                 }
@@ -2885,7 +2862,44 @@ impl<'a> Encoder<'a> {
             };
             user_addrs.push((b.slot as usize, addr));
         }
-        Ok(user_addrs)
+        let mut user_tex: Vec<(usize, MTLResourceID)> = Vec::with_capacity(iface.textures.len());
+        for t in &iface.textures {
+            let val = self
+                .graphics_desc
+                .sets
+                .get(&t.set)
+                .and_then(|s| s.entries.get(&(t.binding, 0)))
+                .cloned();
+            let Some(DescriptorValue::Image { view: Some(v), .. }) = val else {
+                return Err(format!(
+                    "geometry pipeline missing texture set={} binding={}",
+                    t.set, t.binding
+                ));
+            };
+            user_tex.push((t.slot as usize, v.texture.gpuResourceID()));
+            self.scratch.keep.views.push(v);
+        }
+        let mut user_smp: Vec<(usize, MTLResourceID)> = Vec::with_capacity(iface.samplers.len());
+        for s in &iface.samplers {
+            let val = self
+                .graphics_desc
+                .sets
+                .get(&s.set)
+                .and_then(|st| st.entries.get(&(s.binding, 0)))
+                .cloned();
+            let Some(DescriptorValue::Image {
+                sampler: Some(smp), ..
+            }) = val
+            else {
+                return Err(format!(
+                    "geometry pipeline missing sampler set={} binding={}",
+                    s.set, s.binding
+                ));
+            };
+            user_smp.push((s.slot as usize, smp.mtl.gpuResourceID()));
+            self.scratch.keep.samplers.push(smp);
+        }
+        Ok((user_addrs, user_tex, user_smp))
     }
 
     fn bind_tess_stage_resources(
@@ -2902,7 +2916,7 @@ impl<'a> Encoder<'a> {
                     let addr = self.scratch.alloc_addr(&slice)?;
                     unsafe { table.setAddress_atIndex(addr, res.slot as usize) };
                 }
-                vk_tess::ResourceKind::Uniform => {
+                vk_tess::ResourceKind::Uniform | vk_tess::ResourceKind::Storage => {
                     let [set, binding] = res
                         .descriptor
                         .ok_or_else(|| format!("missing {stage_label} descriptor"))?;
@@ -2918,19 +2932,36 @@ impl<'a> Encoder<'a> {
                         .get(&(set, binding))
                         .copied()
                         .unwrap_or(0);
-                    let Some(DescriptorValue::Buffer { buffer, offset, .. }) = val else {
+                    let Some(DescriptorValue::Buffer {
+                        buffer,
+                        offset,
+                        range,
+                    }) = val
+                    else {
                         return Err(format!(
-                            "{stage_label} missing uniform set={set} binding={binding}"
+                            "{stage_label} missing buffer set={set} binding={binding}"
                         ));
                     };
+                    let total_off = offset.saturating_add(dyn_off);
+                    let visible = if range == VK_WHOLE_SIZE {
+                        buffer.size.saturating_sub(total_off)
+                    } else {
+                        range.min(buffer.size.saturating_sub(total_off))
+                    };
+                    if visible < u64::from(res.bytes) {
+                        return Err(format!(
+                            "{stage_label} buffer set={set} binding={binding} shorter than {} bytes",
+                            res.bytes
+                        ));
+                    }
                     let addr = buffer
                         .gpu_address()
-                        .ok_or_else(|| format!("unbound {stage_label} uniform buffer"))?
-                        .wrapping_add(offset.saturating_add(dyn_off));
+                        .ok_or_else(|| format!("unbound {stage_label} buffer"))?
+                        .wrapping_add(total_off);
                     unsafe { table.setAddress_atIndex(addr, res.slot as usize) };
                     self.scratch.keep.buffers.push(buffer);
                 }
-                vk_tess::ResourceKind::Texture2d => {
+                vk_tess::ResourceKind::Texture2d | vk_tess::ResourceKind::StorageImage2d => {
                     let [set, binding] = res
                         .descriptor
                         .ok_or_else(|| format!("missing {stage_label} descriptor"))?;
@@ -3063,7 +3094,7 @@ impl<'a> Encoder<'a> {
             }
         }
 
-        let user_addrs = self.resolve_geom_bindings(&g.iface.bindings)?;
+        let (user_addrs, user_tex, user_smp) = self.resolve_geom_bindings(&g.iface)?;
 
         let out_prim = match g.iface.modes.output {
             vk_geom::Output::Points => MTLPrimitiveType::Point,
@@ -3105,6 +3136,8 @@ impl<'a> Encoder<'a> {
             let atd = MTL4ArgumentTableDescriptor::new();
             atd.setInitializeBindings(true);
             atd.setMaxBufferBindCount(geom_max_bufs);
+            atd.setMaxTextureBindCount(user_tex.len());
+            atd.setMaxSamplerStateBindCount(user_smp.len());
             let table = self
                 .dev
                 .dev
@@ -3117,6 +3150,12 @@ impl<'a> Encoder<'a> {
                 table.setAddress_atIndex(draw_addr, 3);
                 for &(slot, addr) in &user_addrs {
                     table.setAddress_atIndex(addr, slot);
+                }
+                for &(slot, tid) in &user_tex {
+                    table.setTexture_atIndex(tid, slot);
+                }
+                for &(slot, sid) in &user_smp {
+                    table.setSamplerState_atIndex(sid, slot);
                 }
                 if use_frag_stats {
                     if let Some((_, _, _, faddr)) = &frag_slot {
@@ -3250,6 +3289,12 @@ impl<'a> Encoder<'a> {
                             for &(slot, addr) in &user_addrs {
                                 render_table.setAddress_atIndex(addr, slot);
                             }
+                            for &(slot, tid) in &user_tex {
+                                render_table.setTexture_atIndex(tid, slot);
+                            }
+                            for &(slot, sid) in &user_smp {
+                                render_table.setSamplerState_atIndex(sid, slot);
+                            }
                             if use_frag_stats {
                                 if let Some((_, _, _, faddr)) = &frag_slot {
                                     render_table.setAddress_atIndex(*faddr, STATS_BUFFER as usize);
@@ -3288,6 +3333,24 @@ impl<'a> Encoder<'a> {
         Ok(())
     }
 
+    fn tess_max_prims_per_patch(domain: vk_tess::Domain, point_mode: bool, spacing: u32) -> u32 {
+        if point_mode {
+            match domain {
+                vk_tess::Domain::Quad => 4225,
+                vk_tess::Domain::Triangle => 3169,
+                vk_tess::Domain::Isoline => 4160,
+            }
+        } else {
+            match (domain, spacing == 2) {
+                (vk_tess::Domain::Quad, false) => 8192,
+                (vk_tess::Domain::Quad, true) => 7938,
+                (vk_tess::Domain::Triangle, false) => 6144,
+                (vk_tess::Domain::Triangle, true) => 5953,
+                (vk_tess::Domain::Isoline, _) => 4096,
+            }
+        }
+    }
+
     fn exec_tessellation_draw(
         &mut self,
         count: u32,
@@ -3318,6 +3381,9 @@ impl<'a> Encoder<'a> {
         if patch_count == 0 {
             return Ok(());
         }
+        if self.saved_render.is_none() {
+            return Err("tessellation draw outside active render pass".into());
+        }
         let used_verts = patch_count * input_points;
         let draw = t
             .iface
@@ -3334,197 +3400,42 @@ impl<'a> Encoder<'a> {
             .as_ref()
             .ok_or("tessellation pipeline missing evaluation layout")?;
 
-        let Some(saved_render) = self.saved_render.clone() else {
-            return Err("tessellation draw outside active render pass".into());
-        };
-        let r = &t.raster;
-        let discard = if r.dynamic_mask & DYN_RASTERIZER_DISCARD_ENABLE != 0 {
+        let discard = if t.raster.dynamic_mask & DYN_RASTERIZER_DISCARD_ENABLE != 0 {
             self.dyn_state
                 .rasterizer_discard
-                .unwrap_or(r.rasterizer_discard)
+                .unwrap_or(t.raster.rasterizer_discard)
         } else {
-            r.rasterizer_discard
+            t.raster.rasterizer_discard
         };
-        let cull = if r.dynamic_mask & DYN_CULL_MODE != 0 {
-            self.dyn_state.cull_mode.unwrap_or(r.cull_mode)
+        let depth_clamp = self.current_depth_clamp(&t.raster);
+        let domain_code = draw.domain.code();
+        let is_cw = draw.order == vk_tess::Order::Cw;
+        let point_mode = draw.point_mode;
+        let spacing_code = draw.spacing.code();
+        let arity: u32 = if point_mode {
+            1
+        } else if draw.domain == vk_tess::Domain::Isoline {
+            2
         } else {
-            r.cull_mode
+            3
         };
-        let (rt_w, rt_h) = match &saved_render {
-            SavedRenderTarget::Subpass { framebuffer, .. } => {
-                (framebuffer.width.max(1), framebuffer.height.max(1))
-            }
-            SavedRenderTarget::Dynamic {
-                render_area,
-                colors,
-                depth,
-                ..
-            } => {
-                let mut w = (render_area.offset.x.max(0) as u32)
-                    .saturating_add(render_area.extent.width);
-                let mut h = (render_area.offset.y.max(0) as u32)
-                    .saturating_add(render_area.extent.height);
-                for c in colors {
-                    if let Some(ref v) = c.view {
-                        w = w.max(v.texture.width() as u32);
-                        h = h.max(v.texture.height() as u32);
-                    }
-                }
-                if let Some(Some(v)) = depth.as_ref().map(|d| d.view.as_ref()) {
-                    w = w.max(v.texture.width() as u32);
-                    h = h.max(v.texture.height() as u32);
-                }
-                (w.max(1), h.max(1))
-            }
+        let out_prim = match arity {
+            1 => MTLPrimitiveType::Point,
+            2 => MTLPrimitiveType::Line,
+            _ => MTLPrimitiveType::Triangle,
         };
-        let vp = if r.dynamic_mask & DYN_VIEWPORT != 0 {
-            self.dyn_state.viewports.first().copied()
-        } else {
-            r.static_viewports.first().copied()
-        }
-        .unwrap_or(VkViewport {
-            x: 0.0,
-            y: 0.0,
-            width: rt_w as f32,
-            height: rt_h as f32,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        });
-        let (vp_y, vp_h) = if vp.height < 0.0 {
-            (vp.y + vp.height, -vp.height)
-        } else {
-            (vp.y, vp.height)
-        };
-        let mtl_vp = MTLViewport {
-            originX: vp.x as f64,
-            originY: vp_y as f64,
-            width: vp.width.max(0.0) as f64,
-            height: vp_h.max(0.0) as f64,
-            znear: vp.min_depth as f64,
-            zfar: vp.max_depth as f64,
-        };
-        let sc = if r.dynamic_mask & DYN_SCISSOR != 0 {
-            self.dyn_state.scissors.first().copied()
-        } else {
-            r.static_scissors.first().copied()
-        }
-        .unwrap_or(VkRect2D {
-            offset: VkOffset2D { x: 0, y: 0 },
-            extent: VkExtent2D {
-                width: rt_w,
-                height: rt_h,
-            },
-        });
-        let sx = (sc.offset.x.max(0) as u32).min(rt_w) as usize;
-        let sy = (sc.offset.y.max(0) as u32).min(rt_h) as usize;
-        let sw = (sc.offset.x.saturating_add(sc.extent.width as i32).max(0) as u32)
-            .min(rt_w)
-            .saturating_sub(sx as u32) as usize;
-        let sh = (sc.offset.y.saturating_add(sc.extent.height as i32).max(0) as u32)
-            .min(rt_h)
-            .saturating_sub(sy as u32) as usize;
-        let mtl_sc = MTLScissorRect {
-            x: sx,
-            y: sy,
-            width: sw,
-            height: sh,
-        };
-        let should_draw = !discard && (cull & 3) != 3 && sw > 0 && sh > 0 && mtl_vp.width > 0.0 && mtl_vp.height > 0.0;
-        let ff = if r.dynamic_mask & DYN_FRONT_FACE != 0 {
-            self.dyn_state.front_face.unwrap_or(r.front_face)
-        } else {
-            r.front_face
-        };
-        let poly_mode = if r.dynamic_mask & DYN_POLYGON_MODE != 0 {
-            self.dyn_state.polygon_mode.unwrap_or(r.polygon_mode)
-        } else {
-            r.polygon_mode
-        };
-        let depth_clamp = if r.dynamic_mask & DYN_DEPTH_CLAMP_ENABLE != 0 {
-            self.dyn_state.depth_clamp.unwrap_or(r.depth_clamp)
-        } else {
-            r.depth_clamp
-        };
-        let depth_clip = if r.dynamic_mask & DYN_DEPTH_CLIP_ENABLE != 0 {
-            self.dyn_state.depth_clip.unwrap_or(!depth_clamp)
-        } else {
-            !depth_clamp
-        };
-        let bias_en = if r.dynamic_mask & DYN_DEPTH_BIAS_ENABLE != 0 {
-            self.dyn_state
-                .depth_bias_enable
-                .unwrap_or(r.depth_bias_enable)
-        } else {
-            r.depth_bias_enable
-        };
-        let (bias_c, bias_cl, bias_s) = if bias_en {
-            if r.dynamic_mask & DYN_DEPTH_BIAS != 0 {
-                self.dyn_state.depth_bias.unwrap_or((
-                    r.depth_bias_constant,
-                    r.depth_bias_clamp,
-                    r.depth_bias_slope,
-                ))
-            } else {
-                (r.depth_bias_constant, r.depth_bias_clamp, r.depth_bias_slope)
-            }
-        } else {
-            (0.0, 0.0, 0.0)
-        };
-        let bc = if r.dynamic_mask & DYN_BLEND_CONSTANTS != 0 {
-            self.dyn_state.blend_constants.unwrap_or(r.blend_constants)
-        } else {
-            r.blend_constants
-        };
-        let st_front = if r.dynamic_mask & DYN_STENCIL_REFERENCE != 0 {
-            self.dyn_state
-                .stencil_ref_front
-                .unwrap_or(r.depth_stencil.front.reference)
-        } else {
-            r.depth_stencil.front.reference
-        };
-        let st_back = if r.dynamic_mask & DYN_STENCIL_REFERENCE != 0 {
-            self.dyn_state
-                .stencil_ref_back
-                .unwrap_or(r.depth_stencil.back.reference)
-        } else {
-            r.depth_stencil.back.reference
-        };
-        let dss = if !self.has_depth_att && !self.has_stencil_att {
-            None
-        } else {
-            let mut cfg = r.depth_stencil;
-            if r.dynamic_mask & DYN_DEPTH_TEST_ENABLE != 0 {
-                cfg.depth_test = self.dyn_state.depth_test.unwrap_or(cfg.depth_test);
-            }
-            if r.dynamic_mask & DYN_DEPTH_WRITE_ENABLE != 0 {
-                cfg.depth_write = self.dyn_state.depth_write.unwrap_or(cfg.depth_write);
-            }
-            if r.dynamic_mask & DYN_DEPTH_COMPARE_OP != 0 {
-                cfg.depth_compare = self.dyn_state.depth_compare.unwrap_or(cfg.depth_compare);
-            }
-            if r.dynamic_mask & DYN_STENCIL_TEST_ENABLE != 0 {
-                cfg.stencil_test = self.dyn_state.stencil_test.unwrap_or(cfg.stencil_test);
-            }
-            if !self.has_depth_att {
-                cfg.depth_test = false;
-                cfg.depth_write = false;
-            }
-            if !self.has_stencil_att {
-                cfg.stencil_test = false;
-            }
-            cfg.build(self.dev)
-        };
+        let max_prims_per_patch = Self::tess_max_prims_per_patch(draw.domain, point_mode, spacing_code);
 
         let attrs =
             self.resolve_tess_vs_attrs(&t.vs_iface.inputs, &t.vertex_bindings, &t.vertex_attrs);
-
-        enum Mtl3Res {
-            Buf(usize, Retained<ProtocolObject<dyn MTLBuffer>>, usize),
-            Tex(usize, Retained<ProtocolObject<dyn MTLTexture>>),
-            Samp(usize, Retained<ProtocolObject<dyn MTLSamplerState>>),
-        }
-
         let state_bytes: Vec<u8> = draw.state.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let field_map_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                t.field_map.as_ptr() as *const u8,
+                std::mem::size_of_val(t.field_map.as_slice()),
+            )
+        };
+        let bytes_per_vert = 16usize + (t.eval_stride_words as usize) * 4;
 
         for inst in 0..instance_count {
             self.pause_render_encoder();
@@ -3536,12 +3447,20 @@ impl<'a> Encoder<'a> {
             } else {
                 0
             };
-            let (verts_buf, verts_off) = self.scratch.alloc_zeroed_buf(draw.vertex_bytes)?;
-            let verts_addr = verts_buf.gpuAddress().wrapping_add(verts_off as u64);
+            let verts_addr = self.scratch.alloc_zeroed(draw.vertex_bytes)?;
             let (patches_buf, patches_off) = self.scratch.alloc_zeroed_buf(draw.patch_bytes)?;
             let patches_addr = patches_buf.gpuAddress().wrapping_add(patches_off as u64);
             let (factors_buf, factors_off) = self.scratch.alloc_zeroed_buf(draw.factor_bytes)?;
             let factors_addr = factors_buf.gpuAddress().wrapping_add(factors_off as u64);
+            let counts_bytes = (draw.patch_count as usize)
+                .checked_mul(4)
+                .ok_or("tess counts buffer overflow")?;
+            let (counts_buf, counts_off) = self.scratch.alloc_zeroed_buf(counts_bytes)?;
+            let counts_addr = counts_buf.gpuAddress().wrapping_add(counts_off as u64);
+            let (offsets_buf, offsets_off) = self.scratch.alloc_zeroed_buf(counts_bytes)?;
+            let offsets_addr = offsets_buf.gpuAddress().wrapping_add(offsets_off as u64);
+            let (totals_buf, totals_off) = self.scratch.alloc_zeroed_buf(8)?;
+            let totals_addr = totals_buf.gpuAddress().wrapping_add(totals_off as u64);
 
             self.unpack_vertices(
                 &attrs,
@@ -3589,12 +3508,8 @@ impl<'a> Encoder<'a> {
                         depth: 1,
                     },
                 );
-                e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
-                    MTLStages::Dispatch,
-                    MTLStages::Dispatch,
-                    MTL4VisibilityOptions::Device,
-                );
             }
+            self.compute_dispatch_barrier();
 
             let atd = MTL4ArgumentTableDescriptor::new();
             atd.setInitializeBindings(true);
@@ -3633,753 +3548,305 @@ impl<'a> Encoder<'a> {
                 );
             }
             self.scratch.keep.tables.push(ctrl_table);
+            self.compute_dispatch_barrier();
 
-            let spacing_code = draw.spacing.code();
-            if let Some((mask, dst)) = self.active_pstats_addr() {
-                if mask & VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT != 0 && !discard {
-                    let is_quad = draw.domain == vk_tess::Domain::Quad;
-                    let is_cw = draw.order == vk_tess::Order::Cw;
-                    let counts_bytes = (draw.patch_count as usize)
-                        .checked_mul(4)
-                        .ok_or("tess clip-stats counts buffer overflow")?;
-                    let (counts_buf, counts_off) = self.scratch.alloc_zeroed_buf(counts_bytes)?;
-                    let counts_addr = counts_buf.gpuAddress().wrapping_add(counts_off as u64);
-                    let (offsets_buf, offsets_off) = self.scratch.alloc_zeroed_buf(counts_bytes)?;
-                    let offsets_addr = offsets_buf.gpuAddress().wrapping_add(offsets_off as u64);
-                    let (totals_buf, totals_off) = self.scratch.alloc_zeroed_buf(8)?;
-                    let totals_addr = totals_buf.gpuAddress().wrapping_add(totals_off as u64);
-                    let count_params = TessCountParams {
-                        factors_addr,
-                        counts_addr,
-                        offsets_addr,
-                        totals_addr,
-                        patch_count: draw.patch_count,
-                        is_quad: u32::from(is_quad),
-                        spacing: spacing_code,
-                        _pad: 0,
-                    };
-                    self.compute_dispatch_barrier();
-                    self.dispatch_util_1d(
-                        "vk_tess_count",
-                        struct_bytes(&count_params),
-                        draw.patch_count,
-                    )?;
-                    self.compute_dispatch_barrier();
-                    self.encode_prefix_scan(
-                        counts_addr,
-                        offsets_addr,
-                        draw.patch_count,
-                        0,
-                        1,
-                        1,
-                        totals_addr,
-                    )?;
-                    let max_tris_per_patch: u32 = match (is_quad, spacing_code == 2) {
-                        (true, false) => 8192,
-                        (true, true) => 7938,
-                        (false, false) => 6144,
-                        (false, true) => 5953,
-                    };
-                    let inline_max = draw
-                        .patch_count
-                        .checked_mul(max_tris_per_patch)
-                        .filter(|&mt| {
-                            mt > 0
-                                && draw.patch_count <= 65_536
-                                && (mt as usize).checked_mul(96).is_some_and(|b| {
-                                    b <= self.dev.profile.tess_inline_scratch_budget
-                                })
-                        });
-                    if let Some(max_tris) = inline_max {
-                        // Zero-stall GPU-only indirect tessellation clip-stats path.
-                        let eval_cs_pso = t.eval_cs_pipeline(self.dev)?;
-                        let clip_tg = self.util_indirect_tg("vk_pstats_clip_prims")?;
-                        let buf_bytes = (max_tris as usize) * 3 * 16;
-                        let coords_addr = self.scratch.alloc_zeroed(buf_bytes)?;
-                        let pos_addr = self.scratch.alloc_zeroed(buf_bytes)?;
-                        let fm_entry = TessGeomFieldMap {
-                            src_slot: 0,
-                            dst_word: 0,
-                            lanes: 4,
-                            _pad: 0,
-                        };
-                        let field_map_addr = self.scratch.alloc_addr(struct_bytes(&fm_entry))?;
-                        let eval_params = TessEvalParams {
-                            coords_addr,
-                            field_map_addr,
-                            out_words_addr: pos_addr,
-                            vertex_count: 0,
-                            dst_stride: 4,
-                            field_count: 1,
-                            _pad: 0,
-                        };
-                        let eval_params_addr =
-                            self.scratch.alloc_addr(struct_bytes(&eval_params))?;
-                        let eval_ind_addr = self.scratch.alloc_zeroed(12)?;
-                        let clip_ind_addr = self.scratch.alloc_zeroed(12)?;
-                        let prep = TessPrepareIndirectParams {
-                            totals_addr,
-                            eval_params_addr,
-                            eval_ind_addr,
-                            expand_ind_addr: 0,
-                            clip_ind_addr,
-                            pstats_dst: 0,
-                            invocations: 1,
-                            geom_tg: 1,
-                            util_tg: clip_tg,
-                            write_pstats: 0,
-                        };
-                        self.dispatch_util_1d("vk_tess_prepare_indirect", struct_bytes(&prep), 1)?;
-                        let emit_params = TessEmitParams {
-                            factors_addr,
-                            counts_addr,
-                            offsets_addr,
-                            out_coords_addr: coords_addr,
-                            patch_count: draw.patch_count,
-                            is_quad: u32::from(is_quad),
-                            is_cw: u32::from(is_cw),
-                            spacing: spacing_code,
-                        };
-                        self.dispatch_util_1d(
-                            "vk_tess_emit",
-                            struct_bytes(&emit_params),
-                            draw.patch_count,
-                        )?;
-                        let eval_table = self
-                            .dev
-                            .dev
-                            .newArgumentTableWithDescriptor_error(&atd)
-                            .map_err(|e| format!("tess clip-stats eval table: {e}"))?;
-                        unsafe {
-                            eval_table.setAddress_atIndex(state_addr, vk_tess::STATE);
-                            eval_table.setAddress_atIndex(eval_params_addr, TESS_EVAL_PARAMS_SLOT);
-                            eval_table.setAddress_atIndex(patches_addr, vk_tess::PATCHES);
-                        }
-                        self.bind_tess_stage_resources(
-                            &eval_table,
-                            &eval_layout.resources,
-                            "TES",
-                        )?;
-                        self.compute_dispatch_barrier();
-                        {
-                            let ActiveEncoder::Compute(ref e) = self.enc else {
-                                unreachable!();
-                            };
-                            e.setComputePipelineState(eval_cs_pso);
-                            e.setArgumentTable(Some(&eval_table));
-                            unsafe {
-                                e.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(
-                                    eval_ind_addr,
-                                    MTLSize {
-                                        width: 64,
-                                        height: 1,
-                                        depth: 1,
-                                    },
-                                );
-                            }
-                        }
-                        self.compute_dispatch_barrier();
-                        let cp = PstatsClipPrimsParams {
-                            dst,
-                            pos_addr,
-                            prim_count: 0,
-                            arity: 3,
-                            stride_words: 4,
-                            depth_clamp: u32::from(!depth_clip),
-                            count_addr: totals_addr,
-                        };
-                        self.dispatch_util_indirect(
-                            "vk_pstats_clip_prims",
-                            struct_bytes(&cp),
-                            clip_ind_addr,
-                            clip_tg,
-                        )?;
-                        self.scratch.keep.tables.push(eval_table);
-                        self.compute_dispatch_barrier();
-                    } else {
-                        self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
-                        self.end_encoder();
-                        self.flush_pending_queries()?;
-                        self.end_encoder();
-                        let rset = self.scratch.take_for_flush();
-                        self.bridge
-                            .flush_and_wait(self.cb, rset, self.scratch.keep)?;
-                        self.pending_queue_barrier = true;
-                        self.paused_render = true;
-                        self.retain_active_pstats();
-                        {
-                            let fresh_rset = self.scratch.ensure_residency()?;
-                            for b in [
-                                &state_buf,
-                                &patches_buf,
-                                &factors_buf,
-                                &counts_buf,
-                                &offsets_buf,
-                            ] {
-                                fresh_rset.addAllocation(ProtocolObject::from_ref(&**b));
-                            }
-                        }
-                        for b in [&state_buf, &patches_buf, &factors_buf, &counts_buf, &offsets_buf]
-                        {
-                            self.scratch.keep.scratch.push(b.clone());
-                        }
-                        self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
-                        let (total_tris, overflow) = unsafe {
-                            let p = (totals_buf.contents().as_ptr() as *const u8).add(totals_off)
-                                as *const u32;
-                            (rd(p), rd(p.add(1)))
-                        };
-                        if overflow != 0 {
-                            return Err("tess clip-stats triangle count overflow".into());
-                        }
-                        if total_tris > 0 {
-                            let eval_cs_pso = t.eval_cs_pipeline(self.dev)?;
-                            let total_verts = total_tris
-                                .checked_mul(3)
-                                .ok_or("tess clip-stats vertex count overflow")?;
-                            let buf_bytes = (total_verts as usize)
-                                .checked_mul(16)
-                                .ok_or("tess clip-stats buffer overflow")?;
-                            let coords_addr = self.scratch.alloc_zeroed(buf_bytes)?;
-                            let pos_addr = self.scratch.alloc_zeroed(buf_bytes)?;
-                            let fm_entry = TessGeomFieldMap {
-                                src_slot: 0,
-                                dst_word: 0,
-                                lanes: 4,
-                                _pad: 0,
-                            };
-                            let field_map_addr = self.scratch.alloc_addr(struct_bytes(&fm_entry))?;
-                            let eval_params = TessEvalParams {
-                                coords_addr,
-                                field_map_addr,
-                                out_words_addr: pos_addr,
-                                vertex_count: total_verts,
-                                dst_stride: 4,
-                                field_count: 1,
-                                _pad: 0,
-                            };
-                            let eval_params_addr =
-                                self.scratch.alloc_addr(struct_bytes(&eval_params))?;
-                            let eval_table = self
-                                .dev
-                                .dev
-                                .newArgumentTableWithDescriptor_error(&atd)
-                                .map_err(|e| format!("tess clip-stats eval table: {e}"))?;
-                            unsafe {
-                                eval_table.setAddress_atIndex(state_addr, vk_tess::STATE);
-                                eval_table
-                                    .setAddress_atIndex(eval_params_addr, TESS_EVAL_PARAMS_SLOT);
-                                eval_table.setAddress_atIndex(patches_addr, vk_tess::PATCHES);
-                            }
-                            self.bind_tess_stage_resources(
-                                &eval_table,
-                                &eval_layout.resources,
-                                "TES",
-                            )?;
-                            let emit_params = TessEmitParams {
-                                factors_addr,
-                                counts_addr,
-                                offsets_addr,
-                                out_coords_addr: coords_addr,
-                                patch_count: draw.patch_count,
-                                is_quad: u32::from(is_quad),
-                                is_cw: u32::from(is_cw),
-                                spacing: spacing_code,
-                            };
-                            self.dispatch_util_1d(
-                                "vk_tess_emit",
-                                struct_bytes(&emit_params),
-                                draw.patch_count,
-                            )?;
-                            self.compute_dispatch_barrier();
-                            {
-                                let ActiveEncoder::Compute(ref e) = self.enc else {
-                                    unreachable!();
-                                };
-                                e.setComputePipelineState(eval_cs_pso);
-                                e.setArgumentTable(Some(&eval_table));
-                                e.dispatchThreadgroups_threadsPerThreadgroup(
-                                    MTLSize {
-                                        width: (total_verts as usize).div_ceil(64).max(1),
-                                        height: 1,
-                                        depth: 1,
-                                    },
-                                    MTLSize {
-                                        width: 64,
-                                        height: 1,
-                                        depth: 1,
-                                    },
-                                );
-                            }
-                            self.compute_dispatch_barrier();
-                            let cp = PstatsClipPrimsParams {
-                                dst,
-                                pos_addr,
-                                prim_count: total_tris,
-                                arity: 3,
-                                stride_words: 4,
-                                depth_clamp: u32::from(!depth_clip),
-                                count_addr: 0,
-                            };
-                            self.dispatch_util_1d(
-                                "vk_pstats_clip_prims",
-                                struct_bytes(&cp),
-                                total_tris,
-                            )?;
-                            self.scratch.keep.tables.push(eval_table);
-                            self.compute_dispatch_barrier();
-                        }
-                    }
-                }
-            }
+            let count_params = TessCountParams {
+                factors_addr,
+                counts_addr,
+                offsets_addr,
+                totals_addr,
+                patch_count: draw.patch_count,
+                domain: domain_code,
+                spacing: spacing_code,
+                point_mode: u32::from(point_mode),
+            };
+            self.dispatch_util_1d("vk_tess_count", struct_bytes(&count_params), draw.patch_count)?;
+            self.compute_dispatch_barrier();
+            self.encode_prefix_scan(
+                counts_addr,
+                offsets_addr,
+                draw.patch_count,
+                0,
+                1,
+                1,
+                totals_addr,
+            )?;
 
-            let mut eval_res: Vec<Mtl3Res> = Vec::new();
-            for res in &eval_layout.resources {
-                match res.kind {
-                    vk_tess::ResourceKind::Push => {
-                        let n = (res.bytes as usize).clamp(4, self.push_constants.len());
-                        let slice = self.push_constants[..n].to_vec();
-                        let (b, off) = self.scratch.alloc_bytes(&slice)?;
-                        eval_res.push(Mtl3Res::Buf(res.slot as usize, b, off));
+            let inline_max = draw
+                .patch_count
+                .checked_mul(max_prims_per_patch)
+                .and_then(|mp| {
+                    if mp == 0 || draw.patch_count > 65_536 {
+                        return None;
                     }
-                    vk_tess::ResourceKind::Uniform => {
-                        let [set, binding] = res.descriptor.ok_or("missing TES descriptor")?;
-                        let val = self
-                            .graphics_desc
-                            .sets
-                            .get(&set)
-                            .and_then(|s| s.entries.get(&(binding, 0)))
-                            .cloned();
-                        let dyn_off = self
-                            .graphics_desc
-                            .dynamic_offsets
-                            .get(&(set, binding))
-                            .copied()
-                            .unwrap_or(0);
-                        let Some(DescriptorValue::Buffer { buffer, offset, .. }) = val else {
-                            return Err(format!("TES missing uniform set={set} binding={binding}"));
-                        };
-                        let bound = buffer.binding().ok_or("unbound TES uniform buffer")?.clone();
-                        eval_res.push(Mtl3Res::Buf(
-                            res.slot as usize,
-                            bound.mtl,
-                            (bound.offset + offset + dyn_off) as usize,
-                        ));
-                        self.scratch.keep.buffers.push(buffer);
-                    }
-                    vk_tess::ResourceKind::Texture2d => {
-                        let [set, binding] = res.descriptor.ok_or("missing TES descriptor")?;
-                        let val = self
-                            .graphics_desc
-                            .sets
-                            .get(&set)
-                            .and_then(|s| s.entries.get(&(binding, 0)))
-                            .cloned();
-                        let Some(DescriptorValue::Image { view: Some(v), .. }) = val else {
-                            return Err(format!("TES missing texture set={set} binding={binding}"));
-                        };
-                        eval_res.push(Mtl3Res::Tex(res.slot as usize, v.texture.clone()));
-                        self.scratch.keep.views.push(v);
-                    }
-                    vk_tess::ResourceKind::Sampler => {
-                        let [set, binding] = res.descriptor.ok_or("missing TES descriptor")?;
-                        let val = self
-                            .graphics_desc
-                            .sets
-                            .get(&set)
-                            .and_then(|s| s.entries.get(&(binding, 0)))
-                            .cloned();
-                        let Some(DescriptorValue::Image {
-                            sampler: Some(s), ..
-                        }) = val
-                        else {
-                            return Err(format!("TES missing sampler set={set} binding={binding}"));
-                        };
-                        eval_res.push(Mtl3Res::Samp(res.slot as usize, s.mtl.clone()));
-                        self.scratch.keep.samplers.push(s);
-                    }
-                }
-            }
-
-            let mut fs_res: Vec<Mtl3Res> = Vec::new();
-            if let Some(ref fm) = t.fs_meta {
-                let mut sizes = if fm.sizes_words > 0 {
-                    vec![0u32; fm.sizes_words as usize]
-                } else {
-                    Vec::new()
+                    let mv = mp.checked_mul(arity)?;
+                    let total_b = (mv as usize).checked_mul(bytes_per_vert)?;
+                    (total_b <= self.dev.profile.tess_inline_scratch_budget).then_some((mp, mv))
+                });
+            let (is_inline, total_prims, total_verts) = if let Some((mp, mv)) = inline_max {
+                self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
+                (true, mp, mv)
+            } else {
+                self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
+                self.end_encoder();
+                self.flush_pending_queries()?;
+                self.end_encoder();
+                let rset = self.scratch.take_for_flush();
+                self.bridge.flush_and_wait(self.cb, rset, self.scratch.keep)?;
+                self.pending_queue_barrier = true;
+                self.paused_render = true;
+                self.retain_active_pstats();
+                let (tp, overflow) = unsafe {
+                    let p =
+                        (totals_buf.contents().as_ptr() as *const u8).add(totals_off) as *const u32;
+                    (rd(p), rd(p.add(1)))
                 };
-                for fr in &fm.resources {
-                    let val = self
-                        .graphics_desc
-                        .sets
-                        .get(&fr.set)
-                        .and_then(|s| s.entries.get(&(fr.binding, 0)))
-                        .cloned();
-                    let dyn_off = self
-                        .graphics_desc
-                        .dynamic_offsets
-                        .get(&(fr.set, fr.binding))
-                        .copied()
-                        .unwrap_or(0);
-                    match (fr.kind, val) {
-                        (
-                            ResourceKind::Buffer,
-                            Some(DescriptorValue::Buffer {
-                                buffer,
-                                offset,
-                                range,
-                            }),
-                        ) => {
-                            let bound =
-                                buffer.binding().ok_or("unbound tess FS buffer")?.clone();
-                            let total_off = offset.saturating_add(dyn_off);
-                            let visible = if range == VK_WHOLE_SIZE {
-                                buffer.size.saturating_sub(total_off)
-                            } else {
-                                range.min(buffer.size.saturating_sub(total_off))
-                            };
-                            if let Some(idx) = fr.size_index {
-                                if let Some(slot) = sizes.get_mut(idx as usize) {
-                                    *slot = visible.min(u32::MAX as u64) as u32;
-                                }
-                            }
-                            fs_res.push(Mtl3Res::Buf(
-                                fr.slot as usize,
-                                bound.mtl,
-                                (bound.offset + total_off) as usize,
-                            ));
-                            self.scratch.keep.buffers.push(buffer);
-                        }
-                        (
-                            ResourceKind::Texture,
-                            Some(DescriptorValue::Image { view: Some(v), .. }),
-                        ) => {
-                            fs_res.push(Mtl3Res::Tex(fr.slot as usize, v.texture.clone()));
-                            self.scratch.keep.views.push(v);
-                        }
-                        (
-                            ResourceKind::Sampler,
-                            Some(DescriptorValue::Image {
-                                sampler: Some(s), ..
-                            }),
-                        ) => {
-                            fs_res.push(Mtl3Res::Samp(fr.slot as usize, s.mtl.clone()));
-                            self.scratch.keep.samplers.push(s);
-                        }
-                        (
-                            ResourceKind::CombinedImageSampler,
-                            Some(DescriptorValue::Image { view, sampler }),
-                        ) => {
-                            if let Some(v) = view {
-                                fs_res.push(Mtl3Res::Tex(fr.slot as usize, v.texture.clone()));
-                                self.scratch.keep.views.push(v);
-                            }
-                            if let (Some(s), Some(ss)) = (sampler, fr.sampler_slot) {
-                                fs_res.push(Mtl3Res::Samp(ss as usize, s.mtl.clone()));
-                                self.scratch.keep.samplers.push(s);
-                            }
-                        }
-                        _ => {}
+                if overflow != 0 {
+                    return Err("tessellation primitive count overflow".into());
+                }
+                if tp == 0 {
+                    let mut d = [0u64; 11];
+                    d[0] = u64::from(used_verts);
+                    d[1] = u64::from(draw.patch_count);
+                    d[2] = u64::from(used_verts);
+                    d[8] = u64::from(draw.patch_count);
+                    self.record_pstat_const(d);
+                    continue;
+                }
+                let tv = tp
+                    .checked_mul(arity)
+                    .ok_or("tessellation vertex count overflow")?;
+                {
+                    let fresh_rset = self.scratch.ensure_residency()?;
+                    for b in [&state_buf, &patches_buf, &factors_buf, &counts_buf, &offsets_buf] {
+                        fresh_rset.addAllocation(ProtocolObject::from_ref(&**b));
                     }
                 }
-                if let Some(da) = fm.descriptor_arrays().map_err(|e| e.to_string())? {
-                    let snapshot = self.build_descriptor_array_snapshot(&da, false, &mut sizes)?;
-                    for (slot, buf) in snapshot.table_buffers() {
-                        fs_res.push(Mtl3Res::Buf(slot as usize, buf.clone(), 0));
-                    }
-                    self.scratch.keep.array_snapshots.push(snapshot);
+                for b in [&state_buf, &patches_buf, &factors_buf, &counts_buf, &offsets_buf] {
+                    self.scratch.keep.scratch.push(b.clone());
                 }
-                if let Some(pc_size) = fm.push_constant_size {
-                    let n = (pc_size as usize).min(self.push_constants.len());
-                    let slice = self.push_constants[..n].to_vec();
-                    let (b, off) = self.scratch.alloc_bytes(&slice)?;
-                    fs_res.push(Mtl3Res::Buf(
-                        vk_shader::PUSH_CONSTANT_BUFFER as usize,
-                        b,
-                        off,
-                    ));
-                }
-                if !sizes.is_empty() {
-                    let bytes: Vec<u8> = sizes.iter().flat_map(|w| w.to_le_bytes()).collect();
-                    let (b, off) = self.scratch.alloc_bytes(&bytes)?;
-                    fs_res.push(Mtl3Res::Buf(vk_shader::SIZES_BUFFER as usize, b, off));
-                }
-            }
+                self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
+                (false, tp, tv)
+            };
 
-            let frag_slot = self.active_frag_stats_slot();
-            let use_frag_stats = frag_slot.is_some()
-                && t.fs_meta.is_some()
-                && should_draw
-                && !t.raster.rasterizer_discard;
-            if use_frag_stats {
-                if let Some((pool, fbuf, foff, _)) = frag_slot {
-                    fs_res.push(Mtl3Res::Buf(STATS_BUFFER as usize, fbuf, foff));
-                    retain_query_pool(&mut self.scratch.keep, &pool);
-                }
+            let coords_bytes = (total_verts as usize)
+                .checked_mul(16)
+                .ok_or("tessellation coord buffer overflow")?;
+            let eval_out_bytes = (total_verts as usize)
+                .checked_mul(t.eval_stride_words as usize * 4)
+                .ok_or("tessellation vertex output buffer overflow")?;
+            let coords_addr = self.scratch.alloc_zeroed(coords_bytes)?;
+            let eval_out_addr = self.scratch.alloc_zeroed(eval_out_bytes)?;
+            let field_map_addr = self.scratch.alloc_addr(field_map_bytes)?;
+            let eval_params = TessEvalParams {
+                coords_addr,
+                field_map_addr,
+                out_words_addr: eval_out_addr,
+                vertex_count: if is_inline { 0 } else { total_verts },
+                dst_stride: t.eval_stride_words,
+                field_count: t.field_map.len() as u32,
+                _pad: 0,
+            };
+            let eval_params_addr = self.scratch.alloc_addr(struct_bytes(&eval_params))?;
+            let eval_table = self
+                .dev
+                .dev
+                .newArgumentTableWithDescriptor_error(&atd)
+                .map_err(|e| format!("tess eval argument table: {e}"))?;
+            unsafe {
+                eval_table.setAddress_atIndex(state_addr, vk_tess::STATE);
+                eval_table.setAddress_atIndex(eval_params_addr, TESS_EVAL_PARAMS_SLOT);
+                eval_table.setAddress_atIndex(patches_addr, vk_tess::PATCHES);
             }
+            self.bind_tess_stage_resources(&eval_table, &eval_layout.resources, "TES")?;
 
-            if let Some(ref d) = dss {
-                self.scratch.keep.dss.push(d.clone());
-            }
-            match &saved_render {
-                SavedRenderTarget::Subpass { framebuffer, .. } => {
-                    for v in &framebuffer.attachments {
-                        self.scratch.keep.views.push(Arc::clone(v));
+            let pstats = self.active_pstats_addr();
+            let want_clip = pstats.is_some_and(|(m, _)| {
+                m & VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT != 0
+            }) && !discard;
+            let (eval_ind, draw_ind, clip_ind) = if is_inline {
+                let ei = self.scratch.alloc_zeroed(12)?;
+                let di = self.scratch.alloc_zeroed(16)?;
+                let clip_tg = if want_clip {
+                    Some(self.util_indirect_tg("vk_pstats_clip_prims")?)
+                } else {
+                    None
+                };
+                let ci = if want_clip {
+                    self.scratch.alloc_zeroed(12)?
+                } else {
+                    0
+                };
+                let prep = TessPrepareIndirectParams {
+                    totals_addr,
+                    eval_params_addr,
+                    eval_ind_addr: ei,
+                    expand_ind_addr: 0,
+                    draw_ind_addr: di,
+                    clip_ind_addr: ci,
+                    pstats_dst: pstats.map_or(0, |(_, d)| d),
+                    invocations: 1,
+                    geom_tg: 1,
+                    util_tg: clip_tg.unwrap_or(1),
+                    arity,
+                    write_pstats: if pstats.is_some() { 2 } else { 0 },
+                    write_clip_inv: u32::from(!discard),
+                };
+                self.dispatch_util_1d("vk_tess_prepare_indirect_v2", struct_bytes(&prep), 1)?;
+                (Some(ei), Some(di), clip_tg.map(|tg| (ci, tg)))
+            } else {
+                (None, None, None)
+            };
+
+            let emit_params = TessEmitParams {
+                factors_addr,
+                counts_addr,
+                offsets_addr,
+                out_coords_addr: coords_addr,
+                patch_count: draw.patch_count,
+                domain: domain_code,
+                is_cw: u32::from(is_cw),
+                spacing: spacing_code,
+                point_mode: u32::from(point_mode),
+                _pad: 0,
+            };
+            self.dispatch_util_1d("vk_tess_emit", struct_bytes(&emit_params), draw.patch_count)?;
+            self.compute_dispatch_barrier();
+            {
+                let ActiveEncoder::Compute(ref e) = self.enc else {
+                    unreachable!();
+                };
+                e.setComputePipelineState(&t.eval_cs_pso);
+                e.setArgumentTable(Some(&eval_table));
+                if let Some(ei) = eval_ind {
+                    unsafe {
+                        e.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(
+                            ei,
+                            MTLSize {
+                                width: 64,
+                                height: 1,
+                                depth: 1,
+                            },
+                        );
                     }
+                } else {
+                    e.dispatchThreadgroups_threadsPerThreadgroup(
+                        MTLSize {
+                            width: (total_verts as usize).div_ceil(64).max(1),
+                            height: 1,
+                            depth: 1,
+                        },
+                        MTLSize {
+                            width: 64,
+                            height: 1,
+                            depth: 1,
+                        },
+                    );
                 }
-                SavedRenderTarget::Dynamic {
-                    colors,
-                    depth,
-                    stencil,
-                    ..
-                } => {
-                    for c in colors {
-                        if let Some(ref v) = c.view {
-                            self.scratch.keep.views.push(Arc::clone(v));
-                        }
-                        if let Some(ref rv) = c.resolve_view {
-                            self.scratch.keep.views.push(Arc::clone(rv));
-                        }
-                    }
-                    for att in [depth, stencil].into_iter().flatten() {
-                        if let Some(ref v) = att.view {
-                            self.scratch.keep.views.push(Arc::clone(v));
-                        }
-                    }
+            }
+            if want_clip {
+                let (_, dst) = pstats.unwrap();
+                self.compute_dispatch_barrier();
+                let cp = PstatsClipPrimsParams {
+                    dst,
+                    pos_addr: eval_out_addr,
+                    prim_count: if is_inline { 0 } else { total_prims },
+                    arity,
+                    stride_words: t.eval_stride_words,
+                    depth_clamp: u32::from(depth_clamp),
+                    count_addr: if is_inline { totals_addr } else { 0 },
+                    clip_word_off: 0,
+                    clip_count: 0,
+                    cull_word_off: 0,
+                    cull_count: 0,
+                };
+                if let Some((ci, clip_tg)) = clip_ind {
+                    self.dispatch_util_indirect("vk_pstats_clip_prims", struct_bytes(&cp), ci, clip_tg)?;
+                } else {
+                    self.dispatch_util_1d("vk_pstats_clip_prims", struct_bytes(&cp), total_prims)?;
                 }
             }
-            self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
-            if let Some((mask, dst)) = self.active_pstats_addr() {
+            self.end_encoder();
+
+            if pstats.is_some() {
                 let mut d = [0u64; 11];
                 d[0] = u64::from(used_verts);
                 d[1] = u64::from(draw.patch_count);
                 d[2] = u64::from(used_verts);
                 d[8] = u64::from(draw.patch_count);
-                self.record_pstat_const(d);
-                if mask
-                    & (VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT
-                        | VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT)
-                    != 0
-                {
-                    self.pending_pstat_ops.push(PstatOp::Tess {
-                        dst,
-                        factors_addr,
-                        patch_count: draw.patch_count,
-                        is_quad: draw.domain == vk_tess::Domain::Quad,
-                        clip: !discard,
-                        spacing: spacing_code,
-                    });
+                if !is_inline {
+                    d[9] = u64::from(total_verts);
+                    if !discard {
+                        d[5] = u64::from(total_prims);
+                    }
                 }
+                self.record_pstat_const(d);
             }
             self.retain_active_pstats();
-            self.end_encoder();
-            self.flush_pending_queries()?;
-            self.end_encoder();
 
-            let eval_pso = if use_frag_stats {
-                t.stats_eval_pso(self.dev)?.clone()
-            } else {
-                t.eval_pso.clone()
-            };
-            let has_depth = self.has_depth_att;
-            let saved_ref = &saved_render;
-            let dss_ref = &dss;
-            let rset = self.scratch.take_for_flush();
-            let mut run = |mcb: &ProtocolObject<dyn MTLCommandBuffer>| -> Result<(), String> {
-                if !should_draw {
-                    return Ok(());
-                }
-                let pass = MTLRenderPassDescriptor::new();
-                match saved_ref {
-                    SavedRenderTarget::Subpass {
-                        render_pass,
-                        framebuffer,
-                        subpass,
-                        ..
-                    } => {
-                        let sp = render_pass
-                            .subpasses
-                            .get(*subpass)
-                            .ok_or("invalid subpass index")?;
-                        for (i, &att_idx) in sp.color_attachments.iter().enumerate().take(8) {
-                            if att_idx == VK_ATTACHMENT_UNUSED {
-                                continue;
-                            }
-                            let view = framebuffer
-                                .attachments
-                                .get(att_idx as usize)
-                                .ok_or("bad fb attachment")?;
-                            let ca =
-                                unsafe { pass.colorAttachments().objectAtIndexedSubscript(i) };
-                            ca.setTexture(Some(&view.texture));
-                            ca.setLoadAction(MTLLoadAction::Load);
-                            let res_idx = sp
-                                .resolve_attachments
-                                .get(i)
-                                .copied()
-                                .unwrap_or(VK_ATTACHMENT_UNUSED);
-                            if res_idx != VK_ATTACHMENT_UNUSED {
-                                if let Some(rv) = framebuffer.attachments.get(res_idx as usize) {
-                                    ca.setResolveTexture(Some(&rv.texture));
-                                    ca.setStoreAction(MTLStoreAction::StoreAndMultisampleResolve);
-                                } else {
-                                    ca.setStoreAction(MTLStoreAction::Store);
-                                }
-                            } else {
-                                ca.setStoreAction(MTLStoreAction::Store);
-                            }
-                        }
-                        if let Some(ds_idx) = sp.depth_stencil_attachment {
-                            if ds_idx != VK_ATTACHMENT_UNUSED {
-                                let desc = render_pass
-                                    .attachments
-                                    .get(ds_idx as usize)
-                                    .ok_or("bad ds attachment")?;
-                                let view = framebuffer
-                                    .attachments
-                                    .get(ds_idx as usize)
-                                    .ok_or("bad fb ds attachment")?;
-                                if vk_is_depth_format(desc.format) {
-                                    let da = pass.depthAttachment();
-                                    da.setTexture(Some(&view.texture));
-                                    da.setLoadAction(MTLLoadAction::Load);
-                                    da.setStoreAction(MTLStoreAction::Store);
-                                }
-                                if vk_is_stencil_format(desc.format) {
-                                    let sa = pass.stencilAttachment();
-                                    sa.setTexture(Some(&view.texture));
-                                    sa.setLoadAction(MTLLoadAction::Load);
-                                    sa.setStoreAction(MTLStoreAction::Store);
-                                }
-                            }
-                        }
-                        pass.setRenderTargetWidth(framebuffer.width.max(1) as usize);
-                        pass.setRenderTargetHeight(framebuffer.height.max(1) as usize);
-                        if framebuffer.layers > 1 {
-                            pass.setRenderTargetArrayLength(framebuffer.layers as usize);
-                        }
-                    }
-                    SavedRenderTarget::Dynamic {
-                        layer_count,
-                        colors,
-                        depth,
-                        stencil,
-                        ..
-                    } => {
-                        for (i, c) in colors.iter().enumerate().take(8) {
-                            let Some(ref view) = c.view else { continue };
-                            let ca =
-                                unsafe { pass.colorAttachments().objectAtIndexedSubscript(i) };
-                            ca.setTexture(Some(&view.texture));
-                            ca.setLoadAction(MTLLoadAction::Load);
-                            if let Some(ref rv) = c.resolve_view {
-                                ca.setResolveTexture(Some(&rv.texture));
-                                ca.setStoreAction(MTLStoreAction::StoreAndMultisampleResolve);
-                            } else {
-                                ca.setStoreAction(MTLStoreAction::Store);
-                            }
-                        }
-                        if let Some(Some(ref view)) = depth.as_ref().map(|d| &d.view) {
-                            let da = pass.depthAttachment();
-                            da.setTexture(Some(&view.texture));
-                            da.setLoadAction(MTLLoadAction::Load);
-                            da.setStoreAction(MTLStoreAction::Store);
-                        }
-                        if let Some(Some(ref view)) = stencil.as_ref().map(|s| &s.view) {
-                            let sa = pass.stencilAttachment();
-                            sa.setTexture(Some(&view.texture));
-                            sa.setLoadAction(MTLLoadAction::Load);
-                            sa.setStoreAction(MTLStoreAction::Store);
-                        }
-                        pass.setRenderTargetWidth(rt_w as usize);
-                        pass.setRenderTargetHeight(rt_h as usize);
-                        if *layer_count > 1 {
-                            pass.setRenderTargetArrayLength(*layer_count as usize);
-                        }
-                    }
-                }
-                let re = mcb
-                    .renderCommandEncoderWithDescriptor(&pass)
-                    .ok_or("failed to create Metal 3 render encoder for tessellation")?;
-                re.setRenderPipelineState(&eval_pso);
-                re.setViewport(mtl_vp);
-                re.setScissorRect(mtl_sc);
-                re.setCullMode(vk_cull_mode(cull));
-                re.setFrontFacingWinding(vk_front_face(ff));
-                re.setDepthClipMode(if depth_clip {
-                    MTLDepthClipMode::Clip
+            self.resume_render_encoder()?;
+            if !discard {
+                let frag_slot = self.active_frag_stats_slot();
+                let use_frag_stats = frag_slot.is_some()
+                    && t.fs_meta.is_some()
+                    && !t.raster.rasterizer_discard;
+                let rpso_ref = if use_frag_stats {
+                    t.stats_render_pso(self.dev)?
                 } else {
-                    MTLDepthClipMode::Clamp
-                });
-                re.setTriangleFillMode(if poly_mode == 1 {
-                    MTLTriangleFillMode::Lines
-                } else {
-                    MTLTriangleFillMode::Fill
-                });
-                if has_depth {
-                    re.setDepthBias_slopeScale_clamp(bias_c, bias_s, bias_cl);
-                }
-                re.setBlendColorRed_green_blue_alpha(bc[0], bc[1], bc[2], bc[3]);
-                if let Some(ref d) = dss_ref {
-                    re.setDepthStencilState(Some(d));
-                }
-                re.setStencilFrontReferenceValue_backReferenceValue(st_front, st_back);
-                unsafe {
-                    re.setVertexBuffer_offset_atIndex(Some(&state_buf), state_off, vk_tess::STATE);
-                    re.setVertexBuffer_offset_atIndex(
-                        Some(&patches_buf),
-                        patches_off,
-                        vk_tess::PATCHES,
-                    );
-                    for item in &eval_res {
-                        match item {
-                            Mtl3Res::Buf(s, b, off) => {
-                                re.setVertexBuffer_offset_atIndex(Some(b), *off, *s)
-                            }
-                            Mtl3Res::Tex(s, tex) => re.setVertexTexture_atIndex(Some(tex), *s),
-                            Mtl3Res::Samp(s, smp) => {
-                                re.setVertexSamplerState_atIndex(Some(smp), *s)
+                    &t.render_pso
+                };
+                if self.apply_raster_state(rpso_ref, &t.raster)? {
+                    let fatd = MTL4ArgumentTableDescriptor::new();
+                    fatd.setInitializeBindings(true);
+                    fatd.setMaxBufferBindCount(1);
+                    let vs_fetch_table = self
+                        .dev
+                        .dev
+                        .newArgumentTableWithDescriptor_error(&fatd)
+                        .map_err(|e| format!("tess fetch argument table: {e}"))?;
+                    unsafe {
+                        vs_fetch_table.setAddress_atIndex(eval_out_addr, 0);
+                    }
+                    let fs_table = t
+                        .fs_meta
+                        .as_ref()
+                        .map(|fm| self.build_argument_table(fm, false, &[]))
+                        .transpose()?;
+                    if use_frag_stats {
+                        if let (Some(ref ft), Some((_, _, _, faddr))) = (&fs_table, &frag_slot) {
+                            unsafe {
+                                ft.setAddress_atIndex(*faddr, STATS_BUFFER as usize);
                             }
                         }
                     }
-                    for item in &fs_res {
-                        match item {
-                            Mtl3Res::Buf(s, b, off) => {
-                                re.setFragmentBuffer_offset_atIndex(Some(b), *off, *s)
-                            }
-                            Mtl3Res::Tex(s, tex) => re.setFragmentTexture_atIndex(Some(tex), *s),
-                            Mtl3Res::Samp(s, smp) => {
-                                re.setFragmentSamplerState_atIndex(Some(smp), *s)
-                            }
+                    let ActiveEncoder::Render(ref e, _, _) = self.enc else {
+                        unreachable!();
+                    };
+                    e.setArgumentTable_atStages(&vs_fetch_table, MTLRenderStages::Vertex);
+                    if let Some(ref ft) = fs_table {
+                        e.setArgumentTable_atStages(ft, MTLRenderStages::Fragment);
+                    }
+                    if let Some(di) = draw_ind {
+                        e.drawPrimitives_indirectBuffer(out_prim, di);
+                    } else {
+                        unsafe {
+                            e.drawPrimitives_vertexStart_vertexCount(
+                                out_prim,
+                                0,
+                                total_verts as usize,
+                            );
                         }
                     }
-                    re.setTessellationFactorBuffer_offset_instanceStride(
-                        Some(&factors_buf),
-                        factors_off,
-                        0,
-                    );
-                    re.drawPatches_patchStart_patchCount_patchIndexBuffer_patchIndexBufferOffset_instanceCount_baseInstance(
-                        draw.state[1] as usize,
-                        0,
-                        draw.patch_count as usize,
-                        None,
-                        0,
-                        1,
-                        0,
-                    );
+                    self.scratch.keep.tables.push(vs_fetch_table);
+                    if let Some(ft) = fs_table {
+                        self.scratch.keep.tables.push(ft);
+                    }
                 }
-                re.endEncoding();
-                Ok(())
-            };
-            self.bridge
-                .flush_and_run_mtl3(self.cb, rset, self.scratch.keep, &mut run)?;
-            self.pending_queue_barrier = true;
-            self.paused_render = true;
-            self.retain_active_pstats();
+            }
+            self.scratch.keep.tables.push(eval_table);
         }
         Ok(())
     }
-
     fn exec_tess_geom_draw(
         &mut self,
         count: u32,
@@ -4425,8 +3892,10 @@ impl<'a> Encoder<'a> {
             .evaluation
             .as_ref()
             .ok_or("tess+geom pipeline missing evaluation layout")?;
-        let is_quad = draw.domain == vk_tess::Domain::Quad;
+        let domain_code = draw.domain.code();
         let is_cw = draw.order == vk_tess::Order::Cw;
+        let point_mode = draw.point_mode;
+        let in_arity = tg.geom_iface.modes.input.vertices();
         let out_prim = match tg.geom_iface.modes.output {
             vk_geom::Output::Points => MTLPrimitiveType::Point,
             vk_geom::Output::LineStrip => MTLPrimitiveType::Line,
@@ -4571,9 +4040,9 @@ impl<'a> Encoder<'a> {
                 offsets_addr,
                 totals_addr,
                 patch_count: draw.patch_count,
-                is_quad: u32::from(is_quad),
+                domain: domain_code,
                 spacing: spacing_code,
-                _pad: 0,
+                point_mode: u32::from(point_mode),
             };
             self.dispatch_util_1d(
                 "vk_tess_count",
@@ -4591,17 +4060,13 @@ impl<'a> Encoder<'a> {
                 totals_addr,
             )?;
 
-            let max_tris_per_patch: u32 = match (is_quad, spacing_code == 2) {
-                (true, false) => 8192,
-                (true, true) => 7938,
-                (false, false) => 6144,
-                (false, true) => 5953,
-            };
-            let inline_plan = draw.patch_count.checked_mul(max_tris_per_patch).and_then(|mt| {
+            let max_prims_per_patch =
+                Self::tess_max_prims_per_patch(draw.domain, point_mode, spacing_code);
+            let inline_plan = draw.patch_count.checked_mul(max_prims_per_patch).and_then(|mt| {
                 if mt == 0 || draw.patch_count > 65_536 {
                     return None;
                 }
-                let tv = mt.checked_mul(3)?;
+                let tv = mt.checked_mul(in_arity)?;
                 let cb = (tv as usize).checked_mul(16)?;
                 let p = tg.geom_iface.plan(mt).ok()?;
                 if p.threads > 65_536 {
@@ -4650,7 +4115,7 @@ impl<'a> Encoder<'a> {
                     continue;
                 }
                 let tv = total_tris
-                    .checked_mul(3)
+                    .checked_mul(in_arity)
                     .ok_or("tess+geom tessellated vertex count overflow")?;
                 let cb = (tv as usize)
                     .checked_mul(16)
@@ -4687,7 +4152,7 @@ impl<'a> Encoder<'a> {
                 _pad: 0,
             };
             let eval_params_addr = self.scratch.alloc_addr(struct_bytes(&eval_params))?;
-            let user_addrs = self.resolve_geom_bindings(&tg.geom_iface.bindings)?;
+            let (user_addrs, user_tex, user_smp) = self.resolve_geom_bindings(&tg.geom_iface)?;
 
             let eval_table = self
                 .dev
@@ -4714,6 +4179,8 @@ impl<'a> Encoder<'a> {
             let g_atd = MTL4ArgumentTableDescriptor::new();
             g_atd.setInitializeBindings(true);
             g_atd.setMaxBufferBindCount(g_max_bufs);
+            g_atd.setMaxTextureBindCount(user_tex.len());
+            g_atd.setMaxSamplerStateBindCount(user_smp.len());
             let geom_table = self
                 .dev
                 .dev
@@ -4726,6 +4193,12 @@ impl<'a> Encoder<'a> {
                 geom_table.setAddress_atIndex(geom_draw_addr, 3);
                 for &(slot, addr) in &user_addrs {
                     geom_table.setAddress_atIndex(addr, slot);
+                }
+                for &(slot, tid) in &user_tex {
+                    geom_table.setTexture_atIndex(tid, slot);
+                }
+                for &(slot, sid) in &user_smp {
+                    geom_table.setSamplerState_atIndex(sid, slot);
                 }
                 if use_frag_stats {
                     if let Some((_, _, _, faddr)) = &frag_slot {
@@ -4749,14 +4222,17 @@ impl<'a> Encoder<'a> {
                     eval_params_addr,
                     eval_ind_addr,
                     expand_ind_addr,
+                    draw_ind_addr: 0,
                     clip_ind_addr: 0,
                     pstats_dst: pstats.map_or(0, |(_, d)| d),
                     invocations,
                     geom_tg: expand_tg as u32,
                     util_tg: 1,
+                    arity: in_arity,
                     write_pstats: u32::from(pstats.is_some()),
+                    write_clip_inv: 0,
                 };
-                self.dispatch_util_1d("vk_tess_prepare_indirect", struct_bytes(&prep), 1)?;
+                self.dispatch_util_1d("vk_tess_prepare_indirect_v2", struct_bytes(&prep), 1)?;
                 Some((eval_ind_addr, expand_ind_addr))
             } else {
                 None
@@ -4768,9 +4244,11 @@ impl<'a> Encoder<'a> {
                 offsets_addr,
                 out_coords_addr: coords_addr,
                 patch_count: draw.patch_count,
-                is_quad: u32::from(is_quad),
+                domain: domain_code,
                 is_cw: u32::from(is_cw),
                 spacing: spacing_code,
+                point_mode: u32::from(point_mode),
+                _pad: 0,
             };
             self.dispatch_util_1d(
                 "vk_tess_emit",
@@ -4931,6 +4409,12 @@ impl<'a> Encoder<'a> {
                             render_table.setAddress_atIndex(compact_idx_addr, 2);
                             for &(slot, addr) in &user_addrs {
                                 render_table.setAddress_atIndex(addr, slot);
+                            }
+                            for &(slot, tid) in &user_tex {
+                                render_table.setTexture_atIndex(tid, slot);
+                            }
+                            for &(slot, sid) in &user_smp {
+                                render_table.setSamplerState_atIndex(sid, slot);
                             }
                             if use_frag_stats {
                                 if let Some((_, _, _, faddr)) = &frag_slot {
@@ -7587,7 +7071,7 @@ pub fn replay_into_metal(
     cb: &mut Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
     batches: &[Vec<Cmd>],
     keep: &mut SubmissionKeepAlive,
-    bridge: &mut dyn Mtl3Bridge,
+    bridge: &mut dyn QueueFlushBridge,
 ) -> Result<(), String> {
     let mut enc = Encoder {
         dev,

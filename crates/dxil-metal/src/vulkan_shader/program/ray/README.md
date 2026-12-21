@@ -23,8 +23,9 @@ Naga's ordinary compute interface cannot describe these shader calls.
 The ray importer keeps typed SPIR-V IDs, lowers a block at a time and
 transfers all phis simultaneously on the incoming edge. Each load, store,
 trace, intersection report and callable invocation occurs at its source
-program point. Ordinary functions cannot recurse. The generated call graph
-has a checked bound of three nested trace or callable calls combined.
+program point. Ordinary functions cannot recurse. The generated call graph has a checked default bound of eight nested trace or
+callable calls combined (`MAX_DEPTH = 8`; use `translate_with_depth` or
+`translate_groups_with_depth` to specialize `0..=8`).
 Respect the source pipeline's own recursion and stack limits too.
 
 | API | Inputs | Result |

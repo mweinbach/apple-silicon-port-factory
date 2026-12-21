@@ -1,7 +1,7 @@
 //! Vulkan queue backed by `MTL4CommandQueue`, sharing `metal-core`'s residency
 //! set, `SharedEvent` (`MTLSharedEvent`), and iOS backgrounding `lifecycle` gate.
 
-use crate::command::{replay_into_metal, Cmd, Mtl3Bridge, SubmissionKeepAlive};
+use crate::command::{replay_into_metal, Cmd, QueueFlushBridge, SubmissionKeepAlive};
 use crate::memory::{VkDeviceMemoryObj, SPARSE_PAGE_BYTES};
 use crate::resource::{VkBufferObj, VkImageObj};
 use crate::swapchain::{copy_swapchain_to_drawable, VkSwapchainObj};
@@ -16,7 +16,7 @@ use objc2_metal::*;
 use std::collections::VecDeque;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 struct InFlight {
     seq: u64,
@@ -68,7 +68,6 @@ pub struct SparseBindBatch {
 pub struct VkQueueObj {
     dev: &'static Device,
     mtl: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
-    mtl3: OnceLock<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
     timeline: Arc<MtlFence>,
     next_seq: AtomicU64,
     submit_lock: Mutex<()>,
@@ -89,7 +88,6 @@ impl VkQueueObj {
         Some(Self {
             dev,
             mtl,
-            mtl3: OnceLock::new(),
             timeline,
             next_seq: AtomicU64::new(0),
             submit_lock: Mutex::new(()),
@@ -119,22 +117,6 @@ impl VkQueueObj {
                 }
             }
         }
-    }
-
-    fn ensure_mtl3(&self) -> Result<&ProtocolObject<dyn MTLCommandQueue>, String> {
-        if let Some(q) = self.mtl3.get() {
-            return Ok(q);
-        }
-        let q = self
-            .dev
-            .dev
-            .newCommandQueue()
-            .ok_or_else(|| "failed to create Metal 3 command queue for tessellation".to_string())?;
-        self.dev.with_committed_residency(|| {
-            q.addResidencySet(&self.dev.residency);
-        });
-        let _ = self.mtl3.set(q);
-        Ok(self.mtl3.get().unwrap())
     }
 
     fn acquire_allocator(&self) -> Result<Retained<ProtocolObject<dyn MTL4CommandAllocator>>, String> {
@@ -174,88 +156,7 @@ impl VkQueueObj {
                         q: &'q VkQueueObj,
                         allocator: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
                     }
-                    impl Mtl3Bridge for Bridge<'_> {
-                        fn flush_and_run_mtl3(
-                            &mut self,
-                            cb: &mut Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
-                            scratch_residency: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
-                            keep: &mut SubmissionKeepAlive,
-                            run: &mut dyn FnMut(
-                                &ProtocolObject<dyn MTLCommandBuffer>,
-                            ) -> Result<(), String>,
-                        ) -> Result<(), String> {
-                            if let Some(ref r) = scratch_residency {
-                                cb.useResidencySet(r);
-                            }
-                            cb.endCommandBuffer();
-                            let seq1 = self.q.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                            self.q.dev.with_committed_residency(|| {
-                                let opts = MTL4CommitOptions::new();
-                                #[cfg(target_os = "ios")]
-                                let _submission = metal_core::lifecycle::enter();
-                                #[cfg(target_os = "ios")]
-                                metal_core::lifecycle::track(&opts);
-                                let mut ptr = NonNull::from(&**cb);
-                                unsafe {
-                                    self.q.mtl.commit_count_options(
-                                        NonNull::from(&mut ptr),
-                                        1,
-                                        &opts,
-                                    );
-                                }
-                            });
-                            for qp in &keep.query_pools {
-                                qp.note_submit(&self.q.timeline, seq1);
-                            }
-                            self.q.timeline.signal_gpu(&self.q.mtl, seq1);
-
-                            let mtl3_res: Result<u64, String> = (|| {
-                                let mtl3_q = self.q.ensure_mtl3()?;
-                                let mcb = mtl3_q.commandBuffer().ok_or(
-                                    "failed to create Metal 3 command buffer for tessellation",
-                                )?;
-                                if let Some(ref r) = scratch_residency {
-                                    mcb.useResidencySet(r);
-                                }
-                                mcb.encodeWaitForEvent_value(
-                                    ProtocolObject::from_ref(&*self.q.timeline.ev),
-                                    seq1,
-                                );
-                                run(&mcb)?;
-                                let seq2 = self.q.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                                self.q.timeline.note_gpu_signal_emitted(seq2);
-                                mcb.encodeSignalEvent_value(
-                                    ProtocolObject::from_ref(&*self.q.timeline.ev),
-                                    seq2,
-                                );
-                                self.q.dev.with_committed_residency(|| {
-                                    mcb.commit();
-                                });
-                                self.q.timeline.wait_gpu(&self.q.mtl, seq2);
-                                Ok(seq2)
-                            })();
-                            let park_seq = mtl3_res.as_ref().copied().unwrap_or(seq1);
-                            let new_alloc = self.q.acquire_allocator()?;
-                            let new_cb = self
-                                .q
-                                .dev
-                                .dev
-                                .newCommandBuffer()
-                                .ok_or("failed to create Metal 4 command buffer")?;
-                            new_cb.beginCommandBufferWithAllocator(&new_alloc);
-                            let old_alloc = std::mem::replace(&mut self.allocator, new_alloc);
-                            let old_cb = std::mem::replace(cb, new_cb);
-                            let mut old_keep = std::mem::take(keep);
-                            old_keep.residency = scratch_residency;
-                            self.q.in_flight.lock().unwrap().push_back(InFlight {
-                                seq: park_seq,
-                                allocator: old_alloc,
-                                _cb: old_cb,
-                                _keep: old_keep,
-                            });
-                            mtl3_res.map(|_| ())
-                        }
-
+                    impl QueueFlushBridge for Bridge<'_> {
                         fn flush_and_wait(
                             &mut self,
                             cb: &mut Retained<ProtocolObject<dyn MTL4CommandBuffer>>,

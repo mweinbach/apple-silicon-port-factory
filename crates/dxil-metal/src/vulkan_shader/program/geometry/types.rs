@@ -48,7 +48,8 @@ pub(super) fn check(insts: &[Instruction<'_>]) -> Result<()> {
         };
         match op {
             TypeVoid | TypeBool | TypeInt | TypeFloat | TypeVector | TypeMatrix | TypeArray
-            | TypeStruct | TypePointer | TypeFunction | TypeImage | TypeSampledImage => {
+            | TypeRuntimeArray | TypeStruct | TypePointer | TypeFunction | TypeImage
+            | TypeSampler | TypeSampledImage => {
                 types.insert(a[0], (op, &a[1..]));
                 continue;
             }
@@ -60,7 +61,7 @@ pub(super) fn check(insts: &[Instruction<'_>]) -> Result<()> {
                     value(id)?;
                 }
             }
-            ConstantTrue | ConstantFalse | SpecConstant => {}
+            ConstantTrue | ConstantFalse | ConstantNull | SpecConstant | Undef => {}
             Variable => {
                 if pointer(&a[0])?.0 != a[2] {
                     return Err(invalid("variable storage class"));
@@ -98,12 +99,26 @@ pub(super) fn check(insts: &[Instruction<'_>]) -> Result<()> {
             }
             Store => {
                 let (storage, element) = pointer(&value(&a[0])?)?;
-                if !matches!(S::from_u32(storage), Some(S::Output | S::Function))
-                    || element != value(&a[1])?
+                if !matches!(
+                    S::from_u32(storage),
+                    Some(S::Output | S::Function | S::StorageBuffer | S::Uniform)
+                ) || element != value(&a[1])?
                 {
                     return Err(invalid(
                         "write to read-only storage or mismatched store type",
                     ));
+                }
+                continue;
+            }
+            ImageWrite => {
+                for id in a.iter().take(3) {
+                    value(id)?;
+                }
+                continue;
+            }
+            AtomicStore => {
+                for id in a.iter().take(4) {
+                    value(id)?;
                 }
                 continue;
             }
@@ -152,7 +167,9 @@ pub(super) fn check(insts: &[Instruction<'_>]) -> Result<()> {
                                 .get(n as usize)
                                 .ok_or_else(|| invalid("struct member outside type"))?
                         }
-                        (TypeArray | TypeMatrix | TypeVector, [base, ..]) => *base,
+                        (TypeArray | TypeRuntimeArray | TypeMatrix | TypeVector, [base, ..]) => {
+                            *base
+                        }
                         _ => return Err(invalid("indexed non-composite")),
                     };
                 }
@@ -169,6 +186,20 @@ pub(super) fn check(insts: &[Instruction<'_>]) -> Result<()> {
                 let operands = match op {
                     ExtInst => &a[4..],
                     VectorShuffle => &a[2..4],
+                    CompositeInsert => &a[2..4],
+                    ImageSampleExplicitLod
+                    | ImageSampleImplicitLod
+                    | ImageFetch
+                    | ImageRead => {
+                        let base_n = if matches!(op, ImageSampleExplicitLod | ImageSampleImplicitLod)
+                        {
+                            2
+                        } else {
+                            2
+                        };
+                        let end = (2 + base_n).min(a.len());
+                        &a[2..end]
+                    }
                     _ => &a[2..],
                 };
                 for id in operands {

@@ -68,6 +68,7 @@ fn uniform(m: &Module, h: Handle<Type>, checks: &mut String) -> Result<u32> {
     match ty {
         Ty::Scalar(s) | Ty::Vector { scalar: s, .. }
             if matches!(*s, Scalar::F32 | Scalar::U32 | Scalar::I32) => {}
+        Ty::Atomic(s) if matches!(*s, Scalar::U32 | Scalar::I32) => {}
         Ty::Matrix {
             columns: VectorSize::Quad,
             rows: VectorSize::Quad,
@@ -241,7 +242,9 @@ impl Port {
             Invocation => "lane".into(),
             Primitive => "pid".into(),
             PatchVertices => "count".into(),
-            TessCoord if domain == Some(Domain::Quad) => "float3(coord,0.0f)".into(),
+            TessCoord if matches!(domain, Some(Domain::Quad | Domain::Isoline)) => {
+                "float3(coord,0.0f)".into()
+            }
             TessCoord => "coord".into(),
             Patch(_) => format!("patches[base + {}u]{}", s.patch_slot().unwrap(), mask(n)),
             Outer | Inner => {
@@ -355,7 +358,7 @@ impl Wrapper {
         ns: &str,
     ) -> Result<Resource> {
         use ResourceKind::*;
-        let (kind, space, slot, ty, bytes) = match (&v.space, &m.types[v.ty].inner) {
+        let (kind, space, slot, ty, bytes, writable) = match (&v.space, &m.types[v.ty].inner) {
             (A::Uniform | A::Immediate, Ty::Struct { .. }) => {
                 let n = uniform(m, v.ty, &mut self.checks)?;
                 let slot = FIRST_RESOURCE + self.buffers;
@@ -370,6 +373,23 @@ impl Wrapper {
                     slot,
                     format!("constant {ns}::{}&", aggregate(v.ty)),
                     n,
+                    false,
+                )
+            }
+            (A::Storage { access }, Ty::Struct { .. }) => {
+                let n = uniform(m, v.ty, &mut self.checks)?;
+                let slot = FIRST_RESOURCE + self.buffers;
+                self.buffers += 1;
+                let writable = access.contains(naga::StorageAccess::STORE)
+                    || access.contains(naga::StorageAccess::ATOMIC);
+                let qual = if writable { "device" } else { "device const" };
+                (
+                    Storage,
+                    "buffer",
+                    slot,
+                    format!("{qual} {ns}::{}&", aggregate(v.ty)),
+                    n,
+                    writable,
                 )
             }
             (
@@ -377,20 +397,56 @@ impl Wrapper {
                 Ty::Image {
                     dim: naga::ImageDimension::D2,
                     arrayed: false,
-                    class:
-                        naga::ImageClass::Sampled {
-                            kind: naga::ScalarKind::Float,
-                            multi: false,
-                        },
+                    class: naga::ImageClass::Sampled { kind, multi: false },
                 },
             ) => {
+                let sc = match kind {
+                    naga::ScalarKind::Float => "float",
+                    naga::ScalarKind::Uint => "uint",
+                    naga::ScalarKind::Sint => "int",
+                    _ => return Err(unsupported("tessellation sampled image scalar")),
+                };
                 self.textures += 1;
                 (
                     Texture2d,
                     "texture",
                     self.textures - 1,
-                    "metal::texture2d<float>".into(),
+                    format!("metal::texture2d<{sc}>"),
                     0,
+                    false,
+                )
+            }
+            (
+                A::Handle,
+                Ty::Image {
+                    dim: naga::ImageDimension::D2,
+                    arrayed: false,
+                    class: naga::ImageClass::Storage { format, access },
+                },
+            ) => {
+                let sc = match naga::Scalar::from(*format).kind {
+                    naga::ScalarKind::Float => "float",
+                    naga::ScalarKind::Uint => "uint",
+                    naga::ScalarKind::Sint => "int",
+                    _ => return Err(unsupported("tessellation storage image scalar")),
+                };
+                let can_read = access.contains(naga::StorageAccess::LOAD);
+                let can_write = access.contains(naga::StorageAccess::STORE)
+                    || access.contains(naga::StorageAccess::ATOMIC);
+                let acc = match (can_read, can_write) {
+                    (true, true) => "access::read_write",
+                    (false, true) => "access::write",
+                    (true, false) => "access::read",
+                    (false, false) => "access::read",
+                };
+                self.textures += 1;
+                (
+                    StorageImage2d,
+                    "texture",
+                    self.textures - 1,
+                    format!("metal::texture2d<{sc}, metal::{acc}>"),
+                    0,
+                    can_write,
                 )
             }
             (A::Handle, Ty::Sampler { comparison: false }) => {
@@ -401,6 +457,7 @@ impl Wrapper {
                     self.samplers - 1,
                     "metal::sampler".into(),
                     0,
+                    false,
                 )
             }
             _ => return Err(unsupported(format!("tessellation resource {:?}", v.space))),
@@ -417,6 +474,7 @@ impl Wrapper {
             combined,
             slot,
             bytes,
+            writable,
         })
     }
 
@@ -466,6 +524,7 @@ impl Wrapper {
             let (patch, coord) = match layout.modes.domain.unwrap() {
                 Domain::Triangle => ("triangle", "float3"),
                 Domain::Quad => ("quad", "float2"),
+                Domain::Isoline => unreachable!("isolines use compute evaluation"),
             };
             out.push_str("\nstruct PfEvaluated {\n    float4 position [[position]];\n");
             for f in &layout.outputs {
@@ -488,7 +547,7 @@ impl Wrapper {
             out.push_str("    uint pid = as_type<uint>(pf_tc.w);\n");
             match layout.modes.domain.unwrap() {
                 Domain::Triangle => out.push_str("    float3 coord = pf_tc.xyz;\n"),
-                Domain::Quad => out.push_str("    float2 coord = pf_tc.xy;\n"),
+                Domain::Quad | Domain::Isoline => out.push_str("    float2 coord = pf_tc.xy;\n"),
             }
         }
         writeln!(
@@ -569,10 +628,48 @@ impl Wrapper {
             out.push_str(
                 "            default: break;\n        }\n        for (uint pf_k = 0u; pf_k < pf_m.lanes && pf_k < 4u; ++pf_k) {\n            pf_dst[pf_m.dst_word + pf_k] = as_type<uint>(pf_v[pf_k]);\n        }\n    }\n}\n",
             );
+            write_fetch(out, layout);
         } else {
             out.push_str("    result.position.y = -result.position.y;\n    return result;\n}\n");
         }
     }
+}
+
+pub(super) fn write_fetch(out: &mut String, layout: &StageLayout) {
+    let fetch_name = layout.fetch_function().name;
+    let (fields, stride) = layout.fetch_fields();
+    out.push_str("\nstruct PfTessFetchOut {\n    float4 position [[position]];\n");
+    if layout.modes.point_mode {
+        out.push_str("    float point_size [[point_size]];\n");
+    }
+    for &(src_slot, _, lanes) in &fields {
+        if src_slot > 0 {
+            let loc = src_slot - 1;
+            writeln!(out, "    {} loc{loc} [[user(loc{loc})]];", vector(lanes)).unwrap();
+        }
+    }
+    writeln!(
+        out,
+        "}};\nvertex PfTessFetchOut {fetch_name}(\n    device const uint* pf_verts [[buffer(0)]],\n    uint pf_vid [[vertex_id]]) {{\n    device const uint* pf_v = pf_verts + ulong(pf_vid) * {stride}ul;\n    PfTessFetchOut pf_out;\n    pf_out.position = as_type<float4>(uint4(pf_v[0], pf_v[1], pf_v[2], pf_v[3]));\n    pf_out.position.y = -pf_out.position.y;"
+    )
+    .unwrap();
+    if layout.modes.point_mode {
+        out.push_str("    pf_out.point_size = 1.0f;\n");
+    }
+    for &(src_slot, dst_word, lanes) in &fields {
+        if src_slot > 0 {
+            let loc = src_slot - 1;
+            let expr = match lanes {
+                1 => format!("as_type<float>(pf_v[{dst_word}])"),
+                n => {
+                    let args: Vec<String> = (0..n).map(|k| format!("pf_v[{}]", dst_word + k)).collect();
+                    format!("as_type<float{n}>(uint{n}({}))", args.join(", "))
+                }
+            };
+            writeln!(out, "    pf_out.loc{loc} = {expr};").unwrap();
+        }
+    }
+    out.push_str("    return pf_out;\n}\n");
 }
 
 pub(super) fn stage(body: import::Body, control: bool, out: &mut String) -> Result<StageLayout> {

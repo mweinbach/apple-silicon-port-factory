@@ -64,6 +64,16 @@ pub fn link(
         ));
     }
     check_device(device)?;
+    if modes.domain == Some(Domain::Isoline) {
+        return Err(unsupported(
+            "Metal 3 fixed-function patch link does not support isoline tessellation",
+        ));
+    }
+    if modes.point_mode {
+        return Err(unsupported(
+            "Metal 3 fixed-function patch link does not support PointMode tessellation",
+        ));
+    }
     super::super::check_functions(library, functions)?;
     for f in functions {
         let function = library
@@ -84,6 +94,7 @@ pub fn link(
             let patch = match modes.domain.unwrap() {
                 Domain::Triangle => MTLPatchType::Triangle,
                 Domain::Quad => MTLPatchType::Quad,
+                Domain::Isoline => unreachable!(),
             };
             if function.patchType() != patch || function.patchControlPointCount() != -1 {
                 return Err(invalid("Metal patch type or control point count mismatch"));

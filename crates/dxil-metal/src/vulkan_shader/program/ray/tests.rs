@@ -307,3 +307,49 @@ fn row_major_column_and_runtime_tail_keep_their_real_byte_extents() {
     };
     assert_eq!(block.bytes().unwrap(), 96);
 }
+
+#[test]
+fn depth_defaults_to_eight_and_specializes_cleanly() {
+    assert_eq!(MAX_DEPTH, 8);
+    assert_eq!(MAX_EXTENDED_DEPTH, 8);
+
+    let m = miss();
+    let mut r = prefix(RayGenerationKHR, &[]);
+    for (o, a) in [
+        (Op::TypeVoid, &[1][..]),
+        (Op::TypeFunction, &[2, 1]),
+        (Op::Function, &[1, 10, 0, 2]),
+        (Op::Label, &[11]),
+        (Op::Return, &[]),
+        (Op::FunctionEnd, &[]),
+    ] {
+        op(&mut r, o, a);
+    }
+    let miss_s = stage(&m);
+    let ray_s = Stage {
+        model: Some(RayGenerationKHR),
+        ..stage(&r)
+    };
+    let groups = Groups::default();
+
+    let t8 = translate(&[miss_s]).unwrap();
+    let t3 = translate_with_depth(&[miss_s], 3).unwrap();
+    assert_eq!(t8.interface["wire"]["max_nested_shader_calls"], 8);
+    assert_eq!(t3.interface["wire"]["max_nested_shader_calls"], 3);
+    assert_eq!(t8.functions, translate_with_depth(&[miss_s], 8).unwrap().functions);
+    assert_ne!(t8.functions, t3.functions);
+
+    Interface::decode(&t8.interface, &t8.functions).unwrap();
+    Interface::decode_with_depth(&t3.interface, &t3.functions, 3).unwrap();
+    assert!(Interface::decode(&t3.interface, &t3.functions).is_err());
+    assert!(Interface::decode_with_depth(&t8.interface, &t8.functions, 3).is_err());
+
+    let g8 = translate_groups(&[ray_s], &groups).unwrap();
+    let g3 = translate_groups_with_depth(&[ray_s], &groups, 3).unwrap();
+    assert_eq!(g8.interface["wire"]["max_nested_shader_calls"], 8);
+    assert_eq!(g3.interface["wire"]["max_nested_shader_calls"], 3);
+    assert_ne!(g8.functions, g3.functions);
+
+    assert!(translate_with_depth(&[miss_s], MAX_EXTENDED_DEPTH + 1).is_err());
+    assert!(translate_groups_with_depth(&[ray_s], &groups, MAX_EXTENDED_DEPTH + 1).is_err());
+}

@@ -19,9 +19,9 @@ pub(super) struct StageCode {
 pub(super) fn stage(
     m: &Module,
     producer: Option<&StageCode>,
-    bindings: &mut Vec<Binding>,
+    resources: &mut Resources,
 ) -> Result<StageCode> {
-    let layout = layout::build(m, producer.map(|p| &p.info), bindings)?;
+    let layout = layout::build(m, producer.map(|p| &p.info), resources)?;
     let (info, body) = body::lower(m, &layout)?;
     Ok(StageCode {
         info,
@@ -31,14 +31,92 @@ pub(super) fn stage(
     })
 }
 
-fn buffers(i: &Interface, fragment: bool) -> String {
+fn entry_resources(i: &Interface, fragment: bool) -> String {
     let mut args = String::new();
     for b in &i.bindings {
         if b.views
             .iter()
             .any(|v| (v.stage == Source::Fragment) == fragment)
         {
-            write!(args, ", device const uint *b{0} [[buffer({0})]]", b.slot).unwrap();
+            let qual = if b.resource.is_writable() {
+                "device"
+            } else {
+                "device const"
+            };
+            write!(args, ", {qual} uint *b{0} [[buffer({0})]]", b.slot).unwrap();
+        }
+    }
+    for t in &i.textures {
+        if t.stages.iter().any(|&s| (s == Source::Fragment) == fragment) {
+            write!(
+                args,
+                ", metal::texture2d<{0}, metal::{1}> t{2} [[texture({2})]]",
+                t.kind.msl_scalar(),
+                t.access.msl(),
+                t.slot
+            )
+            .unwrap();
+        }
+    }
+    for smp in &i.samplers {
+        if smp
+            .stages
+            .iter()
+            .any(|&s| (s == Source::Fragment) == fragment)
+        {
+            write!(args, ", metal::sampler smp{0} [[sampler({0})]]", smp.slot).unwrap();
+        }
+    }
+    args
+}
+
+fn stage_run_params(i: &Interface, stage: Source) -> String {
+    let mut args = String::new();
+    for b in &i.bindings {
+        if b.resource.is_storage() && b.views.iter().any(|v| v.stage == stage) {
+            let qual = if b.resource.is_writable() {
+                "device"
+            } else {
+                "device const"
+            };
+            write!(args, ", {qual} uint *b{}", b.slot).unwrap();
+        }
+    }
+    for t in &i.textures {
+        if t.stages.contains(&stage) {
+            write!(
+                args,
+                ", metal::texture2d<{0}, metal::{1}> t{2}",
+                t.kind.msl_scalar(),
+                t.access.msl(),
+                t.slot
+            )
+            .unwrap();
+        }
+    }
+    for smp in &i.samplers {
+        if smp.stages.contains(&stage) {
+            write!(args, ", metal::sampler smp{}", smp.slot).unwrap();
+        }
+    }
+    args
+}
+
+fn stage_run_args(i: &Interface, stage: Source) -> String {
+    let mut args = String::new();
+    for b in &i.bindings {
+        if b.resource.is_storage() && b.views.iter().any(|v| v.stage == stage) {
+            write!(args, ", b{}", b.slot).unwrap();
+        }
+    }
+    for t in &i.textures {
+        if t.stages.contains(&stage) {
+            write!(args, ", t{}", t.slot).unwrap();
+        }
+    }
+    for smp in &i.samplers {
+        if smp.stages.contains(&stage) {
+            write!(args, ", smp{}", smp.slot).unwrap();
         }
     }
     args
@@ -88,7 +166,7 @@ kernel void pf_geometry_expand(device const uint *input [[buffer(0)]],
     uint indexBase = tid * {}u;
     Stream stream = {{ vertices, indices + indexBase, tid * {}u, indexBase, 0, 0, 0, 0 }};
     gs::State s;"#,
-        buffers(i, false),
+        entry_resources(i, false),
         i.indices_per_invocation,
         i.modes.max_vertices
     )
@@ -125,7 +203,12 @@ kernel void pf_geometry_expand(device const uint *input [[buffer(0)]],
         writeln!(s, "      {dst} = {value};").unwrap();
     }
     if let Some(vs) = vs {
-        s.push_str("      vs::run(vs_state);\n");
+        writeln!(
+            s,
+            "      vs::run(vs_state{});",
+            stage_run_args(i, Source::Vertex)
+        )
+        .unwrap();
         for f in gs.info.inputs.iter().filter(|f| {
             f.defined && !matches!(f.semantic, Semantic::PrimitiveId | Semantic::InvocationId)
         }) {
@@ -137,14 +220,16 @@ kernel void pf_geometry_expand(device const uint *input [[buffer(0)]],
             writeln!(s, "      {dst} = {src};").unwrap();
         }
     }
-    s.push_str(
-        r#"    }
-    gs::run(s, stream);
-    draws[tid] = Draw{stream.overflow ? 0u : stream.count, 1u, stream.indexBase,
-                      0u, stream.emitted, stream.overflow};
-}
-"#,
-    );
+    writeln!(
+        s,
+        r#"    }}
+    gs::run(s, stream{});
+    draws[tid] = Draw{{stream.overflow ? 0u : stream.count, 1u, stream.indexBase,
+                      0u, stream.emitted, stream.overflow}};
+}}"#,
+        stage_run_args(i, Source::Geometry)
+    )
+    .unwrap();
     Ok(())
 }
 
@@ -215,7 +300,8 @@ fn raster(s: &mut String, fs: &StageCode, i: &Interface) -> Result<()> {
     } else {
         String::new()
     };
-    args.push_str(&buffers(i, true));
+    args.push_str(&entry_resources(i, true));
+    let fs_args = stage_run_args(i, Source::Fragment);
     writeln!(
         s,
         r#"}};
@@ -230,7 +316,7 @@ vertex Raster pf_geometry_fetch(device const uint *vertices [[buffer(1)]],
 fragment float4 pf_geometry_shade({}) {{
     fs::State s;
 {shade}
-    fs::run(s);
+    fs::run(s{fs_args});
     return {};
 }}"#,
         i.vertex.words,
@@ -257,9 +343,10 @@ pub(super) fn program(stages: &[StageCode], i: &Interface) -> Result<String> {
         } else {
             ""
         };
+        let res_params = stage_run_params(i, stage.info.stage);
         writeln!(
             s,
-            "inline void run(thread State& s{stream}) {{\n{}\n}}\n}}",
+            "inline void run(thread State& s{stream}{res_params}) {{\n{}\n}}\n}}",
             stage.body
         )
         .unwrap();

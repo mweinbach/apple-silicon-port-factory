@@ -9,8 +9,8 @@ use super::{
     *,
 };
 use naga::{
-    BinaryOperator as Bin, Expression as E, Handle, Literal, MathFunction as Math, Statement as St,
-    TypeInner as T,
+    ArraySize, AtomicFunction, BinaryOperator as Bin, Expression as E, Handle, ImageQuery, Literal,
+    MathFunction as Math, SampleLevel, Statement as St, TypeInner as T,
 };
 use spirv::StorageClass as S;
 use std::{
@@ -55,6 +55,7 @@ fn constant(m: &Module, h: Expr) -> Result<String> {
                 .map(|&c| constant(m, c))
                 .collect::<Result<_>>()?,
         ),
+        E::ZeroValue(ty) => Ok(format!("{}{{}}", m.ty(*ty)?)),
         _ => Err(unsupported("constant expression")),
     }
 }
@@ -65,6 +66,7 @@ enum Root {
     Input,
     Output,
     Resource,
+    Storage { slot: u32, writable: bool },
     Emit,
     End,
 }
@@ -72,6 +74,7 @@ enum Root {
 struct Place {
     root: Root,
     name: String,
+    byte_off: String,
     // Every logical field this access may select. The outer primitive
     // vertex axis uses [v]. A vector component reads its enclosing field.
     keys: Vec<String>,
@@ -179,6 +182,104 @@ impl Writer<'_> {
             }),
         }
     }
+    fn pointee_ty(&self, ptr: Expr) -> &T {
+        match *self.ty(ptr) {
+            T::Pointer { base, .. } => &self.m.ir.types[base].inner,
+            ref t => t,
+        }
+    }
+    fn const_u32(&self, h: Expr) -> Option<u32> {
+        let expr = match *self.expr(h) {
+            E::Constant(c) => &self.m.ir.global_expressions[self.m.ir.constants[c].init],
+            _ => self.expr(h),
+        };
+        match *expr {
+            E::Literal(Literal::U32(n)) => Some(n),
+            E::Literal(Literal::I32(n)) => Some(n as u32),
+            _ => None,
+        }
+    }
+    fn storage_step(&self, base: Expr, h: Option<Expr>, literal: Option<u32>) -> Result<String> {
+        let t = self.pointee_ty(base);
+        let fixed = literal.or_else(|| h.and_then(|x| self.const_u32(x)));
+        match *t {
+            T::Struct { ref members, .. } => {
+                let i = fixed
+                    .filter(|&i| (i as usize) < members.len())
+                    .ok_or_else(|| invalid("struct index"))?;
+                Ok(format!("{}u", members[i as usize].offset))
+            }
+            T::Array { stride, size, .. } => {
+                let idx = match (fixed, size) {
+                    (Some(i), ArraySize::Constant(n)) if i < n.get() => format!("{i}u"),
+                    (Some(_), ArraySize::Constant(_)) => {
+                        return Err(unsupported("out-of-range constant storage index"))
+                    }
+                    (Some(i), ArraySize::Dynamic) => format!("{i}u"),
+                    (None, ArraySize::Constant(n)) => format!(
+                        "metal::min(uint({}), {}u)",
+                        self.value(h.ok_or_else(|| invalid("index"))?)?,
+                        n.get() - 1
+                    ),
+                    (None, ArraySize::Dynamic) => {
+                        format!("uint({})", self.value(h.ok_or_else(|| invalid("index"))?)?)
+                    }
+                    _ => return Err(unsupported("unsupported storage array size")),
+                };
+                Ok(format!("({idx} * {stride}u)"))
+            }
+            T::Matrix { columns, .. } => {
+                let n = columns as u32;
+                let idx = match fixed {
+                    Some(i) if i < n => format!("{i}u"),
+                    Some(_) => return Err(unsupported("out-of-range matrix column")),
+                    None => format!(
+                        "metal::min(uint({}), {}u)",
+                        self.value(h.ok_or_else(|| invalid("index"))?)?,
+                        n - 1
+                    ),
+                };
+                Ok(format!("({idx} * 16u)"))
+            }
+            T::Vector { size, .. }
+            | T::ValuePointer {
+                size: Some(size), ..
+            } => {
+                let n = size as u32;
+                let idx = match fixed {
+                    Some(i) if i < n => format!("{i}u"),
+                    Some(_) => return Err(unsupported("out-of-range vector component")),
+                    None => format!(
+                        "metal::min(uint({}), {}u)",
+                        self.value(h.ok_or_else(|| invalid("index"))?)?,
+                        n - 1
+                    ),
+                };
+                Ok(format!("({idx} * 4u)"))
+            }
+            _ => Err(unsupported("storage index base")),
+        }
+    }
+    fn texture_slot(&self, h: Expr) -> Result<layout::TextureGlobal> {
+        let E::GlobalVariable(g) = *self.expr(h) else {
+            return Err(unsupported("indirect texture handle"));
+        };
+        self.layout
+            .texture_globals
+            .get(&g)
+            .copied()
+            .ok_or_else(|| unsupported("unknown texture handle"))
+    }
+    fn sampler_slot(&self, h: Expr) -> Result<u32> {
+        let E::GlobalVariable(g) = *self.expr(h) else {
+            return Err(unsupported("indirect sampler handle"));
+        };
+        self.layout
+            .sampler_globals
+            .get(&g)
+            .copied()
+            .ok_or_else(|| unsupported("unknown sampler handle"))
+    }
     fn place(&self, h: Expr) -> Result<Place> {
         match *self.expr(h) {
             E::LocalVariable(v) => {
@@ -187,10 +288,23 @@ impl Writer<'_> {
                     root: Root::Local,
                     keys: vec![name.clone()],
                     whole: true,
+                    byte_off: String::new(),
                     name,
                 })
             }
             E::GlobalVariable(g) => {
+                if let Some(&sg) = self.layout.storage_globals.get(&g) {
+                    return Ok(Place {
+                        root: Root::Storage {
+                            slot: sg.slot,
+                            writable: sg.writable,
+                        },
+                        name: format!("b{}", sg.slot),
+                        byte_off: "0u".into(),
+                        keys: vec![],
+                        whole: false,
+                    });
+                }
                 let var = id(&self.m.ir.global_variables[g].name)?;
                 let root = if var == self.m.emit {
                     Root::Emit
@@ -209,11 +323,29 @@ impl Writer<'_> {
                     root,
                     keys: vec![name.clone()],
                     whole: true,
+                    byte_off: String::new(),
                     name,
                 })
             }
             E::Access { base, .. } | E::AccessIndex { base, .. } => {
                 let mut p = self.place(base)?;
+                if matches!(p.root, Root::Storage { .. }) {
+                    let step = match *self.expr(h) {
+                        E::Access { index, .. } => self.storage_step(base, Some(index), None)?,
+                        E::AccessIndex { index, .. } => {
+                            self.storage_step(base, None, Some(index))?
+                        }
+                        _ => unreachable!(),
+                    };
+                    if step != "0u" {
+                        p.byte_off = if p.byte_off == "0u" {
+                            step
+                        } else {
+                            format!("({} + {step})", p.byte_off)
+                        };
+                    }
+                    return Ok(p);
+                }
                 let index = match *self.expr(h) {
                     E::Access { index, .. } => self.index(base, Some(index), None)?,
                     E::AccessIndex { index, .. } => self.index(base, None, Some(index))?,
@@ -274,6 +406,31 @@ impl Writer<'_> {
                     return Ok(None);
                 }
             }
+            Root::Storage { slot, writable } => {
+                if let T::Atomic(s) = *self.pointee_ty(ptr) {
+                    if !writable {
+                        return Err(unsupported("atomic load from read-only storage buffer"));
+                    }
+                    let aty = if s == naga::Scalar::I32 {
+                        "metal::atomic_int"
+                    } else if s == naga::Scalar::U32 {
+                        "metal::atomic_uint"
+                    } else {
+                        return Err(unsupported("non-32-bit atomic load"));
+                    };
+                    return Ok(Some(format!(
+                        "metal::atomic_load_explicit(reinterpret_cast<device {aty}*>(b{slot} + (({0}) >> 2u)), metal::memory_order_relaxed)",
+                        p.byte_off
+                    )));
+                }
+                let (scalar, lanes) = layout::vector_of(self.ty(h))?;
+                return Ok(Some(layout::read_words(
+                    &format!("b{slot}"),
+                    &format!("(({}) >> 2u)", p.byte_off),
+                    scalar,
+                    lanes,
+                )));
+            }
             Root::Local if !written.contains(&p.keys[0]) => {
                 return Err(unsupported("read of uninitialized local"))
             }
@@ -284,12 +441,101 @@ impl Writer<'_> {
     }
 
     fn expression(&mut self, h: Expr, written: &Written) -> Result<Option<String>> {
-        if matches!(self.ty(h), T::Pointer { .. } | T::ValuePointer { .. }) {
+        if matches!(
+            self.ty(h),
+            T::Pointer { .. } | T::ValuePointer { .. } | T::Image { .. } | T::Sampler { .. }
+        ) {
             return Ok(None);
         }
         let v = |x| self.value(x);
         let text = match self.expr(h) {
             E::Load { pointer } => return self.load(h, *pointer, written),
+            E::ZeroValue(ty) => format!("{}{{}}", self.m.ty(*ty)?),
+            E::Select {
+                condition,
+                accept,
+                reject,
+            } => format!(
+                "metal::select({}, {}, {})",
+                v(*reject)?,
+                v(*accept)?,
+                v(*condition)?
+            ),
+            E::ImageSample {
+                image,
+                sampler,
+                gather: None,
+                coordinate,
+                array_index: None,
+                offset,
+                level,
+                depth_ref: None,
+                ..
+            } => {
+                let tg = self.texture_slot(*image)?;
+                let smp = self.sampler_slot(*sampler)?;
+                if tg.access != TextureAccess::Sample {
+                    return Err(unsupported("sampling a non-sampled texture"));
+                }
+                let mut args = format!("smp{smp}, {}", v(*coordinate)?);
+                match *level {
+                    SampleLevel::Auto => {
+                        if self.m.stage.stage != Source::Fragment {
+                            return Err(unsupported(
+                                "implicit LOD texture sample is only supported in fragment stage",
+                            ));
+                        }
+                    }
+                    SampleLevel::Zero => args.push_str(", metal::level(0.0f)"),
+                    SampleLevel::Exact(e) => write!(args, ", metal::level({})", v(e)?).unwrap(),
+                    SampleLevel::Bias(e) => {
+                        if self.m.stage.stage != Source::Fragment {
+                            return Err(unsupported(
+                                "biased texture sample is only supported in fragment stage",
+                            ));
+                        }
+                        write!(args, ", metal::bias({})", v(e)?).unwrap();
+                    }
+                    SampleLevel::Gradient { x, y } => {
+                        write!(args, ", metal::gradient2d({}, {})", v(x)?, v(y)?).unwrap();
+                    }
+                }
+                if let Some(off) = offset {
+                    write!(args, ", int2({})", v(*off)?).unwrap();
+                }
+                format!("t{}.sample({args})", tg.slot)
+            }
+            E::ImageLoad {
+                image,
+                coordinate,
+                array_index: None,
+                sample: None,
+                level,
+            } => {
+                let tg = self.texture_slot(*image)?;
+                if tg.access == TextureAccess::Write {
+                    return Err(unsupported("read from write-only storage image"));
+                }
+                if let Some(l) = level {
+                    format!("t{}.read(uint2({}), uint({}))", tg.slot, v(*coordinate)?, v(*l)?)
+                } else {
+                    format!("t{}.read(uint2({}))", tg.slot, v(*coordinate)?)
+                }
+            }
+            E::ImageQuery { image, query } => {
+                let tg = self.texture_slot(*image)?;
+                match query {
+                    ImageQuery::Size { level: Some(l) } => {
+                        let lv = v(*l)?;
+                        format!("uint2(t{0}.get_width(uint({lv})), t{0}.get_height(uint({lv})))", tg.slot)
+                    }
+                    ImageQuery::Size { level: None } => {
+                        format!("uint2(t{0}.get_width(), t{0}.get_height())", tg.slot)
+                    }
+                    ImageQuery::NumLevels => format!("t{}.get_num_mip_levels()", tg.slot),
+                    _ => return Err(unsupported("image query")),
+                }
+            }
             E::Compose { ty, components } => construct(
                 self.m,
                 *ty,
@@ -325,7 +571,7 @@ impl Writer<'_> {
                 let op = match op {
                     naga::UnaryOperator::Negate => "-",
                     naga::UnaryOperator::LogicalNot => "!",
-                    _ => return Err(unsupported("unary op")),
+                    naga::UnaryOperator::BitwiseNot => "~",
                 };
                 format!("{op}({})", v(*expr)?)
             }
@@ -335,6 +581,7 @@ impl Writer<'_> {
                     Bin::Subtract => "-",
                     Bin::Multiply => "*",
                     Bin::Divide => "/",
+                    Bin::Modulo => "%",
                     Bin::Equal => "==",
                     Bin::NotEqual => "!=",
                     Bin::Less => "<",
@@ -344,7 +591,10 @@ impl Writer<'_> {
                     Bin::And => "&",
                     Bin::InclusiveOr => "|",
                     Bin::ExclusiveOr => "^",
-                    _ => return Err(unsupported(format!("binary {op:?}"))),
+                    Bin::LogicalAnd => "&&",
+                    Bin::LogicalOr => "||",
+                    Bin::ShiftLeft => "<<",
+                    Bin::ShiftRight => ">>",
                 };
                 let (a, b) = (v(*left)?, v(*right)?);
                 // SPIR-V integer arithmetic wraps. Avoid signed C++ overflow.
@@ -361,11 +611,18 @@ impl Writer<'_> {
                 fun,
                 arg,
                 arg1,
-                arg2: None,
+                arg2,
                 arg3: None,
             } => {
                 let f = match fun {
                     Math::Abs => "abs",
+                    Math::Min => "min",
+                    Math::Max => "max",
+                    Math::Clamp => "clamp",
+                    Math::Mix => "mix",
+                    Math::Floor => "floor",
+                    Math::Ceil => "ceil",
+                    Math::Sqrt => "precise::sqrt",
                     Math::Sin => "precise::sin",
                     Math::Cos => "precise::cos",
                     Math::Normalize => "precise::normalize",
@@ -378,6 +635,9 @@ impl Writer<'_> {
                 let mut args = v(*arg)?;
                 if let Some(b) = arg1 {
                     write!(args, ", {}", v(*b)?).unwrap();
+                }
+                if let Some(c) = arg2 {
+                    write!(args, ", {}", v(*c)?).unwrap();
                 }
                 format!("{f}({args})")
             }
@@ -439,6 +699,47 @@ impl Writer<'_> {
                     return Ok(());
                 }
             }
+            Root::Storage { slot, writable } => {
+                if !writable {
+                    return Err(unsupported("store to read-only storage buffer"));
+                }
+                let rhs = self.value(value)?;
+                if let T::Atomic(s) = *self.pointee_ty(ptr) {
+                    let aty = if s == naga::Scalar::I32 {
+                        "metal::atomic_int"
+                    } else if s == naga::Scalar::U32 {
+                        "metal::atomic_uint"
+                    } else {
+                        return Err(unsupported("non-32-bit atomic store"));
+                    };
+                    writeln!(
+                        code,
+                        "  metal::atomic_store_explicit(reinterpret_cast<device {aty}*>(b{slot} + (({0}) >> 2u)), {rhs}, metal::memory_order_relaxed);",
+                        p.byte_off
+                    )
+                    .unwrap();
+                    return Ok(());
+                }
+                let (scalar, lanes) = layout::vector_of(self.ty(value))?;
+                if lanes == 1 {
+                    writeln!(code, "  b{slot}[(({}) >> 2u)] = as_type<uint>({rhs});", p.byte_off)
+                        .unwrap();
+                } else {
+                    writeln!(
+                        code,
+                        "  {{ uint pf_wo = ({}) >> 2u; {} pf_sv = {rhs};",
+                        p.byte_off,
+                        scalar.msl(lanes)
+                    )
+                    .unwrap();
+                    for c in 0..lanes {
+                        writeln!(code, "    b{slot}[pf_wo + {c}u] = as_type<uint>(pf_sv[{c}]);")
+                            .unwrap();
+                    }
+                    code.push_str("  }\n");
+                }
+                return Ok(());
+            }
             Root::Local if p.whole => {
                 written.insert(p.keys[0].clone());
             }
@@ -479,6 +780,102 @@ impl Writer<'_> {
                     }
                 }
                 St::Store { pointer, value } => self.store(code, *pointer, *value, &mut written)?,
+                St::ImageStore {
+                    image,
+                    coordinate,
+                    array_index: None,
+                    value,
+                } => {
+                    let tg = self.texture_slot(*image)?;
+                    if !tg.access.is_writable() {
+                        return Err(unsupported("write to read-only texture"));
+                    }
+                    writeln!(
+                        code,
+                        "  t{}.write({}, uint2({}));",
+                        tg.slot,
+                        self.value(*value)?,
+                        self.value(*coordinate)?
+                    )
+                    .unwrap();
+                }
+                St::Atomic {
+                    pointer,
+                    fun,
+                    value,
+                    result,
+                } => {
+                    let p = self.place(*pointer)?;
+                    let Root::Storage { slot, writable } = p.root else {
+                        return Err(unsupported("atomic on non-storage pointer"));
+                    };
+                    if !writable {
+                        return Err(unsupported("atomic on read-only storage buffer"));
+                    }
+                    let (aty, sty) = match self.ty(*value).scalar_kind() {
+                        Some(naga::ScalarKind::Sint) => ("metal::atomic_int", "int"),
+                        Some(naga::ScalarKind::Uint) => ("metal::atomic_uint", "uint"),
+                        _ => return Err(unsupported("atomic requires 32-bit integer")),
+                    };
+                    let ptr_expr = format!(
+                        "reinterpret_cast<device {aty}*>(b{slot} + (({}) >> 2u))",
+                        p.byte_off
+                    );
+                    let val_expr = self.value(*value)?;
+                    if let Some(r) = result {
+                        writeln!(self.declarations, "  {} e{};", self.type_name(*r)?, r.index())
+                            .unwrap();
+                    }
+                    match fun {
+                        AtomicFunction::Exchange { compare: Some(cmp) } => {
+                            let cmp_expr = self.value(*cmp)?;
+                            if let Some(r) = result {
+                                writeln!(
+                                    code,
+                                    "  {{ {sty} pf_exp = {cmp_expr}; bool pf_ok = metal::atomic_compare_exchange_weak_explicit({ptr_expr}, &pf_exp, {val_expr}, metal::memory_order_relaxed, metal::memory_order_relaxed); e{} = {{ pf_exp, pf_ok }}; }}",
+                                    r.index()
+                                )
+                                .unwrap();
+                            } else {
+                                writeln!(
+                                    code,
+                                    "  {{ {sty} pf_exp = {cmp_expr}; (void)metal::atomic_compare_exchange_weak_explicit({ptr_expr}, &pf_exp, {val_expr}, metal::memory_order_relaxed, metal::memory_order_relaxed); }}"
+                                )
+                                .unwrap();
+                            }
+                        }
+                        AtomicFunction::Exchange { compare: None } => {
+                            let call = format!(
+                                "metal::atomic_exchange_explicit({ptr_expr}, {val_expr}, metal::memory_order_relaxed)"
+                            );
+                            if let Some(r) = result {
+                                writeln!(code, "  e{} = {call};", r.index()).unwrap();
+                            } else {
+                                writeln!(code, "  (void){call};").unwrap();
+                            }
+                        }
+                        _ => {
+                            let name = match fun {
+                                AtomicFunction::Add => "atomic_fetch_add_explicit",
+                                AtomicFunction::Subtract => "atomic_fetch_sub_explicit",
+                                AtomicFunction::And => "atomic_fetch_and_explicit",
+                                AtomicFunction::ExclusiveOr => "atomic_fetch_xor_explicit",
+                                AtomicFunction::InclusiveOr => "atomic_fetch_or_explicit",
+                                AtomicFunction::Min => "atomic_fetch_min_explicit",
+                                AtomicFunction::Max => "atomic_fetch_max_explicit",
+                                AtomicFunction::Exchange { .. } => unreachable!(),
+                            };
+                            let call = format!(
+                                "metal::{name}({ptr_expr}, {val_expr}, metal::memory_order_relaxed)"
+                            );
+                            if let Some(r) = result {
+                                writeln!(code, "  e{} = {call};", r.index()).unwrap();
+                            } else {
+                                writeln!(code, "  (void){call};").unwrap();
+                            }
+                        }
+                    }
+                }
                 St::Block(b) => match self.block(code, b, written)? {
                     Some(w) => written = w,
                     None => return Ok(None),

@@ -82,8 +82,17 @@ pub struct Groups {
 /// hit. Use [translate_groups] for shared stages or omitted closest-hit.
 /// A lone self-contained non-raygen stage uses the invocation buffer ABI.
 pub fn translate(stages: &[Stage<'_>]) -> Result<Translation> {
+    translate_with_depth(stages, MAX_DEPTH)
+}
+
+/// Like [`translate`], specializing the recursion-depth bound (`0..=MAX_EXTENDED_DEPTH`).
+pub fn translate_with_depth(stages: &[Stage<'_>], max_depth: u32) -> Result<Translation> {
+    ensure(
+        max_depth <= MAX_EXTENDED_DEPTH,
+        "ray recursion depth exceeds supported maximum",
+    )?;
     let groups = positional_groups(&stages.iter().map(|s| s.model).collect::<Vec<_>>())?;
-    compile(stages, groups.as_ref(), MAX_DEPTH)
+    compile(stages, groups.as_ref(), max_depth)
 }
 
 pub(crate) fn positional_groups(models: &[Option<Model>]) -> Result<Option<Groups>> {

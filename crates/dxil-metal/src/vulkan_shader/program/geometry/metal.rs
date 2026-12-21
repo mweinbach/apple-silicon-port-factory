@@ -78,6 +78,7 @@ pub fn link(
 pub struct Bound<'a> {
     pipelines: &'a Pipelines,
     buffers: &'a [Retained<Obj<dyn MTLBuffer>>],
+    textures: &'a [Retained<Obj<dyn MTLTexture>>],
     table: Retained<Obj<dyn MTL4ArgumentTable>>,
     threads: u32,
 }
@@ -92,12 +93,34 @@ impl Pipelines {
         primitives: u32,
         buffers: &'a [Retained<Obj<dyn MTLBuffer>>],
     ) -> Result<Bound<'a>> {
+        if !self.interface.textures.is_empty() || !self.interface.samplers.is_empty() {
+            return Err(unsupported(
+                "use bind_resources for geometry programs with textures or samplers",
+            ));
+        }
+        self.bind_resources(primitives, buffers, &[], &[])
+    }
+
+    pub fn bind_resources<'a>(
+        &'a self,
+        primitives: u32,
+        buffers: &'a [Retained<Obj<dyn MTLBuffer>>],
+        textures: &'a [Retained<Obj<dyn MTLTexture>>],
+        samplers: &'a [Retained<Obj<dyn MTLSamplerState>>],
+    ) -> Result<Bound<'a>> {
         let device = self.compute.device();
         let plan = self.interface.plan(primitives)?;
         let lengths: Vec<_> = buffers.iter().map(|b| b.length() as u64).collect();
         plan.check_lengths(&lengths, device.maxBufferLength() as u64)?;
+        if textures.len() != self.interface.textures.len()
+            || samplers.len() != self.interface.samplers.len()
+        {
+            return Err(invalid("texture or sampler count mismatch"));
+        }
         let d = MTL4ArgumentTableDescriptor::new();
         d.setMaxBufferBindCount(buffers.len());
+        d.setMaxTextureBindCount(textures.len());
+        d.setMaxSamplerStateBindCount(samplers.len());
         let table = device
             .newArgumentTableWithDescriptor_error(&d)
             .map_err(|e| unsupported(format!("argument table: {e}")))?;
@@ -123,9 +146,29 @@ impl Pipelines {
                 table.setAddress_atIndex(start, slot);
             }
         }
+        for (spec, tex) in self.interface.textures.iter().zip(textures) {
+            if tex.device().registryID() != device.registryID()
+                || tex.textureType() != MTLTextureType::Type2D
+                || tex.sampleCount() != 1
+                || (spec.access.is_writable() && !tex.usage().contains(MTLTextureUsage::ShaderWrite))
+                || (spec.access != TextureAccess::Write
+                    && !(tex.usage().is_empty() || tex.usage().contains(MTLTextureUsage::ShaderRead)))
+            {
+                return Err(invalid("wrong device, kind or usage for geometry texture"));
+            }
+            unsafe {
+                table.setTexture_atIndex(tex.gpuResourceID(), spec.slot as usize);
+            }
+        }
+        for (spec, smp) in self.interface.samplers.iter().zip(samplers) {
+            unsafe {
+                table.setSamplerState_atIndex(smp.gpuResourceID(), spec.slot as usize);
+            }
+        }
         Ok(Bound {
             pipelines: self,
             buffers,
+            textures,
             table,
             threads: plan.threads,
         })
@@ -136,6 +179,9 @@ impl Bound<'_> {
     pub fn add_residency(&self, set: &Obj<dyn MTLResidencySet>) {
         for b in self.buffers {
             set.addAllocation(Obj::from_ref(&**b));
+        }
+        for t in self.textures {
+            set.addAllocation(Obj::from_ref(&**t));
         }
     }
 

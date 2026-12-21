@@ -308,7 +308,8 @@ fn depth(gpu: &Gpu, p: &Program) {
     let (status, actual) = run(&[1, 2, 3]);
     status.unwrap();
     assert_eq!(actual, [2, 8, 28]);
-    fault(run(&[4]).0, 8);
+    run(&[ray::MAX_DEPTH]).0.unwrap();
+    fault(run(&[ray::MAX_DEPTH + 1]).0, 8);
     let b = gpu.buffer(&[1, 2]);
     let launch = || ray::Launch {
         grid: [2, 1, 1],

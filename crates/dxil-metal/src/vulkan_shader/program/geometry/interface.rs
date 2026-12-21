@@ -163,8 +163,138 @@ pub struct StageInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Resource {
-    Uniform { set: u32, binding: u32 },
+    Uniform {
+        set: u32,
+        binding: u32,
+    },
+    Storage {
+        set: u32,
+        binding: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        writable: bool,
+    },
     Push,
+}
+
+impl Resource {
+    pub(super) fn key(self) -> (u8, u32, u32) {
+        match self {
+            Self::Uniform { set, binding } => (0, set, binding),
+            Self::Storage { set, binding, .. } => (1, set, binding),
+            Self::Push => (2, 0, 0),
+        }
+    }
+
+    pub(super) fn descriptor(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Uniform { set, binding } | Self::Storage { set, binding, .. } => {
+                Some((set, binding))
+            }
+            Self::Push => None,
+        }
+    }
+
+    pub fn is_storage(self) -> bool {
+        matches!(self, Self::Storage { .. })
+    }
+
+    pub fn is_writable(self) -> bool {
+        matches!(self, Self::Storage { writable: true, .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextureKind {
+    Sampled2dFloat,
+    Sampled2dUint,
+    Sampled2dSint,
+    Storage2dFloat,
+    Storage2dUint,
+    Storage2dSint,
+}
+
+impl TextureKind {
+    pub fn is_storage(self) -> bool {
+        matches!(
+            self,
+            Self::Storage2dFloat | Self::Storage2dUint | Self::Storage2dSint
+        )
+    }
+
+    pub(super) fn msl_scalar(self) -> &'static str {
+        match self {
+            Self::Sampled2dFloat | Self::Storage2dFloat => "float",
+            Self::Sampled2dUint | Self::Storage2dUint => "uint",
+            Self::Sampled2dSint | Self::Storage2dSint => "int",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextureAccess {
+    Sample,
+    Read,
+    Write,
+    ReadWrite,
+}
+
+impl TextureAccess {
+    pub fn is_writable(self) -> bool {
+        matches!(self, Self::Write | Self::ReadWrite)
+    }
+
+    pub(super) fn merge(self, other: Self) -> Result<Self> {
+        match (self, other) {
+            (a, b) if a == b => Ok(a),
+            (Self::Read, Self::Write)
+            | (Self::Write, Self::Read)
+            | (Self::ReadWrite, Self::Read | Self::Write)
+            | (Self::Read | Self::Write, Self::ReadWrite) => Ok(Self::ReadWrite),
+            _ => Err(unsupported("incompatible texture access across stages")),
+        }
+    }
+
+    pub(super) fn msl(self) -> &'static str {
+        match self {
+            Self::Sample => "access::sample",
+            Self::Read => "access::read",
+            Self::Write => "access::write",
+            Self::ReadWrite => "access::read_write",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextureBinding {
+    pub slot: u32,
+    pub set: u32,
+    pub binding: u32,
+    pub kind: TextureKind,
+    pub access: TextureAccess,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub combined: bool,
+    pub stages: Vec<Source>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SamplerBinding {
+    pub slot: u32,
+    pub set: u32,
+    pub binding: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub combined: bool,
+    pub stages: Vec<Source>,
+}
+
+#[derive(Default)]
+pub(super) struct Resources {
+    pub bindings: Vec<Binding>,
+    pub textures: Vec<TextureBinding>,
+    pub samplers: Vec<SamplerBinding>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +323,8 @@ pub struct Binding {
     /// Copy the Vulkan bytes at the final bound offset, including layout
     /// gaps. The common push image starts at Vulkan offset zero.
     pub min_bytes: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub runtime_array: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +363,10 @@ pub struct Interface {
     pub modes: Modes,
     pub stages: Vec<StageInfo>,
     pub bindings: Vec<Binding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub textures: Vec<TextureBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub samplers: Vec<SamplerBinding>,
     pub input: Record,
     pub vertex: Record,
     pub indices_per_invocation: u32,
@@ -271,7 +407,7 @@ impl Interface {
     pub(super) fn new(
         modes: Modes,
         stages: Vec<StageInfo>,
-        bindings: Vec<Binding>,
+        resources: Resources,
     ) -> Result<Self> {
         let gs = stages
             .iter()
@@ -287,9 +423,11 @@ impl Interface {
         }
         if !(1..=32).contains(&modes.invocations)
             || !(1..=256).contains(&modes.max_vertices)
-            || bindings.len() > 27
+            || resources.bindings.len() > 27
+            || resources.textures.len() > 128
+            || resources.samplers.len() > 16
         {
-            return Err(unsupported("invocation, vertex or buffer limit"));
+            return Err(unsupported("invocation, vertex or resource limit"));
         }
         let width = modes.output.arity();
         let input = Record::pack(0, &stages[0].inputs);
@@ -300,7 +438,9 @@ impl Interface {
             template_sha256: String::new(),
             modes,
             stages,
-            bindings,
+            bindings: resources.bindings,
+            textures: resources.textures,
+            samplers: resources.samplers,
             input,
             vertex,
             indices_per_invocation: (width * modes.max_vertices.saturating_sub(width - 1)).max(1),
@@ -358,13 +498,22 @@ impl Interface {
             }
         }
         let mut resources = BTreeSet::new();
+        let mut buf_descs = BTreeSet::new();
         for binding in &this.bindings {
+            let max_block = if binding.resource.is_storage() {
+                1u32 << 28
+            } else {
+                65536
+            };
+            if binding.runtime_array && !binding.resource.is_storage() {
+                return Err(invalid("runtime array requires storage buffer"));
+            }
             let mut stages = BTreeSet::new();
-            let mut end = 0;
+            let mut end = 0u32;
             for view in &binding.views {
                 if !stages.insert(view.stage)
                     || !this.stages.iter().any(|s| s.stage == view.stage)
-                    || view.fields.is_empty()
+                    || (view.fields.is_empty() && !binding.runtime_array)
                 {
                     return Err(invalid("invalid block view"));
                 }
@@ -372,18 +521,69 @@ impl Interface {
                     if f.member.is_empty()
                         || !(1..=4).contains(&f.lanes)
                         || !f.offset_bytes.is_multiple_of(4)
-                        || f.offset_bytes > 65536 - 4 * f.lanes
+                        || f.offset_bytes > max_block - 4 * f.lanes
                     {
                         return Err(invalid("invalid block field"));
                     }
                     end = end.max(f.offset_bytes + 4 * f.lanes);
                 }
             }
-            if !resources.insert(binding.resource) || end == 0 || end != binding.min_bytes {
+            if !resources.insert(binding.resource.key())
+                || binding
+                    .resource
+                    .descriptor()
+                    .is_some_and(|d| !buf_descs.insert(d))
+            {
+                return Err(invalid("invalid or aliased buffer resource"));
+            }
+            let bytes_ok = if binding.runtime_array {
+                binding.min_bytes >= end.max(4) && binding.min_bytes <= max_block
+            } else {
+                end != 0 && end == binding.min_bytes
+            };
+            if !bytes_ok {
                 return Err(invalid("invalid resource or block extent"));
             }
         }
-        let mut expected = Self::new(this.modes, this.stages.clone(), this.bindings.clone())?;
+        let mut tex_descs = BTreeSet::new();
+        for (i, t) in this.textures.iter().enumerate() {
+            if t.slot as usize != i
+                || t.slot >= 128
+                || t.stages.is_empty()
+                || t.stages
+                    .iter()
+                    .any(|st| !this.stages.iter().any(|s| s.stage == *st))
+                || buf_descs.contains(&(t.set, t.binding))
+                || !tex_descs.insert((t.set, t.binding))
+                || (t.kind.is_storage() && t.access == TextureAccess::Sample)
+                || (!t.kind.is_storage() && t.access != TextureAccess::Sample)
+            {
+                return Err(invalid("invalid texture binding"));
+            }
+        }
+        let mut smp_descs = BTreeSet::new();
+        for (i, s) in this.samplers.iter().enumerate() {
+            if s.slot as usize != i
+                || s.slot >= 16
+                || s.stages.is_empty()
+                || s.stages
+                    .iter()
+                    .any(|st| !this.stages.iter().any(|x| x.stage == *st))
+                || buf_descs.contains(&(s.set, s.binding))
+                || !smp_descs.insert((s.set, s.binding))
+            {
+                return Err(invalid("invalid sampler binding"));
+            }
+        }
+        let mut expected = Self::new(
+            this.modes,
+            this.stages.clone(),
+            Resources {
+                bindings: this.bindings.clone(),
+                textures: this.textures.clone(),
+                samplers: this.samplers.clone(),
+            },
+        )?;
         check_digest(&this.template_sha256).map_err(|e| invalid(e.to_string()))?;
         expected.template_sha256.clone_from(&this.template_sha256);
         this.plan(1)?;

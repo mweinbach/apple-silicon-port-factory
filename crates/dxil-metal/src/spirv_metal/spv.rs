@@ -4,7 +4,7 @@
 
 pub(super) mod arithmetic;
 pub(super) mod barycentric;
-pub(super) mod combined;
+pub(crate) mod combined;
 mod derivatives;
 pub(super) mod edit;
 pub(super) mod exchange;

@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default, Clone, Copy)]
 pub(super) struct Attr {
     pub block: bool,
+    pub buffer_block: bool,
     pub location: Option<u32>,
     pub builtin: Option<BuiltIn>,
     pub interpolation: Option<Interpolation>,
@@ -32,6 +33,7 @@ pub(super) struct Module {
     pub modes: Option<Modes>,
     pub attrs: BTreeMap<(u32, Option<u32>), Attr>,
     pub storage: BTreeMap<u32, S>,
+    pub split: crate::spirv_metal::SplitBindings,
     pub emit: u32,
     pub end: u32,
 }
@@ -157,12 +159,21 @@ impl Decorations {
                 self.spec.insert(target, *n);
             }
             (Some(D::Block), []) if member.is_none() => a.block = true,
+            (Some(D::BufferBlock), []) if member.is_none() => {
+                a.block = true;
+                a.buffer_block = true;
+                return Ok(true);
+            }
+            (Some(D::NonWritable | D::NonReadable | D::Coherent | D::Restrict), []) => {
+                return Ok(true)
+            }
+            (Some(D::RelaxedPrecision), []) => return Ok(false),
             (Some(D::DescriptorSet | D::Binding), [_]) if member.is_none() => return Ok(true),
-            (Some(D::Offset), [n]) if member.is_some() && *n <= 65536 && n % 4 == 0 => {
+            (Some(D::Offset), [n]) if member.is_some() && *n <= (1 << 28) && n % 4 == 0 => {
                 return Ok(true)
             }
             (Some(D::ArrayStride), [n])
-                if member.is_none() && (4..=65536).contains(n) && n % 4 == 0 =>
+                if member.is_none() && (4..=(1 << 28)).contains(n) && n % 4 == 0 =>
             {
                 return Ok(true)
             }
@@ -180,34 +191,61 @@ impl Decorations {
     }
 }
 
-// Check shape before import. In particular never lose memory operands,
-// decoration constraints, multiple streams, storage effects or a helper body.
-fn value_op(op: Op, args: &[u32], glsl: Option<u32>) -> bool {
+// Check shape before import. In particular never lose volatile memory operands,
+// decoration constraints, multiple streams or a helper body.
+fn value_op(op: Op, args: &[u32], glsl: Option<u32>, source: Source) -> bool {
     use Op::*;
     match (op, args) {
         (AccessChain | InBoundsAccessChain | CompositeExtract, [_, _, _, _, ..])
-        | (CompositeConstruct, [_, _, _, ..]) => true,
+        | (CompositeConstruct, [_, _, _, ..])
+        | (CompositeInsert, [_, _, _, _, _, ..]) => true,
         (VectorShuffle, [_, _, _, _, lanes @ ..]) => {
             (2..=4).contains(&lanes.len()) && !lanes.contains(&u32::MAX)
         }
+        (Load, [_, _, _]) => true,
+        (Load, [_, _, _, mask, ..]) => *mask & spirv::MemoryAccess::VOLATILE.bits() == 0,
         (
-            Load | CopyObject | Transpose | FNegate | ConvertSToF | ConvertUToF | Bitcast,
+            CopyObject | Transpose | FNegate | SNegate | LogicalNot | Not | ConvertSToF
+            | ConvertUToF | ConvertFToS | ConvertFToU | Bitcast | ImageQuerySize,
             [_, _, _],
         ) => true,
         (
-            FAdd | FSub | FMul | FDiv | IAdd | ISub | IMul | VectorTimesScalar | MatrixTimesScalar
-            | VectorTimesMatrix | MatrixTimesVector | MatrixTimesMatrix | Dot | IEqual | INotEqual
-            | SLessThan | SLessThanEqual | SGreaterThan | SGreaterThanEqual | ULessThan
-            | ULessThanEqual | UGreaterThan | UGreaterThanEqual | BitwiseAnd | BitwiseOr
-            | BitwiseXor,
+            FAdd | FSub | FMul | FDiv | IAdd | ISub | IMul | UDiv | SDiv | UMod
+            | ShiftLeftLogical | ShiftRightLogical | ShiftRightArithmetic | VectorTimesScalar
+            | MatrixTimesScalar | VectorTimesMatrix | MatrixTimesVector | MatrixTimesMatrix | Dot
+            | IEqual | INotEqual | SLessThan | SLessThanEqual | SGreaterThan | SGreaterThanEqual
+            | ULessThan | ULessThanEqual | UGreaterThan | UGreaterThanEqual | FOrdEqual
+            | FOrdNotEqual | FOrdLessThan | FOrdLessThanEqual | FOrdGreaterThan
+            | FOrdGreaterThanEqual | LogicalAnd | LogicalOr | BitwiseAnd | BitwiseOr | BitwiseXor
+            | SampledImage | ImageQuerySizeLod,
             [_, _, _, _],
         ) => true,
+        (Select, [_, _, _, _, _]) => true,
+        (ImageSampleExplicitLod | ImageFetch | ImageRead, [_, _, _, _, ..]) => true,
+        (ImageSampleImplicitLod, [_, _, _, _, ..]) if source == super::Source::Fragment => true,
+        (AtomicLoad | AtomicIIncrement | AtomicIDecrement, [_, _, _, _, _]) => true,
+        (
+            AtomicExchange | AtomicIAdd | AtomicISub | AtomicSMin | AtomicUMin | AtomicSMax
+            | AtomicUMax | AtomicAnd | AtomicOr | AtomicXor,
+            [_, _, _, _, _, _],
+        ) => true,
+        (AtomicCompareExchange, [_, _, _, _, _, _, _, _]) => true,
         (ExtInst, [_, _, set, op, rest @ ..]) if Some(*set) == glsl => matches!(
             (G::from_u32(*op), rest),
             (
-                Some(G::FAbs | G::Sin | G::Cos | G::MatrixInverse | G::Normalize),
-                [_]
-            ) | (Some(G::Cross), [_, _])
+                Some(
+                    G::FAbs
+                        | G::Sin
+                        | G::Cos
+                        | G::Floor
+                        | G::Ceil
+                        | G::Sqrt
+                        | G::MatrixInverse
+                        | G::Normalize
+                ),
+                [_],
+            ) | (Some(G::Cross | G::FMin | G::FMax | G::SMin | G::SMax | G::UMin | G::UMax), [_, _])
+                | (Some(G::FClamp | G::FMix | G::UClamp | G::SClamp), [_, _, _])
         ),
         _ => false,
     }
@@ -219,6 +257,7 @@ fn class(raw: u32) -> Result<S> {
             s @ (S::Input
             | S::Output
             | S::Uniform
+            | S::StorageBuffer
             | S::PushConstant
             | S::UniformConstant
             | S::Function),
@@ -267,10 +306,11 @@ pub(super) fn read(stage: Stage<'_>) -> Result<Module> {
     header[3] = bound + 5;
     put(&mut header, Op::Capability, &[Capability::Shader as u32]);
     let (mut names, mut annotations, mut declarations, mut body) = (vec![], vec![], vec![], vec![]);
-    let (mut storage, mut sizes, mut constants) = (
+    let (mut storage, mut sizes, mut constants, mut scalars) = (
         BTreeMap::new(),
         BTreeMap::<u32, (u64, u32)>::new(),
         BTreeMap::new(),
+        BTreeMap::<u32, Scalar>::new(),
     );
     let (mut decorations, mut execution) = (Decorations::default(), Execution::default());
     let (mut memory, mut capability, mut function, mut done) = (false, false, false, false);
@@ -304,11 +344,15 @@ pub(super) fn read(stage: Stage<'_>) -> Result<Module> {
                 (Op::Variable, [_, id, s]) if *s == S::Function as u32 => define(*id)?,
                 (Op::Label, [id]) => define(*id)?,
                 (Op::Store, [_, _])
+                | (Op::ImageWrite, [_, _, _, ..])
+                | (Op::AtomicStore, [_, _, _, _])
                 | (Op::Branch, [_])
                 | (Op::BranchConditional, [_, _, _])
                 | (Op::SelectionMerge, [_, 0])
                 | (Op::LoopMerge, [_, _, 0])
                 | (Op::Return, []) => {}
+                (Op::Store, [_, _, mask, ..])
+                    if *mask & spirv::MemoryAccess::VOLATILE.bits() == 0 => {}
                 (Op::EmitVertex | Op::EndPrimitive, []) if source == Source::Geometry => {
                     put(
                         &mut body,
@@ -318,7 +362,7 @@ pub(super) fn read(stage: Stage<'_>) -> Result<Module> {
                     continue;
                 }
                 (Op::FunctionEnd, []) => done = true,
-                _ if value_op(op, a, glsl) => define(a[1])?,
+                _ if value_op(op, a, glsl, source) => define(a[1])?,
                 _ => return Err(unsupported(format!("body Op{op:?} or operands"))),
             }
             body.extend_from_slice(i.words);
@@ -329,6 +373,16 @@ pub(super) fn read(stage: Stage<'_>) -> Result<Module> {
                 Some(Capability::Shader) => capability |= source != Source::Geometry,
                 Some(Capability::Geometry) if source == Source::Geometry => capability = true,
                 Some(Capability::GeometryPointSize) if source == Source::Geometry => {}
+                Some(Capability::StorageImageExtendedFormats | Capability::ImageQuery) => {
+                    header.extend_from_slice(i.words);
+                }
+                // Formatless 2D storage images are rewritten to concrete scalar-class
+                // carrier formats before handing the module to Naga, so strip the
+                // capability words that Naga rejects.
+                Some(
+                    Capability::StorageImageReadWithoutFormat
+                    | Capability::StorageImageWriteWithoutFormat,
+                ) => {}
                 _ => return Err(unsupported(format!("capability {v}"))),
             },
             (Op::ExtInstImport, [id, words @ ..])
@@ -377,9 +431,16 @@ pub(super) fn read(stage: Stage<'_>) -> Result<Module> {
             | (Op::TypeMatrix, [_, _, 2..=4])
             | (Op::TypeStruct, [_, _, ..])
             | (Op::TypeArray, [_, _, _])
+            | (Op::TypeRuntimeArray, [_, _])
             | (Op::TypeImage, [_, _, _, _, _, _, _, _])
+            | (Op::TypeSampler, [_])
             | (Op::TypeSampledImage, [_, _]) => {
                 define(a[0])?;
+                if op == Op::TypeFloat {
+                    scalars.insert(a[0], Scalar::F32);
+                } else if op == Op::TypeInt {
+                    scalars.insert(a[0], if a[2] == 1 { Scalar::I32 } else { Scalar::U32 });
+                }
                 // Bound aggregate expansion and the importer's layout arithmetic.
                 let (n, depth) = match op {
                     Op::TypeStruct => {
@@ -400,6 +461,10 @@ pub(super) fn read(stage: Stage<'_>) -> Result<Module> {
                             .ok_or_else(|| unsupported("array length"))?;
                         (n * u64::from(count), depth + 1)
                     }
+                    Op::TypeRuntimeArray => {
+                        let (n, depth) = size(&a[1])?;
+                        (n, depth + 1)
+                    }
                     Op::TypeMatrix | Op::TypeVector => {
                         let (n, depth) = size(&a[1])?;
                         (n * u64::from(a[2]), depth + 1)
@@ -414,7 +479,22 @@ pub(super) fn read(stage: Stage<'_>) -> Result<Module> {
                     return Err(unsupported("aggregate size or nesting"));
                 }
                 sizes.insert(a[0], (n, depth));
-                declarations.extend_from_slice(i.words);
+                // Naga requires a concrete storage image format; substitute a matching
+                // scalar-class carrier for formatless 2D storage images (Metal views
+                // supply the real pixel format at bind time).
+                if op == Op::TypeImage && a[6] == 2 && a[7] == 0 {
+                    let mut patched = i.words.to_vec();
+                    let fmt = match scalars.get(&a[1]) {
+                        Some(Scalar::F32) => spirv::ImageFormat::Rgba32f as u32,
+                        Some(Scalar::I32) => spirv::ImageFormat::Rgba32i as u32,
+                        Some(Scalar::U32) => spirv::ImageFormat::Rgba32ui as u32,
+                        None => return Err(unsupported("formatless storage image scalar")),
+                    };
+                    patched[8] = fmt;
+                    declarations.extend_from_slice(&patched);
+                } else {
+                    declarations.extend_from_slice(i.words);
+                }
             }
             (Op::TypePointer, [id, s, ty]) => {
                 define(*id)?;
@@ -437,7 +517,7 @@ pub(super) fn read(stage: Stage<'_>) -> Result<Module> {
                 put(&mut declarations, Op::Constant, &[*ty, *id, value]);
             }
             (Op::ConstantComposite, [_, id, _, ..])
-            | (Op::ConstantTrue | Op::ConstantFalse, [_, id]) => {
+            | (Op::ConstantTrue | Op::ConstantFalse | Op::ConstantNull | Op::Undef, [_, id]) => {
                 define(*id)?;
                 declarations.extend_from_slice(i.words);
             }
@@ -501,10 +581,13 @@ pub(super) fn read(stage: Stage<'_>) -> Result<Module> {
         adjust_coordinate_space: false,
         ..Default::default()
     };
-    let words = [header, names, annotations, declarations, body]
+    let mut words: Vec<u32> = [header, names, annotations, declarations, body]
         .into_iter()
-        .flatten();
-    let ir = naga::front::spv::Frontend::new(words, &options)
+        .flatten()
+        .collect();
+    let split = crate::spirv_metal::spv::combined::lower(&mut words, [])
+        .map_err(|e| unsupported(format!("SPIR-V combined image split: {e}")))?;
+    let ir = naga::front::spv::Frontend::new(words.into_iter(), &options)
         .parse()
         .map_err(|e| unsupported(format!("SPIR-V body import: {e}")))?;
     let info = Validator::new(ValidationFlags::all(), Capabilities::all())
@@ -524,6 +607,7 @@ pub(super) fn read(stage: Stage<'_>) -> Result<Module> {
         info,
         function,
         storage,
+        split,
         emit,
         end,
         attrs: decorations.attrs,

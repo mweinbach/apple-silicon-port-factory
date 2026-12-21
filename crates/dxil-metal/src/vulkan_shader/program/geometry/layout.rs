@@ -33,10 +33,14 @@ fn scalar(s: naga::Scalar) -> Result<Scalar> {
 
 fn vector(t: &T) -> Result<(Scalar, u32)> {
     match *t {
-        T::Scalar(s) => Ok((scalar(s)?, 1)),
+        T::Scalar(s) | T::Atomic(s) => Ok((scalar(s)?, 1)),
         T::Vector { size, scalar: s } => Ok((scalar(s)?, size as u32)),
         _ => Err(unsupported("expected scalar or vector")),
     }
+}
+
+pub(super) fn vector_of(t: &T) -> Result<(Scalar, u32)> {
+    vector(t)
 }
 
 pub(super) fn value_type(t: &T) -> Result<String> {
@@ -100,12 +104,27 @@ pub(super) struct Io {
     pub field: Field,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct StorageGlobal {
+    pub slot: u32,
+    pub writable: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TextureGlobal {
+    pub slot: u32,
+    pub access: TextureAccess,
+}
+
 #[derive(Default)]
 pub(super) struct Layout {
     pub state: String,
     /// State member path. [v] stands for the input primitive's vertex axis.
     pub fields: BTreeMap<String, Io>,
     pub unpack: String,
+    pub storage_globals: BTreeMap<Handle<naga::GlobalVariable>, StorageGlobal>,
+    pub texture_globals: BTreeMap<Handle<naga::GlobalVariable>, TextureGlobal>,
+    pub sampler_globals: BTreeMap<Handle<naga::GlobalVariable>, u32>,
 }
 
 impl Layout {
@@ -254,8 +273,8 @@ impl Layout {
     }
 }
 
-// Materialize immutable buffer views with explicit word reads. Only blocks
-// actually read by the validated function require a binding. Preserve SPIR-V
+// Materialize buffer block byte layout with explicit word offsets. Only blocks
+// actually used by the validated function require a binding. Preserve SPIR-V
 // offsets and array strides. Accepted matrices have 16-byte columns.
 fn block_fields(
     m: &Module,
@@ -263,17 +282,20 @@ fn block_fields(
     name: &str,
     ty: Ty,
     offset: u32,
+    max_block: u32,
+    allow_runtime: bool,
+    has_runtime: &mut bool,
 ) -> Result<u32> {
-    let mut end = 0;
+    let mut end = offset;
     let addr = |delta: u32| {
         offset
             .checked_add(delta)
-            .filter(|v| *v <= 65536)
-            .ok_or_else(|| unsupported("block exceeds 64 KiB"))
+            .filter(|v| *v <= max_block)
+            .ok_or_else(|| unsupported("block exceeds size limit"))
     };
     let mut leaf = |name: &str, offset: u32, s: Scalar, n: u32| -> Result<u32> {
-        if !offset.is_multiple_of(4) {
-            return Err(unsupported("unaligned block component"));
+        if !offset.is_multiple_of(4) || offset > max_block - 4 * n {
+            return Err(unsupported("unaligned or oversized block component"));
         }
         fields.push(BlockField {
             member: name.trim_start_matches('.').into(),
@@ -286,14 +308,26 @@ fn block_fields(
     match &m.ir.types[ty].inner {
         T::Struct { members, .. } => {
             for (i, member) in members.iter().enumerate() {
+                let is_last = i + 1 == members.len();
                 end = end.max(block_fields(
                     m,
                     fields,
                     &format!("{name}.m{i}"),
                     member.ty,
                     addr(member.offset)?,
+                    max_block,
+                    allow_runtime && is_last,
+                    has_runtime,
                 )?);
             }
+        }
+        T::Array {
+            base: _,
+            size: ArraySize::Dynamic,
+            stride,
+        } if allow_runtime && *stride > 0 && stride % 4 == 0 => {
+            *has_runtime = true;
+            return Ok(offset);
         }
         T::Array { base, size, stride } => {
             for i in 0..count(*size)? {
@@ -306,6 +340,9 @@ fn block_fields(
                         i.checked_mul(*stride)
                             .ok_or_else(|| invalid("block stride"))?,
                     )?,
+                    max_block,
+                    false,
+                    has_runtime,
                 )?);
             }
         }
@@ -324,20 +361,36 @@ fn block_fields(
             end = leaf(name, offset, s, n)?;
         }
     }
-    if end == 0 || end > 65536 {
+    if (!*has_runtime && end == 0) || end > max_block {
         return Err(unsupported("block size"));
     }
     Ok(end)
 }
 
+fn has_unsized_or_atomic(m: &Module, h: Ty) -> bool {
+    match &m.ir.types[h].inner {
+        T::Atomic(_) => true,
+        T::Array {
+            size: ArraySize::Dynamic,
+            ..
+        } => true,
+        T::Array { base, .. } => has_unsized_or_atomic(m, *base),
+        T::Struct { members, .. } => members.iter().any(|mb| has_unsized_or_atomic(m, mb.ty)),
+        _ => false,
+    }
+}
+
 pub(super) fn build(
     m: &Module,
     producer: Option<&StageInfo>,
-    bindings: &mut Vec<Binding>,
+    resources: &mut Resources,
 ) -> Result<Layout> {
     let mut layout = Layout::default();
     for (h, t) in m.ir.types.iter() {
         if let T::Struct { members, .. } = &t.inner {
+            if has_unsized_or_atomic(m, h) {
+                continue;
+            }
             writeln!(layout.state, "struct T{} {{", h.index()).unwrap();
             for (i, member) in members.iter().enumerate() {
                 writeln!(layout.state, "  {} m{i};", m.ty(member.ty)?).unwrap();
@@ -347,7 +400,152 @@ pub(super) fn build(
     }
     layout.state.push_str("struct State {\n");
     let mut slots = BTreeSet::new();
+    let mut tex_slots = BTreeSet::new();
+    let mut smp_slots = BTreeSet::new();
     for (h, g) in m.ir.global_variables.iter() {
+        if g.space == naga::AddressSpace::Handle {
+            if m.info[m.function][h].is_empty() {
+                continue;
+            }
+            let b = g
+                .binding
+                .ok_or_else(|| invalid("missing texture/sampler descriptor binding"))?;
+            let orig = m.split.original(b);
+            let combined = m.split.is_combined(b);
+            match &m.ir.types[g.ty].inner {
+                T::Image {
+                    dim: naga::ImageDimension::D2,
+                    arrayed: false,
+                    class: naga::ImageClass::Sampled { kind, multi: false },
+                } => {
+                    let tk = match kind {
+                        naga::ScalarKind::Float => TextureKind::Sampled2dFloat,
+                        naga::ScalarKind::Uint => TextureKind::Sampled2dUint,
+                        naga::ScalarKind::Sint => TextureKind::Sampled2dSint,
+                        _ => return Err(unsupported("sampled texture scalar kind")),
+                    };
+                    let idx = resources
+                        .textures
+                        .iter()
+                        .position(|t| t.set == orig.group && t.binding == orig.binding)
+                        .unwrap_or(resources.textures.len());
+                    if !tex_slots.insert(idx) {
+                        return Err(unsupported("aliased texture descriptors in one stage"));
+                    }
+                    if idx == resources.textures.len() {
+                        resources.textures.push(TextureBinding {
+                            slot: idx as u32,
+                            set: orig.group,
+                            binding: orig.binding,
+                            kind: tk,
+                            access: TextureAccess::Sample,
+                            combined,
+                            stages: vec![m.stage.stage],
+                        });
+                    } else {
+                        let ex = &mut resources.textures[idx];
+                        if ex.kind != tk || ex.access != TextureAccess::Sample || ex.combined != combined {
+                            return Err(unsupported("conflicting texture descriptor across stages"));
+                        }
+                        if !ex.stages.contains(&m.stage.stage) {
+                            ex.stages.push(m.stage.stage);
+                        }
+                    }
+                    layout.texture_globals.insert(
+                        h,
+                        TextureGlobal {
+                            slot: idx as u32,
+                            access: TextureAccess::Sample,
+                        },
+                    );
+                }
+                T::Image {
+                    dim: naga::ImageDimension::D2,
+                    arrayed: false,
+                    class: naga::ImageClass::Storage { format, access },
+                } => {
+                    let tk = match naga::Scalar::from(*format).kind {
+                        naga::ScalarKind::Float => TextureKind::Storage2dFloat,
+                        naga::ScalarKind::Uint => TextureKind::Storage2dUint,
+                        naga::ScalarKind::Sint => TextureKind::Storage2dSint,
+                        _ => return Err(unsupported("storage image scalar kind")),
+                    };
+                    let r = access.contains(naga::StorageAccess::LOAD);
+                    let w = access.contains(naga::StorageAccess::STORE)
+                        || access.contains(naga::StorageAccess::ATOMIC);
+                    let acc = match (r, w) {
+                        (true, true) => TextureAccess::ReadWrite,
+                        (false, true) => TextureAccess::Write,
+                        (true, false) | (false, false) => TextureAccess::Read,
+                    };
+                    let idx = resources
+                        .textures
+                        .iter()
+                        .position(|t| t.set == orig.group && t.binding == orig.binding)
+                        .unwrap_or(resources.textures.len());
+                    if !tex_slots.insert(idx) {
+                        return Err(unsupported("aliased storage image descriptors in one stage"));
+                    }
+                    if idx == resources.textures.len() {
+                        resources.textures.push(TextureBinding {
+                            slot: idx as u32,
+                            set: orig.group,
+                            binding: orig.binding,
+                            kind: tk,
+                            access: acc,
+                            combined: false,
+                            stages: vec![m.stage.stage],
+                        });
+                    } else {
+                        let ex = &mut resources.textures[idx];
+                        if ex.kind != tk {
+                            return Err(unsupported("conflicting storage image across stages"));
+                        }
+                        ex.access = ex.access.merge(acc)?;
+                        if !ex.stages.contains(&m.stage.stage) {
+                            ex.stages.push(m.stage.stage);
+                        }
+                    }
+                    layout.texture_globals.insert(
+                        h,
+                        TextureGlobal {
+                            slot: idx as u32,
+                            access: acc,
+                        },
+                    );
+                }
+                T::Sampler { comparison: false } => {
+                    let idx = resources
+                        .samplers
+                        .iter()
+                        .position(|s| s.set == orig.group && s.binding == orig.binding)
+                        .unwrap_or(resources.samplers.len());
+                    if !smp_slots.insert(idx) {
+                        return Err(unsupported("aliased sampler descriptors in one stage"));
+                    }
+                    if idx == resources.samplers.len() {
+                        resources.samplers.push(SamplerBinding {
+                            slot: idx as u32,
+                            set: orig.group,
+                            binding: orig.binding,
+                            combined,
+                            stages: vec![m.stage.stage],
+                        });
+                    } else {
+                        let ex = &mut resources.samplers[idx];
+                        if ex.combined != combined {
+                            return Err(unsupported("conflicting sampler descriptor across stages"));
+                        }
+                        if !ex.stages.contains(&m.stage.stage) {
+                            ex.stages.push(m.stage.stage);
+                        }
+                    }
+                    layout.sampler_globals.insert(h, idx as u32);
+                }
+                _ => return Err(unsupported("unsupported image or sampler handle type")),
+            }
+            continue;
+        }
         let var = id(&g.name)?;
         if var == m.emit || var == m.end {
             continue;
@@ -398,30 +596,96 @@ pub(super) fn build(
             if m.info[m.function][h].is_empty() {
                 continue;
             }
-            let resource = match (storage, &g.binding) {
-                (S::Uniform, Some(b)) => Resource::Uniform {
-                    set: b.group,
-                    binding: b.binding,
-                },
-                (S::PushConstant, None) => Resource::Push,
-                _ => return Err(unsupported("only read-only uniform blocks and push images")),
-            };
-            let idx = bindings
-                .iter()
-                .position(|b| b.resource == resource)
-                .unwrap_or(bindings.len());
-            if !slots.insert(idx) {
-                return Err(unsupported("aliased descriptors in one stage"));
-            }
-            let slot = 4 + idx as u32;
             let ty = &m.ir.types[g.ty];
             if !matches!(ty.inner, T::Struct { .. }) || !m.attr(id(&ty.name)?, None).block {
                 return Err(unsupported(
                     "expected one Block per descriptor or push image",
                 ));
             }
+            let is_buf_block = m.attr(id(&ty.name)?, None).buffer_block;
+            let (resource, is_storage, writable) = match (storage, is_buf_block, &g.binding) {
+                (S::Uniform, false, Some(b)) => (
+                    Resource::Uniform {
+                        set: b.group,
+                        binding: b.binding,
+                    },
+                    false,
+                    false,
+                ),
+                (S::StorageBuffer, _, Some(b)) | (S::Uniform, true, Some(b)) => {
+                    let w = match g.space {
+                        naga::AddressSpace::Storage { access } => {
+                            access.contains(naga::StorageAccess::STORE)
+                                || access.contains(naga::StorageAccess::ATOMIC)
+                        }
+                        _ => false,
+                    };
+                    (
+                        Resource::Storage {
+                            set: b.group,
+                            binding: b.binding,
+                            writable: w,
+                        },
+                        true,
+                        w,
+                    )
+                }
+                (S::PushConstant, false, None) => (Resource::Push, false, false),
+                _ => return Err(unsupported("unsupported geometry buffer resource")),
+            };
+            let idx = resources
+                .bindings
+                .iter()
+                .position(|b| b.resource.key() == resource.key())
+                .unwrap_or(resources.bindings.len());
+            if !slots.insert(idx) {
+                return Err(unsupported("aliased descriptors in one stage"));
+            }
+            let slot = 4 + idx as u32;
+            let max_block = if is_storage { 1u32 << 28 } else { 65536 };
             let mut fields = Vec::new();
-            let bytes = block_fields(m, &mut fields, "", g.ty, 0)?;
+            let mut has_runtime = false;
+            let bytes = block_fields(
+                m,
+                &mut fields,
+                "",
+                g.ty,
+                0,
+                max_block,
+                is_storage,
+                &mut has_runtime,
+            )?;
+            let min_bytes = if has_runtime { bytes.max(4) } else { bytes };
+            if idx == resources.bindings.len() {
+                resources.bindings.push(Binding {
+                    slot,
+                    resource,
+                    views: vec![],
+                    min_bytes: 0,
+                    runtime_array: false,
+                });
+            } else if let (
+                Resource::Storage {
+                    writable: ref mut ew,
+                    ..
+                },
+                Resource::Storage { writable: nw, .. },
+            ) = (resources.bindings[idx].resource, resource)
+            {
+                *ew |= nw;
+            }
+            resources.bindings[idx].views.push(BlockView {
+                stage: m.stage.stage,
+                fields: fields.clone(),
+            });
+            resources.bindings[idx].min_bytes = resources.bindings[idx].min_bytes.max(min_bytes);
+            resources.bindings[idx].runtime_array |= has_runtime;
+            if is_storage {
+                layout
+                    .storage_globals
+                    .insert(h, StorageGlobal { slot, writable });
+                continue;
+            }
             for field in &fields {
                 let value = read_words(
                     &format!("b{slot}"),
@@ -431,19 +695,6 @@ pub(super) fn build(
                 );
                 writeln!(layout.unpack, "  s.{name}.{} = {value};", field.member).unwrap();
             }
-            if idx == bindings.len() {
-                bindings.push(Binding {
-                    slot,
-                    resource,
-                    views: vec![],
-                    min_bytes: 0,
-                });
-            }
-            bindings[idx].views.push(BlockView {
-                stage: m.stage.stage,
-                fields,
-            });
-            bindings[idx].min_bytes = bindings[idx].min_bytes.max(bytes);
         }
         writeln!(layout.state, "  {} {name};", m.ty(g.ty)?).unwrap();
     }

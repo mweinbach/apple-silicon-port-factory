@@ -26,7 +26,7 @@ struct Descriptor {
 
 /// Split scalar descriptors and allocate private bindings for every pair,
 /// including those already normalized by extensions.
-pub(in crate::spirv_metal) fn lower(
+pub(crate) fn lower(
     words: &mut Vec<u32>,
     pairs: impl IntoIterator<Item = (ResourceBinding, u32)>,
 ) -> Result<SplitBindings, Error> {

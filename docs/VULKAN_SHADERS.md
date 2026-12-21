@@ -30,20 +30,26 @@
 > the standalone `vulkan-mesh/v1` API remains strict), and linked multi-stage
 > Vulkan pipelines (`VulkanRecipe::{Geometry, Tessellation, TessellationGeometry,
 > `RayTracing}` via `NativeBindings::VulkanProgram`): geometry shaders
-> (`VS + GS + FS?` with GPU vertex unpacking, non-uniform SIMD-packed expansion
-> via `dispatchThreads`, and deterministic parallel prefix-scan compaction into a
-> single submission-ordered indirect draw), tessellation shaders
-> (`VS + TCS + TES + FS?` with `equal_spacing`, `fractional_even_spacing`,
-> and `fractional_odd_spacing`, Naga VS-to-compute lowering, dynamic
-> `vkCmdSetPatchControlPointsEXT`, fragment descriptor arrays bound through
-> `MTLResidencySet`s, and an `MTLSharedEvent`-synchronized Metal 3
-> `MTLRenderCommandEncoder::drawPatches` pass since Metal 4 / 4.1 omit fixed-function
-> patch tessellation), combined tessellation + geometry pipelines
+> (`VS + GS + FS?` with read/write `StorageBuffer` including runtime arrays and
+> 32-bit atomics, sampled 2D textures/samplers including combined image samplers,
+> and 2D storage images including formatless views, GPU vertex unpacking,
+> non-uniform SIMD-packed expansion via `dispatchThreads`, and deterministic
+> parallel prefix-scan compaction into a single submission-ordered indirect
+> draw), tessellation shaders (`VS + TCS + TES + FS?` with `equal_spacing`,
+> `fractional_even_spacing`, and `fractional_odd_spacing`, `triangles` / `quads`
+> / `isolines` domains, `PointMode`, read/write fixed-size `StorageBuffer` with
+> atomics and 2D storage images, Naga VS-to-compute lowering, dynamic
+> `vkCmdSetPatchControlPointsEXT`, and fragment descriptor arrays — executed
+> **100% purely on Metal 4** with zero Metal 3 `drawPatches` queue bridge via
+> GPU subdivision, 256-wide prefix scan, zero-stall GPU-indirect inline path
+> when fitting `AppleGpuProfile::tess_inline_scratch_budget`, `pf_tess_evaluate_cs_*`
+> compute evaluation, and a Metal 4 `pf_tess_fetch_*` render PSO cached in
+> `MTL4Archive`), combined tessellation + geometry pipelines
 > (`VS + TCS + TES + GS + FS?`, executed purely on Metal 4 via
 > `equal_spacing` / `fractional_even_spacing` / `fractional_odd_spacing`
-> triangle/quad GPU tessellation, a 256-wide SIMD/threadgroup exclusive prefix
-> scan, a zero-stall GPU-indirect path when worst-case output fits the
-> per-generation inline scratch budget, a compute `pf_tess_evaluate_cs_*`
+> triangle/quad/isoline/point-mode GPU tessellation, a 256-wide SIMD/threadgroup
+> exclusive prefix scan, a zero-stall GPU-indirect path when worst-case output
+> fits the per-generation inline scratch budget, a compute `pf_tess_evaluate_cs_*`
 > evaluation kernel preserving Vulkan clip-space Y, SIMD-packed `[G, F?]`
 > expansion, and single-draw compaction), and `VK_KHR_ray_tracing_pipeline`
 > (`vkCreateRayTracingPipelinesKHR`, `vkGetRayTracingShaderGroupHandlesKHR`,
@@ -51,7 +57,10 @@
 > `StorageModePrivate` SBTs and indirect buffers, dispatched as coherent 2D
 > tiles via `dispatchThreads` / `dispatchThreadsWithIndirectBuffer`, with
 > recursion depth specialized to `maxPipelineRayRecursionDepth` up to `3` on
-> `Apple7`/`Apple8` and `8` on `Apple9+` via `translate_groups_with_depth`).
+> `Apple7`/`Apple8` and `8` on `Apple9+` via `translate_groups_with_depth`;
+> standalone `ray::translate` and `ray::translate_groups` now default to
+> `MAX_DEPTH = 8`, with `translate_with_depth` / `translate_groups_with_depth`
+> specializing `0..=8`).
 > Shared per-generation tuning lives in `metal_core::AppleGpuProfile` (covering
 > `Apple7`–`Apple11+`: mesh-grid ceilings, preferred task/mesh workgroup sizes,
 > SIMD-aligned 1D utility widths, geometry expansion widths, coherent 2D ray
@@ -64,31 +73,40 @@
 > `IA_PRIMITIVES`, `VS_INVOCATIONS`, `GS_INVOCATIONS`, `GS_PRIMITIVES`,
 > `CLIPPING_INVOCATIONS`, `TCS_PATCHES`, `TES_INVOCATIONS`, `CS_INVOCATIONS`),
 > bit 6 (`CLIPPING_PRIMITIVES_BIT`) via exact GPU Sutherland-Hodgman frustum
-> clipping (4 planes when depth-clamped, 6 otherwise; returns an explicit error
-> if the vertex stage writes `ClipDistance`/`CullDistance`), bit 7
+> clipping (4 planes when depth-clamped, 6 otherwise, plus up to 8 user
+> `ClipDistance` planes and up to 8 `CullDistance` planes on graphics vertex
+> shaders; standalone tessellation clips directly from the single
+> `pf_tess_evaluate_cs_*` vertex buffer without re-evaluating TES), bit 7
 > (`FRAGMENT_SHADER_INVOCATIONS_BIT`) via lazily-compiled SIMD-reduced wait-free
 > 64-bit fragment atomic counters (slot 28, excluding helper threads, counting
 > discarded fragments, adding `[[early_fragment_tests]]` when no depth output,
-> `discard_fragment`, or writable fragment resource is present), and mesh
+> `discard_fragment`, or writable fragment resource is present — including
+> writable geometry-fragment storage buffers/images), and mesh
 > `CLIPPING_INVOCATIONS`/`CLIPPING_PRIMITIVES` via lazily-compiled `MeshStats`
 > instrumentation. In sealed playback (`source_compilation_disabled()`),
 > `pipelineStatisticsQuery` stays `VK_FALSE` and `vkCreateQueryPool` only allows
 > the 9 uninstrumented core bits (`0x073F`); unknown bits (`>= 1 << 11`) are
 > always rejected with `VK_ERROR_FEATURE_NOT_PRESENT`. Remaining honest limits:
-> Metal 4.1 still exposes only `MTL4CounterHeapType::{Invalid, Timestamp}` (no
-> `MTLCommonCounterSetStatistic` — `MTLDevice.counterSets` contains only
-> `GPUTimestamp`), no `drawPatches` on `MTL4RenderCommandEncoder`, and a 16384 B
-> task payload limit (16368 B usable); `sparseResidencyNonResidentStrict` stays
-> `VK_FALSE` (matching `dxil-metal`'s `sparse_texture_v1` non-strict contract; on
-> Apple Silicon, including MSL 4.1, same-kernel non-`coherent(device)` writes to
-> unmapped placement-sparse `MTLBuffer` pages — including `volatile` + device
-> fence — and `texture2d::write` + `fence()` + `read` on unmapped tiles forward
-> writes to reads, while `coherent(device)` and `atomic_*` buffers read `0`);
-> `Apple7`/`Apple8` stay capped at a 1024-threadgroup mesh grid; and individual
-> linked GS/TS/RT stages remain subject to the `dxil-metal::vulkan_shader::program`
-> `v1` compiler subsets (with `fractional_even`/`fractional_odd` and depth `0..=8`
-> limited to the Vulkan pipeline entry points; standalone `tessellation::translate`
-> and `ray::translate_groups` stay strict at `equal_spacing` and depth `3`). The `PORT_VULKAN_SHADER_MODE` options below apply only to
+> Apple's Metal 4.1 framework still exposes only `MTL4CounterHeapType::{Invalid,
+> Timestamp}` (no `MTLCommonCounterSetStatistic` — `MTLDevice.counterSets`
+> contains only `GPUTimestamp`), no fixed-function `drawPatches` on
+> `MTL4RenderCommandEncoder` (emulated cleanly in pure Metal 4 compute + fetch
+> vertex above; standalone `tessellation::link` rejects `isolines` and
+> `PointMode` on Metal 3's `MTLPatchType`), and a 16384 B task payload limit
+> (16368 B usable); `sparseResidencyNonResidentStrict` stays `VK_FALSE`
+> (matching `dxil-metal`'s `sparse_texture_v1` non-strict contract; on Apple M3
+> Ultra under MSL 4.1, live probes show same-kernel writes to unmapped
+> placement-sparse `MTLBuffer` pages still forward on the adjacent word `b[1]`
+> (`0x22222222` / `0x44444444`) even under `device volatile coherent(device)
+> uint*` unless bracketed by `thread_scope_device` `seq_cst` fences or
+> `atomic_*`, `texture2d::write` + `fence()` + `read` and
+> `sparse_read().value()` forward written values on unmapped tiles even while
+> `resident() == 0`, and unmapped sampled `Depth32Float` reads `(0, 0, 0, 0)`);
+> `Apple7`/`Apple8` stay capped at a 1024-threadgroup mesh grid; and standalone
+> `dxil-metal::vulkan_shader::program` modules still remain bounded by their
+> documented subsets (e.g. `ray` max recursion depth `8` and no physical writes,
+> `tessellation` fixed-size storage buffers, and `geometry` 2D non-arrayed
+> textures/storage buffers without `OpArrayLength` or helper calls). The `PORT_VULKAN_SHADER_MODE` options below apply only to
 > the optional external MoltenVK driver path.
 
 The Windows `vulkan-1.dll` bridge can process the guest's own SPIR-V at

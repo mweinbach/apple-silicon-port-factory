@@ -216,6 +216,14 @@ pub struct TessVertexInterface {
     pub max_buffer_slot: Option<u8>,
     #[serde(default)]
     pub has_clip_distance: bool,
+    #[serde(default)]
+    pub clip_distance_count: u8,
+    #[serde(default)]
+    pub cull_distance_count: u8,
+    #[serde(default)]
+    pub clip_slot_base: u32,
+    #[serde(default)]
+    pub cull_slot_base: u32,
 }
 
 fn read_words(bytes: &[u8]) -> Result<Vec<u32>, Error> {
@@ -405,7 +413,7 @@ pub(crate) fn compile_program_in_namespace(
                 VulkanProgramKind::Geometry | VulkanProgramKind::GeometryStats => {
                     program::geometry::translate(&pstages)
                 }
-                VulkanProgramKind::Tessellation => program::tessellation::translate_vulkan(&pstages),
+                VulkanProgramKind::Tessellation => program::tessellation::translate(&pstages),
                 VulkanProgramKind::TessEvalCompute => {
                     program::tessellation::translate_evaluation_compute(&pstages)
                 }
@@ -432,12 +440,22 @@ pub(crate) fn compile_program_in_namespace(
                         "geometry program uses slot 28; cannot attach fragment-invocation counter",
                     ));
                 }
+                let allow_early = !iface.bindings.iter().any(|b| {
+                    b.resource.is_writable()
+                        && b.views
+                            .iter()
+                            .any(|v| v.stage == program::geometry::Source::Fragment)
+                }) && !iface.textures.iter().any(|t| {
+                    t.access.is_writable()
+                        && t.stages.contains(&program::geometry::Source::Fragment)
+                });
                 if let Some(fs_fn) = translated
                     .functions
                     .iter()
                     .find(|f| f.kind == program::FunctionKind::Fragment)
                 {
-                    translated.msl = inject_frag_stats_msl(&translated.msl, &fs_fn.name, true)?;
+                    translated.msl =
+                        inject_frag_stats_msl(&translated.msl, &fs_fn.name, allow_early)?;
                 }
             }
             let first_fn = translated
@@ -1344,7 +1362,8 @@ fn compile_tess_vertex_msl(
     );
 
     let mut out_slots = 1u32;
-    let mut has_clip_distance = false;
+    let mut clip_out: Option<(Handle<Expression>, u32)> = None;
+    let mut cull_out: Option<(Handle<Expression>, u32)> = None;
     let e_zero_f = emit_expr(&mut f, &mut blk, Expression::Literal(Literal::F32(0.0)));
     let store_out = |slot: u32,
                      val: Handle<Expression>,
@@ -1353,35 +1372,56 @@ fn compile_tess_vertex_msl(
                      f: &mut Function,
                      blk: &mut Block|
      -> Result<(), Error> {
+        let to_f32 = |v: Handle<Expression>, s: Scalar, f: &mut Function, blk: &mut Block| -> Result<Handle<Expression>, Error> {
+            match s {
+                Scalar::F32 => Ok(v),
+                Scalar::I32 | Scalar::U32 => Ok(emit_expr(
+                    f,
+                    blk,
+                    Expression::As {
+                        expr: v,
+                        kind: ScalarKind::Float,
+                        convert: None,
+                    },
+                )),
+                _ => Err(decline("tessellation vertex output must be 32-bit scalar/vector")),
+            }
+        };
         let v4 = match m.types[ty].inner {
-            TypeInner::Scalar(s) if s == Scalar::F32 => emit_expr(
-                f,
-                blk,
-                Expression::Compose {
-                    ty: t_vec4f,
-                    components: vec![val, e_zero_f, e_zero_f, e_zero_f],
-                },
-            ),
-            TypeInner::Vector { size, scalar } if scalar == Scalar::F32 => match size {
-                VectorSize::Bi => emit_expr(
+            TypeInner::Scalar(s) => {
+                let vf = to_f32(val, s, f, blk)?;
+                emit_expr(
                     f,
                     blk,
                     Expression::Compose {
                         ty: t_vec4f,
-                        components: vec![val, e_zero_f, e_zero_f],
+                        components: vec![vf, e_zero_f, e_zero_f, e_zero_f],
                     },
-                ),
-                VectorSize::Tri => emit_expr(
-                    f,
-                    blk,
-                    Expression::Compose {
-                        ty: t_vec4f,
-                        components: vec![val, e_zero_f],
-                    },
-                ),
-                VectorSize::Quad => val,
-            },
-            _ => return Err(decline("tessellation vertex output must be 32-bit float scalar/vector")),
+                )
+            }
+            TypeInner::Vector { size, scalar } => {
+                let vf = to_f32(val, scalar, f, blk)?;
+                match size {
+                    VectorSize::Bi => emit_expr(
+                        f,
+                        blk,
+                        Expression::Compose {
+                            ty: t_vec4f,
+                            components: vec![vf, e_zero_f, e_zero_f],
+                        },
+                    ),
+                    VectorSize::Tri => emit_expr(
+                        f,
+                        blk,
+                        Expression::Compose {
+                            ty: t_vec4f,
+                            components: vec![vf, e_zero_f],
+                        },
+                    ),
+                    VectorSize::Quad => vf,
+                }
+            }
+            _ => return Err(decline("tessellation vertex output must be 32-bit scalar/vector")),
         };
         let e_soff = emit_expr(f, blk, Expression::Literal(Literal::U32(slot)));
         let e_in_bounds = emit_expr(
@@ -1449,8 +1489,43 @@ fn compile_tess_vertex_msl(
                     out_slots = out_slots.max(slot + 1);
                     store_out(slot, val, ty, &m, f, blk)?;
                 }
-                Some(Binding::BuiltIn(BuiltIn::ClipDistances | BuiltIn::CullDistance)) => {
-                    has_clip_distance = true;
+                Some(Binding::BuiltIn(BuiltIn::ClipDistances)) => {
+                    let n = match m.types[ty].inner {
+                        TypeInner::Array {
+                            base,
+                            size: naga::ArraySize::Constant(n),
+                            ..
+                        } if m.types[base].inner == TypeInner::Scalar(Scalar::F32)
+                            && n.get() <= 8 =>
+                        {
+                            n.get()
+                        }
+                        _ => {
+                            return Err(decline(
+                                "ClipDistance output must be float[1..=8] for clip statistics",
+                            ))
+                        }
+                    };
+                    clip_out = Some((val, n));
+                }
+                Some(Binding::BuiltIn(BuiltIn::CullDistance)) => {
+                    let n = match m.types[ty].inner {
+                        TypeInner::Array {
+                            base,
+                            size: naga::ArraySize::Constant(n),
+                            ..
+                        } if m.types[base].inner == TypeInner::Scalar(Scalar::F32)
+                            && n.get() <= 8 =>
+                        {
+                            n.get()
+                        }
+                        _ => {
+                            return Err(decline(
+                                "CullDistance output must be float[1..=8] for clip statistics",
+                            ))
+                        }
+                    };
+                    cull_out = Some((val, n));
                 }
                 Some(Binding::BuiltIn(BuiltIn::PointSize)) | None => {}
                 Some(other) => {
@@ -1479,6 +1554,45 @@ fn compile_tess_vertex_msl(
             emit_binding(res_binding, e_mv, res_ty, &mut f, &mut blk)?;
         }
     }
+
+    let mut pack_dist = |entry: Option<(Handle<Expression>, u32)>| -> Result<(u32, u8), Error> {
+        let Some((arr_val, count)) = entry else {
+            return Ok((0, 0));
+        };
+        let base_slot = out_slots;
+        let groups = count.div_ceil(4);
+        for g in 0..groups {
+            let mut comps = Vec::with_capacity(4);
+            for lane in 0..4 {
+                let idx = g * 4 + lane;
+                if idx < count {
+                    comps.push(emit_expr(
+                        &mut f,
+                        &mut blk,
+                        Expression::AccessIndex {
+                            base: arr_val,
+                            index: idx,
+                        },
+                    ));
+                } else {
+                    comps.push(e_zero_f);
+                }
+            }
+            let v4 = emit_expr(
+                &mut f,
+                &mut blk,
+                Expression::Compose {
+                    ty: t_vec4f,
+                    components: comps,
+                },
+            );
+            store_out(base_slot + g, v4, t_vec4f, &m, &mut f, &mut blk)?;
+        }
+        out_slots += groups;
+        Ok((base_slot, count as u8))
+    };
+    let (clip_slot_base, clip_distance_count) = pack_dist(clip_out)?;
+    let (cull_slot_base, cull_distance_count) = pack_dist(cull_out)?;
 
     f.body = blk;
     let fn_name = "pf_tess_vs".to_owned();
@@ -1627,7 +1741,11 @@ fn compile_tess_vertex_msl(
         push_constant_size: plan.push_constants.map(|p| p.size),
         sizes_words: plan.sizes_word_count,
         max_buffer_slot,
-        has_clip_distance,
+        has_clip_distance: clip_distance_count > 0 || cull_distance_count > 0,
+        clip_distance_count,
+        cull_distance_count,
+        clip_slot_base,
+        cull_slot_base,
     };
     Ok((msl_src, iface, exported))
 }

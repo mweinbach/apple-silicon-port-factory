@@ -64,10 +64,14 @@ shader source text or debug name participates in lowering.
   no specified numeric reference.
   [GLSL.std.450](https://registry.khronos.org/SPIR-V/specs/unified1/GLSL.std.450.html)
 
-The compiler rejects unsupported operations, decorations or effects.
-Examples include storage writes, atomics, helper calls, multiple streams,
-transform feedback, live texture access, descriptor arrays, row-major
-blocks, routed layers, custom clipping and fragment builtins. Only complete
+Resources include read-only uniform blocks, push constants, read/write
+storage buffers (including runtime arrays and 32-bit integer atomics), sampled
+2D float/uint/sint textures and samplers (including combined image samplers via
+`Interface::textures` / `Interface::samplers`, omitted from JSON when empty),
+and 2D storage images (including formatless views). Call `Pipelines::bind_resources`
+when textures or samplers are present. The compiler still rejects helper calls,
+multiple streams, transform feedback, `OpArrayLength`, descriptor arrays,
+row-major blocks, routed layers, custom clipping and fragment builtins. Only complete
 field stores at a statically identified destination are supported. Dynamic
 array reads must resolve to supported fields on every possible path.
 This host excludes multiview, tessellation effects, robustness substitution

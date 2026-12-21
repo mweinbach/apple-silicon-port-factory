@@ -154,6 +154,7 @@ impl Resources {
             }
             Kind::Texture2d => Argument::Texture(&self.image),
             Kind::Sampler => Argument::Sampler(&self.sampler),
+            Kind::Storage | Kind::StorageImage2d => return None,
         })
     }
 

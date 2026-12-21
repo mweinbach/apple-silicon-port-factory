@@ -335,6 +335,8 @@ pub fn register_pso_hooks() {
             VulkanRecipe::Tessellation { .. } => Ok(vec![
                 ExpectedCacheKey::Compute(sub_pipeline_key(recipe, stages, "tess-vs", 0)),
                 ExpectedCacheKey::Compute(sub_pipeline_key(recipe, stages, "tess-cs", 0)),
+                ExpectedCacheKey::Compute(sub_pipeline_key(recipe, stages, "tess-es-cs", 0)),
+                ExpectedCacheKey::Render(sub_pipeline_key(recipe, stages, "tess-rs", 0)),
             ]),
             VulkanRecipe::TessellationGeometry { fragment, .. } => {
                 let mut keys = vec![
@@ -473,27 +475,26 @@ pub fn register_pso_hooks() {
                     sample_count,
                     color_formats,
                     blend,
-                    depth_format,
-                    stencil_format,
                     alpha_to_coverage,
                     rasterizer_discard,
                     ..
                 } => {
                     let vs_prog = stages.first().ok_or("missing tess vertex artifact")?;
                     let tess_prog = stages.get(1).ok_or("missing tessellation artifact")?;
-                    let fs = fragment.as_ref().and_then(|_| stages.get(2).copied());
+                    let eval_cs_prog =
+                        stages.get(2).ok_or("missing tess eval compute artifact")?;
+                    let fs = fragment.as_ref().and_then(|_| stages.get(3).copied());
                     link_tessellation(
                         dev,
                         cache,
                         recipe,
                         vs_prog,
                         tess_prog,
+                        eval_cs_prog,
                         fs,
                         *sample_count,
                         color_formats,
                         blend,
-                        *depth_format,
-                        *stencil_format,
                         *alpha_to_coverage,
                         *rasterizer_discard,
                     )
@@ -1378,8 +1379,6 @@ pub unsafe fn create_graphics_pipeline(
         sample_count,
         color_formats: color_formats.clone(),
         blend: blend.clone(),
-        depth_format,
-        stencil_format,
         alpha_to_coverage,
         rasterizer_discard,
     };
@@ -1650,56 +1649,62 @@ pub unsafe fn create_graphics_pipeline(
                 &recipe,
                 &compiled[0],
                 &compiled[1],
-                compiled.get(2).map(AsRef::as_ref),
+                &compiled[2],
+                compiled.get(3).map(AsRef::as_ref),
                 sample_count,
                 &color_formats,
                 &blend,
-                depth_format,
-                stencil_format,
                 alpha_to_coverage,
                 rasterizer_discard,
             )
         };
-        let (vs_pso, vs_iface, ctrl_pso, eval_pso, iface, fs_meta) =
-            if dxil_metal::cache::source_compilation_disabled() {
-                pso_cache::run_archive_only(link)
-                    .map_err(|e| format!("Vulkan tessellation archive-only link failed: {e}"))?
-            } else {
-                link()?
-            };
+        let (
+            vs_pso,
+            vs_iface,
+            ctrl_pso,
+            eval_cs_pso,
+            render_pso,
+            iface,
+            field_map,
+            eval_stride_words,
+            fs_meta,
+        ) = if dxil_metal::cache::source_compilation_disabled() {
+            pso_cache::run_archive_only(link)
+                .map_err(|e| format!("Vulkan tessellation archive-only link failed: {e}"))?
+        } else {
+            link()?
+        };
         let vs_meta = tess_vs_stage_metadata(&vs_iface);
         record_recipe_if_live(&recipe, &blobs);
-        let stats_src = (!sealed).then(|| TessellationStatsSrc {
-            tcs: StageSrc {
-                module: Arc::clone(&tcs_module),
-                sref: tcs_ref,
-            },
-            tes: StageSrc {
-                module: Arc::clone(&tes_module),
-                sref: tes_ref,
-            },
-            tess_compiled: Arc::clone(&compiled[1]),
-            fs: fs_mod.as_ref().map(|(fm, fr)| StageSrc {
-                module: Arc::clone(fm),
-                sref: fr.clone(),
-            }),
-            rt: rt_cfg,
-        });
+        let stats_src = if !sealed {
+            fs_mod.as_ref().map(|(fm, fr)| TessellationStatsSrc {
+                eval_cs_compiled: Arc::clone(&compiled[2]),
+                fs: StageSrc {
+                    module: Arc::clone(fm),
+                    sref: fr.clone(),
+                },
+                rt: rt_cfg,
+            })
+        } else {
+            None
+        };
         return Ok(VkPipelineObj::Tessellation(Box::new(TessellationPipelineData {
             vs_pso,
             vs_iface,
             vs_meta,
             ctrl_pso,
-            eval_pso,
+            eval_cs_pso,
+            render_pso,
             iface,
+            field_map,
+            eval_stride_words,
             fs_meta,
             vertex_bindings,
             vertex_attrs,
             patch_control_points,
             raster,
             stats_src,
-            stats_eval: OnceLock::new(),
-            eval_cs: OnceLock::new(),
+            stats_render: OnceLock::new(),
         })));
     }
 

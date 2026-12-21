@@ -119,7 +119,10 @@ impl Interface {
                 .map(|r| {
                     let slot = r.slot as usize;
                     match (r.kind, resolve(model, r)) {
-                        (ResourceKind::Uniform | ResourceKind::Push, Some(Argument::Buffer(b)))
+                        (
+                            ResourceKind::Uniform | ResourceKind::Storage | ResourceKind::Push,
+                            Some(Argument::Buffer(b)),
+                        )
                             if b.device().registryID() == id
                                 && b.length() >= r.bytes as usize
                                 && readable(b) =>
@@ -129,6 +132,15 @@ impl Interface {
                         (ResourceKind::Texture2d, Some(Argument::Texture(t)))
                             if t.device().registryID() == id
                                 && sampled(device, t)
+                                && t.buffer().is_none_or(|b| readable(&b)) =>
+                        {
+                            Ok(Bound::Texture(slot, t))
+                        }
+                        (ResourceKind::StorageImage2d, Some(Argument::Texture(t)))
+                            if t.device().registryID() == id
+                                && t.textureType() == MTLTextureType::Type2D
+                                && t.sampleCount() == 1
+                                && (!r.writable || t.usage().contains(MTLTextureUsage::ShaderWrite))
                                 && t.buffer().is_none_or(|b| readable(&b)) =>
                         {
                             Ok(Bound::Texture(slot, t))

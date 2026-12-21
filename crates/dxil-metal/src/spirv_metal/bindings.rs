@@ -140,11 +140,15 @@ impl Default for BindingOptions {
 /// Both halves map to the source binding. Only the sampler uses a new
 /// internal binding, so Naga can validate and assign them independently.
 #[derive(Default)]
-pub(super) struct SplitBindings(pub BTreeMap<naga::ResourceBinding, naga::ResourceBinding>);
+pub(crate) struct SplitBindings(pub BTreeMap<naga::ResourceBinding, naga::ResourceBinding>);
 
 impl SplitBindings {
     pub fn original(&self, rb: naga::ResourceBinding) -> naga::ResourceBinding {
         self.0.get(&rb).copied().unwrap_or(rb)
+    }
+
+    pub fn is_combined(&self, rb: naga::ResourceBinding) -> bool {
+        self.0.contains_key(&rb)
     }
 
     pub fn remap(

@@ -55,18 +55,28 @@ fn abi() -> Value {
 pub enum Domain {
     Triangle,
     Quad,
+    Isoline,
 }
 impl Domain {
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Triangle => 0,
+            Self::Quad => 1,
+            Self::Isoline => 2,
+        }
+    }
     pub fn edges(self) -> u32 {
         match self {
             Self::Triangle => 3,
             Self::Quad => 4,
+            Self::Isoline => 2,
         }
     }
     pub fn factor_bytes(self) -> usize {
         match self {
             Self::Triangle => 8,
             Self::Quad => 12,
+            Self::Isoline => 4,
         }
     }
 }
@@ -97,9 +107,9 @@ impl Spacing {
     }
 }
 
-/// Absent modes must come from the companion. V1 only implements equal spacing;
-/// `spacing` is omitted from serialized JSON when `Equal` so v1 symbols/ABI stay
-/// byte-for-byte identical.
+/// Absent modes must come from the companion. `spacing` is omitted when `Equal`
+/// and `point_mode` is omitted when `false` so existing equal-spacing triangle/quad
+/// symbols and ABI JSON stay byte-for-byte identical.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Modes {
@@ -108,6 +118,8 @@ pub struct Modes {
     pub equal_spacing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spacing: Option<Spacing>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub point_mode: bool,
     pub output_points: Option<u32>,
 }
 impl Modes {
@@ -137,6 +149,7 @@ impl Modes {
                 None | Some(Spacing::Equal) => None,
                 other => other,
             },
+            point_mode: self.point_mode || other.point_mode,
             output_points: agree(self.output_points, other.output_points, "output sizes")?,
         })
     }
@@ -188,8 +201,10 @@ pub struct Field {
 #[serde(rename_all = "snake_case")]
 pub enum ResourceKind {
     Uniform,
+    Storage,
     Push,
     Texture2d,
+    StorageImage2d,
     Sampler,
 }
 
@@ -203,6 +218,8 @@ pub struct Resource {
     pub slot: u32,
     /// Padded Metal allocation size for buffers. Zero for opaque handles.
     pub bytes: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,7 +273,7 @@ impl StageLayout {
         }
     }
 
-    pub(crate) fn compute_eval_function(&self) -> Function {
+    pub fn compute_eval_function(&self) -> Function {
         let bytes = serde_json::to_vec(&(SCHEMA, "eval-compute/v1", self))
             .expect("serializable stage layout");
         let suffix = crate::hash::hash128(&bytes);
@@ -264,6 +281,37 @@ impl StageLayout {
             name: format!("pf_tess_evaluate_cs_{suffix:032x}"),
             kind: FunctionKind::Kernel,
         }
+    }
+
+    pub fn fetch_function(&self) -> Function {
+        let bytes = serde_json::to_vec(&(SCHEMA, "eval-fetch/v1", self))
+            .expect("serializable stage layout");
+        let suffix = crate::hash::hash128(&bytes);
+        Function {
+            name: format!("pf_tess_fetch_{suffix:032x}"),
+            kind: FunctionKind::Vertex,
+        }
+    }
+
+    /// Packed `(src_slot, dst_word, lanes)` mapping and total word stride shared by
+    /// `compute_eval_function` and `fetch_function` for standalone Metal 4 tessellation.
+    pub fn fetch_fields(&self) -> (Vec<(u32, u32, u32)>, u32) {
+        let mut fields = vec![(0u32, 0u32, 4u32)];
+        let mut word = 4u32;
+        let mut locs: Vec<(u32, u32)> = self
+            .outputs
+            .iter()
+            .filter_map(|f| match f.semantic {
+                Semantic::Location(n) => Some((n, f.components)),
+                _ => None,
+            })
+            .collect();
+        locs.sort_by_key(|&(n, _)| n);
+        for (loc, comps) in locs {
+            fields.push((loc + 1, word, comps));
+            word += comps;
+        }
+        (fields, word)
     }
 
     pub fn input_slots(&self) -> u32 {
@@ -298,7 +346,9 @@ impl StageLayout {
                 return Err(invalid("control group width"));
             }
         } else if self.modes.domain.is_none() || self.threads_per_patch != 0 {
-            return Err(unsupported("evaluation requires a triangle or quad domain"));
+            return Err(unsupported(
+                "evaluation requires a triangle, quad, or isoline domain",
+            ));
         }
         for (input, fields) in [(true, &self.inputs), (false, &self.outputs)] {
             let mut seen = BTreeSet::new();
@@ -331,7 +381,9 @@ impl StageLayout {
                 }
             }
             if !input
-                && (control && !(seen.contains(&Outer) && seen.contains(&Inner))
+                && (control
+                    && (!seen.contains(&Outer)
+                        || (self.modes.domain != Some(Domain::Isoline) && !seen.contains(&Inner)))
                     || !control && !seen.contains(&Position))
             {
                 return Err(unsupported(
@@ -344,11 +396,11 @@ impl StageLayout {
         for r in &self.resources {
             use ResourceKind::*;
             let (space, ok) = match r.kind {
-                Uniform | Push => (
+                Uniform | Storage | Push => (
                     0,
                     (FIRST_RESOURCE..31).contains(&r.slot) && r.bytes > 0 && !r.combined,
                 ),
-                Texture2d => (1, r.slot < 128 && r.bytes == 0),
+                Texture2d | StorageImage2d => (1, r.slot < 128 && r.bytes == 0),
                 Sampler => (2, r.slot < 16 && r.bytes == 0),
             };
             if !ok
@@ -387,6 +439,7 @@ pub struct Draw {
     pub domain: Domain,
     pub order: Order,
     pub spacing: Spacing,
+    pub point_mode: bool,
 }
 
 impl Interface {
@@ -419,11 +472,16 @@ impl Interface {
         Self::new(control.control.clone(), evaluation.evaluation.clone())
     }
     pub fn functions(&self) -> Vec<Function> {
-        self.control
-            .iter()
-            .map(|c| c.function(true))
-            .chain(self.evaluation.iter().map(|e| e.function(false)))
-            .collect()
+        let mut out: Vec<Function> = self.control.iter().map(|c| c.function(true)).collect();
+        if let Some(e) = &self.evaluation {
+            if e.modes.domain == Some(Domain::Isoline) {
+                out.push(e.compute_eval_function());
+                out.push(e.fetch_function());
+            } else {
+                out.push(e.function(false));
+            }
+        }
+        out
     }
     pub(super) fn check(&self) -> Result<Modes> {
         if self.schema != SCHEMA
@@ -448,7 +506,10 @@ impl Interface {
             }
         }
         if let (Some(c), Some(e)) = (&self.control, &self.evaluation) {
-            if (!modes.equal_spacing && modes.spacing.is_none()) || modes.order.is_none() {
+            let need_order = modes.domain != Some(Domain::Isoline);
+            if (!modes.equal_spacing && modes.spacing.is_none())
+                || (need_order && modes.order.is_none())
+            {
                 return Err(invalid("pair lacks spacing or winding"));
             }
             for field in &e.inputs {
@@ -507,8 +568,9 @@ impl Interface {
             patch_bytes: bytes(patch + out * point, 16)?,
             factor_bytes: bytes(domain.factor_bytes() as u32 / 2, 2)?,
             domain,
-            order: modes.order.unwrap(),
+            order: modes.order.unwrap_or(Order::Ccw),
             spacing: modes.effective_spacing(),
+            point_mode: modes.point_mode,
         })
     }
 }
