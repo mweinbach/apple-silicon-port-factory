@@ -32,9 +32,10 @@ When you run `port-runner` on a Windows `.exe`, five layers do the work:
    directly on macOS primitives: Mach/POSIX threads and waits, AppKit windows and HID/
    GameController input, CoreAudio for WASAPI, a `~/Translator` virtual `C:\` filesystem, plus
    Direct3D 12, Direct3D 11, and Vulkan entry points.
-4. **Shaders (`crates/dxil-metal`)** — Converts DXIL SM 6.x through Apple's Metal Shader Converter
-   (`libmetalirconverter.dylib`), legacy FXC SM 4/5 through `libdxilconv.dylib`, and SPIR-V/WGSL
-   through `naga`. Caches both `.metallib` output and compiled `MTL4Archive` pipelines.
+4. **Shaders (`crates/dxil-metal`)** — Defaults to `PORT_SHADER_COMPILER=native` for macOS
+   and iOS builds. NativeDxil, NativeDxbc and NativeSm13 lower supported Direct3D shaders.
+   Naga handles portable SPIR-V, WGSL and GLSL. Build libraries with Xcode’s Metal tools.
+   Keep unsupported inputs visible and preserve the producer in sealed caches.
 5. **GPU execution (`crates/d3d12-metal`)** — Drives Metal 4 directly: command queues/lists,
    residency sets, descriptor tables, mesh shaders, DXR 1.1 ray tracing, GPU indirect command
    buffers, and `MTL4FXSpatialScaler` MetalFX upscaling.
@@ -158,7 +159,9 @@ cargo hybrid-test
 ```
 
 Key host paths and env vars:
-- **Metal Shader Converter 4.0.1**: `~/.local/opt/metal-shaderconverter` (override with `METAL_IRCONVERTER_DYLIB`). Out-of-process worker: `cargo build --release -p dxil-metal --bin dxil-metald`.
+- **Shader tooling** uses `metal` and `metallib`. Neither Apple MSC nor DXILConv is required.
+  `PORT_SHADER_COMPILER=msc` and `prefer-native` explicitly opt into reference tooling on macOS.
+  Build the optional worker with `cargo build --release -p dxil-metal --bin dxil-metald`.
 - **Virtual Windows root (`C:\`)**: `~/Translator` (`TRANSLATOR_HOME` or `AW2_DRIVE_C`).
 - **AOT block cache**: `~/Library/Caches/port-factory/aot` (`PORT_AOT_DIR`, fallback `AW2_DLL_AOT_DIR`).
 - **Primary env prefix**: use `PORT_*` for new knobs (`PORT_METALFX=0`, `PORT_D3D11=0`, `PORT_AOT_DIR`, `PORT_HEADLESS=1`, `PORT_MANIFEST`, `PORT_GAME_DIR`). Legacy `AW2_*` aliases still work where kept for compatibility.

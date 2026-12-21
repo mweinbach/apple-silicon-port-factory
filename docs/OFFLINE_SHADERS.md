@@ -161,7 +161,7 @@ D3D12 DXIL uses the shared runtime pipeline. Supply the serialized global root u
   --root-signature "$d/src/sample.root" --out "$d/reference.metallib"
 ```
 
-* `msc` is the default for DXIL and SM4/5 unless the pipeline configuration selects another policy. MSC emits a library and reflection. Asking it for MSL fails.
+* `native` is the default for DXIL and SM4/5. Select `msc` explicitly for reference conversion. MSC emits a library and reflection. Asking it for MSL fails.
 * `native` is strict. A rejected stage, operation, option or binding produces a nonzero exit. `--msl-only` selects native for these inputs when no policy is set.
 * `prefer-native` uses the runtime's mixed policy. The single-stage path can choose MSC for linked stages, an active recipe selection or an unsupported native operation. Inspect `producer` and `direct3d.fallback`. A current translation diagnostic cannot reconstruct the historical reason for a cache hit.
 * A stage flag checks the input. It cannot supply companion shaders, stream layout, tessellation state or a ray state object. Use the pipeline recipe for linked or generated stages. Its key and chosen compiler can differ from the standalone result, even with the same input bytes.

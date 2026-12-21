@@ -22,8 +22,8 @@ through selection. A native cache hit runs the same check.
 
 | Compiler policy | Ordinary linked group |
 | --- | --- |
-| `msc` (default) | Keeps the historical stage lookup, vertex fallback, null-fragment proof and v3 device key sequence. Historical entries can lack a producer tag. |
-| `native` | Requires native stages. A capability decline, invalid input, missing artifact or failed link is an error. |
+| `msc` (opt-in) | Keeps the historical stage lookup, vertex fallback, null-fragment proof and v3 device key sequence. Historical entries can lack a producer tag. |
+| `native` (default) | Requires native stages. A capability decline, invalid input, missing artifact or failed link is an error. |
 | `prefer-native` | The shared compiler chooses both stages together. In exploratory mode only an explicit capability decline permits reference conversion. With a selection file, listed recipes require native and unlisted recipes use the reference path. |
 
 `PORT_SHADER_COMPILER` selects this policy. `PORT_SHADER_BACKEND` independently

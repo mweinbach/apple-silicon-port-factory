@@ -4,7 +4,9 @@
 
 Steps 2–4 and 6–10 have local implementations. Complete Step 1 with owned
 canaries and Step 5 with a provisioned USB iPhone. Follow the [release checklist](RELEASE.md)
-for live storefronts, Apple MSC, GPU coverage, Developer ID and second-Mac assessment.
+for live storefronts, GPU coverage, Developer ID and second-Mac assessment.
+Verify the default native build on a Mac with Xcode’s Metal tools and no MSC.
+Reserve `msc` and `prefer-native` for explicit [reference tests](SHADERS.md).
 
 ## Take a second offline game past menus
 

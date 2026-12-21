@@ -481,8 +481,8 @@ experiment. Choose a producer, where to run it and the target platform independe
 
 | Setting | Effect |
 | --- | --- |
-| `PORT_SHADER_COMPILER=msc` | Default compatibility path for modern Direct3D. Useful for recording reference outputs and reading historical caches. |
-| `PORT_SHADER_COMPILER=native` | Require project lowering. An unsupported request fails, even with a reference library available. |
+| `PORT_SHADER_COMPILER=msc` | Explicit compatibility path for modern Direct3D. Useful for recording reference outputs and reading historical caches. |
+| `PORT_SHADER_COMPILER=native` | Default. Require project lowering. An unsupported request fails, even with a reference library available. |
 | `PORT_SHADER_COMPILER=prefer-native` | Without a selection file, try the native group and allow compatibility on an explicit capability decline. Use this for exploration. A compiler error, a failed link or an invalid live binding still matters. |
 | `PORT_SHADER_SELECTION=FILE` with `prefer-native` | Pin the exact mixed compiler and explicitly chosen Direct3D groups. Listed groups require native support. Other selectable groups and standalone Direct3D requests use the reference path. An empty approval list is meaningful. |
 | `PORT_SHADER_BACKEND` | Use `inprocess` or `helper` for compilation. Choose `cache-only` to forbid conversion. |

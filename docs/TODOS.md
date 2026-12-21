@@ -289,7 +289,7 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
 - [x] **Standalone ASPF engineering (Steps 2–4, 6–10)** — [DMG pipeline](RELEASE.md),
       SDK updates, licensing and release workflow.
 - [ ] Verify owned canaries (Step 1), USB iPhone execution (Step 5), live storefronts,
-      Apple MSC installation, GPU families and Developer ID notarization on a second Mac.
+      native builds without Apple MSC, GPU families and Developer ID notarization on a second Mac.
 
 - [x] **Interactive Steam Launcher & One-Command CLI (`crates/port-factory/src/{launcher,steam_library}.rs`):**
       Added `steam-setup` (auto-installs official native Apple Silicon `SteamRE/DepotDownloader`),
@@ -301,8 +301,8 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       builds, verification, device management, storage, persistent jobs and embedded Runtime SDK.
       Distribution signing, notarization and physical-device validation remain separate.
 - [x] **Self-contained `.app` frameworks (`steam_library.rs`):** `steam-convert --format app`
-      uses external Apple MSC by default. Local development builds can explicitly opt into
-      staging it. The native launcher resolves staged libraries with an empty
+      defaults to the built-in native shader compiler, as does iOS packaging.
+      Only explicit `msc` or `prefer-native` development builds may stage Apple MSC. The native launcher resolves staged libraries with an empty
       environment (verified by compiling and executing the generated launcher under `env_clear()`;
       cold Finder launch of a full converted game remains tracked in [the cold-launch milestone](WHATS_NEXT.md#package-and-relaunch)).
 - [x] **Verify `cargo opsdb -- doctor`:** Checks five generated TSVs, catalog source references, the zero-new-stub policy and the

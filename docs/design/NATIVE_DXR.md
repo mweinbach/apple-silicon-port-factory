@@ -70,8 +70,8 @@ pipeline and absent on a native link.
 
 | Selection | Behavior |
 | --- | --- |
-| Default or `msc` | Preserve reference export, helper, fusion and device keys, including older reference replay. |
-| `native` | Require the linked native artifact. A failed import, build or admission is an error. |
+| Explicit `msc` | Preserve reference export, helper, fusion and device keys, including older reference replay. |
+| `native` (default) | Require the linked native artifact. A failed import, build or admission is an error. |
 | `prefer-native` | Select the whole recipe. An explicit producer decision must match on hits and misses. Without a decision, only a reported unsupported translation allows a reference build. Malformed inputs, Metal errors and invalid live bindings are errors. |
 | `cache-only` backend | Recover the actual cached producer from the selected namespace. A missing, corrupt or conflicting artifact fails. No import, conversion or producer substitution occurs on a dispatch hit. Device archives are separate and can require destination preparation. |
 

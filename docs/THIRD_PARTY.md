@@ -17,10 +17,10 @@ and `vgmstream`). Pass `--all` to include every reference checkout.
 
 | Component | Version | How it's used | Install |
 |---|---|---|---|
-| **Apple Metal Shader Converter** (`libmetalirconverter.dylib`) | 4.0.1 | Core DXIL → Metal AIR translator used by `crates/dxil-metal` (required for D3D12/D3D11 shaders). | `./scripts/install_metal_shader_converter.sh` → `~/.local/opt/metal-shaderconverter` (override `METAL_IRCONVERTER_DYLIB`) |
-| **dxilconv** (`libdxilconv.dylib`) | Pinned DXC commit (NCSA) | Optional SM 4/5 FXC DXBC → DXIL converter used by `crates/dxil-metal` and D3D11. Built from open-source Microsoft DXC with a small macOS build patch. | `crates/dxil-metal/tools/dxilconv/build.sh` → `~/.local/lib` (override `AW2_DXILCONV`) |
+| **Apple Metal Shader Converter** (`libmetalirconverter.dylib`) | 4.0.1 | Optional reference compiler for `msc` and `prefer-native` on macOS. | `./scripts/install_metal_shader_converter.sh` → `~/.local/opt/metal-shaderconverter` (override `METAL_IRCONVERTER_DYLIB`) |
+| **dxilconv** (`libdxilconv.dylib`) | Pinned DXC commit (NCSA) | Optional SM 4/5 FXC DXBC → DXIL converter for the MSC path. Built from open-source Microsoft DXC with a small macOS build patch. | `crates/dxil-metal/tools/dxilconv/build.sh` → `~/.local/lib` (override `AW2_DXILCONV`) |
 | **MoltenVK** (`libMoltenVK.dylib`) | Homebrew / Vulkan SDK | Optional runtime backend dynamically `dlopen`ed by `crates/win32-rt/src/misc/vulkan_1.rs` for Windows Vulkan games. | `brew install molten-vk` (override `PORT_VULKAN_DYLIB`) |
-| **Xcode Metal Toolchain** (`xcrun -sdk macosx metal`) | Matching Xcode | Optional offline compiler for turning `naga`-generated MSL (from SPIR-V/WGSL) into `.metallib` files. | Xcode / `xcodebuild -downloadComponent MetalToolchain` |
+| **Xcode Metal Toolchain** (`xcrun -sdk macosx metal`) | Matching Xcode | Builds native Direct3D and Naga-generated MSL into `.metallib` files. | Xcode / `xcodebuild -downloadComponent MetalToolchain` |
 
 ---
 
@@ -115,7 +115,7 @@ Pinned to match the versions shipped by Alan Wake 2 v1.2.10:
 | **Audiokinetic Wwise 2022.1** | Runs as original guest code over our CoreAudio WASAPI shim for any game, or natively via `crates/wwise-audio` (`AW2_AUDIO=native` for Alan Wake 2). |
 | **Compression DLLs (`oo2core_*`, `zstd`, `lz4`)** | Let shipping PE DLLs execute natively through `x86-runtime`'s ARM64 block JIT unless a real, tested native implementation exists — never stub them with `memcpy`. |
 | **Coherent Gameface (`cohtml`, `RenoirCore`, `v8`)** | Runs through `x86-runtime` + `d3d12-metal` (V8 with `--jitless` when configured via `game.toml` to avoid guest RWX codegen). |
-| **Bink 2 (`bink2w64.dll`)** | Runs through `x86-runtime`; BinkGPU SM 5.0 shaders convert via `libdxilconv` → Metal 4, and Bink audio runs via `xaudio2_9redist.dll` on our WASAPI shim. |
+| **Bink 2 (`bink2w64.dll`)** | Runs through `x86-runtime`; historical BinkGPU SM 5.0 shader tests used `libdxilconv` → Metal 4, and Bink audio runs via `xaudio2_9redist.dll` on our WASAPI shim. |
 | **Vendor upscalers & anti-tamper/SDKs (`sl.interposer`, `libxess`, EOS, Razer Chroma)** | Honest stubs or native redirects (`amd_fidelityfx_loader_dx12` routes upscaling to Apple `MTL4FXSpatialScaler` MetalFX). |
 
 ---

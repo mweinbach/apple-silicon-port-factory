@@ -63,8 +63,8 @@ plus a starter template at [`games/_template/game.toml`](games/_template/game.to
     [packages](docs/VULKAN_PACKAGING.md) them with a matching driver for playback.
   - **[Shader kit](docs/SHADER_KIT.md)** translates supported original Direct3D programs to Metal,
     processes Vulkan shaders and links opt-in WGL programs. Inspect inputs, replay captured
-    compute work and package checked libraries for another machine. MSC remains the default
-    for modern Direct3D. Each destination prepares its own Metal pipeline archives.
+    compute work and package checked libraries for another machine. The built-in converter is the default
+    for Direct3D on macOS and for iOS builds. Each destination prepares its own Metal pipeline archives.
     Build the host tools together with `scripts/build_shader_kit.sh out/shader-kit`.
     The [coverage report](docs/design/SHADER_KIT_COVERAGE.md) separates the 7,750 linked
     Direct3D recipes, Vulkan sample results, device tests and remaining differences.
@@ -101,10 +101,11 @@ plus a starter template at [`games/_template/game.toml`](games/_template/game.to
    # Only for Alan Wake 2 decompilation work:
    brew install git-lfs && git lfs install && git lfs pull
    ```
-2. **Install Apple Metal Shader Converter 4.0.1** (downloaded from Apple Developer) and verify
-   host prerequisites:
+2. **Install the Metal Toolchain in Xcode Components** and check the build host.
+   ASPF defaults to `PORT_SHADER_COMPILER=native`. Neither macOS nor iOS requires
+   an Apple Metal Shader Converter (MSC) download. Use `msc` or `prefer-native`
+   only for [reference comparisons and legacy caches](docs/SHADERS.md).
    ```sh
-   ./scripts/install_metal_shader_converter.sh /path/to/Metal_Shader_Converter.pkg
    ./scripts/setup.sh
    ```
    *(Optional)* Fetch upstream reference repositories (`directx-headers`, `vgmstream`, etc.) into
@@ -177,9 +178,8 @@ and game manifest using the current workspace. Check any local manifest edits.
 You can also pass an installed game or game directory. To use newer captures,
 pass `--shader-manifest DIR` (contains `records.aw2m`) and `--pso-manifest DIR`
 (contains `records.p2m`). Otherwise a game directory uses the per-game captures.
-Install Xcode's Metal tools and
-[Metal Shader Converter](https://developer.apple.com/metal/shader-converter/)
-on the build Mac. Provide DXILConv for legacy shader inputs.
+Use Xcode’s Metal tools on the build Mac. For iOS, use
+`ios-bundle --from-mac-capture DIR` to compile for the device target.
 
 To extend the same revision's coverage, copy both capture directories from the
 development app once. Reuse the writable copies across play sessions, then pass

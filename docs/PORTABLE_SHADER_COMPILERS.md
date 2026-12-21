@@ -30,8 +30,8 @@ empty capture selects just the recipes there too.
 
 | `PORT_SHADER_COMPILER` | Build inputs | Signed inventory |
 | --- | --- | --- |
-| `msc` (default) | Metal Shader Converter, plus DXILConv for legacy reflection | v1, one `ir…` namespace |
-| `native` | Supported original requests and Xcode tools. Unsupported stages fail the build | v2, one `pf2-native-<32 lowercase hex>` namespace |
+| `msc` (opt-in) | Metal Shader Converter, plus DXILConv for legacy reflection | v1, one `ir…` namespace |
+| `native` (default) | Supported original requests and Xcode tools. Unsupported stages fail the build | v2, one `pf2-native-<32 lowercase hex>` namespace |
 | `prefer-native` | Native tools and MSC, plus DXILConv for legacy reflection | v2, one `pf2-mixed-<32 lowercase hex>` namespace |
 
 `PORT_SHADER_BACKEND` selects how to execute a compiler. The release builder

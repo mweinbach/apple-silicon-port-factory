@@ -250,13 +250,16 @@ selects the host runner. SDK overrides must match the recorded digests.
 ### macOS app requirements and runtime state
 
 Both development and sealed apps target Apple Silicon, Metal 4 and macOS 27.0 or later.
-Development builds use host MSC for shader conversion. Install an Apple-signed
-package with `port-factory install-msc FILE.pkg --json` or set `METAL_IRCONVERTER_DYLIB`.
-The default install updates `~/.local/opt/metal-shaderconverter`. With `--dest DIR`,
-the symlink lives alongside DIR. Use `--bundle-msc` only for local use. The
-bundled Apple software cannot be redistributed. `bundle-verify` reports
-`host-msc`, `bundled-msc-local-only` or `sealed-no-msc` in the `msc_mode` check. Legacy DXBC conversion needs
-`libdxilconv.dylib` and Vulkan needs `libMoltenVK.dylib`. Sealed builds omit compiler libraries.
+The built-in converter (`PORT_SHADER_COMPILER=native`) uses Xcode’s Metal tools for
+development apps and for offline macOS and iOS compilation. Apple MSC and DXILConv
+are optional. Sealed apps omit the compilers. Vulkan still needs MoltenVK.
+
+For reference tests, opt into `PORT_SHADER_COMPILER=msc` or `prefer-native` on macOS.
+Use `port-factory install-msc FILE.pkg --json` with an Apple-signed package or set
+`METAL_IRCONVERTER_DYLIB`. Reference conversion of legacy DXBC needs `libdxilconv.dylib`.
+Only these policies permit `--bundle-msc` for local use. Do not redistribute Apple software.
+The `msc_mode` check in `bundle-verify` distinguishes `native-no-msc`, `sealed-no-msc`,
+`host-msc-opt-in` and `bundled-msc-local-only`.
 
 Both `steam-port` and `steam-convert` accept `--manifest FILE`. Use game-relative paths for
 `exe` and `working_dir`. The guest starts in the executable's directory when `working_dir`

@@ -1,10 +1,19 @@
 # Shader release decisions on Apple Silicon
 
-**Keep the existing defaults.** Use the native compiler explicitly for a
-known capture. Keep its previous signed package and caches until the
-candidate has passed cold preparation, a fresh cache-only launch and
-representative gameplay. A failed request or a change in bindings must
-remain visible to the operator.
+**Native is the default for macOS and iOS builds.** The policy change does
+not establish parity. Unsupported shaders fail without Apple MSC fallback.
+Use `PORT_SHADER_COMPILER=msc` for reference runs and `prefer-native` to
+explicitly allow mixed compilation on macOS. Historical results below
+describe the tested revisions, including workloads where MSC was faster.
+
+Known limits include native DXBC structured UAV counters and hull/domain
+tessellation, and partial sample masks on native graphics pipelines. The
+negative tests check that these requests fail. They provide no evidence of
+successful playback. Runtime HLSL source compilation still uses DXC.
+
+Keep the previous signed package and caches until a candidate passes cold
+preparation, a fresh cache-only launch and representative gameplay. Verify
+live bindings and output on each target device.
 
 The original M3 Ultra qualification ran on macOS 27.3 with locally signed
 apps and guest tools from `82ae2cd1d`. The newer compiler and replay executables

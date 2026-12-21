@@ -11,7 +11,7 @@ their games from signed packages with shader conversion disabled. On
 eight saved dispatches with exact output, only forest composition ran
 consistently faster than the recorded implementation, by about 0.8%.
 
-**Keep Metal Shader Converter (MSC) as the compatibility default.**
+**This experiment used Metal Shader Converter (MSC) as the compatibility default.**
 Use the native selections to reproduce the comparisons and investigate
 individual passes. The measurements do not establish a frame-time gain.
 
@@ -286,4 +286,4 @@ For the second run, reverse the list of snapshots, use `--seed 2026` and
 save separate reports. Retain failures alongside the timings. The
 [selection review](../../tools/shader-promotion/README.md)
 requires a frozen experiment and independent gameplay evidence before
-approving a change. MSC remains the compatibility default.
+approving a change. Use `PORT_SHADER_COMPILER=msc` to reproduce the original reference configuration.

@@ -1,5 +1,9 @@
 # ASPF releases for Apple Silicon
 
+macOS and iOS builds use the built-in native converter with Xcode’s Metal tools.
+Verify with MSC absent. The `msc` and `prefer-native` policies are explicit
+developer opt-ins and are outside the release prerequisites.
+
 ASPF is experimental. Distribute the tools and source separately from any user-owned
 game. A local ad-hoc image is for testing. Public distribution requires a Developer ID
 Application signature, a notarized and stapled DMG, and the matching source.
@@ -175,7 +179,7 @@ PORT_RUNTIME_SDK="$copied_app/Contents/Resources/Runtime" \
 | Developer ID, notary service, stapling and second-Mac Gatekeeper | Pending credentials and independent Mac |
 | Hosted release workflow | Pending protected release run |
 | Live Steam and Epic sign-in and acquisition | Pending accounts and owned games |
-| Apple MSC 4.0.1 installation | Pending official signed package |
+| Optional Apple MSC reference comparison | Requires an official signed package only for this comparison |
 | Step 1 canaries and commercial compatibility matrix | Pending legally owned offline titles and gameplay checks |
 | Step 5 execution | Pending signing profile and USB-connected iPhone |
 | Apple7, Apple8 and Apple9 graphics coverage | Pending hardware matrix |

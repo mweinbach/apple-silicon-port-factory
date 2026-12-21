@@ -2,7 +2,7 @@
 
 Set `PORT_SHADER_COMPILER=native` to require native translation of
 `Buffer<T>` and `RWBuffer<T>` from the original DXIL and root signature.
-MSC remains the default. Translation does not inspect live descriptors.
+The native compiler is the default. Translation does not inspect live descriptors.
 The same program can see different formats, offsets and storage paths on
 successive dispatches.
 

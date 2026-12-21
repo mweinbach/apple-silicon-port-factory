@@ -14,15 +14,9 @@ Related docs: [End Goal](END_GOAL.md) · [What's Next](WHATS_NEXT.md) · [ToDos]
 ### Required for the universal factory
 - **Apple Silicon Mac** running macOS with **Metal 4** support and Xcode Command Line Tools.
 - **Rust toolchain** with `aarch64-apple-darwin` target (`rustup target add aarch64-apple-darwin`).
-- For the default Direct3D compilation path, install **Apple Metal Shader Converter 4.0.1**
-  (`libmetalirconverter.dylib`). The [native compiler](SHADER_KIT.md) and verified
-  precompiled playback can run without it.
-  ```sh
-  ./scripts/setup.sh
-  # or directly:
-  ./scripts/install_metal_shader_converter.sh
-  ```
-  Installs to `~/.local/opt/metal-shaderconverter` (override with `METAL_IRCONVERTER_DYLIB`).
+- Install Xcode’s **Metal Toolchain** for [native compilation](SHADER_KIT.md) and run
+  `./scripts/setup.sh`. macOS and iOS builds default to `PORT_SHADER_COMPILER=native`.
+  Only explicit `msc` or `prefer-native` comparisons need Apple Metal Shader Converter.
 - **Git LFS** (optional; only the large Alan Wake 2 analysis tables such as `db/progress.tsv` and
   `db/throws.tsv` live there — the catalogs that `cargo opsdb -- doctor` checks are plain text):
   ```sh

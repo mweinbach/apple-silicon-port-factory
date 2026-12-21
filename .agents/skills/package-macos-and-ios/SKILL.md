@@ -44,9 +44,11 @@ cargo opsdb -- bundle-verify out/apps/MyGame.app
 cargo opsdb -- bundle-export out/apps/MyGame.app /Volumes/MySSD
 ```
 
-- `Contents/Frameworks/` must stage `libmetalirconverter.dylib` (plus optional `libdxilconv.dylib`
-  / `libMoltenVK.dylib`) with normalized `minos <= 15.x` and `@rpath` install names alongside
-  release `port-runner` and `dxil-metald` in `Contents/MacOS/`, booting cleanly under `env_clear()`.
+- Native macOS builds stage `port-runner` and `dxil-metald` without MSC or DXILConv.
+  Check `native-no-msc` and cold launch with a clean environment. Sealed builds omit the
+  helper and report `sealed-no-msc`. Only explicit `msc` or `prefer-native` local builds
+  may use `--bundle-msc`. Keep reference libraries out of Runtime and distributed apps.
+- Use `ios-bundle --from-mac-capture DIR` to build target AIR from the original requests.
 - *(For the bespoke Alan Wake 2 macOS bundle, use `./scripts/package_app.sh [--copy-to ...]`.)*
 
 ## 3. iOS / iPadOS Zero-`MAP_JIT` `.app` / `.ipa` & Physical Device Deploy

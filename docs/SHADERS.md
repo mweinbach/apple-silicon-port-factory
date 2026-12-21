@@ -19,12 +19,25 @@ layouts through MoltenVK, with optional [offline playback](VULKAN_PACKAGING.md).
 
 ---
 
-## 1. Compatibility inputs
+## 1. Native inputs and optional reference tools
 
-| Input format | Path to Metal | Runtime dependency |
+`PORT_SHADER_COMPILER=native` is the default for macOS and iOS builds.
+The in-process and `dxil-metald` backends use Xcode’s Metal tools without
+Apple Metal Shader Converter (MSC) or DXILConv. Unsupported requests fail.
+Use `ios-bundle --from-mac-capture DIR` to prepare target libraries for iOS.
+No device-side compilation is required.
+
+On macOS, `PORT_SHADER_COMPILER=msc` selects the reference compiler and
+`prefer-native` permits reference fallback. These opt-ins require Apple MSC
+for reference compilation and DXILConv for the legacy FXC reference path.
+Existing sealed inventories identify their own compiler namespace.
+
+| Input format | Path to Metal | Build dependency |
 |---|---|---|
-| **DXIL (SM 6.0–6.6, plus SM 6.8/6.9 lowering)** | `DXBC(DXIL)` → Apple Metal Shader Converter (`libmetalirconverter.dylib` 4.0.1) → `.metallib` | `~/.local/opt/metal-shaderconverter` (install via `./scripts/install_metal_shader_converter.sh`, override `METAL_IRCONVERTER_DYLIB`) |
-| **Legacy FXC DXBC (SM 4.0 / 5.x)** | `DXBC(SHEX/SHDR)` → `libdxilconv.dylib` → signed DXIL 1.0 → Metal Shader Converter → `.metallib` | Optional `libdxilconv.dylib` (build via `crates/dxil-metal/tools/dxilconv/build.sh`, override `AW2_DXILCONV`). Cache keys use the original DXBC digest. |
+| Supported DXIL (SM 6.x) | NativeDxil → MSL | Xcode `metal` and `metallib` |
+| Supported FXC DXBC (SM 4/5) | NativeDxbc → MSL | Xcode Metal tools |
+| Supported SM 1–3 tokens | NativeSm13 → MSL | Xcode Metal tools |
+| Desktop OpenGL GLSL | Naga with the project’s programmable GL linker | Xcode Metal tools for libraries |
 | **Vulkan SPIR-V (`.spv`) & WebGPU WGSL (`.wgsl`)** | `naga` (`spv-in`/`wgsl-in` → IR → `msl-out`) → `.metal` → `xcrun -sdk macosx metal` + `metallib` → `.metallib` | `naga` is built in. Offline `.metallib` emission requires Xcode's Metal Toolchain; when absent, returns honest `Error::Load` (never fake `MTLB` bytes). Live Vulkan defaults to forwarding SPIR-V to MoltenVK. See [live Vulkan](VULKAN_SHADERS.md) for optional processing. |
 
 ---
@@ -37,7 +50,7 @@ layouts through MoltenVK, with optional [offline playback](VULKAN_PACKAGING.md).
    - Extracts entry points from `PSV0` (validator 1.8+) or LLVM bitcode function definitions, DXR
      library exports from `RDAT`, and wave-size hints (`MinimumExpectedWaveLaneCount` /
      `MaximumExpectedWaveLaneCount`) from `PSV0`.
-   - Converts SM 4/5 containers transparently via `libdxilconv.dylib` when present.
+   - NativeDxbc reads SM 4/5 directly. Only the reference route uses `libdxilconv.dylib`.
 
 2. **Root signatures (`src/root_signature.rs`)**
    - Parses and serializes D3D12 Root Signatures (`1.0` and `1.1`) and lowers them to
@@ -46,13 +59,14 @@ layouts through MoltenVK, with optional [offline playback](VULKAN_PACKAGING.md).
      `covering_bindings`) from `PSV0`/`RDAT` metadata for offline prewarming and standalone tests.
 
 3. **Compilation, out-of-process worker & portable Tier-1 disk cache (`src/compiler.rs`, `src/cache.rs`, `src/ffi.rs`, `src/bin/dxil-metald.rs`)**
-   - Calls `IRCompilerAllocCompileAndLink` (or `IRCompilerAllocCombineCompileAndLink` for fused DXR
+   - Native builds emit MSL. The MSC reference path calls `IRCompilerAllocCompileAndLink` (or `IRCompilerAllocCombineCompileAndLink` for fused DXR
      hit groups).
    - For crash isolation or x86-64 Rosetta runs (where `libmetalirconverter.dylib` is arm64-only),
      `dxil-metal` spawns the native arm64 worker binary `dxil-metald`
      (`cargo build --release -p dxil-metal --bin dxil-metald`, override `PORT_SHADERD` /
      `AW2_SHADERD`).
-   - Fingerprints `libmetalirconverter.dylib` by its immutable Mach-O `LC_UUID` (with automatic
+   - Native and mixed caches use `pf2-native-…` and `pf2-mixed-…` respectively.
+     The MSC reference path fingerprints `libmetalirconverter.dylib` by its immutable Mach-O `LC_UUID` (with automatic
      prefix fallback to legacy `mtime`-suffixed directories), so prewarmed `.aw2s` `.metallib`
      entries stay valid when copied into `.app/Contents/Frameworks/` or moved to a new Mac.
    - Reads optional read-only bundled seed caches (`PORT_SHADER_CACHE_FALLBACK` /
@@ -205,7 +219,7 @@ visibility experiments and the conditions for changing defaults.
 
 Alan Wake 2's shader corpus is the main stress test for `dxil-metal` and `d3d12-metal`:
 
-- **Conversion:** **5,052 / 5,052 (100%)** shaders across all 153 `.binrfx` bundles and PE
+- **Historical MSC conversion:** **5,052 / 5,052 (100%)** shaders across all 153 `.binrfx` bundles and PE
   binaries convert cleanly (including SM 6.8/6.9 raygen lowering and SM 5.0 BinkGPU shaders via
   `libdxilconv`).
 - **Active Apple Silicon GPU PSO compilation (`crates/d3d12-metal/tests/gpu_rfx_psos.rs`):**

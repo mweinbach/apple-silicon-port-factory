@@ -4,7 +4,7 @@
 
 | Layer | Env Var (Writable / Read-Only Seed) | Default Location | Portability & Contents |
 |---|---|---|---|
-| **Tier 1 (`.metallib` AIR)** | `PORT_SHADER_CACHE` (`AW2_SHADER_CACHE`) / `PORT_SHADER_CACHE_FALLBACK` | `~/Translator/ShaderCache/irX.Y.Z-uuid-<LC_UUID>/` | **Portable across Apple Silicon Macs & iOS.** Keyed by content digest + immutable `codesign`-invariant Mach-O `LC_UUID` of `libmetalirconverter.dylib` (with automatic legacy `irX.Y.Z-*` fallback). On iOS runs as `BackendKind::CacheOnly`. |
+| **Tier 1 (`.metallib` AIR)** | `PORT_SHADER_CACHE` / `PORT_SHADER_CACHE_FALLBACK` | `~/Translator/ShaderCache/<namespace>/` | Use the exact target and compiler namespace. Only legacy MSC uses `irX.Y.Z-uuid-<LC_UUID>`. iOS uses `BackendKind::CacheOnly`. |
 | **Tier 2 (`MTL4Archive` AGX)** | `PORT_PSO_CACHE` (`AW2_PSO_CACHE`) | `<shader cache>/pso/<gpu>-<hash(MTLDevice.name \| macOS build)>/` | **Host-specific AGX machine code — NEVER bundle `*.mtl4a` into `.app`/`.ipa`!** Flushed periodically on D3D12/D3D11 `Present` and guaranteed on `ExitProcess`. Corrupt archives auto-recover. |
 | **PSO Recipes (`records.p2m`)** | `PORT_PSO_MANIFEST` / `PORT_PSO_MANIFEST_FALLBACK` | `<pso cache>/pso_manifest/records.p2m` | **Portable GPU/OS-independent Compute/Graphics/Mesh PSO recipes** (`d3d12-metal/src/metal/pso_manifest.rs`). Drives parallel cold-device prewarming (`PORT_PREWARM_SHADERS=auto\|force\|0` or `--prewarm-shaders`) with a native AppKit progress window on interactive cold launches. |
 
@@ -40,7 +40,7 @@ and `_46`), which is now a full native implementation (zero `stub!` calls, works
 
 | Tool | Install / Build Command | Override Env Var |
 |---|---|---|
-| Metal Shader Converter 4.0.1 (`libmetalirconverter.dylib`) | `./scripts/install_metal_shader_converter.sh` (`~/.local/opt/metal-shaderconverter`) | `METAL_IRCONVERTER_DYLIB` |
-| FXC SM 4/5 → DXIL (`libdxilconv.dylib`) | `crates/dxil-metal/tools/dxilconv/build.sh` (`~/.local/lib`) | `AW2_DXILCONV` |
+| Optional reference Metal Shader Converter 4.0.1 (`libmetalirconverter.dylib`) | `./scripts/install_metal_shader_converter.sh` (`~/.local/opt/metal-shaderconverter`) | `METAL_IRCONVERTER_DYLIB` |
+| Optional reference FXC SM 4/5 → DXIL (`libdxilconv.dylib`) | `crates/dxil-metal/tools/dxilconv/build.sh` (`~/.local/lib`) | `AW2_DXILCONV` |
 | DXC (`libdxcompiler.dylib`, runtime `D3DCompile`) | Built alongside DirectXShaderCompiler or Homebrew | `DXC_DYLIB` |
 | Xcode Metal Toolchain (offline SPIR-V/WGSL → `.metallib`) | `xcodebuild -downloadComponent MetalToolchain` | — |

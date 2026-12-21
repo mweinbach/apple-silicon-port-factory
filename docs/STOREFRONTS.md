@@ -1,5 +1,9 @@
 # Storefronts in the Runtime SDK
 
+Storefront builds default to `PORT_SHADER_COMPILER=native`. Use Xcode’s Metal tools
+for macOS and iOS. No Apple MSC download is needed. The `msc` and `prefer-native`
+policies are optional macOS reference paths. See [packaging](OPS_DB.md).
+
 Use `bin/port-factory store` from the SDK or `cargo opsdb -- store` in a checkout.
 The Rust command needs neither a checkout nor a system Python interpreter.
 Only acquire games you own. Store tools enforce entitlement. Login must be completed by the account owner.

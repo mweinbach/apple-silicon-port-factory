@@ -1,6 +1,6 @@
 ---
 name: shader-pipeline
-description: Inspect, convert, debug, or extend the crates/dxil-metal shader compiler pipeline (DXIL SM 6.x, FXC SM 4/5 via libdxilconv, SPIR-V/WGSL via naga), runtime D3DCompile/D3DReflect in d3dcompiler_47.rs, out-of-process dxil-metald worker, Tier-1 LC_UUID .metallib disk cache, and Tier-2 MTL4Archive + PsoManifest cold-device prewarming. Use when fixing shader conversion errors, PSO cache misses/stutters, converter crashes, or shader format support.
+description: Inspect, convert, debug, or extend the crates/dxil-metal shader compiler pipeline (DXIL SM 6.x, native FXC SM 4/5 and SM 1–3, SPIR-V/WGSL via naga), runtime D3DCompile/D3DReflect in d3dcompiler_47.rs, out-of-process dxil-metald worker, Tier-1 compiler-specific .metallib disk cache, and Tier-2 MTL4Archive + PsoManifest cold-device prewarming. Use when fixing shader conversion errors, PSO cache misses/stutters, converter crashes, or shader format support.
 ---
 
 # Shader Pipeline & 2-Tier PSO Caching (`crates/dxil-metal`)
@@ -15,16 +15,21 @@ watchdog design, and host toolchain paths.
 
 ## Architecture Overview
 
+The native compiler is the default for macOS and iOS builds. Only explicit
+`PORT_SHADER_COMPILER=msc` or `prefer-native` reference builds use MSC and,
+for legacy FXC inputs, DXILConv. Never fall back to them in native mode.
+
 | Input | Pipeline | Host Dependency |
 |---|---|---|
-| **DXIL (SM 6.0–6.6 + SM 6.8/6.9 lowering)** | `DXBC(DXIL)` → `libmetalirconverter.dylib` 4.0.1 → `.metallib` | `~/.local/opt/metal-shaderconverter` (`./scripts/install_metal_shader_converter.sh`, override `METAL_IRCONVERTER_DYLIB`) |
-| **FXC DXBC (SM 4.0 / 5.x)** | `DXBC(SHEX/SHDR)` → `libdxilconv.dylib` → signed DXIL 1.0 → `.metallib` | `crates/dxil-metal/tools/dxilconv/build.sh` (`AW2_DXILCONV`). Cache keys hash original DXBC. |
+| **Supported DXIL (SM 6.x)** | NativeDxil → MSL → `.metallib` | Xcode Metal tools |
+| **Supported FXC DXBC (SM 4/5)** | NativeDxbc → MSL → `.metallib` | Xcode Metal tools |
+| **Supported SM 1–3** | NativeSm13 → MSL → `.metallib` | Xcode Metal tools |
 | **Runtime HLSL (`d3dcompiler_47.rs`)** | Pure-Rust `D3DPreprocess` + `D3DReflect` (macOS & iOS); `D3DCompile[2]` via `libdxcompiler.dylib` (SM 4/5 auto-upgraded to SM 6.0 + retail MD5 re-sign) | Optional `libdxcompiler.dylib` (`DXC_DYLIB`, `~/.local/lib`, Homebrew) or `dxc` CLI |
 | **SPIR-V (`.spv`) / WGSL (`.wgsl`)** | `naga` → MSL → `xcrun -sdk macosx metal` + `metallib` | Built-in `naga`; offline `.metallib` needs Xcode Metal Toolchain. Live Vulkan forwards SPIR-V straight to MoltenVK. |
 
 ### Key Cache & Pipeline Invariants
-- **Tier 1 (`.aw2s` `.metallib` AIR):** Portable across Apple Silicon Macs & iOS. Fingerprinted by
-  immutable `codesign`-invariant Mach-O `LC_UUID` (`irX.Y.Z-uuid-<LC_UUID>`). Read-only bundled
+- **Tier 1 (`.aw2s` `.metallib` AIR)** uses target-specific compiler namespaces
+  (`pf2-native-…`, `pf2-mixed-…` or legacy MSC `ir…`). Read-only bundled
   seeds use `PORT_SHADER_CACHE_FALLBACK`; writes go to `PORT_SHADER_CACHE` (`BackendKind::CacheOnly`
   on iOS).
 - **Tier 2 (`MTL4Archive` `.mtl4a`):** Isolated per `(MTLDevice.name, macOS build)` under
