@@ -6,8 +6,9 @@
 //! - `constant uchar* _params [[buffer(0)]]` — flat NvAPI cubin parameter buffer
 //! - `constant CudaObjTable& _objs [[buffer(1)]]` — resident bindless table of
 //!   sampled 2D textures and read-write 2D surfaces
-//! - optional `constant uint32_t& _dyn_smem_size [[buffer(2)]]` when reading
-//!   `%dynamic_smem_size` (or `%total_smem_size` with dynamic shared memory)
+//! - optional `constant CubinSmemInfo& _smem_info [[buffer(2)]]` when reading
+//!   `%dynamic_smem_size` (or `%total_smem_size` with dynamic shared memory) or
+//!   when `.shared` memory spills to `device` scratch at `[[buffer(3)]]`
 //! - 64-bit GPU virtual addresses (`(device T*)(uintptr_t)addr`) for global
 //!   memory, directly matching D3D12 `GetGPUVirtualAddress()`
 //! - Byte-addressed `threadgroup` and `thread` scratch arrays for static `.shared`
@@ -15,8 +16,19 @@
 //!   when `.extern .shared ... []` is declared
 //! - Structured RPO nested-interval control flow (MSL forbids `goto` and labels)
 //!   preserving warp/threadgroup convergence at forward merges and loop exits
-//! - Non-recursive module-local `.func` definitions lowered to `static inline void`
-//!   helpers taking byte-addressed `thread uchar*` parameter buffers
+//! - Module-local (and sibling-fatbin) `.func` definitions: non-recursive helpers
+//!   lower to `static inline void` functions taking byte-addressed `thread uchar*`
+//!   parameter buffers; cyclic SCCs (direct, mutual, or indirect recursion) lower
+//!   to explicit per-thread trampoline stacks (`8..=64` frames within a 16 KiB
+//!   `thread` stack budget); address-taken `.func` symbols receive synthetic
+//!   64-bit IDs for signature-matched indirect `call %reg` switches; `exit` inside
+//!   a `.func` unwinds immediately via a propagated `thread bool& _exited` flag;
+//!   common single-precision/integer CUDA `libdevice` (`__nv_*`) intrinsics map
+//!   directly to `metal::*`
+//! - Static + dynamic `.shared` memory above Apple Silicon's 32 KiB `threadgroup`
+//!   limit automatically spills to a per-threadgroup slice of a `device` scratch
+//!   buffer bound at `[[buffer(3)]]` (stride/size via `CubinSmemInfo` at
+//!   `[[buffer(2)]]`)
 //! - 32-lane `simd_shuffle` lowering for `shfl.sync` and `ldmatrix.sync.aligned`,
 //!   and hardware `simdgroup_half8x8` lowering for
 //!   `mma.sync.aligned.m16n8k{8,16}.row.col.f16.f16.f16.f16` (matching Apple
@@ -25,8 +37,18 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
-/// Maximum static/dynamic threadgroup memory supported on Apple Silicon GPUs.
+/// Maximum on-chip threadgroup memory supported on Apple Silicon GPUs.
 pub const MAX_THREADGROUP_BYTES: usize = 32 * 1024;
+/// Maximum per-threadgroup shared memory allowed when spilling beyond 32 KiB
+/// into a per-dispatch `device` scratch buffer (real Hopper/Blackwell CUDA
+/// peaks at 228 KiB).
+pub const MAX_SPILLED_SMEM_PER_TG: usize = 4 << 20;
+const MAX_REC_STACK_BYTES: usize = 16 * 1024;
+const MAX_REC_DEPTH_MIN: usize = 8;
+const MAX_REC_DEPTH_MAX: usize = 64;
+const MAX_REC_FRAME_BYTES: usize = 4096;
+/// Non-zero synthetic 64-bit base assigned to address-taken PTX `.func` symbols.
+const FUNC_ID_BASE: u64 = 0x464E_0001;
 
 /// Translated MSL compute kernel plus metadata extracted from the PTX entry.
 #[derive(Debug, Clone)]
@@ -42,13 +64,19 @@ pub struct TranslatedKernel {
     /// Total packed static `.shared` bytes across the entry and reachable `.func`s.
     pub shared_bytes: usize,
     /// Aligned byte offset of dynamic `.extern .shared` arrays inside `_smem`
-    /// (valid when `uses_dynamic_shared` is true; `0` otherwise).
+    /// (valid when `has_dynamic_shared` — i.e. `uses_dynamic_shared` or
+    /// `uses_device_shared` with `.extern .shared` — `0` otherwise).
     pub dyn_shared_offset: usize,
-    /// True when the kernel declares `.extern .shared ... []` and expects `_smem`
-    /// bound via `setThreadgroupMemoryLength_atIndex(..., 0)`.
+    /// True when `_smem` is bound via `setThreadgroupMemoryLength_atIndex(..., 0)`.
     pub uses_dynamic_shared: bool,
-    /// True when the kernel or a reachable `.func` reads `_dyn_smem_size` at `[[buffer(2)]]`.
-    pub uses_dyn_smem_size: bool,
+    /// True when static + dynamic `.shared` exceeded 32 KiB (or spilling was
+    /// forced) so `_smem` is backed by a per-threadgroup slice of `device`
+    /// scratch bound at `[[buffer(3)]]`.
+    pub uses_device_shared: bool,
+    /// True when the kernel expects `CubinSmemInfo { dyn_bytes, tg_stride }` at
+    /// `[[buffer(2)]]` (for `%dynamic_smem_size`, `%total_smem_size` with dynamic
+    /// shared, or `uses_device_shared`).
+    pub uses_smem_info: bool,
     /// Total packed `.local` bytes inside the entry.
     pub local_bytes: usize,
     /// Optional `.maxntid` / `.reqntid` hint from the PTX entry.
@@ -74,103 +102,31 @@ pub fn list_entries(ptx: &str) -> Vec<String> {
 /// Translate the requested `.entry` (or the first `.entry` if `entry_name` is
 /// `None` / empty) from `ptx` into MSL.
 pub fn translate_entry(ptx: &str, entry_name: Option<&str>) -> Result<TranslatedKernel, String> {
+    translate_entry_with_opts(ptx, entry_name, false, &[])
+}
+
+/// Like [`translate_entry`], allowing the caller to force `device`-backed
+/// `.shared` memory spilling (when `static + dyn_shared_bytes > 32 KiB`) and to
+/// supply sibling PTX modules (from the same fatbin) providing `.func` bodies.
+pub fn translate_entry_with_opts(
+    ptx: &str,
+    entry_name: Option<&str>,
+    force_device_shared: bool,
+    extra_func_ptx: &[&str],
+) -> Result<TranslatedKernel, String> {
     let clean = strip_comments(ptx);
+    let extra_cleans: Vec<String> = extra_func_ptx.iter().map(|s| strip_comments(s)).collect();
     let want = entry_name.filter(|s| !s.is_empty());
 
-    // Collect module-scope `.shared` declarations and top-level `.entry` / `.func`
-    // items without descending into function bodies.
     let mut mod_shared = Vec::new();
     let mut raw_funcs: HashMap<String, RawFunc<'_>> = HashMap::new();
-    let mut scan = 0usize;
-    let mut chosen: Option<(String, &str, &str, &str)> = None;
-    while scan < clean.len() {
-        let next_entry = find_keyword(&clean, scan, ".entry");
-        let next_func = find_keyword(&clean, scan, ".func");
-        let (is_entry, idx) = match (next_entry, next_func) {
-            (Some(e), Some(f)) => {
-                if e < f { (true, e) } else { (false, f) }
-            }
-            (Some(e), None) => (true, e),
-            (None, Some(f)) => (false, f),
-            (None, None) => {
-                collect_shared_decls_in_slice(&clean[scan..], &mut mod_shared)?;
-                break;
-            }
-        };
-        collect_shared_decls_in_slice(&clean[scan..idx], &mut mod_shared)?;
-        if is_entry {
-            let name_start = skip_ws(&clean, idx + 6);
-            let (name, name_end) = read_ident(&clean, name_start);
-            let lp = skip_ws(&clean, name_end);
-            if clean.as_bytes().get(lp) != Some(&b'(') {
-                return Err(format!("expected '(' after .entry {name}"));
-            }
-            let rp = match_delim(&clean, lp, b'(', b')')
-                .ok_or_else(|| format!("unterminated parameter list for .entry {name}"))?;
-            let params_src = &clean[lp + 1..rp];
-            let lb = clean[rp + 1..]
-                .find('{')
-                .map(|o| rp + 1 + o)
-                .ok_or_else(|| format!("missing '{{' body for .entry {name}"))?;
-            let header_dirs = &clean[rp + 1..lb];
-            let rb = match_delim(&clean, lb, b'{', b'}')
-                .ok_or_else(|| format!("unterminated body for .entry {name}"))?;
-            let body_src = &clean[lb + 1..rb];
-            if chosen.is_none() && (want.is_none() || want == Some(name)) {
-                chosen = Some((name.to_string(), params_src, header_dirs, body_src));
-            }
-            scan = rb + 1;
-        } else {
-            let mut p = skip_ws(&clean, idx + 5);
-            let rets_src = if clean.as_bytes().get(p) == Some(&b'(') {
-                let rp = match_delim(&clean, p, b'(', b')')
-                    .ok_or_else(|| "unterminated return list for .func".to_string())?;
-                let slice = &clean[p + 1..rp];
-                p = skip_ws(&clean, rp + 1);
-                slice
-            } else {
-                ""
-            };
-            let (fname, name_end) = read_ident(&clean, p);
-            if fname.is_empty() {
-                return Err("expected identifier after .func".into());
-            }
-            let lp = skip_ws(&clean, name_end);
-            let (args_src, after_args) = if clean.as_bytes().get(lp) == Some(&b'(') {
-                let rp = match_delim(&clean, lp, b'(', b')')
-                    .ok_or_else(|| format!("unterminated parameter list for .func {fname}"))?;
-                (&clean[lp + 1..rp], rp + 1)
-            } else {
-                ("", name_end)
-            };
-            let tail = &clean[after_args..];
-            let semi = tail.find(';').map(|o| after_args + o);
-            let lbrace = tail.find('{').map(|o| after_args + o);
-            match (semi, lbrace) {
-                (Some(s), Some(b)) if s < b => {
-                    scan = s + 1;
-                }
-                (Some(s), None) => {
-                    scan = s + 1;
-                }
-                (_, Some(lb)) => {
-                    let rb = match_delim(&clean, lb, b'{', b'}')
-                        .ok_or_else(|| format!("unterminated body for .func {fname}"))?;
-                    raw_funcs.insert(
-                        fname.to_string(),
-                        RawFunc {
-                            name: fname.to_string(),
-                            rets_src,
-                            args_src,
-                            body_src: &clean[lb + 1..rb],
-                        },
-                    );
-                    scan = rb + 1;
-                }
-                (None, None) => {
-                    return Err(format!("missing ';' or '{{' after .func {fname}"));
-                }
-            }
+    let chosen = scan_ptx_module(&clean, want, true, &mut mod_shared, &mut raw_funcs)?;
+    for ec in &extra_cleans {
+        let mut sibling_funcs: HashMap<String, RawFunc<'_>> = HashMap::new();
+        let mut _ignored_shared = Vec::new();
+        let _ = scan_ptx_module(ec, None, false, &mut _ignored_shared, &mut sibling_funcs)?;
+        for (k, v) in sibling_funcs {
+            raw_funcs.entry(k).or_insert(v);
         }
     }
 
@@ -185,27 +141,18 @@ pub fn translate_entry(ptx: &str, entry_name: Option<&str>) -> Result<Translated
     let max_threads = parse_maxntid(header_dirs);
     let ast = parse_block(body_src)?;
 
-    // Parse reachable `.func` definitions in post-order (callees before callers)
-    // and reject direct/indirect recursion (MSL forbids recursive compute calls).
-    let mut parsed_funcs: HashMap<String, ParsedFunc<'_>> = HashMap::new();
-    let mut post_order: Vec<String> = Vec::new();
-    let mut state_map: HashMap<String, u8> = HashMap::new(); // 1=visiting, 2=done
-    collect_reachable_funcs(
-        &ast,
-        &raw_funcs,
-        &mut parsed_funcs,
-        &mut state_map,
-        &mut post_order,
-    )?;
+    // Fixed-point reachability over direct calls, address-taken `.func` symbols,
+    // and known CUDA `libdevice` intrinsics.
+    let reach = discover_reachable(&ast, &raw_funcs)?;
 
     // Build shared-memory layout across module scope, reachable `.func`s, and the entry.
     let mut shared_layout = SharedLayout::default();
     for sd in mod_shared {
         shared_layout.add_module(sd);
     }
-    for fname in &post_order {
+    for fname in &reach.order {
         let mut decls = Vec::new();
-        scan_mem_decls(&parsed_funcs[fname].ast, &mut decls)?;
+        scan_mem_decls(&reach.parsed[fname].ast, &mut decls)?;
         for d in decls {
             if d.is_shared {
                 shared_layout.add_func(fname, d);
@@ -220,57 +167,156 @@ pub fn translate_entry(ptx: &str, entry_name: Option<&str>) -> Result<Translated
         }
     }
     shared_layout.finalize();
-    if shared_layout.static_bytes > MAX_THREADGROUP_BYTES
-        || (shared_layout.has_dyn && shared_layout.dyn_offset > MAX_THREADGROUP_BYTES)
-    {
+    let base_smem = shared_layout.static_bytes.max(shared_layout.dyn_offset);
+    if base_smem > MAX_SPILLED_SMEM_PER_TG {
         return Err(format!(
-            "entry {name}: static .shared size {} exceeds Apple Silicon 32 KiB limit",
-            shared_layout.static_bytes.max(shared_layout.dyn_offset)
+            "entry {name}: static .shared size {base_smem} exceeds {MAX_SPILLED_SMEM_PER_TG} B per-threadgroup limit"
         ));
     }
+    let shared_in_device = force_device_shared || base_smem > MAX_THREADGROUP_BYTES;
+    let uses_dynamic_shared = shared_layout.has_dyn && !shared_in_device;
 
     let mut reads_dyn = false;
     let mut reads_total = false;
     scan_smem_specials(&ast, &mut reads_dyn, &mut reads_total);
-    for fname in &post_order {
-        scan_smem_specials(&parsed_funcs[fname].ast, &mut reads_dyn, &mut reads_total);
+    for fname in &reach.order {
+        scan_smem_specials(&reach.parsed[fname].ast, &mut reads_dyn, &mut reads_total);
     }
-    let kernel_has_shared = shared_layout.has_dyn || shared_layout.static_bytes > 0;
+    let kernel_has_shared = shared_layout.has_dyn || shared_layout.static_bytes > 0 || shared_in_device;
     let uses_dyn_smem_size = reads_dyn || (reads_total && shared_layout.has_dyn);
+    let uses_smem_info = uses_dyn_smem_size || shared_in_device;
 
+    // Assign stable MSL signatures to reachable defined `.func`s and `libdevice` builtins.
     let mut func_sigs: HashMap<String, FuncSig> = HashMap::new();
-    for (idx, fname) in post_order.iter().enumerate() {
-        let pf = &parsed_funcs[fname];
+    for (idx, fname) in reach.order.iter().enumerate() {
+        let pf = &reach.parsed[fname];
         func_sigs.insert(
             fname.clone(),
             FuncSig {
                 msl_name: format!("ptx_fn_{idx}_{}", sanitize_ident(fname)),
                 rets: pf.rets.clone(),
                 args: pf.args.clone(),
+                is_builtin: false,
+            },
+        );
+    }
+    for (idx, bname) in reach.builtins.iter().enumerate() {
+        let bi = lookup_libdevice(bname).expect("builtin checked during discovery");
+        func_sigs.insert(
+            bname.clone(),
+            FuncSig {
+                msl_name: format!("ptx_bi_{idx}_{}", sanitize_ident(bname)),
+                rets: bi.rets.clone(),
+                args: bi.args.clone(),
+                is_builtin: true,
             },
         );
     }
 
+    // Assign non-zero 64-bit IDs to all address-taken functions (sorted deterministically).
+    let mut addr_taken_order = reach.addr_taken.clone();
+    addr_taken_order.sort();
+    addr_taken_order.dedup();
+    let mut func_ids: HashMap<String, u64> = HashMap::new();
+    for (i, nm) in addr_taken_order.iter().enumerate() {
+        func_ids.insert(nm.clone(), FUNC_ID_BASE + i as u64);
+    }
+
+    // Collect per-function `.callprototype` maps and resolve call-graph edges
+    // (including indirect-call candidate sets) for Tarjan's SCC decomposition.
+    let mut entry_protos = HashMap::new();
+    scan_call_prototypes(&ast, &mut entry_protos)?;
+    let mut func_protos: HashMap<String, HashMap<String, (Vec<ParamSpec>, Vec<ParamSpec>)>> = HashMap::new();
+    let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+    let mut any_func_exit = false;
+    // Validate entry indirect calls too.
+    let _ = collect_call_edges(&ast, &entry_protos, &func_sigs, &addr_taken_order)?;
+    for fname in &reach.order {
+        let pf = &reach.parsed[fname];
+        if ast_has_exit(&pf.ast) {
+            any_func_exit = true;
+        }
+        let mut protos = HashMap::new();
+        scan_call_prototypes(&pf.ast, &mut protos)?;
+        let edges = collect_call_edges(&pf.ast, &protos, &func_sigs, &addr_taken_order)?;
+        adj.insert(fname.clone(), edges);
+        func_protos.insert(fname.clone(), protos);
+    }
+
+    // Compute SCCs in reverse topological order (callees before callers).
+    let sccs = tarjan_scc(&reach.order, &adj);
+    let mut scc_map: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut any_recursive_scc = false;
+    for (scc_id, members) in sccs.iter().enumerate() {
+        let is_rec = members.len() > 1
+            || adj
+                .get(&members[0])
+                .is_some_and(|es| es.iter().any(|e| e == &members[0]));
+        if is_rec {
+            any_recursive_scc = true;
+            for (mi, m) in members.iter().enumerate() {
+                scc_map.insert(m.clone(), (scc_id, mi));
+            }
+        }
+    }
+    let kernel_uses_func_exit = any_func_exit || any_recursive_scc;
+
+    let env = KernelEnv {
+        shared_in_device,
+        kernel_has_shared,
+        kernel_uses_dyn_smem_size: uses_dyn_smem_size,
+        kernel_uses_func_exit,
+        funcs: &func_sigs,
+        func_ids: &func_ids,
+        addr_taken_order: &addr_taken_order,
+        scc_map: &scc_map,
+    };
+
     let mut helpers_msl = String::new();
     let mut funcs_hash = 0u64;
-    for fname in &post_order {
-        let pf = &parsed_funcs[fname];
-        let sig = func_sigs[fname].clone();
-        funcs_hash = funcs_hash.rotate_left(13)
-            ^ super::fatbin::fnv1a_64(pf.raw_body.as_bytes())
-            ^ super::fatbin::fnv1a_64(pf.raw_rets.as_bytes()).rotate_left(7)
-            ^ super::fatbin::fnv1a_64(pf.raw_args.as_bytes()).rotate_left(23);
-        let f_msl = lower_func(
-            pf,
-            &sig,
-            &shared_layout.map_for_func(fname),
-            &shared_layout,
-            kernel_has_shared,
-            uses_dyn_smem_size,
-            &func_sigs,
-        )?;
-        helpers_msl.push_str(&f_msl);
+    for bname in &reach.builtins {
+        let sig = &func_sigs[bname];
+        let bi = lookup_libdevice(bname).unwrap();
+        funcs_hash = funcs_hash.rotate_left(11) ^ super::fatbin::fnv1a_64(bname.as_bytes());
+        helpers_msl.push_str(&emit_libdevice_helper(&bi, sig, &env));
         helpers_msl.push('\n');
+    }
+    for (scc_id, members) in sccs.iter().enumerate() {
+        for fname in members {
+            let pf = &reach.parsed[fname];
+            funcs_hash = funcs_hash.rotate_left(13)
+                ^ super::fatbin::fnv1a_64(pf.raw_body.as_bytes())
+                ^ super::fatbin::fnv1a_64(pf.raw_rets.as_bytes()).rotate_left(7)
+                ^ super::fatbin::fnv1a_64(pf.raw_args.as_bytes()).rotate_left(23);
+        }
+        let is_rec = members.len() > 1
+            || adj
+                .get(&members[0])
+                .is_some_and(|es| es.iter().any(|e| e == &members[0]));
+        if is_rec {
+            helpers_msl.push_str(&lower_recursive_scc(
+                scc_id,
+                members,
+                &reach.parsed,
+                &func_protos,
+                &shared_layout,
+                &env,
+            )?);
+            helpers_msl.push('\n');
+        } else {
+            let fname = &members[0];
+            let pf = &reach.parsed[fname];
+            let sig = &func_sigs[fname];
+            helpers_msl.push_str(&lower_func(
+                pf,
+                sig,
+                &shared_layout.map_for_func(fname),
+                &shared_layout,
+                &func_protos[fname],
+                &env,
+            )?);
+            helpers_msl.push('\n');
+        }
     }
 
     let mut ctx = EmitCtx::new(
@@ -278,9 +324,8 @@ pub fn translate_entry(ptx: &str, entry_name: Option<&str>) -> Result<Translated
         shared_layout.map_for_entry(),
         &shared_layout,
         false,
-        kernel_has_shared,
-        uses_dyn_smem_size,
-        &func_sigs,
+        &entry_protos,
+        &env,
     );
     for d in entry_mem {
         if !d.is_shared {
@@ -288,18 +333,23 @@ pub fn translate_entry(ptx: &str, entry_name: Option<&str>) -> Result<Translated
         }
     }
 
-    // Build basic blocks at top level (inline `{ ... }` blocks stay intact).
     let (blocks, entry_decls) = ctx.lower_top_level(&ast)?;
     let cfg_code = emit_structured_cfg(&blocks);
 
     let mut name_hash = super::fatbin::fnv1a_64(body_src.as_bytes())
         ^ super::fatbin::fnv1a_64(params_src.as_bytes()).rotate_left(17)
         ^ super::fatbin::fnv1a_64(name.as_bytes()).rotate_left(33);
-    if !post_order.is_empty() {
+    if !reach.order.is_empty() || !reach.builtins.is_empty() {
         name_hash ^= funcs_hash.rotate_left(5);
     }
     if shared_layout.has_dyn {
         name_hash ^= (shared_layout.dyn_offset as u64).rotate_left(41) ^ 0x517cc1b727220a95;
+    }
+    if shared_in_device {
+        name_hash ^= 0x9e37_79b9_7f4a_7c15;
+    }
+    if kernel_uses_func_exit {
+        name_hash ^= 0xbf58_476d_1ce4_e5b9;
     }
     let msl_name = format!(
         "ptx_{}_{:016x}",
@@ -308,6 +358,12 @@ pub fn translate_entry(ptx: &str, entry_name: Option<&str>) -> Result<Translated
     );
     let mut msl = String::with_capacity(body_src.len() * 2 + helpers_msl.len() + 4096);
     msl.push_str(MSL_PREAMBLE);
+    if uses_smem_info {
+        msl.push_str("struct CubinSmemInfo { uint32_t dyn_bytes; uint32_t tg_stride; };\n\n");
+    }
+    if shared_in_device {
+        msl.push_str(DEVICE_LDMATRIX_HELPERS);
+    }
     if !helpers_msl.is_empty() {
         msl.push_str(&helpers_msl);
     }
@@ -315,10 +371,12 @@ pub fn translate_entry(ptx: &str, entry_name: Option<&str>) -> Result<Translated
     let _ = writeln!(msl, "kernel void {msl_name}(");
     msl.push_str("    constant uchar* _params [[buffer(0)]],\n");
     msl.push_str("    constant CudaObjTable& _objs [[buffer(1)]],\n");
-    if uses_dyn_smem_size {
-        msl.push_str("    constant uint32_t& _dyn_smem_size [[buffer(2)]],\n");
+    if uses_smem_info {
+        msl.push_str("    constant CubinSmemInfo& _smem_info [[buffer(2)]],\n");
     }
-    if shared_layout.has_dyn {
+    if shared_in_device {
+        msl.push_str("    device uchar* _smem_pool [[buffer(3)]],\n");
+    } else if uses_dynamic_shared {
         msl.push_str("    threadgroup uchar* _smem [[threadgroup(0)]],\n");
     }
     msl.push_str("    uint3 _tid [[thread_position_in_threadgroup]],\n");
@@ -330,10 +388,16 @@ pub fn translate_entry(ptx: &str, entry_name: Option<&str>) -> Result<Translated
     msl.push_str("    uint _nwarp [[simdgroups_per_threadgroup]]\n");
     msl.push_str(") {\n");
     msl.push_str("    (void)_params; (void)_objs; (void)_tid; (void)_ntid; (void)_ctaid; (void)_nctaid; (void)_lane; (void)_warp; (void)_nwarp;\n");
-    if uses_dyn_smem_size {
-        msl.push_str("    (void)_dyn_smem_size;\n");
+    if uses_smem_info {
+        msl.push_str("    (void)_smem_info;\n");
     }
-    if shared_layout.has_dyn {
+    if uses_dyn_smem_size {
+        msl.push_str("    uint32_t _dyn_smem_size = _smem_info.dyn_bytes; (void)_dyn_smem_size;\n");
+    }
+    if shared_in_device {
+        msl.push_str("    uint64_t _tg_linear = uint64_t(_ctaid.x) + uint64_t(_nctaid.x) * (uint64_t(_ctaid.y) + uint64_t(_nctaid.y) * uint64_t(_ctaid.z));\n");
+        msl.push_str("    device uchar* _smem = _smem_pool + _tg_linear * uint64_t(_smem_info.tg_stride); (void)_smem;\n");
+    } else if uses_dynamic_shared {
         msl.push_str("    (void)_smem;\n");
     } else if shared_layout.static_bytes > 0 {
         let aligned = align_up(shared_layout.static_bytes, 16);
@@ -341,6 +405,9 @@ pub fn translate_entry(ptx: &str, entry_name: Option<&str>) -> Result<Translated
             msl,
             "    threadgroup uchar _smem[{aligned}] __attribute__((aligned(16)));"
         );
+    }
+    if kernel_uses_func_exit {
+        msl.push_str("    bool _exited = false; (void)_exited;\n");
     }
     if ctx.local_bytes > 0 {
         let aligned = align_up(ctx.local_bytes, 16);
@@ -363,11 +430,133 @@ pub fn translate_entry(ptx: &str, entry_name: Option<&str>) -> Result<Translated
         param_bytes,
         shared_bytes: shared_layout.static_bytes,
         dyn_shared_offset: if shared_layout.has_dyn { shared_layout.dyn_offset } else { 0 },
-        uses_dynamic_shared: shared_layout.has_dyn,
-        uses_dyn_smem_size,
+        uses_dynamic_shared,
+        uses_device_shared: shared_in_device,
+        uses_smem_info,
         local_bytes: ctx.local_bytes,
         max_threads,
     })
+}
+
+const DEVICE_LDMATRIX_HELPERS: &str = r#"static inline uint32_t ptx_ldmatrix_m8n8(device const uchar* smem, uint32_t addr, uint lane, uint m) {
+    uint g = lane >> 2u;
+    uint t = lane & 3u;
+    uint32_t row_addr = simd_shuffle(addr, m * 8u + g);
+    return *(device const uint32_t*)(smem + row_addr + t * 4u);
+}
+
+static inline uint32_t ptx_ldmatrix_m8n8_trans(device const uchar* smem, uint32_t addr, uint lane, uint m) {
+    uint g = lane >> 2u;
+    uint t = lane & 3u;
+    uint32_t r0 = simd_shuffle(addr, m * 8u + t * 2u);
+    uint32_t r1 = simd_shuffle(addr, m * 8u + t * 2u + 1u);
+    uint16_t lo = *(device const uint16_t*)(smem + r0 + g * 2u);
+    uint16_t hi = *(device const uint16_t*)(smem + r1 + g * 2u);
+    return uint32_t(lo) | (uint32_t(hi) << 16u);
+}
+
+"#;
+
+fn scan_ptx_module<'a>(
+    clean: &'a str,
+    want: Option<&str>,
+    collect_shared: bool,
+    mod_shared: &mut Vec<MemDecl>,
+    raw_funcs: &mut HashMap<String, RawFunc<'a>>,
+) -> Result<Option<(String, &'a str, &'a str, &'a str)>, String> {
+    let mut scan = 0usize;
+    let mut chosen: Option<(String, &'a str, &'a str, &'a str)> = None;
+    while scan < clean.len() {
+        let next_entry = find_keyword(clean, scan, ".entry");
+        let next_func = find_keyword(clean, scan, ".func");
+        let (is_entry, idx) = match (next_entry, next_func) {
+            (Some(e), Some(f)) => {
+                if e < f { (true, e) } else { (false, f) }
+            }
+            (Some(e), None) => (true, e),
+            (None, Some(f)) => (false, f),
+            (None, None) => {
+                if collect_shared {
+                    collect_shared_decls_in_slice(&clean[scan..], mod_shared)?;
+                }
+                break;
+            }
+        };
+        if collect_shared {
+            collect_shared_decls_in_slice(&clean[scan..idx], mod_shared)?;
+        }
+        if is_entry {
+            let name_start = skip_ws(clean, idx + 6);
+            let (name, name_end) = read_ident(clean, name_start);
+            let lp = skip_ws(clean, name_end);
+            if clean.as_bytes().get(lp) != Some(&b'(') {
+                return Err(format!("expected '(' after .entry {name}"));
+            }
+            let rp = match_delim(clean, lp, b'(', b')')
+                .ok_or_else(|| format!("unterminated parameter list for .entry {name}"))?;
+            let params_src = &clean[lp + 1..rp];
+            let lb = clean[rp + 1..]
+                .find('{')
+                .map(|o| rp + 1 + o)
+                .ok_or_else(|| format!("missing '{{' body for .entry {name}"))?;
+            let header_dirs = &clean[rp + 1..lb];
+            let rb = match_delim(clean, lb, b'{', b'}')
+                .ok_or_else(|| format!("unterminated body for .entry {name}"))?;
+            let body_src = &clean[lb + 1..rb];
+            if chosen.is_none() && (want.is_none() || want == Some(name)) {
+                chosen = Some((name.to_string(), params_src, header_dirs, body_src));
+            }
+            scan = rb + 1;
+        } else {
+            let mut p = skip_ws(clean, idx + 5);
+            let rets_src = if clean.as_bytes().get(p) == Some(&b'(') {
+                let rp = match_delim(clean, p, b'(', b')')
+                    .ok_or_else(|| "unterminated return list for .func".to_string())?;
+                let slice = &clean[p + 1..rp];
+                p = skip_ws(clean, rp + 1);
+                slice
+            } else {
+                ""
+            };
+            let (fname, name_end) = read_ident(clean, p);
+            if fname.is_empty() {
+                return Err("expected identifier after .func".into());
+            }
+            let lp = skip_ws(clean, name_end);
+            let (args_src, after_args) = if clean.as_bytes().get(lp) == Some(&b'(') {
+                let rp = match_delim(clean, lp, b'(', b')')
+                    .ok_or_else(|| format!("unterminated parameter list for .func {fname}"))?;
+                (&clean[lp + 1..rp], rp + 1)
+            } else {
+                ("", name_end)
+            };
+            let tail = &clean[after_args..];
+            let semi = tail.find(';').map(|o| after_args + o);
+            let lbrace = tail.find('{').map(|o| after_args + o);
+            match (semi, lbrace) {
+                (Some(s), Some(b)) if s < b => scan = s + 1,
+                (Some(s), None) => scan = s + 1,
+                (_, Some(lb)) => {
+                    let rb = match_delim(clean, lb, b'{', b'}')
+                        .ok_or_else(|| format!("unterminated body for .func {fname}"))?;
+                    raw_funcs.insert(
+                        fname.to_string(),
+                        RawFunc {
+                            name: fname.to_string(),
+                            rets_src,
+                            args_src,
+                            body_src: &clean[lb + 1..rb],
+                        },
+                    );
+                    scan = rb + 1;
+                }
+                (None, None) => {
+                    return Err(format!("missing ';' or '{{' after .func {fname}"));
+                }
+            }
+        }
+    }
+    Ok(chosen)
 }
 
 // ---------------------------------------------------------------------------
@@ -568,6 +757,27 @@ struct FuncSig {
     msl_name: String,
     rets: Vec<ParamSpec>,
     args: Vec<ParamSpec>,
+    is_builtin: bool,
+}
+
+type ProtoMap = HashMap<String, (Vec<ParamSpec>, Vec<ParamSpec>)>;
+
+struct KernelEnv<'f> {
+    shared_in_device: bool,
+    kernel_has_shared: bool,
+    kernel_uses_dyn_smem_size: bool,
+    kernel_uses_func_exit: bool,
+    funcs: &'f HashMap<String, FuncSig>,
+    func_ids: &'f HashMap<String, u64>,
+    addr_taken_order: &'f [String],
+    /// Maps each recursive `.func` name to `(scc_id, member_index)`.
+    scc_map: &'f HashMap<String, (usize, usize)>,
+}
+
+struct LibdeviceBuiltin {
+    rets: Vec<ParamSpec>,
+    args: Vec<ParamSpec>,
+    body_msl: &'static str,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -909,49 +1119,313 @@ fn scan_smem_specials(stmts: &[Stmt<'_>], reads_dyn: &mut bool, reads_total: &mu
     }
 }
 
-fn extract_call_target<'a>(instr: &'a str) -> Option<&'a str> {
-    let (_, body) = split_pred(instr).ok()?;
-    let (op, rest) = split_opcode(body).ok()?;
-    if op != "call" && !op.starts_with("call.") {
-        return None;
+fn parse_call_operands<'a>(args: &[&'a str]) -> Result<(&'a str, &'a str, &'a str, Option<&'a str>), String> {
+    if args.is_empty() {
+        return Err("malformed PTX call: missing target".into());
     }
-    let parts = split_top_level(rest, b',');
-    let first = parts.first()?.trim();
-    if first.starts_with('(') {
-        Some(parts.get(1)?.trim())
+    if args[0].starts_with('(') {
+        let target = args.get(1).copied().ok_or("malformed PTX call: missing target")?;
+        let a = args.get(2).copied().unwrap_or("");
+        let proto = args.get(3).copied().map(str::trim).filter(|s| !s.is_empty());
+        Ok((args[0], target.trim(), a, proto))
     } else {
-        Some(first)
+        let a = args.get(1).copied().unwrap_or("");
+        let proto = args.get(2).copied().map(str::trim).filter(|s| !s.is_empty());
+        Ok(("", args[0].trim(), a, proto))
     }
 }
 
-fn collect_reachable_funcs<'a>(
+fn parse_paren_list(raw: &str) -> Result<Vec<&str>, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(Vec::new());
+    }
+    let inner = t
+        .strip_prefix('(')
+        .and_then(|x| x.strip_suffix(')'))
+        .ok_or_else(|| format!("expected '(...)' in call, got {t:?}"))?;
+    Ok(split_top_level(inner, b',')
+        .into_iter()
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .collect())
+}
+
+fn mk_spec(name: &str, ty: ValTy) -> ParamSpec {
+    ParamSpec {
+        name: name.to_string(),
+        is_reg: false,
+        offset: 0,
+        size: ty.bytes(),
+        elem_ty: ty,
+    }
+}
+
+fn lookup_libdevice(name: &str) -> Option<LibdeviceBuiltin> {
+    let f1 = |expr: &'static str| LibdeviceBuiltin {
+        rets: vec![mk_spec("r", ValTy::F32)],
+        args: vec![mk_spec("a", ValTy::F32)],
+        body_msl: expr,
+    };
+    let f2 = |expr: &'static str| LibdeviceBuiltin {
+        rets: vec![mk_spec("r", ValTy::F32)],
+        args: vec![mk_spec("a", ValTy::F32), mk_spec("b", ValTy::F32)],
+        body_msl: expr,
+    };
+    let f3 = |expr: &'static str| LibdeviceBuiltin {
+        rets: vec![mk_spec("r", ValTy::F32)],
+        args: vec![mk_spec("a", ValTy::F32), mk_spec("b", ValTy::F32), mk_spec("c", ValTy::F32)],
+        body_msl: expr,
+    };
+    let fi = |expr: &'static str| LibdeviceBuiltin {
+        rets: vec![mk_spec("r", ValTy::S32)],
+        args: vec![mk_spec("a", ValTy::F32)],
+        body_msl: expr,
+    };
+    let i1 = |expr: &'static str| LibdeviceBuiltin {
+        rets: vec![mk_spec("r", ValTy::S32)],
+        args: vec![mk_spec("a", ValTy::S32)],
+        body_msl: expr,
+    };
+    let i2 = |expr: &'static str| LibdeviceBuiltin {
+        rets: vec![mk_spec("r", ValTy::S32)],
+        args: vec![mk_spec("a", ValTy::S32), mk_spec("b", ValTy::S32)],
+        body_msl: expr,
+    };
+    let u1 = |expr: &'static str| LibdeviceBuiltin {
+        rets: vec![mk_spec("r", ValTy::U32)],
+        args: vec![mk_spec("a", ValTy::U32)],
+        body_msl: expr,
+    };
+    let u2 = |expr: &'static str| LibdeviceBuiltin {
+        rets: vec![mk_spec("r", ValTy::U32)],
+        args: vec![mk_spec("a", ValTy::U32), mk_spec("b", ValTy::U32)],
+        body_msl: expr,
+    };
+    Some(match name {
+        "__nv_sinf" | "__nv_fast_sinf" => f1("metal::sin(a)"),
+        "__nv_cosf" | "__nv_fast_cosf" => f1("metal::cos(a)"),
+        "__nv_tanf" | "__nv_fast_tanf" => f1("metal::tan(a)"),
+        "__nv_asinf" => f1("metal::asin(a)"),
+        "__nv_acosf" => f1("metal::acos(a)"),
+        "__nv_atanf" => f1("metal::atan(a)"),
+        "__nv_sinhf" => f1("metal::sinh(a)"),
+        "__nv_coshf" => f1("metal::cosh(a)"),
+        "__nv_tanhf" | "__nv_fast_tanhf" => f1("metal::tanh(a)"),
+        "__nv_asinhf" => f1("metal::asinh(a)"),
+        "__nv_acoshf" => f1("metal::acosh(a)"),
+        "__nv_atanhf" => f1("metal::atanh(a)"),
+        "__nv_expf" | "__nv_fast_expf" => f1("metal::exp(a)"),
+        "__nv_exp2f" => f1("metal::exp2(a)"),
+        "__nv_exp10f" | "__nv_fast_exp10f" => f1("metal::exp10(a)"),
+        "__nv_expm1f" => f1("(metal::exp(a) - 1.0f)"),
+        "__nv_logf" | "__nv_fast_logf" => f1("metal::log(a)"),
+        "__nv_log2f" | "__nv_fast_log2f" => f1("metal::log2(a)"),
+        "__nv_log10f" | "__nv_fast_log10f" => f1("metal::log10(a)"),
+        "__nv_log1pf" => f1("metal::log(1.0f + a)"),
+        "__nv_sqrtf" | "__nv_fsqrt_rn" => f1("metal::sqrt(a)"),
+        "__nv_rsqrtf" | "__nv_frsqrt_rn" => f1("metal::rsqrt(a)"),
+        "__nv_rcpf" | "__nv_frcp_rn" => f1("(1.0f / a)"),
+        "__nv_fabsf" => f1("metal::fabs(a)"),
+        "__nv_floorf" => f1("metal::floor(a)"),
+        "__nv_ceilf" => f1("metal::ceil(a)"),
+        "__nv_truncf" => f1("metal::trunc(a)"),
+        "__nv_rintf" | "__nv_nearbyintf" => f1("metal::rint(a)"),
+        "__nv_roundf" => f1("metal::round(a)"),
+        "__nv_saturatef" => f1("metal::saturate(a)"),
+        "__nv_powf" | "__nv_fast_powf" => f2("metal::pow(a, b)"),
+        "__nv_atan2f" => f2("metal::atan2(a, b)"),
+        "__nv_fminf" => f2("metal::fmin(a, b)"),
+        "__nv_fmaxf" => f2("metal::fmax(a, b)"),
+        "__nv_fmodf" => f2("metal::fmod(a, b)"),
+        "__nv_copysignf" => f2("metal::copysign(a, b)"),
+        "__nv_hypotf" => f2("metal::sqrt(a * a + b * b)"),
+        "__nv_fdimf" => f2("(metal::isnan(a) || metal::isnan(b) ? a + b : (a > b ? a - b : 0.0f))"),
+        "__nv_fmaf" | "__nv_fmaf_rn" => f3("metal::fma(a, b, c)"),
+        "__nv_isnanf" => fi("(metal::isnan(a) ? 1 : 0)"),
+        "__nv_isinff" => fi("(metal::isinf(a) ? 1 : 0)"),
+        "__nv_finitef" => fi("(metal::isfinite(a) ? 1 : 0)"),
+        "__nv_signbitf" => fi("(metal::signbit(a) ? 1 : 0)"),
+        "__nv_abs" => i1("metal::abs(a)"),
+        "__nv_min" => i2("metal::min(a, b)"),
+        "__nv_max" => i2("metal::max(a, b)"),
+        "__nv_umin" => u2("metal::min(a, b)"),
+        "__nv_umax" => u2("metal::max(a, b)"),
+        "__nv_clz" => i1("int32_t(metal::clz(uint32_t(a)))"),
+        "__nv_popc" => i1("int32_t(metal::popcount(uint32_t(a)))"),
+        "__nv_brev" => u1("metal::reverse_bits(a)"),
+        "__nv_ffs" => i1("(a == 0 ? 0 : int32_t(metal::ctz(uint32_t(a))) + 1)"),
+        "__nv_mulhi" => i2("metal::mulhi(a, b)"),
+        "__nv_umulhi" => u2("metal::mulhi(a, b)"),
+        "__nv_mul24" => i2("((int32_t(uint32_t(a) << 8u) >> 8) * (int32_t(uint32_t(b) << 8u) >> 8))"),
+        "__nv_umul24" => u2("((a & 0xffffffu) * (b & 0xffffffu))"),
+        "__nv_sad" => LibdeviceBuiltin {
+            rets: vec![mk_spec("r", ValTy::U32)],
+            args: vec![mk_spec("a", ValTy::S32), mk_spec("b", ValTy::S32), mk_spec("c", ValTy::U32)],
+            body_msl: "(uint32_t(metal::absdiff(a, b)) + c)",
+        },
+        "__nv_usad" => LibdeviceBuiltin {
+            rets: vec![mk_spec("r", ValTy::U32)],
+            args: vec![mk_spec("a", ValTy::U32), mk_spec("b", ValTy::U32), mk_spec("c", ValTy::U32)],
+            body_msl: "(metal::absdiff(a, b) + c)",
+        },
+        _ => return None,
+    })
+}
+
+fn append_env_sig_params(out: &mut String, env: &KernelEnv<'_>) {
+    if env.kernel_has_shared {
+        let sp = if env.shared_in_device { "device" } else { "threadgroup" };
+        let _ = write!(out, ",\n    {sp} uchar* _smem");
+    }
+    if env.kernel_uses_dyn_smem_size {
+        out.push_str(",\n    uint32_t _dyn_smem_size");
+    }
+    if env.kernel_uses_func_exit {
+        out.push_str(",\n    thread bool& _exited");
+    }
+    out.push_str(",\n    uint3 _tid, uint3 _ntid, uint3 _ctaid, uint3 _nctaid,\n    uint _lane, uint _warp, uint _nwarp");
+}
+
+fn append_env_call_args(out: &mut String, env: &KernelEnv<'_>) {
+    if env.kernel_has_shared {
+        out.push_str(", _smem");
+    }
+    if env.kernel_uses_dyn_smem_size {
+        out.push_str(", _dyn_smem_size");
+    }
+    if env.kernel_uses_func_exit {
+        out.push_str(", _exited");
+    }
+    out.push_str(", _tid, _ntid, _ctaid, _nctaid, _lane, _warp, _nwarp");
+}
+
+fn emit_libdevice_helper(bi: &LibdeviceBuiltin, sig: &FuncSig, env: &KernelEnv<'_>) -> String {
+    let mut out = String::new();
+    let _ = write!(out, "static inline void {}(\n    constant CudaObjTable& _objs", sig.msl_name);
+    append_env_sig_params(&mut out, env);
+    let total = bi.rets.len() + bi.args.len();
+    for k in 0..total {
+        let _ = write!(out, ",\n    thread uchar* _fp_{k}");
+    }
+    out.push_str("\n) {\n    (void)_objs; (void)_tid; (void)_ntid; (void)_ctaid; (void)_nctaid; (void)_lane; (void)_warp; (void)_nwarp;\n");
+    if env.kernel_has_shared {
+        out.push_str("    (void)_smem;\n");
+    }
+    if env.kernel_uses_dyn_smem_size {
+        out.push_str("    (void)_dyn_smem_size;\n");
+    }
+    if env.kernel_uses_func_exit {
+        out.push_str("    (void)_exited;\n");
+    }
+    let arg_names = ["a", "b", "c"];
+    for (j, a) in bi.args.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "    {} {} = *(thread const {}*)(_fp_{});",
+            a.elem_ty.msl_type(),
+            arg_names[j],
+            a.elem_ty.msl_type(),
+            bi.rets.len() + j
+        );
+    }
+    if let Some(r) = bi.rets.first() {
+        let _ = writeln!(
+            out,
+            "    *(thread {}*)(_fp_0) = {};",
+            r.elem_ty.msl_type(),
+            bi.body_msl
+        );
+    }
+    out.push_str("}\n");
+    out
+}
+
+struct Reachable<'a> {
+    parsed: HashMap<String, ParsedFunc<'a>>,
+    order: Vec<String>,
+    builtins: Vec<String>,
+    addr_taken: Vec<String>,
+}
+
+fn scan_stmt_func_refs<'a>(
     stmts: &[Stmt<'a>],
     raw_funcs: &HashMap<String, RawFunc<'a>>,
-    parsed: &mut HashMap<String, ParsedFunc<'a>>,
-    state: &mut HashMap<String, u8>,
-    post_order: &mut Vec<String>,
-) -> Result<(), String> {
-    let mut callees = Vec::new();
-    collect_direct_callees(stmts, &mut callees);
-    for target in callees {
-        if target.starts_with('%') {
-            return Err(format!("indirect PTX call via {target:?} is not supported"));
-        }
-        match state.get(target).copied().unwrap_or(0) {
-            2 => continue,
-            1 => {
-                return Err(format!(
-                    "recursive PTX .func call to {target:?} is not supported in Metal compute"
-                ));
+    direct_calls: &mut Vec<String>,
+    addr_taken: &mut Vec<String>,
+) {
+    fn scan_tokens<'a>(
+        s: &str,
+        raw_funcs: &HashMap<String, RawFunc<'a>>,
+        out: &mut Vec<String>,
+    ) {
+        let b = s.as_bytes();
+        let mut i = 0usize;
+        while i < b.len() {
+            if is_ident_char(b[i]) {
+                let start = i;
+                while i < b.len() && is_ident_char(b[i]) {
+                    i += 1;
+                }
+                let prev_dot = start > 0 && b[start - 1] == b'.';
+                let tok = &s[start..i];
+                if !prev_dot
+                    && !tok.starts_with('%')
+                    && (raw_funcs.contains_key(tok) || lookup_libdevice(tok).is_some())
+                    && !out.iter().any(|x| x == tok)
+                {
+                    out.push(tok.to_string());
+                }
+            } else {
+                i += 1;
             }
+        }
+    }
+    for st in stmts {
+        match st {
+            Stmt::Instr(s) => {
+                let Ok((_, body)) = split_pred(s) else { continue };
+                let Ok((op, rest)) = split_opcode(body) else { continue };
+                if op == "call" || op.starts_with("call.") {
+                    let parts: Vec<&str> = split_top_level(rest, b',').into_iter().map(str::trim).collect();
+                    if let Ok((ret_raw, target, arg_raw, _)) = parse_call_operands(&parts) {
+                        if !target.is_empty() && !target.starts_with('%') && !direct_calls.iter().any(|x| x == target) {
+                            direct_calls.push(target.to_string());
+                        }
+                        scan_tokens(ret_raw, raw_funcs, addr_taken);
+                        scan_tokens(arg_raw, raw_funcs, addr_taken);
+                    }
+                } else {
+                    scan_tokens(rest, raw_funcs, addr_taken);
+                }
+            }
+            Stmt::Block(inner) => scan_stmt_func_refs(inner, raw_funcs, direct_calls, addr_taken),
             _ => {}
         }
-        let Some(rf) = raw_funcs.get(target) else {
-            return Err(format!(
-                "undefined PTX .func {target:?} (external device-function calls are not supported)"
-            ));
-        };
-        if !parsed.contains_key(target) {
+    }
+}
+
+fn discover_reachable<'a>(
+    entry_ast: &[Stmt<'a>],
+    raw_funcs: &HashMap<String, RawFunc<'a>>,
+) -> Result<Reachable<'a>, String> {
+    let mut parsed: HashMap<String, ParsedFunc<'a>> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut builtins: Vec<String> = Vec::new();
+    let mut addr_taken: Vec<String> = Vec::new();
+    let mut queue: Vec<String> = Vec::new();
+
+    let enqueue_target = |target: &str,
+                              must_exist: bool,
+                              parsed: &mut HashMap<String, ParsedFunc<'a>>,
+                              order: &mut Vec<String>,
+                              builtins: &mut Vec<String>,
+                              queue: &mut Vec<String>|
+     -> Result<(), String> {
+        if parsed.contains_key(target) || builtins.iter().any(|b| b == target) {
+            return Ok(());
+        }
+        if let Some(rf) = raw_funcs.get(target) {
             let (rets, _) = parse_param_list(rf.rets_src, true, true)?;
             let (args, _) = parse_param_list(rf.args_src, true, true)?;
             let ast = parse_block(rf.body_src)?;
@@ -967,30 +1441,283 @@ fn collect_reachable_funcs<'a>(
                     raw_body: rf.body_src,
                 },
             );
+            order.push(target.to_string());
+            queue.push(target.to_string());
+            Ok(())
+        } else if lookup_libdevice(target).is_some() {
+            builtins.push(target.to_string());
+            Ok(())
+        } else if must_exist {
+            Err(format!(
+                "undefined PTX .func {target:?} (not defined in module/sibling fatbin and not a built-in libdevice intrinsic)"
+            ))
+        } else {
+            Ok(())
         }
-        state.insert(target.to_string(), 1);
-        let child_ast = parsed[target].ast.clone();
-        collect_reachable_funcs(&child_ast, raw_funcs, parsed, state, post_order)?;
-        state.insert(target.to_string(), 2);
-        post_order.push(target.to_string());
+    };
+
+    let mut dc = Vec::new();
+    let mut at = Vec::new();
+    scan_stmt_func_refs(entry_ast, raw_funcs, &mut dc, &mut at);
+    for t in dc {
+        enqueue_target(&t, true, &mut parsed, &mut order, &mut builtins, &mut queue)?;
+    }
+    for t in at {
+        if !addr_taken.contains(&t) {
+            addr_taken.push(t.clone());
+        }
+        enqueue_target(&t, false, &mut parsed, &mut order, &mut builtins, &mut queue)?;
+    }
+
+    let mut qi = 0usize;
+    while qi < queue.len() {
+        let fname = queue[qi].clone();
+        qi += 1;
+        let child_ast = parsed[&fname].ast.clone();
+        let mut cdc = Vec::new();
+        let mut cat = Vec::new();
+        scan_stmt_func_refs(&child_ast, raw_funcs, &mut cdc, &mut cat);
+        for t in cdc {
+            enqueue_target(&t, true, &mut parsed, &mut order, &mut builtins, &mut queue)?;
+        }
+        for t in cat {
+            if !addr_taken.contains(&t) {
+                addr_taken.push(t.clone());
+            }
+            enqueue_target(&t, false, &mut parsed, &mut order, &mut builtins, &mut queue)?;
+        }
+    }
+
+    Ok(Reachable { parsed, order, builtins, addr_taken })
+}
+
+fn parse_callprototype(dir: &str) -> Result<(Vec<ParamSpec>, Vec<ParamSpec>), String> {
+    let mut p = skip_ws(dir, ".callprototype".len());
+    let rets_src = if dir.as_bytes().get(p) == Some(&b'(') {
+        let rp = match_delim(dir, p, b'(', b')')
+            .ok_or_else(|| format!("unterminated return list in {dir:?}"))?;
+        let s = &dir[p + 1..rp];
+        p = skip_ws(dir, rp + 1);
+        s
+    } else {
+        ""
+    };
+    let (_, after_id) = read_ident(dir, p);
+    p = skip_ws(dir, after_id);
+    let args_src = if dir.as_bytes().get(p) == Some(&b'(') {
+        let rp = match_delim(dir, p, b'(', b')')
+            .ok_or_else(|| format!("unterminated arg list in {dir:?}"))?;
+        &dir[p + 1..rp]
+    } else {
+        ""
+    };
+    let (rets, _) = parse_param_list(rets_src, true, true)?;
+    let (args, _) = parse_param_list(args_src, true, true)?;
+    Ok((rets, args))
+}
+
+fn scan_call_prototypes(stmts: &[Stmt<'_>], out: &mut ProtoMap) -> Result<(), String> {
+    for (i, st) in stmts.iter().enumerate() {
+        match st {
+            Stmt::Label(lbl) => {
+                if let Some(Stmt::Directive(d)) = stmts.get(i + 1) {
+                    if d.starts_with(".callprototype") {
+                        out.insert((*lbl).to_string(), parse_callprototype(d)?);
+                    }
+                }
+            }
+            Stmt::Block(inner) => scan_call_prototypes(inner, out)?,
+            _ => {}
+        }
     }
     Ok(())
 }
 
-fn collect_direct_callees<'a>(stmts: &[Stmt<'a>], out: &mut Vec<&'a str>) {
+fn match_indirect_candidates(
+    target: &str,
+    n_rets: usize,
+    n_args: usize,
+    proto: Option<&(Vec<ParamSpec>, Vec<ParamSpec>)>,
+    funcs: &HashMap<String, FuncSig>,
+    addr_taken_order: &[String],
+) -> Result<Vec<String>, String> {
+    let mut cands = Vec::new();
+    for nm in addr_taken_order {
+        let Some(sig) = funcs.get(nm) else { continue };
+        if sig.rets.len() != n_rets || sig.args.len() != n_args {
+            continue;
+        }
+        if let Some((prets, pargs)) = proto {
+            if prets.len() != n_rets || pargs.len() != n_args {
+                continue;
+            }
+            let r_ok = sig.rets.iter().zip(prets).all(|(a, b)| a.size == b.size);
+            let a_ok = sig.args.iter().zip(pargs).all(|(a, b)| a.size == b.size);
+            if !r_ok || !a_ok {
+                continue;
+            }
+        }
+        cands.push(nm.clone());
+    }
+    if cands.is_empty() {
+        return Err(format!(
+            "indirect PTX call via {target:?} ({n_rets} ret, {n_args} arg) has no matching address-taken .func in module"
+        ));
+    }
+    Ok(cands)
+}
+
+fn collect_call_edges(
+    stmts: &[Stmt<'_>],
+    protos: &ProtoMap,
+    funcs: &HashMap<String, FuncSig>,
+    addr_taken_order: &[String],
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    fn walk(
+        stmts: &[Stmt<'_>],
+        protos: &ProtoMap,
+        funcs: &HashMap<String, FuncSig>,
+        addr_taken_order: &[String],
+        out: &mut Vec<String>,
+    ) -> Result<(), String> {
+        for st in stmts {
+            match st {
+                Stmt::Instr(s) => {
+                    let (_, body) = split_pred(s)?;
+                    let (op, rest) = split_opcode(body)?;
+                    if op == "call" || op.starts_with("call.") {
+                        let parts: Vec<&str> = split_top_level(rest, b',').into_iter().map(str::trim).collect();
+                        let (ret_raw, target, arg_raw, proto_name) = parse_call_operands(&parts)?;
+                        if target.starts_with('%') {
+                            let rets = parse_paren_list(ret_raw)?;
+                            let args = parse_paren_list(arg_raw)?;
+                            let proto = proto_name.and_then(|pn| protos.get(pn));
+                            for c in match_indirect_candidates(target, rets.len(), args.len(), proto, funcs, addr_taken_order)? {
+                                if !funcs[&c].is_builtin && !out.contains(&c) {
+                                    out.push(c);
+                                }
+                            }
+                        } else if funcs.get(target).is_some_and(|fs| !fs.is_builtin) && !out.iter().any(|x| x == target) {
+                            out.push(target.to_string());
+                        }
+                    }
+                }
+                Stmt::Block(inner) => walk(inner, protos, funcs, addr_taken_order, out)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    walk(stmts, protos, funcs, addr_taken_order, &mut out)?;
+    Ok(out)
+}
+
+fn ast_has_exit(stmts: &[Stmt<'_>]) -> bool {
     for st in stmts {
         match st {
             Stmt::Instr(s) => {
-                if let Some(t) = extract_call_target(s) {
-                    if !t.is_empty() && !out.contains(&t) {
-                        out.push(t);
+                if let Ok((_, body)) = split_pred(s) {
+                    if let Ok((op, _)) = split_opcode(body) {
+                        if op == "exit" {
+                            return true;
+                        }
                     }
                 }
             }
-            Stmt::Block(inner) => collect_direct_callees(inner, out),
+            Stmt::Block(inner) => {
+                if ast_has_exit(inner) {
+                    return true;
+                }
+            }
             _ => {}
         }
     }
+    false
+}
+
+/// Tarjan's SCC returning components in reverse topological order (callees first).
+fn tarjan_scc(nodes: &[String], adj: &HashMap<String, Vec<String>>) -> Vec<Vec<String>> {
+    struct State<'a> {
+        adj: &'a HashMap<String, Vec<String>>,
+        index: usize,
+        indices: HashMap<String, usize>,
+        lowlink: HashMap<String, usize>,
+        stack: Vec<String>,
+        on_stack: HashMap<String, bool>,
+        out: Vec<Vec<String>>,
+    }
+    fn strong(v: &str, st: &mut State<'_>) {
+        let idx = st.index;
+        st.index += 1;
+        st.indices.insert(v.to_string(), idx);
+        st.lowlink.insert(v.to_string(), idx);
+        st.stack.push(v.to_string());
+        st.on_stack.insert(v.to_string(), true);
+        if let Some(nbrs) = st.adj.get(v) {
+            for w in nbrs {
+                if !st.indices.contains_key(w) {
+                    strong(w, st);
+                    let lw = st.lowlink[w];
+                    let lv = st.lowlink[v];
+                    if lw < lv {
+                        st.lowlink.insert(v.to_string(), lw);
+                    }
+                } else if st.on_stack.get(w).copied().unwrap_or(false) {
+                    let iw = st.indices[w];
+                    let lv = st.lowlink[v];
+                    if iw < lv {
+                        st.lowlink.insert(v.to_string(), iw);
+                    }
+                }
+            }
+        }
+        if st.lowlink[v] == st.indices[v] {
+            let mut comp = Vec::new();
+            while let Some(w) = st.stack.pop() {
+                st.on_stack.insert(w.clone(), false);
+                let done = w == v;
+                comp.push(w);
+                if done {
+                    break;
+                }
+            }
+            comp.sort();
+            st.out.push(comp);
+        }
+    }
+    let mut st = State {
+        adj,
+        index: 0,
+        indices: HashMap::new(),
+        lowlink: HashMap::new(),
+        stack: Vec::new(),
+        on_stack: HashMap::new(),
+        out: Vec::new(),
+    };
+    for n in nodes {
+        if !st.indices.contains_key(n) {
+            strong(n, &mut st);
+        }
+    }
+    st.out
+}
+
+fn reg_kind_bytes(rk: RegKind) -> usize {
+    match rk {
+        RegKind::Pred => 1,
+        RegKind::U16 => 2,
+        RegKind::U32 | RegKind::F32 => 4,
+        RegKind::U64 => 8,
+    }
+}
+
+fn emit_copy_bytes(out: &mut String, dst: &str, src: &str, sz: usize) {
+    let n = sz.max(1);
+    let _ = write!(
+        out,
+        "for (uint _bi = 0u; _bi < {n}u; ++_bi) {{ ({dst})[_bi] = ({src})[_bi]; }} "
+    );
 }
 
 fn val_ty_to_reg_kind(ty: ValTy) -> RegKind {
@@ -1023,18 +1750,16 @@ fn lower_func(
     sig: &FuncSig,
     shared_map: &HashMap<String, usize>,
     layout: &SharedLayout,
-    kernel_has_shared: bool,
-    kernel_uses_dyn_smem_size: bool,
-    funcs: &HashMap<String, FuncSig>,
+    protos: &ProtoMap,
+    env: &KernelEnv<'_>,
 ) -> Result<String, String> {
     let mut ctx = EmitCtx::new(
         HashMap::new(),
         shared_map.clone(),
         layout,
         true,
-        kernel_has_shared,
-        kernel_uses_dyn_smem_size,
-        funcs,
+        protos,
+        env,
     );
     let mut decls = Vec::new();
     scan_mem_decls(&pf.ast, &mut decls)?;
@@ -1092,26 +1817,19 @@ fn lower_func(
 
     let mut out = String::new();
     let _ = writeln!(out, "// PTX func: {}", pf.name);
-    let _ = write!(
-        out,
-        "static inline void {}(\n    constant CudaObjTable& _objs",
-        sig.msl_name
-    );
-    if kernel_has_shared {
-        out.push_str(",\n    threadgroup uchar* _smem");
-    }
-    if kernel_uses_dyn_smem_size {
-        out.push_str(",\n    uint32_t _dyn_smem_size");
-    }
-    out.push_str(",\n    uint3 _tid, uint3 _ntid, uint3 _ctaid, uint3 _nctaid,\n    uint _lane, uint _warp, uint _nwarp");
+    let _ = write!(out, "static inline void {}(\n    constant CudaObjTable& _objs", sig.msl_name);
+    append_env_sig_params(&mut out, env);
     out.push_str(&sig_params);
     out.push_str("\n) {\n");
     out.push_str("    (void)_objs; (void)_tid; (void)_ntid; (void)_ctaid; (void)_nctaid; (void)_lane; (void)_warp; (void)_nwarp;\n");
-    if kernel_has_shared {
+    if env.kernel_has_shared {
         out.push_str("    (void)_smem;\n");
     }
-    if kernel_uses_dyn_smem_size {
+    if env.kernel_uses_dyn_smem_size {
         out.push_str("    (void)_dyn_smem_size;\n");
+    }
+    if env.kernel_uses_func_exit {
+        out.push_str("    (void)_exited;\n");
     }
     for k in 0..slot {
         let _ = writeln!(out, "    (void)_fp_{k};");
@@ -1131,6 +1849,294 @@ fn lower_func(
     out.push_str(&cfg_code);
     out.push_str(&reg_writebacks);
     out.push_str("}\n");
+    Ok(out)
+}
+
+fn lower_recursive_scc(
+    scc_id: usize,
+    members: &[String],
+    parsed: &HashMap<String, ParsedFunc<'_>>,
+    func_protos: &HashMap<String, ProtoMap>,
+    layout: &SharedLayout,
+    env: &KernelEnv<'_>,
+) -> Result<String, String> {
+    struct LoweredMember {
+        name: String,
+        struct_name: String,
+        struct_def: String,
+        frame_est: usize,
+        blocks_msl: String,
+        reg_writebacks: String,
+        in_offsets: Vec<(usize, usize)>,
+        out_offsets: Vec<(usize, usize)>,
+        total_in: usize,
+        total_out: usize,
+    }
+    let mut lowered = Vec::with_capacity(members.len());
+    let mut max_frame_est = 0usize;
+    let mut max_in = 16usize;
+    let mut max_out = 16usize;
+
+    for (mi, fname) in members.iter().enumerate() {
+        let pf = &parsed[fname];
+        let sname = format!("PtxScc_{scc_id}_F_{mi}");
+        let mut ctx = EmitCtx::new(
+            HashMap::new(),
+            layout.map_for_func(fname),
+            layout,
+            true,
+            &func_protos[fname],
+            env,
+        );
+        ctx.cur_scc = Some((scc_id, mi, sname.clone()));
+        let mut decls = Vec::new();
+        scan_mem_decls(&pf.ast, &mut decls)?;
+        for d in decls {
+            if !d.is_shared {
+                ctx.add_local(d)?;
+            }
+        }
+        let mut hdr_fields = String::from("    int _bb;\n");
+        let mut est = 8usize;
+        if !pf.rets.is_empty() {
+            let _ = writeln!(hdr_fields, "    uint32_t _ret_dst[{}];", pf.rets.len());
+            est += align_up(pf.rets.len() * 4, 16);
+        }
+        let mut reg_inits = Vec::new();
+        let mut reg_writebacks = String::new();
+        let mut out_offsets = Vec::new();
+        let mut in_offsets = Vec::new();
+        let mut o_off = 0usize;
+        let mut i_off = 0usize;
+        let mut slot = 0usize;
+        for p in &pf.rets {
+            let fp = format!("_fp_{slot}");
+            slot += 1;
+            let aligned = align_up(p.size.max(1), 16);
+            let _ = writeln!(hdr_fields, "    uchar {fp}[{aligned}] __attribute__((aligned(16)));");
+            est += aligned;
+            out_offsets.push((o_off, p.size.max(1)));
+            o_off += aligned;
+            if p.is_reg {
+                let rk = val_ty_to_reg_kind(p.elem_ty);
+                let rname = sanitize_reg(&p.name, None);
+                let _ = writeln!(hdr_fields, "    {} {rname};", rk.msl_decl());
+                est += reg_kind_bytes(rk);
+                let full = format!("_fr.{rname}");
+                let cast = cast_reg_to_val(&full, rk, p.elem_ty);
+                let _ = writeln!(
+                    reg_writebacks,
+                    "            *(thread {}*)(_fr.{fp}) = {cast};",
+                    p.elem_ty.msl_type()
+                );
+                ctx.scopes[0].insert(p.name.clone(), RegEntry { msl_name: full, kind: rk });
+            } else {
+                ctx.param_scopes[0].insert(
+                    p.name.clone(),
+                    LocalParam { msl_name: format!("_fr.{fp}"), size: p.size },
+                );
+            }
+        }
+        for p in &pf.args {
+            let fp = format!("_fp_{slot}");
+            slot += 1;
+            let aligned = align_up(p.size.max(1), 16);
+            let _ = writeln!(hdr_fields, "    uchar {fp}[{aligned}] __attribute__((aligned(16)));");
+            est += aligned;
+            in_offsets.push((i_off, p.size.max(1)));
+            i_off += aligned;
+            if p.is_reg {
+                let rk = val_ty_to_reg_kind(p.elem_ty);
+                let rname = sanitize_reg(&p.name, None);
+                let _ = writeln!(hdr_fields, "    {} {rname};", rk.msl_decl());
+                est += reg_kind_bytes(rk);
+                let full = format!("_fr.{rname}");
+                let load = format!("*(thread const {}*)(_fr.{fp})", p.elem_ty.msl_type());
+                reg_inits.push(format!("{full} = {};", cast_val_to_reg(&load, p.elem_ty, rk)));
+                ctx.scopes[0].insert(p.name.clone(), RegEntry { msl_name: full, kind: rk });
+            } else {
+                ctx.param_scopes[0].insert(
+                    p.name.clone(),
+                    LocalParam { msl_name: format!("_fr.{fp}"), size: p.size },
+                );
+            }
+        }
+        if ctx.local_bytes > 0 {
+            let aligned = align_up(ctx.local_bytes, 16);
+            let _ = writeln!(hdr_fields, "    uchar _lmem[{aligned}] __attribute__((aligned(16)));");
+            est += aligned;
+        }
+
+        let (blocks_msl, body_fields) = ctx.lower_scc_body(&pf.ast, reg_inits)?;
+        if ctx.uses_spl {
+            hdr_fields.push_str("    uint64_t _spl;\n");
+            est += 8;
+        }
+        est = align_up(est + ctx.frame_bytes_est, 16).max(16);
+        max_frame_est = max_frame_est.max(est);
+        max_in = max_in.max(o_off).max(i_off);
+        max_out = max_out.max(o_off);
+        let struct_def = format!("struct {sname} {{\n{hdr_fields}{body_fields}}};\n");
+        lowered.push(LoweredMember {
+            name: fname.clone(),
+            struct_name: sname,
+            struct_def,
+            frame_est: est,
+            blocks_msl,
+            reg_writebacks,
+            in_offsets,
+            out_offsets,
+            total_in: i_off.max(16),
+            total_out: o_off.max(16),
+        });
+    }
+
+    if max_frame_est > MAX_REC_FRAME_BYTES {
+        return Err(format!(
+            "recursive PTX .func SCC ({}) frame estimate {max_frame_est} B exceeds {MAX_REC_FRAME_BYTES} B per-thread stack frame budget",
+            members.join(", ")
+        ));
+    }
+    let max_depth = (MAX_REC_STACK_BYTES / max_frame_est.max(16))
+        .clamp(MAX_REC_DEPTH_MIN, MAX_REC_DEPTH_MAX);
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "// Recursive PTX SCC {scc_id}: {} (max_depth={max_depth}, est_frame={max_frame_est}B)",
+        members.join(", ")
+    );
+    for lm in &lowered {
+        let _ = lm.frame_est;
+        out.push_str(&lm.struct_def);
+    }
+    let mut sz_expr = String::from("16u");
+    for lm in &lowered {
+        sz_expr = format!("(uint32_t(sizeof({})) > {sz_expr} ? uint32_t(sizeof({})) : {sz_expr})", lm.struct_name, lm.struct_name);
+    }
+    let _ = writeln!(
+        out,
+        "struct PtxScc_{scc_id}_Slot {{ uchar bytes[(({sz_expr}) + 15u) & ~15u] __attribute__((aligned(16))); }};"
+    );
+
+    // Emit trampoline.
+    let _ = write!(
+        out,
+        "static inline void ptx_scc_{scc_id}(\n    uint32_t _entry_fid,\n    constant CudaObjTable& _objs"
+    );
+    append_env_sig_params(&mut out, env);
+    out.push_str(",\n    thread uchar* _scc_out,\n    thread uchar* _scc_in\n) {\n");
+    out.push_str("    (void)_objs; (void)_tid; (void)_ntid; (void)_ctaid; (void)_nctaid; (void)_lane; (void)_warp; (void)_nwarp; (void)_scc_out; (void)_scc_in;\n");
+    if env.kernel_has_shared {
+        out.push_str("    (void)_smem;\n");
+    }
+    if env.kernel_uses_dyn_smem_size {
+        out.push_str("    (void)_dyn_smem_size;\n");
+    }
+    if env.kernel_uses_func_exit {
+        out.push_str("    (void)_exited;\n");
+    }
+    let _ = writeln!(out, "    constexpr uint32_t _MAX_D = {max_depth}u;");
+    let _ = writeln!(out, "    thread PtxScc_{scc_id}_Slot _st[_MAX_D];");
+    out.push_str("    thread uint32_t _st_fid[_MAX_D];\n");
+    out.push_str("    uint32_t _sp = 0u;\n");
+    out.push_str("    _st_fid[0] = _entry_fid;\n");
+    out.push_str("    switch (_entry_fid) {\n");
+    for (mi, lm) in lowered.iter().enumerate() {
+        let pf = &parsed[&lm.name];
+        let _ = writeln!(out, "        case {mi}u: {{");
+        let _ = writeln!(out, "            thread {}& _init = *(thread {}*)&_st[0];", lm.struct_name, lm.struct_name);
+        let _ = writeln!(out, "            _init = {}{{}};", lm.struct_name);
+        out.push_str("            _init._bb = 0;\n");
+        for j in 0..pf.rets.len() {
+            let _ = writeln!(out, "            _init._ret_dst[{j}] = 0xffffffffu;");
+        }
+        for (j, &(off, sz)) in lm.in_offsets.iter().enumerate() {
+            let slot = pf.rets.len() + j;
+            out.push_str("            ");
+            emit_copy_bytes(&mut out, &format!("_init._fp_{slot}"), &format!("_scc_in + {off}u"), sz);
+            out.push('\n');
+        }
+        out.push_str("        } break;\n");
+    }
+    out.push_str("        default: return;\n    }\n");
+
+    out.push_str("    while (true) {\n");
+    out.push_str("        bool _pushed = false;\n");
+    out.push_str("        switch (_st_fid[_sp]) {\n");
+    for (mi, lm) in lowered.iter().enumerate() {
+        let pf = &parsed[&lm.name];
+        let _ = writeln!(out, "            case {mi}u: {{");
+        let _ = writeln!(out, "                thread {}& _fr = *(thread {}*)&_st[_sp];", lm.struct_name, lm.struct_name);
+        out.push_str("                while (_fr._bb >= 0) {\n");
+        out.push_str("                    switch (_fr._bb) {\n");
+        out.push_str(&lm.blocks_msl);
+        out.push_str("                        default: _fr._bb = -1; break;\n");
+        out.push_str("                    }\n");
+        out.push_str("                    if (_pushed) { break; }\n");
+        out.push_str("                }\n");
+        out.push_str("                if (!_pushed) {\n");
+        out.push_str(&lm.reg_writebacks);
+        out.push_str("                    if (_sp == 0u) {\n");
+        for (j, &(off, sz)) in lm.out_offsets.iter().enumerate() {
+            out.push_str("                        ");
+            emit_copy_bytes(&mut out, &format!("_scc_out + {off}u"), &format!("_fr._fp_{j}"), sz);
+            out.push('\n');
+        }
+        out.push_str("                        return;\n");
+        out.push_str("                    }\n");
+        for (j, p) in pf.rets.iter().enumerate() {
+            let sz = p.size.max(1);
+            let _ = writeln!(out, "                    if (_fr._ret_dst[{j}] != 0xffffffffu) {{");
+            out.push_str("                        ");
+            emit_copy_bytes(
+                &mut out,
+                &format!("((thread uchar*)&_st[_sp - 1u]) + _fr._ret_dst[{j}]"),
+                &format!("_fr._fp_{j}"),
+                sz,
+            );
+            out.push_str("\n                    }\n");
+        }
+        out.push_str("                    _sp -= 1u;\n");
+        out.push_str("                }\n");
+        out.push_str("            } break;\n");
+    }
+    out.push_str("            default: return;\n        }\n    }\n}\n");
+
+    // Emit standard-signature entry wrappers for each member so external callers
+    // and indirect-call switches call them identically to non-recursive `.func`s.
+    let _ = (max_in, max_out);
+    for (mi, lm) in lowered.iter().enumerate() {
+        let pf = &parsed[&lm.name];
+        let sig = &env.funcs[&lm.name];
+        let _ = write!(out, "static inline void {}(\n    constant CudaObjTable& _objs", sig.msl_name);
+        append_env_sig_params(&mut out, env);
+        let total = pf.rets.len() + pf.args.len();
+        for k in 0..total {
+            let _ = write!(out, ",\n    thread uchar* _fp_{k}");
+        }
+        out.push_str("\n) {\n");
+        let _ = writeln!(out, "    thread uchar _in[{}] __attribute__((aligned(16)));", lm.total_in);
+        let _ = writeln!(out, "    thread uchar _out[{}] __attribute__((aligned(16)));", lm.total_out);
+        for (j, &(off, sz)) in lm.in_offsets.iter().enumerate() {
+            let slot = pf.rets.len() + j;
+            out.push_str("    ");
+            emit_copy_bytes(&mut out, &format!("_in + {off}u"), &format!("_fp_{slot}"), sz);
+            out.push('\n');
+        }
+        let _ = write!(out, "    ptx_scc_{scc_id}({mi}u, _objs");
+        append_env_call_args(&mut out, env);
+        out.push_str(", _out, _in);\n");
+        if env.kernel_uses_func_exit {
+            out.push_str("    if (_exited) { return; }\n");
+        }
+        for (j, &(off, sz)) in lm.out_offsets.iter().enumerate() {
+            out.push_str("    ");
+            emit_copy_bytes(&mut out, &format!("_fp_{j}"), &format!("_out + {off}u"), sz);
+            out.push('\n');
+        }
+        out.push_str("}\n");
+    }
     Ok(out)
 }
 
@@ -1365,9 +2371,11 @@ struct EmitCtx<'f> {
     dyn_shared_offset: usize,
     has_dyn_shared: bool,
     is_func: bool,
-    kernel_has_shared: bool,
-    kernel_uses_dyn_smem_size: bool,
-    funcs: &'f HashMap<String, FuncSig>,
+    protos: &'f ProtoMap,
+    env: &'f KernelEnv<'f>,
+    /// When lowering a member of a recursive SCC: `(scc_id, member_idx, struct_name)`.
+    cur_scc: Option<(usize, usize, String)>,
+    frame_bytes_est: usize,
     local: HashMap<String, usize>,
     local_bytes: usize,
     uses_spl: bool,
@@ -1383,9 +2391,8 @@ impl<'f> EmitCtx<'f> {
         shared: HashMap<String, usize>,
         layout: &SharedLayout,
         is_func: bool,
-        kernel_has_shared: bool,
-        kernel_uses_dyn_smem_size: bool,
-        funcs: &'f HashMap<String, FuncSig>,
+        protos: &'f ProtoMap,
+        env: &'f KernelEnv<'f>,
     ) -> Self {
         Self {
             params,
@@ -1394,9 +2401,10 @@ impl<'f> EmitCtx<'f> {
             dyn_shared_offset: layout.dyn_offset,
             has_dyn_shared: layout.has_dyn,
             is_func,
-            kernel_has_shared,
-            kernel_uses_dyn_smem_size,
-            funcs,
+            protos,
+            env,
+            cur_scc: None,
+            frame_bytes_est: 0,
             local: HashMap::new(),
             local_bytes: 0,
             uses_spl: false,
@@ -1437,14 +2445,21 @@ impl<'f> EmitCtx<'f> {
         let id = self.next_tmp("lp");
         let mname = format!("{id}_{}", sanitize_ident(&spec.name));
         let aligned = align_up(spec.size.max(1), 16);
-        let _ = writeln!(
-            out_decl,
-            "{indent}thread uchar {mname}[{aligned}] __attribute__((aligned(16)));"
-        );
+        let stored_name = if self.cur_scc.is_some() {
+            let _ = writeln!(out_decl, "{indent}uchar {mname}[{aligned}] __attribute__((aligned(16)));");
+            self.frame_bytes_est += aligned;
+            format!("_fr.{mname}")
+        } else {
+            let _ = writeln!(
+                out_decl,
+                "{indent}thread uchar {mname}[{aligned}] __attribute__((aligned(16)));"
+            );
+            mname
+        };
         self.param_scopes
             .last_mut()
             .unwrap()
-            .insert(spec.name, LocalParam { msl_name: mname, size: spec.size });
+            .insert(spec.name, LocalParam { msl_name: stored_name, size: spec.size });
         Ok(())
     }
 
@@ -1488,6 +2503,7 @@ impl<'f> EmitCtx<'f> {
         let is_inline = self.scopes.len() > 1;
         let inline_tag = self.inline_id;
         let mut decl_items = Vec::new();
+        let in_scc = self.cur_scc.is_some();
         for item in names_part.split(',') {
             let item = item.trim();
             if item.is_empty() {
@@ -1505,20 +2521,25 @@ impl<'f> EmitCtx<'f> {
                 for k in 0..count {
                     let pname = format!("{base}{k}");
                     let mname = sanitize_reg(&pname, is_inline.then_some(inline_tag));
+                    let stored = if in_scc { format!("_fr.{mname}") } else { mname.clone() };
                     self.scopes
                         .last_mut()
                         .unwrap()
-                        .insert(pname, RegEntry { msl_name: mname.clone(), kind });
+                        .insert(pname, RegEntry { msl_name: stored, kind });
                     decl_items.push(mname);
                 }
             } else {
                 let mname = sanitize_reg(item, is_inline.then_some(inline_tag));
+                let stored = if in_scc { format!("_fr.{mname}") } else { mname.clone() };
                 self.scopes
                     .last_mut()
                     .unwrap()
-                    .insert(item.to_string(), RegEntry { msl_name: mname.clone(), kind });
+                    .insert(item.to_string(), RegEntry { msl_name: stored, kind });
                 decl_items.push(mname);
             }
+        }
+        if in_scc {
+            self.frame_bytes_est += decl_items.len() * reg_kind_bytes(kind);
         }
         for chunk in decl_items.chunks(8) {
             let _ = write!(out_decl, "{indent}{} ", kind.msl_decl());
@@ -1526,7 +2547,11 @@ impl<'f> EmitCtx<'f> {
                 if ci > 0 {
                     out_decl.push_str(", ");
                 }
-                let _ = write!(out_decl, "{nm} = {}", kind.zero_lit());
+                if in_scc {
+                    out_decl.push_str(nm);
+                } else {
+                    let _ = write!(out_decl, "{nm} = {}", kind.zero_lit());
+                }
             }
             out_decl.push_str(";\n");
         }
@@ -1607,10 +2632,28 @@ impl<'f> EmitCtx<'f> {
                             stmts: Vec::new(),
                             term: RawTerm::Fallthrough,
                         });
-                    } else if op == "ret" || op == "exit" || op.starts_with("ret.") {
-                        if op == "exit" && self.is_func {
-                            return Err("PTX 'exit' inside a .func is not supported".into());
+                    } else if op == "exit" {
+                        let exit_stmt = if self.env.kernel_uses_func_exit {
+                            "_exited = true; return;"
+                        } else {
+                            "return;"
+                        };
+                        let cur = raw_blocks.last_mut().unwrap();
+                        match pred {
+                            None => {
+                                cur.stmts.push(exit_stmt.into());
+                                cur.term = RawTerm::Return;
+                                raw_blocks.push(RawBlock {
+                                    stmts: Vec::new(),
+                                    term: RawTerm::Fallthrough,
+                                });
+                            }
+                            Some(p) => {
+                                let cond = self.eval_pred(p)?;
+                                cur.stmts.push(format!("if ({cond}) {{ {exit_stmt} }}"));
+                            }
                         }
+                    } else if op == "ret" || op.starts_with("ret.") {
                         let cur = raw_blocks.last_mut().unwrap();
                         cur.term = match pred {
                             None => RawTerm::Return,
@@ -1669,6 +2712,183 @@ impl<'f> EmitCtx<'f> {
         Ok((blocks, decls))
     }
 
+    /// Lower a recursive SCC member's body into `case N: { ... } break;` blocks
+    /// (flattening inline `{ ... }` scopes so calls inside `{ ... }` suspend/resume
+    /// cleanly on the explicit trampoline stack) plus its frame struct fields.
+    fn lower_scc_body(
+        &mut self,
+        stmts: &[Stmt<'_>],
+        reg_inits: Vec<String>,
+    ) -> Result<(String, String), String> {
+        enum SccRawTerm {
+            Fallthrough,
+            Branch(String),
+            CondBranch { cond: String, target: String },
+            CondReturn { cond: String },
+            Return,
+            Custom(String),
+        }
+        struct SccRawBlock {
+            stmts: Vec<String>,
+            term: SccRawTerm,
+        }
+        let mut frame_fields = String::new();
+        let mut blocks = vec![SccRawBlock {
+            stmts: reg_inits,
+            term: SccRawTerm::Fallthrough,
+        }];
+        let mut labels: HashMap<String, usize> = HashMap::new();
+
+        fn walk_scc(
+            ctx: &mut EmitCtx<'_>,
+            stmts: &[Stmt<'_>],
+            frame_fields: &mut String,
+            blocks: &mut Vec<SccRawBlock>,
+            labels: &mut HashMap<String, usize>,
+        ) -> Result<(), String> {
+            for (idx, st) in stmts.iter().enumerate() {
+                match st {
+                    Stmt::Directive(s) => {
+                        if s.starts_with(".reg") {
+                            ctx.declare_reg_directive(s, frame_fields, "    ")?;
+                        } else if s.starts_with(".param") {
+                            ctx.declare_param_directive(s, frame_fields, "    ")?;
+                        } else if is_mem_decl_directive(s)
+                            || s.starts_with(".pragma")
+                            || s.starts_with(".loc")
+                            || s.starts_with(".file")
+                            || s.starts_with(".section")
+                            || s.starts_with(".callprototype")
+                        {
+                        } else {
+                            return Err(format!("unsupported PTX directive in .func: {s:?}"));
+                        }
+                    }
+                    Stmt::Label(lbl) => {
+                        let next_is_proto = matches!(
+                            stmts.get(idx + 1),
+                            Some(Stmt::Directive(d)) if d.starts_with(".callprototype")
+                        );
+                        if next_is_proto {
+                            continue;
+                        }
+                        let cur = blocks.last().unwrap();
+                        if !cur.stmts.is_empty() || !matches!(cur.term, SccRawTerm::Fallthrough) {
+                            blocks.push(SccRawBlock {
+                                stmts: Vec::new(),
+                                term: SccRawTerm::Fallthrough,
+                            });
+                        }
+                        labels.insert((*lbl).to_string(), blocks.len() - 1);
+                    }
+                    Stmt::Block(inner) => {
+                        ctx.inline_id += 1;
+                        ctx.scopes.push(HashMap::new());
+                        ctx.param_scopes.push(HashMap::new());
+                        let r = walk_scc(ctx, inner, frame_fields, blocks, labels);
+                        ctx.param_scopes.pop();
+                        ctx.scopes.pop();
+                        r?;
+                    }
+                    Stmt::Instr(s) => {
+                        let (pred, body) = split_pred(s)?;
+                        let (op, rest) = split_opcode(body)?;
+                        if op == "bra" || op == "bra.uni" {
+                            let target = rest.trim().to_string();
+                            blocks.last_mut().unwrap().term = match pred {
+                                None => SccRawTerm::Branch(target),
+                                Some(p) => SccRawTerm::CondBranch {
+                                    cond: ctx.eval_pred(p)?,
+                                    target,
+                                },
+                            };
+                            blocks.push(SccRawBlock { stmts: Vec::new(), term: SccRawTerm::Fallthrough });
+                        } else if op == "exit" {
+                            match pred {
+                                None => {
+                                    blocks.last_mut().unwrap().stmts.push("_exited = true; return;".into());
+                                    blocks.last_mut().unwrap().term = SccRawTerm::Return;
+                                    blocks.push(SccRawBlock { stmts: Vec::new(), term: SccRawTerm::Fallthrough });
+                                }
+                                Some(p) => {
+                                    let cond = ctx.eval_pred(p)?;
+                                    blocks.last_mut().unwrap().stmts.push(format!("if ({cond}) {{ _exited = true; return; }}"));
+                                }
+                            }
+                        } else if op == "ret" || op.starts_with("ret.") {
+                            blocks.last_mut().unwrap().term = match pred {
+                                None => SccRawTerm::Return,
+                                Some(p) => SccRawTerm::CondReturn { cond: ctx.eval_pred(p)? },
+                            };
+                            blocks.push(SccRawBlock { stmts: Vec::new(), term: SccRawTerm::Fallthrough });
+                        } else if op == "call" || op.starts_with("call.") {
+                            let parts: Vec<&str> = split_top_level(rest, b',').into_iter().map(str::trim).collect();
+                            if let Some((term_code, wb_stmts)) = ctx.try_lower_scc_call(&parts, pred, frame_fields, blocks.len())? {
+                                blocks.last_mut().unwrap().term = SccRawTerm::Custom(term_code);
+                                if !wb_stmts.is_empty() {
+                                    blocks.push(SccRawBlock { stmts: wb_stmts, term: SccRawTerm::Fallthrough });
+                                }
+                                blocks.push(SccRawBlock { stmts: Vec::new(), term: SccRawTerm::Fallthrough });
+                            } else {
+                                let mut code = ctx.lower_call(&parts)?;
+                                if let Some(p) = pred {
+                                    let cond = ctx.eval_pred(p)?;
+                                    code = format!("if ({cond}) {{ {code} }}");
+                                }
+                                blocks.last_mut().unwrap().stmts.push(code);
+                            }
+                        } else {
+                            let mut code = ctx.lower_instr(op, rest)?;
+                            if let Some(p) = pred {
+                                let cond = ctx.eval_pred(p)?;
+                                code = format!("if ({cond}) {{ {code} }}");
+                            }
+                            if !code.is_empty() {
+                                blocks.last_mut().unwrap().stmts.push(code);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        walk_scc(self, stmts, &mut frame_fields, &mut blocks, &mut labels)?;
+        let n = blocks.len();
+        let mut out = String::new();
+        for (i, b) in blocks.into_iter().enumerate() {
+            let next = if i + 1 < n { (i + 1) as i32 } else { -1 };
+            let _ = writeln!(out, "                        case {i}: {{");
+            for st in &b.stmts {
+                let _ = writeln!(out, "                            {st}");
+            }
+            match b.term {
+                SccRawTerm::Fallthrough => {
+                    let _ = writeln!(out, "                            _fr._bb = {next};");
+                }
+                SccRawTerm::Branch(lbl) => {
+                    let &t = labels.get(&lbl).ok_or_else(|| format!("undefined PTX branch label {lbl:?}"))?;
+                    let _ = writeln!(out, "                            _fr._bb = {t};");
+                }
+                SccRawTerm::CondBranch { cond, target } => {
+                    let &t = labels.get(&target).ok_or_else(|| format!("undefined PTX branch label {target:?}"))?;
+                    let _ = writeln!(out, "                            _fr._bb = ({cond}) ? {t} : {next};");
+                }
+                SccRawTerm::CondReturn { cond } => {
+                    let _ = writeln!(out, "                            _fr._bb = ({cond}) ? -1 : {next};");
+                }
+                SccRawTerm::Return => {
+                    out.push_str("                            _fr._bb = -1;\n");
+                }
+                SccRawTerm::Custom(code) => {
+                    let _ = writeln!(out, "                            {code}");
+                }
+            }
+            out.push_str("                        } break;\n");
+        }
+        Ok((out, frame_fields))
+    }
+
     fn lower_inline_block(&mut self, stmts: &[Stmt<'_>]) -> Result<String, String> {
         self.inline_id += 1;
         self.scopes.push(HashMap::new());
@@ -1707,7 +2927,15 @@ impl<'f> EmitCtx<'f> {
                     Stmt::Instr(s) => {
                         let (pred, body) = split_pred(s)?;
                         let (op, rest) = split_opcode(body)?;
-                        let mut code = self.lower_instr(op, rest)?;
+                        let mut code = if op == "exit" {
+                            if self.env.kernel_uses_func_exit {
+                                "_exited = true; return;".into()
+                            } else {
+                                "return;".into()
+                            }
+                        } else {
+                            self.lower_instr(op, rest)?
+                        };
                         if let Some(p) = pred {
                             let cond = self.eval_pred(p)?;
                             code = format!("if ({cond}) {{ {code} }}");
@@ -1774,7 +3002,8 @@ impl<'f> EmitCtx<'f> {
             }
             "%SPL" | "%SP" => {
                 self.uses_spl = true;
-                ("_spl".into(), RegKind::U64)
+                let nm = if self.cur_scc.is_some() { "_fr._spl" } else { "_spl" };
+                (nm.into(), RegKind::U64)
             }
             _ => return None,
         })
@@ -1802,6 +3031,9 @@ impl<'f> EmitCtx<'f> {
         if let Some(p) = self.params.get(s) {
             return Ok(cast_imm_u64(p.offset as u64, ty));
         }
+        if let Some(&fid) = self.env.func_ids.get(s) {
+            return Ok(cast_imm_u64(fid, ty));
+        }
         // Symbol + immediate offset (e.g. `smem_buf+16`).
         if let Some((sym, off)) = split_sym_offset(s) {
             if let Some(&base) = self.shared.get(sym) {
@@ -1828,7 +3060,8 @@ impl<'f> EmitCtx<'f> {
         }
         if s == "%SPL" || s == "%SP" {
             self.uses_spl = true;
-            return Ok(format!("_spl = {};", cast_val_to_reg(expr, ty, RegKind::U64)));
+            let nm = if self.cur_scc.is_some() { "_fr._spl" } else { "_spl" };
+            return Ok(format!("{nm} = {};", cast_val_to_reg(expr, ty, RegKind::U64)));
         }
         let re = self
             .lookup_reg(s)
@@ -2109,44 +3342,269 @@ impl<'f> EmitCtx<'f> {
         Ok(ParamLoc::EntryExpr(self.parse_mem_addr(addr_op, ValTy::U32)?))
     }
 
-    fn lower_call(&mut self, args: &[&str]) -> Result<String, String> {
-        if args.is_empty() {
-            return Err("malformed PTX call: missing target".into());
+    fn operand_byte_size(&self, op: &str) -> Option<usize> {
+        let s = op.trim();
+        if s == "_" {
+            return None;
         }
-        let (ret_raw, callee, arg_raw) = if args[0].starts_with('(') {
-            let target = args.get(1).copied().ok_or("malformed PTX call: missing target")?;
-            let a = args.get(2).copied().unwrap_or("");
-            (args[0], target, a)
-        } else {
-            let a = args.get(1).copied().unwrap_or("");
-            ("", args[0], a)
-        };
-        if callee.starts_with('%') {
-            return Err(format!("indirect PTX call via {callee:?} is not supported"));
+        if let Some(lp) = self.lookup_local_param(s) {
+            return Some(lp.size);
         }
-        let sig = self
-            .funcs
-            .get(callee)
-            .cloned()
-            .ok_or_else(|| format!("undefined PTX .func {callee:?}"))?;
+        if let Some(re) = self.lookup_reg(s) {
+            return Some(reg_kind_bytes(re.kind));
+        }
+        None
+    }
 
-        fn parse_parens(raw: &str) -> Result<Vec<&str>, String> {
-            let t = raw.trim();
-            if t.is_empty() {
-                return Ok(Vec::new());
+    fn resolve_indirect_candidates(
+        &self,
+        callee: &str,
+        actual_rets: &[&str],
+        actual_args: &[&str],
+        proto_name: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let proto = proto_name.and_then(|pn| self.protos.get(pn));
+        let mut cands = match_indirect_candidates(
+            callee,
+            actual_rets.len(),
+            actual_args.len(),
+            proto,
+            self.env.funcs,
+            self.env.addr_taken_order,
+        )?;
+        if proto.is_none() {
+            let ret_sz: Vec<Option<usize>> = actual_rets.iter().map(|o| self.operand_byte_size(o)).collect();
+            let arg_sz: Vec<Option<usize>> = actual_args.iter().map(|o| self.operand_byte_size(o)).collect();
+            cands.retain(|nm| {
+                let sig = &self.env.funcs[nm];
+                sig.rets.iter().zip(&ret_sz).all(|(s, w)| w.is_none_or(|b| s.size == b))
+                    && sig.args.iter().zip(&arg_sz).all(|(s, w)| w.is_none_or(|b| s.size == b))
+            });
+            if cands.is_empty() {
+                return Err(format!(
+                    "indirect PTX call via {callee:?} ({} ret, {} arg) has no matching address-taken .func in module",
+                    actual_rets.len(),
+                    actual_args.len()
+                ));
             }
-            let inner = t
-                .strip_prefix('(')
-                .and_then(|x| x.strip_suffix(')'))
-                .ok_or_else(|| format!("expected '(...)' in call, got {t:?}"))?;
-            Ok(split_top_level(inner, b',')
-                .into_iter()
-                .map(str::trim)
-                .filter(|x| !x.is_empty())
-                .collect())
+            let first = &self.env.funcs[&cands[0]];
+            for nm in &cands[1..] {
+                let sig = &self.env.funcs[nm];
+                let same = sig.rets.iter().zip(&first.rets).all(|(a, b)| a.size == b.size)
+                    && sig.args.iter().zip(&first.args).all(|(a, b)| a.size == b.size);
+                if !same {
+                    return Err(format!(
+                        "indirect PTX call via {callee:?} without .callprototype matches address-taken .func candidates with differing parameter sizes ({:?} vs {:?})",
+                        cands[0], nm
+                    ));
+                }
+            }
         }
-        let actual_rets = parse_parens(ret_raw)?;
-        let actual_args = parse_parens(arg_raw)?;
+        Ok(cands)
+    }
+
+    fn try_lower_scc_call(
+        &mut self,
+        args: &[&str],
+        pred: Option<&str>,
+        frame_fields: &mut String,
+        next_bb_base: usize,
+    ) -> Result<Option<(String, Vec<String>)>, String> {
+        let Some((scc_id, _, ref cur_struct)) = self.cur_scc.clone() else {
+            return Ok(None);
+        };
+        let (ret_raw, callee, arg_raw, proto_name) = parse_call_operands(args)?;
+        let actual_rets = parse_paren_list(ret_raw)?;
+        let actual_args = parse_paren_list(arg_raw)?;
+        let is_indirect = callee.starts_with('%');
+        let cands: Vec<String> = if is_indirect {
+            self.resolve_indirect_candidates(callee, &actual_rets, &actual_args, proto_name)?
+        } else {
+            vec![callee.to_string()]
+        };
+        let touches_scc = cands
+            .iter()
+            .any(|c| self.env.scc_map.get(c).is_some_and(|&(sid, _)| sid == scc_id));
+        if !touches_scc {
+            return Ok(None);
+        }
+        let template_sig = self
+            .env
+            .funcs
+            .get(&cands[0])
+            .cloned()
+            .ok_or_else(|| format!("undefined PTX .func {:?}", cands[0]))?;
+        if actual_rets.len() != template_sig.rets.len() {
+            return Err(format!(
+                "call {callee}: expected {} return(s), got {}",
+                template_sig.rets.len(),
+                actual_rets.len()
+            ));
+        }
+        if actual_args.len() != template_sig.args.len() {
+            return Err(format!(
+                "call {callee}: expected {} argument(s), got {}",
+                template_sig.args.len(),
+                actual_args.len()
+            ));
+        }
+
+        // Resolve return destinations inside `_fr` (so they survive across push/pop).
+        // Each entry is `Option<(field_name_in_fr, full_expr)>` (`None` = discarded `_`).
+        let mut ret_slots: Vec<Option<(String, String)>> = Vec::with_capacity(actual_rets.len());
+        let mut wb_stmts = Vec::new();
+        for (op, spec) in actual_rets.iter().zip(&template_sig.rets) {
+            let aligned = align_up(spec.size.max(1), 16);
+            if *op == "_" {
+                ret_slots.push(None);
+            } else if let Some(lp) = self.lookup_local_param(op).cloned() {
+                let field = lp
+                    .msl_name
+                    .strip_prefix("_fr.")
+                    .ok_or_else(|| format!("unexpected non-frame param {} in SCC call", lp.msl_name))?
+                    .to_string();
+                ret_slots.push(Some((field, lp.msl_name)));
+            } else {
+                let field = self.next_tmp("cret");
+                let _ = writeln!(frame_fields, "    uchar {field}[{aligned}] __attribute__((aligned(16)));");
+                self.frame_bytes_est += aligned;
+                let full = format!("_fr.{field}");
+                let load = format!("*(thread const {}*)({full})", spec.elem_ty.msl_type());
+                wb_stmts.push(self.write_val(op, spec.elem_ty, &load)?);
+                ret_slots.push(Some((field, full)));
+            }
+        }
+        let post_bb = next_bb_base;
+        let skip_bb = if wb_stmts.is_empty() { next_bb_base } else { next_bb_base + 1 };
+
+        // Evaluate non-param scalar arguments once into temporary locals (before push).
+        let mut arg_prep = String::new();
+        let mut arg_ptrs: Vec<String> = Vec::with_capacity(actual_args.len());
+        for (op, spec) in actual_args.iter().zip(&template_sig.args) {
+            let aligned = align_up(spec.size.max(1), 16);
+            if let Some(lp) = self.lookup_local_param(op).cloned() {
+                arg_ptrs.push(lp.msl_name);
+            } else {
+                let tmp = self.next_tmp("carg");
+                let sv = self.read_val(op, spec.elem_ty)?;
+                let _ = write!(
+                    arg_prep,
+                    "thread uchar {tmp}[{aligned}] __attribute__((aligned(16))); *(thread {}*)({tmp}) = {sv}; ",
+                    spec.elem_ty.msl_type()
+                );
+                arg_ptrs.push(tmp);
+            }
+        }
+
+        let emit_candidate = |cname: &str, out: &mut String| {
+            let sig = &self.env.funcs[cname];
+            if let Some(&(_, cm)) = self.env.scc_map.get(cname).filter(|&&(sid, _)| sid == scc_id) {
+                let cstruct = format!("PtxScc_{scc_id}_F_{cm}");
+                let _ = write!(
+                    out,
+                    "if (_sp + 1u >= _MAX_D) {{ _exited = true; return; }} \
+                     _fr._bb = {post_bb}; \
+                     thread {cstruct}& _ch = *(thread {cstruct}*)&_st[_sp + 1u]; \
+                     _ch = {cstruct}{{}}; _ch._bb = 0; "
+                );
+                for (j, rslot) in ret_slots.iter().enumerate() {
+                    match rslot {
+                        Some((field, _)) => {
+                            let _ = write!(
+                                out,
+                                "_ch._ret_dst[{j}] = uint32_t(__builtin_offsetof({cur_struct}, {field})); "
+                            );
+                        }
+                        None => {
+                            let _ = write!(out, "_ch._ret_dst[{j}] = 0xffffffffu; ");
+                        }
+                    }
+                }
+                for (j, (ap, spec)) in arg_ptrs.iter().zip(&sig.args).enumerate() {
+                    let slot = sig.rets.len() + j;
+                    emit_copy_bytes(out, &format!("_ch._fp_{slot}"), ap, spec.size);
+                }
+                let _ = write!(out, "_st_fid[_sp + 1u] = {cm}u; _sp += 1u; _pushed = true; ");
+            } else {
+                // Non-SCC candidate in an indirect call: invoke directly and jump to `post_bb`.
+                let mut call_ptrs = Vec::with_capacity(sig.rets.len() + sig.args.len());
+                let mut ret_fulls = Vec::new();
+                for (j, (rslot, spec)) in ret_slots.iter().zip(&sig.rets).enumerate() {
+                    match rslot {
+                        Some((_, full)) => {
+                            ret_fulls.push(full.clone());
+                            call_ptrs.push(full.clone());
+                        }
+                        None => {
+                            let aligned = align_up(spec.size.max(1), 16);
+                            let tmp = format!("_dsink_{j}");
+                            let _ = write!(out, "thread uchar {tmp}[{aligned}] __attribute__((aligned(16))); ");
+                            call_ptrs.push(tmp);
+                        }
+                    }
+                }
+                for (j, (ap, spec)) in arg_ptrs.iter().zip(&sig.args).enumerate() {
+                    if ret_fulls.contains(ap) {
+                        let aligned = align_up(spec.size.max(1), 16);
+                        let tmp = format!("_darg_{j}");
+                        let _ = write!(out, "thread uchar {tmp}[{aligned}] __attribute__((aligned(16))); ");
+                        emit_copy_bytes(out, &tmp, ap, spec.size);
+                        call_ptrs.push(tmp);
+                    } else {
+                        call_ptrs.push(ap.clone());
+                    }
+                }
+                let _ = write!(out, "{}(_objs", sig.msl_name);
+                append_env_call_args(out, self.env);
+                for p in &call_ptrs {
+                    let _ = write!(out, ", {p}");
+                }
+                out.push_str("); if (_exited) { return; } ");
+                let _ = write!(out, "_fr._bb = {post_bb}; ");
+            }
+        };
+
+        let mut dispatch = String::new();
+        if is_indirect {
+            let tv = self.read_val(callee, ValTy::U64)?;
+            let _ = write!(dispatch, "{arg_prep}switch (uint64_t({tv})) {{ ");
+            for cname in &cands {
+                let fid = self.env.func_ids[cname];
+                let _ = write!(dispatch, "case {fid}ull: {{ ");
+                emit_candidate(cname, &mut dispatch);
+                dispatch.push_str("} break; ");
+            }
+            let _ = write!(dispatch, "default: _fr._bb = {skip_bb}; break; }}");
+        } else {
+            dispatch.push_str(&arg_prep);
+            emit_candidate(&cands[0], &mut dispatch);
+        }
+
+        let term = if let Some(p) = pred {
+            let cond = self.eval_pred(p)?;
+            format!("if ({cond}) {{ {dispatch} }} else {{ _fr._bb = {skip_bb}; }}")
+        } else {
+            dispatch
+        };
+        Ok(Some((term, wb_stmts)))
+    }
+
+    fn lower_call(&mut self, args: &[&str]) -> Result<String, String> {
+        let (ret_raw, callee, arg_raw, proto_name) = parse_call_operands(args)?;
+        let actual_rets = parse_paren_list(ret_raw)?;
+        let actual_args = parse_paren_list(arg_raw)?;
+        let is_indirect = callee.starts_with('%');
+        let cands: Vec<String> = if is_indirect {
+            self.resolve_indirect_candidates(callee, &actual_rets, &actual_args, proto_name)?
+        } else {
+            vec![callee.to_string()]
+        };
+        let sig = self
+            .env
+            .funcs
+            .get(&cands[0])
+            .cloned()
+            .ok_or_else(|| format!("undefined PTX .func {:?}", cands[0]))?;
         if actual_rets.len() != sig.rets.len() {
             return Err(format!(
                 "call {callee}: expected {} return(s), got {}",
@@ -2189,14 +3647,9 @@ impl<'f> EmitCtx<'f> {
             let aligned = align_up(spec.size.max(1), 16);
             if let Some(lp) = self.lookup_local_param(op).cloned() {
                 if ret_msl_names.contains(&lp.msl_name) {
-                    // Copy aliased in/out param to preserve PTX call-by-value semantics.
                     let tmp = self.next_tmp("carg");
-                    let sz = spec.size.max(1);
-                    let _ = write!(
-                        out,
-                        "thread uchar {tmp}[{aligned}] __attribute__((aligned(16))); for (uint _ci = 0u; _ci < {sz}u; ++_ci) {{ {tmp}[_ci] = {}[_ci]; }} ",
-                        lp.msl_name
-                    );
+                    let _ = write!(out, "thread uchar {tmp}[{aligned}] __attribute__((aligned(16))); ");
+                    emit_copy_bytes(&mut out, &tmp, &lp.msl_name, spec.size);
                     call_ptrs.push(tmp);
                 } else {
                     call_ptrs.push(lp.msl_name);
@@ -2213,21 +3666,45 @@ impl<'f> EmitCtx<'f> {
             }
         }
 
-        let _ = write!(out, "{}(_objs", sig.msl_name);
-        if self.kernel_has_shared {
-            out.push_str(", _smem");
-        }
-        if self.kernel_uses_dyn_smem_size {
-            out.push_str(", _dyn_smem_size");
-        }
-        out.push_str(", _tid, _ntid, _ctaid, _nctaid, _lane, _warp, _nwarp");
-        for p in &call_ptrs {
-            let _ = write!(out, ", {p}");
-        }
-        out.push_str("); ");
-        for w in post_writes {
-            out.push_str(&w);
-            out.push(' ');
+        if is_indirect {
+            let tv = self.read_val(callee, ValTy::U64)?;
+            let _ = write!(out, "bool _matched = false; switch (uint64_t({tv})) {{ ");
+            for cname in &cands {
+                let csig = &self.env.funcs[cname];
+                let fid = self.env.func_ids[cname];
+                let _ = write!(out, "case {fid}ull: {}(_objs", csig.msl_name);
+                append_env_call_args(&mut out, self.env);
+                for p in &call_ptrs {
+                    let _ = write!(out, ", {p}");
+                }
+                out.push_str("); _matched = true; break; ");
+            }
+            out.push_str("default: break; } ");
+            if self.env.kernel_uses_func_exit {
+                out.push_str("if (_exited) { return; } ");
+            }
+            if !post_writes.is_empty() {
+                out.push_str("if (_matched) { ");
+                for w in post_writes {
+                    out.push_str(&w);
+                    out.push(' ');
+                }
+                out.push_str("} ");
+            }
+        } else {
+            let _ = write!(out, "{}(_objs", sig.msl_name);
+            append_env_call_args(&mut out, self.env);
+            for p in &call_ptrs {
+                let _ = write!(out, ", {p}");
+            }
+            out.push_str("); ");
+            if self.env.kernel_uses_func_exit {
+                out.push_str("if (_exited) { return; } ");
+            }
+            for w in post_writes {
+                out.push_str(&w);
+                out.push(' ');
+            }
         }
         out.push('}');
         Ok(out)
@@ -2286,16 +3763,18 @@ impl<'f> EmitCtx<'f> {
         let mut out = format!("{} {at} = {addr}; ", addr_ty.msl_type());
         // Load into temporaries first so dst can safely alias the address reg.
         let mut tmps = Vec::with_capacity(vec_n);
+        let sm_sp = if self.env.shared_in_device { "device" } else { "threadgroup" };
+        let lmem = if self.cur_scc.is_some() { "_fr._lmem" } else { "_lmem" };
         for k in 0..vec_n {
             let vt = self.next_tmp("lv");
             let off = k * esz;
             let load_expr = match space {
                 MemSpace::Global => format!("*(device const {mt}*)(uintptr_t)({at} + {off}ull)"),
                 MemSpace::Shared if volatile => {
-                    format!("*(volatile threadgroup {mt}*)(_smem + ({at} + {off}u))")
+                    format!("*(volatile {sm_sp} {mt}*)(_smem + ({at} + {off}u))")
                 }
-                MemSpace::Shared => format!("*(threadgroup const {mt}*)(_smem + ({at} + {off}u))"),
-                MemSpace::Local => format!("*(thread const {mt}*)(_lmem + (uint32_t({at}) + {off}u))"),
+                MemSpace::Shared => format!("*({sm_sp} const {mt}*)(_smem + ({at} + {off}u))"),
+                MemSpace::Local => format!("*(thread const {mt}*)({lmem} + (uint32_t({at}) + {off}u))"),
                 MemSpace::Param => unreachable!(),
             };
             let _ = write!(out, "{mt} {vt} = {load_expr}; ");
@@ -2344,6 +3823,8 @@ impl<'f> EmitCtx<'f> {
         let addr = self.parse_mem_addr(addr_op, addr_ty)?;
         let at = self.next_tmp("sa");
         let mut out = format!("{} {at} = {addr}; ", addr_ty.msl_type());
+        let sm_sp = if self.env.shared_in_device { "device" } else { "threadgroup" };
+        let lmem = if self.cur_scc.is_some() { "_fr._lmem" } else { "_lmem" };
         for (k, s) in srcs.into_iter().enumerate() {
             let sv = self.read_val(s, ty)?;
             let off = k * esz;
@@ -2352,13 +3833,13 @@ impl<'f> EmitCtx<'f> {
                     let _ = write!(out, "*(device {mt}*)(uintptr_t)({at} + {off}ull) = {sv}; ");
                 }
                 MemSpace::Shared if volatile => {
-                    let _ = write!(out, "*(volatile threadgroup {mt}*)(_smem + ({at} + {off}u)) = {sv}; ");
+                    let _ = write!(out, "*(volatile {sm_sp} {mt}*)(_smem + ({at} + {off}u)) = {sv}; ");
                 }
                 MemSpace::Shared => {
-                    let _ = write!(out, "*(threadgroup {mt}*)(_smem + ({at} + {off}u)) = {sv}; ");
+                    let _ = write!(out, "*({sm_sp} {mt}*)(_smem + ({at} + {off}u)) = {sv}; ");
                 }
                 MemSpace::Local => {
-                    let _ = write!(out, "*(thread {mt}*)(_lmem + (uint32_t({at}) + {off}u)) = {sv}; ");
+                    let _ = write!(out, "*(thread {mt}*)({lmem} + (uint32_t({at}) + {off}u)) = {sv}; ");
                 }
                 MemSpace::Param => unreachable!(),
             }

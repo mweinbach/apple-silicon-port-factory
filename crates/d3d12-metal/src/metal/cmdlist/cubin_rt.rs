@@ -41,11 +41,23 @@ impl CommandList {
         }
 
         let ring = self.ring.clone().ok_or("launch_cubin: command list has no upload ring")?;
+        let uses_icb_scratch = self.icb.icb_scratch.is_some();
+        let scratch = self.icb.icb_scratch.clone().unwrap_or_else(|| ring.clone());
         let table = self.ensure_cubin_table()?;
         self.pt_split();
         self.need_full(FullWhy::ClearUav);
         let e = self.compute_touch(None).ok_or("launch_cubin: failed to open compute encoder")?;
-        let res = cubin::encode_launch(&e, &table, &ring, &shader, dyn_shared_bytes, grid, params);
+        if shader.uses_device_shared && uses_icb_scratch && super::opts::icb_reuse_enabled() {
+            // A prior closed render pass with `enc_used_icb` may have rewound
+            // `icb_scratch` to offset 0; wait for all queued stages before
+            // overwriting it with spilled per-threadgroup shared memory.
+            e.barrierAfterQueueStages_beforeStages_visibilityOptions(
+                MTLStages::All,
+                MTLStages::Dispatch,
+                MTL4VisibilityOptions::Device,
+            );
+        }
+        let res = cubin::encode_launch(&e, &table, &ring, &scratch, &shader, dyn_shared_bytes, grid, params);
         // Always restore the main argument table and invalidate cached compute PSO.
         e.setArgumentTable(Some(&self.table));
         self.note_stage_ran(MTLStages::Dispatch);

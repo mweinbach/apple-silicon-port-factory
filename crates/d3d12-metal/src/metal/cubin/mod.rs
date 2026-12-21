@@ -34,6 +34,9 @@ pub(crate) const TRANSLATOR_VERSION: &str = "v2";
 const MAX_TEX_SLOTS: usize = 8192;
 const MAX_SURF_SLOTS: usize = 4096;
 const PARAM_ALIGN: usize = 256;
+/// Maximum total `device` scratch bytes allocated for a single dispatch whose
+/// shared memory spilled beyond Apple Silicon's 32 KiB on-chip `threadgroup` SRAM.
+pub const MAX_SPILLED_SMEM_POOL_BYTES: usize = 256 << 20;
 
 /// Handle returned to callers of `create_shader` (maps to `NVDX_ObjectHandle`).
 pub type CubinHandle = u64;
@@ -46,7 +49,8 @@ pub struct CompiledCubin {
     pub shared_bytes: usize,
     pub dyn_shared_offset: usize,
     pub uses_threadgroup_param: bool,
-    pub uses_dyn_smem_size: bool,
+    pub uses_device_shared: bool,
+    pub uses_smem_info: bool,
     pub local_bytes: usize,
     pub arch: u32,
     pso: Retained<MtlComputePipeline>,
@@ -214,6 +218,7 @@ struct CacheKey {
     hash: u128,
     entry: String,
     block: [u32; 3],
+    force_device_shared: bool,
 }
 
 struct Runtime {
@@ -282,16 +287,39 @@ pub fn compile_blob(
     entry_name: Option<&str>,
     block: [u32; 3],
 ) -> Result<(Arc<CompiledCubin>, ptx::TranslatedKernel), String> {
+    compile_blob_with_opts(blob, entry_name, block, false)
+}
+
+fn compile_blob_with_opts(
+    blob: &[u8],
+    entry_name: Option<&str>,
+    block: [u32; 3],
+    force_device_shared: bool,
+) -> Result<(Arc<CompiledCubin>, ptx::TranslatedKernel), String> {
     let bx = block[0].max(1);
     let by = block[1].max(1);
     let bz = block[2].max(1);
     let norm_block = [bx, by, bz];
     let ptx_entry = fatbin::select_ptx(blob, entry_name)?;
-    let translated = ptx::translate_entry(&ptx_entry.ptx, entry_name)?;
+    // If a multi-member fatbin holds sibling same-arch PTX units, make their
+    // `.func` definitions available for cross-unit calls.
+    let all_entries = fatbin::extract_ptx_entries(blob).unwrap_or_default();
+    let siblings: Vec<&str> = if all_entries.len() > 1 {
+        all_entries
+            .iter()
+            .filter(|e| e.arch == ptx_entry.arch && e.ptx != ptx_entry.ptx)
+            .map(|e| e.ptx.as_str())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let translated =
+        ptx::translate_entry_with_opts(&ptx_entry.ptx, entry_name, force_device_shared, &siblings)?;
     if let Some(dir) = dump_dir() {
         let _ = std::fs::create_dir_all(&dir);
         let h = fatbin::fnv1a_64(blob);
-        let fname = format!("{h:016x}_{}.metal", translated.entry_name);
+        let suffix = if translated.uses_device_shared { "_devsmem" } else { "" };
+        let fname = format!("{h:016x}_{}{suffix}.metal", translated.entry_name);
         let _ = std::fs::write(dir.join(fname), &translated.msl);
     }
     let label = format!("{} (sm_{}, {}x{}x{})", translated.entry_name, ptx_entry.arch, bx, by, bz);
@@ -305,7 +333,8 @@ pub fn compile_blob(
         shared_bytes: translated.shared_bytes,
         dyn_shared_offset: translated.dyn_shared_offset,
         uses_threadgroup_param: translated.uses_dynamic_shared,
-        uses_dyn_smem_size: translated.uses_dyn_smem_size,
+        uses_device_shared: translated.uses_device_shared,
+        uses_smem_info: translated.uses_smem_info,
         local_bytes: translated.local_bytes,
         arch: ptx_entry.arch,
         pso,
@@ -318,6 +347,55 @@ fn align_up_16(v: usize) -> usize {
     (v + 15) & !15
 }
 
+fn get_or_compile_shader(
+    blob: &[u8],
+    entry_name: Option<&str>,
+    name_key: &str,
+    hash: u128,
+    norm_block: [u32; 3],
+    force_device_shared: bool,
+) -> Result<Arc<CompiledCubin>, String> {
+    let key = CacheKey {
+        hash,
+        entry: name_key.to_string(),
+        block: norm_block,
+        force_device_shared,
+    };
+    if let Some(s) = runtime().lock().unwrap().pso_cache.get(&key).cloned() {
+        return Ok(s);
+    }
+    let (compiled, _) = compile_blob_with_opts(blob, entry_name, norm_block, force_device_shared)?;
+    if compiled.uses_device_shared {
+        log::info!(
+            target: "d3d",
+            "cubin: {} (sm_{}, {}x{}x{}) spills .shared (static={}B, dyn_off={}B) to per-dispatch device scratch (>32 KiB SRAM)",
+            compiled.entry_name,
+            compiled.arch,
+            norm_block[0],
+            norm_block[1],
+            norm_block[2],
+            compiled.shared_bytes,
+            compiled.dyn_shared_offset,
+        );
+    } else {
+        log::debug!(
+            target: "d3d",
+            "cubin: compiled {} (sm_{}, block={}x{}x{}, params={}B, smem={}B, dyn_off={}B, lmem={}B)",
+            compiled.entry_name,
+            compiled.arch,
+            norm_block[0],
+            norm_block[1],
+            norm_block[2],
+            compiled.param_bytes,
+            compiled.shared_bytes,
+            compiled.dyn_shared_offset,
+            compiled.local_bytes,
+        );
+    }
+    let mut rt = runtime().lock().unwrap();
+    Ok(rt.pso_cache.entry(key).or_insert_with(|| compiled.clone()).clone())
+}
+
 /// Create (or fetch from cache) a cubin compute shader and return its handle.
 pub fn create_shader(
     blob: &[u8],
@@ -325,39 +403,22 @@ pub fn create_shader(
     entry_name: Option<&str>,
     dyn_shared_bytes: u32,
 ) -> Result<CubinHandle, String> {
-    let norm_block = [block[0].max(1), block[1].max(1), block[2].max(1)];
-    let name_key = entry_name.unwrap_or("").to_string();
-    let hash = fatbin::fnv1a_128(blob, &format!("{TRANSLATOR_VERSION}:{name_key}"));
-    let key = CacheKey { hash, entry: name_key.clone(), block: norm_block };
-
-    let cached = runtime().lock().unwrap().pso_cache.get(&key).cloned();
-    let shader = match cached {
-        Some(s) => s,
-        None => {
-            // Compile outside the global runtime lock so concurrent shader creation
-            // does not serialize on Metal's compiler.
-            let (compiled, _) = compile_blob(blob, entry_name, norm_block)?;
-            log::debug!(
-                target: "d3d",
-                "cubin: compiled {} (sm_{}, block={}x{}x{}, params={}B, smem={}B, dyn_off={}B, lmem={}B)",
-                compiled.entry_name,
-                compiled.arch,
-                norm_block[0],
-                norm_block[1],
-                norm_block[2],
-                compiled.param_bytes,
-                compiled.shared_bytes,
-                compiled.dyn_shared_offset,
-                compiled.local_bytes,
-            );
-            let mut rt = runtime().lock().unwrap();
-            rt.pso_cache.entry(key).or_insert_with(|| compiled.clone()).clone()
-        }
-    };
     let max_tg = super::device()
         .map(|d| d.dev.maxThreadgroupMemoryLength())
         .unwrap_or(ptx::MAX_THREADGROUP_BYTES);
-    let base_smem = if shader.uses_threadgroup_param {
+    if (dyn_shared_bytes as usize) > ptx::MAX_SPILLED_SMEM_PER_TG {
+        return Err(format!(
+            "cubin: dynamic shared memory {dyn_shared_bytes} B exceeds {} B per-threadgroup limit",
+            ptx::MAX_SPILLED_SMEM_PER_TG
+        ));
+    }
+    let norm_block = [block[0].max(1), block[1].max(1), block[2].max(1)];
+    let name_key = entry_name.unwrap_or("").to_string();
+    let hash = fatbin::fnv1a_128(blob, &format!("{TRANSLATOR_VERSION}:{name_key}"));
+    let initial_spill = (dyn_shared_bytes as usize) > max_tg;
+    let mut shader =
+        get_or_compile_shader(blob, entry_name, &name_key, hash, norm_block, initial_spill)?;
+    let base_smem = if shader.uses_threadgroup_param || shader.dyn_shared_offset > 0 {
         shader.dyn_shared_offset
     } else {
         align_up_16(shader.shared_bytes)
@@ -366,10 +427,14 @@ pub fn create_shader(
         .checked_add(dyn_shared_bytes as usize)
         .map(align_up_16)
         .ok_or("cubin: threadgroup memory size overflow")?;
-    if total_smem > max_tg {
+    if total_smem > ptx::MAX_SPILLED_SMEM_PER_TG {
         return Err(format!(
-            "cubin: total threadgroup memory {total_smem} B (static {base_smem} B + dynamic {dyn_shared_bytes} B) exceeds device limit {max_tg} B"
+            "cubin: total shared memory {total_smem} B (static {base_smem} B + dynamic {dyn_shared_bytes} B) exceeds {} B per-threadgroup limit",
+            ptx::MAX_SPILLED_SMEM_PER_TG
         ));
+    }
+    if !shader.uses_device_shared && total_smem > max_tg {
+        shader = get_or_compile_shader(blob, entry_name, &name_key, hash, norm_block, true)?;
     }
     let mut rt = runtime().lock().unwrap();
     let h = rt.next_handle;
@@ -466,11 +531,11 @@ pub unsafe fn read_texture_id_from_cpu_handle(desc_cpu: usize) -> u64 {
     u64::from_le_bytes(bytes[8..16].try_into().unwrap())
 }
 
-/// Allocate a 3-buffer Metal 4 argument table (`[params, obj_table, dyn_smem_size]`).
+/// Allocate a 4-buffer Metal 4 argument table (`[params, obj_table, smem_info, smem_pool]`).
 pub(crate) fn new_cubin_table(label: &str) -> Result<Retained<MtlArgumentTable>, String> {
     let d = super::device().ok_or("cubin: no Metal device")?;
     let desc = MTL4ArgumentTableDescriptor::new();
-    desc.setMaxBufferBindCount(3);
+    desc.setMaxBufferBindCount(4);
     desc.setMaxTextureBindCount(0);
     desc.setInitializeBindings(true);
     desc.setLabel(Some(&NSString::from_str(label)));
@@ -484,6 +549,7 @@ pub(crate) fn encode_launch(
     enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
     table: &MtlArgumentTable,
     ring: &Mutex<UploadRing>,
+    scratch: &Mutex<UploadRing>,
     shader: &CompiledCubin,
     dyn_shared_bytes: u32,
     grid: [u32; 3],
@@ -493,8 +559,14 @@ pub(crate) fn encode_launch(
         return Ok(());
     }
     let obj_va = obj_table()?.lock().unwrap().gpu_va;
+    let base_smem = if shader.uses_threadgroup_param || shader.dyn_shared_offset > 0 {
+        shader.dyn_shared_offset
+    } else {
+        align_up_16(shader.shared_bytes)
+    };
+    let tg_stride = align_up_16(base_smem + dyn_shared_bytes as usize).max(16);
     let pad_len = params.len().max(shader.param_bytes).max(16);
-    let (params_addr, dyn_size_addr) = {
+    let (params_addr, smem_info_addr) = {
         let mut r = ring.lock().unwrap();
         let pa = if params.len() >= pad_len {
             r.upload(params, PARAM_ALIGN)?
@@ -503,24 +575,49 @@ pub(crate) fn encode_launch(
             padded[..params.len()].copy_from_slice(params);
             r.upload(&padded, PARAM_ALIGN)?
         };
-        let da = if shader.uses_dyn_smem_size {
-            Some(r.upload(&dyn_shared_bytes.to_le_bytes(), 16)?)
+        let ia = if shader.uses_smem_info {
+            let mut info = [0u8; 8];
+            info[0..4].copy_from_slice(&dyn_shared_bytes.to_le_bytes());
+            info[4..8].copy_from_slice(&(tg_stride as u32).to_le_bytes());
+            Some(r.upload(&info, 16)?)
         } else {
             None
         };
-        (pa, da)
+        (pa, ia)
+    };
+    // Lock `scratch` only after `ring` is released (they may alias on fallback).
+    let smem_pool_addr = if shader.uses_device_shared {
+        let num_tgs = (grid[0] as usize)
+            .checked_mul(grid[1] as usize)
+            .and_then(|v| v.checked_mul(grid[2] as usize))
+            .ok_or("cubin: threadgroup count overflow for spilled shared memory")?;
+        let pool_bytes = num_tgs
+            .checked_mul(tg_stride)
+            .ok_or("cubin: spilled shared memory pool size overflow")?;
+        if pool_bytes > MAX_SPILLED_SMEM_POOL_BYTES {
+            return Err(format!(
+                "cubin: spilled shared memory pool {pool_bytes} B ({num_tgs} threadgroups x {tg_stride} B) exceeds {} B limit",
+                MAX_SPILLED_SMEM_POOL_BYTES
+            ));
+        }
+        let (va, _) = scratch.lock().unwrap().alloc(pool_bytes, 16)?;
+        Some(va)
+    } else {
+        None
     };
     unsafe {
         table.setAddress_atIndex(params_addr, 0);
         table.setAddress_atIndex(obj_va, 1);
-        if let Some(da) = dyn_size_addr {
-            table.setAddress_atIndex(da, 2);
+        if let Some(ia) = smem_info_addr {
+            table.setAddress_atIndex(ia, 2);
+        }
+        if let Some(pa) = smem_pool_addr {
+            table.setAddress_atIndex(pa, 3);
         }
     }
     if shader.uses_threadgroup_param {
-        let total_tg = align_up_16(shader.dyn_shared_offset + dyn_shared_bytes as usize).max(16);
         unsafe {
-            enc.setThreadgroupMemoryLength_atIndex(total_tg, 0);
+            enc.setThreadgroupMemoryLength_atIndex(tg_stride, 0);
         }
     }
     enc.setArgumentTable(Some(table));
@@ -572,10 +669,19 @@ pub fn audit_dll(dll_path: &Path, compile: bool) -> Result<DllAuditReport, Strin
             }
         };
         for pe in &ptx_entries {
+            let siblings: Vec<&str> = if ptx_entries.len() > 1 {
+                ptx_entries
+                    .iter()
+                    .filter(|o| o.arch == pe.arch && !std::ptr::eq(*o, pe))
+                    .map(|o| o.ptx.as_str())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let names = ptx::list_entries(&pe.ptx);
             for nm in names {
                 rep.entries_total += 1;
-                match ptx::translate_entry(&pe.ptx, Some(&nm)) {
+                match ptx::translate_entry_with_opts(&pe.ptx, Some(&nm), false, &siblings) {
                     Ok(tk) => {
                         rep.translated_ok += 1;
                         if compile {
@@ -1096,9 +1202,25 @@ DONE:
             assert_eq!(got[4], dyn_sz);
             assert_eq!(got[5], 16 + dyn_sz);
         }
-        // Oversized dynamic shared memory must fail honestly.
-        let err = create_shader(ptx.as_bytes(), [4, 1, 1], Some("test_dyn_smem"), 65536).unwrap_err();
-        assert!(err.contains("exceeds device limit"), "unexpected err: {err}");
+        // Dynamic shared memory exceeding 32 KiB spills cleanly to device scratch,
+        // while absurd per-threadgroup sizes (> MAX_SPILLED_SMEM_PER_TG) fail honestly.
+        let bytes_64k = run_ptx_buf_smem(ptx, "test_dyn_smem", [1, 1, 1], [4, 1, 1], 65536, 24, &[]);
+        let got_64k: Vec<u32> = bytes_64k
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(&got_64k[..4], &[100 + 21, 101 + 14, 102 + 7, 103]);
+        assert_eq!(got_64k[4], 65536);
+        assert_eq!(got_64k[5], 16 + 65536);
+
+        let err = create_shader(
+            ptx.as_bytes(),
+            [4, 1, 1],
+            Some("test_dyn_smem"),
+            (ptx::MAX_SPILLED_SMEM_PER_TG as u32) + 16,
+        )
+        .unwrap_err();
+        assert!(err.contains("per-threadgroup limit"), "unexpected err: {err}");
     }
 
     #[test]
@@ -1198,17 +1320,7 @@ DONE:
         // t=3: x=13, nbr=12 -> 13+24=37 -> +3=40 -> *2=80 (odd)
         assert_eq!(got, vec![35, 68, 41, 80]);
 
-        // Recursive `.func` must be rejected honestly.
-        let rec_ptx = r#"
-.version 8.3
-.target sm_89
-.address_size 64
-.func a() { call a, (); ret; }
-.visible .entry e() { call a, (); ret; }
-"#;
-        assert!(ptx::translate_entry(rec_ptx, Some("e")).unwrap_err().contains("recursive"));
-
-        // Indirect call must be rejected honestly.
+        // Unmatched indirect call (no address-taken `.func` matching signature) must fail honestly.
         let ind_ptx = r#"
 .version 8.3
 .target sm_89
@@ -1223,9 +1335,9 @@ DONE:
     ret;
 }
 "#;
-        assert!(ptx::translate_entry(ind_ptx, Some("e")).unwrap_err().contains("indirect"));
+        assert!(ptx::translate_entry(ind_ptx, Some("e")).unwrap_err().contains("no matching address-taken"));
 
-        // Undefined external `.func` must be rejected honestly.
+        // Truly undefined external `.func` (not in module or libdevice) must fail honestly.
         let ext_ptx = r#"
 .version 8.3
 .target sm_89
@@ -1234,15 +1346,387 @@ DONE:
 .visible .entry e() { call missing, (); ret; }
 "#;
         assert!(ptx::translate_entry(ext_ptx, Some("e")).unwrap_err().contains("undefined"));
+    }
 
-        // `exit` inside `.func` must be rejected honestly.
-        let exit_ptx = r#"
+    #[test]
+    fn gpu_ptx_exit_inside_func() {
+        if crate::metal::device().is_none() {
+            return;
+        }
+        let ptx = r#"
 .version 8.3
 .target sm_89
 .address_size 64
-.func bad() { exit; }
-.visible .entry e() { call bad, (); ret; }
+.func (.reg .u32 %ro) inner(.reg .u32 %t) {
+    .reg .pred %p;
+    and.b32 %ro, %t, 1;
+    setp.ne.u32 %p, %ro, 0;
+    @%p exit;
+    add.u32 %ro, %t, 100;
+    ret;
+}
+.func (.param .u32 r) outer(.param .u32 t, .param .u64 out_ptr) {
+    .reg .u32 %t, %v, %off;
+    .reg .u64 %rd0, %rd1;
+    ld.param.u32 %t, [t];
+    ld.param.u64 %rd0, [out_ptr];
+    {
+        call.uni (%v), inner, (%t);
+    }
+    // Odd lanes exited inside `inner` and must NOT write 777 or return.
+    shl.b32 %off, %t, 2;
+    cvt.u64.u32 %rd1, %off;
+    add.u64 %rd1, %rd0, %rd1;
+    st.global.u32 [%rd1], 777;
+    st.param.u32 [r], %v;
+    ret;
+}
+.visible .entry test_exit(.param .u64 out_ptr) {
+    .reg .u32 %t, %v, %off;
+    .reg .u64 %rd0, %rd1;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %t, %tid.x;
+    shl.b32 %off, %t, 2;
+    cvt.u64.u32 %rd1, %off;
+    add.u64 %rd1, %rd0, %rd1;
+    st.global.u32 [%rd1], 42;
+    {
+        .param .u32 pt;
+        .param .u32 pr;
+        .param .u64 po;
+        st.param.u32 [pt], %t;
+        st.param.u64 [po], %rd0;
+        call.uni (pr), outer, (pt, po);
+        ld.param.u32 %v, [pr];
+    }
+    st.global.u32 [%rd1], %v;
+    ret;
+}
 "#;
-        assert!(ptx::translate_entry(exit_ptx, Some("e")).unwrap_err().contains("exit"));
+        let bytes = run_ptx_buf(ptx, "test_exit", [1, 1, 1], [4, 1, 1], 16, &[]);
+        let got: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        // Even lanes complete and write 100+tid; odd lanes exit inside `inner` leaving 42.
+        assert_eq!(got, vec![100, 42, 102, 42]);
+    }
+
+    #[test]
+    fn gpu_ptx_indirect_calls_and_func_ptrs() {
+        if crate::metal::device().is_none() {
+            return;
+        }
+        let ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.extern .func (.param .s32 _) __nv_popc(.param .s32 _);
+.func (.param .u32 r) add_ten(.param .u32 a) {
+    .reg .u32 %x;
+    ld.param.u32 %x, [a];
+    add.u32 %x, %x, 10;
+    st.param.u32 [r], %x;
+    ret;
+}
+.func (.param .u32 r) mul_three(.param .u32 a) {
+    .reg .u32 %x;
+    ld.param.u32 %x, [a];
+    mul.lo.u32 %x, %x, 3;
+    st.param.u32 [r], %x;
+    ret;
+}
+.visible .entry test_indirect(.param .u64 out_ptr) {
+    .reg .u32 %t, %bit, %v;
+    .reg .pred %p;
+    .reg .u64 %rd0, %rd1, %fa, %fb, %fn, %slot;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %t, %tid.x;
+    mov.u64 %fa, add_ten;
+    mov.u64 %fb, mul_three;
+    and.b32 %bit, %t, 1;
+    setp.eq.u32 %p, %bit, 0;
+    selp.u64 %fn, %fa, %fb, %p;
+    // Also route lane 2 through a libdevice builtin function pointer and round-trip via global memory.
+    setp.eq.u32 %p, %t, 2;
+    mov.u64 %fa, __nv_popc;
+    selp.u64 %fn, %fa, %fn, %p;
+    shl.b32 %bit, %t, 3;
+    cvt.u64.u32 %rd1, %bit;
+    add.u64 %slot, %rd0, 32;
+    add.u64 %slot, %slot, %rd1;
+    st.global.u64 [%slot], %fn;
+    ld.global.u64 %fn, [%slot];
+    {
+        .param .b32 pa;
+        .param .b32 pr;
+        st.param.b32 [pa], 7;
+        proto_u1: .callprototype (.param .b32 _) _ (.param .b32 _);
+        call (pr), %fn, (pa), proto_u1;
+        ld.param.b32 %v, [pr];
+    }
+    shl.b32 %bit, %t, 2;
+    cvt.u64.u32 %rd1, %bit;
+    add.u64 %rd1, %rd0, %rd1;
+    st.global.u32 [%rd1], %v;
+    ret;
+}
+"#;
+        let bytes = run_ptx_buf(ptx, "test_indirect", [1, 1, 1], [4, 1, 1], 64, &[]);
+        let got: Vec<u32> = bytes[..16].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        // t=0: add_ten(7)=17, t=1: mul_three(7)=21, t=2: popc(7)=3, t=3: mul_three(7)=21
+        assert_eq!(got, vec![17, 21, 3, 21]);
+    }
+
+    #[test]
+    fn gpu_ptx_recursive_direct_mutual_and_indirect() {
+        if crate::metal::device().is_none() {
+            return;
+        }
+        // Direct recursion `fib(0..15)` with `.param` inside inline blocks + stack overflow check.
+        let fib_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.func (.param .u32 r) fib(.param .u32 n) {
+    .reg .u32 %n, %a, %b, %m;
+    .reg .pred %p;
+    ld.param.u32 %n, [n];
+    setp.le.u32 %p, %n, 1;
+    @%p bra BASE;
+    {
+        .param .u32 pn;
+        .param .u32 pr;
+        sub.u32 %m, %n, 1;
+        st.param.u32 [pn], %m;
+        call (pr), fib, (pn);
+        ld.param.u32 %a, [pr];
+    }
+    {
+        .param .u32 pn;
+        .param .u32 pr;
+        sub.u32 %m, %n, 2;
+        st.param.u32 [pn], %m;
+        call (pr), fib, (pn);
+        ld.param.u32 %b, [pr];
+    }
+    add.u32 %a, %a, %b;
+    st.param.u32 [r], %a;
+    ret;
+BASE:
+    st.param.u32 [r], %n;
+    ret;
+}
+.visible .entry test_fib(.param .u64 out_ptr) {
+    .reg .u32 %t, %v, %off;
+    .reg .u64 %rd0, %rd1;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %t, %tid.x;
+    {
+        .param .u32 pn;
+        .param .u32 pr;
+        st.param.u32 [pn], %t;
+        call (pr), fib, (pn);
+        ld.param.u32 %v, [pr];
+    }
+    shl.b32 %off, %t, 2;
+    cvt.u64.u32 %rd1, %off;
+    add.u64 %rd1, %rd0, %rd1;
+    st.global.u32 [%rd1], %v;
+    ret;
+}
+"#;
+        let bytes = run_ptx_buf(fib_ptx, "test_fib", [1, 1, 1], [12, 1, 1], 48, &[]);
+        let got: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(got, vec![0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89]);
+
+        // Mutual recursion (`is_even` <-> `is_odd`) + indirect call into SCC + overflow termination.
+        let mutual_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.func (.reg .u32 %ro) is_odd(.reg .u32 %n);
+.func (.reg .u32 %ro) is_even(.reg .u32 %n) {
+    .reg .pred %p;
+    .reg .u32 %m;
+    .reg .u64 %fp;
+    setp.eq.u32 %p, %n, 0;
+    @%p bra YES;
+    sub.u32 %m, %n, 1;
+    mov.u64 %fp, is_odd;
+    {
+        proto: .callprototype (.reg .u32 _) _ (.reg .u32 _);
+        call (%ro), %fp, (%m), proto;
+    }
+    ret;
+YES:
+    mov.u32 %ro, 1;
+    ret;
+}
+.func (.reg .u32 %ro) is_odd(.reg .u32 %n) {
+    .reg .pred %p;
+    .reg .u32 %m;
+    setp.eq.u32 %p, %n, 0;
+    @%p bra NO;
+    sub.u32 %m, %n, 1;
+    call (%ro), is_even, (%m);
+    ret;
+NO:
+    mov.u32 %ro, 0;
+    ret;
+}
+.visible .entry test_mutual(.param .u64 out_ptr) {
+    .reg .u32 %t, %v, %off, %in;
+    .reg .pred %p;
+    .reg .u64 %rd0, %rd1;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %t, %tid.x;
+    shl.b32 %off, %t, 2;
+    cvt.u64.u32 %rd1, %off;
+    add.u64 %rd1, %rd0, %rd1;
+    st.global.u32 [%rd1], 99;
+    // Lane 5 intentionally overflows the recursion stack (depth 500) -> exits cleanly leaving 99.
+    setp.eq.u32 %p, %t, 5;
+    selp.u32 %in, 500, %t, %p;
+    call (%v), is_even, (%in);
+    st.global.u32 [%rd1], %v;
+    ret;
+}
+"#;
+        let mbytes = run_ptx_buf(mutual_ptx, "test_mutual", [1, 1, 1], [6, 1, 1], 24, &[]);
+        let mgot: Vec<u32> = mbytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(mgot, vec![1, 0, 1, 0, 1, 99]);
+    }
+
+    #[test]
+    fn gpu_ptx_spilled_shared_memory_over_32k_and_pool_cap() {
+        if crate::metal::device().is_none() {
+            return;
+        }
+        // 48 KiB static `.shared` across 2 threadgroups: verifies both exceed-32K
+        // device spilling and strict per-threadgroup isolation across `bar.sync`.
+        let ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_big_smem(.param .u64 out_ptr) {
+    .shared .align 16 .u32 big[12288]; // 48 KiB
+    .reg .u32 %t, %b, %off, %val, %r;
+    .reg .u64 %rd0, %rd1;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %t, %tid.x;
+    mov.u32 %b, %ctaid.x;
+    // Write near start (0..16) and near end (49136..49152) of the 48 KiB buffer.
+    mul.lo.u32 %val, %b, 1000;
+    add.u32 %val, %val, %t;
+    shl.b32 %off, %t, 2;
+    add.u32 %off, %off, big;
+    st.shared.u32 [%off], %val;
+    add.u32 %off, %off, 49136;
+    add.u32 %val, %val, 500;
+    st.shared.u32 [%off], %val;
+    bar.sync 0;
+    // Read reversed lane from near end + own lane from near start.
+    sub.u32 %r, 3, %t;
+    shl.b32 %r, %r, 2;
+    add.u32 %r, %r, big;
+    add.u32 %r, %r, 49136;
+    ld.shared.u32 %val, [%r];
+    shl.b32 %off, %b, 2;
+    add.u32 %off, %off, %t;
+    shl.b32 %off, %off, 2;
+    cvt.u64.u32 %rd1, %off;
+    add.u64 %rd1, %rd0, %rd1;
+    st.global.u32 [%rd1], %val;
+    ret;
+}
+"#;
+        let bytes = run_ptx_buf(ptx, "test_big_smem", [2, 1, 1], [4, 1, 1], 32, &[]);
+        let got: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(got, vec![503, 502, 501, 500, 1503, 1502, 1501, 1500]);
+
+        // Huge grid exceeding MAX_SPILLED_SMEM_POOL_BYTES (256 MiB) must fail honestly.
+        let h = create_shader(ptx.as_bytes(), [4, 1, 1], Some("test_big_smem"), 0).unwrap();
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut cl = CommandList::new(ListType::Direct).unwrap();
+        cl.begin(&alloc).unwrap();
+        let dummy = [0u8; 8];
+        let err = cl.launch_cubin(h, [10_000, 1, 1], &dummy).unwrap_err();
+        assert!(err.contains("exceeds"), "unexpected pool-cap err: {err}");
+        cl.close().unwrap();
+        destroy_shader(h);
+    }
+
+    #[test]
+    fn gpu_ptx_libdevice_and_sibling_module() {
+        if crate::metal::device().is_none() {
+            return;
+        }
+        let main_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.extern .func (.param .f32 _) __nv_fmaf(.param .f32 _, .param .f32 _, .param .f32 _);
+.extern .func (.param .s32 _) __nv_ffs(.param .s32 _);
+.extern .func (.param .u32 _) sibling_add(.param .u32 _);
+.visible .entry test_bi(.param .u64 out_ptr) {
+    .reg .u32 %r0, %r1;
+    .reg .f32 %f0;
+    .reg .u64 %rd0;
+    ld.param.u64 %rd0, [out_ptr];
+    {
+        .param .f32 pa;
+        .param .f32 pb;
+        .param .f32 pc;
+        .param .f32 pr;
+        st.param.f32 [pa], 0f40400000;
+        st.param.f32 [pb], 0f40800000;
+        st.param.f32 [pc], 0f40a00000;
+        call (pr), __nv_fmaf, (pa, pb, pc);
+        ld.param.f32 %f0, [pr];
+    }
+    cvt.rni.u32.f32 %r0, %f0;
+    {
+        .param .s32 pa;
+        .param .s32 pr;
+        st.param.s32 [pa], 8; // bit 3 -> 1-based ffs = 4
+        call (pr), __nv_ffs, (pa);
+        ld.param.s32 %r1, [pr];
+    }
+    add.u32 %r0, %r0, %r1; // 17 + 4 = 21
+    st.global.u32 [%rd0], %r0;
+    ret;
+}
+.visible .entry test_sib(.param .u64 out_ptr) {
+    .reg .u32 %r0;
+    .reg .u64 %rd0;
+    ld.param.u64 %rd0, [out_ptr];
+    {
+        .param .u32 pa;
+        .param .u32 pr;
+        st.param.u32 [pa], 20;
+        call (pr), sibling_add, (pa);
+        ld.param.u32 %r0, [pr];
+    }
+    st.global.u32 [%rd0], %r0;
+    ret;
+}
+"#;
+        let sib_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .func (.param .u32 r) sibling_add(.param .u32 a) {
+    .reg .u32 %x;
+    ld.param.u32 %x, [a];
+    add.u32 %x, %x, 22;
+    st.param.u32 [r], %x;
+    ret;
+}
+"#;
+        let bytes = run_ptx_buf(main_ptx, "test_bi", [1, 1, 1], [1, 1, 1], 4, &[]);
+        assert_eq!(u32::from_le_bytes(bytes.try_into().unwrap()), 21);
+
+        let tk = ptx::translate_entry_with_opts(main_ptx, Some("test_sib"), false, &[sib_ptx]).unwrap();
+        assert!(tk.msl.contains("sibling_add"));
+        let lib = compile_msl(&tk.msl, "test_sib").unwrap();
+        assert!(lib.newFunctionWithName(&NSString::from_str(&tk.msl_name)).is_some());
     }
 }

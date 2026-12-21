@@ -4470,6 +4470,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal"],
     },
     KnobSpec {
+        name: "PORT_PRESENT_CAPTURE_MAX_IN_FLIGHT",
+        aliases: &["AW2_PRESENT_CAPTURE_MAX_IN_FLIGHT"],
+        kind: KnobType::U64,
+        default: "16",
+        description: "Maximum simultaneous in-flight PNG capture jobs for PORT_PRESENT_CAPTURE (1..=128; default 16 on macOS, 8 on iOS, scaling byte cap up to 1 GiB).",
+        affects_aot_key: false,
+        crates: &["d3d12-metal"],
+    },
+    KnobSpec {
         name: "PORT_PRESENT_OFF_MAIN",
         aliases: &["AW2_PRESENT_OFF_MAIN"],
         kind: KnobType::Bool,

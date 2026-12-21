@@ -51,8 +51,15 @@ use std::time::{Duration, Instant};
 /// Default maximum pre-present on-demand requests queued ahead of upcoming frames.
 pub const DEFAULT_MAX_PENDING_REQUESTS: usize = 8;
 /// Default maximum accepted captures simultaneously in flight (GPU copy + encode + I/O).
+/// Sized to hold multiple consecutive 4× MFG frames (`gen0..gen2` + real) without drops.
+#[cfg(not(target_os = "ios"))]
+pub const DEFAULT_MAX_IN_FLIGHT_JOBS: usize = 16;
+#[cfg(target_os = "ios")]
 pub const DEFAULT_MAX_IN_FLIGHT_JOBS: usize = 8;
-/// Default maximum total readback bytes held by accepted in-flight captures (128 MiB).
+/// Default maximum total readback bytes held by accepted in-flight captures.
+#[cfg(not(target_os = "ios"))]
+pub const DEFAULT_MAX_IN_FLIGHT_BYTES: usize = 256 << 20;
+#[cfg(target_os = "ios")]
 pub const DEFAULT_MAX_IN_FLIGHT_BYTES: usize = 128 << 20;
 /// Default per-job timeout waiting for GPU timeline completion on the worker thread.
 pub const DEFAULT_GPU_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1224,10 +1231,26 @@ fn process_job(mgr: &CaptureManager, job: CaptureJob) {
     mgr.finish_job(id, frame, out_w, out_h, bytes, path, handle, outcome);
 }
 
+fn limits_from_env() -> CaptureLimits {
+    let mut lim = CaptureLimits::default();
+    if let Some(raw) = super::env_canonical_or_alias(
+        "PORT_PRESENT_CAPTURE_MAX_IN_FLIGHT",
+        "AW2_PRESENT_CAPTURE_MAX_IN_FLIGHT",
+    ) {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            let jobs = n.clamp(1, 128);
+            lim.max_in_flight_jobs = jobs;
+            let scaled = jobs.saturating_mul(16 << 20).min(1 << 30);
+            lim.max_in_flight_bytes = lim.max_in_flight_bytes.max(scaled);
+        }
+    }
+    lim
+}
+
 /// Process-wide capture manager singleton.
 pub fn global() -> &'static Arc<CaptureManager> {
     static MGR: OnceLock<Arc<CaptureManager>> = OnceLock::new();
-    MGR.get_or_init(|| CaptureManager::new(CaptureLimits::default()))
+    MGR.get_or_init(|| CaptureManager::new(limits_from_env()))
 }
 
 /// Request an on-demand PNG capture of the next presented back buffer to `path`.
@@ -1923,6 +1946,40 @@ mod tests {
         let s2 = schedule_from_env().unwrap();
         assert_eq!(s2.base, "canon/cap");
         assert!(s2.matches(7) && !s2.matches(5));
+
+        let prev_m = (
+            std::env::var_os("PORT_PRESENT_CAPTURE_MAX_IN_FLIGHT"),
+            std::env::var_os("AW2_PRESENT_CAPTURE_MAX_IN_FLIGHT"),
+        );
+        struct RestoreM(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        impl Drop for RestoreM {
+            fn drop(&mut self) {
+                for (k, v) in [
+                    ("PORT_PRESENT_CAPTURE_MAX_IN_FLIGHT", &self.0),
+                    ("AW2_PRESENT_CAPTURE_MAX_IN_FLIGHT", &self.1),
+                ] {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _rm = RestoreM(prev_m.0, prev_m.1);
+        std::env::remove_var("PORT_PRESENT_CAPTURE_MAX_IN_FLIGHT");
+        std::env::remove_var("AW2_PRESENT_CAPTURE_MAX_IN_FLIGHT");
+        let def = limits_from_env();
+        assert_eq!(def.max_in_flight_jobs, DEFAULT_MAX_IN_FLIGHT_JOBS);
+        #[cfg(not(target_os = "ios"))]
+        assert!(def.max_in_flight_jobs >= 16);
+        std::env::set_var("PORT_PRESENT_CAPTURE_MAX_IN_FLIGHT", "32");
+        let big = limits_from_env();
+        assert_eq!(big.max_in_flight_jobs, 32);
+        assert_eq!(big.max_in_flight_bytes, 32 * (16 << 20));
+        std::env::set_var("PORT_PRESENT_CAPTURE_MAX_IN_FLIGHT", "999");
+        let capped = limits_from_env();
+        assert_eq!(capped.max_in_flight_jobs, 128);
+        assert_eq!(capped.max_in_flight_bytes, 1 << 30);
     }
 
     #[test]
