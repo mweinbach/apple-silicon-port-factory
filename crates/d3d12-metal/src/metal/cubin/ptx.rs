@@ -4405,9 +4405,9 @@ impl<'f> EmitCtx<'f> {
 
     fn lower_cvt(&mut self, mods: &[&str], args: &[&str]) -> Result<String, String> {
         if mods.contains(&"e4m3x2") {
-            if let Some(rm) = mods.iter().find(|m| matches!(**m, "rz" | "rm" | "rp" | "rni" | "rzi" | "rmi" | "rpi")) {
-                return Err(format!("unsupported cvt rounding {rm:?} for e4m3x2"));
-            }
+            check_mods("cvt", mods, |m| {
+                matches!(m, "e4m3x2" | "f16x2" | "f32" | "rn" | "satfinite" | "relu")
+            })?;
             let dst = arg(args, 0, "cvt")?;
             let relu = mods.contains(&"relu");
             if mods.ends_with(&["f16x2", "e4m3x2"]) {
@@ -4432,6 +4432,7 @@ impl<'f> EmitCtx<'f> {
         let mut tys = Vec::new();
         let mut rnd = "";
         let mut sat = false;
+        let mut relu = false;
         let mut raw_tys = Vec::new();
         for &m in mods {
             if let Some(vt) = ValTy::from_ptx(m) {
@@ -4441,7 +4442,16 @@ impl<'f> EmitCtx<'f> {
                 rnd = m;
             } else if m == "sat" {
                 sat = true;
+            } else if m == "relu" {
+                relu = true;
+            } else if m == "ftz" {
+                // Allowed subnormal hint on float conversions.
+            } else {
+                return Err(format!("unsupported cvt modifier {m:?} in {mods:?}"));
             }
+        }
+        if sat && relu {
+            return Err(format!("unsupported cvt.sat.relu {mods:?}"));
         }
         if tys.len() != 2 {
             return Err(format!("bad cvt modifiers: {mods:?}"));
@@ -4456,7 +4466,12 @@ impl<'f> EmitCtx<'f> {
             // PTX ISA: cvt.rn.f16x2.f32 d, a, b -> d.lo = half(b), d.hi = half(a).
             let a = self.read_val(arg(args, 1, "cvt")?, ValTy::F32)?;
             let b = self.read_val(arg(args, 2, "cvt")?, ValTy::F32)?;
-            let expr = format!("half2(half({b}), half({a}))");
+            let mut expr = format!("half2(half({b}), half({a}))");
+            if relu {
+                expr = format!("ptx_relu_f16x2({expr})");
+            } else if sat {
+                expr = format!("metal::saturate({expr})");
+            }
             return self.write_val(dst, ValTy::F16x2, &expr);
         }
 
@@ -4594,6 +4609,14 @@ impl<'f> EmitCtx<'f> {
         } else {
             // Int -> Int (sign/zero extension follows `src_ty`).
             format!("{}({sv})", dst_ty.msl_type())
+        };
+        if relu && (!dst_ty.is_float() || dst_f64) {
+            return Err(format!("unsupported cvt.relu to {dst_ty:?} ({mods:?})"));
+        }
+        let expr = if relu {
+            wrap_relu(dst_ty, &expr)
+        } else {
+            expr
         };
         self.write_val(dst, dst_ty, &expr)
     }
@@ -4987,7 +5010,7 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn lower_ld(&mut self, mods: &[&str], args: &[&str]) -> Result<String, String> {
-        let (space, vec_n, volatile, ty) = parse_mem_mods(mods, "ld")?;
+        let (space, vec_n, volatile, acquire_scope, ty) = parse_mem_mods(mods, "ld")?;
         let dst = arg(args, 0, "ld")?;
         let addr_op = arg(args, 1, "ld")?;
         let dsts = if vec_n == 1 {
@@ -5066,6 +5089,12 @@ impl<'f> EmitCtx<'f> {
             let _ = write!(out, "{mt} {vt} = {load_expr}; ");
             tmps.push(vt);
         }
+        if let Some(scope) = acquire_scope {
+            let _ = write!(
+                out,
+                "metal::atomic_thread_fence(metal::mem_flags::mem_device | metal::mem_flags::mem_threadgroup | metal::mem_flags::mem_texture, metal::memory_order_seq_cst, metal::{scope}); "
+            );
+        }
         for (d, vt) in dsts.into_iter().zip(tmps) {
             out.push_str(&self.write_val(d, ty, &vt)?);
             out.push(' ');
@@ -5074,7 +5103,7 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn lower_st(&mut self, mods: &[&str], args: &[&str]) -> Result<String, String> {
-        let (space, vec_n, volatile, ty) = parse_mem_mods(mods, "st")?;
+        let (space, vec_n, volatile, release_scope, ty) = parse_mem_mods(mods, "st")?;
         let addr_op = arg(args, 0, "st")?;
         let src = arg(args, 1, "st")?;
         let srcs = if vec_n == 1 {
@@ -5109,6 +5138,12 @@ impl<'f> EmitCtx<'f> {
         let addr = self.parse_mem_addr(addr_op, addr_ty)?;
         let at = self.next_tmp("sa");
         let mut out = format!("{} {at} = {addr}; ", addr_ty.msl_type());
+        if let Some(scope) = release_scope {
+            let _ = write!(
+                out,
+                "metal::atomic_thread_fence(metal::mem_flags::mem_device | metal::mem_flags::mem_threadgroup | metal::mem_flags::mem_texture, metal::memory_order_seq_cst, metal::{scope}); "
+            );
+        }
         let sm_sp = if self.env.shared_in_device { "device" } else { "threadgroup" };
         let lmem = if self.cur_scc.is_some() { "_fr._lmem" } else { "_lmem" };
         for (k, s) in srcs.into_iter().enumerate() {
@@ -5139,9 +5174,23 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn lower_arith(&mut self, base: &str, mods: &[&str], args: &[&str]) -> Result<String, String> {
+        check_mods(base, mods, |m| {
+            ValTy::from_ptx(m).is_some()
+                || matches!(m, "sat" | "relu" | "rn" | "rz" | "rm" | "rp" | "ftz" | "approx" | "full")
+                || (matches!(base, "mul" | "mad") && matches!(m, "lo" | "hi" | "wide"))
+        })?;
         let ty = last_ty(mods, base)?;
         let is_f64 = mods.contains(&"f64");
         let sat = mods.contains(&"sat");
+        let relu = mods.contains(&"relu");
+        if relu
+            && (sat
+                || is_f64
+                || !ty.is_float()
+                || !matches!(base, "add" | "sub" | "mul" | "fma" | "mad" | "min" | "max"))
+        {
+            return Err(format!("unsupported {base}.relu ({mods:?})"));
+        }
         let is_wide = mods.contains(&"wide");
         let is_hi = mods.contains(&"hi");
         let dst = arg(args, 0, base)?;
@@ -5284,7 +5333,9 @@ impl<'f> EmitCtx<'f> {
             "max" => format!("metal::max(({a}), ({b}))"),
             _ => unreachable!(),
         };
-        if sat && ty.is_float() {
+        if relu {
+            expr = wrap_relu(ty, &expr);
+        } else if sat && ty.is_float() {
             expr = format!("metal::saturate({expr})");
         } else if sat
             && !(ty == ValTy::S32 && (matches!(base, "add" | "sub") || (base == "mad" && is_hi)))
@@ -5295,6 +5346,9 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn lower_unary(&mut self, base: &str, mods: &[&str], args: &[&str]) -> Result<String, String> {
+        check_mods(base, mods, |m| {
+            ValTy::from_ptx(m).is_some() || matches!(m, "sat" | "rn" | "rz" | "rm" | "rp" | "ftz" | "approx")
+        })?;
         let ty = last_ty(mods, base)?;
         let is_f64 = mods.contains(&"f64");
         let sat = mods.contains(&"sat");
@@ -5349,6 +5403,7 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn lower_bitbin(&mut self, base: &str, mods: &[&str], args: &[&str]) -> Result<String, String> {
+        check_mods(base, mods, |m| ValTy::from_ptx(m).is_some())?;
         let ty = last_ty(mods, base)?;
         let a = self.read_val(arg(args, 1, base)?, ty)?;
         let b = self.read_val(arg(args, 2, base)?, ty)?;
@@ -5365,6 +5420,7 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn lower_shift(&mut self, base: &str, mods: &[&str], args: &[&str]) -> Result<String, String> {
+        check_mods(base, mods, |m| ValTy::from_ptx(m).is_some())?;
         let ty = last_ty(mods, base)?;
         let a = self.read_val(arg(args, 1, base)?, ty)?;
         let s = self.read_val(arg(args, 2, base)?, ValTy::U32)?;
@@ -5384,6 +5440,7 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn lower_bfi(&mut self, mods: &[&str], args: &[&str]) -> Result<String, String> {
+        check_mods("bfi", mods, |m| ValTy::from_ptx(m).is_some())?;
         let ty = last_ty(mods, "bfi")?;
         let a = self.read_val(arg(args, 1, "bfi")?, ty)?;
         let b = self.read_val(arg(args, 2, "bfi")?, ty)?;
@@ -5398,6 +5455,7 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn lower_bfind(&mut self, mods: &[&str], args: &[&str]) -> Result<String, String> {
+        check_mods("bfind", mods, |m| ValTy::from_ptx(m).is_some() || m == "shiftamt")?;
         let ty = last_ty(mods, "bfind")?;
         let shiftamt = mods.contains(&"shiftamt");
         let a = self.read_val(arg(args, 1, "bfind")?, ty)?;
@@ -5415,6 +5473,9 @@ impl<'f> EmitCtx<'f> {
         let ty = last_ty(mods, op)?;
         let is_f64 = mods.contains(&"f64");
         let cmp = mods.first().copied().ok_or_else(|| format!("missing cmp in {op}"))?;
+        check_mods(op, &mods[1..], |m| {
+            ValTy::from_ptx(m).is_some() || matches!(m, "and" | "or" | "xor" | "ftz")
+        })?;
         let bool_op = mods
             .iter()
             .copied()
@@ -5462,6 +5523,9 @@ impl<'f> EmitCtx<'f> {
 
     fn lower_set(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
         let cmp = mods.first().copied().ok_or_else(|| format!("missing cmp in {op}"))?;
+        check_mods(op, &mods[1..], |m| {
+            ValTy::from_ptx(m).is_some() || matches!(m, "and" | "or" | "xor" | "ftz")
+        })?;
         let raw_tys: Vec<&str> = mods.iter().copied().filter(|m| ValTy::from_ptx(m).is_some()).collect();
         let tys: Vec<ValTy> = raw_tys.iter().filter_map(|m| ValTy::from_ptx(m)).collect();
         if tys.len() != 2 {
@@ -5576,6 +5640,7 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn lower_shfl(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
+        check_mods(op, mods, |m| matches!(m, "sync" | "down" | "up" | "bfly" | "idx" | "b32"))?;
         let mode = if mods.contains(&"down") {
             "down"
         } else if mods.contains(&"up") {
@@ -5720,6 +5785,7 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn lower_vote(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
+        check_mods(op, mods, |m| matches!(m, "sync" | "ballot" | "any" | "all" | "uni" | "pred" | "b32"))?;
         let is_sync = mods.contains(&"sync");
         let dst = arg(args, 0, op)?;
         let pred = self.eval_pred(arg(args, 1, op)?)?;
@@ -5748,6 +5814,7 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn lower_prmt(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
+        check_mods(op, mods, |m| matches!(m, "b32" | "f4e" | "b4e" | "rc8" | "ecl" | "ecr" | "rc16"))?;
         let mode: u32 = if mods.contains(&"f4e") {
             1
         } else if mods.contains(&"b4e") {
@@ -6028,6 +6095,10 @@ impl<'f> EmitCtx<'f> {
     }
 
     fn lower_atom(&mut self, base: &str, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
+        check_mods(op, mods, |m| {
+            ValTy::from_ptx(m).is_some()
+                || matches!(m, "global" | "shared" | "add" | "min" | "max" | "and" | "or" | "xor" | "exch")
+        })?;
         let is_red = base == "red";
         let (dst, addr_i, val_i) = if is_red { (None, 0, 1) } else { (Some(arg(args, 0, op)?), 1, 2) };
         let ty = last_ty(mods, op)?;
@@ -6294,10 +6365,16 @@ enum MemSpace {
     Const,
 }
 
-fn parse_mem_mods(mods: &[&str], op: &str) -> Result<(MemSpace, usize, bool, ValTy), String> {
+fn parse_mem_mods(
+    mods: &[&str],
+    op: &str,
+) -> Result<(MemSpace, usize, bool, Option<&'static str>, ValTy), String> {
     let mut space = MemSpace::Global;
     let mut vec_n = 1usize;
     let mut volatile = false;
+    let mut ordered = false;
+    let mut has_sem = false;
+    let mut scope: Option<&'static str> = None;
     let mut ty = None;
     for &m in mods {
         match m {
@@ -6309,16 +6386,61 @@ fn parse_mem_mods(mods: &[&str], op: &str) -> Result<(MemSpace, usize, bool, Val
             "volatile" => volatile = true,
             "v2" => vec_n = 2,
             "v4" => vec_n = 4,
-            "ca" | "cg" | "cs" | "lu" | "cv" | "wb" | "wt" | "nc" | "weak" | "relaxed" | "L1::no_allocate" => {}
+            "ca" | "cg" | "cs" | "lu" | "cv" | "wb" | "wt" | "nc" | "weak" | "L1::no_allocate" => {}
+            "relaxed" => {
+                volatile = true;
+                has_sem = true;
+            }
+            "acquire" if op == "ld" => {
+                volatile = true;
+                ordered = true;
+                has_sem = true;
+            }
+            "release" if op == "st" => {
+                volatile = true;
+                ordered = true;
+                has_sem = true;
+            }
+            "gpu" => scope = Some("thread_scope_device"),
+            "cta" => scope = Some("thread_scope_threadgroup"),
             _ => {
                 if let Some(vt) = ValTy::from_ptx(m) {
                     ty = Some(vt);
+                } else {
+                    return Err(format!("unsupported memory modifier {m:?} in {op}.{mods:?}"));
                 }
             }
         }
     }
+    if scope.is_some() && !has_sem {
+        return Err(format!("unexpected scope without memory ordering in {op}.{mods:?}"));
+    }
+    let fence_scope = if ordered {
+        if !matches!(space, MemSpace::Global | MemSpace::Shared) {
+            return Err(format!("unsupported ordered memory space {space:?} in {op}.{mods:?}"));
+        }
+        Some(scope.ok_or_else(|| format!("missing .cta/.gpu scope in {op}.{mods:?}"))?)
+    } else {
+        None
+    };
     let ty = ty.ok_or_else(|| format!("missing memory type in {op}.{mods:?}"))?;
-    Ok((space, vec_n, volatile, ty))
+    Ok((space, vec_n, volatile, fence_scope, ty))
+}
+
+fn wrap_relu(ty: ValTy, expr: &str) -> String {
+    match ty {
+        ValTy::F16 => format!("ptx_relu_f16({expr})"),
+        ValTy::F16x2 => format!("ptx_relu_f16x2({expr})"),
+        ValTy::F32 => format!("ptx_relu_f32({expr})"),
+        _ => unreachable!(),
+    }
+}
+
+fn check_mods(op: &str, mods: &[&str], allowed: impl Fn(&str) -> bool) -> Result<(), String> {
+    if let Some(&bad) = mods.iter().find(|&&m| !allowed(m)) {
+        return Err(format!("unsupported modifier {bad:?} in {op} ({mods:?})"));
+    }
+    Ok(())
 }
 
 fn last_ty(mods: &[&str], op: &str) -> Result<ValTy, String> {
@@ -6882,6 +7004,11 @@ static inline uint64_t ptx_f2i_u64(float x) {
     if (x >= 0x1p64f) return 0xffffffffffffffffull;
     return uint64_t(x);
 }
+
+// PTX `.relu`: clamp negative values (including -0.0) to +0.0 while preserving NaN.
+static inline half ptx_relu_f16(half x) { return (!metal::isnan(x) && !(x > half(0.0h))) ? half(0.0h) : x; }
+static inline half2 ptx_relu_f16x2(half2 x) { return half2(ptx_relu_f16(x.x), ptx_relu_f16(x.y)); }
+static inline float ptx_relu_f32(float x) { return (!metal::isnan(x) && !(x > 0.0f)) ? 0.0f : x; }
 
 // Exact directed binary32 add/sub/mul (mode: 0=rz, 1=rm, 2=rp) using Dekker TwoSum and FMA.
 static inline float ptx_f32_overflow_dir(bool neg, uint32_t mode) {

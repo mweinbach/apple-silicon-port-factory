@@ -29,7 +29,7 @@ use super::pipeline::{compute_pipeline_from_function_tg, MtlComputePipeline};
 use super::resource::MtlBuffer;
 
 /// Bump whenever `ptx.rs` codegen changes so on-disk PSO archives stay fresh.
-pub(crate) const TRANSLATOR_VERSION: &str = "v12";
+pub(crate) const TRANSLATOR_VERSION: &str = "v13";
 
 const MAX_TEX_SLOTS: usize = 8192;
 const MAX_SURF_SLOTS: usize = 4096;
@@ -3601,5 +3601,74 @@ exit_early:
         let pout = run_ptx_buf(ptx_prmt, "test_prmt_vol", [1, 1, 1], [1, 1, 1], 20, &[]);
         let pv: Vec<u32> = pout.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
         assert_eq!(pv, [0x0506_0700, 0x0607_0001, 0x0700_0102, 0x0001_0203, 0x0506_0700]);
+
+        // `.relu` on cvt/fma (clamping negatives and -0.0 to +0.0, preserving NaN),
+        // `ld.acquire` / `st.release`, and strict modifier allowlist rejections.
+        for bad_mod in [
+            "min.xorsign.abs.f32 %f0, %f1, %f2;",
+            "max.xorsign.abs.f32 %f0, %f1, %f2;",
+            "min.NaN.f32 %f0, %f1, %f2;",
+            "cvt.rn.sat.relu.f16x2.f32 %r0, %f0, %f1;",
+            "cvt.rn.relu.s32.f32 %r0, %f0;",
+            "add.rn.bogus.f32 %f0, %f1, %f2;",
+            "ld.release.gpu.global.u32 %r0, [%rd0];",
+            "st.acquire.gpu.global.u32 [%rd0], %r0;",
+            "ld.acquire.sys.global.u32 %r0, [%rd0];",
+            "ld.acquire.global.u32 %r0, [%rd0];",
+        ] {
+            let p = format!(
+                ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() {{\n  .reg .b32 %r<2>; .reg .u64 %rd<2>; .reg .f32 %f<3>;\n  {bad_mod}\n  ret;\n}}\n"
+            );
+            assert!(
+                ptx::translate_entry_with_opts(&p, Some("e"), &ptx::TranslateOpts::default()).is_err(),
+                "expected rejection for {bad_mod}"
+            );
+        }
+        let ptx_relu = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_relu_ord(.param .u64 out_ptr) {
+    .reg .u64 %rd<2>;
+    .reg .b16 %rs<4>;
+    .reg .b32 %r<6>;
+    .reg .f32 %f<6>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.f32 %f0, 0fbf800000; // -1.0
+    mov.f32 %f1, 0f80000000; // -0.0
+    mov.f32 %f2, 0f40000000; // +2.0
+    mov.f32 %f3, 0f7fc00000; // NaN
+    cvt.rn.relu.f16x2.f32 %r0, %f0, %f1; // (+0.0h, +0.0h) = 0x00000000
+    cvt.rn.relu.f16x2.f32 %r1, %f2, %f0; // lo=+0.0h, hi=+2.0h = 0x40000000
+    cvt.rn.relu.f16.f32 %rs0, %f0;       // +0.0h = 0x0000
+    cvt.rn.relu.f16.f32 %rs1, %f3;       // NaN (exp=0x1f, mant!=0)
+    // fma.rn.f16x2.relu: (1.0h, 1.0h) * (-2.0h, 3.0h) + (0.0h, 0.0h) -> (0.0h, 3.0h) = 0x42000000
+    mov.b32 %r2, 0x3c003c00;
+    mov.b32 %r3, 0x4200c000;
+    mov.b32 %r4, 0x00000000;
+    fma.rn.f16x2.relu %r5, %r2, %r3, %r4;
+    st.release.cta.global.u32 [%rd0+0], %r0;
+    ld.acquire.gpu.global.u32 %r4, [%rd0+0];
+    st.global.u32 [%rd0+4], %r1;
+    st.global.u16 [%rd0+8], %rs0;
+    st.global.u16 [%rd0+10], %rs1;
+    st.global.u32 [%rd0+12], %r5;
+    st.global.u32 [%rd0+16], %r4;
+    ret;
+}
+"#;
+        let tk_ro = ptx::translate_entry_with_opts(ptx_relu, Some("test_relu_ord"), &ptx::TranslateOpts::default()).unwrap();
+        let body_ro = tk_ro.msl.split_once("kernel void ").expect("kernel void").1;
+        assert!(body_ro.contains("thread_scope_threadgroup"), "missing release cta fence");
+        assert!(body_ro.contains("thread_scope_device"), "missing acquire gpu fence");
+        let rout = run_ptx_buf(ptx_relu, "test_relu_ord", [1, 1, 1], [1, 1, 1], 20, &[]);
+        let ru32 = |o: usize| u32::from_le_bytes(rout[o..o + 4].try_into().unwrap());
+        let ru16 = |o: usize| u16::from_le_bytes(rout[o..o + 2].try_into().unwrap());
+        assert_eq!(ru32(0), 0x0000_0000);
+        assert_eq!(ru32(4), 0x4000_0000);
+        assert_eq!(ru16(8), 0x0000);
+        assert!((ru16(10) & 0x7c00) == 0x7c00 && (ru16(10) & 0x03ff) != 0, "relu must preserve NaN: {:#06x}", ru16(10));
+        assert_eq!(ru32(12), 0x4200_0000);
+        assert_eq!(ru32(16), 0x0000_0000);
     }
 }
