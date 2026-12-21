@@ -20,6 +20,7 @@ pub enum NativeBindings {
     Sm13(Box<crate::native_sm13::StageMetadata>),
     OpenGl(Box<crate::spirv_metal::opengl::StageMetadata>),
     Vulkan(Box<crate::spirv_metal::vulkan::StageMetadata>),
+    VulkanProgram(Box<crate::spirv_metal::vulkan::ProgramMetadata>),
 }
 
 /// Inspectable output before invoking the Apple device toolchain. Native entries

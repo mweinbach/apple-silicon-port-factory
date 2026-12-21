@@ -2,6 +2,10 @@
 //! Metal 4 compute/graphics pipelines unified with `dxil-metal` and `d3d12-metal`.
 
 use crate::format::*;
+use crate::programs::{
+    alloc_rt_pipeline_id, link_geometry, link_ray_tracing, link_tessellation, sub_pipeline_key,
+    tess_vs_stage_metadata, GeometryPipelineData, RayTracingPipelineData, TessellationPipelineData,
+};
 use crate::resource::VkImageViewObj;
 use crate::vk::*;
 use metal_core::recipes::{self, ExpectedCacheKey, VulkanHooks};
@@ -9,7 +13,7 @@ use metal_core::{device, pipeline as mc_pipe, Device};
 use dxil_metal::hash::{hash128, KeyHasher};
 use dxil_metal::pso_cache::{self, ComputePipeline, Library, PipelineCache, RenderPipeline};
 use dxil_metal::pso_manifest::{
-    encode_recipe, PsoRecipe, VulkanBlendAttachment, VulkanRecipe, VulkanStageRef,
+    encode_recipe, PsoRecipe, VulkanBlendAttachment, VulkanRayGroup, VulkanRecipe, VulkanStageRef,
     VulkanVertexAttr, VulkanVertexBinding,
 };
 use dxil_metal::spirv_metal::{vulkan as vk_shader, SpirvHeader};
@@ -156,6 +160,9 @@ pub enum VkPipelineObj {
     Compute(ComputePipelineData),
     Graphics(Box<GraphicsPipelineData>),
     Mesh(Box<MeshPipelineData>),
+    Geometry(Box<GeometryPipelineData>),
+    Tessellation(Box<TessellationPipelineData>),
+    RayTracing(Box<RayTracingPipelineData>),
 }
 
 unsafe impl Send for VkPipelineObj {}
@@ -178,13 +185,40 @@ pub fn pipeline_key(recipe: &VulkanRecipe, stages: &[&CompiledShader]) -> u128 {
 
 pub fn register_pso_hooks() {
     recipes::register_vulkan_hooks(VulkanHooks {
-        expected_key: |recipe, stages| {
-            let k = pipeline_key(recipe, stages);
-            Ok(if recipe.is_compute() {
-                ExpectedCacheKey::Compute(k)
-            } else {
-                ExpectedCacheKey::Render(k)
-            })
+        expected_key: |recipe, stages| match recipe {
+            VulkanRecipe::Compute { .. }
+            | VulkanRecipe::Graphics { .. }
+            | VulkanRecipe::Mesh { .. } => {
+                let k = pipeline_key(recipe, stages);
+                Ok(vec![if recipe.is_compute() {
+                    ExpectedCacheKey::Compute(k)
+                } else {
+                    ExpectedCacheKey::Render(k)
+                }])
+            }
+            VulkanRecipe::Geometry { fragment, .. } => {
+                let mut keys = vec![ExpectedCacheKey::Compute(sub_pipeline_key(
+                    recipe, stages, "geom-cs", 0,
+                ))];
+                if fragment.is_some() {
+                    keys.push(ExpectedCacheKey::Render(sub_pipeline_key(
+                        recipe, stages, "geom-rs", 0,
+                    )));
+                }
+                Ok(keys)
+            }
+            VulkanRecipe::Tessellation { .. } => Ok(vec![
+                ExpectedCacheKey::Compute(sub_pipeline_key(recipe, stages, "tess-vs", 0)),
+                ExpectedCacheKey::Compute(sub_pipeline_key(recipe, stages, "tess-cs", 0)),
+            ]),
+            VulkanRecipe::RayTracing { .. } => {
+                let passes = recipe.ray_passes()?;
+                Ok((0..passes.len() as u32)
+                    .map(|i| {
+                        ExpectedCacheKey::Compute(sub_pipeline_key(recipe, stages, "ray-cs", i))
+                    })
+                    .collect())
+            }
         },
         replay: |cache, recipe, stages| {
             let dev = device().ok_or_else(|| "no Metal 4 device".to_string())?;
@@ -263,6 +297,62 @@ pub fn register_pso_hooks() {
                         *rasterizer_discard,
                     )
                     .map(|_| ())
+                }
+                VulkanRecipe::Geometry {
+                    sample_count,
+                    color_formats,
+                    blend,
+                    alpha_to_coverage,
+                    rasterizer_discard,
+                    ..
+                } => {
+                    let prog = stages.first().ok_or("missing geometry program artifact")?;
+                    link_geometry(
+                        dev,
+                        cache,
+                        recipe,
+                        prog,
+                        *sample_count,
+                        color_formats,
+                        blend,
+                        *alpha_to_coverage,
+                        *rasterizer_discard,
+                    )
+                    .map(|_| ())
+                }
+                VulkanRecipe::Tessellation {
+                    fragment,
+                    sample_count,
+                    color_formats,
+                    blend,
+                    depth_format,
+                    stencil_format,
+                    alpha_to_coverage,
+                    rasterizer_discard,
+                    ..
+                } => {
+                    let vs_prog = stages.first().ok_or("missing tess vertex artifact")?;
+                    let tess_prog = stages.get(1).ok_or("missing tessellation artifact")?;
+                    let fs = fragment.as_ref().and_then(|_| stages.get(2).copied());
+                    link_tessellation(
+                        dev,
+                        cache,
+                        recipe,
+                        vs_prog,
+                        tess_prog,
+                        fs,
+                        *sample_count,
+                        color_formats,
+                        blend,
+                        *depth_format,
+                        *stencil_format,
+                        *alpha_to_coverage,
+                        *rasterizer_discard,
+                    )
+                    .map(|_| ())
+                }
+                VulkanRecipe::RayTracing { .. } => {
+                    link_ray_tracing(dev, cache, recipe, stages).map(|_| ())
                 }
             }
         },
@@ -631,10 +721,19 @@ unsafe fn parse_stage(
         .to_owned();
     let stage = match st.stage {
         VK_SHADER_STAGE_VERTEX_BIT => ShaderStage::Vertex,
+        VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT => ShaderStage::Hull,
+        VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT => ShaderStage::Domain,
+        VK_SHADER_STAGE_GEOMETRY_BIT => ShaderStage::Geometry,
         VK_SHADER_STAGE_FRAGMENT_BIT => ShaderStage::Fragment,
         VK_SHADER_STAGE_COMPUTE_BIT => ShaderStage::Compute,
         VK_SHADER_STAGE_TASK_BIT_EXT => ShaderStage::Amplification,
         VK_SHADER_STAGE_MESH_BIT_EXT => ShaderStage::Mesh,
+        VK_SHADER_STAGE_RAYGEN_BIT_KHR => ShaderStage::RayGeneration,
+        VK_SHADER_STAGE_ANY_HIT_BIT_KHR => ShaderStage::AnyHit,
+        VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR => ShaderStage::ClosestHit,
+        VK_SHADER_STAGE_MISS_BIT_KHR => ShaderStage::Miss,
+        VK_SHADER_STAGE_INTERSECTION_BIT_KHR => ShaderStage::Intersection,
+        VK_SHADER_STAGE_CALLABLE_BIT_KHR => ShaderStage::Callable,
         other => return Err(format!("unsupported Vulkan shader stage {other:#x}")),
     };
     let mut spec = read_specialization(st.p_specialization_info)?;
@@ -715,13 +814,13 @@ pub unsafe fn create_graphics_pipeline(
     } else {
         3 // TRIANGLE_LIST
     };
-    if vk_topology_to_mtl(topology).is_none() {
-        return Err(format!("unsupported Vulkan primitive topology {topology}"));
-    }
     let topology_class = vk_topology_class(topology);
     let point_size = topology == 0;
 
     let mut vs_mod: Option<(Arc<VkShaderModuleObj>, VulkanStageRef)> = None;
+    let mut tcs_mod: Option<(Arc<VkShaderModuleObj>, VulkanStageRef)> = None;
+    let mut tes_mod: Option<(Arc<VkShaderModuleObj>, VulkanStageRef)> = None;
+    let mut gs_mod: Option<(Arc<VkShaderModuleObj>, VulkanStageRef)> = None;
     let mut ts_mod: Option<(Arc<VkShaderModuleObj>, VulkanStageRef)> = None;
     let mut ms_mod: Option<(Arc<VkShaderModuleObj>, VulkanStageRef)> = None;
     let mut fs_mod: Option<(Arc<VkShaderModuleObj>, VulkanStageRef)> = None;
@@ -732,6 +831,9 @@ pub unsafe fn create_graphics_pipeline(
         let (stage, sref) = parse_stage(&st, &module, true, point_size)?;
         match stage {
             ShaderStage::Vertex => vs_mod = Some((module, sref)),
+            ShaderStage::Hull => tcs_mod = Some((module, sref)),
+            ShaderStage::Domain => tes_mod = Some((module, sref)),
+            ShaderStage::Geometry => gs_mod = Some((module, sref)),
             ShaderStage::Amplification => ts_mod = Some((module, sref)),
             ShaderStage::Mesh => ms_mod = Some((module, sref)),
             ShaderStage::Fragment => fs_mod = Some((module, sref)),
@@ -739,14 +841,33 @@ pub unsafe fn create_graphics_pipeline(
         }
     }
     let is_mesh = ms_mod.is_some();
-    if is_mesh && vs_mod.is_some() {
-        return Err("graphics pipeline cannot mix vertex and mesh stages".into());
+    let is_geom = gs_mod.is_some();
+    let is_tess = tcs_mod.is_some() || tes_mod.is_some();
+    if is_mesh && (vs_mod.is_some() || is_geom || is_tess) {
+        return Err("graphics pipeline cannot mix vertex/geometry/tessellation and mesh stages".into());
     }
     if !is_mesh && ts_mod.is_some() {
         return Err("task stage requires a mesh stage".into());
     }
     if !is_mesh && vs_mod.is_none() {
         return Err("graphics pipeline missing vertex stage".into());
+    }
+    if is_tess && (tcs_mod.is_none() || tes_mod.is_none()) {
+        return Err("tessellation pipeline requires both control and evaluation stages".into());
+    }
+    if is_tess && is_geom {
+        return Err("combined tessellation + geometry pipeline is not supported".into());
+    }
+    if is_tess {
+        if topology != 10 {
+            return Err(format!("tessellation pipeline requires PATCH_LIST topology (got {topology})"));
+        }
+    } else if is_geom {
+        if topology > 9 {
+            return Err(format!("unsupported geometry pipeline topology {topology}"));
+        }
+    } else if !is_mesh && vk_topology_to_mtl(topology).is_none() {
+        return Err(format!("unsupported Vulkan primitive topology {topology}"));
     }
 
     let mut vertex_bindings = Vec::new();
@@ -936,6 +1057,7 @@ pub unsafe fn create_graphics_pipeline(
                     VK_DYNAMIC_STATE_POLYGON_MODE_EXT => DYN_POLYGON_MODE,
                     VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT => DYN_DEPTH_CLAMP_ENABLE,
                     VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT => DYN_DEPTH_CLIP_ENABLE,
+                    VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT => DYN_PATCH_CONTROL_POINTS,
                     _ => 0,
                 };
             }
@@ -965,11 +1087,164 @@ pub unsafe fn create_graphics_pipeline(
     };
 
     let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
+    let cache = mc_pipe::pso_cache()?;
+
+    if let Some((gs_module, gs_ref)) = gs_mod {
+        let (vs_module, mut vs_ref) = vs_mod.unwrap();
+        vs_ref.flip_y = false;
+        let recipe = VulkanRecipe::Geometry {
+            vertex: vs_ref,
+            geometry: gs_ref,
+            fragment: fs_mod.as_ref().map(|(_, r)| r.clone()),
+            topology_class,
+            sample_count,
+            color_formats: color_formats.clone(),
+            blend: blend.clone(),
+            depth_format,
+            stencil_format,
+            vertex_bindings: vertex_bindings.clone(),
+            vertex_attrs: vertex_attrs.clone(),
+            alpha_to_coverage,
+            rasterizer_discard,
+        };
+        let mut blobs: Vec<(u128, &[u8])> = vec![
+            (vs_module.hash, &vs_module.spirv),
+            (gs_module.hash, &gs_module.spirv),
+        ];
+        if let Some((m, _)) = &fs_mod {
+            blobs.push((m.hash, &m.spirv));
+        }
+        let compiled = recipe.compile(pipe, |h| {
+            blobs
+                .iter()
+                .find(|(k, _)| *k == h)
+                .map(|(_, b)| b.to_vec())
+                .ok_or_else(|| format!("missing SPIR-V blob {h:032x}"))
+        })?;
+        let link = || {
+            link_geometry(
+                dev,
+                cache,
+                &recipe,
+                &compiled[0],
+                sample_count,
+                &color_formats,
+                &blend,
+                alpha_to_coverage,
+                rasterizer_discard,
+            )
+        };
+        let (expand_pso, render_pso, iface) =
+            if dxil_metal::cache::source_compilation_disabled() {
+                pso_cache::run_archive_only(link)
+                    .map_err(|e| format!("Vulkan geometry archive-only link failed: {e}"))?
+            } else {
+                link()?
+            };
+        record_recipe_if_live(&recipe, &blobs);
+        return Ok(VkPipelineObj::Geometry(Box::new(GeometryPipelineData {
+            expand_pso,
+            render_pso,
+            iface,
+            vertex_bindings,
+            vertex_attrs,
+            topology,
+            raster,
+        })));
+    }
+
+    if let (Some((tcs_module, tcs_ref)), Some((tes_module, tes_ref))) = (tcs_mod, tes_mod) {
+        let (vs_module, mut vs_ref) = vs_mod.unwrap();
+        vs_ref.flip_y = false;
+        let patch_control_points = if !ci.p_tessellation_state.is_null() {
+            rd(ci.p_tessellation_state as *const VkPipelineTessellationStateCreateInfo)
+                .patch_control_points
+        } else {
+            0
+        };
+        if (raster.dynamic_mask & DYN_PATCH_CONTROL_POINTS == 0)
+            && !(1..=32).contains(&patch_control_points)
+        {
+            return Err(format!(
+                "invalid patchControlPoints {patch_control_points} (expected 1..=32)"
+            ));
+        }
+        let recipe = VulkanRecipe::Tessellation {
+            vertex: vs_ref,
+            control: tcs_ref,
+            evaluation: tes_ref,
+            fragment: fs_mod.as_ref().map(|(_, r)| r.clone()),
+            patch_control_points,
+            sample_count,
+            color_formats: color_formats.clone(),
+            blend: blend.clone(),
+            depth_format,
+            stencil_format,
+            vertex_bindings: vertex_bindings.clone(),
+            vertex_attrs: vertex_attrs.clone(),
+            alpha_to_coverage,
+            rasterizer_discard,
+        };
+        let mut blobs: Vec<(u128, &[u8])> = vec![
+            (vs_module.hash, &vs_module.spirv),
+            (tcs_module.hash, &tcs_module.spirv),
+            (tes_module.hash, &tes_module.spirv),
+        ];
+        if let Some((m, _)) = &fs_mod {
+            blobs.push((m.hash, &m.spirv));
+        }
+        let compiled = recipe.compile(pipe, |h| {
+            blobs
+                .iter()
+                .find(|(k, _)| *k == h)
+                .map(|(_, b)| b.to_vec())
+                .ok_or_else(|| format!("missing SPIR-V blob {h:032x}"))
+        })?;
+        let link = || {
+            link_tessellation(
+                dev,
+                cache,
+                &recipe,
+                &compiled[0],
+                &compiled[1],
+                compiled.get(2).map(AsRef::as_ref),
+                sample_count,
+                &color_formats,
+                &blend,
+                depth_format,
+                stencil_format,
+                alpha_to_coverage,
+                rasterizer_discard,
+            )
+        };
+        let (vs_pso, vs_iface, ctrl_pso, eval_pso, iface, fs_meta) =
+            if dxil_metal::cache::source_compilation_disabled() {
+                pso_cache::run_archive_only(link)
+                    .map_err(|e| format!("Vulkan tessellation archive-only link failed: {e}"))?
+            } else {
+                link()?
+            };
+        let vs_meta = tess_vs_stage_metadata(&vs_iface);
+        record_recipe_if_live(&recipe, &blobs);
+        return Ok(VkPipelineObj::Tessellation(Box::new(TessellationPipelineData {
+            vs_pso,
+            vs_iface,
+            vs_meta,
+            ctrl_pso,
+            eval_pso,
+            iface,
+            fs_meta,
+            vertex_bindings,
+            vertex_attrs,
+            patch_control_points,
+            raster,
+        })));
+    }
+
     let fs_compiled = fs_mod
         .as_ref()
         .map(|(m, r)| compile_stage_live_or_cached(pipe, m, ShaderStage::Fragment, r))
         .transpose()?;
-    let cache = mc_pipe::pso_cache()?;
 
     if let Some((ms_module, ms_ref)) = ms_mod {
         let recipe = VulkanRecipe::Mesh {
@@ -1085,5 +1360,81 @@ pub unsafe fn create_graphics_pipeline(
         vertex_slots,
         topology,
         raster,
+    })))
+}
+
+pub unsafe fn create_ray_tracing_pipeline(
+    dev: &'static Device,
+    ci: &VkRayTracingPipelineCreateInfoKHR,
+    lookup_module: impl Fn(u64) -> Option<Arc<VkShaderModuleObj>>,
+) -> Result<VkPipelineObj, String> {
+    if !dev.dev.supportsRaytracing() {
+        return Err("ray tracing pipelines are not supported on this Metal device".into());
+    }
+    if ci.stage_count == 0 || ci.p_stages.is_null() || ci.group_count == 0 || ci.p_groups.is_null()
+    {
+        return Err("ray tracing pipeline requires stages and groups".into());
+    }
+    let mut modules: Vec<Arc<VkShaderModuleObj>> = Vec::with_capacity(ci.stage_count as usize);
+    let mut stages: Vec<(u32, VulkanStageRef)> = Vec::with_capacity(ci.stage_count as usize);
+    for i in 0..ci.stage_count as usize {
+        let st = rd(ci.p_stages.add(i));
+        let module = lookup_module(st.module)
+            .ok_or_else(|| format!("invalid shader module handle {}", st.module))?;
+        let model = match st.stage {
+            VK_SHADER_STAGE_RAYGEN_BIT_KHR => 5313u32,
+            VK_SHADER_STAGE_INTERSECTION_BIT_KHR => 5314,
+            VK_SHADER_STAGE_ANY_HIT_BIT_KHR => 5315,
+            VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR => 5316,
+            VK_SHADER_STAGE_MISS_BIT_KHR => 5317,
+            VK_SHADER_STAGE_CALLABLE_BIT_KHR => 5318,
+            other => return Err(format!("unsupported ray tracing stage bit {other:#x}")),
+        };
+        let (_, sref) = parse_stage(&st, &module, false, false)?;
+        modules.push(module);
+        stages.push((model, sref));
+    }
+    let mut groups: Vec<VulkanRayGroup> = Vec::with_capacity(ci.group_count as usize);
+    for i in 0..ci.group_count as usize {
+        let g = rd(ci.p_groups.add(i));
+        groups.push(VulkanRayGroup {
+            ty: g.ty,
+            general: g.general_shader,
+            closest_hit: g.closest_hit_shader,
+            any_hit: g.any_hit_shader,
+            intersection: g.intersection_shader,
+        });
+    }
+    let recipe = VulkanRecipe::RayTracing {
+        stages,
+        groups,
+        max_recursion_depth: ci.max_pipeline_ray_recursion_depth.min(3),
+    };
+    let blobs: Vec<(u128, &[u8])> = modules
+        .iter()
+        .map(|m| (m.hash, m.spirv.as_slice()))
+        .collect();
+    let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
+    let compiled = recipe.compile(pipe, |h| {
+        blobs
+            .iter()
+            .find(|(k, _)| *k == h)
+            .map(|(_, b)| b.to_vec())
+            .ok_or_else(|| format!("missing SPIR-V blob {h:032x}"))
+    })?;
+    let refs: Vec<&CompiledShader> = compiled.iter().map(AsRef::as_ref).collect();
+    let cache = mc_pipe::pso_cache()?;
+    let link = || link_ray_tracing(dev, cache, &recipe, &refs);
+    let passes = if dxil_metal::cache::source_compilation_disabled() {
+        pso_cache::run_archive_only(link)
+            .map_err(|e| format!("Vulkan ray tracing archive-only link failed: {e}"))?
+    } else {
+        link()?
+    };
+    record_recipe_if_live(&recipe, &blobs);
+    Ok(VkPipelineObj::RayTracing(Box::new(RayTracingPipelineData {
+        pipeline_id: alloc_rt_pipeline_id(),
+        group_count: ci.group_count,
+        passes,
     })))
 }

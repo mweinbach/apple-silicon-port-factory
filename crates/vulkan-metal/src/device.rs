@@ -74,11 +74,13 @@ pub const DEVICE_EXTENSIONS: &[(&str, u32)] = &[
     ("VK_KHR_descriptor_update_template", 1),
     ("VK_KHR_deferred_host_operations", 4),
     ("VK_EXT_mesh_shader", 1),
+    ("VK_KHR_sampler_ycbcr_conversion", 14),
 ];
 
 pub const RT_DEVICE_EXTENSIONS: &[(&str, u32)] = &[
     ("VK_KHR_acceleration_structure", 13),
     ("VK_KHR_ray_query", 1),
+    ("VK_KHR_ray_tracing_pipeline", 1),
 ];
 
 pub struct VkInstanceObj {
@@ -217,6 +219,8 @@ impl VkPhysicalDeviceObj {
         f.fields[1] = VK_TRUE; // fullDrawIndexUint32
         f.fields[2] = VK_TRUE; // imageCubeArray
         f.fields[3] = VK_TRUE; // independentBlend
+        f.fields[4] = VK_TRUE; // geometryShader
+        f.fields[5] = VK_TRUE; // tessellationShader
         f.fields[11] = VK_TRUE; // depthClamp
         f.fields[12] = VK_TRUE; // depthBiasClamp
         f.fields[13] = VK_TRUE; // fillModeNonSolid
@@ -275,7 +279,8 @@ impl VkPhysicalDeviceObj {
                 | VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT
                 | VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES
                 | VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES
-                | VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES => {
+                | VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES
+                | VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES => {
                     // Single VkBool32 at offset 16.
                     wr((p_next as *mut u8).add(16) as *mut u32, VK_TRUE);
                 }
@@ -283,7 +288,7 @@ impl VkPhysicalDeviceObj {
                     let base = (p_next as *mut u8).add(16) as *mut u32;
                     wr(base.add(0), VK_TRUE);  // extendedDynamicState2
                     wr(base.add(1), VK_FALSE); // extendedDynamicState2LogicOp
-                    wr(base.add(2), VK_FALSE); // extendedDynamicState2PatchControlPoints
+                    wr(base.add(2), VK_TRUE);  // extendedDynamicState2PatchControlPoints
                 }
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT => {
                     let base = (p_next as *mut u8).add(16) as *mut u32;
@@ -313,12 +318,22 @@ impl VkPhysicalDeviceObj {
                     wr(base.add(11), VK_TRUE); // descriptorBindingSampledImageUpdateAfterBind
                     wr(base.add(12), VK_TRUE); // descriptorBindingStorageImageUpdateAfterBind
                     wr(base.add(13), VK_TRUE); // descriptorBindingStorageBufferUpdateAfterBind
+                    wr(base.add(17), VK_TRUE); // descriptorBindingPartiallyBound
                     wr(base.add(18), VK_TRUE); // descriptorBindingVariableDescriptorCount
                     wr(base.add(19), VK_TRUE); // runtimeDescriptorArray
                 }
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR => {
                     let rt = u32::from(self.dev.dev.supportsRaytracing());
                     wr((p_next as *mut u8).add(16) as *mut u32, rt);
+                }
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR => {
+                    let rt = u32::from(self.dev.dev.supportsRaytracing());
+                    let base = (p_next as *mut u8).add(16) as *mut u32;
+                    wr(base.add(0), rt);       // rayTracingPipeline
+                    wr(base.add(1), VK_FALSE); // captureReplay
+                    wr(base.add(2), VK_FALSE); // captureReplayMixed
+                    wr(base.add(3), rt);       // rayTracingPipelineTraceRaysIndirect
+                    wr(base.add(4), rt);       // rayTraversalPrimitiveCulling
                 }
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR => {
                     let rt = u32::from(self.dev.dev.supportsRaytracing());
@@ -345,6 +360,7 @@ impl VkPhysicalDeviceObj {
                     }
                     wr(base.add(0), VK_TRUE);
                     wr(base.add(1), VK_TRUE);
+                    wr(base.add(10), VK_TRUE); // samplerYcbcrConversion
                     wr(base.add(11), VK_TRUE);
                 }
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
@@ -366,6 +382,7 @@ impl VkPhysicalDeviceObj {
                     wr(base.add(21), VK_TRUE); // descriptorBindingSampledImageUpdateAfterBind
                     wr(base.add(22), VK_TRUE); // descriptorBindingStorageImageUpdateAfterBind
                     wr(base.add(23), VK_TRUE); // descriptorBindingStorageBufferUpdateAfterBind
+                    wr(base.add(27), VK_TRUE); // descriptorBindingPartiallyBound
                     wr(base.add(28), VK_TRUE); // descriptorBindingVariableDescriptorCount
                     wr(base.add(29), VK_TRUE); // runtimeDescriptorArray
                     wr(base.add(31), VK_TRUE); // scalarBlockLayout
@@ -439,20 +456,31 @@ impl VkPhysicalDeviceObj {
                     wr(base.add(36) as *mut u32, 16);                // maxDescriptorSetUAB_AS
                     wr(base.add(40) as *mut u32, 256);               // minScratchOffsetAlignment
                 }
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR => {
+                    let base = (p_next as *mut u8).add(16) as *mut u32;
+                    wr(base.add(0), 32);       // shaderGroupHandleSize
+                    wr(base.add(1), 3);        // maxRayRecursionDepth
+                    wr(base.add(2), 4096);     // maxShaderGroupStride
+                    wr(base.add(3), 64);       // shaderGroupBaseAlignment
+                    wr(base.add(4), 0);        // shaderGroupHandleCaptureReplaySize
+                    wr(base.add(5), 1 << 24);  // maxRayDispatchInvocationCount
+                    wr(base.add(6), 32);       // shaderGroupHandleAlignment
+                    wr(base.add(7), 32);       // maxRayHitAttributeSize
+                }
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT => {
                     let base = (p_next as *mut u8).add(16) as *mut u32;
                     let vals: [u32; 35] = [
-                        1024,          // maxTaskWorkGroupTotalCount (vulkan-mesh/v1 MAX_GRID)
-                        1024, 1024, 1024, // maxTaskWorkGroupCount[3]
-                        256,           // maxTaskWorkGroupInvocations (vulkan-mesh/v1 MAX_GROUP)
-                        256, 256, 256, // maxTaskWorkGroupSize[3]
-                        16384 - 16,    // maxTaskPayloadSize (reserves Metal grid dims)
+                        1 << 22,       // maxTaskWorkGroupTotalCount
+                        65535, 65535, 65535, // maxTaskWorkGroupCount[3]
+                        1024,          // maxTaskWorkGroupInvocations (Apple7+ Metal 4)
+                        1024, 1024, 1024, // maxTaskWorkGroupSize[3]
+                        16384 - 16,    // maxTaskPayloadSize (Metal 16 KiB minus grid dims)
                         32768,         // maxTaskSharedMemorySize
                         49136,         // maxTaskPayloadAndSharedMemorySize
-                        1024,          // maxMeshWorkGroupTotalCount (vulkan-mesh/v1 MAX_GRID)
+                        1024,          // maxMeshWorkGroupTotalCount (Metal maxTotalThreadgroupsPerMeshGrid)
                         1024, 1024, 1024, // maxMeshWorkGroupCount[3]
-                        256,           // maxMeshWorkGroupInvocations (vulkan-mesh/v1 MAX_GROUP)
-                        256, 256, 256, // maxMeshWorkGroupSize[3]
+                        1024,          // maxMeshWorkGroupInvocations (Apple7+ Metal 4)
+                        1024, 1024, 1024, // maxMeshWorkGroupSize[3]
                         32768,         // maxMeshSharedMemorySize
                         49136,         // maxMeshPayloadAndSharedMemorySize
                         16384,         // maxMeshOutputMemorySize
@@ -523,6 +551,7 @@ pub struct VkDeviceObj {
     pub images: HandleTable<VkImageObj>,
     pub image_views: HandleTable<VkImageViewObj>,
     pub samplers: HandleTable<VkSamplerObj>,
+    pub ycbcr_conversions: HandleTable<crate::resource::VkSamplerYcbcrConversionObj>,
     pub shader_modules: HandleTable<VkShaderModuleObj>,
     pub set_layouts: HandleTable<VkDescriptorSetLayoutObj>,
     pub pipeline_layouts: HandleTable<VkPipelineLayoutObj>,
@@ -575,6 +604,7 @@ impl VkDeviceObj {
             images: HandleTable::new(1),
             image_views: HandleTable::new(1),
             samplers: HandleTable::new(1),
+            ycbcr_conversions: HandleTable::new(1),
             shader_modules: HandleTable::new(1),
             set_layouts: HandleTable::new(1),
             pipeline_layouts: HandleTable::new(1),

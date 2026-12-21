@@ -12,6 +12,7 @@ pub struct LayoutBinding {
     pub binding: u32,
     pub descriptor_type: u32,
     pub descriptor_count: u32,
+    pub partially_bound: bool,
     pub variable_count: bool,
     pub immutable_samplers: Vec<Arc<VkSamplerObj>>,
 }
@@ -112,6 +113,12 @@ impl VkDescriptorSetObj {
         self.layout
             .binding(binding)
             .map_or(0, |b| b.descriptor_count)
+    }
+
+    pub fn is_partially_bound(&self, binding: u32) -> bool {
+        self.layout
+            .binding(binding)
+            .is_some_and(|b| b.partially_bound)
     }
 
     pub fn immutable_sampler(&self, binding: u32, elem: u32) -> Option<Arc<VkSamplerObj>> {

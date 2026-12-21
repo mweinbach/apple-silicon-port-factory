@@ -325,7 +325,10 @@ runtime (Metal 4, zero MoltenVK). Captured Vulkan shaders and pipelines flow
 through the same `ManifestKind::Vulkan` / `PsoRecipe::Vulkan` unified pipeline
 as Direct3D, SM 1–3, and OpenGL (`ShaderCache/` + `precompiled.tsv` +
 `pso/pso_manifest/records.p2m`), cross-compiled for `ios-26.0` or
-`ios-simulator-26.0` with no external driver dylib required.
+`ios-simulator-26.0` with no external driver dylib required. Linked Vulkan
+`Geometry`, `Tessellation`, and `RayTracing` recipes (`VulkanProgram`
+artifacts) are exported into the `ios-bundle` ray-PSO manifest alongside D3D12
+`Raytracing` and cross-compiled through the same offline `ShaderCache/` pass.
 
 Set `PORT_VULKAN_BACKEND=moltenvk` and supply `--moltenvk PATH` only if you
 explicitly want to bundle an external MoltenVK driver instead. When passed, use

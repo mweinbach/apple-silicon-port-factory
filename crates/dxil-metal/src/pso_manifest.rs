@@ -27,7 +27,8 @@ pub mod sm13;
 pub use sm13::Sm13Recipe;
 pub mod vulkan;
 pub use vulkan::{
-    VulkanBlendAttachment, VulkanRecipe, VulkanStageRef, VulkanVertexAttr, VulkanVertexBinding,
+    VulkanBlendAttachment, VulkanRayGroup, VulkanRecipe, VulkanStageRef, VulkanVertexAttr,
+    VulkanVertexBinding,
 };
 
 /// Filename of the framed append-only PSO recipe log inside a manifest directory.

@@ -10,20 +10,43 @@
 > (`ManifestKind::Vulkan`, `PsoRecipe::Vulkan`, `ShaderCache/`,
 > `precompiled.tsv`, and `MTL4Archive`) —
 > the same pipeline used by Direct3D, SM 1–3, and desktop OpenGL. Native mode
-> also supports descriptor arrays/indexing (`VK_EXT_descriptor_indexing`, dense
-> bindings), shader-side `bufferDeviceAddress`, descriptor update templates,
-> fullscreen-shader `vkCmdBlitImage` (scaling/flips/format conversion/depth) and
+> also supports descriptor arrays/indexing (`VK_EXT_descriptor_indexing`,
+> including `VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT`), shader-side
+> `bufferDeviceAddress`, descriptor update templates, fullscreen-shader
+> `vkCmdBlitImage` (scaling/flips/format conversion/depth) and
 > `vkCmdResolveImage`, occlusion/timestamp/AS-compacted-size query pools,
 > placement-sparse binding (`vkQueueBindSparse`), inline ray query + BLAS/TLAS
-> (`VK_KHR_ray_query` / `VK_KHR_acceleration_structure`), and
-> `VK_EXT_mesh_shader` (`TaskEXT`/`MeshEXT`, lowered via
-> `dxil-metal::vulkan_shader::program::mesh` within `vulkan-mesh/v1` limits).
-> Multi-pass Vulkan geometry/tessellation/ray-tracing-pipeline host wiring
-> (compilers exist separately under `dxil-metal::vulkan_shader::program`),
-> hardware YCbCr sampler conversion, and `VK_QUERY_TYPE_PIPELINE_STATISTICS`
-> remain honestly rejected (`VK_ERROR_FEATURE_NOT_PRESENT` / unsupported stage).
-> The `PORT_VULKAN_SHADER_MODE` options below apply only to the optional external
-> MoltenVK driver path.
+> (`VK_KHR_ray_query` / `VK_KHR_acceleration_structure`, with GPU-side instance
+> conversion including `arrayOfPointers` for `StorageModePrivate` buffers),
+> YCbCr multi-planar and packed 4:2:2 sampler conversion
+> (`VK_KHR_sampler_ycbcr_conversion`, `VK_IMAGE_CREATE_DISJOINT_BIT`, linear
+> layouts, resolved via a cached `RGBA16Float` compute pass),
+> `VK_EXT_mesh_shader` (`TaskEXT`/`MeshEXT`, lowered via `dxil-metal/vulkan-mesh/v2`
+> with up to 1024 invocations per task/mesh workgroup, push constants at slot 30,
+> textures/samplers, dynamic task child grids clamped to Metal 4's
+> 1024-threadgroup mesh-grid limit, 16368 B payload after 16-byte grid dims,
+> and GPU-clamped `StorageModePrivate` `vkCmdDrawMeshTasksIndirectCountEXT`;
+> the standalone `vulkan-mesh/v1` API remains strict), and linked multi-stage
+> Vulkan pipelines (`VulkanRecipe::{Geometry, Tessellation, RayTracing}` via
+> `NativeBindings::VulkanProgram`): geometry shaders (`VS + GS + FS?` with GPU
+> vertex unpacking and indirect draws), tessellation shaders (`VS + TCS + TES + FS?`
+> with Naga VS-to-compute lowering, dynamic `vkCmdSetPatchControlPointsEXT`, and
+> an `MTLSharedEvent`-synchronized Metal 3 `MTLRenderCommandEncoder::drawPatches`
+> pass since Metal 4 omits fixed-function patch tessellation), and
+> `VK_KHR_ray_tracing_pipeline` (`vkCreateRayTracingPipelinesKHR`,
+> `vkGetRayTracingShaderGroupHandlesKHR`, `vkCmdTraceRaysKHR`, and
+> `vkCmdTraceRaysIndirectKHR` including `StorageModePrivate` SBTs and indirect
+> buffers). Remaining honest limits: `VK_QUERY_TYPE_PIPELINE_STATISTICS` stays
+> rejected (`pipelineStatisticsQuery = VK_FALSE`, returns
+> `VK_ERROR_FEATURE_NOT_PRESENT` because Metal 4 `MTL4CounterHeapType` exposes
+> only timestamp counters), `sparseResidencyNonResidentStrict` stays `VK_FALSE`
+> (matching `dxil-metal`'s `sparse_texture_v1` non-strict contract and
+> intra-kernel placement-sparse buffer store-to-load forwarding), combined
+> tessellation + geometry in one pipeline is rejected, tessellation fragment
+> descriptor arrays are rejected on the Metal 3 patch encoder, and linked
+> GS/TS/RT stages remain subject to the `dxil-metal::vulkan_shader::program`
+> compiler subsets. The `PORT_VULKAN_SHADER_MODE` options below apply only to
+> the optional external MoltenVK driver path.
 
 The Windows `vulkan-1.dll` bridge can process the guest's own SPIR-V at
 compute and graphics pipeline creation. **Leave `PORT_VULKAN_SHADER_MODE`

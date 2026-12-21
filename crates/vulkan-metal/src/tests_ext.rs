@@ -8,12 +8,12 @@
 use super::*;
 use std::ffi::{c_char, CStr};
 
-fn spv_push(w: &mut Vec<u32>, op: u32, args: &[u32]) {
+pub(super) fn spv_push(w: &mut Vec<u32>, op: u32, args: &[u32]) {
     w.push((((args.len() + 1) as u32) << 16) | op);
     w.extend_from_slice(args);
 }
 
-fn spv_str(s: &str) -> Vec<u32> {
+pub(super) fn spv_str(s: &str) -> Vec<u32> {
     let mut b = s.as_bytes().to_vec();
     b.push(0);
     while b.len() % 4 != 0 {
@@ -83,7 +83,7 @@ fn bda_add42_spirv() -> Vec<u32> {
 /// set=4, binding=7: accelerationStructureEXT tlas;
 /// set=3, binding=2: buffer Out { uvec2 unused; uint result; };
 /// Casts ray from (0,0,0) dir (0,0,1) tmin=0 tmax=10 and stores committed hit type.
-fn ray_query_spirv() -> Vec<u32> {
+pub(super) fn ray_query_spirv() -> Vec<u32> {
     let mut w = vec![0x0723_0203, 0x0001_0300, 0, 64, 0];
     spv_push(&mut w, 17, &[4472]); // Capability RayQueryKHR
     spv_push(&mut w, 10, &spv_str("SPV_KHR_ray_query")); // Extension
@@ -151,7 +151,7 @@ impl log::Log for TestStderrLogger {
 }
 static TEST_LOGGER: TestStderrLogger = TestStderrLogger;
 
-unsafe fn create_device_with_exts(exts: &[*const c_char]) -> (usize, usize, usize, usize) {
+pub(super) unsafe fn create_device_with_exts(exts: &[*const c_char]) -> (usize, usize, usize, usize) {
     let _ = log::set_logger(&TEST_LOGGER);
     log::set_max_level(log::LevelFilter::Warn);
     register_pso_hooks();
@@ -210,7 +210,7 @@ unsafe fn create_device_with_exts(exts: &[*const c_char]) -> (usize, usize, usiz
     (inst, phys, dev, queue)
 }
 
-unsafe fn alloc_image_2d(
+pub(super) unsafe fn alloc_image_2d(
     dev: usize,
     w: u32,
     h: u32,
@@ -297,7 +297,7 @@ unsafe fn alloc_image_2d(
     (img, mem, view)
 }
 
-unsafe fn submit_one_and_wait(dev: usize, queue: usize, cmd: usize) {
+pub(super) unsafe fn submit_one_and_wait(dev: usize, queue: usize, cmd: usize) {
     let mut fence = 0u64;
     assert_eq!(
         vk_create_fence(
@@ -331,7 +331,7 @@ unsafe fn submit_one_and_wait(dev: usize, queue: usize, cmd: usize) {
     vk_destroy_fence(dev, fence, null());
 }
 
-unsafe fn new_cmd(dev: usize) -> (u64, usize) {
+pub(super) unsafe fn new_cmd(dev: usize) -> (u64, usize) {
     let mut pool = 0u64;
     assert_eq!(
         vk_create_command_pool(
@@ -365,7 +365,7 @@ unsafe fn new_cmd(dev: usize) -> (u64, usize) {
     (pool, cmd)
 }
 
-unsafe fn make_sm(dev: usize, spv: &[u32]) -> u64 {
+pub(super) unsafe fn make_sm(dev: usize, spv: &[u32]) -> u64 {
     let mut sm = 0u64;
     assert_eq!(
         vk_create_shader_module(
@@ -385,7 +385,7 @@ unsafe fn make_sm(dev: usize, spv: &[u32]) -> u64 {
     sm
 }
 
-fn init_shader_env(tag: &str) -> std::path::PathBuf {
+pub(super) fn init_shader_env(tag: &str) -> std::path::PathBuf {
     let tmp = std::env::temp_dir().join(format!("vk-mtl-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::env::set_var("PORT_SHADER_COMPILER", "native");
@@ -440,6 +440,7 @@ fn feature_queries_ycbcr_and_eds3() {
             "VK_KHR_deferred_host_operations",
             "VK_EXT_mesh_shader",
             "VK_EXT_extended_dynamic_state3",
+            "VK_KHR_sampler_ycbcr_conversion",
         ] {
             assert!(names.iter().any(|n| n == required), "missing ext {required}");
         }
@@ -447,6 +448,8 @@ fn feature_queries_ycbcr_and_eds3() {
         // Core features (exact Vulkan spec indices).
         let mut feats = VkPhysicalDeviceFeatures::default();
         vk_get_physical_device_features(phys, &mut feats);
+        assert_eq!(feats.fields[4], VK_TRUE); // geometryShader
+        assert_eq!(feats.fields[5], VK_TRUE); // tessellationShader
         assert_eq!(feats.fields[14], VK_TRUE); // depthBounds
         assert_eq!(feats.fields[23], VK_TRUE); // occlusionQueryPrecise
         assert_eq!(feats.fields[24], VK_FALSE); // pipelineStatisticsQuery
@@ -479,7 +482,7 @@ fn feature_queries_ycbcr_and_eds3() {
         };
         vk_get_physical_device_features2(phys, &mut f2);
         assert_eq!(v12.fields[9], VK_TRUE);  // descriptorIndexing
-        assert_eq!(v12.fields[27], VK_FALSE); // partiallyBound honestly false
+        assert_eq!(v12.fields[27], VK_TRUE); // descriptorBindingPartiallyBound
         assert_eq!(v12.fields[29], VK_TRUE); // runtimeDescriptorArray
         assert_eq!(v12.fields[31], VK_TRUE); // scalarBlockLayout
         assert_eq!(v12.fields[33], VK_TRUE); // uniformBufferStandardLayout
@@ -503,14 +506,44 @@ fn feature_queries_ycbcr_and_eds3() {
         assert_ne!(qp.queue_flags & VK_QUEUE_SPARSE_BINDING_BIT, 0);
         assert_eq!(qp.timestamp_valid_bits, 64);
 
-        // YCbCr and pipeline statistics are honestly rejected.
+        // YCbCr conversion supports NV12 and rejects unknown/null inputs; pipeline statistics stay rejected.
         let mut ycbcr = 123u64;
-        assert_eq!(
+        assert_ne!(
             vk_create_sampler_ycbcr_conversion(dev, null(), null(), &mut ycbcr),
-            VK_ERROR_FEATURE_NOT_PRESENT
+            VK_SUCCESS
         );
-        assert_eq!(ycbcr, 0);
-        vk_destroy_sampler_ycbcr_conversion(dev, 0, null());
+        let yci = VkSamplerYcbcrConversionCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO,
+            p_next: null(),
+            format: VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+            ycbcr_model: 2, // BT.709
+            ycbcr_range: 1, // ITU_NARROW
+            components: VkComponentMapping {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            },
+            x_chroma_offset: 1, // MIDPOINT
+            y_chroma_offset: 1,
+            chroma_filter: 1, // LINEAR
+            force_explicit_reconstruction: VK_FALSE,
+        };
+        assert_eq!(
+            vk_create_sampler_ycbcr_conversion(dev, &yci as *const _ as *const c_void, null(), &mut ycbcr),
+            VK_SUCCESS
+        );
+        assert_ne!(ycbcr, 0);
+        vk_destroy_sampler_ycbcr_conversion(dev, ycbcr, null());
+        let bad_yci = VkSamplerYcbcrConversionCreateInfo {
+            format: 37, // RGBA8_UNORM (not YCbCr)
+            ..yci
+        };
+        let mut bad_y = 0u64;
+        assert_ne!(
+            vk_create_sampler_ycbcr_conversion(dev, &bad_yci as *const _ as *const c_void, null(), &mut bad_y),
+            VK_SUCCESS
+        );
 
         let mut pstats = 0u64;
         assert_eq!(
@@ -2420,7 +2453,7 @@ fn gpu_sparse_buffer_and_image_binding() {
 
 /// SPIR-V 1.5 mesh shader (1,1,1, OutputTrianglesEXT, OutputVertices 3, OutputPrimitivesEXT 1)
 /// emitting a fullscreen triangle covering clip space.
-fn mesh_fullscreen_spirv() -> Vec<u32> {
+pub(super) fn mesh_fullscreen_spirv() -> Vec<u32> {
     let mut w = vec![0x0723_0203, 0x0001_0500, 0, 64, 0];
     spv_push(&mut w, 17, &[5283]); // Capability MeshShadingEXT (implies Shader)
     spv_push(&mut w, 10, &spv_str("SPV_EXT_mesh_shader"));

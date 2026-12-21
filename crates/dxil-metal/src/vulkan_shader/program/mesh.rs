@@ -468,6 +468,37 @@ impl Interface {
     }
 }
 
+pub(crate) struct VulkanMeshStage {
+    pub msl: String,
+    pub function_name: String,
+    pub threads: [u32; 3],
+    pub payload_bytes: u32,
+    pub task_payload_bytes: u32,
+    pub object_threadgroup_lengths: Vec<u32>,
+    pub plan: crate::spirv_metal::BindingPlan,
+    pub topology: Option<Topology>,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+}
+
+/// Extended single-stage translation for native `vulkan-metal` `VK_EXT_mesh_shader`
+/// pipelines: allows up to `max_group` threads (1024 on Apple Silicon), push
+/// constants at `push_buf`, and sampled/storage textures & samplers, while
+/// leaving the strict [`translate`] (`vulkan-mesh/v1`) contract untouched.
+pub(crate) fn translate_vulkan_stage(
+    stage: Stage<'_>,
+    push_buf: u8,
+    sizes_buf: u8,
+    max_group: u32,
+) -> Result<VulkanMeshStage> {
+    if !matches!(stage.model, Some(Model::TaskEXT | Model::MeshEXT)) {
+        return Err(unsupported("expected TaskEXT or MeshEXT stage"));
+    }
+    let source = source::Source::read_with(stage, true, max_group)?;
+    let adapted = lower::adapt(&source)?;
+    ir::emit_vulkan(&source, adapted, push_buf, sizes_buf, max_group)
+}
+
 /// Export a single EXT stage or an ordered task/mesh/fragment group. Standalone
 /// object and payload-consuming mesh exports retain their missing dependencies.
 pub fn translate(stages: &[Stage<'_>]) -> Result<Translation> {

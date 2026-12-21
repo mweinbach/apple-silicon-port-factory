@@ -41,6 +41,7 @@ const OP_SM13: u8 = 4;
 const OP_OPENGL: u8 = 5;
 const OP_MIXED_TARGET: u8 = 6;
 const OP_VULKAN: u8 = 7;
+const OP_VULKAN_PROGRAM: u8 = 8;
 /// Makes the worker abort (exercises crash recovery in tests).
 const OP_ABORT: u8 = 0xFF;
 /// Makes the worker sleep `u32` ms (exercises the request timeout in tests).
@@ -237,6 +238,65 @@ fn handle(
             }
             let shader = crate::spirv_metal::vulkan::compile_in_namespace(
                 compiler.fingerprint(), spirv, stage, &opts, compiler.native_tools()?,
+            )?;
+            wire::put_shader(&mut w, &shader);
+        }
+        OP_VULKAN_PROGRAM => {
+            use crate::spirv_metal::vulkan as vk;
+            use crate::vulkan_shader::program::ray;
+            let compiler = compiler
+                .as_ref()
+                .ok_or_else(|| Error::Helper("missing compiler negotiation".into()))?;
+            let kind = vk::VulkanProgramKind::from_u8(r.u8()?)?;
+            let request_hash = r.u128()?;
+            let stage_count = r.u32()? as usize;
+            if stage_count == 0 || stage_count > 64 {
+                return Err(Error::InvalidInput("invalid Vulkan program stage count".into()));
+            }
+            let mut owned: Vec<(Vec<u8>, u32, String, Vec<(u32, u32)>)> =
+                Vec::with_capacity(stage_count);
+            for _ in 0..stage_count {
+                let model = r.u32()?;
+                let entry = r.string()?;
+                let sc = r.u32()? as usize;
+                if sc > vk::MAX_SPEC_CONSTANTS {
+                    return Err(Error::InvalidInput("too many specialization constants".into()));
+                }
+                let mut spec = Vec::with_capacity(sc);
+                for _ in 0..sc {
+                    spec.push((r.u32()?, r.u32()?));
+                }
+                let spirv = r.bytes()?.to_vec();
+                owned.push((spirv, model, entry, spec));
+            }
+            let ray_groups = if r.bool()? {
+                let json = r.string()?;
+                Some(
+                    serde_json::from_str::<ray::Groups>(&json)
+                        .map_err(|e| Error::InvalidInput(format!("ray groups: {e}")))?,
+                )
+            } else {
+                None
+            };
+            if r.remaining() != 0 {
+                return Err(Error::Helper("trailing Vulkan program request bytes".into()));
+            }
+            let stages: Vec<vk::ProgramStageInput<'_>> = owned
+                .iter()
+                .map(|(spirv, model, entry, spec)| vk::ProgramStageInput {
+                    spirv,
+                    model: *model,
+                    entry,
+                    specialization: spec,
+                })
+                .collect();
+            let shader = vk::compile_program_in_namespace(
+                compiler.fingerprint(),
+                kind,
+                request_hash,
+                &stages,
+                ray_groups.as_ref(),
+                compiler.native_tools()?,
             )?;
             wire::put_shader(&mut w, &shader);
         }
@@ -973,6 +1033,8 @@ impl HelperClient {
                     crate::spirv_metal::opengl::metadata(&shader).is_ok()
                 } else if payload.first() == Some(&OP_VULKAN) {
                     crate::spirv_metal::vulkan::metadata(&shader).is_ok()
+                } else if payload.first() == Some(&OP_VULKAN_PROGRAM) {
+                    crate::spirv_metal::vulkan::validate_program_artifact(&shader).is_ok()
                 } else {
                     self.policy.accepts(shader.producer)
                 };
@@ -1017,6 +1079,38 @@ impl HelperClient {
         w.u8(OP_VULKAN).u32(stage.to_raw());
         opts.write_to(&mut w);
         w.bytes(spirv);
+        self.request(&w.buf, key)
+    }
+
+    pub(crate) fn compile_vulkan_program(
+        &self,
+        kind: crate::spirv_metal::vulkan::VulkanProgramKind,
+        request_hash: u128,
+        stages: &[crate::spirv_metal::vulkan::ProgramStageInput<'_>],
+        ray_groups: Option<&crate::vulkan_shader::program::ray::Groups>,
+        key: u128,
+    ) -> Result<CompiledShader, Error> {
+        let cap: usize = 64 + stages.iter().map(|s| s.spirv.len() + s.entry.len() + 16).sum::<usize>();
+        let mut w = Writer::with_capacity(cap);
+        w.u8(OP_VULKAN_PROGRAM)
+            .u8(kind as u8)
+            .u128(request_hash)
+            .u32(stages.len() as u32);
+        for s in stages {
+            w.u32(s.model)
+                .str(s.entry)
+                .u32(s.specialization.len() as u32);
+            for &(id, bits) in s.specialization {
+                w.u32(id).u32(bits);
+            }
+            w.bytes(s.spirv);
+        }
+        w.bool(ray_groups.is_some());
+        if let Some(g) = ray_groups {
+            let json = serde_json::to_string(g)
+                .map_err(|e| Error::InvalidInput(format!("ray groups: {e}")))?;
+            w.str(&json);
+        }
         self.request(&w.buf, key)
     }
 

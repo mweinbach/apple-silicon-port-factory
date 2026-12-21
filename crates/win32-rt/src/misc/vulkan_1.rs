@@ -1636,7 +1636,10 @@ pub unsafe extern "win64" fn vkGetInstanceProcAddr(
     let c_name = CStr::from_ptr(p_name);
     let name = c_name.to_str().unwrap_or("");
 
-    if shaders::hidden_proc(name) || (instance != 0 && optional::unavailable_variant(name)) {
+    let hidden = shaders::hidden_proc(name)
+        && !(name == "vkCreateRayTracingPipelinesKHR"
+            && vulkan_backend().is_some_and(|vk| vk.is_native));
+    if hidden || (instance != 0 && optional::unavailable_variant(name)) {
         return std::ptr::null();
     }
     if name == "vkGetInstanceProcAddr" {
@@ -1736,9 +1739,12 @@ pub unsafe extern "win64" fn vkGetDeviceProcAddr(
         return std::ptr::null();
     }
     let name = CStr::from_ptr(p_name).to_str().unwrap_or("");
+    let hidden = shaders::hidden_proc(name)
+        && !(name == "vkCreateRayTracingPipelinesKHR"
+            && vulkan_backend().is_some_and(|vk| vk.is_native));
     if name == "vkGetInstanceProcAddr"
         || dispatch::require_device(device, name).is_err()
-        || shaders::hidden_proc(name)
+        || hidden
         || optional::unavailable_variant(name)
     {
         return std::ptr::null();

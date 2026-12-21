@@ -12,6 +12,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSRange;
 use objc2_metal::*;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone)]
@@ -264,10 +265,75 @@ pub fn make_texture_descriptor(
     Ok((desc, pf))
 }
 
+pub fn ycbcr_plane_index(aspect: u32) -> Option<usize> {
+    match aspect {
+        a if a & VK_IMAGE_ASPECT_PLANE_0_BIT != 0 => Some(0),
+        a if a & VK_IMAGE_ASPECT_PLANE_1_BIT != 0 => Some(1),
+        a if a & VK_IMAGE_ASPECT_PLANE_2_BIT != 0 => Some(2),
+        _ => None,
+    }
+}
+
+fn make_plane_descriptor(
+    dev: &Device,
+    plane: YcbcrPlane,
+    extent: VkExtent3D,
+    mip_levels: u32,
+    array_layers: u32,
+    host_visible: bool,
+) -> Retained<MTLTextureDescriptor> {
+    let desc = MTLTextureDescriptor::new();
+    desc.setPixelFormat(plane.mtl_format);
+    unsafe {
+        desc.setWidth(extent.width.div_ceil(plane.div_x).max(1) as usize);
+        desc.setHeight(extent.height.div_ceil(plane.div_y).max(1) as usize);
+        desc.setDepth(1);
+        desc.setMipmapLevelCount(mip_levels.max(1) as usize);
+        desc.setSampleCount(1);
+        if array_layers > 1 {
+            desc.setTextureType(MTLTextureType::Type2DArray);
+            desc.setArrayLength(array_layers as usize);
+        } else {
+            desc.setTextureType(MTLTextureType::Type2D);
+            desc.setArrayLength(1);
+        }
+    }
+    desc.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+    desc.setStorageMode(if host_visible || dev.unified_memory {
+        MTLStorageMode::Shared
+    } else {
+        MTLStorageMode::Private
+    });
+    desc
+}
+
 pub fn image_memory_requirements(
     dev: &Device,
     ci: &VkImageCreateInfo,
 ) -> Result<VkMemoryRequirements, VkResult> {
+    if let Some(yi) = vk_ycbcr_format_info(ci.format) {
+        let mut total = 0u64;
+        let mut max_align = 256u64;
+        for p in 0..yi.plane_count {
+            let desc = make_plane_descriptor(
+                dev,
+                yi.planes[p],
+                ci.extent,
+                ci.mip_levels,
+                ci.array_layers,
+                true,
+            );
+            let sa = dev.dev.heapTextureSizeAndAlignWithDescriptor(&desc);
+            let a = (sa.align as u64).max(256);
+            max_align = max_align.max(a);
+            total = total.next_multiple_of(a) + (sa.size as u64).max(256);
+        }
+        return Ok(VkMemoryRequirements {
+            size: total.max(256),
+            alignment: max_align,
+            memory_type_bits: MEM_TYPE_ALL_BITS,
+        });
+    }
     let (desc, _) = make_texture_descriptor(
         dev,
         ci.image_type,
@@ -298,7 +364,7 @@ pub fn image_memory_requirements(
 }
 
 pub struct VkImageObj {
-    dev: &'static Device,
+    pub(crate) dev: &'static Device,
     pub flags: u32,
     pub image_type: u32,
     pub format: u32,
@@ -312,6 +378,10 @@ pub struct VkImageObj {
     pub owns_residency: bool,
     pub texture: OnceLock<Retained<ProtocolObject<dyn MTLTexture>>>,
     memory: OnceLock<Arc<VkDeviceMemoryObj>>,
+    planes: [OnceLock<Retained<ProtocolObject<dyn MTLTexture>>>; 3],
+    plane_memories: [OnceLock<Arc<VkDeviceMemoryObj>>; 3],
+    pub ycbcr_gen: AtomicU64,
+    pub host_linear: AtomicBool,
 }
 
 unsafe impl Send for VkImageObj {}
@@ -319,6 +389,38 @@ unsafe impl Sync for VkImageObj {}
 
 impl VkImageObj {
     pub fn new(dev: &'static Device, ci: &VkImageCreateInfo) -> Result<Self, VkResult> {
+        if let Some(yi) = vk_ycbcr_format_info(ci.format) {
+            if ci.image_type != 1
+                || ci.samples.max(1) != 1
+                || ci.flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT != 0
+                || ci.extent.width == 0
+                || ci.extent.height == 0
+                || ci.mip_levels == 0
+                || ci.array_layers == 0
+            {
+                return Err(VK_ERROR_FORMAT_NOT_SUPPORTED);
+            }
+            return Ok(Self {
+                dev,
+                flags: ci.flags,
+                image_type: ci.image_type,
+                format: ci.format,
+                mtl_format: yi.planes[0].mtl_format,
+                extent: ci.extent,
+                mip_levels: ci.mip_levels,
+                array_layers: ci.array_layers,
+                samples: 1,
+                tiling: ci.tiling,
+                usage: ci.usage,
+                owns_residency: true,
+                texture: OnceLock::new(),
+                memory: OnceLock::new(),
+                planes: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
+                plane_memories: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
+                ycbcr_gen: AtomicU64::new(1),
+                host_linear: AtomicBool::new(false),
+            });
+        }
         let (desc, mtl_format) = make_texture_descriptor(
             dev,
             ci.image_type,
@@ -355,6 +457,10 @@ impl VkImageObj {
             owns_residency: true,
             texture,
             memory: OnceLock::new(),
+            planes: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
+            plane_memories: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
+            ycbcr_gen: AtomicU64::new(0),
+            host_linear: AtomicBool::new(false),
         })
     }
 
@@ -454,12 +560,204 @@ impl VkImageObj {
             owns_residency: true,
             texture: OnceLock::new(),
             memory: OnceLock::new(),
+            planes: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
+            plane_memories: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
+            ycbcr_gen: AtomicU64::new(0),
+            host_linear: AtomicBool::new(false),
         };
         let _ = obj.texture.set(tex);
         Ok(obj)
     }
 
+    pub fn is_ycbcr(&self) -> bool {
+        vk_ycbcr_format_info(self.format).is_some()
+    }
+
+    pub fn mark_ycbcr_dirty(&self) {
+        if self.is_ycbcr() {
+            self.ycbcr_gen.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub fn plane_mtl(&self, plane: usize) -> Option<&Retained<ProtocolObject<dyn MTLTexture>>> {
+        if plane < 3 {
+            self.planes[plane].get()
+        } else {
+            None
+        }
+    }
+
+    pub fn plane_memory_requirements(&self, plane: Option<usize>) -> VkMemoryRequirements {
+        if let Some(yi) = vk_ycbcr_format_info(self.format) {
+            let one = |p: usize| {
+                let pl = yi.planes[p];
+                let desc = make_plane_descriptor(
+                    self.dev,
+                    pl,
+                    self.extent,
+                    self.mip_levels,
+                    self.array_layers,
+                    true,
+                );
+                let sa = self.dev.dev.heapTextureSizeAndAlignWithDescriptor(&desc);
+                let row_align = self
+                    .dev
+                    .dev
+                    .minimumLinearTextureAlignmentForPixelFormat(pl.mtl_format)
+                    .max(16) as u64;
+                let w = self.extent.width.div_ceil(pl.div_x).max(1) as u64;
+                let h = self.extent.height.div_ceil(pl.div_y).max(1) as u64;
+                let lin_sz = (w * pl.bpb as u64).next_multiple_of(row_align) * h;
+                let align = (sa.align as u64).max(row_align).max(256);
+                let size = (sa.size as u64).max(lin_sz).max(256);
+                (size, align)
+            };
+            if let Some(p) = plane.filter(|&p| p < yi.plane_count) {
+                let (size, alignment) = one(p);
+                return VkMemoryRequirements {
+                    size,
+                    alignment,
+                    memory_type_bits: MEM_TYPE_ALL_BITS,
+                };
+            }
+            let mut total = 0u64;
+            let mut max_align = 256u64;
+            for p in 0..yi.plane_count {
+                let (s, a) = one(p);
+                max_align = max_align.max(a);
+                total = total.next_multiple_of(a) + s;
+            }
+            return VkMemoryRequirements {
+                size: total.max(256),
+                alignment: max_align,
+                memory_type_bits: MEM_TYPE_ALL_BITS,
+            };
+        }
+        self.memory_requirements()
+    }
+
+    pub fn plane_layout(&self, plane: usize) -> Option<VkSubresourceLayout> {
+        let yi = vk_ycbcr_format_info(self.format)?;
+        if plane >= yi.plane_count {
+            return None;
+        }
+        let mut offset = 0u64;
+        if self.flags & VK_IMAGE_CREATE_DISJOINT_BIT == 0 {
+            for p in 0..plane {
+                let r = self.plane_memory_requirements(Some(p));
+                offset = offset.next_multiple_of(r.alignment) + r.size;
+            }
+            let cur = self.plane_memory_requirements(Some(plane));
+            offset = offset.next_multiple_of(cur.alignment);
+        }
+        let pl = yi.planes[plane];
+        let align = self
+            .dev
+            .dev
+            .minimumLinearTextureAlignmentForPixelFormat(pl.mtl_format)
+            .max(16) as u64;
+        let w = self.extent.width.div_ceil(pl.div_x).max(1) as u64;
+        let h = self.extent.height.div_ceil(pl.div_y).max(1) as u64;
+        let row_pitch = (w * pl.bpb as u64).next_multiple_of(align);
+        let slice = row_pitch * h;
+        Some(VkSubresourceLayout {
+            offset,
+            size: slice,
+            row_pitch,
+            array_pitch: slice,
+            depth_pitch: slice,
+        })
+    }
+
+    fn bind_single_ycbcr_plane(
+        &self,
+        plane: usize,
+        pl: YcbcrPlane,
+        memory: Arc<VkDeviceMemoryObj>,
+        offset: u64,
+    ) -> Result<(), VkResult> {
+        let desc = make_plane_descriptor(
+            self.dev,
+            pl,
+            self.extent,
+            self.mip_levels,
+            self.array_layers,
+            memory.host_visible,
+        );
+        let tex = if self.tiling == VK_IMAGE_TILING_LINEAR
+            && memory.host_visible
+            && self.mip_levels == 1
+            && self.array_layers == 1
+        {
+            let align = self
+                .dev
+                .dev
+                .minimumLinearTextureAlignmentForPixelFormat(pl.mtl_format)
+                .max(16);
+            let w = self.extent.width.div_ceil(pl.div_x).max(1) as usize;
+            let h = self.extent.height.div_ceil(pl.div_y).max(1) as u64;
+            let bpr = (w * pl.bpb as usize).next_multiple_of(align);
+            let needed = bpr as u64 * h;
+            if offset.checked_add(needed).is_some_and(|e| e <= memory.size) {
+                let buf = memory.ensure_buffer()?;
+                self.host_linear.store(true, Ordering::Release);
+                buf.newTextureWithDescriptor_offset_bytesPerRow(&desc, offset as usize, bpr)
+                    .ok_or(VK_ERROR_OUT_OF_DEVICE_MEMORY)?
+            } else {
+                self.dev
+                    .dev
+                    .newTextureWithDescriptor(&desc)
+                    .ok_or(VK_ERROR_OUT_OF_DEVICE_MEMORY)?
+            }
+        } else {
+            self.dev
+                .dev
+                .newTextureWithDescriptor(&desc)
+                .ok_or(VK_ERROR_OUT_OF_DEVICE_MEMORY)?
+        };
+        if self.planes[plane].set(tex.clone()).is_err() {
+            return Err(VK_ERROR_INITIALIZATION_FAILED);
+        }
+        self.dev.add_resident(ProtocolObject::from_ref(&*tex));
+        if plane == 0 {
+            let _ = self.texture.set(tex);
+        }
+        let _ = self.plane_memories[plane].set(memory);
+        Ok(())
+    }
+
+    pub fn bind_plane(
+        &self,
+        plane: Option<usize>,
+        memory: Arc<VkDeviceMemoryObj>,
+        offset: u64,
+    ) -> Result<(), VkResult> {
+        if let Some(yi) = vk_ycbcr_format_info(self.format) {
+            if let Some(p) = plane {
+                if p >= yi.plane_count {
+                    return Err(VK_ERROR_INITIALIZATION_FAILED);
+                }
+                self.bind_single_ycbcr_plane(p, yi.planes[p], memory, offset)?;
+            } else {
+                let mut cur = 0u64;
+                for p in 0..yi.plane_count {
+                    let r = self.plane_memory_requirements(Some(p));
+                    cur = cur.next_multiple_of(r.alignment);
+                    let off = offset.checked_add(cur).ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
+                    self.bind_single_ycbcr_plane(p, yi.planes[p], Arc::clone(&memory), off)?;
+                    cur += r.size;
+                }
+            }
+            self.mark_ycbcr_dirty();
+            return Ok(());
+        }
+        self.bind(memory, offset)
+    }
+
     pub fn memory_requirements(&self) -> VkMemoryRequirements {
+        if self.is_ycbcr() {
+            return self.plane_memory_requirements(None);
+        }
         let (desc, _) = make_texture_descriptor(
             self.dev,
             self.image_type,
@@ -491,6 +789,9 @@ impl VkImageObj {
     }
 
     pub fn bind(&self, memory: Arc<VkDeviceMemoryObj>, offset: u64) -> Result<(), VkResult> {
+        if self.is_ycbcr() {
+            return self.bind_plane(None, memory, offset);
+        }
         let (desc, _) = make_texture_descriptor(
             self.dev,
             self.image_type,
@@ -558,38 +859,204 @@ impl VkImageObj {
 impl Drop for VkImageObj {
     fn drop(&mut self) {
         if self.owns_residency {
-            if let Some(tex) = self.texture.get() {
+            if self.is_ycbcr() {
+                for p in &self.planes {
+                    if let Some(tex) = p.get() {
+                        self.dev.remove_resident(ProtocolObject::from_ref(&**tex));
+                    }
+                }
+            } else if let Some(tex) = self.texture.get() {
                 self.dev.remove_resident(ProtocolObject::from_ref(&**tex));
             }
         }
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct VkSamplerYcbcrConversionObj {
+    pub info: YcbcrFormatInfo,
+    pub ycbcr_model: u32,
+    pub ycbcr_range: u32,
+    pub components: [u32; 4],
+    pub x_chroma_offset: u32,
+    pub y_chroma_offset: u32,
+    pub chroma_filter: u32,
+}
+
+impl VkSamplerYcbcrConversionObj {
+    pub fn new(ci: &VkSamplerYcbcrConversionCreateInfo) -> Result<Self, VkResult> {
+        let info = vk_ycbcr_format_info(ci.format).ok_or(VK_ERROR_FORMAT_NOT_SUPPORTED)?;
+        if ci.ycbcr_model > 4 || ci.ycbcr_range > 1 {
+            return Err(VK_ERROR_FEATURE_NOT_PRESENT);
+        }
+        Ok(Self {
+            info,
+            ycbcr_model: ci.ycbcr_model,
+            ycbcr_range: ci.ycbcr_range,
+            components: [
+                ci.components.r,
+                ci.components.g,
+                ci.components.b,
+                ci.components.a,
+            ],
+            x_chroma_offset: ci.x_chroma_offset,
+            y_chroma_offset: ci.y_chroma_offset,
+            chroma_filter: ci.chroma_filter,
+        })
+    }
+}
+
 pub struct VkImageViewObj {
-    pub _image: Arc<VkImageObj>,
+    pub image: Arc<VkImageObj>,
     pub texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    pub ycbcr: Option<Arc<VkSamplerYcbcrConversionObj>>,
+    ycbcr_last_gen: AtomicU64,
+    owns_texture: bool,
+    pub base_mip: u32,
+    pub level_count: u32,
+    pub base_layer: u32,
+    pub layer_count: u32,
 }
 
 unsafe impl Send for VkImageViewObj {}
 unsafe impl Sync for VkImageViewObj {}
 
+impl Drop for VkImageViewObj {
+    fn drop(&mut self) {
+        if self.owns_texture {
+            self.image
+                .dev
+                .remove_resident(ProtocolObject::from_ref(&*self.texture));
+        }
+    }
+}
+
 impl VkImageViewObj {
-    pub fn new(image: Arc<VkImageObj>, ci: &VkImageViewCreateInfo) -> Result<Self, VkResult> {
-        let base_tex = image.mtl().ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
-        let mtl_format = vk_format_to_mtl(ci.format).ok_or(VK_ERROR_FORMAT_NOT_SUPPORTED)?;
+    pub fn needs_ycbcr_resolve(&self) -> bool {
+        self.ycbcr.is_some()
+            && (self.image.host_linear.load(Ordering::Acquire)
+                || self.ycbcr_last_gen.load(Ordering::Acquire)
+                    != self.image.ycbcr_gen.load(Ordering::Acquire))
+    }
+
+    pub fn mark_ycbcr_resolved(&self) {
+        let g = self.image.ycbcr_gen.load(Ordering::Acquire);
+        self.ycbcr_last_gen.store(g, Ordering::Release);
+    }
+
+    pub fn new(
+        image: Arc<VkImageObj>,
+        ci: &VkImageViewCreateInfo,
+        ycbcr: Option<Arc<VkSamplerYcbcrConversionObj>>,
+    ) -> Result<Self, VkResult> {
         let r = ci.subresource_range;
         let base_mip = r.base_mip_level;
         let level_count = if r.level_count == VK_REMAINING_MIP_LEVELS {
             image.mip_levels.saturating_sub(base_mip)
         } else {
             r.level_count
-        };
+        }
+        .max(1);
         let base_layer = r.base_array_layer;
         let layer_count = if r.layer_count == VK_REMAINING_ARRAY_LAYERS {
             image.array_layers.saturating_sub(base_layer)
         } else {
             r.layer_count
-        };
+        }
+        .max(1);
+        if let Some(plane_idx) = ycbcr_plane_index(r.aspect_mask) {
+            if let Some(pt) = image.plane_mtl(plane_idx) {
+                let pf = vk_format_to_mtl(ci.format).unwrap_or_else(|| pt.pixelFormat());
+                let tex = if base_mip == 0
+                    && level_count == image.mip_levels
+                    && base_layer == 0
+                    && layer_count == image.array_layers
+                    && pf == pt.pixelFormat()
+                    && vk_swizzle_is_identity(ci.components)
+                {
+                    pt.clone()
+                } else {
+                    let vt = if ci.view_type == 5 || layer_count > 1 {
+                        MTLTextureType::Type2DArray
+                    } else {
+                        MTLTextureType::Type2D
+                    };
+                    unsafe {
+                        pt.newTextureViewWithPixelFormat_textureType_levels_slices(
+                            pf,
+                            vt,
+                            NSRange {
+                                location: base_mip as usize,
+                                length: level_count as usize,
+                            },
+                            NSRange {
+                                location: base_layer as usize,
+                                length: layer_count as usize,
+                            },
+                        )
+                    }
+                    .ok_or(VK_ERROR_FORMAT_NOT_SUPPORTED)?
+                };
+                return Ok(Self {
+                    image,
+                    texture: tex,
+                    ycbcr: None,
+                    ycbcr_last_gen: AtomicU64::new(0),
+                    owns_texture: false,
+                    base_mip,
+                    level_count,
+                    base_layer,
+                    layer_count,
+                });
+            }
+        }
+        if image.is_ycbcr() || ycbcr.is_some() {
+            let conv = ycbcr.ok_or(VK_ERROR_FORMAT_NOT_SUPPORTED)?;
+            for p in 0..conv.info.plane_count {
+                if image.plane_mtl(p).is_none() {
+                    return Err(VK_ERROR_INITIALIZATION_FAILED);
+                }
+            }
+            let desc = MTLTextureDescriptor::new();
+            desc.setPixelFormat(MTLPixelFormat::RGBA16Float);
+            let w = (image.extent.width >> base_mip).max(1) as usize;
+            let h = (image.extent.height >> base_mip).max(1) as usize;
+            unsafe {
+                desc.setWidth(w);
+                desc.setHeight(h);
+                desc.setDepth(1);
+                desc.setMipmapLevelCount(level_count as usize);
+                desc.setSampleCount(1);
+                if ci.view_type == 5 || layer_count > 1 {
+                    desc.setTextureType(MTLTextureType::Type2DArray);
+                    desc.setArrayLength(layer_count as usize);
+                } else {
+                    desc.setTextureType(MTLTextureType::Type2D);
+                    desc.setArrayLength(1);
+                }
+            }
+            desc.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+            desc.setStorageMode(MTLStorageMode::Private);
+            let tex = image
+                .dev
+                .dev
+                .newTextureWithDescriptor(&desc)
+                .ok_or(VK_ERROR_OUT_OF_DEVICE_MEMORY)?;
+            image.dev.add_resident(ProtocolObject::from_ref(&*tex));
+            return Ok(Self {
+                image,
+                texture: tex,
+                ycbcr: Some(conv),
+                ycbcr_last_gen: AtomicU64::new(0),
+                owns_texture: true,
+                base_mip,
+                level_count,
+                base_layer,
+                layer_count,
+            });
+        }
+        let base_tex = image.mtl().ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
+        let mtl_format = vk_format_to_mtl(ci.format).ok_or(VK_ERROR_FORMAT_NOT_SUPPORTED)?;
         let view_type = match ci.view_type {
             0 => MTLTextureType::Type1D,
             1 => {
@@ -652,8 +1119,15 @@ impl VkImageViewObj {
             .ok_or(VK_ERROR_FORMAT_NOT_SUPPORTED)?
         };
         Ok(Self {
-            _image: image,
+            image,
             texture,
+            ycbcr: None,
+            ycbcr_last_gen: AtomicU64::new(0),
+            owns_texture: false,
+            base_mip,
+            level_count,
+            base_layer,
+            layer_count,
         })
     }
 }
@@ -661,13 +1135,18 @@ impl VkImageViewObj {
 pub struct VkSamplerObj {
     pub mtl: Retained<ProtocolObject<dyn MTLSamplerState>>,
     pub array: ArraySampler,
+    pub _ycbcr: Option<Arc<VkSamplerYcbcrConversionObj>>,
 }
 
 unsafe impl Send for VkSamplerObj {}
 unsafe impl Sync for VkSamplerObj {}
 
 impl VkSamplerObj {
-    pub fn new(dev: &Device, ci: &VkSamplerCreateInfo) -> Result<Self, VkResult> {
+    pub fn new(
+        dev: &Device,
+        ci: &VkSamplerCreateInfo,
+        ycbcr: Option<Arc<VkSamplerYcbcrConversionObj>>,
+    ) -> Result<Self, VkResult> {
         let desc = MTLSamplerDescriptor::new();
         desc.setSupportArgumentBuffers(true);
         desc.setMagFilter(vk_min_mag_filter(ci.mag_filter));
@@ -708,6 +1187,10 @@ impl VkSamplerObj {
             .dev
             .newSamplerStateWithDescriptor(&desc)
             .ok_or(VK_ERROR_OUT_OF_HOST_MEMORY)?;
-        Ok(Self { mtl, array })
+        Ok(Self {
+            mtl,
+            array,
+            _ycbcr: ycbcr,
+        })
     }
 }

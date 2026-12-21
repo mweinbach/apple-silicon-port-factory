@@ -108,7 +108,10 @@ impl Builder {
         let all = self.value(Op::GroupNonUniformBallot, vector, &[subgroup, yes]);
         let mut mask = self.value(Op::CompositeExtract, self.uint, &[all, 0]);
         let zero = self.constant(0);
-        let threads = check_group(s.threads.ok_or_else(|| invalid("ballot stage"))?, MAX_GROUP)?;
+        let threads = check_group(
+            s.threads.ok_or_else(|| invalid("ballot stage"))?,
+            s.max_group,
+        )?;
         for bit in 0..threads.next_power_of_two().ilog2() {
             let k = self.constant(1 << bit);
             let value = self.value(Op::BitwiseAnd, self.uint, &[index, k]);

@@ -18,6 +18,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSArray;
 use objc2_metal::*;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const MIN_SCRATCH_ALIGNMENT: u64 = 256;
@@ -56,6 +57,8 @@ pub struct VkAccelerationStructureObj {
     /// Resident `PFAccelerationStructure` header + SBT offset array for TLASes.
     /// Stable `gpuAddress` returned by `vkGetAccelerationStructureDeviceAddressKHR`.
     pub header: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    /// Instance count recorded by the most recent TLAS build.
+    pub instance_count: AtomicU32,
     /// Retains the BLASes referenced by the most recent TLAS build.
     referenced_blases: Mutex<Vec<Arc<VkAccelerationStructureObj>>>,
 }
@@ -99,6 +102,7 @@ impl VkAccelerationStructureObj {
             mtl,
             resource_id,
             header,
+            instance_count: AtomicU32::new(0),
             referenced_blases: Mutex::new(Vec::new()),
         })
     }
@@ -428,54 +432,39 @@ pub fn build_sizes(
     Ok((as_size, update_scratch, build_scratch))
 }
 
-fn read_host_bytes_at(
-    buffers: &[Arc<VkBufferObj>],
-    addr: u64,
-    len: usize,
-) -> Result<Vec<u8>, String> {
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    for b in buffers {
-        let Some(base) = b.gpu_address() else {
-            continue;
-        };
-        if addr >= base && addr.checked_add(len as u64).is_some_and(|e| e <= base + b.size) {
-            let Some(bound) = b.binding() else {
-                continue;
-            };
-            if bound.mtl.storageMode() != MTLStorageMode::Shared {
-                return Err(
-                    "TLAS instance data buffer must use host-visible (StorageModeShared) memory"
-                        .into(),
-                );
-            }
-            let off = (bound.offset + (addr - base)) as usize;
-            let mut out = vec![0u8; len];
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    (bound.mtl.contents().as_ptr() as *const u8).add(off),
-                    out.as_mut_ptr(),
-                    len,
-                );
-            }
-            return Ok(out);
-        }
-    }
-    Err(format!(
-        "could not resolve host-visible VkBuffer containing TLAS instance address {addr:#x}"
-    ))
+pub struct TlasInstanceChunk {
+    pub src_addr: u64,
+    pub dst_offset: u32,
+    pub count: u32,
+    pub array_of_pointers: bool,
+}
+
+pub struct TlasGpuPrep {
+    pub desc: Retained<MTL4AccelerationStructureDescriptor>,
+    pub scratch_len: u64,
+    pub header_addr: u64,
+    pub tlas_id: u64,
+    pub null_blas_id: u64,
+    pub dst_instances_addr: u64,
+    pub chunks: Vec<TlasInstanceChunk>,
+}
+
+pub enum PreparedBuild {
+    Blas {
+        desc: Retained<MTL4AccelerationStructureDescriptor>,
+        scratch_len: u64,
+    },
+    Tlas(TlasGpuPrep),
 }
 
 pub fn prepare_build(
     dev: &'static Device,
     build: &RecordedAsBuild,
-    mut alloc_scratch: impl FnMut(&[u8]) -> Result<u64, String>,
-) -> Result<(Retained<MTL4AccelerationStructureDescriptor>, u64), String> {
+    mut alloc_zeroed: impl FnMut(usize) -> Result<u64, String>,
+) -> Result<PreparedBuild, String> {
     if build.ty == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR {
-        let mut rq_instances = Vec::new();
-        let mut raw_words: Vec<u32> = Vec::new();
-        let mut refs = Vec::new();
+        let mut chunks = Vec::new();
+        let mut total = 0u32;
         for (i, g) in build.geometries.iter().enumerate() {
             let RecordedGeometry::Instances {
                 array_of_pointers,
@@ -490,86 +479,50 @@ pub fn prepare_build(
                 first_vertex: 0,
                 transform_offset: 0,
             });
-            let count = r.primitive_count as usize;
-            if count == 0 {
+            if r.primitive_count == 0 {
                 continue;
             }
-            let base_addr = data_addr.wrapping_add(r.primitive_offset as u64);
-            let inst_size = std::mem::size_of::<VkAccelerationStructureInstanceKHR>();
-            let vk_instances: Vec<VkAccelerationStructureInstanceKHR> = if *array_of_pointers {
-                let ptr_bytes = read_host_bytes_at(&build.buffers, base_addr, count * 8)?;
-                let mut v = Vec::with_capacity(count);
-                for chunk in ptr_bytes.chunks_exact(8) {
-                    let p = u64::from_le_bytes(chunk.try_into().unwrap());
-                    let b = read_host_bytes_at(&build.buffers, p, inst_size)?;
-                    v.push(unsafe { rd(b.as_ptr() as *const VkAccelerationStructureInstanceKHR) });
-                }
-                v
-            } else {
-                let bytes = read_host_bytes_at(&build.buffers, base_addr, count * inst_size)?;
-                bytes
-                    .chunks_exact(inst_size)
-                    .map(|c| unsafe { rd(c.as_ptr() as *const VkAccelerationStructureInstanceKHR) })
-                    .collect()
-            };
-            for vi in vk_instances {
-                let custom_index = vi.instance_custom_index_and_mask & 0x00ff_ffff;
-                let mut mask = (vi.instance_custom_index_and_mask >> 24) as u8;
-                let sbt_offset = vi.sbt_offset_and_flags & 0x00ff_ffff;
-                let flags = vi.sbt_offset_and_flags >> 24;
-                let blas_resource_id = if vi.acceleration_structure_reference == 0 {
-                    mask = 0;
-                    dummy_blas_id(dev)?
-                } else if let Some(blas) = build.blases.get(&vi.acceleration_structure_reference) {
-                    refs.push(Arc::clone(blas));
-                    blas.resource_id
-                } else {
-                    vi.acceleration_structure_reference
-                };
-                let inst = rq::Instance {
-                    transform: vi.transform,
-                    custom_index,
-                    mask,
-                    flags,
-                    sbt_offset,
-                    blas_resource_id,
-                };
-                let words = inst.metal_descriptor().map_err(|e| e.to_string())?;
-                raw_words.extend_from_slice(&words);
-                rq_instances.push(inst);
-            }
+            let next = total
+                .checked_add(r.primitive_count)
+                .ok_or("TLAS instance count overflow")?;
+            chunks.push(TlasInstanceChunk {
+                src_addr: data_addr.wrapping_add(r.primitive_offset as u64),
+                dst_offset: total,
+                count: r.primitive_count,
+                array_of_pointers: *array_of_pointers,
+            });
+            total = next;
         }
         let header = build
             .dst
             .header
             .as_ref()
             .ok_or("TLAS missing header buffer")?;
-        let needed = rq::scene_bytes(rq_instances.len()).map_err(|e| e.to_string())?;
+        let needed = rq::scene_bytes(total as usize).map_err(|e| e.to_string())?;
         if header.length() < needed {
             return Err(format!(
                 "TLAS header buffer too small ({} < {needed})",
                 header.length()
             ));
         }
-        unsafe {
-            let slice = std::slice::from_raw_parts_mut(
-                header.contents().as_ptr() as *mut u8,
-                header.length(),
-            );
-            rq::encode_header(slice, header.gpuAddress(), build.dst.resource_id, &rq_instances)
-                .map_err(|e| e.to_string())?;
-        }
-        build.dst.set_referenced_blases(refs);
-        let raw_bytes: Vec<u8> = raw_words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let inst_addr = if raw_bytes.is_empty() {
-            0
+        let dst_bytes = (total as usize)
+            .checked_mul(72)
+            .ok_or("TLAS Metal instance descriptor byte size overflow")?;
+        let dst_instances_addr = if dst_bytes > 0 {
+            alloc_zeroed(dst_bytes)?
         } else {
-            alloc_scratch(&raw_bytes)?
+            0
         };
+        let null_blas_id = dummy_blas_id(dev)?;
+        build.dst.instance_count.store(total, Ordering::Release);
+        // Retain all live BLASes because `instances.data` may live in GPU-only memory.
+        build
+            .dst
+            .set_referenced_blases(build.blases.values().cloned().collect());
         let desc = build_instance_descriptor(
             build.flags,
-            rq_instances.len() as u32,
-            (inst_addr != 0).then_some(inst_addr),
+            total,
+            (dst_instances_addr != 0).then_some(dst_instances_addr),
         );
         let s = dev.dev.accelerationStructureSizesWithDescriptor(&desc);
         let scratch_len = if build.mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR {
@@ -578,7 +531,15 @@ pub fn prepare_build(
             s.buildScratchBufferSize
         }
         .max(MIN_SCRATCH_ALIGNMENT as usize) as u64;
-        Ok((desc, scratch_len))
+        Ok(PreparedBuild::Tlas(TlasGpuPrep {
+            desc,
+            scratch_len,
+            header_addr: header.gpuAddress(),
+            tlas_id: build.dst.resource_id,
+            null_blas_id,
+            dst_instances_addr,
+            chunks,
+        }))
     } else {
         let counts: Vec<u32> = build.ranges.iter().map(|r| r.primitive_count).collect();
         let desc = build_primitive_descriptor(
@@ -594,6 +555,6 @@ pub fn prepare_build(
             s.buildScratchBufferSize
         }
         .max(MIN_SCRATCH_ALIGNMENT as usize) as u64;
-        Ok((desc, scratch_len))
+        Ok(PreparedBuild::Blas { desc, scratch_len })
     }
 }

@@ -284,6 +284,20 @@ impl DescriptorArrays {
         device: &Obj<dyn MTLDevice>,
         bindings: &[Binding<'_>],
     ) -> Result<Snapshot, Error> {
+        self.snapshot_with_partially_bound(device, bindings, |_, _| false)
+    }
+
+    /// Resolve every active source binding, permitting [`Descriptor::Unbound`]
+    /// entries on `(set, binding)` pairs where `allow_unbound` returns `true`
+    /// (`VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT`). Unbound slots receive a
+    /// zero GPU address / resource ID (and zero runtime length); per Vulkan,
+    /// shaders must not dynamically access an unbound slot.
+    pub fn snapshot_with_partially_bound(
+        &self,
+        device: &Obj<dyn MTLDevice>,
+        bindings: &[Binding<'_>],
+        allow_unbound: impl Fn(u32, u32) -> bool,
+    ) -> Result<Snapshot, Error> {
         self.check_tables()?;
         if device.argumentBuffersSupport() != MTLArgumentBuffersTier::Tier2 {
             return Err(invalid("Metal argument buffers tier 2 required"));
@@ -330,9 +344,17 @@ impl DescriptorArrays {
             {
                 return Err(invalid("inconsistent combined descriptor count"));
             }
+            let partial = allow_unbound(t.set, t.binding);
             let mut words = Vec::with_capacity(visible as usize);
             let mut sizes = Vec::new();
             for (index, &entry) in b.elements[..visible as usize].iter().enumerate() {
+                if partial && matches!(entry, Descriptor::Unbound) {
+                    words.push(0);
+                    if t.lengths.is_some() {
+                        sizes.push(0);
+                    }
+                    continue;
+                }
                 let word = result
                     .element(device, t, entry, &mut unique_samplers)
                     .map_err(|e| invalid(format!("{key:?}[{index}]: {e}")))?;

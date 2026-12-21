@@ -22,6 +22,7 @@ mod format;
 mod handles;
 mod memory;
 mod pipeline;
+mod programs;
 mod query;
 mod queue;
 mod raytracing;

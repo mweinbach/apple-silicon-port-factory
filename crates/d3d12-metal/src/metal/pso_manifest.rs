@@ -914,9 +914,11 @@ fn unseen_pso_dirs_with_digests(
                     ExpectedCacheKey::Render(k) => cache.has_indexed_render_key(k),
                 }),
             PsoRecipe::Vulkan { state } => expected_vulkan_key(state, |h| m.read_blob(h))
-                .is_ok_and(|key| match key {
-                    ExpectedCacheKey::Compute(k) => cache.has_indexed_compute_key(k),
-                    ExpectedCacheKey::Render(k) => cache.has_indexed_render_key(k),
+                .is_ok_and(|keys| {
+                    keys.iter().all(|key| match *key {
+                        ExpectedCacheKey::Compute(k) => cache.has_indexed_compute_key(k),
+                        ExpectedCacheKey::Render(k) => cache.has_indexed_render_key(k),
+                    })
                 }),
             _ => true,
         });
@@ -967,7 +969,7 @@ fn expected_opengl_key(
 fn expected_vulkan_key(
     state: &dxil_metal::pso_manifest::VulkanRecipe,
     read: impl FnMut(u128) -> Result<Vec<u8>, String>,
-) -> Result<ExpectedCacheKey, String> {
+) -> Result<Vec<ExpectedCacheKey>, String> {
     let hooks = recipes::vulkan_hooks()?;
     let shaders = dxil_metal::cache::run_cache_only(|| {
         let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
@@ -989,7 +991,7 @@ fn expected_keys_for_recipe(
             Ok(vec![ExpectedCacheKey::Render(key)])
         }
         PsoRecipe::OpenGl { state } => Ok(vec![expected_opengl_key(state, |h| m.read_blob(h))?]),
-        PsoRecipe::Vulkan { state } => Ok(vec![expected_vulkan_key(state, |h| m.read_blob(h))?]),
+        PsoRecipe::Vulkan { state } => expected_vulkan_key(state, |h| m.read_blob(h)),
         PsoRecipe::Raytracing { state } => {
             let key = ray_link::expected_key(state, entry.key, |h| m.read_blob(h))?;
             Ok(vec![ExpectedCacheKey::Compute(key)])
@@ -2090,6 +2092,12 @@ pub fn verify_cache_hits_in_dir_with_shaders(
                                             m.read_blob(h)
                                         })
                                     }
+                                    PsoRecipe::Vulkan { state } if state.is_linked_program() => {
+                                        ShaderPipeline::vulkan_global()
+                                            .map_err(|e| e.to_string())
+                                            .and_then(|p| state.compile(p, |h| m.read_blob(h)))
+                                            .map(|_| ())
+                                    }
                                     _ => Err(
                                         "non-raytracing recipe passed to iOS stage replay".into(),
                                     ),
@@ -2482,6 +2490,12 @@ fn prewarm_for_current_device_dirs_with_progress(
                     let res = match &entry.recipe {
                         PsoRecipe::Raytracing { state } => {
                             ray_link::prewarm_dispatch(state, entry.key, |h| m.read_blob(h))
+                        }
+                        PsoRecipe::Vulkan { state } if state.is_linked_program() => {
+                            ShaderPipeline::vulkan_global()
+                                .map_err(|e| e.to_string())
+                                .and_then(|p| state.compile(p, |h| m.read_blob(h)))
+                                .map(|_| ())
                         }
                         _ => Err("non-raytracing recipe passed to iOS stage replay".into()),
                     };

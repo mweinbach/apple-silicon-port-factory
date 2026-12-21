@@ -292,6 +292,22 @@ fn location(kind: &str, offset: u32, index: Option<u32>, words: Option<u32>) -> 
 fn bindings(plan: &NativeBindings) -> Value {
     match plan {
         NativeBindings::OpenGl(m) => opengl::bindings(m),
+        NativeBindings::VulkanProgram(m) => {
+            let build = m.build.as_ref().map_or(Value::Null, |b| {
+                Obj::new()
+                    .str("namespace", &b.namespace)
+                    .str("compiler", &b.compiler)
+                    .str("target", &b.target)
+                    .str("library_hash", format!("{:032x}", b.library_hash))
+                    .build()
+            });
+            Obj::new()
+                .str("kind", "vulkan_program")
+                .str("program_kind", m.kind.as_str())
+                .str("request_hash", format!("{:032x}", m.request_hash))
+                .val("build", build)
+                .build()
+        }
         NativeBindings::Vulkan(m) => {
             let build = m.build.as_ref().map_or(Value::Null, |b| {
                 Obj::new()

@@ -109,11 +109,22 @@ pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATU
     1_000_253_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES: u32 = 1_000_108_000;
 pub const VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: u32 = 1_000_127_000;
+pub const VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO: u32 = 21;
 pub const VK_STRUCTURE_TYPE_BIND_SPARSE_INFO: u32 = 7;
 pub const VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO: u32 = 1_000_085_000;
 pub const VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2: u32 = 1_000_146_002;
 pub const VK_STRUCTURE_TYPE_SPARSE_IMAGE_MEMORY_REQUIREMENTS_2: u32 = 1_000_146_004;
 pub const VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO: u32 = 1_000_156_000;
+pub const VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO: u32 = 1_000_156_001;
+pub const VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO: u32 = 1_000_156_002;
+pub const VK_STRUCTURE_TYPE_IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO: u32 = 1_000_156_003;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES: u32 = 1_000_156_004;
+pub const VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES: u32 = 1_000_156_005;
+pub const VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR: u32 = 1_000_150_015;
+pub const VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR: u32 = 1_000_150_016;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR: u32 = 1_000_347_000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR: u32 =
+    1_000_347_001;
 pub const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO: u32 = 1_000_161_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES: u32 = 1_000_161_002;
 pub const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO: u32 =
@@ -158,10 +169,18 @@ pub const VK_SHADER_STAGE_FRAGMENT_BIT: u32 = 0x0000_0010;
 pub const VK_SHADER_STAGE_COMPUTE_BIT: u32 = 0x0000_0020;
 pub const VK_SHADER_STAGE_TASK_BIT_EXT: u32 = 0x0000_0040;
 pub const VK_SHADER_STAGE_MESH_BIT_EXT: u32 = 0x0000_0080;
+pub const VK_SHADER_STAGE_RAYGEN_BIT_KHR: u32 = 0x0000_0100;
+pub const VK_SHADER_STAGE_ANY_HIT_BIT_KHR: u32 = 0x0000_0200;
+pub const VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR: u32 = 0x0000_0400;
+pub const VK_SHADER_STAGE_MISS_BIT_KHR: u32 = 0x0000_0800;
+pub const VK_SHADER_STAGE_INTERSECTION_BIT_KHR: u32 = 0x0000_1000;
+pub const VK_SHADER_STAGE_CALLABLE_BIT_KHR: u32 = 0x0000_2000;
+pub const VK_SHADER_UNUSED_KHR: u32 = !0u32;
 
 // Pipeline bind point
 pub const VK_PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
 pub const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
+pub const VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR: u32 = 1_000_165_000;
 
 // Descriptor types
 pub const VK_DESCRIPTOR_TYPE_SAMPLER: u32 = 0;
@@ -176,6 +195,7 @@ pub const VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: u32 = 10;
 pub const VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: u32 = 1_000_150_000;
 
 // Descriptor binding flags
+pub const VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT: u32 = 0x04;
 pub const VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT: u32 = 0x08;
 
 // Memory properties
@@ -201,6 +221,7 @@ pub const VK_IMAGE_CREATE_SPARSE_BINDING_BIT: u32 = 0x01;
 pub const VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT: u32 = 0x02;
 pub const VK_IMAGE_CREATE_SPARSE_ALIASED_BIT: u32 = 0x04;
 pub const VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT: u32 = 0x10;
+pub const VK_IMAGE_CREATE_DISJOINT_BIT: u32 = 0x200;
 pub const VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT: u32 = 0x01;
 pub const VK_SPARSE_MEMORY_BIND_METADATA_BIT: u32 = 0x01;
 pub const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 0x01;
@@ -215,6 +236,9 @@ pub const VK_IMAGE_TILING_LINEAR: u32 = 1;
 pub const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 0x01;
 pub const VK_IMAGE_ASPECT_DEPTH_BIT: u32 = 0x02;
 pub const VK_IMAGE_ASPECT_STENCIL_BIT: u32 = 0x04;
+pub const VK_IMAGE_ASPECT_PLANE_0_BIT: u32 = 0x10;
+pub const VK_IMAGE_ASPECT_PLANE_1_BIT: u32 = 0x20;
+pub const VK_IMAGE_ASPECT_PLANE_2_BIT: u32 = 0x40;
 
 // Dynamic state bits (internal bitmask)
 pub const DYN_VIEWPORT: u64 = 1 << 0;
@@ -238,6 +262,7 @@ pub const DYN_STENCIL_OP: u64 = 1 << 17;
 pub const DYN_POLYGON_MODE: u64 = 1 << 18;
 pub const DYN_DEPTH_CLAMP_ENABLE: u64 = 1 << 19;
 pub const DYN_DEPTH_CLIP_ENABLE: u64 = 1 << 20;
+pub const DYN_PATCH_CONTROL_POINTS: u64 = 1 << 21;
 
 pub const VK_DYNAMIC_STATE_VIEWPORT: u32 = 0;
 pub const VK_DYNAMIC_STATE_SCISSOR: u32 = 1;
@@ -330,6 +355,29 @@ pub const VK_FORMAT_FEATURE_BLIT_DST_BIT: u32 = 0x0800;
 pub const VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT: u32 = 0x1000;
 pub const VK_FORMAT_FEATURE_TRANSFER_SRC_BIT: u32 = 0x4000;
 pub const VK_FORMAT_FEATURE_TRANSFER_DST_BIT: u32 = 0x8000;
+pub const VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT: u32 = 0x0002_0000;
+pub const VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT: u32 = 0x0004_0000;
+pub const VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT: u32 =
+    0x0008_0000;
+pub const VK_FORMAT_FEATURE_DISJOINT_BIT: u32 = 0x0040_0000;
+pub const VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT: u32 = 0x0080_0000;
+
+pub const VK_FORMAT_G8B8G8R8_422_UNORM: u32 = 1_000_156_000;
+pub const VK_FORMAT_B8G8R8G8_422_UNORM: u32 = 1_000_156_001;
+pub const VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM: u32 = 1_000_156_002;
+pub const VK_FORMAT_G8_B8R8_2PLANE_420_UNORM: u32 = 1_000_156_003;
+pub const VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM: u32 = 1_000_156_004;
+pub const VK_FORMAT_G8_B8R8_2PLANE_422_UNORM: u32 = 1_000_156_005;
+pub const VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM: u32 = 1_000_156_006;
+pub const VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16: u32 = 1_000_156_013;
+pub const VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM: u32 = 1_000_156_029;
+pub const VK_FORMAT_G16_B16R16_2PLANE_420_UNORM: u32 = 1_000_156_030;
+pub const VK_FORMAT_G8_B8R8_2PLANE_444_UNORM: u32 = 1_000_330_000;
+
+pub const VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT: u32 = 1_000_377_000;
+pub const VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR: u32 = 0;
+pub const VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR: u32 = 1;
+pub const VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR: u32 = 2;
 
 #[inline]
 pub unsafe fn rd<T: Copy>(p: *const T) -> T {
@@ -2224,4 +2272,92 @@ pub struct VkCopyAccelerationStructureInfoKHR {
     pub src: u64,
     pub dst: u64,
     pub mode: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkPipelineTessellationStateCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+    pub patch_control_points: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkSamplerYcbcrConversionCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub format: u32,
+    pub ycbcr_model: u32,
+    pub ycbcr_range: u32,
+    pub components: VkComponentMapping,
+    pub x_chroma_offset: u32,
+    pub y_chroma_offset: u32,
+    pub chroma_filter: u32,
+    pub force_explicit_reconstruction: VkBool32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkSamplerYcbcrConversionInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub conversion: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkBindImagePlaneMemoryInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub plane_aspect: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkImagePlaneMemoryRequirementsInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub plane_aspect: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkRayTracingShaderGroupCreateInfoKHR {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub ty: u32,
+    pub general_shader: u32,
+    pub closest_hit_shader: u32,
+    pub any_hit_shader: u32,
+    pub intersection_shader: u32,
+    pub p_shader_group_capture_replay_handle: *const c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkRayTracingPipelineCreateInfoKHR {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+    pub stage_count: u32,
+    pub p_stages: *const VkPipelineShaderStageCreateInfo,
+    pub group_count: u32,
+    pub p_groups: *const VkRayTracingShaderGroupCreateInfoKHR,
+    pub max_pipeline_ray_recursion_depth: u32,
+    pub p_library_info: *const c_void,
+    pub p_library_interface: *const c_void,
+    pub p_dynamic_state: *const VkPipelineDynamicStateCreateInfo,
+    pub layout: u64,
+    pub base_pipeline_handle: u64,
+    pub base_pipeline_index: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VkStridedDeviceAddressRegionKHR {
+    pub device_address: u64,
+    pub stride: u64,
+    pub size: u64,
 }

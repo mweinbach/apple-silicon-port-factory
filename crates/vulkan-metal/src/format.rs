@@ -119,6 +119,155 @@ pub fn vk_format_block_info(fmt: u32) -> Option<(u32, u32, u32)> {
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct YcbcrPlane {
+    pub mtl_format: MTLPixelFormat,
+    pub bpb: u32,
+    pub div_x: u32,
+    pub div_y: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct YcbcrFormatInfo {
+    pub fmt_kind: u32,
+    pub bit_depth: u32,
+    pub sub_x: u32,
+    pub sub_y: u32,
+    pub plane_count: usize,
+    pub planes: [YcbcrPlane; 3],
+}
+
+const DUMMY_PLANE: YcbcrPlane = YcbcrPlane {
+    mtl_format: MTLPixelFormat::Invalid,
+    bpb: 0,
+    div_x: 1,
+    div_y: 1,
+};
+
+pub fn vk_ycbcr_format_info(fmt: u32) -> Option<YcbcrFormatInfo> {
+    let r8 = |dx, dy| YcbcrPlane {
+        mtl_format: MTLPixelFormat::R8Unorm,
+        bpb: 1,
+        div_x: dx,
+        div_y: dy,
+    };
+    let rg8 = |dx, dy| YcbcrPlane {
+        mtl_format: MTLPixelFormat::RG8Unorm,
+        bpb: 2,
+        div_x: dx,
+        div_y: dy,
+    };
+    let r16 = |dx, dy| YcbcrPlane {
+        mtl_format: MTLPixelFormat::R16Unorm,
+        bpb: 2,
+        div_x: dx,
+        div_y: dy,
+    };
+    let rg16 = |dx, dy| YcbcrPlane {
+        mtl_format: MTLPixelFormat::RG16Unorm,
+        bpb: 4,
+        div_x: dx,
+        div_y: dy,
+    };
+    let packed422 = YcbcrPlane {
+        mtl_format: MTLPixelFormat::RGBA8Unorm,
+        bpb: 4,
+        div_x: 2,
+        div_y: 1,
+    };
+    Some(match fmt {
+        VK_FORMAT_G8B8G8R8_422_UNORM => YcbcrFormatInfo {
+            fmt_kind: 2,
+            bit_depth: 8,
+            sub_x: 2,
+            sub_y: 1,
+            plane_count: 1,
+            planes: [packed422, DUMMY_PLANE, DUMMY_PLANE],
+        },
+        VK_FORMAT_B8G8R8G8_422_UNORM => YcbcrFormatInfo {
+            fmt_kind: 3,
+            bit_depth: 8,
+            sub_x: 2,
+            sub_y: 1,
+            plane_count: 1,
+            planes: [packed422, DUMMY_PLANE, DUMMY_PLANE],
+        },
+        VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM => YcbcrFormatInfo {
+            fmt_kind: 1,
+            bit_depth: 8,
+            sub_x: 2,
+            sub_y: 2,
+            plane_count: 3,
+            planes: [r8(1, 1), r8(2, 2), r8(2, 2)],
+        },
+        VK_FORMAT_G8_B8R8_2PLANE_420_UNORM => YcbcrFormatInfo {
+            fmt_kind: 0,
+            bit_depth: 8,
+            sub_x: 2,
+            sub_y: 2,
+            plane_count: 2,
+            planes: [r8(1, 1), rg8(2, 2), DUMMY_PLANE],
+        },
+        VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM => YcbcrFormatInfo {
+            fmt_kind: 1,
+            bit_depth: 8,
+            sub_x: 2,
+            sub_y: 1,
+            plane_count: 3,
+            planes: [r8(1, 1), r8(2, 1), r8(2, 1)],
+        },
+        VK_FORMAT_G8_B8R8_2PLANE_422_UNORM => YcbcrFormatInfo {
+            fmt_kind: 0,
+            bit_depth: 8,
+            sub_x: 2,
+            sub_y: 1,
+            plane_count: 2,
+            planes: [r8(1, 1), rg8(2, 1), DUMMY_PLANE],
+        },
+        VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM => YcbcrFormatInfo {
+            fmt_kind: 1,
+            bit_depth: 8,
+            sub_x: 1,
+            sub_y: 1,
+            plane_count: 3,
+            planes: [r8(1, 1), r8(1, 1), r8(1, 1)],
+        },
+        VK_FORMAT_G8_B8R8_2PLANE_444_UNORM => YcbcrFormatInfo {
+            fmt_kind: 0,
+            bit_depth: 8,
+            sub_x: 1,
+            sub_y: 1,
+            plane_count: 2,
+            planes: [r8(1, 1), rg8(1, 1), DUMMY_PLANE],
+        },
+        VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 => YcbcrFormatInfo {
+            fmt_kind: 0,
+            bit_depth: 10,
+            sub_x: 2,
+            sub_y: 2,
+            plane_count: 2,
+            planes: [r16(1, 1), rg16(2, 2), DUMMY_PLANE],
+        },
+        VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM => YcbcrFormatInfo {
+            fmt_kind: 1,
+            bit_depth: 16,
+            sub_x: 2,
+            sub_y: 2,
+            plane_count: 3,
+            planes: [r16(1, 1), r16(2, 2), r16(2, 2)],
+        },
+        VK_FORMAT_G16_B16R16_2PLANE_420_UNORM => YcbcrFormatInfo {
+            fmt_kind: 0,
+            bit_depth: 16,
+            sub_x: 2,
+            sub_y: 2,
+            plane_count: 2,
+            planes: [r16(1, 1), rg16(2, 2), DUMMY_PLANE],
+        },
+        _ => return None,
+    })
+}
+
 pub fn vk_is_depth_format(fmt: u32) -> bool {
     matches!(fmt, 124 | 126 | 129 | 130)
 }
@@ -227,6 +376,24 @@ pub fn vk_format_to_mtl_vertex(fmt: u32) -> Option<MTLVertexFormat> {
 pub fn vk_format_properties(dev: &Device, fmt: u32) -> VkFormatProperties {
     let mut optimal = 0u32;
     let mut linear = 0u32;
+    if let Some(yi) = vk_ycbcr_format_info(fmt) {
+        let mut feat = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT
+            | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+            | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
+            | VK_FORMAT_FEATURE_TRANSFER_DST_BIT
+            | VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT
+            | VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT
+            | VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT
+            | VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT;
+        if yi.plane_count > 1 {
+            feat |= VK_FORMAT_FEATURE_DISJOINT_BIT;
+        }
+        return VkFormatProperties {
+            linear_tiling_features: feat,
+            optimal_tiling_features: feat,
+            buffer_features: 0,
+        };
+    }
     if let Some(_pf) = vk_format_to_mtl(fmt) {
         if vk_is_compressed(fmt) {
             let bc = (131..=146).contains(&fmt);

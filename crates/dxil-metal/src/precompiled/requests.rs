@@ -265,11 +265,9 @@ pub(super) fn check_vulkan_link(
     bundle: &Bundle,
     state: &crate::pso_manifest::VulkanRecipe,
 ) -> io::Result<Vec<u128>> {
-    let mut shaders = Vec::new();
-    for (stage, sref) in state.stage_refs() {
-        let opts = sref.options().map_err(invalid)?;
-        let key =
-            crate::spirv_metal::vulkan::request_key(&bundle.namespace, sref.spirv_hash, stage, &opts);
+    let expected_keys = state.artifact_keys(&bundle.namespace).map_err(invalid)?;
+    let mut shaders = Vec::with_capacity(expected_keys.len());
+    for &key in &expected_keys {
         let file = native_sm13::artifact_path(&bundle.namespace, key);
         let data = read_regular_file_nofollow(&bundle.root, &file)
             .map_err(|e| invalid(format!("{}: {e}", file.display())))?;
@@ -278,7 +276,7 @@ pub(super) fn check_vulkan_link(
     state
         .validate_prepared(&shaders.iter().collect::<Vec<_>>())
         .map_err(invalid)?;
-    Ok(shaders.iter().map(|s| s.key).collect())
+    Ok(expected_keys)
 }
 
 /// Direct3D policy alone cannot admit Naga. Only a validated OpenGL artifact
@@ -311,6 +309,18 @@ pub(super) fn check_producer(
                         .build
                         .as_ref()
                         .ok_or_else(|| invalid("missing Vulkan build"))?;
+                    (
+                        &b.namespace,
+                        crate::native::parse_target(&b.target).map_err(io::Error::other)?,
+                    )
+                }
+                Some(crate::native::NativeBindings::VulkanProgram(_)) => {
+                    let meta = crate::spirv_metal::vulkan::validate_program_artifact(shader)
+                        .map_err(io::Error::other)?;
+                    let b = meta
+                        .build
+                        .as_ref()
+                        .ok_or_else(|| invalid("missing Vulkan program build"))?;
                     (
                         &b.namespace,
                         crate::native::parse_target(&b.target).map_err(io::Error::other)?,

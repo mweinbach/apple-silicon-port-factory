@@ -20,6 +20,16 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "vulkan_program.rs"]
+mod program;
+
+pub use program::{
+    program_key, validate_program_artifact, ProgramMetadata, TessVertexInterface,
+    TessVsInputField, TessVsResource, VulkanProgramKind, TESS_VS_IN_SLOT, TESS_VS_OUT_SLOT,
+    TESS_VS_PARAMS_SLOT,
+};
+pub(crate) use program::{compile_program_in_namespace, ProgramStageInput};
+
 /// Reserved Metal buffer slot for Vulkan push constants.
 pub const PUSH_CONSTANT_BUFFER: u8 = 30;
 /// Reserved Metal buffer slot for Naga's runtime-array byte-length table.
@@ -1064,55 +1074,98 @@ fn translate_mesh_stage(
         entry: &opts.entry,
         specialization: &opts.specialization,
     };
-    let translated = mesh::translate(&[input]).map_err(|e| match e {
-        Failure::Invalid(s) => invalid(s),
-        Failure::Unsupported(s) | Failure::Compiler(s) => decline(s),
-    })?;
-    let func = translated
-        .functions
-        .first()
-        .ok_or_else(|| invalid("mesh translator returned no entry function"))?;
-    let iface = mesh::Interface::read(&translated.interface, &translated.functions)
-        .map_err(|e| invalid(e.to_string()))?;
-    let si = iface
-        .stages
-        .first()
-        .ok_or_else(|| invalid("mesh interface missing stage"))?;
-    if si.sizes_buffer.is_some_and(|s| s != SIZES_BUFFER) {
-        return Err(decline("mesh sizes buffer overflowed reserved slot"));
+    let translated = mesh::translate_vulkan_stage(input, PUSH_CONSTANT_BUFFER, SIZES_BUFFER, 1024)
+        .map_err(|e| match e {
+            Failure::Invalid(s) => invalid(s),
+            Failure::Unsupported(s) | Failure::Compiler(s) => decline(s),
+        })?;
+    let plan = &translated.plan;
+    if plan
+        .push_constants
+        .is_some_and(|p| p.buffer != PUSH_CONSTANT_BUFFER)
+        || plan.sizes_buffer.is_some_and(|s| s != SIZES_BUFFER)
+    {
+        return Err(decline("mesh push constants or sizes buffer overflowed reserved slot"));
     }
-    let mut resources = Vec::with_capacity(si.buffers.len());
+    let mut merged: BTreeMap<(u32, u32), ResourceBinding> = BTreeMap::new();
     let mut max_buffer_slot: Option<u8> = None;
-    for b in &si.buffers {
-        if b.metal_slot >= MAX_GENERAL_BUFFERS {
-            return Err(decline("mesh shader exceeds 29 descriptor buffer slots"));
+    for r in &plan.resources {
+        let key = (r.source.space, r.source.slot);
+        let writable = r.access.intersects(ResourceAccess::WRITE | ResourceAccess::ATOMIC);
+        let min_bytes = u32::try_from(r.source.size_bytes)
+            .map_err(|_| decline("mesh resource block exceeds 4 GiB"))?;
+        match r.slot {
+            MetalSlot::Buffer(idx) => {
+                if idx >= MAX_GENERAL_BUFFERS {
+                    return Err(decline("mesh shader exceeds 29 descriptor buffer slots"));
+                }
+                max_buffer_slot = Some(max_buffer_slot.map_or(idx, |m| m.max(idx)));
+                merged.insert(
+                    key,
+                    ResourceBinding {
+                        set: key.0,
+                        binding: key.1,
+                        kind: ResourceKind::Buffer,
+                        slot: idx,
+                        sampler_slot: None,
+                        writable,
+                        min_bytes,
+                        size_index: r.runtime_array.map(|a| a.size_index),
+                    },
+                );
+            }
+            MetalSlot::Texture(idx) => {
+                if let Some(existing) = merged.get_mut(&key) {
+                    if r.combined && existing.kind == ResourceKind::Sampler {
+                        existing.sampler_slot = Some(existing.slot);
+                        existing.slot = idx;
+                        existing.kind = ResourceKind::CombinedImageSampler;
+                        existing.writable |= writable;
+                        continue;
+                    }
+                    return Err(decline("conflicting Vulkan mesh texture binding"));
+                }
+                merged.insert(
+                    key,
+                    ResourceBinding {
+                        set: key.0,
+                        binding: key.1,
+                        kind: ResourceKind::Texture,
+                        slot: idx,
+                        sampler_slot: None,
+                        writable,
+                        min_bytes: 0,
+                        size_index: None,
+                    },
+                );
+            }
+            MetalSlot::Sampler(idx) => {
+                if let Some(existing) = merged.get_mut(&key) {
+                    if r.combined && existing.kind == ResourceKind::Texture {
+                        existing.sampler_slot = Some(idx);
+                        existing.kind = ResourceKind::CombinedImageSampler;
+                        continue;
+                    }
+                    return Err(decline("conflicting Vulkan mesh sampler binding"));
+                }
+                merged.insert(
+                    key,
+                    ResourceBinding {
+                        set: key.0,
+                        binding: key.1,
+                        kind: ResourceKind::Sampler,
+                        slot: idx,
+                        sampler_slot: None,
+                        writable: false,
+                        min_bytes: 0,
+                        size_index: None,
+                    },
+                );
+            }
         }
-        max_buffer_slot = Some(max_buffer_slot.map_or(b.metal_slot, |m| m.max(b.metal_slot)));
-        resources.push(ResourceBinding {
-            set: b.set,
-            binding: b.binding,
-            kind: ResourceKind::Buffer,
-            slot: b.metal_slot,
-            sampler_slot: None,
-            writable: b.write,
-            min_bytes: b.minimum_bytes,
-            size_index: b.size_word,
-        });
     }
-    resources.sort_by_key(|r| (r.set, r.binding));
-    let workgroup_size = si
-        .threads
-        .ok_or_else(|| invalid("mesh/task stage missing workgroup size"))?;
-    let payload_bytes = si.payload.as_ref().map_or(0, |p| p.allocation_bytes);
-    let task_payload_bytes = if stage == ShaderStage::Amplification {
-        si.payload
-            .as_ref()
-            .map(|p| p.allocation_bytes)
-            .unwrap_or(si.object_grid_scratch_bytes)
-    } else {
-        0
-    };
-    let threadgroup: Vec<(u8, u32)> = si
+    let workgroup_size = translated.threads;
+    let threadgroup: Vec<(u8, u32)> = translated
         .object_threadgroup_lengths
         .iter()
         .enumerate()
@@ -1121,28 +1174,24 @@ fn translate_mesh_stage(
     let info = if stage == ShaderStage::Amplification {
         crate::StageInfo::Amplification {
             threadgroup_size: workgroup_size,
-            max_payload_size_in_bytes: task_payload_bytes,
+            max_payload_size_in_bytes: translated.task_payload_bytes,
         }
     } else {
-        let mo = si
-            .mesh_output
-            .as_ref()
-            .ok_or_else(|| invalid("mesh interface missing mesh_output"))?;
-        let primitive_topology = match mo.topology {
+        let primitive_topology = match translated.topology.unwrap_or(mesh::Topology::Triangles) {
             mesh::Topology::Points => 0,
             mesh::Topology::Lines => 1,
             mesh::Topology::Triangles => 2,
         };
         crate::StageInfo::Mesh {
-            max_vertex_output_count: mo.max_vertices,
-            max_primitive_output_count: mo.max_primitives,
+            max_vertex_output_count: translated.max_vertices,
+            max_primitive_output_count: translated.max_primitives,
             primitive_topology,
-            max_payload_size_in_bytes: payload_bytes,
+            max_payload_size_in_bytes: translated.payload_bytes,
             threadgroup_size: workgroup_size,
         }
     };
     let original_hash = hash128(spirv);
-    let mut kh = KeyHasher::new("dxil-metal/vulkan-mesh/v1");
+    let mut kh = KeyHasher::new("dxil-metal/vulkan-mesh/v2");
     kh.u32(stage.to_raw())
         .u128(original_hash)
         .bytes(opts.entry.as_bytes())
@@ -1157,12 +1206,12 @@ fn translate_mesh_stage(
         entry: opts.entry.clone(),
         specialization: opts.specialization.clone(),
         flags: opts.flags(),
-        resources,
-        push_constant_size: None,
-        sizes_words: si.sizes_words,
+        resources: merged.into_values().collect(),
+        push_constant_size: plan.push_constants.map(|p| p.size),
+        sizes_words: plan.sizes_word_count,
         threadgroup,
         workgroup_size,
-        task_payload_bytes,
+        task_payload_bytes: translated.task_payload_bytes,
         used_vertex_locations: Vec::new(),
         max_buffer_slot,
         physical_storage_buffer: false,
@@ -1174,10 +1223,10 @@ fn translate_mesh_stage(
     let shader = ShaderTranslation::from_program(
         translated.msl,
         opts.entry.clone(),
-        func.name.clone(),
+        translated.function_name,
         stage,
         info,
-        r#"{"schema":"vulkan-mesh/v1"}"#.to_owned(),
+        r#"{"schema":"vulkan-mesh/v2"}"#.to_owned(),
         msl,
         kh.finish(),
     );

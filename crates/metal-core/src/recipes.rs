@@ -62,7 +62,7 @@ pub struct OpenGlHooks {
 #[derive(Clone, Copy)]
 pub struct VulkanHooks {
     pub expected_key:
-        fn(&VulkanRecipe, &[&CompiledShader]) -> Result<ExpectedCacheKey, String>,
+        fn(&VulkanRecipe, &[&CompiledShader]) -> Result<Vec<ExpectedCacheKey>, String>,
     pub replay: fn(&PipelineCache, &VulkanRecipe, &[&CompiledShader]) -> Result<(), String>,
 }
 

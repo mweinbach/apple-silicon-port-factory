@@ -80,4 +80,67 @@ impl ShaderPipeline {
         }
         Ok(shader)
     }
+
+    pub(crate) fn compile_vulkan_program(
+        &self,
+        kind: vk::VulkanProgramKind,
+        request_hash: u128,
+        stages: &[vk::ProgramStageInput<'_>],
+        ray_groups: Option<&crate::vulkan_shader::program::ray::Groups>,
+    ) -> Result<Arc<CompiledShader>, Error> {
+        let ns = self.converter_fingerprint();
+        let key = vk::program_key(ns, kind, request_hash);
+        let read_only = source_compilation_disabled() || self.backend() == BackendKind::CacheOnly;
+        let shader = if read_only {
+            self.cache
+                .lookup_exact(key, self.backend() == BackendKind::CacheOnly)
+                .map_err(|e| {
+                    Error::Io(format!(
+                        "Vulkan program {} cache-only lookup {key:032x} in {ns} failed. {e}",
+                        kind.as_str()
+                    ))
+                })?
+        } else {
+            if self.policy() == CompilerPolicy::Msc {
+                return Err(Error::Unsupported(
+                    "Native Vulkan compilation requires PORT_SHADER_COMPILER=native or prefer-native"
+                        .into(),
+                ));
+            }
+            self.cache.get_or_compile(key, || match &self.backend {
+                Backend::InProcess(c) => vk::compile_program_in_namespace(
+                    ns,
+                    kind,
+                    request_hash,
+                    stages,
+                    ray_groups,
+                    c.native_tools()?,
+                ),
+                Backend::Helper(c) => {
+                    c.compile_vulkan_program(kind, request_hash, stages, ray_groups, key)
+                }
+                Backend::CacheOnly => unreachable!(),
+            })?
+        };
+        let m = vk::validate_program_artifact(&shader)?;
+        if m.kind != kind || m.request_hash != request_hash {
+            return Err(Error::Io(format!(
+                "incompatible Vulkan program artifact for {key:032x}"
+            )));
+        }
+        if read_only && std::env::var_os("PORT_SHADER_TARGET").is_some() {
+            let requested = crate::native::native_target()?;
+            let build = m
+                .build
+                .as_ref()
+                .expect("validate_program_artifact checked the build");
+            let recorded = crate::native::parse_target(&build.target)?;
+            if recorded != requested {
+                return Err(Error::Io(format!(
+                    "Vulkan program deployment {recorded:?} differs from requested {requested:?}"
+                )));
+            }
+        }
+        Ok(shader)
+    }
 }

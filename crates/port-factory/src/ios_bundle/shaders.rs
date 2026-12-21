@@ -211,6 +211,17 @@ fn export_recipes(
                 }
             }
             PsoRecipe::Vulkan { state } => {
+                if state.is_linked_program() {
+                    for h in entry.recipe.blob_hashes() {
+                        let bytes = read(h)?;
+                        write_atomic_once(&blob_path(ray_dir, h), &bytes)
+                            .map_err(anyhow::Error::msg)?;
+                    }
+                    ray_frames.extend_from_slice(&encode_framed_payload(&encode_recipe(
+                        &entry.recipe,
+                    )));
+                    ray_recipes += 1;
+                }
                 for stage in state.entries() {
                     stages.record_portable(&stage, &read(stage.dxil_hash)?)?;
                 }

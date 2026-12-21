@@ -65,6 +65,7 @@ const OPENGL_V1: u8 = 14;
 const DXIL_INDEXED_DRAW: u8 = 15;
 const VULKAN_V1: u8 = 16;
 const VULKAN_V2: u8 = 17;
+const VULKAN_PROGRAM_V1: u8 = 18;
 // Wrap an ordinary plan with a separate stream of sampler links. The
 // image kind also has to opt in, so adding or losing a header cannot
 // silently promote a legacy library. Keep all existing row widths.
@@ -302,6 +303,7 @@ pub(super) fn put(w: &mut Writer, stage: ShaderStage, bindings: &NativeBindings)
                 meta.encode(w.u8(VULKAN_V1));
             }
         }
+        NativeBindings::VulkanProgram(meta) => meta.encode(w.u8(VULKAN_PROGRAM_V1)),
         NativeBindings::Dxil(entries) => {
             let floor_stage = floor_stage(stage, entries);
             let mut links = Writer::default();
@@ -951,6 +953,11 @@ pub(super) fn get(
     if matches!(tag, VULKAN_V1 | VULKAN_V2) && producer == ShaderProducer::Naga {
         return crate::spirv_metal::vulkan::StageMetadata::decode_version(r, stage, tag == VULKAN_V2)
             .map(Box::new).map(NativeBindings::Vulkan);
+    }
+    if tag == VULKAN_PROGRAM_V1 && producer == ShaderProducer::Naga {
+        return crate::spirv_metal::vulkan::ProgramMetadata::decode(r)
+            .map(Box::new)
+            .map(NativeBindings::VulkanProgram);
     }
     let wrapper = (matches!(
         tag,

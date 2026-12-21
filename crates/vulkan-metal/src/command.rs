@@ -7,26 +7,35 @@
 //! with a single shared bump-allocated scratch buffer for push constants, runtime
 //! array size tables, and `vkCmdUpdateBuffer`.
 
-use crate::blit::{self, BlitParams, SampleKind, SrcDim};
+use crate::blit::{
+    self, struct_bytes, BlitParams, ClampMeshIndirectParams, PatchRayIndirectParams,
+    RtInstancesParams, SampleKind, SrcDim, UnpackAttr, UnpackVertsParams, YcbcrParams,
+};
 use crate::descriptor::{DescriptorValue, VkDescriptorSetObj};
 use crate::format::*;
 use crate::pipeline::{
     ComputePipelineData, DepthStencilCfg, GraphicsPipelineData, GraphicsRasterState,
     MeshPipelineData, VkFramebufferObj, VkPipelineObj, VkRenderPassObj,
 };
+use crate::programs::{self, GeometryPipelineData, RayTracingPipelineData, TessellationPipelineData, RAY_GROUP_HANDLE_SIZE, RAY_HANDLE_MAGIC};
 use crate::query::{QueryBacking, VkQueryPoolObj};
-use crate::raytracing::{self, RecordedAsBuild, VkAccelerationStructureObj};
+use crate::raytracing::{self, PreparedBuild, RecordedAsBuild, VkAccelerationStructureObj};
 use crate::resource::{VkBufferObj, VkImageObj, VkImageViewObj, VkSamplerObj};
 use crate::sync::VkEventObj;
 use crate::vk::*;
+use dxil_metal::pso_manifest::{VulkanVertexAttr, VulkanVertexBinding};
 use dxil_metal::spirv_metal::extensions::arrays;
-use dxil_metal::spirv_metal::vulkan::{self as vk_shader, ResourceKind, StageMetadata};
+use dxil_metal::spirv_metal::vulkan::{
+    self as vk_shader, ResourceKind, StageMetadata, TESS_VS_IN_SLOT, TESS_VS_OUT_SLOT,
+    TESS_VS_PARAMS_SLOT,
+};
+use dxil_metal::vulkan_shader::program::{geometry as vk_geom, ray as vk_ray, tessellation as vk_tess};
 use metal_core::Device;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSRange;
 use objc2_metal::*;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 pub struct VkCommandPoolObj;
@@ -111,6 +120,7 @@ pub enum Cmd {
     },
     SetBlendConstants([f32; 4]),
     SetRasterizerDiscard(bool),
+    SetPatchControlPoints(u32),
     SetPolygonMode(u32),
     SetDepthClampEnable(bool),
     SetDepthClipEnable(bool),
@@ -194,6 +204,24 @@ pub enum Cmd {
     DispatchIndirect {
         buffer: Arc<VkBufferObj>,
         offset: u64,
+    },
+    TraceRays {
+        rgen: VkStridedDeviceAddressRegionKHR,
+        miss: VkStridedDeviceAddressRegionKHR,
+        hit: VkStridedDeviceAddressRegionKHR,
+        call: VkStridedDeviceAddressRegionKHR,
+        w: u32,
+        h: u32,
+        d: u32,
+        buffers: Vec<Arc<VkBufferObj>>,
+    },
+    TraceRaysIndirect {
+        rgen: VkStridedDeviceAddressRegionKHR,
+        miss: VkStridedDeviceAddressRegionKHR,
+        hit: VkStridedDeviceAddressRegionKHR,
+        call: VkStridedDeviceAddressRegionKHR,
+        indirect_addr: u64,
+        buffers: Vec<Arc<VkBufferObj>>,
     },
     CopyBuffer {
         src: Arc<VkBufferObj>,
@@ -409,6 +437,50 @@ impl<'a> UploadScratch<'a> {
         Ok(buf.gpuAddress().wrapping_add(off as u64))
     }
 
+    fn alloc_zeroed_buf(
+        &mut self,
+        len: usize,
+    ) -> Result<(Retained<ProtocolObject<dyn MTLBuffer>>, usize), String> {
+        let len = len.max(4);
+        let aligned = len.next_multiple_of(256);
+        let need_new = match &self.cur {
+            Some((buf, used)) => *used + aligned > buf.length(),
+            None => true,
+        };
+        if need_new {
+            let cap = aligned.max(64 * 1024);
+            let buf = self
+                .dev
+                .dev
+                .newBufferWithLength_options(cap, MTLResourceOptions::StorageModeShared)
+                .ok_or("failed to allocate Vulkan upload scratch buffer")?;
+            let rset = self.ensure_residency()?;
+            rset.addAllocation(ProtocolObject::from_ref(&*buf));
+            self.keep.scratch.push(buf.clone());
+            self.cur = Some((buf, 0));
+        }
+        let (buf, used) = self.cur.as_mut().unwrap();
+        let off = *used;
+        *used += aligned;
+        unsafe {
+            std::ptr::write_bytes((buf.contents().as_ptr() as *mut u8).add(off), 0, len);
+        }
+        Ok((buf.clone(), off))
+    }
+
+    fn alloc_zeroed(&mut self, len: usize) -> Result<u64, String> {
+        let (buf, off) = self.alloc_zeroed_buf(len)?;
+        Ok(buf.gpuAddress().wrapping_add(off as u64))
+    }
+
+    fn take_for_flush(&mut self) -> Option<Retained<ProtocolObject<dyn MTLResidencySet>>> {
+        self.cur = None;
+        self.residency.take().map(|r| {
+            r.commit();
+            r
+        })
+    }
+
     fn finish(self) -> Option<Retained<ProtocolObject<dyn MTLResidencySet>>> {
         if let Some(r) = self.residency {
             r.commit();
@@ -438,6 +510,26 @@ struct ActiveRenderPass {
     clears: Vec<ClearVal>,
 }
 
+#[derive(Clone)]
+enum SavedRenderTarget {
+    Subpass {
+        render_pass: Arc<VkRenderPassObj>,
+        framebuffer: Arc<VkFramebufferObj>,
+        subpass: usize,
+        force_store: bool,
+        occ: Option<(Arc<VkQueryPoolObj>, u32)>,
+    },
+    Dynamic {
+        render_area: VkRect2D,
+        layer_count: u32,
+        colors: Vec<DynAttachment>,
+        depth: Option<DynAttachment>,
+        stencil: Option<DynAttachment>,
+        force_store: bool,
+        occ: Option<(Arc<VkQueryPoolObj>, u32)>,
+    },
+}
+
 struct DynamicState {
     viewports: Vec<VkViewport>,
     scissors: Vec<VkRect2D>,
@@ -454,6 +546,7 @@ struct DynamicState {
     stencil_ref_back: Option<u32>,
     blend_constants: Option<[f32; 4]>,
     rasterizer_discard: Option<bool>,
+    patch_control_points: Option<u32>,
     polygon_mode: Option<u32>,
     depth_clamp: Option<bool>,
     depth_clip: Option<bool>,
@@ -481,6 +574,7 @@ impl Default for DynamicState {
             stencil_ref_back: None,
             blend_constants: None,
             rasterizer_discard: None,
+            patch_control_points: None,
             polygon_mode: None,
             depth_clamp: None,
             depth_clip: None,
@@ -498,21 +592,40 @@ enum ActiveEncoder {
     Render(Retained<ProtocolObject<dyn MTL4RenderCommandEncoder>>, u32, u32),
 }
 
+/// Queue-owned synchronization bridge that flushes the active `MTL4CommandBuffer`,
+/// executes a Metal 3 `MTLCommandBuffer` (for fixed-function patch tessellation,
+/// which has no `MTL4` encoder API) gated by `MTLSharedEvent`, and begins a fresh
+/// `MTL4CommandBuffer`.
+pub trait Mtl3Bridge {
+    fn flush_and_run_mtl3(
+        &mut self,
+        cb: &mut Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+        scratch_residency: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
+        keep: &mut SubmissionKeepAlive,
+        run: &mut dyn FnMut(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), String>,
+    ) -> Result<(), String>;
+}
+
 struct Encoder<'a> {
     dev: &'static Device,
-    cb: &'a ProtocolObject<dyn MTL4CommandBuffer>,
+    cb: &'a mut Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+    bridge: &'a mut dyn Mtl3Bridge,
     scratch: UploadScratch<'a>,
     enc: ActiveEncoder,
     pending_queue_barrier: bool,
     compute_pipe: Option<Arc<VkPipelineObj>>,
     graphics_pipe: Option<Arc<VkPipelineObj>>,
+    ray_tracing_pipe: Option<Arc<VkPipelineObj>>,
     compute_desc: DescriptorBindState,
     graphics_desc: DescriptorBindState,
+    ray_tracing_desc: DescriptorBindState,
     push_constants: [u8; 4096],
     vertex_buffers: HashMap<u32, (Arc<VkBufferObj>, u64)>,
     index_buffer: Option<(Arc<VkBufferObj>, u64, u32)>,
     dyn_state: DynamicState,
     active_rp: Option<ActiveRenderPass>,
+    saved_render: Option<SavedRenderTarget>,
+    paused_render: bool,
     has_depth_att: bool,
     has_stencil_att: bool,
     active_vis_chunk: Option<(usize, usize)>,
@@ -520,6 +633,7 @@ struct Encoder<'a> {
     render_ts_count: u32,
     pending_ts_resolves: Vec<(Arc<VkQueryPoolObj>, u32)>,
     pending_avail: Vec<(Arc<VkQueryPoolObj>, u32)>,
+    resolved_ycbcr: HashSet<usize>,
 }
 
 const COMPUTE_STAGES: MTLStages = MTLStages::Dispatch
@@ -557,7 +671,348 @@ fn find_first_occlusion_query(cmds: &[Cmd], stop_at_next_subpass: bool) -> Optio
     None
 }
 
+fn pass_may_pause(cmds: &[Cmd], stop_at_next_subpass: bool) -> bool {
+    for c in cmds {
+        match c {
+            Cmd::DrawMeshTasksIndirectCount { .. } => return true,
+            Cmd::BindPipeline { pipeline, .. }
+                if !matches!(
+                    **pipeline,
+                    VkPipelineObj::Compute(_) | VkPipelineObj::Graphics(_) | VkPipelineObj::Mesh(_)
+                ) =>
+            {
+                return true;
+            }
+            Cmd::BindDescriptorSets { sets, .. } => {
+                if sets.iter().any(|s| {
+                    s.entries
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .any(|v| matches!(v, DescriptorValue::Image { view: Some(iv), .. } if iv.ycbcr.is_some()))
+                }) {
+                    return true;
+                }
+            }
+            Cmd::EndRenderPass | Cmd::EndRendering => break,
+            Cmd::NextSubpass if stop_at_next_subpass => break,
+            Cmd::ExecuteCommands(lists) => {
+                if lists.iter().any(|sub| pass_may_pause(sub, false)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn effective_store_action(
+    tex: &ProtocolObject<dyn MTLTexture>,
+    store_op: u32,
+    has_resolve: bool,
+    force_store: bool,
+) -> MTLStoreAction {
+    let can_store = tex.storageMode() != MTLStorageMode::Memoryless;
+    if has_resolve {
+        if store_op == 0 || (force_store && can_store) {
+            MTLStoreAction::StoreAndMultisampleResolve
+        } else {
+            MTLStoreAction::MultisampleResolve
+        }
+    } else if force_store && can_store {
+        MTLStoreAction::Store
+    } else {
+        vk_store_op(store_op)
+    }
+}
+
 impl<'a> Encoder<'a> {
+    fn pause_render_encoder(&mut self) {
+        if matches!(self.enc, ActiveEncoder::Render(..)) && self.saved_render.is_some() {
+            self.end_encoder();
+            self.paused_render = true;
+        }
+    }
+
+    fn resume_render_encoder(&mut self) -> Result<(), String> {
+        if !self.paused_render {
+            return Ok(());
+        }
+        self.paused_render = false;
+        let Some(saved) = self.saved_render.clone() else {
+            return Ok(());
+        };
+        match saved {
+            SavedRenderTarget::Subpass {
+                render_pass,
+                framebuffer,
+                subpass,
+                force_store,
+                occ,
+            } => self.open_render_subpass(
+                &render_pass,
+                &framebuffer,
+                subpass,
+                &[],
+                occ,
+                true,
+                force_store,
+            ),
+            SavedRenderTarget::Dynamic {
+                render_area,
+                layer_count,
+                colors,
+                depth,
+                stencil,
+                force_store,
+                occ,
+            } => self.open_dynamic_rendering(
+                render_area,
+                layer_count,
+                &colors,
+                depth.as_ref(),
+                stencil.as_ref(),
+                occ,
+                true,
+                force_store,
+            ),
+        }
+    }
+
+    fn desc_state(&self, bind_point: u32) -> &DescriptorBindState {
+        match bind_point {
+            VK_PIPELINE_BIND_POINT_COMPUTE => &self.compute_desc,
+            VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR => &self.ray_tracing_desc,
+            _ => &self.graphics_desc,
+        }
+    }
+
+    fn ensure_ycbcr_for_desc(&mut self, bind_point: u32) -> Result<(), String> {
+        let desc_state = self.desc_state(bind_point);
+        let mut todo: Vec<Arc<VkImageViewObj>> = Vec::new();
+        for bs in desc_state.sets.values() {
+            for val in bs.entries.values() {
+                if let DescriptorValue::Image { view: Some(v), .. } = val {
+                    let key = Arc::as_ptr(v) as usize;
+                    if v.needs_ycbcr_resolve() && !self.resolved_ycbcr.contains(&key) {
+                        if !todo.iter().any(|t| Arc::ptr_eq(t, v)) {
+                            todo.push(Arc::clone(v));
+                        }
+                    }
+                }
+            }
+        }
+        if todo.is_empty() {
+            return Ok(());
+        }
+        let was_render = matches!(self.enc, ActiveEncoder::Render(..));
+        if was_render {
+            self.pause_render_encoder();
+        }
+        let was_compute = matches!(self.enc, ActiveEncoder::Compute(_));
+        self.ensure_compute()?;
+        if was_compute {
+            let ActiveEncoder::Compute(ref e) = self.enc else {
+                unreachable!();
+            };
+            e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                COMPUTE_STAGES,
+                MTLStages::Dispatch,
+                MTL4VisibilityOptions::Device,
+            );
+        }
+        let pso = blit::compute_pipeline_for(self.dev, "vk_ycbcr_to_rgba")?;
+        let slice_view = |tex: &Retained<ProtocolObject<dyn MTLTexture>>,
+                          mip: u32,
+                          layer: u32|
+         -> Result<Retained<ProtocolObject<dyn MTLTexture>>, String> {
+            if tex.textureType() == MTLTextureType::Type2D
+                && tex.mipmapLevelCount() == 1
+                && mip == 0
+                && layer == 0
+            {
+                return Ok(tex.clone());
+            }
+            unsafe {
+                tex.newTextureViewWithPixelFormat_textureType_levels_slices(
+                    tex.pixelFormat(),
+                    MTLTextureType::Type2D,
+                    NSRange {
+                        location: mip as usize,
+                        length: 1,
+                    },
+                    NSRange {
+                        location: layer as usize,
+                        length: 1,
+                    },
+                )
+            }
+            .ok_or_else(|| "failed to create 2D slice view for YCbCr resolve".into())
+        };
+        for v in todo {
+            let Some(ref conv) = v.ycbcr else { continue };
+            let p0_base = v.image.plane_mtl(0).ok_or("missing YCbCr plane 0")?;
+            let p1_base = if conv.info.plane_count >= 2 {
+                v.image.plane_mtl(1).ok_or("missing YCbCr plane 1")?
+            } else {
+                p0_base
+            };
+            let p2_base = if conv.info.plane_count >= 3 {
+                v.image.plane_mtl(2).ok_or("missing YCbCr plane 2")?
+            } else {
+                p1_base
+            };
+            for m in 0..v.level_count {
+                let src_mip = v.base_mip + m;
+                let w = (v.image.extent.width >> src_mip).max(1);
+                let h = (v.image.extent.height >> src_mip).max(1);
+                for l in 0..v.layer_count {
+                    let src_layer = v.base_layer + l;
+                    let t0 = slice_view(p0_base, src_mip, src_layer)?;
+                    let t1 = slice_view(p1_base, src_mip, src_layer)?;
+                    let t2 = slice_view(p2_base, src_mip, src_layer)?;
+                    let td = slice_view(&v.texture, m, l)?;
+                    for (sub, base) in [
+                        (&t0, p0_base),
+                        (&t1, p1_base),
+                        (&t2, p2_base),
+                        (&td, &v.texture),
+                    ] {
+                        if !std::ptr::eq(Retained::as_ptr(sub), Retained::as_ptr(base)) {
+                            let rset = self.scratch.ensure_residency()?;
+                            rset.addAllocation(ProtocolObject::from_ref(&**sub));
+                            self.scratch.keep.temp_textures.push(sub.clone());
+                        }
+                    }
+                    let params = YcbcrParams {
+                        width: w,
+                        height: h,
+                        fmt_kind: conv.info.fmt_kind,
+                        bit_depth: conv.info.bit_depth,
+                        model: conv.ycbcr_model,
+                        range: conv.ycbcr_range,
+                        sub_x: conv.info.sub_x,
+                        sub_y: conv.info.sub_y,
+                        x_off: conv.x_chroma_offset,
+                        y_off: conv.y_chroma_offset,
+                        chroma_filter: conv.chroma_filter,
+                        _pad: 0,
+                        swizzle: conv.components,
+                    };
+                    let addr = self.scratch.alloc_addr(struct_bytes(&params))?;
+                    let atd = MTL4ArgumentTableDescriptor::new();
+                    atd.setInitializeBindings(true);
+                    atd.setMaxBufferBindCount(1);
+                    atd.setMaxTextureBindCount(4);
+                    let table = self
+                        .dev
+                        .dev
+                        .newArgumentTableWithDescriptor_error(&atd)
+                        .map_err(|e| format!("YCbCr argument table: {e}"))?;
+                    unsafe {
+                        table.setAddress_atIndex(addr, 0);
+                        table.setTexture_atIndex(t0.gpuResourceID(), 0);
+                        table.setTexture_atIndex(t1.gpuResourceID(), 1);
+                        table.setTexture_atIndex(t2.gpuResourceID(), 2);
+                        table.setTexture_atIndex(td.gpuResourceID(), 3);
+                    }
+                    let ActiveEncoder::Compute(ref e) = self.enc else {
+                        unreachable!();
+                    };
+                    e.setComputePipelineState(&pso);
+                    e.setArgumentTable(Some(&table));
+                    let gx = (w as usize).div_ceil(8).max(1);
+                    let gy = (h as usize).div_ceil(8).max(1);
+                    e.dispatchThreadgroups_threadsPerThreadgroup(
+                        MTLSize {
+                            width: gx,
+                            height: gy,
+                            depth: 1,
+                        },
+                        MTLSize {
+                            width: 8,
+                            height: 8,
+                            depth: 1,
+                        },
+                    );
+                    self.scratch.keep.tables.push(table);
+                }
+            }
+            v.mark_ycbcr_resolved();
+            self.resolved_ycbcr.insert(Arc::as_ptr(&v) as usize);
+            self.scratch.keep.views.push(v);
+        }
+        let ActiveEncoder::Compute(ref e) = self.enc else {
+            unreachable!();
+        };
+        e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+            MTLStages::Dispatch,
+            COMPUTE_STAGES,
+            MTL4VisibilityOptions::Device,
+        );
+        if was_render {
+            self.end_encoder();
+        }
+        Ok(())
+    }
+
+    fn desc_has_ycbcr(&self, is_compute: bool) -> bool {
+        let d = if is_compute {
+            &self.compute_desc
+        } else {
+            &self.graphics_desc
+        };
+        d.sets.values().any(|bs| {
+            bs.entries
+                .values()
+                .any(|v| matches!(v, DescriptorValue::Image { view: Some(iv), .. } if iv.ycbcr.is_some()))
+        })
+    }
+
+    fn dispatch_util_1d(
+        &mut self,
+        name: &'static str,
+        params: &[u8],
+        threads: u32,
+    ) -> Result<(), String> {
+        let pso = blit::compute_pipeline_for(self.dev, name)?;
+        let addr = self.scratch.alloc_addr(params)?;
+        let atd = MTL4ArgumentTableDescriptor::new();
+        atd.setInitializeBindings(true);
+        atd.setMaxBufferBindCount(1);
+        let table = self
+            .dev
+            .dev
+            .newArgumentTableWithDescriptor_error(&atd)
+            .map_err(|e| format!("util argument table ({name}): {e}"))?;
+        unsafe {
+            table.setAddress_atIndex(addr, 0);
+        }
+        self.ensure_compute()?;
+        let ActiveEncoder::Compute(ref e) = self.enc else {
+            unreachable!();
+        };
+        e.setComputePipelineState(&pso);
+        e.setArgumentTable(Some(&table));
+        let n = (threads as usize).max(1);
+        let tg = n.min(64);
+        let groups = n.div_ceil(tg);
+        e.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: groups,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: tg,
+                height: 1,
+                depth: 1,
+            },
+        );
+        self.scratch.keep.tables.push(table);
+        Ok(())
+    }
     fn end_encoder(&mut self) {
         let had_ts = std::mem::take(&mut self.encoder_had_ts);
         self.render_ts_count = 0;
@@ -678,6 +1133,7 @@ impl<'a> Encoder<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_render_subpass(
         &mut self,
         rp: &VkRenderPassObj,
@@ -685,6 +1141,8 @@ impl<'a> Encoder<'a> {
         subpass_idx: usize,
         clears: &[ClearVal],
         occ: Option<(Arc<VkQueryPoolObj>, u32)>,
+        is_resume: bool,
+        force_store: bool,
     ) -> Result<(), String> {
         self.end_encoder();
         self.flush_pending_queries()?;
@@ -703,31 +1161,39 @@ impl<'a> Encoder<'a> {
             self.scratch.keep.views.push(Arc::clone(view));
             let ca = unsafe { pass.colorAttachments().objectAtIndexedSubscript(i) };
             ca.setTexture(Some(&view.texture));
-            let is_first = subpass_idx == 0;
+            let is_first = subpass_idx == 0 && !is_resume;
             ca.setLoadAction(if is_first {
                 vk_load_op(desc.load_op)
             } else {
                 MTLLoadAction::Load
             });
             let resolve_idx = sp.resolve_attachments.get(i).copied().unwrap_or(VK_ATTACHMENT_UNUSED);
+            let keep_for_later = force_store || subpass_idx + 1 < rp.subpasses.len();
             if resolve_idx != VK_ATTACHMENT_UNUSED {
                 if let Some(rview) = fb.attachments.get(resolve_idx as usize) {
                     self.scratch.keep.views.push(Arc::clone(rview));
                     ca.setResolveTexture(Some(&rview.texture));
-                    ca.setStoreAction(if desc.store_op == 0 {
-                        MTLStoreAction::StoreAndMultisampleResolve
-                    } else {
-                        MTLStoreAction::MultisampleResolve
-                    });
+                    ca.setStoreAction(effective_store_action(
+                        &view.texture,
+                        desc.store_op,
+                        true,
+                        keep_for_later,
+                    ));
                 } else {
-                    ca.setStoreAction(vk_store_op(desc.store_op));
+                    ca.setStoreAction(effective_store_action(
+                        &view.texture,
+                        desc.store_op,
+                        false,
+                        keep_for_later,
+                    ));
                 }
             } else {
-                ca.setStoreAction(if subpass_idx + 1 < rp.subpasses.len() {
-                    MTLStoreAction::Store
-                } else {
-                    vk_store_op(desc.store_op)
-                });
+                ca.setStoreAction(effective_store_action(
+                    &view.texture,
+                    desc.store_op,
+                    false,
+                    keep_for_later,
+                ));
             }
             if is_first && desc.load_op == 1 {
                 if let Some(c) = clears.get(att_idx as usize) {
@@ -747,7 +1213,7 @@ impl<'a> Encoder<'a> {
                 let desc = rp.attachments.get(ds_idx as usize).ok_or("bad ds attachment")?;
                 let view = fb.attachments.get(ds_idx as usize).ok_or("bad fb ds attachment")?;
                 self.scratch.keep.views.push(Arc::clone(view));
-                let is_first = subpass_idx == 0;
+                let is_first = subpass_idx == 0 && !is_resume;
                 if vk_is_depth_format(desc.format) {
                     self.has_depth_att = true;
                     let da = pass.depthAttachment();
@@ -757,7 +1223,12 @@ impl<'a> Encoder<'a> {
                     } else {
                         MTLLoadAction::Load
                     });
-                    da.setStoreAction(vk_store_op(desc.store_op));
+                    da.setStoreAction(effective_store_action(
+                        &view.texture,
+                        desc.store_op,
+                        false,
+                        force_store,
+                    ));
                     if is_first && desc.load_op == 1 {
                         if let Some(c) = clears.get(ds_idx as usize) {
                             da.setClearDepth(c.depth as f64);
@@ -773,7 +1244,12 @@ impl<'a> Encoder<'a> {
                     } else {
                         MTLLoadAction::Load
                     });
-                    sa.setStoreAction(vk_store_op(desc.stencil_store_op));
+                    sa.setStoreAction(effective_store_action(
+                        &view.texture,
+                        desc.stencil_store_op,
+                        false,
+                        force_store,
+                    ));
                     if is_first && desc.stencil_load_op == 1 {
                         if let Some(c) = clears.get(ds_idx as usize) {
                             sa.setClearStencil(c.stencil);
@@ -804,6 +1280,7 @@ impl<'a> Encoder<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_dynamic_rendering(
         &mut self,
         render_area: VkRect2D,
@@ -812,6 +1289,8 @@ impl<'a> Encoder<'a> {
         depth: Option<&DynAttachment>,
         stencil: Option<&DynAttachment>,
         occ: Option<(Arc<VkQueryPoolObj>, u32)>,
+        is_resume: bool,
+        force_store: bool,
     ) -> Result<(), String> {
         self.end_encoder();
         self.flush_pending_queries()?;
@@ -826,19 +1305,29 @@ impl<'a> Encoder<'a> {
             rt_h = rt_h.max(view.texture.height() as u32);
             let ca = unsafe { pass.colorAttachments().objectAtIndexedSubscript(i) };
             ca.setTexture(Some(&view.texture));
-            ca.setLoadAction(vk_load_op(c.load_op));
+            ca.setLoadAction(if is_resume {
+                MTLLoadAction::Load
+            } else {
+                vk_load_op(c.load_op)
+            });
             if let Some(rv) = &c.resolve_view {
                 self.scratch.keep.views.push(Arc::clone(rv));
                 ca.setResolveTexture(Some(&rv.texture));
-                ca.setStoreAction(if c.store_op == 0 {
-                    MTLStoreAction::StoreAndMultisampleResolve
-                } else {
-                    MTLStoreAction::MultisampleResolve
-                });
+                ca.setStoreAction(effective_store_action(
+                    &view.texture,
+                    c.store_op,
+                    true,
+                    force_store,
+                ));
             } else {
-                ca.setStoreAction(vk_store_op(c.store_op));
+                ca.setStoreAction(effective_store_action(
+                    &view.texture,
+                    c.store_op,
+                    false,
+                    force_store,
+                ));
             }
-            if c.load_op == 1 {
+            if !is_resume && c.load_op == 1 {
                 ca.setClearColor(MTLClearColor {
                     red: c.clear.float32[0] as f64,
                     green: c.clear.float32[1] as f64,
@@ -857,9 +1346,18 @@ impl<'a> Encoder<'a> {
                 rt_h = rt_h.max(view.texture.height() as u32);
                 let da = pass.depthAttachment();
                 da.setTexture(Some(&view.texture));
-                da.setLoadAction(vk_load_op(d.load_op));
-                da.setStoreAction(vk_store_op(d.store_op));
-                if d.load_op == 1 {
+                da.setLoadAction(if is_resume {
+                    MTLLoadAction::Load
+                } else {
+                    vk_load_op(d.load_op)
+                });
+                da.setStoreAction(effective_store_action(
+                    &view.texture,
+                    d.store_op,
+                    false,
+                    force_store,
+                ));
+                if !is_resume && d.load_op == 1 {
                     da.setClearDepth(d.clear.depth as f64);
                 }
             }
@@ -870,9 +1368,18 @@ impl<'a> Encoder<'a> {
                 self.scratch.keep.views.push(Arc::clone(view));
                 let sa = pass.stencilAttachment();
                 sa.setTexture(Some(&view.texture));
-                sa.setLoadAction(vk_load_op(s.load_op));
-                sa.setStoreAction(vk_store_op(s.store_op));
-                if s.load_op == 1 {
+                sa.setLoadAction(if is_resume {
+                    MTLLoadAction::Load
+                } else {
+                    vk_load_op(s.load_op)
+                });
+                sa.setStoreAction(effective_store_action(
+                    &view.texture,
+                    s.store_op,
+                    false,
+                    force_store,
+                ));
+                if !is_resume && s.load_op == 1 {
                     sa.setClearStencil(s.clear.stencil);
                 }
             }
@@ -1106,8 +1613,13 @@ impl<'a> Encoder<'a> {
                         elements: elems.as_slice(),
                     })
                     .collect();
-                da.snapshot(&self.dev.dev, &bindings)
-                    .map_err(|e| format!("descriptor array snapshot: {e}"))?
+                da.snapshot_with_partially_bound(&self.dev.dev, &bindings, |s, b| {
+                    desc_state
+                        .sets
+                        .get(&s)
+                        .is_some_and(|bs| bs.set.is_partially_bound(b))
+                })
+                .map_err(|e| format!("descriptor array snapshot: {e}"))?
             };
             snapshot
                 .write_sizes(&mut sizes)
@@ -1398,6 +1910,8 @@ impl<'a> Encoder<'a> {
     }
 
     fn prepare_draw(&mut self) -> Result<Option<(MTLPrimitiveType, bool)>, String> {
+        self.ensure_ycbcr_for_desc(VK_PIPELINE_BIND_POINT_GRAPHICS)?;
+        self.resume_render_encoder()?;
         let Some(pipe_arc) = self.graphics_pipe.clone() else {
             return Err("draw without bound graphics pipeline".into());
         };
@@ -1433,6 +1947,8 @@ impl<'a> Encoder<'a> {
     }
 
     fn prepare_mesh_draw(&mut self) -> Result<Option<(MTLSize, MTLSize)>, String> {
+        self.ensure_ycbcr_for_desc(VK_PIPELINE_BIND_POINT_GRAPHICS)?;
+        self.resume_render_encoder()?;
         let Some(pipe_arc) = self.graphics_pipe.clone() else {
             return Err("drawMeshTasks without bound graphics pipeline".into());
         };
@@ -1490,6 +2006,1530 @@ impl<'a> Encoder<'a> {
         Ok(Some((obj_threads, mesh_threads)))
     }
 
+    fn unpack_vertices(
+        &mut self,
+        attrs: &[UnpackAttr],
+        dst_addr: u64,
+        vertex_count: u32,
+        dst_stride: u32,
+        topology: u32,
+        first_vertex: u32,
+        instance_id: u32,
+        indexed: Option<&(Arc<VkBufferObj>, u64, u32, i32)>,
+    ) -> Result<(), String> {
+        if attrs.is_empty() || vertex_count == 0 {
+            return Ok(());
+        }
+        let attrs_bytes = unsafe {
+            std::slice::from_raw_parts(
+                attrs.as_ptr() as *const u8,
+                std::mem::size_of_val(attrs),
+            )
+        };
+        let attrs_addr = self.scratch.alloc_addr(attrs_bytes)?;
+        let (index_addr, index_type, vertex_offset) = if let Some((ib, off, ty, voff)) = indexed {
+            let base = ib.gpu_address().ok_or("unbound index buffer")?;
+            self.scratch.keep.buffers.push(Arc::clone(ib));
+            (base.wrapping_add(*off), *ty, *voff)
+        } else {
+            (0, 0, 0)
+        };
+        let params = UnpackVertsParams {
+            attrs_addr,
+            dst_addr,
+            index_addr,
+            attr_count: attrs.len() as u32,
+            vertex_count,
+            dst_stride,
+            index_type,
+            topology,
+            first_vertex,
+            vertex_offset,
+            instance_id,
+        };
+        self.dispatch_util_1d("vk_unpack_verts", struct_bytes(&params), vertex_count)?;
+        let ActiveEncoder::Compute(ref e) = self.enc else {
+            unreachable!();
+        };
+        e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+            MTLStages::Dispatch,
+            MTLStages::Dispatch,
+            MTL4VisibilityOptions::Device,
+        );
+        Ok(())
+    }
+
+    fn resolve_vertex_attr(
+        &mut self,
+        location: u32,
+        word_offset: u32,
+        lanes: u32,
+        scalar: u32,
+        vertex_bindings: &[VulkanVertexBinding],
+        vertex_attrs: &[VulkanVertexAttr],
+    ) -> UnpackAttr {
+        let mut attr = UnpackAttr {
+            buf_addr: 0,
+            stride: 0,
+            attr_offset: 0,
+            vk_format: 0,
+            dst_word_off: word_offset,
+            dst_lanes: lanes,
+            per_instance: 0,
+            dst_scalar: scalar,
+            _pad: 0,
+        };
+        if let Some(va) = vertex_attrs.iter().find(|a| a.location == location) {
+            if let Some(vb) = vertex_bindings.iter().find(|b| b.binding == va.binding) {
+                if let Some((buf, boff)) = self.vertex_buffers.get(&va.binding).cloned() {
+                    if let Some(base) = buf.gpu_address() {
+                        attr.buf_addr = base.wrapping_add(boff);
+                        attr.stride = vb.stride;
+                        attr.attr_offset = va.offset;
+                        attr.vk_format = va.format;
+                        attr.per_instance = u32::from(vb.per_instance);
+                        self.scratch.keep.buffers.push(buf);
+                    }
+                }
+            }
+        }
+        attr
+    }
+
+    fn exec_geometry_draw(
+        &mut self,
+        count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+        indexed: Option<(Arc<VkBufferObj>, u64, u32, i32)>,
+    ) -> Result<(), String> {
+        self.ensure_ycbcr_for_desc(VK_PIPELINE_BIND_POINT_GRAPHICS)?;
+        let Some(pipe_arc) = self.graphics_pipe.clone() else {
+            return Err("geometry draw without bound pipeline".into());
+        };
+        let VkPipelineObj::Geometry(ref g) = *pipe_arc else {
+            return Err("bound pipeline is not a geometry pipeline".into());
+        };
+        let g: &GeometryPipelineData = g;
+        let topology = if g.raster.dynamic_mask & DYN_PRIMITIVE_TOPOLOGY != 0 {
+            self.dyn_state.topology.unwrap_or(g.topology)
+        } else {
+            g.topology
+        };
+        let (primitives, arity) = programs::primitive_count_and_arity(topology, count)
+            .ok_or_else(|| format!("unsupported geometry draw topology {topology}"))?;
+        if arity != g.iface.modes.input.vertices() {
+            return Err(format!(
+                "geometry draw topology arity {arity} does not match shader input arity {}",
+                g.iface.modes.input.vertices()
+            ));
+        }
+        if primitives == 0 {
+            return Ok(());
+        }
+        let plan = g.iface.plan(primitives).map_err(|e| e.to_string())?;
+        let assembled_verts = primitives
+            .checked_mul(arity)
+            .ok_or("geometry assembled vertex count overflow")?;
+
+        let mut attrs = Vec::with_capacity(g.iface.input.fields.len());
+        for (word_off, field) in &g.iface.input.fields {
+            let scalar = match field.scalar {
+                vk_geom::Scalar::F32 => 0,
+                vk_geom::Scalar::I32 => 1,
+                vk_geom::Scalar::U32 => 2,
+            };
+            match field.semantic {
+                vk_geom::Semantic::Location(loc) => {
+                    attrs.push(self.resolve_vertex_attr(
+                        loc,
+                        *word_off,
+                        field.lanes,
+                        scalar,
+                        &g.vertex_bindings,
+                        &g.vertex_attrs,
+                    ));
+                }
+                vk_geom::Semantic::VertexIndex => attrs.push(UnpackAttr {
+                    buf_addr: 0,
+                    stride: 0,
+                    attr_offset: 0,
+                    vk_format: 0,
+                    dst_word_off: *word_off,
+                    dst_lanes: 1,
+                    per_instance: 2,
+                    dst_scalar: scalar,
+                    _pad: 0,
+                }),
+                vk_geom::Semantic::InstanceIndex => attrs.push(UnpackAttr {
+                    buf_addr: 0,
+                    stride: 0,
+                    attr_offset: 0,
+                    vk_format: 0,
+                    dst_word_off: *word_off,
+                    dst_lanes: 1,
+                    per_instance: 3,
+                    dst_scalar: scalar,
+                    _pad: 0,
+                }),
+                other => {
+                    return Err(format!(
+                        "unsupported geometry vertex input semantic {other:?}"
+                    ));
+                }
+            }
+        }
+
+        let mut user_addrs: Vec<(usize, u64)> = Vec::with_capacity(g.iface.bindings.len());
+        for b in &g.iface.bindings {
+            let addr = match b.resource {
+                vk_geom::Resource::Uniform { set, binding } => {
+                    let val = self
+                        .graphics_desc
+                        .sets
+                        .get(&set)
+                        .and_then(|s| s.entries.get(&(binding, 0)))
+                        .cloned();
+                    let dyn_off = self
+                        .graphics_desc
+                        .dynamic_offsets
+                        .get(&(set, binding))
+                        .copied()
+                        .unwrap_or(0);
+                    let Some(DescriptorValue::Buffer {
+                        buffer,
+                        offset,
+                        range,
+                    }) = val
+                    else {
+                        return Err(format!(
+                            "geometry pipeline missing uniform buffer set={set} binding={binding}"
+                        ));
+                    };
+                    let total_off = offset.saturating_add(dyn_off);
+                    let visible = if range == VK_WHOLE_SIZE {
+                        buffer.size.saturating_sub(total_off)
+                    } else {
+                        range.min(buffer.size.saturating_sub(total_off))
+                    };
+                    if visible < u64::from(b.min_bytes) {
+                        return Err(format!(
+                            "geometry uniform buffer set={set} binding={binding} shorter than {} bytes",
+                            b.min_bytes
+                        ));
+                    }
+                    let base = buffer.gpu_address().ok_or("unbound geometry uniform buffer")?;
+                    self.scratch.keep.buffers.push(buffer);
+                    base.wrapping_add(total_off)
+                }
+                vk_geom::Resource::Push => {
+                    let n = (b.min_bytes as usize).clamp(4, self.push_constants.len());
+                    let slice = self.push_constants[..n].to_vec();
+                    self.scratch.alloc_addr(&slice)?
+                }
+            };
+            user_addrs.push((b.slot as usize, addr));
+        }
+
+        let out_prim = match g.iface.modes.output {
+            vk_geom::Output::Points => MTLPrimitiveType::Point,
+            vk_geom::Output::LineStrip => MTLPrimitiveType::Line,
+            vk_geom::Output::TriangleStrip => MTLPrimitiveType::Triangle,
+        };
+
+        for inst in 0..instance_count {
+            let in_addr = self.scratch.alloc_zeroed(plan.bytes[0] as usize)?;
+            let vert_addr = self.scratch.alloc_zeroed(plan.bytes[1] as usize)?;
+            let idx_addr = self.scratch.alloc_zeroed(plan.bytes[2] as usize)?;
+            let draw_addr = self.scratch.alloc_zeroed(plan.bytes[3] as usize)?;
+
+            let atd = MTL4ArgumentTableDescriptor::new();
+            atd.setInitializeBindings(true);
+            atd.setMaxBufferBindCount((4 + g.iface.bindings.len()).max(4));
+            let table = self
+                .dev
+                .dev
+                .newArgumentTableWithDescriptor_error(&atd)
+                .map_err(|e| format!("geometry argument table: {e}"))?;
+            unsafe {
+                table.setAddress_atIndex(in_addr, 0);
+                table.setAddress_atIndex(vert_addr, 1);
+                table.setAddress_atIndex(idx_addr, 2);
+                table.setAddress_atIndex(draw_addr, 3);
+                for &(slot, addr) in &user_addrs {
+                    table.setAddress_atIndex(addr, slot);
+                }
+            }
+
+            self.pause_render_encoder();
+            self.unpack_vertices(
+                &attrs,
+                in_addr,
+                assembled_verts,
+                g.iface.input.words,
+                topology,
+                first_vertex,
+                first_instance.wrapping_add(inst),
+                indexed.as_ref(),
+            )?;
+            self.ensure_compute()?;
+            {
+                let ActiveEncoder::Compute(ref e) = self.enc else {
+                    unreachable!();
+                };
+                e.setComputePipelineState(&g.expand_pso);
+                e.setArgumentTable(Some(&table));
+                e.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize {
+                        width: plan.threads as usize,
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 1,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            }
+            self.end_encoder();
+            self.resume_render_encoder()?;
+            if let Some(ref rpso) = g.render_pso {
+                if self.apply_raster_state(rpso, &g.raster)? {
+                    let ActiveEncoder::Render(ref e, _, _) = self.enc else {
+                        unreachable!();
+                    };
+                    e.setArgumentTable_atStages(
+                        &table,
+                        MTLRenderStages::Vertex | MTLRenderStages::Fragment,
+                    );
+                    for t in 0..plan.threads {
+                        e.drawPrimitives_indirectBuffer(
+                            out_prim,
+                            draw_addr.wrapping_add(24 * u64::from(t)),
+                        );
+                    }
+                }
+            }
+            self.scratch.keep.tables.push(table);
+        }
+        self.scratch.keep.pipelines.push(pipe_arc);
+        Ok(())
+    }
+
+    fn exec_tessellation_draw(
+        &mut self,
+        count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+        indexed: Option<(Arc<VkBufferObj>, u64, u32, i32)>,
+    ) -> Result<(), String> {
+        self.ensure_ycbcr_for_desc(VK_PIPELINE_BIND_POINT_GRAPHICS)?;
+        let Some(pipe_arc) = self.graphics_pipe.clone() else {
+            return Err("tessellation draw without bound pipeline".into());
+        };
+        let VkPipelineObj::Tessellation(ref t) = *pipe_arc else {
+            return Err("bound pipeline is not a tessellation pipeline".into());
+        };
+        let t: &TessellationPipelineData = t;
+        let input_points = if t.raster.dynamic_mask & DYN_PATCH_CONTROL_POINTS != 0 {
+            self.dyn_state
+                .patch_control_points
+                .unwrap_or(t.patch_control_points)
+        } else {
+            t.patch_control_points
+        };
+        if !(1..=32).contains(&input_points) {
+            return Err(format!("invalid tessellation patchControlPoints {input_points}"));
+        }
+        let patch_count = count / input_points;
+        if patch_count == 0 {
+            return Ok(());
+        }
+        let used_verts = patch_count * input_points;
+        let draw = t
+            .iface
+            .draw(patch_count, input_points)
+            .map_err(|e| e.to_string())?;
+        let ctrl_layout = t
+            .iface
+            .control
+            .as_ref()
+            .ok_or("tessellation pipeline missing control layout")?;
+        let eval_layout = t
+            .iface
+            .evaluation
+            .as_ref()
+            .ok_or("tessellation pipeline missing evaluation layout")?;
+
+        if t.fs_meta
+            .as_ref()
+            .is_some_and(|fm| fm.descriptor_arrays_json.is_some())
+        {
+            return Err(
+                "tessellation fragment descriptor arrays are not supported on Metal 3 patch encoder"
+                    .into(),
+            );
+        }
+
+        let Some(saved_render) = self.saved_render.clone() else {
+            return Err("tessellation draw outside active render pass".into());
+        };
+        let r = &t.raster;
+        let discard = if r.dynamic_mask & DYN_RASTERIZER_DISCARD_ENABLE != 0 {
+            self.dyn_state
+                .rasterizer_discard
+                .unwrap_or(r.rasterizer_discard)
+        } else {
+            r.rasterizer_discard
+        };
+        let cull = if r.dynamic_mask & DYN_CULL_MODE != 0 {
+            self.dyn_state.cull_mode.unwrap_or(r.cull_mode)
+        } else {
+            r.cull_mode
+        };
+        let (rt_w, rt_h) = match &saved_render {
+            SavedRenderTarget::Subpass { framebuffer, .. } => {
+                (framebuffer.width.max(1), framebuffer.height.max(1))
+            }
+            SavedRenderTarget::Dynamic {
+                render_area,
+                colors,
+                depth,
+                ..
+            } => {
+                let mut w = (render_area.offset.x.max(0) as u32)
+                    .saturating_add(render_area.extent.width);
+                let mut h = (render_area.offset.y.max(0) as u32)
+                    .saturating_add(render_area.extent.height);
+                for c in colors {
+                    if let Some(ref v) = c.view {
+                        w = w.max(v.texture.width() as u32);
+                        h = h.max(v.texture.height() as u32);
+                    }
+                }
+                if let Some(Some(v)) = depth.as_ref().map(|d| d.view.as_ref()) {
+                    w = w.max(v.texture.width() as u32);
+                    h = h.max(v.texture.height() as u32);
+                }
+                (w.max(1), h.max(1))
+            }
+        };
+        let vp = if r.dynamic_mask & DYN_VIEWPORT != 0 {
+            self.dyn_state.viewports.first().copied()
+        } else {
+            r.static_viewports.first().copied()
+        }
+        .unwrap_or(VkViewport {
+            x: 0.0,
+            y: 0.0,
+            width: rt_w as f32,
+            height: rt_h as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        });
+        let (vp_y, vp_h) = if vp.height < 0.0 {
+            (vp.y + vp.height, -vp.height)
+        } else {
+            (vp.y, vp.height)
+        };
+        let mtl_vp = MTLViewport {
+            originX: vp.x as f64,
+            originY: vp_y as f64,
+            width: vp.width.max(0.0) as f64,
+            height: vp_h.max(0.0) as f64,
+            znear: vp.min_depth as f64,
+            zfar: vp.max_depth as f64,
+        };
+        let sc = if r.dynamic_mask & DYN_SCISSOR != 0 {
+            self.dyn_state.scissors.first().copied()
+        } else {
+            r.static_scissors.first().copied()
+        }
+        .unwrap_or(VkRect2D {
+            offset: VkOffset2D { x: 0, y: 0 },
+            extent: VkExtent2D {
+                width: rt_w,
+                height: rt_h,
+            },
+        });
+        let sx = (sc.offset.x.max(0) as u32).min(rt_w) as usize;
+        let sy = (sc.offset.y.max(0) as u32).min(rt_h) as usize;
+        let sw = (sc.offset.x.saturating_add(sc.extent.width as i32).max(0) as u32)
+            .min(rt_w)
+            .saturating_sub(sx as u32) as usize;
+        let sh = (sc.offset.y.saturating_add(sc.extent.height as i32).max(0) as u32)
+            .min(rt_h)
+            .saturating_sub(sy as u32) as usize;
+        let mtl_sc = MTLScissorRect {
+            x: sx,
+            y: sy,
+            width: sw,
+            height: sh,
+        };
+        let should_draw = !discard && (cull & 3) != 3 && sw > 0 && sh > 0 && mtl_vp.width > 0.0 && mtl_vp.height > 0.0;
+        let ff = if r.dynamic_mask & DYN_FRONT_FACE != 0 {
+            self.dyn_state.front_face.unwrap_or(r.front_face)
+        } else {
+            r.front_face
+        };
+        let poly_mode = if r.dynamic_mask & DYN_POLYGON_MODE != 0 {
+            self.dyn_state.polygon_mode.unwrap_or(r.polygon_mode)
+        } else {
+            r.polygon_mode
+        };
+        let depth_clamp = if r.dynamic_mask & DYN_DEPTH_CLAMP_ENABLE != 0 {
+            self.dyn_state.depth_clamp.unwrap_or(r.depth_clamp)
+        } else {
+            r.depth_clamp
+        };
+        let depth_clip = if r.dynamic_mask & DYN_DEPTH_CLIP_ENABLE != 0 {
+            self.dyn_state.depth_clip.unwrap_or(!depth_clamp)
+        } else {
+            !depth_clamp
+        };
+        let bias_en = if r.dynamic_mask & DYN_DEPTH_BIAS_ENABLE != 0 {
+            self.dyn_state
+                .depth_bias_enable
+                .unwrap_or(r.depth_bias_enable)
+        } else {
+            r.depth_bias_enable
+        };
+        let (bias_c, bias_cl, bias_s) = if bias_en {
+            if r.dynamic_mask & DYN_DEPTH_BIAS != 0 {
+                self.dyn_state.depth_bias.unwrap_or((
+                    r.depth_bias_constant,
+                    r.depth_bias_clamp,
+                    r.depth_bias_slope,
+                ))
+            } else {
+                (r.depth_bias_constant, r.depth_bias_clamp, r.depth_bias_slope)
+            }
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let bc = if r.dynamic_mask & DYN_BLEND_CONSTANTS != 0 {
+            self.dyn_state.blend_constants.unwrap_or(r.blend_constants)
+        } else {
+            r.blend_constants
+        };
+        let st_front = if r.dynamic_mask & DYN_STENCIL_REFERENCE != 0 {
+            self.dyn_state
+                .stencil_ref_front
+                .unwrap_or(r.depth_stencil.front.reference)
+        } else {
+            r.depth_stencil.front.reference
+        };
+        let st_back = if r.dynamic_mask & DYN_STENCIL_REFERENCE != 0 {
+            self.dyn_state
+                .stencil_ref_back
+                .unwrap_or(r.depth_stencil.back.reference)
+        } else {
+            r.depth_stencil.back.reference
+        };
+        let dss = if !self.has_depth_att && !self.has_stencil_att {
+            None
+        } else {
+            let mut cfg = r.depth_stencil;
+            if r.dynamic_mask & DYN_DEPTH_TEST_ENABLE != 0 {
+                cfg.depth_test = self.dyn_state.depth_test.unwrap_or(cfg.depth_test);
+            }
+            if r.dynamic_mask & DYN_DEPTH_WRITE_ENABLE != 0 {
+                cfg.depth_write = self.dyn_state.depth_write.unwrap_or(cfg.depth_write);
+            }
+            if r.dynamic_mask & DYN_DEPTH_COMPARE_OP != 0 {
+                cfg.depth_compare = self.dyn_state.depth_compare.unwrap_or(cfg.depth_compare);
+            }
+            if r.dynamic_mask & DYN_STENCIL_TEST_ENABLE != 0 {
+                cfg.stencil_test = self.dyn_state.stencil_test.unwrap_or(cfg.stencil_test);
+            }
+            if !self.has_depth_att {
+                cfg.depth_test = false;
+                cfg.depth_write = false;
+            }
+            if !self.has_stencil_att {
+                cfg.stencil_test = false;
+            }
+            cfg.build(self.dev)
+        };
+
+        let mut attrs = Vec::with_capacity(t.vs_iface.inputs.len());
+        for inp in &t.vs_iface.inputs {
+            attrs.push(self.resolve_vertex_attr(
+                inp.location,
+                inp.word_offset,
+                inp.lanes,
+                inp.scalar,
+                &t.vertex_bindings,
+                &t.vertex_attrs,
+            ));
+        }
+
+        enum Mtl3Res {
+            Buf(usize, Retained<ProtocolObject<dyn MTLBuffer>>, usize),
+            Tex(usize, Retained<ProtocolObject<dyn MTLTexture>>),
+            Samp(usize, Retained<ProtocolObject<dyn MTLSamplerState>>),
+        }
+
+        let state_bytes: Vec<u8> = draw.state.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+        for inst in 0..instance_count {
+            self.pause_render_encoder();
+            let (state_buf, state_off) = self.scratch.alloc_bytes(&state_bytes)?;
+            let state_addr = state_buf.gpuAddress().wrapping_add(state_off as u64);
+            let in_addr = if !attrs.is_empty() {
+                let bytes = (used_verts as usize) * (t.vs_iface.in_words as usize) * 4;
+                self.scratch.alloc_zeroed(bytes)?
+            } else {
+                0
+            };
+            let (verts_buf, verts_off) = self.scratch.alloc_zeroed_buf(draw.vertex_bytes)?;
+            let verts_addr = verts_buf.gpuAddress().wrapping_add(verts_off as u64);
+            let (patches_buf, patches_off) = self.scratch.alloc_zeroed_buf(draw.patch_bytes)?;
+            let patches_addr = patches_buf.gpuAddress().wrapping_add(patches_off as u64);
+            let (factors_buf, factors_off) = self.scratch.alloc_zeroed_buf(draw.factor_bytes)?;
+            let factors_addr = factors_buf.gpuAddress().wrapping_add(factors_off as u64);
+
+            self.unpack_vertices(
+                &attrs,
+                in_addr,
+                used_verts,
+                t.vs_iface.in_words,
+                10, // PATCH_LIST
+                first_vertex,
+                first_instance.wrapping_add(inst),
+                indexed.as_ref(),
+            )?;
+
+            let vs_params: [u32; 5] = [
+                used_verts,
+                first_vertex,
+                first_instance.wrapping_add(inst),
+                t.vs_iface.in_words,
+                draw.input_slots,
+            ];
+            let vs_params_addr = self.scratch.alloc_addr(struct_bytes(&vs_params))?;
+            let vs_table = self.build_argument_table(&t.vs_meta, false, &[])?;
+            unsafe {
+                vs_table.setAddress_atIndex(vs_params_addr, TESS_VS_PARAMS_SLOT as usize);
+                if in_addr != 0 {
+                    vs_table.setAddress_atIndex(in_addr, TESS_VS_IN_SLOT as usize);
+                }
+                vs_table.setAddress_atIndex(verts_addr, TESS_VS_OUT_SLOT as usize);
+            }
+            self.ensure_compute()?;
+            {
+                let ActiveEncoder::Compute(ref e) = self.enc else {
+                    unreachable!();
+                };
+                e.setComputePipelineState(&t.vs_pso);
+                e.setArgumentTable(Some(&vs_table));
+                e.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize {
+                        width: (used_verts as usize).div_ceil(64).max(1),
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 64,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+                e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                    MTLStages::Dispatch,
+                    MTLStages::Dispatch,
+                    MTL4VisibilityOptions::Device,
+                );
+            }
+
+            let atd = MTL4ArgumentTableDescriptor::new();
+            atd.setInitializeBindings(true);
+            atd.setMaxBufferBindCount(31);
+            atd.setMaxTextureBindCount(vk_shader::MAX_TEXTURES as usize);
+            atd.setMaxSamplerStateBindCount(vk_shader::MAX_SAMPLERS as usize);
+            let ctrl_table = self
+                .dev
+                .dev
+                .newArgumentTableWithDescriptor_error(&atd)
+                .map_err(|e| format!("tess control argument table: {e}"))?;
+            unsafe {
+                ctrl_table.setAddress_atIndex(state_addr, vk_tess::STATE);
+                ctrl_table.setAddress_atIndex(verts_addr, vk_tess::VERTICES);
+                ctrl_table.setAddress_atIndex(patches_addr, vk_tess::PATCHES);
+                ctrl_table.setAddress_atIndex(factors_addr, vk_tess::FACTORS);
+            }
+            for res in &ctrl_layout.resources {
+                match res.kind {
+                    vk_tess::ResourceKind::Push => {
+                        let n = (res.bytes as usize).clamp(4, self.push_constants.len());
+                        let slice = self.push_constants[..n].to_vec();
+                        let addr = self.scratch.alloc_addr(&slice)?;
+                        unsafe { ctrl_table.setAddress_atIndex(addr, res.slot as usize) };
+                    }
+                    vk_tess::ResourceKind::Uniform => {
+                        let [set, binding] = res.descriptor.ok_or("missing TCS descriptor")?;
+                        let val = self
+                            .graphics_desc
+                            .sets
+                            .get(&set)
+                            .and_then(|s| s.entries.get(&(binding, 0)))
+                            .cloned();
+                        let dyn_off = self
+                            .graphics_desc
+                            .dynamic_offsets
+                            .get(&(set, binding))
+                            .copied()
+                            .unwrap_or(0);
+                        let Some(DescriptorValue::Buffer { buffer, offset, .. }) = val else {
+                            return Err(format!("TCS missing uniform set={set} binding={binding}"));
+                        };
+                        let addr = buffer
+                            .gpu_address()
+                            .ok_or("unbound TCS uniform buffer")?
+                            .wrapping_add(offset.saturating_add(dyn_off));
+                        unsafe { ctrl_table.setAddress_atIndex(addr, res.slot as usize) };
+                        self.scratch.keep.buffers.push(buffer);
+                    }
+                    vk_tess::ResourceKind::Texture2d => {
+                        let [set, binding] = res.descriptor.ok_or("missing TCS descriptor")?;
+                        let val = self
+                            .graphics_desc
+                            .sets
+                            .get(&set)
+                            .and_then(|s| s.entries.get(&(binding, 0)))
+                            .cloned();
+                        let Some(DescriptorValue::Image { view: Some(v), .. }) = val else {
+                            return Err(format!("TCS missing texture set={set} binding={binding}"));
+                        };
+                        unsafe {
+                            ctrl_table.setTexture_atIndex(v.texture.gpuResourceID(), res.slot as usize);
+                        }
+                        self.scratch.keep.views.push(v);
+                    }
+                    vk_tess::ResourceKind::Sampler => {
+                        let [set, binding] = res.descriptor.ok_or("missing TCS descriptor")?;
+                        let val = self
+                            .graphics_desc
+                            .sets
+                            .get(&set)
+                            .and_then(|s| s.entries.get(&(binding, 0)))
+                            .cloned();
+                        let Some(DescriptorValue::Image {
+                            sampler: Some(s), ..
+                        }) = val
+                        else {
+                            return Err(format!("TCS missing sampler set={set} binding={binding}"));
+                        };
+                        unsafe {
+                            ctrl_table
+                                .setSamplerState_atIndex(s.mtl.gpuResourceID(), res.slot as usize);
+                        }
+                        self.scratch.keep.samplers.push(s);
+                    }
+                }
+            }
+            {
+                let ActiveEncoder::Compute(ref e) = self.enc else {
+                    unreachable!();
+                };
+                e.setComputePipelineState(&t.ctrl_pso);
+                e.setArgumentTable(Some(&ctrl_table));
+                e.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize {
+                        width: draw.patch_count as usize,
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: draw.threads_per_patch.max(1) as usize,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            }
+            self.scratch.keep.tables.push(ctrl_table);
+
+            let mut eval_res: Vec<Mtl3Res> = Vec::new();
+            for res in &eval_layout.resources {
+                match res.kind {
+                    vk_tess::ResourceKind::Push => {
+                        let n = (res.bytes as usize).clamp(4, self.push_constants.len());
+                        let slice = self.push_constants[..n].to_vec();
+                        let (b, off) = self.scratch.alloc_bytes(&slice)?;
+                        eval_res.push(Mtl3Res::Buf(res.slot as usize, b, off));
+                    }
+                    vk_tess::ResourceKind::Uniform => {
+                        let [set, binding] = res.descriptor.ok_or("missing TES descriptor")?;
+                        let val = self
+                            .graphics_desc
+                            .sets
+                            .get(&set)
+                            .and_then(|s| s.entries.get(&(binding, 0)))
+                            .cloned();
+                        let dyn_off = self
+                            .graphics_desc
+                            .dynamic_offsets
+                            .get(&(set, binding))
+                            .copied()
+                            .unwrap_or(0);
+                        let Some(DescriptorValue::Buffer { buffer, offset, .. }) = val else {
+                            return Err(format!("TES missing uniform set={set} binding={binding}"));
+                        };
+                        let bound = buffer.binding().ok_or("unbound TES uniform buffer")?.clone();
+                        eval_res.push(Mtl3Res::Buf(
+                            res.slot as usize,
+                            bound.mtl,
+                            (bound.offset + offset + dyn_off) as usize,
+                        ));
+                        self.scratch.keep.buffers.push(buffer);
+                    }
+                    vk_tess::ResourceKind::Texture2d => {
+                        let [set, binding] = res.descriptor.ok_or("missing TES descriptor")?;
+                        let val = self
+                            .graphics_desc
+                            .sets
+                            .get(&set)
+                            .and_then(|s| s.entries.get(&(binding, 0)))
+                            .cloned();
+                        let Some(DescriptorValue::Image { view: Some(v), .. }) = val else {
+                            return Err(format!("TES missing texture set={set} binding={binding}"));
+                        };
+                        eval_res.push(Mtl3Res::Tex(res.slot as usize, v.texture.clone()));
+                        self.scratch.keep.views.push(v);
+                    }
+                    vk_tess::ResourceKind::Sampler => {
+                        let [set, binding] = res.descriptor.ok_or("missing TES descriptor")?;
+                        let val = self
+                            .graphics_desc
+                            .sets
+                            .get(&set)
+                            .and_then(|s| s.entries.get(&(binding, 0)))
+                            .cloned();
+                        let Some(DescriptorValue::Image {
+                            sampler: Some(s), ..
+                        }) = val
+                        else {
+                            return Err(format!("TES missing sampler set={set} binding={binding}"));
+                        };
+                        eval_res.push(Mtl3Res::Samp(res.slot as usize, s.mtl.clone()));
+                        self.scratch.keep.samplers.push(s);
+                    }
+                }
+            }
+
+            let mut fs_res: Vec<Mtl3Res> = Vec::new();
+            if let Some(ref fm) = t.fs_meta {
+                let mut sizes = if fm.sizes_words > 0 {
+                    vec![0u32; fm.sizes_words as usize]
+                } else {
+                    Vec::new()
+                };
+                for fr in &fm.resources {
+                    let val = self
+                        .graphics_desc
+                        .sets
+                        .get(&fr.set)
+                        .and_then(|s| s.entries.get(&(fr.binding, 0)))
+                        .cloned();
+                    let dyn_off = self
+                        .graphics_desc
+                        .dynamic_offsets
+                        .get(&(fr.set, fr.binding))
+                        .copied()
+                        .unwrap_or(0);
+                    match (fr.kind, val) {
+                        (
+                            ResourceKind::Buffer,
+                            Some(DescriptorValue::Buffer {
+                                buffer,
+                                offset,
+                                range,
+                            }),
+                        ) => {
+                            let bound =
+                                buffer.binding().ok_or("unbound tess FS buffer")?.clone();
+                            let total_off = offset.saturating_add(dyn_off);
+                            let visible = if range == VK_WHOLE_SIZE {
+                                buffer.size.saturating_sub(total_off)
+                            } else {
+                                range.min(buffer.size.saturating_sub(total_off))
+                            };
+                            if let Some(idx) = fr.size_index {
+                                if let Some(slot) = sizes.get_mut(idx as usize) {
+                                    *slot = visible.min(u32::MAX as u64) as u32;
+                                }
+                            }
+                            fs_res.push(Mtl3Res::Buf(
+                                fr.slot as usize,
+                                bound.mtl,
+                                (bound.offset + total_off) as usize,
+                            ));
+                            self.scratch.keep.buffers.push(buffer);
+                        }
+                        (
+                            ResourceKind::Texture,
+                            Some(DescriptorValue::Image { view: Some(v), .. }),
+                        ) => {
+                            fs_res.push(Mtl3Res::Tex(fr.slot as usize, v.texture.clone()));
+                            self.scratch.keep.views.push(v);
+                        }
+                        (
+                            ResourceKind::Sampler,
+                            Some(DescriptorValue::Image {
+                                sampler: Some(s), ..
+                            }),
+                        ) => {
+                            fs_res.push(Mtl3Res::Samp(fr.slot as usize, s.mtl.clone()));
+                            self.scratch.keep.samplers.push(s);
+                        }
+                        (
+                            ResourceKind::CombinedImageSampler,
+                            Some(DescriptorValue::Image { view, sampler }),
+                        ) => {
+                            if let Some(v) = view {
+                                fs_res.push(Mtl3Res::Tex(fr.slot as usize, v.texture.clone()));
+                                self.scratch.keep.views.push(v);
+                            }
+                            if let (Some(s), Some(ss)) = (sampler, fr.sampler_slot) {
+                                fs_res.push(Mtl3Res::Samp(ss as usize, s.mtl.clone()));
+                                self.scratch.keep.samplers.push(s);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(pc_size) = fm.push_constant_size {
+                    let n = (pc_size as usize).min(self.push_constants.len());
+                    let slice = self.push_constants[..n].to_vec();
+                    let (b, off) = self.scratch.alloc_bytes(&slice)?;
+                    fs_res.push(Mtl3Res::Buf(
+                        vk_shader::PUSH_CONSTANT_BUFFER as usize,
+                        b,
+                        off,
+                    ));
+                }
+                if !sizes.is_empty() {
+                    let bytes: Vec<u8> = sizes.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let (b, off) = self.scratch.alloc_bytes(&bytes)?;
+                    fs_res.push(Mtl3Res::Buf(vk_shader::SIZES_BUFFER as usize, b, off));
+                }
+            }
+
+            if let Some(ref d) = dss {
+                self.scratch.keep.dss.push(d.clone());
+            }
+            match &saved_render {
+                SavedRenderTarget::Subpass { framebuffer, .. } => {
+                    for v in &framebuffer.attachments {
+                        self.scratch.keep.views.push(Arc::clone(v));
+                    }
+                }
+                SavedRenderTarget::Dynamic {
+                    colors,
+                    depth,
+                    stencil,
+                    ..
+                } => {
+                    for c in colors {
+                        if let Some(ref v) = c.view {
+                            self.scratch.keep.views.push(Arc::clone(v));
+                        }
+                        if let Some(ref rv) = c.resolve_view {
+                            self.scratch.keep.views.push(Arc::clone(rv));
+                        }
+                    }
+                    for att in [depth, stencil].into_iter().flatten() {
+                        if let Some(ref v) = att.view {
+                            self.scratch.keep.views.push(Arc::clone(v));
+                        }
+                    }
+                }
+            }
+            self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
+            self.end_encoder();
+            self.flush_pending_queries()?;
+            self.end_encoder();
+
+            let eval_pso = t.eval_pso.clone();
+            let has_depth = self.has_depth_att;
+            let saved_ref = &saved_render;
+            let dss_ref = &dss;
+            let rset = self.scratch.take_for_flush();
+            let mut run = |mcb: &ProtocolObject<dyn MTLCommandBuffer>| -> Result<(), String> {
+                if !should_draw {
+                    return Ok(());
+                }
+                let pass = MTLRenderPassDescriptor::new();
+                match saved_ref {
+                    SavedRenderTarget::Subpass {
+                        render_pass,
+                        framebuffer,
+                        subpass,
+                        ..
+                    } => {
+                        let sp = render_pass
+                            .subpasses
+                            .get(*subpass)
+                            .ok_or("invalid subpass index")?;
+                        for (i, &att_idx) in sp.color_attachments.iter().enumerate().take(8) {
+                            if att_idx == VK_ATTACHMENT_UNUSED {
+                                continue;
+                            }
+                            let view = framebuffer
+                                .attachments
+                                .get(att_idx as usize)
+                                .ok_or("bad fb attachment")?;
+                            let ca =
+                                unsafe { pass.colorAttachments().objectAtIndexedSubscript(i) };
+                            ca.setTexture(Some(&view.texture));
+                            ca.setLoadAction(MTLLoadAction::Load);
+                            let res_idx = sp
+                                .resolve_attachments
+                                .get(i)
+                                .copied()
+                                .unwrap_or(VK_ATTACHMENT_UNUSED);
+                            if res_idx != VK_ATTACHMENT_UNUSED {
+                                if let Some(rv) = framebuffer.attachments.get(res_idx as usize) {
+                                    ca.setResolveTexture(Some(&rv.texture));
+                                    ca.setStoreAction(MTLStoreAction::StoreAndMultisampleResolve);
+                                } else {
+                                    ca.setStoreAction(MTLStoreAction::Store);
+                                }
+                            } else {
+                                ca.setStoreAction(MTLStoreAction::Store);
+                            }
+                        }
+                        if let Some(ds_idx) = sp.depth_stencil_attachment {
+                            if ds_idx != VK_ATTACHMENT_UNUSED {
+                                let desc = render_pass
+                                    .attachments
+                                    .get(ds_idx as usize)
+                                    .ok_or("bad ds attachment")?;
+                                let view = framebuffer
+                                    .attachments
+                                    .get(ds_idx as usize)
+                                    .ok_or("bad fb ds attachment")?;
+                                if vk_is_depth_format(desc.format) {
+                                    let da = pass.depthAttachment();
+                                    da.setTexture(Some(&view.texture));
+                                    da.setLoadAction(MTLLoadAction::Load);
+                                    da.setStoreAction(MTLStoreAction::Store);
+                                }
+                                if vk_is_stencil_format(desc.format) {
+                                    let sa = pass.stencilAttachment();
+                                    sa.setTexture(Some(&view.texture));
+                                    sa.setLoadAction(MTLLoadAction::Load);
+                                    sa.setStoreAction(MTLStoreAction::Store);
+                                }
+                            }
+                        }
+                        pass.setRenderTargetWidth(framebuffer.width.max(1) as usize);
+                        pass.setRenderTargetHeight(framebuffer.height.max(1) as usize);
+                        if framebuffer.layers > 1 {
+                            pass.setRenderTargetArrayLength(framebuffer.layers as usize);
+                        }
+                    }
+                    SavedRenderTarget::Dynamic {
+                        layer_count,
+                        colors,
+                        depth,
+                        stencil,
+                        ..
+                    } => {
+                        for (i, c) in colors.iter().enumerate().take(8) {
+                            let Some(ref view) = c.view else { continue };
+                            let ca =
+                                unsafe { pass.colorAttachments().objectAtIndexedSubscript(i) };
+                            ca.setTexture(Some(&view.texture));
+                            ca.setLoadAction(MTLLoadAction::Load);
+                            if let Some(ref rv) = c.resolve_view {
+                                ca.setResolveTexture(Some(&rv.texture));
+                                ca.setStoreAction(MTLStoreAction::StoreAndMultisampleResolve);
+                            } else {
+                                ca.setStoreAction(MTLStoreAction::Store);
+                            }
+                        }
+                        if let Some(Some(ref view)) = depth.as_ref().map(|d| &d.view) {
+                            let da = pass.depthAttachment();
+                            da.setTexture(Some(&view.texture));
+                            da.setLoadAction(MTLLoadAction::Load);
+                            da.setStoreAction(MTLStoreAction::Store);
+                        }
+                        if let Some(Some(ref view)) = stencil.as_ref().map(|s| &s.view) {
+                            let sa = pass.stencilAttachment();
+                            sa.setTexture(Some(&view.texture));
+                            sa.setLoadAction(MTLLoadAction::Load);
+                            sa.setStoreAction(MTLStoreAction::Store);
+                        }
+                        pass.setRenderTargetWidth(rt_w as usize);
+                        pass.setRenderTargetHeight(rt_h as usize);
+                        if *layer_count > 1 {
+                            pass.setRenderTargetArrayLength(*layer_count as usize);
+                        }
+                    }
+                }
+                let re = mcb
+                    .renderCommandEncoderWithDescriptor(&pass)
+                    .ok_or("failed to create Metal 3 render encoder for tessellation")?;
+                re.setRenderPipelineState(&eval_pso);
+                re.setViewport(mtl_vp);
+                re.setScissorRect(mtl_sc);
+                re.setCullMode(vk_cull_mode(cull));
+                re.setFrontFacingWinding(vk_front_face(ff));
+                re.setDepthClipMode(if depth_clip {
+                    MTLDepthClipMode::Clip
+                } else {
+                    MTLDepthClipMode::Clamp
+                });
+                re.setTriangleFillMode(if poly_mode == 1 {
+                    MTLTriangleFillMode::Lines
+                } else {
+                    MTLTriangleFillMode::Fill
+                });
+                if has_depth {
+                    re.setDepthBias_slopeScale_clamp(bias_c, bias_s, bias_cl);
+                }
+                re.setBlendColorRed_green_blue_alpha(bc[0], bc[1], bc[2], bc[3]);
+                if let Some(ref d) = dss_ref {
+                    re.setDepthStencilState(Some(d));
+                }
+                re.setStencilFrontReferenceValue_backReferenceValue(st_front, st_back);
+                unsafe {
+                    re.setVertexBuffer_offset_atIndex(Some(&state_buf), state_off, vk_tess::STATE);
+                    re.setVertexBuffer_offset_atIndex(
+                        Some(&patches_buf),
+                        patches_off,
+                        vk_tess::PATCHES,
+                    );
+                    for item in &eval_res {
+                        match item {
+                            Mtl3Res::Buf(s, b, off) => {
+                                re.setVertexBuffer_offset_atIndex(Some(b), *off, *s)
+                            }
+                            Mtl3Res::Tex(s, tex) => re.setVertexTexture_atIndex(Some(tex), *s),
+                            Mtl3Res::Samp(s, smp) => {
+                                re.setVertexSamplerState_atIndex(Some(smp), *s)
+                            }
+                        }
+                    }
+                    for item in &fs_res {
+                        match item {
+                            Mtl3Res::Buf(s, b, off) => {
+                                re.setFragmentBuffer_offset_atIndex(Some(b), *off, *s)
+                            }
+                            Mtl3Res::Tex(s, tex) => re.setFragmentTexture_atIndex(Some(tex), *s),
+                            Mtl3Res::Samp(s, smp) => {
+                                re.setFragmentSamplerState_atIndex(Some(smp), *s)
+                            }
+                        }
+                    }
+                    re.setTessellationFactorBuffer_offset_instanceStride(
+                        Some(&factors_buf),
+                        factors_off,
+                        0,
+                    );
+                    re.drawPatches_patchStart_patchCount_patchIndexBuffer_patchIndexBufferOffset_instanceCount_baseInstance(
+                        draw.state[1] as usize,
+                        0,
+                        draw.patch_count as usize,
+                        None,
+                        0,
+                        1,
+                        0,
+                    );
+                }
+                re.endEncoding();
+                Ok(())
+            };
+            self.bridge
+                .flush_and_run_mtl3(self.cb, rset, self.scratch.keep, &mut run)?;
+            self.pending_queue_barrier = true;
+            self.paused_render = true;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_trace_rays(
+        &mut self,
+        rgen: VkStridedDeviceAddressRegionKHR,
+        miss: VkStridedDeviceAddressRegionKHR,
+        hit: VkStridedDeviceAddressRegionKHR,
+        call: VkStridedDeviceAddressRegionKHR,
+        dims: (u32, u32, u32),
+        indirect_addr: Option<u64>,
+        buffers: &[Arc<VkBufferObj>],
+    ) -> Result<(), String> {
+        if indirect_addr.is_none() && (dims.0 == 0 || dims.1 == 0 || dims.2 == 0) {
+            return Ok(());
+        }
+        let Some(pipe_arc) = self.ray_tracing_pipe.clone() else {
+            return Err("vkCmdTraceRays without bound ray tracing pipeline".into());
+        };
+        let VkPipelineObj::RayTracing(ref rt) = *pipe_arc else {
+            return Err("bound pipeline is not a ray tracing pipeline".into());
+        };
+        let rt: &RayTracingPipelineData = rt;
+        if rt.passes.is_empty() {
+            return Ok(());
+        }
+        self.ensure_ycbcr_for_desc(VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR)?;
+
+        let mut selected: Option<usize> = if rt.passes.len() == 1 {
+            Some(0)
+        } else if rgen.device_address != 0 {
+            let mut found = None;
+            for b in buffers {
+                if let Some(bound) = b.binding() {
+                    let base = bound.mtl.gpuAddress().wrapping_add(bound.offset);
+                    if rgen.device_address >= base
+                        && rgen.device_address.saturating_add(8) <= base.saturating_add(b.size)
+                        && bound.mtl.storageMode() == MTLStorageMode::Shared
+                    {
+                        let rel = (rgen.device_address - base) as usize;
+                        let ptr = unsafe {
+                            (bound.mtl.contents().as_ptr() as *const u8)
+                                .add(bound.offset as usize + rel)
+                        };
+                        let magic = unsafe { rd(ptr as *const u32) };
+                        let grp = unsafe { rd(ptr.add(4) as *const u32) };
+                        if magic == RAY_HANDLE_MAGIC {
+                            found = rt.passes.iter().position(|p| p.raygen_group == grp);
+                        }
+                        break;
+                    }
+                }
+            }
+            found
+        } else {
+            None
+        };
+        let multi_gpu = rt.passes.len() > 1 && selected.is_none();
+        if !multi_gpu && selected.is_none() {
+            selected = Some(0);
+        }
+
+        let regions = [rgen, miss, hit, call];
+        let pass_indices: Vec<usize> = if let Some(idx) = selected {
+            vec![idx]
+        } else {
+            (0..rt.passes.len()).collect()
+        };
+
+        for p_idx in pass_indices {
+            let pass = &rt.passes[p_idx];
+            let plan = &pass.iface;
+            let status_addr = self.scratch.alloc_zeroed(8)?;
+            let (phys_addr, phys_len) = if plan.physical_reads {
+                let mut spans: Vec<u64> = Vec::with_capacity(buffers.len() * 2);
+                for b in buffers {
+                    if let Some(addr) = b.gpu_address() {
+                        if addr != 0 && b.size > 0 {
+                            spans.push(addr);
+                            spans.push(b.size);
+                            self.scratch.keep.buffers.push(Arc::clone(b));
+                        }
+                    }
+                }
+                if spans.is_empty() {
+                    (0u64, 0u64)
+                } else {
+                    let bytes: Vec<u8> = spans.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    (self.scratch.alloc_addr(&bytes)?, (spans.len() / 2) as u64)
+                }
+            } else {
+                (0u64, 0u64)
+            };
+
+            let (rec_addr, rec_len) = if plan.record_min_bytes.iter().any(|&n| n != 0) {
+                let mut spans: Vec<u64> = Vec::with_capacity(pass.record_slots.len() * 2);
+                for (&(kind, slot), &min_b) in
+                    pass.record_slots.iter().zip(&plan.record_min_bytes)
+                {
+                    let reg = regions[kind as usize];
+                    let stride = if reg.stride == 0 { reg.size } else { reg.stride };
+                    let off = u64::from(slot).saturating_mul(stride);
+                    let avail = if reg.device_address != 0
+                        && stride > RAY_GROUP_HANDLE_SIZE as u64
+                        && off.saturating_add(stride) <= reg.size
+                    {
+                        stride - RAY_GROUP_HANDLE_SIZE as u64
+                    } else {
+                        0
+                    };
+                    if avail >= u64::from(min_b) && avail > 0 {
+                        spans.push(
+                            reg.device_address
+                                .wrapping_add(off)
+                                .wrapping_add(RAY_GROUP_HANDLE_SIZE as u64),
+                        );
+                        spans.push(avail);
+                    } else if min_b == 0 {
+                        spans.push(0);
+                        spans.push(0);
+                    } else {
+                        return Err(format!(
+                            "ray tracing SBT region {kind} slot {slot} missing {min_b}-byte record data"
+                        ));
+                    }
+                }
+                let bytes: Vec<u8> = spans.iter().flat_map(|w| w.to_le_bytes()).collect();
+                (
+                    self.scratch.alloc_addr(&bytes)?,
+                    pass.record_slots.len() as u64,
+                )
+            } else {
+                (0u64, 0u64)
+            };
+
+            let mut words: Vec<u64> = Vec::with_capacity(plan.argument_words as usize);
+            words.extend_from_slice(&[
+                status_addr,
+                phys_addr,
+                phys_len,
+                rec_addr,
+                rec_len,
+                0,
+                0,
+                u64::from(dims.0) | (u64::from(dims.1) << 32),
+                u64::from(dims.2),
+            ]);
+            for b in &plan.bindings {
+                match b.kind {
+                    vk_ray::Kind::Push => {
+                        let n = (b.min_bytes as usize).clamp(4, self.push_constants.len());
+                        let slice = self.push_constants[..n].to_vec();
+                        let addr = self.scratch.alloc_addr(&slice)?;
+                        words.push(addr);
+                        words.push(n as u64);
+                    }
+                    vk_ray::Kind::Uniform | vk_ray::Kind::Storage => {
+                        let set = b.set.ok_or("ray buffer binding missing set")?;
+                        let binding = b.binding.ok_or("ray buffer binding missing binding")?;
+                        let val = self
+                            .ray_tracing_desc
+                            .sets
+                            .get(&set)
+                            .and_then(|s| s.entries.get(&(binding, 0)))
+                            .cloned();
+                        let dyn_off = self
+                            .ray_tracing_desc
+                            .dynamic_offsets
+                            .get(&(set, binding))
+                            .copied()
+                            .unwrap_or(0);
+                        let Some(DescriptorValue::Buffer {
+                            buffer,
+                            offset,
+                            range,
+                        }) = val
+                        else {
+                            return Err(format!(
+                                "ray pipeline missing buffer set={set} binding={binding}"
+                            ));
+                        };
+                        let total_off = offset.saturating_add(dyn_off);
+                        let visible = if range == VK_WHOLE_SIZE {
+                            buffer.size.saturating_sub(total_off)
+                        } else {
+                            range.min(buffer.size.saturating_sub(total_off))
+                        };
+                        if visible < u64::from(b.min_bytes) {
+                            return Err(format!(
+                                "ray buffer set={set} binding={binding} shorter than {} bytes",
+                                b.min_bytes
+                            ));
+                        }
+                        let addr = buffer
+                            .gpu_address()
+                            .ok_or("unbound ray buffer")?
+                            .wrapping_add(total_off);
+                        words.push(addr);
+                        words.push(visible);
+                        self.scratch.keep.buffers.push(buffer);
+                    }
+                    vk_ray::Kind::Scene => {
+                        let set = b.set.ok_or("ray scene binding missing set")?;
+                        let binding = b.binding.ok_or("ray scene binding missing binding")?;
+                        let val = self
+                            .ray_tracing_desc
+                            .sets
+                            .get(&set)
+                            .and_then(|s| s.entries.get(&(binding, 0)))
+                            .cloned();
+                        let Some(DescriptorValue::AccelerationStructure(as_obj)) = val else {
+                            return Err(format!(
+                                "ray pipeline missing TLAS set={set} binding={binding}"
+                            ));
+                        };
+                        let hdr_addr = as_obj
+                            .header_gpu_address()
+                            .ok_or("unbound or BLAS acceleration structure bound as TLAS")?;
+                        let inst_cnt = as_obj
+                            .instance_count
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            as u64;
+                        let scene_words: [u64; 9] = [
+                            as_obj.resource_id,
+                            hdr_addr.wrapping_add(64),
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            inst_cnt,
+                        ];
+                        let scene_addr = self.scratch.alloc_addr(struct_bytes(&scene_words))?;
+                        words.push(scene_addr);
+                        self.scratch.keep.accel_structs.push(as_obj);
+                    }
+                    vk_ray::Kind::Texture | vk_ray::Kind::StorageImage => {
+                        let set = b.set.ok_or("ray image binding missing set")?;
+                        let binding = b.binding.ok_or("ray image binding missing binding")?;
+                        for elem in 0..b.count {
+                            let val = self
+                                .ray_tracing_desc
+                                .sets
+                                .get(&set)
+                                .and_then(|s| s.entries.get(&(binding, elem)))
+                                .cloned();
+                            let Some(DescriptorValue::Image { view: Some(v), .. }) = val else {
+                                return Err(format!(
+                                    "ray pipeline missing image set={set} binding={binding}[{elem}]"
+                                ));
+                            };
+                            let id = unsafe {
+                                std::mem::transmute::<MTLResourceID, u64>(
+                                    v.texture.gpuResourceID(),
+                                )
+                            };
+                            words.push(id);
+                            self.scratch.keep.views.push(v);
+                        }
+                    }
+                    vk_ray::Kind::Sampler => {
+                        let set = b.set.ok_or("ray sampler binding missing set")?;
+                        let binding = b.binding.ok_or("ray sampler binding missing binding")?;
+                        for elem in 0..b.count {
+                            let val = self
+                                .ray_tracing_desc
+                                .sets
+                                .get(&set)
+                                .and_then(|s| s.entries.get(&(binding, elem)))
+                                .cloned();
+                            let Some(DescriptorValue::Image {
+                                sampler: Some(s), ..
+                            }) = val
+                            else {
+                                return Err(format!(
+                                    "ray pipeline missing sampler set={set} binding={binding}[{elem}]"
+                                ));
+                            };
+                            let id = unsafe {
+                                std::mem::transmute::<MTLResourceID, u64>(s.mtl.gpuResourceID())
+                            };
+                            words.push(id);
+                            self.scratch.keep.samplers.push(s);
+                        }
+                    }
+                }
+            }
+            let args_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let args_addr = self.scratch.alloc_addr(&args_bytes)?;
+
+            let atd = MTL4ArgumentTableDescriptor::new();
+            atd.setInitializeBindings(true);
+            atd.setMaxBufferBindCount(1);
+            let table = self
+                .dev
+                .dev
+                .newArgumentTableWithDescriptor_error(&atd)
+                .map_err(|e| format!("ray argument table: {e}"))?;
+            unsafe { table.setAddress_atIndex(args_addr, 0) };
+
+            if indirect_addr.is_some() || multi_gpu {
+                let out_grid_addr = if multi_gpu {
+                    self.scratch.alloc_zeroed(12)?
+                } else {
+                    0
+                };
+                let params = PatchRayIndirectParams {
+                    indirect_addr: indirect_addr.unwrap_or(0),
+                    args_addr,
+                    out_grid_addr,
+                    rgen_addr: if multi_gpu { rgen.device_address } else { 0 },
+                    want_group: pass.raygen_group,
+                    inline_x: dims.0,
+                    inline_y: dims.1,
+                    inline_z: dims.2,
+                };
+                self.dispatch_util_1d("vk_patch_ray_indirect", struct_bytes(&params), 1)?;
+                let ActiveEncoder::Compute(ref e) = self.enc else {
+                    unreachable!();
+                };
+                e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                    MTLStages::Dispatch,
+                    MTLStages::Dispatch,
+                    MTL4VisibilityOptions::Device,
+                );
+                e.setComputePipelineState(&pass.pso);
+                e.setArgumentTable(Some(&table));
+                let dispatch_buf = if multi_gpu {
+                    out_grid_addr
+                } else {
+                    indirect_addr.unwrap()
+                };
+                unsafe {
+                    e.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(
+                        dispatch_buf,
+                        MTLSize {
+                            width: 1,
+                            height: 1,
+                            depth: 1,
+                        },
+                    );
+                }
+            } else {
+                self.ensure_compute()?;
+                let ActiveEncoder::Compute(ref e) = self.enc else {
+                    unreachable!();
+                };
+                e.setComputePipelineState(&pass.pso);
+                e.setArgumentTable(Some(&table));
+                e.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize {
+                        width: dims.0 as usize,
+                        height: dims.1 as usize,
+                        depth: dims.2 as usize,
+                    },
+                    MTLSize {
+                        width: 1,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            }
+            self.scratch.keep.tables.push(table);
+        }
+        for b in buffers {
+            let Some(base) = b.gpu_address() else { continue };
+            let end = base.saturating_add(b.size);
+            let touches = regions
+                .iter()
+                .any(|rg| rg.device_address != 0 && rg.device_address >= base && rg.device_address < end)
+                || indirect_addr.is_some_and(|a| a != 0 && a >= base && a < end);
+            if touches {
+                self.scratch.keep.buffers.push(Arc::clone(b));
+            }
+        }
+        self.scratch.keep.pipelines.push(pipe_arc);
+        Ok(())
+    }
+
     fn prepare_dispatch(&mut self) -> Result<(Arc<VkPipelineObj>, MTLSize), String> {
         let Some(pipe_arc) = self.compute_pipe.clone() else {
             return Err("dispatch without bound compute pipeline".into());
@@ -1498,6 +3538,7 @@ impl<'a> Encoder<'a> {
             return Err("bound pipeline is not compute".into());
         };
         let c: &ComputePipelineData = c;
+        self.ensure_ycbcr_for_desc(VK_PIPELINE_BIND_POINT_COMPUTE)?;
         self.ensure_compute()?;
         let table = self.build_argument_table(&c.meta, true, &[])?;
         let ActiveEncoder::Compute(ref e) = self.enc else {
@@ -1528,23 +3569,23 @@ impl<'a> Encoder<'a> {
                 Cmd::BindPipeline {
                     bind_point,
                     pipeline,
-                } => {
-                    if *bind_point == VK_PIPELINE_BIND_POINT_COMPUTE {
-                        self.compute_pipe = Some(Arc::clone(pipeline));
-                    } else {
-                        self.graphics_pipe = Some(Arc::clone(pipeline));
+                } => match *bind_point {
+                    VK_PIPELINE_BIND_POINT_COMPUTE => self.compute_pipe = Some(Arc::clone(pipeline)),
+                    VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR => {
+                        self.ray_tracing_pipe = Some(Arc::clone(pipeline));
                     }
-                }
+                    _ => self.graphics_pipe = Some(Arc::clone(pipeline)),
+                },
                 Cmd::BindDescriptorSets {
                     bind_point,
                     first_set,
                     sets,
                     dynamic_offsets,
                 } => {
-                    let target = if *bind_point == VK_PIPELINE_BIND_POINT_COMPUTE {
-                        &mut self.compute_desc
-                    } else {
-                        &mut self.graphics_desc
+                    let target = match *bind_point {
+                        VK_PIPELINE_BIND_POINT_COMPUTE => &mut self.compute_desc,
+                        VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR => &mut self.ray_tracing_desc,
+                        _ => &mut self.graphics_desc,
                     };
                     for (i, set) in sets.iter().enumerate() {
                         let set_idx = *first_set + i as u32;
@@ -1630,6 +3671,7 @@ impl<'a> Encoder<'a> {
                 }
                 Cmd::SetBlendConstants(c) => self.dyn_state.blend_constants = Some(*c),
                 Cmd::SetRasterizerDiscard(b) => self.dyn_state.rasterizer_discard = Some(*b),
+                Cmd::SetPatchControlPoints(n) => self.dyn_state.patch_control_points = Some(*n),
                 Cmd::SetPolygonMode(m) => self.dyn_state.polygon_mode = Some(*m),
                 Cmd::SetDepthClampEnable(b) => self.dyn_state.depth_clamp = Some(*b),
                 Cmd::SetDepthClipEnable(b) => self.dyn_state.depth_clip = Some(*b),
@@ -1658,7 +3700,29 @@ impl<'a> Encoder<'a> {
                     clears,
                 } => {
                     let occ = find_first_occlusion_query(&cmds[cmd_idx + 1..], true);
-                    self.open_render_subpass(render_pass, framebuffer, 0, clears, occ)?;
+                    let force_store = pass_may_pause(&cmds[cmd_idx + 1..], true)
+                        || self.desc_has_ycbcr(false)
+                        || matches!(
+                            self.graphics_pipe.as_deref(),
+                            Some(VkPipelineObj::Geometry(_) | VkPipelineObj::Tessellation(_))
+                        );
+                    self.paused_render = false;
+                    self.open_render_subpass(
+                        render_pass,
+                        framebuffer,
+                        0,
+                        clears,
+                        occ.clone(),
+                        false,
+                        force_store,
+                    )?;
+                    self.saved_render = Some(SavedRenderTarget::Subpass {
+                        render_pass: Arc::clone(render_pass),
+                        framebuffer: Arc::clone(framebuffer),
+                        subpass: 0,
+                        force_store,
+                        occ,
+                    });
                     self.active_rp = Some(ActiveRenderPass {
                         render_pass: Arc::clone(render_pass),
                         framebuffer: Arc::clone(framebuffer),
@@ -1672,13 +3736,29 @@ impl<'a> Encoder<'a> {
                         arp.subpass += 1;
                         let _ = arp.render_area;
                         let occ = find_first_occlusion_query(&cmds[cmd_idx + 1..], true);
+                        let force_store = pass_may_pause(&cmds[cmd_idx + 1..], true)
+                            || self.desc_has_ycbcr(false)
+                            || matches!(
+                                self.graphics_pipe.as_deref(),
+                                Some(VkPipelineObj::Geometry(_) | VkPipelineObj::Tessellation(_))
+                            );
+                        self.paused_render = false;
                         self.open_render_subpass(
                             &arp.render_pass,
                             &arp.framebuffer,
                             arp.subpass,
                             &arp.clears,
-                            occ,
+                            occ.clone(),
+                            false,
+                            force_store,
                         )?;
+                        self.saved_render = Some(SavedRenderTarget::Subpass {
+                            render_pass: Arc::clone(&arp.render_pass),
+                            framebuffer: Arc::clone(&arp.framebuffer),
+                            subpass: arp.subpass,
+                            force_store,
+                            occ,
+                        });
                         self.active_rp = Some(arp);
                     }
                 }
@@ -1686,6 +3766,8 @@ impl<'a> Encoder<'a> {
                     self.end_encoder();
                     self.flush_pending_queries()?;
                     self.active_rp = None;
+                    self.saved_render = None;
+                    self.paused_render = false;
                 }
                 Cmd::BeginRendering {
                     render_area,
@@ -1695,18 +3777,38 @@ impl<'a> Encoder<'a> {
                     stencil,
                 } => {
                     let occ = find_first_occlusion_query(&cmds[cmd_idx + 1..], false);
+                    let force_store = pass_may_pause(&cmds[cmd_idx + 1..], false)
+                        || self.desc_has_ycbcr(false)
+                        || matches!(
+                            self.graphics_pipe.as_deref(),
+                            Some(VkPipelineObj::Geometry(_) | VkPipelineObj::Tessellation(_))
+                        );
+                    self.paused_render = false;
                     self.open_dynamic_rendering(
                         *render_area,
                         *layer_count,
                         colors,
                         depth.as_ref(),
                         stencil.as_ref(),
-                        occ,
+                        occ.clone(),
+                        false,
+                        force_store,
                     )?;
+                    self.saved_render = Some(SavedRenderTarget::Dynamic {
+                        render_area: *render_area,
+                        layer_count: *layer_count,
+                        colors: colors.clone(),
+                        depth: depth.clone(),
+                        stencil: stencil.clone(),
+                        force_store,
+                        occ,
+                    });
                 }
                 Cmd::EndRendering => {
                     self.end_encoder();
                     self.flush_pending_queries()?;
+                    self.saved_render = None;
+                    self.paused_render = false;
                 }
                 Cmd::Draw {
                     vertex_count,
@@ -1715,6 +3817,29 @@ impl<'a> Encoder<'a> {
                     first_instance,
                 } => {
                     if *vertex_count == 0 || *instance_count == 0 {
+                        continue;
+                    }
+                    if matches!(self.graphics_pipe.as_deref(), Some(VkPipelineObj::Geometry(_))) {
+                        self.exec_geometry_draw(
+                            *vertex_count,
+                            *instance_count,
+                            *first_vertex,
+                            *first_instance,
+                            None,
+                        )?;
+                        continue;
+                    }
+                    if matches!(
+                        self.graphics_pipe.as_deref(),
+                        Some(VkPipelineObj::Tessellation(_))
+                    ) {
+                        self.exec_tessellation_draw(
+                            *vertex_count,
+                            *instance_count,
+                            *first_vertex,
+                            *first_instance,
+                            None,
+                        )?;
                         continue;
                     }
                     if let Some((prim, _)) = self.prepare_draw()? {
@@ -1745,6 +3870,31 @@ impl<'a> Encoder<'a> {
                     let Some((ib, ib_off, idx_ty)) = self.index_buffer.clone() else {
                         return Err("vkCmdDrawIndexed without bound index buffer".into());
                     };
+                    if matches!(self.graphics_pipe.as_deref(), Some(VkPipelineObj::Geometry(_))) {
+                        let elem_sz = if idx_ty == 1 { 4u64 } else { 2u64 };
+                        self.exec_geometry_draw(
+                            *index_count,
+                            *instance_count,
+                            0,
+                            *first_instance,
+                            Some((ib, ib_off + *first_index as u64 * elem_sz, idx_ty, *vertex_offset)),
+                        )?;
+                        continue;
+                    }
+                    if matches!(
+                        self.graphics_pipe.as_deref(),
+                        Some(VkPipelineObj::Tessellation(_))
+                    ) {
+                        let elem_sz = if idx_ty == 1 { 4u64 } else { 2u64 };
+                        self.exec_tessellation_draw(
+                            *index_count,
+                            *instance_count,
+                            *vertex_offset as u32,
+                            *first_instance,
+                            Some((ib, ib_off + *first_index as u64 * elem_sz, idx_ty, *vertex_offset)),
+                        )?;
+                        continue;
+                    }
                     if let Some((prim, _)) = self.prepare_draw()? {
                         let (mtl_ty, elem_sz): (MTLIndexType, u64) = if idx_ty == 1 {
                             (MTLIndexType::UInt32, 4)
@@ -1888,39 +4038,53 @@ impl<'a> Encoder<'a> {
                     if *max_draw_count == 0 {
                         continue;
                     }
-                    let cb = count_buffer
-                        .binding()
+                    let count_base = count_buffer
+                        .gpu_address()
                         .ok_or("unbound indirect count buffer")?;
-                    if cb.mtl.storageMode() != MTLStorageMode::Shared {
-                        return Err(
-                            "vkCmdDrawMeshTasksIndirectCountEXT requires host-visible count buffer"
-                                .into(),
-                        );
-                    }
                     let Some(end) = count_offset.checked_add(4) else {
                         return Err("indirect mesh count offset overflow".into());
                     };
                     if end > count_buffer.size {
                         return Err("indirect mesh count offset out of bounds".into());
                     }
-                    let count = unsafe {
-                        std::ptr::read_unaligned(
-                            (cb.mtl.contents().as_ptr() as *const u8)
-                                .add((cb.offset + *count_offset) as usize)
-                                .cast::<u32>(),
-                        )
-                    }
-                    .min(*max_draw_count);
-                    if count == 0 {
+                    let base = buffer.gpu_address().ok_or("unbound indirect mesh buffer")?;
+                    let avail_bytes = buffer.size.saturating_sub(*offset);
+                    let max_fitting = if avail_bytes < 12 {
+                        0u32
+                    } else if *stride == 0 {
+                        1u32
+                    } else {
+                        (1 + (avail_bytes - 12) / (*stride as u64)).min(u32::MAX as u64) as u32
+                    };
+                    let effective_max = (*max_draw_count).min(max_fitting);
+                    if effective_max == 0 {
                         continue;
                     }
+                    let scratch_bytes = (effective_max as usize)
+                        .checked_mul(12)
+                        .ok_or("indirect mesh scratch overflow")?;
+                    let dst_addr = self.scratch.alloc_zeroed(scratch_bytes)?;
+                    self.pause_render_encoder();
+                    let params = ClampMeshIndirectParams {
+                        src_addr: base.wrapping_add(*offset),
+                        dst_addr,
+                        count_addr: count_base.wrapping_add(*count_offset),
+                        max_draws: effective_max,
+                        stride: *stride,
+                    };
+                    self.dispatch_util_1d(
+                        "vk_clamp_mesh_indirect",
+                        struct_bytes(&params),
+                        effective_max,
+                    )?;
+                    self.end_encoder();
+                    self.resume_render_encoder()?;
                     if let Some((obj_t, mesh_t)) = self.prepare_mesh_draw()? {
-                        let base = buffer.gpu_address().ok_or("unbound indirect mesh buffer")?;
                         let ActiveEncoder::Render(ref e, _, _) = self.enc else {
                             unreachable!();
                         };
-                        for i in 0..count as u64 {
-                            let addr = base.wrapping_add(*offset + i * (*stride as u64));
+                        for i in 0..effective_max as u64 {
+                            let addr = dst_addr.wrapping_add(i * 12);
                             e.drawMeshThreadgroupsWithIndirectBuffer_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
                                 addr, obj_t, mesh_t,
                             );
@@ -1962,6 +4126,36 @@ impl<'a> Encoder<'a> {
                     }
                     self.scratch.keep.buffers.push(Arc::clone(buffer));
                 }
+                Cmd::TraceRays {
+                    rgen,
+                    miss,
+                    hit,
+                    call,
+                    w,
+                    h,
+                    d,
+                    buffers,
+                } => {
+                    self.exec_trace_rays(*rgen, *miss, *hit, *call, (*w, *h, *d), None, buffers)?;
+                }
+                Cmd::TraceRaysIndirect {
+                    rgen,
+                    miss,
+                    hit,
+                    call,
+                    indirect_addr,
+                    buffers,
+                } => {
+                    self.exec_trace_rays(
+                        *rgen,
+                        *miss,
+                        *hit,
+                        *call,
+                        (0, 0, 0),
+                        Some(*indirect_addr),
+                        buffers,
+                    )?;
+                }
                 Cmd::CopyBuffer { src, dst, regions } => {
                     self.ensure_compute()?;
                     let sb = src.binding().ok_or("unbound copy src buffer")?;
@@ -1988,12 +4182,30 @@ impl<'a> Encoder<'a> {
                 }
                 Cmd::CopyImage { src, dst, regions } => {
                     self.ensure_compute()?;
-                    let st = src.mtl().ok_or("unbound copy src image")?;
-                    let dt = dst.mtl().ok_or("unbound copy dst image")?;
                     let ActiveEncoder::Compute(ref e) = self.enc else {
                         unreachable!();
                     };
                     for r in regions {
+                        let st = if src.is_ycbcr() {
+                            let p = crate::resource::ycbcr_plane_index(r.src_subresource.aspect_mask)
+                                .unwrap_or(0);
+                            src.plane_mtl(p).ok_or("unbound YCbCr copy src plane")?
+                        } else {
+                            src.mtl().ok_or("unbound copy src image")?
+                        };
+                        let dt = if dst.is_ycbcr() {
+                            let p = crate::resource::ycbcr_plane_index(r.dst_subresource.aspect_mask)
+                                .unwrap_or(0);
+                            dst.plane_mtl(p).ok_or("unbound YCbCr copy dst plane")?
+                        } else {
+                            dst.mtl().ok_or("unbound copy dst image")?
+                        };
+                        let sdiv = vk_ycbcr_format_info(src.format)
+                            .filter(|yi| yi.plane_count == 1)
+                            .map_or(1, |yi| yi.planes[0].div_x);
+                        let ddiv = vk_ycbcr_format_info(dst.format)
+                            .filter(|yi| yi.plane_count == 1)
+                            .map_or(1, |yi| yi.planes[0].div_x);
                         let layers = r
                             .src_subresource
                             .layer_count
@@ -2005,12 +4217,12 @@ impl<'a> Encoder<'a> {
                                     (r.src_subresource.base_array_layer + l) as usize,
                                     r.src_subresource.mip_level as usize,
                                     MTLOrigin {
-                                        x: r.src_offset.x.max(0) as usize,
+                                        x: (r.src_offset.x.max(0) as u32 / sdiv) as usize,
                                         y: r.src_offset.y.max(0) as usize,
                                         z: r.src_offset.z.max(0) as usize,
                                     },
                                     MTLSize {
-                                        width: r.extent.width as usize,
+                                        width: r.extent.width.div_ceil(sdiv) as usize,
                                         height: r.extent.height as usize,
                                         depth: r.extent.depth as usize,
                                     },
@@ -2018,7 +4230,7 @@ impl<'a> Encoder<'a> {
                                     (r.dst_subresource.base_array_layer + l) as usize,
                                     r.dst_subresource.mip_level as usize,
                                     MTLOrigin {
-                                        x: r.dst_offset.x.max(0) as usize,
+                                        x: (r.dst_offset.x.max(0) as u32 / ddiv) as usize,
                                         y: r.dst_offset.y.max(0) as usize,
                                         z: r.dst_offset.z.max(0) as usize,
                                     },
@@ -2026,19 +4238,44 @@ impl<'a> Encoder<'a> {
                             }
                         }
                     }
+                    if dst.is_ycbcr() {
+                        dst.mark_ycbcr_dirty();
+                        self.resolved_ycbcr.clear();
+                    }
                     self.scratch.keep.images.push(Arc::clone(src));
                     self.scratch.keep.images.push(Arc::clone(dst));
                 }
                 Cmd::CopyBufferToImage { src, dst, regions } => {
                     self.ensure_compute()?;
                     let sb = src.binding().ok_or("unbound copy src buffer")?;
-                    let dt = dst.mtl().ok_or("unbound copy dst image")?;
-                    let (bpb, bw, bh) = vk_format_block_info(dst.format)
-                        .ok_or("unsupported format in copyBufferToImage")?;
+                    let yi = vk_ycbcr_format_info(dst.format);
                     let ActiveEncoder::Compute(ref e) = self.enc else {
                         unreachable!();
                     };
                     for r in regions {
+                        let (dt, bpb, bw, bh, x_div) = if let Some(info) = yi {
+                            let p = crate::resource::ycbcr_plane_index(
+                                r.image_subresource.aspect_mask,
+                            )
+                            .unwrap_or(0);
+                            if p >= info.plane_count {
+                                return Err("invalid YCbCr plane in copyBufferToImage".into());
+                            }
+                            let pl = info.planes[p];
+                            let tex = dst
+                                .plane_mtl(p)
+                                .ok_or("unbound YCbCr plane in copyBufferToImage")?;
+                            if info.plane_count == 1 {
+                                (tex, pl.bpb, pl.div_x, 1, pl.div_x)
+                            } else {
+                                (tex, pl.bpb, 1, 1, 1)
+                            }
+                        } else {
+                            let dt = dst.mtl().ok_or("unbound copy dst image")?;
+                            let (bpb, bw, bh) = vk_format_block_info(dst.format)
+                                .ok_or("unsupported format in copyBufferToImage")?;
+                            (dt, bpb, bw, bh, 1)
+                        };
                         let row_px = if r.buffer_row_length != 0 {
                             r.buffer_row_length
                         } else {
@@ -2060,7 +4297,7 @@ impl<'a> Encoder<'a> {
                                     bpr,
                                     bpi,
                                     MTLSize {
-                                        width: r.image_extent.width as usize,
+                                        width: r.image_extent.width.div_ceil(x_div) as usize,
                                         height: r.image_extent.height as usize,
                                         depth: r.image_extent.depth as usize,
                                     },
@@ -2068,7 +4305,7 @@ impl<'a> Encoder<'a> {
                                     (r.image_subresource.base_array_layer + l) as usize,
                                     r.image_subresource.mip_level as usize,
                                     MTLOrigin {
-                                        x: r.image_offset.x.max(0) as usize,
+                                        x: (r.image_offset.x.max(0) as u32 / x_div) as usize,
                                         y: r.image_offset.y.max(0) as usize,
                                         z: r.image_offset.z.max(0) as usize,
                                     },
@@ -2077,19 +4314,44 @@ impl<'a> Encoder<'a> {
                             }
                         }
                     }
+                    if dst.is_ycbcr() {
+                        dst.mark_ycbcr_dirty();
+                        self.resolved_ycbcr.clear();
+                    }
                     self.scratch.keep.buffers.push(Arc::clone(src));
                     self.scratch.keep.images.push(Arc::clone(dst));
                 }
                 Cmd::CopyImageToBuffer { src, dst, regions } => {
                     self.ensure_compute()?;
-                    let st = src.mtl().ok_or("unbound copy src image")?;
                     let db = dst.binding().ok_or("unbound copy dst buffer")?;
-                    let (bpb, bw, bh) = vk_format_block_info(src.format)
-                        .ok_or("unsupported format in copyImageToBuffer")?;
+                    let yi = vk_ycbcr_format_info(src.format);
                     let ActiveEncoder::Compute(ref e) = self.enc else {
                         unreachable!();
                     };
                     for r in regions {
+                        let (st, bpb, bw, bh, x_div) = if let Some(info) = yi {
+                            let p = crate::resource::ycbcr_plane_index(
+                                r.image_subresource.aspect_mask,
+                            )
+                            .unwrap_or(0);
+                            if p >= info.plane_count {
+                                return Err("invalid YCbCr plane in copyImageToBuffer".into());
+                            }
+                            let pl = info.planes[p];
+                            let tex = src
+                                .plane_mtl(p)
+                                .ok_or("unbound YCbCr plane in copyImageToBuffer")?;
+                            if info.plane_count == 1 {
+                                (tex, pl.bpb, pl.div_x, 1, pl.div_x)
+                            } else {
+                                (tex, pl.bpb, 1, 1, 1)
+                            }
+                        } else {
+                            let st = src.mtl().ok_or("unbound copy src image")?;
+                            let (bpb, bw, bh) = vk_format_block_info(src.format)
+                                .ok_or("unsupported format in copyImageToBuffer")?;
+                            (st, bpb, bw, bh, 1)
+                        };
                         let row_px = if r.buffer_row_length != 0 {
                             r.buffer_row_length
                         } else {
@@ -2110,12 +4372,12 @@ impl<'a> Encoder<'a> {
                                     (r.image_subresource.base_array_layer + l) as usize,
                                     r.image_subresource.mip_level as usize,
                                     MTLOrigin {
-                                        x: r.image_offset.x.max(0) as usize,
+                                        x: (r.image_offset.x.max(0) as u32 / x_div) as usize,
                                         y: r.image_offset.y.max(0) as usize,
                                         z: r.image_offset.z.max(0) as usize,
                                     },
                                     MTLSize {
-                                        width: r.image_extent.width as usize,
+                                        width: r.image_extent.width.div_ceil(x_div) as usize,
                                         height: r.image_extent.height as usize,
                                         depth: r.image_extent.depth as usize,
                                     },
@@ -2795,9 +5057,62 @@ impl<'a> Encoder<'a> {
                 }
                 Cmd::BuildAccelerationStructures(builds) => {
                     for b in builds {
-                        let (desc, scratch_len) = raytracing::prepare_build(self.dev, b, |bytes| {
-                            self.scratch.alloc_addr(bytes)
-                        })?;
+                        let (desc, scratch_len) = match raytracing::prepare_build(
+                            self.dev,
+                            b,
+                            |len| self.scratch.alloc_zeroed(len),
+                        )? {
+                            PreparedBuild::Blas { desc, scratch_len } => (desc, scratch_len),
+                            PreparedBuild::Tlas(prep) => {
+                                if prep.chunks.is_empty() {
+                                    let params = RtInstancesParams {
+                                        src: 0,
+                                        dst: 0,
+                                        header: prep.header_addr,
+                                        tlas_id: prep.tlas_id,
+                                        null_blas_id: prep.null_blas_id,
+                                        dst_offset: 0,
+                                        count: 0,
+                                        init_header: 1,
+                                        pointers: 0,
+                                    };
+                                    self.dispatch_util_1d(
+                                        "vk_rt_instances",
+                                        struct_bytes(&params),
+                                        1,
+                                    )?;
+                                } else {
+                                    for (ci, ch) in prep.chunks.iter().enumerate() {
+                                        let params = RtInstancesParams {
+                                            src: ch.src_addr,
+                                            dst: prep.dst_instances_addr,
+                                            header: prep.header_addr,
+                                            tlas_id: prep.tlas_id,
+                                            null_blas_id: prep.null_blas_id,
+                                            dst_offset: ch.dst_offset,
+                                            count: ch.count,
+                                            init_header: u32::from(ci == 0),
+                                            pointers: u32::from(ch.array_of_pointers),
+                                        };
+                                        self.dispatch_util_1d(
+                                            "vk_rt_instances",
+                                            struct_bytes(&params),
+                                            ch.count,
+                                        )?;
+                                    }
+                                }
+                                let ActiveEncoder::Compute(ref e) = self.enc else {
+                                    unreachable!();
+                                };
+                                e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                                    MTLStages::Dispatch,
+                                    MTLStages::AccelerationStructure | MTLStages::Dispatch,
+                                    MTL4VisibilityOptions::Device,
+                                );
+                                (prep.desc, prep.scratch_len)
+                            }
+                        };
+                        self.scratch.keep.buffers.extend(b.buffers.iter().cloned());
                         self.ensure_compute()?;
                         let ActiveEncoder::Compute(ref e) = self.enc else {
                             unreachable!();
@@ -3062,7 +5377,9 @@ impl<'a> Encoder<'a> {
                     self.pending_queue_barrier = true;
                     self.scratch.keep.images.push(Arc::clone(image));
                 }
-                Cmd::Barrier => match &self.enc {
+                Cmd::Barrier => {
+                    self.resolved_ycbcr.clear();
+                    match &self.enc {
                     ActiveEncoder::Compute(e) => {
                         e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
                             COMPUTE_STAGES,
@@ -3080,7 +5397,8 @@ impl<'a> Encoder<'a> {
                     ActiveEncoder::None => {
                         self.pending_queue_barrier = true;
                     }
-                },
+                }
+                }
                 Cmd::SetEvent(ev) => ev.set(),
                 Cmd::ResetEvent(ev) => ev.reset(),
                 Cmd::ExecuteCommands(lists) => {
@@ -3108,25 +5426,31 @@ fn blit_option_for_aspect(aspect: u32, format: u32) -> MTLBlitOption {
 
 pub fn replay_into_metal(
     dev: &'static Device,
-    cb: &ProtocolObject<dyn MTL4CommandBuffer>,
+    cb: &mut Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
     batches: &[Vec<Cmd>],
     keep: &mut SubmissionKeepAlive,
+    bridge: &mut dyn Mtl3Bridge,
 ) -> Result<(), String> {
     let mut enc = Encoder {
         dev,
         cb,
+        bridge,
         scratch: UploadScratch::new(dev, keep),
         enc: ActiveEncoder::None,
         pending_queue_barrier: true,
         compute_pipe: None,
         graphics_pipe: None,
+        ray_tracing_pipe: None,
         compute_desc: DescriptorBindState::default(),
         graphics_desc: DescriptorBindState::default(),
+        ray_tracing_desc: DescriptorBindState::default(),
         push_constants: [0u8; 4096],
         vertex_buffers: HashMap::new(),
         index_buffer: None,
         dyn_state: DynamicState::default(),
         active_rp: None,
+        saved_render: None,
+        paused_render: false,
         has_depth_att: false,
         has_stencil_att: false,
         active_vis_chunk: None,
@@ -3134,6 +5458,7 @@ pub fn replay_into_metal(
         render_ts_count: 0,
         pending_ts_resolves: Vec::new(),
         pending_avail: Vec::new(),
+        resolved_ycbcr: HashSet::new(),
     };
     let res = (|| {
         for batch in batches {

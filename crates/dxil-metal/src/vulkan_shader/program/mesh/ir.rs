@@ -599,3 +599,148 @@ pub(super) fn emit(s: &Source<'_>, adapted: Adapted) -> Result<(StageInfo, Strin
         format!("namespace {namespace} {{\nusing metal::uint3;\n{msl}\n}}\n"),
     ))
 }
+
+pub(super) fn emit_vulkan(
+    s: &Source<'_>,
+    adapted: Adapted,
+    push_buf: u8,
+    sizes_buf: u8,
+    max_group: u32,
+) -> Result<VulkanMeshStage> {
+    let options = ShaderOptions {
+        optimize: false,
+        bindings: BindingOptions {
+            push_constant_buffer: push_buf,
+            sizes_buffer: sizes_buf,
+            ..Default::default()
+        },
+        limits: MetalLimits {
+            buffers: 31,
+            textures: 128,
+            samplers: 16,
+            threads_per_group: max_group,
+        },
+        ..Default::default()
+    };
+    let prepared = prepare(ShaderSource::Spirv(&adapted.bytes), &options)
+        .map_err(|e| unsupported(format!("mesh body import: {e}")))?;
+    if prepared.has_extensions() {
+        return Err(unsupported(
+            "additional lowering requires a different mesh interface",
+        ));
+    }
+    let mut m = prepared.module().clone();
+    if s.payload.is_some() {
+        let payload = global(&m, "pfPayload")?;
+        m.global_variables[payload].space = AddressSpace::TaskPayload;
+        m.entry_points[0].task_payload = Some(payload);
+    }
+    match s.model {
+        Model::MeshEXT => mesh_entry(&mut m, &adapted)?,
+        Model::TaskEXT => task_entry(&mut m)?,
+        _ => return Err(unsupported("expected TaskEXT or MeshEXT model")),
+    }
+    let caps = msl::supported_capabilities()
+        | Capabilities::MESH_SHADER
+        | Capabilities::MESH_SHADER_POINT_TOPOLOGY;
+    let info = Validator::new(ValidationFlags::all(), caps)
+        .validate_resolved_overrides(&m)
+        .map_err(|e| unsupported(format!("native mesh validation: {e:?}")))?;
+    let uses = info.get_entry_point(0);
+    let mut l = Layouter::default();
+    l.update(m.to_ctx()).map_err(|e| invalid(e.to_string()))?;
+    let threads = s.threads.ok_or_else(|| invalid("missing mesh workgroup"))?;
+    if threads != m.entry_points[0].workgroup_size {
+        return Err(invalid("resolved workgroup size differs from source"));
+    }
+    let payload_bytes = m.entry_points[0]
+        .task_payload
+        .filter(|_| s.payload.is_some())
+        .map(|id| {
+            let ty = m.global_variables[id].ty;
+            l[ty]
+                .size
+                .checked_next_multiple_of(16)
+                .filter(|&n| n > 0 && n <= MAX_PAYLOAD)
+                .ok_or_else(|| unsupported("mesh payload allocation exceeds Metal limit"))
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let task_payload_bytes = if s.model == Model::TaskEXT {
+        if payload_bytes > 0 {
+            payload_bytes
+        } else {
+            16
+        }
+    } else {
+        0
+    };
+    let plan = BindingPlan::for_entry(&m, uses, &options.bindings, options.limits, false)
+        .map_err(|e| unsupported(e.to_string()))?;
+    let shared_bytes: u32 = plan.threadgroup_memory.iter().map(|v| v.length).sum();
+    if shared_bytes > MAX_SHARED {
+        return Err(unsupported("mesh shared storage exceeds 32 KiB"));
+    }
+    let object_threadgroup_lengths = plan
+        .threadgroup_memory
+        .iter()
+        .filter(|_| s.model == Model::TaskEXT)
+        .map(|v| v.length)
+        .collect();
+    let (topology, max_vertices, max_primitives) = if let Some(ref mi) = m.entry_points[0].mesh_info
+    {
+        let mo = outputs(s, &m, &l, mi)?;
+        (Some(mo.topology), mo.max_vertices, mo.max_primitives)
+    } else {
+        (None, 0, 0)
+    };
+    let entry = if s.model == Model::TaskEXT {
+        "vk_object"
+    } else {
+        "vk_mesh"
+    };
+    m.entry_points[0].name = entry.into();
+    let writer = msl::Options {
+        lang_version: MSL.into(),
+        per_entry_point_map: [(entry.into(), plan.naga_resources())].into(),
+        fake_missing_bindings: false,
+        zero_initialize_workgroup_memory: false,
+        force_loop_bounding: false,
+        task_dispatch_limits: Some(TaskDispatchLimits {
+            max_mesh_workgroups_per_dim: MAX_GRID,
+            max_mesh_workgroups_total: MAX_GRID,
+        }),
+        ..Default::default()
+    };
+    let pipeline = msl::PipelineOptions {
+        allow_and_force_point_size: s.topology == Some(Topology::Points),
+        ..Default::default()
+    };
+    let (msl_body, names) = msl::write_string(&m, &info, &writer, &pipeline)
+        .map_err(|e| unsupported(format!("mesh MSL: {e}")))?;
+    if !matches!(names.entry_point_names.as_slice(), [Ok(name)] if name == entry) {
+        return Err(unsupported(format!(
+            "mesh MSL exports: {:?}",
+            names.entry_point_names
+        )));
+    }
+    let stripped = msl_body
+        .strip_prefix("// language: metal4.0\n#include <metal_stdlib>\n#include <simd/simd.h>\n")
+        .ok_or_else(|| unsupported("unexpected Naga Metal prologue"))?;
+    let ns = format!("pf_{}", crate::vulkan_store::digest(stripped.as_bytes()));
+    let msl = format!(
+        "#include <metal_stdlib>\n#include <simd/simd.h>\nnamespace {ns} {{\nusing metal::uint3;\n{stripped}\n}}\n"
+    );
+    Ok(VulkanMeshStage {
+        msl,
+        function_name: format!("{ns}::{entry}"),
+        threads,
+        payload_bytes,
+        task_payload_bytes,
+        object_threadgroup_lengths,
+        plan,
+        topology,
+        max_vertices,
+        max_primitives,
+    })
+}

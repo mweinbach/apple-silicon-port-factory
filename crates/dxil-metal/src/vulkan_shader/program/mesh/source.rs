@@ -34,6 +34,8 @@ pub(super) struct Source<'a> {
     pub threads: Option<[u32; 3]>,
     pub grid_bound: Option<[u32; 3]>,
     pub warnings: Vec<String>,
+    pub extended: bool,
+    pub max_group: u32,
 }
 
 pub(super) fn debug(op: Op) -> bool {
@@ -66,7 +68,7 @@ fn string(words: &[u32]) -> Result<String> {
 // Keep the admissible opcodes explicit. In particular, no pointer phi, alias
 // through memory, volatile operands, floating-point controls or unhandled
 // stage side effects can cross the output or dispatch rewrite.
-fn result_id(op: Op, a: &[u32]) -> Result<Option<u32>> {
+fn result_id(op: Op, a: &[u32], extended: bool) -> Result<Option<u32>> {
     use Op::*;
     match (op, a) {
         (op, _) if debug(op) => Ok(None),
@@ -79,6 +81,11 @@ fn result_id(op: Op, a: &[u32]) -> Result<Option<u32>> {
         | (Extension, [_, ..])
         | (EntryPoint | MemberDecorate, [_, _, _, ..])
         | (ExecutionMode | ExecutionModeId | Decorate, [_, _, ..]) => Ok(None),
+        (ImageWrite, [_, _, _, ..]) | (MemoryBarrier, [_, _]) | (AtomicStore, [_, _, _, _])
+            if extended =>
+        {
+            Ok(None)
+        }
         (ExtInstImport, [id, ..])
         | (TypeVoid | TypeBool | Label, [id])
         | (TypeInt, [id, 32, 0 | 1])
@@ -87,6 +94,81 @@ fn result_id(op: Op, a: &[u32]) -> Result<Option<u32>> {
         | (TypeArray | TypePointer, [id, _, _])
         | (TypeStruct | TypeFunction, [id, _, ..])
         | (TypeRuntimeArray, [id, _]) => Ok(Some(*id)),
+        (TypeSampler, [id])
+        | (TypeInt, [id, 8 | 16 | 64, 0 | 1])
+        | (TypeFloat, [id, 16])
+        | (TypeSampledImage, [id, _])
+        | (TypeImage, [id, ..])
+            if extended =>
+        {
+            Ok(Some(*id))
+        }
+        (
+            ExtInst
+            | SampledImage
+            | Image
+            | ImageFetch
+            | ImageRead
+            | ImageSampleExplicitLod
+            | ImageSampleDrefExplicitLod
+            | ImageSampleImplicitLod
+            | ImageQuerySize
+            | ImageQuerySizeLod
+            | ImageQueryLevels
+            | ImageQuerySamples
+            | FRem
+            | SDiv
+            | SRem
+            | SMod
+            | ShiftRightArithmetic
+            | FOrdNotEqual
+            | FUnordEqual
+            | FUnordNotEqual
+            | FUnordLessThan
+            | FUnordLessThanEqual
+            | FUnordGreaterThan
+            | FUnordGreaterThanEqual
+            | VectorInsertDynamic
+            | UConvert
+            | SConvert
+            | FConvert
+            | AtomicLoad
+            | AtomicExchange
+            | AtomicCompareExchange
+            | AtomicIAdd
+            | AtomicISub
+            | AtomicSMax
+            | AtomicUMax
+            | AtomicSMin
+            | AtomicUMin
+            | AtomicAnd
+            | AtomicOr
+            | AtomicXor
+            | GroupNonUniformElect
+            | GroupNonUniformAll
+            | GroupNonUniformAny
+            | GroupNonUniformAllEqual
+            | GroupNonUniformBroadcast
+            | GroupNonUniformBroadcastFirst
+            | GroupNonUniformShuffle
+            | GroupNonUniformShuffleXor
+            | GroupNonUniformShuffleUp
+            | GroupNonUniformShuffleDown
+            | GroupNonUniformIAdd
+            | GroupNonUniformFAdd
+            | GroupNonUniformIMul
+            | GroupNonUniformFMul
+            | GroupNonUniformSMin
+            | GroupNonUniformUMin
+            | GroupNonUniformFMin
+            | GroupNonUniformSMax
+            | GroupNonUniformUMax
+            | GroupNonUniformFMax
+            | GroupNonUniformBitwiseAnd
+            | GroupNonUniformBitwiseOr
+            | GroupNonUniformBitwiseXor,
+            [_, id, ..],
+        ) if extended => Ok(Some(*id)),
         (
             ConstantTrue | ConstantFalse | SpecConstantTrue | SpecConstantFalse | ConstantNull
             | FunctionParameter,
@@ -223,6 +305,11 @@ impl<'a> Source<'a> {
                 | D::PerPrimitiveEXT,
                 [],
             ) => 1,
+            (D::RowMajor | D::NonUniform | D::Coherent | D::Restrict | D::BufferBlock | D::Invariant, [])
+                if self.extended =>
+            {
+                1
+            }
             (
                 D::SpecId
                 | D::Offset
@@ -243,6 +330,10 @@ impl<'a> Source<'a> {
     }
 
     pub fn read(stage: Stage<'a>) -> Result<Self> {
+        Self::read_with(stage, false, MAX_GROUP)
+    }
+
+    pub fn read_with(stage: Stage<'a>, extended: bool, max_group: u32) -> Result<Self> {
         let model = stage
             .model
             .ok_or_else(|| unsupported("mesh execution model"))?;
@@ -277,6 +368,8 @@ impl<'a> Source<'a> {
             threads: None,
             grid_bound: None,
             warnings: vec![],
+            extended,
+            max_group,
         };
         let mut caps = BTreeSet::new();
         let mut modes = BTreeSet::new();
@@ -323,7 +416,7 @@ impl<'a> Source<'a> {
                     _ => (),
                 }
             }
-            if let Some(id) = result_id(op, a)? {
+            if let Some(id) = result_id(op, a, extended)? {
                 if id == 0 || id >= stage.words[3] || s.defs.insert(id, s.insts.len()).is_some() {
                     return Err(invalid(format!("duplicate or out of bounds result %{id}")));
                 }
@@ -332,14 +425,42 @@ impl<'a> Source<'a> {
                 Op::Capability => {
                     let c = Cap::from_u32(a[0])
                         .ok_or_else(|| unsupported("unknown mesh capability"))?;
-                    if !matches!(
-                        c,
-                        Cap::Shader
-                            | Cap::Matrix
-                            | Cap::MeshShadingEXT
-                            | Cap::GroupNonUniform
-                            | Cap::GroupNonUniformBallot
-                    ) {
+                    let ext_cap = extended
+                        && matches!(
+                            c,
+                            Cap::ImageQuery
+                                | Cap::Sampled1D
+                                | Cap::Image1D
+                                | Cap::SampledCubeArray
+                                | Cap::ImageCubeArray
+                                | Cap::StorageImageExtendedFormats
+                                | Cap::StorageImageReadWithoutFormat
+                                | Cap::StorageImageWriteWithoutFormat
+                                | Cap::Int8
+                                | Cap::Int16
+                                | Cap::Int64
+                                | Cap::Float16
+                                | Cap::StorageBuffer16BitAccess
+                                | Cap::UniformAndStorageBuffer16BitAccess
+                                | Cap::StorageBuffer8BitAccess
+                                | Cap::UniformAndStorageBuffer8BitAccess
+                                | Cap::GroupNonUniformVote
+                                | Cap::GroupNonUniformArithmetic
+                                | Cap::GroupNonUniformShuffle
+                                | Cap::GroupNonUniformShuffleRelative
+                                | Cap::ClipDistance
+                                | Cap::CullDistance
+                        );
+                    if !ext_cap
+                        && !matches!(
+                            c,
+                            Cap::Shader
+                                | Cap::Matrix
+                                | Cap::MeshShadingEXT
+                                | Cap::GroupNonUniform
+                                | Cap::GroupNonUniformBallot
+                        )
+                    {
                         return Err(unsupported(format!("mesh capability {c:?}")));
                     }
                     caps.insert(c);
@@ -347,6 +468,11 @@ impl<'a> Source<'a> {
                 Op::Extension => match string(a)?.as_str() {
                     "SPV_EXT_mesh_shader" => mesh_ext = true,
                     "SPV_KHR_storage_buffer_storage_class" => (),
+                    "SPV_KHR_16bit_storage"
+                    | "SPV_KHR_8bit_storage"
+                    | "SPV_KHR_non_semantic_info"
+                    | "SPV_KHR_vulkan_memory_model"
+                        if extended => {}
                     other => return Err(unsupported(format!("mesh extension {other}"))),
                 },
                 Op::ExtInstImport if string(&a[1..])? != "GLSL.std.450" => {
@@ -430,6 +556,7 @@ impl<'a> Source<'a> {
                             | Space::Uniform
                             | Space::StorageBuffer
                             | Space::Private => (),
+                            Space::PushConstant | Space::UniformConstant if extended => (),
                             Space::Output if model != Model::TaskEXT => (),
                             Space::Workgroup if !fragment => (),
                             Space::TaskPayloadWorkgroupEXT if !fragment => {
@@ -523,7 +650,8 @@ impl<'a> Source<'a> {
             ) {
                 continue;
             }
-            let ty = self.def(i.a[0])?.op;
+            let ty_id = self.insts[n].a[0];
+            let ty = self.def(ty_id)?.op;
             let boolean = matches!(i.op, Op::SpecConstantTrue | Op::SpecConstantFalse);
             if (boolean && ty != Op::TypeBool)
                 || (!boolean && !matches!(ty, Op::TypeInt | Op::TypeFloat))
@@ -557,11 +685,14 @@ impl<'a> Source<'a> {
                     Op::Constant
                 };
             }
-            if ty == Op::TypeFloat && (!f32::from_bits(bits).is_finite() || bits == 0x80000000) {
+            if ty == Op::TypeFloat
+                && self.def(ty_id)?.a.get(1) == Some(&32)
+                && (!f32::from_bits(bits).is_finite() || bits == 0x80000000)
+            {
                 return Err(unsupported("exceptional float literal"));
             }
         }
-        if !supplied.is_empty()
+        if (!self.extended && !supplied.is_empty())
             || specs.len() != self.decor.keys().filter(|k| k.2 == D::SpecId).count()
         {
             return Err(invalid("unknown or unsupported specialization ID"));

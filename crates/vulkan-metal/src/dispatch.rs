@@ -15,12 +15,16 @@ use crate::device::{
     metal_device, registry, CmdBufEntry, VkDeviceObj, VkInstanceObj, VkPhysicalDeviceObj,
     API_VERSION, DEVICE_EXTENSIONS, INSTANCE_EXTENSIONS, QUEUE_COUNT, RT_DEVICE_EXTENSIONS,
 };
-use crate::format::{vk_format_block_info, vk_format_properties, vk_format_to_mtl};
+use crate::format::{
+    vk_format_block_info, vk_format_properties, vk_format_to_mtl, vk_ycbcr_format_info,
+};
 use crate::memory::{memory_properties, VkDeviceMemoryObj};
 use crate::pipeline::{
-    create_compute_pipeline, create_graphics_pipeline, AttachmentDesc, SubpassDesc,
+    create_compute_pipeline, create_graphics_pipeline, create_ray_tracing_pipeline, AttachmentDesc, SubpassDesc,
     VkFramebufferObj, VkPipelineCacheObj, VkRenderPassObj, VkShaderModuleObj,
 };
+use crate::programs::{encode_ray_group_handle, RAY_GROUP_HANDLE_SIZE};
+use crate::pipeline::VkPipelineObj;
 use crate::query::VkQueryPoolObj;
 use crate::queue::{
     SparseBindBatch, SparseBufferBind, SparseImageBind, SparseImageOpaqueBind,
@@ -428,7 +432,7 @@ pub unsafe extern "C" fn vk_get_physical_device_image_format_properties(
     if registry().physical_devices.get_usize(phys).is_none() || p_props.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if vk_format_to_mtl(format).is_none() {
+    if vk_format_to_mtl(format).is_none() && vk_ycbcr_format_info(format).is_none() {
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     let props = match image_type {
@@ -482,6 +486,20 @@ pub unsafe extern "C" fn vk_get_physical_device_image_format_properties2(
         let mut out = rd(p_props);
         out.image_format_properties = inner;
         wr(p_props, out);
+        if !out.p_next.is_null() {
+            let mut pn = out.p_next;
+            for _ in 0..32 {
+                if pn.is_null() {
+                    break;
+                }
+                let hdr = rd(pn as *const VkBaseOutStructure);
+                if hdr.s_type == VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES
+                {
+                    wr((pn as *mut u8).add(16) as *mut u32, 1);
+                }
+                pn = hdr.p_next as *mut c_void;
+            }
+        }
     }
     res
 }
@@ -1436,8 +1454,18 @@ pub unsafe extern "C" fn vk_get_image_memory_requirements2(
     if p_info.is_null() || p_reqs.is_null() {
         return;
     }
+    let info = rd(p_info);
+    let plane = find_pnext::<VkImagePlaneMemoryRequirementsInfo>(
+        info.p_next,
+        VK_STRUCTURE_TYPE_IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO,
+    )
+    .and_then(|pi| crate::resource::ycbcr_plane_index(pi.plane_aspect));
     let mut out = rd(p_reqs);
-    vk_get_image_memory_requirements(device, rd(p_info).image, &mut out.memory_requirements);
+    if let Some(dev) = get_dev(device) {
+        if let Some(img) = dev.images.get(info.image) {
+            out.memory_requirements = img.plane_memory_requirements(plane);
+        }
+    }
     wr(p_reqs, out);
     fill_dedicated_pnext(out.p_next);
 }
@@ -1492,11 +1520,22 @@ pub unsafe extern "C" fn vk_bind_image_memory2(
     if count > 0 && p_infos.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    let Some(dev) = get_dev(device) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
     for i in 0..count as usize {
         let info = rd(p_infos.add(i));
-        let r = vk_bind_image_memory(device, info.image, info.memory, info.memory_offset);
-        if r != VK_SUCCESS {
-            return r;
+        let plane = find_pnext::<VkBindImagePlaneMemoryInfo>(
+            info.p_next,
+            VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO,
+        )
+        .and_then(|pi| crate::resource::ycbcr_plane_index(pi.plane_aspect));
+        let (Some(img), Some(mem)) = (dev.images.get(info.image), dev.memories.get(info.memory))
+        else {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        };
+        if let Err(e) = img.bind_plane(plane, mem, info.memory_offset) {
+            return e;
         }
     }
     VK_SUCCESS
@@ -1505,7 +1544,7 @@ pub unsafe extern "C" fn vk_bind_image_memory2(
 pub unsafe extern "C" fn vk_get_image_subresource_layout(
     device: usize,
     image: u64,
-    _p_subresource: *const VkImageSubresource,
+    p_subresource: *const VkImageSubresource,
     p_layout: *mut VkSubresourceLayout,
 ) {
     use objc2_metal::MTLDevice;
@@ -1518,6 +1557,17 @@ pub unsafe extern "C" fn vk_get_image_subresource_layout(
     let Some(img) = dev.images.get(image) else {
         return;
     };
+    if img.is_ycbcr() {
+        let plane = if !p_subresource.is_null() {
+            crate::resource::ycbcr_plane_index(rd(p_subresource).aspect_mask).unwrap_or(0)
+        } else {
+            0
+        };
+        if let Some(layout) = img.plane_layout(plane) {
+            wr(p_layout, layout);
+        }
+        return;
+    }
     let (bpb, bw, bh) = vk_format_block_info(img.format).unwrap_or((4, 1, 1));
     let align = dev
         .dev
@@ -1559,7 +1609,12 @@ pub unsafe extern "C" fn vk_create_image_view(
     let Some(img) = dev.images.get(ci.image) else {
         return VK_ERROR_INITIALIZATION_FAILED;
     };
-    match VkImageViewObj::new(img, &ci) {
+    let ycbcr = find_pnext::<VkSamplerYcbcrConversionInfo>(
+        ci.p_next,
+        VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO,
+    )
+    .and_then(|yi| dev.ycbcr_conversions.get(yi.conversion));
+    match VkImageViewObj::new(img, &ci, ycbcr) {
         Ok(v) => {
             wr(p_view, dev.image_views.insert(Arc::new(v)));
             VK_SUCCESS
@@ -1594,7 +1649,12 @@ pub unsafe extern "C" fn vk_create_sampler(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let ci = rd(p_ci);
-    match VkSamplerObj::new(dev.dev, &ci) {
+    let ycbcr = find_pnext::<VkSamplerYcbcrConversionInfo>(
+        ci.p_next,
+        VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO,
+    )
+    .and_then(|yi| dev.ycbcr_conversions.get(yi.conversion));
+    match VkSamplerObj::new(dev.dev, &ci, ycbcr) {
         Ok(s) => {
             wr(p_sampler, dev.samplers.insert(Arc::new(s)));
             VK_SUCCESS
@@ -1664,6 +1724,7 @@ pub unsafe extern "C" fn vk_create_descriptor_set_layout(
                 binding: b.binding,
                 descriptor_type: b.descriptor_type,
                 descriptor_count: b.descriptor_count,
+                partially_bound: bflags & VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT != 0,
                 variable_count: bflags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT != 0,
                 immutable_samplers: imm,
             });
@@ -3027,6 +3088,15 @@ pub unsafe extern "C" fn vk_cmd_set_rasterizer_discard_enable(cmd: usize, enable
     }
 }
 
+pub unsafe extern "C" fn vk_cmd_set_patch_control_points_ext(
+    cmd: usize,
+    patch_control_points: u32,
+) {
+    if let Some(e) = get_cmd(cmd) {
+        e.cmd.push(Cmd::SetPatchControlPoints(patch_control_points));
+    }
+}
+
 pub unsafe extern "C" fn vk_cmd_set_noop_u32(_cmd: usize, _v: u32) {}
 
 pub unsafe extern "C" fn vk_cmd_set_depth_bounds(cmd: usize, min: f32, max: f32) {
@@ -3924,23 +3994,38 @@ pub unsafe extern "C" fn vk_update_descriptor_set_with_template(
 }
 
 pub unsafe extern "C" fn vk_create_sampler_ycbcr_conversion(
-    _device: usize,
-    _p_ci: *const c_void,
+    device: usize,
+    p_ci: *const c_void,
     _p_allocator: *const c_void,
     p_ycbcr: *mut u64,
 ) -> VkResult {
     if !p_ycbcr.is_null() {
         wr(p_ycbcr, 0);
     }
-    log::warn!(target: "vulkan", "vkCreateSamplerYcbcrConversion: samplerYcbcrConversion is not supported");
-    VK_ERROR_FEATURE_NOT_PRESENT
+    let Some(dev) = get_dev(device) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    if p_ci.is_null() || p_ycbcr.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let ci = rd(p_ci as *const VkSamplerYcbcrConversionCreateInfo);
+    match crate::resource::VkSamplerYcbcrConversionObj::new(&ci) {
+        Ok(obj) => {
+            wr(p_ycbcr, dev.ycbcr_conversions.insert(Arc::new(obj)));
+            VK_SUCCESS
+        }
+        Err(e) => e,
+    }
 }
 
 pub unsafe extern "C" fn vk_destroy_sampler_ycbcr_conversion(
-    _device: usize,
-    _ycbcr: u64,
+    device: usize,
+    ycbcr: u64,
     _p_allocator: *const c_void,
 ) {
+    if let Some(dev) = get_dev(device) {
+        dev.ycbcr_conversions.remove(ycbcr);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4592,6 +4677,153 @@ pub unsafe extern "C" fn vk_deferred_operation_join_khr(_device: usize, _op: u64
 // Mesh Shaders (VK_EXT_mesh_shader)
 // ---------------------------------------------------------------------------
 
+pub unsafe extern "C" fn vk_create_ray_tracing_pipelines_khr(
+    device: usize,
+    _deferred_op: u64,
+    _cache: u64,
+    count: u32,
+    p_cis: *const VkRayTracingPipelineCreateInfoKHR,
+    _p_allocator: *const c_void,
+    p_pipelines: *mut u64,
+) -> VkResult {
+    let Some(dev) = get_dev(device) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    if !dev.dev.dev.supportsRaytracing() {
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if count > 0 && (p_cis.is_null() || p_pipelines.is_null()) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    for i in 0..count as usize {
+        wr(p_pipelines.add(i), 0);
+    }
+    let mut created = Vec::with_capacity(count as usize);
+    for i in 0..count as usize {
+        let ci = rd(p_cis.add(i));
+        match create_ray_tracing_pipeline(dev.dev, &ci, |h| dev.shader_modules.get(h)) {
+            Ok(p) => created.push(Arc::new(p)),
+            Err(e) => {
+                log::error!(target: "vulkan", "vkCreateRayTracingPipelinesKHR[{i}]: {e}");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
+    }
+    for (i, p) in created.into_iter().enumerate() {
+        wr(p_pipelines.add(i), dev.pipelines.insert(p));
+    }
+    VK_SUCCESS
+}
+
+pub unsafe extern "C" fn vk_get_ray_tracing_shader_group_handles_khr(
+    device: usize,
+    pipeline: u64,
+    first_group: u32,
+    group_count: u32,
+    data_size: usize,
+    p_data: *mut c_void,
+) -> VkResult {
+    let Some(dev) = get_dev(device) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(pipe) = dev.pipelines.get(pipeline) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    let VkPipelineObj::RayTracing(ref rt) = *pipe else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(end_group) = first_group.checked_add(group_count) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    if end_group > rt.group_count {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let need = (group_count as usize).saturating_mul(RAY_GROUP_HANDLE_SIZE);
+    if need > data_size || (need > 0 && p_data.is_null()) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    for i in 0..group_count {
+        let h = encode_ray_group_handle(rt.pipeline_id, first_group + i);
+        std::ptr::copy_nonoverlapping(
+            h.as_ptr(),
+            (p_data as *mut u8).add(i as usize * RAY_GROUP_HANDLE_SIZE),
+            RAY_GROUP_HANDLE_SIZE,
+        );
+    }
+    VK_SUCCESS
+}
+
+pub unsafe extern "C" fn vk_get_ray_tracing_shader_group_stack_size_khr(
+    _device: usize,
+    _pipeline: u64,
+    _group: u32,
+    _group_shader: u32,
+) -> VkDeviceSize {
+    0
+}
+
+pub unsafe extern "C" fn vk_cmd_set_ray_tracing_pipeline_stack_size_khr(
+    _cmd: usize,
+    _pipeline_stack_size: u32,
+) {
+}
+
+pub unsafe extern "C" fn vk_cmd_trace_rays_khr(
+    cmd: usize,
+    p_rgen: *const VkStridedDeviceAddressRegionKHR,
+    p_miss: *const VkStridedDeviceAddressRegionKHR,
+    p_hit: *const VkStridedDeviceAddressRegionKHR,
+    p_call: *const VkStridedDeviceAddressRegionKHR,
+    w: u32,
+    h: u32,
+    d: u32,
+) {
+    let Some(e) = get_cmd(cmd) else { return };
+    let read_reg = |p: *const VkStridedDeviceAddressRegionKHR| {
+        if p.is_null() {
+            VkStridedDeviceAddressRegionKHR::default()
+        } else {
+            rd(p)
+        }
+    };
+    e.cmd.push(Cmd::TraceRays {
+        rgen: read_reg(p_rgen),
+        miss: read_reg(p_miss),
+        hit: read_reg(p_hit),
+        call: read_reg(p_call),
+        w,
+        h,
+        d,
+        buffers: e.device.buffers.snapshot(),
+    });
+}
+
+pub unsafe extern "C" fn vk_cmd_trace_rays_indirect_khr(
+    cmd: usize,
+    p_rgen: *const VkStridedDeviceAddressRegionKHR,
+    p_miss: *const VkStridedDeviceAddressRegionKHR,
+    p_hit: *const VkStridedDeviceAddressRegionKHR,
+    p_call: *const VkStridedDeviceAddressRegionKHR,
+    indirect_addr: u64,
+) {
+    let Some(e) = get_cmd(cmd) else { return };
+    let read_reg = |p: *const VkStridedDeviceAddressRegionKHR| {
+        if p.is_null() {
+            VkStridedDeviceAddressRegionKHR::default()
+        } else {
+            rd(p)
+        }
+    };
+    e.cmd.push(Cmd::TraceRaysIndirect {
+        rgen: read_reg(p_rgen),
+        miss: read_reg(p_miss),
+        hit: read_reg(p_hit),
+        call: read_reg(p_call),
+        indirect_addr,
+        buffers: e.device.buffers.snapshot(),
+    });
+}
+
 pub unsafe extern "C" fn vk_cmd_draw_mesh_tasks_ext(cmd: usize, x: u32, y: u32, z: u32) {
     if let Some(e) = get_cmd(cmd) {
         e.cmd.push(Cmd::DrawMeshTasks { x, y, z });
@@ -4915,6 +5147,7 @@ fn lookup_device(name: &str, exts: Option<&HashSet<String>>) -> Option<*const c_
         "vkCmdSetRasterizerDiscardEnable" | "vkCmdSetRasterizerDiscardEnableEXT" => {
             fn_ptr!(vk_cmd_set_rasterizer_discard_enable)
         }
+        "vkCmdSetPatchControlPointsEXT" => fn_ptr!(vk_cmd_set_patch_control_points_ext),
         "vkCmdBeginRenderPass" => fn_ptr!(vk_cmd_begin_render_pass),
         "vkCmdBeginRenderPass2" | "vkCmdBeginRenderPass2KHR" => fn_ptr!(vk_cmd_begin_render_pass2),
         "vkCmdNextSubpass" => fn_ptr!(vk_cmd_next_subpass),
@@ -4999,6 +5232,24 @@ fn lookup_device(name: &str, exts: Option<&HashSet<String>>) -> Option<*const c_
         }
         "vkCmdDrawMeshTasksIndirectCountEXT" if has("VK_EXT_mesh_shader") => {
             fn_ptr!(vk_cmd_draw_mesh_tasks_indirect_count_ext)
+        }
+        "vkCreateRayTracingPipelinesKHR" if has("VK_KHR_ray_tracing_pipeline") => {
+            fn_ptr!(vk_create_ray_tracing_pipelines_khr)
+        }
+        "vkGetRayTracingShaderGroupHandlesKHR" if has("VK_KHR_ray_tracing_pipeline") => {
+            fn_ptr!(vk_get_ray_tracing_shader_group_handles_khr)
+        }
+        "vkGetRayTracingShaderGroupStackSizeKHR" if has("VK_KHR_ray_tracing_pipeline") => {
+            fn_ptr!(vk_get_ray_tracing_shader_group_stack_size_khr)
+        }
+        "vkCmdSetRayTracingPipelineStackSizeKHR" if has("VK_KHR_ray_tracing_pipeline") => {
+            fn_ptr!(vk_cmd_set_ray_tracing_pipeline_stack_size_khr)
+        }
+        "vkCmdTraceRaysKHR" if has("VK_KHR_ray_tracing_pipeline") => {
+            fn_ptr!(vk_cmd_trace_rays_khr)
+        }
+        "vkCmdTraceRaysIndirectKHR" if has("VK_KHR_ray_tracing_pipeline") => {
+            fn_ptr!(vk_cmd_trace_rays_indirect_khr)
         }
         "vkCmdFillBuffer" => fn_ptr!(vk_cmd_fill_buffer),
         "vkCmdUpdateBuffer" => fn_ptr!(vk_cmd_update_buffer),

@@ -44,7 +44,7 @@ impl Source<'_> {
             }
             size
         };
-        check_group(size, MAX_GROUP)?;
+        check_group(size, self.max_group)?;
         Ok(size)
     }
 
@@ -64,7 +64,11 @@ impl Source<'_> {
             };
             let facts = match i.op {
                 Op::TypeBool => (1, 1, None),
-                Op::TypeInt | Op::TypeFloat => (4, 4, None),
+                Op::TypeInt | Op::TypeFloat => {
+                    let bytes = (u64::from(a[1]) / 8).max(1);
+                    (bytes, bytes, None)
+                }
+                Op::TypeImage | Op::TypeSampler | Op::TypeSampledImage if self.extended => continue,
                 Op::TypeVector => {
                     let (scalar, _, _) = child(a[1])?;
                     if !matches!(
@@ -88,6 +92,14 @@ impl Source<'_> {
                     (stride * u64::from(a[2]), stride, Some(stride as u32))
                 }
                 Op::TypeArray | Op::TypeRuntimeArray => {
+                    if self.extended
+                        && matches!(
+                            self.def(a[1])?.op,
+                            Op::TypeImage | Op::TypeSampler | Op::TypeSampledImage
+                        )
+                    {
+                        continue;
+                    }
                     let (size, align, matrix) = child(a[1])?;
                     let stride = self
                         .dec(a[0], None, D::ArrayStride)
@@ -292,7 +304,10 @@ impl Source<'_> {
                         return Err(invalid("entry writes output before setting mesh counts"));
                     }
                     if self.ty(a[1])? != ty
-                        || matches!(space, Space::Uniform | Space::Input)
+                        || matches!(
+                            space,
+                            Space::Uniform | Space::Input | Space::PushConstant | Space::UniformConstant
+                        )
                         || (space == Space::TaskPayloadWorkgroupEXT && self.model != Model::TaskEXT)
                     {
                         return Err(invalid("store type or read-only destination"));
@@ -341,11 +356,19 @@ impl Source<'_> {
                         let mut bound = [0; 3];
                         let mut known = BTreeMap::new();
                         for (b, &id) in bound.iter_mut().zip(a) {
-                            *b = self.upper(id, 0, &mut known).ok_or_else(|| {
-                                unsupported(format!("cannot bound mesh child grid operand %{id}"))
-                            })?;
+                            *b = match self.upper(id, 0, &mut known) {
+                                Some(v) => v,
+                                None if self.extended => MAX_GRID,
+                                None => {
+                                    return Err(unsupported(format!(
+                                        "cannot bound mesh child grid operand %{id}"
+                                    )))
+                                }
+                            };
                         }
-                        check_child_grid(bound)?;
+                        if !self.extended {
+                            check_child_grid(bound)?;
+                        }
                         self.grid_bound = Some(bound);
                     } else {
                         for (&id, limit) in a.iter().zip([self.vertices, self.primitives]) {

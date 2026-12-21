@@ -430,6 +430,9 @@ pub(crate) fn get_shader(r: &mut Reader, key: u128) -> Result<CompiledShader, Er
     if matches!(shader.native_bindings, Some(crate::native::NativeBindings::Vulkan(_))) {
         crate::spirv_metal::vulkan::validate_artifact(&shader)?;
     }
+    if matches!(shader.native_bindings, Some(crate::native::NativeBindings::VulkanProgram(_))) {
+        crate::spirv_metal::vulkan::validate_program_artifact(&shader)?;
+    }
     Ok(shader)
 }
 
