@@ -29,7 +29,7 @@ use super::pipeline::{compute_pipeline_from_function_tg, MtlComputePipeline};
 use super::resource::MtlBuffer;
 
 /// Bump whenever `ptx.rs` codegen changes so on-disk PSO archives stay fresh.
-pub(crate) const TRANSLATOR_VERSION: &str = "v8";
+pub(crate) const TRANSLATOR_VERSION: &str = "v9";
 
 const MAX_TEX_SLOTS: usize = 8192;
 const MAX_SURF_SLOTS: usize = 4096;
@@ -3225,5 +3225,144 @@ skip:
         let out = run_ptx_buf(ptx, "test_sat", [1, 1, 1], [1, 1, 1], 28, &[]);
         let vals: Vec<i32> = out.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
         assert_eq!(vals, [i32::MAX, i32::MIN, 7, i32::MIN, i32::MAX, -7, i32::MAX]);
+    }
+
+    #[test]
+    fn gpu_ptx_set_bool_vote_partial_and_cvt_sat() {
+        if crate::metal::device().is_none() {
+            return;
+        }
+        // `set` with BoolOp (scalar + f16x2) and integer-to-integer `cvt.sat`.
+        let ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_set_cvt(.param .u64 out_ptr) {
+    .reg .pred %p<2>;
+    .reg .b32 %r<18>;
+    .reg .f32 %f<2>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd0, [out_ptr];
+    setp.eq.u32 %p0, 0, 1; // false
+    setp.eq.u32 %p1, 1, 1; // true
+    set.eq.and.u32.u32 %r0, 1, 1, %p0;   // 0
+    set.eq.and.u32.u32 %r1, 1, 1, !%p0;  // 0xffffffff
+    set.eq.or.u32.u32  %r2, 1, 2, %p1;   // 0xffffffff
+    set.eq.xor.u32.u32 %r3, 1, 1, %p1;   // 0
+    set.eq.and.f32.u32 %f0, 1, 1, %p0;   // 0.0
+    set.eq.or.f32.u32  %f1, 1, 2, %p1;   // 1.0
+    // f16x2: a = (1.0h=0x3c00, 3.0h=0x4200), b = (2.0h=0x4000, 2.0h=0x4000) -> lt = (true, false)
+    mov.b32 %r4, 0x42003c00;
+    mov.b32 %r5, 0x40004000;
+    set.lt.and.f16x2.f16x2 %r6, %r4, %r5, %p0;  // (0.0h, 0.0h) = 0x00000000
+    set.lt.and.f16x2.f16x2 %r7, %r4, %r5, %p1;  // (1.0h, 0.0h) = 0x00003c00
+    set.lt.or.u32.f16x2    %r8, %r4, %r5, %p1;  // (0xffff, 0xffff) = 0xffffffff
+    set.lt.xor.u32.f16x2   %r9, %r4, %r5, %p1;  // (0x0000, 0xffff) = 0xffff0000
+
+    cvt.sat.s8.s32  %r10, 1000;                 // 127
+    cvt.sat.s8.s32  %r11, -1000;                // -128 (sign-ext 0xffffff80)
+    cvt.sat.u8.s32  %r12, -5;                   // 0
+    cvt.sat.u8.s32  %r13, 500;                  // 255
+    cvt.sat.u16.u32 %r14, 70000;                // 65535
+    cvt.sat.s32.u32 %r15, 0xffffffff;           // 0x7fffffff
+    cvt.sat.u32.s32 %r16, -1;                   // 0
+    mov.b64 %rd1, -1;
+    cvt.sat.u64.s64 %rd2, %rd1;                 // 0
+    mov.b64 %rd3, 0xffffffffffffffff;
+    cvt.sat.s64.u64 %rd4, %rd3;                 // 0x7fffffffffffffff
+
+    st.global.u32 [%rd0+0], %r0;
+    st.global.u32 [%rd0+4], %r1;
+    st.global.u32 [%rd0+8], %r2;
+    st.global.u32 [%rd0+12], %r3;
+    st.global.f32 [%rd0+16], %f0;
+    st.global.f32 [%rd0+20], %f1;
+    st.global.u32 [%rd0+24], %r6;
+    st.global.u32 [%rd0+28], %r7;
+    st.global.u32 [%rd0+32], %r8;
+    st.global.u32 [%rd0+36], %r9;
+    st.global.s32 [%rd0+40], %r10;
+    st.global.s32 [%rd0+44], %r11;
+    st.global.u32 [%rd0+48], %r12;
+    st.global.u32 [%rd0+52], %r13;
+    st.global.u32 [%rd0+56], %r14;
+    st.global.s32 [%rd0+60], %r15;
+    st.global.u32 [%rd0+64], %r16;
+    st.global.u64 [%rd0+72], %rd2;
+    st.global.s64 [%rd0+80], %rd4;
+    ret;
+}
+"#;
+        let out = run_ptx_buf(ptx, "test_set_cvt", [1, 1, 1], [1, 1, 1], 88, &[]);
+        let u32_at = |o: usize| u32::from_le_bytes(out[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(out[o..o + 8].try_into().unwrap());
+        assert_eq!(u32_at(0), 0);
+        assert_eq!(u32_at(4), u32::MAX);
+        assert_eq!(u32_at(8), u32::MAX);
+        assert_eq!(u32_at(12), 0);
+        assert_eq!(f32::from_bits(u32_at(16)), 0.0);
+        assert_eq!(f32::from_bits(u32_at(20)), 1.0);
+        assert_eq!(u32_at(24), 0x0000_0000);
+        assert_eq!(u32_at(28), 0x0000_3c00);
+        assert_eq!(u32_at(32), 0xffff_ffff);
+        assert_eq!(u32_at(36), 0xffff_0000);
+        assert_eq!(u32_at(40) as i32, 127);
+        assert_eq!(u32_at(44) as i32, -128);
+        assert_eq!(u32_at(48), 0);
+        assert_eq!(u32_at(52), 255);
+        assert_eq!(u32_at(56), 65535);
+        assert_eq!(u32_at(60) as i32, i32::MAX);
+        assert_eq!(u32_at(64), 0);
+        assert_eq!(u64_at(72), 0);
+        assert_eq!(u64_at(80) as i64, i64::MAX);
+
+        // Partial 16-thread warp voting with 0xffffffff mask + early-exit lanes >= 8.
+        let ptx_vote = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_vote(.param .u64 out_ptr) {
+    .reg .pred %p<10>;
+    .reg .u32 %r<8>;
+    .reg .u64 %rd<2>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %r0, %tid.x;
+    setp.lt.u32 %p0, %r0, 16; // all true for 16 active lanes
+    setp.lt.u32 %p1, %r0, 4;  // mixed
+    setp.gt.u32 %p2, %r0, 99; // all false
+    vote.sync.all.pred %p3, %p0, 0xffffffff;
+    vote.sync.uni.pred %p4, %p0, 0xffffffff;
+    vote.sync.all.pred %p5, %p1, 0xffffffff;
+    vote.sync.uni.pred %p6, %p1, 0xffffffff;
+    vote.sync.uni.pred %p7, %p2, 0xffffffff;
+    vote.sync.ballot.b32 %r1, %p0, 0xffffffff;
+    setp.ge.u32 %p8, %r0, 8;
+    @%p8 bra exit_early;
+    setp.lt.u32 %p9, %r0, 8;  // all true for remaining lanes 0..8
+    vote.sync.all.pred %p8, %p9, 0xffffffff;
+    vote.sync.ballot.b32 %r2, %p9, 0xffffffff;
+    setp.ne.u32 %p9, %r0, 0;
+    @%p9 bra exit_early;
+    mov.u32 %r3, 0;
+    selp.u32 %r4, 1, 0, %p3;  or.b32 %r3, %r3, %r4;
+    selp.u32 %r4, 2, 0, %p4;  or.b32 %r3, %r3, %r4;
+    selp.u32 %r4, 4, 0, %p5;  or.b32 %r3, %r3, %r4;
+    selp.u32 %r4, 8, 0, %p6;  or.b32 %r3, %r3, %r4;
+    selp.u32 %r4, 16, 0, %p7; or.b32 %r3, %r3, %r4;
+    selp.u32 %r4, 32, 0, %p8; or.b32 %r3, %r3, %r4;
+    st.global.u32 [%rd0+0], %r3;
+    st.global.u32 [%rd0+4], %r1;
+    st.global.u32 [%rd0+8], %r2;
+exit_early:
+    ret;
+}
+"#;
+        let vout = run_ptx_buf(ptx_vote, "test_vote", [1, 1, 1], [16, 1, 1], 12, &[]);
+        let flags = u32::from_le_bytes(vout[0..4].try_into().unwrap());
+        let b16 = u32::from_le_bytes(vout[4..8].try_into().unwrap());
+        let b8 = u32::from_le_bytes(vout[8..12].try_into().unwrap());
+        assert_eq!(flags, 0b11_0011, "partial warp vote flags: {flags:#08b}");
+        assert_eq!(b16, 0x0000_ffff);
+        assert_eq!(b8, 0x0000_00ff);
     }
 }

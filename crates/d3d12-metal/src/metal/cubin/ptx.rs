@@ -4533,13 +4533,37 @@ impl<'f> EmitCtx<'f> {
                 ValTy::U64 => format!("uint64_t(metal::max({r}, 0.0f))"),
                 _ => format!("{}({r})", dst_ty.msl_type()),
             }
-        } else {
-            // Int -> Float or Int -> Int (sign/zero extension follows `src_ty`).
+        } else if dst_ty.is_float() {
+            // Int -> Float (sign/zero extension follows `src_ty`).
             let mut conv = format!("{}({sv})", dst_ty.msl_type());
-            if sat && dst_ty.is_float() {
+            if sat {
                 conv = format!("metal::saturate({conv})");
             }
             conv
+        } else if sat {
+            // Int -> Int with `.sat`: clamp to the destination integer range before narrowing/re-signing.
+            match (src_ty.is_signed(), dst_ty) {
+                (true, ValTy::S8) => format!("int8_t(metal::clamp(int64_t({sv}), int64_t(-128), int64_t(127)))"),
+                (true, ValTy::S16) => format!("int16_t(metal::clamp(int64_t({sv}), int64_t(-32768), int64_t(32767)))"),
+                (true, ValTy::S32) => format!("int32_t(metal::clamp(int64_t({sv}), int64_t(-2147483648), int64_t(2147483647)))"),
+                (true, ValTy::S64) => format!("int64_t({sv})"),
+                (true, ValTy::U8) => format!("uint8_t(metal::min(uint64_t(metal::max(int64_t({sv}), int64_t(0))), uint64_t(255u)))"),
+                (true, ValTy::U16) => format!("uint16_t(metal::min(uint64_t(metal::max(int64_t({sv}), int64_t(0))), uint64_t(65535u)))"),
+                (true, ValTy::U32) => format!("uint32_t(metal::min(uint64_t(metal::max(int64_t({sv}), int64_t(0))), uint64_t(4294967295u)))"),
+                (true, ValTy::U64) => format!("uint64_t(metal::max(int64_t({sv}), int64_t(0)))"),
+                (false, ValTy::U8) => format!("uint8_t(metal::min(uint64_t({sv}), uint64_t(255u)))"),
+                (false, ValTy::U16) => format!("uint16_t(metal::min(uint64_t({sv}), uint64_t(65535u)))"),
+                (false, ValTy::U32) => format!("uint32_t(metal::min(uint64_t({sv}), uint64_t(4294967295u)))"),
+                (false, ValTy::U64) => format!("uint64_t({sv})"),
+                (false, ValTy::S8) => format!("int8_t(metal::min(uint64_t({sv}), uint64_t(127u)))"),
+                (false, ValTy::S16) => format!("int16_t(metal::min(uint64_t({sv}), uint64_t(32767u)))"),
+                (false, ValTy::S32) => format!("int32_t(metal::min(uint64_t({sv}), uint64_t(2147483647u)))"),
+                (false, ValTy::S64) => format!("int64_t(metal::min(uint64_t({sv}), uint64_t(9223372036854775807ull)))"),
+                _ => return Err(format!("unsupported saturating int cvt ({src_ty:?} -> {dst_ty:?})")),
+            }
+        } else {
+            // Int -> Int (sign/zero extension follows `src_ty`).
+            format!("{}({sv})", dst_ty.msl_type())
         };
         self.write_val(dst, dst_ty, &expr)
     }
@@ -5386,12 +5410,26 @@ impl<'f> EmitCtx<'f> {
         let src_f64 = raw_tys[1] == "f64";
         let a = self.read_val(arg(args, 1, op)?, src_ty)?;
         let b = self.read_val(arg(args, 2, op)?, src_ty)?;
+        let bool_op = mods.iter().copied().find(|m| matches!(*m, "and" | "or" | "xor"));
+        let combine = |bo: &str, lhs: &str, rhs: &str| match bo {
+            "and" => format!("(({lhs}) && ({rhs}))"),
+            "or" => format!("(({lhs}) || ({rhs}))"),
+            "xor" => format!("(({lhs}) != ({rhs}))"),
+            _ => unreachable!(),
+        };
         if dst_ty == ValTy::F16x2 && src_ty == ValTy::F16x2 {
             let ta = self.next_tmp("sa");
             let tb = self.next_tmp("sb");
-            let cx = emit_cmp(cmp, &format!("{ta}.x"), &format!("{tb}.x"), ValTy::F16, op)?;
-            let cy = emit_cmp(cmp, &format!("{ta}.y"), &format!("{tb}.y"), ValTy::F16, op)?;
+            let mut cx = emit_cmp(cmp, &format!("{ta}.x"), &format!("{tb}.x"), ValTy::F16, op)?;
+            let mut cy = emit_cmp(cmp, &format!("{ta}.y"), &format!("{tb}.y"), ValTy::F16, op)?;
             let mut out = format!("half2 {ta} = {a}; half2 {tb} = {b}; ");
+            if let Some(bo) = bool_op {
+                let c = self.eval_pred(arg(args, 3, op)?)?;
+                let cv = self.next_tmp("sc");
+                let _ = write!(out, "bool {cv} = {c}; ");
+                cx = combine(bo, &cx, &cv);
+                cy = combine(bo, &cy, &cv);
+            }
             out.push_str(&self.write_val(
                 arg(args, 0, op)?,
                 ValTy::F16x2,
@@ -5402,9 +5440,16 @@ impl<'f> EmitCtx<'f> {
         if src_ty == ValTy::F16x2 && (dst_ty == ValTy::U32 || dst_ty == ValTy::S32) {
             let ta = self.next_tmp("sa");
             let tb = self.next_tmp("sb");
-            let cx = emit_cmp(cmp, &format!("{ta}.x"), &format!("{tb}.x"), ValTy::F16, op)?;
-            let cy = emit_cmp(cmp, &format!("{ta}.y"), &format!("{tb}.y"), ValTy::F16, op)?;
+            let mut cx = emit_cmp(cmp, &format!("{ta}.x"), &format!("{tb}.x"), ValTy::F16, op)?;
+            let mut cy = emit_cmp(cmp, &format!("{ta}.y"), &format!("{tb}.y"), ValTy::F16, op)?;
             let mut out = format!("half2 {ta} = {a}; half2 {tb} = {b}; ");
+            if let Some(bo) = bool_op {
+                let c = self.eval_pred(arg(args, 3, op)?)?;
+                let cv = self.next_tmp("sc");
+                let _ = write!(out, "bool {cv} = {c}; ");
+                cx = combine(bo, &cx, &cv);
+                cy = combine(bo, &cy, &cv);
+            }
             out.push_str(&self.write_val(
                 arg(args, 0, op)?,
                 ValTy::U32,
@@ -5412,11 +5457,15 @@ impl<'f> EmitCtx<'f> {
             )?);
             return Ok(out);
         }
-        let c = if src_f64 {
+        let mut c = if src_f64 {
             emit_cmp_f64(cmp, &a, &b, op)?
         } else {
             emit_cmp(cmp, &a, &b, src_ty, op)?
         };
+        if let Some(bo) = bool_op {
+            let pred = self.eval_pred(arg(args, 3, op)?)?;
+            c = combine(bo, &c, &pred);
+        }
         let expr = if dst_f64 {
             format!("(({c}) ? 0x3ff0000000000000ull : 0ull)")
         } else if dst_ty.is_float() {
@@ -5620,7 +5669,7 @@ impl<'f> EmitCtx<'f> {
         let tv = self.next_tmp("vb");
         let tm = self.next_tmp("vm");
         let mut out = format!(
-            "uint32_t {tm} = {mask}; uint32_t {tv} = uint32_t(metal::simd_vote::vote_t(metal::simd_ballot({pred}))) & {tm}; "
+            "uint32_t {tm} = ({mask}) & uint32_t(metal::simd_vote::vote_t(metal::simd_ballot(true))); uint32_t {tv} = uint32_t(metal::simd_vote::vote_t(metal::simd_ballot({pred}))) & {tm}; "
         );
         if mods.contains(&"ballot") {
             out.push_str(&self.write_val(dst, ValTy::U32, &tv)?);
