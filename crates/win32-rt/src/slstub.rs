@@ -1219,7 +1219,22 @@ unsafe fn read_dlss_options(ptr: *const c_void) -> DlssOpts {
 }
 
 unsafe fn read_dlssd_options(ptr: *const c_void) -> DlssDOpts {
-    let raw = std::ptr::read_unaligned(ptr as *const SlDlssDOptionsV1);
+    // Copy only the versioned prefix so v1/v2 callers are not read past the
+    // end of their `DLSSDOptions` allocation (v2 adds `alphaUpscalingEnabled`,
+    // v3 adds the six per-mode render presets).
+    let base = std::ptr::read_unaligned(ptr as *const SlBaseStructure);
+    let ver = base.struct_version.max(1);
+    let copy_len = match ver {
+        1 => std::mem::offset_of!(SlDlssDOptionsV1, alpha_upscaling_enabled),
+        2 => std::mem::offset_of!(SlDlssDOptionsV1, alpha_upscaling_enabled) + 1,
+        _ => std::mem::size_of::<SlDlssDOptionsV1>(),
+    };
+    let mut raw: SlDlssDOptionsV1 = std::mem::zeroed();
+    std::ptr::copy_nonoverlapping(
+        ptr as *const u8,
+        (&mut raw as *mut SlDlssDOptionsV1).cast(),
+        copy_len,
+    );
     let mut w2c = [0.0f32; 16];
     let mut c2w = [0.0f32; 16];
     for i in 0..16 {
@@ -4477,6 +4492,73 @@ mod tests {
                 );
             }
             assert_eq!(slShutdown(), OK);
+        }
+    }
+
+    #[test]
+    fn dlssd_options_respect_struct_version() {
+        let v1_len = std::mem::offset_of!(SlDlssDOptionsV1, alpha_upscaling_enabled);
+        let v2_len = v1_len + 1;
+        assert_eq!(v1_len, 0xC0);
+        assert_eq!(v2_len, 0xC1);
+        assert_eq!(std::mem::size_of::<SlDlssDOptionsV1>(), 0xE0);
+
+        unsafe {
+            let mut full: SlDlssDOptionsV1 = std::mem::zeroed();
+            full.base = mk_base(DLSS_D_OPTIONS_TYPE, 3);
+            full.mode = 3; // eMaxQuality
+            full.output_width = 2560;
+            full.output_height = 1440;
+            full.pre_exposure = 1.5;
+            full.exposure_scale = 2.0;
+            full.color_buffers_hdr = SL_BOOL_TRUE;
+            full.normal_roughness_mode = 1; // ePacked
+            full.world_to_camera_view = identity_matrix();
+            full.camera_view_to_world = identity_matrix();
+            full.alpha_upscaling_enabled = SL_BOOL_TRUE;
+            full.quality_preset = 6; // ePresetF
+
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let map = libc::mmap(
+                std::ptr::null_mut(),
+                page * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            assert_ne!(map, libc::MAP_FAILED);
+            assert_eq!(libc::mprotect((map as *mut u8).add(page).cast(), page, libc::PROT_NONE), 0);
+            let guard = (map as *mut u8).add(page);
+
+            // v0 (clamped to v1) and v1 right against the guard page must not read past `0xC0`.
+            for ver in [0usize, 1] {
+                full.base.struct_version = ver;
+                let dst = guard.sub(v1_len);
+                std::ptr::copy_nonoverlapping((&full as *const SlDlssDOptionsV1).cast::<u8>(), dst, v1_len);
+                let parsed = read_dlssd_options(dst.cast());
+                assert_eq!(parsed.mode, 3);
+                assert_eq!((parsed.output_width, parsed.output_height), (2560, 1440));
+                assert_eq!(parsed.normal_roughness_mode, 1);
+                assert!(!parsed.alpha_upscaling_enabled);
+                assert_eq!(parsed.render_preset, 0);
+            }
+
+            // v2 right against the guard page reads `alphaUpscalingEnabled` and stops before presets.
+            full.base.struct_version = 2;
+            let dst2 = guard.sub(v2_len);
+            std::ptr::copy_nonoverlapping((&full as *const SlDlssDOptionsV1).cast::<u8>(), dst2, v2_len);
+            let p2 = read_dlssd_options(dst2.cast());
+            assert!(p2.alpha_upscaling_enabled);
+            assert_eq!(p2.render_preset, 0);
+
+            // v3 reads both `alphaUpscalingEnabled` and the mode-selected preset.
+            full.base.struct_version = 3;
+            let p3 = read_dlssd_options((&full as *const SlDlssDOptionsV1).cast());
+            assert!(p3.alpha_upscaling_enabled);
+            assert_eq!(p3.render_preset, 6);
+
+            assert_eq!(libc::munmap(map, page * 2), 0);
         }
     }
 
