@@ -1059,6 +1059,17 @@ fn copy_game_payload_produces_bundle_passing_external_symlinks_check() {
         );
     }
 
+    for name in ["LICENSE-LGPL-2.1", "THIRD_PARTY_NOTICES.md"] {
+        let file = resources_dir.join("Licenses").join(name);
+        let bytes = fs::read(&file).unwrap();
+        fs::remove_file(&file).unwrap();
+        let report = verify_app_bundle(&app_dir).unwrap();
+        let (status, detail) = check_status(&report, "licenses").unwrap();
+        assert_eq!(status, BundleCheckStatus::Fail);
+        assert!(detail.contains(name));
+        fs::write(file, bytes).unwrap();
+    }
+
     // `bundle-verify`'s `external_symlinks` check must keep failing if escaping or dangling links
     // make it into the bundle.
     let injected_escape = bundle_game_dir.join("injected_escape.txt");

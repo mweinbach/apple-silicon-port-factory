@@ -54,10 +54,16 @@ fn report(
     )
 }
 
-pub fn check(root: &Path, app: &str, url: Option<&str>, file: Option<&str>) -> Result<Value> {
+pub fn check(
+    root: Option<&Path>,
+    app: &str,
+    url: Option<&str>,
+    file: Option<&str>,
+) -> Result<Value> {
     Version::parse(app)?;
-    let manifest = runtime_sdk::is_sdk(root)
-        .then(|| Manifest::read(root))
+    let manifest = root
+        .filter(|path| runtime_sdk::is_sdk(path))
+        .map(Manifest::read)
         .transpose()?;
     let sdk = manifest
         .as_ref()

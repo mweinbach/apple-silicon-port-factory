@@ -4551,15 +4551,6 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["win32-rt"],
     },
     KnobSpec {
-        name: "PORT_UPDATE_URL",
-        aliases: &[],
-        kind: KnobType::String,
-        default: "",
-        description: "HTTPS URL of the ASPF release manifest.",
-        affects_aot_key: false,
-        crates: &["port-factory"],
-    },
-    KnobSpec {
         name: "PORT_RUNTIME_SDK",
         aliases: &[],
         kind: KnobType::Path,
@@ -5071,6 +5062,15 @@ pub const KNOBS: &[KnobSpec] = &[
         description: "Allow non-overlapping clears across UAV-all barriers.",
         affects_aot_key: false,
         crates: &["d3d12-metal"],
+    },
+    KnobSpec {
+        name: "PORT_UPDATE_URL",
+        aliases: &[],
+        kind: KnobType::String,
+        default: "",
+        description: "HTTPS URL of the ASPF release manifest.",
+        affects_aot_key: false,
+        crates: &["port-factory"],
     },
     KnobSpec {
         name: "PORT_UPSCALER",

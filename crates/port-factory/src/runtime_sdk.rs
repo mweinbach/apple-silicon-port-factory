@@ -402,6 +402,7 @@ mod tests {
         ))?;
         let bin = tmp.path().join("tool");
         ensure!(Command::new("clang")
+            .arg("-mmacosx-version-min=15.0")
             .arg(source)
             .arg("-o")
             .arg(&bin)

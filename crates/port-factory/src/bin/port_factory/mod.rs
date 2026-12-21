@@ -262,7 +262,15 @@ pub fn runtime_command(cmd: &str, args: &[String]) -> Result<i32> {
                 let url = values.remove("--manifest-url");
                 let file = values.remove("--manifest-file");
                 if !values.is_empty() { return Err(usage_err("invalid check-updates option")); }
-                port_factory::updates::check(&selected_root()?, app, url, file)?
+                let roots = ROOTS.get().expect("CLI roots initialized");
+                let root = if roots.sdk.is_some() || roots.workspace.is_some()
+                    || runtime_sdk::env_path("PORT_RUNTIME_SDK").is_some()
+                {
+                    Some(selected_root()?)
+                } else {
+                    selected_root().ok()
+                };
+                port_factory::updates::check(root.as_deref(), app, url, file)?
             } else {
                 let archive = values.remove("--archive").ok_or_else(|| usage_err("missing --archive"))?;
                 let hash = values.remove("--sha256").ok_or_else(|| usage_err("missing --sha256"))?;

@@ -54,6 +54,7 @@ import json, shutil, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, "scripts")
 from package_shader_kit import digest, regular
+from runtime_notices import append_notices
 
 root = Path(sys.argv[1])
 def copy(name, dest=None):
@@ -81,6 +82,7 @@ if sys.argv[2]:
     manifest["sdk_version"] = sys.argv[2]
 manifest.update(schema_version=1, min_macos="27.0", min_ios="26.0",
                 targets=sorted(p.name for p in (root/"lib").iterdir()), files={})
+append_notices(root/"licenses/THIRD_PARTY_NOTICES.md", manifest["targets"])
 for path in sorted(root.rglob("*")):
     if path.is_file():
         with path.open("rb") as stream:

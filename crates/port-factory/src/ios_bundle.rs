@@ -2013,6 +2013,14 @@ args = "-lang=en -epicuserid=Default-Epic-User --secret=private-secret"
         }
         let offline = verify_with_options(&app, true).unwrap();
         assert!(offline.ok(), "{:?}", offline.issues);
+        for name in ["LICENSE-LGPL-2.1", "THIRD_PARTY_NOTICES.md"] {
+            let file = app.join("Licenses").join(name);
+            let bytes = fs::read(&file).unwrap();
+            fs::remove_file(&file).unwrap();
+            let report = verify_with_options(&app, true).unwrap();
+            assert!(report.issues.iter().any(|issue| issue.contains(name)));
+            fs::write(file, bytes).unwrap();
+        }
         fs::create_dir_all(app.join("ShaderCache")).unwrap();
         fs::write(app.join("ShaderCache/loose.aw2s"), b"desktop").unwrap();
         assert!(verify_with_options(&app, true)

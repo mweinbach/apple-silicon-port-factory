@@ -223,8 +223,7 @@ do
     if [[ -n "$cand" && -f "$cand" ]]; then
         cp -p "$cand" "$FRAMEWORKS_DIR/libdxilconv.dylib"
         chmod 755 "$FRAMEWORKS_DIR/libdxilconv.dylib"
-        vtool -set-build-version macos 27.0 27.2 -replace -output "$FRAMEWORKS_DIR/libdxilconv.dylib" "$FRAMEWORKS_DIR/libdxilconv.dylib" 2>/dev/null || true
-        echo "  Bundled libdxilconv.dylib from $cand (minos set to 27.0)"
+        echo "  Bundled libdxilconv.dylib from $cand"
         break
     fi
 done
