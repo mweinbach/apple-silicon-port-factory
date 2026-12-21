@@ -181,6 +181,18 @@ pub(super) unsafe fn acquire_device() -> PD {
     acquire_locked()
 }
 
+/// Return an `AddRef`'d `ID3D12Device*` for the active singleton device (or null).
+pub(crate) unsafe fn current_device_iface() -> *mut c_void {
+    let d = acquire_device();
+    if d.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut out = std::ptr::null_mut();
+    let hr = query_out_obj(d, &IID_ID3D12Device, &mut out);
+    Obj::release(d);
+    if hr == S_OK { out } else { std::ptr::null_mut() }
+}
+
 // Direct Rust creation helpers are also used without a COM device. Share
 // health among such live children, but don't keep their failure or pending
 // fence registrations alive after the last one goes away.

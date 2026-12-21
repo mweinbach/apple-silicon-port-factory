@@ -59,6 +59,7 @@ win64_abi::win64_mods! {
     pub mod dxgi;
     pub mod d3d11;
     pub mod slstub;
+    pub mod dlssg_host;
     pub mod eossdk;
     pub mod native_module;
 }
@@ -1040,6 +1041,12 @@ pub trait LoaderOps: Send + Sync {
         bytes: Vec<u8>,
     ) -> Result<usize, u32> {
         let _ = (name, file, bytes);
+        Err(types::err::ERROR_NOT_SUPPORTED)
+    }
+    /// Map and initialize a host-filesystem PE DLL directly, bypassing builtin
+    /// routing overrides (used by opt-in middleware hosts such as DLSS-G).
+    fn load_host_library(&self, host_path: &std::path::Path) -> Result<usize, u32> {
+        let _ = host_path;
         Err(types::err::ERROR_NOT_SUPPORTED)
     }
     fn free_library(&self, hmod: usize) -> bool;

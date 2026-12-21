@@ -21,7 +21,7 @@
 use crate::d3d12::com::{guid, Guid};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// `sl::Result` values (`sl_result.h`).
@@ -34,6 +34,8 @@ pub mod result {
 use result::*;
 
 pub const K_FEATURE_DLSS: u32 = 0;
+pub const K_FEATURE_REFLEX: u32 = 3;
+pub const K_FEATURE_PCL: u32 = 4;
 pub const K_FEATURE_DLSS_G: u32 = 1000;
 pub const K_FEATURE_DLSS_RR: u32 = 1001;
 
@@ -610,13 +612,26 @@ fn identity_matrix() -> [f32; 16] {
     ]
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct SlConsts {
+    camera_view_to_clip: [f32; 16],
+    clip_to_camera_view: [f32; 16],
+    clip_to_lens_clip: [f32; 16],
+    clip_to_prev_clip: [f32; 16],
+    prev_clip_to_clip: [f32; 16],
     jitter_offset: [f32; 2],
     mvec_scale: [f32; 2],
+    camera_pinhole_offset: [f32; 2],
+    camera_pos: [f32; 3],
+    camera_up: [f32; 3],
+    camera_right: [f32; 3],
+    camera_fwd: [f32; 3],
+    motion_vectors_invalid_value: f32,
     depth_inverted: bool,
     camera_motion_included: Option<bool>,
     reset: bool,
+    orthographic_projection: bool,
+    motion_vectors_dilated: bool,
     motion_vectors_jittered: bool,
     camera_near: f32,
     camera_far: f32,
@@ -627,17 +642,58 @@ struct SlConsts {
     camera_fov_deg: Option<f32>,
 }
 
+impl Default for SlConsts {
+    fn default() -> Self {
+        Self {
+            camera_view_to_clip: identity_matrix(),
+            clip_to_camera_view: identity_matrix(),
+            clip_to_lens_clip: identity_matrix(),
+            clip_to_prev_clip: identity_matrix(),
+            prev_clip_to_clip: identity_matrix(),
+            jitter_offset: [0.0; 2],
+            mvec_scale: [f32::NAN; 2],
+            camera_pinhole_offset: [0.0; 2],
+            camera_pos: [0.0; 3],
+            camera_up: [0.0, 1.0, 0.0],
+            camera_right: [1.0, 0.0, 0.0],
+            camera_fwd: [0.0, 0.0, 1.0],
+            motion_vectors_invalid_value: 0.0,
+            depth_inverted: false,
+            camera_motion_included: None,
+            reset: false,
+            orthographic_projection: false,
+            motion_vectors_dilated: false,
+            motion_vectors_jittered: false,
+            camera_near: 0.1,
+            camera_far: 1000.0,
+            camera_fov: 60.0,
+            camera_aspect_ratio: 16.0 / 9.0,
+            camera_near_opt: None,
+            camera_far_opt: None,
+            camera_fov_deg: None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct ViewportState {
     opts: DlssOpts,
     dlssd_opts: DlssDOpts,
     dlssg_opts: DlssGOpts,
     tags: HashMap<u32, TaggedBuf>,
+    /// Extra tags snapshotted during `slEvaluateFeature(DLSS)` when a caller
+    /// marked `DEPTH`/`MOTION_VECTORS` as `eValidUntilEvaluate` while DLSS-G
+    /// needs them at `Present`.
+    fg_tags: HashMap<u32, TaggedBuf>,
     volatile_snapshots: HashMap<u32, SnapshotRing>,
     consts_by_frame: HashMap<u32, SlConsts>,
     latest_consts: Option<SlConsts>,
+    latest_frame_idx: u32,
     first_eval: bool,
+    fg_first_present: bool,
+    fg_presented_since_query: u32,
     logged_first_eval: bool,
+    logged_first_present_fg: bool,
     last_dlssg_ns: u64,
 }
 
@@ -646,6 +702,8 @@ struct SlState {
     dlss_loaded: bool,
     dlss_g_loaded: bool,
     dlss_rr_loaded: bool,
+    reflex_loaded: bool,
+    pcl_loaded: bool,
     viewports: HashMap<u32, ViewportState>,
 }
 
@@ -656,9 +714,29 @@ impl Default for SlState {
             dlss_loaded: true,
             dlss_g_loaded: true,
             dlss_rr_loaded: true,
+            reflex_loaded: true,
+            pcl_loaded: true,
             viewports: HashMap::new(),
         }
     }
+}
+
+static HAS_ACTIVE_DLSSG: AtomicBool = AtomicBool::new(false);
+static DLSSG_FRAME_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Lock-free fast-path check called by `d3d12::swapchain::Present`.
+#[inline]
+pub(crate) fn has_active_dlssg() -> bool {
+    HAS_ACTIVE_DLSSG.load(Ordering::Acquire)
+}
+
+fn refresh_active_dlssg(st: &SlState) {
+    let active = st.dlss_g_loaded
+        && st
+            .viewports
+            .values()
+            .any(|v| v.dlssg_opts.mode != 0);
+    HAS_ACTIVE_DLSSG.store(active, Ordering::Release);
 }
 
 /// Namespace tag separating Streamline viewport temporal-scaler histories from
@@ -683,6 +761,219 @@ fn state() -> &'static Mutex<SlState> {
     STATE.get_or_init(|| Mutex::new(SlState::default()))
 }
 
+/// Snapshot of an active `kFeatureDLSS_G` viewport's tags and constants taken
+/// right before `IDXGISwapChain::Present` submits the real back buffer.
+pub(crate) struct PresentDlssgJob {
+    pub vp_id: u32,
+    pub num_frames_to_generate: u32,
+    pub use_real_dll: bool,
+    pub log_first: bool,
+    pub dll_inputs: crate::dlssg_host::DlssgEvalInputs,
+    pub mfx_desc: Option<crate::d3d12::cmdlist::FrameInterpolateDesc>,
+}
+
+fn to_subrect(b: Option<TaggedBuf>) -> crate::dlssg_host::Subrect {
+    match b {
+        Some(t) => crate::dlssg_host::Subrect {
+            left: t.extent.left,
+            top: t.extent.top,
+            width: t.extent.width,
+            height: t.extent.height,
+        },
+        None => Default::default(),
+    }
+}
+
+/// Inspect active viewports for `kFeatureDLSS_G` with `mode != eOff` and build
+/// a present-time interpolation job for `backbuffer`. Returns `None` when
+/// DLSS-G is off or required depth/motion tags were not supplied this frame.
+pub(crate) unsafe fn take_present_dlssg_job(
+    backbuffer: *mut c_void,
+    bb_w: u32,
+    bb_h: u32,
+    bb_fmt: u32,
+) -> Option<PresentDlssgJob> {
+    if !has_active_dlssg() || backbuffer.is_null() || bb_w == 0 || bb_h == 0 {
+        return None;
+    }
+    let m = STATE.get()?;
+    let now_ns = crate::hitch::now_ns();
+    let cur_epoch = crate::present::present_count();
+    let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
+    if !st.dlss_g_loaded {
+        return None;
+    }
+    let (&vp_id, _) = st.viewports.iter().find(|(_, v)| v.dlssg_opts.mode != 0)?;
+    let entry = st.viewports.get_mut(&vp_id)?;
+    let opts_g = entry.dlssg_opts;
+    let consts = entry.latest_consts.unwrap_or_default();
+    let get_tag = |btype: u32| -> Option<TaggedBuf> {
+        entry
+            .tags
+            .get(&btype)
+            .filter(|b| b.lifecycle == LIFECYCLE_VALID_UNTIL_EVALUATE || b.present_epoch == cur_epoch)
+            .copied()
+            .or_else(|| entry.fg_tags.get(&btype).copied())
+    };
+    let hudless = get_tag(K_BUFFER_TYPE_HUDLESS_COLOR);
+    let ui = get_tag(K_BUFFER_TYPE_UI_COLOR_AND_ALPHA).or_else(|| get_tag(K_BUFFER_TYPE_UI_ALPHA));
+    let depth = get_tag(K_BUFFER_TYPE_DEPTH).or_else(|| get_tag(K_BUFFER_TYPE_LINEAR_DEPTH));
+    let mvec = get_tag(K_BUFFER_TYPE_MOTION_VECTORS);
+    let distortion = get_tag(K_BUFFER_TYPE_BIDIRECTIONAL_DISTORTION);
+    let tagged_bb = get_tag(K_BUFFER_TYPE_BACKBUFFER);
+    let (Some(depth), Some(mvec)) = (depth, mvec) else {
+        static LOGGED_MISSING: AtomicBool = AtomicBool::new(false);
+        if !LOGGED_MISSING.swap(true, Ordering::Relaxed) {
+            log::info!(
+                target: "d3d",
+                "dlssg present hook: vp={vp_id} mode={} waiting for tags (depth={}, mv={}, hudless={}, ui={})",
+                opts_g.mode,
+                depth.is_some(),
+                mvec.is_some(),
+                hudless.is_some(),
+                ui.is_some(),
+            );
+        }
+        return None;
+    };
+    if !crate::d3d12::cmdlist::is_valid_resource(depth.native as *mut c_void)
+        || !crate::d3d12::cmdlist::is_valid_resource(mvec.native as *mut c_void)
+    {
+        return None;
+    }
+    let first = entry.fg_first_present;
+    entry.fg_first_present = false;
+    let log_first = !entry.logged_first_present_fg;
+    entry.logged_first_present_fg = true;
+    let prev_ns = entry.last_dlssg_ns;
+    entry.last_dlssg_ns = now_ns;
+    let frame_id = if entry.latest_frame_idx != 0 {
+        entry.latest_frame_idx as u64
+    } else {
+        DLSSG_FRAME_COUNTER.fetch_add(1, Ordering::Relaxed)
+    };
+    drop(st);
+
+    let delta_time = if prev_ns != 0 && now_ns > prev_ns {
+        (((now_ns - prev_ns) as f64) / 1e9).clamp(1.0 / 240.0, 0.1) as f32
+    } else {
+        1.0 / 60.0
+    };
+    let use_real_dll = crate::dlssg_host::is_enabled();
+    let max_mfg = crate::dlssg_host::max_frames_to_generate().min(3);
+    let mult_over = crate::dlssg_host::multiplier_override();
+    let num_frames = if use_real_dll && mult_over >= 2 {
+        (mult_over - 1).clamp(1, max_mfg)
+    } else {
+        opts_g.num_frames_to_generate.clamp(1, max_mfg)
+    };
+    let depth_size = crate::d3d12::cmdlist::resource_dimensions(depth.native as *mut c_void)
+        .unwrap_or(depth.res_size);
+    let mvecs_size = crate::d3d12::cmdlist::resource_dimensions(mvec.native as *mut c_void)
+        .unwrap_or(mvec.res_size);
+    let mv_scale_uv = [
+        if consts.mvec_scale[0].is_finite() { consts.mvec_scale[0] } else { 1.0 },
+        if consts.mvec_scale[1].is_finite() { consts.mvec_scale[1] } else { 1.0 },
+    ];
+    let color_fmt = hudless
+        .map(|h| crate::d3d12::cmdlist::resource_format(h.native as *mut c_void))
+        .filter(|&f| f != 0)
+        .unwrap_or(bb_fmt);
+    let is_hdr = matches!(color_fmt, 10 | 26); // R16G16B16A16_FLOAT / R11G11B10_FLOAT
+    let dynamic_res = opts_g.dynamic_res_width > 0 && opts_g.dynamic_res_height > 0;
+    let dll_inputs = crate::dlssg_host::DlssgEvalInputs {
+        vp_id,
+        frame_id,
+        width: bb_w,
+        height: bb_h,
+        backbuffer_format: bb_fmt,
+        is_hdr,
+        dynamic_res,
+        backbuffer,
+        hudless: tagged_ptr(hudless),
+        ui: tagged_ptr(ui),
+        depth: depth.native as *mut c_void,
+        mvecs: mvec.native as *mut c_void,
+        backbuffer_rect: to_subrect(tagged_bb),
+        hudless_rect: to_subrect(hudless),
+        ui_rect: to_subrect(ui),
+        depth_rect: to_subrect(Some(depth)),
+        mvecs_rect: to_subrect(Some(mvec)),
+        mvecs_size,
+        depth_size,
+        camera: crate::dlssg_host::DlssgCamera {
+            view_to_clip: consts.camera_view_to_clip,
+            clip_to_view: consts.clip_to_camera_view,
+            clip_to_lens: consts.clip_to_lens_clip,
+            clip_to_prev: consts.clip_to_prev_clip,
+            prev_to_clip: consts.prev_clip_to_clip,
+            pos: consts.camera_pos,
+            up: consts.camera_up,
+            right: consts.camera_right,
+            fwd: consts.camera_fwd,
+            pinhole_offset: consts.camera_pinhole_offset,
+            jitter: consts.jitter_offset,
+            mvec_scale_uv: mv_scale_uv,
+            mvec_invalid_value: consts.motion_vectors_invalid_value,
+            near: consts.camera_near,
+            far: consts.camera_far,
+            fov: consts.camera_fov,
+            aspect: consts.camera_aspect_ratio,
+            depth_inverted: consts.depth_inverted,
+            camera_motion_included: consts.camera_motion_included.unwrap_or(true),
+            mvec_dilated: consts.motion_vectors_dilated,
+            ortho: consts.orthographic_projection,
+            reset: consts.reset || first,
+        },
+    };
+    let bb_tag = TaggedBuf {
+        native: backbuffer as usize,
+        res_size: [bb_w, bb_h],
+        extent: SlExtent { left: 0, top: 0, width: bb_w, height: bb_h },
+        lifecycle: LIFECYCLE_VALID_UNTIL_PRESENT,
+        present_epoch: cur_epoch,
+    };
+    let color_in = hudless.unwrap_or(bb_tag);
+    let mfx_desc = if !use_real_dll && crate::d3d12::cmdlist::frame_interpolate_enabled() {
+        Some(build_dlssg_desc(
+            vp_id,
+            color_in,
+            bb_tag,
+            depth,
+            mvec,
+            ui,
+            distortion,
+            hudless.is_some(),
+            opts_g,
+            consts,
+            first || prev_ns == 0,
+            delta_time,
+            |p| crate::d3d12::cmdlist::resource_dimensions(p as *mut c_void),
+        ))
+    } else {
+        None
+    };
+    Some(PresentDlssgJob {
+        vp_id,
+        num_frames_to_generate: num_frames,
+        use_real_dll,
+        log_first,
+        dll_inputs,
+        mfx_desc,
+    })
+}
+
+/// Record how many frames (generated + real) were presented for `vp_id`.
+pub(crate) fn record_dlssg_presented(vp_id: u32, count: u32) {
+    let Some(m) = STATE.get() else {
+        return;
+    };
+    let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = st.viewports.get_mut(&vp_id) {
+        entry.fg_presented_since_query = entry.fg_presented_since_query.saturating_add(count);
+    }
+}
+
 /// Expire frame/present-scoped Streamline global resource tags when a swapchain
 /// frame finishes presenting (`crate::present::on_present_with_sync`).
 ///
@@ -700,6 +991,7 @@ pub(crate) fn on_present() {
                 LIFECYCLE_ONLY_VALID_NOW | LIFECYCLE_VALID_UNTIL_PRESENT
             )
         });
+        entry.fg_tags.clear();
     }
 }
 
@@ -716,8 +1008,16 @@ fn dlss_supported_for_api(render_api: u32) -> bool {
 /// True for Streamline features backed by this builtin's MetalFX bridges on D3D12:
 /// DLSS Super Resolution (0), DLSS Frame Generation (1000), DLSS Ray Reconstruction (1001).
 fn feature_supported_for_api(feature: u32, render_api: u32) -> bool {
-    matches!(feature, K_FEATURE_DLSS | K_FEATURE_DLSS_G | K_FEATURE_DLSS_RR)
-        && dlss_supported_for_api(render_api)
+    if !dlss_supported_for_api(render_api) {
+        return false;
+    }
+    match feature {
+        K_FEATURE_DLSS | K_FEATURE_DLSS_G | K_FEATURE_DLSS_RR => true,
+        // Expose Reflex and PCL (backed by `nvapi64`) when the real DLSS-G host
+        // is enabled, since Streamline games require Reflex/PCL for DLSS-G.
+        K_FEATURE_REFLEX | K_FEATURE_PCL => crate::dlssg_host::is_enabled(),
+        _ => false,
+    }
 }
 
 fn dlss_feature_loaded(st: &SlState, feature: u32) -> Option<bool> {
@@ -725,6 +1025,8 @@ fn dlss_feature_loaded(st: &SlState, feature: u32) -> Option<bool> {
         K_FEATURE_DLSS => Some(st.dlss_loaded),
         K_FEATURE_DLSS_G => Some(st.dlss_g_loaded),
         K_FEATURE_DLSS_RR => Some(st.dlss_rr_loaded),
+        K_FEATURE_REFLEX if crate::dlssg_host::is_enabled() => Some(st.reflex_loaded),
+        K_FEATURE_PCL if crate::dlssg_host::is_enabled() => Some(st.pcl_loaded),
         _ => None,
     }
 }
@@ -872,10 +1174,26 @@ unsafe fn read_dlssd_options(ptr: *const c_void) -> DlssDOpts {
 }
 
 unsafe fn read_dlssg_options(ptr: *const c_void) -> DlssGOpts {
-    let raw = std::ptr::read_unaligned(ptr as *const SlDlssGOptionsV1);
+    // Copy only the versioned prefix so Streamline 2.7 (v1/v2/v3) callers do
+    // not get read past the end of their stack-allocated `DLSSGOptions`.
+    let base = std::ptr::read_unaligned(ptr as *const SlBaseStructure);
+    let ver = base.struct_version.max(1);
+    let copy_len = match ver {
+        1 => std::mem::offset_of!(SlDlssGOptionsV1, b_reserved15),
+        2 => std::mem::offset_of!(SlDlssGOptionsV1, queue_parallelism_mode),
+        3 => std::mem::offset_of!(SlDlssGOptionsV1, enable_user_interface_recomposition),
+        4 => std::mem::offset_of!(SlDlssGOptionsV1, dynamic_target_frame_rate),
+        _ => std::mem::size_of::<SlDlssGOptionsV1>(),
+    };
+    let mut raw: SlDlssGOptionsV1 = std::mem::zeroed();
+    std::ptr::copy_nonoverlapping(ptr as *const u8, (&mut raw as *mut SlDlssGOptionsV1).cast(), copy_len);
     DlssGOpts {
         mode: raw.mode,
-        num_frames_to_generate: raw.num_frames_to_generate.max(1),
+        num_frames_to_generate: if raw.num_frames_to_generate == 0 || raw.num_frames_to_generate > 5 {
+            1
+        } else {
+            raw.num_frames_to_generate
+        },
         flags: raw.flags,
         dynamic_res_width: if raw.dynamic_res_width == u32::MAX { 0 } else { raw.dynamic_res_width },
         dynamic_res_height: if raw.dynamic_res_height == u32::MAX { 0 } else { raw.dynamic_res_height },
@@ -884,14 +1202,31 @@ unsafe fn read_dlssg_options(ptr: *const c_void) -> DlssGOpts {
         mvec_depth_height: raw.mvec_depth_height,
         color_width: raw.color_width,
         color_height: raw.color_height,
-        enable_user_interface_recomposition: raw.enable_user_interface_recomposition == SL_BOOL_TRUE,
-        dynamic_target_frame_rate: if is_valid_sl_float(raw.dynamic_target_frame_rate)
+        enable_user_interface_recomposition: ver >= 4 && raw.enable_user_interface_recomposition == SL_BOOL_TRUE,
+        dynamic_target_frame_rate: if ver >= 5
+            && is_valid_sl_float(raw.dynamic_target_frame_rate)
             && raw.dynamic_target_frame_rate >= 0.0
         {
             raw.dynamic_target_frame_rate
         } else {
             0.0
         },
+    }
+}
+
+fn sanitize_mat4(m: [f32; 16]) -> [f32; 16] {
+    if m.iter().all(|&v| is_valid_sl_float(v)) {
+        m
+    } else {
+        identity_matrix()
+    }
+}
+
+fn sanitize_vec3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    if v.iter().all(|&x| is_valid_sl_float(x)) {
+        v
+    } else {
+        fallback
     }
 }
 
@@ -903,6 +1238,11 @@ unsafe fn read_sl_constants(ptr: *const c_void) -> SlConsts {
         _ => None,
     };
     SlConsts {
+        camera_view_to_clip: sanitize_mat4(raw.camera_view_to_clip),
+        clip_to_camera_view: sanitize_mat4(raw.clip_to_camera_view),
+        clip_to_lens_clip: sanitize_mat4(raw.clip_to_lens_clip),
+        clip_to_prev_clip: sanitize_mat4(raw.clip_to_prev_clip),
+        prev_clip_to_clip: sanitize_mat4(raw.prev_clip_to_clip),
         jitter_offset: [
             if is_valid_sl_float(raw.jitter_offset[0]) { raw.jitter_offset[0] } else { 0.0 },
             if is_valid_sl_float(raw.jitter_offset[1]) { raw.jitter_offset[1] } else { 0.0 },
@@ -911,9 +1251,24 @@ unsafe fn read_sl_constants(ptr: *const c_void) -> SlConsts {
             if is_valid_sl_float(raw.mvec_scale[0]) { raw.mvec_scale[0] } else { f32::NAN },
             if is_valid_sl_float(raw.mvec_scale[1]) { raw.mvec_scale[1] } else { f32::NAN },
         ],
+        camera_pinhole_offset: [
+            if is_valid_sl_float(raw.camera_pinhole_offset[0]) { raw.camera_pinhole_offset[0] } else { 0.0 },
+            if is_valid_sl_float(raw.camera_pinhole_offset[1]) { raw.camera_pinhole_offset[1] } else { 0.0 },
+        ],
+        camera_pos: sanitize_vec3(raw.camera_pos, [0.0; 3]),
+        camera_up: sanitize_vec3(raw.camera_up, [0.0, 1.0, 0.0]),
+        camera_right: sanitize_vec3(raw.camera_right, [1.0, 0.0, 0.0]),
+        camera_fwd: sanitize_vec3(raw.camera_fwd, [0.0, 0.0, 1.0]),
+        motion_vectors_invalid_value: if raw.motion_vectors_invalid_value.is_finite() {
+            raw.motion_vectors_invalid_value
+        } else {
+            0.0
+        },
         depth_inverted: raw.depth_inverted == SL_BOOL_TRUE,
         camera_motion_included,
         reset: raw.reset == SL_BOOL_TRUE,
+        orthographic_projection: raw.orthographic_projection == SL_BOOL_TRUE,
+        motion_vectors_dilated: raw.motion_vectors_dilated == SL_BOOL_TRUE,
         motion_vectors_jittered: raw.motion_vectors_jittered == SL_BOOL_TRUE,
         camera_near: if is_valid_sl_float(raw.camera_near) && raw.camera_near > 0.0 {
             raw.camera_near
@@ -1198,22 +1553,40 @@ unsafe extern "win64" fn sl_dlssg_set_options(
     let mut st = state().lock().unwrap();
     let vp = st.viewports.entry(vp_id).or_insert_with(|| ViewportState {
         first_eval: true,
+        fg_first_present: true,
         ..Default::default()
     });
+    let was_on = vp.dlssg_opts.mode != 0;
+    let now_on = opts.mode != 0;
+    let changed = vp.dlssg_opts.mode != opts.mode
+        || vp.dlssg_opts.num_frames_to_generate != opts.num_frames_to_generate
+        || vp.dlssg_opts.color_width != opts.color_width
+        || vp.dlssg_opts.color_height != opts.color_height;
     vp.dlssg_opts = opts;
-    vp.last_dlssg_ns = 0;
-    log::info!(
-        target: "d3d",
-        "slDLSSGSetOptions(vp={vp_id}): mode={} frames_to_generate={} flags={:#x} dynamic_res={}x{} back_buffers={} dynamic_target_fps={:.1} ui_recomp={}",
-        opts.mode,
-        opts.num_frames_to_generate,
-        opts.flags,
-        opts.dynamic_res_width,
-        opts.dynamic_res_height,
-        opts.num_back_buffers,
-        opts.dynamic_target_frame_rate,
-        opts.enable_user_interface_recomposition,
-    );
+    if !was_on && now_on {
+        vp.fg_first_present = true;
+        vp.logged_first_present_fg = false;
+    }
+    if changed {
+        vp.last_dlssg_ns = 0;
+    }
+    refresh_active_dlssg(&st);
+    drop(st);
+    static LOGGED_FIRST_SET: AtomicBool = AtomicBool::new(false);
+    if changed || !LOGGED_FIRST_SET.swap(true, Ordering::Relaxed) {
+        log::info!(
+            target: "d3d",
+            "slDLSSGSetOptions(vp={vp_id}): mode={} frames_to_generate={} flags={:#x} dynamic_res={}x{} back_buffers={} dynamic_target_fps={:.1} ui_recomp={}",
+            opts.mode,
+            opts.num_frames_to_generate,
+            opts.flags,
+            opts.dynamic_res_width,
+            opts.dynamic_res_height,
+            opts.num_back_buffers,
+            opts.dynamic_target_frame_rate,
+            opts.enable_user_interface_recomposition,
+        );
+    }
     OK
 }
 
@@ -1227,42 +1600,130 @@ unsafe extern "win64" fn sl_dlssg_get_state(
     }
     let vp_id = read_viewport_id(viewport);
     let req_opts = if options.is_null() { None } else { Some(read_dlssg_options(options)) };
-    let (w, h) = {
-        let st = state().lock().unwrap();
-        let vp = st.viewports.get(&vp_id);
-        let (ow, oh) = vp
-            .map(|v| {
+    let (w, h, presented) = {
+        let mut st = state().lock().unwrap();
+        let vp = st.viewports.get_mut(&vp_id);
+        let (ow, oh, pres) = match vp {
+            Some(v) => {
+                let p = std::mem::replace(&mut v.fg_presented_since_query, 0);
                 (
                     v.opts.output_width.max(v.dlssg_opts.color_width).max(1920),
                     v.opts.output_height.max(v.dlssg_opts.color_height).max(1080),
+                    p,
                 )
-            })
-            .unwrap_or((1920, 1080));
-        (ow, oh)
+            }
+            None => (1920, 1080, 0),
+        };
+        (ow, oh, pres)
     };
     let request_estimate = req_opts.is_some_and(|o| (o.flags & (1 << 2)) != 0);
     let est_bytes = if request_estimate { (w as u64) * (h as u64) * 32 } else { 0 };
     let base = std::ptr::read_unaligned(out_state as *const SlBaseStructure);
-    std::ptr::write_unaligned(
-        out_state as *mut SlDlssGState,
-        SlDlssGState {
-            base,
-            estimated_vram_usage_in_bytes: est_bytes,
-            status: 0, // eOk
-            min_width_or_height: 64,
-            num_frames_actually_presented: 0,
-            num_frames_to_generate_max: 1,
-            b_reserved4: SL_BOOL_FALSE,
-            b_is_vsync_support_available: SL_BOOL_TRUE,
-            _pad0: [0; 6],
-            inputs_processing_completion_fence: std::ptr::null_mut(),
-            last_present_inputs_processing_completion_fence_value: 0,
-            // We generate a single interpolated frame per evaluation; dynamic MFG
-            // selection is not implemented so report it honestly.
-            b_is_dynamic_mfg_supported: SL_BOOL_FALSE,
-            _pad1: [0; 7],
-        },
+    let ver = base.struct_version.max(1);
+    let full = SlDlssGState {
+        base,
+        estimated_vram_usage_in_bytes: est_bytes,
+        status: 0, // eOk
+        min_width_or_height: 64,
+        num_frames_actually_presented: presented,
+        num_frames_to_generate_max: crate::dlssg_host::max_frames_to_generate(),
+        b_reserved4: SL_BOOL_FALSE,
+        b_is_vsync_support_available: SL_BOOL_TRUE,
+        _pad0: [0; 6],
+        inputs_processing_completion_fence: std::ptr::null_mut(),
+        last_present_inputs_processing_completion_fence_value: 0,
+        b_is_dynamic_mfg_supported: SL_BOOL_FALSE,
+        _pad1: [0; 7],
+    };
+    // Copy only up to the caller's declared `struct_version` size (preserving
+    // `base` at 0..0x20) so Streamline 2.7 v1/v2/v3 callers never overflow.
+    let write_end = match ver {
+        1 => std::mem::offset_of!(SlDlssGState, num_frames_to_generate_max),
+        2 => std::mem::offset_of!(SlDlssGState, b_is_vsync_support_available) + 1,
+        3 => std::mem::offset_of!(SlDlssGState, b_is_dynamic_mfg_supported),
+        _ => std::mem::size_of::<SlDlssGState>(),
+    };
+    let payload_off = std::mem::size_of::<SlBaseStructure>();
+    std::ptr::copy_nonoverlapping(
+        (&full as *const SlDlssGState as *const u8).add(payload_off),
+        (out_state as *mut u8).add(payload_off),
+        write_end.saturating_sub(payload_off),
     );
+    static LOGGED_FIRST_GET: AtomicBool = AtomicBool::new(false);
+    if !LOGGED_FIRST_GET.swap(true, Ordering::Relaxed) {
+        log::info!(
+            target: "d3d",
+            "slDLSSGGetState(vp={vp_id}, ver={ver}): max_gen={} write_end={write_end:#x}",
+            full.num_frames_to_generate_max,
+        );
+    }
+    OK
+}
+
+// ---------------------------------------------------------------------------
+// Streamline Reflex (`3`) & PCL (`4`) feature functions (when `PORT_DLSSG=1`)
+// ---------------------------------------------------------------------------
+
+unsafe extern "win64" fn sl_reflex_get_state(out_state: *mut c_void) -> i32 {
+    if out_state.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    // `sl::ReflexState`: after 0x20-byte base, `lowLatencyAvailable: bool` (+0x20),
+    // `latencyReportAvailable: bool` (+0x21), `statsWindowMessage: u32` (+0x24).
+    let dst = out_state as *mut u8;
+    std::ptr::write_unaligned(dst.add(0x20), 1u8);
+    std::ptr::write_unaligned(dst.add(0x21), 0u8);
+    std::ptr::write_unaligned(dst.add(0x24) as *mut u32, 0u32);
+    OK
+}
+
+unsafe extern "win64" fn sl_reflex_sleep(_frame: *const c_void) -> i32 {
+    crate::misc::nvapi64::NvAPI_D3D_Sleep(0);
+    OK
+}
+
+unsafe extern "win64" fn sl_reflex_set_options(options: *const c_void) -> i32 {
+    if options.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let src = options as *const u8;
+    let mode = std::ptr::read_unaligned(src.add(0x20) as *const u32);
+    let frame_limit_us = std::ptr::read_unaligned(src.add(0x24) as *const u32);
+    crate::misc::nvapi64::set_reflex_options_raw(mode != 0, frame_limit_us);
+    OK
+}
+
+unsafe extern "win64" fn sl_reflex_set_camera_data(
+    _vp: *const c_void,
+    _frame: *const c_void,
+    _data: *const c_void,
+) -> i32 {
+    OK
+}
+
+unsafe extern "win64" fn sl_reflex_get_predicted_camera_data(
+    _vp: *const c_void,
+    _frame: *const c_void,
+    _out_data: *mut c_void,
+) -> i32 {
+    ERROR_FEATURE_NOT_SUPPORTED
+}
+
+unsafe extern "win64" fn sl_pcl_get_state(out_state: *mut c_void) -> i32 {
+    if out_state.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    std::ptr::write_unaligned((out_state as *mut u8).add(0x20) as *mut u32, 0u32);
+    OK
+}
+
+unsafe extern "win64" fn sl_pcl_set_marker(_marker: u32, frame: *const c_void) -> i32 {
+    let idx = if frame.is_null() { 0 } else { read_frame_index(frame) as u64 };
+    crate::misc::nvapi64::note_reflex_marker(idx);
+    OK
+}
+
+unsafe extern "win64" fn sl_pcl_set_options(_options: *const c_void) -> i32 {
     OK
 }
 
@@ -1275,6 +1736,8 @@ pub unsafe extern "win64" fn slInit(pref: *const c_void, sdk_version: u64) -> i3
     let mut dlss_loaded = true;
     let mut dlss_g_loaded = true;
     let mut dlss_rr_loaded = true;
+    let mut reflex_loaded = true;
+    let mut pcl_loaded = true;
     if !pref.is_null() {
         let p = std::ptr::read_unaligned(pref as *const SlPreferencesPrefix);
         if p.base.struct_type == PREFERENCES_TYPE {
@@ -1284,11 +1747,15 @@ pub unsafe extern "win64" fn slInit(pref: *const c_void, sdk_version: u64) -> i3
                 let mut has_dlss = false;
                 let mut has_dlss_g = false;
                 let mut has_dlss_rr = false;
+                let mut has_reflex = false;
+                let mut has_pcl = false;
                 for i in 0..count {
                     match std::ptr::read_unaligned(p.features_to_load.add(i)) {
                         K_FEATURE_DLSS => has_dlss = true,
                         K_FEATURE_DLSS_G => has_dlss_g = true,
                         K_FEATURE_DLSS_RR => has_dlss_rr = true,
+                        K_FEATURE_REFLEX => has_reflex = true,
+                        K_FEATURE_PCL => has_pcl = true,
                         _ => {}
                     }
                 }
@@ -1296,11 +1763,15 @@ pub unsafe extern "win64" fn slInit(pref: *const c_void, sdk_version: u64) -> i3
                 dlss_loaded = supported && has_dlss;
                 dlss_g_loaded = supported && has_dlss_g;
                 dlss_rr_loaded = supported && has_dlss_rr;
+                reflex_loaded = supported && has_reflex;
+                pcl_loaded = supported && (has_pcl || has_reflex);
             } else {
                 let supported = dlss_supported_for_api(render_api);
                 dlss_loaded = supported;
                 dlss_g_loaded = supported;
                 dlss_rr_loaded = supported;
+                reflex_loaded = supported;
+                pcl_loaded = supported;
             }
         }
     }
@@ -1310,15 +1781,21 @@ pub unsafe extern "win64" fn slInit(pref: *const c_void, sdk_version: u64) -> i3
         st.dlss_loaded = dlss_loaded;
         st.dlss_g_loaded = dlss_g_loaded;
         st.dlss_rr_loaded = dlss_rr_loaded;
-        std::mem::take(&mut st.viewports)
+        st.reflex_loaded = reflex_loaded;
+        st.pcl_loaded = pcl_loaded;
+        let old = std::mem::take(&mut st.viewports);
+        refresh_active_dlssg(&st);
+        old
     };
     for &vp_id in dropped_viewports.keys() {
         crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_context_id(vp_id));
         crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_fg_context_id(vp_id));
+        crate::dlssg_host::release_viewport(vp_id);
     }
     drop(dropped_viewports);
     log::info!(
-        "sl.interposer (builtin): slInit(sdk={sdk_version:#x}, render_api={render_api}) -> eOk (DLSS loaded={dlss_loaded}, DLSS_G loaded={dlss_g_loaded}, DLSS_RR loaded={dlss_rr_loaded}; MetalFX bridges)"
+        "sl.interposer (builtin): slInit(sdk={sdk_version:#x}, render_api={render_api}) -> eOk (DLSS loaded={dlss_loaded}, DLSS_G loaded={dlss_g_loaded}, DLSS_RR loaded={dlss_rr_loaded}, Reflex={reflex_loaded}, PCL={pcl_loaded}; dlssg_dll={})",
+        crate::dlssg_host::is_enabled(),
     );
     OK
 }
@@ -1329,11 +1806,16 @@ pub unsafe extern "win64" fn slShutdown() -> i32 {
         st.dlss_loaded = false;
         st.dlss_g_loaded = false;
         st.dlss_rr_loaded = false;
-        std::mem::take(&mut st.viewports)
+        st.reflex_loaded = false;
+        st.pcl_loaded = false;
+        let old = std::mem::take(&mut st.viewports);
+        refresh_active_dlssg(&st);
+        old
     };
     for &vp_id in dropped_viewports.keys() {
         crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_context_id(vp_id));
         crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_fg_context_id(vp_id));
+        crate::dlssg_host::release_viewport(vp_id);
     }
     drop(dropped_viewports);
     OK
@@ -1344,8 +1826,13 @@ pub unsafe extern "win64" fn slIsFeatureSupported(feature: u32, _adapter: *const
     if feature_supported_for_api(feature, api) {
         let path = match feature {
             K_FEATURE_DLSS => "MetalFX temporal bridge",
+            K_FEATURE_DLSS_G if crate::dlssg_host::is_enabled() => {
+                "nvngx_dlssg.dll PTX-to-MSL host (2x-4x MFG)"
+            }
             K_FEATURE_DLSS_G => "MetalFX frame-interpolator bridge",
             K_FEATURE_DLSS_RR => "MetalFX denoised-temporal bridge",
+            K_FEATURE_REFLEX => "NVAPI Reflex bridge",
+            K_FEATURE_PCL => "NVAPI PCL bridge",
             _ => "MetalFX bridge",
         };
         log::info!(
@@ -1382,8 +1869,13 @@ pub unsafe extern "win64" fn slSetFeatureLoaded(feature: u32, loaded: bool) -> i
     if feature_supported_for_api(feature, st.render_api) {
         match feature {
             K_FEATURE_DLSS => st.dlss_loaded = loaded,
-            K_FEATURE_DLSS_G => st.dlss_g_loaded = loaded,
+            K_FEATURE_DLSS_G => {
+                st.dlss_g_loaded = loaded;
+                refresh_active_dlssg(&st);
+            }
             K_FEATURE_DLSS_RR => st.dlss_rr_loaded = loaded,
+            K_FEATURE_REFLEX => st.reflex_loaded = loaded,
+            K_FEATURE_PCL => st.pcl_loaded = loaded,
             _ => {}
         }
         return OK;
@@ -1422,12 +1914,36 @@ pub unsafe extern "win64" fn slAllocateResources(
 }
 
 pub unsafe extern "win64" fn slFreeResources(feature: u32, vp: *const u32) -> i32 {
-    if matches!(feature, K_FEATURE_DLSS | K_FEATURE_DLSS_G | K_FEATURE_DLSS_RR) {
-        let vp_id = read_viewport_id(vp as *const c_void);
-        crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_context_id(vp_id));
-        crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_fg_context_id(vp_id));
-        let mut st = state().lock().unwrap();
-        drop(st.viewports.remove(&vp_id));
+    let vp_id = read_viewport_id(vp as *const c_void);
+    match feature {
+        K_FEATURE_DLSS => {
+            crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_context_id(vp_id));
+            let mut st = state().lock().unwrap();
+            if let Some(entry) = st.viewports.get_mut(&vp_id) {
+                entry.opts = DlssOpts::default();
+                entry.first_eval = true;
+            }
+        }
+        K_FEATURE_DLSS_RR => {
+            crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_context_id(vp_id));
+            let mut st = state().lock().unwrap();
+            if let Some(entry) = st.viewports.get_mut(&vp_id) {
+                entry.dlssd_opts = DlssDOpts::default();
+                entry.first_eval = true;
+            }
+        }
+        K_FEATURE_DLSS_G => {
+            crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_fg_context_id(vp_id));
+            crate::dlssg_host::release_viewport(vp_id);
+            let mut st = state().lock().unwrap();
+            if let Some(entry) = st.viewports.get_mut(&vp_id) {
+                entry.dlssg_opts = DlssGOpts::default();
+                entry.fg_first_present = true;
+                entry.fg_tags.clear();
+            }
+            refresh_active_dlssg(&st);
+        }
+        _ => {}
     }
     log::debug!("slFreeResources({})", feature_name(feature));
     OK
@@ -1580,6 +2096,7 @@ pub unsafe extern "win64" fn slSetConstants(
     }
     entry.consts_by_frame.insert(frame_idx, c);
     entry.latest_consts = Some(c);
+    entry.latest_frame_idx = frame_idx;
     OK
 }
 
@@ -1598,7 +2115,13 @@ pub unsafe extern "win64" fn slGetFeatureRequirements(feature: u32, req: *mut c_
     let tags: &'static [u32] = match feature {
         K_FEATURE_DLSS_G => &REQUIRED_DLSS_G_TAGS,
         K_FEATURE_DLSS_RR => &REQUIRED_DLSS_RR_TAGS,
+        K_FEATURE_REFLEX | K_FEATURE_PCL => &[],
         _ => &REQUIRED_DLSS_TAGS,
+    };
+    let drv = if crate::dlssg_host::is_enabled() {
+        SlVersion { major: 572, minor: 16, build: 0 }
+    } else {
+        SlVersion { major: 560, minor: 0, build: 0 }
     };
     let base = std::ptr::read_unaligned(req as *const SlBaseStructure);
     std::ptr::write_unaligned(
@@ -1609,10 +2132,10 @@ pub unsafe extern "win64" fn slGetFeatureRequirements(feature: u32, req: *mut c_
             max_num_cpu_threads: 0,
             max_num_viewports: 16,
             num_required_tags: tags.len() as u32,
-            required_tags: tags.as_ptr(),
+            required_tags: if tags.is_empty() { std::ptr::null() } else { tags.as_ptr() },
             os_version_detected: SlVersion { major: 10, minor: 0, build: 19045 },
             os_version_required: SlVersion { major: 10, minor: 0, build: 19041 },
-            driver_version_detected: SlVersion { major: 560, minor: 0, build: 0 },
+            driver_version_detected: drv,
             driver_version_required: SlVersion { major: 512, minor: 0, build: 0 },
         },
     );
@@ -1637,7 +2160,11 @@ pub unsafe extern "win64" fn slGetFeatureVersion(feature: u32, ver: *mut c_void)
         SlFeatureVersion {
             base,
             version_sl: SlVersion { major: 2, minor: 14, build: 16 },
-            version_ngx: SlVersion { major: 3, minor: 7, build: 0 },
+            version_ngx: if crate::dlssg_host::is_enabled() {
+                SlVersion { major: 3, minor: 10, build: 0 }
+            } else {
+                SlVersion { major: 3, minor: 7, build: 0 }
+            },
         },
     );
     OK
@@ -1733,6 +2260,48 @@ pub unsafe extern "win64" fn slEvaluateFeature(
             entry.last_dlssg_ns,
         )
     };
+
+    if opts_g.mode != 0 && feature != K_FEATURE_DLSS_G && !cmd.is_null() {
+        for &btype in &[
+            K_BUFFER_TYPE_DEPTH,
+            K_BUFFER_TYPE_LINEAR_DEPTH,
+            K_BUFFER_TYPE_MOTION_VECTORS,
+            K_BUFFER_TYPE_HUDLESS_COLOR,
+            K_BUFFER_TYPE_UI_COLOR_AND_ALPHA,
+        ] {
+            if let Some(mut b) = tags.get(&btype).copied() {
+                if b.lifecycle == LIFECYCLE_VALID_UNTIL_EVALUATE
+                    && crate::d3d12::cmdlist::is_valid_command_list(cmd)
+                    && crate::d3d12::cmdlist::is_valid_resource(b.native as *mut c_void)
+                {
+                    let snap_key = btype | 0x8000_0000;
+                    let (slot_idx, mut raw_slot) = {
+                        let mut st = state().lock().unwrap();
+                        let entry = st.viewports.entry(vp_id).or_default();
+                        entry.volatile_snapshots.entry(snap_key).or_default().take_next()
+                    };
+                    let snap = crate::d3d12::cmdlist::snapshot_resource(
+                        cmd,
+                        b.native as *mut c_void,
+                        &mut raw_slot,
+                    );
+                    let mut st = state().lock().unwrap();
+                    if let Some(entry) = st.viewports.get_mut(&vp_id) {
+                        entry
+                            .volatile_snapshots
+                            .entry(snap_key)
+                            .or_default()
+                            .put_back(slot_idx, raw_slot);
+                        if let Some((snap_ptr, dims)) = snap {
+                            b.native = snap_ptr as usize;
+                            b.res_size = dims;
+                            entry.fg_tags.insert(btype, b);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     if (feature == K_FEATURE_DLSS && opts.mode == 0)
         || (feature == K_FEATURE_DLSS_RR && opts_d.mode == 0)
@@ -2338,6 +2907,14 @@ pub(crate) fn register_host_thunks() {
         sl_dlssd_get_state as *const () as usize,
         sl_dlssg_set_options as *const () as usize,
         sl_dlssg_get_state as *const () as usize,
+        sl_reflex_get_state as *const () as usize,
+        sl_reflex_sleep as *const () as usize,
+        sl_reflex_set_options as *const () as usize,
+        sl_reflex_set_camera_data as *const () as usize,
+        sl_reflex_get_predicted_camera_data as *const () as usize,
+        sl_pcl_get_state as *const () as usize,
+        sl_pcl_set_marker as *const () as usize,
+        sl_pcl_set_options as *const () as usize,
     ] {
         crate::register_native_va(addr as u64, addr);
     }
@@ -2385,6 +2962,18 @@ pub unsafe extern "win64" fn slGetFeatureFunction(
                 Some(sl_dlssg_set_options as *mut c_void)
             }
             (K_FEATURE_DLSS_G, "slDLSSGGetState") => Some(sl_dlssg_get_state as *mut c_void),
+            (K_FEATURE_REFLEX, "slReflexGetState") => Some(sl_reflex_get_state as *mut c_void),
+            (K_FEATURE_REFLEX, "slReflexSleep") => Some(sl_reflex_sleep as *mut c_void),
+            (K_FEATURE_REFLEX, "slReflexSetOptions") => Some(sl_reflex_set_options as *mut c_void),
+            (K_FEATURE_REFLEX, "slReflexSetCameraData") => {
+                Some(sl_reflex_set_camera_data as *mut c_void)
+            }
+            (K_FEATURE_REFLEX, "slReflexGetPredictedCameraData") => {
+                Some(sl_reflex_get_predicted_camera_data as *mut c_void)
+            }
+            (K_FEATURE_PCL, "slPCLGetState") => Some(sl_pcl_get_state as *mut c_void),
+            (K_FEATURE_PCL, "slPCLSetMarker") => Some(sl_pcl_set_marker as *mut c_void),
+            (K_FEATURE_PCL, "slPCLSetOptions") => Some(sl_pcl_set_options as *mut c_void),
             _ => None,
         };
         if let Some(p) = ptr {
@@ -2409,6 +2998,7 @@ pub unsafe extern "win64" fn slGetFeatureFunction(
 
 pub unsafe extern "win64" fn slSetD3DDevice(dev: *mut c_void) -> i32 {
     log::debug!("slSetD3DDevice({dev:?})");
+    crate::dlssg_host::set_device(dev);
     OK
 }
 
@@ -3632,6 +4222,152 @@ mod tests {
                     entry_b.tags.is_empty(),
                     "eValidUntilEvaluate tags must also be consumed on error return paths"
                 );
+            }
+            assert_eq!(slShutdown(), OK);
+        }
+    }
+
+    #[test]
+    fn dlssg_options_and_state_respect_struct_version() {
+        unsafe {
+            let mut raw = [0xA5u8; std::mem::size_of::<SlDlssGOptionsV1>()];
+            let mut opts: SlDlssGOptionsV1 = std::mem::zeroed();
+            opts.base = mk_base(DLSS_G_OPTIONS_TYPE, 1);
+            opts.mode = 1;
+            opts.num_frames_to_generate = 3;
+            opts.flags = 0x8;
+            opts.enable_user_interface_recomposition = SL_BOOL_TRUE;
+            opts.dynamic_target_frame_rate = 120.0;
+            let v1_len = std::mem::offset_of!(SlDlssGOptionsV1, b_reserved15);
+            std::ptr::copy_nonoverlapping(
+                (&opts as *const SlDlssGOptionsV1).cast::<u8>(),
+                raw.as_mut_ptr(),
+                v1_len,
+            );
+            let p1 = read_dlssg_options(raw.as_ptr().cast());
+            assert_eq!(p1.mode, 1);
+            assert_eq!(p1.num_frames_to_generate, 3);
+            assert!(!p1.enable_user_interface_recomposition);
+            assert_eq!(p1.dynamic_target_frame_rate, 0.0);
+
+            // v3 must ignore trailing v4/v5 bytes (Alan Wake 2 uses v3).
+            opts.base.struct_version = 3;
+            let p3 = read_dlssg_options((&opts as *const SlDlssGOptionsV1).cast());
+            assert!(!p3.enable_user_interface_recomposition);
+            assert_eq!(p3.dynamic_target_frame_rate, 0.0);
+
+            // v5 reads both v4 and v5 fields.
+            opts.base.struct_version = 5;
+            let p5 = read_dlssg_options((&opts as *const SlDlssGOptionsV1).cast());
+            assert!(p5.enable_user_interface_recomposition);
+            assert!((p5.dynamic_target_frame_rate - 120.0).abs() < 1e-6);
+
+            // `sl_dlssg_get_state` must not overwrite sentinel bytes past caller's version.
+            let vp = SlViewportHandle { base: mk_base(VIEWPORT_HANDLE_TYPE, 1), value: 77 };
+            for (ver, expected_end) in [
+                (1usize, std::mem::offset_of!(SlDlssGState, num_frames_to_generate_max)),
+                (3usize, std::mem::offset_of!(SlDlssGState, b_is_dynamic_mfg_supported)),
+                (4usize, std::mem::size_of::<SlDlssGState>()),
+            ] {
+                let mut buf = [0x5Au8; std::mem::size_of::<SlDlssGState>()];
+                let hdr = mk_base(guid("cc8ac8e1-a179-44f5-97fa-e74112f9bc61"), ver);
+                std::ptr::write_unaligned(buf.as_mut_ptr().cast::<SlBaseStructure>(), hdr);
+                assert_eq!(
+                    sl_dlssg_get_state(
+                        (&vp as *const SlViewportHandle).cast(),
+                        buf.as_mut_ptr().cast(),
+                        std::ptr::null(),
+                    ),
+                    OK
+                );
+                assert!(
+                    buf[expected_end..].iter().all(|&b| b == 0x5A),
+                    "sl_dlssg_get_state(v{ver}) overwrote bytes at or past {expected_end:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dlssg_free_resources_and_reflex_pcl_gating() {
+        unsafe {
+            let feats = [K_FEATURE_DLSS, K_FEATURE_REFLEX, K_FEATURE_PCL, K_FEATURE_DLSS_G];
+            let pref = SlPreferencesPrefix {
+                base: mk_base(PREFERENCES_TYPE, 1),
+                show_console: 0,
+                _pad0: [0; 3],
+                log_level: 1,
+                paths_to_plugins: std::ptr::null(),
+                num_paths_to_plugins: 0,
+                _pad1: 0,
+                path_to_logs_and_data: std::ptr::null(),
+                allocate_callback: std::ptr::null(),
+                release_callback: std::ptr::null(),
+                log_message_callback: std::ptr::null(),
+                flags: 0,
+                features_to_load: feats.as_ptr(),
+                num_features_to_load: feats.len() as u32,
+                application_id: 0,
+                engine: 0,
+                _pad2: 0,
+                engine_version: std::ptr::null(),
+                project_id: std::ptr::null(),
+                render_api: RENDER_API_D3D12,
+            };
+            assert_eq!(slInit((&pref as *const SlPreferencesPrefix).cast(), 0x0002_0007_0000_0000), OK);
+
+            let want_reflex = crate::dlssg_host::is_enabled();
+            let want_rc = if want_reflex { OK } else { ERROR_FEATURE_NOT_SUPPORTED };
+            let mut reflex_loaded = !want_reflex;
+            let mut pcl_loaded = !want_reflex;
+            assert_eq!(slIsFeatureLoaded(K_FEATURE_REFLEX, &mut reflex_loaded), want_rc);
+            assert_eq!(slIsFeatureLoaded(K_FEATURE_PCL, &mut pcl_loaded), want_rc);
+            assert_eq!(reflex_loaded, want_reflex);
+            assert_eq!(pcl_loaded, want_reflex);
+            let mut fn_ptr: *mut c_void = std::ptr::null_mut();
+            let rc_fn = slGetFeatureFunction(
+                K_FEATURE_REFLEX,
+                b"slReflexSleep\0".as_ptr().cast(),
+                &mut fn_ptr,
+            );
+            assert_eq!(rc_fn == OK && !fn_ptr.is_null(), want_reflex);
+
+            // Freeing DLSS_G must leave DLSS SR options untouched, and vice versa.
+            let vp = SlViewportHandle { base: mk_base(VIEWPORT_HANDLE_TYPE, 1), value: 88 };
+            let mut sr: SlDlssOptionsV1 = std::mem::zeroed();
+            sr.base = mk_base(DLSS_OPTIONS_TYPE, 1);
+            sr.mode = 3;
+            sr.output_width = 1920;
+            sr.output_height = 1080;
+            let vp_ptr = (&vp as *const SlViewportHandle).cast::<c_void>();
+            assert_eq!(sl_dlss_set_options(vp_ptr, (&sr as *const SlDlssOptionsV1).cast()), OK);
+            let mut fg: SlDlssGOptionsV1 = std::mem::zeroed();
+            fg.base = mk_base(DLSS_G_OPTIONS_TYPE, 3);
+            fg.mode = 1;
+            fg.num_frames_to_generate = 3;
+            let fg_ptr = (&fg as *const SlDlssGOptionsV1).cast::<c_void>();
+            assert_eq!(sl_dlssg_set_options(vp_ptr, fg_ptr), OK);
+            assert!(has_active_dlssg());
+
+            assert_eq!(slFreeResources(K_FEATURE_DLSS_G, vp_ptr.cast()), OK);
+            assert!(!has_active_dlssg());
+            {
+                let st = state().lock().unwrap();
+                let entry = st.viewports.get(&88).expect("viewport preserved");
+                assert_eq!(entry.opts.mode, 3);
+                assert_eq!(entry.opts.output_width, 1920);
+                assert_eq!(entry.dlssg_opts.mode, 0);
+            }
+
+            assert_eq!(sl_dlssg_set_options(vp_ptr, fg_ptr), OK);
+            assert_eq!(slFreeResources(K_FEATURE_DLSS, vp_ptr.cast()), OK);
+            assert!(has_active_dlssg());
+            {
+                let st = state().lock().unwrap();
+                let entry = st.viewports.get(&88).expect("viewport preserved");
+                assert_eq!(entry.opts.output_width, 0);
+                assert_eq!(entry.opts.output_height, 0);
+                assert_eq!(entry.dlssg_opts.mode, 1);
             }
             assert_eq!(slShutdown(), OK);
         }

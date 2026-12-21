@@ -44,6 +44,7 @@ usage: d3d12-replay <trace> [modes] [options]
        d3d12-replay --dlss45-inspect --dll <nvngx_dlss.dll>
        d3d12-replay --dlss45-bench --dll <nvngx_dlss.dll> [--preset M|L] [--precision auto|fast|half|exact] [--exposure auto|internal|game] [--render WxH] [--out WxH] [--ldr] [--warmup N] [--iters N]
        d3d12-replay --dlss45-compare --dll <nvngx_dlss.dll> [--preset M|L] [--precision fast|half] [--exposure auto|internal|game] [--render WxH] [--out WxH] [--ldr] [--frames N]
+       d3d12-replay --dlssg-audit --dll <nvngx_dlssg.dll> [--no-compile]
 
 sealed shader inventory:
   --standalone-keys DIR map standalone requests to verified library identities as JSON (offline)
@@ -143,6 +144,39 @@ fn run() -> anyhow::Result<()> {
     }
     if args.peek().is_some_and(|a| a == "--dlss45-compare") {
         return dlss45_cli::run(dlss45_cli::Mode::Compare, args.skip(1));
+    }
+    if args.peek().is_some_and(|a| a == "--dlssg-audit") {
+        let mut dll: Option<PathBuf> = None;
+        let mut compile = true;
+        let mut rest = args.skip(1);
+        while let Some(a) = rest.next() {
+            match a.as_str() {
+                "--dll" => dll = Some(PathBuf::from(rest.next().context("--dll needs a path")?)),
+                "--no-compile" => compile = false,
+                other => anyhow::bail!("unknown --dlssg-audit option: {other}"),
+            }
+        }
+        let dll = dll.context("--dlssg-audit requires --dll <nvngx_dlssg.dll>")?;
+        let rep = d3d12_metal::metal::cubin::audit_dll(&dll, compile)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        println!(
+            "dlssg-audit: {} fatbins={} entries={} translated={}/{} compiled={}/{} failures={}",
+            dll.display(),
+            rep.fatbins,
+            rep.entries_total,
+            rep.translated_ok,
+            rep.entries_total,
+            rep.compiled_ok,
+            rep.entries_total,
+            rep.failures.len(),
+        );
+        for f in &rep.failures {
+            println!("  FAIL: {f}");
+        }
+        if !rep.failures.is_empty() {
+            anyhow::bail!("{} cubin entry failure(s)", rep.failures.len());
+        }
+        return Ok(());
     }
     let num = |a: Option<String>, flag: &str| -> anyhow::Result<u64> {
         a.with_context(|| format!("{flag} needs a value"))?

@@ -18,7 +18,7 @@ use crate::dxgi::{Factory, IID_IDXGIObject};
 use crate::types::*;
 use d3d12_metal::metal::swapchain::Swapchain as MtlSwapchain;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::handles::Semaphore;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -27,6 +27,66 @@ const DXGI_PRESENT_TEST: u32 = 0x1;
 const FLAG_FRAME_LATENCY_WAITABLE_OBJECT: u32 = 0x40;
 const FLAG_ALLOW_TEARING: u32 = 0x800;
 const IMMUTABLE_RESIZE_FLAGS: u32 = FLAG_FRAME_LATENCY_WAITABLE_OBJECT | FLAG_ALLOW_TEARING;
+
+const FG_RING: usize = 3;
+const FG_MAX_OUT: usize = 3;
+
+struct FgSlot {
+    alloc: *mut c_void,
+    list: *mut c_void,
+    outputs: [*mut c_void; FG_MAX_OUT],
+    token: (u64, u64),
+}
+
+impl Default for FgSlot {
+    fn default() -> Self {
+        Self {
+            alloc: std::ptr::null_mut(),
+            list: std::ptr::null_mut(),
+            outputs: [std::ptr::null_mut(); FG_MAX_OUT],
+            token: (0, 0),
+        }
+    }
+}
+
+#[derive(Default)]
+struct FgSwapchainState {
+    slots: [FgSlot; FG_RING],
+    next: usize,
+    width: u32,
+    height: u32,
+    format: u32,
+    last_real_ns: u64,
+    ema_dt_s: f64,
+    total_generated: u64,
+}
+
+impl FgSwapchainState {
+    unsafe fn clear_outputs(&mut self) {
+        for s in &mut self.slots {
+            for o in &mut s.outputs {
+                if !o.is_null() {
+                    super::cmdlist::release_resource_iface(*o);
+                    *o = std::ptr::null_mut();
+                }
+            }
+            s.token = (0, 0);
+        }
+        self.width = 0;
+        self.height = 0;
+        self.format = 0;
+    }
+
+    unsafe fn destroy(&mut self) {
+        self.clear_outputs();
+        for s in &mut self.slots {
+            super::cmdlist::release_com(s.list);
+            super::cmdlist::release_com(s.alloc);
+            s.list = std::ptr::null_mut();
+            s.alloc = std::ptr::null_mut();
+        }
+    }
+}
 
 struct State {
     sc: MtlSwapchain,
@@ -51,6 +111,8 @@ struct State {
     /// Permits still to be swallowed by upcoming frame completions after
     /// `SetMaximumFrameLatency` lowered the limit below in-flight frames.
     pending_latency_drain: Arc<Mutex<u32>>,
+    /// Lazily allocated present-time DLSS-G frame-generation ring (empty when off).
+    fg: FgSwapchainState,
 }
 unsafe impl Send for State {}
 
@@ -131,6 +193,7 @@ impl ComClass for SwapChain {
         let (was_fs, fs_target, saved_rects, fs_logical_rect, was_non_native) = {
             let mut st = self.st.lock().unwrap();
             st.sc.queue.wait_idle();
+            unsafe { st.fg.destroy() };
             for b in std::mem::take(&mut st.buffers) {
                 unsafe { Obj::release(b) };
             }
@@ -420,6 +483,7 @@ pub unsafe fn create(factory: *mut Obj<Factory>, queue: *mut c_void, hwnd: usize
             occluded_logged: false,
             latency,
             pending_latency_drain,
+            fg: FgSwapchainState::default(),
         }),
     });
     crate::macos::set_window_swapchain_size(hwnd, w, h);
@@ -472,6 +536,134 @@ unsafe fn do_present_traced(this: PS, sync: u32, flags: u32) -> HRESULT {
     }
 }
 
+/// Evaluate Streamline `kFeatureDLSS_G` right before submitting the real back
+/// buffer, presenting `1..=3` generated frames ahead of the real frame without
+/// advancing `st.sc.current`. Returns the `presentAfterMinimumDuration` to pass
+/// when presenting the real frame (or `None` when DLSS-G is off / pacing disabled).
+unsafe fn run_present_dlssg(st: &mut State, queue: *mut c_void, sync: u32) -> Option<f64> {
+    if !crate::slstub::has_active_dlssg() {
+        return None;
+    }
+    let idx = st.sc.current_buffer_index();
+    let curr_bb = (*st.buffers.get(idx)?) as *mut c_void;
+    let (w, h, fmt) = (st.desc.width, st.desc.height, st.desc.format);
+    let job = crate::slstub::take_present_dlssg_job(curr_bb, w, h, fmt)?;
+
+    let now_ns = crate::hitch::now_ns();
+    if st.fg.last_real_ns != 0 && now_ns > st.fg.last_real_ns {
+        let dt = ((now_ns - st.fg.last_real_ns) as f64 / 1e9).clamp(1.0 / 240.0, 0.1);
+        st.fg.ema_dt_s = if st.fg.ema_dt_s == 0.0 { dt } else { st.fg.ema_dt_s * 0.8 + dt * 0.2 };
+    }
+    st.fg.last_real_ns = now_ns;
+
+    let want = (job.num_frames_to_generate as usize).clamp(1, FG_MAX_OUT);
+    if st.fg.width != w || st.fg.height != h || st.fg.format != fmt {
+        st.sc.queue.wait_idle();
+        st.fg.clear_outputs();
+        st.fg.width = w;
+        st.fg.height = h;
+        st.fg.format = fmt;
+    }
+    let si = st.fg.next;
+    st.fg.next = (si + 1) % FG_RING;
+    let prev_tok = st.fg.slots[si].token;
+    if prev_tok != (0, 0) {
+        st.sc.wait_aux_present(prev_tok);
+        st.fg.slots[si].token = (0, 0);
+    }
+    if st.fg.slots[si].alloc.is_null() {
+        let Some((a, l)) = super::cmdlist::create_internal_direct_pair() else {
+            return None;
+        };
+        st.fg.slots[si].alloc = a;
+        st.fg.slots[si].list = l;
+    }
+    for k in 0..want {
+        if st.fg.slots[si].outputs[k].is_null() {
+            let Some(tex) = super::cmdlist::create_fg_output_resource(w, h, fmt) else {
+                return None;
+            };
+            st.fg.slots[si].outputs[k] = tex;
+        }
+    }
+    let alloc = st.fg.slots[si].alloc;
+    let list = st.fg.slots[si].list;
+    let outs = st.fg.slots[si].outputs;
+    if super::queue::reset_allocator(alloc) != S_OK || super::cmdlist::reset_list(list, alloc) != S_OK {
+        return None;
+    }
+
+    let produced = if job.use_real_dll {
+        match crate::dlssg_host::evaluate_streamline_fg(list, &job.dll_inputs, &outs[..want]) {
+            Ok(n) => n,
+            Err(e) => {
+                static LOGGED_ERR: AtomicBool = AtomicBool::new(false);
+                if !LOGGED_ERR.swap(true, Ordering::Relaxed) {
+                    log::warn!(target: "d3d", "{e} (skipping real DLSS-G frame)");
+                }
+                0
+            }
+        }
+    } else if let Some(mut desc) = job.mfx_desc {
+        desc.output = outs[0];
+        if super::cmdlist::frame_interpolate(list, desc) { 1 } else { 0 }
+    } else {
+        0
+    };
+    let _ = super::cmdlist::close_list(list);
+    super::queue::submit_one_list(queue, list);
+    // Ensure the command-stream worker has encoded the FG command list before
+    // `present_aux_resource` references its output textures on the present queue.
+    super::cs::flush();
+
+    if produced == 0 {
+        st.fg.slots[si].token = (st.sc.queue.flush_timeline(), 0);
+        crate::slstub::record_dlssg_presented(job.vp_id, 1);
+        return None;
+    }
+    if job.log_first {
+        log::info!(
+            target: "d3d",
+            "dlssg present hook active: vp={} backend={} {w}x{h} fmt={fmt} produced={produced} ({}x)",
+            job.vp_id,
+            if job.use_real_dll { "nvngx_dlssg.dll" } else { "metalfx" },
+            produced + 1,
+        );
+    }
+
+    let min_dur = if crate::dlssg_host::pacing_enabled() {
+        let base = if sync > 0 {
+            d3d12_metal::metal::swapchain::present_min_duration(sync, st.sc.refresh_hz())
+                .unwrap_or(st.fg.ema_dt_s.max(1.0 / 120.0))
+        } else {
+            st.fg.ema_dt_s.max(1.0 / 240.0)
+        };
+        let hz_floor = 1.0 / (st.sc.refresh_hz().max(60) as f64);
+        Some((base / (produced as f64 + 1.0)).max(hz_floor * 0.9))
+    } else {
+        None
+    };
+
+    let mut last_tok = (0u64, 0u64);
+    for &out_ptr in &outs[..produced] {
+        if let Some(arc) = super::cmdlist::resource_arc(out_ptr) {
+            match st.sc.present_aux_resource(&arc, min_dur) {
+                Ok(tok) => last_tok = tok,
+                Err(e) => {
+                    log::debug!(target: "d3d", "dlssg present_aux_resource: {e}");
+                    break;
+                }
+            }
+        }
+    }
+    st.fg.slots[si].token = last_tok;
+    st.fg.total_generated += produced as u64;
+    crate::slstub::record_dlssg_presented(job.vp_id, (produced as u32) + 1);
+    // Return `Some(1e-6)` even when pacing is disabled so the real frame stays
+    // on the synchronous FIFO present path right behind the generated frames.
+    Some(min_dur.unwrap_or(1e-6))
+}
+
 unsafe fn present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
     if sync > 4 {
         return DXGI_ERROR_INVALID_CALL;
@@ -481,8 +673,13 @@ unsafe fn present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
         return S_OK;
     }
     let mut st = s.st.lock().unwrap();
+    let fg_paced_min_dur = run_present_dlssg(&mut st, s.queue as *mut c_void, sync);
     let present_scope = crate::hitch::Scope::enter(crate::hitch::ActKind::Present, sync as u64);
-    let res = st.sc.present_detailed(sync);
+    let res = if fg_paced_min_dur.is_some() {
+        st.sc.present_detailed_paced(sync, fg_paced_min_dur)
+    } else {
+        st.sc.present_detailed(sync)
+    };
     let present_ns = present_scope.elapsed_ns();
     drop(present_scope);
     match res {
@@ -517,7 +714,15 @@ unsafe fn present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
             d3d12_metal::metal::gpucapture::on_present(n.into());
             d3d12_metal::metal::gpunan::on_present(n.into(), &st.sc.queue);
             if n <= 10 || n % 60 == 0 {
-                log::info!(target: "d3d", "Present #{n} (sync {sync}, flags {flags:#x})");
+                if st.fg.total_generated > 0 {
+                    log::info!(
+                        target: "d3d",
+                        "Present #{n} (sync {sync}, flags {flags:#x}, fg_gen={})",
+                        st.fg.total_generated
+                    );
+                } else {
+                    log::info!(target: "d3d", "Present #{n} (sync {sync}, flags {flags:#x})");
+                }
             }
             if n % 120 == 0 && d3d12_metal::metal::framegen::enabled() {
                 let fg = d3d12_metal::metal::framegen::stats();
@@ -930,6 +1135,7 @@ unsafe fn do_resize(this: PS, count: u32, w: u32, h: u32, fmt: u32, flags: u32) 
     if let Err(e) = st.sc.resize(w, h, fmt, count, &main_sync) {
         return failed!(DXGI_ERROR_INVALID_CALL, "ResizeBuffers({count}, {w}x{h}, {}): {e}", d3d12_metal::format::name(fmt));
     }
+    st.fg.clear_outputs();
     st.sc.set_refresh_hz(refresh_hz_for_hwnd(s.hwnd));
     for b in std::mem::take(&mut st.buffers) {
         Obj::release(b);

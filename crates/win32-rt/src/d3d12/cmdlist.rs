@@ -1602,6 +1602,163 @@ pub unsafe fn resource_dimensions(iface: *mut c_void) -> Option<[u32; 2]> {
     Some([d.r.desc.Width as u32, d.r.desc.Height])
 }
 
+/// Return the DXGI format of a D3D12 `Resource` COM object, or `0` if invalid.
+pub unsafe fn resource_format(iface: *mut c_void) -> u32 {
+    resource::from_ptr(iface).map_or(0, |d| d.r.desc.Format)
+}
+
+/// Clone the backing `d3d12_metal` `Resource` handle for a COM `ID3D12Resource*`.
+pub(super) unsafe fn resource_arc(iface: *mut c_void) -> Option<Arc<Res>> {
+    resource::from_ptr(iface).map(|d| d.r.clone())
+}
+
+/// Map an `_SRGB` DXGI swapchain format to its UAV-compatible linear format
+/// so frame-generation compute kernels can bind it as an `OutputInterpolated` UAV.
+pub fn uav_linear_dxgi_format(dxgi: u32) -> u32 {
+    match dxgi {
+        29 => 28, // R8G8B8A8_UNORM_SRGB -> R8G8B8A8_UNORM
+        91 => 87, // B8G8R8A8_UNORM_SRGB -> B8G8R8A8_UNORM
+        93 => 92, // B8G8R8X8_UNORM_SRGB -> B8G8R8X8_TYPELESS (wait: 87 is safe)
+        other => other,
+    }
+}
+
+/// Allocate a private committed 2D texture usable as a frame-generation output
+/// (both UAV and RTV, plus SRV for presentation). Caller releases with [`release_resource_iface`].
+pub unsafe fn create_fg_output_resource(w: u32, h: u32, dxgi_fmt: u32) -> Option<*mut c_void> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let fmt = match uav_linear_dxgi_format(dxgi_fmt) {
+        92 => 87,
+        f => f,
+    };
+    let desc = d3d12_metal::types::ResourceDesc {
+        Dimension: d3d12_metal::types::dim::TEXTURE2D,
+        Width: w as u64,
+        Height: h,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: fmt,
+        SampleCount: 1,
+        Flags: d3d12_metal::types::resource_flags::ALLOW_UNORDERED_ACCESS
+            | d3d12_metal::types::resource_flags::ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let hp = d3d12_metal::types::HeapProperties {
+        Type: d3d12_metal::types::heap_type::DEFAULT,
+        ..Default::default()
+    };
+    let mtl = match Res::new_committed_default(&desc, &hp, "dlssg_fg_output") {
+        Ok(r) => r,
+        Err(e) => {
+            log::warn!(target: "d3d", "create_fg_output_resource({w}x{h}, fmt={fmt}): {e:?}");
+            return None;
+        }
+    };
+    Some(resource::Resource::wrap(Arc::new(mtl), 0, 0) as *mut c_void)
+}
+
+/// Create a closed-on-demand direct `(ID3D12CommandAllocator*, ID3D12GraphicsCommandList*)`
+/// pair for internal present-time frame-generation work (initially closed).
+pub(super) unsafe fn create_internal_direct_pair() -> Option<(*mut c_void, *mut c_void)> {
+    let mut alloc = std::ptr::null_mut();
+    if super::queue::create_allocator(0, &IID_ID3D12CommandAllocator, &mut alloc) != S_OK {
+        return None;
+    }
+    let mut list = std::ptr::null_mut();
+    if create(0, alloc, std::ptr::null_mut(), &IID_ID3D12GraphicsCommandList, &mut list) != S_OK {
+        com_release(alloc);
+        return None;
+    }
+    let _ = close_list(list);
+    Some((alloc, list))
+}
+
+pub(super) unsafe fn reset_list(list: *mut c_void, alloc: *mut c_void) -> HRESULT {
+    let Some(this) = Obj::<CommandList>::from_iface(list) else {
+        return E_INVALIDARG;
+    };
+    reset(this, alloc, std::ptr::null_mut())
+}
+
+pub(super) unsafe fn close_list(list: *mut c_void) -> HRESULT {
+    let Some(this) = Obj::<CommandList>::from_iface(list) else {
+        return E_INVALIDARG;
+    };
+    close(this)
+}
+
+pub(super) unsafe fn release_com(iface: *mut c_void) {
+    if !iface.is_null() {
+        com_release(iface);
+    }
+}
+
+/// Compile or retrieve a cached CUDA fatbin/PTX compute shader.
+pub fn cubin_create_shader(
+    blob: &[u8],
+    block: [u32; 3],
+    entry_name: Option<&str>,
+    dyn_shared_bytes: u32,
+) -> Result<u64, String> {
+    d3d12_metal::metal::cubin::create_shader(blob, block, entry_name, dyn_shared_bytes)
+}
+
+/// Release a compiled cubin shader handle.
+pub fn cubin_destroy_shader(handle: u64) -> bool {
+    d3d12_metal::metal::cubin::destroy_shader(handle)
+}
+
+/// Register a CUDA texture object from D3D12 SRV + sampler CPU descriptor handles.
+pub unsafe fn cubin_register_texture(srv_cpu: usize, smp_cpu: usize) -> Result<u32, String> {
+    d3d12_metal::metal::cubin::register_texture_from_cpu_handles(srv_cpu, smp_cpu)
+}
+
+/// Register a CUDA surface object from a D3D12 UAV CPU descriptor handle.
+pub unsafe fn cubin_register_surface(uav_cpu: usize) -> Result<u32, String> {
+    d3d12_metal::metal::cubin::register_surface_from_cpu_handle(uav_cpu)
+}
+
+/// Read the raw sampler GPU resource ID from a D3D12 sampler CPU descriptor handle.
+pub unsafe fn cubin_read_sampler_id(smp_cpu: usize) -> u64 {
+    d3d12_metal::metal::cubin::read_sampler_id_from_cpu_handle(smp_cpu)
+}
+
+/// Read the raw texture GPU resource ID from a D3D12 SRV/UAV CPU descriptor handle.
+pub unsafe fn cubin_read_texture_id(desc_cpu: usize) -> u64 {
+    d3d12_metal::metal::cubin::read_texture_id_from_cpu_handle(desc_cpu)
+}
+
+/// Register a `(texture_id, sampler_id)` pair directly in the cubin object table.
+pub fn cubin_register_texture_id(tex_id: u64, smp_id: u64) -> Result<u32, String> {
+    d3d12_metal::metal::cubin::register_texture_id(tex_id, smp_id)
+}
+
+/// Register a surface texture GPU resource ID directly in the cubin object table.
+pub fn cubin_register_surface_id(rw_id: u64) -> Result<u32, String> {
+    d3d12_metal::metal::cubin::register_surface_id(rw_id)
+}
+
+/// Record a compiled CUDA cubin compute dispatch on a D3D12 command list.
+pub unsafe fn launch_cubin(
+    list: *mut c_void,
+    handle: u64,
+    grid: [u32; 3],
+    params: &[u8],
+) -> Result<(), String> {
+    let Some(this) = Obj::<CommandList>::from_iface(list) else {
+        return Err(format!("launch_cubin: foreign command list {list:?}"));
+    };
+    let owned = params.to_vec();
+    rec(this, move |l| {
+        if let Err(e) = l.l.launch_cubin(handle, grid, &owned) {
+            log::warn!(target: "d3d", "launch_cubin({handle:#x}, {grid:?}): {e}");
+        }
+    });
+    Ok(())
+}
+
 /// Returns `true` when `iface` is a valid D3D12 `CommandList` COM object created by us.
 pub unsafe fn is_valid_command_list(iface: *mut c_void) -> bool {
     Obj::<CommandList>::from_iface(iface).is_some()

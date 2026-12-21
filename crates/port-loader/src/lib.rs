@@ -267,6 +267,9 @@ struct Args {
     dlss45_dll: Option<std::path::PathBuf>,
     dlss45_preset: Option<String>,
     dlss45_precision: Option<String>,
+    dlssg: bool,
+    dlssg_dll: Option<std::path::PathBuf>,
+    dlssg_multiplier: Option<u32>,
     knobs: bool,
     game_args: Vec<String>,
     explicit_game_dir: bool,
@@ -275,7 +278,7 @@ struct Args {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: port-runner [--manifest FILE] [--game-dir DIR] [--exe NAME] [--pe PATH] [--drive-c DIR] [--mount WIN=HOST] [--upscaler MODE] [--nr] [--nr-model DIR] [--dlss45] [--dlss45-dll FILE] [--dlss45-preset MODE] [--dlss45-precision MODE] [--knobs [--json]] [--prewarm-aot] [--prewarm-shaders] [--aot-max-funcs N] [--aot-dir DIR] [--trace] [--no-run] [--json] [--report-json PATH] [--timeout-secs SECS] [--max-frames N] [--ops-report] [--list-exports] [--call-export SYM] [--no-builtin-overrides] [--no-game-hooks] [--no-avx] [--fail-on-unimpl-op | --no-fail-on-unimpl-op] [--audio-harness] [--diff-test] [-- ARGS...]\n\
+        "usage: port-runner [--manifest FILE] [--game-dir DIR] [--exe NAME] [--pe PATH] [--drive-c DIR] [--mount WIN=HOST] [--upscaler MODE] [--nr] [--nr-model DIR] [--dlss45] [--dlss45-dll FILE] [--dlss45-preset MODE] [--dlss45-precision MODE] [--dlssg] [--dlssg-dll FILE] [--dlssg-multiplier N] [--knobs [--json]] [--prewarm-aot] [--prewarm-shaders] [--aot-max-funcs N] [--aot-dir DIR] [--trace] [--no-run] [--json] [--report-json PATH] [--timeout-secs SECS] [--max-frames N] [--ops-report] [--list-exports] [--call-export SYM] [--no-builtin-overrides] [--no-game-hooks] [--no-avx] [--fail-on-unimpl-op | --no-fail-on-unimpl-op] [--audio-harness] [--diff-test] [-- ARGS...]\n\
          \n\
            --manifest FILE         declarative game.toml manifest (default: auto-discover ../Resources/game.toml or $PORT_MANIFEST)\n\
            --game-dir DIR          game/library directory (default: bundled ../Resources/Game, $PORT_GAME_DIR / $AW2_GAME_DIR, or current dir)\n\
@@ -291,6 +294,9 @@ fn usage() -> ! {
            --dlss45-dll FILE       path to NVIDIA's nvngx_dlss.dll 310.7+ / 310.9.16 ($PORT_DLSS45_DLL; implies --dlss45)\n\
            --dlss45-preset MODE    DLSS 4.5 preset: auto (default), M, or L ($PORT_DLSS45_PRESET)\n\
            --dlss45-precision MODE DLSS 4.5 precision: auto (default), fast, half, or exact ($PORT_DLSS45_PRECISION)\n\
+           --dlssg                 enable opt-in real nvngx_dlssg.dll (310.x, 2x-4x MFG) via PTX-to-MSL cubin compute ($PORT_DLSSG=1)\n\
+           --dlssg-dll FILE        path to NVIDIA's nvngx_dlssg.dll 310.x ($PORT_DLSSG_DLL; implies --dlssg)\n\
+           --dlssg-multiplier N    override DLSS-G multiplier: 2, 3, or 4 ($PORT_DLSSG_MULTIPLIER)\n\
            --knobs                 list all registered runtime knobs with effective values and provenance, then exit\n\
            --prewarm-aot           offline-precompile relocatable ARM64 .aot block caches for all mapped PEs and exit\n\
            --prewarm-shaders       precompile recorded Tier-1 shaders & Metal 4 PSOs for this GPU/OS build and exit\n\
@@ -420,6 +426,9 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
         dlss45_dll: None,
         dlss45_preset: None,
         dlss45_precision: None,
+        dlssg: false,
+        dlssg_dll: None,
+        dlssg_multiplier: None,
         knobs: false,
         game_args: Vec::new(),
         explicit_game_dir: false,
@@ -633,6 +642,25 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
                     }
                 };
                 a.dlss45_precision = Some(norm.to_string());
+            }
+            "--dlssg" => a.dlssg = true,
+            "--dlssg-dll" => {
+                let raw = next_val(&mut it, "--dlssg-dll")?;
+                a.dlssg = true;
+                a.dlssg_dll = Some(std::path::PathBuf::from(raw));
+            }
+            "--dlssg-multiplier" => {
+                let raw = next_val(&mut it, "--dlssg-multiplier")?;
+                let mult: u32 = raw.trim().parse().map_err(|_| {
+                    anyhow::anyhow!("invalid --dlssg-multiplier value {raw:?} (expected 2, 3, or 4)")
+                })?;
+                if !matches!(mult, 2 | 3 | 4) {
+                    return Err(anyhow::anyhow!(
+                        "invalid --dlssg-multiplier value {mult} (expected 2, 3, or 4)"
+                    ));
+                }
+                a.dlssg = true;
+                a.dlssg_multiplier = Some(mult);
             }
             "--knobs" => a.knobs = true,
             "--" => {
@@ -1636,6 +1664,15 @@ fn apply_cli_nr_env(args: &Args) {
     }
     if let Some(ref prec) = args.dlss45_precision {
         std::env::set_var("PORT_DLSS45_PRECISION", prec);
+    }
+    if args.dlssg {
+        std::env::set_var("PORT_DLSSG", "1");
+    }
+    if let Some(ref dll) = args.dlssg_dll {
+        std::env::set_var("PORT_DLSSG_DLL", dll);
+    }
+    if let Some(mult) = args.dlssg_multiplier {
+        std::env::set_var("PORT_DLSSG_MULTIPLIER", mult.to_string());
     }
 }
 

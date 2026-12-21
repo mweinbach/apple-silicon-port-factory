@@ -1,0 +1,62 @@
+//! Command-list integration for launching compiled CUDA fatbin/PTX shaders
+//! (`NvAPI_D3D12_LaunchCubinShader`).
+
+use super::state::FullWhy;
+use super::CommandList;
+use crate::metal::binding::MtlArgumentTable;
+use crate::metal::cubin::{self, CubinHandle};
+use crate::metal::passtiming as pt;
+use objc2::rc::Retained;
+use objc2_metal::*;
+
+impl CommandList {
+    fn ensure_cubin_table(&mut self) -> Result<Retained<MtlArgumentTable>, String> {
+        if self.cubin_table.is_none() {
+            self.cubin_table = Some(cubin::new_cubin_table("port cubin kernels")?);
+        }
+        Ok(self.cubin_table.as_ref().unwrap().clone())
+    }
+
+    /// Encode a compiled CUDA cubin compute dispatch into this open command list.
+    pub fn launch_cubin(
+        &mut self,
+        handle: CubinHandle,
+        grid: [u32; 3],
+        params: &[u8],
+    ) -> Result<(), String> {
+        if !self.open {
+            return Err("launch_cubin: command list is not open".into());
+        }
+        if grid[0] == 0 || grid[1] == 0 || grid[2] == 0 {
+            return Ok(());
+        }
+        let shader = cubin::get_shader(handle)
+            .ok_or_else(|| format!("launch_cubin: unknown cubin handle {handle:#x}"))?;
+
+        self.flush_pending_mfx_wait_fence();
+        self.flush_icb_prepass_if_pending();
+        self.flush_depth_handoff()?;
+        if !self.icb.icb_segs.is_empty() {
+            self.flush_draw_batch(false);
+        }
+
+        let ring = self.ring.clone().ok_or("launch_cubin: command list has no upload ring")?;
+        let table = self.ensure_cubin_table()?;
+        self.pt_split();
+        self.need_full(FullWhy::ClearUav);
+        let e = self.compute_touch(None).ok_or("launch_cubin: failed to open compute encoder")?;
+        let res = cubin::encode_launch(&e, &table, &ring, &shader, grid, params);
+        // Always restore the main argument table and invalidate cached compute PSO.
+        e.setArgumentTable(Some(&self.table));
+        self.note_stage_ran(MTLStages::Dispatch);
+        self.compute_pso_bound = false;
+        self.pt_note_util(pt::synth::CUBIN, 1);
+        res?;
+
+        self.bar.has_gpu_work = true;
+        self.bar.uav_passthrough.clear();
+        self.bar.cs_disp_passthrough.clear();
+        self.need_full(FullWhy::ClearUav);
+        Ok(())
+    }
+}

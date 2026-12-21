@@ -76,6 +76,8 @@ struct NgxFeatureState {
     out_size: [u32; 2],
     render_preset: u32,
     first_eval: bool,
+    /// Non-zero when delegated to the real `nvngx_dlssg.dll` host (`PORT_DLSSG=1`).
+    dlssg_dll_handle: usize,
 }
 
 fn read_ngx_render_preset(b: &NgxParameterBlock) -> u32 {
@@ -391,24 +393,27 @@ struct NgxParamObject {
 fn ngx_param_vtable() -> &'static [usize; 17] {
     static VTBL: OnceLock<[usize; 17]> = OnceLock::new();
     VTBL.get_or_init(|| {
+        // MSVC Win64 ABI emits overloaded virtual function groups in reverse
+        // declaration order (`Set(void*)` at slot 0 .. `Set(ULL)` at slot 7,
+        // `Get(void**)` at slot 8 .. `Get(ULL*)` at slot 15, `Reset()` at 16).
         let slots = [
-            ngx_param_set_ull as *const () as usize,
-            crate::bridge_entry!(ngx_param_set_f) as usize,
-            crate::bridge_entry!(ngx_param_set_d) as usize,
-            ngx_param_set_ui as *const () as usize,
-            ngx_param_set_i as *const () as usize,
-            ngx_param_set_ptr as *const () as usize, // Set(ID3D11Resource*)
-            ngx_param_set_ptr as *const () as usize, // Set(ID3D12Resource*)
-            ngx_param_set_ptr as *const () as usize, // Set(void*)
-            ngx_param_get_ull as *const () as usize,
-            ngx_param_get_f as *const () as usize,
-            ngx_param_get_d as *const () as usize,
-            ngx_param_get_ui as *const () as usize,
-            ngx_param_get_i as *const () as usize,
-            ngx_param_get_ptr as *const () as usize, // Get(ID3D11Resource**)
-            ngx_param_get_ptr as *const () as usize, // Get(ID3D12Resource**)
-            ngx_param_get_ptr as *const () as usize, // Get(void**)
-            ngx_param_reset as *const () as usize,
+            ngx_param_set_ptr as *const () as usize, // 0: Set(void*)
+            ngx_param_set_ptr as *const () as usize, // 1: Set(ID3D12Resource*)
+            ngx_param_set_ptr as *const () as usize, // 2: Set(ID3D11Resource*)
+            ngx_param_set_i as *const () as usize,   // 3: Set(int)
+            ngx_param_set_ui as *const () as usize,  // 4: Set(unsigned int)
+            crate::bridge_entry!(ngx_param_set_d) as usize, // 5: Set(double)
+            crate::bridge_entry!(ngx_param_set_f) as usize, // 6: Set(float)
+            ngx_param_set_ull as *const () as usize, // 7: Set(unsigned long long)
+            ngx_param_get_ptr as *const () as usize, // 8: Get(void**)
+            ngx_param_get_ptr as *const () as usize, // 9: Get(ID3D12Resource**)
+            ngx_param_get_ptr as *const () as usize, // 10: Get(ID3D11Resource**)
+            ngx_param_get_i as *const () as usize,   // 11: Get(int*)
+            ngx_param_get_ui as *const () as usize,  // 12: Get(unsigned int*)
+            ngx_param_get_d as *const () as usize,   // 13: Get(double*)
+            ngx_param_get_f as *const () as usize,   // 14: Get(float*)
+            ngx_param_get_ull as *const () as usize, // 15: Get(unsigned long long*)
+            ngx_param_reset as *const () as usize,   // 16: Reset()
         ];
         for &fn_ptr in &slots {
             crate::register_native_va(fn_ptr as u64, fn_ptr);
@@ -417,6 +422,77 @@ fn ngx_param_vtable() -> &'static [usize; 17] {
         crate::register_native_va(cb_ptr as u64, cb_ptr);
         slots
     })
+}
+
+pub(crate) fn alloc_raw_params(populate_caps: bool) -> usize {
+    if populate_caps {
+        return alloc_ngx_parameter_block(true);
+    }
+    let obj = Box::into_raw(Box::new(NgxParamObject {
+        vtable: ngx_param_vtable().as_ptr(),
+    })) as usize;
+    ngx_params().lock().unwrap().insert(obj, NgxParameterBlock::default());
+    obj
+}
+
+pub(crate) fn destroy_raw_params(params: usize) {
+    let _ = NVSDK_NGX_D3D12_DestroyParameters(params);
+}
+
+pub(crate) fn param_reset(params: usize) {
+    if let Some(b) = ngx_params().lock().unwrap().get_mut(&params) {
+        b.ints.clear();
+        b.floats.clear();
+        b.ptrs.clear();
+    }
+}
+
+pub(crate) fn param_set_i(params: usize, key: &str, val: i32) {
+    if let Some(b) = ngx_params().lock().unwrap().get_mut(&params) {
+        b.ints.insert(key.to_string(), val as i64);
+    }
+}
+
+pub(crate) fn param_set_ui(params: usize, key: &str, val: u32) {
+    if let Some(b) = ngx_params().lock().unwrap().get_mut(&params) {
+        b.ints.insert(key.to_string(), val as i64);
+    }
+}
+
+pub(crate) fn param_set_ull(params: usize, key: &str, val: u64) {
+    if let Some(b) = ngx_params().lock().unwrap().get_mut(&params) {
+        b.ints.insert(key.to_string(), val as i64);
+    }
+}
+
+pub(crate) fn param_set_f(params: usize, key: &str, val: f32) {
+    if let Some(b) = ngx_params().lock().unwrap().get_mut(&params) {
+        b.floats.insert(key.to_string(), val as f64);
+    }
+}
+
+pub(crate) fn param_set_ptr(params: usize, key: &str, val: usize) {
+    if let Some(b) = ngx_params().lock().unwrap().get_mut(&params) {
+        b.ptrs.insert(key.to_string(), val);
+    }
+}
+
+pub(crate) fn param_get_i(params: usize, key: &str) -> Option<i32> {
+    ngx_params()
+        .lock()
+        .unwrap()
+        .get(&params)
+        .and_then(|b| b.ints.get(key).copied())
+        .map(|v| v as i32)
+}
+
+pub(crate) fn param_get_ui(params: usize, key: &str) -> Option<u32> {
+    ngx_params()
+        .lock()
+        .unwrap()
+        .get(&params)
+        .and_then(|b| b.ints.get(key).copied())
+        .map(|v| v as u32)
 }
 
 fn alloc_ngx_parameter_block(super_sampling_available: bool) -> usize {
@@ -743,20 +819,22 @@ fn build_frame_interp_desc(
 pub extern "win64" fn NVSDK_NGX_D3D12_Init(
     _app_id: u64,
     _app_data_path: *const u16,
-    _device: usize,
+    device: usize,
     _feature_info: usize,
     _sdk_version: u32,
 ) -> i32 {
+    crate::dlssg_host::set_device(device as *mut c_void);
     NVSDK_NGX_RESULT_SUCCESS
 }
 
 pub extern "win64" fn NVSDK_NGX_D3D12_Init_Ext(
     _app_id: u64,
     _app_data_path: *const u16,
-    _device: usize,
+    device: usize,
     _sdk_version: u32,
     _feature_info: usize,
 ) -> i32 {
+    crate::dlssg_host::set_device(device as *mut c_void);
     NVSDK_NGX_RESULT_SUCCESS
 }
 
@@ -765,10 +843,11 @@ pub extern "win64" fn NVSDK_NGX_D3D12_Init_ProjectID(
     _engine_type: u32,
     _engine_version: *const u8,
     _app_data_path: *const u16,
-    _device: usize,
+    device: usize,
     _feature_info: usize,
     _sdk_version: u32,
 ) -> i32 {
+    crate::dlssg_host::set_device(device as *mut c_void);
     NVSDK_NGX_RESULT_SUCCESS
 }
 
@@ -804,7 +883,7 @@ pub extern "win64" fn NVSDK_NGX_D3D12_DestroyParameters(params: usize) -> i32 {
 }
 
 pub extern "win64" fn NVSDK_NGX_D3D12_CreateFeature(
-    _cmd_list: usize,
+    cmd_list: usize,
     feature_id: u32,
     params: usize,
     out_handle: *mut usize,
@@ -817,6 +896,20 @@ pub extern "win64" fn NVSDK_NGX_D3D12_CreateFeature(
         | NVSDK_NGX_FEATURE_IMAGE_SIGNAL_PROCESSING
         | NVSDK_NGX_FEATURE_FRAME_GENERATION
         | NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION => {
+            let dlssg_dll_handle = if feature_id == NVSDK_NGX_FEATURE_FRAME_GENERATION
+                && crate::dlssg_host::is_enabled()
+                && cmd_list != 0
+            {
+                match unsafe { crate::dlssg_host::ngx_create_feature(cmd_list, params) } {
+                    Ok(h) => h,
+                    Err(code) => {
+                        log::warn!(target: "d3d", "dlssg: direct NGX CreateFeature failed ({code:#x}); falling back to MetalFX");
+                        0
+                    }
+                }
+            } else {
+                0
+            };
             let handle = NEXT_NGX_HANDLE.fetch_add(1, Ordering::Relaxed);
             let (create_flags, has_create_flags, out_size, render_preset) = ngx_params()
                 .lock()
@@ -839,6 +932,7 @@ pub extern "win64" fn NVSDK_NGX_D3D12_CreateFeature(
                     out_size,
                     render_preset,
                     first_eval: true,
+                    dlssg_dll_handle,
                 },
             );
             unsafe { std::ptr::write_unaligned(out_handle, handle) };
@@ -860,9 +954,9 @@ pub extern "win64" fn NVSDK_NGX_D3D12_EvaluateFeature(
     cmd_list: usize,
     feature_handle: usize,
     params: usize,
-    _callback: usize,
+    callback: usize,
 ) -> i32 {
-    let Some((feature_id, create_flags, has_create_flags, out_size, render_preset, first_eval)) = ({
+    let Some((feature_id, create_flags, has_create_flags, out_size, render_preset, first_eval, dlssg_dll_handle)) = ({
         let mut f = ngx_features().lock().unwrap();
         f.get_mut(&feature_handle).map(|st| {
             let first = st.first_eval;
@@ -874,6 +968,7 @@ pub extern "win64" fn NVSDK_NGX_D3D12_EvaluateFeature(
                 st.out_size,
                 st.render_preset,
                 first,
+                st.dlssg_dll_handle,
             )
         })
     }) else {
@@ -923,6 +1018,11 @@ pub extern "win64" fn NVSDK_NGX_D3D12_EvaluateFeature(
         return NVSDK_NGX_RESULT_SUCCESS;
     }
     if feature_id == NVSDK_NGX_FEATURE_FRAME_GENERATION {
+        if dlssg_dll_handle != 0 && cmd_list != 0 {
+            return unsafe {
+                crate::dlssg_host::ngx_evaluate_feature(cmd_list, dlssg_dll_handle, params, callback)
+            };
+        }
         let eval = ngx_params()
             .lock()
             .unwrap()
@@ -977,8 +1077,13 @@ pub extern "win64" fn NVSDK_NGX_D3D12_EvaluateFeature(
 }
 
 pub extern "win64" fn NVSDK_NGX_D3D12_ReleaseFeature(feature_handle: usize) -> i32 {
-    if ngx_features().lock().unwrap().remove(&feature_handle).is_none() {
+    let Some(st) = ngx_features().lock().unwrap().remove(&feature_handle) else {
         return NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_FOUND;
+    };
+    if st.dlssg_dll_handle != 0 {
+        unsafe {
+            let _ = crate::dlssg_host::ngx_release_feature(st.dlssg_dll_handle);
+        }
     }
     crate::d3d12::cmdlist::evict_temporal_scaler_context(ngx_context_id(feature_handle));
     NVSDK_NGX_RESULT_SUCCESS
@@ -1113,10 +1218,11 @@ mod tests {
                 NVSDK_NGX_RESULT_SUCCESS
             );
             assert_eq!(val, 0);
-            // DLSSDOptimalSettingsCallback is published alongside the DLSS callback.
+            // DLSSDOptimalSettingsCallback is published alongside the DLSS callback
+            // (MSVC Win64 reverse-overload order puts `Get(void**)` at slot 8).
             let vtbl = std::ptr::read_unaligned(params as *const *const usize);
             let get_void_ptr: unsafe extern "win64" fn(usize, *const u8, *mut usize) -> i32 =
-                std::mem::transmute(std::ptr::read_unaligned(vtbl.add(15)));
+                std::mem::transmute(std::ptr::read_unaligned(vtbl.add(8)));
             let mut d_cb = 0usize;
             assert_eq!(
                 get_void_ptr(params, b"DLSSDOptimalSettingsCallback\0".as_ptr(), &mut d_cb),
@@ -1162,10 +1268,10 @@ mod tests {
             );
             assert_eq!(ptr_out, 0);
 
-            // Vtable slot 15 (`Get(void**)`) retrieves DLSSOptimalSettingsCallback without resetting!
+            // Vtable slot 8 (`Get(void**)`, MSVC reverse-overload order) retrieves DLSSOptimalSettingsCallback without resetting.
             let vtbl = std::ptr::read_unaligned(params as *const *const usize);
             let get_void_ptr: unsafe extern "win64" fn(usize, *const u8, *mut usize) -> i32 =
-                std::mem::transmute(std::ptr::read_unaligned(vtbl.add(15)));
+                std::mem::transmute(std::ptr::read_unaligned(vtbl.add(8)));
             let mut cb = 0usize;
             assert_eq!(
                 get_void_ptr(params, b"DLSSOptimalSettingsCallback\0".as_ptr(), &mut cb),
@@ -1472,5 +1578,49 @@ mod tests {
             NVSDK_NGX_D3D12_DestroyParameters(vk_params),
             NVSDK_NGX_RESULT_SUCCESS
         );
+    }
+
+    #[test]
+    fn ngx_param_vtable_matches_msvc_reverse_overload_order() {
+        let vt = ngx_param_vtable();
+        assert_eq!(vt[0], ngx_param_set_ptr as *const () as usize);
+        assert_eq!(vt[1], ngx_param_set_ptr as *const () as usize);
+        assert_eq!(vt[2], ngx_param_set_ptr as *const () as usize);
+        assert_eq!(vt[3], ngx_param_set_i as *const () as usize);
+        assert_eq!(vt[4], ngx_param_set_ui as *const () as usize);
+        assert_eq!(vt[7], ngx_param_set_ull as *const () as usize);
+        assert_eq!(vt[8], ngx_param_get_ptr as *const () as usize);
+        assert_eq!(vt[9], ngx_param_get_ptr as *const () as usize);
+        assert_eq!(vt[10], ngx_param_get_ptr as *const () as usize);
+        assert_eq!(vt[11], ngx_param_get_i as *const () as usize);
+        assert_eq!(vt[12], ngx_param_get_ui as *const () as usize);
+        assert_eq!(vt[13], ngx_param_get_d as *const () as usize);
+        assert_eq!(vt[14], ngx_param_get_f as *const () as usize);
+        assert_eq!(vt[15], ngx_param_get_ull as *const () as usize);
+        assert_eq!(vt[16], ngx_param_reset as *const () as usize);
+
+        unsafe {
+            let p = alloc_raw_params(false);
+            assert_ne!(p, 0);
+            param_set_ptr(p, "k.ptr", 0x1234_5678);
+            param_set_i(p, "k.i", -42);
+            param_set_ui(p, "k.ui", 3);
+            param_set_f(p, "k.f", 0.75);
+            param_set_ull(p, "k.ull", 0xDEAD_BEEF_CAFE_0001);
+            assert_eq!(param_get_i(p, "k.i"), Some(-42));
+            assert_eq!(param_get_ui(p, "k.ui"), Some(3));
+            let mut got_ptr = 0usize;
+            let mut got_f = 0.0f32;
+            let mut got_ull = 0u64;
+            assert_eq!(ngx_param_get_ptr(p, b"k.ptr\0".as_ptr(), &mut got_ptr), NVSDK_NGX_RESULT_SUCCESS);
+            assert_eq!(ngx_param_get_f(p, b"k.f\0".as_ptr(), &mut got_f), NVSDK_NGX_RESULT_SUCCESS);
+            assert_eq!(ngx_param_get_ull(p, b"k.ull\0".as_ptr(), &mut got_ull), NVSDK_NGX_RESULT_SUCCESS);
+            assert_eq!(got_ptr, 0x1234_5678);
+            assert!((got_f - 0.75).abs() < 1e-6);
+            assert_eq!(got_ull, 0xDEAD_BEEF_CAFE_0001);
+            param_reset(p);
+            assert_eq!(param_get_ui(p, "k.ui"), None);
+            destroy_raw_params(p);
+        }
     }
 }

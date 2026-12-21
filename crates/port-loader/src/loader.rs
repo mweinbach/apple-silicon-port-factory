@@ -2872,6 +2872,57 @@ impl w::LoaderOps for Loader {
         }
     }
 
+    fn load_host_library(&self, host_path: &std::path::Path) -> Result<usize, u32> {
+        let _g = self.lock.lock();
+        let canon = std::fs::canonicalize(host_path)
+            .map_err(|_| w::types::err::ERROR_MOD_NOT_FOUND)?;
+        if let Some(m) = self.find_loaded_by_host_path(&canon) {
+            m.inc_ref();
+            return Ok(m.base);
+        }
+        let leaf = canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or(w::types::err::ERROR_INVALID_PARAMETER)?;
+        let norm = pe_image::normalize_dll_name(leaf);
+        let win_path = w::path::to_win(&canon)
+            .unwrap_or_else(|| format!("{}\\{leaf}", self.game_win_dir));
+        let opts = LoadOptions {
+            flags: 0,
+            extra_search_dirs: Vec::new(),
+            dll_load_dir: canon.parent().map(std::path::Path::to_path_buf),
+            static_import: false,
+            prewarm: false,
+        };
+        let mark = self.pending_mark();
+        match self.load_pe_with_opts(
+            &canon,
+            &norm,
+            win_path,
+            Placement::Preferred(None),
+            true,
+            &opts,
+        ) {
+            Ok(m) => {
+                if !self.run_init_since(mark, false) {
+                    return Err(w::types::err::ERROR_DLL_INIT_FAILED);
+                }
+                log::info!(
+                    "LoadHostLibrary({}) -> {} 0x{:x}",
+                    canon.display(),
+                    m.name,
+                    m.base
+                );
+                Ok(m.base)
+            }
+            Err(e) => {
+                let code = load_error_to_win32(&e);
+                log::warn!("LoadHostLibrary({}) failed (err={code}): {e:#}", canon.display());
+                Err(code)
+            }
+        }
+    }
+
     fn free_library(&self, hmod: usize) -> bool {
         if hmod == 0 {
             w::teb::set_last_error(w::types::err::ERROR_MOD_NOT_FOUND);

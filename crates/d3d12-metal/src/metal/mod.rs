@@ -4,6 +4,7 @@ pub mod binding;
 pub mod capture;
 pub mod clear;
 pub mod cmdlist;
+pub mod cubin;
 pub mod descriptor;
 pub mod device;
 #[cfg(target_os = "macos")]

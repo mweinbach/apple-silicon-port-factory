@@ -25,6 +25,7 @@ mod fragment_visibility;
 mod encoder;
 mod exact_binds;
 mod indirect;
+mod cubin_rt;
 mod dlss45_rt;
 mod metalfx_rt;
 mod native;
@@ -347,6 +348,7 @@ pub struct CommandList {
     named_predicate: Option<BufferAddress>,
     /// Argument table of utility kernels (ClearUAV, RT), created on first use.
     util_table: Option<Retained<MtlArgumentTable>>,
+    cubin_table: Option<Retained<MtlArgumentTable>>,
     dlss45_table: Option<Retained<MtlArgumentTable>>,
     /// Lazily allocated fragment-stage argument table used when a draw binds a pixel shader
     /// that uses Rasterizer Order Views (`struct.UniformFramentStruct { bufROG }` at slot 5),
@@ -455,6 +457,7 @@ impl CommandList {
             predication: None,
             named_predicate: None,
             util_table: None,
+            cubin_table: None,
             dlss45_table: None,
             frag_rov_table: None,
             mfx_fence: None,

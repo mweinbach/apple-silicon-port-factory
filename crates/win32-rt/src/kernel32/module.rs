@@ -334,6 +334,20 @@ unsafe fn get_module_handle_ex(
             loader.add_ref_module(base, pin)
         };
         ok.then_some(base)
+    })
+    .or_else(|| {
+        // When the host invokes an NGX snippet DLL (e.g. `nvngx_dlssg.dll`)
+        // via `call_guest`, its return-address check (`GetModuleHandleExW(6,
+        // _ReturnAddress(), &hm)`) sees the synthetic host-return sentinel
+        // rather than a mapped guest PE. Report our builtin `_nvngx.dll` core.
+        if (flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) != 0
+            && addr != 0
+            && crate::misc::nvapi64::in_dlssg_call()
+        {
+            Some(crate::misc::nvapi64::NGX_CORE_SYNTH_HMODULE)
+        } else {
+            None
+        }
     });
     if !buffers::write(out.cast(), &base.unwrap_or_default().to_le_bytes()) {
         if !unchanged && !pin {
@@ -420,6 +434,19 @@ pub unsafe extern "win64" fn GetProcAddress(h: HMODULE, name: LPCSTR) -> *const 
 }
 
 unsafe fn module_file_name(h: HMODULE, buf: *mut u8, size: u32, wide: bool) -> u32 {
+    if h as usize == crate::misc::nvapi64::NGX_CORE_SYNTH_HMODULE {
+        return match buffers::path("C:\\Windows\\System32\\_nvngx.dll", buf, wide, size) {
+            None => 0,
+            Some((true, _)) => {
+                set_err(err::ERROR_INSUFFICIENT_BUFFER);
+                size
+            }
+            Some((false, n)) => {
+                set_err(err::ERROR_SUCCESS);
+                n
+            }
+        };
+    }
     let h = (!h.is_null()).then_some(h as usize);
     let Some(path) = crate::try_loader().and_then(|loader| {
         if h.is_some_and(|base| !loader.is_module_live(base)) {
