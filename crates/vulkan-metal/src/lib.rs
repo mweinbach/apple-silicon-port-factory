@@ -13,6 +13,7 @@
 //!   same `ShaderCache/` and `ios-bundle` pipeline as every other API.
 #![cfg(any(target_os = "macos", target_os = "ios"))]
 
+mod blit;
 mod command;
 mod descriptor;
 mod device;
@@ -21,7 +22,9 @@ mod format;
 mod handles;
 mod memory;
 mod pipeline;
+mod query;
 mod queue;
+mod raytracing;
 mod resource;
 mod swapchain;
 mod sync;
@@ -30,6 +33,7 @@ mod vk;
 #[cfg(test)]
 mod tests;
 
+pub use blit::BLIT_MSL;
 pub use dispatch::{dlsym_compat, vk_get_device_proc_addr, vk_get_instance_proc_addr};
 pub use pipeline::register_pso_hooks;
 

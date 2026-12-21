@@ -45,6 +45,10 @@ pub const VK_ERROR_FORMAT_NOT_SUPPORTED: VkResult = -11;
 pub const VK_ERROR_UNKNOWN: VkResult = -13;
 pub const VK_SUBOPTIMAL_KHR: VkResult = 1_000_001_003;
 pub const VK_ERROR_OUT_OF_DATE_KHR: VkResult = -1_000_001_004;
+pub const VK_THREAD_IDLE_KHR: VkResult = 1_000_268_000;
+pub const VK_THREAD_DONE_KHR: VkResult = 1_000_268_001;
+pub const VK_OPERATION_DEFERRED_KHR: VkResult = 1_000_268_002;
+pub const VK_OPERATION_NOT_DEFERRED_KHR: VkResult = 1_000_268_003;
 
 pub const fn make_api_version(variant: u32, major: u32, minor: u32, patch: u32) -> u32 {
     (variant << 29) | (major << 22) | (minor << 12) | patch
@@ -105,6 +109,45 @@ pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATU
     1_000_253_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES: u32 = 1_000_108_000;
 pub const VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: u32 = 1_000_127_000;
+pub const VK_STRUCTURE_TYPE_BIND_SPARSE_INFO: u32 = 7;
+pub const VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO: u32 = 1_000_085_000;
+pub const VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2: u32 = 1_000_146_002;
+pub const VK_STRUCTURE_TYPE_SPARSE_IMAGE_MEMORY_REQUIREMENTS_2: u32 = 1_000_146_004;
+pub const VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO: u32 = 1_000_156_000;
+pub const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO: u32 = 1_000_161_000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES: u32 = 1_000_161_002;
+pub const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO: u32 =
+    1_000_161_003;
+pub const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT: u32 =
+    1_000_161_004;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES: u32 = 1_000_261_000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT: u32 =
+    1_000_377_000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT: u32 =
+    1_000_455_000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT: u32 =
+    1_000_455_001;
+pub const VK_STRUCTURE_TYPE_RESOLVE_IMAGE_INFO_2: u32 = 1_000_337_005;
+pub const VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2: u32 = 1_000_337_010;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR: u32 = 1_000_150_000;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR: u32 = 1_000_150_002;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR: u32 = 1_000_150_003;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR: u32 =
+    1_000_150_004;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR: u32 =
+    1_000_150_005;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR: u32 = 1_000_150_006;
+pub const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR: u32 = 1_000_150_007;
+pub const VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR: u32 = 1_000_150_010;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR: u32 =
+    1_000_150_013;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR: u32 =
+    1_000_150_014;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR: u32 = 1_000_150_017;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR: u32 = 1_000_150_020;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR: u32 = 1_000_348_013;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT: u32 = 1_000_328_000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT: u32 = 1_000_328_001;
 
 // Shader stage bits
 pub const VK_SHADER_STAGE_VERTEX_BIT: u32 = 0x0000_0001;
@@ -113,6 +156,8 @@ pub const VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT: u32 = 0x0000_0004;
 pub const VK_SHADER_STAGE_GEOMETRY_BIT: u32 = 0x0000_0008;
 pub const VK_SHADER_STAGE_FRAGMENT_BIT: u32 = 0x0000_0010;
 pub const VK_SHADER_STAGE_COMPUTE_BIT: u32 = 0x0000_0020;
+pub const VK_SHADER_STAGE_TASK_BIT_EXT: u32 = 0x0000_0040;
+pub const VK_SHADER_STAGE_MESH_BIT_EXT: u32 = 0x0000_0080;
 
 // Pipeline bind point
 pub const VK_PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
@@ -128,6 +173,10 @@ pub const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 pub const VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: u32 = 8;
 pub const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: u32 = 9;
 pub const VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: u32 = 10;
+pub const VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: u32 = 1_000_150_000;
+
+// Descriptor binding flags
+pub const VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT: u32 = 0x08;
 
 // Memory properties
 pub const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x01;
@@ -140,9 +189,20 @@ pub const VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: u32 = 0x01;
 pub const VK_QUEUE_GRAPHICS_BIT: u32 = 0x01;
 pub const VK_QUEUE_COMPUTE_BIT: u32 = 0x02;
 pub const VK_QUEUE_TRANSFER_BIT: u32 = 0x04;
+pub const VK_QUEUE_SPARSE_BINDING_BIT: u32 = 0x08;
+
+// Buffer create flags
+pub const VK_BUFFER_CREATE_SPARSE_BINDING_BIT: u32 = 0x01;
+pub const VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT: u32 = 0x02;
+pub const VK_BUFFER_CREATE_SPARSE_ALIASED_BIT: u32 = 0x04;
 
 // Image usage & flags
+pub const VK_IMAGE_CREATE_SPARSE_BINDING_BIT: u32 = 0x01;
+pub const VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT: u32 = 0x02;
+pub const VK_IMAGE_CREATE_SPARSE_ALIASED_BIT: u32 = 0x04;
 pub const VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT: u32 = 0x10;
+pub const VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT: u32 = 0x01;
+pub const VK_SPARSE_MEMORY_BIND_METADATA_BIT: u32 = 0x01;
 pub const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 0x01;
 pub const VK_IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 0x02;
 pub const VK_IMAGE_USAGE_SAMPLED_BIT: u32 = 0x04;
@@ -172,6 +232,12 @@ pub const DYN_DEPTH_COMPARE_OP: u64 = 1 << 11;
 pub const DYN_STENCIL_TEST_ENABLE: u64 = 1 << 12;
 pub const DYN_DEPTH_BIAS_ENABLE: u64 = 1 << 13;
 pub const DYN_RASTERIZER_DISCARD_ENABLE: u64 = 1 << 14;
+pub const DYN_DEPTH_BOUNDS: u64 = 1 << 15;
+pub const DYN_DEPTH_BOUNDS_TEST_ENABLE: u64 = 1 << 16;
+pub const DYN_STENCIL_OP: u64 = 1 << 17;
+pub const DYN_POLYGON_MODE: u64 = 1 << 18;
+pub const DYN_DEPTH_CLAMP_ENABLE: u64 = 1 << 19;
+pub const DYN_DEPTH_CLIP_ENABLE: u64 = 1 << 20;
 
 pub const VK_DYNAMIC_STATE_VIEWPORT: u32 = 0;
 pub const VK_DYNAMIC_STATE_SCISSOR: u32 = 1;
@@ -197,6 +263,42 @@ pub const VK_DYNAMIC_STATE_STENCIL_OP: u32 = 1_000_267_011;
 pub const VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE: u32 = 1_000_377_001;
 pub const VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE: u32 = 1_000_377_002;
 pub const VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE: u32 = 1_000_377_004;
+pub const VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT: u32 = 1_000_455_003;
+pub const VK_DYNAMIC_STATE_POLYGON_MODE_EXT: u32 = 1_000_455_004;
+pub const VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT: u32 = 1_000_455_016;
+
+// Queries
+pub const VK_QUERY_TYPE_OCCLUSION: u32 = 0;
+pub const VK_QUERY_TYPE_PIPELINE_STATISTICS: u32 = 1;
+pub const VK_QUERY_TYPE_TIMESTAMP: u32 = 2;
+pub const VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR: u32 = 1_000_150_000;
+pub const VK_QUERY_CONTROL_PRECISE_BIT: u32 = 0x01;
+pub const VK_QUERY_RESULT_64_BIT: u32 = 0x01;
+pub const VK_QUERY_RESULT_WAIT_BIT: u32 = 0x02;
+pub const VK_QUERY_RESULT_WITH_AVAILABILITY_BIT: u32 = 0x04;
+pub const VK_QUERY_RESULT_PARTIAL_BIT: u32 = 0x08;
+
+// Acceleration structures
+pub const VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR: u32 = 0;
+pub const VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR: u32 = 1;
+pub const VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR: u32 = 2;
+pub const VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR: u32 = 0x01;
+pub const VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR: u32 = 0x02;
+pub const VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR: u32 = 0x04;
+pub const VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR: u32 = 0x08;
+pub const VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR: u32 = 0;
+pub const VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR: u32 = 1;
+pub const VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR: u32 = 0;
+pub const VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR: u32 = 1;
+pub const VK_GEOMETRY_TYPE_TRIANGLES_KHR: u32 = 0;
+pub const VK_GEOMETRY_TYPE_AABBS_KHR: u32 = 1;
+pub const VK_GEOMETRY_TYPE_INSTANCES_KHR: u32 = 2;
+pub const VK_GEOMETRY_OPAQUE_BIT_KHR: u32 = 0x01;
+pub const VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR: u32 = 0x02;
+pub const VK_INDEX_TYPE_UINT16: u32 = 0;
+pub const VK_INDEX_TYPE_UINT32: u32 = 1;
+pub const VK_INDEX_TYPE_NONE_KHR: u32 = 1_000_165_000;
+pub const VK_INDEX_TYPE_UINT8: u32 = 1_000_265_000;
 
 // Fence / semaphore / command
 pub const VK_FENCE_CREATE_SIGNALED_BIT: u32 = 0x01;
@@ -1803,4 +1905,323 @@ pub struct VkBufferDeviceAddressInfo {
     pub s_type: u32,
     pub p_next: *const c_void,
     pub buffer: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkImageResolve2 {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub src_subresource: VkImageSubresourceLayers,
+    pub src_offset: VkOffset3D,
+    pub dst_subresource: VkImageSubresourceLayers,
+    pub dst_offset: VkOffset3D,
+    pub extent: VkExtent3D,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkResolveImageInfo2 {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub src_image: u64,
+    pub src_image_layout: u32,
+    pub dst_image: u64,
+    pub dst_image_layout: u32,
+    pub region_count: u32,
+    pub p_regions: *const VkImageResolve2,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkDescriptorUpdateTemplateEntry {
+    pub dst_binding: u32,
+    pub dst_array_element: u32,
+    pub descriptor_count: u32,
+    pub descriptor_type: u32,
+    pub offset: usize,
+    pub stride: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkDescriptorUpdateTemplateCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+    pub descriptor_update_entry_count: u32,
+    pub p_descriptor_update_entries: *const VkDescriptorUpdateTemplateEntry,
+    pub template_type: u32,
+    pub descriptor_set_layout: u64,
+    pub pipeline_bind_point: u32,
+    pub pipeline_layout: u64,
+    pub set: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkDescriptorSetLayoutBindingFlagsCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub binding_count: u32,
+    pub p_binding_flags: *const u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkDescriptorSetVariableDescriptorCountAllocateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub descriptor_set_count: u32,
+    pub p_descriptor_counts: *const u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkQueryPoolCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+    pub query_type: u32,
+    pub query_count: u32,
+    pub pipeline_statistics: VkFlags,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkSparseMemoryBind {
+    pub resource_offset: VkDeviceSize,
+    pub size: VkDeviceSize,
+    pub memory: u64,
+    pub memory_offset: VkDeviceSize,
+    pub flags: VkFlags,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkSparseBufferMemoryBindInfo {
+    pub buffer: u64,
+    pub bind_count: u32,
+    pub p_binds: *const VkSparseMemoryBind,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkSparseImageOpaqueMemoryBindInfo {
+    pub image: u64,
+    pub bind_count: u32,
+    pub p_binds: *const VkSparseMemoryBind,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkSparseImageMemoryBind {
+    pub subresource: VkImageSubresource,
+    pub offset: VkOffset3D,
+    pub extent: VkExtent3D,
+    pub memory: u64,
+    pub memory_offset: VkDeviceSize,
+    pub flags: VkFlags,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkSparseImageMemoryBindInfo {
+    pub image: u64,
+    pub bind_count: u32,
+    pub p_binds: *const VkSparseImageMemoryBind,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkBindSparseInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub wait_semaphore_count: u32,
+    pub p_wait_semaphores: *const u64,
+    pub buffer_bind_count: u32,
+    pub p_buffer_binds: *const VkSparseBufferMemoryBindInfo,
+    pub image_opaque_bind_count: u32,
+    pub p_image_opaque_binds: *const VkSparseImageOpaqueMemoryBindInfo,
+    pub image_bind_count: u32,
+    pub p_image_binds: *const VkSparseImageMemoryBindInfo,
+    pub signal_semaphore_count: u32,
+    pub p_signal_semaphores: *const u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VkSparseImageFormatProperties {
+    pub aspect_mask: VkFlags,
+    pub image_granularity: VkExtent3D,
+    pub flags: VkFlags,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VkSparseImageMemoryRequirements {
+    pub format_properties: VkSparseImageFormatProperties,
+    pub image_mip_tail_first_lod: u32,
+    pub image_mip_tail_size: VkDeviceSize,
+    pub image_mip_tail_offset: VkDeviceSize,
+    pub image_mip_tail_stride: VkDeviceSize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkImageSparseMemoryRequirementsInfo2 {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub image: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkSparseImageMemoryRequirements2 {
+    pub s_type: u32,
+    pub p_next: *mut c_void,
+    pub memory_requirements: VkSparseImageMemoryRequirements,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkDeviceImageMemoryRequirementsSparse {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub p_create_info: *const VkImageCreateInfo,
+    pub plane_aspect: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkWriteDescriptorSetAccelerationStructureKHR {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub acceleration_structure_count: u32,
+    pub p_acceleration_structures: *const u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkAccelerationStructureCreateInfoKHR {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub create_flags: VkFlags,
+    pub buffer: u64,
+    pub offset: VkDeviceSize,
+    pub size: VkDeviceSize,
+    pub ty: u32,
+    pub device_address: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkAccelerationStructureBuildSizesInfoKHR {
+    pub s_type: u32,
+    pub p_next: *mut c_void,
+    pub acceleration_structure_size: VkDeviceSize,
+    pub update_scratch_size: VkDeviceSize,
+    pub build_scratch_size: VkDeviceSize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkAccelerationStructureDeviceAddressInfoKHR {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub acceleration_structure: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkAccelerationStructureGeometryTrianglesDataKHR {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub vertex_format: u32,
+    pub vertex_data: u64,
+    pub vertex_stride: VkDeviceSize,
+    pub max_vertex: u32,
+    pub index_type: u32,
+    pub index_data: u64,
+    pub transform_data: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkAccelerationStructureGeometryAabbsDataKHR {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub data: u64,
+    pub stride: VkDeviceSize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkAccelerationStructureGeometryInstancesDataKHR {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub array_of_pointers: VkBool32,
+    pub data: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union VkAccelerationStructureGeometryDataKHR {
+    pub triangles: VkAccelerationStructureGeometryTrianglesDataKHR,
+    pub aabbs: VkAccelerationStructureGeometryAabbsDataKHR,
+    pub instances: VkAccelerationStructureGeometryInstancesDataKHR,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkAccelerationStructureGeometryKHR {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub geometry_type: u32,
+    pub geometry: VkAccelerationStructureGeometryDataKHR,
+    pub flags: VkFlags,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkAccelerationStructureBuildGeometryInfoKHR {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub ty: u32,
+    pub flags: VkFlags,
+    pub mode: u32,
+    pub src_acceleration_structure: u64,
+    pub dst_acceleration_structure: u64,
+    pub geometry_count: u32,
+    pub p_geometries: *const VkAccelerationStructureGeometryKHR,
+    pub pp_geometries: *const *const VkAccelerationStructureGeometryKHR,
+    pub scratch_data: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkAccelerationStructureBuildRangeInfoKHR {
+    pub primitive_count: u32,
+    pub primitive_offset: u32,
+    pub first_vertex: u32,
+    pub transform_offset: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkAccelerationStructureInstanceKHR {
+    pub transform: [[f32; 4]; 3],
+    pub instance_custom_index_and_mask: u32,
+    pub sbt_offset_and_flags: u32,
+    pub acceleration_structure_reference: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkCopyAccelerationStructureInfoKHR {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub src: u64,
+    pub dst: u64,
+    pub mode: u32,
 }

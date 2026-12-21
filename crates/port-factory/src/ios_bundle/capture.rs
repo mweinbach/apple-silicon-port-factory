@@ -179,7 +179,9 @@ impl Sources {
                         if o.min_macos != CompileOptions::default().min_macos {
                             reasons.push("incompatible min_macos");
                         }
-                        if o.stage_in_mode == StageInMode::SeparateFunction {
+                        if o.stage_in_mode == StageInMode::SeparateFunction
+                            && !o.geometry_tessellation_emulation
+                        {
                             reasons.push("SeparateFunction");
                         }
                         if o.ray_tracing.is_some() {
@@ -230,9 +232,9 @@ impl Sources {
                     PsoRecipe::OpenGl { .. } => ("OpenGl", true),
                     PsoRecipe::Vulkan { .. } => ("Vulkan", true),
                     PsoRecipe::Sm13 { .. } => ("Sm13", true),
-                    PsoRecipe::Tessellation { .. } => ("Tessellation", false),
-                    PsoRecipe::Geometry { .. } => ("Geometry", false),
-                    PsoRecipe::Raytracing { .. } => ("Raytracing", false),
+                    PsoRecipe::Tessellation { .. } => ("Tessellation", true),
+                    PsoRecipe::Geometry { .. } => ("Geometry", true),
+                    PsoRecipe::Raytracing { .. } => ("Raytracing", true),
                 };
                 r.pso_recipes += 1;
                 *r.recipes_by_variant.entry(kind).or_default() += 1;

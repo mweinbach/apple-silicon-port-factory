@@ -16,6 +16,8 @@ pub const MEM_TYPE_PRIVATE: u32 = 2;
 pub const MEM_TYPE_COUNT: u32 = 3;
 pub const MEM_TYPE_ALL_BITS: u32 = (1 << MEM_TYPE_COUNT) - 1;
 pub const BUFFER_ALIGNMENT: u64 = 256;
+pub const SPARSE_PAGE_BYTES: u64 = 64 * 1024;
+pub const SPARSE_PAGE_SIZE: MTLSparsePageSize = MTLSparsePageSize::Size64;
 
 pub fn memory_properties(dev: &Device) -> VkPhysicalDeviceMemoryProperties {
     let mut p = VkPhysicalDeviceMemoryProperties::default();
@@ -53,6 +55,8 @@ pub struct VkDeviceMemoryObj {
     /// Lazily instantiated backing buffer (allocated on `vkBindBufferMemory` or `vkMapMemory`,
     /// so image-only allocations do not waste duplicate storage alongside their `MTLTexture`).
     buffer: OnceLock<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    /// Lazily instantiated placement-sparse `MTLHeap` for `vkQueueBindSparse` tile bindings.
+    sparse_heap: OnceLock<Retained<ProtocolObject<dyn MTLHeap>>>,
 }
 
 unsafe impl Send for VkDeviceMemoryObj {}
@@ -77,6 +81,7 @@ impl VkDeviceMemoryObj {
             host_visible,
             mapped: AtomicBool::new(false),
             buffer: OnceLock::new(),
+            sparse_heap: OnceLock::new(),
         };
         Ok(obj)
     }
@@ -105,6 +110,34 @@ impl VkDeviceMemoryObj {
         Ok(self.buffer.get().unwrap())
     }
 
+    pub fn ensure_placement_heap(&self) -> Result<&Retained<ProtocolObject<dyn MTLHeap>>, VkResult> {
+        if let Some(h) = self.sparse_heap.get() {
+            return Ok(h);
+        }
+        let aligned = self
+            .size
+            .checked_next_multiple_of(SPARSE_PAGE_BYTES)
+            .ok_or(VK_ERROR_OUT_OF_DEVICE_MEMORY)?;
+        let len = usize::try_from(aligned).map_err(|_| VK_ERROR_OUT_OF_DEVICE_MEMORY)?;
+        let desc = MTLHeapDescriptor::new();
+        desc.setType(MTLHeapType::Placement);
+        desc.setStorageMode(MTLStorageMode::Private);
+        desc.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
+        desc.setSize(len);
+        desc.setMaxCompatiblePlacementSparsePageSize(SPARSE_PAGE_SIZE);
+        let heap = self
+            .dev
+            .dev
+            .newHeapWithDescriptor(&desc)
+            .ok_or(VK_ERROR_OUT_OF_DEVICE_MEMORY)?;
+        if self.sparse_heap.set(heap).is_ok() {
+            if let Some(stored) = self.sparse_heap.get() {
+                self.dev.add_resident(ProtocolObject::from_ref(&**stored));
+            }
+        }
+        Ok(self.sparse_heap.get().unwrap())
+    }
+
     pub fn map(&self, offset: u64, size: u64) -> Result<*mut c_void, VkResult> {
         if !self.host_visible || offset > self.size {
             return Err(VK_ERROR_INITIALIZATION_FAILED);
@@ -128,6 +161,9 @@ impl Drop for VkDeviceMemoryObj {
     fn drop(&mut self) {
         if let Some(buf) = self.buffer.get() {
             self.dev.remove_resident(ProtocolObject::from_ref(&**buf));
+        }
+        if let Some(heap) = self.sparse_heap.get() {
+            self.dev.remove_resident(ProtocolObject::from_ref(&**heap));
         }
     }
 }

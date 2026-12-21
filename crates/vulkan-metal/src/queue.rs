@@ -2,6 +2,8 @@
 //! set, `SharedEvent` (`MTLSharedEvent`), and iOS backgrounding `lifecycle` gate.
 
 use crate::command::{replay_into_metal, Cmd, SubmissionKeepAlive};
+use crate::memory::{VkDeviceMemoryObj, SPARSE_PAGE_BYTES};
+use crate::resource::{VkBufferObj, VkImageObj};
 use crate::swapchain::{copy_swapchain_to_drawable, VkSwapchainObj};
 use crate::sync::{VkFenceObj, VkSemaphoreObj};
 use crate::vk::*;
@@ -9,6 +11,7 @@ use metal_core::sync::SharedEvent as MtlFence;
 use metal_core::Device;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSRange;
 use objc2_metal::*;
 use std::collections::VecDeque;
 use std::ptr::NonNull;
@@ -31,14 +34,47 @@ pub struct SubmitBatch {
     pub signals: Vec<(Arc<VkSemaphoreObj>, u64)>,
 }
 
+pub struct SparseBufferBind {
+    pub buffer: Arc<VkBufferObj>,
+    pub binds: Vec<(u64, u64, Option<(Arc<VkDeviceMemoryObj>, u64)>)>,
+}
+
+pub struct SparseImageTileBind {
+    pub mip_level: u32,
+    pub array_layer: u32,
+    pub offset: VkOffset3D,
+    pub extent: VkExtent3D,
+    pub memory: Option<(Arc<VkDeviceMemoryObj>, u64)>,
+}
+
+pub struct SparseImageBind {
+    pub image: Arc<VkImageObj>,
+    pub binds: Vec<SparseImageTileBind>,
+}
+
+pub struct SparseImageOpaqueBind {
+    pub image: Arc<VkImageObj>,
+    pub binds: Vec<(u64, u64, Option<(Arc<VkDeviceMemoryObj>, u64)>, u32)>,
+}
+
+pub struct SparseBindBatch {
+    pub waits: Vec<(Arc<VkSemaphoreObj>, u64)>,
+    pub buffers: Vec<SparseBufferBind>,
+    pub image_opaque: Vec<SparseImageOpaqueBind>,
+    pub images: Vec<SparseImageBind>,
+    pub signals: Vec<(Arc<VkSemaphoreObj>, u64)>,
+}
+
 pub struct VkQueueObj {
     dev: &'static Device,
     mtl: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
-    timeline: MtlFence,
+    timeline: Arc<MtlFence>,
     next_seq: AtomicU64,
     submit_lock: Mutex<()>,
     in_flight: Mutex<VecDeque<InFlight>>,
     free_allocators: Mutex<Vec<Retained<ProtocolObject<dyn MTL4CommandAllocator>>>>,
+    /// Retains backing `VkDeviceMemoryObj` / heaps mapped into sparse resources.
+    sparse_heaps: Mutex<Vec<Arc<VkDeviceMemoryObj>>>,
 }
 
 unsafe impl Send for VkQueueObj {}
@@ -48,7 +84,7 @@ impl VkQueueObj {
     pub fn new(dev: &'static Device) -> Option<Self> {
         let mtl = dev.dev.newMTL4CommandQueue()?;
         dev.attach_residency(&mtl);
-        let timeline = MtlFence::new(0)?;
+        let timeline = Arc::new(MtlFence::new(0)?);
         Some(Self {
             dev,
             mtl,
@@ -57,6 +93,7 @@ impl VkQueueObj {
             submit_lock: Mutex::new(()),
             in_flight: Mutex::new(VecDeque::new()),
             free_allocators: Mutex::new(Vec::new()),
+            sparse_heaps: Mutex::new(Vec::new()),
         })
     }
 
@@ -133,6 +170,9 @@ impl VkQueueObj {
                             self.mtl.commit_count_options(NonNull::from(&mut ptr), 1, &opts);
                         }
                     });
+                    for qp in &keep.query_pools {
+                        qp.note_submit(&self.timeline, seq);
+                    }
                     self.timeline.signal_gpu(&self.mtl, seq);
                     self.in_flight.lock().unwrap().push_back(InFlight {
                         seq,
@@ -150,6 +190,224 @@ impl VkQueueObj {
             }
             Ok(())
         })
+    }
+
+    pub fn bind_sparse(
+        &self,
+        batches: Vec<SparseBindBatch>,
+        fence: Option<Arc<VkFenceObj>>,
+    ) -> Result<(), VkResult> {
+        self.reclaim();
+        let _guard = self.submit_lock.lock().unwrap();
+        let mut retained_mems = Vec::new();
+        for batch in batches {
+            for (sem, val) in &batch.waits {
+                sem.enqueue_wait(&self.mtl, *val);
+            }
+            for sb in batch.buffers {
+                if !sb.buffer.is_sparse {
+                    return Err(VK_ERROR_INITIALIZATION_FAILED);
+                }
+                let Some(bound) = sb.buffer.binding() else {
+                    return Err(VK_ERROR_INITIALIZATION_FAILED);
+                };
+                for (res_off, size, mem) in sb.binds {
+                    if size == 0 {
+                        continue;
+                    }
+                    if res_off % SPARSE_PAGE_BYTES != 0 {
+                        return Err(VK_ERROR_INITIALIZATION_FAILED);
+                    }
+                    let start_tile = (res_off / SPARSE_PAGE_BYTES) as usize;
+                    let num_tiles = size.div_ceil(SPARSE_PAGE_BYTES) as usize;
+                    let (mode, heap, heap_tile) = match mem {
+                        Some((m, m_off)) => {
+                            if m_off % SPARSE_PAGE_BYTES != 0 {
+                                return Err(VK_ERROR_INITIALIZATION_FAILED);
+                            }
+                            let h = m.ensure_placement_heap()?.clone();
+                            retained_mems.push(m);
+                            (
+                                MTLSparseTextureMappingMode::Map,
+                                Some(h),
+                                (m_off / SPARSE_PAGE_BYTES) as usize,
+                            )
+                        }
+                        None => (MTLSparseTextureMappingMode::Unmap, None, 0),
+                    };
+                    let mut op = MTL4UpdateSparseBufferMappingOperation {
+                        mode,
+                        bufferRange: NSRange {
+                            location: start_tile,
+                            length: num_tiles,
+                        },
+                        heapOffset: heap_tile,
+                    };
+                    self.dev.with_committed_residency(|| unsafe {
+                        self.mtl.updateBufferMappings_heap_operations_count(
+                            &bound.mtl,
+                            heap.as_deref(),
+                            NonNull::from(&mut op),
+                            1,
+                        );
+                    });
+                }
+            }
+            for si in batch.image_opaque {
+                if !si.image.is_sparse() {
+                    return Err(VK_ERROR_INITIALIZATION_FAILED);
+                }
+                let Some(tex) = si.image.mtl() else {
+                    return Err(VK_ERROR_INITIALIZATION_FAILED);
+                };
+                let first_tail = tex.firstMipmapInTail();
+                let tail_bytes = tex.tailSizeInBytes() as u64;
+                let tail_tiles = tail_bytes.div_ceil(SPARSE_PAGE_BYTES).max(1) as usize;
+                for (res_off, size, mem, flags) in si.binds {
+                    if size == 0 {
+                        continue;
+                    }
+                    let (mode, heap, heap_tile) = match mem {
+                        Some((m, m_off)) => {
+                            if m_off % SPARSE_PAGE_BYTES != 0 {
+                                return Err(VK_ERROR_INITIALIZATION_FAILED);
+                            }
+                            let h = m.ensure_placement_heap()?.clone();
+                            retained_mems.push(m);
+                            (
+                                MTLSparseTextureMappingMode::Map,
+                                Some(h),
+                                (m_off / SPARSE_PAGE_BYTES) as usize,
+                            )
+                        }
+                        None => (MTLSparseTextureMappingMode::Unmap, None, 0),
+                    };
+                    if flags & VK_SPARSE_MEMORY_BIND_METADATA_BIT != 0 || first_tail < tex.mipmapLevelCount() {
+                        let start_tile = (res_off / SPARSE_PAGE_BYTES) as usize;
+                        let count = (size.div_ceil(SPARSE_PAGE_BYTES) as usize).min(tail_tiles);
+                        let mut op = MTL4UpdateSparseTextureMappingOperation {
+                            mode,
+                            textureRegion: MTLRegion {
+                                origin: MTLOrigin {
+                                    x: start_tile,
+                                    y: 0,
+                                    z: 0,
+                                },
+                                size: MTLSize {
+                                    width: count,
+                                    height: 1,
+                                    depth: 1,
+                                },
+                            },
+                            textureLevel: first_tail.min(tex.mipmapLevelCount().saturating_sub(1)),
+                            textureSlice: 0,
+                            heapOffset: heap_tile,
+                        };
+                        self.dev.with_committed_residency(|| unsafe {
+                            self.mtl.updateTextureMappings_heap_operations_count(
+                                tex,
+                                heap.as_deref(),
+                                NonNull::from(&mut op),
+                                1,
+                            );
+                        });
+                    }
+                }
+            }
+            for si in batch.images {
+                if !si.image.is_sparse() {
+                    return Err(VK_ERROR_INITIALIZATION_FAILED);
+                }
+                let Some(tex) = si.image.mtl() else {
+                    return Err(VK_ERROR_INITIALIZATION_FAILED);
+                };
+                let tile = unsafe {
+                    self.dev
+                        .dev
+                        .sparseTileSizeWithTextureType_pixelFormat_sampleCount_sparsePageSize(
+                            tex.textureType(),
+                            si.image.mtl_format,
+                            si.image.samples.max(1) as usize,
+                            crate::memory::SPARSE_PAGE_SIZE,
+                        )
+                };
+                let tw = tile.width.max(1) as u32;
+                let th = tile.height.max(1) as u32;
+                let td = tile.depth.max(1) as u32;
+                for b in si.binds {
+                    let ox = b.offset.x.max(0) as u32;
+                    let oy = b.offset.y.max(0) as u32;
+                    let oz = b.offset.z.max(0) as u32;
+                    if ox % tw != 0 || oy % th != 0 || oz % td != 0 {
+                        return Err(VK_ERROR_INITIALIZATION_FAILED);
+                    }
+                    let sx = b.extent.width.div_ceil(tw) as usize;
+                    let sy = b.extent.height.div_ceil(th) as usize;
+                    let sz = b.extent.depth.div_ceil(td) as usize;
+                    if sx == 0 || sy == 0 || sz == 0 {
+                        continue;
+                    }
+                    let (mode, heap, heap_tile) = match b.memory {
+                        Some((m, m_off)) => {
+                            if m_off % SPARSE_PAGE_BYTES != 0 {
+                                return Err(VK_ERROR_INITIALIZATION_FAILED);
+                            }
+                            let h = m.ensure_placement_heap()?.clone();
+                            retained_mems.push(m);
+                            (
+                                MTLSparseTextureMappingMode::Map,
+                                Some(h),
+                                (m_off / SPARSE_PAGE_BYTES) as usize,
+                            )
+                        }
+                        None => (MTLSparseTextureMappingMode::Unmap, None, 0),
+                    };
+                    let mut op = MTL4UpdateSparseTextureMappingOperation {
+                        mode,
+                        textureRegion: MTLRegion {
+                            origin: MTLOrigin {
+                                x: (ox / tw) as usize,
+                                y: (oy / th) as usize,
+                                z: (oz / td) as usize,
+                            },
+                            size: MTLSize {
+                                width: sx,
+                                height: sy,
+                                depth: sz,
+                            },
+                        },
+                        textureLevel: b.mip_level as usize,
+                        textureSlice: b.array_layer as usize,
+                        heapOffset: heap_tile,
+                    };
+                    self.dev.with_committed_residency(|| unsafe {
+                        self.mtl.updateTextureMappings_heap_operations_count(
+                            tex,
+                            heap.as_deref(),
+                            NonNull::from(&mut op),
+                            1,
+                        );
+                    });
+                }
+            }
+            for (sem, val) in &batch.signals {
+                sem.enqueue_signal(&self.mtl, *val);
+            }
+        }
+        if !retained_mems.is_empty() {
+            let mut g = self.sparse_heaps.lock().unwrap();
+            for m in retained_mems {
+                if !g.iter().any(|e| Arc::ptr_eq(e, &m)) {
+                    g.push(m);
+                }
+            }
+        }
+        let seq = self.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.timeline.signal_gpu(&self.mtl, seq);
+        if let Some(f) = fence {
+            f.enqueue_signal(&self.mtl);
+        }
+        Ok(())
     }
 
     pub fn present(

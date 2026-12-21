@@ -2083,7 +2083,21 @@ pub fn verify_cache_hits_in_dir_with_shaders(
                                 break;
                             };
                             let m = &manifests[*m_idx];
-                            match replay_one_recipe(&fresh_cache, m, entry, &load_rs) {
+                            let res = if ios_stage_replay() {
+                                match &entry.recipe {
+                                    PsoRecipe::Raytracing { state } => {
+                                        ray_link::prewarm_dispatch(state, entry.key, |h| {
+                                            m.read_blob(h)
+                                        })
+                                    }
+                                    _ => Err(
+                                        "non-raytracing recipe passed to iOS stage replay".into(),
+                                    ),
+                                }
+                            } else {
+                                replay_one_recipe(&fresh_cache, m, entry, &load_rs)
+                            };
+                            match res {
                                 Ok(()) => {
                                     hit_count.fetch_add(1, Ordering::Relaxed);
                                 }
@@ -2444,8 +2458,51 @@ fn prewarm_for_current_device_dirs_with_progress(
         }
     }
 
-    // 2. Tier-2 Metal 4 GPU PSO prewarm into the current device's MTL4Archive.
-    let mut report = prewarm_into_cache_with_progress(cache, &pso_dirs, jobs, &on_progress)?;
+    // 2. Tier-2 Metal 4 GPU PSO prewarm into the current device's MTL4Archive
+    // (or Tier-1-only DXR dispatch library compilation when cross-compiling for iOS).
+    let mut report = if ios_stage_replay() && !pso_dirs.is_empty() {
+        let (manifests, items) = load_and_dedup_manifests_strict(&pso_dirs)?;
+        let mut r = PrewarmReport {
+            device_identity: cache.device_identity_str().to_string(),
+            was_cold_device: cache.is_cold_device(),
+            manifests_processed: manifests.len(),
+            pso_total: items.len(),
+            ..Default::default()
+        };
+        let next_i = AtomicUsize::new(0);
+        let ok = AtomicUsize::new(0);
+        let fail = AtomicUsize::new(0);
+        let workers = jobs.max(1).min(items.len().max(1));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let i = next_i.fetch_add(1, Ordering::Relaxed);
+                    let Some((mi, entry)) = items.get(i) else { break };
+                    let m = &manifests[*mi];
+                    let res = match &entry.recipe {
+                        PsoRecipe::Raytracing { state } => {
+                            ray_link::prewarm_dispatch(state, entry.key, |h| m.read_blob(h))
+                        }
+                        _ => Err("non-raytracing recipe passed to iOS stage replay".into()),
+                    };
+                    match res {
+                        Ok(()) => {
+                            ok.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(err) => {
+                            fail.fetch_add(1, Ordering::Relaxed);
+                            log::warn!(target: "d3d", "iOS DXR prewarm {:032x}: {err}", entry.key);
+                        }
+                    }
+                });
+            }
+        });
+        r.pso_compiled = ok.load(Ordering::Relaxed);
+        r.pso_failed = fail.load(Ordering::Relaxed);
+        r
+    } else {
+        prewarm_into_cache_with_progress(cache, &pso_dirs, jobs, &on_progress)?
+    };
     let t1_end = pipe.stats();
     report.tier1_total = tier1_total;
     report.tier1_compiled = tier1_ok.load(Ordering::Relaxed);
@@ -2480,6 +2537,14 @@ fn prewarm_for_current_device_dirs_with_progress(
 // budget and respect an explicit request to use fewer prewarm workers.
 fn hydration_workers(cores: usize, budget: usize, recipes: usize) -> usize {
     (cores / 2).clamp(1, 4).min(budget.max(1)).min(recipes)
+}
+
+fn ios_stage_replay() -> bool {
+    std::env::var("PORT_PRECOMPILED_IOS_STAGE_REPLAY").as_deref() == Ok("1")
+        && dxil_metal::native::configured_target()
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.platform != dxil_metal::spirv_metal::ApplePlatform::MacOS)
 }
 
 fn pso_hydrate_enabled() -> bool {

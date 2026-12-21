@@ -9,8 +9,20 @@
 > pipelines flow through the unified `dxil-metal` / `metal-core` cache
 > (`ManifestKind::Vulkan`, `PsoRecipe::Vulkan`, `ShaderCache/`,
 > `precompiled.tsv`, and `MTL4Archive`) —
-> the same pipeline used by Direct3D, SM 1–3, and desktop OpenGL. The
-> `PORT_VULKAN_SHADER_MODE` options below apply only to the optional external
+> the same pipeline used by Direct3D, SM 1–3, and desktop OpenGL. Native mode
+> also supports descriptor arrays/indexing (`VK_EXT_descriptor_indexing`, dense
+> bindings), shader-side `bufferDeviceAddress`, descriptor update templates,
+> fullscreen-shader `vkCmdBlitImage` (scaling/flips/format conversion/depth) and
+> `vkCmdResolveImage`, occlusion/timestamp/AS-compacted-size query pools,
+> placement-sparse binding (`vkQueueBindSparse`), inline ray query + BLAS/TLAS
+> (`VK_KHR_ray_query` / `VK_KHR_acceleration_structure`), and
+> `VK_EXT_mesh_shader` (`TaskEXT`/`MeshEXT`, lowered via
+> `dxil-metal::vulkan_shader::program::mesh` within `vulkan-mesh/v1` limits).
+> Multi-pass Vulkan geometry/tessellation/ray-tracing-pipeline host wiring
+> (compilers exist separately under `dxil-metal::vulkan_shader::program`),
+> hardware YCbCr sampler conversion, and `VK_QUERY_TYPE_PIPELINE_STATISTICS`
+> remain honestly rejected (`VK_ERROR_FEATURE_NOT_PRESENT` / unsupported stage).
+> The `PORT_VULKAN_SHADER_MODE` options below apply only to the optional external
 > MoltenVK driver path.
 
 The Windows `vulkan-1.dll` bridge can process the guest's own SPIR-V at

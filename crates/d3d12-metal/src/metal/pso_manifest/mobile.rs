@@ -17,6 +17,11 @@ pub fn visit_mobile_stages(
     mut visit: impl FnMut(&CompileRequest<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
     let read = |hash| recipes.read_blob(hash);
+    if let PsoRecipe::Raytracing { state } = recipe {
+        let desc = crate::rt::recipe::restore(state, read)?;
+        let _ = crate::rt::native::pipeline(&desc).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
     let desc =
         RootSignatureDesc::from_blob(&read(recipe.root_sig_hash())?).map_err(|e| e.to_string())?;
     let rs = RootSignature::new_deferred(desc);
@@ -111,6 +116,115 @@ pub fn visit_mobile_stages(
             }
             Ok(())
         }
+        PsoRecipe::Geometry {
+            vs_hash,
+            gs_hash,
+            ps_hash,
+            blend,
+            sample_mask,
+            input_layout,
+            strip_cut,
+            topology_type,
+            rtv_formats,
+            dsv_format,
+            sample_count,
+            ..
+        } => {
+            let vs = read(*vs_hash)?;
+            let gs = read(*gs_hash)?;
+            let ps = ps_hash.map(read).transpose()?;
+            let blend_desc = blend_from_portable(*blend);
+            let gd = GraphicsDesc {
+                vs: &vs,
+                ps: ps.as_deref(),
+                blend: blend_desc,
+                sample_mask: *sample_mask,
+                raster: Default::default(),
+                depth_stencil: Default::default(),
+                input_layout: input_layout.clone(),
+                strip_cut: *strip_cut,
+                topology_type: *topology_type,
+                rtv_formats: rtv_formats.clone(),
+                dsv_format: *dsv_format,
+                sample_count: *sample_count,
+            };
+            pipeline::preflight_native_geometry(&gd, &gs).map_err(|e| e.to_string())?;
+            let blend_state = pipeline::portable_blend_state(&blend_desc, rtv_formats, *sample_count)?;
+            let reqs = pipeline::GeometryRequests::new(&gd, &gs, &rs, &blend_state, true);
+            for (req, stage) in [
+                (reqs.vertex(), ShaderStage::Vertex),
+                (reqs.geometry(), ShaderStage::Geometry),
+            ] {
+                record(req.dxil, stage, req.options.clone())?;
+            }
+            if let Some(req) = reqs.fragment() {
+                record(req.dxil, ShaderStage::Fragment, req.options.clone())?;
+            }
+            Ok(())
+        }
+        PsoRecipe::Tessellation {
+            vs_hash,
+            hs_hash,
+            ds_hash,
+            gs_hash,
+            ps_hash,
+            blend,
+            sample_mask,
+            input_layout,
+            strip_cut,
+            topology_type,
+            rtv_formats,
+            dsv_format,
+            sample_count,
+            ..
+        } => {
+            let vs = read(*vs_hash)?;
+            let hs = read(*hs_hash)?;
+            let ds = read(*ds_hash)?;
+            let gs = gs_hash.map(read).transpose()?;
+            let ps = ps_hash.map(read).transpose()?;
+            let blend_desc = blend_from_portable(*blend);
+            let gd = GraphicsDesc {
+                vs: &vs,
+                ps: ps.as_deref(),
+                blend: blend_desc,
+                sample_mask: *sample_mask,
+                raster: Default::default(),
+                depth_stencil: Default::default(),
+                input_layout: input_layout.clone(),
+                strip_cut: *strip_cut,
+                topology_type: *topology_type,
+                rtv_formats: rtv_formats.clone(),
+                dsv_format: *dsv_format,
+                sample_count: *sample_count,
+            };
+            pipeline::preflight_native_tessellation(&gd, &hs, &ds, gs.as_deref())
+                .map_err(|e| e.to_string())?;
+            let blend_state = pipeline::portable_blend_state(&blend_desc, rtv_formats, *sample_count)?;
+            let reqs = pipeline::TessellationRequests::new(
+                &gd,
+                &hs,
+                &ds,
+                gs.as_deref(),
+                &rs,
+                &blend_state,
+                true,
+            );
+            for (req, stage) in [
+                (reqs.vertex(), ShaderStage::Vertex),
+                (reqs.hull(), ShaderStage::Hull),
+                (reqs.domain(), ShaderStage::Domain),
+            ] {
+                record(req.dxil, stage, req.options.clone())?;
+            }
+            if let Some(req) = reqs.geometry() {
+                record(req.dxil, ShaderStage::Geometry, req.options.clone())?;
+            }
+            if let Some(req) = reqs.fragment() {
+                record(req.dxil, ShaderStage::Fragment, req.options.clone())?;
+            }
+            Ok(())
+        }
         _ => Err("unsupported Direct3D mobile pipeline".into()),
     }
 }
@@ -134,7 +248,9 @@ pub fn verify_mobile_stages(bundle: &Bundle) -> Result<(), String> {
         }
     }
     for e in &recipes.entries {
-        if dxil_metal::precompiled::uses_dxbc_inputs(&e.recipe) {
+        if dxil_metal::precompiled::uses_dxbc_inputs(&e.recipe)
+            && !matches!(e.recipe, PsoRecipe::Raytracing { .. })
+        {
             let family = GpuFamily::apple_target(bundle.gpu_family).ok_or("missing GPU family")?;
             visit_mobile_stages(&recipes, &e.recipe, family, |req| {
                 let key = req.cache_key("");

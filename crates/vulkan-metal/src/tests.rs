@@ -7,6 +7,9 @@ use crate::{drain_all_devices, is_available, register_pso_hooks};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 
+#[path = "tests_ext.rs"]
+mod tests_ext;
+
 fn wgsl_to_spirv(wgsl: &str, stage: naga::ShaderStage, entry: &str) -> Vec<u32> {
     let module = naga::front::wgsl::parse_str(wgsl).expect("parse wgsl");
     let info = naga::valid::Validator::new(

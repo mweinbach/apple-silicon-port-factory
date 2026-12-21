@@ -13,7 +13,10 @@ use dxil_metal::{
     hash::hash128,
     manifest::{Manifest, ManifestKind, ManifestWriter},
     precompiled::{self, os_version, Bundle, Platform, VerifiedBundle},
-    pso_manifest::{export_portable_manifests, PortablePsoManifest, PsoRecipe},
+    pso_manifest::{
+        blob_path, encode_framed_payload, encode_recipe, export_portable_manifests,
+        write_atomic_once, PortablePsoManifest, PsoRecipe,
+    },
     CompileOptions, CompilerPolicy, GpuFamily, ShaderStage,
 };
 use port_manifest::GameManifest;
@@ -157,10 +160,11 @@ impl Input {
 fn export_recipes(
     src: &Path,
     dst: &Path,
+    ray_dir: &Path,
     stages: &ManifestWriter,
     manifest: &Path,
     family: &mut Option<GpuFamily>,
-) -> Result<usize> {
+) -> Result<(usize, usize)> {
     let original = PortablePsoManifest::load(src).map_err(anyhow::Error::msg)?;
     ensure!(
         original.clean_tail,
@@ -188,6 +192,8 @@ fn export_recipes(
     let _ = (manifest, family);
     #[cfg(target_os = "macos")]
     let mut retained = None;
+    let mut ray_frames = Vec::new();
+    let mut ray_recipes = 0usize;
     for entry in &recipes.entries {
         let read = |hash| recipes.read_blob(hash).map_err(anyhow::Error::msg);
         match &entry.recipe {
@@ -209,7 +215,11 @@ fn export_recipes(
                     stages.record_portable(&stage, &read(stage.dxil_hash)?)?;
                 }
             }
-            PsoRecipe::Compute { .. } | PsoRecipe::Graphics { .. } | PsoRecipe::Mesh { .. } => {
+            PsoRecipe::Compute { .. }
+            | PsoRecipe::Graphics { .. }
+            | PsoRecipe::Mesh { .. }
+            | PsoRecipe::Geometry { .. }
+            | PsoRecipe::Tessellation { .. } => {
                 #[cfg(target_os = "macos")]
                 {
                     if retained.is_none() {
@@ -237,17 +247,48 @@ fn export_recipes(
                 #[cfg(not(target_os = "macos"))]
                 bail!("Direct3D stage export requires macOS");
             }
-            _ => bail!("unsupported iOS pipeline {:032x}", entry.key),
+            PsoRecipe::Raytracing { .. } => {
+                #[cfg(target_os = "macos")]
+                {
+                    let selected =
+                        *family.get_or_insert_with(|| CompileOptions::default().min_gpu_family);
+                    d3d12_metal::metal::pso_manifest::visit_mobile_stages(
+                        &recipes,
+                        &entry.recipe,
+                        selected,
+                        |_| Ok(()),
+                    )
+                    .map_err(anyhow::Error::msg)
+                    .with_context(|| format!("iOS DXR pipeline {:032x}", entry.key))?;
+                    for h in entry.recipe.blob_hashes() {
+                        let bytes = read(h)?;
+                        write_atomic_once(&blob_path(ray_dir, h), &bytes)
+                            .map_err(anyhow::Error::msg)?;
+                    }
+                    ray_frames.extend_from_slice(&encode_framed_payload(&encode_recipe(
+                        &entry.recipe,
+                    )));
+                    ray_recipes += 1;
+                }
+                #[cfg(not(target_os = "macos"))]
+                bail!("Direct3D DXR stage export requires macOS");
+            }
         }
     }
-    Ok(report.recipes_written)
+    if ray_recipes > 0 {
+        fs::create_dir_all(ray_dir)?;
+        fs::write(ray_dir.join("records.p2m"), &ray_frames)?;
+    }
+    Ok((report.recipes_written, ray_recipes))
 }
 
 struct Capture {
     manifest: PathBuf,
+    ray_manifest: Option<PathBuf>,
     stages: usize,
     requests: usize,
     recipes: usize,
+    ray_recipes: usize,
     family: Option<GpuFamily>,
 }
 
@@ -319,9 +360,11 @@ fn capture(opts: &IosBundleOptions, root: &Path, work: &Path) -> Result<Capture>
             Manifest::export_portable(std::slice::from_ref(&manifest), &private)?;
         }
         let writer = ManifestWriter::open(&private)?;
-        let recipes = export_recipes(
+        let ray_dir = work.join("ray-pso");
+        let (recipes, ray_recipes) = export_recipes(
             src,
             &root.join(precompiled::RECIPES),
+            &ray_dir,
             &writer,
             &manifest,
             &mut family,
@@ -331,9 +374,11 @@ fn capture(opts: &IosBundleOptions, root: &Path, work: &Path) -> Result<Capture>
         }
         Ok(Capture {
             manifest: private,
+            ray_manifest: (ray_recipes > 0).then_some(ray_dir),
             stages: writer.len(),
             requests,
             recipes,
+            ray_recipes,
             family,
         })
     } else {
@@ -343,9 +388,11 @@ fn capture(opts: &IosBundleOptions, root: &Path, work: &Path) -> Result<Capture>
         );
         Ok(Capture {
             manifest,
+            ray_manifest: None,
             stages: requests,
             requests,
             recipes: 0,
+            ray_recipes: 0,
             family,
         })
     }
@@ -363,9 +410,11 @@ fn cross_compile(
     let work = TempDirGuard::create_unique("port-ios-shaders")?;
     let Capture {
         manifest,
+        ray_manifest,
         stages,
         requests,
         recipes,
+        ray_recipes,
         family,
     } = capture(opts, root, work.path())?;
 
@@ -378,16 +427,25 @@ fn cross_compile(
     };
     let run = |namespace: Option<&str>| {
         let mut cmd = build.runner(runner, namespace);
-        build.request_input(&mut cmd, &manifest, namespace.is_some());
+        if stages > 0 {
+            build.request_input(&mut cmd, &manifest, namespace.is_some());
+        } else {
+            cmd.env("PORT_SHADER_MANIFEST", "0")
+                .env("PORT_SHADER_MANIFEST_FALLBACK", "0");
+        }
         // Both passes check the same destination libraries. The Mac cannot
         // open an iPhoneOS or simulator library on its own Metal device.
         cmd.env("PORT_SHADER_TARGET", &target)
-            .env("PORT_PRECOMPILED_IOS_STAGE_REPLAY", "1");
-        let output = cmd
+            .env("PORT_PRECOMPILED_IOS_STAGE_REPLAY", "1")
             .env("PORT_SHADER_CACHE", root)
             .env("PORT_SHADER_CACHE_FALLBACK", "0")
-            .env("PORT_PSO_CACHE", work.path().join("host-pso"))
-            .env("PORT_PSO_MANIFEST", "0")
+            .env("PORT_PSO_CACHE", work.path().join("host-pso"));
+        if let Some(ref rdir) = ray_manifest {
+            cmd.env("PORT_PSO_MANIFEST", rdir);
+        } else {
+            cmd.env("PORT_PSO_MANIFEST", "0");
+        }
+        let output = cmd
             .arg("--manifest")
             .arg(game)
             .arg(if namespace.is_some() {
@@ -419,9 +477,11 @@ fn cross_compile(
             && warm.shader_backend == "inprocess"
             && warm.tier1_total == stages
             && warm.tier1_compiled == stages
-            && warm.tier1_new_compiles > 0
+            && (warm.tier1_new_compiles > 0 || ray_recipes > 0)
             && warm.tier1_failed == 0
-            && warm.pso_total == 0,
+            && warm.pso_total == ray_recipes
+            && warm.pso_compiled == ray_recipes
+            && warm.pso_failed == 0,
         "incomplete iOS shader export: {warm:?}"
     );
     let check = run(Some(ns))?;
@@ -431,7 +491,9 @@ fn cross_compile(
             && check.shader_backend == "cache-only"
             && check.verify_ran
             && check.verify_passed
-            && check.verify_pso_total == 0
+            && check.verify_pso_total == ray_recipes
+            && check.verify_pso_hits == ray_recipes
+            && check.verify_pso_misses == 0
             && check.verify_tier1_total == stages
             && check.verify_tier1_hits == stages
             && check.verify_tier1_misses == 0
@@ -806,6 +868,264 @@ mod mobile_tests {
                     .producers
                     .get(dxil_metal::ShaderProducer::Naga.as_str()),
                 Some(&1)
+            );
+        }
+        Ok(())
+    }
+
+    fn linked_and_ray_recipes(src: &Path) -> Result<Vec<PsoRecipe>> {
+        use dxil_metal::dxbc::{self, Container, ProgramKind};
+        use dxil_metal::pso_manifest::ray::{HitGroupDesc, PipelineConfig, RayExport, ShaderConfig};
+        use dxil_metal::root_signature::{
+            RootParameter, RootParameterKind, RootSignatureVersion,
+        };
+        let blob = |b: &[u8]| -> Result<u128> {
+            let h = hash128(b);
+            write_atomic_once(&blob_path(src, h), b).map_err(anyhow::Error::msg)?;
+            Ok(h)
+        };
+        let sign = |b: &[u8]| -> Result<Vec<u8>> {
+            let mut v = b.to_vec();
+            dxbc::sign_container(&mut v).map_err(anyhow::Error::msg)?;
+            Ok(v)
+        };
+        let mut blend = PortableBlendDesc::default();
+        blend.render_target[0].render_target_write_mask = 15;
+
+        // 1. Geometry pipeline (VS + GS + PS).
+        let gs_rs = RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            parameters: vec![RootParameter {
+                visibility: 4,
+                kind: RootParameterKind::Constants {
+                    shader_register: 1,
+                    register_space: 0,
+                    num_32bit_values: 1,
+                },
+            }],
+            static_samplers: vec![],
+            flags: 1,
+        };
+        let gs_layout = vec![
+            dxil_metal::InputElement {
+                semantic_name: "position".into(),
+                semantic_index: 0,
+                format: 16,
+                input_slot: 2,
+                aligned_byte_offset: 0,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+            dxil_metal::InputElement {
+                semantic_name: "TAG".into(),
+                semantic_index: 0,
+                format: 62,
+                input_slot: 2,
+                aligned_byte_offset: u32::MAX,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+            dxil_metal::InputElement {
+                semantic_name: "Shift".into(),
+                semantic_index: 0,
+                format: 16,
+                input_slot: 5,
+                aligned_byte_offset: 0,
+                input_slot_class: 1,
+                instance_data_step_rate: 1,
+            },
+        ];
+        let geom = PsoRecipe::Geometry {
+            rs_hash: blob(&gs_rs.to_rts0())?,
+            vs_hash: blob(include_bytes!("../../../dxil-metal/tests/fixtures/geometry/VS.dxil"))?,
+            gs_hash: blob(include_bytes!(
+                "../../../dxil-metal/tests/fixtures/geometry/Triangles.dxil"
+            ))?,
+            ps_hash: Some(blob(include_bytes!(
+                "../../../dxil-metal/tests/fixtures/geometry/Color.dxil"
+            ))?),
+            blend,
+            sample_mask: u32::MAX,
+            input_layout: gs_layout,
+            strip_cut: 0,
+            topology_type: 3,
+            rtv_formats: vec![28],
+            dsv_format: 0,
+            sample_count: 1,
+            immut_opt: false,
+            pso_opt_v2: false,
+        };
+
+        // 2. Tessellation pipeline (VS + HS + DS + PS).
+        let t_vs = sign(include_bytes!("../../../d3d12-metal/tests/fixtures/tess_tri.vs.dxil"))?;
+        let t_hs = sign(include_bytes!("../../../d3d12-metal/tests/fixtures/tess_tri.hs.dxil"))?;
+        let t_ds = sign(include_bytes!("../../../d3d12-metal/tests/fixtures/tess_tri.ds.dxil"))?;
+        let t_ps = sign(include_bytes!("../../../d3d12-metal/tests/fixtures/tess_color.ps.dxil"))?;
+        let t_rs = RootSignatureDesc::from_blob(&t_vs)?;
+        let tess_layout = vec![
+            dxil_metal::InputElement {
+                semantic_name: "POSITION".into(),
+                semantic_index: 0,
+                format: 2,
+                input_slot: 0,
+                aligned_byte_offset: 0,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+            dxil_metal::InputElement {
+                semantic_name: "COLOR".into(),
+                semantic_index: 0,
+                format: 2,
+                input_slot: 0,
+                aligned_byte_offset: 16,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+        ];
+        let tess = PsoRecipe::Tessellation {
+            rs_hash: blob(&t_rs.to_rts0())?,
+            vs_hash: blob(&t_vs)?,
+            hs_hash: blob(&t_hs)?,
+            ds_hash: blob(&t_ds)?,
+            gs_hash: None,
+            ps_hash: Some(blob(&t_ps)?),
+            blend,
+            sample_mask: u32::MAX,
+            input_layout: tess_layout,
+            strip_cut: 0,
+            topology_type: 4, // PATCH
+            rtv_formats: vec![28],
+            dsv_format: 0,
+            sample_count: 1,
+            immut_opt: false,
+            pso_opt_v2: false,
+        };
+
+        // 3. DXR Raytracing pipeline (native single-dispatch kernel).
+        let rt_lib = include_bytes!("../../../d3d12-metal/tests/fixtures/dispatch_rays.lib.dxil");
+        let rt_lib_hash = blob(rt_lib)?;
+        let rt_rs = Container::parse(rt_lib)?
+            .library_global_root_signature()?
+            .context("dispatch_rays fixture missing embedded global root")?
+            .to_vec();
+        let mut exports = std::collections::BTreeMap::new();
+        exports.insert(
+            "RayGenMain".into(),
+            RayExport {
+                kind: ProgramKind::RayGeneration,
+                target_name: "RayGenMain".into(),
+                dxil_hash: rt_lib_hash,
+            },
+        );
+        exports.insert(
+            "MissMain".into(),
+            RayExport {
+                kind: ProgramKind::Miss,
+                target_name: "MissMain".into(),
+                dxil_hash: rt_lib_hash,
+            },
+        );
+        exports.insert(
+            "ClosestHitMain".into(),
+            RayExport {
+                kind: ProgramKind::ClosestHit,
+                target_name: "ClosestHitMain".into(),
+                dxil_hash: rt_lib_hash,
+            },
+        );
+        let mut hit_groups = std::collections::BTreeMap::new();
+        hit_groups.insert(
+            "HitMain".into(),
+            HitGroupDesc {
+                export: "HitMain".into(),
+                hit_group_type: 0,
+                any_hit: None,
+                closest_hit: Some("ClosestHitMain".into()),
+                intersection: None,
+            },
+        );
+        let ray = PsoRecipe::Raytracing {
+            state: Box::new(RayStateRecipe {
+                ty: 3, // STATE_OBJECT_TYPE_RAYTRACING_PIPELINE
+                shader_config: Some(ShaderConfig {
+                    MaxPayloadSizeInBytes: 32,
+                    MaxAttributeSizeInBytes: 8,
+                }),
+                pipeline_config: Some(PipelineConfig {
+                    MaxTraceRecursionDepth: 1,
+                    Flags: 0,
+                }),
+                global_rs: Some(blob(&rt_rs)?),
+                exports,
+                hit_groups,
+                ..Default::default()
+            }),
+        };
+        Ok(vec![geom, tess, ray])
+    }
+
+    #[test]
+    fn geometry_tessellation_and_raytracing_capture_for_ios() -> Result<()> {
+        let t = TempDirGuard::create_unique("mobile-linked-rt")?;
+        let src = t.path().join("source");
+        let recipes = linked_and_ray_recipes(&src)?;
+        let records: Vec<u8> = recipes
+            .iter()
+            .flat_map(|r| encode_framed_payload(&encode_recipe(r)))
+            .collect();
+        fs::write(src.join("records.p2m"), records)?;
+        let mut opts = IosBundleOptions::new(t.path().into(), t.path().into(), t.path().join("u"));
+        opts.pso_manifest = Some(src);
+        opts.gpu_family = Some(GpuFamily::Apple7);
+        let list = capture(&opts, &t.path().join("out"), &t.path().join("work"))?;
+        assert_eq!(list.recipes, 3);
+        assert_eq!(list.ray_recipes, 1);
+        assert!(list.ray_manifest.is_some());
+        // 3 geometry stages + 4 tessellation stages = 7 standalone Direct3D stage requests.
+        assert_eq!(list.stages, 7);
+        assert_eq!(list.requests, 7);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs PORT_RUNNER and Xcode Metal tools"]
+    fn native_ios_prewarm_and_verify_d3d12_linked_and_raytracing() -> Result<()> {
+        let t = TempDirGuard::create_unique("mobile-linked-rt-seal")?;
+        let src = t.path().join("source");
+        let recipes = linked_and_ray_recipes(&src)?;
+        let records: Vec<u8> = recipes
+            .iter()
+            .flat_map(|r| encode_framed_payload(&encode_recipe(r)))
+            .collect();
+        fs::write(src.join("records.p2m"), records)?;
+        let game = t.path().join("game.toml");
+        fs::write(&game, "name = \"DxLinkedFixture\"\nexe = \"dx.exe\"\n")?;
+        let runner = PathBuf::from(std::env::var_os("PORT_RUNNER").context("set PORT_RUNNER")?);
+        for (target, platform, label) in [
+            (IosTarget::Device, Platform::Ios, "ios"),
+            (IosTarget::Simulator, Platform::IosSimulator, "ios-sim"),
+        ] {
+            let mut opts = IosBundleOptions::new(
+                t.path().into(),
+                t.path().into(),
+                t.path().join(format!("{label}.app")),
+            );
+            opts.target = target;
+            opts.pso_manifest = Some(src.clone());
+            opts.gpu_family = Some(GpuFamily::Apple7);
+            let root = t.path().join(format!("ShaderCache-{label}"));
+            fs::create_dir_all(&root)?;
+            let bundle = Input::Capture.prepare(&opts, &game, &root, Some(&runner))?;
+            assert_eq!(bundle.bundle.gpu_family, GpuFamily::Apple7 as u32);
+            let check = Bundle::verify_for(&root, platform)?;
+            d3d12_metal::metal::pso_manifest::verify_mobile_stages(&check.bundle)
+                .map_err(anyhow::Error::msg)?;
+            assert_eq!(
+                check
+                    .producers
+                    .get(dxil_metal::ShaderProducer::NativeDxil.as_str()),
+                Some(&8),
+                "expected 3 GS + 4 Tess + 1 DXR dispatch native libraries"
             );
         }
         Ok(())

@@ -80,10 +80,14 @@ impl ManifestEntry {
             } => {
                 if !matches!(
                     stage,
-                    ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute
+                    ShaderStage::Vertex
+                        | ShaderStage::Fragment
+                        | ShaderStage::Compute
+                        | ShaderStage::Amplification
+                        | ShaderStage::Mesh
                 ) {
                     return Err(Error::InvalidInput(
-                        "expected Vulkan vertex, fragment or compute".into(),
+                        "expected Vulkan vertex, fragment, compute, task or mesh".into(),
                     ));
                 }
                 crate::spirv_metal::vulkan::StageOptions {

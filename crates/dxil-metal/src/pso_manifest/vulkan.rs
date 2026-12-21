@@ -136,6 +136,18 @@ pub enum VulkanRecipe {
         alpha_to_coverage: bool,
         rasterizer_discard: bool,
     },
+    Mesh {
+        task: Option<VulkanStageRef>,
+        mesh: VulkanStageRef,
+        fragment: Option<VulkanStageRef>,
+        sample_count: u8,
+        color_formats: Vec<u32>,
+        blend: Vec<VulkanBlendAttachment>,
+        depth_format: u32,
+        stencil_format: u32,
+        alpha_to_coverage: bool,
+        rasterizer_discard: bool,
+    },
 }
 
 impl VulkanRecipe {
@@ -150,6 +162,22 @@ impl VulkanRecipe {
                 vertex, fragment, ..
             } => {
                 let mut v = vec![(ShaderStage::Vertex, vertex)];
+                if let Some(f) = fragment {
+                    v.push((ShaderStage::Fragment, f));
+                }
+                v
+            }
+            Self::Mesh {
+                task,
+                mesh,
+                fragment,
+                ..
+            } => {
+                let mut v = Vec::new();
+                if let Some(t) = task {
+                    v.push((ShaderStage::Amplification, t));
+                }
+                v.push((ShaderStage::Mesh, mesh));
                 if let Some(f) = fragment {
                     v.push((ShaderStage::Fragment, f));
                 }
@@ -262,6 +290,46 @@ impl VulkanRecipe {
                 }
                 w.bool(*alpha_to_coverage).bool(*rasterizer_discard);
             }
+            Self::Mesh {
+                task,
+                mesh,
+                fragment,
+                sample_count,
+                color_formats,
+                blend,
+                depth_format,
+                stencil_format,
+                alpha_to_coverage,
+                rasterizer_discard,
+            } => {
+                w.u8(3);
+                w.bool(task.is_some());
+                if let Some(t) = task {
+                    t.encode(w);
+                }
+                mesh.encode(w);
+                w.bool(fragment.is_some());
+                if let Some(f) = fragment {
+                    f.encode(w);
+                }
+                w.u8(*sample_count)
+                    .u32_slice(color_formats)
+                    .u32(blend.len() as u32);
+                for b in blend {
+                    w.bool(b.enable)
+                        .u32(b.src_color)
+                        .u32(b.dst_color)
+                        .u32(b.color_op)
+                        .u32(b.src_alpha)
+                        .u32(b.dst_alpha)
+                        .u32(b.alpha_op)
+                        .u8(b.write_mask);
+                }
+                w.u32(*depth_format)
+                    .u32(*stencil_format)
+                    .bool(*alpha_to_coverage)
+                    .bool(*rasterizer_discard);
+            }
         }
     }
 
@@ -345,6 +413,54 @@ impl VulkanRecipe {
                     rasterizer_discard,
                 })
             }
+            3 => {
+                let task = if r.bool()? {
+                    Some(VulkanStageRef::decode(r)?)
+                } else {
+                    None
+                };
+                let mesh = VulkanStageRef::decode(r)?;
+                let fragment = if r.bool()? {
+                    Some(VulkanStageRef::decode(r)?)
+                } else {
+                    None
+                };
+                let sample_count = r.u8()?;
+                let color_formats = r.u32_vec(8)?;
+                let blend_len = r.u32()? as usize;
+                if blend_len > 8 {
+                    return Err("pso manifest: too many Vulkan blend attachments".into());
+                }
+                let mut blend = Vec::with_capacity(blend_len);
+                for _ in 0..blend_len {
+                    blend.push(VulkanBlendAttachment {
+                        enable: r.bool()?,
+                        src_color: r.u32()?,
+                        dst_color: r.u32()?,
+                        color_op: r.u32()?,
+                        src_alpha: r.u32()?,
+                        dst_alpha: r.u32()?,
+                        alpha_op: r.u32()?,
+                        write_mask: r.u8()?,
+                    });
+                }
+                let depth_format = r.u32()?;
+                let stencil_format = r.u32()?;
+                let alpha_to_coverage = r.bool()?;
+                let rasterizer_discard = r.bool()?;
+                Ok(Self::Mesh {
+                    task,
+                    mesh,
+                    fragment,
+                    sample_count,
+                    color_formats,
+                    blend,
+                    depth_format,
+                    stencil_format,
+                    alpha_to_coverage,
+                    rasterizer_discard,
+                })
+            }
             tag => Err(format!("pso manifest: unknown Vulkan recipe kind {tag}")),
         }
     }
@@ -417,6 +533,42 @@ mod tests {
                     rasterizer_discard: false,
                 },
                 vec![0x22, 0x33],
+            ),
+            (
+                VulkanRecipe::Mesh {
+                    task: Some(VulkanStageRef {
+                        spirv_hash: 0x44,
+                        entry: "ts".into(),
+                        specialization: vec![],
+                        optimize: true,
+                        flip_y: false,
+                        point_size: false,
+                    }),
+                    mesh: VulkanStageRef {
+                        spirv_hash: 0x55,
+                        entry: "ms".into(),
+                        specialization: vec![],
+                        optimize: true,
+                        flip_y: false,
+                        point_size: false,
+                    },
+                    fragment: Some(VulkanStageRef {
+                        spirv_hash: 0x66,
+                        entry: "fs".into(),
+                        specialization: vec![],
+                        optimize: true,
+                        flip_y: false,
+                        point_size: false,
+                    }),
+                    sample_count: 1,
+                    color_formats: vec![37],
+                    blend: vec![],
+                    depth_format: 0,
+                    stencil_format: 0,
+                    alpha_to_coverage: false,
+                    rasterizer_discard: false,
+                },
+                vec![0x44, 0x55, 0x66],
             ),
         ] {
             let recipe = PsoRecipe::Vulkan {

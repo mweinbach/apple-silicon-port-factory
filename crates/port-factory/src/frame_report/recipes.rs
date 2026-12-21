@@ -209,7 +209,8 @@ fn original(manifest: &PortablePsoManifest, recipe: &PsoRecipe) -> Result<J> {
                     JsonObj::new().bool("optimize", compute.optimize).build(),
                 )
             }
-            dxil_metal::pso_manifest::VulkanRecipe::Graphics { .. } => {
+            dxil_metal::pso_manifest::VulkanRecipe::Graphics { .. }
+            | dxil_metal::pso_manifest::VulkanRecipe::Mesh { .. } => {
                 excluded.insert("non_compute_pipeline".into());
                 (J::Null, J::Null)
             }

@@ -326,6 +326,23 @@ pub(crate) fn replay(
     Ok(())
 }
 
+/// Compile or cache-verify only the Tier-1 native dispatch library for a DXR
+/// recipe without loading its `.metallib` into the host Metal device or writing
+/// an `MTL4Archive`. Used when cross-compiling iOS shader bundles on macOS.
+pub(crate) fn prewarm_dispatch(
+    state: &RayStateRecipe,
+    key: u128,
+    read: impl Fn(u128) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    let desc = recipe::restore(state, read)?;
+    match Link::resolve(&desc, key)? {
+        Link::Native(_) => Ok(()),
+        Link::Reference(_) => Err(format!(
+            "DXR recipe {key:032x} requires MSC reference linking, unsupported for native iOS"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

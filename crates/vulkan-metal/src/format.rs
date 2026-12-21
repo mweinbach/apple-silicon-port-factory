@@ -135,30 +135,32 @@ pub fn vk_is_compressed(fmt: u32) -> bool {
     (131..=184).contains(&fmt)
 }
 
+pub fn vk_is_uint_format(fmt: u32) -> bool {
+    matches!(fmt, 13 | 20 | 41 | 55 | 68 | 74 | 81 | 95 | 98 | 101 | 107)
+}
+
+pub fn vk_is_sint_format(fmt: u32) -> bool {
+    matches!(fmt, 14 | 21 | 42 | 56 | 75 | 82 | 96 | 99 | 102 | 108)
+}
+
 pub fn vk_is_integer_format(fmt: u32) -> bool {
-    matches!(
-        fmt,
-        13 | 14
-            | 20
-            | 21
-            | 41
-            | 42
-            | 55
-            | 56
-            | 68
-            | 74
-            | 75
-            | 81
-            | 82
-            | 95
-            | 96
-            | 98
-            | 99
-            | 101
-            | 102
-            | 107
-            | 108
-    )
+    vk_is_uint_format(fmt) || vk_is_sint_format(fmt)
+}
+
+pub fn vk_format_to_mtl_attribute(fmt: u32) -> Option<(MTLAttributeFormat, u64)> {
+    Some(match fmt {
+        106 => (MTLAttributeFormat::Float3, 12), // R32G32B32_SFLOAT
+        109 => (MTLAttributeFormat::Float4, 16), // R32G32B32A32_SFLOAT
+        103 => (MTLAttributeFormat::Float2, 8),  // R32G32_SFLOAT
+        90 => (MTLAttributeFormat::Half3, 6),    // R16G16B16_SFLOAT
+        97 => (MTLAttributeFormat::Half4, 8),    // R16G16B16A16_SFLOAT
+        83 => (MTLAttributeFormat::Half2, 4),    // R16G16_SFLOAT
+        92 => (MTLAttributeFormat::Short4Normalized, 8),
+        78 => (MTLAttributeFormat::Short2Normalized, 4),
+        91 => (MTLAttributeFormat::UShort4Normalized, 8),
+        77 => (MTLAttributeFormat::UShort2Normalized, 4),
+        _ => return None,
+    })
 }
 
 pub fn vk_is_srgb_format(fmt: u32) -> bool {

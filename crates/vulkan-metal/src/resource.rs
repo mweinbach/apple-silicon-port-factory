@@ -1,8 +1,12 @@
 //! Vulkan buffers, images, image views, and samplers backed by Metal 4 objects.
 
 use crate::format::*;
-use crate::memory::{VkDeviceMemoryObj, BUFFER_ALIGNMENT, MEM_TYPE_ALL_BITS};
+use crate::memory::{
+    VkDeviceMemoryObj, BUFFER_ALIGNMENT, MEM_TYPE_ALL_BITS, MEM_TYPE_PRIVATE, SPARSE_PAGE_BYTES,
+    SPARSE_PAGE_SIZE,
+};
 use crate::vk::*;
+use dxil_metal::spirv_metal::extensions::arrays::metal::ArraySampler;
 use metal_core::Device;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -12,31 +16,75 @@ use std::sync::{Arc, OnceLock};
 
 #[derive(Clone)]
 pub struct BoundBuffer {
-    pub _memory: Arc<VkDeviceMemoryObj>,
+    pub _memory: Option<Arc<VkDeviceMemoryObj>>,
     pub mtl: Retained<ProtocolObject<dyn MTLBuffer>>,
     pub offset: u64,
 }
 
 pub struct VkBufferObj {
+    dev: &'static Device,
     pub size: u64,
+    pub is_sparse: bool,
     bound: OnceLock<BoundBuffer>,
+    /// Placement-sparse backing buffer (created up front without `vkBindBufferMemory`).
+    sparse_mtl: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
 }
 
 unsafe impl Send for VkBufferObj {}
 unsafe impl Sync for VkBufferObj {}
 
 impl VkBufferObj {
-    pub fn new(size: u64) -> Result<Self, VkResult> {
+    pub fn new(dev: &'static Device, size: u64, flags: u32) -> Result<Self, VkResult> {
         if size == 0 {
             return Err(VK_ERROR_INITIALIZATION_FAILED);
         }
+        let is_sparse = flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT != 0;
+        let sparse_mtl = if is_sparse {
+            let aligned = size
+                .checked_next_multiple_of(SPARSE_PAGE_BYTES)
+                .ok_or(VK_ERROR_OUT_OF_DEVICE_MEMORY)?;
+            let len = usize::try_from(aligned).map_err(|_| VK_ERROR_OUT_OF_DEVICE_MEMORY)?;
+            let opts = MTLResourceOptions::StorageModePrivate
+                | MTLResourceOptions::HazardTrackingModeUntracked;
+            let buf = unsafe {
+                dev.dev
+                    .newBufferWithLength_options_placementSparsePageSize(len, opts, SPARSE_PAGE_SIZE)
+            }
+            .ok_or(VK_ERROR_OUT_OF_DEVICE_MEMORY)?;
+            dev.add_resident(ProtocolObject::from_ref(&*buf));
+            Some(buf)
+        } else {
+            None
+        };
+        let bound = OnceLock::new();
+        if let Some(ref b) = sparse_mtl {
+            let _ = bound.set(BoundBuffer {
+                _memory: None,
+                mtl: b.clone(),
+                offset: 0,
+            });
+        }
         Ok(Self {
+            dev,
             size,
-            bound: OnceLock::new(),
+            is_sparse,
+            bound,
+            sparse_mtl,
         })
     }
 
     pub fn memory_requirements(&self) -> VkMemoryRequirements {
+        if self.is_sparse {
+            let aligned = self
+                .size
+                .checked_next_multiple_of(SPARSE_PAGE_BYTES)
+                .unwrap_or(self.size);
+            return VkMemoryRequirements {
+                size: aligned,
+                alignment: SPARSE_PAGE_BYTES,
+                memory_type_bits: 1 << MEM_TYPE_PRIVATE,
+            };
+        }
         let aligned = self
             .size
             .checked_next_multiple_of(BUFFER_ALIGNMENT)
@@ -49,6 +97,9 @@ impl VkBufferObj {
     }
 
     pub fn bind(&self, memory: Arc<VkDeviceMemoryObj>, offset: u64) -> Result<(), VkResult> {
+        if self.is_sparse {
+            return Err(VK_ERROR_INITIALIZATION_FAILED);
+        }
         if offset
             .checked_add(self.size)
             .is_none_or(|end| end > memory.size)
@@ -58,7 +109,7 @@ impl VkBufferObj {
         let mtl = memory.ensure_buffer()?.clone();
         self.bound
             .set(BoundBuffer {
-                _memory: memory,
+                _memory: Some(memory),
                 mtl,
                 offset,
             })
@@ -72,6 +123,14 @@ impl VkBufferObj {
     pub fn gpu_address(&self) -> Option<u64> {
         let b = self.bound.get()?;
         Some(b.mtl.gpuAddress().wrapping_add(b.offset))
+    }
+}
+
+impl Drop for VkBufferObj {
+    fn drop(&mut self) {
+        if let Some(ref b) = self.sparse_mtl {
+            self.dev.remove_resident(ProtocolObject::from_ref(&**b));
+        }
     }
 }
 
@@ -157,14 +216,28 @@ pub fn make_texture_descriptor(
         desc.setSampleCount(samples as usize);
     }
 
+    let is_sparse = flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT != 0;
     let mut mtl_usage = MTLTextureUsage::empty();
-    if usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) != 0 {
+    if usage
+        & (VK_IMAGE_USAGE_SAMPLED_BIT
+            | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT
+            | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+        != 0
+    {
         mtl_usage |= MTLTextureUsage::ShaderRead;
     }
     if usage & VK_IMAGE_USAGE_STORAGE_BIT != 0 && !vk_is_compressed(format) && !vk_is_srgb_format(format) {
         mtl_usage |= MTLTextureUsage::ShaderWrite | MTLTextureUsage::ShaderRead;
     }
     if usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0 {
+        mtl_usage |= MTLTextureUsage::RenderTarget;
+    }
+    // `vkCmdBlitImage` and `vkCmdResolveImage` render into `TRANSFER_DST` targets.
+    if usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT != 0
+        && !vk_is_compressed(format)
+        && format != 123
+        && (!vk_is_depth_stencil(format) || !vk_is_stencil_format(format) || vk_is_depth_format(format))
+    {
         mtl_usage |= MTLTextureUsage::RenderTarget;
     }
     // Always allow view reinterpretation on non-depth/non-compressed textures so sRGB/linear
@@ -177,13 +250,17 @@ pub fn make_texture_descriptor(
     }
     desc.setUsage(mtl_usage);
 
-    let must_private = vk_is_depth_stencil(format) || samples > 1;
+    let must_private = vk_is_depth_stencil(format) || samples > 1 || is_sparse;
     let storage = if must_private || (!force_shared && !dev.unified_memory) {
         MTLStorageMode::Private
     } else {
         MTLStorageMode::Shared
     };
     desc.setStorageMode(storage);
+    if is_sparse {
+        desc.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
+        desc.setPlacementSparsePageSize(SPARSE_PAGE_SIZE);
+    }
     Ok((desc, pf))
 }
 
@@ -204,12 +281,19 @@ pub fn image_memory_requirements(
         true,
     )?;
     let sa = dev.dev.heapTextureSizeAndAlignWithDescriptor(&desc);
-    let size = (sa.size as u64).max(256);
-    let align = (sa.align as u64).max(256);
+    let is_sparse = ci.flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT != 0;
+    let (size, align, bits) = if is_sparse {
+        let s = (sa.size as u64)
+            .max(SPARSE_PAGE_BYTES)
+            .next_multiple_of(SPARSE_PAGE_BYTES);
+        (s, SPARSE_PAGE_BYTES, 1 << MEM_TYPE_PRIVATE)
+    } else {
+        ((sa.size as u64).max(256), (sa.align as u64).max(256), MEM_TYPE_ALL_BITS)
+    };
     Ok(VkMemoryRequirements {
         size,
         alignment: align,
-        memory_type_bits: MEM_TYPE_ALL_BITS,
+        memory_type_bits: bits,
     })
 }
 
@@ -235,7 +319,7 @@ unsafe impl Sync for VkImageObj {}
 
 impl VkImageObj {
     pub fn new(dev: &'static Device, ci: &VkImageCreateInfo) -> Result<Self, VkResult> {
-        let (_, mtl_format) = make_texture_descriptor(
+        let (desc, mtl_format) = make_texture_descriptor(
             dev,
             ci.image_type,
             ci.flags,
@@ -247,6 +331,15 @@ impl VkImageObj {
             ci.usage,
             true,
         )?;
+        let texture = OnceLock::new();
+        if ci.flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT != 0 {
+            let tex = dev
+                .dev
+                .newTextureWithDescriptor(&desc)
+                .ok_or(VK_ERROR_OUT_OF_DEVICE_MEMORY)?;
+            dev.add_resident(ProtocolObject::from_ref(&*tex));
+            let _ = texture.set(tex);
+        }
         Ok(Self {
             dev,
             flags: ci.flags,
@@ -260,9 +353,61 @@ impl VkImageObj {
             tiling: ci.tiling,
             usage: ci.usage,
             owns_residency: true,
-            texture: OnceLock::new(),
+            texture,
             memory: OnceLock::new(),
         })
+    }
+
+    pub fn is_sparse(&self) -> bool {
+        self.flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT != 0
+    }
+
+    pub fn sparse_memory_requirements(&self) -> VkSparseImageMemoryRequirements {
+        let tile = unsafe {
+            self.dev
+                .dev
+                .sparseTileSizeWithTextureType_pixelFormat_sampleCount_sparsePageSize(
+                    self.mtl()
+                        .map(|t| t.textureType())
+                        .unwrap_or(MTLTextureType::Type2D),
+                    self.mtl_format,
+                    self.samples.max(1) as usize,
+                    SPARSE_PAGE_SIZE,
+                )
+        };
+        let first_tail = self
+            .mtl()
+            .map(|t| t.firstMipmapInTail() as u32)
+            .unwrap_or(self.mip_levels);
+        let tail_size = self.mtl().map(|t| t.tailSizeInBytes() as u64).unwrap_or(0);
+        let aspect = if vk_is_depth_stencil(self.format) {
+            let mut m = 0;
+            if vk_is_depth_format(self.format) {
+                m |= VK_IMAGE_ASPECT_DEPTH_BIT;
+            }
+            if vk_is_stencil_format(self.format) {
+                m |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            }
+            m
+        } else {
+            VK_IMAGE_ASPECT_COLOR_BIT
+        };
+        let aligned_tail = tail_size.next_multiple_of(SPARSE_PAGE_BYTES);
+        VkSparseImageMemoryRequirements {
+            format_properties: VkSparseImageFormatProperties {
+                aspect_mask: aspect,
+                image_granularity: VkExtent3D {
+                    width: tile.width.max(1) as u32,
+                    height: tile.height.max(1) as u32,
+                    depth: tile.depth.max(1) as u32,
+                },
+                flags: 0,
+            },
+            image_mip_tail_first_lod: first_tail,
+            image_mip_tail_size: aligned_tail,
+            image_mip_tail_offset: 0,
+            image_mip_tail_stride: if self.array_layers > 1 { aligned_tail } else { 0 },
+        }
     }
 
     pub fn new_owned_swapchain(
@@ -329,6 +474,15 @@ impl VkImageObj {
         )
         .expect("validated on VkImage creation");
         let sa = self.dev.dev.heapTextureSizeAndAlignWithDescriptor(&desc);
+        if self.is_sparse() {
+            return VkMemoryRequirements {
+                size: (sa.size as u64)
+                    .max(SPARSE_PAGE_BYTES)
+                    .next_multiple_of(SPARSE_PAGE_BYTES),
+                alignment: SPARSE_PAGE_BYTES,
+                memory_type_bits: 1 << MEM_TYPE_PRIVATE,
+            };
+        }
         VkMemoryRequirements {
             size: (sa.size as u64).max(256),
             alignment: (sa.align as u64).max(256),
@@ -506,6 +660,7 @@ impl VkImageViewObj {
 
 pub struct VkSamplerObj {
     pub mtl: Retained<ProtocolObject<dyn MTLSamplerState>>,
+    pub array: ArraySampler,
 }
 
 unsafe impl Send for VkSamplerObj {}
@@ -546,10 +701,13 @@ impl VkSamplerObj {
             };
             desc.setBorderColor(bc);
         }
+        let comparison = ci.compare_enable != 0;
+        let array = ArraySampler::new(&dev.dev, &desc, comparison)
+            .map_err(|_| VK_ERROR_OUT_OF_HOST_MEMORY)?;
         let mtl = dev
             .dev
             .newSamplerStateWithDescriptor(&desc)
             .ok_or(VK_ERROR_OUT_OF_HOST_MEMORY)?;
-        Ok(Self { mtl })
+        Ok(Self { mtl, array })
     }
 }

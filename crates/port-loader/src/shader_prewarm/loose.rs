@@ -109,7 +109,7 @@ pub(crate) fn select(preparing: bool) -> Result<()> {
         bail!("a loose utility cache cannot be combined with a Metal export");
     }
     let root = PathBuf::from(root);
-    let source = d3d12_metal::metal::clear::bundled_source();
+    let source = super::combined_utility_source();
     let rtz = pso_cache::rtz_fp_conversion_enabled();
     let id = identity(&source, rtz);
     if preparing && !dxil_metal::cache::source_compilation_disabled() && absent(&root.join(&id))? {

@@ -7,6 +7,7 @@
 //! path as Direct3D and desktop OpenGL — with zero MoltenVK dependency.
 
 use super::{
+    extensions::{address, arrays, image, query},
     prepare, BindingOptions, BoundsCheckPolicy, MetalLimits, MetalSlot, MetalToolchain,
     MslCompileOptions, ResourceAccess, ShaderOptions, ShaderSource, ShaderTranslation,
     SpirvHeader, SPIRV_MAGIC_LE,
@@ -155,6 +156,7 @@ pub enum ResourceKind {
     Texture = 2,
     Sampler = 3,
     CombinedImageSampler = 4,
+    AccelerationStructure = 5,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,12 +197,22 @@ pub struct StageMetadata {
     pub sizes_words: u32,
     /// `(Metal threadgroup index, padded byte length)` for dynamic workgroup arguments.
     pub threadgroup: Vec<(u8, u32)>,
-    /// Compute workgroup size (or `[0, 0, 0]` for graphics stages).
+    /// Workgroup size for compute, task (`Amplification`), and mesh stages (`[0, 0, 0]` for VS/FS).
     pub workgroup_size: [u32; 3],
+    /// Task-to-mesh payload size in bytes for `Amplification` stages (`0` otherwise).
+    pub task_payload_bytes: u32,
     /// Sorted vertex input `[[attribute(loc)]]` locations read by a vertex stage.
     pub used_vertex_locations: Vec<u32>,
-    /// Highest descriptor buffer slot index used in `0..MAX_GENERAL_BUFFERS`.
+    /// Highest descriptor buffer slot index used in `0..MAX_GENERAL_BUFFERS` (including descriptor array tables).
     pub max_buffer_slot: Option<u8>,
+    /// True when the shader uses `PhysicalStorageBuffer64` (`physical_storage_buffer.v1`).
+    pub physical_storage_buffer: bool,
+    /// Serialized `descriptor_arrays.v1` contract JSON when the stage indexes descriptor arrays.
+    pub descriptor_arrays_json: Option<String>,
+    /// Serialized `ray_query.v1` contract JSON when the stage performs inline ray queries.
+    pub ray_query_json: Option<String>,
+    /// Serialized `sparse_texture_v1` contract JSON when the stage uses sparse residency checks.
+    pub sparse_images_json: Option<String>,
 }
 
 impl StageMetadata {
@@ -214,10 +226,35 @@ impl StageMetadata {
         }
     }
 
+    pub fn has_extensions(&self) -> bool {
+        self.task_payload_bytes != 0
+            || self.physical_storage_buffer
+            || self.descriptor_arrays_json.is_some()
+            || self.ray_query_json.is_some()
+            || self.sparse_images_json.is_some()
+            || self
+                .resources
+                .iter()
+                .any(|r| r.kind == ResourceKind::AccelerationStructure)
+    }
+
+    pub fn descriptor_arrays(&self) -> Result<Option<arrays::DescriptorArrays>, Error> {
+        match &self.descriptor_arrays_json {
+            Some(json) => serde_json::from_str(json)
+                .map(Some)
+                .map_err(|e| invalid(format!("descriptor_arrays: {e}"))),
+            None => Ok(None),
+        }
+    }
+
     pub fn validate(&self, stage: ShaderStage) -> Result<(), Error> {
         if !matches!(
             stage,
-            ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute
+            ShaderStage::Vertex
+                | ShaderStage::Fragment
+                | ShaderStage::Compute
+                | ShaderStage::Amplification
+                | ShaderStage::Mesh
         ) {
             return Err(decline(format!("unsupported Vulkan stage {stage:?}")));
         }
@@ -235,7 +272,7 @@ impl StageMetadata {
                 return Err(invalid("duplicate Vulkan descriptor binding in metadata"));
             }
             match r.kind {
-                ResourceKind::Buffer => {
+                ResourceKind::Buffer | ResourceKind::AccelerationStructure => {
                     if r.slot >= MAX_GENERAL_BUFFERS
                         || r.sampler_slot.is_some()
                         || !buffers.insert(r.slot)
@@ -243,7 +280,8 @@ impl StageMetadata {
                         return Err(invalid("invalid Vulkan buffer slot in metadata"));
                     }
                     if let Some(idx) = r.size_index {
-                        if idx >= self.sizes_words {
+                        if r.kind == ResourceKind::AccelerationStructure || idx >= self.sizes_words
+                        {
                             return Err(invalid("runtime array size index out of bounds"));
                         }
                     }
@@ -282,6 +320,33 @@ impl StageMetadata {
                 }
             }
         }
+        if let Some(ref json) = self.descriptor_arrays_json {
+            let da: arrays::DescriptorArrays =
+                serde_json::from_str(json).map_err(|e| invalid(format!("descriptor_arrays: {e}")))?;
+            for t in &da.tables {
+                if t.buffer >= MAX_GENERAL_BUFFERS || !buffers.insert(t.buffer) {
+                    return Err(invalid("invalid or overlapping descriptor array buffer slot"));
+                }
+                if let Some(len) = t.lengths {
+                    if (len.size_word as u64) + 2 > self.sizes_words as u64 {
+                        return Err(invalid("descriptor array length slot out of bounds"));
+                    }
+                }
+                max_buf = Some(max_buf.map_or(t.buffer, |m| m.max(t.buffer)));
+            }
+        }
+        if let Some(ref json) = self.ray_query_json {
+            let rq: query::Requirements =
+                serde_json::from_str(json).map_err(|e| invalid(format!("ray_query: {e}")))?;
+            for d in &rq.descriptors {
+                if d.buffer >= MAX_GENERAL_BUFFERS {
+                    return Err(invalid("invalid ray_query TLAS buffer slot"));
+                }
+            }
+        }
+        if let Some(ref json) = self.sparse_images_json {
+            image::sparse_images(json, false)?;
+        }
         if self.max_buffer_slot != max_buf {
             return Err(invalid("inconsistent max_buffer_slot in metadata"));
         }
@@ -299,12 +364,15 @@ impl StageMetadata {
                 return Err(invalid("invalid threadgroup memory slot in metadata"));
             }
         }
-        if stage == ShaderStage::Compute {
+        if matches!(
+            stage,
+            ShaderStage::Compute | ShaderStage::Amplification | ShaderStage::Mesh
+        ) {
             if self.workgroup_size.contains(&0) {
-                return Err(invalid("compute stage missing workgroup size"));
+                return Err(invalid("compute/task/mesh stage missing workgroup size"));
             }
             if !self.used_vertex_locations.is_empty() {
-                return Err(invalid("compute stage cannot have vertex locations"));
+                return Err(invalid("compute/task/mesh stage cannot have vertex locations"));
             }
         } else if self.workgroup_size != [0, 0, 0] {
             return Err(invalid("non-compute stage cannot have workgroup size"));
@@ -380,7 +448,32 @@ impl StageMetadata {
         }
     }
 
+    pub(crate) fn encode_v2(&self, w: &mut Writer) {
+        self.encode(w);
+        w.u32(self.task_payload_bytes)
+            .bool(self.physical_storage_buffer);
+        for opt in [
+            &self.descriptor_arrays_json,
+            &self.ray_query_json,
+            &self.sparse_images_json,
+        ] {
+            w.bool(opt.is_some());
+            if let Some(s) = opt {
+                w.str(s);
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn decode(r: &mut Reader<'_>, stage: ShaderStage) -> Result<Self, Error> {
+        Self::decode_version(r, stage, false)
+    }
+
+    pub(crate) fn decode_version(
+        r: &mut Reader<'_>,
+        stage: ShaderStage,
+        v2: bool,
+    ) -> Result<Self, Error> {
         let flag = |r: &mut Reader<'_>| match r.u8()? {
             0 => Ok(false),
             1 => Ok(true),
@@ -421,6 +514,7 @@ impl StageMetadata {
                 2 => ResourceKind::Texture,
                 3 => ResourceKind::Sampler,
                 4 => ResourceKind::CombinedImageSampler,
+                5 if v2 => ResourceKind::AccelerationStructure,
                 v => return Err(invalid(format!("unknown Vulkan resource kind {v}"))),
             };
             let slot = r.u8()?;
@@ -459,6 +553,22 @@ impl StageMetadata {
             used_vertex_locations.push(r.u32()?);
         }
         let max_buffer_slot = if flag(r)? { Some(r.u8()?) } else { None };
+        let (
+            task_payload_bytes,
+            physical_storage_buffer,
+            descriptor_arrays_json,
+            ray_query_json,
+            sparse_images_json,
+        ) = if v2 {
+            let payload = r.u32()?;
+            let psb = flag(r)?;
+            let da = if flag(r)? { Some(r.string()?) } else { None };
+            let rq = if flag(r)? { Some(r.string()?) } else { None };
+            let sp = if flag(r)? { Some(r.string()?) } else { None };
+            (payload, psb, da, rq, sp)
+        } else {
+            (0, false, None, None, None)
+        };
         let meta = Self {
             build,
             original_hash,
@@ -470,8 +580,13 @@ impl StageMetadata {
             sizes_words,
             threadgroup,
             workgroup_size,
+            task_payload_bytes,
             used_vertex_locations,
             max_buffer_slot,
+            physical_storage_buffer,
+            descriptor_arrays_json,
+            ray_query_json,
+            sparse_images_json,
         };
         meta.validate(stage)?;
         Ok(meta)
@@ -648,7 +763,11 @@ pub fn translate(
 ) -> Result<Translation, Error> {
     if !matches!(
         stage,
-        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute
+        ShaderStage::Vertex
+            | ShaderStage::Fragment
+            | ShaderStage::Compute
+            | ShaderStage::Amplification
+            | ShaderStage::Mesh
     ) {
         return Err(decline(format!("unsupported Vulkan stage {stage:?}")));
     }
@@ -667,8 +786,16 @@ pub fn translate(
     if words.first() != Some(&SPIRV_MAGIC_LE) {
         return Err(invalid("missing SPIR-V magic"));
     }
+    if matches!(stage, ShaderStage::Amplification | ShaderStage::Mesh) {
+        return translate_mesh_stage(spirv, &words, stage, opts, msl);
+    }
     let constants = parse_specialization(&words, &opts.specialization)?;
-    let optimized_bytes: Vec<u8> = if opts.optimize {
+    let optimized_bytes: Vec<u8> = if opts.optimize
+        && matches!(
+            stage,
+            ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute
+        )
+    {
         match crate::vulkan_shader::optimize_spirv(&words, stage, &opts.entry) {
             Ok(opt) if opt.rewrites > 0 => {
                 opt.words.iter().flat_map(|w| w.to_le_bytes()).collect()
@@ -703,10 +830,26 @@ pub fn translate(
         ..Default::default()
     };
     let prepared = prepare(ShaderSource::Spirv(&optimized_bytes), &shader_opts)?;
-    let workgroup_size = if stage == ShaderStage::Compute {
+    let workgroup_size = if matches!(
+        stage,
+        ShaderStage::Compute | ShaderStage::Amplification | ShaderStage::Mesh
+    ) {
         prepared.module().entry_points[0].workgroup_size
     } else {
         [0, 0, 0]
+    };
+    let task_payload_bytes = if stage == ShaderStage::Amplification {
+        if let Some(gv) = prepared.module().entry_points[0].task_payload {
+            let mut layouter = naga::proc::Layouter::default();
+            layouter
+                .update(prepared.module().to_ctx())
+                .map_err(|e| invalid(format!("task payload layout: {e}")))?;
+            layouter[prepared.module().global_variables[gv].ty].size
+        } else {
+            0
+        }
+    } else {
+        0
     };
     let used_vertex_locations = if stage == ShaderStage::Vertex {
         collect_vertex_locations(prepared.module())?
@@ -714,9 +857,45 @@ pub fn translate(
         Vec::new()
     };
     let emitted = prepared.emit_vulkan(&shader_opts.bindings, msl)?;
-    if !emitted.requirements().is_empty() || emitted.translation().reflection.needs_function_constants
-    {
-        return Err(decline("unresolved Vulkan SPIR-V extension requirements"));
+    if emitted.translation().reflection.needs_function_constants {
+        return Err(decline("Vulkan SPIR-V requires unsupported function constants"));
+    }
+
+    let mut physical_storage_buffer = false;
+    let mut descriptor_arrays_json = None;
+    let mut parsed_arrays: Option<arrays::DescriptorArrays> = None;
+    let mut ray_query_json = None;
+    let mut tlas_bindings: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut sparse_images_json = None;
+    for (req_key, req_val) in emitted.requirements() {
+        match req_key.as_str() {
+            address::REQUIREMENT => {
+                address::AddressRequirements::parse(req_val)?;
+                physical_storage_buffer = true;
+            }
+            arrays::REQUIREMENT => {
+                let da =
+                    arrays::DescriptorArrays::from_reflection(&emitted.translation().reflection)?;
+                parsed_arrays = Some(da);
+                descriptor_arrays_json = Some(req_val.clone());
+            }
+            query::REQUIREMENT => {
+                let rq = query::Requirements::from_reflection(&emitted.translation().reflection)?;
+                for d in &rq.descriptors {
+                    tlas_bindings.insert((d.set, d.binding));
+                }
+                ray_query_json = Some(req_val.clone());
+            }
+            image::SPARSE_TEXTURE => {
+                image::sparse_images(req_val, false)?;
+                sparse_images_json = Some(req_val.clone());
+            }
+            other => {
+                return Err(decline(format!(
+                    "unresolved Vulkan SPIR-V extension requirement {other:?}"
+                )));
+            }
+        }
     }
 
     let plan = emitted.bindings();
@@ -733,10 +912,13 @@ pub fn translate(
     let mut max_buffer_slot: Option<u8> = None;
     for r in &plan.resources {
         if r.descriptor_array.is_some() {
-            return Err(decline(format!(
-                "descriptor array at set {} binding {} is not yet supported on native vulkan-metal",
-                r.source.space, r.source.slot
-            )));
+            if parsed_arrays.is_none() {
+                return Err(decline(format!(
+                    "descriptor array at set {} binding {} missing descriptor_arrays.v1 contract",
+                    r.source.space, r.source.slot
+                )));
+            }
+            continue;
         }
         let key = (r.source.space, r.source.slot);
         let writable = r.access.intersects(ResourceAccess::WRITE | ResourceAccess::ATOMIC);
@@ -748,12 +930,17 @@ pub fn translate(
                     return Err(decline("shader exceeds 29 descriptor buffer slots"));
                 }
                 max_buffer_slot = Some(max_buffer_slot.map_or(idx, |m| m.max(idx)));
+                let kind = if tlas_bindings.contains(&key) {
+                    ResourceKind::AccelerationStructure
+                } else {
+                    ResourceKind::Buffer
+                };
                 merged.insert(
                     key,
                     ResourceBinding {
                         set: key.0,
                         binding: key.1,
-                        kind: ResourceKind::Buffer,
+                        kind,
                         slot: idx,
                         sampler_slot: None,
                         writable,
@@ -813,6 +1000,15 @@ pub fn translate(
         }
     }
 
+    if let Some(ref da) = parsed_arrays {
+        for t in &da.tables {
+            if t.buffer >= MAX_GENERAL_BUFFERS {
+                return Err(decline("descriptor array exceeds 29 buffer slots"));
+            }
+            max_buffer_slot = Some(max_buffer_slot.map_or(t.buffer, |m| m.max(t.buffer)));
+        }
+    }
+
     let metadata = StageMetadata {
         build: None,
         original_hash: hash128(spirv),
@@ -828,14 +1024,164 @@ pub fn translate(
             .map(|t| (t.index, t.length))
             .collect(),
         workgroup_size,
+        task_payload_bytes,
         used_vertex_locations,
         max_buffer_slot,
+        physical_storage_buffer,
+        descriptor_arrays_json,
+        ray_query_json,
+        sparse_images_json,
     };
     metadata.validate(stage)?;
     Ok(Translation {
         shader: emitted,
         metadata,
     })
+}
+
+/// Translate a Vulkan `SPV_EXT_mesh_shader` task or mesh entry point via
+/// `crate::vulkan_shader::program::mesh` (Naga's SPIR-V frontend does not parse
+/// `MeshShadingEXT` instructions directly).
+fn translate_mesh_stage(
+    spirv: &[u8],
+    words: &[u32],
+    stage: ShaderStage,
+    opts: &StageOptions,
+    msl: MslCompileOptions,
+) -> Result<Translation, Error> {
+    use crate::vulkan_shader::{
+        program::{mesh, ExecutionModel, Stage},
+        Failure,
+    };
+    let model = if stage == ShaderStage::Amplification {
+        ExecutionModel::TaskEXT
+    } else {
+        ExecutionModel::MeshEXT
+    };
+    let input = Stage {
+        words,
+        model: Some(model),
+        entry: &opts.entry,
+        specialization: &opts.specialization,
+    };
+    let translated = mesh::translate(&[input]).map_err(|e| match e {
+        Failure::Invalid(s) => invalid(s),
+        Failure::Unsupported(s) | Failure::Compiler(s) => decline(s),
+    })?;
+    let func = translated
+        .functions
+        .first()
+        .ok_or_else(|| invalid("mesh translator returned no entry function"))?;
+    let iface = mesh::Interface::read(&translated.interface, &translated.functions)
+        .map_err(|e| invalid(e.to_string()))?;
+    let si = iface
+        .stages
+        .first()
+        .ok_or_else(|| invalid("mesh interface missing stage"))?;
+    if si.sizes_buffer.is_some_and(|s| s != SIZES_BUFFER) {
+        return Err(decline("mesh sizes buffer overflowed reserved slot"));
+    }
+    let mut resources = Vec::with_capacity(si.buffers.len());
+    let mut max_buffer_slot: Option<u8> = None;
+    for b in &si.buffers {
+        if b.metal_slot >= MAX_GENERAL_BUFFERS {
+            return Err(decline("mesh shader exceeds 29 descriptor buffer slots"));
+        }
+        max_buffer_slot = Some(max_buffer_slot.map_or(b.metal_slot, |m| m.max(b.metal_slot)));
+        resources.push(ResourceBinding {
+            set: b.set,
+            binding: b.binding,
+            kind: ResourceKind::Buffer,
+            slot: b.metal_slot,
+            sampler_slot: None,
+            writable: b.write,
+            min_bytes: b.minimum_bytes,
+            size_index: b.size_word,
+        });
+    }
+    resources.sort_by_key(|r| (r.set, r.binding));
+    let workgroup_size = si
+        .threads
+        .ok_or_else(|| invalid("mesh/task stage missing workgroup size"))?;
+    let payload_bytes = si.payload.as_ref().map_or(0, |p| p.allocation_bytes);
+    let task_payload_bytes = if stage == ShaderStage::Amplification {
+        si.payload
+            .as_ref()
+            .map(|p| p.allocation_bytes)
+            .unwrap_or(si.object_grid_scratch_bytes)
+    } else {
+        0
+    };
+    let threadgroup: Vec<(u8, u32)> = si
+        .object_threadgroup_lengths
+        .iter()
+        .enumerate()
+        .map(|(i, &len)| (i as u8, len))
+        .collect();
+    let info = if stage == ShaderStage::Amplification {
+        crate::StageInfo::Amplification {
+            threadgroup_size: workgroup_size,
+            max_payload_size_in_bytes: task_payload_bytes,
+        }
+    } else {
+        let mo = si
+            .mesh_output
+            .as_ref()
+            .ok_or_else(|| invalid("mesh interface missing mesh_output"))?;
+        let primitive_topology = match mo.topology {
+            mesh::Topology::Points => 0,
+            mesh::Topology::Lines => 1,
+            mesh::Topology::Triangles => 2,
+        };
+        crate::StageInfo::Mesh {
+            max_vertex_output_count: mo.max_vertices,
+            max_primitive_output_count: mo.max_primitives,
+            primitive_topology,
+            max_payload_size_in_bytes: payload_bytes,
+            threadgroup_size: workgroup_size,
+        }
+    };
+    let original_hash = hash128(spirv);
+    let mut kh = KeyHasher::new("dxil-metal/vulkan-mesh/v1");
+    kh.u32(stage.to_raw())
+        .u128(original_hash)
+        .bytes(opts.entry.as_bytes())
+        .u32(u32::from(opts.flags()))
+        .u32(opts.specialization.len() as u32);
+    for &(id, bits) in &opts.specialization {
+        kh.u32(id).u32(bits);
+    }
+    let metadata = StageMetadata {
+        build: None,
+        original_hash,
+        entry: opts.entry.clone(),
+        specialization: opts.specialization.clone(),
+        flags: opts.flags(),
+        resources,
+        push_constant_size: None,
+        sizes_words: si.sizes_words,
+        threadgroup,
+        workgroup_size,
+        task_payload_bytes,
+        used_vertex_locations: Vec::new(),
+        max_buffer_slot,
+        physical_storage_buffer: false,
+        descriptor_arrays_json: None,
+        ray_query_json: None,
+        sparse_images_json: None,
+    };
+    metadata.validate(stage)?;
+    let shader = ShaderTranslation::from_program(
+        translated.msl,
+        opts.entry.clone(),
+        func.name.clone(),
+        stage,
+        info,
+        r#"{"schema":"vulkan-mesh/v1"}"#.to_owned(),
+        msl,
+        kh.finish(),
+    );
+    Ok(Translation { shader, metadata })
 }
 
 pub(crate) fn compile_in_namespace(

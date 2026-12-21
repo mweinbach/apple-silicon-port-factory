@@ -405,9 +405,12 @@ impl Bundle {
                 return Err(invalid("incomplete precompiled pipeline manifest"));
             }
             for entry in &manifest.entries {
-                if !mac && uses_dxbc_inputs(&entry.recipe)
-                    && (self.gpu_family == 0 || self.requests == 0 ||
-                        !matches!(entry.recipe, PsoRecipe::Compute { .. } | PsoRecipe::Graphics { .. } | PsoRecipe::Mesh { .. })) {
+                if !mac
+                    && uses_dxbc_inputs(&entry.recipe)
+                    && (self.gpu_family == 0
+                        || (self.requests == 0
+                            && !matches!(entry.recipe, PsoRecipe::Raytracing { .. })))
+                {
                     return Err(invalid(format!(
                         "unsupported iOS pipeline recipe {:032x}",
                         entry.key

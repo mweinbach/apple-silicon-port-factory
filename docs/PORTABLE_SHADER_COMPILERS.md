@@ -265,8 +265,8 @@ report unsupported rows. Packaging rejects those rows.
 `--from-mac-capture` selects native compilation for this build. An explicit
 conflicting policy is an error. For manual inputs set
 `PORT_SHADER_COMPILER=native` and supply `--shader-manifest` for standalone
-stages, `--pso-manifest` for Compute, Graphics, Mesh, SM1–3 pairs and OpenGL
-programs, or both. The app retains neutral recipes, standalone rows and
+stages, `--pso-manifest` for Compute, Graphics, Mesh, Geometry, Tessellation, Raytracing,
+SM1–3 pairs and OpenGL programs, or both. The app retains neutral recipes, standalone rows and
 deduplicated Direct3D stage requests. The last two contribute to the signed
 request count. The builder reuses renderer layout and root-signature rules
 and compiles the runtime kernels with the selected Xcode SDK. The minimum

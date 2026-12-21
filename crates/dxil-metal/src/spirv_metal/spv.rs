@@ -96,6 +96,7 @@ fn decoration(word: u32, at: usize) -> Result<D, Error> {
         | D::NoPerspective
         | D::Flat
         | D::PerVertexKHR
+        | D::PerPrimitiveEXT
         | D::Centroid
         | D::Sample
         | D::NonReadable
@@ -324,7 +325,10 @@ fn parse(bytes: &[u8], options: &ShaderOptions, strict: bool) -> Result<Imported
     for (at, op, w) in instructions(&words) {
         let malformed = || invalid(format!("malformed {op:?} at word {at}"));
         match (op, w) {
-            (Some(Op::Capability), [_, cap]) => shader |= *cap == spirv::Capability::Shader as u32,
+            (Some(Op::Capability), [_, cap]) => {
+                shader |= *cap == spirv::Capability::Shader as u32
+                    || *cap == spirv::Capability::MeshShadingEXT as u32;
+            }
             (Some(Op::MemoryModel), [_, addressing, model]) => {
                 if memory_model {
                     return Err(malformed());

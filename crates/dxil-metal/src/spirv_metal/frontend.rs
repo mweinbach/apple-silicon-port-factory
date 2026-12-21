@@ -66,7 +66,7 @@ impl<'a> ShaderSource<'a> {
             Self::Wgsl(s) => naga::front::wgsl::parse_str(s)
                 .map_err(|e| Error::InvalidInput(format!("WGSL parse: {}", e.emit_to_string(s))))?,
             Self::Glsl { source, stage } => naga::front::glsl::Frontend::default()
-                .parse(&naga_stage(stage)?.into(), source)
+                .parse(&naga_glsl_stage(stage)?.into(), source)
                 .map_err(|e| {
                     Error::InvalidInput(format!(
                         "GLSL {stage:?} parse: {}",
@@ -99,13 +99,26 @@ impl<'a> ShaderSource<'a> {
     }
 }
 
-fn naga_stage(stage: ShaderStage) -> Result<naga::ShaderStage, Error> {
+fn naga_glsl_stage(stage: ShaderStage) -> Result<naga::ShaderStage, Error> {
     match stage {
         ShaderStage::Vertex => Ok(naga::ShaderStage::Vertex),
         ShaderStage::Fragment => Ok(naga::ShaderStage::Fragment),
         ShaderStage::Compute => Ok(naga::ShaderStage::Compute),
         _ => Err(unsupported(format!(
             "shader stage {stage:?}, expected vertex, fragment or compute"
+        ))),
+    }
+}
+
+fn naga_stage(stage: ShaderStage) -> Result<naga::ShaderStage, Error> {
+    match stage {
+        ShaderStage::Vertex => Ok(naga::ShaderStage::Vertex),
+        ShaderStage::Fragment => Ok(naga::ShaderStage::Fragment),
+        ShaderStage::Compute => Ok(naga::ShaderStage::Compute),
+        ShaderStage::Amplification => Ok(naga::ShaderStage::Task),
+        ShaderStage::Mesh => Ok(naga::ShaderStage::Mesh),
+        _ => Err(unsupported(format!(
+            "shader stage {stage:?}, expected vertex, fragment, compute, task or mesh"
         ))),
     }
 }
@@ -341,6 +354,56 @@ pub struct ShaderTranslation {
 }
 
 impl ShaderTranslation {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_program(
+        msl_source: String,
+        entry_point_name: String,
+        metal_function_name: String,
+        stage: ShaderStage,
+        info: crate::StageInfo,
+        json: String,
+        msl: MslCompileOptions,
+        request_key: u128,
+    ) -> Self {
+        let reflection = ShaderReflection {
+            stage,
+            function_name: metal_function_name.clone(),
+            resources: Vec::new(),
+            needs_function_constants: false,
+            function_constants: Vec::new(),
+            info,
+            json,
+        };
+        Self {
+            output: MslTranslation {
+                msl_source,
+                entry_point_name,
+                metal_function_name,
+                stage,
+                reflection,
+            },
+            bindings: BindingPlan {
+                resources: Vec::new(),
+                threadgroup_memory: Vec::new(),
+                push_constants: None,
+                sizes_buffer: None,
+                sizes_word_count: 0,
+            },
+            triangle_table: None,
+            report: OptimizationReport {
+                branches_folded: 0,
+                functions_removed: 0,
+                globals_removed: 0,
+                expressions_removed: 0,
+                write_only_textures: 0,
+            },
+            spirv_capabilities: Vec::new(),
+            msl,
+            requirements: BTreeMap::new(),
+            request_key,
+        }
+    }
+
     pub fn translation(&self) -> &MslTranslation {
         &self.output
     }

@@ -2,14 +2,17 @@
 
 use crate::command::{VkCommandBufferObj, VkCommandPoolObj};
 use crate::descriptor::{
-    VkDescriptorPoolObj, VkDescriptorSetLayoutObj, VkDescriptorSetObj, VkPipelineLayoutObj,
+    VkDescriptorPoolObj, VkDescriptorSetLayoutObj, VkDescriptorSetObj,
+    VkDescriptorUpdateTemplateObj, VkPipelineLayoutObj,
 };
 use crate::handles::HandleTable;
 use crate::memory::VkDeviceMemoryObj;
 use crate::pipeline::{
     VkFramebufferObj, VkPipelineCacheObj, VkPipelineObj, VkRenderPassObj, VkShaderModuleObj,
 };
+use crate::query::VkQueryPoolObj;
 use crate::queue::VkQueueObj;
+use crate::raytracing::{VkAccelerationStructureObj, VkDeferredOperationObj};
 use crate::resource::{VkBufferObj, VkImageObj, VkImageViewObj, VkSamplerObj};
 use crate::swapchain::{VkSurfaceObj, VkSwapchainObj};
 use crate::sync::{VkEventObj, VkFenceObj, VkSemaphoreObj};
@@ -65,6 +68,17 @@ pub const DEVICE_EXTENSIONS: &[(&str, u32)] = &[
     ("VK_EXT_extended_dynamic_state2", 1),
     ("VK_EXT_extended_dynamic_state3", 1),
     ("VK_EXT_scalar_block_layout", 1),
+    ("VK_EXT_descriptor_indexing", 2),
+    ("VK_EXT_host_query_reset", 1),
+    ("VK_KHR_buffer_device_address", 1),
+    ("VK_KHR_descriptor_update_template", 1),
+    ("VK_KHR_deferred_host_operations", 4),
+    ("VK_EXT_mesh_shader", 1),
+];
+
+pub const RT_DEVICE_EXTENSIONS: &[(&str, u32)] = &[
+    ("VK_KHR_acceleration_structure", 13),
+    ("VK_KHR_ray_query", 1),
 ];
 
 pub struct VkInstanceObj {
@@ -173,8 +187,14 @@ impl VkPhysicalDeviceObj {
         l.sampled_image_stencil_sample_counts = 0b101;
         l.storage_image_sample_counts = 0b1;
         l.max_sample_mask_words = 1;
-        l.timestamp_compute_and_graphics = VK_FALSE;
-        l.timestamp_period = 1.0;
+        let ts_freq = self.dev.dev.queryTimestampFrequency();
+        if ts_freq > 0 {
+            l.timestamp_compute_and_graphics = VK_TRUE;
+            l.timestamp_period = (1_000_000_000.0 / ts_freq as f64) as f32;
+        } else {
+            l.timestamp_compute_and_graphics = VK_FALSE;
+            l.timestamp_period = 1.0;
+        }
         l.max_clip_distances = 8;
         l.discrete_queue_priorities = 2;
         l.point_size_range = [1.0, 511.0];
@@ -185,6 +205,8 @@ impl VkPhysicalDeviceObj {
         l.optimal_buffer_copy_offset_alignment = 16;
         l.optimal_buffer_copy_row_pitch_alignment = 16;
         l.non_coherent_atom_size = 64;
+        p.sparse_properties.residency_aligned_mip_size = VK_FALSE;
+        p.sparse_properties.residency_non_resident_strict = VK_FALSE;
         p
     }
 
@@ -198,11 +220,10 @@ impl VkPhysicalDeviceObj {
         f.fields[11] = VK_TRUE; // depthClamp
         f.fields[12] = VK_TRUE; // depthBiasClamp
         f.fields[13] = VK_TRUE; // fillModeNonSolid
-        f.fields[15] = VK_TRUE; // wideLines = false
-        f.fields[15] = VK_FALSE;
+        f.fields[14] = VK_TRUE; // depthBounds
+        f.fields[15] = VK_FALSE; // wideLines
         f.fields[16] = VK_TRUE; // largePoints
-        f.fields[17] = VK_TRUE; // alphaToOne = false
-        f.fields[17] = VK_FALSE;
+        f.fields[17] = VK_FALSE; // alphaToOne
         f.fields[19] = VK_TRUE; // samplerAnisotropy
         f.fields[20] = VK_TRUE; // textureCompressionETC2
         f.fields[21] = VK_TRUE; // textureCompressionASTC_LDR
@@ -220,13 +241,25 @@ impl VkPhysicalDeviceObj {
                 VK_FALSE
             };
         }
-        f.fields[26] = VK_TRUE; // vertexPipelineStoresAndAtomics
-        f.fields[27] = VK_TRUE; // fragmentStoresAndAtomics
-        f.fields[33] = VK_TRUE; // shaderStorageImageExtendedFormats
-        f.fields[36] = VK_TRUE; // shaderStorageImageReadWithoutFormat
-        f.fields[37] = VK_TRUE; // shaderStorageImageWriteWithoutFormat
-        f.fields[42] = VK_TRUE; // shaderClipDistance
-        f.fields[45] = VK_TRUE; // shaderInt16
+        f.fields[23] = VK_TRUE; // occlusionQueryPrecise
+        f.fields[24] = VK_FALSE; // pipelineStatisticsQuery
+        f.fields[25] = VK_TRUE; // vertexPipelineStoresAndAtomics
+        f.fields[26] = VK_TRUE; // fragmentStoresAndAtomics
+        f.fields[29] = VK_TRUE; // shaderStorageImageExtendedFormats
+        f.fields[31] = VK_TRUE; // shaderStorageImageReadWithoutFormat
+        f.fields[32] = VK_TRUE; // shaderStorageImageWriteWithoutFormat
+        f.fields[33] = VK_TRUE; // shaderUniformBufferArrayDynamicIndexing
+        f.fields[34] = VK_TRUE; // shaderSampledImageArrayDynamicIndexing
+        f.fields[35] = VK_TRUE; // shaderStorageBufferArrayDynamicIndexing
+        f.fields[36] = VK_TRUE; // shaderStorageImageArrayDynamicIndexing
+        f.fields[37] = VK_TRUE; // shaderClipDistance
+        f.fields[40] = VK_TRUE; // shaderInt64
+        f.fields[41] = VK_TRUE; // shaderInt16
+        f.fields[42] = VK_TRUE; // shaderResourceResidency
+        f.fields[44] = VK_TRUE; // sparseBinding
+        f.fields[45] = VK_TRUE; // sparseResidencyBuffer
+        f.fields[46] = VK_TRUE; // sparseResidencyImage2D
+        f.fields[52] = VK_TRUE; // sparseResidencyAliased
         f
     }
 
@@ -241,9 +274,68 @@ impl VkPhysicalDeviceObj {
                 | VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES
                 | VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT
                 | VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES
-                | VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES => {
+                | VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES
+                | VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES => {
                     // Single VkBool32 at offset 16.
                     wr((p_next as *mut u8).add(16) as *mut u32, VK_TRUE);
+                }
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT => {
+                    let base = (p_next as *mut u8).add(16) as *mut u32;
+                    wr(base.add(0), VK_TRUE);  // extendedDynamicState2
+                    wr(base.add(1), VK_FALSE); // extendedDynamicState2LogicOp
+                    wr(base.add(2), VK_FALSE); // extendedDynamicState2PatchControlPoints
+                }
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT => {
+                    let base = (p_next as *mut u8).add(16) as *mut u32;
+                    for i in 0..31 {
+                        wr(base.add(i), VK_FALSE);
+                    }
+                    wr(base.add(1), VK_TRUE);  // extendedDynamicState3DepthClampEnable
+                    wr(base.add(2), VK_TRUE);  // extendedDynamicState3PolygonMode
+                    wr(base.add(14), VK_TRUE); // extendedDynamicState3DepthClipEnable
+                }
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES => {
+                    let base = (p_next as *mut u8).add(16) as *mut u32;
+                    wr(base.add(0), VK_TRUE);  // bufferDeviceAddress
+                    wr(base.add(1), VK_FALSE); // bufferDeviceAddressCaptureReplay
+                    wr(base.add(2), VK_FALSE); // bufferDeviceAddressMultiDevice
+                }
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES => {
+                    let base = (p_next as *mut u8).add(16) as *mut u32;
+                    for i in 0..20 {
+                        wr(base.add(i), VK_FALSE);
+                    }
+                    wr(base.add(3), VK_TRUE);  // shaderUniformBufferArrayNonUniformIndexing
+                    wr(base.add(4), VK_TRUE);  // shaderSampledImageArrayNonUniformIndexing
+                    wr(base.add(5), VK_TRUE);  // shaderStorageBufferArrayNonUniformIndexing
+                    wr(base.add(6), VK_TRUE);  // shaderStorageImageArrayNonUniformIndexing
+                    wr(base.add(10), VK_TRUE); // descriptorBindingUniformBufferUpdateAfterBind
+                    wr(base.add(11), VK_TRUE); // descriptorBindingSampledImageUpdateAfterBind
+                    wr(base.add(12), VK_TRUE); // descriptorBindingStorageImageUpdateAfterBind
+                    wr(base.add(13), VK_TRUE); // descriptorBindingStorageBufferUpdateAfterBind
+                    wr(base.add(18), VK_TRUE); // descriptorBindingVariableDescriptorCount
+                    wr(base.add(19), VK_TRUE); // runtimeDescriptorArray
+                }
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR => {
+                    let rt = u32::from(self.dev.dev.supportsRaytracing());
+                    wr((p_next as *mut u8).add(16) as *mut u32, rt);
+                }
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR => {
+                    let rt = u32::from(self.dev.dev.supportsRaytracing());
+                    let base = (p_next as *mut u8).add(16) as *mut u32;
+                    wr(base.add(0), rt);       // accelerationStructure
+                    wr(base.add(1), VK_FALSE); // captureReplay
+                    wr(base.add(2), VK_FALSE); // indirectBuild
+                    wr(base.add(3), VK_FALSE); // hostCommands
+                    wr(base.add(4), rt);       // descriptorBindingAccelerationStructureUpdateAfterBind
+                }
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT => {
+                    let base = (p_next as *mut u8).add(16) as *mut u32;
+                    wr(base.add(0), VK_TRUE);  // taskShader
+                    wr(base.add(1), VK_TRUE);  // meshShader
+                    wr(base.add(2), VK_FALSE); // multiviewMeshShader
+                    wr(base.add(3), VK_FALSE); // primitiveFragmentShadingRateMeshShader
+                    wr(base.add(4), VK_FALSE); // meshShaderQueries
                 }
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES => {
                     // Zero then mark supported subset (storageBuffer16BitAccess, uniformAndStorageBuffer16BitAccess, shaderDrawParameters).
@@ -263,13 +355,24 @@ impl VkPhysicalDeviceObj {
                     wr(base.add(0), VK_TRUE);  // samplerMirrorClampToEdge
                     wr(base.add(2), VK_TRUE);  // storageBuffer8BitAccess
                     wr(base.add(3), VK_TRUE);  // uniformAndStorageBuffer8BitAccess
-                    wr(base.add(5), VK_TRUE);  // shaderBufferInt64Atomics = false (leave 0)
-                    wr(base.add(5), VK_FALSE);
-                    wr(base.add(36), VK_TRUE); // scalarBlockLayout
-                    wr(base.add(38), VK_TRUE); // uniformBufferStandardLayout
-                    wr(base.add(40), VK_TRUE); // timelineSemaphore
-                    wr(base.add(45), VK_TRUE); // hostQueryReset = false
-                    wr(base.add(45), VK_FALSE);
+                    wr(base.add(7), VK_TRUE);  // shaderFloat16
+                    wr(base.add(8), VK_TRUE);  // shaderInt8
+                    wr(base.add(9), VK_TRUE);  // descriptorIndexing
+                    wr(base.add(13), VK_TRUE); // shaderUniformBufferArrayNonUniformIndexing
+                    wr(base.add(14), VK_TRUE); // shaderSampledImageArrayNonUniformIndexing
+                    wr(base.add(15), VK_TRUE); // shaderStorageBufferArrayNonUniformIndexing
+                    wr(base.add(16), VK_TRUE); // shaderStorageImageArrayNonUniformIndexing
+                    wr(base.add(20), VK_TRUE); // descriptorBindingUniformBufferUpdateAfterBind
+                    wr(base.add(21), VK_TRUE); // descriptorBindingSampledImageUpdateAfterBind
+                    wr(base.add(22), VK_TRUE); // descriptorBindingStorageImageUpdateAfterBind
+                    wr(base.add(23), VK_TRUE); // descriptorBindingStorageBufferUpdateAfterBind
+                    wr(base.add(28), VK_TRUE); // descriptorBindingVariableDescriptorCount
+                    wr(base.add(29), VK_TRUE); // runtimeDescriptorArray
+                    wr(base.add(31), VK_TRUE); // scalarBlockLayout
+                    wr(base.add(33), VK_TRUE); // uniformBufferStandardLayout
+                    wr(base.add(36), VK_TRUE); // hostQueryReset
+                    wr(base.add(37), VK_TRUE); // timelineSemaphore
+                    wr(base.add(38), VK_TRUE); // bufferDeviceAddress
                 }
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES => {
                     let base = (p_next as *mut u8).add(16) as *mut u32;
@@ -325,6 +428,56 @@ impl VkPhysicalDeviceObj {
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_PROPERTIES_KHR => {
                     wr((p_next as *mut u8).add(16) as *mut u32, 4);
                 }
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR => {
+                    let base = (p_next as *mut u8).add(16);
+                    wr(base as *mut u64, (1u64 << 24) - 1);          // maxGeometryCount
+                    wr(base.add(8) as *mut u64, (1u64 << 24) - 1);   // maxInstanceCount
+                    wr(base.add(16) as *mut u64, (1u64 << 29) - 1);  // maxPrimitiveCount
+                    wr(base.add(24) as *mut u32, 16);                // maxPerStageDescriptorAS
+                    wr(base.add(28) as *mut u32, 16);                // maxPerStageDescriptorUAB_AS
+                    wr(base.add(32) as *mut u32, 16);                // maxDescriptorSetAS
+                    wr(base.add(36) as *mut u32, 16);                // maxDescriptorSetUAB_AS
+                    wr(base.add(40) as *mut u32, 256);               // minScratchOffsetAlignment
+                }
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT => {
+                    let base = (p_next as *mut u8).add(16) as *mut u32;
+                    let vals: [u32; 35] = [
+                        1024,          // maxTaskWorkGroupTotalCount (vulkan-mesh/v1 MAX_GRID)
+                        1024, 1024, 1024, // maxTaskWorkGroupCount[3]
+                        256,           // maxTaskWorkGroupInvocations (vulkan-mesh/v1 MAX_GROUP)
+                        256, 256, 256, // maxTaskWorkGroupSize[3]
+                        16384 - 16,    // maxTaskPayloadSize (reserves Metal grid dims)
+                        32768,         // maxTaskSharedMemorySize
+                        49136,         // maxTaskPayloadAndSharedMemorySize
+                        1024,          // maxMeshWorkGroupTotalCount (vulkan-mesh/v1 MAX_GRID)
+                        1024, 1024, 1024, // maxMeshWorkGroupCount[3]
+                        256,           // maxMeshWorkGroupInvocations (vulkan-mesh/v1 MAX_GROUP)
+                        256, 256, 256, // maxMeshWorkGroupSize[3]
+                        32768,         // maxMeshSharedMemorySize
+                        49136,         // maxMeshPayloadAndSharedMemorySize
+                        16384,         // maxMeshOutputMemorySize
+                        32752,         // maxMeshPayloadAndOutputMemorySize
+                        128,           // maxMeshOutputComponents
+                        256,           // maxMeshOutputVertices
+                        256,           // maxMeshOutputPrimitives
+                        2048,          // maxMeshOutputLayers
+                        1,             // maxMeshMultiviewViewCount
+                        1,             // meshOutputPerVertexGranularity
+                        1,             // meshOutputPerPrimitiveGranularity
+                        32,            // maxPreferredTaskWorkGroupInvocations
+                        32,            // maxPreferredMeshWorkGroupInvocations
+                        VK_FALSE,      // prefersLocalInvocationVertexOutput
+                        VK_FALSE,      // prefersLocalInvocationPrimitiveOutput
+                        VK_FALSE,      // prefersCompactVertexOutput
+                    ];
+                    for (i, &v) in vals.iter().enumerate() {
+                        wr(base.add(i), v);
+                    }
+                    wr(base.add(35), VK_FALSE); // prefersCompactPrimitiveOutput
+                }
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT => {
+                    wr((p_next as *mut u8).add(16) as *mut u32, VK_FALSE); // dynamicPrimitiveTopologyUnrestricted
+                }
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES => {
                     let base = (p_next as *mut u8).add(16);
                     let dev_uuid = hash128(format!("vulkan-metal-dev/{}", self.dev.registry_id).as_bytes()).to_le_bytes();
@@ -375,6 +528,10 @@ pub struct VkDeviceObj {
     pub pipeline_layouts: HandleTable<VkPipelineLayoutObj>,
     pub descriptor_pools: HandleTable<VkDescriptorPoolObj>,
     pub descriptor_sets: HandleTable<VkDescriptorSetObj>,
+    pub update_templates: HandleTable<VkDescriptorUpdateTemplateObj>,
+    pub query_pools: HandleTable<VkQueryPoolObj>,
+    pub acceleration_structures: HandleTable<VkAccelerationStructureObj>,
+    pub deferred_operations: HandleTable<VkDeferredOperationObj>,
     pub render_passes: HandleTable<VkRenderPassObj>,
     pub framebuffers: HandleTable<VkFramebufferObj>,
     pub pipelines: HandleTable<VkPipelineObj>,
@@ -423,6 +580,10 @@ impl VkDeviceObj {
             pipeline_layouts: HandleTable::new(1),
             descriptor_pools: HandleTable::new(1),
             descriptor_sets: HandleTable::new(1),
+            update_templates: HandleTable::new(1),
+            query_pools: HandleTable::new(1),
+            acceleration_structures: HandleTable::new(1),
+            deferred_operations: HandleTable::new(1),
             render_passes: HandleTable::new(1),
             framebuffers: HandleTable::new(1),
             pipelines: HandleTable::new(1),

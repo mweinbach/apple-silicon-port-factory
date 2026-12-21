@@ -51,6 +51,17 @@ fn msl_budget_is_explicit_and_bounded() {
     assert!(start_msl_reuse(false).unwrap().is_none());
 }
 
+#[cfg(feature = "cli")]
+pub(crate) fn combined_utility_source() -> String {
+    let mut src = d3d12_metal::metal::clear::bundled_source();
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        src.push('\n');
+        src.push_str(vulkan_metal::BLIT_MSL);
+    }
+    src
+}
+
 /// Include the runtime's own clear, fill, upscale and presentation kernels when
 /// baking a portable library or native archive. Verification uses the dispatch descriptors
 /// with compiler fallback disabled, even for the variants first used during play.
@@ -78,7 +89,7 @@ pub(crate) fn prepare_bundled_utilities(archive_only: bool) -> anyhow::Result<us
             }
             port_factory::steam_library::compile_utility_library(
                 &dir,
-                &clear::bundled_source(),
+                &combined_utility_source(),
                 pso_cache::rtz_fp_conversion_enabled(),
             )?;
         }

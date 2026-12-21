@@ -108,17 +108,14 @@ impl DepthStencilCfg {
     }
 }
 
-pub struct GraphicsPipelineData {
-    pub pso: RenderPipeline,
-    pub vs_meta: vk_shader::StageMetadata,
-    pub fs_meta: Option<vk_shader::StageMetadata>,
-    /// Sorted `(vk_binding, mtl_buffer_slot)` pairs (slots allocated downward from 28).
-    pub vertex_slots: Vec<(u32, u8)>,
-    pub topology: u32,
+pub struct GraphicsRasterState {
     pub cull_mode: u32,
     pub front_face: u32,
     pub polygon_mode: u32,
     pub depth_clamp: bool,
+    pub depth_bounds_test: bool,
+    pub min_depth_bounds: f32,
+    pub max_depth_bounds: f32,
     pub rasterizer_discard: bool,
     pub depth_bias_enable: bool,
     pub depth_bias_constant: f32,
@@ -132,6 +129,24 @@ pub struct GraphicsPipelineData {
     pub dynamic_mask: u64,
 }
 
+pub struct GraphicsPipelineData {
+    pub pso: RenderPipeline,
+    pub vs_meta: vk_shader::StageMetadata,
+    pub fs_meta: Option<vk_shader::StageMetadata>,
+    /// Sorted `(vk_binding, mtl_buffer_slot)` pairs (slots allocated downward from 28).
+    pub vertex_slots: Vec<(u32, u8)>,
+    pub topology: u32,
+    pub raster: GraphicsRasterState,
+}
+
+pub struct MeshPipelineData {
+    pub pso: RenderPipeline,
+    pub task_meta: Option<vk_shader::StageMetadata>,
+    pub mesh_meta: vk_shader::StageMetadata,
+    pub fs_meta: Option<vk_shader::StageMetadata>,
+    pub raster: GraphicsRasterState,
+}
+
 pub struct ComputePipelineData {
     pub pso: ComputePipeline,
     pub meta: vk_shader::StageMetadata,
@@ -140,6 +155,7 @@ pub struct ComputePipelineData {
 pub enum VkPipelineObj {
     Compute(ComputePipelineData),
     Graphics(Box<GraphicsPipelineData>),
+    Mesh(Box<MeshPipelineData>),
 }
 
 unsafe impl Send for VkPipelineObj {}
@@ -203,6 +219,46 @@ pub fn register_pso_hooks() {
                         blend,
                         vertex_bindings,
                         vertex_attrs,
+                        *alpha_to_coverage,
+                        *rasterizer_discard,
+                    )
+                    .map(|_| ())
+                }
+                VulkanRecipe::Mesh {
+                    task,
+                    fragment,
+                    sample_count,
+                    color_formats,
+                    blend,
+                    alpha_to_coverage,
+                    rasterizer_discard,
+                    ..
+                } => {
+                    let mut idx = 0usize;
+                    let ts = if task.is_some() {
+                        let s = stages.get(idx).copied().ok_or("missing task stage")?;
+                        idx += 1;
+                        Some(s)
+                    } else {
+                        None
+                    };
+                    let ms = stages.get(idx).copied().ok_or("missing mesh stage")?;
+                    idx += 1;
+                    let fs = if fragment.is_some() {
+                        stages.get(idx).copied()
+                    } else {
+                        None
+                    };
+                    link_mesh(
+                        dev,
+                        cache,
+                        recipe,
+                        ts,
+                        ms,
+                        fs,
+                        *sample_count,
+                        color_formats,
+                        blend,
                         *alpha_to_coverage,
                         *rasterizer_discard,
                     )
@@ -413,6 +469,122 @@ fn link_graphics(
     Ok((pso, vs_meta, fs_meta, vertex_slots))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn link_mesh(
+    dev: &Device,
+    cache: &PipelineCache,
+    recipe: &VulkanRecipe,
+    ts: Option<&CompiledShader>,
+    ms: &CompiledShader,
+    fs: Option<&CompiledShader>,
+    sample_count: u8,
+    color_formats: &[u32],
+    blend: &[VulkanBlendAttachment],
+    alpha_to_coverage: bool,
+    rasterizer_discard: bool,
+) -> Result<
+    (
+        RenderPipeline,
+        Option<vk_shader::StageMetadata>,
+        vk_shader::StageMetadata,
+        Option<vk_shader::StageMetadata>,
+    ),
+    String,
+> {
+    let task_meta = ts
+        .map(|t| vk_shader::validate_artifact(t).map_err(|e| e.to_string()).cloned())
+        .transpose()?;
+    let mesh_meta = vk_shader::validate_artifact(ms)
+        .map_err(|e| e.to_string())?
+        .clone();
+    let fs_meta = fs
+        .map(|f| vk_shader::validate_artifact(f).map_err(|e| e.to_string()).cloned())
+        .transpose()?;
+
+    let desc = MTL4MeshRenderPipelineDescriptor::new();
+    let mut stage_list: Vec<&CompiledShader> = Vec::new();
+    if let (Some(t), Some(tm)) = (ts, &task_meta) {
+        let lib = exact_library(dev, t)?;
+        desc.setObjectFunctionDescriptor(Some(&mc_pipe::function_descriptor(
+            &lib,
+            &t.function_name,
+        )));
+        let [tx, ty, tz] = tm.workgroup_size;
+        let total = (tx as usize).saturating_mul(ty as usize).saturating_mul(tz as usize).max(1);
+        desc.setMaxTotalThreadgroupsPerMeshGrid(1024);
+        desc.setMaxTotalThreadsPerObjectThreadgroup(total);
+        desc.setRequiredThreadsPerObjectThreadgroup(MTLSize {
+            width: tx as usize,
+            height: ty as usize,
+            depth: tz as usize,
+        });
+        if tm.task_payload_bytes > 0 {
+            desc.setPayloadMemoryLength(tm.task_payload_bytes.next_multiple_of(16) as usize);
+        }
+        stage_list.push(t);
+    }
+    let ms_lib = exact_library(dev, ms)?;
+    desc.setMeshFunctionDescriptor(Some(&mc_pipe::function_descriptor(
+        &ms_lib,
+        &ms.function_name,
+    )));
+    let [mx, my, mz] = mesh_meta.workgroup_size;
+    let mtotal = (mx as usize).saturating_mul(my as usize).saturating_mul(mz as usize).max(1);
+    desc.setMaxTotalThreadsPerMeshThreadgroup(mtotal);
+    desc.setRequiredThreadsPerMeshThreadgroup(MTLSize {
+        width: mx as usize,
+        height: my as usize,
+        depth: mz as usize,
+    });
+    stage_list.push(ms);
+    if let Some(f) = fs {
+        if !rasterizer_discard {
+            let fs_lib = exact_library(dev, f)?;
+            desc.setFragmentFunctionDescriptor(Some(&mc_pipe::function_descriptor(
+                &fs_lib,
+                &f.function_name,
+            )));
+        }
+        stage_list.push(f);
+    }
+    let samples = (sample_count as usize).clamp(1, 8);
+    unsafe { desc.setRasterSampleCount(samples) };
+    desc.setAlphaToCoverageState(if alpha_to_coverage {
+        MTL4AlphaToCoverageState::Enabled
+    } else {
+        MTL4AlphaToCoverageState::Disabled
+    });
+    for (i, &fmt) in color_formats.iter().enumerate().take(8) {
+        let ca = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
+        if fmt == 0 {
+            ca.setPixelFormat(MTLPixelFormat::Invalid);
+            continue;
+        }
+        let pf = vk_format_to_mtl(fmt)
+            .ok_or_else(|| format!("unsupported Vulkan color attachment format {fmt}"))?;
+        ca.setPixelFormat(pf);
+        if let Some(b) = blend.get(i) {
+            ca.setWriteMask(vk_color_write_mask(b.write_mask));
+            if b.enable {
+                ca.setBlendingState(MTL4BlendState::Enabled);
+                ca.setSourceRGBBlendFactor(vk_blend_factor(b.src_color));
+                ca.setDestinationRGBBlendFactor(vk_blend_factor(b.dst_color));
+                ca.setRgbBlendOperation(vk_blend_op(b.color_op));
+                ca.setSourceAlphaBlendFactor(vk_blend_factor(b.src_alpha));
+                ca.setDestinationAlphaBlendFactor(vk_blend_factor(b.dst_alpha));
+                ca.setAlphaBlendOperation(vk_blend_op(b.alpha_op));
+            } else {
+                ca.setBlendingState(MTL4BlendState::Disabled);
+            }
+        }
+    }
+    let key = Some(pipeline_key(recipe, &stage_list));
+    let pso = cache
+        .render_pipeline(key, &desc)
+        .map_err(|e| format!("Vulkan mesh render PSO: {e}"))?;
+    Ok((pso, task_meta, mesh_meta, fs_meta))
+}
+
 unsafe fn read_specialization(
     ptr: *const VkSpecializationInfo,
 ) -> Result<Vec<(u32, u32)>, String> {
@@ -461,6 +633,8 @@ unsafe fn parse_stage(
         VK_SHADER_STAGE_VERTEX_BIT => ShaderStage::Vertex,
         VK_SHADER_STAGE_FRAGMENT_BIT => ShaderStage::Fragment,
         VK_SHADER_STAGE_COMPUTE_BIT => ShaderStage::Compute,
+        VK_SHADER_STAGE_TASK_BIT_EXT => ShaderStage::Amplification,
+        VK_SHADER_STAGE_MESH_BIT_EXT => ShaderStage::Mesh,
         other => return Err(format!("unsupported Vulkan shader stage {other:#x}")),
     };
     let mut spec = read_specialization(st.p_specialization_info)?;
@@ -548,6 +722,8 @@ pub unsafe fn create_graphics_pipeline(
     let point_size = topology == 0;
 
     let mut vs_mod: Option<(Arc<VkShaderModuleObj>, VulkanStageRef)> = None;
+    let mut ts_mod: Option<(Arc<VkShaderModuleObj>, VulkanStageRef)> = None;
+    let mut ms_mod: Option<(Arc<VkShaderModuleObj>, VulkanStageRef)> = None;
     let mut fs_mod: Option<(Arc<VkShaderModuleObj>, VulkanStageRef)> = None;
     for i in 0..ci.stage_count as usize {
         let st = rd(ci.p_stages.add(i));
@@ -556,15 +732,26 @@ pub unsafe fn create_graphics_pipeline(
         let (stage, sref) = parse_stage(&st, &module, true, point_size)?;
         match stage {
             ShaderStage::Vertex => vs_mod = Some((module, sref)),
+            ShaderStage::Amplification => ts_mod = Some((module, sref)),
+            ShaderStage::Mesh => ms_mod = Some((module, sref)),
             ShaderStage::Fragment => fs_mod = Some((module, sref)),
             _ => return Err(format!("unexpected stage {stage:?} in graphics pipeline")),
         }
     }
-    let (vs_module, vs_ref) = vs_mod.ok_or("graphics pipeline missing vertex stage")?;
+    let is_mesh = ms_mod.is_some();
+    if is_mesh && vs_mod.is_some() {
+        return Err("graphics pipeline cannot mix vertex and mesh stages".into());
+    }
+    if !is_mesh && ts_mod.is_some() {
+        return Err("task stage requires a mesh stage".into());
+    }
+    if !is_mesh && vs_mod.is_none() {
+        return Err("graphics pipeline missing vertex stage".into());
+    }
 
     let mut vertex_bindings = Vec::new();
     let mut vertex_attrs = Vec::new();
-    if !ci.p_vertex_input_state.is_null() {
+    if !is_mesh && !ci.p_vertex_input_state.is_null() {
         let vi = rd(ci.p_vertex_input_state);
         if vi.vertex_binding_description_count > 0 && !vi.p_vertex_binding_descriptions.is_null() {
             for i in 0..vi.vertex_binding_description_count as usize {
@@ -686,19 +873,25 @@ pub unsafe fn create_graphics_pipeline(
         (0, 0, 0, false, false, false, 0.0, 0.0, 0.0)
     };
 
-    let depth_stencil = if !ci.p_depth_stencil_state.is_null() {
-        let ds = rd(ci.p_depth_stencil_state);
-        DepthStencilCfg {
-            depth_test: ds.depth_test_enable != 0,
-            depth_write: ds.depth_write_enable != 0,
-            depth_compare: ds.depth_compare_op,
-            stencil_test: ds.stencil_test_enable != 0,
-            front: ds.front,
-            back: ds.back,
-        }
-    } else {
-        DepthStencilCfg::default()
-    };
+    let (depth_stencil, depth_bounds_test, min_depth_bounds, max_depth_bounds) =
+        if !ci.p_depth_stencil_state.is_null() {
+            let ds = rd(ci.p_depth_stencil_state);
+            (
+                DepthStencilCfg {
+                    depth_test: ds.depth_test_enable != 0,
+                    depth_write: ds.depth_write_enable != 0,
+                    depth_compare: ds.depth_compare_op,
+                    stencil_test: ds.stencil_test_enable != 0,
+                    front: ds.front,
+                    back: ds.back,
+                },
+                ds.depth_bounds_test_enable != 0,
+                ds.min_depth_bounds,
+                ds.max_depth_bounds,
+            )
+        } else {
+            (DepthStencilCfg::default(), false, 0.0, 1.0)
+        };
 
     let mut static_viewports = Vec::new();
     let mut static_scissors = Vec::new();
@@ -737,12 +930,107 @@ pub unsafe fn create_graphics_pipeline(
                     VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE => DYN_STENCIL_TEST_ENABLE,
                     VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE => DYN_DEPTH_BIAS_ENABLE,
                     VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE => DYN_RASTERIZER_DISCARD_ENABLE,
+                    VK_DYNAMIC_STATE_DEPTH_BOUNDS => DYN_DEPTH_BOUNDS,
+                    VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE => DYN_DEPTH_BOUNDS_TEST_ENABLE,
+                    VK_DYNAMIC_STATE_STENCIL_OP => DYN_STENCIL_OP,
+                    VK_DYNAMIC_STATE_POLYGON_MODE_EXT => DYN_POLYGON_MODE,
+                    VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT => DYN_DEPTH_CLAMP_ENABLE,
+                    VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT => DYN_DEPTH_CLIP_ENABLE,
                     _ => 0,
                 };
             }
         }
     }
 
+    let dss = depth_stencil.build(dev);
+    let raster = GraphicsRasterState {
+        cull_mode,
+        front_face,
+        polygon_mode,
+        depth_clamp,
+        depth_bounds_test,
+        min_depth_bounds,
+        max_depth_bounds,
+        rasterizer_discard,
+        depth_bias_enable,
+        depth_bias_constant,
+        depth_bias_slope,
+        depth_bias_clamp,
+        blend_constants,
+        depth_stencil,
+        dss,
+        static_viewports,
+        static_scissors,
+        dynamic_mask,
+    };
+
+    let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
+    let fs_compiled = fs_mod
+        .as_ref()
+        .map(|(m, r)| compile_stage_live_or_cached(pipe, m, ShaderStage::Fragment, r))
+        .transpose()?;
+    let cache = mc_pipe::pso_cache()?;
+
+    if let Some((ms_module, ms_ref)) = ms_mod {
+        let recipe = VulkanRecipe::Mesh {
+            task: ts_mod.as_ref().map(|(_, r)| r.clone()),
+            mesh: ms_ref.clone(),
+            fragment: fs_mod.as_ref().map(|(_, r)| r.clone()),
+            sample_count,
+            color_formats: color_formats.clone(),
+            blend: blend.clone(),
+            depth_format,
+            stencil_format,
+            alpha_to_coverage,
+            rasterizer_discard,
+        };
+        let ts_compiled = ts_mod
+            .as_ref()
+            .map(|(m, r)| compile_stage_live_or_cached(pipe, m, ShaderStage::Amplification, r))
+            .transpose()?;
+        let ms_compiled =
+            compile_stage_live_or_cached(pipe, &ms_module, ShaderStage::Mesh, &ms_ref)?;
+        let link = || {
+            link_mesh(
+                dev,
+                cache,
+                &recipe,
+                ts_compiled.as_deref(),
+                &ms_compiled,
+                fs_compiled.as_deref(),
+                sample_count,
+                &color_formats,
+                &blend,
+                alpha_to_coverage,
+                rasterizer_discard,
+            )
+        };
+        let (pso, task_meta, mesh_meta, fs_meta) =
+            if dxil_metal::cache::source_compilation_disabled() {
+                pso_cache::run_archive_only(link)
+                    .map_err(|e| format!("Vulkan mesh archive-only link failed: {e}"))?
+            } else {
+                link()?
+            };
+        let mut blobs: Vec<(u128, &[u8])> = Vec::new();
+        if let Some((m, _)) = &ts_mod {
+            blobs.push((m.hash, &m.spirv));
+        }
+        blobs.push((ms_module.hash, &ms_module.spirv));
+        if let Some((m, _)) = &fs_mod {
+            blobs.push((m.hash, &m.spirv));
+        }
+        record_recipe_if_live(&recipe, &blobs);
+        return Ok(VkPipelineObj::Mesh(Box::new(MeshPipelineData {
+            pso,
+            task_meta,
+            mesh_meta,
+            fs_meta,
+            raster,
+        })));
+    }
+
+    let (vs_module, vs_ref) = vs_mod.unwrap();
     let recipe = VulkanRecipe::Graphics {
         vertex: vs_ref.clone(),
         fragment: fs_mod.as_ref().map(|(_, r)| r.clone()),
@@ -757,16 +1045,8 @@ pub unsafe fn create_graphics_pipeline(
         alpha_to_coverage,
         rasterizer_discard,
     };
-
-    let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
     let vs_compiled =
         compile_stage_live_or_cached(pipe, &vs_module, ShaderStage::Vertex, &vs_ref)?;
-    let fs_compiled = fs_mod
-        .as_ref()
-        .map(|(m, r)| compile_stage_live_or_cached(pipe, m, ShaderStage::Fragment, r))
-        .transpose()?;
-
-    let cache = mc_pipe::pso_cache()?;
     let link = || {
         link_graphics(
             dev,
@@ -798,28 +1078,12 @@ pub unsafe fn create_graphics_pipeline(
     }
     record_recipe_if_live(&recipe, &blobs);
 
-    let dss = depth_stencil.build(dev);
-
     Ok(VkPipelineObj::Graphics(Box::new(GraphicsPipelineData {
         pso,
         vs_meta,
         fs_meta,
         vertex_slots,
         topology,
-        cull_mode,
-        front_face,
-        polygon_mode,
-        depth_clamp,
-        rasterizer_discard,
-        depth_bias_enable,
-        depth_bias_constant,
-        depth_bias_slope,
-        depth_bias_clamp,
-        blend_constants,
-        depth_stencil,
-        dss,
-        static_viewports,
-        static_scissors,
-        dynamic_mask,
+        raster,
     })))
 }

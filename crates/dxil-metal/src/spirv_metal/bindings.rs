@@ -97,7 +97,10 @@ impl MetalLimits {
                 "Metal limits {self:?} exceed {max:?}"
             )));
         }
-        if stage == ShaderStage::Compute {
+        if matches!(
+            stage,
+            ShaderStage::Compute | ShaderStage::Amplification | ShaderStage::Mesh
+        ) {
             let count = size.into_iter().try_fold(1u32, u32::checked_mul);
             if !matches!(count, Some(n) if n > 0 && n <= self.threads_per_group) {
                 return Err(unsupported(format!(
@@ -655,7 +658,7 @@ fn locations<'a>(
 pub(super) fn stage_info(module: &naga::Module, info: &FunctionInfo) -> Result<StageInfo, Error> {
     let ep = &module.entry_points[0];
     Ok(match ep.stage {
-        naga::ShaderStage::Compute => {
+        naga::ShaderStage::Compute | naga::ShaderStage::Task | naga::ShaderStage::Mesh => {
             for a in &ep.function.arguments {
                 locations(
                     module,
