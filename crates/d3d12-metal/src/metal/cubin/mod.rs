@@ -29,7 +29,7 @@ use super::pipeline::{compute_pipeline_from_function_tg, MtlComputePipeline};
 use super::resource::MtlBuffer;
 
 /// Bump whenever `ptx.rs` codegen changes so on-disk PSO archives stay fresh.
-pub(crate) const TRANSLATOR_VERSION: &str = "v13";
+pub(crate) const TRANSLATOR_VERSION: &str = "v14";
 
 const MAX_TEX_SLOTS: usize = 8192;
 const MAX_SURF_SLOTS: usize = 4096;
@@ -3670,5 +3670,55 @@ exit_early:
         assert!((ru16(10) & 0x7c00) == 0x7c00 && (ru16(10) & 0x03ff) != 0, "relu must preserve NaN: {:#06x}", ru16(10));
         assert_eq!(ru32(12), 0x4200_0000);
         assert_eq!(ru32(16), 0x0000_0000);
+
+        // `.ftz` on setp/set/arith/unary/cvt (sign-preserving flush of subnormals; preserves normals).
+        for bad_ftz in [
+            "setp.eq.ftz.f64 %p0, %fd0, %fd1;",
+            "add.ftz.s32 %r0, %r1, %r0;",
+            "cvt.ftz.s32.u32 %r0, %r1;",
+        ] {
+            let p = format!(
+                ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() {{ .reg .pred %p0; .reg .b32 %r<2>; .reg .f64 %fd<2>; {bad_ftz} ret; }}\n"
+            );
+            assert!(
+                ptx::translate_entry_with_opts(&p, Some("e"), &ptx::TranslateOpts::default()).is_err(),
+                "expected rejection for {bad_ftz}"
+            );
+        }
+        let ptx_ftz = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_ftz(.param .u64 out_ptr) {
+    .reg .pred %p<2>;
+    .reg .u64 %rd<2>;
+    .reg .b32 %r<4>;
+    .reg .f32 %f<8>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.f32 %f0, 0f00000001; // +2^-149 (subnormal)
+    mov.f32 %f1, 0f80000001; // -2^-149 (negative subnormal)
+    mov.f32 %f2, 0f00000000; // +0.0
+    mov.f32 %f3, 0f00800000; // +2^-126 (smallest normal)
+    mov.f32 %f4, 0f3f000000; // 0.5
+    setp.eq.ftz.f32 %p0, %f0, %f2;    // true (flushed)
+    selp.u32 %r0, 1, 0, %p0;
+    set.eq.ftz.u32.f32 %r1, %f1, %f2; // 0xffffffff (flushed -0.0 == +0.0)
+    setp.eq.ftz.f32 %p1, %f3, %f2;    // false (normal preserved)
+    selp.u32 %r2, 1, 0, %p1;
+    add.ftz.f32 %f5, %f1, %f1;        // -0.0 (0x80000000)
+    mul.ftz.f32 %f6, %f3, %f4;        // 2^-127 subnormal result -> +0.0
+    cvt.ftz.f32.f32 %f7, %f1;         // -0.0 (0x80000000)
+    st.global.u32 [%rd0+0], %r0;
+    st.global.u32 [%rd0+4], %r1;
+    st.global.u32 [%rd0+8], %r2;
+    st.global.f32 [%rd0+12], %f5;
+    st.global.f32 [%rd0+16], %f6;
+    st.global.f32 [%rd0+20], %f7;
+    ret;
+}
+"#;
+        let ftz_out = run_ptx_buf(ptx_ftz, "test_ftz", [1, 1, 1], [1, 1, 1], 24, &[]);
+        let fv: Vec<u32> = ftz_out.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(fv, [1, u32::MAX, 0, 0x8000_0000, 0x0000_0000, 0x8000_0000]);
     }
 }

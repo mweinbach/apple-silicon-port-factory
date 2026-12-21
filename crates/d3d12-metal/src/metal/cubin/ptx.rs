@@ -4433,6 +4433,7 @@ impl<'f> EmitCtx<'f> {
         let mut rnd = "";
         let mut sat = false;
         let mut relu = false;
+        let mut ftz = false;
         let mut raw_tys = Vec::new();
         for &m in mods {
             if let Some(vt) = ValTy::from_ptx(m) {
@@ -4445,7 +4446,7 @@ impl<'f> EmitCtx<'f> {
             } else if m == "relu" {
                 relu = true;
             } else if m == "ftz" {
-                // Allowed subnormal hint on float conversions.
+                ftz = true;
             } else {
                 return Err(format!("unsupported cvt modifier {m:?} in {mods:?}"));
             }
@@ -4464,8 +4465,12 @@ impl<'f> EmitCtx<'f> {
                 return Err(format!("unsupported cvt rounding {rnd:?} (F32 -> F16x2)"));
             }
             // PTX ISA: cvt.rn.f16x2.f32 d, a, b -> d.lo = half(b), d.hi = half(a).
-            let a = self.read_val(arg(args, 1, "cvt")?, ValTy::F32)?;
-            let b = self.read_val(arg(args, 2, "cvt")?, ValTy::F32)?;
+            let mut a = self.read_val(arg(args, 1, "cvt")?, ValTy::F32)?;
+            let mut b = self.read_val(arg(args, 2, "cvt")?, ValTy::F32)?;
+            if ftz {
+                a = wrap_ftz(ValTy::F32, &a);
+                b = wrap_ftz(ValTy::F32, &b);
+            }
             let mut expr = format!("half2(half({b}), half({a}))");
             if relu {
                 expr = format!("ptx_relu_f16x2({expr})");
@@ -4475,9 +4480,18 @@ impl<'f> EmitCtx<'f> {
             return self.write_val(dst, ValTy::F16x2, &expr);
         }
 
-        let sv = self.read_val(arg(args, 1, "cvt")?, src_ty)?;
+        let mut sv = self.read_val(arg(args, 1, "cvt")?, src_ty)?;
         let dst_f64 = raw_tys[0] == "f64";
         let src_f64 = raw_tys[1] == "f64";
+        if ftz {
+            if src_ty != ValTy::F32 && dst_ty != ValTy::F32 {
+                return Err(format!("unsupported cvt.ftz ({src_ty:?} -> {dst_ty:?})"));
+            }
+            // PTX ISA: `cvt.ftz` flushes subnormal single-precision (f32) values only.
+            if src_ty == ValTy::F32 {
+                sv = wrap_ftz(ValTy::F32, &sv);
+            }
+        }
         let expr = if src_f64 && dst_f64 {
             if matches!(rnd, "rni" | "rzi" | "rmi" | "rpi") {
                 return Err(format!("unsupported cvt rounding {rnd:?} on f64"));
@@ -4610,6 +4624,10 @@ impl<'f> EmitCtx<'f> {
             // Int -> Int (sign/zero extension follows `src_ty`).
             format!("{}({sv})", dst_ty.msl_type())
         };
+        let mut expr = expr;
+        if ftz && dst_ty == ValTy::F32 {
+            expr = wrap_ftz(ValTy::F32, &expr);
+        }
         if relu && (!dst_ty.is_float() || dst_f64) {
             return Err(format!("unsupported cvt.relu to {dst_ty:?} ({mods:?})"));
         }
@@ -5183,6 +5201,10 @@ impl<'f> EmitCtx<'f> {
         let is_f64 = mods.contains(&"f64");
         let sat = mods.contains(&"sat");
         let relu = mods.contains(&"relu");
+        let ftz = mods.contains(&"ftz");
+        if ftz && (is_f64 || !ty.is_float()) {
+            return Err(format!("unsupported {base}.ftz ({mods:?})"));
+        }
         if relu
             && (sat
                 || is_f64
@@ -5254,8 +5276,12 @@ impl<'f> EmitCtx<'f> {
                 return Err(format!("unsupported {base}.{rm} rounding mode for {ty:?}"));
             }
         }
-        let a = self.read_val(arg(args, 1, base)?, ty)?;
-        let b = self.read_val(arg(args, 2, base)?, ty)?;
+        let mut a = self.read_val(arg(args, 1, base)?, ty)?;
+        let mut b = self.read_val(arg(args, 2, base)?, ty)?;
+        if ftz {
+            a = wrap_ftz(ty, &a);
+            b = wrap_ftz(ty, &b);
+        }
         let mut expr = match base {
             "add" => {
                 if let Some(mode) = f32_dir_mode {
@@ -5309,8 +5335,11 @@ impl<'f> EmitCtx<'f> {
                 }
             }
             "mad" | "fma" => {
-                let c = self.read_val(arg(args, 3, base)?, ty)?;
+                let mut c = self.read_val(arg(args, 3, base)?, ty)?;
                 if ty.is_float() {
+                    if ftz {
+                        c = wrap_ftz(ty, &c);
+                    }
                     format!("metal::fma(({a}), ({b}), ({c}))")
                 } else {
                     let prod = wrapping_bin("*", &a, &b, ty);
@@ -5333,6 +5362,9 @@ impl<'f> EmitCtx<'f> {
             "max" => format!("metal::max(({a}), ({b}))"),
             _ => unreachable!(),
         };
+        if ftz {
+            expr = wrap_ftz(ty, &expr);
+        }
         if relu {
             expr = wrap_relu(ty, &expr);
         } else if sat && ty.is_float() {
@@ -5352,7 +5384,11 @@ impl<'f> EmitCtx<'f> {
         let ty = last_ty(mods, base)?;
         let is_f64 = mods.contains(&"f64");
         let sat = mods.contains(&"sat");
-        let a = self.read_val(arg(args, 1, base)?, ty)?;
+        let ftz = mods.contains(&"ftz");
+        if ftz && (is_f64 || !ty.is_float()) {
+            return Err(format!("unsupported {base}.ftz ({mods:?})"));
+        }
+        let mut a = self.read_val(arg(args, 1, base)?, ty)?;
         if is_f64 {
             if let Some(rm) = mods.iter().find(|m| matches!(**m, "rz" | "rm" | "rp")) {
                 return Err(format!("unsupported {base}.{rm}.f64 rounding mode"));
@@ -5375,6 +5411,9 @@ impl<'f> EmitCtx<'f> {
                 return Err(format!("unsupported {base}.{rm} rounding mode for {ty:?}"));
             }
         }
+        if ftz {
+            a = wrap_ftz(ty, &a);
+        }
         let mut expr = match base {
             "abs" => format!("metal::abs(({a}))"),
             "neg" => {
@@ -5394,6 +5433,9 @@ impl<'f> EmitCtx<'f> {
             "tanh" => format!("metal::tanh(({a}))"),
             _ => unreachable!(),
         };
+        if ftz {
+            expr = wrap_ftz(ty, &expr);
+        }
         if sat && ty.is_float() {
             expr = format!("metal::saturate({expr})");
         } else if sat {
@@ -5476,12 +5518,20 @@ impl<'f> EmitCtx<'f> {
         check_mods(op, &mods[1..], |m| {
             ValTy::from_ptx(m).is_some() || matches!(m, "and" | "or" | "xor" | "ftz")
         })?;
+        let ftz = mods.contains(&"ftz");
+        if ftz && (is_f64 || !ty.is_float()) {
+            return Err(format!("unsupported ftz in {op}"));
+        }
         let bool_op = mods
             .iter()
             .copied()
             .find(|m| matches!(*m, "and" | "or" | "xor"));
-        let a = self.read_val(arg(args, 1, op)?, ty)?;
-        let b = self.read_val(arg(args, 2, op)?, ty)?;
+        let mut a = self.read_val(arg(args, 1, op)?, ty)?;
+        let mut b = self.read_val(arg(args, 2, op)?, ty)?;
+        if ftz {
+            a = wrap_ftz(ty, &a);
+            b = wrap_ftz(ty, &b);
+        }
         let raw_cond = if is_f64 {
             emit_cmp_f64(cmp, &a, &b, op)?
         } else {
@@ -5534,8 +5584,16 @@ impl<'f> EmitCtx<'f> {
         let (dst_ty, src_ty) = (tys[0], tys[1]);
         let dst_f64 = raw_tys[0] == "f64";
         let src_f64 = raw_tys[1] == "f64";
-        let a = self.read_val(arg(args, 1, op)?, src_ty)?;
-        let b = self.read_val(arg(args, 2, op)?, src_ty)?;
+        let ftz = mods.contains(&"ftz");
+        if ftz && (src_f64 || !src_ty.is_float()) {
+            return Err(format!("unsupported ftz in {op}"));
+        }
+        let mut a = self.read_val(arg(args, 1, op)?, src_ty)?;
+        let mut b = self.read_val(arg(args, 2, op)?, src_ty)?;
+        if ftz {
+            a = wrap_ftz(src_ty, &a);
+            b = wrap_ftz(src_ty, &b);
+        }
         let bool_op = mods.iter().copied().find(|m| matches!(*m, "and" | "or" | "xor"));
         let combine = |bo: &str, lhs: &str, rhs: &str| match bo {
             "and" => format!("(({lhs}) && ({rhs}))"),
@@ -6427,6 +6485,15 @@ fn parse_mem_mods(
     Ok((space, vec_n, volatile, fence_scope, ty))
 }
 
+fn wrap_ftz(ty: ValTy, expr: &str) -> String {
+    match ty {
+        ValTy::F16 => format!("ptx_ftz_f16({expr})"),
+        ValTy::F16x2 => format!("ptx_ftz_f16x2({expr})"),
+        ValTy::F32 => format!("ptx_ftz_f32({expr})"),
+        _ => unreachable!(),
+    }
+}
+
 fn wrap_relu(ty: ValTy, expr: &str) -> String {
     match ty {
         ValTy::F16 => format!("ptx_relu_f16({expr})"),
@@ -7004,6 +7071,17 @@ static inline uint64_t ptx_f2i_u64(float x) {
     if (x >= 0x1p64f) return 0xffffffffffffffffull;
     return uint64_t(x);
 }
+
+// PTX `.ftz`: flush subnormals to sign-preserving zero.
+static inline float ptx_ftz_f32(float x) {
+    uint32_t b = as_type<uint32_t>(x);
+    return ((b & 0x7f800000u) == 0u) ? as_type<float>(b & 0x80000000u) : x;
+}
+static inline half ptx_ftz_f16(half x) {
+    uint16_t b = as_type<uint16_t>(x);
+    return ((b & 0x7c00u) == 0u) ? as_type<half>(uint16_t(b & 0x8000u)) : x;
+}
+static inline half2 ptx_ftz_f16x2(half2 x) { return half2(ptx_ftz_f16(x.x), ptx_ftz_f16(x.y)); }
 
 // PTX `.relu`: clamp negative values (including -0.0) to +0.0 while preserving NaN.
 static inline half ptx_relu_f16(half x) { return (!metal::isnan(x) && !(x > half(0.0h))) ? half(0.0h) : x; }
