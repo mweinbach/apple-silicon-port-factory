@@ -27,6 +27,7 @@ use std::sync::{Mutex, OnceLock};
 /// `sl::Result` values (`sl_result.h`).
 pub mod result {
     pub const OK: i32 = 0;
+    pub const ERROR_D3D_API: i32 = 11;
     pub const ERROR_INVALID_PARAMETER: i32 = 25;
     pub const ERROR_FEATURE_MISSING: i32 = 31;
     pub const ERROR_FEATURE_NOT_SUPPORTED: i32 = 32;
@@ -2891,16 +2892,20 @@ pub unsafe extern "win64" fn slEvaluateFeature(
                 crate::d3d12::cmdlist::frame_interpolate_enabled(),
             );
         }
-        let encoded = crate::d3d12::cmdlist::frame_interpolate(cmd, desc);
-        if encoded {
-            mark_sl_eval_done(vp_id);
-            let mut st = state().lock().unwrap();
-            if let Some(entry) = st.viewports.get_mut(&vp_id) {
-                entry.last_dlssg_ns = now_ns;
+        match crate::d3d12::cmdlist::frame_interpolate(cmd, desc) {
+            crate::d3d12::cmdlist::FrameInterpolateStatus::Encoded => {
+                mark_sl_eval_done(vp_id);
+                let mut st = state().lock().unwrap();
+                if let Some(entry) = st.viewports.get_mut(&vp_id) {
+                    entry.last_dlssg_ns = now_ns;
+                }
+                OK
             }
-            OK
-        } else {
-            ERROR_INVALID_PARAMETER
+            crate::d3d12::cmdlist::FrameInterpolateStatus::InvalidArgs => ERROR_INVALID_PARAMETER,
+            crate::d3d12::cmdlist::FrameInterpolateStatus::Unavailable => {
+                ERROR_FEATURE_NOT_SUPPORTED
+            }
+            crate::d3d12::cmdlist::FrameInterpolateStatus::Failed => ERROR_D3D_API,
         }
     }
 }

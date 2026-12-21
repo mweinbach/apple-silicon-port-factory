@@ -1559,79 +1559,182 @@ pub struct FrameInterpolateDesc {
     pub ui_composited: bool,
 }
 
-pub unsafe fn frame_interpolate(list: *mut c_void, desc: FrameInterpolateDesc) -> bool {
-    frame_interpolate_inner(list, desc, None)
+/// Outcome of a synchronous MetalFX frame-interpolation encode request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameInterpolateStatus {
+    /// MetalFX encoded an interpolated frame (`Ok(true)`).
+    Encoded,
+    /// Foreign or closed command list, or foreign required resource.
+    InvalidArgs,
+    /// MetalFX frame interpolation is disabled/unavailable or rejected the inputs (`Ok(false)`).
+    Unavailable,
+    /// Backend encode failed (`Err(_)`) or command-stream replay did not complete.
+    Failed,
 }
 
-/// Like [`frame_interpolate`], setting `encoded` to `true` once the command-stream
-/// worker confirms MetalFX actually encoded an interpolated frame (`Ok(true)`).
+struct ResolvedFrameInterpolate {
+    output: Arc<Res>,
+    color: Arc<Res>,
+    depth: Arc<Res>,
+    motion: Arc<Res>,
+    prev: Option<Arc<Res>>,
+    ui: Option<Arc<Res>>,
+    distortion: Option<Arc<Res>>,
+    desc: FrameInterpolateDesc,
+}
+
+impl ResolvedFrameInterpolate {
+    unsafe fn resolve(list: *mut c_void, desc: FrameInterpolateDesc) -> Option<(PL, Self)> {
+        let Some(this) = Obj::<CommandList>::from_iface(list) else {
+            log::error!(target: "d3d", "frame_interpolate: foreign command list {list:?}");
+            return None;
+        };
+        let (Some(output), Some(color), Some(depth), Some(motion)) = (
+            res_arc(this, desc.output),
+            res_arc(this, desc.color),
+            res_arc(this, desc.depth),
+            res_arc(this, desc.motion),
+        ) else {
+            log::error!(
+                target: "d3d",
+                "frame_interpolate: foreign resource (output={:?}, color={:?}, depth={:?}, motion={:?})",
+                desc.output,
+                desc.color,
+                desc.depth,
+                desc.motion
+            );
+            return None;
+        };
+        let opt = |p: *mut c_void| if p.is_null() { None } else { res_arc(this, p) };
+        Some((
+            this,
+            Self {
+                output,
+                color,
+                depth,
+                motion,
+                prev: opt(desc.prev_color),
+                ui: opt(desc.ui),
+                distortion: opt(desc.distortion),
+                desc,
+            },
+        ))
+    }
+
+    fn encode(self, l: &mut ListState) -> FrameInterpolateStatus {
+        let mut params = d3d12_metal::metal::metalfx::FrameInterpolateParams::new(
+            &self.output,
+            &self.color,
+            &self.depth,
+            &self.motion,
+        );
+        params.context_id = self.desc.context_id;
+        params.prev_color = self.prev.as_deref();
+        params.ui = self.ui.as_deref();
+        params.distortion = self.distortion.as_deref();
+        params.output_size = self.desc.output_size;
+        params.input_size = self.desc.input_size;
+        params.motion_vector_scale = self.desc.motion_vector_scale;
+        params.jitter_offset = self.desc.jitter_offset;
+        params.reset = self.desc.reset;
+        params.depth_reversed = self.desc.depth_reversed;
+        params.delta_time = self.desc.delta_time;
+        params.near_plane = self.desc.near_plane;
+        params.far_plane = self.desc.far_plane;
+        params.field_of_view = self.desc.field_of_view;
+        params.aspect_ratio = self.desc.aspect_ratio;
+        params.ui_composited = self.desc.ui_composited;
+        match l.l.frame_interpolate(&params) {
+            Ok(true) => FrameInterpolateStatus::Encoded,
+            Ok(false) => {
+                log::debug!(target: "d3d", "frame_interpolate: MetalFX frame interpolator unavailable; skipping frame");
+                FrameInterpolateStatus::Unavailable
+            }
+            Err(e) => {
+                log::warn!(target: "d3d", "frame_interpolate: {e}");
+                FrameInterpolateStatus::Failed
+            }
+        }
+    }
+}
+
+/// Flush pending commands on `this`, execute `f` in stream order (on the CS
+/// thread when active and not already on it), and wait for its result.
+unsafe fn run_sync<T: Send + 'static, F: FnOnce(&mut ListState) -> T + 'static>(
+    this: PL,
+    f: F,
+) -> Option<T> {
+    let cl = Obj::get(this);
+    let res: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
+    let res_out = Arc::clone(&res);
+    let run = move |l: &mut ListState| {
+        *res_out.lock().unwrap() = Some(f(l));
+    };
+    if cs::enabled() && !cs::on_cs() {
+        let target = {
+            let mut pending = cl.pending.lock().unwrap();
+            pending.push(run);
+            send(this, &mut pending)
+        };
+        cs::wait_for_replay(target);
+    } else {
+        let batch = {
+            let mut pending = cl.pending.lock().unwrap();
+            if pending.is_empty() {
+                None
+            } else {
+                let fresh = buf_pool().lock().unwrap().pop().unwrap_or_default();
+                Some(std::mem::replace(&mut *pending, fresh))
+            }
+        };
+        let mut s = st(this);
+        if let Some(mut batch) = batch {
+            batch.run(&mut s);
+            buf_pool().lock().unwrap().push(batch);
+        }
+        run(&mut s);
+    }
+    let out = res.lock().unwrap().take();
+    out
+}
+
+/// Record a MetalFX frame-interpolation pass on `list` and wait for command-stream
+/// replay so callers observe whether an interpolated frame was actually encoded.
+pub unsafe fn frame_interpolate(
+    list: *mut c_void,
+    desc: FrameInterpolateDesc,
+) -> FrameInterpolateStatus {
+    let Some((this, resolved)) = ResolvedFrameInterpolate::resolve(list, desc) else {
+        return FrameInterpolateStatus::InvalidArgs;
+    };
+    let cl = Obj::get(this);
+    if !cl.open.load(Ordering::Relaxed) {
+        let mut r = cl.recording.lock().unwrap();
+        if r.failed == S_OK {
+            r.failed = failed!(E_FAIL, "command recorded outside Begin/Close");
+        }
+        return FrameInterpolateStatus::InvalidArgs;
+    }
+    if !frame_interpolate_enabled() {
+        return FrameInterpolateStatus::Unavailable;
+    }
+    run_sync(this, move |l| resolved.encode(l)).unwrap_or(FrameInterpolateStatus::Failed)
+}
+
+/// Async variant of [`frame_interpolate`] that sets `encoded` to `true` once the
+/// command-stream worker confirms MetalFX actually encoded a frame (`Ok(true)`).
 /// Callers must call `super::cs::flush()` after `close_list` before reading `encoded`.
 pub(super) unsafe fn frame_interpolate_tracked(
     list: *mut c_void,
     desc: FrameInterpolateDesc,
     encoded: Arc<AtomicBool>,
 ) -> bool {
-    frame_interpolate_inner(list, desc, Some(encoded))
-}
-
-unsafe fn frame_interpolate_inner(
-    list: *mut c_void,
-    desc: FrameInterpolateDesc,
-    encoded: Option<Arc<AtomicBool>>,
-) -> bool {
-    let Some(this) = Obj::<CommandList>::from_iface(list) else {
-        log::error!(target: "d3d", "frame_interpolate: foreign command list {list:?}");
+    let Some((this, resolved)) = ResolvedFrameInterpolate::resolve(list, desc) else {
         return false;
     };
-    let (Some(o), Some(c), Some(depth), Some(motion)) = (
-        res_arc(this, desc.output),
-        res_arc(this, desc.color),
-        res_arc(this, desc.depth),
-        res_arc(this, desc.motion),
-    ) else {
-        log::error!(
-            target: "d3d",
-            "frame_interpolate: foreign resource (output={:?}, color={:?}, depth={:?}, motion={:?})",
-            desc.output,
-            desc.color,
-            desc.depth,
-            desc.motion
-        );
-        return false;
-    };
-    let opt = |p: *mut c_void| if p.is_null() { None } else { res_arc(this, p) };
-    let prev = opt(desc.prev_color);
-    let ui = opt(desc.ui);
-    let distortion = opt(desc.distortion);
     rec(this, move |l| {
-        let mut params =
-            d3d12_metal::metal::metalfx::FrameInterpolateParams::new(&o, &c, &depth, &motion);
-        params.context_id = desc.context_id;
-        params.prev_color = prev.as_deref();
-        params.ui = ui.as_deref();
-        params.distortion = distortion.as_deref();
-        params.output_size = desc.output_size;
-        params.input_size = desc.input_size;
-        params.motion_vector_scale = desc.motion_vector_scale;
-        params.jitter_offset = desc.jitter_offset;
-        params.reset = desc.reset;
-        params.depth_reversed = desc.depth_reversed;
-        params.delta_time = desc.delta_time;
-        params.near_plane = desc.near_plane;
-        params.far_plane = desc.far_plane;
-        params.field_of_view = desc.field_of_view;
-        params.aspect_ratio = desc.aspect_ratio;
-        params.ui_composited = desc.ui_composited;
-        match l.l.frame_interpolate(&params) {
-            Ok(true) => {
-                if let Some(flag) = encoded {
-                    flag.store(true, Ordering::Release);
-                }
-            }
-            Ok(false) => {
-                log::debug!(target: "d3d", "frame_interpolate: MetalFX frame interpolator unavailable; skipping frame");
-            }
-            Err(e) => log::warn!(target: "d3d", "frame_interpolate: {e}"),
+        if resolved.encode(l) == FrameInterpolateStatus::Encoded {
+            encoded.store(true, Ordering::Release);
         }
     });
     true
@@ -1710,7 +1813,7 @@ pub unsafe fn create_fg_output_resource(w: u32, h: u32, dxgi_fmt: u32) -> Option
 
 /// Create a closed-on-demand direct `(ID3D12CommandAllocator*, ID3D12GraphicsCommandList*)`
 /// pair for internal present-time frame-generation work (initially closed).
-pub(super) unsafe fn create_internal_direct_pair() -> Option<(*mut c_void, *mut c_void)> {
+pub(crate) unsafe fn create_internal_direct_pair() -> Option<(*mut c_void, *mut c_void)> {
     let mut alloc = std::ptr::null_mut();
     if super::queue::create_allocator(0, &IID_ID3D12CommandAllocator, &mut alloc) != S_OK {
         return None;
@@ -1724,21 +1827,21 @@ pub(super) unsafe fn create_internal_direct_pair() -> Option<(*mut c_void, *mut 
     Some((alloc, list))
 }
 
-pub(super) unsafe fn reset_list(list: *mut c_void, alloc: *mut c_void) -> HRESULT {
+pub(crate) unsafe fn reset_list(list: *mut c_void, alloc: *mut c_void) -> HRESULT {
     let Some(this) = Obj::<CommandList>::from_iface(list) else {
         return E_INVALIDARG;
     };
     reset(this, alloc, std::ptr::null_mut())
 }
 
-pub(super) unsafe fn close_list(list: *mut c_void) -> HRESULT {
+pub(crate) unsafe fn close_list(list: *mut c_void) -> HRESULT {
     let Some(this) = Obj::<CommandList>::from_iface(list) else {
         return E_INVALIDARG;
     };
     close(this)
 }
 
-pub(super) unsafe fn release_com(iface: *mut c_void) {
+pub(crate) unsafe fn release_com(iface: *mut c_void) {
     if !iface.is_null() {
         com_release(iface);
     }
@@ -1823,37 +1926,7 @@ pub unsafe fn launch_cubin(
         return Err("launch_cubin: command list is not open".into());
     }
     let owned = params.to_vec();
-    let res: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
-    let res_out = Arc::clone(&res);
-    let run = move |l: &mut ListState| {
-        let r = l.l.launch_cubin(handle, grid, &owned);
-        *res_out.lock().unwrap() = Some(r);
-    };
-    if cs::enabled() && !cs::on_cs() {
-        let target = {
-            let mut pending = cl.pending.lock().unwrap();
-            pending.push(run);
-            send(this, &mut pending)
-        };
-        cs::wait_for_replay(target);
-    } else {
-        let batch = {
-            let mut pending = cl.pending.lock().unwrap();
-            if pending.is_empty() {
-                None
-            } else {
-                let fresh = buf_pool().lock().unwrap().pop().unwrap_or_default();
-                Some(std::mem::replace(&mut *pending, fresh))
-            }
-        };
-        let mut s = st(this);
-        if let Some(mut batch) = batch {
-            batch.run(&mut s);
-            buf_pool().lock().unwrap().push(batch);
-        }
-        run(&mut s);
-    }
-    let out = res.lock().unwrap().take().unwrap_or_else(|| {
+    let out = run_sync(this, move |l| l.l.launch_cubin(handle, grid, &owned)).unwrap_or_else(|| {
         Err(format!("launch_cubin({handle:#x}, {grid:?}): replay did not complete"))
     });
     if let Err(ref e) = out {

@@ -31,6 +31,7 @@ pub static ORDINALS: &[(u16, &str)] = &[];
 // `NVSDK_NGX_Result` values (`nvsdk_ngx_defs.h`).
 pub const NVSDK_NGX_RESULT_SUCCESS: i32 = 1;
 pub const NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED: i32 = 0xBAD0_0001u32 as i32;
+pub const NVSDK_NGX_RESULT_FAIL_PLATFORM_ERROR: i32 = 0xBAD0_0002u32 as i32;
 pub const NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_FOUND: i32 = 0xBAD0_0004u32 as i32;
 pub const NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER: i32 = 0xBAD0_0005u32 as i32;
 
@@ -523,22 +524,31 @@ fn alloc_ngx_parameter_block(super_sampling_available: bool) -> usize {
     } else {
         NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED as i64
     };
-    // Ray Reconstruction (denoising temporal upscale) and Frame Generation (frame
-    // interpolation) are backed by MTL4FXTemporalDenoisedScaler / MTL4FXFrameInterpolator
-    // on D3D12 and fall back gracefully when MetalFX is unavailable.
+    // Ray Reconstruction (denoising temporal upscale) is backed by
+    // `MTL4FXTemporalDenoisedScaler` (with spatial fallback), while Frame
+    // Generation requires either a hosted `nvngx_dlssg.dll` or an enabled
+    // `MTL4FXFrameInterpolator` because it has no compute fallback.
     block.ints.insert("RayReconstruction.Available".to_string(), d3d12_available);
     block.ints.insert("SuperSamplingDenoising.Available".to_string(), d3d12_available);
     block.ints.insert(
         "SuperSamplingDenoising.FeatureInitResult".to_string(),
         d3d12_init_result,
     );
-    block.ints.insert("FrameGeneration.Available".to_string(), d3d12_available);
-    block.ints.insert("FrameInterpolation.Available".to_string(), d3d12_available);
+    let fg_supported = super_sampling_available
+        && (crate::dlssg_host::is_enabled() || crate::d3d12::cmdlist::frame_interpolate_enabled());
+    let fg_available = i64::from(fg_supported);
+    let fg_init_result = if fg_supported {
+        NVSDK_NGX_RESULT_SUCCESS as i64
+    } else {
+        NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED as i64
+    };
+    block.ints.insert("FrameGeneration.Available".to_string(), fg_available);
+    block.ints.insert("FrameInterpolation.Available".to_string(), fg_available);
     block.ints.insert(
         "FrameInterpolation.FeatureInitResult".to_string(),
-        d3d12_init_result,
+        fg_init_result,
     );
-    block.ints.insert("DLSSG.Available".to_string(), d3d12_available);
+    block.ints.insert("DLSSG.Available".to_string(), fg_available);
     block.ints.insert("DLSSD.Available".to_string(), d3d12_available);
     block.ints.insert("DeepDVC.Available".to_string(), 0);
     if super_sampling_available {
@@ -930,20 +940,36 @@ pub extern "win64" fn NVSDK_NGX_D3D12_CreateFeature(
             } else {
                 None
             };
-            let (hosted_kind, hosted_handle) = if let Some(kind) = want_kind {
+            let (hosted_kind, hosted_handle, hosted_err) = if let Some(kind) = want_kind {
                 match unsafe { crate::dlssg_host::ngx_create_feature_for(kind, cmd_list, params) } {
-                    Ok(h) => (Some(kind), h),
+                    Ok(h) => (Some(kind), h, None),
                     Err(code) => {
+                        let note = if kind == crate::dlssg_host::NgxKind::FrameGeneration
+                            && !crate::d3d12::cmdlist::frame_interpolate_enabled()
+                        {
+                            "MetalFX frame interpolation is unavailable"
+                        } else {
+                            "falling back to MetalFX"
+                        };
                         log::warn!(
                             target: "d3d",
-                            "ngx({kind:?}): direct CreateFeature failed ({code:#x}); falling back to MetalFX"
+                            "ngx({kind:?}): direct CreateFeature failed ({code:#x}); {note}"
                         );
-                        (None, 0)
+                        (None, 0, Some(code))
                     }
                 }
             } else {
-                (None, 0)
+                (None, 0, None)
             };
+            if feature_id == NVSDK_NGX_FEATURE_FRAME_GENERATION
+                && hosted_handle == 0
+                && !crate::d3d12::cmdlist::frame_interpolate_enabled()
+            {
+                unsafe { std::ptr::write_unaligned(out_handle, 0) };
+                return hosted_err
+                    .filter(|&c| c != NVSDK_NGX_RESULT_SUCCESS)
+                    .unwrap_or(NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED);
+            }
             let handle = NEXT_NGX_HANDLE.fetch_add(1, Ordering::Relaxed);
             ngx_features().lock().unwrap().insert(
                 handle,
@@ -983,7 +1009,9 @@ pub extern "win64" fn NVSDK_NGX_D3D12_EvaluateFeature(
         let mut f = ngx_features().lock().unwrap();
         f.get_mut(&feature_handle).map(|st| {
             let first = st.first_eval;
-            st.first_eval = false;
+            if st.feature_id != NVSDK_NGX_FEATURE_FRAME_GENERATION {
+                st.first_eval = false;
+            }
             (
                 st.feature_id,
                 st.create_flags,
@@ -1006,6 +1034,11 @@ pub extern "win64" fn NVSDK_NGX_D3D12_EvaluateFeature(
                 crate::dlssg_host::ngx_evaluate_feature_for(kind, cmd_list, h, params, callback)
             };
             if rc == NVSDK_NGX_RESULT_SUCCESS {
+                if first_eval && feature_id == NVSDK_NGX_FEATURE_FRAME_GENERATION {
+                    if let Some(st) = ngx_features().lock().unwrap().get_mut(&feature_handle) {
+                        st.first_eval = false;
+                    }
+                }
                 return rc;
             }
             if kind == crate::dlssg_host::NgxKind::FrameGeneration {
@@ -1057,19 +1090,38 @@ pub extern "win64" fn NVSDK_NGX_D3D12_EvaluateFeature(
         return NVSDK_NGX_RESULT_SUCCESS;
     }
     if feature_id == NVSDK_NGX_FEATURE_FRAME_GENERATION {
-        let eval = ngx_params()
+        if cmd_list == 0 {
+            return NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER;
+        }
+        let Some(desc) = ngx_params()
             .lock()
             .unwrap()
             .get(&params)
-            .and_then(|b| build_frame_interp_desc(b, create_flags, out_size, context_id, first_eval));
-        if let Some(desc) = eval {
-            if cmd_list != 0 {
-                unsafe {
-                    crate::d3d12::cmdlist::frame_interpolate(cmd_list as *mut c_void, desc);
+            .and_then(|b| build_frame_interp_desc(b, create_flags, out_size, context_id, first_eval))
+        else {
+            return NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER;
+        };
+        return match unsafe {
+            crate::d3d12::cmdlist::frame_interpolate(cmd_list as *mut c_void, desc)
+        } {
+            crate::d3d12::cmdlist::FrameInterpolateStatus::Encoded => {
+                if first_eval {
+                    if let Some(st) = ngx_features().lock().unwrap().get_mut(&feature_handle) {
+                        st.first_eval = false;
+                    }
                 }
+                NVSDK_NGX_RESULT_SUCCESS
             }
-        }
-        return NVSDK_NGX_RESULT_SUCCESS;
+            crate::d3d12::cmdlist::FrameInterpolateStatus::InvalidArgs => {
+                NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER
+            }
+            crate::d3d12::cmdlist::FrameInterpolateStatus::Unavailable => {
+                NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED
+            }
+            crate::d3d12::cmdlist::FrameInterpolateStatus::Failed => {
+                NVSDK_NGX_RESULT_FAIL_PLATFORM_ERROR
+            }
+        };
     }
 
     let eval = ngx_params()
@@ -1245,9 +1297,6 @@ mod tests {
             for key in [
                 b"RayReconstruction.Available\0".as_slice(),
                 b"SuperSamplingDenoising.Available\0".as_slice(),
-                b"FrameGeneration.Available\0".as_slice(),
-                b"FrameInterpolation.Available\0".as_slice(),
-                b"DLSSG.Available\0".as_slice(),
                 b"DLSSD.Available\0".as_slice(),
             ] {
                 val = 99;
@@ -1257,6 +1306,39 @@ mod tests {
                 );
                 assert_eq!(val, 1, "key {:?} must be 1 (MetalFX bridge)", CStr::from_bytes_with_nul(key));
             }
+            let expected_fg = i32::from(
+                crate::dlssg_host::is_enabled() || crate::d3d12::cmdlist::frame_interpolate_enabled(),
+            );
+            for key in [
+                b"FrameGeneration.Available\0".as_slice(),
+                b"FrameInterpolation.Available\0".as_slice(),
+                b"DLSSG.Available\0".as_slice(),
+            ] {
+                val = 99;
+                assert_eq!(
+                    ngx_param_get_i(params, key.as_ptr(), &mut val),
+                    NVSDK_NGX_RESULT_SUCCESS
+                );
+                assert_eq!(
+                    val,
+                    expected_fg,
+                    "key {:?} must match frame-generation availability",
+                    CStr::from_bytes_with_nul(key)
+                );
+            }
+            val = 99;
+            assert_eq!(
+                ngx_param_get_i(params, b"FrameInterpolation.FeatureInitResult\0".as_ptr(), &mut val),
+                NVSDK_NGX_RESULT_SUCCESS
+            );
+            assert_eq!(
+                val,
+                if expected_fg == 1 {
+                    NVSDK_NGX_RESULT_SUCCESS
+                } else {
+                    NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED
+                }
+            );
             val = 99;
             assert_eq!(
                 ngx_param_get_i(params, b"DeepDVC.Available\0".as_ptr(), &mut val),
@@ -1413,17 +1495,20 @@ mod tests {
             NVSDK_NGX_RESULT_SUCCESS
         );
         assert_ne!(rr_handle, 0);
-        let mut fg_handle = 0usize;
-        assert_eq!(
-            NVSDK_NGX_D3D12_CreateFeature(
-                0,
-                NVSDK_NGX_FEATURE_FRAME_GENERATION,
-                params,
-                &mut fg_handle
-            ),
-            NVSDK_NGX_RESULT_SUCCESS
+        let mut fg_handle = 0xDEADusize;
+        let fg_rc = NVSDK_NGX_D3D12_CreateFeature(
+            0,
+            NVSDK_NGX_FEATURE_FRAME_GENERATION,
+            params,
+            &mut fg_handle,
         );
-        assert_ne!(fg_handle, 0);
+        if crate::d3d12::cmdlist::frame_interpolate_enabled() {
+            assert_eq!(fg_rc, NVSDK_NGX_RESULT_SUCCESS);
+            assert_ne!(fg_handle, 0);
+        } else {
+            assert_eq!(fg_rc, NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED);
+            assert_eq!(fg_handle, 0);
+        }
 
         unsafe {
             ngx_param_set_ptr(params, b"Color\0".as_ptr(), 0x1000);
@@ -1495,10 +1580,12 @@ mod tests {
             NVSDK_NGX_D3D12_ReleaseFeature(rr_handle),
             NVSDK_NGX_RESULT_SUCCESS
         );
-        assert_eq!(
-            NVSDK_NGX_D3D12_ReleaseFeature(fg_handle),
-            NVSDK_NGX_RESULT_SUCCESS
-        );
+        if fg_handle != 0 {
+            assert_eq!(
+                NVSDK_NGX_D3D12_ReleaseFeature(fg_handle),
+                NVSDK_NGX_RESULT_SUCCESS
+            );
+        }
         assert_eq!(
             NVSDK_NGX_D3D12_DestroyParameters(params),
             NVSDK_NGX_RESULT_SUCCESS
@@ -1673,5 +1760,115 @@ mod tests {
             assert_eq!(param_get_ui(p, "k.ui"), None);
             destroy_raw_params(p);
         }
+    }
+
+    #[test]
+    fn ngx_frame_generation_propagates_invalid_and_unavailable_outcomes() {
+        let mut params = 0usize;
+        assert_eq!(
+            NVSDK_NGX_D3D12_AllocateParameters(&mut params),
+            NVSDK_NGX_RESULT_SUCCESS
+        );
+        let fg_handle = NEXT_NGX_HANDLE.fetch_add(1, Ordering::Relaxed);
+        ngx_features().lock().unwrap().insert(
+            fg_handle,
+            NgxFeatureState {
+                feature_id: NVSDK_NGX_FEATURE_FRAME_GENERATION,
+                out_size: [64, 64],
+                first_eval: true,
+                ..Default::default()
+            },
+        );
+
+        // Readable dummy COM object whose vtable does not match `CommandList` or `Resource`.
+        let foreign_vtbl = [0usize; 4];
+        let mut foreign_obj = foreign_vtbl.as_ptr() as usize;
+        let foreign = (&mut foreign_obj as *mut usize) as usize;
+
+        // Null command list and missing required resources must fail instead of returning success.
+        assert_eq!(
+            NVSDK_NGX_D3D12_EvaluateFeature(0, fg_handle, params, 0),
+            NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER
+        );
+        assert_eq!(
+            NVSDK_NGX_D3D12_EvaluateFeature(foreign, fg_handle, params, 0),
+            NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER
+        );
+        assert_eq!(
+            NVSDK_NGX_D3D12_EvaluateFeature(foreign, fg_handle, 0, 0),
+            NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER
+        );
+
+        unsafe {
+            ngx_param_set_ptr(params, b"Color\0".as_ptr(), foreign);
+            ngx_param_set_ptr(params, b"Output\0".as_ptr(), foreign);
+            ngx_param_set_ptr(params, b"Depth\0".as_ptr(), foreign);
+            ngx_param_set_ptr(params, b"MotionVectors\0".as_ptr(), foreign);
+        }
+        // Foreign command list fails honestly.
+        assert_eq!(
+            NVSDK_NGX_D3D12_EvaluateFeature(foreign, fg_handle, params, 0),
+            NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER
+        );
+
+        unsafe {
+            if let Some((alloc, list)) = crate::d3d12::cmdlist::create_internal_direct_pair() {
+                // `create_internal_direct_pair` returns a closed list; foreign resources also reject.
+                assert_eq!(
+                    crate::d3d12::cmdlist::reset_list(list, alloc),
+                    0
+                );
+                assert_eq!(
+                    NVSDK_NGX_D3D12_EvaluateFeature(list as usize, fg_handle, params, 0),
+                    NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER
+                );
+                if let (Some(color), Some(output), Some(depth), Some(motion)) = (
+                    crate::d3d12::cmdlist::create_fg_output_resource(64, 64, 28),
+                    crate::d3d12::cmdlist::create_fg_output_resource(32, 32, 28),
+                    crate::d3d12::cmdlist::create_fg_output_resource(64, 64, 28),
+                    crate::d3d12::cmdlist::create_fg_output_resource(64, 64, 28),
+                ) {
+                    ngx_param_set_ptr(params, b"Color\0".as_ptr(), color as usize);
+                    ngx_param_set_ptr(params, b"Output\0".as_ptr(), output as usize);
+                    ngx_param_set_ptr(params, b"Depth\0".as_ptr(), depth as usize);
+                    ngx_param_set_ptr(params, b"MotionVectors\0".as_ptr(), motion as usize);
+
+                    // Backend returns `Ok(false)` (either because MetalFX is disabled/unsupported
+                    // or because color 64x64 != output 32x32); must NOT report success.
+                    assert_eq!(
+                        NVSDK_NGX_D3D12_EvaluateFeature(list as usize, fg_handle, params, 0),
+                        NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED
+                    );
+
+                    let _ = crate::d3d12::cmdlist::close_list(list);
+                    assert_eq!(
+                        NVSDK_NGX_D3D12_EvaluateFeature(list as usize, fg_handle, params, 0),
+                        NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER
+                    );
+
+                    crate::d3d12::cs::flush();
+                    crate::d3d12::cmdlist::release_com(motion);
+                    crate::d3d12::cmdlist::release_com(depth);
+                    crate::d3d12::cmdlist::release_com(output);
+                    crate::d3d12::cmdlist::release_com(color);
+                } else {
+                    let _ = crate::d3d12::cmdlist::close_list(list);
+                    crate::d3d12::cs::flush();
+                }
+                crate::d3d12::cmdlist::release_com(list);
+                crate::d3d12::cmdlist::release_com(alloc);
+            }
+        }
+
+        // Failed evaluations must leave `first_eval` set so history is still reset once valid.
+        assert!(ngx_features().lock().unwrap().get(&fg_handle).unwrap().first_eval);
+        assert_eq!(
+            NVSDK_NGX_D3D12_ReleaseFeature(fg_handle),
+            NVSDK_NGX_RESULT_SUCCESS
+        );
+        assert_eq!(
+            NVSDK_NGX_D3D12_DestroyParameters(params),
+            NVSDK_NGX_RESULT_SUCCESS
+        );
     }
 }
