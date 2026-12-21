@@ -4296,7 +4296,7 @@ impl<'f> EmitCtx<'f> {
             "setp" => self.lower_setp(mods, &args, op),
             "set" => self.lower_set(mods, &args, op),
             "bar" => self.lower_bar(mods),
-            "membar" | "fence" => Ok("threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);".into()),
+            "membar" | "fence" => self.lower_membar_fence(base, mods, op),
             "shfl" => self.lower_shfl(mods, &args, op),
             "vote" => self.lower_vote(mods, &args, op),
             "prmt" => self.lower_prmt(mods, &args, op),
@@ -4484,14 +4484,31 @@ impl<'f> EmitCtx<'f> {
             }
             conv
         } else if src_ty.is_float() && dst_ty.is_float() {
-            let rounded = match rnd {
-                "rmi" | "rm" => format!("metal::floor(float({sv}))"),
-                "rpi" | "rp" => format!("metal::ceil(float({sv}))"),
-                "rzi" | "rz" => format!("metal::trunc(float({sv}))"),
-                "rni" => format!("metal::rint(float({sv}))"),
-                _ => format!("({sv})"),
+            // In PTX, `.{rn,rz,rm,rp}i` round to an integer value, whereas
+            // `.{rn,rz,rm,rp}` round to the destination floating-point format.
+            let mut conv = match rnd {
+                "rmi" => format!("{}(metal::floor(float({sv})))", dst_ty.msl_type()),
+                "rpi" => format!("{}(metal::ceil(float({sv})))", dst_ty.msl_type()),
+                "rzi" => format!("{}(metal::trunc(float({sv})))", dst_ty.msl_type()),
+                "rni" => format!("{}(metal::rint(float({sv})))", dst_ty.msl_type()),
+                "" | "rn" => format!("{}({sv})", dst_ty.msl_type()),
+                "rz" | "rm" | "rp" if src_ty.bits() <= dst_ty.bits() => {
+                    format!("{}({sv})", dst_ty.msl_type())
+                }
+                "rz" | "rm" | "rp" if src_ty == ValTy::F32 && dst_ty == ValTy::F16 => {
+                    let mode = match rnd {
+                        "rz" => 0u32,
+                        "rm" => 1u32,
+                        _ => 2u32,
+                    };
+                    format!("ptx_f32_to_f16_dir({sv}, {mode}u)")
+                }
+                _ => {
+                    return Err(format!(
+                        "unsupported float cvt rounding {rnd:?} ({src_ty:?} -> {dst_ty:?})"
+                    ));
+                }
             };
-            let mut conv = format!("{}({rounded})", dst_ty.msl_type());
             if sat {
                 conv = format!("metal::saturate({conv})");
             }
@@ -5301,30 +5318,42 @@ impl<'f> EmitCtx<'f> {
             .find(|m| matches!(*m, "and" | "or" | "xor"));
         let a = self.read_val(arg(args, 1, op)?, ty)?;
         let b = self.read_val(arg(args, 2, op)?, ty)?;
-        let mut cond = if is_f64 {
+        let raw_cond = if is_f64 {
             emit_cmp_f64(cmp, &a, &b, op)?
         } else {
             emit_cmp(cmp, &a, &b, ty, op)?
         };
-        if let Some(bo) = bool_op {
-            let c = self.eval_pred(arg(args, 3, op)?)?;
-            cond = match bo {
-                "and" => format!("(({cond}) && ({c}))"),
-                "or" => format!("(({cond}) || ({c}))"),
-                "xor" => format!("(({cond}) != ({c}))"),
-                _ => unreachable!(),
-            };
-        }
+        let combine = |bo: &str, lhs: &str, rhs: &str| match bo {
+            "and" => format!("(({lhs}) && ({rhs}))"),
+            "or" => format!("(({lhs}) || ({rhs}))"),
+            "xor" => format!("(({lhs}) != ({rhs}))"),
+            _ => unreachable!(),
+        };
         let dst = arg(args, 0, op)?;
         if let Some((p, q)) = dst.split_once('|') {
+            // PTX ISA: t = CmpOp(a, b); p = BoolOp(t, c); q = BoolOp(!t, c).
             let t = self.next_tmp("sp");
-            let mut out = format!("bool {t} = {cond}; ");
-            out.push_str(&self.write_val(p, ValTy::Pred, &t)?);
+            let not_t = format!("!{t}");
+            let (mut out, p_expr, q_expr) = if let Some(bo) = bool_op {
+                let c = self.eval_pred(arg(args, 3, op)?)?;
+                let cv = self.next_tmp("sc");
+                (
+                    format!("bool {t} = {raw_cond}; bool {cv} = {c}; "),
+                    combine(bo, &t, &cv),
+                    combine(bo, &not_t, &cv),
+                )
+            } else {
+                (format!("bool {t} = {raw_cond}; "), t, not_t)
+            };
+            out.push_str(&self.write_val(p, ValTy::Pred, &p_expr)?);
             out.push(' ');
-            out.push_str(&self.write_val(q, ValTy::Pred, &format!("!{t}"))?);
+            out.push_str(&self.write_val(q, ValTy::Pred, &q_expr)?);
             Ok(out)
+        } else if let Some(bo) = bool_op {
+            let c = self.eval_pred(arg(args, 3, op)?)?;
+            self.write_val(dst, ValTy::Pred, &combine(bo, &raw_cond, &c))
         } else {
-            self.write_val(dst, ValTy::Pred, &cond)
+            self.write_val(dst, ValTy::Pred, &raw_cond)
         }
     }
 
@@ -5387,6 +5416,23 @@ impl<'f> EmitCtx<'f> {
         } else {
             Ok("threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);".into())
         }
+    }
+
+    fn lower_membar_fence(&self, base: &str, mods: &[&str], op: &str) -> Result<String, String> {
+        // PTX `membar`/`fence` order accesses of the issuing thread only; never
+        // emit `threadgroup_barrier` (which would deadlock in divergent control flow).
+        let scope = match (base, mods) {
+            ("membar", ["cta"]) | ("fence", ["cta"] | ["sc", "cta"] | ["acq_rel", "cta"]) => {
+                "thread_scope_threadgroup"
+            }
+            ("membar", ["gl"]) | ("fence", ["gpu"] | ["sc", "gpu"] | ["acq_rel", "gpu"]) => {
+                "thread_scope_device"
+            }
+            _ => return Err(format!("unsupported memory fence {op}")),
+        };
+        Ok(format!(
+            "metal::atomic_thread_fence(metal::mem_flags::mem_device | metal::mem_flags::mem_threadgroup | metal::mem_flags::mem_texture, metal::memory_order_seq_cst, metal::{scope});"
+        ))
     }
 
     fn lower_shfl(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
@@ -5869,25 +5915,22 @@ impl<'f> EmitCtx<'f> {
                 None => Ok(format!("(void){call};")),
             };
         }
-        if mods.contains(&"min") && (ty == ValTy::S64 || ty == ValTy::U64) && !is_shared {
-            let mut out = format!(
-                "metal::atomic_min_explicit({}, as_type<uint64_t>({val}), metal::memory_order_relaxed); ",
-                ptr_expr("metal::atomic_ulong")
+        if (mods.contains(&"min") || mods.contains(&"max"))
+            && (ty == ValTy::S64 || ty == ValTy::U64)
+            && !is_shared
+        {
+            let is_signed = ty == ValTy::S64;
+            let is_max = mods.contains(&"max");
+            let call = format!(
+                "ptx_atomic_minmax64_dev(_objs, {addr}, as_type<uint64_t>({val}), {is_signed}, {is_max}, _lane)"
             );
-            if let Some(d) = dst {
-                out.push_str(&self.write_val(d, ty, "0")?);
-            }
-            return Ok(out);
-        }
-        if mods.contains(&"max") && (ty == ValTy::S64 || ty == ValTy::U64) && !is_shared {
-            let mut out = format!(
-                "metal::atomic_max_explicit({}, as_type<uint64_t>({val}), metal::memory_order_relaxed); ",
-                ptr_expr("metal::atomic_ulong")
-            );
-            if let Some(d) = dst {
-                out.push_str(&self.write_val(d, ty, "0")?);
-            }
-            return Ok(out);
+            return match dst {
+                Some(d) => {
+                    let ret = if is_signed { format!("as_type<int64_t>({call})") } else { call };
+                    self.write_val(d, ty, &ret)
+                }
+                None => Ok(format!("(void){call};")),
+            };
         }
         let fn_name = if mods.contains(&"add") {
             "atomic_fetch_add_explicit"
@@ -6636,8 +6679,11 @@ struct CudaSurfSlot {
 struct CudaObjTable {
     device const CudaTexSlot* tex;
     device const CudaSurfSlot* surf;
+    device metal::atomic_uint* atom_locks;
     uint32_t tex_cap;
     uint32_t surf_cap;
+    uint32_t atom_lock_mask;
+    uint32_t _pad;
 };
 
 static inline uint16_t ptx_shl16(uint16_t a, uint32_t s) { return s >= 16u ? uint16_t(0u) : uint16_t(uint32_t(a) << s); }
@@ -6682,6 +6728,25 @@ static inline uint32_t ptx_f2i_u32(float x) {
     if (metal::isnan(x) || x <= 0.0f) return 0u;
     if (x >= 4294967040.0f) return 0xffffffffu;
     return uint32_t(x);
+}
+
+// Directed binary32 -> binary16 conversion (mode: 0=rz, 1=rm, 2=rp).
+static inline half ptx_f32_to_f16_dir(float x, uint32_t mode) {
+    if (metal::isnan(x)) return half(x);
+    half h = half(x);
+    float f = float(h);
+    if (f == x) return h;
+    bool neg = (as_type<uint32_t>(x) >> 31u) != 0u;
+    uint16_t hb = as_type<uint16_t>(h);
+    if ((hb & 0x7fffu) == 0u) hb = neg ? uint16_t(0x8000u) : uint16_t(0u);
+    if (mode == 0u) {
+        if (neg ? (f < x) : (f > x)) hb = uint16_t(hb - 1u);
+    } else if (mode == 1u) {
+        if (f > x) hb = neg ? uint16_t(hb + 1u) : uint16_t(hb - 1u);
+    } else {
+        if (f < x) hb = neg ? uint16_t(hb - 1u) : uint16_t(hb + 1u);
+    }
+    return as_type<half>(hb);
 }
 
 static inline uint32_t ptx_shfl_down(uint32_t a, uint32_t b, uint32_t c, uint lane, thread bool& pval) {
@@ -6993,6 +7058,53 @@ static inline float ptx_atomic_add_f32_dev(device metal::atomic_uint* addr, floa
             return as_type<float>(old);
         }
     }
+}
+
+// Emulate 64-bit signed/unsigned atomic min/max returning the previous value
+// via striped 32-bit device locks (Metal lacks signed or value-returning 64-bit atomics).
+static inline uint64_t ptx_atomic_minmax64_dev(
+    constant CudaObjTable& objs,
+    uint64_t addr,
+    uint64_t val,
+    bool is_signed,
+    bool is_max,
+    uint lane)
+{
+    uint32_t idx = uint32_t((addr >> 3u) ^ (addr >> 17u)) & objs.atom_lock_mask;
+    device metal::atomic_uint* lock = objs.atom_locks + idx;
+    device metal::atomic_uint* lo = (device metal::atomic_uint*)(uintptr_t)addr;
+    device metal::atomic_uint* hi = lo + 1;
+    uint64_t old = 0ull;
+    bool done = false;
+    while (!done) {
+        // Serialize acquisition to one active unfinished lane per SIMDgroup so
+        // SIMT lockstep never starves the lock holder on divergent reconvergence.
+        uint32_t mask = uint32_t(metal::simd_vote::vote_t(metal::simd_ballot(true)));
+        if (lane == metal::ctz(mask)) {
+            if (metal::atomic_load_explicit(lock, metal::memory_order_relaxed) == 0u) {
+                uint32_t expected = 0u;
+                if (metal::atomic_compare_exchange_weak_explicit(
+                        lock, &expected, 1u,
+                        metal::memory_order_relaxed, metal::memory_order_relaxed)) {
+                    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+                    uint32_t l = metal::atomic_load_explicit(lo, metal::memory_order_relaxed);
+                    uint32_t u = metal::atomic_load_explicit(hi, metal::memory_order_relaxed);
+                    old = uint64_t(l) | (uint64_t(u) << 32u);
+                    bool take = is_signed
+                        ? (is_max ? (int64_t(val) > int64_t(old)) : (int64_t(val) < int64_t(old)))
+                        : (is_max ? (val > old) : (val < old));
+                    if (take) {
+                        metal::atomic_store_explicit(lo, uint32_t(val), metal::memory_order_relaxed);
+                        metal::atomic_store_explicit(hi, uint32_t(val >> 32u), metal::memory_order_relaxed);
+                    }
+                    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+                    metal::atomic_store_explicit(lock, 0u, metal::memory_order_relaxed);
+                    done = true;
+                }
+            }
+        }
+    }
+    return old;
 }
 
 static inline uint32_t ptx_prmt_b32(uint32_t a, uint32_t b, uint32_t sel, uint32_t mode) {

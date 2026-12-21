@@ -29,10 +29,14 @@ use super::pipeline::{compute_pipeline_from_function_tg, MtlComputePipeline};
 use super::resource::MtlBuffer;
 
 /// Bump whenever `ptx.rs` codegen changes so on-disk PSO archives stay fresh.
-pub(crate) const TRANSLATOR_VERSION: &str = "v6";
+pub(crate) const TRANSLATOR_VERSION: &str = "v7";
 
 const MAX_TEX_SLOTS: usize = 8192;
 const MAX_SURF_SLOTS: usize = 4096;
+/// Number of striped 32-bit device locks backing emulated 64-bit `atom`/`red`
+/// `min`/`max` (Metal has no signed 64-bit or value-returning 64-bit atomics).
+/// Must be a power of two.
+const ATOM_LOCK_COUNT: usize = 16384;
 const PARAM_ALIGN: usize = 256;
 /// Maximum total `device` scratch bytes allocated for a single dispatch whose
 /// shared memory spilled beyond Apple Silicon's 32 KiB on-chip `threadgroup` SRAM.
@@ -109,8 +113,11 @@ impl CompiledCubin {
 struct CudaObjTableHeader {
     tex_va: u64,
     surf_va: u64,
+    atom_locks_va: u64,
     tex_cap: u32,
     surf_cap: u32,
+    atom_lock_mask: u32,
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -130,7 +137,7 @@ struct CudaSurfSlot {
     fmt: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<CudaObjTableHeader>() == 24);
+const _: () = assert!(std::mem::size_of::<CudaObjTableHeader>() == 40);
 const _: () = assert!(std::mem::size_of::<CudaTexSlot>() == 24);
 const _: () = assert!(std::mem::size_of::<CudaSurfSlot>() == 16);
 
@@ -141,6 +148,7 @@ const TABLE_TOTAL_BYTES: usize = SURF_OFFSET + MAX_SURF_SLOTS * std::mem::size_o
 
 struct ObjTable {
     buf: Retained<MtlBuffer>,
+    _atom_locks_buf: Retained<MtlBuffer>,
     gpu_va: u64,
     cpu: *mut u8,
     default_sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
@@ -165,12 +173,26 @@ impl ObjTable {
         unsafe {
             std::ptr::write_bytes(cpu, 0, TABLE_TOTAL_BYTES);
         }
+        let atom_locks_bytes = ATOM_LOCK_COUNT * std::mem::size_of::<u32>();
+        let atom_locks_buf = d
+            .dev
+            .newBufferWithLength_options(atom_locks_bytes, MTLResourceOptions::StorageModeShared)
+            .ok_or("cubin: failed to allocate atomic64 lock buffer")?;
+        atom_locks_buf.setLabel(Some(&NSString::from_str("port cubin atomic64 locks")));
+        unsafe {
+            std::ptr::write_bytes(atom_locks_buf.contents().as_ptr() as *mut u8, 0, atom_locks_bytes);
+        }
+        d.add_resident(ProtocolObject::from_ref(&*atom_locks_buf));
+
         let gpu_va = buf.gpuAddress();
         let hdr = CudaObjTableHeader {
             tex_va: gpu_va + TEX_OFFSET as u64,
             surf_va: gpu_va + SURF_OFFSET as u64,
+            atom_locks_va: atom_locks_buf.gpuAddress(),
             tex_cap: MAX_TEX_SLOTS as u32,
             surf_cap: MAX_SURF_SLOTS as u32,
+            atom_lock_mask: (ATOM_LOCK_COUNT - 1) as u32,
+            _pad: 0,
         };
         unsafe {
             std::ptr::write_unaligned(cpu as *mut CudaObjTableHeader, hdr);
@@ -194,6 +216,7 @@ impl ObjTable {
 
         Ok(Self {
             buf,
+            _atom_locks_buf: atom_locks_buf,
             gpu_va,
             cpu,
             default_sampler,
@@ -2832,5 +2855,309 @@ DONE:
         for (i, &(exp, label)) in expected.iter().enumerate() {
             assert_eq!(got[i], exp, "f64 {label}: got={:#018x} exp={:#018x}", got[i], exp);
         }
+    }
+
+    #[test]
+    fn gpu_ptx_cvt_directed_and_dual_setp() {
+        let Some(d) = crate::metal::device() else {
+            return;
+        };
+        let inputs: [f32; 8] = [
+            1.5,                        // 0: exact half
+            1.0 + f32::powi(2.0, -12),  // 1: between 1.0h (0x3c00) and 0x3c01
+            -(1.0 + f32::powi(2.0, -12)), // 2: between -0x3c01 (0xbc01) and -1.0h (0xbc00)
+            100000.0,                   // 3: > half::MAX (0x7bff)
+            -100000.0,                  // 4: < -half::MAX (0xfbff)
+            1e-10,                      // 5: tiny positive (0x0000 / 0x0001)
+            -1e-10,                     // 6: tiny negative (0x8000 / 0x8001)
+            -1.5,                       // 7: exact negative half
+        ];
+        let in_buf = d
+            .dev
+            .newBufferWithLength_options(inputs.len() * 4, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                inputs.as_ptr() as *const u8,
+                in_buf.contents().as_ptr() as *mut u8,
+                inputs.len() * 4,
+            );
+        }
+        d.add_resident(ProtocolObject::from_ref(&*in_buf));
+
+        let ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_cvt_setp(.param .u64 out_ptr, .param .u64 in_ptr) {
+    .reg .pred %p<12>;
+    .reg .b16 %rs<16>;
+    .reg .u32 %r<8>;
+    .reg .f32 %f<10>;
+    .reg .u64 %rd<4>;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u64 %rd1, [in_ptr];
+    ld.global.f32 %f0, [%rd1+0];
+    ld.global.f32 %f1, [%rd1+4];
+    ld.global.f32 %f2, [%rd1+8];
+    ld.global.f32 %f3, [%rd1+12];
+    ld.global.f32 %f4, [%rd1+16];
+    ld.global.f32 %f5, [%rd1+20];
+    ld.global.f32 %f6, [%rd1+24];
+    ld.global.f32 %f7, [%rd1+28];
+
+    // Directed float-to-float cvt preserves fractions (unlike rzi/rmi/rpi).
+    cvt.rz.f16.f32 %rs0, %f0;   // 1.5 -> 0x3e00
+    cvt.rzi.f16.f32 %rs1, %f0;  // 1.5 -> 1.0 (0x3c00)
+    cvt.rz.f16.f32 %rs2, %f1;   // 1+2^-12 -> 0x3c00
+    cvt.rp.f16.f32 %rs3, %f1;   // 1+2^-12 -> 0x3c01
+    cvt.rm.f16.f32 %rs4, %f2;   // -(1+2^-12) -> 0xbc01
+    cvt.rz.f16.f32 %rs5, %f2;   // -(1+2^-12) -> 0xbc00
+    cvt.rz.f16.f32 %rs6, %f3;   // 100000 -> 0x7bff
+    cvt.rp.f16.f32 %rs7, %f3;   // 100000 -> 0x7c00 (+inf)
+    cvt.rz.f16.f32 %rs8, %f4;   // -100000 -> 0xfbff
+    cvt.rm.f16.f32 %rs9, %f4;   // -100000 -> 0xfc00 (-inf)
+    cvt.rp.f16.f32 %rs10, %f5;  // 1e-10 -> 0x0001
+    cvt.rm.f16.f32 %rs11, %f6;  // -1e-10 -> 0x8001
+    cvt.rz.f16.f32 %rs12, %f6;  // -1e-10 -> 0x8000 (-0.0)
+    cvt.rm.f16.f32 %rs13, %f7;  // -1.5 -> 0xbe00
+    cvt.rmi.f16.f32 %rs14, %f7; // -1.5 -> -2.0 (0xc000)
+
+    st.global.u16 [%rd0+0], %rs0;
+    st.global.u16 [%rd0+2], %rs1;
+    st.global.u16 [%rd0+4], %rs2;
+    st.global.u16 [%rd0+6], %rs3;
+    st.global.u16 [%rd0+8], %rs4;
+    st.global.u16 [%rd0+10], %rs5;
+    st.global.u16 [%rd0+12], %rs6;
+    st.global.u16 [%rd0+14], %rs7;
+    st.global.u16 [%rd0+16], %rs8;
+    st.global.u16 [%rd0+18], %rs9;
+    st.global.u16 [%rd0+20], %rs10;
+    st.global.u16 [%rd0+22], %rs11;
+    st.global.u16 [%rd0+24], %rs12;
+    st.global.u16 [%rd0+26], %rs13;
+    st.global.u16 [%rd0+28], %rs14;
+
+    // Same-width cvt.rz.f32.f32 preserves 1.5.
+    cvt.rz.f32.f32 %f8, %f0;
+    st.global.f32 [%rd0+32], %f8;
+
+    // Dual-destination setp with BoolOp: p = op(t, c), q = op(!t, c).
+    setp.eq.u32 %p0, 0, 1; // c_false = false
+    setp.eq.u32 %p1, 1, 1; // c_true = true
+    setp.eq.and.u32 %p2|%p3, 1, 1, %p0; // (true&&false, false&&false) = (0, 0)
+    setp.eq.and.u32 %p4|%p5, 1, 1, %p1; // (true&&true, false&&true)   = (1, 0)
+    setp.eq.or.u32  %p6|%p7, 1, 1, %p1; // (true||true, false||true)   = (1, 1)
+    setp.eq.or.u32  %p8|%p9, 1, 2, %p0; // (false||false, true||false) = (0, 1)
+    mov.u32 %r0, 0;
+    selp.u32 %r1, 1, 0, %p2;   or.b32 %r0, %r0, %r1;
+    selp.u32 %r1, 2, 0, %p3;   or.b32 %r0, %r0, %r1;
+    selp.u32 %r1, 4, 0, %p4;   or.b32 %r0, %r0, %r1;
+    selp.u32 %r1, 8, 0, %p5;   or.b32 %r0, %r0, %r1;
+    selp.u32 %r1, 16, 0, %p6;  or.b32 %r0, %r0, %r1;
+    selp.u32 %r1, 32, 0, %p7;  or.b32 %r0, %r0, %r1;
+    selp.u32 %r1, 64, 0, %p8;  or.b32 %r0, %r0, %r1;
+    selp.u32 %r1, 128, 0, %p9; or.b32 %r0, %r0, %r1;
+    st.global.u32 [%rd0+36], %r0;
+    ret;
+}
+"#;
+        let out = run_ptx_buf(ptx, "test_cvt_setp", [1, 1, 1], [1, 1, 1], 40, &in_buf.gpuAddress().to_le_bytes());
+        let h: Vec<u16> = out[..30].chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(
+            h,
+            [
+                0x3e00, 0x3c00, 0x3c00, 0x3c01, 0xbc01, 0xbc00, 0x7bff, 0x7c00,
+                0xfbff, 0xfc00, 0x0001, 0x8001, 0x8000, 0xbe00, 0xc000,
+            ],
+            "directed float cvt bits: {h:04x?}"
+        );
+        let f8 = f32::from_le_bytes(out[32..36].try_into().unwrap());
+        assert_eq!(f8, 1.5, "cvt.rz.f32.f32 preserves 1.5");
+        let mask = u32::from_le_bytes(out[36..40].try_into().unwrap());
+        assert_eq!(mask, 0b1011_0100, "dual setp BoolOp mask: got={mask:#010b}");
+    }
+
+    #[test]
+    fn gpu_ptx_atom_minmax64_signed_and_return() {
+        let Some(d) = crate::metal::device() else {
+            return;
+        };
+        // Sequential signed/unsigned min/max + return values + red.
+        let ptx_seq = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_atom64_seq(.param .u64 out_ptr) {
+    .reg .u64 %rd<16>;
+    .reg .s64 %sd<16>;
+    ld.param.u64 %rd0, [out_ptr];
+    // cells at [0..32): s_min, s_max, u_min, u_max
+    mov.s64 %sd0, 5;
+    st.global.s64 [%rd0+0], %sd0;
+    mov.s64 %sd0, -5;
+    st.global.s64 [%rd0+8], %sd0;
+    mov.u64 %rd1, 5;
+    st.global.u64 [%rd0+16], %rd1;
+    st.global.u64 [%rd0+24], %rd1;
+
+    atom.global.min.s64 %sd1, [%rd0+0], 3;   // old=5, mem=3
+    atom.global.min.s64 %sd2, [%rd0+0], -1;  // old=3, mem=-1
+    atom.global.min.s64 %sd3, [%rd0+0], 2;   // old=-1, mem=-1
+    red.global.min.s64  [%rd0+0], -100;      // mem=-100
+    atom.global.max.s64 %sd4, [%rd0+8], -10; // old=-5, mem=-5
+    atom.global.max.s64 %sd5, [%rd0+8], 1;   // old=-5, mem=1
+    red.global.max.s64  [%rd0+8], 42;        // mem=42
+    atom.global.min.u64 %rd2, [%rd0+16], 0xffffffffffffffff; // old=5, mem=5
+    atom.global.min.u64 %rd3, [%rd0+16], 3;                  // old=5, mem=3
+    atom.global.max.u64 %rd4, [%rd0+24], 0xffffffffffffffff; // old=5, mem=u64::MAX
+    atom.global.max.u64 %rd5, [%rd0+24], 10;                 // old=u64::MAX, mem=u64::MAX
+
+    st.global.s64 [%rd0+32], %sd1;
+    st.global.s64 [%rd0+40], %sd2;
+    st.global.s64 [%rd0+48], %sd3;
+    st.global.s64 [%rd0+56], %sd4;
+    st.global.s64 [%rd0+64], %sd5;
+    st.global.u64 [%rd0+72], %rd2;
+    st.global.u64 [%rd0+80], %rd3;
+    st.global.u64 [%rd0+88], %rd4;
+    st.global.u64 [%rd0+96], %rd5;
+    ret;
+}
+"#;
+        let out = run_ptx_buf(ptx_seq, "test_atom64_seq", [1, 1, 1], [1, 1, 1], 104, &[]);
+        let u = |i: usize| u64::from_le_bytes(out[i * 8..i * 8 + 8].try_into().unwrap());
+        assert_eq!(u(0) as i64, -100, "s_min final");
+        assert_eq!(u(1) as i64, 42, "s_max final");
+        assert_eq!(u(2), 3, "u_min final");
+        assert_eq!(u(3), u64::MAX, "u_max final");
+        assert_eq!(u(4) as i64, 5, "s_min old 1");
+        assert_eq!(u(5) as i64, 3, "s_min old 2");
+        assert_eq!(u(6) as i64, -1, "s_min old 3");
+        assert_eq!(u(7) as i64, -5, "s_max old 1");
+        assert_eq!(u(8) as i64, -5, "s_max old 2");
+        assert_eq!(u(9), 5, "u_min old 1");
+        assert_eq!(u(10), 5, "u_min old 2");
+        assert_eq!(u(11), 5, "u_max old 1");
+        assert_eq!(u(12), u64::MAX, "u_max old 2");
+
+        // Contended 64x64=4096-thread signed min on a single 64-bit cell with
+        // paired (hi, lo) words where lo == hi ^ 0xa5a5_5a5a to catch any tearing.
+        const GROUPS: u32 = 64;
+        const THREADS: u32 = 64;
+        const N: usize = (GROUPS * THREADS) as usize;
+        let buf = d
+            .dev
+            .newBufferWithLength_options((N + 1) * 8, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        let init_hi: u32 = 0x0001_0000;
+        let init_val: u64 = ((init_hi as u64) << 32) | ((init_hi ^ 0xa5a5_5a5a) as u64);
+        unsafe {
+            std::ptr::write_bytes(buf.contents().as_ptr() as *mut u8, 0, (N + 1) * 8);
+            std::ptr::write_unaligned(buf.contents().as_ptr() as *mut u64, init_val);
+        }
+        d.add_resident(ProtocolObject::from_ref(&*buf));
+        let ptx_race = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_atom64_race(.param .u64 p) {
+    .reg .u32 %r<6>;
+    .reg .u64 %rd<6>;
+    .reg .s64 %sd<2>;
+    ld.param.u64 %rd0, [p];
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    // Signed hi in [-2048, +2047], lo = hi ^ 0xa5a55a5a.
+    sub.s32 %r4, %r3, 2048;
+    xor.b32 %r5, %r4, 0xa5a55a5a;
+    cvt.u64.u32 %rd1, %r4;
+    shl.b64 %rd1, %rd1, 32;
+    cvt.u64.u32 %rd2, %r5;
+    or.b64 %rd1, %rd1, %rd2;
+    atom.global.min.s64 %sd0, [%rd0], %rd1;
+    add.u32 %r3, %r3, 1;
+    cvt.u64.u32 %rd3, %r3;
+    shl.b64 %rd3, %rd3, 3;
+    add.u64 %rd3, %rd0, %rd3;
+    st.global.s64 [%rd3], %sd0;
+    ret;
+}
+"#;
+        let h = create_shader(ptx_race.as_bytes(), [THREADS, 1, 1], Some("test_atom64_race"), 0).unwrap();
+        let q = Queue::new(ListType::Direct, "atom64 race q").unwrap();
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut cl = CommandList::new(ListType::Direct).unwrap();
+        cl.begin(&alloc).unwrap();
+        cl.launch_cubin(h, [GROUPS, 1, 1], &buf.gpuAddress().to_le_bytes()).unwrap();
+        cl.close().unwrap();
+        q.execute_command_lists(&mut [&mut cl]);
+        q.wait_idle();
+        let ptr = buf.contents().as_ptr() as *const u64;
+        let final_v = unsafe { std::ptr::read_unaligned(ptr) };
+        let exp_hi = (-2048i32) as u32;
+        let exp_v = ((exp_hi as u64) << 32) | ((exp_hi ^ 0xa5a5_5a5a) as u64);
+        assert_eq!(final_v, exp_v, "contended s_min final: got={final_v:#018x} exp={exp_v:#018x}");
+        let mut saw_init = false;
+        for i in 1..=N {
+            let v = unsafe { std::ptr::read_unaligned(ptr.add(i)) };
+            let hi = (v >> 32) as u32;
+            let lo = v as u32;
+            assert_eq!(lo, hi ^ 0xa5a5_5a5a, "torn 64-bit old value at thread {}: {v:#018x}", i - 1);
+            if v == init_val {
+                saw_init = true;
+            }
+        }
+        assert!(saw_init, "at least one contending thread must observe initial value");
+        destroy_shader(h);
+    }
+
+    #[test]
+    fn gpu_ptx_membar_fence_divergent() {
+        let ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_fence(.param .u64 out_ptr) {
+    .reg .pred %p<2>;
+    .reg .u32 %r<2>;
+    .reg .u64 %rd<2>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %r0, %tid.x;
+    setp.eq.u32 %p0, %r0, 0;
+    @!%p0 bra skip;
+    mov.u32 %r1, 0x12345678;
+    st.global.u32 [%rd0], %r1;
+    membar.cta;
+    membar.gl;
+    fence.sc.cta;
+    fence.acq_rel.gpu;
+skip:
+    ret;
+}
+"#;
+        let tk = ptx::translate_entry_with_opts(ptx, Some("test_fence"), &ptx::TranslateOpts::default()).unwrap();
+        let body = tk.msl.split_once("kernel void ").expect("kernel void").1;
+        assert!(!body.contains("threadgroup_barrier"), "membar/fence must not emit threadgroup_barrier");
+        assert_eq!(body.matches("atomic_thread_fence(").count(), 4);
+        assert_eq!(body.matches("thread_scope_threadgroup").count(), 2);
+        assert_eq!(body.matches("thread_scope_device").count(), 2);
+        for bad in ["membar.sys;", "fence.sc.sys;", "fence.sc.cluster;", "fence.proxy.alias;"] {
+            let bp = format!(
+                ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() {{ {bad} ret; }}\n"
+            );
+            assert!(
+                ptx::translate_entry_with_opts(&bp, Some("e"), &ptx::TranslateOpts::default()).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+        if crate::metal::device().is_none() {
+            return;
+        }
+        let out = run_ptx_buf(ptx, "test_fence", [1, 1, 1], [32, 1, 1], 4, &[]);
+        assert_eq!(u32::from_le_bytes(out.try_into().unwrap()), 0x1234_5678);
     }
 }
