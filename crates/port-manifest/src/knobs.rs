@@ -2094,6 +2094,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal"],
     },
     KnobSpec {
+        name: "PORT_CUBIN_NAX",
+        aliases: &[],
+        kind: KnobType::Enum(&["", "auto", "0", "1", "off", "on", "false", "true"]),
+        default: "auto",
+        description: "Lower PTX mma.sync.aligned.m16n8k16 FP16 operations to Metal Performance Primitives matmul2d (Apple GPU Neural Accelerators / NAX): auto (default, enabled on Apple10+ M5/A19/M6/A20 Pro+, simdgroup_half8x8 on Apple7-9), 1 (force MPP matmul2d), or 0 (force simdgroup_half8x8).",
+        affects_aot_key: false,
+        crates: &["d3d12-metal"],
+    },
+    KnobSpec {
         name: "PORT_CV_REQUEUE",
         aliases: &[],
         kind: KnobType::Bool,

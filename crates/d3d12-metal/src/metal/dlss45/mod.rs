@@ -656,7 +656,7 @@ impl Kernels {
     fn resolve_precision(&self, req: Precision) -> Result<Precision, String> {
         match req {
             Precision::Auto => {
-                let prefer_fp8 = super::device().is_some_and(|d| d.apple10);
+                let prefer_fp8 = super::device().is_some_and(|d| d.has_neural_accelerators());
                 if prefer_fp8 && self.fast.is_ok() {
                     Ok(Precision::Fast)
                 } else if self.half.is_ok() {

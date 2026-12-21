@@ -51,6 +51,8 @@ pub struct CompiledCubin {
     pub uses_threadgroup_param: bool,
     pub uses_device_shared: bool,
     pub uses_smem_info: bool,
+    pub uses_nax_mma: bool,
+    pub mma_tg_bytes: usize,
     pub local_bytes: usize,
     pub arch: u32,
     pso: Retained<MtlComputePipeline>,
@@ -219,6 +221,7 @@ struct CacheKey {
     entry: String,
     block: [u32; 3],
     force_device_shared: bool,
+    use_nax_mma: bool,
 }
 
 struct Runtime {
@@ -261,6 +264,20 @@ fn dump_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Resolve whether `mma.sync.aligned.m16n8k16` FP16 ops should lower to Metal
+/// Performance Primitives `mpp::tensor_ops::matmul2d` (driving per-core GPU
+/// Neural Accelerators / NAX on `Apple10`+ GPUs: M5 / A19 / M6 / A20 Pro+).
+pub fn nax_mma_enabled() -> bool {
+    if let Ok(raw) = std::env::var("PORT_CUBIN_NAX") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => return true,
+            "0" | "false" | "off" | "no" => return false,
+            _ => {}
+        }
+    }
+    super::device().is_some_and(|d| d.has_neural_accelerators())
+}
+
 /// Compile MSL source into a Metal library with `Safe`/`Precise` IEEE math.
 pub fn compile_msl(msl: &str, label: &str) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, String> {
     let d = super::device().ok_or("cubin: no Metal device")?;
@@ -275,9 +292,15 @@ pub fn compile_msl(msl: &str, label: &str) -> Result<Retained<ProtocolObject<dyn
             .newLibraryWithSource_options_error(&NSString::from_str(msl), Some(&opts))
             .map_err(|e| format!("cubin: compile {label}: {e}"))
     };
-    try_ver(Some(MTLLanguageVersion::Version4_0))
-        .or_else(|_| try_ver(Some(dxil_metal::pso_cache::LANGUAGE_VERSION_4_1)))
-        .or_else(|_| try_ver(None))
+    if d.has_neural_accelerators() || msl.contains("mpp::tensor_ops") {
+        try_ver(Some(dxil_metal::pso_cache::LANGUAGE_VERSION_4_1))
+            .or_else(|_| try_ver(Some(MTLLanguageVersion::Version4_0)))
+            .or_else(|_| try_ver(None))
+    } else {
+        try_ver(Some(MTLLanguageVersion::Version4_0))
+            .or_else(|_| try_ver(Some(dxil_metal::pso_cache::LANGUAGE_VERSION_4_1)))
+            .or_else(|_| try_ver(None))
+    }
 }
 
 /// Compile a single PTX entry (from a fatbin or plain PTX blob) without registering
@@ -287,7 +310,7 @@ pub fn compile_blob(
     entry_name: Option<&str>,
     block: [u32; 3],
 ) -> Result<(Arc<CompiledCubin>, ptx::TranslatedKernel), String> {
-    compile_blob_with_opts(blob, entry_name, block, false)
+    compile_blob_with_opts(blob, entry_name, block, false, nax_mma_enabled())
 }
 
 fn compile_blob_with_opts(
@@ -295,11 +318,13 @@ fn compile_blob_with_opts(
     entry_name: Option<&str>,
     block: [u32; 3],
     force_device_shared: bool,
+    use_nax_mma: bool,
 ) -> Result<(Arc<CompiledCubin>, ptx::TranslatedKernel), String> {
     let bx = block[0].max(1);
     let by = block[1].max(1);
     let bz = block[2].max(1);
     let norm_block = [bx, by, bz];
+    let block_warps = (bx.saturating_mul(by).saturating_mul(bz)).div_ceil(32).max(1) as usize;
     let ptx_entry = fatbin::select_ptx(blob, entry_name)?;
     // If a multi-member fatbin holds sibling same-arch PTX units, make their
     // `.func` definitions available for cross-unit calls.
@@ -313,13 +338,19 @@ fn compile_blob_with_opts(
     } else {
         Vec::new()
     };
-    let translated =
-        ptx::translate_entry_with_opts(&ptx_entry.ptx, entry_name, force_device_shared, &siblings)?;
+    let topts = ptx::TranslateOpts {
+        force_device_shared,
+        extra_func_ptx: &siblings,
+        use_nax_mma,
+        block_warps,
+    };
+    let translated = ptx::translate_entry_with_opts(&ptx_entry.ptx, entry_name, &topts)?;
     if let Some(dir) = dump_dir() {
         let _ = std::fs::create_dir_all(&dir);
         let h = fatbin::fnv1a_64(blob);
-        let suffix = if translated.uses_device_shared { "_devsmem" } else { "" };
-        let fname = format!("{h:016x}_{}{suffix}.metal", translated.entry_name);
+        let s_dev = if translated.uses_device_shared { "_devsmem" } else { "" };
+        let s_nax = if translated.uses_nax_mma { "_nax" } else { "" };
+        let fname = format!("{h:016x}_{}{s_dev}{s_nax}.metal", translated.entry_name);
         let _ = std::fs::write(dir.join(fname), &translated.msl);
     }
     let label = format!("{} (sm_{}, {}x{}x{})", translated.entry_name, ptx_entry.arch, bx, by, bz);
@@ -335,6 +366,8 @@ fn compile_blob_with_opts(
         uses_threadgroup_param: translated.uses_dynamic_shared,
         uses_device_shared: translated.uses_device_shared,
         uses_smem_info: translated.uses_smem_info,
+        uses_nax_mma: translated.uses_nax_mma,
+        mma_tg_bytes: translated.mma_tg_bytes,
         local_bytes: translated.local_bytes,
         arch: ptx_entry.arch,
         pso,
@@ -354,21 +387,24 @@ fn get_or_compile_shader(
     hash: u128,
     norm_block: [u32; 3],
     force_device_shared: bool,
+    use_nax_mma: bool,
 ) -> Result<Arc<CompiledCubin>, String> {
     let key = CacheKey {
         hash,
         entry: name_key.to_string(),
         block: norm_block,
         force_device_shared,
+        use_nax_mma,
     };
     if let Some(s) = runtime().lock().unwrap().pso_cache.get(&key).cloned() {
         return Ok(s);
     }
-    let (compiled, _) = compile_blob_with_opts(blob, entry_name, norm_block, force_device_shared)?;
+    let (compiled, _) =
+        compile_blob_with_opts(blob, entry_name, norm_block, force_device_shared, use_nax_mma)?;
     if compiled.uses_device_shared {
         log::info!(
             target: "d3d",
-            "cubin: {} (sm_{}, {}x{}x{}) spills .shared (static={}B, dyn_off={}B) to per-dispatch device scratch (>32 KiB SRAM)",
+            "cubin: {} (sm_{}, {}x{}x{}) spills .shared (static={}B, dyn_off={}B, nax={}, mma_tg={}B) to per-dispatch device scratch (>32 KiB SRAM)",
             compiled.entry_name,
             compiled.arch,
             norm_block[0],
@@ -376,11 +412,13 @@ fn get_or_compile_shader(
             norm_block[2],
             compiled.shared_bytes,
             compiled.dyn_shared_offset,
+            compiled.uses_nax_mma,
+            compiled.mma_tg_bytes,
         );
     } else {
         log::debug!(
             target: "d3d",
-            "cubin: compiled {} (sm_{}, block={}x{}x{}, params={}B, smem={}B, dyn_off={}B, lmem={}B)",
+            "cubin: compiled {} (sm_{}, block={}x{}x{}, params={}B, smem={}B, dyn_off={}B, lmem={}B, nax={}, mma_tg={}B)",
             compiled.entry_name,
             compiled.arch,
             norm_block[0],
@@ -390,6 +428,8 @@ fn get_or_compile_shader(
             compiled.shared_bytes,
             compiled.dyn_shared_offset,
             compiled.local_bytes,
+            compiled.uses_nax_mma,
+            compiled.mma_tg_bytes,
         );
     }
     let mut rt = runtime().lock().unwrap();
@@ -416,8 +456,16 @@ pub fn create_shader(
     let name_key = entry_name.unwrap_or("").to_string();
     let hash = fatbin::fnv1a_128(blob, &format!("{TRANSLATOR_VERSION}:{name_key}"));
     let initial_spill = (dyn_shared_bytes as usize) > max_tg;
-    let mut shader =
-        get_or_compile_shader(blob, entry_name, &name_key, hash, norm_block, initial_spill)?;
+    let want_nax = nax_mma_enabled();
+    let mut shader = get_or_compile_shader(
+        blob,
+        entry_name,
+        &name_key,
+        hash,
+        norm_block,
+        initial_spill,
+        want_nax,
+    )?;
     let base_smem = if shader.uses_threadgroup_param || shader.dyn_shared_offset > 0 {
         shader.dyn_shared_offset
     } else {
@@ -434,7 +482,30 @@ pub fn create_shader(
         ));
     }
     if !shader.uses_device_shared && total_smem > max_tg {
-        shader = get_or_compile_shader(blob, entry_name, &name_key, hash, norm_block, true)?;
+        shader = get_or_compile_shader(
+            blob,
+            entry_name,
+            &name_key,
+            hash,
+            norm_block,
+            true,
+            want_nax,
+        )?;
+    } else if !shader.uses_device_shared
+        && shader.uses_nax_mma
+        && total_smem.saturating_add(shader.mma_tg_bytes) > max_tg
+    {
+        // Dynamic shared memory fits in on-chip SRAM without the NAX staging tile;
+        // prefer keeping `.shared` in SRAM via `simdgroup_half8x8` over spilling it.
+        shader = get_or_compile_shader(
+            blob,
+            entry_name,
+            &name_key,
+            hash,
+            norm_block,
+            false,
+            false,
+        )?;
     }
     let mut rt = runtime().lock().unwrap();
     let h = rt.next_handle;
@@ -679,15 +750,40 @@ pub fn audit_dll(dll_path: &Path, compile: bool) -> Result<DllAuditReport, Strin
                 Vec::new()
             };
             let names = ptx::list_entries(&pe.ptx);
+            let use_nax_mma = nax_mma_enabled();
             for nm in names {
                 rep.entries_total += 1;
-                match ptx::translate_entry_with_opts(&pe.ptx, Some(&nm), false, &siblings) {
-                    Ok(tk) => {
+                let mut topts = ptx::TranslateOpts {
+                    force_device_shared: false,
+                    extra_func_ptx: &siblings,
+                    use_nax_mma,
+                    block_warps: 1,
+                };
+                match ptx::translate_entry_with_opts(&pe.ptx, Some(&nm), &topts).and_then(|tk| {
+                    let block = tk.max_threads.unwrap_or([32, 1, 1]);
+                    let block = [block[0].min(1024), block[1].min(1024), block[2].min(64)];
+                    let warps = (block[0].saturating_mul(block[1]).saturating_mul(block[2]))
+                        .div_ceil(32)
+                        .max(1) as usize;
+                    let tk = if warps > 1 && tk.uses_nax_mma {
+                        topts.block_warps = warps;
+                        ptx::translate_entry_with_opts(&pe.ptx, Some(&nm), &topts)?
+                    } else {
+                        tk
+                    };
+                    Ok((tk, block))
+                }) {
+                    Ok((tk, block)) => {
                         rep.translated_ok += 1;
+                        if let Some(dir) = dump_dir() {
+                            let _ = std::fs::create_dir_all(&dir);
+                            let s_dev = if tk.uses_device_shared { "_devsmem" } else { "" };
+                            let s_nax = if tk.uses_nax_mma { "_nax" } else { "" };
+                            let fname = format!("fb{idx}_{}{s_dev}{s_nax}.metal", tk.entry_name);
+                            let _ = std::fs::write(dir.join(fname), &tk.msl);
+                        }
                         if compile {
                             let label = format!("fb[{idx}]@{off:#x}:sm_{}:{nm}", pe.arch);
-                            let block = tk.max_threads.unwrap_or([32, 1, 1]);
-                            let block = [block[0].min(1024), block[1].min(1024), block[2].min(64)];
                             match compile_msl(&tk.msl, &label).and_then(|lib| {
                                 compute_pipeline_from_function_tg(&lib, &tk.msl_name, Some(block))
                                     .map_err(|e| format!("{label}: PSO: {e}"))
@@ -1724,9 +1820,283 @@ NO:
         let bytes = run_ptx_buf(main_ptx, "test_bi", [1, 1, 1], [1, 1, 1], 4, &[]);
         assert_eq!(u32::from_le_bytes(bytes.try_into().unwrap()), 21);
 
-        let tk = ptx::translate_entry_with_opts(main_ptx, Some("test_sib"), false, &[sib_ptx]).unwrap();
+        let tk = ptx::translate_entry_with_opts(
+            main_ptx,
+            Some("test_sib"),
+            &ptx::TranslateOpts {
+                extra_func_ptx: &[sib_ptx],
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(tk.msl.contains("sibling_add"));
         let lib = compile_msl(&tk.msl, "test_sib").unwrap();
         assert!(lib.newFunctionWithName(&NSString::from_str(&tk.msl_name)).is_some());
+    }
+
+    #[test]
+    fn gpu_ptx_nax_mma_fusion_and_sram_fallback() {
+        let Some(d) = crate::metal::device() else {
+            return;
+        };
+        let prev = std::env::var_os("PORT_CUBIN_NAX");
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("PORT_CUBIN_NAX", v),
+                    None => std::env::remove_var("PORT_CUBIN_NAX"),
+                }
+            }
+        }
+        let _r = Restore(prev);
+
+        // Non-MMA kernel keeps an identical msl_name and does not pull in MPP headers.
+        let plain = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry noop() { ret; }\n";
+        let t0 = ptx::translate_entry_with_opts(plain, Some("noop"), &ptx::TranslateOpts::default()).unwrap();
+        let t1 = ptx::translate_entry_with_opts(
+            plain,
+            Some("noop"),
+            &ptx::TranslateOpts { use_nax_mma: true, block_warps: 4, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(t0.msl_name, t1.msl_name);
+        assert!(!t1.uses_nax_mma && !t1.msl.contains("mpp::tensor_ops"));
+
+        // 1) ShareN: 2x m16n8k16 sharing A with intervening pure ld.global -> 16x16x16 (<2, 1>).
+        let mut a = vec![0u16; 16 * 16];
+        let mut b = vec![0u16; 16 * 16]; // 16 rows (N) x 16 cols (K), col-major B
+        for r in 0..16 {
+            for k in 0..16 {
+                a[r * 16 + k] = f16_bits((((r * 7 + k * 3) % 13) as f32 - 6.0) * 0.25);
+            }
+        }
+        for n in 0..16 {
+            for k in 0..16 {
+                b[n * 16 + k] = f16_bits((((n * 5 + k * 11) % 11) as f32 - 5.0) * 0.25);
+            }
+        }
+        let mk_u16 = |vals: &[u16]| {
+            let buf = d
+                .dev
+                .newBufferWithLength_options(vals.len() * 2, MTLResourceOptions::StorageModeShared)
+                .unwrap();
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.contents().as_ptr() as *mut u8, bytes.len());
+            }
+            d.add_resident(ProtocolObject::from_ref(&*buf));
+            buf
+        };
+        let a_buf = mk_u16(&a);
+        let b_buf = mk_u16(&b);
+        let share_n_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_nax_sharen(.param .u64 out_ptr, .param .u64 a_ptr, .param .u64 b_ptr) {
+    .reg .u32 %r<24>;
+    .reg .u64 %rd<12>;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u64 %rd1, [a_ptr];
+    ld.param.u64 %rd2, [b_ptr];
+    mov.u32 %r0, %tid.x;
+    shr.u32 %r1, %r0, 2;      // g = 0..7
+    and.b32 %r2, %r0, 3;      // t = 0..3
+    // Load A[16,16] row-major (stride 32B)
+    shl.b32 %r3, %r1, 5;
+    shl.b32 %r4, %r2, 2;
+    add.u32 %r5, %r3, %r4;
+    cvt.u64.u32 %rd3, %r5;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.u32 %r6, [%rd4];
+    ld.global.u32 %r7, [%rd4+256];
+    ld.global.u32 %r8, [%rd4+16];
+    ld.global.u32 %r9, [%rd4+272];
+    // Load B0 (cols 0..7, stride 32B)
+    add.u64 %rd5, %rd2, %rd3;
+    ld.global.u32 %r10, [%rd5];
+    ld.global.u32 %r11, [%rd5+16];
+    mov.u32 %r12, 0;
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r13,%r14}, {%r6,%r7,%r8,%r9}, {%r10,%r11}, {%r12,%r12};
+    // Intervening pure loads for B1 (cols 8..15, +256B)
+    ld.global.u32 %r15, [%rd5+256];
+    ld.global.u32 %r16, [%rd5+272];
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r17,%r18}, {%r6,%r7,%r8,%r9}, {%r15,%r16}, {%r12,%r12};
+    // Store D0 (cols 0..7) and D1 (cols 8..15) into out[16,16] row-major (stride 32B)
+    add.u64 %rd6, %rd0, %rd3;
+    st.global.u32 [%rd6], %r13;
+    st.global.u32 [%rd6+256], %r14;
+    st.global.u32 [%rd6+16], %r17;
+    st.global.u32 [%rd6+272], %r18;
+    ret;
+}
+"#;
+        let tk_sn = ptx::translate_entry_with_opts(
+            share_n_ptx,
+            Some("test_nax_sharen"),
+            &ptx::TranslateOpts { use_nax_mma: true, block_warps: 1, ..Default::default() },
+        )
+        .unwrap();
+        assert!(tk_sn.uses_nax_mma);
+        assert!(tk_sn.msl.contains("ptx_mma_nax_16_f16<2, 1>"), "expected ShareN <2,1> fusion");
+        assert_eq!(tk_sn.mma_tg_bytes, 1536);
+
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&a_buf.gpuAddress().to_le_bytes());
+        extra.extend_from_slice(&b_buf.gpuAddress().to_le_bytes());
+        std::env::set_var("PORT_CUBIN_NAX", "0");
+        let out_sg = run_ptx_buf(share_n_ptx, "test_nax_sharen", [1, 1, 1], [32, 1, 1], 16 * 16 * 2, &extra);
+        std::env::set_var("PORT_CUBIN_NAX", "1");
+        let out_nax = run_ptx_buf(share_n_ptx, "test_nax_sharen", [1, 1, 1], [32, 1, 1], 16 * 16 * 2, &extra);
+        let g_sg: Vec<u16> = out_sg.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect();
+        let g_nax: Vec<u16> = out_nax.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect();
+        for r in 0..16 {
+            for n in 0..16 {
+                let mut acc = 0.0f32;
+                for k in 0..16 {
+                    acc += f16_to_f32(a[r * 16 + k]) * f16_to_f32(b[n * 16 + k]);
+                }
+                let vn = f16_to_f32(g_nax[r * 16 + n]);
+                let vs = f16_to_f32(g_sg[r * 16 + n]);
+                let tol = (acc.abs() * 0.01).max(0.0625);
+                assert!((vn - acc).abs() <= tol, "ShareN[{r},{n}]: nax={vn} sg={vs} ref={acc}");
+            }
+        }
+
+        // 2) ChainK: 3x m16n8k16 chained D->C -> 16x8x48 (<1, 3>).
+        let mut ak = vec![0u16; 16 * 48];
+        let mut bk = vec![0u16; 8 * 48];
+        for r in 0..16 {
+            for k in 0..48 {
+                ak[r * 48 + k] = f16_bits((((r * 3 + k * 7) % 11) as f32 - 5.0) * 0.125);
+            }
+        }
+        for n in 0..8 {
+            for k in 0..48 {
+                bk[n * 48 + k] = f16_bits((((n * 9 + k * 5) % 13) as f32 - 6.0) * 0.125);
+            }
+        }
+        let ak_buf = mk_u16(&ak);
+        let bk_buf = mk_u16(&bk);
+        let chain_k_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_nax_chaink(.param .u64 out_ptr, .param .u64 a_ptr, .param .u64 b_ptr) {
+    .reg .u32 %r<40>;
+    .reg .u64 %rd<12>;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u64 %rd1, [a_ptr];
+    ld.param.u64 %rd2, [b_ptr];
+    mov.u32 %r0, %tid.x;
+    shr.u32 %r1, %r0, 2;      // g = 0..7
+    and.b32 %r2, %r0, 3;      // t = 0..3
+    // row stride = 48*2 = 96B; +8 rows = 768B
+    mul.lo.u32 %r3, %r1, 96;
+    shl.b32 %r4, %r2, 2;
+    add.u32 %r5, %r3, %r4;
+    cvt.u64.u32 %rd3, %r5;
+    add.u64 %rd4, %rd1, %rd3;
+    add.u64 %rd5, %rd2, %rd3;
+    // Slice 0 (k=0..15)
+    ld.global.u32 %r6, [%rd4];
+    ld.global.u32 %r7, [%rd4+768];
+    ld.global.u32 %r8, [%rd4+16];
+    ld.global.u32 %r9, [%rd4+784];
+    ld.global.u32 %r10, [%rd5];
+    ld.global.u32 %r11, [%rd5+16];
+    mov.u32 %r12, 0;
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r13,%r14}, {%r6,%r7,%r8,%r9}, {%r10,%r11}, {%r12,%r12};
+    // Slice 1 (k=16..31, +32B)
+    ld.global.u32 %r16, [%rd4+32];
+    ld.global.u32 %r17, [%rd4+800];
+    ld.global.u32 %r18, [%rd4+48];
+    ld.global.u32 %r19, [%rd4+816];
+    ld.global.u32 %r20, [%rd5+32];
+    ld.global.u32 %r21, [%rd5+48];
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r23,%r24}, {%r16,%r17,%r18,%r19}, {%r20,%r21}, {%r13,%r14};
+    // Slice 2 (k=32..47, +64B)
+    ld.global.u32 %r26, [%rd4+64];
+    ld.global.u32 %r27, [%rd4+832];
+    ld.global.u32 %r28, [%rd4+80];
+    ld.global.u32 %r29, [%rd4+848];
+    ld.global.u32 %r30, [%rd5+64];
+    ld.global.u32 %r31, [%rd5+80];
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r33,%r34}, {%r26,%r27,%r28,%r29}, {%r30,%r31}, {%r23,%r24};
+    // Store out[16,8] row-major (stride 16B)
+    shl.b32 %r35, %r1, 4;
+    add.u32 %r35, %r35, %r4;
+    cvt.u64.u32 %rd6, %r35;
+    add.u64 %rd6, %rd0, %rd6;
+    st.global.u32 [%rd6], %r33;
+    st.global.u32 [%rd6+128], %r34;
+    ret;
+}
+"#;
+        let tk_ck = ptx::translate_entry_with_opts(
+            chain_k_ptx,
+            Some("test_nax_chaink"),
+            &ptx::TranslateOpts { use_nax_mma: true, block_warps: 2, ..Default::default() },
+        )
+        .unwrap();
+        assert!(tk_ck.uses_nax_mma);
+        assert!(tk_ck.msl.contains("ptx_mma_nax_16_f16<1, 3>"), "expected ChainK <1,3> fusion");
+        assert_eq!(tk_ck.mma_tg_bytes, 2 * 2560);
+
+        let mut extrak = Vec::new();
+        extrak.extend_from_slice(&ak_buf.gpuAddress().to_le_bytes());
+        extrak.extend_from_slice(&bk_buf.gpuAddress().to_le_bytes());
+        let out_ck = run_ptx_buf(chain_k_ptx, "test_nax_chaink", [1, 1, 1], [32, 1, 1], 16 * 8 * 2, &extrak);
+        let g_ck: Vec<u16> = out_ck.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect();
+        for r in 0..16 {
+            for n in 0..8 {
+                let mut acc = 0.0f32;
+                for k in 0..48 {
+                    acc += f16_to_f32(ak[r * 48 + k]) * f16_to_f32(bk[n * 48 + k]);
+                }
+                let vn = f16_to_f32(g_ck[r * 8 + n]);
+                let tol = (acc.abs() * 0.02).max(0.125);
+                assert!((vn - acc).abs() <= tol, "ChainK[{r},{n}]: nax={vn} ref={acc}");
+            }
+        }
+
+        // 3) SRAM budget fallback: 28 KiB static .shared + 8 warps leaves 512 B/warp < 1024 B/warp
+        // -> stays on simdgroup_half8x8 without spilling `.shared` to device memory.
+        let tight_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_tight() {
+    .shared .align 16 .b8 buf[28672];
+    .reg .u32 %r<10>;
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r0,%r1}, {%r2,%r3,%r4,%r5}, {%r6,%r7}, {%r8,%r9};
+    ret;
+}
+"#;
+        let tk_tight = ptx::translate_entry_with_opts(
+            tight_ptx,
+            Some("test_tight"),
+            &ptx::TranslateOpts { use_nax_mma: true, block_warps: 8, ..Default::default() },
+        )
+        .unwrap();
+        assert!(!tk_tight.uses_nax_mma && !tk_tight.uses_device_shared && tk_tight.mma_tg_bytes == 0);
+
+        // 4) Dynamic .shared fitting in SRAM without NAX staging drops NAX instead of spilling.
+        let dyn_mma_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.extern .shared .align 16 .b8 dyn[];
+.visible .entry test_dyn_mma() {
+    .reg .u32 %r<10>;
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r0,%r1}, {%r2,%r3,%r4,%r5}, {%r6,%r7}, {%r8,%r9};
+    ret;
+}
+"#;
+        let h_dyn = create_shader(dyn_mma_ptx.as_bytes(), [256, 1, 1], Some("test_dyn_mma"), 28 * 1024).unwrap();
+        let sh_dyn = runtime().lock().unwrap().handles.get(&h_dyn).unwrap().0.clone();
+        assert!(!sh_dyn.uses_nax_mma && !sh_dyn.uses_device_shared);
+        destroy_shader(h_dyn);
     }
 }

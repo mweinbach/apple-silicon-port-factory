@@ -32,9 +32,12 @@
 //! - 32-lane `simd_shuffle` lowering for `shfl.sync` and `ldmatrix.sync.aligned`,
 //!   and hardware `simdgroup_half8x8` lowering for
 //!   `mma.sync.aligned.m16n8k{8,16}.row.col.f16.f16.f16.f16` (matching Apple
-//!   Silicon's 32-wide SIMD group 1:1).
+//!   Silicon's 32-wide SIMD group 1:1), or `mpp::tensor_ops::matmul2d` over a
+//!   per-warp `threadgroup` staging tile (with `N`-sharing and `K`-chaining
+//!   fusion up to `16×32×16` and `16×8×48`) on `Apple10`+ GPUs with per-core
+//!   Neural Accelerators (M5 / A19 / M6 / A20 Pro+).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
 /// Maximum on-chip threadgroup memory supported on Apple Silicon GPUs.
@@ -77,10 +80,32 @@ pub struct TranslatedKernel {
     /// `[[buffer(2)]]` (for `%dynamic_smem_size`, `%total_smem_size` with dynamic
     /// shared, or `uses_device_shared`).
     pub uses_smem_info: bool,
+    /// True when `mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16` ops were
+    /// lowered to `mpp::tensor_ops::matmul2d` for Apple GPU Neural Accelerators.
+    pub uses_nax_mma: bool,
+    /// Total static `threadgroup` bytes reserved across all warps in the block
+    /// for per-warp NAX `matmul2d` staging (`0` when `uses_nax_mma` is false).
+    pub mma_tg_bytes: usize,
     /// Total packed `.local` bytes inside the entry.
     pub local_bytes: usize,
     /// Optional `.maxntid` / `.reqntid` hint from the PTX entry.
     pub max_threads: Option<[u32; 3]>,
+}
+
+/// Optional translation knobs for [`translate_entry_with_opts`].
+#[derive(Debug, Clone, Default)]
+pub struct TranslateOpts<'a> {
+    /// Force `device`-backed `.shared` spilling (used when `static + dyn_shared_bytes > 32 KiB`).
+    pub force_device_shared: bool,
+    /// Sibling same-arch PTX modules from the same fatbin providing `.func` bodies.
+    pub extra_func_ptx: &'a [&'a str],
+    /// Lower `mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16` to Metal
+    /// Performance Primitives `mpp::tensor_ops::matmul2d` (`execution_simdgroup`)
+    /// when a per-warp `threadgroup` staging tile fits within 32 KiB alongside
+    /// static `.shared` memory (automatically disabled when it would overflow).
+    pub use_nax_mma: bool,
+    /// Total 32-lane SIMD groups per threadgroup (`ceil(bx * by * bz / 32)`).
+    pub block_warps: usize,
 }
 
 /// List all `.entry` symbol names declared in `ptx`.
@@ -102,18 +127,18 @@ pub fn list_entries(ptx: &str) -> Vec<String> {
 /// Translate the requested `.entry` (or the first `.entry` if `entry_name` is
 /// `None` / empty) from `ptx` into MSL.
 pub fn translate_entry(ptx: &str, entry_name: Option<&str>) -> Result<TranslatedKernel, String> {
-    translate_entry_with_opts(ptx, entry_name, false, &[])
+    translate_entry_with_opts(ptx, entry_name, &TranslateOpts::default())
 }
 
-/// Like [`translate_entry`], allowing the caller to force `device`-backed
-/// `.shared` memory spilling (when `static + dyn_shared_bytes > 32 KiB`) and to
-/// supply sibling PTX modules (from the same fatbin) providing `.func` bodies.
+/// Like [`translate_entry`], configuring optional `device` `.shared` spilling,
+/// sibling fatbin `.func` lookup, and `Apple10`+ NAX `matmul2d` MMA lowering.
 pub fn translate_entry_with_opts(
     ptx: &str,
     entry_name: Option<&str>,
-    force_device_shared: bool,
-    extra_func_ptx: &[&str],
+    opts: &TranslateOpts<'_>,
 ) -> Result<TranslatedKernel, String> {
+    let force_device_shared = opts.force_device_shared;
+    let extra_func_ptx = opts.extra_func_ptx;
     let clean = strip_comments(ptx);
     let extra_cleans: Vec<String> = extra_func_ptx.iter().map(|s| strip_comments(s)).collect();
     let want = entry_name.filter(|s| !s.is_empty());
@@ -260,12 +285,45 @@ pub fn translate_entry_with_opts(
         }
     }
     let kernel_uses_func_exit = any_func_exit || any_recursive_scc;
+    let block_warps = opts.block_warps.max(1);
+    let has_m16n8k16 = opts.use_nax_mma
+        && (ast_has_m16n8k16(&ast)
+            || reach.order.iter().any(|f| ast_has_m16n8k16(&reach.parsed[f].ast)));
+    let static_tg_used = if shared_in_device { 0 } else { align_up(base_smem, 16) };
+    let per_warp_tg_budget = MAX_THREADGROUP_BYTES.saturating_sub(static_tg_used) / block_warps;
+    // Never spill `.shared` to slow device memory just for NAX staging: fall back
+    // to `simdgroup_half8x8` when even a single 16x8x16 tile (1024 B/warp) doesn't fit.
+    let active_nax_mma = has_m16n8k16 && per_warp_tg_budget >= 1024;
+    let (nax_max_nb, nax_max_nk) = if active_nax_mma {
+        let max_nb = if per_warp_tg_budget >= 2560 {
+            4
+        } else if per_warp_tg_budget >= 2048 {
+            3
+        } else if per_warp_tg_budget >= 1536 {
+            2
+        } else {
+            1
+        };
+        let max_nk = if per_warp_tg_budget >= 2560 {
+            3
+        } else if per_warp_tg_budget >= 1792 {
+            2
+        } else {
+            1
+        };
+        (max_nb, max_nk)
+    } else {
+        (1, 1)
+    };
 
     let env = KernelEnv {
         shared_in_device,
         kernel_has_shared,
         kernel_uses_dyn_smem_size: uses_dyn_smem_size,
         kernel_uses_func_exit,
+        use_nax_mma: active_nax_mma,
+        nax_max_nb,
+        nax_max_nk,
         funcs: &func_sigs,
         func_ids: &func_ids,
         addr_taken_order: &addr_taken_order,
@@ -274,6 +332,7 @@ pub fn translate_entry_with_opts(
 
     let mut helpers_msl = String::new();
     let mut funcs_hash = 0u64;
+    let mut mma_tg_halves = 0usize;
     for bname in &reach.builtins {
         let sig = &func_sigs[bname];
         let bi = lookup_libdevice(bname).unwrap();
@@ -301,6 +360,7 @@ pub fn translate_entry_with_opts(
                 &func_protos,
                 &shared_layout,
                 &env,
+                &mut mma_tg_halves,
             )?);
             helpers_msl.push('\n');
         } else {
@@ -314,6 +374,7 @@ pub fn translate_entry_with_opts(
                 &shared_layout,
                 &func_protos[fname],
                 &env,
+                &mut mma_tg_halves,
             )?);
             helpers_msl.push('\n');
         }
@@ -334,6 +395,15 @@ pub fn translate_entry_with_opts(
     }
 
     let (blocks, entry_decls) = ctx.lower_top_level(&ast)?;
+    mma_tg_halves = mma_tg_halves.max(ctx.mma_tg_halves);
+    if active_nax_mma {
+        mma_tg_halves = align_up(mma_tg_halves.max(512), 16);
+    }
+    let mma_tg_bytes = if active_nax_mma {
+        block_warps * mma_tg_halves * 2
+    } else {
+        0
+    };
     let cfg_code = emit_structured_cfg(&blocks);
 
     let mut name_hash = super::fatbin::fnv1a_64(body_src.as_bytes())
@@ -351,13 +421,25 @@ pub fn translate_entry_with_opts(
     if kernel_uses_func_exit {
         name_hash ^= 0xbf58_476d_1ce4_e5b9;
     }
+    if active_nax_mma {
+        name_hash ^= (block_warps as u64).rotate_left(19)
+            ^ (mma_tg_halves as u64).rotate_left(7)
+            ^ 0x94d0_49bb_1331_11eb;
+    }
     let msl_name = format!(
         "ptx_{}_{:016x}",
         super::TRANSLATOR_VERSION,
         name_hash
     );
     let mut msl = String::with_capacity(body_src.len() * 2 + helpers_msl.len() + 4096);
+    if active_nax_mma {
+        msl.push_str(NAX_MMA_INCLUDES);
+    }
     msl.push_str(MSL_PREAMBLE);
+    if active_nax_mma {
+        msl.push_str(NAX_MMA_HELPERS);
+        let _ = writeln!(msl, "static constant uint _MMA_TG_STRIDE = {mma_tg_halves}u;\n");
+    }
     if uses_smem_info {
         msl.push_str("struct CubinSmemInfo { uint32_t dyn_bytes; uint32_t tg_stride; };\n\n");
     }
@@ -406,6 +488,13 @@ pub fn translate_entry_with_opts(
             "    threadgroup uchar _smem[{aligned}] __attribute__((aligned(16)));"
         );
     }
+    if active_nax_mma {
+        let total_halves = block_warps * mma_tg_halves;
+        let _ = writeln!(
+            msl,
+            "    threadgroup half _mma_tg[{total_halves}] __attribute__((aligned(16))); (void)_mma_tg;"
+        );
+    }
     if kernel_uses_func_exit {
         msl.push_str("    bool _exited = false; (void)_exited;\n");
     }
@@ -433,10 +522,92 @@ pub fn translate_entry_with_opts(
         uses_dynamic_shared,
         uses_device_shared: shared_in_device,
         uses_smem_info,
+        uses_nax_mma: active_nax_mma,
+        mma_tg_bytes,
         local_bytes: ctx.local_bytes,
         max_threads,
     })
 }
+
+const NAX_MMA_INCLUDES: &str = r#"#include <metal_stdlib>
+#if defined(__HAVE_TENSOR__)
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
+"#;
+
+const NAX_MMA_HELPERS: &str = r#"template <int NB, int NK>
+static inline void ptx_mma_nax_16_f16(
+    threadgroup half* tg,
+    thread const uint32_t* a,
+    thread const uint32_t* b,
+    thread uint32_t* cd,
+    uint lane
+) {
+#if defined(__HAVE_TENSOR__)
+    constexpr int M = 16;
+    constexpr int N = NB * 8;
+    constexpr int K = NK * 16;
+    threadgroup half* sa = tg;
+    threadgroup half* sb = sa + M * K;
+    threadgroup half* sc = sb + N * K;
+    uint g = lane >> 2u;
+    uint t = lane & 3u;
+    #pragma clang loop unroll(full)
+    for (int ks = 0; ks < NK; ++ks) {
+        uint k0 = uint(ks) * 16u + t * 2u;
+        *(threadgroup uint32_t*)(sa + g * uint(K) + k0) = a[ks * 4 + 0];
+        *(threadgroup uint32_t*)(sa + (g + 8u) * uint(K) + k0) = a[ks * 4 + 1];
+        *(threadgroup uint32_t*)(sa + g * uint(K) + k0 + 8u) = a[ks * 4 + 2];
+        *(threadgroup uint32_t*)(sa + (g + 8u) * uint(K) + k0 + 8u) = a[ks * 4 + 3];
+        #pragma clang loop unroll(full)
+        for (int ns = 0; ns < NB; ++ns) {
+            uint n = uint(ns) * 8u + g;
+            *(threadgroup uint32_t*)(sb + n * uint(K) + k0) = b[(ks * NB + ns) * 2 + 0];
+            *(threadgroup uint32_t*)(sb + n * uint(K) + k0 + 8u) = b[(ks * NB + ns) * 2 + 1];
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (int ns = 0; ns < NB; ++ns) {
+        uint n0 = uint(ns) * 8u + t * 2u;
+        *(threadgroup uint32_t*)(sc + g * uint(N) + n0) = cd[ns * 2 + 0];
+        *(threadgroup uint32_t*)(sc + (g + 8u) * uint(N) + n0) = cd[ns * 2 + 1];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        M, N, K, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto tA = metal::tensor<threadgroup half, metal::extents<int, K, M>, metal::tensor_inline>(
+        sa, metal::extents<int, K, M>());
+    auto tB = metal::tensor<threadgroup half, metal::extents<int, K, N>, metal::tensor_inline>(
+        sb, metal::extents<int, K, N>());
+    auto tC = metal::tensor<threadgroup half, metal::extents<int, N, M>, metal::tensor_inline>(
+        sc, metal::extents<int, N, M>());
+    op.run(tA, tB, tC);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (int ns = 0; ns < NB; ++ns) {
+        uint n0 = uint(ns) * 8u + t * 2u;
+        cd[ns * 2 + 0] = *(threadgroup uint32_t*)(sc + g * uint(N) + n0);
+        cd[ns * 2 + 1] = *(threadgroup uint32_t*)(sc + (g + 8u) * uint(N) + n0);
+    }
+#else
+    (void)tg;
+    for (int ks = 0; ks < NK; ++ks) {
+        for (int ns = 0; ns < NB; ++ns) {
+            uint2 d = ptx_mma_m16n8k16_f16(
+                a[ks * 4 + 0], a[ks * 4 + 1], a[ks * 4 + 2], a[ks * 4 + 3],
+                b[(ks * NB + ns) * 2 + 0], b[(ks * NB + ns) * 2 + 1],
+                cd[ns * 2 + 0], cd[ns * 2 + 1], lane);
+            cd[ns * 2 + 0] = d.x;
+            cd[ns * 2 + 1] = d.y;
+        }
+    }
+#endif
+}
+
+"#;
 
 const DEVICE_LDMATRIX_HELPERS: &str = r#"static inline uint32_t ptx_ldmatrix_m8n8(device const uchar* smem, uint32_t addr, uint lane, uint m) {
     uint g = lane >> 2u;
@@ -767,6 +938,9 @@ struct KernelEnv<'f> {
     kernel_has_shared: bool,
     kernel_uses_dyn_smem_size: bool,
     kernel_uses_func_exit: bool,
+    use_nax_mma: bool,
+    nax_max_nb: usize,
+    nax_max_nk: usize,
     funcs: &'f HashMap<String, FuncSig>,
     func_ids: &'f HashMap<String, u64>,
     addr_taken_order: &'f [String],
@@ -1102,6 +1276,342 @@ fn scan_mem_decls(stmts: &[Stmt<'_>], out: &mut Vec<MemDecl>) -> Result<(), Stri
     Ok(())
 }
 
+#[derive(Clone)]
+struct Mma16k16 {
+    d: [String; 2],
+    a: [String; 4],
+    b: [String; 2],
+    c: [String; 2],
+}
+
+enum FusedMmaGroup {
+    ShareN(Vec<Mma16k16>),
+    ChainK(Vec<Mma16k16>),
+}
+
+fn is_m16n8k16_f16_op(op: &str) -> bool {
+    let mut it = op.split('.');
+    if it.next() != Some("mma") {
+        return false;
+    }
+    let mods: Vec<&str> = it.collect();
+    if !mods.contains(&"m16n8k16") || !mods.contains(&"row") || !mods.contains(&"col") {
+        return false;
+    }
+    let tys: Vec<ValTy> = mods.iter().filter_map(|m| ValTy::from_ptx(m)).collect();
+    tys == [ValTy::F16, ValTy::F16, ValTy::F16, ValTy::F16]
+}
+
+fn ast_has_m16n8k16(stmts: &[Stmt<'_>]) -> bool {
+    for st in stmts {
+        match st {
+            Stmt::Instr(s) => {
+                if !s.contains("m16n8k16") {
+                    continue;
+                }
+                if let Ok((_, body)) = split_pred(s) {
+                    if let Ok((op, _)) = split_opcode(body) {
+                        if is_m16n8k16_f16_op(op) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            Stmt::Block(inner) => {
+                if ast_has_m16n8k16(inner) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn parse_m16n8k16_f16(s: &str) -> Option<Mma16k16> {
+    if !s.contains("m16n8k16") {
+        return None;
+    }
+    let (pred, body) = split_pred(s).ok()?;
+    if pred.is_some() {
+        return None;
+    }
+    let (op, rest) = split_opcode(body).ok()?;
+    if !is_m16n8k16_f16_op(op) {
+        return None;
+    }
+    let args: Vec<&str> = split_top_level(rest, b',').into_iter().map(str::trim).collect();
+    if args.len() != 4 {
+        return None;
+    }
+    let ds = parse_vec_operands(args[0]).ok()?;
+    let as_ = parse_vec_operands(args[1]).ok()?;
+    let bs = parse_vec_operands(args[2]).ok()?;
+    let cs = parse_vec_operands(args[3]).ok()?;
+    if ds.len() != 2 || as_.len() != 4 || bs.len() != 2 || cs.len() != 2 {
+        return None;
+    }
+    let d0 = ds[0].trim();
+    let d1 = ds[1].trim();
+    if d0 == "_" || d1 == "_" || d0 == d1 || !d0.starts_with('%') || !d1.starts_with('%') {
+        return None;
+    }
+    Some(Mma16k16 {
+        d: [d0.to_string(), d1.to_string()],
+        a: [
+            as_[0].trim().to_string(),
+            as_[1].trim().to_string(),
+            as_[2].trim().to_string(),
+            as_[3].trim().to_string(),
+        ],
+        b: [bs[0].trim().to_string(), bs[1].trim().to_string()],
+        c: [cs[0].trim().to_string(), cs[1].trim().to_string()],
+    })
+}
+
+fn is_pure_hoistable_op(op: &str) -> bool {
+    let mut it = op.split('.');
+    let Some(base) = it.next() else { return false };
+    let mods: Vec<&str> = it.collect();
+    match base {
+        "ld" => !mods.iter().any(|m| {
+            matches!(
+                *m,
+                "volatile" | "acquire" | "relaxed" | "acq_rel" | "release" | "mmio"
+            )
+        }),
+        "ldmatrix" | "mov" | "add" | "sub" | "mul" | "mad" | "fma" | "div" | "rem" | "neg"
+        | "abs" | "min" | "max" | "and" | "or" | "xor" | "not" | "shl" | "shr" | "setp"
+        | "selp" | "cvt" | "cvta" | "prmt" | "lop3" | "bfe" | "bfi" | "shf" | "rcp" | "sqrt"
+        | "rsqrt" | "sin" | "cos" | "ex2" | "lg2" => true,
+        _ => false,
+    }
+}
+
+fn collect_reg_tokens<'a>(s: &'a str, out: &mut Vec<&'a str>) {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let start = i;
+            i += 1;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
+                i += 1;
+            }
+            if i > start + 1 {
+                out.push(&s[start..i]);
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn parse_pure_defs_uses<'a>(s: &'a str) -> Option<(Vec<&'a str>, Vec<&'a str>)> {
+    let (pred, body) = split_pred(s).ok()?;
+    if pred.is_some() {
+        return None;
+    }
+    let (op, rest) = split_opcode(body).ok()?;
+    if !is_pure_hoistable_op(op) {
+        return None;
+    }
+    let args: Vec<&str> = split_top_level(rest, b',').into_iter().map(str::trim).collect();
+    if args.is_empty() || args[0].contains('[') {
+        return None;
+    }
+    let mut defs = Vec::new();
+    let d_raw = args[0].trim();
+    if let Some(inner) = d_raw.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
+        for part in inner.split(',') {
+            let p = part.trim();
+            if p == "_" {
+                continue;
+            }
+            if !p.starts_with('%') || p == "%SP" || p == "%SPL" {
+                return None;
+            }
+            defs.push(p);
+        }
+    } else {
+        for part in d_raw.split('|') {
+            let p = part.trim();
+            if p == "_" {
+                continue;
+            }
+            if !p.starts_with('%') || p == "%SP" || p == "%SPL" {
+                return None;
+            }
+            defs.push(p);
+        }
+    }
+    let mut uses = Vec::new();
+    for a in &args[1..] {
+        collect_reg_tokens(a, &mut uses);
+    }
+    Some((defs, uses))
+}
+
+/// Conservatively counts read occurrences of every `%reg` across `stmts` (plus
+/// protected `.func` return `.reg`s). Used only to verify an intermediate
+/// `ChainK` MMA accumulator is dead after the next MMA consumes it.
+fn count_reg_uses(stmts: &[Stmt<'_>], func_ret_regs: &[String]) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for r in func_ret_regs {
+        *counts.entry(r.clone()).or_insert(0) += 2;
+    }
+    fn walk(stmts: &[Stmt<'_>], counts: &mut HashMap<String, usize>) {
+        let mut toks = Vec::new();
+        for st in stmts {
+            match st {
+                Stmt::Instr(s) => {
+                    toks.clear();
+                    if let Ok((pred, body)) = split_pred(s) {
+                        if let Some(p) = pred {
+                            collect_reg_tokens(p, &mut toks);
+                        }
+                        if let Ok((op, rest)) = split_opcode(body) {
+                            let args: Vec<&str> =
+                                split_top_level(rest, b',').into_iter().map(str::trim).collect();
+                            let write_only_dst = (is_pure_hoistable_op(op) || is_m16n8k16_f16_op(op) || op.starts_with("mma."))
+                                && !args.is_empty()
+                                && !args[0].contains('[');
+                            let start = usize::from(write_only_dst);
+                            for a in args.get(start..).unwrap_or(&[]) {
+                                collect_reg_tokens(a, &mut toks);
+                            }
+                        } else {
+                            collect_reg_tokens(body, &mut toks);
+                        }
+                    } else {
+                        collect_reg_tokens(s, &mut toks);
+                    }
+                    for t in &toks {
+                        *counts.entry((*t).to_string()).or_insert(0) += 1;
+                    }
+                }
+                Stmt::Block(inner) => walk(inner, counts),
+                _ => {}
+            }
+        }
+    }
+    walk(stmts, &mut counts);
+    counts
+}
+
+/// Attempts to fuse consecutive unpredicated `mma.sync.aligned.m16n8k16` FP16
+/// ops inside one basic block, hoisting intervening pure register-only ops
+/// (such as `ld.global`, `ldmatrix`, and address arithmetic) safely ahead of
+/// the group when there are no RAW/WAR/WAW hazards.
+fn try_fuse_mma_group(
+    stmts: &[Stmt<'_>],
+    start: usize,
+    max_nb: usize,
+    max_nk: usize,
+    reg_uses: &HashMap<String, usize>,
+) -> Option<(usize, Vec<usize>, FusedMmaGroup)> {
+    const MAX_HOIST_GAP: usize = 24;
+    let Stmt::Instr(s0) = &stmts[start] else { return None };
+    let m0 = parse_m16n8k16_f16(s0)?;
+
+    let mut group_defs: HashSet<String> = m0.d.iter().cloned().collect();
+    let mut group_uses: HashSet<String> = HashSet::new();
+    for r in m0.a.iter().chain(&m0.b).chain(&m0.c) {
+        if r.starts_with('%') {
+            group_uses.insert(r.clone());
+        }
+    }
+    let mut group = vec![m0];
+    let mut hoisted: Vec<usize> = Vec::new();
+    let mut pending: Vec<usize> = Vec::new();
+    let mut mode: u8 = 0; // 0=unknown, 1=ShareN, 2=ChainK
+    let mut last_end = start + 1;
+    let mut j = start + 1;
+
+    while j < stmts.len() {
+        let Stmt::Instr(sj) = &stmts[j] else { break };
+        if let Some(mj) = parse_m16n8k16_f16(sj) {
+            let can_share_n = (mode == 0 || mode == 1)
+                && group.len() < max_nb
+                && mj.a == group[0].a
+                && !mj.a.iter().chain(&mj.b).chain(&mj.c).any(|r| group_defs.contains(r))
+                && !mj.d.iter().any(|r| group_defs.contains(r) || group_uses.contains(r));
+            let can_chain_k = !can_share_n
+                && (mode == 0 || mode == 2)
+                && group.len() < max_nk
+                && {
+                    let prev = group.last().unwrap();
+                    mj.c == prev.d
+                        && !mj.a.iter().chain(&mj.b).any(|r| group_defs.contains(r))
+                        && prev
+                            .d
+                            .iter()
+                            .all(|r| mj.d.contains(r) || reg_uses.get(r).copied().unwrap_or(0) <= 1)
+                };
+            if can_share_n {
+                mode = 1;
+                for r in mj.b.iter().chain(&mj.c) {
+                    if r.starts_with('%') {
+                        group_uses.insert(r.clone());
+                    }
+                }
+                for r in &mj.d {
+                    group_defs.insert(r.clone());
+                }
+                hoisted.extend(pending.drain(..));
+                group.push(mj);
+                last_end = j + 1;
+                j += 1;
+                if group.len() >= max_nb {
+                    break;
+                }
+                continue;
+            } else if can_chain_k {
+                mode = 2;
+                for r in mj.a.iter().chain(&mj.b) {
+                    if r.starts_with('%') {
+                        group_uses.insert(r.clone());
+                    }
+                }
+                for r in &mj.d {
+                    group_defs.insert(r.clone());
+                }
+                hoisted.extend(pending.drain(..));
+                group.push(mj);
+                last_end = j + 1;
+                j += 1;
+                if group.len() >= max_nk {
+                    break;
+                }
+                continue;
+            } else {
+                break;
+            }
+        }
+        if pending.len() >= MAX_HOIST_GAP {
+            break;
+        }
+        let Some((defs, uses)) = parse_pure_defs_uses(sj) else { break };
+        if uses.iter().any(|r| group_defs.contains(*r))
+            || defs.iter().any(|r| group_uses.contains(*r) || group_defs.contains(*r))
+        {
+            break;
+        }
+        pending.push(j);
+        j += 1;
+    }
+
+    if group.len() < 2 {
+        return None;
+    }
+    let fused = if mode == 1 {
+        FusedMmaGroup::ShareN(group)
+    } else {
+        FusedMmaGroup::ChainK(group)
+    };
+    Some((last_end, hoisted, fused))
+}
+
 fn scan_smem_specials(stmts: &[Stmt<'_>], reads_dyn: &mut bool, reads_total: &mut bool) {
     for st in stmts {
         match st {
@@ -1284,6 +1794,9 @@ fn append_env_sig_params(out: &mut String, env: &KernelEnv<'_>) {
     if env.kernel_uses_func_exit {
         out.push_str(",\n    thread bool& _exited");
     }
+    if env.use_nax_mma {
+        out.push_str(",\n    threadgroup half* _mma_tg");
+    }
     out.push_str(",\n    uint3 _tid, uint3 _ntid, uint3 _ctaid, uint3 _nctaid,\n    uint _lane, uint _warp, uint _nwarp");
 }
 
@@ -1296,6 +1809,9 @@ fn append_env_call_args(out: &mut String, env: &KernelEnv<'_>) {
     }
     if env.kernel_uses_func_exit {
         out.push_str(", _exited");
+    }
+    if env.use_nax_mma {
+        out.push_str(", _mma_tg");
     }
     out.push_str(", _tid, _ntid, _ctaid, _nctaid, _lane, _warp, _nwarp");
 }
@@ -1317,6 +1833,9 @@ fn emit_libdevice_helper(bi: &LibdeviceBuiltin, sig: &FuncSig, env: &KernelEnv<'
     }
     if env.kernel_uses_func_exit {
         out.push_str("    (void)_exited;\n");
+    }
+    if env.use_nax_mma {
+        out.push_str("    (void)_mma_tg;\n");
     }
     let arg_names = ["a", "b", "c"];
     for (j, a) in bi.args.iter().enumerate() {
@@ -1752,6 +2271,7 @@ fn lower_func(
     layout: &SharedLayout,
     protos: &ProtoMap,
     env: &KernelEnv<'_>,
+    mma_tg_halves: &mut usize,
 ) -> Result<String, String> {
     let mut ctx = EmitCtx::new(
         HashMap::new(),
@@ -1788,6 +2308,7 @@ fn lower_func(
                 p.elem_ty.msl_type()
             );
             ctx.scopes[0].insert(p.name.clone(), RegEntry { msl_name: rname, kind: rk });
+            ctx.func_ret_regs.push(p.name.clone());
         } else {
             ctx.param_scopes[0].insert(p.name.clone(), LocalParam { msl_name: fp, size: p.size });
         }
@@ -1813,6 +2334,7 @@ fn lower_func(
     }
 
     let (blocks, fn_decls) = ctx.lower_top_level(&pf.ast)?;
+    *mma_tg_halves = (*mma_tg_halves).max(ctx.mma_tg_halves);
     let cfg_code = emit_structured_cfg(&blocks);
 
     let mut out = String::new();
@@ -1830,6 +2352,9 @@ fn lower_func(
     }
     if env.kernel_uses_func_exit {
         out.push_str("    (void)_exited;\n");
+    }
+    if env.use_nax_mma {
+        out.push_str("    (void)_mma_tg;\n");
     }
     for k in 0..slot {
         let _ = writeln!(out, "    (void)_fp_{k};");
@@ -1859,6 +2384,7 @@ fn lower_recursive_scc(
     func_protos: &HashMap<String, ProtoMap>,
     layout: &SharedLayout,
     env: &KernelEnv<'_>,
+    mma_tg_halves: &mut usize,
 ) -> Result<String, String> {
     struct LoweredMember {
         name: String,
@@ -1968,6 +2494,7 @@ fn lower_recursive_scc(
         }
 
         let (blocks_msl, body_fields) = ctx.lower_scc_body(&pf.ast, reg_inits)?;
+        *mma_tg_halves = (*mma_tg_halves).max(ctx.mma_tg_halves);
         if ctx.uses_spl {
             hdr_fields.push_str("    uint64_t _spl;\n");
             est += 8;
@@ -2035,6 +2562,9 @@ fn lower_recursive_scc(
     }
     if env.kernel_uses_func_exit {
         out.push_str("    (void)_exited;\n");
+    }
+    if env.use_nax_mma {
+        out.push_str("    (void)_mma_tg;\n");
     }
     let _ = writeln!(out, "    constexpr uint32_t _MAX_D = {max_depth}u;");
     let _ = writeln!(out, "    thread PtxScc_{scc_id}_Slot _st[_MAX_D];");
@@ -2378,6 +2908,8 @@ struct EmitCtx<'f> {
     frame_bytes_est: usize,
     local: HashMap<String, usize>,
     local_bytes: usize,
+    mma_tg_halves: usize,
+    func_ret_regs: Vec<String>,
     uses_spl: bool,
     scopes: Vec<HashMap<String, RegEntry>>,
     param_scopes: Vec<HashMap<String, LocalParam>>,
@@ -2407,6 +2939,8 @@ impl<'f> EmitCtx<'f> {
             frame_bytes_est: 0,
             local: HashMap::new(),
             local_bytes: 0,
+            mma_tg_halves: 0,
+            func_ret_regs: Vec::new(),
             uses_spl: false,
             scopes: vec![HashMap::new()],
             param_scopes: vec![HashMap::new()],
@@ -2579,8 +3113,15 @@ impl<'f> EmitCtx<'f> {
             term: RawTerm::Fallthrough,
         }];
         let mut labels: HashMap<&str, usize> = HashMap::new();
+        let reg_uses = if self.env.use_nax_mma && self.env.nax_max_nk > 1 {
+            count_reg_uses(stmts, &self.func_ret_regs)
+        } else {
+            HashMap::new()
+        };
 
-        for st in stmts {
+        let mut si = 0usize;
+        while si < stmts.len() {
+            let st = &stmts[si];
             match st {
                 Stmt::Directive(s) => {
                     if s.starts_with(".reg") {
@@ -2666,6 +3207,33 @@ impl<'f> EmitCtx<'f> {
                             term: RawTerm::Fallthrough,
                         });
                     } else {
+                        if pred.is_none()
+                            && self.env.use_nax_mma
+                            && (self.env.nax_max_nb > 1 || self.env.nax_max_nk > 1)
+                        {
+                            if let Some((next_si, hoisted, fused)) = try_fuse_mma_group(
+                                stmts,
+                                si,
+                                self.env.nax_max_nb,
+                                self.env.nax_max_nk,
+                                &reg_uses,
+                            ) {
+                                for hi in hoisted {
+                                    if let Stmt::Instr(hs) = &stmts[hi] {
+                                        let (_, hbody) = split_pred(hs)?;
+                                        let (hop, hrest) = split_opcode(hbody)?;
+                                        let hcode = self.lower_instr(hop, hrest)?;
+                                        if !hcode.is_empty() {
+                                            raw_blocks.last_mut().unwrap().stmts.push(hcode);
+                                        }
+                                    }
+                                }
+                                let fcode = self.emit_nax_mma_group(&fused)?;
+                                raw_blocks.last_mut().unwrap().stmts.push(fcode);
+                                si = next_si;
+                                continue;
+                            }
+                        }
                         let mut code = self.lower_instr(op, rest)?;
                         if let Some(p) = pred {
                             let cond = self.eval_pred(p)?;
@@ -2677,6 +3245,7 @@ impl<'f> EmitCtx<'f> {
                     }
                 }
             }
+            si += 1;
         }
 
         let n = raw_blocks.len();
@@ -4179,6 +4748,78 @@ impl<'f> EmitCtx<'f> {
         Ok(out)
     }
 
+    fn emit_nax_mma_group(&mut self, fused: &FusedMmaGroup) -> Result<String, String> {
+        let (nb, nk, a_regs, b_regs, c_regs, d_regs): (
+            usize,
+            usize,
+            Vec<&str>,
+            Vec<&str>,
+            Vec<&str>,
+            Vec<&str>,
+        ) = match fused {
+            FusedMmaGroup::ShareN(ops) => {
+                let nb = ops.len();
+                let a = ops[0].a.iter().map(String::as_str).collect();
+                let mut b = Vec::with_capacity(nb * 2);
+                let mut c = Vec::with_capacity(nb * 2);
+                let mut d = Vec::with_capacity(nb * 2);
+                for op in ops {
+                    b.extend(op.b.iter().map(String::as_str));
+                    c.extend(op.c.iter().map(String::as_str));
+                    d.extend(op.d.iter().map(String::as_str));
+                }
+                (nb, 1, a, b, c, d)
+            }
+            FusedMmaGroup::ChainK(ops) => {
+                let nk = ops.len();
+                let mut a = Vec::with_capacity(nk * 4);
+                let mut b = Vec::with_capacity(nk * 2);
+                for op in ops {
+                    a.extend(op.a.iter().map(String::as_str));
+                    b.extend(op.b.iter().map(String::as_str));
+                }
+                let c = ops[0].c.iter().map(String::as_str).collect();
+                let d = ops.last().unwrap().d.iter().map(String::as_str).collect();
+                (1, nk, a, b, c, d)
+            }
+        };
+        let n = nb * 8;
+        let k = nk * 16;
+        self.mma_tg_halves = self.mma_tg_halves.max(16 * k + n * k + 16 * n);
+        let mut out = String::from("{ uint32_t _ma[");
+        let _ = write!(out, "{}] = {{ ", a_regs.len());
+        for (idx, r) in a_regs.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&self.read_val(r, ValTy::U32)?);
+        }
+        let _ = write!(out, " }}; uint32_t _mb[{}] = {{ ", b_regs.len());
+        for (idx, r) in b_regs.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&self.read_val(r, ValTy::U32)?);
+        }
+        let _ = write!(out, " }}; uint32_t _mc[{}] = {{ ", c_regs.len());
+        for (idx, r) in c_regs.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&self.read_val(r, ValTy::U32)?);
+        }
+        let _ = write!(
+            out,
+            " }}; ptx_mma_nax_16_f16<{nb}, {nk}>(_mma_tg + _warp * _MMA_TG_STRIDE, _ma, _mb, _mc, _lane); "
+        );
+        for (idx, r) in d_regs.iter().enumerate() {
+            out.push_str(&self.write_val(r, ValTy::U32, &format!("_mc[{idx}]"))?);
+            out.push(' ');
+        }
+        out.push('}');
+        Ok(out)
+    }
+
     fn lower_mma(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
         let is_k16 = mods.contains(&"m16n8k16");
         let is_k8 = mods.contains(&"m16n8k8");
@@ -4188,7 +4829,7 @@ impl<'f> EmitCtx<'f> {
         {
             return Err(format!("unsupported mma form: {op}"));
         }
-        // Check last 4 type tokens: .f16.f16.f16.f16 or .f32.f16.f16.f32
+        // Check last 4 type tokens: .f16.f16.f16.f16
         let tys: Vec<ValTy> = mods.iter().filter_map(|m| ValTy::from_ptx(m)).collect();
         if tys != [ValTy::F16, ValTy::F16, ValTy::F16, ValTy::F16] {
             return Err(format!("unsupported mma types {tys:?} in {op}"));
@@ -4197,6 +4838,25 @@ impl<'f> EmitCtx<'f> {
         let as_ = parse_vec_operands(arg(args, 1, op)?)?;
         let bs = parse_vec_operands(arg(args, 2, op)?)?;
         let cs = parse_vec_operands(arg(args, 3, op)?)?;
+        if is_k16 && self.env.use_nax_mma {
+            self.mma_tg_halves = self.mma_tg_halves.max(512);
+            let a0 = self.read_val(as_[0], ValTy::U32)?;
+            let a1 = self.read_val(as_[1], ValTy::U32)?;
+            let a2 = self.read_val(as_[2], ValTy::U32)?;
+            let a3 = self.read_val(as_[3], ValTy::U32)?;
+            let b0 = self.read_val(bs[0], ValTy::U32)?;
+            let b1 = self.read_val(bs[1], ValTy::U32)?;
+            let c0 = self.read_val(cs[0], ValTy::U32)?;
+            let c1 = self.read_val(cs[1], ValTy::U32)?;
+            let mut out = format!(
+                "{{ uint32_t _ma[4] = {{ {a0}, {a1}, {a2}, {a3} }}; uint32_t _mb[2] = {{ {b0}, {b1} }}; uint32_t _mc[2] = {{ {c0}, {c1} }}; ptx_mma_nax_16_f16<1, 1>(_mma_tg + _warp * _MMA_TG_STRIDE, _ma, _mb, _mc, _lane); "
+            );
+            out.push_str(&self.write_val(ds[0], ValTy::U32, "_mc[0]")?);
+            out.push(' ');
+            out.push_str(&self.write_val(ds[1], ValTy::U32, "_mc[1]")?);
+            out.push_str(" }");
+            return Ok(out);
+        }
         let td = self.next_tmp("md");
         let mut out = if is_k16 {
             let a0 = self.read_val(as_[0], ValTy::U32)?;

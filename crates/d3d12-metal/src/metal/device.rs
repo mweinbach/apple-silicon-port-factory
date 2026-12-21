@@ -114,13 +114,15 @@ pub fn device() -> Option<&'static Device> {
         let m = Device { core, native_caps };
         log::info!(
             target: "d3d",
-            "Metal device: {} (registry {:#x}, cores {}, unified {}, family Apple{}, apple10 {}, rog {}, m41_rtz {}/{}, view_min_lod {}/{}, rgb32_tbuf {}/{}, min_phys_groups {}, admission {:?}, recommended working set {} MiB, reported VRAM {} MiB, translated {})",
+            "Metal device: {} (registry {:#x}, cores {}, unified {}, family Apple{}, apple10 {}, apple11 {}, nax {}, rog {}, m41_rtz {}/{}, view_min_lod {}/{}, rgb32_tbuf {}/{}, min_phys_groups {}, admission {:?}, recommended working set {} MiB, reported VRAM {} MiB, translated {})",
             m.name,
             m.registry_id,
             m.gpu_core_count,
             m.unified_memory,
             m.apple_gpu_family,
             m.apple10,
+            m.apple11,
+            m.has_neural_accelerators(),
             m.raster_order_groups,
             m.native_caps.metal41_rtz_fp,
             dxil_metal::pso_cache::rtz_fp_conversion_enabled(),
@@ -310,6 +312,9 @@ mod tests {
         assert!(dev.metal4);
         assert!(dev.apple_gpu_family >= 7);
         assert_eq!(dev.apple10, dev.apple_gpu_family >= 10);
+        assert_eq!(dev.apple11, dev.apple_gpu_family >= 11);
+        assert_eq!(dev.has_neural_accelerators(), dev.apple10 && dev.metal4);
+        assert_eq!(dev.has_native_fp8_nax(), dev.apple11 && dev.metal4);
         assert_eq!(dev.supports_raster_order_groups(), dev.dev.areRasterOrderGroupsSupported());
         assert!(dev.supports_raster_order_groups());
         assert_ne!(dev.pci_device_id(), 0);
