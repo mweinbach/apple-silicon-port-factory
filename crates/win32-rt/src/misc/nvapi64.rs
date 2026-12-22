@@ -32,8 +32,16 @@ const NVAPI_OK: i32 = 0;
 const NVAPI_ERROR: i32 = -1;
 const NVAPI_INVALID_ARGUMENT: i32 = -5;
 const NVAPI_NVIDIA_DEVICE_NOT_FOUND: i32 = -6;
-const NVAPI_EXECUTABLE_NOT_FOUND: i32 = -162;
-const NVAPI_SETTING_NOT_FOUND: i32 = -163;
+const NVAPI_INCOMPATIBLE_STRUCT_VERSION: i32 = -9;
+const NVAPI_STEREO_NOT_INITIALIZED: i32 = -140;
+const NVAPI_STEREO_NOT_ENABLED: i32 = -144;
+const NVAPI_STEREO_INVALID_DEVICE_INTERFACE: i32 = -146;
+const NVAPI_SETTING_NOT_FOUND: i32 = -160;
+const NVAPI_TOO_MANY_SETTINGS_IN_PROFILE: i32 = -162;
+const NVAPI_PROFILE_NOT_FOUND: i32 = -163;
+const NVAPI_EXECUTABLE_NOT_FOUND: i32 = -166;
+const NVAPI_MOSAIC_NOT_ACTIVE: i32 = -176;
+const NVAPI_INVALID_DISPLAY_ID: i32 = -187;
 
 const FAKE_PHYS_GPU: usize = 0x10DE_0001;
 const FAKE_LOG_GPU: usize = 0x10DE_1001;
@@ -164,7 +172,14 @@ const ID_NVAPI_D3D12_GET_CUDA_INDEP_DESC: u32 = 0x0DDA_C234;
 const ID_NVAPI_D3D12_IS_FATBIN_PTX_SUPPORTED: u32 = 0x70C0_7832;
 const ID_NVAPI_D3D12_CAPTURE_UAV_INFO: u32 = 0x6E5E_A9DB;
 
-// Stereo (3D Vision)
+// Display & Mosaic / Surround (`nvapi.h`, `nvapi_lite_surround.h`)
+const ID_NVAPI_DISP_GET_GDI_PRIMARY_DISPLAY_ID: u32 = 0x1E9D_8A31;
+const ID_NVAPI_DISP_GET_DISPLAY_ID_BY_DISPLAY_NAME: u32 = 0xAE45_7190;
+const ID_NVAPI_MOSAIC_GET_DISPLAY_VIEWPORTS_BY_RESOLUTION: u32 = 0xDC6D_C8D3;
+
+// Stereo (3D Vision — discontinued by NVIDIA; reported honestly as unavailable)
+const ID_NVAPI_STEREO_GET_STEREO_SUPPORT: u32 = 0x296C_434D;
+const ID_NVAPI_STEREO_DISABLE: u32 = 0x2EC5_0C2B;
 const ID_NVAPI_STEREO_IS_ENABLED: u32 = 0x348F_F8E1;
 
 // DRS (Driver Settings) IDs — default-only (no driver profile overrides)
@@ -241,13 +256,20 @@ fn nvapi_status_message(status: i32) -> &'static [u8] {
         NVAPI_NVIDIA_DEVICE_NOT_FOUND => b"NVAPI_NVIDIA_DEVICE_NOT_FOUND\0",
         -7 => b"NVAPI_END_ENUMERATION\0",
         -8 => b"NVAPI_INVALID_HANDLE\0",
-        -9 => b"NVAPI_INCOMPATIBLE_STRUCT_VERSION\0",
+        NVAPI_INCOMPATIBLE_STRUCT_VERSION => b"NVAPI_INCOMPATIBLE_STRUCT_VERSION\0",
         -10 => b"NVAPI_HANDLE_INVALIDATED\0",
         -11 => b"NVAPI_OPENGL_CONTEXT_NOT_CURRENT\0",
         -14 => b"NVAPI_INVALID_POINTER\0",
         -104 => b"NVAPI_NOT_SUPPORTED\0",
-        NVAPI_EXECUTABLE_NOT_FOUND => b"NVAPI_EXECUTABLE_NOT_FOUND\0",
+        NVAPI_STEREO_NOT_INITIALIZED => b"NVAPI_STEREO_NOT_INITIALIZED\0",
+        NVAPI_STEREO_NOT_ENABLED => b"NVAPI_STEREO_NOT_ENABLED\0",
+        NVAPI_STEREO_INVALID_DEVICE_INTERFACE => b"NVAPI_STEREO_INVALID_DEVICE_INTERFACE\0",
         NVAPI_SETTING_NOT_FOUND => b"NVAPI_SETTING_NOT_FOUND\0",
+        NVAPI_TOO_MANY_SETTINGS_IN_PROFILE => b"NVAPI_TOO_MANY_SETTINGS_IN_PROFILE\0",
+        NVAPI_PROFILE_NOT_FOUND => b"NVAPI_PROFILE_NOT_FOUND\0",
+        NVAPI_EXECUTABLE_NOT_FOUND => b"NVAPI_EXECUTABLE_NOT_FOUND\0",
+        NVAPI_MOSAIC_NOT_ACTIVE => b"NVAPI_MOSAIC_NOT_ACTIVE\0",
+        NVAPI_INVALID_DISPLAY_ID => b"NVAPI_INVALID_DISPLAY_ID\0",
         _ => b"NVAPI_ERROR\0",
     }
 }
@@ -927,11 +949,148 @@ pub extern "win64" fn NvAPI_D3D12_GetRaytracingCaps(
     NVAPI_OK
 }
 
+#[repr(C)]
+struct NvRect {
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+}
+
+#[repr(C)]
+struct NvapiStereoCapsV1 {
+    version: u32,
+    flags: u32,
+    reserved2: [u32; 3],
+}
+
+const NVAPI_STEREO_CAPS_VER1: u32 =
+    (1 << 16) | (std::mem::size_of::<NvapiStereoCapsV1>() as u32);
+
+#[inline]
+fn nvapi_display_id(idx: usize, m: &crate::macos::display::Monitor) -> u32 {
+    if m.id != 0 {
+        m.id
+    } else {
+        (idx as u32).saturating_add(1)
+    }
+}
+
+fn parse_display_device_index(name: &str) -> Option<usize> {
+    let stripped = name
+        .strip_prefix(r"\\.\")
+        .or_else(|| name.strip_prefix(r"\\"))?;
+    let rest = stripped
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("DISPLAY"))
+        .and_then(|_| stripped.get(7..))?;
+    let one_based: usize = rest.parse().ok()?;
+    one_based.checked_sub(1)
+}
+
+unsafe extern "win64" fn nvapi_disp_get_gdi_primary_display_id(display_id: *mut u32) -> i32 {
+    if !nvapi_enabled() {
+        return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    }
+    if display_id.is_null() {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    let ms = crate::user32::monitor::guest_monitors(false);
+    let Some((idx, primary)) = ms
+        .iter()
+        .enumerate()
+        .find(|(_, m)| m.primary)
+        .or_else(|| ms.iter().enumerate().next())
+    else {
+        return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    };
+    std::ptr::write_unaligned(display_id, nvapi_display_id(idx, primary));
+    NVAPI_OK
+}
+
+unsafe extern "win64" fn nvapi_disp_get_display_id_by_display_name(
+    display_name: *const c_char,
+    display_id: *mut u32,
+) -> i32 {
+    if !nvapi_enabled() {
+        return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    }
+    if display_name.is_null() || display_id.is_null() {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    let Ok(name) = CStr::from_ptr(display_name).to_str() else {
+        return NVAPI_INVALID_ARGUMENT;
+    };
+    let Some(idx) = parse_display_device_index(name) else {
+        return NVAPI_INVALID_ARGUMENT;
+    };
+    let ms = crate::user32::monitor::guest_monitors(false);
+    let Some(m) = ms.get(idx) else {
+        return NVAPI_INVALID_ARGUMENT;
+    };
+    std::ptr::write_unaligned(display_id, nvapi_display_id(idx, m));
+    NVAPI_OK
+}
+
+/// `NvAPI_Mosaic_GetDisplayViewportsByResolution` (`nvapi_lite_surround.h`).
+///
+/// macOS/iOS expose independent displays rather than an NVIDIA Mosaic/Surround
+/// spanned topology, so valid queries return `NVAPI_MOSAIC_NOT_ACTIVE` (`-176`),
+/// matching NVIDIA's driver and `dxvk-nvapi` when Surround is inactive.
+unsafe extern "win64" fn nvapi_mosaic_get_display_viewports_by_resolution(
+    display_id: u32,
+    src_width: u32,
+    src_height: u32,
+    viewports: *mut NvRect,
+    bezel_corrected: *mut u8,
+) -> i32 {
+    if !nvapi_enabled() {
+        return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    }
+    if display_id == 0 || viewports.is_null() || (src_width == 0) != (src_height == 0) {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    let ms = crate::user32::monitor::guest_monitors(false);
+    let known = ms
+        .iter()
+        .enumerate()
+        .any(|(idx, m)| nvapi_display_id(idx, m) == display_id);
+    if !known {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    std::ptr::write_unaligned(viewports, NvRect { left: 0, top: 0, right: 0, bottom: 0 });
+    if !bezel_corrected.is_null() {
+        std::ptr::write_unaligned(bezel_corrected, 0);
+    }
+    NVAPI_MOSAIC_NOT_ACTIVE
+}
+
 unsafe extern "win64" fn nvapi_stereo_is_enabled(is_enabled: *mut u8) -> i32 {
     if is_enabled.is_null() {
         return NVAPI_INVALID_ARGUMENT;
     }
     std::ptr::write_unaligned(is_enabled, 0);
+    NVAPI_OK
+}
+
+unsafe extern "win64" fn nvapi_stereo_disable() -> i32 {
+    NVAPI_OK
+}
+
+unsafe extern "win64" fn nvapi_stereo_get_stereo_support(
+    _monitor: usize,
+    caps: *mut NvapiStereoCapsV1,
+) -> i32 {
+    if caps.is_null() {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    let ver = std::ptr::read_unaligned(std::ptr::addr_of!((*caps).version));
+    if ver != NVAPI_STEREO_CAPS_VER1 {
+        return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+    }
+    // Per `nvapi.h`, return 0 for all stereo modes when stereoscopic output is unsupported.
+    std::ptr::write_unaligned(std::ptr::addr_of_mut!((*caps).flags), 0);
+    std::ptr::write_unaligned(std::ptr::addr_of_mut!((*caps).reserved2), [0; 3]);
     NVAPI_OK
 }
 
@@ -1011,6 +1170,19 @@ pub extern "win64" fn nvapi_QueryInterface(id: u32) -> usize {
             NvAPI_D3D12_SetNvShaderExtnSlotSpace as *const () as usize
         }
         ID_NVAPI_D3D12_GET_RAYTRACING_CAPS => NvAPI_D3D12_GetRaytracingCaps as *const () as usize,
+        ID_NVAPI_DISP_GET_GDI_PRIMARY_DISPLAY_ID => {
+            nvapi_disp_get_gdi_primary_display_id as *const () as usize
+        }
+        ID_NVAPI_DISP_GET_DISPLAY_ID_BY_DISPLAY_NAME => {
+            nvapi_disp_get_display_id_by_display_name as *const () as usize
+        }
+        ID_NVAPI_MOSAIC_GET_DISPLAY_VIEWPORTS_BY_RESOLUTION => {
+            nvapi_mosaic_get_display_viewports_by_resolution as *const () as usize
+        }
+        ID_NVAPI_STEREO_GET_STEREO_SUPPORT => {
+            nvapi_stereo_get_stereo_support as *const () as usize
+        }
+        ID_NVAPI_STEREO_DISABLE => nvapi_stereo_disable as *const () as usize,
         ID_NVAPI_STEREO_IS_ENABLED => nvapi_stereo_is_enabled as *const () as usize,
         _ => {
             if nvapi_enabled() {
@@ -1031,15 +1203,27 @@ pub extern "win64" fn nvapi_QueryInterface(id: u32) -> usize {
     addr
 }
 
-/// Secondary `nvapi64.dll` entry point queried by NVAPI's static loader for direct
-/// (low-overhead) method dispatch. No direct methods are implemented, so return `0`
-/// (callers check for null and skip cleanly, matching `nvapi_QueryInterface`).
+/// Secondary `nvapi64.dll` entry point queried by NVAPI's static loader for
+/// `INvAPI_DirectD3D12GraphicsCommandList` direct dispatch (`nvapi.h`):
+/// * `3` — `INvAPI_DirectD3D12GraphicsCommandList::DispatchGraphics(NvU32)`
+/// * `4` — `INvAPI_DirectD3D12GraphicsCommandList::SetMarker(void*, NvU32)`
+///
+/// `DispatchGraphics` is an undocumented NVIDIA driver-only command-list extension
+/// returning `void`, and `NvAPI_DirectD3D12GraphicsCommandList_Create` is kept
+/// unimplemented (`NVAPI_NO_IMPLEMENTATION`) so callers are never handed a handle
+/// that silently drops GPU work. Returning `0` lets NVAPI's static wrapper skip
+/// cleanly without printing a missing-export warning or faking support.
 pub extern "win64" fn nvapi_Direct_GetMethod(id: u32) -> usize {
     if nvapi_enabled() {
         static UNKNOWN_DIRECT: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
         let mut g = UNKNOWN_DIRECT.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap();
         if g.insert(id) {
-            log::debug!(target: "d3d", "nvapi64: unknown Direct_GetMethod id {id:#010x}");
+            let name = match id {
+                3 => " (INvAPI_DirectD3D12GraphicsCommandList::DispatchGraphics)",
+                4 => " (INvAPI_DirectD3D12GraphicsCommandList::SetMarker)",
+                _ => "",
+            };
+            log::debug!(target: "d3d", "nvapi64: unsupported Direct_GetMethod id {id:#x}{name}");
         }
     }
     0
@@ -1164,5 +1348,133 @@ mod tests {
             assert_eq!(nvapi_stereo_is_enabled(&mut enabled), NVAPI_OK);
         }
         assert_eq!(enabled, 0);
+        assert_ne!(nvapi_QueryInterface(ID_NVAPI_STEREO_DISABLE), 0);
+        assert_ne!(nvapi_QueryInterface(ID_NVAPI_STEREO_GET_STEREO_SUPPORT), 0);
+        assert_eq!(std::mem::size_of::<NvapiStereoCapsV1>(), 20);
+        assert_eq!(NVAPI_STEREO_CAPS_VER1, 0x0001_0014);
+        let mut caps = NvapiStereoCapsV1 { version: 0, flags: 7, reserved2: [1, 2, 3] };
+        unsafe {
+            assert_eq!(nvapi_stereo_disable(), NVAPI_OK);
+            assert_eq!(nvapi_stereo_get_stereo_support(0, std::ptr::null_mut()), NVAPI_INVALID_ARGUMENT);
+            assert_eq!(nvapi_stereo_get_stereo_support(0, &mut caps), NVAPI_INCOMPATIBLE_STRUCT_VERSION);
+            caps.version = NVAPI_STEREO_CAPS_VER1;
+            assert_eq!(nvapi_stereo_get_stereo_support(0, &mut caps), NVAPI_OK);
+        }
+        assert_eq!(caps.flags, 0);
+        assert_eq!(caps.reserved2, [0, 0, 0]);
+    }
+
+    #[test]
+    fn nvapi_disp_ids_mosaic_and_status_codes() {
+        assert_eq!(std::mem::size_of::<NvRect>(), 16);
+        assert_eq!(NVAPI_SETTING_NOT_FOUND, -160);
+        assert_eq!(NVAPI_EXECUTABLE_NOT_FOUND, -166);
+        assert_eq!(NVAPI_MOSAIC_NOT_ACTIVE, -176);
+
+        let mut msg = [0u8; 64];
+        assert_eq!(NvAPI_GetErrorMessage(NVAPI_MOSAIC_NOT_ACTIVE, msg.as_mut_ptr()), NVAPI_OK);
+        assert_eq!(CStr::from_bytes_until_nul(&msg).unwrap().to_str().unwrap(), "NVAPI_MOSAIC_NOT_ACTIVE");
+        assert_eq!(NvAPI_GetErrorMessage(NVAPI_SETTING_NOT_FOUND, msg.as_mut_ptr()), NVAPI_OK);
+        assert_eq!(CStr::from_bytes_until_nul(&msg).unwrap().to_str().unwrap(), "NVAPI_SETTING_NOT_FOUND");
+        assert_eq!(NvAPI_GetErrorMessage(NVAPI_EXECUTABLE_NOT_FOUND, msg.as_mut_ptr()), NVAPI_OK);
+        assert_eq!(CStr::from_bytes_until_nul(&msg).unwrap().to_str().unwrap(), "NVAPI_EXECUTABLE_NOT_FOUND");
+
+        struct Restore(Option<std::ffi::OsString>, Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (k, v) in [
+                    ("PORT_ENABLE_NVAPI", &self.0),
+                    ("AW2_ENABLE_NVAPI", &self.1),
+                    ("PORT_GPU_VENDOR", &self.2),
+                ] {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(
+            std::env::var_os("PORT_ENABLE_NVAPI"),
+            std::env::var_os("AW2_ENABLE_NVAPI"),
+            std::env::var_os("PORT_GPU_VENDOR"),
+        );
+        std::env::remove_var("PORT_ENABLE_NVAPI");
+        std::env::remove_var("AW2_ENABLE_NVAPI");
+        std::env::remove_var("PORT_GPU_VENDOR");
+
+        let mut id = 0u32;
+        unsafe {
+            assert_eq!(nvapi_disp_get_gdi_primary_display_id(&mut id), NVAPI_NVIDIA_DEVICE_NOT_FOUND);
+            assert_eq!(
+                nvapi_disp_get_display_id_by_display_name(c"\\\\.\\DISPLAY1".as_ptr(), &mut id),
+                NVAPI_NVIDIA_DEVICE_NOT_FOUND
+            );
+        }
+
+        std::env::set_var("PORT_GPU_VENDOR", "nvidia");
+        assert_ne!(nvapi_QueryInterface(ID_NVAPI_DISP_GET_GDI_PRIMARY_DISPLAY_ID), 0);
+        assert_ne!(nvapi_QueryInterface(ID_NVAPI_DISP_GET_DISPLAY_ID_BY_DISPLAY_NAME), 0);
+        assert_ne!(nvapi_QueryInterface(ID_NVAPI_MOSAIC_GET_DISPLAY_VIEWPORTS_BY_RESOLUTION), 0);
+
+        unsafe {
+            assert_eq!(nvapi_disp_get_gdi_primary_display_id(std::ptr::null_mut()), NVAPI_INVALID_ARGUMENT);
+            // Unaligned output write.
+            let mut raw = [0u8; 8];
+            assert_eq!(
+                nvapi_disp_get_gdi_primary_display_id(raw[1..].as_mut_ptr() as *mut u32),
+                NVAPI_OK
+            );
+            id = u32::from_le_bytes(raw[1..5].try_into().unwrap());
+            assert_ne!(id, 0);
+
+            let mut by_name = 0u32;
+            assert_eq!(
+                nvapi_disp_get_display_id_by_display_name(c"\\\\.\\display1".as_ptr(), &mut by_name),
+                NVAPI_OK
+            );
+            assert_eq!(by_name, id);
+            assert_eq!(
+                nvapi_disp_get_display_id_by_display_name(c"\\\\DISPLAY1".as_ptr(), &mut by_name),
+                NVAPI_OK
+            );
+            assert_eq!(by_name, id);
+            assert_eq!(
+                nvapi_disp_get_display_id_by_display_name(c"DISPLAY1".as_ptr(), &mut by_name),
+                NVAPI_INVALID_ARGUMENT
+            );
+            assert_eq!(
+                nvapi_disp_get_display_id_by_display_name(c"\\\\.\\DISPLAY999".as_ptr(), &mut by_name),
+                NVAPI_INVALID_ARGUMENT
+            );
+
+            let mut vp = NvRect { left: 1, top: 2, right: 3, bottom: 4 };
+            let mut bezel = 9u8;
+            assert_eq!(
+                nvapi_mosaic_get_display_viewports_by_resolution(0, 1920, 1080, &mut vp, &mut bezel),
+                NVAPI_INVALID_ARGUMENT
+            );
+            assert_eq!(
+                nvapi_mosaic_get_display_viewports_by_resolution(id, 1920, 0, &mut vp, &mut bezel),
+                NVAPI_INVALID_ARGUMENT
+            );
+            assert_eq!(
+                nvapi_mosaic_get_display_viewports_by_resolution(id, 1920, 1080, std::ptr::null_mut(), &mut bezel),
+                NVAPI_INVALID_ARGUMENT
+            );
+            assert_eq!(
+                nvapi_mosaic_get_display_viewports_by_resolution(0xDEAD_BEEF, 1920, 1080, &mut vp, &mut bezel),
+                NVAPI_INVALID_ARGUMENT
+            );
+            assert_eq!(
+                nvapi_mosaic_get_display_viewports_by_resolution(id, 0, 0, &mut vp, &mut bezel),
+                NVAPI_MOSAIC_NOT_ACTIVE
+            );
+            assert_eq!((vp.left, vp.top, vp.right, vp.bottom, bezel), (0, 0, 0, 0, 0));
+            assert_eq!(
+                nvapi_mosaic_get_display_viewports_by_resolution(id, 1920, 1080, &mut vp, std::ptr::null_mut()),
+                NVAPI_MOSAIC_NOT_ACTIVE
+            );
+        }
     }
 }
