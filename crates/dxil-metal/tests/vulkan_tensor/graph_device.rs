@@ -73,7 +73,7 @@ use dxil_metal::vulkan_shader::program::{
 };
 use metal::floats;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::MTLDevice;
+use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
 
 fn open(device: &ProtocolObject<dyn MTLDevice>, name: &str) -> Pipeline {
     let saved = read(name);
@@ -485,4 +485,23 @@ fn replay_graphs() {
     asymmetric(&open(&device, "asymmetric"));
     rounding(&open(&device, "rounding"));
     widening(&open(&device, "widen"));
+}
+
+/// One dispatch consumes the previous one's output, so this also needs the
+/// barrier between them.
+#[test]
+#[ignore = "requires Xcode Metal tools and a physical Metal 4 device"]
+fn authored_graph_runs_on_metal4() {
+    let words = graph_fixtures::widening();
+    let t = tensor::translate(&[program::Stage {
+        words: &words,
+        entry: "test_graph",
+        model: None,
+        specialization: &[],
+    }])
+    .unwrap();
+    let tools = sm::MetalToolchain::discover(sm::MetalTarget::macos(26, 0)).unwrap();
+    let device = MTLCreateSystemDefaultDevice().unwrap();
+    let library = program::load_library(&device, &tools.compile(&t.msl).unwrap()).unwrap();
+    widening(&Pipeline::new(&device, &library, &t.functions, &t.interface).unwrap());
 }

@@ -1,5 +1,6 @@
 //! Vulkan buffers, images, image views, and samplers backed by Metal 4 objects.
 
+use crate::device::supports_image_view_min_lod;
 use crate::format::*;
 use crate::memory::{
     VkDeviceMemoryObj, BUFFER_ALIGNMENT, MEM_TYPE_ALL_BITS, MEM_TYPE_PRIVATE, SPARSE_PAGE_BYTES,
@@ -7,7 +8,7 @@ use crate::memory::{
 };
 use crate::vk::*;
 use dxil_metal::spirv_metal::extensions::arrays::metal::ArraySampler;
-use metal_core::Device;
+use metal_core::{m41, Device};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSRange;
@@ -948,6 +949,7 @@ impl VkImageViewObj {
         image: Arc<VkImageObj>,
         ci: &VkImageViewCreateInfo,
         ycbcr: Option<Arc<VkSamplerYcbcrConversionObj>>,
+        min_lod: f32,
     ) -> Result<Self, VkResult> {
         let r = ci.subresource_range;
         let base_mip = r.base_mip_level;
@@ -1080,7 +1082,13 @@ impl VkImageViewObj {
             _ => return Err(VK_ERROR_INITIALIZATION_FAILED),
         };
 
-        let same_whole = mtl_format == image.mtl_format
+        // Vulkan and Metal both express `minLod` relative to the image, not to the view.
+        let min_lod = m41::resolve_view_min_lod((base_mip, level_count), min_lod);
+        if min_lod > 0.0 && !supports_image_view_min_lod(image.dev) {
+            return Err(VK_ERROR_FORMAT_NOT_SUPPORTED);
+        }
+        let same_whole = min_lod == 0.0
+            && mtl_format == image.mtl_format
             && view_type == base_tex.textureType()
             && base_mip == 0
             && level_count == image.mip_levels
@@ -1106,7 +1114,11 @@ impl VkImageViewObj {
                 alpha: vk_swizzle(ci.components.a, MTLTextureSwizzle::Alpha),
             };
             unsafe {
-                if vk_swizzle_is_identity(ci.components) {
+                if min_lod > 0.0 {
+                    m41::texture_view_with_min_lod(
+                        base_tex, mtl_format, view_type, levels, slices, Some(swizzle), min_lod,
+                    )
+                } else if vk_swizzle_is_identity(ci.components) {
                     base_tex.newTextureViewWithPixelFormat_textureType_levels_slices(
                         mtl_format, view_type, levels, slices,
                     )

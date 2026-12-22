@@ -5,7 +5,7 @@
 use dxil_metal::{
     spirv_metal::{MetalTarget, MetalToolchain},
     vulkan_shader::program::{
-        self, tessellation as tess, ExecutionModel as Model, Function, Stage,
+        self, metal4, tessellation as tess, ExecutionModel as Model, Function, Stage,
     },
     vulkan_store::digest,
 };

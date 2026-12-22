@@ -146,6 +146,7 @@ const EM_TESS_CONTROL: u32 = 1;
 const EM_TESS_EVAL: u32 = 2;
 const EM_GEOMETRY: u32 = 3;
 const EM_FRAGMENT: u32 = 4;
+const EM_MESH: u32 = 5365;
 const EM_RAYGEN: u32 = 5313;
 const EM_MISS: u32 = 5317;
 const EM_CALLABLE: u32 = 5318;
@@ -245,6 +246,108 @@ fn hash_stage_ref(h: &mut KeyHasher, model: u32, s: &VulkanStageRef) {
         .u32(s.specialization.len() as u32);
     for &(id, bits) in &s.specialization {
         h.u32(id).u32(bits);
+    }
+}
+
+/// `PORT_VULKAN_SEALED_STATS`: build the instrumented statistics programs into sealed
+/// bundles, and report `pipelineStatisticsQuery` when playing one back. Set it in the game
+/// manifest so that both the build and the player see it.
+pub fn sealed_statistics() -> bool {
+    std::env::var("PORT_VULKAN_SEALED_STATS").is_ok_and(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+/// A program that counts what Metal has no statistics counter for. The renderer compiles
+/// one when a query first needs it. A sealed bundle must already contain it.
+#[derive(Clone, Copy, Debug)]
+pub enum VulkanStatistics<'a> {
+    Fragment(&'a VulkanStageRef),
+    Mesh(&'a VulkanStageRef),
+    /// The vertex stage as a compute kernel, for clipping statistics.
+    Vertex(&'a VulkanStageRef),
+    Geometry {
+        vertex: Option<&'a VulkanStageRef>,
+        geometry: &'a VulkanStageRef,
+        fragment: &'a VulkanStageRef,
+    },
+}
+
+impl<'a> VulkanStatistics<'a> {
+    fn stages(&self) -> Vec<(u32, &'a VulkanStageRef)> {
+        match *self {
+            Self::Fragment(s) => vec![(EM_FRAGMENT, s)],
+            Self::Mesh(s) => vec![(EM_MESH, s)],
+            Self::Vertex(s) => vec![(EM_VERTEX, s)],
+            Self::Geometry {
+                vertex,
+                geometry,
+                fragment,
+            } => vertex
+                .map(|v| (EM_VERTEX, v))
+                .into_iter()
+                .chain([(EM_GEOMETRY, geometry), (EM_FRAGMENT, fragment)])
+                .collect(),
+        }
+    }
+
+    pub fn kind(&self) -> vk::VulkanProgramKind {
+        match self {
+            Self::Fragment(_) => vk::VulkanProgramKind::FragmentStats,
+            Self::Mesh(_) => vk::VulkanProgramKind::MeshStats,
+            Self::Vertex(_) => vk::VulkanProgramKind::TessVertex,
+            Self::Geometry { .. } => vk::VulkanProgramKind::GeometryStats,
+        }
+    }
+
+    fn request_hash(&self) -> u128 {
+        if let Self::Vertex(v) = self {
+            return VulkanRecipe::tess_vs_request_hash(v);
+        }
+        let mut h = KeyHasher::new("port-factory/vk-statistics/v1");
+        for (model, s) in self.stages() {
+            hash_stage_ref(&mut h, model, s);
+        }
+        h.finish()
+    }
+
+    pub fn artifact_key(&self, namespace: &str) -> u128 {
+        vk::program_key(namespace, self.kind(), self.request_hash())
+    }
+
+    pub fn validate(&self, shader: &CompiledShader) -> Result<(), String> {
+        let m = vk::validate_program_artifact(shader).map_err(|e| e.to_string())?;
+        if m.kind != self.kind() || m.request_hash != self.request_hash() {
+            return Err("Vulkan statistics artifact mismatch".into());
+        }
+        Ok(())
+    }
+
+    pub fn compile(
+        &self,
+        pipe: &ShaderPipeline,
+        mut read: impl FnMut(u128) -> Result<Vec<u8>, String>,
+    ) -> Result<Arc<CompiledShader>, String> {
+        let stages = self.stages();
+        let blobs: Vec<Vec<u8>> = stages
+            .iter()
+            .map(|(_, s)| read(s.spirv_hash))
+            .collect::<Result<_, _>>()?;
+        let inputs: Vec<_> = stages
+            .iter()
+            .zip(&blobs)
+            .map(|(&(model, s), spirv)| vk::ProgramStageInput {
+                spirv,
+                model,
+                entry: &s.entry,
+                specialization: &s.specialization,
+            })
+            .collect();
+        pipe.compile_vulkan_program(self.kind(), self.request_hash(), &inputs, None)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -499,8 +602,17 @@ impl VulkanRecipe {
         h.finish()
     }
 
-    fn tess_eval_cs_request_hash(control: &VulkanStageRef, evaluation: &VulkanStageRef) -> u128 {
-        let mut h = KeyHasher::new("port-factory/vk-tess-eval-cs/v2");
+    /// Including the vertex stage requests its object and mesh functions as well.
+    fn tess_eval_cs_request_hash(
+        vertex: Option<&VulkanStageRef>,
+        control: &VulkanStageRef,
+        evaluation: &VulkanStageRef,
+    ) -> u128 {
+        let mut h = KeyHasher::new("port-factory/vk-tess-eval-cs/v3");
+        h.u32(u32::from(vertex.is_some()));
+        if let Some(v) = vertex {
+            hash_stage_ref(&mut h, EM_VERTEX, v);
+        }
         hash_stage_ref(&mut h, EM_TESS_CONTROL, control);
         hash_stage_ref(&mut h, EM_TESS_EVAL, evaluation);
         h.finish()
@@ -550,6 +662,71 @@ impl VulkanRecipe {
         h.finish()
     }
 
+    /// True when a sealed bundle needs more than this recipe's separate stages: a linked
+    /// program, or its statistics programs when the bundle includes those.
+    pub fn needs_program_replay(&self, statistics: bool) -> bool {
+        self.is_linked_program() || (statistics && !self.statistics().is_empty())
+    }
+
+    /// Every statistics program a draw with this pipeline can need.
+    pub fn statistics(&self) -> Vec<VulkanStatistics<'_>> {
+        use VulkanStatistics as S;
+        match self {
+            Self::Compute { .. } | Self::RayTracing { .. } => vec![],
+            Self::Graphics {
+                vertex, fragment, ..
+            } => std::iter::once(S::Vertex(vertex))
+                .chain(fragment.as_ref().map(S::Fragment))
+                .collect(),
+            Self::Mesh { mesh, fragment, .. } => std::iter::once(S::Mesh(mesh))
+                .chain(fragment.as_ref().map(S::Fragment))
+                .collect(),
+            Self::Tessellation { fragment, .. } => fragment.iter().map(S::Fragment).collect(),
+            Self::Geometry {
+                vertex,
+                geometry,
+                fragment,
+                ..
+            } => fragment
+                .iter()
+                .map(|fragment| S::Geometry {
+                    vertex: Some(vertex),
+                    geometry,
+                    fragment,
+                })
+                .collect(),
+            Self::TessellationGeometry {
+                geometry, fragment, ..
+            } => fragment
+                .iter()
+                .map(|fragment| S::Geometry {
+                    vertex: None,
+                    geometry,
+                    fragment,
+                })
+                .collect(),
+        }
+    }
+
+    /// [`Self::compile`] for a sealed bundle. With [`sealed_statistics`] this also builds
+    /// the statistics programs. Shaders that cannot be instrumented are reported, and
+    /// their pipelines then fail only a draw inside such a query.
+    pub fn compile_for_bundle(
+        &self,
+        pipe: &ShaderPipeline,
+        mut read: impl FnMut(u128) -> Result<Vec<u8>, String>,
+    ) -> Result<Vec<Arc<CompiledShader>>, String> {
+        let stages = self.compile(pipe, &mut read)?;
+        if sealed_statistics() && !crate::cache::source_compilation_disabled() {
+            for s in self.statistics() {
+                if let Err(e) = s.compile(pipe, &mut read) {
+                    log::warn!(target: "shaders", "no {} program for this bundle: {e}", s.kind().as_str());
+                }
+            }
+        }
+        Ok(stages)
+    }
+
     pub fn artifact_keys(&self, namespace: &str) -> Result<Vec<u128>, String> {
         match self {
             Self::Compute { .. } | Self::Graphics { .. } | Self::Mesh { .. } => self
@@ -591,7 +768,7 @@ impl VulkanRecipe {
                     vk::program_key(
                         namespace,
                         vk::VulkanProgramKind::TessEvalCompute,
-                        Self::tess_eval_cs_request_hash(control, evaluation),
+                        Self::tess_eval_cs_request_hash(Some(vertex), control, evaluation),
                     ),
                 ];
                 if let Some(f) = fragment {
@@ -626,7 +803,7 @@ impl VulkanRecipe {
                 vk::program_key(
                     namespace,
                     vk::VulkanProgramKind::TessEvalCompute,
-                    Self::tess_eval_cs_request_hash(control, evaluation),
+                    Self::tess_eval_cs_request_hash(None, control, evaluation),
                 ),
                 vk::program_key(
                     namespace,
@@ -727,7 +904,7 @@ impl VulkanRecipe {
                 check_prog(
                     stages[2],
                     vk::VulkanProgramKind::TessEvalCompute,
-                    Self::tess_eval_cs_request_hash(control, evaluation),
+                    Self::tess_eval_cs_request_hash(Some(vertex), control, evaluation),
                 )?;
                 if let Some(f) = fragment {
                     check_single(stages[3], ShaderStage::Fragment, f)?;
@@ -760,7 +937,7 @@ impl VulkanRecipe {
                 check_prog(
                     stages[2],
                     vk::VulkanProgramKind::TessEvalCompute,
-                    Self::tess_eval_cs_request_hash(control, evaluation),
+                    Self::tess_eval_cs_request_hash(None, control, evaluation),
                 )?;
                 check_prog(
                     stages[3],
@@ -886,6 +1063,16 @@ impl VulkanRecipe {
                         specialization: &evaluation.specialization,
                     },
                 ];
+                let with_vertex = [
+                    vk::ProgramStageInput {
+                        spirv: &vb,
+                        model: EM_VERTEX,
+                        entry: &vertex.entry,
+                        specialization: &vertex.specialization,
+                    },
+                    pair[0],
+                    pair[1],
+                ];
                 out.push(
                     pipe.compile_vulkan_program(
                         vk::VulkanProgramKind::Tessellation,
@@ -898,8 +1085,8 @@ impl VulkanRecipe {
                 out.push(
                     pipe.compile_vulkan_program(
                         vk::VulkanProgramKind::TessEvalCompute,
-                        Self::tess_eval_cs_request_hash(control, evaluation),
-                        &pair,
+                        Self::tess_eval_cs_request_hash(Some(vertex), control, evaluation),
+                        &with_vertex,
                         None,
                     )
                     .map_err(|e| e.to_string())?,
@@ -966,7 +1153,7 @@ impl VulkanRecipe {
                 out.push(
                     pipe.compile_vulkan_program(
                         vk::VulkanProgramKind::TessEvalCompute,
-                        Self::tess_eval_cs_request_hash(control, evaluation),
+                        Self::tess_eval_cs_request_hash(None, control, evaluation),
                         &pair,
                         None,
                     )
@@ -1708,6 +1895,78 @@ impl VulkanRecipe {
 mod tests {
     use super::*;
     use crate::pso_manifest::{decode_recipe, encode_recipe, PsoRecipe, KIND_VULKAN};
+
+    fn wgsl(source: &str) -> Vec<u8> {
+        let m = naga::front::wgsl::parse_str(source).unwrap();
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&m)
+        .unwrap();
+        naga::back::spv::write_vec(&m, &info, &Default::default(), None)
+            .unwrap()
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires Xcode Metal tools"]
+    fn sealed_reader_finds_every_statistics_program() {
+        let vs = wgsl("@vertex fn main(@location(0) p: vec4f) -> @builtin(position) vec4f { return p; }");
+        let fs = wgsl("@fragment fn main() -> @location(0) vec4f { return vec4f(1.0); }");
+        let stage = |spirv: &[u8], flip_y| VulkanStageRef {
+            spirv_hash: crate::hash::hash128(spirv),
+            entry: "main".into(),
+            specialization: vec![],
+            optimize: true,
+            flip_y,
+            point_size: false,
+        };
+        let recipe = VulkanRecipe::Graphics {
+            vertex: stage(&vs, true),
+            fragment: Some(stage(&fs, false)),
+            topology_class: 3,
+            sample_count: 1,
+            color_formats: vec![37],
+            blend: vec![],
+            depth_format: 0,
+            stencil_format: 0,
+            vertex_bindings: vec![],
+            vertex_attrs: vec![],
+            alpha_to_coverage: false,
+            rasterizer_discard: false,
+        };
+        assert!(!recipe.needs_program_replay(false) && recipe.needs_program_replay(true));
+        let read = |h| {
+            [&vs, &fs]
+                .into_iter()
+                .find(|b| crate::hash::hash128(b) == h)
+                .cloned()
+                .ok_or_else(|| "missing blob".to_owned())
+        };
+        let dir = std::env::temp_dir().join(format!("pf-vk-stats-{}", std::process::id()));
+        let config = || crate::CacheConfig {
+            disk_dir: Some(dir.clone()),
+            ..crate::CacheConfig::memory_only()
+        };
+        let build = ShaderPipeline::with_backend(config(), crate::BackendKind::InProcess).unwrap();
+        let built: Vec<_> = recipe
+            .statistics()
+            .iter()
+            .map(|s| s.compile(&build, read).unwrap())
+            .collect();
+        assert_eq!(built.len(), 2);
+        let reader = ShaderPipeline::with_backend(config(), crate::BackendKind::CacheOnly).unwrap();
+        for (s, shader) in recipe.statistics().iter().zip(&built) {
+            let found = s.compile(&reader, read).unwrap();
+            s.validate(&found).unwrap();
+            assert_eq!(found.metallib, shader.metallib);
+            assert_eq!(found.key, s.artifact_key(reader.converter_fingerprint()));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn vulkan_recipes_roundtrip_and_reject_truncation() {

@@ -1,8 +1,9 @@
-//! Vulkan tessellation for an explicit Metal patch host.
+//! Vulkan tessellation for an explicit Metal 4 host.
 //!
-//! The kernel consumes the previous vertex stage's assembled patches. The
-//! fixed-function Metal tessellator feeds the evaluation vertex function.
-//! See [the host ABI](tessellation/README.md). Neither entry has the ABI of
+//! The control kernel consumes the previous vertex stage's assembled patches. An
+//! object function counts each patch's primitives and a mesh function subdivides and
+//! evaluates them. [`translate_pipeline`] moves the vertex and control stages into the
+//! object function too. See [the host ABI](tessellation/README.md). Neither entry has the ABI of
 //! a standalone shader passed to the stock Vulkan module bridge.
 
 use super::{ExecutionModel as Model, Failure, Function, FunctionKind, Stage, Translation};
@@ -12,6 +13,7 @@ mod emit;
 #[cfg(feature = "metal")]
 mod host;
 mod import;
+mod mesh;
 #[cfg(feature = "metal")]
 mod metal;
 mod phases;
@@ -19,10 +21,11 @@ mod phases;
 mod tests;
 
 pub use abi::*;
+pub use mesh::{Meshlets, PipelineStages, VertexArgument, VertexStage, DRAW};
 #[cfg(feature = "metal")]
 pub use host::{Argument, BoundDraw, PatchBuffers};
 #[cfg(feature = "metal")]
-pub use metal::{configure_render, link};
+pub use metal::{configure_mesh, link};
 
 type Result<T> = std::result::Result<T, Failure>;
 fn invalid(why: impl Into<String>) -> Failure {
@@ -59,17 +62,13 @@ pub fn translate(stages: &[Stage<'_>]) -> Result<Translation> {
         )?;
     let mut msl = String::from("#include <metal_stdlib>\n#include <simd/simd.h>\n");
     let control = control
-        .map(|s| emit::stage(import::lower(s, modes)?, true, &mut msl))
+        .map(|s| Ok(emit::control(import::lower(s, modes)?, &mut msl)?.1))
         .transpose()?;
-    let isoline = modes.domain == Some(Domain::Isoline);
     let evaluation = evaluation
         .map(|s| {
-            let lowered = import::lower(s, modes)?;
-            if isoline {
-                emit::stage_eval_compute(lowered, &mut msl)
-            } else {
-                emit::stage(lowered, false, &mut msl)
-            }
+            let (wrapper, layout) = emit::evaluation(import::lower(s, modes)?, &mut msl)?;
+            mesh::buffers(&mut msl, &wrapper, &layout)?;
+            Ok(layout)
         })
         .transpose()?;
     let interface = Interface::new(control, evaluation)?;
@@ -84,30 +83,61 @@ pub fn translate(stages: &[Stage<'_>]) -> Result<Translation> {
 /// pure-compute Metal 4 kernel (`pf_tess_evaluate_cs_*`) that preserves Vulkan
 /// clip-space Y and packs selected `Position`/`Location(n)` outputs into the
 /// destination word buffer, plus a matching Metal 4 fetch vertex shader
-/// (`pf_tess_fetch_*`) for standalone tessellation draws without `drawPatches`.
+/// (`pf_tess_fetch_*`).
 pub(crate) fn translate_evaluation_compute(stages: &[Stage<'_>]) -> Result<Translation> {
+    evaluation_program(stages, None).map(|(t, _)| t)
+}
+
+/// [`translate_evaluation_compute`], and also an object and mesh function that run
+/// `vertex`, control and evaluation in one render pipeline. The vertex stage's buffer
+/// slots from `fixed` keep their positions.
+pub(crate) fn translate_pipeline(
+    stages: &[Stage<'_>],
+    vertex: &VertexStage,
+    fixed: u32,
+) -> Result<(Translation, PipelineStages)> {
+    let (t, stages) = evaluation_program(stages, Some((vertex, fixed)))?;
+    Ok((t, stages.expect("requested object and mesh functions")))
+}
+
+fn evaluation_program(
+    stages: &[Stage<'_>],
+    pipeline: Option<(&VertexStage, u32)>,
+) -> Result<(Translation, Option<PipelineStages>)> {
     use Model::{TessellationControl as C, TessellationEvaluation as E};
     let [c, e] = stages else {
         return Err(unsupported(
-            "compute tessellation evaluation expects [control, evaluation]",
+            "tessellation evaluation expects [control, evaluation]",
         ));
     };
     if c.model != Some(C) || e.model != Some(E) {
         return Err(unsupported(
-            "compute tessellation evaluation expects [control, evaluation]",
+            "tessellation evaluation expects [control, evaluation]",
         ));
     }
     let control = import::read(c)?;
     let evaluation = import::read(e)?;
     let modes = control.modes().merge(evaluation.modes())?;
     let mut msl = String::from("#include <metal_stdlib>\n#include <simd/simd.h>\n");
-    let eval_layout = emit::stage_eval_compute(import::lower(evaluation, modes)?, &mut msl)?;
-    let eval_fn = eval_layout.compute_eval_function();
-    let fetch_fn = eval_layout.fetch_function();
-    let interface = Interface::new(None, Some(eval_layout))?;
-    Ok(Translation {
-        msl,
-        functions: vec![eval_fn, fetch_fn],
-        interface: serde_json::to_value(interface).map_err(|e| invalid(e.to_string()))?,
-    })
+    let (wrapper, layout) =
+        emit::evaluation_compute(import::lower(evaluation, modes)?, &mut msl)?;
+    let mut functions = vec![layout.compute_eval_function(), layout.fetch_function()];
+    let stages = pipeline
+        .map(|(vertex, fixed)| {
+            let (cw, cl) = emit::control_object(import::lower(control, modes)?, &mut msl)?;
+            mesh::pipeline(&mut msl, vertex, (&cw, &cl), (&wrapper, &layout), fixed)
+        })
+        .transpose()?;
+    if let Some(s) = &stages {
+        functions.extend([s.object.clone(), s.mesh.clone()]);
+    }
+    let interface = Interface::new(None, Some(layout))?;
+    Ok((
+        Translation {
+            msl,
+            functions,
+            interface: serde_json::to_value(interface).map_err(|e| invalid(e.to_string()))?,
+        },
+        stages,
+    ))
 }

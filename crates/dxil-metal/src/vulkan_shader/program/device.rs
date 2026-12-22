@@ -80,13 +80,9 @@ pub fn link(
             if interface["schema"] != "vulkan-stage/v1" || kernel.kind != FunctionKind::Kernel {
                 return Err(Failure::Invalid("compute program interface".into()));
             }
-            let entry = library
-                .newFunctionWithName(&NSString::from_str(&kernel.name))
-                .ok_or_else(|| Failure::Compiler(format!("missing kernel {:?}", kernel.name)))?;
-            device
-                .newComputePipelineStateWithFunction_error(&entry)
-                .map_err(|e| Failure::Compiler(format!("link {:?}: {e}", kernel.name)))?;
-            Ok(())
+            super::metal4::Compiler::new(device)?
+                .compute(library, &kernel.name)
+                .map(drop)
         }
         _ => Err(Failure::Unsupported(format!(
             "no complete Metal pipeline for {model:?}"

@@ -21,6 +21,7 @@ mod dispatch;
 mod format;
 mod handles;
 mod memory;
+mod mesh_programs;
 mod pipeline;
 mod programs;
 mod query;
@@ -29,6 +30,7 @@ mod raytracing;
 mod resource;
 mod swapchain;
 mod sync;
+mod texel_buffer;
 mod vk;
 
 #[cfg(test)]

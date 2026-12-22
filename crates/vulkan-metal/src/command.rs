@@ -28,6 +28,7 @@ use crate::query::{QueryBacking, VkQueryPoolObj, PIPELINE_STAT_SLOTS};
 use crate::raytracing::{self, PreparedBuild, RecordedAsBuild, VkAccelerationStructureObj};
 use crate::resource::{VkBufferObj, VkImageObj, VkImageViewObj, VkSamplerObj};
 use crate::sync::VkEventObj;
+use crate::texel_buffer::VkBufferViewObj;
 use crate::vk::*;
 use dxil_metal::pso_manifest::{VulkanVertexAttr, VulkanVertexBinding};
 use dxil_metal::spirv_metal::extensions::arrays;
@@ -43,6 +44,9 @@ use objc2_foundation::NSRange;
 use objc2_metal::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+
+pub(crate) mod mesh_stages;
+use mesh_stages::DrawRange;
 
 pub struct VkCommandPoolObj;
 
@@ -371,6 +375,7 @@ pub struct SubmissionKeepAlive {
     pub buffers: Vec<Arc<VkBufferObj>>,
     pub images: Vec<Arc<VkImageObj>>,
     pub views: Vec<Arc<VkImageViewObj>>,
+    pub buffer_views: Vec<Arc<VkBufferViewObj>>,
     pub samplers: Vec<Arc<VkSamplerObj>>,
 }
 
@@ -1927,6 +1932,9 @@ impl<'a> Encoder<'a> {
                             view: None,
                             sampler: Some(s),
                         }) => arrays::metal::Descriptor::Sampler(&s.array),
+                        Some(DescriptorValue::TexelBuffer(v)) => {
+                            arrays::metal::Descriptor::Texture(&v.texture)
+                        }
                         _ => arrays::metal::Descriptor::Unbound,
                     };
                     elems.push(d);
@@ -1958,22 +1966,26 @@ impl<'a> Encoder<'a> {
         Ok(snapshot)
     }
 
+    /// An empty argument table with every slot a stage can use.
+    fn new_stage_table(&self) -> Result<Retained<ProtocolObject<dyn MTL4ArgumentTable>>, String> {
+        let atd = MTL4ArgumentTableDescriptor::new();
+        atd.setInitializeBindings(true);
+        atd.setMaxBufferBindCount(31);
+        atd.setMaxTextureBindCount(vk_shader::MAX_TEXTURES as usize);
+        atd.setMaxSamplerStateBindCount(vk_shader::MAX_SAMPLERS as usize);
+        self.dev
+            .dev
+            .newArgumentTableWithDescriptor_error(&atd)
+            .map_err(|e| format!("newArgumentTable: {e}"))
+    }
+
     fn build_argument_table(
         &mut self,
         meta: &StageMetadata,
         is_compute: bool,
         vertex_slots: &[(u32, u8)],
     ) -> Result<Retained<ProtocolObject<dyn MTL4ArgumentTable>>, String> {
-        let atd = MTL4ArgumentTableDescriptor::new();
-        atd.setInitializeBindings(true);
-        atd.setMaxBufferBindCount(31);
-        atd.setMaxTextureBindCount(vk_shader::MAX_TEXTURES as usize);
-        atd.setMaxSamplerStateBindCount(vk_shader::MAX_SAMPLERS as usize);
-        let table = self
-            .dev
-            .dev
-            .newArgumentTableWithDescriptor_error(&atd)
-            .map_err(|e| format!("newArgumentTable: {e}"))?;
+        let table = self.new_stage_table()?;
 
         let mut sizes = if meta.sizes_words > 0 {
             vec![0u32; meta.sizes_words as usize]
@@ -2044,6 +2056,16 @@ impl<'a> Encoder<'a> {
                         table.setTexture_atIndex(view.texture.gpuResourceID(), r.slot as usize);
                     }
                     self.scratch.keep.views.push(view);
+                }
+                // A combined texel buffer keeps its Vulkan descriptor but has no sampler.
+                (
+                    ResourceKind::Texture | ResourceKind::CombinedImageSampler,
+                    Some(DescriptorValue::TexelBuffer(view)),
+                ) => {
+                    unsafe {
+                        table.setTexture_atIndex(view.texture.gpuResourceID(), r.slot as usize);
+                    }
+                    self.scratch.keep.buffer_views.push(view);
                 }
                 (
                     ResourceKind::Sampler,
@@ -2541,6 +2563,48 @@ impl<'a> Encoder<'a> {
         Ok(Some((obj_threads, mesh_threads)))
     }
 
+    /// Upload `attrs` and describe the assembled vertices for `vk_pull_vertex`.
+    #[allow(clippy::too_many_arguments)]
+    fn vertex_pull_params(
+        &mut self,
+        attrs: &[UnpackAttr],
+        vertex_count: u32,
+        dst_stride: u32,
+        topology: u32,
+        first_vertex: u32,
+        instance_id: u32,
+        indexed: Option<&(Arc<VkBufferObj>, u64, u32, i32)>,
+    ) -> Result<UnpackVertsParams, String> {
+        let attrs_addr = if attrs.is_empty() {
+            0
+        } else {
+            // SAFETY: `UnpackAttr` is plain old data without padding.
+            self.scratch.alloc_addr(unsafe {
+                std::slice::from_raw_parts(attrs.as_ptr() as *const u8, std::mem::size_of_val(attrs))
+            })?
+        };
+        let (index_addr, index_type, vertex_offset) = if let Some((ib, off, ty, voff)) = indexed {
+            let base = ib.gpu_address().ok_or("unbound index buffer")?;
+            self.scratch.keep.buffers.push(Arc::clone(ib));
+            (base.wrapping_add(*off), *ty, *voff)
+        } else {
+            (0, 0, 0)
+        };
+        Ok(UnpackVertsParams {
+            attrs_addr,
+            dst_addr: 0,
+            index_addr,
+            attr_count: attrs.len() as u32,
+            vertex_count,
+            dst_stride,
+            index_type,
+            topology,
+            first_vertex,
+            vertex_offset,
+            instance_id,
+        })
+    }
+
     fn unpack_vertices(
         &mut self,
         attrs: &[UnpackAttr],
@@ -2555,33 +2619,16 @@ impl<'a> Encoder<'a> {
         if attrs.is_empty() || vertex_count == 0 {
             return Ok(());
         }
-        let attrs_bytes = unsafe {
-            std::slice::from_raw_parts(
-                attrs.as_ptr() as *const u8,
-                std::mem::size_of_val(attrs),
-            )
-        };
-        let attrs_addr = self.scratch.alloc_addr(attrs_bytes)?;
-        let (index_addr, index_type, vertex_offset) = if let Some((ib, off, ty, voff)) = indexed {
-            let base = ib.gpu_address().ok_or("unbound index buffer")?;
-            self.scratch.keep.buffers.push(Arc::clone(ib));
-            (base.wrapping_add(*off), *ty, *voff)
-        } else {
-            (0, 0, 0)
-        };
-        let params = UnpackVertsParams {
-            attrs_addr,
-            dst_addr,
-            index_addr,
-            attr_count: attrs.len() as u32,
+        let mut params = self.vertex_pull_params(
+            attrs,
             vertex_count,
             dst_stride,
-            index_type,
             topology,
             first_vertex,
-            vertex_offset,
             instance_id,
-        };
+            indexed,
+        )?;
+        params.dst_addr = dst_addr;
         self.dispatch_util_1d("vk_unpack_verts", struct_bytes(&params), vertex_count)?;
         let ActiveEncoder::Compute(ref e) = self.enc else {
             unreachable!();
@@ -3094,6 +3141,19 @@ impl<'a> Encoder<'a> {
             }
         }
 
+        let range = DrawRange {
+            vertices: assembled_verts,
+            instances: instance_count,
+            first_vertex,
+            first_instance,
+            indexed: indexed.as_ref(),
+            topology,
+        };
+        if self.exec_geometry_mesh_draw(g, &range, &attrs, plan.threads)? {
+            self.scratch.keep.pipelines.push(pipe_arc);
+            return Ok(());
+        }
+
         let (user_addrs, user_tex, user_smp) = self.resolve_geom_bindings(&g.iface)?;
 
         let out_prim = match g.iface.modes.output {
@@ -3428,6 +3488,18 @@ impl<'a> Encoder<'a> {
 
         let attrs =
             self.resolve_tess_vs_attrs(&t.vs_iface.inputs, &t.vertex_bindings, &t.vertex_attrs);
+        let range = DrawRange {
+            vertices: used_verts,
+            instances: instance_count,
+            first_vertex,
+            first_instance,
+            indexed: indexed.as_ref(),
+            topology: 10, // PATCH_LIST
+        };
+        if self.exec_tessellation_mesh_draw(t, &range, &attrs, input_points)? {
+            self.scratch.keep.pipelines.push(pipe_arc);
+            return Ok(());
+        }
         let state_bytes: Vec<u8> = draw.state.iter().flat_map(|w| w.to_le_bytes()).collect();
         let field_map_bytes: &[u8] = unsafe {
             std::slice::from_raw_parts(

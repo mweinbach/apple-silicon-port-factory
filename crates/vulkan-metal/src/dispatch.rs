@@ -12,8 +12,9 @@ use crate::descriptor::{
     VkPipelineLayoutObj,
 };
 use crate::device::{
+    device_extensions,
     metal_device, registry, CmdBufEntry, VkDeviceObj, VkInstanceObj, VkPhysicalDeviceObj,
-    API_VERSION, DEVICE_EXTENSIONS, INSTANCE_EXTENSIONS, QUEUE_COUNT, RT_DEVICE_EXTENSIONS,
+    API_VERSION, INSTANCE_EXTENSIONS, QUEUE_COUNT,
 };
 use crate::format::{
     vk_format_block_info, vk_format_properties, vk_format_to_mtl, vk_ycbcr_format_info,
@@ -38,6 +39,7 @@ use crate::swapchain::{
     VkSurfaceObj, VkSwapchainObj, SUPPORTED_PRESENT_MODES, SUPPORTED_SURFACE_FORMATS,
 };
 use crate::sync::{VkEventObj, VkFenceObj, VkSemaphoreObj};
+use crate::texel_buffer::VkBufferViewObj;
 use crate::vk::*;
 use objc2_metal::MTLDevice;
 use std::collections::{HashMap, HashSet};
@@ -516,14 +518,7 @@ pub unsafe extern "C" fn vk_enumerate_device_extension_properties(
     if !p_layer_name.is_null() && *p_layer_name != 0 {
         return VK_ERROR_LAYER_NOT_PRESENT;
     }
-    if pd.dev.dev.supportsRaytracing() {
-        let mut all = Vec::with_capacity(DEVICE_EXTENSIONS.len() + RT_DEVICE_EXTENSIONS.len());
-        all.extend_from_slice(DEVICE_EXTENSIONS);
-        all.extend_from_slice(RT_DEVICE_EXTENSIONS);
-        write_ext_list(&all, p_count, p_props)
-    } else {
-        write_ext_list(DEVICE_EXTENSIONS, p_count, p_props)
-    }
+    write_ext_list(&device_extensions(pd.dev), p_count, p_props)
 }
 
 pub unsafe extern "C" fn vk_enumerate_device_layer_properties(
@@ -884,10 +879,9 @@ pub unsafe extern "C" fn vk_create_device(
     }
     let ci = rd(p_ci);
     let enabled = read_cstr_list(ci.enabled_extension_count, ci.pp_enabled_extension_names);
-    let rt_ok = pd.dev.dev.supportsRaytracing();
+    let available = device_extensions(pd.dev);
     for ext in &enabled {
-        let supported = DEVICE_EXTENSIONS.iter().any(|&(name, _)| name == ext)
-            || (rt_ok && RT_DEVICE_EXTENSIONS.iter().any(|&(name, _)| name == ext));
+        let supported = available.iter().any(|&(name, _)| name == ext);
         if !supported {
             return VK_ERROR_EXTENSION_NOT_PRESENT;
         }
@@ -1590,6 +1584,44 @@ pub unsafe extern "C" fn vk_get_image_subresource_layout(
     );
 }
 
+pub unsafe extern "C" fn vk_create_buffer_view(
+    device: usize,
+    p_ci: *const VkBufferViewCreateInfo,
+    _p_allocator: *const c_void,
+    p_view: *mut u64,
+) -> VkResult {
+    if !p_view.is_null() {
+        wr(p_view, 0);
+    }
+    let Some(dev) = get_dev(device) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    if p_ci.is_null() || p_view.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let ci = rd(p_ci);
+    let Some(buffer) = dev.buffers.get(ci.buffer) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    match VkBufferViewObj::new(dev.dev, buffer, &ci) {
+        Ok(v) => {
+            wr(p_view, dev.buffer_views.insert(Arc::new(v)));
+            VK_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+pub unsafe extern "C" fn vk_destroy_buffer_view(
+    device: usize,
+    view: u64,
+    _p_allocator: *const c_void,
+) {
+    if let Some(dev) = get_dev(device) {
+        dev.buffer_views.remove(view);
+    }
+}
+
 pub unsafe extern "C" fn vk_create_image_view(
     device: usize,
     p_ci: *const VkImageViewCreateInfo,
@@ -1614,7 +1646,12 @@ pub unsafe extern "C" fn vk_create_image_view(
         VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO,
     )
     .and_then(|yi| dev.ycbcr_conversions.get(yi.conversion));
-    match VkImageViewObj::new(img, &ci, ycbcr) {
+    let min_lod = find_pnext::<VkImageViewMinLodCreateInfoEXT>(
+        ci.p_next,
+        VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT,
+    )
+    .map_or(0.0, |i| i.min_lod);
+    match VkImageViewObj::new(img, &ci, ycbcr, min_lod) {
         Ok(v) => {
             wr(p_view, dev.image_views.insert(Arc::new(v)));
             VK_SUCCESS
@@ -1960,6 +1997,15 @@ pub unsafe extern "C" fn vk_update_descriptor_sets(
                                 (w.dst_binding, elem),
                                 DescriptorValue::Image { view, sampler },
                             );
+                        }
+                    }
+                    VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                    | VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
+                        if !w.p_texel_buffer_view.is_null() {
+                            let h = rd(w.p_texel_buffer_view.add(j as usize));
+                            if let Some(v) = dev.buffer_views.get(h) {
+                                entries.insert((w.dst_binding, elem), DescriptorValue::TexelBuffer(v));
+                            }
                         }
                     }
                     VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
@@ -3978,6 +4024,12 @@ pub unsafe extern "C" fn vk_update_descriptor_set_with_template(
                         DescriptorValue::Image { view, sampler },
                     );
                 }
+                VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                | VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
+                    if let Some(v) = dev.buffer_views.get(rd(ptr as *const u64)) {
+                        entries.insert((e.dst_binding, elem), DescriptorValue::TexelBuffer(v));
+                    }
+                }
                 VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
                     let ash = rd(ptr as *const u64);
                     if let Some(as_obj) = dev.acceleration_structures.get(ash) {
@@ -5019,6 +5071,8 @@ fn lookup_device(name: &str, exts: Option<&HashSet<String>>) -> Option<*const c_
         "vkGetImageSparseMemoryRequirements2" | "vkGetImageSparseMemoryRequirements2KHR" => {
             fn_ptr!(vk_get_image_sparse_memory_requirements2)
         }
+        "vkCreateBufferView" => fn_ptr!(vk_create_buffer_view),
+        "vkDestroyBufferView" => fn_ptr!(vk_destroy_buffer_view),
         "vkCreateImageView" => fn_ptr!(vk_create_image_view),
         "vkDestroyImageView" => fn_ptr!(vk_destroy_image_view),
         "vkCreateSampler" => fn_ptr!(vk_create_sampler),

@@ -189,7 +189,7 @@ pub(in crate::metal) fn probe_hardware_caps(
     } else {
         probe_metal41_rtz_fp(dev)
     };
-    let view_min_lod = apple10 && probe_view_min_lod_selector();
+    let view_min_lod = apple10 && crate::metal::m41::view_min_lod_selector_available();
     let min_phys_groups =
         min_phys_groups_for_hardware(gpu_core_count, recommended_working_set, cfg!(target_os = "ios"));
     NativeHardwareCaps {
@@ -222,14 +222,6 @@ fn probe_metal41_rtz_fp(dev: &crate::metal::device::MtlDevice) -> bool {
         "#include <metal_stdlib>\nusing namespace metal;\nkernel void pf_rtz_probe(device half* o [[buffer(0)]], constant float* i [[buffer(1)]]) { o[0] = half(i[0]); }\n",
     );
     dev.newLibraryWithSource_options_error(&src, Some(&opts)).is_ok()
-}
-
-fn probe_view_min_lod_selector() -> bool {
-    objc2::runtime::AnyClass::get(c"MTLTextureViewDescriptor").is_some_and(|cls| {
-        let ok: objc2::runtime::Bool =
-            unsafe { objc2::msg_send![cls, instancesRespondToSelector: objc2::sel!(setMinLOD:)] };
-        ok.as_bool()
-    })
 }
 
 /// True when `shader` is a `NativeDxil` or `NativeDxbc` shader built with

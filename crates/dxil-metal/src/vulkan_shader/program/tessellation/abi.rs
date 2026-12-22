@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SCHEMA: &str = "vulkan-tessellation/v1";
+pub const SCHEMA: &str = "vulkan-tessellation/v2";
 pub const STATE: usize = 0;
 pub const VERTICES: usize = 1;
 pub const PATCHES: usize = 2;
@@ -14,36 +14,35 @@ pub const MAX_LEVEL: usize = 64;
 
 fn abi() -> Value {
     json!({
-        "host": "metal_patch_draw",
+        "host": "metal4_mesh_draw",
         "device": {"minimum_family":"Apple7", "library":"metal4.0", "math":["-fno-fast-math","-ffp-contract=off"]},
         "topology": "patch_list",
         "domain_origin": "upper_left",
-        "viewport": "positive_height_position_y_negated_by_evaluation",
+        "viewport": "positive_height_position_y_negated_by_mesh",
         "max_points": MAX_POINTS, "max_level": MAX_LEVEL,
         "limits": {"max_location":31, "max_buffer":30, "max_texture":127, "max_sampler":15,
                     "addressing":"u32 indices including last slot, buffer lengths also subject to device limits"},
-        "stages": {"control":"kernel", "evaluation":"patch vertex with runtime control point count",
-                    "pair":"merge matching modes, require domain, order, equal_spacing and output_points"},
-        "metal_winding": {"cw":"counter_clockwise","ccw":"clockwise"},
-        "link_probe": "depth32_float, one sample, no fragment, both windings if unspecified",
-        "render": "triangle topology class, no vertex descriptor, caller supplies matching fragment and attachments, sample count, viewport, front face and culling",
-        "partition": "integer", "factor_step": "per_patch", "scale": false,
-        "factor_format": "half", "control_point_index_type": "none",
-        "factor_stride_bytes":{"triangle":8,"quad":12},
+        "stages": {"control":"kernel", "evaluation":"object function that counts primitives, then mesh function that subdivides and evaluates",
+                    "pair":"merge matching modes, require domain, order, spacing and output_points"},
+        "link_probe": "rasterizing pipeline without color attachments or fragment",
+        "render": "caller supplies matching fragment and attachments, sample count, viewport, front face and culling",
+        "factor_format": "half",
+        "factor_stride_bytes":{"triangle":8,"quad":12,"isoline":4},
         "factor_order": {"triangle":["outer0","outer1","outer2","inner0"],
-                         "quad":["outer0","outer1","outer2","outer3","inner0","inner1"]},
+                         "quad":["outer0","outer1","outer2","outer3","inner0","inner1"],
+                         "isoline":["outer0","outer1"]},
         "buffers": {"state":STATE, "assembled_vertices":VERTICES, "patches":PATCHES, "factors":FACTORS},
         "control_buffers":{"read":["state","assembled_vertices"],"write":["patches","factors"]},
-        "evaluation_buffers":{"read":["state","patches"],"tessellator":"factors"},
-        "state_u32": ["input_points","output_points","point_slots","patch_slots","edges"],
+        "evaluation_buffers":{"object":["state","factors"],"mesh":["state","patches"]},
+        "state_u32": ["input_points","output_points","point_slots","patch_slots","edges","clockwise","spacing","reserved"],
         "slot": "little endian float4, 16 bytes, components from x, unused lanes ignored",
         "point_record": "position at 0, location n at n+1",
         "patch_record": "raw outer at 0, raw inner at 1, patch location n at n+2, then output_points point records",
         "widths": "point and patch slot counts are one past the highest producer slot, minimum 1 and 2 respectively",
         "assembled": "patches in primitive ID order, input_points consecutive records per patch using control input width",
-        "commands": "1D dispatch of one group per assembled patch, threads_per_patch threads, make writes visible, bind factors at offset and instance stride 0, drawPatches(output_points, start 0, same count, no indices, one instance, base 0)",
+        "commands": "1D dispatch of one group per assembled patch, threads_per_patch threads, make writes visible to object and mesh stages, draw one object threadgroup per patch",
         "varyings": "float components at user(locN), perspective center",
-        "resources": "per-stage read-only arguments at slot of kind, descriptor [set,binding] or null push, combined shares one Vulkan descriptor, zero offsets, original uniform/push bytes padded to bytes, normalized float-sampled 2D views with matching sampler state",
+        "resources": "per-stage arguments at slot of kind, descriptor [set,binding] or null push, combined shares one Vulkan descriptor, zero offsets, original uniform/push bytes padded to bytes, normalized float-sampled 2D views with matching sampler state",
         "specialization": "resolved 32-bit payloads, no Metal function constants",
         "requires": "single view, one instance per submission, no downstream geometry, no aliasing with writable buffers, source accesses in bounds and visible, no robustness emulation",
         "unspecified": "source poison and unwritten components have no guaranteed value, undef_instructions is a count only",
@@ -259,38 +258,42 @@ impl StageLayout {
     // Include the ABI version and all stage-specific facts in the symbol.
     // Serialize typed fields and ordered maps directly. Generic JSON object
     // iteration order can vary with Cargo feature unification on the reader.
-    pub(super) fn function(&self, control: bool) -> Function {
+    fn export(&self, name: &str, kind: FunctionKind) -> Function {
         let bytes = serde_json::to_vec(&(SCHEMA, self)).expect("serializable stage layout");
         let suffix = crate::hash::hash128(&bytes);
-        let (name, kind) = if control {
-            ("control", FunctionKind::Kernel)
-        } else {
-            ("evaluate", FunctionKind::Vertex)
-        };
         Function {
             name: format!("pf_tess_{name}_{suffix:032x}"),
             kind,
         }
     }
 
+    pub fn control_function(&self) -> Function {
+        self.export("control", FunctionKind::Kernel)
+    }
+    pub fn object_function(&self) -> Function {
+        self.export("object", FunctionKind::Object)
+    }
+    pub fn mesh_function(&self) -> Function {
+        self.export("mesh", FunctionKind::Mesh)
+    }
     pub fn compute_eval_function(&self) -> Function {
-        let bytes = serde_json::to_vec(&(SCHEMA, "eval-compute/v1", self))
-            .expect("serializable stage layout");
-        let suffix = crate::hash::hash128(&bytes);
-        Function {
-            name: format!("pf_tess_evaluate_cs_{suffix:032x}"),
-            kind: FunctionKind::Kernel,
-        }
+        self.export("evaluate_cs", FunctionKind::Kernel)
+    }
+    pub fn fetch_function(&self) -> Function {
+        self.export("fetch", FunctionKind::Vertex)
     }
 
-    pub fn fetch_function(&self) -> Function {
-        let bytes = serde_json::to_vec(&(SCHEMA, "eval-fetch/v1", self))
-            .expect("serializable stage layout");
-        let suffix = crate::hash::hash128(&bytes);
-        Function {
-            name: format!("pf_tess_fetch_{suffix:032x}"),
-            kind: FunctionKind::Vertex,
-        }
+    /// User outputs `(location, components)`.
+    pub fn locations(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.outputs.iter().filter_map(|f| match f.semantic {
+            Semantic::Location(n) => Some((n, f.components)),
+            _ => None,
+        })
+    }
+
+    /// Slots of one output point record and of the patch header.
+    pub(super) fn output_slots(&self) -> (u32, u32) {
+        (point_slots(&self.outputs), patch_slots(&self.outputs))
     }
 
     /// Packed `(src_slot, dst_word, lanes)` mapping and total word stride shared by
@@ -298,14 +301,7 @@ impl StageLayout {
     pub fn fetch_fields(&self) -> (Vec<(u32, u32, u32)>, u32) {
         let mut fields = vec![(0u32, 0u32, 4u32)];
         let mut word = 4u32;
-        let mut locs: Vec<(u32, u32)> = self
-            .outputs
-            .iter()
-            .filter_map(|f| match f.semantic {
-                Semantic::Location(n) => Some((n, f.components)),
-                _ => None,
-            })
-            .collect();
+        let mut locs: Vec<(u32, u32)> = self.locations().collect();
         locs.sort_by_key(|&(n, _)| n);
         for (loc, comps) in locs {
             fields.push((loc + 1, word, comps));
@@ -425,13 +421,14 @@ pub struct Interface {
 }
 
 /// Checked dispatch/draw dimensions, offsets and minimum allocation sizes.
-/// All fields count bytes except the five u32 words in state, slot counts,
+/// All fields count bytes except the u32 words in state, slot counts,
 /// patch_count and threads_per_patch.
 #[derive(Clone, Copy, Debug)]
 pub struct Draw {
-    pub state: [u32; 5],
+    pub state: [u32; 8],
     pub patch_count: u32,
     pub threads_per_patch: u32,
+    pub mesh_threads: u32,
     pub input_slots: u32,
     pub vertex_bytes: usize,
     pub patch_bytes: usize,
@@ -472,14 +469,9 @@ impl Interface {
         Self::new(control.control.clone(), evaluation.evaluation.clone())
     }
     pub fn functions(&self) -> Vec<Function> {
-        let mut out: Vec<Function> = self.control.iter().map(|c| c.function(true)).collect();
+        let mut out: Vec<Function> = self.control.iter().map(|c| c.control_function()).collect();
         if let Some(e) = &self.evaluation {
-            if e.modes.domain == Some(Domain::Isoline) {
-                out.push(e.compute_eval_function());
-                out.push(e.fetch_function());
-            } else {
-                out.push(e.function(false));
-            }
+            out.extend([e.object_function(), e.mesh_function()]);
         }
         out
     }
@@ -535,9 +527,14 @@ impl Interface {
     /// Use one submission per instance so PrimitiveId restarts at zero.
     pub fn draw(&self, patch_count: u32, input_points: u32) -> Result<Draw> {
         let modes = self.check()?;
-        let (Some(c), Some(_)) = (&self.control, &self.evaluation) else {
+        let (Some(c), Some(e)) = (&self.control, &self.evaluation) else {
             return Err(unsupported("patch draw requires both stages"));
         };
+        if modes.point_mode && !e.modes.point_mode {
+            return Err(unsupported(
+                "evaluation exported before its companion declared PointMode",
+            ));
+        }
         if patch_count == 0
             || !(1..=MAX_POINTS).contains(&input_points)
             || c.inputs
@@ -550,8 +547,9 @@ impl Interface {
         }
         let domain = modes.domain.unwrap();
         let out = modes.output_points.unwrap();
-        let point = point_slots(&c.outputs);
-        let patch = patch_slots(&c.outputs);
+        let (point, patch) = c.output_slots();
+        let order = modes.order.unwrap_or(Order::Ccw);
+        let spacing = modes.effective_spacing();
         // Shader indices are u32. Check the full span before byte scaling.
         let bytes = |stride: u32, unit: usize| {
             patch_count
@@ -560,16 +558,26 @@ impl Interface {
                 .ok_or_else(|| invalid("patch buffer size overflow"))
         };
         Ok(Draw {
-            state: [input_points, out, point, patch, domain.edges()],
+            state: [
+                input_points,
+                out,
+                point,
+                patch,
+                domain.edges(),
+                u32::from(order == Order::Cw),
+                spacing.code(),
+                0,
+            ],
             patch_count,
             threads_per_patch: c.threads_per_patch,
+            mesh_threads: e.meshlets().threads,
             input_slots: c.input_slots(),
             vertex_bytes: bytes(input_points * c.input_slots(), 16)?,
             patch_bytes: bytes(patch + out * point, 16)?,
             factor_bytes: bytes(domain.factor_bytes() as u32 / 2, 2)?,
             domain,
-            order: modes.order.unwrap_or(Order::Ccw),
-            spacing: modes.effective_spacing(),
+            order,
+            spacing,
             point_mode: modes.point_mode,
         })
     }

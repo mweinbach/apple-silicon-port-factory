@@ -2,11 +2,14 @@
 //! Metal 4 compute/graphics pipelines unified with `dxil-metal` and `d3d12-metal`.
 
 use crate::format::*;
+use crate::mesh_programs::{geometry_mesh_key, tess_mesh_key};
 use crate::programs::{
+    decode_program_parts,
     alloc_rt_pipeline_id, compile_fragment_stats, compile_mesh_stats, compile_tess_vertex,
     compute_pipeline_tuned, link_geometry, link_ray_tracing, link_tess_geom,
-    link_tess_vertex_program, link_tessellation, sub_pipeline_key, tess_vs_stage_metadata,
-    GeometryPipelineData, RayTracingPipelineData, RenderTargetCfg, StageSrc, TessGeomPipelineData,
+    link_tess_vertex_program, link_tessellation, scheduled_key, statistics_programs_available,
+    sub_pipeline_key, tess_vs_stage_metadata,
+    GeometryPipelineData, LinkedGeometry, RayTracingPipelineData, RenderTargetCfg, StageSrc, TessGeomPipelineData,
     TessellationPipelineData, TessellationStatsSrc,
 };
 use crate::resource::VkImageViewObj;
@@ -308,6 +311,10 @@ pub fn pipeline_key(recipe: &VulkanRecipe, stages: &[&CompiledShader]) -> u128 {
     h.finish()
 }
 
+fn scheduled_compute(key: u128) -> ExpectedCacheKey {
+    ExpectedCacheKey::Compute(scheduled_key(key))
+}
+
 pub fn register_pso_hooks() {
     recipes::register_vulkan_hooks(VulkanHooks {
         expected_key: |recipe, stages| match recipe {
@@ -316,13 +323,13 @@ pub fn register_pso_hooks() {
             | VulkanRecipe::Mesh { .. } => {
                 let k = pipeline_key(recipe, stages);
                 Ok(vec![if recipe.is_compute() {
-                    ExpectedCacheKey::Compute(k)
+                    scheduled_compute(k)
                 } else {
                     ExpectedCacheKey::Render(k)
                 }])
             }
-            VulkanRecipe::Geometry { fragment, .. } => {
-                let mut keys = vec![ExpectedCacheKey::Compute(sub_pipeline_key(
+            VulkanRecipe::Geometry { fragment, rasterizer_discard, .. } => {
+                let mut keys = vec![scheduled_compute(sub_pipeline_key(
                     recipe, stages, "geom-cs", 0,
                 ))];
                 if fragment.is_some() {
@@ -330,22 +337,37 @@ pub fn register_pso_hooks() {
                         recipe, stages, "geom-rs", 0,
                     )));
                 }
+                let prog = stages.first().ok_or("missing geometry program artifact")?;
+                let (functions, _, _) = decode_program_parts(prog)?;
+                keys.extend(
+                    geometry_mesh_key(recipe, prog, &functions, *rasterizer_discard)
+                        .map(ExpectedCacheKey::Render),
+                );
                 Ok(keys)
             }
-            VulkanRecipe::Tessellation { .. } => Ok(vec![
-                ExpectedCacheKey::Compute(sub_pipeline_key(recipe, stages, "tess-vs", 0)),
-                ExpectedCacheKey::Compute(sub_pipeline_key(recipe, stages, "tess-cs", 0)),
-                ExpectedCacheKey::Compute(sub_pipeline_key(recipe, stages, "tess-es-cs", 0)),
+            VulkanRecipe::Tessellation { rasterizer_discard, .. } => {
+                let mut keys = vec![
+                scheduled_compute(sub_pipeline_key(recipe, stages, "tess-vs", 0)),
+                scheduled_compute(sub_pipeline_key(recipe, stages, "tess-cs", 0)),
+                scheduled_compute(sub_pipeline_key(recipe, stages, "tess-es-cs", 0)),
                 ExpectedCacheKey::Render(sub_pipeline_key(recipe, stages, "tess-rs", 0)),
-            ]),
+                ];
+                let eval = stages.get(2).ok_or("missing tess eval compute artifact")?;
+                let (_, _, meta) = decode_program_parts(eval)?;
+                keys.extend(
+                    tess_mesh_key(recipe, stages, meta, *rasterizer_discard)
+                        .map(ExpectedCacheKey::Render),
+                );
+                Ok(keys)
+            }
             VulkanRecipe::TessellationGeometry { fragment, .. } => {
                 let mut keys = vec![
-                    ExpectedCacheKey::Compute(sub_pipeline_key(recipe, stages, "tess-vs", 0)),
-                    ExpectedCacheKey::Compute(sub_pipeline_key(recipe, stages, "tess-cs", 0)),
-                    ExpectedCacheKey::Compute(sub_pipeline_key(recipe, stages, "tess-es-cs", 0)),
+                    scheduled_compute(sub_pipeline_key(recipe, stages, "tess-vs", 0)),
+                    scheduled_compute(sub_pipeline_key(recipe, stages, "tess-cs", 0)),
+                    scheduled_compute(sub_pipeline_key(recipe, stages, "tess-es-cs", 0)),
                 ];
                 let geom_stage = stages.get(3).copied().ok_or("missing geometry artifact")?;
-                keys.push(ExpectedCacheKey::Compute(sub_pipeline_key(
+                keys.push(scheduled_compute(sub_pipeline_key(
                     recipe,
                     &[geom_stage],
                     "geom-cs",
@@ -365,7 +387,7 @@ pub fn register_pso_hooks() {
                 let passes = recipe.ray_passes()?;
                 Ok((0..passes.len() as u32)
                     .map(|i| {
-                        ExpectedCacheKey::Compute(sub_pipeline_key(recipe, stages, "ray-cs", i))
+                        scheduled_compute(sub_pipeline_key(recipe, stages, "ray-cs", i))
                     })
                     .collect())
             }
@@ -462,11 +484,13 @@ pub fn register_pso_hooks() {
                         cache,
                         recipe,
                         prog,
-                        *sample_count,
-                        color_formats,
-                        blend,
-                        *alpha_to_coverage,
-                        *rasterizer_discard,
+                        &RenderTargetCfg {
+                            sample_count: *sample_count,
+                            color_formats: color_formats.clone(),
+                            blend: blend.clone(),
+                            alpha_to_coverage: *alpha_to_coverage,
+                            rasterizer_discard: *rasterizer_discard,
+                        },
                     )
                     .map(|_| ())
                 }
@@ -492,11 +516,13 @@ pub fn register_pso_hooks() {
                         tess_prog,
                         eval_cs_prog,
                         fs,
-                        *sample_count,
-                        color_formats,
-                        blend,
-                        *alpha_to_coverage,
-                        *rasterizer_discard,
+                        &RenderTargetCfg {
+                            sample_count: *sample_count,
+                            color_formats: color_formats.clone(),
+                            blend: blend.clone(),
+                            alpha_to_coverage: *alpha_to_coverage,
+                            rasterizer_discard: *rasterizer_discard,
+                        },
                     )
                     .map(|_| ())
                 }
@@ -521,11 +547,13 @@ pub fn register_pso_hooks() {
                         tess_prog,
                         eval_cs_prog,
                         geom_prog,
-                        *sample_count,
-                        color_formats,
-                        blend,
-                        *alpha_to_coverage,
-                        *rasterizer_discard,
+                        &RenderTargetCfg {
+                            sample_count: *sample_count,
+                            color_formats: color_formats.clone(),
+                            blend: blend.clone(),
+                            alpha_to_coverage: *alpha_to_coverage,
+                            rasterizer_discard: *rasterizer_discard,
+                        },
                     )
                     .map(|_| ())
                 }
@@ -1374,7 +1402,7 @@ pub unsafe fn create_graphics_pipeline(
 
     let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
     let cache = mc_pipe::pso_cache()?;
-    let sealed = dxil_metal::cache::source_compilation_disabled();
+    let with_stats = statistics_programs_available();
     let rt_cfg = RenderTargetCfg {
         sample_count,
         color_formats: color_formats.clone(),
@@ -1446,11 +1474,7 @@ pub unsafe fn create_graphics_pipeline(
                 &compiled[1],
                 &compiled[2],
                 &compiled[3],
-                sample_count,
-                &color_formats,
-                &blend,
-                alpha_to_coverage,
-                rasterizer_discard,
+                &rt_cfg,
             )
         };
         let (
@@ -1471,7 +1495,7 @@ pub unsafe fn create_graphics_pipeline(
         };
         let vs_meta = tess_vs_stage_metadata(&vs_iface);
         record_recipe_if_live(&recipe, &blobs);
-        let stats_src = if !sealed {
+        let stats_src = if with_stats {
             fs_mod.as_ref().map(|(fm, fr)| {
                 (
                     StageSrc {
@@ -1546,14 +1570,10 @@ pub unsafe fn create_graphics_pipeline(
                 cache,
                 &recipe,
                 &compiled[0],
-                sample_count,
-                &color_formats,
-                &blend,
-                alpha_to_coverage,
-                rasterizer_discard,
+                &rt_cfg,
             )
         };
-        let (expand_pso, render_pso, iface) =
+        let LinkedGeometry { expand_pso, render_pso, mesh_pso, iface } =
             if dxil_metal::cache::source_compilation_disabled() {
                 pso_cache::run_archive_only(link)
                     .map_err(|e| format!("Vulkan geometry archive-only link failed: {e}"))?
@@ -1561,7 +1581,7 @@ pub unsafe fn create_graphics_pipeline(
                 link()?
             };
         record_recipe_if_live(&recipe, &blobs);
-        let stats_src = if !sealed {
+        let stats_src = if with_stats {
             fs_mod.as_ref().map(|(fm, fr)| {
                 (
                     StageSrc {
@@ -1585,6 +1605,7 @@ pub unsafe fn create_graphics_pipeline(
         return Ok(VkPipelineObj::Geometry(Box::new(GeometryPipelineData {
             expand_pso,
             render_pso,
+            mesh_pso,
             iface,
             vertex_bindings,
             vertex_attrs,
@@ -1651,11 +1672,7 @@ pub unsafe fn create_graphics_pipeline(
                 &compiled[1],
                 &compiled[2],
                 compiled.get(3).map(AsRef::as_ref),
-                sample_count,
-                &color_formats,
-                &blend,
-                alpha_to_coverage,
-                rasterizer_discard,
+                &rt_cfg,
             )
         };
         let (
@@ -1664,6 +1681,7 @@ pub unsafe fn create_graphics_pipeline(
             ctrl_pso,
             eval_cs_pso,
             render_pso,
+            mesh,
             iface,
             field_map,
             eval_stride_words,
@@ -1676,7 +1694,7 @@ pub unsafe fn create_graphics_pipeline(
         };
         let vs_meta = tess_vs_stage_metadata(&vs_iface);
         record_recipe_if_live(&recipe, &blobs);
-        let stats_src = if !sealed {
+        let stats_src = if with_stats {
             fs_mod.as_ref().map(|(fm, fr)| TessellationStatsSrc {
                 eval_cs_compiled: Arc::clone(&compiled[2]),
                 fs: StageSrc {
@@ -1695,6 +1713,7 @@ pub unsafe fn create_graphics_pipeline(
             ctrl_pso,
             eval_cs_pso,
             render_pso,
+            mesh,
             iface,
             field_map,
             eval_stride_words,
@@ -1763,7 +1782,7 @@ pub unsafe fn create_graphics_pipeline(
             blobs.push((m.hash, &m.spirv));
         }
         record_recipe_if_live(&recipe, &blobs);
-        let stats_src = (!sealed).then(|| MeshStatsSrc {
+        let stats_src = with_stats.then(|| MeshStatsSrc {
             ts_compiled,
             ms: StageSrc {
                 module: Arc::clone(&ms_module),
@@ -1836,7 +1855,7 @@ pub unsafe fn create_graphics_pipeline(
     }
     record_recipe_if_live(&recipe, &blobs);
 
-    let stats_src = (!sealed).then(|| GraphicsStatsSrc {
+    let stats_src = with_stats.then(|| GraphicsStatsSrc {
         vs: StageSrc {
             module: Arc::clone(&vs_module),
             sref: vs_ref,

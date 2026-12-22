@@ -34,7 +34,9 @@ use dxil_metal::pso_cache::{PipelineCache, PipelineCacheConfig};
 pub use dxil_metal::pso_manifest::{
     PortableBlendDesc, PortableRtBlendDesc, PsoManifestEntry, PsoRecipe, RECORDS_FILE,
 };
-use dxil_metal::pso_manifest::{blob_path, compute_entries_digest, encode_recipe, parse_records};
+use dxil_metal::pso_manifest::{
+    blob_path, compute_entries_digest, encode_recipe, parse_records, sealed_statistics,
+};
 #[cfg(test)]
 use dxil_metal::pso_manifest::manifest_dir_digest;
 use dxil_metal::root_signature::RootSignature;
@@ -1486,7 +1488,7 @@ fn replay_one_recipe(
         PsoRecipe::Vulkan { state } => {
             let hooks = recipes::vulkan_hooks()?;
             let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
-            let shaders = state.compile(pipe, |h| m.read_blob(h))?;
+            let shaders = state.compile_for_bundle(pipe, |h| m.read_blob(h))?;
             let stages = shaders.iter().map(AsRef::as_ref).collect::<Vec<_>>();
             (hooks.replay)(cache, state, &stages)
         }
@@ -2092,10 +2094,10 @@ pub fn verify_cache_hits_in_dir_with_shaders(
                                             m.read_blob(h)
                                         })
                                     }
-                                    PsoRecipe::Vulkan { state } if state.is_linked_program() => {
+                                    PsoRecipe::Vulkan { state } if state.needs_program_replay(sealed_statistics()) => {
                                         ShaderPipeline::vulkan_global()
                                             .map_err(|e| e.to_string())
-                                            .and_then(|p| state.compile(p, |h| m.read_blob(h)))
+                                            .and_then(|p| state.compile_for_bundle(p, |h| m.read_blob(h)))
                                             .map(|_| ())
                                     }
                                     _ => Err(
@@ -2491,10 +2493,10 @@ fn prewarm_for_current_device_dirs_with_progress(
                         PsoRecipe::Raytracing { state } => {
                             ray_link::prewarm_dispatch(state, entry.key, |h| m.read_blob(h))
                         }
-                        PsoRecipe::Vulkan { state } if state.is_linked_program() => {
+                        PsoRecipe::Vulkan { state } if state.needs_program_replay(sealed_statistics()) => {
                             ShaderPipeline::vulkan_global()
                                 .map_err(|e| e.to_string())
-                                .and_then(|p| state.compile(p, |h| m.read_blob(h)))
+                                .and_then(|p| state.compile_for_bundle(p, |h| m.read_blob(h)))
                                 .map(|_| ())
                         }
                         _ => Err("non-raytracing recipe passed to iOS stage replay".into()),

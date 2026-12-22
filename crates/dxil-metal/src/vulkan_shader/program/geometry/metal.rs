@@ -1,7 +1,7 @@
 //! Build real Metal 4 pipelines solely from the supplied library.
+use super::super::metal4;
 use super::*;
 use objc2::{rc::Retained, runtime::ProtocolObject as Obj};
-use objc2_foundation::NSString;
 use objc2_metal::*;
 
 pub struct Pipelines {
@@ -23,36 +23,16 @@ impl Pipelines {
             return Err(invalid("library device mismatch"));
         }
         super::super::check_functions(library, functions)?;
-        let compiler = device
-            .newCompilerWithDescriptor_error(&MTL4CompilerDescriptor::new())
-            .map_err(|e| unsupported(format!("Metal 4 compiler: {e}")))?;
-        let descriptor = |index: usize| -> Retained<MTL4FunctionDescriptor> {
-            let f = &functions[index];
-            let name = NSString::from_str(&f.name);
-            let d = MTL4LibraryFunctionDescriptor::new();
-            d.setLibrary(Some(library));
-            d.setName(Some(&name));
-            Retained::into_super(d)
-        };
-        let c = MTL4ComputePipelineDescriptor::new();
-        let kernel = descriptor(0);
-        c.setComputeFunctionDescriptor(Some(&kernel));
-        let compute = compiler
-            .newComputePipelineStateWithDescriptor_compilerTaskOptions_error(&c, None)
-            .map_err(|e| Failure::Compiler(format!("geometry compute link: {e}")))?;
+        let compiler = metal4::Compiler::new(device)?;
+        let compute = compiler.compute(library, &functions[0].name)?;
         let render = if interface.renders() {
             let d = MTL4RenderPipelineDescriptor::new();
-            let (vertex, fragment) = (descriptor(1), descriptor(2));
-            d.setVertexFunctionDescriptor(Some(&vertex));
-            d.setFragmentFunctionDescriptor(Some(&fragment));
+            d.setVertexFunctionDescriptor(Some(&metal4::function(library, &functions[1].name)));
+            d.setFragmentFunctionDescriptor(Some(&metal4::function(library, &functions[2].name)));
             // Color zero is the sole fragment output admitted by the compiler.
             unsafe { d.colorAttachments().objectAtIndexedSubscript(0) }
                 .setPixelFormat(MTLPixelFormat::RGBA32Float);
-            Some(
-                compiler
-                    .newRenderPipelineStateWithDescriptor_compilerTaskOptions_error(&d, None)
-                    .map_err(|e| Failure::Compiler(format!("geometry render link: {e}")))?,
-            )
+            Some(compiler.render(&d)?)
         } else {
             None
         };
@@ -117,13 +97,7 @@ impl Pipelines {
         {
             return Err(invalid("texture or sampler count mismatch"));
         }
-        let d = MTL4ArgumentTableDescriptor::new();
-        d.setMaxBufferBindCount(buffers.len());
-        d.setMaxTextureBindCount(textures.len());
-        d.setMaxSamplerStateBindCount(samplers.len());
-        let table = device
-            .newArgumentTableWithDescriptor_error(&d)
-            .map_err(|e| unsupported(format!("argument table: {e}")))?;
+        let table = metal4::table(&device, buffers.len(), textures.len(), samplers.len())?;
         let mut ranges = Vec::new();
         for (slot, b) in buffers.iter().enumerate() {
             let start = b.gpuAddress();

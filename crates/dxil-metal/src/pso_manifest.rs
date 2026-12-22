@@ -27,7 +27,7 @@ pub mod sm13;
 pub use sm13::Sm13Recipe;
 pub mod vulkan;
 pub use vulkan::{
-    VulkanBlendAttachment, VulkanRayGroup, VulkanRecipe, VulkanStageRef, VulkanVertexAttr,
+    sealed_statistics, VulkanStatistics, VulkanBlendAttachment, VulkanRayGroup, VulkanRecipe, VulkanStageRef, VulkanVertexAttr,
     VulkanVertexBinding,
 };
 

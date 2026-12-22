@@ -381,7 +381,9 @@ impl<'a> TemporalUpscaleParams<'a> {
 
 /// A cached `MTL4FXTemporalScaler` instance and its hardware texture-usage requirements.
 pub struct TemporalScaler {
-    pub(super) classic: bool,
+    /// Encoded on the companion queue of a split recording. Its history textures are
+    /// never shared with an inline instance, which another queue could be using.
+    pub(super) companion: bool,
     obj: Retained<AnyObject>,
     pub input_w: u32,
     pub input_h: u32,
@@ -424,11 +426,6 @@ impl TemporalScaler {
     /// (caller must ensure no active command encoder is open on `cb` and that
     /// prior/subsequent GPU stages are synchronized with Metal 4 queue barriers).
     pub fn encode(&mut self, cb: &MtlCommandBuffer, inputs: &TemporalEncodeInputs<'_>) {
-        debug_assert!(!self.classic);
-        self.encode_object(cb.as_ref(), inputs);
-    }
-
-    pub(super) fn encode_object(&mut self, cb: &AnyObject, inputs: &TemporalEncodeInputs<'_>) {
         let pre_exp = if inputs.pre_exposure.is_finite() && inputs.pre_exposure > 0.0 {
             inputs.pre_exposure
         } else {
@@ -1678,7 +1675,7 @@ pub fn has_cached_temporal_scaler(key: TemporalScalerKey) -> bool {
         return false;
     };
     let cache = rt.temporal_scalers.lock().unwrap();
-    [false, true].iter().any(|&classic| cache.get(&(key, classic)).is_some_and(Option::is_some))
+    [false, true].iter().any(|&companion| cache.get(&(key, companion)).is_some_and(Option::is_some))
 }
 
 /// Remove all cached `MTL4FXTemporalScaler` instances belonging to `context_id`
@@ -1724,7 +1721,7 @@ pub fn get_or_create_temporal_scaler(key: TemporalScalerKey) -> Option<Arc<Mutex
     temporal_scaler(key, false)
 }
 
-pub(super) fn temporal_scaler(key: TemporalScalerKey, classic: bool) -> Option<Arc<Mutex<TemporalScaler>>> {
+pub(super) fn temporal_scaler(key: TemporalScalerKey, companion: bool) -> Option<Arc<Mutex<TemporalScaler>>> {
     if key.input_w == 0 || key.input_h == 0 || key.output_w == 0 || key.output_h == 0 {
         return None;
     }
@@ -1745,7 +1742,7 @@ pub(super) fn temporal_scaler(key: TemporalScalerKey, classic: bool) -> Option<A
 
     let rt = runtime()?;
     let desc_cls = rt.temporal_desc_cls?;
-    if let Some(cached) = rt.temporal_scalers.lock().unwrap().get(&(key, classic)) {
+    if let Some(cached) = rt.temporal_scalers.lock().unwrap().get(&(key, companion)) {
         return cached.clone();
     }
 
@@ -1755,7 +1752,7 @@ pub(super) fn temporal_scaler(key: TemporalScalerKey, classic: bool) -> Option<A
         let has_m4_ctor: Bool = unsafe {
             msg_send![&*desc, respondsToSelector: objc2::sel!(newTemporalScalerWithDevice:compiler:)]
         };
-        if !classic && !has_m4_ctor.as_bool() {
+        if !has_m4_ctor.as_bool() {
             log::warn!(target: "d3d", "metalfx: MTLFXTemporalScalerDescriptor lacks newTemporalScalerWithDevice:compiler:");
             return None;
         }
@@ -1814,12 +1811,9 @@ pub(super) fn temporal_scaler(key: TemporalScalerKey, classic: bool) -> Option<A
                 }
             }
         }
-        let obj: Option<Retained<AnyObject>> = if classic {
-            unsafe { msg_send![&*desc, newTemporalScalerWithDevice: &*d.dev] }
-        } else {
-            let compiler = rt.compiler()?;
-            unsafe { msg_send![&*desc, newTemporalScalerWithDevice: &*d.dev, compiler: &*compiler] }
-        };
+        let compiler = rt.compiler()?;
+        let obj: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*desc, newTemporalScalerWithDevice: &*d.dev, compiler: &*compiler] };
         let Some(obj) = obj else {
             log::warn!(
                 target: "d3d",
@@ -1913,7 +1907,7 @@ pub(super) fn temporal_scaler(key: TemporalScalerKey, classic: bool) -> Option<A
             max_scale,
         );
         Some(Arc::new(Mutex::new(TemporalScaler {
-            classic,
+            companion,
             obj,
             input_w: key.input_w,
             input_h: key.input_h,
@@ -1937,7 +1931,7 @@ pub(super) fn temporal_scaler(key: TemporalScalerKey, classic: bool) -> Option<A
     });
 
     let mut cache = rt.temporal_scalers.lock().unwrap();
-    cache.entry((key, classic)).or_insert(created).clone()
+    cache.entry((key, companion)).or_insert(created).clone()
 }
 
 macro_rules! opt_texture_usage {

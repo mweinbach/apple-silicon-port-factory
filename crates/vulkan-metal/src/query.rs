@@ -6,6 +6,7 @@
 //!   avoid AGX's 15-bit `setVisibilityResultMode:offset:` hardware truncation.
 //! - Direct `MTL4CounterHeap`s are chunked at `4_096` entries.
 
+use crate::programs::statistics_programs_available;
 use crate::vk::*;
 use metal_core::sync::SharedEvent;
 use metal_core::Device;
@@ -112,10 +113,10 @@ impl VkQueryPoolObj {
                 QueryBacking::CompactedSize { results }
             }
             VK_QUERY_TYPE_PIPELINE_STATISTICS => {
-                let allowed = if dxil_metal::cache::source_compilation_disabled() {
-                    VK_QUERY_PIPELINE_STATISTIC_SUPPORTED_MASK
-                } else {
+                let allowed = if statistics_programs_available() {
                     VK_QUERY_PIPELINE_STATISTIC_ALL_CORE_MASK
+                } else {
+                    VK_QUERY_PIPELINE_STATISTIC_SUPPORTED_MASK
                 };
                 let unsupported = pipeline_statistics & !allowed;
                 if unsupported != 0 {

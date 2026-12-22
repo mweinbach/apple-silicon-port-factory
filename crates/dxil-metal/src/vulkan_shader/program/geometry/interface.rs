@@ -370,6 +370,10 @@ pub struct Interface {
     pub input: Record,
     pub vertex: Record,
     pub indices_per_invocation: u32,
+    /// The program also exports a mesh function that assembles vertices, runs
+    /// one invocation per threadgroup and feeds the same fragment function.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mesh: bool,
     pub host: serde_json::Value,
 }
 
@@ -444,6 +448,7 @@ impl Interface {
             input,
             vertex,
             indices_per_invocation: (width * modes.max_vertices.saturating_sub(width - 1)).max(1),
+            mesh: false,
             host: host(render, modes),
         })
     }
@@ -454,6 +459,24 @@ impl Interface {
             .is_some_and(|s| s.stage == Source::Fragment)
     }
 
+    /// The mesh function needs the vertex stage, so that no pass has to run
+    /// before the render pass, and only inputs the host can assemble.
+    pub(super) fn can_mesh(&self) -> bool {
+        self.renders()
+            && self.stages[0].stage == Source::Vertex
+            && self.input.fields.iter().all(|(_, f)| {
+                matches!(
+                    f.semantic,
+                    Semantic::Location(_) | Semantic::VertexIndex | Semantic::InstanceIndex
+                )
+            })
+    }
+
+    /// Primitives one invocation can emit.
+    pub fn max_primitives(&self) -> u32 {
+        self.indices_per_invocation / self.modes.output.arity()
+    }
+
     pub fn functions(&self) -> Result<Vec<Function>> {
         let mut canonical = serde_json::to_value(self).map_err(|e| invalid(e.to_string()))?;
         canonical.sort_all_objects();
@@ -461,6 +484,9 @@ impl Interface {
         let mut kinds = vec![FunctionKind::Kernel];
         if self.renders() {
             kinds.extend([FunctionKind::Vertex, FunctionKind::Fragment]);
+        }
+        if self.mesh {
+            kinds.push(FunctionKind::Mesh);
         }
         Ok(kinds
             .into_iter()
@@ -586,6 +612,10 @@ impl Interface {
         )?;
         check_digest(&this.template_sha256).map_err(|e| invalid(e.to_string()))?;
         expected.template_sha256.clone_from(&this.template_sha256);
+        if this.mesh && !this.can_mesh() {
+            return Err(invalid("mesh export without assembled vertex inputs"));
+        }
+        expected.mesh = this.mesh;
         this.plan(1)?;
         if expected != this || this.functions()? != functions {
             return Err(invalid("interface or export mismatch"));

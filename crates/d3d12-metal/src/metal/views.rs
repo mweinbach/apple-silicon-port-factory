@@ -1402,11 +1402,11 @@ kernel void test_uav_counter(device IRDescEntry* table [[buffer(0)]], uint tid [
         // On: Metal 4.1 hardware MTLTextureViewDescriptor.minLOD is resource-relative on Apple10+
         // (MostDetailedMip=1 + ResourceMinLODClamp=1.5 -> hardware minLOD = 1.5, NOT 2.5);
         // on Apple9 and earlier falls back cleanly to descriptor-table min_lod_clamp.
-        assert_eq!(crate::metal::resource::resolve_view_min_lod((0, 6), 2.25), 2.25);
-        assert_eq!(crate::metal::resource::resolve_view_min_lod((1, 5), 1.5), 1.5);
-        assert_eq!(crate::metal::resource::resolve_view_min_lod((2, 4), 1.5), 0.0);
-        assert_eq!(crate::metal::resource::resolve_view_min_lod((1, 5), 10.0), 6.0);
-        assert_eq!(crate::metal::resource::resolve_view_min_lod((0, 6), f32::NAN), 0.0);
+        assert_eq!(crate::metal::m41::resolve_view_min_lod((0, 6), 2.25), 2.25);
+        assert_eq!(crate::metal::m41::resolve_view_min_lod((1, 5), 1.5), 1.5);
+        assert_eq!(crate::metal::m41::resolve_view_min_lod((2, 4), 1.5), 0.0);
+        assert_eq!(crate::metal::m41::resolve_view_min_lod((1, 5), 10.0), 6.0);
+        assert_eq!(crate::metal::m41::resolve_view_min_lod((0, 6), f32::NAN), 0.0);
 
         std::env::set_var("PORT_METAL41_VIEW_MIN_LOD", "1");
         let dev = super::super::device().unwrap();

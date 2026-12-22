@@ -97,14 +97,18 @@ fn separate_and_paired_interfaces_agree() {
     let evaluation = translate(&[e]).unwrap();
     let pair = translate(&[c, e]).unwrap();
     assert_eq!(control.functions[0].kind, FunctionKind::Kernel);
-    assert_eq!(evaluation.functions[0].kind, FunctionKind::Vertex);
-    assert!(evaluation.msl.contains("[[patch(triangle)]] vertex"));
+    assert_eq!(
+        evaluation.functions.iter().map(|f| f.kind).collect::<Vec<_>>(),
+        [FunctionKind::Object, FunctionKind::Mesh]
+    );
+    assert!(!evaluation.msl.contains("[[patch("));
     assert!(!evaluation.msl.contains("kernel void"));
     assert_eq!(
         pair.functions,
         [
             control.functions[0].clone(),
-            evaluation.functions[0].clone()
+            evaluation.functions[0].clone(),
+            evaluation.functions[1].clone()
         ]
     );
     let a = Interface::parse(&control.interface).unwrap();
@@ -113,7 +117,7 @@ fn separate_and_paired_interfaces_agree() {
     let joined = Interface::pair(&a, &b).unwrap();
     assert_eq!(serde_json::to_value(&joined).unwrap(), pair.interface);
     let d = joined.draw(2, 4).unwrap();
-    assert_eq!(d.state, [4, 3, 1, 5, 3]);
+    assert_eq!(d.state, [4, 3, 1, 5, 3, u32::from(d.order == Order::Cw), 0, 0]);
     assert_eq!(
         (d.vertex_bytes, d.patch_bytes, d.factor_bytes),
         (128, 256, 16)
@@ -123,7 +127,7 @@ fn separate_and_paired_interfaces_agree() {
         assert!(joined.draw(n, p).is_err());
     }
     let mut stale = pair.interface.clone();
-    stale["abi"]["scale"] = true.into();
+    stale["abi"]["max_level"] = 63.into();
     assert!(Interface::parse(&stale).is_err());
     let mut stale = pair.interface;
     stale["control"]["threads_per_patch"] = 2.into();
@@ -333,7 +337,7 @@ fn spacing_isoline_point_mode_and_storage_resources_translate() {
     let iso = translate(&[stage(C, &c_iso), stage(E, &e_iso)]).unwrap();
     assert_eq!(
         iso.functions.iter().map(|f| f.kind).collect::<Vec<_>>(),
-        vec![FunctionKind::Kernel, FunctionKind::Kernel, FunctionKind::Vertex]
+        vec![FunctionKind::Kernel, FunctionKind::Object, FunctionKind::Mesh]
     );
     let iso_draw = Interface::parse(&iso.interface)
         .unwrap()
@@ -344,18 +348,12 @@ fn spacing_isoline_point_mode_and_storage_resources_translate() {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     if let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice() {
         use objc2_metal::MTLDevice as _;
-        let src = objc2_foundation::NSString::from_str(
-            "#include <metal_stdlib>\nkernel void k() {}\n",
-        );
-        let lib = dev.newLibraryWithSource_options_error(&src, None).unwrap();
-        assert!(matches!(
-            link(&dev, &lib, &iso.functions, &iso.interface),
-            Err(Failure::Unsupported(_))
-        ));
-        assert!(matches!(
-            link(&dev, &lib, &pt.functions, &pt.interface),
-            Err(Failure::Unsupported(_))
-        ));
+        // The fixed-function tessellator had neither isolines nor point mode.
+        for t in [&iso, &pt, &even] {
+            let src = objc2_foundation::NSString::from_str(&t.msl);
+            let lib = dev.newLibraryWithSource_options_error(&src, None).unwrap();
+            link(&dev, &lib, &t.functions, &t.interface).unwrap();
+        }
     }
 
     // TCS StorageBuffer + AtomicIAdd and TES StorageImage2d (rgba8 writeonly).

@@ -184,19 +184,20 @@ pub fn probed_rtz_fp_conversion() -> Option<bool> {
     }
 }
 
+fn env_bool(name: &str) -> Option<bool> {
+    let v = std::env::var(name).ok()?;
+    let t = v.trim();
+    if t.is_empty() {
+        return None;
+    }
+    Some(!matches!(
+        t.to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    ))
+}
+
 pub(crate) fn env_rtz_fp_conversion() -> Option<bool> {
-    let parse = |name: &str| {
-        let v = std::env::var(name).ok()?;
-        let t = v.trim();
-        if t.is_empty() {
-            return None;
-        }
-        Some(!matches!(
-            t.to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        ))
-    };
-    parse("PORT_METAL41_RTZ_FP").or_else(|| parse("PORT_METAL41"))
+    env_bool("PORT_METAL41_RTZ_FP").or_else(|| env_bool("PORT_METAL41"))
 }
 
 #[inline]
@@ -292,18 +293,25 @@ pub(crate) fn recorded_native_namespace_for(
 }
 
 /// Parse a `PORT_SHADER_TARGET` value without changing the environment or probing tools.
+/// OS 27+ targets use MSL 4.1 unless `PORT_METAL41_SPIRV=0` (or `PORT_METAL41=0`) pins 4.0.
 pub fn parse_target(raw: &str) -> Result<MetalTarget, Error> {
     let bad = || {
         Error::InvalidInput(format!("unknown PORT_SHADER_TARGET {raw:?}, expected macos-27.0, ios-26.0 or ios-simulator-26.0"))
     };
     let (platform, v) = raw.rsplit_once('-').ok_or_else(bad)?;
     let (major, minor) = version(v)?;
-    match platform {
-        "macos" => Ok(MetalTarget::macos(major, minor)),
-        "ios" => Ok(MetalTarget::ios(major, minor)),
-        "ios-simulator" => Ok(MetalTarget::ios_simulator(major, minor)),
-        _ => Err(bad()),
-    }
+    let target = match platform {
+        "macos" => MetalTarget::macos(major, minor),
+        "ios" => MetalTarget::ios(major, minor),
+        "ios-simulator" => MetalTarget::ios_simulator(major, minor),
+        _ => return Err(bad()),
+    };
+    let msl41 = env_bool("PORT_METAL41_SPIRV").or_else(|| env_bool("PORT_METAL41"));
+    Ok(if msl41 == Some(false) {
+        target.with_msl40()
+    } else {
+        target
+    })
 }
 
 pub(crate) fn mixed_target() -> Result<MetalTarget, Error> {

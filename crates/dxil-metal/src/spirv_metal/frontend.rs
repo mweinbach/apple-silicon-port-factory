@@ -317,7 +317,17 @@ fn check_image_levels(
             else {
                 continue;
             };
-            if *dim == ImageDimension::D1 {
+            // Level zero is the only level of a 1D image, so dropping it loses nothing.
+            let base_level = matches!(expr, E::ImageLoad { level: Some(l), .. }
+                if match function.expressions[*l] {
+                    E::Literal(naga::Literal::I32(0) | naga::Literal::U32(0)) => true,
+                    E::Constant(c) => matches!(
+                        module.global_expressions[module.constants[c].init],
+                        E::Literal(naga::Literal::I32(0) | naga::Literal::U32(0))
+                    ),
+                    _ => false,
+                });
+            if *dim == ImageDimension::D1 && !base_level {
                 return Err(unsupported("explicit mip levels on a 1D Metal texture"));
             }
             if matches!(source, ShaderSource::Spirv(_))
@@ -348,6 +358,7 @@ pub struct ShaderTranslation {
     triangle_table: Option<super::TriangleTable>,
     report: OptimizationReport,
     spirv_capabilities: Vec<u32>,
+    rtz_half: bool,
     msl: MslCompileOptions,
     requirements: BTreeMap<String, String>,
     request_key: u128,
@@ -356,6 +367,16 @@ pub struct ShaderTranslation {
 impl ShaderTranslation {
     pub(super) fn msl_source(&self) -> &str {
         &self.output.msl_source
+    }
+
+    /// Edit the emitted source and select round-toward-zero half conversion.
+    pub(super) fn finish_vulkan(
+        &mut self,
+        rtz_half: bool,
+        edit: impl FnOnce(&mut String) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.rtz_half = rtz_half;
+        edit(&mut self.output.msl_source)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -402,6 +423,7 @@ impl ShaderTranslation {
                 write_only_textures: 0,
             },
             spirv_capabilities: Vec::new(),
+            rtz_half: false,
             msl,
             requirements: BTreeMap::new(),
             request_key,
@@ -458,7 +480,7 @@ impl ShaderTranslation {
         Ok(CompiledShader {
             producer: crate::ShaderProducer::Naga,
             native_bindings: None,
-            metallib: tools.compile(&self.output.msl_source)?,
+            metallib: tools.compile_rounding(&self.output.msl_source, self.rtz_half)?,
             function_name: self.output.metal_function_name.clone(),
             stage: self.output.stage,
             reflection,
@@ -944,6 +966,7 @@ impl PreparedShader<'_> {
             bindings,
             report,
             spirv_capabilities: self.spirv_capabilities.clone(),
+            rtz_half: false,
             requirements,
             msl,
             request_key,

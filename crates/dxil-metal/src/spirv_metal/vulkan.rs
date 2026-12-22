@@ -20,12 +20,14 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "vulkan_prepass.rs"]
+mod prepass;
 #[path = "vulkan_program.rs"]
 mod program;
 
 pub use program::{
     program_key, validate_program_artifact, ProgramMetadata, ProgramStageInput,
-    TessVertexInterface, TessVsInputField, TessVsResource, VulkanProgramKind, STATS_BUFFER,
+    tess_mesh_interface, TessMeshInterface, TessVertexInterface, TessVsInputField, TessVsResource, VulkanProgramKind, STATS_BUFFER,
     TESS_EVAL_PARAMS_SLOT, TESS_VS_IN_SLOT, TESS_VS_OUT_SLOT, TESS_VS_PARAMS_SLOT,
     TESS_VS_VERTEX_INDEX_LOC,
 };
@@ -801,22 +803,22 @@ pub fn translate(
         return translate_mesh_stage(spirv, &words, stage, opts, msl);
     }
     let constants = parse_specialization(&words, &opts.specialization)?;
+    let adapted = prepass::adapt(&words, &opts.entry)?;
+    let bytes = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
     let optimized_bytes: Vec<u8> = if opts.optimize
         && matches!(
             stage,
             ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute
         )
     {
-        match crate::vulkan_shader::optimize_spirv(&words, stage, &opts.entry) {
-            Ok(opt) if opt.rewrites > 0 => {
-                opt.words.iter().flat_map(|w| w.to_le_bytes()).collect()
-            }
-            Ok(_) | Err(crate::vulkan_shader::Failure::Unsupported(_)) => spirv.to_vec(),
+        match crate::vulkan_shader::optimize_spirv(&adapted.words, stage, &opts.entry) {
+            Ok(opt) if opt.rewrites > 0 => bytes(&opt.words),
+            Ok(_) | Err(crate::vulkan_shader::Failure::Unsupported(_)) => bytes(&adapted.words),
             Err(crate::vulkan_shader::Failure::Invalid(msg)) => return Err(invalid(msg)),
             Err(crate::vulkan_shader::Failure::Compiler(msg)) => return Err(decline(msg)),
         }
     } else {
-        spirv.to_vec()
+        bytes(&adapted.words)
     };
 
     let shader_opts = ShaderOptions {
@@ -867,7 +869,8 @@ pub fn translate(
     } else {
         Vec::new()
     };
-    let emitted = prepared.emit_vulkan(&shader_opts.bindings, msl)?;
+    let mut emitted = prepared.emit_vulkan(&shader_opts.bindings, msl)?;
+    emitted.finish_vulkan(adapted.rtz_half, |msl| adapted.finish(msl))?;
     if emitted.translation().reflection.needs_function_constants {
         return Err(decline("Vulkan SPIR-V requires unsupported function constants"));
     }

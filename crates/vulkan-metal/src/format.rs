@@ -1,5 +1,6 @@
 //! Vulkan-to-Metal 4 pixel format, vertex format, sampler, and state enum conversions.
 
+use crate::texel_buffer::texel_format;
 use crate::vk::*;
 use metal_core::Device;
 use objc2_metal::*;
@@ -444,6 +445,12 @@ pub fn vk_format_properties(dev: &Device, fmt: u32) -> VkFormatProperties {
         }
     }
     let mut buffer = 0u32;
+    if let Some(t) = texel_format(dev, fmt) {
+        buffer |= VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
+        if t.storage {
+            buffer |= VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
+        }
+    }
     if vk_format_to_mtl_vertex(fmt).is_some() {
         buffer |= VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
     }

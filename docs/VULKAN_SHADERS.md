@@ -40,11 +40,7 @@
 > / `isolines` domains, `PointMode`, read/write fixed-size `StorageBuffer` with
 > atomics and 2D storage images, Naga VS-to-compute lowering, dynamic
 > `vkCmdSetPatchControlPointsEXT`, and fragment descriptor arrays — executed
-> **100% purely on Metal 4** with zero Metal 3 `drawPatches` queue bridge via
-> GPU subdivision, 256-wide prefix scan, zero-stall GPU-indirect inline path
-> when fitting `AppleGpuProfile::tess_inline_scratch_budget`, `pf_tess_evaluate_cs_*`
-> compute evaluation, and a Metal 4 `pf_tess_fetch_*` render PSO cached in
-> `MTL4Archive`), combined tessellation + geometry pipelines
+> purely on Metal 4), combined tessellation + geometry pipelines
 > (`VS + TCS + TES + GS + FS?`, executed purely on Metal 4 via
 > `equal_spacing` / `fractional_even_spacing` / `fractional_odd_spacing`
 > triangle/quad/isoline/point-mode GPU tessellation, a 256-wide SIMD/threadgroup
@@ -86,13 +82,13 @@
 > instrumentation. In sealed playback (`source_compilation_disabled()`),
 > `pipelineStatisticsQuery` stays `VK_FALSE` and `vkCreateQueryPool` only allows
 > the 9 uninstrumented core bits (`0x073F`); unknown bits (`>= 1 << 11`) are
-> always rejected with `VK_ERROR_FEATURE_NOT_PRESENT`. Remaining honest limits:
+> always rejected with `VK_ERROR_FEATURE_NOT_PRESENT`. Set `PORT_VULKAN_SEALED_STATS = "1"` in the game's `[knobs]` to build those
+> programs into the bundle and enable the feature there as well. Remaining honest limits:
 > Apple's Metal 4.1 framework still exposes only `MTL4CounterHeapType::{Invalid,
 > Timestamp}` (no `MTLCommonCounterSetStatistic` — `MTLDevice.counterSets`
 > contains only `GPUTimestamp`), no fixed-function `drawPatches` on
-> `MTL4RenderCommandEncoder` (emulated cleanly in pure Metal 4 compute + fetch
-> vertex above; standalone `tessellation::link` rejects `isolines` and
-> `PointMode` on Metal 3's `MTLPatchType`), and a 16384 B task payload limit
+> `MTL4RenderCommandEncoder` (replaced by the object and mesh stages below, which
+> also cover `isolines` and `PointMode`), and a 16384 B task payload limit
 > (16368 B usable); `sparseResidencyNonResidentStrict` stays `VK_FALSE`
 > (matching `dxil-metal`'s `sparse_texture_v1` non-strict contract; on Apple M3
 > Ultra under MSL 4.1, live probes show same-kernel writes to unmapped
@@ -156,6 +152,40 @@ group dimensions and shared compiler passes. `passthrough` and `rejected`
 include reasons. Incompatible preparation in required mode returns
 `VK_ERROR_UNKNOWN` (-13) and clears **all** batch outputs. A driver failure
 creating a temporary module propagates even in compatibility mode.
+
+
+## Geometry and tessellation inside the render pass
+
+`vulkan-metal` runs `VS + GS + FS` and `VS + TCS + TES + FS?` draws as Metal 4 mesh
+pipelines (`PORT_VULKAN_MESH_STAGES`, default on). They stay in the application's render
+encoder, so a draw causes no tile store/load and uses no scratch buffer between stages.
+
+| Pipeline | Object function | Mesh function |
+|---|---|---|
+| Geometry | none | One threadgroup per invocation: pulls and shades its vertices, runs GS, emits the mesh |
+| Tessellation | One threadgroup per patch: VS, TCS, primitive count | Subdivides its share of the patch, runs TES once per shared vertex |
+
+Vertex pulling and subdivision are the same MSL as in the compute kernels
+(`dxil-metal/src/vulkan_shader/shared_msl.rs`), and `gpu_*_mesh_matches_compute` requires
+identical images from both. The functions are extra exports of the existing program
+artifacts, so sealed bundles carry them without new recipe entries.
+
+A draw uses the compute pre-pass instead when it is inside a pipeline-statistics query,
+discards all rasterization, combines tessellation with geometry, declares more output than
+Metal's 32 KiB mesh or 16 KiB payload limit, or would need more than 64 mesh commands
+(65,535 threadgroups each on Apple9+, 1,024 before).
+
+## Texel buffers, float controls and minimum LOD
+
+* `vkCreateBufferView` supports uniform and storage texel buffers. Naga has no
+  `Dim = Buffer`, so `spirv_metal/vulkan_prepass.rs` imports them as 1D images and restores
+  `metal::texture_buffer` in the emitted source. A module that also uses real 1D images is
+  rejected. `RGB8/16/32` formats are uniform only and need Apple10+.
+* `VK_KHR_shader_float_controls` reports the modes Metal provides. `RoundingModeRTZ 16` and
+  `FPRoundingMode RTZ` compile that shader with MSL 4.1's `-fmetal-rtz-fp-conversion`. Other
+  requested modes fail pipeline creation.
+* `VK_EXT_image_view_min_lod` is listed only on Apple10+. Earlier GPUs accept the Metal
+  property and ignore it.
 
 ## What stays with the driver
 

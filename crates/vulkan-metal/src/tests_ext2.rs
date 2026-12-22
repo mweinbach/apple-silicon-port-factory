@@ -43,7 +43,7 @@ fn validate_spv(words: &[u32]) {
     );
 }
 
-unsafe fn alloc_typed_buffer(dev: usize, size: u64, usage: u32, mem_type: u32) -> (u64, u64) {
+pub(super) unsafe fn alloc_typed_buffer(dev: usize, size: u64, usage: u32, mem_type: u32) -> (u64, u64) {
     let bci = VkBufferCreateInfo {
         s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         p_next: null(),
@@ -85,7 +85,7 @@ unsafe fn buf_addr(dev: usize, buffer: u64) -> u64 {
     )
 }
 
-unsafe fn write_mem(dev: usize, mem: u64, offset: u64, bytes: &[u8]) {
+pub(super) unsafe fn write_mem(dev: usize, mem: u64, offset: u64, bytes: &[u8]) {
     let mut p = null_mut::<c_void>();
     assert_eq!(
         vk_map_memory(dev, mem, offset, bytes.len() as u64, 0, &mut p),
@@ -95,7 +95,7 @@ unsafe fn write_mem(dev: usize, mem: u64, offset: u64, bytes: &[u8]) {
     vk_unmap_memory(dev, mem);
 }
 
-unsafe fn read_mem_u32(dev: usize, mem: u64, count: usize) -> Vec<u32> {
+pub(super) unsafe fn read_mem_u32(dev: usize, mem: u64, count: usize) -> Vec<u32> {
     let mut p = null_mut::<c_void>();
     assert_eq!(
         vk_map_memory(dev, mem, 0, (count * 4) as u64, 0, &mut p),
@@ -106,14 +106,14 @@ unsafe fn read_mem_u32(dev: usize, mem: u64, count: usize) -> Vec<u32> {
     out
 }
 
-unsafe fn read_mem_f32(dev: usize, mem: u64, count: usize) -> Vec<f32> {
+pub(super) unsafe fn read_mem_f32(dev: usize, mem: u64, count: usize) -> Vec<f32> {
     read_mem_u32(dev, mem, count)
         .into_iter()
         .map(f32::from_bits)
         .collect()
 }
 
-unsafe fn copy_to_private(dev: usize, queue: usize, dst: u64, bytes: &[u8]) {
+pub(super) unsafe fn copy_to_private(dev: usize, queue: usize, dst: u64, bytes: &[u8]) {
     let (stg, stg_mem) = alloc_host_buffer(dev, (bytes.len() as u64).max(4), 0x01);
     write_mem(dev, stg_mem, 0, bytes);
     let (pool, cmd) = new_cmd(dev);
@@ -353,7 +353,7 @@ unsafe fn build_tlas_from_private_instances(
     tlas
 }
 
-unsafe fn make_simple_render_target(dev: usize, w: u32, h: u32) -> (u64, u64) {
+pub(super) unsafe fn make_simple_render_target(dev: usize, w: u32, h: u32) -> (u64, u64) {
     let (img, _, view) = alloc_image_2d(
         dev,
         w,
@@ -415,7 +415,7 @@ unsafe fn readback_pixel_rgba8(
     px
 }
 
-unsafe fn make_dsl(dev: usize, bindings: &[VkDescriptorSetLayoutBinding], p_next: *const c_void) -> u64 {
+pub(super) unsafe fn make_dsl(dev: usize, bindings: &[VkDescriptorSetLayoutBinding], p_next: *const c_void) -> u64 {
     let mut dsl = 0u64;
     assert_eq!(
         vk_create_descriptor_set_layout(
@@ -435,7 +435,7 @@ unsafe fn make_dsl(dev: usize, bindings: &[VkDescriptorSetLayoutBinding], p_next
     dsl
 }
 
-unsafe fn make_pl(dev: usize, dsls: &[u64], push_bytes: u32) -> u64 {
+pub(super) unsafe fn make_pl(dev: usize, dsls: &[u64], push_bytes: u32) -> u64 {
     let pcr = VkPushConstantRange {
         stage_flags: 0xFFFF_FFFF,
         offset: 0,
@@ -462,7 +462,7 @@ unsafe fn make_pl(dev: usize, dsls: &[u64], push_bytes: u32) -> u64 {
     pl
 }
 
-unsafe fn alloc_set(dev: usize, dsl: u64) -> u64 {
+pub(super) unsafe fn alloc_set(dev: usize, dsl: u64) -> u64 {
     let mut pool = 0u64;
     assert_eq!(
         vk_create_descriptor_pool(
@@ -1839,7 +1839,7 @@ fn gpu_mesh_shader_push_constants_and_512_threads() {
     }
 }
 
-fn geom_vs_spirv() -> Vec<u32> {
+pub(super) fn geom_vs_spirv() -> Vec<u32> {
     let mut w = vec![0x0723_0203, 0x0001_0000, 0, 30, 0];
     spv_push(&mut w, 17, &[1]); // Shader
     spv_push(&mut w, 14, &[0, 1]);
@@ -1867,7 +1867,7 @@ fn geom_vs_spirv() -> Vec<u32> {
     w
 }
 
-fn geom_gs_spirv() -> Vec<u32> {
+pub(super) fn geom_gs_spirv() -> Vec<u32> {
     let mut w = vec![0x0723_0203, 0x0001_0000, 0, 40, 0];
     spv_push(&mut w, 17, &[2]); // Geometry
     spv_push(&mut w, 14, &[0, 1]);
@@ -1918,7 +1918,7 @@ fn geom_gs_spirv() -> Vec<u32> {
     w
 }
 
-fn geom_fs_spirv() -> Vec<u32> {
+pub(super) fn geom_fs_spirv() -> Vec<u32> {
     let mut w = vec![0x0723_0203, 0x0001_0000, 0, 30, 0];
     spv_push(&mut w, 17, &[1]);
     spv_push(&mut w, 14, &[0, 1]);
@@ -2033,7 +2033,7 @@ fn gpu_geometry_shader_pipeline() {
     }
 }
 
-fn tess_tcs_spirv() -> Vec<u32> {
+pub(super) fn tess_tcs_spirv() -> Vec<u32> {
     let mut w = vec![0x0723_0203, 0x0001_0000, 0, 50, 0];
     spv_push(&mut w, 17, &[3]); // Tessellation
     spv_push(&mut w, 14, &[0, 1]);
@@ -2090,7 +2090,7 @@ fn tess_tcs_spirv() -> Vec<u32> {
     w
 }
 
-fn tess_tes_spirv() -> Vec<u32> {
+pub(super) fn tess_tes_spirv() -> Vec<u32> {
     let mut w = vec![0x0723_0203, 0x0001_0000, 0, 60, 0];
     spv_push(&mut w, 17, &[3]); // Tessellation
     spv_push(&mut w, 14, &[0, 1]);
@@ -2498,7 +2498,7 @@ fn gpu_ray_tracing_pipeline_and_indirect() {
     }
 }
 
-fn tess_quad_tcs_spirv(level: f32) -> Vec<u32> {
+pub(super) fn tess_quad_tcs_spirv(level: f32) -> Vec<u32> {
     let mut w = vec![0x0723_0203, 0x0001_0000, 0, 50, 0];
     spv_push(&mut w, 17, &[3]); // Tessellation
     spv_push(&mut w, 14, &[0, 1]);
@@ -2554,7 +2554,7 @@ fn tess_quad_tcs_spirv(level: f32) -> Vec<u32> {
     w
 }
 
-fn tess_quad_tes_spirv() -> Vec<u32> {
+pub(super) fn tess_quad_tes_spirv() -> Vec<u32> {
     let mut w = vec![0x0723_0203, 0x0001_0000, 0, 80, 0];
     spv_push(&mut w, 17, &[3]); // Tessellation
     spv_push(&mut w, 14, &[0, 1]);
@@ -3871,7 +3871,7 @@ fn mesh_two_tri_spirv() -> Vec<u32> {
     w
 }
 
-fn tess_tri_tcs_level_spirv(level: f32) -> Vec<u32> {
+pub(super) fn tess_tri_tcs_level_spirv(level: f32) -> Vec<u32> {
     let mut w = vec![0x0723_0203, 0x0001_0000, 0, 50, 0];
     spv_push(&mut w, 17, &[3]);
     spv_push(&mut w, 14, &[0, 1]);
@@ -3928,7 +3928,7 @@ fn tess_tri_tcs_level_spirv(level: f32) -> Vec<u32> {
     w
 }
 
-fn tess_tri_tes_spacing_spirv(spacing_mode: u32) -> Vec<u32> {
+pub(super) fn tess_tri_tes_spacing_spirv(spacing_mode: u32) -> Vec<u32> {
     let mut w = vec![0x0723_0203, 0x0001_0000, 0, 60, 0];
     spv_push(&mut w, 17, &[3]);
     spv_push(&mut w, 14, &[0, 1]);
@@ -5570,7 +5570,7 @@ fn gpu_ray_tracing_recursive_depth_and_2d_tile() {
     }
 }
 
-fn tess_patch_exec_modes(base: &[u32], cw: bool, point_mode: bool) -> Vec<u32> {
+pub(super) fn tess_patch_exec_modes(base: &[u32], cw: bool, point_mode: bool) -> Vec<u32> {
     let mut out = Vec::with_capacity(base.len() + 3);
     out.extend_from_slice(&base[..5]);
     let mut i = 5usize;
@@ -5595,7 +5595,7 @@ fn tess_patch_exec_modes(base: &[u32], cw: bool, point_mode: bool) -> Vec<u32> {
     out
 }
 
-fn tess_isoline_tcs_spirv(lines: f32, segs: f32) -> Vec<u32> {
+pub(super) fn tess_isoline_tcs_spirv(lines: f32, segs: f32) -> Vec<u32> {
     let mut w = vec![0x0723_0203, 0x0001_0000, 0, 50, 0];
     spv_push(&mut w, 17, &[3]); // Tessellation
     spv_push(&mut w, 14, &[0, 1]);
@@ -5646,7 +5646,7 @@ fn tess_isoline_tcs_spirv(lines: f32, segs: f32) -> Vec<u32> {
     w
 }
 
-fn tess_isoline_tes_spirv() -> Vec<u32> {
+pub(super) fn tess_isoline_tes_spirv() -> Vec<u32> {
     let mut w = vec![0x0723_0203, 0x0001_0000, 0, 60, 0];
     spv_push(&mut w, 17, &[3]); // Tessellation
     spv_push(&mut w, 14, &[0, 1]);

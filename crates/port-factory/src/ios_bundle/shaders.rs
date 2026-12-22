@@ -19,11 +19,13 @@ use dxil_metal::{
     },
     CompileOptions, CompilerPolicy, GpuFamily, ShaderStage,
 };
-use port_manifest::GameManifest;
+use port_manifest::{knobs::resolve_all_for_manifest, GameManifest};
 use std::{
     fs,
     path::{Path, PathBuf},
 };
+
+const SEALED_STATS: &str = "PORT_VULKAN_SEALED_STATS";
 
 impl IosTarget {
     pub(super) fn shader_platform(self) -> Platform {
@@ -164,6 +166,7 @@ fn export_recipes(
     stages: &ManifestWriter,
     manifest: &Path,
     family: &mut Option<GpuFamily>,
+    statistics: bool,
 ) -> Result<(usize, usize)> {
     let original = PortablePsoManifest::load(src).map_err(anyhow::Error::msg)?;
     ensure!(
@@ -211,7 +214,7 @@ fn export_recipes(
                 }
             }
             PsoRecipe::Vulkan { state } => {
-                if state.is_linked_program() {
+                if state.needs_program_replay(statistics) {
                     for h in entry.recipe.blob_hashes() {
                         let bytes = read(h)?;
                         write_atomic_once(&blob_path(ray_dir, h), &bytes)
@@ -335,7 +338,22 @@ pub(super) fn target_family(opts: &IosBundleOptions) -> Result<Option<GpuFamily>
     Ok(None)
 }
 
-fn capture(opts: &IosBundleOptions, root: &Path, work: &Path) -> Result<Capture> {
+/// The value of [`SEALED_STATS`] that the bundled player will see.
+fn sealed_statistics(game: &Path) -> Result<bool> {
+    let manifest = GameManifest::load_file(game).map_err(anyhow::Error::msg)?;
+    let knobs = resolve_all_for_manifest(Some(&manifest)).map_err(anyhow::Error::msg)?;
+    Ok(knobs
+        .iter()
+        .find(|k| k.spec.name == SEALED_STATS)
+        .is_some_and(|k| !matches!(k.value.trim(), "" | "0" | "false" | "no" | "off")))
+}
+
+fn capture(
+    opts: &IosBundleOptions,
+    root: &Path,
+    work: &Path,
+    statistics: bool,
+) -> Result<Capture> {
     let manifest = root.join("manifest");
     super::capture::Sources {
         shaders: opts.shader_manifest.clone().into_iter().collect(),
@@ -379,6 +397,7 @@ fn capture(opts: &IosBundleOptions, root: &Path, work: &Path) -> Result<Capture>
             &writer,
             &manifest,
             &mut family,
+            statistics,
         )?;
         if manifest.is_dir() {
             requests = Manifest::load_strict(&manifest)?.entries.len();
@@ -419,6 +438,7 @@ fn cross_compile(
     let [major, minor, _] = os_version(&opts.deployment_target)?;
     let target = format!("{}-{major}.{minor}", platform.as_str());
     let work = TempDirGuard::create_unique("port-ios-shaders")?;
+    let statistics = sealed_statistics(game)?;
     let Capture {
         manifest,
         ray_manifest,
@@ -427,7 +447,7 @@ fn cross_compile(
         recipes,
         ray_recipes,
         family,
-    } = capture(opts, root, work.path())?;
+    } = capture(opts, root, work.path(), statistics)?;
 
     let build = IsolatedBuild {
         gpu_family: family,
@@ -446,7 +466,8 @@ fn cross_compile(
         }
         // Both passes check the same destination libraries. The Mac cannot
         // open an iPhoneOS or simulator library on its own Metal device.
-        cmd.env("PORT_SHADER_TARGET", &target)
+        cmd.env(SEALED_STATS, if statistics { "1" } else { "0" })
+            .env("PORT_SHADER_TARGET", &target)
             .env("PORT_PRECOMPILED_IOS_STAGE_REPLAY", "1")
             .env("PORT_SHADER_CACHE", root)
             .env("PORT_SHADER_CACHE_FALLBACK", "0")
@@ -581,7 +602,7 @@ mod tests {
         let mut opts = IosBundleOptions::new(dir.into(), dir.into(), dir.join("unused"));
         opts.pso_manifest = Some(recipes.clone());
         let root = dir.join("only");
-        let list = capture(&opts, &root, &dir.join("work")).unwrap();
+        let list = capture(&opts, &root, &dir.join("work"), false).unwrap();
         assert_eq!((list.requests, list.recipes, list.stages), (0, 1, 1));
         assert_eq!(list.family, None);
         assert!(!root.join("manifest").exists());
@@ -599,7 +620,7 @@ mod tests {
                 .unwrap();
         }
         opts.shader_manifest = Some(standalone);
-        let both = capture(&opts, &dir.join("both"), &dir.join("more")).unwrap();
+        let both = capture(&opts, &dir.join("both"), &dir.join("more"), false).unwrap();
         assert_eq!((both.requests, both.recipes, both.stages), (2, 1, 2));
         assert_eq!(
             Manifest::load_strict(dir.join("both/manifest"))
@@ -610,10 +631,10 @@ mod tests {
         );
 
         fs::write(&blob, b"wrong").unwrap();
-        assert!(capture(&opts, &dir.join("bad"), &dir.join("bad-work")).is_err());
+        assert!(capture(&opts, &dir.join("bad"), &dir.join("bad-work"), false).is_err());
         fs::write(&blob, source).unwrap();
         fs::write(recipes.join("records.p2m"), &records[..records.len() - 1]).unwrap();
-        assert!(capture(&opts, &dir.join("torn"), &dir.join("torn-work")).is_err());
+        assert!(capture(&opts, &dir.join("torn"), &dir.join("torn-work"), false).is_err());
     }
 
     #[test]
@@ -643,7 +664,7 @@ mod tests {
         opts.pso_manifest = Some(recipes);
         assert!(opts.moltenvk.is_none());
         let root = dir.join("only");
-        let list = capture(&opts, &root, &dir.join("work")).unwrap();
+        let list = capture(&opts, &root, &dir.join("work"), false).unwrap();
         assert_eq!((list.requests, list.recipes, list.stages), (0, 1, 1));
         assert_eq!(list.family, None);
         assert!(!root.join("manifest").exists());
@@ -747,7 +768,7 @@ mod mobile_tests {
             src.join("records.p2m"),
             encode_framed_payload(&encode_recipe(&recipe)),
         )?;
-        let list = capture(&opts, &t.path().join("out"), &t.path().join("work"))?;
+        let list = capture(&opts, &t.path().join("out"), &t.path().join("work"), false)?;
         let stages = Manifest::load_strict(&list.manifest)?;
         assert_eq!(stages.entries.len(), 3);
         assert!(stages
@@ -763,7 +784,7 @@ mod mobile_tests {
         let t = TempDirGuard::create_unique("mobile-d3d")?;
         let opts = inputs(t.path());
         let root = t.path().join("ShaderCache");
-        let list = capture(&opts, &root, &t.path().join("work"))?;
+        let list = capture(&opts, &root, &t.path().join("work"), false)?;
         assert_eq!((list.requests, list.recipes, list.stages), (3, 2, 3));
         assert_eq!(
             fs::read(root.join(precompiled::RECIPES).join("records.p2m"))?,
@@ -879,6 +900,101 @@ mod mobile_tests {
                     .producers
                     .get(dxil_metal::ShaderProducer::Naga.as_str()),
                 Some(&1)
+            );
+        }
+        Ok(())
+    }
+
+    /// `main` writes a constant vec4 to `Position` (vertex) or `Location 0` (fragment).
+    fn constant_stage(model: u32) -> Vec<u8> {
+        let main = u32::from_le_bytes(*b"main");
+        let mut w = vec![0x0723_0203, 0x0001_0300, 0, 12, 0];
+        let mut op = |code: u32, args: &[u32]| {
+            w.push((args.len() as u32 + 1) << 16 | code);
+            w.extend_from_slice(args);
+        };
+        op(17, &[1]); // Shader
+        op(14, &[0, 1]); // Logical GLSL450
+        op(15, &[model, 1, main, 0, 9]);
+        if model == 4 {
+            op(16, &[1, 7]); // OriginUpperLeft
+            op(71, &[9, 30, 0]); // Location 0
+        } else {
+            op(71, &[9, 11, 0]); // BuiltIn Position
+        }
+        op(19, &[2]);
+        op(33, &[3, 2]);
+        op(22, &[4, 32]);
+        op(23, &[5, 4, 4]);
+        op(43, &[4, 6, 1f32.to_bits()]);
+        op(44, &[5, 7, 6, 6, 6, 6]);
+        op(32, &[8, 3, 5]);
+        op(59, &[8, 9, 3]);
+        op(54, &[2, 1, 0, 3]);
+        op(248, &[10]);
+        op(62, &[9, 7]);
+        op(253, &[]);
+        op(56, &[]);
+        w.into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+
+    #[test]
+    #[ignore = "requires built port-runner and Xcode Metal toolchain"]
+    fn native_ios_bundles_vulkan_statistics_when_selected() -> Result<()> {
+        use dxil_metal::pso_manifest::{VulkanRecipe, VulkanStageRef};
+        let t = TempDirGuard::create_unique("mobile-vk-stats")?;
+        let src = t.path().join("source");
+        let stage = |model, flip_y| -> Result<VulkanStageRef> {
+            let spirv = constant_stage(model);
+            let spirv_hash = hash128(&spirv);
+            write_atomic_once(&blob_path(&src, spirv_hash), &spirv).map_err(anyhow::Error::msg)?;
+            Ok(VulkanStageRef {
+                spirv_hash,
+                entry: "main".into(),
+                specialization: vec![],
+                optimize: true,
+                flip_y,
+                point_size: false,
+            })
+        };
+        let recipe = PsoRecipe::Vulkan {
+            state: Box::new(VulkanRecipe::Graphics {
+                vertex: stage(0, true)?,
+                fragment: Some(stage(4, false)?),
+                topology_class: 3,
+                sample_count: 1,
+                color_formats: vec![37],
+                blend: vec![],
+                depth_format: 0,
+                stencil_format: 0,
+                vertex_bindings: vec![],
+                vertex_attrs: vec![],
+                alpha_to_coverage: false,
+                rasterizer_discard: false,
+            }),
+        };
+        fs::write(
+            src.join("records.p2m"),
+            encode_framed_payload(&encode_recipe(&recipe)),
+        )?;
+        let runner = PathBuf::from(std::env::var_os("PORT_RUNNER").context("set PORT_RUNNER")?);
+        // Two ordinary stages, then also the clipping kernel and the fragment counter.
+        for (knobs, artifacts) in [("", 2), ("[knobs]\nPORT_VULKAN_SEALED_STATS = \"1\"\n", 4)] {
+            // Sealing binds the game.toml next to the shader cache.
+            let app = t.path().join(format!("app-{artifacts}"));
+            let root = app.join("ShaderCache");
+            fs::create_dir_all(&root)?;
+            let game = app.join("game.toml");
+            fs::write(&game, format!("name = \"VkStats\"\nexe = \"vk.exe\"\n{knobs}"))?;
+            let mut opts =
+                IosBundleOptions::new(t.path().into(), t.path().into(), t.path().join("ios.app"));
+            opts.target = IosTarget::Device;
+            opts.pso_manifest = Some(src.clone());
+            Input::Capture.prepare(&opts, &game, &root, Some(&runner))?;
+            let check = Bundle::verify_for(&root, Platform::Ios)?;
+            assert_eq!(
+                check.producers.get(dxil_metal::ShaderProducer::Naga.as_str()),
+                Some(&artifacts)
             );
         }
         Ok(())
@@ -1088,7 +1204,7 @@ mod mobile_tests {
         let mut opts = IosBundleOptions::new(t.path().into(), t.path().into(), t.path().join("u"));
         opts.pso_manifest = Some(src);
         opts.gpu_family = Some(GpuFamily::Apple7);
-        let list = capture(&opts, &t.path().join("out"), &t.path().join("work"))?;
+        let list = capture(&opts, &t.path().join("out"), &t.path().join("work"), false)?;
         assert_eq!(list.recipes, 3);
         assert_eq!(list.ray_recipes, 1);
         assert!(list.ray_manifest.is_some());
@@ -1161,7 +1277,7 @@ mod mobile_tests {
         options.stage_in_mode = dxil_metal::StageInMode::SeparateFunction;
         ManifestWriter::open(&dir)?.record(&CompileRequest::new(b"input", None, &options))?;
         opts.shader_manifest = Some(dir);
-        let err = capture(&opts, &tmp.path().join("out"), tmp.path())
+        let err = capture(&opts, &tmp.path().join("out"), tmp.path(), false)
             .err()
             .unwrap()
             .to_string();

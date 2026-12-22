@@ -1,9 +1,9 @@
 //! Build the exact Metal 4 PSO from the supplied library. No source compiler,
 //! converter, replacement stages or archive fallback participate in replay.
 
+use super::super::metal4;
 use super::*;
 use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_foundation::NSString;
 use objc2_metal::*;
 use std::ptr::NonNull;
 
@@ -79,9 +79,7 @@ pub fn pipeline(
     let mut mesh = size([1; 3]);
     let max = device.maxThreadsPerThreadgroup();
     for (f, stage) in functions.iter().zip(&interface.stages) {
-        let function = MTL4LibraryFunctionDescriptor::new();
-        function.setName(Some(&NSString::from_str(&f.name)));
-        function.setLibrary(Some(library));
+        let function = metal4::function(library, &f.name);
         if f.kind == FunctionKind::Fragment {
             desc.setFragmentFunctionDescriptor(Some(&function));
             continue;
@@ -117,12 +115,7 @@ pub fn pipeline(
             desc.setRequiredThreadsPerMeshThreadgroup(shape);
         }
     }
-    let compiler = device
-        .newCompilerWithDescriptor_error(&MTL4CompilerDescriptor::new())
-        .map_err(|e| Failure::Compiler(format!("Metal 4 compiler: {e}")))?;
-    let state = compiler
-        .newRenderPipelineStateWithDescriptor_compilerTaskOptions_error(&desc, None)
-        .map_err(|e| Failure::Compiler(format!("link mesh pipeline: {e}")))?;
+    let state = metal4::Compiler::new(device)?.render(&desc)?;
     for stage in &interface.stages {
         if let Some(bound) = stage.child_grid_upper_bound {
             if check_child_grid(bound)? as usize > state.maxTotalThreadgroupsPerMeshGrid() {
@@ -163,42 +156,61 @@ pub fn pipeline(
     })
 }
 
+/// Checked argument tables for one direct draw.
+pub struct Bound<'a> {
+    pipeline: &'a Pipeline,
+    grid: [u32; 3],
+    tables: Vec<(MTLRenderStages, Retained<ProtocolObject<dyn MTL4ArgumentTable>>)>,
+    buffers: Vec<&'a ProtocolObject<dyn MTLBuffer>>,
+    /// Runtime array lengths of every stage, each at a 16-byte boundary.
+    sizes: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+}
+
 impl Pipeline {
     pub fn interface(&self) -> &Interface {
         &self.interface
     }
 
-    /// Bind discrete buffers by Vulkan (set, binding) and issue one direct
-    /// draw. All ranges and the entire grid are checked before encoding.
-    ///
-    /// # Safety
-    /// Keep resources live and synchronized until GPU completion. Supply a
-    /// compatible render pass and raster state. As in Vulkan, the caller must
-    /// establish dynamic access bounds, output counts, uniformity and absence
-    /// of races/aliasing. See docs/design/VULKAN_MESH.md.
-    pub unsafe fn draw(
-        &self,
-        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    /// Bind discrete buffers by Vulkan (set, binding). All ranges and the
+    /// entire grid are checked here, before any encoding.
+    pub fn bind<'a>(
+        &'a self,
         grid: [u32; 3],
-        bindings: &BTreeMap<(u32, u32), BufferSlice<'_>>,
-    ) -> Result<()> {
+        bindings: &BTreeMap<(u32, u32), BufferSlice<'a>>,
+    ) -> Result<Bound<'a>> {
         self.interface.check_grid(grid)?;
+        let mut bound = Bound {
+            pipeline: self,
+            grid,
+            tables: vec![],
+            buffers: vec![],
+            sizes: None,
+        };
         if grid.contains(&0) {
-            return Ok(());
+            return Ok(bound);
         }
-        let device = self.state.device().registryID();
-        if encoder.device().registryID() != device {
-            return Err(invalid("wrong mesh encoder device"));
-        }
-        let mut sizes = vec![];
+        let device = self.state.device();
+        let id = device.registryID();
+        let mut words: Vec<u32> = vec![];
+        let mut size_slots = vec![];
         for stage in &self.interface.stages {
+            let count = stage
+                .buffers
+                .iter()
+                .map(|b| b.metal_slot + 1)
+                .chain(stage.sizes_buffer.map(|n| n + 1))
+                .max()
+                .unwrap_or(0);
+            if count > 31 {
+                return Err(invalid("mesh buffer slot"));
+            }
+            let table = metal4::table(&device, count as usize, 0, 0)?;
             let mut lengths = vec![];
             for b in &stage.buffers {
                 let slice = bindings.get(&(b.set, b.binding)).ok_or_else(|| {
                     invalid(format!("missing set {} binding {}", b.set, b.binding))
                 })?;
-                if slice.buffer.device().registryID() != device
-                    || b.metal_slot >= 31
+                if slice.buffer.device().registryID() != id
                     || !slice
                         .offset
                         .is_multiple_of(BUFFER_OFFSET_ALIGNMENT as usize)
@@ -207,68 +219,97 @@ impl Pipeline {
                         .checked_add(slice.length)
                         .is_none_or(|end| end > slice.buffer.length())
                 {
-                    return Err(invalid("mesh buffer device, slot, offset or range"));
+                    return Err(invalid("mesh buffer device, offset or range"));
                 }
                 lengths.push(slice.length as u64);
+                bound.buffers.push(slice.buffer);
+                // SAFETY: the table covers every slot and the range was checked.
+                unsafe {
+                    table.setAddress_atIndex(
+                        slice.buffer.gpuAddress() + slice.offset as u64,
+                        b.metal_slot as usize,
+                    );
+                }
             }
-            if stage.sizes_buffer.is_some_and(|n| n >= 31) {
-                return Err(invalid("size table slot"));
+            let sizes = stage.size_words(&lengths)?;
+            if let Some(slot) = stage.sizes_buffer {
+                words.resize(words.len().next_multiple_of(4), 0);
+                size_slots.push((bound.tables.len(), slot as usize, words.len() * 4));
+                words.extend(sizes);
             }
-            sizes.push(stage.size_words(&lengths)?);
+            let stages = match stage.model()? {
+                Model::TaskEXT => MTLRenderStages::Object,
+                Model::MeshEXT => MTLRenderStages::Mesh,
+                _ => MTLRenderStages::Fragment,
+            };
+            bound.tables.push((stages, table));
         }
-        encoder.setRenderPipelineState(&self.state);
-        for (stage, words) in self.interface.stages.iter().zip(sizes) {
-            let model = stage.model()?;
+        if !words.is_empty() {
+            // SAFETY: Metal copies exactly the live words.
+            let sizes = unsafe {
+                device.newBufferWithBytes_length_options(
+                    NonNull::from(words.as_slice()).cast(),
+                    words.len() * 4,
+                    MTLResourceOptions::StorageModeShared,
+                )
+            }
+            .ok_or_else(|| unsupported("mesh size table"))?;
+            for (i, slot, offset) in size_slots {
+                // SAFETY: the slot and offset were derived from this table and buffer.
+                unsafe {
+                    bound.tables[i]
+                        .1
+                        .setAddress_atIndex(sizes.gpuAddress() + offset as u64, slot);
+                }
+            }
+            bound.sizes = Some(sizes);
+        }
+        Ok(bound)
+    }
+}
+
+impl Bound<'_> {
+    /// Metal 4 has no implicit residency. Add every allocation this draw reads.
+    pub fn add_residency(&self, set: &ProtocolObject<dyn MTLResidencySet>) {
+        for b in &self.buffers {
+            set.addAllocation(ProtocolObject::from_ref(*b));
+        }
+        if let Some(b) = &self.sizes {
+            set.addAllocation(ProtocolObject::from_ref(&**b));
+        }
+    }
+
+    /// Issue one direct draw.
+    ///
+    /// # Safety
+    /// Keep this binding and its resources live, resident and synchronized
+    /// until GPU completion. Supply a compatible render pass and raster state.
+    /// As in Vulkan, the caller must establish dynamic access bounds, output
+    /// counts, uniformity and absence of races/aliasing. See
+    /// docs/design/VULKAN_MESH.md.
+    pub unsafe fn draw(&self, encoder: &ProtocolObject<dyn MTL4RenderCommandEncoder>) -> Result<()> {
+        let p = self.pipeline;
+        if self.grid.contains(&0) {
+            return Ok(());
+        }
+        let id = p.state.device().registryID();
+        if encoder.commandBuffer().is_none_or(|cb| cb.device().registryID() != id) {
+            return Err(invalid("wrong mesh encoder device"));
+        }
+        encoder.setRenderPipelineState(&p.state);
+        for stage in &p.interface.stages {
             for (slot, &length) in stage.object_threadgroup_lengths.iter().enumerate() {
                 // SAFETY: validated object-only slots, lengths and total.
                 unsafe { encoder.setObjectThreadgroupMemoryLength_atIndex(length as usize, slot) };
             }
-            for b in &stage.buffers {
-                let slice = &bindings[&(b.set, b.binding)];
-                let slot = b.metal_slot as usize;
-                // SAFETY: checked slots and extents above. The caller owns
-                // synchronization, contents and lifetime through completion.
-                unsafe {
-                    match model {
-                        Model::TaskEXT => encoder.setObjectBuffer_offset_atIndex(
-                            Some(slice.buffer),
-                            slice.offset,
-                            slot,
-                        ),
-                        Model::MeshEXT => encoder.setMeshBuffer_offset_atIndex(
-                            Some(slice.buffer),
-                            slice.offset,
-                            slot,
-                        ),
-                        _ => encoder.setFragmentBuffer_offset_atIndex(
-                            Some(slice.buffer),
-                            slice.offset,
-                            slot,
-                        ),
-                    }
-                }
-            }
-            if let Some(slot) = stage.sizes_buffer {
-                let bytes = NonNull::from(words.as_slice()).cast();
-                let len = words.len() * 4;
-                // SAFETY: setBytes copies this live table. The slot is checked.
-                unsafe {
-                    match model {
-                        Model::TaskEXT => {
-                            encoder.setObjectBytes_length_atIndex(bytes, len, slot as usize)
-                        }
-                        Model::MeshEXT => {
-                            encoder.setMeshBytes_length_atIndex(bytes, len, slot as usize)
-                        }
-                        _ => encoder.setFragmentBytes_length_atIndex(bytes, len, slot as usize),
-                    }
-                }
-            }
+        }
+        for (stages, table) in &self.tables {
+            encoder.setArgumentTable_atStages(table, *stages);
         }
         encoder.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
-            size(grid),
-            self.object,
-            self.mesh,
+            size(self.grid),
+            p.object,
+            p.mesh,
         );
         Ok(())
     }

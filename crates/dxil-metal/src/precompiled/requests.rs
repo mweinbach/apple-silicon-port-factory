@@ -265,17 +265,32 @@ pub(super) fn check_vulkan_link(
     bundle: &Bundle,
     state: &crate::pso_manifest::VulkanRecipe,
 ) -> io::Result<Vec<u128>> {
-    let expected_keys = state.artifact_keys(&bundle.namespace).map_err(invalid)?;
-    let mut shaders = Vec::with_capacity(expected_keys.len());
-    for &key in &expected_keys {
+    let mut expected_keys = state.artifact_keys(&bundle.namespace).map_err(invalid)?;
+    let read = |key| {
         let file = native_sm13::artifact_path(&bundle.namespace, key);
         let data = read_regular_file_nofollow(&bundle.root, &file)
-            .map_err(|e| invalid(format!("{}: {e}", file.display())))?;
-        shaders.push(crate::cache::decode_entry(&data, key).map_err(io::Error::other)?);
-    }
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", file.display())))?;
+        crate::cache::decode_entry(&data, key).map_err(io::Error::other)
+    };
+    let shaders = expected_keys
+        .iter()
+        .map(|&key| read(key).map_err(|e| invalid(e.to_string())))
+        .collect::<io::Result<Vec<_>>>()?;
     state
         .validate_prepared(&shaders.iter().collect::<Vec<_>>())
         .map_err(invalid)?;
+    // Statistics programs are optional (`PORT_VULKAN_SEALED_STATS`), but never unchecked.
+    for s in state.statistics() {
+        let key = s.artifact_key(&bundle.namespace);
+        match read(key) {
+            Ok(shader) => {
+                s.validate(&shader).map_err(invalid)?;
+                expected_keys.push(key);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(invalid(e.to_string())),
+        }
+    }
     Ok(expected_keys)
 }
 

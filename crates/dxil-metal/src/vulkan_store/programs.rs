@@ -162,8 +162,8 @@ impl Package {
         let target = tools
             .target()
             .ok_or_else(|| invalid("explicit Metal destination required"))?;
-        if target.msl != MetalTarget::macos(26, 0).msl {
-            return Err(invalid("programs require the explicit Metal 4.0 profile"));
+        if !target.has_portable_profile() {
+            return Err(invalid("programs require the portable safe math profile"));
         }
         let mut inventory = Inventory {
             schema: SCHEMA.into(),

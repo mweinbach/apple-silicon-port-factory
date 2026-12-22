@@ -3,6 +3,7 @@
 
 use crate::raytracing::VkAccelerationStructureObj;
 use crate::resource::{VkBufferObj, VkImageViewObj, VkSamplerObj};
+use crate::texel_buffer::VkBufferViewObj;
 use crate::vk::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -57,6 +58,7 @@ pub enum DescriptorValue {
         sampler: Option<Arc<VkSamplerObj>>,
     },
     AccelerationStructure(Arc<VkAccelerationStructureObj>),
+    TexelBuffer(Arc<VkBufferViewObj>),
 }
 
 pub struct VkDescriptorSetObj {

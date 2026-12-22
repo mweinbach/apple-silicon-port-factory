@@ -1,9 +1,9 @@
 //! Synchronous reference host for the dense buffer interface. All pipelines
 //! come from the supplied library. No MSL generation or compiler at replay.
 
+use super::super::metal4;
 use super::*;
 use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_foundation::NSString;
 use objc2_metal::*;
 
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
@@ -86,17 +86,11 @@ impl Pipeline {
         {
             return Err(unsupported("graph exceeds Metal device buffer limit"));
         }
-        let mut states = Vec::new();
-        for f in functions {
-            let kernel = library
-                .newFunctionWithName(&NSString::from_str(&f.name))
-                .ok_or_else(|| fail("missing graph kernel"))?;
-            states.push(
-                device
-                    .newComputePipelineStateWithFunction_error(&kernel)
-                    .map_err(fail)?,
-            );
-        }
+        let compiler = metal4::Compiler::new(device)?;
+        let states = functions
+            .iter()
+            .map(|f| compiler.compute(library, &f.name))
+            .collect::<Result<_>>()?;
         Ok(Self { plan, states })
     }
 
@@ -105,8 +99,8 @@ impl Pipeline {
     }
 
     /// Materialize typed inputs, external constants, inline data and fresh
-    /// intermediates. A separate encoder per dispatch gives tracked shared
-    /// buffers a producer/consumer dependency in this command buffer.
+    /// intermediates. A barrier before each later dispatch makes the
+    /// producer's writes visible to its consumers.
     pub fn execute(&self, inputs: &[Input<'_>]) -> Result<Execution> {
         let supplied = self.plan.bind(inputs)?;
         let device = self.states[0].device();
@@ -127,32 +121,51 @@ impl Pipeline {
             };
             buffers.insert(id, allocate(&device, t.bytes as usize, bytes)?);
         }
-        let queue = device
-            .newCommandQueue()
-            .ok_or_else(|| fail("create queue"))?;
-        let cb = queue
-            .commandBuffer()
-            .ok_or_else(|| fail("create command buffer"))?;
+        let resident = metal4::residency(&device)?;
+        for b in buffers.values() {
+            resident.addAllocation(ProtocolObject::from_ref(&**b));
+        }
         let mut flags = Vec::new();
-        for (i, (step, state)) in self.plan.dispatches.iter().zip(&self.states).enumerate() {
+        let mut tables = Vec::with_capacity(self.states.len());
+        for (i, step) in self.plan.dispatches.iter().enumerate() {
             let flag = step
                 .unpredictable_flag_buffer
-                .map(|slot| allocate(&device, 4, Some(&[0; 4])).map(|b| (slot, b)))
+                .map(|slot| allocate(&device, 4, Some(&[0; 4])).map(|b| (slot as usize, b)))
                 .transpose()?;
+            let count = step.buffers.len().max(flag.as_ref().map_or(0, |(slot, _)| slot + 1));
+            let table = metal4::table(&device, count, 0, 0)?;
+            // seal() proved every slot, type, length and producer. The table
+            // covers every slot and all offsets are zero.
+            unsafe {
+                for (slot, id) in step.buffers.iter().enumerate() {
+                    table.setAddress_atIndex(buffers[id].gpuAddress(), slot);
+                }
+                if let Some((slot, b)) = &flag {
+                    table.setAddress_atIndex(b.gpuAddress(), *slot);
+                }
+            }
+            if let Some((_, b)) = flag {
+                resident.addAllocation(ProtocolObject::from_ref(&*b));
+                flags.push((i, b));
+            }
+            tables.push(table);
+        }
+        metal4::run(&device, &resident, |cb| {
             let encoder = cb
                 .computeCommandEncoder()
                 .ok_or_else(|| fail("create compute encoder"))?;
-            encoder.setComputePipelineState(state);
-            // seal() proved every slot, type, length and producer. Buffers
-            // remain alive through completion and all offsets are zero.
-            unsafe {
-                for (slot, id) in step.buffers.iter().enumerate() {
-                    encoder.setBuffer_offset_atIndex(Some(&buffers[id]), 0, slot);
+            for (i, ((step, state), table)) in
+                self.plan.dispatches.iter().zip(&self.states).zip(&tables).enumerate()
+            {
+                if i > 0 {
+                    encoder.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                        MTLStages::Dispatch,
+                        MTLStages::Dispatch,
+                        MTL4VisibilityOptions::Device,
+                    );
                 }
-                if let Some((slot, b)) = flag {
-                    encoder.setBuffer_offset_atIndex(Some(&b), 0, slot as usize);
-                    flags.push((i, b));
-                }
+                encoder.setComputePipelineState(state);
+                encoder.setArgumentTable(Some(table));
                 let size = |width| MTLSize {
                     width,
                     height: 1,
@@ -165,12 +178,8 @@ impl Pipeline {
                 );
             }
             encoder.endEncoding();
-        }
-        cb.commit();
-        cb.waitUntilCompleted();
-        if cb.status() != MTLCommandBufferStatus::Completed {
-            return Err(fail(format!("dispatch failed: {:?}", cb.error())));
-        }
+            Ok(())
+        })?;
         let unpredictable_dispatches = flags
             .iter()
             .filter_map(|(i, b)| (read(b) != [0; 4]).then_some(*i))

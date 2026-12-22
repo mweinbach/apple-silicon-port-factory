@@ -1,5 +1,5 @@
 //! One logical recording can run as a native prefix followed by pairs of
-//! classic MetalFX and native continuation commits. Credit its writes only
+//! companion MetalFX and native continuation commits. Credit its writes only
 //! after success from each actual commit, in addition to the ordered reports.
 //! Missing, failed, or duplicate callbacks cannot stand in for another part.
 

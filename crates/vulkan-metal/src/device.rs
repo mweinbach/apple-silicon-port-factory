@@ -11,13 +11,15 @@ use crate::pipeline::{
     VkFramebufferObj, VkPipelineCacheObj, VkPipelineObj, VkRenderPassObj, VkShaderModuleObj,
 };
 use crate::query::VkQueryPoolObj;
+use crate::programs::statistics_programs_available;
 use crate::queue::VkQueueObj;
 use crate::raytracing::{VkAccelerationStructureObj, VkDeferredOperationObj};
 use crate::resource::{VkBufferObj, VkImageObj, VkImageViewObj, VkSamplerObj};
 use crate::swapchain::{VkSurfaceObj, VkSwapchainObj};
 use crate::sync::{VkEventObj, VkFenceObj, VkSemaphoreObj};
+use crate::texel_buffer::VkBufferViewObj;
 use crate::vk::*;
-use metal_core::{device, Device};
+use metal_core::{device, m41, Device};
 use dxil_metal::hash::hash128;
 use objc2_metal::MTLDevice;
 use std::collections::HashSet;
@@ -82,6 +84,31 @@ pub const RT_DEVICE_EXTENSIONS: &[(&str, u32)] = &[
     ("VK_KHR_ray_query", 1),
     ("VK_KHR_ray_tracing_pipeline", 1),
 ];
+
+/// `minLod` needs the Metal 4.1 texture view property, which `Apple9` and earlier ignore.
+pub fn supports_image_view_min_lod(dev: &Device) -> bool {
+    dev.apple10
+        && m41::view_min_lod_selector_available()
+        && m41::enabled_unless_disabled("PORT_METAL41_VIEW_MIN_LOD")
+}
+
+/// Every extension available on `dev`.
+pub fn device_extensions(dev: &Device) -> Vec<(&'static str, u32)> {
+    let mut all = DEVICE_EXTENSIONS.to_vec();
+    if dev.dev.supportsRaytracing() {
+        all.extend_from_slice(RT_DEVICE_EXTENSIONS);
+    }
+    if supports_image_view_min_lod(dev) {
+        all.push(("VK_EXT_image_view_min_lod", 1));
+    }
+    all
+}
+
+/// SPIR-V `RoundingModeRTZ 16` compiles as an MSL 4.1 option. Sealed playback reports what
+/// the bundle's target could have used, so an application makes the same choice there.
+fn supports_rtz_half() -> bool {
+    dxil_metal::native::native_target().is_ok_and(|t| t.msl.std_version == "metal4.1")
+}
 
 pub struct VkInstanceObj {
     pub physical_handle: usize,
@@ -257,13 +284,10 @@ impl VkPhysicalDeviceObj {
         // Enabled when unsealed: all 11 core bits (`0x07FF`) are measured directly without
         // `MTLCommonCounterSetStatistic` (bits 0..5 & 8..10 via exact draw/dispatch/stage
         // counters, bit 6 via GPU Sutherland-Hodgman clipping, bit 7 via a lazily-compiled
-        // SIMD-reduced 64-bit fragment atomic counter). Sealed playback keeps `VK_FALSE` and
-        // only allows the 9 uninstrumented bits (`0x073F`).
-        f.fields[24] = if dxil_metal::cache::source_compilation_disabled() {
-            VK_FALSE
-        } else {
-            VK_TRUE
-        }; // pipelineStatisticsQuery
+        // SIMD-reduced 64-bit fragment atomic counter). Sealed playback without the bundled
+        // statistics programs (`PORT_VULKAN_SEALED_STATS`) keeps `VK_FALSE` and only allows
+        // the 9 uninstrumented bits (`0x073F`).
+        f.fields[24] = u32::from(statistics_programs_available()); // pipelineStatisticsQuery
         f.fields[25] = VK_TRUE; // vertexPipelineStoresAndAtomics
         f.fields[26] = VK_TRUE; // fragmentStoresAndAtomics
         f.fields[29] = VK_TRUE; // shaderStorageImageExtendedFormats
@@ -300,6 +324,10 @@ impl VkPhysicalDeviceObj {
                 | VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES => {
                     // Single VkBool32 at offset 16.
                     wr((p_next as *mut u8).add(16) as *mut u32, VK_TRUE);
+                }
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT => {
+                    let v = u32::from(supports_image_view_min_lod(self.dev));
+                    wr((p_next as *mut u8).add(16) as *mut u32, v);
                 }
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT => {
                     let base = (p_next as *mut u8).add(16) as *mut u32;
@@ -533,6 +561,22 @@ impl VkPhysicalDeviceObj {
                     std::ptr::copy_nonoverlapping(drv_uuid.as_ptr(), base.add(16), 16);
                     std::ptr::write_bytes(base.add(32), 0, 16);
                 }
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES => {
+                    // Only the modes `dxil-metal` accepts. It rejects the others.
+                    let vals: [u32; 17] = [
+                        2, // denormBehaviorIndependence: NONE
+                        1, // roundingModeIndependence: ALL
+                        VK_TRUE, VK_TRUE, VK_FALSE, // shaderSignedZeroInfNanPreserveFloat{16,32,64}
+                        VK_FALSE, VK_FALSE, VK_FALSE, // shaderDenormPreserveFloat{16,32,64}
+                        VK_FALSE, VK_FALSE, VK_FALSE, // shaderDenormFlushToZeroFloat{16,32,64}
+                        VK_TRUE, VK_TRUE, VK_FALSE, // shaderRoundingModeRTEFloat{16,32,64}
+                        u32::from(supports_rtz_half()), VK_FALSE, VK_FALSE, // shaderRoundingModeRTZFloat{16,32,64}
+                    ];
+                    let base = (p_next as *mut u8).add(16) as *mut u32;
+                    for (i, v) in vals.into_iter().enumerate() {
+                        wr(base.add(i), v);
+                    }
+                }
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES => {
                     #[repr(C)]
                     #[derive(Clone, Copy)]
@@ -569,6 +613,7 @@ pub struct VkDeviceObj {
     pub buffers: HandleTable<VkBufferObj>,
     pub images: HandleTable<VkImageObj>,
     pub image_views: HandleTable<VkImageViewObj>,
+    pub buffer_views: HandleTable<VkBufferViewObj>,
     pub samplers: HandleTable<VkSamplerObj>,
     pub ycbcr_conversions: HandleTable<crate::resource::VkSamplerYcbcrConversionObj>,
     pub shader_modules: HandleTable<VkShaderModuleObj>,
@@ -622,6 +667,7 @@ impl VkDeviceObj {
             buffers: HandleTable::new(1),
             images: HandleTable::new(1),
             image_views: HandleTable::new(1),
+            buffer_views: HandleTable::new(1),
             samplers: HandleTable::new(1),
             ycbcr_conversions: HandleTable::new(1),
             shader_modules: HandleTable::new(1),

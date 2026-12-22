@@ -15,6 +15,7 @@ mod direct;
 mod msl;
 pub mod program;
 mod request;
+mod shared_msl;
 pub use direct::{compile_program, driver_bindings};
 pub use msl::{compile_moltenvk_msl, Buffer, BufferKind, MoltenVkLayout, MoltenVkMsl};
 pub use request::*;

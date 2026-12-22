@@ -30,8 +30,9 @@ impl ApplePlatform {
     }
 }
 
-/// Explicit offline destination. Constructors select MSL 4.0, safe math and -O2.
-/// Set `msl` for another standard. Explicit targets never downgrade the language,
+/// Explicit offline destination. Constructors select safe math, -O2 and the newest
+/// language the minimum OS can load: MSL 4.1 from OS 27, otherwise MSL 4.0 (Apple's
+/// driver silently raises an older 4.1 deployment to 27). Set `msl` for another standard. Explicit targets never downgrade the language,
 /// drop RTZ or silently raise the minimum OS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MetalTarget {
@@ -77,7 +78,7 @@ impl MetalTarget {
             min_os: (major, minor),
             msl: MslCompileOptions {
                 naga_lang_version: (4, 0),
-                std_version: "metal4.0",
+                std_version: if major >= 27 { "metal4.1" } else { "metal4.0" },
                 rtz_fp_conversion: false,
                 fast_math: false,
             },
@@ -98,6 +99,19 @@ impl MetalTarget {
         }
     }
 
+    /// Pin the baseline MSL 4.0 standard (`PORT_METAL41_SPIRV=0`).
+    pub const fn with_msl40(mut self) -> Self {
+        self.msl.std_version = "metal4.0";
+        self.msl.rtz_fp_conversion = false;
+        self
+    }
+
+    /// True for the plain math profile shared by portable Vulkan and SM 1-3 artifacts.
+    pub(crate) fn has_portable_profile(self) -> bool {
+        self.with_msl40().msl == Self::macos(26, 0).msl
+            && matches!(self.msl.std_version, "metal4.0" | "metal4.1")
+    }
+
     fn os(self, patch: &str) -> String {
         let (major, minor) = self.min_os;
         match self.platform {
@@ -110,7 +124,14 @@ impl MetalTarget {
     /// Check the explicit SDK, AIR triple and requested deployment in the
     /// path-independent identity written by `MetalToolchain::resolve`. This
     /// also works on a player with no SDK installed.
+    ///
+    /// Recorded targets name only the platform and OS, so an artifact built with the
+    /// language pinned to MSL 4.0 also matches.
     pub(crate) fn matches_offline_identity(self, identity: &str) -> bool {
+        self.matches_identity(identity) || self.with_msl40().matches_identity(identity)
+    }
+
+    fn matches_identity(self, identity: &str) -> bool {
         let Some((description, flags)) = identity.rsplit_once(" flags=") else {
             return false;
         };
@@ -133,10 +154,12 @@ impl MetalTarget {
     /// A portable build pins the complete ordered argument list, including
     /// math flags. A later option can override an earlier one.
     pub(crate) fn matches_compile_profile(self, identity: &str) -> bool {
-        self.matches_offline_identity(identity)
-            && identity
-                .rsplit_once(" flags=")
-                .is_some_and(|(_, flags)| flags == compile_flags(Some(self), self.msl).join(" "))
+        [self, self.with_msl40()].into_iter().any(|t| {
+            t.matches_identity(identity)
+                && identity
+                    .rsplit_once(" flags=")
+                    .is_some_and(|(_, flags)| flags == compile_flags(Some(t), t.msl).join(" "))
+        })
     }
 
     /// Verify a complete offline library's platform and minimum deployment
@@ -436,7 +459,19 @@ impl MetalToolchain {
     /// Compile a shader translation unit to a portable library for the resolved SDK.
     /// The library must contain at least one exported function and a nonempty payload.
     pub fn compile(&self, source: &str) -> Result<Vec<u8>, Error> {
-        let result = self.compile_resolved(source);
+        self.compile_rounding(source, false)
+    }
+
+    /// Like [`Self::compile`], with `rtz_half` selecting MSL 4.1 round-toward-zero
+    /// narrowing for this translation unit (SPIR-V `RoundingModeRTZ 16`).
+    pub(crate) fn compile_rounding(&self, source: &str, rtz_half: bool) -> Result<Vec<u8>, Error> {
+        if rtz_half && self.msl.std_version != "metal4.1" {
+            return Err(Error::Unsupported(
+                "round-toward-zero half conversion requires MSL 4.1 (an OS 27 or newer target)"
+                    .into(),
+            ));
+        }
+        let result = self.compile_resolved(source, rtz_half);
         if self.target.is_some() {
             result.map_err(native_error)
         } else {
@@ -444,7 +479,7 @@ impl MetalToolchain {
         }
     }
 
-    fn compile_resolved(&self, source: &str) -> Result<Vec<u8>, Error> {
+    fn compile_resolved(&self, source: &str, rtz_half: bool) -> Result<Vec<u8>, Error> {
         require_host()?;
         let dir = Scratch::new()?;
         fs::write(dir.0.join("shader.metal"), source)
@@ -456,15 +491,17 @@ impl MetalToolchain {
         // shaders keep IEEE math or native non-RTZ float conversions.
         let need_fast = !self.msl.fast_math
             || source.contains("#pragma METAL fp math_mode(fast)\n#pragma clang fp contract(fast)\n");
-        let need_rtz = !self.msl.rtz_fp_conversion
-            || source.contains("uint(as_type<ushort>(half(");
+        let rtz = rtz_half
+            || self.msl.rtz_fp_conversion && source.contains("uint(as_type<ushort>(half(");
         let adjusted_flags;
-        let flags: &[String] = if self.target.is_some() && (!need_fast || !need_rtz) {
+        let flags: &[String] = if self.target.is_some()
+            && (!need_fast || rtz != self.msl.rtz_fp_conversion)
+        {
             adjusted_flags = compile_flags(
                 self.target,
                 MslCompileOptions {
                     fast_math: self.msl.fast_math && need_fast,
-                    rtz_fp_conversion: self.msl.rtz_fp_conversion && need_rtz,
+                    rtz_fp_conversion: rtz,
                     ..self.msl
                 },
             );
@@ -622,6 +659,28 @@ mod tests {
             names.keys().map(String::as_str).collect::<Vec<_>>(),
             ["first", "second"]
         );
+    }
+
+    #[test]
+    fn language_follows_the_minimum_os_and_accepts_pinned_builds() {
+        assert_eq!(MetalTarget::macos(26, 4).msl.std_version, "metal4.0");
+        assert_eq!(MetalTarget::ios(27, 0).msl.std_version, "metal4.1");
+        let target = MetalTarget::macos(27, 0);
+        assert!(target.has_portable_profile() && target.with_msl40().has_portable_profile());
+        let identity = |t: MetalTarget| {
+            format!(
+                "metal-offline/v1 sdk=macosx 27.0 (X) target=air64-apple-macosx27.0.0 compiler=m linker=l flags={}",
+                compile_flags(Some(t), t.msl).join(" ")
+            )
+        };
+        for built in [target, target.with_msl40()] {
+            assert!(target.matches_offline_identity(&identity(built)));
+            assert!(target.matches_compile_profile(&identity(built)));
+        }
+        let mut fast = target;
+        fast.msl.fast_math = true;
+        assert!(!fast.has_portable_profile());
+        assert!(!target.matches_compile_profile(&identity(fast)));
     }
 
     #[test]

@@ -108,7 +108,7 @@ pub fn device() -> Option<&'static Device> {
             if !dxil_metal::cache::source_compilation_disabled() {
                 dxil_metal::native::set_probed_rtz_fp_conversion(caps.metal41_rtz_fp);
             }
-            super::gpunan::probe_f16_overflow_for_device(&core.dev, &core.name);
+            super::gpunan::probe_f16_overflow_for_device(core);
             caps
         });
         let m = Device { core, native_caps };
@@ -144,17 +144,12 @@ pub fn device() -> Option<&'static Device> {
 impl Device {
     #[inline]
     pub fn supports_rgb32_texture_buffer(&self) -> bool {
-        self.apple10
-            && super::m41::resolve_with_probe("PORT_METAL41_RGB32_TBUF", self.native_caps.rgb32_tbuf)
+        self.core.supports_rgb32_texture_buffer()
     }
 
     #[inline]
     pub fn supports_texture_view_min_lod(&self) -> bool {
-        self.apple10
-            && super::m41::resolve_with_probe(
-                "PORT_METAL41_VIEW_MIN_LOD",
-                self.native_caps.view_min_lod,
-            )
+        self.core.supports_texture_view_min_lod()
     }
 
     /// What DXGI reports as `DedicatedVideoMemory` in `IDXGIAdapter::GetDesc*`.

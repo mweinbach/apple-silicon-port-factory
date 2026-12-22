@@ -940,7 +940,7 @@ fn commit_cbs(
 }
 
 #[inline]
-fn commit_native(
+pub(super) fn commit_native(
     q: &MtlQueue,
     cbs: &[&MtlCommandBuffer],
     kind: ListType,
@@ -2571,7 +2571,7 @@ impl Queue {
         let gate = gate.as_deref().map(|g| (g, hold.as_ref().and_then(|h| h.depth_boundary())));
         let result = if let Some((before, after)) = hold.as_ref().and_then(|h| h.depth_commands()) {
             // Keep private encoders inside the single ordered submission,
-            // including when the worker commits a classic temporal split.
+            // including when the worker commits a temporal split.
             let submitted_cbs = batch.len();
             let mut refs = Vec::with_capacity(submitted_cbs + 2);
             let mut keys = Vec::with_capacity(submitted_cbs + 2);

@@ -31,7 +31,7 @@ fn phase_input(outer: V, inner: [f32; 2]) -> Input {
 
 pub fn authored(p: &Pipeline, quad: bool) {
     let draw = p.abi.draw(1, 4).unwrap();
-    assert_eq!(draw.state, [4, 3, 5, 9, if quad { 4 } else { 3 }]);
+    assert_eq!(draw.state[..5], [4, 3, 5, 9, if quad { 4 } else { 3 }]);
     assert_eq!(draw.threads_per_patch, 3);
     let unit = p.run(phase_input([1.; 4], [1.; 2]));
     let at = unit.pixel(1, 12, 10);

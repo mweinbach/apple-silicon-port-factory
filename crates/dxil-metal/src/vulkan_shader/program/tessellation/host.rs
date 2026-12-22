@@ -1,9 +1,11 @@
 //! Bind a paired interface to concrete Metal allocations before encoding.
 //! The host retains pipeline, render pass and synchronization ownership.
+use super::super::metal4;
 use super::*;
 use objc2::{rc::Retained, runtime::ProtocolObject as Obj};
+use objc2_foundation::NSCopying;
 use objc2_metal::*;
-use std::{mem::size_of_val, ptr::NonNull};
+use std::ptr::NonNull;
 
 type Buffer = Obj<dyn MTLBuffer>;
 type Texture = Obj<dyn MTLTexture>;
@@ -25,17 +27,16 @@ pub enum Argument<'a> {
     Sampler(&'a MTLSamplerDescriptor),
 }
 
-enum Bound<'a> {
-    Buffer(usize, &'a Buffer),
-    Texture(usize, &'a Texture),
-    Sampler(usize, Retained<Obj<dyn MTLSamplerState>>),
-}
-
+/// Argument tables and the allocations they reference, for one patch list.
 pub struct BoundDraw<'a> {
     plan: Draw,
-    buffers: PatchBuffers<'a>,
-    control: Vec<Bound<'a>>,
-    evaluation: Vec<Bound<'a>>,
+    control: Retained<Obj<dyn MTL4ArgumentTable>>,
+    evaluation: Retained<Obj<dyn MTL4ArgumentTable>>,
+    state: Retained<Buffer>,
+    buffers: Vec<&'a Buffer>,
+    textures: Vec<&'a Texture>,
+    /// Tables hold only the resource IDs of these samplers.
+    _samplers: Vec<Retained<Obj<dyn MTLSamplerState>>>,
 }
 
 // Check actual address spans, including directly overlapping buffer views.
@@ -112,68 +113,121 @@ impl Interface {
         if !readable(vertices) || overlap(patches, factors) {
             return Err(invalid("overlapping writable patch buffers"));
         }
-        let mut bind = |model, layout: &StageLayout| {
-            layout
-                .resources
-                .iter()
-                .map(|r| {
-                    let slot = r.slot as usize;
-                    match (r.kind, resolve(model, r)) {
-                        (
-                            ResourceKind::Uniform | ResourceKind::Storage | ResourceKind::Push,
-                            Some(Argument::Buffer(b)),
-                        )
-                            if b.device().registryID() == id
-                                && b.length() >= r.bytes as usize
-                                && readable(b) =>
-                        {
-                            Ok(Bound::Buffer(slot, b))
-                        }
-                        (ResourceKind::Texture2d, Some(Argument::Texture(t)))
-                            if t.device().registryID() == id
-                                && sampled(device, t)
-                                && t.buffer().is_none_or(|b| readable(&b)) =>
-                        {
-                            Ok(Bound::Texture(slot, t))
-                        }
-                        (ResourceKind::StorageImage2d, Some(Argument::Texture(t)))
-                            if t.device().registryID() == id
-                                && t.textureType() == MTLTextureType::Type2D
-                                && t.sampleCount() == 1
-                                && (!r.writable || t.usage().contains(MTLTextureUsage::ShaderWrite))
-                                && t.buffer().is_none_or(|b| readable(&b)) =>
-                        {
-                            Ok(Bound::Texture(slot, t))
-                        }
-                        (ResourceKind::Sampler, Some(Argument::Sampler(s)))
-                            if s.normalizedCoordinates() =>
-                        {
-                            device
-                                .newSamplerStateWithDescriptor(s)
-                                .map(|s| Bound::Sampler(slot, s))
-                                .ok_or_else(|| unsupported("cannot create patch sampler"))
-                        }
-                        _ => Err(invalid(format!(
-                            "missing or incompatible {model:?} binding {r:?}"
-                        ))),
-                    }
-                })
-                .collect::<Result<Vec<_>>>()
-        };
         // draw() requires a complete, compatible pair.
-        Ok(BoundDraw {
+        let (control, evaluation) = (
+            self.control.as_ref().unwrap(),
+            self.evaluation.as_ref().unwrap(),
+        );
+        // SAFETY: Metal copies exactly this live array.
+        let state = unsafe {
+            device.newBufferWithBytes_length_options(
+                NonNull::from(&plan.state).cast(),
+                std::mem::size_of_val(&plan.state),
+                MTLResourceOptions::StorageModeShared,
+            )
+        }
+        .ok_or_else(|| unsupported("cannot create patch state"))?;
+        let mut bound = BoundDraw {
             plan,
-            buffers,
-            control: bind(Model::TessellationControl, self.control.as_ref().unwrap())?,
-            evaluation: bind(
-                Model::TessellationEvaluation,
-                self.evaluation.as_ref().unwrap(),
-            )?,
-        })
+            control: metal4::table(device, 31, 128, 16)?,
+            evaluation: metal4::table(device, 31, 128, 16)?,
+            state,
+            buffers: vec![vertices, patches, factors],
+            textures: vec![],
+            _samplers: vec![],
+        };
+        for (table, slots) in [
+            (
+                &bound.control,
+                &[(VERTICES, vertices), (PATCHES, patches), (FACTORS, factors)][..],
+            ),
+            (&bound.evaluation, &[(PATCHES, patches), (FACTORS, factors)][..]),
+        ] {
+            // SAFETY: fixed slots inside a full-size table. The caller keeps the
+            // checked allocations alive through the borrow.
+            unsafe {
+                table.setAddress_atIndex(bound.state.gpuAddress(), STATE);
+                for (slot, b) in slots {
+                    table.setAddress_atIndex(b.gpuAddress(), *slot);
+                }
+            }
+        }
+        for (model, layout) in [
+            (Model::TessellationControl, control),
+            (Model::TessellationEvaluation, evaluation),
+        ] {
+            let table = if model == Model::TessellationControl {
+                &bound.control
+            } else {
+                &bound.evaluation
+            };
+            for r in &layout.resources {
+                let slot = r.slot as usize;
+                // SAFETY: check() limits every slot to these full-size tables.
+                match (r.kind, resolve(model, r)) {
+                    (
+                        ResourceKind::Uniform | ResourceKind::Storage | ResourceKind::Push,
+                        Some(Argument::Buffer(b)),
+                    ) if b.device().registryID() == id
+                        && b.length() >= r.bytes as usize
+                        && readable(b) =>
+                    {
+                        unsafe { table.setAddress_atIndex(b.gpuAddress(), slot) };
+                        bound.buffers.push(b);
+                    }
+                    (ResourceKind::Texture2d, Some(Argument::Texture(t)))
+                        if t.device().registryID() == id
+                            && sampled(device, t)
+                            && t.buffer().is_none_or(|b| readable(&b)) =>
+                    {
+                        unsafe { table.setTexture_atIndex(t.gpuResourceID(), slot) };
+                        bound.textures.push(t);
+                    }
+                    (ResourceKind::StorageImage2d, Some(Argument::Texture(t)))
+                        if t.device().registryID() == id
+                            && t.textureType() == MTLTextureType::Type2D
+                            && t.sampleCount() == 1
+                            && (!r.writable || t.usage().contains(MTLTextureUsage::ShaderWrite))
+                            && t.buffer().is_none_or(|b| readable(&b)) =>
+                    {
+                        unsafe { table.setTexture_atIndex(t.gpuResourceID(), slot) };
+                        bound.textures.push(t);
+                    }
+                    (ResourceKind::Sampler, Some(Argument::Sampler(s)))
+                        if s.normalizedCoordinates() =>
+                    {
+                        let desc = s.copy();
+                        desc.setSupportArgumentBuffers(true);
+                        let s = device
+                            .newSamplerStateWithDescriptor(&desc)
+                            .ok_or_else(|| unsupported("cannot create patch sampler"))?;
+                        unsafe { table.setSamplerState_atIndex(s.gpuResourceID(), slot) };
+                        bound._samplers.push(s);
+                    }
+                    _ => {
+                        return Err(invalid(format!(
+                            "missing or incompatible {model:?} binding {r:?}"
+                        )))
+                    }
+                }
+            }
+        }
+        Ok(bound)
     }
 }
 
 impl BoundDraw<'_> {
+    /// Metal 4 has no implicit residency. Add every allocation the draw uses.
+    pub fn add_residency(&self, set: &Obj<dyn MTLResidencySet>) {
+        set.addAllocation(Obj::from_ref(&*self.state));
+        for b in &self.buffers {
+            set.addAllocation(Obj::from_ref(*b));
+        }
+        for t in &self.textures {
+            set.addAllocation(Obj::from_ref(*t));
+        }
+    }
+
     /// Encode the control dispatch on an active encoder.
     ///
     /// # Safety
@@ -181,65 +235,37 @@ impl BoundDraw<'_> {
     /// Supply assembled vertices and resources matching the source, including
     /// all dynamic index bounds. Ensure storage remains live, resident, free
     /// of hidden aliases and synchronized for GPU access through completion.
-    pub unsafe fn dispatch(&self, enc: &Obj<dyn MTLComputeCommandEncoder>) {
-        let d = &self.plan;
-        let size = |n: u32| MTLSize {
-            width: n as usize,
-            height: 1,
-            depth: 1,
-        };
-        unsafe {
-            enc.setBytes_length_atIndex(
-                NonNull::from(&d.state).cast(),
-                size_of_val(&d.state),
-                STATE,
-            );
-            for (i, b) in [
-                (VERTICES, self.buffers.vertices),
-                (PATCHES, self.buffers.patches),
-                (FACTORS, self.buffers.factors),
-            ] {
-                enc.setBuffer_offset_atIndex(Some(b), 0, i);
-            }
-            for r in &self.control {
-                match r {
-                    Bound::Buffer(i, b) => enc.setBuffer_offset_atIndex(Some(b), 0, *i),
-                    Bound::Texture(i, t) => enc.setTexture_atIndex(Some(t), *i),
-                    Bound::Sampler(i, s) => enc.setSamplerState_atIndex(Some(s), *i),
-                }
-            }
-        }
+    pub unsafe fn dispatch(&self, enc: &Obj<dyn MTL4ComputeCommandEncoder>) {
+        enc.setArgumentTable(Some(&self.control));
         enc.dispatchThreadgroups_threadsPerThreadgroup(
-            size(d.patch_count),
-            size(d.threads_per_patch),
+            line(self.plan.patch_count),
+            line(self.plan.threads_per_patch),
         );
     }
 
-    /// Submit the non-indexed patch list on an active render encoder.
+    /// Draw the patch list on an active render encoder.
     ///
     /// # Safety
     /// The dispatch safety requirements apply here as well. Make its writes
-    /// visible first. Select the matching evaluation pipeline configured by
-    /// `configure_render` and bind compatible fragment resources and draw state.
-    pub unsafe fn draw(&self, enc: &Obj<dyn MTLRenderCommandEncoder>) {
-        let d = &self.plan;
-        unsafe {
-            enc.setVertexBytes_length_atIndex(
-                NonNull::from(&d.state).cast(),
-                size_of_val(&d.state),
-                STATE,
-            );
-            enc.setVertexBuffer_offset_atIndex(Some(self.buffers.patches), 0, PATCHES);
-            for r in &self.evaluation {
-                match r {
-                    Bound::Buffer(i, b) => enc.setVertexBuffer_offset_atIndex(Some(b), 0, *i),
-                    Bound::Texture(i, t) => enc.setVertexTexture_atIndex(Some(t), *i),
-                    Bound::Sampler(i, s) => enc.setVertexSamplerState_atIndex(Some(s), *i),
-                }
-            }
-            enc.setTessellationFactorBuffer_offset_instanceStride(Some(self.buffers.factors), 0, 0);
-            enc.drawPatches_patchStart_patchCount_patchIndexBuffer_patchIndexBufferOffset_instanceCount_baseInstance(
-                d.state[1] as usize,0,d.patch_count as usize,None,0,1,0);
-        }
+    /// visible to the object and mesh stages first. Select a pipeline configured
+    /// by `configure_mesh` and bind compatible fragment resources and draw state.
+    pub unsafe fn draw(&self, enc: &Obj<dyn MTL4RenderCommandEncoder>) {
+        enc.setArgumentTable_atStages(
+            &self.evaluation,
+            MTLRenderStages::Object | MTLRenderStages::Mesh,
+        );
+        enc.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+            line(self.plan.patch_count),
+            line(1),
+            line(self.plan.mesh_threads),
+        );
+    }
+}
+
+fn line(n: u32) -> MTLSize {
+    MTLSize {
+        width: n as usize,
+        height: 1,
+        depth: 1,
     }
 }

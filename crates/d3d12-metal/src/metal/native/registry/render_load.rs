@@ -177,7 +177,7 @@ impl Plan {
         self.render_draws[slot].issued = true;
     }
 
-    // Created only at the physical prefix release of the first classic
+    // Created only at the physical prefix release of the first companion
     // temporal pass. Match the very same insertion point again at admission.
     pub(in crate::metal) fn ordered_load_point(&mut self) -> Arc<Point> {
         let p = Arc::new(Point {

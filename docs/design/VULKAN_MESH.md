@@ -115,11 +115,12 @@ kinds and build a Metal 4 mesh render PSO from the supplied library. They check
 the device, local limits and required SIMD widths. Device PSO creation is
 allowed during library-only replay. Archive-only mode refuses this step.
 
-`Pipeline::draw` takes an `MTLRenderCommandEncoder`, the direct XYZ grid and
-a map of Vulkan `(set, binding)` to `BufferSlice`. It validates ranges and
-slots, binds object/mesh/fragment buffers and size words independently, sets
-object shared lengths, and calls `drawMeshThreadgroups` with the reflected
-local shapes. Without an object function its unused object shape is (1,1,1).
+`Pipeline::bind` takes the direct XYZ grid and a map of Vulkan `(set, binding)`
+to `BufferSlice`. It validates ranges and slots and fills one Metal 4 argument
+table per stage, including its size words. `Bound::add_residency` lists every
+allocation, since Metal 4 has no implicit residency. `Bound::draw` takes an
+`MTL4RenderCommandEncoder`, sets object shared lengths, and calls
+`drawMeshThreadgroups` with the reflected local shapes. Without an object function its unused object shape is (1,1,1).
 Use `Interface::check_grid` to preflight a grid before opening an encoder.
 For a pass without attachments, set explicit render target dimensions and one
 default raster sample. The caller owns the pass, synchronization and resource

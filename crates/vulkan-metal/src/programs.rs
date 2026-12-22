@@ -4,20 +4,23 @@
 //! via compute subdivision/evaluation + a Metal 4 fetch vertex shader).
 
 use crate::format::*;
+use crate::mesh_programs::{link_geometry_mesh, link_tess_mesh, TessMeshPipeline};
 use crate::pipeline::{GraphicsRasterState, VkShaderModuleObj};
 use dxil_metal::hash::{hash128, KeyHasher};
 use dxil_metal::pso_cache::{ComputePipeline, Library, PipelineCache, RenderPipeline};
 use dxil_metal::pso_manifest::{
-    encode_recipe, PsoRecipe, VulkanBlendAttachment, VulkanRecipe, VulkanStageRef,
+    encode_recipe, sealed_statistics, PsoRecipe, VulkanBlendAttachment, VulkanRecipe, VulkanStageRef, VulkanStatistics,
     VulkanVertexAttr, VulkanVertexBinding,
 };
 use dxil_metal::spirv_metal::vulkan::{
-    self as vk_shader, ProgramStageInput, ResourceBinding, ResourceKind, StageMetadata,
+    self as vk_shader, ResourceBinding, ResourceKind, StageMetadata,
     TessVertexInterface, VulkanProgramKind,
 };
 use dxil_metal::vulkan_shader::program::{geometry, ray, tessellation, Function, FunctionKind};
 use dxil_metal::{CompiledShader, ShaderPipeline};
+use metal_core::m41::{self, ComputeSchedulingOpts};
 use metal_core::{pipeline as mc_pipe, Device};
+use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::*;
@@ -48,65 +51,36 @@ pub struct RenderTargetCfg {
     pub rasterizer_discard: bool,
 }
 
-fn hash_stage_ref(h: &mut KeyHasher, s: &VulkanStageRef) {
-    h.u128(s.spirv_hash)
-        .u32(s.entry.len() as u32)
-        .bytes(s.entry.as_bytes())
-        .u32(s.specialization.len() as u32);
-    for &(id, val) in &s.specialization {
-        h.u32(id).u32(val);
-    }
-    h.u32(u32::from(s.optimize) | (u32::from(s.flip_y) << 1) | (u32::from(s.point_size) << 2));
+/// True when queries may use statistics programs: always while source compilation is
+/// possible, and in a sealed bundle only if it was built with them.
+pub fn statistics_programs_available() -> bool {
+    !dxil_metal::cache::source_compilation_disabled() || sealed_statistics()
 }
 
-fn stage_input(src: &StageSrc, model: u32) -> ProgramStageInput<'_> {
-    ProgramStageInput {
-        spirv: &src.module.spirv,
-        model,
-        entry: &src.sref.entry,
-        specialization: &src.sref.specialization,
-    }
+fn compile_statistics(
+    request: VulkanStatistics<'_>,
+    stages: &[&StageSrc],
+) -> Result<Arc<CompiledShader>, String> {
+    let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
+    request.compile(pipe, |hash| {
+        stages
+            .iter()
+            .find(|s| s.sref.spirv_hash == hash)
+            .map(|s| s.module.spirv.to_vec())
+            .ok_or_else(|| format!("missing SPIR-V blob {hash:032x}"))
+    })
 }
 
 pub fn compile_fragment_stats(src: &StageSrc) -> Result<Arc<CompiledShader>, String> {
-    let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
-    let mut h = KeyHasher::new("port-factory/vk-frag-stats/v1");
-    hash_stage_ref(&mut h, &src.sref);
-    pipe.compile_vulkan_program(
-        VulkanProgramKind::FragmentStats,
-        h.finish(),
-        &[stage_input(src, 4)],
-        None,
-    )
-    .map_err(|e| e.to_string())
+    compile_statistics(VulkanStatistics::Fragment(&src.sref), &[src])
 }
 
 pub fn compile_mesh_stats(src: &StageSrc) -> Result<Arc<CompiledShader>, String> {
-    let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
-    let mut h = KeyHasher::new("port-factory/vk-mesh-stats/v1");
-    hash_stage_ref(&mut h, &src.sref);
-    pipe.compile_vulkan_program(
-        VulkanProgramKind::MeshStats,
-        h.finish(),
-        &[stage_input(src, 5365)],
-        None,
-    )
-    .map_err(|e| e.to_string())
+    compile_statistics(VulkanStatistics::Mesh(&src.sref), &[src])
 }
 
 pub fn compile_tess_vertex(src: &StageSrc) -> Result<Arc<CompiledShader>, String> {
-    let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
-    let mut h = KeyHasher::new("port-factory/vk-tess-vs/v2");
-    let mut sref = src.sref.clone();
-    sref.flip_y = false;
-    hash_stage_ref(&mut h, &sref);
-    pipe.compile_vulkan_program(
-        VulkanProgramKind::TessVertex,
-        h.finish(),
-        &[stage_input(src, 0)],
-        None,
-    )
-    .map_err(|e| e.to_string())
+    compile_statistics(VulkanStatistics::Vertex(&src.sref), &[src])
 }
 
 pub fn compile_geometry_stats(
@@ -114,20 +88,13 @@ pub fn compile_geometry_stats(
     gs: &StageSrc,
     fs: &StageSrc,
 ) -> Result<Arc<CompiledShader>, String> {
-    let pipe = ShaderPipeline::vulkan_global().map_err(|e| e.to_string())?;
-    let mut h = KeyHasher::new("port-factory/vk-geom-stats/v1");
-    h.u32(u32::from(vs.is_some()));
-    let mut inputs = Vec::with_capacity(3);
-    if let Some(v) = vs {
-        hash_stage_ref(&mut h, &v.sref);
-        inputs.push(stage_input(v, 0));
-    }
-    hash_stage_ref(&mut h, &gs.sref);
-    inputs.push(stage_input(gs, 3));
-    hash_stage_ref(&mut h, &fs.sref);
-    inputs.push(stage_input(fs, 4));
-    pipe.compile_vulkan_program(VulkanProgramKind::GeometryStats, h.finish(), &inputs, None)
-        .map_err(|e| e.to_string())
+    let request = VulkanStatistics::Geometry {
+        vertex: vs.map(|v| &v.sref),
+        geometry: &gs.sref,
+        fragment: &fs.sref,
+    };
+    let stages: Vec<_> = vs.into_iter().chain([gs, fs]).collect();
+    compile_statistics(request, &stages)
 }
 
 pub fn geom_position_word_offset(iface: &geometry::Interface) -> Option<u32> {
@@ -141,11 +108,23 @@ pub fn geom_position_word_offset(iface: &geometry::Interface) -> Option<u32> {
 
 pub const SCAN_BLOCK: u32 = 256;
 
+/// Separate PSO cache entries built with explicit `PORT_METAL41_*` scheduling options.
+/// Returns `key` unchanged by default.
+pub fn scheduled_key(key: u128) -> u128 {
+    key ^ ComputeSchedulingOpts::from_env().cache_key_salt()
+}
+
 /// Builds a Metal 4 compute PSO with Apple Silicon SIMD-width and static-linking
 /// hints. Pass `req_tg = Some([x, y, z])` only when every dispatch uses that exact
 /// threadgroup size; pass `multiple_of_simd = true` only when every dispatch uses a
 /// threadgroup size whose product is a multiple of 32 (never for non-uniform
 /// `dispatchThreads` grids).
+///
+/// Every Vulkan compute PSO (application shaders, ray tracing, tessellation, geometry and
+/// the scan/compaction utilities) takes its Metal 4.1 scheduling options from the
+/// `PORT_METAL41_*` knobs. There is no default: these kernels are bounded and never spin,
+/// while `optimizeForPersistentKernel` is for producer/consumer loops dispatched with
+/// Metal's recommended grid.
 pub fn compute_pipeline_tuned(
     cache: &PipelineCache,
     key: Option<u128>,
@@ -175,7 +154,8 @@ pub fn compute_pipeline_tuned(
     }
     desc.setSupportBinaryLinking(false);
     desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
-    cache.compute_pipeline(key, &desc).map_err(|e| e.to_string())
+    m41::apply_compute_scheduling_options(&desc, &ComputeSchedulingOpts::from_env());
+    cache.compute_pipeline(key.map(scheduled_key), &desc).map_err(|e| e.to_string())
 }
 
 pub fn link_tess_vertex_program(
@@ -233,9 +213,19 @@ pub fn sub_pipeline_key(
     h.finish()
 }
 
+/// The pipelines and layout linked from one geometry program artifact.
+pub struct LinkedGeometry {
+    pub expand_pso: ComputePipeline,
+    pub render_pso: Option<RenderPipeline>,
+    pub mesh_pso: Option<RenderPipeline>,
+    pub iface: geometry::Interface,
+}
+
 pub struct GeometryPipelineData {
     pub expand_pso: ComputePipeline,
     pub render_pso: Option<RenderPipeline>,
+    /// Runs all three stages inside the render pass. See [`crate::mesh_programs`].
+    pub mesh_pso: Option<RenderPipeline>,
     pub iface: geometry::Interface,
     pub vertex_bindings: Vec<VulkanVertexBinding>,
     pub vertex_attrs: Vec<VulkanVertexAttr>,
@@ -267,11 +257,7 @@ impl GeometryPipelineData {
                 &lib,
                 &functions,
                 &iface,
-                rt.sample_count,
-                &rt.color_formats,
-                &rt.blend,
-                rt.alpha_to_coverage,
-                rt.rasterizer_discard,
+                rt,
             )
         });
         res.as_ref().map_err(Clone::clone)
@@ -291,6 +277,8 @@ pub struct TessellationPipelineData {
     pub ctrl_pso: ComputePipeline,
     pub eval_cs_pso: ComputePipeline,
     pub render_pso: RenderPipeline,
+    /// Runs every stage inside the render pass. See [`crate::mesh_programs`].
+    pub mesh: Option<TessMeshPipeline>,
     pub iface: tessellation::Interface,
     pub field_map: Vec<TessGeomFieldMap>,
     pub eval_stride_words: u32,
@@ -327,11 +315,7 @@ impl TessellationPipelineData {
                 &fetch_fn.name,
                 Some(&fs_prog),
                 &probe_draw,
-                src.rt.sample_count,
-                &src.rt.color_formats,
-                &src.rt.blend,
-                src.rt.alpha_to_coverage,
-                src.rt.rasterizer_discard,
+                &src.rt,
             )
         });
         res.as_ref().map_err(Clone::clone)
@@ -399,11 +383,7 @@ impl TessGeomPipelineData {
                 &lib,
                 &functions,
                 &iface,
-                rt.sample_count,
-                &rt.color_formats,
-                &rt.blend,
-                rt.alpha_to_coverage,
-                rt.rasterizer_discard,
+                rt,
             )
         });
         res.as_ref().map_err(Clone::clone)
@@ -469,17 +449,82 @@ pub fn tess_vs_stage_metadata(iface: &TessVertexInterface) -> StageMetadata {
     }
 }
 
-fn exact_library(dev: &Device, shader: &CompiledShader) -> Result<Library, String> {
+pub fn exact_library(dev: &Device, shader: &CompiledShader) -> Result<Library, String> {
     mc_pipe::exact_library_on(&dev.dev, shader, "Vulkan Metal")
 }
 
-fn decode_program_parts(shader: &CompiledShader) -> Result<(Vec<Function>, serde_json::Value, &vk_shader::ProgramMetadata), String> {
+pub fn decode_program_parts(shader: &CompiledShader) -> Result<(Vec<Function>, serde_json::Value, &vk_shader::ProgramMetadata), String> {
     let meta = vk_shader::validate_program_artifact(shader).map_err(|e| e.to_string())?;
     let functions: Vec<Function> =
         serde_json::from_str(&meta.functions_json).map_err(|e| format!("program functions: {e}"))?;
     let iface_val: serde_json::Value =
         serde_json::from_str(&meta.interface_json).map_err(|e| format!("program interface: {e}"))?;
     Ok((functions, iface_val, meta))
+}
+
+/// The raster state setters that `MTL4RenderPipelineDescriptor` and
+/// `MTL4MeshRenderPipelineDescriptor` declare separately.
+pub trait RasterTargetDescriptor {
+    fn set_samples(&self, samples: usize, coverage: MTL4AlphaToCoverageState);
+    fn attachment(&self, index: usize) -> Retained<MTL4RenderPipelineColorAttachmentDescriptor>;
+}
+
+macro_rules! raster_target_descriptor {
+    ($($ty:ty),*) => {$(
+        impl RasterTargetDescriptor for $ty {
+            fn set_samples(&self, samples: usize, coverage: MTL4AlphaToCoverageState) {
+                // Metal checks the count against the device when it links the pipeline.
+                unsafe { self.setRasterSampleCount(samples) };
+                self.setAlphaToCoverageState(coverage);
+            }
+            fn attachment(&self, index: usize) -> Retained<MTL4RenderPipelineColorAttachmentDescriptor> {
+                debug_assert!(index < 8);
+                unsafe { self.colorAttachments().objectAtIndexedSubscript(index) }
+            }
+        }
+    )*};
+}
+raster_target_descriptor!(MTL4RenderPipelineDescriptor, MTL4MeshRenderPipelineDescriptor);
+
+/// Apply the sample count, coverage, attachment formats and blending of `target`.
+pub fn configure_raster_target(
+    desc: &impl RasterTargetDescriptor,
+    target: &RenderTargetCfg,
+) -> Result<(), String> {
+    desc.set_samples(
+        (target.sample_count as usize).clamp(1, 8),
+        if target.alpha_to_coverage {
+            MTL4AlphaToCoverageState::Enabled
+        } else {
+            MTL4AlphaToCoverageState::Disabled
+        },
+    );
+    for (i, &fmt) in target.color_formats.iter().enumerate().take(8) {
+        let ca = desc.attachment(i);
+        if fmt == 0 {
+            ca.setPixelFormat(MTLPixelFormat::Invalid);
+            continue;
+        }
+        let pf = vk_format_to_mtl(fmt)
+            .ok_or_else(|| format!("unsupported Vulkan color attachment format {fmt}"))?;
+        ca.setPixelFormat(pf);
+        let Some(b) = target.blend.get(i) else {
+            continue;
+        };
+        ca.setWriteMask(vk_color_write_mask(b.write_mask));
+        if b.enable {
+            ca.setBlendingState(MTL4BlendState::Enabled);
+            ca.setSourceRGBBlendFactor(vk_blend_factor(b.src_color));
+            ca.setDestinationRGBBlendFactor(vk_blend_factor(b.dst_color));
+            ca.setRgbBlendOperation(vk_blend_op(b.color_op));
+            ca.setSourceAlphaBlendFactor(vk_blend_factor(b.src_alpha));
+            ca.setDestinationAlphaBlendFactor(vk_blend_factor(b.dst_alpha));
+            ca.setAlphaBlendOperation(vk_blend_op(b.alpha_op));
+        } else {
+            ca.setBlendingState(MTL4BlendState::Disabled);
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -489,11 +534,7 @@ fn build_geometry_render_pso(
     lib: &Library,
     functions: &[Function],
     iface: &geometry::Interface,
-    sample_count: u8,
-    color_formats: &[u32],
-    blend: &[VulkanBlendAttachment],
-    alpha_to_coverage: bool,
-    rasterizer_discard: bool,
+    target: &RenderTargetCfg,
 ) -> Result<RenderPipeline, String> {
     let vs_fn = functions
         .iter()
@@ -505,7 +546,7 @@ fn build_geometry_render_pso(
         .ok_or("geometry program missing shade fragment function")?;
     let desc = MTL4RenderPipelineDescriptor::new();
     desc.setVertexFunctionDescriptor(Some(&mc_pipe::function_descriptor(lib, &vs_fn.name)));
-    if !rasterizer_discard {
+    if !target.rasterizer_discard {
         desc.setFragmentFunctionDescriptor(Some(&mc_pipe::function_descriptor(lib, &fs_fn.name)));
     }
     let out_cls = match iface.modes.output {
@@ -514,37 +555,7 @@ fn build_geometry_render_pso(
         geometry::Output::TriangleStrip => MTLPrimitiveTopologyClass::Triangle,
     };
     desc.setInputPrimitiveTopology(out_cls);
-    let samples = (sample_count as usize).clamp(1, 8);
-    unsafe { desc.setRasterSampleCount(samples) };
-    desc.setAlphaToCoverageState(if alpha_to_coverage {
-        MTL4AlphaToCoverageState::Enabled
-    } else {
-        MTL4AlphaToCoverageState::Disabled
-    });
-    for (i, &fmt) in color_formats.iter().enumerate().take(8) {
-        let ca = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
-        if fmt == 0 {
-            ca.setPixelFormat(MTLPixelFormat::Invalid);
-            continue;
-        }
-        let pf = vk_format_to_mtl(fmt)
-            .ok_or_else(|| format!("unsupported Vulkan color attachment format {fmt}"))?;
-        ca.setPixelFormat(pf);
-        if let Some(b) = blend.get(i) {
-            ca.setWriteMask(vk_color_write_mask(b.write_mask));
-            if b.enable {
-                ca.setBlendingState(MTL4BlendState::Enabled);
-                ca.setSourceRGBBlendFactor(vk_blend_factor(b.src_color));
-                ca.setDestinationRGBBlendFactor(vk_blend_factor(b.dst_color));
-                ca.setRgbBlendOperation(vk_blend_op(b.color_op));
-                ca.setSourceAlphaBlendFactor(vk_blend_factor(b.src_alpha));
-                ca.setDestinationAlphaBlendFactor(vk_blend_factor(b.dst_alpha));
-                ca.setAlphaBlendOperation(vk_blend_op(b.alpha_op));
-            } else {
-                ca.setBlendingState(MTL4BlendState::Disabled);
-            }
-        }
-    }
+    configure_raster_target(&*desc, target)?;
     cache
         .render_pipeline(rs_key, &desc)
         .map_err(|e| format!("Vulkan geometry render PSO: {e}"))
@@ -559,16 +570,12 @@ fn build_tess_fetch_render_pso(
     fetch_fn_name: &str,
     fs_shader: Option<&CompiledShader>,
     probe_draw: &tessellation::Draw,
-    sample_count: u8,
-    color_formats: &[u32],
-    blend: &[VulkanBlendAttachment],
-    alpha_to_coverage: bool,
-    rasterizer_discard: bool,
+    target: &RenderTargetCfg,
 ) -> Result<RenderPipeline, String> {
     let desc = MTL4RenderPipelineDescriptor::new();
     desc.setVertexFunctionDescriptor(Some(&mc_pipe::function_descriptor(eval_lib, fetch_fn_name)));
     if let Some(f) = fs_shader {
-        if !rasterizer_discard {
+        if !target.rasterizer_discard {
             let fs_lib = exact_library(dev, f)?;
             desc.setFragmentFunctionDescriptor(Some(&mc_pipe::function_descriptor(
                 &fs_lib,
@@ -584,37 +591,7 @@ fn build_tess_fetch_render_pso(
         MTLPrimitiveTopologyClass::Triangle
     };
     desc.setInputPrimitiveTopology(topo_cls);
-    let samples = (sample_count as usize).clamp(1, 8);
-    unsafe { desc.setRasterSampleCount(samples) };
-    desc.setAlphaToCoverageState(if alpha_to_coverage {
-        MTL4AlphaToCoverageState::Enabled
-    } else {
-        MTL4AlphaToCoverageState::Disabled
-    });
-    for (i, &fmt) in color_formats.iter().enumerate().take(8) {
-        let ca = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
-        if fmt == 0 {
-            ca.setPixelFormat(MTLPixelFormat::Invalid);
-            continue;
-        }
-        let pf = vk_format_to_mtl(fmt)
-            .ok_or_else(|| format!("unsupported Vulkan color attachment format {fmt}"))?;
-        ca.setPixelFormat(pf);
-        if let Some(b) = blend.get(i) {
-            ca.setWriteMask(vk_color_write_mask(b.write_mask));
-            if b.enable {
-                ca.setBlendingState(MTL4BlendState::Enabled);
-                ca.setSourceRGBBlendFactor(vk_blend_factor(b.src_color));
-                ca.setDestinationRGBBlendFactor(vk_blend_factor(b.dst_color));
-                ca.setRgbBlendOperation(vk_blend_op(b.color_op));
-                ca.setSourceAlphaBlendFactor(vk_blend_factor(b.src_alpha));
-                ca.setDestinationAlphaBlendFactor(vk_blend_factor(b.dst_alpha));
-                ca.setAlphaBlendOperation(vk_blend_op(b.alpha_op));
-            } else {
-                ca.setBlendingState(MTL4BlendState::Disabled);
-            }
-        }
-    }
+    configure_raster_target(&*desc, target)?;
     cache
         .render_pipeline(rs_key, &desc)
         .map_err(|e| format!("Vulkan tessellation Metal 4 render PSO: {e}"))
@@ -626,12 +603,8 @@ pub fn link_geometry(
     cache: &PipelineCache,
     recipe: &VulkanRecipe,
     prog: &CompiledShader,
-    sample_count: u8,
-    color_formats: &[u32],
-    blend: &[VulkanBlendAttachment],
-    alpha_to_coverage: bool,
-    rasterizer_discard: bool,
-) -> Result<(ComputePipeline, Option<RenderPipeline>, geometry::Interface), String> {
+    target: &RenderTargetCfg,
+) -> Result<LinkedGeometry, String> {
     let (functions, iface_val, meta) = decode_program_parts(prog)?;
     if meta.kind != vk_shader::VulkanProgramKind::Geometry {
         return Err("expected geometry VulkanProgram artifact".into());
@@ -654,16 +627,13 @@ pub fn link_geometry(
             &lib,
             &functions,
             &iface,
-            sample_count,
-            color_formats,
-            blend,
-            alpha_to_coverage,
-            rasterizer_discard,
+            target,
         )?)
     } else {
         None
     };
-    Ok((expand_pso, render_pso, iface))
+    let mesh_pso = link_geometry_mesh(cache, recipe, prog, &lib, &functions, target);
+    Ok(LinkedGeometry { expand_pso, render_pso, mesh_pso, iface })
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -675,11 +645,7 @@ pub fn link_tessellation(
     tess_prog: &CompiledShader,
     eval_cs_prog: &CompiledShader,
     fs_shader: Option<&CompiledShader>,
-    sample_count: u8,
-    color_formats: &[u32],
-    blend: &[VulkanBlendAttachment],
-    alpha_to_coverage: bool,
-    rasterizer_discard: bool,
+    target: &RenderTargetCfg,
 ) -> Result<
     (
         ComputePipeline,
@@ -687,6 +653,7 @@ pub fn link_tessellation(
         ComputePipeline,
         ComputePipeline,
         RenderPipeline,
+        Option<TessMeshPipeline>,
         tessellation::Interface,
         Vec<TessGeomFieldMap>,
         u32,
@@ -786,12 +753,10 @@ pub fn link_tessellation(
         &fetch_fn.name,
         fs_shader,
         &probe_draw,
-        sample_count,
-        color_formats,
-        blend,
-        alpha_to_coverage,
-        rasterizer_discard,
+        target,
     )?;
+    let mesh =
+        link_tess_mesh(dev, cache, recipe, &stage_list, ec_meta, &eval_lib, fs_shader, target);
 
     Ok((
         vs_pso,
@@ -799,6 +764,7 @@ pub fn link_tessellation(
         ctrl_pso,
         eval_cs_pso,
         render_pso,
+        mesh,
         iface,
         field_map,
         eval_stride_words,
@@ -815,11 +781,7 @@ pub fn link_tess_geom(
     tess_prog: &CompiledShader,
     eval_cs_prog: &CompiledShader,
     geom_prog: &CompiledShader,
-    sample_count: u8,
-    color_formats: &[u32],
-    blend: &[VulkanBlendAttachment],
-    alpha_to_coverage: bool,
-    rasterizer_discard: bool,
+    target: &RenderTargetCfg,
 ) -> Result<
     (
         ComputePipeline,
@@ -868,16 +830,12 @@ pub fn link_tess_geom(
         .find(|f| f.kind == FunctionKind::Kernel)
         .ok_or("compute tessellation evaluation program missing kernel")?;
 
-    let (expand_pso, render_pso, geom_iface) = link_geometry(
+    let LinkedGeometry { expand_pso, render_pso, iface: geom_iface, .. } = link_geometry(
         dev,
         cache,
         recipe,
         geom_prog,
-        sample_count,
-        color_formats,
-        blend,
-        alpha_to_coverage,
-        rasterizer_discard,
+        target,
     )?;
     let expected_input = if probe_draw.point_mode {
         geometry::Input::Points

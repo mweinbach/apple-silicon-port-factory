@@ -25,8 +25,9 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::*;
 
+pub use super::m41::apply_compute_scheduling_options;
 pub use compute::{
-    apply_compute_scheduling_options, compute_pipeline_from_function,
+    compute_pipeline_from_function,
     compute_pipeline_from_function_tg, compute_pipeline_from_function_tg_opts, ComputePipeline,
 };
 #[cfg(test)]

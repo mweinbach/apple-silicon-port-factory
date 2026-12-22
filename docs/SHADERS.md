@@ -111,10 +111,11 @@ Existing sealed inventories identify their own compiler namespace.
      `MTLFloatingPointConversionRoundingModeTowardZero` / `-fmetal-rtz-fp-conversion` on runtime
      MSL source compiles and `spirv_metal` compilations so FP32→FP16 narrowing saturates to
      `±65504` instead of overflowing to `±Inf`.
-   - `PORT_METAL41_SPIRV` (follows `PORT_METAL41`): upgrades `spirv_metal` (`naga` SPIR-V/WGSL →
-     MSL → `xcrun metal`) from legacy `-std=metal3.1` to `naga` `(4, 0)` + `-std=metal4.1`
-     (falling back to `metal4.0` → `metal3.1` on older toolchains) with separated disk cache keys
-     so default caches remain unaffected.
+   - `PORT_METAL41_SPIRV`: explicit offline targets (`PORT_SHADER_TARGET`, default
+     `macos-27.0`) use `-std=metal4.1` from OS 27 and `-std=metal4.0` below it, because Apple's
+     driver silently raises an older 4.1 deployment to 27. `0` (or `PORT_METAL41=0`) pins 4.0.
+     The flags are part of the cache namespace, so both variants can coexist. The legacy
+     SPIR-V/WGSL CLI helpers still default to `metal3.1` and use 4.1 only when set to `1`.
 
 ---
 

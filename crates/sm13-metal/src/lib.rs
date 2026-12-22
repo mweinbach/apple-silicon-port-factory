@@ -16,9 +16,8 @@ use dxil_metal::{
     },
     ShaderPipeline, ShaderStage,
 };
-use metal_core::{device, pipeline, Device};
+use metal_core::{device, m41, pipeline, Device};
 use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_foundation::NSString;
 use objc2_metal::*;
 use std::ptr::NonNull;
 
@@ -59,14 +58,11 @@ impl Shader {
         if t.version.stage != expected {
             return Err(format!("expected {expected:?}, got {}", t.version));
         }
-        let opts = MTLCompileOptions::new();
-        opts.setLanguageVersion(MTLLanguageVersion::Version4_0);
-        opts.setMathMode(MTLMathMode::Safe);
-        opts.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
-        let library = gpu()?
-            .dev
-            .newLibraryWithSource_options_error(&NSString::from_str(&t.msl), Some(&opts))
-            .map_err(|e| format!("{} MSL compilation: {e}", t.version))?;
+        let library = m41::library_from_source(&gpu()?.dev, &t.msl, |opts| {
+            opts.setMathMode(MTLMathMode::Safe);
+            opts.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
+        })
+        .map_err(|e| format!("{} MSL compilation: {e}", t.version))?;
         if let Some(writer) = dxil_metal::manifest::ManifestWriter::global() {
             if let Err(e) = writer.record_sm13(bytes, expected, optimize) {
                 log::warn!(target: "d3d", "SM1–3 stage capture failed: {e}");

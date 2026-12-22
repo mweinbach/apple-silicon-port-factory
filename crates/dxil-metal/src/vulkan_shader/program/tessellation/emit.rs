@@ -15,7 +15,7 @@ fn aggregate(h: Handle<Type>) -> String {
 fn member(i: u32) -> String {
     format!("pfMember{i}x")
 }
-fn vector(n: u32) -> String {
+pub(super) fn vector(n: u32) -> String {
     if n == 1 {
         "float".into()
     } else {
@@ -222,7 +222,7 @@ impl Port {
         if let Some(count) = points {
             let slot = s.point_slot().unwrap();
             let src = if control {
-                format!("vertices[(pid * count + i) * {slots}u + {slot}u]")
+                format!("vertices[(record * count + i) * {slots}u + {slot}u]")
             } else {
                 format!("patches[points + i * width + {slot}u]")
             };
@@ -336,12 +336,31 @@ impl Port {
     }
 }
 
+/// A resource argument of an entry point and of the functions it calls.
+pub(super) struct Param {
+    pub ty: String,
+    pub name: String,
+    pub space: &'static str,
+    pub slot: u32,
+}
+
+impl Param {
+    pub fn entry(&self) -> String {
+        format!("{} {} [[{}({})]]", self.ty, self.name, self.space, self.slot)
+    }
+    pub fn plain(&self) -> String {
+        format!("{} {}", self.ty, self.name)
+    }
+}
+
+/// One stage's original body in its namespace, and what its callers must supply.
 #[derive(Default)]
-struct Wrapper {
+pub(super) struct Wrapper {
+    ns: &'static str,
     inputs: Vec<Port>,
     outputs: Vec<Port>,
     args: Vec<String>,
-    params: Vec<String>,
+    pub params: Vec<Param>,
     checks: String,
     buffers: u32,
     textures: u32,
@@ -467,7 +486,12 @@ impl Wrapper {
             [orig.group, orig.binding]
         });
         let combined = v.binding.is_some_and(|b| shader.is_combined(b));
-        self.params.push(format!("{ty} {name} [[{space}({slot})]]"));
+        self.params.push(Param {
+            ty,
+            name: name.to_owned(),
+            space,
+            slot,
+        });
         Ok(Resource {
             kind,
             descriptor,
@@ -478,85 +502,28 @@ impl Wrapper {
         })
     }
 
-    fn write(
-        &self,
-        out: &mut String,
-        layout: &StageLayout,
-        control: bool,
-        compute_eval: bool,
-        parallel: bool,
-        ns: &str,
-    ) {
-        let function = if compute_eval {
-            layout.compute_eval_function().name
-        } else {
-            layout.function(control).name
-        };
-        let mut params = vec![format!("constant uint* state [[buffer({STATE})]]")];
-        if control {
-            out.push_str(include_str!("factors.metal"));
-            params.extend([
-                format!("device const float4* vertices [[buffer({VERTICES})]]"),
-                format!("device float4* patches [[buffer({PATCHES})]]"),
-                format!("device half* factors [[buffer({FACTORS})]]"),
-                "uint pid [[threadgroup_position_in_grid]]".into(),
-            ]);
-            if parallel {
-                params.push("uint lane [[thread_index_in_threadgroup]]".into());
-            }
-            write!(out, "\nkernel void {function}").unwrap();
-        } else if compute_eval {
-            out.push_str(
-                "\nstruct PfEvalParams {\n    ulong coords_addr;\n    ulong field_map_addr;\n    ulong out_words_addr;\n    uint vertex_count;\n    uint dst_stride;\n    uint field_count;\n    uint _pad;\n};\nstruct PfEvalFieldMap {\n    uint src_slot;\n    uint dst_word;\n    uint lanes;\n    uint _pad;\n};\nstruct PfEvaluated {\n    float4 position;\n",
-            );
-            for f in &layout.outputs {
-                if let Semantic::Location(n) = f.semantic {
-                    writeln!(out, "    {} loc{n};", vector(f.components)).unwrap();
-                }
-            }
-            write!(out, "}};\nkernel void {function}").unwrap();
-            params.extend([
-                format!("constant PfEvalParams& pf_ep [[buffer({VERTICES})]]"),
-                format!("device const float4* patches [[buffer({PATCHES})]]"),
-                "uint pf_gid [[thread_position_in_grid]]".into(),
-            ]);
-        } else {
-            let (patch, coord) = match layout.modes.domain.unwrap() {
-                Domain::Triangle => ("triangle", "float3"),
-                Domain::Quad => ("quad", "float2"),
-                Domain::Isoline => unreachable!("isolines use compute evaluation"),
-            };
-            out.push_str("\nstruct PfEvaluated {\n    float4 position [[position]];\n");
-            for f in &layout.outputs {
-                if let Semantic::Location(n) = f.semantic {
-                    writeln!(out, "    {} loc{n} [[user(loc{n})]];", vector(f.components)).unwrap();
-                }
-            }
-            write!(out, "}};\n[[patch({patch})]] vertex PfEvaluated {function}").unwrap();
-            params.extend([
-                format!("device const float4* patches [[buffer({PATCHES})]]"),
-                "uint pid [[patch_id]]".into(),
-                format!("{coord} coord [[position_in_patch]]"),
-            ]);
-        }
-        params.extend(self.params.iter().cloned());
-        writeln!(out, "(\n    {}\n) {{", params.join(",\n    ")).unwrap();
-        if compute_eval {
-            out.push_str("    if (pf_gid >= pf_ep.vertex_count) return;\n");
-            out.push_str("    float4 pf_tc = reinterpret_cast<device const float4*>(pf_ep.coords_addr)[pf_gid];\n");
-            out.push_str("    uint pid = as_type<uint>(pf_tc.w);\n");
-            match layout.modes.domain.unwrap() {
-                Domain::Triangle => out.push_str("    float3 coord = pf_tc.xyz;\n"),
-                Domain::Quad | Domain::Isoline => out.push_str("    float2 coord = pf_tc.xy;\n"),
-            }
-        }
+    /// Declare the addressing shared by both stages. `record` selects the patch
+    /// in `patches` and in the assembled vertices.
+    fn addressing(out: &mut String, control: bool) {
         writeln!(
             out,
             "    uint count = state[{}];",
             if control { 0 } else { 1 }
         )
         .unwrap();
-        out.push_str("    uint width = state[2], base = pid * (state[3] + state[1] * width), points = base + state[3];\n");
+        out.push_str("    uint width = state[2], base = record * (state[3] + state[1] * width), points = base + state[3];\n");
+    }
+
+    fn invoke(&self, out: &mut String) {
+        writeln!(out, "    {}::pfInvoke({});", self.ns, self.args.join(", ")).unwrap();
+    }
+
+    /// Run the control stage of patch `pid`. The caller declares `state`, `record`,
+    /// `vertices`, `patches`, `factors`, and with several threads also `lane`. Only
+    /// thread zero continues past this code.
+    pub fn control_body(&self, out: &mut String, layout: &StageLayout) {
+        let parallel = layout.threads_per_patch > 1;
+        Self::addressing(out, true);
         for p in &self.outputs {
             let space = if parallel { "threadgroup " } else { "" };
             writeln!(out, "    {space}{} {};", p.ty, p.name).unwrap();
@@ -571,8 +538,7 @@ impl Wrapper {
             out.push_str(
                 "    }\n    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);\n",
             );
-        }
-        if control && !parallel {
+        } else {
             writeln!(
                 out,
                 "    for (uint lane=0; lane<{}u; ++lane) {{",
@@ -582,56 +548,173 @@ impl Wrapper {
         }
         for p in &self.inputs {
             writeln!(out, "    {} {};", p.ty, p.name).unwrap();
-            p.input(out, control, layout.input_slots(), layout.modes.domain);
+            p.input(out, true, layout.input_slots(), layout.modes.domain);
         }
-        writeln!(out, "    {ns}::pfInvoke({});", self.args.join(", ")).unwrap();
-        if control {
-            if parallel {
-                out.push_str("    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);\n    if (lane != 0u) return;\n");
-            } else {
-                out.push_str("    }\n");
-            }
+        self.invoke(out);
+        if parallel {
+            out.push_str("    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);\n    if (lane != 0u) return;\n");
         } else {
-            out.push_str("    PfEvaluated result;\n");
+            out.push_str("    }\n");
         }
         for p in &self.outputs {
-            p.store(out, control);
+            p.store(out, true);
         }
-        if control {
-            match layout.modes.effective_spacing() {
-                Spacing::Equal => out.push_str(
-                    "    pfFactors(factors, pid, state[4], patches[base], patches[base + 1].xy);\n}\n",
-                ),
-                other => writeln!(
-                    out,
-                    "    pfFactorsSpaced(factors, pid, state[4], patches[base], patches[base + 1].xy, {}u);\n}}",
-                    other.code()
-                )
-                .unwrap(),
-            }
-        } else if compute_eval {
-            // Preserve Vulkan clip-space Y; downstream geometry fetch negates Y itself.
-            out.push_str(
-                "    device uint* pf_dst = reinterpret_cast<device uint*>(pf_ep.out_words_addr) + ulong(pf_gid) * ulong(pf_ep.dst_stride);\n    device const PfEvalFieldMap* pf_fm = reinterpret_cast<device const PfEvalFieldMap*>(pf_ep.field_map_addr);\n    for (uint pf_i = 0u; pf_i < pf_ep.field_count; ++pf_i) {\n        PfEvalFieldMap pf_m = pf_fm[pf_i];\n        float4 pf_v = float4(0.0f);\n        switch (pf_m.src_slot) {\n            case 0u: pf_v = result.position; break;\n",
-            );
-            for f in &layout.outputs {
-                if let Semantic::Location(n) = f.semantic {
-                    let expr = match f.components {
-                        1 => format!("float4(result.loc{n}, 0.0f, 0.0f, 0.0f)"),
-                        2 => format!("float4(result.loc{n}, 0.0f, 0.0f)"),
-                        3 => format!("float4(result.loc{n}, 0.0f)"),
-                        _ => format!("result.loc{n}"),
-                    };
-                    writeln!(out, "            case {}u: pf_v = {expr}; break;", n + 1).unwrap();
-                }
-            }
-            out.push_str(
-                "            default: break;\n        }\n        for (uint pf_k = 0u; pf_k < pf_m.lanes && pf_k < 4u; ++pf_k) {\n            pf_dst[pf_m.dst_word + pf_k] = as_type<uint>(pf_v[pf_k]);\n        }\n    }\n}\n",
-            );
-            write_fetch(out, layout);
-        } else {
-            out.push_str("    result.position.y = -result.position.y;\n    return result;\n}\n");
+        match layout.modes.effective_spacing() {
+            Spacing::Equal => out.push_str(
+                "    pfFactors(factors, record, state[4], patches[base], patches[base + 1].xy);\n",
+            ),
+            other => writeln!(
+                out,
+                "    pfFactorsSpaced(factors, record, state[4], patches[base], patches[base + 1].xy, {}u);",
+                other.code()
+            )
+            .unwrap(),
         }
+    }
+
+    fn control_kernel(&self, out: &mut String, layout: &StageLayout) {
+        let mut params = vec![
+            format!("constant uint* state [[buffer({STATE})]]"),
+            format!("device const float4* vertices [[buffer({VERTICES})]]"),
+            format!("device float4* patches [[buffer({PATCHES})]]"),
+            format!("device half* factors [[buffer({FACTORS})]]"),
+            "uint pid [[threadgroup_position_in_grid]]".into(),
+        ];
+        if layout.threads_per_patch > 1 {
+            params.push("uint lane [[thread_index_in_threadgroup]]".into());
+        }
+        params.extend(self.params.iter().map(Param::entry));
+        writeln!(
+            out,
+            "\nkernel void {}(\n    {}\n) {{\n    uint record = pid;",
+            layout.control_function().name,
+            params.join(",\n    ")
+        )
+        .unwrap();
+        self.control_body(out, layout);
+        out.push_str("}\n");
+    }
+
+    /// Emit `pfEvaluate`, which runs the evaluation stage at one domain location in
+    /// Vulkan clip space. Its patch records can live in any address space.
+    fn evaluate(&self, out: &mut String, layout: &StageLayout) {
+        out.push_str("\nstruct PfEvaluated {\n    float4 position;\n");
+        for (n, components) in layout.locations() {
+            writeln!(out, "    {} loc{n};", vector(components)).unwrap();
+        }
+        let coord = match layout.modes.domain.unwrap() {
+            Domain::Triangle => "",
+            Domain::Quad | Domain::Isoline => "    float2 coord = location.xy;\n",
+        };
+        let name = if coord.is_empty() { "coord" } else { "location" };
+        let mut params: Vec<String> = [
+            "S state",
+            "P patches",
+            "uint pid",
+            "uint record",
+        ]
+        .map(String::from)
+        .into();
+        params.push(format!("float3 {name}"));
+        params.extend(self.params.iter().map(Param::plain));
+        writeln!(
+            out,
+            "}};\ntemplate<typename S, typename P>\ninline PfEvaluated pfEvaluate({}) {{\n{coord}",
+            params.join(", ")
+        )
+        .unwrap();
+        Self::addressing(out, false);
+        for p in &self.outputs {
+            writeln!(out, "    {} {};", p.ty, p.name).unwrap();
+            p.initialize(out);
+        }
+        for p in &self.inputs {
+            writeln!(out, "    {} {};", p.ty, p.name).unwrap();
+            p.input(out, false, layout.input_slots(), layout.modes.domain);
+        }
+        self.invoke(out);
+        out.push_str("    PfEvaluated result;\n");
+        for p in &self.outputs {
+            p.store(out, false);
+        }
+        out.push_str("    return result;\n}\n");
+    }
+
+    /// Arguments after the location in a `pfEvaluate` call.
+    pub fn forwarded(&self) -> String {
+        self.params
+            .iter()
+            .map(|p| format!(", {}", p.name))
+            .collect()
+    }
+
+    /// Evaluate a buffer of domain locations into packed words.
+    fn evaluation_kernel(&self, out: &mut String, layout: &StageLayout) {
+        let mut params = vec![
+            format!("constant uint* state [[buffer({STATE})]]"),
+            format!("constant PfEvalParams& pf_ep [[buffer({VERTICES})]]"),
+            format!("device const float4* patches [[buffer({PATCHES})]]"),
+            "uint pf_gid [[thread_position_in_grid]]".into(),
+        ];
+        params.extend(self.params.iter().map(Param::entry));
+        writeln!(
+            out,
+            r#"
+struct PfEvalParams {{
+    ulong coords_addr;
+    ulong field_map_addr;
+    ulong out_words_addr;
+    uint vertex_count;
+    uint dst_stride;
+    uint field_count;
+    uint _pad;
+}};
+struct PfEvalFieldMap {{
+    uint src_slot;
+    uint dst_word;
+    uint lanes;
+    uint _pad;
+}};
+kernel void {}(
+    {}
+) {{
+    if (pf_gid >= pf_ep.vertex_count) return;
+    float4 pf_tc = reinterpret_cast<device const float4*>(pf_ep.coords_addr)[pf_gid];
+    uint pid = as_type<uint>(pf_tc.w);
+    PfEvaluated result = pfEvaluate(state, patches, pid, pid, pf_tc.xyz{});
+    // Preserve Vulkan clip-space Y. A geometry stage or the fetch function negates it.
+    device uint* pf_dst = reinterpret_cast<device uint*>(pf_ep.out_words_addr) + ulong(pf_gid) * ulong(pf_ep.dst_stride);
+    device const PfEvalFieldMap* pf_fm = reinterpret_cast<device const PfEvalFieldMap*>(pf_ep.field_map_addr);
+    for (uint pf_i = 0u; pf_i < pf_ep.field_count; ++pf_i) {{
+        PfEvalFieldMap pf_m = pf_fm[pf_i];
+        float4 pf_v = float4(0.0f);
+        switch (pf_m.src_slot) {{
+            case 0u: pf_v = result.position; break;"#,
+            layout.compute_eval_function().name,
+            params.join(",\n    "),
+            self.forwarded()
+        )
+        .unwrap();
+        for (n, components) in layout.locations() {
+            let pad = ", 0.0f".repeat(4 - components as usize);
+            writeln!(
+                out,
+                "            case {}u: pf_v = float4(result.loc{n}{pad}); break;",
+                n + 1
+            )
+            .unwrap();
+        }
+        out.push_str(
+            r#"            default: break;
+        }
+        for (uint pf_k = 0u; pf_k < pf_m.lanes && pf_k < 4u; ++pf_k) {
+            pf_dst[pf_m.dst_word + pf_k] = as_type<uint>(pf_v[pf_k]);
+        }
+    }
+}
+"#,
+        );
+        write_fetch(out, layout);
     }
 }
 
@@ -672,20 +755,42 @@ pub(super) fn write_fetch(out: &mut String, layout: &StageLayout) {
     out.push_str("    return pf_out;\n}\n");
 }
 
-pub(super) fn stage(body: import::Body, control: bool, out: &mut String) -> Result<StageLayout> {
-    stage_with_mode(body, control, false, out)
+/// Emit the control body and its compute kernel.
+pub(super) fn control(body: import::Body, out: &mut String) -> Result<(Wrapper, StageLayout)> {
+    let (wrapper, layout) = stage(body, true, out)?;
+    out.push_str(include_str!("factors.metal"));
+    wrapper.control_kernel(out, &layout);
+    Ok((wrapper, layout))
 }
 
-pub(super) fn stage_eval_compute(body: import::Body, out: &mut String) -> Result<StageLayout> {
-    stage_with_mode(body, false, true, out)
+/// Emit the evaluation body and `pfEvaluate` for a mesh function.
+pub(super) fn evaluation(body: import::Body, out: &mut String) -> Result<(Wrapper, StageLayout)> {
+    let (wrapper, layout) = stage(body, false, out)?;
+    wrapper.evaluate(out, &layout);
+    Ok((wrapper, layout))
 }
 
-fn stage_with_mode(
+/// [`evaluation`], and also the compute kernel and its fetch vertex function.
+pub(super) fn evaluation_compute(
     body: import::Body,
-    control: bool,
-    compute_eval: bool,
     out: &mut String,
-) -> Result<StageLayout> {
+) -> Result<(Wrapper, StageLayout)> {
+    let (wrapper, layout) = evaluation(body, out)?;
+    wrapper.evaluation_kernel(out, &layout);
+    Ok((wrapper, layout))
+}
+
+/// The control body for an object function, without the compute kernel.
+pub(super) fn control_object(
+    body: import::Body,
+    out: &mut String,
+) -> Result<(Wrapper, StageLayout)> {
+    let (wrapper, layout) = stage(body, true, out)?;
+    out.push_str(include_str!("factors.metal"));
+    Ok((wrapper, layout))
+}
+
+fn stage(body: import::Body, control: bool, out: &mut String) -> Result<(Wrapper, StageLayout)> {
     let ns = if control { "pfControl" } else { "pfEvaluation" };
     let import::Body {
         bytes,
@@ -729,7 +834,10 @@ fn stage_with_mode(
     )
     .validate(&m)
     .map_err(|e| invalid(format!("tessellation IR: {e:?}")))?;
-    let mut wrapper = Wrapper::default();
+    let mut wrapper = Wrapper {
+        ns,
+        ..Default::default()
+    };
     let mut fields = BTreeMap::new();
     for (h, v) in m.global_variables.iter() {
         let usage = info[body][h];
@@ -793,6 +901,5 @@ fn stage_with_mode(
         }
     }
     writeln!(out, "{}\n}}", wrapper.checks).unwrap();
-    wrapper.write(out, &layout, control, compute_eval, parallel, ns);
-    Ok(layout)
+    Ok((wrapper, layout))
 }

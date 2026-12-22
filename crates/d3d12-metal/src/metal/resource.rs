@@ -62,43 +62,6 @@ pub(super) fn unpack_swizzle(s: u32) -> MTLTextureSwizzleChannels {
     MTLTextureSwizzleChannels { red: c(0), green: c(1), blue: c(2), alpha: c(3) }
 }
 
-/// Creates a Metal 4.1 (`macOS 27` / `iOS 27`) texture view with hardware `minLOD` via
-/// `MTLTextureViewDescriptor` + `newTextureViewWithDescriptor:`. Returns `None` on older
-/// OSes lacking the class/selectors so callers fall back cleanly to standard texture views.
-unsafe fn create_texture_view_with_min_lod(
-    tex: &MtlTexture,
-    fmt: MTLPixelFormat,
-    ty: MTLTextureType,
-    levels: objc2_foundation::NSRange,
-    slices: objc2_foundation::NSRange,
-    swizzle: u32,
-    abs_min_lod: f32,
-) -> Option<Retained<MtlTexture>> {
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2::{msg_send, sel};
-
-    let cls = AnyClass::get(c"MTLTextureViewDescriptor")?;
-    let has_new_view: Bool =
-        msg_send![tex, respondsToSelector: sel!(newTextureViewWithDescriptor:)];
-    if !has_new_view.as_bool() {
-        return None;
-    }
-    let desc: Retained<AnyObject> = msg_send![cls, new];
-    let has_min_lod: Bool = msg_send![&*desc, respondsToSelector: sel!(setMinLOD:)];
-    if !has_min_lod.as_bool() {
-        return None;
-    }
-    let _: () = msg_send![&*desc, setPixelFormat: fmt];
-    let _: () = msg_send![&*desc, setTextureType: ty];
-    let _: () = msg_send![&*desc, setLevelRange: levels];
-    let _: () = msg_send![&*desc, setSliceRange: slices];
-    if swizzle != SWIZZLE_IDENTITY {
-        let _: () = msg_send![&*desc, setSwizzle: unpack_swizzle(swizzle)];
-    }
-    let _: () = msg_send![&*desc, setMinLOD: abs_min_lod];
-    msg_send![tex, newTextureViewWithDescriptor: &*desc]
-}
-
 #[derive(Clone, Copy)]
 struct BufRange {
     start: u64,
@@ -1795,7 +1758,7 @@ impl Resource {
         // Metal 4.1 applies `MTLTextureViewDescriptor.minLOD` after adding `levelRange.location`
         // (`mips.0`), so both D3D `ResourceMinLODClamp` and Metal `minLOD` are resource-relative.
         let abs_min_lod = if super::device().is_some_and(|d| d.supports_texture_view_min_lod()) {
-            resolve_view_min_lod(mips, min_lod)
+            super::m41::resolve_view_min_lod(mips, min_lod)
         } else {
             0.0
         };
@@ -1818,7 +1781,15 @@ impl Resource {
         let sl = objc2_foundation::NSRange::new(slices.0 as usize, slices.1 as usize);
         let view_with_min_lod = if min_lod_bits != 0 {
             unsafe {
-                create_texture_view_with_min_lod(t, fmt, ty, levels, sl, swizzle, abs_min_lod)
+                super::m41::texture_view_with_min_lod(
+                    t,
+                    fmt,
+                    ty,
+                    levels,
+                    sl,
+                    (swizzle != SWIZZLE_IDENTITY).then(|| unpack_swizzle(swizzle)),
+                    abs_min_lod,
+                )
             }
         } else {
             None
@@ -1950,7 +1921,7 @@ impl Resource {
         let full_mips = (0, t.mipmapLevelCount() as u32);
         let full_slices = (0, (t.arrayLength() as u32).max(1) * if t.textureType() == MTLTextureType::TypeCube || t.textureType() == MTLTextureType::TypeCubeArray { 6 } else { 1 });
         let abs_min_lod = if super::device().is_some_and(|d| d.supports_texture_view_min_lod()) {
-            resolve_view_min_lod(mips, min_lod)
+            super::m41::resolve_view_min_lod(mips, min_lod)
         } else {
             0.0
         };
@@ -2144,20 +2115,6 @@ fn make_buffer_texture_descriptor(
         td.setSwizzle(unpack_swizzle(swizzle));
     }
     td
-}
-
-/// Resolves a Direct3D resource-relative `ResourceMinLODClamp` / `SetResourceMinLOD`
-/// into a Metal 4.1 `MTLTextureViewDescriptor.minLOD` (also resource-relative, applied
-/// after adding `levelRange.location` = `mips.0`).
-///
-/// Returns `0.0` when `min_lod` does not restrict beyond `mips.0` (`MostDetailedMip`),
-/// otherwise clamps to `mips.0 + mips.1` (`levelRange.location + levelRange.length`).
-pub(crate) fn resolve_view_min_lod(mips: (u32, u32), min_lod: f32) -> f32 {
-    if !min_lod.is_finite() || min_lod <= mips.0 as f32 || mips.1 == 0 {
-        return 0.0;
-    }
-    let max_abs_lod = mips.0.saturating_add(mips.1) as f32;
-    min_lod.min(max_abs_lod)
 }
 
 /// True when Apple10+ hardware `MTLTextureViewDescriptor.minLOD` covers `min_lod`

@@ -226,6 +226,155 @@ pub struct TessVertexInterface {
     pub cull_slot_base: u32,
 }
 
+/// How to draw the object and mesh functions of a `TessEvalCompute` program that was
+/// compiled with its vertex stage. Control and evaluation resources keep the slots in
+/// their stage layouts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TessMeshInterface {
+    /// Vertex inputs, and resources at their final object stage slots.
+    pub vertex: TessVertexInterface,
+    pub object_function: String,
+    pub mesh_function: String,
+    pub object_threads: u32,
+    pub mesh_threads: u32,
+    pub max_mesh_groups: u32,
+    pub payload_bytes: u32,
+}
+
+/// The mesh pipeline of a `TessEvalCompute` program, when it has one.
+pub fn tess_mesh_interface(meta: &ProgramMetadata) -> Result<Option<TessMeshInterface>, Error> {
+    let value: serde_json::Value = serde_json::from_str(&meta.interface_json)
+        .map_err(|e| invalid(format!("program interface: {e}")))?;
+    match value.get("mesh") {
+        None => Ok(None),
+        Some(m) => serde_json::from_value(m.clone())
+            .map(Some)
+            .map_err(|e| invalid(format!("tessellation mesh interface: {e}"))),
+    }
+}
+
+/// Turn the generated vertex kernel into a function that an object function calls with
+/// thread memory inputs and threadgroup memory outputs.
+fn embed_vertex(
+    msl: &str,
+    name: &str,
+    input_words: u32,
+) -> Result<program::tessellation::VertexStage, Error> {
+    use program::tessellation::{VertexArgument as A, VertexStage};
+    let bad = || decline("unexpected vertex kernel signature");
+    let (qualifier, open, close, _) = find_entry_signature(msl, "kernel ", name)?;
+    let start = msl[..qualifier].rfind('\n').map_or(0, |i| i + 1);
+    let mut arguments = Vec::new();
+    let mut plain = Vec::new();
+    for line in msl[open + 1..close].split("\n, ") {
+        let (decl, attribute) = line.trim().split_once(" [[").ok_or_else(bad)?;
+        let (ty, arg) = decl.rsplit_once(' ').ok_or_else(bad)?;
+        let attribute = attribute.strip_suffix("]]").ok_or_else(bad)?;
+        let array = || {
+            let ty = ty.strip_prefix("device ").ok_or_else(bad)?;
+            Ok::<_, Error>(ty.trim_end_matches('&').trim_end_matches(" const").to_owned())
+        };
+        let (argument, decl) = match arg {
+            "gid" => (A::Index, decl.to_owned()),
+            "pf_tvs_params" => (
+                A::Parameters,
+                decl.replacen("constant PfTessVsParams&", "thread PfTessVsParams const&", 1),
+            ),
+            "pf_tvs_in" => (A::Input(array()?), decl.replacen("device ", "thread ", 1)),
+            "pf_tvs_out" => (A::Output(array()?), decl.replacen("device ", "threadgroup ", 1)),
+            _ => {
+                let (space, slot) = attribute
+                    .strip_suffix(')')
+                    .and_then(|a| a.split_once('('))
+                    .ok_or_else(bad)?;
+                let space = ["buffer", "texture", "sampler"]
+                    .into_iter()
+                    .find(|s| *s == space)
+                    .ok_or_else(bad)?;
+                // Types declared by the kernel's own source move into its namespace.
+                let ty = ty
+                    .split(' ')
+                    .map(|word| {
+                        let base = word.trim_end_matches('&');
+                        if msl.contains(&format!("struct {base} {{"))
+                            || msl.contains(&format!(" {base}["))
+                        {
+                            format!("pfVertex::{word}")
+                        } else {
+                            word.to_owned()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                (
+                    A::Resource {
+                        ty,
+                        name: arg.to_owned(),
+                        space,
+                        slot: slot.parse().map_err(|_| bad())?,
+                    },
+                    decl.to_owned(),
+                )
+            }
+        };
+        arguments.push(argument);
+        plain.push(decl);
+    }
+    let source: String = [
+        &msl[..start],
+        &format!("inline void {name}(\n    {}\n)", plain.join(",\n    ")),
+        &msl[close + 1..],
+    ]
+    .concat()
+    .lines()
+    .filter(|l| !l.starts_with("#include") && !l.starts_with("// language"))
+    .flat_map(|l| [l, "\n"])
+    .collect();
+    Ok(VertexStage {
+        source,
+        name: name.to_owned(),
+        arguments,
+        input_words,
+    })
+}
+
+fn translate_tess_mesh(
+    vertex: &ProgramStageInput<'_>,
+    pair: &[Stage<'_>],
+    tools: &MetalToolchain,
+) -> Result<(program::Translation, TessMeshInterface, Vec<u8>), Error> {
+    let (msl, mut iface, name) = compile_tess_vertex_msl(vertex)?;
+    let stage = embed_vertex(&msl, &name, iface.in_words)?;
+    let (t, s) = program::tessellation::translate_pipeline(pair, &stage, u32::from(SIZES_BUFFER))
+        .map_err(map_failure)?;
+    let shift = |slot: u8, space: usize| {
+        u8::try_from(u32::from(slot) + s.vertex_base[space]).map_err(|_| decline("object slot"))
+    };
+    for r in &mut iface.resources {
+        match r.kind {
+            1 => r.slot = shift(r.slot, 0)?,
+            3 => r.slot = shift(r.slot, 2)?,
+            _ => {
+                r.slot = shift(r.slot, 1)?;
+                r.sampler_slot = r.sampler_slot.map(|n| shift(n, 2)).transpose()?;
+            }
+        }
+    }
+    iface.max_buffer_slot = iface.max_buffer_slot.map(|n| shift(n, 0)).transpose()?;
+    // Metal's compiler has the last word on what an object or mesh function may use.
+    let library = tools.compile(&t.msl)?;
+    let interface = TessMeshInterface {
+        vertex: iface,
+        object_function: s.object.name,
+        mesh_function: s.mesh.name,
+        object_threads: s.object_threads,
+        mesh_threads: s.meshlets.threads,
+        max_mesh_groups: s.meshlets.per_patch,
+        payload_bytes: s.payload_bytes,
+    };
+    Ok((t, interface, library))
+}
+
 fn read_words(bytes: &[u8]) -> Result<Vec<u32>, Error> {
     if bytes.len() < 20 || bytes.len() > MAX_SPIRV_BYTES || !bytes.len().is_multiple_of(4) {
         return Err(invalid("invalid SPIR-V byte length"));
@@ -251,6 +400,7 @@ fn map_failure(e: Failure) -> Error {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct ProgramStageInput<'a> {
     pub spirv: &'a [u8],
     pub model: u32,
@@ -281,6 +431,7 @@ pub(crate) fn compile_program_in_namespace(
         crate::spirv_metal::ApplePlatform::IosSimulator => "ios-simulator",
     };
 
+    let mut precompiled = None;
     let (msl, functions_json, interface_json, entry_name, info) = match kind {
         VulkanProgramKind::TessVertex => {
             let s = stages
@@ -409,13 +560,49 @@ pub(crate) fn compile_program_in_namespace(
                     specialization: s.specialization,
                 });
             }
+            let mut tess_mesh: Option<TessMeshInterface> = None;
             let mut translated = match kind {
-                VulkanProgramKind::Geometry | VulkanProgramKind::GeometryStats => {
-                    program::geometry::translate(&pstages)
+                VulkanProgramKind::Geometry => {
+                    // Metal's compiler decides whether the declared output fits a mesh.
+                    match program::geometry::translate(&pstages) {
+                        Ok(t) if t.functions.iter().any(|f| f.kind == program::FunctionKind::Mesh) => {
+                            match tools.compile(&t.msl) {
+                                Ok(lib) => {
+                                    precompiled = Some(lib);
+                                    Ok(t)
+                                }
+                                Err(e) => {
+                                    log::info!(target: "shaders", "geometry program without a mesh stage: {e}");
+                                    program::geometry::translate_compute(&pstages)
+                                }
+                            }
+                        }
+                        other => other,
+                    }
+                }
+                VulkanProgramKind::GeometryStats => {
+                    program::geometry::translate_compute(&pstages)
                 }
                 VulkanProgramKind::Tessellation => program::tessellation::translate(&pstages),
                 VulkanProgramKind::TessEvalCompute => {
-                    program::tessellation::translate_evaluation_compute(&pstages)
+                    // An optional leading vertex stage adds the mesh pipeline.
+                    let first = usize::from(pstages[0].model == Some(ExecutionModel::Vertex));
+                    let mesh = (first == 1)
+                        .then(|| translate_tess_mesh(&stages[0], &pstages[1..], tools))
+                        .and_then(|r| {
+                            r.map_err(|e| {
+                                log::info!(target: "shaders", "tessellation without a mesh pipeline: {e}");
+                            })
+                            .ok()
+                        });
+                    match mesh {
+                        Some((t, interface, lib)) => {
+                            tess_mesh = Some(interface);
+                            precompiled = Some(lib);
+                            Ok(t)
+                        }
+                        None => program::tessellation::translate_evaluation_compute(&pstages[first..]),
+                    }
                 }
                 VulkanProgramKind::RayTracing => {
                     let g = ray_groups.ok_or_else(|| invalid("missing ray tracing groups"))?;
@@ -486,17 +673,24 @@ pub(crate) fn compile_program_in_namespace(
                 | VulkanProgramKind::FragmentStats
                 | VulkanProgramKind::MeshStats => unreachable!(),
             };
+            let mut interface = translated.interface;
+            if let Some(mesh) = tess_mesh {
+                interface = serde_json::json!({ "evaluation": interface, "mesh": mesh });
+            }
             (
                 translated.msl,
                 serde_json::to_string(&translated.functions).map_err(|e| invalid(e.to_string()))?,
-                serde_json::to_string(&translated.interface).map_err(|e| invalid(e.to_string()))?,
+                serde_json::to_string(&interface).map_err(|e| invalid(e.to_string()))?,
                 first_fn,
                 info,
             )
         }
     };
 
-    let metallib = tools.compile(&msl)?;
+    let metallib = match precompiled {
+        Some(lib) => lib,
+        None => tools.compile(&msl)?,
+    };
     let key = program_key(namespace, kind, request_hash);
     let stage = kind.artifact_stage();
     let meta = ProgramMetadata {
@@ -892,7 +1086,12 @@ fn compile_tess_vertex_msl(
         point_size: false,
         ..Default::default()
     };
-    let prepared = prepare(ShaderSource::Spirv(input.spirv), &shader_opts)?;
+    let adapted = super::prepass::adapt(&words, input.entry)?;
+    if adapted.rtz_half {
+        return Err(decline("toward-zero half conversion in a pre-rasterization program"));
+    }
+    let spirv: Vec<u8> = adapted.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let prepared = prepare(ShaderSource::Spirv(&spirv), &shader_opts)?;
     if prepared.has_extensions() {
         return Err(decline(
             "tessellation vertex shader requires unsupported SPIR-V extension lowering",
@@ -1725,8 +1924,10 @@ fn compile_tess_vertex_msl(
         zero_initialize_workgroup_memory: false,
         ..Default::default()
     };
-    let (msl_src, names) = msl::write_string(&m, &vinfo, &writer, &msl::PipelineOptions::default())
-        .map_err(|e| decline(format!("tessellation vertex MSL: {e}")))?;
+    let (mut msl_src, names) =
+        msl::write_string(&m, &vinfo, &writer, &msl::PipelineOptions::default())
+            .map_err(|e| decline(format!("tessellation vertex MSL: {e}")))?;
+    adapted.finish(&mut msl_src)?;
     let exported = names
         .entry_point_names
         .into_iter()

@@ -1,4 +1,4 @@
-// Only the hardware buffer is rounded. Evaluation can read the original
+// Only the packed levels are rounded. Evaluation can read the original
 // binary32 levels, including the two triangle lanes ignored by subdivision.
 // Classify by bits before half conversion (a small positive edge must survive).
 inline half pfLevel(float level, bool edge) {
@@ -8,7 +8,8 @@ inline half pfLevel(float level, bool edge) {
     return half(metal::ceil(metal::clamp(level, 1.0f, 64.0f)));
 }
 
-inline void pfFactors(device half* dst, uint patchID, uint edges, float4 outer, float2 inner) {
+template<typename D>
+inline void pfFactors(D dst, uint patchID, uint edges, float4 outer, float2 inner) {
     uint base = patchID * (edges == 2u ? 2u : (edges == 3u ? 4u : 6u));
     bool subdivided = false;
     for (uint i = 0; i < edges; ++i) {
@@ -37,7 +38,8 @@ inline half pfLevelFrac(float level, bool edge, float lo, float hi) {
     return half(metal::clamp(level, lo, hi));
 }
 
-inline void pfFactorsSpaced(device half* dst, uint patchID, uint edges, float4 outer, float2 inner, uint spacing) {
+template<typename D>
+inline void pfFactorsSpaced(D dst, uint patchID, uint edges, float4 outer, float2 inner, uint spacing) {
     if (spacing == 0u) {
         pfFactors(dst, patchID, edges, outer, inner);
         return;

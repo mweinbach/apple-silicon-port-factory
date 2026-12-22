@@ -145,12 +145,9 @@ pub(crate) fn compile_for_namespace(
     let target = tools.target().ok_or_else(|| {
         Error::InvalidInput("SM1–3 requires an explicit Metal deployment target".into())
     })?;
-    if target.msl.std_version != "metal4.0"
-        || target.msl.rtz_fp_conversion
-        || target.msl.naga_lang_version != (4, 0)
-    {
+    if !target.has_portable_profile() {
         return Err(Error::Unsupported(
-            "SM1–3 requires the Metal 4.0 safe math profile".into(),
+            "SM1–3 requires the portable Metal 4 safe math profile".into(),
         ));
     }
     let t = translate_with_options(bytes, optimize).map_err(|e| match e.kind {

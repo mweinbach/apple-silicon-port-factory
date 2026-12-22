@@ -11,6 +11,10 @@ use std::ptr::{null, null_mut};
 mod tests_ext;
 #[path = "tests_ext2.rs"]
 mod tests_ext2;
+#[path = "tests_m41.rs"]
+mod tests_m41;
+#[path = "tests_mesh_stages.rs"]
+mod tests_mesh_stages;
 
 fn wgsl_to_spirv(wgsl: &str, stage: naga::ShaderStage, entry: &str) -> Vec<u32> {
     let module = naga::front::wgsl::parse_str(wgsl).expect("parse wgsl");

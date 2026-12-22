@@ -2443,7 +2443,7 @@ impl CommandList {
             self.convert_exposure_to_r16f(src_exp, dst_exp, *exp_ptr, tight_stages)?;
         }
         let output_usage = scaler.output_usage;
-        let has_fence = !scaler.classic && scaler.has_fence();
+        let has_fence = !scaler.companion && scaler.has_fence();
         let has_scratch_blit = scratch.is_some();
         let (mfx_fence, pre_sync, was_full) = self.sync_queue_before_metalfx(
             output_usage,
@@ -2480,10 +2480,10 @@ impl CommandList {
         };
         let mut ordered_reader = None;
         let mut ordered_fragment = None;
-        if scaler.classic {
+        if scaler.companion {
             // All guest scaler operands already have placement contacts.
             // Release aliases in the prefix before its event signals the
-            // classic pass. The continuation waits for that pass, and
+            // companion pass. The continuation waits for that pass, and
             // the actual whole clear orders aliases again on both sides.
             if self.temporal_segments.is_empty() {
                 ordered_reader = self.native_checks.as_ref().and_then(|p| p.indirect_clear_reader());

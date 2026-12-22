@@ -15,6 +15,8 @@ mod device;
 pub mod geometry;
 mod group;
 pub mod mesh;
+#[cfg(feature = "metal")]
+pub mod metal4;
 pub mod ray;
 pub mod tensor;
 pub mod tessellation;

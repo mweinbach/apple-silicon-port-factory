@@ -28,6 +28,13 @@ vertex function that fetches the expanded stream and the translated
 fragment function. Without F the stream is the result, and the host refuses
 a raster draw.
 
+V, G, F programs also export a mesh function (`Interface::mesh`) when every
+vertex input is a location, `VertexIndex` or `InstanceIndex`. It runs one
+invocation per threadgroup, pulls its vertices from the constants at
+`MESH_DRAW_SLOT` (`GeometryMeshDraw` in `mesh.metal`) and feeds the same fragment
+function, so no pass precedes the render pass. `translate_compute` omits it for
+outputs that exceed Metal's mesh limits.
+
 The importer checks the execution modes, instruction subset, type and
 pointer identities, storage, declarations and entry. It preserves logical
 decorations separately and imports a library function through the existing

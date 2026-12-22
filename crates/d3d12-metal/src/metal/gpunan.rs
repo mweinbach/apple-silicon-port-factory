@@ -137,25 +137,7 @@ pub fn sanitize_f16_target(res: &Resource) -> Option<(Retained<MtlTexture>, u32,
     Some((tex, w, h, base_va + offset))
 }
 
-/// One-time (~1-2 ms) GPU hardware probe called during `Device` initialization.
-///
-/// Tests whether writing/blending finite `f32` values above `f16::MAX` (`65504.0`) to
-/// `RGBA16Float` and `RG11B10Float` saturates to max finite (D3D12 spec + Apple M1-M3) or
-/// overflows to `+Inf` (e.g. A19 Pro / iOS 27.3 `24C5049f`).
-pub fn probe_f16_overflow_for_device(dev: &super::device::MtlDevice, dev_name: &str) {
-    // This diagnostic builds MSL and fresh device pipelines. A skipped probe
-    // leaves BIT_PROBED clear and preserves an explicit PORT_F16_SATURATE.
-    if dxil_metal::cache::source_compilation_disabled() {
-        log::info!(target: "d3d", "{dev_name}: f16 overflow behavior unknown (source probe disabled)");
-        return;
-    }
-    static PROBED: OnceLock<()> = OnceLock::new();
-    PROBED.get_or_init(|| {
-        objc2::rc::autoreleasepool(|_| {
-            let Some(cq) = dev.newCommandQueue() else {
-                return;
-            };
-            let src = r#"
+const PROBE_MSL: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 kernel void probe_uav_w(texture2d<float, access::write> t [[texture(0)]], uint2 g [[thread_position_in_grid]]) {
@@ -174,134 +156,170 @@ kernel void probe_rd(texture2d<float, access::read> t [[texture(0)]], device flo
     o[0] = t.read(uint2(0, 0));
 }
 "#;
-            let ns_src = objc2_foundation::NSString::from_str(src);
-            let compile_probe = |ver: Option<MTLLanguageVersion>| {
-                let opts = MTLCompileOptions::new();
-                if let Some(v) = ver {
-                    opts.setLanguageVersion(v);
-                }
-                dev.newLibraryWithSource_options_error(&ns_src, Some(&opts))
-            };
-            let Ok(lib) = compile_probe(Some(dxil_metal::pso_cache::LANGUAGE_VERSION_4_1))
-                .or_else(|_| compile_probe(Some(MTLLanguageVersion(4 << 16))))
-                .or_else(|_| dev.newLibraryWithSource_options_error(&ns_src, None))
-            else {
-                log::warn!(target: "d3d", "f16 overflow probe: failed to compile probe library");
-                return;
-            };
-            let Some(f_uav) = lib.newFunctionWithName(&objc2_foundation::NSString::from_str("probe_uav_w")) else { return };
-            let Some(f_vs) = lib.newFunctionWithName(&objc2_foundation::NSString::from_str("probe_vs")) else { return };
-            let Some(f_hi) = lib.newFunctionWithName(&objc2_foundation::NSString::from_str("probe_fs_hi")) else { return };
-            let Some(f_base) = lib.newFunctionWithName(&objc2_foundation::NSString::from_str("probe_fs_base")) else { return };
-            let Some(f_add) = lib.newFunctionWithName(&objc2_foundation::NSString::from_str("probe_fs_add")) else { return };
-            let Some(f_rd) = lib.newFunctionWithName(&objc2_foundation::NSString::from_str("probe_rd")) else { return };
-            let Ok(p_uav) = dev.newComputePipelineStateWithFunction_error(&f_uav) else { return };
-            let Ok(p_rd) = dev.newComputePipelineStateWithFunction_error(&f_rd) else { return };
 
-            let make_rt_pso = |fmt: MTLPixelFormat, fs: &ProtocolObject<dyn MTLFunction>, blend_add: bool| {
-                let rpd = MTLRenderPipelineDescriptor::new();
-                rpd.setVertexFunction(Some(&f_vs));
-                rpd.setFragmentFunction(Some(fs));
-                let ca = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
-                ca.setPixelFormat(fmt);
-                if blend_add {
-                    ca.setBlendingEnabled(true);
-                    ca.setRgbBlendOperation(MTLBlendOperation::Add);
-                    ca.setSourceRGBBlendFactor(MTLBlendFactor::One);
-                    ca.setDestinationRGBBlendFactor(MTLBlendFactor::One);
-                    ca.setAlphaBlendOperation(MTLBlendOperation::Add);
-                    ca.setSourceAlphaBlendFactor(MTLBlendFactor::One);
-                    ca.setDestinationAlphaBlendFactor(MTLBlendFactor::One);
-                }
-                dev.newRenderPipelineStateWithDescriptor_error(&rpd).ok()
-            };
+/// How [`probe_f16_overflow_for_device`] produces an out-of-range value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeWrite {
+    Uav,
+    Render,
+    Blend,
+}
 
-            let run_readback = |fmt: MTLPixelFormat, mode: u8| -> [f32; 4] {
-                let td = unsafe {
-                    MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(fmt, 1, 1, false)
-                };
-                td.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite | MTLTextureUsage::RenderTarget);
-                td.setStorageMode(MTLStorageMode::Private);
-                let Some(tex) = dev.newTextureWithDescriptor(&td) else { return [0.0; 4] };
-                let Some(buf) = dev.newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared) else { return [0.0; 4] };
-                let Some(cb) = cq.commandBuffer() else { return [0.0; 4] };
-                let one = MTLSize { width: 1, height: 1, depth: 1 };
-                if mode == 0 {
-                    if let Some(ce) = cb.computeCommandEncoder() {
-                        ce.setComputePipelineState(&p_uav);
-                        unsafe { ce.setTexture_atIndex(Some(&tex), 0) };
-                        ce.dispatchThreadgroups_threadsPerThreadgroup(one, one);
-                        ce.endEncoding();
-                    }
+const PROBES: [(MTLPixelFormat, ProbeWrite); 5] = [
+    (MTLPixelFormat::RGBA16Float, ProbeWrite::Uav),
+    (MTLPixelFormat::RG11B10Float, ProbeWrite::Uav),
+    (MTLPixelFormat::RGBA16Float, ProbeWrite::Render),
+    (MTLPixelFormat::RGBA16Float, ProbeWrite::Blend),
+    (MTLPixelFormat::RG11B10Float, ProbeWrite::Blend),
+];
+
+/// Runs every entry of [`PROBES`] in one Metal 4 command buffer.
+fn run_overflow_probes(d: &metal_core::Device) -> Result<[[f32; 4]; PROBES.len()], String> {
+    let dev = &d.dev;
+    let lib = super::m41::library_from_source(dev, PROBE_MSL, |_| {})?;
+    let compiler = dev
+        .newCompilerWithDescriptor_error(&MTL4CompilerDescriptor::new())
+        .map_err(|e| e.to_string())?;
+    let function = |name: &str| metal_core::pipeline::function_descriptor(&lib, name);
+    let compute = |name: &str| {
+        let desc = MTL4ComputePipelineDescriptor::new();
+        desc.setComputeFunctionDescriptor(Some(&function(name)));
+        compiler
+            .newComputePipelineStateWithDescriptor_compilerTaskOptions_error(&desc, None)
+            .map_err(|e| format!("{name}: {e}"))
+    };
+    let render = |fmt: MTLPixelFormat, fs: &str, add: bool| {
+        let desc = MTL4RenderPipelineDescriptor::new();
+        desc.setVertexFunctionDescriptor(Some(&function("probe_vs")));
+        desc.setFragmentFunctionDescriptor(Some(&function(fs)));
+        let ca = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
+        ca.setPixelFormat(fmt);
+        if add {
+            ca.setBlendingState(MTL4BlendState::Enabled);
+            ca.setRgbBlendOperation(MTLBlendOperation::Add);
+            ca.setSourceRGBBlendFactor(MTLBlendFactor::One);
+            ca.setDestinationRGBBlendFactor(MTLBlendFactor::One);
+            ca.setAlphaBlendOperation(MTLBlendOperation::Add);
+            ca.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+            ca.setDestinationAlphaBlendFactor(MTLBlendFactor::One);
+        }
+        compiler
+            .newRenderPipelineStateWithDescriptor_compilerTaskOptions_error(&desc, None)
+            .map_err(|e| format!("{fs}: {e}"))
+    };
+    let write = compute("probe_uav_w")?;
+    let read = compute("probe_rd")?;
+    let results = dev
+        .newBufferWithLength_options(16 * PROBES.len(), MTLResourceOptions::StorageModeShared)
+        .ok_or("probe results")?;
+    let residency = dev
+        .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
+        .map_err(|e| e.to_string())?;
+    residency.addAllocation(ProtocolObject::from_ref(&*results));
+
+    let atd = MTL4ArgumentTableDescriptor::new();
+    atd.setMaxBufferBindCount(1);
+    atd.setMaxTextureBindCount(1);
+    let mut targets = Vec::with_capacity(PROBES.len());
+    for (i, (fmt, _)) in PROBES.iter().enumerate() {
+        let td = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(*fmt, 1, 1, false)
+        };
+        td.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite | MTLTextureUsage::RenderTarget);
+        td.setStorageMode(MTLStorageMode::Private);
+        let tex = dev.newTextureWithDescriptor(&td).ok_or("probe target")?;
+        residency.addAllocation(ProtocolObject::from_ref(&*tex));
+        let table = dev.newArgumentTableWithDescriptor_error(&atd).map_err(|e| e.to_string())?;
+        // Slot zero of each kind exists in the table, and the results hold one float4 per probe.
+        unsafe {
+            table.setAddress_atIndex(results.gpuAddress() + 16 * i as u64, 0);
+            table.setTexture_atIndex(tex.gpuResourceID(), 0);
+        }
+        targets.push((tex, table));
+    }
+
+    let one = MTLSize { width: 1, height: 1, depth: 1 };
+    d.run_sync(&residency, "f16 overflow probe", |cb| {
+        for ((fmt, mode), (tex, table)) in PROBES.iter().zip(&targets) {
+            if *mode == ProbeWrite::Uav {
+                let e = cb.computeCommandEncoder().ok_or("probe encoder")?;
+                e.setComputePipelineState(&write);
+                e.setArgumentTable(Some(table));
+                e.dispatchThreadgroups_threadsPerThreadgroup(one, one);
+                e.endEncoding();
+            } else {
+                let pass = MTL4RenderPassDescriptor::new();
+                let ca = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+                ca.setTexture(Some(tex));
+                ca.setLoadAction(MTLLoadAction::Clear);
+                ca.setStoreAction(MTLStoreAction::Store);
+                let draws = if *mode == ProbeWrite::Render {
+                    vec![render(*fmt, "probe_fs_hi", false)?]
                 } else {
-                    let rpass = MTLRenderPassDescriptor::new();
-                    let ca = unsafe { rpass.colorAttachments().objectAtIndexedSubscript(0) };
-                    ca.setTexture(Some(&tex));
-                    ca.setLoadAction(MTLLoadAction::Clear);
-                    ca.setStoreAction(MTLStoreAction::Store);
-                    if let Some(re) = cb.renderCommandEncoderWithDescriptor(&rpass) {
-                        if mode == 1 {
-                            if let Some(pso) = make_rt_pso(fmt, &f_hi, false) {
-                                re.setRenderPipelineState(&pso);
-                                unsafe { re.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
-                            }
-                        } else if let (Some(p1), Some(p2)) = (make_rt_pso(fmt, &f_base, false), make_rt_pso(fmt, &f_add, true)) {
-                            re.setRenderPipelineState(&p1);
-                            unsafe { re.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
-                            re.setRenderPipelineState(&p2);
-                            unsafe { re.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
-                        }
-                        re.endEncoding();
-                    }
+                    vec![render(*fmt, "probe_fs_base", false)?, render(*fmt, "probe_fs_add", true)?]
+                };
+                let e = cb.renderCommandEncoderWithDescriptor(&pass).ok_or("probe encoder")?;
+                for pso in &draws {
+                    e.setRenderPipelineState(pso);
+                    unsafe { e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
                 }
-                if let Some(ce) = cb.computeCommandEncoder() {
-                    ce.setComputePipelineState(&p_rd);
-                    unsafe {
-                        ce.setTexture_atIndex(Some(&tex), 0);
-                        ce.setBuffer_offset_atIndex(Some(&buf), 0, 0);
-                    }
-                    ce.dispatchThreadgroups_threadsPerThreadgroup(one, one);
-                    ce.endEncoding();
-                }
-                #[cfg(target_os = "ios")]
-                let _submission = crate::lifecycle::enter();
-                cb.commit();
-                #[cfg(target_os = "ios")]
-                {
-                    cb.waitUntilScheduled();
-                    drop(_submission);
-                }
-                cb.waitUntilCompleted();
-                unsafe { *(buf.contents().as_ptr() as *const [f32; 4]) }
-            };
-
-            let uav16 = run_readback(MTLPixelFormat::RGBA16Float, 0);
-            let uav11 = run_readback(MTLPixelFormat::RG11B10Float, 0);
-            let rt16 = run_readback(MTLPixelFormat::RGBA16Float, 1);
-            let bld16 = run_readback(MTLPixelFormat::RGBA16Float, 2);
-            let bld11 = run_readback(MTLPixelFormat::RG11B10Float, 2);
-            let ov_f16 = uav16[0].is_infinite()
-                || uav16[1].is_infinite()
-                || rt16[0].is_infinite()
-                || rt16[1].is_infinite()
-                || bld16[0].is_infinite();
-            let ov_11 = uav11[0].is_infinite()
-                || uav11[1].is_infinite()
-                || bld11[0].is_infinite();
-            let mut mask = BIT_PROBED;
-            if ov_f16 {
-                mask |= BIT_F16;
+                e.endEncoding();
             }
-            if ov_11 {
-                mask |= BIT_RG11B10;
-            }
-            F16_OVERFLOW_MASK.store(mask, Ordering::Release);
-            log::info!(
-                target: "d3d",
-                "f16 overflow probe ({dev_name}): uav16={uav16:?} uav11={uav11:?} rt16={rt16:?} blend16={bld16:?} blend11={bld11:?} -> f16={ov_f16} rg11b10={ov_11} (active_mask={:#x})",
-                sanitize_f16_mask(),
+            let e = cb.computeCommandEncoder().ok_or("probe encoder")?;
+            e.barrierAfterQueueStages_beforeStages_visibilityOptions(
+                MTLStages::Fragment | MTLStages::Dispatch,
+                MTLStages::Dispatch,
+                MTL4VisibilityOptions::Device,
             );
-        });
+            e.setComputePipelineState(&read);
+            e.setArgumentTable(Some(table));
+            e.dispatchThreadgroups_threadsPerThreadgroup(one, one);
+            e.endEncoding();
+        }
+        Ok(())
+    })?;
+    // SAFETY: the shared allocation holds this array and `run_sync` waited for the GPU.
+    Ok(unsafe { results.contents().as_ptr().cast::<[[f32; 4]; PROBES.len()]>().read_unaligned() })
+}
+
+/// One-time (~1-2 ms) GPU hardware probe called during `Device` initialization.
+///
+/// Tests whether writing/blending finite `f32` values above `f16::MAX` (`65504.0`) to
+/// `RGBA16Float` and `RG11B10Float` saturates to max finite (D3D12 spec + Apple M1-M3) or
+/// overflows to `+Inf` (e.g. A19 Pro / iOS 27.3 `24C5049f`).
+pub fn probe_f16_overflow_for_device(d: &metal_core::Device) {
+    let dev_name = &d.name;
+    // This diagnostic builds MSL and fresh device pipelines. A skipped probe
+    // leaves BIT_PROBED clear and preserves an explicit PORT_F16_SATURATE.
+    if dxil_metal::cache::source_compilation_disabled() {
+        log::info!(target: "d3d", "{dev_name}: f16 overflow behavior unknown (source probe disabled)");
+        return;
+    }
+    static PROBED: OnceLock<()> = OnceLock::new();
+    PROBED.get_or_init(|| {
+        let [uav16, uav11, rt16, bld16, bld11] =
+            match objc2::rc::autoreleasepool(|_| run_overflow_probes(d)) {
+                Ok(v) => v,
+                Err(e) => {
+                    log::warn!(target: "d3d", "{dev_name}: f16 overflow probe failed: {e}");
+                    return;
+                }
+            };
+        let ov_f16 = [uav16[0], uav16[1], rt16[0], rt16[1], bld16[0]].iter().any(|v| v.is_infinite());
+        let ov_11 = [uav11[0], uav11[1], bld11[0]].iter().any(|v| v.is_infinite());
+        let mut mask = BIT_PROBED;
+        if ov_f16 {
+            mask |= BIT_F16;
+        }
+        if ov_11 {
+            mask |= BIT_RG11B10;
+        }
+        F16_OVERFLOW_MASK.store(mask, Ordering::Release);
+        log::info!(
+            target: "d3d",
+            "f16 overflow probe ({dev_name}): uav16={uav16:?} uav11={uav11:?} rt16={rt16:?} blend16={bld16:?} blend11={bld11:?} -> f16={ov_f16} rg11b10={ov_11} (active_mask={:#x})",
+            sanitize_f16_mask(),
+        );
     });
 }
 
@@ -703,6 +721,23 @@ mod tests {
         assert!(dxil_metal::cache::source_compilation_disabled());
         crate::metal::device().expect("Metal 4 device");
         assert_eq!(F16_OVERFLOW_MASK.load(Ordering::Acquire) & BIT_PROBED, 0);
+    }
+
+    #[test]
+    fn overflow_probes_write_finite_or_infinite_results() {
+        let Some(d) = metal_core::device() else {
+            return;
+        };
+        let results = run_overflow_probes(d).unwrap();
+        for (r, (_, mode)) in results.iter().zip(PROBES) {
+            // Every probe drives red past the largest finite value of its format.
+            assert!(r[0] >= 65024.0, "{r:?}");
+            // An explicit infinity is preserved wherever alpha exists.
+            assert!(mode == ProbeWrite::Blend || r[3].is_infinite() || r[3] == 1.0, "{r:?}");
+        }
+        if d.apple_gpu_family == 9 {
+            assert!(results.iter().all(|r| r[0].is_finite()), "Apple9 saturates: {results:?}");
+        }
     }
 
     #[test]

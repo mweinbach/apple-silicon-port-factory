@@ -21,56 +21,10 @@ use super::{
     shader_function_descriptor_with_tbuf, MtlComputePipeline, MtlLibrary, PsoRef,
 };
 use crate::metal::linear::LinearTrial;
-use crate::metal::m41::{ComputeSchedulingOpts, ForwardProgressUsage};
+use crate::metal::m41::{apply_compute_scheduling_options, ComputeSchedulingOpts};
 use crate::metal::passtiming::{
     self, intern_pipeline_contributor, ContributorKey, PipelineVariantInputs,
 };
-
-/// Applies Metal 4.1 (`macOS 27` / `iOS 27`) compute pipeline scheduling hints
-/// (`forwardProgressUsage`, `contentionRelief`, `optimizeForPersistentKernel`) via
-/// `respondsToSelector:` so macOS 26 remains unaffected.
-pub fn apply_compute_scheduling_options(
-    desc: &MTL4ComputePipelineDescriptor,
-    sched: &ComputeSchedulingOpts,
-) {
-    if !sched.is_active() {
-        return;
-    }
-    unsafe {
-        if let Some(fp) = sched.forward_progress {
-            let has_sel: objc2::runtime::Bool = objc2::msg_send![
-                desc,
-                respondsToSelector: objc2::sel!(setForwardProgressUsage:)
-            ];
-            if has_sel.as_bool() {
-                let _: () = objc2::msg_send![desc, setForwardProgressUsage: fp as isize];
-            }
-        }
-        if let Some(cr) = sched.contention_relief {
-            let has_sel: objc2::runtime::Bool = objc2::msg_send![
-                desc,
-                respondsToSelector: objc2::sel!(setContentionRelief:)
-            ];
-            if has_sel.as_bool() {
-                let _: () = objc2::msg_send![desc, setContentionRelief: cr as isize];
-            }
-        }
-        if sched.optimize_for_persistent_kernel
-            && sched.forward_progress != Some(ForwardProgressUsage::Weak)
-        {
-            let has_sel: objc2::runtime::Bool = objc2::msg_send![
-                desc,
-                respondsToSelector: objc2::sel!(setOptimizeForPersistentKernel:)
-            ];
-            if has_sel.as_bool() {
-                let _: () = objc2::msg_send![
-                    desc,
-                    setOptimizeForPersistentKernel: objc2::runtime::Bool::YES
-                ];
-            }
-        }
-    }
-}
 
 /// Builds a `MTLComputePipelineState` for `function_name` in `lib` through the `MTL4Compiler`
 /// and `MTL4Archive` PSO cache.

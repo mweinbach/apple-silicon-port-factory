@@ -14,7 +14,7 @@ mod ir;
 mod lower;
 mod source;
 #[cfg(feature = "metal")]
-pub use host::{link, pipeline, BufferSlice, Pipeline};
+pub use host::{link, pipeline, Bound, BufferSlice, Pipeline};
 
 const SCHEMA: &str = "vulkan-mesh/v1";
 const MSL: [u8; 2] = [4, 0];

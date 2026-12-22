@@ -120,7 +120,7 @@ pub(super) struct Plan {
     render_draws: Vec<render_load::Draw>,
     load_point: Option<std::sync::Arc<render_load::Point>>,
     // Feedback for the original command buffer covers only the prefix
-    // when a classic temporal pass splits a logical recording.
+    // when a companion temporal pass splits a logical recording.
     pub(super) temporal_passes: usize,
     pub(super) has_direct: bool,
     pub(super) has_plain_indirect: bool,
@@ -130,10 +130,10 @@ pub(super) struct Plan {
     // including any split into a new Metal command buffer.
     pub(super) color_start: usize,
     // Only a whole clear may look back through an explicitly ordered
-    // classic temporal split for a possible plain indirect reader.
+    // temporal split for a possible plain indirect reader.
     pub(super) indirect_clear_start: usize,
     // First issued fragment candidate since the last alias or opaque cut.
-    // Only an ordered classic split can carry this across command buffers.
+    // Only an ordered temporal split can carry this across command buffers.
     pub(super) fragment_clear_start: Option<usize>,
     pub(super) roots: tables::Roots,
     line_cache: Option<line::Layout>,

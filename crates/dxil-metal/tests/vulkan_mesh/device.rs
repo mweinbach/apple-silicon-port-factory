@@ -2,7 +2,7 @@ use super::{fixtures, mesh, root, stage, Model, Stage};
 use dxil_metal::{
     cache,
     spirv_metal::{MetalTarget, MetalToolchain},
-    vulkan_shader::program::{self, Function},
+    vulkan_shader::program::{self, metal4, Function},
     vulkan_store::digest,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
@@ -239,7 +239,7 @@ fn raster(
     desc.setStorageMode(MTLStorageMode::Shared);
     desc.setUsage(MTLTextureUsage::RenderTarget);
     let dst = device.newTextureWithDescriptor(&desc).unwrap();
-    let pass = MTLRenderPassDescriptor::new();
+    let pass = MTL4RenderPassDescriptor::new();
     let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
     color.setTexture(Some(&dst));
     color.setClearColor(MTLClearColor {
@@ -250,51 +250,47 @@ fn raster(
     });
     color.setLoadAction(MTLLoadAction::Clear);
     color.setStoreAction(MTLStoreAction::Store);
-    let queue = device.newCommandQueue().unwrap();
-    let cb = queue.commandBuffer().unwrap();
-    let encoder = cb.renderCommandEncoderWithDescriptor(&pass).unwrap();
-    encoder.setViewport(MTLViewport {
-        originX: 0.,
-        originY: 0.,
-        width: N as f64,
-        height: N as f64,
-        znear: 0.,
-        zfar: 1.,
-    });
-    encoder.setFrontFacingWinding(MTLWinding::Clockwise);
-    encoder.setCullMode(cull);
-    // Inputs below meet the reflected layout, counts and storage extents.
-    // Keep them alive through the synchronous command buffer readback.
-    unsafe {
-        assert!(p.draw(&encoder, [1025, 1, 1], &bindings).is_err());
-        if !bindings.is_empty() {
-            assert!(p.draw(&encoder, grid, &BTreeMap::new()).is_err());
-            let short = bindings
-                .iter()
-                .map(|(&k, b)| {
-                    (
-                        k,
-                        mesh::BufferSlice {
-                            buffer: b.buffer,
-                            offset: 0,
-                            length: 1,
-                        },
-                    )
-                })
-                .collect();
-            assert!(p.draw(&encoder, grid, &short).is_err());
-        }
-        p.draw(&encoder, grid, &bindings).unwrap();
+    assert!(p.bind([1025, 1, 1], &bindings).is_err());
+    if !bindings.is_empty() {
+        assert!(p.bind(grid, &BTreeMap::new()).is_err());
+        let short = bindings
+            .iter()
+            .map(|(&k, b)| {
+                (
+                    k,
+                    mesh::BufferSlice {
+                        buffer: b.buffer,
+                        offset: 0,
+                        length: 1,
+                    },
+                )
+            })
+            .collect();
+        assert!(p.bind(grid, &short).is_err());
     }
-    encoder.endEncoding();
-    cb.commit();
-    cb.waitUntilCompleted();
-    assert_eq!(
-        cb.status(),
-        MTLCommandBufferStatus::Completed,
-        "{:?}",
-        cb.error()
-    );
+    let bound = p.bind(grid, &bindings).unwrap();
+    let resident = metal4::residency(device).unwrap();
+    resident.addAllocation(ProtocolObject::from_ref(&*dst));
+    bound.add_residency(&resident);
+    metal4::run(device, &resident, |cb| {
+        let encoder = cb.renderCommandEncoderWithDescriptor(&pass).unwrap();
+        encoder.setViewport(MTLViewport {
+            originX: 0.,
+            originY: 0.,
+            width: N as f64,
+            height: N as f64,
+            znear: 0.,
+            zfar: 1.,
+        });
+        encoder.setFrontFacingWinding(MTLWinding::Clockwise);
+        encoder.setCullMode(cull);
+        // The inputs meet the reflected layout, counts and storage extents,
+        // and stay alive through the synchronous submission.
+        unsafe { bound.draw(&encoder) }.unwrap();
+        encoder.endEncoding();
+        Ok(())
+    })
+    .unwrap();
     let mut pixels = vec![[0; 4]; N * N];
     let region = MTLRegion {
         origin: MTLOrigin { x: 0, y: 0, z: 0 },
@@ -652,13 +648,11 @@ fn draw_grid() {
         let p = load(&device, "grid-discard");
         assert!(!p.interface().rasterization);
         let report = buffer(&device, &[sentinel; 81]);
-        let pass = MTLRenderPassDescriptor::new();
+        let pass = MTL4RenderPassDescriptor::new();
         pass.setRenderTargetWidth(N);
         pass.setRenderTargetHeight(N);
-        pass.setDefaultRasterSampleCount(1);
-        let queue = device.newCommandQueue().unwrap();
-        let cb = queue.commandBuffer().unwrap();
-        let encoder = cb.renderCommandEncoderWithDescriptor(&pass).unwrap();
+        // One sample is always supported.
+        unsafe { pass.setDefaultRasterSampleCount(1) };
         let view = |offset, length| {
             BTreeMap::from([(
                 (1, 9),
@@ -669,22 +663,23 @@ fn draw_grid() {
                 },
             )])
         };
-        // Exactly eight groups write two distinct u32 words each.
-        unsafe {
-            assert!(p.draw(&encoder, [2; 3], &view(4, 64)).is_err());
-            assert!(p.draw(&encoder, [2; 3], &view(256, 72)).is_err());
-            p.draw(&encoder, [0, 1, 1], &BTreeMap::new()).unwrap();
-            p.draw(&encoder, [2; 3], &view(256, 64)).unwrap();
-        }
-        encoder.endEncoding();
-        cb.commit();
-        cb.waitUntilCompleted();
-        assert_eq!(
-            cb.status(),
-            MTLCommandBufferStatus::Completed,
-            "{:?}",
-            cb.error()
-        );
+        assert!(p.bind([2; 3], &view(4, 64)).is_err());
+        assert!(p.bind([2; 3], &view(256, 72)).is_err());
+        let empty = p.bind([0, 1, 1], &BTreeMap::new()).unwrap();
+        let bound = p.bind([2; 3], &view(256, 64)).unwrap();
+        let resident = metal4::residency(&device).unwrap();
+        bound.add_residency(&resident);
+        metal4::run(&device, &resident, |cb| {
+            let encoder = cb.renderCommandEncoderWithDescriptor(&pass).unwrap();
+            // Exactly eight groups write two distinct u32 words each.
+            unsafe {
+                empty.draw(&encoder).unwrap();
+                bound.draw(&encoder).unwrap();
+            }
+            encoder.endEncoding();
+            Ok(())
+        })
+        .unwrap();
         let words =
             unsafe { std::slice::from_raw_parts(report.contents().as_ptr().cast::<u32>(), 81) };
         assert_eq!(&words[..64], &[sentinel; 64]);

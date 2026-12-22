@@ -91,6 +91,9 @@ pub const VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO: u32 = 1_000_044_002;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: u32 = 1_000_071_004;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES: u32 = 1_000_168_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES: u32 = 1_000_196_000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES: u32 = 1_000_197_000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT: u32 = 1_000_391_000;
+pub const VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT: u32 = 1_000_391_001;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES: u32 = 1_000_207_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES: u32 = 1_000_207_001;
 pub const VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO: u32 = 1_000_207_002;
@@ -361,6 +364,8 @@ pub const VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR: u32 = 0x01;
 // Format feature flags
 pub const VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT: u32 = 0x0001;
 pub const VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT: u32 = 0x0002;
+pub const VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: u32 = 4;
+pub const VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: u32 = 5;
 pub const VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT: u32 = 0x0008;
 pub const VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT: u32 = 0x0010;
 pub const VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT: u32 = 0x0040;
@@ -938,6 +943,26 @@ pub struct VkImageCreateInfo {
     pub queue_family_index_count: u32,
     pub p_queue_family_indices: *const u32,
     pub initial_layout: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkBufferViewCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+    pub buffer: u64,
+    pub format: u32,
+    pub offset: VkDeviceSize,
+    pub range: VkDeviceSize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkImageViewMinLodCreateInfoEXT {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub min_lod: f32,
 }
 
 #[repr(C)]

@@ -19,7 +19,7 @@ pub mod heap;
 pub mod indirect;
 pub mod indirect_icb;
 pub mod linear;
-pub mod m41;
+pub use metal_core::m41;
 pub mod metalfx;
 pub mod nr;
 mod native;
@@ -62,12 +62,7 @@ pub(crate) fn env_canonical_or_alias(canonical: &str, alias: &str) -> Option<Str
         .or_else(|| std::env::var(alias).ok().filter(|v| !v.is_empty()))
 }
 
-/// Parse a boolean knob value (`"0"`, `"false"`, `"no"`, `"off"` => `false`; any
-/// other non-empty value => `true`), matching `port-manifest::knobs::get_bool`.
-pub(crate) fn parse_bool_knob(v: &str) -> bool {
-    let t = v.trim();
-    !t.is_empty() && !matches!(t.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
-}
+pub(crate) use metal_core::m41::parse_bool_knob;
 
 #[cfg(test)]
 pub(crate) fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {

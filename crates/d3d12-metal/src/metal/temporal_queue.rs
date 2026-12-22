@@ -1,10 +1,10 @@
 //! On Apple family 9, Metal 4 submits temporal MetalFX's Neural Engine request
 //! synchronously in preCommit. When async commit offload (`PORT_ASYNC_ML_COMMIT`
 //! or `PORT_ASYNC_COMMIT`) is enabled, keeping `MTL4FXTemporalScaler` inline on
-//! the queue's `CommitWorker` avoids cross-queue `MTLEvent` round-trips and
-//! classic `MTLCommandQueue` contention with Metal 4 passes. Only when async
-//! commit offload is disabled do we split onto a classic `MTLCommandQueue` so
-//! the caller thread does not block in preCommit.
+//! the queue's `CommitWorker` avoids cross-queue `MTLEvent` round-trips. Only when
+//! async commit offload is disabled do we split the pass onto a companion Metal 4
+//! queue, whose own thread encodes and commits it so that the caller does not block
+//! in preCommit.
 
 use super::metalfx::{RetainedTemporalInputs, TemporalScaler};
 use super::native::{self, WriteFeedback};
@@ -12,15 +12,17 @@ use super::queue::{GpuFeedbackHook, ListType, MtlCommandBuffer, MtlQueue};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, ffi, msg_send, AnyThread, DefinedClass};
-use objc2_foundation::NSObject;
+use objc2_foundation::{NSObject, NSString};
 use objc2_metal::*;
-use std::ptr::NonNull;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 
 pub(super) fn preferred() -> bool {
-    static USE_CLASSIC: OnceLock<bool> = OnceLock::new();
-    *USE_CLASSIC.get_or_init(|| {
+    static USE_COMPANION: OnceLock<bool> = OnceLock::new();
+    *USE_COMPANION.get_or_init(|| {
         cfg!(target_os = "macos")
             && !super::queue::async_ml_commit()
             && !super::queue::async_commit()
@@ -102,35 +104,121 @@ pub(super) fn single_load_point(cb: &MtlCommandBuffer) -> Option<Arc<native::ren
 /// therefore wait on each other's fences without blocking a shared MetalFX queue.
 #[derive(Default)]
 pub(super) struct TemporalQueue {
-    native: OnceLock<Companion>,
+    companion: OnceLock<Companion>,
 }
+
+/// One pass to encode, commit and signal on the companion thread.
+struct Job {
+    scaler: Arc<Mutex<TemporalScaler>>,
+    inputs: RetainedTemporalInputs,
+    input_ready: u64,
+    kind: ListType,
+    hook: Option<GpuFeedbackHook>,
+    writes: Option<WriteFeedback>,
+}
+
+// Retained Metal textures and fences can be used from any thread. The job moves
+// to the single companion thread and is only read there.
+unsafe impl Send for Job {}
 
 struct Companion {
-    q: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    event: Retained<ProtocolObject<dyn MTLEvent>>,
+    event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     next: AtomicU64,
+    jobs: Mutex<Option<Sender<Job>>>,
+    thread: Option<JoinHandle<()>>,
 }
 
-// Metal queues/events can be used across threads. The enclosing D3D queue
-// serializes submissions and its worker consumes them in FIFO order.
+// Metal events can be used across threads. The enclosing D3D queue serializes
+// submissions and the companion thread consumes them in FIFO order.
 unsafe impl Send for Companion {}
 unsafe impl Sync for Companion {}
+
+/// A command buffer and everything Metal 4 needs alive until `done` is signaled.
+struct InFlight {
+    cb: Retained<MtlCommandBuffer>,
+    allocator: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
+    job: Option<Job>,
+    done: u64,
+}
+
+struct Worker {
+    q: Retained<MtlQueue>,
+    event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    in_flight: VecDeque<InFlight>,
+}
+
+// The Metal objects are created on the submitting thread and then used only here.
+unsafe impl Send for Worker {}
+
+impl Worker {
+    /// Reuse the oldest recording once the GPU has finished with it.
+    fn recording(&mut self) -> Option<InFlight> {
+        if self.in_flight.front().is_some_and(|r| self.event.signaledValue() >= r.done) {
+            let mut r = self.in_flight.pop_front()?;
+            r.job = None;
+            r.allocator.reset();
+            return Some(r);
+        }
+        let d = super::device()?;
+        Some(InFlight {
+            cb: d.dev.newCommandBuffer()?,
+            allocator: d.dev.newCommandAllocator()?,
+            job: None,
+            done: 0,
+        })
+    }
+
+    fn run(mut self, jobs: Receiver<Job>) {
+        let event = self.event.clone();
+        let event = ProtocolObject::from_ref(&*event);
+        while let Ok(mut job) = jobs.recv() {
+            objc2::rc::autoreleasepool(|_| {
+                let (input_ready, output_ready) = (job.input_ready, job.input_ready + 1);
+                self.q.waitForEvent_value(event, input_ready);
+                if let Some(mut r) = self.recording() {
+                    r.cb.beginCommandBufferWithAllocator(&r.allocator);
+                    job.scaler.lock().unwrap().encode(&r.cb, &job.inputs.borrowed());
+                    r.cb.endCommandBuffer();
+                    let writes = job.writes.take().into_iter().collect();
+                    super::queue::commit_native(&self.q, &[&r.cb], job.kind, job.hook, writes, true);
+                    r.done = output_ready;
+                    r.job = Some(job);
+                    self.in_flight.push_back(r);
+                } else {
+                    // The D3D queue already waits for this value. Keep it running.
+                    log::error!(target: "d3d", "metalfx: could not allocate a companion command buffer");
+                }
+                self.q.signalEvent_value(event, output_ready);
+            });
+        }
+        // Inputs and allocators must outlive the GPU work that uses them.
+        if let Some(last) = self.in_flight.back() {
+            if !self.event.waitUntilSignaledValue_timeoutMS(last.done, 10_000) {
+                log::error!(target: "d3d", "metalfx: companion queue did not drain, leaking its recordings");
+                std::mem::forget(self.in_flight);
+            }
+        }
+    }
+}
 
 impl Companion {
     fn new() -> Self {
         let d = super::device().expect("Metal device for closed temporal command list");
-        let q = d
-            .dev
-            .newCommandQueue()
-            .expect("MetalFX command queue allocation");
-        q.setLabel(Some(&objc2_foundation::NSString::from_str(
-            "Temporal MetalFX",
-        )));
-        d.with_committed_residency(|| q.addResidencySet(&d.residency));
+        let q = d.dev.newMTL4CommandQueue().expect("MetalFX command queue allocation");
+        d.attach_residency(&q);
+        let event = d.dev.newSharedEvent().expect("MetalFX queue event allocation");
+        event.setLabel(Some(&NSString::from_str("Temporal MetalFX")));
+        let worker = Worker { q, event: event.clone(), in_flight: VecDeque::new() };
+        let (tx, rx) = channel();
+        let thread = std::thread::Builder::new()
+            .name("metalfx-companion".into())
+            .spawn(move || worker.run(rx))
+            .expect("spawn MetalFX companion thread");
         Self {
-            q,
-            event: d.dev.newEvent().expect("MetalFX queue event allocation"),
+            event,
             next: AtomicU64::new(1),
+            jobs: Mutex::new(Some(tx)),
+            thread: Some(thread),
         }
     }
 
@@ -143,53 +231,32 @@ impl Companion {
         writes: Option<WriteFeedback>,
     ) {
         let input_ready = self.next.fetch_add(2, Ordering::Relaxed);
-        let output_ready = input_ready + 1;
-        let cb = self
-            .q
-            .commandBuffer()
-            .expect("MetalFX command buffer allocation");
-        cb.encodeWaitForEvent_value(&self.event, input_ready);
-        pass.scaler
-            .lock()
-            .unwrap()
-            .encode_object((&*cb).as_ref(), &pass.inputs.borrowed());
-        cb.encodeSignalEvent_value(&self.event, output_ready);
-        if hook.is_some() || writes.is_some() {
-            if let Some(write) = &writes {
-                write.committing(1);
-            }
-            let committed = super::queue::now_uptime_ns();
-            let handler =
-                block2::RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                    let cb = unsafe { cb.as_ref() };
-                    if let Some(writes) = &writes {
-                        writes.completed(cb.status() == MTLCommandBufferStatus::Completed && cb.error().is_none());
-                    }
-                    if let Some(hook) = hook {
-                        hook(
-                            kind as u32,
-                            1,
-                            committed,
-                            (cb.GPUStartTime() * 1e9) as u64,
-                            (cb.GPUEndTime() * 1e9) as u64,
-                        );
-                    }
-                });
-            unsafe { cb.addCompletedHandler(&*handler as *const _ as *mut _) };
+        let event = ProtocolObject::from_ref(&*self.event);
+        q.signalEvent_value(event, input_ready);
+        let job = Job {
+            scaler: Arc::clone(&pass.scaler),
+            inputs: pass.inputs.borrowed().retained(),
+            input_ready,
+            kind,
+            hook,
+            writes,
+        };
+        let sent = self.jobs.lock().unwrap().as_ref().is_some_and(|tx| tx.send(job).is_ok());
+        if sent {
+            q.waitForEvent_value(event, input_ready + 1);
+        } else {
+            log::error!(target: "d3d", "metalfx: companion thread is gone, skipping a temporal pass");
         }
-        q.signalEvent_value(&self.event, input_ready);
-        // Serialize driver residency-set access with additions/removals just as
-        // for the native Metal 4 segments on either side of this pass.
-        super::device()
-            .unwrap()
-            .with_committed_residency(|| {
-                #[cfg(target_os = "ios")]
-                let _submission = crate::lifecycle::enter();
-                cb.commit();
-                #[cfg(target_os = "ios")]
-                cb.waitUntilScheduled();
-            });
-        q.waitForEvent_value(&self.event, output_ready);
+    }
+}
+
+impl Drop for Companion {
+    fn drop(&mut self) {
+        // Closing the channel ends the worker once it has committed every pass.
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -208,7 +275,7 @@ impl TemporalQueue {
         let mut start = 0;
         for (i, cb) in cbs.iter().enumerate() {
             if let Some(recording) = recording(cb) {
-                let companion = self.native.get_or_init(Companion::new);
+                let companion = self.companion.get_or_init(Companion::new);
                 // One vote for the prefix, one for each companion and
                 // one for each continuation. Other lists in the prefix
                 // retain their independent, single-commit feedback.

@@ -66,8 +66,11 @@ fn load(device: &Device, dir: &Path) -> (Interface, Library) {
     (Interface::parse(interface).unwrap(), library)
 }
 
-fn function(lib: &Library, name: &str) -> Retained<Obj<dyn MTLFunction>> {
-    lib.newFunctionWithName(&NSString::from_str(name)).unwrap()
+fn function(lib: &Library, name: &str) -> Retained<MTL4LibraryFunctionDescriptor> {
+    let f = MTL4LibraryFunctionDescriptor::new();
+    f.setLibrary(Some(lib));
+    f.setName(Some(&NSString::from_str(name)));
+    f
 }
 
 pub struct Pipeline<'a> {
@@ -75,6 +78,7 @@ pub struct Pipeline<'a> {
     pub abi: Interface,
     control: Retained<Obj<dyn MTLComputePipelineState>>,
     evaluation: Retained<Obj<dyn MTLRenderPipelineState>>,
+    channel: Retained<Obj<dyn MTL4ArgumentTable>>,
     fragment: Option<fragment::Fragment>,
 }
 
@@ -231,24 +235,31 @@ impl<'a> Pipeline<'a> {
             &serde_json::to_value(&abi).unwrap()
         )
         .is_err());
-        let control = device
-            .newComputePipelineStateWithFunction_error(&function(&c, &functions[0].name))
+        let compiler = device
+            .newCompilerWithDescriptor_error(&MTL4CompilerDescriptor::new())
             .unwrap();
-        let desc = MTLRenderPipelineDescriptor::new();
-        desc.setVertexFunction(Some(&function(&e, &functions[1].name)));
-        desc.setFragmentFunction(Some(&function(&observer, "observe")));
-        tess::configure_render(&desc, &abi.draw(1, 1).unwrap());
+        let desc = MTL4ComputePipelineDescriptor::new();
+        desc.setComputeFunctionDescriptor(Some(&function(&c, &functions[0].name)));
+        let control = compiler
+            .newComputePipelineStateWithDescriptor_compilerTaskOptions_error(&desc, None)
+            .unwrap();
+        let desc = MTL4MeshRenderPipelineDescriptor::new();
+        tess::configure_mesh(&desc, &e, abi.evaluation.as_ref().unwrap());
+        desc.setFragmentFunctionDescriptor(Some(&function(&observer, "observe")));
         unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) }
             .setPixelFormat(MTLPixelFormat::RGBA32Float);
-        let evaluation = device
-            .newRenderPipelineStateWithDescriptor_error(&desc)
+        let evaluation = compiler
+            .newRenderPipelineStateWithDescriptor_compilerTaskOptions_error(&desc, None)
             .unwrap();
-        let fragment = (name == TERRAIN).then(|| fragment::Fragment::load(device, &dir, &desc));
+        let fragment =
+            (name == TERRAIN).then(|| fragment::Fragment::load(device, &compiler, &dir, &desc));
+        let channel = metal4::table(device, 1, 0, 0).unwrap();
         Self {
             device,
             abi,
             control,
             evaluation,
+            channel,
             fragment,
         }
     }
@@ -328,17 +339,6 @@ impl<'a> Pipeline<'a> {
                 .is_err());
         }
         let bound = bind(buffers).unwrap();
-        let queue = d.newCommandQueue().unwrap();
-        let cb = queue.commandBuffer().unwrap();
-        let enc = cb.computeCommandEncoder().unwrap();
-        enc.setComputePipelineState(&self.control);
-        // Exact linked pipelines, live shared allocations and tracked
-        // hazards between encoders. Wait for completion before CPU access.
-        unsafe {
-            bound.dispatch(&enc);
-        }
-        enc.endEncoding();
-
         let eval = self.abi.evaluation.as_ref().unwrap();
         let channels = eval
             .outputs
@@ -349,44 +349,67 @@ impl<'a> Pipeline<'a> {
             })
             .max()
             .unwrap_or(0);
-        let mut targets = vec![];
-        for channel in 0..=channels + u32::from(self.fragment.is_some()) {
-            let target = texture(d, N, MTLTextureUsage::RenderTarget);
-            let pass = MTLRenderPassDescriptor::new();
-            let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-            color.setTexture(Some(&target));
-            color.setClearColor(MTLClearColor {
-                red: CLEAR as f64,
-                green: CLEAR as f64,
-                blue: CLEAR as f64,
-                alpha: CLEAR as f64,
-            });
-            color.setLoadAction(MTLLoadAction::Clear);
-            color.setStoreAction(MTLStoreAction::Store);
-            let enc = cb.renderCommandEncoderWithDescriptor(&pass).unwrap();
-            enc.setFrontFacingWinding(MTLWinding::Clockwise);
-            if channel > channels {
-                self.fragment.as_ref().unwrap().bind(d, &enc, &resources);
-            } else {
-                enc.setRenderPipelineState(&self.evaluation);
-                unsafe {
-                    enc.setFragmentBytes_length_atIndex(NonNull::from(&channel).cast(), 4, 0);
-                }
-            }
-            unsafe {
-                bound.draw(&enc);
-            }
-            enc.endEncoding();
-            targets.push(target);
+        let resident = metal4::residency(d).unwrap();
+        bound.add_residency(&resident);
+        let count = channels + 1 + u32::from(self.fragment.is_some());
+        let selectors = buffer(d, &(0..count).collect::<Vec<_>>());
+        resident.addAllocation(Obj::from_ref(&*selectors));
+        let _sampler = self.fragment.as_ref().map(|f| f.bind(d, &resident, &resources));
+        let targets: Vec<_> = (0..count)
+            .map(|_| texture(d, N, MTLTextureUsage::RenderTarget))
+            .collect();
+        for t in &targets {
+            resident.addAllocation(Obj::from_ref(&**t));
         }
-        cb.commit();
-        cb.waitUntilCompleted();
-        assert_eq!(
-            cb.status(),
-            MTLCommandBufferStatus::Completed,
-            "{:?}",
-            cb.error()
-        );
+        metal4::run(d, &resident, |cb| {
+            // Exact linked pipelines and live shared allocations.
+            let enc = cb.computeCommandEncoder().unwrap();
+            enc.setComputePipelineState(&self.control);
+            unsafe { bound.dispatch(&enc) };
+            enc.endEncoding();
+            for (channel, target) in targets.iter().enumerate() {
+                let pass = MTL4RenderPassDescriptor::new();
+                let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+                color.setTexture(Some(target));
+                color.setClearColor(MTLClearColor {
+                    red: CLEAR as f64,
+                    green: CLEAR as f64,
+                    blue: CLEAR as f64,
+                    alpha: CLEAR as f64,
+                });
+                color.setLoadAction(MTLLoadAction::Clear);
+                color.setStoreAction(MTLStoreAction::Store);
+                let enc = cb.renderCommandEncoderWithDescriptor(&pass).unwrap();
+                enc.barrierAfterQueueStages_beforeStages_visibilityOptions(
+                    MTLStages::Dispatch,
+                    MTLStages::Object | MTLStages::Mesh,
+                    MTL4VisibilityOptions::Device,
+                );
+                enc.setViewport(MTLViewport {
+                    originX: 0.,
+                    originY: 0.,
+                    width: N as f64,
+                    height: N as f64,
+                    znear: 0.,
+                    zfar: 1.,
+                });
+                enc.setFrontFacingWinding(MTLWinding::Clockwise);
+                if channel as u32 > channels {
+                    self.fragment.as_ref().unwrap().select(&enc);
+                } else {
+                    enc.setRenderPipelineState(&self.evaluation);
+                    unsafe {
+                        self.channel
+                            .setAddress_atIndex(selectors.gpuAddress() + 4 * channel as u64, 0);
+                    }
+                    enc.setArgumentTable_atStages(&self.channel, MTLRenderStages::Fragment);
+                }
+                unsafe { bound.draw(&enc) };
+                enc.endEncoding();
+            }
+            Ok(())
+        })
+        .unwrap();
         let pixels = targets
             .iter()
             .map(|t| {

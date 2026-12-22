@@ -1,4 +1,4 @@
-# Vulkan tessellation on a Metal patch host
+# Vulkan tessellation on a Metal 4 host
 
 `dxil_metal::vulkan_shader::program::tessellation` translates one control
 module, one evaluation module, or the ordered pair `[control, evaluation]`.
@@ -8,7 +8,7 @@ raw bits of a 32-bit integer, float or boolean (0 or 1). Omitted constants
 use their declared defaults. V1 refuses duplicate and unresolved IDs.
 
 The result needs a host that assembles the previous vertex stage's outputs,
-dispatches control, then submits a Metal patch draw. The stock MoltenVK
+dispatches control, then draws one object threadgroup per patch. The stock MoltenVK
 module bridge cannot consume this ABI. This backend changes no Vulkan
 runtime defaults. A successful stage link covers only that stage. Even a
 linked pair still needs the caller's preceding vertex processing, resources,
@@ -22,19 +22,18 @@ specialization. The shared Naga importer validates and emits the arithmetic,
 control flow, calls, uniform reads and explicit-LOD texture operations.
 Internally it sees a parameterless body with the stage interface detached.
 Its entry becomes an ordinary helper. The only exports are the actual
-control kernel and/or evaluation patch vertex function.
+control kernel and/or evaluation object and mesh functions.
 
 * Standalone `tessellation::translate` covers `triangles`, `quads`, and
   `isolines` patch lists with `equal_spacing`, `fractional_even_spacing`, and
   `fractional_odd_spacing`, either winding (optional for `isolines`), optional
   `PointMode`, upper-left domain origin, and a positive-height Vulkan viewport.
-  (The Metal 3 `link` probe rejects `isolines` and `PointMode` because
-  `MTLPatchType` omits them; `isolines` exports `pf_tess_evaluate_cs_*` plus
-  `pf_tess_fetch_*` for pure Metal 4 compute execution.) The domain,
+  The domain,
   winding, spacing and output count may be split between modules. Repeated
   modes must agree. A standalone control export needs `OutputVertices`.
   A standalone evaluation export needs its domain. Pairing closes any other
-  open modes. See the [Vulkan tessellation rules](https://docs.vulkan.org/spec/latest/chapters/tessellation.html).
+  open modes, except that `PointMode` must be known when evaluation is exported
+  because it selects the mesh topology. See the [Vulkan tessellation rules](https://docs.vulkan.org/spec/latest/chapters/tessellation.html).
 * Active user fields are whole locations containing one to four f32
   components. A consumer needs a producer with the same semantic and width.
   The array dimension belongs to the patch. Positions may be direct or in
@@ -78,20 +77,19 @@ Keep the emitted `functions`, `interface` and offline library together under
 the exporter’s integrity checks. Compile the single MSL translation unit
 with the project's explicit `MetalToolchain` target (MSL 4.0, safe math,
 contraction off). There are no Metal function constants. Replay uses
-`program::load_library` and `tessellation::link` on Apple GPU family 7 or
-later. No source compiler runs at link time. Metal still creates device
-pipeline states.
+`program::load_library` and `tessellation::link` on a Metal 4 device of Apple
+GPU family 7 or later. No source compiler runs at link time. Metal still creates
+device pipeline states.
 
-The `vulkan-tessellation/v1` JSON object contains fixed host facts in `abi`
+The `vulkan-tessellation/v2` JSON object contains fixed host facts in `abi`
 and optional `control` and `evaluation` layouts. Each includes the SHA-256 of
 the original little-endian words, entry, effective compile-time modes,
 resolved specialization bits, active inputs, outputs and final resources.
 A symbol incorporates its stage layout. `Interface::parse` validates the
-schema. `link` checks names, function kinds, device and patch type. It
-creates the compute pipeline and checks its limits when control is present.
-For evaluation it creates a rasterizing, depth-only `Depth32Float` render
-pipeline, one sample, with the real vertex function. An open winding gets
-both link checks. The probe supplies no fragment function.
+schema. `link` checks names, function kinds and device. It creates the
+compute pipeline and checks its limits when control is present. For evaluation
+it creates a mesh pipeline without a fragment. Winding and spacing are draw
+state, so one link covers both.
 
 1. Use a paired interface or `Interface::pair` on two independently linked
    exports. Call `draw(patch_count, input_points)` to validate dimensions
@@ -117,33 +115,38 @@ both link checks. The probe supplies no fragment function.
    unorm8, unorm16, float16 and filterable float32, plus BGRA8 unorm and
    RGBA8/BGRA8 sRGB. The caller owns source contents, lifetime, residency,
    hidden heap aliases and synchronization.
-5. Select the linked control pipeline and call `BoundDraw::dispatch`. Use
-   one 1D threadgroup per patch and `threads_per_patch` threads. Make its
-   writes visible to the vertex stage and fixed-function tessellator. The
-   tests use tracked resources and successive encoders in one command buffer.
-6. Use `configure_render(&descriptor, &draw)` on the real render descriptor.
-   Select the evaluation function, no vertex descriptor, a matching
-   fragment if needed, and compatible attachment formats and sample count.
-   Outputs are position and `user(locN)` floats for ordinary perspective
-   center inputs. Evaluation negates clip Y. With this domain and viewport,
-   CW source generation uses counterclockwise Metal generation and vice
-   versa. Set the original front face, culling and remaining raster state.
-   Bind fragment arguments independently. Call `BoundDraw::draw` on the
-   active render encoder. It submits non-indexed patches, start zero, one
-   instance at base zero. See [Apple's Metal tessellation guide](https://developer.apple.com/library/archive/documentation/Miscellaneous/Conceptual/MetalProgrammingGuide/Tessellation/Tessellation.html).
+5. Call `BoundDraw::add_residency`, select the linked control pipeline and call
+   `BoundDraw::dispatch`. It uses one 1D threadgroup per patch and
+   `threads_per_patch` threads. Make its writes visible to the object and mesh
+   stages with a queue barrier.
+6. Use `configure_mesh(&descriptor, &library, &evaluation)` on the real
+   `MTL4MeshRenderPipelineDescriptor`, then add a matching fragment if needed and
+   compatible attachment formats and sample count. Outputs are position and
+   `user(locN)` floats for ordinary perspective center inputs. The mesh function
+   negates clip Y. Set the original front face, culling and remaining raster
+   state. Bind fragment arguments independently. Call `BoundDraw::draw` on the
+   active render encoder.
+
+The object function counts a patch's primitives and launches one mesh
+threadgroup per `StageLayout::meshlets().primitives` of them. Each mesh
+threadgroup generates only its share, in the same order as the compute
+subdivision, and evaluates a vertex shared by neighboring primitives once.
+`translate_pipeline` (used by `vulkan-metal`) also moves the vertex and control
+stages into the object function and passes the patch record in the payload.
 
 ### Buffer layout for other hosts
 
 | Metal buffer | Contents | Access |
 | --- | --- | --- |
-| 0 | Five little-endian u32 words from `Draw::state` | Both stages read |
+| 0 | Eight little-endian u32 words from `Draw::state` | All functions read |
 | 1 | Assembled input point records | Control reads |
-| 2 | Patch records in primitive order | Control writes, evaluation reads |
-| 3 | Packed half levels, also bound as the tessellation factor buffer | Control writes, hardware reads |
+| 2 | Patch records in primitive order | Control writes, mesh reads |
+| 3 | Packed half levels | Control writes, object reads |
 | 4..30 | Original uniform and push arguments | Per-stage reads |
 
-The five words are input points, output points, output point width, patch
-header width and edge count (3 or 4). Widths count 16-byte float4 slots.
+The words are input points, output points, output point width, patch header
+width, edge count (2, 3 or 4), clockwise winding (0 or 1), spacing (0 equal,
+1 fractional even, 2 fractional odd) and a reserved zero. Widths count 16-byte float4 slots.
 Use the first `components` lanes of each field. Ignore unused lanes and
 holes. In any point record, slot zero holds position and slot `1+n` holds
 location n. Use one past the highest producer slot, minimum one. Input
@@ -153,8 +156,7 @@ two inner levels at slot one, and patch location n at `2+n`. Its width is
 one past the highest slot, minimum two. Append `output_points` point
 records immediately after each header.
 
-The separate hardware buffer uses per-patch stepping, no scaling and zero
-instance stride. Triangles use outer 0..2 and inner 0 (8 bytes). Quads
+The separate level buffer has one packed record per patch. Triangles use outer 0..2 and inner 0 (8 bytes). Quads
 use outer 0..3 then inner 0..1 (12 bytes). Nonpositive and NaN relevant
 outer levels discard the patch. Positive levels clamp to 1..64 and round
 up **before** converting to half. A unit inner level on an otherwise
@@ -245,7 +247,7 @@ need separate evidence.
 * Both replay modes draw the same inputs. One uses the grouped library and
   one combines the two independent exports. A separate observer fragment
   reads depth, face and real varyings. Tests also inspect the raw patch
-  records and hardware levels. The GLSL terrain path additionally links its
+  records and packed levels. The GLSL terrain path additionally links its
   original fragment from the ordinary translator with its reflected texture
   and sampler slots. The CPU predicts the lit, fogged center color and the
   frustum rejection case must leave the render target clear.
