@@ -2674,7 +2674,7 @@ pub const KNOBS: &[KnobSpec] = &[
         aliases: &["AW2_ENABLE_NVAPI"],
         kind: KnobType::Bool,
         default: "0",
-        description: "Expose nvapi64.dll stub/bridge instead of reporting unsupported.",
+        description: "Expose nvapi64.dll bridge instead of reporting unsupported (also enabled automatically when PORT_GPU_VENDOR=nvidia unless explicitly set to 0).",
         affects_aot_key: false,
         crates: &["win32-rt"],
     },

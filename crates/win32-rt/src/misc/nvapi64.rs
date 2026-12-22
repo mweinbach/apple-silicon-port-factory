@@ -32,7 +32,13 @@ const NVAPI_OK: i32 = 0;
 const NVAPI_ERROR: i32 = -1;
 const NVAPI_INVALID_ARGUMENT: i32 = -5;
 const NVAPI_NVIDIA_DEVICE_NOT_FOUND: i32 = -6;
+const NVAPI_END_ENUMERATION: i32 = -7;
+const NVAPI_INVALID_HANDLE: i32 = -8;
 const NVAPI_INCOMPATIBLE_STRUCT_VERSION: i32 = -9;
+const NVAPI_INVALID_POINTER: i32 = -14;
+const NVAPI_EXPECTED_LOGICAL_GPU_HANDLE: i32 = -100;
+const NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE: i32 = -101;
+const NVAPI_EXPECTED_DISPLAY_HANDLE: i32 = -102;
 const NVAPI_STEREO_NOT_INITIALIZED: i32 = -140;
 const NVAPI_STEREO_NOT_ENABLED: i32 = -144;
 const NVAPI_STEREO_INVALID_DEVICE_INTERFACE: i32 = -146;
@@ -43,10 +49,13 @@ const NVAPI_EXECUTABLE_NOT_FOUND: i32 = -166;
 const NVAPI_MOSAIC_NOT_ACTIVE: i32 = -176;
 const NVAPI_INVALID_DISPLAY_ID: i32 = -187;
 
+const NVAPI_SHORT_STRING_MAX: usize = 64;
+
 const FAKE_PHYS_GPU: usize = 0x10DE_0001;
 const FAKE_LOG_GPU: usize = 0x10DE_1001;
 const FAKE_DRS_SESSION: usize = 0x10DE_2001;
 const FAKE_DRS_PROFILE: usize = 0x10DE_2002;
+const FAKE_DISPLAY_HANDLE_BASE: usize = 0x10DE_3000;
 
 /// Synthetic `HMODULE` returned by `GetModuleHandleExW(FROM_ADDRESS)` during
 /// scoped calls into an NGX snippet DLL (`nvngx_dlssg.dll`) whose caller
@@ -147,16 +156,19 @@ const ID_NVAPI_D3D12_GET_GRAPHICS_CAPS: u32 = 0x01E8_7354;
 
 // NVIDIA Reflex Low Latency IDs
 pub const ID_NVAPI_D3D_SET_SLEEP_MODE: u32 = 0xAC1C_A9E0;
+const ID_NVAPI_D3D_GET_SLEEP_STATUS: u32 = 0xAEF9_6CA1;
 pub const ID_NVAPI_D3D_SLEEP: u32 = 0x852C_D1D2;
 pub const ID_NVAPI_D3D_GET_LATENCY: u32 = 0x1A58_7F9C;
 pub const ID_NVAPI_D3D_SET_LATENCY_MARKER: u32 = 0xD998_4C05;
 pub const ID_NVAPI_D3D12_SET_ASYNC_FRAME_MARKER: u32 = 0x13C9_8F73;
 
-// D3D12 Shader Extension / Raytracing Validation IDs
+// D3D11/D3D12 Shader Extension & Raytracing Validation IDs
+const ID_NVAPI_D3D11_IS_NV_SHADER_EXTN_OPCODE_SUPPORTED: u32 = 0x5F68_DA40;
+const ID_NVAPI_D3D_QUERY_MODIFIED_W_SUPPORT: u32 = 0xCBF9_F4F5;
 pub const ID_NVAPI_D3D12_IS_NV_SHADER_EXTN_OPCODE_SUPPORTED: u32 = 0x3DFA_CEC8;
 pub const ID_NVAPI_D3D12_SET_NV_SHADER_EXTN_SLOT_SPACE: u32 = 0xAC2D_FEB5;
-pub const ID_NVAPI_D3D12_SET_NV_SHADER_EXTN_SLOT_SPACE_LOCAL_THREAD: u32 = 0x096E_836E;
-pub const ID_NVAPI_D3D12_GET_RAYTRACING_CAPS: u32 = 0x84C7_2246;
+pub const ID_NVAPI_D3D12_SET_NV_SHADER_EXTN_SLOT_SPACE_LOCAL_THREAD: u32 = 0x43D8_67C0;
+pub const ID_NVAPI_D3D12_GET_RAYTRACING_CAPS: u32 = 0x85A6_C2A0;
 
 // D3D12 Cubin / CUDA Interop IDs (`nvapi.h`)
 const ID_NVAPI_D3D12_CREATE_CUBIN_EX_V2: u32 = 0x299F_5FDC;
@@ -173,6 +185,11 @@ const ID_NVAPI_D3D12_IS_FATBIN_PTX_SUPPORTED: u32 = 0x70C0_7832;
 const ID_NVAPI_D3D12_CAPTURE_UAV_INFO: u32 = 0x6E5E_A9DB;
 
 // Display & Mosaic / Surround (`nvapi.h`, `nvapi_lite_surround.h`)
+const ID_NVAPI_ENUM_NVIDIA_DISPLAY_HANDLE: u32 = 0x9ABD_D40D;
+const ID_NVAPI_GET_ASSOCIATED_NVIDIA_DISPLAY_NAME: u32 = 0x22A7_8B05;
+const ID_NVAPI_GET_ASSOCIATED_NVIDIA_DISPLAY_HANDLE: u32 = 0x35C2_9134;
+const ID_NVAPI_GET_ASSOCIATED_DISPLAY_OUTPUT_ID: u32 = 0xD995_937E;
+const ID_NVAPI_GET_PHYSICAL_GPUS_FROM_DISPLAY: u32 = 0x34EF_9506;
 const ID_NVAPI_DISP_GET_GDI_PRIMARY_DISPLAY_ID: u32 = 0x1E9D_8A31;
 const ID_NVAPI_DISP_GET_DISPLAY_ID_BY_DISPLAY_NAME: u32 = 0xAE45_7190;
 const ID_NVAPI_MOSAIC_GET_DISPLAY_VIEWPORTS_BY_RESOLUTION: u32 = 0xDC6D_C8D3;
@@ -185,6 +202,7 @@ const ID_NVAPI_STEREO_IS_ENABLED: u32 = 0x348F_F8E1;
 // DRS (Driver Settings) IDs — default-only (no driver profile overrides)
 const ID_NVAPI_DRS_CREATE_SESSION: u32 = 0x0694_D52E;
 const ID_NVAPI_DRS_LOAD_SETTINGS: u32 = 0x375D_BD6B;
+const ID_NVAPI_DRS_FIND_PROFILE_BY_NAME: u32 = 0x7E4A_9A0B;
 const ID_NVAPI_DRS_GET_BASE_PROFILE: u32 = 0xDA84_66A0;
 const ID_NVAPI_DRS_DESTROY_SESSION: u32 = 0xDAD9_CFF8;
 const ID_NVAPI_DRS_FIND_APP_BY_NAME: u32 = 0xEEE5_66B2;
@@ -254,12 +272,15 @@ fn nvapi_status_message(status: i32) -> &'static [u8] {
         -4 => b"NVAPI_API_NOT_INITIALIZED\0",
         NVAPI_INVALID_ARGUMENT => b"NVAPI_INVALID_ARGUMENT\0",
         NVAPI_NVIDIA_DEVICE_NOT_FOUND => b"NVAPI_NVIDIA_DEVICE_NOT_FOUND\0",
-        -7 => b"NVAPI_END_ENUMERATION\0",
-        -8 => b"NVAPI_INVALID_HANDLE\0",
+        NVAPI_END_ENUMERATION => b"NVAPI_END_ENUMERATION\0",
+        NVAPI_INVALID_HANDLE => b"NVAPI_INVALID_HANDLE\0",
         NVAPI_INCOMPATIBLE_STRUCT_VERSION => b"NVAPI_INCOMPATIBLE_STRUCT_VERSION\0",
         -10 => b"NVAPI_HANDLE_INVALIDATED\0",
         -11 => b"NVAPI_OPENGL_CONTEXT_NOT_CURRENT\0",
-        -14 => b"NVAPI_INVALID_POINTER\0",
+        NVAPI_INVALID_POINTER => b"NVAPI_INVALID_POINTER\0",
+        NVAPI_EXPECTED_LOGICAL_GPU_HANDLE => b"NVAPI_EXPECTED_LOGICAL_GPU_HANDLE\0",
+        NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE => b"NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE\0",
+        NVAPI_EXPECTED_DISPLAY_HANDLE => b"NVAPI_EXPECTED_DISPLAY_HANDLE\0",
         -104 => b"NVAPI_NOT_SUPPORTED\0",
         NVAPI_STEREO_NOT_INITIALIZED => b"NVAPI_STEREO_NOT_INITIALIZED\0",
         NVAPI_STEREO_NOT_ENABLED => b"NVAPI_STEREO_NOT_ENABLED\0",
@@ -294,6 +315,15 @@ pub extern "win64" fn NvAPI_GetInterfaceVersionString(desc_out: *mut u8) -> i32 
     NVAPI_OK
 }
 
+unsafe fn write_short_string(dst: *mut u8, s: &str) {
+    let mut len = s.len().min(NVAPI_SHORT_STRING_MAX - 1);
+    while len > 0 && !s.is_char_boundary(len) {
+        len -= 1;
+    }
+    std::ptr::copy_nonoverlapping(s.as_ptr(), dst, len);
+    std::ptr::write(dst.add(len), 0);
+}
+
 pub extern "win64" fn NvAPI_EnumPhysicalGPUs(
     handles_out: *mut usize,
     count_out: *mut u32,
@@ -304,6 +334,18 @@ pub extern "win64" fn NvAPI_EnumPhysicalGPUs(
     if !count_out.is_null() {
         unsafe { std::ptr::write_unaligned(count_out, 1) };
     }
+    NVAPI_OK
+}
+
+unsafe extern "win64" fn nvapi_enum_logical_gpus(
+    handles_out: *mut usize,
+    count_out: *mut u32,
+) -> i32 {
+    if handles_out.is_null() || count_out.is_null() {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    std::ptr::write_unaligned(handles_out, FAKE_LOG_GPU);
+    std::ptr::write_unaligned(count_out, 1);
     NVAPI_OK
 }
 
@@ -347,41 +389,96 @@ unsafe extern "win64" fn nvapi_gpu_get_logical_gpu_info(
     NVAPI_OK
 }
 
-pub extern "win64" fn NvAPI_GPU_GetFullName(_gpu_handle: usize, name_out: *mut u8) -> i32 {
-    if !name_out.is_null() {
-        let name = b"Apple Silicon GPU (NVAPI Metal Bridge)\0";
-        unsafe {
-            std::ptr::copy_nonoverlapping(name.as_ptr(), name_out, name.len());
+// `NV_DISPLAY_DRIVER_MEMORY_INFO_V1/V2/V3` (`nvapi_lite_common.h`).
+const NV_DISPLAY_DRIVER_MEMORY_INFO_VER_1: u32 = (1 << 16) | 20;
+const NV_DISPLAY_DRIVER_MEMORY_INFO_VER_2: u32 = (2 << 16) | 24;
+const NV_DISPLAY_DRIVER_MEMORY_INFO_VER_3: u32 = (3 << 16) | 32;
+
+// `NV_GPU_ARCH_INFO_V1/V2` (`nvapi.h`).
+const NV_GPU_ARCH_INFO_VER_1: u32 = (1 << 16) | 16;
+const NV_GPU_ARCH_INFO_VER_2: u32 = (2 << 16) | 16;
+
+// `NV_GET_CURRENT_SLI_STATE_V1/V2` (`nvapi_lite_sli.h` — V2 intentionally keeps version tag 1).
+const NV_GET_CURRENT_SLI_STATE_VER1: u32 = (1 << 16) | 28;
+const NV_GET_CURRENT_SLI_STATE_VER2: u32 = (1 << 16) | 32;
+
+pub extern "win64" fn NvAPI_GPU_GetFullName(gpu_handle: usize, name_out: *mut u8) -> i32 {
+    if name_out.is_null() {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    if gpu_handle != FAKE_PHYS_GPU {
+        return NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE;
+    }
+    let name = crate::d3d12::mtl::device()
+        .map(|d| d.name.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Apple Silicon GPU (NVAPI Metal Bridge)");
+    unsafe { write_short_string(name_out, name) };
+    NVAPI_OK
+}
+
+pub extern "win64" fn NvAPI_GPU_GetMemoryInfo(gpu_handle: usize, mem_info: *mut u32) -> i32 {
+    if mem_info.is_null() {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    if gpu_handle != FAKE_PHYS_GPU {
+        return NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE;
+    }
+    let ver = unsafe { std::ptr::read_unaligned(mem_info) };
+    if !matches!(
+        ver,
+        NV_DISPLAY_DRIVER_MEMORY_INFO_VER_1
+            | NV_DISPLAY_DRIVER_MEMORY_INFO_VER_2
+            | NV_DISPLAY_DRIVER_MEMORY_INFO_VER_3
+    ) {
+        return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+    }
+    let (vram_bytes, avail_bytes, cur_avail_bytes) = match crate::d3d12::mtl::device() {
+        Some(d) => {
+            let vram = d.reported_vram();
+            let (budget, used) = d.dynamic_vram_budget();
+            let avail = budget.min(vram);
+            (vram, avail, avail.saturating_sub(used))
+        }
+        None => (0, 0, 0),
+    };
+    let shared_bytes = crate::d3d12::mtl::physical_memory().saturating_sub(vram_bytes);
+    let to_kb = |b: u64| (b / 1024).min(u32::MAX as u64) as u32;
+    unsafe {
+        std::ptr::write_unaligned(mem_info.add(1), to_kb(vram_bytes));
+        std::ptr::write_unaligned(mem_info.add(2), to_kb(avail_bytes));
+        std::ptr::write_unaligned(mem_info.add(3), 0); // systemVideoMemory
+        std::ptr::write_unaligned(mem_info.add(4), to_kb(shared_bytes));
+        if ver != NV_DISPLAY_DRIVER_MEMORY_INFO_VER_1 {
+            std::ptr::write_unaligned(mem_info.add(5), to_kb(cur_avail_bytes));
+        }
+        if ver == NV_DISPLAY_DRIVER_MEMORY_INFO_VER_3 {
+            std::ptr::write_unaligned(mem_info.add(6), 0); // dedicatedVideoMemoryEvictionsSize
+            std::ptr::write_unaligned(mem_info.add(7), 0); // dedicatedVideoMemoryEvictionCount
         }
     }
     NVAPI_OK
 }
 
-pub extern "win64" fn NvAPI_GPU_GetMemoryInfo(_gpu_handle: usize, mem_info: *mut u32) -> i32 {
-    if !mem_info.is_null() {
-        let vram_kb: u32 = 24 * 1024 * 1024;
-        unsafe {
-            std::ptr::write_unaligned(mem_info.add(1), vram_kb);
-            std::ptr::write_unaligned(mem_info.add(2), vram_kb);
-            std::ptr::write_unaligned(mem_info.add(3), vram_kb);
-            std::ptr::write_unaligned(mem_info.add(4), vram_kb);
-            std::ptr::write_unaligned(mem_info.add(5), vram_kb);
-        }
+pub extern "win64" fn NvAPI_GPU_GetArchInfo(gpu_handle: usize, arch_info: *mut u32) -> i32 {
+    if arch_info.is_null() {
+        return NVAPI_INVALID_ARGUMENT;
     }
-    NVAPI_OK
-}
-
-pub extern "win64" fn NvAPI_GPU_GetArchInfo(_gpu_handle: usize, arch_info: *mut u32) -> i32 {
-    if !arch_info.is_null() {
-        // Inside `nvngx_dlssg.dll`, report Blackwell (`0x1b0`) so 2x-4x Multi
-        // Frame Generation and fatbin PTX paths are unlocked; keep Ada (`0x190`)
-        // for general callers.
-        let arch = if in_dlssg_call() { 0x0000_01B0 } else { 0x0000_0190 };
-        unsafe {
-            std::ptr::write_unaligned(arch_info.add(1), arch);
-            std::ptr::write_unaligned(arch_info.add(2), 0x0000_0002);
-            std::ptr::write_unaligned(arch_info.add(3), 0x0000_0000);
-        }
+    if gpu_handle != FAKE_PHYS_GPU {
+        return NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE;
+    }
+    let ver = unsafe { std::ptr::read_unaligned(arch_info) };
+    if ver != NV_GPU_ARCH_INFO_VER_1 && ver != NV_GPU_ARCH_INFO_VER_2 {
+        return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+    }
+    // Inside `nvngx_dlssg.dll`, report Blackwell (`0x1b0`) so 2x-4x Multi
+    // Frame Generation and fatbin PTX paths are unlocked; keep Ada (`0x190`)
+    // for general callers.
+    let arch = if in_dlssg_call() { 0x0000_01B0 } else { 0x0000_0190 };
+    unsafe {
+        std::ptr::write_unaligned(arch_info.add(1), arch);
+        std::ptr::write_unaligned(arch_info.add(2), 0x0000_0002);
+        std::ptr::write_unaligned(arch_info.add(3), 0x0000_0000);
     }
     NVAPI_OK
 }
@@ -405,9 +502,13 @@ pub extern "win64" fn NvAPI_SYS_GetDriverAndBranchVersion(
     NVAPI_OK
 }
 
-unsafe extern "win64" fn nvapi_d3d_get_current_sli_state(_dev: usize, state: *mut u32) -> i32 {
-    if state.is_null() {
+unsafe extern "win64" fn nvapi_d3d_get_current_sli_state(dev: usize, state: *mut u32) -> i32 {
+    if dev == 0 || state.is_null() {
         return NVAPI_INVALID_ARGUMENT;
+    }
+    let ver = std::ptr::read_unaligned(state);
+    if ver != NV_GET_CURRENT_SLI_STATE_VER1 && ver != NV_GET_CURRENT_SLI_STATE_VER2 {
+        return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
     }
     // NV_GET_CURRENT_SLI_STATE_V1/V2: version, maxNumAFRGroups, numAFRGroups, ...
     std::ptr::write_unaligned(state.add(1), 1);
@@ -416,6 +517,9 @@ unsafe extern "win64" fn nvapi_d3d_get_current_sli_state(_dev: usize, state: *mu
     std::ptr::write_unaligned(state.add(4), 0);
     std::ptr::write_unaligned(state.add(5), 0);
     std::ptr::write_unaligned(state.add(6), 0);
+    if ver == NV_GET_CURRENT_SLI_STATE_VER2 {
+        std::ptr::write_unaligned(state.add(7), 0); // numVRSLIGpus
+    }
     NVAPI_OK
 }
 
@@ -449,13 +553,20 @@ struct NvD3d12GraphicsCapsV1 {
     reserved: [u32; 5],
 }
 
+const _: () = assert!(std::mem::size_of::<NvD3d12GraphicsCapsV1>() == 32);
+const NV_D3D12_GRAPHICS_CAPS_VER1: u32 =
+    (1 << 16) | (std::mem::size_of::<NvD3d12GraphicsCapsV1>() as u32);
+
 unsafe extern "win64" fn nvapi_d3d12_get_graphics_caps(
-    _dev: usize,
-    _struct_ver: u32,
+    dev: usize,
+    struct_ver: u32,
     caps: *mut NvD3d12GraphicsCapsV1,
 ) -> i32 {
-    if caps.is_null() {
+    if dev == 0 || caps.is_null() {
         return NVAPI_INVALID_ARGUMENT;
+    }
+    if struct_ver != NV_D3D12_GRAPHICS_CAPS_VER1 {
+        return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
     }
     let (maj, min) = if in_dlssg_call() { (12, 0) } else { (8, 9) };
     std::ptr::write_unaligned(
@@ -850,6 +961,16 @@ unsafe extern "win64" fn nvapi_drs_get_base_profile(_s: usize, out: *mut usize) 
     }
     NVAPI_OK
 }
+unsafe extern "win64" fn nvapi_drs_find_profile_by_name(
+    session: usize,
+    profile_name: *const u16,
+    out_profile: *mut usize,
+) -> i32 {
+    if session == 0 || profile_name.is_null() || out_profile.is_null() {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    NVAPI_PROFILE_NOT_FOUND
+}
 unsafe extern "win64" fn nvapi_drs_find_app(_s: usize, _name: *const u16, _p: *mut usize, _a: *mut u8) -> i32 {
     NVAPI_EXECUTABLE_NOT_FOUND
 }
@@ -881,11 +1002,76 @@ pub extern "win64" fn NvAPI_D3D_Sleep(_dev: usize) -> i32 {
     NVAPI_OK
 }
 
-pub extern "win64" fn NvAPI_D3D_GetLatency(_dev: usize, latency_status: *mut u8) -> i32 {
-    if !latency_status.is_null() {
-        unsafe {
-            std::ptr::write_bytes(latency_status.add(4), 0, 64);
-        }
+// `NV_LATENCY_RESULT_PARAMS_V1` (`nvapi.h`, `#pragma pack(push, 8)`):
+// `version` (4) + pad (4) + `FrameReport[64]` (64 * 240) + `rsvd[32]`.
+const NV_LATENCY_RESULT_PARAMS_V1_SIZE: usize = 4 + 4 + 64 * 240 + 32;
+const NV_LATENCY_RESULT_PARAMS_VER1: u32 =
+    (1 << 16) | (NV_LATENCY_RESULT_PARAMS_V1_SIZE as u32);
+const _: () = assert!(NV_LATENCY_RESULT_PARAMS_V1_SIZE == 15_400);
+
+#[repr(C)]
+struct NvGetSleepStatusParamsV1 {
+    version: u32,
+    b_low_latency_mode: u8,
+    b_fs_vrr: u8,
+    b_cpl_vsync_on: u8,
+    _pad0: u8,
+    sleep_interval_us: u32,
+    b_use_game_sleep: u8,
+    b_fullscreen_iflip: u8,
+    fg_multiplier: u8,
+    b_dfg_control: u8,
+    dfg_frame_time_target_us: u32,
+    rsvd: [u8; 114],
+    _pad1: [u8; 2],
+}
+const _: () = assert!(std::mem::size_of::<NvGetSleepStatusParamsV1>() == 136);
+const NV_GET_SLEEP_STATUS_PARAMS_VER1: u32 =
+    (1 << 16) | (std::mem::size_of::<NvGetSleepStatusParamsV1>() as u32);
+
+unsafe extern "win64" fn nvapi_d3d_get_sleep_status(
+    dev: usize,
+    params: *mut NvGetSleepStatusParamsV1,
+) -> i32 {
+    if dev == 0 || params.is_null() {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    let ver = std::ptr::read_unaligned(std::ptr::addr_of!((*params).version));
+    if ver != NV_GET_SLEEP_STATUS_PARAMS_VER1 {
+        return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+    }
+    let enabled = u8::from(REFLEX_LOW_LATENCY_ENABLED.load(Ordering::Relaxed));
+    std::ptr::write_unaligned(
+        params,
+        NvGetSleepStatusParamsV1 {
+            version: ver,
+            b_low_latency_mode: enabled,
+            b_fs_vrr: 0,
+            b_cpl_vsync_on: 0,
+            _pad0: 0,
+            sleep_interval_us: 0,
+            b_use_game_sleep: 0,
+            b_fullscreen_iflip: 0,
+            fg_multiplier: 0,
+            b_dfg_control: 0,
+            dfg_frame_time_target_us: 0,
+            rsvd: [0; 114],
+            _pad1: [0; 2],
+        },
+    );
+    NVAPI_OK
+}
+
+pub extern "win64" fn NvAPI_D3D_GetLatency(dev: usize, latency_status: *mut u8) -> i32 {
+    if dev == 0 || latency_status.is_null() {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    let ver = unsafe { std::ptr::read_unaligned(latency_status as *const u32) };
+    if ver != NV_LATENCY_RESULT_PARAMS_VER1 {
+        return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+    }
+    unsafe {
+        std::ptr::write_bytes(latency_status.add(4), 0, NV_LATENCY_RESULT_PARAMS_V1_SIZE - 4);
     }
     NVAPI_OK
 }
@@ -915,8 +1101,44 @@ pub(crate) fn note_reflex_marker(frame_id: u64) {
 }
 
 // ============================================================================
-// D3D12 Shader Extension & Raytracing Queries
+// D3D11/D3D12 Shader Extension & Raytracing Queries
 // ============================================================================
+
+#[repr(C)]
+struct NvQueryModifiedWSupportParamsV1 {
+    version: u32,
+    b_modified_w_supported: u32,
+}
+const _: () = assert!(std::mem::size_of::<NvQueryModifiedWSupportParamsV1>() == 8);
+const NV_QUERY_MODIFIED_W_SUPPORT_PARAMS_VER1: u32 =
+    (1 << 16) | (std::mem::size_of::<NvQueryModifiedWSupportParamsV1>() as u32);
+
+unsafe extern "win64" fn nvapi_d3d11_is_nv_shader_extn_opcode_supported(
+    dev: usize,
+    _opcode: u32,
+    supported_out: *mut u8,
+) -> i32 {
+    if dev == 0 || supported_out.is_null() {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    std::ptr::write_unaligned(supported_out, 0);
+    NVAPI_OK
+}
+
+unsafe extern "win64" fn nvapi_d3d_query_modified_w_support(
+    dev: usize,
+    params: *mut NvQueryModifiedWSupportParamsV1,
+) -> i32 {
+    if dev == 0 || params.is_null() {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    let ver = std::ptr::read_unaligned(std::ptr::addr_of!((*params).version));
+    if ver != NV_QUERY_MODIFIED_W_SUPPORT_PARAMS_VER1 {
+        return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+    }
+    std::ptr::write_unaligned(std::ptr::addr_of_mut!((*params).b_modified_w_supported), 0);
+    NVAPI_OK
+}
 
 pub extern "win64" fn NvAPI_D3D12_IsNvShaderExtnOpCodeSupported(
     _dev: usize,
@@ -937,15 +1159,29 @@ pub extern "win64" fn NvAPI_D3D12_SetNvShaderExtnSlotSpace(
     NVAPI_OK
 }
 
+/// `NvAPI_D3D12_GetRaytracingCaps` (`nvapi.h`): vendor-specific DXR extensions
+/// (SER, OMM, DMM, cluster ops, PTLAS, spheres, LSS, capture/replay) are not
+/// exposed here, so valid queries zero the exact capability payload (`*_NONE`).
 pub extern "win64" fn NvAPI_D3D12_GetRaytracingCaps(
-    _dev: usize,
-    _caps_type: u32,
+    dev: usize,
+    caps_type: u32,
     caps_out: *mut u32,
     caps_size: usize,
 ) -> i32 {
-    if !caps_out.is_null() && caps_size >= 4 {
-        unsafe { std::ptr::write_unaligned(caps_out, 0) };
+    if dev == 0 || caps_out.is_null() {
+        return NVAPI_INVALID_POINTER;
     }
+    let expected = match caps_type {
+        // 0..=6 are 4-byte `NVAPI_D3D12_RAYTRACING_*_CAPS` enums (`0 == *_NONE`).
+        0..=6 => 4,
+        // 7: `NVAPI_D3D12_RAYTRACING_SHADER_IDENTIFIER_CAPTURE_REPLAY_CAPS_DATA` (Win64).
+        7 => 32,
+        _ => return NVAPI_INVALID_ARGUMENT,
+    };
+    if caps_size != expected {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    unsafe { std::ptr::write_bytes(caps_out as *mut u8, 0, expected) };
     NVAPI_OK
 }
 
@@ -968,6 +1204,25 @@ const NVAPI_STEREO_CAPS_VER1: u32 =
     (1 << 16) | (std::mem::size_of::<NvapiStereoCapsV1>() as u32);
 
 #[inline]
+fn nvapi_display_handle(idx: usize) -> usize {
+    FAKE_DISPLAY_HANDLE_BASE | idx.saturating_add(1)
+}
+
+fn resolve_display_handle(handle: usize, count: usize) -> Option<usize> {
+    if (handle & !0xFFF) != FAKE_DISPLAY_HANDLE_BASE {
+        return None;
+    }
+    let idx = (handle & 0xFFF).checked_sub(1)?;
+    (idx < count).then_some(idx)
+}
+
+fn primary_monitor_index(ms: &[crate::macos::display::Monitor]) -> Option<usize> {
+    ms.iter()
+        .position(|m| m.primary)
+        .or_else(|| (!ms.is_empty()).then_some(0))
+}
+
+#[inline]
 fn nvapi_display_id(idx: usize, m: &crate::macos::display::Monitor) -> u32 {
     if m.id != 0 {
         m.id
@@ -988,6 +1243,116 @@ fn parse_display_device_index(name: &str) -> Option<usize> {
     one_based.checked_sub(1)
 }
 
+unsafe extern "win64" fn nvapi_enum_nvidia_display_handle(
+    this_enum: u32,
+    out_handle: *mut usize,
+) -> i32 {
+    if !nvapi_enabled() {
+        return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    }
+    if out_handle.is_null() {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    let ms = crate::user32::monitor::guest_monitors(false);
+    let idx = this_enum as usize;
+    if idx >= ms.len() {
+        return NVAPI_END_ENUMERATION;
+    }
+    std::ptr::write_unaligned(out_handle, nvapi_display_handle(idx));
+    NVAPI_OK
+}
+
+unsafe extern "win64" fn nvapi_get_associated_nvidia_display_handle(
+    display_name: *const c_char,
+    out_handle: *mut usize,
+) -> i32 {
+    if !nvapi_enabled() {
+        return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    }
+    if display_name.is_null() || out_handle.is_null() {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    let Ok(name) = CStr::from_ptr(display_name).to_str() else {
+        return NVAPI_INVALID_ARGUMENT;
+    };
+    let Some(idx) = parse_display_device_index(name) else {
+        return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    };
+    let ms = crate::user32::monitor::guest_monitors(false);
+    if idx >= ms.len() {
+        return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    }
+    std::ptr::write_unaligned(out_handle, nvapi_display_handle(idx));
+    NVAPI_OK
+}
+
+unsafe extern "win64" fn nvapi_get_associated_nvidia_display_name(
+    handle: usize,
+    name_out: *mut u8,
+) -> i32 {
+    if !nvapi_enabled() {
+        return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    }
+    if name_out.is_null() {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    let ms = crate::user32::monitor::guest_monitors(false);
+    let Some(idx) = resolve_display_handle(handle, ms.len()) else {
+        return NVAPI_EXPECTED_DISPLAY_HANDLE;
+    };
+    let name = format!(r"\\.\DISPLAY{}", idx + 1);
+    write_short_string(name_out, &name);
+    NVAPI_OK
+}
+
+unsafe extern "win64" fn nvapi_get_associated_display_output_id(
+    handle: usize,
+    output_id: *mut u32,
+) -> i32 {
+    if !nvapi_enabled() {
+        return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    }
+    if output_id.is_null() {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    let ms = crate::user32::monitor::guest_monitors(false);
+    let idx = if handle == 0 {
+        // Per `nvapi.h`, `NVAPI_DEFAULT_HANDLE` (0) selects the primary display.
+        match primary_monitor_index(&ms) {
+            Some(i) => i,
+            None => return NVAPI_NVIDIA_DEVICE_NOT_FOUND,
+        }
+    } else {
+        match resolve_display_handle(handle, ms.len()) {
+            Some(i) => i,
+            None => return NVAPI_EXPECTED_DISPLAY_HANDLE,
+        }
+    };
+    // Per `nvapi.h`, `outputId` is a single-bit mask for the active output.
+    std::ptr::write_unaligned(output_id, 1u32 << (idx & 31));
+    NVAPI_OK
+}
+
+unsafe extern "win64" fn nvapi_get_physical_gpus_from_display(
+    handle: usize,
+    handles_out: *mut usize,
+    count_out: *mut u32,
+) -> i32 {
+    if !nvapi_enabled() {
+        return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    }
+    if handles_out.is_null() || count_out.is_null() {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    let ms = crate::user32::monitor::guest_monitors(false);
+    if resolve_display_handle(handle, ms.len()).is_none() {
+        return NVAPI_EXPECTED_DISPLAY_HANDLE;
+    }
+    std::ptr::write_unaligned(handles_out, FAKE_PHYS_GPU);
+    std::ptr::write_unaligned(count_out, 1);
+    NVAPI_OK
+}
+
 unsafe extern "win64" fn nvapi_disp_get_gdi_primary_display_id(display_id: *mut u32) -> i32 {
     if !nvapi_enabled() {
         return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
@@ -996,15 +1361,10 @@ unsafe extern "win64" fn nvapi_disp_get_gdi_primary_display_id(display_id: *mut 
         return NVAPI_INVALID_ARGUMENT;
     }
     let ms = crate::user32::monitor::guest_monitors(false);
-    let Some((idx, primary)) = ms
-        .iter()
-        .enumerate()
-        .find(|(_, m)| m.primary)
-        .or_else(|| ms.iter().enumerate().next())
-    else {
+    let Some(idx) = primary_monitor_index(&ms) else {
         return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
     };
-    std::ptr::write_unaligned(display_id, nvapi_display_id(idx, primary));
+    std::ptr::write_unaligned(display_id, nvapi_display_id(idx, &ms[idx]));
     NVAPI_OK
 }
 
@@ -1104,9 +1464,8 @@ pub extern "win64" fn nvapi_QueryInterface(id: u32) -> usize {
         ID_NVAPI_GET_INTERFACE_VERSION_STRING => {
             NvAPI_GetInterfaceVersionString as *const () as usize
         }
-        ID_NVAPI_ENUM_PHYSICAL_GPUS | ID_NVAPI_ENUM_LOGICAL_GPUS => {
-            NvAPI_EnumPhysicalGPUs as *const () as usize
-        }
+        ID_NVAPI_ENUM_PHYSICAL_GPUS => NvAPI_EnumPhysicalGPUs as *const () as usize,
+        ID_NVAPI_ENUM_LOGICAL_GPUS => nvapi_enum_logical_gpus as *const () as usize,
         ID_NVAPI_GET_LOGICAL_GPU_FROM_PHYSICAL_GPU => {
             nvapi_get_logical_gpu_from_physical as *const () as usize
         }
@@ -1152,15 +1511,23 @@ pub extern "win64" fn nvapi_QueryInterface(id: u32) -> usize {
         ID_NVAPI_DRS_LOAD_SETTINGS | ID_NVAPI_DRS_DESTROY_SESSION => {
             nvapi_drs_ok_1 as *const () as usize
         }
+        ID_NVAPI_DRS_FIND_PROFILE_BY_NAME => nvapi_drs_find_profile_by_name as *const () as usize,
         ID_NVAPI_DRS_GET_BASE_PROFILE => nvapi_drs_get_base_profile as *const () as usize,
         ID_NVAPI_DRS_FIND_APP_BY_NAME => nvapi_drs_find_app as *const () as usize,
         ID_NVAPI_DRS_GET_SETTING => nvapi_drs_get_setting as *const () as usize,
         ID_NVAPI_D3D_SET_SLEEP_MODE => NvAPI_D3D_SetSleepMode as *const () as usize,
+        ID_NVAPI_D3D_GET_SLEEP_STATUS => nvapi_d3d_get_sleep_status as *const () as usize,
         ID_NVAPI_D3D_SLEEP => NvAPI_D3D_Sleep as *const () as usize,
         ID_NVAPI_D3D_GET_LATENCY => NvAPI_D3D_GetLatency as *const () as usize,
         ID_NVAPI_D3D_SET_LATENCY_MARKER => NvAPI_D3D_SetLatencyMarker as *const () as usize,
         ID_NVAPI_D3D12_SET_ASYNC_FRAME_MARKER => {
             NvAPI_D3D12_SetAsyncFrameMarker as *const () as usize
+        }
+        ID_NVAPI_D3D11_IS_NV_SHADER_EXTN_OPCODE_SUPPORTED => {
+            nvapi_d3d11_is_nv_shader_extn_opcode_supported as *const () as usize
+        }
+        ID_NVAPI_D3D_QUERY_MODIFIED_W_SUPPORT => {
+            nvapi_d3d_query_modified_w_support as *const () as usize
         }
         ID_NVAPI_D3D12_IS_NV_SHADER_EXTN_OPCODE_SUPPORTED => {
             NvAPI_D3D12_IsNvShaderExtnOpCodeSupported as *const () as usize
@@ -1170,6 +1537,21 @@ pub extern "win64" fn nvapi_QueryInterface(id: u32) -> usize {
             NvAPI_D3D12_SetNvShaderExtnSlotSpace as *const () as usize
         }
         ID_NVAPI_D3D12_GET_RAYTRACING_CAPS => NvAPI_D3D12_GetRaytracingCaps as *const () as usize,
+        ID_NVAPI_ENUM_NVIDIA_DISPLAY_HANDLE => {
+            nvapi_enum_nvidia_display_handle as *const () as usize
+        }
+        ID_NVAPI_GET_ASSOCIATED_NVIDIA_DISPLAY_NAME => {
+            nvapi_get_associated_nvidia_display_name as *const () as usize
+        }
+        ID_NVAPI_GET_ASSOCIATED_NVIDIA_DISPLAY_HANDLE => {
+            nvapi_get_associated_nvidia_display_handle as *const () as usize
+        }
+        ID_NVAPI_GET_ASSOCIATED_DISPLAY_OUTPUT_ID => {
+            nvapi_get_associated_display_output_id as *const () as usize
+        }
+        ID_NVAPI_GET_PHYSICAL_GPUS_FROM_DISPLAY => {
+            nvapi_get_physical_gpus_from_display as *const () as usize
+        }
         ID_NVAPI_DISP_GET_GDI_PRIMARY_DISPLAY_ID => {
             nvapi_disp_get_gdi_primary_display_id as *const () as usize
         }
@@ -1247,11 +1629,16 @@ mod tests {
     #[test]
     fn scoped_dlssg_call_reports_blackwell_and_enables_init() {
         let mut arch = [0u32; 4];
-        NvAPI_GPU_GetArchInfo(FAKE_PHYS_GPU, arch.as_mut_ptr());
+        assert_eq!(NvAPI_GPU_GetArchInfo(FAKE_PHYS_GPU, arch.as_mut_ptr()), NVAPI_INCOMPATIBLE_STRUCT_VERSION);
+        assert_eq!(NvAPI_GPU_GetArchInfo(FAKE_LOG_GPU, arch.as_mut_ptr()), NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE);
+        assert_eq!(NvAPI_GPU_GetArchInfo(FAKE_PHYS_GPU, std::ptr::null_mut()), NVAPI_INVALID_ARGUMENT);
+        arch[0] = NV_GPU_ARCH_INFO_VER_1;
+        assert_eq!(NvAPI_GPU_GetArchInfo(FAKE_PHYS_GPU, arch.as_mut_ptr()), NVAPI_OK);
         assert_eq!(arch[1], 0x190);
         with_dlssg_call(|| {
             assert_eq!(NvAPI_Initialize(), NVAPI_OK);
-            NvAPI_GPU_GetArchInfo(FAKE_PHYS_GPU, arch.as_mut_ptr());
+            arch[0] = NV_GPU_ARCH_INFO_VER_2;
+            assert_eq!(NvAPI_GPU_GetArchInfo(FAKE_PHYS_GPU, arch.as_mut_ptr()), NVAPI_OK);
             assert_eq!(arch[1], 0x1B0);
         });
     }
@@ -1475,6 +1862,218 @@ mod tests {
                 nvapi_mosaic_get_display_viewports_by_resolution(id, 1920, 1080, &mut vp, std::ptr::null_mut()),
                 NVAPI_MOSAIC_NOT_ACTIVE
             );
+
+            // Display handle enumeration and display -> name / outputId / GPU queries.
+            for qid in [
+                ID_NVAPI_ENUM_NVIDIA_DISPLAY_HANDLE,
+                ID_NVAPI_GET_ASSOCIATED_NVIDIA_DISPLAY_NAME,
+                ID_NVAPI_GET_ASSOCIATED_NVIDIA_DISPLAY_HANDLE,
+                ID_NVAPI_GET_ASSOCIATED_DISPLAY_OUTPUT_ID,
+                ID_NVAPI_GET_PHYSICAL_GPUS_FROM_DISPLAY,
+            ] {
+                assert_ne!(nvapi_QueryInterface(qid), 0);
+            }
+            let mut h = 0usize;
+            assert_eq!(nvapi_enum_nvidia_display_handle(0, std::ptr::null_mut()), NVAPI_INVALID_ARGUMENT);
+            assert_eq!(nvapi_enum_nvidia_display_handle(0, &mut h), NVAPI_OK);
+            assert_ne!(h, 0);
+            assert_eq!(nvapi_enum_nvidia_display_handle(999, &mut h), NVAPI_END_ENUMERATION);
+
+            let mut h_by_name = 0usize;
+            assert_eq!(
+                nvapi_get_associated_nvidia_display_handle(c"\\\\.\\display1".as_ptr(), &mut h_by_name),
+                NVAPI_OK
+            );
+            assert_eq!(h_by_name, h);
+            assert_eq!(
+                nvapi_get_associated_nvidia_display_handle(c"\\\\.\\DISPLAY999".as_ptr(), &mut h_by_name),
+                NVAPI_NVIDIA_DEVICE_NOT_FOUND
+            );
+            assert_eq!(
+                nvapi_get_associated_nvidia_display_handle(std::ptr::null(), &mut h_by_name),
+                NVAPI_INVALID_ARGUMENT
+            );
+
+            let mut disp_name = [0xAAu8; NVAPI_SHORT_STRING_MAX];
+            assert_eq!(nvapi_get_associated_nvidia_display_name(0, disp_name.as_mut_ptr()), NVAPI_EXPECTED_DISPLAY_HANDLE);
+            assert_eq!(nvapi_get_associated_nvidia_display_name(h, std::ptr::null_mut()), NVAPI_INVALID_ARGUMENT);
+            assert_eq!(nvapi_get_associated_nvidia_display_name(h, disp_name.as_mut_ptr()), NVAPI_OK);
+            assert_eq!(CStr::from_bytes_until_nul(&disp_name).unwrap().to_str().unwrap(), r"\\.\DISPLAY1");
+
+            let mut out_id_raw = [0xFFu8; 8];
+            assert_eq!(
+                nvapi_get_associated_display_output_id(h, out_id_raw[1..].as_mut_ptr() as *mut u32),
+                NVAPI_OK
+            );
+            let out_id = u32::from_le_bytes(out_id_raw[1..5].try_into().unwrap());
+            assert_eq!(out_id, 1);
+            let mut default_out_id = 0u32;
+            assert_eq!(nvapi_get_associated_display_output_id(0, &mut default_out_id), NVAPI_OK);
+            assert_eq!(default_out_id.count_ones(), 1);
+            assert_eq!(nvapi_get_associated_display_output_id(0xDEAD_BEEF, &mut default_out_id), NVAPI_EXPECTED_DISPLAY_HANDLE);
+            assert_eq!(nvapi_get_associated_display_output_id(h, std::ptr::null_mut()), NVAPI_INVALID_ARGUMENT);
+
+            let mut gpus = [0usize; 64];
+            let mut gpu_count = 0u32;
+            assert_eq!(nvapi_get_physical_gpus_from_display(0, gpus.as_mut_ptr(), &mut gpu_count), NVAPI_EXPECTED_DISPLAY_HANDLE);
+            assert_eq!(nvapi_get_physical_gpus_from_display(h, std::ptr::null_mut(), &mut gpu_count), NVAPI_INVALID_ARGUMENT);
+            assert_eq!(nvapi_get_physical_gpus_from_display(h, gpus.as_mut_ptr(), &mut gpu_count), NVAPI_OK);
+            assert_eq!(gpu_count, 1);
+            assert_eq!(gpus[0], FAKE_PHYS_GPU);
+        }
+    }
+
+    #[test]
+    fn nvapi_hashes_handles_memory_latency_rt_caps_and_queries() {
+        // Official `nvapi_interface.h` hashes.
+        assert_eq!(ID_NVAPI_D3D12_GET_RAYTRACING_CAPS, 0x85A6_C2A0);
+        assert_eq!(ID_NVAPI_D3D12_SET_NV_SHADER_EXTN_SLOT_SPACE_LOCAL_THREAD, 0x43D8_67C0);
+        assert_ne!(nvapi_QueryInterface(0x85A6_C2A0), 0);
+        assert_ne!(nvapi_QueryInterface(0x43D8_67C0), 0);
+        assert_eq!(nvapi_QueryInterface(0x84C7_2246), 0);
+        assert_eq!(nvapi_QueryInterface(0x096E_836E), 0);
+
+        // Logical vs physical GPU enumeration return distinct handles.
+        let mut phys = 0usize;
+        let mut log = 0usize;
+        let mut count = 0u32;
+        assert_eq!(NvAPI_EnumPhysicalGPUs(&mut phys, &mut count), NVAPI_OK);
+        assert_eq!((phys, count), (FAKE_PHYS_GPU, 1));
+        unsafe {
+            assert_eq!(nvapi_enum_logical_gpus(std::ptr::null_mut(), &mut count), NVAPI_INVALID_ARGUMENT);
+            assert_eq!(nvapi_enum_logical_gpus(&mut log, &mut count), NVAPI_OK);
+        }
+        assert_eq!((log, count), (FAKE_LOG_GPU, 1));
+
+        // Full GPU name matches active Metal device (or fallback) and rejects invalid handle/null.
+        let mut full_name = [0xCCu8; NVAPI_SHORT_STRING_MAX];
+        assert_eq!(NvAPI_GPU_GetFullName(FAKE_PHYS_GPU, std::ptr::null_mut()), NVAPI_INVALID_ARGUMENT);
+        assert_eq!(NvAPI_GPU_GetFullName(FAKE_LOG_GPU, full_name.as_mut_ptr()), NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE);
+        assert_eq!(NvAPI_GPU_GetFullName(FAKE_PHYS_GPU, full_name.as_mut_ptr()), NVAPI_OK);
+        let name_str = CStr::from_bytes_until_nul(&full_name).unwrap().to_str().unwrap();
+        assert!(!name_str.is_empty());
+        if let Some(dev) = crate::d3d12::mtl::device() {
+            assert_eq!(name_str, dev.name.as_str());
+        }
+
+        // Memory info validates version/handle and never writes past V1 (20 bytes).
+        assert_eq!(NvAPI_GPU_GetMemoryInfo(FAKE_PHYS_GPU, std::ptr::null_mut()), NVAPI_INVALID_ARGUMENT);
+        let mut mem_v1 = [0xDEAD_BEEFu32; 8];
+        mem_v1[0] = 0;
+        assert_eq!(NvAPI_GPU_GetMemoryInfo(FAKE_LOG_GPU, mem_v1.as_mut_ptr()), NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE);
+        assert_eq!(NvAPI_GPU_GetMemoryInfo(FAKE_PHYS_GPU, mem_v1.as_mut_ptr()), NVAPI_INCOMPATIBLE_STRUCT_VERSION);
+        mem_v1[0] = NV_DISPLAY_DRIVER_MEMORY_INFO_VER_1;
+        assert_eq!(NvAPI_GPU_GetMemoryInfo(FAKE_PHYS_GPU, mem_v1.as_mut_ptr()), NVAPI_OK);
+        assert_eq!(mem_v1[3], 0); // systemVideoMemory
+        assert_eq!(mem_v1[5], 0xDEAD_BEEF, "V1 must not write past 20 bytes");
+        assert!(mem_v1[2] <= mem_v1[1]);
+        if let Some(dev) = crate::d3d12::mtl::device() {
+            assert_eq!(mem_v1[1], (dev.reported_vram() / 1024).min(u32::MAX as u64) as u32);
+        }
+
+        let mut mem_v3 = [0xDEAD_BEEFu32; 8];
+        mem_v3[0] = NV_DISPLAY_DRIVER_MEMORY_INFO_VER_3;
+        assert_eq!(NvAPI_GPU_GetMemoryInfo(FAKE_PHYS_GPU, mem_v3.as_mut_ptr()), NVAPI_OK);
+        assert!(mem_v3[5] <= mem_v3[2]);
+        assert_eq!((mem_v3[6], mem_v3[7]), (0, 0));
+
+        // SLI state V1/V2 and D3D12 graphics caps version checks.
+        let mut sli = [0xAAu32; 8];
+        unsafe {
+            assert_eq!(nvapi_d3d_get_current_sli_state(0, sli.as_mut_ptr()), NVAPI_INVALID_ARGUMENT);
+            assert_eq!(nvapi_d3d_get_current_sli_state(1, sli.as_mut_ptr()), NVAPI_INCOMPATIBLE_STRUCT_VERSION);
+            sli[0] = NV_GET_CURRENT_SLI_STATE_VER1;
+            assert_eq!(nvapi_d3d_get_current_sli_state(1, sli.as_mut_ptr()), NVAPI_OK);
+            assert_eq!((sli[1], sli[2], sli[7]), (1, 1, 0xAA));
+            sli[0] = NV_GET_CURRENT_SLI_STATE_VER2;
+            assert_eq!(nvapi_d3d_get_current_sli_state(1, sli.as_mut_ptr()), NVAPI_OK);
+            assert_eq!(sli[7], 0);
+
+            let mut gcaps = NvD3d12GraphicsCapsV1 {
+                flags: 1,
+                major_sm: 0,
+                minor_sm: 0,
+                major_cuda_sm: 0,
+                minor_cuda_sm: 0,
+                reserved: [9; 5],
+            };
+            assert_eq!(nvapi_d3d12_get_graphics_caps(0, NV_D3D12_GRAPHICS_CAPS_VER1, &mut gcaps), NVAPI_INVALID_ARGUMENT);
+            assert_eq!(nvapi_d3d12_get_graphics_caps(1, 0, &mut gcaps), NVAPI_INCOMPATIBLE_STRUCT_VERSION);
+            assert_eq!(nvapi_d3d12_get_graphics_caps(1, NV_D3D12_GRAPHICS_CAPS_VER1, &mut gcaps), NVAPI_OK);
+            assert_eq!((gcaps.flags, gcaps.major_sm, gcaps.minor_sm), (0, 8, 9));
+        }
+
+        // `NvAPI_D3D_GetLatency` clears the full 15,400-byte V1 struct (including unaligned).
+        let mut latency = vec![0x5Au8; NV_LATENCY_RESULT_PARAMS_V1_SIZE + 2];
+        assert_eq!(NvAPI_D3D_GetLatency(0, latency[1..].as_mut_ptr()), NVAPI_INVALID_ARGUMENT);
+        assert_eq!(NvAPI_D3D_GetLatency(1, std::ptr::null_mut()), NVAPI_INVALID_ARGUMENT);
+        latency[1..5].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(NvAPI_D3D_GetLatency(1, latency[1..].as_mut_ptr()), NVAPI_INCOMPATIBLE_STRUCT_VERSION);
+        latency[1..5].copy_from_slice(&NV_LATENCY_RESULT_PARAMS_VER1.to_le_bytes());
+        assert_eq!(NvAPI_D3D_GetLatency(1, latency[1..].as_mut_ptr()), NVAPI_OK);
+        assert_eq!(latency[0], 0x5A);
+        assert_eq!(latency[NV_LATENCY_RESULT_PARAMS_V1_SIZE + 1], 0x5A);
+        assert!(latency[5..NV_LATENCY_RESULT_PARAMS_V1_SIZE + 1].iter().all(|&b| b == 0));
+
+        // `NvAPI_D3D_GetSleepStatus`.
+        assert_ne!(nvapi_QueryInterface(ID_NVAPI_D3D_GET_SLEEP_STATUS), 0);
+        let prev_ll = REFLEX_LOW_LATENCY_ENABLED.load(Ordering::Relaxed);
+        let prev_iv = REFLEX_MIN_INTERVAL_US.load(Ordering::Relaxed);
+        set_reflex_options_raw(true, 1000);
+        let mut status_raw = [0xEEu8; std::mem::size_of::<NvGetSleepStatusParamsV1>() + 2];
+        unsafe {
+            let p = status_raw[1..].as_mut_ptr() as *mut NvGetSleepStatusParamsV1;
+            assert_eq!(nvapi_d3d_get_sleep_status(0, p), NVAPI_INVALID_ARGUMENT);
+            assert_eq!(nvapi_d3d_get_sleep_status(1, p), NVAPI_INCOMPATIBLE_STRUCT_VERSION);
+            status_raw[1..5].copy_from_slice(&NV_GET_SLEEP_STATUS_PARAMS_VER1.to_le_bytes());
+            assert_eq!(nvapi_d3d_get_sleep_status(1, p), NVAPI_OK);
+            let s = std::ptr::read_unaligned(p);
+            assert_eq!(s.version, NV_GET_SLEEP_STATUS_PARAMS_VER1);
+            assert_eq!(s.b_low_latency_mode, 1);
+            assert_eq!(s.sleep_interval_us, 0);
+            assert!(s.rsvd.iter().all(|&b| b == 0));
+        }
+        set_reflex_options_raw(prev_ll, prev_iv);
+
+        // `NvAPI_D3D12_GetRaytracingCaps` validates pointers, type, and exact payload size.
+        let mut rt_enum = 0xFFFF_FFFFu32;
+        assert_eq!(NvAPI_D3D12_GetRaytracingCaps(0, 0, &mut rt_enum, 4), NVAPI_INVALID_POINTER);
+        assert_eq!(NvAPI_D3D12_GetRaytracingCaps(1, 0, std::ptr::null_mut(), 4), NVAPI_INVALID_POINTER);
+        assert_eq!(NvAPI_D3D12_GetRaytracingCaps(1, 0, &mut rt_enum, 0), NVAPI_INVALID_ARGUMENT);
+        assert_eq!(NvAPI_D3D12_GetRaytracingCaps(1, 0, &mut rt_enum, 8), NVAPI_INVALID_ARGUMENT);
+        assert_eq!(NvAPI_D3D12_GetRaytracingCaps(1, 99, &mut rt_enum, 4), NVAPI_INVALID_ARGUMENT);
+        for t in 0..=6 {
+            rt_enum = 0xFFFF_FFFF;
+            assert_eq!(NvAPI_D3D12_GetRaytracingCaps(1, t, &mut rt_enum, 4), NVAPI_OK);
+            assert_eq!(rt_enum, 0);
+        }
+        let mut rt_replay = [0x77u8; 34];
+        assert_eq!(NvAPI_D3D12_GetRaytracingCaps(1, 7, rt_replay[1..].as_mut_ptr() as *mut u32, 4), NVAPI_INVALID_ARGUMENT);
+        assert_eq!(NvAPI_D3D12_GetRaytracingCaps(1, 7, rt_replay[1..].as_mut_ptr() as *mut u32, 32), NVAPI_OK);
+        assert_eq!((rt_replay[0], rt_replay[33]), (0x77, 0x77));
+        assert!(rt_replay[1..33].iter().all(|&b| b == 0));
+
+        // DRS profile lookup, D3D11 shader extn, and Modified-W queries.
+        assert_ne!(nvapi_QueryInterface(ID_NVAPI_DRS_FIND_PROFILE_BY_NAME), 0);
+        assert_ne!(nvapi_QueryInterface(ID_NVAPI_D3D11_IS_NV_SHADER_EXTN_OPCODE_SUPPORTED), 0);
+        assert_ne!(nvapi_QueryInterface(ID_NVAPI_D3D_QUERY_MODIFIED_W_SUPPORT), 0);
+        unsafe {
+            let mut prof = 0usize;
+            let pname = [b'x' as u16, 0];
+            assert_eq!(nvapi_drs_find_profile_by_name(0, pname.as_ptr(), &mut prof), NVAPI_INVALID_ARGUMENT);
+            assert_eq!(nvapi_drs_find_profile_by_name(FAKE_DRS_SESSION, pname.as_ptr(), &mut prof), NVAPI_PROFILE_NOT_FOUND);
+
+            let mut sup = 1u8;
+            assert_eq!(nvapi_d3d11_is_nv_shader_extn_opcode_supported(0, 1, &mut sup), NVAPI_INVALID_ARGUMENT);
+            assert_eq!(nvapi_d3d11_is_nv_shader_extn_opcode_supported(1, 1, &mut sup), NVAPI_OK);
+            assert_eq!(sup, 0);
+
+            let mut mw = NvQueryModifiedWSupportParamsV1 { version: 0, b_modified_w_supported: 1 };
+            assert_eq!(nvapi_d3d_query_modified_w_support(0, &mut mw), NVAPI_INVALID_ARGUMENT);
+            assert_eq!(nvapi_d3d_query_modified_w_support(1, &mut mw), NVAPI_INCOMPATIBLE_STRUCT_VERSION);
+            mw.version = NV_QUERY_MODIFIED_W_SUPPORT_PARAMS_VER1;
+            assert_eq!(nvapi_d3d_query_modified_w_support(1, &mut mw), NVAPI_OK);
+            assert_eq!(mw.b_modified_w_supported, 0);
         }
     }
 }
