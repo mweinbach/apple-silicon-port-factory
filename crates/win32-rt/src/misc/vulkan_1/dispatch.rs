@@ -9,9 +9,11 @@ use super::{
     VK_ERROR_EXTENSION_NOT_PRESENT, VK_ERROR_INCOMPATIBLE_DRIVER, VK_ERROR_INITIALIZATION_FAILED,
     VK_INCOMPLETE, VK_SUCCESS,
 };
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 // Some ICDs publish an instance symbol even when the application did not
 // enable its extension. Check the original guest request before translating
@@ -100,11 +102,167 @@ pub(super) fn forget_instance(instance: usize) {
         .retain(|_, owner| *owner != instance);
 }
 
+/// Lazily resolved hot device- and queue-scoped `vkGetDeviceProcAddr` entries,
+/// cached once per live `VkDevice` (including negative extension results, since
+/// enabled extensions are fixed for the lifetime of a device).
+#[derive(Default)]
+pub(super) struct DeviceProcs {
+    pub(super) queue_submit: OnceLock<Result<usize, i32>>,
+    pub(super) queue_submit2: OnceLock<Result<usize, i32>>,
+    pub(super) queue_submit2_khr: OnceLock<Result<usize, i32>>,
+    pub(super) queue_present_khr: OnceLock<Result<usize, i32>>,
+    pub(super) update_descriptor_sets: OnceLock<Result<usize, i32>>,
+    pub(super) map_memory: OnceLock<Result<usize, i32>>,
+    pub(super) unmap_memory: OnceLock<Result<usize, i32>>,
+    pub(super) bind_buffer_memory: OnceLock<Result<usize, i32>>,
+    pub(super) flush_mapped_memory_ranges: OnceLock<Result<usize, i32>>,
+    pub(super) invalidate_mapped_memory_ranges: OnceLock<Result<usize, i32>>,
+}
+
+static DEVICE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+struct TlsHandleProcs {
+    epoch: u64,
+    handle: usize,
+    procs: Option<Arc<DeviceProcs>>,
+}
+
+thread_local! {
+    static TLS_DEVICE: RefCell<TlsHandleProcs> = const {
+        RefCell::new(TlsHandleProcs { epoch: 0, handle: 0, procs: None })
+    };
+    static TLS_QUEUE: RefCell<TlsHandleProcs> = const {
+        RefCell::new(TlsHandleProcs { epoch: 0, handle: 0, procs: None })
+    };
+}
+
+/// Must be called while holding `live_devices()` when a device is removed.
+#[inline]
+pub(super) fn bump_device_epoch() {
+    DEVICE_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+pub(super) fn clear_device_tls() {
+    TLS_DEVICE.with(|cell| {
+        let mut c = cell.borrow_mut();
+        c.epoch = 0;
+        c.handle = 0;
+        c.procs = None;
+    });
+    TLS_QUEUE.with(|cell| {
+        let mut c = cell.borrow_mut();
+        c.epoch = 0;
+        c.handle = 0;
+        c.procs = None;
+    });
+}
+
+#[inline]
+unsafe fn resolve_slot_for_device(
+    device: usize,
+    procs: &DeviceProcs,
+    name: &CStr,
+    slot: impl Fn(&DeviceProcs) -> &OnceLock<Result<usize, i32>>,
+) -> Result<*const c_void, i32> {
+    if let Some(cached) = slot(procs).get().copied() {
+        return cached.map(|p| p as *const c_void);
+    }
+    let resolved = Scope::Device.resolve(device, name).map(|p| p as usize);
+    let _ = slot(procs).set(resolved);
+    resolved.map(|p| p as *const c_void)
+}
+
+#[inline]
+pub(super) unsafe fn resolve_device_cached(
+    device: usize,
+    name: &CStr,
+    slot: impl Fn(&DeviceProcs) -> &OnceLock<Result<usize, i32>>,
+) -> Result<*const c_void, i32> {
+    if device == 0 {
+        return Err(VK_ERROR_INITIALIZATION_FAILED);
+    }
+    let epoch = DEVICE_EPOCH.load(Ordering::Acquire);
+    if let Some(cached) = TLS_DEVICE.with(|cell| {
+        let c = cell.borrow();
+        if c.epoch == epoch && c.handle == device {
+            c.procs.as_ref().and_then(|p| slot(p).get().copied())
+        } else {
+            None
+        }
+    }) {
+        return cached.map(|p| p as *const c_void);
+    }
+    let found = {
+        let devices = live_devices().lock().unwrap();
+        devices
+            .get(&device)
+            .map(|r| (r.procs.clone(), DEVICE_EPOCH.load(Ordering::Acquire)))
+    };
+    let Some((procs, snap_epoch)) = found else {
+        let _ = vulkan_backend().ok_or(VK_ERROR_INCOMPATIBLE_DRIVER)?;
+        return Err(VK_ERROR_INITIALIZATION_FAILED);
+    };
+    let result = resolve_slot_for_device(device, &procs, name, slot);
+    TLS_DEVICE.with(|cell| {
+        let mut c = cell.borrow_mut();
+        c.epoch = snap_epoch;
+        c.handle = device;
+        c.procs = Some(procs);
+    });
+    result
+}
+
+#[inline]
+pub(super) unsafe fn resolve_queue_cached(
+    queue: usize,
+    name: &CStr,
+    slot: impl Fn(&DeviceProcs) -> &OnceLock<Result<usize, i32>>,
+) -> Result<*const c_void, i32> {
+    if queue == 0 {
+        return Err(VK_ERROR_INITIALIZATION_FAILED);
+    }
+    let epoch = DEVICE_EPOCH.load(Ordering::Acquire);
+    if let Some(cached) = TLS_QUEUE.with(|cell| {
+        let c = cell.borrow();
+        if c.epoch == epoch && c.handle == queue {
+            c.procs.as_ref().and_then(|p| slot(p).get().copied())
+        } else {
+            None
+        }
+    }) {
+        return cached.map(|p| p as *const c_void);
+    }
+    let Some(device) = live_queues().lock().unwrap().get(&queue).map(|q| q.device) else {
+        let _ = vulkan_backend().ok_or(VK_ERROR_INCOMPATIBLE_DRIVER)?;
+        return Err(VK_ERROR_INITIALIZATION_FAILED);
+    };
+    let found = {
+        let devices = live_devices().lock().unwrap();
+        devices
+            .get(&device)
+            .map(|r| (r.procs.clone(), DEVICE_EPOCH.load(Ordering::Acquire)))
+    };
+    let Some((procs, snap_epoch)) = found else {
+        let _ = vulkan_backend().ok_or(VK_ERROR_INCOMPATIBLE_DRIVER)?;
+        return Err(VK_ERROR_INITIALIZATION_FAILED);
+    };
+    let result = resolve_slot_for_device(device, &procs, name, slot);
+    TLS_QUEUE.with(|cell| {
+        let mut c = cell.borrow_mut();
+        c.epoch = snap_epoch;
+        c.handle = queue;
+        c.procs = Some(procs);
+    });
+    result
+}
+
 pub(super) struct DeviceRecord {
     pub physical: usize,
     queues: HashMap<(u32, u32), u32>,
     swapchain: bool,
     display_swapchain: bool,
+    pub(super) procs: Arc<DeviceProcs>,
 }
 
 impl DeviceRecord {
@@ -114,6 +272,7 @@ impl DeviceRecord {
             queues: HashMap::new(),
             swapchain: extensions.contains(&"VK_KHR_swapchain"),
             display_swapchain: extensions.contains(&"VK_KHR_display_swapchain"),
+            procs: Arc::default(),
         }
     }
 

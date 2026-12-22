@@ -110,7 +110,10 @@ struct State {
     latency: Arc<Semaphore>,
     /// Permits still to be swallowed by upcoming frame completions after
     /// `SetMaximumFrameLatency` lowered the limit below in-flight frames.
-    pending_latency_drain: Arc<Mutex<u32>>,
+    pending_latency_drain: Arc<AtomicU32>,
+    /// On iOS, sample headroom every frame while below pressure thresholds instead
+    /// of every 16 frames.
+    last_low_headroom: bool,
     /// Lazily allocated present-time DLSS-G frame-generation ring (empty when off).
     fg: FgSwapchainState,
 }
@@ -454,7 +457,7 @@ pub unsafe fn create(factory: *mut Obj<Factory>, queue: *mut c_void, hwnd: usize
         d3d12_metal::metal::queue::enable_perf_meter();
     }
     let latency = Arc::new(Semaphore::new(max_latency as i32, 16, None));
-    let pending_latency_drain = Arc::new(Mutex::new(0u32));
+    let pending_latency_drain = Arc::new(AtomicU32::new(0));
     com_add_ref(factory as *mut c_void);
     com_add_ref(queue);
     let initial_cs = sc.color_space;
@@ -487,6 +490,7 @@ pub unsafe fn create(factory: *mut Obj<Factory>, queue: *mut c_void, hwnd: usize
             occluded_logged: false,
             latency,
             pending_latency_drain,
+            last_low_headroom: false,
             fg: FgSwapchainState::default(),
         }),
     });
@@ -752,8 +756,6 @@ unsafe fn present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
             let captured = pr.captured;
             st.occluded_logged = false;
             st.present_refresh = crate::dxgi::adapter::record_present();
-            let sem = st.latency.clone();
-            let drain = st.pending_latency_drain.clone();
             let sc_id = s.id;
             if crate::wait_trace::enabled() {
                 crate::wait_trace::record_queue_op(
@@ -763,17 +765,33 @@ unsafe fn present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
                     v,
                 );
             }
-            st.sc.queue.timeline.on_completion(v, Box::new(move || {
-                let mut d = drain.lock().unwrap();
-                if *d > 0 {
-                    *d -= 1;
-                } else {
-                    sem.release_with_context(
-                        1,
-                        crate::wait_trace::SignalContext::swapchain_latency(sc_id, v),
-                    );
-                }
-            }));
+            if st.desc.flags & FLAG_FRAME_LATENCY_WAITABLE_OBJECT != 0 {
+                let sem = st.latency.clone();
+                let drain = st.pending_latency_drain.clone();
+                st.sc.queue.timeline.on_completion(v, Box::new(move || {
+                    let mut cur = drain.load(Ordering::Acquire);
+                    let swallowed = loop {
+                        if cur == 0 {
+                            break false;
+                        }
+                        match drain.compare_exchange_weak(
+                            cur,
+                            cur - 1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => break true,
+                            Err(next) => cur = next,
+                        }
+                    };
+                    if !swallowed {
+                        sem.release_with_context(
+                            1,
+                            crate::wait_trace::SignalContext::swapchain_latency(sc_id, v),
+                        );
+                    }
+                }));
+            }
             let n = s.presents.fetch_add(1, Ordering::AcqRel) + 1;
             d3d12_metal::metal::gpucapture::on_present(n.into());
             d3d12_metal::metal::gpunan::on_present(n.into(), &st.sc.queue);
@@ -857,7 +875,7 @@ unsafe fn present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
                     }
                 }
             }
-            if cfg!(target_os = "ios") {
+            if cfg!(target_os = "ios") && (n % 16 == 0 || st.last_low_headroom) {
                 if let Some(avail) = super::mtl::available_headroom_bytes() {
                     let fp = super::mtl::process_phys_footprint();
                     // Log each new 256 MiB high-water mark above 4.5 GiB so tight transitions
@@ -883,12 +901,14 @@ unsafe fn present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
                                 << 20
                         }
                     });
+                    let jetsam_headroom = super::mtl::ios_jetsam_headroom_bytes();
+                    st.last_low_headroom = avail < sync_threshold.max(jetsam_headroom);
                     if sync_threshold > 0 && avail < sync_threshold {
                         let _wait_scope = crate::hitch::Scope::enter(crate::hitch::ActKind::FenceWait, 0);
                         st.sc.queue.wait_idle();
                         d3d12_metal::metal::queue::collect_all();
                     }
-                    if avail < super::mtl::ios_jetsam_headroom_bytes() {
+                    if avail < jetsam_headroom {
                         static LAST_PRESSURE_FRAME: AtomicU32 = AtomicU32::new(0);
                         let prev = LAST_PRESSURE_FRAME.load(Ordering::Relaxed);
                         let min_gap = if avail < (768 << 20) { 30 } else { 120 };
@@ -1418,20 +1438,61 @@ unsafe extern "win64" fn set_maximum_frame_latency(this: PS, n: u32) -> HRESULT 
     let prev = st.max_latency;
     if n > prev {
         let delta = n - prev;
-        let mut d = st.pending_latency_drain.lock().unwrap();
-        let cancel = (*d).min(delta);
-        *d -= cancel;
+        let mut cur = st.pending_latency_drain.load(Ordering::Acquire);
+        let cancel = loop {
+            if cur == 0 {
+                break 0;
+            }
+            let c = cur.min(delta);
+            match st.pending_latency_drain.compare_exchange_weak(
+                cur,
+                cur - c,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break c,
+                Err(next) => cur = next,
+            }
+        };
         let release = delta - cancel;
         if release > 0 {
             st.latency.release(release as i32);
         }
     } else if n < prev {
         let mut rem = prev - n;
-        let mut d = st.pending_latency_drain.lock().unwrap();
         while rem > 0 && st.latency.try_take() {
             rem -= 1;
         }
-        *d += rem;
+        if rem > 0 {
+            st.pending_latency_drain.fetch_add(rem, Ordering::AcqRel);
+            // Re-check for any permit released between `try_take` and `fetch_add`.
+            while rem > 0 {
+                let mut cur = st.pending_latency_drain.load(Ordering::Acquire);
+                let took_drain = loop {
+                    if cur == 0 {
+                        break false;
+                    }
+                    match st.pending_latency_drain.compare_exchange_weak(
+                        cur,
+                        cur - 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break true,
+                        Err(next) => cur = next,
+                    }
+                };
+                if !took_drain {
+                    break;
+                }
+                if st.latency.try_take() {
+                    rem -= 1;
+                } else {
+                    st.pending_latency_drain.fetch_add(1, Ordering::AcqRel);
+                    break;
+                }
+            }
+        }
     }
     log::debug!(target: "d3d", "SetMaximumFrameLatency({n})");
     st.max_latency = n;

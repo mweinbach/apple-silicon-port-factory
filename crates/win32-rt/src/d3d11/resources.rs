@@ -127,8 +127,58 @@ pub struct MapState {
     pub writable: bool,
     /// For deferred-context `WRITE_DISCARD` / `WRITE_NO_OVERWRITE`, a CPU scratch buffer.
     pub deferred_scratch: Option<Vec<u8>>,
+    /// For immediate-context dynamic texture `Map(WRITE_DISCARD)`, a ring-suballocated
+    /// upload slice copied into the private texture on `Unmap` (avoids stalling idle).
+    pub discard_upload: Option<(Arc<MtlResource>, d3d12_metal::layout::PlacedFootprint)>,
     pub row_pitch: u32,
     pub depth_pitch: u32,
+}
+
+/// Per-subresource active `Map` table with an inline slot for subresource 0
+/// (the common case for buffers and single-subresource textures), avoiding
+/// `HashMap` hashing and allocation on subresource 0.
+#[derive(Default)]
+pub struct MappedSubresources {
+    sub0: Option<MapState>,
+    rest: HashMap<u32, MapState>,
+}
+
+impl MappedSubresources {
+    #[inline]
+    pub fn contains_key(&self, sub: &u32) -> bool {
+        if *sub == 0 {
+            self.sub0.is_some()
+        } else {
+            self.rest.contains_key(sub)
+        }
+    }
+
+    #[inline]
+    pub fn insert(&mut self, sub: u32, state: MapState) -> Option<MapState> {
+        if sub == 0 {
+            self.sub0.replace(state)
+        } else {
+            self.rest.insert(sub, state)
+        }
+    }
+
+    #[inline]
+    pub fn remove(&mut self, sub: &u32) -> Option<MapState> {
+        if *sub == 0 {
+            self.sub0.take()
+        } else {
+            self.rest.remove(sub)
+        }
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, sub: &u32) -> Option<&mut MapState> {
+        if *sub == 0 {
+            self.sub0.as_mut()
+        } else {
+            self.rest.get_mut(sub)
+        }
+    }
 }
 
 /// Backing Metal resource + optional byte offset (non-zero for ring-suballocated
@@ -143,13 +193,21 @@ pub struct ResourceBacking {
 /// SRV barriers on read-only textures across consecutive draws.
 pub mod gpu_state {
     pub const COMMON: u32 = 0;
+    pub const VERTEX_AND_CONSTANT_BUFFER: u32 = 0x1;
+    pub const INDEX_BUFFER: u32 = 0x2;
     pub const RENDER_TARGET: u32 = 0x4;
     pub const UNORDERED_ACCESS: u32 = 0x8;
     pub const DEPTH_WRITE: u32 = 0x10;
+    pub const DEPTH_READ: u32 = 0x20;
+    pub const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     pub const SRV_ALL: u32 = 0xC0;
     pub const INDIRECT_ARGUMENT: u32 = 0x200;
     pub const COPY_DEST: u32 = 0x400;
-    pub const WRITE_MASK: u32 = RENDER_TARGET | UNORDERED_ACCESS | DEPTH_WRITE | COPY_DEST;
+    pub const COPY_SOURCE: u32 = 0x800;
+    pub const RESOLVE_DEST: u32 = 0x1000;
+    pub const RESOLVE_SOURCE: u32 = 0x2000;
+    pub const WRITE_MASK: u32 =
+        RENDER_TARGET | UNORDERED_ACCESS | DEPTH_WRITE | COPY_DEST | RESOLVE_DEST;
 }
 
 /// Shared state backing any D3D11 resource COM object.
@@ -163,9 +221,12 @@ pub struct ResourceCore {
     pub version: AtomicU64,
     /// Last D3D12 GPU state observed on this resource (see [`gpu_state`]).
     pub last_gpu_state: AtomicU32,
+    /// Last submitted queue timeline value for CPU-accessible resources (`u64::MAX` while
+    /// referenced in the open unsubmitted immediate command list; `0` if never submitted).
+    pub last_submit_tv: AtomicU64,
     /// Lazily allocated READBACK staging buffer for CPU `Map`/`Unmap` of textures.
     pub tex_staging: Mutex<Option<TexStaging>>,
-    pub mapped: Mutex<HashMap<u32, MapState>>,
+    pub mapped: Mutex<MappedSubresources>,
     pub eviction_priority: AtomicU32,
     pub min_lod_bits: AtomicU32,
     /// Current stream-output filled byte offset on this buffer (updated by `SOSetTargets`
@@ -196,6 +257,10 @@ impl Drop for ResourceCore {
 pub struct TexStaging {
     pub buf: Arc<MtlResource>,
     pub layouts: Vec<d3d12_metal::layout::SubresourceLayout>,
+    /// Timeline value and subresource of the latest `Map(READ, DO_NOT_WAIT)` copy
+    /// queued into `buf` (`0` = none / invalidated by a subsequent write).
+    pub readback_tv: u64,
+    pub readback_sub: u32,
 }
 
 impl ResourceCore {
@@ -231,6 +296,7 @@ impl ResourceCore {
         };
         self.version.fetch_add(1, Ordering::Release);
         self.last_gpu_state.store(gpu_state::COMMON, Ordering::Release);
+        self.last_submit_tv.store(0, Ordering::Release);
         let bind = self.kind.bind_flags();
         if (bind & (bind_flag::CONSTANT_BUFFER | bind_flag::SHADER_RESOURCE | bind_flag::UNORDERED_ACCESS)) != 0 {
             self.notify_desc_resource_changed();
@@ -347,7 +413,12 @@ impl ResourceCore {
                 .map_err(|e| format!("tex staging alloc: {e:?}"))?,
         );
         buf.register_ptr();
-        *g = Some(TexStaging { buf: buf.clone(), layouts: layouts.clone() });
+        *g = Some(TexStaging {
+            buf: buf.clone(),
+            layouts: layouts.clone(),
+            readback_tv: 0,
+            readback_sub: 0,
+        });
         Ok((buf, layouts))
     }
 
@@ -363,8 +434,9 @@ impl ResourceCore {
             mtl: RwLock::new(ResourceBacking { mtl, offset: 0 }),
             version: AtomicU64::new(1),
             last_gpu_state: AtomicU32::new(gpu_state::COMMON),
+            last_submit_tv: AtomicU64::new(0),
             tex_staging: Mutex::new(None),
-            mapped: Mutex::new(HashMap::new()),
+            mapped: Mutex::new(MappedSubresources::default()),
             eviction_priority: AtomicU32::new(0x7800_0000), // DXGI_RESOURCE_PRIORITY_NORMAL
             min_lod_bits: AtomicU32::new(0),
             so_written_bytes: AtomicU32::new(0),
@@ -1593,6 +1665,7 @@ unsafe extern "win64" fn surf_map(this: *mut Obj<DxgiSurface>, rect: *mut DXGI_M
                 map_type: flags,
                 writable: has_write,
                 deferred_scratch: None,
+                discard_upload: None,
                 row_pitch: 0,
                 depth_pitch: 0,
             },
@@ -1707,8 +1780,12 @@ unsafe extern "win64" fn surf_unmap(this: *mut Obj<DxgiSurface>) -> HRESULT {
             exec.has_work = true;
             exec.keep((mtl, staging_buf));
         }
+        if let Some(ts) = core.tex_staging.lock().unwrap().as_mut() {
+            ts.readback_tv = 0;
+        }
         core.last_gpu_state.store(gpu_state::COPY_DEST, Ordering::Release);
         surf.device.flush_and_wait_idle();
+        core.last_submit_tv.store(0, Ordering::Release);
     }
     if surf.device.is_removed() { DXGI_ERROR_DEVICE_REMOVED } else { S_OK }
 }
@@ -1772,6 +1849,7 @@ unsafe extern "win64" fn surf_get_dc(
                 map_type: dxgi_map::READ | dxgi_map::WRITE,
                 writable: true,
                 deferred_scratch: None,
+                discard_upload: None,
                 row_pitch: 0,
                 depth_pitch: 0,
             },
@@ -1917,8 +1995,12 @@ unsafe extern "win64" fn surf_release_dc(
         exec.has_work = true;
         exec.keep((mtl, staging_buf));
     }
+    if let Some(ts) = core.tex_staging.lock().unwrap().as_mut() {
+        ts.readback_tv = 0;
+    }
     core.last_gpu_state.store(gpu_state::COPY_DEST, Ordering::Release);
     surf.device.flush_and_wait_idle();
+    core.last_submit_tv.store(0, Ordering::Release);
     if surf.device.is_removed() { DXGI_ERROR_DEVICE_REMOVED } else { S_OK }
 }
 unsafe extern "win64" fn surf_get_resource(

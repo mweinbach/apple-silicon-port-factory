@@ -310,7 +310,7 @@ unsafe extern "win64" fn signal(this: PQ, f: *mut c_void, v: u64) -> HRESULT {
     let q = queue.q.clone();
     let health = queue.health.clone();
     let fp = cs::SendPtr(fp as *const c_void);
-    com_add_ref(fp.0 as *mut c_void);
+    Obj::add_ref(fp.0 as fence::PF);
     cs::submit_queue_op(move || {
         crate::hitch::queue_op(crate::hitch::QOP_SIGNAL_EXEC, kind, fp.get() as u64, v);
         if crate::wait_trace::enabled() {
@@ -324,7 +324,7 @@ unsafe extern "win64" fn signal(this: PQ, f: *mut c_void, v: u64) -> HRESULT {
         if !health.removed() {
             q.signal(&Obj::get(fp.get() as fence::PF).f, v);
         }
-        com_release(fp.get() as *mut c_void);
+        Obj::release(fp.get() as fence::PF);
     });
     S_OK
 }
@@ -363,7 +363,7 @@ unsafe extern "win64" fn wait(this: PQ, f: *mut c_void, v: u64) -> HRESULT {
     let q = queue.q.clone();
     let health = queue.health.clone();
     let fp = cs::SendPtr(fp as *const c_void);
-    com_add_ref(fp.0 as *mut c_void);
+    Obj::add_ref(fp.0 as fence::PF);
     cs::submit_queue_op(move || {
         crate::hitch::queue_op(crate::hitch::QOP_WAIT_EXEC, kind, fp.get() as u64, v);
         if crate::wait_trace::enabled() {
@@ -377,7 +377,7 @@ unsafe extern "win64" fn wait(this: PQ, f: *mut c_void, v: u64) -> HRESULT {
         if !health.removed() {
             q.wait(&Obj::get(fp.get() as fence::PF).f, v);
         }
-        com_release(fp.get() as *mut c_void);
+        Obj::release(fp.get() as fence::PF);
     });
     S_OK
 }

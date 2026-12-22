@@ -125,12 +125,13 @@ type Job = Box<dyn FnOnce() + Send>;
 
 struct CsJob {
     run: Job,
-    /// True for lightweight queue-level operations (`ExecuteCommandLists`, `Signal`,
-    /// `Wait`) that can safely coalesce with buffered command buffers already queued
-    /// on a `Queue`. False for command-list encoding batches (`CmdBuf::run`),
-    /// allocator resets, and deferred drops: buffered closed CBs are flushed to Metal
-    /// BEFORE running those jobs so the GPU never sits idle while the CS thread
-    /// spends 0.5-1.5 ms encoding the next command list.
+    /// True for lightweight operations (`ExecuteCommandLists`, `Signal`, `Wait`,
+    /// and deferred GPU drops) that stay strictly FIFO-ordered with earlier CS jobs
+    /// without forcing buffered closed command buffers to flush to Metal first.
+    /// False for command-list encoding batches (`CmdBuf::run`) and allocator resets:
+    /// buffered closed CBs are flushed to Metal BEFORE running those jobs so the
+    /// GPU never sits idle while the CS thread spends 0.5-1.5 ms encoding the next
+    /// command list.
     queue_op: bool,
 }
 
@@ -145,6 +146,7 @@ struct State {
     pushed: u64,
     done: u64,
     waiters: usize,
+    sleeping: bool,
     last_wake: crate::wait_trace::WakeInfo,
 }
 
@@ -197,6 +199,7 @@ fn cs() -> &'static Cs {
                 pushed: 0,
                 done: 0,
                 waiters: 0,
+                sleeping: false,
                 last_wake: crate::wait_trace::WakeInfo::empty(),
             }),
             work: Condvar::new(),
@@ -232,18 +235,22 @@ fn run_thread() {
                     d3d12_metal::metal::queue::Queue::flush_all_pending_cbs();
                     st = cs.q.lock().unwrap();
                 } else if d3d12_metal::metal::queue::has_pending_signals() {
+                    st.sleeping = true;
                     let (new_st, timeout) = cs
                         .work
                         .wait_timeout(st, std::time::Duration::from_millis(2))
                         .unwrap();
                     st = new_st;
+                    st.sleeping = false;
                     if timeout.timed_out() && st.jobs.is_empty() {
                         drop(st);
                         d3d12_metal::metal::queue::Queue::flush_all_pending_work();
                         st = cs.q.lock().unwrap();
                     }
                 } else {
+                    st.sleeping = true;
                     st = cs.work.wait(st).unwrap();
+                    st.sleeping = false;
                 }
             }
         };
@@ -282,33 +289,41 @@ fn run_thread() {
 /// for unrelated (possibly dependent) work enqueued by another thread.
 pub(super) fn push_job(job: impl FnOnce() + Send + 'static, queue_op: bool) -> u64 {
     let cs = cs();
-    let mut st = cs.q.lock().unwrap();
-    st.jobs.push_back(CsJob { run: Box::new(job), queue_op });
-    st.pushed += 1;
-    cs.work.notify_one();
-    st.pushed
+    let (seq, wake) = {
+        let mut st = cs.q.lock().unwrap();
+        st.jobs.push_back(CsJob { run: Box::new(job), queue_op });
+        st.pushed += 1;
+        let wake = st.sleeping;
+        st.sleeping = false;
+        (st.pushed, wake)
+    };
+    if wake {
+        cs.work.notify_one();
+    }
+    seq
 }
 
-/// Run `job` (command-list encoding, allocator reset, or deferred drop) on the
-/// CS thread after everything submitted before it. Any previously buffered closed
-/// command buffers are flushed to Metal before `job` runs.
+/// Run `job` (command-list encoding or allocator reset) on the CS thread after
+/// everything submitted before it. Any previously buffered closed command
+/// buffers are flushed to Metal before `job` runs.
 pub fn submit(job: impl FnOnce() + Send + 'static) {
     push_job(job, false);
 }
 
-/// Run a queue-level operation (`ExecuteCommandLists`, `Signal`, `Wait`) on the
-/// CS thread after everything submitted before it, allowing adjacent queued
-/// submissions to coalesce into one Metal commit batch.
+/// Run a lightweight operation (`ExecuteCommandLists`, `Signal`, `Wait`, or
+/// deferred GPU drop) on the CS thread after everything submitted before it,
+/// allowing adjacent queued submissions to coalesce into one Metal commit batch.
 pub fn submit_queue_op(job: impl FnOnce() + Send + 'static) {
     push_job(job, true);
 }
 
 /// Defer dropping a GPU-backed object until every command previously queued on
 /// the CS thread has been encoded and every live GPU queue has completed all
-/// work submitted so far.
+/// work submitted so far. Uses `queue_op: true` to preserve FIFO ordering without
+/// triggering a premature Metal commit of buffered closed command buffers.
 pub fn defer_gpu_drop<T: Send + 'static>(obj: T) {
     if enabled() && !ON_CS.with(|c| c.get()) {
-        submit(move || d3d12_metal::metal::queue::defer_release_all(obj));
+        submit_queue_op(move || d3d12_metal::metal::queue::defer_release_all(obj));
     } else {
         d3d12_metal::metal::queue::defer_release_all(obj);
     }
@@ -319,7 +334,7 @@ pub fn defer_gpu_drop<T: Send + 'static>(obj: T) {
 /// stays ordered strictly after earlier async `ExecuteCommandLists` jobs).
 pub fn defer_gpu_drop_with<T: Send + 'static>(obj: T, before_drop: impl FnOnce(&T) + Send + 'static) {
     if enabled() && !ON_CS.with(|c| c.get()) {
-        submit(move || {
+        submit_queue_op(move || {
             before_drop(&obj);
             d3d12_metal::metal::queue::defer_release_all(obj);
         });

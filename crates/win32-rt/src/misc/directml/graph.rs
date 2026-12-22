@@ -524,6 +524,41 @@ unsafe fn try_run_gemm_gpu(
     persist_buf: Option<&BufferBinding>,
     bt: &BindingTableState,
 ) -> bool {
+    if !d3d12_metal::metal::m41::directml_gpu_enabled() || !matches!(spec, OpSpec::Gemm { .. }) {
+        return false;
+    }
+    let resolve_input = |slot: usize| -> Option<BufferBinding> {
+        if let Some(Some(bb)) = flat_inputs.get(slot) {
+            if bb.resource_ptr != 0 {
+                return Some(bb.clone());
+            }
+        }
+        if let Some(&(_, p_off, p_len)) = compiled.persistent_inputs.iter().find(|&&(idx, _, _)| idx == slot) {
+            if let Some(pb) = persist_buf {
+                return Some(BufferBinding {
+                    resource_ptr: pb.resource_ptr,
+                    offset: pb.offset.saturating_add(p_off),
+                    size: p_len,
+                });
+            }
+        }
+        None
+    };
+    let Some(out_bb) = bt.outputs.first().and_then(|s| s.first_buffer()) else {
+        return false;
+    };
+    let a_bb = resolve_input(0);
+    let b_bb = resolve_input(1);
+    let c_bb = resolve_input(2);
+    try_run_gemm_gpu_bindings(spec, [a_bb.as_ref(), b_bb.as_ref(), c_bb.as_ref()], out_bb)
+}
+
+/// Core Metal 4.1 MPP GPU GEMM dispatcher shared by single-op and graph execution.
+unsafe fn try_run_gemm_gpu_bindings(
+    spec: &OpSpec,
+    in_bbs: [Option<&BufferBinding>; 3],
+    out_bb: &BufferBinding,
+) -> bool {
     if !d3d12_metal::metal::m41::directml_gpu_enabled() {
         return false;
     }
@@ -588,29 +623,7 @@ unsafe fn try_run_gemm_gpu(
         return false;
     };
 
-    let resolve_input = |slot: usize| -> Option<BufferBinding> {
-        if let Some(Some(bb)) = flat_inputs.get(slot) {
-            if bb.resource_ptr != 0 {
-                return Some(bb.clone());
-            }
-        }
-        if let Some(&(_, p_off, p_len)) = compiled.persistent_inputs.iter().find(|&&(idx, _, _)| idx == slot) {
-            if let Some(pb) = persist_buf {
-                return Some(BufferBinding {
-                    resource_ptr: pb.resource_ptr,
-                    offset: pb.offset.saturating_add(p_off),
-                    size: p_len,
-                });
-            }
-        }
-        None
-    };
-
-    let (Some(a_bb), Some(b_bb), Some(out_bb)) = (
-        resolve_input(0),
-        resolve_input(1),
-        bt.outputs.first().and_then(|s| s.first_buffer()).cloned(),
-    ) else {
+    let (Some(a_bb), Some(b_bb)) = (in_bbs[0], in_bbs[1]) else {
         return false;
     };
     let resolve_res = |bb: &BufferBinding, td: &TensorDesc| -> Option<(Arc<MtlResource>, u64)> {
@@ -632,9 +645,9 @@ unsafe fn try_run_gemm_gpu(
     };
 
     let (Some((a_res, a_off)), Some((b_res, b_off)), Some((out_res, out_off))) = (
-        resolve_res(&a_bb, a),
-        resolve_res(&b_bb, b),
-        resolve_res(&out_bb, output),
+        resolve_res(a_bb, a),
+        resolve_res(b_bb, b),
+        resolve_res(out_bb, output),
     ) else {
         return false;
     };
@@ -647,10 +660,10 @@ unsafe fn try_run_gemm_gpu(
             if cd.data_type != output.data_type || cd.sizes.is_empty() {
                 return false;
             }
-            let Some(c_bb) = resolve_input(2) else {
+            let Some(c_bb) = in_bbs[2] else {
                 return false;
             };
-            let Some(c_pair) = resolve_res(&c_bb, cd) else {
+            let Some(c_pair) = resolve_res(c_bb, cd) else {
                 return false;
             };
             let cr = cd.sizes.len();
@@ -805,22 +818,24 @@ pub(super) unsafe fn run_single_op(
 }
 
 /// Execute a compiled multi-node DirectML graph in topological order.
+/// Graph inputs are read lazily so `OpSpec::Gemm` nodes executed directly on GPU
+/// (when their inputs/output are GPU-backed graph buffers) avoid CPU staging.
 pub(super) unsafe fn run_graph(graph: &GraphPlan, bt: &BindingTableState) {
     crate::d3d12::cs::flush();
-    // Read all graph inputs once.
-    let mut graph_in_bufs: Vec<Option<Vec<u8>>> = vec![None; graph.input_count];
+    let gpu_gemm_on = d3d12_metal::metal::m41::directml_gpu_enabled();
+    let mut graph_in_min_len: Vec<usize> = vec![0; graph.input_count];
     for &(g_in, to_node, to_slot) in &graph.input_edges {
-        if g_in < graph.input_count && graph_in_bufs[g_in].is_none() {
+        if g_in < graph.input_count {
             let min_len = graph
                 .nodes
                 .get(to_node)
                 .and_then(|n| n.input_descs().get(to_slot).copied().flatten())
                 .map_or(0, |t| t.total_bytes as usize);
-            if let Some(bb) = bt.inputs.get(g_in).and_then(|s| s.first_buffer()) {
-                graph_in_bufs[g_in] = read_d3d12_buffer(bb, min_len);
-            }
+            graph_in_min_len[g_in] = graph_in_min_len[g_in].max(min_len);
         }
     }
+    let mut graph_in_bufs: Vec<Option<Vec<u8>>> = vec![None; graph.input_count];
+    let mut graph_in_loaded: Vec<bool> = vec![false; graph.input_count];
 
     let mut node_outputs: Vec<Vec<Option<Vec<u8>>>> = graph
         .nodes
@@ -830,8 +845,84 @@ pub(super) unsafe fn run_graph(graph: &GraphPlan, bt: &BindingTableState) {
 
     for &node_idx in &graph.order {
         let spec = &graph.nodes[node_idx];
+
+        // Dispatch GPU-backed `OpSpec::Gemm` nodes whose inputs are graph inputs and
+        // whose sole consumer is a single graph output (no intermediate edges).
+        if gpu_gemm_on && matches!(spec, OpSpec::Gemm { .. }) {
+            let has_inter_in = graph.inter_edges.iter().any(|&(_, _, tn, _)| tn == node_idx);
+            let has_inter_out = graph.inter_edges.iter().any(|&(fn_, fs, _, _)| fn_ == node_idx && fs == 0);
+            if !has_inter_in && !has_inter_out {
+                let mut out_edges = graph
+                    .output_edges
+                    .iter()
+                    .filter(|&&(fn_, fs, _)| fn_ == node_idx && fs == 0);
+                if let (Some(&(_, _, g_out)), None) = (out_edges.next(), out_edges.next()) {
+                    if let Some(out_bb) = bt.outputs.get(g_out).and_then(|s| s.first_buffer()) {
+                        let mut in_bbs: [Option<&BufferBinding>; 3] = [None, None, None];
+                        let mut used_g_in: [Option<usize>; 3] = [None, None, None];
+                        for &(g_in, to_n, to_slot) in &graph.input_edges {
+                            if to_n == node_idx && to_slot < 3 {
+                                in_bbs[to_slot] = bt.inputs.get(g_in).and_then(|s| s.first_buffer());
+                                used_g_in[to_slot] = Some(g_in);
+                            }
+                        }
+                        // Refuse GPU write if `out_bb` aliases an unrelated graph input in a
+                        // multi-node graph so later nodes never observe a clobbered input.
+                        let mut alias_conflict = false;
+                        if graph.nodes.len() > 1 && out_bb.resource_ptr != 0 {
+                            if let Some(out_res) =
+                                crate::d3d12::resource::from_ptr(out_bb.resource_ptr as *mut c_void)
+                            {
+                                let out_len = spec
+                                    .output_descs()
+                                    .first()
+                                    .copied()
+                                    .flatten()
+                                    .map_or(out_bb.size, |t| t.total_bytes);
+                                let out_va = out_res.r.gpu_va.saturating_add(out_bb.offset);
+                                for (gi, &min_len) in graph_in_min_len.iter().enumerate() {
+                                    if used_g_in.contains(&Some(gi)) {
+                                        continue;
+                                    }
+                                    if let Some(ibb) = bt.inputs.get(gi).and_then(|s| s.first_buffer()) {
+                                        if ibb.resource_ptr != 0 {
+                                            if let Some(ir) = crate::d3d12::resource::from_ptr(
+                                                ibb.resource_ptr as *mut c_void,
+                                            ) {
+                                                let ilen = ibb.size.max(min_len as u64);
+                                                let iva = ir.r.gpu_va.saturating_add(ibb.offset);
+                                                if out_res.r.gpu_va != 0
+                                                    && ir.r.gpu_va != 0
+                                                    && ranges_overlap(out_va, out_len, iva, ilen)
+                                                {
+                                                    alias_conflict = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !alias_conflict && try_run_gemm_gpu_bindings(spec, in_bbs, out_bb) {
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
         let in_descs = spec.input_descs();
         let out_descs = spec.output_descs();
+
+        for &(g_in, to_n, _) in &graph.input_edges {
+            if to_n == node_idx && g_in < graph.input_count && !graph_in_loaded[g_in] {
+                graph_in_loaded[g_in] = true;
+                if let Some(bb) = bt.inputs.get(g_in).and_then(|s| s.first_buffer()) {
+                    graph_in_bufs[g_in] = read_d3d12_buffer(bb, graph_in_min_len[g_in]);
+                }
+            }
+        }
 
         let mut in_slices: Vec<Option<&[u8]>> = vec![None; in_descs.len()];
         for &(g_in, to_n, to_slot) in &graph.input_edges {

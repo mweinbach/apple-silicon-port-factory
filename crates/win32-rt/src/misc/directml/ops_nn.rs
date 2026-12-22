@@ -5,6 +5,248 @@
 use super::abi::*;
 use super::ops::{quantize_saturate, FusedAct, OpSpec, TensorDesc};
 
+#[cfg(target_vendor = "apple")]
+#[link(name = "Accelerate", kind = "framework")]
+extern "C" {
+    fn cblas_sgemm(
+        order: i32,
+        trans_a: i32,
+        trans_b: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a: *const f32,
+        lda: i32,
+        b: *const f32,
+        ldb: i32,
+        beta: f32,
+        c: *mut f32,
+        ldc: i32,
+    );
+}
+
+#[cfg(target_vendor = "apple")]
+fn is_contiguous_row_major(td: &TensorDesc) -> bool {
+    let mut expected = 1u64;
+    for d in (0..td.sizes.len()).rev() {
+        let sz = td.sizes[d] as u64;
+        if sz > 1 && td.strides[d] as u64 != expected {
+            return false;
+        }
+        let Some(next) = expected.checked_mul(sz) else {
+            return false;
+        };
+        expected = next;
+    }
+    true
+}
+
+#[cfg(target_vendor = "apple")]
+fn matches_batch_dims(td: &TensorDesc, batch_dims: &[u32]) -> bool {
+    let tb = td.sizes.len().saturating_sub(2);
+    let ob = batch_dims.len();
+    if tb > ob && td.sizes[..tb - ob].iter().any(|&s| s != 1) {
+        return false;
+    }
+    for rev_i in 0..ob {
+        let out_sz = batch_dims[ob - 1 - rev_i];
+        let td_sz = if rev_i < tb { td.sizes[tb - 1 - rev_i] } else { 1 };
+        if td_sz != out_sz {
+            return false;
+        }
+    }
+    true
+}
+
+/// Fast path for contiguous row-major `f32` CPU GEMM (no striding or batch broadcast on A/B)
+/// backed by Apple Accelerate `cblas_sgemm`, with full support for broadcast `C` and fused
+/// activations.
+#[cfg(target_vendor = "apple")]
+#[allow(clippy::too_many_arguments)]
+fn try_gemm_f32_accelerate(
+    a: &TensorDesc,
+    b: &TensorDesc,
+    c: Option<&TensorDesc>,
+    output: &TensorDesc,
+    trans_a: bool,
+    trans_b: bool,
+    alpha: f32,
+    beta: f32,
+    fused: Option<FusedAct>,
+    ab: &[u8],
+    bb: &[u8],
+    cb: Option<&[u8]>,
+    out_b: &mut [u8],
+) -> bool {
+    const CBLAS_ROW_MAJOR: i32 = 101;
+    const CBLAS_NO_TRANS: i32 = 111;
+    const CBLAS_TRANS: i32 = 112;
+
+    if !cfg!(target_endian = "little")
+        || a.data_type != DML_TENSOR_DATA_TYPE_FLOAT32
+        || b.data_type != DML_TENSOR_DATA_TYPE_FLOAT32
+        || output.data_type != DML_TENSOR_DATA_TYPE_FLOAT32
+    {
+        return false;
+    }
+    if !(ab.as_ptr() as usize).is_multiple_of(4)
+        || !(bb.as_ptr() as usize).is_multiple_of(4)
+        || !(out_b.as_ptr() as usize).is_multiple_of(4)
+    {
+        return false;
+    }
+    let (a_rank, b_rank, out_rank) = (a.sizes.len(), b.sizes.len(), output.sizes.len());
+    if a_rank < 2 || b_rank < 2 || out_rank < 2 {
+        return false;
+    }
+    let m = output.sizes[out_rank - 2] as usize;
+    let n = output.sizes[out_rank - 1] as usize;
+    let a_rows = a.sizes[a_rank - 2] as usize;
+    let a_cols = a.sizes[a_rank - 1] as usize;
+    let b_rows = b.sizes[b_rank - 2] as usize;
+    let b_cols = b.sizes[b_rank - 1] as usize;
+    let k = if trans_a { a_rows } else { a_cols };
+    if (if trans_a { a_cols != m } else { a_rows != m })
+        || (if trans_b { b_rows != n || b_cols != k } else { b_rows != k || b_cols != n })
+    {
+        return false;
+    }
+    if m == 0 || n == 0 || k == 0 {
+        return false;
+    }
+    if !is_contiguous_row_major(a)
+        || !is_contiguous_row_major(b)
+        || !is_contiguous_row_major(output)
+    {
+        return false;
+    }
+    let batch_dims = &output.sizes[..out_rank - 2];
+    let Some(batch_total) = batch_dims
+        .iter()
+        .try_fold(1usize, |acc, &v| acc.checked_mul(v as usize))
+    else {
+        return false;
+    };
+    if batch_total == 0 {
+        return true;
+    }
+    if !matches_batch_dims(a, batch_dims) || !matches_batch_dims(b, batch_dims) {
+        return false;
+    }
+    let (Some(a_mat), Some(b_mat), Some(o_mat)) =
+        (m.checked_mul(k), k.checked_mul(n), m.checked_mul(n))
+    else {
+        return false;
+    };
+    let (Some(total_a), Some(total_b), Some(total_out)) = (
+        batch_total.checked_mul(a_mat),
+        batch_total.checked_mul(b_mat),
+        batch_total.checked_mul(o_mat),
+    ) else {
+        return false;
+    };
+    let (Some(a_need), Some(b_need), Some(o_need)) =
+        (total_a.checked_mul(4), total_b.checked_mul(4), total_out.checked_mul(4))
+    else {
+        return false;
+    };
+    if ab.len() < a_need || bb.len() < b_need || out_b.len() < o_need {
+        return false;
+    }
+    let (Ok(m_i), Ok(n_i), Ok(k_i), Ok(lda), Ok(ldb), Ok(ldc)) = (
+        i32::try_from(m),
+        i32::try_from(n),
+        i32::try_from(k),
+        i32::try_from(a_cols.max(1)),
+        i32::try_from(b_cols.max(1)),
+        i32::try_from(n.max(1)),
+    ) else {
+        return false;
+    };
+
+    let mut eff_beta = 0.0f32;
+    let mut post_add_c = false;
+    if let (Some(c_desc), Some(c_buf)) = (c, cb) {
+        if beta != 0.0 {
+            let cr = c_desc.sizes.len();
+            if c_desc.data_type == DML_TENSOR_DATA_TYPE_FLOAT32
+                && cr >= 2
+                && c_desc.sizes[cr - 2] as usize == m
+                && c_desc.sizes[cr - 1] as usize == n
+                && is_contiguous_row_major(c_desc)
+                && matches_batch_dims(c_desc, batch_dims)
+                && c_buf.len() >= o_need
+            {
+                out_b[..o_need].copy_from_slice(&c_buf[..o_need]);
+                eff_beta = beta;
+            } else {
+                post_add_c = true;
+            }
+        }
+    }
+
+    let ta = if trans_a { CBLAS_TRANS } else { CBLAS_NO_TRANS };
+    let tb = if trans_b { CBLAS_TRANS } else { CBLAS_NO_TRANS };
+    let a_ptr = ab.as_ptr() as *const f32;
+    let b_ptr = bb.as_ptr() as *const f32;
+    let out_ptr = out_b.as_mut_ptr() as *mut f32;
+    unsafe {
+        for bi in 0..batch_total {
+            cblas_sgemm(
+                CBLAS_ROW_MAJOR,
+                ta,
+                tb,
+                m_i,
+                n_i,
+                k_i,
+                alpha,
+                a_ptr.add(bi * a_mat),
+                lda,
+                b_ptr.add(bi * b_mat),
+                ldb,
+                eff_beta,
+                out_ptr.add(bi * o_mat),
+                ldc,
+            );
+        }
+    }
+    let out_f32 = unsafe { std::slice::from_raw_parts_mut(out_ptr, total_out) };
+    if post_add_c {
+        if let (Some(c_desc), Some(c_buf)) = (c, cb) {
+            let beta_f64 = beta as f64;
+            let mut out_c = vec![0usize; out_rank];
+            for bi in 0..batch_total {
+                let mut tmp = bi;
+                for d in (0..batch_dims.len()).rev() {
+                    let sz = batch_dims[d] as usize;
+                    out_c[d] = tmp % sz;
+                    tmp /= sz;
+                }
+                let base = bi * o_mat;
+                for row in 0..m {
+                    out_c[out_rank - 2] = row;
+                    let row_base = base + row * n;
+                    for col in 0..n {
+                        out_c[out_rank - 1] = col;
+                        let mut y = (out_f32[row_base + col] as f64)
+                            + beta_f64 * c_desc.read_f64(c_buf, &out_c);
+                        if let Some(act) = fused {
+                            y = act.apply(y);
+                        }
+                        out_f32[row_base + col] = y as f32;
+                    }
+                }
+            }
+        }
+    } else if let Some(act) = fused {
+        for v in out_f32.iter_mut() {
+            *v = act.apply(*v as f64) as f32;
+        }
+    }
+    true
+}
+
 /// Shared RoIAlign sampling point computation (reused by `ops_grad::RoiAlignGrad`).
 pub(super) struct RoiBinGrid {
     pub(super) roi_x1: f64,
@@ -168,6 +410,24 @@ pub(super) fn execute_nn_op(op: &OpSpec, inputs: &[Option<&[u8]>], outputs: &mut
                 return;
             };
             let cb = inputs.get(2).and_then(|x| *x);
+            #[cfg(target_vendor = "apple")]
+            if try_gemm_f32_accelerate(
+                a,
+                b,
+                c.as_ref(),
+                output,
+                *trans_a,
+                *trans_b,
+                *alpha,
+                *beta,
+                *fused,
+                ab,
+                bb,
+                cb,
+                out_b,
+            ) {
+                return;
+            }
             let a_rank = a.sizes.len();
             let b_rank = b.sizes.len();
             let mut a_c = vec![0usize; a_rank];

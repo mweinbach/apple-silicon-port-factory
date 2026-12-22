@@ -5,9 +5,14 @@
 
 mod maintenance;
 
-use super::{dispatch::Scope, VkCommandBufferAllocateInfo, VK_ERROR_INITIALIZATION_FAILED};
+use super::{
+    dispatch::Scope, vulkan_backend, VkCommandBufferAllocateInfo, VK_ERROR_INCOMPATIBLE_DRIVER,
+    VK_ERROR_INITIALIZATION_FAILED,
+};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 #[derive(Clone)]
@@ -28,6 +33,48 @@ fn bindings() -> &'static RwLock<Registry> {
     RECORDS.get_or_init(|| RwLock::new(Registry::default()))
 }
 
+// Bumped under `bindings().write()` whenever any command-buffer binding is
+// removed or overwritten so the lock-free per-thread lookup cache below can
+// never serve a freed buffer or a reused device handle, while holding an `Arc`
+// prevents use-after-free on concurrent teardown.
+static REGISTRY_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+struct TlsCmdCache {
+    epoch: u64,
+    buffer: usize,
+    procs: Option<Arc<CommandProcs>>,
+}
+
+thread_local! {
+    static TLS_CMD: RefCell<TlsCmdCache> = const {
+        RefCell::new(TlsCmdCache {
+            epoch: 0,
+            buffer: 0,
+            procs: None,
+        })
+    };
+}
+
+#[inline]
+fn clear_tls() {
+    TLS_CMD.with(|cell| {
+        let mut c = cell.borrow_mut();
+        c.epoch = 0;
+        c.buffer = 0;
+        c.procs = None;
+    });
+}
+
+#[inline]
+fn store_tls(epoch: u64, buffer: usize, procs: Arc<CommandProcs>) {
+    TLS_CMD.with(|cell| {
+        let mut c = cell.borrow_mut();
+        c.epoch = epoch;
+        c.buffer = buffer;
+        c.procs = Some(procs);
+    });
+}
+
 pub(super) fn owner(buffer: usize) -> Option<usize> {
     bindings()
         .read()
@@ -42,46 +89,86 @@ pub(super) unsafe fn allocated(
     info: &VkCommandBufferAllocateInfo,
     buffers: *const usize,
 ) {
-    let mut records = bindings().write().unwrap();
-    let batch = Binding {
-        device,
-        pool: info.command_pool,
-        procs: records.by_device.entry(device).or_default().clone(),
-    };
-    for i in 0..info.command_buffer_count as usize {
-        let buffer = buffers.add(i).read_unaligned();
-        if buffer != 0 {
-            records.by_buffer.insert(buffer, batch.clone());
+    let mut replaced = false;
+    {
+        let mut records = bindings().write().unwrap();
+        let batch = Binding {
+            device,
+            pool: info.command_pool,
+            procs: records.by_device.entry(device).or_default().clone(),
+        };
+        for i in 0..info.command_buffer_count as usize {
+            let buffer = buffers.add(i).read_unaligned();
+            if buffer != 0 && records.by_buffer.insert(buffer, batch.clone()).is_some() {
+                replaced = true;
+            }
         }
+        if replaced {
+            REGISTRY_EPOCH.fetch_add(1, Ordering::Release);
+        }
+    }
+    if replaced {
+        clear_tls();
     }
 }
 
 pub(super) unsafe fn freed(device: usize, pool: u64, count: u32, buffers: *const usize) {
-    let mut records = bindings().write().unwrap();
-    for i in 0..count as usize {
-        let buffer = buffers.add(i).read_unaligned();
-        if records
-            .by_buffer
-            .get(&buffer)
-            .is_some_and(|r| r.device == device && r.pool == pool)
-        {
-            records.by_buffer.remove(&buffer);
+    let mut removed = false;
+    {
+        let mut records = bindings().write().unwrap();
+        for i in 0..count as usize {
+            let buffer = buffers.add(i).read_unaligned();
+            if records
+                .by_buffer
+                .get(&buffer)
+                .is_some_and(|r| r.device == device && r.pool == pool)
+            {
+                records.by_buffer.remove(&buffer);
+                removed = true;
+            }
         }
+        if removed {
+            REGISTRY_EPOCH.fetch_add(1, Ordering::Release);
+        }
+    }
+    if removed {
+        clear_tls();
     }
 }
 
 pub(super) fn forget_pool(device: usize, pool: u64) {
-    bindings()
-        .write()
-        .unwrap()
-        .by_buffer
-        .retain(|_, r| r.device != device || r.pool != pool);
+    let removed = {
+        let mut records = bindings().write().unwrap();
+        let before = records.by_buffer.len();
+        records
+            .by_buffer
+            .retain(|_, r| r.device != device || r.pool != pool);
+        let removed = records.by_buffer.len() != before;
+        if removed {
+            REGISTRY_EPOCH.fetch_add(1, Ordering::Release);
+        }
+        removed
+    };
+    if removed {
+        clear_tls();
+    }
 }
 
 pub(super) fn forget_device(device: usize) {
-    let mut records = bindings().write().unwrap();
-    records.by_buffer.retain(|_, r| r.device != device);
-    records.by_device.remove(&device);
+    let changed = {
+        let mut records = bindings().write().unwrap();
+        let before = records.by_buffer.len();
+        records.by_buffer.retain(|_, r| r.device != device);
+        let removed_dev = records.by_device.remove(&device).is_some();
+        let changed = records.by_buffer.len() != before || removed_dev;
+        if changed {
+            REGISTRY_EPOCH.fetch_add(1, Ordering::Release);
+        }
+        changed
+    };
+    if changed {
+        clear_tls();
+    }
 }
 
 #[inline]
@@ -90,16 +177,31 @@ unsafe fn command_proc(
     name: &CStr,
     slot: impl Fn(&CommandProcs) -> &OnceLock<Result<usize, i32>>,
 ) -> Result<usize, i32> {
-    let binding = {
+    let epoch = REGISTRY_EPOCH.load(Ordering::Acquire);
+    if let Some(cached) = TLS_CMD.with(|cell| {
+        let c = cell.borrow();
+        if c.epoch == epoch && c.buffer == buffer {
+            c.procs.as_ref().and_then(|p| slot(p).get().copied())
+        } else {
+            None
+        }
+    }) {
+        return cached;
+    }
+    let (binding, snap_epoch) = {
         let records = bindings().read().unwrap();
         let binding = records
             .by_buffer
             .get(&buffer)
             .ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
-        if let Some(cached) = slot(&binding.procs).get() {
-            return *cached;
+        let snap_epoch = REGISTRY_EPOCH.load(Ordering::Acquire);
+        if let Some(cached) = slot(&binding.procs).get().copied() {
+            let procs = binding.procs.clone();
+            drop(records);
+            store_tls(snap_epoch, buffer, procs);
+            return cached;
         }
-        binding.clone()
+        (binding.clone(), snap_epoch)
     };
     // Resolve outside the registry lock. Cache negative results too. This
     // device's enabled extensions cannot change during its lifetime.
@@ -107,7 +209,26 @@ unsafe fn command_proc(
         .resolve(binding.device, name)
         .map(|p| p as usize);
     let _ = slot(&binding.procs).set(address);
+    store_tls(snap_epoch, buffer, binding.procs);
     address
+}
+
+/// Resolve a command-buffer entrypoint via the per-device `CommandProcs` cache,
+/// preserving `Scope::Command.resolve`'s `VK_ERROR_INCOMPATIBLE_DRIVER` status
+/// when no Vulkan backend is available.
+#[inline]
+pub(super) unsafe fn resolve_cmd(
+    buffer: usize,
+    name: &CStr,
+    slot: impl Fn(&CommandProcs) -> &OnceLock<Result<usize, i32>>,
+) -> Result<*const c_void, i32> {
+    match command_proc(buffer, name, slot) {
+        Ok(ptr) => Ok(ptr as *const c_void),
+        Err(VK_ERROR_INITIALIZATION_FAILED) if vulkan_backend().is_none() => {
+            Err(VK_ERROR_INCOMPATIBLE_DRIVER)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 // Typed PFN declarations follow Wine 12 include/wine/vulkan.h, generated from
@@ -126,8 +247,29 @@ macro_rules! command_imports {
     };
     ($($name:ident($($arg:ident : $ty:ty),* $(,)?) $(if $valid:expr)? $(=> $fallback:ident)?;)*) => {
         #[derive(Default)]
-        struct CommandProcs {
+        pub(super) struct CommandProcs {
             line_stipple: OnceLock<Result<usize, i32>>,
+            pub(super) begin_command_buffer: OnceLock<Result<usize, i32>>,
+            pub(super) end_command_buffer: OnceLock<Result<usize, i32>>,
+            pub(super) reset_command_buffer: OnceLock<Result<usize, i32>>,
+            pub(super) cmd_begin_rendering: OnceLock<Result<usize, i32>>,
+            pub(super) cmd_begin_rendering_khr: OnceLock<Result<usize, i32>>,
+            pub(super) cmd_end_rendering: OnceLock<Result<usize, i32>>,
+            pub(super) cmd_end_rendering_khr: OnceLock<Result<usize, i32>>,
+            pub(super) cmd_pipeline_barrier2: OnceLock<Result<usize, i32>>,
+            pub(super) cmd_pipeline_barrier2_khr: OnceLock<Result<usize, i32>>,
+            pub(super) cmd_copy_buffer2: OnceLock<Result<usize, i32>>,
+            pub(super) cmd_copy_buffer2_khr: OnceLock<Result<usize, i32>>,
+            pub(super) cmd_copy_image2: OnceLock<Result<usize, i32>>,
+            pub(super) cmd_copy_image2_khr: OnceLock<Result<usize, i32>>,
+            pub(super) cmd_copy_buffer_to_image2: OnceLock<Result<usize, i32>>,
+            pub(super) cmd_copy_buffer_to_image2_khr: OnceLock<Result<usize, i32>>,
+            pub(super) cmd_copy_image_to_buffer2: OnceLock<Result<usize, i32>>,
+            pub(super) cmd_copy_image_to_buffer2_khr: OnceLock<Result<usize, i32>>,
+            pub(super) cmd_blit_image2: OnceLock<Result<usize, i32>>,
+            pub(super) cmd_blit_image2_khr: OnceLock<Result<usize, i32>>,
+            pub(super) cmd_resolve_image2: OnceLock<Result<usize, i32>>,
+            pub(super) cmd_resolve_image2_khr: OnceLock<Result<usize, i32>>,
             $($name: OnceLock<Result<usize, i32>>,)*
         }
 

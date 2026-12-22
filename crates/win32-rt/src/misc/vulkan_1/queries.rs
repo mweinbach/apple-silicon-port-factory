@@ -8,8 +8,9 @@
 //! by Rust or passed as a native scalar reference.
 
 use super::{
-    dispatch::Scope, VkMemoryRequirements, VK_ERROR_EXTENSION_NOT_PRESENT,
-    VK_ERROR_INITIALIZATION_FAILED, VK_INCOMPLETE, VK_SUBOPTIMAL_KHR, VK_SUCCESS,
+    dispatch::{resolve_device_cached, DeviceProcs, Scope},
+    VkMemoryRequirements, VK_ERROR_EXTENSION_NOT_PRESENT, VK_ERROR_INITIALIZATION_FAILED,
+    VK_INCOMPLETE, VK_SUBOPTIMAL_KHR, VK_SUCCESS,
 };
 use std::ffi::{c_void, CStr};
 
@@ -90,20 +91,55 @@ macro_rules! imports {
     };
 }
 
-imports! {
-    Device vkBindBufferMemory(buffer: u64, memory: u64, offset: u64) -> i32
+macro_rules! resolve_cached {
+    ($device:ident, $name:ident, $slot:ident, $result:tt) => {{
+        const SYMBOL: &CStr =
+            match CStr::from_bytes_with_nul(concat!(stringify!($name), "\0").as_bytes()) {
+                Ok(s) => s,
+                Err(_) => unreachable!(),
+            };
+        match resolve_device_cached($device, SYMBOL, |table: &DeviceProcs| &table.$slot) {
+            Ok(ptr) => ptr,
+            Err(error) => return <$result as Return>::reject(error),
+        }
+    }};
+}
+
+macro_rules! cached_device_imports {
+    ($($slot:ident $name:ident($($arg:ident : $ty:ty),*) -> $result:tt if $valid:expr;)*) => {
+        $(
+            pub(crate) unsafe extern "win64" fn $name(device: usize, $($arg: $ty),*) -> $result {
+                if device == 0 || !($valid) {
+                    return <$result as Return>::reject(VK_ERROR_INITIALIZATION_FAILED);
+                }
+                let ptr = resolve_cached!(device, $name, $slot, $result);
+                let call: unsafe extern "C" fn(usize, $($ty),*) -> $result = std::mem::transmute(ptr);
+                call(device, $($arg),*)
+            }
+        )*
+    };
+}
+
+cached_device_imports! {
+    bind_buffer_memory vkBindBufferMemory(buffer: u64, memory: u64, offset: u64) -> i32
         if buffer != 0 && memory != 0;
+    flush_mapped_memory_ranges vkFlushMappedMemoryRanges(count: u32, ranges: *const c_void) -> i32
+        if count != 0 && !ranges.is_null();
+    invalidate_mapped_memory_ranges vkInvalidateMappedMemoryRanges(count: u32, ranges: *const c_void) -> i32
+        if count != 0 && !ranges.is_null();
+    unmap_memory vkUnmapMemory(memory: u64) -> () if memory != 0;
+    update_descriptor_sets vkUpdateDescriptorSets(write_count: u32, writes: *const c_void, copy_count: u32,
+        copies: *const c_void) -> ()
+        if (write_count == 0 || !writes.is_null()) && (copy_count == 0 || !copies.is_null());
+}
+
+imports! {
     Device vkBindImageMemory(image: u64, memory: u64, offset: u64) -> i32
         if image != 0 && memory != 0;
     Device vkBindBufferMemory2(count: u32, infos: *const c_void) -> i32
         if count != 0 && !infos.is_null();
     Device vkBindImageMemory2(count: u32, infos: *const c_void) -> i32
         if count != 0 && !infos.is_null();
-    Device vkFlushMappedMemoryRanges(count: u32, ranges: *const c_void) -> i32
-        if count != 0 && !ranges.is_null();
-    Device vkInvalidateMappedMemoryRanges(count: u32, ranges: *const c_void) -> i32
-        if count != 0 && !ranges.is_null();
-    Device vkUnmapMemory(memory: u64) -> () if memory != 0;
 
     Device vkCopyImageToImage(info: *const c_void) -> i32 if !info.is_null();
     Device vkCopyImageToMemory(info: *const c_void) -> i32 if !info.is_null();
@@ -125,9 +161,6 @@ imports! {
     Device vkFreeDescriptorSets(pool: u64, count: u32, sets: *const u64) -> i32
         if pool != 0 && count != 0 && !sets.is_null();
     Device vkResetDescriptorPool(pool: u64, flags: u32) -> i32 if pool != 0;
-    Device vkUpdateDescriptorSets(write_count: u32, writes: *const c_void, copy_count: u32,
-        copies: *const c_void) -> ()
-        if (write_count == 0 || !writes.is_null()) && (copy_count == 0 || !copies.is_null());
     Device vkUpdateDescriptorSetWithTemplate(set: u64, template: u64, data: *const c_void) -> ()
         if set != 0 && template != 0 && !data.is_null();
 
@@ -185,9 +218,24 @@ macro_rules! plain_outputs {
     };
 }
 
+pub(crate) unsafe extern "win64" fn vkMapMemory(
+    device: usize,
+    memory: u64,
+    offset: u64,
+    size: u64,
+    flags: u32,
+    output: *mut *mut c_void,
+) -> i32 {
+    if device == 0 || output.is_null() || memory == 0 || size == 0 {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let ptr = resolve_cached!(device, vkMapMemory, map_memory, i32);
+    let call: unsafe extern "C" fn(usize, u64, u64, u64, u32, *mut *mut c_void) -> i32 =
+        std::mem::transmute(ptr);
+    staged(output, |value| call(device, memory, offset, size, flags, value))
+}
+
 plain_outputs! {
-    Device vkMapMemory(memory: u64, offset: u64, size: u64, flags: u32) -> i32, *mut c_void
-        where memory != 0 && size != 0;
     Device vkAcquireNextImage2KHR(info: *const c_void) -> i32, u32 where !info.is_null();
     Device vkGetBufferMemoryRequirements(buffer: u64) -> (), VkMemoryRequirements where buffer != 0;
     Device vkGetDeviceMemoryCommitment(memory: u64) -> (), u64 where memory != 0;
@@ -291,7 +339,7 @@ pub(crate) unsafe extern "win64" fn vkUnmapMemory2(device: usize, info: *const c
             };
             // Resolve explicitly. Calling the public void wrapper would hide
             // a failed lookup and incorrectly report success.
-            let ptr = resolve!(Device, device, vkUnmapMemory, i32);
+            let ptr = resolve_cached!(device, vkUnmapMemory, unmap_memory, i32);
             let unmap: unsafe extern "C" fn(usize, u64) = std::mem::transmute(ptr);
             unmap(device, header.memory);
             VK_SUCCESS

@@ -2289,9 +2289,14 @@ pub unsafe extern "win64" fn vkDestroyDevice(device: usize, allocator: *const c_
     if device == 0 {
         return;
     }
-    if live_devices().lock().unwrap().remove(&device).is_none() {
-        return;
+    {
+        let mut devices = live_devices().lock().unwrap();
+        if devices.remove(&device).is_none() {
+            return;
+        }
+        dispatch::bump_device_epoch();
     }
+    dispatch::clear_device_tls();
     shaders::forget_device(device);
     commands::forget_device(device);
     live_queues().lock().unwrap().retain(|_, rec| rec.device != device);
@@ -2478,7 +2483,7 @@ pub unsafe extern "win64" fn vkBeginCommandBuffer(
     if cmd_buf == 0 || begin_info.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let ptr = match dispatch::Scope::Command.resolve(cmd_buf, c"vkBeginCommandBuffer") {
+    let ptr = match commands::resolve_cmd(cmd_buf, c"vkBeginCommandBuffer", |t| &t.begin_command_buffer) {
         Ok(ptr) => ptr,
         Err(error) => return error,
     };
@@ -2490,7 +2495,7 @@ pub unsafe extern "win64" fn vkEndCommandBuffer(cmd_buf: usize) -> i32 {
     if cmd_buf == 0 {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let ptr = match dispatch::Scope::Command.resolve(cmd_buf, c"vkEndCommandBuffer") {
+    let ptr = match commands::resolve_cmd(cmd_buf, c"vkEndCommandBuffer", |t| &t.end_command_buffer) {
         Ok(ptr) => ptr,
         Err(error) => return error,
     };
@@ -2502,7 +2507,7 @@ pub unsafe extern "win64" fn vkResetCommandBuffer(cmd_buf: usize, flags: u32) ->
     if cmd_buf == 0 {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let ptr = match dispatch::Scope::Command.resolve(cmd_buf, c"vkResetCommandBuffer") {
+    let ptr = match commands::resolve_cmd(cmd_buf, c"vkResetCommandBuffer", |t| &t.reset_command_buffer) {
         Ok(ptr) => ptr,
         Err(error) => return error,
     };
@@ -2831,7 +2836,7 @@ pub unsafe extern "win64" fn vkQueueSubmit(
     if queue == 0 || (submit_count != 0 && submits.is_null()) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let ptr = match dispatch::Scope::Queue.resolve(queue, c"vkQueueSubmit") {
+    let ptr = match dispatch::resolve_queue_cached(queue, c"vkQueueSubmit", |t| &t.queue_submit) {
         Ok(ptr) => ptr,
         Err(error) => return error,
     };
@@ -3707,7 +3712,7 @@ pub unsafe extern "win64" fn vkQueuePresentKHR(queue: usize, present_info: *cons
     let Some(vk) = vulkan_backend() else {
         return VK_ERROR_INCOMPATIBLE_DRIVER;
     };
-    let ptr = match dispatch::Scope::Queue.resolve(queue, c"vkQueuePresentKHR") {
+    let ptr = match dispatch::resolve_queue_cached(queue, c"vkQueuePresentKHR", |t| &t.queue_present_khr) {
         Ok(ptr) => ptr,
         Err(error) => return error,
     };
@@ -3801,11 +3806,16 @@ pub unsafe extern "win64" fn vkQueuePresentKHR(queue: usize, present_info: *cons
 // ARM64; entrypoints take 1..4 integer/pointer/handle args with no allocators.
 // ---------------------------------------------------------------------------
 
-unsafe fn forward_cmd_1ptr(name: &CStr, cmd_buf: usize, info: *const c_void) {
+unsafe fn forward_cmd_1ptr(
+    name: &CStr,
+    slot: fn(&commands::CommandProcs) -> &OnceLock<Result<usize, i32>>,
+    cmd_buf: usize,
+    info: *const c_void,
+) {
     if cmd_buf == 0 || info.is_null() {
         return;
     }
-    if let Ok(ptr) = dispatch::Scope::Command.resolve(cmd_buf, name) {
+    if let Ok(ptr) = commands::resolve_cmd(cmd_buf, name, slot) {
         let f: unsafe extern "C" fn(usize, *const c_void) = std::mem::transmute(ptr);
         f(cmd_buf, info);
     }
@@ -3875,18 +3885,18 @@ unsafe fn forward_device_sparse_mem_reqs(
 // -- VK_KHR_dynamic_rendering / Vulkan 1.3 --
 
 pub unsafe extern "win64" fn vkCmdBeginRendering(cmd_buf: usize, rendering_info: *const c_void) {
-    forward_cmd_1ptr(c"vkCmdBeginRendering", cmd_buf, rendering_info);
+    forward_cmd_1ptr(c"vkCmdBeginRendering", |t| &t.cmd_begin_rendering, cmd_buf, rendering_info);
 }
 
 pub unsafe extern "win64" fn vkCmdBeginRenderingKHR(cmd_buf: usize, rendering_info: *const c_void) {
-    forward_cmd_1ptr(c"vkCmdBeginRenderingKHR", cmd_buf, rendering_info);
+    forward_cmd_1ptr(c"vkCmdBeginRenderingKHR", |t| &t.cmd_begin_rendering_khr, cmd_buf, rendering_info);
 }
 
 pub unsafe extern "win64" fn vkCmdEndRendering(cmd_buf: usize) {
     if cmd_buf == 0 {
         return;
     }
-    if let Ok(ptr) = dispatch::Scope::Command.resolve(cmd_buf, c"vkCmdEndRendering") {
+    if let Ok(ptr) = commands::resolve_cmd(cmd_buf, c"vkCmdEndRendering", |t| &t.cmd_end_rendering) {
         let f: unsafe extern "C" fn(usize) = std::mem::transmute(ptr);
         f(cmd_buf);
     }
@@ -3896,7 +3906,7 @@ pub unsafe extern "win64" fn vkCmdEndRenderingKHR(cmd_buf: usize) {
     if cmd_buf == 0 {
         return;
     }
-    if let Ok(ptr) = dispatch::Scope::Command.resolve(cmd_buf, c"vkCmdEndRenderingKHR") {
+    if let Ok(ptr) = commands::resolve_cmd(cmd_buf, c"vkCmdEndRenderingKHR", |t| &t.cmd_end_rendering_khr) {
         let f: unsafe extern "C" fn(usize) = std::mem::transmute(ptr);
         f(cmd_buf);
     }
@@ -3905,11 +3915,11 @@ pub unsafe extern "win64" fn vkCmdEndRenderingKHR(cmd_buf: usize) {
 // -- VK_KHR_synchronization2 / Vulkan 1.3 --
 
 pub unsafe extern "win64" fn vkCmdPipelineBarrier2(cmd_buf: usize, dep_info: *const c_void) {
-    forward_cmd_1ptr(c"vkCmdPipelineBarrier2", cmd_buf, dep_info);
+    forward_cmd_1ptr(c"vkCmdPipelineBarrier2", |t| &t.cmd_pipeline_barrier2, cmd_buf, dep_info);
 }
 
 pub unsafe extern "win64" fn vkCmdPipelineBarrier2KHR(cmd_buf: usize, dep_info: *const c_void) {
-    forward_cmd_1ptr(c"vkCmdPipelineBarrier2KHR", cmd_buf, dep_info);
+    forward_cmd_1ptr(c"vkCmdPipelineBarrier2KHR", |t| &t.cmd_pipeline_barrier2_khr, cmd_buf, dep_info);
 }
 
 unsafe fn forward_cmd_set_event2(
@@ -4040,6 +4050,7 @@ pub unsafe extern "win64" fn vkCmdWriteTimestamp2KHR(
 
 unsafe fn forward_queue_submit2(
     name: &CStr,
+    slot: fn(&dispatch::DeviceProcs) -> &OnceLock<Result<usize, i32>>,
     queue: usize,
     submit_count: u32,
     submits: *const c_void,
@@ -4048,7 +4059,7 @@ unsafe fn forward_queue_submit2(
     if queue == 0 || (submit_count > 0 && submits.is_null()) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let ptr = match dispatch::Scope::Queue.resolve(queue, name) {
+    let ptr = match dispatch::resolve_queue_cached(queue, name, slot) {
         Ok(ptr) => ptr,
         Err(error) => return error,
     };
@@ -4062,7 +4073,7 @@ pub unsafe extern "win64" fn vkQueueSubmit2(
     submits: *const c_void,
     fence: u64,
 ) -> i32 {
-    forward_queue_submit2(c"vkQueueSubmit2", queue, submit_count, submits, fence)
+    forward_queue_submit2(c"vkQueueSubmit2", |t| &t.queue_submit2, queue, submit_count, submits, fence)
 }
 
 pub unsafe extern "win64" fn vkQueueSubmit2KHR(
@@ -4071,7 +4082,7 @@ pub unsafe extern "win64" fn vkQueueSubmit2KHR(
     submits: *const c_void,
     fence: u64,
 ) -> i32 {
-    forward_queue_submit2(c"vkQueueSubmit2KHR", queue, submit_count, submits, fence)
+    forward_queue_submit2(c"vkQueueSubmit2KHR", |t| &t.queue_submit2_khr, queue, submit_count, submits, fence)
 }
 
 // -- VK_KHR_timeline_semaphore / Vulkan 1.2 --
@@ -4178,57 +4189,57 @@ pub unsafe extern "win64" fn vkGetDeviceMemoryOpaqueCaptureAddressKHR(
 // -- VK_KHR_copy_commands2 / Vulkan 1.3 --
 
 pub unsafe extern "win64" fn vkCmdCopyBuffer2(cmd_buf: usize, copy_info: *const c_void) {
-    forward_cmd_1ptr(c"vkCmdCopyBuffer2", cmd_buf, copy_info);
+    forward_cmd_1ptr(c"vkCmdCopyBuffer2", |t| &t.cmd_copy_buffer2, cmd_buf, copy_info);
 }
 
 pub unsafe extern "win64" fn vkCmdCopyBuffer2KHR(cmd_buf: usize, copy_info: *const c_void) {
-    forward_cmd_1ptr(c"vkCmdCopyBuffer2KHR", cmd_buf, copy_info);
+    forward_cmd_1ptr(c"vkCmdCopyBuffer2KHR", |t| &t.cmd_copy_buffer2_khr, cmd_buf, copy_info);
 }
 
 pub unsafe extern "win64" fn vkCmdCopyImage2(cmd_buf: usize, copy_info: *const c_void) {
-    forward_cmd_1ptr(c"vkCmdCopyImage2", cmd_buf, copy_info);
+    forward_cmd_1ptr(c"vkCmdCopyImage2", |t| &t.cmd_copy_image2, cmd_buf, copy_info);
 }
 
 pub unsafe extern "win64" fn vkCmdCopyImage2KHR(cmd_buf: usize, copy_info: *const c_void) {
-    forward_cmd_1ptr(c"vkCmdCopyImage2KHR", cmd_buf, copy_info);
+    forward_cmd_1ptr(c"vkCmdCopyImage2KHR", |t| &t.cmd_copy_image2_khr, cmd_buf, copy_info);
 }
 
 pub unsafe extern "win64" fn vkCmdCopyBufferToImage2(cmd_buf: usize, copy_info: *const c_void) {
-    forward_cmd_1ptr(c"vkCmdCopyBufferToImage2", cmd_buf, copy_info);
+    forward_cmd_1ptr(c"vkCmdCopyBufferToImage2", |t| &t.cmd_copy_buffer_to_image2, cmd_buf, copy_info);
 }
 
 pub unsafe extern "win64" fn vkCmdCopyBufferToImage2KHR(
     cmd_buf: usize,
     copy_info: *const c_void,
 ) {
-    forward_cmd_1ptr(c"vkCmdCopyBufferToImage2KHR", cmd_buf, copy_info);
+    forward_cmd_1ptr(c"vkCmdCopyBufferToImage2KHR", |t| &t.cmd_copy_buffer_to_image2_khr, cmd_buf, copy_info);
 }
 
 pub unsafe extern "win64" fn vkCmdCopyImageToBuffer2(cmd_buf: usize, copy_info: *const c_void) {
-    forward_cmd_1ptr(c"vkCmdCopyImageToBuffer2", cmd_buf, copy_info);
+    forward_cmd_1ptr(c"vkCmdCopyImageToBuffer2", |t| &t.cmd_copy_image_to_buffer2, cmd_buf, copy_info);
 }
 
 pub unsafe extern "win64" fn vkCmdCopyImageToBuffer2KHR(
     cmd_buf: usize,
     copy_info: *const c_void,
 ) {
-    forward_cmd_1ptr(c"vkCmdCopyImageToBuffer2KHR", cmd_buf, copy_info);
+    forward_cmd_1ptr(c"vkCmdCopyImageToBuffer2KHR", |t| &t.cmd_copy_image_to_buffer2_khr, cmd_buf, copy_info);
 }
 
 pub unsafe extern "win64" fn vkCmdBlitImage2(cmd_buf: usize, blit_info: *const c_void) {
-    forward_cmd_1ptr(c"vkCmdBlitImage2", cmd_buf, blit_info);
+    forward_cmd_1ptr(c"vkCmdBlitImage2", |t| &t.cmd_blit_image2, cmd_buf, blit_info);
 }
 
 pub unsafe extern "win64" fn vkCmdBlitImage2KHR(cmd_buf: usize, blit_info: *const c_void) {
-    forward_cmd_1ptr(c"vkCmdBlitImage2KHR", cmd_buf, blit_info);
+    forward_cmd_1ptr(c"vkCmdBlitImage2KHR", |t| &t.cmd_blit_image2_khr, cmd_buf, blit_info);
 }
 
 pub unsafe extern "win64" fn vkCmdResolveImage2(cmd_buf: usize, resolve_info: *const c_void) {
-    forward_cmd_1ptr(c"vkCmdResolveImage2", cmd_buf, resolve_info);
+    forward_cmd_1ptr(c"vkCmdResolveImage2", |t| &t.cmd_resolve_image2, cmd_buf, resolve_info);
 }
 
 pub unsafe extern "win64" fn vkCmdResolveImage2KHR(cmd_buf: usize, resolve_info: *const c_void) {
-    forward_cmd_1ptr(c"vkCmdResolveImage2KHR", cmd_buf, resolve_info);
+    forward_cmd_1ptr(c"vkCmdResolveImage2KHR", |t| &t.cmd_resolve_image2_khr, cmd_buf, resolve_info);
 }
 
 // -- VK_KHR_maintenance4 / Vulkan 1.3 --

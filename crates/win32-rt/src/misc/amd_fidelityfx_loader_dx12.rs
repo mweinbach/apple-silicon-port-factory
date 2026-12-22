@@ -245,13 +245,14 @@ fn effective_upscaler_mode() -> crate::config::UpscalerMode {
     if cfg_mode != crate::config::UpscalerMode::Temporal {
         return cfg_mode;
     }
-    if let Some(raw) = std::env::var("PORT_UPSCALER")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-    {
-        if let Some(mode) = crate::config::UpscalerMode::parse(&raw) {
-            return mode;
-        }
+    static ENV_MODE: OnceLock<Option<crate::config::UpscalerMode>> = OnceLock::new();
+    if let Some(mode) = *ENV_MODE.get_or_init(|| {
+        std::env::var("PORT_UPSCALER")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .and_then(|raw| crate::config::UpscalerMode::parse(&raw))
+    }) {
+        return mode;
     }
     if !crate::d3d12::cmdlist::temporal_upscale_enabled() {
         return crate::config::UpscalerMode::Spatial;

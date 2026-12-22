@@ -373,7 +373,7 @@ impl<T: ComClass> Obj<T> {
         &(*this).inner
     }
     pub unsafe fn add_ref(this: *mut Obj<T>) -> u32 {
-        (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
+        (*this).refs.fetch_add(1, Ordering::Relaxed) + 1
     }
     pub unsafe fn release(this: *mut Obj<T>) -> u32 {
         let n = (*this).refs.fetch_sub(1, Ordering::AcqRel) - 1;

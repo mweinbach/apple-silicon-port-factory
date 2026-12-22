@@ -6,10 +6,10 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use d3d12_metal::metal::cmdlist::{CommandAllocator, CommandList, CopyLoc};
+use d3d12_metal::metal::cmdlist::CopyLoc;
 use d3d12_metal::metal::device::Device as MtlDevice;
 use d3d12_metal::metal::query::QueryHeap;
-use d3d12_metal::metal::queue::{ListType, Queue};
+use d3d12_metal::metal::queue::Queue;
 use d3d12_metal::metal::resource::Resource as MtlResource;
 use d3d12_metal::metal::views;
 use d3d12_metal::types::{dim, heap_type, HeapProperties, ResourceDesc};
@@ -39,25 +39,35 @@ pub const IDXGI_DEVICE1_TOTAL_SLOTS: usize = 14;
 /// Exact Windows x64 `IDXGIDevice3` vtable length (slots 0..17).
 pub const IDXGI_DEVICE3_TOTAL_SLOTS: usize = 18;
 
-const TS_POOL_CHUNK: u32 = 4096;
+const QUERY_POOL_CHUNK: u32 = 4096;
+/// 2048 x 8-byte slots = 16 KiB (one Apple Silicon page) per shared query readback buffer.
+const QUERY_RB_CHUNK_SLOTS: u32 = 2048;
+/// Cap total batched initial-upload staging bytes held in an open immediate command list
+/// before flushing, bounding peak loading-screen memory (especially on iOS).
+const MAX_BATCHED_INIT_UPLOAD: usize = if cfg!(target_os = "ios") { 8 << 20 } else { 64 << 20 };
 
-/// Shared pool of `MTL4CounterHeap` timestamp slots for D3D11 `D3D11_QUERY_TIMESTAMP`.
-/// Apple AGX caps total `MTL4CounterHeap` objects per process at ~32, so pooling
-/// 4096 queries per heap prevents exhausting the hardware counter-heap limit.
-#[derive(Default)]
-struct TimestampPool {
+/// Shared pool of `QueryHeap` slots for D3D11 timestamp and occlusion queries.
+/// Apple AGX caps total `MTL4CounterHeap` objects per process at ~32, and pooling
+/// 4096 occlusion slots per heap (well below `MAX_VIS_CHUNK_ENTRIES`) avoids
+/// allocating a dedicated visibility-result `MTLBuffer` per occlusion query.
+struct QuerySlotPool {
+    heap_kind: u32,
     heaps: Vec<Arc<QueryHeap>>,
     free: Vec<(usize, u32)>,
     next_slot: u32,
 }
 
-impl TimestampPool {
+impl QuerySlotPool {
+    fn new(heap_kind: u32) -> Self {
+        Self { heap_kind, heaps: Vec::new(), free: Vec::new(), next_slot: 0 }
+    }
+
     fn alloc(&mut self) -> Option<(Arc<QueryHeap>, u32)> {
         if let Some((idx, slot)) = self.free.pop() {
             return Some((self.heaps[idx].clone(), slot));
         }
-        if self.heaps.is_empty() || self.next_slot >= TS_POOL_CHUNK {
-            let h = QueryHeap::new(d3d12_metal::metal::query::heap_type::TIMESTAMP, TS_POOL_CHUNK).ok()?;
+        if self.heaps.is_empty() || self.next_slot >= QUERY_POOL_CHUNK {
+            let h = QueryHeap::new(self.heap_kind, QUERY_POOL_CHUNK).ok()?;
             self.heaps.push(Arc::new(h));
             self.next_slot = 0;
         }
@@ -69,6 +79,49 @@ impl TimestampPool {
     fn free(&mut self, heap: &Arc<QueryHeap>, slot: u32) {
         if let Some(idx) = self.heaps.iter().position(|h| Arc::ptr_eq(h, heap)) {
             self.free.push((idx, slot));
+        }
+    }
+}
+
+/// Sub-allocator of 8-byte query readback slots out of shared 16 KiB `READBACK`
+/// buffers, avoiding one page-aligned `MTLBuffer` allocation per query.
+#[derive(Default)]
+struct QueryReadbackPool {
+    bufs: Vec<Arc<MtlResource>>,
+    free: Vec<(usize, u64)>,
+    next_slot: u32,
+}
+
+impl QueryReadbackPool {
+    fn alloc(&mut self) -> Option<(Arc<MtlResource>, u64)> {
+        if let Some((idx, off)) = self.free.pop() {
+            return Some((self.bufs[idx].clone(), off));
+        }
+        if self.bufs.is_empty() || self.next_slot >= QUERY_RB_CHUNK_SLOTS {
+            let rdesc = ResourceDesc {
+                Dimension: dim::BUFFER,
+                Width: (QUERY_RB_CHUNK_SLOTS as u64) * 8,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleCount: 1,
+                Layout: 1,
+                ..Default::default()
+            };
+            let hp = HeapProperties { Type: heap_type::READBACK, ..Default::default() };
+            let r = Arc::new(new_committed_resource(&rdesc, &hp, "d3d11 query rb pool").ok()?);
+            r.register_ptr();
+            self.bufs.push(r);
+            self.next_slot = 0;
+        }
+        let off = (self.next_slot as u64) * 8;
+        self.next_slot += 1;
+        Some((self.bufs.last()?.clone(), off))
+    }
+
+    fn free(&mut self, buf: &Arc<MtlResource>, offset: u64) {
+        if let Some(idx) = self.bufs.iter().position(|b| Arc::ptr_eq(b, buf)) {
+            self.free.push((idx, offset));
         }
     }
 }
@@ -86,18 +139,15 @@ const MAX_DYNAMIC_POOL_BYTES: u64 = if cfg!(target_os = "ios") { 16 << 20 } else
 
 impl DynamicBufPool {
     fn reclaim(&mut self, completed: u64) {
-        let mut remaining = VecDeque::new();
-        while let Some((tv, class_size, buf)) = self.in_flight.pop_front() {
-            if tv <= completed {
-                if Arc::strong_count(&buf) == 1 && self.ready_bytes.saturating_add(class_size) <= MAX_DYNAMIC_POOL_BYTES {
-                    self.ready.entry(class_size).or_default().push(buf);
-                    self.ready_bytes = self.ready_bytes.saturating_add(class_size);
-                }
-            } else {
-                remaining.push_back((tv, class_size, buf));
+        while self.in_flight.front().is_some_and(|entry| entry.0 <= completed) {
+            let (_, class_size, buf) = self.in_flight.pop_front().unwrap();
+            if Arc::strong_count(&buf) == 1
+                && self.ready_bytes.saturating_add(class_size) <= MAX_DYNAMIC_POOL_BYTES
+            {
+                self.ready.entry(class_size).or_default().push(buf);
+                self.ready_bytes = self.ready_bytes.saturating_add(class_size);
             }
         }
-        self.in_flight = remaining;
     }
 
     pub fn acquire(&mut self, class_size: u64, completed: u64) -> Result<Arc<MtlResource>, String> {
@@ -143,12 +193,20 @@ pub struct DeviceCore {
     pub(crate) core_adapter: OnceLock<super::context::ComRef>,
     pub exception_mode: AtomicU32,
     pub removed_reason: Mutex<HRESULT>,
+    /// Lock-free mirror of `removed_reason != S_OK` updated by [`Self::mark_removed`].
+    removed_flag: AtomicBool,
     keyed_opens: Mutex<Vec<std::sync::Weak<KeyedMutexOpen>>>,
     pub gfx_rs: Arc<RootSignature>,
     pub compute_rs: Arc<RootSignature>,
     pub gfx_psos: Mutex<HashMap<GraphicsPsoKey, Arc<CachedGfxPso>>>,
-    /// Shared timestamp query heap pool (avoids AGX's ~32 MTL4CounterHeap ceiling).
-    timestamp_pool: Mutex<TimestampPool>,
+    /// Shared timestamp & occlusion query heap pools (avoids AGX's ~32 counter-heap
+    /// ceiling and per-query visibility buffer allocations).
+    timestamp_pool: Mutex<QuerySlotPool>,
+    occlusion_pool: Mutex<QuerySlotPool>,
+    /// Separate 8-byte readback slot pools so occlusion GPU copies never set
+    /// `TS_RB_GPU_WRITTEN` on a timestamp readback buffer.
+    ts_readback_pool: Mutex<QueryReadbackPool>,
+    occ_readback_pool: Mutex<QueryReadbackPool>,
     /// Immediate Metal 4 command encoder/ring backend.
     pub imm_exec: Mutex<ImmediateExec>,
     /// Recycled dedicated dynamic buffers (`> 64 KiB` or `BIND_SHADER_RESOURCE`).
@@ -189,11 +247,19 @@ impl DeviceCore {
             core_adapter: OnceLock::new(),
             exception_mode: AtomicU32::new(0),
             removed_reason: Mutex::new(S_OK),
+            removed_flag: AtomicBool::new(false),
             keyed_opens: Mutex::new(Vec::new()),
             gfx_rs: build_graphics_root_signature(),
             compute_rs: build_compute_root_signature(),
             gfx_psos: Mutex::new(HashMap::new()),
-            timestamp_pool: Mutex::new(TimestampPool::default()),
+            timestamp_pool: Mutex::new(QuerySlotPool::new(
+                d3d12_metal::metal::query::heap_type::TIMESTAMP,
+            )),
+            occlusion_pool: Mutex::new(QuerySlotPool::new(
+                d3d12_metal::metal::query::heap_type::OCCLUSION,
+            )),
+            ts_readback_pool: Mutex::new(QueryReadbackPool::default()),
+            occ_readback_pool: Mutex::new(QueryReadbackPool::default()),
             imm_exec: {
                 imm_exec.device = device.clone();
                 Mutex::new(imm_exec)
@@ -256,8 +322,9 @@ impl DeviceCore {
         self.desc_resource_version.load(Ordering::Acquire)
     }
 
+    #[inline]
     pub(super) fn is_removed(&self) -> bool {
-        *self.removed_reason.lock().unwrap() != S_OK
+        self.removed_flag.load(Ordering::Acquire)
     }
 
     pub(super) fn track_keyed_open(&self, open: &Arc<KeyedMutexOpen>) -> Result<(), HRESULT> {
@@ -275,6 +342,7 @@ impl DeviceCore {
 
     pub(super) fn mark_removed(&self, reason: HRESULT) {
         *self.removed_reason.lock().unwrap() = reason;
+        self.removed_flag.store(reason != S_OK, Ordering::Release);
         let opens = std::mem::take(&mut *self.keyed_opens.lock().unwrap());
         for open in opens.into_iter().filter_map(|weak| weak.upgrade()) {
             open.revoke();
@@ -307,13 +375,45 @@ impl DeviceCore {
         }
     }
 
-    /// Upload initial subresource bytes onto the device queue (FIFO-ordered before
-    /// any subsequent work on the queue, without stalling the CPU).
+    pub fn alloc_occlusion_query_slot(&self) -> Option<(Arc<QueryHeap>, u32)> {
+        self.occlusion_pool.lock().unwrap().alloc()
+    }
+
+    pub fn free_occlusion_query_slot(&self, heap: &Arc<QueryHeap>, slot: u32) {
+        if let Ok(mut pool) = self.occlusion_pool.lock() {
+            pool.free(heap, slot);
+        }
+    }
+
+    pub fn alloc_query_readback_slot(&self, is_ts: bool) -> Option<(Arc<MtlResource>, u64)> {
+        let pool = if is_ts { &self.ts_readback_pool } else { &self.occ_readback_pool };
+        pool.lock().unwrap().alloc()
+    }
+
+    pub fn free_query_readback_slot(&self, buf: &Arc<MtlResource>, offset: u64, is_ts: bool) {
+        let pool = if is_ts { &self.ts_readback_pool } else { &self.occ_readback_pool };
+        if let Ok(mut g) = pool.lock() {
+            g.free(buf, offset);
+        }
+    }
+
+    /// Upload initial subresource bytes onto the immediate executor's open command
+    /// list (batching `CreateBuffer` copies into one submission without stalling).
     pub unsafe fn upload_initial_buffer(
         &self,
         dst: &Arc<MtlResource>,
         data: *const u8,
         byte_len: usize,
+    ) -> Result<(), String> {
+        self.upload_initial_buffer_inner(dst, data, byte_len, None)
+    }
+
+    unsafe fn upload_initial_buffer_inner(
+        &self,
+        dst: &Arc<MtlResource>,
+        data: *const u8,
+        byte_len: usize,
+        track: Option<&Arc<ResourceCore>>,
     ) -> Result<(), String> {
         if byte_len == 0 {
             return Ok(());
@@ -322,32 +422,20 @@ impl DeviceCore {
             std::ptr::copy_nonoverlapping(data, cpu, byte_len);
             return Ok(());
         }
-        let up_desc = ResourceDesc {
-            Dimension: dim::BUFFER,
-            Width: byte_len as u64,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleCount: 1,
-            Layout: 1,
-            ..Default::default()
-        };
-        let hp = HeapProperties { Type: heap_type::UPLOAD, ..Default::default() };
-        let up = Arc::new(
-            new_committed_resource(&up_desc, &hp, "d3d11 init buf upload")
-                .map_err(|e| format!("{e:?}"))?,
-        );
-        up.register_ptr();
-        let cpu = up.cpu_ptr().ok_or("upload buffer has no cpu_ptr")?;
+        let mut exec = self.imm_exec.lock().unwrap();
+        exec.ensure_open()?;
+        let (up, up_off, cpu) = exec.alloc_upload_slice(byte_len, 256)?;
         std::ptr::copy_nonoverlapping(data, cpu, byte_len);
-
-        let alloc = CommandAllocator::new(ListType::Direct).ok_or("init upload allocator")?;
-        let mut cl = CommandList::new(ListType::Direct).ok_or("init upload cmdlist")?;
-        cl.begin(&alloc)?;
-        cl.copy_buffer(dst, 0, &up, 0, byte_len as u64)?;
-        cl.close()?;
-        self.queue.submit_immediate_list(&mut cl);
-        self.queue.defer_release(Box::new((alloc, up, dst.clone())));
+        exec.cl.copy_buffer(dst, 0, &up, up_off, byte_len as u64)?;
+        exec.has_work = true;
+        exec.keep_mtl(dst);
+        if let Some(res) = track {
+            exec.track_mappable_res(res);
+        }
+        exec.pending_init_upload_bytes = exec.pending_init_upload_bytes.saturating_add(byte_len);
+        if exec.pending_init_upload_bytes >= MAX_BATCHED_INIT_UPLOAD {
+            exec.flush();
+        }
         Ok(())
     }
 
@@ -378,43 +466,39 @@ impl DeviceCore {
         drop(released);
     }
 
-    /// Upload initial texture subresources (`pInitialData[0..subresource_count]`).
+    /// Upload initial texture subresources (`pInitialData[0..subresource_count]`),
+    /// batched onto the immediate executor's open command list.
     pub unsafe fn upload_initial_texture(
         &self,
         dst: &Arc<MtlResource>,
         initial: *const D3D11_SUBRESOURCE_DATA,
     ) -> Result<(), String> {
+        self.upload_initial_texture_inner(dst, initial, None)
+    }
+
+    unsafe fn upload_initial_texture_inner(
+        &self,
+        dst: &Arc<MtlResource>,
+        initial: *const D3D11_SUBRESOURCE_DATA,
+        track: Option<&Arc<ResourceCore>>,
+    ) -> Result<(), String> {
         let sub_count = dst.desc.subresource_count();
         let (layouts, total) = d3d12_metal::layout::copyable_footprints(&dst.desc, 0, sub_count, 0)
             .ok_or_else(|| format!("copyable_footprints failed for {:?}", dst.desc))?;
-        let up_desc = ResourceDesc {
-            Dimension: dim::BUFFER,
-            Width: total.max(16),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleCount: 1,
-            Layout: 1,
-            ..Default::default()
-        };
-        let hp = HeapProperties { Type: heap_type::UPLOAD, ..Default::default() };
-        let up = Arc::new(
-            new_committed_resource(&up_desc, &hp, "d3d11 init tex upload")
-                .map_err(|e| format!("{e:?}"))?,
-        );
-        up.register_ptr();
-        let dst_base = up.cpu_ptr().ok_or("upload buffer has no cpu_ptr")?;
+        let alloc_len =
+            usize::try_from(total.max(16)).map_err(|_| "init texture upload size overflow".to_string())?;
 
-        let alloc = CommandAllocator::new(ListType::Direct).ok_or("init tex allocator")?;
-        let mut cl = CommandList::new(ListType::Direct).ok_or("init tex cmdlist")?;
-        cl.begin(&alloc)?;
+        let mut exec = self.imm_exec.lock().unwrap();
+        exec.ensure_open()?;
+        let (up, up_off, dst_base) = exec.alloc_upload_slice(alloc_len, 512)?;
 
+        let mut copied = false;
         for (i, lay) in layouts.iter().enumerate() {
             let sd = std::ptr::read_unaligned(initial.add(i));
             if sd.pSysMem.is_null() {
                 continue;
             }
-            let fp = lay.footprint;
+            let mut fp = lay.footprint;
             let num_rows = lay.num_rows as usize;
             let row_size = lay.row_size as usize;
             let depth = fp.depth.max(1) as usize;
@@ -435,17 +519,28 @@ impl DeviceCore {
                     std::ptr::copy_nonoverlapping(s, d, row_size);
                 }
             }
-            cl.copy_texture_region(
+            fp.offset += up_off;
+            exec.cl.copy_texture_region(
                 CopyLoc::Subresource(dst, i as u32),
                 [0, 0, 0],
                 CopyLoc::Footprint(&up, fp),
                 None,
             )?;
+            if !copied {
+                exec.has_work = true;
+                exec.keep_mtl(dst);
+                if let Some(res) = track {
+                    exec.track_mappable_res(res);
+                }
+                copied = true;
+            }
         }
-
-        cl.close()?;
-        self.queue.try_submit_immediate_list(&mut cl)?;
-        self.queue.defer_release(Box::new((alloc, up, dst.clone())));
+        if copied {
+            exec.pending_init_upload_bytes = exec.pending_init_upload_bytes.saturating_add(alloc_len);
+            if exec.pending_init_upload_bytes >= MAX_BATCHED_INIT_UPLOAD {
+                exec.flush();
+            }
+        }
         Ok(())
     }
 }
@@ -482,7 +577,7 @@ pub(crate) fn upload_duplication_bgra(core: &Arc<ResourceCore>, pixels: &[u8]) -
         log::warn!("D3D11 duplication upload failed: {error}");
         FAILED
     })?;
-    core.device.queue.wait_idle();
+    core.device.flush_and_wait_idle();
     if core.device.is_removed() || !Arc::ptr_eq(&backing, &core.current_mtl()) {
         return Err(FAILED);
     }
@@ -675,7 +770,7 @@ pub(crate) unsafe extern "win64" fn create_buffer(
         let sd = std::ptr::read_unaligned(initial);
         if !sd.pSysMem.is_null() {
             let mtl = res.current_mtl();
-            if let Err(e) = core.upload_initial_buffer(&mtl, sd.pSysMem as *const u8, d.ByteWidth as usize) {
+            if let Err(e) = core.upload_initial_buffer_inner(&mtl, sd.pSysMem as *const u8, d.ByteWidth as usize, Some(&res)) {
                 return d11_failed!(E_FAIL, "CreateBuffer initial upload: {e}");
             }
             res.last_gpu_state.store(gpu_state::COPY_DEST, Ordering::Release);
@@ -712,7 +807,7 @@ pub(crate) unsafe extern "win64" fn create_texture1d(
     };
     if !initial.is_null() {
         let mtl = res.current_mtl();
-        if let Err(e) = core.upload_initial_texture(&mtl, initial) {
+        if let Err(e) = core.upload_initial_texture_inner(&mtl, initial, Some(&res)) {
             return d11_failed!(E_FAIL, "CreateTexture1D initial upload: {e}");
         }
         res.last_gpu_state.store(gpu_state::COPY_DEST, Ordering::Release);
@@ -748,7 +843,7 @@ pub(crate) unsafe extern "win64" fn create_texture2d(
     };
     if !initial.is_null() {
         let mtl = res.current_mtl();
-        if let Err(e) = core.upload_initial_texture(&mtl, initial) {
+        if let Err(e) = core.upload_initial_texture_inner(&mtl, initial, Some(&res)) {
             return d11_failed!(E_FAIL, "CreateTexture2D initial upload: {e}");
         }
         res.last_gpu_state.store(gpu_state::COPY_DEST, Ordering::Release);
@@ -784,7 +879,7 @@ pub(crate) unsafe extern "win64" fn create_texture3d(
     };
     if !initial.is_null() {
         let mtl = res.current_mtl();
-        if let Err(e) = core.upload_initial_texture(&mtl, initial) {
+        if let Err(e) = core.upload_initial_texture_inner(&mtl, initial, Some(&res)) {
             return d11_failed!(E_FAIL, "CreateTexture3D initial upload: {e}");
         }
         res.last_gpu_state.store(gpu_state::COPY_DEST, Ordering::Release);
@@ -1784,29 +1879,34 @@ unsafe fn create_query_inner(
         return d11_failed!(E_INVALIDARG, "CreatePredicate: unsupported predicate query type {}", d.Query);
     }
     if out.is_null() { return S_FALSE; }
-    let (heap, slot, readback) = match d.Query {
+    let core = Obj::get(this).core.clone();
+    let (heap, slot, readback, readback_offset) = match d.Query {
         query_kind::TIMESTAMP => {
-            let (h, slot) = match Obj::get(this).core.alloc_timestamp_query_slot() {
+            let (h, slot) = match core.alloc_timestamp_query_slot() {
                 Some((h, s)) => (Some(h), s),
                 None => (None, 0),
             };
-            let rb = make_query_readback_buf();
-            (h, slot, rb)
+            let (rb, off) = match core.alloc_query_readback_slot(true) {
+                Some((r, o)) => (Some(r), o),
+                None => (None, 0),
+            };
+            (h, slot, rb, off)
         }
         query_kind::OCCLUSION | query_kind::OCCLUSION_PREDICATE => {
-            let h = d3d12_metal::metal::query::QueryHeap::new(
-                d3d12_metal::metal::query::heap_type::OCCLUSION,
-                1,
-            )
-            .ok()
-            .map(Arc::new);
-            let rb = make_query_readback_buf();
-            (h, 0, rb)
+            let (h, slot) = match core.alloc_occlusion_query_slot() {
+                Some((h, s)) => (Some(h), s),
+                None => (None, 0),
+            };
+            let (rb, off) = match core.alloc_query_readback_slot(false) {
+                Some((r, o)) => (Some(r), o),
+                None => (None, 0),
+            };
+            (h, slot, rb, off)
         }
-        _ => (None, 0, None),
+        _ => (None, 0, None, 0),
     };
     let inner = Arc::new(QueryInner {
-        device: Obj::get(this).core.clone(),
+        device: core,
         desc: d,
         is_predicate,
         rt: Mutex::new(QueryRuntime {
@@ -1816,6 +1916,7 @@ unsafe fn create_query_inner(
             heap,
             slot,
             readback,
+            readback_offset,
             pipeline_stats: D3D11_QUERY_DATA_PIPELINE_STATISTICS::default(),
             pending_indirect_stats: Vec::new(),
             pending_ps_vis: Vec::new(),
@@ -1826,23 +1927,6 @@ unsafe fn create_query_inner(
     });
     std::ptr::write_unaligned(out, Obj::new(D3d11Query { inner }) as *mut c_void);
     S_OK
-}
-
-fn make_query_readback_buf() -> Option<Arc<MtlResource>> {
-    let rdesc = ResourceDesc {
-        Dimension: dim::BUFFER,
-        Width: 16,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleCount: 1,
-        Layout: 1,
-        ..Default::default()
-    };
-    let hp = HeapProperties { Type: heap_type::READBACK, ..Default::default() };
-    let r = Arc::new(new_committed_resource(&rdesc, &hp, "d3d11 query rb").ok()?);
-    r.register_ptr();
-    Some(r)
 }
 
 unsafe extern "win64" fn create_query(this: PDev, desc: *const D3D11_QUERY_DESC, out: *mut *mut c_void) -> HRESULT {

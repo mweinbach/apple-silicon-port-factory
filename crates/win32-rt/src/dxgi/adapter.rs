@@ -907,7 +907,7 @@ pub(crate) mod vblank {
     #[cfg(target_os = "macos")]
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     #[cfg(target_os = "macos")]
-    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
     use std::time::Duration;
 
     fn pace_monotonic(hz: u32) {
@@ -984,8 +984,8 @@ pub(crate) mod vblank {
         }
 
         fn link_for_display(display_id: u32) -> Option<Arc<VBlankState>> {
-            static LINKS: OnceLock<Mutex<HashMap<u32, Option<DisplayLinkEntry>>>> = OnceLock::new();
-            let cache = LINKS.get_or_init(|| Mutex::new(HashMap::new()));
+            static LINKS: OnceLock<RwLock<HashMap<u32, Option<DisplayLinkEntry>>>> = OnceLock::new();
+            let cache = LINKS.get_or_init(|| RwLock::new(HashMap::new()));
             let cg_id = if display_id > 1 {
                 display_id
             } else {
@@ -994,7 +994,10 @@ pub(crate) mod vblank {
             if cg_id == 0 {
                 return None;
             }
-            let mut map = cache.lock().unwrap();
+            if let Some(entry) = cache.read().unwrap().get(&cg_id) {
+                return entry.as_ref().map(|e| e.state.clone());
+            }
+            let mut map = cache.write().unwrap();
             if let Some(entry) = map.get(&cg_id) {
                 return entry.as_ref().map(|e| e.state.clone());
             }

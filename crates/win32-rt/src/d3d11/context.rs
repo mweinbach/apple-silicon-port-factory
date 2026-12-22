@@ -3,15 +3,15 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use d3d12_metal::layout::PlacedFootprint;
 use d3d12_metal::metal::clear::ClearValue;
 use d3d12_metal::metal::cmdlist::{view_flags, Barrier, CommandAllocator, CommandList, CopyBox, CopyLoc, TargetView};
-use d3d12_metal::metal::descriptor::{bump_desc_heap_gen, heap_kind, DescriptorHeap, RESOURCE_DESCRIPTOR_SIZE};
+use d3d12_metal::metal::descriptor::{bump_desc_heap_range, heap_kind, DescriptorHeap, RESOURCE_DESCRIPTOR_SIZE};
 use d3d12_metal::metal::indirect::{IndirectLayout, Work};
-use d3d12_metal::metal::pipeline::{GraphicsDesc, GraphicsPipeline, MAX_VERTEX_SLOTS};
+use d3d12_metal::metal::pipeline::{ComputePipeline, GraphicsDesc, GraphicsPipeline, MAX_VERTEX_SLOTS};
 use d3d12_metal::metal::query::{heap_type as query_heap_type, QueryHeap};
 use d3d12_metal::metal::queue::{ListType, Queue};
 use d3d12_metal::metal::resource::Resource as MtlResource;
@@ -210,7 +210,14 @@ pub struct ImmediateExec {
     /// Dedicated keep-alive vectors avoid per-resource `Box<dyn Send>` heap allocations.
     keep_mtls: Vec<Arc<MtlResource>>,
     keep_psos: Vec<Arc<GraphicsPipeline>>,
+    keep_cs_psos: Vec<Arc<ComputePipeline>>,
     keep_alive: Vec<Box<dyn Send>>,
+    /// CPU-accessible resources referenced in the open command list whose `last_submit_tv`
+    /// sentinel (`u64::MAX`) is resolved to the submitted timeline value on [`Self::flush`].
+    pending_tracked_res: Vec<Arc<ResourceCore>>,
+    /// Total staging bytes queued by batched `CreateBuffer`/`CreateTexture*` initial uploads
+    /// since the previous flush.
+    pub(super) pending_init_upload_bytes: usize,
     /// Resident upload ring for `Map(WRITE_DISCARD)` small dynamic buffers and `UpdateSubresource`.
     cur_upload: Option<(Arc<MtlResource>, usize, usize)>,
     active_upload_chunks: Vec<Arc<MtlResource>>,
@@ -285,7 +292,10 @@ impl ImmediateExec {
             cmdbuf_epoch: 1,
             keep_mtls: Vec::with_capacity(64),
             keep_psos: Vec::with_capacity(16),
+            keep_cs_psos: Vec::with_capacity(8),
             keep_alive: Vec::new(),
+            pending_tracked_res: Vec::new(),
+            pending_init_upload_bytes: 0,
             cur_upload: None,
             active_upload_chunks: Vec::new(),
             retired_upload_chunks: VecDeque::new(),
@@ -383,6 +393,33 @@ impl ImmediateExec {
         self.keep_psos.push(pso.clone());
     }
 
+    #[inline]
+    fn keep_cs_pso(&mut self, pso: &Arc<ComputePipeline>) {
+        if self.keep_cs_psos.last().is_some_and(|last| Arc::ptr_eq(last, pso)) {
+            return;
+        }
+        self.keep_cs_psos.push(pso.clone());
+    }
+
+    #[inline]
+    pub(super) fn track_mappable_res(&mut self, res: &Arc<ResourceCore>) {
+        if res.kind.cpu_access() != 0
+            && res.last_submit_tv.swap(u64::MAX, Ordering::AcqRel) != u64::MAX
+        {
+            self.pending_tracked_res.push(res.clone());
+        }
+    }
+
+    #[inline]
+    fn publish_res_range(&self, start_slot: u32) {
+        let count = self.res_cursor.saturating_sub(start_slot) as usize;
+        if count > 0 {
+            let stride = RESOURCE_DESCRIPTOR_SIZE as usize;
+            let cpu = self.res_heaps[self.res_heap_idx].cpu_base + start_slot as usize * stride;
+            bump_desc_heap_range(cpu, count * stride);
+        }
+    }
+
     /// Sub-allocate an `align`-aligned slice from the resident upload ring (recycled
     /// via `Queue::timeline` once the GPU finishes and no live `ResourceCore` references
     /// the chunk).
@@ -406,17 +443,12 @@ impl ImmediateExec {
 
         // Reclaim completed chunks no longer referenced by any live ResourceCore.
         let completed = self.queue.timeline.completed();
-        let mut remaining = VecDeque::new();
-        while let Some((tv, chunk)) = self.retired_upload_chunks.pop_front() {
-            if tv <= completed {
-                if Arc::strong_count(&chunk) == 1 && self.ready_upload_chunks.len() < MAX_READY_UPLOAD_CHUNKS {
-                    self.ready_upload_chunks.push(chunk);
-                }
-            } else {
-                remaining.push_back((tv, chunk));
+        while self.retired_upload_chunks.front().is_some_and(|entry| entry.0 <= completed) {
+            let (_, chunk) = self.retired_upload_chunks.pop_front().unwrap();
+            if Arc::strong_count(&chunk) == 1 && self.ready_upload_chunks.len() < MAX_READY_UPLOAD_CHUNKS {
+                self.ready_upload_chunks.push(chunk);
             }
         }
-        self.retired_upload_chunks = remaining;
 
         let cap = len.max(UPLOAD_CHUNK_SIZE);
         let chunk = if cap == UPLOAD_CHUNK_SIZE {
@@ -524,13 +556,23 @@ impl ImmediateExec {
                 log::warn!(target: "d3d", "d3d11 empty close: {e}");
             }
             self.open = false;
-            return self.queue.last_submitted();
+            self.pending_init_upload_bytes = 0;
+            let last = self.queue.last_submitted();
+            for r in self.pending_tracked_res.drain(..) {
+                r.last_submit_tv.store(last, Ordering::Release);
+            }
+            return last;
         }
         if let Err(e) = self.cl.close() {
             log::warn!(target: "d3d", "d3d11 flush close: {e}");
             self.open = false;
             self.has_work = false;
-            return self.queue.last_submitted();
+            self.pending_init_upload_bytes = 0;
+            let last = self.queue.last_submitted();
+            for r in self.pending_tracked_res.drain(..) {
+                r.last_submit_tv.store(last, Ordering::Release);
+            }
+            return last;
         }
         let submitted = if !self.rejected {
             match self.queue.try_submit_immediate_list(&mut self.cl) {
@@ -561,12 +603,22 @@ impl ImmediateExec {
         self.bound_cs_tables = [u64::MAX; 2];
         self.rt_synced = false;
         self.dyn_synced = false;
+        self.pending_init_upload_bytes = 0;
+
+        for r in self.pending_tracked_res.drain(..) {
+            r.last_submit_tv.store(v, Ordering::Release);
+        }
 
         let kept_mtls = std::mem::take(&mut self.keep_mtls);
         let kept_psos = std::mem::take(&mut self.keep_psos);
+        let kept_cs_psos = std::mem::take(&mut self.keep_cs_psos);
         let kept_any = std::mem::take(&mut self.keep_alive);
-        if !kept_mtls.is_empty() || !kept_psos.is_empty() || !kept_any.is_empty() {
-            self.queue.defer_release(Box::new((kept_mtls, kept_psos, kept_any)));
+        if !kept_mtls.is_empty()
+            || !kept_psos.is_empty()
+            || !kept_cs_psos.is_empty()
+            || !kept_any.is_empty()
+        {
+            self.queue.defer_release(Box::new((kept_mtls, kept_psos, kept_cs_psos, kept_any)));
         }
 
         // Tag active upload chunks with this submission's timeline value.
@@ -839,14 +891,22 @@ impl StageBindings {
     }
 }
 
+/// Distinct non-zero 32-bit epoch base per fresh `StageBindings` / UAV array so
+/// `ClearState` or nested deferred command lists cannot collide in `stage_*_cache`.
+#[inline]
+fn next_bind_gen_base() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    (NEXT.fetch_add(1, Ordering::Relaxed).wrapping_add(1) << 32) | 1
+}
+
 impl Default for StageBindings {
     fn default() -> Self {
         Self {
             cbs: vec![CbSlot::default(); D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT],
             srvs: vec![SrvSlot::default(); D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT],
             samplers: vec![SampSlot::default(); D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT],
-            res_gen: 1,
-            samp_gen: 1,
+            res_gen: next_bind_gen_base(),
+            samp_gen: next_bind_gen_base(),
         }
     }
 }
@@ -952,9 +1012,9 @@ impl Default for ContextState {
             ds_bind: StageBindings::default(),
             cs_bind: StageBindings::default(),
             cs_uavs: vec![UavSlot::default(); D3D11_PS_CS_UAV_REGISTER_COUNT],
-            cs_uavs_gen: 1,
+            cs_uavs_gen: next_bind_gen_base(),
             om_uavs: vec![UavSlot::default(); D3D11_PS_CS_UAV_REGISTER_COUNT],
-            om_uavs_gen: 1,
+            om_uavs_gen: next_bind_gen_base(),
             input_layout_com: ComRef::default(),
             input_layout: None,
             vbs: vec![VbSlot::default(); D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT],
@@ -1007,6 +1067,31 @@ impl ContextState {
         self.scissor_dirty = false;
         self.blend_factor_dirty = false;
         self.stencil_ref_dirty = false;
+    }
+
+    #[inline]
+    fn mark_all_gfx_dirty(&mut self) {
+        self.pso_dirty = true;
+        self.rt_dirty = true;
+        self.vp_dirty = true;
+        self.scissor_dirty = true;
+        self.blend_factor_dirty = true;
+        self.stencil_ref_dirty = true;
+    }
+
+    fn snapshot_for_deferred_draw(&mut self, can_clear: bool) -> Box<Self> {
+        let snap = Box::new(self.snapshot_for_draw());
+        if can_clear
+            && self.vs.is_some()
+            && !self
+                .gs
+                .as_ref()
+                .and_then(|g| g.stream_output.as_ref())
+                .is_some_and(|so| so.rasterization_disabled)
+        {
+            self.clear_gfx_dirty();
+        }
+        snap
     }
 
     /// Snapshot execution-only state for deferred `Draw*`/`Dispatch*` recording without
@@ -1076,12 +1161,12 @@ impl ContextState {
             so_offsets: self.so_offsets,
             predicate_com: ComRef(0),
             predicate_val: self.predicate_val,
-            pso_dirty: true,
-            rt_dirty: true,
-            vp_dirty: true,
-            scissor_dirty: true,
-            blend_factor_dirty: true,
-            stencil_ref_dirty: true,
+            pso_dirty: self.pso_dirty,
+            rt_dirty: self.rt_dirty,
+            vp_dirty: self.vp_dirty,
+            scissor_dirty: self.scissor_dirty,
+            blend_factor_dirty: self.blend_factor_dirty,
+            stencil_ref_dirty: self.stencil_ref_dirty,
         }
     }
 }
@@ -1422,6 +1507,9 @@ fn get_or_build_gfx_pso(
             return Ok(cached.clone());
         }
     }
+    if live_state && st.pso_dirty {
+        exec.cached_gfx_pso = None;
+    }
     let vs = st.vs.as_ref().ok_or("no vertex shader bound")?;
     let hs = st.hs.as_ref();
     let ds = st.ds.as_ref();
@@ -1696,9 +1784,97 @@ fn sync_cmd_shared_resources(device: &DeviceCore, cmd: &RecordedCmd) {
     }
 }
 
+#[inline]
+fn push_read_barrier(
+    barriers: &mut Vec<Barrier>,
+    res: &ResourceCore,
+    mtl: &Arc<MtlResource>,
+    read_state: u32,
+) {
+    let prev = res.last_gpu_state.load(Ordering::Acquire);
+    if (prev & gpu_state::WRITE_MASK) != 0 {
+        barriers.push(Barrier::Transition(
+            Arc::as_ptr(mtl) as usize,
+            prev & gpu_state::WRITE_MASK,
+            read_state,
+        ));
+        res.last_gpu_state.store(read_state, Ordering::Release);
+    } else if (prev & read_state) != read_state {
+        res.last_gpu_state.store(prev | read_state, Ordering::Release);
+    }
+}
+
+#[inline]
+fn push_read_barrier_lazy(
+    barriers: &mut Vec<Barrier>,
+    keep_mtls: &mut Vec<Arc<MtlResource>>,
+    res: &ResourceCore,
+    read_state: u32,
+) {
+    let prev = res.last_gpu_state.load(Ordering::Acquire);
+    if (prev & gpu_state::WRITE_MASK) != 0 {
+        let mtl = res.current_mtl();
+        barriers.push(Barrier::Transition(
+            Arc::as_ptr(&mtl) as usize,
+            prev & gpu_state::WRITE_MASK,
+            read_state,
+        ));
+        res.last_gpu_state.store(read_state, Ordering::Release);
+        if keep_mtls.last().is_none_or(|last| !Arc::ptr_eq(last, &mtl)) {
+            keep_mtls.push(mtl);
+        }
+    } else if (prev & read_state) != read_state {
+        res.last_gpu_state.store(prev | read_state, Ordering::Release);
+    }
+}
+
+#[inline]
+fn push_write_barrier(
+    barriers: &mut Vec<Barrier>,
+    res: &ResourceCore,
+    mtl: &Arc<MtlResource>,
+    write_state: u32,
+) {
+    let prev = res.last_gpu_state.load(Ordering::Acquire);
+    let ptr = Arc::as_ptr(mtl) as usize;
+    if write_state == gpu_state::UNORDERED_ACCESS {
+        if prev == gpu_state::UNORDERED_ACCESS {
+            barriers.push(Barrier::Uav(ptr));
+        } else if prev != gpu_state::COMMON {
+            barriers.push(Barrier::Transition(ptr, prev, gpu_state::UNORDERED_ACCESS));
+        }
+    } else if prev != gpu_state::COMMON {
+        if prev != write_state {
+            barriers.push(Barrier::Transition(ptr, prev, write_state));
+        } else if matches!(write_state, gpu_state::COPY_DEST | gpu_state::RESOLVE_DEST) {
+            // Order consecutive blit/resolve writes on the same resource without
+            // falling back to `Barrier::Full` (avoid `s0 == s1` elision).
+            barriers.push(Barrier::Transition(
+                ptr,
+                write_state,
+                write_state | gpu_state::COPY_SOURCE,
+            ));
+        }
+    }
+    if prev != write_state {
+        res.last_gpu_state.store(write_state, Ordering::Release);
+    }
+}
+
 unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
-    sync_cmd_shared_resources(device, cmd);
+    if device.has_shared_resources.load(Ordering::Acquire) {
+        sync_cmd_shared_resources(device, cmd);
+    }
     let mut exec = device.imm_exec.lock().unwrap();
+    exec_recorded_cmd_locked(device, &mut exec, cmd, false);
+}
+
+unsafe fn exec_recorded_cmd_locked(
+    device: &DeviceCore,
+    exec: &mut ImmediateExec,
+    cmd: &RecordedCmd,
+    live_state: bool,
+) {
     if let Err(e) = exec.ensure_open() {
         log::warn!(target: "d3d", "d3d11 ensure_open failed: {e}");
         return;
@@ -1708,10 +1884,19 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
             match rtv.target_view() {
                 Ok((mtl, tv)) => {
                     exec.keep_mtl(&mtl);
+                    exec.scratch_barriers.clear();
+                    push_write_barrier(
+                        &mut exec.scratch_barriers,
+                        &rtv.resource,
+                        &mtl,
+                        gpu_state::RENDER_TARGET,
+                    );
+                    if !exec.scratch_barriers.is_empty() {
+                        { let e = &mut *exec; e.cl.barrier_list(&e.scratch_barriers); }
+                    }
                     if let Err(e) = exec.cl.clear_rtv(&tv, *color, rects) {
                         log::warn!(target: "d3d", "d3d11 ClearRenderTargetView: {e}");
                     } else {
-                        rtv.resource.last_gpu_state.store(gpu_state::RENDER_TARGET, Ordering::Release);
                         exec.has_work = true;
                     }
                 }
@@ -1722,10 +1907,19 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
             match dsv.target_view() {
                 Ok((mtl, tv)) => {
                     exec.keep_mtl(&mtl);
+                    exec.scratch_barriers.clear();
+                    push_write_barrier(
+                        &mut exec.scratch_barriers,
+                        &dsv.resource,
+                        &mtl,
+                        gpu_state::DEPTH_WRITE,
+                    );
+                    if !exec.scratch_barriers.is_empty() {
+                        { let e = &mut *exec; e.cl.barrier_list(&e.scratch_barriers); }
+                    }
                     if let Err(e) = exec.cl.clear_dsv(&tv, *flags & clear_flag::DEPTH != 0, *depth, *flags & clear_flag::STENCIL != 0, *stencil, rects) {
                         log::warn!(target: "d3d", "d3d11 ClearDepthStencilView: {e}");
                     } else {
-                        dsv.resource.last_gpu_state.store(gpu_state::DEPTH_WRITE, Ordering::Release);
                         exec.has_work = true;
                     }
                 }
@@ -1734,64 +1928,92 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
         }
         RecordedCmd::ClearUavUint { uav, values } => {
             let mtl = uav.resource.current_mtl();
-            exec.cl.barrier();
+            exec.scratch_barriers.clear();
+            push_write_barrier(
+                &mut exec.scratch_barriers,
+                &uav.resource,
+                &mtl,
+                gpu_state::UNORDERED_ACCESS,
+            );
+            if !exec.scratch_barriers.is_empty() {
+                { let e = &mut *exec; e.cl.barrier_list(&e.scratch_barriers); }
+            }
             if let Err(e) = exec.cl.clear_uav(&mtl, Some(&uav.d3d12_desc), ClearValue::Uint(*values), &[]) {
                 log::warn!(target: "d3d", "d3d11 ClearUnorderedAccessViewUint: {e}");
             } else {
-                exec.cl.barrier();
-                uav.resource.last_gpu_state.store(gpu_state::UNORDERED_ACCESS, Ordering::Release);
-                exec.invalidate_live_caches();
                 exec.has_work = true;
             }
             exec.keep_mtl(&mtl);
         }
         RecordedCmd::ClearUavFloat { uav, values } => {
             let mtl = uav.resource.current_mtl();
-            exec.cl.barrier();
+            exec.scratch_barriers.clear();
+            push_write_barrier(
+                &mut exec.scratch_barriers,
+                &uav.resource,
+                &mtl,
+                gpu_state::UNORDERED_ACCESS,
+            );
+            if !exec.scratch_barriers.is_empty() {
+                { let e = &mut *exec; e.cl.barrier_list(&e.scratch_barriers); }
+            }
             if let Err(e) = exec.cl.clear_uav(&mtl, Some(&uav.d3d12_desc), ClearValue::Float(*values), &[]) {
                 log::warn!(target: "d3d", "d3d11 ClearUnorderedAccessViewFloat: {e}");
             } else {
-                exec.cl.barrier();
-                uav.resource.last_gpu_state.store(gpu_state::UNORDERED_ACCESS, Ordering::Release);
-                exec.invalidate_live_caches();
                 exec.has_work = true;
             }
             exec.keep_mtl(&mtl);
         }
         RecordedCmd::CopyResource { dst, src } => {
-            exec.cl.barrier();
             if dst.is_buffer() && src.is_buffer() {
                 let db = dst.current_backing();
                 let sb = src.current_backing();
+                exec.scratch_barriers.clear();
+                push_read_barrier(&mut exec.scratch_barriers, src, &sb.mtl, gpu_state::COPY_SOURCE);
+                push_write_barrier(&mut exec.scratch_barriers, dst, &db.mtl, gpu_state::COPY_DEST);
+                if !exec.scratch_barriers.is_empty() {
+                    { let e = &mut *exec; e.cl.barrier_list(&e.scratch_barriers); }
+                }
                 let len = (dst.kind.buffer_width() as u64).min(src.kind.buffer_width() as u64);
                 if let Err(e) = exec.cl.copy_buffer(&db.mtl, db.offset, &sb.mtl, sb.offset, len) {
                     log::warn!(target: "d3d", "d3d11 CopyResource: {e}");
                 } else {
-                    exec.cl.barrier();
-                    dst.last_gpu_state.store(gpu_state::COPY_DEST, Ordering::Release);
                     exec.has_work = true;
+                    exec.track_mappable_res(dst);
+                    exec.track_mappable_res(src);
                 }
                 exec.keep_mtl(&db.mtl);
                 exec.keep_mtl(&sb.mtl);
             } else {
                 let d = dst.current_mtl();
                 let s = src.current_mtl();
+                exec.scratch_barriers.clear();
+                push_read_barrier(&mut exec.scratch_barriers, src, &s, gpu_state::COPY_SOURCE);
+                push_write_barrier(&mut exec.scratch_barriers, dst, &d, gpu_state::COPY_DEST);
+                if !exec.scratch_barriers.is_empty() {
+                    { let e = &mut *exec; e.cl.barrier_list(&e.scratch_barriers); }
+                }
                 if let Err(e) = exec.cl.copy_resource(&d, &s) {
                     log::warn!(target: "d3d", "d3d11 CopyResource: {e}");
                 } else {
-                    exec.cl.barrier();
-                    dst.last_gpu_state.store(gpu_state::COPY_DEST, Ordering::Release);
                     exec.has_work = true;
+                    exec.track_mappable_res(dst);
+                    exec.track_mappable_res(src);
                 }
                 exec.keep_mtl(&d);
                 exec.keep_mtl(&s);
             }
         }
         RecordedCmd::CopySubresourceRegion { dst, dst_sub, dst_xyz, src, src_sub, src_box } => {
-            exec.cl.barrier();
             if dst.is_buffer() && src.is_buffer() {
                 let db = dst.current_backing();
                 let sb = src.current_backing();
+                exec.scratch_barriers.clear();
+                push_read_barrier(&mut exec.scratch_barriers, src, &sb.mtl, gpu_state::COPY_SOURCE);
+                push_write_barrier(&mut exec.scratch_barriers, dst, &db.mtl, gpu_state::COPY_DEST);
+                if !exec.scratch_barriers.is_empty() {
+                    { let e = &mut *exec; e.cl.barrier_list(&e.scratch_barriers); }
+                }
                 let src_w = src.kind.buffer_width() as u64;
                 let dst_w = dst.kind.buffer_width() as u64;
                 let (src_off, len) = match src_box {
@@ -1805,15 +2027,21 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
                 if let Err(e) = exec.cl.copy_buffer(&db.mtl, db.offset + dst_off, &sb.mtl, sb.offset + src_off, max_len) {
                     log::warn!(target: "d3d", "d3d11 CopySubresourceRegion: {e}");
                 } else {
-                    exec.cl.barrier();
-                    dst.last_gpu_state.store(gpu_state::COPY_DEST, Ordering::Release);
                     exec.has_work = true;
+                    exec.track_mappable_res(dst);
+                    exec.track_mappable_res(src);
                 }
                 exec.keep_mtl(&db.mtl);
                 exec.keep_mtl(&sb.mtl);
             } else {
                 let d = dst.current_mtl();
                 let s = src.current_mtl();
+                exec.scratch_barriers.clear();
+                push_read_barrier(&mut exec.scratch_barriers, src, &s, gpu_state::COPY_SOURCE);
+                push_write_barrier(&mut exec.scratch_barriers, dst, &d, gpu_state::COPY_DEST);
+                if !exec.scratch_barriers.is_empty() {
+                    { let e = &mut *exec; e.cl.barrier_list(&e.scratch_barriers); }
+                }
                 let cbox = src_box.map(|b| CopyBox {
                     left: b.left,
                     top: b.top,
@@ -1830,9 +2058,9 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
                 ) {
                     log::warn!(target: "d3d", "d3d11 CopySubresourceRegion: {e}");
                 } else {
-                    exec.cl.barrier();
-                    dst.last_gpu_state.store(gpu_state::COPY_DEST, Ordering::Release);
                     exec.has_work = true;
+                    exec.track_mappable_res(dst);
+                    exec.track_mappable_res(src);
                 }
                 exec.keep_mtl(&d);
                 exec.keep_mtl(&s);
@@ -1840,7 +2068,7 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
         }
         RecordedCmd::UpdateSubresource { dst, dst_sub, dst_box, data, src_row_pitch, src_depth_pitch } => {
             if let Err(e) = exec_update_subresource_raw(
-                &mut exec,
+                exec,
                 dst,
                 *dst_sub,
                 *dst_box,
@@ -1855,29 +2083,34 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
         RecordedCmd::ResolveSubresource { dst, dst_sub, src, src_sub, format } => {
             let d = dst.current_mtl();
             let s = src.current_mtl();
-            exec.cl.barrier();
+            exec.scratch_barriers.clear();
+            push_read_barrier(&mut exec.scratch_barriers, src, &s, gpu_state::RESOLVE_SOURCE);
+            push_write_barrier(&mut exec.scratch_barriers, dst, &d, gpu_state::RESOLVE_DEST);
+            if !exec.scratch_barriers.is_empty() {
+                { let e = &mut *exec; e.cl.barrier_list(&e.scratch_barriers); }
+            }
             if let Err(e) = exec.cl.resolve_subresource(&d, *dst_sub, &s, *src_sub, *format) {
                 log::warn!(target: "d3d", "d3d11 ResolveSubresource: {e}");
             } else {
-                exec.cl.barrier();
-                dst.last_gpu_state.store(gpu_state::COPY_DEST, Ordering::Release);
                 exec.has_work = true;
+                exec.track_mappable_res(dst);
+                exec.track_mappable_res(src);
             }
             exec.keep_mtl(&d);
             exec.keep_mtl(&s);
         }
         RecordedCmd::Draw { state, vertex_count, instance_count, start_vertex, start_instance } => {
-            if let Err(e) = exec_draw(device, &mut exec, state, false, None, *vertex_count, *instance_count, *start_vertex, 0, *start_instance, true) {
+            if let Err(e) = exec_draw(device, exec, state, live_state, None, *vertex_count, *instance_count, *start_vertex, 0, *start_instance, true) {
                 log::warn!(target: "d3d", "d3d11 Draw({vertex_count}, {instance_count}): {e}");
             }
         }
         RecordedCmd::DrawIndexed { state, index_count, instance_count, start_index, base_vertex, start_instance } => {
-            if let Err(e) = exec_draw(device, &mut exec, state, false, Some(*start_index), *index_count, *instance_count, 0, *base_vertex, *start_instance, true) {
+            if let Err(e) = exec_draw(device, exec, state, live_state, Some(*start_index), *index_count, *instance_count, 0, *base_vertex, *start_instance, true) {
                 log::warn!(target: "d3d", "d3d11 DrawIndexed({index_count}, {instance_count}): {e}");
             }
         }
         RecordedCmd::DrawAuto { state } => {
-            if let Err(e) = exec_draw_auto(device, &mut exec, state, false) {
+            if let Err(e) = exec_draw_auto(device, exec, state, live_state) {
                 log::warn!(target: "d3d", "d3d11 DrawAuto: {e}");
             }
         }
@@ -1885,22 +2118,22 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
             buf.so_written_bytes.store(*offset, Ordering::Release);
         }
         RecordedCmd::DrawInstancedIndirect { state, args, offset } => {
-            if let Err(e) = exec_draw_indirect(device, &mut exec, state, false, args, *offset, false) {
+            if let Err(e) = exec_draw_indirect(device, exec, state, live_state, args, *offset, false) {
                 log::warn!(target: "d3d", "d3d11 DrawInstancedIndirect(off={offset}): {e}");
             }
         }
         RecordedCmd::DrawIndexedInstancedIndirect { state, args, offset } => {
-            if let Err(e) = exec_draw_indirect(device, &mut exec, state, false, args, *offset, true) {
+            if let Err(e) = exec_draw_indirect(device, exec, state, live_state, args, *offset, true) {
                 log::warn!(target: "d3d", "d3d11 DrawIndexedInstancedIndirect(off={offset}): {e}");
             }
         }
         RecordedCmd::Dispatch { state, x, y, z } => {
-            if let Err(e) = exec_dispatch(device, &mut exec, state, false, *x, *y, *z) {
+            if let Err(e) = exec_dispatch(device, exec, state, live_state, *x, *y, *z) {
                 log::warn!(target: "d3d", "d3d11 Dispatch({x}, {y}, {z}): {e}");
             }
         }
         RecordedCmd::DispatchIndirect { state, args, offset } => {
-            if let Err(e) = exec_dispatch_indirect(device, &mut exec, state, false, args, *offset) {
+            if let Err(e) = exec_dispatch_indirect(device, exec, state, live_state, args, *offset) {
                 log::warn!(target: "d3d", "d3d11 DispatchIndirect(off={offset}): {e}");
             }
         }
@@ -1910,13 +2143,19 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
                 let dst_w = dst.kind.buffer_width() as u64;
                 let off = *dst_offset as u64;
                 if off & 3 == 0 && off.saturating_add(4) <= dst_w {
-                    exec.cl.barrier();
+                    exec.scratch_barriers.clear();
+                    exec.scratch_barriers.push(Barrier::Transition(
+                        Arc::as_ptr(counter) as usize,
+                        gpu_state::UNORDERED_ACCESS,
+                        gpu_state::COPY_SOURCE,
+                    ));
+                    push_write_barrier(&mut exec.scratch_barriers, dst, &db.mtl, gpu_state::COPY_DEST);
+                    { let e = &mut *exec; e.cl.barrier_list(&e.scratch_barriers); }
                     if let Err(e) = exec.cl.copy_buffer(&db.mtl, db.offset + off, counter, 0, 4) {
                         log::warn!(target: "d3d", "d3d11 CopyStructureCount: {e}");
                     } else {
-                        exec.cl.barrier();
-                        dst.last_gpu_state.store(gpu_state::COPY_DEST, Ordering::Release);
                         exec.has_work = true;
+                        exec.track_mappable_res(dst);
                     }
                     exec.keep_mtl(&db.mtl);
                     exec.keep_mtl(counter);
@@ -1932,18 +2171,27 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
         }
         RecordedCmd::SetUavCounter { uav, value } => {
             if let Some(counter) = &uav.counter {
-                exec.cl.barrier();
+                let cptr = Arc::as_ptr(counter) as usize;
+                exec.cl.barrier_list(&[Barrier::Transition(
+                    cptr,
+                    gpu_state::UNORDERED_ACCESS,
+                    gpu_state::COPY_DEST,
+                )]);
                 if let Err(e) = exec.cl.write_buffer_u32(counter, 0, *value) {
                     log::warn!(target: "d3d", "d3d11 SetUavCounter({value}): {e}");
                 } else {
-                    exec.cl.barrier();
+                    exec.cl.barrier_list(&[Barrier::Transition(
+                        cptr,
+                        gpu_state::COPY_DEST,
+                        gpu_state::UNORDERED_ACCESS,
+                    )]);
                     exec.has_work = true;
                 }
                 exec.keep_mtl(counter);
             }
         }
         RecordedCmd::GenerateMips { srv } => {
-            if let Err(e) = exec_generate_mips(&mut exec, srv) {
+            if let Err(e) = exec_generate_mips(exec, srv) {
                 log::warn!(target: "d3d", "d3d11 GenerateMips: {e}");
             }
         }
@@ -1969,8 +2217,9 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
                 }
             } else if matches!(q.desc.Query, query_kind::OCCLUSION | query_kind::OCCLUSION_PREDICATE) {
                 if let Some(heap) = rt.heap.clone() {
+                    let slot = rt.slot;
                     let binary = q.desc.Query == query_kind::OCCLUSION_PREDICATE;
-                    if let Err(e) = exec.cl.begin_occlusion(&heap, 0, binary) {
+                    if let Err(e) = exec.cl.begin_occlusion(&heap, slot, binary) {
                         log::warn!(target: "d3d", "d3d11 BeginQuery(occlusion): {e}");
                     } else {
                         exec.keep(heap);
@@ -2011,18 +2260,23 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
                 query_kind::TIMESTAMP => {
                     if let (Some(heap), Some(rb)) = (rt.heap.clone(), rt.readback.clone()) {
                         let slot = rt.slot;
+                        let rb_off = rt.readback_offset;
                         let _ = exec.cl.write_timestamp(&heap, slot);
-                        let _ = exec.cl.resolve_timestamps(&heap, slot, 1, &rb, 0);
-                        exec.keep((heap, rb));
+                        let _ = exec.cl.resolve_timestamps(&heap, slot, 1, &rb, rb_off);
+                        exec.keep_mtl(&rb);
+                        exec.keep(heap);
                         exec.has_work = true;
                     }
                 }
                 query_kind::OCCLUSION | query_kind::OCCLUSION_PREDICATE => {
                     exec.active_user_occlusions.retain(|existing| !Arc::ptr_eq(existing, q));
                     if let (Some(heap), Some(rb)) = (rt.heap.clone(), rt.readback.clone()) {
-                        let _ = exec.cl.end_occlusion(&heap, 0);
-                        let _ = exec.cl.resolve_occlusion(&heap, 0, 1, &rb, 0);
-                        exec.keep((heap, rb));
+                        let slot = rt.slot;
+                        let rb_off = rt.readback_offset;
+                        let _ = exec.cl.end_occlusion(&heap, slot);
+                        let _ = exec.cl.resolve_occlusion(&heap, slot, 1, &rb, rb_off);
+                        exec.keep_mtl(&rb);
+                        exec.keep(heap);
                         exec.has_work = true;
                     }
                 }
@@ -2043,7 +2297,7 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
 #[allow(clippy::too_many_arguments)]
 unsafe fn exec_update_subresource_raw(
     exec: &mut ImmediateExec,
-    dst: &ResourceCore,
+    dst: &Arc<ResourceCore>,
     dst_sub: u32,
     dst_box: Option<D3D11_BOX>,
     src_ptr: *const u8,
@@ -2052,7 +2306,6 @@ unsafe fn exec_update_subresource_raw(
     src_depth_pitch: u32,
 ) -> Result<(), String> {
     if dst.is_buffer() {
-        let db = dst.current_backing();
         let dst_w = dst.kind.buffer_width() as u64;
         let (dst_off, len) = match dst_box {
             Some(b) => (b.left as u64, b.right.saturating_sub(b.left) as u64),
@@ -2065,13 +2318,37 @@ unsafe fn exec_update_subresource_raw(
         if copy_len == 0 {
             return Ok(());
         }
+        // Whole-buffer update of an unshared `DEFAULT` constant buffer (<= 64 KiB):
+        // rename onto a fresh upload-ring slice (matching `Map(WRITE_DISCARD)`) so
+        // per-draw CB updates avoid a GPU copy, barrier, and render-pass split.
+        if dst_box.is_none() {
+            if let ResourceKind::Buffer(d) = dst.kind {
+                if d.Usage == usage::DEFAULT
+                    && d.BindFlags == bind_flag::CONSTANT_BUFFER
+                    && d.MiscFlags == 0
+                    && d.CPUAccessFlags == 0
+                    && copy_len == d.ByteWidth as usize
+                    && copy_len <= 65_536
+                {
+                    let (up, up_off, up_cpu) =
+                        exec.alloc_upload_slice(copy_len.next_multiple_of(256), 256)?;
+                    std::ptr::copy_nonoverlapping(src_ptr, up_cpu, copy_len);
+                    let _old = dst.replace_backing(ResourceBacking { mtl: up, offset: up_off });
+                    return Ok(());
+                }
+            }
+        }
+        let db = dst.current_backing();
         let (up, up_off, up_cpu) = exec.alloc_upload_slice(copy_len, 256)?;
         std::ptr::copy_nonoverlapping(src_ptr, up_cpu, copy_len);
-        exec.cl.barrier();
+        exec.scratch_barriers.clear();
+        push_write_barrier(&mut exec.scratch_barriers, dst, &db.mtl, gpu_state::COPY_DEST);
+        if !exec.scratch_barriers.is_empty() {
+            { let e = &mut *exec; e.cl.barrier_list(&e.scratch_barriers); }
+        }
         exec.cl.copy_buffer(&db.mtl, db.offset + dst_off, &up, up_off, copy_len as u64)?;
-        exec.cl.barrier();
-        dst.last_gpu_state.store(gpu_state::COPY_DEST, Ordering::Release);
         exec.has_work = true;
+        exec.track_mappable_res(dst);
         exec.keep_mtl(&db.mtl);
         return Ok(());
     }
@@ -2132,16 +2409,19 @@ unsafe fn exec_update_subresource_raw(
         row_pitch: dst_row_pitch as u32,
         _pad: 0,
     };
-    exec.cl.barrier();
+    exec.scratch_barriers.clear();
+    push_write_barrier(&mut exec.scratch_barriers, dst, &dst_mtl, gpu_state::COPY_DEST);
+    if !exec.scratch_barriers.is_empty() {
+        { let e = &mut *exec; e.cl.barrier_list(&e.scratch_barriers); }
+    }
     exec.cl.copy_texture_region(
         CopyLoc::Subresource(&dst_mtl, dst_sub),
         [x0, y0, z0],
         CopyLoc::Footprint(&up, fp),
         None,
     )?;
-    exec.cl.barrier();
-    dst.last_gpu_state.store(gpu_state::COPY_DEST, Ordering::Release);
     exec.has_work = true;
+    exec.track_mappable_res(dst);
     exec.keep_mtl(&dst_mtl);
     Ok(())
 }
@@ -2173,6 +2453,7 @@ unsafe fn prepare_gfx_draw(
         + if st.ds.is_some() { usage.ds.samp_table_len } else { 0 };
     exec.ensure_res_space(need_res)?;
     exec.ensure_samp_space(need_samp)?;
+    let res_start = exec.res_cursor;
 
     // Resolve per-stage resource & sampler descriptor tables (reusing cached tables when unchanged).
     let (vs_res_gpu, mut wrote_res) =
@@ -2216,7 +2497,7 @@ unsafe fn prepare_gfx_draw(
         None
     };
     if wrote_res {
-        bump_desc_heap_gen();
+        exec.publish_res_range(res_start);
     }
 
     // Render targets & DSV (skip rebuilding TargetViews when unchanged on this open command buffer).
@@ -2235,6 +2516,7 @@ unsafe fn prepare_gfx_draw(
     }
     let need_rt = !live_state || st.rt_dirty || !exec.rt_synced || rt_sig != exec.rt_backings_sig;
     if need_rt {
+        exec.rt_synced = false;
         exec.scratch_attached.clear();
         let mut rtv_views = Vec::with_capacity(max_rt);
         for slot in &st.rtvs[..max_rt] {
@@ -2265,10 +2547,28 @@ unsafe fn prepare_gfx_draw(
         }
     }
 
-    // Per-resource last-state hazard tracking: only emit SRV Transition barriers when a
-    // bound SRV actually has a pending write state (prevents splitting Metal render passes
-    // on steady-state read-only textures).
+    // Per-resource last-state hazard tracking: emit targeted Transition / Uav barriers
+    // only when a bound resource actually transitions across write hazards (prevents
+    // splitting Metal render passes on steady-state read-only resources).
     exec.scratch_barriers.clear();
+    let check_cbv_stage = |bind: &StageBindings,
+                           mask: u16,
+                           barriers: &mut Vec<Barrier>,
+                           keep_mtls: &mut Vec<Arc<MtlResource>>| {
+        let mut cm = mask;
+        while cm != 0 {
+            let i = cm.trailing_zeros() as usize;
+            cm &= cm - 1;
+            if let Some(res) = &bind.cbs[i].res {
+                push_read_barrier_lazy(
+                    barriers,
+                    keep_mtls,
+                    res,
+                    gpu_state::VERTEX_AND_CONSTANT_BUFFER,
+                );
+            }
+        }
+    };
     let check_srv_stage = |bind: &StageBindings,
                            mask: u128,
                            attached: &[usize],
@@ -2294,20 +2594,55 @@ unsafe fn prepare_gfx_draw(
                     if keep_mtls.last().is_none_or(|last| !Arc::ptr_eq(last, &mtl)) {
                         keep_mtls.push(mtl);
                     }
+                } else if (prev & gpu_state::SRV_ALL) != gpu_state::SRV_ALL {
+                    srv.resource
+                        .last_gpu_state
+                        .store(prev | gpu_state::SRV_ALL, Ordering::Release);
                 }
             }
         }
     };
+    check_cbv_stage(&st.vs_bind, usage.vs.cbv_mask, &mut exec.scratch_barriers, &mut exec.keep_mtls);
+    check_cbv_stage(&st.ps_bind, usage.ps.cbv_mask, &mut exec.scratch_barriers, &mut exec.keep_mtls);
     check_srv_stage(&st.vs_bind, usage.vs.srv_mask, &exec.scratch_attached, &mut exec.scratch_barriers, &mut exec.keep_mtls);
     check_srv_stage(&st.ps_bind, usage.ps.srv_mask, &exec.scratch_attached, &mut exec.scratch_barriers, &mut exec.keep_mtls);
     if st.gs.is_some() {
+        check_cbv_stage(&st.gs_bind, usage.gs.cbv_mask, &mut exec.scratch_barriers, &mut exec.keep_mtls);
         check_srv_stage(&st.gs_bind, usage.gs.srv_mask, &exec.scratch_attached, &mut exec.scratch_barriers, &mut exec.keep_mtls);
     }
     if st.hs.is_some() {
+        check_cbv_stage(&st.hs_bind, usage.hs.cbv_mask, &mut exec.scratch_barriers, &mut exec.keep_mtls);
         check_srv_stage(&st.hs_bind, usage.hs.srv_mask, &exec.scratch_attached, &mut exec.scratch_barriers, &mut exec.keep_mtls);
     }
     if st.ds.is_some() {
+        check_cbv_stage(&st.ds_bind, usage.ds.cbv_mask, &mut exec.scratch_barriers, &mut exec.keep_mtls);
         check_srv_stage(&st.ds_bind, usage.ds.srv_mask, &exec.scratch_attached, &mut exec.scratch_barriers, &mut exec.keep_mtls);
+    }
+    let mut vb_m = pso.vertex_slots;
+    while vb_m != 0 {
+        let i = vb_m.trailing_zeros() as usize;
+        vb_m &= vb_m - 1;
+        if i >= MAX_VERTEX_SLOTS as usize {
+            break;
+        }
+        if let Some(res) = &st.vbs[i].res {
+            push_read_barrier_lazy(
+                &mut exec.scratch_barriers,
+                &mut exec.keep_mtls,
+                res,
+                gpu_state::VERTEX_AND_CONSTANT_BUFFER,
+            );
+        }
+    }
+    if indexed {
+        if let Some(ib) = &st.ib {
+            push_read_barrier_lazy(
+                &mut exec.scratch_barriers,
+                &mut exec.keep_mtls,
+                ib,
+                gpu_state::INDEX_BUFFER,
+            );
+        }
     }
     let mut om_um = usage.ps.uav_mask;
     while om_um != 0 {
@@ -2315,8 +2650,12 @@ unsafe fn prepare_gfx_draw(
         om_um &= om_um - 1;
         if let Some(uav) = &st.om_uavs[i].uav {
             let mtl = uav.resource.current_mtl();
-            exec.scratch_barriers.push(Barrier::Uav(Arc::as_ptr(&mtl) as usize));
-            uav.resource.last_gpu_state.store(gpu_state::UNORDERED_ACCESS, Ordering::Release);
+            push_write_barrier(
+                &mut exec.scratch_barriers,
+                &uav.resource,
+                &mtl,
+                gpu_state::UNORDERED_ACCESS,
+            );
             exec.keep_mtl(&mtl);
             if let Some(counter) = &uav.counter {
                 exec.scratch_barriers.push(Barrier::Uav(Arc::as_ptr(counter) as usize));
@@ -2324,34 +2663,58 @@ unsafe fn prepare_gfx_draw(
             }
         }
     }
-    if let Some((arg_res, arg_mtl)) = indirect_arg {
-        let prev = arg_res.last_gpu_state.load(Ordering::Acquire);
-        if prev != gpu_state::INDIRECT_ARGUMENT {
-            exec.scratch_barriers.push(Barrier::Transition(
-                Arc::as_ptr(arg_mtl) as usize,
-                prev & gpu_state::WRITE_MASK,
-                gpu_state::INDIRECT_ARGUMENT,
-            ));
-            arg_res.last_gpu_state.store(gpu_state::INDIRECT_ARGUMENT, Ordering::Release);
-        }
-    }
-    if !exec.scratch_barriers.is_empty() {
-        exec.cl.barrier_list(&exec.scratch_barriers);
-    }
-
-    // Mark bound render targets / writable DSV as written for future SRV reads.
+    // Transition bound render targets / DSV from prior non-attachment states and record write state.
     for slot in &st.rtvs[..max_rt] {
         if let Some(rtv) = &slot.rtv {
-            if rtv.resource.last_gpu_state.load(Ordering::Acquire) != gpu_state::RENDER_TARGET {
+            let prev = rtv.resource.last_gpu_state.load(Ordering::Acquire);
+            if prev != gpu_state::RENDER_TARGET {
+                if prev != gpu_state::COMMON {
+                    let mtl = rtv.resource.current_mtl();
+                    exec.scratch_barriers.push(Barrier::Transition(
+                        Arc::as_ptr(&mtl) as usize,
+                        prev,
+                        gpu_state::RENDER_TARGET,
+                    ));
+                    if exec.keep_mtls.last().is_none_or(|last| !Arc::ptr_eq(last, &mtl)) {
+                        exec.keep_mtls.push(mtl);
+                    }
+                }
                 rtv.resource.last_gpu_state.store(gpu_state::RENDER_TARGET, Ordering::Release);
             }
         }
     }
     if let Some(dsv) = &st.dsv {
         let read_only_both = (dsv.desc.Flags & 0x3) == 0x3;
-        if !read_only_both && dsv.resource.last_gpu_state.load(Ordering::Acquire) != gpu_state::DEPTH_WRITE {
-            dsv.resource.last_gpu_state.store(gpu_state::DEPTH_WRITE, Ordering::Release);
+        if read_only_both {
+            push_read_barrier_lazy(
+                &mut exec.scratch_barriers,
+                &mut exec.keep_mtls,
+                &dsv.resource,
+                gpu_state::DEPTH_READ,
+            );
+        } else {
+            let prev = dsv.resource.last_gpu_state.load(Ordering::Acquire);
+            if prev != gpu_state::DEPTH_WRITE {
+                if prev != gpu_state::COMMON {
+                    let mtl = dsv.resource.current_mtl();
+                    exec.scratch_barriers.push(Barrier::Transition(
+                        Arc::as_ptr(&mtl) as usize,
+                        prev,
+                        gpu_state::DEPTH_WRITE,
+                    ));
+                    if exec.keep_mtls.last().is_none_or(|last| !Arc::ptr_eq(last, &mtl)) {
+                        exec.keep_mtls.push(mtl);
+                    }
+                }
+                dsv.resource.last_gpu_state.store(gpu_state::DEPTH_WRITE, Ordering::Release);
+            }
         }
+    }
+    if let Some((arg_res, arg_mtl)) = indirect_arg {
+        push_read_barrier(&mut exec.scratch_barriers, arg_res, arg_mtl, gpu_state::INDIRECT_ARGUMENT);
+    }
+    if !exec.scratch_barriers.is_empty() {
+        { let e = &mut *exec; e.cl.barrier_list(&e.scratch_barriers); }
     }
 
     if !exec.gfx_heaps_bound {
@@ -2414,6 +2777,14 @@ unsafe fn prepare_gfx_draw(
 
     // Viewports, scissors, blend factor, stencil ref (only push when dirty or on first draw of cmdbuf).
     let sync_all_dyn = !live_state || !exec.dyn_synced;
+    if sync_all_dyn
+        || st.vp_dirty
+        || st.scissor_dirty
+        || st.blend_factor_dirty
+        || st.stencil_ref_dirty
+    {
+        exec.dyn_synced = false;
+    }
     if sync_all_dyn || st.vp_dirty {
         let mut mtl_vps = Vec::with_capacity(st.viewports.len());
         for vp in &st.viewports {
@@ -4090,6 +4461,7 @@ unsafe fn prepare_compute_dispatch(
 
     exec.ensure_res_space(usage.res_table_len)?;
     exec.ensure_samp_space(usage.samp_table_len)?;
+    let res_start = exec.res_cursor;
 
     let (res_gpu, wrote_res) = resolve_stage_res_table(
         device,
@@ -4104,7 +4476,7 @@ unsafe fn prepare_compute_dispatch(
     )?;
     let samp_gpu = resolve_stage_samp_table(exec, STAGE_CS, &st.cs_bind, usage, live_state);
     if wrote_res {
-        bump_desc_heap_gen();
+        exec.publish_res_range(res_start);
     }
 
     if !exec.compute_heaps_bound {
@@ -4122,8 +4494,68 @@ unsafe fn prepare_compute_dispatch(
         exec.bound_cs_tables[1] = samp_gpu;
     }
     exec.cl.set_compute_pipeline(cached.pso.clone());
-    exec.keep(cached.pso.clone());
+    exec.keep_cs_pso(&cached.pso);
     Ok(cached)
+}
+
+fn emit_compute_barriers(
+    exec: &mut ImmediateExec,
+    st: &ContextState,
+    usage: StageUsage,
+    indirect_arg: Option<(&ResourceCore, &Arc<MtlResource>)>,
+) {
+    exec.scratch_barriers.clear();
+    let mut cm = usage.cbv_mask;
+    while cm != 0 {
+        let i = cm.trailing_zeros() as usize;
+        cm &= cm - 1;
+        if let Some(res) = &st.cs_bind.cbs[i].res {
+            push_read_barrier_lazy(
+                &mut exec.scratch_barriers,
+                &mut exec.keep_mtls,
+                res,
+                gpu_state::VERTEX_AND_CONSTANT_BUFFER,
+            );
+        }
+    }
+    let mut sm = usage.srv_mask;
+    while sm != 0 {
+        let i = sm.trailing_zeros() as usize;
+        sm &= sm - 1;
+        if let Some(srv) = &st.cs_bind.srvs[i].srv {
+            push_read_barrier_lazy(
+                &mut exec.scratch_barriers,
+                &mut exec.keep_mtls,
+                &srv.resource,
+                gpu_state::NON_PIXEL_SHADER_RESOURCE,
+            );
+        }
+    }
+    let mut um = usage.uav_mask;
+    while um != 0 {
+        let i = um.trailing_zeros() as usize;
+        um &= um - 1;
+        if let Some(uav) = &st.cs_uavs[i].uav {
+            let mtl = uav.resource.current_mtl();
+            push_write_barrier(
+                &mut exec.scratch_barriers,
+                &uav.resource,
+                &mtl,
+                gpu_state::UNORDERED_ACCESS,
+            );
+            exec.keep_mtl(&mtl);
+            if let Some(counter) = &uav.counter {
+                exec.scratch_barriers.push(Barrier::Uav(Arc::as_ptr(counter) as usize));
+                exec.keep_mtl(counter);
+            }
+        }
+    }
+    if let Some((arg_res, arg_mtl)) = indirect_arg {
+        push_read_barrier(&mut exec.scratch_barriers, arg_res, arg_mtl, gpu_state::INDIRECT_ARGUMENT);
+    }
+    if !exec.scratch_barriers.is_empty() {
+        { let e = &mut *exec; e.cl.barrier_list(&e.scratch_barriers); }
+    }
 }
 
 unsafe fn exec_dispatch(
@@ -4139,18 +4571,9 @@ unsafe fn exec_dispatch(
         return Ok(());
     }
     let cached = prepare_compute_dispatch(device, exec, st, live_state)?;
-    exec.cl.barrier();
+    emit_compute_barriers(exec, st, cached.usage, None);
     let result = exec.cl.dispatch(x, y, z);
     exec.check_recording(cached.pso.shader.producer.is_native(), result)?;
-    exec.cl.barrier();
-    let mut um = cached.usage.uav_mask;
-    while um != 0 {
-        let i = um.trailing_zeros() as usize;
-        um &= um - 1;
-        if let Some(uav) = &st.cs_uavs[i].uav {
-            uav.resource.last_gpu_state.store(gpu_state::UNORDERED_ACCESS, Ordering::Release);
-        }
-    }
     if !exec.active_pipeline_stats.is_empty() {
         let tg = cached.pso.threadgroup;
         let threads = (x as u64)
@@ -4209,18 +4632,9 @@ unsafe fn exec_dispatch_indirect(
         vb_offsets: Vec::new(),
         ib_offset: None,
     };
-    exec.cl.barrier();
+    emit_compute_barriers(exec, st, cached.usage, Some((args, &arg_b.mtl)));
     let result = exec.cl.execute_indirect(&layout, 1, arg_b.mtl.gpu_va + arg_b.offset + off, None, None);
     exec.check_recording(cached.pso.shader.producer.is_native(), result)?;
-    exec.cl.barrier();
-    let mut um = cached.usage.uav_mask;
-    while um != 0 {
-        let i = um.trailing_zeros() as usize;
-        um &= um - 1;
-        if let Some(uav) = &st.cs_uavs[i].uav {
-            uav.resource.last_gpu_state.store(gpu_state::UNORDERED_ACCESS, Ordering::Release);
-        }
-    }
     exec.keep_mtl(&arg_b.mtl);
     if let Some(pending) = pending_stat {
         for q in &exec.active_pipeline_stats {
@@ -4250,7 +4664,11 @@ unsafe fn exec_generate_mips(exec: &mut ImmediateExec, srv: &SrvInner) -> Result
         _ => return Ok(()),
     };
     let mtl = srv.resource.current_mtl();
-    exec.cl.barrier();
+    exec.scratch_barriers.clear();
+    push_write_barrier(&mut exec.scratch_barriers, &srv.resource, &mtl, gpu_state::COPY_DEST);
+    if !exec.scratch_barriers.is_empty() {
+        { let e = &mut *exec; e.cl.barrier_list(&e.scratch_barriers); }
+    }
     exec.cl.generate_mips(
         &mtl,
         srv.desc.Format,
@@ -4259,9 +4677,6 @@ unsafe fn exec_generate_mips(exec: &mut ImmediateExec, srv: &SrvInner) -> Result
         first_slice,
         slice_count,
     )?;
-    exec.cl.barrier();
-    srv.resource.last_gpu_state.store(gpu_state::UNORDERED_ACCESS, Ordering::Release);
-    exec.invalidate_live_caches();
     exec.keep_mtl(&mtl);
     exec.has_work = true;
     Ok(())
@@ -5283,14 +5698,32 @@ unsafe extern "win64" fn rs_get_state(this: PCtx, out: *mut *mut c_void) {
 }
 
 pub(crate) unsafe extern "win64" fn rs_set_viewports(this: PCtx, n: u32, vps: *const D3D11_VIEWPORT) {
-    let mut st = Obj::get(this).state.lock().unwrap();
-    st.viewports.clear();
-    if n > 0 && !vps.is_null() {
-        let k = (n as usize).min(D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
-        for i in 0..k {
-            st.viewports.push(std::ptr::read_unaligned(vps.add(i)));
-        }
+    let k = if n > 0 && !vps.is_null() {
+        (n as usize).min(D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)
+    } else {
+        0
+    };
+    let mut tmp =
+        [D3D11_VIEWPORT::default(); D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    for (i, slot) in tmp[..k].iter_mut().enumerate() {
+        *slot = std::ptr::read_unaligned(vps.add(i));
     }
+    let incoming = &tmp[..k];
+    let mut st = Obj::get(this).state.lock().unwrap();
+    if st.viewports.len() == k
+        && st.viewports.iter().zip(incoming).all(|(a, b)| {
+            a.TopLeftX.to_bits() == b.TopLeftX.to_bits()
+                && a.TopLeftY.to_bits() == b.TopLeftY.to_bits()
+                && a.Width.to_bits() == b.Width.to_bits()
+                && a.Height.to_bits() == b.Height.to_bits()
+                && a.MinDepth.to_bits() == b.MinDepth.to_bits()
+                && a.MaxDepth.to_bits() == b.MaxDepth.to_bits()
+        })
+    {
+        return;
+    }
+    st.viewports.clear();
+    st.viewports.extend_from_slice(incoming);
     st.vp_dirty = true;
 }
 unsafe extern "win64" fn rs_get_viewports(this: PCtx, n: *mut u32, out: *mut D3D11_VIEWPORT) {
@@ -5312,14 +5745,26 @@ unsafe extern "win64" fn rs_get_viewports(this: PCtx, n: *mut u32, out: *mut D3D
 }
 
 pub(crate) unsafe extern "win64" fn rs_set_scissor_rects(this: PCtx, n: u32, rects: *const Rect) {
-    let mut st = Obj::get(this).state.lock().unwrap();
-    st.scissors.clear();
-    if n > 0 && !rects.is_null() {
-        let k = (n as usize).min(D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
-        for i in 0..k {
-            st.scissors.push(std::ptr::read_unaligned(rects.add(i)));
-        }
+    let k = if n > 0 && !rects.is_null() {
+        (n as usize).min(D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)
+    } else {
+        0
+    };
+    let mut tmp = [Rect::default(); D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    for (i, slot) in tmp[..k].iter_mut().enumerate() {
+        *slot = std::ptr::read_unaligned(rects.add(i));
     }
+    let incoming = &tmp[..k];
+    let mut st = Obj::get(this).state.lock().unwrap();
+    if st.scissors.len() == k
+        && st.scissors.iter().zip(incoming).all(|(a, b)| {
+            a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+        })
+    {
+        return;
+    }
+    st.scissors.clear();
+    st.scissors.extend_from_slice(incoming);
     st.scissor_dirty = true;
 }
 unsafe extern "win64" fn rs_get_scissor_rects(this: PCtx, n: *mut u32, out: *mut Rect) {
@@ -5423,7 +5868,7 @@ pub(crate) unsafe extern "win64" fn map(
     res_ptr: *mut c_void,
     sub: u32,
     mtype: u32,
-    _flags: u32,
+    flags: u32,
     out: *mut D3D11_MAPPED_SUBRESOURCE,
 ) -> HRESULT {
     let Some(res) = resource_from_ptr(res_ptr) else {
@@ -5474,6 +5919,7 @@ pub(crate) unsafe extern "win64" fn map(
             map_type: mtype,
             writable: true,
             deferred_scratch: Some(buf),
+            discard_upload: None,
             row_pitch,
             depth_pitch,
         });
@@ -5487,6 +5933,7 @@ pub(crate) unsafe extern "win64" fn map(
     }
 
     // Immediate context Map.
+    let do_not_wait = (flags & map_flag::DO_NOT_WAIT) != 0;
     res.sync_other_devices(&ctx.device);
     if res.is_buffer() {
         let byte_width = res.kind.buffer_width();
@@ -5534,10 +5981,29 @@ pub(crate) unsafe extern "win64" fn map(
             }
         } else {
             if mtype != map_type::WRITE_NO_OVERWRITE {
-                ctx.device.flush_and_wait_idle();
-                if ctx.device.is_removed() {
-                    clear_mapped_pdata(out);
-                    return DXGI_ERROR_DEVICE_REMOVED;
+                if do_not_wait {
+                    let mut tv = res.last_submit_tv.load(Ordering::Acquire);
+                    if tv == u64::MAX {
+                        tv = ctx.device.flush_immediate();
+                        if ctx.device.is_removed() {
+                            clear_mapped_pdata(out);
+                            return DXGI_ERROR_DEVICE_REMOVED;
+                        }
+                        let cur = res.last_submit_tv.load(Ordering::Acquire);
+                        if cur != 0 && cur != u64::MAX {
+                            tv = cur;
+                        }
+                    }
+                    if tv != 0 && ctx.device.queue.timeline.completed() < tv {
+                        clear_mapped_pdata(out);
+                        return DXGI_ERROR_WAS_STILL_DRAWING;
+                    }
+                } else {
+                    ctx.device.flush_and_wait_idle();
+                    if ctx.device.is_removed() {
+                        clear_mapped_pdata(out);
+                        return DXGI_ERROR_DEVICE_REMOVED;
+                    }
                 }
             }
             let b = res.current_backing();
@@ -5550,6 +6016,7 @@ pub(crate) unsafe extern "win64" fn map(
             map_type: mtype,
             writable,
             deferred_scratch: None,
+            discard_upload: None,
             row_pitch: byte_width,
             depth_pitch: byte_width,
         });
@@ -5560,6 +6027,57 @@ pub(crate) unsafe extern "win64" fn map(
                     pData: ptr as *mut c_void,
                     RowPitch: byte_width,
                     DepthPitch: byte_width,
+                },
+            );
+        }
+        return S_OK;
+    }
+
+    // Dynamic texture `Map(WRITE_DISCARD)`: sub-allocate a fresh upload-ring slice
+    // and copy into the private texture on `Unmap` without stalling GPU idle.
+    if mtype == map_type::WRITE_DISCARD {
+        let mtl = res.current_mtl();
+        let Some((lays, total)) = d3d12_metal::layout::copyable_footprints(&mtl.desc, sub, 1, 0) else {
+            clear_mapped_pdata(out);
+            return d11_failed!(E_INVALIDARG, "Map texture: subresource {sub} out of range");
+        };
+        let Some(lay) = lays.first().copied() else {
+            clear_mapped_pdata(out);
+            return d11_failed!(E_INVALIDARG, "Map texture: subresource {sub} missing layout");
+        };
+        let Ok(alloc_len) = usize::try_from(total.max(16)) else {
+            clear_mapped_pdata(out);
+            return d11_failed!(E_OUTOFMEMORY, "Map(WRITE_DISCARD) texture: size overflow");
+        };
+        let (up_buf, up_off, ptr) = {
+            let mut exec = ctx.device.imm_exec.lock().unwrap();
+            match exec.alloc_upload_slice(alloc_len, 512) {
+                Ok(slice) => slice,
+                Err(e) => {
+                    clear_mapped_pdata(out);
+                    return d11_failed!(E_OUTOFMEMORY, "Map(WRITE_DISCARD) texture upload: {e}");
+                }
+            }
+        };
+        let mut fp = lay.footprint;
+        fp.offset = up_off;
+        let row_pitch = fp.row_pitch;
+        let depth_pitch = fp.row_pitch * lay.num_rows;
+        res.mapped.lock().unwrap().insert(sub, MapState {
+            map_type: mtype,
+            writable: true,
+            deferred_scratch: None,
+            discard_upload: Some((up_buf, fp)),
+            row_pitch,
+            depth_pitch,
+        });
+        if !out.is_null() {
+            std::ptr::write_unaligned(
+                out,
+                D3D11_MAPPED_SUBRESOURCE {
+                    pData: ptr as *mut c_void,
+                    RowPitch: row_pitch,
+                    DepthPitch: depth_pitch,
                 },
             );
         }
@@ -5577,28 +6095,96 @@ pub(crate) unsafe extern "win64" fn map(
         return d11_failed!(E_INVALIDARG, "Map texture: subresource {sub} out of range ({})", layouts.len());
     };
     if matches!(mtype, map_type::READ | map_type::READ_WRITE) {
-        let mtl = res.current_mtl();
-        {
-            let mut exec = ctx.device.imm_exec.lock().unwrap();
-            if let Err(e) = exec.ensure_open() {
-                return d11_failed!(E_FAIL, "Map texture readback ensure_open: {e}");
+        let mut need_copy = true;
+        if do_not_wait {
+            let res_tv = res.last_submit_tv.load(Ordering::Acquire);
+            let cached_rb = res
+                .tex_staging
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|ts| (ts.readback_sub, ts.readback_tv));
+            if let Some((rb_sub, rb_tv)) = cached_rb {
+                if rb_sub == sub && rb_tv != 0 && res_tv != u64::MAX && rb_tv >= res_tv {
+                    if ctx.device.queue.timeline.completed() < rb_tv {
+                        clear_mapped_pdata(out);
+                        return DXGI_ERROR_WAS_STILL_DRAWING;
+                    }
+                    need_copy = false;
+                }
             }
-            exec.cl.barrier();
-            if let Err(e) = exec.cl.copy_texture_region(
-                CopyLoc::Footprint(&staging_buf, lay.footprint),
-                [0, 0, 0],
-                CopyLoc::Subresource(&mtl, sub),
-                None,
-            ) {
-                return d11_failed!(E_FAIL, "Map texture readback copy: {e}");
-            }
-            exec.has_work = true;
-            exec.keep((mtl, staging_buf.clone()));
         }
-        ctx.device.flush_and_wait_idle();
+        if need_copy {
+            let mtl = res.current_mtl();
+            {
+                let mut exec = ctx.device.imm_exec.lock().unwrap();
+                if let Err(e) = exec.ensure_open() {
+                    return d11_failed!(E_FAIL, "Map texture readback ensure_open: {e}");
+                }
+                exec.scratch_barriers.clear();
+                push_read_barrier(&mut exec.scratch_barriers, &res, &mtl, gpu_state::COPY_SOURCE);
+                if !exec.scratch_barriers.is_empty() {
+                    { let e = &mut *exec; e.cl.barrier_list(&e.scratch_barriers); }
+                }
+                if let Err(e) = exec.cl.copy_texture_region(
+                    CopyLoc::Footprint(&staging_buf, lay.footprint),
+                    [0, 0, 0],
+                    CopyLoc::Subresource(&mtl, sub),
+                    None,
+                ) {
+                    return d11_failed!(E_FAIL, "Map texture readback copy: {e}");
+                }
+                exec.has_work = true;
+                exec.track_mappable_res(&res);
+                exec.keep_mtl(&mtl);
+                exec.keep_mtl(&staging_buf);
+            }
+            if do_not_wait {
+                let rb_tv = ctx.device.flush_immediate();
+                if ctx.device.is_removed() {
+                    clear_mapped_pdata(out);
+                    return DXGI_ERROR_DEVICE_REMOVED;
+                }
+                if let Some(ts) = res.tex_staging.lock().unwrap().as_mut() {
+                    ts.readback_sub = sub;
+                    ts.readback_tv = rb_tv;
+                }
+                if rb_tv != 0 && ctx.device.queue.timeline.completed() < rb_tv {
+                    clear_mapped_pdata(out);
+                    return DXGI_ERROR_WAS_STILL_DRAWING;
+                }
+            } else {
+                if let Some(ts) = res.tex_staging.lock().unwrap().as_mut() {
+                    ts.readback_tv = 0;
+                }
+                ctx.device.flush_and_wait_idle();
+            }
+        }
     } else if had_staging && mtype != map_type::WRITE_NO_OVERWRITE {
-        // Ensure any earlier GPU upload from `staging_buf` has completed before CPU overwrites it.
-        ctx.device.flush_and_wait_idle();
+        // Ensure any earlier GPU transfer touching `staging_buf` has completed before CPU overwrites it.
+        if do_not_wait {
+            let mut tv = res.last_submit_tv.load(Ordering::Acquire);
+            if tv == u64::MAX {
+                tv = ctx.device.flush_immediate();
+                if ctx.device.is_removed() {
+                    clear_mapped_pdata(out);
+                    return DXGI_ERROR_DEVICE_REMOVED;
+                }
+                let cur = res.last_submit_tv.load(Ordering::Acquire);
+                if cur != 0 && cur != u64::MAX {
+                    tv = cur;
+                }
+            }
+            if tv != 0 && ctx.device.queue.timeline.completed() < tv {
+                clear_mapped_pdata(out);
+                return DXGI_ERROR_WAS_STILL_DRAWING;
+            }
+        } else {
+            ctx.device.flush_and_wait_idle();
+        }
+        if let Some(ts) = res.tex_staging.lock().unwrap().as_mut() {
+            ts.readback_tv = 0;
+        }
     }
     if ctx.device.is_removed() {
         clear_mapped_pdata(out);
@@ -5614,6 +6200,7 @@ pub(crate) unsafe extern "win64" fn map(
         map_type: mtype,
         writable,
         deferred_scratch: None,
+        discard_upload: None,
         row_pitch,
         depth_pitch,
     });
@@ -5646,12 +6233,44 @@ pub(crate) unsafe extern "win64" fn unmap(this: PCtx, res_ptr: *mut c_void, sub:
         return;
     }
     if !res.is_buffer() && ms.writable {
+        if let Some((up_buf, fp)) = ms.discard_upload {
+            let mtl = res.current_mtl();
+            let mut exec = ctx.device.imm_exec.lock().unwrap();
+            if exec.ensure_open().is_ok() {
+                exec.scratch_barriers.clear();
+                push_write_barrier(&mut exec.scratch_barriers, &res, &mtl, gpu_state::COPY_DEST);
+                if !exec.scratch_barriers.is_empty() {
+                    { let e = &mut *exec; e.cl.barrier_list(&e.scratch_barriers); }
+                }
+                if let Err(e) = exec.cl.copy_texture_region(
+                    CopyLoc::Subresource(&mtl, sub),
+                    [0, 0, 0],
+                    CopyLoc::Footprint(&up_buf, fp),
+                    None,
+                ) {
+                    log::warn!(target: "d3d", "d3d11 Unmap dynamic texture upload: {e}");
+                } else {
+                    exec.has_work = true;
+                    exec.track_mappable_res(&res);
+                }
+                exec.keep_mtl(&mtl);
+                exec.keep_mtl(&up_buf);
+            }
+            return;
+        }
+        if let Some(ts) = res.tex_staging.lock().unwrap().as_mut() {
+            ts.readback_tv = 0;
+        }
         if let Ok((staging_buf, layouts)) = res.ensure_tex_staging() {
             if let Some(lay) = layouts.get(sub as usize).copied() {
                 let mtl = res.current_mtl();
                 let mut exec = ctx.device.imm_exec.lock().unwrap();
                 if exec.ensure_open().is_ok() {
-                    exec.cl.barrier();
+                    exec.scratch_barriers.clear();
+                    push_write_barrier(&mut exec.scratch_barriers, &res, &mtl, gpu_state::COPY_DEST);
+                    if !exec.scratch_barriers.is_empty() {
+                        { let e = &mut *exec; e.cl.barrier_list(&e.scratch_barriers); }
+                    }
                     if let Err(e) = exec.cl.copy_texture_region(
                         CopyLoc::Subresource(&mtl, sub),
                         [0, 0, 0],
@@ -5660,9 +6279,8 @@ pub(crate) unsafe extern "win64" fn unmap(this: PCtx, res_ptr: *mut c_void, sub:
                     ) {
                         log::warn!(target: "d3d", "d3d11 Unmap texture upload: {e}");
                     } else {
-                        exec.cl.barrier();
-                        res.last_gpu_state.store(gpu_state::COPY_DEST, Ordering::Release);
                         exec.has_work = true;
+                        exec.track_mappable_res(&res);
                     }
                     exec.keep_mtl(&mtl);
                     exec.keep_mtl(&staging_buf);
@@ -5940,7 +6558,7 @@ pub(crate) unsafe fn draw_immediate(
 unsafe extern "win64" fn draw(this: PCtx, vertex_count: u32, start_vertex: u32) {
     let ctx = Obj::get(this);
     if ctx.deferred {
-        let st = Box::new(ctx.state.lock().unwrap().snapshot_for_draw());
+        let st = ctx.state.lock().unwrap().snapshot_for_deferred_draw(vertex_count > 0);
         ctx.emit(RecordedCmd::Draw { state: st, vertex_count, instance_count: 1, start_vertex, start_instance: 0 });
         return;
     }
@@ -5958,7 +6576,11 @@ unsafe extern "win64" fn draw_instanced(
 ) {
     let ctx = Obj::get(this);
     if ctx.deferred {
-        let st = Box::new(ctx.state.lock().unwrap().snapshot_for_draw());
+        let st = ctx
+            .state
+            .lock()
+            .unwrap()
+            .snapshot_for_deferred_draw(vertex_count > 0 && instance_count > 0);
         ctx.emit(RecordedCmd::Draw { state: st, vertex_count, instance_count, start_vertex, start_instance });
         return;
     }
@@ -5979,7 +6601,11 @@ unsafe extern "win64" fn draw_instanced(
 unsafe extern "win64" fn draw_indexed(this: PCtx, index_count: u32, start_index: u32, base_vertex: i32) {
     let ctx = Obj::get(this);
     if ctx.deferred {
-        let st = Box::new(ctx.state.lock().unwrap().snapshot_for_draw());
+        let st = {
+            let mut g = ctx.state.lock().unwrap();
+            let can_clear = index_count > 0 && g.ib.is_some();
+            g.snapshot_for_deferred_draw(can_clear)
+        };
         ctx.emit(RecordedCmd::DrawIndexed {
             state: st,
             index_count,
@@ -6005,7 +6631,11 @@ unsafe extern "win64" fn draw_indexed_instanced(
 ) {
     let ctx = Obj::get(this);
     if ctx.deferred {
-        let st = Box::new(ctx.state.lock().unwrap().snapshot_for_draw());
+        let st = {
+            let mut g = ctx.state.lock().unwrap();
+            let can_clear = index_count > 0 && instance_count > 0 && g.ib.is_some();
+            g.snapshot_for_deferred_draw(can_clear)
+        };
         ctx.emit(RecordedCmd::DrawIndexed {
             state: st,
             index_count,
@@ -6258,13 +6888,12 @@ unsafe extern "win64" fn get_data(
                 std::ptr::write_unaligned(data as *mut BOOL, TRUE);
             }
             query_kind::TIMESTAMP => {
-                let ticks = q
-                    .rt
-                    .lock()
-                    .unwrap()
+                let rt = q.rt.lock().unwrap();
+                let off = rt.readback_offset as usize;
+                let ticks = rt
                     .readback
                     .as_ref()
-                    .and_then(|rb| rb.cpu_ptr().map(|p| std::ptr::read_unaligned(p as *const u64)))
+                    .and_then(|rb| rb.cpu_ptr().map(|p| std::ptr::read_unaligned(p.add(off) as *const u64)))
                     .unwrap_or(0);
                 std::ptr::write_unaligned(data as *mut u64, ticks);
             }
@@ -6278,24 +6907,22 @@ unsafe extern "win64" fn get_data(
                 );
             }
             query_kind::OCCLUSION => {
-                let samples = q
-                    .rt
-                    .lock()
-                    .unwrap()
+                let rt = q.rt.lock().unwrap();
+                let off = rt.readback_offset as usize;
+                let samples = rt
                     .readback
                     .as_ref()
-                    .and_then(|rb| rb.cpu_ptr().map(|p| std::ptr::read_unaligned(p as *const u64)))
+                    .and_then(|rb| rb.cpu_ptr().map(|p| std::ptr::read_unaligned(p.add(off) as *const u64)))
                     .unwrap_or(0);
                 std::ptr::write_unaligned(data as *mut u64, samples);
             }
             query_kind::OCCLUSION_PREDICATE => {
-                let samples = q
-                    .rt
-                    .lock()
-                    .unwrap()
+                let rt = q.rt.lock().unwrap();
+                let off = rt.readback_offset as usize;
+                let samples = rt
                     .readback
                     .as_ref()
-                    .and_then(|rb| rb.cpu_ptr().map(|p| std::ptr::read_unaligned(p as *const u64)))
+                    .and_then(|rb| rb.cpu_ptr().map(|p| std::ptr::read_unaligned(p.add(off) as *const u64)))
                     .unwrap_or(0);
                 std::ptr::write_unaligned(data as *mut BOOL, if samples != 0 { TRUE } else { FALSE });
             }
@@ -6386,6 +7013,8 @@ unsafe extern "win64" fn finish_command_list(
     let cmds = std::mem::take(&mut *ctx.recorded.lock().unwrap());
     if restore_deferred_state == 0 {
         *ctx.state.lock().unwrap() = ContextState::default();
+    } else {
+        ctx.state.lock().unwrap().mark_all_gfx_dirty();
     }
     let inner = Arc::new(CommandListInner {
         device: ctx.device.clone(),
@@ -6411,23 +7040,41 @@ unsafe extern "win64" fn execute_command_list(
     } else {
         None
     };
-    if !ctx.deferred {
-        ctx.device.imm_exec.lock().unwrap().invalidate_live_caches();
-    }
-    for cmd in &cl.cmds {
-        ctx.emit(cmd.clone());
+    if ctx.deferred {
+        let mut rec = ctx.recorded.lock().unwrap();
+        rec.reserve(cl.cmds.len());
+        let mut first_draw = true;
+        for cmd in &cl.cmds {
+            let mut cloned = cmd.clone();
+            if first_draw {
+                if let RecordedCmd::Draw { state, .. }
+                | RecordedCmd::DrawIndexed { state, .. }
+                | RecordedCmd::DrawAuto { state }
+                | RecordedCmd::DrawInstancedIndirect { state, .. }
+                | RecordedCmd::DrawIndexedInstancedIndirect { state, .. } = &mut cloned
+                {
+                    state.mark_all_gfx_dirty();
+                    first_draw = false;
+                }
+            }
+            rec.push(cloned);
+        }
+    } else {
+        if ctx.device.has_shared_resources.load(Ordering::Acquire) {
+            for cmd in &cl.cmds {
+                sync_cmd_shared_resources(&ctx.device, cmd);
+            }
+        }
+        let mut exec = ctx.device.imm_exec.lock().unwrap();
+        exec.invalidate_live_caches();
+        for cmd in &cl.cmds {
+            exec_recorded_cmd_locked(&ctx.device, &mut exec, cmd, true);
+        }
+        exec.invalidate_live_caches();
     }
     let mut next_state = saved.unwrap_or_default();
-    next_state.pso_dirty = true;
-    next_state.rt_dirty = true;
-    next_state.vp_dirty = true;
-    next_state.scissor_dirty = true;
-    next_state.blend_factor_dirty = true;
-    next_state.stencil_ref_dirty = true;
+    next_state.mark_all_gfx_dirty();
     *ctx.state.lock().unwrap() = next_state;
-    if !ctx.deferred {
-        ctx.device.imm_exec.lock().unwrap().invalidate_live_caches();
-    }
 }
 
 unsafe extern "win64" fn discard_resource(this: PCtx, res: *mut c_void) {
@@ -6498,12 +7145,7 @@ unsafe extern "win64" fn swap_device_context_state(
         *Obj::get(prev_state_obj).state.lock().unwrap() = current_state;
     }
     let mut next_state = std::mem::take(&mut *Obj::get(target).state.lock().unwrap());
-    next_state.pso_dirty = true;
-    next_state.rt_dirty = true;
-    next_state.vp_dirty = true;
-    next_state.scissor_dirty = true;
-    next_state.blend_factor_dirty = true;
-    next_state.stencil_ref_dirty = true;
+    next_state.mark_all_gfx_dirty();
     *ctx.state.lock().unwrap() = next_state;
     ctx.device.imm_exec.lock().unwrap().invalidate_live_caches();
 

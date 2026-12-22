@@ -17,7 +17,7 @@ use super::resource;
 use super::tr::{self, tr};
 use super::vtables::*;
 use crate::types::*;
-use d3d12_metal::metal::cmdlist::{AliasingBarrier, CommandList as MtlList, DescriptorBindings, IndirectBuffer};
+use d3d12_metal::metal::cmdlist::{AliasingBarrier, CommandList as MtlList, DescriptorBindings, IndirectBuffer, TargetView};
 use d3d12_metal::metal::queue::ListType;
 use d3d12_metal::types::{Rect, ResourceBarrier};
 use std::ffi::c_void;
@@ -776,16 +776,15 @@ crate::win64_bridge!(fn clear_depth_stencil_view(PL, usize, u32, f32, u8, u32, *
 /// Descriptors are read at call time (D3D12 semantics).
 unsafe extern "win64" fn om_set_render_targets(this: PL, n: u32, rtvs: *const usize, single_range: BOOL, dsv: *const usize) {
     let n = if rtvs.is_null() { 0 } else { n as usize };
-    let mut v = Vec::with_capacity(n);
     let base_rtv = if n > 0 && single_range != 0 { std::ptr::read_unaligned(rtvs) } else { 0 };
-    for i in 0..n {
+    let read_i = |i: usize| -> TargetView {
         let h = if single_range != 0 {
             base_rtv + i * d3d12_metal::metal::descriptor::TARGET_DESCRIPTOR_SIZE as usize
         } else {
             std::ptr::read_unaligned(rtvs.add(i))
         };
-        v.push(read_target(h));
-    }
+        read_target(h)
+    };
     let dsv_h = if dsv.is_null() { 0 } else { std::ptr::read_unaligned(dsv) };
     let d = if dsv.is_null() { None } else { Some(read_target(dsv_h)) };
     tr!(
@@ -800,15 +799,46 @@ unsafe extern "win64" fn om_set_render_targets(this: PL, n: u32, rtvs: *const us
             .collect();
         Call::OMSetRenderTargets { list: this as u64, rtvs: U64s::from_slice(&hs), dsv: dsv_h as u64 }
     );
-    if dsv_trace::enabled() {
+    let origin = if dsv_trace::enabled() {
         // Both the CPU descriptor and its heap may disappear before replay.
-        let origin = dsv_trace::binding(this as usize, dsv_h, d.map_or(0, |v| v.resource));
-        rec(this, move |s| {
-            s.l.set_render_targets(v, d);
-            s.l.set_depth_origin(origin);
-        });
+        Some(dsv_trace::binding(this as usize, dsv_h, d.map_or(0, |v| v.resource)))
     } else {
-        rec(this, move |s| s.l.set_render_targets(v, d));
+        None
+    };
+    macro_rules! dispatch_rtvs {
+        ($make_vec:expr) => {
+            if let Some(origin) = origin {
+                rec(this, move |s| {
+                    s.l.set_render_targets($make_vec, d);
+                    s.l.set_depth_origin(origin);
+                });
+            } else {
+                rec(this, move |s| s.l.set_render_targets($make_vec, d));
+            }
+        };
+    }
+    if n == 0 {
+        dispatch_rtvs!(Vec::new());
+    } else if n <= 2 {
+        let mut inline = [TargetView::NULL; 2];
+        for (i, slot) in inline[..n].iter_mut().enumerate() {
+            *slot = read_i(i);
+        }
+        let len = n as u8;
+        dispatch_rtvs!(inline[..len as usize].to_vec());
+    } else if n <= 8 {
+        let mut inline = [TargetView::NULL; 8];
+        for (i, slot) in inline[..n].iter_mut().enumerate() {
+            *slot = read_i(i);
+        }
+        let len = n as u8;
+        dispatch_rtvs!(inline[..len as usize].to_vec());
+    } else {
+        let mut v = Vec::with_capacity(n);
+        for i in 0..n {
+            v.push(read_i(i));
+        }
+        dispatch_rtvs!(v);
     }
 }
 
@@ -850,16 +880,32 @@ unsafe extern "win64" fn rs_set_viewports(this: PL, n: u32, v: *const Viewport) 
 
 unsafe extern "win64" fn rs_set_scissor_rects(this: PL, n: u32, r: *const Rect) {
     tr!(Call::RSSetScissorRects { list: this as u64, rects: tr::raw_n(r, n as usize) });
-    let rs = if n == 0 || r.is_null() {
-        Vec::new()
+    if n == 0 || r.is_null() {
+        rec(this, |s| s.l.set_scissors(Vec::new()));
+        return;
+    }
+    let n = n as usize;
+    if n <= 4 {
+        let mut inline = [Rect::default(); 4];
+        for i in 0..n {
+            inline[i] = std::ptr::read_unaligned(r.add(i));
+        }
+        let len = n as u8;
+        rec(this, move |s| s.l.set_scissors(inline[..len as usize].to_vec()));
+    } else if n <= 16 {
+        let mut inline = [Rect::default(); 16];
+        for i in 0..n {
+            inline[i] = std::ptr::read_unaligned(r.add(i));
+        }
+        let len = n as u8;
+        rec(this, move |s| s.l.set_scissors(inline[..len as usize].to_vec()));
     } else {
-        let mut out = Vec::with_capacity(n as usize);
-        for i in 0..n as usize {
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
             out.push(std::ptr::read_unaligned(r.add(i)));
         }
-        out
-    };
-    rec(this, move |s| s.l.set_scissors(rs));
+        rec(this, move |s| s.l.set_scissors(out));
+    }
 }
 
 unsafe extern "win64" fn ia_set_primitive_topology(this: PL, t: u32) {

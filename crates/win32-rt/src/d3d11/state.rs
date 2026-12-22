@@ -1297,6 +1297,7 @@ pub struct QueryRuntime {
     pub heap: Option<Arc<QueryHeap>>,
     pub slot: u32,
     pub readback: Option<Arc<MtlResource>>,
+    pub readback_offset: u64,
     pub pipeline_stats: D3D11_QUERY_DATA_PIPELINE_STATISTICS,
     pub pending_indirect_stats: Vec<PendingIndirectStat>,
     /// Per-draw Apple Silicon hardware visibility slots (`(vis_heap, slot, sample_count)`)
@@ -1317,11 +1318,21 @@ pub struct QueryInner {
 
 impl Drop for QueryInner {
     fn drop(&mut self) {
-        if self.desc.Query == query_kind::TIMESTAMP {
-            if let Ok(mut rt) = self.rt.lock() {
-                if let Some(heap) = rt.heap.take() {
-                    self.device.free_timestamp_query_slot(&heap, rt.slot);
+        if let Ok(mut rt) = self.rt.lock() {
+            if let Some(heap) = rt.heap.take() {
+                match self.desc.Query {
+                    query_kind::TIMESTAMP => {
+                        self.device.free_timestamp_query_slot(&heap, rt.slot);
+                    }
+                    query_kind::OCCLUSION | query_kind::OCCLUSION_PREDICATE => {
+                        self.device.free_occlusion_query_slot(&heap, rt.slot);
+                    }
+                    _ => {}
                 }
+            }
+            if let Some(rb) = rt.readback.take() {
+                let is_ts = self.desc.Query == query_kind::TIMESTAMP;
+                self.device.free_query_readback_slot(&rb, rt.readback_offset, is_ts);
             }
         }
     }
