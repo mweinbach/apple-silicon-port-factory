@@ -3829,3 +3829,68 @@ fn pipeline_first_use_matches_the_submitted_list() {
         assert_eq!(first_use.queue, ListType::Direct as u8);
     }
 }
+
+#[test]
+fn implicit_uav_barrier_orders_overlapping_dispatches_and_skips_disjoint() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    if crate::metal::device().is_none() || legacy_barriers() || !barrier_masks() {
+        return;
+    }
+    fn count(cl: &mut CommandList, f: impl FnOnce(&mut CommandList)) -> u64 {
+        let before = stats::c::enc_barrier.load(Relaxed);
+        f(cl);
+        stats::c::enc_barrier.load(Relaxed) - before
+    }
+    let a_res = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let b_res = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let a = &a_res as *const Resource as usize;
+    let b = &b_res as *const Resource as usize;
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut cl = CommandList::new(ListType::Direct).unwrap();
+    assert!(!cl.opts.opt_cs_implicit_uav_barrier, "must default OFF");
+
+    // Default OFF: overlapping UAV dispatches without an explicit barrier stay concurrent.
+    cl.opts.opt_ib_tight = true;
+    cl.opts.opt_ib_substage_narrow = true;
+    cl.opts.opt_cs_implicit_uav_barrier = false;
+    cl.begin(&alloc).unwrap();
+    assert_eq!(count(&mut cl, |l| { l.compute_op_tight(MTLStages::Dispatch, Some(&[a]), Some(&[]), Some(&[a])).unwrap(); }), 0);
+    assert_eq!(count(&mut cl, |l| { l.compute_op_tight(MTLStages::Dispatch, Some(&[a]), Some(&[]), Some(&[a])).unwrap(); }), 0);
+    cl.close().unwrap();
+
+    // Enabled ON: test both sub-stage-narrowed and combined intra-barrier tracking.
+    for sub_narrow in [true, false] {
+        cl.opts.opt_ib_tight = true;
+        cl.opts.opt_ib_substage_narrow = sub_narrow;
+        cl.opts.opt_cs_implicit_uav_barrier = true;
+        cl.begin(&alloc).unwrap();
+        // First dispatch, then disjoint UAV dispatch: zero barriers.
+        assert_eq!(count(&mut cl, |l| { l.compute_op_tight(MTLStages::Dispatch, Some(&[a]), Some(&[]), Some(&[a])).unwrap(); }), 0);
+        assert_eq!(count(&mut cl, |l| { l.compute_op_tight(MTLStages::Dispatch, Some(&[b]), Some(&[]), Some(&[b])).unwrap(); }), 0);
+        // Overlapping UAV dispatch (`a`) triggers one barrier and clears prior history.
+        assert_eq!(count(&mut cl, |l| { l.compute_op_tight(MTLStages::Dispatch, Some(&[a]), Some(&[]), Some(&[a])).unwrap(); }), 1);
+        assert_eq!(count(&mut cl, |l| { l.compute_op_tight(MTLStages::Dispatch, Some(&[b]), Some(&[]), Some(&[b])).unwrap(); }), 0);
+        // Multi-stage op (`COMPUTE_STAGES`, `None`, used by strict native admission fallback)
+        // must still inspect `ib_sub[0]` when `sub_narrow` is enabled.
+        assert_eq!(count(&mut cl, |l| { l.compute_op_tight(COMPUTE_STAGES, None, None, None).unwrap(); }), 1);
+        // After an unknown UAV dispatch, a UAV-free dispatch does not trigger a barrier,
+        // while a dispatch touching `a` does.
+        assert_eq!(count(&mut cl, |l| { l.compute_op_tight(MTLStages::Dispatch, Some(&[]), Some(&[]), Some(&[])).unwrap(); }), 0);
+        assert_eq!(count(&mut cl, |l| { l.compute_op_tight(MTLStages::Dispatch, Some(&[a]), Some(&[]), Some(&[a])).unwrap(); }), 1);
+        cl.close().unwrap();
+    }
+
+    // Non-tight fallback path (`compute_touch`): unknown/overlapping dispatches serialize.
+    cl.opts.opt_ib_tight = false;
+    cl.opts.opt_cs_implicit_uav_barrier = true;
+    cl.begin(&alloc).unwrap();
+    assert_eq!(count(&mut cl, |l| { l.compute_touch(None).unwrap(); }), 0);
+    assert_eq!(count(&mut cl, |l| { l.compute_touch(None).unwrap(); }), 1);
+    cl.close().unwrap();
+    cl.begin(&alloc).unwrap();
+    assert_eq!(count(&mut cl, |l| { l.compute_touch(Some(&[a])).unwrap(); }), 0);
+    assert_eq!(count(&mut cl, |l| { l.compute_touch(Some(&[b])).unwrap(); }), 0);
+    assert_eq!(count(&mut cl, |l| { l.compute_touch(Some(&[a])).unwrap(); }), 1);
+    cl.close().unwrap();
+}

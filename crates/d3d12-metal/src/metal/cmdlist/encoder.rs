@@ -1379,7 +1379,11 @@ impl CommandList {
                 );
                 stats::inc(&stats::c::enc_barrier);
                 self.ib_reset_tight();
-            } else if !self.ib.ib_obl_tight.is_empty() {
+            } else if !self.ib.ib_obl_tight.is_empty()
+                || (self.opts.opt_cs_implicit_uav_barrier
+                    && !copy_light
+                    && op_stage.contains(MTLStages::Dispatch))
+            {
                 let msc_class = self.msc_class_active();
                 let sub_ci = (self.opts.opt_ib_substage_narrow && !copy_light)
                     .then(|| cs_sub_idx(op_stage))
@@ -1738,6 +1742,14 @@ impl CommandList {
                         }
                     }
                 }
+                if !need_after.contains(MTLStages::Dispatch)
+                    && self.opts.opt_cs_implicit_uav_barrier
+                    && !copy_light
+                    && op_stage.contains(MTLStages::Dispatch)
+                    && self.ib_has_implicit_uav_hazard(copy_light, disp_uav, exact)
+                {
+                    need_after |= MTLStages::Dispatch;
+                }
                 if let Some(ci) = sub_ci {
                     need_after &= self.ib.ib_sub[ci].stages;
                 } else {
@@ -1774,7 +1786,7 @@ impl CommandList {
                     } else {
                         stats::inc(&stats::c::ib_skip_touch);
                     }
-                } else {
+                } else if !self.ib.ib_obl_tight.is_empty() {
                     stats::inc(&stats::c::ib_skip_stage);
                 }
             }
@@ -2036,7 +2048,14 @@ impl CommandList {
             let hit = self.ib.ib_obl_all
                 || (!self.ib.ib_obl.is_empty()
                     && touch.is_none_or(|t| t.iter().any(|r| self.ib.ib_obl.contains(r))));
-            if full || hit {
+            let implicit_uav = self.opts.opt_cs_implicit_uav_barrier
+                && !self.is_copy_queue_light()
+                && self.bar.opening_compute_stage.contains(MTLStages::Dispatch)
+                && self.ib.ib_touch.as_slice().is_none_or(|v| {
+                    !v.is_empty()
+                        && touch.is_none_or(|t| t.iter().any(|&r| r == 0 || v.contains(&r)))
+                });
+            if full || hit || implicit_uav {
                 let st = if self.is_copy_queue_light() {
                     MTLStages::Blit
                 } else {
@@ -2114,6 +2133,48 @@ impl CommandList {
                     self.ib.ib_obl.push(r);
                 }
             }
+        }
+    }
+
+    /// True when a pending `Dispatch` may race with an earlier un-barriered UAV
+    /// access in the same open compute encoder (used when
+    /// `PORT_CS_IMPLICIT_UAV_BARRIER` is enabled for titles that omit required
+    /// D3D12 UAV barriers between consecutive dispatches).
+    fn ib_has_implicit_uav_hazard(
+        &self,
+        copy_light: bool,
+        disp_uav: Option<&[usize]>,
+        exact: Option<DispatchExact<'_>>,
+    ) -> bool {
+        use crate::metal::pipeline::{READS_BUF, READS_TEX};
+        // With sub-stage narrowing active, `ib_disp_uav` is not updated; slot 0
+        // (`MTLStages::Dispatch`) holds the unwaited Dispatch history, including
+        // when the current op carries a multi-stage mask like `COMPUTE_STAGES`.
+        let (prior_stages, prior_uav, prior_uav_cls) =
+            if self.opts.opt_ib_substage_narrow && !copy_light {
+                (
+                    self.ib.ib_sub[0].stages,
+                    &self.ib.ib_sub[0].disp_uav,
+                    self.ib.ib_sub[0].disp_uav_classes,
+                )
+            } else {
+                (
+                    self.ib.ib_stages,
+                    &self.ib.ib_disp_uav,
+                    self.ib.ib_disp_uav_classes,
+                )
+            };
+        if !prior_stages.contains(MTLStages::Dispatch) || prior_uav_cls == 0 {
+            return false;
+        }
+        let cur_uav_cls = exact.map_or(READS_TEX | READS_BUF, |ex| ex.uav_classes);
+        if (prior_uav_cls & cur_uav_cls) == 0 {
+            return false;
+        }
+        match (prior_uav.as_slice(), disp_uav) {
+            (Some([]), _) | (_, Some([])) => false,
+            (Some(prev), Some(cur)) => cur.iter().any(|&r| r == 0 || prev.contains(&r)),
+            _ => true,
         }
     }
 

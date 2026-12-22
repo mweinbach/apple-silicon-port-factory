@@ -1986,6 +1986,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal"],
     },
     KnobSpec {
+        name: "PORT_CS_IMPLICIT_UAV_BARRIER",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Insert intra-encoder Dispatch->Dispatch barriers when a compute dispatch overlaps an earlier un-barriered UAV access in the same open encoder (workaround for titles missing D3D12 UAV barriers).",
+        affects_aot_key: false,
+        crates: &["d3d12-metal"],
+    },
+    KnobSpec {
         name: "PORT_CS_INTRA_BARRIER_EXACT",
         aliases: &["AW2_CS_INTRA_BARRIER_EXACT"],
         kind: KnobType::Bool,

@@ -253,6 +253,11 @@ opt_default_off!(pub(crate) opt_ps_to_cs_hk_overlap_env, "AW2_PS_TO_CS_HK_OVERLA
 opt_default_off!(pub(crate) opt_gfx_overlap_frag_cap_env, "AW2_GFX_OVERLAP_FRAG_CAP");
 opt_dual_default_on!(pub(crate) opt_cs_bind_cache_env, "PORT_CS_BIND_CACHE", "AW2_CS_BIND_CACHE");
 opt_dual_default_off!(pub(crate) opt_cs_bind_intra_safe_env, "PORT_CS_BIND_INTRA_SAFE", "AW2_CS_BIND_INTRA_SAFE");
+opt_default_off!(
+    pub(crate) opt_cs_implicit_uav_barrier_env,
+    "PORT_CS_IMPLICIT_UAV_BARRIER",
+    "Insert an intra-encoder Dispatch->Dispatch barrier when a compute dispatch overlaps an earlier un-barriered UAV access in the same open encoder."
+);
 
 #[inline]
 pub fn copy_queue_light() -> bool {
@@ -336,6 +341,7 @@ pub(crate) struct CmdListOpts {
     pub(crate) opt_gfx_overlap_frag_cap: bool,
     pub(crate) opt_cs_bind_cache: bool,
     pub(crate) opt_cs_bind_intra_safe: bool,
+    pub(crate) opt_cs_implicit_uav_barrier: bool,
     #[cfg(test)]
     pub(crate) test_force_frag_buf_write: Option<bool>,
 }
@@ -418,6 +424,7 @@ impl CmdListOpts {
             opt_gfx_overlap_frag_cap: opt_gfx_overlap_frag_cap_env(),
             opt_cs_bind_cache: opt_cs_bind_cache_env(),
             opt_cs_bind_intra_safe: opt_cs_bind_intra_safe_env(),
+            opt_cs_implicit_uav_barrier: opt_cs_implicit_uav_barrier_env(),
             #[cfg(test)]
             test_force_frag_buf_write: None,
         }
