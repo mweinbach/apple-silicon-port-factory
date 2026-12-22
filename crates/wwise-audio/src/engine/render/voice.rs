@@ -1,9 +1,10 @@
 //! Voice instantiation, media loading, spatialization, fade envelopes, virtual-voice limiting,
 //! and sample pulling.
 
-use super::{voice_gain, ExternalSourceDesc, Fade, Pcm, Renderer, VState, Voice};
+use super::{voice_gain, ExternalSourceDesc, Fade, MediaAsset, Pcm, Renderer, StreamMedia, VState, Voice, VoicePcm};
 use crate::bnk::hirc::{prop, HircBody};
 use crate::codec::decode_wem;
+use crate::codec::vorbis::{should_stream_vorbis, VorbisStreamSource};
 use crate::data::AudioDataSource;
 use crate::engine::filter::ConnectionFilter;
 use crate::engine::fx::FxInstance;
@@ -18,6 +19,23 @@ use crate::engine::spatial::{
 use crate::engine::speakers::{direct_matrix, Layout};
 use std::collections::HashMap;
 use std::sync::Arc as Rc;
+
+pub(crate) fn load_wem_media(buf: Vec<u8>) -> Result<MediaAsset, String> {
+    let wem = crate::wem::Wem::parse(&buf).map_err(|e| e.to_string())?;
+    if should_stream_vorbis(&wem) {
+        let layout = Layout::from_wem(wem.channels, wem.channel_config_type, wem.channel_mask);
+        let loop_points = wem.loop_points;
+        let akd_gain = wem.akd_gain();
+        let source = VorbisStreamSource::new(Rc::from(buf), &wem).map_err(|e| e.to_string())?;
+        return Ok(MediaAsset::Stream(Rc::new(StreamMedia {
+            source: Rc::new(source),
+            layout,
+            loop_points,
+            akd_gain,
+        })));
+    }
+    decode_wem_to_pcm(&buf).map(MediaAsset::Buffered)
+}
 
 pub(crate) fn decode_wem_to_pcm(buf: &[u8]) -> Result<Rc<Pcm>, String> {
     let wem = crate::wem::Wem::parse(buf).map_err(|e| e.to_string())?;
@@ -109,8 +127,8 @@ impl<'p> Renderer<'p> {
             let v_pid = self.state.voices[i].playing_id;
             self.state.gs.sync_for_object(v_obj, v_pid);
             if let Ok(vp) = resolve(self.project, &self.state.gs, sid, &mut dummy_rng) {
-                let pcm = self.state.voices[i].pcm.clone();
-                let (matrix, ray_dry, ray_user_aux, ray_game_aux, ray_lpf, ray_hpf) = self.spatial_eval(&pcm, &vp);
+                let layout = self.state.voices[i].pcm.layout();
+                let (matrix, ray_dry, ray_user_aux, ray_game_aux, ray_lpf, ray_hpf) = self.spatial_eval(layout, &vp);
                 let out_bus_vol_db = self
                     .state
                     .gs
@@ -122,7 +140,7 @@ impl<'p> Renderer<'p> {
                     vp.fold_passthrough_buses(self.state.opts.bus_fx);
                 let v = &mut self.state.voices[i];
                 v.base_lin = voice_gain(vp.volume_db, vp.makeup_db, folded_out_vol + out_bus_vol_db)
-                    * v.pcm.akd_gain
+                    * v.pcm.akd_gain()
                     * ray_dry;
                 v.ray_user_aux = ray_user_aux;
                 v.ray_game_aux = ray_game_aux;
@@ -133,7 +151,7 @@ impl<'p> Renderer<'p> {
                 let conn_lpf = (vp.lpf + folded_out_lpf).max(ray_lpf).clamp(0.0, 100.0);
                 let conn_hpf = (vp.hpf + folded_out_hpf).max(ray_hpf).clamp(0.0, 100.0);
                 if conn_lpf > 0.0 || conn_hpf > 0.0 {
-                    let ch = v.pcm.data.len();
+                    let ch = v.pcm.channels();
                     match v.filter.as_mut() {
                         Some(flt) => flt.set_params(conn_lpf, conn_hpf, ch, RATE),
                         None => v.filter = Some(ConnectionFilter::new(conn_lpf, conn_hpf, ch, RATE)),
@@ -160,18 +178,14 @@ impl<'p> Renderer<'p> {
         self.state.bus_order_dirty = true;
     }
 
-    fn load_pcm(&mut self, sound_id: u32) -> Result<Rc<Pcm>, String> {
+    fn load_pcm(&mut self, sound_id: u32) -> Result<VoicePcm, String> {
         let o = self.project.node(sound_id).unwrap();
         let HircBody::Sound(s) = &o.body else { unreachable!() };
         let src = s.source.clone();
         self.load_source_pcm(&src)
     }
 
-    fn decode_wem_to_pcm(buf: &[u8]) -> Result<Rc<Pcm>, String> {
-        decode_wem_to_pcm(buf)
-    }
-
-    pub(super) fn load_source_pcm(&mut self, src: &crate::bnk::hirc::Source) -> Result<Rc<Pcm>, String> {
+    pub(super) fn load_source_pcm(&mut self, src: &crate::bnk::hirc::Source) -> Result<VoicePcm, String> {
         if src.plugin_id == 0x0008_0001 {
             let ext_idx = self
                 .state
@@ -180,20 +194,26 @@ impl<'p> Renderer<'p> {
                 .position(|e| e.cookie == src.source_id || e.cookie == 0)
                 .or_else(|| (!self.state.cur_ext_sources.is_empty()).then_some(0));
             if let Some(idx) = ext_idx {
-                if let Some(Some(pcm)) = self.state.cur_ext_decoded.get(idx) {
-                    return Ok(pcm.clone());
+                if let Some(Some(media)) = self.state.cur_ext_decoded.get(idx) {
+                    return Ok(media.clone().into_voice_pcm());
                 }
                 let ext = self.state.cur_ext_sources[idx].clone();
                 let buf = resolve_external_wem_bytes(self.project.game.as_deref(), &ext)?;
-                return Self::decode_wem_to_pcm(&buf);
+                return load_wem_media(buf).map(MediaAsset::into_voice_pcm);
             }
             if let Some(p) = self.state.pcm_cache.get(&src.source_id) {
-                return Ok(p.clone());
+                return Ok(VoicePcm::Buffered(p.clone()));
+            }
+            if let Some(sm) = self.state.stream_cache.get(&src.source_id) {
+                return Ok(MediaAsset::Stream(sm.clone()).into_voice_pcm());
             }
             return Err("external_source (dialogue, path supplied by the game at PostEvent)".into());
         }
         if let Some(p) = self.state.pcm_cache.get(&src.source_id) {
-            return Ok(p.clone());
+            return Ok(VoicePcm::Buffered(p.clone()));
+        }
+        if let Some(sm) = self.state.stream_cache.get(&src.source_id) {
+            return Ok(MediaAsset::Stream(sm.clone()).into_voice_pcm());
         }
         if src.plugin_type() != 1 {
             return Err(format!(
@@ -207,9 +227,9 @@ impl<'p> Renderer<'p> {
             .locate_media(src)
             .ok_or_else(|| format!("media {} not found", src.source_id))?;
         let buf = self.project.read_media(&loc)?;
-        let p = Self::decode_wem_to_pcm(&buf)?;
-        self.state.pcm_cache.insert(src.source_id, p.clone());
-        Ok(p)
+        let media = load_wem_media(buf)?;
+        self.state.insert_media_if_absent(src.source_id, media.clone());
+        Ok(media.into_voice_pcm())
     }
 
     pub(super) fn start_sound(&mut self, id: u32, at: u64, fade: Option<Fade>) -> Result<Option<u64>, String> {
@@ -235,7 +255,7 @@ impl<'p> Renderer<'p> {
             self.note("random_loop");
         }
         let n = pcm.frames();
-        let (ls, le) = match pcm.loop_points {
+        let (ls, le) = match pcm.loop_points() {
             Some((a, b)) if loops != 1 => (a as usize, (b as usize).min(n)),
             _ => (0, n),
         };
@@ -251,11 +271,12 @@ impl<'p> Renderer<'p> {
                 segments.push((le, n));
             }
         }
-        if pcm.loop_points.is_some() && loops != 1 {
+        if pcm.loop_points().is_some() && loops != 1 {
             self.note("smpl_loop");
         }
-        let ch = pcm.data.len();
-        let mut res = Resampler::new(ch, pcm.rate, self.state.opts.resampler_fma);
+        let ch = pcm.channels();
+        let rate = pcm.rate();
+        let mut res = Resampler::new(ch, rate, self.state.opts.resampler_fma);
         res.set_pitch(params.pitch_cents, false);
         if params.pitch_cents != 0.0 {
             self.note("pitch");
@@ -269,7 +290,8 @@ impl<'p> Renderer<'p> {
             Resampler::output_len(total_in, res.step)
         };
         let end = if loops == 0 { None } else { Some(start + out_len) };
-        let (matrix, ray_dry, ray_user_aux, ray_game_aux, ray_lpf, ray_hpf) = self.spatial_eval(&pcm, &params);
+        let (matrix, ray_dry, ray_user_aux, ray_game_aux, ray_lpf, ray_hpf) =
+            self.spatial_eval(pcm.layout(), &params);
         let out_bus_vol_db = self
             .state
             .gs
@@ -280,9 +302,10 @@ impl<'p> Renderer<'p> {
         let (folded_out_vol, folded_out_lpf, folded_out_hpf) =
             params.fold_passthrough_buses(self.state.opts.bus_fx);
         // the media's `akd ` gain and 3D ray dry attenuation multiply the voice gain (Wem::akd_gain)
+        let akd_gain = pcm.akd_gain();
         let base_lin =
-            voice_gain(params.volume_db, params.makeup_db, folded_out_vol + out_bus_vol_db) * pcm.akd_gain * ray_dry;
-        if pcm.akd_gain != 1.0 {
+            voice_gain(params.volume_db, params.makeup_db, folded_out_vol + out_bus_vol_db) * akd_gain * ray_dry;
+        if akd_gain != 1.0 {
             self.note("akd_gain");
         }
         let conn_lpf = (params.lpf + folded_out_lpf).max(ray_lpf).clamp(0.0, 100.0);
@@ -310,7 +333,7 @@ impl<'p> Renderer<'p> {
             id,
             s.source.source_id,
             ch,
-            pcm.rate,
+            rate,
             n,
             loops,
             params.volume_db,
@@ -382,7 +405,7 @@ impl<'p> Renderer<'p> {
     }
 
     /// Voice -> output bus matrix [in][out], plus 3D ray dry/user_aux/game_aux gains and LPF/HPF.
-    pub(super) fn spatial_eval(&mut self, pcm: &Pcm, vp: &VoiceParams) -> (Vec<Vec<f32>>, f32, f32, f32, f32, f32) {
+    pub(super) fn spatial_eval(&mut self, layout: Layout, vp: &VoiceParams) -> (Vec<Vec<f32>>, f32, f32, f32, f32, f32) {
         if vp.positioning.panner_type() != 0 {
             // balance-fade at centre equals direct assignment only for stereo outputs [V §1.2]
             self.note(format!("panner_type_{}", vp.positioning.panner_type()));
@@ -391,13 +414,13 @@ impl<'p> Renderer<'p> {
             self.note("non_stereo_output");
         }
         let out = self.bus_layout(&vp.buses, 0);
-        if pcm.layout.channels > 2 {
+        if layout.channels > 2 {
             self.note(format!(
                 "multichannel_{}ch_{:#x}",
-                pcm.layout.channels, pcm.layout.mask
+                layout.channels, layout.mask
             ));
         }
-        let (m2d, notes) = direct_matrix(pcm.layout, out, vp.pan.2 / 100.0);
+        let (m2d, notes) = direct_matrix(layout, out, vp.pan.2 / 100.0);
         for n in notes {
             self.note(n);
         }
@@ -462,9 +485,9 @@ impl<'p> Renderer<'p> {
         };
         let setup = SpeakerSetup::aw2();
         let in_cfg = Cfg {
-            n: pcm.layout.channels as u32,
-            kind: pcm.layout.kind as u32,
-            mask: pcm.layout.mask,
+            n: layout.channels as u32,
+            kind: layout.kind as u32,
+            mask: layout.mask,
         };
         let out_cfg = Cfg {
             n: out.channels as u32,
@@ -805,9 +828,28 @@ pub(super) fn pull(v: &mut Voice, buf: &mut [Vec<f32>], offset: usize, n: usize)
             continue;
         }
         let res = &mut v.res;
-        let (consumed, p) = with_input_slices(&v.pcm.data, s, b, |input| {
-            res.process(input, buf, offset + produced, n - produced)
-        });
+        let (consumed, p) = match &mut v.pcm {
+            VoicePcm::Buffered(pcm) => with_input_slices(&pcm.data, s, b, |input| {
+                res.process(input, buf, offset + produced, n - produced)
+            }),
+            VoicePcm::Stream(sv) => {
+                if sv.stream.position() != s && sv.stream.seek(s).is_err() {
+                    break;
+                }
+                let Ok((chunk, cs, ce)) = sv.stream.peek_buffered() else {
+                    break;
+                };
+                if cs == ce {
+                    break;
+                }
+                let avail = (ce - cs).min(b - s);
+                let (c, p) = with_input_slices(chunk, cs, cs + avail, |input| {
+                    res.process(input, buf, offset + produced, n - produced)
+                });
+                sv.stream.consume(c);
+                (c, p)
+            }
+        };
         v.seg_pos += consumed;
         produced += p;
         if consumed == 0 && p == 0 {
@@ -839,9 +881,33 @@ pub(super) fn advance(v: &mut Voice, n: usize) -> usize {
             continue;
         }
         let res = &mut v.res;
-        let (consumed, p) = with_input_slices(&v.pcm.data, s, b, |input| {
-            res.skip(input, n - produced)
-        });
+        let (consumed, p) = match &mut v.pcm {
+            VoicePcm::Buffered(pcm) => {
+                with_input_slices(&pcm.data, s, b, |input| res.skip(input, n - produced))
+            }
+            VoicePcm::Stream(sv) => {
+                if res.mode == Mode::Bypass {
+                    let step = (b - s).min(n - produced);
+                    (step, step)
+                } else {
+                    if sv.stream.position() != s && sv.stream.seek(s).is_err() {
+                        break;
+                    }
+                    let Ok((chunk, cs, ce)) = sv.stream.peek_buffered() else {
+                        break;
+                    };
+                    if cs == ce {
+                        break;
+                    }
+                    let avail = (ce - cs).min(b - s);
+                    let (c, p) = with_input_slices(chunk, cs, cs + avail, |input| {
+                        res.skip(input, n - produced)
+                    });
+                    sv.stream.consume(c);
+                    (c, p)
+                }
+            }
+        };
         v.seg_pos += consumed;
         produced += p;
         if consumed == 0 && p == 0 {

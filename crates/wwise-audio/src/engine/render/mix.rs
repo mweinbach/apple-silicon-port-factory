@@ -183,6 +183,10 @@ impl<'p> Renderer<'p> {
 
     /// Render one frame into `out` (interleaved, `out_channels`).
     pub fn render_frame(&mut self, out: &mut Vec<f32>) -> Result<(), String> {
+        // Retire any `Done` voices left over from a prior frame (or stopped between frames) so
+        // callers looping on `render_frame()` without `prune_done_voices()` stay bounded by active
+        // voices, while voices finishing *during* this frame remain inspectable after return.
+        self.retire_done_voices();
         let f0 = self.state.now;
         let f1 = f0 + FRAME as u64;
         // actions due in this frame (sample-accurate scheduling inside the frame [A])
@@ -237,7 +241,7 @@ impl<'p> Renderer<'p> {
                 }
             }
             let offset = v.start.saturating_sub(f0) as usize;
-            let ch = v.pcm.data.len();
+            let ch = v.pcm.channels();
             if v.state == VState::Virtual {
                 match v.params.virtual_queue_behavior {
                     1 => {
@@ -271,7 +275,7 @@ impl<'p> Renderer<'p> {
             let raw = zero_planar(vbuf_raw, ch);
             let produced = pull(v, raw, offset, FRAME - offset);
             if !v.node_fx.is_empty() {
-                let lfe_ch = (v.pcm.layout.mask & LFE != 0).then(|| ch.saturating_sub(1));
+                let lfe_ch = (v.pcm.layout().mask & LFE != 0).then(|| ch.saturating_sub(1));
                 for (_, fx_inst) in v.node_fx.iter_mut() {
                     if let Some(upd) = fx_inst.process(project, gs, raw, lfe_ch) {
                         meter_updates.push(upd);
@@ -345,7 +349,7 @@ impl<'p> Renderer<'p> {
             }
             // Route auxiliary sends (user-defined 0..3 and game-defined) to their AuxBus buffers
             if has_aux {
-                let voice_pre_dry = db_to_lin(v.params.volume_db) * db_to_lin(v.params.makeup_db) * v.pcm.akd_gain;
+                let voice_pre_dry = db_to_lin(v.params.volume_db) * db_to_lin(v.params.makeup_db) * v.pcm.akd_gain();
                 sends.clear();
                 for &(aid, vol, lpf, hpf) in &v.params.user_aux_sends {
                     sends.push((aid, vol, lpf, hpf, false));
@@ -568,9 +572,11 @@ impl<'p> Renderer<'p> {
                 break;
             }
             self.render_frame(&mut out)?;
+            self.retire_done_voices();
         }
         for _ in 0..self.state.opts.tail_frames {
             self.render_frame(&mut out)?;
+            self.retire_done_voices();
         }
         Ok(out)
     }

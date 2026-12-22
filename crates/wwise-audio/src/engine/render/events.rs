@@ -36,7 +36,7 @@ impl<'p> Renderer<'p> {
         playing_id: u32,
         game_object_id: u64,
         ext_sources: Vec<ExternalSourceDesc>,
-        ext_decoded: Vec<Option<std::sync::Arc<super::Pcm>>>,
+        ext_decoded: Vec<Option<super::MediaAsset>>,
     ) -> Result<(), String> {
         let o = self
             .project
@@ -227,7 +227,7 @@ impl<'p> Renderer<'p> {
                     let pos = if *relative_to_duration {
                         v_seek.clamp(0.0, 1.0) * n
                     } else {
-                        v_seek * v.pcm.rate as f32 / 1000.0
+                        v_seek * v.pcm.rate() as f32 / 1000.0
                     };
                     seek_voice(v, pos.max(0.0) as usize);
                 }

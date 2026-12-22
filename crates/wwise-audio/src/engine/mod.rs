@@ -28,5 +28,5 @@ pub mod speakers;
 
 pub use params::GameState;
 pub use project::Project;
-pub use render::{ExternalSourceDesc, RenderOptions, Renderer, RendererState};
+pub use render::{ExternalSourceDesc, RenderOptions, Renderer, RendererState, RetiredVoice};
 

@@ -3,10 +3,9 @@
 use super::callbacks::{EventCallbackTarget, PlayingTracker};
 use crate::engine::math::{fast_pow_to_db, interp_shape, FRAME, RATE};
 use crate::engine::params::GameState;
-use crate::engine::render::{ExternalSourceDesc, Pcm, Renderer};
+use crate::engine::render::{ExternalSourceDesc, MediaAsset, Renderer};
 use crate::engine::spatial::atten::WorldTransform;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 
 #[derive(Clone)]
 pub(super) enum Command {
@@ -95,7 +94,7 @@ pub(super) enum Command {
         callback: Option<EventCallbackTarget>,
         cookie: u64,
         external_sources: Vec<ExternalSourceDesc>,
-        ext_decoded: Vec<Option<Arc<Pcm>>>,
+        ext_decoded: Vec<Option<MediaAsset>>,
     },
     ExecuteActionOnEvent {
         event_id: u32,

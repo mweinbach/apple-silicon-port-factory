@@ -30,7 +30,8 @@ use crate::bnk::hirc::HircBody;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc as Rc;
-pub(crate) use voice::{decode_wem_to_pcm, normalize_external_path};
+use crate::codec::vorbis::{default_floor, VorbisStream, VorbisStreamSource};
+pub(crate) use voice::{load_wem_media, normalize_external_path};
 use voice::{ms_to_samples, pause_voice, resume_voice, seek_voice, stop_voice};
 
 /// External source descriptor (`AkExternalSourceInfo`) supplied to `PostEvent`.
@@ -128,6 +129,108 @@ impl Pcm {
     }
 }
 
+/// Shared template for streaming large Wwise Vorbis tracks without decoding upfront.
+pub(crate) struct StreamMedia {
+    pub(super) source: Rc<VorbisStreamSource>,
+    pub(super) layout: Layout,
+    pub(super) loop_points: Option<(u32, u32)>,
+    pub(super) akd_gain: f32,
+}
+
+/// Cached decoded or streamable media backing (shared across voices and `NativeSoundEngine`).
+#[derive(Clone)]
+pub(crate) enum MediaAsset {
+    Buffered(Rc<Pcm>),
+    Stream(Rc<StreamMedia>),
+}
+
+impl MediaAsset {
+    fn into_voice_pcm(self) -> VoicePcm {
+        match self {
+            MediaAsset::Buffered(pcm) => VoicePcm::Buffered(pcm),
+            MediaAsset::Stream(sm) => VoicePcm::Stream(Box::new(StreamedVorbis {
+                stream: sm.source.open(default_floor()),
+                layout: sm.layout,
+                loop_points: sm.loop_points,
+                akd_gain: sm.akd_gain,
+            })),
+        }
+    }
+}
+
+pub(super) struct StreamedVorbis {
+    pub(super) stream: VorbisStream,
+    pub(super) layout: Layout,
+    pub(super) loop_points: Option<(u32, u32)>,
+    pub(super) akd_gain: f32,
+}
+
+enum VoicePcm {
+    Buffered(Rc<Pcm>),
+    Stream(Box<StreamedVorbis>),
+}
+
+impl VoicePcm {
+    #[inline]
+    pub(super) fn rate(&self) -> u32 {
+        match self {
+            VoicePcm::Buffered(p) => p.rate,
+            VoicePcm::Stream(s) => s.stream.sample_rate(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn channels(&self) -> usize {
+        match self {
+            VoicePcm::Buffered(p) => p.data.len(),
+            VoicePcm::Stream(s) => s.stream.channels() as usize,
+        }
+    }
+
+    #[inline]
+    pub(super) fn frames(&self) -> usize {
+        match self {
+            VoicePcm::Buffered(p) => p.frames(),
+            VoicePcm::Stream(s) => s.stream.total_frames(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn layout(&self) -> Layout {
+        match self {
+            VoicePcm::Buffered(p) => p.layout,
+            VoicePcm::Stream(s) => s.layout,
+        }
+    }
+
+    #[inline]
+    pub(super) fn loop_points(&self) -> Option<(u32, u32)> {
+        match self {
+            VoicePcm::Buffered(p) => p.loop_points,
+            VoicePcm::Stream(s) => s.loop_points,
+        }
+    }
+
+    #[inline]
+    pub(super) fn akd_gain(&self) -> f32 {
+        match self {
+            VoicePcm::Buffered(p) => p.akd_gain,
+            VoicePcm::Stream(s) => s.akd_gain,
+        }
+    }
+}
+
+/// Lightweight summary kept for voices retired during offline rendering so finished `Voice`
+/// instances (and their `Arc<Pcm>`, `VorbisStream`, resampler, filter, and FX state) can be
+/// released immediately without losing CLI/test inspection data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetiredVoice {
+    pub sound_id: u32,
+    pub start: u64,
+    pub end: Option<u64>,
+    pub had_filter: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum VState {
     Scheduled,
@@ -183,7 +286,7 @@ struct Voice {
     /// Sound + DirectParentID chain (for action targeting).
     chain: Vec<u32>,
     params: VoiceParams,
-    pcm: Rc<Pcm>,
+    pcm: VoicePcm,
     start: u64,
     state: VState,
     evicted_by_limit: bool,
@@ -239,7 +342,7 @@ struct Pending {
     event_id: u32,
     game_object_id: u64,
     ext_sources: Vec<ExternalSourceDesc>,
-    ext_decoded: Vec<Option<Rc<Pcm>>>,
+    ext_decoded: Vec<Option<MediaAsset>>,
 }
 
 #[derive(Default)]
@@ -329,7 +432,10 @@ pub struct RendererState {
     now: u64,
     pending: VecDeque<Pending>,
     voices: Vec<Voice>,
+    retired_voices: Vec<RetiredVoice>,
+    max_planned_end: Option<u64>,
     pcm_cache: HashMap<u32, Rc<Pcm>>,
+    stream_cache: HashMap<u32, Rc<StreamMedia>>,
     cntr: HashMap<u32, CntrState>,
     switch_played_once: BTreeSet<(u32, u32)>,
     active_switch_cntrs: Vec<ActiveSwitchCntr>,
@@ -357,7 +463,7 @@ pub struct RendererState {
     cur_event_id: u32,
     cur_game_obj: u64,
     cur_ext_sources: Vec<ExternalSourceDesc>,
-    cur_ext_decoded: Vec<Option<Rc<Pcm>>>,
+    cur_ext_decoded: Vec<Option<MediaAsset>>,
     scratch: RenderScratch,
 }
 
@@ -378,7 +484,10 @@ impl RendererState {
             now: 0,
             pending: VecDeque::new(),
             voices: Vec::new(),
+            retired_voices: Vec::new(),
+            max_planned_end: Some(0),
             pcm_cache: HashMap::new(),
+            stream_cache: HashMap::new(),
             cntr: HashMap::new(),
             switch_played_once: BTreeSet::new(),
             active_switch_cntrs: Vec::new(),
@@ -411,12 +520,22 @@ impl RendererState {
         self.now
     }
 
-    pub(crate) fn has_cached_pcm(&self, source_id: u32) -> bool {
-        self.pcm_cache.contains_key(&source_id)
+    pub(crate) fn has_cached_media(&self, source_id: u32) -> bool {
+        self.pcm_cache.contains_key(&source_id) || self.stream_cache.contains_key(&source_id)
     }
 
-    pub(crate) fn insert_pcm_if_absent(&mut self, source_id: u32, pcm: Rc<Pcm>) {
-        self.pcm_cache.entry(source_id).or_insert(pcm);
+    pub(crate) fn insert_media_if_absent(&mut self, source_id: u32, media: MediaAsset) {
+        if self.has_cached_media(source_id) {
+            return;
+        }
+        match media {
+            MediaAsset::Buffered(pcm) => {
+                self.pcm_cache.insert(source_id, pcm);
+            }
+            MediaAsset::Stream(sm) => {
+                self.stream_cache.insert(source_id, sm);
+            }
+        }
     }
 
     pub(crate) fn due_pending_actions(&self, f1: u64) -> impl Iterator<Item = u32> + '_ {
@@ -467,6 +586,7 @@ impl<'p> Renderer<'p> {
 
     /// Pre-populate decoded PCM for `source_id` (used by unit tests with synthetic waveforms).
     pub fn insert_pcm(&mut self, source_id: u32, pcm: Pcm) {
+        self.state.stream_cache.remove(&source_id);
         self.state.pcm_cache.insert(source_id, Rc::new(pcm));
     }
 
@@ -524,15 +644,29 @@ impl<'p> Renderer<'p> {
 
     /// Sample at which the last voice ends (for length checks); None if any voice is infinite.
     pub fn planned_end(&self) -> Option<u64> {
-        let mut e = 0;
+        let mut e = self.state.max_planned_end?;
         for v in &self.state.voices {
             e = e.max(v.end?);
         }
         Some(e)
     }
 
+    /// Total voices tracked in the current render (active voices plus lightweight summaries of
+    /// voices retired during offline rendering; [`Self::prune_done_voices`] clears the retired
+    /// summaries so [`crate::runtime::NativeSoundEngine`] reports only active voices).
     pub fn voice_count(&self) -> usize {
-        self.state.voices.len()
+        self.state.voices.len() + self.state.retired_voices.len()
+    }
+
+    /// Number of currently live (non-`Done`, non-retired) voices.
+    pub fn active_voice_count(&self) -> usize {
+        self.state.voices.iter().filter(|v| v.state != VState::Done).count()
+    }
+
+    /// Lightweight summaries of voices retired during offline rendering (cleared by
+    /// [`Self::prune_done_voices`] and [`Self::next_event`]).
+    pub fn retired_voices(&self) -> &[RetiredVoice] {
+        &self.state.retired_voices
     }
 
     /// Current rendered sample position (`now`).
@@ -557,19 +691,52 @@ impl<'p> Renderer<'p> {
         self.state.bus_order_dirty = true;
     }
 
-    /// Remove all finished (`Done`) voices so their decoded `Arc<Pcm>` handles are released and
-    /// subsequent `render_frame()` / `compute_bus_order()` passes stay bounded by active voices.
-    ///
-    /// Called by [`crate::runtime::NativeSoundEngine::render_audio`] *after* duration and
-    /// end-of-event callbacks are collected; offline [`Renderer`] callers (which inspect
-    /// [`Self::voice_count`] / [`Self::planned_end`] after [`Self::render`]) are unaffected.
-    pub fn prune_done_voices(&mut self) -> usize {
+    fn drain_done_voices(&mut self, record_retired: bool) -> usize {
         let before = self.state.voices.len();
-        self.state.voices.retain(|v| v.state != VState::Done);
+        let retired_voices = &mut self.state.retired_voices;
+        let max_planned_end = &mut self.state.max_planned_end;
+        self.state.voices.retain(|v| {
+            if v.state != VState::Done {
+                return true;
+            }
+            *max_planned_end = match (*max_planned_end, v.end) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                _ => None,
+            };
+            if record_retired {
+                retired_voices.push(RetiredVoice {
+                    sound_id: v.sound_id,
+                    start: v.start,
+                    end: v.end,
+                    had_filter: v.filter.is_some(),
+                });
+            }
+            false
+        });
         let removed = before - self.state.voices.len();
         if removed > 0 {
             self.state.bus_order_dirty = true;
         }
+        removed
+    }
+
+    /// Release all finished (`Done`) voices and move lightweight summaries into
+    /// `retired_voices`, keeping `planned_end()` and offline `voice_count()` accurate while
+    /// keeping `voices` bounded by active voices.
+    pub(super) fn retire_done_voices(&mut self) -> usize {
+        self.drain_done_voices(true)
+    }
+
+    /// Remove all finished (`Done`) voices (and discard any retired voice summaries) so their
+    /// decoded `Arc<Pcm>` / stream handles are released and subsequent `render_frame()` /
+    /// `compute_bus_order()` passes stay bounded by active voices.
+    ///
+    /// Called by [`crate::runtime::NativeSoundEngine::render_audio`] *after* duration and
+    /// end-of-event callbacks are collected; `max_planned_end` is retained so [`Self::planned_end`]
+    /// stays accurate.
+    pub fn prune_done_voices(&mut self) -> usize {
+        let removed = self.drain_done_voices(false);
+        self.state.retired_voices.clear();
         removed
     }
 
@@ -732,7 +899,7 @@ impl<'p> Renderer<'p> {
             let pos = if relative_to_duration {
                 value.clamp(0.0, 1.0) * n
             } else {
-                value * v.pcm.rate as f32 / 1000.0
+                value * v.pcm.rate() as f32 / 1000.0
             };
             seek_voice(v, pos.max(0.0) as usize);
         }
@@ -749,7 +916,7 @@ impl<'p> Renderer<'p> {
                     .segments
                     .get(v.seg)
                     .map_or(0, |(a, _)| a.saturating_add(v.seg_pos));
-                let ms = (sample_in_seg as f64 * 1000.0 / v.pcm.rate.max(1) as f64).round() as i32;
+                let ms = (sample_in_seg as f64 * 1000.0 / v.pcm.rate().max(1) as f64).round() as i32;
                 return Some(ms);
             }
         }

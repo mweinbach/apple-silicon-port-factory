@@ -167,7 +167,7 @@ impl<'p> Renderer<'p> {
                 clip_idx,
                 clip,
                 pcm.frames(),
-                pcm.rate,
+                pcm.rate(),
                 seg_origin_sample,
                 window_start_ms,
                 window_end_ms,
@@ -178,13 +178,14 @@ impl<'p> Renderer<'p> {
             if self.state.voices.len() >= 20_000 {
                 return Err("more than 20000 voices scheduled".into());
             }
-            let ch = pcm.data.len();
-            let mut res = Resampler::new(ch, pcm.rate, self.state.opts.resampler_fma);
+            let ch = pcm.channels();
+            let mut res = Resampler::new(ch, pcm.rate(), self.state.opts.resampler_fma);
             res.set_pitch(params.pitch_cents, false);
-            let (matrix, ray_dry, ray_user_aux, ray_game_aux, ray_lpf, ray_hpf) = self.spatial_eval(&pcm, &params);
+            let (matrix, ray_dry, ray_user_aux, ray_game_aux, ray_lpf, ray_hpf) =
+                self.spatial_eval(pcm.layout(), &params);
             let (folded_out_vol, folded_out_lpf, folded_out_hpf) =
                 params.fold_passthrough_buses(self.state.opts.bus_fx);
-            let base_lin = voice_gain(params.volume_db, params.makeup_db, folded_out_vol) * pcm.akd_gain * ray_dry;
+            let base_lin = voice_gain(params.volume_db, params.makeup_db, folded_out_vol) * pcm.akd_gain() * ray_dry;
             let conn_lpf = (params.lpf + folded_out_lpf).max(ray_lpf).clamp(0.0, 100.0);
             let conn_hpf = (params.hpf + folded_out_hpf).max(ray_hpf).clamp(0.0, 100.0);
             let filter = (conn_lpf > 0.0 || conn_hpf > 0.0)

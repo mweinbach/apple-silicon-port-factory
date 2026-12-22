@@ -921,13 +921,17 @@ fn music_ranseq_chaining_pre_entry_and_post_exit_overlap() {
 
     r.post_event(300, 0).unwrap();
     let out = r.render().unwrap();
-    assert_eq!(r.voices.len(), 2);
+    assert!(r.voices.is_empty(), "finished voices should be retired after render()");
+    assert_eq!(r.active_voice_count(), 0);
+    assert_eq!(r.voice_count(), 2);
+    assert_eq!(r.planned_end(), Some(1920));
+    assert_eq!(r.retired_voices().len(), 2);
     // Voice 0 (Seg 10): [0 .. 1440]
-    assert_eq!(r.voices[0].start, 0);
-    assert_eq!(r.voices[0].end, Some(1440));
+    assert_eq!(r.retired_voices()[0].start, 0);
+    assert_eq!(r.retired_voices()[0].end, Some(1440));
     // Voice 1 (Seg 20): Entry at 960 minus pre-entry 480 -> starts at 480, ends at 480 + 1440 = 1920!
-    assert_eq!(r.voices[1].start, 480);
-    assert_eq!(r.voices[1].end, Some(1920));
+    assert_eq!(r.retired_voices()[1].start, 480);
+    assert_eq!(r.retired_voices()[1].end, Some(1920));
     // During overlap [480 .. 1440], both voices play (0.4 + 0.3 = 0.7)
     assert!((out[1024] - 0.7).abs() < 0.02, "expected overlap 0.7, got {}", out[1024]);
 }
@@ -1480,13 +1484,13 @@ fn fade_in_to_fade_out_handoff_starts_from_current_ratio() {
         game_object_id: 0,
         chain: vec![1],
         params: super::super::params::VoiceParams::default(),
-        pcm: Rc::new(Pcm {
+        pcm: VoicePcm::Buffered(Rc::new(Pcm {
             rate: RATE,
             layout: Layout::MONO,
             data: vec![vec![1.0; FRAME * 20]],
             loop_points: None,
             akd_gain: 1.0,
-        }),
+        })),
         start: 0,
         state: VState::Playing,
         evicted_by_limit: false,
@@ -1967,8 +1971,10 @@ fn bus_1134869537_passthrough_gain_staging_eliminates_fast_pow10_offset() {
         "bus 1134869537 gain mismatch: got {got1:.8}, want {want1:.8} (old buggy was {old_buggy1:.8})"
     );
     // Verify LPF=17 filter was applied on the voice connection (and NOT double-applied on bus 1134869537)
+    assert!(r1.voices.is_empty());
+    assert_eq!(r1.voice_count(), 1);
     assert!(
-        r1.voices[0].filter.is_some(),
+        r1.retired_voices()[0].had_filter,
         "folded OutputBusLPF=17 must live on voice connection"
     );
     assert!(
@@ -2004,4 +2010,350 @@ fn bus_1134869537_passthrough_gain_staging_eliminates_fast_pow10_offset() {
         (got2 - want2).abs() < 1e-6,
         "standard pass-through bus gain mismatch: got {got2:.8}, want {want2:.8}"
     );
+}
+
+#[test]
+fn offline_render_prunes_done_voices_releases_pcm_and_tracks_planned_end() {
+    let mut p = Project::new(None);
+    p.insert_hirc(HircObject {
+        hirc_type: 0x08,
+        id: 1,
+        offset: 0,
+        size: 0,
+        body: HircBody::Bus(Bus::default()),
+    });
+    // Sound 101: one-shot (1 frame long)
+    p.insert_hirc(make_sound(101, 0, 1, 1001, 0.0));
+    // Sound 102: infinite loop (prop::LOOP = 0)
+    p.insert_hirc(HircObject {
+        hirc_type: 0x02,
+        id: 102,
+        offset: 0,
+        size: 0,
+        body: HircBody::Sound(Sound {
+            source: Source {
+                plugin_id: 0x0001_0001,
+                stream_type: 0,
+                source_id: 1001,
+                in_memory_media_size: 0,
+                source_bits: 0,
+                plugin_params: None,
+            },
+            node: NodeBase {
+                override_bus_id: 1,
+                props: Props(vec![(prop::LOOP, 0u32)]),
+                ..Default::default()
+            },
+        }),
+    });
+    for (aid, eid, tid) in [(201, 301, 101), (202, 302, 102)] {
+        p.insert_hirc(HircObject {
+            hirc_type: 0x03,
+            id: aid,
+            offset: 0,
+            size: 0,
+            body: HircBody::Action(Action {
+                action_type: 0x0403,
+                kind: ActionKind::Play,
+                target_id: tid,
+                target_is_bus: false,
+                props: Props::default(),
+                ranged: RangedProps::default(),
+                params: ActionParams::Play {
+                    fade_curve: 4,
+                    bank_id: 0,
+                    bank_type: 0,
+                },
+            }),
+        });
+        p.insert_hirc(HircObject {
+            hirc_type: 0x04,
+            id: eid,
+            offset: 0,
+            size: 0,
+            body: HircBody::Event(Event { actions: vec![aid] }),
+        });
+    }
+
+    // 1. Offline `render()` across 80 staggered 1-frame voices releases each voice's `Arc<Pcm>`
+    //    and preserves CLI/test `voice_count()` and `planned_end()`.
+    let mut r = Renderer::new(
+        &p,
+        GameState::default(),
+        RenderOptions {
+            out_channels: 1,
+            ..Default::default()
+        },
+    );
+    r.insert_pcm(
+        1001,
+        Pcm {
+            rate: RATE,
+            layout: Layout::MONO,
+            data: vec![vec![0.25; FRAME]],
+            loop_points: None,
+            akd_gain: 1.0,
+        },
+    );
+    let pcm_ref = r.state.pcm_cache.get(&1001).unwrap().clone();
+    assert_eq!(Rc::strong_count(&pcm_ref), 2); // pcm_ref + pcm_cache
+
+    const N: usize = 80;
+    for i in 0..N {
+        r.post_event(301, (i * FRAME) as u64).unwrap();
+    }
+    let out = r.render().unwrap();
+    assert_eq!(out.len(), N * FRAME);
+    assert!(r.voices.is_empty(), "all Done voices must be removed from active Vec");
+    assert_eq!(r.active_voice_count(), 0);
+    assert_eq!(r.voice_count(), N);
+    assert_eq!(r.retired_voices().len(), N);
+    assert_eq!(r.planned_end(), Some((N * FRAME) as u64));
+    assert_eq!(
+        Rc::strong_count(&pcm_ref),
+        2,
+        "retired voices must drop their Arc<Pcm> references"
+    );
+
+    // Explicit `prune_done_voices()` clears retired summaries (matching NativeSoundEngine) while
+    // keeping `planned_end()` accurate.
+    r.prune_done_voices();
+    assert_eq!(r.voice_count(), 0);
+    assert_eq!(r.planned_end(), Some((N * FRAME) as u64));
+
+    // `next_event()` resets retired summaries and planned_end.
+    r.next_event();
+    assert_eq!(r.voice_count(), 0);
+    assert_eq!(r.planned_end(), Some(0));
+
+    // 2. Repeated `render_frame()` calls retire prior-frame `Done` voices without growing `voices`
+    //    past the active count, and drop the `Arc<Pcm>` handle once evicted from the cache.
+    r.insert_pcm(
+        1001,
+        Pcm {
+            rate: RATE,
+            layout: Layout::MONO,
+            data: vec![vec![0.5; FRAME]],
+            loop_points: None,
+            akd_gain: 1.0,
+        },
+    );
+    let weak_pcm = Rc::downgrade(r.state.pcm_cache.get(&1001).unwrap());
+    r.post_event(301, 0).unwrap();
+    let mut frame_buf = Vec::new();
+    r.render_frame(&mut frame_buf).unwrap();
+    // Voice just finished at the end of frame 0; drop the cache entry while the Done voice still sits.
+    r.state.pcm_cache.clear();
+    assert_eq!(r.voices.len(), 1);
+    assert_eq!(r.voices[0].state, VState::Done);
+    assert!(weak_pcm.upgrade().is_some(), "voice still visible right after finishing frame");
+    // Next `render_frame()` retires it immediately before mixing, freeing the last `Arc<Pcm>`.
+    r.render_frame(&mut frame_buf).unwrap();
+    assert!(r.voices.is_empty());
+    assert!(weak_pcm.upgrade().is_none(), "Arc<Pcm> must be freed once retired");
+    assert_eq!(r.voice_count(), 1);
+    assert_eq!(r.planned_end(), Some(FRAME as u64));
+
+    // Also verify bounded `voices.len()` when stepping 50 sequential 1-frame voices via `render_frame()`.
+    r.next_event();
+    r.insert_pcm(
+        1001,
+        Pcm {
+            rate: RATE,
+            layout: Layout::MONO,
+            data: vec![vec![0.1; FRAME]],
+            loop_points: None,
+            akd_gain: 1.0,
+        },
+    );
+    for i in 0..50usize {
+        r.post_event(301, (i * FRAME) as u64).unwrap();
+    }
+    let mut max_vec_len = 0usize;
+    for _ in 0..50 {
+        frame_buf.clear();
+        r.render_frame(&mut frame_buf).unwrap();
+        max_vec_len = max_vec_len.max(r.voices.len());
+    }
+    assert_eq!(max_vec_len, 1, "active voices Vec must not grow O(total-ever-voices)");
+
+    // 3. Infinite-loop voice retains `planned_end() == None` even after being stopped & retired.
+    r.next_event();
+    r.insert_pcm(
+        1001,
+        Pcm {
+            rate: RATE,
+            layout: Layout::MONO,
+            data: vec![vec![0.25; FRAME]],
+            loop_points: None,
+            akd_gain: 1.0,
+        },
+    );
+    r.post_event(302, 0).unwrap();
+    r.render_frame(&mut frame_buf).unwrap();
+    assert_eq!(r.planned_end(), None);
+    r.stop_all(None);
+    r.render_frame(&mut frame_buf).unwrap();
+    assert!(r.voices.is_empty());
+    assert_eq!(r.planned_end(), None);
+}
+
+#[test]
+fn large_vorbis_streams_incrementally_in_renderer_matching_buffered() {
+    use crate::codec::vorbis::test_util::{build_synthetic_vorbis_wem, codebooks_available};
+
+    if !codebooks_available() {
+        return;
+    }
+    // 130 stereo packets with bs0=1024 (2^10) / bs1=4096 (2^12) exceeds 1.5 MiB uncompressed
+    // stereo f32 PCM (> 48_000 * 4 frames) while staying only a few KiB compressed.
+    let pattern = [0u32, 1, 1, 0, 1, 1, 1, 0, 1, 1];
+    let modes: Vec<u32> = (0..180).map(|i| pattern[i % pattern.len()]).collect();
+    for &src_rate in &[RATE, 44_100] {
+        let loop_start = 1234u32;
+        let loop_end = 9000u32;
+        let wem_bytes = build_synthetic_vorbis_wem(
+            2,
+            src_rate,
+            10,
+            12,
+            &modes,
+            None,
+            Some((loop_start, loop_end)),
+            Some(0.75),
+        );
+        let parsed = crate::wem::Wem::parse(&wem_bytes).unwrap();
+        assert!(
+            crate::codec::vorbis::should_stream_vorbis(&parsed),
+            "expected test fixture ({} frames) to exceed streaming threshold",
+            parsed.vorbis.as_ref().unwrap().num_samples
+        );
+        let asset = voice::load_wem_media(wem_bytes.clone()).unwrap();
+        assert!(
+            matches!(asset, MediaAsset::Stream(_)),
+            "load_wem_media must choose MediaAsset::Stream for large Vorbis"
+        );
+
+        let mut p = Project::new(None);
+        p.insert_hirc(HircObject {
+            hirc_type: 0x08,
+            id: 1,
+            offset: 0,
+            size: 0,
+            body: HircBody::Bus(Bus::default()),
+        });
+        // External source sound 101 with 2 loops (`smpl` loop wraps across 1234..9000).
+        p.insert_hirc(HircObject {
+            hirc_type: 0x02,
+            id: 101,
+            offset: 0,
+            size: 0,
+            body: HircBody::Sound(Sound {
+                source: Source {
+                    plugin_id: 0x0008_0001,
+                    stream_type: 0,
+                    source_id: 0x4242,
+                    in_memory_media_size: 0,
+                    source_bits: 0,
+                    plugin_params: None,
+                },
+                node: NodeBase {
+                    override_bus_id: 1,
+                    props: Props(vec![(prop::LOOP, 2u32)]),
+                    ..Default::default()
+                },
+            }),
+        });
+        p.insert_hirc(HircObject {
+            hirc_type: 0x03,
+            id: 201,
+            offset: 0,
+            size: 0,
+            body: HircBody::Action(Action {
+                action_type: 0x0403,
+                kind: ActionKind::Play,
+                target_id: 101,
+                target_is_bus: false,
+                props: Props::default(),
+                ranged: RangedProps::default(),
+                params: ActionParams::Play {
+                    fade_curve: 4,
+                    bank_id: 0,
+                    bank_type: 0,
+                },
+            }),
+        });
+        p.insert_hirc(HircObject {
+            hirc_type: 0x04,
+            id: 301,
+            offset: 0,
+            size: 0,
+            body: HircBody::Event(Event { actions: vec![201] }),
+        });
+
+        let full_pcm = voice::decode_wem_to_pcm(&wem_bytes).unwrap();
+        let wem_bytes_for_fma = wem_bytes.clone();
+
+        // With `resampler_fma = false`, streamed and buffered playback are bit-identical across
+        // both 48 kHz bypass and 44.1 kHz resampling (with `resampler_fma = true`, phase 1 of
+        // `Resampler::fixed` uses non-FMA scalar lerp across chunk boundaries, allowing <= 1-2 ULP
+        // FMA rounding differences).
+        for &(resampler_fma, require_bit_exact) in &[(false, true), (true, src_rate == RATE)] {
+            let opts = RenderOptions {
+                resampler_fma,
+                ..Default::default()
+            };
+            let mut r_stream = Renderer::new(&p, GameState::default(), opts.clone());
+            r_stream
+                .post_event_ex(
+                    301,
+                    0,
+                    1,
+                    1,
+                    vec![ExternalSourceDesc {
+                        cookie: 0x4242,
+                        codec: 4,
+                        file_id: 0,
+                        path: None,
+                        bytes: Some(wem_bytes_for_fma.clone()),
+                    }],
+                )
+                .unwrap();
+
+            let mut r_buf = Renderer::new(&p, GameState::default(), opts);
+            r_buf.state.pcm_cache.insert(0x4242, full_pcm.clone());
+            r_buf.post_event_ex(301, 0, 1, 1, Vec::new()).unwrap();
+
+            // Render 40 frames (20,480 output samples) spanning initial playback, loop wrap at 9000 -> 1234,
+            // and the second iteration (plus resampling when src_rate == 44_100).
+            let mut out_stream = Vec::new();
+            let mut out_buf = Vec::new();
+            for f in 0..40 {
+                r_stream.render_frame(&mut out_stream).unwrap();
+                r_buf.render_frame(&mut out_buf).unwrap();
+                if f == 0 {
+                    assert!(matches!(r_stream.voices[0].pcm, VoicePcm::Stream(_)));
+                    assert!(matches!(r_buf.voices[0].pcm, VoicePcm::Buffered(_)));
+                }
+            }
+            assert_eq!(out_stream.len(), out_buf.len());
+            let peak = out_stream.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+            assert!(peak > 1e-4, "expected non-silent streamed output (src_rate={src_rate})");
+            for (i, (&a, &b)) in out_stream.iter().zip(&out_buf).enumerate() {
+                if require_bit_exact {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "src_rate={src_rate} fma={resampler_fma} sample {i} mismatch ({a} vs {b})"
+                    );
+                } else {
+                    assert!(
+                        (a - b).abs() < 1e-6,
+                        "src_rate={src_rate} fma={resampler_fma} sample {i} diff {} ({a} vs {b})",
+                        (a - b).abs()
+                    );
+                }
+            }
+        }
+    }
 }

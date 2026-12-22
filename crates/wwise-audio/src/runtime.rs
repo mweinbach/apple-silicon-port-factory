@@ -49,7 +49,7 @@ use crate::engine::math::{FRAME, RATE};
 use crate::engine::params::GameState;
 use crate::engine::project::{MediaSource, Project};
 use crate::engine::render::{
-    decode_wem_to_pcm, normalize_external_path, ExternalSourceDesc, Pcm, RenderOptions, RendererState,
+    load_wem_media, normalize_external_path, ExternalSourceDesc, MediaAsset, RenderOptions, RendererState,
 };
 use crate::fnv1_32_lower;
 use callbacks::{
@@ -125,15 +125,15 @@ enum ExtPcmKey {
 #[derive(Default)]
 struct ExtPcmCache {
     order: VecDeque<ExtPcmKey>,
-    entries: HashMap<ExtPcmKey, Arc<Pcm>>,
+    entries: HashMap<ExtPcmKey, MediaAsset>,
 }
 
 impl ExtPcmCache {
-    fn get(&self, key: &ExtPcmKey) -> Option<Arc<Pcm>> {
+    fn get(&self, key: &ExtPcmKey) -> Option<MediaAsset> {
         self.entries.get(key).cloned()
     }
 
-    fn insert(&mut self, key: ExtPcmKey, pcm: Arc<Pcm>) {
+    fn insert(&mut self, key: ExtPcmKey, pcm: MediaAsset) {
         if let std::collections::hash_map::Entry::Occupied(mut e) = self.entries.entry(key.clone()) {
             e.insert(pcm);
             return;
@@ -531,7 +531,7 @@ impl NativeSoundEngine {
         self.inner.lock().unwrap().callbacks_fired_total
     }
 
-    fn load_cached_host_ext(&self, file_path: &str) -> Option<Arc<Pcm>> {
+    fn load_cached_host_ext(&self, file_path: &str) -> Option<MediaAsset> {
         let meta = std::fs::metadata(file_path).ok()?;
         let key = ExtPcmKey::HostFile {
             path: file_path.to_string(),
@@ -542,33 +542,33 @@ impl NativeSoundEngine {
             return Some(pcm);
         }
         let bytes = std::fs::read(file_path).ok()?;
-        let pcm = decode_wem_to_pcm(&bytes).ok()?;
+        let pcm = load_wem_media(bytes).ok()?;
         self.ext_pcm_cache.lock().unwrap().insert(key, pcm.clone());
         Some(pcm)
     }
 
-    fn load_cached_vfs_ext(&self, ga: &dyn AudioDataSource, vpath: &str) -> Option<Arc<Pcm>> {
+    fn load_cached_vfs_ext(&self, ga: &dyn AudioDataSource, vpath: &str) -> Option<MediaAsset> {
         let key = ExtPcmKey::Vfs(vpath.to_string());
         if let Some(pcm) = self.ext_pcm_cache.lock().unwrap().get(&key) {
             return Some(pcm);
         }
         let bytes = ga.read(vpath).ok()?;
-        let pcm = decode_wem_to_pcm(&bytes).ok()?;
+        let pcm = load_wem_media(bytes).ok()?;
         self.ext_pcm_cache.lock().unwrap().insert(key, pcm.clone());
         Some(pcm)
     }
 
-    /// Resolve and decode `external_sources` outside `self.inner` (with bounded PCM caching).
+    /// Resolve and decode `external_sources` outside `self.inner` (with bounded media caching).
     /// Entries that fail to resolve/decode stay `None` so `load_source_pcm` reports the exact
     /// original note/error when the action executes.
     pub(super) fn predecode_external_sources(
         &self,
         external_sources: &mut [ExternalSourceDesc],
-    ) -> Vec<Option<Arc<Pcm>>> {
+    ) -> Vec<Option<MediaAsset>> {
         let mut out = Vec::with_capacity(external_sources.len());
         for ext in external_sources.iter_mut() {
             let decoded = if let Some(b) = &ext.bytes {
-                decode_wem_to_pcm(b).ok()
+                load_wem_media(b.clone()).ok()
             } else {
                 let mut found = None;
                 if let Some(raw_path) = &ext.path {
@@ -631,7 +631,7 @@ impl NativeSoundEngine {
                 return;
             }
             let sid = s.source.source_id;
-            if g.renderer.has_cached_pcm(sid) || queued_ids.contains(&sid) {
+            if g.renderer.has_cached_media(sid) || queued_ids.contains(&sid) {
                 return;
             }
             let Some(loc) = g.project.locate_media(&s.source) else { return };
@@ -684,15 +684,15 @@ impl NativeSoundEngine {
                 for item in to_decode {
                     match item {
                         PendingMediaDecode::Bytes(sid, bytes) => {
-                            if let Ok(pcm) = decode_wem_to_pcm(&bytes) {
-                                decoded.push((sid, pcm));
+                            if let Ok(media) = load_wem_media(bytes) {
+                                decoded.push((sid, media));
                             }
                         }
                         PendingMediaDecode::Stream(sid, vpath) => {
                             if let Some(ga) = self.game.as_deref() {
                                 if let Ok(bytes) = ga.read(&vpath) {
-                                    if let Ok(pcm) = decode_wem_to_pcm(&bytes) {
-                                        decoded.push((sid, pcm));
+                                    if let Ok(media) = load_wem_media(bytes) {
+                                        decoded.push((sid, media));
                                     }
                                 }
                             }
@@ -700,8 +700,8 @@ impl NativeSoundEngine {
                     }
                 }
                 g = self.inner.lock().unwrap();
-                for (sid, pcm) in decoded {
-                    g.renderer.insert_pcm_if_absent(sid, pcm);
+                for (sid, media) in decoded {
+                    g.renderer.insert_media_if_absent(sid, media);
                 }
             }
 

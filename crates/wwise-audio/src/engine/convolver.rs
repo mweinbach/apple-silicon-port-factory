@@ -32,7 +32,316 @@
 //! `H[k] = sum_{n=0}^{B-1} h[n] * exp(-j * 2*pi*k*n / N)` of the zero-padded `B`-sample
 //! time-domain IR slice (`N = uFFTLength = 2 * B`), convolved via overlap-add with `1/N` IFFT.
 
+#[cfg(any(not(target_vendor = "apple"), test))]
 use std::f32::consts::PI;
+
+#[cfg(target_vendor = "apple")]
+mod vdsp {
+    use super::Complex32;
+    use std::collections::HashMap;
+    use std::ffi::{c_int, c_ulong};
+    use std::fmt;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    pub(super) type VdspLength = c_ulong;
+    #[cfg(all(target_arch = "aarch64", not(target_pointer_width = "64")))]
+    pub(super) type VdspStride = std::ffi::c_longlong;
+    #[cfg(not(all(target_arch = "aarch64", not(target_pointer_width = "64"))))]
+    pub(super) type VdspStride = std::ffi::c_long;
+    pub(super) type FftDirection = c_int;
+    pub(super) type FftRadix = c_int;
+
+    pub(super) const FFT_FORWARD: FftDirection = 1;
+    pub(super) const FFT_INVERSE: FftDirection = -1;
+    pub(super) const FFT_RADIX2: FftRadix = 0;
+
+    #[repr(C)]
+    pub(super) struct OpaqueFftSetup {
+        _private: [u8; 0],
+    }
+
+    pub(super) type FftSetup = *mut OpaqueFftSetup;
+
+    #[repr(C)]
+    pub(super) struct DspComplex {
+        pub(super) real: f32,
+        pub(super) imag: f32,
+    }
+
+    const _: () = {
+        assert!(std::mem::size_of::<Complex32>() == std::mem::size_of::<DspComplex>());
+        assert!(std::mem::align_of::<Complex32>() == std::mem::align_of::<DspComplex>());
+    };
+
+    #[repr(C)]
+    pub(super) struct DspSplitComplex {
+        pub(super) realp: *mut f32,
+        pub(super) imagp: *mut f32,
+    }
+
+    #[link(name = "Accelerate", kind = "framework")]
+    extern "C" {
+        fn vDSP_create_fftsetup(log2n: VdspLength, radix: FftRadix) -> FftSetup;
+        fn vDSP_destroy_fftsetup(setup: FftSetup);
+        fn vDSP_ctoz(
+            c: *const DspComplex,
+            ic: VdspStride,
+            z: *const DspSplitComplex,
+            iz: VdspStride,
+            n: VdspLength,
+        );
+        fn vDSP_ztoc(
+            z: *const DspSplitComplex,
+            iz: VdspStride,
+            c: *mut DspComplex,
+            ic: VdspStride,
+            n: VdspLength,
+        );
+        fn vDSP_fft_zip(
+            setup: FftSetup,
+            c: *const DspSplitComplex,
+            ic: VdspStride,
+            log2n: VdspLength,
+            direction: FftDirection,
+        );
+        fn vDSP_fft_zrip(
+            setup: FftSetup,
+            c: *const DspSplitComplex,
+            ic: VdspStride,
+            log2n: VdspLength,
+            direction: FftDirection,
+        );
+        fn vDSP_zvma(
+            a: *const DspSplitComplex,
+            ia: VdspStride,
+            b: *const DspSplitComplex,
+            ib: VdspStride,
+            c: *const DspSplitComplex,
+            ic: VdspStride,
+            d: *const DspSplitComplex,
+            id: VdspStride,
+            n: VdspLength,
+        );
+        fn vDSP_vsmul(
+            a: *const f32,
+            ia: VdspStride,
+            b: *const f32,
+            c: *mut f32,
+            ic: VdspStride,
+            n: VdspLength,
+        );
+    }
+
+    /// Read-only, thread-safe wrapper around Apple's `FFTSetup` with `Drop` cleanup.
+    pub(super) struct VdspFftSetup {
+        raw: FftSetup,
+        log2_n: u32,
+    }
+
+    // Apple's Accelerate documentation guarantees `FFTSetup` is immutable after creation and
+    // safe to share concurrently across threads.
+    unsafe impl Send for VdspFftSetup {}
+    unsafe impl Sync for VdspFftSetup {}
+
+    impl fmt::Debug for VdspFftSetup {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("VdspFftSetup")
+                .field("log2_n", &self.log2_n)
+                .finish()
+        }
+    }
+
+    impl Drop for VdspFftSetup {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe { vDSP_destroy_fftsetup(self.raw) };
+            }
+        }
+    }
+
+    impl VdspFftSetup {
+        pub(super) fn new(log2_n: u32) -> Self {
+            let raw = unsafe { vDSP_create_fftsetup(log2_n as VdspLength, FFT_RADIX2) };
+            assert!(!raw.is_null(), "vDSP_create_fftsetup failed for log2_n={log2_n}");
+            Self { raw, log2_n }
+        }
+    }
+
+    pub(super) fn cached_setup(log2_n: u32) -> Arc<VdspFftSetup> {
+        static CACHE: OnceLock<Mutex<HashMap<u32, Arc<VdspFftSetup>>>> = OnceLock::new();
+        let mut map = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+        map.entry(log2_n)
+            .or_insert_with(|| Arc::new(VdspFftSetup::new(log2_n)))
+            .clone()
+    }
+
+    /// Complex in-place FFT via `vDSP_fft_zip`.
+    /// Note: despite the `1/N` comment in newer `vDSP.h` headers, `vDSP_fft_zip` is unscaled
+    /// (factor `1`) in both directions, so `inverse` scales by `1/N` explicitly.
+    pub(super) fn fft_complex_inplace(setup: &VdspFftSetup, data: &mut [Complex32], log2_n: u32, inverse: bool) {
+        let n = 1usize << log2_n;
+        debug_assert_eq!(data.len(), n);
+        let mut re = vec![0.0f32; n];
+        let mut im = vec![0.0f32; n];
+        let split = DspSplitComplex {
+            realp: re.as_mut_ptr(),
+            imagp: im.as_mut_ptr(),
+        };
+        let dir = if inverse { FFT_INVERSE } else { FFT_FORWARD };
+        unsafe {
+            // `vDSP_ctoz`/`vDSP_ztoc` strides on interleaved complex data are in scalar floats (2 = contiguous).
+            vDSP_ctoz(
+                data.as_ptr().cast::<DspComplex>(),
+                2,
+                &split,
+                1,
+                n as VdspLength,
+            );
+            vDSP_fft_zip(setup.raw, &split, 1, log2_n as VdspLength, dir);
+            if inverse {
+                let scale = 1.0f32 / (n as f32);
+                vDSP_vsmul(re.as_ptr(), 1, &scale, re.as_mut_ptr(), 1, n as VdspLength);
+                vDSP_vsmul(im.as_ptr(), 1, &scale, im.as_mut_ptr(), 1, n as VdspLength);
+            }
+            vDSP_ztoc(
+                &split,
+                1,
+                data.as_mut_ptr().cast::<DspComplex>(),
+                2,
+                n as VdspLength,
+            );
+        }
+    }
+
+    /// Zero-padded real-to-complex forward FFT via `vDSP_fft_zrip` into packed split-complex form
+    /// (`(Re(DC), Re(Nyquist))` at bin 0, bins `1..N/2` at `1..N/2`).
+    /// Note: `vDSP_fft_zrip` forward applies an extra factor of `2`; callers fold the matching
+    /// `0.5` factor into `fft_real_packed_inverse`'s `scale` (`0.5 / N`).
+    #[inline]
+    pub(super) fn fft_real_packed_forward(
+        setup: &VdspFftSetup,
+        src_real: &[f32],
+        dst_re: &mut [f32],
+        dst_im: &mut [f32],
+        log2_n: u32,
+    ) {
+        let nyq = 1usize << (log2_n - 1);
+        let b = src_real.len();
+        debug_assert!(b <= nyq * 2);
+        debug_assert!(dst_re.len() >= nyq && dst_im.len() >= nyq);
+        let pairs = b / 2;
+        let split = DspSplitComplex {
+            realp: dst_re.as_mut_ptr(),
+            imagp: dst_im.as_mut_ptr(),
+        };
+        unsafe {
+            if pairs > 0 {
+                vDSP_ctoz(
+                    src_real.as_ptr().cast::<DspComplex>(),
+                    2,
+                    &split,
+                    1,
+                    pairs as VdspLength,
+                );
+            }
+            if b & 1 != 0 {
+                dst_re[pairs] = src_real[b - 1];
+                dst_im[pairs] = 0.0;
+                if pairs + 1 < nyq {
+                    dst_re[pairs + 1..nyq].fill(0.0);
+                    dst_im[pairs + 1..nyq].fill(0.0);
+                }
+            } else if pairs < nyq {
+                dst_re[pairs..nyq].fill(0.0);
+                dst_im[pairs..nyq].fill(0.0);
+            }
+            vDSP_fft_zrip(setup.raw, &split, 1, log2_n as VdspLength, FFT_FORWARD);
+        }
+    }
+
+    /// Packed split-complex to real inverse FFT via `vDSP_fft_zrip` (overwrites `spec_re`/`spec_im`),
+    /// unpacking into `dst_real[0..N]` and scaling `dst_real[0..scale_len]` by `scale`.
+    /// Note: `vDSP_fft_zrip` inverse is unscaled (factor `1`), so pass `0.5 / N` when paired with
+    /// `fft_real_packed_forward` (which scales by `2`).
+    #[inline]
+    pub(super) fn fft_real_packed_inverse(
+        setup: &VdspFftSetup,
+        spec_re: &mut [f32],
+        spec_im: &mut [f32],
+        dst_real: &mut [f32],
+        log2_n: u32,
+        scale_len: usize,
+        scale: f32,
+    ) {
+        let nyq = 1usize << (log2_n - 1);
+        debug_assert!(spec_re.len() >= nyq && spec_im.len() >= nyq);
+        debug_assert!(dst_real.len() >= nyq * 2);
+        debug_assert!(scale_len <= dst_real.len());
+        let split = DspSplitComplex {
+            realp: spec_re.as_mut_ptr(),
+            imagp: spec_im.as_mut_ptr(),
+        };
+        unsafe {
+            vDSP_fft_zrip(setup.raw, &split, 1, log2_n as VdspLength, FFT_INVERSE);
+            vDSP_ztoc(
+                &split,
+                1,
+                dst_real.as_mut_ptr().cast::<DspComplex>(),
+                2,
+                nyq as VdspLength,
+            );
+            if scale_len > 0 {
+                vDSP_vsmul(
+                    dst_real.as_ptr(),
+                    1,
+                    &scale,
+                    dst_real.as_mut_ptr(),
+                    1,
+                    scale_len as VdspLength,
+                );
+            }
+        }
+    }
+
+    /// Complex multiply-accumulate `acc += x * h` via `vDSP_zvma` (`D = A * B + C`, in-place on `C`).
+    #[inline]
+    pub(super) fn complex_mac_slice(
+        xr: &[f32],
+        xi: &[f32],
+        hr: &[f32],
+        hi: &[f32],
+        acc_re: &mut [f32],
+        acc_im: &mut [f32],
+    ) {
+        let len = xr.len();
+        if len == 0 {
+            return;
+        }
+        assert!(
+            xi.len() >= len
+                && hr.len() >= len
+                && hi.len() >= len
+                && acc_re.len() >= len
+                && acc_im.len() >= len
+        );
+        // `vDSP_zvma` treats A and B as read-only despite C `DSPSplitComplex` lacking `const`.
+        let a = DspSplitComplex {
+            realp: xr.as_ptr().cast_mut(),
+            imagp: xi.as_ptr().cast_mut(),
+        };
+        let b = DspSplitComplex {
+            realp: hr.as_ptr().cast_mut(),
+            imagp: hi.as_ptr().cast_mut(),
+        };
+        let c = DspSplitComplex {
+            realp: acc_re.as_mut_ptr(),
+            imagp: acc_im.as_mut_ptr(),
+        };
+        unsafe {
+            vDSP_zvma(&a, 1, &b, 1, &c, 1, &c, 1, len as VdspLength);
+        }
+    }
+}
 
 /// Header size of Wwise's preprocessed Convolution Reverb IR binary format.
 pub const WWISE_IR_HEADER_SIZE: usize = 0x30;
@@ -506,16 +815,18 @@ impl PreprocessedIr {
 }
 
 /// Iterative radix-2 Cooley-Tukey FFT/IFFT with precomputed bit-reversal and twiddle tables.
+#[cfg(any(not(target_vendor = "apple"), test))]
 #[derive(Debug, Clone)]
-pub struct Radix2Fft {
+struct ReferenceFft {
     n: usize,
     bit_rev: Vec<usize>,
     /// Stage twiddles for forward (`exp(-j 2*pi*k/len)`); inverse uses conjugate.
     twiddles_fwd: Vec<Vec<Complex32>>,
 }
 
-impl Radix2Fft {
-    pub fn new(n: usize) -> Self {
+#[cfg(any(not(target_vendor = "apple"), test))]
+impl ReferenceFft {
+    fn new(n: usize) -> Self {
         assert!(n.is_power_of_two() && n >= 2, "FFT size must be a power of 2 >= 2");
         let bits = n.trailing_zeros();
         let bit_rev: Vec<usize> = (0..n)
@@ -539,18 +850,11 @@ impl Radix2Fft {
         Self { n, bit_rev, twiddles_fwd }
     }
 
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.n
-    }
-
-    /// In-place unscaled forward DFT: `X[k] = sum_n x[n] * exp(-j 2*pi*k*n / N)`.
-    pub fn forward(&self, data: &mut [Complex32]) {
+    fn forward(&self, data: &mut [Complex32]) {
         self.transform::<false>(data);
     }
 
-    /// In-place scaled inverse DFT: `x[n] = (1/N) * sum_k X[k] * exp(+j 2*pi*k*n / N)`.
-    pub fn inverse(&self, data: &mut [Complex32]) {
+    fn inverse(&self, data: &mut [Complex32]) {
         self.transform::<true>(data);
         let inv_n = 1.0f32 / (self.n as f32);
         #[cfg(target_arch = "aarch64")]
@@ -672,9 +976,65 @@ impl Radix2Fft {
     }
 }
 
-/// Complex multiply-accumulate `acc += x * h` over equal-length split-complex slices.
+/// Power-of-two FFT/IFFT backed by Apple Accelerate `vDSP` on Apple platforms and an iterative
+/// radix-2 Cooley-Tukey implementation elsewhere.
+#[derive(Debug, Clone)]
+pub struct Radix2Fft {
+    n: usize,
+    #[cfg(target_vendor = "apple")]
+    log2_n: u32,
+    #[cfg(target_vendor = "apple")]
+    setup: std::sync::Arc<vdsp::VdspFftSetup>,
+    #[cfg(not(target_vendor = "apple"))]
+    inner: ReferenceFft,
+}
+
+impl Radix2Fft {
+    pub fn new(n: usize) -> Self {
+        assert!(n.is_power_of_two() && n >= 2, "FFT size must be a power of 2 >= 2");
+        #[cfg(target_vendor = "apple")]
+        {
+            let log2_n = n.trailing_zeros();
+            let setup = vdsp::cached_setup(log2_n);
+            Self { n, log2_n, setup }
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            Self {
+                n,
+                inner: ReferenceFft::new(n),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    /// In-place unscaled forward DFT: `X[k] = sum_n x[n] * exp(-j 2*pi*k*n / N)`.
+    pub fn forward(&self, data: &mut [Complex32]) {
+        assert_eq!(data.len(), self.n);
+        #[cfg(target_vendor = "apple")]
+        vdsp::fft_complex_inplace(&self.setup, data, self.log2_n, false);
+        #[cfg(not(target_vendor = "apple"))]
+        self.inner.forward(data);
+    }
+
+    /// In-place scaled inverse DFT: `x[n] = (1/N) * sum_k X[k] * exp(+j 2*pi*k*n / N)`.
+    pub fn inverse(&self, data: &mut [Complex32]) {
+        assert_eq!(data.len(), self.n);
+        #[cfg(target_vendor = "apple")]
+        vdsp::fft_complex_inplace(&self.setup, data, self.log2_n, true);
+        #[cfg(not(target_vendor = "apple"))]
+        self.inner.inverse(data);
+    }
+}
+
+/// Complex multiply-accumulate `acc += x * h` over equal-length split-complex slices (NEON/scalar).
+#[cfg(any(not(target_vendor = "apple"), test))]
 #[inline]
-fn complex_mac_slice(
+fn complex_mac_slice_ref(
     xr: &[f32],
     xi: &[f32],
     hr: &[f32],
@@ -719,6 +1079,22 @@ fn complex_mac_slice(
         acc_im[i] += a * d + b * c;
         i += 1;
     }
+}
+
+/// Complex multiply-accumulate `acc += x * h` over equal-length split-complex slices.
+#[inline]
+fn complex_mac_slice(
+    xr: &[f32],
+    xi: &[f32],
+    hr: &[f32],
+    hi: &[f32],
+    acc_re: &mut [f32],
+    acc_im: &mut [f32],
+) {
+    #[cfg(target_vendor = "apple")]
+    vdsp::complex_mac_slice(xr, xi, hr, hi, acc_re, acc_im);
+    #[cfg(not(target_vendor = "apple"))]
+    complex_mac_slice_ref(xr, xi, hr, hi, acc_re, acc_im);
 }
 
 /// Power-of-two circular `f32` buffer supporting contiguous slice push/pop without per-sample
@@ -782,6 +1158,7 @@ impl SampleRing {
         self.len += src.len();
     }
 
+    #[cfg(not(target_vendor = "apple"))]
     fn push_overlap_add(&mut self, fft: &[Complex32], ov: &mut [f32]) {
         let b = ov.len();
         self.ensure_spare(b);
@@ -800,6 +1177,30 @@ impl SampleRing {
                 let i = first + j;
                 dst1[j] = fft[i].re + ov[i];
                 ov[i] = fft[b + i].re;
+            }
+        }
+        self.len += b;
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn push_overlap_add_real(&mut self, time: &[f32], ov: &mut [f32]) {
+        let b = ov.len();
+        self.ensure_spare(b);
+        let cap = self.buf.len();
+        let tail = (self.head + self.len) & (cap - 1);
+        let first = b.min(cap - tail);
+        let dst0 = &mut self.buf[tail..tail + first];
+        for i in 0..first {
+            dst0[i] = time[i] + ov[i];
+            ov[i] = time[b + i];
+        }
+        if b > first {
+            let rem = b - first;
+            let dst1 = &mut self.buf[..rem];
+            for j in 0..rem {
+                let i = first + j;
+                dst1[j] = time[i] + ov[i];
+                ov[i] = time[b + i];
             }
         }
         self.len += b;
@@ -828,7 +1229,7 @@ pub struct PartitionedConvolver {
     ir_re: Vec<Vec<f32>>,
     ir_im: Vec<Vec<f32>>,
     fft: Radix2Fft,
-    /// Number of half-spectrum bins tracked in the FDL (`fft_length / 2 + 1`).
+    /// Number of packed half-spectrum bins tracked in the FDL (`fft_length / 2`).
     half_bins: usize,
     /// Per-IR-channel input staging buffer (accumulates up to `block_length` samples).
     in_buf: Vec<Vec<f32>>,
@@ -844,7 +1245,11 @@ pub struct PartitionedConvolver {
     fdl_head: usize,
     /// Per-IR-channel overlap tail (`block_length` samples).
     overlap: Vec<Vec<f32>>,
-    /// Scratch FFT buffer (`fft_length` complex samples).
+    /// Scratch real time-domain FFT buffer (`fft_length` samples) on Apple vDSP real-FFT path.
+    #[cfg(target_vendor = "apple")]
+    time_scratch: Vec<f32>,
+    /// Scratch FFT buffer (`fft_length` complex samples) on non-Apple complex-FFT path.
+    #[cfg(not(target_vendor = "apple"))]
     fft_scratch: Vec<Complex32>,
     /// Scratch split-complex accumulator (`half_bins` samples).
     acc_re: Vec<f32>,
@@ -856,7 +1261,7 @@ impl PartitionedConvolver {
         let nch = ir.num_channels;
         let b = ir.block_length;
         let n = ir.fft_length;
-        let half_bins = n / 2 + 1;
+        let half_bins = n / 2;
         let np = ir.num_partitions;
         let fft = Radix2Fft::new(n);
         let ir_re: Vec<Vec<f32>> = ir.channels.iter().map(|ch| ch.iter().map(|c| c.re).collect()).collect();
@@ -876,6 +1281,9 @@ impl PartitionedConvolver {
             fdl_active: vec![vec![false; np]; nch],
             fdl_head: 0,
             overlap: vec![vec![0.0f32; b]; nch],
+            #[cfg(target_vendor = "apple")]
+            time_scratch: vec![0.0f32; n],
+            #[cfg(not(target_vendor = "apple"))]
             fft_scratch: vec![Complex32::default(); n],
             acc_re: vec![0.0f32; half_bins],
             acc_im: vec![0.0f32; half_bins],
@@ -972,24 +1380,41 @@ impl PartitionedConvolver {
         let np = self.ir.num_partitions;
         let head = self.fdl_head;
 
+        let nyq = self.half_bins;
+
         for c in 0..nch {
             let is_silent = self.in_buf[c].iter().all(|&x| x == 0.0);
             self.fdl_active[c][head] = !is_silent;
             if !is_silent {
-                // Zero-pad input block [in[0..B], 0..0] to fft_length and transform.
-                for i in 0..b {
-                    self.fft_scratch[i] = Complex32::new(self.in_buf[c][i], 0.0);
+                #[cfg(target_vendor = "apple")]
+                {
+                    // Zero-padded real-to-complex FFT directly into the FDL split-complex slot
+                    // (packed `(Re(DC), Re(Nyquist))` at bin 0, scaled by 2; compensated by `0.5 / N` on inverse).
+                    vdsp::fft_real_packed_forward(
+                        &self.fft.setup,
+                        &self.in_buf[c],
+                        &mut self.fdl_re[c][head],
+                        &mut self.fdl_im[c][head],
+                        self.fft.log2_n,
+                    );
                 }
-                self.fft_scratch[b..n].fill(Complex32::default());
-                self.fft.forward(&mut self.fft_scratch);
-                // Pack `(Re(DC), Re(Nyquist))` into bin 0 to match Wwise's `N/2`-bin real-FFT layout.
-                self.fft_scratch[0].im = self.fft_scratch[n / 2].re;
-                let dst_re = &mut self.fdl_re[c][head];
-                let dst_im = &mut self.fdl_im[c][head];
-                for k in 0..self.half_bins {
-                    let v = self.fft_scratch[k];
-                    dst_re[k] = v.re;
-                    dst_im[k] = v.im;
+                #[cfg(not(target_vendor = "apple"))]
+                {
+                    // Zero-pad input block [in[0..B], 0..0] to fft_length and transform.
+                    for i in 0..b {
+                        self.fft_scratch[i] = Complex32::new(self.in_buf[c][i], 0.0);
+                    }
+                    self.fft_scratch[b..n].fill(Complex32::default());
+                    self.fft.forward(&mut self.fft_scratch);
+                    // Pack `(Re(DC), Re(Nyquist))` into bin 0 to match Wwise's `N/2`-bin real-FFT layout.
+                    self.fft_scratch[0].im = self.fft_scratch[nyq].re;
+                    let dst_re = &mut self.fdl_re[c][head];
+                    let dst_im = &mut self.fdl_im[c][head];
+                    for k in 0..nyq {
+                        let v = self.fft_scratch[k];
+                        dst_re[k] = v.re;
+                        dst_im[k] = v.im;
+                    }
                 }
             }
 
@@ -1002,7 +1427,7 @@ impl PartitionedConvolver {
             let mut slot = head;
             for p in 0..np {
                 if self.fdl_active[c][slot] {
-                    let nb = self.ir.partition_bins[p] as usize;
+                    let nb = (self.ir.partition_bins[p] as usize).min(nyq);
                     if nb > 0 {
                         any_active = true;
                         let ir_off = self.ir.partition_offsets[p];
@@ -1034,20 +1459,38 @@ impl PartitionedConvolver {
                 q.push_slice(ov);
                 ov.fill(0.0);
             } else {
-                // Reconstruct full Hermitian-symmetric spectrum and inverse FFT (scaled by 1/N).
-                self.fft_scratch[0] = Complex32::new(self.acc_re[0], 0.0);
-                let nyq = n / 2;
-                for k in 1..nyq {
-                    let re = self.acc_re[k];
-                    let im = self.acc_im[k];
-                    self.fft_scratch[k] = Complex32::new(re, im);
-                    self.fft_scratch[n - k] = Complex32::new(re, -im);
+                #[cfg(target_vendor = "apple")]
+                {
+                    // Inverse real FFT directly from packed split-complex accumulator, scaled by
+                    // `0.5 / N` to cancel `vDSP_fft_zrip`'s forward `2x` and unscaled `N` DFT gain.
+                    let inv_scale = 0.5f32 / (n as f32);
+                    vdsp::fft_real_packed_inverse(
+                        &self.fft.setup,
+                        &mut self.acc_re,
+                        &mut self.acc_im,
+                        &mut self.time_scratch,
+                        self.fft.log2_n,
+                        b * 2,
+                        inv_scale,
+                    );
+                    q.push_overlap_add_real(&self.time_scratch, ov);
                 }
-                self.fft_scratch[nyq] = Complex32::new(self.acc_im[0], 0.0);
-                self.fft.inverse(&mut self.fft_scratch);
+                #[cfg(not(target_vendor = "apple"))]
+                {
+                    // Reconstruct full Hermitian-symmetric spectrum and inverse FFT (scaled by 1/N).
+                    self.fft_scratch[0] = Complex32::new(self.acc_re[0], 0.0);
+                    for k in 1..nyq {
+                        let re = self.acc_re[k];
+                        let im = self.acc_im[k];
+                        self.fft_scratch[k] = Complex32::new(re, im);
+                        self.fft_scratch[n - k] = Complex32::new(re, -im);
+                    }
+                    self.fft_scratch[nyq] = Complex32::new(self.acc_im[0], 0.0);
+                    self.fft.inverse(&mut self.fft_scratch);
 
-                // Overlap-add: emit first half + prior overlap, store second half as next overlap.
-                q.push_overlap_add(&self.fft_scratch, ov);
+                    // Overlap-add: emit first half + prior overlap, store second half as next overlap.
+                    q.push_overlap_add(&self.fft_scratch, ov);
+                }
             }
         }
 
@@ -1242,23 +1685,26 @@ mod tests {
     fn fft_matches_scalar_and_ring_wraps_cleanly() {
         for n in [2usize, 4, 8, 16, 64, 512, 2048] {
             let fft = Radix2Fft::new(n);
+            let ref_fft = ReferenceFft::new(n);
             let orig: Vec<Complex32> = (0..n)
                 .map(|i| Complex32::new(((i as f32) * 0.23).sin(), ((i as f32) * 0.71).cos()))
                 .collect();
             let mut fast = orig.clone();
             let mut slow = orig.clone();
             fft.forward(&mut fast);
-            fft.transform_scalar::<false>(&mut slow);
+            ref_fft.transform_scalar::<false>(&mut slow);
             for (k, (a, b)) in fast.iter().zip(&slow).enumerate() {
+                let mag = (b.re * b.re + b.im * b.im).sqrt();
+                let tol = 1e-4f32.max(1e-6 * mag);
                 assert!(
-                    (a.re - b.re).abs() < 1e-4 && (a.im - b.im).abs() < 1e-4,
-                    "n={n} bin={k} fwd mismatch: {a:?} vs {b:?}"
+                    (a.re - b.re).abs() < tol && (a.im - b.im).abs() < tol,
+                    "n={n} bin={k} fwd mismatch: {a:?} vs {b:?} (tol={tol})"
                 );
             }
             fft.inverse(&mut fast);
             for (k, (a, b)) in fast.iter().zip(&orig).enumerate() {
                 assert!(
-                    (a.re - b.re).abs() < 1e-4 && (a.im - b.im).abs() < 1e-4,
+                    (a.re - b.re).abs() < 1e-5 && (a.im - b.im).abs() < 1e-5,
                     "n={n} idx={k} roundtrip mismatch: {a:?} vs {b:?}"
                 );
             }
@@ -1274,5 +1720,243 @@ mod tests {
         let mut rest = vec![0.0f32; ring.len()];
         ring.pop_into(&mut rest);
         assert_eq!(rest, (4..=14).map(|x| x as f32).collect::<Vec<_>>());
+    }
+
+    fn convolve_reference(ir: &PreprocessedIr, input: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        let nch = ir.num_channels;
+        let b = ir.block_length;
+        let n = ir.fft_length;
+        let nyq = n / 2;
+        let np = ir.num_partitions;
+        let total = input[0].len();
+        assert_eq!(total % b, 0);
+        let fft = ReferenceFft::new(n);
+        let mut fdl_re = vec![vec![vec![0.0f32; nyq]; np]; nch];
+        let mut fdl_im = vec![vec![vec![0.0f32; nyq]; np]; nch];
+        let mut overlap = vec![vec![0.0f32; b]; nch];
+        let mut scratch = vec![Complex32::default(); n];
+        let mut acc_re = vec![0.0f32; nyq];
+        let mut acc_im = vec![0.0f32; nyq];
+        let mut out = vec![vec![0.0f32; total]; nch];
+        let mut head = 0usize;
+
+        for blk in 0..(total / b) {
+            let off = blk * b;
+            for c in 0..nch {
+                scratch.fill(Complex32::default());
+                for i in 0..b {
+                    scratch[i].re = input[c][off + i];
+                }
+                fft.forward(&mut scratch);
+                scratch[0].im = scratch[nyq].re;
+                for k in 0..nyq {
+                    fdl_re[c][head][k] = scratch[k].re;
+                    fdl_im[c][head][k] = scratch[k].im;
+                }
+                acc_re.fill(0.0);
+                acc_im.fill(0.0);
+                let mut slot = head;
+                for p in 0..np {
+                    let nb = (ir.partition_bins[p] as usize).min(nyq);
+                    if nb > 0 {
+                        let ir_off = ir.partition_offsets[p];
+                        let h = &ir.channels[c][ir_off..ir_off + nb];
+                        let hr: Vec<f32> = h.iter().map(|z| z.re).collect();
+                        let hi: Vec<f32> = h.iter().map(|z| z.im).collect();
+                        acc_re[0] += fdl_re[c][slot][0] * hr[0];
+                        acc_im[0] += fdl_im[c][slot][0] * hi[0];
+                        if nb > 1 {
+                            complex_mac_slice_ref(
+                                &fdl_re[c][slot][1..nb],
+                                &fdl_im[c][slot][1..nb],
+                                &hr[1..nb],
+                                &hi[1..nb],
+                                &mut acc_re[1..nb],
+                                &mut acc_im[1..nb],
+                            );
+                        }
+                    }
+                    slot = if slot == 0 { np - 1 } else { slot - 1 };
+                }
+                scratch[0] = Complex32::new(acc_re[0], 0.0);
+                for k in 1..nyq {
+                    scratch[k] = Complex32::new(acc_re[k], acc_im[k]);
+                    scratch[n - k] = Complex32::new(acc_re[k], -acc_im[k]);
+                }
+                scratch[nyq] = Complex32::new(acc_im[0], 0.0);
+                fft.inverse(&mut scratch);
+                for i in 0..b {
+                    out[c][off + i] = scratch[i].re + overlap[c][i];
+                    overlap[c][i] = scratch[b + i].re;
+                }
+            }
+            head = (head + 1) % np;
+        }
+        out
+    }
+
+    #[test]
+    fn fft_and_partitioned_convolver_match_reference_within_1e5() {
+        // 1. Complex FFT/IFFT parity against NEON/scalar ReferenceFft on normalized inputs.
+        for n in [2usize, 4, 8, 16, 64, 256, 1024, 2048, 4096] {
+            let fft = Radix2Fft::new(n);
+            let ref_fft = ReferenceFft::new(n);
+            let scale = 1.0 / (n as f32).sqrt();
+            let orig: Vec<Complex32> = (0..n)
+                .map(|i| {
+                    Complex32::new(
+                        ((i as f32) * 0.31 + 0.1).sin() * scale,
+                        ((i as f32) * 0.73 - 0.2).cos() * scale,
+                    )
+                })
+                .collect();
+            let mut got = orig.clone();
+            let mut want = orig.clone();
+            fft.forward(&mut got);
+            ref_fft.forward(&mut want);
+            let max_fwd = got
+                .iter()
+                .zip(&want)
+                .fold(0.0f32, |m, (a, b)| m.max((a.re - b.re).abs()).max((a.im - b.im).abs()));
+            assert!(max_fwd < 1e-5, "n={n} fwd max err {max_fwd} >= 1e-5");
+
+            fft.inverse(&mut got);
+            ref_fft.inverse(&mut want);
+            let max_inv = got
+                .iter()
+                .zip(&want)
+                .fold(0.0f32, |m, (a, b)| m.max((a.re - b.re).abs()).max((a.im - b.im).abs()));
+            assert!(max_inv < 1e-5, "n={n} inv max err {max_inv} >= 1e-5");
+        }
+
+        // 2. PartitionedConvolver parity across multiple partition sizes, truncated tail bins,
+        // silent/active alternation, FDL ring wrapping (> 4 full revolutions), and uneven chunk sizes.
+        for &(block_len, num_parts, precision) in &[
+            (16usize, 4usize, IrPrecision::Float32),
+            (64, 5, IrPrecision::Float32),
+            (256, 3, IrPrecision::BFloat16),
+            (1024, 4, IrPrecision::Float32),
+        ] {
+            let ir_len = block_len * (num_parts - 1) + block_len / 2 + 3;
+            let mut ir_ch0 = vec![0.0f32; ir_len];
+            let mut ir_ch1 = vec![0.0f32; ir_len];
+            for i in 0..ir_len {
+                let t = i as f32 / (ir_len as f32);
+                let env = (-t * 3.5).exp() * 0.08;
+                ir_ch0[i] = env * ((i as f32) * 0.19).sin() + env * 0.3 * ((i as f32) * 1.13).cos();
+                ir_ch1[i] = env * ((i as f32) * 0.41 + 0.5).cos() - env * 0.25 * ((i as f32) * 0.87).sin();
+            }
+            let mut ir = PreprocessedIr::from_time_domain(48_000, block_len, &[ir_ch0, ir_ch1], precision).unwrap();
+            // Truncate the final partition's high-frequency tail bins.
+            let last_p = ir.num_partitions - 1;
+            let keep = (block_len / 3).max(1);
+            let old_bins = ir.partition_bins[last_p] as usize;
+            ir.partition_bins[last_p] = keep as u16;
+            ir.channel_stride_bins -= old_bins - keep;
+            for ch in &mut ir.channels {
+                ch.truncate(ir.channel_stride_bins);
+            }
+
+            let num_blocks = num_parts * 4 + 3;
+            let total = num_blocks * block_len;
+            let mut inp = vec![vec![0.0f32; total]; 2];
+            for blk in 0..num_blocks {
+                // Leave a couple of silent blocks to exercise `fdl_active` gating and wrap-around.
+                if blk == num_parts || blk == num_parts * 2 + 1 {
+                    continue;
+                }
+                for i in 0..block_len {
+                    let idx = blk * block_len + i;
+                    inp[0][idx] = ((idx as f32) * 0.13).sin() * 0.25 + ((idx as f32) * 0.57).cos() * 0.1;
+                    inp[1][idx] = ((idx as f32) * 0.29 + 0.7).cos() * 0.2 - ((idx as f32) * 0.91).sin() * 0.1;
+                }
+            }
+
+            let want = convolve_reference(&ir, &inp);
+            // Case A: variable multiples of `block_length` (0 latency; exercises `SampleRing` growth/wrap
+            // when a call exceeds `2 * block_length`).
+            let mut conv = PartitionedConvolver::new(ir.clone());
+            let mut got = vec![Vec::with_capacity(total); 2];
+            let chunk_pattern = [block_len, block_len * 3, block_len * 2, block_len];
+            let mut pos = 0usize;
+            let mut ci = 0usize;
+            while pos < total {
+                let take = chunk_pattern[ci % chunk_pattern.len()].min(total - pos);
+                ci += 1;
+                let in_slice = vec![inp[0][pos..pos + take].to_vec(), inp[1][pos..pos + take].to_vec()];
+                let mut out_slice = vec![vec![0.0f32; take]; 2];
+                conv.process_channels(&in_slice, &mut out_slice, take);
+                got[0].extend_from_slice(&out_slice[0]);
+                got[1].extend_from_slice(&out_slice[1]);
+                pos += take;
+            }
+            for c in 0..2 {
+                assert_eq!(got[c].len(), want[c].len());
+                let max_err = got[c]
+                    .iter()
+                    .zip(&want[c])
+                    .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+                assert!(
+                    max_err < 1e-5,
+                    "block_len={block_len} parts={num_parts} {precision:?} ch={c} (multiples): max err {max_err} >= 1e-5"
+                );
+            }
+
+            // Case B: fixed sub-block engine frames (`block_len / 2`, priming latency = `block_len / 2`).
+            let sub = block_len / 2;
+            let mut conv_sub = PartitionedConvolver::new(ir);
+            let mut got_sub = vec![Vec::with_capacity(total); 2];
+            for off in (0..total).step_by(sub) {
+                let in_slice = vec![inp[0][off..off + sub].to_vec(), inp[1][off..off + sub].to_vec()];
+                let mut out_slice = vec![vec![0.0f32; sub]; 2];
+                conv_sub.process_channels(&in_slice, &mut out_slice, sub);
+                got_sub[0].extend_from_slice(&out_slice[0]);
+                got_sub[1].extend_from_slice(&out_slice[1]);
+            }
+            for c in 0..2 {
+                assert!(got_sub[c][..sub].iter().all(|&x| x == 0.0));
+                let max_err = got_sub[c][sub..]
+                    .iter()
+                    .zip(&want[c][..total - sub])
+                    .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+                assert!(
+                    max_err < 1e-5,
+                    "block_len={block_len} parts={num_parts} {precision:?} ch={c} (sub={sub}): max err {max_err} >= 1e-5"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn vdsp_fft_setup_is_send_sync_and_drops_cleanly() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<vdsp::VdspFftSetup>();
+        assert_send_sync::<Radix2Fft>();
+
+        // Verify owned setup Drop (calls vDSP_destroy_fftsetup) and concurrent cached FFT calls.
+        let owned = vdsp::VdspFftSetup::new(8);
+        drop(owned);
+
+        let fft = std::sync::Arc::new(Radix2Fft::new(256));
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                let fft = fft.clone();
+                std::thread::spawn(move || {
+                    let mut buf: Vec<Complex32> = (0..256)
+                        .map(|i| Complex32::new(((i + t) as f32 * 0.1).sin(), 0.0))
+                        .collect();
+                    let orig = buf.clone();
+                    fft.forward(&mut buf);
+                    fft.inverse(&mut buf);
+                    for (a, b) in buf.iter().zip(&orig) {
+                        assert!((a.re - b.re).abs() < 1e-5 && (a.im - b.im).abs() < 1e-5);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }
