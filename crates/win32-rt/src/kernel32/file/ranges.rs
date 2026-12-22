@@ -24,7 +24,7 @@ pub(super) struct Owner {
 }
 
 #[derive(Default)]
-pub(super) struct State(RwLock<Ledger>);
+pub(super) struct State(RwLock<Ledger>, AtomicUsize);
 
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -175,6 +175,7 @@ impl Owner {
         let canceled = ledger.cancel(|w| w.claim.owner == owner);
         ledger.held.retain(|lock| lock.owner != owner);
         let ready = ledger.grant();
+        state.1.store(ledger.held.len(), Ordering::Release);
         drop(ledger);
         for waiter in canceled {
             waiter.finish(STATUS_CANCELLED);
@@ -245,6 +246,7 @@ unsafe fn lock(
             .try_reserve(1)
             .map_err(|_| err::ERROR_NOT_ENOUGH_MEMORY)?;
         ledger.held.push(claim);
+        state.1.store(ledger.held.len(), Ordering::Release);
         drop(ledger);
     } else {
         if flags & FAIL_IMMEDIATELY != 0 {
@@ -326,6 +328,7 @@ fn unlock(handle: HANDLE, start: u64, length: u64) -> Result<(), u32> {
         .ok_or(NOT_LOCKED)?;
     ledger.held.remove(at);
     let ready = ledger.grant();
+    state.1.store(ledger.held.len(), Ordering::Release);
     drop(ledger);
     for waiter in ready {
         waiter.finish(STATUS_SUCCESS);
@@ -357,6 +360,9 @@ pub(super) fn access(
     let Some(state) = state(file) else {
         return Ok(None);
     };
+    if state.1.load(Ordering::Acquire) == 0 {
+        return Ok(None);
+    }
     let ledger = state.0.read().unwrap();
     if !ledger.held.is_empty() {
         let start = match off {

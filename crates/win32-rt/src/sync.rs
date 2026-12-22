@@ -1014,7 +1014,8 @@ pub unsafe extern "win64" fn EnterCriticalSection(cs: *mut CriticalSection) {
     }
     let cs = &*cs;
     if cs.owning_thread.load(Relaxed) == tid {
-        cs.recursion_count.fetch_add(1, Relaxed);
+        let r = cs.recursion_count.load(Relaxed);
+        cs.recursion_count.store(r.wrapping_add(1), Relaxed);
         return;
     }
     if cs.lock_count.compare_exchange(-1, 0, Acquire, Relaxed).is_err() {
@@ -1046,7 +1047,8 @@ pub unsafe extern "win64" fn TryEnterCriticalSection(cs: *mut CriticalSection) -
     }
     let cs = &*cs;
     if cs.owning_thread.load(Relaxed) == tid {
-        cs.recursion_count.fetch_add(1, Relaxed);
+        let r = cs.recursion_count.load(Relaxed);
+        cs.recursion_count.store(r.wrapping_add(1), Relaxed);
         return TRUE;
     }
     if cs.lock_count.compare_exchange(-1, 0, Acquire, Relaxed).is_ok() {
@@ -1095,7 +1097,9 @@ pub unsafe extern "win64" fn LeaveCriticalSection(cs: *mut CriticalSection) {
         return;
     }
     let cs = &*cs;
-    if cs.recursion_count.fetch_sub(1, Relaxed) != 1 {
+    let r = cs.recursion_count.load(Relaxed);
+    cs.recursion_count.store(r.wrapping_sub(1), Relaxed);
+    if r != 1 {
         return;
     }
     cs.owning_thread.store(0, Relaxed);

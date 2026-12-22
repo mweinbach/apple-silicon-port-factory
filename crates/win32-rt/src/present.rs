@@ -7,7 +7,7 @@
 //! [`PresentHook`] callbacks work identically across graphics APIs.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 
 /// Graphics API that performed a swapchain presentation.
 #[repr(u8)]
@@ -43,6 +43,8 @@ impl PresentApi {
 pub type PresentHook = fn(usize, u32);
 
 static PRESENT_HOOKS: RwLock<Vec<PresentHook>> = RwLock::new(Vec::new());
+static HAS_PRESENT_HOOKS: AtomicBool = AtomicBool::new(false);
+static INPUT_SCRIPT: OnceLock<Option<String>> = OnceLock::new();
 static PRESENT_COUNT: AtomicU32 = AtomicU32::new(0);
 static LAST_PRESENT_API: AtomicU8 = AtomicU8::new(0);
 static LAST_PRESENT_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -92,6 +94,7 @@ pub fn drain_captures_on_exit() {
 /// Register a per-Present hook (e.g. `live_ctl`, automated test drivers, or telemetry).
 pub fn register_present_hook(hook: PresentHook) {
     PRESENT_HOOKS.write().unwrap().push(hook);
+    HAS_PRESENT_HOOKS.store(true, Ordering::Release);
 }
 
 /// Total number of successful presents recorded across all APIs in this process.
@@ -153,19 +156,23 @@ pub fn on_present_with_sync_and_capture(
     crate::hitch::on_present_with_capture(frame, present_ns, captured);
     crate::slstub::on_present();
 
-    if let Some(script) = std::env::var_os("PORT_INPUT_SCRIPT")
-        .or_else(|| std::env::var_os("AW2_AUTO_PLAY_SCRIPT"))
-        .and_then(|v| v.into_string().ok())
-    {
-        run_input_script_step(hwnd, frame, &script);
+    let script = INPUT_SCRIPT.get_or_init(|| {
+        std::env::var_os("PORT_INPUT_SCRIPT")
+            .or_else(|| std::env::var_os("AW2_AUTO_PLAY_SCRIPT"))
+            .and_then(|v| v.into_string().ok())
+    });
+    if let Some(script) = script.as_deref() {
+        run_input_script_step(hwnd, frame, script);
     }
 
-    let hooks: Vec<PresentHook> = PRESENT_HOOKS
-        .read()
-        .map(|h| h.clone())
-        .unwrap_or_default();
-    for hook in hooks {
-        hook(hwnd, frame);
+    if HAS_PRESENT_HOOKS.load(Ordering::Acquire) {
+        let hooks: Vec<PresentHook> = PRESENT_HOOKS
+            .read()
+            .map(|h| h.clone())
+            .unwrap_or_default();
+        for hook in hooks {
+            hook(hwnd, frame);
+        }
     }
 
     frame

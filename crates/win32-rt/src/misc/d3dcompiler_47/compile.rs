@@ -2,6 +2,7 @@
 //! platforms, with optional DXC (`libdxcompiler.dylib` / `dxc` CLI) fallback on
 //! macOS when a profile or construct is outside the native subset.
 
+#[derive(Clone)]
 pub(super) struct CompileOutcome {
     pub(super) bytecode: Vec<u8>,
     pub(super) warnings: String,
@@ -439,15 +440,19 @@ mod dxc_backend {
         }
     }
 
-    fn find_dxc_bin() -> Option<PathBuf> {
-        for cand in candidate_dxc_bins() {
-            if cand.components().count() == 1 || cand.is_file() {
-                if Command::new(&cand).arg("--version").output().is_ok() {
-                    return Some(cand);
+    fn find_dxc_bin() -> Option<&'static Path> {
+        static BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+        BIN.get_or_init(|| {
+            for cand in candidate_dxc_bins() {
+                if cand.components().count() == 1 || cand.is_file() {
+                    if Command::new(&cand).arg("--version").output().is_ok() {
+                        return Some(cand);
+                    }
                 }
             }
-        }
-        None
+            None
+        })
+        .as_deref()
     }
 
     fn compile_via_cli(
@@ -537,7 +542,7 @@ mod dxc_backend {
         if let Some(lib) = load_dxc_lib() {
             Some(compile_via_dylib(lib, source, source_name, entrypoint, &profile, flags1))
         } else if let Some(bin) = find_dxc_bin() {
-            Some(compile_via_cli(&bin, source, entrypoint, &profile, flags1))
+            Some(compile_via_cli(bin, source, entrypoint, &profile, flags1))
         } else {
             None
         }
@@ -556,23 +561,78 @@ pub(super) fn compile_hlsl_platform(
             "runtime HLSL compilation is unavailable in this precompiled app ({entrypoint}, {target}). Use a development build for this shader path"
         ));
     }
-    match super::hlsl::compile(source, source_name, entrypoint, target, flags1) {
+    #[cfg(target_os = "macos")]
+    let native_only = std::env::var("PORT_HLSL_COMPILER").as_deref() == Ok("native");
+    #[cfg(not(target_os = "macos"))]
+    let native_only = true;
+
+    const MAX_CACHE_ENTRIES: usize = 512;
+    type CacheKey = (u64, u64, usize, u32, bool);
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<CacheKey, CompileOutcome>>,
+    > = std::sync::OnceLock::new();
+
+    // `source` is already preprocessed with caller defines/includes; skip caching if an
+    // unexpanded `#include` remains so external include semantics stay exact.
+    let cache_key = (!source.contains("#include")).then(|| {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        source.hash(&mut hasher);
+        source_name.hash(&mut hasher);
+        entrypoint.hash(&mut hasher);
+        target.hash(&mut hasher);
+        flags1.hash(&mut hasher);
+        native_only.hash(&mut hasher);
+        let h1 = hasher.finish();
+
+        let mut h2: u64 = 0xcbf2_9ce4_8422_2325;
+        for part in [
+            source.as_bytes(),
+            source_name.as_bytes(),
+            entrypoint.as_bytes(),
+            target.as_bytes(),
+        ] {
+            for &b in part {
+                h2 ^= b as u64;
+                h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h2 ^= 0xff;
+            h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        (h1, h2, source.len(), flags1, native_only)
+    });
+
+    if let Some(key) = cache_key {
+        if let Some(hit) = CACHE
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok(hit);
+        }
+    }
+
+    let result = match super::hlsl::compile(source, source_name, entrypoint, target, flags1) {
         Ok(outcome) => Ok(outcome),
         Err(super::hlsl::HlslError::Diagnostic(msg)) => Err(msg),
         Err(super::hlsl::HlslError::Unsupported(reason)) => {
             #[cfg(target_os = "macos")]
             {
-                if std::env::var("PORT_HLSL_COMPILER").as_deref() == Ok("native") {
-                    return Err(format!(
+                if native_only {
+                    Err(format!(
                         "unsupported by native HLSL compiler ({reason}); PORT_HLSL_COMPILER=native disables optional DXC fallback"
-                    ));
+                    ))
+                } else if let Some(res) =
+                    dxc_backend::try_compile_hlsl(source, source_name, entrypoint, target, flags1)
+                {
+                    res
+                } else {
+                    Err(format!(
+                        "unsupported by native HLSL compiler ({reason}); optional DXC (libdxcompiler.dylib / dxc) not found"
+                    ))
                 }
-                if let Some(res) = dxc_backend::try_compile_hlsl(source, source_name, entrypoint, target, flags1) {
-                    return res;
-                }
-                Err(format!(
-                    "unsupported by native HLSL compiler ({reason}); optional DXC (libdxcompiler.dylib / dxc) not found"
-                ))
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -581,7 +641,19 @@ pub(super) fn compile_hlsl_platform(
                 ))
             }
         }
+    };
+
+    if let (Some(key), Ok(outcome)) = (cache_key, &result) {
+        let mut map = CACHE
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_CACHE_ENTRIES && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.insert(key, outcome.clone());
     }
+    result
 }
 
 

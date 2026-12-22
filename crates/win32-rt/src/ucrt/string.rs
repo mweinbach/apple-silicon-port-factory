@@ -545,38 +545,36 @@ pub unsafe extern "win64" fn strlen(s: *const u8) -> usize {
     crate::strings::strlen(s)
 }
 pub unsafe extern "win64" fn strnlen(s: *const u8, n: usize) -> usize {
-    let mut i = 0;
-    while i < n && *s.add(i) != 0 {
-        i += 1;
+    if n == 0 || s.is_null() {
+        return 0;
     }
-    i
+    libc::strnlen(s.cast(), n)
 }
 #[inline(never)]
 pub unsafe extern "win64" fn strcmp(a: *const u8, b: *const u8) -> i32 {
-    let mut i = 0;
-    loop {
-        let (x, y) = (*a.add(i), *b.add(i));
-        if x != y {
-            return if x < y { -1 } else { 1 };
-        }
-        if x == 0 {
-            return 0;
-        }
-        i += 1;
+    if a == b {
+        return 0;
     }
+    if a.is_null() {
+        return -1;
+    }
+    if b.is_null() {
+        return 1;
+    }
+    libc::strcmp(a.cast(), b.cast()).signum()
 }
 #[inline(never)]
 pub unsafe extern "win64" fn strncmp(a: *const u8, b: *const u8, n: usize) -> i32 {
-    for i in 0..n {
-        let (x, y) = (*a.add(i), *b.add(i));
-        if x != y {
-            return if x < y { -1 } else { 1 };
-        }
-        if x == 0 {
-            return 0;
-        }
+    if n == 0 || a == b {
+        return 0;
     }
-    0
+    if a.is_null() {
+        return -1;
+    }
+    if b.is_null() {
+        return 1;
+    }
+    libc::strncmp(a.cast(), b.cast(), n).signum()
 }
 pub(crate) unsafe fn checked_strnicmp(
     a: *const u8, b: *const u8, n: usize, locale: *mut c_void, invalid: fn(&str),
@@ -1421,16 +1419,10 @@ pub unsafe extern "win64" fn strcat(d: *mut u8, s: *const u8) -> *mut u8 {
 }
 #[inline(never)]
 pub unsafe extern "win64" fn strncpy(d: *mut u8, s: *const u8, n: usize) -> *mut u8 {
-    let mut i = 0;
-    while i < n && *s.add(i) != 0 {
-        *d.add(i) = *s.add(i);
-        i += 1;
+    if n == 0 || d.is_null() || s.is_null() {
+        return d;
     }
-    while i < n {
-        *d.add(i) = 0;
-        i += 1;
-    }
-    d
+    libc::strncpy(d.cast(), s.cast(), n).cast()
 }
 pub unsafe extern "win64" fn strncat(d: *mut u8, s: *const u8, n: usize) -> *mut u8 {
     let dl = strlen(d);

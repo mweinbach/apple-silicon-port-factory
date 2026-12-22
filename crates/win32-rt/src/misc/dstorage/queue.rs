@@ -340,6 +340,7 @@ struct CopySlot {
     pending_v: u64,
     overflow: Vec<Arc<MtlResource>>,
     overflow_bytes: usize,
+    pending_targets: Vec<usize>,
 }
 
 struct CopyUploader {
@@ -384,6 +385,7 @@ impl CopyUploader {
                 pending_v: 0,
                 overflow: Vec::new(),
                 overflow_bytes: 0,
+                pending_targets: Vec::new(),
             });
         }
         let slots: [CopySlot; RING_SLOTS] = slots_vec
@@ -412,6 +414,7 @@ impl CopyUploader {
             self.slots[idx].cursor = 0;
             self.slots[idx].overflow.clear();
             self.slots[idx].overflow_bytes = 0;
+            self.slots[idx].pending_targets.clear();
         }
     }
 
@@ -423,6 +426,7 @@ impl CopyUploader {
                 slot.cursor = 0;
                 slot.overflow.clear();
                 slot.overflow_bytes = 0;
+                slot.pending_targets.clear();
             }
         }
     }
@@ -457,6 +461,7 @@ impl CopyUploader {
             self.slots[idx].cursor = 0;
             self.slots[idx].overflow.clear();
             self.slots[idx].overflow_bytes = 0;
+            self.slots[idx].pending_targets.clear();
             return Err(E_FAIL);
         }
         let v = self.queue.submit_immediate_list(&mut self.slots[idx].cl);
@@ -474,6 +479,23 @@ impl CopyUploader {
         self.slots[self.cur_slot].open
             || (self.last_submitted_v != 0
                 && self.queue.timeline.completed() < self.last_submitted_v)
+    }
+
+    /// Close/submit and wait only if an open or in-flight GPU copy targets `dst`.
+    fn flush_for_buffer(&mut self, dst: &Arc<MtlResource>) -> Result<(), i32> {
+        if !self.has_unwaited_gpu_work() {
+            return Ok(());
+        }
+        let target = Arc::as_ptr(dst) as usize;
+        let done = self.queue.timeline.completed();
+        let targeted = self.slots.iter().any(|s| {
+            (s.open || (s.pending_v != 0 && s.pending_v > done))
+                && s.pending_targets.contains(&target)
+        });
+        if targeted {
+            self.flush()?;
+        }
+        Ok(())
     }
 
     /// Close/submit any open GPU copies and wait until all submitted copies finish
@@ -575,7 +597,7 @@ impl CopyUploader {
             return Ok(());
         }
         if let Some(cpu) = dst.cpu_ptr() {
-            self.flush()?;
+            self.flush_for_buffer(dst)?;
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     data.as_ptr(),
@@ -594,6 +616,11 @@ impl CopyUploader {
         cl.copy_buffer(dst, offset, &up, stage_off as u64, data.len() as u64)
             .map_err(|_| E_FAIL)?;
         cl.barrier();
+        let target = Arc::as_ptr(dst) as usize;
+        let targets = &mut self.slots[self.cur_slot].pending_targets;
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
         Ok(())
     }
 
@@ -1389,6 +1416,14 @@ impl QueueState {
         schedule::unlock(st, schedule::Point::ErrorRecorded);
     }
 
+    fn flush_gpu_uploads_for_buffer(&self, dst: &Arc<MtlResource>) -> Result<(), i32> {
+        let mut up_guard = self.uploader.lock().unwrap();
+        if let Some(ref mut uploader) = *up_guard {
+            uploader.flush_for_buffer(dst)?;
+        }
+        Ok(())
+    }
+
     fn flush_gpu_uploads(&self) -> Result<(), i32> {
         let mut up_guard = self.uploader.lock().unwrap();
         if let Some(ref mut uploader) = *up_guard {
@@ -1458,7 +1493,7 @@ impl QueueState {
                     return Ok(());
                 }
                 if let Some(cpu) = mtl_res.cpu_ptr() {
-                    self.flush_gpu_uploads()?;
+                    self.flush_gpu_uploads_for_buffer(mtl_res)?;
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             payload.as_ptr(),
@@ -1561,20 +1596,33 @@ impl QueueState {
 
         // Parallel I/O + GDeflate decompression across the shared worker pool,
         // followed by strict FIFO destination delivery and error recording.
-        let results: Vec<Mutex<Option<Result<PooledBuf, i32>>>> =
-            (0..count).map(|_| Mutex::new(None)).collect();
+        struct ResultSlots<T>(Vec<std::cell::UnsafeCell<Option<T>>>);
+        // SAFETY: `run_scoped` visits each index in `0..count` exactly once
+        // and joins all workers before returning, so slot writes are disjoint.
+        unsafe impl<T: Send> Sync for ResultSlots<T> {}
+        impl<T> ResultSlots<T> {
+            #[inline]
+            unsafe fn set(&self, i: usize, val: T) {
+                *self.0[i].get() = Some(val);
+            }
+        }
+
+        let results =
+            ResultSlots((0..count).map(|_| std::cell::UnsafeCell::new(None)).collect());
         let reqs_ref = &reqs;
         let results_ref = &results;
         dstorage_pool().run_scoped(count, &move |i| {
             let res = reqs_ref[i].prepare_non_custom();
-            *results_ref[i].lock().unwrap() = Some(res);
+            unsafe {
+                results_ref.set(i, res);
+            }
         });
 
-        for (i, req) in reqs.iter().enumerate() {
+        for (req, slot) in reqs.iter().zip(results.0) {
             if self.is_closed() {
                 return;
             }
-            let prep = results[i].lock().unwrap().take().unwrap();
+            let prep = slot.into_inner().unwrap();
             let outcome = prep.and_then(|payload| self.deliver_payload(req, &payload));
             if let Err(hr) = outcome {
                 self.record_error(

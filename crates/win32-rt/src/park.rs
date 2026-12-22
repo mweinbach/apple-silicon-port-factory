@@ -178,16 +178,116 @@ pub(crate) fn ticks_now() -> u64 {
 }
 
 #[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+struct FastDiv64 {
+    mult: u64,
+    sh1: u8,
+    sh2: u8,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl FastDiv64 {
+    const fn new(d: u64) -> Self {
+        if d <= 1 {
+            return Self { mult: 0, sh1: 0, sh2: 0 };
+        }
+        let l = (d - 1).ilog2() + 1;
+        if d.is_power_of_two() {
+            Self { mult: 0, sh1: 1, sh2: (l - 1) as u8 }
+        } else {
+            let mult = ((((1u128 << l) - d as u128) << 64) / d as u128) as u64 + 1;
+            Self { mult, sh1: 1, sh2: (l - 1) as u8 }
+        }
+    }
+
+    #[inline(always)]
+    const fn div(self, n: u64) -> u64 {
+        let t = ((n as u128 * self.mult as u128) >> 64) as u64;
+        (t.wrapping_add((n.wrapping_sub(t)) >> self.sh1)) >> self.sh2
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+struct RatioScale {
+    num: u64,
+    den: u64,
+    div: FastDiv64,
+    fits_u64: bool,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl RatioScale {
+    const fn new(num: u64, den: u64) -> Self {
+        let den = if den == 0 { 1 } else { den };
+        if num == 0 {
+            return Self { num: 0, den: 1, div: FastDiv64::new(1), fits_u64: true };
+        }
+        let g = gcd_u64(num, den);
+        let num = num / g;
+        let den = den / g;
+        let fits_u64 = (den - 1) <= u64::MAX / num;
+        Self { num, den, div: FastDiv64::new(den), fits_u64 }
+    }
+
+    #[inline(always)]
+    const fn scale(self, x: u64) -> u64 {
+        if self.num == 0 || x == 0 {
+            return 0;
+        }
+        if self.den == 1 {
+            return x.wrapping_mul(self.num);
+        }
+        if self.fits_u64 {
+            let q = self.div.div(x);
+            let r = x - q * self.den;
+            let rem_q = if self.num == 1 { 0 } else { self.div.div(r * self.num) };
+            q.wrapping_mul(self.num).wrapping_add(rem_q)
+        } else {
+            ((x as u128 * self.num as u128) / self.den as u128) as u64
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+struct TickScale {
+    freq: u64,
+    to_us: RatioScale,
+    to_ns: RatioScale,
+}
+
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn ticks_freq() -> u64 {
-    static FREQ: OnceLock<u64> = OnceLock::new();
-    *FREQ.get_or_init(|| {
+fn tick_scale() -> &'static TickScale {
+    static SCALE: OnceLock<TickScale> = OnceLock::new();
+    SCALE.get_or_init(|| {
         let f: u64;
         unsafe {
             std::arch::asm!("mrs {}, cntfrq_el0", out(reg) f, options(nomem, nostack, preserves_flags));
         }
-        f.max(1)
+        let freq = f.max(1);
+        TickScale {
+            freq,
+            to_us: RatioScale::new(1_000_000, freq),
+            to_ns: RatioScale::new(1_000_000_000, freq),
+        }
     })
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn ticks_freq() -> u64 {
+    tick_scale().freq
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -205,7 +305,7 @@ pub(crate) fn us_to_ticks(us: u64) -> u64 {
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) fn ticks_to_us(ticks: u64) -> u64 {
-    ((ticks as u128).saturating_mul(1_000_000) / ticks_freq() as u128) as u64
+    tick_scale().to_us.scale(ticks)
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -217,7 +317,7 @@ pub(crate) fn ticks_to_us(ticks: u64) -> u64 {
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) fn ticks_to_ns(ticks: u64) -> u64 {
-    ((ticks as u128).saturating_mul(1_000_000_000) / ticks_freq() as u128) as u64
+    tick_scale().to_ns.scale(ticks)
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -233,9 +333,14 @@ pub(crate) fn duration_to_ticks(d: Duration) -> u64 {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        ((d.as_nanos().saturating_mul(ticks_freq() as u128) / 1_000_000_000)
-            .min(u64::MAX as u128) as u64)
-            .max(1)
+        let freq = ticks_freq();
+        let sec_ticks = d.as_secs().saturating_mul(freq);
+        let sub_ticks = if freq <= u64::MAX / 1_000_000_000 {
+            (d.subsec_nanos() as u64 * freq) / 1_000_000_000
+        } else {
+            ((d.subsec_nanos() as u128 * freq as u128) / 1_000_000_000) as u64
+        };
+        sec_ticks.saturating_add(sub_ticks).max(1)
     }
     #[cfg(not(target_arch = "aarch64"))]
     {

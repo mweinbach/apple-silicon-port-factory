@@ -34,8 +34,14 @@
 
 use crate::misc::xinput1_4 as xi;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use std::sync::atomic::AtomicU64;
 
 static STARTED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+static LAST_TICK_NS: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const TICK_INTERVAL_NS: u64 = 50_000_000;
 
 /// Start monitoring controllers and mice (idempotent, any thread). No-op
 /// while headless.
@@ -53,7 +59,10 @@ pub fn start() {
             return;
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        imp::start();
+        {
+            LAST_TICK_NS.store(crate::hitch::now_ns(), Ordering::Relaxed);
+            imp::start();
+        }
     });
 }
 
@@ -71,7 +80,15 @@ pub fn set_rumble(user: usize, left: u16, right: u16) {
 pub fn tick() {
     if STARTED.load(Ordering::Acquire) {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        imp::tick();
+        {
+            let now = crate::hitch::now_ns();
+            let last = LAST_TICK_NS.load(Ordering::Relaxed);
+            if last != 0 && now.saturating_sub(last) < TICK_INTERVAL_NS {
+                return;
+            }
+            LAST_TICK_NS.store(now, Ordering::Relaxed);
+            imp::tick();
+        }
     }
 }
 

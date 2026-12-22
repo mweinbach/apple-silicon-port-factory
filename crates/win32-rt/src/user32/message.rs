@@ -165,6 +165,8 @@ pub struct Queue {
     pub(crate) dispatcher_port: OnceLock<Arc<crate::kernel32::file::IoCompletionPort>>,
     pub(crate) dispatcher_windows: Mutex<[std::sync::Weak<window::Window>; 2]>,
     st: Guarded<QState>,
+    has_sent: AtomicBool,
+    has_work: AtomicBool,
     owner_attached: AtomicBool,
     pub(crate) wait_for_attach: AtomicBool,
     attach_pending: AtomicBool,
@@ -410,6 +412,8 @@ fn queue_entry(tid: u32, attach: bool) -> Arc<Queue> {
                 dispatcher_port: OnceLock::new(),
                 dispatcher_windows: Mutex::default(),
                 st: Guarded::new(QState::default()),
+                has_sent: AtomicBool::new(false),
+                has_work: AtomicBool::new(false),
                 // An input producer can reserve a queue before its owner
                 // pumps events. Reserving a stale TID must not revive it.
                 owner_attached: AtomicBool::new(tid != 0 && tid == crate::teb::current_tid()),
@@ -536,6 +540,7 @@ impl Queue {
         let st = self.st.get(&g);
         let bits = f(st);
         self.set_wake_bits(st, bits);
+        self.has_work.store(true, Ordering::Release);
         drop(g);
         self.notify_dispatch();
     }
@@ -543,6 +548,9 @@ impl Queue {
     // Serialize delivery with mask resets and unbinding a borrowed event.
     fn set_wake_bits(&self, st: &mut QState, bits: u32) {
         st.wake |= bits;
+        if bits != 0 {
+            self.has_work.store(true, Ordering::Release);
+        }
         if bits & st.input_event_mask != 0 && self.owner_attached.load(Ordering::Acquire) {
             if let Some((ev, _)) = &st.input_event {
                 ev.set();
@@ -726,6 +734,7 @@ impl Queue {
     pub fn send_item(&self, s: Sent) {
         self.push(|st| {
             st.sent.push_back(s);
+            self.has_sent.store(true, Ordering::Release);
             QS_SENDMESSAGE
         });
     }
@@ -998,11 +1007,18 @@ fn run_sent(s: Sent) {
 /// Dispatch every pending incoming sent message / internal call.
 pub fn process_sent(q: &Queue) -> bool {
     q.last_pump.store(now_ms(), Ordering::Release);
+    if !q.has_sent.load(Ordering::Acquire) {
+        return false;
+    }
     let mut any = false;
     loop {
         let item = {
             let g = handles::wait_lock();
-            q.st.get(&g).sent.pop_front()
+            let popped = q.st.get(&g).sent.pop_front();
+            if popped.is_none() {
+                q.has_sent.store(false, Ordering::Release);
+            }
+            popped
         };
         match item {
             Some(s) => {
@@ -1128,6 +1144,12 @@ pub fn retrieve(f: Filter, remove: bool, wait: bool) -> Option<MSG> {
         // Tracking can post a leave / hover event. Never call it while
         // holding the kernel wait lock or the window registry.
         let tracking = window::poll_window_timers();
+        if !wait
+            && !q.has_work.load(Ordering::Acquire)
+            && !(f.kinds & QS_POINTER != 0 && delegate316::has_queued_for_thread(q.tid))
+        {
+            return None;
+        }
         // Refresh the off-WAIT_LOCK descendant snapshot if ancestry changed.
         compiled.refresh_if_stale();
         let (found, check_delegate) = {
@@ -1145,6 +1167,17 @@ pub fn retrieve(f: Filter, remove: bool, wait: bool) -> Option<MSG> {
                 clear_matching_timer_changes(st, &compiled);
                 if found.is_none() {
                     found = scan_synthetic(st, &compiled, remove);
+                }
+                if found.is_none()
+                    && st.sent.is_empty()
+                    && st.posted.is_empty()
+                    && st.input.is_empty()
+                    && st.quit.is_none()
+                    && st.paint.is_empty()
+                    && st.timers.is_empty()
+                    && st.wake == 0
+                {
+                    q.has_work.store(false, Ordering::Release);
                 }
             }
             // Pointer packets bypass mouse/keyboard hooks. Record removal
@@ -2271,6 +2304,7 @@ fn set_timer(hwnd: HWND, id: usize, elapse: u32, proc_: usize, message: u32) -> 
                 proc_,
                 message,
             });
+            q.has_work.store(true, Ordering::Release);
             id
         }
     };

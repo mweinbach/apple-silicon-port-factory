@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::{addr_of, addr_of_mut, null_mut};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 
 #[path = "heap/ext.rs"]
 mod ext;
@@ -68,8 +68,26 @@ pub fn process_heap() -> *mut c_void {
 // corresponding guest header/trailer cost without adding a lock or
 // touching the host allocator on the hot path. Shadow allocations belong
 // to a separate arena and are never published to debug-buffer clients.
-static PROCESS_PAYLOAD: AtomicUsize = AtomicUsize::new(0);
-static PROCESS_OVERHEAD: AtomicUsize = AtomicUsize::new(0);
+#[repr(align(128))]
+struct CacheAlignedUsize(AtomicUsize);
+
+impl CacheAlignedUsize {
+    const fn new(v: usize) -> Self {
+        Self(AtomicUsize::new(v))
+    }
+}
+
+impl std::ops::Deref for CacheAlignedUsize {
+    type Target = AtomicUsize;
+
+    #[inline(always)]
+    fn deref(&self) -> &AtomicUsize {
+        &self.0
+    }
+}
+
+static PROCESS_PAYLOAD: CacheAlignedUsize = CacheAlignedUsize::new(0);
+static PROCESS_OVERHEAD: CacheAlignedUsize = CacheAlignedUsize::new(0);
 
 // Some APIs accept only their own results for release, but callers may
 // also release the same blocks via LocalFree. Retire the association
@@ -267,6 +285,9 @@ fn retire_range(start: usize, size: usize) {
 // publishers out during the VM check and invalidate only on a committed
 // mutation. Lock order: private heap -> watches -> VM.
 fn retire_on_vm_write(start: usize, size: usize, write: impl FnOnce() -> Option<()>) -> Option<()> {
+    if WATCH_COUNT.load(Ordering::Acquire) == 0 || crate::shadow::heap_on() {
+        return write();
+    }
     let mut watches = crate::thread::defer_lock(&WATCHES);
     write()?;
     let end = start.saturating_add(size);
@@ -346,17 +367,28 @@ struct PrivateHeap {
     segments: Vec<segment::HeapSegment>,
     next_seg_id: u64,
     protected: bool,
+    destroyed: bool,
     flags: u32,
     owner: Option<(std::thread::ThreadId, u32)>,
     limit: usize,
     used: usize,
 }
 
+struct PrivateHeapEntry {
+    code_heap: bool,
+    flags: u32,
+    identity: Weak<()>,
+    released: Condvar,
+    inner: Mutex<PrivateHeap>,
+}
+
 /// Only custom heaps are indexed. The normal process heap allocation
-/// path stays lock-free, including in the forked shadow runtime.
-fn custom_heaps() -> &'static Mutex<BTreeMap<u32, PrivateHeap>> {
-    static M: OnceLock<Mutex<BTreeMap<u32, PrivateHeap>>> = OnceLock::new();
-    M.get_or_init(|| Mutex::new(BTreeMap::new()))
+/// path stays lock-free, including in the forked shadow runtime. Distinct
+/// private heaps serialize only on their own mutex; lock order is strictly
+/// `custom_heaps` -> `PrivateHeapEntry::inner` -> `watches` -> `VM`.
+fn custom_heaps() -> &'static RwLock<BTreeMap<u32, Arc<PrivateHeapEntry>>> {
+    static M: OnceLock<RwLock<BTreeMap<u32, Arc<PrivateHeapEntry>>>> = OnceLock::new();
+    M.get_or_init(|| RwLock::new(BTreeMap::new()))
 }
 
 fn heap_id(handle: *mut c_void) -> Option<u32> {
@@ -380,7 +412,8 @@ pub(crate) fn process_code_heap() -> *mut c_void {
 }
 
 fn create_private_heap(flags: u32, limit: usize, code_heap: bool) -> *mut c_void {
-    let mut heaps = crate::thread::defer_lock(custom_heaps());
+    let _defer = crate::thread::TerminateDeferGuard::enter();
+    let mut heaps = custom_heaps().write().unwrap_or_else(|e| e.into_inner());
     if code_heap {
         if let Some((&id, _)) = heaps.iter().find(|(_, h)| h.code_heap) {
             return id as usize as *mut c_void;
@@ -392,20 +425,29 @@ fn create_private_heap(flags: u32, limit: usize, code_heap: bool) -> *mut c_void
         if id <= PROCESS_HEAP_ID || heaps.contains_key(&id) {
             continue;
         }
+        let identity = Arc::new(());
+        let weak_identity = Arc::downgrade(&identity);
         heaps.insert(
             id,
-            PrivateHeap {
+            Arc::new(PrivateHeapEntry {
                 code_heap,
-                identity: Arc::new(()),
-                blocks: BTreeMap::new(),
-                segments: Vec::new(),
-                next_seg_id: 1,
-                protected: false,
                 flags,
-                owner: None,
-                limit,
-                used: 0,
-            },
+                identity: weak_identity,
+                released: Condvar::new(),
+                inner: Mutex::new(PrivateHeap {
+                    code_heap,
+                    identity,
+                    blocks: BTreeMap::new(),
+                    segments: Vec::new(),
+                    next_seg_id: 1,
+                    protected: false,
+                    destroyed: false,
+                    flags,
+                    owner: None,
+                    limit,
+                    used: 0,
+                }),
+            }),
         );
         return id as usize as *mut c_void;
     }
@@ -414,7 +456,8 @@ fn create_private_heap(flags: u32, limit: usize, code_heap: bool) -> *mut c_void
 
 pub fn all_heaps() -> Vec<*mut c_void> {
     let mut v = vec![process_heap()];
-    for &id in crate::thread::defer_lock(custom_heaps()).keys() {
+    let _defer = crate::thread::TerminateDeferGuard::enter();
+    for &id in custom_heaps().read().unwrap_or_else(|e| e.into_inner()).keys() {
         v.push(id as usize as *mut c_void);
     }
     v
@@ -429,12 +472,13 @@ pub(crate) fn enumerate_heaps(mut visit: impl FnMut(*mut c_void) -> NTSTATUS) ->
     }
     let mut snapshot = Vec::new();
     {
-        let heaps = crate::thread::defer_lock(custom_heaps());
+        let _defer = crate::thread::TerminateDeferGuard::enter();
+        let heaps = custom_heaps().read().unwrap_or_else(|e| e.into_inner());
         if snapshot.try_reserve_exact(heaps.len()).is_err() {
             return STATUS_NO_MEMORY;
         }
-        for (&id, heap) in heaps.iter() {
-            snapshot.push((id, Arc::downgrade(&heap.identity)));
+        for (&id, entry) in heaps.iter() {
+            snapshot.push((id, entry.identity.clone()));
         }
     }
     let mut status = visit(process_heap());
@@ -445,12 +489,14 @@ pub(crate) fn enumerate_heaps(mut visit: impl FnMut(*mut c_void) -> NTSTATUS) ->
         // A handle can wrap to a new heap with the same ID. Compare the
         // retained identity and pin it in the same section as destruction.
         let _pin = {
-            let heaps = crate::thread::defer_lock(custom_heaps());
-            let Some(heap) = heaps.get(&id) else { continue };
-            if original.as_ptr() != Arc::as_ptr(&heap.identity) {
+            let _defer = crate::thread::TerminateDeferGuard::enter();
+            let heaps = custom_heaps().read().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = heaps.get(&id) else { continue };
+            if original.as_ptr() != entry.identity.as_ptr() {
                 continue;
             }
-            Arc::clone(&heap.identity)
+            let Some(pin) = entry.identity.upgrade() else { continue };
+            pin
         };
         status = visit(id as usize as *mut c_void);
     }
@@ -463,9 +509,10 @@ pub(crate) fn compatibility(handle: *mut c_void) -> Option<(u32, u32)> {
     if handle == process_heap() {
         return Some((0, 2));
     }
-    let map = crate::thread::defer_lock(custom_heaps());
-    let heap = map.get(&heap_id(handle)?)?;
-    Some((heap.flags, 0))
+    let _defer = crate::thread::TerminateDeferGuard::enter();
+    let map = custom_heaps().read().unwrap_or_else(|e| e.into_inner());
+    let entry = map.get(&heap_id(handle)?)?;
+    Some((entry.flags, 0))
 }
 
 // Explicit process locks gate the public Heap* and Rtl*Heap calls. Keep
@@ -474,7 +521,6 @@ pub(crate) fn compatibility(handle: *mut c_void) -> Option<(u32, u32)> {
 // requested, the public process heap fast path needs just an atomic read.
 static PROCESS_GATE: crate::sync::ReentrantLock = crate::sync::ReentrantLock::new();
 static PROCESS_LOCKS: AtomicUsize = AtomicUsize::new(0);
-static HEAP_RELEASED: Condvar = Condvar::new();
 
 pub(crate) fn lock_heap(handle: *mut c_void) -> bool {
     if crate::shadow::heap_on() {
@@ -511,26 +557,38 @@ pub(crate) fn unlock_heap(handle: *mut c_void) -> bool {
         return true;
     }
     // A foreign unlock must fail immediately, even on a serialized heap.
-    with_heap(handle, HEAP_NO_SERIALIZE, |heap| {
-        let heap = heap.ok_or(STATUS_INVALID_HANDLE)?;
-        if heap.flags & HEAP_NO_SERIALIZE != 0 {
-            return Ok(());
-        }
-        let Some((thread, depth)) = heap.owner else {
-            return Err(STATUS_INVALID_PARAMETER);
-        };
-        if thread != std::thread::current().id() {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        if depth == 1 {
-            heap.owner = None;
-            HEAP_RELEASED.notify_all();
-        } else {
-            heap.owner = Some((thread, depth - 1));
-        }
-        Ok(())
-    })
-    .is_ok()
+    let _defer = crate::thread::TerminateDeferGuard::enter();
+    let Some(id) = heap_id(handle) else {
+        return false;
+    };
+    let Some(entry) = custom_heaps()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned()
+    else {
+        return false;
+    };
+    let mut heap = entry.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if heap.destroyed {
+        return false;
+    }
+    if heap.flags & HEAP_NO_SERIALIZE != 0 {
+        return true;
+    }
+    let Some((thread, depth)) = heap.owner else {
+        return false;
+    };
+    if thread != std::thread::current().id() {
+        return false;
+    }
+    if depth == 1 {
+        heap.owner = None;
+        entry.released.notify_all();
+    } else {
+        heap.owner = Some((thread, depth - 1));
+    }
+    true
 }
 
 /// Honor explicit process-heap locks around a guest-facing memory operation.
@@ -563,20 +621,26 @@ fn with_heap<T>(
         return action(None);
     }
     let id = heap_id(handle).ok_or(STATUS_INVALID_HANDLE)?;
-    let mut map = custom_heaps().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = {
+        let map = custom_heaps().read().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(map.get(&id).ok_or(STATUS_INVALID_HANDLE)?)
+    };
+    if entry.code_heap && crate::shadow::heap_on() {
+        return Err(STATUS_NOT_SUPPORTED);
+    }
+    let mut heap = entry.inner.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        let heap = map.get_mut(&id).ok_or(STATUS_INVALID_HANDLE)?;
-        if heap.code_heap && crate::shadow::heap_on() {
-            return Err(STATUS_NOT_SUPPORTED);
+        if heap.destroyed {
+            return Err(STATUS_INVALID_HANDLE);
         }
         if flags & HEAP_NO_SERIALIZE != 0
             || heap
                 .owner
                 .is_none_or(|(owner, _)| owner == std::thread::current().id())
         {
-            return action(Some(heap));
+            return action(Some(&mut heap));
         }
-        map = HEAP_RELEASED.wait(map).unwrap_or_else(|e| e.into_inner());
+        heap = entry.released.wait(heap).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -686,30 +750,40 @@ pub unsafe fn destroy_heap(heap_handle: *mut c_void) -> bool {
     let Some(id) = heap_id(heap_handle).filter(|&id| id != PROCESS_HEAP_ID) else {
         return false;
     };
-    let heap = {
-        let mut heaps = crate::thread::defer_lock(custom_heaps());
-        let Some(heap) = heaps.get(&id) else {
+    let (identity, segments, blocks, protected) = {
+        let mut heaps = custom_heaps().write().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = heaps.get(&id).cloned() else {
             return false;
         };
-        if heap.code_heap || heap.owner.is_some() || Arc::strong_count(&heap.identity) != 1 {
+        if entry.code_heap {
             return false;
         }
-        let removed = heaps.remove(&id).unwrap();
-        for seg in &removed.segments {
+        let mut heap = entry.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if heap.destroyed || heap.owner.is_some() || Arc::strong_count(&heap.identity) != 1 {
+            return false;
+        }
+        heap.destroyed = true;
+        heaps.remove(&id);
+        for seg in &heap.segments {
             retire_range(seg.base(), seg.reserved_size());
         }
-        segment::unregister_private_blocks(id, removed.blocks.keys().copied());
+        segment::unregister_private_blocks(id, heap.blocks.keys().copied());
         crate::ntdll::rtl_heap_ext::on_heap_destroy(heap_handle);
-        removed
+        let identity = Arc::clone(&heap.identity);
+        let segments = std::mem::take(&mut heap.segments);
+        let blocks = std::mem::take(&mut heap.blocks);
+        let protected = heap.protected;
+        entry.released.notify_all();
+        (identity, segments, blocks, protected)
     };
-    heap_usage::retire_sessions(&heap.identity);
-    if !heap.segments.is_empty() {
+    heap_usage::retire_sessions(&identity);
+    if !segments.is_empty() {
         // Keep extensions claimed until the last header write is complete.
-        let bases: Vec<_> = heap.segments.iter().filter(|s| s.is_user()).map(|s| s.base()).collect();
-        segment::release_destroyed_segments(heap.segments, heap.protected, &heap.blocks);
+        let bases: Vec<_> = segments.iter().filter(|s| s.is_user()).map(|s| s.base()).collect();
+        segment::release_destroyed_segments(segments, protected, &blocks);
         segment::release_user_segment_ranges(bases);
     }
-    for (ptr, meta) in heap.blocks {
+    for (ptr, meta) in blocks {
         if meta.is_some() {
             continue;
         }
@@ -919,6 +993,15 @@ unsafe fn checked_header_with_meta(
     probe: bool,
     known: Option<(u32, segment::BlockMeta)>,
 ) -> Option<CheckedHeader> {
+    checked_header_inner(p, probe, !probe, known)
+}
+
+unsafe fn checked_header_inner(
+    p: *mut c_void,
+    probe: bool,
+    write_host: bool,
+    known: Option<(u32, segment::BlockMeta)>,
+) -> Option<CheckedHeader> {
     let addr = p as usize;
     let base = addr.checked_sub(HDR)?;
     if base == 0 || base & 15 != 0 {
@@ -947,7 +1030,12 @@ unsafe fn checked_header_with_meta(
     let fields = if let Some((_, meta)) = private {
         with_heap_spans(&[(meta.reservation, base, HDR, false)], || h.read_unaligned())?
     } else {
-        if (shadow || probe) && crate::kernel32::memory::accessible_host_end(base, !probe)? < addr {
+        let need_host_check = if shadow {
+            true
+        } else {
+            probe && crate::kernel32::memory::has_protected_host_malloc_pages()
+        };
+        if need_host_check && crate::kernel32::memory::accessible_host_end(base, write_host)? < addr {
             return None;
         }
         h.read_unaligned()
@@ -1014,6 +1102,17 @@ unsafe fn with_block<T>(
     retire_on_success: bool,
     action: impl FnOnce(CheckedHeader, Option<&mut PrivateHeap>) -> Result<T, NTSTATUS>,
 ) -> Result<T, NTSTATUS> {
+    with_block_access(handle, flags, p, retire_on_success, false, action)
+}
+
+unsafe fn with_block_access<T>(
+    handle: *mut c_void,
+    flags: u32,
+    p: *mut c_void,
+    retire_on_success: bool,
+    require_write: bool,
+    action: impl FnOnce(CheckedHeader, Option<&mut PrivateHeap>) -> Result<T, NTSTATUS>,
+) -> Result<T, NTSTATUS> {
     with_heap(handle, flags, |heap| {
         let pin = if retire_on_success && heap.is_none() {
             ResultPin::acquire(p)
@@ -1028,7 +1127,8 @@ unsafe fn with_block<T>(
         } else {
             None
         };
-        let h = checked_header_with_meta(p, true, known)
+        let write_host = require_write && heap.is_none() && !crate::shadow::heap_on();
+        let h = checked_header_inner(p, true, write_host, known)
             .filter(|h| h.owner == handle)
             .ok_or(STATUS_INVALID_PARAMETER)?;
         let result = action(h, heap)?;
@@ -1059,7 +1159,7 @@ pub(crate) unsafe fn free_in(handle: *mut c_void, flags: u32, p: *mut c_void) ->
     if borrowed(p) {
         return false;
     }
-    let result = with_block(handle, flags, p, true, |block, heap| {
+    let result = with_block_access(handle, flags, p, true, true, |block, heap| {
         let h = block.ptr;
         if let Some(heap) = heap {
             segment::check_writable_heap(heap.protected)?;
@@ -1095,8 +1195,9 @@ pub(crate) unsafe fn free_in(handle: *mut c_void, flags: u32, p: *mut c_void) ->
             crate::ntdll::rtl_heap_ext::on_heap_free(handle, p);
             return Ok(overflow);
         }
-        if crate::kernel32::memory::accessible_host_end(h as usize, true)
-            .is_none_or(|end| end < h as usize + HDR)
+        if crate::shadow::heap_on()
+            && crate::kernel32::memory::accessible_host_end(h as usize, true)
+                .is_none_or(|end| end < h as usize + HDR)
         {
             return Err(STATUS_ACCESS_VIOLATION);
         }

@@ -86,12 +86,87 @@ struct Clock {
     raw: bool,
 }
 
+#[derive(Clone, Copy)]
+struct MachScale {
+    num: u64,
+    den: u64,
+    mult: u64,
+    sh1: u8,
+    sh2: u8,
+    fits_u64: bool,
+}
+
+impl MachScale {
+    fn from_timebase(n: u32, d: u32) -> Self {
+        let mut num = n as u64;
+        let mut den = (d.max(1) as u64) * 100;
+        if num == 0 {
+            return Self { num: 0, den: 1, mult: 0, sh1: 0, sh2: 0, fits_u64: true };
+        }
+        let (mut a, mut b) = (num, den);
+        while b != 0 {
+            let t = a % b;
+            a = b;
+            b = t;
+        }
+        num /= a;
+        den /= a;
+        let (mult, sh1, sh2) = if den <= 1 {
+            (0, 0, 0)
+        } else {
+            let l = (den - 1).ilog2() + 1;
+            if den.is_power_of_two() {
+                (0, 1, (l - 1) as u8)
+            } else {
+                let m = ((((1u128 << l) - den as u128) << 64) / den as u128) as u64 + 1;
+                (m, 1, (l - 1) as u8)
+            }
+        };
+        Self {
+            num,
+            den,
+            mult,
+            sh1,
+            sh2,
+            fits_u64: (den - 1) <= u64::MAX / num,
+        }
+    }
+
+    #[inline(always)]
+    fn div(self, x: u64) -> u64 {
+        let t = ((x as u128 * self.mult as u128) >> 64) as u64;
+        (t.wrapping_add(x.wrapping_sub(t) >> self.sh1)) >> self.sh2
+    }
+
+    #[inline(always)]
+    fn scale(self, ticks: u64) -> u64 {
+        if self.num == 0 || ticks == 0 {
+            return 0;
+        }
+        if self.den == 1 {
+            return ticks.wrapping_mul(self.num);
+        }
+        if self.fits_u64 {
+            let q = self.div(ticks);
+            let r = ticks - q * self.den;
+            let rem_q = if self.num == 1 { 0 } else { self.div(r * self.num) };
+            q.wrapping_mul(self.num).wrapping_add(rem_q)
+        } else {
+            ((ticks as u128 * self.num as u128) / self.den as u128) as u64
+        }
+    }
+}
+
 pub(crate) fn mach_abs_to_100ns(ticks: u64) -> u64 {
     if ticks == 0 {
         return 0;
     }
-    let (n, d) = timebase();
-    ((ticks as u128 * n as u128 / d.max(1) as u128) / 100) as u64
+    static SCALE: OnceLock<MachScale> = OnceLock::new();
+    let s = *SCALE.get_or_init(|| {
+        let (n, d) = timebase();
+        MachScale::from_timebase(n, d)
+    });
+    s.scale(ticks)
 }
 
 fn mach_100ns() -> u64 {

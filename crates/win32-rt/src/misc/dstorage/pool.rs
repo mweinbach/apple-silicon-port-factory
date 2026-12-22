@@ -92,8 +92,11 @@ impl DStoragePool {
                     q = self.cv.wait(q).unwrap();
                 }
             };
-            let idx = group.next.fetch_add(1, Ordering::Relaxed);
-            if idx < group.total {
+            loop {
+                let idx = group.next.fetch_add(1, Ordering::Relaxed);
+                if idx >= group.total {
+                    break;
+                }
                 group.exec_one(idx);
             }
         }
@@ -256,7 +259,7 @@ impl PooledBuf {
                 chosen = Some(v);
             }
         }
-        let mut buf = match chosen {
+        let buf = match chosen {
             Some(mut v) => {
                 if v.len() < len {
                     v.resize(len, 0);
@@ -265,9 +268,6 @@ impl PooledBuf {
             }
             None => vec![0u8; len],
         };
-        if buf.len() < len {
-            buf.resize(len, 0);
-        }
         Self { buf, len }
     }
 

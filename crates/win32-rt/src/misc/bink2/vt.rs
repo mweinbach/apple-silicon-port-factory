@@ -258,9 +258,24 @@ mod apple {
                 break;
             }
             let s_row = std::slice::from_raw_parts(src.add(row * src_stride), copy_w * 2);
-            for x in 0..copy_w {
+            let mut x = 0usize;
+            #[cfg(target_arch = "aarch64")]
+            {
+                use std::arch::aarch64::{uint8x16x2_t, vld2q_u8, vst1q_u8};
+                let cb_ptr = dst_cb.as_mut_ptr().add(d_off);
+                let cr_ptr = dst_cr.as_mut_ptr().add(d_off);
+                let s_ptr = s_row.as_ptr();
+                while x + 16 <= copy_w {
+                    let pair: uint8x16x2_t = vld2q_u8(s_ptr.add(x * 2));
+                    vst1q_u8(cb_ptr.add(x), pair.0);
+                    vst1q_u8(cr_ptr.add(x), pair.1);
+                    x += 16;
+                }
+            }
+            while x < copy_w {
                 dst_cb[d_off + x] = s_row[x * 2];
                 dst_cr[d_off + x] = s_row[x * 2 + 1];
+                x += 1;
             }
             if copy_w < dst_w {
                 let pad_end = dst_w.min(dst_stride);

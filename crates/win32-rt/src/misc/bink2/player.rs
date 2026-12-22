@@ -123,6 +123,15 @@ impl Drop for AsyncCompletionSignal {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct RefPlaneScratch {
+    y: Vec<u8>,
+    cr: Vec<u8>,
+    cb: Vec<u8>,
+    a: Vec<u8>,
+    h: Vec<u8>,
+}
+
 /// Heap-allocated Bink handle whose prefix `[0..0x800]` matches the binary layout
 /// of `BINK` in `bink2w64.dll` (`0x6e8` bytes).
 #[repr(C, align(64))]
@@ -173,6 +182,7 @@ pub struct BinkInstance {
     pub(crate) hevc_decoder: Option<bink2_vt::VtHevcDecoder>,
     pub(crate) pending_async: Option<PendingAsyncDecode>,
     pub(crate) async_video_buf: Vec<u8>,
+    pub(crate) ref_scratch: RefPlaneScratch,
 }
 
 impl BinkInstance {
@@ -527,6 +537,7 @@ pub(crate) unsafe fn open_with_options(
         hevc_decoder: None,
         pending_async: None,
         async_video_buf: Vec::new(),
+        ref_scratch: RefPlaneScratch::default(),
     });
 
     let hbink_ptr = inst.raw.as_mut_ptr();
@@ -1444,56 +1455,49 @@ pub(crate) unsafe fn decode_frame_into_buffers(inst: &mut BinkInstance, decode_a
                     let same_buf = dst_idx == prev_idx
                         || dst_ps.y_plane.buffer == ref_ps.y_plane.buffer;
 
-                    let ref_y_owned: Vec<u8>;
-                    let ref_cr_owned: Vec<u8>;
-                    let ref_cb_owned: Vec<u8>;
-                    let ref_a_owned: Option<Vec<u8>>;
-                    let ref_h_owned: Option<Vec<u8>>;
-
                     let (ref_y, ref_cr, ref_cb, ref_a, ref_h) = if same_buf {
-                        ref_y_owned = std::slice::from_raw_parts(
+                        let scratch = &mut inst.ref_scratch;
+                        scratch.y.clear();
+                        scratch.y.extend_from_slice(std::slice::from_raw_parts(
                             ref_ps.y_plane.buffer as *const u8,
                             ya_bytes,
-                        )
-                        .to_vec();
-                        ref_cr_owned = std::slice::from_raw_parts(
+                        ));
+                        scratch.cr.clear();
+                        scratch.cr.extend_from_slice(std::slice::from_raw_parts(
                             ref_ps.cr_plane.buffer as *const u8,
                             crcb_bytes,
-                        )
-                        .to_vec();
-                        ref_cb_owned = std::slice::from_raw_parts(
+                        ));
+                        scratch.cb.clear();
+                        scratch.cb.extend_from_slice(std::slice::from_raw_parts(
                             ref_ps.cb_plane.buffer as *const u8,
                             crcb_bytes,
-                        )
-                        .to_vec();
-                        ref_a_owned = if has_alpha && !ref_ps.a_plane.buffer.is_null() {
-                            Some(
-                                std::slice::from_raw_parts(
-                                    ref_ps.a_plane.buffer as *const u8,
-                                    ya_bytes,
-                                )
-                                .to_vec(),
-                            )
+                        ));
+                        let ra = if has_alpha && !ref_ps.a_plane.buffer.is_null() {
+                            scratch.a.clear();
+                            scratch.a.extend_from_slice(std::slice::from_raw_parts(
+                                ref_ps.a_plane.buffer as *const u8,
+                                ya_bytes,
+                            ));
+                            Some(scratch.a.as_slice())
                         } else {
                             None
                         };
-                        ref_h_owned = if has_hdr && !ref_ps.h_plane.buffer.is_null() {
-                            Some(
-                                std::slice::from_raw_parts(
-                                    ref_ps.h_plane.buffer as *const u8,
-                                    ya_bytes,
-                                )
-                                .to_vec(),
-                            )
+                        let rh = if has_hdr && !ref_ps.h_plane.buffer.is_null() {
+                            scratch.h.clear();
+                            scratch.h.extend_from_slice(std::slice::from_raw_parts(
+                                ref_ps.h_plane.buffer as *const u8,
+                                ya_bytes,
+                            ));
+                            Some(scratch.h.as_slice())
                         } else {
                             None
                         };
                         (
-                            ref_y_owned.as_slice(),
-                            ref_cr_owned.as_slice(),
-                            ref_cb_owned.as_slice(),
-                            ref_a_owned.as_deref(),
-                            ref_h_owned.as_deref(),
+                            scratch.y.as_slice(),
+                            scratch.cr.as_slice(),
+                            scratch.cb.as_slice(),
+                            ra,
+                            rh,
                         )
                     } else {
                         let ra = if has_alpha && !ref_ps.a_plane.buffer.is_null() {

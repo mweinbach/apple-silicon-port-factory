@@ -118,10 +118,16 @@ fn decode_lz4_block(src: &[u8], dst: &mut [u8]) -> Result<usize, ()> {
         if dp + match_len > dst.len() {
             return Err(());
         }
-        for _ in 0..match_len {
-            let b = dst[dp - offset];
-            dst[dp] = b;
-            dp += 1;
+        if offset >= match_len {
+            let start = dp - offset;
+            dst.copy_within(start..start + match_len, dp);
+            dp += match_len;
+        } else {
+            for _ in 0..match_len {
+                let b = dst[dp - offset];
+                dst[dp] = b;
+                dp += 1;
+            }
         }
     }
     Ok(dp)

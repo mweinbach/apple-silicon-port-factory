@@ -510,10 +510,7 @@ impl TapFormatConverter {
         } else {
             self.ch_buf.clear();
             let cap_frames = self.ch_buf.capacity() / dc;
-            let frames = in_frames.min(cap_frames.max(in_frames));
-            if self.ch_buf.capacity() < frames * dc {
-                self.ch_buf.reserve(frames * dc - self.ch_buf.capacity());
-            }
+            let frames = in_frames.min(cap_frames);
             for f in 0..frames {
                 let base = f * sc;
                 if dc == 1 {
@@ -540,11 +537,17 @@ impl TapFormatConverter {
             return ch_src;
         }
 
-        // Step 2: Exact-ratio linear resampling (src_rate -> dst_rate).
+        // Step 2: Exact-ratio linear resampling (src_rate -> dst_rate) without per-frame
+        // division or heap allocation on the realtime thread.
         let src_frames = ch_src.len() / dc;
+        if src_frames == 0 {
+            return &[];
+        }
         let sr = self.src_rate as u64;
         let dr = self.dst_rate as u64;
         let inv_dr = 1.0f32 / self.dst_rate as f32;
+        let step_whole = (sr / dr) as usize;
+        let step_rem = sr % dr;
         self.out_buf.clear();
         if !self.has_prev {
             for c in 0..dc {
@@ -553,23 +556,35 @@ impl TapFormatConverter {
             self.has_prev = true;
         }
 
-        let mut pos_num = self.phase_num;
-        let limit_num = (src_frames as u64) * dr;
-        while pos_num < limit_num {
-            let idx = (pos_num / dr) as usize;
-            let frac = (pos_num % dr) as f32 * inv_dr;
+        let mut idx = (self.phase_num / dr) as usize;
+        let mut rem = self.phase_num % dr;
+        let out_cap = self.out_buf.capacity();
+        while idx < src_frames && self.out_buf.len() + dc <= out_cap {
+            let frac = rem as f32 * inv_dr;
+            let s1_base = idx * dc;
             for c in 0..dc {
                 let s0 = if idx == 0 {
                     self.prev_frame[c]
                 } else {
-                    ch_src[(idx - 1) * dc + c]
+                    ch_src[s1_base - dc + c]
                 };
-                let s1 = ch_src[idx.min(src_frames - 1) * dc + c];
+                let s1 = ch_src[s1_base + c];
                 self.out_buf.push(s0 + (s1 - s0) * frac);
             }
-            pos_num += sr;
+            idx += step_whole;
+            rem += step_rem;
+            if rem >= dr {
+                rem -= dr;
+                idx += 1;
+            }
         }
-        self.phase_num = pos_num - limit_num;
+        if idx < src_frames {
+            let need = (src_frames - idx) as u128 * dr as u128 - rem as u128;
+            let steps = need.div_ceil(sr as u128);
+            self.phase_num = (steps * sr as u128 - need) as u64;
+        } else {
+            self.phase_num = (idx - src_frames) as u64 * dr + rem;
+        }
         let last_base = (src_frames - 1) * dc;
         for c in 0..dc {
             self.prev_frame[c] = ch_src[last_base + c];
@@ -1429,11 +1444,19 @@ impl StreamShared {
             self.invalid.store(true, Ordering::Release);
         }
         self.callbacks.fetch_add(1, Ordering::Relaxed);
-        if verbose {
-            self.diag.last_sema_ns.store(now, Ordering::Relaxed);
-            self.diag.sema_signals.fetch_add(1, Ordering::Relaxed);
+        let need_signal = verbose
+            || self.has_event.load(Ordering::Acquire)
+            || self.slice_exceeded_buffer.load(Ordering::Relaxed) != 0
+            || self.invalid.load(Ordering::Acquire)
+            || (super::audioclient::has_loopback_subscribers()
+                && self.loopback.get().is_some_and(|lb| lb.ring.len() > 0));
+        if need_signal {
+            if verbose {
+                self.diag.last_sema_ns.store(now, Ordering::Relaxed);
+                self.diag.sema_signals.fetch_add(1, Ordering::Relaxed);
+            }
+            self.sema.signal();
         }
-        self.sema.signal();
     }
 
     pub fn signal_event(&self) {

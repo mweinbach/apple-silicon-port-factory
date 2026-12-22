@@ -23,9 +23,42 @@ struct Mount {
 static MOUNTS: RwLock<Vec<Mount>> = RwLock::new(Vec::new());
 static CWD: RwLock<String> = RwLock::new(String::new());
 
-fn path_cache() -> &'static RwLock<HashMap<String, PathBuf>> {
-    static CACHE: OnceLock<RwLock<HashMap<String, PathBuf>>> = OnceLock::new();
+const MAX_PATH_CACHE_ENTRIES: usize = 16_384;
+
+fn path_cache() -> &'static RwLock<HashMap<String, (PathBuf, PathBuf)>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, (PathBuf, PathBuf)>>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn keystore_root_cache() -> &'static RwLock<Option<(PathBuf, PathBuf)>> {
+    static KS_ROOT: OnceLock<RwLock<Option<(PathBuf, PathBuf)>>> = OnceLock::new();
+    KS_ROOT.get_or_init(|| RwLock::new(None))
+}
+
+fn cached_canonical_keystore_root() -> PathBuf {
+    let raw = capi_keystore_dir();
+    let lock = keystore_root_cache();
+    if let Some((cached_raw, cached_canon)) = lock.read().unwrap().as_ref() {
+        if *cached_raw == raw {
+            return cached_canon.clone();
+        }
+    }
+    let canon = resolve_canonical_host(&raw);
+    *lock.write().unwrap() = Some((raw, canon.clone()));
+    canon
+}
+
+fn cache_insert(key: String, host: PathBuf, ks_root: PathBuf) {
+    let mut cache = path_cache().write().unwrap();
+    if cache.len() >= MAX_PATH_CACHE_ENTRIES && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, (host, ks_root));
+}
+
+pub(crate) fn invalidate_path_cache() {
+    path_cache().write().unwrap_or_else(|e| e.into_inner()).clear();
+    *keystore_root_cache().write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 pub fn add_mount(win_prefix: &str, host: &Path) {
@@ -548,8 +581,46 @@ pub fn absolute(p: &str) -> String {
     normalize(&full)
 }
 
+fn is_case_insensitive_mount(base: &Path) -> bool {
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        static CACHE: OnceLock<RwLock<HashMap<PathBuf, bool>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        if let Some(&insensitive) = cache.read().unwrap().get(base) {
+            return insensitive;
+        }
+        let Ok(c_dir) = CString::new(base.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let val = unsafe { libc::pathconf(c_dir.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+        if val < 0 {
+            return false;
+        }
+        let insensitive = val == 0;
+        let mut w = cache.write().unwrap();
+        if w.len() >= 256 && !w.contains_key(base) {
+            w.clear();
+        }
+        w.insert(base.to_path_buf(), insensitive);
+        insensitive
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = base;
+        false
+    }
+}
+
 fn ci_resolve(base: &Path, rest: &[&str]) -> PathBuf {
     let mut cur = base.to_path_buf();
+    if is_case_insensitive_mount(base) {
+        for c in rest {
+            cur.push(c);
+        }
+        return cur;
+    }
     for (i, comp) in rest.iter().enumerate() {
         let direct = cur.join(comp);
         if direct.exists() {
@@ -583,22 +654,26 @@ pub fn capi_keystore_dir() -> PathBuf {
     default_translator_root().join(".capi-keystore")
 }
 
-/// True if `host` (canonically or via its canonical parent) refers to the
-/// host-private CAPI keystore directory or anything inside it.
-pub fn is_host_private_keystore_path(host: &Path) -> bool {
-    let ks_root = resolve_canonical_host(&capi_keystore_dir());
+fn is_host_private_keystore_path_with_root(host: &Path, ks_root: &Path) -> bool {
     let canon = resolve_canonical_host(host);
-    if path_eq_or_under_ci(&canon, &ks_root) {
+    if path_eq_or_under_ci(&canon, ks_root) {
         return true;
     }
     let parent_join = resolve_parent_canonical_host(host);
-    path_eq_or_under_ci(&parent_join, &ks_root)
+    path_eq_or_under_ci(&parent_join, ks_root)
+}
+
+/// True if `host` (canonically or via its canonical parent) refers to the
+/// host-private CAPI keystore directory or anything inside it.
+pub fn is_host_private_keystore_path(host: &Path) -> bool {
+    let ks_root = cached_canonical_keystore_root();
+    is_host_private_keystore_path_with_root(host, &ks_root)
 }
 
 /// True if `host` is an ancestor directory of the host-private CAPI keystore
 /// (so a recursive traversal/copy rooted at `host` would descend into it).
 pub fn is_host_private_keystore_ancestor(host: &Path) -> bool {
-    let ks_root = resolve_canonical_host(&capi_keystore_dir());
+    let ks_root = cached_canonical_keystore_root();
     let canon = resolve_canonical_host(host);
     if path_is_ancestor_of_ci(&canon, &ks_root) {
         return true;
@@ -618,11 +693,15 @@ pub fn to_host(win: &str) -> Option<PathBuf> {
         return None;
     }
     let up = full.to_ascii_uppercase();
-    if let Some(cached) = path_cache().read().unwrap().get(&up) {
-        if is_host_private_keystore_path(cached) {
+    if let Some((cached, checked_ks)) = path_cache().read().unwrap().get(&up).cloned() {
+        let ks_root = cached_canonical_keystore_root();
+        if checked_ks == ks_root {
+            return Some(cached);
+        }
+        if is_host_private_keystore_path_with_root(&cached, &ks_root) {
             return None;
         }
-        return Some(cached.clone());
+        return Some(cached);
     }
     let mounts = MOUNTS.read().unwrap();
     for m in mounts.iter() {
@@ -637,19 +716,21 @@ pub fn to_host(win: &str) -> Option<PathBuf> {
             let direct = comps.iter().fold(m.host.clone(), |acc, c| acc.join(c));
             if direct.exists() {
                 drop(mounts);
-                if is_host_private_keystore_path(&direct) {
+                let ks_root = cached_canonical_keystore_root();
+                if is_host_private_keystore_path_with_root(&direct, &ks_root) {
                     return None;
                 }
-                path_cache().write().unwrap().insert(up, direct.clone());
+                cache_insert(up, direct.clone(), ks_root);
                 return Some(direct);
             }
             let resolved = ci_resolve(&m.host, &comps);
             drop(mounts);
-            if is_host_private_keystore_path(&resolved) {
+            let ks_root = cached_canonical_keystore_root();
+            if is_host_private_keystore_path_with_root(&resolved, &ks_root) {
                 return None;
             }
             if resolved.exists() {
-                path_cache().write().unwrap().insert(up, resolved.clone());
+                cache_insert(up, resolved.clone(), ks_root);
             }
             return Some(resolved);
         }
@@ -1082,7 +1163,7 @@ pub fn is_protected_host_remove_or_rename(host: &Path) -> bool {
     }
     let canon = resolve_canonical_host(host);
     let parent_join = resolve_parent_canonical_host(host);
-    let ks_root = resolve_canonical_host(&capi_keystore_dir());
+    let ks_root = cached_canonical_keystore_root();
     for cand in [&canon, &parent_join] {
         if path_is_ancestor_of_ci(cand, &ks_root) {
             return true;

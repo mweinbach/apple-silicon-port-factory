@@ -342,6 +342,28 @@ static HAS_WRITE_WATCH_PAGES: std::sync::atomic::AtomicBool = std::sync::atomic:
 /// protections on 16 KiB host pages), so kernel I/O paths know to check whether
 /// destination staging is needed to avoid `EFAULT`.
 static HAS_IO_RESTRICTED_PAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set once `VirtualProtect` (or the fault-handler fallback) touches a host page not
+/// owned by `VM` (e.g. a Darwin `malloc` page), so `heap.rs` can skip `mach_vm_region_recurse`
+/// when `malloc_size` already proves a live host allocation.
+static HAS_PROTECTED_HOST_MALLOC_PAGES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Set once any `MEM_IMAGE` range is marked non-committed, `PAGE_NOACCESS`, `PAGE_GUARD`,
+/// or removed, disabling the lock-free `IMAGE_RANGES` fast path in `is_speculative_read_safe`.
+static HAS_NOACCESS_IN_IMAGE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+const MAX_IMAGE_RANGES: usize = 256;
+static IMAGE_RANGES: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize);
+    MAX_IMAGE_RANGES] =
+    [const { (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)) };
+        MAX_IMAGE_RANGES];
+static IMAGE_RANGE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+pub(crate) fn has_protected_host_malloc_pages() -> bool {
+    HAS_PROTECTED_HOST_MALLOC_PAGES.load(std::sync::atomic::Ordering::Acquire)
+}
 
 impl VmState {
     fn alloc_containing(&self, addr: usize) -> Option<(usize, Alloc)> {
@@ -420,9 +442,22 @@ impl VmState {
             }
         }
     }
+    fn overlaps_image(&self, start: usize, end: usize) -> bool {
+        if self.alloc_containing(start).is_some_and(|(_, a)| a.kind == MEM_IMAGE) {
+            return true;
+        }
+        start < end && self.allocs.range(start..end).any(|(_, a)| a.kind == MEM_IMAGE)
+    }
     fn set_range(&mut self, start: usize, end: usize, state: u32, prot: u32) {
-        if state == MEM_COMMIT && ((prot & 0xFF) == PAGE_NOACCESS || (prot & PAGE_GUARD) != 0) {
-            HAS_NOACCESS_PAGES.store(true, std::sync::atomic::Ordering::Release);
+        if state != MEM_COMMIT || (prot & 0xFF) == PAGE_NOACCESS || (prot & PAGE_GUARD) != 0 {
+            if state == MEM_COMMIT {
+                HAS_NOACCESS_PAGES.store(true, std::sync::atomic::Ordering::Release);
+            }
+            if !HAS_NOACCESS_IN_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
+                && self.overlaps_image(start, end)
+            {
+                HAS_NOACCESS_IN_IMAGE.store(true, std::sync::atomic::Ordering::Release);
+            }
         }
         self.split(start);
         self.split(end);
@@ -433,6 +468,17 @@ impl VmState {
         self.segs.insert(start, Seg { end, state, prot });
     }
     fn remove_range(&mut self, start: usize, end: usize) {
+        if start < end && !HAS_NOACCESS_IN_IMAGE.load(std::sync::atomic::Ordering::Relaxed) {
+            let count = IMAGE_RANGE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+            for slot in &IMAGE_RANGES[..count] {
+                let lo = slot.0.load(std::sync::atomic::Ordering::Relaxed);
+                let hi = slot.1.load(std::sync::atomic::Ordering::Relaxed);
+                if start < hi && lo < end {
+                    HAS_NOACCESS_IN_IMAGE.store(true, std::sync::atomic::Ordering::Release);
+                    break;
+                }
+            }
+        }
         self.split(start);
         self.split(end);
         let keys: Vec<usize> = self.segs.range(start..end).map(|(k, _)| *k).collect();
@@ -823,6 +869,37 @@ pub fn needs_io_write_staging(addr: usize, len: usize) -> bool {
     let vm = vm_lock();
     let mut hp = start_hp;
     while hp < end_hp {
+        let hp_end = hp + HOST_PAGE;
+        if let Some((_, seg)) = vm.segs.range(..=hp).next_back().filter(|(_, s)| s.end > hp) {
+            if seg.end >= hp_end {
+                let seg_aligned_end = seg.end & !(HOST_PAGE - 1);
+                if seg.state != MEM_COMMIT
+                    || !is_writable_prot(seg.prot)
+                    || (seg.prot & PAGE_GUARD) != 0
+                {
+                    hp = seg_aligned_end;
+                    continue;
+                }
+                if let Some((b, a)) = vm.alloc_containing(hp) {
+                    if !a.write_watch {
+                        let alloc_aligned_end = b.saturating_add(a.size) & !(HOST_PAGE - 1);
+                        let skip_to = seg_aligned_end.min(alloc_aligned_end);
+                        if skip_to >= hp_end {
+                            hp = skip_to;
+                            continue;
+                        }
+                    }
+                }
+            }
+        } else {
+            let Some((&next_start, _)) = vm.segs.range(hp + 1..).next() else {
+                return false;
+            };
+            if next_start >= hp_end {
+                hp = next_start & !(HOST_PAGE - 1);
+                continue;
+            }
+        }
         let is_dirty = vm.write_watch_dirty.contains(&hp);
         let mut has_writable_in_range = false;
         let mut has_clean_ww = false;
@@ -1043,6 +1120,23 @@ pub fn needs_io_read_staging(addr: usize, len: usize) -> bool {
     let vm = vm_lock();
     let mut hp = start_hp;
     while hp < end_hp {
+        let hp_end = hp + HOST_PAGE;
+        if let Some((_, seg)) = vm.segs.range(..=hp).next_back().filter(|(_, s)| s.end > hp) {
+            if seg.end >= hp_end {
+                // A uniform segment covering complete host pages is either wholly readable
+                // (no protected sibling) or wholly protected/uncommitted (no readable subpage).
+                hp = seg.end & !(HOST_PAGE - 1);
+                continue;
+            }
+        } else {
+            let Some((&next_start, _)) = vm.segs.range(hp + 1..).next() else {
+                return false;
+            };
+            if next_start >= hp_end {
+                hp = next_start & !(HOST_PAGE - 1);
+                continue;
+            }
+        }
         if vm.has_protected_subpage(hp, None) {
             let mut sub = hp;
             while sub < hp + HOST_PAGE {
@@ -1412,6 +1506,16 @@ fn register_image_view(base: usize, size: usize, ranges: &[(usize, usize, u32)],
     for &(s, e, p) in ranges {
         vm.set_range(s, e, MEM_COMMIT, p);
     }
+    if size > 0 && !HAS_NOACCESS_IN_IMAGE.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Some(end) = base.checked_add(size) {
+            let idx = IMAGE_RANGE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+            if idx < MAX_IMAGE_RANGES {
+                IMAGE_RANGES[idx].0.store(base, std::sync::atomic::Ordering::Relaxed);
+                IMAGE_RANGES[idx].1.store(end, std::sync::atomic::Ordering::Relaxed);
+                IMAGE_RANGE_COUNT.store(idx + 1, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
 }
 
 /// Identity of the PE containing the entire span. Static COM tables can
@@ -1496,21 +1600,42 @@ pub fn is_speculative_read_safe(addr: usize, len: usize) -> bool {
         return false;
     };
     let hstart = addr & !(HOST_PAGE - 1);
-    let hend = (end + HOST_PAGE - 1) & !(HOST_PAGE - 1);
+    let Some(hend) = end.checked_add(HOST_PAGE - 1).map(|v| v & !(HOST_PAGE - 1)) else {
+        return false;
+    };
+    if !HAS_NOACCESS_IN_IMAGE.load(std::sync::atomic::Ordering::Acquire) {
+        let count = IMAGE_RANGE_COUNT.load(std::sync::atomic::Ordering::Acquire);
+        for slot in &IMAGE_RANGES[..count] {
+            let lo = slot.0.load(std::sync::atomic::Ordering::Relaxed);
+            let hi = slot.1.load(std::sync::atomic::Ordering::Relaxed);
+            if hstart >= lo && hend <= hi {
+                return true;
+            }
+        }
+    }
     let vm = vm_lock();
     let mut sub = hstart;
     while sub < hend {
-        if let Some((&_s, seg)) = vm.segs.range(..=sub).next_back() {
-            if sub < seg.end {
-                if seg.state != MEM_COMMIT
-                    || (seg.prot & 0xFF) == PAGE_NOACCESS
-                    || (seg.prot & PAGE_GUARD) != 0
-                {
-                    return false;
-                }
+        if let Some((_, seg)) = vm.segs.range(..=sub).next_back().filter(|(_, s)| sub < s.end) {
+            if seg.state != MEM_COMMIT
+                || (seg.prot & 0xFF) == PAGE_NOACCESS
+                || (seg.prot & PAGE_GUARD) != 0
+            {
+                return false;
             }
+            let Some(next) = seg.end.checked_next_multiple_of(PAGE) else {
+                return true;
+            };
+            sub = next.max(sub + PAGE);
+        } else {
+            let Some((&next_start, _)) = vm.segs.range(sub + 1..hend).next() else {
+                return true;
+            };
+            let Some(next) = next_start.checked_next_multiple_of(PAGE) else {
+                return true;
+            };
+            sub = next.max(sub + PAGE);
         }
-        sub += PAGE;
     }
     true
 }
@@ -3170,6 +3295,15 @@ unsafe fn virtual_protect_detailed(
         {
             note_hpage_prot_change(start, end);
         }
+        if tracked.is_none() {
+            HAS_PROTECTED_HOST_MALLOC_PAGES.store(true, std::sync::atomic::Ordering::Release);
+        } else if tracked.is_some_and(|(_, a)| a.kind == MEM_IMAGE)
+            && ((prot & 0xFF) == PAGE_NOACCESS
+                || (prot & PAGE_GUARD) != 0
+                || deferred_noaccess_sibling)
+        {
+            HAS_NOACCESS_IN_IMAGE.store(true, std::sync::atomic::Ordering::Release);
+        }
         // Keep `host_mprotect` serialized under `VM` so concurrent VirtualProtect calls
         // on sibling 4 KiB sub-pages within one 16 KiB host page cannot apply out of order.
         let rc = if deferred_noaccess_sibling {
@@ -3222,6 +3356,7 @@ pub unsafe extern "win64" fn VirtualProtect(addr: *mut c_void, size: usize, prot
 /// Ensure the 16 KiB host page containing `addr` has at least `PROT_READ`
 /// (fallback when a sibling 4 KiB sub-page is permanently `PAGE_NOACCESS`).
 pub unsafe fn ensure_host_page_readable(addr: usize) {
+    HAS_PROTECTED_HOST_MALLOC_PAGES.store(true, std::sync::atomic::Ordering::Release);
     let _ = host_mprotect(addr, PAGE, libc::PROT_READ);
 }
 

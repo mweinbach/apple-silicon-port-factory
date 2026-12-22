@@ -2,10 +2,25 @@
 
 use crate::kernel32::memory::inaccessible;
 
+#[inline]
+unsafe fn on_current_stack(address: usize, size: usize) -> bool {
+    let teb = crate::teb::current_raw();
+    if teb.is_null() {
+        return false;
+    }
+    let base: usize = crate::teb::field(teb, crate::teb::off::STACK_BASE);
+    let limit: usize = crate::teb::field(teb, crate::teb::off::STACK_LIMIT);
+    limit != 0
+        && address >= limit
+        && address < base
+        && address.checked_add(size).is_some_and(|end| end <= base)
+}
+
 pub(crate) unsafe fn valid(address: usize, size: usize, write: bool) -> bool {
     address > u16::MAX as usize
         && inaccessible(address, size, write).is_none()
-        && !crate::heap::size(address as *mut _).is_some_and(|limit| size > limit)
+        && (on_current_stack(address, size)
+            || !crate::heap::size(address as *mut _).is_some_and(|limit| size > limit))
 }
 
 /// Capture an unaligned guest string before dispatching a callback. Probe each guest

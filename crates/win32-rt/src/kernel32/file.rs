@@ -71,6 +71,8 @@ const OPEN_EXISTING: u32 = 3;
 const OPEN_ALWAYS: u32 = 4;
 const TRUNCATE_EXISTING: u32 = 5;
 
+const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
 const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
@@ -1287,6 +1289,15 @@ fn create_file_inner(name: &str, access: u32, share: u32, disposition: u32, flag
     if mutating && path::is_protected_fd(f.as_raw_fd()) {
         return Err(err::ERROR_ACCESS_DENIED);
     }
+    #[cfg(target_vendor = "apple")]
+    {
+        if flags & FILE_FLAG_NO_BUFFERING != 0 {
+            let _ = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1 as libc::c_int) };
+        }
+        if flags & FILE_FLAG_RANDOM_ACCESS != 0 {
+            let _ = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_RDAHEAD, 0 as libc::c_int) };
+        }
+    }
     let truncate = exists && matches!(disposition, CREATE_ALWAYS | TRUNCATE_EXISTING);
     let mut share_access = access;
     if truncate {
@@ -1977,10 +1988,12 @@ unsafe fn transfer_console_file(
 }
 
 pub unsafe extern "win64" fn ReadFile(h: HANDLE, buf: *mut c_void, n: u32, read: *mut u32, ov: *mut OVERLAPPED) -> BOOL {
-    if let Some(r) = crate::misc::hid::read_file(h, buf, n, read, ov) {
-        return r;
-    }
     let file = get_file(h);
+    if file.is_none() {
+        if let Some(r) = crate::misc::hid::read_file(h, buf, n, read, ov) {
+            return r;
+        }
+    }
     if let Some(f) = file.as_ref().filter(|f| f.kind == FileKind::Console) {
         return transfer_console_file(f, true, buf.cast(), n, read, ov);
     }
@@ -2239,10 +2252,12 @@ fn read_full_at(f: &File, buf: &mut [u8], mut off: u64) -> std::io::Result<usize
 }
 
 pub unsafe extern "win64" fn WriteFile(h: HANDLE, buf: *const c_void, n: u32, written: *mut u32, ov: *mut OVERLAPPED) -> BOOL {
-    if let Some(r) = crate::misc::hid::write_file(h, buf, n, written, ov) {
-        return r;
-    }
     let file = get_file(h);
+    if file.is_none() {
+        if let Some(r) = crate::misc::hid::write_file(h, buf, n, written, ov) {
+            return r;
+        }
+    }
     if let Some(f) = file.as_ref().filter(|f| f.kind == FileKind::Console) {
         return transfer_console_file(f, false, buf.cast_mut().cast(), n, written, ov);
     }
@@ -4569,6 +4584,56 @@ impl IoCompletionPort {
         out
     }
 
+    fn try_pop_one(&self) -> Option<IocpPacket<usize>> {
+        let mut q = self.queue.lock().unwrap();
+        let entry = q.pop_front()?;
+        let more = !q.is_empty();
+        drop(q);
+        if more {
+            self.ready
+                .set_with_context(crate::wait_trace::SignalContext::file_io(self.ready.obj_id()));
+        }
+        Some(match entry {
+            PortEntry::Packet(pkt) => pkt,
+            PortEntry::DispatcherWake(_) => IocpPacket {
+                bytes: 0, key: 0, overlapped: 0, internal_status: 0,
+            },
+        })
+    }
+
+    fn dequeue_one(&self, timeout_ms: u32) -> Option<IocpPacket<usize>> {
+        if let Some(pkt) = self.try_pop_one() {
+            return Some(pkt);
+        }
+        if timeout_ms == 0 {
+            return None;
+        }
+        let deadline = (timeout_ms != INFINITE)
+            .then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
+        let ready_obj: Arc<dyn KObject> = Arc::clone(&self.ready) as Arc<dyn KObject>;
+        loop {
+            let remaining = match deadline {
+                None => None,
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return None;
+                    }
+                    Some(dl - now)
+                }
+            };
+            match handles::wait_for_duration(std::slice::from_ref(&ready_obj), false, remaining, false) {
+                handles::WaitResult::Timeout => return self.try_pop_one(),
+                handles::WaitResult::Object(_) => {
+                    if let Some(pkt) = self.try_pop_one() {
+                        return Some(pkt);
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
     fn dequeue_up_to(&self, max: usize, timeout_ms: u32, alertable: bool) -> IocpDequeue {
         let timeout = (timeout_ms != INFINITE).then(|| Duration::from_millis(timeout_ms as u64));
         self.dequeue_up_to_duration(max, timeout, alertable)
@@ -5051,11 +5116,7 @@ pub unsafe extern "win64" fn GetQueuedCompletionStatus(
         set_err(err::ERROR_INVALID_HANDLE);
         return FALSE;
     };
-    let mut got = match iocp.dequeue_up_to(1, timeout_ms, false) {
-        IocpDequeue::Packets(v) => v,
-        IocpDequeue::Timeout | IocpDequeue::IoCompletion => Vec::new(),
-    };
-    if let Some(pkt) = got.pop() {
+    if let Some(pkt) = iocp.dequeue_one(timeout_ms) {
         if !bytes.is_null() {
             std::ptr::write_unaligned(bytes, pkt.bytes as u32);
         }
@@ -5220,6 +5281,7 @@ pub unsafe extern "win64" fn CreateSymbolicLinkW(link: LPCWSTR, target: LPCWSTR,
     match std::os::unix::fs::symlink(&t, &l) {
         Ok(()) => {
             attrs::remember_link(&l, flags & 1 != 0);
+            path::invalidate_path_cache();
             1
         }
         Err(x) => {
