@@ -83,36 +83,70 @@ pub fn hash128(data: &[u8]) -> u128 {
 }
 
 /// Incremental key builder: feeds length-prefixed fields so field boundaries are unambiguous.
-#[derive(Default, Clone)]
+/// Keeps a 512-byte inline stack buffer to avoid heap allocation on typical shader/PSO keys,
+/// spilling to a `Vec<u8>` only for larger payloads while staying bit-identical to `hash128`.
+#[derive(Clone)]
 pub struct KeyHasher {
-    buf: Vec<u8>,
+    inline: [u8; 512],
+    inline_len: usize,
+    spill: Option<Vec<u8>>,
+}
+
+impl Default for KeyHasher {
+    #[inline]
+    fn default() -> Self {
+        Self { inline: [0u8; 512], inline_len: 0, spill: None }
+    }
 }
 
 impl KeyHasher {
+    #[inline]
     pub fn new(domain: &str) -> Self {
         let mut k = Self::default();
         k.bytes(domain.as_bytes());
         k
     }
+    #[inline]
+    fn push_raw(&mut self, data: &[u8]) {
+        if let Some(ref mut v) = self.spill {
+            v.extend_from_slice(data);
+        } else if self.inline_len + data.len() <= self.inline.len() {
+            self.inline[self.inline_len..self.inline_len + data.len()].copy_from_slice(data);
+            self.inline_len += data.len();
+        } else {
+            let mut v = Vec::with_capacity((self.inline_len + data.len()).next_power_of_two());
+            v.extend_from_slice(&self.inline[..self.inline_len]);
+            v.extend_from_slice(data);
+            self.spill = Some(v);
+        }
+    }
+    #[inline]
     pub fn bytes(&mut self, b: &[u8]) -> &mut Self {
-        self.buf.extend_from_slice(&(b.len() as u64).to_le_bytes());
-        self.buf.extend_from_slice(b);
+        self.push_raw(&(b.len() as u64).to_le_bytes());
+        self.push_raw(b);
         self
     }
+    #[inline]
     pub fn u32(&mut self, v: u32) -> &mut Self {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.push_raw(&v.to_le_bytes());
         self
     }
+    #[inline]
     pub fn u64(&mut self, v: u64) -> &mut Self {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.push_raw(&v.to_le_bytes());
         self
     }
+    #[inline]
     pub fn u128(&mut self, v: u128) -> &mut Self {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.push_raw(&v.to_le_bytes());
         self
     }
+    #[inline]
     pub fn finish(&self) -> u128 {
-        hash128(&self.buf)
+        match &self.spill {
+            Some(v) => hash128(v),
+            None => hash128(&self.inline[..self.inline_len]),
+        }
     }
 }
 

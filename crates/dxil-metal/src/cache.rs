@@ -696,7 +696,7 @@ impl ShaderCache {
         }
         let fb_key = fallback_key.unwrap_or(key);
         if let Some(fb_path) = self.fallback_entry_path(fb_key) {
-            if let Some(mut s) = self.read_disk(&fb_path, |b| decode_entry(b, fb_key)) {
+            if let Some((mut s, raw)) = self.read_disk(&fb_path, |b| Ok((decode_entry(b, fb_key)?, b.to_vec()))) {
                 self.counters.disk_hits.fetch_add(1, Relaxed);
                 if fb_key != key {
                     s.key = key;
@@ -705,7 +705,7 @@ impl ShaderCache {
                     if primary != &fb_path && !primary.exists() {
                         if fb_key != key {
                             let _ = write_atomic(primary, &encode_entry(&s));
-                        } else if let Ok(raw) = std::fs::read(&fb_path) {
+                        } else {
                             let _ = write_atomic(primary, &raw);
                         }
                     }
@@ -783,9 +783,15 @@ fn is_deterministic(e: &Error) -> bool {
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().unwrap();
-    std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".tmp-{}-{}", std::process::id(), SEQ.fetch_add(1, Relaxed)));
-    std::fs::write(&tmp, bytes)?;
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(&tmp, bytes)?;
+        } else {
+            return Err(e);
+        }
+    }
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
@@ -960,7 +966,12 @@ impl ShaderPipeline {
         match BackendKind::from_env() {
             Some(kind) => Self::with_backend(config, kind),
             None if build_disabled() => Self::with_backend(config, BackendKind::CacheOnly),
-            None if crate::helper::find_helper().is_some() => {
+            // Under `native` policy translation is pure Rust and `metal` already runs
+            // out-of-process; running in-process avoids spawning helper workers (each
+            // repeating toolchain discovery) and keeps `MslReuse` available.
+            None if CompilerPolicy::from_env().ok() != Some(CompilerPolicy::Native)
+                && crate::helper::find_helper().is_some() =>
+            {
                 Self::with_backend(config.clone(), BackendKind::Helper).or_else(|e| {
                     log::warn!(target: "shaders", "{e}; converting in-process");
                     Self::open_inprocess_or_cache_only(config)
@@ -1270,6 +1281,17 @@ impl ShaderPipeline {
                 Backend::CacheOnly => Err(Error::Load("cannot build a shader in cache-only mode".into())),
             })
         };
+        if let Some(hit) = self.cache.memory.read().unwrap().get(&key).cloned() {
+            self.cache.counters.memory_hits.fetch_add(1, Relaxed);
+            if !self.policy.accepts(hit.producer) {
+                return Err(Error::Io(format!("shader {key:032x} was built by {}, incompatible with {}",
+                    hit.producer.as_str(), self.policy.as_str())));
+            }
+            return match req.expected_stage {
+                Some(want) if want != hit.stage => Err(Error::StageMismatch { expected: want, actual: hit.stage }),
+                _ => Ok(hit),
+            };
+        }
         let s = match &self.backend {
             Backend::InProcess(_) | Backend::Helper(_) =>
                 self.cache.get_or_build(key, fb_key, build),
@@ -1282,7 +1304,10 @@ impl ShaderPipeline {
             return Err(Error::Io(format!("shader {key:032x} was built by {}, incompatible with {}",
                 s.producer.as_str(), self.policy.as_str())));
         }
-        provenance::check(req.dxil, &s)?;
+        if let Err(e) = provenance::check(req.dxil, &s) {
+            self.cache.memory.write().unwrap().remove(&key);
+            return Err(e);
+        }
         match req.expected_stage {
             Some(want) if want != s.stage => Err(Error::StageMismatch { expected: want, actual: s.stage }),
             _ => Ok(s),

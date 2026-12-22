@@ -714,6 +714,9 @@ struct FlushCore {
     /// Staged archive whose Metal serialization succeeded but whose durable publication
     /// (rename / `.idx` write / verification) has not yet completed; retried on the next `flush`.
     pending_flush: Mutex<Option<PendingFlush>>,
+    /// Serializes `flush_inner` so `compile_lock` can be released during disk
+    /// publication and compaction. Lock order: `flush_lock -> compile_lock -> serializer`.
+    flush_lock: Mutex<()>,
     compile_lock: RwLock<()>,
     /// Pre-existing archive shards loaded at open (only demonstrably covered indexed shards may
     /// be deleted after a durably published & verified replacement).
@@ -1449,6 +1452,7 @@ impl PipelineCache {
             serializer_keys: Mutex::new(HashSet::new()),
             serializer_has_unkeyed: AtomicBool::new(false),
             pending_flush: Mutex::new(None),
+            flush_lock: Mutex::new(()),
             compile_lock: RwLock::new(()),
             loaded_shards: Mutex::new(loaded_shards),
             initial_indexed_keys,
@@ -2381,26 +2385,34 @@ impl FlushCore {
         {
             return Ok(None);
         }
-        let _compile_guard = self.compile_lock.write().unwrap();
-        let mut ser_slot = self.serializer.lock().unwrap();
+        let _flush_guard = self.flush_lock.lock().unwrap();
         // Metal retains and deduplicates descriptors across script writes. Keep
         // this serializer for the entire export and publish its latest snapshot.
         if let Some(export) = export_dir() {
-            if self.dirty.load(Ordering::Acquire) {
-                let ser = ser_slot
-                    .as_ref()
-                    .ok_or_else(|| Error::Metal("no descriptor serializer".into()))?;
-                let script = guarded("serializeAsPipelinesScript", || {
-                    ser.0.serializeAsPipelinesScriptWithError()
-                })?
-                .map_err(|e| ns_err("serializeAsPipelinesScript", &e))?;
+            let script = {
+                let _compile_guard = self.compile_lock.write().unwrap();
+                let ser_slot = self.serializer.lock().unwrap();
+                if self.dirty.load(Ordering::Acquire) {
+                    let ser = ser_slot
+                        .as_ref()
+                        .ok_or_else(|| Error::Metal("no descriptor serializer".into()))?;
+                    let script = guarded("serializeAsPipelinesScript", || {
+                        ser.0.serializeAsPipelinesScriptWithError()
+                    })?
+                    .map_err(|e| ns_err("serializeAsPipelinesScript", &e))?;
+                    self.serializer_keys.lock().unwrap().clear();
+                    self.serializer_has_unkeyed.store(false, Ordering::Release);
+                    self.dirty.store(false, Ordering::Release);
+                    self.compiles_since_flush.store(0, Ordering::Relaxed);
+                    Some(script)
+                } else {
+                    None
+                }
+            };
+            if let Some(script) = script {
                 let file = export.join("pipelines.mtl4-json");
                 crate::cache::write_atomic(&file, &script.to_vec())
                     .map_err(|e| Error::Io(format!("{}: {e}", file.display())))?;
-                self.serializer_keys.lock().unwrap().clear();
-                self.serializer_has_unkeyed.store(false, Ordering::Release);
-                self.dirty.store(false, Ordering::Release);
-                self.compiles_since_flush.store(0, Ordering::Release);
             }
             return Ok(None);
         }
@@ -2433,7 +2445,11 @@ impl FlushCore {
 
         // Phase B: Serialize and publish any newly compiled pipelines currently in `serializer`.
         let mut skipped_redundant_compaction = false;
-        if let Some(ser) = ser_slot.as_ref() {
+        let phase_b_pf: Option<PendingFlush> = {
+            let _compile_guard = self.compile_lock.write().unwrap();
+            let ser_slot = self.serializer.lock().unwrap();
+            let mut out_pf = None;
+            if let Some(ser) = ser_slot.as_ref() {
             if self.dirty.load(Ordering::Acquire) {
                 let keys_snapshot: Vec<(u8, u128)> =
                     self.serializer_keys.lock().unwrap().iter().copied().collect();
@@ -2470,7 +2486,7 @@ impl FlushCore {
                 }
 
                 if !skipped_redundant_compaction && self.dirty.load(Ordering::Acquire) {
-                    let mut pf = objc2::rc::autoreleasepool(|_| -> Result<PendingFlush, Error> {
+                    let pf = objc2::rc::autoreleasepool(|_| -> Result<PendingFlush, Error> {
                         #[cfg(test)]
                         if self.take_fail_point(FlushFailPoint::Serialize) {
                             return Err(Error::Metal("pso cache: injected serialize failure".into()));
@@ -2517,8 +2533,14 @@ impl FlushCore {
                             tmp_guard: Some(tmp_guard),
                         })
                     })?;
-
-                    match self.publish_staged_archive(dir, &mut pf, is_compacting) {
+                    out_pf = Some(pf);
+                }
+            }
+            }
+            out_pf
+        };
+        if let Some(mut pf) = phase_b_pf {
+            match self.publish_staged_archive(dir, &mut pf, is_compacting) {
                         Ok(Some((dst, verified_keys))) => {
                             let written_key_count = verified_keys.len();
                             if is_compacting {
@@ -2544,8 +2566,6 @@ impl FlushCore {
                             return Err(e);
                         }
                     }
-                }
-            }
         }
 
         // Phase C: If compaction published replacement(s) (or discarded a concurrent redundant
@@ -2581,6 +2601,8 @@ impl FlushCore {
             && (!reset_only_if_wrote || wrote.is_some())
         {
             objc2::rc::autoreleasepool(|_| {
+                let _compile_guard = self.compile_lock.write().unwrap();
+                let mut ser_slot = self.serializer.lock().unwrap();
                 match create_compiler_and_serializer(&self.device, true) {
                     Ok((new_compiler, new_ser)) => {
                         let mut comp_slot = self.compiler.write().unwrap();

@@ -5,8 +5,12 @@
 struct PfTessWindow {
     uint at, first, end;
     uint vertices, primitives;
-    threadgroup float3* coords;
+    threadgroup metal::packed_float3* coords;
     threadgroup uchar* indices;
+
+    bool done() thread const {
+        return at >= end;
+    }
 
     bool skip(uint n) thread {
         if (at + n > first && at < end) return false;
@@ -20,8 +24,8 @@ struct PfTessWindow {
     }
     uchar vertexAt(float3 p) thread {
         for (uint i = vertices; i > 0u && i + 6u > vertices; --i)
-            if (metal::all(coords[i - 1u] == p)) return uchar(i - 1u);
-        coords[vertices] = p;
+            if (metal::all(float3(coords[i - 1u]) == p)) return uchar(i - 1u);
+        coords[vertices] = metal::packed_float3(p);
         return uchar(vertices++);
     }
     void pt(float3 a) thread {

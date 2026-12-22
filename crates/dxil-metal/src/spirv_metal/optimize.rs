@@ -137,6 +137,7 @@ fn revalidate(module: &Module, caps: Capabilities, pass: &str) -> Result<ModuleI
 
 pub(super) fn optimize(
     module: &mut Module,
+    mut info: ModuleInfo,
     caps: Capabilities,
     keep: KeepUnused,
 ) -> Result<(ModuleInfo, OptimizationReport), Error> {
@@ -170,10 +171,16 @@ pub(super) fn optimize(
             .retain(|h, _| matches!(f.expressions[*h], Expression::GlobalVariable(_)));
     }
     compact(module, keep);
-    let mut info = revalidate(module, caps, "branch folding and dead code removal")?;
     report.functions_removed = before.0 - module.functions.len();
     report.globals_removed = before.1 - module.global_variables.len();
     report.expressions_removed = before.2 - expression_count(module);
+    if report.branches_folded > 0
+        || report.functions_removed > 0
+        || report.globals_removed > 0
+        || report.expressions_removed > 0
+    {
+        info = revalidate(module, caps, "branch folding and dead code removal")?;
+    }
 
     // The writer propagates global image types into callees. Leave a type
     // alone if any function takes it explicitly, since changing just the

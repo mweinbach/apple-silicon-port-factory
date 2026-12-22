@@ -307,13 +307,17 @@ impl TessellationPipelineData {
             let eval_lib = exact_library(dev, &src.eval_cs_compiled)?;
             let probe_draw = self.iface.draw(1, 1).map_err(|e| e.to_string())?;
             let cache = mc_pipe::pso_cache()?;
+            let fs_lib = if src.rt.rasterizer_discard {
+                None
+            } else {
+                Some(exact_library(dev, &fs_prog)?)
+            };
             build_tess_fetch_render_pso(
-                dev,
                 cache,
                 None,
                 &eval_lib,
                 &fetch_fn.name,
-                Some(&fs_prog),
+                fs_lib.as_ref().map(|l| (&*fs_prog, l)),
                 &probe_draw,
                 &src.rt,
             )
@@ -563,22 +567,20 @@ fn build_geometry_render_pso(
 
 #[allow(clippy::too_many_arguments)]
 fn build_tess_fetch_render_pso(
-    dev: &Device,
     cache: &PipelineCache,
     rs_key: Option<u128>,
     eval_lib: &Library,
     fetch_fn_name: &str,
-    fs_shader: Option<&CompiledShader>,
+    fs_shader: Option<(&CompiledShader, &Library)>,
     probe_draw: &tessellation::Draw,
     target: &RenderTargetCfg,
 ) -> Result<RenderPipeline, String> {
     let desc = MTL4RenderPipelineDescriptor::new();
     desc.setVertexFunctionDescriptor(Some(&mc_pipe::function_descriptor(eval_lib, fetch_fn_name)));
-    if let Some(f) = fs_shader {
+    if let Some((f, fs_lib)) = fs_shader {
         if !target.rasterizer_discard {
-            let fs_lib = exact_library(dev, f)?;
             desc.setFragmentFunctionDescriptor(Some(&mc_pipe::function_descriptor(
-                &fs_lib,
+                fs_lib,
                 &f.function_name,
             )));
         }
@@ -632,7 +634,7 @@ pub fn link_geometry(
     } else {
         None
     };
-    let mesh_pso = link_geometry_mesh(cache, recipe, prog, &lib, &functions, target);
+    let mesh_pso = link_geometry_mesh(cache, recipe, prog, &lib, &functions, iface.mesh_pack(), target);
     Ok(LinkedGeometry { expand_pso, render_pso, mesh_pso, iface })
 }
 
@@ -744,19 +746,30 @@ pub fn link_tessellation(
     )
     .map_err(|e| format!("Vulkan tessellation evaluation compute PSO: {e}"))?;
 
+    let fs_lib = match fs_shader {
+        Some(f) if !target.rasterizer_discard => Some(exact_library(dev, f)?),
+        _ => None,
+    };
+    let fs_with_lib = fs_shader.zip(fs_lib.as_ref());
     let rs_key = Some(sub_pipeline_key(recipe, &stage_list, "tess-rs", 0));
     let render_pso = build_tess_fetch_render_pso(
-        dev,
         cache,
         rs_key,
         &eval_lib,
         &fetch_fn.name,
-        fs_shader,
+        fs_with_lib,
         &probe_draw,
         target,
     )?;
-    let mesh =
-        link_tess_mesh(dev, cache, recipe, &stage_list, ec_meta, &eval_lib, fs_shader, target);
+    let mesh = link_tess_mesh(
+        cache,
+        recipe,
+        &stage_list,
+        ec_meta,
+        &eval_lib,
+        fs_with_lib,
+        target,
+    );
 
     Ok((
         vs_pso,

@@ -591,13 +591,21 @@ pub(super) fn emit(s: &Source<'_>, adapted: Adapted) -> Result<(StageInfo, Strin
     }
     // The Metal compiler imports SDK modules only at file scope. These exact
     // includes have already been emitted by the translation unit.
-    let msl = msl
-        .strip_prefix("// language: metal4.0\n#include <metal_stdlib>\n#include <simd/simd.h>\n")
+    let msl = strip_naga_msl_prologue(&msl)
         .ok_or_else(|| unsupported("unexpected Naga Metal prologue"))?;
     Ok((
         facts,
         format!("namespace {namespace} {{\nusing metal::uint3;\n{msl}\n}}\n"),
     ))
+}
+
+fn strip_naga_msl_prologue(msl: &str) -> Option<&str> {
+    msl.strip_prefix("// language: metal4.0\n#include <metal_stdlib>\n#include <simd/simd.h>\n")
+        .or_else(|| {
+            msl.strip_prefix(
+                "// language: metal4.1\n#include <metal_stdlib>\n#include <simd/simd.h>\n",
+            )
+        })
 }
 
 pub(super) fn emit_vulkan(
@@ -726,8 +734,7 @@ pub(super) fn emit_vulkan(
             names.entry_point_names
         )));
     }
-    let stripped = msl_body
-        .strip_prefix("// language: metal4.0\n#include <metal_stdlib>\n#include <simd/simd.h>\n")
+    let stripped = strip_naga_msl_prologue(&msl_body)
         .ok_or_else(|| unsupported("unexpected Naga Metal prologue"))?;
     let ns = format!("pf_{}", crate::vulkan_store::digest(stripped.as_bytes()));
     let msl = format!(

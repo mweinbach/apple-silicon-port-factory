@@ -12,13 +12,19 @@ struct PFDrawInfo {
 static_assert(sizeof(PFDrawInfo) == 40, "draw info ABI");
 
 inline uint pf_index(constant PFDrawInfo& info, ulong index) {
-    uint bytes = info.indexType == 1 ? 2u : 4u;
+    uint shift = info.indexType == 1 ? 1u : 2u;
     // Indirect arguments are GPU data. Never wrap StartIndexLocation or
     // dereference outside the bound index view.
-    if (index >= info.indexBytes / bytes) return 0u;
+    if (index >= (info.indexBytes >> shift)) return 0u;
+    const device uchar* p = info.indices + (index << shift);
+    uint bytes = 1u << shift;
+    if ((ulong(p) & (bytes - 1u)) == 0ul) {
+        return shift == 1u ? uint(*reinterpret_cast<const device ushort*>(p))
+                           : *reinterpret_cast<const device uint*>(p);
+    }
     uint result = 0u;
     for (uint j = 0; j < bytes; ++j)
-        result |= uint(info.indices[index * bytes + j]) << (8u * j);
+        result |= uint(p[j]) << (8u * j);
     return result;
 }
 
@@ -50,23 +56,25 @@ inline void pf_assemble(constant PFDrawInfo& info, uint count, uint first, uint 
                         uint lane, threadgroup uint* bits) {
     uint n = pf_in_bounds(info, count, first);
     uint2 prefix = 0u;
+    // Ping-pong two 2-word slots inside `bits` (sized for 64 lanes) with `simd_ballot`
+    // so each 64-index tile needs 1 barrier instead of a 7-barrier tree reduction.
     for (uint base = 0u; base < n; base += 64u) {
         bool cut = base + lane < n && pf_index(info, ulong(first) + base + lane) == info.cut;
-        bits[lane] = uint(cut) << (lane & 31u);
-        for (uint delta = 16u; delta; delta >>= 1u) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if ((lane & 31u) < delta) bits[lane] |= bits[lane + delta];
-        }
+        uint mask = uint(simd_vote::vote_t(simd_ballot(cut)));
+        uint slot = ((base >> 6u) & 1u) << 1u;
+        if ((lane & 31u) == 0u) bits[slot + (lane >> 5u)] = mask;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (lane == 0u) {
-            info.tiles[base / 64u] = uint4(prefix, bits[0], bits[32]);
-            pf_cuts(prefix, base, bits[0], info.vertices, step);
-            pf_cuts(prefix, base + 32u, bits[32], info.vertices, step);
+            uint lo = bits[slot];
+            uint hi = bits[slot + 1u];
+            info.tiles[base >> 6u] = uint4(prefix, lo, hi);
+            pf_cuts(prefix, base, lo, info.vertices, step);
+            pf_cuts(prefix, base + 32u, hi, info.vertices, step);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     // Out-of-view indices read as zero and cannot introduce a cut.
-    if (lane == 0u) info.tiles[(n + 63u) / 64u] = uint4(prefix, 0u, 0u);
+    if (lane == 0u) info.tiles[(n + 63u) >> 6u] = uint4(prefix, 0u, 0u);
 }
 
 // With restart, each group names a potential last index. Suppress incomplete

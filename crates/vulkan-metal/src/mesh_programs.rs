@@ -8,7 +8,7 @@
 
 use crate::blit::UnpackVertsParams;
 use crate::programs::{
-    configure_raster_target, exact_library, sub_pipeline_key, tess_vs_stage_metadata, RenderTargetCfg,
+    configure_raster_target, sub_pipeline_key, tess_vs_stage_metadata, RenderTargetCfg,
 };
 use dxil_metal::pso_cache::{Library, PipelineCache, RenderPipeline};
 use dxil_metal::pso_manifest::VulkanRecipe;
@@ -18,7 +18,7 @@ use dxil_metal::spirv_metal::vulkan::{
 use dxil_metal::vulkan_shader::program::{Function, FunctionKind};
 use dxil_metal::CompiledShader;
 use metal_core::m41;
-use metal_core::{pipeline as mc_pipe, Device};
+use metal_core::pipeline as mc_pipe;
 use objc2_metal::*;
 use std::sync::OnceLock;
 
@@ -44,34 +44,38 @@ pub fn enabled() -> bool {
 pub struct GeometryMeshDraw {
     pub pull: UnpackVertsParams,
     pub first: u32,
-    pub _pad: u32,
+    pub count: u32,
 }
-
-const ONE: MTLSize = MTLSize { width: 1, height: 1, depth: 1 };
 
 /// PSO cache key of the mesh pipeline inside `prog`, when it has one and rasterizes.
 pub fn geometry_mesh_key(recipe: &VulkanRecipe, prog: &CompiledShader, functions: &[Function], discard: bool) -> Option<u128> {
     (!discard && functions.iter().any(|f| f.kind == FunctionKind::Mesh))
-        .then(|| sub_pipeline_key(recipe, &[prog], "geom-ms", 0))
+        .then(|| sub_pipeline_key(recipe, &[prog], "geom-ms-v2", 0))
 }
 
-/// One geometry invocation per mesh threadgroup. `None` selects the compute expansion:
-/// Metal decides at link time whether the declared output fits its mesh stage.
+/// Packed geometry invocations per mesh threadgroup (`1..=32`). `None` selects the compute
+/// expansion: Metal decides at link time whether the declared output fits its mesh stage.
 pub fn link_geometry_mesh(
     cache: &PipelineCache,
     recipe: &VulkanRecipe,
     prog: &CompiledShader,
     lib: &Library,
     functions: &[Function],
+    pack: u32,
     target: &RenderTargetCfg,
 ) -> Option<RenderPipeline> {
     let key = geometry_mesh_key(recipe, prog, functions, target.rasterizer_discard)?;
     let named = |kind| functions.iter().find(|f| f.kind == kind).map(|f| mc_pipe::function_descriptor(lib, &f.name));
+    let pack = pack.clamp(1, 32) as usize;
     let desc = MTL4MeshRenderPipelineDescriptor::new();
     desc.setMeshFunctionDescriptor(Some(&*named(FunctionKind::Mesh)?));
     desc.setFragmentFunctionDescriptor(Some(&*named(FunctionKind::Fragment)?));
-    desc.setMaxTotalThreadsPerMeshThreadgroup(1);
-    desc.setRequiredThreadsPerMeshThreadgroup(ONE);
+    desc.setMaxTotalThreadsPerMeshThreadgroup(pack);
+    desc.setRequiredThreadsPerMeshThreadgroup(MTLSize { width: pack, height: 1, depth: 1 });
+    if pack == 32 {
+        desc.setMeshThreadgroupSizeIsMultipleOfThreadExecutionWidth(true);
+    }
+    mc_pipe::apply_immutable_pipeline_options(&desc);
     configure_raster_target(&*desc, target).ok()?;
     cache
         .render_pipeline(Some(key), &desc)
@@ -99,19 +103,18 @@ pub struct TessMeshPipeline {
 /// PSO cache key of the mesh pipeline inside a `TessEvalCompute` program.
 pub fn tess_mesh_key(recipe: &VulkanRecipe, stages: &[&CompiledShader], meta: &ProgramMetadata, discard: bool) -> Option<u128> {
     (!discard && matches!(vk_shader::tess_mesh_interface(meta), Ok(Some(_))))
-        .then(|| sub_pipeline_key(recipe, stages, "tess-ms", 0))
+        .then(|| sub_pipeline_key(recipe, stages, "tess-ms-v2", 0))
 }
 
 /// Link the object and mesh functions of `eval`, if it was compiled with them.
 #[allow(clippy::too_many_arguments)]
 pub fn link_tess_mesh(
-    dev: &Device,
     cache: &PipelineCache,
     recipe: &VulkanRecipe,
     stages: &[&CompiledShader],
     meta: &ProgramMetadata,
     lib: &Library,
-    fragment: Option<&CompiledShader>,
+    fragment: Option<(&CompiledShader, &Library)>,
     target: &RenderTargetCfg,
 ) -> Option<TessMeshPipeline> {
     let key = tess_mesh_key(recipe, stages, meta, target.rasterizer_discard)?;
@@ -126,9 +129,15 @@ pub fn link_tess_mesh(
     desc.setRequiredThreadsPerObjectThreadgroup(line(iface.object_threads));
     desc.setMaxTotalThreadsPerMeshThreadgroup(iface.mesh_threads as usize);
     desc.setRequiredThreadsPerMeshThreadgroup(line(iface.mesh_threads));
-    if let Some(f) = fragment {
-        let lib = exact_library(dev, f).ok()?;
-        desc.setFragmentFunctionDescriptor(Some(&mc_pipe::function_descriptor(&lib, &f.function_name)));
+    if iface.object_threads % 32 == 0 && iface.object_threads > 0 {
+        desc.setObjectThreadgroupSizeIsMultipleOfThreadExecutionWidth(true);
+    }
+    if iface.mesh_threads % 32 == 0 && iface.mesh_threads > 0 {
+        desc.setMeshThreadgroupSizeIsMultipleOfThreadExecutionWidth(true);
+    }
+    mc_pipe::apply_immutable_pipeline_options(&desc);
+    if let Some((f, fs_lib)) = fragment {
+        desc.setFragmentFunctionDescriptor(Some(&mc_pipe::function_descriptor(fs_lib, &f.function_name)));
     }
     configure_raster_target(&*desc, target).ok()?;
     let pso = cache

@@ -70,9 +70,10 @@ pub(in super::super) fn supported(ir: &Shader, plan: &Plan) -> bool {
 // observation. All threads must finish reading before the next reset.
 pub(in super::super) const GROUP_ANY: &str = r#"
 inline bool pf_group_any(threadgroup atomic_uint* flag, uint lane, bool value) {
+    bool any_in_simd = simd_any(value);
     if (lane == 0u) atomic_store_explicit(flag, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (value) atomic_store_explicit(flag, 1u, memory_order_relaxed);
+    if (simd_is_first() && any_in_simd) atomic_store_explicit(flag, 1u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     bool result = atomic_load_explicit(flag, memory_order_relaxed) != 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);

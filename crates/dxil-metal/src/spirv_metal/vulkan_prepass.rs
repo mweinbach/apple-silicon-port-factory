@@ -10,12 +10,13 @@
 use super::{decline, invalid};
 use crate::{spirv_metal::spv::instructions, Error};
 use spirv::{Capability, Decoration, Dim, ExecutionMode, FPRoundingMode, ImageOperands, Op};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 const FLOAT_CONTROLS: &str = "SPV_KHR_float_controls";
 
-pub(super) struct Adapted {
-    pub words: Vec<u32>,
+pub(super) struct Adapted<'a> {
+    pub words: Cow<'a, [u32]>,
     /// Compile with round-toward-zero `f32` to `f16` conversion.
     pub rtz_half: bool,
     texel_buffers: bool,
@@ -30,12 +31,64 @@ fn literal(words: &[u32]) -> String {
         .collect()
 }
 
-pub(super) fn adapt(words: &[u32], entry: &str) -> Result<Adapted, Error> {
-    let mut out = Adapted {
-        words: words[..5].to_vec(),
-        rtz_half: false,
-        texel_buffers: false,
-    };
+fn needs_adapt(words: &[u32]) -> bool {
+    for (_, op, w) in instructions(words) {
+        match (op, w) {
+            (Some(Op::Extension), [_, name @ ..]) if literal(name) == FLOAT_CONTROLS => return true,
+            (Some(Op::Capability), &[_, cap])
+                if matches!(
+                    Capability::from_u32(cap),
+                    Some(
+                        Capability::DenormPreserve
+                            | Capability::DenormFlushToZero
+                            | Capability::SignedZeroInfNanPreserve
+                            | Capability::RoundingModeRTE
+                            | Capability::RoundingModeRTZ
+                            | Capability::SampledBuffer
+                            | Capability::ImageBuffer
+                    )
+                ) =>
+            {
+                return true;
+            }
+            (Some(Op::ExecutionMode), &[_, _, mode, _])
+                if matches!(
+                    ExecutionMode::from_u32(mode),
+                    Some(
+                        ExecutionMode::DenormPreserve
+                            | ExecutionMode::DenormFlushToZero
+                            | ExecutionMode::SignedZeroInfNanPreserve
+                            | ExecutionMode::RoundingModeRTE
+                            | ExecutionMode::RoundingModeRTZ
+                    )
+                ) =>
+            {
+                return true;
+            }
+            (Some(Op::Decorate), &[_, _, d, _]) if d == Decoration::FPRoundingMode as u32 => {
+                return true;
+            }
+            (Some(Op::TypeImage), [_, _, _, dim, ..]) if *dim == Dim::DimBuffer as u32 => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(super) fn adapt<'a>(words: &'a [u32], entry: &str) -> Result<Adapted<'a>, Error> {
+    if !needs_adapt(words) {
+        return Ok(Adapted {
+            words: Cow::Borrowed(words),
+            rtz_half: false,
+            texel_buffers: false,
+        });
+    }
+    let mut out_words = Vec::with_capacity(words.len());
+    out_words.extend_from_slice(&words[..5]);
+    let mut rtz_half = false;
+    let mut texel_buffers = false;
     let selected: Vec<u32> = instructions(words)
         .filter(|(_, op, w)| *op == Some(Op::EntryPoint) && w.len() > 3 && literal(&w[3..]) == entry)
         .map(|(_, _, w)| w[2])
@@ -54,11 +107,11 @@ pub(super) fn adapt(words: &[u32], entry: &str) -> Result<Adapted, Error> {
                     | Capability::RoundingModeRTZ,
                 ) => continue,
                 Some(Capability::SampledBuffer) => {
-                    out.words.extend([head, Capability::Sampled1D as u32]);
+                    out_words.extend([head, Capability::Sampled1D as u32]);
                     continue;
                 }
                 Some(Capability::ImageBuffer) => {
-                    out.words.extend([head, Capability::Image1D as u32]);
+                    out_words.extend([head, Capability::Image1D as u32]);
                     continue;
                 }
                 _ => {}
@@ -81,7 +134,7 @@ pub(super) fn adapt(words: &[u32], entry: &str) -> Result<Adapted, Error> {
                             (Some(M::SignedZeroInfNanPreserve), 16 | 32) => {}
                             (Some(M::RoundingModeRTE), 16) => nearest_even = true,
                             (Some(M::RoundingModeRTE), 32) => {}
-                            (Some(M::RoundingModeRTZ), 16) => out.rtz_half = true,
+                            (Some(M::RoundingModeRTZ), 16) => rtz_half = true,
                             _ => {
                                 return Err(decline(format!(
                                     "float control {mode:?} for {width}-bit values has no Metal equivalent"
@@ -95,7 +148,7 @@ pub(super) fn adapt(words: &[u32], entry: &str) -> Result<Adapted, Error> {
             (Some(Op::Decorate), &[_, _, d, value]) if d == Decoration::FPRoundingMode as u32 => {
                 match FPRoundingMode::from_u32(value) {
                     Some(FPRoundingMode::RTE) => nearest_even = true,
-                    Some(FPRoundingMode::RTZ) => out.rtz_half = true,
+                    Some(FPRoundingMode::RTZ) => rtz_half = true,
                     _ => {
                         return Err(decline(format!(
                             "FPRoundingMode {value} has no Metal equivalent"
@@ -107,29 +160,33 @@ pub(super) fn adapt(words: &[u32], entry: &str) -> Result<Adapted, Error> {
             (Some(Op::TypeImage), [_, _, _, dim, ..]) => {
                 line_images |= *dim == Dim::Dim1D as u32;
                 if *dim == Dim::DimBuffer as u32 {
-                    out.texel_buffers = true;
-                    let at = out.words.len();
-                    out.words.extend_from_slice(w);
-                    out.words[at + 3] = Dim::Dim1D as u32;
+                    texel_buffers = true;
+                    let at = out_words.len();
+                    out_words.extend_from_slice(w);
+                    out_words[at + 3] = Dim::Dim1D as u32;
                     continue;
                 }
             }
             _ => {}
         }
-        out.words.extend_from_slice(w);
+        out_words.extend_from_slice(w);
     }
-    if out.rtz_half && nearest_even {
+    if rtz_half && nearest_even {
         return Err(decline(
             "one shader requests both nearest-even and toward-zero half conversion",
         ));
     }
-    if out.texel_buffers && line_images {
+    if texel_buffers && line_images {
         return Err(decline("texel buffers together with 1D images"));
     }
-    if out.texel_buffers {
-        out.words = add_fetch_levels(&out.words)?;
+    if texel_buffers {
+        out_words = add_fetch_levels(&out_words)?;
     }
-    Ok(out)
+    Ok(Adapted {
+        words: Cow::Owned(out_words),
+        rtz_half,
+        texel_buffers,
+    })
 }
 
 /// Texel buffer fetches have no level. Naga's 1D images require one, so name level zero.
@@ -165,7 +222,7 @@ fn add_fetch_levels(words: &[u32]) -> Result<Vec<u32>, Error> {
     Ok(out)
 }
 
-impl Adapted {
+impl Adapted<'_> {
     /// Restore the Metal texel buffer type after emission.
     pub fn finish(&self, msl: &mut String) -> Result<(), Error> {
         if !self.texel_buffers {

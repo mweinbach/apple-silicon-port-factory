@@ -143,12 +143,17 @@ fn mesh_function(
         "uint group [[threadgroup_position_in_grid]]".into(),
         "uint lane [[thread_index_in_threadgroup]]".into(),
     ]);
+    let barrier = if m.threads <= 32 {
+        "metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup)"
+    } else {
+        "metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup)"
+    };
     writeln!(
         out,
         r#"[[mesh, max_total_threads_per_threadgroup({threads})]] void {name}(
     {params}
 ) {{
-    threadgroup float3 coords[{vertices}];
+    threadgroup metal::packed_float3 coords[{vertices}];
     threadgroup uchar indices[{indices}];
     threadgroup uint2 counts;
     if (lane == 0u) {{
@@ -157,10 +162,10 @@ fn mesh_function(
         counts = uint2(window.vertices, window.primitives);
         out.set_primitive_count(window.primitives);
     }}
-    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    {barrier};
 {setup}
     for (uint v = lane; v < counts.x; v += {threads}u) {{
-        PfEvaluated result = pfEvaluate(state, patches, payload.pid, record, coords[v]{forwarded});
+        PfEvaluated result = pfEvaluate(state, patches, payload.pid, record, float3(coords[v]){forwarded});
         PfTessVertex o;
         o.position = result.position;
         o.position.y = -o.position.y;"#,
@@ -327,7 +332,7 @@ pub(super) fn pipeline(
     let threads = control_layout.threads_per_patch;
     let m = layout.meshlets();
     let id = crate::hash::hash128(
-        &serde_json::to_vec(&(SCHEMA, "pipeline/v1", control_layout, layout, &vertex.source))
+        &serde_json::to_vec(&(SCHEMA, "pipeline/v2", control_layout, layout, &vertex.source))
             .expect("serializable stage layouts"),
     );
     let object = Function {
@@ -353,9 +358,14 @@ pub(super) fn pipeline(
     ];
     params.extend(control.params.iter().chain(&vertex_params).map(Param::entry));
     params.extend([
-        "uint group [[threadgroup_position_in_grid]]".into(),
+        "uint2 group [[threadgroup_position_in_grid]]".into(),
         "uint lane [[thread_index_in_threadgroup]]".into(),
     ]);
+    let obj_barrier = if threads <= 32 {
+        "metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup)"
+    } else {
+        "metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup)"
+    };
     writeln!(
         out,
         r#"namespace pfVertex {{
@@ -371,16 +381,17 @@ struct PfTessDraw {{
 [[object, max_total_threads_per_threadgroup({threads}), max_total_threadgroups_per_mesh_grid({})]] void {}(
     {}
 ) {{
-    uint pid = draw.first_patch + group;
+    uint pid = draw.first_patch + group.x;
+    uint inst = draw.pull.instance_id + group.y;
 {}
     threadgroup float4 vertices[{}];
     for (uint v = lane; v < state[0]; v += {threads}u) {{
         uint words[{}] = {{}};
-        vk_pull_vertex(draw.pull, pid * state[0] + v, (thread uint*)words);
-        pfVertex::PfTessVsParams vertexParams = {{ ~0u, draw.pull.first_vertex, draw.pull.instance_id, 0u, {slots}u }};
+        vk_pull_vertex_inst(draw.pull, pid * state[0] + v, inst, (thread uint*)words);
+        pfVertex::PfTessVsParams vertexParams = {{ ~0u, draw.pull.first_vertex, inst, 0u, {slots}u }};
         pfVertex::{}({});
     }}
-    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    {obj_barrier};
     object_data float4* patches = payload.patch;
     object_data half* factors = payload.factors;
     uint record = 0u;"#,

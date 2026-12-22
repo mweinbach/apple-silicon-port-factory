@@ -44,7 +44,9 @@ impl Encoder<'_> {
         let Some(pso) = &g.mesh_pso else {
             return Ok(false);
         };
-        if !self.mesh_stages_allowed(invocations) {
+        let pack = g.iface.mesh_pack();
+        let groups = invocations.div_ceil(pack);
+        if !self.mesh_stages_allowed(groups) {
             return Ok(false);
         }
         self.resume_render_encoder()?;
@@ -75,6 +77,12 @@ impl Encoder<'_> {
                 table.setSamplerState_atIndex(id, slot);
             }
         }
+        {
+            let ActiveEncoder::Render(ref e, _, _) = self.enc else {
+                return Err("geometry draw outside active render pass".into());
+            };
+            e.setArgumentTable_atStages(&table, MTLRenderStages::Mesh | MTLRenderStages::Fragment);
+        }
         let mut pull = self.vertex_pull_params(
             attrs,
             range.vertices,
@@ -84,15 +92,23 @@ impl Encoder<'_> {
             range.first_instance,
             range.indexed,
         )?;
-        for instance in 0..range.instances {
-            pull.instance_id = range.first_instance.wrapping_add(instance);
+        let mesh_tg = MTLSize { width: pack as usize, height: 1, depth: 1 };
+        let step_y = self.dev.profile.max_mesh_grid_dim;
+        for inst_off in (0..range.instances).step_by(step_y as usize) {
+            let inst_count = (range.instances - inst_off).min(step_y);
+            pull.instance_id = range.first_instance.wrapping_add(inst_off);
             self.draw_mesh_chunks(
                 &table,
-                invocations,
-                |first| GeometryMeshDraw { pull, first, _pad: 0 },
+                groups,
+                inst_count,
+                |first_group| GeometryMeshDraw {
+                    pull,
+                    first: first_group * pack,
+                    count: invocations,
+                },
                 vk_geom::MESH_DRAW_SLOT,
-                MTLRenderStages::Mesh | MTLRenderStages::Fragment,
-                (ONE, ONE),
+                MTLRenderStages::Mesh,
+                (ONE, mesh_tg),
             )?;
         }
         self.scratch.keep.tables.push(table);
@@ -151,11 +167,20 @@ impl Encoder<'_> {
             range.indexed,
         )?;
         let line = |n: u32| MTLSize { width: n as usize, height: 1, depth: 1 };
-        for instance in 0..range.instances {
-            pull.instance_id = range.first_instance.wrapping_add(instance);
+        {
+            let ActiveEncoder::Render(ref e, _, _) = self.enc else {
+                return Err("tessellation draw outside active render pass".into());
+            };
+            e.setArgumentTable_atStages(&object, MTLRenderStages::Object);
+        }
+        let step_y = self.dev.profile.max_mesh_grid_dim;
+        for inst_off in (0..range.instances).step_by(step_y as usize) {
+            let inst_count = (range.instances - inst_off).min(step_y);
+            pull.instance_id = range.first_instance.wrapping_add(inst_off);
             self.draw_mesh_chunks(
                 &object,
                 patches,
+                inst_count,
                 |first_patch| TessMeshDraw { pull, first_patch, input_points },
                 vk_tess::DRAW,
                 MTLRenderStages::Object,
@@ -168,15 +193,16 @@ impl Encoder<'_> {
         Ok(true)
     }
 
-    /// Draw `groups` root threadgroups. `constants` receives the first group of each
-    /// command and is bound at `slot` of `table`, which Metal reads at encode time.
+    /// Draw `groups × instances` root threadgroups. `constants` receives the first group of
+    /// each command and is bound at `slot` of `table`, which Metal snapshots at encode time.
     fn draw_mesh_chunks<T: Copy>(
         &mut self,
         table: &ProtocolObject<dyn MTL4ArgumentTable>,
         groups: u32,
+        instances: u32,
         constants: impl Fn(u32) -> T,
         slot: usize,
-        stages: MTLRenderStages,
+        _stages: MTLRenderStages,
         (object, mesh): (MTLSize, MTLSize),
     ) -> Result<(), String> {
         let step = self.dev.profile.max_mesh_grid_dim;
@@ -186,9 +212,12 @@ impl Encoder<'_> {
                 return Err("mesh draw outside active render pass".into());
             };
             unsafe { table.setAddress_atIndex(addr, slot) };
-            e.setArgumentTable_atStages(table, stages);
             e.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
-                MTLSize { width: (groups - first).min(step) as usize, height: 1, depth: 1 },
+                MTLSize {
+                    width: (groups - first).min(step) as usize,
+                    height: instances as usize,
+                    depth: 1,
+                },
                 object,
                 mesh,
             );

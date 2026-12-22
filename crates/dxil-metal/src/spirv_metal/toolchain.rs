@@ -9,7 +9,7 @@ use std::{
     process::Command,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex,
+        Mutex, OnceLock,
     },
 };
 
@@ -344,7 +344,18 @@ impl MetalToolchain {
         if target.msl.rtz_fp_conversion && target.msl.std_version != "metal4.1" {
             return Err(Error::InvalidInput("RTZ requires -std=metal4.1".into()));
         }
-        Self::resolve(Some(target), target.msl).map_err(native_error)
+        require_host().map_err(native_error)?;
+        static DISCOVERED: OnceLock<Mutex<Vec<(MetalTarget, MetalToolchain)>>> = OnceLock::new();
+        let cache = DISCOVERED.get_or_init(|| Mutex::new(Vec::new()));
+        if let Some((_, cached)) = cache.lock().unwrap().iter().find(|(t, _)| *t == target) {
+            return Ok(cached.clone());
+        }
+        let resolved = Self::resolve(Some(target), target.msl).map_err(native_error)?;
+        let mut g = cache.lock().unwrap();
+        if !g.iter().any(|(t, _)| *t == target) {
+            g.push((target, resolved.clone()));
+        }
+        Ok(resolved)
     }
 
     fn resolve(target: Option<MetalTarget>, msl: MslCompileOptions) -> Result<Self, Error> {

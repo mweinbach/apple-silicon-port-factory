@@ -121,6 +121,7 @@ fn put(root: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     let file = root.join(name);
     if !file.try_exists()? && !file.is_symlink() {
         crate::cache::write_atomic(&file, data)?;
+        return Ok(());
     }
     if read(root, name)? != data {
         return Err(invalid(format!("conflicting data in {}", file.display())));

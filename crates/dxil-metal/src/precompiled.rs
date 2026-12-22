@@ -458,14 +458,55 @@ impl Bundle {
         let mut legacy = HashSet::new();
         let mut requests = requests::Requests::load(self, &mut legacy, keys.as_deref_mut())?;
         let mut reflection = HashSet::new();
+        let prefetched: Option<Vec<io::Result<Option<(Vec<u8>, u128)>>>> = if payload.len() >= 16 {
+            let files: Vec<&Path> = payload.values().map(PathBuf::as_path).collect();
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(2, 8);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let results: Vec<std::sync::Mutex<Option<io::Result<Option<(Vec<u8>, u128)>>>>> =
+                (0..files.len()).map(|_| std::sync::Mutex::new(None)).collect();
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= files.len() {
+                            break;
+                        }
+                        let file = files[i];
+                        let item = if archives.contains(file) {
+                            Ok(None)
+                        } else {
+                            read(file).map(|bytes| {
+                                let h = hash128(&bytes);
+                                Some((bytes, h))
+                            })
+                        };
+                        *results[i].lock().unwrap() = Some(item);
+                    });
+                }
+            });
+            Some(results.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect())
+        } else {
+            None
+        };
+        let mut prefetched_iter = prefetched.map(Vec::into_iter);
         for (rel, file) in payload {
+            let pre = prefetched_iter.as_mut().and_then(Iterator::next);
             if archives.contains(&file) {
                 let (hash, size) = archive_digest(&file)?;
                 writeln!(index, "{hash:032x}\t{size}\t{rel}").unwrap();
                 continue;
             }
-            let bytes = read(&file)?;
-            let hash = hash128(&bytes);
+            let (bytes, hash) = match pre {
+                Some(res) => res?.unwrap(),
+                None => {
+                    let bytes = read(&file)?;
+                    let hash = hash128(&bytes);
+                    (bytes, hash)
+                }
+            };
             if let Some(map) = keys.as_deref_mut() {
                 if rel == "manifest/records.aw2m" {
                     map.manifest_hash = Some(hash);

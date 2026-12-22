@@ -172,7 +172,7 @@ fn append(s: &mut String, gs: &StageCode, i: &Interface) -> Result<()> {
     })?;
     writeln!(
         s,
-        "    stream.mesh.set_vertex(index, out);\n    assemble(stream, {arity}u, index);\n}}"
+        "    stream.mesh.set_vertex(stream.vertexBase + index, out);\n    assemble(stream, {arity}u, index);\n}}"
     )
     .unwrap();
     Ok(())
@@ -267,11 +267,12 @@ fn raster_types(s: &mut String, i: &Interface) -> Result<()> {
             Output::LineStrip => "line",
             Output::TriangleStrip => "triangle",
         };
+        let pack = i.mesh_pack();
         writeln!(
             s,
             r#"using RasterMesh = metal::mesh<Raster, void, {}, {}, metal::topology::{topology}>;"#,
-            i.modes.max_vertices,
-            i.max_primitives().max(1)
+            i.modes.max_vertices * pack,
+            i.max_primitives().max(1) * pack
         )
         .unwrap();
         s.push_str(include_str!("mesh.metal"));
@@ -383,25 +384,67 @@ kernel void pf_geometry_expand(device const uint *input [[buffer(0)]],
 /// The same invocation as [`expand`], with vertices pulled from the bound vertex
 /// buffers and results handed to the rasterizer inside the render pass.
 fn mesh(s: &mut String, vs: Option<&StageCode>, gs: &StageCode, i: &Interface) -> Result<()> {
-    writeln!(
-        s,
-        r#"
-[[mesh, max_total_threads_per_threadgroup(1)]] void pf_geometry_mesh(RasterMesh out,
-    constant GeometryMeshDraw& draw [[buffer({MESH_DRAW_SLOT})]]{}, uint group [[threadgroup_position_in_grid]]) {{
-    uint tid = draw.first + group;
-    uint primitive = tid / {}u;
-    MeshStream stream = {{ out, 0, 0, 0, 0 }};"#,
-        entry_resources(i, false),
-        i.modes.invocations
-    )
-    .unwrap();
+    let pack = i.mesh_pack();
+    let inv = i.modes.invocations;
+    let arity = i.modes.output.arity();
+    let max_v = i.modes.max_vertices.max(1);
+    let idx_per_inv = (i.max_primitives().max(1) * arity).max(1);
     let base = format!(
-        "const uint base = 0u;\n      uint words[{}] = {{}};\n      vk_pull_vertex(draw.pull, primitive * {}u + v, (thread uint*)words);",
+        "const uint base = 0u;\n      uint words[{}] = {{}};\n      vk_pull_vertex_inst(draw.pull, primitive * {}u + v, inst, (thread uint*)words);",
         i.input.words,
         i.modes.input.vertices()
     );
-    invocation(s, vs, gs, i, ("words", &base))?;
-    s.push_str("    out.set_primitive_count(stream.overflow ? 0u : stream.primitives);\n}\n");
+    if pack == 1 {
+        writeln!(
+            s,
+            r#"
+[[mesh, max_total_threads_per_threadgroup(1)]] void pf_geometry_mesh(RasterMesh out,
+    constant GeometryMeshDraw& draw [[buffer({MESH_DRAW_SLOT})]]{}, uint2 group [[threadgroup_position_in_grid]]) {{
+    uint tid = draw.first + group.x;
+    if (tid >= draw.count) {{ out.set_primitive_count(0u); return; }}
+    uint inst = draw.pull.instance_id + group.y;
+    uint primitive = tid / {inv}u;
+    MeshStream stream = {{ out, 0u, nullptr, 0, 0, 0, 0 }};"#,
+            entry_resources(i, false),
+        )
+        .unwrap();
+        invocation(s, vs, gs, i, ("words", &base))?;
+        s.push_str("    out.set_primitive_count(stream.overflow ? 0u : stream.primitives);\n}\n");
+    } else {
+        writeln!(
+            s,
+            r#"
+[[mesh, max_total_threads_per_threadgroup({pack})]] void pf_geometry_mesh(RasterMesh out,
+    constant GeometryMeshDraw& draw [[buffer({MESH_DRAW_SLOT})]]{}, uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]) {{
+    uint tid = draw.first + group.x * {pack}u + lane;
+    uint inst = draw.pull.instance_id + group.y;
+    uint primitive = tid / {inv}u;
+    thread uchar local_idx[{idx_per_inv}];
+    MeshStream stream = {{ out, lane * {max_v}u, local_idx, 0, 0, 0, 0 }};
+    if (tid < draw.count) {{"#,
+            entry_resources(i, false),
+        )
+        .unwrap();
+        invocation(s, vs, gs, i, ("words", &base))?;
+        writeln!(
+            s,
+            r#"    }}
+    uint my_prims = (tid < draw.count && !stream.overflow) ? stream.primitives : 0u;
+    uint prim_base = metal::simd_prefix_exclusive_sum(my_prims);
+    uint total_prims = metal::simd_sum(my_prims);
+    if (my_prims > 0u) {{
+        uint out_base = prim_base * {arity}u;
+        uint v_base = lane * {max_v}u;
+        for (uint k = 0u; k < my_prims * {arity}u; ++k) {{
+            out.set_index(out_base + k, v_base + uint(local_idx[k]));
+        }}
+    }}
+    if (lane == 0u) out.set_primitive_count(total_prims);
+}}"#
+        )
+        .unwrap();
+    }
     Ok(())
 }
 

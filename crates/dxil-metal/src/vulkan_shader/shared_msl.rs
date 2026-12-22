@@ -37,17 +37,19 @@ struct vk_unpack_verts_params {
 };
 
 static inline ushort vk_rd_u16(const device uchar* p) {
+    if ((ulong(p) & 1ul) == 0ul) return *reinterpret_cast<const device ushort*>(p);
     return ushort(p[0]) | (ushort(p[1]) << 8u);
 }
 
 static inline uint vk_rd_u32(const device uchar* p) {
+    if ((ulong(p) & 3ul) == 0ul) return *reinterpret_cast<const device uint*>(p);
     return uint(p[0]) | (uint(p[1]) << 8u) | (uint(p[2]) << 16u) | (uint(p[3]) << 24u);
 }
 
 // Fetch and convert assembled vertex `i` (after topology expansion and indexing).
 // `D` is `device uint*` for the compute pre-pass or `thread uint*` in a mesh pipeline.
 template<typename D>
-static inline void vk_pull_vertex(constant vk_unpack_verts_params& p, uint i, D dst) {
+static inline void vk_pull_vertex_inst(constant vk_unpack_verts_params& p, uint i, uint instance_id, D dst) {
     uint src_i = i;
     if (p.topology == 2u) {
         src_i = (i / 2u) + (i % 2u);
@@ -85,7 +87,7 @@ static inline void vk_pull_vertex(constant vk_unpack_verts_params& p, uint i, D 
     } else {
         vid = p.first_vertex + src_i;
     }
-    const device vk_unpack_attr* attrs = reinterpret_cast<const device vk_unpack_attr*>(p.attrs_addr);
+    constant vk_unpack_attr* attrs = reinterpret_cast<constant vk_unpack_attr*>(p.attrs_addr);
     for (uint ai = 0u; ai < p.attr_count; ++ai) {
         vk_unpack_attr a = attrs[ai];
         if (a.per_instance == 2u) {
@@ -93,12 +95,12 @@ static inline void vk_pull_vertex(constant vk_unpack_verts_params& p, uint i, D 
             continue;
         }
         if (a.per_instance == 3u) {
-            dst[a.dst_word_off] = p.instance_id;
+            dst[a.dst_word_off] = instance_id;
             continue;
         }
         uint out[4] = { 0u, 0u, 0u, (a.dst_scalar == 0u) ? 0x3F800000u : 1u };
         if (a.buf_addr != 0ul) {
-            uint elem = (a.per_instance == 1u) ? p.instance_id : vid;
+            uint elem = (a.per_instance == 1u) ? instance_id : vid;
             const device uchar* bp = reinterpret_cast<const device uchar*>(
                 a.buf_addr + ulong(elem) * ulong(a.stride) + ulong(a.attr_offset));
             switch (a.vk_format) {
@@ -120,18 +122,22 @@ static inline void vk_pull_vertex(constant vk_unpack_verts_params& p, uint i, D 
                     out[2] = vk_rd_u32(bp + 8u);
                     out[3] = vk_rd_u32(bp + 12u);
                     break;
-                case 37u: // RGBA8_UNORM
-                    out[0] = as_type<uint>(float(bp[0]) / 255.0f);
-                    out[1] = as_type<uint>(float(bp[1]) / 255.0f);
-                    out[2] = as_type<uint>(float(bp[2]) / 255.0f);
-                    out[3] = as_type<uint>(float(bp[3]) / 255.0f);
+                case 37u: { // RGBA8_UNORM
+                    float4 u = metal::unpack_unorm4x8_to_float(vk_rd_u32(bp));
+                    out[0] = as_type<uint>(u.x);
+                    out[1] = as_type<uint>(u.y);
+                    out[2] = as_type<uint>(u.z);
+                    out[3] = as_type<uint>(u.w);
                     break;
-                case 44u: // BGRA8_UNORM
-                    out[0] = as_type<uint>(float(bp[2]) / 255.0f);
-                    out[1] = as_type<uint>(float(bp[1]) / 255.0f);
-                    out[2] = as_type<uint>(float(bp[0]) / 255.0f);
-                    out[3] = as_type<uint>(float(bp[3]) / 255.0f);
+                }
+                case 44u: { // BGRA8_UNORM
+                    float4 u = metal::unpack_unorm4x8_to_float(vk_rd_u32(bp));
+                    out[0] = as_type<uint>(u.z);
+                    out[1] = as_type<uint>(u.y);
+                    out[2] = as_type<uint>(u.x);
+                    out[3] = as_type<uint>(u.w);
                     break;
+                }
                 case 83u: // RG16_SFLOAT
                     out[0] = as_type<uint>(float(as_type<half>(vk_rd_u16(bp))));
                     out[1] = as_type<uint>(float(as_type<half>(vk_rd_u16(bp + 2u))));
@@ -153,6 +159,11 @@ static inline void vk_pull_vertex(constant vk_unpack_verts_params& p, uint i, D 
             dst[a.dst_word_off + k] = out[k];
         }
     }
+}
+
+template<typename D>
+static inline void vk_pull_vertex(constant vk_unpack_verts_params& p, uint i, D dst) {
+    vk_pull_vertex_inst(p, i, p.instance_id, dst);
 }
 "#
     };
@@ -277,11 +288,11 @@ static inline void vk_tess_patch_counts(F factors,
     uint verts = o0 + o1 + o2;
     uint k = inn - 2u;
     uint tris = o0 + o1 + o2 + 3u * k;
-    while (k >= 2u) {
-        verts += 3u * k;
-        tris += 3u * (k + (k - 2u));
-        k -= 2u;
-    }
+    uint steps = k >> 1u;
+    uint sum_k = steps * (k - steps + 1u);
+    verts += 3u * sum_k;
+    tris += 6u * (sum_k - steps);
+    k &= 1u;
     if (k == 1u) {
         verts += 3u;
         tris += 1u;
@@ -299,6 +310,7 @@ struct vk_tess_buffer_sink {
     uint end_w;
     uint pid;
     bool skip(uint) thread { return false; }
+    bool done() thread const { return false; }
     void put(float3 a) thread { dst[w++] = float4(a, as_type<float>(pid)); }
     void pt(float3 a) thread { if (w < end_w) put(a); }
     void line(float3 a, float3 b) thread { if (w + 2u <= end_w) { put(a); put(b); } }
@@ -340,7 +352,7 @@ static inline void vk_tess_generate(F factors, uint pid, uint domain, bool cw, b
         float fo0, fo1;
         uint o0 = vk_tess_seg_count(factors, b + 0u, 0u, fo0);
         uint o1 = vk_tess_seg_count(factors, b + 1u, sp, fo1);
-        for (uint j = 0u; j < o0; ++j) {
+        for (uint j = 0u; j < o0 && !sink.done(); ++j) {
             float v = float(j) / float(o0);
             if (sink.skip(pt ? o1 + 1u : o1)) continue;
             if (pt) {
@@ -392,7 +404,7 @@ static inline void vk_tess_generate(F factors, uint pid, uint domain, bool cw, b
             if (!sink.skip(o2)) for (uint i = 0u; i < o2; ++i) sink.pt(metal::mix(q10, q11, vk_tess_edge_t(i, o2, fo2, sp)));
             if (!sink.skip(o3)) for (uint i = 0u; i < o3; ++i) sink.pt(metal::mix(q11, q01, vk_tess_edge_t(i, o3, fo3, sp)));
             if (!sink.skip(o0)) for (uint i = 0u; i < o0; ++i) sink.pt(metal::mix(q01, q00, vk_tess_edge_t(i, o0, fo0, sp)));
-            for (uint y = 1u; y < i1; ++y) {
+            for (uint y = 1u; y < i1 && !sink.done(); ++y) {
                 if (sink.skip(i0 - 1u)) continue;
                 float vy = vk_tess_edge_t(y, i1, fi1, sp);
                 for (uint x = 1u; x < i0; ++x) {
@@ -412,10 +424,13 @@ static inline void vk_tess_generate(F factors, uint pid, uint domain, bool cw, b
         float3 c11 = float3(u1, v1, 0.0f);
         float3 c01 = float3(u0, v1, 0.0f);
         vk_tess_strip(sink, q00, q10, o1, fo1, c00, c10, m0, float(m0), sp, cw);
+        if (sink.done()) return;
         vk_tess_strip(sink, q10, q11, o2, fo2, c10, c11, m1, float(m1), sp, cw);
+        if (sink.done()) return;
         vk_tess_strip(sink, q11, q01, o3, fo3, c11, c01, m0, float(m0), sp, cw);
+        if (sink.done()) return;
         vk_tess_strip(sink, q01, q00, o0, fo0, c01, c00, m1, float(m1), sp, cw);
-        for (uint y = 0u; y < m1; ++y) {
+        for (uint y = 0u; y < m1 && !sink.done(); ++y) {
             if (sink.skip(2u * m0)) continue;
             float ya = vk_tess_edge_t(y + 1u, i1, fi1, sp);
             float yb = vk_tess_edge_t(y + 2u, i1, fi1, sp);
@@ -466,7 +481,7 @@ static inline void vk_tess_generate(F factors, uint pid, uint domain, bool cw, b
         if (!sink.skip(o2)) for (uint i = 0u; i < o2; ++i) sink.pt(metal::mix(t0, t1, vk_tess_edge_t(i, o2, fo2, sp)));
         uint k = k_in;
         float3 r0 = c0, r1 = c1, r2 = c2;
-        while (k >= 2u) {
+        while (k >= 2u && !sink.done()) {
             if (!sink.skip(k)) for (uint i = 0u; i < k; ++i) sink.pt(metal::mix(r1, r2, float(i) / float(k)));
             if (!sink.skip(k)) for (uint i = 0u; i < k; ++i) sink.pt(metal::mix(r2, r0, float(i) / float(k)));
             if (!sink.skip(k)) for (uint i = 0u; i < k; ++i) sink.pt(metal::mix(r0, r1, float(i) / float(k)));
@@ -490,14 +505,16 @@ static inline void vk_tess_generate(F factors, uint pid, uint domain, bool cw, b
     vk_tess_strip(sink, t0, t1, o2, fo2, c0, c1, k_in, float(k_in), sp, cw);
     uint k = k_in;
     float3 r0 = c0, r1 = c1, r2 = c2;
-    while (k >= 2u) {
+    while (k >= 2u && !sink.done()) {
         uint kn = k - 2u;
         float sn = (1.0f - float(kn) / finn) / 3.0f;
         float3 n0 = float3(1.0f - 2.0f * sn, sn, sn);
         float3 n1 = float3(sn, 1.0f - 2.0f * sn, sn);
         float3 n2 = float3(sn, sn, 1.0f - 2.0f * sn);
         vk_tess_strip(sink, r1, r2, k, float(k), n1, n2, kn, float(kn), 0u, cw);
+        if (sink.done()) return;
         vk_tess_strip(sink, r2, r0, k, float(k), n2, n0, kn, float(kn), 0u, cw);
+        if (sink.done()) return;
         vk_tess_strip(sink, r0, r1, k, float(k), n0, n1, kn, float(kn), 0u, cw);
         k = kn;
         r0 = n0; r1 = n1; r2 = n2;

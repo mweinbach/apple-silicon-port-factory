@@ -346,6 +346,16 @@ const ICMP_SLT: u64 = 40;
 
 /// FIPS 180-4 digest used for Metal libraries and portable inventories.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
+    #[cfg(target_vendor = "apple")]
+    if let Ok(len) = u32::try_from(data.len()) {
+        extern "C" {
+            fn CC_SHA256(data: *const core::ffi::c_void, len: u32, md: *mut u8) -> *mut u8;
+        }
+        let mut out = [0u8; 32];
+        let ptr = if len == 0 { core::ptr::null() } else { data.as_ptr().cast() };
+        unsafe { CC_SHA256(ptr, len, out.as_mut_ptr()) };
+        return out;
+    }
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,

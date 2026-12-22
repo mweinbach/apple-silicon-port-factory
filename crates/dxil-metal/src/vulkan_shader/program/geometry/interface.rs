@@ -477,6 +477,33 @@ impl Interface {
         self.indices_per_invocation / self.modes.output.arity()
     }
 
+    /// Number of geometry invocations packed into one Metal mesh threadgroup (`1..=32`).
+    /// Derived strictly from the existing `vulkan-geometry/v1` fields so the JSON schema
+    /// remains unchanged.
+    pub fn mesh_pack(&self) -> u32 {
+        if !self.mesh || self.modes.max_vertices == 0 {
+            return 1;
+        }
+        let max_v = self.modes.max_vertices;
+        let max_p = self.max_primitives().max(1);
+        let varyings = self
+            .stages
+            .iter()
+            .filter(|s| s.stage == Source::Fragment)
+            .flat_map(|s| s.inputs.iter().filter(|f| f.defined))
+            .count() as u32;
+        let point_size = u32::from(self.modes.output == Output::Points);
+        let vert_bytes = 16u32.saturating_mul(1 + point_size + varyings);
+        let per_inv_bytes = max_v
+            .saturating_mul(vert_bytes)
+            .saturating_add(max_p.saturating_mul(self.modes.output.arity()))
+            .max(1);
+        (252 / max_v)
+            .min(256 / max_p)
+            .min(16_384 / per_inv_bytes)
+            .clamp(1, 32)
+    }
+
     pub fn functions(&self) -> Result<Vec<Function>> {
         let mut canonical = serde_json::to_value(self).map_err(|e| invalid(e.to_string()))?;
         canonical.sort_all_objects();

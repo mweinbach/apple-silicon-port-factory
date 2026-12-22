@@ -6,8 +6,8 @@ use super::registers::Source;
 use super::resource_msl;
 use super::signature::suffix;
 use super::stage::Stage;
-use super::{Binding, Error, Scalar, Translation};
-use crate::{CompileOptions, ShaderReflection};
+use super::{Binding, Error, Resource, Scalar, Translation};
+use crate::{CompileOptions, DescriptorRangeType, ShaderReflection};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -321,27 +321,70 @@ pub(super) fn body_in(
             Op::Case(None) => s.push_str("default: ;"),
             Op::End => s.push('}'),
             Op::Barrier { sync, shared, uav, device } => {
-                let flags = match (*shared, *uav) {
-                    (true, true) => "mem_flags::mem_threadgroup | mem_flags::mem_device | mem_flags::mem_texture",
-                    (true, false) => "mem_flags::mem_threadgroup",
-                    (false, true) => "mem_flags::mem_device | mem_flags::mem_texture",
-                    (false, false) => "mem_flags::mem_none",
+                let has_uav_buf = bindings.iter().any(|b| {
+                    b.class == DescriptorRangeType::Uav
+                        && matches!(
+                            b.resource,
+                            Resource::RawBuffer
+                                | Resource::StructuredBuffer { .. }
+                                | Resource::TypedBuffer(_)
+                        )
+                });
+                let has_uav_tex = bindings.iter().any(|b| {
+                    b.class == DescriptorRangeType::Uav
+                        && matches!(
+                            b.resource,
+                            Resource::Texture2D(_)
+                                | Resource::Texture2DArray(_)
+                                | Resource::TextureCube(_)
+                                | Resource::TypedBuffer(_)
+                        )
+                });
+                let want_dev = *uav && has_uav_buf;
+                let want_tex = *uav && has_uav_tex;
+                let mut parts: [&str; 3] = [""; 3];
+                let mut n = 0;
+                if *shared {
+                    parts[n] = "mem_flags::mem_threadgroup";
+                    n += 1;
+                }
+                if want_dev {
+                    parts[n] = "mem_flags::mem_device";
+                    n += 1;
+                }
+                if want_tex {
+                    parts[n] = "mem_flags::mem_texture";
+                    n += 1;
+                }
+                let flags = if n == 0 {
+                    "mem_flags::mem_none".to_string()
+                } else {
+                    parts[..n].join(" | ")
                 };
-                let scope = if *device {
+                let scope = if *device && (want_dev || want_tex) {
                     "thread_scope_device"
                 } else {
                     "thread_scope_threadgroup"
                 };
-                let dev_fence = "atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_device);";
+                let dev_flags = match (want_dev, want_tex) {
+                    (true, true) => Some("mem_flags::mem_device | mem_flags::mem_texture"),
+                    (true, false) => Some("mem_flags::mem_device"),
+                    (false, true) => Some("mem_flags::mem_texture"),
+                    (false, false) => None,
+                };
                 if *sync {
                     if *device {
-                        writeln!(s, "{dev_fence}").unwrap();
+                        if let Some(df) = dev_flags {
+                            writeln!(s, "atomic_thread_fence({df}, memory_order_seq_cst, thread_scope_device);").unwrap();
+                        }
                     }
                     write!(s, "threadgroup_barrier({flags}, {scope});").unwrap();
                     if *device {
-                        write!(s, "\n{dev_fence}").unwrap();
+                        if let Some(df) = dev_flags {
+                            write!(s, "\natomic_thread_fence({df}, memory_order_seq_cst, thread_scope_device);").unwrap();
+                        }
                     }
-                } else {
+                } else if n > 0 {
                     write!(s, "atomic_thread_fence({flags}, memory_order_seq_cst, {scope});").unwrap();
                 }
             }

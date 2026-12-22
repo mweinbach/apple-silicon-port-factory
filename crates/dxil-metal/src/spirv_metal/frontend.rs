@@ -611,8 +611,10 @@ fn prepare_inner<'a>(
     compact(&mut module, keep);
 
     let caps = options.effective_capabilities();
-    let mut info = source.validate(&module, caps, false)?;
-    if !module.overrides.is_empty() {
+    let mut info = if module.overrides.is_empty() {
+        source.validate(&module, caps, true)?
+    } else {
+        let info = source.validate(&module, caps, false)?;
         // Other entries may declare required overrides. Only pass values for
         // retained constants. Unknown names were rejected against the original.
         let constants = module
@@ -629,11 +631,11 @@ fn prepare_inner<'a>(
             })?
             .0
             .into_owned();
-    }
-    info = source.validate(&module, caps, true)?;
+        source.validate(&module, caps, true)?
+    };
     let mut report = OptimizationReport::default();
     if options.optimize {
-        (info, report) = optimize(&mut module, caps, keep)?;
+        (info, report) = optimize(&mut module, info, caps, keep)?;
     }
 
     if depth::add_literals(&mut module) {

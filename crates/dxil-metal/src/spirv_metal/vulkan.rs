@@ -804,22 +804,35 @@ pub fn translate(
     }
     let constants = parse_specialization(&words, &opts.specialization)?;
     let adapted = prepass::adapt(&words, &opts.entry)?;
-    let bytes = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
-    let optimized_bytes: Vec<u8> = if opts.optimize
+    let encode_words = |ws: &[u32]| {
+        let mut buf = Vec::with_capacity(ws.len() * 4);
+        for &w in ws {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        buf
+    };
+    let adapted_owned: Option<Vec<u8>> = if opts.optimize
         && matches!(
             stage,
             ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute
         )
     {
         match crate::vulkan_shader::optimize_spirv(&adapted.words, stage, &opts.entry) {
-            Ok(opt) if opt.rewrites > 0 => bytes(&opt.words),
-            Ok(_) | Err(crate::vulkan_shader::Failure::Unsupported(_)) => bytes(&adapted.words),
+            Ok(opt) if opt.rewrites > 0 => Some(encode_words(&opt.words)),
+            Ok(_) | Err(crate::vulkan_shader::Failure::Unsupported(_)) => match &adapted.words {
+                std::borrow::Cow::Borrowed(_) => None,
+                std::borrow::Cow::Owned(w) => Some(encode_words(w)),
+            },
             Err(crate::vulkan_shader::Failure::Invalid(msg)) => return Err(invalid(msg)),
             Err(crate::vulkan_shader::Failure::Compiler(msg)) => return Err(decline(msg)),
         }
     } else {
-        bytes(&adapted.words)
+        match &adapted.words {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(w) => Some(encode_words(w)),
+        }
     };
+    let optimized_bytes: &[u8] = adapted_owned.as_deref().unwrap_or(spirv);
 
     let shader_opts = ShaderOptions {
         entry_point: Some(opts.entry.clone()),
@@ -836,13 +849,13 @@ pub fn translate(
             samplers: MAX_SAMPLERS,
             threads_per_group: 1024,
         },
-        bounds: BoundsCheckPolicy::ReadZeroSkipWrite,
+        bounds: BoundsCheckPolicy::Unchecked,
         optimize: opts.optimize,
         flip_spirv_y: stage == ShaderStage::Vertex && opts.flip_y,
         point_size: stage == ShaderStage::Vertex && opts.point_size,
         ..Default::default()
     };
-    let prepared = prepare(ShaderSource::Spirv(&optimized_bytes), &shader_opts)?;
+    let prepared = prepare(ShaderSource::Spirv(optimized_bytes), &shader_opts)?;
     let workgroup_size = if matches!(
         stage,
         ShaderStage::Compute | ShaderStage::Amplification | ShaderStage::Mesh
