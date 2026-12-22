@@ -1911,30 +1911,17 @@ pub unsafe extern "win64" fn wcslen(s: *const u16) -> usize {
     crate::strings::wcslen(s)
 }
 pub unsafe extern "win64" fn wcsnlen(s: *const u16, n: usize) -> usize {
-    let mut i = 0;
-    while i < n && s.add(i).read_unaligned() != 0 {
-        i += 1;
-    }
-    i
+    crate::strings::wcsnlen(s, n)
 }
 // tchar.h declares __wcsncnt(const wchar_t *, size_t).
 // @exports __wcsncnt
 pub use self::wcsnlen as __wcsncnt;
 
 pub unsafe extern "win64" fn wcscmp(a: *const u16, b: *const u16) -> i32 {
-    wcsncmp(a, b, usize::MAX)
+    crate::strings::wcsncmp(a, b, usize::MAX)
 }
 pub unsafe extern "win64" fn wcsncmp(a: *const u16, b: *const u16, n: usize) -> i32 {
-    for i in 0..n {
-        let (x, y) = (a.add(i).read_unaligned(), b.add(i).read_unaligned());
-        if x != y {
-            return if x < y { -1 } else { 1 };
-        }
-        if x == 0 {
-            return 0;
-        }
-    }
-    0
+    crate::strings::wcsncmp(a, b, n)
 }
 pub(crate) unsafe fn checked_wcsnicmp(
     a: *const u16, b: *const u16, n: usize, locale: *mut c_void, invalid: fn(&str),
@@ -2016,25 +2003,22 @@ pub unsafe extern "win64" fn wcscat(d: *mut u16, s: *const u16) -> *mut u16 {
     d
 }
 pub unsafe extern "win64" fn wcsncpy(d: *mut u16, s: *const u16, n: usize) -> *mut u16 {
-    let mut i = 0;
-    while i < n && s.add(i).read_unaligned() != 0 {
-        d.add(i).write_unaligned(s.add(i).read_unaligned());
-        i += 1;
+    let len = crate::strings::wcsnlen(s, n);
+    if len > 0 {
+        copy_wide(s, d, len);
     }
-    while i < n {
-        d.add(i).write_unaligned(0);
-        i += 1;
+    if len < n {
+        std::ptr::write_bytes(d.add(len).cast::<u8>(), 0, (n - len) * 2);
     }
     d
 }
 pub unsafe extern "win64" fn wcsncat(d: *mut u16, s: *const u16, n: usize) -> *mut u16 {
     let dl = wcslen(d);
-    let mut i = 0;
-    while i < n && s.add(i).read_unaligned() != 0 {
-        d.add(dl + i).write_unaligned(s.add(i).read_unaligned());
-        i += 1;
+    let sl = crate::strings::wcsnlen(s, n);
+    if sl > 0 {
+        copy_wide(s, d.add(dl), sl);
     }
-    d.add(dl + i).write_unaligned(0);
+    d.add(dl + sl).write_unaligned(0);
     d
 }
 
@@ -2700,6 +2684,127 @@ mod tests {
             errno::set(0);
             assert_eq!(_mbscmp(std::ptr::null(), b"a\0".as_ptr()), i32::MAX);
             assert_eq!(errno::get(), EINVAL);
+        }
+    }
+
+    #[test]
+    fn utf16_wcs_neon_handles_alignments_bounds_and_guard_pages() {
+        unsafe {
+            assert_eq!(wcslen(std::ptr::null()), 0);
+            assert_eq!(wcsnlen(std::ptr::null(), 16), 0);
+
+            // Exhaustive alignments (0..16 bytes, including odd unaligned offsets)
+            // and lengths spanning 0..40 UTF-16 code units.
+            let mut raw = vec![0xAAu8; 256];
+            for align in 0..16usize {
+                for len in 0..40usize {
+                    let p = raw.as_mut_ptr().add(align).cast::<u16>();
+                    for i in 0..len {
+                        p.add(i).write_unaligned(0x0100 + (i as u16) * 3);
+                    }
+                    p.add(len).write_unaligned(0);
+                    assert_eq!(wcslen(p), len, "wcslen align={align} len={len}");
+                    for cap in [0, 1, len.saturating_sub(1), len, len + 1, 64] {
+                        assert_eq!(wcsnlen(p, cap), len.min(cap), "wcsnlen align={align} len={len} cap={cap}");
+                    }
+                }
+            }
+
+            // wcscmp / wcsncmp across mismatched alignments, unsigned u16 > 0x7FFF, and NUL cutoffs.
+            let mut ba = vec![0u8; 256];
+            let mut bb = vec![0u8; 256];
+            for al_a in [0usize, 1, 2, 6, 14] {
+                for al_b in [0usize, 1, 4, 8, 12] {
+                    for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 33] {
+                        let pa = ba.as_mut_ptr().add(al_a).cast::<u16>();
+                        let pb = bb.as_mut_ptr().add(al_b).cast::<u16>();
+                        for i in 0..len {
+                            let c = (b'a' as u16) + (i % 26) as u16;
+                            pa.add(i).write_unaligned(c);
+                            pb.add(i).write_unaligned(c);
+                        }
+                        pa.add(len).write_unaligned(0);
+                        pb.add(len).write_unaligned(0);
+                        // Poison past NUL to ensure comparison stops at NUL.
+                        pa.add(len + 1).write_unaligned(0x1111);
+                        pb.add(len + 1).write_unaligned(0x9999);
+                        assert_eq!(wcscmp(pa, pb), 0);
+                        assert_eq!(wcsncmp(pa, pb, len + 10), 0);
+
+                        if len > 0 {
+                            let diff_pos = len - 1;
+                            pa.add(diff_pos).write_unaligned(0x7FFF);
+                            pb.add(diff_pos).write_unaligned(0x8000);
+                            assert_eq!(wcscmp(pa, pb), -1);
+                            assert_eq!(wcscmp(pb, pa), 1);
+                            assert_eq!(wcsncmp(pa, pb, diff_pos), 0);
+                            assert_eq!(wcsncmp(pa, pb, diff_pos + 1), -1);
+                            assert_eq!(wcsncmp(pb, pa, diff_pos + 1), 1);
+                        }
+                    }
+                }
+            }
+
+            // wcsncpy / wcsncat (including odd-aligned dst/src and zero padding).
+            let src_u: Vec<u16> = "hi!".encode_utf16().chain(std::iter::once(0)).collect();
+            let mut dst_bytes = vec![0xCCu8; 32];
+            let dst = dst_bytes.as_mut_ptr().add(1).cast::<u16>();
+            wcsncpy(dst, src_u.as_ptr(), 6);
+            assert_eq!(dst.add(0).read_unaligned(), b'h' as u16);
+            assert_eq!(dst.add(2).read_unaligned(), b'!' as u16);
+            assert_eq!(dst.add(3).read_unaligned(), 0);
+            assert_eq!(dst.add(4).read_unaligned(), 0);
+            assert_eq!(dst.add(5).read_unaligned(), 0);
+            wcsncat(dst, src_u.as_ptr(), 2);
+            assert_eq!(wcslen(dst), 5);
+            assert_eq!(dst.add(4).read_unaligned(), b'i' as u16);
+            assert_eq!(dst.add(5).read_unaligned(), 0);
+
+            // Guard-page test: place NUL / bounded slice flush against a PROT_NONE page.
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let base = libc::mmap(
+                std::ptr::null_mut(),
+                page * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            assert_ne!(base, libc::MAP_FAILED);
+            assert_eq!(libc::mprotect(base.cast::<u8>().add(page).cast(), page, libc::PROT_NONE), 0);
+            let page_end = base.cast::<u8>().add(page);
+            for units in 1..=20usize {
+                let p = page_end.sub(units * 2).cast::<u16>();
+                for i in 0..units - 1 {
+                    p.add(i).write(b'x' as u16);
+                }
+                p.add(units - 1).write(0);
+                assert_eq!(wcslen(p), units - 1);
+                assert_eq!(wcsnlen(p, 1024), units - 1);
+                assert_eq!(wcscmp(p, p), 0);
+                assert_eq!(wcsncmp(p, p, 1024), 0);
+                // Bounded without NUL right at page edge.
+                p.add(units - 1).write(b'z' as u16);
+                assert_eq!(wcsnlen(p, units), units);
+                assert_eq!(wcsncmp(p, p, units), 0);
+            }
+            // Cross-alignment compare with one pointer flush against guard page and one mid-page.
+            let mid = base.cast::<u8>().add(2).cast::<u16>();
+            for i in 0..19 {
+                mid.add(i).write(b'x' as u16);
+            }
+            mid.add(19).write(0);
+            let edge = page_end.sub(40).cast::<u16>();
+            for i in 0..19 {
+                edge.add(i).write(b'x' as u16);
+            }
+            edge.add(19).write(0);
+            assert_eq!(wcscmp(edge, mid), 0);
+            assert_eq!(wcscmp(mid, edge), 0);
+            edge.add(18).write(b'y' as u16);
+            assert_eq!(wcscmp(edge, mid), 1);
+            assert_eq!(wcscmp(mid, edge), -1);
+            assert_eq!(libc::munmap(base, page * 2), 0);
         }
     }
 }

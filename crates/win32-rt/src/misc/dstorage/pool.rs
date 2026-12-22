@@ -2,6 +2,9 @@
 //! DirectStorage asynchronous file I/O and parallel GDeflate tile decoding.
 
 use std::collections::VecDeque;
+use std::fs::File;
+use std::io;
+use std::mem::MaybeUninit;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -223,14 +226,55 @@ fn buf_pool() -> &'static Mutex<BufPoolInner> {
     })
 }
 
-/// Owned byte buffer backed by a recycled `Vec<u8>` whose initialized high-water
-/// length is preserved across reuses to avoid repeated page faults and `__bzero`.
-pub(super) struct PooledBuf {
+fn take_cached(len: usize) -> Option<Vec<u8>> {
+    let mut st = buf_pool().lock().unwrap();
+    // Best-fit search: pick the smallest cached buffer with capacity >= len
+    // (and <= 4x len so a 4 KiB request doesn't hold onto an 8 MiB buffer).
+    let max_waste = len.saturating_mul(4).max(256 * 1024);
+    let mut best_idx: Option<usize> = None;
+    let mut best_cap = usize::MAX;
+    for (i, v) in st.bufs.iter().enumerate() {
+        let cap = v.capacity();
+        if cap >= len && cap <= max_waste && cap < best_cap {
+            best_cap = cap;
+            best_idx = Some(i);
+        }
+    }
+    let idx = best_idx?;
+    let v = st.bufs.swap_remove(idx);
+    st.total_cap = st.total_cap.saturating_sub(v.capacity());
+    Some(v)
+}
+
+fn recycle_buf(mut v: Vec<u8>) {
+    let cap = v.capacity();
+    if cap == 0 || cap > MAX_POOLED_BUF_BYTES {
+        return;
+    }
+    // Always reset logical length to 0 so returned capacity is never assumed
+    // initialized on reuse without going through `UninitPooledBuf` or zeroing.
+    v.clear();
+    if let Ok(mut st) = buf_pool().lock() {
+        if st.bufs.len() < MAX_POOLED_BUFS && st.total_cap + cap <= MAX_POOL_TOTAL_BYTES {
+            st.total_cap += cap;
+            st.bufs.push(v);
+        }
+    }
+}
+
+/// Owned, uninitialized byte buffer backed by a recycled `Vec<u8>` (or fresh
+/// `Vec::with_capacity` without zero-fill).
+///
+/// Only exposes `&mut [MaybeUninit<u8>]` / `*mut u8` until the caller has
+/// initialized every byte in `0..len` and promotes it via [`assume_init`].
+/// If dropped before promotion, the backing allocation returns cleanly to the
+/// pool with `len == 0`, preserving Rust's initialization invariant.
+pub(super) struct UninitPooledBuf {
     buf: Vec<u8>,
     len: usize,
 }
 
-impl PooledBuf {
+impl UninitPooledBuf {
     pub(super) fn acquire(len: usize) -> Self {
         if len == 0 {
             return Self {
@@ -238,37 +282,156 @@ impl PooledBuf {
                 len: 0,
             };
         }
-        let mut chosen: Option<Vec<u8>> = None;
-        {
-            let mut st = buf_pool().lock().unwrap();
-            // Best-fit search: pick the smallest cached buffer with capacity >= len
-            // (and <= 4x len so a 4 KiB request doesn't hold onto an 8 MiB buffer).
-            let max_waste = len.saturating_mul(4).max(256 * 1024);
-            let mut best_idx: Option<usize> = None;
-            let mut best_cap = usize::MAX;
-            for (i, v) in st.bufs.iter().enumerate() {
-                let cap = v.capacity();
-                if cap >= len && cap <= max_waste && cap < best_cap {
-                    best_cap = cap;
-                    best_idx = Some(i);
-                }
-            }
-            if let Some(idx) = best_idx {
-                let v = st.bufs.swap_remove(idx);
-                st.total_cap = st.total_cap.saturating_sub(v.capacity());
-                chosen = Some(v);
-            }
+        let mut buf = take_cached(len).unwrap_or_else(|| Vec::with_capacity(len));
+        buf.clear();
+        debug_assert!(buf.capacity() >= len);
+        Self { buf, len }
+    }
+
+    #[inline]
+    pub(super) fn as_mut_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
+        &mut self.buf.spare_capacity_mut()[..self.len]
+    }
+
+    #[inline]
+    pub(super) fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.buf.as_mut_ptr()
+    }
+
+    /// Promote into an initialized [`PooledBuf`].
+    ///
+    /// # Safety
+    /// Every byte in `0..len` (where `len` was passed to [`acquire`]) must have
+    /// been initialized prior to calling this method.
+    #[inline]
+    pub(super) unsafe fn assume_init(mut self) -> PooledBuf {
+        let mut buf = std::mem::take(&mut self.buf);
+        let len = self.len;
+        self.len = 0;
+        buf.set_len(len);
+        PooledBuf { buf, len }
+    }
+}
+
+impl Drop for UninitPooledBuf {
+    fn drop(&mut self) {
+        recycle_buf(std::mem::take(&mut self.buf));
+    }
+}
+
+/// Owned, initialized byte buffer backed by a recycled `Vec<u8>`.
+/// Invariant: `self.buf[..self.len]` is strictly initialized (`self.buf.len() >= self.len`).
+pub(super) struct PooledBuf {
+    buf: Vec<u8>,
+    len: usize,
+}
+
+impl PooledBuf {
+    #[inline]
+    pub(super) fn empty() -> Self {
+        Self {
+            buf: Vec::new(),
+            len: 0,
         }
-        let buf = match chosen {
+    }
+
+    /// Acquire a recycled buffer of `len` bytes with no redundant zero-fill on
+    /// fresh allocation; caller must fully overwrite `0..len` before reading.
+    #[inline]
+    pub(super) fn acquire_uninit(len: usize) -> UninitPooledBuf {
+        UninitPooledBuf::acquire(len)
+    }
+
+    /// Acquire a buffer of `len` zeroed bytes (fresh allocations use `calloc`
+    /// via `vec![0; len]`; recycled buffers are explicitly cleared). Use this
+    /// whenever exposing destination memory to untrusted guest decompressors
+    /// so neither uninitialized heap nor stale bytes from prior requests leak.
+    pub(super) fn acquire_zeroed(len: usize) -> Self {
+        if len == 0 {
+            return Self::empty();
+        }
+        let buf = match take_cached(len) {
             Some(mut v) => {
-                if v.len() < len {
-                    v.resize(len, 0);
-                }
+                v.clear();
+                v.resize(len, 0);
                 v
             }
             None => vec![0u8; len],
         };
         Self { buf, len }
+    }
+
+    /// Acquire a pooled buffer initialized with a copy of `src` without prior
+    /// zero-initialization.
+    pub(super) fn from_copy(src: &[u8]) -> Self {
+        if src.is_empty() {
+            return Self::empty();
+        }
+        let mut dst = UninitPooledBuf::acquire(src.len());
+        // SAFETY: `dst` has capacity >= `src.len()`, `src` is valid for
+        // `src.len()` bytes, the allocations do not overlap, and all
+        // `src.len()` bytes are initialized before `assume_init`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr(), src.len());
+            dst.assume_init()
+        }
+    }
+
+    /// Read exactly `len` bytes from `file` starting at `offset` directly into
+    /// an uninitialized pooled buffer via `pread`, avoiding redundant zero-fill
+    /// and never exposing unwritten bytes on short reads or EOF.
+    pub(super) fn read_exact_at(file: &File, offset: u64, len: usize) -> io::Result<Self> {
+        if len == 0 {
+            return Ok(Self::empty());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let fd = file.as_raw_fd();
+            let mut dst = UninitPooledBuf::acquire(len);
+            let mut done = 0usize;
+            while done < len {
+                let off_u64 = offset
+                    .checked_add(done as u64)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file offset overflow"))?;
+                let off = libc::off_t::try_from(off_u64)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file offset overflow"))?;
+                let rem = len - done;
+                // SAFETY: `dst` owns at least `len` writable bytes; `done < len`
+                // so `[done..done + rem]` stays strictly within the allocation.
+                let n = unsafe {
+                    libc::pread(
+                        fd,
+                        dst.as_mut_ptr().add(done) as *mut libc::c_void,
+                        rem,
+                        off,
+                    )
+                };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                done += n as usize;
+            }
+            // SAFETY: Loop exited only when `done == len`, so `pread` wrote all
+            // `len` bytes of `dst`.
+            Ok(unsafe { dst.assume_init() })
+        }
+        #[cfg(not(unix))]
+        {
+            let mut dst = Self::acquire_zeroed(len);
+            std::os::windows::fs::FileExt::seek_read(file, &mut dst, offset)?;
+            Ok(dst)
+        }
     }
 
     /// Decompose into raw heap parts `(ptr, len, init_len, cap)` for handoff
@@ -314,16 +477,6 @@ impl DerefMut for PooledBuf {
 
 impl Drop for PooledBuf {
     fn drop(&mut self) {
-        let v = std::mem::take(&mut self.buf);
-        let cap = v.capacity();
-        if cap == 0 || cap > MAX_POOLED_BUF_BYTES {
-            return;
-        }
-        if let Ok(mut st) = buf_pool().lock() {
-            if st.bufs.len() < MAX_POOLED_BUFS && st.total_cap + cap <= MAX_POOL_TOTAL_BYTES {
-                st.total_cap += cap;
-                st.bufs.push(v);
-            }
-        }
+        recycle_buf(std::mem::take(&mut self.buf));
     }
 }

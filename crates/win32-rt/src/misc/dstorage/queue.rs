@@ -5,7 +5,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::fs::File;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
+#[cfg(target_vendor = "apple")]
+use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
@@ -36,10 +38,18 @@ use crate::types::{unix_to_filetime, FALSE};
 // IDStorageFile (IUnknown + Close + GetFileInformation)
 // ============================================================================
 
+/// Files at or above 1 MiB opened through `IDStorageFactory::OpenFile` are
+/// marked `F_NOCACHE` on Apple targets so bulk streaming reads do not evict hot
+/// pages from the unified buffer cache, while smaller manifests/headers stay cached.
+#[cfg(target_vendor = "apple")]
+pub(super) const NOCACHE_MIN_BYTES: u64 = 1024 * 1024;
+
 pub(super) struct DStorageFileState {
     pub(super) guest_path: String,
     pub(super) file: RwLock<Option<File>>,
     cached_len: AtomicU64,
+    #[cfg_attr(not(test), allow(dead_code))]
+    nocache_enabled: bool,
 }
 
 struct FileObj {
@@ -53,7 +63,7 @@ impl DStorageFileState {
             return Err(E_HANDLE);
         };
         if len == 0 {
-            return Ok(PooledBuf::acquire(0));
+            return Ok(PooledBuf::empty());
         }
         let end = offset.checked_add(len as u64).ok_or(E_DSTORAGE_END_OF_FILE)?;
         let cached = self.cached_len.load(Ordering::Relaxed);
@@ -64,10 +74,7 @@ impl DStorageFileState {
                 return Err(E_DSTORAGE_END_OF_FILE);
             }
         }
-        let mut buf = PooledBuf::acquire(len);
-        f.read_exact_at(&mut buf, offset)
-            .map_err(|e| io_error_to_hresult(&e))?;
-        Ok(buf)
+        PooledBuf::read_exact_at(f, offset, len).map_err(|e| io_error_to_hresult(&e))
     }
 
     fn close(&self) {
@@ -143,12 +150,38 @@ fn file_vtable() -> *const usize {
 
 pub(super) fn new_file_obj(guest_path: String, file: File) -> usize {
     let initial_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    #[cfg(target_vendor = "apple")]
+    let nocache_enabled = if initial_len >= NOCACHE_MIN_BYTES {
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1 as libc::c_int) };
+        if rc != 0 {
+            log::debug!(
+                target: "dstorage",
+                "fcntl(F_NOCACHE) failed for {guest_path:?}: {}",
+                std::io::Error::last_os_error()
+            );
+            false
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+    #[cfg(not(target_vendor = "apple"))]
+    let nocache_enabled = false;
     let state = Arc::new(DStorageFileState {
         guest_path,
         file: RwLock::new(Some(file)),
         cached_len: AtomicU64::new(initial_len),
+        nocache_enabled,
     });
     ComObj::new(file_vtable(), FileObj { state }) as usize
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) unsafe fn file_nocache_enabled(file_iface: usize) -> bool {
+    com_from_iface::<FileObj>(file_iface as *mut c_void, file_vtable())
+        .map(|o| o.inner.state.nocache_enabled)
+        .unwrap_or(false)
 }
 
 // ============================================================================
@@ -1172,14 +1205,12 @@ impl QueuedRequest {
             QueuedSource::Memory { ptr, size } => {
                 let sz = *size as usize;
                 if sz == 0 {
-                    Ok(PooledBuf::acquire(0))
+                    Ok(PooledBuf::empty())
                 } else if *ptr == 0 {
                     Err(E_INVALIDARG)
                 } else {
-                    let mut out = PooledBuf::acquire(sz);
                     let slice = unsafe { std::slice::from_raw_parts(*ptr as *const u8, sz) };
-                    out.copy_from_slice(slice);
-                    Ok(out)
+                    Ok(PooledBuf::from_copy(slice))
                 }
             }
             QueuedSource::File { file, offset, size } => {
@@ -1954,7 +1985,7 @@ impl QueueState {
                                 let completion =
                                     Arc::new(Mutex::new(CustomDecompCompletion::Done {
                                         hresult: err_hr,
-                                        decompressed: PooledBuf::acquire(0),
+                                        decompressed: PooledBuf::empty(),
                                     }));
                                 st.submitted[idx] =
                                     SubmittedEntry::InFlightCustom(PendingCustomRequest {
@@ -2741,7 +2772,7 @@ impl CustomDecompQueueState {
                 id,
                 compression_format,
                 src_buf: RawHeapBuf::from_pooled(src_bytes),
-                dst_buf: RawHeapBuf::from_pooled(PooledBuf::acquire(dst_size)),
+                dst_buf: RawHeapBuf::from_pooled(PooledBuf::acquire_zeroed(dst_size)),
                 queue: Arc::clone(queue),
                 completion,
             });
@@ -2850,7 +2881,7 @@ impl CustomDecompQueueState {
                 let decompressed = if r.result >= 0 {
                     job.dst_buf.into_pooled()
                 } else {
-                    PooledBuf::acquire(0)
+                    PooledBuf::empty()
                 };
                 *job.completion.lock().unwrap() = CustomDecompCompletion::Done {
                     hresult: r.result,

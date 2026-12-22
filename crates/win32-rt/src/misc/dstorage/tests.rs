@@ -2838,3 +2838,96 @@ fn dstorage_concurrent_set_request_results_and_close_mid_flight() {
         com_release(factory);
     }
 }
+
+#[test]
+fn pooled_buf_uninit_zeroed_copy_and_read_exact_at() {
+    use super::pool::PooledBuf;
+    use std::io::{ErrorKind, Write};
+
+    // Dirty a unique-sized pooled buffer, drop it back into the pool, and confirm
+    // `acquire_zeroed` clears recycled bytes so guest decompressors never see them.
+    let sz = 131_337usize;
+    {
+        let mut b = PooledBuf::acquire_zeroed(sz);
+        assert!(b.iter().all(|&x| x == 0));
+        b.fill(0xA5);
+    }
+    {
+        let b = PooledBuf::acquire_zeroed(sz);
+        assert_eq!(b.len(), sz);
+        assert!(b.iter().all(|&x| x == 0), "recycled acquire_zeroed must clear stale bytes");
+    }
+
+    // `from_copy` initializes without prior zero-fill and returns exact contents.
+    let payload: Vec<u8> = (0usize..4099).map(|i| (i.wrapping_mul(37) ^ 0x5A) as u8).collect();
+    let copied = PooledBuf::from_copy(&payload);
+    assert_eq!(&*copied, payload.as_slice());
+
+    // Dropping `UninitPooledBuf` before `assume_init` recycles safely without exposing garbage.
+    {
+        let mut u = PooledBuf::acquire_uninit(sz);
+        u.as_mut_uninit()[0].write(0xFE);
+    }
+    assert!(PooledBuf::acquire_zeroed(sz).iter().all(|&x| x == 0));
+
+    // `read_exact_at` reads full slices and returns UnexpectedEof on short reads without UB.
+    let tmp = std::env::temp_dir().join(format!("dstorage_pool_test_{}.bin", std::process::id()));
+    {
+        let mut f = std::fs::File::create(&tmp).unwrap();
+        f.write_all(&payload).unwrap();
+    }
+    let f = std::fs::File::open(&tmp).unwrap();
+    let got = PooledBuf::read_exact_at(&f, 13, 2500).unwrap();
+    assert_eq!(&*got, &payload[13..2513]);
+    let err = PooledBuf::read_exact_at(&f, payload.len() as u64 - 10, 64).err().unwrap();
+    assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+    let _ = std::fs::remove_file(&tmp);
+
+    // Multi-tile GDeflate decode via uninitialized pooled buffer + corrupt stream rejection.
+    let raw: Vec<u8> = (0..super::gdeflate::GDEFLATE_TILE_SIZE * 5 + 321)
+        .map(|i| ((i / 17).wrapping_mul(13) ^ (i & 0xFF)) as u8)
+        .collect();
+    let comp = super::gdeflate::compress_gdeflate(&raw, 1).unwrap();
+    let dec = super::gdeflate::decompress_gdeflate_to_vec(&comp).unwrap();
+    assert_eq!(dec, raw);
+    let mut bad = comp.clone();
+    if let Some(last) = bad.last_mut() {
+        *last ^= 0xFF;
+    }
+    assert!(super::gdeflate::decompress_gdeflate_to_vec(&bad[..bad.len() - 4]).is_err());
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn open_file_sets_nocache_only_for_large_files_and_reads_unaligned() {
+    use super::queue::{file_nocache_enabled, new_file_obj, NOCACHE_MIN_BYTES};
+    use std::io::Write;
+
+    let pid = std::process::id();
+    let small_path = std::env::temp_dir().join(format!("dstorage_small_{pid}.bin"));
+    let large_path = std::env::temp_dir().join(format!("dstorage_large_{pid}.bin"));
+    let small_data = vec![0x33u8; 4096];
+    let large_len = NOCACHE_MIN_BYTES as usize + 7777;
+    let large_data: Vec<u8> = (0..large_len).map(|i| (i.wrapping_mul(19) as u8) ^ 0xC3).collect();
+    std::fs::File::create(&small_path).unwrap().write_all(&small_data).unwrap();
+    std::fs::File::create(&large_path).unwrap().write_all(&large_data).unwrap();
+
+    unsafe {
+        let small_f = new_file_obj("small.bin".into(), std::fs::File::open(&small_path).unwrap());
+        let large_f = new_file_obj("large.bin".into(), std::fs::File::open(&large_path).unwrap());
+        assert!(!file_nocache_enabled(small_f), "small file should remain cached");
+        assert!(file_nocache_enabled(large_f), "file >= 1 MiB should enable F_NOCACHE");
+        com_release(small_f);
+        com_release(large_f);
+    }
+
+    // Verify F_NOCACHE reads work at unaligned offsets and sizes on APFS.
+    let f = std::fs::File::open(&large_path).unwrap();
+    unsafe {
+        assert_eq!(libc::fcntl(std::os::unix::io::AsRawFd::as_raw_fd(&f), libc::F_NOCACHE, 1), 0);
+    }
+    let slice = super::pool::PooledBuf::read_exact_at(&f, 4093, 65_541).unwrap();
+    assert_eq!(&*slice, &large_data[4093..4093 + 65_541]);
+    let _ = std::fs::remove_file(&small_path);
+    let _ = std::fs::remove_file(&large_path);
+}

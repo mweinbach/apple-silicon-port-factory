@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::OnceLock;
 
@@ -509,7 +510,7 @@ thread_local! {
 fn do_deferred_copy(
     r: &mut GDeflateReader<'_>,
     offset_table: &[u32; OFFSET_ENOUGH],
-    dst: &mut [u8],
+    dst: &mut [MaybeUninit<u8>],
 ) -> Result<(), i32> {
     let copy = r.copies[r.idx];
     let mut entry = offset_table[r.bits_const::<{ OFFSET_TABLEBITS as u32 }>()];
@@ -562,7 +563,9 @@ fn do_deferred_copy(
 }
 
 /// Decompress one GDeflate v1 tile (up to 64 KiB) into `dst`.
-fn decompress_gdeflate_tile(tile_src: &[u8], dst: &mut [u8]) -> Result<usize, i32> {
+///
+/// On `Ok(n)`, every byte in `dst[..dst.len()]` has been initialized (and `n == dst.len()`).
+fn decompress_gdeflate_tile(tile_src: &[u8], dst: &mut [MaybeUninit<u8>]) -> Result<usize, i32> {
     TILE_SCRATCH.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let scratch = borrow.get_or_insert_with(TileDecodeScratch::new);
@@ -572,7 +575,7 @@ fn decompress_gdeflate_tile(tile_src: &[u8], dst: &mut [u8]) -> Result<usize, i3
 
 fn decompress_gdeflate_tile_with_scratch(
     tile_src: &[u8],
-    dst: &mut [u8],
+    dst: &mut [MaybeUninit<u8>],
     scratch: &mut TileDecodeScratch,
 ) -> Result<usize, i32> {
     if tile_src.is_empty() {
@@ -596,7 +599,7 @@ fn decompress_gdeflate_tile_with_scratch(
                     return Err(E_DSTORAGE_DECOMPRESSION_ERROR);
                 }
                 for _ in 0..len {
-                    dst[out_pos] = r.pop_bits(8)? as u8;
+                    dst[out_pos].write(r.pop_bits(8)? as u8);
                     out_pos += 1;
                     r.advance();
                 }
@@ -724,7 +727,7 @@ fn decompress_gdeflate_tile_with_scratch(
                             if out_pos == dst.len() {
                                 return Err(E_DSTORAGE_DECOMPRESSION_ERROR);
                             }
-                            dst[out_pos] = (entry >> HUFFDEC_RESULT_SHIFT) as u8;
+                            dst[out_pos].write((entry >> HUFFDEC_RESULT_SHIFT) as u8);
                             out_pos += 1;
                             r.advance();
                             continue;
@@ -757,6 +760,9 @@ fn decompress_gdeflate_tile_with_scratch(
                         r.copy_complete();
                     }
                     r.advance();
+                }
+                if r.is_copy != 0 {
+                    return Err(E_DSTORAGE_DECOMPRESSION_ERROR);
                 }
             }
             _ => return Err(E_DSTORAGE_DECOMPRESSION_ERROR),
@@ -1303,7 +1309,14 @@ const PARALLEL_TILE_THRESHOLD: usize = 4;
 
 /// Validate tile offset table and decode all tiles into `out[..hdr.total_uncomp]`,
 /// fanning out across the shared DirectStorage worker pool for multi-tile streams.
-fn decompress_gdeflate_tiles_into(src: &[u8], hdr: &GDeflateHeader, out: &mut [u8]) -> Result<usize, i32> {
+///
+/// On `Ok(n)`, `n == hdr.total_uncomp` and every byte in `out[..hdr.total_uncomp]`
+/// has been initialized.
+fn decompress_gdeflate_tiles_into(
+    src: &[u8],
+    hdr: &GDeflateHeader,
+    out: &mut [MaybeUninit<u8>],
+) -> Result<usize, i32> {
     if hdr.num_tiles == 0 {
         return Ok(0);
     }
@@ -1385,7 +1398,10 @@ fn decompress_gdeflate_tiles_into(src: &[u8], hdr: &GDeflateHeader, out: &mut [u
         // and `out_off + tile_uncomp_len <= hdr.total_uncomp <= out.len()`, so all
         // mutable slices are strictly non-overlapping and live for the entire `run_scoped`.
         let tile_dst = unsafe {
-            std::slice::from_raw_parts_mut((out_base as *mut u8).add(out_off), tile_uncomp_len)
+            std::slice::from_raw_parts_mut(
+                (out_base as *mut MaybeUninit<u8>).add(out_off),
+                tile_uncomp_len,
+            )
         };
         match decompress_gdeflate_tile(tile_src, tile_dst) {
             Ok(written) if written == tile_uncomp_len => {}
@@ -1411,15 +1427,19 @@ fn decompress_gdeflate_tiles_into(src: &[u8], hdr: &GDeflateHeader, out: &mut [u
 }
 
 /// Decompress a Microsoft GDeflate v1 `TileStream` into a recycled [`PooledBuf`].
-/// Avoids repeated large allocation page faults and `__bzero` on hot streaming paths.
+/// Writes directly into uninitialized pooled storage without prior zero-fill,
+/// promoting to [`PooledBuf`] only after every tile writes its exact expected length.
 pub(super) fn decompress_gdeflate_to_pooled(src: &[u8]) -> Result<PooledBuf, i32> {
     let hdr = parse_gdeflate_header(src)?;
     if hdr.num_tiles == 0 {
-        return Ok(PooledBuf::acquire(0));
+        return Ok(PooledBuf::empty());
     }
-    let mut out = PooledBuf::acquire(hdr.total_uncomp);
-    decompress_gdeflate_tiles_into(src, &hdr, &mut out)?;
-    Ok(out)
+    let mut out = PooledBuf::acquire_uninit(hdr.total_uncomp);
+    let written = decompress_gdeflate_tiles_into(src, &hdr, out.as_mut_uninit())?;
+    debug_assert_eq!(written, hdr.total_uncomp);
+    // SAFETY: `decompress_gdeflate_tiles_into` succeeded only after every tile
+    // initialized its full contiguous range covering `0..hdr.total_uncomp`.
+    Ok(unsafe { out.assume_init() })
 }
 
 /// Decompress a Microsoft GDeflate v1 `TileStream` into a newly allocated `Vec<u8>`.
@@ -1429,8 +1449,17 @@ pub fn decompress_gdeflate_to_vec(src: &[u8]) -> Result<Vec<u8>, i32> {
     if hdr.num_tiles == 0 {
         return Ok(Vec::new());
     }
-    let mut out = vec![0u8; hdr.total_uncomp];
-    decompress_gdeflate_tiles_into(src, &hdr, &mut out)?;
+    let mut out = Vec::with_capacity(hdr.total_uncomp);
+    let written = decompress_gdeflate_tiles_into(
+        src,
+        &hdr,
+        &mut out.spare_capacity_mut()[..hdr.total_uncomp],
+    )?;
+    debug_assert_eq!(written, hdr.total_uncomp);
+    // SAFETY: `decompress_gdeflate_tiles_into` initialized all `hdr.total_uncomp` bytes.
+    unsafe {
+        out.set_len(hdr.total_uncomp);
+    }
     Ok(out)
 }
 

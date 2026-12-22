@@ -4,15 +4,114 @@
 /// the `*A` APIs lossless; Windows 10 1903+ supports this as process ACP.
 pub const ACP: u32 = 65001;
 
-pub unsafe fn wcslen(p: *const u16) -> usize {
-    if p.is_null() {
+/// Unaligned-safe, page-boundary-safe bounded UTF-16 (`u16`) string length.
+/// Darwin's `libc::wcs*` operates on 32-bit `wchar_t`, so we use an `aarch64`
+/// NEON 16-byte-aligned scan for 2-byte-aligned UTF-16 pointers and a scalar
+/// `read_unaligned` loop for odd-aligned guest pointers.
+pub unsafe fn wcsnlen(p: *const u16, n: usize) -> usize {
+    if p.is_null() || n == 0 {
         return 0;
     }
-    let mut n = 0;
-    while p.add(n).read_unaligned() != 0 {
-        n += 1;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if (p as usize) & 1 == 0 {
+        use std::arch::aarch64::{vceqq_u16, vdupq_n_u16, vget_lane_u64, vld1q_u16, vmovn_u16, vreinterpret_u64_u8};
+        let zero = vdupq_n_u16(0);
+        let lead_bytes = (p as usize) & 15;
+        let lead = lead_bytes >> 1; // 0..=7
+        // Align down to 16 bytes; since `p` is 2-byte aligned and readable, the
+        // aligned 16-byte chunk never crosses a 4 KiB/16 KiB hardware page.
+        let mut cur = p.cast::<u8>().wrapping_sub(lead_bytes).cast::<u16>();
+        let eq = vceqq_u16(vld1q_u16(cur), zero);
+        let mut mask = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(eq)), 0) >> (lead * 8);
+        if mask != 0 {
+            return ((mask.trailing_zeros() as usize) >> 3).min(n);
+        }
+        let mut count = 8 - lead;
+        if count >= n {
+            return n;
+        }
+        loop {
+            cur = cur.add(8);
+            let eq = vceqq_u16(vld1q_u16(cur), zero);
+            mask = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(eq)), 0);
+            let rem = n - count;
+            if mask != 0 {
+                return count + ((mask.trailing_zeros() as usize) >> 3).min(rem);
+            }
+            if rem <= 8 {
+                return n;
+            }
+            count += 8;
+        }
     }
-    n
+    let mut i = 0;
+    while i < n && p.add(i).read_unaligned() != 0 {
+        i += 1;
+    }
+    i
+}
+
+/// Unaligned-safe, page-boundary-safe bounded unsigned UTF-16 (`u16`) compare
+/// returning `-1`, `0`, or `1` (matching MSVC `wcsncmp`).
+pub unsafe fn wcsncmp(a: *const u16, b: *const u16, mut n: usize) -> i32 {
+    if n == 0 {
+        return 0;
+    }
+    let mut pa = a;
+    let mut pb = b;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if ((pa as usize) | (pb as usize)) & 1 == 0 {
+        use std::arch::aarch64::{
+            vceqq_u16, vdupq_n_u16, vget_lane_u64, vld1q_u16, vmovn_u16, vmvnq_u16, vorrq_u16,
+            vreinterpret_u64_u8,
+        };
+        let zero = vdupq_n_u16(0);
+        while n >= 8 {
+            // Only do 16-byte NEON loads when neither pointer can cross a 4 KiB
+            // page boundary (divides both 4 KiB and 16 KiB Apple pages).
+            if ((pa as usize) & 0xFFF) <= 0xFF0 && ((pb as usize) & 0xFFF) <= 0xFF0 {
+                let va = vld1q_u16(pa);
+                let vb = vld1q_u16(pb);
+                let stop = vorrq_u16(vmvnq_u16(vceqq_u16(va, vb)), vceqq_u16(va, zero));
+                let mask = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(stop)), 0);
+                if mask != 0 {
+                    let idx = (mask.trailing_zeros() as usize) >> 3;
+                    let x = pa.add(idx).read();
+                    let y = pb.add(idx).read();
+                    return if x < y { -1 } else if x > y { 1 } else { 0 };
+                }
+                pa = pa.add(8);
+                pb = pb.add(8);
+                n -= 8;
+            } else {
+                let x = pa.read();
+                let y = pb.read();
+                if x != y {
+                    return if x < y { -1 } else { 1 };
+                }
+                if x == 0 {
+                    return 0;
+                }
+                pa = pa.add(1);
+                pb = pb.add(1);
+                n -= 1;
+            }
+        }
+    }
+    for i in 0..n {
+        let (x, y) = (pa.add(i).read_unaligned(), pb.add(i).read_unaligned());
+        if x != y {
+            return if x < y { -1 } else { 1 };
+        }
+        if x == 0 {
+            return 0;
+        }
+    }
+    0
+}
+
+pub unsafe fn wcslen(p: *const u16) -> usize {
+    wcsnlen(p, usize::MAX)
 }
 
 pub unsafe fn strlen(p: *const u8) -> usize {
