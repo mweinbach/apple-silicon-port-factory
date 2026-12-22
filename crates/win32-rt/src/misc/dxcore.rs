@@ -9,9 +9,7 @@ use crate::com::{
     DXGI_ERROR_NOT_FOUND, Guid,
 };
 use crate::d3d12::mtl;
-use crate::dxgi::adapter::{
-    adapter_luid, REVISION_APPLE, SUBSYS_APPLE, UMD_DRIVER_VERSION, VENDOR_APPLE,
-};
+use crate::dxgi::adapter::{adapter_luid, REVISION_APPLE, SUBSYS_APPLE};
 use crate::types::*;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -186,9 +184,9 @@ impl AdapterInfo {
         let luid_u64 = adapter_luid();
         Some(Self {
             luid: LUID::from_u64(luid_u64),
-            driver_version: UMD_DRIVER_VERSION,
+            driver_version: crate::dxgi::adapter::reported_driver_version(),
             description: dev.name.clone(),
-            vendor_id: VENDOR_APPLE,
+            vendor_id: crate::dxgi::adapter::reported_vendor_id(),
             device_id: dev.pci_device_id(),
             sub_sys_id: SUBSYS_APPLE,
             revision: REVISION_APPLE,
@@ -951,6 +949,7 @@ pub unsafe extern "win64" fn DXCoreCreateAdapterFactory(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dxgi::adapter::{UMD_DRIVER_VERSION, VENDOR_APPLE};
 
     unsafe fn vtbl_fn<F: Copy>(obj: *mut c_void, slot: usize) -> F {
         let vtbl = *(obj as *const *const usize);

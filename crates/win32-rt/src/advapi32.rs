@@ -862,7 +862,7 @@ impl Registry {
         };
         let matching_dev_id = format!(
             "pci\\ven_{:04x}&dev_{:04x}",
-            crate::dxgi::adapter::VENDOR_APPLE,
+            crate::dxgi::adapter::reported_vendor_id(),
             gpu_dev_id
         );
         let disp_class = "hklm\\system\\currentcontrolset\\control\\class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
@@ -877,12 +877,12 @@ impl Registry {
         reg.seed_sz(hid_class, "Class", "HIDClass");
         reg.seed_sz(hid_class, "", "Human Interface Devices");
         let disp_adapter = format!("{disp_class}\\0000");
-        reg.seed_sz(&disp_adapter, "DriverVersion", crate::dxgi::adapter::UMD_DRIVER_VERSION_STR);
+        reg.seed_sz(&disp_adapter, "DriverVersion", crate::dxgi::adapter::reported_driver_version_str());
         reg.seed_sz(&disp_adapter, "DriverDate", crate::dxgi::adapter::UMD_DRIVER_DATE_STR);
         // Windows FILETIME for 2026-11-01 00:00:00 UTC (matches DriverDate "11-01-2026").
         reg.seed_binary(&disp_adapter, "DriverDateData", &134_379_648_000_000_000u64.to_le_bytes());
         reg.seed_sz(&disp_adapter, "DriverDesc", gpu_name);
-        reg.seed_sz(&disp_adapter, "ProviderName", "Apple Inc.");
+        reg.seed_sz(&disp_adapter, "ProviderName", crate::dxgi::adapter::reported_vendor_name());
         reg.seed_sz(&disp_adapter, "MatchingDeviceId", &matching_dev_id);
         reg.seed_sz(&disp_adapter, "HardwareInformation.AdapterString", gpu_name);
         reg.seed_sz(&disp_adapter, "HardwareInformation.ChipType", gpu_name);

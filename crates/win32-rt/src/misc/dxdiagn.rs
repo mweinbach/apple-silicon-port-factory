@@ -11,9 +11,7 @@ use crate::com::{
     ComObj, Guid, IID_IClassFactory,
 };
 use crate::d3d12::mtl;
-use crate::dxgi::adapter::{
-    REVISION_APPLE, SUBSYS_APPLE, UMD_DRIVER_DATE_STR, UMD_DRIVER_VERSION_STR, VENDOR_APPLE,
-};
+use crate::dxgi::adapter::{REVISION_APPLE, SUBSYS_APPLE, UMD_DRIVER_DATE_STR};
 use crate::misc::oleaut32::SysAllocString;
 use crate::strings::{from_wide, to_wide_z};
 use crate::types::{BOOL, E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, HRESULT, S_FALSE, S_OK};
@@ -313,11 +311,14 @@ fn build_display_devices_node() -> DiagNode {
     let mode_str = format!("{w} x {h} (32 bit) ({hz}Hz)");
     let mem_str = format!("{vram_mb:.1} MB");
 
+    let vendor_id = crate::dxgi::adapter::reported_vendor_id();
+    let vendor_name = crate::dxgi::adapter::reported_vendor_name();
+    let drv_ver = crate::dxgi::adapter::reported_driver_version_str();
     dev.bstr("szDriverName", "applemetal.dll");
     dev.bstr("szDescription", &gpu_name);
     dev.bstr("szDeviceName", "\\\\.\\DISPLAY1");
-    dev.bstr("szDriverVersion", UMD_DRIVER_VERSION_STR);
-    dev.bstr("szVendorId", format!("0x{VENDOR_APPLE:04x}"));
+    dev.bstr("szDriverVersion", drv_ver);
+    dev.bstr("szVendorId", format!("0x{vendor_id:04x}"));
     dev.bstr("szDeviceId", format!("0x{dev_id:04x}"));
     dev.bstr("szSubSysId", format!("0x{SUBSYS_APPLE:08x}"));
     dev.bstr("szRevisionId", format!("0x{REVISION_APPLE:04x}"));
@@ -325,12 +326,12 @@ fn build_display_devices_node() -> DiagNode {
         "szDeviceIdentifier",
         format!("{{{}}}", deterministic_guid_str(&gpu_name, 0).to_ascii_uppercase()),
     );
-    dev.bstr("szManufacturer", "Apple Inc.");
+    dev.bstr("szManufacturer", vendor_name);
     dev.bstr("szChipType", &gpu_name);
     dev.bstr("szDACType", "Integrated RAMDAC");
     dev.bstr("szRevision", format!("{REVISION_APPLE}"));
     dev.bstr("szKeyDeviceKey", "");
-    dev.bstr("szKeyDeviceID", format!("PCI\\VEN_{VENDOR_APPLE:04X}&DEV_{dev_id:04X}"));
+    dev.bstr("szKeyDeviceID", format!("PCI\\VEN_{vendor_id:04X}&DEV_{dev_id:04X}"));
     dev.bstr("szDisplayMemoryLocalized", &mem_str);
     dev.bstr("szDisplayMemoryEnglish", &mem_str);
     dev.ui4("dwWidth", w);

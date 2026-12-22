@@ -48,6 +48,7 @@ pub fn register_names() {
 }
 
 pub const VENDOR_APPLE: u32 = 0x106B;
+pub const VENDOR_NVIDIA: u32 = 0x10DE;
 /// Non-zero Apple PCI subsystem vendor/device identifier (`SubSysId`).
 pub const SUBSYS_APPLE: u32 = 0x106B_0001;
 /// Non-zero PCI hardware revision (`Revision`).
@@ -58,6 +59,43 @@ pub const UMD_DRIVER_VERSION_STR: &str = "32.0.15.4000";
 pub const UMD_DRIVER_DATE_STR: &str = "11-01-2026";
 /// Packed 64-bit WDDM 3.2 UMD driver version (`32.0.15.4000`) for `CheckInterfaceSupport`.
 pub const UMD_DRIVER_VERSION: u64 = (32u64 << 48) | (0u64 << 32) | (15u64 << 16) | 4000u64;
+/// NVIDIA-compatible WDDM 3.2 UMD driver version (`572.16`, matching `nvapi64` and `slstub`)
+/// used when `PORT_GPU_VENDOR=nvidia` is explicitly enabled.
+pub const NVIDIA_UMD_DRIVER_VERSION_STR: &str = "32.0.15.7216";
+/// Packed 64-bit form of [`NVIDIA_UMD_DRIVER_VERSION_STR`].
+pub const NVIDIA_UMD_DRIVER_VERSION: u64 = (32u64 << 48) | (0u64 << 32) | (15u64 << 16) | 7216u64;
+
+fn parse_nvidia_vendor_override(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim().eq_ignore_ascii_case("nvidia"))
+}
+
+/// True when `PORT_GPU_VENDOR=nvidia` is explicitly set (opt-in for titles that
+/// gate DLSS/DLSS-RR behind `VendorId == 0x10DE`).
+pub fn nvidia_vendor_override() -> bool {
+    let raw = std::env::var("PORT_GPU_VENDOR").ok();
+    parse_nvidia_vendor_override(raw.as_deref())
+}
+
+/// Effective PCI vendor ID reported to the guest (`0x106B` Apple by default,
+/// `0x10DE` NVIDIA when `PORT_GPU_VENDOR=nvidia`).
+pub fn reported_vendor_id() -> u32 {
+    if nvidia_vendor_override() { VENDOR_NVIDIA } else { VENDOR_APPLE }
+}
+
+/// Effective display adapter manufacturer string reported to the guest.
+pub fn reported_vendor_name() -> &'static str {
+    if nvidia_vendor_override() { "NVIDIA" } else { "Apple Inc." }
+}
+
+/// Effective packed WDDM 3.2 UMD driver version reported to the guest.
+pub fn reported_driver_version() -> u64 {
+    if nvidia_vendor_override() { NVIDIA_UMD_DRIVER_VERSION } else { UMD_DRIVER_VERSION }
+}
+
+/// Effective dotted WDDM 3.2 UMD driver version string reported to the guest.
+pub fn reported_driver_version_str() -> &'static str {
+    if nvidia_vendor_override() { NVIDIA_UMD_DRIVER_VERSION_STR } else { UMD_DRIVER_VERSION_STR }
+}
 
 /// `AdapterLuid` as the u64 `LUID` passed by value (LowPart | HighPart << 32).
 pub fn adapter_luid() -> u64 {
@@ -171,7 +209,7 @@ fn desc3() -> AdapterDesc3 {
     let vram = d.map(|d| d.reported_vram()).unwrap_or(0);
     let mut desc = AdapterDesc3 {
         description: [0; 128],
-        vendor_id: VENDOR_APPLE,
+        vendor_id: reported_vendor_id(),
         device_id: d.map(|d| d.pci_device_id()).unwrap_or(0),
         sub_sys_id: SUBSYS_APPLE,
         revision: REVISION_APPLE,
@@ -223,12 +261,14 @@ pub unsafe fn check_interface_support_impl(iid: *const Guid, umd: *mut i64) -> H
         g,
         IID_IDXGIDevice | IID_IDXGIDevice1 | IID_ID3D10Device | IID_ID3D11Device
     ) {
+        let drv = reported_driver_version();
+        let drv_str = reported_driver_version_str();
         if !umd.is_null() {
-            std::ptr::write_unaligned(umd, UMD_DRIVER_VERSION as i64);
+            std::ptr::write_unaligned(umd, drv as i64);
         }
         log::debug!(
             target: "d3d",
-            "IDXGIAdapter::CheckInterfaceSupport({g:?}) -> S_OK ({UMD_DRIVER_VERSION_STR})"
+            "IDXGIAdapter::CheckInterfaceSupport({g:?}) -> S_OK ({drv_str})"
         );
         return S_OK;
     }
@@ -1291,6 +1331,34 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn gpu_vendor_override_defaults_to_apple_and_accepts_nvidia() {
+        struct RestoreEnv(Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("PORT_GPU_VENDOR", v),
+                    None => std::env::remove_var("PORT_GPU_VENDOR"),
+                }
+            }
+        }
+
+        assert!(!parse_nvidia_vendor_override(None));
+        assert!(!parse_nvidia_vendor_override(Some("")));
+        assert!(!parse_nvidia_vendor_override(Some("apple")));
+        assert!(!parse_nvidia_vendor_override(Some("amd")));
+        assert!(parse_nvidia_vendor_override(Some("nvidia")));
+        assert!(parse_nvidia_vendor_override(Some(" NVIDIA ")));
+
+        let _guard = RestoreEnv(std::env::var_os("PORT_GPU_VENDOR"));
+        std::env::set_var("PORT_GPU_VENDOR", "nvidia");
+        assert_eq!(reported_vendor_id(), VENDOR_NVIDIA);
+        assert_eq!(reported_vendor_name(), "NVIDIA");
+        assert_eq!(reported_driver_version(), NVIDIA_UMD_DRIVER_VERSION);
+        assert_eq!(reported_driver_version_str(), NVIDIA_UMD_DRIVER_VERSION_STR);
+        assert_eq!(desc3().vendor_id, VENDOR_NVIDIA);
     }
 
     #[test]

@@ -5,9 +5,7 @@
 use super::wql::{WmiProperty, WmiVal, CIM_BOOLEAN, CIM_DATETIME, CIM_REAL32, CIM_REFERENCE, CIM_SINT16, CIM_STRING, CIM_UINT16, CIM_UINT32, CIM_UINT64, CIM_UINT8, CIM_FLAG_ARRAY};
 use crate::audio::backend as audio_backend;
 use crate::d3d12::mtl;
-use crate::dxgi::adapter::{
-    REVISION_APPLE, SUBSYS_APPLE, UMD_DRIVER_VERSION_STR, VENDOR_APPLE,
-};
+use crate::dxgi::adapter::{REVISION_APPLE, SUBSYS_APPLE};
 use std::ffi::{c_void, CStr};
 
 /// Supported WMI namespaces.
@@ -573,12 +571,14 @@ fn build_video_controller(ns: WmiNamespace) -> Vec<WmiRow> {
     let dev_id = mtl_dev.map(|d| d.pci_device_id()).unwrap_or(0x0001);
     let (w, h, hz) = query_display_mode();
     let hostname = query_hostname();
+    let vendor_id = crate::dxgi::adapter::reported_vendor_id();
+    let vendor_name = crate::dxgi::adapter::reported_vendor_name();
     let pnp = format!(
-        "PCI\\VEN_{VENDOR_APPLE:04X}&DEV_{dev_id:04X}&SUBSYS_{SUBSYS_APPLE:08X}&REV_{REVISION_APPLE:02X}\\0000"
+        "PCI\\VEN_{vendor_id:04X}&DEV_{dev_id:04X}&SUBSYS_{SUBSYS_APPLE:08X}&REV_{REVISION_APPLE:02X}\\0000"
     );
 
     let mut r = WmiRow::new("Win32_VideoController", ns);
-    r.s("AdapterCompatibility", "Apple Inc.");
+    r.s("AdapterCompatibility", vendor_name);
     r.s("AdapterDACType", "Integrated RAMDAC");
     r.u32("AdapterRAM", adapter_ram);
     r.u16("Availability", 3); // Running/Full Power
@@ -595,7 +595,7 @@ fn build_video_controller(ns: WmiNamespace) -> Vec<WmiRow> {
     r.s("Description", &gpu_name);
     r.s_key("DeviceID", "VideoController1");
     r.dt("DriverDate", "20260101000000.000000-000");
-    r.s("DriverVersion", UMD_DRIVER_VERSION_STR);
+    r.s("DriverVersion", crate::dxgi::adapter::reported_driver_version_str());
     r.s("InstalledDisplayDrivers", "applemetal.dll");
     r.u32("MaxRefreshRate", hz);
     r.u32("MinRefreshRate", 60);

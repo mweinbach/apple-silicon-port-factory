@@ -85,7 +85,7 @@ pub(crate) fn primary_display_adapter() -> DisplayAdapterInfo {
         Some(d) => (d.name.clone(), d.pci_device_id()),
         None => ("Apple Silicon GPU".to_string(), 0xc140),
     };
-    let vendor_id = crate::dxgi::adapter::VENDOR_APPLE;
+    let vendor_id = crate::dxgi::adapter::reported_vendor_id();
     let subsys_id = crate::dxgi::adapter::SUBSYS_APPLE;
     let revision = crate::dxgi::adapter::REVISION_APPLE;
     let pci_id = format!(
@@ -412,7 +412,7 @@ fn property(entry: &DevEntry, prop: u32) -> Option<(u32, Vec<String>)> {
             0x07 => sz("Display".into()),                                                // SPDRP_CLASS
             0x08 => sz(DISPLAY_CLASS_GUID_STR.into()),                                   // SPDRP_CLASSGUID
             0x09 => sz(DISPLAY_DRIVER_KEY_STR.into()),                                   // SPDRP_DRIVER
-            0x0B => sz("Apple Inc.".into()),                                             // SPDRP_MFG
+            0x0B => sz(crate::dxgi::adapter::reported_vendor_name().into()),              // SPDRP_MFG
             0x0C => sz(d.name.clone()),                                                  // SPDRP_FRIENDLYNAME
             0x16 => sz("PCI".into()),                                                    // SPDRP_ENUMERATOR_NAME
             SPDRP_BASE_CONTAINERID => sz(format_guid(&INTERNAL_CONTAINER_GUID)),

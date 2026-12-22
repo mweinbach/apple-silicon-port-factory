@@ -3012,6 +3012,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["metal-core"],
     },
     KnobSpec {
+        name: "PORT_GPU_VENDOR",
+        aliases: &[],
+        kind: KnobType::Enum(&["", "apple", "nvidia"]),
+        default: "apple",
+        description: "PCI GPU vendor identity reported to the guest via DXGI/DXCore/SetupAPI/registry: apple (default, 0x106B, driver 32.0.15.4000) or nvidia (0x10DE, driver 32.0.15.7216 / 572.16 matching nvapi64/slstub, for titles that gate DLSS/DLSS-RR behind an NVIDIA vendor ID).",
+        affects_aot_key: false,
+        crates: &["win32-rt"],
+    },
+    KnobSpec {
         name: "PORT_HEADLESS",
         aliases: &["AW2_HEADLESS"],
         kind: KnobType::Bool,
