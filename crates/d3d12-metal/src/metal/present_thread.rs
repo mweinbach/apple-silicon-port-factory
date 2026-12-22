@@ -561,6 +561,10 @@ fn present_render_pso(
     desc.setFragmentFunctionDescriptor(Some(&super::pipeline::function_descriptor(lib, fs_name)));
     unsafe { desc.setRasterSampleCount(1) };
     desc.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle);
+    desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
+    desc.setAlphaToOneState(MTL4AlphaToOneState::Disabled);
+    unsafe { desc.setMaxVertexAmplificationCount(1) };
+    metal_core::pipeline::apply_immutable_pipeline_options(&desc);
     let ca = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
     ca.setPixelFormat(dst_fmt);
     let mut kh = dxil_metal::hash::KeyHasher::new("d3d12-metal present render pso v1");
@@ -781,15 +785,15 @@ pub(crate) fn blit_with_cached(
             "port_present_scale_2d"
         };
         let grid_w = if use_m41_b2 { dw.div_ceil(2) } else { dw };
-        if let Ok(pso) = super::clear::kernel(kernel_name) {
+        if let Ok((pso, tg)) = super::clear::kernel_for_dispatch(kernel_name, true) {
             let dispatch_with_table = |table: &ProtocolObject<dyn MTL4ArgumentTable>| unsafe {
-                e.setComputePipelineState(pso);
+                e.setComputePipelineState(&pso);
                 table.setTexture_atIndex(s_tex.gpuResourceID(), 0);
                 table.setTexture_atIndex(d_tex.gpuResourceID(), 1);
                 e.setArgumentTable(Some(table));
                 e.dispatchThreads_threadsPerThreadgroup(
                     MTLSize { width: grid_w, height: dh, depth: 1 },
-                    MTLSize { width: 8, height: 8, depth: 1 },
+                    MTLSize { width: tg[0] as usize, height: tg[1] as usize, depth: 1 },
                 );
             };
             let dispatched = if let Some(table) = dedicated_table {

@@ -342,6 +342,11 @@ fn create(
     ca.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
     apply_blend_state(&ca, recipe)?;
     unsafe { desc.setRasterSampleCount(1) };
+    desc.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle);
+    desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
+    desc.setAlphaToOneState(MTL4AlphaToOneState::Disabled);
+    unsafe { desc.setMaxVertexAmplificationCount(1) };
+    pipeline::apply_immutable_pipeline_options(&desc);
     cache
         .render_pipeline(Some(render_key(key, vs.key, ps.key)), &desc)
         .map_err(|e| format!("SM1–3 pipeline: {e}"))

@@ -391,16 +391,79 @@ pub fn execute_gemm_force(
     execute_gemm_with_tile(a, b, c, out, desc, use_64)
 }
 
-fn execute_gemm_with_tile(
+/// Asynchronously encodes a DirectML `GEMM` into an already-open [`super::cmdlist::CommandList`]
+/// using MSL 4.1 `tensor_inline` + `mpp::tensor_ops::matmul2d` when `PORT_METAL41_DIRECTML_GPU=1`
+/// (or `PORT_METAL41=1`) is active, avoiding the private queue, global runner lock, and `wait_cpu`.
+pub fn try_encode_gemm(
+    cl: &mut super::cmdlist::CommandList,
+    a: (&Resource, u64),
+    b: (&Resource, u64),
+    c: Option<(&Resource, u64)>,
+    out: (&Resource, u64),
+    desc: &DmlGemmDesc,
+) -> Result<bool, String> {
+    if !super::m41::directml_gpu_enabled() {
+        return Ok(false);
+    }
+    encode_gemm_force(cl, a, b, c, out, desc)?;
+    Ok(true)
+}
+
+/// Unconditionally encodes the Metal 4.1 MPP `matmul2d` GEMM kernel into `cl`
+/// without waiting for GPU completion.
+pub fn encode_gemm_force(
+    cl: &mut super::cmdlist::CommandList,
+    a: (&Resource, u64),
+    b: (&Resource, u64),
+    c: Option<(&Resource, u64)>,
+    out: (&Resource, u64),
+    desc: &DmlGemmDesc,
+) -> Result<(), String> {
+    let use_64 = super::device().is_some_and(|d| d.has_neural_accelerators())
+        && desc.m >= 64
+        && desc.n >= 64;
+    let Some((pso, params, tile)) = prepare_gemm(a, b, c, out, desc, use_64)? else {
+        return Ok(());
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            &params as *const GemmParams as *const u8,
+            std::mem::size_of::<GemmParams>(),
+        )
+    };
+    let mut touch = [0usize; 4];
+    touch[0] = out.0 as *const Resource as usize;
+    touch[1] = a.0 as *const Resource as usize;
+    touch[2] = b.0 as *const Resource as usize;
+    let n_touch = if let Some((cr, _)) = c.filter(|_| params.has_c != 0) {
+        touch[3] = cr as *const Resource as usize;
+        4
+    } else {
+        3
+    };
+    cl.dispatch_raw_compute(
+        pso,
+        bytes,
+        [
+            (desc.n as usize).div_ceil(tile),
+            (desc.m as usize).div_ceil(tile),
+            desc.batches as usize,
+        ],
+        [128, 1, 1],
+        &touch[..n_touch],
+    )
+}
+
+fn prepare_gemm(
     a: (&Resource, u64),
     b: (&Resource, u64),
     c: Option<(&Resource, u64)>,
     out: (&Resource, u64),
     desc: &DmlGemmDesc,
     use_64: bool,
-) -> Result<(), String> {
+) -> Result<Option<(&'static MtlComputePipeline, GemmParams, usize)>, String> {
     if desc.batches == 0 || desc.m == 0 || desc.n == 0 || desc.k == 0 {
-        return Ok(());
+        return Ok(None);
     }
     if a.0.gpu_va == 0 || b.0.gpu_va == 0 || out.0.gpu_va == 0 {
         return Err("dml_gpu: GEMM requires GPU-resident buffer resources".into());
@@ -439,6 +502,20 @@ fn execute_gemm_with_tile(
         act_kind,
         act_p0,
         act_p1,
+    };
+    Ok(Some((pso, params, tile)))
+}
+
+fn execute_gemm_with_tile(
+    a: (&Resource, u64),
+    b: (&Resource, u64),
+    c: Option<(&Resource, u64)>,
+    out: (&Resource, u64),
+    desc: &DmlGemmDesc,
+    use_64: bool,
+) -> Result<(), String> {
+    let Some((pso, params, tile)) = prepare_gemm(a, b, c, out, desc, use_64)? else {
+        return Ok(());
     };
     let bytes = unsafe {
         std::slice::from_raw_parts(

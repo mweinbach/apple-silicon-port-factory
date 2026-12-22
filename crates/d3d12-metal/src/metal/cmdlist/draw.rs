@@ -898,8 +898,10 @@ impl CommandList {
         if pass_layers > 1 {
             rp.setRenderTargetArrayLength(pass_layers);
         }
-        let mut sync_targets: Vec<usize> = Vec::with_capacity(rtvs.len() + 1);
-        let mut write_targets: Vec<usize> = Vec::with_capacity(rtvs.len() + 1);
+        let mut sync_targets = [0usize; 9];
+        let mut sync_len = 0usize;
+        let mut write_targets = [0usize; 9];
+        let mut write_len = 0usize;
         let mut pass_sample_count: Option<usize> = None;
         for (i, v) in rtvs.iter().enumerate() {
             if v.resource == 0 {
@@ -909,8 +911,10 @@ impl CommandList {
                 .ok_or("RTV does not reference a texture")?;
             fit(&tex, level);
             pass_sample_count.get_or_insert_with(|| tex.sampleCount());
-            sync_targets.push(v.resource);
-            write_targets.push(v.resource);
+            sync_targets[sync_len] = v.resource;
+            sync_len += 1;
+            write_targets[write_len] = v.resource;
+            write_len += 1;
             let ca = rp.colorAttachments().objectAtIndexedSubscript(i);
             ca.setTexture(Some(&tex));
             ca.setLevel(level);
@@ -1034,16 +1038,20 @@ impl CommandList {
                 }
             }
             if self.opts.opt_ro_dsv_dontcare || native_depth || d3d11_read_only {
-                sync_targets.push(v.resource);
+                sync_targets[sync_len] = v.resource;
+                sync_len += 1;
                 let writes_any_plane =
                     (has_depth && !depth_ro_dc) || (has_stencil && !stencil_ro_dc);
                 if writes_any_plane {
-                    write_targets.push(v.resource);
+                    write_targets[write_len] = v.resource;
+                    write_len += 1;
                 }
             } else {
                 if v.flags & ro != ro {
-                    sync_targets.push(v.resource);
-                    write_targets.push(v.resource);
+                    sync_targets[sync_len] = v.resource;
+                    sync_len += 1;
+                    write_targets[write_len] = v.resource;
+                    write_len += 1;
                 }
             }
         }
@@ -1125,7 +1133,12 @@ impl CommandList {
         }
         stats::inc(&stats::c::draw_pass);
         let e = self
-            .render_pass_with_sync(&rp, &sync_targets, &write_targets, opening_pre_raster_reads)
+            .render_pass_with_sync(
+                &rp,
+                &sync_targets[..sync_len],
+                &write_targets[..write_len],
+                opening_pre_raster_reads,
+            )
             .ok_or("render encoder")?;
         if super::depth_trace_enabled() {
             self.note_depth_pass(&rp, dsv, transient.is_some(), pass_layers, rtvs.len());

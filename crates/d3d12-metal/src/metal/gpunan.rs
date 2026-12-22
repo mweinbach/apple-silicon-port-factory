@@ -527,7 +527,7 @@ pub fn encode_scan_texture(
         MTLStages::Dispatch,
         MTL4VisibilityOptions::Device,
     );
-    e.setComputePipelineState(pso);
+    e.setComputePipelineState(&pso);
     unsafe {
         tbl.setAddress_atIndex(slot_va, 0);
         tbl.setTexture_atIndex(tex.gpuResourceID(), 0);

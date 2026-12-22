@@ -421,34 +421,18 @@ fn build_null_blas() -> Result<Retained<MtlAccel>, String> {
     rs.addAllocation(ProtocolObject::from_ref(&*vb));
     rs.addAllocation(ProtocolObject::from_ref(&*scratch));
     rs.addAllocation(ProtocolObject::from_ref(&*accel));
-    rs.commit();
-    let q = dev.newMTL4CommandQueue().ok_or("queue")?;
-    let alloc = dev.newCommandAllocator().ok_or("allocator")?;
-    let cb = dev.newCommandBuffer().ok_or("command buffer")?;
-    cb.beginCommandBufferWithAllocator(&alloc);
-    cb.useResidencySet(&rs);
-    let enc = cb.computeCommandEncoder().ok_or("compute encoder")?;
-    unsafe { enc.buildAccelerationStructure_descriptor_scratchBuffer(&accel, &desc, range(scratch.gpuAddress(), scratch.length() as u64)) };
-    enc.endEncoding();
-    cb.endCommandBuffer();
-    let ev = dev.newSharedEvent().ok_or("event")?;
-    let mut cbs = [std::ptr::NonNull::from(&*cb)];
-    {
-        #[cfg(target_os = "ios")]
-        let _submission = crate::lifecycle::enter();
-        #[cfg(target_os = "ios")]
-        {
-            let opts = objc2_metal::MTL4CommitOptions::new();
-            crate::lifecycle::track(&opts);
-            unsafe { q.commit_count_options(std::ptr::NonNull::new(cbs.as_mut_ptr()).unwrap(), 1, &opts) };
+    d.run_sync(&rs, "null BLAS", |cb| {
+        let enc = cb.computeCommandEncoder().ok_or("compute encoder")?;
+        unsafe {
+            enc.buildAccelerationStructure_descriptor_scratchBuffer(
+                &accel,
+                &desc,
+                range(scratch.gpuAddress(), scratch.length() as u64),
+            );
         }
-        #[cfg(not(target_os = "ios"))]
-        unsafe { q.commit_count(std::ptr::NonNull::new(cbs.as_mut_ptr()).unwrap(), 1) };
-    }
-    q.signalEvent_value(ProtocolObject::from_ref(&*ev), 1);
-    if !ev.waitUntilSignaledValue_timeoutMS(1, 10_000) {
-        return Err("null BLAS build timed out".into());
-    }
+        enc.endEncoding();
+        Ok(())
+    })?;
     d.add_resident(ProtocolObject::from_ref(&*accel));
     Ok(accel)
 }

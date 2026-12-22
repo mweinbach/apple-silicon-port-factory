@@ -1,6 +1,12 @@
-//! One draw's allocations. Metal 4 argument tables contain addresses and IDs,
-//! so keep the allocations and sampler objects alive through commit feedback.
+//! Pooled per-draw upload and Metal 4 object cache for SM1–3 draws.
+//! Reuses a device-resident [`metal_core::upload::PooledUploadRing`], two
+//! `MTL4ArgumentTable`s, `MTLSamplerState`s, the render target texture, and
+//! sampled textures through `Device::residency` instead of allocating a fresh
+//! `MTLResidencySet` and Metal objects on every draw.
 use super::*;
+use metal_core::upload::PooledUploadRing;
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 pub(super) fn region(width: u32, height: u32) -> MTLRegion {
     MTLRegion {
@@ -25,90 +31,148 @@ fn dimensions(w: u32, h: u32, bpp: usize, bytes: usize) -> Result<()> {
     Ok(())
 }
 
-fn write(tex: &ProtocolObject<dyn MTLTexture>, level: usize, w: u32, h: u32, bytes: &[u8]) {
-    // Callers have checked the exact tightly packed 4-byte format and mip size.
+fn write_bpp(
+    tex: &ProtocolObject<dyn MTLTexture>,
+    level: usize,
+    w: u32,
+    h: u32,
+    bpp: usize,
+    bytes: &[u8],
+) {
     unsafe {
         tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
             region(w, h),
             level,
             NonNull::from(&bytes[0]).cast(),
-            w as usize * 4,
+            w as usize * bpp,
         );
     }
 }
 
-pub(super) struct Upload<'d> {
-    d: &'d Device,
-    pub residency: Object<dyn MTLResidencySet>,
-    buffers: Vec<Object<dyn MTLBuffer>>,
-    textures: Vec<Object<dyn MTLTexture>>,
-    samplers: Vec<Object<dyn MTLSamplerState>>,
+type SamplerKey = ([u32; 2], u32, u32, u32);
+type TexKey = (u32, u32, usize, usize, u8);
+
+struct Pool {
+    ring: PooledUploadRing,
+    tables: Option<[Object<dyn MTL4ArgumentTable>; 2]>,
+    samplers: HashMap<SamplerKey, Object<dyn MTLSamplerState>>,
+    rt: Option<(u32, u32, Object<dyn MTLTexture>)>,
+    free_textures: Vec<(TexKey, Object<dyn MTLTexture>)>,
+}
+unsafe impl Send for Pool {}
+
+fn pool() -> &'static Mutex<Pool> {
+    static P: OnceLock<Mutex<Pool>> = OnceLock::new();
+    P.get_or_init(|| {
+        Mutex::new(Pool {
+            ring: PooledUploadRing::empty(),
+            tables: None,
+            samplers: HashMap::new(),
+            rt: None,
+            free_textures: Vec::new(),
+        })
+    })
 }
 
-impl<'d> Upload<'d> {
-    pub fn new(d: &'d Device) -> Result<Self> {
-        let residency = d
-            .dev
-            .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
-            .map_err(|e| format!("SM1–3 residency: {e}"))?;
+fn make_table(d: &Device) -> Result<Object<dyn MTL4ArgumentTable>> {
+    let desc = MTL4ArgumentTableDescriptor::new();
+    desc.setMaxBufferBindCount(sm::FIRST_VERTEX_BUFFER + 16);
+    desc.setMaxTextureBindCount(16);
+    desc.setMaxSamplerStateBindCount(16);
+    desc.setInitializeBindings(true);
+    d.dev
+        .newArgumentTableWithDescriptor_error(&desc)
+        .map_err(|e| format!("SM1–3 argument table: {e}"))
+}
+
+pub(super) struct Upload {
+    d: &'static Device,
+    guard: MutexGuard<'static, Pool>,
+    in_use_textures: Vec<(TexKey, Object<dyn MTLTexture>)>,
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        self.guard.ring.reset_sync();
+        for item in self.in_use_textures.drain(..) {
+            if self.guard.free_textures.len() < 16 {
+                self.guard.free_textures.push(item);
+            } else {
+                self.d.remove_resident(ProtocolObject::from_ref(&*item.1));
+            }
+        }
+    }
+}
+
+impl Upload {
+    pub fn acquire(d: &'static Device) -> Result<Self> {
+        let mut guard = pool().lock().unwrap();
+        if guard.tables.is_none() {
+            guard.tables = Some([make_table(d)?, make_table(d)?]);
+        }
+        guard.ring.reset_sync();
         Ok(Self {
             d,
-            residency,
-            buffers: vec![],
-            textures: vec![],
-            samplers: vec![],
+            guard,
+            in_use_textures: Vec::new(),
         })
     }
+
     pub fn buffer(&mut self, bytes: &[u8]) -> Result<u64> {
         if bytes.is_empty() || bytes.len() > self.d.dev.maxBufferLength() {
             return Err("invalid Metal upload size".into());
         }
-        let buffer = unsafe {
-            self.d.dev.newBufferWithBytes_length_options(
-                NonNull::from(&bytes[0]).cast(),
-                bytes.len(),
-                MTLResourceOptions::StorageModeShared,
-            )
-        }
-        .ok_or("Metal buffer allocation failed")?;
-        self.residency
-            .addAllocation(ProtocolObject::from_ref(&*buffer));
-        let addr = buffer.gpuAddress();
-        self.buffers.push(buffer);
-        Ok(addr)
+        self.guard.ring.alloc_addr(self.d, bytes, 16)
     }
+
     pub fn target(&mut self, target: &Target<'_>) -> Result<Object<dyn MTLTexture>> {
         // Pipeline selection has already restricted the target to A8 or X8.
         dimensions(target.width, target.height, 4, target.pixels.len())?;
-        let td = unsafe {
-            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                MTLPixelFormat::BGRA8Unorm,
-                target.width as usize,
-                target.height as usize,
-                false,
-            )
+        let reuse = self
+            .guard
+            .rt
+            .as_ref()
+            .filter(|(w, h, _)| *w == target.width && *h == target.height)
+            .map(|(_, _, t)| t.clone());
+        let tex = if let Some(t) = reuse {
+            t
+        } else {
+            let td = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    MTLPixelFormat::BGRA8Unorm,
+                    target.width as usize,
+                    target.height as usize,
+                    false,
+                )
+            };
+            td.setUsage(MTLTextureUsage::RenderTarget);
+            td.setStorageMode(MTLStorageMode::Shared);
+            td.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
+            let t = self
+                .d
+                .dev
+                .newTextureWithDescriptor(&td)
+                .ok_or("Metal target allocation failed")?;
+            self.d.add_resident(ProtocolObject::from_ref(&*t));
+            if let Some((_, _, old)) = self.guard.rt.replace((target.width, target.height, t.clone()))
+            {
+                self.d.remove_resident(ProtocolObject::from_ref(&*old));
+            }
+            t
         };
-        td.setUsage(MTLTextureUsage::RenderTarget);
-        td.setStorageMode(MTLStorageMode::Shared);
-        let tex = self
-            .d
-            .dev
-            .newTextureWithDescriptor(&td)
-            .ok_or("Metal target allocation failed")?;
         if target.format == 22 {
             // X8 has implicit alpha one for destination blending.
             let mut opaque = target.pixels.to_vec();
             for x in opaque.chunks_exact_mut(4) {
                 x[3] = 255;
             }
-            write(&tex, 0, target.width, target.height, &opaque);
+            write_bpp(&tex, 0, target.width, target.height, 4, &opaque);
         } else {
-            write(&tex, 0, target.width, target.height, target.pixels);
+            write_bpp(&tex, 0, target.width, target.height, 4, target.pixels);
         }
-        self.residency
-            .addAllocation(ProtocolObject::from_ref(&*tex));
         Ok(tex)
     }
+
     fn sample_texture(&mut self, t: &Texture) -> Result<MTLResourceID> {
         let mut w = t.width;
         let mut h = t.height;
@@ -122,54 +186,124 @@ impl<'d> Upload<'d> {
             return Err(format!("bad s{} dimensions or mip count", t.register));
         }
         let srgb = t.sampler.srgb;
-        let format = match (t.format, srgb) {
-            (21 | 22, false) => MTLPixelFormat::BGRA8Unorm,
-            (21 | 22, true) => MTLPixelFormat::BGRA8Unorm_sRGB,
-            (32 | 33 | 50, false) => MTLPixelFormat::RGBA8Unorm,
-            (32 | 33 | 50, true) => MTLPixelFormat::RGBA8Unorm_sRGB,
+        let (format, bpp, swizzle_tag, swizzle) = match (t.format, srgb) {
+            (21, false) => (MTLPixelFormat::BGRA8Unorm, 4, 0u8, None),
+            (21, true) => (MTLPixelFormat::BGRA8Unorm_sRGB, 4, 0, None),
+            (22, false) => (
+                MTLPixelFormat::BGRA8Unorm,
+                4,
+                1,
+                Some(MTLTextureSwizzleChannels {
+                    red: MTLTextureSwizzle::Red,
+                    green: MTLTextureSwizzle::Green,
+                    blue: MTLTextureSwizzle::Blue,
+                    alpha: MTLTextureSwizzle::One,
+                }),
+            ),
+            (22, true) => (
+                MTLPixelFormat::BGRA8Unorm_sRGB,
+                4,
+                1,
+                Some(MTLTextureSwizzleChannels {
+                    red: MTLTextureSwizzle::Red,
+                    green: MTLTextureSwizzle::Green,
+                    blue: MTLTextureSwizzle::Blue,
+                    alpha: MTLTextureSwizzle::One,
+                }),
+            ),
+            (32, false) => (MTLPixelFormat::RGBA8Unorm, 4, 0, None),
+            (32, true) => (MTLPixelFormat::RGBA8Unorm_sRGB, 4, 0, None),
+            (33, false) => (
+                MTLPixelFormat::RGBA8Unorm,
+                4,
+                1,
+                Some(MTLTextureSwizzleChannels {
+                    red: MTLTextureSwizzle::Red,
+                    green: MTLTextureSwizzle::Green,
+                    blue: MTLTextureSwizzle::Blue,
+                    alpha: MTLTextureSwizzle::One,
+                }),
+            ),
+            (33, true) => (
+                MTLPixelFormat::RGBA8Unorm_sRGB,
+                4,
+                1,
+                Some(MTLTextureSwizzleChannels {
+                    red: MTLTextureSwizzle::Red,
+                    green: MTLTextureSwizzle::Green,
+                    blue: MTLTextureSwizzle::Blue,
+                    alpha: MTLTextureSwizzle::One,
+                }),
+            ),
+            (50, false) => (
+                MTLPixelFormat::R8Unorm,
+                1,
+                2,
+                Some(MTLTextureSwizzleChannels {
+                    red: MTLTextureSwizzle::Red,
+                    green: MTLTextureSwizzle::Red,
+                    blue: MTLTextureSwizzle::Red,
+                    alpha: MTLTextureSwizzle::One,
+                }),
+            ),
+            (50, true) => (
+                MTLPixelFormat::R8Unorm_sRGB,
+                1,
+                2,
+                Some(MTLTextureSwizzleChannels {
+                    red: MTLTextureSwizzle::Red,
+                    green: MTLTextureSwizzle::Red,
+                    blue: MTLTextureSwizzle::Red,
+                    alpha: MTLTextureSwizzle::One,
+                }),
+            ),
             (f, _) => return Err(format!("unsupported s{} texture D3DFORMAT {f}", t.register)),
         };
-        let td = unsafe {
-            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                format, w as usize, h as usize, false,
-            )
-        };
-        unsafe {
-            td.setMipmapLevelCount(t.levels.len());
-        }
-        td.setStorageMode(MTLStorageMode::Shared);
-        td.setUsage(MTLTextureUsage::ShaderRead);
-        let tex = self
-            .d
-            .dev
-            .newTextureWithDescriptor(&td)
-            .ok_or("Metal texture allocation failed")?;
-        for (level, data) in t.levels.iter().enumerate() {
-            dimensions(w, h, if t.format == 50 { 1 } else { 4 }, data.len())?;
-            match t.format {
-                50 => {
-                    let rgba: Vec<_> = data.iter().flat_map(|&l| [l, l, l, 255]).collect();
-                    write(&tex, level, w, h, &rgba);
-                }
-                22 | 33 => {
-                    let mut opaque = data.clone();
-                    for x in opaque.chunks_exact_mut(4) {
-                        x[3] = 255;
-                    }
-                    write(&tex, level, w, h, &opaque);
-                }
-                _ => write(&tex, level, w, h, data),
+        let key: TexKey = (w, h, t.levels.len(), format.0, swizzle_tag);
+        let tex = if let Some(pos) = self.guard.free_textures.iter().position(|(k, _)| *k == key) {
+            self.guard.free_textures.swap_remove(pos).1
+        } else {
+            let td = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    format, w as usize, h as usize, false,
+                )
+            };
+            unsafe {
+                td.setMipmapLevelCount(t.levels.len());
             }
+            td.setStorageMode(MTLStorageMode::Shared);
+            td.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
+            td.setUsage(MTLTextureUsage::ShaderRead);
+            if let Some(sw) = swizzle {
+                td.setSwizzle(sw);
+            }
+            let tex = self
+                .d
+                .dev
+                .newTextureWithDescriptor(&td)
+                .ok_or("Metal texture allocation failed")?;
+            self.d.add_resident(ProtocolObject::from_ref(&*tex));
+            tex
+        };
+        for (level, data) in t.levels.iter().enumerate() {
+            if let Err(e) = dimensions(w, h, bpp, data.len()) {
+                self.in_use_textures.push((key, tex));
+                return Err(e);
+            }
+            write_bpp(&tex, level, w, h, bpp, data);
             w = (w / 2).max(1);
             h = (h / 2).max(1);
         }
-        self.residency
-            .addAllocation(ProtocolObject::from_ref(&*tex));
         let id = tex.gpuResourceID();
-        self.textures.push(tex);
+        self.in_use_textures.push((key, tex));
         Ok(id)
     }
+
     fn sampler(&mut self, s: Sampler) -> Result<MTLResourceID> {
+        let key: SamplerKey = (s.address, s.min, s.mag, s.mip);
+        if let Some(cached) = self.guard.samplers.get(&key) {
+            return Ok(cached.gpuResourceID());
+        }
         let address = |v| match v {
             1 => Ok(MTLSamplerAddressMode::Repeat),
             2 => Ok(MTLSamplerAddressMode::MirrorRepeat),
@@ -199,11 +333,15 @@ impl<'d> Upload<'d> {
             .newSamplerStateWithDescriptor(&desc)
             .ok_or("Metal sampler allocation failed")?;
         let id = state.gpuResourceID();
-        self.samplers.push(state);
+        if self.guard.samplers.len() < 128 {
+            self.guard.samplers.insert(key, state);
+        }
         Ok(id)
     }
+
     pub fn table(
         &mut self,
+        slot_idx: usize,
         stage: &Stage<'_>,
         streams: &[Stream],
     ) -> Result<Object<dyn MTL4ArgumentTable>> {
@@ -218,29 +356,15 @@ impl<'d> Upload<'d> {
         if stage.textures.len() != bindings.samplers.len() {
             return Err("texture count does not match shader".into());
         }
-        let desc = MTL4ArgumentTableDescriptor::new();
-        desc.setMaxBufferBindCount(sm::FIRST_VERTEX_BUFFER + 16);
-        desc.setMaxTextureBindCount(16);
-        desc.setMaxSamplerStateBindCount(16);
-        desc.setInitializeBindings(true);
-        let table = self
-            .d
-            .dev
-            .newArgumentTableWithDescriptor_error(&desc)
-            .map_err(|e| format!("SM1–3 argument table: {e}"))?;
+        let table = self.guard.tables.as_ref().unwrap()[slot_idx].clone();
         if !stage.constants.is_empty() {
-            unsafe {
-                table.setAddress_atIndex(self.buffer(&stage.constants)?, sm::CONSTANT_BUFFER)
-            };
+            let addr = self.buffer(&stage.constants)?;
+            unsafe { table.setAddress_atIndex(addr, sm::CONSTANT_BUFFER) };
         }
         // Geometry::descriptor has checked all stream slots and fetch extents.
         for s in streams {
-            unsafe {
-                table.setAddress_atIndex(
-                    self.buffer(&s.bytes)?,
-                    sm::FIRST_VERTEX_BUFFER + s.slot as usize,
-                )
-            };
+            let addr = self.buffer(&s.bytes)?;
+            unsafe { table.setAddress_atIndex(addr, sm::FIRST_VERTEX_BUFFER + s.slot as usize) };
         }
         for binding in &bindings.samplers {
             if binding.dimension != sm::Dimension::D2 {
@@ -256,9 +380,11 @@ impl<'d> Upload<'d> {
                 .find(|t| t.register == binding.register)
                 .ok_or_else(|| format!("missing s{n}"))?;
             // The translator bounds vertex samplers to 4 and pixel samplers to 16.
+            let tid = self.sample_texture(t)?;
+            let sid = self.sampler(t.sampler)?;
             unsafe {
-                table.setTexture_atIndex(self.sample_texture(t)?, n);
-                table.setSamplerState_atIndex(self.sampler(t.sampler)?, n);
+                table.setTexture_atIndex(tid, n);
+                table.setSamplerState_atIndex(sid, n);
             }
         }
         Ok(table)

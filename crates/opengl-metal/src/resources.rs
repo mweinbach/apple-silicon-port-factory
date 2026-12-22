@@ -1,5 +1,7 @@
 use super::*;
-use std::collections::BTreeMap;
+use metal_core::upload::PooledUploadRing;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// A complete single-level GL_TEXTURE_2D. Values are GL enumerants.
 pub struct Texture<'a> {
@@ -33,46 +35,89 @@ pub(super) fn region(width: u32, height: u32) -> MTLRegion {
     }
 }
 
-pub(super) struct Upload<'a> {
-    device: &'a Device,
-    resident: Object<dyn MTLResidencySet>,
-    buffers: Vec<Object<dyn MTLBuffer>>,
-    textures: Vec<Object<dyn MTLTexture>>,
-    samplers: Vec<Object<dyn MTLSamplerState>>,
-    writes: Vec<(u32, Object<dyn MTLBuffer>)>,
+type SamplerKey = ([u32; 2], u32, u32);
+type TexKey = (u32, u32, usize);
+
+struct Pool {
+    ring: PooledUploadRing,
+    tables: Option<[Object<dyn MTL4ArgumentTable>; 2]>,
+    samplers: HashMap<SamplerKey, Object<dyn MTLSamplerState>>,
+    free_textures: Vec<(TexKey, Object<dyn MTLTexture>)>,
+}
+unsafe impl Send for Pool {}
+
+fn pool() -> &'static Mutex<Pool> {
+    static P: OnceLock<Mutex<Pool>> = OnceLock::new();
+    P.get_or_init(|| {
+        Mutex::new(Pool {
+            ring: PooledUploadRing::empty(),
+            tables: None,
+            samplers: HashMap::new(),
+            free_textures: Vec::new(),
+        })
+    })
 }
 
-impl<'a> Upload<'a> {
-    pub fn new(device: &'a Device) -> Result<Self> {
-        let resident = device
-            .dev
-            .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
-            .map_err(|e| e.to_string())?;
+fn make_table(device: &Device) -> Result<Object<dyn MTL4ArgumentTable>> {
+    let desc = MTL4ArgumentTableDescriptor::new();
+    desc.setInitializeBindings(true);
+    desc.setMaxBufferBindCount(31);
+    desc.setMaxTextureBindCount(8);
+    desc.setMaxSamplerStateBindCount(8);
+    device
+        .dev
+        .newArgumentTableWithDescriptor_error(&desc)
+        .map_err(|e| e.to_string())
+}
+
+pub(super) struct Upload {
+    device: &'static Device,
+    guard: MutexGuard<'static, Pool>,
+    in_use_textures: Vec<(TexKey, Object<dyn MTLTexture>)>,
+    writes: Vec<(u32, Object<dyn MTLBuffer>, usize, usize)>,
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        self.writes.clear();
+        self.guard.ring.reset_sync();
+        for item in self.in_use_textures.drain(..) {
+            if self.guard.free_textures.len() < 16 {
+                self.guard.free_textures.push(item);
+            } else {
+                self.device.remove_resident(ProtocolObject::from_ref(&*item.1));
+            }
+        }
+    }
+}
+
+impl Upload {
+    pub fn acquire(device: &'static Device) -> Result<Self> {
+        let mut guard = pool().lock().unwrap();
+        if guard.tables.is_none() {
+            guard.tables = Some([make_table(device)?, make_table(device)?]);
+        }
+        guard.ring.reset_sync();
         Ok(Self {
             device,
-            resident,
-            buffers: Vec::new(),
-            textures: Vec::new(),
-            samplers: Vec::new(),
+            guard,
+            in_use_textures: Vec::new(),
             writes: Vec::new(),
         })
     }
 
-    pub fn buffer(&mut self, bytes: &[u8]) -> Result<Object<dyn MTLBuffer>> {
+    pub fn buffer_addr(&mut self, bytes: &[u8]) -> Result<u64> {
         if bytes.is_empty() || bytes.len() > self.device.dev.maxBufferLength() {
             return Err("invalid Metal buffer length".into());
         }
-        let b = unsafe {
-            self.device.dev.newBufferWithBytes_length_options(
-                NonNull::from(&bytes[0]).cast(),
-                bytes.len(),
-                MTLResourceOptions::StorageModeShared,
-            )
+        self.guard.ring.alloc_addr(self.device, bytes, 16)
+    }
+
+    pub fn buffer_slice(&mut self, bytes: &[u8]) -> Result<(Object<dyn MTLBuffer>, usize, u64)> {
+        if bytes.is_empty() || bytes.len() > self.device.dev.maxBufferLength() {
+            return Err("invalid Metal buffer length".into());
         }
-        .ok_or("Metal buffer allocation failed")?;
-        self.resident.addAllocation(ProtocolObject::from_ref(&*b));
-        self.buffers.push(b.clone());
-        Ok(b)
+        self.guard.ring.alloc_bytes(self.device, bytes, 16)
     }
 
     pub fn image(
@@ -88,21 +133,29 @@ impl<'a> Upload<'a> {
         {
             return Err(format!("invalid {width}x{height} RGBA8 image"));
         }
-        let desc = unsafe {
-            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                MTLPixelFormat::RGBA8Unorm,
-                width as usize,
-                height as usize,
-                false,
-            )
+        let key: TexKey = (width, height, usage.bits());
+        let tex = if let Some(pos) = self.guard.free_textures.iter().position(|(k, _)| *k == key) {
+            self.guard.free_textures.swap_remove(pos).1
+        } else {
+            let desc = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    MTLPixelFormat::RGBA8Unorm,
+                    width as usize,
+                    height as usize,
+                    false,
+                )
+            };
+            desc.setUsage(usage);
+            desc.setStorageMode(MTLStorageMode::Shared);
+            desc.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
+            let t = self
+                .device
+                .dev
+                .newTextureWithDescriptor(&desc)
+                .ok_or("Metal texture allocation failed")?;
+            self.device.add_resident(ProtocolObject::from_ref(&*t));
+            t
         };
-        desc.setUsage(usage);
-        desc.setStorageMode(MTLStorageMode::Shared);
-        let tex = self
-            .device
-            .dev
-            .newTextureWithDescriptor(&desc)
-            .ok_or("Metal texture allocation failed")?;
         unsafe {
             tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
                 region(width, height),
@@ -111,12 +164,15 @@ impl<'a> Upload<'a> {
                 width as usize * 4,
             );
         }
-        self.resident.addAllocation(ProtocolObject::from_ref(&*tex));
-        self.textures.push(tex.clone());
+        self.in_use_textures.push((key, tex.clone()));
         Ok(tex)
     }
 
     fn sampler(&mut self, t: &Texture<'_>) -> Result<MTLResourceID> {
+        let key: SamplerKey = (t.wrap, t.min_filter, t.mag_filter);
+        if let Some(cached) = self.guard.samplers.get(&key) {
+            return Ok(cached.gpuResourceID());
+        }
         let wrap = |v| match v {
             0x2901 => Ok(MTLSamplerAddressMode::Repeat),
             0x812f => Ok(MTLSamplerAddressMode::ClampToEdge),
@@ -143,25 +199,19 @@ impl<'a> Upload<'a> {
             .newSamplerStateWithDescriptor(&desc)
             .ok_or("Metal sampler allocation failed")?;
         let id = sampler.gpuResourceID();
-        self.samplers.push(sampler);
+        if self.guard.samplers.len() < 128 {
+            self.guard.samplers.insert(key, sampler);
+        }
         Ok(id)
     }
 
     pub fn table(
         &mut self,
+        slot_idx: usize,
         stage: &gl::StageMetadata,
         r: &Resources<'_>,
     ) -> Result<Object<dyn MTL4ArgumentTable>> {
-        let desc = MTL4ArgumentTableDescriptor::new();
-        desc.setInitializeBindings(true);
-        desc.setMaxBufferBindCount(31);
-        desc.setMaxTextureBindCount(8);
-        desc.setMaxSamplerStateBindCount(8);
-        let table = self
-            .device
-            .dev
-            .newArgumentTableWithDescriptor_error(&desc)
-            .map_err(|e| e.to_string())?;
+        let table = self.guard.tables.as_ref().unwrap()[slot_idx].clone();
         // Stage metadata was validated at link, including slot and size indices.
         for u in &stage.uniforms {
             let name = u.uniform.name.as_str();
@@ -181,7 +231,7 @@ impl<'a> Upload<'a> {
                     table.setSamplerState_atIndex(sampler, slot.into());
                 }
             } else {
-                let addr = self.buffer(words(value))?.gpuAddress();
+                let addr = self.buffer_addr(words(value))?;
                 unsafe {
                     table.setAddress_atIndex(addr, u.slot.into());
                 }
@@ -203,16 +253,21 @@ impl<'a> Upload<'a> {
             if let Some(i) = b.size_index {
                 sizes[i as usize] = len;
             }
-            let buf = self.buffer(bytes)?;
-            unsafe {
-                table.setAddress_atIndex(buf.gpuAddress(), b.slot.into());
-            }
             if b.writable {
-                self.writes.push((b.binding, buf));
+                let (buf, off, va) = self.buffer_slice(bytes)?;
+                unsafe {
+                    table.setAddress_atIndex(va, b.slot.into());
+                }
+                self.writes.push((b.binding, buf, off, bytes.len()));
+            } else {
+                let va = self.buffer_addr(bytes)?;
+                unsafe {
+                    table.setAddress_atIndex(va, b.slot.into());
+                }
             }
         }
         if !sizes.is_empty() {
-            let addr = self.buffer(words(&sizes))?.gpuAddress();
+            let addr = self.buffer_addr(words(&sizes))?;
             unsafe {
                 table.setAddress_atIndex(addr, gl::SIZES_BUFFER.into());
             }
@@ -224,17 +279,17 @@ impl<'a> Upload<'a> {
         &self,
         encode: impl FnOnce(&ProtocolObject<dyn MTL4CommandBuffer>) -> Result<()>,
     ) -> Result<()> {
-        self.device.run_sync(&self.resident, "OpenGL", encode)
+        self.device.run_sync_resident("OpenGL", encode)
     }
 
     pub fn outputs(&self) -> Vec<(u32, Vec<u8>)> {
         self.writes
             .iter()
-            .map(|(n, b)| {
+            .map(|(n, b, off, len)| {
                 // Only called after run succeeded. Shared buffers were initialized
                 // in full, including any untouched bytes in the guest allocation.
                 let bytes = unsafe {
-                    std::slice::from_raw_parts(b.contents().as_ptr().cast::<u8>(), b.length())
+                    std::slice::from_raw_parts(b.contents().as_ptr().cast::<u8>().add(*off), *len)
                 };
                 (*n, bytes.to_vec())
             })

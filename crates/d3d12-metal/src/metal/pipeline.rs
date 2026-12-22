@@ -130,7 +130,8 @@ fn on_ios_pso_batch() {
             g.clear();
             n
         })
-        .unwrap_or(0);
+        .unwrap_or(0)
+        + metal_core::pipeline::trim_library_cache();
     log::info!(
         target: "d3d",
         "pipeline::pso_batch: evicted {dropped_libs} MTLLibrary handles"
@@ -156,7 +157,8 @@ pub fn trim_caches() {
             g.clear();
             n
         })
-        .unwrap_or(0);
+        .unwrap_or(0)
+        + metal_core::pipeline::trim_library_cache();
     let dropped_shader_bytes = dxil_metal::ShaderPipeline::trim_memory_if_initialized();
     // On iOS, avoid nuking the active steady-state ICB / ring working set on soft memory
     // warnings when >= 1 GiB of Jetsam headroom remains (wiping warm ICBs triggers an

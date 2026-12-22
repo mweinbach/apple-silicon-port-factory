@@ -885,7 +885,7 @@ pub type MtlDepthStencil = ProtocolObject<dyn MTLDepthStencilState>;
 
 struct Kernels {
     lib: Result<Retained<ProtocolObject<dyn MTLLibrary>>, String>,
-    compute: Result<HashMap<String, Retained<MtlComputePso>>, String>,
+    compute: std::sync::Mutex<HashMap<String, Retained<MtlComputePso>>>,
     handoff: OnceLock<Result<Option<[Retained<MtlComputePso>; 2]>, String>>,
     tiles: OnceLock<Result<Option<Retained<MtlComputePso>>, String>>,
     fast_compute: std::sync::Mutex<HashMap<String, Retained<MtlComputePso>>>,
@@ -917,63 +917,64 @@ fn fast_tg(name: &str) -> [u32; 3] {
         || name == "port_clamp_f16_inf_2d_b2"
     {
         [16, 8, 1]
-    } else if name == "port_upscale_2d_f" || name.starts_with("port_clear_2d_") {
+    } else if name == "port_upscale_2d_f"
+        || name.starts_with("port_clear_2d_")
+        || name == "port_present_copy_2d"
+        || name == "port_present_copy_2d_b2"
+        || name == "port_ffx_gen_reactive_2d"
+        || name == "port_ffx_gen_reactive_2d_b2"
+    {
         [16, 16, 1]
     } else {
         [8, 8, 1]
     }
 }
 
+fn standard_kernel_names() -> Vec<String> {
+    let mut names = vec![
+        "port_fill".to_string(),
+        "port_fill_v4".to_string(),
+        "port_resolve_binary_occl".to_string(),
+        "port_upscale_2d_f".to_string(),
+        "port_ffx_gen_reactive_2d".to_string(),
+        "port_ffx_gen_reactive_2d_b2".to_string(),
+        "port_present_copy_2d".to_string(),
+        "port_present_copy_2d_b2".to_string(),
+        "port_present_scale_2d".to_string(),
+        "port_diag_tex_scan_2d".to_string(),
+        "port_diag_tex_scan_2d_b2".to_string(),
+        "port_clamp_f16_inf_2d".to_string(),
+        "port_clamp_f16_inf_2d_b2".to_string(),
+    ];
+    for t in ["1d", "1da", "2d", "2da", "3d"] {
+        for c in ["f", "u", "i"] {
+            names.push(format!("port_clear_{t}_{c}"));
+        }
+    }
+    for t in ["2d", "2da"] {
+        for c in ["f", "u", "i"] {
+            names.push(format!("port_clear_{t}_{c}_t4"));
+        }
+    }
+    names.sort_unstable();
+    names
+}
+
 fn kernels() -> &'static Kernels {
     static K: OnceLock<Kernels> = OnceLock::new();
     K.get_or_init(|| {
-        let init = (|| -> Result<(Retained<ProtocolObject<dyn MTLLibrary>>, HashMap<String, Retained<MtlComputePso>>), String> {
-            let lib = if let Some(file) = dxil_metal::pso_cache::utility_library_path() {
+        let lib = (|| -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, String> {
+            if let Some(file) = dxil_metal::pso_cache::utility_library_path() {
                 let d = super::device().ok_or("no device")?;
                 dxil_metal::pso_cache::library_from_file(&d.dev, &file)
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())
             } else {
-                super::pipeline::library_from_source("clear kernels", &source())?
-            };
-            let mut m = HashMap::new();
-            let mut names = vec![
-                "port_fill".to_string(),
-                "port_fill_v4".to_string(),
-                "port_resolve_binary_occl".to_string(),
-                "port_upscale_2d_f".to_string(),
-                "port_ffx_gen_reactive_2d".to_string(),
-                "port_ffx_gen_reactive_2d_b2".to_string(),
-                "port_present_copy_2d".to_string(),
-                "port_present_copy_2d_b2".to_string(),
-                "port_present_scale_2d".to_string(),
-                "port_diag_tex_scan_2d".to_string(),
-                "port_diag_tex_scan_2d_b2".to_string(),
-                "port_clamp_f16_inf_2d".to_string(),
-                "port_clamp_f16_inf_2d_b2".to_string(),
-            ];
-            for t in ["1d", "1da", "2d", "2da", "3d"] {
-                for c in ["f", "u", "i"] {
-                    names.push(format!("port_clear_{t}_{c}"));
-                }
+                super::pipeline::library_from_source("clear kernels", &source())
             }
-            for t in ["2d", "2da"] {
-                for c in ["f", "u", "i"] {
-                    names.push(format!("port_clear_{t}_{c}_t4"));
-                }
-            }
-            for n in names {
-                let p = super::pipeline::compute_pipeline_from_function(&lib, &n)?;
-                m.insert(n, p);
-            }
-            Ok((lib, m))
         })();
-        let (lib, compute) = match init {
-            Ok((l, c)) => (Ok(l), Ok(c)),
-            Err(e) => (Err(e.clone()), Err(e)),
-        };
         Kernels {
             lib,
-            compute,
+            compute: std::sync::Mutex::new(HashMap::new()),
             handoff: OnceLock::new(),
             tiles: OnceLock::new(),
             fast_compute: std::sync::Mutex::new(HashMap::new()),
@@ -1095,15 +1096,14 @@ fn optional_tile_kernel(
 /// Capture or verify the ordinary and pinned clear descriptors, then the
 /// dispatch descriptors present in the bundled DXR and indirect utility sets.
 pub fn prewarm_compute_variants() -> Result<usize, String> {
-    let ordinary = kernels().compute.as_ref().map_err(Clone::clone)?;
-    let mut names: Vec<_> = ordinary.keys().collect();
-    names.sort_unstable();
-    for name in names {
+    let names = standard_kernel_names();
+    for name in &names {
+        let _ = kernel(name)?;
         kernel_for_dispatch(name, true)?;
     }
     // DXR and indirect compute each use their normal dispatch descriptors.
     // Indirect render expanders also require the live formats and sample count.
-    Ok(ordinary.len() * 2
+    Ok(names.len() * 2
         + usize::from(store_kernel()?.is_some())
         + handoff_kernels()?.map_or(0, |p| p.len())
         + usize::from(tile_kernel()?.is_some())
@@ -1114,30 +1114,27 @@ pub fn prewarm_compute_variants() -> Result<usize, String> {
         + super::framegen::prewarm_kernels()?)
 }
 
-/// A clear kernel by name (`port_fill`, `port_clear_<2d|2da|1d|1da|3d>_<f|u|i>`).
-pub fn kernel(name: &str) -> Result<&'static MtlComputePso, String> {
+/// A clear kernel by name (`port_fill`, `port_clear_<2d|2da|1d|1da|3d>_<f|u|i>`),
+/// compiled lazily on first use.
+pub fn kernel(name: &str) -> Result<Retained<MtlComputePso>, String> {
     let k = kernels();
-    match &k.compute {
-        Ok(m) => m.get(name).map(|p| &**p).ok_or_else(|| format!("no clear kernel {name}")),
-        Err(e) => Err(e.clone()),
+    if let Some(p) = k.compute.lock().unwrap().get(name).cloned() {
+        return Ok(p);
     }
+    let lib = k.lib.as_ref().map_err(Clone::clone)?;
+    let p = super::pipeline::compute_pipeline_from_function(lib, name)
+        .map_err(|e| format!("no clear kernel {name}: {e}"))?;
+    Ok(k.compute.lock().unwrap().entry(name.to_string()).or_insert(p).clone())
 }
 
 /// Returns `(pso, threads_per_threadgroup)` for `name`, using threadgroup-pinned
-/// SIMD32-multiple PSOs (`[16,16,1]` for 2D clear/upscale, `[256,1,1]` for buffer fill)
+/// SIMD32-multiple PSOs (`[16,16,1]` for 2D clear/upscale/present/reactive, `[256,1,1]` for buffer fill)
 /// when `fast` (`AW2_FAST_BIND_PSO=1`) is enabled.
 pub fn kernel_for_dispatch(name: &str, fast: bool) -> Result<(Retained<MtlComputePso>, [u32; 3]), String> {
-    let k = kernels();
     if !fast {
-        return match &k.compute {
-            Ok(m) => m
-                .get(name)
-                .cloned()
-                .map(|p| (p, default_tg(name)))
-                .ok_or_else(|| format!("no clear kernel {name}")),
-            Err(e) => Err(e.clone()),
-        };
+        return kernel(name).map(|p| (p, default_tg(name)));
     }
+    let k = kernels();
     let tg = fast_tg(name);
     if let Some(p) = k.fast_compute.lock().unwrap().get(name).cloned() {
         return Ok((p, tg));
@@ -1431,7 +1428,8 @@ mod tests {
         cmd.beginCommandBufferWithAllocator(&alloc);
         let e = cmd.computeCommandEncoder().unwrap();
         unsafe {
-            e.setComputePipelineState(kernel("port_clear_2d_f").unwrap());
+            let p_c2f = kernel("port_clear_2d_f").unwrap();
+            e.setComputePipelineState(&p_c2f);
             table.setAddress_atIndex(pb11.gpuAddress(), 0);
             table.setTexture_atIndex(tex_11.gpuResourceID(), 0);
             e.setArgumentTable(Some(&table));
@@ -1708,11 +1706,13 @@ mod tests {
         cmd.beginCommandBufferWithAllocator(&alloc);
         let e = cmd.computeCommandEncoder().unwrap();
         unsafe {
-            e.setComputePipelineState(kernel("port_fill").unwrap());
+            let p_fill = kernel("port_fill").unwrap();
+            e.setComputePipelineState(&p_fill);
             table.setAddress_atIndex(fpb.gpuAddress(), 0);
             e.setArgumentTable(Some(&table));
             e.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 6, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
-            e.setComputePipelineState(kernel("port_clear_2d_u").unwrap());
+            let p_c2u = kernel("port_clear_2d_u").unwrap();
+            e.setComputePipelineState(&p_c2u);
             table.setAddress_atIndex(tpb.gpuAddress(), 0);
             table.setTexture_atIndex(tex.gpuResourceID(), 0);
             e.setArgumentTable(Some(&table));
@@ -1906,20 +1906,23 @@ mod tests {
         let tg = MTLSize { width: 8, height: 8, depth: 1 };
         unsafe {
             // 1) present_copy vs _b2
-            e.setComputePipelineState(kernel("port_present_copy_2d").unwrap());
+            let p_copy = kernel("port_present_copy_2d").unwrap();
+            e.setComputePipelineState(&p_copy);
             table.setTexture_atIndex(src.gpuResourceID(), 0);
             table.setTexture_atIndex(dst_copy_ref.gpuResourceID(), 1);
             e.setArgumentTable(Some(&table));
             e.dispatchThreads_threadsPerThreadgroup(MTLSize { width: w, height: h, depth: 1 }, tg);
 
-            e.setComputePipelineState(kernel("port_present_copy_2d_b2").unwrap());
+            let p_copy_b2 = kernel("port_present_copy_2d_b2").unwrap();
+            e.setComputePipelineState(&p_copy_b2);
             table.setTexture_atIndex(src.gpuResourceID(), 0);
             table.setTexture_atIndex(dst_copy_b2.gpuResourceID(), 1);
             e.setArgumentTable(Some(&table));
             e.dispatchThreads_threadsPerThreadgroup(MTLSize { width: w.div_ceil(2), height: h, depth: 1 }, tg);
 
             // 2) ffx_gen_reactive vs _b2
-            e.setComputePipelineState(kernel("port_ffx_gen_reactive_2d").unwrap());
+            let p_react = kernel("port_ffx_gen_reactive_2d").unwrap();
+            e.setComputePipelineState(&p_react);
             table.setTexture_atIndex(opa.gpuResourceID(), 0);
             table.setTexture_atIndex(src.gpuResourceID(), 1);
             table.setTexture_atIndex(dst_react_ref.gpuResourceID(), 2);
@@ -1927,7 +1930,8 @@ mod tests {
             e.setArgumentTable(Some(&table));
             e.dispatchThreads_threadsPerThreadgroup(MTLSize { width: w, height: h, depth: 1 }, tg);
 
-            e.setComputePipelineState(kernel("port_ffx_gen_reactive_2d_b2").unwrap());
+            let p_react_b2 = kernel("port_ffx_gen_reactive_2d_b2").unwrap();
+            e.setComputePipelineState(&p_react_b2);
             table.setTexture_atIndex(opa.gpuResourceID(), 0);
             table.setTexture_atIndex(src.gpuResourceID(), 1);
             table.setTexture_atIndex(dst_react_b2.gpuResourceID(), 2);
@@ -1936,13 +1940,15 @@ mod tests {
             e.dispatchThreads_threadsPerThreadgroup(MTLSize { width: w.div_ceil(2), height: h, depth: 1 }, tg);
 
             // 3) diag_tex_scan vs _b2 (run BEFORE clamping!)
-            e.setComputePipelineState(kernel("port_diag_tex_scan_2d").unwrap());
+            let p_scan = kernel("port_diag_tex_scan_2d").unwrap();
+            e.setComputePipelineState(&p_scan);
             table.setTexture_atIndex(clamp_ref.gpuResourceID(), 0);
             table.setAddress_atIndex(scan_ref_b.gpuAddress(), 0);
             e.setArgumentTable(Some(&table));
             e.dispatchThreads_threadsPerThreadgroup(MTLSize { width: w, height: h, depth: 1 }, tg);
 
-            e.setComputePipelineState(kernel("port_diag_tex_scan_2d_b2").unwrap());
+            let p_scan_b2 = kernel("port_diag_tex_scan_2d_b2").unwrap();
+            e.setComputePipelineState(&p_scan_b2);
             table.setTexture_atIndex(clamp_ref.gpuResourceID(), 0);
             table.setAddress_atIndex(scan_b2_b.gpuAddress(), 0);
             e.setArgumentTable(Some(&table));
@@ -1958,13 +1964,15 @@ mod tests {
                 MTL4VisibilityOptions::Device,
             );
             let clp_grid = MTLSize { width: w.div_ceil(2), height: h.div_ceil(2), depth: 1 };
-            e.setComputePipelineState(kernel("port_clamp_f16_inf_2d").unwrap());
+            let p_clp = kernel("port_clamp_f16_inf_2d").unwrap();
+            e.setComputePipelineState(&p_clp);
             table.setTexture_atIndex(clamp_ref.gpuResourceID(), 0);
             table.setAddress_atIndex(maxv_b.gpuAddress(), 0);
             e.setArgumentTable(Some(&table));
             e.dispatchThreads_threadsPerThreadgroup(clp_grid, tg);
 
-            e.setComputePipelineState(kernel("port_clamp_f16_inf_2d_b2").unwrap());
+            let p_clp_b2 = kernel("port_clamp_f16_inf_2d_b2").unwrap();
+            e.setComputePipelineState(&p_clp_b2);
             table.setTexture_atIndex(clamp_b2.gpuResourceID(), 0);
             table.setAddress_atIndex(maxv_b.gpuAddress(), 0);
             e.setArgumentTable(Some(&table));

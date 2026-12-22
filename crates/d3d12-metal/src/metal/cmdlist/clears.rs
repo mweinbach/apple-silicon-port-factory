@@ -2540,4 +2540,69 @@ impl CommandList {
         }
         Ok(())
     }
+
+    /// Encode an arbitrary single-buffer-argument utility compute kernel (such as
+    /// DirectML MPP GEMM) asynchronously into this open command list, preserving
+    /// its barrier tracking and restoring `self.table`.
+    pub(in crate::metal) fn dispatch_raw_compute(
+        &mut self,
+        pso: &clear::MtlComputePso,
+        params: &[u8],
+        groups: [usize; 3],
+        tg: [usize; 3],
+        touch: &[usize],
+    ) -> Result<(), String> {
+        let ring = self.ring.clone().ok_or("command list is not open")?;
+        let pa = ring.lock().unwrap().upload(params, 256)?;
+        self.ensure_util_table()?;
+        let masked = barrier_tight_stages() && !legacy_barriers() && barrier_masks();
+        const ALL_UTIL: MTLStages = PRE_RASTER
+            .union(MTLStages::Fragment)
+            .union(MTLStages::Dispatch)
+            .union(MTLStages::Blit)
+            .union(MTLStages::AccelerationStructure);
+        if masked {
+            self.add_pend(ALL_UTIL, MTLStages::Dispatch);
+            if self.ib_tight_active() {
+                for &r in touch {
+                    self.ib_note_touch_before_tight(r, MTLStages::Dispatch);
+                }
+            } else {
+                for &r in touch {
+                    self.ib_note(r);
+                }
+            }
+        } else {
+            self.need_full(FullWhy::ClearUav);
+        }
+        let e = self
+            .compute_touch(if masked { Some(touch) } else { None })
+            .ok_or("compute encoder")?;
+        let t = self.util_table.as_ref().unwrap();
+        unsafe { t.setAddress_atIndex(pa, 0) };
+        e.setArgumentTable(Some(t));
+        e.setComputePipelineState(pso);
+        e.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: groups[0], height: groups[1], depth: groups[2] },
+            MTLSize { width: tg[0], height: tg[1], depth: tg[2] },
+        );
+        self.note_stage_ran(MTLStages::Dispatch);
+        e.setArgumentTable(Some(&self.table));
+        self.compute_pso_bound = false;
+        if masked {
+            self.add_pend(MTLStages::Dispatch, ALL_UTIL);
+            if self.ib_tight_active() {
+                for &r in touch {
+                    self.ib_add_obl_tight(r, MTLStages::Dispatch, COMPUTE_STAGES);
+                }
+            } else {
+                for &r in touch {
+                    self.ib_note(r);
+                }
+            }
+        } else {
+            self.need_full(FullWhy::ClearUav);
+        }
+        Ok(())
+    }
 }

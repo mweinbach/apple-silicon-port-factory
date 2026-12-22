@@ -193,6 +193,10 @@ impl Program {
                     &fs.function_name,
                 )));
                 desc.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle);
+                desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
+                desc.setAlphaToOneState(MTL4AlphaToOneState::Disabled);
+                unsafe { desc.setMaxVertexAmplificationCount(1) };
+                pipeline::apply_immutable_pipeline_options(&desc);
                 let vd = MTLVertexDescriptor::new();
                 let slot = usize::from(gl::VERTEX_BUFFER);
                 // gl::link checked all attribute locations, lane counts and slots.
@@ -266,8 +270,8 @@ impl Program {
             return Ok(Vec::new());
         }
         objc2::rc::autoreleasepool(|_| {
-            let mut upload = resources::Upload::new(gpu()?)?;
-            let table = upload.table(stage, resources)?;
+            let mut upload = resources::Upload::acquire(gpu()?)?;
+            let table = upload.table(0, stage, resources)?;
             upload.run(|cb| {
                 let enc = cb
                     .computeCommandEncoder()
@@ -295,15 +299,15 @@ impl Program {
             return Ok(());
         };
         objc2::rc::autoreleasepool(|_| {
-            let mut upload = resources::Upload::new(gpu()?)?;
+            let mut upload = resources::Upload::acquire(gpu()?)?;
             let rt = upload.image(
                 draw.width,
                 draw.height,
                 draw.pixels,
                 MTLTextureUsage::RenderTarget,
             )?;
-            let vertex = upload.table(vs, resources)?;
-            let fragment = upload.table(fs, resources)?;
+            let vertex = upload.table(0, vs, resources)?;
+            let fragment = upload.table(1, fs, resources)?;
             if !draw.vertices.is_empty() {
                 // Contiguous float4 arrays contain no padding.
                 let bytes = unsafe {
@@ -312,14 +316,14 @@ impl Program {
                         std::mem::size_of_val(draw.vertices),
                     )
                 };
-                let address = upload.buffer(bytes)?.gpuAddress();
+                let address = upload.buffer_addr(bytes)?;
                 unsafe {
                     vertex.setAddress_atIndex(address, gl::VERTEX_BUFFER.into());
                 }
             }
             let index = draw
                 .indices
-                .map(|ix| upload.buffer(resources::words(ix)).map(|b| b.gpuAddress()))
+                .map(|ix| upload.buffer_addr(resources::words(ix)))
                 .transpose()?;
             upload.run(|cb| {
                 let pass = MTL4RenderPassDescriptor::new();

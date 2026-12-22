@@ -54,6 +54,37 @@ impl Shader {
                 .map_err(|e| format!("SM1–3 cache-only or archive-only load: {e}"))?;
             return Self::from_artifact(&artifact);
         }
+        let raw_hash = hash128(bytes);
+        let capturing = dxil_metal::manifest::ManifestWriter::global().is_some();
+        type LiveCacheKey = (u128, u32, bool);
+        struct LiveEntry {
+            translation: sm::Translation,
+            library: Object<dyn MTLLibrary>,
+            key: u128,
+        }
+        unsafe impl Send for LiveEntry {}
+        unsafe impl Sync for LiveEntry {}
+        static LIVE_CACHE: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<LiveCacheKey, LiveEntry>>,
+        > = std::sync::OnceLock::new();
+        let ckey = (raw_hash, expected.to_raw(), optimize);
+        if !capturing {
+            if let Some(hit) = LIVE_CACHE.get().and_then(|m| {
+                let g = m.lock().unwrap();
+                g.get(&ckey).map(|e| (e.translation.clone(), e.library.clone(), e.key))
+            }) {
+                return Ok(Self {
+                    translation: hit.0,
+                    library: hit.1,
+                    key: hit.2,
+                    request: StageRequest {
+                        hash: raw_hash,
+                        optimize,
+                    },
+                    origin: portable::Origin::Live(bytes.into()),
+                });
+            }
+        }
         let t = sm::translate_with_options(bytes, optimize).map_err(|e| e.to_string())?;
         if t.version.stage != expected {
             return Err(format!("expected {expected:?}, got {}", t.version));
@@ -71,12 +102,25 @@ impl Shader {
         let key = KeyHasher::new("port-factory/sm13-live/v1")
             .u128(t.stage_key(bytes))
             .finish();
+        if !capturing {
+            let mut g = LIVE_CACHE
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+                .lock()
+                .unwrap();
+            if g.len() < 256 {
+                g.entry(ckey).or_insert_with(|| LiveEntry {
+                    translation: t.clone(),
+                    library: library.clone(),
+                    key,
+                });
+            }
+        }
         Ok(Self {
             translation: t,
             library,
             key,
             request: StageRequest {
-                hash: hash128(bytes),
+                hash: raw_hash,
                 optimize,
             },
             origin: portable::Origin::Live(bytes.into()),
@@ -319,17 +363,20 @@ fn draw_inner(
         blend: raster.blend,
     };
     let pso = portable::draw_pipeline(vs.shader, ps.shader, recipe)?;
-    let mut upload = upload::Upload::new(d)?;
+    let mut upload = upload::Upload::acquire(d)?;
     let rt = upload.target(&target)?;
-    let vertex = upload.table(vs, &geometry.streams)?;
-    let pixel = upload.table(ps, &[])?;
+    let vertex = upload.table(0, vs, &geometry.streams)?;
+    let pixel = upload.table(1, ps, &[])?;
     let indices = if let Some(ix) = &geometry.indices {
-        let bytes: Vec<_> = ix.iter().flat_map(|x| x.to_le_bytes()).collect();
-        Some((upload.buffer(&bytes)?, ix.len()))
+        // Apple Silicon targets are little-endian and all bytes of `u32` are initialized.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(ix.as_ptr().cast::<u8>(), std::mem::size_of_val(ix.as_slice()))
+        };
+        Some((upload.buffer(bytes)?, ix.len()))
     } else {
         None
     };
-    d.run_sync(&upload.residency, "SM1–3", |cb| {
+    d.run_sync_resident("SM1–3", |cb| {
         let pass = MTL4RenderPassDescriptor::new();
         let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
         color.setTexture(Some(&rt));
