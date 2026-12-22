@@ -164,6 +164,9 @@ const ID_NVAPI_D3D12_GET_CUDA_INDEP_DESC: u32 = 0x0DDA_C234;
 const ID_NVAPI_D3D12_IS_FATBIN_PTX_SUPPORTED: u32 = 0x70C0_7832;
 const ID_NVAPI_D3D12_CAPTURE_UAV_INFO: u32 = 0x6E5E_A9DB;
 
+// Stereo (3D Vision)
+const ID_NVAPI_STEREO_IS_ENABLED: u32 = 0x348F_F8E1;
+
 // DRS (Driver Settings) IDs — default-only (no driver profile overrides)
 const ID_NVAPI_DRS_CREATE_SESSION: u32 = 0x0694_D52E;
 const ID_NVAPI_DRS_LOAD_SETTINGS: u32 = 0x375D_BD6B;
@@ -184,8 +187,27 @@ pub struct NV_SLEEP_MODE_PARAMS {
     pub rsvd: [u8; 32],
 }
 
+fn parse_bool_knob(v: &str) -> bool {
+    let t = v.trim();
+    !t.is_empty()
+        && !(t == "0"
+            || t.eq_ignore_ascii_case("false")
+            || t.eq_ignore_ascii_case("no")
+            || t.eq_ignore_ascii_case("off"))
+}
+
 fn nvapi_enabled() -> bool {
-    in_dlssg_call() || std::env::var_os("AW2_ENABLE_NVAPI").is_some_and(|v| v == "1")
+    if in_dlssg_call() {
+        return true;
+    }
+    if let Some(v) = std::env::var("PORT_ENABLE_NVAPI")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("AW2_ENABLE_NVAPI").ok().filter(|v| !v.is_empty()))
+    {
+        return parse_bool_knob(&v);
+    }
+    crate::dxgi::adapter::nvidia_vendor_override()
 }
 
 pub extern "win64" fn NvAPI_Initialize() -> i32 {
@@ -208,9 +230,31 @@ pub extern "win64" fn NvAPI_Unload() -> i32 {
     NVAPI_OK
 }
 
-pub extern "win64" fn NvAPI_GetErrorMessage(_status: i32, desc_out: *mut u8) -> i32 {
+fn nvapi_status_message(status: i32) -> &'static [u8] {
+    match status {
+        NVAPI_OK => b"NVAPI_OK\0",
+        NVAPI_ERROR => b"NVAPI_ERROR\0",
+        -2 => b"NVAPI_LIBRARY_NOT_FOUND\0",
+        -3 => b"NVAPI_NO_IMPLEMENTATION\0",
+        -4 => b"NVAPI_API_NOT_INITIALIZED\0",
+        NVAPI_INVALID_ARGUMENT => b"NVAPI_INVALID_ARGUMENT\0",
+        NVAPI_NVIDIA_DEVICE_NOT_FOUND => b"NVAPI_NVIDIA_DEVICE_NOT_FOUND\0",
+        -7 => b"NVAPI_END_ENUMERATION\0",
+        -8 => b"NVAPI_INVALID_HANDLE\0",
+        -9 => b"NVAPI_INCOMPATIBLE_STRUCT_VERSION\0",
+        -10 => b"NVAPI_HANDLE_INVALIDATED\0",
+        -11 => b"NVAPI_OPENGL_CONTEXT_NOT_CURRENT\0",
+        -14 => b"NVAPI_INVALID_POINTER\0",
+        -104 => b"NVAPI_NOT_SUPPORTED\0",
+        NVAPI_EXECUTABLE_NOT_FOUND => b"NVAPI_EXECUTABLE_NOT_FOUND\0",
+        NVAPI_SETTING_NOT_FOUND => b"NVAPI_SETTING_NOT_FOUND\0",
+        _ => b"NVAPI_ERROR\0",
+    }
+}
+
+pub extern "win64" fn NvAPI_GetErrorMessage(status: i32, desc_out: *mut u8) -> i32 {
     if !desc_out.is_null() {
-        let msg = b"NVAPI_OK (Apple Silicon Metal Bridge)\0";
+        let msg = nvapi_status_message(status);
         unsafe {
             std::ptr::copy_nonoverlapping(msg.as_ptr(), desc_out, msg.len());
         }
@@ -324,14 +368,14 @@ pub extern "win64" fn NvAPI_SYS_GetDriverAndBranchVersion(
     driver_version: *mut u32,
     build_branch: *mut u8,
 ) -> i32 {
-    let dlssg = in_dlssg_call();
+    let r572 = in_dlssg_call() || crate::dxgi::adapter::nvidia_vendor_override();
     if !driver_version.is_null() {
         unsafe {
-            std::ptr::write_unaligned(driver_version, if dlssg { 57216 } else { 56614 });
+            std::ptr::write_unaligned(driver_version, if r572 { 57216 } else { 56614 });
         }
     }
     if !build_branch.is_null() {
-        let branch: &[u8] = if dlssg { b"r572_00\0" } else { b"r566_00\0" };
+        let branch: &[u8] = if r572 { b"r572_00\0" } else { b"r566_00\0" };
         unsafe {
             std::ptr::copy_nonoverlapping(branch.as_ptr(), build_branch, branch.len());
         }
@@ -883,6 +927,14 @@ pub extern "win64" fn NvAPI_D3D12_GetRaytracingCaps(
     NVAPI_OK
 }
 
+unsafe extern "win64" fn nvapi_stereo_is_enabled(is_enabled: *mut u8) -> i32 {
+    if is_enabled.is_null() {
+        return NVAPI_INVALID_ARGUMENT;
+    }
+    std::ptr::write_unaligned(is_enabled, 0);
+    NVAPI_OK
+}
+
 /// Primary entry point exported by `nvapi64.dll`: maps 32-bit hash IDs to function pointers.
 pub extern "win64" fn nvapi_QueryInterface(id: u32) -> usize {
     let addr = match id {
@@ -959,12 +1011,14 @@ pub extern "win64" fn nvapi_QueryInterface(id: u32) -> usize {
             NvAPI_D3D12_SetNvShaderExtnSlotSpace as *const () as usize
         }
         ID_NVAPI_D3D12_GET_RAYTRACING_CAPS => NvAPI_D3D12_GetRaytracingCaps as *const () as usize,
+        ID_NVAPI_STEREO_IS_ENABLED => nvapi_stereo_is_enabled as *const () as usize,
         _ => {
-            if in_dlssg_call() {
+            if nvapi_enabled() {
                 static UNKNOWN: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
                 let mut g = UNKNOWN.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap();
                 if g.insert(id) {
-                    log::debug!(target: "d3d", "nvapi64: unknown QueryInterface id {id:#010x} (in dlssg call)");
+                    let ctx = if in_dlssg_call() { " (in dlssg call)" } else { "" };
+                    log::debug!(target: "d3d", "nvapi64: unknown QueryInterface id {id:#010x}{ctx}");
                 }
             }
             0
@@ -975,6 +1029,20 @@ pub extern "win64" fn nvapi_QueryInterface(id: u32) -> usize {
         crate::debug_assert_guest_callable(addr, "nvapi64::nvapi_QueryInterface");
     }
     addr
+}
+
+/// Secondary `nvapi64.dll` entry point queried by NVAPI's static loader for direct
+/// (low-overhead) method dispatch. No direct methods are implemented, so return `0`
+/// (callers check for null and skip cleanly, matching `nvapi_QueryInterface`).
+pub extern "win64" fn nvapi_Direct_GetMethod(id: u32) -> usize {
+    if nvapi_enabled() {
+        static UNKNOWN_DIRECT: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+        let mut g = UNKNOWN_DIRECT.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap();
+        if g.insert(id) {
+            log::debug!(target: "d3d", "nvapi64: unknown Direct_GetMethod id {id:#010x}");
+        }
+    }
+    0
 }
 
 #[cfg(test)]
@@ -1002,5 +1070,99 @@ mod tests {
             NvAPI_GPU_GetArchInfo(FAKE_PHYS_GPU, arch.as_mut_ptr());
             assert_eq!(arch[1], 0x1B0);
         });
+    }
+
+    #[test]
+    fn nvapi_enabled_precedence_and_vendor_override() {
+        struct Restore(
+            Option<std::ffi::OsString>,
+            Option<std::ffi::OsString>,
+            Option<std::ffi::OsString>,
+        );
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (k, v) in [
+                    ("PORT_ENABLE_NVAPI", &self.0),
+                    ("AW2_ENABLE_NVAPI", &self.1),
+                    ("PORT_GPU_VENDOR", &self.2),
+                ] {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(
+            std::env::var_os("PORT_ENABLE_NVAPI"),
+            std::env::var_os("AW2_ENABLE_NVAPI"),
+            std::env::var_os("PORT_GPU_VENDOR"),
+        );
+
+        std::env::remove_var("PORT_ENABLE_NVAPI");
+        std::env::remove_var("AW2_ENABLE_NVAPI");
+        std::env::remove_var("PORT_GPU_VENDOR");
+        assert_eq!(NvAPI_Initialize(), NVAPI_NVIDIA_DEVICE_NOT_FOUND);
+
+        // `PORT_GPU_VENDOR=nvidia` enables NVAPI and aligns driver version to 572.16.
+        std::env::set_var("PORT_GPU_VENDOR", "nvidia");
+        assert_eq!(NvAPI_Initialize(), NVAPI_OK);
+        let mut drv = 0u32;
+        let mut branch = [0u8; 64];
+        assert_eq!(NvAPI_SYS_GetDriverAndBranchVersion(&mut drv, branch.as_mut_ptr()), NVAPI_OK);
+        assert_eq!(drv, 57216);
+        assert_eq!(CStr::from_bytes_until_nul(&branch).unwrap().to_str().unwrap(), "r572_00");
+
+        // Explicit `PORT_ENABLE_NVAPI=0` overrides `PORT_GPU_VENDOR=nvidia` and legacy alias.
+        std::env::set_var("AW2_ENABLE_NVAPI", "1");
+        std::env::set_var("PORT_ENABLE_NVAPI", "0");
+        assert_eq!(NvAPI_Initialize(), NVAPI_NVIDIA_DEVICE_NOT_FOUND);
+
+        // Empty canonical falls back to legacy alias.
+        std::env::set_var("PORT_ENABLE_NVAPI", "");
+        assert_eq!(NvAPI_Initialize(), NVAPI_OK);
+
+        // Canonical `PORT_ENABLE_NVAPI=1` enables even on default Apple vendor.
+        std::env::remove_var("PORT_GPU_VENDOR");
+        std::env::remove_var("AW2_ENABLE_NVAPI");
+        std::env::set_var("PORT_ENABLE_NVAPI", "1");
+        assert_eq!(NvAPI_Initialize(), NVAPI_OK);
+
+        // Scoped hosted NGX calls stay enabled even when `PORT_ENABLE_NVAPI=0`.
+        std::env::set_var("PORT_ENABLE_NVAPI", "0");
+        assert_eq!(NvAPI_Initialize(), NVAPI_NVIDIA_DEVICE_NOT_FOUND);
+        with_dlssg_call(|| {
+            assert_eq!(NvAPI_Initialize(), NVAPI_OK);
+        });
+    }
+
+    #[test]
+    fn nvapi_error_message_direct_get_method_and_stereo() {
+        let mut buf = [0xAAu8; 64];
+        assert_eq!(NvAPI_GetErrorMessage(-3, buf.as_mut_ptr()), NVAPI_OK);
+        assert_eq!(
+            CStr::from_bytes_until_nul(&buf).unwrap().to_str().unwrap(),
+            "NVAPI_NO_IMPLEMENTATION"
+        );
+        assert_eq!(NvAPI_GetErrorMessage(NVAPI_NVIDIA_DEVICE_NOT_FOUND, buf.as_mut_ptr()), NVAPI_OK);
+        assert_eq!(
+            CStr::from_bytes_until_nul(&buf).unwrap().to_str().unwrap(),
+            "NVAPI_NVIDIA_DEVICE_NOT_FOUND"
+        );
+        assert_eq!(NvAPI_GetErrorMessage(NVAPI_OK, buf.as_mut_ptr()), NVAPI_OK);
+        assert_eq!(CStr::from_bytes_until_nul(&buf).unwrap().to_str().unwrap(), "NVAPI_OK");
+        assert_eq!(NvAPI_GetErrorMessage(-3, std::ptr::null_mut()), NVAPI_OK);
+
+        assert_eq!(nvapi_Direct_GetMethod(3), 0);
+        assert_eq!(nvapi_Direct_GetMethod(4), 0);
+
+        let stereo_ptr = nvapi_QueryInterface(ID_NVAPI_STEREO_IS_ENABLED);
+        assert_ne!(stereo_ptr, 0);
+        let mut enabled = 1u8;
+        unsafe {
+            assert_eq!(nvapi_stereo_is_enabled(std::ptr::null_mut()), NVAPI_INVALID_ARGUMENT);
+            assert_eq!(nvapi_stereo_is_enabled(&mut enabled), NVAPI_OK);
+        }
+        assert_eq!(enabled, 0);
     }
 }
