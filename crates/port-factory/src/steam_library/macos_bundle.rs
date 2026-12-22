@@ -717,7 +717,7 @@ fn link_static_runner(
         .arg(archive)
         .args(["-lz", "-liconv", "-lobjc"]);
     for framework in [
-        "AppKit", "AudioToolbox", "CoreAudio", "CoreFoundation", "CoreGraphics",
+        "Accelerate", "AppKit", "AudioToolbox", "CoreAudio", "CoreFoundation", "CoreGraphics",
         "CoreHaptics", "CoreMedia", "CoreText", "CoreVideo", "Foundation",
         "GameController", "IOKit", "ImageIO", "Metal", "QuartzCore", "Security",
         "VideoToolbox",

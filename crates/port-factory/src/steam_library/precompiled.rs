@@ -157,9 +157,23 @@ pub fn compile_utility_library(export: &Path, source: &str, rtz: bool) -> Result
         }
     }
     fs::write(export.join("utilities.metal"), source)?;
+    let m41_disabled = std::env::var("PORT_METAL41")
+        .ok()
+        .is_some_and(|v| {
+            let t = v.trim();
+            t.eq_ignore_ascii_case("0")
+                || t.eq_ignore_ascii_case("false")
+                || t.eq_ignore_ascii_case("no")
+                || t.eq_ignore_ascii_case("off")
+        });
+    let std_flag = if !rtz && m41_disabled {
+        "-std=metal4.0"
+    } else {
+        "-std=metal4.1"
+    };
     let mut cmd = Command::new("xcrun");
     cmd.current_dir(export)
-        .args(["--sdk", "macosx", "metal", "-std=metal4.1", "-target"])
+        .args(["--sdk", "macosx", "metal", std_flag, "-target"])
         .arg(format!(
             "air64-apple-macosx{}",
             dxil_metal::compiler::DEFAULT_MIN_MACOS
@@ -221,33 +235,56 @@ fn compile_native(
         ),
         NativePipelines::Family => ("-gpu-family", format!("apple{}", bundle.gpu_family - 1000)),
     };
-    let mut previous = None;
-    metal_scripts::build_parts(&export, target, |part, script| {
-        let archive = bundle.root.join(archive_name(part));
-        compile_part(&export, script, &target_args, &archive)?;
-        let archs = tool(
-            Command::new("xcrun")
-                .arg("metal-lipo")
-                .arg(&archive)
-                .arg("-archs"),
+    let metal_tt = PathBuf::from(
+        tool(Command::new("xcrun").args(["--sdk", "macosx", "-f", "metal-tt"]))?
+            .trim()
+            .to_owned(),
+    );
+    let metal_lipo = PathBuf::from(
+        tool(Command::new("xcrun").args(["--sdk", "macosx", "-f", "metal-lipo"]))?
+            .trim()
+            .to_owned(),
+    );
+    let previous: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+    let staged = metal_scripts::build_parts(&export, target, |job_id, script| {
+        let tmp_archive = bundle.root.join(format!("part-job-{job_id}.mtl4a.tmp"));
+        compile_part(
+            &metal_tt,
+            &metal_lipo,
+            &export,
+            script,
+            &target_args,
+            &tmp_archive,
         )?;
+        let archs = tool(Command::new(&metal_lipo).arg(&tmp_archive).arg("-archs"))?;
         let mut slices: Vec<_> = archs.split_whitespace().map(str::to_owned).collect();
         slices.sort();
-        ensure!(
-            !slices.is_empty() && previous.as_ref().is_none_or(|v| v == &slices),
-            "inconsistent Metal architectures across archive parts: {archs}"
-        );
-        previous = Some(slices);
+        {
+            let mut prev = previous.lock().unwrap();
+            ensure!(
+                !slices.is_empty() && prev.as_ref().is_none_or(|v| v == &slices),
+                "inconsistent Metal architectures across archive parts: {archs}"
+            );
+            *prev = Some(slices);
+        }
         eprintln!(
-            "offline Metal archive {} ({} bytes) for {archs}",
-            part + 1,
-            fs::metadata(&archive)?.len()
+            "offline Metal archive job {} ({} bytes) for {archs}",
+            job_id + 1,
+            fs::metadata(&tmp_archive)?.len()
         );
         Ok(())
-    })
+    })?;
+    for (part, job_id) in staged.into_iter().enumerate() {
+        let tmp_archive = bundle.root.join(format!("part-job-{job_id}.mtl4a.tmp"));
+        let archive = bundle.root.join(archive_name(part));
+        fs::rename(&tmp_archive, &archive)?;
+    }
+    Ok(())
 }
 
 fn compile_part(
+    metal_tt: &Path,
+    metal_lipo: &Path,
     export: &Path,
     script: &Path,
     target: &(&str, String),
@@ -256,16 +293,10 @@ fn compile_part(
     let tmp = TempDirGuard::create_unique("port-metal-tt")?;
     let output = tmp.path().join("native.metallib");
     tool(
-        Command::new("xcrun")
+        Command::new(metal_tt)
             .current_dir(export)
             .env("TMPDIR", tmp.path())
-            .args([
-                "--sdk",
-                "macosx",
-                "metal-tt",
-                "-disable-disk-cache",
-                "-target",
-            ])
+            .args(["-disable-disk-cache", "-target"])
             .arg(format!(
                 "air64-apple-macosx{}",
                 dxil_metal::compiler::DEFAULT_MIN_MACOS
@@ -278,8 +309,8 @@ fn compile_part(
     )?;
     // Metal needs the universal container even for a single thin GPU object.
     tool(
-        Command::new("xcrun")
-            .args(["metal-lipo", "-create"])
+        Command::new(metal_lipo)
+            .args(["-create"])
             .arg(&output)
             .arg("-output")
             .arg(archive),

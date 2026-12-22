@@ -520,6 +520,7 @@ targets:
         OTHER_LDFLAGS:
           - {ld_flags}
     dependencies:
+      - sdk: Accelerate.framework
       - sdk: Metal.framework
       - sdk: QuartzCore.framework
       - sdk: UIKit.framework
@@ -967,6 +968,7 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
         swift.args(["-Xlinker", *arg]);
     }
     let frameworks = [
+        "Accelerate",
         "Metal",
         "QuartzCore",
         "UIKit",

@@ -580,83 +580,134 @@ fn discover_shaders_for_paths(inputs: &[PathBuf], include_tokens: bool) -> Disco
     let basename = |f: &Path| f.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let mut seen = BTreeSet::new();
     let qualify = target_files.iter().any(|f| !seen.insert(basename(f)));
-    for (index, f) in target_files.iter().enumerate() {
+    enum ScannedFile {
+        Issue(String),
+        Token(String, batch::TokenInput),
+        Text(String, batch::TextInput),
+        Spirv(String, PeEmbeddedSpirvShader),
+        Embedded {
+            name: String,
+            issue: Option<String>,
+            dxbc: Vec<PeEmbeddedShader>,
+            spirv: Vec<PeEmbeddedSpirvShader>,
+        },
+    }
+    let scan_one = |index: usize, f: &PathBuf| -> ScannedFile {
         let bytes = match std::fs::read(f) {
             Ok(bytes) => bytes,
-            Err(e) => {
-                input_issues.push(format!("{}: {e}", f.display()));
-                continue;
-            }
+            Err(e) => return ScannedFile::Issue(format!("{}: {e}", f.display())),
         };
         let name = if qualify {
             format!("[{}] {}", index + 1, basename(f))
         } else {
             basename(f)
         };
-
         let fmt = detect_shader_format(Some(f), &bytes);
         if include_tokens && fmt == ShaderFormatId::D3dTokensSm1_3 {
-            match batch::TokenInput::read(f, name.clone(), bytes) {
-                Ok(shader) => {
-                    files_with_shaders += 1;
-                    by_binary.entry(name).or_default().0 += 1;
-                    tokens.push(shader);
-                }
-                Err(e) => input_issues.push(format!("{}: {e}", f.display())),
-            }
-            continue;
+            return match batch::TokenInput::read(f, name.clone(), bytes) {
+                Ok(shader) => ScannedFile::Token(name, shader),
+                Err(e) => ScannedFile::Issue(format!("{}: {e}", f.display())),
+            };
         }
         if matches!(fmt, ShaderFormatId::WgslSource | ShaderFormatId::GlslSource) {
-            match batch::TextInput::read(f, name.clone(), bytes, fmt) {
-                Ok(shader) => {
-                    files_with_shaders += 1;
-                    by_binary.entry(name).or_default().0 += 1;
-                    text.push(shader);
-                }
-                Err(e) => input_issues.push(format!("{}: {e}", f.display())),
-            }
-            continue;
+            return match batch::TextInput::read(f, name.clone(), bytes, fmt) {
+                Ok(shader) => ScannedFile::Text(name, shader),
+                Err(e) => ScannedFile::Issue(format!("{}: {e}", f.display())),
+            };
         }
         if fmt == ShaderFormatId::VulkanSpirvBinary {
-            // A module file has an exact outer boundary. The PE scanner
-            // must not turn a valid prefix into a successful conversion.
-            match dxil_metal::spirv_metal::summarize_spirv(&bytes) {
-                Ok(summary) if !summary.entry_points.is_empty() => {
-                    files_with_shaders += 1;
-                    by_binary.entry(name.clone()).or_default().0 += 1;
-                    spirv.push(PeEmbeddedSpirvShader {
+            return match dxil_metal::spirv_metal::summarize_spirv(&bytes) {
+                Ok(summary) if !summary.entry_points.is_empty() => ScannedFile::Spirv(
+                    name.clone(),
+                    PeEmbeddedSpirvShader {
                         binary_name: name,
                         file_offset: 0,
                         spirv_hash: dxil_metal::hash::hash128(&bytes),
                         spirv_bytes: bytes,
                         header: summary.header,
                         entry_points: summary.entry_points,
-                    });
-                }
-                Ok(_) => input_issues.push(format!("{}: no SPIR-V entries", f.display())),
-                Err(e) => input_issues.push(format!("{}: {e}", f.display())),
-            }
-            continue;
+                    },
+                ),
+                Ok(_) => ScannedFile::Issue(format!("{}: no SPIR-V entries", f.display())),
+                Err(e) => ScannedFile::Issue(format!("{}: {e}", f.display())),
+            };
         }
-
         let extracted_dxbc = extract_pe_shaders(&name, &bytes);
         let extracted_spirv = if fmt == ShaderFormatId::PeEmbeddedContainer {
             extract_pe_spirv_shaders(&name, &bytes)
         } else {
             Vec::new()
         };
-
-        let count = extracted_dxbc.len() + extracted_spirv.len();
-        if fmt != ShaderFormatId::PeEmbeddedContainer
-            && !matches!(extracted_dxbc.as_slice(), [sh] if sh.file_offset == 0 && sh.dxbc_bytes.len() == bytes.len())
-        {
-            input_issues.push(format!("{}: no complete standalone shader ({})", f.display(), fmt.code()));
+        let issue = (fmt != ShaderFormatId::PeEmbeddedContainer
+            && !matches!(extracted_dxbc.as_slice(), [sh] if sh.file_offset == 0 && sh.dxbc_bytes.len() == bytes.len()))
+        .then(|| format!("{}: no complete standalone shader ({})", f.display(), fmt.code()));
+        ScannedFile::Embedded {
+            name,
+            issue,
+            dxbc: extracted_dxbc,
+            spirv: extracted_spirv,
         }
-        if count > 0 {
-            files_with_shaders += 1;
-            by_binary.entry(name).or_default().0 += count;
-            dxbc.extend(extracted_dxbc);
-            spirv.extend(extracted_spirv);
+    };
+    let scanned: Vec<ScannedFile> = if target_files.len() >= 4 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(2, 8)
+            .min(target_files.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<ScannedFile>>> =
+            (0..target_files.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= target_files.len() {
+                        break;
+                    }
+                    let res = scan_one(i, &target_files[i]);
+                    *slots[i].lock().unwrap() = Some(res);
+                });
+            }
+        });
+        slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+    } else {
+        target_files.iter().enumerate().map(|(i, f)| scan_one(i, f)).collect()
+    };
+    for item in scanned {
+        match item {
+            ScannedFile::Issue(msg) => input_issues.push(msg),
+            ScannedFile::Token(name, shader) => {
+                files_with_shaders += 1;
+                by_binary.entry(name).or_default().0 += 1;
+                tokens.push(shader);
+            }
+            ScannedFile::Text(name, shader) => {
+                files_with_shaders += 1;
+                by_binary.entry(name).or_default().0 += 1;
+                text.push(shader);
+            }
+            ScannedFile::Spirv(name, shader) => {
+                files_with_shaders += 1;
+                by_binary.entry(name).or_default().0 += 1;
+                spirv.push(shader);
+            }
+            ScannedFile::Embedded {
+                name,
+                issue,
+                dxbc: extracted_dxbc,
+                spirv: extracted_spirv,
+            } => {
+                if let Some(msg) = issue {
+                    input_issues.push(msg);
+                }
+                let count = extracted_dxbc.len() + extracted_spirv.len();
+                if count > 0 {
+                    files_with_shaders += 1;
+                    by_binary.entry(name).or_default().0 += count;
+                    dxbc.extend(extracted_dxbc);
+                    spirv.extend(extracted_spirv);
+                }
+            }
         }
     }
 
@@ -882,6 +933,9 @@ pub fn precompile_shaders_with_options(
         })
         .transpose()
         .map_err(|e| anyhow::anyhow!("failed to initialize Metal ShaderPipeline: {e}"))?;
+    if let Some(ref p) = pipeline {
+        let _ = p.enable_msl_reuse(256);
+    }
     let naga = match (portable, &tools) {
         (true, Some(tools)) => Some(dxil_metal::ShaderCache::for_portable_target(cfg, tools)?),
         (true, None) => Some(dxil_metal::spirv_metal::standalone_cache(cfg)),

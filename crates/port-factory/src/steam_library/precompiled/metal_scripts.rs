@@ -41,15 +41,16 @@ fn prepare(export: &Path) -> Result<Json> {
     Ok(script)
 }
 
-/// Compile disjoint ranges in order. The Apple GPU backend sometimes reports
-/// unreadable temporary files and sometimes exits with only a driver diagnostic.
-/// Bisect the failed job and keep every successful archive. A failed singleton
-/// or an error outside the GPU backend stops the build.
+/// Compile disjoint ranges (with bounded parallelism across independent ranges).
+/// The Apple GPU backend sometimes reports unreadable temporary files and sometimes
+/// exits with only a driver diagnostic. Bisect the failed job and keep every
+/// successful archive. A failed singleton or an error outside the GPU backend stops
+/// the build. Returns the succeeded `job_id`s ordered by starting descriptor index.
 pub(super) fn build_parts(
     export: &Path,
     target: NativePipelines,
-    mut build: impl FnMut(usize, &Path) -> Result<()>,
-) -> Result<()> {
+    build: impl Fn(usize, &Path) -> Result<()> + Sync,
+) -> Result<Vec<usize>> {
     let script = prepare(export)?;
     let n = groups(&script, "pipeline_descriptors")?
         .iter()
@@ -63,46 +64,131 @@ pub(super) fn build_parts(
         (_, NativePipelines::Host) => 512,
         (_, NativePipelines::Family) => 256,
     };
-    let mut pending: VecDeque<_> = (0..n)
+    let initial: VecDeque<Range<usize>> = (0..n)
         .step_by(batch_size)
         .map(|start| start..(start + batch_size).min(n))
         .collect();
-    let mut part = 0;
-    while let Some(range) = pending.pop_front() {
-        let file = format!("part-{part}.mtl4-json");
-        let json = if range.len() == n {
-            script.to_json_compact()
-        } else {
-            subset(&script, range.clone())?.to_json_compact()
-        };
-        fs::write(export.join(&file), json)?;
-        if let Err(e) = build(part, Path::new(&file)) {
-            let message = e.to_string();
-            let missing_input = message.contains("cannot read")
-                && (message.contains(".airp' file") || message.contains("/specialize-"));
-            let backend_failed = message.contains("air-tt: applegpu-nt command failed");
-            if range.len() == 1 || !(missing_input || backend_failed) {
+    if initial.len() == 1 {
+        let mut pending = initial;
+        let mut part = 0usize;
+        let mut done = Vec::new();
+        while let Some(range) = pending.pop_front() {
+            let file = format!("part-{part}.mtl4-json");
+            let json = if range.len() == n {
+                script.to_json_compact()
+            } else {
+                subset(&script, range.clone())?.to_json_compact()
+            };
+            fs::write(export.join(&file), json)?;
+            if let Err(e) = build(part, Path::new(&file)) {
+                if let Some((left, right)) = split_on_backend_error(&e, &range) {
+                    pending.push_front(right);
+                    pending.push_front(left);
+                    continue;
+                }
                 return Err(e)
                     .with_context(|| format!("building Metal descriptors {range:?} of {n}"));
             }
-            let mid = range.start + range.len() / 2;
-            let reason = message
-                .lines()
-                .find(|line| {
-                    line.contains("cannot read") || line.contains("applegpu-nt command failed")
-                })
-                .unwrap_or("GPU compiler failed");
-            eprintln!(
-                "metal-tt failed for descriptors {range:?}. Retrying in smaller batches. {reason}"
-            );
-            pending.push_front(mid..range.end);
-            pending.push_front(range.start..mid);
-            continue;
+            done.push(part);
+            part += 1;
         }
-        part += 1;
+        eprintln!("compiled {n} Metal descriptors into {part} archives");
+        return Ok(done);
     }
-    eprintln!("compiled {n} Metal descriptors into {part} archives");
-    Ok(())
+
+    struct State {
+        pending: VecDeque<Range<usize>>,
+        in_flight: usize,
+        next_job: usize,
+        done: Vec<(usize, usize)>,
+        error: Option<anyhow::Error>,
+    }
+    let state = std::sync::Mutex::new(State {
+        pending: initial,
+        in_flight: 0,
+        next_job: 0,
+        done: Vec::new(),
+        error: None,
+    });
+    let cv = std::sync::Condvar::new();
+    let workers = std::thread::available_parallelism()
+        .map(|c| c.get())
+        .unwrap_or(1)
+        .clamp(1, 4);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let (range, job_id, json_res) = {
+                    let mut st = state.lock().unwrap();
+                    loop {
+                        if st.error.is_some() {
+                            return;
+                        }
+                        if let Some(range) = st.pending.pop_front() {
+                            let job_id = st.next_job;
+                            st.next_job += 1;
+                            st.in_flight += 1;
+                            let json_res = subset(&script, range.clone()).map(|j| j.to_json_compact());
+                            break (range, job_id, json_res);
+                        }
+                        if st.in_flight == 0 {
+                            return;
+                        }
+                        st = cv.wait(st).unwrap();
+                    }
+                };
+                let outcome = json_res.and_then(|json| {
+                    let file = format!("part-{job_id}.mtl4-json");
+                    fs::write(export.join(&file), json)?;
+                    build(job_id, Path::new(&file))
+                });
+                let mut st = state.lock().unwrap();
+                st.in_flight -= 1;
+                match outcome {
+                    Ok(()) => st.done.push((range.start, job_id)),
+                    Err(e) if st.error.is_none() => {
+                        if let Some((left, right)) = split_on_backend_error(&e, &range) {
+                            st.pending.push_front(right);
+                            st.pending.push_front(left);
+                        } else {
+                            st.error = Some(e.context(format!(
+                                "building Metal descriptors {range:?} of {n}"
+                            )));
+                        }
+                    }
+                    Err(_) => {}
+                }
+                cv.notify_all();
+            });
+        }
+    });
+    let mut st = state.into_inner().unwrap();
+    if let Some(err) = st.error {
+        return Err(err);
+    }
+    st.done.sort_by_key(|&(start, _)| start);
+    let ordered: Vec<usize> = st.done.into_iter().map(|(_, id)| id).collect();
+    eprintln!("compiled {n} Metal descriptors into {} archives", ordered.len());
+    Ok(ordered)
+}
+
+fn split_on_backend_error(e: &anyhow::Error, range: &Range<usize>) -> Option<(Range<usize>, Range<usize>)> {
+    let message = e.to_string();
+    let missing_input = message.contains("cannot read")
+        && (message.contains(".airp' file") || message.contains("/specialize-"));
+    let backend_failed = message.contains("air-tt: applegpu-nt command failed");
+    if range.len() == 1 || !(missing_input || backend_failed) {
+        return None;
+    }
+    let mid = range.start + range.len() / 2;
+    let reason = message
+        .lines()
+        .find(|line| line.contains("cannot read") || line.contains("applegpu-nt command failed"))
+        .unwrap_or("GPU compiler failed");
+    eprintln!(
+        "metal-tt failed for descriptors {range:?}. Retrying in smaller batches. {reason}"
+    );
+    Some((range.start..mid, mid..range.end))
 }
 
 fn field<'a>(object: &'a mut Json, key: &str) -> Result<&'a mut Json> {
@@ -302,7 +388,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let mut seen = Vec::new();
+        let seen = std::sync::Mutex::new(Vec::new());
         build_parts(&dir, NativePipelines::Family, |part, file| {
             let j = parse_json(&fs::read_to_string(dir.join(file))?).unwrap();
             let entries = groups(&j, "pipeline_descriptors")?[0];
@@ -312,19 +398,20 @@ mod tests {
             if entries.len() > 1 {
                 bail!("cannot read '/tmp/render-123.airp' file");
             }
-            assert_eq!(part, seen.len());
-            seen.push(entries[0].get("id").unwrap().to_json_compact());
+            let mut s = seen.lock().unwrap();
+            assert_eq!(part, s.len());
+            s.push(entries[0].get("id").unwrap().to_json_compact());
             Ok(())
         })
         .unwrap();
-        assert_eq!(seen, ["1", "2", "3"]);
-        let mut calls = 0;
+        assert_eq!(*seen.lock().unwrap(), ["1", "2", "3"]);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
         assert!(build_parts(&dir, NativePipelines::Family, |_, _| {
-            calls += 1;
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             bail!("invalid descriptor")
         })
         .is_err());
-        assert_eq!(calls, 1);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
         let err = build_parts(&dir, NativePipelines::Family, |_, _| {
             bail!("cannot read '/tmp/specialize-1.metallib' file")
         })
