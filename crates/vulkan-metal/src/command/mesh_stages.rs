@@ -55,17 +55,8 @@ impl Encoder<'_> {
             return Ok(false);
         }
         let (addrs, textures, samplers) = self.resolve_geom_bindings(&g.iface)?;
-        let atd = MTL4ArgumentTableDescriptor::new();
-        atd.setInitializeBindings(true);
-        atd.setMaxBufferBindCount(4 + g.iface.bindings.len());
-        atd.setMaxTextureBindCount(textures.len());
-        atd.setMaxSamplerStateBindCount(samplers.len());
-        let table = self
-            .dev
-            .dev
-            .newArgumentTableWithDescriptor_error(&atd)
-            .map_err(|e| format!("geometry mesh argument table: {e}"))?;
-        // Reflected slots are dense and within the counts above.
+        let table = self.tables.mesh().retain();
+        // Reflected slots are dense and within the stage-table counts.
         unsafe {
             for (slot, addr) in addrs {
                 table.setAddress_atIndex(addr, slot);
@@ -111,7 +102,6 @@ impl Encoder<'_> {
                 (ONE, mesh_tg),
             )?;
         }
-        self.scratch.keep.tables.push(table);
         MESH_STAGE_DRAWS.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
@@ -139,14 +129,14 @@ impl Encoder<'_> {
         let (Some(control), Some(evaluation)) = (&t.iface.control, &t.iface.evaluation) else {
             return Err("tessellation pipeline missing a stage layout".into());
         };
-        let object = self.build_argument_table(&m.vertex_meta, false, &[])?;
+        let object = self.build_argument_table(TBL_OBJ, &m.vertex_meta, false, &[])?;
         self.bind_tess_stage_resources(&object, &control.resources, "TCS")?;
-        let mesh = self.new_stage_table()?;
+        let mesh = self.tables.mesh().retain();
         self.bind_tess_stage_resources(&mesh, &evaluation.resources, "TES")?;
         let fragment = t
             .fs_meta
             .as_ref()
-            .map(|f| self.build_argument_table(f, false, &[]))
+            .map(|f| self.build_argument_table(TBL_FS, f, false, &[]))
             .transpose()?;
         {
             let ActiveEncoder::Render(ref e, _, _) = self.enc else {
@@ -187,8 +177,6 @@ impl Encoder<'_> {
                 (line(m.iface.object_threads), line(m.iface.mesh_threads)),
             )?;
         }
-        self.scratch.keep.tables.extend([object, mesh]);
-        self.scratch.keep.tables.extend(fragment);
         MESH_STAGE_DRAWS.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }

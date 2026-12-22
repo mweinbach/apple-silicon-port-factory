@@ -7,8 +7,9 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::*;
+use std::collections::HashMap;
 use std::ops::Deref;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 pub type MtlLibrary = ProtocolObject<dyn MTLLibrary>;
 pub type MtlComputePipeline = ProtocolObject<dyn MTLComputePipelineState>;
@@ -28,15 +29,38 @@ pub fn register_ios_post_batch_hook(hook: fn()) {
     let _ = IOS_POST_BATCH_HOOK.set(hook);
 }
 
+struct ExactLibs(Mutex<HashMap<(u128, u128, u64), Library>>);
+unsafe impl Send for ExactLibs {}
+unsafe impl Sync for ExactLibs {}
+
+static EXACT_LIBS: OnceLock<ExactLibs> = OnceLock::new();
+
+/// Evict all cached content-addressed `MTLLibrary` handles shared across backends.
+pub fn trim_library_cache() -> usize {
+    EXACT_LIBS
+        .get()
+        .map(|m| {
+            let mut g = m.0.lock().unwrap();
+            let n = g.len();
+            g.clear();
+            n
+        })
+        .unwrap_or(0)
+}
+
 fn on_ios_pso_batch() {
     if let Some(hook) = IOS_POST_BATCH_HOOK.get() {
         hook();
+    }
+    let dropped_exact_libs = trim_library_cache();
+    if let Some(d) = crate::device::device() {
+        let _ = crate::upload::trim_pool(d);
     }
     let dropped_shader_bytes = dxil_metal::ShaderPipeline::trim_memory_if_initialized();
     crate::device::release_malloc_pressure();
     log::info!(
         target: "metal",
-        "pipeline::pso_batch: reset MTL4Compiler, evicted {:.1} MiB of cached metallibs",
+        "pipeline::pso_batch: reset MTL4Compiler, evicted {dropped_exact_libs} shared libraries and {:.1} MiB of cached metallibs",
         dropped_shader_bytes as f64 / (1024.0 * 1024.0)
     );
 }
@@ -164,7 +188,10 @@ pub fn function_descriptor(
 }
 
 /// Load a `MTLLibrary` directly from `shader`'s exact metallib bytes (preserving
-/// descriptor-export routing when enabled), bypassing any request-keyed map.
+/// descriptor-export routing when enabled). Results are cached by
+/// `(shader.key, hash128(&shader.metallib), dev.registryID())` so replaced or
+/// malformed bytes can never alias a prior library, while repeated PSO links
+/// sharing a shader reuse the compiled `MTLLibrary`.
 pub fn exact_library_on(
     dev: &crate::device::MtlDevice,
     shader: &CompiledShader,
@@ -174,9 +201,24 @@ pub fn exact_library_on(
         if let Some(lib) = pso_cache::export_library(dev, shader).map_err(|e| e.to_string())? {
             return Ok(lib);
         }
+        let cache_key = (
+            shader.key,
+            dxil_metal::hash::hash128(&shader.metallib),
+            dev.registryID(),
+        );
+        let libs = EXACT_LIBS.get_or_init(|| ExactLibs(Mutex::new(HashMap::new())));
+        if let Some(lib) = libs.0.lock().unwrap().get(&cache_key) {
+            return Ok(lib.clone());
+        }
         let data = dispatch2::DispatchData::from_bytes(&shader.metallib);
-        dev.newLibraryWithData_error(&data)
-            .map_err(|e| format!("{label} library {:032x}: {e}", shader.key))
+        let lib = dev
+            .newLibraryWithData_error(&data)
+            .map_err(|e| format!("{label} library {:032x}: {e}", shader.key))?;
+        let mut g = libs.0.lock().unwrap();
+        if cfg!(target_os = "ios") && g.len() >= 128 {
+            g.clear();
+        }
+        Ok(g.entry(cache_key).or_insert(lib).clone())
     })
 }
 

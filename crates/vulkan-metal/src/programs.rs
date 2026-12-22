@@ -480,6 +480,10 @@ macro_rules! raster_target_descriptor {
                 // Metal checks the count against the device when it links the pipeline.
                 unsafe { self.setRasterSampleCount(samples) };
                 self.setAlphaToCoverageState(coverage);
+                self.setAlphaToOneState(MTL4AlphaToOneState::Disabled);
+                self.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
+                unsafe { self.setMaxVertexAmplificationCount(1) };
+                mc_pipe::apply_immutable_pipeline_options(self);
             }
             fn attachment(&self, index: usize) -> Retained<MTL4RenderPipelineColorAttachmentDescriptor> {
                 debug_assert!(index < 8);

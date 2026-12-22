@@ -6,6 +6,7 @@ use crate::resource::{VkBufferObj, VkImageViewObj, VkSamplerObj};
 use crate::texel_buffer::VkBufferViewObj;
 use crate::vk::*;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -61,13 +62,16 @@ pub enum DescriptorValue {
     TexelBuffer(Arc<VkBufferViewObj>),
 }
 
+pub type DescriptorEntryMap = HashMap<(u32, u32), DescriptorValue>;
+
 pub struct VkDescriptorSetObj {
     pub pool_id: u64,
     pub layout: Arc<VkDescriptorSetLayoutObj>,
     /// Allocated descriptor count for the binding with
     /// `VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT`, if any.
     pub variable_descriptor_count: Option<u32>,
-    pub entries: Mutex<HashMap<(u32, u32), DescriptorValue>>,
+    entries: Mutex<Arc<DescriptorEntryMap>>,
+    has_ycbcr: AtomicBool,
 }
 
 impl VkDescriptorSetObj {
@@ -94,8 +98,31 @@ impl VkDescriptorSetObj {
             pool_id,
             layout,
             variable_descriptor_count,
-            entries: Mutex::new(init),
+            entries: Mutex::new(Arc::new(init)),
+            has_ycbcr: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    pub fn snapshot(&self) -> (Arc<DescriptorEntryMap>, bool) {
+        let g = self.entries.lock().unwrap();
+        (Arc::clone(&*g), self.has_ycbcr.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub fn has_ycbcr(&self) -> bool {
+        self.has_ycbcr.load(Ordering::Acquire)
+    }
+
+    pub fn mutate<R>(&self, f: impl FnOnce(&mut DescriptorEntryMap) -> R) -> R {
+        let mut g = self.entries.lock().unwrap();
+        let map = Arc::make_mut(&mut *g);
+        let out = f(map);
+        let any_ycbcr = map
+            .values()
+            .any(|v| matches!(v, DescriptorValue::Image { view: Some(iv), .. } if iv.ycbcr.is_some()));
+        self.has_ycbcr.store(any_ycbcr, Ordering::Release);
+        out
     }
 
     pub fn allocated_count(&self, binding: u32) -> u32 {

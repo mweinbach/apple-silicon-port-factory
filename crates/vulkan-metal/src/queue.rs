@@ -1,28 +1,33 @@
 //! Vulkan queue backed by `MTL4CommandQueue`, sharing `metal-core`'s residency
 //! set, `SharedEvent` (`MTLSharedEvent`), and iOS backgrounding `lifecycle` gate.
 
-use crate::command::{replay_into_metal, Cmd, QueueFlushBridge, SubmissionKeepAlive};
+use crate::command::{
+    replay_into_metal, Cmd, QueueFlushBridge, StageTables, SubmissionKeepAlive,
+};
+use crate::device::VkDeviceObj;
 use crate::memory::{VkDeviceMemoryObj, SPARSE_PAGE_BYTES};
 use crate::resource::{VkBufferObj, VkImageObj};
 use crate::swapchain::{copy_swapchain_to_drawable, VkSwapchainObj};
 use crate::sync::{VkFenceObj, VkSemaphoreObj};
 use crate::vk::*;
 use metal_core::sync::SharedEvent as MtlFence;
+use metal_core::upload::PooledUploadRing;
 use metal_core::Device;
 use objc2::rc::Retained;
-use objc2::Message;
 use objc2::runtime::ProtocolObject;
+use objc2::Message;
 use objc2_foundation::NSRange;
 use objc2_metal::*;
+use objc2_quartz_core::CAMetalDrawable;
 use std::collections::VecDeque;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 struct InFlight {
     seq: u64,
     allocator: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
-    _cb: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+    cb: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
     _keep: SubmissionKeepAlive,
 }
 
@@ -31,7 +36,7 @@ unsafe impl Sync for InFlight {}
 
 pub struct SubmitBatch {
     pub waits: Vec<(Arc<VkSemaphoreObj>, u64)>,
-    pub commands: Vec<Vec<Cmd>>,
+    pub commands: Vec<Arc<[Cmd]>>,
     pub signals: Vec<(Arc<VkSemaphoreObj>, u64)>,
 }
 
@@ -68,12 +73,15 @@ pub struct SparseBindBatch {
 
 pub struct VkQueueObj {
     dev: &'static Device,
+    owner: OnceLock<Weak<VkDeviceObj>>,
     mtl: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
     timeline: Arc<MtlFence>,
     next_seq: AtomicU64,
     submit_lock: Mutex<()>,
     in_flight: Mutex<VecDeque<InFlight>>,
     free_allocators: Mutex<Vec<Retained<ProtocolObject<dyn MTL4CommandAllocator>>>>,
+    free_cbs: Mutex<Vec<Retained<ProtocolObject<dyn MTL4CommandBuffer>>>>,
+    stage_tables: OnceLock<StageTables>,
     /// Sparse backing memory released by an unmap/overwrite, kept alive until the
     /// queue timeline passes the `bind_sparse` submission that unmapped it.
     deferred_sparse_mem: Mutex<VecDeque<(u64, Vec<Arc<VkDeviceMemoryObj>>)>>,
@@ -89,14 +97,53 @@ impl VkQueueObj {
         let timeline = Arc::new(MtlFence::new(0)?);
         Some(Self {
             dev,
+            owner: OnceLock::new(),
             mtl,
             timeline,
             next_seq: AtomicU64::new(0),
             submit_lock: Mutex::new(()),
             in_flight: Mutex::new(VecDeque::new()),
             free_allocators: Mutex::new(Vec::new()),
+            free_cbs: Mutex::new(Vec::new()),
+            stage_tables: OnceLock::new(),
             deferred_sparse_mem: Mutex::new(VecDeque::new()),
         })
+    }
+
+    pub fn set_owner(&self, dev: &Arc<VkDeviceObj>) {
+        let _ = self.owner.set(Arc::downgrade(dev));
+    }
+
+    #[inline]
+    pub fn owner(&self) -> Option<Arc<VkDeviceObj>> {
+        self.owner.get()?.upgrade()
+    }
+
+    fn commit_one(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
+        let mut ptr = NonNull::from(cb);
+        #[cfg(target_os = "ios")]
+        {
+            let opts = MTL4CommitOptions::new();
+            let _submission = metal_core::lifecycle::enter();
+            metal_core::lifecycle::track(&opts);
+            unsafe {
+                self.mtl
+                    .commit_count_options(NonNull::from(&mut ptr), 1, &opts);
+            }
+        }
+        #[cfg(not(target_os = "ios"))]
+        unsafe {
+            self.mtl.commit_count(NonNull::from(&mut ptr), 1);
+        }
+    }
+
+    fn stage_tables(&self) -> Result<&StageTables, String> {
+        if let Some(t) = self.stage_tables.get() {
+            return Ok(t);
+        }
+        let created = StageTables::new(self.dev)?;
+        let _ = self.stage_tables.set(created);
+        Ok(self.stage_tables.get().unwrap())
     }
 
     fn reclaim(&self) {
@@ -117,11 +164,16 @@ impl VkQueueObj {
             }
         }
         if !released.is_empty() {
-            let mut pool = self.free_allocators.lock().unwrap();
+            let mut apool = self.free_allocators.lock().unwrap();
+            let mut cpool = self.free_cbs.lock().unwrap();
+            let reuse_cb = !self.dev.shader_validation;
             for item in released {
-                if pool.len() < 16 {
+                if apool.len() < 16 {
                     item.allocator.reset();
-                    pool.push(item.allocator);
+                    apool.push(item.allocator);
+                }
+                if reuse_cb && cpool.len() < 16 {
+                    cpool.push(item.cb);
                 }
             }
         }
@@ -135,6 +187,18 @@ impl VkQueueObj {
             .dev
             .newCommandAllocator()
             .ok_or_else(|| "failed to create Metal 4 command allocator".to_string())
+    }
+
+    fn acquire_cb(&self) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, String> {
+        if !self.dev.shader_validation {
+            if let Some(cb) = self.free_cbs.lock().unwrap().pop() {
+                return Ok(cb);
+            }
+        }
+        self.dev
+            .dev
+            .newCommandBuffer()
+            .ok_or_else(|| "failed to create Metal 4 command buffer".to_string())
     }
 
     pub fn submit(
@@ -154,10 +218,11 @@ impl VkQueueObj {
                         .acquire_allocator()
                         .map_err(|_| VK_ERROR_OUT_OF_HOST_MEMORY)?;
                     let mut cb = self
-                        .dev
-                        .dev
-                        .newCommandBuffer()
-                        .ok_or(VK_ERROR_OUT_OF_HOST_MEMORY)?;
+                        .acquire_cb()
+                        .map_err(|_| VK_ERROR_OUT_OF_HOST_MEMORY)?;
+                    let tables = self
+                        .stage_tables()
+                        .map_err(|_| VK_ERROR_OUT_OF_HOST_MEMORY)?;
                     cb.beginCommandBufferWithAllocator(&allocator);
                     let mut keep = SubmissionKeepAlive::default();
                     struct Bridge<'q> {
@@ -177,19 +242,7 @@ impl VkQueueObj {
                             cb.endCommandBuffer();
                             let seq = self.q.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
                             self.q.dev.with_committed_residency(|| {
-                                let opts = MTL4CommitOptions::new();
-                                #[cfg(target_os = "ios")]
-                                let _submission = metal_core::lifecycle::enter();
-                                #[cfg(target_os = "ios")]
-                                metal_core::lifecycle::track(&opts);
-                                let mut ptr = NonNull::from(&**cb);
-                                unsafe {
-                                    self.q.mtl.commit_count_options(
-                                        NonNull::from(&mut ptr),
-                                        1,
-                                        &opts,
-                                    );
-                                }
+                                self.q.commit_one(&**cb);
                             });
                             for qp in &keep.query_pools {
                                 qp.note_submit(&self.q.timeline, seq);
@@ -197,12 +250,7 @@ impl VkQueueObj {
                             self.q.timeline.signal_gpu(&self.q.mtl, seq);
                             let _ = self.q.timeline.wait_cpu(seq, u64::MAX);
                             let new_alloc = self.q.acquire_allocator()?;
-                            let new_cb = self
-                                .q
-                                .dev
-                                .dev
-                                .newCommandBuffer()
-                                .ok_or("failed to create Metal 4 command buffer")?;
+                            let new_cb = self.q.acquire_cb()?;
                             new_cb.beginCommandBufferWithAllocator(&new_alloc);
                             let old_alloc = std::mem::replace(&mut self.allocator, new_alloc);
                             let old_cb = std::mem::replace(cb, new_cb);
@@ -211,7 +259,7 @@ impl VkQueueObj {
                             self.q.in_flight.lock().unwrap().push_back(InFlight {
                                 seq,
                                 allocator: old_alloc,
-                                _cb: old_cb,
+                                cb: old_cb,
                                 _keep: old_keep,
                             });
                             Ok(())
@@ -222,6 +270,7 @@ impl VkQueueObj {
                         self.dev,
                         &mut cb,
                         &batch.commands,
+                        tables,
                         &mut keep,
                         &mut bridge,
                     ) {
@@ -233,15 +282,7 @@ impl VkQueueObj {
                     cb.endCommandBuffer();
                     let seq = self.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
                     self.dev.with_committed_residency(|| {
-                        let opts = MTL4CommitOptions::new();
-                        #[cfg(target_os = "ios")]
-                        let _submission = metal_core::lifecycle::enter();
-                        #[cfg(target_os = "ios")]
-                        metal_core::lifecycle::track(&opts);
-                        let mut ptr = NonNull::from(&*cb);
-                        unsafe {
-                            self.mtl.commit_count_options(NonNull::from(&mut ptr), 1, &opts);
-                        }
+                        self.commit_one(&cb);
                     });
                     for qp in &keep.query_pools {
                         qp.note_submit(&self.timeline, seq);
@@ -250,7 +291,7 @@ impl VkQueueObj {
                     self.in_flight.lock().unwrap().push_back(InFlight {
                         seq,
                         allocator,
-                        _cb: cb,
+                        cb,
                         _keep: keep,
                     });
                 }
@@ -611,13 +652,42 @@ impl VkQueueObj {
         swapchains: &[(Arc<VkSwapchainObj>, u32)],
     ) -> Vec<VkResult> {
         self.reclaim();
-        let _guard = self.submit_lock.lock().unwrap();
+        // Acquire drawables outside `submit_lock` so waiting on the compositor does
+        // not block concurrent `vkQueueSubmit` encoding on this queue.
         objc2::rc::autoreleasepool(|_| {
+            let acquired: Vec<_> = swapchains
+                .iter()
+                .map(|(sc, idx)| {
+                    let Some(img) = sc.images.get(*idx as usize) else {
+                        return Err(VK_ERROR_OUT_OF_DATE_KHR);
+                    };
+                    if img.mtl().is_none() {
+                        return Err(VK_ERROR_DEVICE_LOST);
+                    }
+                    Ok(sc.surface.next_drawable())
+                })
+                .collect();
+            let _guard = self.submit_lock.lock().unwrap();
             for sem in waits {
                 sem.enqueue_wait(&self.mtl, 0);
             }
             let mut results = Vec::with_capacity(swapchains.len());
-            for (sc, idx) in swapchains {
+            for ((sc, idx), acq) in swapchains.iter().zip(acquired) {
+                let drawable = match acq {
+                    Ok(Some(d)) => d,
+                    Ok(None) => {
+                        // Unattached/headless CAMetalLayer may yield no drawable; the swapchain
+                        // image itself is already rendered and readable on GPU/CPU.
+                        #[cfg(target_os = "ios")]
+                        metal_core::lifecycle::presented();
+                        results.push(VK_SUCCESS);
+                        continue;
+                    }
+                    Err(e) => {
+                        results.push(e);
+                        continue;
+                    }
+                };
                 let Some(img) = sc.images.get(*idx as usize) else {
                     results.push(VK_ERROR_OUT_OF_DATE_KHR);
                     continue;
@@ -626,39 +696,51 @@ impl VkQueueObj {
                     results.push(VK_ERROR_DEVICE_LOST);
                     continue;
                 };
-                let Some(drawable) = sc.surface.next_drawable() else {
-                    // Unattached/headless CAMetalLayer may yield no drawable; the swapchain
-                    // image itself is already rendered and readable on GPU/CPU.
-                    #[cfg(target_os = "ios")]
-                    metal_core::lifecycle::presented();
-                    results.push(VK_SUCCESS);
-                    continue;
-                };
                 let Ok(allocator) = self.acquire_allocator() else {
                     results.push(VK_ERROR_OUT_OF_HOST_MEMORY);
                     continue;
                 };
-                let Some(cb) = self.dev.dev.newCommandBuffer() else {
+                let Ok(cb) = self.acquire_cb() else {
+                    results.push(VK_ERROR_OUT_OF_HOST_MEMORY);
+                    continue;
+                };
+                let Ok(tables) = self.stage_tables() else {
+                    results.push(VK_ERROR_OUT_OF_HOST_MEMORY);
+                    continue;
+                };
+                let dst = drawable.texture();
+                let sw = src_tex.width().max(1);
+                let sh = src_tex.height().max(1);
+                let cw = sw.min(dst.width().max(1));
+                let ch = sh.min(dst.height().max(1));
+                let params = crate::blit::BlitParams {
+                    uv_rect: [0.0, 0.0, cw as f32 / sw as f32, ch as f32 / sh as f32],
+                    slice_or_z: 0.0,
+                    mip: 0.0,
+                    layer: 0,
+                    _pad: 0,
+                };
+                let mut ring = PooledUploadRing::new(self.dev);
+                let Ok(params_addr) = ring.alloc_addr(self.dev, params.as_bytes(), 16) else {
                     results.push(VK_ERROR_OUT_OF_HOST_MEMORY);
                     continue;
                 };
                 cb.beginCommandBufferWithAllocator(&allocator);
-                let exact = copy_swapchain_to_drawable(&cb, src_tex, &drawable);
+                let exact = copy_swapchain_to_drawable(
+                    self.dev,
+                    &cb,
+                    tables.util(),
+                    params_addr,
+                    src_tex,
+                    &drawable,
+                );
                 cb.endCommandBuffer();
 
                 let md: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
                 let seq = self.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 self.dev.with_committed_residency(|| {
-                    let opts = MTL4CommitOptions::new();
-                    #[cfg(target_os = "ios")]
-                    let _submission = metal_core::lifecycle::enter();
-                    #[cfg(target_os = "ios")]
-                    metal_core::lifecycle::track(&opts);
                     self.mtl.waitForDrawable(md);
-                    let mut ptr = NonNull::from(&*cb);
-                    unsafe {
-                        self.mtl.commit_count_options(NonNull::from(&mut ptr), 1, &opts);
-                    }
+                    self.commit_one(&cb);
                     self.mtl.signalDrawable(md);
                     md.present();
                     #[cfg(target_os = "ios")]
@@ -667,11 +749,12 @@ impl VkQueueObj {
                 self.timeline.signal_gpu(&self.mtl, seq);
                 sc.note_presented(*idx as usize, Arc::clone(&self.timeline), seq);
                 let mut keep = SubmissionKeepAlive::default();
+                keep.upload_ring = ring;
                 keep.images.push(Arc::clone(img));
                 self.in_flight.lock().unwrap().push_back(InFlight {
                     seq,
                     allocator,
-                    _cb: cb,
+                    cb,
                     _keep: keep,
                 });
                 results.push(if exact { VK_SUCCESS } else { VK_SUBOPTIMAL_KHR });

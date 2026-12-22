@@ -27,9 +27,9 @@ use dxil_metal::{CompiledShader, ShaderPipeline, ShaderStage};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::CStr;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub struct VkShaderModuleObj {
     pub spirv: Vec<u8>,
@@ -70,6 +70,56 @@ pub struct SubpassDesc {
 pub struct VkRenderPassObj {
     pub attachments: Vec<AttachmentDesc>,
     pub subpasses: Vec<SubpassDesc>,
+    /// `(first_subpass, last_subpass)` index for each attachment, or `None` if unused.
+    pub lifetimes: Vec<Option<(usize, usize)>>,
+}
+
+impl VkRenderPassObj {
+    pub fn new(attachments: Vec<AttachmentDesc>, subpasses: Vec<SubpassDesc>) -> Self {
+        let mut lifetimes: Vec<Option<(usize, usize)>> = vec![None; attachments.len()];
+        let mut touch = |idx: u32, sp_idx: usize| {
+            if idx != VK_ATTACHMENT_UNUSED {
+                if let Some(slot) = lifetimes.get_mut(idx as usize) {
+                    *slot = Some(match *slot {
+                        Some((first, _)) => (first, sp_idx),
+                        None => (sp_idx, sp_idx),
+                    });
+                }
+            }
+        };
+        for (sp_idx, sp) in subpasses.iter().enumerate() {
+            for &a in &sp.color_attachments {
+                touch(a, sp_idx);
+            }
+            for &a in &sp.resolve_attachments {
+                touch(a, sp_idx);
+            }
+            if let Some(ds) = sp.depth_stencil_attachment {
+                touch(ds, sp_idx);
+            }
+        }
+        Self {
+            attachments,
+            subpasses,
+            lifetimes,
+        }
+    }
+
+    #[inline]
+    pub fn is_first_use(&self, att_idx: u32, subpass_idx: usize) -> bool {
+        self.lifetimes
+            .get(att_idx as usize)
+            .and_then(|v| *v)
+            .is_none_or(|(first, _)| first == subpass_idx)
+    }
+
+    #[inline]
+    pub fn used_after(&self, att_idx: u32, subpass_idx: usize) -> bool {
+        self.lifetimes
+            .get(att_idx as usize)
+            .and_then(|v| *v)
+            .is_some_and(|(_, last)| last > subpass_idx)
+    }
 }
 
 pub struct VkFramebufferObj {
@@ -80,7 +130,7 @@ pub struct VkFramebufferObj {
     pub layers: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DepthStencilCfg {
     pub depth_test: bool,
     pub depth_write: bool,
@@ -92,15 +142,37 @@ pub struct DepthStencilCfg {
 
 impl DepthStencilCfg {
     pub fn build(&self, dev: &Device) -> Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>> {
+        // Normalize ignored fields so equivalent states hit the same cached DSS.
+        let mut key = *self;
+        if !key.depth_test {
+            key.depth_write = false;
+            key.depth_compare = 0;
+        }
+        if !key.stencil_test {
+            key.front = VkStencilOpState::default();
+            key.back = VkStencilOpState::default();
+        } else {
+            key.front.reference = 0;
+            key.back.reference = 0;
+        }
+        struct DssCache(Mutex<HashMap<(u64, DepthStencilCfg), Retained<ProtocolObject<dyn MTLDepthStencilState>>>>);
+        unsafe impl Send for DssCache {}
+        unsafe impl Sync for DssCache {}
+        static CACHE: OnceLock<DssCache> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| DssCache(Mutex::new(HashMap::new())));
+        let full_key = (dev.registry_id, key);
+        if let Some(hit) = cache.0.lock().unwrap().get(&full_key) {
+            return Some(hit.clone());
+        }
         let desc = MTLDepthStencilDescriptor::new();
-        if self.depth_test {
-            desc.setDepthCompareFunction(vk_compare_op(self.depth_compare));
-            desc.setDepthWriteEnabled(self.depth_write);
+        if key.depth_test {
+            desc.setDepthCompareFunction(vk_compare_op(key.depth_compare));
+            desc.setDepthWriteEnabled(key.depth_write);
         } else {
             desc.setDepthCompareFunction(MTLCompareFunction::Always);
             desc.setDepthWriteEnabled(false);
         }
-        if self.stencil_test {
+        if key.stencil_test {
             let make_st = |s: VkStencilOpState| {
                 let st = MTLStencilDescriptor::new();
                 st.setStencilFailureOperation(vk_stencil_op(s.fail_op));
@@ -111,10 +183,15 @@ impl DepthStencilCfg {
                 st.setWriteMask(s.write_mask);
                 st
             };
-            desc.setFrontFaceStencil(Some(&make_st(self.front)));
-            desc.setBackFaceStencil(Some(&make_st(self.back)));
+            desc.setFrontFaceStencil(Some(&make_st(key.front)));
+            desc.setBackFaceStencil(Some(&make_st(key.back)));
         }
-        dev.dev.newDepthStencilStateWithDescriptor(&desc)
+        let built = dev.dev.newDepthStencilStateWithDescriptor(&desc)?;
+        let mut g = cache.0.lock().unwrap();
+        if g.len() < 1024 {
+            return Some(g.entry(full_key).or_insert(built).clone());
+        }
+        Some(built)
     }
 }
 
@@ -732,6 +809,10 @@ fn link_graphics_inner(
         }
     }
     desc.setInputPrimitiveTopology(topology_class_to_mtl(topology_class));
+    desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
+    desc.setAlphaToOneState(MTL4AlphaToOneState::Disabled);
+    unsafe { desc.setMaxVertexAmplificationCount(1) };
+    mc_pipe::apply_immutable_pipeline_options(&desc);
     let samples = (sample_count as usize).clamp(1, 8);
     unsafe {
         desc.setRasterSampleCount(samples);
@@ -909,6 +990,10 @@ fn link_mesh_inner(
     };
 
     let desc = MTL4MeshRenderPipelineDescriptor::new();
+    desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
+    desc.setAlphaToOneState(MTL4AlphaToOneState::Disabled);
+    unsafe { desc.setMaxVertexAmplificationCount(1) };
+    mc_pipe::apply_immutable_pipeline_options(&desc);
     let mut stage_list: Vec<&CompiledShader> = Vec::new();
     if let (Some(t), Some(tm)) = (ts, &task_meta) {
         let lib = exact_library(dev, t)?;

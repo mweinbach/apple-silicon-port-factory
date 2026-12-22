@@ -8,13 +8,15 @@
 //! array size tables, and `vkCmdUpdateBuffer`.
 
 use crate::blit::{
-    self, struct_bytes, BlitParams, ClampMeshIndirectParams, GeomCompactParams,
+    self, struct_bytes, BlitParams, ClampMeshIndirectParams, FillU32Params, GeomCompactParams,
     PatchRayIndirectParams, PstatsClipGeomParams, PstatsClipPrimsParams, PstatsConstParams,
-    PstatsGeomParams, PstatsIndirectDispatchParams, PstatsIndirectDrawParams, RtInstancesParams, SampleKind, ScanAddParams, ScanParams, SrcDim, TessCountParams,
-    TessEmitParams, TessPrepareIndirectParams, UnpackAttr, UnpackVertsParams, YcbcrParams,
+    PstatsGeomParams, PstatsIndirectDispatchParams, PstatsIndirectDrawParams, RtInstancesParams,
+    SampleKind, ScanAddParams, ScanParams, SrcDim, TessCountParams, TessEmitParams,
+    TessPrepareIndirectParams, UnpackAttr, UnpackVertsParams, YcbcrParams,
 };
-use crate::descriptor::{DescriptorValue, VkDescriptorSetObj};
+use crate::descriptor::{DescriptorEntryMap, DescriptorValue, VkDescriptorSetObj};
 use crate::format::*;
+use crate::handles::FxBuildHasher;
 use crate::pipeline::{
     ComputePipelineData, DepthStencilCfg, GraphicsPipelineData, GraphicsRasterState,
     MeshPipelineData, VkFramebufferObj, VkPipelineObj, VkRenderPassObj,
@@ -37,9 +39,11 @@ use dxil_metal::spirv_metal::vulkan::{
     TESS_VS_IN_SLOT, TESS_VS_OUT_SLOT, TESS_VS_PARAMS_SLOT, TESS_VS_VERTEX_INDEX_LOC,
 };
 use dxil_metal::vulkan_shader::program::{geometry as vk_geom, ray as vk_ray, tessellation as vk_tess};
+use metal_core::upload::PooledUploadRing;
 use metal_core::Device;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
+use objc2::Message;
 use objc2_foundation::NSRange;
 use objc2_metal::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -326,35 +330,185 @@ pub enum Cmd {
         stencil: u32,
         ranges: Vec<VkImageSubresourceRange>,
     },
-    Barrier,
+    Barrier {
+        src: MTLStages,
+        dst: MTLStages,
+    },
     SetEvent(Arc<VkEventObj>),
     ResetEvent(Arc<VkEventObj>),
-    ExecuteCommands(Vec<Vec<Cmd>>),
+    ExecuteCommands(Vec<Arc<[Cmd]>>),
+}
+
+/// Map Vulkan `VkPipelineStageFlags[2]` pairs to Metal 4 `MTLStages`.
+/// When both masks are zero (e.g. null `VkDependencyInfo` or empty barrier),
+/// returns `(All, All)` so synchronization remains conservative.
+pub fn vk_barrier_stages(src: u64, dst: u64) -> (MTLStages, MTLStages) {
+    if src == 0 && dst == 0 {
+        return (MTLStages::All, MTLStages::All);
+    }
+    fn map_one(mask: u64, is_src: bool) -> MTLStages {
+        if mask == 0 {
+            return if is_src { MTLStages::All } else { MTLStages::All };
+        }
+        // ALL_COMMANDS (0x10000), HOST (0x4000)
+        if mask & (0x0001_0000 | 0x0000_4000) != 0 {
+            return MTLStages::All;
+        }
+        let mut out = MTLStages::empty();
+        // TOP_OF_PIPE (0x1), BOTTOM_OF_PIPE (0x2000)
+        if mask & 0x2000 != 0 && is_src {
+            out |= MTLStages::All;
+        }
+        if mask & 0x0001 != 0 && !is_src {
+            out |= MTLStages::All;
+        }
+        // ALL_GRAPHICS (0x8000)
+        if mask & 0x8000 != 0 {
+            out |= RENDER_STAGES;
+        }
+        // DRAW_INDIRECT (0x2), VERTEX_INPUT (0x4), VERTEX_SHADER (0x8), INDEX_INPUT (1<<32), VERTEX_ATTRIBUTE_INPUT (1<<33)
+        if mask & (0x0002 | 0x0004 | 0x0008 | (1 << 32) | (1 << 33)) != 0 {
+            out |= MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh | MTLStages::Dispatch;
+        }
+        // TESSELLATION_CONTROL (0x10), TESSELLATION_EVAL (0x20), GEOMETRY (0x40), TASK (0x80000), MESH (0x100000)
+        if mask & (0x0010 | 0x0020 | 0x0040 | 0x0008_0000 | 0x0010_0000) != 0 {
+            out |= MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh | MTLStages::Dispatch;
+        }
+        // FRAGMENT (0x80), EARLY_FRAG (0x100), LATE_FRAG (0x200), COLOR_ATTACHMENT_OUTPUT (0x400)
+        if mask & (0x0080 | 0x0100 | 0x0200 | 0x0400) != 0 {
+            out |= MTLStages::Fragment;
+        }
+        // COMPUTE (0x800), RAY_TRACING (0x200000), ACCELERATION_STRUCTURE_COPY (1<<28)
+        if mask & (0x0800 | 0x0020_0000) != 0 {
+            out |= MTLStages::Dispatch;
+        }
+        // TRANSFER (0x1000), COPY (1<<32), RESOLVE (1<<33), BLIT (1<<34), CLEAR (1<<35)
+        if mask & (0x1000 | (1 << 34) | (1 << 35)) != 0 {
+            out |= MTLStages::Blit | MTLStages::Dispatch | MTLStages::Fragment;
+        }
+        // ACCELERATION_STRUCTURE_BUILD (0x2000000), COPY (1<<28)
+        if mask & (0x0200_0000 | (1 << 28)) != 0 {
+            out |= MTLStages::AccelerationStructure | MTLStages::Dispatch;
+        }
+        if out.is_empty() {
+            MTLStages::All
+        } else {
+            out
+        }
+    }
+    (map_one(src, true), map_one(dst, false))
+}
+
+enum CmdStorage {
+    Recording(Vec<Cmd>),
+    Frozen(Arc<[Cmd]>),
 }
 
 pub struct VkCommandBufferObj {
     pub pool_id: u64,
-    pub commands: Mutex<Vec<Cmd>>,
+    storage: Mutex<CmdStorage>,
 }
 
 impl VkCommandBufferObj {
     pub fn new(pool_id: u64) -> Self {
         Self {
             pool_id,
-            commands: Mutex::new(Vec::new()),
+            storage: Mutex::new(CmdStorage::Recording(Vec::new())),
         }
     }
 
     pub fn reset(&self) {
-        self.commands.lock().unwrap().clear();
+        let mut g = self.storage.lock().unwrap();
+        match &mut *g {
+            CmdStorage::Recording(v) => v.clear(),
+            CmdStorage::Frozen(arc) => {
+                let mut v = if Arc::strong_count(arc) == 1 {
+                    arc.to_vec()
+                } else {
+                    Vec::new()
+                };
+                v.clear();
+                *g = CmdStorage::Recording(v);
+            }
+        }
     }
 
     pub fn push(&self, cmd: Cmd) {
-        self.commands.lock().unwrap().push(cmd);
+        let mut g = self.storage.lock().unwrap();
+        match &mut *g {
+            CmdStorage::Recording(v) => v.push(cmd),
+            CmdStorage::Frozen(arc) => {
+                let mut v = arc.to_vec();
+                v.push(cmd);
+                *g = CmdStorage::Recording(v);
+            }
+        }
     }
 
-    pub fn snapshot(&self) -> Vec<Cmd> {
-        self.commands.lock().unwrap().clone()
+    pub fn finish(&self) {
+        let mut g = self.storage.lock().unwrap();
+        if let CmdStorage::Recording(v) = &mut *g {
+            let taken = std::mem::take(v);
+            *g = CmdStorage::Frozen(Arc::from(taken));
+        }
+    }
+
+    pub fn snapshot(&self) -> Arc<[Cmd]> {
+        let g = self.storage.lock().unwrap();
+        match &*g {
+            CmdStorage::Frozen(arc) => Arc::clone(arc),
+            CmdStorage::Recording(v) => Arc::from(v.as_slice()),
+        }
+    }
+}
+
+pub(super) const TBL_VS: usize = 0;
+pub(super) const TBL_FS: usize = 1;
+pub(super) const TBL_OBJ: usize = 2;
+pub(super) const TBL_MESH: usize = 3;
+pub(super) const TBL_CS: usize = 4;
+pub(super) const TBL_UTIL: usize = 5;
+
+/// Persistent per-queue Metal 4 argument tables reused across draws/dispatches.
+/// Metal 4 snapshots `MTL4ArgumentTable` bindings at draw/dispatch encode time,
+/// so reusing 6 tables under `submit_lock` avoids per-draw `newArgumentTable` calls.
+pub struct StageTables {
+    tables: [Retained<ProtocolObject<dyn MTL4ArgumentTable>>; 6],
+}
+
+unsafe impl Send for StageTables {}
+unsafe impl Sync for StageTables {}
+
+impl StageTables {
+    pub fn new(dev: &Device) -> Result<Self, String> {
+        let make = || {
+            let atd = MTL4ArgumentTableDescriptor::new();
+            atd.setInitializeBindings(true);
+            atd.setMaxBufferBindCount(31);
+            atd.setMaxTextureBindCount(vk_shader::MAX_TEXTURES as usize);
+            atd.setMaxSamplerStateBindCount(vk_shader::MAX_SAMPLERS as usize);
+            dev.dev
+                .newArgumentTableWithDescriptor_error(&atd)
+                .map_err(|e| format!("newArgumentTable: {e}"))
+        };
+        Ok(Self {
+            tables: [make()?, make()?, make()?, make()?, make()?, make()?],
+        })
+    }
+
+    #[inline]
+    pub fn slot(&self, idx: usize) -> &ProtocolObject<dyn MTL4ArgumentTable> {
+        &self.tables[idx]
+    }
+
+    #[inline]
+    pub fn mesh(&self) -> &ProtocolObject<dyn MTL4ArgumentTable> {
+        &self.tables[TBL_MESH]
+    }
+
+    #[inline]
+    pub fn util(&self) -> &ProtocolObject<dyn MTL4ArgumentTable> {
+        &self.tables[TBL_UTIL]
     }
 }
 
@@ -362,6 +516,7 @@ impl VkCommandBufferObj {
 /// until the queue's `MTLSharedEvent` reaches its completion sequence.
 #[derive(Default)]
 pub struct SubmissionKeepAlive {
+    pub upload_ring: PooledUploadRing,
     pub scratch: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
     pub temp_textures: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
     pub residency: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
@@ -377,23 +532,55 @@ pub struct SubmissionKeepAlive {
     pub views: Vec<Arc<VkImageViewObj>>,
     pub buffer_views: Vec<Arc<VkBufferViewObj>>,
     pub samplers: Vec<Arc<VkSamplerObj>>,
+    seen_ptrs: HashSet<usize, FxBuildHasher>,
+}
+
+impl SubmissionKeepAlive {
+    #[inline]
+    fn push_pipeline(&mut self, p: &Arc<VkPipelineObj>) {
+        if self.seen_ptrs.insert(Arc::as_ptr(p) as usize) {
+            self.pipelines.push(Arc::clone(p));
+        }
+    }
+    #[inline]
+    fn push_buffer(&mut self, b: &Arc<VkBufferObj>) {
+        if self.seen_ptrs.insert(Arc::as_ptr(b) as usize) {
+            self.buffers.push(Arc::clone(b));
+        }
+    }
+    #[inline]
+    fn push_image(&mut self, i: &Arc<VkImageObj>) {
+        if self.seen_ptrs.insert(Arc::as_ptr(i) as usize) {
+            self.images.push(Arc::clone(i));
+        }
+    }
+    #[inline]
+    fn push_view(&mut self, v: &Arc<VkImageViewObj>) {
+        if self.seen_ptrs.insert(Arc::as_ptr(v) as usize) {
+            self.views.push(Arc::clone(v));
+        }
+    }
+    #[inline]
+    fn push_sampler(&mut self, s: &Arc<VkSamplerObj>) {
+        if self.seen_ptrs.insert(Arc::as_ptr(s) as usize) {
+            self.samplers.push(Arc::clone(s));
+        }
+    }
 }
 
 unsafe impl Send for SubmissionKeepAlive {}
 unsafe impl Sync for SubmissionKeepAlive {}
 
 struct UploadScratch<'a> {
-    dev: &'a Device,
-    cur: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, usize)>,
+    dev: &'static Device,
     keep: &'a mut SubmissionKeepAlive,
     residency: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
 }
 
 impl<'a> UploadScratch<'a> {
-    fn new(dev: &'a Device, keep: &'a mut SubmissionKeepAlive) -> Self {
+    fn new(dev: &'static Device, keep: &'a mut SubmissionKeepAlive) -> Self {
         Self {
             dev,
-            cur: None,
             keep,
             residency: None,
         }
@@ -411,81 +598,32 @@ impl<'a> UploadScratch<'a> {
         Ok(self.residency.as_deref().unwrap())
     }
 
-    fn alloc_bytes(&mut self, bytes: &[u8]) -> Result<(Retained<ProtocolObject<dyn MTLBuffer>>, usize), String> {
-        let len = bytes.len().max(4);
-        let aligned = len.next_multiple_of(256);
-        let need_new = match &self.cur {
-            Some((buf, used)) => *used + aligned > buf.length(),
-            None => true,
-        };
-        if need_new {
-            let cap = aligned.max(64 * 1024);
-            let buf = self
-                .dev
-                .dev
-                .newBufferWithLength_options(cap, MTLResourceOptions::StorageModeShared)
-                .ok_or("failed to allocate Vulkan upload scratch buffer")?;
-            let rset = self.ensure_residency()?;
-            rset.addAllocation(ProtocolObject::from_ref(&*buf));
-            self.keep.scratch.push(buf.clone());
-            self.cur = Some((buf, 0));
-        }
-        let (buf, used) = self.cur.as_mut().unwrap();
-        let off = *used;
-        *used += aligned;
-        unsafe {
-            let dst = (buf.contents().as_ptr() as *mut u8).add(off);
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
-            if bytes.len() < len {
-                std::ptr::write_bytes(dst.add(bytes.len()), 0, len - bytes.len());
-            }
-        }
-        Ok((buf.clone(), off))
+    fn alloc_bytes(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<(Retained<ProtocolObject<dyn MTLBuffer>>, usize), String> {
+        let (buf, off, _) = self.keep.upload_ring.alloc_bytes(self.dev, bytes, 16)?;
+        Ok((buf, off))
     }
 
     fn alloc_addr(&mut self, bytes: &[u8]) -> Result<u64, String> {
-        let (buf, off) = self.alloc_bytes(bytes)?;
-        Ok(buf.gpuAddress().wrapping_add(off as u64))
+        self.keep.upload_ring.alloc_addr(self.dev, bytes, 16)
     }
 
     fn alloc_zeroed_buf(
         &mut self,
         len: usize,
     ) -> Result<(Retained<ProtocolObject<dyn MTLBuffer>>, usize), String> {
-        let len = len.max(4);
-        let aligned = len.next_multiple_of(256);
-        let need_new = match &self.cur {
-            Some((buf, used)) => *used + aligned > buf.length(),
-            None => true,
-        };
-        if need_new {
-            let cap = aligned.max(64 * 1024);
-            let buf = self
-                .dev
-                .dev
-                .newBufferWithLength_options(cap, MTLResourceOptions::StorageModeShared)
-                .ok_or("failed to allocate Vulkan upload scratch buffer")?;
-            let rset = self.ensure_residency()?;
-            rset.addAllocation(ProtocolObject::from_ref(&*buf));
-            self.keep.scratch.push(buf.clone());
-            self.cur = Some((buf, 0));
-        }
-        let (buf, used) = self.cur.as_mut().unwrap();
-        let off = *used;
-        *used += aligned;
-        unsafe {
-            std::ptr::write_bytes((buf.contents().as_ptr() as *mut u8).add(off), 0, len);
-        }
-        Ok((buf.clone(), off))
+        let (buf, off, _) = self.keep.upload_ring.alloc_zeroed(self.dev, len, 16)?;
+        Ok((buf, off))
     }
 
     fn alloc_zeroed(&mut self, len: usize) -> Result<u64, String> {
-        let (buf, off) = self.alloc_zeroed_buf(len)?;
-        Ok(buf.gpuAddress().wrapping_add(off as u64))
+        let (_, _, va) = self.keep.upload_ring.alloc_zeroed(self.dev, len, 16)?;
+        Ok(va)
     }
 
     fn take_for_flush(&mut self) -> Option<Retained<ProtocolObject<dyn MTLResidencySet>>> {
-        self.cur = None;
         self.residency.take().map(|r| {
             r.commit();
             r
@@ -504,7 +642,8 @@ impl<'a> UploadScratch<'a> {
 
 struct BoundDescriptorSet {
     set: Arc<VkDescriptorSetObj>,
-    entries: HashMap<(u32, u32), DescriptorValue>,
+    entries: Arc<DescriptorEntryMap>,
+    has_ycbcr: bool,
 }
 
 #[derive(Default)]
@@ -652,13 +791,33 @@ enum PstatOp {
     },
 }
 
+#[derive(Default)]
+struct RenderEncCache {
+    pso: usize,
+    viewport: Option<[u64; 6]>,
+    scissor: Option<[usize; 4]>,
+    cull: Option<u32>,
+    front_face: Option<u32>,
+    depth_clip: Option<bool>,
+    poly_mode: Option<u32>,
+    depth_bounds: Option<(u32, u32)>,
+    depth_bias: Option<[u32; 3]>,
+    blend_constants: Option<[u32; 4]>,
+    dss: Option<usize>,
+    stencil_ref: Option<(u32, u32)>,
+}
+
 struct Encoder<'a> {
     dev: &'static Device,
     cb: &'a mut Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+    tables: &'a StageTables,
     bridge: &'a mut dyn QueueFlushBridge,
     scratch: UploadScratch<'a>,
     enc: ActiveEncoder,
-    pending_queue_barrier: bool,
+    pending_after: MTLStages,
+    pending_before: MTLStages,
+    render_cache: RenderEncCache,
+    bound_compute_pso: usize,
     compute_pipe: Option<Arc<VkPipelineObj>>,
     graphics_pipe: Option<Arc<VkPipelineObj>>,
     ray_tracing_pipe: Option<Arc<VkPipelineObj>>,
@@ -666,6 +825,8 @@ struct Encoder<'a> {
     graphics_desc: DescriptorBindState,
     ray_tracing_desc: DescriptorBindState,
     push_constants: [u8; 4096],
+    pc_gen: u64,
+    pc_cached: Option<(u64, usize, u64)>,
     vertex_buffers: HashMap<u32, (Arc<VkBufferObj>, u64)>,
     index_buffer: Option<(Arc<VkBufferObj>, u64, u32)>,
     dyn_state: DynamicState,
@@ -796,13 +957,7 @@ fn pass_may_pause(cmds: &[Cmd], stop_at_next_subpass: bool, state: &mut PauseSca
                 return true;
             }
             Cmd::BindDescriptorSets { sets, .. } => {
-                if sets.iter().any(|s| {
-                    s.entries
-                        .lock()
-                        .unwrap()
-                        .values()
-                        .any(|v| matches!(v, DescriptorValue::Image { view: Some(iv), .. } if iv.ycbcr.is_some()))
-                }) {
+                if sets.iter().any(|s| s.has_ycbcr()) {
                     return true;
                 }
             }
@@ -902,8 +1057,14 @@ impl<'a> Encoder<'a> {
 
     fn ensure_ycbcr_for_desc(&mut self, bind_point: u32) -> Result<(), String> {
         let desc_state = self.desc_state(bind_point);
+        if !desc_state.sets.values().any(|bs| bs.has_ycbcr) {
+            return Ok(());
+        }
         let mut todo: Vec<Arc<VkImageViewObj>> = Vec::new();
         for bs in desc_state.sets.values() {
+            if !bs.has_ycbcr {
+                continue;
+            }
             for val in bs.entries.values() {
                 if let DescriptorValue::Image { view: Some(v), .. } = val {
                     let key = Arc::as_ptr(v) as usize;
@@ -992,8 +1153,7 @@ impl<'a> Encoder<'a> {
                         (&td, &v.texture),
                     ] {
                         if !std::ptr::eq(Retained::as_ptr(sub), Retained::as_ptr(base)) {
-                            let rset = self.scratch.ensure_residency()?;
-                            rset.addAllocation(ProtocolObject::from_ref(&**sub));
+                            // Sub-views inherit Metal 4 residency from their parent texture.
                             self.scratch.keep.temp_textures.push(sub.clone());
                         }
                     }
@@ -1013,15 +1173,7 @@ impl<'a> Encoder<'a> {
                         swizzle: conv.components,
                     };
                     let addr = self.scratch.alloc_addr(struct_bytes(&params))?;
-                    let atd = MTL4ArgumentTableDescriptor::new();
-                    atd.setInitializeBindings(true);
-                    atd.setMaxBufferBindCount(1);
-                    atd.setMaxTextureBindCount(4);
-                    let table = self
-                        .dev
-                        .dev
-                        .newArgumentTableWithDescriptor_error(&atd)
-                        .map_err(|e| format!("YCbCr argument table: {e}"))?;
+                    let table = self.tables.util();
                     unsafe {
                         table.setAddress_atIndex(addr, 0);
                         table.setTexture_atIndex(t0.gpuResourceID(), 0);
@@ -1032,8 +1184,12 @@ impl<'a> Encoder<'a> {
                     let ActiveEncoder::Compute(ref e) = self.enc else {
                         unreachable!();
                     };
-                    e.setComputePipelineState(&pso);
-                    e.setArgumentTable(Some(&table));
+                    let pso_ptr = Retained::as_ptr(&pso) as usize;
+                    if self.bound_compute_pso != pso_ptr {
+                        e.setComputePipelineState(&pso);
+                        self.bound_compute_pso = pso_ptr;
+                    }
+                    e.setArgumentTable(Some(table));
                     let gx = (w as usize).div_ceil(8).max(1);
                     let gy = (h as usize).div_ceil(8).max(1);
                     e.dispatchThreadgroups_threadsPerThreadgroup(
@@ -1048,7 +1204,6 @@ impl<'a> Encoder<'a> {
                             depth: 1,
                         },
                     );
-                    self.scratch.keep.tables.push(table);
                 }
             }
             v.mark_ycbcr_resolved();
@@ -1075,11 +1230,26 @@ impl<'a> Encoder<'a> {
         } else {
             &self.graphics_desc
         };
-        d.sets.values().any(|bs| {
-            bs.entries
-                .values()
-                .any(|v| matches!(v, DescriptorValue::Image { view: Some(iv), .. } if iv.ycbcr.is_some()))
-        })
+        d.sets.values().any(|bs| bs.has_ycbcr)
+    }
+
+    #[inline]
+    fn add_queue_barrier(&mut self, after: MTLStages, before: MTLStages) {
+        if !after.is_empty() && !before.is_empty() {
+            self.pending_after |= after;
+            self.pending_before |= before;
+        }
+    }
+
+    fn upload_push_constants(&mut self, len: usize) -> Result<u64, String> {
+        if let Some((gen, cached_len, va)) = self.pc_cached {
+            if gen == self.pc_gen && cached_len >= len {
+                return Ok(va);
+            }
+        }
+        let va = self.scratch.alloc_addr(&self.push_constants[..len])?;
+        self.pc_cached = Some((self.pc_gen, len, va));
+        Ok(va)
     }
 
     fn dispatch_util_1d(
@@ -1090,23 +1260,20 @@ impl<'a> Encoder<'a> {
     ) -> Result<(), String> {
         let pso = blit::compute_pipeline_for(self.dev, name)?;
         let addr = self.scratch.alloc_addr(params)?;
-        let atd = MTL4ArgumentTableDescriptor::new();
-        atd.setInitializeBindings(true);
-        atd.setMaxBufferBindCount(1);
-        let table = self
-            .dev
-            .dev
-            .newArgumentTableWithDescriptor_error(&atd)
-            .map_err(|e| format!("util argument table ({name}): {e}"))?;
+        self.ensure_compute()?;
+        let table = self.tables.util();
         unsafe {
             table.setAddress_atIndex(addr, 0);
         }
-        self.ensure_compute()?;
         let ActiveEncoder::Compute(ref e) = self.enc else {
             unreachable!();
         };
-        e.setComputePipelineState(&pso);
-        e.setArgumentTable(Some(&table));
+        let pso_ptr = Retained::as_ptr(&pso) as usize;
+        if self.bound_compute_pso != pso_ptr {
+            e.setComputePipelineState(&pso);
+            self.bound_compute_pso = pso_ptr;
+        }
+        e.setArgumentTable(Some(table));
         let n = (threads as usize).max(1);
         let tg = self
             .dev
@@ -1125,7 +1292,6 @@ impl<'a> Encoder<'a> {
                 depth: 1,
             },
         );
-        self.scratch.keep.tables.push(table);
         Ok(())
     }
 
@@ -1138,21 +1304,18 @@ impl<'a> Encoder<'a> {
     ) -> Result<(), String> {
         let pso = blit::compute_pipeline_for(self.dev, name)?;
         let addr = self.scratch.alloc_addr(params)?;
-        let atd = MTL4ArgumentTableDescriptor::new();
-        atd.setInitializeBindings(true);
-        atd.setMaxBufferBindCount(1);
-        let table = self
-            .dev
-            .dev
-            .newArgumentTableWithDescriptor_error(&atd)
-            .map_err(|e| format!("util argument table ({name}): {e}"))?;
-        unsafe { table.setAddress_atIndex(addr, 0) };
         self.ensure_compute()?;
+        let table = self.tables.util();
+        unsafe { table.setAddress_atIndex(addr, 0) };
         let ActiveEncoder::Compute(ref e) = self.enc else {
             unreachable!();
         };
-        e.setComputePipelineState(&pso);
-        e.setArgumentTable(Some(&table));
+        let pso_ptr = Retained::as_ptr(&pso) as usize;
+        if self.bound_compute_pso != pso_ptr {
+            e.setComputePipelineState(&pso);
+            self.bound_compute_pso = pso_ptr;
+        }
+        e.setArgumentTable(Some(table));
         e.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize {
                 width: groups.max(1) as usize,
@@ -1165,7 +1328,6 @@ impl<'a> Encoder<'a> {
                 depth: 1,
             },
         );
-        self.scratch.keep.tables.push(table);
         Ok(())
     }
 
@@ -1178,21 +1340,18 @@ impl<'a> Encoder<'a> {
     ) -> Result<(), String> {
         let pso = blit::compute_pipeline_for(self.dev, name)?;
         let addr = self.scratch.alloc_addr(params)?;
-        let atd = MTL4ArgumentTableDescriptor::new();
-        atd.setInitializeBindings(true);
-        atd.setMaxBufferBindCount(1);
-        let table = self
-            .dev
-            .dev
-            .newArgumentTableWithDescriptor_error(&atd)
-            .map_err(|e| format!("util argument table ({name}): {e}"))?;
-        unsafe { table.setAddress_atIndex(addr, 0) };
         self.ensure_compute()?;
+        let table = self.tables.util();
+        unsafe { table.setAddress_atIndex(addr, 0) };
         let ActiveEncoder::Compute(ref e) = self.enc else {
             unreachable!();
         };
-        e.setComputePipelineState(&pso);
-        e.setArgumentTable(Some(&table));
+        let pso_ptr = Retained::as_ptr(&pso) as usize;
+        if self.bound_compute_pso != pso_ptr {
+            e.setComputePipelineState(&pso);
+            self.bound_compute_pso = pso_ptr;
+        }
+        e.setArgumentTable(Some(table));
         unsafe {
             e.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(
                 ind_addr,
@@ -1203,7 +1362,6 @@ impl<'a> Encoder<'a> {
                 },
             );
         }
-        self.scratch.keep.tables.push(table);
         Ok(())
     }
 
@@ -1362,29 +1520,31 @@ impl<'a> Encoder<'a> {
         let had_ts = std::mem::take(&mut self.encoder_had_ts);
         self.render_ts_count = 0;
         self.active_vis_chunk = None;
+        self.render_cache = RenderEncCache::default();
+        self.bound_compute_pso = 0;
         match std::mem::replace(&mut self.enc, ActiveEncoder::None) {
             ActiveEncoder::None => {}
             ActiveEncoder::Compute(e) => {
                 if had_ts {
                     e.barrierAfterStages_beforeQueueStages_visibilityOptions(
-                        MTLStages::All,
+                        COMPUTE_STAGES,
                         MTLStages::All,
                         MTL4VisibilityOptions::Device,
                     );
                 }
                 e.endEncoding();
-                self.pending_queue_barrier = true;
+                self.add_queue_barrier(COMPUTE_STAGES, MTLStages::All);
             }
             ActiveEncoder::Render(e, _, _) => {
                 if had_ts {
                     e.barrierAfterStages_beforeQueueStages_visibilityOptions(
-                        MTLStages::All,
+                        RENDER_STAGES,
                         MTLStages::All,
                         MTL4VisibilityOptions::Device,
                     );
                 }
                 e.endEncoding();
-                self.pending_queue_barrier = true;
+                self.add_queue_barrier(RENDER_STAGES, MTLStages::All);
             }
         }
     }
@@ -1497,28 +1657,49 @@ impl<'a> Encoder<'a> {
         }
         debug_assert!(matches!(self.enc, ActiveEncoder::None));
         let resolves = std::mem::take(&mut self.pending_ts_resolves);
-        for (pool, query) in &resolves {
-            if let Some((heap, local, results, off)) = pool.timestamp_slot(*query) {
-                unsafe {
-                    self.cb
-                        .resolveCounterHeap_withRange_intoBuffer_waitFence_updateFence(
-                            heap,
-                            NSRange {
-                                location: local,
-                                length: 1,
-                            },
-                            MTL4BufferRange {
-                                bufferAddress: results.gpuAddress().wrapping_add(off as u64),
-                                length: 8,
-                            },
-                            None,
-                            None,
-                        );
+        if !resolves.is_empty() {
+            let mut sorted: Vec<_> = resolves
+                .into_iter()
+                .map(|(p, q)| (Arc::as_ptr(&p) as usize, q, p))
+                .collect();
+            sorted.sort_unstable_by_key(|&(ptr, q, _)| (ptr, q));
+            sorted.dedup_by_key(|&mut (ptr, q, _)| (ptr, q));
+            let chunk = crate::query::MAX_COUNTER_HEAP_ENTRIES;
+            let mut i = 0;
+            while i < sorted.len() {
+                let (ptr, start_q, ref pool) = sorted[i];
+                let start_chunk = start_q / chunk;
+                let mut end_q = start_q + 1;
+                i += 1;
+                while i < sorted.len()
+                    && sorted[i].0 == ptr
+                    && sorted[i].1 == end_q
+                    && sorted[i].1 / chunk == start_chunk
+                {
+                    end_q += 1;
+                    i += 1;
+                }
+                let run_len = (end_q - start_q) as usize;
+                if let Some((heap, local, results, off)) = pool.timestamp_slot(start_q) {
+                    unsafe {
+                        self.cb
+                            .resolveCounterHeap_withRange_intoBuffer_waitFence_updateFence(
+                                heap,
+                                NSRange {
+                                    location: local,
+                                    length: run_len,
+                                },
+                                MTL4BufferRange {
+                                    bufferAddress: results.gpuAddress().wrapping_add(off as u64),
+                                    length: (run_len * 8) as u64,
+                                },
+                                None,
+                                None,
+                            );
+                    }
                 }
             }
-        }
-        if !resolves.is_empty() {
-            self.pending_queue_barrier = true;
+            self.add_queue_barrier(MTLStages::Blit, MTLStages::All);
         }
         let pstat_ops = std::mem::take(&mut self.pending_pstat_ops);
         if !pstat_ops.is_empty() {
@@ -1622,30 +1803,55 @@ impl<'a> Encoder<'a> {
                     MTL4VisibilityOptions::Device,
                 );
             }
-            self.pending_queue_barrier = true;
+            self.add_queue_barrier(MTLStages::Dispatch | MTLStages::Blit, MTLStages::All);
         }
         let avail = std::mem::take(&mut self.pending_avail);
         if !avail.is_empty() {
-            let one = 1u64.to_le_bytes();
-            let (one_buf, one_off) = self.scratch.alloc_bytes(&one)?;
-            self.ensure_compute()?;
-            let ActiveEncoder::Compute(ref e) = self.enc else {
-                unreachable!();
-            };
-            for (pool, query) in avail {
-                if query < pool.count {
+            let mut sorted: Vec<_> = avail
+                .into_iter()
+                .filter(|(p, q)| *q < p.count)
+                .map(|(p, q)| (Arc::as_ptr(&p) as usize, q, p))
+                .collect();
+            sorted.sort_unstable_by_key(|&(ptr, q, _)| (ptr, q));
+            sorted.dedup_by_key(|&mut (ptr, q, _)| (ptr, q));
+            let mut runs: Vec<(&Arc<VkQueryPoolObj>, u32, usize)> = Vec::new();
+            let mut max_run = 1usize;
+            let mut i = 0;
+            while i < sorted.len() {
+                let (ptr, start_q, ref pool) = sorted[i];
+                let mut end_q = start_q + 1;
+                i += 1;
+                while i < sorted.len() && sorted[i].0 == ptr && sorted[i].1 == end_q {
+                    end_q += 1;
+                    i += 1;
+                }
+                let run_len = (end_q - start_q) as usize;
+                max_run = max_run.max(run_len);
+                runs.push((pool, start_q, run_len));
+            }
+            if !runs.is_empty() {
+                let ones_buf = vec![1u64; max_run];
+                let ones_bytes = unsafe {
+                    std::slice::from_raw_parts(ones_buf.as_ptr().cast::<u8>(), max_run * 8)
+                };
+                let (one_buf, one_off) = self.scratch.alloc_bytes(ones_bytes)?;
+                self.ensure_compute()?;
+                let ActiveEncoder::Compute(ref e) = self.enc else {
+                    unreachable!();
+                };
+                for (pool, start_q, run_len) in runs {
                     unsafe {
                         e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
                             &one_buf,
                             one_off,
                             &pool.availability,
-                            query as usize * 8,
-                            8,
+                            start_q as usize * 8,
+                            run_len * 8,
                         );
                     }
                 }
+                self.add_queue_barrier(MTLStages::Blit, MTLStages::All);
             }
-            self.pending_queue_barrier = true;
         }
         Ok(())
     }
@@ -1659,15 +1865,20 @@ impl<'a> Encoder<'a> {
             .cb
             .computeCommandEncoder()
             .ok_or("failed to create Metal 4 compute encoder")?;
-        if self.pending_queue_barrier {
+        let before = self.pending_before & COMPUTE_STAGES;
+        if !self.pending_after.is_empty() && !before.is_empty() {
             e.barrierAfterQueueStages_beforeStages_visibilityOptions(
-                MTLStages::All,
-                COMPUTE_STAGES,
+                self.pending_after,
+                before,
                 MTL4VisibilityOptions::Device,
             );
-            self.pending_queue_barrier = false;
+            self.pending_before.remove(before);
+            if self.pending_before.is_empty() {
+                self.pending_after = MTLStages::empty();
+            }
         }
         self.enc = ActiveEncoder::Compute(e);
+        self.bound_compute_pso = 0;
         Ok(())
     }
 
@@ -1696,8 +1907,6 @@ impl<'a> Encoder<'a> {
         force_store: bool,
     ) -> Result<(), String> {
         self.end_encoder();
-        self.flush_pending_queries()?;
-        self.end_encoder();
         let sp = rp
             .subpasses
             .get(subpass_idx)
@@ -1709,17 +1918,17 @@ impl<'a> Encoder<'a> {
             }
             let desc = rp.attachments.get(att_idx as usize).ok_or("bad color attachment")?;
             let view = fb.attachments.get(att_idx as usize).ok_or("bad fb attachment")?;
-            self.scratch.keep.views.push(Arc::clone(view));
+            self.scratch.keep.push_view(view);
             let ca = unsafe { pass.colorAttachments().objectAtIndexedSubscript(i) };
             ca.setTexture(Some(&view.texture));
-            let is_first = subpass_idx == 0 && !is_resume;
+            let is_first = rp.is_first_use(att_idx, subpass_idx) && !is_resume;
             ca.setLoadAction(if is_first {
                 vk_load_op(desc.load_op)
             } else {
                 MTLLoadAction::Load
             });
             let resolve_idx = sp.resolve_attachments.get(i).copied().unwrap_or(VK_ATTACHMENT_UNUSED);
-            let keep_for_later = force_store || subpass_idx + 1 < rp.subpasses.len();
+            let keep_for_later = force_store || rp.used_after(att_idx, subpass_idx);
             if resolve_idx != VK_ATTACHMENT_UNUSED {
                 if let Some(rview) = fb.attachments.get(resolve_idx as usize) {
                     self.scratch.keep.views.push(Arc::clone(rview));
@@ -1764,8 +1973,8 @@ impl<'a> Encoder<'a> {
                 let desc = rp.attachments.get(ds_idx as usize).ok_or("bad ds attachment")?;
                 let view = fb.attachments.get(ds_idx as usize).ok_or("bad fb ds attachment")?;
                 self.scratch.keep.views.push(Arc::clone(view));
-                let is_first = subpass_idx == 0 && !is_resume;
-                let keep_for_later = force_store || subpass_idx + 1 < rp.subpasses.len();
+                let is_first = rp.is_first_use(ds_idx, subpass_idx) && !is_resume;
+                let keep_for_later = force_store || rp.used_after(ds_idx, subpass_idx);
                 if vk_is_depth_format(desc.format) {
                     self.has_depth_att = true;
                     let da = pass.depthAttachment();
@@ -1820,14 +2029,19 @@ impl<'a> Encoder<'a> {
             .cb
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or("failed to create Metal 4 render encoder")?;
-        if self.pending_queue_barrier {
+        let before = self.pending_before & RENDER_STAGES;
+        if !self.pending_after.is_empty() && !before.is_empty() {
             e.barrierAfterQueueStages_beforeStages_visibilityOptions(
-                MTLStages::All,
-                RENDER_STAGES,
+                self.pending_after,
+                before,
                 MTL4VisibilityOptions::Device,
             );
-            self.pending_queue_barrier = false;
+            self.pending_before.remove(before);
+            if self.pending_before.is_empty() {
+                self.pending_after = MTLStages::empty();
+            }
         }
+        self.render_cache = RenderEncCache::default();
         self.enc = ActiveEncoder::Render(e, fb.width.max(1), fb.height.max(1));
         Ok(())
     }
@@ -1844,8 +2058,6 @@ impl<'a> Encoder<'a> {
         is_resume: bool,
         force_store: bool,
     ) -> Result<(), String> {
-        self.end_encoder();
-        self.flush_pending_queries()?;
         self.end_encoder();
         let pass = MTL4RenderPassDescriptor::new();
         let mut rt_w = (render_area.offset.x.max(0) as u32).saturating_add(render_area.extent.width);
@@ -1948,14 +2160,19 @@ impl<'a> Encoder<'a> {
             .cb
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or("failed to create Metal 4 dynamic render encoder")?;
-        if self.pending_queue_barrier {
+        let before = self.pending_before & RENDER_STAGES;
+        if !self.pending_after.is_empty() && !before.is_empty() {
             e.barrierAfterQueueStages_beforeStages_visibilityOptions(
-                MTLStages::All,
-                RENDER_STAGES,
+                self.pending_after,
+                before,
                 MTL4VisibilityOptions::Device,
             );
-            self.pending_queue_barrier = false;
+            self.pending_before.remove(before);
+            if self.pending_before.is_empty() {
+                self.pending_after = MTLStages::empty();
+            }
         }
+        self.render_cache = RenderEncCache::default();
         self.enc = ActiveEncoder::Render(e, w, h);
         Ok(())
     }
@@ -2059,31 +2276,26 @@ impl<'a> Encoder<'a> {
         Ok(snapshot)
     }
 
-    /// An empty argument table with every slot a stage can use.
-    fn new_stage_table(&self) -> Result<Retained<ProtocolObject<dyn MTL4ArgumentTable>>, String> {
-        let atd = MTL4ArgumentTableDescriptor::new();
-        atd.setInitializeBindings(true);
-        atd.setMaxBufferBindCount(31);
-        atd.setMaxTextureBindCount(vk_shader::MAX_TEXTURES as usize);
-        atd.setMaxSamplerStateBindCount(vk_shader::MAX_SAMPLERS as usize);
-        self.dev
-            .dev
-            .newArgumentTableWithDescriptor_error(&atd)
-            .map_err(|e| format!("newArgumentTable: {e}"))
-    }
-
     fn build_argument_table(
         &mut self,
+        slot: usize,
         meta: &StageMetadata,
         is_compute: bool,
         vertex_slots: &[(u32, u8)],
     ) -> Result<Retained<ProtocolObject<dyn MTL4ArgumentTable>>, String> {
-        let table = self.new_stage_table()?;
+        let table = self.tables.slot(slot).retain();
 
-        let mut sizes = if meta.sizes_words > 0 {
-            vec![0u32; meta.sizes_words as usize]
+        let sizes_len = meta.sizes_words as usize;
+        let mut sizes_stack = [0u32; 32];
+        let mut sizes_heap = if sizes_len > sizes_stack.len() {
+            vec![0u32; sizes_len]
         } else {
             Vec::new()
+        };
+        let sizes: &mut [u32] = if sizes_len > sizes_stack.len() {
+            &mut sizes_heap
+        } else {
+            &mut sizes_stack[..sizes_len]
         };
 
         let desc_state = if is_compute {
@@ -2138,17 +2350,17 @@ impl<'a> Encoder<'a> {
                         table.setAddress_atIndex(addr, r.slot as usize);
                     }
                     if let Some(idx) = r.size_index {
-                        if let Some(slot) = sizes.get_mut(idx as usize) {
-                            *slot = visible.min(u32::MAX as u64) as u32;
+                        if let Some(slot_u32) = sizes.get_mut(idx as usize) {
+                            *slot_u32 = visible.min(u32::MAX as u64) as u32;
                         }
                     }
-                    self.scratch.keep.buffers.push(buffer);
+                    self.scratch.keep.push_buffer(&buffer);
                 }
                 (ResourceKind::Texture, Some(DescriptorValue::Image { view: Some(view), .. })) => {
                     unsafe {
                         table.setTexture_atIndex(view.texture.gpuResourceID(), r.slot as usize);
                     }
-                    self.scratch.keep.views.push(view);
+                    self.scratch.keep.push_view(&view);
                 }
                 // A combined texel buffer keeps its Vulkan descriptor but has no sampler.
                 (
@@ -2170,7 +2382,7 @@ impl<'a> Encoder<'a> {
                     unsafe {
                         table.setSamplerState_atIndex(sampler.mtl.gpuResourceID(), r.slot as usize);
                     }
-                    self.scratch.keep.samplers.push(sampler);
+                    self.scratch.keep.push_sampler(&sampler);
                 }
                 (
                     ResourceKind::CombinedImageSampler,
@@ -2180,7 +2392,7 @@ impl<'a> Encoder<'a> {
                         unsafe {
                             table.setTexture_atIndex(view.texture.gpuResourceID(), r.slot as usize);
                         }
-                        self.scratch.keep.views.push(view);
+                        self.scratch.keep.push_view(&view);
                     }
                     if let (Some(sampler), Some(s_slot)) = (sampler, r.sampler_slot) {
                         unsafe {
@@ -2189,7 +2401,7 @@ impl<'a> Encoder<'a> {
                                 s_slot as usize,
                             );
                         }
-                        self.scratch.keep.samplers.push(sampler);
+                        self.scratch.keep.push_sampler(&sampler);
                     }
                 }
                 _ => {
@@ -2205,7 +2417,7 @@ impl<'a> Encoder<'a> {
         }
 
         if let Some(da) = meta.descriptor_arrays().map_err(|e| e.to_string())? {
-            let snapshot = self.build_descriptor_array_snapshot(&da, is_compute, &mut sizes)?;
+            let snapshot = self.build_descriptor_array_snapshot(&da, is_compute, sizes)?;
             unsafe {
                 snapshot.bind(&table);
             }
@@ -2214,16 +2426,17 @@ impl<'a> Encoder<'a> {
 
         if let Some(pc_size) = meta.push_constant_size {
             let n = (pc_size as usize).min(self.push_constants.len());
-            let slice = self.push_constants[..n].to_vec();
-            let addr = self.scratch.alloc_addr(&slice)?;
+            let addr = self.upload_push_constants(n)?;
             unsafe {
                 table.setAddress_atIndex(addr, vk_shader::PUSH_CONSTANT_BUFFER as usize);
             }
         }
 
         if !sizes.is_empty() {
-            let bytes: Vec<u8> = sizes.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let addr = self.scratch.alloc_addr(&bytes)?;
+            let bytes = unsafe {
+                std::slice::from_raw_parts(sizes.as_ptr().cast::<u8>(), sizes.len() * 4)
+            };
+            let addr = self.scratch.alloc_addr(bytes)?;
             unsafe {
                 table.setAddress_atIndex(addr, vk_shader::SIZES_BUFFER as usize);
             }
@@ -2235,12 +2448,11 @@ impl<'a> Encoder<'a> {
                     unsafe {
                         table.setAddress_atIndex(base.wrapping_add(off), mtl_slot as usize);
                     }
-                    self.scratch.keep.buffers.push(buf);
+                    self.scratch.keep.push_buffer(&buf);
                 }
             }
         }
 
-        self.scratch.keep.tables.push(table.clone());
         Ok(table)
     }
 
@@ -2462,30 +2674,81 @@ impl<'a> Encoder<'a> {
         let ActiveEncoder::Render(ref e, _, _) = self.enc else {
             unreachable!();
         };
-        e.setRenderPipelineState(pso);
-        e.setViewport(mtl_vp);
-        e.setScissorRect(mtl_sc);
-        e.setCullMode(vk_cull_mode(cull));
-        e.setFrontFacingWinding(vk_front_face(ff));
-        e.setDepthClipMode(if depth_clip {
-            MTLDepthClipMode::Clip
-        } else {
-            MTLDepthClipMode::Clamp
-        });
-        e.setTriangleFillMode(if poly_mode == 1 {
-            MTLTriangleFillMode::Lines
-        } else {
-            MTLTriangleFillMode::Fill
-        });
+        let pso_ptr = Retained::as_ptr(pso) as usize;
+        if self.render_cache.pso != pso_ptr {
+            e.setRenderPipelineState(pso);
+            self.render_cache.pso = pso_ptr;
+        }
+        let vp_key = [
+            mtl_vp.originX.to_bits(),
+            mtl_vp.originY.to_bits(),
+            mtl_vp.width.to_bits(),
+            mtl_vp.height.to_bits(),
+            mtl_vp.znear.to_bits(),
+            mtl_vp.zfar.to_bits(),
+        ];
+        if self.render_cache.viewport != Some(vp_key) {
+            e.setViewport(mtl_vp);
+            self.render_cache.viewport = Some(vp_key);
+        }
+        let sc_key = [mtl_sc.x, mtl_sc.y, mtl_sc.width, mtl_sc.height];
+        if self.render_cache.scissor != Some(sc_key) {
+            e.setScissorRect(mtl_sc);
+            self.render_cache.scissor = Some(sc_key);
+        }
+        if self.render_cache.cull != Some(cull) {
+            e.setCullMode(vk_cull_mode(cull));
+            self.render_cache.cull = Some(cull);
+        }
+        if self.render_cache.front_face != Some(ff) {
+            e.setFrontFacingWinding(vk_front_face(ff));
+            self.render_cache.front_face = Some(ff);
+        }
+        if self.render_cache.depth_clip != Some(depth_clip) {
+            e.setDepthClipMode(if depth_clip {
+                MTLDepthClipMode::Clip
+            } else {
+                MTLDepthClipMode::Clamp
+            });
+            self.render_cache.depth_clip = Some(depth_clip);
+        }
+        if self.render_cache.poly_mode != Some(poly_mode) {
+            e.setTriangleFillMode(if poly_mode == 1 {
+                MTLTriangleFillMode::Lines
+            } else {
+                MTLTriangleFillMode::Fill
+            });
+            self.render_cache.poly_mode = Some(poly_mode);
+        }
         if depth_bounds_en && self.has_depth_att {
-            e.setDepthTestMinBound_maxBound(min_db, max_db);
+            let db_key = (min_db.to_bits(), max_db.to_bits());
+            if self.render_cache.depth_bounds != Some(db_key) {
+                e.setDepthTestMinBound_maxBound(min_db, max_db);
+                self.render_cache.depth_bounds = Some(db_key);
+            }
         }
-        e.setDepthBias_slopeScale_clamp(bias_c, bias_s, bias_cl);
-        e.setBlendColorRed_green_blue_alpha(bc[0], bc[1], bc[2], bc[3]);
+        let bias_key = [bias_c.to_bits(), bias_s.to_bits(), bias_cl.to_bits()];
+        if self.render_cache.depth_bias != Some(bias_key) {
+            e.setDepthBias_slopeScale_clamp(bias_c, bias_s, bias_cl);
+            self.render_cache.depth_bias = Some(bias_key);
+        }
+        let bc_key = [bc[0].to_bits(), bc[1].to_bits(), bc[2].to_bits(), bc[3].to_bits()];
+        if self.render_cache.blend_constants != Some(bc_key) {
+            e.setBlendColorRed_green_blue_alpha(bc[0], bc[1], bc[2], bc[3]);
+            self.render_cache.blend_constants = Some(bc_key);
+        }
         if let Some(ref d) = dss {
-            e.setDepthStencilState(Some(d));
+            let d_ptr = Retained::as_ptr(d) as usize;
+            if self.render_cache.dss != Some(d_ptr) {
+                e.setDepthStencilState(Some(d));
+                self.render_cache.dss = Some(d_ptr);
+            }
         }
-        e.setStencilFrontReferenceValue_backReferenceValue(st_front, st_back);
+        let sr_key = (st_front, st_back);
+        if self.render_cache.stencil_ref != Some(sr_key) {
+            e.setStencilFrontReferenceValue_backReferenceValue(st_front, st_back);
+            self.render_cache.stencil_ref = Some(sr_key);
+        }
         Ok(true)
     }
 
@@ -2524,11 +2787,11 @@ impl<'a> Encoder<'a> {
         if !self.apply_raster_state(pso, &g.raster)? {
             return Ok(None);
         }
-        let vs_table = self.build_argument_table(&g.vs_meta, false, &g.vertex_slots)?;
+        let vs_table = self.build_argument_table(TBL_VS, &g.vs_meta, false, &g.vertex_slots)?;
         let fs_table = g
             .fs_meta
             .as_ref()
-            .map(|m| self.build_argument_table(m, false, &[]))
+            .map(|m| self.build_argument_table(TBL_FS, m, false, &[]))
             .transpose()?;
         if use_frag_stats {
             if let (Some(ref ft), Some((pool, _, _, faddr))) = (&fs_table, frag_slot) {
@@ -2545,7 +2808,7 @@ impl<'a> Encoder<'a> {
         if let Some(ref ft) = fs_table {
             e.setArgumentTable_atStages(ft, MTLRenderStages::Fragment);
         }
-        self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
+        self.scratch.keep.push_pipeline(&pipe_arc);
         Ok(Some((prim, true)))
     }
 
@@ -2590,13 +2853,13 @@ impl<'a> Encoder<'a> {
         let obj_table = m
             .task_meta
             .as_ref()
-            .map(|tm| self.build_argument_table(tm, false, &[]))
+            .map(|tm| self.build_argument_table(TBL_OBJ, tm, false, &[]))
             .transpose()?;
-        let mesh_table = self.build_argument_table(&m.mesh_meta, false, &[])?;
+        let mesh_table = self.build_argument_table(TBL_MESH, &m.mesh_meta, false, &[])?;
         let fs_table = m
             .fs_meta
             .as_ref()
-            .map(|fm| self.build_argument_table(fm, false, &[]))
+            .map(|fm| self.build_argument_table(TBL_FS, fm, false, &[]))
             .transpose()?;
         if need_mesh {
             let ms_params = MeshStatsParams {
@@ -2883,7 +3146,7 @@ impl<'a> Encoder<'a> {
                 out_stride,
             ];
             let vs_params_addr = self.scratch.alloc_addr(struct_bytes(&vs_params))?;
-            let vs_table = self.build_argument_table(vs_meta, false, &[])?;
+            let vs_table = self.build_argument_table(TBL_VS, vs_meta, false, &[])?;
             unsafe {
                 vs_table.setAddress_atIndex(vs_params_addr, TESS_VS_PARAMS_SLOT as usize);
                 if in_addr != 0 {
@@ -2996,8 +3259,7 @@ impl<'a> Encoder<'a> {
                 }
                 vk_geom::Resource::Push => {
                     let n = (b.min_bytes as usize).clamp(4, self.push_constants.len());
-                    let slice = self.push_constants[..n].to_vec();
-                    self.scratch.alloc_addr(&slice)?
+                    self.upload_push_constants(n)?
                 }
             };
             user_addrs.push((b.slot as usize, addr));
@@ -3052,8 +3314,7 @@ impl<'a> Encoder<'a> {
             match res.kind {
                 vk_tess::ResourceKind::Push => {
                     let n = (res.bytes as usize).clamp(4, self.push_constants.len());
-                    let slice = self.push_constants[..n].to_vec();
-                    let addr = self.scratch.alloc_addr(&slice)?;
+                    let addr = self.upload_push_constants(n)?;
                     unsafe { table.setAddress_atIndex(addr, res.slot as usize) };
                 }
                 vk_tess::ResourceKind::Uniform | vk_tess::ResourceKind::Storage => {
@@ -3646,7 +3907,7 @@ impl<'a> Encoder<'a> {
                 draw.input_slots,
             ];
             let vs_params_addr = self.scratch.alloc_addr(struct_bytes(&vs_params))?;
-            let vs_table = self.build_argument_table(&t.vs_meta, false, &[])?;
+            let vs_table = self.build_argument_table(TBL_VS, &t.vs_meta, false, &[])?;
             unsafe {
                 vs_table.setAddress_atIndex(vs_params_addr, TESS_VS_PARAMS_SLOT as usize);
                 if in_addr != 0 {
@@ -3756,9 +4017,12 @@ impl<'a> Encoder<'a> {
                 self.end_encoder();
                 self.flush_pending_queries()?;
                 self.end_encoder();
-                let rset = self.scratch.take_for_flush();
+                let rset = {
+                    self.pc_cached = None;
+                    self.scratch.take_for_flush()
+                };
                 self.bridge.flush_and_wait(self.cb, rset, self.scratch.keep)?;
-                self.pending_queue_barrier = true;
+                self.add_queue_barrier(MTLStages::All, MTLStages::All);
                 self.paused_render = true;
                 self.retain_active_pstats();
                 let (tp, overflow) = unsafe {
@@ -3975,7 +4239,7 @@ impl<'a> Encoder<'a> {
                     let fs_table = t
                         .fs_meta
                         .as_ref()
-                        .map(|fm| self.build_argument_table(fm, false, &[]))
+                        .map(|fm| self.build_argument_table(TBL_FS, fm, false, &[]))
                         .transpose()?;
                     if use_frag_stats {
                         if let (Some(ref ft), Some((_, _, _, faddr))) = (&fs_table, &frag_slot) {
@@ -4129,7 +4393,7 @@ impl<'a> Encoder<'a> {
                 draw.input_slots,
             ];
             let vs_params_addr = self.scratch.alloc_addr(struct_bytes(&vs_params))?;
-            let vs_table = self.build_argument_table(&tg.vs_meta, false, &[])?;
+            let vs_table = self.build_argument_table(TBL_VS, &tg.vs_meta, false, &[])?;
             unsafe {
                 vs_table.setAddress_atIndex(vs_params_addr, TESS_VS_PARAMS_SLOT as usize);
                 if in_addr != 0 {
@@ -4255,10 +4519,13 @@ impl<'a> Encoder<'a> {
                 self.end_encoder();
                 self.flush_pending_queries()?;
                 self.end_encoder();
-                let rset = self.scratch.take_for_flush();
+                let rset = {
+                    self.pc_cached = None;
+                    self.scratch.take_for_flush()
+                };
                 self.bridge
                     .flush_and_wait(self.cb, rset, self.scratch.keep)?;
-                self.pending_queue_barrier = true;
+                self.add_queue_barrier(MTLStages::All, MTLStages::All);
                 self.paused_render = true;
                 self.retain_active_pstats();
 
@@ -4768,8 +5035,7 @@ impl<'a> Encoder<'a> {
                 match b.kind {
                     vk_ray::Kind::Push => {
                         let n = (b.min_bytes as usize).clamp(4, self.push_constants.len());
-                        let slice = self.push_constants[..n].to_vec();
-                        let addr = self.scratch.alloc_addr(&slice)?;
+                        let addr = self.upload_push_constants(n)?;
                         words.push(addr);
                         words.push(n as u64);
                     }
@@ -4905,17 +5171,12 @@ impl<'a> Encoder<'a> {
                     }
                 }
             }
-            let args_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let args_addr = self.scratch.alloc_addr(&args_bytes)?;
+            let args_bytes = unsafe {
+                std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8)
+            };
+            let args_addr = self.scratch.alloc_addr(args_bytes)?;
 
-            let atd = MTL4ArgumentTableDescriptor::new();
-            atd.setInitializeBindings(true);
-            atd.setMaxBufferBindCount(1);
-            let table = self
-                .dev
-                .dev
-                .newArgumentTableWithDescriptor_error(&atd)
-                .map_err(|e| format!("ray argument table: {e}"))?;
+            let table = self.tables.slot(TBL_CS).retain();
             unsafe { table.setAddress_atIndex(args_addr, 0) };
 
             if indirect_addr.is_some() || multi_gpu {
@@ -4949,6 +5210,7 @@ impl<'a> Encoder<'a> {
                     MTL4VisibilityOptions::Device,
                 );
                 e.setComputePipelineState(&pass.pso);
+                self.bound_compute_pso = Retained::as_ptr(&pass.pso) as usize;
                 e.setArgumentTable(Some(&table));
                 e.dispatchThreadsWithIndirectBuffer(out_grid_addr);
             } else {
@@ -4961,6 +5223,7 @@ impl<'a> Encoder<'a> {
                     unreachable!();
                 };
                 e.setComputePipelineState(&pass.pso);
+                self.bound_compute_pso = Retained::as_ptr(&pass.pso) as usize;
                 e.setArgumentTable(Some(&table));
                 e.dispatchThreads_threadsPerThreadgroup(
                     MTLSize {
@@ -4975,7 +5238,6 @@ impl<'a> Encoder<'a> {
                     },
                 );
             }
-            self.scratch.keep.tables.push(table);
         }
         for b in buffers {
             let Some(base) = b.gpu_address() else { continue };
@@ -5002,19 +5264,23 @@ impl<'a> Encoder<'a> {
         let c: &ComputePipelineData = c;
         self.ensure_ycbcr_for_desc(VK_PIPELINE_BIND_POINT_COMPUTE)?;
         self.ensure_compute()?;
-        let table = self.build_argument_table(&c.meta, true, &[])?;
-        let ActiveEncoder::Compute(ref e) = self.enc else {
-            unreachable!();
-        };
-        e.setComputePipelineState(&c.pso);
-        e.setArgumentTable(Some(&table));
+            let table = self.build_argument_table(TBL_CS, &c.meta, true, &[])?;
+            let ActiveEncoder::Compute(ref e) = self.enc else {
+                unreachable!();
+            };
+            let pso_ptr = Retained::as_ptr(&c.pso) as usize;
+            if self.bound_compute_pso != pso_ptr {
+                e.setComputePipelineState(&c.pso);
+                self.bound_compute_pso = pso_ptr;
+            }
+            e.setArgumentTable(Some(&table));
         for &(idx, len) in &c.meta.threadgroup {
             unsafe {
                 e.setThreadgroupMemoryLength_atIndex(len as usize, idx as usize);
             }
         }
         let [tx, ty, tz] = c.meta.workgroup_size;
-        self.scratch.keep.pipelines.push(Arc::clone(&pipe_arc));
+        self.scratch.keep.push_pipeline(&pipe_arc);
         Ok((
             pipe_arc,
             MTLSize {
@@ -5051,12 +5317,13 @@ impl<'a> Encoder<'a> {
                     };
                     for (i, set) in sets.iter().enumerate() {
                         let set_idx = *first_set + i as u32;
-                        let snap = set.entries.lock().unwrap().clone();
+                        let (snap, has_ycbcr) = set.snapshot();
                         target.sets.insert(
                             set_idx,
                             BoundDescriptorSet {
                                 set: Arc::clone(set),
                                 entries: snap,
+                                has_ycbcr,
                             },
                         );
                         target.dynamic_offsets.retain(|&(s, _), _| s != set_idx);
@@ -5070,6 +5337,7 @@ impl<'a> Encoder<'a> {
                     if off < self.push_constants.len() {
                         let n = data.len().min(self.push_constants.len() - off);
                         self.push_constants[off..off + n].copy_from_slice(&data[..n]);
+                        self.pc_gen = self.pc_gen.wrapping_add(1);
                     }
                 }
                 Cmd::BindVertexBuffers { first, buffers } => {
@@ -5216,7 +5484,6 @@ impl<'a> Encoder<'a> {
                 }
                 Cmd::EndRenderPass => {
                     self.end_encoder();
-                    self.flush_pending_queries()?;
                     self.active_rp = None;
                     self.saved_render = None;
                     self.paused_render = false;
@@ -5253,7 +5520,6 @@ impl<'a> Encoder<'a> {
                 }
                 Cmd::EndRendering => {
                     self.end_encoder();
-                    self.flush_pending_queries()?;
                     self.saved_render = None;
                     self.paused_render = false;
                 }
@@ -5512,9 +5778,12 @@ impl<'a> Encoder<'a> {
                                 self.end_encoder();
                                 self.flush_pending_queries()?;
                                 self.end_encoder();
-                                let rset = self.scratch.take_for_flush();
+                                let rset = {
+                    self.pc_cached = None;
+                    self.scratch.take_for_flush()
+                };
                                 self.bridge.flush_and_wait(self.cb, rset, self.scratch.keep)?;
-                                self.pending_queue_barrier = true;
+                                self.add_queue_barrier(MTLStages::All, MTLStages::All);
                                 self.paused_render = true;
                                 self.retain_active_pstats();
                                 for i in 0..*draw_count as usize {
@@ -5602,9 +5871,12 @@ impl<'a> Encoder<'a> {
                                 self.end_encoder();
                                 self.flush_pending_queries()?;
                                 self.end_encoder();
-                                let rset = self.scratch.take_for_flush();
+                                let rset = {
+                    self.pc_cached = None;
+                    self.scratch.take_for_flush()
+                };
                                 self.bridge.flush_and_wait(self.cb, rset, self.scratch.keep)?;
-                                self.pending_queue_barrier = true;
+                                self.add_queue_barrier(MTLStages::All, MTLStages::All);
                                 self.paused_render = true;
                                 self.retain_active_pstats();
                                 let elem_sz = if idx_ty == 1 { 4u64 } else { 2u64 };
@@ -6348,14 +6620,7 @@ impl<'a> Encoder<'a> {
                                     _pad: 0,
                                 };
                                 let p_addr = self.scratch.alloc_addr(params.as_bytes())?;
-                                let atd = MTL4ArgumentTableDescriptor::new();
-                                atd.setMaxBufferBindCount(1);
-                                atd.setMaxTextureBindCount(1);
-                                let table = self
-                                    .dev
-                                    .dev
-                                    .newArgumentTableWithDescriptor_error(&atd)
-                                    .map_err(|e| format!("blit arg table: {e}"))?;
+                                let table = self.tables.util();
                                 unsafe {
                                     table.setAddress_atIndex(p_addr, 0);
                                     table.setTexture_atIndex(sample_view.gpuResourceID(), 0);
@@ -6397,13 +6662,17 @@ impl<'a> Encoder<'a> {
                                     .cb
                                     .renderCommandEncoderWithDescriptor(&pass)
                                     .ok_or("vkCmdBlitImage render encoder failed")?;
-                                if self.pending_queue_barrier {
+                                let before = self.pending_before & RENDER_STAGES;
+                                if !self.pending_after.is_empty() && !before.is_empty() {
                                     re.barrierAfterQueueStages_beforeStages_visibilityOptions(
-                                        MTLStages::All,
-                                        RENDER_STAGES,
+                                        self.pending_after,
+                                        before,
                                         MTL4VisibilityOptions::Device,
                                     );
-                                    self.pending_queue_barrier = false;
+                                    self.pending_before.remove(before);
+                                    if self.pending_before.is_empty() {
+                                        self.pending_after = MTLStages::empty();
+                                    }
                                 }
                                 re.setRenderPipelineState(&pso);
                                 if let Some(ref dss) = depth_dss {
@@ -6424,7 +6693,7 @@ impl<'a> Encoder<'a> {
                                     height: dh_u,
                                 });
                                 re.setArgumentTable_atStages(
-                                    &table,
+                                    table,
                                     MTLRenderStages::Vertex.union(MTLRenderStages::Fragment),
                                 );
                                 unsafe {
@@ -6435,14 +6704,13 @@ impl<'a> Encoder<'a> {
                                     );
                                 }
                                 re.endEncoding();
-                                self.pending_queue_barrier = true;
-                                self.scratch.keep.tables.push(table);
                             }
                         }
                         self.scratch.keep.raw_pipelines.push(pso);
                     }
-                    self.scratch.keep.images.push(Arc::clone(src));
-                    self.scratch.keep.images.push(Arc::clone(dst));
+                    self.add_queue_barrier(MTLStages::Fragment, MTLStages::All);
+                    self.scratch.keep.push_image(src);
+                    self.scratch.keep.push_image(dst);
                 }
                 Cmd::ResolveImage { src, dst, regions } => {
                     let st = src.mtl().ok_or("unbound resolve src image")?.clone();
@@ -6529,17 +6797,21 @@ impl<'a> Encoder<'a> {
                                 .cb
                                 .renderCommandEncoderWithDescriptor(&pass)
                                 .ok_or("vkCmdResolveImage render encoder failed")?;
-                            if self.pending_queue_barrier {
+                            let before = self.pending_before & RENDER_STAGES;
+                            if !self.pending_after.is_empty() && !before.is_empty() {
                                 re.barrierAfterQueueStages_beforeStages_visibilityOptions(
-                                    MTLStages::All,
-                                    RENDER_STAGES,
+                                    self.pending_after,
+                                    before,
                                     MTL4VisibilityOptions::Device,
                                 );
-                                self.pending_queue_barrier = false;
+                                self.pending_before.remove(before);
+                                if self.pending_before.is_empty() {
+                                    self.pending_after = MTLStages::empty();
+                                }
                             }
                             re.endEncoding();
-                            self.pending_queue_barrier = true;
                             if !whole {
+                                self.add_queue_barrier(MTLStages::Fragment, MTLStages::Blit);
                                 self.ensure_compute()?;
                                 let ActiveEncoder::Compute(ref e) = self.enc else {
                                     unreachable!();
@@ -6572,8 +6844,9 @@ impl<'a> Encoder<'a> {
                             }
                         }
                     }
-                    self.scratch.keep.images.push(Arc::clone(src));
-                    self.scratch.keep.images.push(Arc::clone(dst));
+                    self.add_queue_barrier(MTLStages::Fragment | MTLStages::Blit, MTLStages::All);
+                    self.scratch.keep.push_image(src);
+                    self.scratch.keep.push_image(dst);
                 }
                 Cmd::ResetQueryPool { pool, first, count } => {
                     let end = first.saturating_add(*count).min(pool.count);
@@ -6722,7 +6995,7 @@ impl<'a> Encoder<'a> {
                         };
                         unsafe {
                             e.writeTimestampWithGranularity_afterStage_intoHeap_atIndex(
-                                MTL4TimestampGranularity::Precise,
+                                MTL4TimestampGranularity::Relaxed,
                                 mtl_stage,
                                 &heap,
                                 local,
@@ -6736,12 +7009,15 @@ impl<'a> Encoder<'a> {
                         // Outside a render pass (or inside compute), close the encoder first so
                         // Apple AGX never drops timestamps in empty encoders or past 4/encoder.
                         self.end_encoder();
+                        if self.pending_ts_resolves.iter().any(|(p, q)| Arc::ptr_eq(p, pool) && *q == *query) {
+                            self.flush_pending_queries()?;
+                            self.end_encoder();
+                        }
                         unsafe {
                             self.cb.writeTimestampIntoHeap_atIndex(&heap, local);
                         }
                         self.pending_ts_resolves.push((Arc::clone(pool), *query));
                         self.pending_avail.push((Arc::clone(pool), *query));
-                        self.flush_pending_queries()?;
                     }
                     retain_query_pool(&mut self.scratch.keep, pool);
                 }
@@ -6920,14 +7196,28 @@ impl<'a> Encoder<'a> {
                         if let Some(ref s) = b.src {
                             self.scratch.keep.accel_structs.push(Arc::clone(s));
                         }
-                        self.end_encoder();
+                    }
+                    if let ActiveEncoder::Compute(ref e) = self.enc {
+                        e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                            MTLStages::AccelerationStructure | MTLStages::Dispatch,
+                            MTLStages::AccelerationStructure | MTLStages::Dispatch,
+                            MTL4VisibilityOptions::Device,
+                        );
                     }
                 }
                 Cmd::CopyAccelerationStructure { src, dst, compact } => {
+                    let was_compute = matches!(self.enc, ActiveEncoder::Compute(_));
                     self.ensure_compute()?;
                     let ActiveEncoder::Compute(ref e) = self.enc else {
                         unreachable!();
                     };
+                    if was_compute {
+                        e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                            MTLStages::AccelerationStructure,
+                            MTLStages::AccelerationStructure,
+                            MTL4VisibilityOptions::Device,
+                        );
+                    }
                     if *compact {
                         unsafe {
                             e.copyAndCompactAccelerationStructure_toAccelerationStructure(
@@ -6941,7 +7231,6 @@ impl<'a> Encoder<'a> {
                     }
                     self.scratch.keep.accel_structs.push(Arc::clone(src));
                     self.scratch.keep.accel_structs.push(Arc::clone(dst));
-                    self.end_encoder();
                 }
                 Cmd::WriteAccelerationStructuresProperties {
                     sources,
@@ -6954,10 +7243,18 @@ impl<'a> Encoder<'a> {
                             "unsupported acceleration structure query type {query_type}"
                         ));
                     }
+                    let was_compute = matches!(self.enc, ActiveEncoder::Compute(_));
                     self.ensure_compute()?;
                     let ActiveEncoder::Compute(ref e) = self.enc else {
                         unreachable!();
                     };
+                    if was_compute {
+                        e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                            MTLStages::AccelerationStructure,
+                            MTLStages::AccelerationStructure,
+                            MTL4VisibilityOptions::Device,
+                        );
+                    }
                     for (i, src) in sources.iter().enumerate() {
                         let q = *first_query + i as u32;
                         let Some((buf, off)) = pool.result_buffer_and_offset(q) else {
@@ -7010,6 +7307,18 @@ impl<'a> Encoder<'a> {
                                 bytes[0],
                             );
                         }
+                    } else if len % 4 == 0
+                        && (db.offset + *offset) % 4 == 0
+                        && (len / 4) <= u32::MAX as usize
+                        && blit::compute_pipeline_for(self.dev, "vk_fill_u32").is_ok()
+                    {
+                        let words = (len / 4) as u32;
+                        let params = FillU32Params {
+                            dst: db.mtl.gpuAddress().wrapping_add(db.offset + *offset),
+                            words,
+                            value: *data,
+                        };
+                        self.dispatch_util_1d("vk_fill_u32", struct_bytes(&params), words.div_ceil(4))?;
                     } else {
                         let mut fill = vec![0u8; len];
                         for chunk in fill.chunks_exact_mut(4) {
@@ -7072,12 +7381,11 @@ impl<'a> Encoder<'a> {
                             r.layer_count
                         };
                         for mip in r.base_mip_level..r.base_mip_level + levels {
-                            for layer in r.base_array_layer..r.base_array_layer + layers {
+                            if r.base_array_layer == 0 && layers > 1 && image.image_type != 2 {
                                 let pass = MTL4RenderPassDescriptor::new();
                                 let ca = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
                                 ca.setTexture(Some(tex));
                                 ca.setLevel(mip as usize);
-                                ca.setSlice(layer as usize);
                                 ca.setLoadAction(MTLLoadAction::Clear);
                                 ca.setStoreAction(MTLStoreAction::Store);
                                 ca.setClearColor(MTLClearColor {
@@ -7086,14 +7394,34 @@ impl<'a> Encoder<'a> {
                                     blue: clear[2] as f64,
                                     alpha: clear[3] as f64,
                                 });
+                                pass.setRenderTargetArrayLength(layers as usize);
                                 if let Some(re) = self.cb.renderCommandEncoderWithDescriptor(&pass) {
                                     re.endEncoding();
+                                }
+                            } else {
+                                for layer in r.base_array_layer..r.base_array_layer + layers {
+                                    let pass = MTL4RenderPassDescriptor::new();
+                                    let ca = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+                                    ca.setTexture(Some(tex));
+                                    ca.setLevel(mip as usize);
+                                    ca.setSlice(layer as usize);
+                                    ca.setLoadAction(MTLLoadAction::Clear);
+                                    ca.setStoreAction(MTLStoreAction::Store);
+                                    ca.setClearColor(MTLClearColor {
+                                        red: clear[0] as f64,
+                                        green: clear[1] as f64,
+                                        blue: clear[2] as f64,
+                                        alpha: clear[3] as f64,
+                                    });
+                                    if let Some(re) = self.cb.renderCommandEncoderWithDescriptor(&pass) {
+                                        re.endEncoding();
+                                    }
                                 }
                             }
                         }
                     }
-                    self.pending_queue_barrier = true;
-                    self.scratch.keep.images.push(Arc::clone(image));
+                    self.add_queue_barrier(MTLStages::Fragment, MTLStages::All);
+                    self.scratch.keep.push_image(image);
                 }
                 Cmd::ClearDepthStencilImage {
                     image,
@@ -7115,7 +7443,13 @@ impl<'a> Encoder<'a> {
                             r.layer_count
                         };
                         for mip in r.base_mip_level..r.base_mip_level + levels {
-                            for layer in r.base_array_layer..r.base_array_layer + layers {
+                            let all_layers = r.base_array_layer == 0 && layers > 1 && image.image_type != 2;
+                            let layer_iter = if all_layers {
+                                0..1
+                            } else {
+                                r.base_array_layer..r.base_array_layer + layers
+                            };
+                            for layer in layer_iter {
                                 let pass = MTL4RenderPassDescriptor::new();
                                 if r.aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT != 0
                                     && vk_is_depth_format(image.format)
@@ -7123,7 +7457,9 @@ impl<'a> Encoder<'a> {
                                     let da = pass.depthAttachment();
                                     da.setTexture(Some(tex));
                                     da.setLevel(mip as usize);
-                                    da.setSlice(layer as usize);
+                                    if !all_layers {
+                                        da.setSlice(layer as usize);
+                                    }
                                     da.setLoadAction(MTLLoadAction::Clear);
                                     da.setStoreAction(MTLStoreAction::Store);
                                     da.setClearDepth(*depth as f64);
@@ -7134,10 +7470,15 @@ impl<'a> Encoder<'a> {
                                     let sa = pass.stencilAttachment();
                                     sa.setTexture(Some(tex));
                                     sa.setLevel(mip as usize);
-                                    sa.setSlice(layer as usize);
+                                    if !all_layers {
+                                        sa.setSlice(layer as usize);
+                                    }
                                     sa.setLoadAction(MTLLoadAction::Clear);
                                     sa.setStoreAction(MTLStoreAction::Store);
                                     sa.setClearStencil(*stencil);
+                                }
+                                if all_layers {
+                                    pass.setRenderTargetArrayLength(layers as usize);
                                 }
                                 if let Some(re) = self.cb.renderCommandEncoderWithDescriptor(&pass) {
                                     re.endEncoding();
@@ -7145,30 +7486,46 @@ impl<'a> Encoder<'a> {
                             }
                         }
                     }
-                    self.pending_queue_barrier = true;
-                    self.scratch.keep.images.push(Arc::clone(image));
+                    self.add_queue_barrier(MTLStages::Fragment, MTLStages::All);
+                    self.scratch.keep.push_image(image);
                 }
-                Cmd::Barrier => {
+                Cmd::Barrier { src, dst } => {
                     self.resolved_ycbcr.clear();
                     match &self.enc {
-                    ActiveEncoder::Compute(e) => {
-                        e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
-                            COMPUTE_STAGES,
-                            COMPUTE_STAGES,
-                            MTL4VisibilityOptions::Device,
-                        );
+                        ActiveEncoder::Compute(e) => {
+                            let s = *src & COMPUTE_STAGES;
+                            let d = *dst & COMPUTE_STAGES;
+                            if !s.is_empty() && !d.is_empty() {
+                                e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                                    s,
+                                    d,
+                                    MTL4VisibilityOptions::Device,
+                                );
+                            }
+                            let rem_dst = *dst - COMPUTE_STAGES;
+                            if !rem_dst.is_empty() {
+                                self.add_queue_barrier(*src, rem_dst);
+                            }
+                        }
+                        ActiveEncoder::Render(e, _, _) => {
+                            let s = *src & RENDER_STAGES;
+                            let d = *dst & RENDER_STAGES;
+                            if !s.is_empty() && !d.is_empty() {
+                                e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                                    s,
+                                    d,
+                                    MTL4VisibilityOptions::Device,
+                                );
+                            }
+                            let rem_dst = *dst - RENDER_STAGES;
+                            if !rem_dst.is_empty() {
+                                self.add_queue_barrier(*src, rem_dst);
+                            }
+                        }
+                        ActiveEncoder::None => {
+                            self.add_queue_barrier(*src, *dst);
+                        }
                     }
-                    ActiveEncoder::Render(e, _, _) => {
-                        e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
-                            RENDER_STAGES,
-                            RENDER_STAGES,
-                            MTL4VisibilityOptions::Device,
-                        );
-                    }
-                    ActiveEncoder::None => {
-                        self.pending_queue_barrier = true;
-                    }
-                }
                 }
                 Cmd::SetEvent(ev) => ev.set(),
                 Cmd::ResetEvent(ev) => ev.reset(),
@@ -7198,17 +7555,22 @@ fn blit_option_for_aspect(aspect: u32, format: u32) -> MTLBlitOption {
 pub fn replay_into_metal(
     dev: &'static Device,
     cb: &mut Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
-    batches: &[Vec<Cmd>],
+    batches: &[Arc<[Cmd]>],
+    tables: &StageTables,
     keep: &mut SubmissionKeepAlive,
     bridge: &mut dyn QueueFlushBridge,
 ) -> Result<(), String> {
     let mut enc = Encoder {
         dev,
         cb,
+        tables,
         bridge,
         scratch: UploadScratch::new(dev, keep),
         enc: ActiveEncoder::None,
-        pending_queue_barrier: true,
+        pending_after: MTLStages::All,
+        pending_before: MTLStages::All,
+        render_cache: RenderEncCache::default(),
+        bound_compute_pso: 0,
         compute_pipe: None,
         graphics_pipe: None,
         ray_tracing_pipe: None,
@@ -7216,6 +7578,8 @@ pub fn replay_into_metal(
         graphics_desc: DescriptorBindState::default(),
         ray_tracing_desc: DescriptorBindState::default(),
         push_constants: [0u8; 4096],
+        pc_gen: 0,
+        pc_cached: None,
         vertex_buffers: HashMap::new(),
         index_buffer: None,
         dyn_state: DynamicState::default(),

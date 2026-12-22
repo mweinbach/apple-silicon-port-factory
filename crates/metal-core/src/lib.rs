@@ -18,5 +18,6 @@ pub mod m41;
 pub mod pipeline;
 pub mod recipes;
 pub mod sync;
+pub mod upload;
 
 pub use device::{device, AppleGpuProfile, Device};

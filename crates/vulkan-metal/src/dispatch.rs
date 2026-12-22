@@ -815,10 +815,9 @@ pub unsafe extern "C" fn vk_queue_present_khr(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let info = rd(p_present_info);
-    // Find owning device via swapchain handles.
-    let devices = registry().devices.snapshot();
     let mut waits = Vec::with_capacity(info.wait_semaphore_count as usize);
     let mut swapchains = Vec::with_capacity(info.swapchain_count as usize);
+    let mut owner_opt = q.owner();
     if info.swapchain_count > 0
         && !info.p_swapchains.is_null()
         && !info.p_image_indices.is_null()
@@ -826,7 +825,16 @@ pub unsafe extern "C" fn vk_queue_present_khr(
         for i in 0..info.swapchain_count as usize {
             let sc_h = rd(info.p_swapchains.add(i));
             let idx = rd(info.p_image_indices.add(i));
-            let found = devices.iter().find_map(|d| d.swapchains.get(sc_h));
+            let found = owner_opt
+                .as_ref()
+                .and_then(|d| d.swapchains.get(sc_h))
+                .or_else(|| {
+                    registry()
+                        .devices
+                        .snapshot()
+                        .into_iter()
+                        .find_map(|d| d.swapchains.get(sc_h))
+                });
             if let Some(sc) = found {
                 swapchains.push((sc, idx));
             }
@@ -835,7 +843,17 @@ pub unsafe extern "C" fn vk_queue_present_khr(
     if info.wait_semaphore_count > 0 && !info.p_wait_semaphores.is_null() {
         for i in 0..info.wait_semaphore_count as usize {
             let sh = rd(info.p_wait_semaphores.add(i));
-            if let Some(s) = devices.iter().find_map(|d| d.semaphores.get(sh)) {
+            let found = owner_opt
+                .as_ref()
+                .and_then(|d| d.semaphores.get(sh))
+                .or_else(|| {
+                    registry().devices.snapshot().into_iter().find_map(|d| {
+                        let s = d.semaphores.get(sh)?;
+                        owner_opt = Some(d);
+                        Some(s)
+                    })
+                });
+            if let Some(s) = found {
                 waits.push(s);
             }
         }
@@ -896,7 +914,11 @@ pub unsafe extern "C" fn vk_create_device(
     let reg = registry();
     match VkDeviceObj::new(pd.dev, max_q, enabled, reg) {
         Ok(dev) => {
-            wr(p_device, reg.devices.insert_usize(Arc::new(dev)));
+            let dev = Arc::new(dev);
+            for q in &dev.queues {
+                q.set_owner(&dev);
+            }
+            wr(p_device, reg.devices.insert_usize(dev));
             VK_SUCCESS
         }
         Err(e) => e,
@@ -973,12 +995,7 @@ pub unsafe extern "C" fn vk_queue_submit(
     let Some(q) = registry().queues.get_usize(queue) else {
         return VK_ERROR_INITIALIZATION_FAILED;
     };
-    let Some(owner) = registry()
-        .devices
-        .snapshot()
-        .into_iter()
-        .find(|d| d.queue_handles.contains(&queue))
-    else {
+    let Some(owner) = q.owner() else {
         return VK_ERROR_INITIALIZATION_FAILED;
     };
     let find_sem = |h: u64| owner.semaphores.get(h);
@@ -1060,12 +1077,7 @@ pub unsafe extern "C" fn vk_queue_submit2(
     let Some(q) = registry().queues.get_usize(queue) else {
         return VK_ERROR_INITIALIZATION_FAILED;
     };
-    let Some(owner) = registry()
-        .devices
-        .snapshot()
-        .into_iter()
-        .find(|d| d.queue_handles.contains(&queue))
-    else {
+    let Some(owner) = q.owner() else {
         return VK_ERROR_INITIALIZATION_FAILED;
     };
     let find_sem = |h: u64| owner.semaphores.get(h);
@@ -1957,7 +1969,7 @@ pub unsafe extern "C" fn vk_update_descriptor_sets(
             let Some(set) = dev.descriptor_sets.get(w.dst_set) else {
                 continue;
             };
-            let mut entries = set.entries.lock().unwrap();
+            set.mutate(|entries| {
             for j in 0..w.descriptor_count {
                 let elem = w.dst_array_element + j;
                 match w.descriptor_type {
@@ -2028,6 +2040,7 @@ pub unsafe extern "C" fn vk_update_descriptor_sets(
                     _ => {}
                 }
             }
+            });
         }
     }
     if copy_count > 0 && !p_copies.is_null() {
@@ -2040,17 +2053,18 @@ pub unsafe extern "C" fn vk_update_descriptor_sets(
                 continue;
             };
             let vals: Vec<_> = {
-                let sg = src.entries.lock().unwrap();
+                let (sg, _) = src.snapshot();
                 (0..c.descriptor_count)
                     .map(|j| sg.get(&(c.src_binding, c.src_array_element + j)).cloned())
                     .collect()
             };
-            let mut dg = dst.entries.lock().unwrap();
-            for (j, v) in vals.into_iter().enumerate() {
-                if let Some(val) = v {
-                    dg.insert((c.dst_binding, c.dst_array_element + j as u32), val);
+            dst.mutate(|dg| {
+                for (j, v) in vals.into_iter().enumerate() {
+                    if let Some(val) = v {
+                        dg.insert((c.dst_binding, c.dst_array_element + j as u32), val);
+                    }
                 }
-            }
+            });
         }
     }
 }
@@ -2228,10 +2242,10 @@ pub unsafe extern "C" fn vk_create_render_pass(
     }
     wr(
         p_rp,
-        dev.render_passes.insert(Arc::new(VkRenderPassObj {
+        dev.render_passes.insert(Arc::new(VkRenderPassObj::new(
             attachments,
             subpasses,
-        })),
+        ))),
     );
     VK_SUCCESS
 }
@@ -2296,10 +2310,10 @@ pub unsafe extern "C" fn vk_create_render_pass2(
     }
     wr(
         p_rp,
-        dev.render_passes.insert(Arc::new(VkRenderPassObj {
+        dev.render_passes.insert(Arc::new(VkRenderPassObj::new(
             attachments,
             subpasses,
-        })),
+        ))),
     );
     VK_SUCCESS
 }
@@ -2842,7 +2856,8 @@ pub unsafe extern "C" fn vk_begin_command_buffer(cmd: usize, _p_info: *const c_v
 }
 
 pub unsafe extern "C" fn vk_end_command_buffer(cmd: usize) -> VkResult {
-    if get_cmd(cmd).is_some() {
+    if let Some(e) = get_cmd(cmd) {
+        e.cmd.finish();
         VK_SUCCESS
     } else {
         VK_ERROR_INITIALIZATION_FAILED
@@ -3839,8 +3854,8 @@ pub unsafe extern "C" fn vk_cmd_clear_depth_stencil_image(
 
 pub unsafe extern "C" fn vk_cmd_pipeline_barrier(
     cmd: usize,
-    _src_stage: VkFlags,
-    _dst_stage: VkFlags,
+    src_stage: VkFlags,
+    dst_stage: VkFlags,
     _dep: VkFlags,
     _mc: u32,
     _mp: *const c_void,
@@ -3850,13 +3865,104 @@ pub unsafe extern "C" fn vk_cmd_pipeline_barrier(
     _ip: *const c_void,
 ) {
     if let Some(e) = get_cmd(cmd) {
-        e.cmd.push(Cmd::Barrier);
+        let (src, dst) = crate::command::vk_barrier_stages(src_stage as u64, dst_stage as u64);
+        e.cmd.push(Cmd::Barrier { src, dst });
     }
 }
 
-pub unsafe extern "C" fn vk_cmd_pipeline_barrier2(cmd: usize, _p_dep: *const c_void) {
+pub unsafe extern "C" fn vk_cmd_pipeline_barrier2(cmd: usize, p_dep: *const c_void) {
     if let Some(e) = get_cmd(cmd) {
-        e.cmd.push(Cmd::Barrier);
+        let (src, dst) = if p_dep.is_null() {
+            crate::command::vk_barrier_stages(0, 0)
+        } else {
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct DepInfo {
+                _s_type: u32,
+                _pad0: u32,
+                _p_next: *const c_void,
+                _flags: u32,
+                mc: u32,
+                mp: *const MemBar2,
+                bc: u32,
+                _pad1: u32,
+                bp: *const BufBar2,
+                ic: u32,
+                _pad2: u32,
+                ip: *const ImgBar2,
+            }
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct MemBar2 {
+                _s: u32,
+                _p: u32,
+                _next: *const c_void,
+                src_stage: u64,
+                _src_acc: u64,
+                dst_stage: u64,
+                _dst_acc: u64,
+            }
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct BufBar2 {
+                _s: u32,
+                _p: u32,
+                _next: *const c_void,
+                src_stage: u64,
+                _src_acc: u64,
+                dst_stage: u64,
+                _dst_acc: u64,
+                _sq: u32,
+                _dq: u32,
+                _buf: u64,
+                _off: u64,
+                _sz: u64,
+            }
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct ImgBar2 {
+                _s: u32,
+                _p: u32,
+                _next: *const c_void,
+                src_stage: u64,
+                _src_acc: u64,
+                dst_stage: u64,
+                _dst_acc: u64,
+                _ol: u32,
+                _nl: u32,
+                _sq: u32,
+                _dq: u32,
+                _img: u64,
+                _sub: [u32; 5],
+                _p2: u32,
+            }
+            let d = rd(p_dep as *const DepInfo);
+            let mut sm = 0u64;
+            let mut dm = 0u64;
+            if !d.mp.is_null() {
+                for i in 0..d.mc as usize {
+                    let b = rd(d.mp.add(i));
+                    sm |= b.src_stage;
+                    dm |= b.dst_stage;
+                }
+            }
+            if !d.bp.is_null() {
+                for i in 0..d.bc as usize {
+                    let b = rd(d.bp.add(i));
+                    sm |= b.src_stage;
+                    dm |= b.dst_stage;
+                }
+            }
+            if !d.ip.is_null() {
+                for i in 0..d.ic as usize {
+                    let b = rd(d.ip.add(i));
+                    sm |= b.src_stage;
+                    dm |= b.dst_stage;
+                }
+            }
+            crate::command::vk_barrier_stages(sm, dm)
+        };
+        e.cmd.push(Cmd::Barrier { src, dst });
     }
 }
 
@@ -3880,8 +3986,8 @@ pub unsafe extern "C" fn vk_cmd_wait_events(
     cmd: usize,
     _count: u32,
     _events: *const u64,
-    _s: VkFlags,
-    _d: VkFlags,
+    src_stage: VkFlags,
+    dst_stage: VkFlags,
     _mc: u32,
     _mp: *const c_void,
     _bc: u32,
@@ -3890,7 +3996,8 @@ pub unsafe extern "C" fn vk_cmd_wait_events(
     _ip: *const c_void,
 ) {
     if let Some(e) = get_cmd(cmd) {
-        e.cmd.push(Cmd::Barrier);
+        let (src, dst) = crate::command::vk_barrier_stages(src_stage as u64, dst_stage as u64);
+        e.cmd.push(Cmd::Barrier { src, dst });
     }
 }
 
@@ -3984,7 +4091,7 @@ pub unsafe extern "C" fn vk_update_descriptor_set_with_template(
         return;
     };
     let base = p_data as *const u8;
-    let mut entries = set.entries.lock().unwrap();
+    set.mutate(|entries| {
     for e in &tmpl.entries {
         for j in 0..e.descriptor_count {
             let elem = e.dst_array_element + j;
@@ -4040,6 +4147,7 @@ pub unsafe extern "C" fn vk_update_descriptor_set_with_template(
             }
         }
     }
+    });
 }
 
 pub unsafe extern "C" fn vk_create_sampler_ycbcr_conversion(
@@ -4312,12 +4420,7 @@ pub unsafe extern "C" fn vk_queue_bind_sparse(
     let Some(q) = registry().queues.get_usize(queue) else {
         return VK_ERROR_INITIALIZATION_FAILED;
     };
-    let Some(owner) = registry()
-        .devices
-        .snapshot()
-        .into_iter()
-        .find(|d| d.queue_handles.contains(&queue))
-    else {
+    let Some(owner) = q.owner() else {
         return VK_ERROR_INITIALIZATION_FAILED;
     };
     let find_sem = |h: u64| owner.semaphores.get(h);
@@ -4572,16 +4675,12 @@ pub unsafe extern "C" fn vk_cmd_build_acceleration_structures_khr(
     if info_count == 0 || p_infos.is_null() || pp_build_range_infos.is_null() {
         return;
     }
-    let buffers = e.device.buffers.snapshot();
-    let blases: HashMap<u64, Arc<VkAccelerationStructureObj>> = e
-        .device
-        .acceleration_structures
-        .snapshot()
-        .into_iter()
-        .filter(|a| a.ty != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
-        .map(|a| (a.device_address(), a))
-        .collect();
     let mut builds = Vec::with_capacity(info_count as usize);
+    let mut needs_blases = false;
+    let mut needs_all_buffers = false;
+    let mut ref_addrs: Vec<u64> = Vec::new();
+    let empty_bufs: Arc<[Arc<VkBufferObj>]> = Arc::from(Vec::new());
+    let empty_blases: Arc<[Arc<VkAccelerationStructureObj>]> = Arc::from(Vec::new());
     for i in 0..info_count as usize {
         let info = rd(p_infos.add(i));
         let Some(dst) = e
@@ -4608,6 +4707,34 @@ pub unsafe extern "C" fn vk_cmd_build_acceleration_structures_khr(
                 ranges.push(rd(pr.add(j)));
             }
         }
+        if info.scratch_data != 0 {
+            ref_addrs.push(info.scratch_data);
+        }
+        for g in &geometries {
+            match *g {
+                raytracing::RecordedGeometry::Triangles {
+                    vertex_addr,
+                    index_addr,
+                    transform_addr,
+                    ..
+                } => {
+                    if vertex_addr != 0 { ref_addrs.push(vertex_addr); }
+                    if index_addr != 0 { ref_addrs.push(index_addr); }
+                    if transform_addr != 0 { ref_addrs.push(transform_addr); }
+                }
+                raytracing::RecordedGeometry::Aabbs { data_addr, .. } => {
+                    if data_addr != 0 { ref_addrs.push(data_addr); }
+                }
+                raytracing::RecordedGeometry::Instances { array_of_pointers, data_addr } => {
+                    needs_blases = true;
+                    if data_addr != 0 { ref_addrs.push(data_addr); }
+                    if array_of_pointers { needs_all_buffers = true; }
+                }
+            }
+        }
+        if info.ty != VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR {
+            needs_blases = true;
+        }
         builds.push(RecordedAsBuild {
             ty: info.ty,
             flags: info.flags,
@@ -4617,11 +4744,35 @@ pub unsafe extern "C" fn vk_cmd_build_acceleration_structures_khr(
             geometries,
             ranges,
             scratch_addr: info.scratch_data,
-            buffers: buffers.clone(),
-            blases: blases.clone(),
+            buffers: Arc::clone(&empty_bufs),
+            blases: Arc::clone(&empty_blases),
         });
     }
     if !builds.is_empty() {
+        let buffers: Arc<[Arc<VkBufferObj>]> = if needs_all_buffers {
+            Arc::from(e.device.buffers.snapshot())
+        } else {
+            Arc::from(e.device.buffers.filter_collect(|b| {
+                let Some(base) = b.gpu_address() else { return false };
+                let end = base.saturating_add(b.size);
+                ref_addrs.iter().any(|&a| a >= base && a < end)
+            }))
+        };
+        let blases: Arc<[Arc<VkAccelerationStructureObj>]> = if needs_blases {
+            Arc::from(
+                e.device
+                    .acceleration_structures
+                    .filter_collect(|a| a.ty != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR),
+            )
+        } else {
+            empty_blases
+        };
+        for b in &mut builds {
+            b.buffers = Arc::clone(&buffers);
+            if b.ty != VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR {
+                b.blases = Arc::clone(&blases);
+            }
+        }
         e.cmd.push(Cmd::BuildAccelerationStructures(builds));
     }
 }
@@ -4835,15 +4986,30 @@ pub unsafe extern "C" fn vk_cmd_trace_rays_khr(
             rd(p)
         }
     };
+    let rgen = read_reg(p_rgen);
+    let miss = read_reg(p_miss);
+    let hit = read_reg(p_hit);
+    let call = read_reg(p_call);
+    let addrs = [
+        rgen.device_address,
+        miss.device_address,
+        hit.device_address,
+        call.device_address,
+    ];
+    let buffers = e.device.buffers.filter_collect(|b| {
+        let Some(base) = b.gpu_address() else { return false };
+        let end = base.saturating_add(b.size);
+        addrs.iter().any(|&a| a != 0 && a >= base && a < end)
+    });
     e.cmd.push(Cmd::TraceRays {
-        rgen: read_reg(p_rgen),
-        miss: read_reg(p_miss),
-        hit: read_reg(p_hit),
-        call: read_reg(p_call),
+        rgen,
+        miss,
+        hit,
+        call,
         w,
         h,
         d,
-        buffers: e.device.buffers.snapshot(),
+        buffers,
     });
 }
 
@@ -4863,13 +5029,29 @@ pub unsafe extern "C" fn vk_cmd_trace_rays_indirect_khr(
             rd(p)
         }
     };
-    e.cmd.push(Cmd::TraceRaysIndirect {
-        rgen: read_reg(p_rgen),
-        miss: read_reg(p_miss),
-        hit: read_reg(p_hit),
-        call: read_reg(p_call),
+    let rgen = read_reg(p_rgen);
+    let miss = read_reg(p_miss);
+    let hit = read_reg(p_hit);
+    let call = read_reg(p_call);
+    let addrs = [
+        rgen.device_address,
+        miss.device_address,
+        hit.device_address,
+        call.device_address,
         indirect_addr,
-        buffers: e.device.buffers.snapshot(),
+    ];
+    let buffers = e.device.buffers.filter_collect(|b| {
+        let Some(base) = b.gpu_address() else { return false };
+        let end = base.saturating_add(b.size);
+        addrs.iter().any(|&a| a != 0 && a >= base && a < end)
+    });
+    e.cmd.push(Cmd::TraceRaysIndirect {
+        rgen,
+        miss,
+        hit,
+        call,
+        indirect_addr,
+        buffers,
     });
 }
 

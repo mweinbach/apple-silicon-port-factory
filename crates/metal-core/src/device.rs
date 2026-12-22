@@ -366,6 +366,13 @@ impl AppleGpuProfile {
     }
 }
 
+struct SyncRunner {
+    queue: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
+    alloc: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
+    cb: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+}
+unsafe impl Send for SyncRunner {}
+
 /// Thread-safe shared Metal 4 device (`MTLDevice` is documented as thread-safe).
 pub struct Device {
     pub dev: Retained<MtlDevice>,
@@ -408,6 +415,7 @@ pub struct Device {
     residency_removal_cap_hit: AtomicBool,
     residency_ml_active: AtomicUsize,
     residency_ml_wait: (Mutex<usize>, Condvar),
+    sync_runner: Mutex<Option<SyncRunner>>,
 }
 unsafe impl Send for Device {}
 unsafe impl Sync for Device {}
@@ -493,6 +501,7 @@ pub fn device() -> Option<&'static Device> {
                 residency_removal_cap_hit: AtomicBool::new(false),
                 residency_ml_active: AtomicUsize::new(0),
                 residency_ml_wait: (Mutex::new(0), Condvar::new()),
+                sync_runner: Mutex::new(None),
                 dev,
             })
         })
@@ -811,6 +820,85 @@ impl Device {
         out
     }
 
+    fn run_sync_inner(
+        &self,
+        residency: Option<&ProtocolObject<dyn MTLResidencySet>>,
+        label: &str,
+        encode: impl FnOnce(&ProtocolObject<dyn MTL4CommandBuffer>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if let Some(r) = residency {
+            r.commit();
+        }
+        let mut guard = self.sync_runner.lock().unwrap();
+        if guard.is_none() {
+            let queue = self
+                .dev
+                .newMTL4CommandQueue()
+                .ok_or("Metal 4 command queue")?;
+            self.attach_residency(&queue);
+            let alloc = self
+                .dev
+                .newCommandAllocator()
+                .ok_or("Metal 4 allocator")?;
+            let cb = self
+                .dev
+                .newCommandBuffer()
+                .ok_or("Metal 4 command buffer")?;
+            *guard = Some(SyncRunner { queue, alloc, cb });
+        }
+        let runner = guard.as_mut().unwrap();
+        runner.alloc.reset();
+        if self.shader_validation {
+            if let Some(fresh) = self.dev.newCommandBuffer() {
+                runner.cb = fresh;
+            }
+        }
+        runner.cb.beginCommandBufferWithAllocator(&runner.alloc);
+        if let Some(r) = residency {
+            runner.cb.useResidencySet(r);
+        }
+        let result = encode(&runner.cb);
+        runner.cb.endCommandBuffer();
+        result?;
+        let state = std::sync::Arc::new((Mutex::new(None::<Option<String>>), Condvar::new()));
+        let state_cb = std::sync::Arc::clone(&state);
+        let callback = block2::RcBlock::new(
+            move |feedback: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
+                let error = unsafe { feedback.as_ref() }.error().map(|e| e.to_string());
+                let (mtx, cv) = &*state_cb;
+                *mtx.lock().unwrap() = Some(error);
+                cv.notify_one();
+            },
+        );
+        let opts = MTL4CommitOptions::new();
+        let mut ptr = NonNull::from(&*runner.cb);
+        let mut commit = || unsafe {
+            opts.addFeedbackHandler(&*callback as *const _ as *mut _);
+            #[cfg(target_os = "ios")]
+            let _submission = crate::lifecycle::enter();
+            #[cfg(target_os = "ios")]
+            crate::lifecycle::track(&opts);
+            runner
+                .queue
+                .commit_count_options(NonNull::from(&mut ptr), 1, &opts);
+        };
+        if residency.is_some() {
+            commit();
+        } else {
+            self.with_committed_residency(commit);
+        }
+        // Keep allocations, allocator, and residency alive until feedback completes.
+        let (mtx, cv) = &*state;
+        let mut done = mtx.lock().unwrap();
+        while done.is_none() {
+            done = cv.wait(done).unwrap();
+        }
+        if let Some(e) = done.take().flatten() {
+            return Err(format!("{label} GPU execution failed: {e}"));
+        }
+        Ok(())
+    }
+
     /// Commit `residency`, record a single Metal 4 command buffer via `encode`,
     /// submit it under the iOS lifecycle gate, and wait for `MTL4CommitFeedback`.
     pub fn run_sync(
@@ -819,46 +907,17 @@ impl Device {
         label: &str,
         encode: impl FnOnce(&ProtocolObject<dyn MTL4CommandBuffer>) -> Result<(), String>,
     ) -> Result<(), String> {
-        residency.commit();
-        let queue = self
-            .dev
-            .newMTL4CommandQueue()
-            .ok_or("Metal 4 command queue")?;
-        let alloc = self
-            .dev
-            .newCommandAllocator()
-            .ok_or("Metal 4 allocator")?;
-        let cb = self
-            .dev
-            .newCommandBuffer()
-            .ok_or("Metal 4 command buffer")?;
-        cb.beginCommandBufferWithAllocator(&alloc);
-        cb.useResidencySet(residency);
-        let result = encode(&cb);
-        cb.endCommandBuffer();
-        result?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let callback = block2::RcBlock::new(
-            move |feedback: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
-                let error = unsafe { feedback.as_ref() }.error().map(|e| e.to_string());
-                let _ = tx.send(error);
-            },
-        );
-        let opts = MTL4CommitOptions::new();
-        let mut ptr = NonNull::from(&*cb);
-        unsafe {
-            opts.addFeedbackHandler(&*callback as *const _ as *mut _);
-            #[cfg(target_os = "ios")]
-            let _submission = crate::lifecycle::enter();
-            #[cfg(target_os = "ios")]
-            crate::lifecycle::track(&opts);
-            queue.commit_count_options(NonNull::from(&mut ptr), 1, &opts);
-        }
-        // Keep allocations, allocator, and residency alive until feedback completes.
-        if let Some(e) = rx.recv().map_err(|_| "missing Metal commit feedback")? {
-            return Err(format!("{label} GPU execution failed: {e}"));
-        }
-        Ok(())
+        self.run_sync_inner(Some(residency), label, encode)
+    }
+
+    /// Like [`Self::run_sync`], using the shared device-wide [`Self::residency`] set
+    /// instead of a per-call `MTLResidencySet`.
+    pub fn run_sync_resident(
+        &self,
+        label: &str,
+        encode: impl FnOnce(&ProtocolObject<dyn MTL4CommandBuffer>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.run_sync_inner(None, label, encode)
     }
 }
 

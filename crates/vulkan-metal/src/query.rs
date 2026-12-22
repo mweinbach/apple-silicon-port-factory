@@ -60,7 +60,10 @@ fn alloc_shared_u64(
         .ok_or(VK_ERROR_OUT_OF_DEVICE_MEMORY)?;
     let buf = dev
         .dev
-        .newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared)
+        .newBufferWithLength_options(
+            bytes,
+            MTLResourceOptions::StorageModeShared | MTLResourceOptions::HazardTrackingModeUntracked,
+        )
         .ok_or(VK_ERROR_OUT_OF_DEVICE_MEMORY)?;
     unsafe {
         std::ptr::write_bytes(buf.contents().as_ptr() as *mut u8, 0, bytes);

@@ -3,8 +3,8 @@
 use crate::device::supports_image_view_min_lod;
 use crate::format::*;
 use crate::memory::{
-    VkDeviceMemoryObj, BUFFER_ALIGNMENT, MEM_TYPE_ALL_BITS, MEM_TYPE_PRIVATE, SPARSE_PAGE_BYTES,
-    SPARSE_PAGE_SIZE,
+    VkDeviceMemoryObj, BUFFER_ALIGNMENT, MEM_TYPE_ALL_BITS, MEM_TYPE_LAZILY_ALLOCATED,
+    MEM_TYPE_PRIVATE, SPARSE_PAGE_BYTES, SPARSE_PAGE_SIZE,
 };
 use crate::vk::*;
 use dxil_metal::spirv_metal::extensions::arrays::metal::ArraySampler;
@@ -211,6 +211,7 @@ impl Drop for VkBufferObj {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn make_texture_descriptor(
     dev: &Device,
     image_type: u32,
@@ -221,7 +222,9 @@ pub fn make_texture_descriptor(
     array_layers: u32,
     samples: u32,
     usage: u32,
-    force_shared: bool,
+    tiling: u32,
+    host_visible: bool,
+    lazily_allocated: bool,
 ) -> Result<(Retained<MTLTextureDescriptor>, MTLPixelFormat), VkResult> {
     let pf = vk_format_to_mtl(format).ok_or(VK_ERROR_FORMAT_NOT_SUPPORTED)?;
     if extent.width == 0 || extent.height == 0 || extent.depth == 0 || mip_levels == 0 || array_layers == 0
@@ -317,25 +320,46 @@ pub fn make_texture_descriptor(
     {
         mtl_usage |= MTLTextureUsage::RenderTarget;
     }
-    // Always allow view reinterpretation on non-depth/non-compressed textures so sRGB/linear
-    // image views work cleanly.
-    if !vk_is_depth_stencil(format) && samples == 1 && !vk_is_compressed(format) {
+    // Only enable `PixelFormatView` when the image explicitly declares
+    // `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` so Apple AGX keeps lossless bandwidth
+    // compression enabled on immutable render targets and sampled textures.
+    let is_transient = (usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0
+        && lazily_allocated
+        && !is_sparse
+        && tiling == VK_IMAGE_TILING_OPTIMAL
+        && (usage
+            & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+            != 0;
+    if !is_transient
+        && (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0
+        && !vk_is_depth_stencil(format)
+        && samples == 1
+        && !vk_is_compressed(format)
+    {
         mtl_usage |= MTLTextureUsage::PixelFormatView;
     }
-    if mtl_usage.is_empty() {
+    if is_transient {
+        mtl_usage = MTLTextureUsage::RenderTarget;
+    } else if mtl_usage.is_empty() {
         mtl_usage = MTLTextureUsage::ShaderRead;
     }
     desc.setUsage(mtl_usage);
 
-    let must_private = vk_is_depth_stencil(format) || samples > 1 || is_sparse;
-    let storage = if must_private || (!force_shared && !dev.unified_memory) {
+    let must_private = vk_is_depth_stencil(format)
+        || samples > 1
+        || is_sparse
+        || tiling == VK_IMAGE_TILING_OPTIMAL
+        || !host_visible;
+    let storage = if is_transient {
+        MTLStorageMode::Memoryless
+    } else if must_private || !dev.unified_memory {
         MTLStorageMode::Private
     } else {
         MTLStorageMode::Shared
     };
     desc.setStorageMode(storage);
+    desc.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
     if is_sparse {
-        desc.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
         desc.setPlacementSparsePageSize(SPARSE_PAGE_SIZE);
     }
     Ok((desc, pf))
@@ -375,11 +399,12 @@ fn make_plane_descriptor(
         }
     }
     desc.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
-    desc.setStorageMode(if host_visible || dev.unified_memory {
+    desc.setStorageMode(if host_visible && dev.unified_memory {
         MTLStorageMode::Shared
     } else {
         MTLStorageMode::Private
     });
+    desc.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
     desc
 }
 
@@ -420,17 +445,34 @@ pub fn image_memory_requirements(
         ci.array_layers,
         ci.samples,
         ci.usage,
-        true,
+        ci.tiling,
+        false,
+        false,
     )?;
     let sa = dev.dev.heapTextureSizeAndAlignWithDescriptor(&desc);
     let is_sparse = ci.flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT != 0;
+    let transient_bit = if !is_sparse
+        && ci.tiling == VK_IMAGE_TILING_OPTIMAL
+        && ci.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT != 0
+        && ci.usage
+            & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
+            != 0
+    {
+        1 << MEM_TYPE_LAZILY_ALLOCATED
+    } else {
+        0
+    };
     let (size, align, bits) = if is_sparse {
         let s = (sa.size as u64)
             .max(SPARSE_PAGE_BYTES)
             .next_multiple_of(SPARSE_PAGE_BYTES);
         (s, SPARSE_PAGE_BYTES, 1 << MEM_TYPE_PRIVATE)
     } else {
-        ((sa.size as u64).max(256), (sa.align as u64).max(256), MEM_TYPE_ALL_BITS)
+        (
+            (sa.size as u64).max(256),
+            (sa.align as u64).max(256),
+            MEM_TYPE_ALL_BITS | transient_bit,
+        )
     };
     Ok(VkMemoryRequirements {
         size,
@@ -509,7 +551,9 @@ impl VkImageObj {
             ci.array_layers,
             ci.samples,
             ci.usage,
-            true,
+            ci.tiling,
+            false,
+            false,
         )?;
         let texture = OnceLock::new();
         if ci.flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT != 0 {
@@ -617,7 +661,9 @@ impl VkImageObj {
             1,
             1,
             usage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-            true,
+            VK_IMAGE_TILING_OPTIMAL,
+            false,
+            false,
         )?;
         let tex = dev
             .dev
@@ -848,7 +894,9 @@ impl VkImageObj {
             self.array_layers,
             self.samples,
             self.usage,
-            true,
+            self.tiling,
+            false,
+            false,
         )
         .expect("validated on VkImage creation");
         let sa = self.dev.dev.heapTextureSizeAndAlignWithDescriptor(&desc);
@@ -861,10 +909,21 @@ impl VkImageObj {
                 memory_type_bits: 1 << MEM_TYPE_PRIVATE,
             };
         }
+        let transient_bit = if self.tiling == VK_IMAGE_TILING_OPTIMAL
+            && self.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT != 0
+            && self.usage
+                & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+                    | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
+                != 0
+        {
+            1 << MEM_TYPE_LAZILY_ALLOCATED
+        } else {
+            0
+        };
         VkMemoryRequirements {
             size: (sa.size as u64).max(256),
             alignment: (sa.align as u64).max(256),
-            memory_type_bits: MEM_TYPE_ALL_BITS,
+            memory_type_bits: MEM_TYPE_ALL_BITS | transient_bit,
         }
     }
 
@@ -882,7 +941,9 @@ impl VkImageObj {
             self.array_layers,
             self.samples,
             self.usage,
+            self.tiling,
             memory.host_visible,
+            memory.lazily_allocated,
         )?;
         // Linear host-visible 2D textures bind directly onto the memory's shared MTLBuffer when possible.
         let tex = if self.tiling == VK_IMAGE_TILING_LINEAR
@@ -925,7 +986,9 @@ impl VkImageObj {
             return Err(VK_ERROR_INITIALIZATION_FAILED);
         }
         if let Some(stored) = self.texture.get() {
-            self.dev.add_resident(ProtocolObject::from_ref(&**stored));
+            if stored.storageMode() != MTLStorageMode::Memoryless {
+                self.dev.add_resident(ProtocolObject::from_ref(&**stored));
+            }
         }
         let _ = self.memory.set(memory);
         Ok(())
@@ -946,7 +1009,9 @@ impl Drop for VkImageObj {
                     }
                 }
             } else if let Some(tex) = self.texture.get() {
-                self.dev.remove_resident(ProtocolObject::from_ref(&**tex));
+                if tex.storageMode() != MTLStorageMode::Memoryless {
+                    self.dev.remove_resident(ProtocolObject::from_ref(&**tex));
+                }
             }
         }
     }
@@ -1099,7 +1164,11 @@ impl VkImageViewObj {
                 }
             }
             let desc = MTLTextureDescriptor::new();
-            desc.setPixelFormat(MTLPixelFormat::RGBA16Float);
+            desc.setPixelFormat(if conv.info.bit_depth <= 8 {
+                MTLPixelFormat::RGBA8Unorm
+            } else {
+                MTLPixelFormat::RGBA16Float
+            });
             let w = (image.extent.width >> base_mip).max(1) as usize;
             let h = (image.extent.height >> base_mip).max(1) as usize;
             unsafe {
@@ -1118,6 +1187,7 @@ impl VkImageViewObj {
             }
             desc.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
             desc.setStorageMode(MTLStorageMode::Private);
+            desc.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
             let tex = image
                 .dev
                 .dev

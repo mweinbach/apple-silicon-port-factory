@@ -158,7 +158,7 @@ impl VkSwapchainObj {
         } else {
             layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         }
-        layer.setFramebufferOnly(false);
+        layer.setFramebufferOnly(true);
         layer.setDrawableSize(CGSize::new(width as f64, height as f64));
         #[cfg(target_os = "macos")]
         {
@@ -258,7 +258,10 @@ impl VkSwapchainObj {
 }
 
 pub fn copy_swapchain_to_drawable(
+    dev: &Device,
     cb: &ProtocolObject<dyn MTL4CommandBuffer>,
+    table: &ProtocolObject<dyn MTL4ArgumentTable>,
+    params_addr: u64,
     src: &ProtocolObject<dyn MTLTexture>,
     drawable: &ProtocolObject<dyn CAMetalDrawable>,
 ) -> bool {
@@ -272,39 +275,69 @@ pub fn copy_swapchain_to_drawable(
     if cw == 0 || ch == 0 {
         return false;
     }
-    if src.pixelFormat() != dst.pixelFormat() {
+    let exact = sw == dw && sh == dh;
+    let Ok((pso, _)) = crate::blit::pipeline_for(
+        dev,
+        crate::blit::SrcDim::D2,
+        crate::blit::SampleKind::Float,
+        false,
+        dst.pixelFormat(),
+        1,
+    ) else {
         log::warn!(
             target: "vulkan",
-            "swapchain present format mismatch ({:?} != {:?}); skipping direct copy",
-            src.pixelFormat(),
-            dst.pixelFormat()
+            "swapchain present render PSO unavailable for {:?}; falling back to skipped copy",
+            dst.pixelFormat(),
         );
         return false;
-    }
-    if let Some(enc) = cb.computeCommandEncoder() {
-        enc.barrierAfterQueueStages_beforeStages_visibilityOptions(
+    };
+    let pass = MTL4RenderPassDescriptor::new();
+    let ca = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+    ca.setTexture(Some(&dst));
+    ca.setLoadAction(if exact {
+        MTLLoadAction::DontCare
+    } else {
+        ca.setClearColor(MTLClearColor {
+            red: 0.0,
+            green: 0.0,
+            blue: 0.0,
+            alpha: 1.0,
+        });
+        MTLLoadAction::Clear
+    });
+    ca.setStoreAction(MTLStoreAction::Store);
+    pass.setRenderTargetWidth(dw);
+    pass.setRenderTargetHeight(dh);
+    if let Some(re) = cb.renderCommandEncoderWithDescriptor(&pass) {
+        re.barrierAfterQueueStages_beforeStages_visibilityOptions(
             MTLStages::All,
-            MTLStages::Blit,
+            MTLStages::Fragment,
             MTL4VisibilityOptions::Device,
         );
+        re.setRenderPipelineState(&pso);
+        re.setViewport(MTLViewport {
+            originX: 0.0,
+            originY: 0.0,
+            width: cw as f64,
+            height: ch as f64,
+            znear: 0.0,
+            zfar: 1.0,
+        });
+        re.setScissorRect(MTLScissorRect {
+            x: 0,
+            y: 0,
+            width: cw,
+            height: ch,
+        });
         unsafe {
-            enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                src,
-                0,
-                0,
-                MTLOrigin { x: 0, y: 0, z: 0 },
-                MTLSize {
-                    width: cw,
-                    height: ch,
-                    depth: 1,
-                },
-                &dst,
-                0,
-                0,
-                MTLOrigin { x: 0, y: 0, z: 0 },
-            );
+            table.setAddress_atIndex(params_addr, 0);
+            table.setTexture_atIndex(src.gpuResourceID(), 0);
         }
-        enc.endEncoding();
+        re.setArgumentTable_atStages(table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
+        unsafe {
+            re.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+        }
+        re.endEncoding();
     }
-    sw == dw && sh == dh
+    exact
 }

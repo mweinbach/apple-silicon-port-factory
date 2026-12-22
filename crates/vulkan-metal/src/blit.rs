@@ -1152,8 +1152,37 @@ kernel void vk_pstats_clip_geom(constant vk_pstats_clip_geom_params& p [[buffer(
         vk_atomic_add64_u64(reinterpret_cast<device metal::atomic_uint*>(p.dst + 6ul * 8ul), total);
     }
 }
+
+struct vk_fill_u32_params {
+    ulong dst;
+    uint  words;
+    uint  value;
+};
+
+kernel void vk_fill_u32(constant vk_fill_u32_params& p [[buffer(0)]],
+                        uint gid [[thread_position_in_grid]]) {
+    uint base = gid * 4u;
+    if (base >= p.words) return;
+    if (base + 4u <= p.words && (p.dst & 15ul) == 0ul) {
+        reinterpret_cast<device uint4*>(p.dst)[gid] = uint4(p.value);
+    } else {
+        device uint* d = reinterpret_cast<device uint*>(p.dst);
+        uint end = metal::min(base + 4u, p.words);
+        for (uint i = base; i < end; ++i) {
+            d[i] = p.value;
+        }
+    }
+}
 "#
 );
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FillU32Params {
+    pub dst: u64,
+    pub words: u32,
+    pub value: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1602,6 +1631,10 @@ pub fn pipeline_for(
     desc.setVertexFunctionDescriptor(Some(&mc_pipe::function_descriptor(&st.library, "vk_blit_vs")));
     desc.setFragmentFunctionDescriptor(Some(&mc_pipe::function_descriptor(&st.library, fs_name)));
     desc.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle);
+    desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
+    desc.setAlphaToOneState(MTL4AlphaToOneState::Disabled);
+    unsafe { desc.setMaxVertexAmplificationCount(1) };
+    mc_pipe::apply_immutable_pipeline_options(&desc);
     unsafe { desc.setRasterSampleCount(key.dst_samples) };
     if kind != SampleKind::Depth {
         let ca = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };

@@ -13,8 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 pub const MEM_TYPE_PRIVATE: u32 = 2;
-pub const MEM_TYPE_COUNT: u32 = 3;
-pub const MEM_TYPE_ALL_BITS: u32 = (1 << MEM_TYPE_COUNT) - 1;
+pub const MEM_TYPE_LAZILY_ALLOCATED: u32 = 3;
+pub const MEM_TYPE_COUNT: u32 = 4;
+/// Non-lazy memory types (`0..=2`); add `1 << MEM_TYPE_LAZILY_ALLOCATED` for transient attachments.
+pub const MEM_TYPE_ALL_BITS: u32 = (1 << 3) - 1;
 pub const BUFFER_ALIGNMENT: u64 = 256;
 pub const SPARSE_PAGE_BYTES: u64 = 64 * 1024;
 pub const SPARSE_PAGE_SIZE: MTLSparsePageSize = MTLSparsePageSize::Size64;
@@ -44,6 +46,11 @@ pub fn memory_properties(dev: &Device) -> VkPhysicalDeviceMemoryProperties {
         property_flags: VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
         heap_index: 0,
     };
+    p.memory_types[3] = VkMemoryType {
+        property_flags: VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+            | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT,
+        heap_index: 0,
+    };
     p
 }
 
@@ -51,6 +58,7 @@ pub struct VkDeviceMemoryObj {
     dev: &'static Device,
     pub size: u64,
     pub host_visible: bool,
+    pub lazily_allocated: bool,
     mapped: AtomicBool,
     /// Lazily instantiated backing buffer (allocated on `vkBindBufferMemory` or `vkMapMemory`,
     /// so image-only allocations do not waste duplicate storage alongside their `MTLTexture`).
@@ -74,11 +82,13 @@ impl VkDeviceMemoryObj {
         if size > max_buf.max(dev.reported_vram()) {
             return Err(VK_ERROR_OUT_OF_DEVICE_MEMORY);
         }
-        let host_visible = memory_type != MEM_TYPE_PRIVATE;
+        let host_visible = memory_type < MEM_TYPE_PRIVATE;
+        let lazily_allocated = memory_type == MEM_TYPE_LAZILY_ALLOCATED;
         let obj = Self {
             dev,
             size,
             host_visible,
+            lazily_allocated,
             mapped: AtomicBool::new(false),
             buffer: OnceLock::new(),
             sparse_heap: OnceLock::new(),
@@ -87,13 +97,16 @@ impl VkDeviceMemoryObj {
     }
 
     pub fn ensure_buffer(&self) -> Result<&Retained<ProtocolObject<dyn MTLBuffer>>, VkResult> {
+        if self.lazily_allocated {
+            return Err(VK_ERROR_INITIALIZATION_FAILED);
+        }
         if let Some(b) = self.buffer.get() {
             return Ok(b);
         }
         let opts = if self.host_visible {
-            MTLResourceOptions::StorageModeShared
+            MTLResourceOptions::StorageModeShared | MTLResourceOptions::HazardTrackingModeUntracked
         } else {
-            MTLResourceOptions::StorageModePrivate
+            MTLResourceOptions::StorageModePrivate | MTLResourceOptions::HazardTrackingModeUntracked
         };
         let len = usize::try_from(self.size).map_err(|_| VK_ERROR_OUT_OF_DEVICE_MEMORY)?;
         let buf = self

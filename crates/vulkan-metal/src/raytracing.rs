@@ -17,7 +17,6 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSArray;
 use objc2_metal::*;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -83,7 +82,11 @@ impl VkAccelerationStructureObj {
             let hlen = size.max(rq::HEADER_BYTES as u64).next_multiple_of(256) as usize;
             let buf = dev
                 .dev
-                .newBufferWithLength_options(hlen, MTLResourceOptions::StorageModeShared)
+                .newBufferWithLength_options(
+                    hlen,
+                    MTLResourceOptions::StorageModeShared
+                        | MTLResourceOptions::HazardTrackingModeUntracked,
+                )
                 .ok_or(VK_ERROR_OUT_OF_DEVICE_MEMORY)?;
             unsafe {
                 let slice =
@@ -207,8 +210,8 @@ pub struct RecordedAsBuild {
     pub ranges: Vec<VkAccelerationStructureBuildRangeInfoKHR>,
     pub scratch_addr: u64,
     /// Snapshot of known buffers & BLASes for resolving TLAS `instances.data`.
-    pub buffers: Vec<Arc<VkBufferObj>>,
-    pub blases: HashMap<u64, Arc<VkAccelerationStructureObj>>,
+    pub buffers: Arc<[Arc<VkBufferObj>]>,
+    pub blases: Arc<[Arc<VkAccelerationStructureObj>]>,
 }
 
 pub unsafe fn read_geometries(
@@ -515,9 +518,7 @@ pub fn prepare_build(
         let null_blas_id = dummy_blas_id(dev)?;
         build.dst.instance_count.store(total, Ordering::Release);
         // Retain all live BLASes because `instances.data` may live in GPU-only memory.
-        build
-            .dst
-            .set_referenced_blases(build.blases.values().cloned().collect());
+        build.dst.set_referenced_blases(build.blases.to_vec());
         let desc = build_instance_descriptor(
             build.flags,
             total,

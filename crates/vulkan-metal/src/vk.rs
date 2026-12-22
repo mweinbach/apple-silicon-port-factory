@@ -206,6 +206,7 @@ pub const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x01;
 pub const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x02;
 pub const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x04;
 pub const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 0x08;
+pub const VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT: u32 = 0x10;
 pub const VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: u32 = 0x01;
 
 // Queue flags
@@ -223,6 +224,7 @@ pub const VK_BUFFER_CREATE_SPARSE_ALIASED_BIT: u32 = 0x04;
 pub const VK_IMAGE_CREATE_SPARSE_BINDING_BIT: u32 = 0x01;
 pub const VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT: u32 = 0x02;
 pub const VK_IMAGE_CREATE_SPARSE_ALIASED_BIT: u32 = 0x04;
+pub const VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT: u32 = 0x08;
 pub const VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT: u32 = 0x10;
 pub const VK_IMAGE_CREATE_DISJOINT_BIT: u32 = 0x200;
 pub const VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT: u32 = 0x01;
@@ -233,6 +235,7 @@ pub const VK_IMAGE_USAGE_SAMPLED_BIT: u32 = 0x04;
 pub const VK_IMAGE_USAGE_STORAGE_BIT: u32 = 0x08;
 pub const VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: u32 = 0x10;
 pub const VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT: u32 = 0x20;
+pub const VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT: u32 = 0x40;
 pub const VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT: u32 = 0x80;
 pub const VK_IMAGE_TILING_OPTIMAL: u32 = 0;
 pub const VK_IMAGE_TILING_LINEAR: u32 = 1;
@@ -1453,7 +1456,7 @@ pub struct VkPipelineMultisampleStateCreateInfo {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct VkStencilOpState {
     pub fail_op: u32,
     pub pass_op: u32,
