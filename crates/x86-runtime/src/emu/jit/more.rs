@@ -1818,7 +1818,7 @@ impl Tr<'_> {
                 }
                 self.fs.host = la & FNZCV;
                 self.fs.src = Src::Sub;
-                if rep_mode != 0 {
+                if rep_mode != 0 && !hw_range_enabled() {
                     self.flush_flags(la);
                 }
             }
@@ -1848,7 +1848,7 @@ impl Tr<'_> {
                 }
                 self.fs.host = la & FNZCV;
                 self.fs.src = Src::Sub;
-                if rep_mode != 0 {
+                if rep_mode != 0 && !hw_range_enabled() {
                     self.flush_flags(la);
                 }
             }
@@ -1862,6 +1862,9 @@ impl Tr<'_> {
                 let br = self.a.bcond(cont_cond);
                 self.a.patch(br, loop_top);
                 self.a.bind(done_rcx);
+                if hw_range_enabled() {
+                    self.flush_flags(la);
+                }
             } else {
                 let br = self.a.cbnz(true, g(1));
                 self.a.patch(br, loop_top);
@@ -2399,6 +2402,7 @@ impl Tr<'_> {
             }
             16 => {
                 // cmpxchg8b [mem]
+                let compact = self.opt & OPT_ATOMIC != 0;
                 self.a.ubfm(true, T0, g(0), 0, 31);
                 self.a.lsl_i(true, T1, g(2), 32);
                 self.a.logic_rr(true, 1, T0, T0, T1, 0, 0); // expected = edx:eax
@@ -2418,15 +2422,23 @@ impl Tr<'_> {
                     self.a.str(64, T1, XA, 0);
                     self.a.bind(no_store);
                     self.a.stlr(32, ZR, XS);
+                    if compact {
+                        self.a.dmb_ish();
+                    }
                     self.a.bind(done);
                 }
-                self.a.dmb_ish();
+                if !compact {
+                    self.a.dmb_ish();
+                }
                 self.a.logic_rr(true, 2, T3, T2, T0, 0, 0);
                 let mismatch = self.a.cbnz(true, T3);
                 self.a.movz(false, T4, 1, 0);
                 self.a.str(8, T4, XCPU, OFF_ZF);
                 let after = self.a.b();
                 self.a.bind(mismatch);
+                if compact {
+                    self.a.dmb_ish();
+                }
                 self.a.mov_rr(false, g(0), T2);
                 self.a.lsr_i(true, g(2), T2, 32);
                 self.set_lb(0, 32);
@@ -2438,6 +2450,7 @@ impl Tr<'_> {
             }
             _ => {
                 // cmpxchg16b [mem]
+                let compact = self.opt & OPT_ATOMIC != 0;
                 let cross = self.emit_cross16_branch(op, 16, false);
                 self.a.mov_rr(true, T0, g(0));
                 self.a.mov_rr(true, T1, g(2));
@@ -2458,9 +2471,14 @@ impl Tr<'_> {
                     self.a.str(64, g(1), XA, 8);
                     self.a.bind(no_store);
                     self.a.stlr(32, ZR, XS);
+                    if compact {
+                        self.a.dmb_ish();
+                    }
                     self.a.bind(done);
                 }
-                self.a.dmb_ish();
+                if !compact {
+                    self.a.dmb_ish();
+                }
                 self.a.logic_rr(true, 2, T2, T0, g(0), 0, 0);
                 self.a.logic_rr(true, 2, T3, T1, g(2), 0, 0);
                 self.a.logic_rr(true, 1, T2, T2, T3, 0, 0);
@@ -2469,6 +2487,9 @@ impl Tr<'_> {
                 self.a.str(8, T4, XCPU, OFF_ZF);
                 let after = self.a.b();
                 self.a.bind(mismatch);
+                if compact {
+                    self.a.dmb_ish();
+                }
                 self.a.mov_rr(true, g(0), T0);
                 self.a.mov_rr(true, g(2), T1);
                 self.set_lb(0, 64);

@@ -160,6 +160,13 @@ pub fn enable_bridge_counters() {
     BRIDGE_COUNTERS_ENABLED.store(true, Ordering::Release);
 }
 
+/// True when guest↔host bridge call counting has been enabled.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub(super) fn bridge_counters_enabled() -> bool {
+    BRIDGE_COUNTERS_ENABLED.load(Ordering::Relaxed)
+}
+
 /// Record cached plain-host / inline fast-thunk calls drained from `Cpu::jx.plain_call_hits`.
 #[inline]
 pub(super) fn record_stub_plain_hits(n: u64) {
@@ -1077,17 +1084,9 @@ unsafe fn invoke_plain_leaf(cpu: &mut Cpu, spec: PlainLeafSpec, args_rsp: u64) -
         return false;
     }
     let r = args_rsp as usize;
-    let gpr = [
-        cpu.gpr[1],
-        cpu.gpr[2],
-        cpu.gpr[8],
-        cpu.gpr[9],
-        rd::<u64>(r + 0x20),
-        rd::<u64>(r + 0x28),
-        rd::<u64>(r + 0x30),
-        rd::<u64>(r + 0x38),
-    ];
-    let _fpcr = ClearFpcrGuard::enter();
+    let [s4, s5, s6, s7] = core::ptr::read_unaligned((r + 0x20) as *const [u64; 4]);
+    let gpr = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9], s4, s5, s6, s7];
+    let _fpcr = spec.needs_xmm.then(ClearFpcrGuard::enter);
     let (rax, q0) = if !spec.needs_stack {
         if !spec.needs_xmm {
             (plain_call_int8(spec.host_fn, &gpr), 0u128)
@@ -1096,16 +1095,7 @@ unsafe fn invoke_plain_leaf(cpu: &mut Cpu, spec: PlainLeafSpec, args_rsp: u64) -
             plain_call_xmm8(spec.host_fn, &gpr, &xmm)
         }
     } else {
-        let s_extra = [
-            rd::<u64>(r + 0x40),
-            rd::<u64>(r + 0x48),
-            rd::<u64>(r + 0x50),
-            rd::<u64>(r + 0x58),
-            rd::<u64>(r + 0x60),
-            rd::<u64>(r + 0x68),
-            rd::<u64>(r + 0x70),
-            rd::<u64>(r + 0x78),
-        ];
+        let s_extra = core::ptr::read_unaligned((r + 0x40) as *const [u64; 8]);
         let xmm = if spec.needs_xmm {
             [cpu.xmm[0], cpu.xmm[1], cpu.xmm[2], cpu.xmm[3]]
         } else {

@@ -2938,6 +2938,7 @@ pub fn module_mapped(name: &str, base: usize, size: usize) {
             existing.phash = None;
             existing.fingerprint = fingerprint;
             existing.exec = exec;
+            super::callbacks::invalidate_runtime_callback_cache();
             return;
         }
         v.push(Mapped {
@@ -2949,6 +2950,7 @@ pub fn module_mapped(name: &str, base: usize, size: usize) {
             fingerprint,
             exec,
         });
+        super::callbacks::invalidate_runtime_callback_cache();
     }
 }
 

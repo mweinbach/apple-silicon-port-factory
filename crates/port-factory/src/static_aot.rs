@@ -25,6 +25,44 @@ const LOW_WINDOWS_EXE_BASE_LIMIT: u64 = 0x1_8000_0000;
 /// `validate_static_exe` contract. Fails open (`None`) on read/parse errors so
 /// `port-loader` falls back to its default preferred base.
 pub(crate) fn preferred_macos_exe_base(primary: &Path) -> Option<&'static str> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let file = fs::File::open(primary).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let len = usize::try_from(meta.len()).ok()?;
+        if len == 0 || len > isize::MAX as usize {
+            return None;
+        }
+        // SAFETY: read-only private mapping over an open regular file descriptor; unmapped on drop.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr != libc::MAP_FAILED {
+            struct Unmap(*mut libc::c_void, usize);
+            impl Drop for Unmap {
+                fn drop(&mut self) {
+                    unsafe {
+                        libc::munmap(self.0, self.1);
+                    }
+                }
+            }
+            let _guard = Unmap(ptr, len);
+            let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+            let pe = pe_image::Pe::parse(data).ok()?;
+            return preferred_macos_exe_base_for_pe(&pe);
+        }
+    }
     let data = fs::read(primary).ok()?;
     let pe = pe_image::Pe::parse(&data).ok()?;
     preferred_macos_exe_base_for_pe(&pe)
@@ -44,8 +82,14 @@ fn preferred_macos_exe_base_for_pe(pe: &pe_image::Pe<'_>) -> Option<&'static str
     {
         return None;
     }
-    let relocs = pe.relocations().ok()?;
-    if !relocs.is_empty() && relocs.iter().all(|r| r.kind == IMAGE_REL_BASED_DIR64) {
+    let mut saw_any = false;
+    let all_dir64 = pe
+        .try_for_each_relocation(|r| {
+            saw_any = true;
+            r.kind == IMAGE_REL_BASED_DIR64
+        })
+        .ok()?;
+    if saw_any && all_dir64 {
         Some(HIGH_MACOS_EXE_BASE)
     } else {
         None

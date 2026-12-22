@@ -25,7 +25,26 @@ impl HostFeatures {
     }
 
     pub fn can_run(self, knobs: u64) -> bool {
-        self.has((knobs >> 19) as u8)
+        #[cfg(target_arch = "aarch64")]
+        let frintts_ok = ((knobs >> 38) & 1) == 0 || has_frintts();
+        #[cfg(not(target_arch = "aarch64"))]
+        let frintts_ok = ((knobs >> 38) & 1) == 0;
+        self.has((knobs >> 19) as u8) && frintts_ok
+    }
+}
+
+/// `FEAT_FRINTTS` (ARMv8.5-A; mandatory on Apple Silicon M1+/A14+).
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub(super) fn has_frintts() -> bool {
+    #[cfg(target_vendor = "apple")]
+    {
+        static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HAS.get_or_init(|| super::tsc::darwin_feature(c"hw.optional.arm.FEAT_FRINTTS"))
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        false
     }
 }
 

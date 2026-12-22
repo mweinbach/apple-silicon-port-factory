@@ -160,6 +160,7 @@ pub fn enable_bundled_child_aot() {
 pub fn set_disk_aot_disabled(disabled: bool) {
     if disabled {
         DISK_AOT_DISABLED.store(true, Ordering::Release);
+        callbacks::invalidate_runtime_callback_cache();
     }
 }
 

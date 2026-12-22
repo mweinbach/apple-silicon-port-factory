@@ -39,11 +39,27 @@ impl Asm {
     pub(super) fn s_fmadd(&mut self, is_f64: bool, vd: u32, vn: u32, vm: u32, va: u32) {
         self.emit(0x1F00_0000 | (is_f64 as u32) << 22 | vm << 16 | va << 10 | vn << 5 | vd);
     }
+    /// Scalar `fmsub`: `va - vn * vm` (x86 `vfnmadd`).
+    pub(super) fn s_fmsub(&mut self, is_f64: bool, vd: u32, vn: u32, vm: u32, va: u32) {
+        self.emit(0x1F00_8000 | (is_f64 as u32) << 22 | vm << 16 | va << 10 | vn << 5 | vd);
+    }
+    /// Scalar `fnmadd`: `-va - vn * vm` (x86 `vfnmsub`).
+    pub(super) fn s_fnmadd(&mut self, is_f64: bool, vd: u32, vn: u32, vm: u32, va: u32) {
+        self.emit(0x1F20_0000 | (is_f64 as u32) << 22 | vm << 16 | va << 10 | vn << 5 | vd);
+    }
+    /// Scalar `fnmsub`: `-va + vn * vm` (x86 `vfmsub`).
+    pub(super) fn s_fnmsub(&mut self, is_f64: bool, vd: u32, vn: u32, vm: u32, va: u32) {
+        self.emit(0x1F20_8000 | (is_f64 as u32) << 22 | vm << 16 | va << 10 | vn << 5 | vd);
+    }
     pub(super) fn v_fneg(&mut self, is_f64: bool, vd: u32, vn: u32) {
         self.emit(0x6EA0_F800 | (is_f64 as u32) << 22 | vn << 5 | vd);
     }
     pub(super) fn v_fmla(&mut self, is_f64: bool, vd: u32, vn: u32, vm: u32) {
         self.emit(0x4E20_CC00 | (is_f64 as u32) << 22 | vm << 16 | vn << 5 | vd);
+    }
+    /// Vector `fmls`: `vd = vd - vn * vm`.
+    pub(super) fn v_fmls(&mut self, is_f64: bool, vd: u32, vn: u32, vm: u32) {
+        self.emit(0x4EA0_CC00 | (is_f64 as u32) << 22 | vm << 16 | vn << 5 | vd);
     }
     pub(super) fn bics_rr(&mut self, x: bool, s: bool, d: u32, n: u32, m: u32) {
         let opc = if s { 3u32 } else { 0 };
@@ -62,6 +78,16 @@ impl Asm {
 
 impl Tr<'_> {
     pub(super) fn emit_cvtpd2dq_lane(&mut self, trunc: bool, vd: u32, vn: u32) {
+        if crate::emu::features::has_frintts() {
+            self.a.v_frint32_ts(true, !trunc, 5, vn);
+            self.a.v_fcvtzs_2d(vd, 5);
+            self.a.v_fcmeq(true, 3, 5, 5);
+            self.a.mov_imm(true, T0, 0xFFFF_FFFF_8000_0000);
+            self.a.v_dup(3, 4, T0);
+            self.a.v_bsl(3, vd, 4);
+            self.a.v_mov(vd, 3);
+            return;
+        }
         // Never alias `src == vd`: `v_fcvtzs_2d(vd, src)` overwrites `vd` with the i64
         // result BEFORE the range checks (`v_fcmgt` / `v_fcmge`) inspect `src`. When
         // `trunc && vd == vn`, copy `vn` to scratch `v5` first so negative inputs (whose
@@ -106,7 +132,8 @@ impl Tr<'_> {
         acc_scratch: bool,
     ) {
         let neg_mul = fop == 2 || fop == 3;
-        let m1_reg = if neg_mul {
+        let use_fmls = self.fast_nan && neg_mul;
+        let m1_reg = if neg_mul && !use_fmls {
             self.a.v_fneg(is_pd, 3, vm1);
             3
         } else {
@@ -115,7 +142,7 @@ impl Tr<'_> {
         let acc_reg = if vd != m1_reg && vd != vm2 {
             self.a.v_mov(vd, vacc);
             vd
-        } else if fop == 0 && vd == vacc {
+        } else if (fop == 0 || (use_fmls && fop == 2)) && vd == vacc {
             vd
         } else if acc_scratch && vacc != m1_reg && vacc != vm2 {
             vacc
@@ -150,7 +177,11 @@ impl Tr<'_> {
             }
             _ => {}
         }
-        self.a.v_fmla(is_pd, acc_reg, m1_reg, vm2);
+        if use_fmls {
+            self.a.v_fmls(is_pd, acc_reg, m1_reg, vm2);
+        } else {
+            self.a.v_fmla(is_pd, acc_reg, m1_reg, vm2);
+        }
         if acc_reg != vd {
             self.a.v_mov(vd, acc_reg);
         }
@@ -188,19 +219,6 @@ impl Tr<'_> {
                 1 => (v2_lo, v1_lo, v3_lo),
                 _ => (v2_lo, v3_lo, v1_lo),
             };
-            let neg_mul = fop == 2 || fop == 3;
-            let m1_reg = if neg_mul {
-                self.a.s_fneg(is_sd, 3, vm1);
-                3
-            } else {
-                vm1
-            };
-            let acc_reg = if fop == 1 || fop == 3 {
-                self.a.s_fneg(is_sd, 5, vacc);
-                5
-            } else {
-                vacc
-            };
             let hi_zero = if is_sd {
                 self.xmm_hi64_zero & (1u16 << d) != 0
             } else {
@@ -211,12 +229,35 @@ impl Tr<'_> {
             } else {
                 (self.xmm_hi32_live[k + 1] & (1u16 << d)) == 0
             };
-            if hi_zero || hi_dead {
-                self.a.s_fmadd(is_sd, xh(d), m1_reg, vm2, acc_reg);
+            let direct = hi_zero || hi_dead;
+            let dst_v = if direct { xh(d) } else { 2 };
+            if self.fast_nan {
+                match fop {
+                    1 => self.a.s_fnmsub(is_sd, dst_v, vm1, vm2, vacc),
+                    2 => self.a.s_fmsub(is_sd, dst_v, vm1, vm2, vacc),
+                    3 => self.a.s_fnmadd(is_sd, dst_v, vm1, vm2, vacc),
+                    _ => self.a.s_fmadd(is_sd, dst_v, vm1, vm2, vacc),
+                }
+            } else {
+                let neg_mul = fop == 2 || fop == 3;
+                let m1_reg = if neg_mul {
+                    self.a.s_fneg(is_sd, 3, vm1);
+                    3
+                } else {
+                    vm1
+                };
+                let acc_reg = if fop == 1 || fop == 3 {
+                    self.a.s_fneg(is_sd, 5, vacc);
+                    5
+                } else {
+                    vacc
+                };
+                self.a.s_fmadd(is_sd, dst_v, m1_reg, vm2, acc_reg);
+            }
+            if direct {
                 self.xdef(d);
                 self.x_mark_hi(d, !is_sd, true);
             } else {
-                self.a.s_fmadd(is_sd, 2, m1_reg, vm2, acc_reg);
                 self.a.v_ins_lane(if is_sd { 3 } else { 2 }, xh(d), 0, 2, 0);
                 self.xdef(d);
             }

@@ -12,7 +12,7 @@
 //! - every host-callable decision (`resolved_host`) recorded as an assumption.
 
 use super::cache::{
-    new_tr, prep_block_with, StubAddrs, TrScratch, MAX_BLOCK_BYTES, RESOLVE_REC, STUBS_BYTES,
+    new_tr, prep_block_with, ResolveRecGuard, StubAddrs, TrScratch, MAX_BLOCK_BYTES, STUBS_BYTES,
 };
 use super::emit::Asm;
 use super::lazy::flaglazy_enabled;
@@ -94,9 +94,9 @@ unsafe fn emit_static_stubs_inner(
     want_stubs: &AotStubOffs,
 ) -> Result<(AotStubOffs, Option<usize>, usize), String> {
     let want_ras = (want_stubs[6] != u32::MAX).then_some(want_stubs[6] as usize);
-    // Try standard production stub flags (`count_plain_hits = true`) first, then
-    // `AW2_JIT_STATS=1` and legacy no-plain-count variants for older `.aot` files.
-    let candidates: [(bool, bool); 4] = [(false, true), (true, true), (false, false), (true, false)];
+    // Try default no-plain-count stubs first, then legacy `count_plain_hits = true` and
+    // `AW2_JIT_STATS=1` variants for bridge-counter builds and older `.aot` files.
+    let candidates: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
     let mut last_got = AotStubOffs::default();
     for &(count_probe, count_plain) in &candidates {
         core::ptr::write_bytes(buf, 0, STUBS_BYTES / 4);
@@ -288,9 +288,9 @@ unsafe fn aot_translate_inner(
     if mem::in_jit(to_mapped_addr(ip)) {
         return None;
     }
-    RESOLVE_REC.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let rec = ResolveRecGuard::enter();
     let r = aot_translate_rec(bc, ip, vaddr, vbase, offs, scratch, tr_scratch, record_spans);
-    let assume = RESOLVE_REC.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    let assume = rec.finish();
     r.map(|(mut b, spans)| {
         b.assume = assume;
         (b, spans)
@@ -400,7 +400,7 @@ unsafe fn aot_translate_rec(
 /// Codegen knob vector for the AOT key: every input of the translation / `emit_stubs`
 /// that is not guest memory or host-callable state (those are hashed / assumed).
 pub(in crate::emu) fn aot_knob_bits() -> u64 {
-    let bits: [(u32, u64); 27] = [
+    let bits: [(u32, u64); 28] = [
         (0, ras_enabled() as u64),
         (1, flags_dead_mask() as u64), // 2 bits
         (3, ro_plain_enabled() as u64),
@@ -427,7 +427,8 @@ pub(in crate::emu) fn aot_knob_bits() -> u64 {
         (34, budget_light_enabled() as u64),
         (35, hw_range_enabled() as u64),
         (36, 1u64), // codegen rev 4: XBUD bit-0 ymm_dirty, batched push/pop/ret, JccPair, x_shuf_rr, xmm_hi_live, XA cache, hot/cold split
-        (37, 3u64), // codegen rev 7 (bits 37..38): shared timestamp conversion stubs
+        (37, 1u64), // codegen rev 8: shared timestamp conversion stubs
+        (38, u64::from(crate::emu::features::has_frintts())),
     ];
     let low = bits.iter().fold(0u64, |k, &(b, v)| k | (v << b));
     debug_assert_eq!(low >> 39, 0, "aot_knob_bits low bitfields overflowed bit 38");

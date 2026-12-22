@@ -685,11 +685,13 @@ impl Tr<'_> {
                         self.a.v_fcmgt(is_pd, dst, vb, va);
                     }
                     self.a.v_bsl(dst, va, vb);
-                    self.flush_minmax_result(dst, is_pd);
                     if dst != vd {
                         self.a.v_mov(vd, dst);
                     }
                 }
+                // `vd_lo` (>= 16) and `vd_hi` (8..=15 or 5) are disjoint from `va_hi`/`vb_hi`
+                // and `flush_denorm_lanes` scratch `v3`/`v4`, so one MXCSR.DAZ check serves both.
+                self.flush_minmax_results(vd_lo, Some(vd_hi), is_pd);
             }
             _ => {
                 let aop = if is_pd { sub - 18 } else { sub - 12 };
@@ -1893,31 +1895,48 @@ impl Tr<'_> {
                 self.a.ldr_v(bits, 0, XCPU, xoff(s));
                 0
             }
+        } else if self.scalar_fp_mem_op(k, true, 0, op, bits) {
+            0
         } else {
             self.load_op(k, T0, op, bits);
             self.a.fmov_gf(is_sd, 0, T0);
             0
         };
-        let src = if is_sd {
-            src
-        } else {
-            self.a.fcvt_d_s(0, src);
-            0
-        };
-        if trunc {
-            self.a.frintz_d(0, src);
-        } else {
-            self.a.s_frint(true, 4, 0, src);
-        }
         let x = w == 64;
-        self.a.fcvtzs_d(x, T0, 0);
-        let limit = if x { 0x43E0_0000_0000_0000u64 } else { 0x41E0_0000_0000_0000u64 };
-        self.a.mov_imm(true, T1, limit);
-        self.a.fmov_gf(true, 1, T1);
-        self.a.fcmp(true, 0, 1);
         let indef = if x { 0x8000_0000_0000_0000u64 } else { 0x8000_0000u64 };
-        self.a.mov_imm(x, T2, indef);
-        self.a.csel(x, T0, T2, T0, HS);
+        if crate::emu::features::has_frintts() {
+            // `frint{32,64}{z,x}` maps all out-of-range finite inputs and ±inf to `-2^(w-1)`
+            // directly, while preserving NaN (which `fcvtzs` turns into 0, fixed below via `vs`).
+            self.a.s_frint_ts(is_sd, x, !trunc, 0, src);
+            if is_sd {
+                self.a.fcvtzs_d(x, T0, 0);
+            } else {
+                self.a.fcvtzs_s(x, T0, 0);
+            }
+            self.a.fcmp(is_sd, 0, 0);
+            self.a.mov_imm(x, T2, indef);
+            self.a.csel(x, T0, T2, T0, VS);
+        } else {
+            let src = if is_sd {
+                src
+            } else {
+                self.a.fcvt_d_s(0, src);
+                0
+            };
+            let rsrc = if trunc {
+                src
+            } else {
+                self.a.s_frint(true, 4, 0, src);
+                0
+            };
+            self.a.fcvtzs_d(x, T0, rsrc);
+            let limit = if x { 0x43E0_0000_0000_0000u64 } else { 0x41E0_0000_0000_0000u64 };
+            self.a.mov_imm(true, T1, limit);
+            self.a.fmov_gf(true, 1, T1);
+            self.a.fcmp(true, rsrc, 1);
+            self.a.mov_imm(x, T2, indef);
+            self.a.csel(x, T0, T2, T0, HS);
+        }
         self.wr_gpr(op.r0, w, T0);
     }
 

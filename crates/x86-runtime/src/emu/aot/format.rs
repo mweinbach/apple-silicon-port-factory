@@ -1999,7 +1999,7 @@ fn read_or_mmap_file(path: &Path) -> Option<AotBytes> {
             };
             if ptr != win32_rt::libc::MAP_FAILED {
                 unsafe {
-                    win32_rt::libc::madvise(ptr, len, win32_rt::libc::MADV_SEQUENTIAL);
+                    win32_rt::libc::madvise(ptr, len, win32_rt::libc::MADV_WILLNEED);
                 }
                 return Some(AotBytes::Mmap { ptr: ptr as *const u8, len });
             }

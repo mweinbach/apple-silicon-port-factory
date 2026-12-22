@@ -67,7 +67,7 @@ mod tests {
         code[4..9].copy_from_slice(&[0x83, 0xe9, 1, 0x75, 0xf7]);
         let start = code.as_ptr() as usize;
         let root = start as u64;
-        RESOLVE_REC.with(|r| *r.borrow_mut() = Some(Vec::new()));
+        let rec = crate::emu::jit::cache::ResolveRecGuard::enter();
         // SAFETY: all trial text ranges are slices of the live array above.
         let mut read =
             |size| unsafe { successor(&mut *cache, root, root + 4, &[(start, start + size)]) };
@@ -77,7 +77,7 @@ mod tests {
         let block = read(9).unwrap();
         assert_eq!(block.k, 2);
         assert!(matches!(block.term, Term::Jcc { cc: 6, target, .. } if target == root));
-        let deps = RESOLVE_REC.with(|r| r.borrow_mut().take().unwrap());
+        let deps = rec.finish();
         assert_eq!(deps, [(root + 4, false)]);
     }
 }

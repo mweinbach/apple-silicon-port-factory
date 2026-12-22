@@ -6,8 +6,8 @@ use super::emit::Asm;
 use super::lazy::{flaglazy_enabled, succ_lb_kill, Edges, FLAGLAZY_DEPTH, PF_NONE};
 use super::stubs::{emit_stubs, plaincall_enabled};
 use super::translate::{
-    classify, op_flags, supported, AtomicCold, FlagState, Grp, IcCold, SideExit, SlowMem, Src,
-    SysCold, Term, Tr,
+    classify, op_flags, supported, AtomicCold, DenormCold, FlagState, Grp, IcCold, SideExit,
+    SlowMem, Src, SysCold, Term, Tr,
 };
 use super::x87::X87Cold;
 use super::xmm::{fast_nan_enabled, retlit_enabled, xmm_pin_enabled, xmmreg_enabled, ColdNan};
@@ -331,13 +331,13 @@ pub(in crate::emu) unsafe fn patch_lse2_unaligned(pc: usize, insn: u32) -> bool 
         }
         let hi = r.code_hi.load(Ordering::Relaxed);
         let lo = r.code_lo.load(Ordering::Relaxed);
+        if hi == 0 || pc < lo || pc >= hi {
+            continue;
+        }
         let slab_end = r.slab_end.load(Ordering::Relaxed);
         fence(Ordering::SeqCst);
         let s2 = r.seq.load(Ordering::Relaxed);
-        if s1 != s2 || hi == 0 {
-            continue;
-        }
-        if pc >= lo && pc < hi {
+        if s1 == s2 {
             found = Some((r, s1, slab_end));
             break;
         }
@@ -707,6 +707,10 @@ pub(in crate::emu) struct JitCache {
     aot_epoch: u32,
     /// Slot index in [`LSE2_REGIONS`] for this cache's unaligned-LSE2 patch slab.
     pub(super) lse2_slot: Option<usize>,
+    /// Cached per-thread TLS addresses (`JitCache` is `!Send`, pinned to one thread).
+    tls_x87_state: usize,
+    tls_avx512_state: usize,
+    tls_x87_cw: usize,
     /// Reusable per-thread translation scratch buffers + `iced_x86::InstructionInfoFactory`.
     tr_scratch: TrScratch,
 }
@@ -802,6 +806,9 @@ impl JitCache {
             compile_ns: 0,
             aot_epoch: 0,
             lse2_slot: None,
+            tls_x87_state: 0,
+            tls_avx512_state: 0,
+            tls_x87_cw: 0,
             tr_scratch: TrScratch::new(),
         }
     }
@@ -1474,12 +1481,17 @@ impl JitCache {
         cpu.jx.mul = JMUL;
         cpu.jx.codegen = mem::code_gen_ptr();
         cpu.jx.atomic_locks = crate::emu::cpu::atomic_locks_ptr();
-        cpu.jx.x87_state = crate::emu::x87::x87_state_ptr();
+        if self.tls_x87_state == 0 {
+            self.tls_x87_state = crate::emu::x87::x87_state_ptr();
+            self.tls_avx512_state = crate::emu::avx512::avx512_state_ptr();
+            self.tls_x87_cw = crate::emu::regfile_ext::x87_cw_ptr();
+        }
+        cpu.jx.x87_state = self.tls_x87_state;
         cpu.jx.x87_helpers = crate::emu::x87::x87_helpers_ptr();
-        cpu.jx.avx512_state = crate::emu::avx512::avx512_state_ptr();
+        cpu.jx.avx512_state = self.tls_avx512_state;
         cpu.jx.avx512_helper = crate::emu::avx512::avx512_helper_ptr();
         cpu.jx.sys_helpers = crate::emu::cpu::sys_helpers_ptr();
-        cpu.jx.x87_cw = crate::emu::regfile_ext::x87_cw_ptr();
+        cpu.jx.x87_cw = self.tls_x87_cw;
         if cpu.jx.teb == 0 {
             cpu.jx.teb = crate::exe::teb_self() as u64;
         }
@@ -1599,12 +1611,17 @@ impl JitCache {
         cpu.jx.mul = JMUL;
         cpu.jx.codegen = mem::code_gen_ptr();
         cpu.jx.atomic_locks = crate::emu::cpu::atomic_locks_ptr();
-        cpu.jx.x87_state = crate::emu::x87::x87_state_ptr();
+        if self.tls_x87_state == 0 {
+            self.tls_x87_state = crate::emu::x87::x87_state_ptr();
+            self.tls_avx512_state = crate::emu::avx512::avx512_state_ptr();
+            self.tls_x87_cw = crate::emu::regfile_ext::x87_cw_ptr();
+        }
+        cpu.jx.x87_state = self.tls_x87_state;
         cpu.jx.x87_helpers = crate::emu::x87::x87_helpers_ptr();
-        cpu.jx.avx512_state = crate::emu::avx512::avx512_state_ptr();
+        cpu.jx.avx512_state = self.tls_avx512_state;
         cpu.jx.avx512_helper = crate::emu::avx512::avx512_helper_ptr();
         cpu.jx.sys_helpers = crate::emu::cpu::sys_helpers_ptr();
-        cpu.jx.x87_cw = crate::emu::regfile_ext::x87_cw_ptr();
+        cpu.jx.x87_cw = self.tls_x87_cw;
         if cpu.jx.teb == 0 {
             cpu.jx.teb = crate::exe::teb_self() as u64;
         }
@@ -1882,16 +1899,19 @@ impl JitCache {
         if let Some(code) = self.install_aot(ip) {
             return Some(code);
         }
-        let t0 = std::time::Instant::now();
+        let detail = crate::emu::aot_strict::translated_accounting_enabled();
+        let t0 = detail.then(std::time::Instant::now);
         let r = self.translate_jit(ip, bc);
-        let ns = t0.elapsed().as_nanos() as u64;
-        self.compile_ns += ns;
+        let ns = t0.map_or(0, |t| t.elapsed().as_nanos() as u64);
+        if detail {
+            self.compile_ns += ns;
+        }
         if r.is_some() {
             let reason = if !crate::emu::aot::active() {
                 "aot_disabled"
             } else if mem::in_jit(to_mapped_addr(ip)) {
                 "smc_or_dyn_code"
-            } else if crate::emu::aot::was_killed_at(ip) {
+            } else if detail && crate::emu::aot::was_killed_at(ip) {
                 "revalidation_dead"
             } else {
                 "aot_miss"
@@ -1974,11 +1994,9 @@ impl JitCache {
             match self.linkable(target) {
                 Some(tc) if b_reach(site, tc) => {
                     write_b(site, tc);
-                    patched.push(site);
                     if let Some(cs) = cond_site {
                         if cond_reach(cs, tc) {
                             write_cond(cs, tc);
-                            patched.push(cs);
                         }
                     }
                     self.linked_incoming.entry(target).or_default().push(link);
@@ -1989,11 +2007,9 @@ impl JitCache {
                 Some(tc) => {
                     if let Some(isl) = self.far_island(tc) {
                         write_b(site, isl);
-                        patched.push(site);
                         if let Some(cs) = cond_site {
                             if cond_reach(cs, isl) {
                                 write_cond(cs, isl);
-                                patched.push(cs);
                             }
                         }
                         self.linked_incoming.entry(target).or_default().push(link);
@@ -2319,6 +2335,7 @@ pub(in crate::emu) struct TrScratch {
     pub(super) atomic_colds: Vec<AtomicCold>,
     pub(super) ic_colds: Vec<IcCold>,
     pub(super) cold: Vec<ColdNan>,
+    pub(super) denorm_colds: Vec<DenormCold>,
     pub(super) x87_colds: Vec<X87Cold>,
     pub(super) x87_tramp_calls: Vec<usize>,
     pub(super) avx512_tramp_calls: Vec<usize>,
@@ -2349,6 +2366,7 @@ impl TrScratch {
             atomic_colds: Vec::new(),
             ic_colds: Vec::new(),
             cold: Vec::new(),
+            denorm_colds: Vec::new(),
             x87_colds: Vec::new(),
             x87_tramp_calls: Vec::new(),
             avx512_tramp_calls: Vec::new(),
@@ -2386,6 +2404,7 @@ pub(super) fn new_tr<'a>(
     let mut atomic_colds = core::mem::take(&mut sc.atomic_colds);
     let mut ic_colds = core::mem::take(&mut sc.ic_colds);
     let mut cold = core::mem::take(&mut sc.cold);
+    let mut denorm_colds = core::mem::take(&mut sc.denorm_colds);
     let mut x87_colds = core::mem::take(&mut sc.x87_colds);
     let mut x87_tramp_calls = core::mem::take(&mut sc.x87_tramp_calls);
     let mut avx512_tramp_calls = core::mem::take(&mut sc.avx512_tramp_calls);
@@ -2406,6 +2425,7 @@ pub(super) fn new_tr<'a>(
     atomic_colds.clear();
     ic_colds.clear();
     cold.clear();
+    denorm_colds.clear();
     x87_colds.clear();
     x87_tramp_calls.clear();
     avx512_tramp_calls.clear();
@@ -2503,6 +2523,7 @@ pub(super) fn new_tr<'a>(
         xv: if xmm_pin_enabled() { 0xFFFF } else { 0 },
         xd: 0,
         cold,
+        denorm_colds,
         x87_top_known: None,
         x87_top_dirty: false,
         x87_sw_top_dirty: false,
@@ -2563,6 +2584,31 @@ pub(in crate::emu) unsafe fn test_translate_live_words(
     Some(buf[..main].to_vec())
 }
 
+/// Number of threads currently recording `RESOLVE_REC` assumptions during AOT builds.
+static RESOLVE_REC_ACTIVE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Panic-safe guard enabling per-thread [`RESOLVE_REC`] assumption recording.
+pub(super) struct ResolveRecGuard;
+
+impl ResolveRecGuard {
+    pub(super) fn enter() -> Self {
+        RESOLVE_REC_ACTIVE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        RESOLVE_REC.with(|r| *r.borrow_mut() = Some(Vec::new()));
+        Self
+    }
+
+    pub(super) fn finish(self) -> Vec<(u64, bool)> {
+        RESOLVE_REC.with(|r| r.borrow_mut().take()).unwrap_or_default()
+    }
+}
+
+impl Drop for ResolveRecGuard {
+    fn drop(&mut self) {
+        RESOLVE_REC.with(|r| *r.borrow_mut() = None);
+        RESOLVE_REC_ACTIVE.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 std::thread_local! {
     /// AOT builds: host-callable decisions consulted while translating the current block
     /// (`(va, host)`), recorded as the block's assumptions; None = not recording.
@@ -2607,13 +2653,15 @@ pub(super) unsafe fn resolved_host(bc: *mut BlockCache, ip: u64) -> bool {
         || crate::emu::is_routed_dll_stack_pos(ip)
         || crate::emu::is_routed_regfile(ip)
         || crate::emu::is_routed_dll_stub(ip);
-    RESOLVE_REC.with(|r| {
-        if let Some(v) = r.borrow_mut().as_mut() {
-            if !v.iter().any(|&(a, _)| a == ip) {
-                v.push((ip, h));
+    if RESOLVE_REC_ACTIVE.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        RESOLVE_REC.with(|r| {
+            if let Some(v) = r.borrow_mut().as_mut() {
+                if !v.iter().any(|&(a, _)| a == ip) {
+                    v.push((ip, h));
+                }
             }
-        }
-    });
+        });
+    }
     h
 }
 

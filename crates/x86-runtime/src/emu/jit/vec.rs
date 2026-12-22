@@ -85,6 +85,12 @@ impl Asm {
     pub(super) fn v_zero(&mut self, vd: u32) {
         self.v_eor(vd, vd, vd);
     }
+    /// `movi vd.16b, #imm8` (replicates `imm8` across all 16 byte lanes).
+    pub(super) fn v_movi_16b(&mut self, vd: u32, imm8: u8) {
+        let abc = ((imm8 >> 5) & 7) as u32;
+        let defgh = (imm8 & 0x1F) as u32;
+        self.emit(0x4F00_E400 | abc << 16 | defgh << 5 | vd);
+    }
     pub(super) fn zero128(&mut self, base: u32, off: u32) {
         if off % 8 == 0 && off <= 504 {
             self.stp_x(ZR, ZR, base, off as i32);
@@ -266,6 +272,10 @@ impl Asm {
     }
     pub(super) fn v_fcvtzs_4s(&mut self, vd: u32, vn: u32) {
         self.emit(0x4EA1_B800 | vn << 5 | vd);
+    }
+    /// Vector `frint32{z,x}` (`.4s` when `!is_f64`, `.2d` when `is_f64`; `FEAT_FRINTTS`).
+    pub(super) fn v_frint32_ts(&mut self, is_f64: bool, is_x: bool, vd: u32, vn: u32) {
+        self.emit(0x4E21_E800 | (is_x as u32) << 29 | (is_f64 as u32) << 22 | vn << 5 | vd);
     }
 }
 
@@ -590,8 +600,7 @@ impl Tr<'_> {
             }
             VS_PSHUFB => {
                 // Keep bit 7 (so negative indices stay >= 16 -> TBL zeroes them) and low 4 bits.
-                self.a.mov_imm(true, T0, 0x8F8F_8F8F_8F8F_8F8Fu64);
-                self.a.v_dup(3, 2, T0);
+                self.a.v_movi_16b(2, 0x8F);
                 self.a.v_and(2, 1, 2);
                 self.a.v_tbl1(0, 0, 2);
             }
@@ -1031,11 +1040,51 @@ impl Tr<'_> {
     }
 
     pub(super) fn flush_minmax_result(&mut self, reg: u32, double: bool) {
+        self.flush_minmax_results(reg, None, double);
+    }
+
+    pub(super) fn flush_minmax_results(&mut self, reg: u32, reg2: Option<u32>, double: bool) {
         self.a.ldr(32, T0, XCPU, OFF_MXCSR);
-        self.a.ubfx(T0, T0, 6, 1);
-        let keep = self.a.cbz(false, T0);
-        self.flush_denorm_lanes(reg, double);
-        self.a.bind(keep);
+        if self.a.pos < 4096 {
+            let fix = self.a.tbnz(T0, 6);
+            self.denorm_colds.push(super::translate::DenormCold {
+                fix,
+                back: self.a.pos,
+                reg,
+                reg2,
+                double,
+            });
+        } else {
+            let keep = self.a.tbz(T0, 6);
+            self.flush_denorm_lanes(reg, double);
+            if let Some(r2) = reg2 {
+                self.flush_denorm_lanes(r2, double);
+            }
+            self.a.bind(keep);
+        }
+    }
+
+    /// Out-of-line `MXCSR.DAZ` denormal-flush tails for `min`/`max` results.
+    pub(super) fn emit_denorm_colds(&mut self, main: usize) {
+        let mut colds = core::mem::take(&mut self.denorm_colds);
+        for c in &colds {
+            let start = self.a.pos;
+            if start.saturating_sub(c.fix) >= 8192 {
+                self.a.overflow = true;
+                break;
+            }
+            self.a.bind(c.fix);
+            self.flush_denorm_lanes(c.reg, c.double);
+            if let Some(r2) = c.reg2 {
+                self.flush_denorm_lanes(r2, c.double);
+            }
+            let here = self.a.pos;
+            self.a.b();
+            self.a.patch(here, c.back);
+            self.record_fallback_span(main, start, Some(c.fix));
+        }
+        colds.clear();
+        self.denorm_colds = colds;
     }
 
     /// Emit one 128-bit lane of `K_VFP_*` on `(v0 = a, v1 = b) -> v0`.
@@ -1149,20 +1198,30 @@ impl Tr<'_> {
                 self.a.v_scvtf_4s(0, 1);
             }
             VF_CVTTPS2DQ | VF_CVTPS2DQ => {
-                let src = if sub == VF_CVTTPS2DQ {
-                    1
+                if crate::emu::features::has_frintts() {
+                    self.a.v_frint32_ts(false, sub == VF_CVTPS2DQ, 5, 1);
+                    self.a.v_fcvtzs_4s(0, 5);
+                    self.a.v_fcmeq(false, 3, 5, 5); // all-1s except NaN lanes
+                    self.a.mov_imm(false, T0, 0x8000_0000);
+                    self.a.v_dup(2, 4, T0);
+                    self.a.v_bsl(3, 0, 4);
+                    self.a.v_mov(0, 3);
                 } else {
-                    self.a.v_frint(false, 4, 5, 1);
-                    5
-                };
-                self.a.v_fcvtzs_4s(0, src);
-                self.a.mov_imm(false, T0, 0x4F00_0000); // 2147483648.0f32
-                self.a.v_dup(2, 2, T0);
-                self.a.v_fcmgt(false, 3, 2, src); // 1s where src < 2^31 (ordered)
-                self.a.mov_imm(false, T0, 0x8000_0000);
-                self.a.v_dup(2, 4, T0);
-                self.a.v_bsl(3, 0, 4);
-                self.a.v_mov(0, 3);
+                    let src = if sub == VF_CVTTPS2DQ {
+                        1
+                    } else {
+                        self.a.v_frint(false, 4, 5, 1);
+                        5
+                    };
+                    self.a.v_fcvtzs_4s(0, src);
+                    self.a.mov_imm(false, T0, 0x4F00_0000); // 2147483648.0f32
+                    self.a.v_dup(2, 2, T0);
+                    self.a.v_fcmgt(false, 3, 2, src); // 1s where src < 2^31 (ordered)
+                    self.a.mov_imm(false, T0, 0x8000_0000);
+                    self.a.v_dup(2, 4, T0);
+                    self.a.v_bsl(3, 0, 4);
+                    self.a.v_mov(0, 3);
+                }
             }
             VF_RCPSS => {
                 self.flush_denorm_lanes(1, false);
@@ -1223,14 +1282,19 @@ impl Tr<'_> {
             }
             VF_HADDPS | VF_HSUBPS | VF_HADDPD | VF_HSUBPD => {
                 let is_pd = matches!(sub, VF_HADDPD | VF_HSUBPD);
-                let sz = if is_pd { 3 } else { 2 };
-                let aop = if matches!(sub, VF_HADDPS | VF_HADDPD) { 0 } else { 1 };
-                self.a.v_uzp1(sz, 4, 0, 1); // l = even elements of a:b
-                self.a.v_uzp2(sz, 1, 0, 1); // r = odd elements of a:b
-                self.a.v_mov(0, 4);
-                self.a.v_farith(is_pd, aop, 2, 0, 1);
-                self.emit_vnan_check_fix(is_pd, false);
-                self.a.v_mov(0, 2);
+                let is_add = matches!(sub, VF_HADDPS | VF_HADDPD);
+                if self.fast_nan && is_add {
+                    self.a.v_faddp(is_pd, 0, 0, 1);
+                } else {
+                    let sz = if is_pd { 3 } else { 2 };
+                    let aop = if is_add { 0 } else { 1 };
+                    self.a.v_uzp1(sz, 4, 0, 1); // l = even elements of a:b
+                    self.a.v_uzp2(sz, 1, 0, 1); // r = odd elements of a:b
+                    self.a.v_mov(0, 4);
+                    self.a.v_farith(is_pd, aop, 2, 0, 1);
+                    self.emit_vnan_check_fix(is_pd, false);
+                    self.a.v_mov(0, 2);
+                }
             }
             VF_ROUNDSS | VF_ROUNDSD => {
                 let is_sd = sub == VF_ROUNDSD;
@@ -1262,26 +1326,28 @@ impl Tr<'_> {
                 self.a.v_mov(0, 2);
             }
             VF_DPPS => {
-                let mut m_in_lo = 0u64;
-                let mut m_in_hi = 0u64;
-                if imm8 & 0x10 != 0 {
-                    m_in_lo |= 0xFFFF_FFFF;
+                if imm8 & 0xF0 != 0xF0 {
+                    let mut m_in_lo = 0u64;
+                    let mut m_in_hi = 0u64;
+                    if imm8 & 0x10 != 0 {
+                        m_in_lo |= 0xFFFF_FFFF;
+                    }
+                    if imm8 & 0x20 != 0 {
+                        m_in_lo |= 0xFFFF_FFFF_0000_0000;
+                    }
+                    if imm8 & 0x40 != 0 {
+                        m_in_hi |= 0xFFFF_FFFF;
+                    }
+                    if imm8 & 0x80 != 0 {
+                        m_in_hi |= 0xFFFF_FFFF_0000_0000;
+                    }
+                    self.a.mov_imm(true, T0, m_in_lo);
+                    self.a.mov_imm(true, T1, m_in_hi);
+                    self.a.fmov_gf(true, 4, T0);
+                    self.a.v_ins_d(4, 1, T1);
+                    self.a.v_and(0, 0, 4);
+                    self.a.v_and(1, 1, 4);
                 }
-                if imm8 & 0x20 != 0 {
-                    m_in_lo |= 0xFFFF_FFFF_0000_0000;
-                }
-                if imm8 & 0x40 != 0 {
-                    m_in_hi |= 0xFFFF_FFFF;
-                }
-                if imm8 & 0x80 != 0 {
-                    m_in_hi |= 0xFFFF_FFFF_0000_0000;
-                }
-                self.a.mov_imm(true, T0, m_in_lo);
-                self.a.mov_imm(true, T1, m_in_hi);
-                self.a.fmov_gf(true, 4, T0);
-                self.a.v_ins_d(4, 1, T1);
-                self.a.v_and(0, 0, 4);
-                self.a.v_and(1, 1, 4);
                 self.a.v_farith(false, 2, 2, 0, 1);
                 self.a.v_faddp(false, 2, 2, 2);
                 self.a.v_faddp(false, 2, 2, 2);
@@ -1304,25 +1370,27 @@ impl Tr<'_> {
                     self.a.bind(ordinary);
                 }
                 self.a.v_mov(0, 2);
-                let mut m_out_lo = 0u64;
-                let mut m_out_hi = 0u64;
-                if imm8 & 0x01 != 0 {
-                    m_out_lo |= 0xFFFF_FFFF;
+                if imm8 & 0x0F != 0x0F {
+                    let mut m_out_lo = 0u64;
+                    let mut m_out_hi = 0u64;
+                    if imm8 & 0x01 != 0 {
+                        m_out_lo |= 0xFFFF_FFFF;
+                    }
+                    if imm8 & 0x02 != 0 {
+                        m_out_lo |= 0xFFFF_FFFF_0000_0000;
+                    }
+                    if imm8 & 0x04 != 0 {
+                        m_out_hi |= 0xFFFF_FFFF;
+                    }
+                    if imm8 & 0x08 != 0 {
+                        m_out_hi |= 0xFFFF_FFFF_0000_0000;
+                    }
+                    self.a.mov_imm(true, T0, m_out_lo);
+                    self.a.mov_imm(true, T1, m_out_hi);
+                    self.a.fmov_gf(true, 4, T0);
+                    self.a.v_ins_d(4, 1, T1);
+                    self.a.v_and(0, 0, 4);
                 }
-                if imm8 & 0x02 != 0 {
-                    m_out_lo |= 0xFFFF_FFFF_0000_0000;
-                }
-                if imm8 & 0x04 != 0 {
-                    m_out_hi |= 0xFFFF_FFFF;
-                }
-                if imm8 & 0x08 != 0 {
-                    m_out_hi |= 0xFFFF_FFFF_0000_0000;
-                }
-                self.a.mov_imm(true, T0, m_out_lo);
-                self.a.mov_imm(true, T1, m_out_hi);
-                self.a.fmov_gf(true, 4, T0);
-                self.a.v_ins_d(4, 1, T1);
-                self.a.v_and(0, 0, 4);
             }
             _ => {}
         }
@@ -1558,42 +1626,51 @@ impl Tr<'_> {
             K_SHD_RI => {
                 let cnt = op.imm as u32;
                 let shrd = (op.x & 0x3F) != 0;
-                let ua = self.ua(op.r0, wb);
-                if ua != T0 {
-                    self.a.mov_rr(true, T0, ua);
-                }
-                match wb {
-                    64 => self.a.mov_rr(true, T3, g(op.r1)),
-                    32 => self.a.mov_rr(false, T3, g(op.r1)),
-                    _ => self.a.ubfm(true, T3, g(op.r1), 0, wb - 1),
-                }
-                if shrd {
-                    self.a.lsr_i(true, T1, T0, cnt);
-                    if cnt < wb {
-                        self.a.lsl_i(true, T4, T3, wb - cnt);
-                        self.a.logic_rr(true, 1, T1, T1, T4, 0, 0);
-                        if wb < 64 {
-                            self.a.ubfm(true, T1, T1, 0, wb - 1);
+                if wb >= 32 {
+                    // `decode.rs` masks `cnt` to `wb - 1` and lowers `cnt == 0` to `K_NOP`.
+                    debug_assert!(cnt >= 1 && cnt < wb);
+                    let x = wb == 64;
+                    if shrd {
+                        self.a.extr(x, T1, g(op.r1), g(op.r0), cnt);
+                        if la & FC != 0 {
+                            self.a.ubfx(T2, g(op.r0), cnt - 1, 1);
                         }
                     } else {
-                        self.a.mov_rr(true, T1, T3);
-                    }
-                    if la & FC != 0 {
-                        self.a.ubfx(T2, T0, cnt - 1, 1);
+                        self.a.extr(x, T1, g(op.r0), g(op.r1), wb - cnt);
+                        if la & FC != 0 {
+                            self.a.ubfx(T2, g(op.r0), wb - cnt, 1);
+                        }
                     }
                 } else {
-                    if cnt < wb {
-                        self.a.lsl_i(true, T1, T0, cnt);
-                        self.a.lsr_i(true, T4, T3, wb - cnt);
-                        self.a.logic_rr(true, 1, T1, T1, T4, 0, 0);
-                        if wb < 64 {
+                    let ua = self.ua(op.r0, wb);
+                    if ua != T0 {
+                        self.a.mov_rr(true, T0, ua);
+                    }
+                    self.a.ubfm(true, T3, g(op.r1), 0, wb - 1);
+                    if shrd {
+                        self.a.lsr_i(true, T1, T0, cnt);
+                        if cnt < wb {
+                            self.a.lsl_i(true, T4, T3, wb - cnt);
+                            self.a.logic_rr(true, 1, T1, T1, T4, 0, 0);
                             self.a.ubfm(true, T1, T1, 0, wb - 1);
+                        } else {
+                            self.a.mov_rr(true, T1, T3);
+                        }
+                        if la & FC != 0 {
+                            self.a.ubfx(T2, T0, cnt - 1, 1);
                         }
                     } else {
-                        self.a.mov_rr(true, T1, T3);
-                    }
-                    if la & FC != 0 {
-                        self.a.ubfx(T2, T0, wb - cnt, 1);
+                        if cnt < wb {
+                            self.a.lsl_i(true, T1, T0, cnt);
+                            self.a.lsr_i(true, T4, T3, wb - cnt);
+                            self.a.logic_rr(true, 1, T1, T1, T4, 0, 0);
+                            self.a.ubfm(true, T1, T1, 0, wb - 1);
+                        } else {
+                            self.a.mov_rr(true, T1, T3);
+                        }
+                        if la & FC != 0 {
+                            self.a.ubfx(T2, T0, wb - cnt, 1);
+                        }
                     }
                 }
                 self.shift_flags(la, wb, true);

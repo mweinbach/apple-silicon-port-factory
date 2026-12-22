@@ -14,7 +14,7 @@
 use super::{mem, regfile_ext::is_valid_guest_range, Cpu};
 use core::cell::UnsafeCell;
 use core::mem::offset_of;
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicBool, Ordering};
 use iced_x86::{EncodingKind, Instruction, Mnemonic, OpKind, Register};
 
 /// Per-thread extended AVX-512 register file (`#[repr(C, align(16))]` for direct ARM64 access).
@@ -55,6 +55,10 @@ const _: () = assert!(
         && OFF_AVX512_K % 8 == 0
         && OFF_AVX512_K + 7 * 8 < 2 * 4096
 );
+
+/// Process-wide sticky hint: stays `false` until some thread writes a non-zero `zmm_hi[0..16]`,
+/// letting `current_zmm_hi_dirty_mask()` skip TLS access on workloads that never dirty ZMM upper halves.
+static ANY_AVX512_ZMM_HI_USED: AtomicBool = AtomicBool::new(false);
 
 std::thread_local! {
     static TLS_AVX512: UnsafeCell<Avx512State> = const {
@@ -99,6 +103,9 @@ pub fn avx512_snapshot() -> Avx512State {
 pub fn avx512_restore(st: Avx512State) {
     let dirty = zmm_hi_dirty_mask(&st) != 0;
     with_avx512_mut(|cur| *cur = st);
+    if dirty {
+        ANY_AVX512_ZMM_HI_USED.store(true, Ordering::Relaxed);
+    }
     TLS_AVX512_ZMM_HI_NONZERO.with(|f| f.set(dirty));
 }
 
@@ -118,7 +125,9 @@ pub(super) fn zmm_hi_dirty_mask(st: &Avx512State) -> u16 {
 /// Fast O(1) when this thread has no non-zero `zmm_hi[0..16]` state.
 #[inline(always)]
 pub(super) fn current_zmm_hi_dirty_mask() -> u16 {
-    if !TLS_AVX512_ZMM_HI_NONZERO.with(|f| f.get()) {
+    if !ANY_AVX512_ZMM_HI_USED.load(Ordering::Relaxed)
+        || !TLS_AVX512_ZMM_HI_NONZERO.with(|f| f.get())
+    {
         debug_assert_eq!(
             TLS_AVX512.with(|c| zmm_hi_dirty_mask(unsafe { &*c.get() })),
             0,
@@ -1053,6 +1062,7 @@ fn write_zmm_vl(cpu: &mut Cpu, st: &mut Avx512State, reg: u8, vl: u8, v: [u128; 
         st.zmm_hi[r] = [out[2], out[3]];
         if out[2] != 0 || out[3] != 0 {
             cpu.jx.zmm_hi_dirty |= 1u16 << r;
+            ANY_AVX512_ZMM_HI_USED.store(true, Ordering::Relaxed);
             TLS_AVX512_ZMM_HI_NONZERO.with(|f| f.set(true));
         } else {
             cpu.jx.zmm_hi_dirty &= !(1u16 << r);

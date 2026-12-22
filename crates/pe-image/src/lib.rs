@@ -666,14 +666,43 @@ impl<'a> Pe<'a> {
             .ok_or_else(|| anyhow!("VA 0x{va:x} outside image"))
     }
 
+    /// Return a contiguous slice of `len` bytes at `rva` only when the entire range lies inside
+    /// a single file-backed region (headers or one section's `raw_size`, or the mapped image).
+    fn contiguous_bytes_at(&self, rva: u32, len: usize) -> Option<&'a [u8]> {
+        match self.layout {
+            Layout::Mapped => {
+                let o = rva as usize;
+                self.data.get(o..o.checked_add(len)?)
+            }
+            Layout::File => {
+                let len32 = u32::try_from(len).ok()?;
+                let end_rva = rva.checked_add(len32)?;
+                if end_rva <= self.headers.size_of_headers {
+                    let o = rva as usize;
+                    return self.data.get(o..o.checked_add(len)?);
+                }
+                let s = self
+                    .sections
+                    .iter()
+                    .find(|s| rva >= s.rva && rva < s.rva.saturating_add(s.raw_size.max(s.virtual_size)))?;
+                let delta = rva - s.rva;
+                if delta.checked_add(len32)? > s.raw_size {
+                    return None;
+                }
+                let o = (s.raw_offset as usize).checked_add(delta as usize)?;
+                self.data.get(o..o.checked_add(len)?)
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- relocs
 
-    /// All base relocations (`IMAGE_REL_BASED_ABSOLUTE` padding entries skipped).
-    pub fn relocations(&self) -> Result<Vec<BaseReloc>> {
+    /// Visit each base relocation (`IMAGE_REL_BASED_ABSOLUTE` padding skipped). Returning
+    /// `false` stops iteration early and makes this method return `Ok(false)`.
+    pub fn try_for_each_relocation(&self, mut f: impl FnMut(BaseReloc) -> bool) -> Result<bool> {
         let dir = self.headers.dir(IMAGE_DIRECTORY_ENTRY_BASERELOC);
-        let mut out = Vec::new();
         if dir.rva == 0 || dir.size == 0 {
-            return Ok(out);
+            return Ok(true);
         }
         let mut pos = 0u32;
         while let Some(hdr_end) = pos.checked_add(8) {
@@ -684,16 +713,28 @@ impl<'a> Pe<'a> {
                 .rva
                 .checked_add(pos)
                 .ok_or_else(|| anyhow!("base relocation block RVA overflow at +0x{pos:x}"))?;
-            let page = self.u32_at(block_rva)?;
-            let block = self.u32_at(block_rva + 4)?;
+            let (page, block) = if let Some(hdr) = self.contiguous_bytes_at(block_rva, 8) {
+                (
+                    u32::from_le_bytes(hdr[0..4].try_into().unwrap()),
+                    u32::from_le_bytes(hdr[4..8].try_into().unwrap()),
+                )
+            } else {
+                (self.u32_at(block_rva)?, self.u32_at(block_rva + 4)?)
+            };
             let avail = dir.size - pos;
             if block < 8 || block > avail {
                 break;
             }
-            let n = (block - 8) / 2;
-            let mut i = 0u32;
+            let n = ((block - 8) / 2) as usize;
+            let entries_rva = block_rva + 8;
+            let entries = self.contiguous_bytes_at(entries_rva, n * 2);
+            let mut i = 0usize;
             while i < n {
-                let e = self.u16_at(block_rva + 8 + i * 2)?;
+                let e = if let Some(buf) = entries {
+                    u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]])
+                } else {
+                    self.u16_at(entries_rva + (i as u32) * 2)?
+                };
                 i += 1;
                 let kind = (e >> 12) as u8;
                 if kind == IMAGE_REL_BASED_ABSOLUTE {
@@ -703,20 +744,41 @@ impl<'a> Pe<'a> {
                     if i >= n {
                         bail!("truncated IMAGE_REL_BASED_HIGHADJ entry at reloc +0x{pos:x}");
                     }
-                    let extra = self.u16_at(block_rva + 8 + i * 2)?;
+                    let extra = if let Some(buf) = entries {
+                        u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]])
+                    } else {
+                        self.u16_at(entries_rva + (i as u32) * 2)?
+                    };
                     i += 1;
                     extra as i16
                 } else {
                     0
                 };
-                out.push(BaseReloc {
+                if !f(BaseReloc {
                     rva: page.wrapping_add((e & 0xfff) as u32),
                     kind,
                     addend,
-                });
+                }) {
+                    return Ok(false);
+                }
             }
             pos += block;
         }
+        Ok(true)
+    }
+
+    /// All base relocations (`IMAGE_REL_BASED_ABSOLUTE` padding entries skipped).
+    pub fn relocations(&self) -> Result<Vec<BaseReloc>> {
+        let dir = self.headers.dir(IMAGE_DIRECTORY_ENTRY_BASERELOC);
+        if dir.rva == 0 || dir.size == 0 {
+            return Ok(Vec::new());
+        }
+        let est = ((dir.size as usize) / 2).min(self.data.len() / 2);
+        let mut out = Vec::with_capacity(est);
+        self.try_for_each_relocation(|r| {
+            out.push(r);
+            true
+        })?;
         Ok(out)
     }
 
@@ -831,14 +893,40 @@ impl<'a> Pe<'a> {
         let funcs = self.u32_at(d + 28)?;
         let names = self.u32_at(d + 32)?;
         let ords = self.u32_at(d + 36)?;
-        let mut names_by_index: HashMap<u32, Vec<String>> = HashMap::new();
+        let names_len = (n_names as usize).checked_mul(4);
+        let ords_len = (n_names as usize).checked_mul(2);
+        let funcs_len = (n_funcs as usize).checked_mul(4);
+        let names_buf = names_len.and_then(|l| self.contiguous_bytes_at(names, l));
+        let ords_buf = ords_len.and_then(|l| self.contiguous_bytes_at(ords, l));
+        let funcs_buf = funcs_len.and_then(|l| self.contiguous_bytes_at(funcs, l));
+        let cap_names = (n_names as usize).min(self.data.len() / 6);
+        let cap_funcs = (n_funcs as usize).min(self.data.len() / 4);
+        let mut names_by_index: HashMap<u32, Vec<String>> = HashMap::with_capacity(cap_names);
         for i in 0..n_names {
-            let name = self.cstr_at(self.u32_at(names + i * 4)?)?;
-            let idx = self.u16_at(ords + i * 2)? as u32;
+            let iu = i as usize;
+            let name_rva = if let Some(b) = names_buf {
+                u32::from_le_bytes(b[iu * 4..iu * 4 + 4].try_into().unwrap())
+            } else {
+                self.u32_at(names + i * 4)?
+            };
+            let name = self.cstr_at(name_rva)?;
+            let idx = if let Some(b) = ords_buf {
+                u16::from_le_bytes([b[iu * 2], b[iu * 2 + 1]]) as u32
+            } else {
+                self.u16_at(ords + i * 2)? as u32
+            };
             names_by_index.entry(idx).or_default().push(name);
         }
+        ex.entries.reserve(cap_funcs);
+        ex.by_ordinal.reserve(cap_funcs);
+        ex.by_name.reserve(cap_names);
         for i in 0..n_funcs {
-            let rva = self.u32_at(funcs + i * 4)?;
+            let iu = i as usize;
+            let rva = if let Some(b) = funcs_buf {
+                u32::from_le_bytes(b[iu * 4..iu * 4 + 4].try_into().unwrap())
+            } else {
+                self.u32_at(funcs + i * 4)?
+            };
             if rva == 0 {
                 continue;
             }

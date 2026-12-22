@@ -1377,6 +1377,16 @@ impl Loader {
     }
 
     fn load_with_opts(&self, name: &str, opts: &LoadOptions) -> Result<Arc<Module>> {
+        let mut prefetched = HashMap::new();
+        self.load_with_opts_cached(name, opts, &mut prefetched)
+    }
+
+    fn load_with_opts_cached(
+        &self,
+        name: &str,
+        opts: &LoadOptions,
+        prefetched: &mut HashMap<PathBuf, (Vec<u8>, (u64, u64))>,
+    ) -> Result<Arc<Module>> {
         let _g = self.lock.lock();
         let norm = pe_image::normalize_dll_name(name);
         let has_sep = name.contains('\\') || name.contains('/');
@@ -1403,13 +1413,14 @@ impl Loader {
                 };
                 // Lifted / natively patched DLLs map at their pinned base (fail-soft: if it
                 // is taken the image is relocated and those replacements stay off).
-                self.load_pe_with_opts(
+                self.load_pe_with_opts_cached(
                     &p,
                     &norm,
                     win,
                     Placement::Preferred(x86_runtime::dll_native::pinned_base(&norm)),
                     !opts.static_import && !opts.prewarm,
                     opts,
+                    prefetched,
                 )
             }
             Some(Source::Builtin(c)) => {
@@ -1881,6 +1892,7 @@ impl Loader {
         pe: &Pe<'_>,
         dep_opts: &LoadOptions,
         seen: &mut std::collections::HashSet<String>,
+        prefetched: &mut HashMap<PathBuf, (Vec<u8>, (u64, u64))>,
     ) -> Result<()> {
         for imp in pe.imports()? {
             let dep_norm = pe_image::normalize_dll_name(&imp.dll);
@@ -1890,11 +1902,15 @@ impl Loader {
             match self.classify_with_opts(&imp.dll, dep_opts, 0) {
                 Some(Source::Builtin(_)) => {}
                 Some(Source::GameDir(dep_path)) => {
-                    let dep_data = std::fs::read(&dep_path)
+                    if prefetched.contains_key(&dep_path) {
+                        continue;
+                    }
+                    let (dep_data, dep_identity) = read_image_file(&dep_path)
                         .with_context(|| format!("{norm}: reading dependency {}", dep_path.display()))?;
                     let dep_pe = parse_pe_for_load(&dep_data, &dep_path)
                         .with_context(|| format!("{norm}: dependency {}", dep_path.display()))?;
-                    self.check_strict_deps(&dep_norm, &dep_pe, dep_opts, seen)?;
+                    self.check_strict_deps(&dep_norm, &dep_pe, dep_opts, seen, prefetched)?;
+                    prefetched.insert(dep_path, (dep_data, dep_identity));
                 }
                 None => bail!("{norm}: missing required dependency DLL {:?}", imp.dll),
             }
@@ -1911,7 +1927,33 @@ impl Loader {
         strict_deps: bool,
         opts: &LoadOptions,
     ) -> Result<Arc<Module>> {
-        let (data, identity) = read_image_file(host)?;
+        let mut prefetched = HashMap::new();
+        self.load_pe_with_opts_cached(
+            host,
+            norm,
+            win_path,
+            placement,
+            strict_deps,
+            opts,
+            &mut prefetched,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_pe_with_opts_cached(
+        &self,
+        host: &Path,
+        norm: &str,
+        win_path: String,
+        placement: Placement,
+        strict_deps: bool,
+        opts: &LoadOptions,
+        prefetched: &mut HashMap<PathBuf, (Vec<u8>, (u64, u64))>,
+    ) -> Result<Arc<Module>> {
+        let (data, identity) = match prefetched.remove(host) {
+            Some(cached) => cached,
+            None => read_image_file(host)?,
+        };
         let host_canon = std::fs::canonicalize(host).unwrap_or_else(|_| host.to_path_buf());
         self.load_pe_from_bytes(
             host,
@@ -1923,6 +1965,8 @@ impl Loader {
             placement,
             strict_deps,
             opts,
+            prefetched,
+            false,
         )
     }
 
@@ -1938,6 +1982,8 @@ impl Loader {
         placement: Placement,
         strict_deps: bool,
         opts: &LoadOptions,
+        prefetched: &mut HashMap<PathBuf, (Vec<u8>, (u64, u64))>,
+        compute_digest: bool,
     ) -> Result<Arc<Module>> {
         use w::kernel32::module::*;
 
@@ -1967,7 +2013,7 @@ impl Loader {
 
         if !dont_resolve && strict_deps && h.is_dll() {
             let mut seen = std::collections::HashSet::from([norm.to_string()]);
-            self.check_strict_deps(norm, &pe, &dep_opts, &mut seen)?;
+            self.check_strict_deps(norm, &pe, &dep_opts, &mut seen, prefetched)?;
         }
         let size = (h.size_of_image as usize + PAGE - 1) & !(PAGE - 1);
         let (pref, may_move) = match placement {
@@ -2079,7 +2125,11 @@ impl Loader {
             win_path: win_path.clone(),
             host_path: Some(host_canon),
             file_identity: Some(identity),
-            dll_digest: (h.is_dll() && !dont_resolve && !opts.prewarm && data.len() <= u32::MAX as usize)
+            dll_digest: (compute_digest
+                && h.is_dll()
+                && !dont_resolve
+                && !opts.prewarm
+                && data.len() <= u32::MAX as usize)
                 .then(|| w::misc::bcrypt::Digest::Sha256.hash(&data)),
             base,
             size,
@@ -2131,7 +2181,7 @@ impl Loader {
             // Imports (delay imports stay strictly lazy: the image's own delay-load helper
             // calls LoadLibrary/GetProcAddress when first used).
             for imp in pe.imports()? {
-                let dep = self.load_with_opts(&imp.dll, &dep_opts)?;
+                let dep = self.load_with_opts_cached(&imp.dll, &dep_opts, prefetched)?;
                 for ent in &imp.entries {
                     let addr = self.resolve_import(&dep, &imp.dll, &ent.name, norm);
                     unsafe { std::ptr::write_unaligned((base + ent.iat_rva as usize) as *mut u64, addr as u64) };
@@ -2846,6 +2896,7 @@ impl w::LoaderOps for Loader {
             prewarm: false,
         };
         let mark = self.pending_mark();
+        let mut prefetched = HashMap::new();
         match self.load_pe_from_bytes(
             &host,
             host_canon,
@@ -2856,6 +2907,8 @@ impl w::LoaderOps for Loader {
             Placement::Preferred(x86_runtime::dll_native::pinned_base(&norm)),
             true,
             &opts,
+            &mut prefetched,
+            true,
         ) {
             Ok(m) => {
                 if !self.run_init_since(mark, false) {

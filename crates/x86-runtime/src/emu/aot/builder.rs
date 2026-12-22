@@ -428,9 +428,8 @@ pub(super) unsafe fn build_image_with_threads_pcmap(
         }
     } else {
         // Publish worker IDs in input order while claiming work. Each worker
-        // then translates independently, with at most two queued batches and
-        // one in flight. A slow earlier batch bounds *all* queues, including
-        // its own. The consumer never needs a module-sized reorder buffer.
+        // then translates independently into a bounded queue (sized to absorb
+        // head-of-line stalls without needing a module-sized reorder buffer).
         let chunk_len = (ips.len() / (workers * 8)).clamp(1, 256);
         let jobs = std::sync::Mutex::new(ips.chunks(chunk_len));
         let text = pool.text.clone();
@@ -443,7 +442,7 @@ pub(super) unsafe fn build_image_with_threads_pcmap(
                 let text = &text;
                 let jobs = &jobs;
                 let announce = announce.clone();
-                let (tx, rx) = std::sync::mpsc::sync_channel(2);
+                let (tx, rx) = std::sync::mpsc::sync_channel(workers.max(4) * 2);
                 queues.push(rx);
                 #[cfg(test)]
                 let knobs = jit::test_knobs();

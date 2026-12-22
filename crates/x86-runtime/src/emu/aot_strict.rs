@@ -381,7 +381,14 @@ pub(super) fn record_jit_compile_timed(ip: u64, reason: &'static str, compile_ns
         RUNTIME_JIT_COMPILE_NS.fetch_add(compile_ns, Ordering::Relaxed);
         RUNTIME_JIT_COMPILE_MAX_NS.fetch_max(compile_ns, Ordering::Relaxed);
     }
-    handle_strict_event(ip, FallbackKind::RuntimeJit, u16::MAX, reason, 1, true);
+    handle_strict_event(
+        ip,
+        FallbackKind::RuntimeJit,
+        u16::MAX,
+        reason,
+        1,
+        translated_accounting_enabled(),
+    );
 }
 
 /// Record interpreter fast-op execution while the translator is active.

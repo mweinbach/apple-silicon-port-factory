@@ -15,8 +15,10 @@
 //!   distinctly from normal callable function/callback entries because continuations resume
 //!   mid-frame under `RtlRestoreContext` / `eh::land` rather than a fresh Win64 call frame.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Once};
 
 use super::cfg_discover::{data_dir, opt_image_base, pe_va_to_rva};
@@ -1489,6 +1491,32 @@ struct RuntimeModuleCallbacks {
 static RUNTIME_CALLBACKS: Mutex<Option<HashMap<String, RuntimeModuleCallbacks>>> =
     Mutex::new(None);
 
+const CALLBACK_SEEN_SLOTS: usize = 64;
+
+/// Bumped whenever mapped modules change, buffered callbacks are flushed/cleared, or disk AOT
+/// recording is disabled, so per-thread dedup slots never hide a new mapping or cleared buffer.
+static CALLBACK_SEEN_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn invalidate_runtime_callback_cache() {
+    CALLBACK_SEEN_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+struct CallbackSeenCache {
+    epoch: Cell<u64>,
+    va: [Cell<u64>; CALLBACK_SEEN_SLOTS],
+    kind: [Cell<u8>; CALLBACK_SEEN_SLOTS],
+}
+
+std::thread_local! {
+    static CALLBACK_SEEN: CallbackSeenCache = const {
+        CallbackSeenCache {
+            epoch: Cell::new(0),
+            va: [const { Cell::new(0) }; CALLBACK_SEEN_SLOTS],
+            kind: [const { Cell::new(0) }; CALLBACK_SEEN_SLOTS],
+        }
+    };
+}
+
 fn callback_file_in(dir: &Path, name: &str, fp: &ImageFingerprint) -> PathBuf {
     dir.join("callbacks").join(format!("{name}-{}.tsv", fp.hex()))
 }
@@ -1509,6 +1537,26 @@ fn callback_file(name: &str, fp: &ImageFingerprint) -> PathBuf {
 /// Returns `true` if a valid module-relative guest callback RVA was recorded.
 pub fn record_runtime_callback(guest_va: u64, kind: CallbackKind) -> bool {
     if guest_va == 0 {
+        return false;
+    }
+    let epoch = CALLBACK_SEEN_EPOCH.load(Ordering::Acquire);
+    let slot = ((guest_va.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) ^ (kind as u64)) as usize
+        & (CALLBACK_SEEN_SLOTS - 1);
+    let seen = CALLBACK_SEEN.with(|c| {
+        if c.epoch.get() == epoch {
+            c.va[slot].get() == guest_va && c.kind[slot].get() == kind as u8
+        } else {
+            for v in &c.va {
+                v.set(0);
+            }
+            c.epoch.set(epoch);
+            false
+        }
+    });
+    if seen {
+        return true;
+    }
+    if !super::active() && super::disk_aot_disabled() {
         return false;
     }
     if crate::emu::resolve_host_callable(guest_va).is_some() {
@@ -1557,6 +1605,14 @@ pub fn record_runtime_callback(guest_va: u64, kind: CallbackKind) -> bool {
             entry.entries.clear();
         }
         entry.entries.insert(CallbackRoot { rva, kind });
+        if CALLBACK_SEEN_EPOCH.load(Ordering::Acquire) == epoch {
+            CALLBACK_SEEN.with(|c| {
+                if c.epoch.get() == epoch {
+                    c.va[slot].set(guest_va);
+                    c.kind[slot].set(kind as u8);
+                }
+            });
+        }
         true
     } else {
         false
@@ -1707,7 +1763,10 @@ pub fn flush_runtime_callbacks() {
         return;
     }
     let taken = match RUNTIME_CALLBACKS.try_lock() {
-        Ok(mut g) => g.take(),
+        Ok(mut g) => {
+            invalidate_runtime_callback_cache();
+            g.take()
+        }
         Err(_) => return,
     };
     let Some(map) = taken else { return };
@@ -1835,4 +1894,5 @@ pub(super) fn clear_runtime_callbacks_for_test() {
     if let Ok(mut g) = RUNTIME_CALLBACKS.lock() {
         *g = None;
     }
+    invalidate_runtime_callback_cache();
 }

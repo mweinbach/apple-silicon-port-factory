@@ -172,7 +172,19 @@ fn transform_win64_source(raw: &str) -> String {
     out
 }
 
-fn sync_dir(src_dir: &Path, dst_dir: &Path, tracked: &mut Vec<PathBuf>) {
+const TRANSFORM_STAMP: u64 = {
+    let bytes = include_bytes!("lib.rs");
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    h ^ ((bytes.len() as u64) << 32)
+};
+
+fn sync_dir(src_dir: &Path, dst_dir: &Path, tracked: &mut Vec<PathBuf>, force: bool) {
     let _ = fs::create_dir_all(dst_dir);
     if let Ok(dst_entries) = fs::read_dir(dst_dir) {
         for entry in dst_entries.flatten() {
@@ -194,19 +206,21 @@ fn sync_dir(src_dir: &Path, dst_dir: &Path, tracked: &mut Vec<PathBuf>) {
         let path = entry.path();
         let dst = dst_dir.join(entry.file_name());
         if path.is_dir() {
-            sync_dir(&path, &dst, tracked);
+            sync_dir(&path, &dst, tracked, force);
         } else if path.extension().is_some_and(|e| e == "rs") {
             let pstr = path.to_string_lossy();
             let is_generated = pstr.contains("/shards/") || pstr.contains("/dll_native/lift/");
-            if !is_generated && path.metadata().map_or(false, |m| m.len() < 2_000_000) {
+            let src_meta = path.metadata().ok();
+            if !is_generated && src_meta.as_ref().map_or(false, |m| m.len() < 2_000_000) {
                 tracked.push(path.clone());
             }
-            if is_generated {
-                if let (Ok(sm), Ok(dm)) = (path.metadata(), dst.metadata()) {
-                    if let (Ok(st), Ok(dt)) = (sm.modified(), dm.modified()) {
-                        if dt >= st {
-                            continue;
-                        }
+            let src_mtime = src_meta.as_ref().and_then(|m| m.modified().ok());
+            if !force {
+                if let (Some(st), Ok(dt)) =
+                    (src_mtime, dst.metadata().and_then(|m| m.modified()))
+                {
+                    if dt >= st {
+                        continue;
                     }
                 }
             }
@@ -221,7 +235,7 @@ fn sync_dir(src_dir: &Path, dst_dir: &Path, tracked: &mut Vec<PathBuf>) {
             if needs_write {
                 let _ = fs::write(&dst, transformed);
             }
-            if let Ok(sm) = path.metadata().and_then(|m| m.modified()) {
+            if let Some(sm) = src_mtime {
                 let needs_mtime = dst
                     .metadata()
                     .and_then(|m| m.modified())
@@ -253,12 +267,16 @@ pub fn win64_mods(input: TokenStream) -> TokenStream {
             }
             manifest_dir.join("../../target")
         });
-    let dst_src_dir = target_root
-        .join("win64-abi-aarch64")
-        .join(&pkg_name)
-        .join("src");
+    let dst_pkg_dir = target_root.join("win64-abi-aarch64").join(&pkg_name);
+    let dst_src_dir = dst_pkg_dir.join("src");
+    let stamp_path = dst_pkg_dir.join(".win64-abi-stamp");
+    let stamp_str = format!("{TRANSFORM_STAMP:016x}");
+    let force_sync = fs::read_to_string(&stamp_path).map_or(true, |s| s.trim() != stamp_str);
     let mut tracked = Vec::new();
-    sync_dir(&src_dir, &dst_src_dir, &mut tracked);
+    sync_dir(&src_dir, &dst_src_dir, &mut tracked, force_sync);
+    if force_sync {
+        let _ = fs::write(&stamp_path, &stamp_str);
+    }
     let dst_src_dir = dst_src_dir.canonicalize().unwrap_or(dst_src_dir);
 
     let tokens: Vec<TokenTree> = input.into_iter().collect();

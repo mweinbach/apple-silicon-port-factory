@@ -226,6 +226,15 @@ pub(super) struct AtomicCold {
     pub(super) src: u32,
 }
 
+/// Out-of-line `MXCSR.DAZ` denormal-flush tail for one or two `min`/`max` result registers.
+pub(super) struct DenormCold {
+    pub(super) fix: usize,
+    pub(super) back: usize,
+    pub(super) reg: u32,
+    pub(super) reg2: Option<u32>,
+    pub(super) double: bool,
+}
+
 pub(super) struct SideExit {
     pub(super) fix: usize,
     pub(super) k: usize,
@@ -241,6 +250,8 @@ pub(super) struct SideExit {
     pub(super) x87_top_known: Option<u8>,
     pub(super) x87_top_dirty: bool,
     pub(super) x87_sw_top_dirty: bool,
+    /// Deferred zero-branch `(host_reg, is_64bit)` whose `ZF` must be materialized on exit.
+    pub(super) zero_branch: Option<(u32, bool)>,
 }
 
 pub(super) struct SlowMem {
@@ -473,8 +484,9 @@ pub(super) struct Tr<'a> {
     pub(super) ret_preloaded: bool,
     /// True when the block ends in `Term::Ret` with `imm == 0`.
     pub(super) term_is_plain_ret: bool,
-    /// True when the terminator is `Term::Jcc { cc: 5 | 6, .. }` with `live_out == 0` and no
-    /// pre-terminator budget side-exit, allowing trailing `test r, r` / `cmp r, 0` -> `cbz`/`cbnz`.
+    /// True when the terminator is `Term::Jcc { cc: 5 | 6, .. }` with `live_out == 0`,
+    /// allowing trailing `test r, r` / `cmp r, 0` -> `cbz`/`cbnz` (including backedges: the
+    /// cold pre-terminator budget `SideExit` materializes `ZF` from `zero_branch` when needed).
     pub(super) term_zero_jcc: bool,
     /// Fused zero-branch operand `(host_reg, is_64bit)` set by trailing `test r, r` / `cmp r, 0`.
     pub(super) zero_branch: Option<(u32, bool)>,
@@ -494,6 +506,8 @@ pub(super) struct Tr<'a> {
     pub(super) xd: u16,
     /// Out-of-line NaN fixups.
     pub(super) cold: Vec<ColdNan>,
+    /// Out-of-line `MXCSR.DAZ` denormal-flush tails for `min`/`max` results.
+    pub(super) denorm_colds: Vec<DenormCold>,
     /// Static x87 TOP tracking within the block (`None` = dynamic from `X87State::top`).
     pub(super) x87_top_known: Option<u8>,
     /// True when `x87_top_known` is newer than `X87State::top` in memory.
@@ -819,7 +833,7 @@ impl Tr<'_> {
         self.bud_dec = bud_dec;
         self.term_zero_jcc = matches!(term, Term::Jcc { cc: 5 | 6, .. })
             && live_out == 0
-            && !(bud_be && self.term_tests_budget(&term));
+            && self.live[n - 1] == FZ;
         self.zero_branch = None;
         if bud_dec {
             self.a.addsub_ri(true, true, false, XBUD, XBUD, (8 * self.budget_len) as u32, false);
@@ -1105,6 +1119,7 @@ impl Tr<'_> {
         }
         self.emit_timestamp_fallbacks(main);
         self.emit_cold_nan(main);
+        self.emit_denorm_colds(main);
         self.emit_x87_colds(main);
         let c0 = self.a.pos;
         self.emit_avx512_trampoline();
@@ -1128,6 +1143,12 @@ impl Tr<'_> {
             self.lb = se.lb;
             self.pf = se.pf;
             let need = self.live[se.k];
+            if let Some((reg, x64)) = se.zero_branch {
+                if need & FZ != 0 {
+                    self.a.addsub_ri(x64, true, true, ZR, reg, 0, false); // cmp reg, #0
+                    self.fs = FlagState { src: Src::Sub, host: FZ, mem: 0 };
+                }
+            }
             self.flush_flags(need);
             // A cloned memory operation can exit before an overwrite that justified
             // deferring a width store at an original forward edge.
@@ -1221,6 +1242,7 @@ impl Tr<'_> {
         self.atomic_colds.clear();
         self.ic_colds.clear();
         self.cold.clear();
+        self.denorm_colds.clear();
         self.x87_colds.clear();
         self.x87_tramp_calls.clear();
         self.avx512_tramp_calls.clear();
@@ -1242,6 +1264,7 @@ impl Tr<'_> {
         sc.atomic_colds = self.atomic_colds;
         sc.ic_colds = self.ic_colds;
         sc.cold = self.cold;
+        sc.denorm_colds = self.denorm_colds;
         sc.x87_colds = self.x87_colds;
         sc.x87_tramp_calls = self.x87_tramp_calls;
         sc.avx512_tramp_calls = self.avx512_tramp_calls;
@@ -2123,8 +2146,7 @@ impl Tr<'_> {
     ) {
         self.plain_call_emitted = true;
         if tail {
-            self.a.ldr(64, T0, g(4), 0);
-            self.a.str(64, T0, XCPU, OFF_RIP);
+            self.a.ldr(64, T3, g(4), 0);
             self.a.add_imm(true, g(4), g(4), 8);
         }
         // Zero-spill inline fast paths for the hottest Win32 leaf calls (no XMM/GPR spills,
@@ -2135,6 +2157,9 @@ impl Tr<'_> {
         } else {
             None
         };
+        if tail {
+            self.a.str(64, T3, XCPU, OFF_RIP);
+        }
         // Ensure `XBUD` bit 0 reflects any 256-bit writes earlier in this block before `spill_xmm`
         // tests `XBUD` bit 0 to decide whether `v8..v15` (`ymm_hi[0..7]`) must be spilled.
         self.flush_ymm_dirty();
@@ -2259,19 +2284,24 @@ impl Tr<'_> {
         self.set_lb(0, 64);
         self.flush_lb();
         if tail {
-            self.emit_tail_return();
+            self.emit_tail_return(None);
         }
         if let Some(d) = fast_done {
             self.a.bind(d);
         }
     }
 
-    /// Return to the caller after an inline tail-jump `plain_call` (`cpu.rip` already holds the
-    /// popped guest return address). Pops the shadow RAS (`ret x2`) when enabled (matching
-    /// `Term::Ret` and dynamic `plain_ret_jmp` in `stubs.rs`) instead of branching to
-    /// `lookup_rip` and leaving a stale RAS entry behind for the caller's next `ret`.
-    fn emit_tail_return(&mut self) {
-        self.a.ldr(64, T0, XCPU, OFF_RIP);
+    /// Return to the caller after an inline tail-jump `plain_call`. When `ret_ip_reg` is `Some`,
+    /// that register holds the popped guest return address (skipping the `OFF_RIP` store/load on
+    /// the fast path and storing it only on the cold budget exit); otherwise `cpu.rip` holds it.
+    /// Pops the shadow RAS (`ret x2`) when enabled (matching `Term::Ret` and dynamic
+    /// `plain_ret_jmp` in `stubs.rs`) and routes RAS misses through `ras_miss_ic` when enabled.
+    fn emit_tail_return(&mut self, ret_ip_reg: Option<u32>) {
+        if let Some(r) = ret_ip_reg {
+            self.a.mov_rr(true, T0, r);
+        } else {
+            self.a.ldr(64, T0, XCPU, OFF_RIP);
+        }
         if self.ras_miss != 0 {
             let bud_fix = if budget_backedge_enabled() {
                 Some(self.a.tbnz(XBUD, 63))
@@ -2286,12 +2316,21 @@ impl Tr<'_> {
             self.a.ret_r(2);
             if let Some(bf) = bud_fix {
                 self.a.bind(bf);
-                // `cpu.rip` already holds the popped return address (stored on tail entry).
+                if ret_ip_reg.is_some() {
+                    self.a.str(64, T0, XCPU, OFF_RIP);
+                }
                 self.a.movz(false, T0, EXIT_RIP as u32, 0);
                 self.a.b_to(self.exit);
             }
-            self.a.bind(miss);
-            self.a.b_to(self.ras_miss);
+            if ic_enabled() && self.ras_miss_ic != 0 {
+                self.ic_colds.push(IcCold::RetRasMiss {
+                    miss_fix: miss,
+                    slot_idx: super::cache::ic_slot_idx(self.ops[self.ops.len() - 1].ip),
+                });
+            } else {
+                self.a.bind(miss);
+                self.a.b_to(self.ras_miss);
+            }
         } else {
             self.a.b_to(self.lookup_rip);
         }
@@ -2513,8 +2552,10 @@ impl Tr<'_> {
                 self.a.ldr(64, T2, XA, 16); // offset
                 self.a.umulh(T0, T0, T1);
                 self.a.addsub_rr(true, false, false, T0, T0, T2, 0);
-                self.a.movz(false, T1, 10_000, 0);
-                self.a.udiv(true, T0, T0, T1);
+                // Exact for all u64: floor(x * ceil(2^75 / 10_000) / 2^75).
+                self.a.mov_imm(true, T1, 0x346d_c5d6_3886_594b);
+                self.a.umulh(T0, T0, T1);
+                self.a.lsr_i(true, T0, T0, 11);
                 let is64 = matches!(kind, InlineKind::TimeMs64);
                 self.a.mov_rr(is64, g(0), T0);
             }
@@ -2747,7 +2788,7 @@ impl Tr<'_> {
         self.set_lb(0, 64);
         self.flush_lb();
         let done = if tail {
-            self.emit_tail_return();
+            self.emit_tail_return(Some(T3));
             None
         } else {
             Some(self.a.b())
@@ -2770,6 +2811,7 @@ impl Tr<'_> {
             x87_top_known: self.x87_top_known,
             x87_top_dirty: self.x87_top_dirty,
             x87_sw_top_dirty: self.x87_sw_top_dirty,
+            zero_branch: self.zero_branch,
         });
         self.side_exits.len() - 1
     }
@@ -2789,7 +2831,18 @@ impl Tr<'_> {
     pub(super) fn bind_side_exit(&mut self, se: usize, f: usize) {
         // Chain multiple branches to the same side exit through per-site stubs.
         let s = &self.side_exits[se];
-        let (k, fs, lb, xd, pf, ymm_dirty_pending, x87_top_known, x87_top_dirty, x87_sw_top_dirty) = (
+        let (
+            k,
+            fs,
+            lb,
+            xd,
+            pf,
+            ymm_dirty_pending,
+            x87_top_known,
+            x87_top_dirty,
+            x87_sw_top_dirty,
+            zero_branch,
+        ) = (
             s.k,
             s.fs,
             s.lb,
@@ -2799,6 +2852,7 @@ impl Tr<'_> {
             s.x87_top_known,
             s.x87_top_dirty,
             s.x87_sw_top_dirty,
+            s.zero_branch,
         );
         if s.fix == usize::MAX {
             self.side_exits[se].fix = f;
@@ -2814,6 +2868,7 @@ impl Tr<'_> {
                 x87_top_known,
                 x87_top_dirty,
                 x87_sw_top_dirty,
+                zero_branch,
             });
         }
     }
@@ -2855,7 +2910,7 @@ impl Tr<'_> {
     /// operand take part (the lead's check must dominate every member).
     fn plan_groups(&mut self, starts: u32) {
         use fast::*;
-        if memchk_mask() & 4 == 0 {
+        if hw_range_enabled() || memchk_mask() & 4 == 0 {
             return;
         }
         // (base, base version, op, disp) in program order (fixed stack arrays, zero heap allocs).

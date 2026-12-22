@@ -54,7 +54,7 @@ impl StubCfg {
             stack_tso_active: mem::tso() && stack_tso(),
             hx: hostcall_enabled(),
             count_probe_hits: cfg!(test) || crate::emu::jit_stats::enabled(),
-            count_plain_hits: true,
+            count_plain_hits: cfg!(test) || crate::emu::dispatch::bridge_counters_enabled(),
             compact_plain: backend_opt() & OPT_PLAIN != 0,
             static_pic: false,
             target_ras_miss: None,
@@ -217,8 +217,8 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     //   immediately and when `XBUD` bit 0 == 0 zeroes `Cpu::ymm_hi[0..7]` in memory.
     // - `reload_xmm`: loads `v16..v31` <- `Cpu::xmm`, clears `XBUD` bit 2 = 0 (preserving NZCV),
     //   and loads `v8..v15` if `XBUD` bit 0 == 1 else re-zeros `v8..v15` via `movi #0`.
-    let (spill_xmm, spill_xmm_full, reload_xmm) = if xpin {
-        let set_spilled = enc_logic_imm(4u64, true).unwrap();
+    let set_spilled_imm = xpin.then(|| enc_logic_imm(4u64, true).unwrap());
+    let (spill_xmm, spill_xmm_full, reload_xmm) = if let Some(set_spilled) = set_spilled_imm {
         let clr_spilled = enc_logic_imm(!4u64, true).unwrap();
         let sp_pos = a.pos;
         let sp_already = a.tbnz(XBUD, 2);
@@ -796,9 +796,9 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     a.ldp_x(14, 15, 31, 48);
     // `XCPU` (`x15`) is caller-saved, so store the float return `q0` only after restoring `x8..x15`.
     a.str(128, 0, XCPU, OFF_XMM);
-    if let Some(rl_pos) = reload_xmm {
-        let rl_addr = a.addr_of(rl_pos);
-        a.bl_to(rl_addr);
+    if let Some(set_spilled) = set_spilled_imm {
+        // Defer pinned XMM reload until the next vector block (`x8` restored above may have bit 2 == 0).
+        a.logic_ri(true, 1, XBUD, XBUD, set_spilled);
     }
     if ras {
         a.ldr(64, XRAS, XCPU, OFF_RAS);
@@ -844,9 +844,12 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     a.movz(false, g(0), 1, 0);
     to_inline_done.push(a.b());
     // KIND_TIME_MS (1): x2 / 10_000 (u32 for timeGetTime/GetTickCount, u64 for GetTickCount64).
+    // Exact for all u64: floor(x * ceil(2^75 / 10_000) / 2^75) (+4 words vs movz+udiv, keeping
+    // the 16-byte-aligned GOT veneer delta unchanged).
     a.bind(is_time_ms);
-    a.movz(false, XS, 10_000, 0);
-    a.udiv(true, 2, 2, XS);
+    a.mov_imm(true, XS, 0x346d_c5d6_3886_594b);
+    a.umulh(2, 2, XS);
+    a.lsr_i(true, 2, 2, 11);
     let is_time_ms64 = a.tbnz(1, 1);
     a.mov_rr(false, g(0), 2); // zero-extend u32 -> rax (wraps mod 2^32 ms)
     to_inline_done.push(a.b());
@@ -1160,16 +1163,14 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
         a.ldr(64, XRAS, XCPU, OFF_RAS);
     }
     // Pack `XBUD = (budget << 3) | (xmm_spilled << 2) | ((zmm_hi_dirty != 0) << 1) | ((ymm_dirty | zmm_hi_dirty) != 0)`.
-    // Bit 2 starts 0 since `load_guest_state` tail-calls `reload_xmm` when `xpin` is active.
+    // Bit 2 starts 1 when `xpin` is active so pure-integer entries skip `reload_xmm` entirely.
     a.ldr(64, XBUD, XCPU, OFF_BUDGET);
     a.lsl_i(true, XBUD, XBUD, 3);
     emit_sync_xbud_dirty(a);
-    if let Some(rl_pos) = reload_xmm {
-        let rl_addr = a.addr_of(rl_pos);
-        a.b_to(rl_addr);
-    } else {
-        a.ret();
+    if let Some(set_spilled) = set_spilled_imm {
+        a.logic_ri(true, 1, XBUD, XBUD, set_spilled);
     }
+    a.ret();
 
     let save_guest_state = a.pos;
     a.patch(exit_save, save_guest_state);

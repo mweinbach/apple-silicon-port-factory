@@ -196,8 +196,11 @@ impl Asm {
         let bits = if x { 64 } else { 32 };
         self.sbfm(x, d, n, s, bits - 1);
     }
+    pub(super) fn extr(&mut self, x: bool, d: u32, n: u32, m: u32, lsb: u32) {
+        self.emit(0x1380_0000 | sf(x) | (x as u32) << 22 | m << 16 | lsb << 10 | n << 5 | d);
+    }
     pub(super) fn ror_i(&mut self, x: bool, d: u32, n: u32, s: u32) {
-        self.emit(0x1380_0000 | sf(x) | (x as u32) << 22 | n << 16 | s << 10 | n << 5 | d);
+        self.extr(x, d, n, n, s);
     }
     /// `op2`: 8 lslv, 9 lsrv, 10 asrv.
     pub(super) fn shiftv(&mut self, x: bool, op2: u32, d: u32, n: u32, m: u32) {
@@ -288,8 +291,23 @@ impl Asm {
     pub(super) fn frintn_d(&mut self, vd: u32, vn: u32) {
         self.emit(0x1E64_4000 | vn << 5 | vd);
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn frintz_d(&mut self, vd: u32, vn: u32) {
         self.emit(0x1E65_C000 | vn << 5 | vd);
+    }
+    /// Scalar `frint{32,64}{z,x}` (`FEAT_FRINTTS`). `is_x`: current `FPCR.RMode` (else trunc).
+    pub(super) fn s_frint_ts(&mut self, is_f64: bool, is_i64: bool, is_x: bool, vd: u32, vn: u32) {
+        self.emit(
+            0x1E28_4000
+                | (is_f64 as u32) << 22
+                | (is_i64 as u32) << 16
+                | (is_x as u32) << 15
+                | vn << 5
+                | vd,
+        );
+    }
+    pub(super) fn fcvtzs_s(&mut self, x: bool, d: u32, vn: u32) {
+        self.emit(0x1E38_0000 | sf(x) | vn << 5 | d);
     }
     pub(super) fn fcvtzs_d(&mut self, x: bool, d: u32, vn: u32) {
         self.emit(0x1E78_0000 | sf(x) | vn << 5 | d);

@@ -462,11 +462,8 @@ pub fn emit_macho_object_from_aot_bytes(
         push_u32(&mut sec1_init_text, w);
     }
 
-    // Section 2: `(__TEXT, __saot_code)` = contiguous stub banks + hot/cold ARM64 machine code.
-    let mut sec2_saot_code = Vec::with_capacity(code_buf_words.len() * 4);
-    for w in &code_buf_words {
-        push_u32(&mut sec2_saot_code, *w);
-    }
+    // Section 2: `(__TEXT, __saot_code)` = contiguous stub banks + hot/cold ARM64 machine code
+    // (streamed directly from `code_buf_words` when assembling the Mach-O output below).
 
     // 5. Sorted entries followed by extra dispatch checks and the module name.
     // All rows are three u32s. The signed table needs no pointer relocations.
@@ -596,7 +593,7 @@ pub fn emit_macho_object_from_aot_bytes(
     let s1_addr = 0usize;
     let s1_size = sec1_init_text.len();
     let s2_addr = align_up(s1_addr + s1_size, CODE_ALIGN);
-    let s2_size = sec2_saot_code.len();
+    let s2_size = code_buf_words.len() * 4;
     let s3_addr = align_up(s2_addr + s2_size, 8);
     let s3_size = sec3_const.len();
     let s4_addr = align_up(s3_addr + s3_size, 8);
@@ -1019,7 +1016,22 @@ pub fn emit_macho_object_from_aot_bytes(
     out.resize(seg_fileoff, 0);
     out.extend_from_slice(&sec1_init_text);
     out.resize(seg_fileoff + s2_addr, 0);
-    out.extend_from_slice(&sec2_saot_code);
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `code_buf_words` is initialized contiguous `[u32]`; on little-endian hosts
+        // its raw bytes match `u32::to_le_bytes()` and `u8` requires only 1-byte alignment.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                code_buf_words.as_ptr() as *const u8,
+                code_buf_words.len() * 4,
+            )
+        };
+        out.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    for &w in &code_buf_words {
+        push_u32(&mut out, w);
+    }
     out.resize(seg_fileoff + s3_addr, 0);
     out.extend_from_slice(&sec3_const);
     out.resize(seg_fileoff + s4_addr, 0);
