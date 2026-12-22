@@ -3999,7 +3999,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "0",
         description: "Master opt-in switch enabling all Metal 4.1 (macOS 27 / iOS 27 / MSL 4.1) optimizations unless individually overridden. 0 also pins run-time and offline MSL to 4.0.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "dxil-metal", "metal-core", "win32-rt"],
+        crates: &["d3d12-metal", "dxil-metal", "metal-core", "port-factory", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_METAL41_BLOCK_READ",
