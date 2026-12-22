@@ -596,7 +596,9 @@ pub fn vk_load_op(op: u32) -> MTLLoadAction {
 
 pub fn vk_store_op(op: u32) -> MTLStoreAction {
     match op {
-        0 => MTLStoreAction::Store,
+        // 0 = VK_ATTACHMENT_STORE_OP_STORE, 1000301000 = VK_ATTACHMENT_STORE_OP_NONE
+        // (must not discard unmodified read-only attachments on TBDR).
+        0 | 1_000_301_000 => MTLStoreAction::Store,
         _ => MTLStoreAction::DontCare,
     }
 }

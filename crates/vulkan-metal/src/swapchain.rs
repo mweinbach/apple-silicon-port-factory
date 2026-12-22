@@ -10,6 +10,7 @@ use crate::format::vk_format_to_mtl;
 use crate::resource::VkImageObj;
 use crate::sync::{VkFenceObj, VkSemaphoreObj};
 use crate::vk::*;
+use metal_core::sync::SharedEvent as MtlFence;
 use metal_core::Device;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -121,7 +122,7 @@ pub const SUPPORTED_PRESENT_MODES: &[u32] = &[
 
 struct SwapchainState {
     next_index: usize,
-    last_present_seq: Vec<u64>,
+    last_present: Vec<Option<(Arc<MtlFence>, u64)>>,
 }
 
 pub struct VkSwapchainObj {
@@ -184,27 +185,60 @@ impl VkSwapchainObj {
             image_handles,
             state: Mutex::new(SwapchainState {
                 next_index: 0,
-                last_present_seq: vec![0; count],
+                last_present: vec![None; count],
             }),
         })
     }
 
     pub fn acquire(
         &self,
+        timeout_ns: u64,
         semaphore: Option<Arc<VkSemaphoreObj>>,
         fence: Option<Arc<VkFenceObj>>,
-    ) -> (u32, u64, VkResult) {
+    ) -> (u32, VkResult) {
         let mut st = self.state.lock().unwrap();
         let idx = st.next_index;
+        let pending = st.last_present[idx].clone();
+        let has_sync = semaphore.is_some() || fence.is_some();
+        if let Some((ref ev, seq)) = pending {
+            if seq > 0 && ev.completed() < seq && !has_sync {
+                if timeout_ns == 0 {
+                    return (0, VK_NOT_READY);
+                }
+                let ms = if timeout_ns == u64::MAX {
+                    u64::MAX
+                } else {
+                    timeout_ns.div_ceil(1_000_000).max(1)
+                };
+                drop(st);
+                if !ev.wait_cpu(seq, ms) {
+                    return (0, VK_TIMEOUT);
+                }
+                st = self.state.lock().unwrap();
+                if st.next_index != idx {
+                    return (0, VK_NOT_READY);
+                }
+            }
+        }
         st.next_index = (idx + 1) % self.images.len();
-        let wait_seq = st.last_present_seq[idx];
         drop(st);
 
-        if let Some(s) = semaphore {
-            s.signal_cpu(0);
-        }
-        if let Some(f) = fence {
-            f.signal_cpu();
+        let still_pending = pending.as_ref().is_some_and(|(ev, seq)| *seq > 0 && ev.completed() < *seq);
+        if still_pending {
+            let (ev, seq) = pending.unwrap();
+            if let Some(s) = semaphore {
+                s.set_external_wait(Arc::clone(&ev), seq);
+            }
+            if let Some(f) = fence {
+                f.signal_after(&ev, seq);
+            }
+        } else {
+            if let Some(s) = semaphore {
+                s.signal_cpu(0);
+            }
+            if let Some(f) = fence {
+                f.signal_cpu();
+            }
         }
         let cur = self.surface.current_extent();
         let status = if cur.width != self.extent.width || cur.height != self.extent.height {
@@ -212,13 +246,13 @@ impl VkSwapchainObj {
         } else {
             VK_SUCCESS
         };
-        (idx as u32, wait_seq, status)
+        (idx as u32, status)
     }
 
-    pub fn note_presented(&self, index: usize, seq: u64) {
+    pub fn note_presented(&self, index: usize, timeline: Arc<MtlFence>, seq: u64) {
         let mut st = self.state.lock().unwrap();
-        if let Some(slot) = st.last_present_seq.get_mut(index) {
-            *slot = seq;
+        if let Some(slot) = st.last_present.get_mut(index) {
+            *slot = Some((timeline, seq));
         }
     }
 }

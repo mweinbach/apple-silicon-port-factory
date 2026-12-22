@@ -9,7 +9,7 @@ pub(crate) static MESH_STAGE_DRAWS: AtomicU64 = AtomicU64::new(0);
 
 /// Vulkan has no grid limit for these draws. Split larger ones, up to this many
 /// commands, before preferring one compute pre-pass.
-const MAX_CHUNKS: u32 = 64;
+pub(super) const MAX_CHUNKS: u32 = 64;
 const ONE: MTLSize = MTLSize { width: 1, height: 1, depth: 1 };
 
 /// The vertex range of one draw command, before instancing.

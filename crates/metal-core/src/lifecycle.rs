@@ -1,7 +1,7 @@
 //! Serialize the iOS scene transition with the actual driver calls, including
 //! async commit workers. Never hold the gate while waiting for GPU completion.
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Condvar, Mutex, MutexGuard,
 };
 
@@ -33,40 +33,50 @@ pub fn has_frame() -> bool {
 // Metal 4 has commit feedback instead of MTLCommandBuffer.waitUntilScheduled.
 // Track completions independently of the submission lock so a callback can
 // finish even if the driver invokes it synchronously.
-static IN_FLIGHT: Mutex<usize> = Mutex::new(0);
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static DRAIN_WAITERS: AtomicUsize = AtomicUsize::new(0);
+static DRAIN_LOCK: Mutex<()> = Mutex::new(());
 static DRAINED: Condvar = Condvar::new();
+
+#[cfg(target_os = "ios")]
+pub fn begin_flight() {
+    IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+}
 
 #[cfg(target_os = "ios")]
 pub fn track(options: &objc2_metal::MTL4CommitOptions) {
     use objc2::runtime::ProtocolObject;
     use objc2_metal::MTL4CommitFeedback;
-    *IN_FLIGHT.lock().unwrap() += 1;
+    begin_flight();
     let done = block2::RcBlock::new(
         |_: std::ptr::NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
-            completed();
+            end_flight();
         },
     );
     unsafe { options.addFeedbackHandler(&*done as *const _ as *mut _) };
 }
 
 #[cfg(any(target_os = "ios", test))]
-fn completed() {
-    let mut count = IN_FLIGHT.lock().unwrap();
-    *count -= 1;
-    if *count == 0 {
+pub fn end_flight() {
+    if IN_FLIGHT.fetch_sub(1, Ordering::SeqCst) == 1 && DRAIN_WAITERS.load(Ordering::SeqCst) != 0 {
+        let _g = DRAIN_LOCK.lock().unwrap();
         DRAINED.notify_all();
     }
 }
 
 pub fn drain() -> bool {
-    let (count, _) = DRAINED
-        .wait_timeout_while(
-            IN_FLIGHT.lock().unwrap(),
-            std::time::Duration::from_millis(500),
-            |n| *n != 0,
-        )
+    if IN_FLIGHT.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+    DRAIN_WAITERS.fetch_add(1, Ordering::SeqCst);
+    let guard = DRAIN_LOCK.lock().unwrap();
+    let (_guard, _) = DRAINED
+        .wait_timeout_while(guard, std::time::Duration::from_millis(500), |_| {
+            IN_FLIGHT.load(Ordering::SeqCst) != 0
+        })
         .unwrap();
-    *count == 0
+    DRAIN_WAITERS.fetch_sub(1, Ordering::Relaxed);
+    IN_FLIGHT.load(Ordering::Acquire) == 0
 }
 
 #[cfg(test)]
@@ -88,8 +98,8 @@ mod tests {
         set_active(true);
         worker.join().unwrap();
         assert!(has_frame());
-        *IN_FLIGHT.lock().unwrap() += 1;
-        let completion = std::thread::spawn(completed);
+        IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        let completion = std::thread::spawn(end_flight);
         assert!(drain());
         completion.join().unwrap();
     }

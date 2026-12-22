@@ -485,14 +485,14 @@ impl MetalToolchain {
         fs::write(dir.0.join("shader.metal"), source)
             .map_err(|e| Error::Io(format!("write shader.metal: {e}")))?;
         // Stable relative filenames keep temporary paths out of the input and diagnostics.
-        // If a fast-math / RTZ toolchain compiles a TU whose DXIL forbade fast-math (no
-        // kernel fast-math pragma, e.g. DISABLE_NAN_INF_OPTIMIZATION or DXBC) or emits
-        // no RTZ hardware `f32 -> f16` pack, drop the unused TU-wide flag so unrelated
-        // shaders keep IEEE math or native non-RTZ float conversions.
-        let need_fast = !self.msl.fast_math
-            || source.contains("#pragma METAL fp math_mode(fast)\n#pragma clang fp contract(fast)\n");
-        let rtz = rtz_half
-            || self.msl.rtz_fp_conversion && source.contains("uint(as_type<ushort>(half(");
+        // If a fast-math / RTZ toolchain compiles a TU whose DXIL/DXBC forbade fast-math
+        // or emits no active RTZ `f32 -> f16` pack, drop the unused TU-wide flag so
+        // unrelated shaders keep IEEE math or native non-RTZ float conversions.
+        // For DXBC TUs (`native_dxbc/math.metal`), check the emitted `#define` guards
+        // rather than matching substrings inside inactive `#ifdef` branches.
+        let (has_fast_pragma, has_rtz_pack) = msl_source_feature_requests(source);
+        let need_fast = !self.msl.fast_math || has_fast_pragma;
+        let rtz = rtz_half || (self.msl.rtz_fp_conversion && has_rtz_pack);
         let adjusted_flags;
         let flags: &[String] = if self.target.is_some()
             && (!need_fast || rtz != self.msl.rtz_fp_conversion)
@@ -530,6 +530,26 @@ impl MetalToolchain {
             .map_err(|e| Error::Io(format!("read shader.metallib: {e}")))?;
         check_shader_link(&bytes, self.target)?;
         Ok(bytes)
+    }
+}
+
+/// Returns `(requests_fast_math, requests_rtz_half_pack)` without falsely triggering
+/// on the inactive `#ifdef PF_DXBC_COMPAT` / `#ifdef PF_DXBC_RTZ_HALF` guards inside
+/// `native_dxbc/math.metal`.
+fn msl_source_feature_requests(source: &str) -> (bool, bool) {
+    const DXBC_MATH: &str = include_str!("../native_dxbc/math.metal");
+    if let Some((before, after)) = source.split_once(DXBC_MATH) {
+        let fast = before.contains("#define PF_DXBC_COMPAT 1");
+        let rtz = after.contains("uint(as_type<ushort>(half(")
+            || (fast
+                && before.contains("#define PF_DXBC_RTZ_HALF 1")
+                && after.contains("pf_pack_half("));
+        (fast, rtz)
+    } else {
+        (
+            source.contains("#pragma METAL fp math_mode(fast)\n#pragma clang fp contract(fast)\n"),
+            source.contains("uint(as_type<ushort>(half("),
+        )
     }
 }
 
@@ -757,5 +777,25 @@ mod tests {
             }
         ));
         assert!(err.to_string().contains("shader.metal"));
+    }
+
+    #[test]
+    fn dxbc_feature_scan_ignores_inactive_math_metal_guards() {
+        let math = include_str!("../native_dxbc/math.metal");
+        assert_eq!(msl_source_feature_requests(math), (false, false));
+        let compat_no_rtz = format!("#define PF_DXBC_COMPAT 1\n{math}\nvoid f() {{}}");
+        assert_eq!(msl_source_feature_requests(&compat_no_rtz), (true, false));
+        let compat_rtz_unused =
+            format!("#define PF_DXBC_COMPAT 1\n#define PF_DXBC_RTZ_HALF 1\n{math}\nvoid f() {{}}");
+        assert_eq!(
+            msl_source_feature_requests(&compat_rtz_unused),
+            (true, false)
+        );
+        let compat_rtz_used = format!(
+            "#define PF_DXBC_COMPAT 1\n#define PF_DXBC_RTZ_HALF 1\n{math}\nvoid f() {{ (void)pf_pack_half(1.0f); }}"
+        );
+        assert_eq!(msl_source_feature_requests(&compat_rtz_used), (true, true));
+        let dxil_fast = "#pragma METAL fp math_mode(fast)\n#pragma clang fp contract(fast)\n";
+        assert_eq!(msl_source_feature_requests(dxil_fast), (true, false));
     }
 }

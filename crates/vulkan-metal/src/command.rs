@@ -719,23 +719,79 @@ fn find_first_occlusion_query(cmds: &[Cmd], stop_at_next_subpass: bool) -> Optio
     None
 }
 
-fn pass_may_pause(cmds: &[Cmd], stop_at_next_subpass: bool) -> bool {
+#[derive(Clone, Copy)]
+struct PauseScanState {
+    mesh_stage_invocations: u32,
+    has_pstats: bool,
+    raster_discard: bool,
+    max_mesh_groups: u32,
+}
+
+fn pipeline_stays_in_pass(pipe: &VkPipelineObj) -> (bool, u32) {
+    // Returns `(always_in_pass, mesh_stage_invocations_multiplier)` (0 = must pause).
+    match pipe {
+        VkPipelineObj::Compute(_) | VkPipelineObj::Graphics(_) | VkPipelineObj::Mesh(_) => {
+            (true, 0)
+        }
+        VkPipelineObj::Geometry(g)
+            if crate::mesh_programs::enabled() && g.mesh_pso.is_some() =>
+        {
+            (false, g.iface.modes.invocations.max(1))
+        }
+        VkPipelineObj::Tessellation(t)
+            if crate::mesh_programs::enabled() && t.mesh.is_some() =>
+        {
+            (false, 1)
+        }
+        _ => (false, 0),
+    }
+}
+
+fn pass_may_pause(cmds: &[Cmd], stop_at_next_subpass: bool, state: &mut PauseScanState) -> bool {
     for c in cmds {
         match c {
             Cmd::DrawMeshTasksIndirectCount { .. } => return true,
-            Cmd::BeginQuery { pool, .. }
-                if pool.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS
-                    && pool.pipeline_stats_mask()
-                        & VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT
-                        != 0 =>
+            Cmd::BeginQuery { pool, .. } if pool.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS => {
+                if pool.pipeline_stats_mask()
+                    & VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT
+                    != 0
+                    || state.mesh_stage_invocations != 0
+                {
+                    return true;
+                }
+                state.has_pstats = true;
+            }
+            Cmd::EndQuery { pool, .. } if pool.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS => {
+                state.has_pstats = false;
+            }
+            Cmd::SetRasterizerDiscard(b) => {
+                state.raster_discard = *b;
+                if *b && state.mesh_stage_invocations != 0 {
+                    return true;
+                }
+            }
+            Cmd::BindPipeline { pipeline, .. } => {
+                if matches!(**pipeline, VkPipelineObj::Compute(_)) {
+                    continue;
+                }
+                let (always, inv) = pipeline_stays_in_pass(pipeline);
+                if !always && inv == 0 {
+                    return true;
+                }
+                state.mesh_stage_invocations = inv;
+                if inv != 0 && (state.has_pstats || state.raster_discard) {
+                    return true;
+                }
+            }
+            Cmd::Draw { vertex_count, .. } | Cmd::DrawIndexed { index_count: vertex_count, .. }
+                if state.mesh_stage_invocations != 0
+                    && vertex_count.saturating_mul(state.mesh_stage_invocations)
+                        > state.max_mesh_groups =>
             {
                 return true;
             }
-            Cmd::BindPipeline { pipeline, .. }
-                if !matches!(
-                    **pipeline,
-                    VkPipelineObj::Compute(_) | VkPipelineObj::Graphics(_) | VkPipelineObj::Mesh(_)
-                ) =>
+            Cmd::DrawIndirect { .. } | Cmd::DrawIndexedIndirect { .. }
+                if state.mesh_stage_invocations != 0 =>
             {
                 return true;
             }
@@ -753,7 +809,7 @@ fn pass_may_pause(cmds: &[Cmd], stop_at_next_subpass: bool) -> bool {
             Cmd::EndRenderPass | Cmd::EndRendering => break,
             Cmd::NextSubpass if stop_at_next_subpass => break,
             Cmd::ExecuteCommands(lists) => {
-                if lists.iter().any(|sub| pass_may_pause(sub, false)) {
+                if lists.iter().any(|sub| pass_may_pause(sub, false, state)) {
                     return true;
                 }
             }
@@ -1266,6 +1322,42 @@ impl<'a> Encoder<'a> {
         self.dispatch_util_1d("vk_geom_compact", struct_bytes(&cp), max_threads.max(1))?;
         Ok((compact_draw_addr, compact_idx_addr, clip_ind_addr))
     }
+    fn should_force_store(&self, rest: &[Cmd], stop_at_next_subpass: bool) -> bool {
+        if self.desc_has_ycbcr(false)
+            || self
+                .active_pstats_addr()
+                .is_some_and(|(m, _)| m & VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT != 0)
+        {
+            return true;
+        }
+        let mesh_stage_invocations = match self.graphics_pipe.as_deref() {
+            None => 0,
+            Some(p) => {
+                let (always, inv) = pipeline_stays_in_pass(p);
+                if !always && inv == 0 {
+                    return true;
+                }
+                inv
+            }
+        };
+        let has_pstats = self.active_pstats.is_some();
+        let raster_discard = self.dyn_state.rasterizer_discard == Some(true);
+        if mesh_stage_invocations != 0 && (has_pstats || raster_discard) {
+            return true;
+        }
+        let mut state = PauseScanState {
+            mesh_stage_invocations,
+            has_pstats,
+            raster_discard,
+            max_mesh_groups: self
+                .dev
+                .profile
+                .max_mesh_grid_dim
+                .saturating_mul(mesh_stages::MAX_CHUNKS),
+        };
+        pass_may_pause(rest, stop_at_next_subpass, &mut state)
+    }
+
     fn end_encoder(&mut self) {
         let had_ts = std::mem::take(&mut self.encoder_had_ts);
         self.render_ts_count = 0;
@@ -1673,6 +1765,7 @@ impl<'a> Encoder<'a> {
                 let view = fb.attachments.get(ds_idx as usize).ok_or("bad fb ds attachment")?;
                 self.scratch.keep.views.push(Arc::clone(view));
                 let is_first = subpass_idx == 0 && !is_resume;
+                let keep_for_later = force_store || subpass_idx + 1 < rp.subpasses.len();
                 if vk_is_depth_format(desc.format) {
                     self.has_depth_att = true;
                     let da = pass.depthAttachment();
@@ -1686,7 +1779,7 @@ impl<'a> Encoder<'a> {
                         &view.texture,
                         desc.store_op,
                         false,
-                        force_store,
+                        keep_for_later,
                     ));
                     if is_first && desc.load_op == 1 {
                         if let Some(c) = clears.get(ds_idx as usize) {
@@ -1707,7 +1800,7 @@ impl<'a> Encoder<'a> {
                         &view.texture,
                         desc.stencil_store_op,
                         false,
-                        force_store,
+                        keep_for_later,
                     ));
                     if is_first && desc.stencil_load_op == 1 {
                         if let Some(c) = clears.get(ds_idx as usize) {
@@ -5069,19 +5162,7 @@ impl<'a> Encoder<'a> {
                     clears,
                 } => {
                     let occ = find_first_occlusion_query(&cmds[cmd_idx + 1..], true);
-                    let force_store = pass_may_pause(&cmds[cmd_idx + 1..], true)
-                        || self.desc_has_ycbcr(false)
-                        || self.active_pstats_addr().is_some_and(|(m, _)| {
-                            m & VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT != 0
-                        })
-                        || matches!(
-                            self.graphics_pipe.as_deref(),
-                            Some(
-                                VkPipelineObj::Geometry(_)
-                                    | VkPipelineObj::Tessellation(_)
-                                    | VkPipelineObj::TessGeom(_),
-                            )
-                        );
+                    let force_store = self.should_force_store(&cmds[cmd_idx + 1..], true);
                     self.paused_render = false;
                     self.open_render_subpass(
                         render_pass,
@@ -5112,19 +5193,7 @@ impl<'a> Encoder<'a> {
                         arp.subpass += 1;
                         let _ = arp.render_area;
                         let occ = find_first_occlusion_query(&cmds[cmd_idx + 1..], true);
-                        let force_store = pass_may_pause(&cmds[cmd_idx + 1..], true)
-                            || self.desc_has_ycbcr(false)
-                            || self.active_pstats_addr().is_some_and(|(m, _)| {
-                                m & VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT != 0
-                            })
-                            || matches!(
-                                self.graphics_pipe.as_deref(),
-                                Some(
-                                VkPipelineObj::Geometry(_)
-                                    | VkPipelineObj::Tessellation(_)
-                                    | VkPipelineObj::TessGeom(_),
-                            )
-                            );
+                        let force_store = self.should_force_store(&cmds[cmd_idx + 1..], true);
                         self.paused_render = false;
                         self.open_render_subpass(
                             &arp.render_pass,
@@ -5160,19 +5229,7 @@ impl<'a> Encoder<'a> {
                     stencil,
                 } => {
                     let occ = find_first_occlusion_query(&cmds[cmd_idx + 1..], false);
-                    let force_store = pass_may_pause(&cmds[cmd_idx + 1..], false)
-                        || self.desc_has_ycbcr(false)
-                        || self.active_pstats_addr().is_some_and(|(m, _)| {
-                            m & VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT != 0
-                        })
-                        || matches!(
-                            self.graphics_pipe.as_deref(),
-                            Some(
-                                VkPipelineObj::Geometry(_)
-                                    | VkPipelineObj::Tessellation(_)
-                                    | VkPipelineObj::TessGeom(_),
-                            )
-                        );
+                    let force_store = self.should_force_store(&cmds[cmd_idx + 1..], false);
                     self.paused_render = false;
                     self.open_dynamic_rendering(
                         *render_area,

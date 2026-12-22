@@ -4988,6 +4988,7 @@ fn metal41_set_resource_min_lod_propagates_to_srv_hardware_view() {
                 Some(v) => std::env::set_var(self.key, v),
                 None => std::env::remove_var(self.key),
             }
+            d3d12_metal::metal::m41::reset_env_cache();
         }
     }
     let _g_master = EnvGuard { key: "PORT_METAL41", prev: std::env::var_os("PORT_METAL41") };
@@ -4996,6 +4997,7 @@ fn metal41_set_resource_min_lod_propagates_to_srv_hardware_view() {
         prev: std::env::var_os("PORT_METAL41_VIEW_MIN_LOD"),
     };
     std::env::set_var("PORT_METAL41_VIEW_MIN_LOD", "1");
+    d3d12_metal::metal::m41::reset_env_cache();
 
     unsafe {
         let mut dev: *mut c_void = std::ptr::null_mut();

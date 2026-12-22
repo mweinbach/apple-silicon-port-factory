@@ -1915,15 +1915,42 @@ impl PipelineCache {
                 })
             })
         };
-        match try_compile(Some(LANGUAGE_VERSION_4_1)) {
-            Ok(lib) => Ok(lib),
-            Err(e) if is_transient_xpc_interrupt(&e) => Err(e),
-            Err(_) => match try_compile(Some(MTLLanguageVersion(4 << 16))) {
-                Ok(lib) => Ok(lib),
-                Err(e) if is_transient_xpc_interrupt(&e) => Err(e),
-                Err(_) => try_compile(None),
-            },
-        }
+        static MAX_VER: OnceLock<Option<MTLLanguageVersion>> = OnceLock::new();
+        let probed = *MAX_VER.get_or_init(|| {
+            let probe_ver = |ver: MTLLanguageVersion| {
+                objc2::rc::autoreleasepool(|_| {
+                    let opts = MTLCompileOptions::new();
+                    opts.setLanguageVersion(ver);
+                    let desc = MTL4LibraryDescriptor::new();
+                    desc.setSource(Some(&NSString::from_str("kernel void _pf_ver_probe() {}")));
+                    desc.setOptions(Some(&opts));
+                    let _compile_guard = self.flush_core.compile_lock.read().unwrap();
+                    let compiler = self.flush_core.compiler.read().unwrap();
+                    guarded("_pf_ver_probe", || compiler.newLibraryWithDescriptor_error(&desc))
+                        .is_ok_and(|r| r.is_ok())
+                })
+            };
+            if probe_ver(LANGUAGE_VERSION_4_1) {
+                Some(LANGUAGE_VERSION_4_1)
+            } else if probe_ver(MTLLanguageVersion(4 << 16)) {
+                Some(MTLLanguageVersion(4 << 16))
+            } else {
+                None
+            }
+        });
+        let pin_40 = std::env::var("PORT_METAL41").ok().is_some_and(|v| {
+            let t = v.trim();
+            t == "0"
+                || t.eq_ignore_ascii_case("false")
+                || t.eq_ignore_ascii_case("no")
+                || t.eq_ignore_ascii_case("off")
+        });
+        let ver = if pin_40 && probed == Some(LANGUAGE_VERSION_4_1) {
+            Some(MTLLanguageVersion(4 << 16))
+        } else {
+            probed
+        };
+        try_compile(ver)
     }
 
     /// Builds a [`MTLComputePipelineState`] for `function_name` in `lib` through [`MTL4Compiler`]

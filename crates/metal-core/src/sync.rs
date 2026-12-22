@@ -36,12 +36,15 @@ fn load_epoch() -> u64 {
 
 /// Shared completion-tracking state kept behind `Arc` so in-flight listener
 /// blocks never dangle if the owning [`SharedEvent`] is dropped early.
-#[repr(C)]
+/// `completed` (written by the listener thread, read by pollers) is isolated
+/// on its own 128-byte Apple Silicon cache line from `emitted`/`armed`.
+#[repr(C, align(128))]
 pub struct CompletionState {
     completed: AtomicU64,
+    last_global_epoch: AtomicU64,
+    _pad: [u64; 14],
     emitted: AtomicU64,
     armed: AtomicU64,
-    last_global_epoch: AtomicU64,
 }
 
 impl CompletionState {
@@ -136,9 +139,10 @@ impl SharedEvent {
             ev,
             state: Arc::new(CompletionState {
                 completed: AtomicU64::new(initial),
+                last_global_epoch: AtomicU64::new(load_epoch()),
+                _pad: [0; 14],
                 emitted: AtomicU64::new(initial),
                 armed: AtomicU64::new(0),
-                last_global_epoch: AtomicU64::new(load_epoch()),
             }),
             on_observe,
         })

@@ -1032,6 +1032,7 @@ fn metal41_mpp_gpu_gemm_matches_cpu_for_f32_and_f16() {
                     Some(v) => std::env::set_var(self.key, v),
                     None => std::env::remove_var(self.key),
                 }
+                d3d12_metal::metal::m41::reset_env_cache();
             }
         }
         let _g_master = EnvGuard { key: "PORT_METAL41", prev: std::env::var_os("PORT_METAL41") };
@@ -1040,6 +1041,7 @@ fn metal41_mpp_gpu_gemm_matches_cpu_for_f32_and_f16() {
             prev: std::env::var_os("PORT_METAL41_DIRECTML_GPU"),
         };
         std::env::set_var("PORT_METAL41_DIRECTML_GPU", "1");
+        d3d12_metal::metal::m41::reset_env_cache();
 
         let mut d3d_dev = std::ptr::null_mut();
         let mut dml_dev = std::ptr::null_mut();
@@ -1100,6 +1102,7 @@ fn metal41_mpp_gpu_gemm_matches_cpu_for_f32_and_f16() {
 
         // Compare against CPU path with PORT_METAL41_DIRECTML_GPU=0.
         std::env::set_var("PORT_METAL41_DIRECTML_GPU", "0");
+        d3d12_metal::metal::m41::reset_env_cache();
         let y_cpu_buf = make_d3d12_buffer(d3d_dev, 2 * 3 * 2 * 4, heap_type::DEFAULT);
         dispatch_compiled(dml_dev, &op, &[a_buf, b_buf, c_buf], &[96, 64, 16], &[y_cpu_buf], &[48]);
         let y_cpu = read_f32_buf(y_cpu_buf, 12);

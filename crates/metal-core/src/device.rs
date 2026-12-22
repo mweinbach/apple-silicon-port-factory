@@ -447,6 +447,7 @@ pub fn device() -> Option<&'static Device> {
                 return None;
             }
             let rsd = MTLResidencySetDescriptor::new();
+            unsafe { rsd.setInitialCapacity(1024) };
             rsd.setLabel(Some(&objc2_foundation::NSString::from_str(
                 "port metal4 device residency",
             )));
@@ -519,10 +520,13 @@ impl Device {
     /// `PORT_VRAM_MB` / `AW2_VRAM_MB` if set; clamps to `MIN_REPORTED_VRAM` on iOS
     /// and `[MIN_REPORTED_VRAM, MAX_REPORTED_VRAM]` on macOS.
     pub fn reported_vram(&self) -> u64 {
-        if let Some(mb) = std::env::var("PORT_VRAM_MB")
-            .or_else(|_| std::env::var("AW2_VRAM_MB"))
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
+        static OVERRIDE_MB: OnceLock<Option<u64>> = OnceLock::new();
+        if let Some(mb) = *OVERRIDE_MB.get_or_init(|| {
+            std::env::var("PORT_VRAM_MB")
+                .or_else(|_| std::env::var("AW2_VRAM_MB"))
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+        })
         {
             return mb << 20;
         }
@@ -625,11 +629,40 @@ impl Device {
                 .store(false, Ordering::Release);
             (ops, add_seq, op_seq)
         };
-        for op in &ops {
-            match op {
-                StagedResidencyOp::Add(a) => self.residency.addAllocation(&**a),
-                StagedResidencyOp::Remove(a) => self.residency.removeAllocation(&**a),
+        let mut i = 0;
+        let mut batch: [std::mem::MaybeUninit<NonNull<ProtocolObject<dyn MTLAllocation>>>; 64] =
+            [std::mem::MaybeUninit::uninit(); 64];
+        while i < ops.len() {
+            let is_add = matches!(ops[i], StagedResidencyOp::Add(_));
+            let mut n = 0;
+            while i + n < ops.len() && n < batch.len() {
+                match (&ops[i + n], is_add) {
+                    (StagedResidencyOp::Add(a), true) | (StagedResidencyOp::Remove(a), false) => {
+                        batch[n].write(NonNull::from(&**a));
+                        n += 1;
+                    }
+                    _ => break,
+                }
             }
+            if n == 1 {
+                let ptr = unsafe { batch[0].assume_init().as_ref() };
+                if is_add {
+                    self.residency.addAllocation(ptr);
+                } else {
+                    self.residency.removeAllocation(ptr);
+                }
+            } else if let Some(first) =
+                NonNull::new(batch.as_ptr() as *mut NonNull<ProtocolObject<dyn MTLAllocation>>)
+            {
+                unsafe {
+                    if is_add {
+                        self.residency.addAllocations_count(first, n);
+                    } else {
+                        self.residency.removeAllocations_count(first, n);
+                    }
+                }
+            }
+            i += n;
         }
         self.residency.commit();
         RES_COMMIT_COUNT.fetch_add(1, Ordering::Relaxed);

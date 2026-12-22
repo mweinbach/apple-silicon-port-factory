@@ -1757,7 +1757,9 @@ impl Resource {
         let full_slices = (0, (t.arrayLength() as u32).max(1) * if t.textureType() == MTLTextureType::TypeCube || t.textureType() == MTLTextureType::TypeCubeArray { 6 } else { 1 });
         // Metal 4.1 applies `MTLTextureViewDescriptor.minLOD` after adding `levelRange.location`
         // (`mips.0`), so both D3D `ResourceMinLODClamp` and Metal `minLOD` are resource-relative.
-        let abs_min_lod = if super::device().is_some_and(|d| d.supports_texture_view_min_lod()) {
+        let abs_min_lod = if min_lod > mips.0 as f32
+            && super::device().is_some_and(|d| d.supports_texture_view_min_lod())
+        {
             super::m41::resolve_view_min_lod(mips, min_lod)
         } else {
             0.0
@@ -1920,7 +1922,9 @@ impl Resource {
         let t = self.texture()?;
         let full_mips = (0, t.mipmapLevelCount() as u32);
         let full_slices = (0, (t.arrayLength() as u32).max(1) * if t.textureType() == MTLTextureType::TypeCube || t.textureType() == MTLTextureType::TypeCubeArray { 6 } else { 1 });
-        let abs_min_lod = if super::device().is_some_and(|d| d.supports_texture_view_min_lod()) {
+        let abs_min_lod = if min_lod > mips.0 as f32
+            && super::device().is_some_and(|d| d.supports_texture_view_min_lod())
+        {
             super::m41::resolve_view_min_lod(mips, min_lod)
         } else {
             0.0

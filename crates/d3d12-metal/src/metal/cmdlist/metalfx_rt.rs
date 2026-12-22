@@ -2378,64 +2378,90 @@ impl CommandList {
         let (staged_color, staged_depth, staged_motion, staged_reactive) = if has_input_subrect
             && !use_native_input_offsets
         {
-            let Some(sc) = self.blit_subrect_to_scratch(
-                sv,
-                params.color_origin,
-                in_w,
-                in_h,
-                1,
-                s_fmt,
-                color_usage,
-                touch,
-                tight_stages,
-            )?
-            else {
-                return Ok(false);
+            let needs_stage = |tex: &MtlTexture, origin: [u32; 2], ew: u32, eh: u32, req| {
+                origin != [0, 0]
+                    || tex.width() as u32 != ew
+                    || tex.height() as u32 != eh
+                    || !tex.usage().contains(req)
             };
-            let Some(sd) = self.blit_subrect_to_scratch(
-                &depth_v,
-                params.depth_origin,
-                in_w,
-                in_h,
-                2,
-                depth_fmt,
-                depth_usage,
-                touch,
-                tight_stages,
-            )?
-            else {
-                return Ok(false);
-            };
-            let Some(sm) = self.blit_subrect_to_scratch(
-                &motion_v,
-                params.motion_origin,
-                exp_mv_w,
-                exp_mv_h,
-                3,
-                motion_fmt,
-                motion_usage,
-                touch,
-                tight_stages,
-            )?
-            else {
-                return Ok(false);
-            };
-            let sr = if let (Some(rv), Some(rf)) = (&reactive_v, reactive_fmt) {
-                self.blit_subrect_to_scratch(
-                    rv,
-                    params.reactive_origin,
+            let sc = if needs_stage(sv, params.color_origin, in_w, in_h, color_usage) {
+                let Some(s) = self.blit_subrect_to_scratch(
+                    sv,
+                    params.color_origin,
                     in_w,
                     in_h,
-                    4,
-                    rf,
-                    reactive_usage,
+                    1,
+                    s_fmt,
+                    color_usage,
                     touch,
                     tight_stages,
                 )?
+                else {
+                    return Ok(false);
+                };
+                Some(s)
             } else {
                 None
             };
-            (Some(sc), Some(sd), Some(sm), sr)
+            let sd = if needs_stage(&depth_v, params.depth_origin, in_w, in_h, depth_usage) {
+                let Some(s) = self.blit_subrect_to_scratch(
+                    &depth_v,
+                    params.depth_origin,
+                    in_w,
+                    in_h,
+                    2,
+                    depth_fmt,
+                    depth_usage,
+                    touch,
+                    tight_stages,
+                )?
+                else {
+                    return Ok(false);
+                };
+                Some(s)
+            } else {
+                None
+            };
+            let sm = if needs_stage(&motion_v, params.motion_origin, exp_mv_w, exp_mv_h, motion_usage)
+            {
+                let Some(s) = self.blit_subrect_to_scratch(
+                    &motion_v,
+                    params.motion_origin,
+                    exp_mv_w,
+                    exp_mv_h,
+                    3,
+                    motion_fmt,
+                    motion_usage,
+                    touch,
+                    tight_stages,
+                )?
+                else {
+                    return Ok(false);
+                };
+                Some(s)
+            } else {
+                None
+            };
+            let sr = if let (Some(rv), Some(rf)) = (&reactive_v, reactive_fmt) {
+                if needs_stage(rv, params.reactive_origin, in_w, in_h, reactive_usage) {
+                    self.blit_subrect_to_scratch(
+                        rv,
+                        params.reactive_origin,
+                        in_w,
+                        in_h,
+                        4,
+                        rf,
+                        reactive_usage,
+                        touch,
+                        tight_stages,
+                    )?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (sc, sd, sm, sr)
         } else {
             (None, None, None, None)
         };

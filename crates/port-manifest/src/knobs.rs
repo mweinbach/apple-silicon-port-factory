@@ -4005,8 +4005,8 @@ pub const KNOBS: &[KnobSpec] = &[
         name: "PORT_METAL41_BLOCK_READ",
         aliases: &[],
         kind: KnobType::Bool,
-        default: "0",
-        description: "Use MSL 4.1 multipixel block_read<2,1> and SIMD/release-atomic variants for internal clear/present/reactive/diag kernels (defaults to PORT_METAL41).",
+        default: "1",
+        description: "Use MSL 4.1 multipixel block_read<2,1> and SIMD/release-atomic variants for internal clear/present/reactive/diag kernels (on unless 0 or PORT_METAL41=0).",
         affects_aot_key: false,
         crates: &["d3d12-metal", "metal-core"],
     },
@@ -4041,8 +4041,8 @@ pub const KNOBS: &[KnobSpec] = &[
         name: "PORT_METAL41_METALFX_OFFSETS",
         aliases: &[],
         kind: KnobType::Bool,
-        default: "0",
-        description: "Use macOS 27 MTL4FXTemporalScaler zero-copy content and output subrect offsets to avoid staging blits (defaults to PORT_METAL41).",
+        default: "1",
+        description: "Use macOS 27 MTL4FXTemporalScaler zero-copy content and output subrect offsets to avoid staging blits (on unless 0 or PORT_METAL41=0).",
         affects_aot_key: false,
         crates: &["d3d12-metal", "metal-core"],
     },
@@ -6921,7 +6921,12 @@ mod tests {
             );
         }
         for spec in KNOBS {
-            if spec.name.starts_with("PORT_METAL41") {
+            if spec.name.starts_with("PORT_METAL41")
+                && !matches!(
+                    spec.name,
+                    "PORT_METAL41_BLOCK_READ" | "PORT_METAL41_METALFX_OFFSETS"
+                )
+            {
                 assert!(
                     matches!(spec.default, "0" | ""),
                     "experimental Metal 4.1 knob {} must default OFF, got {:?}",

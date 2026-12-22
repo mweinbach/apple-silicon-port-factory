@@ -13,8 +13,81 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSRange;
 use objc2_metal::*;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Retains `VkDeviceMemoryObj` backing currently mapped into a sparse resource's
+/// tile ranges/regions so unmaps and resource drops release memory once retired.
+#[derive(Default)]
+pub(crate) struct SparseBindings {
+    /// Non-overlapping `(start_tile, end_tile, memory)` ranges (buffers and opaque tails).
+    ranges: Vec<(usize, usize, Arc<VkDeviceMemoryObj>)>,
+    /// Per-tile `(mip, slice, tx, ty, tz)` mappings for sparse images.
+    tiles: HashMap<(u32, u32, u32, u32, u32), Arc<VkDeviceMemoryObj>>,
+}
+
+impl SparseBindings {
+    pub(crate) fn update_range(
+        &mut self,
+        start: usize,
+        len: usize,
+        mem: Option<Arc<VkDeviceMemoryObj>>,
+        retired: &mut Vec<Arc<VkDeviceMemoryObj>>,
+    ) {
+        if len == 0 {
+            return;
+        }
+        let end = start.saturating_add(len);
+        let mut next = Vec::with_capacity(self.ranges.len() + 2);
+        for (rs, re, rm) in self.ranges.drain(..) {
+            if re <= start || rs >= end {
+                next.push((rs, re, rm));
+            } else {
+                if rs < start {
+                    next.push((rs, start, Arc::clone(&rm)));
+                }
+                if re > end {
+                    next.push((end, re, Arc::clone(&rm)));
+                }
+                retired.push(rm);
+            }
+        }
+        if let Some(m) = mem {
+            next.push((start, end, m));
+        }
+        self.ranges = next;
+    }
+
+    pub(crate) fn update_tiles(
+        &mut self,
+        mip: u32,
+        slice: u32,
+        ox: u32,
+        oy: u32,
+        oz: u32,
+        sx: u32,
+        sy: u32,
+        sz: u32,
+        mem: Option<Arc<VkDeviceMemoryObj>>,
+        retired: &mut Vec<Arc<VkDeviceMemoryObj>>,
+    ) {
+        for dz in 0..sz {
+            for dy in 0..sy {
+                for dx in 0..sx {
+                    let key = (mip, slice, ox + dx, oy + dy, oz + dz);
+                    let prev = match &mem {
+                        Some(m) => self.tiles.insert(key, Arc::clone(m)),
+                        None => self.tiles.remove(&key),
+                    };
+                    if let Some(p) = prev {
+                        retired.push(p);
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct BoundBuffer {
@@ -30,6 +103,7 @@ pub struct VkBufferObj {
     bound: OnceLock<BoundBuffer>,
     /// Placement-sparse backing buffer (created up front without `vkBindBufferMemory`).
     sparse_mtl: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    pub(crate) sparse_bindings: Mutex<SparseBindings>,
 }
 
 unsafe impl Send for VkBufferObj {}
@@ -72,6 +146,7 @@ impl VkBufferObj {
             is_sparse,
             bound,
             sparse_mtl,
+            sparse_bindings: Mutex::new(SparseBindings::default()),
         })
     }
 
@@ -383,6 +458,7 @@ pub struct VkImageObj {
     plane_memories: [OnceLock<Arc<VkDeviceMemoryObj>>; 3],
     pub ycbcr_gen: AtomicU64,
     pub host_linear: AtomicBool,
+    pub(crate) sparse_bindings: Mutex<SparseBindings>,
 }
 
 unsafe impl Send for VkImageObj {}
@@ -420,6 +496,7 @@ impl VkImageObj {
                 plane_memories: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
                 ycbcr_gen: AtomicU64::new(1),
                 host_linear: AtomicBool::new(false),
+                sparse_bindings: Mutex::new(SparseBindings::default()),
             });
         }
         let (desc, mtl_format) = make_texture_descriptor(
@@ -462,6 +539,7 @@ impl VkImageObj {
             plane_memories: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
             ycbcr_gen: AtomicU64::new(0),
             host_linear: AtomicBool::new(false),
+            sparse_bindings: Mutex::new(SparseBindings::default()),
         })
     }
 
@@ -565,6 +643,7 @@ impl VkImageObj {
             plane_memories: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
             ycbcr_gen: AtomicU64::new(0),
             host_linear: AtomicBool::new(false),
+            sparse_bindings: Mutex::new(SparseBindings::default()),
         };
         let _ = obj.texture.set(tex);
         Ok(obj)

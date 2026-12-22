@@ -38,9 +38,8 @@ fn mtl_usage(flags: VkFlags) -> MTLAccelerationStructureUsage {
     }
     if flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR != 0 {
         u |= MTLAccelerationStructureUsage::PreferFastBuild;
-    }
-    if flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR != 0 {
-        u |= MTLAccelerationStructureUsage::ExtendedLimits;
+    } else if flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR != 0 {
+        u |= MTLAccelerationStructureUsage::PreferFastIntersection;
     }
     u
 }

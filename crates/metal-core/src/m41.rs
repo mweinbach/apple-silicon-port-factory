@@ -16,8 +16,8 @@
 //! | `PORT_METAL41_RTZ_FP` | follows `PORT_METAL41` | MSL 4.1 `MTLFloatingPointConversionRoundingModeTowardZero` / `-fmetal-rtz-fp-conversion` |
 //! | `PORT_METAL41_SPIRV` | follows `PORT_METAL41` | `-std=metal4.1` for offline MSL. Unset, explicit OS 27+ targets already use it and `0` pins them to 4.0 |
 //! | `PORT_METAL41_VIEW_MIN_LOD` | follows `PORT_METAL41` | Hardware `MTLTextureViewDescriptor.minLOD` for D3D12 `ResourceMinLODClamp`, D3D11 `SetResourceMinLOD` & `VK_EXT_image_view_min_lod` |
-//! | `PORT_METAL41_BLOCK_READ` | follows `PORT_METAL41` | MSL 4.1 multipixel `block_read<2, 1>` + SIMD/acq-rel variants for internal `clear.rs` utility kernels |
-//! | `PORT_METAL41_METALFX_OFFSETS` | follows `PORT_METAL41` | Zero-copy `MTL4FXTemporalScaler` content & output offsets (`colorContentOffsetX/Y`, `outputOffsetX/Y`, etc.) |
+//! | `PORT_METAL41_BLOCK_READ` | `1` (unless `PORT_METAL41=0`) | MSL 4.1 multipixel `block_read<2, 1>` + SIMD/acq-rel variants for internal `clear.rs` utility kernels |
+//! | `PORT_METAL41_METALFX_OFFSETS` | `1` (unless `PORT_METAL41=0`) | Zero-copy `MTL4FXTemporalScaler` content & output offsets (`colorContentOffsetX/Y`, `outputOffsetX/Y`, etc.) |
 //! | `PORT_METAL41_RGB32_TBUF` | follows `PORT_METAL41` | Read-only `MTLPixelFormatRGB{8,16,32}*` texture-buffer SRVs & Vulkan uniform texel buffers on `Apple10`+ GPUs |
 //! | `PORT_METAL41_DIRECTML_GPU` | follows `PORT_METAL41` | GPU DirectML GEMM offload via MSL 4.1 `tensor_inline` + `mpp::tensor_ops::matmul2d` |
 //! | `PORT_METAL41_FORWARD_PROGRESS` | `""` | `MTL4ComputePipelineDescriptor.forwardProgressUsage` (`auto`, `weak`, `simdgroup_parallel`) |
@@ -31,12 +31,19 @@ use objc2::runtime::{AnyClass, AnyObject, Bool, ProtocolObject};
 use objc2::{msg_send, sel};
 use objc2_foundation::{NSRange, NSString};
 use objc2_metal::*;
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::OnceLock;
 
 /// Parse a boolean knob value (`"0"`, `"false"`, `"no"`, `"off"` => `false`; any
 /// other nonempty value => `true`).
+#[inline]
 pub fn parse_bool_knob(v: &str) -> bool {
     let t = v.trim();
-    !t.is_empty() && !matches!(t.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
+    !t.is_empty()
+        && !(t == "0"
+            || t.eq_ignore_ascii_case("false")
+            || t.eq_ignore_ascii_case("no")
+            || t.eq_ignore_ascii_case("off"))
 }
 
 fn env_bool_opt(name: &str) -> Option<bool> {
@@ -46,27 +53,95 @@ fn env_bool_opt(name: &str) -> Option<bool> {
         .map(|v| parse_bool_knob(&v))
 }
 
+#[inline]
+fn cached_bool(slot: &AtomicU8, compute: impl FnOnce() -> bool) -> bool {
+    match slot.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let v = compute();
+            slot.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+            v
+        }
+    }
+}
+
+#[inline]
+fn cached_opt_bool(slot: &AtomicU8, compute: impl FnOnce() -> Option<bool>) -> Option<bool> {
+    match slot.load(Ordering::Relaxed) {
+        1 => None,
+        2 => Some(false),
+        3 => Some(true),
+        _ => {
+            let v = compute();
+            let enc = match v {
+                None => 1,
+                Some(false) => 2,
+                Some(true) => 3,
+            };
+            slot.store(enc, Ordering::Relaxed);
+            v
+        }
+    }
+}
+
+static CACHE_MASTER_OPT: AtomicU8 = AtomicU8::new(0);
+static CACHE_VIEW_MIN_LOD_OPT: AtomicU8 = AtomicU8::new(0);
+static CACHE_BLOCK_READ_OPT: AtomicU8 = AtomicU8::new(0);
+static CACHE_METALFX_OFFSETS_OPT: AtomicU8 = AtomicU8::new(0);
+static CACHE_RGB32_TBUF_OPT: AtomicU8 = AtomicU8::new(0);
+static CACHE_DIRECTML_GPU_OPT: AtomicU8 = AtomicU8::new(0);
+static CACHE_AUTO_COMPAT: AtomicU8 = AtomicU8::new(0);
+static CACHE_COMPUTE_SCHED: AtomicU32 = AtomicU32::new(0);
+
+/// Clear cached `PORT_METAL41*` / `PORT_SHADER_PROFILE` reads. For unit tests that
+/// mutate environment variables mid-process.
+pub fn reset_env_cache() {
+    CACHE_MASTER_OPT.store(0, Ordering::Relaxed);
+    CACHE_VIEW_MIN_LOD_OPT.store(0, Ordering::Relaxed);
+    CACHE_BLOCK_READ_OPT.store(0, Ordering::Relaxed);
+    CACHE_METALFX_OFFSETS_OPT.store(0, Ordering::Relaxed);
+    CACHE_RGB32_TBUF_OPT.store(0, Ordering::Relaxed);
+    CACHE_DIRECTML_GPU_OPT.store(0, Ordering::Relaxed);
+    CACHE_AUTO_COMPAT.store(0, Ordering::Relaxed);
+    CACHE_COMPUTE_SCHED.store(0, Ordering::Relaxed);
+}
+
+#[inline]
+fn master_opt() -> Option<bool> {
+    cached_opt_bool(&CACHE_MASTER_OPT, || env_bool_opt("PORT_METAL41"))
+}
+
 /// Master Metal 4.1 opt-in knob (`PORT_METAL41=1`, default `false`).
 #[inline]
 pub fn master_enabled() -> bool {
-    env_bool_opt("PORT_METAL41").unwrap_or(false)
+    master_opt().unwrap_or(false)
+}
+
+#[inline]
+fn sub_knob_opt_cached(slot: &AtomicU8, name: &str) -> Option<bool> {
+    cached_opt_bool(slot, || env_bool_opt(name).or_else(master_opt))
 }
 
 #[inline]
 fn sub_knob_opt(name: &str) -> Option<bool> {
-    env_bool_opt(name).or_else(|| env_bool_opt("PORT_METAL41"))
-}
-
-#[inline]
-fn sub_knob(name: &str) -> bool {
-    sub_knob_opt(name).unwrap_or(false)
+    match name {
+        "PORT_METAL41_VIEW_MIN_LOD" => sub_knob_opt_cached(&CACHE_VIEW_MIN_LOD_OPT, name),
+        "PORT_METAL41_BLOCK_READ" => sub_knob_opt_cached(&CACHE_BLOCK_READ_OPT, name),
+        "PORT_METAL41_METALFX_OFFSETS" => sub_knob_opt_cached(&CACHE_METALFX_OFFSETS_OPT, name),
+        "PORT_METAL41_RGB32_TBUF" => sub_knob_opt_cached(&CACHE_RGB32_TBUF_OPT, name),
+        "PORT_METAL41_DIRECTML_GPU" => sub_knob_opt_cached(&CACHE_DIRECTML_GPU_OPT, name),
+        _ => env_bool_opt(name).or_else(master_opt),
+    }
 }
 
 /// True when `PORT_SHADER_PROFILE` (or compile-time profile feature) selects a
 /// `compat` profile (`compat`, `auto`, or `debug-faults`).
 #[inline]
 pub fn auto_compat_enabled() -> bool {
-    dxil_metal::native_dxil::Profile::from_env().is_ok_and(|p| p.is_compat())
+    cached_bool(&CACHE_AUTO_COMPAT, || {
+        dxil_metal::native_dxil::Profile::from_env().is_ok_and(|p| p.is_compat())
+    })
 }
 
 /// Resolve a Metal 4.1 sub-knob: explicit `name` or master `PORT_METAL41` wins;
@@ -79,6 +154,7 @@ pub fn resolve_with_probe(name: &str, probed: bool) -> bool {
 
 /// A sub-knob for features that never reach a disk cache key: on wherever the hardware
 /// supports it, off only when `name` or `PORT_METAL41` is explicitly false.
+#[inline]
 pub fn enabled_unless_disabled(name: &str) -> bool {
     sub_knob_opt(name).unwrap_or(true)
 }
@@ -87,35 +163,37 @@ pub fn enabled_unless_disabled(name: &str) -> bool {
 /// D3D11 `SetResourceMinLOD` (`PORT_METAL41_VIEW_MIN_LOD`, follows `PORT_METAL41`).
 #[inline]
 pub fn view_min_lod_enabled() -> bool {
-    sub_knob("PORT_METAL41_VIEW_MIN_LOD")
+    sub_knob_opt_cached(&CACHE_VIEW_MIN_LOD_OPT, "PORT_METAL41_VIEW_MIN_LOD").unwrap_or(false)
 }
 
-/// MSL 4.1 multipixel `block_read<2, 1>` + SIMD reduction / release-atomic utility kernels
-/// (`PORT_METAL41_BLOCK_READ`, follows `PORT_METAL41`).
+/// MSL 4.1 multipixel `block_read<2, 1>` + SIMD reduction / release-atomic utility kernels.
+/// Does not reach any PSO disk cache key, so enabled unless `PORT_METAL41_BLOCK_READ=0`
+/// or `PORT_METAL41=0`.
 #[inline]
 pub fn block_read_kernels_enabled() -> bool {
-    sub_knob("PORT_METAL41_BLOCK_READ")
+    sub_knob_opt_cached(&CACHE_BLOCK_READ_OPT, "PORT_METAL41_BLOCK_READ").unwrap_or(true)
 }
 
-/// Zero-copy `MTL4FXTemporalScaler` content/output subrect offsets
-/// (`PORT_METAL41_METALFX_OFFSETS`, follows `PORT_METAL41`).
+/// Zero-copy `MTL4FXTemporalScaler` content/output subrect offsets.
+/// Does not reach any PSO disk cache key, so enabled unless `PORT_METAL41_METALFX_OFFSETS=0`
+/// or `PORT_METAL41=0`.
 #[inline]
 pub fn metalfx_offsets_enabled() -> bool {
-    sub_knob("PORT_METAL41_METALFX_OFFSETS")
+    sub_knob_opt_cached(&CACHE_METALFX_OFFSETS_OPT, "PORT_METAL41_METALFX_OFFSETS").unwrap_or(true)
 }
 
 /// Read-only `MTLPixelFormatRGB32{Float,Uint,Sint}` texture-buffer SRVs on `Apple10`+ GPUs
 /// (`PORT_METAL41_RGB32_TBUF`, follows `PORT_METAL41`).
 #[inline]
 pub fn rgb32_texture_buffer_enabled() -> bool {
-    sub_knob("PORT_METAL41_RGB32_TBUF")
+    sub_knob_opt_cached(&CACHE_RGB32_TBUF_OPT, "PORT_METAL41_RGB32_TBUF").unwrap_or(false)
 }
 
 /// GPU DirectML GEMM offload via MSL 4.1 `tensor_inline` + `mpp::tensor_ops::matmul2d`
 /// (`PORT_METAL41_DIRECTML_GPU`, follows `PORT_METAL41`).
 #[inline]
 pub fn directml_gpu_enabled() -> bool {
-    sub_knob("PORT_METAL41_DIRECTML_GPU")
+    sub_knob_opt_cached(&CACHE_DIRECTML_GPU_OPT, "PORT_METAL41_DIRECTML_GPU").unwrap_or(false)
 }
 
 /// `MTLForwardProgressUsage` (`MTLPipeline.h`, macOS 27 / iOS 27).
@@ -153,8 +231,54 @@ impl ComputeSchedulingOpts {
     }
 
     /// Reads `PORT_METAL41_FORWARD_PROGRESS`, `PORT_METAL41_CONTENTION_RELIEF`, and
-    /// `PORT_METAL41_PERSISTENT_KERNEL` from the environment.
+    /// `PORT_METAL41_PERSISTENT_KERNEL` from the environment (cached until [`reset_env_cache`]).
+    #[inline]
     pub fn from_env() -> Self {
+        let bits = CACHE_COMPUTE_SCHED.load(Ordering::Relaxed);
+        if bits != 0 {
+            return Self::decode(bits);
+        }
+        let parsed = Self::read_env();
+        CACHE_COMPUTE_SCHED.store(parsed.encode(), Ordering::Relaxed);
+        parsed
+    }
+
+    fn encode(self) -> u32 {
+        let fp = match self.forward_progress {
+            None => 0,
+            Some(ForwardProgressUsage::Automatic) => 1,
+            Some(ForwardProgressUsage::Weak) => 2,
+            Some(ForwardProgressUsage::SimdGroupParallel) => 3,
+        };
+        let cr = match self.contention_relief {
+            None => 0,
+            Some(ContentionRelief::Automatic) => 1,
+            Some(ContentionRelief::None) => 2,
+        };
+        (1 << 16) | (fp << 8) | (cr << 4) | u32::from(self.optimize_for_persistent_kernel)
+    }
+
+    #[inline]
+    fn decode(bits: u32) -> Self {
+        let forward_progress = match (bits >> 8) & 0xF {
+            1 => Some(ForwardProgressUsage::Automatic),
+            2 => Some(ForwardProgressUsage::Weak),
+            3 => Some(ForwardProgressUsage::SimdGroupParallel),
+            _ => None,
+        };
+        let contention_relief = match (bits >> 4) & 0xF {
+            1 => Some(ContentionRelief::Automatic),
+            2 => Some(ContentionRelief::None),
+            _ => None,
+        };
+        Self {
+            forward_progress,
+            contention_relief,
+            optimize_for_persistent_kernel: (bits & 1) != 0,
+        }
+    }
+
+    fn read_env() -> Self {
         let forward_progress = std::env::var("PORT_METAL41_FORWARD_PROGRESS")
             .ok()
             .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
@@ -207,32 +331,48 @@ pub fn apply_compute_scheduling_options(
     if !sched.is_active() {
         return;
     }
+    static HAS_SELS: OnceLock<(bool, bool, bool)> = OnceLock::new();
+    let &(has_fp, has_cr, has_pk) = HAS_SELS.get_or_init(|| unsafe {
+        let fp: Bool = msg_send![desc, respondsToSelector: sel!(setForwardProgressUsage:)];
+        let cr: Bool = msg_send![desc, respondsToSelector: sel!(setContentionRelief:)];
+        let pk: Bool = msg_send![desc, respondsToSelector: sel!(setOptimizeForPersistentKernel:)];
+        (fp.as_bool(), cr.as_bool(), pk.as_bool())
+    });
     unsafe {
         if let Some(fp) = sched.forward_progress {
-            let ok: Bool = msg_send![desc, respondsToSelector: sel!(setForwardProgressUsage:)];
-            if ok.as_bool() {
+            if has_fp {
                 let _: () = msg_send![desc, setForwardProgressUsage: fp as isize];
             }
         }
         if let Some(cr) = sched.contention_relief {
-            let ok: Bool = msg_send![desc, respondsToSelector: sel!(setContentionRelief:)];
-            if ok.as_bool() {
+            if has_cr {
                 let _: () = msg_send![desc, setContentionRelief: cr as isize];
             }
         }
         if sched.optimize_for_persistent_kernel
             && sched.forward_progress != Some(ForwardProgressUsage::Weak)
+            && has_pk
         {
-            let ok: Bool =
-                msg_send![desc, respondsToSelector: sel!(setOptimizeForPersistentKernel:)];
-            if ok.as_bool() {
-                let _: () = msg_send![desc, setOptimizeForPersistentKernel: Bool::YES];
-            }
+            let _: () = msg_send![desc, setOptimizeForPersistentKernel: Bool::YES];
         }
     }
 }
 
-/// Compiles run-time MSL as 4.1, then as 4.0 when the OS or source rejects it.
+/// True when the host Metal runtime accepts `MTLLanguageVersion4_1`.
+/// Cached after a single probe with a minimal snippet so macOS 26 hosts and
+/// unrelated compile errors never pay a double compile.
+pub fn runtime_supports_msl41(dev: &MtlDevice) -> bool {
+    static SUPPORTS: OnceLock<bool> = OnceLock::new();
+    *SUPPORTS.get_or_init(|| {
+        let opts = MTLCompileOptions::new();
+        opts.setLanguageVersion(LANGUAGE_VERSION_4_1);
+        let probe = NSString::from_str("kernel void _pf_m41_probe() {}");
+        dev.newLibraryWithSource_options_error(&probe, Some(&opts))
+            .is_ok()
+    })
+}
+
+/// Compiles run-time MSL as 4.1 when the OS supports it, otherwise 4.0.
 /// `configure` sets every option except the language version.
 pub fn library_from_source(
     dev: &MtlDevice,
@@ -240,26 +380,35 @@ pub fn library_from_source(
     configure: impl Fn(&MTLCompileOptions),
 ) -> Result<Library, String> {
     let source = NSString::from_str(source);
-    let compile = |version| {
-        let opts = MTLCompileOptions::new();
-        configure(&opts);
-        opts.setLanguageVersion(version);
-        dev.newLibraryWithSource_options_error(&source, Some(&opts))
+    let opts = MTLCompileOptions::new();
+    configure(&opts);
+    let version = if master_opt() != Some(false) && runtime_supports_msl41(dev) {
+        LANGUAGE_VERSION_4_1
+    } else {
+        MTLLanguageVersion::Version4_0
     };
-    if env_bool_opt("PORT_METAL41") != Some(false) {
-        if let Ok(lib) = compile(LANGUAGE_VERSION_4_1) {
-            return Ok(lib);
-        }
-    }
-    compile(MTLLanguageVersion::Version4_0).map_err(|e| e.to_string())
+    opts.setLanguageVersion(version);
+    dev.newLibraryWithSource_options_error(&source, Some(&opts))
+        .map_err(|e| e.to_string())
+}
+
+/// Cached `MTLTextureViewDescriptor` Objective-C class, when provided by the OS.
+#[inline]
+pub fn texture_view_descriptor_class() -> Option<&'static AnyClass> {
+    static CLS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
+    *CLS.get_or_init(|| AnyClass::get(c"MTLTextureViewDescriptor"))
 }
 
 /// True when this OS exposes `MTLTextureViewDescriptor.minLOD`. The GPU must also be
 /// `Apple10`+: earlier families ignore the value, and Metal validation rejects it.
+#[inline]
 pub fn view_min_lod_selector_available() -> bool {
-    AnyClass::get(c"MTLTextureViewDescriptor").is_some_and(|cls| {
-        let ok: Bool = unsafe { msg_send![cls, instancesRespondToSelector: sel!(setMinLOD:)] };
-        ok.as_bool()
+    static AVAIL: OnceLock<bool> = OnceLock::new();
+    *AVAIL.get_or_init(|| {
+        texture_view_descriptor_class().is_some_and(|cls| {
+            let ok: Bool = unsafe { msg_send![cls, instancesRespondToSelector: sel!(setMinLOD:)] };
+            ok.as_bool()
+        })
     })
 }
 
@@ -291,10 +440,13 @@ pub unsafe fn texture_view_with_min_lod(
     swizzle: Option<MTLTextureSwizzleChannels>,
     min_lod: f32,
 ) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
-    let cls = AnyClass::get(c"MTLTextureViewDescriptor")?;
+    if !view_min_lod_selector_available() {
+        return None;
+    }
+    let cls = texture_view_descriptor_class()?;
     let has_new_view: Bool =
         msg_send![tex, respondsToSelector: sel!(newTextureViewWithDescriptor:)];
-    if !has_new_view.as_bool() || !view_min_lod_selector_available() {
+    if !has_new_view.as_bool() {
         return None;
     }
     let desc: Retained<AnyObject> = msg_send![cls, new];
@@ -352,15 +504,17 @@ mod tests {
         for &k in &keys {
             std::env::remove_var(k);
         }
+        reset_env_cache();
         assert!(!master_enabled());
         assert!(!view_min_lod_enabled());
-        assert!(!block_read_kernels_enabled());
-        assert!(!metalfx_offsets_enabled());
+        assert!(block_read_kernels_enabled());
+        assert!(metalfx_offsets_enabled());
         assert!(!rgb32_texture_buffer_enabled());
         assert!(!directml_gpu_enabled());
         assert_eq!(ComputeSchedulingOpts::from_env().cache_key_salt(), 0);
 
         std::env::set_var("PORT_METAL41", "1");
+        reset_env_cache();
         assert!(master_enabled());
         assert!(view_min_lod_enabled());
         assert!(block_read_kernels_enabled());
@@ -369,17 +523,21 @@ mod tests {
         assert!(directml_gpu_enabled());
 
         std::env::set_var("PORT_METAL41_BLOCK_READ", "0");
+        reset_env_cache();
         assert!(!block_read_kernels_enabled());
         assert!(view_min_lod_enabled());
 
         std::env::set_var("PORT_METAL41", "0");
         std::env::set_var("PORT_METAL41_VIEW_MIN_LOD", "1");
+        reset_env_cache();
         assert!(!master_enabled());
         assert!(view_min_lod_enabled());
+        assert!(!metalfx_offsets_enabled());
 
         // Weak + Persistent must auto-clear persistent flag per Metal 4.1 contract.
         std::env::set_var("PORT_METAL41_FORWARD_PROGRESS", "weak");
         std::env::set_var("PORT_METAL41_PERSISTENT_KERNEL", "1");
+        reset_env_cache();
         let s = ComputeSchedulingOpts::from_env();
         assert_eq!(s.forward_progress, Some(ForwardProgressUsage::Weak));
         assert!(!s.optimize_for_persistent_kernel);
@@ -387,6 +545,7 @@ mod tests {
 
         std::env::set_var("PORT_METAL41_FORWARD_PROGRESS", "simdgroup_parallel");
         std::env::set_var("PORT_METAL41_CONTENTION_RELIEF", "none");
+        reset_env_cache();
         let s2 = ComputeSchedulingOpts::from_env();
         assert_eq!(s2.forward_progress, Some(ForwardProgressUsage::SimdGroupParallel));
         assert_eq!(s2.contention_relief, Some(ContentionRelief::None));
@@ -399,6 +558,7 @@ mod tests {
                 None => std::env::remove_var(k),
             }
         }
+        reset_env_cache();
     }
 
     #[test]
@@ -410,21 +570,27 @@ mod tests {
             std::env::remove_var(k);
         }
         std::env::set_var("PORT_SHADER_PROFILE", "strict");
+        reset_env_cache();
         assert!(!resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", true));
         assert!(!resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", false));
         std::env::set_var("PORT_METAL41_VIEW_MIN_LOD", "1");
+        reset_env_cache();
         assert!(resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", false));
         std::env::remove_var("PORT_METAL41_VIEW_MIN_LOD");
 
         std::env::set_var("PORT_SHADER_PROFILE", "auto");
+        reset_env_cache();
         assert!(resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", true));
         assert!(!resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", false));
         std::env::set_var("PORT_METAL41", "0");
+        reset_env_cache();
         assert!(!resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", true));
         std::env::set_var("PORT_METAL41_VIEW_MIN_LOD", "1");
+        reset_env_cache();
         assert!(resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", true));
         std::env::remove_var("PORT_METAL41");
         std::env::set_var("PORT_METAL41_VIEW_MIN_LOD", "0");
+        reset_env_cache();
         assert!(!resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", true));
 
         for (k, v) in saved {
@@ -433,5 +599,6 @@ mod tests {
                 None => std::env::remove_var(k),
             }
         }
+        reset_env_cache();
     }
 }

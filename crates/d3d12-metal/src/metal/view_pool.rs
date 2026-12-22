@@ -245,22 +245,23 @@ pub fn create_texture_view_with_min_lod(
     if !enabled() {
         return None;
     }
-    let tvd_cls = AnyClass::get(c"MTLTextureViewDescriptor")?;
-    let mut state = global_pool().lock().unwrap();
-    let slot = state.alloc_slot()?;
-    let id = objc2::rc::autoreleasepool(|_| unsafe {
+    let tvd_cls = crate::metal::m41::texture_view_descriptor_class()?;
+    let use_min_lod = abs_min_lod > 0.0 && crate::metal::m41::view_min_lod_selector_available();
+    let tvd: Retained<AnyObject> = unsafe {
         let tvd: Retained<AnyObject> = msg_send![tvd_cls, new];
         let _: () = msg_send![&*tvd, setPixelFormat: fmt];
         let _: () = msg_send![&*tvd, setTextureType: ty];
         let _: () = msg_send![&*tvd, setLevelRange: NSRange::new(mips.0 as usize, mips.1 as usize)];
         let _: () = msg_send![&*tvd, setSliceRange: NSRange::new(slices.0 as usize, slices.1 as usize)];
         let _: () = msg_send![&*tvd, setSwizzle: swizzle];
-        if abs_min_lod > 0.0 {
-            let has_min_lod: Bool = msg_send![&*tvd, respondsToSelector: objc2::sel!(setMinLOD:)];
-            if has_min_lod.as_bool() {
-                let _: () = msg_send![&*tvd, setMinLOD: abs_min_lod];
-            }
+        if use_min_lod {
+            let _: () = msg_send![&*tvd, setMinLOD: abs_min_lod];
         }
+        tvd
+    };
+    let mut state = global_pool().lock().unwrap();
+    let slot = state.alloc_slot()?;
+    let id = objc2::rc::autoreleasepool(|_| unsafe {
         let pool = &state.chunks[slot.chunk as usize].pool;
         let rid: MTLResourceID =
             msg_send![&**pool, setTextureView: tex, descriptor: &*tvd, atIndex: slot.slot as usize];

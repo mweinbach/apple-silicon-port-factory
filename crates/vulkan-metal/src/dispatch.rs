@@ -762,7 +762,7 @@ pub unsafe extern "C" fn vk_get_swapchain_images_khr(
 pub unsafe extern "C" fn vk_acquire_next_image_khr(
     device: usize,
     swapchain: u64,
-    _timeout: u64,
+    timeout: u64,
     semaphore: u64,
     fence: u64,
     p_image_index: *mut u32,
@@ -778,13 +778,10 @@ pub unsafe extern "C" fn vk_acquire_next_image_khr(
     }
     let sem = dev.semaphores.get(semaphore);
     let f = dev.fences.get(fence);
-    let (idx, wait_seq, status) = sc.acquire(sem, f);
-    if wait_seq > 0 {
-        for q in &dev.queues {
-            q.wait_seq(wait_seq);
-        }
+    let (idx, status) = sc.acquire(timeout, sem, f);
+    if status == VK_SUCCESS || status == VK_SUBOPTIMAL_KHR {
+        wr(p_image_index, idx);
     }
-    wr(p_image_index, idx);
     status
 }
 

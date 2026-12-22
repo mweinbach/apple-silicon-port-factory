@@ -3402,6 +3402,7 @@ mod tests {
         let saved_master = std::env::var_os("PORT_METAL41");
         let saved_sub = std::env::var_os("PORT_METAL41_METALFX_OFFSETS");
         std::env::set_var("PORT_METAL41_METALFX_OFFSETS", "1");
+        crate::metal::m41::reset_env_cache();
 
         use crate::metal::cmdlist::{CommandAllocator, CommandList, CopyLoc, TargetView};
         use crate::metal::queue::{ListType, Queue};
@@ -3503,6 +3504,7 @@ mod tests {
             Some(v) => std::env::set_var("PORT_METAL41_METALFX_OFFSETS", v),
             None => std::env::remove_var("PORT_METAL41_METALFX_OFFSETS"),
         }
+        crate::metal::m41::reset_env_cache();
     }
 
     #[test]

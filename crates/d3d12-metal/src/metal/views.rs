@@ -1387,6 +1387,7 @@ kernel void test_uav_counter(device IRDescEntry* table [[buffer(0)]], uint tid [
         // Off: no hardware minLOD view override; returns standard mip-range view.
         std::env::set_var("PORT_METAL41", "0");
         std::env::set_var("PORT_METAL41_VIEW_MIN_LOD", "0");
+        crate::metal::m41::reset_env_cache();
         let v_off = res
             .texture_view_swizzled_min_lod(
                 MTLPixelFormat::RGBA8Unorm,
@@ -1409,6 +1410,7 @@ kernel void test_uav_counter(device IRDescEntry* table [[buffer(0)]], uint tid [
         assert_eq!(crate::metal::m41::resolve_view_min_lod((0, 6), f32::NAN), 0.0);
 
         std::env::set_var("PORT_METAL41_VIEW_MIN_LOD", "1");
+        crate::metal::m41::reset_env_cache();
         let dev = super::super::device().unwrap();
         let v_on = res
             .texture_view_swizzled_min_lod(
@@ -1452,6 +1454,7 @@ kernel void test_uav_counter(device IRDescEntry* table [[buffer(0)]], uint tid [
             Some(v) => std::env::set_var("PORT_METAL41_VIEW_MIN_LOD", v),
             None => std::env::remove_var("PORT_METAL41_VIEW_MIN_LOD"),
         }
+        crate::metal::m41::reset_env_cache();
     }
 
     #[test]

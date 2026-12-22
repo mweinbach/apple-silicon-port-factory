@@ -49,6 +49,32 @@ impl VkFenceObj {
         self.mtl.signal_cpu(st.target);
     }
 
+    /// Arm this fence as pending and signal it once `ev` reaches `target` (or
+    /// immediately if already reached), without blocking the calling thread.
+    pub fn signal_after(self: &Arc<Self>, ev: &Arc<MtlFence>, target: u64) {
+        let mut st = self.state.lock().unwrap();
+        st.target = st.target.wrapping_add(1);
+        st.submitted = true;
+        let v = st.target;
+        drop(st);
+        if ev.completed() >= target {
+            self.mtl.signal_cpu(v);
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        ev.on_completion(
+            target,
+            Box::new(move || {
+                if let Some(f) = weak.upgrade() {
+                    let st = f.state.lock().unwrap();
+                    if st.submitted && st.target == v {
+                        f.mtl.signal_cpu(v);
+                    }
+                }
+            }),
+        );
+    }
+
     pub fn enqueue_signal(&self, queue: &ProtocolObject<dyn MTL4CommandQueue>) {
         let mut st = self.state.lock().unwrap();
         st.target = st.target.wrapping_add(1);
@@ -156,7 +182,12 @@ fn wait_single_fence(f: &VkFenceObj, deadline: Option<Instant>) -> bool {
 }
 
 pub enum SemaphoreKind {
-    Binary { next_signal: AtomicU64 },
+    Binary {
+        next_signal: AtomicU64,
+        /// Optional GPU-side timeline dependency armed by `vkAcquireNextImageKHR`
+        /// so acquires wait on the GPU without stalling the caller thread.
+        external_wait: Mutex<Option<(Arc<MtlFence>, u64)>>,
+    },
     Timeline,
 }
 
@@ -174,6 +205,7 @@ impl VkSemaphoreObj {
             mtl: MtlFence::new(0)?,
             kind: SemaphoreKind::Binary {
                 next_signal: AtomicU64::new(0),
+                external_wait: Mutex::new(None),
             },
         })
     }
@@ -195,7 +227,11 @@ impl VkSemaphoreObj {
 
     pub fn signal_cpu(&self, value: u64) {
         match &self.kind {
-            SemaphoreKind::Binary { next_signal } => {
+            SemaphoreKind::Binary {
+                next_signal,
+                external_wait,
+            } => {
+                *external_wait.lock().unwrap() = None;
                 let v = next_signal.fetch_add(1, Ordering::AcqRel) + 1;
                 self.mtl.signal_cpu(v);
             }
@@ -205,9 +241,27 @@ impl VkSemaphoreObj {
         }
     }
 
+    /// Arm a binary semaphore so the next `enqueue_wait` emits a GPU wait on
+    /// `ev >= target` instead of blocking the CPU on acquire.
+    pub fn set_external_wait(&self, ev: Arc<MtlFence>, target: u64) {
+        if let SemaphoreKind::Binary { external_wait, .. } = &self.kind {
+            if ev.completed() >= target {
+                self.signal_cpu(0);
+            } else {
+                *external_wait.lock().unwrap() = Some((ev, target));
+            }
+        } else {
+            self.signal_cpu(0);
+        }
+    }
+
     pub fn enqueue_signal(&self, queue: &ProtocolObject<dyn MTL4CommandQueue>, value: u64) {
         match &self.kind {
-            SemaphoreKind::Binary { next_signal } => {
+            SemaphoreKind::Binary {
+                next_signal,
+                external_wait,
+            } => {
+                *external_wait.lock().unwrap() = None;
                 let v = next_signal.fetch_add(1, Ordering::AcqRel) + 1;
                 self.mtl.signal_gpu(queue, v);
             }
@@ -219,7 +273,16 @@ impl VkSemaphoreObj {
 
     pub fn enqueue_wait(&self, queue: &ProtocolObject<dyn MTL4CommandQueue>, value: u64) {
         match &self.kind {
-            SemaphoreKind::Binary { next_signal } => {
+            SemaphoreKind::Binary {
+                next_signal,
+                external_wait,
+            } => {
+                if let Some((ev, target)) = external_wait.lock().unwrap().take() {
+                    if ev.completed() < target {
+                        ev.wait_gpu(queue, target);
+                    }
+                    return;
+                }
                 let v = next_signal.load(Ordering::Acquire);
                 if v > 0 {
                     self.mtl.wait_gpu(queue, v);

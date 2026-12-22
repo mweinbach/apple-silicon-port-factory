@@ -871,8 +871,19 @@ fn commit_with_feedback(
     q: &MtlQueue, ptrs: &mut [NonNull<MtlCommandBuffer>], kind: ListType,
     hook: Option<GpuFeedbackHook>, writes: Vec<super::native::WriteFeedback>,
 ) {
+    let opts = MTL4CommitOptions::new();
+    if hook.is_none() && writes.is_empty() {
+        unsafe {
+            #[cfg(target_os = "ios")]
+            crate::lifecycle::track(&opts);
+            q.commit_count_options(NonNull::new(ptrs.as_mut_ptr()).unwrap(), ptrs.len(), &opts);
+        }
+        return;
+    }
+    #[cfg(target_os = "ios")]
+    crate::lifecycle::begin_flight();
     let n = ptrs.len() as u32;
-    let commit_ns = now_uptime_ns();
+    let commit_ns = if hook.is_some() { now_uptime_ns() } else { 0 };
     let block = block2::RcBlock::new(move |fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
         let fb = unsafe { fb.as_ref() };
         for write in &writes {
@@ -883,11 +894,10 @@ fn commit_with_feedback(
             let e = (fb.GPUEndTime() * 1e9) as u64;
             hook(kind as u32, n, commit_ns, s, e);
         }
-    });
-    let opts = MTL4CommitOptions::new();
-    unsafe {
         #[cfg(target_os = "ios")]
-        crate::lifecycle::track(&opts);
+        crate::lifecycle::end_flight();
+    });
+    unsafe {
         opts.addFeedbackHandler(&*block as *const _ as *mut _);
         q.commit_count_options(NonNull::new(ptrs.as_mut_ptr()).unwrap(), ptrs.len(), &opts);
     }

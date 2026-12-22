@@ -10,6 +10,7 @@ use crate::vk::*;
 use metal_core::sync::SharedEvent as MtlFence;
 use metal_core::Device;
 use objc2::rc::Retained;
+use objc2::Message;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSRange;
 use objc2_metal::*;
@@ -73,8 +74,9 @@ pub struct VkQueueObj {
     submit_lock: Mutex<()>,
     in_flight: Mutex<VecDeque<InFlight>>,
     free_allocators: Mutex<Vec<Retained<ProtocolObject<dyn MTL4CommandAllocator>>>>,
-    /// Retains backing `VkDeviceMemoryObj` / heaps mapped into sparse resources.
-    sparse_heaps: Mutex<Vec<Arc<VkDeviceMemoryObj>>>,
+    /// Sparse backing memory released by an unmap/overwrite, kept alive until the
+    /// queue timeline passes the `bind_sparse` submission that unmapped it.
+    deferred_sparse_mem: Mutex<VecDeque<(u64, Vec<Arc<VkDeviceMemoryObj>>)>>,
 }
 
 unsafe impl Send for VkQueueObj {}
@@ -93,12 +95,18 @@ impl VkQueueObj {
             submit_lock: Mutex::new(()),
             in_flight: Mutex::new(VecDeque::new()),
             free_allocators: Mutex::new(Vec::new()),
-            sparse_heaps: Mutex::new(Vec::new()),
+            deferred_sparse_mem: Mutex::new(VecDeque::new()),
         })
     }
 
     fn reclaim(&self) {
         let done = self.timeline.completed();
+        {
+            let mut dm = self.deferred_sparse_mem.lock().unwrap();
+            while dm.front().is_some_and(|(seq, _)| *seq <= done) {
+                dm.pop_front();
+            }
+        }
         let mut released = Vec::new();
         {
             let mut q = self.in_flight.lock().unwrap();
@@ -264,18 +272,87 @@ impl VkQueueObj {
     ) -> Result<(), VkResult> {
         self.reclaim();
         let _guard = self.submit_lock.lock().unwrap();
-        let mut retained_mems = Vec::new();
+        let mut retired_mems: Vec<Arc<VkDeviceMemoryObj>> = Vec::new();
+        // Flush contiguous mapping ops targeting the same `(resource, heap)` in one driver call.
+        let flush_buf_ops = |mtl: &ProtocolObject<dyn MTLBuffer>,
+                             heap: &mut Option<Retained<ProtocolObject<dyn MTLHeap>>>,
+                             ops: &mut Vec<MTL4UpdateSparseBufferMappingOperation>| {
+            if ops.is_empty() {
+                return;
+            }
+            if let Some(ptr) = NonNull::new(ops.as_mut_ptr()) {
+                unsafe {
+                    self.mtl.updateBufferMappings_heap_operations_count(
+                        mtl,
+                        heap.as_deref(),
+                        ptr,
+                        ops.len(),
+                    );
+                }
+            }
+            ops.clear();
+            *heap = None;
+        };
+        let flush_tex_ops = |tex: &ProtocolObject<dyn MTLTexture>,
+                             heap: &mut Option<Retained<ProtocolObject<dyn MTLHeap>>>,
+                             ops: &mut Vec<MTL4UpdateSparseTextureMappingOperation>| {
+            if ops.is_empty() {
+                return;
+            }
+            if let Some(ptr) = NonNull::new(ops.as_mut_ptr()) {
+                unsafe {
+                    self.mtl.updateTextureMappings_heap_operations_count(
+                        tex,
+                        heap.as_deref(),
+                        ptr,
+                        ops.len(),
+                    );
+                }
+            }
+            ops.clear();
+            *heap = None;
+        };
+        let same_heap = |a: &Option<Retained<ProtocolObject<dyn MTLHeap>>>,
+                         b: &Option<Retained<ProtocolObject<dyn MTLHeap>>>| match (a, b) {
+            (None, None) => true,
+            (Some(x), Some(y)) => Retained::as_ptr(x) == Retained::as_ptr(y),
+            _ => false,
+        };
         for batch in batches {
             for (sem, val) in &batch.waits {
                 sem.enqueue_wait(&self.mtl, *val);
             }
-            for sb in batch.buffers {
-                if !sb.buffer.is_sparse {
+            let mut has_mapping = false;
+            for sb in &batch.buffers {
+                if !sb.buffer.is_sparse || sb.buffer.binding().is_none() {
                     return Err(VK_ERROR_INITIALIZATION_FAILED);
                 }
-                let Some(bound) = sb.buffer.binding() else {
+                if !sb.binds.is_empty() {
+                    has_mapping = true;
+                }
+            }
+            for si in &batch.image_opaque {
+                if !si.image.is_sparse() || si.image.mtl().is_none() {
                     return Err(VK_ERROR_INITIALIZATION_FAILED);
-                };
+                }
+                if !si.binds.is_empty() {
+                    has_mapping = true;
+                }
+            }
+            for si in &batch.images {
+                if !si.image.is_sparse() || si.image.mtl().is_none() {
+                    return Err(VK_ERROR_INITIALIZATION_FAILED);
+                }
+                if !si.binds.is_empty() {
+                    has_mapping = true;
+                }
+            }
+            // Prepare heaps first (so any newly created heap stages residency before the single lock).
+            let mut buf_runs = Vec::new();
+            for sb in batch.buffers {
+                let bound = sb.buffer.binding().unwrap();
+                let mut ops = Vec::with_capacity(sb.binds.len());
+                let mut sb_map = sb.buffer.sparse_bindings.lock().unwrap();
                 for (res_off, size, mem) in sb.binds {
                     if size == 0 {
                         continue;
@@ -291,101 +368,99 @@ impl VkQueueObj {
                                 return Err(VK_ERROR_INITIALIZATION_FAILED);
                             }
                             let h = m.ensure_placement_heap()?.clone();
-                            retained_mems.push(m);
+                            sb_map.update_range(start_tile, num_tiles, Some(m), &mut retired_mems);
                             (
                                 MTLSparseTextureMappingMode::Map,
                                 Some(h),
                                 (m_off / SPARSE_PAGE_BYTES) as usize,
                             )
                         }
-                        None => (MTLSparseTextureMappingMode::Unmap, None, 0),
+                        None => {
+                            sb_map.update_range(start_tile, num_tiles, None, &mut retired_mems);
+                            (MTLSparseTextureMappingMode::Unmap, None, 0)
+                        }
                     };
-                    let mut op = MTL4UpdateSparseBufferMappingOperation {
-                        mode,
-                        bufferRange: NSRange {
-                            location: start_tile,
-                            length: num_tiles,
+                    ops.push((
+                        heap,
+                        MTL4UpdateSparseBufferMappingOperation {
+                            mode,
+                            bufferRange: NSRange {
+                                location: start_tile,
+                                length: num_tiles,
+                            },
+                            heapOffset: heap_tile,
                         },
-                        heapOffset: heap_tile,
-                    };
-                    self.dev.with_committed_residency(|| unsafe {
-                        self.mtl.updateBufferMappings_heap_operations_count(
-                            &bound.mtl,
-                            heap.as_deref(),
-                            NonNull::from(&mut op),
-                            1,
-                        );
-                    });
+                    ));
+                }
+                if !ops.is_empty() {
+                    buf_runs.push((bound.mtl.clone(), ops));
                 }
             }
+            let mut tex_runs = Vec::new();
             for si in batch.image_opaque {
-                if !si.image.is_sparse() {
-                    return Err(VK_ERROR_INITIALIZATION_FAILED);
-                }
-                let Some(tex) = si.image.mtl() else {
-                    return Err(VK_ERROR_INITIALIZATION_FAILED);
-                };
+                let tex = si.image.mtl().unwrap().retain();
                 let first_tail = tex.firstMipmapInTail();
                 let tail_bytes = tex.tailSizeInBytes() as u64;
                 let tail_tiles = tail_bytes.div_ceil(SPARSE_PAGE_BYTES).max(1) as usize;
+                let mut ops = Vec::with_capacity(si.binds.len());
+                let mut si_map = si.image.sparse_bindings.lock().unwrap();
                 for (res_off, size, mem, flags) in si.binds {
                     if size == 0 {
                         continue;
                     }
+                    let start_tile = (res_off / SPARSE_PAGE_BYTES) as usize;
+                    let count = (size.div_ceil(SPARSE_PAGE_BYTES) as usize).min(tail_tiles);
                     let (mode, heap, heap_tile) = match mem {
                         Some((m, m_off)) => {
                             if m_off % SPARSE_PAGE_BYTES != 0 {
                                 return Err(VK_ERROR_INITIALIZATION_FAILED);
                             }
                             let h = m.ensure_placement_heap()?.clone();
-                            retained_mems.push(m);
+                            si_map.update_range(start_tile, count, Some(m), &mut retired_mems);
                             (
                                 MTLSparseTextureMappingMode::Map,
                                 Some(h),
                                 (m_off / SPARSE_PAGE_BYTES) as usize,
                             )
                         }
-                        None => (MTLSparseTextureMappingMode::Unmap, None, 0),
+                        None => {
+                            si_map.update_range(start_tile, count, None, &mut retired_mems);
+                            (MTLSparseTextureMappingMode::Unmap, None, 0)
+                        }
                     };
-                    if flags & VK_SPARSE_MEMORY_BIND_METADATA_BIT != 0 || first_tail < tex.mipmapLevelCount() {
-                        let start_tile = (res_off / SPARSE_PAGE_BYTES) as usize;
-                        let count = (size.div_ceil(SPARSE_PAGE_BYTES) as usize).min(tail_tiles);
-                        let mut op = MTL4UpdateSparseTextureMappingOperation {
-                            mode,
-                            textureRegion: MTLRegion {
-                                origin: MTLOrigin {
-                                    x: start_tile,
-                                    y: 0,
-                                    z: 0,
+                    if flags & VK_SPARSE_MEMORY_BIND_METADATA_BIT != 0
+                        || first_tail < tex.mipmapLevelCount()
+                    {
+                        ops.push((
+                            heap,
+                            MTL4UpdateSparseTextureMappingOperation {
+                                mode,
+                                textureRegion: MTLRegion {
+                                    origin: MTLOrigin {
+                                        x: start_tile,
+                                        y: 0,
+                                        z: 0,
+                                    },
+                                    size: MTLSize {
+                                        width: count,
+                                        height: 1,
+                                        depth: 1,
+                                    },
                                 },
-                                size: MTLSize {
-                                    width: count,
-                                    height: 1,
-                                    depth: 1,
-                                },
+                                textureLevel: first_tail
+                                    .min(tex.mipmapLevelCount().saturating_sub(1)),
+                                textureSlice: 0,
+                                heapOffset: heap_tile,
                             },
-                            textureLevel: first_tail.min(tex.mipmapLevelCount().saturating_sub(1)),
-                            textureSlice: 0,
-                            heapOffset: heap_tile,
-                        };
-                        self.dev.with_committed_residency(|| unsafe {
-                            self.mtl.updateTextureMappings_heap_operations_count(
-                                tex,
-                                heap.as_deref(),
-                                NonNull::from(&mut op),
-                                1,
-                            );
-                        });
+                        ));
                     }
+                }
+                if !ops.is_empty() {
+                    tex_runs.push((tex, ops));
                 }
             }
             for si in batch.images {
-                if !si.image.is_sparse() {
-                    return Err(VK_ERROR_INITIALIZATION_FAILED);
-                }
-                let Some(tex) = si.image.mtl() else {
-                    return Err(VK_ERROR_INITIALIZATION_FAILED);
-                };
+                let tex = si.image.mtl().unwrap().retain();
                 let tile = unsafe {
                     self.dev
                         .dev
@@ -399,6 +474,8 @@ impl VkQueueObj {
                 let tw = tile.width.max(1) as u32;
                 let th = tile.height.max(1) as u32;
                 let td = tile.depth.max(1) as u32;
+                let mut ops = Vec::with_capacity(si.binds.len());
+                let mut si_map = si.image.sparse_bindings.lock().unwrap();
                 for b in si.binds {
                     let ox = b.offset.x.max(0) as u32;
                     let oy = b.offset.y.max(0) as u32;
@@ -406,9 +483,9 @@ impl VkQueueObj {
                     if ox % tw != 0 || oy % th != 0 || oz % td != 0 {
                         return Err(VK_ERROR_INITIALIZATION_FAILED);
                     }
-                    let sx = b.extent.width.div_ceil(tw) as usize;
-                    let sy = b.extent.height.div_ceil(th) as usize;
-                    let sz = b.extent.depth.div_ceil(td) as usize;
+                    let sx = b.extent.width.div_ceil(tw);
+                    let sy = b.extent.height.div_ceil(th);
+                    let sz = b.extent.depth.div_ceil(td);
                     if sx == 0 || sy == 0 || sz == 0 {
                         continue;
                     }
@@ -418,56 +495,109 @@ impl VkQueueObj {
                                 return Err(VK_ERROR_INITIALIZATION_FAILED);
                             }
                             let h = m.ensure_placement_heap()?.clone();
-                            retained_mems.push(m);
+                            si_map.update_tiles(
+                                b.mip_level,
+                                b.array_layer,
+                                ox / tw,
+                                oy / th,
+                                oz / td,
+                                sx,
+                                sy,
+                                sz,
+                                Some(m),
+                                &mut retired_mems,
+                            );
                             (
                                 MTLSparseTextureMappingMode::Map,
                                 Some(h),
                                 (m_off / SPARSE_PAGE_BYTES) as usize,
                             )
                         }
-                        None => (MTLSparseTextureMappingMode::Unmap, None, 0),
+                        None => {
+                            si_map.update_tiles(
+                                b.mip_level,
+                                b.array_layer,
+                                ox / tw,
+                                oy / th,
+                                oz / td,
+                                sx,
+                                sy,
+                                sz,
+                                None,
+                                &mut retired_mems,
+                            );
+                            (MTLSparseTextureMappingMode::Unmap, None, 0)
+                        }
                     };
-                    let mut op = MTL4UpdateSparseTextureMappingOperation {
-                        mode,
-                        textureRegion: MTLRegion {
-                            origin: MTLOrigin {
-                                x: (ox / tw) as usize,
-                                y: (oy / th) as usize,
-                                z: (oz / td) as usize,
+                    ops.push((
+                        heap,
+                        MTL4UpdateSparseTextureMappingOperation {
+                            mode,
+                            textureRegion: MTLRegion {
+                                origin: MTLOrigin {
+                                    x: (ox / tw) as usize,
+                                    y: (oy / th) as usize,
+                                    z: (oz / td) as usize,
+                                },
+                                size: MTLSize {
+                                    width: sx as usize,
+                                    height: sy as usize,
+                                    depth: sz as usize,
+                                },
                             },
-                            size: MTLSize {
-                                width: sx,
-                                height: sy,
-                                depth: sz,
-                            },
+                            textureLevel: b.mip_level as usize,
+                            textureSlice: b.array_layer as usize,
+                            heapOffset: heap_tile,
                         },
-                        textureLevel: b.mip_level as usize,
-                        textureSlice: b.array_layer as usize,
-                        heapOffset: heap_tile,
-                    };
-                    self.dev.with_committed_residency(|| unsafe {
-                        self.mtl.updateTextureMappings_heap_operations_count(
-                            tex,
-                            heap.as_deref(),
-                            NonNull::from(&mut op),
-                            1,
-                        );
-                    });
+                    ));
                 }
+                if !ops.is_empty() {
+                    tex_runs.push((tex, ops));
+                }
+            }
+            if has_mapping && (!buf_runs.is_empty() || !tex_runs.is_empty()) {
+                self.dev.with_committed_residency(|| {
+                    let mut cur_buf_ops = Vec::new();
+                    let mut cur_heap = None;
+                    for (mtl, ops) in buf_runs {
+                        for (h, op) in ops {
+                            if !cur_buf_ops.is_empty() && !same_heap(&cur_heap, &h) {
+                                flush_buf_ops(&mtl, &mut cur_heap, &mut cur_buf_ops);
+                            }
+                            if cur_buf_ops.is_empty() {
+                                cur_heap = h;
+                            }
+                            cur_buf_ops.push(op);
+                        }
+                        flush_buf_ops(&mtl, &mut cur_heap, &mut cur_buf_ops);
+                    }
+                    let mut cur_tex_ops = Vec::new();
+                    let mut cur_heap = None;
+                    for (tex, ops) in tex_runs {
+                        for (h, op) in ops {
+                            if !cur_tex_ops.is_empty() && !same_heap(&cur_heap, &h) {
+                                flush_tex_ops(&tex, &mut cur_heap, &mut cur_tex_ops);
+                            }
+                            if cur_tex_ops.is_empty() {
+                                cur_heap = h;
+                            }
+                            cur_tex_ops.push(op);
+                        }
+                        flush_tex_ops(&tex, &mut cur_heap, &mut cur_tex_ops);
+                    }
+                });
             }
             for (sem, val) in &batch.signals {
                 sem.enqueue_signal(&self.mtl, *val);
             }
         }
-        if !retained_mems.is_empty() {
-            let mut g = self.sparse_heaps.lock().unwrap();
-            for m in retained_mems {
-                if !g.iter().any(|e| Arc::ptr_eq(e, &m)) {
-                    g.push(m);
-                }
-            }
-        }
         let seq = self.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        if !retired_mems.is_empty() {
+            self.deferred_sparse_mem
+                .lock()
+                .unwrap()
+                .push_back((seq, retired_mems));
+        }
         self.timeline.signal_gpu(&self.mtl, seq);
         if let Some(f) = fence {
             f.enqueue_signal(&self.mtl);
@@ -535,7 +665,7 @@ impl VkQueueObj {
                     metal_core::lifecycle::presented();
                 });
                 self.timeline.signal_gpu(&self.mtl, seq);
-                sc.note_presented(*idx as usize, seq);
+                sc.note_presented(*idx as usize, Arc::clone(&self.timeline), seq);
                 let mut keep = SubmissionKeepAlive::default();
                 keep.images.push(Arc::clone(img));
                 self.in_flight.lock().unwrap().push_back(InFlight {
@@ -556,11 +686,5 @@ impl VkQueueObj {
             let _ = self.timeline.wait_cpu(seq, u64::MAX);
         }
         self.reclaim();
-    }
-
-    pub fn wait_seq(&self, seq: u64) {
-        if seq > 0 {
-            let _ = self.timeline.wait_cpu(seq, u64::MAX);
-        }
     }
 }
