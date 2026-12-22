@@ -51,6 +51,61 @@ files and any existing SDK mount.
   in memory for the session and sends no SDK telemetry. The game's own
   data choices still apply. The provider does not block the game's networking.
 
+## DLSS, Frame Generation and Ray Reconstruction
+
+The manifest sets `PORT_GPU_VENDOR = "nvidia"` because the game gates
+Streamline DLSS and DLSS Ray Reconstruction queries behind PCI vendor ID
+`0x10DE` and checks for driver `566.36` or newer. The default runtime vendor
+remains Apple (`0x106B`) unless a manifest or environment variable opts in.
+
+With the game's own `nvngx_dlss.dll`, `nvngx_dlssg.dll` and `nvngx_dlssd.dll`
+present in `--game-dir`, the builtin `sl.interposer.dll` bridge auto-discovers
+and runs them on the PTX-to-MSL cubin host. To test newer or alternate
+user-supplied DLLs without modifying `--game-dir`, point `PORT_DLSS_DLL` (or
+`PORT_DLSS45_DLL`), `PORT_DLSSD_DLL` and `PORT_DLSSG_DLL` at the external DLL
+files (verified with `310.1.0.0`, `310.7.0.0` SR and `310.9.16.0`; scoped
+in-call NVAPI queries report driver `580.88` so `310.9.16.0` `nvngx_dlssd.dll`
+passes its driver-version gate):
+
+* **Super Resolution (CNN, Transformer, DRS, DLSS 4.5)** — Runs through
+  `nvngx_dlss.dll` (`1280x720 -> 1920x1080` at Quality). Both
+  `slDLSSGetOptimalSettings` and feature creation query the DLL's
+  `DLSSOptimalSettingsCallback` (for `1080p` Quality and Balanced, the shipped
+  DLL reports a `960x540` dynamic-resolution minimum). Native Metal DLSS 4.5
+  (`rrlite` presets M/L) stays inactive with the shipped `310.1.0.0` DLLs and
+  requires a user-supplied `310.7+` `nvngx_dlss.dll` plus `PORT_DLSS45=1`
+  (optional `PORT_DLSS45_PRESET=M|L`), since the game requests presets E/F or J
+  rather than `0`/`12`/`13`. Pass `PORT_DLSS45=0` to keep a `310.7+` DLL on the
+  PTX-to-MSL cubin host instead. Note that on `PORT_DLSS45=1` and `PORT_DLSSD=0`,
+  a handful of intro-to-menu transition frames bind a dummy `4x4` motion-vector
+  texture and briefly fall back to spatial scaling before the 3D menu begins.
+* **Frame Generation (2x–4x MFG)** — Runs through `nvngx_dlssg.dll` with either
+  DLSS SR, DLSS 4.5 or FSR (`310.9.16.0` reports up to `max_frames_to_generate=5`;
+  the game's 2x and 4x modes were verified). Because `game.toml` sets
+  `PORT_VSYNC = false` for uncapped presentation, pass `PORT_VSYNC=1` when you
+  want CoreAnimation `presentAfterMinimumDuration` pacing on windowed runs.
+* **Ray Reconstruction and fallbacks** — Both CNN (`preset=2`) and Swin
+  Transformer (`preset=5`) Ray Reconstruction run cleanly through
+  `310.1.0.0` and `310.9.16.0` `nvngx_dlssd.dll` (tested with both default
+  `PORT_CUBIN_NAX=auto` and `PORT_CUBIN_NAX=0` on `310.1.0.0` CNN; the game
+  requests Swin `preset=5` rather than `310.9.16.0`'s RR2 path, though all `94`
+  PTX entries in `310.9.16.0` `nvngx_dlssd.dll` including Zstd-compressed RR2
+  kernels translate and compile to Metal 4). Pass `PORT_DLSS=0` or
+  `PORT_DLSSD=0` to fall back to MetalFX temporal or temporal-denoised scaling.
+  Setting `PORT_DLSSG=0` also disables Streamline Reflex/PCL reporting, so the
+  game disables DLSS Frame Generation rather than falling back to MetalFX frame
+  interpolation.
+* **Current ray-tracing limits** — With `PORT_SHADER_COMPILER=msc`, DXR rejects
+  legacy mtime-keyed cache directories when the same converter reports a
+  UUID-keyed fingerprint; point `PORT_SHADER_CACHE` at a fresh directory
+  (keeping `PORT_SHADER_CACHE_FALLBACK` on the existing cache) when testing RT.
+  Cold `AddToStateObject` calls still re-link the growing DXR pipeline (~20–40s
+  each until cached in `.mtl4a`), and RT menu runs can occasionally show darker
+  shadows/reflections depending on DXR state (reproduced identically with
+  MetalFX `PORT_DLSSD=0`). Turning Ray Reconstruction off while RT is enabled
+  currently crashes when the menu loads because the builtin NRI shim does not
+  yet expose the interfaces requested by guest `NRD.dll`.
+
 ## Limits and verification
 
 PSN sign-in, account linking, the PlayStation overlay, trophies and online
