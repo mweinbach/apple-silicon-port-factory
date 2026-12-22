@@ -430,3 +430,45 @@ fn cancel_callbacks_queries_and_clear_banks() {
     );
     assert_eq!(engine.clear_banks(), AK_SUCCESS);
 }
+
+#[test]
+fn done_voices_pruned_and_callback_history_bounded() {
+    let engine = NativeSoundEngine::default();
+    let bank_bytes = build_synthetic_bank(0x1111, 0x2222, 0x3333, 0x4444, 0x5555, 0x0001_0001, 0);
+    engine.load_bank_bytes("test.bnk", bank_bytes).unwrap();
+    engine.register_game_obj(100, Some("Emitter"));
+    engine.set_default_listeners(&[100]);
+
+    // 1. Verify Done voices are pruned after EndOfEvent while keeping subsequent plays working.
+    let live_voices = || {
+        let mut g = engine.inner.lock().unwrap();
+        let EngineInner { project, renderer, .. } = &mut *g;
+        renderer.with_project(project, |r| r.voice_count())
+    };
+    engine.post_event(0x2222, 100, AK_END_OF_EVENT | AK_DURATION, None, 1, Vec::new(), 0);
+    engine.render_frames(6).unwrap();
+    assert_eq!(live_voices(), 0, "finished voices must be pruned in NativeSoundEngine");
+    let replay = engine.post_event(0x2222, 100, AK_END_OF_EVENT, None, 2, Vec::new(), 0);
+    assert!(replay > 0);
+    let samples = engine.render_audio(true).unwrap();
+    assert!(samples.iter().any(|&s| s != 0.0), "subsequent event after prune must still render");
+    engine.render_frames(5).unwrap();
+    assert_eq!(live_voices(), 0);
+
+    // 2. Verify callback_history is capped at MAX_CALLBACK_HISTORY (evicting oldest) while total
+    // count stays exact. Unknown event IDs resolve to AK_END_OF_EVENT on the next render frame.
+    let before_total = engine.callbacks_fired_total();
+    let old_batch = 150usize;
+    for i in 0..old_batch {
+        engine.post_event(0x9999_9999, 100, AK_END_OF_EVENT, None, 1000 + i as u64, Vec::new(), 0);
+    }
+    engine.render_audio(true).unwrap();
+    for i in 0..MAX_CALLBACK_HISTORY {
+        engine.post_event(0x9999_9999, 100, AK_END_OF_EVENT, None, 10_000 + i as u64, Vec::new(), 0);
+    }
+    engine.render_audio(true).unwrap();
+    assert_eq!(engine.callbacks_fired_total(), before_total + old_batch + MAX_CALLBACK_HISTORY);
+    let hist = engine.callback_history();
+    assert_eq!(hist.len(), MAX_CALLBACK_HISTORY);
+    assert!(hist.iter().all(|ev| ev.cookie >= 10_000), "oldest callbacks must be evicted");
+}

@@ -3,7 +3,7 @@
 //! Used by offline asset optimizers to decode any standalone `.bk2` or embedded `KB2*` stream
 //! into planar YUV420p frames without relying on external Bink binaries.
 
-use crate::codec::{compute_slices, decode_frame, FramePlanes, SliceInfo};
+use crate::codec::{compute_slices, decode_frame_with_scratch, DecodeScratch, FramePlanes, SliceInfo};
 
 /// Standard 44-byte Bink 2 / Bink 1 (`Bk2FileHeader`) file header at offset `0x00`.
 #[repr(C)]
@@ -179,6 +179,7 @@ pub struct Bink2StreamDecoder<'a> {
     h_bufs: Option<[Vec<u8>; 2]>,
     cur_buf: usize,
     next_frame: usize,
+    scratch: DecodeScratch,
 }
 
 impl<'a> Bink2StreamDecoder<'a> {
@@ -280,6 +281,7 @@ impl<'a> Bink2StreamDecoder<'a> {
             h_bufs,
             cur_buf: 0,
             next_frame: 0,
+            scratch: DecodeScratch::new(),
         })
     }
 
@@ -385,13 +387,14 @@ impl<'a> Bink2StreamDecoder<'a> {
             ref_a,
             ref_h,
         };
-        decode_frame(
+        decode_frame_with_scratch(
             &pkt[pos..],
             &self.slices,
             is_key,
             self.has_alpha,
             self.has_hdr,
             &mut planes,
+            &mut self.scratch,
         )
         .map_err(|e| format!("frame {} decode error: {e}", idx + 1))?;
 

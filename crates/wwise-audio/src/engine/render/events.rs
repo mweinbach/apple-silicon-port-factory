@@ -26,6 +26,18 @@ impl<'p> Renderer<'p> {
         game_object_id: u64,
         ext_sources: Vec<ExternalSourceDesc>,
     ) -> Result<(), String> {
+        self.post_event_with_decoded(event_id, at, playing_id, game_object_id, ext_sources, Vec::new())
+    }
+
+    pub(crate) fn post_event_with_decoded(
+        &mut self,
+        event_id: u32,
+        at: u64,
+        playing_id: u32,
+        game_object_id: u64,
+        ext_sources: Vec<ExternalSourceDesc>,
+        ext_decoded: Vec<Option<std::sync::Arc<super::Pcm>>>,
+    ) -> Result<(), String> {
         let o = self
             .project
             .event(event_id)
@@ -49,16 +61,20 @@ impl<'p> Renderer<'p> {
                 self.note("random_action_delay");
             }
             let at = at + ms_to_samples(delay_ms.max(0) as f32);
-            self.state.pending.push(Pending {
-                at,
-                action: a,
-                playing_id,
-                event_id,
-                game_object_id,
-                ext_sources: ext_sources.clone(),
-            });
+            let pos = self.state.pending.partition_point(|p| p.at <= at);
+            self.state.pending.insert(
+                pos,
+                Pending {
+                    at,
+                    action: a,
+                    playing_id,
+                    event_id,
+                    game_object_id,
+                    ext_sources: ext_sources.clone(),
+                    ext_decoded: ext_decoded.clone(),
+                },
+            );
         }
-        self.state.pending.sort_by_key(|p| p.at);
         Ok(())
     }
 
@@ -67,6 +83,7 @@ impl<'p> Renderer<'p> {
         let prev_ev = self.state.cur_event_id;
         let prev_obj = self.state.cur_game_obj;
         let prev_ext = std::mem::replace(&mut self.state.cur_ext_sources, p.ext_sources.clone());
+        let prev_dec = std::mem::replace(&mut self.state.cur_ext_decoded, p.ext_decoded.clone());
         self.state.cur_playing_id = p.playing_id;
         self.state.cur_event_id = p.event_id;
         self.state.cur_game_obj = p.game_object_id;
@@ -78,6 +95,7 @@ impl<'p> Renderer<'p> {
         self.state.cur_event_id = prev_ev;
         self.state.cur_game_obj = prev_obj;
         self.state.cur_ext_sources = prev_ext;
+        self.state.cur_ext_decoded = prev_dec;
         res
     }
 

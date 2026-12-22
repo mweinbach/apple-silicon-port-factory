@@ -8,7 +8,7 @@
 
 use core::arch::aarch64::*;
 
-use super::dsp::{mc_chroma_8x8_scalar, mc_luma_16x16_scalar};
+use super::dsp::{deblock_vert_8_scalar, mc_chroma_8x8_scalar, mc_luma_16x16_scalar};
 use super::tables::{DEBLOCK_RESIDUAL_MASK, DEBLOCK_WEIGHTS};
 
 /// 8-lane vectorized 1D 8-point integer IDCT butterfly.
@@ -809,6 +809,87 @@ pub(crate) fn smooth_dc_block_neon(
         vst1_u8(dp.add(dst_stride * 5), vqmovun_s16(vshrq_n_s16::<3>(y5)));
         vst1_u8(dp.add(dst_stride * 6), vqmovun_s16(vshrq_n_s16::<3>(y6)));
         vst1_u8(dp.add(dst_stride * 7), vqmovun_s16(vshrq_n_s16::<3>(y7)));
+    }
+}
+
+/// NEON vertical edge deblocking filter across 8 rows, bit-exact with
+/// [`super::dsp::deblock_vert_8_scalar`].
+///
+/// `dst_off` points to `(x_boundary, y_top)`; modifies columns `x - 2, x - 1, x, x + 1`.
+pub(crate) fn deblock_vert_8_neon(
+    dst: &mut [u8],
+    dst_off: usize,
+    dst_stride: usize,
+    weight_idx: usize,
+) {
+    let w = DEBLOCK_WEIGHTS[weight_idx & 15];
+    if !w[0] && !w[1] && !w[2] && !w[3] {
+        return;
+    }
+    if dst_stride < 4 {
+        deblock_vert_8_scalar(dst, dst_off, dst_stride, weight_idx);
+        return;
+    }
+    assert!(dst_off >= 2 && dst_off + 7 * dst_stride + 2 <= dst.len());
+    unsafe {
+        let base = dst.as_mut_ptr().add(dst_off - 2);
+        let load_row = |r: usize| -> u32 {
+            (base.add(r * dst_stride) as *const u32).read_unaligned()
+        };
+        let lo_words = [load_row(0), load_row(1), load_row(2), load_row(3)];
+        let hi_words = [load_row(4), load_row(5), load_row(6), load_row(7)];
+        let u0 = vreinterpretq_u8_u32(vld1q_u32(lo_words.as_ptr()));
+        let u1 = vreinterpretq_u8_u32(vld1q_u32(hi_words.as_ptr()));
+
+        // Transpose 8x4 u8 rows into four 8-lane column vectors (c0..c3 = x-2..x+1).
+        let a0 = vuzp1q_u8(u0, u1);
+        let a1 = vuzp2q_u8(u0, u1);
+        let c0_c1 = vuzp1q_u8(a0, a1);
+        let c2_c3 = vuzp2q_u8(a0, a1);
+
+        let mut q0 = vget_low_u8(c0_c1);
+        let mut q1 = vget_high_u8(c0_c1);
+        let mut q2 = vget_low_u8(c2_c3);
+        let mut q3 = vget_high_u8(c2_c3);
+
+        let r1 = vreinterpretq_s16_u16(vmovl_u8(q1));
+        let r2 = vreinterpretq_s16_u16(vmovl_u8(q2));
+        let d = vsubq_s16(r2, r1);
+        if w[0] || w[3] {
+            let d2 = vshrq_n_s16::<3>(vaddq_s16(d, vdupq_n_s16(4)));
+            if w[0] {
+                let r0 = vreinterpretq_s16_u16(vmovl_u8(q0));
+                q0 = vqmovun_s16(vaddq_s16(r0, d2));
+            }
+            if w[3] {
+                let r3 = vreinterpretq_s16_u16(vmovl_u8(q3));
+                q3 = vqmovun_s16(vsubq_s16(r3, d2));
+            }
+        }
+        if w[1] || w[2] {
+            let d1 = vshrq_n_s16::<2>(vaddq_s16(d, vdupq_n_s16(2)));
+            if w[1] {
+                q1 = vqmovun_s16(vaddq_s16(r1, d1));
+            }
+            if w[2] {
+                q2 = vqmovun_s16(vsubq_s16(r2, d1));
+            }
+        }
+
+        // Transpose back from 4x8 columns to 8x4 u8 rows (packed as u32 per row).
+        let q01 = vreinterpretq_u16_u8(vcombine_u8(vzip1_u8(q0, q1), vzip2_u8(q0, q1)));
+        let q23 = vreinterpretq_u16_u8(vcombine_u8(vzip1_u8(q2, q3), vzip2_u8(q2, q3)));
+        let o0 = vreinterpretq_u32_u16(vzip1q_u16(q01, q23));
+        let o1 = vreinterpretq_u32_u16(vzip2q_u16(q01, q23));
+
+        (base as *mut u32).write_unaligned(vgetq_lane_u32::<0>(o0));
+        (base.add(dst_stride) as *mut u32).write_unaligned(vgetq_lane_u32::<1>(o0));
+        (base.add(dst_stride * 2) as *mut u32).write_unaligned(vgetq_lane_u32::<2>(o0));
+        (base.add(dst_stride * 3) as *mut u32).write_unaligned(vgetq_lane_u32::<3>(o0));
+        (base.add(dst_stride * 4) as *mut u32).write_unaligned(vgetq_lane_u32::<0>(o1));
+        (base.add(dst_stride * 5) as *mut u32).write_unaligned(vgetq_lane_u32::<1>(o1));
+        (base.add(dst_stride * 6) as *mut u32).write_unaligned(vgetq_lane_u32::<2>(o1));
+        (base.add(dst_stride * 7) as *mut u32).write_unaligned(vgetq_lane_u32::<3>(o1));
     }
 }
 

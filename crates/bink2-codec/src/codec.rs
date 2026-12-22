@@ -2874,8 +2874,82 @@ fn postfilter_mb(
     }
 }
 
+/// Reusable per-frame row/bitmap scratch buffers for [`decode_frame_with_scratch`].
+///
+/// Reusing one `DecodeScratch` across frames eliminates the ~16 per-frame `Vec` allocations
+/// (and skips allocating `a_ab*` / `h_ab*` altogether when alpha / HDR destination planes are
+/// absent).
+#[derive(Default)]
+pub struct DecodeScratch {
+    row_skip: Vec<u8>,
+    col_skip: Vec<u8>,
+    mv_row_a: Vec<i32>,
+    mv_row_b: Vec<i32>,
+    q_row_a: Vec<[u8; 2]>,
+    q_row_b: Vec<[u8; 2]>,
+    y_ab2: Vec<u16>,
+    y_ab1: Vec<u16>,
+    a_ab2: Vec<u16>,
+    a_ab1: Vec<u16>,
+    h_ab2: Vec<u16>,
+    h_ab1: Vec<u16>,
+    cr_ab2: Vec<u16>,
+    cr_ab1: Vec<u16>,
+    cb_ab2: Vec<u16>,
+    cb_ab1: Vec<u16>,
+}
+
+#[inline]
+fn reset_scratch_vec<T: Copy>(buf: &mut Vec<T>, len: usize, val: T) {
+    buf.clear();
+    buf.resize(len, val);
+}
+
+impl DecodeScratch {
+    /// Allocate an empty scratch instance (buffers grow lazily to match the decoded resolution).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn prepare(&mut self, ya_w: usize, ya_h: usize, need_alpha: bool, need_hdr: bool) {
+        let mb_cols = ya_w >> 5;
+        let row_skip_len = ((ya_h >> 3) + 7) >> 3;
+        let col_skip_len = ((ya_w >> 3) + 7) >> 3;
+        reset_scratch_vec(&mut self.row_skip, row_skip_len.max(1) + 4, 0u8);
+        reset_scratch_vec(&mut self.col_skip, col_skip_len.max(1) + 4, 0u8);
+        reset_scratch_vec(&mut self.mv_row_a, mb_cols * 8, 0i32);
+        reset_scratch_vec(&mut self.mv_row_b, mb_cols * 8, 0i32);
+        reset_scratch_vec(&mut self.q_row_a, mb_cols, [16u8; 2]);
+        reset_scratch_vec(&mut self.q_row_b, mb_cols, [16u8; 2]);
+
+        let ya_info_len = mb_cols * 4 + 2;
+        let c_info_len = mb_cols * 2 + 2;
+        reset_scratch_vec(&mut self.y_ab2, ya_info_len, 0u16);
+        reset_scratch_vec(&mut self.y_ab1, ya_info_len, 0u16);
+        if need_alpha {
+            reset_scratch_vec(&mut self.a_ab2, ya_info_len, 0u16);
+            reset_scratch_vec(&mut self.a_ab1, ya_info_len, 0u16);
+        }
+        if need_hdr {
+            reset_scratch_vec(&mut self.h_ab2, ya_info_len, 0u16);
+            reset_scratch_vec(&mut self.h_ab1, ya_info_len, 0u16);
+        }
+        reset_scratch_vec(&mut self.cr_ab2, c_info_len, 0u16);
+        reset_scratch_vec(&mut self.cr_ab1, c_info_len, 0u16);
+        reset_scratch_vec(&mut self.cb_ab2, c_info_len, 0u16);
+        reset_scratch_vec(&mut self.cb_ab1, c_info_len, 0u16);
+    }
+}
+
+thread_local! {
+    static TLS_DECODE_SCRATCH: std::cell::RefCell<DecodeScratch> =
+        std::cell::RefCell::new(DecodeScratch::new());
+}
+
 /// Decode one complete Bink 2 (`KB2f`..`KB2n`, integer path) video packet into `planes`.
 ///
+/// Reuses a thread-local [`DecodeScratch`] to avoid per-frame allocations; callers that hold
+/// their own decoder state can invoke [`decode_frame_with_scratch`] directly.
 /// Returns `Ok(())` on success or `Err(&'static str)` if the packet is malformed or uses
 /// the legacy floating-point path (`frame_flags & 0x2000 == 0`).
 pub fn decode_frame(
@@ -2885,6 +2959,28 @@ pub fn decode_frame(
     has_alpha: bool,
     has_hdr: bool,
     planes: &mut FramePlanes,
+) -> Result<(), &'static str> {
+    TLS_DECODE_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => {
+            decode_frame_with_scratch(packet, slices, is_keyframe, has_alpha, has_hdr, planes, &mut scratch)
+        }
+        Err(_) => {
+            let mut scratch = DecodeScratch::new();
+            decode_frame_with_scratch(packet, slices, is_keyframe, has_alpha, has_hdr, planes, &mut scratch)
+        }
+    })
+}
+
+/// Decode one complete Bink 2 (`KB2f`..`KB2n`, integer path) video packet into `planes`,
+/// reusing caller-supplied `scratch` buffers.
+pub fn decode_frame_with_scratch(
+    packet: &[u8],
+    slices: &SliceInfo,
+    is_keyframe: bool,
+    has_alpha: bool,
+    has_hdr: bool,
+    planes: &mut FramePlanes,
+    scratch: &mut DecodeScratch,
 ) -> Result<(), &'static str> {
     if packet.len() < 8 {
         return Err("bink2 packet too short");
@@ -2928,42 +3024,40 @@ pub fn decode_frame(
 
     let mut bs = BitReader::new(packet, hdr_offset);
 
-    let row_skip_len = ((ya_h >> 3) + 7) >> 3;
-    let col_skip_len = ((ya_w >> 3) + 7) >> 3;
-    let mut row_skip = vec![0u8; row_skip_len.max(1) + 4];
-    let mut col_skip = vec![0u8; col_skip_len.max(1) + 4];
+    // `postfilter_mb` indexes `a_ab*`/`h_ab*` whenever `planes.dst_a`/`dst_h` is `Some`
+    // (including `const_alpha` frames), and skips them completely when `None`.
+    scratch.prepare(ya_w, ya_h, planes.dst_a.is_some(), planes.dst_h.is_some());
+    let DecodeScratch {
+        row_skip,
+        col_skip,
+        mv_row_a,
+        mv_row_b,
+        q_row_a,
+        q_row_b,
+        y_ab2,
+        y_ab1,
+        a_ab2,
+        a_ab1,
+        h_ab2,
+        h_ab1,
+        cr_ab2,
+        cr_ab1,
+        cb_ab2,
+        cb_ab1,
+    } = scratch;
 
     if (frame_flags & 0x10000) != 0 {
         if (frame_flags & 0x8000) == 0 && (ya_h >> 3) > 1 {
-            decode_rle_bitmap(&mut row_skip, 1, &mut bs, ((ya_h >> 3) - 1) as u32);
+            decode_rle_bitmap(row_skip, 1, &mut bs, ((ya_h >> 3) - 1) as u32);
         }
         if (frame_flags & 0x4000) == 0 && (ya_w >> 3) > 1 {
-            decode_rle_bitmap(&mut col_skip, 1, &mut bs, ((ya_w >> 3) - 1) as u32);
+            decode_rle_bitmap(col_skip, 1, &mut bs, ((ya_w >> 3) - 1) as u32);
         }
     }
 
     let thresh = ((frame_flags & 0xff) << 3) as i16;
     let base_flags = frame_flags & 0x2e000;
-
-    // Row state buffers (double-buffered current/above rows)
-    let mut mv_row_a = vec![0i32; mb_cols * 8];
-    let mut mv_row_b = vec![0i32; mb_cols * 8];
-    let mut q_row_a = vec![[16u8; 2]; mb_cols];
-    let mut q_row_b = vec![[16u8; 2]; mb_cols];
     let mut cur_is_a = true;
-
-    let ya_info_len = mb_cols * 4 + 2;
-    let c_info_len = mb_cols * 2 + 2;
-    let mut y_ab2 = vec![0u16; ya_info_len];
-    let mut y_ab1 = vec![0u16; ya_info_len];
-    let mut a_ab2 = vec![0u16; ya_info_len];
-    let mut a_ab1 = vec![0u16; ya_info_len];
-    let mut h_ab2 = vec![0u16; ya_info_len];
-    let mut h_ab1 = vec![0u16; ya_info_len];
-    let mut cr_ab2 = vec![0u16; c_info_len];
-    let mut cr_ab1 = vec![0u16; c_info_len];
-    let mut cb_ab2 = vec![0u16; c_info_len];
-    let mut cb_ab1 = vec![0u16; c_info_len];
 
     let mut pf = PostFilterState::new();
     let mut scratch_y = [0u8; 256];
@@ -3506,16 +3600,16 @@ pub fn decode_frame(
 
                 postfilter_mb(
                     &mut pf,
-                    &mut y_ab2,
-                    &mut y_ab1,
-                    &mut a_ab2,
-                    &mut a_ab1,
-                    &mut h_ab2,
-                    &mut h_ab1,
-                    &mut cr_ab2,
-                    &mut cr_ab1,
-                    &mut cb_ab2,
-                    &mut cb_ab1,
+                    y_ab2,
+                    y_ab1,
+                    a_ab2,
+                    a_ab1,
+                    h_ab2,
+                    h_ab1,
+                    cr_ab2,
+                    cr_ab1,
+                    cb_ab2,
+                    cb_ab1,
                     &cur_y_info,
                     &cur_cr_info,
                     &cur_cb_info,
@@ -3887,5 +3981,27 @@ mod tests {
         assert_eq!(bs2.byte_pos(), 8);
         assert_eq!(bs2.read_bits(32), 0xF1DEBC9A);
         assert_eq!(bs2.byte_pos(), 12);
+    }
+
+    #[test]
+    fn decode_scratch_skips_alpha_hdr_when_absent_and_reuses_capacity() {
+        let mut s = DecodeScratch::new();
+        s.prepare(1920, 1088, false, false);
+        assert_eq!(s.a_ab1.capacity(), 0);
+        assert_eq!(s.a_ab2.capacity(), 0);
+        assert_eq!(s.h_ab1.capacity(), 0);
+        assert_eq!(s.h_ab2.capacity(), 0);
+        let y_ptr = s.y_ab1.as_ptr();
+        let mv_ptr = s.mv_row_a.as_ptr();
+        s.y_ab1[0] = 0x1234;
+        s.q_row_a[0] = [3, 9];
+        s.prepare(1920, 1088, false, false);
+        assert_eq!(s.y_ab1.as_ptr(), y_ptr, "scratch must reuse allocation");
+        assert_eq!(s.mv_row_a.as_ptr(), mv_ptr, "scratch must reuse allocation");
+        assert_eq!(s.y_ab1[0], 0);
+        assert_eq!(s.q_row_a[0], [16, 16]);
+        s.prepare(1920, 1088, true, true);
+        assert!(!s.a_ab1.is_empty() && !s.a_ab2.is_empty());
+        assert!(!s.h_ab1.is_empty() && !s.h_ab2.is_empty());
     }
 }

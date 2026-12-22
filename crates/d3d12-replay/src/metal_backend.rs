@@ -1320,7 +1320,7 @@ impl Backend for MetalBackend {
                         return Err("CopyDescriptors range list must have even length");
                     }
                     let mut total = 0u64;
-                    let mut spans = vec![];
+                    let mut spans = SmallCopy::<(u64, u64), 8>::new(raw.len() / 2, (0, 0));
                     for i in (0..raw.len()).step_by(2) {
                         let (start, count) = (raw.get(i), raw.get(i + 1));
                         if count == 0 {
@@ -1338,9 +1338,9 @@ impl Backend for MetalBackend {
                 if nd != ns {
                     return Err("CopyDescriptors source and destination counts differ".into());
                 }
-                let mut dests = dst.into_iter();
+                let mut dests = dst.as_slice().iter().copied();
                 let (mut d, mut left) = (0, 0);
-                for (mut s, mut remaining) in src {
+                for &(mut s, mut remaining) in src.as_slice() {
                     while remaining != 0 {
                         if left == 0 {
                             (d, left) = dests.next().ok_or("missing descriptor destination")?;
@@ -1467,11 +1467,20 @@ impl Backend for MetalBackend {
                 Ok(Handled::Done)
             }
             Call::ResourceBarrier { list, barriers } => {
-                let raw_barriers = read_copy_array::<ResourceBarrier>(barriers)?;
-                let mut items = Vec::with_capacity(raw_barriers.len());
-                let mut barrier_res = Vec::with_capacity(raw_barriers.len());
+                let elem = std::mem::size_of::<ResourceBarrier>();
+                if !barriers.len().is_multiple_of(elem) {
+                    return Err(format!(
+                        "{}[]: {} bytes is not a multiple of {elem}",
+                        std::any::type_name::<ResourceBarrier>(),
+                        barriers.len()
+                    ));
+                }
+                let count = barriers.len() / elem;
+                let mut items = SmallCopy::<Barrier, 8>::new(count, Barrier::Full);
+                let mut barrier_res = SmallList::<Arc<Resource>, 8>::new(count);
                 let mut aliases = Vec::new();
-                for b in &raw_barriers {
+                for chunk in barriers.chunks_exact(elem) {
+                    let b = read_copy::<ResourceBarrier>(chunk)?;
                     match b.Type {
                         0 => {
                             let res_id = b.u[0];
@@ -1520,8 +1529,8 @@ impl Backend for MetalBackend {
                     .lists
                     .get_mut(list)
                     .ok_or_else(|| format!("ResourceBarrier unknown command list {list:#x}"))?;
-                l.retained_resources.extend(barrier_res);
-                l.cl.barrier_list_scoped(&items, aliases);
+                barrier_res.drain_into(&mut l.retained_resources);
+                l.cl.barrier_list_scoped(items.as_slice(), aliases);
                 Ok(Handled::Done)
             }
             Call::SetPipelineState { list, pso } => {
@@ -1563,7 +1572,7 @@ impl Backend for MetalBackend {
             }
             Call::SetDescriptorHeaps { list, heaps } => {
                 let (mut res_gpu, mut samp_gpu) = (0u64, 0u64);
-                let mut bound_heaps = Vec::with_capacity(heaps.len());
+                let mut bound_heaps = SmallList::<Arc<DescriptorHeap>, 4>::new(heaps.len());
                 for hid in heaps.iter() {
                     let h = self
                         .desc_heaps
@@ -1580,7 +1589,7 @@ impl Backend for MetalBackend {
                     .lists
                     .get_mut(list)
                     .ok_or_else(|| format!("unknown command list {list:#x}"))?;
-                l.retained_desc_heaps.extend(bound_heaps);
+                bound_heaps.drain_into(&mut l.retained_desc_heaps);
                 l.cl.set_descriptor_heaps(res_gpu, samp_gpu);
                 Ok(Handled::Done)
             }
@@ -1598,15 +1607,18 @@ impl Backend for MetalBackend {
                 Ok(Handled::Done)
             }
             Call::SetRoot32BitConstants { list, compute, param, dest_offset, values } => {
-                let vals = values.to_vec();
+                let mut vals = SmallCopy::<u32, 64>::new(values.len(), 0);
+                for v in values.iter() {
+                    vals.push(v);
+                }
                 let l = self
                     .lists
                     .get_mut(list)
                     .ok_or_else(|| format!("unknown command list {list:#x}"))?;
                 if *compute {
-                    l.cl.compute_root.set_constants(*param, *dest_offset, &vals)?;
+                    l.cl.compute_root.set_constants(*param, *dest_offset, vals.as_slice())?;
                 } else {
-                    l.cl.gfx_root.set_constants(*param, *dest_offset, &vals)?;
+                    l.cl.gfx_root.set_constants(*param, *dest_offset, vals.as_slice())?;
                 }
                 Ok(Handled::Done)
             }
@@ -1632,20 +1644,24 @@ impl Backend for MetalBackend {
                 Ok(Handled::Done)
             }
             Call::IASetVertexBuffers { list, start_slot, views } => {
-                let vbs = pod::read_array::<VertexBufferView>(views)?;
-                let translated: Vec<(usize, (u64, u32, u32))> = vbs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        let slot = *start_slot as usize + i;
-                        (slot, (self.translate_gpu_va(v.BufferLocation), v.SizeInBytes, v.StrideInBytes))
-                    })
-                    .collect();
+                let elem = std::mem::size_of::<VertexBufferView>();
+                if !views.len().is_multiple_of(elem) {
+                    return Err(format!("VertexBufferView[]: {} bytes is not a multiple of {elem}", views.len()));
+                }
+                let mut translated = SmallCopy::<(usize, (u64, u32, u32)), 16>::new(
+                    views.len() / elem,
+                    (0, (0, 0, 0)),
+                );
+                for (i, chunk) in views.chunks_exact(elem).enumerate() {
+                    let v = pod::read::<VertexBufferView>(chunk)?;
+                    let slot = *start_slot as usize + i;
+                    translated.push((slot, (self.translate_gpu_va(v.BufferLocation), v.SizeInBytes, v.StrideInBytes)));
+                }
                 let l = self
                     .lists
                     .get_mut(list)
                     .ok_or_else(|| format!("unknown command list {list:#x}"))?;
-                for (slot, entry) in translated {
+                for &(slot, entry) in translated.as_slice() {
                     if slot < l.cl.gfx.vbs.len() {
                         l.cl.gfx.vbs[slot] = entry;
                     }
@@ -1668,12 +1684,12 @@ impl Backend for MetalBackend {
                 Ok(Handled::Done)
             }
             Call::RSSetViewports { list, viewports } => {
-                let vps = read_copy_array::<Viewport>(viewports)?;
+                let vps = read_copy_small::<Viewport, 8>(viewports, Viewport::default())?;
                 let l = self
                     .lists
                     .get_mut(list)
                     .ok_or_else(|| format!("unknown command list {list:#x}"))?;
-                l.cl.set_viewports_d3d(&vps);
+                l.cl.set_viewports_d3d(vps.as_slice());
                 Ok(Handled::Done)
             }
             Call::RSSetScissorRects { list, rects } => {
@@ -1687,7 +1703,7 @@ impl Backend for MetalBackend {
             }
             Call::OMSetRenderTargets { list, rtvs, dsv } => {
                 let mut live_rtvs = Vec::with_capacity(rtvs.len());
-                let mut bound_res = Vec::with_capacity(rtvs.len() + 1);
+                let mut bound_res = SmallList::<Arc<Resource>, 9>::new(rtvs.len() + 1);
                 let mut first_rtv_res = None;
                 for h in rtvs.iter() {
                     if h == 0 {
@@ -1719,7 +1735,7 @@ impl Backend for MetalBackend {
                     .lists
                     .get_mut(list)
                     .ok_or_else(|| format!("unknown command list {list:#x}"))?;
-                l.retained_resources.extend(bound_res);
+                bound_res.drain_into(&mut l.retained_resources);
                 l.cl.set_render_targets(live_rtvs, live_dsv);
                 Ok(Handled::Done)
             }
@@ -1760,7 +1776,7 @@ impl Backend for MetalBackend {
                 if let Some(ref r) = res {
                     self.last_rtv = Some(Arc::clone(r));
                 }
-                let rs = read_copy_array::<Rect>(rects)?;
+                let rs = read_copy_small::<Rect, 4>(rects, Rect::default())?;
                 let l = self
                     .lists
                     .get_mut(list)
@@ -1768,12 +1784,12 @@ impl Backend for MetalBackend {
                 if let Some(r) = res {
                     l.retained_resources.push(r);
                 }
-                unsafe { l.cl.clear_rtv(&tv, *color, &rs)? };
+                unsafe { l.cl.clear_rtv(&tv, *color, rs.as_slice())? };
                 Ok(Handled::Done)
             }
             Call::ClearDepthStencilView { list, dsv, flags, depth, stencil, rects } => {
                 let (tv, res) = self.resolve_target_view(*dsv)?;
-                let rs = read_copy_array::<Rect>(rects)?;
+                let rs = read_copy_small::<Rect, 4>(rects, Rect::default())?;
                 let clear_d = (*flags & 1) != 0;
                 let clear_s = (*flags & 2) != 0;
                 let l = self
@@ -1783,7 +1799,7 @@ impl Backend for MetalBackend {
                 if let Some(r) = res {
                     l.retained_resources.push(r);
                 }
-                unsafe { l.cl.clear_dsv(&tv, clear_d, *depth, clear_s, *stencil, &rs)? };
+                unsafe { l.cl.clear_dsv(&tv, clear_d, *depth, clear_s, *stencil, rs.as_slice())? };
                 Ok(Handled::Done)
             }
             Call::ClearUnorderedAccessViewUint { list, cpu_handle, resource, values, rects, .. } => {
@@ -1797,12 +1813,12 @@ impl Backend for MetalBackend {
                 for (i, x) in values.iter().take(4).enumerate() {
                     v[i] = x;
                 }
-                let rs = read_copy_array::<Rect>(rects)?;
+                let rs = read_copy_small::<Rect, 4>(rects, Rect::default())?;
                 let l = self
                     .lists
                     .get_mut(list)
                     .ok_or_else(|| format!("unknown command list {list:#x}"))?;
-                l.cl.clear_uav_handle(live_cpu, &res, ClearValue::Uint(v), &rs)?;
+                l.cl.clear_uav_handle(live_cpu, &res, ClearValue::Uint(v), rs.as_slice())?;
                 l.retained_resources.push(res);
                 Ok(Handled::Done)
             }
@@ -1813,12 +1829,12 @@ impl Backend for MetalBackend {
                     .cloned()
                     .ok_or_else(|| format!("ClearUAVFloat unknown resource {resource:#x}"))?;
                 let live_cpu = self.clear_handle(*cpu_handle)?;
-                let rs = read_copy_array::<Rect>(rects)?;
+                let rs = read_copy_small::<Rect, 4>(rects, Rect::default())?;
                 let l = self
                     .lists
                     .get_mut(list)
                     .ok_or_else(|| format!("unknown command list {list:#x}"))?;
-                l.cl.clear_uav_handle(live_cpu, &res, ClearValue::Float(*values), &rs)?;
+                l.cl.clear_uav_handle(live_cpu, &res, ClearValue::Float(*values), rs.as_slice())?;
                 l.retained_resources.push(res);
                 Ok(Handled::Done)
             }
@@ -2114,11 +2130,10 @@ impl Backend for MetalBackend {
                     .get(queue)
                     .cloned()
                     .ok_or_else(|| format!("ExecuteCommandLists unknown queue {queue:#x}"))?;
-                let ids = lists.to_vec();
                 // Validate list existence, uniqueness within this batch, and repeated-submission
                 // timing soundness before removing any list from `self.lists`.
-                let mut batch_seen: HashSet<u64> = HashSet::with_capacity(ids.len());
-                for &id in &ids {
+                let mut batch_seen: HashSet<u64> = HashSet::with_capacity(lists.len());
+                for id in lists.iter() {
                     if !batch_seen.insert(id) {
                         return Err(format!("ExecuteCommandLists duplicate list {id:#x} in single batch"));
                     }
@@ -2141,8 +2156,8 @@ impl Backend for MetalBackend {
                     }
                 }
                 // Extract command lists in submission order, execute as one batch, then restore.
-                let mut taken: Vec<(u64, LiveCommandList)> = Vec::with_capacity(ids.len());
-                for id in ids {
+                let mut taken: Vec<(u64, LiveCommandList)> = Vec::with_capacity(lists.len());
+                for id in lists.iter() {
                     let l = self.lists.remove(&id).unwrap();
                     taken.push((id, l));
                 }
@@ -2462,6 +2477,101 @@ fn read_copy_prefix<T: Copy>(b: &[u8]) -> Result<T, String> {
         .get(..want)
         .ok_or_else(|| format!("{}: {} bytes, expected at least {want}", std::any::type_name::<T>(), b.len()))?;
     read_copy(head)
+}
+
+enum SmallCopy<T: Copy, const N: usize> {
+    Stack { buf: [T; N], len: usize },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy, const N: usize> SmallCopy<T, N> {
+    fn new(cap: usize, init: T) -> Self {
+        if cap <= N {
+            Self::Stack { buf: [init; N], len: 0 }
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+
+    fn push(&mut self, v: T) {
+        match self {
+            Self::Stack { buf, len } if *len < N => {
+                buf[*len] = v;
+                *len += 1;
+            }
+            Self::Stack { buf, len } => {
+                let mut vec = Vec::with_capacity((*len * 2).max(1));
+                vec.extend_from_slice(&buf[..*len]);
+                vec.push(v);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(v),
+        }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Stack { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+enum SmallList<T, const N: usize> {
+    Stack { buf: [Option<T>; N], len: usize },
+    Heap(Vec<T>),
+}
+
+impl<T, const N: usize> SmallList<T, N> {
+    fn new(cap: usize) -> Self {
+        if cap <= N {
+            Self::Stack { buf: std::array::from_fn(|_| None), len: 0 }
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+
+    fn push(&mut self, v: T) {
+        match self {
+            Self::Stack { buf, len } if *len < N => {
+                buf[*len] = Some(v);
+                *len += 1;
+            }
+            Self::Stack { buf, len } => {
+                let mut vec = Vec::with_capacity(*len * 2 + 1);
+                for slot in &mut buf[..*len] {
+                    vec.push(slot.take().unwrap());
+                }
+                vec.push(v);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(v),
+        }
+    }
+
+    fn drain_into(self, dst: &mut Vec<T>) {
+        match self {
+            Self::Stack { buf, len } => {
+                dst.reserve(len);
+                for slot in buf.into_iter().take(len) {
+                    dst.push(slot.unwrap());
+                }
+            }
+            Self::Heap(vec) => dst.extend(vec),
+        }
+    }
+}
+
+fn read_copy_small<T: Copy, const N: usize>(b: &[u8], init: T) -> Result<SmallCopy<T, N>, String> {
+    let n = std::mem::size_of::<T>();
+    if !b.len().is_multiple_of(n) {
+        return Err(format!("{}[]: {} bytes is not a multiple of {n}", std::any::type_name::<T>(), b.len()));
+    }
+    let mut out = SmallCopy::new(b.len() / n, init);
+    for chunk in b.chunks_exact(n) {
+        out.push(read_copy(chunk)?);
+    }
+    Ok(out)
 }
 
 fn read_copy_array<T: Copy>(b: &[u8]) -> Result<Vec<T>, String> {

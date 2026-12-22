@@ -43,10 +43,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::bnk::hirc::{prop, ActionKind, HircBody};
+use crate::data::AudioDataSource;
 use crate::engine::math::{FRAME, RATE};
 use crate::engine::params::GameState;
-use crate::engine::project::Project;
-use crate::engine::render::{RenderOptions, RendererState};
+use crate::engine::project::{MediaSource, Project};
+use crate::engine::render::{
+    decode_wem_to_pcm, normalize_external_path, ExternalSourceDesc, Pcm, RenderOptions, RendererState,
+};
 use crate::fnv1_32_lower;
 use callbacks::{
     collect_duration_callbacks, collect_end_of_event_callbacks, collect_music_sync_callbacks, GlobalCallbackEntry,
@@ -103,6 +107,52 @@ pub trait AudioSink: Send + Sync {
     fn push_samples(&self, samples: &[f32], channels: usize, sample_rate: u32);
 }
 
+/// Maximum number of recent [`CallbackEvent`]s retained in [`NativeSoundEngine::callback_history`].
+pub const MAX_CALLBACK_HISTORY: usize = 1024;
+
+const MAX_EXT_PCM_CACHE: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ExtPcmKey {
+    HostFile {
+        path: String,
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+    },
+    Vfs(String),
+}
+
+#[derive(Default)]
+struct ExtPcmCache {
+    order: VecDeque<ExtPcmKey>,
+    entries: HashMap<ExtPcmKey, Arc<Pcm>>,
+}
+
+impl ExtPcmCache {
+    fn get(&self, key: &ExtPcmKey) -> Option<Arc<Pcm>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: ExtPcmKey, pcm: Arc<Pcm>) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.entries.entry(key.clone()) {
+            e.insert(pcm);
+            return;
+        }
+        if self.order.len() >= MAX_EXT_PCM_CACHE {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, pcm);
+    }
+}
+
+enum PendingMediaDecode {
+    Bytes(u32, Vec<u8>),
+    Stream(u32, String),
+}
+
 struct CaptureState {
     path: PathBuf,
     samples: Vec<f32>,
@@ -115,7 +165,8 @@ struct EngineInner {
     rtpc_ramps: HashMap<(u32, RtpcTarget), RtpcRamp>,
     playing: HashMap<u32, PlayingTracker>,
     global_callbacks: Vec<GlobalCallbackEntry>,
-    callback_history: Vec<CallbackEvent>,
+    callback_history: VecDeque<CallbackEvent>,
+    callbacks_fired_total: usize,
     sink: Option<Arc<dyn AudioSink>>,
     capture: Option<CaptureState>,
     language: String,
@@ -131,6 +182,11 @@ struct EngineInner {
 /// Thread-safe Wwise 2022.1 SoundEngine replacement.
 pub struct NativeSoundEngine {
     inner: Mutex<EngineInner>,
+    /// Immutable copy of the audio data source so `post_event` and `render_audio` can read and
+    /// decode `.wem` media outside `inner`.
+    game: Option<Arc<dyn AudioDataSource>>,
+    /// Bounded decoded-PCM cache for external sources (never acquired while holding `inner`).
+    ext_pcm_cache: Mutex<ExtPcmCache>,
     initialized: AtomicBool,
     music_initialized: AtomicBool,
     next_playing_id: AtomicU32,
@@ -155,7 +211,7 @@ impl NativeSoundEngine {
 
     /// Construct a new `NativeSoundEngine` backed by an explicit [`crate::data::AudioDataSource`].
     pub fn with_source(opts: RenderOptions, game: Option<Arc<dyn crate::data::AudioDataSource>>) -> Self {
-        let project = Project::new(game);
+        let project = Project::new(game.clone());
         let gs = GameState::default();
         let renderer = RendererState::new(gs, opts);
         Self {
@@ -166,13 +222,16 @@ impl NativeSoundEngine {
                 rtpc_ramps: HashMap::new(),
                 playing: HashMap::new(),
                 global_callbacks: Vec::new(),
-                callback_history: Vec::new(),
+                callback_history: VecDeque::new(),
+                callbacks_fired_total: 0,
                 sink: None,
                 capture: None,
                 language: "en(US)".to_string(),
                 panning_rule: 0,
                 output_volume: 1.0,
             }),
+            game,
+            ext_pcm_cache: Mutex::new(ExtPcmCache::default()),
             initialized: AtomicBool::new(true),
             music_initialized: AtomicBool::new(false),
             next_playing_id: AtomicU32::new(1),
@@ -460,24 +519,192 @@ impl NativeSoundEngine {
         }
     }
 
-    /// Snapshot of all callbacks fired so far (useful for tests & diagnostics).
+    /// Snapshot of the most recent callbacks fired (capped at [`MAX_CALLBACK_HISTORY`],
+    /// chronological order; useful for tests & diagnostics).
     pub fn callback_history(&self) -> Vec<CallbackEvent> {
-        self.inner.lock().unwrap().callback_history.clone()
+        self.inner.lock().unwrap().callback_history.iter().cloned().collect()
+    }
+
+    /// Total number of event callbacks fired since engine creation (including entries evicted
+    /// from the bounded [`Self::callback_history`] ring).
+    pub fn callbacks_fired_total(&self) -> usize {
+        self.inner.lock().unwrap().callbacks_fired_total
+    }
+
+    fn load_cached_host_ext(&self, file_path: &str) -> Option<Arc<Pcm>> {
+        let meta = std::fs::metadata(file_path).ok()?;
+        let key = ExtPcmKey::HostFile {
+            path: file_path.to_string(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        };
+        if let Some(pcm) = self.ext_pcm_cache.lock().unwrap().get(&key) {
+            return Some(pcm);
+        }
+        let bytes = std::fs::read(file_path).ok()?;
+        let pcm = decode_wem_to_pcm(&bytes).ok()?;
+        self.ext_pcm_cache.lock().unwrap().insert(key, pcm.clone());
+        Some(pcm)
+    }
+
+    fn load_cached_vfs_ext(&self, ga: &dyn AudioDataSource, vpath: &str) -> Option<Arc<Pcm>> {
+        let key = ExtPcmKey::Vfs(vpath.to_string());
+        if let Some(pcm) = self.ext_pcm_cache.lock().unwrap().get(&key) {
+            return Some(pcm);
+        }
+        let bytes = ga.read(vpath).ok()?;
+        let pcm = decode_wem_to_pcm(&bytes).ok()?;
+        self.ext_pcm_cache.lock().unwrap().insert(key, pcm.clone());
+        Some(pcm)
+    }
+
+    /// Resolve and decode `external_sources` outside `self.inner` (with bounded PCM caching).
+    /// Entries that fail to resolve/decode stay `None` so `load_source_pcm` reports the exact
+    /// original note/error when the action executes.
+    pub(super) fn predecode_external_sources(
+        &self,
+        external_sources: &mut [ExternalSourceDesc],
+    ) -> Vec<Option<Arc<Pcm>>> {
+        let mut out = Vec::with_capacity(external_sources.len());
+        for ext in external_sources.iter_mut() {
+            let decoded = if let Some(b) = &ext.bytes {
+                decode_wem_to_pcm(b).ok()
+            } else {
+                let mut found = None;
+                if let Some(raw_path) = &ext.path {
+                    let trimmed = raw_path.trim().trim_matches('\0');
+                    if !trimmed.is_empty() {
+                        if Path::new(trimmed).is_file() {
+                            found = self.load_cached_host_ext(trimmed);
+                        }
+                        if found.is_none() {
+                            let norm = normalize_external_path(trimmed);
+                            if Path::new(&norm).is_file() {
+                                found = self.load_cached_host_ext(&norm);
+                            }
+                            if found.is_none() {
+                                if let Some(ga) = self.game.as_deref() {
+                                    for vpath in ga.external_candidates(&norm) {
+                                        if let Some(pcm) = self.load_cached_vfs_ext(ga, &vpath) {
+                                            found = Some(pcm);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if found.is_none() && ext.file_id != 0 {
+                    if let Some(ga) = self.game.as_deref() {
+                        let vpath = ga.media_vpath(ext.file_id);
+                        found = self.load_cached_vfs_ext(ga, &vpath);
+                    }
+                }
+                found
+            };
+            if decoded.is_some() {
+                // Avoid retaining/cloning raw compressed bytes once decoded PCM is attached.
+                ext.bytes = None;
+            }
+            out.push(decoded);
+        }
+        out
+    }
+
+    fn collect_uncached_due_media(g: &EngineInner) -> Vec<PendingMediaDecode> {
+        let mut out = Vec::new();
+        let mut queued_ids: Vec<u32> = Vec::new();
+        let f1 = g.renderer.now() + FRAME as u64;
+        let mut consider_action = |action_id: u32, check_delay: bool| {
+            let Some(ao) = g.project.action(action_id) else { return };
+            let HircBody::Action(act) = &ao.body else { return };
+            if act.kind != ActionKind::Play {
+                return;
+            }
+            if check_delay && act.props.get_raw(prop::DELAY_TIME).unwrap_or(0) as i32 > 0 {
+                return;
+            }
+            let Some(no) = g.project.node(act.target_id) else { return };
+            let HircBody::Sound(s) = &no.body else { return };
+            if s.source.plugin_id == 0x0008_0001 || s.source.plugin_type() != 1 {
+                return;
+            }
+            let sid = s.source.source_id;
+            if g.renderer.has_cached_pcm(sid) || queued_ids.contains(&sid) {
+                return;
+            }
+            let Some(loc) = g.project.locate_media(&s.source) else { return };
+            queued_ids.push(sid);
+            match loc {
+                MediaSource::Bank { .. } => {
+                    if let Ok(bytes) = g.project.read_media(&loc) {
+                        out.push(PendingMediaDecode::Bytes(sid, bytes));
+                    }
+                }
+                MediaSource::Stream(vpath) => {
+                    out.push(PendingMediaDecode::Stream(sid, vpath));
+                }
+            }
+        };
+        for cmd in &g.commands {
+            if let Command::PostEvent { event_id, .. } = cmd {
+                if let Some(eo) = g.project.event(*event_id) {
+                    if let HircBody::Event(ev) = &eo.body {
+                        for &aid in &ev.actions {
+                            consider_action(aid, true);
+                        }
+                    }
+                }
+            }
+        }
+        for aid in g.renderer.due_pending_actions(f1) {
+            consider_action(aid, false);
+        }
+        out
     }
 
     // --- Frame Rendering, Command Drain, RTPC Ramping & Callback Dispatch ---
 
-    /// Drain queued commands, step RTPC ramps, render one audio frame (`FRAME` = 512
-    /// samples per channel at 48 kHz), push to output sink / capture WAV, and dispatch
-    /// global + event callbacks.
-    pub fn render_audio(&self, _allow_sync: bool) -> Result<Vec<f32>, String> {
+    fn render_audio_into(&self, frame_samples: &mut Vec<f32>) -> Result<(), String> {
         let mut pending_global_begin: Vec<(GlobalCallbackTarget, u64)> = Vec::new();
         let mut pending_global_end: Vec<(GlobalCallbackTarget, u64)> = Vec::new();
         let mut pending_events: Vec<(Option<EventCallbackTarget>, CallbackEvent)> = Vec::new();
         let mut sink_out: Option<(Arc<dyn AudioSink>, usize, u32)> = None;
 
-        let frame_samples = {
+        frame_samples.clear();
+        {
             let mut g = self.inner.lock().unwrap();
+            // Decode any uncached direct-Sound .wem media due this frame outside `self.inner` so
+            // game-thread API calls are not blocked by VFS/disk I/O or Vorbis decoding.
+            let to_decode = Self::collect_uncached_due_media(&g);
+            if !to_decode.is_empty() {
+                drop(g);
+                let mut decoded = Vec::with_capacity(to_decode.len());
+                for item in to_decode {
+                    match item {
+                        PendingMediaDecode::Bytes(sid, bytes) => {
+                            if let Ok(pcm) = decode_wem_to_pcm(&bytes) {
+                                decoded.push((sid, pcm));
+                            }
+                        }
+                        PendingMediaDecode::Stream(sid, vpath) => {
+                            if let Some(ga) = self.game.as_deref() {
+                                if let Ok(bytes) = ga.read(&vpath) {
+                                    if let Ok(pcm) = decode_wem_to_pcm(&bytes) {
+                                        decoded.push((sid, pcm));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                g = self.inner.lock().unwrap();
+                for (sid, pcm) in decoded {
+                    g.renderer.insert_pcm_if_absent(sid, pcm);
+                }
+            }
+
             for gc in &g.global_callbacks {
                 if (gc.location_mask & LOC_BEGIN_RENDER) != 0 {
                     pending_global_begin.push((gc.callback.clone(), gc.cookie));
@@ -494,12 +721,13 @@ impl NativeSoundEngine {
                 rtpc_ramps,
                 playing,
                 callback_history,
+                callbacks_fired_total,
                 sink,
                 capture,
                 ..
             } = &mut *g;
 
-            let samples = renderer.with_project(project, |r| -> Result<Vec<f32>, String> {
+            renderer.with_project(project, |r| -> Result<(), String> {
                 // 1. Drain queued commands in FIFO order.
                 drain_commands(r, commands, rtpc_ramps, playing)?;
 
@@ -507,8 +735,7 @@ impl NativeSoundEngine {
                 step_rtpc_ramps(r, rtpc_ramps);
 
                 // 3. Render one quantum frame (which executes due Pending actions and starts voices).
-                let mut out = Vec::with_capacity(FRAME * r.opts.out_channels);
-                r.render_frame(&mut out)?;
+                r.render_frame(frame_samples)?;
 
                 // 4. Fire AK_Duration callbacks for voices that became active this frame.
                 collect_duration_callbacks(r, playing, &mut pending_events);
@@ -517,21 +744,27 @@ impl NativeSoundEngine {
                 collect_music_sync_callbacks(r, playing, &mut pending_events);
                 collect_end_of_event_callbacks(r, playing, &mut pending_events);
 
-                Ok(out)
+                // 6. Prune finished voices now that callbacks have inspected them.
+                r.prune_done_voices();
+
+                Ok(())
             })?;
 
             for (_, ev) in &pending_events {
-                callback_history.push(ev.clone());
+                if callback_history.len() == MAX_CALLBACK_HISTORY {
+                    callback_history.pop_front();
+                }
+                callback_history.push_back(ev.clone());
+                *callbacks_fired_total += 1;
             }
 
             if let Some(cap) = capture.as_mut() {
-                cap.samples.extend_from_slice(&samples);
+                cap.samples.extend_from_slice(frame_samples);
             }
             if let Some(s) = sink.as_ref() {
                 sink_out = Some((s.clone(), renderer.opts.out_channels, RATE));
             }
-            samples
-        };
+        }
 
         self.frames_rendered.fetch_add(1, Ordering::Relaxed);
 
@@ -548,7 +781,7 @@ impl NativeSoundEngine {
 
         // Push rendered audio to output sink.
         if let Some((sink, ch, sr)) = sink_out {
-            sink.push_samples(&frame_samples, ch, sr);
+            sink.push_samples(frame_samples, ch, sr);
         }
 
         // Fire event callbacks outside the lock.
@@ -568,15 +801,25 @@ impl NativeSoundEngine {
             }
         }
 
+        Ok(())
+    }
+
+    /// Drain queued commands, step RTPC ramps, render one audio frame (`FRAME` = 512
+    /// samples per channel at 48 kHz), push to output sink / capture WAV, and dispatch
+    /// global + event callbacks.
+    pub fn render_audio(&self, _allow_sync: bool) -> Result<Vec<f32>, String> {
+        let mut frame_samples = Vec::with_capacity(FRAME * 2);
+        self.render_audio_into(&mut frame_samples)?;
         Ok(frame_samples)
     }
 
     /// Render `count` consecutive audio frames and concatenate their interleaved samples.
     pub fn render_frames(&self, count: usize) -> Result<Vec<f32>, String> {
-        let mut all = Vec::new();
+        let mut all = Vec::with_capacity(count * FRAME * 2);
+        let mut frame_buf = Vec::with_capacity(FRAME * 2);
         for _ in 0..count {
-            let f = self.render_audio(true)?;
-            all.extend_from_slice(&f);
+            self.render_audio_into(&mut frame_buf)?;
+            all.extend_from_slice(&frame_buf);
         }
         Ok(all)
     }
@@ -590,13 +833,12 @@ impl NativeSoundEngine {
     /// returning the number of stereo frames (samples per channel) written.
     pub fn mix_stereo_interleaved(&self, out: &mut [f32]) -> Result<usize, String> {
         let mut written = 0usize;
+        let mut frame = Vec::with_capacity(FRAME * 2);
         while written + FRAME * 2 <= out.len() {
-            let frame = self.render_audio(true)?;
+            self.render_audio_into(&mut frame)?;
             let n = frame.len().min(FRAME * 2);
             out[written..written + n].copy_from_slice(&frame[..n]);
-            for s in &mut out[written + n..written + FRAME * 2] {
-                *s = 0.0;
-            }
+            out[written + n..written + FRAME * 2].fill(0.0);
             written += FRAME * 2;
         }
         Ok(written / 2)

@@ -137,6 +137,34 @@ impl Biquad {
         }
         *mem = [ym2, ym1, xm2, xm1];
     }
+
+    /// Filter `buf` in place (length a multiple of 4), bit-exact with [`Self::process`] because
+    /// all 4 input samples of each block are loaded into a local array before writing outputs.
+    pub fn process_in_place(&self, mem: &mut [f32; 4], buf: &mut [f32]) {
+        let v = self.vectors();
+        let (mut ym2, mut ym1, mut xm2, mut xm1) = (mem[0], mem[1], mem[2], mem[3]);
+        let n = buf.len();
+        let mut i = 0;
+        while i + 4 <= n {
+            let x = [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]];
+            for l in 0..4 {
+                let mut acc = v.xm2[l] * xm2 + v.xm1[l] * xm1;
+                acc += v.b0 * x[l];
+                acc += v.x2[l] * x[2];
+                acc += v.x1[l] * x[1];
+                acc += v.x0[l] * x[0];
+                acc += v.ym1[l] * ym1;
+                acc += v.ym2[l] * ym2;
+                buf[i + l] = acc;
+            }
+            ym2 = buf[i + 2];
+            ym1 = buf[i + 3];
+            xm2 = x[2];
+            xm1 = x[3];
+            i += 4;
+        }
+        *mem = [ym2, ym1, xm2, xm1];
+    }
 }
 
 struct Vectors {
@@ -170,19 +198,38 @@ impl ConnectionFilter {
         }
     }
 
+    /// Update LPF/HPF coefficients in place without reallocating or resetting delay state for
+    /// bands that remain active. Resets delay memory only for a band transitioning to bypassed.
+    pub fn set_params(&mut self, lpf: f32, hpf: f32, channels: usize, rate: u32) {
+        if self.lpf_mem.len() != channels {
+            self.lpf_mem.resize(channels, [0.0; 4]);
+        }
+        if self.hpf_mem.len() != channels {
+            self.hpf_mem.resize(channels, [0.0; 4]);
+        }
+        let next_lpf = (lpf > 0.0).then(|| Biquad::lowpass(cutoff(lpf, rate), rate));
+        if next_lpf.is_none() && self.lpf.is_some() {
+            self.lpf_mem.fill([0.0; 4]);
+        }
+        self.lpf = next_lpf;
+        let next_hpf = (hpf > 0.0).then(|| Biquad::highpass(cutoff(100.0 - hpf, rate), rate));
+        if next_hpf.is_none() && self.hpf.is_some() {
+            self.hpf_mem.fill([0.0; 4]);
+        }
+        self.hpf = next_hpf;
+    }
+
     pub fn is_active(&self) -> bool {
         self.lpf.is_some() || self.hpf.is_some()
     }
 
     /// Filter channel `ch` in place (LPF first, then HPF, like `FUN_14163dbc0`).
     pub fn process(&mut self, ch: usize, buf: &mut [f32]) {
-        let mut tmp = buf.to_vec();
         if let Some(b) = self.lpf {
-            b.process(&mut self.lpf_mem[ch], &tmp, buf);
-            tmp.copy_from_slice(buf);
+            b.process_in_place(&mut self.lpf_mem[ch], buf);
         }
         if let Some(b) = self.hpf {
-            b.process(&mut self.hpf_mem[ch], &tmp, buf);
+            b.process_in_place(&mut self.hpf_mem[ch], buf);
         }
     }
 }
@@ -216,5 +263,35 @@ mod tests {
         assert_eq!(cutoff(0.0, 48000), 20000.0);
         assert!((cutoff(17.0, 48000) - 12633.333).abs() < 0.01);
         assert!((cutoff(100.0, 48000) - 16.79).abs() < 0.1);
+    }
+
+    #[test]
+    fn in_place_and_set_params_preserve_state() {
+        let b = Biquad::lowpass(cutoff(25.0, 48000), 48000);
+        let x: Vec<f32> = (0..512).map(|i| ((i * 3571) % 1000) as f32 / 500.0 - 1.0).collect();
+        let mut y_oop = vec![0.0; 512];
+        let mut y_ip = x.clone();
+        let mut mem_oop = [0.0; 4];
+        let mut mem_ip = [0.0; 4];
+        b.process(&mut mem_oop, &x, &mut y_oop);
+        b.process_in_place(&mut mem_ip, &mut y_ip);
+        assert_eq!(y_ip.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), y_oop.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(mem_ip, mem_oop);
+
+        let mut flt = ConnectionFilter::new(30.0, 10.0, 1, 48000);
+        let mut buf = vec![1.0f32; 64];
+        flt.process(0, &mut buf);
+        let saved_lpf = flt.lpf_mem[0];
+        let saved_hpf = flt.hpf_mem[0];
+        flt.set_params(45.0, 20.0, 1, 48000);
+        assert_eq!(flt.lpf_mem[0], saved_lpf, "active LPF delay state must be preserved");
+        assert_eq!(flt.hpf_mem[0], saved_hpf, "active HPF delay state must be preserved");
+        assert_eq!(flt.lpf, Some(Biquad::lowpass(cutoff(45.0, 48000), 48000)));
+        assert_eq!(flt.hpf, Some(Biquad::highpass(cutoff(80.0, 48000), 48000)));
+
+        flt.set_params(0.0, 20.0, 1, 48000);
+        assert!(flt.lpf.is_none());
+        assert_eq!(flt.lpf_mem[0], [0.0; 4], "bypassed band resets delay state");
+        assert_eq!(flt.hpf_mem[0], saved_hpf);
     }
 }

@@ -76,6 +76,25 @@ fn lerp_fma(a: f32, b: f32, frac: u32) -> f32 {
     (b - a).mul_add(frac as f32 * 1.525_878_9e-5, a)
 }
 
+#[inline(always)]
+fn fixed_channel<const FMA: bool>(inp: &[f32], o: &mut [f32], prev: f32, idx0: u32, step: u32, n1: usize) {
+    let mut idx = idx0;
+    let first = inp[0];
+    for s in o[..n1].iter_mut() {
+        *s = lerp_sse(prev, first, idx & 0xffff); // phase 1 is scalar in both variants [A]
+        idx = idx.wrapping_add(step);
+    }
+    for s in o[n1..].iter_mut() {
+        let i = (idx >> 16) as usize;
+        *s = if FMA {
+            lerp_fma(inp[i - 1], inp[i], idx & 0xffff)
+        } else {
+            lerp_sse(inp[i - 1], inp[i], idx & 0xffff)
+        };
+        idx = idx.wrapping_add(step);
+    }
+}
+
 impl Resampler {
     /// Constructor (`FUN_141643100`) + `FUN_141643200` (rates, channel count).
     pub fn new(channels: usize, src_rate: u32, fma: bool) -> Self {
@@ -159,6 +178,95 @@ impl Resampler {
         r
     }
 
+    /// Advance resampler state by up to `max_out` output frames without writing samples or
+    /// evaluating interpolation math (used by virtual `FromElapsedTime` voices).
+    /// Returns `(input frames consumed, output frames skipped)`, matching [`Self::process`].
+    pub(crate) fn skip(&mut self, input: &[&[f32]], max_out: usize) -> (usize, usize) {
+        let n_in = input.first().map_or(0, |c| c.len());
+        let r = match self.mode {
+            Mode::Bypass => {
+                let n = n_in.min(max_out);
+                if n > 0 {
+                    for (c, inp) in input.iter().enumerate() {
+                        self.prev[c] = inp[n - 1];
+                    }
+                }
+                self.idx = 0x10000;
+                (n, n)
+            }
+            Mode::Fixed => {
+                if n_in == 0 {
+                    return (0, 0);
+                }
+                let n_in64 = n_in as u64;
+                let step = self.step as u64;
+                let idx0 = self.idx as u64;
+                let n1 = if idx0 < 0x10000 { ((0x10000 - idx0) + step - 1) / step } else { 0 };
+                let n1 = n1.min(max_out as u64) as usize;
+                let idx1 = idx0 + n1 as u64 * step;
+                let lim = n_in64 << 16;
+                let n2 = if idx1 < lim { (lim - idx1 + step - 1) / step } else { 0 };
+                let n2 = n2.min((max_out - n1) as u64) as usize;
+                let idx_end = idx0 + (n1 + n2) as u64 * step;
+                let consumed = (idx_end >> 16).min(n_in64) as usize;
+                if consumed > 0 {
+                    for (c, inp) in input.iter().enumerate() {
+                        self.prev[c] = inp[consumed - 1];
+                    }
+                }
+                self.idx = (idx_end - ((consumed as u64) << 16)) as u32;
+                (consumed, n1 + n2)
+            }
+            Mode::Interpolating => {
+                let n_in32 = n_in as u32;
+                let d = self.target.wrapping_sub(self.step) as i32;
+                let base = self.step.wrapping_mul(0x400);
+                let inc = self.ramp_inc.max(1);
+                let mut produced = 0usize;
+                let mut idx = self.idx;
+                let mut counter = self.counter;
+                let mut acc = (d.wrapping_mul(counter as i32) as u32).wrapping_add(base);
+                if n_in32 > 0 {
+                    if idx >> 16 == 0 {
+                        let mut n = ((0x400 - counter) / inc).min(max_out as u32);
+                        while n > 0 && idx >> 16 == 0 {
+                            n -= 1;
+                            acc = acc.wrapping_add((d as u32).wrapping_mul(inc));
+                            counter += inc;
+                            produced += 1;
+                            idx = idx.wrapping_add(acc >> 10);
+                        }
+                    }
+                    let mut n = ((0x400 - counter.min(0x400)) / inc).min((max_out - produced) as u32);
+                    if idx >> 16 != 0 && idx >> 16 <= n_in32 - 1 {
+                        acc = (d.wrapping_mul(counter as i32) as u32).wrapping_add(base);
+                        while n > 0 && idx >> 16 <= n_in32 - 1 {
+                            n -= 1;
+                            acc = acc.wrapping_add((d as u32).wrapping_mul(inc));
+                            counter += inc;
+                            produced += 1;
+                            idx = idx.wrapping_add(acc >> 10);
+                        }
+                    }
+                }
+                self.counter = counter;
+                let consumed = (idx >> 16).min(n_in32);
+                if consumed > 0 {
+                    for (c, inp) in input.iter().enumerate() {
+                        self.prev[c] = inp[consumed as usize - 1];
+                    }
+                }
+                self.idx = idx.wrapping_sub(consumed << 16);
+                (consumed as usize, produced)
+            }
+        };
+        if self.mode == Mode::Interpolating && self.counter > 0x3ff {
+            self.step = self.target;
+            self.mode = Mode::Fixed;
+        }
+        r
+    }
+
     /// `FUN_141668640`: memcpy, prev = last copied sample, idx = 0x10000.
     fn bypass(&mut self, input: &[&[f32]], out: &mut [Vec<f32>], start: usize, max_out: usize) -> (usize, usize) {
         let n_in = input.first().map_or(0, |c| c.len());
@@ -189,19 +297,14 @@ impl Resampler {
         if n_in == 0 {
             return (0, 0);
         }
-        let lerp = if self.fma { lerp_fma } else { lerp_sse };
-        for (c, inp) in input.iter().enumerate() {
-            let o = &mut out[c][start..start + n1 + n2];
-            let prev = self.prev[c];
-            let mut idx = idx0 as u32;
-            for s in o[..n1].iter_mut() {
-                *s = lerp_sse(prev, inp[0], idx & 0xffff); // phase 1 is scalar in both variants [A]
-                idx = idx.wrapping_add(self.step);
+        let idx0_u32 = idx0 as u32;
+        if self.fma {
+            for (c, inp) in input.iter().enumerate() {
+                fixed_channel::<true>(inp, &mut out[c][start..start + n1 + n2], self.prev[c], idx0_u32, self.step, n1);
             }
-            for s in o[n1..].iter_mut() {
-                let i = (idx >> 16) as usize;
-                *s = lerp(inp[i - 1], inp[i], idx & 0xffff);
-                idx = idx.wrapping_add(self.step);
+        } else {
+            for (c, inp) in input.iter().enumerate() {
+                fixed_channel::<false>(inp, &mut out[c][start..start + n1 + n2], self.prev[c], idx0_u32, self.step, n1);
             }
         }
         let idx_end = idx0 + (n1 + n2) as u64 * step;
@@ -368,5 +471,43 @@ mod tests {
         }
         assert_eq!(r.mode, Mode::Fixed);
         assert_eq!(r.step, 0x20000);
+    }
+
+    #[test]
+    fn skip_matches_process_state_all_modes() {
+        let src_l: Vec<f32> = (0..4000).map(|i| (i as f32 * 0.13).sin()).collect();
+        let src_r: Vec<f32> = (0..4000).map(|i| (i as f32 * 0.29).cos()).collect();
+        for &(rate, pitch0, pitch1, interp, fma) in &[
+            (48000, 0.0, 0.0, false, false),
+            (44100, 0.0, 0.0, false, false),
+            (44100, 350.0, 350.0, false, true),
+            (48000, 0.0, 700.0, true, false),
+        ] {
+            let mut a = Resampler::new(2, rate, fma);
+            let mut b = Resampler::new(2, rate, fma);
+            a.set_pitch(pitch0, false);
+            b.set_pitch(pitch0, false);
+            if interp {
+                a.set_pitch(pitch1, true);
+                b.set_pitch(pitch1, true);
+            }
+            let mut out = vec![vec![0.0; 512]; 2];
+            let mut pos = 0usize;
+            for &chunk_in in &[17usize, 300, 512, 1024, 2147] {
+                let end = (pos + chunk_in).min(src_l.len());
+                let mut sub = pos;
+                while sub < end {
+                    let ra = a.process(&[&src_l[sub..end], &src_r[sub..end]], &mut out, 0, 127);
+                    let rb = b.skip(&[&src_l[sub..end], &src_r[sub..end]], 127);
+                    assert_eq!(ra, rb);
+                    assert_eq!((a.idx, a.step, a.target, a.counter, a.mode, &a.prev), (b.idx, b.step, b.target, b.counter, b.mode, &b.prev));
+                    sub += ra.0;
+                    if ra == (0, 0) {
+                        break;
+                    }
+                }
+                pos = end;
+            }
+        }
     }
 }

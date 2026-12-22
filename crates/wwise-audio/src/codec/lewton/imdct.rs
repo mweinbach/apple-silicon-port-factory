@@ -289,6 +289,11 @@ fn imdct_step3_inner_s_loop_ld654(n :usize, e :&mut [f32], i_off :usize,
 
 #[allow(dead_code)]
 pub fn inverse_mdct(cached_bd :&CachedBlocksizeDerived, buffer :&mut [f32], bs :u8) {
+	let mut buf2 = Vec::new();
+	inverse_mdct_with_scratch(cached_bd, buffer, bs, &mut buf2);
+}
+
+pub(super) fn inverse_mdct_with_scratch(cached_bd :&CachedBlocksizeDerived, buffer :&mut [f32], bs :u8, buf2 :&mut Vec<f32>) {
 	let n = buffer.len();
 	// Pre-condition.
 	assert_eq!(n, 1 << bs);
@@ -297,9 +302,8 @@ pub fn inverse_mdct(cached_bd :&CachedBlocksizeDerived, buffer :&mut [f32], bs :
 	let n4 = n >> 2;
 	let n8 = n >> 3;
 
-	// TODO later on we might want to do Vec::with_capacity here,
-	// and use buf2.push everywhere...
-	let mut buf2 :Vec<f32> = vec![0.0; n2];
+	buf2.clear();
+	buf2.resize(n2, 0.0);
 
 	let ctf = &cached_bd.twiddle_factors;
 	let a :&[f32] = &ctf.a;

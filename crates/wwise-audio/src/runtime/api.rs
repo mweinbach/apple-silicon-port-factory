@@ -339,6 +339,12 @@ impl NativeSoundEngine {
         if event_id == 0 {
             return 0;
         }
+        let mut external_sources = external_sources;
+        let ext_decoded = if external_sources.is_empty() {
+            Vec::new()
+        } else {
+            self.predecode_external_sources(&mut external_sources)
+        };
         let playing_id = self.alloc_playing_id(custom_playing_id);
         let mut g = self.inner.lock().unwrap();
         g.commands.push_back(Command::PostEvent {
@@ -349,6 +355,7 @@ impl NativeSoundEngine {
             callback,
             cookie,
             external_sources,
+            ext_decoded,
         });
         playing_id
     }

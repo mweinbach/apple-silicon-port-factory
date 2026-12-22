@@ -3,9 +3,10 @@
 use super::callbacks::{EventCallbackTarget, PlayingTracker};
 use crate::engine::math::{fast_pow_to_db, interp_shape, FRAME, RATE};
 use crate::engine::params::GameState;
-use crate::engine::render::{ExternalSourceDesc, Renderer};
+use crate::engine::render::{ExternalSourceDesc, Pcm, Renderer};
 use crate::engine::spatial::atten::WorldTransform;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub(super) enum Command {
@@ -94,6 +95,7 @@ pub(super) enum Command {
         callback: Option<EventCallbackTarget>,
         cookie: u64,
         external_sources: Vec<ExternalSourceDesc>,
+        ext_decoded: Vec<Option<Arc<Pcm>>>,
     },
     ExecuteActionOnEvent {
         event_id: u32,
@@ -337,8 +339,9 @@ pub(super) fn drain_commands(
                 callback,
                 cookie,
                 external_sources,
+                ext_decoded,
             } => {
-                let _ = r.post_event_ex(event_id, now, playing_id, game_obj_id, external_sources);
+                let _ = r.post_event_with_decoded(event_id, now, playing_id, game_obj_id, external_sources, ext_decoded);
                 playing.insert(
                     playing_id,
                     PlayingTracker {

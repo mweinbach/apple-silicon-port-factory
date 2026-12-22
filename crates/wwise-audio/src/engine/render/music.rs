@@ -239,6 +239,7 @@ impl<'p> Renderer<'p> {
                 clip_origin_sample: sched.clip_origin_sample,
                 clip_automations: sched.automations,
             });
+            self.state.bus_order_dirty = true;
         }
         Ok(max_end)
     }

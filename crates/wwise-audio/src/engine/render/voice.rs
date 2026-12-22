@@ -4,6 +4,7 @@
 use super::{voice_gain, ExternalSourceDesc, Fade, Pcm, Renderer, VState, Voice};
 use crate::bnk::hirc::{prop, HircBody};
 use crate::codec::decode_wem;
+use crate::data::AudioDataSource;
 use crate::engine::filter::ConnectionFilter;
 use crate::engine::fx::FxInstance;
 use crate::engine::math::{fast_pow_to_db, FRAME, RATE};
@@ -17,6 +18,82 @@ use crate::engine::spatial::{
 use crate::engine::speakers::{direct_matrix, Layout};
 use std::collections::HashMap;
 use std::sync::Arc as Rc;
+
+pub(crate) fn decode_wem_to_pcm(buf: &[u8]) -> Result<Rc<Pcm>, String> {
+    let wem = crate::wem::Wem::parse(buf).map_err(|e| e.to_string())?;
+    let d = decode_wem(buf)?;
+    let ch = d.channels as usize;
+    let frames = d.samples.len() / ch.max(1);
+    let mut data = vec![Vec::with_capacity(frames); ch];
+    for f in 0..frames {
+        for c in 0..ch {
+            data[c].push(d.samples[f * ch + c]);
+        }
+    }
+    let layout = Layout::from_wem(wem.channels, wem.channel_config_type, wem.channel_mask);
+    Ok(Rc::new(Pcm {
+        rate: d.sample_rate,
+        layout,
+        data,
+        loop_points: wem.loop_points,
+        akd_gain: wem.akd_gain(),
+    }))
+}
+
+pub(crate) fn normalize_external_path(trimmed: &str) -> String {
+    let mut norm = trimmed.replace('\\', "/").to_ascii_lowercase();
+    while norm.starts_with('/') {
+        norm.remove(0);
+    }
+    if !norm.ends_with(".wem") {
+        norm.push_str(".wem");
+    }
+    norm
+}
+
+pub(super) fn resolve_external_wem_bytes(
+    game: Option<&dyn AudioDataSource>,
+    ext: &ExternalSourceDesc,
+) -> Result<Vec<u8>, String> {
+    if let Some(b) = &ext.bytes {
+        return Ok(b.clone());
+    }
+    if let Some(raw_path) = &ext.path {
+        let trimmed = raw_path.trim().trim_matches('\0');
+        if !trimmed.is_empty() {
+            if std::path::Path::new(trimmed).is_file() {
+                if let Ok(b) = std::fs::read(trimmed) {
+                    return Ok(b);
+                }
+            }
+            let norm = normalize_external_path(trimmed);
+            if std::path::Path::new(&norm).is_file() {
+                if let Ok(b) = std::fs::read(&norm) {
+                    return Ok(b);
+                }
+            }
+            if let Some(ga) = game {
+                for vpath in ga.external_candidates(&norm) {
+                    if let Ok(b) = ga.read(&vpath) {
+                        return Ok(b);
+                    }
+                }
+            }
+        }
+    }
+    if ext.file_id != 0 {
+        if let Some(ga) = game {
+            let vpath = ga.media_vpath(ext.file_id);
+            if let Ok(b) = ga.read(&vpath) {
+                return Ok(b);
+            }
+        }
+    }
+    Err(format!(
+        "external_source cookie={:#x} path={:?} file_id={} not found",
+        ext.cookie, ext.path, ext.file_id
+    ))
+}
 
 impl<'p> Renderer<'p> {
     pub fn refresh_voices_rtpc(&mut self) {
@@ -55,8 +132,15 @@ impl<'p> Renderer<'p> {
                 v.matrix = matrix;
                 let conn_lpf = (vp.lpf + folded_out_lpf).max(ray_lpf).clamp(0.0, 100.0);
                 let conn_hpf = (vp.hpf + folded_out_hpf).max(ray_hpf).clamp(0.0, 100.0);
-                v.filter = (conn_lpf > 0.0 || conn_hpf > 0.0)
-                    .then(|| ConnectionFilter::new(conn_lpf, conn_hpf, v.pcm.data.len(), RATE));
+                if conn_lpf > 0.0 || conn_hpf > 0.0 {
+                    let ch = v.pcm.data.len();
+                    match v.filter.as_mut() {
+                        Some(flt) => flt.set_params(conn_lpf, conn_hpf, ch, RATE),
+                        None => v.filter = Some(ConnectionFilter::new(conn_lpf, conn_hpf, ch, RATE)),
+                    }
+                } else {
+                    v.filter = None;
+                }
                 let mut old_fx = std::mem::take(&mut v.node_fx);
                 let mut new_fx = Vec::with_capacity(vp.node_fx.len());
                 for &(slot, fx_id, _) in &vp.node_fx {
@@ -73,6 +157,7 @@ impl<'p> Renderer<'p> {
         self.state.gs.game_object_id = saved_obj;
         self.state.gs.active_playing_id = saved_pid;
         self.state.bus_voices_seen = usize::MAX;
+        self.state.bus_order_dirty = true;
     }
 
     fn load_pcm(&mut self, sound_id: u32) -> Result<Rc<Pcm>, String> {
@@ -83,84 +168,23 @@ impl<'p> Renderer<'p> {
     }
 
     fn decode_wem_to_pcm(buf: &[u8]) -> Result<Rc<Pcm>, String> {
-        let wem = crate::wem::Wem::parse(buf).map_err(|e| e.to_string())?;
-        let d = decode_wem(buf)?;
-        let ch = d.channels as usize;
-        let frames = d.samples.len() / ch.max(1);
-        let mut data = vec![Vec::with_capacity(frames); ch];
-        for f in 0..frames {
-            for c in 0..ch {
-                data[c].push(d.samples[f * ch + c]);
-            }
-        }
-        let layout = Layout::from_wem(wem.channels, wem.channel_config_type, wem.channel_mask);
-        Ok(Rc::new(Pcm {
-            rate: d.sample_rate,
-            layout,
-            data,
-            loop_points: wem.loop_points,
-            akd_gain: wem.akd_gain(),
-        }))
-    }
-
-    fn resolve_external_wem_bytes(&self, ext: &ExternalSourceDesc) -> Result<Vec<u8>, String> {
-        if let Some(b) = &ext.bytes {
-            return Ok(b.clone());
-        }
-        if let Some(raw_path) = &ext.path {
-            let trimmed = raw_path.trim().trim_matches('\0');
-            if !trimmed.is_empty() {
-                if std::path::Path::new(trimmed).is_file() {
-                    if let Ok(b) = std::fs::read(trimmed) {
-                        return Ok(b);
-                    }
-                }
-                let mut norm = trimmed.replace('\\', "/").to_ascii_lowercase();
-                while norm.starts_with('/') {
-                    norm.remove(0);
-                }
-                if !norm.ends_with(".wem") {
-                    norm.push_str(".wem");
-                }
-                if std::path::Path::new(&norm).is_file() {
-                    if let Ok(b) = std::fs::read(&norm) {
-                        return Ok(b);
-                    }
-                }
-                if let Some(ga) = self.project.game.as_ref() {
-                    for vpath in ga.external_candidates(&norm) {
-                        if let Ok(b) = ga.read(&vpath) {
-                            return Ok(b);
-                        }
-                    }
-                }
-            }
-        }
-        if ext.file_id != 0 {
-            if let Some(ga) = self.project.game.as_ref() {
-                let vpath = ga.media_vpath(ext.file_id);
-                if let Ok(b) = ga.read(&vpath) {
-                    return Ok(b);
-                }
-            }
-        }
-        Err(format!(
-            "external_source cookie={:#x} path={:?} file_id={} not found",
-            ext.cookie, ext.path, ext.file_id
-        ))
+        decode_wem_to_pcm(buf)
     }
 
     pub(super) fn load_source_pcm(&mut self, src: &crate::bnk::hirc::Source) -> Result<Rc<Pcm>, String> {
         if src.plugin_id == 0x0008_0001 {
-            let ext_opt = self
+            let ext_idx = self
                 .state
                 .cur_ext_sources
                 .iter()
-                .find(|e| e.cookie == src.source_id || e.cookie == 0)
-                .or_else(|| self.state.cur_ext_sources.first())
-                .cloned();
-            if let Some(ext) = ext_opt {
-                let buf = self.resolve_external_wem_bytes(&ext)?;
+                .position(|e| e.cookie == src.source_id || e.cookie == 0)
+                .or_else(|| (!self.state.cur_ext_sources.is_empty()).then_some(0));
+            if let Some(idx) = ext_idx {
+                if let Some(Some(pcm)) = self.state.cur_ext_decoded.get(idx) {
+                    return Ok(pcm.clone());
+                }
+                let ext = self.state.cur_ext_sources[idx].clone();
+                let buf = resolve_external_wem_bytes(self.project.game.as_deref(), &ext)?;
                 return Self::decode_wem_to_pcm(&buf);
             }
             if let Some(p) = self.state.pcm_cache.get(&src.source_id) {
@@ -335,6 +359,7 @@ impl<'p> Renderer<'p> {
             clip_origin_sample: 0,
             clip_automations: Vec::new(),
         });
+        self.state.bus_order_dirty = true;
         Ok(end)
     }
 
@@ -744,6 +769,21 @@ pub(super) fn seek_voice(v: &mut Voice, pos: usize) {
     v.seg = v.segments.len();
 }
 
+#[inline]
+fn with_input_slices<R>(data: &[Vec<f32>], s: usize, b: usize, f: impl FnOnce(&[&[f32]]) -> R) -> R {
+    let ch = data.len();
+    if ch <= 16 {
+        let mut arr: [&[f32]; 16] = [&[]; 16];
+        for (dst, src) in arr[..ch].iter_mut().zip(data.iter()) {
+            *dst = &src[s..b];
+        }
+        f(&arr[..ch])
+    } else {
+        let vec: Vec<&[f32]> = data.iter().map(|c| &c[s..b]).collect();
+        f(&vec)
+    }
+}
+
 /// Pull `n` output frames of the voice into `buf[c][offset..]`, returns frames produced.
 pub(super) fn pull(v: &mut Voice, buf: &mut [Vec<f32>], offset: usize, n: usize) -> usize {
     let mut produced = 0;
@@ -764,8 +804,44 @@ pub(super) fn pull(v: &mut Voice, buf: &mut [Vec<f32>], offset: usize, n: usize)
             v.seg_pos = 0;
             continue;
         }
-        let input: Vec<&[f32]> = v.pcm.data.iter().map(|c| &c[s..b]).collect();
-        let (consumed, p) = v.res.process(&input, buf, offset + produced, n - produced);
+        let res = &mut v.res;
+        let (consumed, p) = with_input_slices(&v.pcm.data, s, b, |input| {
+            res.process(input, buf, offset + produced, n - produced)
+        });
+        v.seg_pos += consumed;
+        produced += p;
+        if consumed == 0 && p == 0 {
+            break;
+        }
+    }
+    produced
+}
+
+/// Advance a virtual `FromElapsedTime` voice cursor by `n` output frames without allocating or
+/// rendering audio samples. Returns frames skipped (matching [`pull`]).
+pub(super) fn advance(v: &mut Voice, n: usize) -> usize {
+    let mut produced = 0;
+    let infinite_last = v.end.is_none();
+    while produced < n {
+        if v.seg >= v.segments.len() {
+            if infinite_last && !v.segments.is_empty() {
+                v.seg = v.segments.len() - 1;
+                v.seg_pos = 0;
+            } else {
+                break;
+            }
+        }
+        let (a, b) = v.segments[v.seg];
+        let s = a + v.seg_pos;
+        if s >= b {
+            v.seg += 1;
+            v.seg_pos = 0;
+            continue;
+        }
+        let res = &mut v.res;
+        let (consumed, p) = with_input_slices(&v.pcm.data, s, b, |input| {
+            res.skip(input, n - produced)
+        });
         v.seg_pos += consumed;
         produced += p;
         if consumed == 0 && p == 0 {

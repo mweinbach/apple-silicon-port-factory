@@ -9,6 +9,8 @@ final class PortViewController: UIViewController {
     private let touchOverlay = TouchOverlayView(frame: .zero)
     private var keyboardBridge: NativeKeyboardBridge?
     private var launched = false
+    private var hasPresentedFrame = false
+    private var lastErrorCheckTime: TimeInterval = 0
     private let spinner = UIActivityIndicatorView(style: .large)
     private let statusLabel = UILabel()
     private let copyButton = UIButton(type: .system)
@@ -72,11 +74,22 @@ final class PortViewController: UIViewController {
         ])
         metalView.onFrameTick = { [weak self] in
             guard let self else { return }
+            if hasPresentedFrame {
+                let now = ProcessInfo.processInfo.systemUptime
+                guard now - lastErrorCheckTime >= 0.75 else { return }
+                lastErrorCheckTime = now
+                if let error = port_ios_error() {
+                    showFailure(String(cString: error))
+                }
+                return
+            }
             if let error = port_ios_error() {
                 showFailure(String(cString: error))
             } else if !status.isHidden && port_ios_has_frame() {
                 spinner.stopAnimating()
                 status.isHidden = true
+                hasPresentedFrame = true
+                lastErrorCheckTime = ProcessInfo.processInfo.systemUptime
             }
         }
         view = root
@@ -245,12 +258,53 @@ final class PortSceneDelegate: UIResponder, UIWindowSceneDelegate {
 
 @main
 final class PortAppDelegate: UIResponder, UIApplicationDelegate {
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         application.isIdleTimerDisabled = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(thermalStateDidChange(_:)),
+            name: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil
+        )
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: .main
+        )
+        source.setEventHandler { [weak self, weak source] in
+            guard let self, let event = source?.data else { return }
+            if event.contains(.critical) {
+                NSLog("PortHost: critical memory pressure; notifying runtime")
+                self.handleMemoryWarning()
+            } else if event.contains(.warning) {
+                NSLog("PortHost: warning memory pressure; notifying runtime")
+                self.handleMemoryWarning()
+            }
+        }
+        source.resume()
+        memoryPressureSource = source
         return true
+    }
+
+    private func handleMemoryWarning() {
+        port_ios_memory_warning()
+    }
+
+    @objc private func thermalStateDidChange(_ note: Notification) {
+        let state = ProcessInfo.processInfo.thermalState
+        let label: String
+        switch state {
+        case .nominal: label = "nominal"
+        case .fair: label = "fair"
+        case .serious: label = "serious"
+        case .critical: label = "critical"
+        @unknown default: label = "unknown(\(state.rawValue))"
+        }
+        NSLog("PortHost: thermal state changed to %@", label)
     }
 
     func application(
@@ -267,10 +321,17 @@ final class PortAppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
-        port_ios_memory_warning()
+        handleMemoryWarning()
     }
 
     func applicationWillTerminate(_ application: UIApplication) {
+        NotificationCenter.default.removeObserver(
+            self,
+            name: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil
+        )
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
         PhoneHapticsBridge.shared.stop()
         port_ios_request_exit(0)
     }

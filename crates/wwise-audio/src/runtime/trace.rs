@@ -308,7 +308,7 @@ impl NativeSoundEngine {
             frames_rendered: self.frames_rendered(),
             banks_loaded,
             events_posted,
-            callbacks_fired: self.callback_history().len(),
+            callbacks_fired: self.callbacks_fired_total(),
             samples,
         })
     }

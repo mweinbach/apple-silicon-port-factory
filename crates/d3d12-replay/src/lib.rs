@@ -19,6 +19,7 @@
 pub mod bench;
 pub mod dispatch;
 pub mod golden;
+pub mod mapped;
 pub mod measure;
 pub mod metal_backend;
 pub mod pod;

@@ -32,7 +32,6 @@
 //! `H[k] = sum_{n=0}^{B-1} h[n] * exp(-j * 2*pi*k*n / N)` of the zero-padded `B`-sample
 //! time-domain IR slice (`N = uFFTLength = 2 * B`), convolved via overlap-add with `1/N` IFFT.
 
-use std::collections::VecDeque;
 use std::f32::consts::PI;
 
 /// Header size of Wwise's preprocessed Convolution Reverb IR binary format.
@@ -75,6 +74,7 @@ pub fn f32_to_bf16(v: f32) -> u16 {
 }
 
 /// Complex number `(re, im)` used by the partitioned FFT convolver.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Complex32 {
     pub re: f32,
@@ -546,21 +546,46 @@ impl Radix2Fft {
 
     /// In-place unscaled forward DFT: `X[k] = sum_n x[n] * exp(-j 2*pi*k*n / N)`.
     pub fn forward(&self, data: &mut [Complex32]) {
-        self.transform(data, false);
+        self.transform::<false>(data);
     }
 
     /// In-place scaled inverse DFT: `x[n] = (1/N) * sum_k X[k] * exp(+j 2*pi*k*n / N)`.
     pub fn inverse(&self, data: &mut [Complex32]) {
-        self.transform(data, true);
+        self.transform::<true>(data);
         let inv_n = 1.0f32 / (self.n as f32);
+        #[cfg(target_arch = "aarch64")]
+        {
+            use core::arch::aarch64::*;
+            let total_f32 = data.len() * 2;
+            let ptr = data.as_mut_ptr().cast::<f32>();
+            let mut i = 0usize;
+            unsafe {
+                let vs = vdupq_n_f32(inv_n);
+                while i + 8 <= total_f32 {
+                    vst1q_f32(ptr.add(i), vmulq_f32(vld1q_f32(ptr.add(i)), vs));
+                    vst1q_f32(ptr.add(i + 4), vmulq_f32(vld1q_f32(ptr.add(i + 4)), vs));
+                    i += 8;
+                }
+                while i + 4 <= total_f32 {
+                    vst1q_f32(ptr.add(i), vmulq_f32(vld1q_f32(ptr.add(i)), vs));
+                    i += 4;
+                }
+            }
+            for c in &mut data[i / 2..] {
+                c.re *= inv_n;
+                c.im *= inv_n;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for c in data.iter_mut() {
             c.re *= inv_n;
             c.im *= inv_n;
         }
     }
 
-    fn transform(&self, data: &mut [Complex32], inverse: bool) {
-        debug_assert_eq!(data.len(), self.n);
+    #[cfg(test)]
+    fn transform_scalar<const INVERSE: bool>(&self, data: &mut [Complex32]) {
+        assert_eq!(data.len(), self.n);
         for i in 0..self.n {
             let j = self.bit_rev[i];
             if i < j {
@@ -574,7 +599,65 @@ impl Radix2Fft {
             while base < self.n {
                 for k in 0..half {
                     let w = stage[k];
-                    let w_im = if inverse { -w.im } else { w.im };
+                    let w_im = if INVERSE { -w.im } else { w.im };
+                    let u = data[base + k];
+                    let v = data[base + k + half];
+                    let t_re = v.re * w.re - v.im * w_im;
+                    let t_im = v.re * w_im + v.im * w.re;
+                    data[base + k] = Complex32::new(u.re + t_re, u.im + t_im);
+                    data[base + k + half] = Complex32::new(u.re - t_re, u.im - t_im);
+                }
+                base += len;
+            }
+            half = len;
+        }
+    }
+
+    fn transform<const INVERSE: bool>(&self, data: &mut [Complex32]) {
+        assert_eq!(data.len(), self.n);
+        for i in 0..self.n {
+            let j = self.bit_rev[i];
+            if i < j {
+                data.swap(i, j);
+            }
+        }
+        let mut half = 1usize;
+        for stage in &self.twiddles_fwd {
+            let len = half * 2;
+            #[cfg(target_arch = "aarch64")]
+            if half >= 4 {
+                use core::arch::aarch64::*;
+                let dp = data.as_mut_ptr().cast::<f32>();
+                let wp = stage.as_ptr().cast::<f32>();
+                let mut base = 0usize;
+                while base < self.n {
+                    let mut k = 0usize;
+                    while k < half {
+                        unsafe {
+                            let w = vld2q_f32(wp.add(k * 2));
+                            let w_re = w.0;
+                            let w_im = if INVERSE { vnegq_f32(w.1) } else { w.1 };
+                            let up = dp.add((base + k) * 2);
+                            let vp = dp.add((base + k + half) * 2);
+                            let u = vld2q_f32(up);
+                            let v = vld2q_f32(vp);
+                            let t_re = vfmsq_f32(vmulq_f32(v.0, w_re), v.1, w_im);
+                            let t_im = vfmaq_f32(vmulq_f32(v.1, w_re), v.0, w_im);
+                            vst2q_f32(up, float32x4x2_t(vaddq_f32(u.0, t_re), vaddq_f32(u.1, t_im)));
+                            vst2q_f32(vp, float32x4x2_t(vsubq_f32(u.0, t_re), vsubq_f32(u.1, t_im)));
+                        }
+                        k += 4;
+                    }
+                    base += len;
+                }
+                half = len;
+                continue;
+            }
+            let mut base = 0usize;
+            while base < self.n {
+                for k in 0..half {
+                    let w = stage[k];
+                    let w_im = if INVERSE { -w.im } else { w.im };
                     let u = data[base + k];
                     let v = data[base + k + half];
                     let t_re = v.re * w.re - v.im * w_im;
@@ -589,21 +672,172 @@ impl Radix2Fft {
     }
 }
 
+/// Complex multiply-accumulate `acc += x * h` over equal-length split-complex slices.
+#[inline]
+fn complex_mac_slice(
+    xr: &[f32],
+    xi: &[f32],
+    hr: &[f32],
+    hi: &[f32],
+    acc_re: &mut [f32],
+    acc_im: &mut [f32],
+) {
+    let len = xr.len();
+    assert!(
+        xi.len() >= len && hr.len() >= len && hi.len() >= len && acc_re.len() >= len && acc_im.len() >= len
+    );
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::*;
+        let xrp = xr.as_ptr();
+        let xip = xi.as_ptr();
+        let hrp = hr.as_ptr();
+        let hip = hi.as_ptr();
+        let arp = acc_re.as_mut_ptr();
+        let aip = acc_im.as_mut_ptr();
+        while i + 4 <= len {
+            let ar = vld1q_f32(arp.add(i));
+            let ai = vld1q_f32(aip.add(i));
+            let xrv = vld1q_f32(xrp.add(i));
+            let xiv = vld1q_f32(xip.add(i));
+            let hrv = vld1q_f32(hrp.add(i));
+            let hiv = vld1q_f32(hip.add(i));
+            let nr = vfmsq_f32(vfmaq_f32(ar, xrv, hrv), xiv, hiv);
+            let ni = vfmaq_f32(vfmaq_f32(ai, xrv, hiv), xiv, hrv);
+            vst1q_f32(arp.add(i), nr);
+            vst1q_f32(aip.add(i), ni);
+            i += 4;
+        }
+    }
+    while i < len {
+        let a = xr[i];
+        let b = xi[i];
+        let c = hr[i];
+        let d = hi[i];
+        acc_re[i] += a * c - b * d;
+        acc_im[i] += a * d + b * c;
+        i += 1;
+    }
+}
+
+/// Power-of-two circular `f32` buffer supporting contiguous slice push/pop without per-sample
+/// `VecDeque` bookkeeping.
+#[derive(Debug, Clone)]
+struct SampleRing {
+    buf: Vec<f32>,
+    head: usize,
+    len: usize,
+}
+
+impl SampleRing {
+    fn with_capacity(cap: usize) -> Self {
+        let cap = cap.max(1).next_power_of_two();
+        Self {
+            buf: vec![0.0; cap],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    fn ensure_spare(&mut self, extra: usize) {
+        let need = self.len + extra;
+        let cap = self.buf.len();
+        if need <= cap {
+            return;
+        }
+        let new_cap = need.next_power_of_two();
+        let mut next = vec![0.0; new_cap];
+        let first = self.len.min(cap - self.head);
+        next[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
+        if self.len > first {
+            next[first..self.len].copy_from_slice(&self.buf[..self.len - first]);
+        }
+        self.buf = next;
+        self.head = 0;
+    }
+
+    fn push_slice(&mut self, src: &[f32]) {
+        if src.is_empty() {
+            return;
+        }
+        self.ensure_spare(src.len());
+        let cap = self.buf.len();
+        let tail = (self.head + self.len) & (cap - 1);
+        let first = src.len().min(cap - tail);
+        self.buf[tail..tail + first].copy_from_slice(&src[..first]);
+        if src.len() > first {
+            self.buf[..src.len() - first].copy_from_slice(&src[first..]);
+        }
+        self.len += src.len();
+    }
+
+    fn push_overlap_add(&mut self, fft: &[Complex32], ov: &mut [f32]) {
+        let b = ov.len();
+        self.ensure_spare(b);
+        let cap = self.buf.len();
+        let tail = (self.head + self.len) & (cap - 1);
+        let first = b.min(cap - tail);
+        let dst0 = &mut self.buf[tail..tail + first];
+        for i in 0..first {
+            dst0[i] = fft[i].re + ov[i];
+            ov[i] = fft[b + i].re;
+        }
+        if b > first {
+            let rem = b - first;
+            let dst1 = &mut self.buf[..rem];
+            for j in 0..rem {
+                let i = first + j;
+                dst1[j] = fft[i].re + ov[i];
+                ov[i] = fft[b + i].re;
+            }
+        }
+        self.len += b;
+    }
+
+    fn pop_into(&mut self, dst: &mut [f32]) {
+        let n = dst.len();
+        debug_assert!(n <= self.len);
+        let cap = self.buf.len();
+        let first = n.min(cap - self.head);
+        dst[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
+        if n > first {
+            dst[first..].copy_from_slice(&self.buf[..n - first]);
+        }
+        self.head = (self.head + n) & (cap - 1);
+        self.len -= n;
+    }
+}
+
 /// Uniformly partitioned overlap-add FFT convolution engine matching Wwise's
 /// `CAkHalfPrecisionConvolutionEngine` / `CAkPartitionedConvolutionEngine`.
 #[derive(Debug, Clone)]
 pub struct PartitionedConvolver {
     ir: PreprocessedIr,
+    /// Split-complex copies of `ir.channels` for contiguous SIMD complex MAC.
+    ir_re: Vec<Vec<f32>>,
+    ir_im: Vec<Vec<f32>>,
     fft: Radix2Fft,
     /// Number of half-spectrum bins tracked in the FDL (`fft_length / 2 + 1`).
     half_bins: usize,
     /// Per-IR-channel input staging buffer (accumulates up to `block_length` samples).
     in_buf: Vec<Vec<f32>>,
     in_len: usize,
-    /// Per-IR-channel ready output sample FIFO.
-    out_queue: Vec<VecDeque<f32>>,
-    /// Per-IR-channel frequency-domain delay line: `fdl[ch][slot][bin]`.
-    fdl: Vec<Vec<Vec<Complex32>>>,
+    /// Per-IR-channel ready output sample ring buffer.
+    out_ring: Vec<SampleRing>,
+    /// Per-IR-channel frequency-domain delay line in split-complex form: `fdl_{re,im}[ch][slot][bin]`.
+    fdl_re: Vec<Vec<Vec<f32>>>,
+    fdl_im: Vec<Vec<Vec<f32>>>,
     /// Per-IR-channel energy flag per FDL slot (skip zero input partitions like AK's silence check).
     fdl_active: Vec<Vec<bool>>,
     /// Next write slot in `fdl` (`0..num_partitions`).
@@ -612,8 +846,9 @@ pub struct PartitionedConvolver {
     overlap: Vec<Vec<f32>>,
     /// Scratch FFT buffer (`fft_length` complex samples).
     fft_scratch: Vec<Complex32>,
-    /// Scratch complex accumulator (`half_bins` complex samples).
-    acc_scratch: Vec<Complex32>,
+    /// Scratch split-complex accumulator (`half_bins` samples).
+    acc_re: Vec<f32>,
+    acc_im: Vec<f32>,
 }
 
 impl PartitionedConvolver {
@@ -624,20 +859,26 @@ impl PartitionedConvolver {
         let half_bins = n / 2 + 1;
         let np = ir.num_partitions;
         let fft = Radix2Fft::new(n);
+        let ir_re: Vec<Vec<f32>> = ir.channels.iter().map(|ch| ch.iter().map(|c| c.re).collect()).collect();
+        let ir_im: Vec<Vec<f32>> = ir.channels.iter().map(|ch| ch.iter().map(|c| c.im).collect()).collect();
 
         Self {
             ir,
+            ir_re,
+            ir_im,
             fft,
             half_bins,
             in_buf: vec![vec![0.0f32; b]; nch],
             in_len: 0,
-            out_queue: vec![VecDeque::with_capacity(b * 2); nch],
-            fdl: vec![vec![vec![Complex32::default(); half_bins]; np]; nch],
+            out_ring: vec![SampleRing::with_capacity(b * 2); nch],
+            fdl_re: vec![vec![vec![0.0f32; half_bins]; np]; nch],
+            fdl_im: vec![vec![vec![0.0f32; half_bins]; np]; nch],
             fdl_active: vec![vec![false; np]; nch],
             fdl_head: 0,
             overlap: vec![vec![0.0f32; b]; nch],
             fft_scratch: vec![Complex32::default(); n],
-            acc_scratch: vec![Complex32::default(); half_bins],
+            acc_re: vec![0.0f32; half_bins],
+            acc_im: vec![0.0f32; half_bins],
         }
     }
 
@@ -659,12 +900,17 @@ impl PartitionedConvolver {
         for b in &mut self.in_buf {
             b.fill(0.0);
         }
-        for q in &mut self.out_queue {
+        for q in &mut self.out_ring {
             q.clear();
         }
-        for ch in &mut self.fdl {
+        for ch in &mut self.fdl_re {
             for slot in ch {
-                slot.fill(Complex32::default());
+                slot.fill(0.0);
+            }
+        }
+        for ch in &mut self.fdl_im {
+            for slot in ch {
+                slot.fill(0.0);
             }
         }
         for ch in &mut self.fdl_active {
@@ -706,21 +952,15 @@ impl PartitionedConvolver {
         }
 
         for c in 0..nch {
-            let q = &mut self.out_queue[c];
-            let out_ch = &mut output[c];
+            let q = &mut self.out_ring[c];
+            let out_ch = &mut output[c][..frames];
             if q.len() >= frames {
-                for s in out_ch.iter_mut().take(frames) {
-                    *s = q.pop_front().unwrap_or(0.0);
-                }
+                q.pop_into(out_ch);
             } else {
                 // Initial priming frames before the first full `block_length` input block completes.
                 let pad = frames - q.len();
-                for s in out_ch.iter_mut().take(pad) {
-                    *s = 0.0;
-                }
-                for s in out_ch.iter_mut().skip(pad).take(frames - pad) {
-                    *s = q.pop_front().unwrap_or(0.0);
-                }
+                out_ch[..pad].fill(0.0);
+                q.pop_into(&mut out_ch[pad..]);
             }
         }
     }
@@ -740,19 +980,25 @@ impl PartitionedConvolver {
                 for i in 0..b {
                     self.fft_scratch[i] = Complex32::new(self.in_buf[c][i], 0.0);
                 }
-                for i in b..n {
-                    self.fft_scratch[i] = Complex32::default();
-                }
+                self.fft_scratch[b..n].fill(Complex32::default());
                 self.fft.forward(&mut self.fft_scratch);
                 // Pack `(Re(DC), Re(Nyquist))` into bin 0 to match Wwise's `N/2`-bin real-FFT layout.
                 self.fft_scratch[0].im = self.fft_scratch[n / 2].re;
-                self.fdl[c][head].copy_from_slice(&self.fft_scratch[..self.half_bins]);
+                let dst_re = &mut self.fdl_re[c][head];
+                let dst_im = &mut self.fdl_im[c][head];
+                for k in 0..self.half_bins {
+                    let v = self.fft_scratch[k];
+                    dst_re[k] = v.re;
+                    dst_im[k] = v.im;
+                }
             }
 
             // Complex multiply-accumulate across all partitions in the FDL ring.
-            self.acc_scratch.fill(Complex32::default());
+            self.acc_re.fill(0.0);
+            self.acc_im.fill(0.0);
             let mut any_active = false;
-            let ir_ch = &self.ir.channels[c];
+            let ir_re_ch = &self.ir_re[c];
+            let ir_im_ch = &self.ir_im[c];
             let mut slot = head;
             for p in 0..np {
                 if self.fdl_active[c][slot] {
@@ -760,16 +1006,22 @@ impl PartitionedConvolver {
                     if nb > 0 {
                         any_active = true;
                         let ir_off = self.ir.partition_offsets[p];
-                        let x_spec = &self.fdl[c][slot];
-                        let h_spec = &ir_ch[ir_off..ir_off + nb];
+                        let xr = &self.fdl_re[c][slot];
+                        let xi = &self.fdl_im[c][slot];
+                        let hr = &ir_re_ch[ir_off..ir_off + nb];
+                        let hi = &ir_im_ch[ir_off..ir_off + nb];
                         // Bin 0 stores two real values: `(DC, Nyquist)`.
-                        self.acc_scratch[0].re += x_spec[0].re * h_spec[0].re;
-                        self.acc_scratch[0].im += x_spec[0].im * h_spec[0].im;
-                        for k in 1..nb {
-                            let x = x_spec[k];
-                            let h = h_spec[k];
-                            self.acc_scratch[k].re += x.re * h.re - x.im * h.im;
-                            self.acc_scratch[k].im += x.re * h.im + x.im * h.re;
+                        self.acc_re[0] += xr[0] * hr[0];
+                        self.acc_im[0] += xi[0] * hi[0];
+                        if nb > 1 {
+                            complex_mac_slice(
+                                &xr[1..nb],
+                                &xi[1..nb],
+                                &hr[1..nb],
+                                &hi[1..nb],
+                                &mut self.acc_re[1..nb],
+                                &mut self.acc_im[1..nb],
+                            );
                         }
                     }
                 }
@@ -777,29 +1029,25 @@ impl PartitionedConvolver {
             }
 
             let ov = &mut self.overlap[c];
-            let q = &mut self.out_queue[c];
+            let q = &mut self.out_ring[c];
             if !any_active {
-                for &s in ov.iter() {
-                    q.push_back(s);
-                }
+                q.push_slice(ov);
                 ov.fill(0.0);
             } else {
                 // Reconstruct full Hermitian-symmetric spectrum and inverse FFT (scaled by 1/N).
-                self.fft_scratch[0] = Complex32::new(self.acc_scratch[0].re, 0.0);
+                self.fft_scratch[0] = Complex32::new(self.acc_re[0], 0.0);
                 let nyq = n / 2;
                 for k in 1..nyq {
-                    let y = self.acc_scratch[k];
-                    self.fft_scratch[k] = y;
-                    self.fft_scratch[n - k] = Complex32::new(y.re, -y.im);
+                    let re = self.acc_re[k];
+                    let im = self.acc_im[k];
+                    self.fft_scratch[k] = Complex32::new(re, im);
+                    self.fft_scratch[n - k] = Complex32::new(re, -im);
                 }
-                self.fft_scratch[nyq] = Complex32::new(self.acc_scratch[0].im, 0.0);
+                self.fft_scratch[nyq] = Complex32::new(self.acc_im[0], 0.0);
                 self.fft.inverse(&mut self.fft_scratch);
 
                 // Overlap-add: emit first half + prior overlap, store second half as next overlap.
-                for i in 0..b {
-                    q.push_back(self.fft_scratch[i].re + ov[i]);
-                    ov[i] = self.fft_scratch[b + i].re;
-                }
+                q.push_overlap_add(&self.fft_scratch, ov);
             }
         }
 
@@ -988,5 +1236,43 @@ mod tests {
         let mut trunc = [0u8; 48];
         trunc[0..4].copy_from_slice(&[0x00, 0x04, 0x02, 0x00]);
         assert!(PreprocessedIr::parse(&trunc).is_err());
+    }
+
+    #[test]
+    fn fft_matches_scalar_and_ring_wraps_cleanly() {
+        for n in [2usize, 4, 8, 16, 64, 512, 2048] {
+            let fft = Radix2Fft::new(n);
+            let orig: Vec<Complex32> = (0..n)
+                .map(|i| Complex32::new(((i as f32) * 0.23).sin(), ((i as f32) * 0.71).cos()))
+                .collect();
+            let mut fast = orig.clone();
+            let mut slow = orig.clone();
+            fft.forward(&mut fast);
+            fft.transform_scalar::<false>(&mut slow);
+            for (k, (a, b)) in fast.iter().zip(&slow).enumerate() {
+                assert!(
+                    (a.re - b.re).abs() < 1e-4 && (a.im - b.im).abs() < 1e-4,
+                    "n={n} bin={k} fwd mismatch: {a:?} vs {b:?}"
+                );
+            }
+            fft.inverse(&mut fast);
+            for (k, (a, b)) in fast.iter().zip(&orig).enumerate() {
+                assert!(
+                    (a.re - b.re).abs() < 1e-4 && (a.im - b.im).abs() < 1e-4,
+                    "n={n} idx={k} roundtrip mismatch: {a:?} vs {b:?}"
+                );
+            }
+        }
+
+        // Exercise SampleRing wrap-around and dynamic growth with frames > 2 * block_length.
+        let mut ring = SampleRing::with_capacity(8);
+        ring.push_slice(&[1.0, 2.0, 3.0, 4.0, 5.0]);
+        let mut tmp = [0.0f32; 3];
+        ring.pop_into(&mut tmp);
+        assert_eq!(tmp, [1.0, 2.0, 3.0]);
+        ring.push_slice(&[6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0]);
+        let mut rest = vec![0.0f32; ring.len()];
+        ring.pop_into(&mut rest);
+        assert_eq!(rest, (4..=14).map(|x| x as f32).collect::<Vec<_>>());
     }
 }

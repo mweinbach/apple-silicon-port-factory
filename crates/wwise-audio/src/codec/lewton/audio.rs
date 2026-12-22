@@ -847,12 +847,13 @@ fn test_imdct_slow() {
 /// once the headers are read.
 pub struct PreviousWindowRight {
 	data :Option<Vec<Vec<f32>>>,
+	imdct_buf :Vec<f32>,
 }
 
 impl PreviousWindowRight {
 	/// Initialisation for new streams
 	pub fn new() -> Self {
-		return PreviousWindowRight{ data : None };
+		return PreviousWindowRight{ data : None, imdct_buf : Vec::new() };
 	}
 	/// If the state is still uninitialized
 	pub fn is_empty(&self) -> bool {
@@ -1065,7 +1066,7 @@ pub fn read_audio_packet_generic_with<S :Samples>(ident :&IdentHeader, setup :&S
 		spectrum.extend(ext);
 		let cached_bd = &ident.cached_bs_derived[mode.mode_blockflag as usize];
 		//imdct::inverse_mdct_naive(cached_bd, &mut spectrum[..]);
-		imdct::inverse_mdct(cached_bd, &mut spectrum[..], bs);
+		imdct::inverse_mdct_with_scratch(cached_bd, &mut spectrum[..], bs, &mut pwr.imdct_buf);
 		//inverse_mdct_slow(&mut spectrum[..]);
 	}
 
@@ -1093,18 +1094,16 @@ pub fn read_audio_packet_generic_with<S :Samples>(ident :&IdentHeader, setup :&S
 		n, previous_next_window_flag, left_win_start, left_win_end, left_n,
 		right_win_start, right_win_end); // */
 
-	// Overlap add and store last half
-	// in PreviousWindowRight
+	// Overlap add and store last half in PreviousWindowRight (reusing its buffers in place).
 	// Only add if prev has elements.
-	let mut future_prev_halves = Vec::with_capacity(ident.audio_channels as usize);
-	if let Some(prev_data) = pwr.data.take() {
+	if let Some(mut prev_data) = pwr.data.take() {
 		// TODO maybe check if prev_n matches blocksize_0 or blocksize_1,
 		// and the channel number. Panic if no match of either.
 		assert_eq!(audio_spectri.len(), prev_data.len());
 
 		let win_slope = &ident.cached_bs_derived[left_n_use_bs1 as usize].window_slope;
 
-		for (prev_chan, chan) in prev_data.into_iter().zip(audio_spectri.iter_mut()) {
+		for (prev_chan, chan) in prev_data.iter_mut().zip(audio_spectri.iter_mut()) {
 			let plen = prev_chan.len();
 			let left_win_start = left_win_start as usize;
 			let right_win_start = right_win_start as usize;
@@ -1134,10 +1133,9 @@ pub fn read_audio_packet_generic_with<S :Samples>(ident :&IdentHeader, setup :&S
 				*v = (*v * lhs) + (prev * rhs);
 			}
 
-  			// and populate the future previous half
-			let future_prev_half = chan[right_win_start..right_win_end].into();
-
-			future_prev_halves.push(future_prev_half);
+			// and populate the future previous half reusing `prev_chan`'s allocation
+			prev_chan.clear();
+			prev_chan.extend_from_slice(&chan[right_win_start..right_win_end]);
 
 			// Remove everything left of the left window start,
 			// by moving the the stuff right to it to the left.
@@ -1154,7 +1152,9 @@ pub fn read_audio_packet_generic_with<S :Samples>(ident :&IdentHeader, setup :&S
 			// in the calculation above but sth like
 			// if len < right_win_start { len } else { right_win_start }
 		}
+		pwr.data = Some(prev_data);
 	} else {
+		let mut future_prev_halves = Vec::with_capacity(ident.audio_channels as usize);
 		for chan in audio_spectri.iter_mut() {
 			let mut future_prev_half = Vec::with_capacity(
 				(right_win_end - right_win_start) as usize);
@@ -1166,9 +1166,8 @@ pub fn read_audio_packet_generic_with<S :Samples>(ident :&IdentHeader, setup :&S
 			// the whole packet.
 			chan.truncate(0);
 		}
+		pwr.data = Some(future_prev_halves);
 	}
-
-	pwr.data = Some(future_prev_halves);
 
 	// Generate final integer samples
 	let final_i16_samples = S::from_floats(audio_spectri);

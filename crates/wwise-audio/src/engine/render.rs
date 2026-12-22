@@ -27,9 +27,10 @@ use super::ranseq::{RandomInfo, SeqInfo};
 use super::resample::Resampler;
 use super::speakers::Layout;
 use crate::bnk::hirc::HircBody;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc as Rc;
+pub(crate) use voice::{decode_wem_to_pcm, normalize_external_path};
 use voice::{ms_to_samples, pause_voice, resume_voice, seek_voice, stop_voice};
 
 /// External source descriptor (`AkExternalSourceInfo`) supplied to `PostEvent`.
@@ -230,7 +231,7 @@ struct DuckState {
 }
 
 /// Pending action instance.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Pending {
     at: u64,
     action: u32,
@@ -238,6 +239,7 @@ struct Pending {
     event_id: u32,
     game_object_id: u64,
     ext_sources: Vec<ExternalSourceDesc>,
+    ext_decoded: Vec<Option<Rc<Pcm>>>,
 }
 
 #[derive(Default)]
@@ -284,6 +286,7 @@ pub struct ActiveMusicSegment {
 struct BusNode {
     id: u32,
     parent: u32,
+    parent_idx: Option<usize>,
     depth: usize,
     layout: Layout,
     /// Matrix [this bus channel][parent channel] (direct assignment / standard downmix).
@@ -303,6 +306,19 @@ struct BusNode {
     max_duck_volume: f32,
 }
 
+/// Reusable per-frame mixing scratch buffers kept on [`RendererState`].
+#[derive(Default)]
+struct RenderScratch {
+    bus_buf: Vec<Vec<Vec<f32>>>,
+    active_buses: Vec<bool>,
+    vbuf_raw: Vec<Vec<f32>>,
+    vbuf_flt: Vec<Vec<f32>>,
+    sbuf: Vec<Vec<f32>>,
+    sends: Vec<(u32, f32, f32, f32, bool)>,
+    master: Vec<Vec<f32>>,
+    meter_updates: Vec<(u32, f32)>,
+}
+
 /// Owned renderer state without a borrowed `&Project` reference, allowing [`Project`] and
 /// [`RendererState`] to live together in [`crate::runtime::NativeSoundEngine`] while banks are
 /// loaded and unloaded dynamically.
@@ -311,7 +327,7 @@ pub struct RendererState {
     pub opts: RenderOptions,
     rng: Rng,
     now: u64,
-    pending: Vec<Pending>,
+    pending: VecDeque<Pending>,
     voices: Vec<Voice>,
     pcm_cache: HashMap<u32, Rc<Pcm>>,
     cntr: HashMap<u32, CntrState>,
@@ -327,7 +343,9 @@ pub struct RendererState {
     pub notes: BTreeSet<String>,
     pub log: Vec<String>,
     bus_order: Vec<BusNode>,
+    bus_index: HashMap<u32, usize>,
     bus_voices_seen: usize,
+    bus_order_dirty: bool,
     bus_prev_gain: HashMap<u32, f32>,
     /// Filter state of each filtered bus -> parent connection.
     bus_filters: HashMap<u32, ConnectionFilter>,
@@ -339,6 +357,8 @@ pub struct RendererState {
     cur_event_id: u32,
     cur_game_obj: u64,
     cur_ext_sources: Vec<ExternalSourceDesc>,
+    cur_ext_decoded: Vec<Option<Rc<Pcm>>>,
+    scratch: RenderScratch,
 }
 
 impl Default for RendererState {
@@ -356,7 +376,7 @@ impl RendererState {
             opts,
             rng,
             now: 0,
-            pending: Vec::new(),
+            pending: VecDeque::new(),
             voices: Vec::new(),
             pcm_cache: HashMap::new(),
             cntr: HashMap::new(),
@@ -370,7 +390,9 @@ impl RendererState {
             notes: BTreeSet::new(),
             log: Vec::new(),
             bus_order: Vec::new(),
+            bus_index: HashMap::new(),
             bus_voices_seen: usize::MAX,
+            bus_order_dirty: true,
             bus_prev_gain: HashMap::new(),
             bus_filters: HashMap::new(),
             bus_fx_instances: HashMap::new(),
@@ -379,7 +401,29 @@ impl RendererState {
             cur_event_id: 0,
             cur_game_obj,
             cur_ext_sources: Vec::new(),
+            cur_ext_decoded: Vec::new(),
+            scratch: RenderScratch::default(),
         }
+    }
+
+    /// Current sample timestamp (`now`).
+    pub fn now(&self) -> u64 {
+        self.now
+    }
+
+    pub(crate) fn has_cached_pcm(&self, source_id: u32) -> bool {
+        self.pcm_cache.contains_key(&source_id)
+    }
+
+    pub(crate) fn insert_pcm_if_absent(&mut self, source_id: u32, pcm: Rc<Pcm>) {
+        self.pcm_cache.entry(source_id).or_insert(pcm);
+    }
+
+    pub(crate) fn due_pending_actions(&self, f1: u64) -> impl Iterator<Item = u32> + '_ {
+        self.pending
+            .iter()
+            .take_while(move |p| p.at < f1)
+            .map(|p| p.action)
     }
 
     /// Borrow `project` and execute `f` against a temporary [`Renderer`] view over `self`.
@@ -510,6 +554,23 @@ impl<'p> Renderer<'p> {
     /// Mark bus order dirty after bank loads/unloads or bus changes.
     pub fn invalidate_bus_order(&mut self) {
         self.state.bus_voices_seen = usize::MAX;
+        self.state.bus_order_dirty = true;
+    }
+
+    /// Remove all finished (`Done`) voices so their decoded `Arc<Pcm>` handles are released and
+    /// subsequent `render_frame()` / `compute_bus_order()` passes stay bounded by active voices.
+    ///
+    /// Called by [`crate::runtime::NativeSoundEngine::render_audio`] *after* duration and
+    /// end-of-event callbacks are collected; offline [`Renderer`] callers (which inspect
+    /// [`Self::voice_count`] / [`Self::planned_end`] after [`Self::render`]) are unaffected.
+    pub fn prune_done_voices(&mut self) -> usize {
+        let before = self.state.voices.len();
+        self.state.voices.retain(|v| v.state != VState::Done);
+        let removed = before - self.state.voices.len();
+        if removed > 0 {
+            self.state.bus_order_dirty = true;
+        }
+        removed
     }
 
     /// Whether a specific `playing_id` still has active voices, pending actions, or active music segments.

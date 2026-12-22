@@ -860,10 +860,13 @@ pub fn smooth_dc_pair(
     }
 }
 
-/// Vertical edge deblocking filter across 8 rows.
-///
-/// `dst_off` points to `(x_boundary, y_top)`; modifies columns `x - 2, x - 1, x, x + 1`.
-pub fn deblock_vert_8(dst: &mut [u8], dst_off: usize, dst_stride: usize, weight_idx: usize) {
+/// Vertical edge deblocking filter across 8 rows (scalar reference).
+pub(crate) fn deblock_vert_8_scalar(
+    dst: &mut [u8],
+    dst_off: usize,
+    dst_stride: usize,
+    weight_idx: usize,
+) {
     let w = DEBLOCK_WEIGHTS[weight_idx & 15];
     if !w[0] && !w[1] && !w[2] && !w[3] {
         return;
@@ -885,6 +888,20 @@ pub fn deblock_vert_8(dst: &mut [u8], dst_off: usize, dst_stride: usize, weight_
         if w[3] {
             dst[p + 1] = (dst[p + 1] as i16 - d2).clamp(0, 255) as u8;
         }
+    }
+}
+
+/// Vertical edge deblocking filter across 8 rows.
+///
+/// `dst_off` points to `(x_boundary, y_top)`; modifies columns `x - 2, x - 1, x, x + 1`.
+pub fn deblock_vert_8(dst: &mut [u8], dst_off: usize, dst_stride: usize, weight_idx: usize) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        super::dsp_neon::deblock_vert_8_neon(dst, dst_off, dst_stride, weight_idx);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        deblock_vert_8_scalar(dst, dst_off, dst_stride, weight_idx);
     }
 }
 
@@ -1790,6 +1807,26 @@ mod tests {
         #[test]
         fn deblock_inter_smooth_and_pavgb_neon_match_scalar() {
             let mut rng = XorShift64(0xB14C_DEB0_0000_0006);
+
+            // deblock_vert_8 across all 16 weight indices, varied strides/offsets, and clamp edges
+            for w in 0..16 {
+                for stride in [2usize, 3, 4, 5, 16, 23] {
+                    for off in [2usize, 3, 5] {
+                        let mut buf_s: Vec<u8> =
+                            (0..off + 8 * stride + 4).map(|_| rng.next_u8()).collect();
+                        if stride >= 4 && off + 2 < buf_s.len() {
+                            buf_s[off - 2] = 0;
+                            buf_s[off - 1] = 255;
+                            buf_s[off] = 0;
+                            buf_s[off + 1] = 255;
+                        }
+                        let mut buf_n = buf_s.clone();
+                        deblock_vert_8_scalar(&mut buf_s, off, stride, w);
+                        dsp_neon::deblock_vert_8_neon(&mut buf_n, off, stride, w);
+                        assert_eq!(buf_n, buf_s, "deblock_vert w={w} stride={stride} off={off}");
+                    }
+                }
+            }
 
             // deblock_horiz_16 across all 16x16 weight pairs
             for lw in 0..16 {

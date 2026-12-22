@@ -193,32 +193,44 @@ pub fn replay(data: &[u8], backend: &mut dyn Backend, until: Option<u64>, max_me
     let mut t = Tracker { objs: Objects::default(), warn: Capped::new(max_messages) };
     let mut rep = ReplayReport { backend: backend.name(), failed: Capped::new(max_messages), decode_errors: Capped::new(max_messages), ..Default::default() };
     let mut index = 0u64;
-    for r in reader.by_ref() {
-        let rec = match r {
-            Ok(rec) => rec,
-            Err(e) => {
-                rep.decode_errors.push(index, e.0);
-                index += 1;
-                continue;
+    let mut done = false;
+    while !done {
+        objc2::rc::autoreleasepool(|_| {
+            for r in reader.by_ref() {
+                let rec = match r {
+                    Ok(rec) => rec,
+                    Err(e) => {
+                        rep.decode_errors.push(index, e.0);
+                        index += 1;
+                        continue;
+                    }
+                };
+                index = rec.index + 1;
+                if until.is_some_and(|u| rec.index > u) {
+                    done = true;
+                    return;
+                }
+                rep.records += 1;
+                let is_present = matches!(rec.call, Call::Present { .. });
+                let is_frame_end = is_present || matches!(rec.call, Call::FrameEnd { .. });
+                if is_present {
+                    rep.frames += 1;
+                }
+                t.before(&rec);
+                match backend.call(&rec, &t.objs) {
+                    Ok(Handled::Done) => rep.done += 1,
+                    Ok(Handled::Skipped) => *rep.skipped.entry(rec.call.name()).or_insert(0) += 1,
+                    Err(e) => rep.failed.push(rec.index, format!("{}: {e}", rec.call.name())),
+                }
+                t.after(&rec);
+                if is_frame_end {
+                    return;
+                }
             }
-        };
-        index = rec.index + 1;
-        if until.is_some_and(|u| rec.index > u) {
-            break;
-        }
-        rep.records += 1;
-        if matches!(rec.call, Call::Present { .. }) {
-            rep.frames += 1;
-        }
-        t.before(&rec);
-        match backend.call(&rec, &t.objs) {
-            Ok(Handled::Done) => rep.done += 1,
-            Ok(Handled::Skipped) => *rep.skipped.entry(rec.call.name()).or_insert(0) += 1,
-            Err(e) => rep.failed.push(rec.index, format!("{}: {e}", rec.call.name())),
-        }
-        t.after(&rec);
+            done = true;
+        });
     }
-    if let Err(e) = backend.finish() {
+    if let Err(e) = objc2::rc::autoreleasepool(|_| backend.finish()) {
         rep.failed.push(index, format!("finish: {e}"));
     }
     rep.truncated = reader.truncated();

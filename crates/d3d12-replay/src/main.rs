@@ -96,7 +96,7 @@ fn run() -> anyhow::Result<()> {
     use std::path::PathBuf;
 
     use anyhow::{bail, Context};
-    use d3d12_replay::{bench, golden, metal_backend, replay, shaders, stats, synthetic};
+    use d3d12_replay::{bench, golden, mapped, metal_backend, replay, shaders, stats, synthetic};
 
     let mut path = None;
     let (mut do_stats, mut do_dump, mut do_shaders, mut do_replay, mut do_bench) =
@@ -258,7 +258,7 @@ fn run() -> anyhow::Result<()> {
 
     sopts.until = until;
     bench_opts.until = until;
-    let data = std::fs::read(&path).with_context(|| format!("reading {path}"))?;
+    let data = mapped::MappedFile::open(&path).with_context(|| format!("reading {path}"))?;
 
     if do_dump {
         let stdout = std::io::stdout();
