@@ -5,8 +5,10 @@
 //! `gpu_feature_validator` 0x142070370) need: `TypedUAVLoadAdditionalFormats`,
 //! `ResourceBindingTier 3`, shader model ≥ 6.5. Mesh shaders (`MeshShaderTier 1`)
 //! are reported supported by default (`PORT_MESH_SHADERS=0` / `AW2_MESH_SHADERS=0`
-//! disables them to select the VS path). VRS, DXR, enhanced barriers and work
-//! graphs are reported absent, which selects the legacy-barrier / raster paths.
+//! disables them to select the VS path). DXR (`RaytracingTier` up to 1.1) is
+//! reported when supported by the Metal device (`PORT_RAYTRACING=0` /
+//! `AW2_RAYTRACING=0` disables it). VRS, enhanced barriers and work graphs are
+//! reported absent, which selects the legacy-barrier / raster paths.
 //! Struct sizes are checked exactly (a mismatch is `E_INVALIDARG`, like the
 //! runtime).
 
@@ -251,10 +253,12 @@ pub unsafe fn check_feature_support(feature: u32, data: &mut [u8]) -> Result<(),
             need(8)?;
             put(data, &[0, F]);
         }
-        // D3D12_OPTIONS5 {SRVOnlyTiledResourceTier3, RenderPassesTier, RaytracingTier}
+        // D3D12_OPTIONS5 {SRVOnlyTiledResourceTier3, RenderPassesTier, RaytracingTier}.
+        // DXR (up to TIER_1_1 = 11) is reported by default when supported by the Metal
+        // device (`PORT_RAYTRACING=0` / `AW2_RAYTRACING=0` disables it).
         27 => {
             need(12)?;
-            put(data, &[F, 0, if crate::rt::enabled() { 11 } else { 0 }]);
+            put(data, &[F, 0, crate::rt::tier()]);
         }
         // DISPLAYABLE
         28 => {
@@ -378,28 +382,41 @@ mod tests {
     #[test]
     fn golden_feature_table() {
         let _lock = crate::metal::env_test_lock();
-        let prev_p = std::env::var_os("PORT_MESH_SHADERS");
-        let prev_a = std::env::var_os("AW2_MESH_SHADERS");
+        let prev_mesh_p = std::env::var_os("PORT_MESH_SHADERS");
+        let prev_mesh_a = std::env::var_os("AW2_MESH_SHADERS");
+        let prev_rt_p = std::env::var_os("PORT_RAYTRACING");
+        let prev_rt_a = std::env::var_os("AW2_RAYTRACING");
         std::env::remove_var("PORT_MESH_SHADERS");
         std::env::remove_var("AW2_MESH_SHADERS");
-        struct Restore(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        std::env::remove_var("PORT_RAYTRACING");
+        std::env::remove_var("AW2_RAYTRACING");
+        struct Restore(
+            Option<std::ffi::OsString>,
+            Option<std::ffi::OsString>,
+            Option<std::ffi::OsString>,
+            Option<std::ffi::OsString>,
+        );
         impl Drop for Restore {
             fn drop(&mut self) {
-                match &self.0 {
-                    Some(v) => std::env::set_var("PORT_MESH_SHADERS", v),
-                    None => std::env::remove_var("PORT_MESH_SHADERS"),
-                }
-                match &self.1 {
-                    Some(v) => std::env::set_var("AW2_MESH_SHADERS", v),
-                    None => std::env::remove_var("AW2_MESH_SHADERS"),
+                for (k, v) in [
+                    ("PORT_MESH_SHADERS", &self.0),
+                    ("AW2_MESH_SHADERS", &self.1),
+                    ("PORT_RAYTRACING", &self.2),
+                    ("AW2_RAYTRACING", &self.3),
+                ] {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
                 }
             }
         }
-        let _restore = Restore(prev_p, prev_a);
+        let _restore = Restore(prev_mesh_p, prev_mesh_a, prev_rt_p, prev_rt_a);
 
         let expected_rovs = u32::from(
             crate::metal::device().is_some_and(|d| d.supports_raster_order_groups()),
         );
+        let expected_rt = crate::rt::tier();
         assert_eq!(
             q(0, 60, &[]).unwrap(),
             vec![0, 0, 2, 0, 3, 0, 1, expected_rovs, 0, 40, 0, 0, 0, 1, 2]
@@ -407,7 +424,10 @@ mod tests {
         assert!(matches!(q(0, 0x38, &[]), Err(CapsError::InvalidArg(_))));
         assert_eq!(q(7, 4, &[0x69]).unwrap(), vec![0x66]);
         assert_eq!(q(7, 4, &[0x65]).unwrap(), vec![0x65]);
+        assert_eq!(q(27, 12, &[]).unwrap(), vec![0, 0, expected_rt]);
+        std::env::set_var("PORT_RAYTRACING", "0");
         assert_eq!(q(27, 12, &[]).unwrap(), vec![0, 0, 0]);
+        std::env::remove_var("PORT_RAYTRACING");
         assert_eq!(q(30, 20, &[]).unwrap(), vec![0; 5]);
         assert_eq!(q(32, 8, &[]).unwrap(), vec![10, 0]);
         assert_eq!(q(41, 12, &[]).unwrap(), vec![0, 0, 0]);
