@@ -641,7 +641,108 @@ pub struct DenoisedEncodeInputs<'a> {
     pub reset: bool,
     pub depth_reversed: bool,
     pub pre_exposure: f32,
+    /// Optional 4x4 world-to-view camera matrix stored in row-major row-vector layout
+    /// (Streamline/NGX convention; translation in `m[12..16]`), which maps directly to
+    /// the four column vectors of Metal's column-major `simd_float4x4`.
+    pub world_to_view: Option<[f32; 16]>,
+    /// Optional 4x4 view-to-clip projection matrix in the same convention.
+    pub view_to_clip: Option<[f32; 16]>,
     pub fence: Option<&'a ProtocolObject<dyn MTLFence>>,
+}
+
+/// ABI-compatible layout for Apple's `simd_float4x4` (`struct { simd_float4 columns[4]; }`).
+///
+/// On AArch64, this is a 4-element homogeneous floating-point aggregate (HFA) passed
+/// directly in `v0..v3`, unlike `[[f32; 4]; 4]` which is 16 floats and passed indirectly.
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SimdFloat4x4([core::arch::aarch64::float32x4_t; 4]);
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SimdFloat4x4([core::arch::x86_64::__m128; 4]);
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+impl SimdFloat4x4 {
+    /// Load 16 floats as four consecutive `simd_float4` columns. A row-major row-vector
+    /// matrix `M` (`v * M`, translation in `m[12..16]`) corresponds directly to column-major
+    /// column-vector `M^T` (`(v * M)^T = M^T * v^T`), so no transpose is performed.
+    #[inline]
+    fn from_columns(m: [f32; 16]) -> Self {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use core::arch::aarch64::vld1q_f32;
+            let p = m.as_ptr();
+            Self([
+                vld1q_f32(p),
+                vld1q_f32(p.add(4)),
+                vld1q_f32(p.add(8)),
+                vld1q_f32(p.add(12)),
+            ])
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use core::arch::x86_64::_mm_loadu_ps;
+            let p = m.as_ptr();
+            Self([
+                _mm_loadu_ps(p),
+                _mm_loadu_ps(p.add(4)),
+                _mm_loadu_ps(p.add(8)),
+                _mm_loadu_ps(p.add(12)),
+            ])
+        }
+    }
+
+    #[cfg(all(test, target_arch = "aarch64"))]
+    #[inline]
+    fn to_columns(self) -> [f32; 16] {
+        let mut out = [0.0f32; 16];
+        unsafe {
+            use core::arch::aarch64::vst1q_f32;
+            let p = out.as_mut_ptr();
+            vst1q_f32(p, self.0[0]);
+            vst1q_f32(p.add(4), self.0[1]);
+            vst1q_f32(p.add(8), self.0[2]);
+            vst1q_f32(p.add(12), self.0[3]);
+        }
+        out
+    }
+}
+
+#[inline]
+fn finite_nonzero_matrix(m: [f32; 16]) -> bool {
+    let mut nonzero = false;
+    for &v in &m {
+        if !v.is_finite() {
+            return false;
+        }
+        if v != 0.0 {
+            nonzero = true;
+        }
+    }
+    nonzero
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[allow(improper_ctypes_definitions)]
+#[inline]
+unsafe fn set_scaler_matrix(obj: &AnyObject, sel: objc2::runtime::Sel, m: [f32; 16]) {
+    // Dispatch directly via `objc_msgSend` because `MTLFXTemporalDenoisedScalerBase`
+    // encodes `simd_float4x4` as `{?=[4]}` which lacks a matching `objc2::Encode` type.
+    type Setter = unsafe extern "C" fn(*const AnyObject, objc2::runtime::Sel, SimdFloat4x4);
+    let f: Setter = unsafe { std::mem::transmute(objc2::ffi::objc_msgSend as *const ()) };
+    unsafe { f(obj as *const AnyObject, sel, SimdFloat4x4::from_columns(m)) };
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[allow(improper_ctypes_definitions)]
+#[inline]
+unsafe fn get_scaler_matrix(obj: &AnyObject, sel: objc2::runtime::Sel) -> [f32; 16] {
+    type Getter = unsafe extern "C" fn(*const AnyObject, objc2::runtime::Sel) -> SimdFloat4x4;
+    let f: Getter = unsafe { std::mem::transmute(objc2::ffi::objc_msgSend as *const ()) };
+    unsafe { f(obj as *const AnyObject, sel) }.to_columns()
 }
 
 /// A cached `MTL4FXTemporalDenoisedScaler` instance and its hardware texture-usage requirements.
@@ -666,6 +767,8 @@ pub struct DenoisedScaler {
     pub auto_exposure: bool,
     has_exposure_setter: bool,
     has_pre_exposure_setter: bool,
+    has_world_to_view_setter: bool,
+    has_view_to_clip_setter: bool,
     has_fence_setter: bool,
 }
 
@@ -730,6 +833,16 @@ impl DenoisedScaler {
             if self.has_pre_exposure_setter {
                 let _: () = msg_send![&*self.obj, setPreExposure: pre_exp];
             }
+            if self.has_world_to_view_setter {
+                if let Some(m) = inputs.world_to_view.filter(|&m| finite_nonzero_matrix(m)) {
+                    set_scaler_matrix(&self.obj, objc2::sel!(setWorldToViewMatrix:), m);
+                }
+            }
+            if self.has_view_to_clip_setter {
+                if let Some(m) = inputs.view_to_clip.filter(|&m| finite_nonzero_matrix(m)) {
+                    set_scaler_matrix(&self.obj, objc2::sel!(setViewToClipMatrix:), m);
+                }
+            }
             if self.has_fence_setter {
                 let _: () = msg_send![&*self.obj, setFence: inputs.fence];
             }
@@ -786,6 +899,13 @@ pub struct DenoisedUpscaleParams<'a> {
     pub roughness: Option<&'a Resource>,
     pub specular_hit_distance: Option<&'a Resource>,
     pub transparency_overlay: Option<&'a Resource>,
+    /// True when roughness is packed into `normal.w` (NGX `DLSS_Roughness_Mode_Packed` /
+    /// Streamline `DLSSDNormalRoughnessMode::ePacked`).
+    pub normal_roughness_packed: bool,
+    /// Optional 4x4 world-to-view camera matrix (row-major row-vector layout).
+    pub world_to_view: Option<[f32; 16]>,
+    /// Optional 4x4 view-to-clip projection matrix (row-major row-vector layout).
+    pub view_to_clip: Option<[f32; 16]>,
 }
 
 impl<'a> DenoisedUpscaleParams<'a> {
@@ -798,6 +918,9 @@ impl<'a> DenoisedUpscaleParams<'a> {
             roughness: None,
             specular_hit_distance: None,
             transparency_overlay: None,
+            normal_roughness_packed: false,
+            world_to_view: None,
+            view_to_clip: None,
         }
     }
 }
@@ -2111,6 +2234,8 @@ pub fn get_or_create_denoised_scaler(
             );
             let has_exposure_setter = responds_to(&obj, objc2::sel!(setExposureTexture:));
             let has_pre_exposure_setter = responds_to(&obj, objc2::sel!(setPreExposure:));
+            let has_world_to_view_setter = responds_to(&obj, objc2::sel!(setWorldToViewMatrix:));
+            let has_view_to_clip_setter = responds_to(&obj, objc2::sel!(setViewToClipMatrix:));
             let has_fence_setter = responds_to(&obj, objc2::sel!(setFence:));
             log::debug!(
                 target: "d3d",
@@ -2155,6 +2280,8 @@ pub fn get_or_create_denoised_scaler(
                 auto_exposure: key.auto_exposure,
                 has_exposure_setter,
                 has_pre_exposure_setter,
+                has_world_to_view_setter,
+                has_view_to_clip_setter,
                 has_fence_setter,
             })))
         }
@@ -3805,6 +3932,159 @@ mod tests {
         q.execute_command_lists(&mut [&mut l]);
         q.wait_idle();
         evict_denoised_scaler_context(0x4e52_0001);
+    }
+
+    #[test]
+    fn metalfx_denoised_scaler_matrix_round_trip() {
+        assert_eq!(std::mem::size_of::<SimdFloat4x4>(), 64);
+        assert_eq!(std::mem::align_of::<SimdFloat4x4>(), 16);
+        assert!(!finite_nonzero_matrix([0.0; 16]));
+        let mut with_nan = [0.0; 16];
+        with_nan[0] = 1.0;
+        with_nan[7] = f32::NAN;
+        assert!(!finite_nonzero_matrix(with_nan));
+        let mut with_inf = [0.0; 16];
+        with_inf[15] = f32::INFINITY;
+        assert!(!finite_nonzero_matrix(with_inf));
+
+        let w2v: [f32; 16] = [
+            1.25, -0.5, 0.75, 0.125,
+            -2.0, 3.5, 0.0, 4.25,
+            0.5, -1.75, 2.5, -0.25,
+            10.0, -20.5, 30.25, 1.0,
+        ];
+        let v2c: [f32; 16] = [
+            0.75, 0.0, 0.1, 0.0,
+            0.0, 1.3333334, -0.2, 0.0,
+            0.0, 0.0, 0.001, -1.0,
+            0.0, 0.0, 0.1, 0.0,
+        ];
+        assert!(finite_nonzero_matrix(w2v));
+        assert!(finite_nonzero_matrix(v2c));
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert_eq!(SimdFloat4x4::from_columns(w2v).to_columns(), w2v);
+            if super::super::device().is_none() || !is_denoised_temporal_enabled() {
+                return;
+            }
+            let ctx = 0x4e52_0002;
+            let key = DenoisedScalerKey::new(
+                64,
+                64,
+                96,
+                96,
+                MTLPixelFormat::RGBA16Float,
+                MTLPixelFormat::Depth32Float,
+                MTLPixelFormat::RG16Float,
+                MTLPixelFormat::RGBA16Float,
+            )
+            .with_context_id(ctx)
+            .with_auto_exposure(true)
+            .with_diffuse_albedo_format(Some(MTLPixelFormat::RGBA16Float))
+            .with_specular_albedo_format(Some(MTLPixelFormat::RGBA16Float))
+            .with_normal_format(Some(MTLPixelFormat::RGBA16Float))
+            .with_roughness_format(Some(MTLPixelFormat::RGBA16Float));
+            let Some(scaler_arc) = get_or_create_denoised_scaler(key) else {
+                return;
+            };
+            {
+                let scaler = scaler_arc.lock().unwrap();
+                if scaler.has_world_to_view_setter
+                    && responds_to(&scaler.obj, objc2::sel!(worldToViewMatrix))
+                {
+                    unsafe {
+                        set_scaler_matrix(&scaler.obj, objc2::sel!(setWorldToViewMatrix:), w2v);
+                        let got = get_scaler_matrix(&scaler.obj, objc2::sel!(worldToViewMatrix));
+                        assert_eq!(
+                            got.map(f32::to_bits),
+                            w2v.map(f32::to_bits),
+                            "worldToViewMatrix must round-trip bit-exact via HFA ABI (got {got:?})"
+                        );
+                    }
+                }
+                if scaler.has_view_to_clip_setter
+                    && responds_to(&scaler.obj, objc2::sel!(viewToClipMatrix))
+                {
+                    unsafe {
+                        set_scaler_matrix(&scaler.obj, objc2::sel!(setViewToClipMatrix:), v2c);
+                        let got = get_scaler_matrix(&scaler.obj, objc2::sel!(viewToClipMatrix));
+                        assert_eq!(
+                            got.map(f32::to_bits),
+                            v2c.map(f32::to_bits),
+                            "viewToClipMatrix must round-trip bit-exact via HFA ABI (got {got:?})"
+                        );
+                    }
+                }
+            }
+            evict_denoised_scaler_context(ctx);
+        }
+    }
+
+    #[test]
+    fn metalfx_temporal_denoised_scaler_packed_normal_roughness_encodes_on_gpu() {
+        if super::super::device().is_none() || !is_denoised_temporal_enabled() {
+            return;
+        }
+        let q = Queue::new(ListType::Direct, "metalfx denoised packed test").unwrap();
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut l = CommandList::new(ListType::Direct).unwrap();
+        let color = make_tex(64, 64, RGBA16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "packed color");
+        let out = make_tex(96, 96, RGBA16_FLOAT, resource_flags::ALLOW_UNORDERED_ACCESS, "packed out");
+        let depth = make_tex(64, 64, D32_FLOAT, resource_flags::ALLOW_DEPTH_STENCIL, "packed depth");
+        let motion = make_tex(64, 64, RG16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "packed mv");
+        let albedo = make_tex(64, 64, RGBA16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "packed albedo");
+        let spec_albedo = make_tex(64, 64, RGBA16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "packed spec albedo");
+        let normal_rough = make_tex(64, 64, RGBA16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "packed normal_rough");
+        let rtv_c = TargetView::rtv(&color, None).unwrap();
+        let rtv_m = TargetView::rtv(&motion, None).unwrap();
+        let rtv_sa = TargetView::rtv(&spec_albedo, None).unwrap();
+        let rtv_a = TargetView::rtv(&albedo, None).unwrap();
+        let rtv_nr = TargetView::rtv(&normal_rough, None).unwrap();
+        let dsv = TargetView::dsv(&depth, None).unwrap();
+        let c0 = denoised_encode_count();
+        l.begin(&alloc).unwrap();
+        unsafe {
+            l.clear_rtv(&rtv_c, [0.5, 0.25, 0.75, 1.0], &[]).unwrap();
+            l.clear_rtv(&rtv_m, [0.0, 0.0, 0.0, 0.0], &[]).unwrap();
+            l.clear_rtv(&rtv_a, [0.5, 0.5, 0.5, 1.0], &[]).unwrap();
+            l.clear_rtv(&rtv_sa, [0.5, 0.5, 0.5, 1.0], &[]).unwrap();
+            l.clear_rtv(&rtv_nr, [0.0, 0.0, 1.0, 0.4], &[]).unwrap();
+            l.clear_dsv(&dsv, true, 0.5, false, 0, &[]).unwrap();
+        }
+        let mut base = TemporalUpscaleParams::new(&out, &color, &depth, &motion, [64, 64], [96, 96]);
+        base.context_id = 0x4e52_0003;
+        base.reset = true;
+        base.auto_exposure = true;
+        let mut p = DenoisedUpscaleParams::new(base);
+        p.diffuse_albedo = Some(&albedo);
+        p.specular_albedo = Some(&spec_albedo);
+        p.normal = Some(&normal_rough);
+        p.roughness = None;
+        p.normal_roughness_packed = true;
+        p.world_to_view = Some([
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 1.5, -3.0, 1.0,
+        ]);
+        p.view_to_clip = Some([
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, -1.0,
+            0.0, 0.0, 0.1, 0.0,
+        ]);
+        let backend = l.upscale_temporal_denoised(&p).unwrap();
+        assert_eq!(
+            backend,
+            UpscaleBackend::TemporalDenoisedMetalFx,
+            "packed normal+roughness (.a) without separate roughness texture must use MTL4FXTemporalDenoisedScaler"
+        );
+        assert_eq!(denoised_encode_count(), c0 + 1);
+        l.close().unwrap();
+        q.execute_command_lists(&mut [&mut l]);
+        q.wait_idle();
+        evict_denoised_scaler_context(0x4e52_0003);
     }
 
     #[test]

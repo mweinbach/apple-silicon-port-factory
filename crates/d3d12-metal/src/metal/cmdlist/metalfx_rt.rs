@@ -677,7 +677,30 @@ impl CommandList {
         let diffuse_v = aov_view(params.diffuse_albedo);
         let specular_v = aov_view(params.specular_albedo);
         let normal_v = aov_view(params.normal);
-        let roughness_v = aov_view(params.roughness);
+        let roughness_v = aov_view(params.roughness).or_else(|| {
+            if !params.normal_roughness_packed {
+                return None;
+            }
+            let normal_res = params.normal?;
+            let (_, normal_fmt) = normal_v.as_ref()?;
+            // NGX `DLSS_Roughness_Mode_Packed` / Streamline `DLSSDNormalRoughnessMode::ePacked`
+            // packs roughness into `normal.w`; expose `.a` as `.r` via a cached swizzled view.
+            const ALPHA_TO_RED: u32 = u32::from_le_bytes([
+                MTLTextureSwizzle::Alpha.0,
+                MTLTextureSwizzle::Zero.0,
+                MTLTextureSwizzle::Zero.0,
+                MTLTextureSwizzle::One.0,
+            ]);
+            normal_res
+                .texture_view_swizzled(
+                    *normal_fmt,
+                    MTLTextureType::Type2D,
+                    (0, 1),
+                    (0, 1),
+                    ALPHA_TO_RED,
+                )
+                .map(|v| (v, *normal_fmt))
+        });
         let hit_v = aov_view(params.specular_hit_distance);
         let overlay_v = aov_view(params.transparency_overlay);
         // MetalFX's denoising temporal scaler asserts unless the full material
@@ -827,6 +850,8 @@ impl CommandList {
             reset: base.reset,
             depth_reversed: base.depth_reversed,
             pre_exposure: base.pre_exposure,
+            world_to_view: params.world_to_view,
+            view_to_clip: params.view_to_clip,
             fence: used_fence,
         };
         scaler.encode(&self.cb, &inputs);

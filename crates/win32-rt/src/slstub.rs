@@ -700,6 +700,7 @@ struct ViewportState {
     fg_presented_since_query: u32,
     logged_first_eval: bool,
     logged_first_present_fg: bool,
+    logged_rr_fallback: bool,
     last_dlssg_ns: u64,
 }
 
@@ -1599,6 +1600,7 @@ unsafe extern "win64" fn sl_dlssd_set_options(
         || vp.dlssd_opts.output_height != opts.output_height
     {
         vp.first_eval = true;
+        vp.logged_rr_fallback = false;
     }
     vp.dlssd_opts = opts;
     log::info!(
@@ -1900,6 +1902,8 @@ pub unsafe extern "win64" fn slInit(pref: *const c_void, sdk_version: u64) -> i3
         crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_context_id(vp_id));
         crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_fg_context_id(vp_id));
         crate::dlssg_host::release_viewport(vp_id);
+        crate::dlssg_host::release_viewport_sr(vp_id);
+        crate::dlssg_host::release_viewport_rr(vp_id);
     }
     drop(dropped_viewports);
     log::info!(
@@ -2057,6 +2061,7 @@ pub unsafe extern "win64" fn slFreeResources(feature: u32, vp: *const u32) -> i3
             if let Some(entry) = st.viewports.get_mut(&vp_id) {
                 entry.dlssd_opts = DlssDOpts::default();
                 entry.first_eval = true;
+                entry.logged_rr_fallback = false;
             }
         }
         K_FEATURE_DLSS_G => {
@@ -2228,6 +2233,12 @@ pub unsafe extern "win64" fn slSetConstants(
     OK
 }
 
+fn any_ngx_host_enabled() -> bool {
+    crate::dlssg_host::is_enabled()
+        || crate::dlssg_host::sr_enabled()
+        || crate::dlssg_host::rr_enabled()
+}
+
 pub unsafe extern "win64" fn slGetFeatureRequirements(feature: u32, req: *mut c_void) -> i32 {
     if req.is_null() {
         return ERROR_INVALID_PARAMETER;
@@ -2246,7 +2257,7 @@ pub unsafe extern "win64" fn slGetFeatureRequirements(feature: u32, req: *mut c_
         K_FEATURE_REFLEX | K_FEATURE_PCL => &[],
         _ => &REQUIRED_DLSS_TAGS,
     };
-    let drv = if crate::dlssg_host::is_enabled() {
+    let drv = if any_ngx_host_enabled() {
         SlVersion { major: 572, minor: 16, build: 0 }
     } else {
         SlVersion { major: 560, minor: 0, build: 0 }
@@ -2288,7 +2299,7 @@ pub unsafe extern "win64" fn slGetFeatureVersion(feature: u32, ver: *mut c_void)
         SlFeatureVersion {
             base,
             version_sl: SlVersion { major: 2, minor: 14, build: 16 },
-            version_ngx: if crate::dlssg_host::is_enabled() {
+            version_ngx: if any_ngx_host_enabled() {
                 SlVersion { major: 3, minor: 10, build: 0 }
             } else {
                 SlVersion { major: 3, minor: 7, build: 0 }
@@ -2704,15 +2715,19 @@ pub unsafe extern "win64" fn slEvaluateFeature(
             base.color_origin,
             base.output_origin,
         );
-        let denoised = build_dlss_denoised_desc(
+        let normal_roughness_packed = opts_d.normal_roughness_mode != 0;
+        let mut denoised = build_dlss_denoised_desc(
             base,
             albedo,
             specular_albedo,
             normal,
-            roughness,
+            if normal_roughness_packed { None } else { roughness },
             hit_distance,
             overlay,
         );
+        denoised.normal_roughness_packed = normal_roughness_packed;
+        denoised.world_to_view = Some(opts_d.world_to_camera_view);
+        denoised.view_to_clip = Some(consts.camera_view_to_clip);
         if should_log {
             log::info!(
                 target: "d3d",
@@ -2806,7 +2821,18 @@ pub unsafe extern "win64" fn slEvaluateFeature(
                             );
                             return ERROR_FEATURE_NOT_SUPPORTED;
                         }
-                        if should_log {
+                        let log_fallback = should_log || {
+                            let mut st = state().lock().unwrap();
+                            st.viewports.get_mut(&vp_id).is_some_and(|vp| {
+                                if vp.logged_rr_fallback {
+                                    false
+                                } else {
+                                    vp.logged_rr_fallback = true;
+                                    true
+                                }
+                            })
+                        };
+                        if log_fallback {
                             log::warn!(target: "d3d", "{e}; falling back to MetalFX");
                         }
                         crate::d3d12::cmdlist::upscale_temporal_denoised(cmd, denoised)
@@ -2954,6 +2980,9 @@ fn build_dlss_denoised_desc(
         roughness: tagged_ptr(roughness),
         specular_hit_distance: tagged_ptr(specular_hit_distance),
         transparency_overlay: tagged_ptr(transparency_overlay),
+        normal_roughness_packed: false,
+        world_to_view: None,
+        view_to_clip: None,
     }
 }
 

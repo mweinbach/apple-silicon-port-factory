@@ -1480,6 +1480,12 @@ pub struct DenoisedUpscaleDesc {
     pub roughness: *mut c_void,
     pub specular_hit_distance: *mut c_void,
     pub transparency_overlay: *mut c_void,
+    /// True when roughness is packed into `normal.w`.
+    pub normal_roughness_packed: bool,
+    /// Optional 4x4 world-to-view camera matrix (row-major row-vector layout).
+    pub world_to_view: Option<[f32; 16]>,
+    /// Optional 4x4 view-to-clip projection matrix (row-major row-vector layout).
+    pub view_to_clip: Option<[f32; 16]>,
 }
 
 pub unsafe fn upscale_temporal_denoised(list: *mut c_void, desc: DenoisedUpscaleDesc) -> bool {
@@ -1518,6 +1524,9 @@ pub unsafe fn upscale_temporal_denoised(list: *mut c_void, desc: DenoisedUpscale
     let roughness = aov(desc.roughness);
     let specular_hit_distance = aov(desc.specular_hit_distance);
     let transparency_overlay = aov(desc.transparency_overlay);
+    let normal_roughness_packed = desc.normal_roughness_packed;
+    let world_to_view = desc.world_to_view;
+    let view_to_clip = desc.view_to_clip;
     let context_id = base.context_id;
     let render_size = base.render_size;
     let upscale_size = base.upscale_size;
@@ -1574,6 +1583,9 @@ pub unsafe fn upscale_temporal_denoised(list: *mut c_void, desc: DenoisedUpscale
         denoised.roughness = roughness.as_deref();
         denoised.specular_hit_distance = specular_hit_distance.as_deref();
         denoised.transparency_overlay = transparency_overlay.as_deref();
+        denoised.normal_roughness_packed = normal_roughness_packed;
+        denoised.world_to_view = world_to_view;
+        denoised.view_to_clip = view_to_clip;
         if let Err(e) = l.l.upscale_temporal_denoised(&denoised) {
             log::warn!(target: "d3d", "upscale_temporal_denoised: {e}");
         }

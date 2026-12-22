@@ -42,6 +42,16 @@ pub const NVSDK_NGX_FEATURE_FRAME_GENERATION: u32 = 11;
 pub const NVSDK_NGX_FEATURE_DEEP_DVC: u32 = 12;
 pub const NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION: u32 = 13;
 
+// `NVSDK_NGX_Feature_Support_Result` bitfield (`nvsdk_ngx_defs.h`).
+const NGX_FEATURE_SUPPORT_SUPPORTED: u32 = 0;
+const NGX_FEATURE_SUPPORT_ADAPTER_UNSUPPORTED: u32 = 4;
+const NGX_FEATURE_SUPPORT_NOT_IMPLEMENTED: u32 = 16;
+
+// `NVSDK_NGX_GPU_Arch` values (`nvsdk_ngx_defs.h`).
+const NGX_GPU_ARCH_NOT_SUPPORTED: u32 = 0;
+const NGX_GPU_ARCH_TURING: u32 = 0x0160;
+const NGX_GPU_ARCH_ADA: u32 = 0x0190;
+
 static NEXT_NGX_HANDLE: AtomicUsize = AtomicUsize::new(0x4E47_5801);
 /// Namespace tag separating direct NGX feature histories from Streamline
 /// (`0x534C_...`) and the default shared context (`0`).
@@ -76,6 +86,7 @@ struct NgxFeatureState {
     has_create_flags: bool,
     out_size: [u32; 2],
     render_preset: u32,
+    roughness_packed: bool,
     first_eval: bool,
     /// Hosted NGX snippet kind and feature handle when delegated to the real
     /// `nvngx_dlss.dll`, `nvngx_dlssd.dll`, or `nvngx_dlssg.dll`.
@@ -517,6 +528,12 @@ fn alloc_ngx_parameter_block(super_sampling_available: bool) -> usize {
         .insert("SuperSampling.NeedsUpdatedDriver".to_string(), 0);
     block
         .ints
+        .insert("SuperSampling.MinDriverVersionMajor".to_string(), 512);
+    block
+        .ints
+        .insert("SuperSampling.MinDriverVersionMinor".to_string(), 0);
+    block
+        .ints
         .insert("SuperSampling.FeatureInitResult".to_string(), sr_init_result);
     let d3d12_available = i64::from(super_sampling_available);
     let d3d12_init_result = if super_sampling_available {
@@ -530,6 +547,15 @@ fn alloc_ngx_parameter_block(super_sampling_available: bool) -> usize {
     // `MTL4FXFrameInterpolator` because it has no compute fallback.
     block.ints.insert("RayReconstruction.Available".to_string(), d3d12_available);
     block.ints.insert("SuperSamplingDenoising.Available".to_string(), d3d12_available);
+    block
+        .ints
+        .insert("SuperSamplingDenoising.NeedsUpdatedDriver".to_string(), 0);
+    block
+        .ints
+        .insert("SuperSamplingDenoising.MinDriverVersionMajor".to_string(), 512);
+    block
+        .ints
+        .insert("SuperSamplingDenoising.MinDriverVersionMinor".to_string(), 0);
     block.ints.insert(
         "SuperSamplingDenoising.FeatureInitResult".to_string(),
         d3d12_init_result,
@@ -679,14 +705,31 @@ fn param_ptr(b: &NgxParameterBlock, keys: &[&str]) -> usize {
     0
 }
 
+/// Read an optional 4x4 `float` matrix pointer (`WorldToViewMatrix` / `ViewToClipMatrix`).
+///
+/// # Safety
+/// If `key` is bound to a non-null pointer in `b`, it must be readable for 16 `f32` values.
+unsafe fn read_ngx_matrix(b: &NgxParameterBlock, key: &str) -> Option<[f32; 16]> {
+    let ptr = b.ptrs.get(key).copied().unwrap_or(0);
+    if ptr == 0 {
+        None
+    } else {
+        Some(unsafe { std::ptr::read_unaligned(ptr as *const [f32; 16]) })
+    }
+}
+
+/// # Safety
+/// Any non-null `WorldToViewMatrix` or `ViewToClipMatrix` pointer stored in `b` must
+/// point to 16 readable `f32` values.
 #[allow(clippy::too_many_arguments)]
-fn build_denoised_desc(
+unsafe fn build_denoised_desc(
     b: &NgxParameterBlock,
     context_id: u64,
     create_flags: i64,
     has_create_flags: bool,
     out_size: [u32; 2],
     create_preset: u32,
+    create_roughness_packed: bool,
     first_eval: bool,
 ) -> Option<(crate::d3d12::cmdlist::DenoisedUpscaleDesc, bool)> {
     let (base, has_temporal_inputs) = build_temporal_desc_ctx(
@@ -698,12 +741,32 @@ fn build_denoised_desc(
         create_preset,
         first_eval,
     )?;
-    let diffuse = param_ptr(b, &["DLSS.Input.DiffuseAlbedo", "DiffuseAlbedo"]);
-    let specular = param_ptr(b, &["DLSS.Input.SpecularAlbedo", "SpecularAlbedo"]);
-    let normal = param_ptr(b, &["DLSS.Input.Normals", "Normals"]);
-    let roughness = param_ptr(b, &["DLSS.Input.Roughness", "Roughness"]);
+    let normal_roughness_packed = b
+        .ints
+        .get("DLSS.Roughness.Mode")
+        .copied()
+        .map_or(create_roughness_packed, |v| v != 0);
+    let diffuse = param_ptr(
+        b,
+        &["DLSS.Input.DiffuseAlbedo", "GBuffer.DiffuseAlbedo", "DiffuseAlbedo"],
+    );
+    let specular = param_ptr(
+        b,
+        &["DLSS.Input.SpecularAlbedo", "GBuffer.SpecularAlbedo", "SpecularAlbedo"],
+    );
+    let normal = param_ptr(b, &["GBuffer.Normals", "DLSS.Input.Normals", "Normals"]);
+    let roughness = if normal_roughness_packed {
+        0
+    } else {
+        param_ptr(b, &["GBuffer.Roughness", "DLSS.Input.Roughness", "Roughness"])
+    };
     let hit = param_ptr(b, &["DLSSD.SpecularHitDistance", "SpecularHitDistance"]);
-    let overlay = param_ptr(b, &["DLSSD.TransparencyLayer", "TransparencyLayer"]);
+    let overlay = param_ptr(
+        b,
+        &["DLSS.TransparencyLayer", "DLSSD.TransparencyLayer", "TransparencyLayer"],
+    );
+    let world_to_view = unsafe { read_ngx_matrix(b, "WorldToViewMatrix") };
+    let view_to_clip = unsafe { read_ngx_matrix(b, "ViewToClipMatrix") };
     Some((
         crate::d3d12::cmdlist::DenoisedUpscaleDesc {
             base,
@@ -713,6 +776,9 @@ fn build_denoised_desc(
             roughness: roughness as *mut c_void,
             specular_hit_distance: hit as *mut c_void,
             transparency_overlay: overlay as *mut c_void,
+            normal_roughness_packed,
+            world_to_view,
+            view_to_clip,
         },
         has_temporal_inputs,
     ))
@@ -880,6 +946,50 @@ pub extern "win64" fn NVSDK_NGX_D3D12_GetCapabilityParameters(out_params: *mut u
     NVSDK_NGX_RESULT_SUCCESS
 }
 
+/// `NVSDK_NGX_D3D12_GetFeatureRequirements` (`nvsdk_ngx.h`).
+///
+/// `discovery_info` starts with `SDKVersion: u32` (`+0`) and `FeatureID: u32` (`+4`).
+/// `out_supported` is `NVSDK_NGX_FeatureRequirement`: `FeatureSupported: u32` (`+0`),
+/// `MinHWArchitecture: u32` (`+4`), `MinOSVersion: [u8; 255]` (`+8`).
+pub unsafe extern "win64" fn NVSDK_NGX_D3D12_GetFeatureRequirements(
+    _adapter: usize,
+    discovery_info: *const c_void,
+    out_supported: *mut c_void,
+) -> i32 {
+    if discovery_info.is_null() || out_supported.is_null() {
+        return NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER;
+    }
+    let info = discovery_info as *const u8;
+    let feature_id = unsafe { std::ptr::read_unaligned(info.add(4) as *const u32) };
+    let (support, min_arch) = match feature_id {
+        NVSDK_NGX_FEATURE_SUPER_SAMPLING
+        | NVSDK_NGX_FEATURE_IMAGE_SIGNAL_PROCESSING
+        | NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION => {
+            (NGX_FEATURE_SUPPORT_SUPPORTED, NGX_GPU_ARCH_TURING)
+        }
+        NVSDK_NGX_FEATURE_FRAME_GENERATION => {
+            let supported = crate::dlssg_host::is_enabled()
+                || crate::d3d12::cmdlist::frame_interpolate_enabled();
+            if supported {
+                (NGX_FEATURE_SUPPORT_SUPPORTED, NGX_GPU_ARCH_ADA)
+            } else {
+                (NGX_FEATURE_SUPPORT_ADAPTER_UNSUPPORTED, NGX_GPU_ARCH_ADA)
+            }
+        }
+        _ => (NGX_FEATURE_SUPPORT_NOT_IMPLEMENTED, NGX_GPU_ARCH_NOT_SUPPORTED),
+    };
+    let mut min_os = [0u8; 255];
+    let os = b"10.0.19041.0";
+    min_os[..os.len()].copy_from_slice(os);
+    let out = out_supported as *mut u8;
+    unsafe {
+        std::ptr::write_unaligned(out as *mut u32, support);
+        std::ptr::write_unaligned(out.add(4) as *mut u32, min_arch);
+        std::ptr::copy_nonoverlapping(min_os.as_ptr(), out.add(8), min_os.len());
+    }
+    NVSDK_NGX_RESULT_SUCCESS
+}
+
 pub extern "win64" fn NVSDK_NGX_D3D12_AllocateParameters(out_params: *mut usize) -> i32 {
     if out_params.is_null() {
         return NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER;
@@ -909,7 +1019,7 @@ pub extern "win64" fn NVSDK_NGX_D3D12_CreateFeature(
         | NVSDK_NGX_FEATURE_IMAGE_SIGNAL_PROCESSING
         | NVSDK_NGX_FEATURE_FRAME_GENERATION
         | NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION => {
-            let (create_flags, has_create_flags, out_size, render_preset) = ngx_params()
+            let (create_flags, has_create_flags, out_size, render_preset, roughness_packed) = ngx_params()
                 .lock()
                 .unwrap()
                 .get(&params)
@@ -918,9 +1028,10 @@ pub extern "win64" fn NVSDK_NGX_D3D12_CreateFeature(
                     let flags = raw_flags.unwrap_or(0);
                     let ow = b.ints.get("OutWidth").copied().unwrap_or(0).max(0) as u32;
                     let oh = b.ints.get("OutHeight").copied().unwrap_or(0).max(0) as u32;
-                    (flags, raw_flags.is_some(), [ow, oh], read_ngx_render_preset(b))
+                    let packed = b.ints.get("DLSS.Roughness.Mode").copied().unwrap_or(0) != 0;
+                    (flags, raw_flags.is_some(), [ow, oh], read_ngx_render_preset(b), packed)
                 })
-                .unwrap_or((0, false, [0, 0], 0));
+                .unwrap_or((0, false, [0, 0], 0, false));
             let want_kind = if cmd_list == 0 {
                 None
             } else if feature_id == NVSDK_NGX_FEATURE_FRAME_GENERATION
@@ -979,6 +1090,7 @@ pub extern "win64" fn NVSDK_NGX_D3D12_CreateFeature(
                     has_create_flags,
                     out_size,
                     render_preset,
+                    roughness_packed,
                     first_eval: true,
                     hosted_kind,
                     hosted_handle,
@@ -1005,7 +1117,17 @@ pub extern "win64" fn NVSDK_NGX_D3D12_EvaluateFeature(
     params: usize,
     callback: usize,
 ) -> i32 {
-    let Some((feature_id, create_flags, has_create_flags, out_size, render_preset, first_eval, hosted_kind, hosted_handle)) = ({
+    let Some((
+        feature_id,
+        create_flags,
+        has_create_flags,
+        out_size,
+        render_preset,
+        roughness_packed,
+        first_eval,
+        hosted_kind,
+        hosted_handle,
+    )) = ({
         let mut f = ngx_features().lock().unwrap();
         f.get_mut(&feature_handle).map(|st| {
             let first = st.first_eval;
@@ -1018,6 +1140,7 @@ pub extern "win64" fn NVSDK_NGX_D3D12_EvaluateFeature(
                 st.has_create_flags,
                 st.out_size,
                 st.render_preset,
+                st.roughness_packed,
                 first,
                 st.hosted_kind,
                 st.hosted_handle,
@@ -1053,7 +1176,7 @@ pub extern "win64" fn NVSDK_NGX_D3D12_EvaluateFeature(
             .lock()
             .unwrap()
             .get(&params)
-            .and_then(|b| {
+            .and_then(|b| unsafe {
                 build_denoised_desc(
                     b,
                     context_id,
@@ -1061,6 +1184,7 @@ pub extern "win64" fn NVSDK_NGX_D3D12_EvaluateFeature(
                     has_create_flags,
                     out_size,
                     render_preset,
+                    roughness_packed,
                     first_eval,
                 )
             });
@@ -1632,9 +1756,19 @@ mod tests {
         let (denoised, has_temporal, fg) = {
             let guard = ngx_params().lock().unwrap();
             let block = guard.get(&params).unwrap();
-            let (denoised, has_temporal) =
-                build_denoised_desc(block, 0, NGX_DLSS_FLAG_DEPTH_INVERTED, true, [2560, 1440], 0, true)
-                    .unwrap();
+            let (denoised, has_temporal) = unsafe {
+                build_denoised_desc(
+                    block,
+                    0,
+                    NGX_DLSS_FLAG_DEPTH_INVERTED,
+                    true,
+                    [2560, 1440],
+                    0,
+                    false,
+                    true,
+                )
+            }
+            .unwrap();
             let fg = build_frame_interp_desc(
                 block,
                 NGX_DLSS_FLAG_DEPTH_INVERTED,
@@ -1870,5 +2004,158 @@ mod tests {
             NVSDK_NGX_D3D12_DestroyParameters(params),
             NVSDK_NGX_RESULT_SUCCESS
         );
+    }
+
+    #[test]
+    fn ngx_d3d12_get_feature_requirements_abi_and_features() {
+        #[repr(C)]
+        struct DiscoveryPrefix {
+            sdk_version: u32,
+            feature_id: u32,
+        }
+        #[repr(C)]
+        struct Requirement {
+            feature_supported: u32,
+            min_hw_architecture: u32,
+            min_os_version: [u8; 255],
+        }
+        assert_eq!(std::mem::size_of::<Requirement>(), 264);
+        assert_eq!(std::mem::offset_of!(Requirement, feature_supported), 0);
+        assert_eq!(std::mem::offset_of!(Requirement, min_hw_architecture), 4);
+        assert_eq!(std::mem::offset_of!(Requirement, min_os_version), 8);
+
+        let info = DiscoveryPrefix { sdk_version: 0x15, feature_id: NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION };
+        let mut req = Requirement { feature_supported: 99, min_hw_architecture: 99, min_os_version: [0xAA; 255] };
+        unsafe {
+            assert_eq!(
+                NVSDK_NGX_D3D12_GetFeatureRequirements(0, std::ptr::null(), &mut req as *mut _ as *mut c_void),
+                NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER
+            );
+            assert_eq!(
+                NVSDK_NGX_D3D12_GetFeatureRequirements(0, &info as *const _ as *const c_void, std::ptr::null_mut()),
+                NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER
+            );
+        }
+
+        let query = |feature_id: u32| -> (u32, u32, String) {
+            let mut d_buf = [0u8; 16];
+            let mut r_buf = [0xAAu8; 272];
+            // Offset by 1 byte to exercise unaligned reads/writes.
+            d_buf[1..5].copy_from_slice(&0x15u32.to_le_bytes());
+            d_buf[5..9].copy_from_slice(&feature_id.to_le_bytes());
+            let rc = unsafe {
+                NVSDK_NGX_D3D12_GetFeatureRequirements(
+                    0,
+                    d_buf[1..].as_ptr() as *const c_void,
+                    r_buf[1..].as_mut_ptr() as *mut c_void,
+                )
+            };
+            assert_eq!(rc, NVSDK_NGX_RESULT_SUCCESS);
+            let sup = u32::from_le_bytes(r_buf[1..5].try_into().unwrap());
+            let arch = u32::from_le_bytes(r_buf[5..9].try_into().unwrap());
+            let os = CStr::from_bytes_until_nul(&r_buf[9..264])
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            (sup, arch, os)
+        };
+
+        for fid in [
+            NVSDK_NGX_FEATURE_SUPER_SAMPLING,
+            NVSDK_NGX_FEATURE_IMAGE_SIGNAL_PROCESSING,
+            NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION,
+        ] {
+            let (sup, arch, os) = query(fid);
+            assert_eq!(sup, NGX_FEATURE_SUPPORT_SUPPORTED, "feature {fid} should be supported");
+            assert_eq!(arch, NGX_GPU_ARCH_TURING);
+            assert_eq!(os, "10.0.19041.0");
+        }
+        let expected_fg_sup = if crate::dlssg_host::is_enabled()
+            || crate::d3d12::cmdlist::frame_interpolate_enabled()
+        {
+            NGX_FEATURE_SUPPORT_SUPPORTED
+        } else {
+            NGX_FEATURE_SUPPORT_ADAPTER_UNSUPPORTED
+        };
+        assert_eq!(query(NVSDK_NGX_FEATURE_FRAME_GENERATION), (expected_fg_sup, NGX_GPU_ARCH_ADA, "10.0.19041.0".into()));
+        assert_eq!(query(NVSDK_NGX_FEATURE_DEEP_DVC).0, NGX_FEATURE_SUPPORT_NOT_IMPLEMENTED);
+        assert_eq!(query(999).0, NGX_FEATURE_SUPPORT_NOT_IMPLEMENTED);
+    }
+
+    #[test]
+    fn ngx_ray_reconstruction_canonical_gbuffer_packed_roughness_and_matrices() {
+        let mut params = 0usize;
+        assert_eq!(
+            NVSDK_NGX_D3D12_GetCapabilityParameters(&mut params),
+            NVSDK_NGX_RESULT_SUCCESS
+        );
+        let w2v = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0];
+        let v2c = [16.0f32, 0.0, 0.0, 0.0, 0.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.1, 0.0];
+        unsafe {
+            for (key, expected) in [
+                (b"SuperSamplingDenoising.NeedsUpdatedDriver\0".as_slice(), 0),
+                (b"SuperSamplingDenoising.MinDriverVersionMajor\0".as_slice(), 512),
+                (b"SuperSamplingDenoising.MinDriverVersionMinor\0".as_slice(), 0),
+                (b"SuperSampling.MinDriverVersionMajor\0".as_slice(), 512),
+                (b"SuperSampling.MinDriverVersionMinor\0".as_slice(), 0),
+            ] {
+                let mut v = -1i32;
+                assert_eq!(ngx_param_get_i(params, key.as_ptr(), &mut v), NVSDK_NGX_RESULT_SUCCESS);
+                assert_eq!(v, expected, "key {:?}", CStr::from_bytes_with_nul(key));
+            }
+            ngx_param_set_ptr(params, b"Color\0".as_ptr(), 0x1000);
+            ngx_param_set_ptr(params, b"Output\0".as_ptr(), 0x2000);
+            ngx_param_set_ptr(params, b"Depth\0".as_ptr(), 0x3000);
+            ngx_param_set_ptr(params, b"MotionVectors\0".as_ptr(), 0x4000);
+            ngx_param_set_ptr(params, b"GBuffer.DiffuseAlbedo\0".as_ptr(), 0x5100);
+            ngx_param_set_ptr(params, b"GBuffer.SpecularAlbedo\0".as_ptr(), 0x6100);
+            ngx_param_set_ptr(params, b"GBuffer.Normals\0".as_ptr(), 0x7100);
+            ngx_param_set_ptr(params, b"GBuffer.Roughness\0".as_ptr(), 0x8100);
+            ngx_param_set_ptr(params, b"DLSS.TransparencyLayer\0".as_ptr(), 0xa100);
+            ngx_param_set_ptr(params, b"WorldToViewMatrix\0".as_ptr(), w2v.as_ptr() as usize);
+            ngx_param_set_ptr(params, b"ViewToClipMatrix\0".as_ptr(), v2c.as_ptr() as usize);
+        }
+        let (unpacked, _) = {
+            let guard = ngx_params().lock().unwrap();
+            let block = guard.get(&params).unwrap();
+            unsafe { build_denoised_desc(block, 0, 0, false, [1920, 1080], 0, false, true) }.unwrap()
+        };
+        assert_eq!(unpacked.diffuse_albedo as usize, 0x5100);
+        assert_eq!(unpacked.specular_albedo as usize, 0x6100);
+        assert_eq!(unpacked.normal as usize, 0x7100);
+        assert_eq!(unpacked.roughness as usize, 0x8100);
+        assert_eq!(unpacked.transparency_overlay as usize, 0xa100);
+        assert!(!unpacked.normal_roughness_packed);
+        assert_eq!(unpacked.world_to_view, Some(w2v));
+        assert_eq!(unpacked.view_to_clip, Some(v2c));
+
+        // Packed mode at CreateFeature omits separate roughness and flags `normal_roughness_packed`.
+        let (packed, _) = {
+            let guard = ngx_params().lock().unwrap();
+            let block = guard.get(&params).unwrap();
+            unsafe { build_denoised_desc(block, 0, 0, false, [1920, 1080], 0, true, false) }.unwrap()
+        };
+        assert!(packed.normal_roughness_packed);
+        assert!(packed.roughness.is_null());
+
+        // Eval-block `DLSS.Roughness.Mode` also overrides create-time unpacked mode.
+        unsafe { ngx_param_set_ui(params, b"DLSS.Roughness.Mode\0".as_ptr(), 1) };
+        let mut handle = 0usize;
+        assert_eq!(
+            NVSDK_NGX_D3D12_CreateFeature(0, NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION, params, &mut handle),
+            NVSDK_NGX_RESULT_SUCCESS
+        );
+        assert!(ngx_features().lock().unwrap().get(&handle).unwrap().roughness_packed);
+        let (packed_eval, _) = {
+            let guard = ngx_params().lock().unwrap();
+            let block = guard.get(&params).unwrap();
+            unsafe { build_denoised_desc(block, 0, 0, false, [1920, 1080], 0, false, false) }.unwrap()
+        };
+        assert!(packed_eval.normal_roughness_packed);
+        assert!(packed_eval.roughness.is_null());
+
+        assert_eq!(NVSDK_NGX_D3D12_ReleaseFeature(handle), NVSDK_NGX_RESULT_SUCCESS);
+        assert_eq!(NVSDK_NGX_D3D12_DestroyParameters(params), NVSDK_NGX_RESULT_SUCCESS);
     }
 }

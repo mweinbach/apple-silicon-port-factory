@@ -25,7 +25,7 @@ memory pressure and actual game coverage still require an on-device run.
 <!-- opsdb:catalog -->
 
 - x86-64 operations — 58 families (57 JIT_ARM64, 1 TRAP_BOUNDARY), 1049 distinct mnemonics, 5995 cataloged vectors.
-- Win32 — 62833 exports across 625 DLLs (58128 real, 3607 partial, 965 stub, 133 failing).
+- Win32 — 62834 exports across 625 DLLs (58129 real, 3607 partial, 965 stub, 133 failing).
 - Stub inventory — 5 sites across 1 DLLs.
 - A64 emitter — 1196 test words checked against 4743 encoding forms.
 
