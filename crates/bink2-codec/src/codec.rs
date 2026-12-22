@@ -169,6 +169,30 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline]
+    fn has_partial_word(&self) -> bool {
+        (self.bits_left & 31) != 0
+    }
+
+    /// Return a copy of this reader bounded to `packet[..end_byte]` without discarding
+    /// any already-buffered bits from the current 32-bit word.
+    #[inline]
+    fn truncated_to(&self, packet: &'a [u8], end_byte: usize) -> Self {
+        let limit = end_byte.min(packet.len());
+        let data = if self.base_offset <= limit {
+            &packet[self.base_offset..limit]
+        } else {
+            &[]
+        };
+        Self {
+            data,
+            base_offset: self.base_offset,
+            next_word_idx: self.next_word_idx,
+            bit_buf: self.bit_buf,
+            bits_left: self.bits_left,
+        }
+    }
+
+    #[inline]
     pub fn align_u32(&mut self) {
         let rem = self.bits_left & 31;
         if rem != 0 {
@@ -2874,11 +2898,57 @@ fn postfilter_mb(
     }
 }
 
+const MAX_SLICES: usize = 8;
+
+/// Reusable per-slice Pass 1 scratch and recorded Pass 2 post-filter metadata.
+#[derive(Default)]
+struct SliceScratch {
+    q_row_a: Vec<[u8; 2]>,
+    q_row_b: Vec<[u8; 2]>,
+    y_info: Vec<[u16; 16]>,
+    cr_info: Vec<[u16; 4]>,
+    cb_info: Vec<[u16; 4]>,
+    a_info: Vec<[u16; 16]>,
+    h_info: Vec<[u16; 16]>,
+    mv_rows: Vec<i32>,
+    end_pos: usize,
+}
+
+impl SliceScratch {
+    fn prepare(
+        &mut self,
+        mb_cols: usize,
+        mb_rows: usize,
+        is_keyframe: bool,
+        alpha_coded: bool,
+        hdr_coded: bool,
+    ) {
+        let total_mbs = mb_cols * mb_rows;
+        reset_scratch_vec(&mut self.q_row_a, mb_cols, [16u8; 2]);
+        reset_scratch_vec(&mut self.q_row_b, mb_cols, [16u8; 2]);
+        // Every active slot in `*_info` and `mv_rows` is unconditionally written by Pass 1,
+        // so `resize` preserves allocated capacity and avoids zeroing stale bytes every frame.
+        self.y_info.resize(total_mbs, [0u16; 16]);
+        self.cr_info.resize(total_mbs, [0u16; 4]);
+        self.cb_info.resize(total_mbs, [0u16; 4]);
+        if alpha_coded {
+            self.a_info.resize(total_mbs, [0u16; 16]);
+        }
+        if hdr_coded {
+            self.h_info.resize(total_mbs, [0u16; 16]);
+        }
+        if !is_keyframe {
+            self.mv_rows.resize(total_mbs * 8, 0i32);
+        }
+        self.end_pos = 0;
+    }
+}
+
 /// Reusable per-frame row/bitmap scratch buffers for [`decode_frame_with_scratch`].
 ///
 /// Reusing one `DecodeScratch` across frames eliminates the ~16 per-frame `Vec` allocations
 /// (and skips allocating `a_ab*` / `h_ab*` altogether when alpha / HDR destination planes are
-/// absent).
+/// absent, and skips allocating `workers` altogether on single-slice streams).
 #[derive(Default)]
 pub struct DecodeScratch {
     row_skip: Vec<u8>,
@@ -2897,6 +2967,7 @@ pub struct DecodeScratch {
     cr_ab1: Vec<u16>,
     cb_ab2: Vec<u16>,
     cb_ab1: Vec<u16>,
+    workers: Vec<SliceScratch>,
 }
 
 #[inline]
@@ -2911,17 +2982,23 @@ impl DecodeScratch {
         Self::default()
     }
 
-    fn prepare(&mut self, ya_w: usize, ya_h: usize, need_alpha: bool, need_hdr: bool) {
-        let mb_cols = ya_w >> 5;
+    fn prepare_bitmaps(&mut self, ya_w: usize, ya_h: usize) {
         let row_skip_len = ((ya_h >> 3) + 7) >> 3;
         let col_skip_len = ((ya_w >> 3) + 7) >> 3;
         reset_scratch_vec(&mut self.row_skip, row_skip_len.max(1) + 4, 0u8);
         reset_scratch_vec(&mut self.col_skip, col_skip_len.max(1) + 4, 0u8);
+    }
+
+    fn prepare_seq_rows(&mut self, ya_w: usize) {
+        let mb_cols = ya_w >> 5;
         reset_scratch_vec(&mut self.mv_row_a, mb_cols * 8, 0i32);
         reset_scratch_vec(&mut self.mv_row_b, mb_cols * 8, 0i32);
         reset_scratch_vec(&mut self.q_row_a, mb_cols, [16u8; 2]);
         reset_scratch_vec(&mut self.q_row_b, mb_cols, [16u8; 2]);
+    }
 
+    fn prepare_postfilter(&mut self, ya_w: usize, need_alpha: bool, need_hdr: bool) {
+        let mb_cols = ya_w >> 5;
         let ya_info_len = mb_cols * 4 + 2;
         let c_info_len = mb_cols * 2 + 2;
         reset_scratch_vec(&mut self.y_ab2, ya_info_len, 0u16);
@@ -2939,6 +3016,873 @@ impl DecodeScratch {
         reset_scratch_vec(&mut self.cb_ab2, c_info_len, 0u16);
         reset_scratch_vec(&mut self.cb_ab1, c_info_len, 0u16);
     }
+
+    #[cfg(test)]
+    fn prepare(&mut self, ya_w: usize, ya_h: usize, need_alpha: bool, need_hdr: bool) {
+        self.prepare_bitmaps(ya_w, ya_h);
+        self.prepare_seq_rows(ya_w);
+        self.prepare_postfilter(ya_w, need_alpha, need_hdr);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SlicePlan {
+    /// Starting luma pixel row (always a multiple of 32).
+    row_start: usize,
+    /// Exclusive ending luma pixel row in MB-row units (`row_start + mb_rows * 32`).
+    row_end: usize,
+    /// Number of 32-pixel MB rows decoded by this slice.
+    mb_rows: usize,
+    /// First luma pixel row inside the destination plane (clamped to `ya_h`).
+    px_start: usize,
+    /// Exclusive last luma pixel row inside the destination plane (clamped to `ya_h`).
+    px_end: usize,
+    /// Starting byte offset in `packet` (`hdr_offset` for slice 0; slice 0 starts after bitmaps).
+    byte_start: usize,
+    /// Exclusive ending byte offset in `packet`.
+    byte_end: usize,
+    /// Whether `bs.align_u32(); bs.byte_pos()` must equal `byte_end` (`k + 1 < num_slices`).
+    check_end: bool,
+}
+
+/// Immutable per-frame context shared across Pass 1 slice workers (and sequential decode).
+struct FrameDecodeCtx<'a> {
+    ya_w: usize,
+    ya_h: usize,
+    ya_s: usize,
+    c_s: usize,
+    mb_cols: usize,
+    w2: i32,
+    h2: i32,
+    frame_flags: u32,
+    base_flags: u32,
+    is_keyframe: bool,
+    alpha_coded: bool,
+    const_alpha: bool,
+    const_alpha_val: u8,
+    hdr_coded: bool,
+    row_skip: &'a [u8],
+    col_skip: &'a [u8],
+    ref_y: &'a [u8],
+    ref_cr: &'a [u8],
+    ref_cb: &'a [u8],
+    ref_a: Option<&'a [u8]>,
+    ref_h: Option<&'a [u8]>,
+}
+
+/// Mutable destination stripes owned exclusively by one slice (or the full frame sequentially).
+struct DstStripes<'a> {
+    y: &'a mut [u8],
+    cr: &'a mut [u8],
+    cb: &'a mut [u8],
+    a: Option<&'a mut [u8]>,
+    h: Option<&'a mut [u8]>,
+}
+
+struct MbRowState {
+    mtf: [u8; 4],
+    cbp_intra_y: u32,
+    cbp_intra_cr: u32,
+    cbp_intra_cb: u32,
+    cbp_intra_a: u32,
+    cbp_intra_h: u32,
+    cbp_inter_y: u32,
+    cbp_inter_cr: u32,
+    cbp_inter_cb: u32,
+    cbp_inter_a: u32,
+    cbp_inter_h: u32,
+    dc_y: [i32; 16],
+    dc_a: [i32; 16],
+    dc_h: [i32; 16],
+    dc_cr: [i32; 4],
+    dc_cb: [i32; 4],
+    prev_intra: bool,
+}
+
+impl MbRowState {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            mtf: [2, 3, 1, 0],
+            cbp_intra_y: 0,
+            cbp_intra_cr: 0,
+            cbp_intra_cb: 0,
+            cbp_intra_a: 0,
+            cbp_intra_h: 0,
+            cbp_inter_y: 0,
+            cbp_inter_cr: 0,
+            cbp_inter_cb: 0,
+            cbp_inter_a: 0,
+            cbp_inter_h: 0,
+            dc_y: [0; 16],
+            dc_a: [0; 16],
+            dc_h: [0; 16],
+            dc_cr: [0; 4],
+            dc_cb: [0; 4],
+            prev_intra: false,
+        }
+    }
+}
+
+struct EdgeScratch {
+    y: [u8; 256],
+    a: [u8; 256],
+    h: [u8; 256],
+    cr: [u8; 128],
+    cb: [u8; 128],
+}
+
+impl EdgeScratch {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            y: [0; 256],
+            a: [0; 256],
+            h: [0; 256],
+            cr: [0; 128],
+            cb: [0; 128],
+        }
+    }
+}
+
+struct MbInfo {
+    y: [u16; 16],
+    cr: [u16; 4],
+    cb: [u16; 4],
+    a: [u16; 16],
+    h: [u16; 16],
+}
+
+struct AboveRowInfo {
+    y: [u16; 5],
+    a: [u16; 5],
+    h: [u16; 5],
+    cr: [u16; 3],
+    cb: [u16; 3],
+}
+
+#[inline]
+fn slice_init_flags(row_start: usize, row_skip: &[u8], base_flags: u32, is_keyframe: bool) -> u32 {
+    // Bit 0x80 marks the top of the frame (`y == 0`); bit 0x08 marks the top of a subsequent
+    // slice (`y > 0`). All Pass 1 predictors (`q_cur`, `decode_dc*`, `decode_mvs`,
+    // `intra_mv_median`, and `avg_*_pavgb` above-row DC derivation) test `(flags & 0x88) != 0`
+    // and therefore never cross a slice boundary, while Pass 2 (`postfilter_mb`) tests only
+    // `(flags & 0x80) != 0` and still filters smoothly across slice boundaries using the
+    // prior slice's bottom-row info, MVs, and `row_skip` nibble (bits 26..27).
+    let mut flags = if row_start == 0 {
+        0x80u32
+    } else {
+        let prev_y = row_start - 32;
+        let nib = (row_skip[prev_y >> 6] >> (((prev_y >> 3) & 4) as u32)) as u32;
+        (nib << 28) | 8
+    };
+    flags |= base_flags;
+    if is_keyframe {
+        flags |= 0x10000;
+    }
+    flags
+}
+
+#[inline]
+fn step_row_flags(row_flags_state: &mut u32, row_skip: &[u8], y_px: usize, ya_h: usize) -> u32 {
+    let nib = (row_skip[y_px >> 6] >> (((y_px >> 3) & 4) as u32)) as u32;
+    *row_flags_state =
+        (nib << 28) | ((*row_flags_state >> 4) & 0x0c00_0000) | (*row_flags_state & 0x03ff_ffff);
+    let mut row_flags = *row_flags_state;
+    let next_y = y_px + 32;
+    if ya_h <= next_y {
+        row_flags |= 0x100;
+        if ya_h < next_y {
+            row_flags |= 0x101;
+        }
+    }
+    row_flags
+}
+
+#[inline]
+fn compute_mb_flags(
+    col_carry: u32,
+    row_flags: u32,
+    col_skip: &[u8],
+    mx: usize,
+    mb_cols: usize,
+) -> (u32, u32) {
+    let x_px = mx * 32;
+    let mut f = (col_carry & 0x03fc_0000) | row_flags;
+    if mx == 0 {
+        f |= 0x20;
+    }
+    if mx + 1 >= mb_cols {
+        f |= 0x40;
+    }
+    if mx == 1 {
+        f |= 0x200;
+    }
+    let cnib = ((col_skip[x_px >> 6] >> (((x_px >> 3) & 4) as u32)) & 0xf) as u32;
+    let mb_flags = (cnib << 22) | ((f >> 4) & 0x003c_0000) | (f & 0xfc03_ffff);
+    (f, mb_flags)
+}
+
+#[inline]
+fn fill_const_alpha_row(
+    dst_a: Option<&mut [u8]>,
+    local_y_px: usize,
+    ya_w: usize,
+    ya_s: usize,
+    row_flags: u32,
+    val: u8,
+) {
+    if let Some(buf) = dst_a {
+        if (row_flags & 4) == 0 {
+            for r in 0..16 {
+                let off = (local_y_px + r) * ya_s;
+                buf[off..off + ya_w].fill(val);
+            }
+        }
+        if (row_flags & 3) == 0 {
+            for r in 16..32 {
+                let off = (local_y_px + r) * ya_s;
+                buf[off..off + ya_w].fill(val);
+            }
+        }
+    }
+}
+
+/// Decode one macroblock (Pass 1 — pre-postfilter pixel reconstruction, MVs, and block info).
+///
+/// `y_px` is the global frame row (used for reference-plane addressing and MV clamping);
+/// `local_y_px` is relative to the start of `dst`'s disjoint stripe (`== y_px` when sequential).
+/// In single-pass execution `postfilter_mb` lags by 1 MB horizontally and 1 block row (`y - 8`)
+/// vertically, so the `avg_*_pavgb` reads below always observe pre-postfilter pixels; deferring
+/// `postfilter_mb` to Pass 2 is therefore bit-exact.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn decode_macroblock(
+    ctx: &FrameDecodeCtx<'_>,
+    bs: &mut BitReader<'_>,
+    dst: &mut DstStripes<'_>,
+    row_state: &mut MbRowState,
+    edge: &mut EdgeScratch,
+    mv_cur: &mut [i32],
+    mv_above: &[i32],
+    q_cur: &mut [[u8; 2]],
+    mx: usize,
+    y_px: usize,
+    local_y_px: usize,
+    f: u32,
+    mb_flags: u32,
+    get_above: impl FnOnce() -> AboveRowInfo,
+) -> MbInfo {
+    let ya_s = ctx.ya_s;
+    let c_s = ctx.c_s;
+    let x_px = mx * 32;
+    let plane_flags = (f & 0x3ffff) | (ctx.frame_flags & 0x40000);
+    let dst_y_off = local_y_px * ya_s + x_px;
+    let dst_c_off = (local_y_px >> 1) * c_s + (x_px >> 1);
+    let ref_y_off = y_px * ya_s + x_px;
+    let ref_c_off = (y_px >> 1) * c_s + (x_px >> 1);
+
+    let mode = if ctx.is_keyframe {
+        0u8
+    } else {
+        decode_mode_mtf(bs, &mut row_state.mtf)
+    };
+
+    let mut cur_y_info = [0u16; 16];
+    let mut cur_cr_info = [0u16; 4];
+    let mut cur_cb_info = [0u16; 4];
+    let mut cur_a_info = [0u16; 16];
+    let mut cur_h_info = [0u16; 16];
+
+    match mode {
+        0 => {
+            // Intra MB
+            let mut above_y = [0i32; 8];
+            let mut above_a = [0i32; 8];
+            let mut above_h = [0i32; 8];
+            let mut above_cr = [0i32; 4];
+            let mut above_cb = [0i32; 4];
+
+            if (f & 0x88) == 0 {
+                let ab = get_above();
+                // Sign-extend 12-bit DCs from above row info (`180022c20`)
+                for k in 0..5 {
+                    above_y[3 + k] = ((ab.y[k] << 4) as i16 >> 4) as i32;
+                }
+                for k in 0..3 {
+                    above_cr[1 + k] = ((ab.cr[k] << 4) as i16 >> 4) as i32;
+                    above_cb[1 + k] = ((ab.cb[k] << 4) as i16 >> 4) as i32;
+                }
+                if ctx.alpha_coded {
+                    for k in 0..5 {
+                        above_a[3 + k] = ((ab.a[k] << 4) as i16 >> 4) as i32;
+                    }
+                }
+                if ctx.hdr_coded {
+                    for k in 0..5 {
+                        above_h[3 + k] = ((ab.h[k] << 4) as i16 >> 4) as i32;
+                    }
+                }
+
+                let ya8 = ya_s * 8;
+                let c8 = c_s * 8;
+                if (ab.y[0] & 0x8000) == 0 && (mb_flags & 0x20) == 0 {
+                    above_y[3] = avg_8x8_pavgb(dst.y, dst_y_off - ya8 - 8, ya_s);
+                    above_cr[1] = avg_8x8_pavgb(dst.cr, dst_c_off - c8 - 8, c_s);
+                    above_cb[1] = avg_8x8_pavgb(dst.cb, dst_c_off - c8 - 8, c_s);
+                    if ctx.alpha_coded {
+                        if let Some(ref buf) = dst.a {
+                            above_a[3] = avg_8x8_pavgb(buf, dst_y_off - ya8 - 8, ya_s);
+                        }
+                    }
+                    if ctx.hdr_coded {
+                        if let Some(ref buf) = dst.h {
+                            above_h[3] = avg_8x8_pavgb(buf, dst_y_off - ya8 - 8, ya_s);
+                        }
+                    }
+                }
+                if (ab.y[1] & 0x8000) == 0 {
+                    let av_y = avg_32x8_pavgb(dst.y, dst_y_off - ya8, ya_s);
+                    above_y[4..8].copy_from_slice(&av_y);
+                    let av_cr = avg_16x8_pavgb(dst.cr, dst_c_off - c8, c_s);
+                    above_cr[2..4].copy_from_slice(&av_cr);
+                    let av_cb = avg_16x8_pavgb(dst.cb, dst_c_off - c8, c_s);
+                    above_cb[2..4].copy_from_slice(&av_cb);
+                    if ctx.alpha_coded {
+                        if let Some(ref buf) = dst.a {
+                            let av_a = avg_32x8_pavgb(buf, dst_y_off - ya8, ya_s);
+                            above_a[4..8].copy_from_slice(&av_a);
+                        }
+                    }
+                    if ctx.hdr_coded {
+                        if let Some(ref buf) = dst.h {
+                            let av_h = avg_32x8_pavgb(buf, dst_y_off - ya8, ya_s);
+                            above_h[4..8].copy_from_slice(&av_h);
+                        }
+                    }
+                }
+            }
+
+            // If previous MB on this row was Inter, derive left-edge DCs via pavgb averages
+            if mx > 0 && !row_state.prev_intra {
+                let use_top_scratch = (f & 4) != 0;
+                let use_bot_scratch = !use_top_scratch && (f & 3) != 0;
+                if use_top_scratch {
+                    row_state.dc_y[5] = avg_8x8_pavgb(&edge.y, 8, 16);
+                    row_state.dc_y[7] = avg_8x8_pavgb(&edge.y, 8 + 128, 16);
+                    row_state.dc_cr[1] = avg_8x8_pavgb(&edge.cr, 8, 16);
+                    row_state.dc_cb[1] = avg_8x8_pavgb(&edge.cb, 8, 16);
+                    if ctx.alpha_coded {
+                        row_state.dc_a[5] = avg_8x8_pavgb(&edge.a, 8, 16);
+                        row_state.dc_a[7] = avg_8x8_pavgb(&edge.a, 8 + 128, 16);
+                    }
+                    if ctx.hdr_coded {
+                        row_state.dc_h[5] = avg_8x8_pavgb(&edge.h, 8, 16);
+                        row_state.dc_h[7] = avg_8x8_pavgb(&edge.h, 8 + 128, 16);
+                    }
+                } else {
+                    row_state.dc_y[5] = avg_8x8_pavgb(dst.y, dst_y_off - 8, ya_s);
+                    row_state.dc_y[7] = avg_8x8_pavgb(dst.y, dst_y_off + ya_s * 8 - 8, ya_s);
+                    row_state.dc_cr[1] = avg_8x8_pavgb(dst.cr, dst_c_off - 8, c_s);
+                    row_state.dc_cb[1] = avg_8x8_pavgb(dst.cb, dst_c_off - 8, c_s);
+                    if ctx.alpha_coded {
+                        if let Some(ref buf) = dst.a {
+                            row_state.dc_a[5] = avg_8x8_pavgb(buf, dst_y_off - 8, ya_s);
+                            row_state.dc_a[7] = avg_8x8_pavgb(buf, dst_y_off + ya_s * 8 - 8, ya_s);
+                        }
+                    }
+                    if ctx.hdr_coded {
+                        if let Some(ref buf) = dst.h {
+                            row_state.dc_h[5] = avg_8x8_pavgb(buf, dst_y_off - 8, ya_s);
+                            row_state.dc_h[7] = avg_8x8_pavgb(buf, dst_y_off + ya_s * 8 - 8, ya_s);
+                        }
+                    }
+                }
+
+                if use_bot_scratch {
+                    row_state.dc_y[13] = avg_8x8_pavgb(&edge.y, 8, 16);
+                    row_state.dc_y[15] = avg_8x8_pavgb(&edge.y, 8 + 128, 16);
+                    row_state.dc_cr[3] = avg_8x8_pavgb(&edge.cr, 8, 16);
+                    row_state.dc_cb[3] = avg_8x8_pavgb(&edge.cb, 8, 16);
+                    if ctx.alpha_coded {
+                        row_state.dc_a[13] = avg_8x8_pavgb(&edge.a, 8, 16);
+                        row_state.dc_a[15] = avg_8x8_pavgb(&edge.a, 8 + 128, 16);
+                    }
+                    if ctx.hdr_coded {
+                        row_state.dc_h[13] = avg_8x8_pavgb(&edge.h, 8, 16);
+                        row_state.dc_h[15] = avg_8x8_pavgb(&edge.h, 8 + 128, 16);
+                    }
+                } else {
+                    row_state.dc_y[13] = avg_8x8_pavgb(dst.y, dst_y_off + ya_s * 16 - 8, ya_s);
+                    row_state.dc_y[15] = avg_8x8_pavgb(dst.y, dst_y_off + ya_s * 24 - 8, ya_s);
+                    row_state.dc_cr[3] = avg_8x8_pavgb(dst.cr, dst_c_off + c_s * 8 - 8, c_s);
+                    row_state.dc_cb[3] = avg_8x8_pavgb(dst.cb, dst_c_off + c_s * 8 - 8, c_s);
+                    if ctx.alpha_coded {
+                        if let Some(ref buf) = dst.a {
+                            row_state.dc_a[13] =
+                                avg_8x8_pavgb(buf, dst_y_off + ya_s * 16 - 8, ya_s);
+                            row_state.dc_a[15] =
+                                avg_8x8_pavgb(buf, dst_y_off + ya_s * 24 - 8, ya_s);
+                        }
+                    }
+                    if ctx.hdr_coded {
+                        if let Some(ref buf) = dst.h {
+                            row_state.dc_h[13] =
+                                avg_8x8_pavgb(buf, dst_y_off + ya_s * 16 - 8, ya_s);
+                            row_state.dc_h[15] =
+                                avg_8x8_pavgb(buf, dst_y_off + ya_s * 24 - 8, ya_s);
+                        }
+                    }
+                }
+            }
+
+            let q_val = (decode_qdelta(bs, q_cur[mx][0] as i32) & 0xff) as u32;
+            q_cur[mx][0] = q_val as u8;
+
+            decode_intra_plane16(
+                &mut row_state.dc_y,
+                &above_y,
+                Some((dst.y, dst_y_off, ya_s)),
+                bs,
+                &mut cur_y_info,
+                plane_flags,
+                q_val,
+                &mut row_state.cbp_intra_y,
+            );
+            decode_intra_plane4(
+                &mut row_state.dc_cr,
+                &above_cr,
+                dst.cr,
+                dst_c_off,
+                c_s,
+                bs,
+                &mut cur_cr_info,
+                mb_flags,
+                q_val,
+                &mut row_state.cbp_intra_cr,
+            );
+            decode_intra_plane4(
+                &mut row_state.dc_cb,
+                &above_cb,
+                dst.cb,
+                dst_c_off,
+                c_s,
+                bs,
+                &mut cur_cb_info,
+                mb_flags,
+                q_val,
+                &mut row_state.cbp_intra_cb,
+            );
+            if ctx.alpha_coded {
+                let dst_a_opt = dst.a.as_deref_mut().map(|b| (b, dst_y_off, ya_s));
+                decode_intra_plane16(
+                    &mut row_state.dc_a,
+                    &above_a,
+                    dst_a_opt,
+                    bs,
+                    &mut cur_a_info,
+                    plane_flags,
+                    q_val,
+                    &mut row_state.cbp_intra_a,
+                );
+            }
+            if ctx.hdr_coded {
+                let dst_h_opt = dst.h.as_deref_mut().map(|b| (b, dst_y_off, ya_s));
+                decode_intra_plane16(
+                    &mut row_state.dc_h,
+                    &above_h,
+                    dst_h_opt,
+                    bs,
+                    &mut cur_h_info,
+                    plane_flags,
+                    q_val,
+                    &mut row_state.cbp_intra_h,
+                );
+            }
+            if !ctx.is_keyframe {
+                intra_mv_median(mv_cur, mv_above, mx, mb_flags);
+            }
+        }
+        1 => {
+            // Skip / Copy from previous frame (zero MV)
+            if (f & 4) == 0 {
+                copy_16x16(ctx.ref_y, ref_y_off, ya_s, dst.y, dst_y_off, ya_s);
+                copy_16x16(ctx.ref_y, ref_y_off + 16, ya_s, dst.y, dst_y_off + 16, ya_s);
+                copy_16x8(ctx.ref_cr, ref_c_off, c_s, dst.cr, dst_c_off, c_s);
+                copy_16x8(ctx.ref_cb, ref_c_off, c_s, dst.cb, dst_c_off, c_s);
+            } else {
+                copy_16x16(ctx.ref_y, ref_y_off + 16, ya_s, &mut edge.y, 0, 16);
+                copy_16x8(ctx.ref_cr, ref_c_off, c_s, &mut edge.cr, 0, 16);
+                copy_16x8(ctx.ref_cb, ref_c_off, c_s, &mut edge.cb, 0, 16);
+            }
+            if (f & 3) == 0 {
+                let y16 = ya_s * 16;
+                let c8 = c_s * 8;
+                copy_16x16(ctx.ref_y, ref_y_off + y16, ya_s, dst.y, dst_y_off + y16, ya_s);
+                copy_16x16(
+                    ctx.ref_y,
+                    ref_y_off + y16 + 16,
+                    ya_s,
+                    dst.y,
+                    dst_y_off + y16 + 16,
+                    ya_s,
+                );
+                copy_16x8(ctx.ref_cr, ref_c_off + c8, c_s, dst.cr, dst_c_off + c8, c_s);
+                copy_16x8(ctx.ref_cb, ref_c_off + c8, c_s, dst.cb, dst_c_off + c8, c_s);
+            } else if (f & 1) == 0 {
+                copy_16x16(
+                    ctx.ref_y,
+                    ref_y_off + ya_s * 16 + 16,
+                    ya_s,
+                    &mut edge.y,
+                    0,
+                    16,
+                );
+                copy_16x8(ctx.ref_cr, ref_c_off + c_s * 8, c_s, &mut edge.cr, 0, 16);
+                copy_16x8(ctx.ref_cb, ref_c_off + c_s * 8, c_s, &mut edge.cb, 0, 16);
+            } else {
+                copy_16x16(ctx.ref_y, ref_y_off + 16, ya_s, &mut edge.y, 0, 16);
+                copy_16x8(ctx.ref_cr, ref_c_off, c_s, &mut edge.cr, 0, 16);
+                copy_16x8(ctx.ref_cb, ref_c_off, c_s, &mut edge.cb, 0, 16);
+            }
+            if ctx.alpha_coded {
+                if let (Some(da), Some(ra)) = (dst.a.as_deref_mut(), ctx.ref_a) {
+                    copy_skip_plane16(ra, ref_y_off, da, dst_y_off, ya_s, f, &mut edge.a);
+                }
+            }
+            if ctx.hdr_coded {
+                if let (Some(dh), Some(rh)) = (dst.h.as_deref_mut(), ctx.ref_h) {
+                    copy_skip_plane16(rh, ref_y_off, dh, dst_y_off, ya_s, f, &mut edge.h);
+                }
+            }
+            mv_cur[mx * 8..mx * 8 + 8].fill(0);
+        }
+        2 => {
+            // Inter MC-only (zero residual)
+            decode_mvs(bs, mv_cur, mv_above, mx, mb_flags);
+            let cmv = clamp_mvs(mv_cur, mx, x_px as i32, y_px as i32, ctx.w2, ctx.h2, mb_flags);
+            mc_only_plane16(ctx.ref_y, dst.y, dst_y_off, ya_s, &cmv, f, &mut edge.y);
+            mc_only_chroma(
+                ctx.ref_cr,
+                dst.cr,
+                ctx.ref_cb,
+                dst.cb,
+                dst_c_off,
+                c_s,
+                &cmv,
+                f,
+                &mut edge.cr,
+                &mut edge.cb,
+            );
+            if ctx.alpha_coded {
+                if let (Some(da), Some(ra)) = (dst.a.as_deref_mut(), ctx.ref_a) {
+                    mc_only_plane16(ra, da, dst_y_off, ya_s, &cmv, f, &mut edge.a);
+                }
+            }
+            if ctx.hdr_coded {
+                if let (Some(dh), Some(rh)) = (dst.h.as_deref_mut(), ctx.ref_h) {
+                    mc_only_plane16(rh, dh, dst_y_off, ya_s, &cmv, f, &mut edge.h);
+                }
+            }
+        }
+        3 => {
+            // Inter MC + residual
+            decode_mvs(bs, mv_cur, mv_above, mx, mb_flags);
+            let cmv = clamp_mvs(mv_cur, mx, x_px as i32, y_px as i32, ctx.w2, ctx.h2, mb_flags);
+            let q_val = (decode_qdelta(bs, q_cur[mx][1] as i32) & 0xff) as u32;
+            q_cur[mx][1] = q_val as u8;
+
+            decode_inter_plane16(
+                Some((dst.y, dst_y_off, ya_s)),
+                Some((ctx.ref_y, ya_s)),
+                bs,
+                plane_flags,
+                &cmv,
+                q_val,
+                &mut row_state.cbp_inter_y,
+                &mut edge.y,
+            );
+
+            if bs.read_bit() == 0 {
+                row_state.cbp_inter_cr = 0;
+                row_state.cbp_inter_cb = 0;
+                mc_only_chroma(
+                    ctx.ref_cr,
+                    dst.cr,
+                    ctx.ref_cb,
+                    dst.cb,
+                    dst_c_off,
+                    c_s,
+                    &cmv,
+                    f,
+                    &mut edge.cr,
+                    &mut edge.cb,
+                );
+            } else {
+                decode_inter_plane4(
+                    dst.cr,
+                    dst_c_off,
+                    c_s,
+                    ctx.ref_cr,
+                    c_s,
+                    bs,
+                    &cmv,
+                    plane_flags,
+                    q_val,
+                    &mut row_state.cbp_inter_cr,
+                    &mut edge.cr,
+                );
+                decode_inter_plane4(
+                    dst.cb,
+                    dst_c_off,
+                    c_s,
+                    ctx.ref_cb,
+                    c_s,
+                    bs,
+                    &cmv,
+                    plane_flags,
+                    q_val,
+                    &mut row_state.cbp_inter_cb,
+                    &mut edge.cb,
+                );
+            }
+
+            if ctx.alpha_coded {
+                let da_opt = dst.a.as_deref_mut().map(|b| (b, dst_y_off, ya_s));
+                let ra_opt = ctx.ref_a.map(|b| (b, ya_s));
+                decode_inter_plane16(
+                    da_opt,
+                    ra_opt,
+                    bs,
+                    plane_flags,
+                    &cmv,
+                    q_val,
+                    &mut row_state.cbp_inter_a,
+                    &mut edge.a,
+                );
+            }
+            if ctx.hdr_coded {
+                let dh_opt = dst.h.as_deref_mut().map(|b| (b, dst_y_off, ya_s));
+                let rh_opt = ctx.ref_h.map(|b| (b, ya_s));
+                decode_inter_plane16(
+                    dh_opt,
+                    rh_opt,
+                    bs,
+                    plane_flags,
+                    &cmv,
+                    q_val,
+                    &mut row_state.cbp_inter_h,
+                    &mut edge.h,
+                );
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    row_state.prev_intra = (cur_y_info[0] & 0x8000) != 0;
+    MbInfo {
+        y: cur_y_info,
+        cr: cur_cr_info,
+        cb: cur_cb_info,
+        a: cur_a_info,
+        h: cur_h_info,
+    }
+}
+
+struct SliceJob<'pkt, 'buf> {
+    plan: SlicePlan,
+    bs: BitReader<'pkt>,
+    dst: DstStripes<'buf>,
+    ws: &'buf mut SliceScratch,
+}
+
+#[inline]
+fn take_opt_stripe<'a>(opt: &mut Option<&'a mut [u8]>, len: usize) -> Option<&'a mut [u8]> {
+    let buf = opt.take()?;
+    let (head, tail) = buf.split_at_mut(len);
+    *opt = Some(tail);
+    Some(head)
+}
+
+#[inline]
+fn luma_above_from_row(row: &[[u16; 16]], mx: usize) -> [u16; 5] {
+    let left = if mx == 0 { 0 } else { row[mx - 1][15] };
+    let cur = &row[mx];
+    [left, cur[10], cur[11], cur[14], cur[15]]
+}
+
+#[inline]
+fn chroma_above_from_row(row: &[[u16; 4]], mx: usize) -> [u16; 3] {
+    let left = if mx == 0 { 0 } else { row[mx - 1][3] };
+    let cur = &row[mx];
+    [left, cur[2], cur[3]]
+}
+
+/// Pass 1 worker: decode one independent KB2 slice into its disjoint destination stripe and
+/// record per-MB filter info + MVs into `job.ws` for the whole-frame Pass 2 post-filter.
+fn decode_slice_pass1(mut job: SliceJob<'_, '_>, ctx: &FrameDecodeCtx<'_>) {
+    let mb_cols = ctx.mb_cols;
+    let row_mv_len = mb_cols * 8;
+    let mut edge = EdgeScratch::new();
+    let mut cur_is_a = true;
+    let mut row_flags_state =
+        slice_init_flags(job.plan.row_start, ctx.row_skip, ctx.base_flags, ctx.is_keyframe);
+    let mut y_px = job.plan.row_start;
+    let mut empty_mv_cur: [i32; 0] = [];
+
+    for local_my in 0..job.plan.mb_rows {
+        let local_y_px = y_px - job.plan.row_start;
+        let row_flags = step_row_flags(&mut row_flags_state, ctx.row_skip, y_px, ctx.ya_h);
+
+        if ctx.const_alpha {
+            fill_const_alpha_row(
+                job.dst.a.as_deref_mut(),
+                local_y_px,
+                ctx.ya_w,
+                ctx.ya_s,
+                row_flags,
+                ctx.const_alpha_val,
+            );
+        }
+
+        let (q_cur, q_above) = if cur_is_a {
+            (&mut job.ws.q_row_a[..], &job.ws.q_row_b[..])
+        } else {
+            (&mut job.ws.q_row_b[..], &job.ws.q_row_a[..])
+        };
+        if (row_flags & 0x88) == 0 {
+            q_cur[0] = q_above[0];
+        } else {
+            q_cur[0] = [16, 16];
+        }
+
+        let (mv_cur, mv_above): (&mut [i32], &[i32]) = if ctx.is_keyframe {
+            (&mut empty_mv_cur[..], &[])
+        } else {
+            let (prev_all, cur_rest) = job.ws.mv_rows.split_at_mut(local_my * row_mv_len);
+            let ab = if local_my == 0 {
+                &[]
+            } else {
+                &prev_all[(local_my - 1) * row_mv_len..]
+            };
+            (&mut cur_rest[..row_mv_len], ab)
+        };
+
+        let mb_base = local_my * mb_cols;
+        let (y_prev_all, y_cur_rest) = job.ws.y_info.split_at_mut(mb_base);
+        let (cr_prev_all, cr_cur_rest) = job.ws.cr_info.split_at_mut(mb_base);
+        let (cb_prev_all, cb_cur_rest) = job.ws.cb_info.split_at_mut(mb_base);
+        let y_prev = if local_my == 0 {
+            &y_prev_all[..0]
+        } else {
+            &y_prev_all[mb_base - mb_cols..]
+        };
+        let cr_prev = if local_my == 0 {
+            &cr_prev_all[..0]
+        } else {
+            &cr_prev_all[mb_base - mb_cols..]
+        };
+        let cb_prev = if local_my == 0 {
+            &cb_prev_all[..0]
+        } else {
+            &cb_prev_all[mb_base - mb_cols..]
+        };
+        let y_cur = &mut y_cur_rest[..mb_cols];
+        let cr_cur = &mut cr_cur_rest[..mb_cols];
+        let cb_cur = &mut cb_cur_rest[..mb_cols];
+
+        let (a_prev, a_cur) = if ctx.alpha_coded {
+            let (p, c) = job.ws.a_info.split_at_mut(mb_base);
+            let prev = if local_my == 0 {
+                &p[..0]
+            } else {
+                &p[mb_base - mb_cols..]
+            };
+            (prev, &mut c[..mb_cols])
+        } else {
+            let (p, c) = job.ws.a_info.split_at_mut(0);
+            (&*p, &mut c[..0])
+        };
+        let (h_prev, h_cur) = if ctx.hdr_coded {
+            let (p, c) = job.ws.h_info.split_at_mut(mb_base);
+            let prev = if local_my == 0 {
+                &p[..0]
+            } else {
+                &p[mb_base - mb_cols..]
+            };
+            (prev, &mut c[..mb_cols])
+        } else {
+            let (p, c) = job.ws.h_info.split_at_mut(0);
+            (&*p, &mut c[..0])
+        };
+
+        let mut row_state = MbRowState::new();
+        let mut col_carry = 0u32;
+
+        for mx in 0..mb_cols {
+            let (f, mb_flags) = compute_mb_flags(col_carry, row_flags, ctx.col_skip, mx, mb_cols);
+            col_carry = mb_flags;
+
+            let info = decode_macroblock(
+                ctx,
+                &mut job.bs,
+                &mut job.dst,
+                &mut row_state,
+                &mut edge,
+                mv_cur,
+                mv_above,
+                q_cur,
+                mx,
+                y_px,
+                local_y_px,
+                f,
+                mb_flags,
+                || AboveRowInfo {
+                    y: luma_above_from_row(y_prev, mx),
+                    a: if ctx.alpha_coded {
+                        luma_above_from_row(a_prev, mx)
+                    } else {
+                        [0; 5]
+                    },
+                    h: if ctx.hdr_coded {
+                        luma_above_from_row(h_prev, mx)
+                    } else {
+                        [0; 5]
+                    },
+                    cr: chroma_above_from_row(cr_prev, mx),
+                    cb: chroma_above_from_row(cb_prev, mx),
+                },
+            );
+
+            y_cur[mx] = info.y;
+            cr_cur[mx] = info.cr;
+            cb_cur[mx] = info.cb;
+            if ctx.alpha_coded {
+                a_cur[mx] = info.a;
+            }
+            if ctx.hdr_coded {
+                h_cur[mx] = info.h;
+            }
+
+            if mx + 1 < mb_cols {
+                if (mb_flags & 0x88) == 0 {
+                    q_cur[mx + 1][0] =
+                        median3_u8(q_above[mx][0], q_above[mx + 1][0], q_cur[mx][0]);
+                    q_cur[mx + 1][1] =
+                        median3_u8(q_above[mx][1], q_above[mx + 1][1], q_cur[mx][1]);
+                } else {
+                    q_cur[mx + 1] = q_cur[mx];
+                }
+            }
+        }
+
+        cur_is_a = !cur_is_a;
+        row_flags_state = ((row_flags & 4) << 2) | (row_flags & 0xffff_fe60);
+        y_px += 32;
+    }
+
+    job.bs.align_u32();
+    job.ws.end_pos = job.bs.byte_pos();
 }
 
 thread_local! {
@@ -2973,6 +3917,12 @@ pub fn decode_frame(
 
 /// Decode one complete Bink 2 (`KB2f`..`KB2n`, integer path) video packet into `planes`,
 /// reusing caller-supplied `scratch` buffers.
+///
+/// Multi-slice packets with strictly valid, 4-byte-aligned slice offset tables and independent
+/// row partitions are decoded concurrently across disjoint destination row stripes (Pass 1)
+/// followed by a bit-exact full-frame post-filter sweep (Pass 2). Single-slice packets (and
+/// degenerate slice layouts with only one active slice, non-monotonic ends, or unaligned
+/// interior slice boundaries) stay on the zero-overhead single-pass sequential path.
 pub fn decode_frame_with_scratch(
     packet: &[u8],
     slices: &SliceInfo,
@@ -2981,6 +3931,34 @@ pub fn decode_frame_with_scratch(
     has_hdr: bool,
     planes: &mut FramePlanes,
     scratch: &mut DecodeScratch,
+) -> Result<(), &'static str> {
+    let max_threads = if slices.num_slices >= 2 {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    } else {
+        1
+    };
+    decode_frame_with_scratch_inner(
+        packet,
+        slices,
+        is_keyframe,
+        has_alpha,
+        has_hdr,
+        planes,
+        scratch,
+        max_threads,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_frame_with_scratch_inner(
+    packet: &[u8],
+    slices: &SliceInfo,
+    is_keyframe: bool,
+    has_alpha: bool,
+    has_hdr: bool,
+    planes: &mut FramePlanes,
+    scratch: &mut DecodeScratch,
+    max_threads: usize,
 ) -> Result<(), &'static str> {
     if packet.len() < 8 {
         return Err("bink2 packet too short");
@@ -2998,10 +3976,6 @@ pub fn decode_frame_with_scratch(
         return Err("bink2 invalid plane dimensions");
     }
 
-    let mb_cols = ya_w >> 5;
-    let w2 = (ya_w * 2) as i32;
-    let h2 = (ya_h * 2) as i32;
-
     let mut alpha_coded = has_alpha && planes.dst_a.is_some();
     let const_alpha = (frame_flags & 0x80000) != 0;
     let const_alpha_val = (frame_flags >> 24) as u8;
@@ -3013,20 +3987,157 @@ pub fn decode_frame_with_scratch(
     }
     let hdr_coded = has_hdr && planes.dst_h.is_some();
 
-    let hdr_offset = if slices.num_slices < 3 {
-        8usize
-    } else {
-        (slices.num_slices as usize) * 4
-    };
+    let c_w = ya_w >> 1;
+    let c_h = ya_h >> 1;
+    let ya_bytes = ya_h.checked_mul(ya_s).ok_or("bink2 plane size overflow")?;
+    let c_bytes = c_h.checked_mul(c_s).ok_or("bink2 plane size overflow")?;
+    if ya_s < ya_w
+        || c_s < c_w
+        || planes.dst_y.len() < ya_bytes
+        || planes.dst_cr.len() < c_bytes
+        || planes.dst_cb.len() < c_bytes
+        || planes.dst_a.as_ref().is_some_and(|b| b.len() < ya_bytes)
+        || planes.dst_h.as_ref().is_some_and(|b| b.len() < ya_bytes)
+        || (!is_keyframe
+            && (planes.ref_y.len() < ya_bytes
+                || planes.ref_cr.len() < c_bytes
+                || planes.ref_cb.len() < c_bytes
+                || (alpha_coded && planes.ref_a.as_ref().is_some_and(|b| b.len() < ya_bytes))
+                || (hdr_coded && planes.ref_h.as_ref().is_some_and(|b| b.len() < ya_bytes))))
+    {
+        return Err("bink2 plane buffer too small");
+    }
+
+    let num_slices = slices.num_slices as usize;
+    if num_slices == 0 || num_slices > slices.slice_ends.len() {
+        return Err("bink2 invalid slice count");
+    }
+
+    let hdr_offset = if num_slices < 3 { 8usize } else { num_slices * 4 };
     if hdr_offset > packet.len() {
         return Err("bink2 slice header truncated");
     }
 
+    let ya_h_pad32 = (ya_h + 31) & !31;
+    let mut plans = [SlicePlan::default(); MAX_SLICES];
+    let mut y_cursor = 0usize;
+    let mut active_slices = 0usize;
+    let mut last_non_empty = 0usize;
+    let mut interior_aligned = true;
+    let mut monotonic_ends = true;
+    let mut prev_raw_end = 0usize;
+    for (k, plan) in plans.iter_mut().take(num_slices).enumerate() {
+        let slice_end = slices.slice_ends[k] as usize;
+        if k > 0 && slice_end < prev_raw_end {
+            monotonic_ends = false;
+        }
+        prev_raw_end = slice_end;
+        let mb_rows = slice_end.saturating_sub(y_cursor).div_ceil(32);
+        let row_end = y_cursor + mb_rows * 32;
+        if row_end > ya_h_pad32 {
+            return Err("bink2 slice end exceeds frame height");
+        }
+        if k + 1 < num_slices && (slice_end & 31) != 0 {
+            interior_aligned = false;
+        }
+        *plan = SlicePlan {
+            row_start: y_cursor,
+            row_end,
+            mb_rows,
+            px_start: y_cursor.min(ya_h),
+            px_end: row_end.min(ya_h),
+            byte_start: 0,
+            byte_end: packet.len(),
+            check_end: false,
+        };
+        if mb_rows > 0 {
+            active_slices += 1;
+            last_non_empty = k;
+        }
+        y_cursor = row_end;
+    }
+
+    let mb_cols = ya_w >> 5;
+    let w2 = (ya_w * 2) as i32;
+    let h2 = (ya_h * 2) as i32;
+
     let mut bs = BitReader::new(packet, hdr_offset);
+
+    // Decode whole-frame deblock skip bitmaps before branching so `min_slice1_off` reflects
+    // any bytes consumed ahead of slice 0's payload.
+    scratch.prepare_bitmaps(ya_w, ya_h);
+    if (frame_flags & 0x10000) != 0 {
+        if (frame_flags & 0x8000) == 0 && (ya_h >> 3) > 1 {
+            decode_rle_bitmap(&mut scratch.row_skip, 1, &mut bs, ((ya_h >> 3) - 1) as u32);
+        }
+        if (frame_flags & 0x4000) == 0 && (ya_w >> 3) > 1 {
+            decode_rle_bitmap(&mut scratch.col_skip, 1, &mut bs, ((ya_w >> 3) - 1) as u32);
+        }
+    }
+
+    // KB2 multi-slice packets store `num_slices - 1` 4-byte-aligned absolute byte offsets
+    // (relative to `packet[0]`) at `packet[4..hdr_offset]`, matching `bs.align_u32(); bs.byte_pos()`
+    // at the end of each slice. Validate strictly whenever 2+ slices have MB rows.
+    let mut slice_offsets_valid = false;
+    if num_slices >= 2 && active_slices >= 2 {
+        let min_slice1_off = bs.byte_pos();
+        let has_partial_bitmap_word = bs.has_partial_word();
+        if min_slice1_off > packet.len() {
+            return Err("bink2 slice header truncated");
+        }
+        let mut prev = min_slice1_off;
+        plans[0].byte_start = hdr_offset;
+        for k in 1..num_slices {
+            let off_pos = 4 + (k - 1) * 4;
+            let start = u32::from_le_bytes([
+                packet[off_pos],
+                packet[off_pos + 1],
+                packet[off_pos + 2],
+                packet[off_pos + 3],
+            ]) as usize;
+            if start > packet.len() {
+                return Err("bink2 slice offset out of bounds");
+            }
+            if (start & 3) != 0 || start < hdr_offset || start < min_slice1_off || start < prev {
+                return Err("bink2 invalid slice offset");
+            }
+            if plans[k - 1].mb_rows == 0 {
+                if start != prev {
+                    return Err("bink2 invalid slice offset");
+                }
+            } else if (k > 1 || !has_partial_bitmap_word) && start == prev {
+                return Err("bink2 slice payload truncated");
+            }
+            plans[k - 1].byte_end = start;
+            plans[k - 1].check_end = true;
+            plans[k].byte_start = start;
+            prev = start;
+        }
+        plans[num_slices - 1].byte_end = packet.len();
+        plans[num_slices - 1].check_end = false;
+        if plans[last_non_empty].byte_start >= plans[last_non_empty].byte_end
+            && !(last_non_empty == 0 && has_partial_bitmap_word)
+        {
+            return Err("bink2 slice payload truncated");
+        }
+        slice_offsets_valid = true;
+    }
+
+    let thresh = ((frame_flags & 0xff) << 3) as i16;
+    let base_flags = frame_flags & 0x2e000;
+    let num_threads = max_threads.min(active_slices);
+    let use_parallel =
+        slice_offsets_valid && monotonic_ends && interior_aligned && active_slices >= 2 && num_threads >= 2;
 
     // `postfilter_mb` indexes `a_ab*`/`h_ab*` whenever `planes.dst_a`/`dst_h` is `Some`
     // (including `const_alpha` frames), and skips them completely when `None`.
-    scratch.prepare(ya_w, ya_h, planes.dst_a.is_some(), planes.dst_h.is_some());
+    scratch.prepare_postfilter(ya_w, planes.dst_a.is_some(), planes.dst_h.is_some());
+    if !use_parallel {
+        scratch.prepare_seq_rows(ya_w);
+    } else if scratch.workers.len() < num_slices {
+        scratch.workers.resize_with(num_slices, SliceScratch::default);
+    }
+
     let DecodeScratch {
         row_skip,
         col_skip,
@@ -3044,78 +4155,222 @@ pub fn decode_frame_with_scratch(
         cr_ab1,
         cb_ab2,
         cb_ab1,
+        workers,
     } = scratch;
 
-    if (frame_flags & 0x10000) != 0 {
-        if (frame_flags & 0x8000) == 0 && (ya_h >> 3) > 1 {
-            decode_rle_bitmap(row_skip, 1, &mut bs, ((ya_h >> 3) - 1) as u32);
-        }
-        if (frame_flags & 0x4000) == 0 && (ya_w >> 3) > 1 {
-            decode_rle_bitmap(col_skip, 1, &mut bs, ((ya_w >> 3) - 1) as u32);
-        }
-    }
+    let ctx = FrameDecodeCtx {
+        ya_w,
+        ya_h,
+        ya_s,
+        c_s,
+        mb_cols,
+        w2,
+        h2,
+        frame_flags,
+        base_flags,
+        is_keyframe,
+        alpha_coded,
+        const_alpha,
+        const_alpha_val,
+        hdr_coded,
+        row_skip,
+        col_skip,
+        ref_y: planes.ref_y,
+        ref_cr: planes.ref_cr,
+        ref_cb: planes.ref_cb,
+        ref_a: planes.ref_a,
+        ref_h: planes.ref_h,
+    };
 
-    let thresh = ((frame_flags & 0xff) << 3) as i16;
-    let base_flags = frame_flags & 0x2e000;
-    let mut cur_is_a = true;
+    if use_parallel {
+        // Pass 1: decode disjoint slice row stripes concurrently.
+        {
+            let mut rem_y = &mut *planes.dst_y;
+            let mut rem_cr = &mut *planes.dst_cr;
+            let mut rem_cb = &mut *planes.dst_cb;
+            let mut rem_a = if alpha_coded || const_alpha {
+                planes.dst_a.as_deref_mut()
+            } else {
+                None
+            };
+            let mut rem_h = if hdr_coded {
+                planes.dst_h.as_deref_mut()
+            } else {
+                None
+            };
+            let mut rem_workers = &mut workers[..num_slices];
+            let mut jobs: [Option<SliceJob<'_, '_>>; MAX_SLICES] = [const { None }; MAX_SLICES];
+            let mut job_count = 0usize;
 
-    let mut pf = PostFilterState::new();
-    let mut scratch_y = [0u8; 256];
-    let mut scratch_a = [0u8; 256];
-    let mut scratch_h = [0u8; 256];
-    let mut scratch_cr = [0u8; 128];
-    let mut scratch_cb = [0u8; 128];
-
-    let mut cur_slice = 0usize;
-    let mut y_px = 0usize;
-    let mut row_carry = 0u32;
-
-    while cur_slice < slices.num_slices as usize {
-        let slice_end = slices.slice_ends[cur_slice] as usize;
-        let mut slice_flags = if y_px == 0 {
-            0x80u32
-        } else {
-            let prev_y = y_px - 32;
-            let nib = (row_skip[prev_y >> 6] >> (((prev_y >> 3) & 4) as u32)) as u32;
-            row_carry | (nib << 28) | 8
-        };
-        slice_flags |= base_flags;
-        if is_keyframe {
-            slice_flags |= 0x10000;
-        }
-
-        let mut row_flags_state = slice_flags;
-
-        while y_px < slice_end {
-            let nib = (row_skip[y_px >> 6] >> (((y_px >> 3) & 4) as u32)) as u32;
-            row_flags_state = (nib << 28)
-                | ((row_flags_state >> 4) & 0x0c00_0000)
-                | (row_flags_state & 0x03ff_ffff);
-            let mut row_flags = row_flags_state;
-            let next_y = y_px + 32;
-            if ya_h <= next_y {
-                row_flags |= 0x100;
-                if ya_h < next_y {
-                    row_flags |= 0x101;
+            for (k, &plan) in plans.iter().take(num_slices).enumerate() {
+                let (ws, rest_workers) = rem_workers.split_first_mut().unwrap();
+                rem_workers = rest_workers;
+                if plan.mb_rows == 0 {
+                    continue;
                 }
+                ws.prepare(mb_cols, plan.mb_rows, is_keyframe, alpha_coded, hdr_coded);
+                let ya_stripe_bytes = (plan.px_end - plan.px_start) * ya_s;
+                let c_stripe_bytes = ((plan.px_end - plan.px_start) >> 1) * c_s;
+                let (dst_y, next_y) = rem_y.split_at_mut(ya_stripe_bytes);
+                rem_y = next_y;
+                let (dst_cr, next_cr) = rem_cr.split_at_mut(c_stripe_bytes);
+                rem_cr = next_cr;
+                let (dst_cb, next_cb) = rem_cb.split_at_mut(c_stripe_bytes);
+                rem_cb = next_cb;
+                let dst_a = take_opt_stripe(&mut rem_a, ya_stripe_bytes);
+                let dst_h = take_opt_stripe(&mut rem_h, ya_stripe_bytes);
+                let slice_bs = if k == 0 {
+                    bs.truncated_to(packet, plan.byte_end)
+                } else {
+                    BitReader::new(&packet[..plan.byte_end], plan.byte_start)
+                };
+                jobs[job_count] = Some(SliceJob {
+                    plan,
+                    bs: slice_bs,
+                    dst: DstStripes {
+                        y: dst_y,
+                        cr: dst_cr,
+                        cb: dst_cb,
+                        a: dst_a,
+                        h: dst_h,
+                    },
+                    ws,
+                });
+                job_count += 1;
             }
 
-            // Fill constant alpha row if flagged
-            if const_alpha {
-                if let Some(ref mut dst_a) = planes.dst_a {
-                    if (row_flags & 4) == 0 {
-                        for r in 0..16 {
-                            let off = (y_px + r) * ya_s;
-                            dst_a[off..off + ya_w].fill(const_alpha_val);
-                        }
-                    }
-                    if (row_flags & 3) == 0 {
-                        for r in 16..32 {
-                            let off = (y_px + r) * ya_s;
-                            dst_a[off..off + ya_w].fill(const_alpha_val);
-                        }
-                    }
+            let queue = std::sync::Mutex::new(jobs[..job_count].iter_mut());
+            let ctx_ref = &ctx;
+            let run_worker = || loop {
+                let next = {
+                    let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.next().and_then(Option::take)
+                };
+                let Some(job) = next else { break };
+                decode_slice_pass1(job, ctx_ref);
+            };
+            std::thread::scope(|s| {
+                for _ in 1..num_threads {
+                    s.spawn(run_worker);
                 }
+                run_worker();
+            });
+        }
+
+        for (k, &plan) in plans.iter().take(num_slices).enumerate() {
+            if plan.mb_rows > 0 && plan.check_end {
+                let actual = workers[k].end_pos;
+                if actual != plan.byte_end {
+                    log::warn!(
+                        "bink2: slice {} pos={actual:#x}, header_val={:#x} (pkt_len={:#x})",
+                        k + 1,
+                        plan.byte_end,
+                        packet.len()
+                    );
+                    return Err("bink2 slice offset mismatch");
+                }
+            }
+        }
+
+        // Pass 2: run `postfilter_mb` across the full frame in exact raster order so
+        // horizontal/vertical deblocking, delayed `y - 8` DC smoothing, and cross-slice
+        // `*_ab1`/`*_ab2` and `mv_above` propagation match the single-pass decoder bit-for-bit.
+        let mut pf = PostFilterState::new();
+        let zero_info16 = [0u16; 16];
+        let row_mv_len = mb_cols * 8;
+        let mut prev_mv_row: &[i32] = &[];
+
+        for (k, &plan) in plans.iter().take(num_slices).enumerate() {
+            if plan.mb_rows == 0 {
+                continue;
+            }
+            let ws = &workers[k];
+            let mut row_flags_state =
+                slice_init_flags(plan.row_start, row_skip, base_flags, is_keyframe);
+            let mut y_px = plan.row_start;
+            for local_my in 0..plan.mb_rows {
+                let row_flags = step_row_flags(&mut row_flags_state, row_skip, y_px, ya_h);
+                let row_mb_base = local_my * mb_cols;
+                let mv_cur: &[i32] = if is_keyframe {
+                    &[]
+                } else {
+                    &ws.mv_rows[local_my * row_mv_len..(local_my + 1) * row_mv_len]
+                };
+                let mv_above: &[i32] = if is_keyframe || y_px == 0 {
+                    &[]
+                } else if local_my > 0 {
+                    &ws.mv_rows[(local_my - 1) * row_mv_len..local_my * row_mv_len]
+                } else {
+                    prev_mv_row
+                };
+
+                let mut col_carry = 0u32;
+                for mx in 0..mb_cols {
+                    let (_, mb_flags) = compute_mb_flags(col_carry, row_flags, col_skip, mx, mb_cols);
+                    col_carry = mb_flags;
+                    let idx = row_mb_base + mx;
+                    let cur_a_info = if alpha_coded { &ws.a_info[idx] } else { &zero_info16 };
+                    let cur_h_info = if hdr_coded { &ws.h_info[idx] } else { &zero_info16 };
+
+                    postfilter_mb(
+                        &mut pf,
+                        y_ab2,
+                        y_ab1,
+                        a_ab2,
+                        a_ab1,
+                        h_ab2,
+                        h_ab1,
+                        cr_ab2,
+                        cr_ab1,
+                        cb_ab2,
+                        cb_ab1,
+                        &ws.y_info[idx],
+                        &ws.cr_info[idx],
+                        &ws.cb_info[idx],
+                        cur_a_info,
+                        cur_h_info,
+                        mb_flags,
+                        planes,
+                        mx,
+                        y_px,
+                        mv_cur,
+                        mv_above,
+                        thresh,
+                    );
+                }
+
+                if !is_keyframe {
+                    prev_mv_row = mv_cur;
+                }
+                row_flags_state = ((row_flags & 4) << 2) | (row_flags & 0xffff_fe60);
+                y_px += 32;
+            }
+        }
+
+        return Ok(());
+    }
+
+    // Single-pass sequential path (single-slice, single-thread, or non-parallelizable layout).
+    let mut cur_is_a = true;
+    let mut pf = PostFilterState::new();
+    let mut edge = EdgeScratch::new();
+    let mut y_px = 0usize;
+
+    for (cur_slice, &plan) in plans.iter().take(num_slices).enumerate() {
+        let mut row_flags_state = slice_init_flags(y_px, row_skip, base_flags, is_keyframe);
+
+        while y_px < plan.row_end {
+            let row_flags = step_row_flags(&mut row_flags_state, row_skip, y_px, ya_h);
+
+            if const_alpha {
+                fill_const_alpha_row(
+                    planes.dst_a.as_deref_mut(),
+                    y_px,
+                    ya_w,
+                    ya_s,
+                    row_flags,
+                    const_alpha_val,
+                );
             }
 
             // Split current/above MV and Q rows cleanly
@@ -3131,472 +4386,74 @@ pub fn decode_frame_with_scratch(
                 q_cur[0] = [16, 16];
             }
 
-            let mut mtf = [2u8, 3, 1, 0];
-            let mut cbp_intra_y = 0u32;
-            let mut cbp_intra_cr = 0u32;
-            let mut cbp_intra_cb = 0u32;
-            let mut cbp_intra_a = 0u32;
-            let mut cbp_intra_h = 0u32;
-            let mut cbp_inter_y = 0u32;
-            let mut cbp_inter_cr = 0u32;
-            let mut cbp_inter_cb = 0u32;
-            let mut cbp_inter_a = 0u32;
-            let mut cbp_inter_h = 0u32;
-
-            let mut dc_y = [0i32; 16];
-            let mut dc_a = [0i32; 16];
-            let mut dc_h = [0i32; 16];
-            let mut dc_cr = [0i32; 4];
-            let mut dc_cb = [0i32; 4];
-
+            let mut row_state = MbRowState::new();
             let mut col_carry = 0u32;
 
             for mx in 0..mb_cols {
-                let x_px = mx * 32;
-                let mut f = (col_carry & 0x03fc_0000) | row_flags;
-                if mx == 0 {
-                    f |= 0x20;
-                }
-                if mx + 1 >= mb_cols {
-                    f |= 0x40;
-                }
-                if mx == 1 {
-                    f |= 0x200;
-                }
-                let cnib = ((col_skip[x_px >> 6] >> (((x_px >> 3) & 4) as u32)) & 0xf) as u32;
-                let mb_flags = (cnib << 22) | ((f >> 4) & 0x003c_0000) | (f & 0xfc03_ffff);
+                let (f, mb_flags) = compute_mb_flags(col_carry, row_flags, col_skip, mx, mb_cols);
                 col_carry = mb_flags;
 
-                let plane_flags = (f & 0x3ffff) | (frame_flags & 0x40000);
-                let y_off = y_px * ya_s + x_px;
-                let c_off = (y_px >> 1) * c_s + (x_px >> 1);
-
-                let mode = if is_keyframe {
-                    0u8
-                } else {
-                    decode_mode_mtf(&mut bs, &mut mtf)
-                };
-
-                let mut cur_y_info = [0u16; 16];
-                let mut cur_cr_info = [0u16; 4];
-                let mut cur_cb_info = [0u16; 4];
-                let mut cur_a_info = [0u16; 16];
-                let mut cur_h_info = [0u16; 16];
-
-                match mode {
-                    0 => {
-                        // Intra MB
-                        let mut above_y = [0i32; 8];
-                        let mut above_a = [0i32; 8];
-                        let mut above_h = [0i32; 8];
-                        let mut above_cr = [0i32; 4];
-                        let mut above_cb = [0i32; 4];
-
-                        if (f & 0x88) == 0 {
+                let info = {
+                    let mut dst = DstStripes {
+                        y: planes.dst_y,
+                        cr: planes.dst_cr,
+                        cb: planes.dst_cb,
+                        a: planes.dst_a.as_deref_mut(),
+                        h: planes.dst_h.as_deref_mut(),
+                    };
+                    decode_macroblock(
+                        &ctx,
+                        &mut bs,
+                        &mut dst,
+                        &mut row_state,
+                        &mut edge,
+                        mv_cur,
+                        mv_above,
+                        q_cur,
+                        mx,
+                        y_px,
+                        y_px,
+                        f,
+                        mb_flags,
+                        || {
                             let ya_idx = mx * 4;
                             let c_idx = mx * 2;
-                            // Sign-extend 12-bit DCs from above row info (`180022c20`)
-                            above_y[3] = ((y_ab1[ya_idx] << 4) as i16 >> 4) as i32;
-                            for k in 0..4 {
-                                above_y[4 + k] = ((y_ab1[ya_idx + 1 + k] << 4) as i16 >> 4) as i32;
+                            AboveRowInfo {
+                                y: [
+                                    y_ab1[ya_idx],
+                                    y_ab1[ya_idx + 1],
+                                    y_ab1[ya_idx + 2],
+                                    y_ab1[ya_idx + 3],
+                                    y_ab1[ya_idx + 4],
+                                ],
+                                a: if alpha_coded {
+                                    [
+                                        a_ab1[ya_idx],
+                                        a_ab1[ya_idx + 1],
+                                        a_ab1[ya_idx + 2],
+                                        a_ab1[ya_idx + 3],
+                                        a_ab1[ya_idx + 4],
+                                    ]
+                                } else {
+                                    [0; 5]
+                                },
+                                h: if hdr_coded {
+                                    [
+                                        h_ab1[ya_idx],
+                                        h_ab1[ya_idx + 1],
+                                        h_ab1[ya_idx + 2],
+                                        h_ab1[ya_idx + 3],
+                                        h_ab1[ya_idx + 4],
+                                    ]
+                                } else {
+                                    [0; 5]
+                                },
+                                cr: [cr_ab1[c_idx], cr_ab1[c_idx + 1], cr_ab1[c_idx + 2]],
+                                cb: [cb_ab1[c_idx], cb_ab1[c_idx + 1], cb_ab1[c_idx + 2]],
                             }
-                            above_cr[1] = ((cr_ab1[c_idx] << 4) as i16 >> 4) as i32;
-                            above_cr[2] = ((cr_ab1[c_idx + 1] << 4) as i16 >> 4) as i32;
-                            above_cr[3] = ((cr_ab1[c_idx + 2] << 4) as i16 >> 4) as i32;
-                            above_cb[1] = ((cb_ab1[c_idx] << 4) as i16 >> 4) as i32;
-                            above_cb[2] = ((cb_ab1[c_idx + 1] << 4) as i16 >> 4) as i32;
-                            above_cb[3] = ((cb_ab1[c_idx + 2] << 4) as i16 >> 4) as i32;
-                            if alpha_coded {
-                                above_a[3] = ((a_ab1[ya_idx] << 4) as i16 >> 4) as i32;
-                                for k in 0..4 {
-                                    above_a[4 + k] = ((a_ab1[ya_idx + 1 + k] << 4) as i16 >> 4) as i32;
-                                }
-                            }
-                            if hdr_coded {
-                                above_h[3] = ((h_ab1[ya_idx] << 4) as i16 >> 4) as i32;
-                                for k in 0..4 {
-                                    above_h[4 + k] = ((h_ab1[ya_idx + 1 + k] << 4) as i16 >> 4) as i32;
-                                }
-                            }
-
-                            let ya8 = ya_s * 8;
-                            let c8 = c_s * 8;
-                            if (y_ab1[ya_idx] & 0x8000) == 0 && (mb_flags & 0x20) == 0 {
-                                above_y[3] = avg_8x8_pavgb(planes.dst_y, y_off - ya8 - 8, ya_s);
-                                above_cr[1] = avg_8x8_pavgb(planes.dst_cr, c_off - c8 - 8, c_s);
-                                above_cb[1] = avg_8x8_pavgb(planes.dst_cb, c_off - c8 - 8, c_s);
-                                if alpha_coded {
-                                    if let Some(ref buf) = planes.dst_a {
-                                        above_a[3] = avg_8x8_pavgb(buf, y_off - ya8 - 8, ya_s);
-                                    }
-                                }
-                                if hdr_coded {
-                                    if let Some(ref buf) = planes.dst_h {
-                                        above_h[3] = avg_8x8_pavgb(buf, y_off - ya8 - 8, ya_s);
-                                    }
-                                }
-                            }
-                            if (y_ab1[ya_idx + 1] & 0x8000) == 0 {
-                                let av_y = avg_32x8_pavgb(planes.dst_y, y_off - ya8, ya_s);
-                                above_y[4..8].copy_from_slice(&av_y);
-                                let av_cr = avg_16x8_pavgb(planes.dst_cr, c_off - c8, c_s);
-                                above_cr[2..4].copy_from_slice(&av_cr);
-                                let av_cb = avg_16x8_pavgb(planes.dst_cb, c_off - c8, c_s);
-                                above_cb[2..4].copy_from_slice(&av_cb);
-                                if alpha_coded {
-                                    if let Some(ref buf) = planes.dst_a {
-                                        let av_a = avg_32x8_pavgb(buf, y_off - ya8, ya_s);
-                                        above_a[4..8].copy_from_slice(&av_a);
-                                    }
-                                }
-                                if hdr_coded {
-                                    if let Some(ref buf) = planes.dst_h {
-                                        let av_h = avg_32x8_pavgb(buf, y_off - ya8, ya_s);
-                                        above_h[4..8].copy_from_slice(&av_h);
-                                    }
-                                }
-                            }
-                        }
-
-                        // If previous MB on this row was Inter, derive left-edge DCs via pavgb averages
-                        if mx > 0 && (pf.y_win[0][5] & 0x8000) == 0 {
-                            let use_top_scratch = (f & 4) != 0;
-                            let use_bot_scratch = !use_top_scratch && (f & 3) != 0;
-                            if use_top_scratch {
-                                dc_y[5] = avg_8x8_pavgb(&scratch_y, 8, 16);
-                                dc_y[7] = avg_8x8_pavgb(&scratch_y, 8 + 128, 16);
-                                dc_cr[1] = avg_8x8_pavgb(&scratch_cr, 8, 16);
-                                dc_cb[1] = avg_8x8_pavgb(&scratch_cb, 8, 16);
-                                if alpha_coded {
-                                    dc_a[5] = avg_8x8_pavgb(&scratch_a, 8, 16);
-                                    dc_a[7] = avg_8x8_pavgb(&scratch_a, 8 + 128, 16);
-                                }
-                                if hdr_coded {
-                                    dc_h[5] = avg_8x8_pavgb(&scratch_h, 8, 16);
-                                    dc_h[7] = avg_8x8_pavgb(&scratch_h, 8 + 128, 16);
-                                }
-                            } else {
-                                dc_y[5] = avg_8x8_pavgb(planes.dst_y, y_off - 8, ya_s);
-                                dc_y[7] = avg_8x8_pavgb(planes.dst_y, y_off + ya_s * 8 - 8, ya_s);
-                                dc_cr[1] = avg_8x8_pavgb(planes.dst_cr, c_off - 8, c_s);
-                                dc_cb[1] = avg_8x8_pavgb(planes.dst_cb, c_off - 8, c_s);
-                                if alpha_coded {
-                                    if let Some(ref buf) = planes.dst_a {
-                                        dc_a[5] = avg_8x8_pavgb(buf, y_off - 8, ya_s);
-                                        dc_a[7] = avg_8x8_pavgb(buf, y_off + ya_s * 8 - 8, ya_s);
-                                    }
-                                }
-                                if hdr_coded {
-                                    if let Some(ref buf) = planes.dst_h {
-                                        dc_h[5] = avg_8x8_pavgb(buf, y_off - 8, ya_s);
-                                        dc_h[7] = avg_8x8_pavgb(buf, y_off + ya_s * 8 - 8, ya_s);
-                                    }
-                                }
-                            }
-
-                            if use_bot_scratch {
-                                dc_y[13] = avg_8x8_pavgb(&scratch_y, 8, 16);
-                                dc_y[15] = avg_8x8_pavgb(&scratch_y, 8 + 128, 16);
-                                dc_cr[3] = avg_8x8_pavgb(&scratch_cr, 8, 16);
-                                dc_cb[3] = avg_8x8_pavgb(&scratch_cb, 8, 16);
-                                if alpha_coded {
-                                    dc_a[13] = avg_8x8_pavgb(&scratch_a, 8, 16);
-                                    dc_a[15] = avg_8x8_pavgb(&scratch_a, 8 + 128, 16);
-                                }
-                                if hdr_coded {
-                                    dc_h[13] = avg_8x8_pavgb(&scratch_h, 8, 16);
-                                    dc_h[15] = avg_8x8_pavgb(&scratch_h, 8 + 128, 16);
-                                }
-                            } else {
-                                dc_y[13] = avg_8x8_pavgb(planes.dst_y, y_off + ya_s * 16 - 8, ya_s);
-                                dc_y[15] = avg_8x8_pavgb(planes.dst_y, y_off + ya_s * 24 - 8, ya_s);
-                                dc_cr[3] = avg_8x8_pavgb(planes.dst_cr, c_off + c_s * 8 - 8, c_s);
-                                dc_cb[3] = avg_8x8_pavgb(planes.dst_cb, c_off + c_s * 8 - 8, c_s);
-                                if alpha_coded {
-                                    if let Some(ref buf) = planes.dst_a {
-                                        dc_a[13] = avg_8x8_pavgb(buf, y_off + ya_s * 16 - 8, ya_s);
-                                        dc_a[15] = avg_8x8_pavgb(buf, y_off + ya_s * 24 - 8, ya_s);
-                                    }
-                                }
-                                if hdr_coded {
-                                    if let Some(ref buf) = planes.dst_h {
-                                        dc_h[13] = avg_8x8_pavgb(buf, y_off + ya_s * 16 - 8, ya_s);
-                                        dc_h[15] = avg_8x8_pavgb(buf, y_off + ya_s * 24 - 8, ya_s);
-                                    }
-                                }
-                            }
-                        }
-
-                        let q_val = (decode_qdelta(&mut bs, q_cur[mx][0] as i32) & 0xff) as u32;
-                        q_cur[mx][0] = q_val as u8;
-
-                        decode_intra_plane16(
-                            &mut dc_y,
-                            &above_y,
-                            Some((planes.dst_y, y_off, ya_s)),
-                            &mut bs,
-                            &mut cur_y_info,
-                            plane_flags,
-                            q_val,
-                            &mut cbp_intra_y,
-                        );
-                        decode_intra_plane4(
-                            &mut dc_cr,
-                            &above_cr,
-                            planes.dst_cr,
-                            c_off,
-                            c_s,
-                            &mut bs,
-                            &mut cur_cr_info,
-                            mb_flags,
-                            q_val,
-                            &mut cbp_intra_cr,
-                        );
-                        decode_intra_plane4(
-                            &mut dc_cb,
-                            &above_cb,
-                            planes.dst_cb,
-                            c_off,
-                            c_s,
-                            &mut bs,
-                            &mut cur_cb_info,
-                            mb_flags,
-                            q_val,
-                            &mut cbp_intra_cb,
-                        );
-                        if alpha_coded {
-                            let dst_a_opt = planes.dst_a.as_deref_mut().map(|b| (b, y_off, ya_s));
-                            decode_intra_plane16(
-                                &mut dc_a,
-                                &above_a,
-                                dst_a_opt,
-                                &mut bs,
-                                &mut cur_a_info,
-                                plane_flags,
-                                q_val,
-                                &mut cbp_intra_a,
-                            );
-                        }
-                        if hdr_coded {
-                            let dst_h_opt = planes.dst_h.as_deref_mut().map(|b| (b, y_off, ya_s));
-                            decode_intra_plane16(
-                                &mut dc_h,
-                                &above_h,
-                                dst_h_opt,
-                                &mut bs,
-                                &mut cur_h_info,
-                                plane_flags,
-                                q_val,
-                                &mut cbp_intra_h,
-                            );
-                        }
-                        if !is_keyframe {
-                            intra_mv_median(mv_cur, mv_above, mx, mb_flags);
-                        }
-                    }
-                    1 => {
-                        // Skip / Copy from previous frame (zero MV)
-                        if (f & 4) == 0 {
-                            copy_16x16(planes.ref_y, y_off, ya_s, planes.dst_y, y_off, ya_s);
-                            copy_16x16(
-                                planes.ref_y,
-                                y_off + 16,
-                                ya_s,
-                                planes.dst_y,
-                                y_off + 16,
-                                ya_s,
-                            );
-                            copy_16x8(planes.ref_cr, c_off, c_s, planes.dst_cr, c_off, c_s);
-                            copy_16x8(planes.ref_cb, c_off, c_s, planes.dst_cb, c_off, c_s);
-                        } else {
-                            copy_16x16(planes.ref_y, y_off + 16, ya_s, &mut scratch_y, 0, 16);
-                            copy_16x8(planes.ref_cr, c_off, c_s, &mut scratch_cr, 0, 16);
-                            copy_16x8(planes.ref_cb, c_off, c_s, &mut scratch_cb, 0, 16);
-                        }
-                        if (f & 3) == 0 {
-                            let y16 = ya_s * 16;
-                            let c8 = c_s * 8;
-                            copy_16x16(
-                                planes.ref_y,
-                                y_off + y16,
-                                ya_s,
-                                planes.dst_y,
-                                y_off + y16,
-                                ya_s,
-                            );
-                            copy_16x16(
-                                planes.ref_y,
-                                y_off + y16 + 16,
-                                ya_s,
-                                planes.dst_y,
-                                y_off + y16 + 16,
-                                ya_s,
-                            );
-                            copy_16x8(
-                                planes.ref_cr,
-                                c_off + c8,
-                                c_s,
-                                planes.dst_cr,
-                                c_off + c8,
-                                c_s,
-                            );
-                            copy_16x8(
-                                planes.ref_cb,
-                                c_off + c8,
-                                c_s,
-                                planes.dst_cb,
-                                c_off + c8,
-                                c_s,
-                            );
-                        } else if (f & 1) == 0 {
-                            copy_16x16(
-                                planes.ref_y,
-                                y_off + ya_s * 16 + 16,
-                                ya_s,
-                                &mut scratch_y,
-                                0,
-                                16,
-                            );
-                            copy_16x8(planes.ref_cr, c_off + c_s * 8, c_s, &mut scratch_cr, 0, 16);
-                            copy_16x8(planes.ref_cb, c_off + c_s * 8, c_s, &mut scratch_cb, 0, 16);
-                        } else {
-                            copy_16x16(planes.ref_y, y_off + 16, ya_s, &mut scratch_y, 0, 16);
-                            copy_16x8(planes.ref_cr, c_off, c_s, &mut scratch_cr, 0, 16);
-                            copy_16x8(planes.ref_cb, c_off, c_s, &mut scratch_cb, 0, 16);
-                        }
-                        if alpha_coded {
-                            if let (Some(ref mut da), Some(ra)) = (&mut planes.dst_a, planes.ref_a) {
-                                copy_skip_plane16(ra, da, y_off, ya_s, f, &mut scratch_a);
-                            }
-                        }
-                        if hdr_coded {
-                            if let (Some(ref mut dh), Some(rh)) = (&mut planes.dst_h, planes.ref_h) {
-                                copy_skip_plane16(rh, dh, y_off, ya_s, f, &mut scratch_h);
-                            }
-                        }
-                        mv_cur[mx * 8..mx * 8 + 8].fill(0);
-                    }
-                    2 => {
-                        // Inter MC-only (zero residual)
-                        decode_mvs(&mut bs, mv_cur, mv_above, mx, mb_flags);
-                        let cmv = clamp_mvs(mv_cur, mx, x_px as i32, y_px as i32, w2, h2, mb_flags);
-                        mc_only_plane16(planes.ref_y, planes.dst_y, y_off, ya_s, &cmv, f, &mut scratch_y);
-                        mc_only_chroma(
-                            planes.ref_cr,
-                            planes.dst_cr,
-                            planes.ref_cb,
-                            planes.dst_cb,
-                            c_off,
-                            c_s,
-                            &cmv,
-                            f,
-                            &mut scratch_cr,
-                            &mut scratch_cb,
-                        );
-                        if alpha_coded {
-                            if let (Some(ref mut da), Some(ra)) = (&mut planes.dst_a, planes.ref_a) {
-                                mc_only_plane16(ra, da, y_off, ya_s, &cmv, f, &mut scratch_a);
-                            }
-                        }
-                        if hdr_coded {
-                            if let (Some(ref mut dh), Some(rh)) = (&mut planes.dst_h, planes.ref_h) {
-                                mc_only_plane16(rh, dh, y_off, ya_s, &cmv, f, &mut scratch_h);
-                            }
-                        }
-                    }
-                    3 => {
-                        // Inter MC + residual
-                        decode_mvs(&mut bs, mv_cur, mv_above, mx, mb_flags);
-                        let cmv = clamp_mvs(mv_cur, mx, x_px as i32, y_px as i32, w2, h2, mb_flags);
-                        let q_val = (decode_qdelta(&mut bs, q_cur[mx][1] as i32) & 0xff) as u32;
-                        q_cur[mx][1] = q_val as u8;
-
-                        decode_inter_plane16(
-                            Some((planes.dst_y, y_off, ya_s)),
-                            Some((planes.ref_y, ya_s)),
-                            &mut bs,
-                            plane_flags,
-                            &cmv,
-                            q_val,
-                            &mut cbp_inter_y,
-                            &mut scratch_y,
-                        );
-
-                        if bs.read_bit() == 0 {
-                            cbp_inter_cr = 0;
-                            cbp_inter_cb = 0;
-                            mc_only_chroma(
-                                planes.ref_cr,
-                                planes.dst_cr,
-                                planes.ref_cb,
-                                planes.dst_cb,
-                                c_off,
-                                c_s,
-                                &cmv,
-                                f,
-                                &mut scratch_cr,
-                                &mut scratch_cb,
-                            );
-                        } else {
-                            decode_inter_plane4(
-                                planes.dst_cr,
-                                c_off,
-                                c_s,
-                                planes.ref_cr,
-                                c_s,
-                                &mut bs,
-                                &cmv,
-                                plane_flags,
-                                q_val,
-                                &mut cbp_inter_cr,
-                                &mut scratch_cr,
-                            );
-                            decode_inter_plane4(
-                                planes.dst_cb,
-                                c_off,
-                                c_s,
-                                planes.ref_cb,
-                                c_s,
-                                &mut bs,
-                                &cmv,
-                                plane_flags,
-                                q_val,
-                                &mut cbp_inter_cb,
-                                &mut scratch_cb,
-                            );
-                        }
-
-                        if alpha_coded {
-                            let da_opt = planes.dst_a.as_deref_mut().map(|b| (b, y_off, ya_s));
-                            let ra_opt = planes.ref_a.map(|b| (b, ya_s));
-                            decode_inter_plane16(
-                                da_opt,
-                                ra_opt,
-                                &mut bs,
-                                plane_flags,
-                                &cmv,
-                                q_val,
-                                &mut cbp_inter_a,
-                                &mut scratch_a,
-                            );
-                        }
-                        if hdr_coded {
-                            let dh_opt = planes.dst_h.as_deref_mut().map(|b| (b, y_off, ya_s));
-                            let rh_opt = planes.ref_h.map(|b| (b, ya_s));
-                            decode_inter_plane16(
-                                dh_opt,
-                                rh_opt,
-                                &mut bs,
-                                plane_flags,
-                                &cmv,
-                                q_val,
-                                &mut cbp_inter_h,
-                                &mut scratch_h,
-                            );
-                        }
-                    }
-                    _ => unreachable!(),
-                }
+                        },
+                    )
+                };
 
                 postfilter_mb(
                     &mut pf,
@@ -3610,11 +4467,11 @@ pub fn decode_frame_with_scratch(
                     cr_ab1,
                     cb_ab2,
                     cb_ab1,
-                    &cur_y_info,
-                    &cur_cr_info,
-                    &cur_cb_info,
-                    &cur_a_info,
-                    &cur_h_info,
+                    &info.y,
+                    &info.cr,
+                    &info.cb,
+                    &info.a,
+                    &info.h,
                     mb_flags,
                     planes,
                     mx,
@@ -3638,16 +4495,14 @@ pub fn decode_frame_with_scratch(
             }
 
             cur_is_a = !cur_is_a;
-            row_carry = ((row_flags & 4) << 2) | (row_flags & 0xffff_fe60);
-            row_flags_state = row_carry;
-            y_px = next_y;
+            row_flags_state = ((row_flags & 4) << 2) | (row_flags & 0xffff_fe60);
+            y_px += 32;
         }
 
-        cur_slice += 1;
-        row_carry = 0;
+        let next_slice = cur_slice + 1;
         bs.align_u32();
-        if cur_slice < slices.num_slices as usize {
-            let expected_off = 4 + (cur_slice - 1) * 4;
+        if next_slice < num_slices {
+            let expected_off = 4 + cur_slice * 4;
             if expected_off + 4 <= hdr_offset {
                 let hdr_slice_end = u32::from_le_bytes([
                     packet[expected_off],
@@ -3658,9 +4513,12 @@ pub fn decode_frame_with_scratch(
                 let actual = bs.byte_pos();
                 if actual != hdr_slice_end {
                     log::warn!(
-                        "bink2: slice {cur_slice} pos={actual:#x}, header_val={hdr_slice_end:#x} (pkt_len={:#x})",
+                        "bink2: slice {next_slice} pos={actual:#x}, header_val={hdr_slice_end:#x} (pkt_len={:#x})",
                         packet.len()
                     );
+                    if slice_offsets_valid {
+                        return Err("bink2 slice offset mismatch");
+                    }
                 }
             }
         }
@@ -3672,26 +4530,34 @@ pub fn decode_frame_with_scratch(
 #[inline]
 fn copy_skip_plane16(
     ref_buf: &[u8],
+    ref_off: usize,
     dst_buf: &mut [u8],
-    off: usize,
+    dst_off: usize,
     stride: usize,
     f: u32,
     scratch: &mut [u8; 256],
 ) {
     if (f & 4) == 0 {
-        copy_16x16(ref_buf, off, stride, dst_buf, off, stride);
-        copy_16x16(ref_buf, off + 16, stride, dst_buf, off + 16, stride);
+        copy_16x16(ref_buf, ref_off, stride, dst_buf, dst_off, stride);
+        copy_16x16(ref_buf, ref_off + 16, stride, dst_buf, dst_off + 16, stride);
     } else {
-        copy_16x16(ref_buf, off + 16, stride, scratch, 0, 16);
+        copy_16x16(ref_buf, ref_off + 16, stride, scratch, 0, 16);
     }
     if (f & 3) == 0 {
         let s16 = stride * 16;
-        copy_16x16(ref_buf, off + s16, stride, dst_buf, off + s16, stride);
-        copy_16x16(ref_buf, off + s16 + 16, stride, dst_buf, off + s16 + 16, stride);
+        copy_16x16(ref_buf, ref_off + s16, stride, dst_buf, dst_off + s16, stride);
+        copy_16x16(
+            ref_buf,
+            ref_off + s16 + 16,
+            stride,
+            dst_buf,
+            dst_off + s16 + 16,
+            stride,
+        );
     } else if (f & 1) == 0 {
-        copy_16x16(ref_buf, off + stride * 16 + 16, stride, scratch, 0, 16);
+        copy_16x16(ref_buf, ref_off + stride * 16 + 16, stride, scratch, 0, 16);
     } else {
-        copy_16x16(ref_buf, off + 16, stride, scratch, 0, 16);
+        copy_16x16(ref_buf, ref_off + 16, stride, scratch, 0, 16);
     }
 }
 
@@ -4003,5 +4869,1166 @@ mod tests {
         s.prepare(1920, 1088, true, true);
         assert!(!s.a_ab1.is_empty() && !s.a_ab2.is_empty());
         assert!(!s.h_ab1.is_empty() && !s.h_ab2.is_empty());
+    }
+
+    struct BitWriter {
+        bytes: Vec<u8>,
+        cur_word: u32,
+        bits_used: u32,
+    }
+
+    impl BitWriter {
+        fn new_with_header(hdr_bytes: usize) -> Self {
+            Self {
+                bytes: vec![0u8; hdr_bytes],
+                cur_word: 0,
+                bits_used: 0,
+            }
+        }
+
+        fn write_bit(&mut self, b: u32) {
+            self.cur_word |= (b & 1) << self.bits_used;
+            self.bits_used += 1;
+            if self.bits_used == 32 {
+                self.bytes.extend_from_slice(&self.cur_word.to_le_bytes());
+                self.cur_word = 0;
+                self.bits_used = 0;
+            }
+        }
+
+        fn write_bits(&mut self, val: u32, n: u32) {
+            for i in 0..n {
+                self.write_bit((val >> i) & 1);
+            }
+        }
+
+        fn align_u32(&mut self) -> usize {
+            if self.bits_used != 0 {
+                self.bytes.extend_from_slice(&self.cur_word.to_le_bytes());
+                self.cur_word = 0;
+                self.bits_used = 0;
+            }
+            self.bytes.len()
+        }
+
+        fn set_u32(&mut self, off: usize, val: u32) {
+            self.bytes[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            self.align_u32();
+            self.bytes
+        }
+    }
+
+    fn encode_mode_mtf(bw: &mut BitWriter, mtf: &mut [u8; 4], mode: u8) {
+        if mtf[0] == mode {
+            bw.write_bit(1);
+        } else if mtf[1] == mode {
+            bw.write_bits(0b10, 2);
+            mtf.swap(0, 1);
+        } else if mtf[2] == mode {
+            bw.write_bits(0b000, 3);
+            mtf.swap(1, 2);
+        } else {
+            assert_eq!(mtf[3], mode);
+            bw.write_bits(0b100, 3);
+            mtf.swap(2, 3);
+        }
+    }
+
+    fn encode_qdelta(bw: &mut BitWriter, delta: i32) {
+        let mag = delta.unsigned_abs();
+        let sign = u32::from(delta < 0);
+        match mag {
+            0 => bw.write_bit(1),
+            1 => {
+                bw.write_bits(0b10, 2);
+                bw.write_bit(sign);
+            }
+            2 => {
+                bw.write_bits(0b100, 3);
+                bw.write_bit(sign);
+            }
+            3 => {
+                bw.write_bits(0b01000, 5);
+                bw.write_bit(sign);
+            }
+            4 => {
+                bw.write_bits(0b11000, 5);
+                bw.write_bit(sign);
+            }
+            5..=36 => {
+                bw.write_bits((mag - 5) << 4, 9);
+                bw.write_bit(sign);
+            }
+            _ => panic!("delta out of range: {delta}"),
+        }
+    }
+
+    fn encode_cbp16(bw: &mut BitWriter, prev: u32, cbp16: u32, alt: bool, flags: u32) -> u32 {
+        let mut cnt = (prev & 0xffff).count_ones();
+        let invert = if cnt > 7 {
+            cnt = 16 - cnt;
+            0xffff
+        } else {
+            0
+        };
+        let raw = (cbp16 ^ invert) & 0xffff;
+        if raw == 0 {
+            bw.write_bit(1);
+        } else {
+            bw.write_bit(0);
+            if cnt < 4 {
+                for q in 0..4 {
+                    let nib = (raw >> (q * 4)) & 0xf;
+                    if nib == 0 {
+                        bw.write_bit(1);
+                    } else {
+                        bw.write_bit(0);
+                        bw.write_bits(nib, 4);
+                    }
+                }
+            } else {
+                bw.write_bits(raw, 16);
+            }
+        }
+        let mut out = cbp16 & 0xffff;
+        if ((flags >> 18) & 1) == 0 || out != 0 {
+            bw.write_bit(u32::from(alt));
+            if alt {
+                out |= out << 16;
+            }
+        }
+        out
+    }
+
+    fn encode_cbp4(bw: &mut BitWriter, cbp4: u32, alt: bool) -> u32 {
+        let low = cbp4 & 0xf;
+        bw.write_bit(0);
+        bw.write_bits(low, 4);
+        bw.write_bit(u32::from(alt));
+        if alt {
+            low | (low << 16)
+        } else {
+            low
+        }
+    }
+
+    fn encode_dc_deltas(bw: &mut BitWriter, levels: &[i32]) {
+        if levels.iter().all(|&v| v == 0) {
+            bw.write_bit(0);
+            return;
+        }
+        bw.write_bit(1);
+        for &v in levels {
+            if v == 0 {
+                bw.write_bit(0);
+                continue;
+            }
+            let mag = v.unsigned_abs();
+            let sign = u32::from(v < 0);
+            if mag <= 3 {
+                bw.write_bits((1u32 << mag) - 1, mag);
+                bw.write_bit(0);
+            } else {
+                let mut eb = 1u32;
+                while mag >= 2 + (2u32 << eb) {
+                    eb += 1;
+                }
+                let k = eb + 3;
+                bw.write_bits((1u32 << k) - 1, k);
+                bw.write_bit(0);
+                bw.write_bits(mag - (2 + (1u32 << eb)), eb);
+            }
+            bw.write_bit(sign);
+        }
+    }
+
+    fn encode_ac_block(bw: &mut BitWriter, use_alt: bool, nz_count: usize, seed: u32) {
+        for i in 0..nz_count {
+            // `sym = 0` (`run = 0`, `count = 0`) is bit `1` in both `AC_VLC1` and `AC_VLC2`.
+            bw.write_bit(1);
+            let mag = (seed.wrapping_add(i as u32) % 3) + 1;
+            let k = mag - 1;
+            if k > 0 {
+                bw.write_bits((1u32 << k) - 1, k);
+            }
+            bw.write_bit(0);
+            bw.write_bit((seed.wrapping_shr((i as u32) & 15)) & 1);
+        }
+        // `sym = 12` (EOB)
+        if use_alt {
+            bw.write_bits(0b110, 3);
+        } else {
+            bw.write_bits(0b10, 2);
+        }
+    }
+
+    fn encode_mv_delta(bw: &mut BitWriter, d: i32) {
+        if (-7..=7).contains(&d) {
+            for (idx, &entry) in MV_VLC.iter().enumerate() {
+                if (idx & 0xf) != 0 && (entry >> 3) as i32 == d {
+                    let blen = (entry as u8 & 7) as u32;
+                    bw.write_bits(idx as u32, blen);
+                    return;
+                }
+            }
+        }
+        let raw = if d >= 0 {
+            (d as u32) << 1
+        } else {
+            (((-d) as u32) << 1) - 1
+        };
+        let mut tz = 4u32;
+        while raw >= (1u32 << (tz + 1)) - 1 {
+            tz += 1;
+        }
+        bw.write_bits(0, tz);
+        bw.write_bit(1);
+        bw.write_bits(raw - ((1u32 << tz) - 1), tz);
+    }
+
+    fn encode_plane16_blocks(
+        bw: &mut BitWriter,
+        cbp_state: &mut u32,
+        cbp16: u32,
+        alt: bool,
+        plane_flags: u32,
+        dc_levels: &[i32; 16],
+        nz_counts: &[usize; 16],
+        seed: u32,
+    ) {
+        let mut cbp = encode_cbp16(bw, *cbp_state, cbp16, alt, plane_flags);
+        *cbp_state = cbp;
+        encode_dc_deltas(bw, dc_levels);
+        let use_alt = (cbp & 0xffff_0000) != 0;
+        for q in 0..4 {
+            if (cbp & 0xf) != 0 {
+                for b in 0..4 {
+                    if ((cbp >> b) & 1) != 0 {
+                        let idx = q * 4 + b;
+                        encode_ac_block(bw, use_alt, nz_counts[idx], seed ^ (idx as u32 * 17));
+                    }
+                }
+            }
+            cbp >>= 4;
+        }
+    }
+
+    fn encode_plane4_blocks(
+        bw: &mut BitWriter,
+        cbp_state: &mut u32,
+        cbp4: u32,
+        alt: bool,
+        dc_levels: &[i32; 4],
+        nz_counts: &[usize; 4],
+        seed: u32,
+    ) {
+        let cbp = encode_cbp4(bw, cbp4, alt);
+        *cbp_state = cbp;
+        encode_dc_deltas(bw, dc_levels);
+        let use_alt = (cbp & 0xffff_0000) != 0;
+        if (cbp & 0xf) != 0 {
+            for b in 0..4 {
+                if ((cbp >> b) & 1) != 0 {
+                    encode_ac_block(bw, use_alt, nz_counts[b], seed ^ (b as u32 * 31));
+                }
+            }
+        }
+    }
+
+    fn next_rng(state: &mut u32) -> u32 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *state = x;
+        x
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_synthetic_packet(
+        ya_w: usize,
+        ya_h: usize,
+        slices: &SliceInfo,
+        frame_flags: u32,
+        is_keyframe: bool,
+        has_alpha: bool,
+        has_hdr: bool,
+        skip_only_slice0: bool,
+        seed: u32,
+    ) -> (Vec<u8>, Vec<usize>) {
+        let num_slices = slices.num_slices as usize;
+        let hdr_offset = if num_slices < 3 { 8 } else { num_slices * 4 };
+        let mut bw = BitWriter::new_with_header(hdr_offset);
+        bw.set_u32(0, frame_flags);
+
+        let mut rng = seed | 1;
+        if (frame_flags & 0x10000) != 0 {
+            if (frame_flags & 0x8000) == 0 && (ya_h >> 3) > 1 {
+                bw.write_bit(0); // raw bitmap
+                for i in 0..((ya_h >> 3) - 1) {
+                    // Keep boundary rows mostly unskipped (0) so cross-slice deblocking runs.
+                    let bit = u32::from(i % 7 == 3 && !skip_only_slice0);
+                    bw.write_bit(bit);
+                }
+            }
+            if (frame_flags & 0x4000) == 0 && (ya_w >> 3) > 1 {
+                bw.write_bit(0); // raw bitmap
+                for i in 0..((ya_w >> 3) - 1) {
+                    let bit = u32::from(i % 5 == 2 && !skip_only_slice0);
+                    bw.write_bit(bit);
+                }
+            }
+        }
+
+        let mb_cols = ya_w >> 5;
+        let const_alpha = (frame_flags & 0x80000) != 0;
+        let alpha_coded = has_alpha && !const_alpha;
+        let plane_flags = (frame_flags & 0x2e000) | (frame_flags & 0x40000);
+        let mut y_px = 0usize;
+        let mut recorded_offsets = Vec::new();
+
+        for cur_slice in 0..num_slices {
+            let slice_end = slices.slice_ends[cur_slice] as usize;
+            let mut local_my = 0usize;
+            while y_px < slice_end {
+                let mut mtf = [2u8, 3, 1, 0];
+                let mut cbp_iy = 0u32;
+                let mut cbp_icr = 0u32;
+                let mut cbp_icb = 0u32;
+                let mut cbp_ia = 0u32;
+                let mut cbp_ih = 0u32;
+                let mut cbp_py = 0u32;
+                let mut cbp_pcr = 0u32;
+                let mut cbp_pcb = 0u32;
+                let mut cbp_pa = 0u32;
+                let mut cbp_ph = 0u32;
+
+                for mx in 0..mb_cols {
+                    let r = next_rng(&mut rng);
+                    let mode = if is_keyframe {
+                        0u8
+                    } else if skip_only_slice0 && cur_slice == 0 {
+                        1u8
+                    } else {
+                        // Deterministic mix ensuring all 4 modes meet across slice and row edges.
+                        match (cur_slice * 3 + local_my * 5 + mx * 7 + (r as usize & 3)) & 3 {
+                            0 => 0,
+                            1 => 1,
+                            2 => 2,
+                            _ => 3,
+                        }
+                    };
+                    if !is_keyframe {
+                        encode_mode_mtf(&mut bw, &mut mtf, mode);
+                    }
+
+                    match mode {
+                        0 => {
+                            let qd = ((r & 3) as i32) - 1;
+                            encode_qdelta(&mut bw, qd);
+                            // Alternate DC-only (cbp=0 -> smooth_dc_pair across slice edges)
+                            // and AC-coded blocks (various sparsity classes -> edge deblocking).
+                            let dc_only = ((local_my + mx + cur_slice) & 1) == 0;
+                            let cbp16 = if dc_only { 0 } else { next_rng(&mut rng) & 0xffff | 0x0f0f };
+                            let alt = (r & 0x10) != 0;
+                            let mut dc_y = [0i32; 16];
+                            let mut nz_y = [0usize; 16];
+                            for i in 0..16 {
+                                dc_y[i] = ((next_rng(&mut rng) % 13) as i32) - 6;
+                                nz_y[i] = match (i + mx + cur_slice) & 3 {
+                                    0 => 0,
+                                    1 => 1,
+                                    2 => 5,
+                                    _ => 9,
+                                };
+                            }
+                            encode_plane16_blocks(
+                                &mut bw,
+                                &mut cbp_iy,
+                                cbp16,
+                                alt,
+                                plane_flags,
+                                &dc_y,
+                                &nz_y,
+                                r,
+                            );
+                            let dc_cr = [((r & 7) as i32) - 3, 2, -4, 5];
+                            let dc_cb = [-2, ((r >> 3) & 7) as i32 - 3, 3, -1];
+                            let nz_c = [1, 5, 0, 9];
+                            let c_cbp = if dc_only { 0 } else { (next_rng(&mut rng) & 0xf) | 0x5 };
+                            encode_plane4_blocks(
+                                &mut bw,
+                                &mut cbp_icr,
+                                c_cbp,
+                                !alt,
+                                &dc_cr,
+                                &nz_c,
+                                r ^ 1,
+                            );
+                            encode_plane4_blocks(
+                                &mut bw,
+                                &mut cbp_icb,
+                                c_cbp,
+                                alt,
+                                &dc_cb,
+                                &nz_c,
+                                r ^ 2,
+                            );
+                            if alpha_coded {
+                                encode_plane16_blocks(
+                                    &mut bw,
+                                    &mut cbp_ia,
+                                    cbp16 ^ 0x5555,
+                                    false,
+                                    plane_flags,
+                                    &dc_y,
+                                    &nz_y,
+                                    r ^ 3,
+                                );
+                            }
+                            if has_hdr {
+                                encode_plane16_blocks(
+                                    &mut bw,
+                                    &mut cbp_ih,
+                                    cbp16 ^ 0xaaaa,
+                                    true,
+                                    plane_flags,
+                                    &dc_y,
+                                    &nz_y,
+                                    r ^ 4,
+                                );
+                            }
+                        }
+                        1 => {}
+                        2 | 3 => {
+                            let one_mv = (r & 0x20) != 0;
+                            bw.write_bit(u32::from(one_mv));
+                            let count = if one_mv { 1 } else { 4 };
+                            for axis in 0..2 {
+                                for q in 0..count {
+                                    let mv_r = next_rng(&mut rng);
+                                    // Include large vertical/horizontal deltas so MC crosses slices
+                                    // and `mv_diff_gt1` fires across slice boundaries.
+                                    let delta = if (mv_r & 3) == 0 {
+                                        if axis == 1 && cur_slice > 0 {
+                                            -72 + (q as i32 * 9)
+                                        } else {
+                                            70 - (q as i32 * 7)
+                                        }
+                                    } else {
+                                        ((mv_r % 15) as i32) - 7
+                                    };
+                                    encode_mv_delta(&mut bw, delta);
+                                }
+                            }
+                            if mode == 3 {
+                                let qd = ((r >> 6) & 3) as i32 - 1;
+                                encode_qdelta(&mut bw, qd);
+                                let cbp16 = next_rng(&mut rng) & 0xffff | 0x3333;
+                                let mut dc_y = [0i32; 16];
+                                let mut nz_y = [0usize; 16];
+                                for i in 0..16 {
+                                    dc_y[i] = ((next_rng(&mut rng) % 11) as i32) - 5;
+                                    nz_y[i] = [1, 3, 6, 9][(i + local_my) & 3];
+                                }
+                                encode_plane16_blocks(
+                                    &mut bw,
+                                    &mut cbp_py,
+                                    cbp16,
+                                    (r & 0x100) != 0,
+                                    plane_flags,
+                                    &dc_y,
+                                    &nz_y,
+                                    r ^ 5,
+                                );
+                                let coded_chroma = (r & 0x200) != 0;
+                                bw.write_bit(u32::from(coded_chroma));
+                                if !coded_chroma {
+                                    cbp_pcr = 0;
+                                    cbp_pcb = 0;
+                                } else {
+                                    let dc_c = [3, -2, 1, -4];
+                                    let nz_c = [1, 4, 2, 8];
+                                    encode_plane4_blocks(
+                                        &mut bw,
+                                        &mut cbp_pcr,
+                                        0xf,
+                                        false,
+                                        &dc_c,
+                                        &nz_c,
+                                        r ^ 6,
+                                    );
+                                    encode_plane4_blocks(
+                                        &mut bw,
+                                        &mut cbp_pcb,
+                                        0x9,
+                                        true,
+                                        &dc_c,
+                                        &nz_c,
+                                        r ^ 7,
+                                    );
+                                }
+                                if alpha_coded {
+                                    encode_plane16_blocks(
+                                        &mut bw,
+                                        &mut cbp_pa,
+                                        cbp16,
+                                        false,
+                                        plane_flags,
+                                        &dc_y,
+                                        &nz_y,
+                                        r ^ 8,
+                                    );
+                                }
+                                if has_hdr {
+                                    encode_plane16_blocks(
+                                        &mut bw,
+                                        &mut cbp_ph,
+                                        cbp16,
+                                        true,
+                                        plane_flags,
+                                        &dc_y,
+                                        &nz_y,
+                                        r ^ 9,
+                                    );
+                                }
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                y_px += 32;
+                local_my += 1;
+            }
+
+            let aligned = bw.align_u32();
+            if cur_slice + 1 < num_slices {
+                bw.set_u32(4 + cur_slice * 4, aligned as u32);
+                recorded_offsets.push(aligned);
+            }
+        }
+
+        (bw.finish(), recorded_offsets)
+    }
+
+    struct OwnedPlanes {
+        y: Vec<u8>,
+        cr: Vec<u8>,
+        cb: Vec<u8>,
+        a: Option<Vec<u8>>,
+        h: Option<Vec<u8>>,
+    }
+
+    fn make_patterned_planes(
+        ya_pitch: usize,
+        ya_h: usize,
+        crcb_pitch: usize,
+        with_alpha: bool,
+        with_hdr: bool,
+        fill_seed: u8,
+    ) -> OwnedPlanes {
+        let ya_len = ya_pitch * ya_h;
+        let c_len = crcb_pitch * (ya_h >> 1);
+        let gen = |len: usize, salt: u8| -> Vec<u8> {
+            (0..len)
+                .map(|i| {
+                    ((i.wrapping_mul(37) ^ (i >> 3).wrapping_mul(13)) as u8)
+                        .wrapping_add(fill_seed)
+                        .wrapping_add(salt)
+                })
+                .collect()
+        };
+        OwnedPlanes {
+            y: gen(ya_len, 11),
+            cr: gen(c_len, 53),
+            cb: gen(c_len, 97),
+            a: with_alpha.then(|| gen(ya_len, 131)),
+            h: with_hdr.then(|| gen(ya_len, 179)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_decode(
+        packet: &[u8],
+        slices: &SliceInfo,
+        ya_w: usize,
+        ya_h: usize,
+        ya_pitch: usize,
+        crcb_pitch: usize,
+        is_keyframe: bool,
+        has_alpha: bool,
+        has_hdr: bool,
+        with_dst_alpha: bool,
+        with_dst_hdr: bool,
+        refs: &OwnedPlanes,
+        scratch: &mut DecodeScratch,
+        max_threads: usize,
+    ) -> Result<OwnedPlanes, &'static str> {
+        let ya_len = ya_pitch * ya_h;
+        let c_len = crcb_pitch * (ya_h >> 1);
+        let mut dst = OwnedPlanes {
+            y: vec![0x5Au8; ya_len],
+            cr: vec![0x6Bu8; c_len],
+            cb: vec![0x7Cu8; c_len],
+            a: with_dst_alpha.then(|| vec![0x8Du8; ya_len]),
+            h: with_dst_hdr.then(|| vec![0x9Eu8; ya_len]),
+        };
+        let mut planes = FramePlanes {
+            ya_width: ya_w,
+            ya_height: ya_h,
+            ya_pitch,
+            crcb_pitch,
+            dst_y: &mut dst.y,
+            dst_cr: &mut dst.cr,
+            dst_cb: &mut dst.cb,
+            dst_a: dst.a.as_deref_mut(),
+            dst_h: dst.h.as_deref_mut(),
+            ref_y: &refs.y,
+            ref_cr: &refs.cr,
+            ref_cb: &refs.cb,
+            ref_a: refs.a.as_deref(),
+            ref_h: refs.h.as_deref(),
+        };
+        decode_frame_with_scratch_inner(
+            packet,
+            slices,
+            is_keyframe,
+            has_alpha,
+            has_hdr,
+            &mut planes,
+            scratch,
+            max_threads,
+        )?;
+        Ok(dst)
+    }
+
+    fn assert_planes_eq(a: &OwnedPlanes, b: &OwnedPlanes, label: &str) {
+        assert_eq!(a.y, b.y, "{label}: Y plane mismatch");
+        assert_eq!(a.cr, b.cr, "{label}: Cr plane mismatch");
+        assert_eq!(a.cb, b.cb, "{label}: Cb plane mismatch");
+        assert_eq!(a.a, b.a, "{label}: A plane mismatch");
+        assert_eq!(a.h, b.h, "{label}: H plane mismatch");
+    }
+
+    #[test]
+    fn parallel_matches_sequential_intra_and_inter_across_slice_boundary() {
+        let ya_w = 160usize; // 5 MB cols
+        let ya_h = 192usize; // 6 MB rows
+        let ya_pitch = ya_w + 32; // non-tight stride
+        let crcb_pitch = (ya_w >> 1) + 16;
+        let refs = make_patterned_planes(ya_pitch, ya_h, crcb_pitch, true, true, 0x20);
+        let configs = [
+            SliceInfo {
+                num_slices: 2,
+                slice_ends: [96, 192, 0, 0, 0, 0, 0, 0],
+            },
+            SliceInfo {
+                num_slices: 3,
+                slice_ends: [64, 128, 192, 0, 0, 0, 0, 0],
+            },
+            SliceInfo {
+                num_slices: 4,
+                slice_ends: [64, 128, 160, 192, 0, 0, 0, 0],
+            },
+        ];
+
+        for (ci, slices) in configs.iter().enumerate() {
+            // Keyframe with alpha, HDR, row/col skip bitmaps, extended flags, max DC threshold.
+            let key_flags = 0x2000 | 0x10000 | 0x20000 | 0x40000 | 0xFF;
+            let (key_pkt, _) = build_synthetic_packet(
+                ya_w,
+                ya_h,
+                slices,
+                key_flags,
+                true,
+                true,
+                true,
+                false,
+                0x1357_0001 + ci as u32,
+            );
+            let mut seq_scratch = DecodeScratch::new();
+            let seq_key = run_decode(
+                &key_pkt, slices, ya_w, ya_h, ya_pitch, crcb_pitch, true, true, true, true, true,
+                &refs, &mut seq_scratch, 1,
+            )
+            .expect("seq keyframe decode");
+
+            // Confirm the synthetic 2-slice keyframe actually exercises cross-slice deblocking
+            // and/or DC smoothing by comparing boundary rows against deblock-disabled flags.
+            if ci == 0 {
+                let (nofilt_pkt, _) = build_synthetic_packet(
+                    ya_w,
+                    ya_h,
+                    slices,
+                    0x2000 | 0x4000 | 0x8000 | 0x20000 | 0x40000,
+                    true,
+                    true,
+                    true,
+                    false,
+                    0x1357_0001,
+                );
+                let mut nf_scratch = DecodeScratch::new();
+                let nf_key = run_decode(
+                    &nofilt_pkt, slices, ya_w, ya_h, ya_pitch, crcb_pitch, true, true, true, true,
+                    true, &refs, &mut nf_scratch, 1,
+                )
+                .expect("nofilt keyframe decode");
+                let bnd = slices.slice_ends[0] as usize;
+                assert_ne!(
+                    &seq_key.y[(bnd - 2) * ya_pitch..(bnd + 2) * ya_pitch],
+                    &nf_key.y[(bnd - 2) * ya_pitch..(bnd + 2) * ya_pitch],
+                    "synthetic keyframe must exercise cross-slice postfiltering"
+                );
+            }
+
+            let mut par_scratch = DecodeScratch::new();
+            for &threads in &[2usize, 3, 4, 8] {
+                let par_key = run_decode(
+                    &key_pkt, slices, ya_w, ya_h, ya_pitch, crcb_pitch, true, true, true, true,
+                    true, &refs, &mut par_scratch, threads,
+                )
+                .expect("par keyframe decode");
+                assert_planes_eq(&seq_key, &par_key, &format!("cfg={ci} key threads={threads}"));
+            }
+
+            // Also confirm the public `decode_frame` entry point matches.
+            {
+                let mut pub_dst = OwnedPlanes {
+                    y: vec![0x5Au8; ya_pitch * ya_h],
+                    cr: vec![0x6Bu8; crcb_pitch * (ya_h >> 1)],
+                    cb: vec![0x7Cu8; crcb_pitch * (ya_h >> 1)],
+                    a: Some(vec![0x8Du8; ya_pitch * ya_h]),
+                    h: Some(vec![0x9Eu8; ya_pitch * ya_h]),
+                };
+                let mut planes = FramePlanes {
+                    ya_width: ya_w,
+                    ya_height: ya_h,
+                    ya_pitch,
+                    crcb_pitch,
+                    dst_y: &mut pub_dst.y,
+                    dst_cr: &mut pub_dst.cr,
+                    dst_cb: &mut pub_dst.cb,
+                    dst_a: pub_dst.a.as_deref_mut(),
+                    dst_h: pub_dst.h.as_deref_mut(),
+                    ref_y: &refs.y,
+                    ref_cr: &refs.cr,
+                    ref_cb: &refs.cb,
+                    ref_a: refs.a.as_deref(),
+                    ref_h: refs.h.as_deref(),
+                };
+                decode_frame(&key_pkt, slices, true, true, true, &mut planes)
+                    .expect("public decode_frame");
+                assert_planes_eq(&seq_key, &pub_dst, &format!("cfg={ci} public decode_frame"));
+            }
+
+            // Inter P-frame referencing patterned planes (mixing all 4 MB modes, 1/4-MV,
+            // cross-slice MVs, and intra-next-to/below-inter `avg_*_pavgb` reads).
+            let p_flags = 0x2000 | 0x20000 | 0xFF;
+            let (p_pkt, _) = build_synthetic_packet(
+                ya_w,
+                ya_h,
+                slices,
+                p_flags,
+                false,
+                true,
+                true,
+                false,
+                0x2468_0001 + ci as u32,
+            );
+            let seq_p = run_decode(
+                &p_pkt, slices, ya_w, ya_h, ya_pitch, crcb_pitch, false, true, true, true, true,
+                &seq_key, &mut seq_scratch, 1,
+            )
+            .expect("seq p-frame decode");
+            for &threads in &[2usize, 3, 4, 8] {
+                let par_p = run_decode(
+                    &p_pkt, slices, ya_w, ya_h, ya_pitch, crcb_pitch, false, true, true, true,
+                    true, &seq_key, &mut par_scratch, threads,
+                )
+                .expect("par p-frame decode");
+                assert_planes_eq(&seq_p, &par_p, &format!("cfg={ci} pframe threads={threads}"));
+            }
+
+            // Constant-alpha P-frame (exercises `const_alpha` stripe fill with `dst_a = Some`
+            // while skipping `alpha_coded` metadata allocation).
+            let ca_flags = 0x2000 | 0x80000 | (0xA5u32 << 24) | 0x40;
+            let (ca_pkt, _) = build_synthetic_packet(
+                ya_w,
+                ya_h,
+                slices,
+                ca_flags,
+                false,
+                true,
+                false,
+                false,
+                0x369C_0001 + ci as u32,
+            );
+            let mut ca_par_scratch = DecodeScratch::new();
+            let seq_ca = run_decode(
+                &ca_pkt, slices, ya_w, ya_h, ya_pitch, crcb_pitch, false, true, false, true, false,
+                &refs, &mut seq_scratch, 1,
+            )
+            .expect("seq const-alpha decode");
+            let par_ca = run_decode(
+                &ca_pkt, slices, ya_w, ya_h, ya_pitch, crcb_pitch, false, true, false, true, false,
+                &refs, &mut ca_par_scratch, 4,
+            )
+            .expect("par const-alpha decode");
+            assert_planes_eq(&seq_ca, &par_ca, &format!("cfg={ci} const-alpha"));
+            assert!(ca_par_scratch.workers.iter().all(|w| w.a_info.capacity() == 0));
+        }
+
+        // Single-MB-wide (32 px) multi-slice frame (exercises `is_first && (flags & 0x40)` flush).
+        let narrow_slices = SliceInfo {
+            num_slices: 3,
+            slice_ends: [32, 96, 128, 0, 0, 0, 0, 0],
+        };
+        let narrow_refs = make_patterned_planes(32, 128, 16, false, false, 7);
+        let (narrow_pkt, _) = build_synthetic_packet(
+            32,
+            128,
+            &narrow_slices,
+            0x2000 | 0x10000 | 0xC0,
+            false,
+            false,
+            false,
+            false,
+            0x9999,
+        );
+        let mut s1 = DecodeScratch::new();
+        let mut s2 = DecodeScratch::new();
+        let seq_n = run_decode(
+            &narrow_pkt, &narrow_slices, 32, 128, 32, 16, false, false, false, false, false,
+            &narrow_refs, &mut s1, 1,
+        )
+        .expect("seq narrow");
+        let par_n = run_decode(
+            &narrow_pkt, &narrow_slices, 32, 128, 32, 16, false, false, false, false, false,
+            &narrow_refs, &mut s2, 3,
+        )
+        .expect("par narrow");
+        assert_planes_eq(&seq_n, &par_n, "single-MB-wide 3-slice");
+    }
+
+    #[test]
+    fn parallel_matches_sequential_odd_and_non_divisible_slice_rows() {
+        let kb2n = u32::from_le_bytes(*b"KB2n");
+        let kb2f = u32::from_le_bytes(*b"KB2f");
+        let cases = [
+            // Odd 5 MB rows (ya_h = 160) across 2, 3, 4, and 8 slices (3 trailing empty slices).
+            ("160_2s", 96, 160, compute_slices(kb2n, 0, 96, 160)),
+            ("160_3s", 96, 160, compute_slices(kb2n, 1, 96, 160)),
+            ("160_4s", 96, 160, compute_slices(kb2n, 2, 96, 160)),
+            ("160_8s", 96, 160, compute_slices(kb2n, 3, 96, 160)),
+            // Half-height trailing MB row (ya_h = 144, ya_h % 32 == 16, like 720p).
+            ("144_2s", 128, 144, compute_slices(kb2n, 0, 128, 144)),
+            ("144_3s", 128, 144, compute_slices(kb2n, 1, 128, 144)),
+            ("144_8s", 128, 144, compute_slices(kb2n, 3, 128, 144)),
+            // KB2f height = 100 -> ya_h = 112, slice_ends = [64, 100] (non-32-aligned final end).
+            ("kb2f_112", 64, 112, compute_slices(kb2f, 0, 64, 100)),
+            // Empty leading and middle slices.
+            (
+                "empty_lead_3s",
+                64,
+                128,
+                SliceInfo {
+                    num_slices: 3,
+                    slice_ends: [0, 64, 128, 0, 0, 0, 0, 0],
+                },
+            ),
+            (
+                "empty_mid_3s",
+                64,
+                96,
+                SliceInfo {
+                    num_slices: 3,
+                    slice_ends: [32, 32, 96, 0, 0, 0, 0, 0],
+                },
+            ),
+        ];
+
+        let mut seq_scratch = DecodeScratch::new();
+        let mut par_scratch = DecodeScratch::new();
+        for (idx, &(name, ya_w, ya_h, slices)) in cases.iter().enumerate() {
+            let ya_pitch = (ya_w + 15) & !15;
+            let crcb_pitch = ((ya_w >> 1) + 15) & !15;
+            let refs = make_patterned_planes(ya_pitch, ya_h, crcb_pitch, true, false, 0x41);
+            for &is_key in &[true, false] {
+                let flags = 0x2000 | 0x10000 | 0x20000 | 0x80;
+                let (pkt, _) = build_synthetic_packet(
+                    ya_w,
+                    ya_h,
+                    &slices,
+                    flags,
+                    is_key,
+                    true,
+                    false,
+                    false,
+                    0x5151_0000 + (idx as u32) * 16 + u32::from(is_key),
+                );
+                let seq = run_decode(
+                    &pkt, &slices, ya_w, ya_h, ya_pitch, crcb_pitch, is_key, true, false, true,
+                    false, &refs, &mut seq_scratch, 1,
+                )
+                .unwrap_or_else(|e| panic!("{name} key={is_key} seq failed: {e}"));
+                // Also test `threads = 2` on 8-slice frames to exercise capped worker count.
+                for &threads in &[2usize, 3, 8] {
+                    let par = run_decode(
+                        &pkt, &slices, ya_w, ya_h, ya_pitch, crcb_pitch, is_key, true, false, true,
+                        false, &refs, &mut par_scratch, threads,
+                    )
+                    .unwrap_or_else(|e| panic!("{name} key={is_key} t={threads} failed: {e}"));
+                    assert_planes_eq(&seq, &par, &format!("{name} key={is_key} t={threads}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slice_0_fits_inside_partial_bitmap_word() {
+        let slices = SliceInfo {
+            num_slices: 2,
+            slice_ends: [32, 64, 0, 0, 0, 0, 0, 0],
+        };
+        let refs = make_patterned_planes(32, 64, 16, false, false, 0x12);
+        // `row_skip` (1 + 7 = 8 bits) + `col_skip` (1 + 3 = 4 bits) = 12 bits; slice 0 is a
+        // single Skip MB (2 bits) -> 14 bits total, so slice 1 starts at byte 12 (same word).
+        let (pkt, offs) = build_synthetic_packet(
+            32,
+            64,
+            &slices,
+            0x2000 | 0x10000 | 0x80,
+            false,
+            false,
+            false,
+            true,
+            0x7777,
+        );
+        assert_eq!(offs, vec![12]);
+        let mut s1 = DecodeScratch::new();
+        let mut s2 = DecodeScratch::new();
+        let seq = run_decode(
+            &pkt, &slices, 32, 64, 32, 16, false, false, false, false, false, &refs, &mut s1, 1,
+        )
+        .expect("seq partial bitmap word");
+        let par = run_decode(
+            &pkt, &slices, 32, 64, 32, 16, false, false, false, false, false, &refs, &mut s2, 2,
+        )
+        .expect("par partial bitmap word");
+        assert_planes_eq(&seq, &par, "slice 0 inside partial bitmap word");
+    }
+
+    #[test]
+    fn parallel_reuses_worker_scratch_and_single_slice_allocates_none() {
+        let refs_1 = make_patterned_planes(64, 64, 32, false, false, 1);
+        let one = SliceInfo {
+            num_slices: 1,
+            slice_ends: [64, 0, 0, 0, 0, 0, 0, 0],
+        };
+        let (pkt_1, _) =
+            build_synthetic_packet(64, 64, &one, 0x2000, false, false, false, false, 11);
+        let mut s_single = DecodeScratch::new();
+        run_decode(
+            &pkt_1, &one, 64, 64, 64, 32, false, false, false, false, false, &refs_1, &mut s_single,
+            8,
+        )
+        .expect("single-slice decode");
+        assert_eq!(s_single.workers.capacity(), 0);
+
+        let refs_2 = make_patterned_planes(128, 128, 64, false, false, 2);
+        let two = SliceInfo {
+            num_slices: 2,
+            slice_ends: [64, 128, 0, 0, 0, 0, 0, 0],
+        };
+        let (pkt_2, _) =
+            build_synthetic_packet(128, 128, &two, 0x2000, false, false, false, false, 22);
+        let mut s_par = DecodeScratch::new();
+        run_decode(
+            &pkt_2, &two, 128, 128, 128, 64, false, false, false, false, false, &refs_2,
+            &mut s_par, 2,
+        )
+        .expect("par decode 1");
+        assert_eq!(s_par.workers.len(), 2);
+        assert_eq!(s_par.workers[0].a_info.capacity(), 0);
+        assert_eq!(s_par.workers[0].h_info.capacity(), 0);
+        let workers_ptr = s_par.workers.as_ptr();
+        let y0_ptr = s_par.workers[0].y_info.as_ptr();
+        let mv1_ptr = s_par.workers[1].mv_rows.as_ptr();
+
+        run_decode(
+            &pkt_2, &two, 128, 128, 128, 64, false, false, false, false, false, &refs_2,
+            &mut s_par, 2,
+        )
+        .expect("par decode 2");
+        assert_eq!(s_par.workers.as_ptr(), workers_ptr);
+        assert_eq!(s_par.workers[0].y_info.as_ptr(), y0_ptr);
+        assert_eq!(s_par.workers[1].mv_rows.as_ptr(), mv1_ptr);
+    }
+
+    #[test]
+    fn invalid_and_truncated_slice_offsets_return_error() {
+        let slices3 = SliceInfo {
+            num_slices: 3,
+            slice_ends: [32, 64, 96, 0, 0, 0, 0, 0],
+        };
+        let refs = make_patterned_planes(64, 96, 32, false, false, 3);
+        let (good, offs) = build_synthetic_packet(
+            64,
+            96,
+            &slices3,
+            0x2000 | 0x10000,
+            false,
+            false,
+            false,
+            false,
+            42,
+        );
+        assert_eq!(offs.len(), 2);
+        let mut scratch = DecodeScratch::new();
+
+        let expect_err = |pkt: &[u8], sl: &SliceInfo, label: &str, sc: &mut DecodeScratch| {
+            for &t in &[1usize, 3] {
+                assert!(
+                    run_decode(pkt, sl, 64, 96, 64, 32, false, false, false, false, false, &refs, sc, t)
+                        .is_err(),
+                    "{label} (threads={t}) must return Err"
+                );
+            }
+        };
+
+        // Invalid slice counts (0 and > 8).
+        expect_err(&good, &SliceInfo { num_slices: 0, slice_ends: [0; 8] }, "num_slices=0", &mut scratch);
+        expect_err(&good, &SliceInfo { num_slices: 9, slice_ends: [96; 8] }, "num_slices=9", &mut scratch);
+
+        // Slice end past padded frame height.
+        expect_err(
+            &good,
+            &SliceInfo {
+                num_slices: 2,
+                slice_ends: [64, 128, 0, 0, 0, 0, 0, 0],
+            },
+            "slice_end > ya_h",
+            &mut scratch,
+        );
+
+        // Truncated slice header (< num_slices * 4).
+        expect_err(&good[..8], &slices3, "truncated slice header", &mut scratch);
+
+        // Truncated inside bitmap word.
+        expect_err(&good[..13], &slices3, "truncated bitmap word", &mut scratch);
+
+        // Truncated packet so slice 2 offset is past EOF.
+        expect_err(&good[..offs[1] - 4], &slices3, "offset past EOF", &mut scratch);
+
+        // Slice 1 offset == 0 (inside header).
+        let mut zero_off = good.clone();
+        zero_off[4..8].copy_from_slice(&0u32.to_le_bytes());
+        expect_err(&zero_off, &slices3, "offset 0", &mut scratch);
+
+        // Slice 1 offset == 12 (overlaps bitmap word, since bitmaps occupy bytes 12..16).
+        let mut overlap_bmp = good.clone();
+        overlap_bmp[4..8].copy_from_slice(&12u32.to_le_bytes());
+        expect_err(&overlap_bmp, &slices3, "offset overlaps bitmap", &mut scratch);
+
+        // Misaligned offset.
+        let mut misalign = good.clone();
+        misalign[4..8].copy_from_slice(&((offs[0] + 1) as u32).to_le_bytes());
+        expect_err(&misalign, &slices3, "misaligned offset", &mut scratch);
+
+        // Non-monotonic / decreasing offsets.
+        let mut non_mono = good.clone();
+        non_mono[4..8].copy_from_slice(&(offs[1] as u32).to_le_bytes());
+        non_mono[8..12].copy_from_slice(&(offs[0] as u32).to_le_bytes());
+        expect_err(&non_mono, &slices3, "decreasing offsets", &mut scratch);
+
+        // Empty byte range for non-empty final slice (slice 2 starts at packet.len()).
+        expect_err(&good[..offs[1]], &slices3, "empty trailing slice", &mut scratch);
+
+        // Empty byte range for non-empty slice 0 with no bitmaps (`frame_flags = 0x2000`).
+        let (no_bmp, _) =
+            build_synthetic_packet(64, 96, &slices3, 0x2000, false, false, false, false, 43);
+        let mut empty_s0 = no_bmp.clone();
+        empty_s0[4..8].copy_from_slice(&12u32.to_le_bytes());
+        expect_err(&empty_s0, &slices3, "empty slice 0", &mut scratch);
+
+        // In-bounds, 4-byte-aligned, monotonic, yet mismatched offset.
+        let mut shifted = good.clone();
+        shifted[4..8].copy_from_slice(&((offs[0] + 4) as u32).to_le_bytes());
+        if offs[0] + 4 < offs[1] {
+            expect_err(&shifted, &slices3, "mismatched aligned offset", &mut scratch);
+        } else {
+            let mut shifted2 = good.clone();
+            shifted2.extend_from_slice(&[0u8; 8]);
+            shifted2[8..12].copy_from_slice(&((offs[1] + 4) as u32).to_le_bytes());
+            expect_err(&shifted2, &slices3, "mismatched aligned offset 2", &mut scratch);
+        }
+
+        // Undersized destination plane buffer must return Err instead of panicking.
+        let mut short_y = vec![0u8; 64 * 96 - 1];
+        let mut cr = vec![0u8; 32 * 48];
+        let mut cb = vec![0u8; 32 * 48];
+        let mut planes = FramePlanes {
+            ya_width: 64,
+            ya_height: 96,
+            ya_pitch: 64,
+            crcb_pitch: 32,
+            dst_y: &mut short_y,
+            dst_cr: &mut cr,
+            dst_cb: &mut cb,
+            dst_a: None,
+            dst_h: None,
+            ref_y: &refs.y,
+            ref_cr: &refs.cr,
+            ref_cb: &refs.cb,
+            ref_a: None,
+            ref_h: None,
+        };
+        assert!(decode_frame_with_scratch(&good, &slices3, false, false, false, &mut planes, &mut scratch).is_err());
+    }
+
+    #[test]
+    fn non_parallelizable_slice_layouts_match_sequential() {
+        // KB2f 32x32 produces `num_slices = 2, slice_ends = [32, 0]` (1 active slice).
+        let kb2f = u32::from_le_bytes(*b"KB2f");
+        let s32 = compute_slices(kb2f, 0, 32, 32);
+        assert_eq!(s32.num_slices, 2);
+        assert_eq!(&s32.slice_ends[..2], &[32, 0]);
+        let (mut pkt32, _) =
+            build_synthetic_packet(32, 32, &s32, 0x2000, true, false, false, false, 101);
+        // Zeroing the trailing empty slice offset still succeeds on the sequential path.
+        pkt32[4..8].copy_from_slice(&0u32.to_le_bytes());
+        let refs32 = make_patterned_planes(32, 32, 16, false, false, 5);
+        let mut sc = DecodeScratch::new();
+        run_decode(
+            &pkt32, &s32, 32, 32, 32, 16, true, false, false, false, false, &refs32, &mut sc, 4,
+        )
+        .expect("single-active-slice kb2f");
+        assert_eq!(sc.workers.capacity(), 0);
+
+        // Unaligned interior slice end (`48`) falls back to the sequential path identically.
+        let unaligned = SliceInfo {
+            num_slices: 2,
+            slice_ends: [48, 128, 0, 0, 0, 0, 0, 0],
+        };
+        let refs128 = make_patterned_planes(64, 128, 32, false, false, 9);
+        let (pkt128, _) =
+            build_synthetic_packet(64, 128, &unaligned, 0x2000 | 0x40, false, false, false, false, 202);
+        let mut s1 = DecodeScratch::new();
+        let mut s2 = DecodeScratch::new();
+        let seq = run_decode(
+            &pkt128, &unaligned, 64, 128, 64, 32, false, false, false, false, false, &refs128,
+            &mut s1, 1,
+        )
+        .expect("seq unaligned interior");
+        let par = run_decode(
+            &pkt128, &unaligned, 64, 128, 64, 32, false, false, false, false, false, &refs128,
+            &mut s2, 4,
+        )
+        .expect("par fallback unaligned interior");
+        assert_planes_eq(&seq, &par, "unaligned interior slice fallback");
+        assert_eq!(s2.workers.capacity(), 0);
     }
 }
