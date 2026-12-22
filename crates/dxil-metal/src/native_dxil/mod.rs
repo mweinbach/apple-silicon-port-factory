@@ -724,6 +724,7 @@ fn compile(
         || opts.framebuffer_fetch_space.is_some()
         || opts.compatibility_flags
             & !(crate::compat::BOUNDS_CHECK
+                | crate::compat::VERTEX_POSITION_INF_TO_NAN
                 | crate::compat::DISABLE_NAN_INF_OPTIMIZATION
                 | crate::compat::SAMPLER_LOD_BIAS)
             != 0

@@ -51,10 +51,14 @@ impl Outputs {
                     format!("[{col}]")
                 };
                 let expr = format!("{data}[j * {}u + {}u]", self.words, f.offset + col);
-                let value = match f.scalar() {
-                    "bool" => format!("({expr} != 0u)"),
-                    "uint" => expr,
-                    t => format!("as_type<{t}>({expr})"),
+                let value = if vertex && f.system == 1 {
+                    format!("pf_pos_f32({expr})")
+                } else {
+                    match f.scalar() {
+                        "bool" => format!("({expr} != 0u)"),
+                        "uint" => expr,
+                        t => format!("as_type<{t}>({expr})"),
+                    }
                 };
                 writeln!(s, "    result.{name}_{}{lane} = {value};", f.offset).unwrap();
             }
@@ -137,9 +141,13 @@ impl Interface {
                     write!(s, "[{}]", ir.uint(a[2])?).unwrap();
                 }
                 let val = v(3)?;
-                let rhs = match field.scalar() {
-                    "float" | "uint" => val,
-                    t => format!("as_type<{t}>({val})"),
+                let rhs = if field.system == 1 {
+                    format!("pf_pos_f32(as_type<uint>({val}))")
+                } else {
+                    match field.scalar() {
+                        "float" | "uint" => val,
+                        t => format!("as_type<{t}>({val})"),
+                    }
                 };
                 writeln!(s, " = {rhs};").unwrap();
                 if track_vertex_write {

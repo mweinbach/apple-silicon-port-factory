@@ -27,11 +27,12 @@ pub(super) fn compile(
         0
     };
     let opts = CompileOptions::default();
+    let ms_opts = pipeline::portable_mesh_options();
     let ps_opts = pipeline::pixel_options(blend, &d.rtv_formats, d.sample_count, d.sample_mask);
     let a = d
         .amplification
         .map(|b| CompileRequest::new(b, Some(rs), &opts).stage(ShaderStage::Amplification));
-    let m = CompileRequest::new(d.mesh, Some(rs), &opts).stage(ShaderStage::Mesh);
+    let m = CompileRequest::new(d.mesh, Some(rs), &ms_opts).stage(ShaderStage::Mesh);
     let p = d
         .pixel
         .map(|b| CompileRequest::new(b, Some(rs), &ps_opts).stage(ShaderStage::Fragment));

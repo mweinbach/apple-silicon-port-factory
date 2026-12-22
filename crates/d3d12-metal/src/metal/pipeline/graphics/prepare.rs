@@ -154,6 +154,7 @@ pub(crate) fn graphics_options(
     blend: &BlendState,
 ) -> (CompileOptions, CompileOptions) {
     let mut vs = CompileOptions::default();
+    vs.compatibility_flags |= dxil_metal::compat::VERTEX_POSITION_INF_TO_NAN;
     let mut ps = pixel_options(blend, &d.rtv_formats, d.sample_count, d.sample_mask);
     let routed = native::needs_ordered_route(d);
     vs.native_ordered_routing = routed;

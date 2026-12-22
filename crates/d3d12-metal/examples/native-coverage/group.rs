@@ -10,7 +10,8 @@ use d3d12_metal::{
     mesh::{MeshDesc, MeshPipeline},
     metal::{
         pipeline::{
-            portable_blend_state, portable_graphics_options, portable_pixel_options,
+            portable_blend_state, portable_graphics_options, portable_mesh_options,
+            portable_pixel_options,
             preflight_native_fragment,
             preflight_native_geometry, preflight_native_graphics, preflight_native_tessellation,
             pso_cache, ComputePipeline, GeometryRequests, GraphicsDesc, GraphicsPipeline,
@@ -262,6 +263,7 @@ impl<'a> Group<'a> {
                 portable_pixel_options(&d.blend, &d.rtv_formats, d.sample_count, d.sample_mask)
                     .map_err(input_error)
             }
+            Self::Mesh { .. } if stage == ShaderStage::Mesh => Ok(portable_mesh_options()),
             _ => Ok(CompileOptions::default()),
         }
     }

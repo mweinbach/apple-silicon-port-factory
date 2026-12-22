@@ -590,3 +590,18 @@ fn geometry_checks_scalar_system_registers_and_instance_limits() {
     }
     assert!(run(&solid_cyan(), None).is_ok());
 }
+
+#[test]
+fn vertex_position_inf_to_nan_is_unconditional_and_flag_accepted() {
+    let rs = graphics_root();
+    let plain = run(&guest_vs(), Some(&rs)).unwrap();
+    let mut opts = CompileOptions::default();
+    opts.compatibility_flags |= compat::VERTEX_POSITION_INF_TO_NAN;
+    let flagged = translate(&CompileRequest::new(&guest_vs(), Some(&rs), &opts)).unwrap();
+    assert_eq!(plain.msl, flagged.msl);
+    assert!(plain.msl.contains("pf_pos_f32x4("), "{}", plain.msl);
+    assert!(plain.msl.contains("0x7f800000u") && plain.msl.contains("0x7fc00000u"));
+    let ps = translate(&CompileRequest::new(&guest_ps(), Some(&rs), &opts)).unwrap();
+    let ps_main = ps.msl.split("pf_main(").nth(1).unwrap();
+    assert!(!ps_main.contains("pf_pos_f32x4("), "{ps_main}");
+}

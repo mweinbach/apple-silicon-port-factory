@@ -798,7 +798,11 @@ mod mobile_tests {
             )?);
             let stage = e.expected_stage.unwrap();
             let mut options = CompileOptions::default();
-            if stage == ShaderStage::Fragment {
+            if stage == ShaderStage::Vertex {
+                options.compatibility_flags |= dxil_metal::compat::VERTEX_POSITION_INF_TO_NAN;
+            } else if stage == ShaderStage::Mesh {
+                options = d3d12_metal::metal::pipeline::portable_mesh_options();
+            } else if stage == ShaderStage::Fragment {
                 let mut blend = dxil_metal::pso_manifest::PortableBlendDesc::default();
                 blend.render_target[0].render_target_write_mask = 15;
                 options = d3d12_metal::metal::pipeline::portable_pixel_options(

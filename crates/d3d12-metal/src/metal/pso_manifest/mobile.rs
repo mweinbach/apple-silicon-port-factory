@@ -101,7 +101,7 @@ pub fn visit_mobile_stages(
             if let Some(a) = a {
                 record(&a, ShaderStage::Amplification, CompileOptions::default())?;
             }
-            record(&mesh, ShaderStage::Mesh, CompileOptions::default())?;
+            record(&mesh, ShaderStage::Mesh, pipeline::portable_mesh_options())?;
             if let Some(ps) = ps {
                 record(
                     &ps,

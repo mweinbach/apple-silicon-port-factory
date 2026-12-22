@@ -126,6 +126,16 @@ template<typename P> inline uint pf_load(P p, ulong size, ulong offset) {
 inline void pf_store(device uint* p, ulong size, ulong offset, uint bits) {
     if (p != nullptr && offset + 4ul <= size) p[offset >> 2] = bits;
 }
+// D3D11/12 culls triangles with any +/-Inf SV_Position component; Apple Silicon
+// rasterizes them. Operate on IEEE-754 bits so module-wide fast-math cannot fold
+// away the check, while leaving finite lanes (including w == 0) untouched.
+inline float pf_pos_f32(uint u) {
+    return as_type<float>((u & 0x7fffffffu) == 0x7f800000u ? 0x7fc00000u : u);
+}
+inline float4 pf_pos_f32x4(float4 p) {
+    uint4 u = as_type<uint4>(p);
+    return as_type<float4>(select(u, uint4(0x7fc00000u), (u & 0x7fffffffu) == 0x7f800000u));
+}
 "#;
 
 // Widen the 32-bit index before multiplying by the checked stride

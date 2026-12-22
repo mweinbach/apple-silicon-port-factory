@@ -114,3 +114,9 @@ inline float4 pf_unpack_half(uint4 h) {
     return as_type<float4>(uint4(pf_expand(h.x), pf_expand(h.y), pf_expand(h.z), pf_expand(h.w)));
 #endif
 }
+// D3D11/12 culls triangles with any +/-Inf SV_Position component; Apple Silicon
+// rasterizes them. Bit-exact check survives module-wide fast-math and leaves
+// finite lanes (including w == 0) untouched.
+inline float4 pf_pos_f32x4(uint4 u) {
+    return as_type<float4>(select(u, uint4(0x7fc00000u), (u & 0x7fffffffu) == 0x7f800000u));
+}

@@ -63,6 +63,13 @@ pub(in crate::native_dxil) fn vertex(
                 )
                 .unwrap();
             }
+        } else if f.semantic == Semantic::Position {
+            writeln!(
+                assign,
+                "  uint4 pf_pos = own.row[{row}].{lanes};
+  o.{member} = as_type<decltype(o.{member})>(select(pf_pos, uint4(0x7fc00000u), (pf_pos & 0x7fffffffu) == 0x7f800000u));"
+            )
+            .unwrap();
         } else {
             writeln!(
                 assign,

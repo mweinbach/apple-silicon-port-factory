@@ -104,8 +104,9 @@ impl Interface {
         draw::prologue(&mut prologue, plan)?;
         let mut body = String::from("  PFOutput pf_out;\n");
         let lut_scope = format!("cv_{entry}");
+        let exit = format!("pf_out.{pos} = pf_pos_f32x4(pf_out.{pos}); return pf_out;");
         let (_, sites) =
-            emit::body_with_gradients_in(&mut body, ir, plan, "return pf_out;", Some(&lut_scope))?;
+            emit::body_with_gradients_in(&mut body, ir, plan, &exit, Some(&lut_scope))?;
         super::super::memory::constant_declarations(s, ir, &lut_scope);
         writeln!(s, r#"inline PFOutput pf_rejected_vertex() {{
   PFOutput out = {{}};
@@ -336,6 +337,14 @@ vertex PFOutput pf_vertex_main({args}) {{
             if let (Some(mask), Some(cov)) = (static_mask, coverage_field.as_deref()) {
                 exit_owned = format!("pf_out.{cov} &= {mask}u; return pf_out;");
                 exit_owned.as_str()
+            } else if self.vertex {
+                if let Some(pos) = self.outputs.iter().find(|f| f.semantic == Semantic::Position) {
+                    let m = pos.member();
+                    exit_owned = format!("pf_out.{m} = pf_pos_f32x4(pf_out.{m}); return pf_out;");
+                    exit_owned.as_str()
+                } else {
+                    "return pf_out;"
+                }
             } else {
                 "return pf_out;"
             }

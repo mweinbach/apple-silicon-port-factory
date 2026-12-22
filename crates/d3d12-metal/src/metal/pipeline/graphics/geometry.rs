@@ -39,6 +39,7 @@ impl<'a> GeometryRequests<'a> {
                 ..Default::default()
             },
             gs_opts: CompileOptions {
+                compatibility_flags: dxil_metal::compat::VERTEX_POSITION_INF_TO_NAN,
                 geometry_tessellation_emulation: true,
                 metal_function_name: native.then(|| MESH_ENTRY.into()),
                 ..Default::default()

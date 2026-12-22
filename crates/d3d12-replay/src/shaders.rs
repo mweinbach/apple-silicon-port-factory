@@ -399,7 +399,10 @@ fn graphics(p: &ShaderPipeline, index: u64, d: &GraphicsPipeline, rs: &Result<Op
         base.geometry_tessellation_emulation = true;
         base.input_topology = Some(topology::input_topology(d.primitive_topology_type));
     }
-    if let Some(vs) = compile(p, &mut out, ShaderStage::Vertex, d.vs, rs, &base) {
+    let mut raster_pos = base.clone();
+    raster_pos.compatibility_flags |= dxil_metal::compat::VERTEX_POSITION_INF_TO_NAN;
+    let vs_opts = if has_tess || d.gs.is_empty() { &raster_pos } else { &base };
+    if let Some(vs) = compile(p, &mut out, ShaderStage::Vertex, d.vs, rs, vs_opts) {
         // Every vertex shader input must come from the input layout.
         if let StageInfo::Vertex { inputs, .. } = &vs.reflection.info {
             for a in inputs {
@@ -410,9 +413,14 @@ fn graphics(p: &ShaderPipeline, index: u64, d: &GraphicsPipeline, rs: &Result<Op
             }
         }
     }
-    for (stage, blob) in [(ShaderStage::Hull, d.hs), (ShaderStage::Domain, d.ds), (ShaderStage::Geometry, d.gs)] {
+    let tess_opts = if has_tess { &raster_pos } else { &base };
+    for (stage, blob, opts) in [
+        (ShaderStage::Hull, d.hs, tess_opts),
+        (ShaderStage::Domain, d.ds, tess_opts),
+        (ShaderStage::Geometry, d.gs, &raster_pos),
+    ] {
         if !blob.is_empty() {
-            compile(p, &mut out, stage, blob, rs, &base);
+            compile(p, &mut out, stage, blob, rs, opts);
         }
     }
     if !d.ps.is_empty() {
@@ -449,10 +457,14 @@ fn mesh_pso(p: &ShaderPipeline, index: u64, amplification: &[u8], mesh: &[u8], d
         return out;
     }
     let base = CompileOptions::default();
+    let ms_opts = CompileOptions {
+        compatibility_flags: dxil_metal::compat::VERTEX_POSITION_INF_TO_NAN,
+        ..Default::default()
+    };
     if !amplification.is_empty() {
         compile(p, &mut out, ShaderStage::Amplification, amplification, rs, &base);
     }
-    if let Some(ms) = compile(p, &mut out, ShaderStage::Mesh, mesh, rs, &base) {
+    if let Some(ms) = compile(p, &mut out, ShaderStage::Mesh, mesh, rs, &ms_opts) {
         if let StageInfo::Mesh { max_payload_size_in_bytes, .. } = ms.reflection.info {
             if max_payload_size_in_bytes > d3d12_metal::mesh::MAX_PAYLOAD_BYTES {
                 out.failures.push(format!("mesh payload of {max_payload_size_in_bytes} bytes"));

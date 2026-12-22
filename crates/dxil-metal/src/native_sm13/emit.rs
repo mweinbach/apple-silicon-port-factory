@@ -380,7 +380,15 @@ pub(super) fn msl(p: &Program, t: &Translation) -> String {
             ("float4", format!("color({})", io.semantic.unwrap().index))
         };
         writeln!(s, "    {ty} {id} [[{attr}]];").unwrap();
-        writeln!(finish, "    result.{id} = {value};").unwrap();
+        if vs && io.semantic == Some(Semantic::POSITION) {
+            writeln!(
+                finish,
+                "    {{ uint4 pf_pos = as_type<uint4>({id}); result.{id} = as_type<float4>(select(pf_pos, uint4(0x7fc00000u), (pf_pos & 0x7fffffffu) == 0x7f800000u)); }}"
+            )
+            .unwrap();
+        } else {
+            writeln!(finish, "    result.{id} = {value};").unwrap();
+        }
     }
     let stage = if vs { "vertex" } else { "fragment" };
     writeln!(

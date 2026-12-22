@@ -183,12 +183,13 @@ fn inspect(all_recipes: bool) {
             )
             .unwrap();
             let opts = CompileOptions::default();
+            let ms = pipeline::portable_mesh_options();
             let ps = pipeline::pixel_options(&blend, &d.rtv_formats, d.sample_count, d.sample_mask);
             let mut access = vec![];
             let mut ok = true;
             for (n, (key, bytes, kind, options)) in [
                 (*as_hash, d.amplification, ShaderStage::Amplification, &opts),
-                (Some(*ms_hash), Some(d.mesh), ShaderStage::Mesh, &opts),
+                (Some(*ms_hash), Some(d.mesh), ShaderStage::Mesh, &ms),
                 (*ps_hash, d.pixel, ShaderStage::Fragment, &ps),
             ]
             .into_iter()

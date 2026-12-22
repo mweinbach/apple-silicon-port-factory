@@ -238,6 +238,8 @@ impl Stage {
                     "float4(as_type<{source}>({}.{}){padding}, 0.0f)",
                     local.name(), suffix(s.mask)
                 ));
+            } else if vs && s.system_value == 1 {
+                values.push(format!("pf_pos_f32x4({}.{})", local.name(), suffix(mask)));
             } else {
                 values.push(format!("as_type<{ty}>({}.{})", local.name(), suffix(mask)));
             }

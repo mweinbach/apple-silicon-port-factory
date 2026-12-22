@@ -81,7 +81,9 @@ fn build(both: bool, read_only: bool, check: bool) -> Result<GraphicsPipeline, S
         preflight_native_graphics(&d).unwrap();
         let (v, p) = pipeline::portable_graphics_options(&d).unwrap();
         assert!(v.native_ordered_routing && p.native_ordered_routing);
-        assert_eq!(v.reference_options().unwrap(), CompileOptions::default());
+        let mut expected_vs = CompileOptions::default();
+        expected_vs.compatibility_flags |= dxil_metal::compat::VERTEX_POSITION_INF_TO_NAN;
+        assert_eq!(v.reference_options().unwrap(), expected_vs);
         let request = CompileRequest::new(&ps, None, &p);
         let plain = CompileOptions {
             native_ordered_routing: false,

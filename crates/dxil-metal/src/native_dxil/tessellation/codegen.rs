@@ -426,14 +426,25 @@ extern "C" [[visible]] PFRegisters {domain_entry}(constant uint* root, constant 
                 } else {
                     format!("[{col}]")
                 };
-                writeln!(
-                    unpack,
-                    "v.{}{suffix} = as_type<{ty}>(result.row[{}][{}]);",
-                    field.member(),
-                    f.register,
-                    f.column + col
-                )
-                .unwrap();
+                if field.semantic == Semantic::Position && matches!(component, Component::Float) {
+                    writeln!(
+                        unpack,
+                        "uint pf_pos_{col} = result.row[{}][{}]; v.{}{suffix} = as_type<{ty}>((pf_pos_{col} & 0x7fffffffu) == 0x7f800000u ? 0x7fc00000u : pf_pos_{col});",
+                        f.register,
+                        f.column + col,
+                        field.member(),
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        unpack,
+                        "v.{}{suffix} = as_type<{ty}>(result.row[{}][{}]);",
+                        field.member(),
+                        f.register,
+                        f.column + col
+                    )
+                    .unwrap();
+                }
             }
         }
         if width == 1 {

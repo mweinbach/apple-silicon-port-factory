@@ -120,7 +120,7 @@ impl<'a> TessellationRequests<'a> {
         } else {
             tess::reference_options
         };
-        let (hs_opts, ds_opts) = if native && gs.is_none() {
+        let (mut hs_opts, mut ds_opts) = if native && gs.is_none() {
             if crate::metal::native::compat_relaxed_placements() {
                 tess::check_link(d.vs, hs, ds, None, d.ps)
                     .ok()
@@ -136,6 +136,15 @@ impl<'a> TessellationRequests<'a> {
             None
         }
         .unwrap_or_else(|| (opts(ShaderStage::Hull), opts(ShaderStage::Domain)));
+        let mut vs_opts = opts(ShaderStage::Vertex);
+        let mut gs_opts = opts(ShaderStage::Geometry);
+        // Apple MSC statically links VS+stage_in+HS and GS/DS+HS+DS and embeds
+        // `irc.compat.vertex_position_inf_to_nan` as a module flag, so all
+        // stages in a tessellation group must agree on it. Our native compiler
+        // still sanitizes only the final rasterizing `[[position]]` output.
+        for o in [&mut vs_opts, &mut hs_opts, &mut ds_opts, &mut gs_opts] {
+            o.compatibility_flags |= dxil_metal::compat::VERTEX_POSITION_INF_TO_NAN;
+        }
         Self {
             rs,
             vs: d.vs,
@@ -143,10 +152,10 @@ impl<'a> TessellationRequests<'a> {
             ds,
             gs,
             ps: d.ps,
-            vs_opts: opts(ShaderStage::Vertex),
+            vs_opts,
             hs_opts,
             ds_opts,
-            gs_opts: opts(ShaderStage::Geometry),
+            gs_opts,
             ps_opts: prepare::emulated_pixel_options(d, blend, native),
         }
     }

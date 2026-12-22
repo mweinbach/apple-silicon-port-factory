@@ -112,6 +112,14 @@ pub fn portable_graphics_options(
     Ok(graphics::graphics_options(d, &state))
 }
 
+/// Reconstruct portable mesh-stage options without opening a device.
+pub fn portable_mesh_options() -> CompileOptions {
+    CompileOptions {
+        compatibility_flags: dxil_metal::compat::VERTEX_POSITION_INF_TO_NAN,
+        ..Default::default()
+    }
+}
+
 /// The process-wide PSO cache (`PORT_PSO_CACHE` / `AW2_PSO_CACHE`, archives per GPU/OS),
 /// registering D3D12's iOS post-batch library-eviction hook on `metal-core`.
 pub fn pso_cache() -> Result<&'static PipelineCache, String> {

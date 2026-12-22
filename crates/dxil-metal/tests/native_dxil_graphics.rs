@@ -498,3 +498,50 @@ fn reject_signature_disagreement_and_duplicate_chunks() {
         assert!(!err.is_unsupported(), "{err}");
     }
 }
+
+#[test]
+fn raster_position_inf_to_nan_is_unconditional_and_flag_accepted() {
+    let root = RootSignature::new_deferred(root_desc());
+    let plain_opts = CompileOptions::default();
+    let flagged_opts = CompileOptions {
+        compatibility_flags: compat::VERTEX_POSITION_INF_TO_NAN,
+        ..Default::default()
+    };
+    for profile in [native_dxil::Profile::Strict, native_dxil::Profile::Compat] {
+        let plain = native_dxil::translate_with_profile(
+            &CompileRequest::new(VS, Some(&root), &plain_opts),
+            profile,
+            false,
+        )
+        .unwrap();
+        let flagged = native_dxil::translate_with_profile(
+            &CompileRequest::new(VS, Some(&root), &flagged_opts),
+            profile,
+            false,
+        )
+        .unwrap();
+        assert_eq!(plain.msl, flagged.msl);
+        assert!(plain.msl.contains("pf_pos_f32x4(pf_out."), "{}", plain.msl);
+        assert!(plain.msl.contains("return pf_out;"));
+        assert!(plain.msl.contains("0x7f800000u") && plain.msl.contains("0x7fc00000u"));
+        let ps = native_dxil::translate_with_profile(
+            &CompileRequest::new(PS, Some(&root), &flagged_opts),
+            profile,
+            false,
+        )
+        .unwrap();
+        let ps_main = ps.msl.split("pf_fragment_main(").nth(1).unwrap();
+        assert!(!ps_main.contains("pf_pos_f32x4("), "{ps_main}");
+    }
+    // Emulated VS->GS stage-0 vertex output stays raw (GS rasterizer sanitizes instead).
+    let gs_vs_opts = CompileOptions {
+        geometry_tessellation_emulation: true,
+        stage_in_mode: StageInMode::SeparateFunction,
+        input_topology: Some(InputTopology::Triangle),
+        metal_function_name: Some(native_dxil::geometry::OBJECT_ENTRY.into()),
+        ..Default::default()
+    };
+    let gs_vs = native_dxil::translate(&CompileRequest::new(VS, Some(&root), &gs_vs_opts)).unwrap();
+    let gs_vs_body = gs_vs.msl.split("pf_run_vertex(").nth(1).unwrap();
+    assert!(!gs_vs_body.contains("pf_pos_f32x4("), "{gs_vs_body}");
+}

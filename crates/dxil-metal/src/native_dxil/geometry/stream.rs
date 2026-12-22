@@ -142,13 +142,23 @@ inline void pf_append(PFGeometryMesh output, thread PFStream& stream, thread con
             "v"
         };
         let member = f.member();
-        writeln!(
-            s,
-            "    {dst}.{member} = as_type<decltype({dst}.{member})>(regs.row[{}].{});",
-            f.register,
-            lanes(f.mask)
-        )
-        .unwrap();
+        if f.semantic == Semantic::Position {
+            writeln!(
+                s,
+                "    uint4 pf_pos = regs.row[{}].{};\n    {dst}.{member} = as_type<decltype({dst}.{member})>(select(pf_pos, uint4(0x7fc00000u), (pf_pos & 0x7fffffffu) == 0x7f800000u));",
+                f.register,
+                lanes(f.mask)
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                s,
+                "    {dst}.{member} = as_type<decltype({dst}.{member})>(regs.row[{}].{});",
+                f.register,
+                lanes(f.mask)
+            )
+            .unwrap();
+        }
         if matches!(f.semantic, Semantic::Layer | Semantic::Viewport) {
             writeln!(s, "    v.raw_{member} = {dst}.{member};").unwrap();
         }

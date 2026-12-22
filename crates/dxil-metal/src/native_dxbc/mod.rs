@@ -307,7 +307,9 @@ fn decode(req: &CompileRequest<'_>, register_body: bool) -> Result<(ir::Program,
     {
         return Err(Error::Unsupported("dual source, depth feedback, function constants or framebuffer fetch".into()));
     }
-    if opts.compatibility_flags != 0 || opts.validation_flags != 0 {
+    if opts.compatibility_flags & !crate::compat::VERTEX_POSITION_INF_TO_NAN != 0
+        || opts.validation_flags != 0
+    {
         return Err(Error::Unsupported(format!(
             "compiler compatibility flags {:#x}, validation flags {:#x}",
             opts.compatibility_flags, opts.validation_flags
