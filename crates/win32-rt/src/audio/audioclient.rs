@@ -858,13 +858,29 @@ fn is_invalid(s: &Stream) -> bool {
 /// rendering. `PORT_AUDIO_RT=0` (legacy `AW2_AUDIO_RT=0`) keeps interactive
 /// QoS without Mach time-constraint promotion.
 pub(crate) fn promote_render_thread(rate: u32, io_slice_frames: u32) {
-    thread_local!(static LAST_APPLIED: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) });
+    thread_local! {
+        static LAST_APPLIED: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+        static WG_STATE: std::cell::RefCell<(u64, Option<backend::AudioWorkgroupGuard>)> =
+            const { std::cell::RefCell::new((0, None)) };
+    }
     if OFFLINE_DISCARD.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    let refresh_workgroup = || {
+        let cur_gen = backend::audio_workgroup_generation();
+        let _ = WG_STATE.try_with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.0 != cur_gen {
+                st.1 = None; // leave previous workgroup before joining replacement
+                st.1 = backend::join_audio_workgroup();
+                st.0 = cur_gen;
+            }
+        });
+    };
     let period_frames = io_slice_frames.clamp(480, 2048);
     let key = (rate.max(1), period_frames);
     if LAST_APPLIED.with(|d| d.get()) == Some(key) {
+        refresh_workgroup();
         return;
     }
     LAST_APPLIED.with(|d| d.set(Some(key)));
@@ -891,6 +907,7 @@ pub(crate) fn promote_render_thread(rate: u32, io_slice_frames: u32) {
         ),
         Err(kr) => log::warn!(target: "audio", "render thread (tid 0x{tid:x} {name:?}): thread_policy_set(TIME_CONSTRAINT) failed: kern_return {kr}"),
     }
+    refresh_workgroup();
 }
 
 #[derive(Default)]

@@ -999,6 +999,241 @@ fn promote_audio_helper_rt(role: &str, period_ns: u64) {
     }
 }
 
+/// Real-time `os_workgroup_t` tracking for macOS (CoreAudio HAL / AUHAL) and
+/// iOS (RemoteIO `kAudioOutputUnitProperty_OSWorkgroup`).
+///
+/// ABI verified against `MacOSX27.3.sdk` and `iPhoneOS27.3.sdk` (`<os/workgroup_base.h>`):
+/// `os_workgroup_join_token_s` is 40 bytes, 4-byte aligned (`uint32_t sig` + 36 opaque bytes).
+/// Both `kAudioOutputUnitProperty_OSWorkgroup` (2015) and
+/// `kAudioDevicePropertyIOThreadOSWorkgroup` (`'oswg'`) return a `+1` retained
+/// `os_workgroup_t` owned by the caller and released with `os_release`.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod workgroup {
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+    use std::marker::PhantomData;
+    use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+
+    #[repr(C)]
+    struct OsWorkgroupJoinToken {
+        sig: u32,
+        opaque: [u8; 36],
+    }
+
+    const _: () = assert!(std::mem::size_of::<OsWorkgroupJoinToken>() == 40);
+    const _: () = assert!(std::mem::align_of::<OsWorkgroupJoinToken>() == 4);
+
+    extern "C" {
+        fn os_retain(object: *mut c_void) -> *mut c_void;
+        fn os_release(object: *mut c_void);
+        fn os_workgroup_join(wg: *mut c_void, token_out: *mut OsWorkgroupJoinToken) -> libc::c_int;
+        fn os_workgroup_leave(wg: *mut c_void, token: *mut OsWorkgroupJoinToken);
+    }
+
+    /// Owned `+1` reference to an `os_workgroup_t` (released on drop via `os_release`).
+    pub(super) struct WorkgroupRef(NonNull<c_void>);
+
+    // `os_workgroup_t` is reference-counted and safe to share across threads for
+    // joining/leaving; each thread owns its own join token.
+    unsafe impl Send for WorkgroupRef {}
+    unsafe impl Sync for WorkgroupRef {}
+
+    impl WorkgroupRef {
+        /// Adopt a `+1` retained `os_workgroup_t` returned by CoreAudio / AudioToolbox.
+        #[inline]
+        pub(super) unsafe fn from_retained(ptr: *mut c_void) -> Option<Self> {
+            NonNull::new(ptr).map(Self)
+        }
+
+        #[inline]
+        pub(super) fn as_ptr(&self) -> *mut c_void {
+            self.0.as_ptr()
+        }
+    }
+
+    impl Clone for WorkgroupRef {
+        fn clone(&self) -> Self {
+            unsafe {
+                let p = os_retain(self.0.as_ptr());
+                Self(NonNull::new_unchecked(p))
+            }
+        }
+    }
+
+    impl Drop for WorkgroupRef {
+        fn drop(&mut self) {
+            unsafe {
+                os_release(self.0.as_ptr());
+            }
+        }
+    }
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    static WORKGROUP_GEN: AtomicU64 = AtomicU64::new(0);
+    static ACTIVE: Mutex<Vec<(u64, WorkgroupRef)>> = Mutex::new(Vec::new());
+
+    pub(super) fn alloc_id() -> u64 {
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(super) fn register(id: u64, wg: WorkgroupRef) {
+        let mut g = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_top = g.last().map(|(_, w)| w.as_ptr());
+        if let Some(pos) = g.iter().position(|(k, _)| *k == id) {
+            g[pos].1 = wg;
+        } else {
+            g.push((id, wg));
+        }
+        let new_top = g.last().map(|(_, w)| w.as_ptr());
+        if new_top != prev_top {
+            WORKGROUP_GEN.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub(super) fn unregister(id: u64) {
+        let mut g = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_top = g.last().map(|(_, w)| w.as_ptr());
+        if let Some(pos) = g.iter().position(|(k, _)| *k == id) {
+            g.remove(pos);
+        }
+        let new_top = g.last().map(|(_, w)| w.as_ptr());
+        if new_top != prev_top {
+            WORKGROUP_GEN.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub(super) fn current() -> Option<WorkgroupRef> {
+        ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).last().map(|(_, w)| w.clone())
+    }
+
+    #[inline]
+    pub(crate) fn generation() -> u64 {
+        WORKGROUP_GEN.load(Ordering::Acquire)
+    }
+
+    struct ActiveJoin {
+        wg: WorkgroupRef,
+        token: OsWorkgroupJoinToken,
+        refs: usize,
+    }
+
+    impl Drop for ActiveJoin {
+        fn drop(&mut self) {
+            // SAFETY: `ActiveJoin` lives exclusively inside `THREAD_WG` TLS, so
+            // `Drop` runs on the exact thread that joined (including on thread
+            // exit if a guest never called `AvRevertMmThreadCharacteristics`).
+            // Each thread joins at most one workgroup at a time, so leave order
+            // is strictly LIFO, and `self.wg` stays retained until after leave.
+            unsafe {
+                os_workgroup_leave(self.wg.as_ptr(), &mut self.token);
+            }
+        }
+    }
+
+    thread_local! {
+        static THREAD_WG: RefCell<Option<ActiveJoin>> = const { RefCell::new(None) };
+    }
+
+    /// Same-thread (`!Send`) RAII guard keeping the calling thread joined to
+    /// the active CoreAudio `os_workgroup_t`. Re-entrant joins on the same
+    /// thread are reference-counted so out-of-order `AvRevertMmThreadCharacteristics`
+    /// calls never violate `os_workgroup_leave`'s LIFO requirement.
+    pub(crate) struct AudioWorkgroupGuard {
+        _not_send: PhantomData<*mut ()>,
+    }
+
+    impl Drop for AudioWorkgroupGuard {
+        fn drop(&mut self) {
+            let _ = THREAD_WG.try_with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if let Some(active) = slot.as_mut() {
+                    active.refs -= 1;
+                    if active.refs == 0 {
+                        *slot = None;
+                    }
+                }
+            });
+        }
+    }
+
+    pub(crate) fn join_current() -> Option<AudioWorkgroupGuard> {
+        if super::audio_rt_disabled() {
+            return None;
+        }
+        let target = current()?;
+        THREAD_WG
+            .try_with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if let Some(active) = slot.as_mut() {
+                    if active.wg.as_ptr() == target.as_ptr() {
+                        active.refs += 1;
+                        return Some(AudioWorkgroupGuard { _not_send: PhantomData });
+                    }
+                    // Already joined to a different workgroup; skip rather than
+                    // triggering `EALREADY` or risking non-LIFO leave.
+                    return None;
+                }
+                let mut token = OsWorkgroupJoinToken {
+                    sig: 0,
+                    opaque: [0; 36],
+                };
+                let rc = unsafe { os_workgroup_join(target.as_ptr(), &mut token) };
+                if rc == 0 {
+                    *slot = Some(ActiveJoin {
+                        wg: target,
+                        token,
+                        refs: 1,
+                    });
+                    Some(AudioWorkgroupGuard { _not_send: PhantomData })
+                } else {
+                    log::debug!(target: "audio", "os_workgroup_join failed: errno {rc}");
+                    None
+                }
+            })
+            .ok()
+            .flatten()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn current_thread_refs() -> usize {
+        THREAD_WG
+            .try_with(|cell| cell.borrow().as_ref().map_or(0, |a| a.refs))
+            .unwrap_or(0)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+mod workgroup {
+    pub(crate) struct AudioWorkgroupGuard;
+    #[inline]
+    pub(crate) fn generation() -> u64 {
+        0
+    }
+    #[inline]
+    pub(crate) fn join_current() -> Option<AudioWorkgroupGuard> {
+        None
+    }
+}
+
+pub(crate) use workgroup::AudioWorkgroupGuard;
+
+/// Monotonic counter bumped whenever the active CoreAudio `os_workgroup_t` changes.
+#[inline]
+pub(crate) fn audio_workgroup_generation() -> u64 {
+    workgroup::generation()
+}
+
+/// Join the calling real-time thread to the active CoreAudio `os_workgroup_t`,
+/// returning a same-thread RAII guard that leaves on drop (or thread exit).
+/// Returns `None` when no CoreAudio output unit is active, in headless/null
+/// mode, or when `PORT_AUDIO_RT=0`.
+#[inline]
+pub(crate) fn join_audio_workgroup() -> Option<AudioWorkgroupGuard> {
+    workgroup::join_current()
+}
+
 /// True when `PORT_AUDIO_VERBOSE=1` (or legacy `AW2_AUDIO_VERBOSE=1`) is set.
 #[inline]
 pub fn audio_verbose() -> bool {
@@ -1702,6 +1937,8 @@ impl OutputStream {
                 .name("wwise-audio-pump".into())
                 .spawn(move || {
                     promote_audio_helper_rt("wwise-audio-pump", period_ns);
+                    let mut wg_gen = if kind == Backend::CoreAudio { audio_workgroup_generation() } else { 0 };
+                    let mut _wg_guard = if kind == Backend::CoreAudio { join_audio_workgroup() } else { None };
                     s.diag.pump_port.store(crate::thread::sched::current_port(), Ordering::Relaxed);
                     let mut cached_gen = 0u64;
                     let mut cached_event: Option<Arc<crate::handles::Event>> = None;
@@ -1716,6 +1953,14 @@ impl OutputStream {
                     let spike_slice = expected_slice_client.saturating_add(128);
                     while !s.quit.load(Ordering::Acquire) {
                         if s.sema.wait() && !s.quit.load(Ordering::Acquire) {
+                            if kind == Backend::CoreAudio {
+                                let cur_gen = audio_workgroup_generation();
+                                if cur_gen != wg_gen {
+                                    _wg_guard = None;
+                                    _wg_guard = join_audio_workgroup();
+                                    wg_gen = cur_gen;
+                                }
+                            }
                             let wake_ns = if verbose { crate::hitch::now_ns() } else { 0 };
                             let ov = s.slice_exceeded_buffer.swap(0, Ordering::AcqRel);
                             if ov != 0 {
@@ -1988,6 +2233,7 @@ mod ca {
     const kAudioDevicePropertyDeviceUID: u32 = fourcc(b"uid ");
     const kAudioObjectPropertyName: u32 = fourcc(b"lnam");
     const kAudioDevicePropertyBufferFrameSize: u32 = fourcc(b"fsiz");
+    const kAudioDevicePropertyIOThreadOSWorkgroup: u32 = fourcc(b"oswg");
     const kAudioDevicePropertyProcessorOverload: u32 = fourcc(b"over");
     const kAudioDevicePropertyLatency: u32 = fourcc(b"ltnc");
     const kAudioDevicePropertySafetyOffset: u32 = fourcc(b"saft");
@@ -2007,6 +2253,7 @@ mod ca {
     const kAudioUnitSubType_DefaultOutput: u32 = fourcc(b"def ");
     const kAudioUnitManufacturer_Apple: u32 = fourcc(b"appl");
     const kAudioOutputUnitProperty_CurrentDevice: u32 = 2000;
+    const kAudioOutputUnitProperty_OSWorkgroup: u32 = 2015;
     const kAudioUnitProperty_StreamFormat: u32 = 8;
     const kAudioUnitProperty_SetRenderCallback: u32 = 23;
     const kAudioUnitProperty_MaximumFramesPerSlice: u32 = 14;
@@ -2870,14 +3117,76 @@ mod ca {
     /// An output unit. Created, started, stopped and disposed on the control thread.
     pub struct Unit {
         au: AudioUnit,
+        dev: u32,
+        use_default: bool,
+        wg_id: u64,
         overload_dev: Option<AudioObjectID>,
         _shared: Arc<StreamShared>,
     }
     unsafe impl Send for Unit {}
 
     #[derive(Clone, Copy)]
-    pub struct Handle(AudioUnit);
+    pub struct Handle {
+        au: AudioUnit,
+        dev: u32,
+        use_default: bool,
+        wg_id: u64,
+    }
     unsafe impl Send for Handle {}
+
+    unsafe fn query_unit_workgroup(au: AudioUnit, dev: u32, use_default: bool) -> Option<workgroup::WorkgroupRef> {
+        let mut wg: *mut c_void = std::ptr::null_mut();
+        let mut sz = std::mem::size_of::<*mut c_void>() as u32;
+        if AudioUnitGetProperty(
+            au,
+            kAudioOutputUnitProperty_OSWorkgroup,
+            kAudioUnitScope_Global,
+            0,
+            &mut wg as *mut *mut c_void as *mut c_void,
+            &mut sz,
+        ) == 0
+        {
+            if let Some(r) = workgroup::WorkgroupRef::from_retained(wg) {
+                return Some(r);
+            }
+        }
+        let target_dev = if !use_default && dev != 0 {
+            Some(dev)
+        } else {
+            let mut cur_dev: u32 = 0;
+            let mut dsz = 4u32;
+            if AudioUnitGetProperty(
+                au,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &mut cur_dev as *mut u32 as *mut c_void,
+                &mut dsz,
+            ) == 0
+                && cur_dev != 0
+            {
+                Some(cur_dev)
+            } else {
+                default_output()
+            }
+        }?;
+        let mut hal_wg: *mut c_void = std::ptr::null_mut();
+        let mut hsz = std::mem::size_of::<*mut c_void>() as u32;
+        let a = addr(kAudioDevicePropertyIOThreadOSWorkgroup, kAudioObjectPropertyScopeGlobal);
+        if AudioObjectGetPropertyData(
+            target_dev,
+            &a,
+            0,
+            std::ptr::null(),
+            &mut hsz,
+            &mut hal_wg as *mut *mut c_void as *mut c_void,
+        ) == 0
+        {
+            workgroup::WorkgroupRef::from_retained(hal_wg)
+        } else {
+            None
+        }
+    }
 
     unsafe extern "C" fn render(refcon: *mut c_void, flags: *mut u32, _ts: *const c_void, _bus: u32, frames: u32, data: *mut AudioBufferList) -> OSStatus {
         let s = &*(refcon as *const StreamShared);
@@ -2948,7 +3257,7 @@ mod ca {
                 let mut au: AudioUnit = std::ptr::null_mut();
                 check(AudioComponentInstanceNew(comp, &mut au), "AudioComponentInstanceNew")?;
                 let refcon = Arc::as_ptr(&shared) as *mut c_void;
-                let mut u = Unit { au, overload_dev: None, _shared: shared }; // disposes on early return
+                let mut u = Unit { au, dev, use_default, wg_id: workgroup::alloc_id(), overload_dev: None, _shared: shared }; // disposes on early return
                 let set = |id: u32, scope: u32, data: *const c_void, size: usize, what: &str| check(AudioUnitSetProperty(au, id, scope, 0, data, size as u32), what);
                 if !use_default {
                     set(kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, &dev as *const u32 as *const c_void, 4, "set CurrentDevice")?;
@@ -2987,6 +3296,9 @@ mod ca {
                 let cb = AURenderCallbackStruct { inputProc: render, inputProcRefCon: refcon };
                 set(kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, &cb as *const _ as *const c_void, std::mem::size_of_val(&cb), "set RenderCallback")?;
                 check(AudioUnitInitialize(au), "AudioUnitInitialize")?;
+                if let Some(wg) = query_unit_workgroup(au, dev, use_default) {
+                    workgroup::register(u.wg_id, wg);
+                }
                 if audio_verbose() && dev != 0 {
                     let ov_addr = addr(kAudioDevicePropertyProcessorOverload, kAudioObjectPropertyScopeGlobal);
                     if AudioObjectAddPropertyListener(dev, &ov_addr, overload_listener, std::ptr::null_mut()) == 0 {
@@ -3005,20 +3317,30 @@ mod ca {
         }
 
         pub fn handle(&self) -> Handle {
-            Handle(self.au)
+            Handle {
+                au: self.au,
+                dev: self.dev,
+                use_default: self.use_default,
+                wg_id: self.wg_id,
+            }
         }
     }
 
     pub fn start(h: Handle) -> Result<(), String> {
-        check(unsafe { AudioOutputUnitStart(h.0) }, "AudioOutputUnitStart")
+        check(unsafe { AudioOutputUnitStart(h.au) }, "AudioOutputUnitStart")?;
+        if let Some(wg) = unsafe { query_unit_workgroup(h.au, h.dev, h.use_default) } {
+            workgroup::register(h.wg_id, wg);
+        }
+        Ok(())
     }
 
     pub fn stop(h: Handle) {
-        unsafe { AudioOutputUnitStop(h.0) };
+        unsafe { AudioOutputUnitStop(h.au) };
     }
 
     impl Drop for Unit {
         fn drop(&mut self) {
+            workgroup::unregister(self.wg_id);
             unsafe {
                 if let Some(dev) = self.overload_dev.take() {
                     let ov_addr = addr(kAudioDevicePropertyProcessorOverload, kAudioObjectPropertyScopeGlobal);
@@ -3057,6 +3379,7 @@ mod ca {
     const kAudioUnitProperty_SetRenderCallback: u32 = 23;
     const kAudioUnitProperty_MaximumFramesPerSlice: u32 = 14;
     const kAudioOutputUnitProperty_EnableIO: u32 = 2003;
+    const kAudioOutputUnitProperty_OSWorkgroup: u32 = 2015;
     const kAudioUnitScope_Global: u32 = 0;
     const kAudioUnitScope_Input: u32 = 1;
     const kAudioUnitScope_Output: u32 = 2;
@@ -3117,6 +3440,7 @@ mod ca {
         fn AudioComponentInstanceNew(c: AudioComponent, out: *mut AudioUnit) -> OSStatus;
         fn AudioComponentInstanceDispose(u: AudioUnit) -> OSStatus;
         fn AudioUnitSetProperty(u: AudioUnit, id: u32, scope: u32, elem: u32, data: *const c_void, size: u32) -> OSStatus;
+        fn AudioUnitGetProperty(u: AudioUnit, id: u32, scope: u32, elem: u32, data: *mut c_void, size: *mut u32) -> OSStatus;
         fn AudioUnitInitialize(u: AudioUnit) -> OSStatus;
         fn AudioUnitUninitialize(u: AudioUnit) -> OSStatus;
         fn AudioOutputUnitStart(u: AudioUnit) -> OSStatus;
@@ -3193,13 +3517,35 @@ mod ca {
 
     pub struct Unit {
         au: AudioUnit,
+        wg_id: u64,
         _shared: Arc<StreamShared>,
     }
     unsafe impl Send for Unit {}
 
     #[derive(Clone, Copy)]
-    pub struct Handle(AudioUnit);
+    pub struct Handle {
+        au: AudioUnit,
+        wg_id: u64,
+    }
     unsafe impl Send for Handle {}
+
+    unsafe fn query_unit_workgroup(au: AudioUnit) -> Option<workgroup::WorkgroupRef> {
+        let mut wg: *mut c_void = std::ptr::null_mut();
+        let mut sz = std::mem::size_of::<*mut c_void>() as u32;
+        if AudioUnitGetProperty(
+            au,
+            kAudioOutputUnitProperty_OSWorkgroup,
+            kAudioUnitScope_Global,
+            0,
+            &mut wg as *mut *mut c_void as *mut c_void,
+            &mut sz,
+        ) == 0
+        {
+            workgroup::WorkgroupRef::from_retained(wg)
+        } else {
+            None
+        }
+    }
 
     unsafe extern "C" fn render(refcon: *mut c_void, flags: *mut u32, _ts: *const c_void, _bus: u32, frames: u32, data: *mut AudioBufferList) -> OSStatus {
         let s = &*(refcon as *const StreamShared);
@@ -3268,7 +3614,7 @@ mod ca {
                 let mut au: AudioUnit = std::ptr::null_mut();
                 check(AudioComponentInstanceNew(comp, &mut au), "AudioComponentInstanceNew")?;
                 let refcon = Arc::as_ptr(&shared) as *mut c_void;
-                let u = Unit { au, _shared: shared };
+                let u = Unit { au, wg_id: workgroup::alloc_id(), _shared: shared };
                 let enable: u32 = 1;
                 let _ = AudioUnitSetProperty(au, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &enable as *const u32 as *const c_void, 4);
                 let asbd = AudioStreamBasicDescription {
@@ -3294,6 +3640,9 @@ mod ca {
                     "set RenderCallback",
                 )?;
                 check(AudioUnitInitialize(au), "AudioUnitInitialize")?;
+                if let Some(wg) = query_unit_workgroup(au) {
+                    workgroup::register(u.wg_id, wg);
+                }
                 let slice = if granted > 0 { granted } else { io_request.max(128) };
                 log::info!(target: "audio", "CoreAudio(iOS RemoteIO): client {rate} Hz {channels} ch float32, IO slice {slice} frames");
                 Ok((u, slice))
@@ -3301,26 +3650,30 @@ mod ca {
         }
 
         pub fn handle(&self) -> Handle {
-            Handle(self.au)
+            Handle { au: self.au, wg_id: self.wg_id }
         }
     }
 
     // All Unit operations, including Drop, run on the CoreAudio control thread.
     // Track requested playback separately from transient session availability.
     thread_local! {
-        static PLAYING: std::cell::RefCell<Vec<AudioUnit>> = const { std::cell::RefCell::new(Vec::new()) };
+        static PLAYING: std::cell::RefCell<Vec<(AudioUnit, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
         static PAUSED: Cell<bool> = const { Cell::new(false) };
     }
 
     pub fn session_active(active: bool) {
         PAUSED.set(!active);
         PLAYING.with_borrow(|units| {
-            for &unit in units {
+            for &(unit, wg_id) in units {
                 let status = unsafe {
                     if active { AudioOutputUnitStart(unit) } else { AudioOutputUnitStop(unit) }
                 };
                 if status != 0 {
                     log::warn!("RemoteIO session change failed: {status}");
+                } else if active {
+                    if let Some(wg) = unsafe { query_unit_workgroup(unit) } {
+                        workgroup::register(wg_id, wg);
+                    }
                 }
             }
         });
@@ -3328,23 +3681,27 @@ mod ca {
 
     pub fn start(h: Handle) -> Result<(), String> {
         if !PAUSED.get() {
-            check(unsafe { AudioOutputUnitStart(h.0) }, "AudioOutputUnitStart")?;
+            check(unsafe { AudioOutputUnitStart(h.au) }, "AudioOutputUnitStart")?;
+            if let Some(wg) = unsafe { query_unit_workgroup(h.au) } {
+                workgroup::register(h.wg_id, wg);
+            }
         }
         PLAYING.with_borrow_mut(|units| {
-            if !units.contains(&h.0) {
-                units.push(h.0);
+            if !units.iter().any(|&(u, _)| u == h.au) {
+                units.push((h.au, h.wg_id));
             }
         });
         Ok(())
     }
 
     pub fn stop(h: Handle) {
-        PLAYING.with_borrow_mut(|units| units.retain(|&u| u != h.0));
-        unsafe { AudioOutputUnitStop(h.0) };
+        PLAYING.with_borrow_mut(|units| units.retain(|&(u, _)| u != h.au));
+        unsafe { AudioOutputUnitStop(h.au) };
     }
 
     impl Drop for Unit {
         fn drop(&mut self) {
+            workgroup::unregister(self.wg_id);
             stop(self.handle());
             unsafe {
                 AudioUnitUninitialize(self.au);
@@ -3393,6 +3750,41 @@ pub fn create_private_aggregate(uid: &str, name: &str, sub_uid: &str) -> Result<
 #[cfg(all(test, target_os = "macos"))]
 pub fn destroy_private_aggregate(id: u32) -> Result<(), String> {
     ca_sync(move || ca::aggregate::destroy(id))
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
+pub(crate) struct TestAudioWorkgroup {
+    id: u64,
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
+impl Drop for TestAudioWorkgroup {
+    fn drop(&mut self) {
+        workgroup::unregister(self.id);
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
+pub(crate) fn register_test_audio_workgroup(name: &std::ffi::CStr) -> Option<TestAudioWorkgroup> {
+    #[link(name = "AudioToolbox", kind = "framework")]
+    extern "C" {
+        fn AudioWorkIntervalCreate(
+            name: *const libc::c_char,
+            clock: u32,
+            attr: *mut std::ffi::c_void,
+        ) -> *mut std::ffi::c_void;
+    }
+    const OS_CLOCK_MACH_ABSOLUTE_TIME: u32 = 32;
+    let ptr = unsafe { AudioWorkIntervalCreate(name.as_ptr(), OS_CLOCK_MACH_ABSOLUTE_TIME, std::ptr::null_mut()) };
+    let wg = unsafe { workgroup::WorkgroupRef::from_retained(ptr)? };
+    let id = workgroup::alloc_id();
+    workgroup::register(id, wg);
+    Some(TestAudioWorkgroup { id })
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
+pub(crate) fn audio_workgroup_thread_refs() -> usize {
+    workgroup::current_thread_refs()
 }
 
 #[cfg(test)]
@@ -3560,5 +3952,45 @@ mod tap_tests {
         assert!(!super::resolve_use_null_in_headless(None, Some("coreaudio"), Some("1"), None));
         assert!(super::resolve_use_null_in_headless(Some("null"), None, Some("0"), None));
         assert!(super::resolve_use_null_in_headless(Some("null"), Some("coreaudio"), None, None));
+    }
+
+    #[test]
+    fn os_workgroup_join_leave_refcounts_and_is_none_when_inactive() {
+        let _audio_guard = crate::audio::audio_test_lock();
+        super::force_backend(Some(super::Backend::Null));
+
+        // With no active CoreAudio output unit, joining returns None cleanly.
+        assert!(super::join_audio_workgroup().is_none());
+
+        // Register a real AudioToolbox workgroup interval and verify same-thread
+        // join, re-entrant refcounting, out-of-order drop, and clean thread exit.
+        let wg = super::register_test_audio_workgroup(c"port-factory-test-wg")
+            .expect("AudioWorkIntervalCreate should succeed on macOS");
+
+        std::thread::spawn(|| {
+            if !super::audio_rt_disabled() {
+                super::promote_audio_helper_rt("wg-test", 10_000_000);
+                let g1 = super::join_audio_workgroup().expect("join real os_workgroup on RT thread");
+                assert_eq!(super::audio_workgroup_thread_refs(), 1);
+                let g2 = super::join_audio_workgroup().expect("re-entrant join bumps refcount");
+                assert_eq!(super::audio_workgroup_thread_refs(), 2);
+                // Out-of-order drop must stay safe (decrements 2 -> 1 without leaving).
+                drop(g1);
+                assert_eq!(super::audio_workgroup_thread_refs(), 1);
+                drop(g2);
+                assert_eq!(super::audio_workgroup_thread_refs(), 0);
+
+                // Forgetting g3 leaves ActiveJoin in THREAD_WG, whose TLS Drop must
+                // still call os_workgroup_leave cleanly before the thread exits.
+                let g3 = super::join_audio_workgroup().expect("re-join after leave");
+                std::mem::forget(g3);
+            }
+        })
+        .join()
+        .unwrap();
+
+        // Dropping `wg` unregisters it so subsequent joins return None.
+        drop(wg);
+        assert!(super::join_audio_workgroup().is_none());
     }
 }

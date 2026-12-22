@@ -13,6 +13,7 @@
 use crate::strings::*;
 use crate::thread::sched;
 use crate::types::*;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -64,6 +65,14 @@ struct Reg {
 static REGS: Mutex<Vec<Reg>> = Mutex::new(Vec::new());
 static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static NEXT_TASK_INDEX: AtomicU32 = AtomicU32::new(1);
+
+// Same-thread `os_workgroup_t` join guards keyed by AVRT handle. Storing them
+// in TLS ensures `os_workgroup_leave` always executes on the joining thread,
+// even if a guest thread exits without calling `AvRevertMmThreadCharacteristics`.
+thread_local! {
+    static WG_GUARDS: RefCell<Vec<(usize, crate::audio::backend::AudioWorkgroupGuard)>> =
+        const { RefCell::new(Vec::new()) };
+}
 
 fn rt_disabled() -> bool {
     crate::audio::backend::audio_rt_disabled()
@@ -137,6 +146,12 @@ unsafe fn set_task(task: &str, index: *mut u32) -> HANDLE {
         index.write_unaligned(NEXT_TASK_INDEX.fetch_add(1, Ordering::AcqRel));
     }
     let handle = 0x4176_7274_0000usize + 4 * (NEXT_HANDLE.fetch_add(1, Ordering::Relaxed) + 1);
+    if class == Class::Realtime {
+        if let Some(guard) = crate::audio::backend::join_audio_workgroup() {
+            let _ = WG_GUARDS.try_with(|cell| cell.borrow_mut().push((handle, guard)));
+            log::debug!(target: "audio", "AvSetMmThreadCharacteristics({task:?}) tid 0x{tid:x} joined active os_workgroup");
+        }
+    }
     REGS.lock().unwrap().push(Reg {
         handle, port, owner: std::thread::current().id(), tid, task: task.to_string(), class,
     });
@@ -214,6 +229,12 @@ pub unsafe extern "win64" fn AvRevertMmThreadCharacteristics(h: HANDLE) -> BOOL 
         return FALSE;
     };
     if r.class == Class::Realtime {
+        let _ = WG_GUARDS.try_with(|cell| {
+            let mut v = cell.borrow_mut();
+            if let Some(pos) = v.iter().position(|(id, _)| *id == r.handle) {
+                drop(v.swap_remove(pos));
+            }
+        });
         if let Err(kr) = sched::set_standard_policy(r.port) {
             log::warn!(target: "audio", "AvRevertMmThreadCharacteristics: standard policy failed (kern_return {kr})");
         }
@@ -387,6 +408,34 @@ mod tests {
                 sched::time_constraint(sched::current_port()).is_none(),
                 "Pro Audio revert should drop Mach RT"
             );
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[test]
+    fn pro_audio_joins_and_leaves_active_os_workgroup() {
+        let _audio = crate::audio::audio_test_lock();
+        crate::audio::backend::force_backend(Some(crate::audio::backend::Backend::Null));
+        let _wg = crate::audio::backend::register_test_audio_workgroup(c"port-factory-avrt-wg")
+            .expect("AudioWorkIntervalCreate should succeed");
+        std::thread::spawn(|| unsafe {
+            let mut idx = 0u32;
+            let pro = b"Pro Audio\0";
+            let h1 = AvSetMmThreadCharacteristicsA(pro.as_ptr() as LPCSTR, &mut idx);
+            let h2 = AvSetMmThreadCharacteristicsA(b"Audio\0".as_ptr() as LPCSTR, &mut idx);
+            assert!(!h1.is_null() && !h2.is_null());
+            if !rt_disabled() {
+                assert_eq!(crate::audio::backend::audio_workgroup_thread_refs(), 2);
+            }
+            // Revert in FIFO (out-of-order) sequence; refcount must prevent premature leave.
+            assert_eq!(AvRevertMmThreadCharacteristics(h1), TRUE);
+            if !rt_disabled() {
+                assert_eq!(crate::audio::backend::audio_workgroup_thread_refs(), 1);
+            }
+            assert_eq!(AvRevertMmThreadCharacteristics(h2), TRUE);
+            assert_eq!(crate::audio::backend::audio_workgroup_thread_refs(), 0);
         })
         .join()
         .unwrap();
