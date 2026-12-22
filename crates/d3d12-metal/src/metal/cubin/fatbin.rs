@@ -1,9 +1,9 @@
 //! NVIDIA CUDA fatbin container (`0xBA55ED50`) and plain-PTX extractor.
 //!
-//! Pure-Rust, zero-dependency parser used to extract uncompressed or
-//! LZ4-block-compressed PTX payloads from user-supplied cubin/fatbin blobs
-//! passed to `NvAPI_D3D12_CreateCubinComputeShader*` (or scanned offline from
-//! a DLL). No NVIDIA code or shader data is bundled in this repository.
+//! Extracts uncompressed, LZ4-block-compressed, or Zstandard-compressed PTX
+//! payloads from user-supplied cubin/fatbin blobs passed to
+//! `NvAPI_D3D12_CreateCubinComputeShader*` (or scanned offline from a DLL).
+//! No NVIDIA code or shader data is bundled in this repository.
 
 /// Little-endian magic for NVIDIA fatbin wrapper v1.
 pub const FATBIN_MAGIC: u32 = 0xBA55_ED50;
@@ -11,6 +11,7 @@ pub const FATBIN_MAGIC: u32 = 0xBA55_ED50;
 const FATBIN_KIND_PTX: u16 = 1;
 const FATBIN_FLAG_COMPRESSED: u32 = 0x0000_0040;
 const FATBIN_FLAG_COMPRESSED_2: u32 = 0x0000_2000;
+const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
 /// Single extracted PTX source module from a fatbin (or standalone PTX buffer).
 #[derive(Debug, Clone)]
@@ -37,6 +38,37 @@ fn rd_u32(b: &[u8], off: usize) -> Option<u32> {
 #[inline]
 fn rd_u64(b: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(off..off + 8)?.try_into().ok()?))
+}
+
+/// Bounds-checked Zstandard frame decompression for newer CUDA fatbin entries
+/// (CUDA 13+ / PTX 9.x payloads tagged with `FATBIN_FLAG_COMPRESSED` whose
+/// payload begins with the standard `0xFD2FB528` Zstd frame magic).
+fn zstd_decompress_frame(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+    if expected_len > 256 * 1024 * 1024 {
+        return Err(format!("fatbin Zstd uncompressed size too large: {expected_len}"));
+    }
+    let mut out = vec![0u8; expected_len];
+    let n = unsafe {
+        zstd_sys::ZSTD_decompress(
+            out.as_mut_ptr().cast(),
+            expected_len,
+            src.as_ptr().cast(),
+            src.len(),
+        )
+    };
+    if unsafe { zstd_sys::ZSTD_isError(n) } != 0 {
+        let msg = unsafe {
+            let p = zstd_sys::ZSTD_getErrorName(n);
+            if p.is_null() {
+                "unknown error".to_string()
+            } else {
+                std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        };
+        return Err(format!("fatbin Zstd decompress failed: {msg}"));
+    }
+    out.truncate(n);
+    Ok(out)
 }
 
 /// Bounds-checked LZ4 raw block decompression matching NVIDIA fatbin entries.
@@ -172,7 +204,11 @@ pub fn extract_ptx_entries(blob: &[u8]) -> Result<Vec<PtxEntry>, String> {
                     } else {
                         pay
                     };
-                    lz4_decompress_block(slice, decsz)?
+                    if slice.starts_with(&ZSTD_FRAME_MAGIC) {
+                        zstd_decompress_frame(slice, decsz)?
+                    } else {
+                        lz4_decompress_block(slice, decsz)?
+                    }
                 } else {
                     pay.to_vec()
                 };
@@ -383,6 +419,42 @@ mod tests {
         assert_eq!(sel.arch, 89);
         assert!(sel.ptx.contains("sm_89"));
         assert_eq!(scan_all_fatbins(&fb).len(), 1);
+    }
+
+    #[test]
+    fn extracts_zstd_compressed_fatbin() {
+        let ptx = b".version 9.4\n.target sm_89\n.visible .entry kz() { ret; }\0";
+        let bound = unsafe { zstd_sys::ZSTD_compressBound(ptx.len()) };
+        let mut comp = vec![0u8; bound];
+        let csz = unsafe {
+            zstd_sys::ZSTD_compress(comp.as_mut_ptr().cast(), bound, ptx.as_ptr().cast(), ptx.len(), 3)
+        };
+        assert_eq!(unsafe { zstd_sys::ZSTD_isError(csz) }, 0);
+        comp.truncate(csz);
+        assert!(comp.starts_with(&ZSTD_FRAME_MAGIC));
+
+        let mut entry = vec![0u8; 64];
+        entry[0..2].copy_from_slice(&1u16.to_le_bytes());
+        entry[4..8].copy_from_slice(&64u32.to_le_bytes());
+        let psz = (comp.len() + 7) & !7;
+        entry[8..16].copy_from_slice(&(psz as u64).to_le_bytes());
+        entry[16..20].copy_from_slice(&(csz as u32).to_le_bytes());
+        entry[20..24].copy_from_slice(&FATBIN_FLAG_COMPRESSED.to_le_bytes());
+        entry[28..32].copy_from_slice(&89u32.to_le_bytes());
+        entry[56..60].copy_from_slice(&(ptx.len() as u32).to_le_bytes());
+        entry.extend_from_slice(&comp);
+        entry.resize(64 + psz, 0);
+
+        let mut fb = Vec::new();
+        fb.extend_from_slice(&FATBIN_MAGIC.to_le_bytes());
+        fb.extend_from_slice(&1u16.to_le_bytes());
+        fb.extend_from_slice(&16u16.to_le_bytes());
+        fb.extend_from_slice(&(entry.len() as u64).to_le_bytes());
+        fb.extend_from_slice(&entry);
+
+        let sel = select_ptx(&fb, Some("kz")).unwrap();
+        assert_eq!(sel.arch, 89);
+        assert!(sel.ptx.contains(".entry kz()"));
     }
 
     #[test]

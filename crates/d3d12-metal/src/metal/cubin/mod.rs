@@ -29,14 +29,14 @@ use super::pipeline::{compute_pipeline_from_function_tg, MtlComputePipeline};
 use super::resource::MtlBuffer;
 
 /// Bump whenever `ptx.rs` codegen changes so on-disk PSO archives stay fresh.
-pub(crate) const TRANSLATOR_VERSION: &str = "v18";
+pub(crate) const TRANSLATOR_VERSION: &str = "v21";
 
 const MAX_TEX_SLOTS: usize = 8192;
 const MAX_SURF_SLOTS: usize = 4096;
 /// Number of striped 32-bit device locks backing emulated 64-bit `atom`/`red`
 /// `min`/`max` (Metal has no signed 64-bit or value-returning 64-bit atomics).
 /// Must be a power of two.
-const ATOM_LOCK_COUNT: usize = 16384;
+const ATOM_LOCK_COUNT: usize = 262_144;
 const PARAM_ALIGN: usize = 256;
 /// Maximum total `device` scratch bytes allocated for a single dispatch whose
 /// shared memory spilled beyond Apple Silicon's 32 KiB on-chip `threadgroup` SRAM.
@@ -59,6 +59,8 @@ pub struct CompiledCubin {
     pub mma_tg_bytes: usize,
     pub local_bytes: usize,
     pub arch: u32,
+    _ro_globals: Option<Retained<MtlBuffer>>,
+    ro_globals_va: u64,
     pending: Mutex<Option<(String, String, String)>>, // (msl, msl_name, label) freed once compiled
     pso: OnceLock<Result<Retained<MtlComputePipeline>, String>>,
 }
@@ -124,6 +126,7 @@ struct CudaObjTableHeader {
 #[derive(Clone, Copy)]
 struct CudaTexSlot {
     tex_id: u64,
+    utex_id: u64,
     smp_id: u64,
     valid: u32,
     pad: u32,
@@ -133,13 +136,14 @@ struct CudaTexSlot {
 #[derive(Clone, Copy)]
 struct CudaSurfSlot {
     rw_id: u64,
+    urw_id: u64,
     valid: u32,
     fmt: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<CudaObjTableHeader>() == 40);
-const _: () = assert!(std::mem::size_of::<CudaTexSlot>() == 24);
-const _: () = assert!(std::mem::size_of::<CudaSurfSlot>() == 16);
+const _: () = assert!(std::mem::size_of::<CudaTexSlot>() == 32);
+const _: () = assert!(std::mem::size_of::<CudaSurfSlot>() == 24);
 
 const HEADER_BYTES: usize = 64;
 const TEX_OFFSET: usize = HEADER_BYTES;
@@ -243,7 +247,7 @@ impl ObjTable {
         }
         let idx = self.tex_next;
         self.tex_next += 1;
-        let slot = CudaTexSlot { tex_id, smp_id: smp, valid: 1, pad: 0 };
+        let slot = CudaTexSlot { tex_id, utex_id: tex_id, smp_id: smp, valid: 1, pad: 0 };
         unsafe {
             let dst = self.cpu.add(TEX_OFFSET + (idx as usize) * std::mem::size_of::<CudaTexSlot>());
             std::ptr::write_unaligned(dst as *mut CudaTexSlot, slot);
@@ -277,7 +281,7 @@ impl ObjTable {
         }
         let idx = self.surf_next;
         self.surf_next += 1;
-        let slot = CudaSurfSlot { rw_id, valid: 1, fmt };
+        let slot = CudaSurfSlot { rw_id, urw_id: rw_id, valid: 1, fmt };
         unsafe {
             let dst = self.cpu.add(SURF_OFFSET + (idx as usize) * std::mem::size_of::<CudaSurfSlot>());
             std::ptr::write_unaligned(dst as *mut CudaSurfSlot, slot);
@@ -434,6 +438,28 @@ fn translate_blob_with_opts(
         let fname = format!("{h:016x}_{}{s_dev}{s_nax}.metal", translated.entry_name);
         let _ = std::fs::write(dir.join(fname), &translated.msl);
     }
+    let (ro_globals_buf, ro_globals_va) = if !translated.ro_global_bytes.is_empty() {
+        let d = super::device().ok_or("cubin: no Metal device for read-only .global data")?;
+        let len = align_up_16(translated.ro_global_bytes.len()).max(16);
+        let buf = d
+            .dev
+            .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+            .ok_or("cubin: failed to allocate read-only .global buffer")?;
+        unsafe {
+            let dst = buf.contents().as_ptr() as *mut u8;
+            std::ptr::write_bytes(dst, 0, len);
+            std::ptr::copy_nonoverlapping(
+                translated.ro_global_bytes.as_ptr(),
+                dst,
+                translated.ro_global_bytes.len(),
+            );
+        }
+        d.add_resident(ProtocolObject::from_ref(&*buf));
+        let va = buf.gpuAddress();
+        (Some(buf), va)
+    } else {
+        (None, 0)
+    };
     let label = format!("{} (sm_{}, {}x{}x{})", translated.entry_name, ptx_entry.arch, bx, by, bz);
     let compiled = Arc::new(CompiledCubin {
         entry_name: translated.entry_name.clone(),
@@ -448,6 +474,8 @@ fn translate_blob_with_opts(
         mma_tg_bytes: translated.mma_tg_bytes,
         local_bytes: translated.local_bytes,
         arch: ptx_entry.arch,
+        _ro_globals: ro_globals_buf,
+        ro_globals_va,
         pending: Mutex::new(Some((translated.msl.clone(), translated.msl_name.clone(), label))),
         pso: OnceLock::new(),
     });
@@ -743,9 +771,10 @@ pub(crate) fn encode_launch(
             r.upload(&padded, PARAM_ALIGN)?
         };
         let ia = if shader.uses_smem_info {
-            let mut info = [0u8; 8];
+            let mut info = [0u8; 16];
             info[0..4].copy_from_slice(&dyn_shared_bytes.to_le_bytes());
             info[4..8].copy_from_slice(&(tg_stride as u32).to_le_bytes());
+            info[8..16].copy_from_slice(&shader.ro_globals_va.to_le_bytes());
             Some(r.upload(&info, 16)?)
         } else {
             None
@@ -3134,6 +3163,26 @@ DONE:
         }
         assert!(saw_init, "at least one contending thread must observe initial value");
         destroy_shader(h);
+
+        // Dead `atom.global.min.s64` destinations drop `need_ret` to `false`
+        // so the zero-fence high-word skip fires; live destinations stay `true`.
+        let ptx_dead = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_atom64_dead(.param .u64 p) {
+    .reg .u64 %rd<4>;
+    ld.param.u64 %rd0, [p];
+    atom.global.min.s64 %rd1, [%rd0], 7;
+    atom.global.min.s64 %rd2, [%rd0+8], 9;
+    st.global.u64 [%rd0+16], %rd2;
+    ret;
+}
+"#;
+        let tr = ptx::translate_entry(ptx_dead, Some("test_atom64_dead")).unwrap();
+        let body = &tr.msl[tr.msl.find("kernel void").unwrap()..];
+        assert!(body.contains("true, false, false, _lane)"), "dead dst should pass need_ret=false:\n{body}");
+        assert!(body.contains("true, false, true, _lane)"), "live dst should keep need_ret=true:\n{body}");
     }
 
     #[test]
@@ -3432,9 +3481,10 @@ exit_early:
             );
         }
         // Unreferenced module-scope `.global` declarations (e.g. dead nvcc constants) remain
-        // harmless, and a local/param/shared symbol of the same name shadows them, while any
-        // actual reference to a module-scope `.global` variable is rejected cleanly instead of
-        // aliasing read-only `_cmem` offsets as device pointers.
+        // harmless, and a local/param/shared symbol of the same name shadows them. Initialized
+        // read-only `.global` arrays are backed by a resident device buffer (`ro_globals_va`,
+        // not `_cmem`), while uninitialized, `.func`-referenced, or writable/escaped `.global`
+        // variables are rejected cleanly.
         let ok_global_unused = ".version 8.3\n.target sm_89\n.address_size 64\n.global .u32 unused_g = 5;\n.global .u32 shadowed = 7;\n.visible .entry e(.param .u64 shadowed) { .reg .u64 %rd0; ld.param.u64 %rd0, [shadowed]; ret; }\n";
         assert!(ptx::translate_entry_with_opts(ok_global_unused, Some("e"), &ptx::TranslateOpts::default()).is_ok());
         for bad_global in [
@@ -3442,12 +3492,12 @@ exit_early:
             "red.global.add.u32 [counter], 1;",
             "st.global.u32 [counter], %r0;",
             "st.global.u32 [counter+4], %r0;",
-            "ld.global.u32 %r0, [counter];",
-            "ld.u32 %r0, [counter];",
-            "mov.u64 %rd0, counter;",
-            "mov.u64 %rd0, counter+4;",
-            "cvta.to.global.u64 %rd0, counter;",
             "cp.async.ca.shared.global [s], [counter], 4;",
+            "ld.global.u32 %r0, [uninit_counter];",
+            "ld.u32 %r0, [uninit_counter];",
+            "mov.u64 %rd0, uninit_counter;",
+            "mov.u64 %rd0, uninit_counter+4;",
+            "cvta.to.global.u64 %rd0, uninit_counter;",
             "st.global.u32 [c_lut], %r0;",
             "atom.global.add.u32 %r0, [c_lut], 1;",
             "red.global.add.u32 [c_lut], 1;",
@@ -3455,7 +3505,7 @@ exit_early:
             "cp.async.ca.shared.global [s], [c_lut], 4;",
         ] {
             let p = format!(
-                ".version 8.3\n.target sm_89\n.address_size 64\n.global .align 4 .u32 counter[2] = {{ 5, 6 }};\n.const .align 4 .u32 c_lut[2] = {{ 1, 2 }};\n.visible .entry e() {{ .shared .align 4 .b8 s[16]; .reg .u32 %r<2>; .reg .u64 %rd<2>; {bad_global} ret; }}\n"
+                ".version 8.3\n.target sm_89\n.address_size 64\n.global .align 4 .u32 counter[2] = {{ 5, 6 }};\n.global .align 4 .u32 uninit_counter[2];\n.const .align 4 .u32 c_lut[2] = {{ 1, 2 }};\n.visible .entry e() {{ .shared .align 4 .b8 s[16]; .reg .u32 %r<2>; .reg .u64 %rd<2>; {bad_global} ret; }}\n"
             );
             let err = ptx::translate_entry_with_opts(&p, Some("e"), &ptx::TranslateOpts::default())
                 .expect_err(&format!("expected rejection for {bad_global}"));
@@ -3466,6 +3516,10 @@ exit_early:
                 );
             }
         }
+        let ok_ro_global = ".version 8.3\n.target sm_89\n.address_size 64\n.global .align 4 .u32 counter[2] = { 5, 6 };\n.visible .entry e() { .reg .u32 %r0; ld.global.u32 %r0, [counter]; ret; }\n";
+        let tk_ro = ptx::translate_entry_with_opts(ok_ro_global, Some("e"), &ptx::TranslateOpts::default()).unwrap();
+        assert!(tk_ro.uses_smem_info);
+        assert_eq!(tk_ro.ro_global_bytes, [5, 0, 0, 0, 6, 0, 0, 0]);
         let bad_global_in_func = ".version 8.3\n.target sm_89\n.address_size 64\n.global .u32 counter = 5;\n.func bump() { .reg .u32 %r0; atom.global.add.u32 %r0, [counter], 1; ret; }\n.visible .entry e() { call bump; ret; }\n";
         assert!(ptx::translate_entry_with_opts(bad_global_in_func, Some("e"), &ptx::TranslateOpts::default()).is_err());
 
@@ -3908,6 +3962,401 @@ exit_early:
         assert_eq!(lv[3], 0x8000_0000, "expm1f(-0.0) preserves sign");
         assert_eq!(lv[4], 0xff80_0000, "log1pf(-1.0) == -inf");
         assert_eq!(lv[5], 0x7220_0000, "hypotf(3*2^99, 4*2^99) == 5*2^99");
+    }
+
+    #[test]
+    fn gpu_ptx_mma_f32_acc_bfe_and_u32_tex() {
+        let Some(d) = crate::metal::device() else {
+            return;
+        };
+        let prev_nax = std::env::var_os("PORT_CUBIN_NAX");
+        struct RestoreNax(Option<std::ffi::OsString>);
+        impl Drop for RestoreNax {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("PORT_CUBIN_NAX", v),
+                    None => std::env::remove_var("PORT_CUBIN_NAX"),
+                }
+            }
+        }
+        let _r = RestoreNax(prev_nax);
+        std::env::set_var("PORT_CUBIN_NAX", "0");
+
+        // 1) mma.sync.aligned.m16n8k16 with PORT_CUBIN_NAX=0 accumulates in FP32 so
+        //    k=0..7 (+80000) + k=8..15 (-80000) + c (-1.5) yields exact -1.5, not +inf.
+        let mut a = vec![0u16; 16 * 16];
+        let mut b = vec![0u16; 8 * 16];
+        for k in 0..8 {
+            a[k] = f16_bits(100.0);
+            b[k] = f16_bits(100.0);
+        }
+        for k in 8..16 {
+            a[k] = f16_bits(100.0);
+            b[k] = f16_bits(-100.0);
+        }
+        let mk_buf = |vals: &[u16]| {
+            let buf = d
+                .dev
+                .newBufferWithLength_options(vals.len() * 2, MTLResourceOptions::StorageModeShared)
+                .unwrap();
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.contents().as_ptr() as *mut u8, bytes.len());
+            }
+            d.add_resident(ProtocolObject::from_ref(&*buf));
+            buf
+        };
+        let a_buf = mk_buf(&a);
+        let b_buf = mk_buf(&b);
+        let mma_ptx = r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_mma_ovf(.param .u64 out_ptr, .param .u64 a_ptr, .param .u64 b_ptr) {
+    .reg .u32 %r<20>;
+    .reg .u64 %rd<8>;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u64 %rd1, [a_ptr];
+    ld.param.u64 %rd2, [b_ptr];
+    mov.u32 %r0, %tid.x;
+    shr.u32 %r1, %r0, 2;
+    and.b32 %r2, %r0, 3;
+    shl.u32 %r3, %r1, 5;
+    shl.u32 %r4, %r2, 2;
+    add.u32 %r5, %r3, %r4;
+    cvt.u64.u32 %rd3, %r5;
+    add.u64 %rd4, %rd1, %rd3;
+    add.u64 %rd5, %rd2, %rd3;
+    ld.global.u32 %r6, [%rd4];
+    ld.global.u32 %r7, [%rd4+256];
+    ld.global.u32 %r8, [%rd4+16];
+    ld.global.u32 %r9, [%rd4+272];
+    ld.global.u32 %r10, [%rd5];
+    ld.global.u32 %r11, [%rd5+16];
+    mov.u32 %r12, 0x0000be00; // (-1.5h, 0.0h)
+    mov.u32 %r13, 0;
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r14,%r15}, {%r6,%r7,%r8,%r9}, {%r10,%r11}, {%r12,%r13};
+    shl.u32 %r16, %r1, 4;
+    add.u32 %r16, %r16, %r4;
+    cvt.u64.u32 %rd6, %r16;
+    add.u64 %rd6, %rd0, %rd6;
+    st.global.u32 [%rd6], %r14;
+    st.global.u32 [%rd6+128], %r15;
+    ret;
+}
+"#;
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&a_buf.gpuAddress().to_le_bytes());
+        extra.extend_from_slice(&b_buf.gpuAddress().to_le_bytes());
+        let mout = run_ptx_buf(mma_ptx, "test_mma_ovf", [1, 1, 1], [32, 1, 1], 256, &extra);
+        let h0 = u16::from_le_bytes([mout[0], mout[1]]);
+        assert_eq!(h0, f16_bits(-1.5), "expected -1.5 (0xbe00), got {h0:#06x} ({})", f16_to_f32(h0));
+
+        // 2) bfe.{u32,s32} + tex.base.2d.v4.u32.s32 + tex.2d.v4.u32.f32 + sust.p.2d.b32 on R32_UINT.
+        let td = MTLTextureDescriptor::new();
+        td.setTextureType(MTLTextureType::Type2D);
+        td.setPixelFormat(MTLPixelFormat::R32Uint);
+        unsafe {
+            td.setWidth(2);
+            td.setHeight(2);
+        }
+        td.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+        td.setStorageMode(MTLStorageMode::Shared);
+        let src_tex = d.dev.newTextureWithDescriptor(&td).unwrap();
+        let dst_tex = d.dev.newTextureWithDescriptor(&td).unwrap();
+        let init: [u32; 4] = [0x1122_3344, 0x6000_00ab, 0x89ab_cdef, 0xdead_beef];
+        let zero: [u32; 4] = [0; 4];
+        let region = MTLRegion {
+            origin: MTLOrigin { x: 0, y: 0, z: 0 },
+            size: MTLSize { width: 2, height: 2, depth: 1 },
+        };
+        unsafe {
+            src_tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                region,
+                0,
+                std::ptr::NonNull::new(init.as_ptr() as *mut std::ffi::c_void).unwrap(),
+                8,
+            );
+            dst_tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                region,
+                0,
+                std::ptr::NonNull::new(zero.as_ptr() as *mut std::ffi::c_void).unwrap(),
+                8,
+            );
+        }
+        d.add_resident(ProtocolObject::from_ref(&*src_tex));
+        d.add_resident(ProtocolObject::from_ref(&*dst_tex));
+        let sd = MTLSamplerDescriptor::new();
+        sd.setMinFilter(MTLSamplerMinMagFilter::Nearest);
+        sd.setMagFilter(MTLSamplerMinMagFilter::Nearest);
+        sd.setSupportArgumentBuffers(true);
+        let smp = d.dev.newSamplerStateWithDescriptor(&sd).unwrap();
+        let th = register_texture_id(
+            unsafe { std::mem::transmute(src_tex.gpuResourceID()) },
+            unsafe { std::mem::transmute(smp.gpuResourceID()) },
+        )
+        .unwrap() as u64;
+        let sh = register_surface_id_with_format(
+            unsafe { std::mem::transmute(dst_tex.gpuResourceID()) },
+            42, // DXGI_FORMAT_R32_UINT
+        )
+        .unwrap() as u64;
+        let ptx = r#"
+.version 8.7
+.target sm_120
+.address_size 64
+.visible .entry test_u32_bfe(.param .u64 out_ptr, .param .u64 th, .param .u64 sh) {
+    .reg .u32 %r<20>;
+    .reg .s32 %s<4>;
+    .reg .f32 %f<4>;
+    .reg .u64 %rd<4>;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u64 %rd1, [th];
+    ld.param.u64 %rd2, [sh];
+    mov.s32 %s0, 1;
+    mov.s32 %s1, 0;
+    tex.base.2d.v4.u32.s32 {%r0,%r1,%r2,%r3}, [%rd1, {%s0,%s1}];
+    mov.f32 %f0, 0f3f400000;
+    mov.f32 %f1, 0f3f400000;
+    tex.2d.v4.u32.f32 {%r4,%r5,%r6,%r7}, [%rd1, {%f0,%f1}];
+    sust.p.2d.b32.zero [%rd2, {%s0,%s1}], {%r4};
+    bfe.u32 %r8, %r0, 0, 8;
+    bfe.u32 %r9, %r0, 29, 2;
+    bfe.s32 %s2, %r0, 0, 8;
+    bfe.u32 %r10, %r0, 40, 8;
+    st.global.u32 [%rd0+0], %r0;
+    st.global.u32 [%rd0+4], %r4;
+    st.global.u32 [%rd0+8], %r8;
+    st.global.u32 [%rd0+12], %r9;
+    st.global.s32 [%rd0+16], %s2;
+    st.global.u32 [%rd0+20], %r10;
+    ret;
+}
+"#;
+        let mut ex2 = Vec::new();
+        ex2.extend_from_slice(&th.to_le_bytes());
+        ex2.extend_from_slice(&sh.to_le_bytes());
+        let uout = run_ptx_buf(ptx, "test_u32_bfe", [1, 1, 1], [1, 1, 1], 24, &ex2);
+        let uv: Vec<u32> = uout.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(uv[0], 0x6000_00ab, "tex.base u32");
+        assert_eq!(uv[1], 0xdead_beef, "tex.2d u32");
+        assert_eq!(uv[2], 0xab, "bfe.u32 low byte");
+        assert_eq!(uv[3], 3, "bfe.u32 bits 29..30");
+        assert_eq!(uv[4] as i32, -85, "bfe.s32 sign-extends 0xab");
+        assert_eq!(uv[5], 0, "bfe.u32 pos>=32");
+        let mut got_tex = [0u32; 4];
+        unsafe {
+            dst_tex.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                std::ptr::NonNull::new(got_tex.as_mut_ptr() as *mut std::ffi::c_void).unwrap(),
+                8,
+                region,
+                0,
+            );
+        }
+        assert_eq!(got_tex[1], 0xdead_beef, "sust.p.2d.b32 R32_UINT");
+    }
+
+    #[test]
+    fn gpu_ptx_rr2_ops_and_ro_global() {
+        let Some(_) = crate::metal::device() else {
+            return;
+        };
+        // 1) cvt.rn.satfinite.f16.f32 & f16x2.f32 + read-only .global array +
+        //    red.release.gpu.add.s32 + atom.acquire.gpu.add.u32 + atom.global.add.u64.
+        let mut init_vals = Vec::new();
+        for f in [1.0f32, -2.5, 3.25, 4.0, 10.0, 20.0, 30.0, 40.0] {
+            for b in f.to_le_bytes() {
+                init_vals.push(b.to_string());
+            }
+        }
+        let ptx = format!(
+            r#"
+.version 9.4
+.target sm_89
+.address_size 64
+.global .align 16 .b8 kTbl[32] = {{{}}};
+.global .align 8 .b8 kDeadUninit[8];
+.visible .entry test_rr2(.param .u64 out_ptr) {{
+    .reg .pred %p<2>;
+    .reg .b16 %rs<10>;
+    .reg .b32 %r<10>;
+    .reg .f32 %f<10>;
+    .reg .b64 %rd<10>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %r0, %tid.x;
+    add.u64 %rd1, %rd0, 64;
+    mov.u64 %rd2, 0x0000000100000001;
+    atom.global.add.u64 %rd3, [%rd1], %rd2;
+    mul.wide.u32 %rd4, %r0, 8;
+    add.u64 %rd5, %rd0, 128;
+    add.u64 %rd5, %rd5, %rd4;
+    st.global.u64 [%rd5], %rd3;
+    add.u64 %rd6, %rd0, 80;
+    red.release.gpu.add.s32 [%rd6], 3;
+    activemask.b32 %r3;
+    setp.eq.u32 %p0, %r0, 0;
+    @!%p0 bra done;
+    activemask.b32 %r4;
+    st.global.u32 [%rd0+88], %r3;
+    st.global.u32 [%rd0+92], %r4;
+    mov.f32 %f0, 0f7f800000; // +inf
+    mov.f32 %f1, 0fff800000; // -inf
+    mov.f32 %f2, 0f4788b800; // 70000.0
+    mov.f32 %f3, 0fc788b800; // -70000.0
+    mov.f32 %f4, 0f477ff000; // 65520.0
+    mov.f32 %f5, 0f3fc00000; // 1.5
+    mov.f32 %f6, 0f7fc00000; // qNaN
+    cvt.rn.satfinite.f16.f32 %rs0, %f0;
+    cvt.rn.satfinite.f16.f32 %rs1, %f1;
+    cvt.rn.satfinite.f16.f32 %rs2, %f2;
+    cvt.rn.satfinite.f16.f32 %rs3, %f3;
+    cvt.rn.satfinite.f16.f32 %rs4, %f4;
+    cvt.rn.satfinite.f16.f32 %rs5, %f5;
+    cvt.rn.satfinite.f16.f32 %rs6, %f6;
+    cvt.rn.satfinite.f16x2.f32 %r1, %f0, %f1;
+    st.global.u16 [%rd0+0], %rs0;
+    st.global.u16 [%rd0+2], %rs1;
+    st.global.u16 [%rd0+4], %rs2;
+    st.global.u16 [%rd0+6], %rs3;
+    st.global.u16 [%rd0+8], %rs4;
+    st.global.u16 [%rd0+10], %rs5;
+    st.global.u16 [%rd0+12], %rs6;
+    st.global.u32 [%rd0+16], %r1;
+    mov.u64 %rd7, kTbl;
+    add.s64 %rd8, %rd7, 16;
+    ld.global.v4.f32 {{%f0,%f1,%f2,%f3}}, [%rd8];
+    st.global.f32 [%rd0+32], %f0;
+    st.global.f32 [%rd0+36], %f1;
+    st.global.f32 [%rd0+40], %f2;
+    st.global.f32 [%rd0+44], %f3;
+    add.u64 %rd9, %rd0, 84;
+    atom.acquire.gpu.add.u32 %r2, [%rd9], 7;
+done:
+    ret;
+}}
+"#,
+            init_vals.join(",")
+        );
+        let out = run_ptx_buf(&ptx, "test_rr2", [1, 1, 1], [32, 1, 1], 384, &[]);
+        let h = |off: usize| u16::from_le_bytes([out[off], out[off + 1]]);
+        assert_eq!(h(0), 0x7bff, "+inf -> +65504");
+        assert_eq!(h(2), 0xfbff, "-inf -> -65504");
+        assert_eq!(h(4), 0x7bff, "70000 -> +65504");
+        assert_eq!(h(6), 0xfbff, "-70000 -> -65504");
+        assert_eq!(h(8), 0x7bff, "65520 -> +65504");
+        assert_eq!(h(10), f16_bits(1.5), "1.5 preserved");
+        assert!((h(12) & 0x7c00) == 0x7c00 && (h(12) & 0x03ff) != 0, "NaN preserved: {:#x}", h(12));
+        let h2 = u32::from_le_bytes(out[16..20].try_into().unwrap());
+        assert_eq!(h2, 0x7bff_fbff, "f16x2 satfinite (+inf, -inf)");
+        for (i, exp) in [10.0f32, 20.0, 30.0, 40.0].into_iter().enumerate() {
+            let got = f32::from_le_bytes(out[32 + i * 4..36 + i * 4].try_into().unwrap());
+            assert_eq!(got, exp, "kTbl[{i}]");
+        }
+        let sum64 = u64::from_le_bytes(out[64..72].try_into().unwrap());
+        assert_eq!(sum64, 32 * 0x0000_0001_0000_0001u64, "atom.global.add.u64 total");
+        let mut prevs: Vec<u64> = (0..32)
+            .map(|i| u64::from_le_bytes(out[128 + i * 8..136 + i * 8].try_into().unwrap()))
+            .collect();
+        prevs.sort();
+        for (i, p) in prevs.into_iter().enumerate() {
+            assert_eq!(p, (i as u64) * 0x0000_0001_0000_0001u64, "atom64 prev[{i}]");
+        }
+        let red_sum = i32::from_le_bytes(out[80..84].try_into().unwrap());
+        assert_eq!(red_sum, 96, "red.release.gpu.add.s32");
+        let acq_sum = u32::from_le_bytes(out[84..88].try_into().unwrap());
+        assert_eq!(acq_sum, 7, "atom.acquire.gpu.add.u32");
+        assert_eq!(u32::from_le_bytes(out[88..92].try_into().unwrap()), 0xffff_ffff, "activemask full");
+        assert_eq!(u32::from_le_bytes(out[92..96].try_into().unwrap()), 1, "activemask lane 0");
+
+        // 2) Reject writable or uninitialized `.global` and invalid `red.acquire`.
+        for bad in [
+            ".version 9.4\n.target sm_89\n.address_size 64\n.global .align 4 .b8 g[4];\n.visible .entry k() { .reg .b64 %r; mov.u64 %r, g; ret; }\n",
+            ".version 9.4\n.target sm_89\n.address_size 64\n.global .align 4 .b8 g[4] = {1,2,3,4};\n.visible .entry k() { .reg .b64 %r; mov.u64 %r, g; st.global.u8 [%r], 0; ret; }\n",
+            ".version 9.4\n.target sm_89\n.address_size 64\n.global .align 4 .b8 g[4] = {1,2,3,4};\n.visible .entry k() { .reg .b64 %r; mov.u64 %r, g; red.release.gpu.add.s32 [%r], 1; ret; }\n",
+            ".version 9.4\n.target sm_89\n.address_size 64\n.visible .entry k(.param .u64 p) { .reg .b64 %r; ld.param.u64 %r, [p]; red.acquire.gpu.add.s32 [%r], 1; ret; }\n",
+        ] {
+            assert!(ptx::translate_entry(bad, None).is_err(), "expected rejection for:\n{bad}");
+        }
+    }
+
+    #[test]
+    fn gpu_ptx_structured_cfg_elides_singleton_guards_across_diamonds() {
+        // 10 divergent forward diamonds followed by `bar.sync`, a single-entry
+        // counted loop with `bar.sync` and an inner diamond, and a post-loop
+        // `bar.sync` + store. Every post-dominating barrier block must be emitted
+        // without a redundant `if (_bb == k)` wrapper, and the loop must emit
+        // `do { ... } while (_bb == h);`.
+        let mut diamonds = String::new();
+        for d in 0..10 {
+            diamonds.push_str(&format!(
+                "    and.b32 %r1, %r0, {bit};\n    setp.eq.u32 %p0, %r1, 0;\n    @%p0 bra L_join_{d};\n    add.u32 %r2, %r2, 1;\nL_join_{d}:\n",
+                bit = 1u32 << (d % 5),
+            ));
+        }
+        let ptx = format!(
+            r#"
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry test_cfg_bar(.param .u64 out_ptr) {{
+    .shared .align 4 .u32 s[32];
+    .reg .pred %p<2>;
+    .reg .u32 %r<10>;
+    .reg .u64 %rd<4>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %r0, %tid.x;
+    mov.u32 %r2, 0;
+{diamonds}    mul.lo.u32 %r3, %r0, 4;
+    mov.u32 %r8, s;
+    add.u32 %r9, %r8, %r3;
+    st.shared.u32 [%r9], %r2;
+    bar.sync 0;
+    mov.u32 %r4, 0;
+    mov.u32 %r5, 0;
+L_loop:
+    add.u32 %r6, %r0, %r4;
+    and.b32 %r6, %r6, 31;
+    mul.lo.u32 %r6, %r6, 4;
+    add.u32 %r9, %r8, %r6;
+    ld.shared.u32 %r7, [%r9];
+    setp.eq.u32 %p0, %r0, 0;
+    @%p0 bra L_skip;
+    add.u32 %r5, %r5, 0;
+L_skip:
+    add.u32 %r5, %r5, %r7;
+    bar.sync 0;
+    add.u32 %r4, %r4, 1;
+    setp.lt.u32 %p1, %r4, 4;
+    @%p1 bra L_loop;
+    bar.sync 0;
+    cvt.u64.u32 %rd1, %r3;
+    add.u64 %rd2, %rd0, %rd1;
+    st.global.u32 [%rd2], %r5;
+    ret;
+}}
+"#
+        );
+        let tk = ptx::translate_entry(&ptx, None).unwrap();
+        let body = tk.msl.split("// PTX entry:").nth(1).unwrap();
+        assert!(body.contains("    do {\n"), "expected do-while for single-entry loop:\n{body}");
+        for line in body.lines() {
+            if line.contains("threadgroup_barrier") {
+                assert!(
+                    line.starts_with("    threadgroup_barrier")
+                        || line.starts_with("        threadgroup_barrier"),
+                    "barrier should not be nested inside a redundant if (_bb == k): {line:?}"
+                );
+            }
+        }
+        if crate::metal::device().is_none() {
+            return;
+        }
+        let out = run_ptx_buf(&ptx, "test_cfg_bar", [1, 1, 1], [32, 1, 1], 128, &[]);
+        for tid in 0..32u32 {
+            let exp: u32 = (0..4).map(|k| ((tid + k) & 31).count_ones() * 2).sum();
+            let got = u32::from_le_bytes(out[(tid * 4) as usize..(tid * 4 + 4) as usize].try_into().unwrap());
+            assert_eq!(got, exp, "tid={tid}");
+        }
     }
 
     #[test]

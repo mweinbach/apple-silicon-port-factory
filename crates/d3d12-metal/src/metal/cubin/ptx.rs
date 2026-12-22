@@ -89,6 +89,10 @@ pub struct TranslatedKernel {
     pub mma_tg_bytes: usize,
     /// Total packed `.local` bytes inside the entry.
     pub local_bytes: usize,
+    /// Packed read-only initialized module-scope `.global` data referenced by
+    /// the entry (uploaded to a resident device buffer whose 64-bit GPU address
+    /// is passed via `CubinSmemInfo::ro_globals_va`).
+    pub ro_global_bytes: Vec<u8>,
     /// Optional `.maxntid` / `.reqntid` hint from the PTX entry.
     pub max_threads: Option<[u32; 3]>,
 }
@@ -151,6 +155,7 @@ pub fn translate_entry_with_opts(
 
     let mut mod_shared = Vec::new();
     let mut mod_consts = Vec::new();
+    let mut mod_ro_globals = Vec::new();
     let mut mod_globals = HashSet::new();
     let mut raw_funcs: HashMap<String, RawFunc<'_>> = HashMap::new();
     let chosen = scan_ptx_module(
@@ -159,6 +164,7 @@ pub fn translate_entry_with_opts(
         true,
         &mut mod_shared,
         &mut mod_consts,
+        &mut mod_ro_globals,
         &mut mod_globals,
         &mut raw_funcs,
     )?;
@@ -166,6 +172,7 @@ pub fn translate_entry_with_opts(
         let mut sibling_funcs: HashMap<String, RawFunc<'_>> = HashMap::new();
         let mut _ignored_shared = Vec::new();
         let mut _ignored_consts = Vec::new();
+        let mut _ignored_ro_globals = Vec::new();
         let mut _ignored_globals = HashSet::new();
         let _ = scan_ptx_module(
             ec,
@@ -173,6 +180,7 @@ pub fn translate_entry_with_opts(
             false,
             &mut _ignored_shared,
             &mut _ignored_consts,
+            &mut _ignored_ro_globals,
             &mut _ignored_globals,
             &mut sibling_funcs,
         )?;
@@ -319,6 +327,17 @@ pub fn translate_entry_with_opts(
     } else {
         pack_referenced_consts(&mod_consts, &ast, &reach)
     };
+    // Pack initialized module-scope `.global` arrays proven read-only within
+    // the entry into a resident device-memory table; any writable or
+    // `.func`-referenced `.global` stays in `mod_globals` so referencing it
+    // returns an explicit error.
+    let (ro_global_offsets, ro_global_bytes) = if mod_ro_globals.is_empty() {
+        (HashMap::new(), Vec::new())
+    } else {
+        pack_ro_globals(&mod_ro_globals, &ast, &reach, &mut mod_globals)
+    };
+    let uses_ro_globals = !ro_global_bytes.is_empty();
+    let uses_smem_info = uses_smem_info || uses_ro_globals;
 
     let block_warps = opts.block_warps.max(1);
     let has_nax_mma = opts.use_nax_mma
@@ -361,6 +380,7 @@ pub fn translate_entry_with_opts(
         nax_max_nb,
         nax_max_nk,
         consts: &const_offsets,
+        ro_globals: &ro_global_offsets,
         globals: &mod_globals,
         funcs: &func_sigs,
         func_ids: &func_ids,
@@ -468,6 +488,10 @@ pub fn translate_entry_with_opts(
     if !const_bytes.is_empty() {
         name_hash ^= super::fatbin::fnv1a_64(&const_bytes).rotate_left(29);
     }
+    if uses_ro_globals {
+        name_hash ^= super::fatbin::fnv1a_64(&ro_global_bytes).rotate_left(37)
+            ^ 0x2545_f491_4f6c_dd1d;
+    }
     let msl_name = format!(
         "ptx_{}_{:016x}",
         super::TRANSLATOR_VERSION,
@@ -521,7 +545,11 @@ pub fn translate_entry_with_opts(
         let _ = writeln!(msl, "static constant uint _MMA_TG_STRIDE = {mma_tg_halves}u;\n");
     }
     if uses_smem_info {
-        msl.push_str("struct CubinSmemInfo { uint32_t dyn_bytes; uint32_t tg_stride; };\n\n");
+        if uses_ro_globals {
+            msl.push_str("struct CubinSmemInfo { uint32_t dyn_bytes; uint32_t tg_stride; uint64_t ro_globals_va; };\n\n");
+        } else {
+            msl.push_str("struct CubinSmemInfo { uint32_t dyn_bytes; uint32_t tg_stride; };\n\n");
+        }
     }
     if shared_in_device {
         msl.push_str(DEVICE_LDMATRIX_HELPERS);
@@ -555,6 +583,9 @@ pub fn translate_entry_with_opts(
     }
     if uses_dyn_smem_size {
         msl.push_str("    uint32_t _dyn_smem_size = _smem_info.dyn_bytes; (void)_dyn_smem_size;\n");
+    }
+    if uses_ro_globals {
+        msl.push_str("    uint64_t _ro_globals_va = _smem_info.ro_globals_va; (void)_ro_globals_va;\n");
     }
     if shared_in_device {
         msl.push_str("    uint64_t _tg_linear = uint64_t(_ctaid.x) + uint64_t(_nctaid.x) * (uint64_t(_ctaid.y) + uint64_t(_nctaid.y) * uint64_t(_ctaid.z));\n");
@@ -605,6 +636,7 @@ pub fn translate_entry_with_opts(
         uses_nax_mma: active_nax_mma,
         mma_tg_bytes,
         local_bytes: ctx.local_bytes,
+        ro_global_bytes,
         max_threads,
     })
 }
@@ -1045,6 +1077,7 @@ fn scan_ptx_module<'a>(
     collect_globals: bool,
     mod_shared: &mut Vec<MemDecl>,
     mod_consts: &mut Vec<ConstDecl>,
+    mod_ro_globals: &mut Vec<ConstDecl>,
     mod_globals: &mut HashSet<String>,
     raw_funcs: &mut HashMap<String, RawFunc<'a>>,
 ) -> Result<Option<(String, &'a str, &'a str, &'a str)>, String> {
@@ -1062,14 +1095,14 @@ fn scan_ptx_module<'a>(
             (None, None) => {
                 if collect_globals {
                     collect_shared_decls_in_slice(&clean[scan..], mod_shared)?;
-                    collect_const_decls_in_slice(&clean[scan..], mod_consts, mod_globals)?;
+                    collect_const_decls_in_slice(&clean[scan..], mod_consts, mod_ro_globals, mod_globals)?;
                 }
                 break;
             }
         };
         if collect_globals {
             collect_shared_decls_in_slice(&clean[scan..idx], mod_shared)?;
-            collect_const_decls_in_slice(&clean[scan..idx], mod_consts, mod_globals)?;
+            collect_const_decls_in_slice(&clean[scan..idx], mod_consts, mod_ro_globals, mod_globals)?;
         }
         if is_entry {
             let name_start = skip_ws(clean, idx + 6);
@@ -1357,6 +1390,7 @@ struct KernelEnv<'f> {
     nax_max_nb: usize,
     nax_max_nk: usize,
     consts: &'f HashMap<String, usize>,
+    ro_globals: &'f HashMap<String, usize>,
     globals: &'f HashSet<String>,
     funcs: &'f HashMap<String, FuncSig>,
     func_ids: &'f HashMap<String, u64>,
@@ -3121,6 +3155,7 @@ fn parse_ptx_int_u64(raw: &str) -> Option<u64> {
 fn collect_const_decls_in_slice(
     src: &str,
     out: &mut Vec<ConstDecl>,
+    ro_globals: &mut Vec<ConstDecl>,
     globals: &mut HashSet<String>,
 ) -> Result<(), String> {
     for part in split_top_level(src, b';') {
@@ -3163,13 +3198,60 @@ fn collect_const_decls_in_slice(
             break;
         }
         if is_global {
-            // Module-scope `.global` variables require writable, context-lifetime
-            // device storage rather than read-only `_cmem`. Keep unreferenced
-            // declarations harmless (nvcc emits dead constants in `.global`), while
-            // recording their names so any reference fails cleanly in `read_val`.
+            // Uninitialized module-scope `.global` variables require writable,
+            // context-lifetime device storage. Initialized constant arrays (e.g.
+            // PTX 9.x lookup tables) are parsed as read-only candidates and later
+            // promoted only when proven never written or escaped inside the entry;
+            // everything else stays in `globals` so any reference fails cleanly.
             let decl = toks[i..].join("");
-            let name = decl.split('[').next().unwrap_or("").trim();
-            if !name.is_empty() {
+            let (name, count) = if let Some(lb) = decl.find('[') {
+                let rb = decl.find(']').unwrap_or(decl.len());
+                let cnt = decl[lb + 1..rb].trim().parse::<usize>().unwrap_or(0);
+                (decl[..lb].trim(), cnt)
+            } else {
+                (decl.as_str(), 1)
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let mut parsed = None;
+            if let Some(init) = rhs {
+                if elem_bytes > 0 && count > 0 && count.saturating_mul(elem_bytes) <= (4 << 20) {
+                    let inner = init
+                        .strip_prefix('{')
+                        .and_then(|x| x.strip_suffix('}'))
+                        .unwrap_or(init);
+                    let mut bytes = vec![0u8; count * elem_bytes];
+                    let mut ok = true;
+                    let mut k = 0usize;
+                    for item in inner.split(',') {
+                        let it = item.trim();
+                        if it.is_empty() {
+                            continue;
+                        }
+                        if k >= count {
+                            ok = false;
+                            break;
+                        }
+                        let Some(v) = parse_ptx_int_u64(it) else {
+                            ok = false;
+                            break;
+                        };
+                        let le = v.to_le_bytes();
+                        bytes[k * elem_bytes..(k + 1) * elem_bytes].copy_from_slice(&le[..elem_bytes]);
+                        k += 1;
+                    }
+                    if ok && k > 0 {
+                        parsed = Some(bytes);
+                    }
+                }
+            }
+            if let Some(bytes) = parsed {
+                if !ro_globals.iter().any(|c| c.name == name) && !globals.contains(name) {
+                    ro_globals.push(ConstDecl { name: name.to_string(), align, bytes });
+                }
+            } else {
+                ro_globals.retain(|c| c.name != name);
                 globals.insert(name.to_string());
             }
             continue;
@@ -3254,6 +3336,171 @@ fn pack_referenced_consts(
             continue;
         }
         let off = align_up(buf.len(), c.align.max(1));
+        buf.resize(off, 0);
+        offsets.insert(c.name.clone(), off);
+        buf.extend_from_slice(&c.bytes);
+    }
+    (offsets, buf)
+}
+
+fn scan_ident_refs(stmts: &[Stmt<'_>], names: &HashSet<&str>, used: &mut HashSet<String>) {
+    for st in stmts {
+        match st {
+            Stmt::Instr(s) => {
+                let b = s.as_bytes();
+                let mut i = 0usize;
+                while i < b.len() {
+                    if is_ident_char(b[i]) {
+                        let start = i;
+                        while i < b.len() && is_ident_char(b[i]) {
+                            i += 1;
+                        }
+                        let tok = &s[start..i];
+                        if names.contains(tok) {
+                            used.insert(tok.to_string());
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            Stmt::Block(inner) => scan_ident_refs(inner, names, used),
+            _ => {}
+        }
+    }
+}
+
+fn pack_ro_globals(
+    mod_ro_globals: &[ConstDecl],
+    entry_ast: &[Stmt<'_>],
+    reach: &Reachable<'_>,
+    writable_globals: &mut HashSet<String>,
+) -> (HashMap<String, usize>, Vec<u8>) {
+    let names: HashSet<&str> = mod_ro_globals.iter().map(|c| c.name.as_str()).collect();
+    let mut entry_used = HashSet::new();
+    let mut func_used = HashSet::new();
+    scan_ident_refs(entry_ast, &names, &mut entry_used);
+    for fname in &reach.order {
+        scan_ident_refs(&reach.parsed[fname].ast, &names, &mut func_used);
+    }
+
+    fn collect_instrs<'a>(stmts: &[Stmt<'a>], out: &mut Vec<&'a str>) {
+        for st in stmts {
+            match st {
+                Stmt::Instr(s) => out.push(*s),
+                Stmt::Block(inner) => collect_instrs(inner, out),
+                _ => {}
+            }
+        }
+    }
+    fn expr_mentions(s: &str, sym: &str, tainted: &HashSet<String>) -> bool {
+        let b = s.as_bytes();
+        let mut i = 0usize;
+        while i < b.len() {
+            if is_ident_char(b[i]) {
+                let start = i;
+                while i < b.len() && is_ident_char(b[i]) {
+                    i += 1;
+                }
+                let tok = &s[start..i];
+                if tok == sym || tainted.contains(tok) {
+                    return true;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        false
+    }
+    fn collect_regs(s: &str, out: &mut HashSet<String>) -> bool {
+        let b = s.as_bytes();
+        let mut i = 0usize;
+        let mut changed = false;
+        while i < b.len() {
+            if is_ident_char(b[i]) {
+                let start = i;
+                while i < b.len() && is_ident_char(b[i]) {
+                    i += 1;
+                }
+                let tok = &s[start..i];
+                if tok.starts_with('%') && out.insert(tok.to_string()) {
+                    changed = true;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        changed
+    }
+
+    let mut instrs = Vec::new();
+    collect_instrs(entry_ast, &mut instrs);
+
+    let mut offsets = HashMap::new();
+    let mut buf = Vec::new();
+    for c in mod_ro_globals {
+        if func_used.contains(&c.name) {
+            writable_globals.insert(c.name.clone());
+            continue;
+        }
+        if !entry_used.contains(&c.name) {
+            continue;
+        }
+        // Conservative flow-insensitive taint check: reject if the symbol or any
+        // address derived from it reaches a store, atomic, reduction, call,
+        // surface store, async copy, or other escaping/mutating instruction.
+        let mut tainted: HashSet<String> = HashSet::new();
+        let mut written = false;
+        let mut changed = true;
+        while changed && !written {
+            changed = false;
+            for &raw in &instrs {
+                let mut s = raw.trim();
+                if s.starts_with('@') {
+                    let Some(ws) = s.find(|ch: char| ch.is_ascii_whitespace()) else {
+                        continue;
+                    };
+                    s = s[ws..].trim();
+                }
+                let (op, rest) = match s.find(|ch: char| ch.is_ascii_whitespace()) {
+                    Some(ws) => (&s[..ws], s[ws..].trim()),
+                    None => (s, ""),
+                };
+                if rest.is_empty() {
+                    continue;
+                }
+                let base = op.split('.').next().unwrap_or("");
+                let args: Vec<&str> = split_top_level(rest, b',').into_iter().map(str::trim).collect();
+                if args.is_empty() {
+                    continue;
+                }
+                if matches!(
+                    base,
+                    "st" | "atom" | "red" | "call" | "sust" | "cp" | "stmatrix" | "mbarrier" | "trap"
+                ) {
+                    if args.iter().any(|a| expr_mentions(a, &c.name, &tainted)) {
+                        written = true;
+                        break;
+                    }
+                } else if matches!(
+                    base,
+                    "ld" | "ldmatrix" | "ldu" | "suld" | "tex" | "tld4" | "txq" | "suq"
+                        | "prefetch" | "prefetchu" | "isspacep" | "setp" | "bra" | "bar"
+                        | "barrier" | "membar" | "fence" | "ret" | "exit"
+                ) {
+                    continue;
+                } else if args[1..].iter().any(|a| expr_mentions(a, &c.name, &tainted)) {
+                    if collect_regs(args[0], &mut tainted) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if written {
+            writable_globals.insert(c.name.clone());
+            continue;
+        }
+        let off = align_up(buf.len(), c.align.max(16));
         buf.resize(off, 0);
         offsets.insert(c.name.clone(), off);
         buf.extend_from_slice(&c.bytes);
@@ -3874,6 +4121,7 @@ impl<'f> EmitCtx<'f> {
             };
             blocks.push(BasicBlock { stmts: rb.stmts, term });
         }
+        drop_dead_minmax64_returns(&mut blocks, &self.func_ret_regs);
         Ok((blocks, decls))
     }
 
@@ -4200,6 +4448,9 @@ impl<'f> EmitCtx<'f> {
         if let Some(&off) = self.env.consts.get(s) {
             return Ok(cast_imm_u64(off as u64, ty));
         }
+        if let Some(&off) = self.env.ro_globals.get(s) {
+            return Ok(cast_reg_to_val(&format!("(_ro_globals_va + {off}ull)"), RegKind::U64, ty));
+        }
         if self.env.globals.contains(s) {
             return Err(format!(
                 "unsupported module-scope .global variable {s:?} (writable context-lifetime storage is not supported)"
@@ -4221,6 +4472,13 @@ impl<'f> EmitCtx<'f> {
             }
             if let Some(&base) = self.env.consts.get(sym) {
                 return Ok(cast_imm_u64((base as i64 + off) as u64, ty));
+            }
+            if let Some(&base) = self.env.ro_globals.get(sym) {
+                return Ok(cast_reg_to_val(
+                    &format!("(_ro_globals_va + {}ull)", (base as i64 + off) as u64),
+                    RegKind::U64,
+                    ty,
+                ));
             }
             if self.env.globals.contains(sym) {
                 return Err(format!(
@@ -4330,6 +4588,7 @@ impl<'f> EmitCtx<'f> {
                 self.write_val(arg(&args, 0, op)?, ty, &expr)
             }
             "shl" | "shr" => self.lower_shift(base, mods, &args),
+            "bfe" => self.lower_bfe(mods, &args),
             "bfi" => self.lower_bfi(mods, &args),
             "bfind" => self.lower_bfind(mods, &args),
             "selp" => {
@@ -4346,6 +4605,14 @@ impl<'f> EmitCtx<'f> {
             "membar" | "fence" => self.lower_membar_fence(base, mods, op),
             "shfl" => self.lower_shfl(mods, &args, op),
             "vote" => self.lower_vote(mods, &args, op),
+            "activemask" => {
+                check_mods(op, mods, |m| m == "b32")?;
+                self.write_val(
+                    arg(&args, 0, op)?,
+                    ValTy::U32,
+                    "uint32_t(metal::simd_vote::vote_t(metal::simd_ballot(true)))",
+                )
+            }
             "prmt" => self.lower_prmt(mods, &args, op),
             "dp2a" => self.lower_dp2a(mods, &args, op),
             "dp4a" => self.lower_dp4a(mods, &args, op),
@@ -4492,6 +4759,7 @@ impl<'f> EmitCtx<'f> {
         let mut tys = Vec::new();
         let mut rnd = "";
         let mut sat = false;
+        let mut satfinite = false;
         let mut relu = false;
         let mut ftz = false;
         let mut raw_tys = Vec::new();
@@ -4503,6 +4771,8 @@ impl<'f> EmitCtx<'f> {
                 rnd = m;
             } else if m == "sat" {
                 sat = true;
+            } else if m == "satfinite" {
+                satfinite = true;
             } else if m == "relu" {
                 relu = true;
             } else if m == "ftz" {
@@ -4513,6 +4783,9 @@ impl<'f> EmitCtx<'f> {
         }
         if sat && relu {
             return Err(format!("unsupported cvt.sat.relu {mods:?}"));
+        }
+        if sat && satfinite {
+            return Err(format!("unsupported cvt.sat.satfinite {mods:?}"));
         }
         if tys.len() != 2 {
             return Err(format!("bad cvt modifiers: {mods:?}"));
@@ -4531,6 +4804,10 @@ impl<'f> EmitCtx<'f> {
                 a = wrap_ftz(ValTy::F32, &a);
                 b = wrap_ftz(ValTy::F32, &b);
             }
+            if satfinite {
+                a = format!("ptx_satfinite_f16({a})");
+                b = format!("ptx_satfinite_f16({b})");
+            }
             let mut expr = format!("half2(half({b}), half({a}))");
             if relu {
                 expr = format!("ptx_relu_f16x2({expr})");
@@ -4538,6 +4815,10 @@ impl<'f> EmitCtx<'f> {
                 expr = format!("metal::saturate({expr})");
             }
             return self.write_val(dst, ValTy::F16x2, &expr);
+        }
+
+        if satfinite && !(src_ty == ValTy::F32 && dst_ty == ValTy::F16 && raw_tys[1] == "f32" && raw_tys[0] == "f16") {
+            return Err(format!("unsupported cvt.satfinite {mods:?}"));
         }
 
         let mut sv = self.read_val(arg(args, 1, "cvt")?, src_ty)?;
@@ -4589,6 +4870,9 @@ impl<'f> EmitCtx<'f> {
             }
             conv
         } else if src_ty.is_float() && dst_ty.is_float() {
+            if satfinite {
+                sv = format!("ptx_satfinite_f16({sv})");
+            }
             // In PTX, `.{rn,rz,rm,rp}i` round to an integer value, whereas
             // `.{rn,rz,rm,rp}` round to the destination floating-point format.
             let mut conv = match rnd {
@@ -5543,6 +5827,22 @@ impl<'f> EmitCtx<'f> {
         self.write_val(arg(args, 0, base)?, ty, &expr)
     }
 
+    fn lower_bfe(&mut self, mods: &[&str], args: &[&str]) -> Result<String, String> {
+        check_mods("bfe", mods, |m| ValTy::from_ptx(m).is_some())?;
+        let ty = last_ty(mods, "bfe")?;
+        let a = self.read_val(arg(args, 1, "bfe")?, ty)?;
+        let pos = self.read_val(arg(args, 2, "bfe")?, ValTy::U32)?;
+        let len = self.read_val(arg(args, 3, "bfe")?, ValTy::U32)?;
+        let expr = match ty {
+            ValTy::U32 => format!("ptx_bfe_u32({a}, {pos}, {len})"),
+            ValTy::S32 => format!("ptx_bfe_s32({a}, {pos}, {len})"),
+            ValTy::U64 => format!("ptx_bfe_u64({a}, {pos}, {len})"),
+            ValTy::S64 => format!("ptx_bfe_s64({a}, {pos}, {len})"),
+            _ => return Err(format!("unsupported bfe type {ty:?}")),
+        };
+        self.write_val(arg(args, 0, "bfe")?, ty, &expr)
+    }
+
     fn lower_bfi(&mut self, mods: &[&str], args: &[&str]) -> Result<String, String> {
         check_mods("bfi", mods, |m| ValTy::from_ptx(m).is_some())?;
         let ty = last_ty(mods, "bfi")?;
@@ -6236,9 +6536,63 @@ impl<'f> EmitCtx<'f> {
     fn lower_atom(&mut self, base: &str, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
         check_mods(op, mods, |m| {
             ValTy::from_ptx(m).is_some()
-                || matches!(m, "global" | "shared" | "add" | "min" | "max" | "and" | "or" | "xor" | "exch")
+                || matches!(
+                    m,
+                    "global"
+                        | "shared"
+                        | "add"
+                        | "min"
+                        | "max"
+                        | "and"
+                        | "or"
+                        | "xor"
+                        | "exch"
+                        | "weak"
+                        | "relaxed"
+                        | "acquire"
+                        | "release"
+                        | "acq_rel"
+                        | "cta"
+                        | "gpu"
+                        | "sys"
+                )
         })?;
         let is_red = base == "red";
+        let has_acq = mods.contains(&"acquire") || mods.contains(&"acq_rel");
+        let has_rel = mods.contains(&"release") || mods.contains(&"acq_rel");
+        let has_sem = has_acq || has_rel || mods.contains(&"relaxed");
+        if is_red && has_acq {
+            return Err(format!("unsupported acquire ordering on {op}"));
+        }
+        let scope = if mods.contains(&"cta") {
+            Some("thread_scope_threadgroup")
+        } else if mods.contains(&"gpu") || mods.contains(&"sys") {
+            Some("thread_scope_device")
+        } else {
+            None
+        };
+        if scope.is_some() && !has_sem {
+            return Err(format!("unexpected scope without memory ordering in {op}"));
+        }
+        let fence_scope = if has_acq || has_rel {
+            Some(scope.ok_or_else(|| format!("missing .cta/.gpu/.sys scope in {op}"))?)
+        } else {
+            None
+        };
+        let wrap_fence = |stmt: String| -> String {
+            let Some(sc) = fence_scope else {
+                return stmt;
+            };
+            let f = format!(
+                "metal::atomic_thread_fence(metal::mem_flags::mem_device | metal::mem_flags::mem_threadgroup | metal::mem_flags::mem_texture, metal::memory_order_seq_cst, metal::{sc});"
+            );
+            match (has_rel, has_acq) {
+                (true, true) => format!("{f} {stmt} {f}"),
+                (true, false) => format!("{f} {stmt}"),
+                (false, true) => format!("{stmt} {f}"),
+                (false, false) => stmt,
+            }
+        };
         let (dst, addr_i, val_i) = if is_red { (None, 0, 1) } else { (Some(arg(args, 0, op)?), 1, 2) };
         let ty = last_ty(mods, op)?;
         let is_shared = mods.contains(&"shared");
@@ -6264,10 +6618,25 @@ impl<'f> EmitCtx<'f> {
                 "ptx_atomic_add_f32_dev"
             };
             let call = format!("{helper}({}, {val})", ptr_expr("metal::atomic_uint"));
-            return match dst {
-                Some(d) => self.write_val(d, ValTy::F32, &call),
-                None => Ok(format!("(void){call};")),
+            let stmt = match dst {
+                Some(d) => self.write_val(d, ValTy::F32, &call)?,
+                None => format!("(void){call};"),
             };
+            return Ok(wrap_fence(stmt));
+        }
+        if mods.contains(&"add") && (ty == ValTy::S64 || ty == ValTy::U64) && !is_shared {
+            let is_signed = ty == ValTy::S64;
+            let call = format!(
+                "ptx_atomic_add64_dev(_objs, {addr}, as_type<uint64_t>({val}), _lane)"
+            );
+            let stmt = match dst {
+                Some(d) => {
+                    let ret = if is_signed { format!("as_type<int64_t>({call})") } else { call };
+                    self.write_val(d, ty, &ret)?
+                }
+                None => format!("(void){call};"),
+            };
+            return Ok(wrap_fence(stmt));
         }
         if (mods.contains(&"min") || mods.contains(&"max"))
             && (ty == ValTy::S64 || ty == ValTy::U64)
@@ -6275,16 +6644,18 @@ impl<'f> EmitCtx<'f> {
         {
             let is_signed = ty == ValTy::S64;
             let is_max = mods.contains(&"max");
+            let need_ret = dst.is_some_and(|d| d != "_");
             let call = format!(
-                "ptx_atomic_minmax64_dev(_objs, {addr}, as_type<uint64_t>({val}), {is_signed}, {is_max}, _lane)"
+                "ptx_atomic_minmax64_dev(_objs, {addr}, as_type<uint64_t>({val}), {is_signed}, {is_max}, {need_ret}, _lane)"
             );
-            return match dst {
+            let stmt = match dst {
                 Some(d) => {
                     let ret = if is_signed { format!("as_type<int64_t>({call})") } else { call };
-                    self.write_val(d, ty, &ret)
+                    self.write_val(d, ty, &ret)?
                 }
-                None => Ok(format!("(void){call};")),
+                None => format!("(void){call};"),
             };
+            return Ok(wrap_fence(stmt));
         }
         let fn_name = if mods.contains(&"add") {
             "atomic_fetch_add_explicit"
@@ -6309,15 +6680,16 @@ impl<'f> EmitCtx<'f> {
             _ => return Err(format!("unsupported atomic type {ty:?} in {op}")),
         };
         let call = format!("metal::{fn_name}({}, {val}, metal::memory_order_relaxed)", ptr_expr(aty));
-        match dst {
-            Some(d) => self.write_val(d, ty, &call),
-            None => Ok(format!("(void){call};")),
-        }
+        let stmt = match dst {
+            Some(d) => self.write_val(d, ty, &call)?,
+            None => format!("(void){call};"),
+        };
+        Ok(wrap_fence(stmt))
     }
 
     fn lower_tex(&mut self, mods: &[&str], args: &[&str], op: &str) -> Result<String, String> {
         check_mods(op, mods, |m| {
-            matches!(m, "2d" | "v4" | "level" | "base" | "zero" | "f32" | "f16" | "s32")
+            matches!(m, "2d" | "v4" | "level" | "base" | "zero" | "f32" | "f16" | "u32" | "s32")
         })?;
         let is_level = mods.contains(&"level");
         let is_base = mods.contains(&"base");
@@ -6325,7 +6697,7 @@ impl<'f> EmitCtx<'f> {
             return Err(format!("unsupported tex form {op}"));
         }
         let raw_tys: Vec<&str> = mods.iter().copied().filter(|m| ValTy::from_ptx(m).is_some()).collect();
-        if raw_tys.len() != 2 || !matches!(raw_tys[0], "f32" | "f16") {
+        if raw_tys.len() != 2 || !matches!(raw_tys[0], "f32" | "f16" | "u32") {
             return Err(format!("unsupported tex types in {op}"));
         }
         let ds = parse_vec_operands(arg(args, 0, op)?)?;
@@ -6336,6 +6708,10 @@ impl<'f> EmitCtx<'f> {
         }
         let h = self.read_val(handle_op, ValTy::U64)?;
         let is_s32_coord = raw_tys[1] == "s32";
+        let is_u32_dst = raw_tys[0] == "u32";
+        let vec_ty = if is_u32_dst { "uint4" } else { "float4" };
+        let fn_level = if is_u32_dst { "ptx_tex_level_u32_2d" } else { "ptx_tex_level_2d" };
+        let fn_base = if is_u32_dst { "ptx_tex_base_u32_2d" } else { "ptx_tex_base_2d" };
         let tv = self.next_tmp("tx");
         let mut out = if is_level && !is_s32_coord {
             if args.len() != 3 {
@@ -6344,7 +6720,7 @@ impl<'f> EmitCtx<'f> {
             let u = self.read_val(coords[0], ValTy::F32)?;
             let v = self.read_val(coords[1], ValTy::F32)?;
             let lod = self.read_val(arg(args, 2, op)?, ValTy::F32)?;
-            format!("float4 {tv} = ptx_tex_level_2d(_objs, {h}, {u}, {v}, {lod}); ")
+            format!("{vec_ty} {tv} = {fn_level}(_objs, {h}, {u}, {v}, {lod}); ")
         } else if is_base && is_s32_coord {
             let mut x = self.read_val(coords[0], ValTy::S32)?;
             let mut y = self.read_val(coords[1], ValTy::S32)?;
@@ -6360,21 +6736,23 @@ impl<'f> EmitCtx<'f> {
             } else if args.len() != 2 {
                 return Err(format!("{op}: unsupported extra tex.base operands ({})", args.len()));
             }
-            format!("float4 {tv} = ptx_tex_base_2d(_objs, {h}, {x}, {y}); ")
+            format!("{vec_ty} {tv} = {fn_base}(_objs, {h}, {x}, {y}); ")
         } else if !is_s32_coord {
             if args.len() != 2 {
                 return Err(format!("{op}: unsupported extra tex operands ({})", args.len()));
             }
             let u = self.read_val(coords[0], ValTy::F32)?;
             let v = self.read_val(coords[1], ValTy::F32)?;
-            format!("float4 {tv} = ptx_tex_level_2d(_objs, {h}, {u}, {v}, 0.0f); ")
+            format!("{vec_ty} {tv} = {fn_level}(_objs, {h}, {u}, {v}, 0.0f); ")
         } else {
             return Err(format!("unsupported tex modifier combo {op}"));
         };
         let is_f16_dst = raw_tys[0] == "f16";
         for (k, d) in ds.iter().enumerate() {
             let c = ["x", "y", "z", "w"][k];
-            if is_f16_dst {
+            if is_u32_dst {
+                out.push_str(&self.write_val(d, ValTy::U32, &format!("{tv}.{c}"))?);
+            } else if is_f16_dst {
                 out.push_str(&self.write_val(d, ValTy::F16, &format!("half({tv}.{c})"))?);
             } else {
                 out.push_str(&self.write_val(d, ValTy::F32, &format!("{tv}.{c}"))?);
@@ -6972,6 +7350,115 @@ fn emit_cmp(cmp: &str, a: &str, b: &str, ty: ValTy, op: &str) -> Result<String, 
 // Structured CFG emission (RPO nested-interval dispatcher, zero `goto`)
 // ---------------------------------------------------------------------------
 
+/// Rewrite `ptx_atomic_minmax64_dev(..., true, _lane)` to `false` whenever its
+/// destination register is never referenced anywhere else in `blocks` (and is
+/// not a function return register). That lets `atom.{min,max}.{u64,s64}` calls
+/// emitted for discarded `atomicMin` results take the zero-fence high-word skip.
+fn drop_dead_minmax64_returns(blocks: &mut [BasicBlock], func_ret_regs: &[String]) {
+    const NEEDLE: &str = "ptx_atomic_minmax64_dev(";
+    const SUFFIX: &str = ", true, _lane)";
+    if !blocks.iter().any(|b| b.stmts.iter().any(|s| s.contains(NEEDLE))) {
+        return;
+    }
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut ret_set: HashSet<String> = HashSet::new();
+    for r in func_ret_regs {
+        ret_set.insert(r.clone());
+        ret_set.insert(sanitize_reg(r, None));
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let count_text = |text: &str, map: &mut HashMap<String, usize>| {
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if is_id(bytes[i]) && !bytes[i].is_ascii_digit() {
+                let start = i;
+                while i < bytes.len() && is_id(bytes[i]) {
+                    i += 1;
+                }
+                *map.entry(text[start..i].to_string()).or_insert(0) += 1;
+            } else {
+                i += 1;
+            }
+        }
+    };
+    for b in blocks.iter() {
+        for s in &b.stmts {
+            count_text(s, &mut counts);
+        }
+        match &b.term {
+            Term::CondBranch { cond, .. } | Term::CondReturn { cond, .. } => {
+                count_text(cond, &mut counts);
+            }
+            Term::Fallthrough(_) | Term::Branch(_) | Term::Return => {}
+        }
+    }
+    for b in blocks.iter_mut() {
+        for s in &mut b.stmts {
+            let mut search = 0usize;
+            while let Some(rel) = s[search..].find(NEEDLE) {
+                let call_pos = search + rel;
+                let mut next_search = call_pos + NEEDLE.len();
+                let lhs = &s[..call_pos];
+                let Some(eq) = lhs.rfind('=') else {
+                    search = next_search;
+                    continue;
+                };
+                if eq > 0 && matches!(lhs.as_bytes()[eq - 1], b'=' | b'!' | b'<' | b'>') {
+                    search = next_search;
+                    continue;
+                }
+                let before_eq = lhs[..eq].trim_end();
+                let bbytes = before_eq.as_bytes();
+                let mut id_start = bbytes.len();
+                while id_start > 0 && is_id(bbytes[id_start - 1]) {
+                    id_start -= 1;
+                }
+                let ident = &before_eq[id_start..];
+                let boundary_ok = id_start == 0
+                    || matches!(bbytes[id_start - 1], b' ' | b'\t' | b'\n' | b'{' | b';');
+                let rhs_prefix = &lhs[eq + 1..];
+                let cast_only = rhs_prefix.bytes().all(|c| {
+                    is_id(c) || matches!(c, b'(' | b' ' | b'\t' | b'<' | b'>' | b':')
+                });
+                if !ident.is_empty()
+                    && boundary_ok
+                    && cast_only
+                    && !ret_set.contains(ident)
+                    && counts.get(ident).copied() == Some(1)
+                {
+                    if let Some(end_rel) = find_matching_paren(s, call_pos + NEEDLE.len() - 1) {
+                        let call_end = end_rel + 1;
+                        if s[call_pos..call_end].ends_with(SUFFIX) {
+                            let rep_start = call_end - SUFFIX.len();
+                            s.replace_range(rep_start..call_end, ", false, _lane)");
+                            next_search = rep_start + ", false, _lane)".len();
+                        }
+                    }
+                }
+                search = next_search;
+            }
+        }
+    }
+}
+
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, b) in s.as_bytes().iter().enumerate().skip(open_idx) {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn emit_structured_cfg(blocks: &[BasicBlock]) -> String {
     if blocks.is_empty() {
         return String::new();
@@ -7096,9 +7583,201 @@ fn emit_structured_cfg(blocks: &[BasicBlock]) -> String {
         return out;
     }
 
-    out.push_str("    int _bb = 0;\n");
-    emit_range(&rpo, &loops, 0, n - 1, None, 1, &mut out);
+    out.push_str("    int _bb = 0; (void)_bb;\n");
+    let mut state = BbSet::new(n);
+    state.insert(0);
+    emit_range(&rpo, &loops, 0, n - 1, None, 1, &mut state, &mut out);
     out
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct BbSet {
+    words: Vec<u64>,
+    may_ret: bool,
+}
+
+impl BbSet {
+    fn new(n: usize) -> Self {
+        Self { words: vec![0u64; n.div_ceil(64)], may_ret: false }
+    }
+
+    fn insert(&mut self, i: usize) {
+        self.words[i >> 6] |= 1u64 << (i & 63);
+    }
+
+    fn remove(&mut self, i: usize) {
+        self.words[i >> 6] &= !(1u64 << (i & 63));
+    }
+
+    fn contains(&self, i: usize) -> bool {
+        (self.words[i >> 6] & (1u64 << (i & 63))) != 0
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.may_ret && self.words.iter().all(|&w| w == 0)
+    }
+
+    fn is_singleton(&self, k: usize) -> bool {
+        if self.may_ret {
+            return false;
+        }
+        let kw = k >> 6;
+        let km = 1u64 << (k & 63);
+        for (wi, &w) in self.words.iter().enumerate() {
+            if w != if wi == kw { km } else { 0 } {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_subset_of(&self, lo: usize, hi: usize) -> bool {
+        if self.may_ret {
+            return false;
+        }
+        for (wi, &w) in self.words.iter().enumerate() {
+            if w == 0 {
+                continue;
+            }
+            let base = wi << 6;
+            let mask = range_word_mask(base, lo, hi);
+            if (w & !mask) != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn retain_range(&mut self, lo: usize, hi: usize) {
+        self.may_ret = false;
+        for (wi, w) in self.words.iter_mut().enumerate() {
+            *w &= range_word_mask(wi << 6, lo, hi);
+        }
+    }
+
+    fn remove_range(&mut self, lo: usize, hi: usize) {
+        for (wi, w) in self.words.iter_mut().enumerate() {
+            *w &= !range_word_mask(wi << 6, lo, hi);
+        }
+    }
+
+    fn union_with(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        if other.may_ret && !self.may_ret {
+            self.may_ret = true;
+            changed = true;
+        }
+        for (a, &b) in self.words.iter_mut().zip(&other.words) {
+            let n = *a | b;
+            if n != *a {
+                *a = n;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn add_term(&mut self, term: &Term) {
+        match *term {
+            Term::Fallthrough(v) | Term::Branch(v) => self.insert(v),
+            Term::CondBranch { target, fall, .. } => {
+                self.insert(target);
+                self.insert(fall);
+            }
+            Term::CondReturn { fall, .. } => {
+                self.insert(fall);
+                self.may_ret = true;
+            }
+            Term::Return => {
+                self.may_ret = true;
+            }
+        }
+    }
+}
+
+fn range_word_mask(base: usize, lo: usize, hi: usize) -> u64 {
+    let end = base + 63;
+    if hi < base || lo > end {
+        return 0;
+    }
+    let a = lo.saturating_sub(base);
+    let b = hi.min(end) - base;
+    let width = b - a + 1;
+    let ones = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+    ones << a
+}
+
+fn simulate_range(
+    rpo: &[BasicBlock],
+    loops: &BTreeMap<usize, usize>,
+    lo: usize,
+    hi: usize,
+    skip_loop_at: Option<usize>,
+    state: &mut BbSet,
+) {
+    let mut i = lo;
+    while i <= hi {
+        if skip_loop_at != Some(i) {
+            if let Some(&end) = loops.get(&i) {
+                if end <= hi {
+                    let (_, loop_exit) = analyze_loop(rpo, loops, i, end, state);
+                    *state = loop_exit;
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        if state.contains(i) {
+            state.remove(i);
+            state.add_term(&rpo[i].term);
+        }
+        i += 1;
+    }
+}
+
+fn analyze_loop(
+    rpo: &[BasicBlock],
+    loops: &BTreeMap<usize, usize>,
+    lo: usize,
+    hi: usize,
+    entry: &BbSet,
+) -> (BbSet, BbSet) {
+    let mut loop_in = entry.clone();
+    loop_in.retain_range(lo, hi);
+    let mut loop_exit = entry.clone();
+    loop_exit.remove_range(lo, hi);
+    if loop_in.is_empty() {
+        return (loop_in, loop_exit);
+    }
+    loop {
+        let mut cur = loop_in.clone();
+        simulate_range(rpo, loops, lo, hi, Some(lo), &mut cur);
+        let mut cur_in = cur.clone();
+        cur_in.retain_range(lo, hi);
+        cur.remove_range(lo, hi);
+        let changed = loop_in.union_with(&cur_in) | loop_exit.union_with(&cur);
+        if !changed {
+            break;
+        }
+    }
+    (loop_in, loop_exit)
+}
+
+fn emit_term(term: &Term, ind: &str, out: &mut String) {
+    match term {
+        Term::Fallthrough(v) | Term::Branch(v) => {
+            let _ = writeln!(out, "{ind}_bb = {v};");
+        }
+        Term::CondBranch { cond, target, fall } => {
+            let _ = writeln!(out, "{ind}_bb = ({cond}) ? {target} : {fall};");
+        }
+        Term::CondReturn { cond, fall } => {
+            let _ = writeln!(out, "{ind}_bb = ({cond}) ? -1 : {fall};");
+        }
+        Term::Return => {
+            let _ = writeln!(out, "{ind}_bb = -1;");
+        }
+    }
 }
 
 fn emit_range(
@@ -7108,6 +7787,7 @@ fn emit_range(
     hi: usize,
     skip_loop_at: Option<usize>,
     depth: usize,
+    state: &mut BbSet,
     out: &mut String,
 ) {
     let ind = "    ".repeat(depth);
@@ -7116,35 +7796,58 @@ fn emit_range(
         if skip_loop_at != Some(i) {
             if let Some(&end) = loops.get(&i) {
                 if end <= hi {
-                    let _ = writeln!(out, "{ind}while (_bb >= {i} && _bb <= {end}) {{");
-                    emit_range(rpo, loops, i, end, Some(i), depth + 1, out);
-                    let _ = writeln!(out, "{ind}}}");
+                    let always_enters = state.is_subset_of(i, end);
+                    let (loop_in, loop_exit) = analyze_loop(rpo, loops, i, end, state);
+                    if !loop_in.is_empty() {
+                        let cond = if loop_in.is_singleton(i) {
+                            format!("_bb == {i}")
+                        } else {
+                            format!("_bb >= {i} && _bb <= {end}")
+                        };
+                        let mut body_state = loop_in;
+                        if always_enters {
+                            let _ = writeln!(out, "{ind}do {{");
+                            emit_range(rpo, loops, i, end, Some(i), depth + 1, &mut body_state, out);
+                            let _ = writeln!(out, "{ind}}} while ({cond});");
+                        } else {
+                            let _ = writeln!(out, "{ind}while ({cond}) {{");
+                            emit_range(rpo, loops, i, end, Some(i), depth + 1, &mut body_state, out);
+                            let _ = writeln!(out, "{ind}}}");
+                        }
+                    }
+                    *state = loop_exit;
                     i = end + 1;
                     continue;
                 }
             }
         }
+        if !state.contains(i) {
+            i += 1;
+            continue;
+        }
+        // Elide `if (_bb == i)` whenever `i` is the sole live state at this
+        // point (e.g. post-dominators of forward diamonds and single-entry loop
+        // headers/latches). Keeping `threadgroup_barrier()` outside redundant
+        // runtime `_bb` branches prevents Apple's AGX compiler from treating
+        // uniform barriers as divergent after deep diamond chains (which can
+        // silently drop blocks following the barrier).
         let b = &rpo[i];
-        let _ = writeln!(out, "{ind}if (_bb == {i}) {{");
-        let ind2 = "    ".repeat(depth + 1);
-        for st in &b.stmts {
-            let _ = writeln!(out, "{ind2}{st}");
+        if state.is_singleton(i) {
+            for st in &b.stmts {
+                let _ = writeln!(out, "{ind}{st}");
+            }
+            emit_term(&b.term, &ind, out);
+        } else {
+            let _ = writeln!(out, "{ind}if (_bb == {i}) {{");
+            let ind2 = "    ".repeat(depth + 1);
+            for st in &b.stmts {
+                let _ = writeln!(out, "{ind2}{st}");
+            }
+            emit_term(&b.term, &ind2, out);
+            let _ = writeln!(out, "{ind}}}");
         }
-        match &b.term {
-            Term::Fallthrough(v) | Term::Branch(v) => {
-                let _ = writeln!(out, "{ind2}_bb = {v};");
-            }
-            Term::CondBranch { cond, target, fall } => {
-                let _ = writeln!(out, "{ind2}_bb = ({cond}) ? {target} : {fall};");
-            }
-            Term::CondReturn { cond, fall } => {
-                let _ = writeln!(out, "{ind2}_bb = ({cond}) ? -1 : {fall};");
-            }
-            Term::Return => {
-                let _ = writeln!(out, "{ind2}_bb = -1;");
-            }
-        }
-        let _ = writeln!(out, "{ind}}}");
+        state.remove(i);
+        state.add_term(&b.term);
         i += 1;
     }
 }
@@ -7158,6 +7861,7 @@ using namespace metal;
 
 struct CudaTexSlot {
     texture2d<float, access::sample> tex;
+    texture2d<uint, access::sample> utex;
     sampler smp;
     uint32_t valid;
     uint32_t pad;
@@ -7165,6 +7869,7 @@ struct CudaTexSlot {
 
 struct CudaSurfSlot {
     texture2d<float, access::read_write> rw;
+    texture2d<uint, access::read_write> urw;
     uint32_t valid;
     uint32_t fmt;
 };
@@ -7188,6 +7893,50 @@ static inline int32_t ptx_shrs32(int32_t a, uint32_t s) { return s >= 32u ? (a <
 static inline uint64_t ptx_shl64(uint64_t a, uint32_t s) { return s >= 64u ? 0ull : (a << s); }
 static inline uint64_t ptx_shru64(uint64_t a, uint32_t s) { return s >= 64u ? 0ull : (a >> s); }
 static inline int64_t ptx_shrs64(int64_t a, uint32_t s) { return s >= 64u ? (a < 0 ? -1ll : 0ll) : (a >> s); }
+
+static inline uint32_t ptx_bfe_u32(uint32_t a, uint32_t pos, uint32_t len) {
+    pos &= 0xffu; len &= 0xffu;
+    if (len == 0u || pos >= 32u) return 0u;
+    uint32_t v = a >> pos;
+    return len >= 32u ? v : (v & ((1u << len) - 1u));
+}
+
+static inline int32_t ptx_bfe_s32(int32_t a, uint32_t pos, uint32_t len) {
+    pos &= 0xffu; len &= 0xffu;
+    if (len == 0u) return 0;
+    uint32_t u = as_type<uint32_t>(a);
+    uint32_t sbit = (pos + len > 0u) ? ((pos + len - 1u) < 32u ? (pos + len - 1u) : 31u) : 0u;
+    uint32_t sign = (u >> sbit) & 1u;
+    if (pos >= 32u) return sign ? -1 : 0;
+    uint32_t v = u >> pos;
+    if (len < 32u) {
+        uint32_t mask = (1u << len) - 1u;
+        v = (v & mask) | (sign ? ~mask : 0u);
+    }
+    return as_type<int32_t>(v);
+}
+
+static inline uint64_t ptx_bfe_u64(uint64_t a, uint32_t pos, uint32_t len) {
+    pos &= 0xffu; len &= 0xffu;
+    if (len == 0u || pos >= 64u) return 0ull;
+    uint64_t v = a >> pos;
+    return len >= 64u ? v : (v & ((1ull << len) - 1ull));
+}
+
+static inline int64_t ptx_bfe_s64(int64_t a, uint32_t pos, uint32_t len) {
+    pos &= 0xffu; len &= 0xffu;
+    if (len == 0u) return 0ll;
+    uint64_t u = as_type<uint64_t>(a);
+    uint32_t sbit = (pos + len > 0u) ? ((pos + len - 1u) < 64u ? (pos + len - 1u) : 63u) : 0u;
+    uint64_t sign = (u >> sbit) & 1ull;
+    if (pos >= 64u) return sign ? -1ll : 0ll;
+    uint64_t v = u >> pos;
+    if (len < 64u) {
+        uint64_t mask = (1ull << len) - 1ull;
+        v = (v & mask) | (sign ? ~mask : 0ull);
+    }
+    return as_type<int64_t>(v);
+}
 
 static inline uint32_t ptx_bfi32(uint32_t a, uint32_t b, uint32_t pos, uint32_t len) {
     pos &= 0xffu; len &= 0xffu;
@@ -7281,6 +8030,12 @@ static inline half ptx_ftz_f16(half x) {
     return ((b & 0x7c00u) == 0u) ? as_type<half>(uint16_t(b & 0x8000u)) : x;
 }
 static inline half2 ptx_ftz_f16x2(half2 x) { return half2(ptx_ftz_f16(x.x), ptx_ftz_f16(x.y)); }
+
+// PTX `.satfinite` before FP16 narrowing: clamp out-of-range/infinite values to
+// +/-65504 while preserving NaN.
+static inline float ptx_satfinite_f16(float x) {
+    return metal::isnan(x) ? x : metal::clamp(x, -65504.0f, 65504.0f);
+}
 
 // PTX `.relu`: clamp negative values (including -0.0) to +0.0 while preserving NaN.
 static inline half ptx_relu_f16(half x) { return (!metal::isnan(x) && !(x > half(0.0h))) ? half(0.0h) : x; }
@@ -7451,11 +8206,24 @@ static inline metal::simdgroup_half8x8 ptx_sg_from_col(uint32_t v, uint lane) {
     return m;
 }
 
-static inline uint32_t ptx_sg_to_row(metal::simdgroup_half8x8 m, uint to_ptx) {
-    half2 h = half2(m.thread_elements()[0], m.thread_elements()[1]);
+static inline metal::simdgroup_float8x8 ptx_sgf_from_row(uint32_t v, uint from_ptx) {
+    metal::simdgroup_float8x8 m;
+    half2 h = as_type<half2>(simd_shuffle(v, from_ptx));
+    m.thread_elements()[0] = float(h.x);
+    m.thread_elements()[1] = float(h.y);
+    return m;
+}
+
+static inline uint32_t ptx_sgf_to_row(metal::simdgroup_float8x8 m, uint to_ptx) {
+    half2 h = half2(half(m.thread_elements()[0]), half(m.thread_elements()[1]));
     return simd_shuffle(as_type<uint32_t>(h), to_ptx);
 }
 
+// Accumulate in `simdgroup_float8x8` (f16 * f16 + f32 -> f32) and round once to
+// FP16 on return. Apple's `simdgroup_half8x8` overflows intermediate partial sums
+// above 65504 to Inf (and breaks K=16 across two rounded K=8 steps), whereas
+// NVIDIA Tensor Core HMMA and MPP matmul2d accumulate with wider
+// internal precision and dynamic range across the dot product.
 static PTX_MMA_ATTR uint2 ptx_mma_m16n8k16_f16(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1,
@@ -7470,13 +8238,13 @@ static PTX_MMA_ATTR uint2 ptx_mma_m16n8k16_f16(
     metal::simdgroup_half8x8 ma3 = ptx_sg_from_row(a3, from_ptx);
     metal::simdgroup_half8x8 mb0 = ptx_sg_from_col(b0, lane);
     metal::simdgroup_half8x8 mb1 = ptx_sg_from_col(b1, lane);
-    metal::simdgroup_half8x8 md0 = ptx_sg_from_row(c0, from_ptx);
-    metal::simdgroup_half8x8 md1 = ptx_sg_from_row(c1, from_ptx);
+    metal::simdgroup_float8x8 md0 = ptx_sgf_from_row(c0, from_ptx);
+    metal::simdgroup_float8x8 md1 = ptx_sgf_from_row(c1, from_ptx);
     metal::simdgroup_multiply_accumulate(md0, ma0, mb0, md0);
     metal::simdgroup_multiply_accumulate(md0, ma2, mb1, md0);
     metal::simdgroup_multiply_accumulate(md1, ma1, mb0, md1);
     metal::simdgroup_multiply_accumulate(md1, ma3, mb1, md1);
-    return uint2(ptx_sg_to_row(md0, to_ptx), ptx_sg_to_row(md1, to_ptx));
+    return uint2(ptx_sgf_to_row(md0, to_ptx), ptx_sgf_to_row(md1, to_ptx));
 }
 
 static PTX_MMA_ATTR uint2 ptx_mma_m16n8k8_f16(
@@ -7490,11 +8258,11 @@ static PTX_MMA_ATTR uint2 ptx_mma_m16n8k8_f16(
     metal::simdgroup_half8x8 ma0 = ptx_sg_from_row(a0, from_ptx);
     metal::simdgroup_half8x8 ma1 = ptx_sg_from_row(a1, from_ptx);
     metal::simdgroup_half8x8 mb0 = ptx_sg_from_col(b0, lane);
-    metal::simdgroup_half8x8 md0 = ptx_sg_from_row(c0, from_ptx);
-    metal::simdgroup_half8x8 md1 = ptx_sg_from_row(c1, from_ptx);
+    metal::simdgroup_float8x8 md0 = ptx_sgf_from_row(c0, from_ptx);
+    metal::simdgroup_float8x8 md1 = ptx_sgf_from_row(c1, from_ptx);
     metal::simdgroup_multiply_accumulate(md0, ma0, mb0, md0);
     metal::simdgroup_multiply_accumulate(md1, ma1, mb0, md1);
-    return uint2(ptx_sg_to_row(md0, to_ptx), ptx_sg_to_row(md1, to_ptx));
+    return uint2(ptx_sgf_to_row(md0, to_ptx), ptx_sgf_to_row(md1, to_ptx));
 }
 
 static inline float4 ptx_tex_base_2d(constant CudaObjTable& objs, uint64_t h, int32_t x, int32_t y) {
@@ -7514,6 +8282,31 @@ static inline float4 ptx_tex_level_2d(constant CudaObjTable& objs, uint64_t h, f
     device const CudaTexSlot& s = objs.tex[idx];
     if (s.valid == 0u) return float4(0.0f);
     return s.tex.sample(s.smp, float2(u, v), level(lod));
+}
+
+static inline uint4 ptx_tex_base_u32_2d(constant CudaObjTable& objs, uint64_t h, int32_t x, int32_t y) {
+    uint32_t idx = uint32_t(h);
+    if (idx == 0u || idx >= objs.tex_cap) return uint4(0u);
+    device const CudaTexSlot& s = objs.tex[idx];
+    if (s.valid == 0u) return uint4(0u);
+    int32_t w = int32_t(s.utex.get_width());
+    int32_t hh = int32_t(s.utex.get_height());
+    if (x < 0 || y < 0 || x >= w || y >= hh) return uint4(0u);
+    return s.utex.read(uint2(uint32_t(x), uint32_t(y)), 0);
+}
+
+static inline uint4 ptx_tex_level_u32_2d(constant CudaObjTable& objs, uint64_t h, float u, float v, float lod) {
+    uint32_t idx = uint32_t(h);
+    if (idx == 0u || idx >= objs.tex_cap) return uint4(0u);
+    device const CudaTexSlot& s = objs.tex[idx];
+    if (s.valid == 0u) return uint4(0u);
+    return s.utex.sample(s.smp, float2(u, v), level(lod));
+}
+
+static inline bool ptx_is_int_dxgi_fmt(uint32_t fmt) {
+    return fmt == 42u || fmt == 43u || fmt == 57u || fmt == 59u || fmt == 62u || fmt == 64u
+        || fmt == 17u || fmt == 18u || fmt == 36u || fmt == 38u || fmt == 50u || fmt == 52u
+        || fmt == 12u || fmt == 14u || fmt == 30u || fmt == 32u || fmt == 25u || fmt == 3u || fmt == 4u;
 }
 
 static inline float4 ptx_suld_2d(constant CudaObjTable& objs, uint64_t h, int32_t x, int32_t y, bool clamp) {
@@ -7537,15 +8330,20 @@ static inline bool ptx_sust_2d(constant CudaObjTable& objs, uint64_t h, int32_t 
     if (idx == 0u || idx >= objs.surf_cap) return true;
     device const CudaSurfSlot& s = objs.surf[idx];
     if (s.valid == 0u) return true;
-    uint32_t w = s.rw.get_width();
-    uint32_t hh = s.rw.get_height();
+    bool is_int = ptx_is_int_dxgi_fmt(s.fmt);
+    uint32_t w = is_int ? s.urw.get_width() : s.rw.get_width();
+    uint32_t hh = is_int ? s.urw.get_height() : s.rw.get_height();
     if (w == 0u || hh == 0u) return false;
     if (x < 0 || y < 0 || uint32_t(x) >= w || uint32_t(y) >= hh) {
         if (!clamp) return false;
         x = metal::clamp(x, 0, int32_t(w) - 1);
         y = metal::clamp(y, 0, int32_t(hh) - 1);
     }
-    s.rw.write(val, uint2(x, y));
+    if (is_int) {
+        s.urw.write(as_type<uint4>(val), uint2(x, y));
+    } else {
+        s.rw.write(val, uint2(x, y));
+    }
     return true;
 }
 
@@ -7570,8 +8368,9 @@ static inline bool ptx_sust_b32_2d(constant CudaObjTable& objs, uint64_t h, int3
     if (idx == 0u || idx >= objs.surf_cap) return true;
     device const CudaSurfSlot& s = objs.surf[idx];
     if (s.valid == 0u) return true;
-    uint32_t w = s.rw.get_width();
-    uint32_t hh = s.rw.get_height();
+    bool is_int = ptx_is_int_dxgi_fmt(s.fmt);
+    uint32_t w = is_int ? s.urw.get_width() : s.rw.get_width();
+    uint32_t hh = is_int ? s.urw.get_height() : s.rw.get_height();
     if (bx < 0 || y < 0 || uint32_t(y) >= hh) return false;
     // Sub-32-bit texel formats receive packed adjacent texels from a 32-bit sust.b.2d.b32.
     switch (s.fmt) {
@@ -7635,7 +8434,11 @@ static inline bool ptx_sust_b32_2d(constant CudaObjTable& objs, uint64_t h, int3
         case 37u: { // R16G16_SNORM
             val = float4(metal::clamp(float(int16_t(bits & 0xffffu)) / 32767.0f, -1.0f, 1.0f), metal::clamp(float(int16_t(bits >> 16u)) / 32767.0f, -1.0f, 1.0f), 0.0f, 1.0f);
         } break;
-        case 41u: case 42u: case 43u: { // R32_FLOAT / UINT / SINT
+        case 42u: case 43u: { // R32_UINT / SINT
+            s.urw.write(uint4(bits, 0u, 0u, 0u), uint2(x, y));
+            return true;
+        }
+        case 41u: { // R32_FLOAT
             val = float4(as_type<float>(bits), 0.0f, 0.0f, 1.0f);
         } break;
         default: {
@@ -7643,7 +8446,11 @@ static inline bool ptx_sust_b32_2d(constant CudaObjTable& objs, uint64_t h, int3
             val = float4(as_type<float>(bits), 0.0f, 0.0f, 1.0f);
         } break;
     }
-    s.rw.write(val, uint2(x, y));
+    if (is_int) {
+        s.urw.write(as_type<uint4>(val), uint2(x, y));
+    } else {
+        s.rw.write(val, uint2(x, y));
+    }
     return true;
 }
 
@@ -7680,20 +8487,57 @@ static inline float ptx_atomic_add_f32_dev(device metal::atomic_uint* addr, floa
     }
 }
 
-// Emulate 64-bit signed/unsigned atomic min/max returning the previous value
-// via striped 32-bit device locks (Metal lacks signed or value-returning 64-bit atomics).
+static inline bool ptx_atomic_minmax64_take(uint64_t val, uint64_t old, bool is_signed, bool is_max) {
+    return is_signed
+        ? (is_max ? (int64_t(val) > int64_t(old)) : (int64_t(val) < int64_t(old)))
+        : (is_max ? (val > old) : (val < old));
+}
+
+static inline bool ptx_atomic_minmax64_hi_loses(uint32_t vh, uint32_t ch, bool is_signed, bool is_max) {
+    return is_signed
+        ? (is_max ? (int32_t(vh) < int32_t(ch)) : (int32_t(vh) > int32_t(ch)))
+        : (is_max ? (vh < ch) : (vh > ch));
+}
+
+// Emulate 64-bit integer atomic min/max (signed/unsigned) via striped 32-bit
+// versioned seqlocks (even = unlocked, odd = locked; Metal lacks signed or
+// value-returning 64-bit atomics). Losing/tied updates exit lock-free via a
+// consistent seqlock snapshot (or a zero-fence high-word check when `need_ret`
+// is false, since writers store `lo` before `hi` under the lock so `hi` always
+// reflects a committed 64-bit value).
 static inline uint64_t ptx_atomic_minmax64_dev(
     constant CudaObjTable& objs,
     uint64_t addr,
     uint64_t val,
     bool is_signed,
     bool is_max,
+    bool need_ret,
     uint lane)
 {
-    uint32_t idx = uint32_t((addr >> 3u) ^ (addr >> 17u)) & objs.atom_lock_mask;
-    device metal::atomic_uint* lock = objs.atom_locks + idx;
     device metal::atomic_uint* lo = (device metal::atomic_uint*)(uintptr_t)addr;
     device metal::atomic_uint* hi = lo + 1;
+    uint32_t vh = uint32_t(val >> 32u);
+    if (!need_ret
+        && ptx_atomic_minmax64_hi_loses(
+            vh, metal::atomic_load_explicit(hi, metal::memory_order_relaxed), is_signed, is_max))
+    {
+        return 0ull;
+    }
+    uint32_t idx = uint32_t((addr >> 3u) ^ (addr >> 21u)) & objs.atom_lock_mask;
+    device metal::atomic_uint* lock = objs.atom_locks + idx;
+    uint32_t v0 = metal::atomic_load_explicit(lock, metal::memory_order_relaxed);
+    if ((v0 & 1u) == 0u) {
+        metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+        uint32_t l = metal::atomic_load_explicit(lo, metal::memory_order_relaxed);
+        uint32_t u = metal::atomic_load_explicit(hi, metal::memory_order_relaxed);
+        metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+        if (metal::atomic_load_explicit(lock, metal::memory_order_relaxed) == v0) {
+            uint64_t snap = uint64_t(l) | (uint64_t(u) << 32u);
+            if (!ptx_atomic_minmax64_take(val, snap, is_signed, is_max)) {
+                return snap;
+            }
+        }
+    }
     uint64_t old = 0ull;
     bool done = false;
     while (!done) {
@@ -7701,26 +8545,69 @@ static inline uint64_t ptx_atomic_minmax64_dev(
         // SIMT lockstep never starves the lock holder on divergent reconvergence.
         uint32_t mask = uint32_t(metal::simd_vote::vote_t(metal::simd_ballot(true)));
         if (lane == metal::ctz(mask)) {
-            if (metal::atomic_load_explicit(lock, metal::memory_order_relaxed) == 0u) {
-                uint32_t expected = 0u;
-                if (metal::atomic_compare_exchange_weak_explicit(
-                        lock, &expected, 1u,
-                        metal::memory_order_relaxed, metal::memory_order_relaxed)) {
+            if (!need_ret
+                && ptx_atomic_minmax64_hi_loses(
+                    vh, metal::atomic_load_explicit(hi, metal::memory_order_relaxed), is_signed, is_max))
+            {
+                done = true;
+            } else {
+                uint32_t v = metal::atomic_load_explicit(lock, metal::memory_order_relaxed);
+                if ((v & 1u) == 0u
+                    && metal::atomic_compare_exchange_weak_explicit(
+                        lock, &v, v + 1u,
+                        metal::memory_order_relaxed, metal::memory_order_relaxed))
+                {
                     metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
                     uint32_t l = metal::atomic_load_explicit(lo, metal::memory_order_relaxed);
                     uint32_t u = metal::atomic_load_explicit(hi, metal::memory_order_relaxed);
                     old = uint64_t(l) | (uint64_t(u) << 32u);
-                    bool take = is_signed
-                        ? (is_max ? (int64_t(val) > int64_t(old)) : (int64_t(val) < int64_t(old)))
-                        : (is_max ? (val > old) : (val < old));
-                    if (take) {
+                    if (ptx_atomic_minmax64_take(val, old, is_signed, is_max)) {
                         metal::atomic_store_explicit(lo, uint32_t(val), metal::memory_order_relaxed);
                         metal::atomic_store_explicit(hi, uint32_t(val >> 32u), metal::memory_order_relaxed);
                     }
                     metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
-                    metal::atomic_store_explicit(lock, 0u, metal::memory_order_relaxed);
+                    metal::atomic_store_explicit(lock, v + 2u, metal::memory_order_relaxed);
                     done = true;
                 }
+            }
+        }
+    }
+    return old;
+}
+
+// Emulate 64-bit integer atomic add returning the previous value via the same
+// striped 32-bit versioned seqlock table as `ptx_atomic_minmax64_dev`.
+static inline uint64_t ptx_atomic_add64_dev(
+    constant CudaObjTable& objs,
+    uint64_t addr,
+    uint64_t val,
+    uint lane)
+{
+    uint32_t idx = uint32_t((addr >> 3u) ^ (addr >> 21u)) & objs.atom_lock_mask;
+    device metal::atomic_uint* lock = objs.atom_locks + idx;
+    device metal::atomic_uint* lo = (device metal::atomic_uint*)(uintptr_t)addr;
+    device metal::atomic_uint* hi = lo + 1;
+    uint64_t old = 0ull;
+    bool done = false;
+    while (!done) {
+        uint32_t mask = uint32_t(metal::simd_vote::vote_t(metal::simd_ballot(true)));
+        if (lane == metal::ctz(mask)) {
+            uint32_t v = metal::atomic_load_explicit(lock, metal::memory_order_relaxed);
+            if ((v & 1u) == 0u
+                && metal::atomic_compare_exchange_weak_explicit(
+                    lock, &v, v + 1u,
+                    metal::memory_order_relaxed, metal::memory_order_relaxed))
+            {
+                metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+                uint32_t l = metal::atomic_load_explicit(lo, metal::memory_order_relaxed);
+                uint32_t u = metal::atomic_load_explicit(hi, metal::memory_order_relaxed);
+                old = uint64_t(l) | (uint64_t(u) << 32u);
+                uint64_t next = old + val;
+                metal::atomic_store_explicit(lo, uint32_t(next), metal::memory_order_relaxed);
+                metal::atomic_store_explicit(hi, uint32_t(next >> 32u), metal::memory_order_relaxed);
+                metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+                metal::atomic_store_explicit(lock, v + 2u, metal::memory_order_relaxed);
+                done = true;
             }
         }
     }
