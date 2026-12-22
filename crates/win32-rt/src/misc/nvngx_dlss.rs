@@ -509,6 +509,14 @@ pub(crate) fn param_get_ui(params: usize, key: &str) -> Option<u32> {
         .map(|v| v as u32)
 }
 
+pub(crate) fn param_get_ptr(params: usize, key: &str) -> Option<usize> {
+    ngx_params()
+        .lock()
+        .unwrap()
+        .get(&params)
+        .and_then(|b| b.ptrs.get(key).copied())
+}
+
 fn alloc_ngx_parameter_block(super_sampling_available: bool) -> usize {
     let obj = Box::into_raw(Box::new(NgxParamObject {
         vtable: ngx_param_vtable().as_ptr(),

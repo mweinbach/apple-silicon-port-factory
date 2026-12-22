@@ -487,14 +487,22 @@ pub extern "win64" fn NvAPI_SYS_GetDriverAndBranchVersion(
     driver_version: *mut u32,
     build_branch: *mut u8,
 ) -> i32 {
-    let r572 = in_dlssg_call() || crate::dxgi::adapter::nvidia_vendor_override();
+    // Newer NGX DLSS-RR builds (310.9.x, e.g. Preset_F / RR2) require >= 580.00
+    // inside `in_dlssg_call()`, while general `PORT_GPU_VENDOR=nvidia` callers
+    // stay aligned to 572.16.
+    let (ver, branch): (u32, &[u8]) = if in_dlssg_call() {
+        (58088, b"r580_00\0")
+    } else if crate::dxgi::adapter::nvidia_vendor_override() {
+        (57216, b"r572_00\0")
+    } else {
+        (56614, b"r566_00\0")
+    };
     if !driver_version.is_null() {
         unsafe {
-            std::ptr::write_unaligned(driver_version, if r572 { 57216 } else { 56614 });
+            std::ptr::write_unaligned(driver_version, ver);
         }
     }
     if !build_branch.is_null() {
-        let branch: &[u8] = if r572 { b"r572_00\0" } else { b"r566_00\0" };
         unsafe {
             std::ptr::copy_nonoverlapping(branch.as_ptr(), build_branch, branch.len());
         }
@@ -1683,6 +1691,13 @@ mod tests {
         assert_eq!(NvAPI_SYS_GetDriverAndBranchVersion(&mut drv, branch.as_mut_ptr()), NVAPI_OK);
         assert_eq!(drv, 57216);
         assert_eq!(CStr::from_bytes_until_nul(&branch).unwrap().to_str().unwrap(), "r572_00");
+
+        // Scoped NGX snippet calls report 580.88 so 310.9.x RR2/Preset_F checks pass.
+        with_dlssg_call(|| {
+            assert_eq!(NvAPI_SYS_GetDriverAndBranchVersion(&mut drv, branch.as_mut_ptr()), NVAPI_OK);
+            assert_eq!(drv, 58088);
+            assert_eq!(CStr::from_bytes_until_nul(&branch).unwrap().to_str().unwrap(), "r580_00");
+        });
 
         // Explicit `PORT_ENABLE_NVAPI=0` overrides `PORT_GPU_VENDOR=nvidia` and legacy alias.
         std::env::set_var("AW2_ENABLE_NVAPI", "1");

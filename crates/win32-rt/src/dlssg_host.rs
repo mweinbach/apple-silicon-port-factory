@@ -10,7 +10,7 @@
 //!    `nvngx_dlss.dll` redirect) and initializes it on the active `ID3D12Device`.
 //! 2. Wraps every call into the DLL with [`crate::misc::nvapi64::with_dlssg_call`] so
 //!    `NvAPI_Initialize`, `NvAPI_GPU_GetArchInfo` (Blackwell `0x1b0` for 2×–4×
-//!    MFG), driver version `572.16`, `NvAPI_D3D12_IsFatbinPTXSupported`, and the
+//!    MFG), driver version `580.88`, `NvAPI_D3D12_IsFatbinPTXSupported`, and the
 //!    `GetModuleHandleExW(FROM_ADDRESS)` caller-path check succeed strictly for
 //!    `nvngx_dlssg.dll` without affecting the host game's NVAPI queries.
 //! 3. `nvngx_dlssg.dll` compiles its embedded CUDA fatbin/PTX kernels through
@@ -28,10 +28,10 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::misc::nvapi64::with_dlssg_call;
 use crate::misc::nvngx_dlss::{
-    alloc_raw_params, destroy_raw_params, param_get_i, param_get_ui, param_reset, param_set_f,
-    param_set_i, param_set_ptr, param_set_ui, param_set_ull, NVSDK_NGX_FEATURE_FRAME_GENERATION,
-    NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION, NVSDK_NGX_FEATURE_SUPER_SAMPLING,
-    NVSDK_NGX_RESULT_SUCCESS,
+    alloc_raw_params, destroy_raw_params, param_get_i, param_get_ptr, param_get_ui, param_reset,
+    param_set_f, param_set_i, param_set_ptr, param_set_ui, param_set_ull,
+    NVSDK_NGX_FEATURE_FRAME_GENERATION, NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION,
+    NVSDK_NGX_FEATURE_SUPER_SAMPLING, NVSDK_NGX_RESULT_SUCCESS,
 };
 
 /// Which NVIDIA NGX snippet DLL / feature to discover and host.
@@ -475,6 +475,7 @@ unsafe extern "win64" fn dlssg_log_callback(
     }
     match level {
         0 => log::info!(target: "d3d", "dlssg-dll: {trimmed}"),
+        1 if trimmed.contains("Error:") => log::warn!(target: "d3d", "dlssg-dll: {trimmed}"),
         1 => log::debug!(target: "d3d", "dlssg-dll: {trimmed}"),
         _ => log::trace!(target: "d3d", "dlssg-dll: {trimmed}"),
     }
@@ -491,6 +492,8 @@ pub struct DlssgDll {
     fn_release: usize,
     fn_evaluate: usize,
     fn_set_info_cb: usize,
+    fn_optimal_settings: usize,
+    opt_params: Mutex<usize>,
     pub max_frames_to_generate: u32,
 }
 
@@ -654,7 +657,21 @@ unsafe fn init_once(kind: NgxKind, dev: *mut c_void) -> Result<DlssgDll, String>
     let max_mfg = param_get_ui(cap_params, "DLSSG.MultiFrameCountMax")
         .unwrap_or(3)
         .clamp(1, 5);
-    destroy_raw_params(cap_params);
+    let fn_optimal_settings = match kind {
+        NgxKind::SuperResolution => {
+            param_get_ptr(cap_params, "DLSSOptimalSettingsCallback").unwrap_or(0)
+        }
+        NgxKind::RayReconstruction => {
+            param_get_ptr(cap_params, "DLSSDOptimalSettingsCallback").unwrap_or(0)
+        }
+        NgxKind::FrameGeneration => 0,
+    };
+    let opt_params = if fn_optimal_settings != 0 {
+        cap_params
+    } else {
+        destroy_raw_params(cap_params);
+        0
+    };
     destroy_raw_params(init_params);
 
     log::info!(
@@ -679,8 +696,102 @@ unsafe fn init_once(kind: NgxKind, dev: *mut c_void) -> Result<DlssgDll, String>
         fn_release,
         fn_evaluate,
         fn_set_info_cb,
+        fn_optimal_settings,
+        opt_params: Mutex::new(opt_params),
         max_frames_to_generate: max_mfg,
     })
+}
+
+/// Query the hosted `nvngx_dlss.dll` / `nvngx_dlssd.dll` optimal and dynamic
+/// render-size bounds via `DLSS[D]OptimalSettingsCallback`, caching results per
+/// `(kind, perf_quality, out_w, out_h)`.
+///
+/// Returns `None` when the DLL is disabled or when no PE loader / `ID3D12Device`
+/// is registered yet (so callers fall back without poisoning initialization).
+pub(crate) unsafe fn query_optimal_settings(
+    kind: NgxKind,
+    perf_quality: i32,
+    out_w: u32,
+    out_h: u32,
+) -> Option<(u32, u32, u32, u32, u32, u32)> {
+    if kind == NgxKind::FrameGeneration || out_w == 0 || out_h == 0 || !kind_enabled(kind) {
+        return None;
+    }
+    if crate::try_loader().is_none() || D3D_DEVICE.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    type Key = (NgxKind, i32, u32, u32);
+    type Bounds = (u32, u32, u32, u32, u32, u32);
+    static CACHE: OnceLock<Mutex<HashMap<Key, Option<Bounds>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (kind, perf_quality, out_w, out_h);
+    if let Some(&hit) = cache.lock().unwrap().get(&key) {
+        return hit;
+    }
+    let dll = ensure_kind_loaded(kind, std::ptr::null_mut()).ok()?;
+    let cb = dll.fn_optimal_settings;
+    let p_guard = dll.opt_params.lock().unwrap();
+    let p = *p_guard;
+    if cb == 0 || p == 0 {
+        cache.lock().unwrap().insert(key, None);
+        return None;
+    }
+    param_set_ui(p, "Width", out_w);
+    param_set_ui(p, "Height", out_h);
+    param_set_i(p, "PerfQualityValue", perf_quality);
+    param_set_i(p, "RTXValue", 0);
+    param_set_ui(p, "OutWidth", 0);
+    param_set_ui(p, "OutHeight", 0);
+    param_set_ui(p, "DLSS.Get.Dynamic.Min.Render.Width", 0);
+    param_set_ui(p, "DLSS.Get.Dynamic.Min.Render.Height", 0);
+    param_set_ui(p, "DLSS.Get.Dynamic.Max.Render.Width", 0);
+    param_set_ui(p, "DLSS.Get.Dynamic.Max.Render.Height", 0);
+    let res = with_dlssg_call(|| crate::call_guest8(cb, p as u64, 0, 0, 0, 0, 0, 0, 0) as i32);
+    let result = if res == NVSDK_NGX_RESULT_SUCCESS {
+        let opt_w = param_get_ui(p, "OutWidth").unwrap_or(0);
+        let opt_h = param_get_ui(p, "OutHeight").unwrap_or(0);
+        if opt_w > 0 && opt_h > 0 {
+            let min_w = param_get_ui(p, "DLSS.Get.Dynamic.Min.Render.Width")
+                .filter(|&v| v > 0)
+                .unwrap_or(opt_w)
+                .min(opt_w);
+            let min_h = param_get_ui(p, "DLSS.Get.Dynamic.Min.Render.Height")
+                .filter(|&v| v > 0)
+                .unwrap_or(opt_h)
+                .min(opt_h);
+            let max_w = param_get_ui(p, "DLSS.Get.Dynamic.Max.Render.Width")
+                .filter(|&v| v > 0)
+                .unwrap_or(opt_w)
+                .max(opt_w);
+            let max_h = param_get_ui(p, "DLSS.Get.Dynamic.Max.Render.Height")
+                .filter(|&v| v > 0)
+                .unwrap_or(opt_h)
+                .max(opt_h);
+            log::info!(
+                target: "d3d",
+                "{}: optimal settings pq={perf_quality} out={out_w}x{out_h} -> opt={opt_w}x{opt_h} min={min_w}x{min_h} max={max_w}x{max_h}",
+                kind.tag(),
+            );
+            Some((opt_w, opt_h, min_w, min_h, max_w, max_h))
+        } else {
+            log::debug!(
+                target: "d3d",
+                "{}: optimal settings callback returned zero dims (pq={perf_quality} out={out_w}x{out_h})",
+                kind.tag(),
+            );
+            None
+        }
+    } else {
+        log::debug!(
+            target: "d3d",
+            "{}: optimal settings callback failed: {res:#x} (pq={perf_quality} out={out_w}x{out_h})",
+            kind.tag(),
+        );
+        None
+    };
+    drop(p_guard);
+    cache.lock().unwrap().insert(key, result);
+    result
 }
 
 /// Reported max interpolated frames per real frame (`1..=5`, default `3` = 4× MFG
@@ -1059,6 +1170,7 @@ pub(crate) struct SrEvalInputs {
     pub vp_id: u32,
     pub perf_quality: i32,
     pub render_preset: u32,
+    pub optimal_render_size: [u32; 2],
     pub render_size: [u32; 2],
     pub out_size: [u32; 2],
     pub color: *mut c_void,
@@ -1102,21 +1214,26 @@ pub(crate) struct RrEvalInputs {
     pub specular_mvec: *mut c_void,
     pub transparency_layer: *mut c_void,
     pub transparency_rect: Subrect,
+    pub sss_guide: *mut c_void,
+    pub sss_guide_rect: Subrect,
+    pub dof_guide: *mut c_void,
+    pub dof_guide_rect: Subrect,
     pub normal_roughness_mode: u32,
     pub use_hw_depth: bool,
     pub world_to_view: [f32; 16],
     pub view_to_clip: [f32; 16],
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct UpscaleKey {
-    in_w: u32,
-    in_h: u32,
+    opt_w: u32,
+    opt_h: u32,
     out_w: u32,
     out_h: u32,
     pq: i32,
     flags: u32,
     preset: u32,
+    enable_output_subrects: bool,
     rr_roughness_mode: u32,
     rr_hw_depth: bool,
 }
@@ -1174,6 +1291,25 @@ fn set_dlss_subrect_base(params: usize, prefix: &str, r: Subrect) {
     param_set_ui(params, &format!("{prefix}.Subrect.Base.Y"), r.top);
 }
 
+fn upscale_key(b: &SrEvalInputs, rr: Option<&RrEvalInputs>) -> UpscaleKey {
+    let in_w = b.render_size[0].max(1);
+    let in_h = b.render_size[1].max(1);
+    let opt_w = if b.optimal_render_size[0] > 0 { b.optimal_render_size[0] } else { in_w };
+    let opt_h = if b.optimal_render_size[1] > 0 { b.optimal_render_size[1] } else { in_h };
+    UpscaleKey {
+        opt_w,
+        opt_h,
+        out_w: b.out_size[0].max(1),
+        out_h: b.out_size[1].max(1),
+        pq: b.perf_quality,
+        flags: build_create_flags(b),
+        preset: b.render_preset,
+        enable_output_subrects: b.output_rect.left != 0 || b.output_rect.top != 0,
+        rr_roughness_mode: rr.map_or(0, |r| u32::from(r.normal_roughness_mode != 0)),
+        rr_hw_depth: rr.is_some_and(|r| r.use_hw_depth),
+    }
+}
+
 unsafe fn evaluate_streamline_upscale(
     kind: NgxKind,
     cmd_list: *mut c_void,
@@ -1186,20 +1322,8 @@ unsafe fn evaluate_streamline_upscale(
     let dll = ensure_kind_loaded(kind, std::ptr::null_mut())?;
     let in_w = b.render_size[0].max(1);
     let in_h = b.render_size[1].max(1);
-    let out_w = b.out_size[0].max(1);
-    let out_h = b.out_size[1].max(1);
-    let flags = build_create_flags(b);
-    let key = UpscaleKey {
-        in_w,
-        in_h,
-        out_w,
-        out_h,
-        pq: b.perf_quality,
-        flags,
-        preset: b.render_preset,
-        rr_roughness_mode: rr.map_or(0, |r| u32::from(r.normal_roughness_mode != 0)),
-        rr_hw_depth: rr.is_some_and(|r| r.use_hw_depth),
-    };
+    let key = upscale_key(b, rr);
+    let (opt_w, opt_h, out_w, out_h, flags) = (key.opt_w, key.opt_h, key.out_w, key.out_h, key.flags);
     let map_lock = if kind == NgxKind::RayReconstruction {
         rr_sessions()
     } else {
@@ -1216,8 +1340,8 @@ unsafe fn evaluate_streamline_upscale(
             destroy_raw_params(old.params);
         }
         let params = alloc_raw_params(false);
-        param_set_ui(params, "Width", in_w);
-        param_set_ui(params, "Height", in_h);
+        param_set_ui(params, "Width", opt_w);
+        param_set_ui(params, "Height", opt_h);
         param_set_ui(params, "OutWidth", out_w);
         param_set_ui(params, "OutHeight", out_h);
         param_set_i(params, "PerfQualityValue", b.perf_quality);
@@ -1228,7 +1352,7 @@ unsafe fn evaluate_streamline_upscale(
         param_set_ui(
             params,
             "DLSS.Enable.Output.Subrects",
-            u32::from(b.output_rect.left != 0 || b.output_rect.top != 0),
+            u32::from(key.enable_output_subrects),
         );
         if b.render_preset != 0 {
             param_set_ui(params, preset_key(kind, b.perf_quality), b.render_preset);
@@ -1256,14 +1380,14 @@ unsafe fn evaluate_streamline_upscale(
         if res != NVSDK_NGX_RESULT_SUCCESS || handle == 0 {
             destroy_raw_params(params);
             return Err(format!(
-                "{}: CreateFeature({in_w}x{in_h}->{out_w}x{out_h}, pq={}, flags={flags:#x}) failed: {res:#x}",
+                "{}: CreateFeature({opt_w}x{opt_h}->{out_w}x{out_h}, render={in_w}x{in_h}, pq={}, flags={flags:#x}) failed: {res:#x}",
                 kind.tag(),
                 b.perf_quality,
             ));
         }
         log::info!(
             target: "d3d",
-            "{}: created feature vp={} {in_w}x{in_h}->{out_w}x{out_h} pq={} preset={} flags={flags:#x} in {:.0} ms",
+            "{}: created feature vp={} {opt_w}x{opt_h}->{out_w}x{out_h} (render={in_w}x{in_h}) pq={} preset={} flags={flags:#x} in {:.0} ms",
             kind.tag(),
             b.vp_id,
             b.perf_quality,
@@ -1341,6 +1465,22 @@ unsafe fn evaluate_streamline_upscale(
             param_set_ptr(p, "DLSS.TransparencyLayer", ri.transparency_layer as usize);
             set_dlss_subrect_base(p, "DLSS.TransparencyLayer", ri.transparency_rect);
         }
+        if !ri.sss_guide.is_null() {
+            param_set_ptr(
+                p,
+                "DLSSD.ScreenSpaceSubsurfaceScatteringGuide",
+                ri.sss_guide as usize,
+            );
+            set_dlss_subrect_base(
+                p,
+                "DLSSD.ScreenSpaceSubsurfaceScatteringGuide",
+                ri.sss_guide_rect,
+            );
+        }
+        if !ri.dof_guide.is_null() {
+            param_set_ptr(p, "DLSSD.DepthOfFieldGuide", ri.dof_guide as usize);
+            set_dlss_subrect_base(p, "DLSSD.DepthOfFieldGuide", ri.dof_guide_rect);
+        }
         sess.matrices[0] = ri.world_to_view;
         sess.matrices[1] = ri.view_to_clip;
         param_set_ptr(p, "WorldToViewMatrix", sess.matrices[0].as_ptr() as usize);
@@ -1352,7 +1492,11 @@ unsafe fn evaluate_streamline_upscale(
     if res == NVSDK_NGX_RESULT_SUCCESS {
         Ok(())
     } else {
-        Err(format!("{}: EvaluateFeature failed: {res:#x}", kind.tag()))
+        Err(format!(
+            "{}: EvaluateFeature failed: {res:#x} (render={in_w}x{in_h} opt={opt_w}x{opt_h} out={out_w}x{out_h} pq={} flags={flags:#x})",
+            kind.tag(),
+            b.perf_quality,
+        ))
     }
 }
 
@@ -1464,5 +1608,61 @@ mod tests {
         assert_eq!(exe_dir_to_roots(&x64), vec![x64, bin, game]);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn upscale_key_ignores_drs_render_size_and_tracks_output_subrects() {
+        let mk = |render_size: [u32; 2], optimal_render_size: [u32; 2], out_left: u32| SrEvalInputs {
+            vp_id: 0,
+            perf_quality: 1,
+            render_preset: 5,
+            optimal_render_size,
+            render_size,
+            out_size: [1920, 1080],
+            color: std::ptr::null_mut(),
+            color_rect: Subrect::default(),
+            output: std::ptr::null_mut(),
+            output_rect: Subrect { left: out_left, top: 0, width: 1920, height: 1080 },
+            depth: std::ptr::null_mut(),
+            depth_rect: Subrect::default(),
+            mvec: std::ptr::null_mut(),
+            mvec_rect: Subrect::default(),
+            exposure: std::ptr::null_mut(),
+            reactive: std::ptr::null_mut(),
+            reactive_rect: Subrect::default(),
+            jitter: [0.0; 2],
+            mv_scale: [-1.0; 2],
+            pre_exposure: 1.0,
+            exposure_scale: 1.0,
+            is_hdr: true,
+            auto_exposure: true,
+            depth_inverted: true,
+            mv_low_res: true,
+            mv_jittered: false,
+            alpha_upscaling: false,
+            reset: false,
+        };
+        let a = upscale_key(&mk([1920, 1080], [1114, 626], 0), None);
+        let b = upscale_key(&mk([648, 368], [1114, 626], 0), None);
+        assert_eq!(a, b);
+        assert_eq!((a.opt_w, a.opt_h), (1114, 626));
+        assert_ne!(a, upscale_key(&mk([648, 368], [1114, 626], 16), None));
+        let fallback = upscale_key(&mk([1280, 720], [0, 0], 0), None);
+        assert_eq!((fallback.opt_w, fallback.opt_h), (1280, 720));
+    }
+
+    #[test]
+    fn query_optimal_settings_skips_without_device_and_param_get_ptr_roundtrips() {
+        let p = alloc_raw_params(false);
+        assert_eq!(param_get_ptr(p, "DLSSOptimalSettingsCallback"), None);
+        param_set_ptr(p, "DLSSOptimalSettingsCallback", 0x1234_5678);
+        assert_eq!(param_get_ptr(p, "DLSSOptimalSettingsCallback"), Some(0x1234_5678));
+        destroy_raw_params(p);
+        unsafe {
+            assert_eq!(query_optimal_settings(NgxKind::FrameGeneration, 2, 1920, 1080), None);
+            assert_eq!(query_optimal_settings(NgxKind::SuperResolution, 2, 0, 1080), None);
+            assert_eq!(query_optimal_settings(NgxKind::SuperResolution, 2, 1920, 1080), None);
+            assert_eq!(query_optimal_settings(NgxKind::RayReconstruction, 2, 1920, 1080), None);
+        }
     }
 }
