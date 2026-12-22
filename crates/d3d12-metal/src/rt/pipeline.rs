@@ -351,7 +351,8 @@ impl StateObjectDesc {
     /// Parse a raw `D3D12_STATE_OBJECT_DESC` (or `pAddition` for `AddToStateObject`), resolving
     /// COM `ID3D12RootSignature*` and `ID3D12StateObject*` pointers through caller callbacks.
     ///
-    /// If `base` is `Some`, starts from a clone of `base` (`ID3D12Device7::AddToStateObject`).
+    /// If `base` is `Some`, parses `pAddition` in its own scope and merges it into a clone of
+    /// `base` (`ID3D12Device7::AddToStateObject`).
     ///
     /// # Safety
     /// `raw` and all nested subobject pointers must be valid x64 D3D12 descriptors.
@@ -361,6 +362,21 @@ impl StateObjectDesc {
         resolve_rs: impl Fn(*mut c_void) -> Option<Arc<RootSignature>>,
         resolve_collection: impl Fn(*mut c_void) -> Option<Arc<StateObject>>,
     ) -> Result<StateObjectDesc, String> {
+        let (parsed, has_node_mask) = Self::parse_raw(raw, &resolve_rs, &resolve_collection)?;
+        if let Some(b) = base {
+            let mut out = b.clone();
+            out.merge_addition(parsed, has_node_mask)?;
+            Ok(out)
+        } else {
+            Ok(parsed)
+        }
+    }
+
+    unsafe fn parse_raw(
+        raw: *const RawStateObjectDesc,
+        resolve_rs: &impl Fn(*mut c_void) -> Option<Arc<RootSignature>>,
+        resolve_collection: &impl Fn(*mut c_void) -> Option<Arc<StateObject>>,
+    ) -> Result<(StateObjectDesc, bool), String> {
         if raw.is_null() {
             return Err("null D3D12_STATE_OBJECT_DESC".into());
         }
@@ -375,14 +391,8 @@ impl StateObjectDesc {
             return Err(format!("NumSubobjects={} with null pSubobjects", d.NumSubobjects));
         }
 
-        let mut out = match base {
-            Some(b) => {
-                let mut cloned = b.clone();
-                cloned.ty = d.Type;
-                cloned
-            }
-            None => StateObjectDesc { ty: d.Type, node_mask: 1, ..Default::default() },
-        };
+        let mut out = StateObjectDesc { ty: d.Type, node_mask: 1, ..Default::default() };
+        let mut has_node_mask = false;
 
         // Guest pointers need not be naturally aligned. Keep the original
         // addresses only until associations are resolved, never in a recipe.
@@ -414,6 +424,7 @@ impl StateObjectDesc {
                 }
                 subobject_type::NODE_MASK => {
                     out.node_mask = sub.pDesc.cast::<u32>().read_unaligned();
+                    has_node_mask = true;
                     by_addr.insert(sub_addr, AssocTarget::Other);
                 }
                 subobject_type::GLOBAL_ROOT_SIGNATURE => {
@@ -548,7 +559,83 @@ impl StateObjectDesc {
             assign_root(&mut out.default_local_rs, rs, "default local")?;
         }
 
-        Ok(out)
+        Ok((out, has_node_mask))
+    }
+
+    /// Merge a parsed `AddToStateObject` addition into `self`.
+    ///
+    /// Hit-stage component shaders (`ClosestHit`, `AnyHit`, `Intersection`) are not externally
+    /// addressable from a raytracing pipeline; when an addition supplies a distinct hit-stage
+    /// shader sharing a name with an existing export or hit group (for example, adding a new
+    /// hit group whose DXIL entry is also named `RayTracingFunc`), keep it under a unique
+    /// internal alias and rewrite only the addition's own hit-group imports and local roots.
+    fn merge_addition(&mut self, addition: StateObjectDesc, has_node_mask: bool) -> Result<(), String> {
+        self.ty = addition.ty;
+        self.flags |= addition.flags;
+        if has_node_mask {
+            self.node_mask = addition.node_mask;
+        }
+        let reserved: std::collections::HashSet<String> = addition
+            .exports
+            .keys()
+            .chain(addition.hit_groups.keys())
+            .cloned()
+            .collect();
+        let mut renames: HashMap<String, String> = HashMap::new();
+        for (name, mut se) in addition.exports {
+            let is_hit_stage = matches!(
+                se.kind,
+                ProgramKind::ClosestHit | ProgramKind::AnyHit | ProgramKind::Intersection
+            );
+            let conflicts =
+                self.hit_groups.contains_key(&name) || self.exports.get(&name).is_some_and(|e| e != &se);
+            if is_hit_stage && conflicts {
+                let mut n = 1usize;
+                let alias = loop {
+                    let cand = format!("__dxr_add_{n}_{name}");
+                    if !self.exports.contains_key(&cand)
+                        && !self.hit_groups.contains_key(&cand)
+                        && !self.export_local_rs.contains_key(&cand)
+                        && !reserved.contains(&cand)
+                    {
+                        break cand;
+                    }
+                    n += 1;
+                };
+                se.export_name = alias.clone();
+                self.insert_export(se)?;
+                renames.insert(name, alias);
+            } else {
+                self.insert_export(se)?;
+            }
+        }
+        for (_, mut hg) in addition.hit_groups {
+            for slot in [&mut hg.closest_hit, &mut hg.any_hit, &mut hg.intersection] {
+                if let Some(imp) = slot {
+                    if let Some(alias) = renames.get(imp.as_str()) {
+                        *imp = alias.clone();
+                    }
+                }
+            }
+            self.insert_group(hg)?;
+        }
+        for (name, rs) in addition.export_local_rs {
+            let target = renames.get(&name).map_or(name.as_str(), String::as_str);
+            self.associate_local(target, &rs)?;
+        }
+        if let Some(rs) = &addition.global_rs {
+            assign_root(&mut self.global_rs, rs, "global")?;
+        }
+        if let Some(rs) = &addition.default_local_rs {
+            assign_root(&mut self.default_local_rs, rs, "default local")?;
+        }
+        if let Some(sc) = addition.shader_config {
+            assign_config(&mut self.shader_config, sc, "shader")?;
+        }
+        if let Some(pc) = addition.pipeline_config {
+            assign_config(&mut self.pipeline_config, pc, "pipeline")?;
+        }
+        Ok(())
     }
 
     pub fn merge_shader_config(&mut self, cfg: ShaderConfig) {
@@ -1036,5 +1123,71 @@ mod tests {
             assoc.write_unaligned(invalid);
             assert!(parse().err().unwrap().contains("no target"));
         }
+    }
+
+    #[test]
+    fn merge_addition_isolates_colliding_hit_stage_shaders_and_rejects_public_conflicts() {
+        let lrs_a = RootSignature::new_deferred(dxil_metal::RootSignatureDesc::covering(&[]));
+        let mut lrs_b_desc = lrs_a.desc().clone();
+        lrs_b_desc.flags = dxil_metal::root_signature::flags::LOCAL_ROOT_SIGNATURE;
+        let lrs_b = RootSignature::new_deferred(lrs_b_desc);
+        let mk_exp = |name: &str, kind: ProgramKind, bytes: &[u8]| ShaderExport {
+            export_name: name.into(),
+            target_name: name.into(),
+            kind,
+            dxil: Arc::from(bytes),
+        };
+
+        let mut base = StateObjectDesc { ty: STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, node_mask: 1, ..Default::default() };
+        base.insert_export(mk_exp("RayTracingFunc", ProgramKind::ClosestHit, b"dxil-a")).unwrap();
+        base.insert_export(mk_exp("SharedAnyHit", ProgramKind::AnyHit, b"dxil-shared")).unwrap();
+        base.insert_export(mk_exp("RayGenMain", ProgramKind::RayGeneration, b"dxil-rg-a")).unwrap();
+        base.insert_group(HitGroupDesc {
+            export: "HG0".into(),
+            hit_group_type: HIT_GROUP_TYPE_TRIANGLES,
+            closest_hit: Some("RayTracingFunc".into()),
+            any_hit: Some("SharedAnyHit".into()),
+            intersection: None,
+        }).unwrap();
+        base.associate_local("RayTracingFunc", &lrs_a).unwrap();
+
+        let mut add = StateObjectDesc { ty: STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, node_mask: 1, ..Default::default() };
+        add.insert_export(mk_exp("RayTracingFunc", ProgramKind::ClosestHit, b"dxil-b")).unwrap();
+        add.insert_export(mk_exp("SharedAnyHit", ProgramKind::AnyHit, b"dxil-shared")).unwrap();
+        add.insert_group(HitGroupDesc {
+            export: "HG1".into(),
+            hit_group_type: HIT_GROUP_TYPE_TRIANGLES,
+            closest_hit: Some("RayTracingFunc".into()),
+            any_hit: Some("SharedAnyHit".into()),
+            intersection: None,
+        }).unwrap();
+        add.associate_local("RayTracingFunc", &lrs_b).unwrap();
+
+        base.merge_addition(add, false).unwrap();
+        assert_eq!(base.hit_groups["HG0"].closest_hit.as_deref(), Some("RayTracingFunc"));
+        assert_eq!(&*base.exports["RayTracingFunc"].dxil, b"dxil-a");
+        assert_eq!(base.export_local_rs["RayTracingFunc"].hash(), lrs_a.hash());
+        let alias = base.hit_groups["HG1"].closest_hit.as_deref().unwrap();
+        assert_ne!(alias, "RayTracingFunc");
+        assert_eq!(base.exports[alias].target_name, "RayTracingFunc");
+        assert_eq!(&*base.exports[alias].dxil, b"dxil-b");
+        assert_eq!(base.export_local_rs[alias].hash(), lrs_b.hash());
+        assert_eq!(base.hit_groups["HG1"].any_hit.as_deref(), Some("SharedAnyHit"));
+
+        // Public RayGeneration conflict is still rejected.
+        let mut bad_rg = StateObjectDesc { ty: STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, node_mask: 1, ..Default::default() };
+        bad_rg.insert_export(mk_exp("RayGenMain", ProgramKind::RayGeneration, b"dxil-rg-b")).unwrap();
+        assert!(base.clone().merge_addition(bad_rg, false).is_err());
+
+        // Conflicting HitGroup name is still rejected.
+        let mut bad_hg = StateObjectDesc { ty: STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, node_mask: 1, ..Default::default() };
+        bad_hg.insert_group(HitGroupDesc {
+            export: "HG0".into(),
+            hit_group_type: HIT_GROUP_TYPE_TRIANGLES,
+            closest_hit: Some("SharedAnyHit".into()),
+            any_hit: None,
+            intersection: None,
+        }).unwrap();
+        assert!(base.merge_addition(bad_hg, false).is_err());
     }
 }
