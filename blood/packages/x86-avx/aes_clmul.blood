@@ -1,0 +1,268 @@
+/// AES-NI (`aesenc`, `aesenclast`, `aesdec`, `aesdeclast`, `aesimc`, `aeskeygenassist`,
+/// plus VEX-128 `vaes*`) and PCLMULQDQ (`pclmulqdq`, VEX-128 `vpclmulqdq`) CPU instruction
+/// semantics (FIPS-197 and Intel CLMUL specification).
+///
+/// These implement architectural x86-64 ISA instructions for guest emulation only — NOT
+/// a host TLS or cryptography provider (no crypto or TLS package dependencies).
+/// Legacy non-VEX forms preserve `ymm_hi[dst]` and enforce 16-byte alignment on `m128`;
+/// VEX-128 forms zero `ymm_hi[dst]` and permit unaligned `m128` loads.
+namespace x86_avx
+
+priv const AES_SBOX: [u8; 256] = [
+    0x63u8, 0x7Cu8, 0x77u8, 0x7Bu8, 0xF2u8, 0x6Bu8, 0x6Fu8, 0xC5u8, 0x30u8, 0x01u8, 0x67u8, 0x2Bu8, 0xFEu8, 0xD7u8, 0xABu8, 0x76u8,
+    0xCAu8, 0x82u8, 0xC9u8, 0x7Du8, 0xFAu8, 0x59u8, 0x47u8, 0xF0u8, 0xADu8, 0xD4u8, 0xA2u8, 0xAFu8, 0x9Cu8, 0xA4u8, 0x72u8, 0xC0u8,
+    0xB7u8, 0xFDu8, 0x93u8, 0x26u8, 0x36u8, 0x3Fu8, 0xF7u8, 0xCCu8, 0x34u8, 0xA5u8, 0xE5u8, 0xF1u8, 0x71u8, 0xD8u8, 0x31u8, 0x15u8,
+    0x04u8, 0xC7u8, 0x23u8, 0xC3u8, 0x18u8, 0x96u8, 0x05u8, 0x9Au8, 0x07u8, 0x12u8, 0x80u8, 0xE2u8, 0xEBu8, 0x27u8, 0xB2u8, 0x75u8,
+    0x09u8, 0x83u8, 0x2Cu8, 0x1Au8, 0x1Bu8, 0x6Eu8, 0x5Au8, 0xA0u8, 0x52u8, 0x3Bu8, 0xD6u8, 0xB3u8, 0x29u8, 0xE3u8, 0x2Fu8, 0x84u8,
+    0x53u8, 0xD1u8, 0x00u8, 0xEDu8, 0x20u8, 0xFCu8, 0xB1u8, 0x5Bu8, 0x6Au8, 0xCBu8, 0xBEu8, 0x39u8, 0x4Au8, 0x4Cu8, 0x58u8, 0xCFu8,
+    0xD0u8, 0xEFu8, 0xAAu8, 0xFBu8, 0x43u8, 0x4Du8, 0x33u8, 0x85u8, 0x45u8, 0xF9u8, 0x02u8, 0x7Fu8, 0x50u8, 0x3Cu8, 0x9Fu8, 0xA8u8,
+    0x51u8, 0xA3u8, 0x40u8, 0x8Fu8, 0x92u8, 0x9Du8, 0x38u8, 0xF5u8, 0xBCu8, 0xB6u8, 0xDAu8, 0x21u8, 0x10u8, 0xFFu8, 0xF3u8, 0xD2u8,
+    0xCDu8, 0x0Cu8, 0x13u8, 0xECu8, 0x5Fu8, 0x97u8, 0x44u8, 0x17u8, 0xC4u8, 0xA7u8, 0x7Eu8, 0x3Du8, 0x64u8, 0x5Du8, 0x19u8, 0x73u8,
+    0x60u8, 0x81u8, 0x4Fu8, 0xDCu8, 0x22u8, 0x2Au8, 0x90u8, 0x88u8, 0x46u8, 0xEEu8, 0xB8u8, 0x14u8, 0xDEu8, 0x5Eu8, 0x0Bu8, 0xDBu8,
+    0xE0u8, 0x32u8, 0x3Au8, 0x0Au8, 0x49u8, 0x06u8, 0x24u8, 0x5Cu8, 0xC2u8, 0xD3u8, 0xACu8, 0x62u8, 0x91u8, 0x95u8, 0xE4u8, 0x79u8,
+    0xE7u8, 0xC8u8, 0x37u8, 0x6Du8, 0x8Du8, 0xD5u8, 0x4Eu8, 0xA9u8, 0x6Cu8, 0x56u8, 0xF4u8, 0xEAu8, 0x65u8, 0x7Au8, 0xAEu8, 0x08u8,
+    0xBAu8, 0x78u8, 0x25u8, 0x2Eu8, 0x1Cu8, 0xA6u8, 0xB4u8, 0xC6u8, 0xE8u8, 0xDDu8, 0x74u8, 0x1Fu8, 0x4Bu8, 0xBDu8, 0x8Bu8, 0x8Au8,
+    0x70u8, 0x3Eu8, 0xB5u8, 0x66u8, 0x48u8, 0x03u8, 0xF6u8, 0x0Eu8, 0x61u8, 0x35u8, 0x57u8, 0xB9u8, 0x86u8, 0xC1u8, 0x1Du8, 0x9Eu8,
+    0xE1u8, 0xF8u8, 0x98u8, 0x11u8, 0x69u8, 0xD9u8, 0x8Eu8, 0x94u8, 0x9Bu8, 0x1Eu8, 0x87u8, 0xE9u8, 0xCEu8, 0x55u8, 0x28u8, 0xDFu8,
+    0x8Cu8, 0xA1u8, 0x89u8, 0x0Du8, 0xBFu8, 0xE6u8, 0x42u8, 0x68u8, 0x41u8, 0x99u8, 0x2Du8, 0x0Fu8, 0xB0u8, 0x54u8, 0xBBu8, 0x16u8,
+]
+
+priv const AES_INV_SBOX: [u8; 256] = [
+    0x52u8, 0x09u8, 0x6Au8, 0xD5u8, 0x30u8, 0x36u8, 0xA5u8, 0x38u8, 0xBFu8, 0x40u8, 0xA3u8, 0x9Eu8, 0x81u8, 0xF3u8, 0xD7u8, 0xFBu8,
+    0x7Cu8, 0xE3u8, 0x39u8, 0x82u8, 0x9Bu8, 0x2Fu8, 0xFFu8, 0x87u8, 0x34u8, 0x8Eu8, 0x43u8, 0x44u8, 0xC4u8, 0xDEu8, 0xE9u8, 0xCBu8,
+    0x54u8, 0x7Bu8, 0x94u8, 0x32u8, 0xA6u8, 0xC2u8, 0x23u8, 0x3Du8, 0xEEu8, 0x4Cu8, 0x95u8, 0x0Bu8, 0x42u8, 0xFAu8, 0xC3u8, 0x4Eu8,
+    0x08u8, 0x2Eu8, 0xA1u8, 0x66u8, 0x28u8, 0xD9u8, 0x24u8, 0xB2u8, 0x76u8, 0x5Bu8, 0xA2u8, 0x49u8, 0x6Du8, 0x8Bu8, 0xD1u8, 0x25u8,
+    0x72u8, 0xF8u8, 0xF6u8, 0x64u8, 0x86u8, 0x68u8, 0x98u8, 0x16u8, 0xD4u8, 0xA4u8, 0x5Cu8, 0xCCu8, 0x5Du8, 0x65u8, 0xB6u8, 0x92u8,
+    0x6Cu8, 0x70u8, 0x48u8, 0x50u8, 0xFDu8, 0xEDu8, 0xB9u8, 0xDAu8, 0x5Eu8, 0x15u8, 0x46u8, 0x57u8, 0xA7u8, 0x8Du8, 0x9Du8, 0x84u8,
+    0x90u8, 0xD8u8, 0xABu8, 0x00u8, 0x8Cu8, 0xBCu8, 0xD3u8, 0x0Au8, 0xF7u8, 0xE4u8, 0x58u8, 0x05u8, 0xB8u8, 0xB3u8, 0x45u8, 0x06u8,
+    0xD0u8, 0x2Cu8, 0x1Eu8, 0x8Fu8, 0xCAu8, 0x3Fu8, 0x0Fu8, 0x02u8, 0xC1u8, 0xAFu8, 0xBDu8, 0x03u8, 0x01u8, 0x13u8, 0x8Au8, 0x6Bu8,
+    0x3Au8, 0x91u8, 0x11u8, 0x41u8, 0x4Fu8, 0x67u8, 0xDCu8, 0xEAu8, 0x97u8, 0xF2u8, 0xCFu8, 0xCEu8, 0xF0u8, 0xB4u8, 0xE6u8, 0x73u8,
+    0x96u8, 0xACu8, 0x74u8, 0x22u8, 0xE7u8, 0xADu8, 0x35u8, 0x85u8, 0xE2u8, 0xF9u8, 0x37u8, 0xE8u8, 0x1Cu8, 0x75u8, 0xDFu8, 0x6Eu8,
+    0x47u8, 0xF1u8, 0x1Au8, 0x71u8, 0x1Du8, 0x29u8, 0xC5u8, 0x89u8, 0x6Fu8, 0xB7u8, 0x62u8, 0x0Eu8, 0xAAu8, 0x18u8, 0xBEu8, 0x1Bu8,
+    0xFCu8, 0x56u8, 0x3Eu8, 0x4Bu8, 0xC6u8, 0xD2u8, 0x79u8, 0x20u8, 0x9Au8, 0xDBu8, 0xC0u8, 0xFEu8, 0x78u8, 0xCDu8, 0x5Au8, 0xF4u8,
+    0x1Fu8, 0xDDu8, 0xA8u8, 0x33u8, 0x88u8, 0x07u8, 0xC7u8, 0x31u8, 0xB1u8, 0x12u8, 0x10u8, 0x59u8, 0x27u8, 0x80u8, 0xECu8, 0x5Fu8,
+    0x60u8, 0x51u8, 0x7Fu8, 0xA9u8, 0x19u8, 0xB5u8, 0x4Au8, 0x0Du8, 0x2Du8, 0xE5u8, 0x7Au8, 0x9Fu8, 0x93u8, 0xC9u8, 0x9Cu8, 0xEFu8,
+    0xA0u8, 0xE0u8, 0x3Bu8, 0x4Du8, 0xAEu8, 0x2Au8, 0xF5u8, 0xB0u8, 0xC8u8, 0xEBu8, 0xBBu8, 0x3Cu8, 0x83u8, 0x53u8, 0x99u8, 0x61u8,
+    0x17u8, 0x2Bu8, 0x04u8, 0x7Eu8, 0xBAu8, 0x77u8, 0xD6u8, 0x26u8, 0xE1u8, 0x69u8, 0x14u8, 0x63u8, 0x55u8, 0x21u8, 0x0Cu8, 0x7Du8,
+]
+
+priv const AES_SHIFT_ROWS: [u64; 16] = [
+    0u64, 5u64, 10u64, 15u64,
+    4u64, 9u64, 14u64, 3u64,
+    8u64, 13u64, 2u64, 7u64,
+    12u64, 1u64, 6u64, 11u64,
+]
+
+priv const AES_INV_SHIFT_ROWS: [u64; 16] = [
+    0u64, 13u64, 10u64, 7u64,
+    4u64, 1u64, 14u64, 11u64,
+    8u64, 5u64, 2u64, 15u64,
+    12u64, 9u64, 6u64, 3u64,
+]
+
+@overflow(wrap)
+priv fn aes_xtime(x: u8) -> u8 {
+    (x << 1) ^ (if (x & 0x80u8) != 0u8 { 0x1Bu8 } else { 0u8 })
+}
+
+priv fn aes_gmul(a_in: u8, b_in: u8) -> u8 {
+    let a = a_in
+    let b = b_in
+    let p: u8 = 0u8
+    for _ in 0u64..8u64 {
+        if (b & 1u8) != 0u8 {
+            p ^= a
+        }
+        a = aes_xtime(a)
+        b >>= 1
+    }
+    p
+}
+
+priv fn xmm_to_bytes16(v: Xmm) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut out, 0, v.lo)
+    std.bytes.store_u64_le_slice(mut out, 8, v.hi)
+    out
+}
+
+priv fn bytes16_to_xmm(b: [u8; 16]) -> Xmm {
+    Xmm.new(std.bytes.load_u64_le(b, 0), std.bytes.load_u64_le(b, 8))
+}
+
+priv fn aes_mix_columns(st: [u8; 16]) -> [u8; 16] {
+    let out = st
+    for c in 0u64..4u64 {
+        let i = c * 4u64
+        let s0 = st[i]
+        let s1 = st[i + 1u64]
+        let s2 = st[i + 2u64]
+        let s3 = st[i + 3u64]
+        out[i] = aes_xtime(s0) ^ aes_xtime(s1) ^ s1 ^ s2 ^ s3
+        out[i + 1u64] = s0 ^ aes_xtime(s1) ^ aes_xtime(s2) ^ s2 ^ s3
+        out[i + 2u64] = s0 ^ s1 ^ aes_xtime(s2) ^ aes_xtime(s3) ^ s3
+        out[i + 3u64] = aes_xtime(s0) ^ s0 ^ s1 ^ s2 ^ aes_xtime(s3)
+    }
+    out
+}
+
+priv fn aes_inv_mix_columns(st: [u8; 16]) -> [u8; 16] {
+    let out = st
+    for c in 0u64..4u64 {
+        let i = c * 4u64
+        let s0 = st[i]
+        let s1 = st[i + 1u64]
+        let s2 = st[i + 2u64]
+        let s3 = st[i + 3u64]
+        out[i] = aes_gmul(s0, 0x0Eu8) ^ aes_gmul(s1, 0x0Bu8) ^ aes_gmul(s2, 0x0Du8) ^ aes_gmul(s3, 0x09u8)
+        out[i + 1u64] = aes_gmul(s0, 0x09u8) ^ aes_gmul(s1, 0x0Eu8) ^ aes_gmul(s2, 0x0Bu8) ^ aes_gmul(s3, 0x0Du8)
+        out[i + 2u64] = aes_gmul(s0, 0x0Du8) ^ aes_gmul(s1, 0x09u8) ^ aes_gmul(s2, 0x0Eu8) ^ aes_gmul(s3, 0x0Bu8)
+        out[i + 3u64] = aes_gmul(s0, 0x0Bu8) ^ aes_gmul(s1, 0x0Du8) ^ aes_gmul(s2, 0x09u8) ^ aes_gmul(s3, 0x0Eu8)
+    }
+    out
+}
+
+priv fn aes_sub_word(w: u32) -> u32 {
+    AES_SBOX[(w & 0xFFu32).to_u64()].to_u32()
+        | (AES_SBOX[((w >> 8) & 0xFFu32).to_u64()].to_u32() << 8)
+        | (AES_SBOX[((w >> 16) & 0xFFu32).to_u64()].to_u32() << 16)
+        | (AES_SBOX[((w >> 24) & 0xFFu32).to_u64()].to_u32() << 24)
+}
+
+/// `AESENC` (`MixColumns(SubBytes(ShiftRows(state))) XOR round_key`).
+pub fn aesenc_128(state: Xmm, round_key: Xmm) -> Xmm {
+    let raw = xmm_to_bytes16(state)
+    let tmp: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        tmp[i] = AES_SBOX[raw[AES_SHIFT_ROWS[i]].to_u64()]
+    }
+    let mixed = bytes16_to_xmm(aes_mix_columns(tmp))
+    Xmm.new(mixed.lo ^ round_key.lo, mixed.hi ^ round_key.hi)
+}
+
+/// `AESENCLAST` (`SubBytes(ShiftRows(state)) XOR round_key`).
+pub fn aesenclast_128(state: Xmm, round_key: Xmm) -> Xmm {
+    let raw = xmm_to_bytes16(state)
+    let tmp: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        tmp[i] = AES_SBOX[raw[AES_SHIFT_ROWS[i]].to_u64()]
+    }
+    let sub = bytes16_to_xmm(tmp)
+    Xmm.new(sub.lo ^ round_key.lo, sub.hi ^ round_key.hi)
+}
+
+/// `AESDEC` (`InvMixColumns(InvSubBytes(InvShiftRows(state))) XOR round_key`).
+pub fn aesdec_128(state: Xmm, round_key: Xmm) -> Xmm {
+    let raw = xmm_to_bytes16(state)
+    let tmp: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        tmp[i] = AES_INV_SBOX[raw[AES_INV_SHIFT_ROWS[i]].to_u64()]
+    }
+    let mixed = bytes16_to_xmm(aes_inv_mix_columns(tmp))
+    Xmm.new(mixed.lo ^ round_key.lo, mixed.hi ^ round_key.hi)
+}
+
+/// `AESDECLAST` (`InvSubBytes(InvShiftRows(state)) XOR round_key`).
+pub fn aesdeclast_128(state: Xmm, round_key: Xmm) -> Xmm {
+    let raw = xmm_to_bytes16(state)
+    let tmp: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        tmp[i] = AES_INV_SBOX[raw[AES_INV_SHIFT_ROWS[i]].to_u64()]
+    }
+    let sub = bytes16_to_xmm(tmp)
+    Xmm.new(sub.lo ^ round_key.lo, sub.hi ^ round_key.hi)
+}
+
+/// `AESIMC` (`InvMixColumns(src)`).
+pub fn aesimc_128(src: Xmm) -> Xmm {
+    bytes16_to_xmm(aes_inv_mix_columns(xmm_to_bytes16(src)))
+}
+
+/// `AESKEYGENASSIST` (`imm8` = round constant `RCON`).
+pub fn aeskeygenassist_128(src: Xmm, imm8: u8) -> Xmm {
+    let rcon = imm8.to_u32()
+    let t1 = aes_sub_word((src.lo >> 32).to_u32())
+    let t3 = aes_sub_word((src.hi >> 32).to_u32())
+    let w1 = t1.rotate_right(8u32) ^ rcon
+    let w3 = t3.rotate_right(8u32) ^ rcon
+    xmm_pack_u32x4(t1, w1, t3, w3)
+}
+
+/// Carry-less 64x64 -> 128 polynomial multiplication over `GF(2)` (`PCLMULQDQ` / `VPCLMULQDQ`).
+/// Lane selectors: bit 0 picks `a.lo`/`a.hi`, bit 4 picks `b.lo`/`b.hi` (`0x00, 0x01, 0x10, 0x11`).
+@overflow(wrap)
+pub fn pclmulqdq_128(a: Xmm, b: Xmm, imm8: u8) -> Xmm {
+    let xx_lo = if (imm8 & 0x01u8) != 0u8 { a.hi } else { a.lo }
+    let xx_hi: u64 = 0u64
+    let yy = if (imm8 & 0x10u8) != 0u8 { b.hi } else { b.lo }
+    let res_lo: u64 = 0u64
+    let res_hi: u64 = 0u64
+    while yy != 0u64 {
+        if (yy & 1u64) != 0u64 {
+            res_lo ^= xx_lo
+            res_hi ^= xx_hi
+        }
+        xx_hi = (xx_hi << 1) | (xx_lo >> 63)
+        xx_lo <<= 1
+        yy >>= 1
+    }
+    Xmm.new(res_lo, res_hi)
+}
+
+priv fn exec_aes_clmul(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    cfg: AvxConfig,
+) -> AvxStepResult needs { port_guest_mem.GuestMemSys } {
+    let mn = insn.mnemonic
+    let is_vex = match mn {
+        .Vaesenc | .Vaesenclast | .Vaesdec | .Vaesdeclast
+        | .Vaesimc | .Vaeskeygenassist | .Vpclmulqdq => true
+        _ => insn.is_vex()
+    }
+    let require_align = !is_vex
+    let .Some(d) = reg_xmm_op(insn, 0u8) else { return .Unimplemented }
+    match mn {
+        .Aesimc | .Vaesimc => {
+            let s_opt = read_xmm_or_mem(cpu, insn, 1u8, require_align, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s) = s_opt else { return .Unimplemented }
+            write_xmm_mode(mut cpu, d, aesimc_128(s), is_vex)
+            .Handled
+        }
+        .Aeskeygenassist | .Vaeskeygenassist => {
+            let .Some(imm) = read_imm8(insn, 2u8) else { return .Unimplemented }
+            let s_opt = read_xmm_or_mem(cpu, insn, 1u8, require_align, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s) = s_opt else { return .Unimplemented }
+            write_xmm_mode(mut cpu, d, aeskeygenassist_128(s, imm), is_vex)
+            .Handled
+        }
+        .Pclmulqdq | .Vpclmulqdq => {
+            let (s1_op, s2_op, imm_op) = if is_vex { (1u8, 2u8, 3u8) } else { (0u8, 1u8, 2u8) }
+            let .Some(s1_idx) = reg_xmm_op(insn, s1_op) else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, imm_op) else { return .Unimplemented }
+            let s2_opt = read_xmm_or_mem(cpu, insn, s2_op, require_align, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s2) = s2_opt else { return .Unimplemented }
+            let out = pclmulqdq_128(read_xmm(cpu, s1_idx), s2, imm)
+            write_xmm_mode(mut cpu, d, out, is_vex)
+            .Handled
+        }
+        .Aesenc | .Vaesenc | .Aesenclast | .Vaesenclast
+        | .Aesdec | .Vaesdec | .Aesdeclast | .Vaesdeclast => {
+            let (s1_op, s2_op) = if is_vex { (1u8, 2u8) } else { (0u8, 1u8) }
+            let .Some(s1_idx) = reg_xmm_op(insn, s1_op) else { return .Unimplemented }
+            let s2_opt = read_xmm_or_mem(cpu, insn, s2_op, require_align, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s2) = s2_opt else { return .Unimplemented }
+            let st = read_xmm(cpu, s1_idx)
+            let out = match mn {
+                .Aesenc | .Vaesenc => aesenc_128(st, s2)
+                .Aesenclast | .Vaesenclast => aesenclast_128(st, s2)
+                .Aesdec | .Vaesdec => aesdec_128(st, s2)
+                _ => aesdeclast_128(st, s2)
+            }
+            write_xmm_mode(mut cpu, d, out, is_vex)
+            .Handled
+        }
+        _ => .Unimplemented
+    }
+}

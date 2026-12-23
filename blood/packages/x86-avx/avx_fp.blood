@@ -1,0 +1,1791 @@
+/// AVX/AVX2 128/256-bit moves, broadcasts, 128-bit lane insert/extract, permutes, blends,
+/// FP shuffles, and exact software IEEE-754 floating-point arithmetic, bitwise, 32-predicate
+/// compares, approximate reciprocal/rsqrt, rounding, conversions, masks, tests, and gathers.
+///
+/// Alignment & VEX rules:
+/// - Only `vmovaps`, `vmovapd`, and `vmovdqa` enforce 16-byte (`W128`) or 32-byte (`W256`)
+///   alignment (`#GP` -> `.Fault(ALIGNMENT)`). All other VEX loads/stores are unaligned.
+/// - Every `W128` register write (including scalar `ss`/`sd` and `vextract{f,i}128` to `xmm`)
+///   zeroes `ymm_hi[dst]` via `write_xmm_vex`.
+/// - All FP arithmetic/compare/round/convert ops update sticky `MXCSR` exception flags
+///   (`IE`/`DE`/`ZE`/`OE`/`UE`/`PE`) without mutating host `FPCR`.
+namespace x86_avx
+
+priv const FP_ADD: u8 = 0u8
+priv const FP_SUB: u8 = 1u8
+priv const FP_MUL: u8 = 2u8
+priv const FP_DIV: u8 = 3u8
+priv const FP_MIN: u8 = 4u8
+priv const FP_MAX: u8 = 5u8
+
+// -----------------------------------------------------------------------------
+// Exact software IEEE-754 scalar FP operations with sticky MXCSR flags
+// -----------------------------------------------------------------------------
+
+/// Single-precision binary op (`0=add, 1=sub, 2=mul, 3=div, 4=min, 5=max`).
+/// Returns `(result_bits, mxcsr_flags)`.
+pub fn fp_bin32_mxcsr(op: u8, a_raw: u32, b_raw: u32, mxcsr: u32) -> (u32, u32) {
+    let daz = x86_x87_sse.mxcsr_daz(mxcsr)
+    let a_fl = x86_x87_sse.flush_daz32(a_raw, daz)
+    let b_fl = x86_x87_sse.flush_daz32(b_raw, daz)
+    let (pa, da) = x86_x87_sse.Fp80.from_f32_bits_raw(a_fl)
+    let (pb0, db) = x86_x87_sse.Fp80.from_f32_bits_raw(b_fl)
+    if op >= FP_MIN {
+        // Intel SDM VMIN*/VMAX*: sets IE on ANY NaN (QNaN or SNaN) and returns second operand unquieted.
+        if f32_is_nan(a_fl) || f32_is_nan(b_fl) {
+            return (b_fl, MXCSR_IE)
+        }
+        let flags = if da || db { MXCSR_DE } else { 0u32 }
+        let dummy: u16 = 0u16
+        let ord = x86_x87_sse.Fp80.compare(pa, pb0, false, mut dummy)
+        let pick_a = (op == FP_MIN && ord == .Less) || (op == FP_MAX && ord == .Greater)
+        return (if pick_a { a_fl } else { b_fl }, flags)
+    }
+    let flags: u32 = 0u32
+    if f32_is_snan(a_fl) || f32_is_snan(b_fl) {
+        flags |= MXCSR_IE
+    }
+    if f32_is_nan(a_fl) {
+        return (a_fl | x86_x87_sse.F32_QNAN_BIT, flags)
+    }
+    if f32_is_nan(b_fl) {
+        return (b_fl | x86_x87_sse.F32_QNAN_BIT, flags)
+    }
+    let rc = x86_x87_sse.mxcsr_rc(mxcsr)
+    let ftz = x86_x87_sse.mxcsr_ftz(mxcsr)
+    let um = mxcsr_um(mxcsr)
+    let pb = if op == FP_SUB {
+        x86_x87_sse.Fp80 { kind: pb0.kind, sign: pb0.sign ^ 1u8, exp: pb0.exp, sig: pb0.sig }
+    } else {
+        pb0
+    }
+    let any_de = da || db
+    if op == FP_ADD || op == FP_SUB {
+        if pa.kind == .Inf || pb.kind == .Inf {
+            if pa.kind == .Inf && pb.kind == .Inf && pa.sign != pb.sign {
+                return (x86_x87_sse.F32_QNAN_INDEF, flags | MXCSR_IE)
+            }
+            if any_de { flags |= MXCSR_DE }
+            let is_a = pa.kind == .Inf
+            let s = if is_a { pa.sign } else { pb.sign }
+            return ((s.to_u32() << 31) | F32_EXP_MASK, flags)
+        }
+        if any_de { flags |= MXCSR_DE }
+        if pa.kind == .Zero && pb.kind == .Zero {
+            let s = if pa.sign == pb.sign { pa.sign } else if rc == x86_cpu.MXCSR_RC_RM { 1u8 } else { 0u8 }
+            return (s.to_u32() << 31, flags)
+        }
+        if pa.kind == .Zero {
+            let r = round_parts_f32_flags(pb.sign, pb.exp, pb.sig, 0u64, rc, ftz, um, mut flags)
+            return (r, flags)
+        }
+        if pb.kind == .Zero {
+            let r = round_parts_f32_flags(pa.sign, pa.exp, pa.sig, 0u64, rc, ftz, um, mut flags)
+            return (r, flags)
+        }
+        return match add_signed_128_sticky(pa.sign, pa.exp, pa.sig, 0u64, pb.sign, pb.exp, pb.sig, 0u64) {
+            .None => ((if rc == x86_cpu.MXCSR_RC_RM { 1u32 } else { 0u32 }) << 31, flags)
+            .Some((rs, re, rhi, rlo)) => {
+                let r = round_parts_f32_flags(rs, re, rhi, rlo, rc, ftz, um, mut flags)
+                (r, flags)
+            }
+        }
+    }
+    let sign = pa.sign ^ pb.sign
+    if op == FP_MUL {
+        if (pa.kind == .Inf && pb.kind == .Zero) || (pa.kind == .Zero && pb.kind == .Inf) {
+            return (x86_x87_sse.F32_QNAN_INDEF, flags | MXCSR_IE)
+        }
+        if pa.kind == .Inf || pb.kind == .Inf {
+            if any_de { flags |= MXCSR_DE }
+            return ((sign.to_u32() << 31) | F32_EXP_MASK, flags)
+        }
+        if any_de { flags |= MXCSR_DE }
+        if pa.kind == .Zero || pb.kind == .Zero {
+            return (sign.to_u32() << 31, flags)
+        }
+        let (re, rhi, rlo) = mul_sig_parts(pa.exp, pa.sig, pb.exp, pb.sig)
+        let r = round_parts_f32_flags(sign, re, rhi, rlo, rc, ftz, um, mut flags)
+        return (r, flags)
+    }
+    // FP_DIV
+    if (pa.kind == .Zero && pb.kind == .Zero) || (pa.kind == .Inf && pb.kind == .Inf) {
+        return (x86_x87_sse.F32_QNAN_INDEF, flags | MXCSR_IE)
+    }
+    if any_de { flags |= MXCSR_DE }
+    if pa.kind == .Finite && pb.kind == .Zero {
+        return ((sign.to_u32() << 31) | F32_EXP_MASK, flags | MXCSR_ZE)
+    }
+    if pa.kind == .Inf {
+        return ((sign.to_u32() << 31) | F32_EXP_MASK, flags)
+    }
+    if pa.kind == .Zero || pb.kind == .Inf {
+        return (sign.to_u32() << 31, flags)
+    }
+    let (re, rhi, rlo) = div_sig_parts(pa.exp, pa.sig, pb.exp, pb.sig)
+    let r = round_parts_f32_flags(sign, re, rhi, rlo, rc, ftz, um, mut flags)
+    (r, flags)
+}
+
+/// Double-precision binary op (`0=add, 1=sub, 2=mul, 3=div, 4=min, 5=max`).
+/// Returns `(result_bits, mxcsr_flags)`.
+pub fn fp_bin64_mxcsr(op: u8, a_raw: u64, b_raw: u64, mxcsr: u32) -> (u64, u32) {
+    let daz = x86_x87_sse.mxcsr_daz(mxcsr)
+    let a_fl = x86_x87_sse.flush_daz64(a_raw, daz)
+    let b_fl = x86_x87_sse.flush_daz64(b_raw, daz)
+    let (pa, da) = x86_x87_sse.Fp80.from_f64_bits_raw(a_fl)
+    let (pb0, db) = x86_x87_sse.Fp80.from_f64_bits_raw(b_fl)
+    if op >= FP_MIN {
+        if f64_is_nan(a_fl) || f64_is_nan(b_fl) {
+            return (b_fl, MXCSR_IE)
+        }
+        let flags = if da || db { MXCSR_DE } else { 0u32 }
+        let dummy: u16 = 0u16
+        let ord = x86_x87_sse.Fp80.compare(pa, pb0, false, mut dummy)
+        let pick_a = (op == FP_MIN && ord == .Less) || (op == FP_MAX && ord == .Greater)
+        return (if pick_a { a_fl } else { b_fl }, flags)
+    }
+    let flags: u32 = 0u32
+    if f64_is_snan(a_fl) || f64_is_snan(b_fl) {
+        flags |= MXCSR_IE
+    }
+    if f64_is_nan(a_fl) {
+        return (a_fl | x86_x87_sse.F64_QNAN_BIT, flags)
+    }
+    if f64_is_nan(b_fl) {
+        return (b_fl | x86_x87_sse.F64_QNAN_BIT, flags)
+    }
+    let rc = x86_x87_sse.mxcsr_rc(mxcsr)
+    let ftz = x86_x87_sse.mxcsr_ftz(mxcsr)
+    let um = mxcsr_um(mxcsr)
+    let pb = if op == FP_SUB {
+        x86_x87_sse.Fp80 { kind: pb0.kind, sign: pb0.sign ^ 1u8, exp: pb0.exp, sig: pb0.sig }
+    } else {
+        pb0
+    }
+    let any_de = da || db
+    if op == FP_ADD || op == FP_SUB {
+        if pa.kind == .Inf || pb.kind == .Inf {
+            if pa.kind == .Inf && pb.kind == .Inf && pa.sign != pb.sign {
+                return (x86_x87_sse.F64_QNAN_INDEF, flags | MXCSR_IE)
+            }
+            if any_de { flags |= MXCSR_DE }
+            let s = if pa.kind == .Inf { pa.sign } else { pb.sign }
+            return ((s.to_u64() << 63) | F64_EXP_MASK, flags)
+        }
+        if any_de { flags |= MXCSR_DE }
+        if pa.kind == .Zero && pb.kind == .Zero {
+            let s = if pa.sign == pb.sign { pa.sign } else if rc == x86_cpu.MXCSR_RC_RM { 1u8 } else { 0u8 }
+            return (s.to_u64() << 63, flags)
+        }
+        if pa.kind == .Zero {
+            let r = round_parts_f64_flags(pb.sign, pb.exp, pb.sig, 0u64, rc, ftz, um, mut flags)
+            return (r, flags)
+        }
+        if pb.kind == .Zero {
+            let r = round_parts_f64_flags(pa.sign, pa.exp, pa.sig, 0u64, rc, ftz, um, mut flags)
+            return (r, flags)
+        }
+        return match add_signed_128_sticky(pa.sign, pa.exp, pa.sig, 0u64, pb.sign, pb.exp, pb.sig, 0u64) {
+            .None => ((if rc == x86_cpu.MXCSR_RC_RM { 1u64 } else { 0u64 }) << 63, flags)
+            .Some((rs, re, rhi, rlo)) => {
+                let r = round_parts_f64_flags(rs, re, rhi, rlo, rc, ftz, um, mut flags)
+                (r, flags)
+            }
+        }
+    }
+    let sign = pa.sign ^ pb.sign
+    if op == FP_MUL {
+        if (pa.kind == .Inf && pb.kind == .Zero) || (pa.kind == .Zero && pb.kind == .Inf) {
+            return (x86_x87_sse.F64_QNAN_INDEF, flags | MXCSR_IE)
+        }
+        if pa.kind == .Inf || pb.kind == .Inf {
+            if any_de { flags |= MXCSR_DE }
+            return ((sign.to_u64() << 63) | F64_EXP_MASK, flags)
+        }
+        if any_de { flags |= MXCSR_DE }
+        if pa.kind == .Zero || pb.kind == .Zero {
+            return (sign.to_u64() << 63, flags)
+        }
+        let (re, rhi, rlo) = mul_sig_parts(pa.exp, pa.sig, pb.exp, pb.sig)
+        let r = round_parts_f64_flags(sign, re, rhi, rlo, rc, ftz, um, mut flags)
+        return (r, flags)
+    }
+    if (pa.kind == .Zero && pb.kind == .Zero) || (pa.kind == .Inf && pb.kind == .Inf) {
+        return (x86_x87_sse.F64_QNAN_INDEF, flags | MXCSR_IE)
+    }
+    if any_de { flags |= MXCSR_DE }
+    if pa.kind == .Finite && pb.kind == .Zero {
+        return ((sign.to_u64() << 63) | F64_EXP_MASK, flags | MXCSR_ZE)
+    }
+    if pa.kind == .Inf {
+        return ((sign.to_u64() << 63) | F64_EXP_MASK, flags)
+    }
+    if pa.kind == .Zero || pb.kind == .Inf {
+        return (sign.to_u64() << 63, flags)
+    }
+    let (re, rhi, rlo) = div_sig_parts(pa.exp, pa.sig, pb.exp, pb.sig)
+    let r = round_parts_f64_flags(sign, re, rhi, rlo, rc, ftz, um, mut flags)
+    (r, flags)
+}
+
+/// Exact single-precision square root honoring `DAZ` and `RC`. Returns `(result_bits, mxcsr_flags)`.
+pub fn fp_sqrt32_mxcsr(a_raw: u32, mxcsr: u32) -> (u32, u32) {
+    let a_fl = x86_x87_sse.flush_daz32(a_raw, x86_x87_sse.mxcsr_daz(mxcsr))
+    if f32_is_nan(a_fl) {
+        let ie = if f32_is_snan(a_fl) { MXCSR_IE } else { 0u32 }
+        return (a_fl | x86_x87_sse.F32_QNAN_BIT, ie)
+    }
+    let (pa, da) = x86_x87_sse.Fp80.from_f32_bits_raw(a_fl)
+    let flags = if da { MXCSR_DE } else { 0u32 }
+    match pa.kind {
+        .Zero => (a_fl, 0u32)
+        .Inf => if pa.sign != 0u8 { (x86_x87_sse.F32_QNAN_INDEF, MXCSR_IE) } else { (a_fl, 0u32) }
+        .Finite => if pa.sign != 0u8 {
+            (x86_x87_sse.F32_QNAN_INDEF, flags | MXCSR_IE)
+        } else {
+            let (re, rhi, rlo) = sqrt_sig_parts(pa.exp, pa.sig)
+            let r = round_parts_f32_flags(0u8, re, rhi, rlo, x86_x87_sse.mxcsr_rc(mxcsr), false, true, mut flags)
+            (r, flags)
+        }
+        _ => (x86_x87_sse.F32_QNAN_INDEF, MXCSR_IE)
+    }
+}
+
+/// Exact double-precision square root honoring `DAZ` and `RC`. Returns `(result_bits, mxcsr_flags)`.
+pub fn fp_sqrt64_mxcsr(a_raw: u64, mxcsr: u32) -> (u64, u32) {
+    let a_fl = x86_x87_sse.flush_daz64(a_raw, x86_x87_sse.mxcsr_daz(mxcsr))
+    if f64_is_nan(a_fl) {
+        let ie = if f64_is_snan(a_fl) { MXCSR_IE } else { 0u32 }
+        return (a_fl | x86_x87_sse.F64_QNAN_BIT, ie)
+    }
+    let (pa, da) = x86_x87_sse.Fp80.from_f64_bits_raw(a_fl)
+    let flags = if da { MXCSR_DE } else { 0u32 }
+    match pa.kind {
+        .Zero => (a_fl, 0u32)
+        .Inf => if pa.sign != 0u8 { (x86_x87_sse.F64_QNAN_INDEF, MXCSR_IE) } else { (a_fl, 0u32) }
+        .Finite => if pa.sign != 0u8 {
+            (x86_x87_sse.F64_QNAN_INDEF, flags | MXCSR_IE)
+        } else {
+            let (re, rhi, rlo) = sqrt_sig_parts(pa.exp, pa.sig)
+            let r = round_parts_f64_flags(0u8, re, rhi, rlo, x86_x87_sse.mxcsr_rc(mxcsr), false, true, mut flags)
+            (r, flags)
+        }
+        _ => (x86_x87_sse.F64_QNAN_INDEF, MXCSR_IE)
+    }
+}
+
+/// `VRCP*` / `VRSQRT*`: per Intel SDM, raises NO MXCSR exception flags while honoring `DAZ`/`FTZ`.
+priv fn fp_rcp32(a_raw: u32, mxcsr: u32) -> u32 {
+    let (r, _) = fp_bin32_mxcsr(FP_DIV, 0x3F80_0000u32, a_raw, mxcsr)
+    if f32_is_nan(a_raw) { a_raw | x86_x87_sse.F32_QNAN_BIT } else { r }
+}
+
+priv fn fp_rsqrt32(a_raw: u32, mxcsr: u32) -> u32 {
+    let a_fl = x86_x87_sse.flush_daz32(a_raw, x86_x87_sse.mxcsr_daz(mxcsr))
+    if f32_is_nan(a_fl) {
+        return a_fl | x86_x87_sse.F32_QNAN_BIT
+    }
+    let sign = a_fl & x86_x87_sse.F32_SIGN_MASK
+    let abs = a_fl & x86_x87_sse.F32_ABS_MASK
+    if abs == 0u32 {
+        return sign | F32_EXP_MASK
+    }
+    if sign != 0u32 {
+        return x86_x87_sse.F32_QNAN_INDEF
+    }
+    if abs == F32_EXP_MASK {
+        return 0u32
+    }
+    let (pa, _) = x86_x87_sse.Fp80.from_f32_bits_raw(a_fl)
+    let (se, shi, _) = sqrt_sig_parts(pa.exp, pa.sig)
+    let (re, rhi, rlo) = div_sig_parts(0i32, J_BIT, se, shi)
+    let dummy: u32 = 0u32
+    round_parts_f32_flags(0u8, re, rhi, rlo, x86_cpu.MXCSR_RC_RN, false, true, mut dummy)
+}
+
+/// Evaluate an AVX 5-bit compare predicate `imm8[4:0]` against `Fp80Ord`.
+priv fn eval_vcmp_ord(ord: x86_x87_sse.Fp80Ord, pred: u8) -> bool {
+    let unord = ord == .Unordered
+    let eq = ord == .Equal
+    let lt = ord == .Less
+    let gt = ord == .Greater
+    match pred & 0x0Fu8 {
+        0x00u8 => eq
+        0x01u8 => lt
+        0x02u8 => lt || eq
+        0x03u8 => unord
+        0x04u8 => !eq
+        0x05u8 => !lt
+        0x06u8 => !(lt || eq)
+        0x07u8 => !unord
+        0x08u8 => unord || eq
+        0x09u8 => unord || lt
+        0x0Au8 => unord || lt || eq
+        0x0Bu8 => false
+        0x0Cu8 => !unord && !eq
+        0x0Du8 => gt || eq
+        0x0Eu8 => gt
+        _ => true
+    }
+}
+
+/// Return `true` iff AVX 5-bit predicate `pred[4:0]` signals `MXCSR.IE` on QNaN (Intel SDM Table 3-1).
+priv fn vcmp_is_signaling_qnan(pred: u8) -> bool {
+    let lo2 = pred & 3u8
+    let base_sig = lo2 == 1u8 || lo2 == 2u8
+    base_sig != ((pred & 0x10u8) != 0u8)
+}
+
+/// Compare two `f32` values using all 32 5-bit AVX predicates (`imm8[4:0]`).
+/// Returns `(matched, mxcsr_flags)`.
+pub fn fp_cmp32_mxcsr(a_raw: u32, b_raw: u32, imm8: u8, mxcsr: u32) -> (bool, u32) {
+    let pred = imm8 & 0x1Fu8
+    let daz = x86_x87_sse.mxcsr_daz(mxcsr)
+    let a_fl = x86_x87_sse.flush_daz32(a_raw, daz)
+    let b_fl = x86_x87_sse.flush_daz32(b_raw, daz)
+    let a_nan = f32_is_nan(a_fl)
+    let b_nan = f32_is_nan(b_fl)
+    let unord = a_nan || b_nan
+    let flags: u32 = 0u32
+    if f32_is_snan(a_fl) || f32_is_snan(b_fl) || (unord && vcmp_is_signaling_qnan(pred)) {
+        flags |= MXCSR_IE
+    }
+    if unord {
+        return (eval_vcmp_ord(.Unordered, pred), flags)
+    }
+    let (pa, da) = x86_x87_sse.Fp80.from_f32_bits_raw(a_fl)
+    let (pb, db) = x86_x87_sse.Fp80.from_f32_bits_raw(b_fl)
+    if da || db { flags |= MXCSR_DE }
+    let dummy: u16 = 0u16
+    let ord = x86_x87_sse.Fp80.compare(pa, pb, false, mut dummy)
+    (eval_vcmp_ord(ord, pred), flags)
+}
+
+/// Compare two `f64` values using all 32 5-bit AVX predicates (`imm8[4:0]`).
+/// Returns `(matched, mxcsr_flags)`.
+pub fn fp_cmp64_mxcsr(a_raw: u64, b_raw: u64, imm8: u8, mxcsr: u32) -> (bool, u32) {
+    let pred = imm8 & 0x1Fu8
+    let daz = x86_x87_sse.mxcsr_daz(mxcsr)
+    let a_fl = x86_x87_sse.flush_daz64(a_raw, daz)
+    let b_fl = x86_x87_sse.flush_daz64(b_raw, daz)
+    let a_nan = f64_is_nan(a_fl)
+    let b_nan = f64_is_nan(b_fl)
+    let unord = a_nan || b_nan
+    let flags: u32 = 0u32
+    if f64_is_snan(a_fl) || f64_is_snan(b_fl) || (unord && vcmp_is_signaling_qnan(pred)) {
+        flags |= MXCSR_IE
+    }
+    if unord {
+        return (eval_vcmp_ord(.Unordered, pred), flags)
+    }
+    let (pa, da) = x86_x87_sse.Fp80.from_f64_bits_raw(a_fl)
+    let (pb, db) = x86_x87_sse.Fp80.from_f64_bits_raw(b_fl)
+    if da || db { flags |= MXCSR_DE }
+    let dummy: u16 = 0u16
+    let ord = x86_x87_sse.Fp80.compare(pa, pb, false, mut dummy)
+    (eval_vcmp_ord(ord, pred), flags)
+}
+
+priv fn fp_round32_mxcsr(a_raw: u32, imm8: u8, mxcsr: u32) -> (u32, u32) {
+    let a_fl = x86_x87_sse.flush_daz32(a_raw, x86_x87_sse.mxcsr_daz(mxcsr))
+    if f32_is_nan(a_fl) {
+        let ie = if f32_is_snan(a_fl) { MXCSR_IE } else { 0u32 }
+        return (a_fl | x86_x87_sse.F32_QNAN_BIT, ie)
+    }
+    let (pa, da) = x86_x87_sse.Fp80.from_f32_bits_raw(a_fl)
+    let flags = if da { MXCSR_DE } else { 0u32 }
+    if pa.kind == .Zero || pa.kind == .Inf {
+        return (a_fl, flags)
+    }
+    let rc = resolve_imm_rc(imm8, mxcsr)
+    let sw: u16 = 0u16
+    let rounded = x86_x87_sse.Fp80.frndint(pa, rc, mut sw)
+    if (imm8 & 8u8) == 0u8 && (sw & x86_cpu.X87_SW_PE) != 0u16 {
+        flags |= MXCSR_PE
+    }
+    let dummy: u16 = 0u16
+    (rounded.to_f32_bits(x86_cpu.X87_RC_RN, mut dummy), flags)
+}
+
+priv fn fp_round64_mxcsr(a_raw: u64, imm8: u8, mxcsr: u32) -> (u64, u32) {
+    let a_fl = x86_x87_sse.flush_daz64(a_raw, x86_x87_sse.mxcsr_daz(mxcsr))
+    if f64_is_nan(a_fl) {
+        let ie = if f64_is_snan(a_fl) { MXCSR_IE } else { 0u32 }
+        return (a_fl | x86_x87_sse.F64_QNAN_BIT, ie)
+    }
+    let (pa, da) = x86_x87_sse.Fp80.from_f64_bits_raw(a_fl)
+    let flags = if da { MXCSR_DE } else { 0u32 }
+    if pa.kind == .Zero || pa.kind == .Inf {
+        return (a_fl, flags)
+    }
+    let rc = resolve_imm_rc(imm8, mxcsr)
+    let sw: u16 = 0u16
+    let rounded = x86_x87_sse.Fp80.frndint(pa, rc, mut sw)
+    if (imm8 & 8u8) == 0u8 && (sw & x86_cpu.X87_SW_PE) != 0u16 {
+        flags |= MXCSR_PE
+    }
+    let dummy: u16 = 0u16
+    (rounded.to_f64_bits(x86_cpu.X87_RC_RN, mut dummy), flags)
+}
+
+priv fn fp_cvt_f32_to_f64(a_raw: u32, mxcsr: u32) -> (u64, u32) {
+    let a_fl = x86_x87_sse.flush_daz32(a_raw, x86_x87_sse.mxcsr_daz(mxcsr))
+    if f32_is_nan(a_fl) {
+        let ie = if f32_is_snan(a_fl) { MXCSR_IE } else { 0u32 }
+        let s = (a_fl & x86_x87_sse.F32_SIGN_MASK).to_u64() << 32
+        let payload = (a_fl & F32_FRAC_MASK).to_u64() << 29
+        return (s | F64_EXP_MASK | x86_x87_sse.F64_QNAN_BIT | payload, ie)
+    }
+    let (pa, da) = x86_x87_sse.Fp80.from_f32_bits_raw(a_fl)
+    let flags = if da { MXCSR_DE } else { 0u32 }
+    let dummy: u16 = 0u16
+    (pa.to_f64_bits(x86_cpu.X87_RC_RN, mut dummy), flags)
+}
+
+priv fn fp_cvt_f64_to_f32(a_raw: u64, mxcsr: u32) -> (u32, u32) {
+    let a_fl = x86_x87_sse.flush_daz64(a_raw, x86_x87_sse.mxcsr_daz(mxcsr))
+    if f64_is_nan(a_fl) {
+        let ie = if f64_is_snan(a_fl) { MXCSR_IE } else { 0u32 }
+        let s = ((a_fl >> 32) & 0x8000_0000u64).to_u32()
+        let payload = ((a_fl & F64_FRAC_MASK) >> 29).to_u32()
+        return (s | F32_EXP_MASK | x86_x87_sse.F32_QNAN_BIT | payload, ie)
+    }
+    let (pa, da) = x86_x87_sse.Fp80.from_f64_bits_raw(a_fl)
+    let flags = if da { MXCSR_DE } else { 0u32 }
+    match pa.kind {
+        .Zero => (pa.sign.to_u32() << 31, 0u32)
+        .Inf => ((pa.sign.to_u32() << 31) | F32_EXP_MASK, 0u32)
+        .Finite => {
+            let r = round_parts_f32_flags(
+                pa.sign,
+                pa.exp,
+                pa.sig,
+                0u64,
+                x86_x87_sse.mxcsr_rc(mxcsr),
+                x86_x87_sse.mxcsr_ftz(mxcsr),
+                mxcsr_um(mxcsr),
+                mut flags,
+            )
+            (r, flags)
+        }
+        _ => (x86_x87_sse.F32_QNAN_INDEF, MXCSR_IE)
+    }
+}
+
+priv fn fp_cvt_i64_to_f32(v: i64, mxcsr: u32) -> (u32, u32) {
+    if v == 0i64 { return (0u32, 0u32) }
+    let p = x86_x87_sse.Fp80.from_i64(v)
+    let flags: u32 = 0u32
+    let r = round_parts_f32_flags(p.sign, p.exp, p.sig, 0u64, x86_x87_sse.mxcsr_rc(mxcsr), false, true, mut flags)
+    (r, flags)
+}
+
+priv fn fp_cvt_i64_to_f64(v: i64, mxcsr: u32) -> (u64, u32) {
+    if v == 0i64 { return (0u64, 0u32) }
+    let p = x86_x87_sse.Fp80.from_i64(v)
+    let flags: u32 = 0u32
+    let r = round_parts_f64_flags(p.sign, p.exp, p.sig, 0u64, x86_x87_sse.mxcsr_rc(mxcsr), false, true, mut flags)
+    (r, flags)
+}
+
+priv fn fp_cvt_f32_to_int(a_raw: u32, bits: u32, trunc: bool, mxcsr: u32) -> (u64, u32) {
+    let a_fl = x86_x87_sse.flush_daz32(a_raw, x86_x87_sse.mxcsr_daz(mxcsr))
+    let (pa, da) = x86_x87_sse.Fp80.from_f32_bits_raw(a_fl)
+    let rc = if trunc { x86_cpu.MXCSR_RC_RZ } else { x86_x87_sse.mxcsr_rc(mxcsr) }
+    let sw: u16 = 0u16
+    let r = pa.to_int_bits(bits, rc, mut sw)
+    let flags: u32 = 0u32
+    if (sw & x86_cpu.X87_SW_IE) != 0u16 { flags |= MXCSR_IE }
+    if (sw & x86_cpu.X87_SW_PE) != 0u16 { flags |= MXCSR_PE }
+    if da && !f32_is_nan(a_fl) { flags |= MXCSR_DE }
+    (r, flags)
+}
+
+priv fn fp_cvt_f64_to_int(a_raw: u64, bits: u32, trunc: bool, mxcsr: u32) -> (u64, u32) {
+    let a_fl = x86_x87_sse.flush_daz64(a_raw, x86_x87_sse.mxcsr_daz(mxcsr))
+    let (pa, da) = x86_x87_sse.Fp80.from_f64_bits_raw(a_fl)
+    let rc = if trunc { x86_cpu.MXCSR_RC_RZ } else { x86_x87_sse.mxcsr_rc(mxcsr) }
+    let sw: u16 = 0u16
+    let r = pa.to_int_bits(bits, rc, mut sw)
+    let flags: u32 = 0u32
+    if (sw & x86_cpu.X87_SW_IE) != 0u16 { flags |= MXCSR_IE }
+    if (sw & x86_cpu.X87_SW_PE) != 0u16 { flags |= MXCSR_PE }
+    if da && !f64_is_nan(a_fl) { flags |= MXCSR_DE }
+    (r, flags)
+}
+
+// -----------------------------------------------------------------------------
+// Shared bitwise, shuffle, blend, permute, and VSIB gather helpers
+// -----------------------------------------------------------------------------
+
+priv fn vec_bitwise(a: Ymm, b: Ymm, kind: u8) -> Ymm {
+    match kind {
+        0u8 => Ymm.new(a.w0 & b.w0, a.w1 & b.w1, a.w2 & b.w2, a.w3 & b.w3)
+        1u8 => Ymm.new(
+            (std.u64.MAX ^ a.w0) & b.w0,
+            (std.u64.MAX ^ a.w1) & b.w1,
+            (std.u64.MAX ^ a.w2) & b.w2,
+            (std.u64.MAX ^ a.w3) & b.w3,
+        )
+        2u8 => Ymm.new(a.w0 | b.w0, a.w1 | b.w1, a.w2 | b.w2, a.w3 | b.w3)
+        _ => Ymm.new(a.w0 ^ b.w0, a.w1 ^ b.w1, a.w2 ^ b.w2, a.w3 ^ b.w3)
+    }
+}
+
+priv fn shufps_lane(a: Xmm, b: Xmm, imm: u8) -> Xmm {
+    xmm_pack_u32x4(
+        xmm_get_u32(a, (imm & 3u8).to_u64()),
+        xmm_get_u32(a, ((imm >> 2) & 3u8).to_u64()),
+        xmm_get_u32(b, ((imm >> 4) & 3u8).to_u64()),
+        xmm_get_u32(b, ((imm >> 6) & 3u8).to_u64()),
+    )
+}
+
+priv fn shufpd_lane(a: Xmm, b: Xmm, imm2: u8) -> Xmm {
+    Xmm.new(
+        if (imm2 & 1u8) == 0u8 { a.lo } else { a.hi },
+        if (imm2 & 2u8) == 0u8 { b.lo } else { b.hi },
+    )
+}
+
+priv fn blendps_lane(a: Xmm, b: Xmm, imm4: u8) -> Xmm {
+    xmm_pack_u32x4(
+        if (imm4 & 1u8) != 0u8 { xmm_get_u32(b, 0u64) } else { xmm_get_u32(a, 0u64) },
+        if (imm4 & 2u8) != 0u8 { xmm_get_u32(b, 1u64) } else { xmm_get_u32(a, 1u64) },
+        if (imm4 & 4u8) != 0u8 { xmm_get_u32(b, 2u64) } else { xmm_get_u32(a, 2u64) },
+        if (imm4 & 8u8) != 0u8 { xmm_get_u32(b, 3u64) } else { xmm_get_u32(a, 3u64) },
+    )
+}
+
+priv fn blendpd_lane(a: Xmm, b: Xmm, imm2: u8) -> Xmm {
+    Xmm.new(
+        if (imm2 & 1u8) != 0u8 { b.lo } else { a.lo },
+        if (imm2 & 2u8) != 0u8 { b.hi } else { a.hi },
+    )
+}
+
+priv fn blendvps_lane(a: Xmm, b: Xmm, m: Xmm) -> Xmm {
+    xmm_pack_u32x4(
+        if (xmm_get_u32(m, 0u64) & x86_x87_sse.F32_SIGN_MASK) != 0u32 { xmm_get_u32(b, 0u64) } else { xmm_get_u32(a, 0u64) },
+        if (xmm_get_u32(m, 1u64) & x86_x87_sse.F32_SIGN_MASK) != 0u32 { xmm_get_u32(b, 1u64) } else { xmm_get_u32(a, 1u64) },
+        if (xmm_get_u32(m, 2u64) & x86_x87_sse.F32_SIGN_MASK) != 0u32 { xmm_get_u32(b, 2u64) } else { xmm_get_u32(a, 2u64) },
+        if (xmm_get_u32(m, 3u64) & x86_x87_sse.F32_SIGN_MASK) != 0u32 { xmm_get_u32(b, 3u64) } else { xmm_get_u32(a, 3u64) },
+    )
+}
+
+priv fn blendvpd_lane(a: Xmm, b: Xmm, m: Xmm) -> Xmm {
+    Xmm.new(
+        if (m.lo & x86_x87_sse.F64_SIGN_MASK) != 0u64 { b.lo } else { a.lo },
+        if (m.hi & x86_x87_sse.F64_SIGN_MASK) != 0u64 { b.hi } else { a.hi },
+    )
+}
+
+priv fn blendvb_lane(a: Xmm, b: Xmm, m: Xmm) -> Xmm {
+    let out = Xmm.zero()
+    for i in 0u64..16u64 {
+        let v = if (xmm_get_u8(m, i) & 0x80u8) != 0u8 { xmm_get_u8(b, i) } else { xmm_get_u8(a, i) }
+        out = xmm_set_u8(out, i, v)
+    }
+    out
+}
+
+priv fn blendw_lane(a: Xmm, b: Xmm, imm: u8) -> Xmm {
+    let out = Xmm.zero()
+    for i in 0u64..8u64 {
+        let v = if ((imm.to_u64() >> i) & 1u64) != 0u64 { xmm_get_u16(b, i) } else { xmm_get_u16(a, i) }
+        out = xmm_set_u16(out, i, v)
+    }
+    out
+}
+
+priv fn unpcklps_lane(a: Xmm, b: Xmm) -> Xmm {
+    xmm_pack_u32x4(xmm_get_u32(a, 0u64), xmm_get_u32(b, 0u64), xmm_get_u32(a, 1u64), xmm_get_u32(b, 1u64))
+}
+
+priv fn unpckhps_lane(a: Xmm, b: Xmm) -> Xmm {
+    xmm_pack_u32x4(xmm_get_u32(a, 2u64), xmm_get_u32(b, 2u64), xmm_get_u32(a, 3u64), xmm_get_u32(b, 3u64))
+}
+
+priv fn permilps_var_lane(v: Xmm, ctrl: Xmm) -> Xmm {
+    xmm_pack_u32x4(
+        xmm_get_u32(v, (xmm_get_u32(ctrl, 0u64) & 3u32).to_u64()),
+        xmm_get_u32(v, (xmm_get_u32(ctrl, 1u64) & 3u32).to_u64()),
+        xmm_get_u32(v, (xmm_get_u32(ctrl, 2u64) & 3u32).to_u64()),
+        xmm_get_u32(v, (xmm_get_u32(ctrl, 3u64) & 3u32).to_u64()),
+    )
+}
+
+/// Intel SDM VPERMILPD (variable): bit 1 of each 64-bit control lane selects qword 0 or 1.
+priv fn permilpd_var_lane(v: Xmm, ctrl: Xmm) -> Xmm {
+    Xmm.new(
+        if ((ctrl.lo >> 1) & 1u64) == 0u64 { v.lo } else { v.hi },
+        if ((ctrl.hi >> 1) & 1u64) == 0u64 { v.lo } else { v.hi },
+    )
+}
+
+priv fn perm2_pick(s1: Ymm, s2: Ymm, ctrl: u8) -> Xmm {
+    if (ctrl & 0x08u8) != 0u8 {
+        return Xmm.zero()
+    }
+    match ctrl & 3u8 {
+        0u8 => s1.lo_xmm()
+        1u8 => s1.hi_xmm()
+        2u8 => s2.lo_xmm()
+        _ => s2.hi_xmm()
+    }
+}
+
+priv fn ymm_get_u32(v: Ymm, i: u64) -> u32 {
+    if i < 4u64 { xmm_get_u32(v.lo_xmm(), i) } else { xmm_get_u32(v.hi_xmm(), i - 4u64) }
+}
+
+priv fn ymm_get_u64(v: Ymm, i: u64) -> u64 {
+    match i & 3u64 {
+        0u64 => v.w0
+        1u64 => v.w1
+        2u64 => v.w2
+        _ => v.w3
+    }
+}
+
+priv fn set_test_flags(mut cpu: x86_cpu.Cpu, a: Ymm, b: Ymm, m0: u64, m1: u64, is_256: bool) {
+    let and_lo = ((a.w0 & b.w0) & m0) | ((a.w1 & b.w1) & m1)
+    let andn_lo = (((std.u64.MAX ^ a.w0) & b.w0) & m0) | (((std.u64.MAX ^ a.w1) & b.w1) & m1)
+    let and_all = if is_256 {
+        and_lo | ((a.w2 & b.w2) & m0) | ((a.w3 & b.w3) & m1)
+    } else {
+        and_lo
+    }
+    let andn_all = if is_256 {
+        andn_lo | (((std.u64.MAX ^ a.w2) & b.w2) & m0) | (((std.u64.MAX ^ a.w3) & b.w3) & m1)
+    } else {
+        andn_lo
+    }
+    cpu.zf = and_all == 0u64
+    cpu.cf = andn_all == 0u64
+    cpu.sf = false
+    cpu.of = false
+    cpu.set_pf(false)
+}
+
+/// Fault-clean AVX2 VSIB gather shared by `vgather*` and `vpgather*`.
+/// Validates register aliasing (`#UD` if any two of `dst`, `vindex`, `mask` match),
+/// skips masked-off lanes completely, stages loaded lanes in temporaries so any fault
+/// leaves `cpu` untouched, zeroes `mask` (full 256 bits) on completion, and zeroes
+/// `dst[127:64]` on `vm64x` (`elem=32, idx=64, W128`).
+@overflow(wrap)
+priv fn exec_gather(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    elem_bits: u32,
+    idx_bits: u32,
+    cfg: AvxConfig,
+) -> AvxStepResult needs { port_guest_mem.GuestMemSys } {
+    if insn.op_count < 3u8 || insn.op(1u8).kind != .Mem {
+        return .Unimplemented
+    }
+    let .Some((d, dw)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+    let .Some((m, mw)) = reg_vec_op(insn, 2u8) else { return .Unimplemented }
+    let mem = insn.op(1u8).mem
+    let .Some((v, vw)) = vec16_info(mem.index) else { return .Fault(.InvalidOpcode) }
+    if mem.scale != 0u8 && mem.scale != 1u8 && mem.scale != 2u8 && mem.scale != 4u8 && mem.scale != 8u8 {
+        return .Fault(.InvalidOpcode)
+    }
+    if d == m || d == v || m == v {
+        return .Fault(.InvalidOpcode)
+    }
+    let count: u64 = if elem_bits == 32u32 && idx_bits == 32u32 {
+        if dw != mw || dw != vw { return .Unimplemented }
+        if dw.is_256() { 8u64 } else { 4u64 }
+    } else if elem_bits == 64u32 && idx_bits == 32u32 {
+        if dw != mw || vw.is_256() { return .Unimplemented }
+        if dw.is_256() { 4u64 } else { 2u64 }
+    } else if elem_bits == 32u32 && idx_bits == 64u32 {
+        if dw.is_256() || mw.is_256() { return .Unimplemented }
+        if vw.is_256() { 4u64 } else { 2u64 }
+    } else {
+        if dw != mw || dw != vw { return .Unimplemented }
+        if dw.is_256() { 4u64 } else { 2u64 }
+    }
+    let is_a32 = insn.addr_size_bits == 32u8
+    let base_val: u64 = if !mem.base.is_none() {
+        if !mem.base.is_gpr() { return .Fault(.InvalidOpcode) }
+        if mem.base.bit_width() == 32u16 { is_a32 = true }
+        cpu.read_gpr(mem.base)
+    } else {
+        0u64
+    }
+    let scale: u64 = if mem.scale == 0u8 { 1u64 } else { mem.scale.to_u64() }
+    let disp: u64 = mem.disp.cast_unsigned()
+    let seg: u64 = match mem.seg {
+        .GS => if cfg.gs_base != 0u64 { cfg.gs_base } else { cpu.jx.teb }
+        .FS => cfg.fs_base
+        _ => 0u64
+    }
+    let d_lo = read_xmm(cpu, d)
+    let d_hi = if dw.is_256() { Xmm.from_tuple(cpu.ymm_hi_get(d)) } else { Xmm.zero() }
+    let m_vec = read_vec_reg(cpu, m, mw)
+    let v_vec = read_vec_reg(cpu, v, vw)
+    let any_load = false
+    for i in 0u64..count {
+        let active = if elem_bits == 32u32 {
+            (ymm_get_u32(m_vec, i) & 0x8000_0000u32) != 0u32
+        } else {
+            (ymm_get_u64(m_vec, i) & (1u64 << 63)) != 0u64
+        }
+        if active {
+            let signed_idx: u64 = if idx_bits == 32u32 {
+                ymm_get_u32(v_vec, i).cast_signed().to_i64().cast_unsigned()
+            } else {
+                ymm_get_u64(v_vec, i)
+            }
+            let ea = base_val + disp + signed_idx * scale
+            if is_a32 { ea &= 0xFFFF_FFFFu64 }
+            ea += seg
+            if elem_bits == 32u32 {
+                let val = port_guest_mem.rd_u32(ea) catch { e => return .Fault(map_mem_err(e)) }
+                if i < 4u64 {
+                    d_lo = xmm_set_u32(d_lo, i, val)
+                } else {
+                    d_hi = xmm_set_u32(d_hi, i - 4u64, val)
+                }
+            } else {
+                let val = port_guest_mem.rd_u64(ea) catch { e => return .Fault(map_mem_err(e)) }
+                if i < 2u64 {
+                    d_lo = xmm_set_u64(d_lo, i, val)
+                } else {
+                    d_hi = xmm_set_u64(d_hi, i - 2u64, val)
+                }
+            }
+            any_load = true
+        }
+    }
+    if any_load && cfg.tso {
+        port_guest_mem.fence(.Acquire)
+    }
+    if elem_bits == 32u32 && idx_bits == 64u32 && !vw.is_256() {
+        d_lo = Xmm.new(d_lo.lo, 0u64)
+    }
+    write_vec_vex(mut cpu, d, dw, Ymm.from_xmm(d_lo, d_hi))
+    write_xmm_vex(mut cpu, m, Xmm.zero())
+    .Handled
+}
+
+// -----------------------------------------------------------------------------
+// Instruction dispatch helpers
+// -----------------------------------------------------------------------------
+
+priv fn exec_vmov(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    require_align: bool,
+    next_ip: u64,
+    cfg: AvxConfig,
+) -> AvxStepResult needs { port_guest_mem.GuestMemSys } {
+    if insn.op_count < 2u8 { return .Unimplemented }
+    let op0 = insn.op(0u8)
+    let op1 = insn.op(1u8)
+    match op0.kind {
+        .Reg => {
+            let .Some((d, w)) = vec16_info(op0.reg) else { return .Unimplemented }
+            let s_opt = read_vec_op(cpu, insn, 1u8, w, require_align, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(val) = s_opt else { return .Unimplemented }
+            write_vec_vex(mut cpu, d, w, val)
+            .Handled
+        }
+        .Mem => {
+            if op1.kind != .Reg { return .Unimplemented }
+            let .Some((s, w)) = vec16_info(op1.reg) else { return .Unimplemented }
+            let val = read_vec_reg(cpu, s, w)
+            let addr = avx_addr(cpu, insn, 0u8, next_ip, cfg)
+            mem_wr_vec(addr, w, val, require_align, cfg) catch { f => return .Fault(f) }
+            .Handled
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn exec_vfp_bin_ps(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    op: u8,
+    next_ip: u64,
+    cfg: AvxConfig,
+) -> AvxStepResult needs { port_guest_mem.GuestMemSys } {
+    let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+    let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+    if w1 != w { return .Unimplemented }
+    let b_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+    let .Some(b) = b_opt else { return .Unimplemented }
+    let a = read_vec_reg(cpu, s1, w)
+    let mxcsr = cpu.mxcsr()
+    let flags: u32 = 0u32
+    let lo = Xmm.zero()
+    for i in 0u64..4u64 {
+        let (r, f) = fp_bin32_mxcsr(op, xmm_get_u32(a.lo_xmm(), i), xmm_get_u32(b.lo_xmm(), i), mxcsr)
+        flags |= f
+        lo = xmm_set_u32(lo, i, r)
+    }
+    let hi = Xmm.zero()
+    if w.is_256() {
+        for i in 0u64..4u64 {
+            let (r, f) = fp_bin32_mxcsr(op, xmm_get_u32(a.hi_xmm(), i), xmm_get_u32(b.hi_xmm(), i), mxcsr)
+            flags |= f
+            hi = xmm_set_u32(hi, i, r)
+        }
+    }
+    or_mxcsr_flags(mut cpu, flags)
+    write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+    .Handled
+}
+
+priv fn exec_vfp_bin_pd(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    op: u8,
+    next_ip: u64,
+    cfg: AvxConfig,
+) -> AvxStepResult needs { port_guest_mem.GuestMemSys } {
+    let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+    let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+    if w1 != w { return .Unimplemented }
+    let b_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+    let .Some(b) = b_opt else { return .Unimplemented }
+    let a = read_vec_reg(cpu, s1, w)
+    let mxcsr = cpu.mxcsr()
+    let (r0, f0) = fp_bin64_mxcsr(op, a.w0, b.w0, mxcsr)
+    let (r1, f1) = fp_bin64_mxcsr(op, a.w1, b.w1, mxcsr)
+    let flags = f0 | f1
+    let r2: u64 = 0u64
+    let r3: u64 = 0u64
+    if w.is_256() {
+        let (x2, f2) = fp_bin64_mxcsr(op, a.w2, b.w2, mxcsr)
+        let (x3, f3) = fp_bin64_mxcsr(op, a.w3, b.w3, mxcsr)
+        r2 = x2
+        r3 = x3
+        flags |= f2 | f3
+    }
+    or_mxcsr_flags(mut cpu, flags)
+    write_vec_vex(mut cpu, d, w, Ymm.new(r0, r1, r2, r3))
+    .Handled
+}
+
+priv fn exec_vfp_bin_ss(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    op: u8,
+    next_ip: u64,
+    cfg: AvxConfig,
+) -> AvxStepResult needs { port_guest_mem.GuestMemSys } {
+    let .Some(d) = reg_xmm_op(insn, 0u8) else { return .Unimplemented }
+    let .Some(s1) = reg_xmm_op(insn, 1u8) else { return .Unimplemented }
+    let b_opt = read_xmm_or_mem32(cpu, insn, 2u8, next_ip, cfg) catch { f => return .Fault(f) }
+    let .Some(b) = b_opt else { return .Unimplemented }
+    let a_vec = read_xmm(cpu, s1)
+    let (r, flags) = fp_bin32_mxcsr(op, a_vec.lo.to_u32(), b, cpu.mxcsr())
+    or_mxcsr_flags(mut cpu, flags)
+    write_xmm_vex(mut cpu, d, xmm_set_u32(a_vec, 0u64, r))
+    .Handled
+}
+
+priv fn exec_vfp_bin_sd(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    op: u8,
+    next_ip: u64,
+    cfg: AvxConfig,
+) -> AvxStepResult needs { port_guest_mem.GuestMemSys } {
+    let .Some(d) = reg_xmm_op(insn, 0u8) else { return .Unimplemented }
+    let .Some(s1) = reg_xmm_op(insn, 1u8) else { return .Unimplemented }
+    let b_opt = read_xmm_or_mem64(cpu, insn, 2u8, next_ip, cfg) catch { f => return .Fault(f) }
+    let .Some(b) = b_opt else { return .Unimplemented }
+    let a_vec = read_xmm(cpu, s1)
+    let (r, flags) = fp_bin64_mxcsr(op, a_vec.lo, b, cpu.mxcsr())
+    or_mxcsr_flags(mut cpu, flags)
+    write_xmm_vex(mut cpu, d, Xmm.new(r, a_vec.hi))
+    .Handled
+}
+
+priv fn exec_vbitwise(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    kind: u8,
+    next_ip: u64,
+    cfg: AvxConfig,
+) -> AvxStepResult needs { port_guest_mem.GuestMemSys } {
+    let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+    let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+    if w1 != w { return .Unimplemented }
+    let b_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+    let .Some(b) = b_opt else { return .Unimplemented }
+    write_vec_vex(mut cpu, d, w, vec_bitwise(read_vec_reg(cpu, s1, w), b, kind))
+    .Handled
+}
+
+priv fn src_width_128_or_256(insn: x86_ir.DecodedInsn, index: u8) -> Option<VecWidth> {
+    if index >= insn.op_count { return .None }
+    let op = insn.op(index)
+    match op.kind {
+        .Reg => {
+            if op.reg.is_xmm() { .Some(.W128) } else if op.reg.is_ymm() { .Some(.W256) } else { .None }
+        }
+        .Mem => {
+            if op.mem.size_bytes == 32u8 || op.width_bits == 256u16 {
+                .Some(.W256)
+            } else if op.mem.size_bytes == 16u8 || op.width_bits == 128u16 || insn.op_size_bits == 128u16 {
+                .Some(.W128)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn exec_avx_fp(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    cfg: AvxConfig,
+) -> AvxStepResult needs { port_guest_mem.GuestMemSys } {
+    let mn = insn.mnemonic
+    match mn {
+        // Moves (only aligned forms enforce 16/32-byte alignment)
+        .Vmovaps | .Vmovapd | .Vmovdqa => exec_vmov(mut cpu, insn, true, next_ip, cfg)
+        .Vmovups | .Vmovupd | .Vmovdqu => exec_vmov(mut cpu, insn, false, next_ip, cfg)
+
+        // Broadcasts
+        .Vbroadcastss | .Vpbroadcastd => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let v_opt = read_xmm_or_mem32(cpu, insn, 1u8, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(v) = v_opt else { return .Unimplemented }
+            let q = v.to_u64() | (v.to_u64() << 32)
+            write_vec_vex(mut cpu, d, w, Ymm.new(q, q, q, q))
+            .Handled
+        }
+        .Vbroadcastsd => {
+            let .Some(d) = reg_ymm_op(insn, 0u8) else { return .Unimplemented }
+            let v_opt = read_xmm_or_mem64(cpu, insn, 1u8, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(q) = v_opt else { return .Unimplemented }
+            write_ymm(mut cpu, d, Ymm.new(q, q, q, q))
+            .Handled
+        }
+        .Vpbroadcastq => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let v_opt = read_xmm_or_mem64(cpu, insn, 1u8, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(q) = v_opt else { return .Unimplemented }
+            write_vec_vex(mut cpu, d, w, Ymm.new(q, q, q, q))
+            .Handled
+        }
+        .Vbroadcastf128 | .Vbroadcasti128 => {
+            let .Some(d) = reg_ymm_op(insn, 0u8) else { return .Unimplemented }
+            if insn.op(1u8).kind != .Mem { return .Unimplemented }
+            let addr = avx_addr(cpu, insn, 1u8, next_ip, cfg)
+            let v = mem_rd_xmm(addr, false, cfg) catch { f => return .Fault(f) }
+            write_ymm(mut cpu, d, Ymm.from_xmm(v, v))
+            .Handled
+        }
+        .Vpbroadcastb => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let v_opt = read_xmm_or_mem8(cpu, insn, 1u8, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = v_opt else { return .Unimplemented }
+            let q = b.to_u64().wrapping_mul(0x0101_0101_0101_0101u64)
+            write_vec_vex(mut cpu, d, w, Ymm.new(q, q, q, q))
+            .Handled
+        }
+        .Vpbroadcastw => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let v_opt = read_xmm_or_mem16(cpu, insn, 1u8, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(x) = v_opt else { return .Unimplemented }
+            let q = x.to_u64().wrapping_mul(0x0001_0001_0001_0001u64)
+            write_vec_vex(mut cpu, d, w, Ymm.new(q, q, q, q))
+            .Handled
+        }
+
+        // 128-bit lane insert / extract
+        .Vinsertf128 | .Vinserti128 => {
+            let .Some(d) = reg_ymm_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(s1) = reg_ymm_op(insn, 1u8) else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 3u8) else { return .Unimplemented }
+            let s2_opt = read_xmm_or_mem(cpu, insn, 2u8, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(lane) = s2_opt else { return .Unimplemented }
+            let base = read_ymm(cpu, s1)
+            let out = if (imm & 1u8) == 0u8 {
+                Ymm.from_xmm(lane, base.hi_xmm())
+            } else {
+                Ymm.from_xmm(base.lo_xmm(), lane)
+            }
+            write_ymm(mut cpu, d, out)
+            .Handled
+        }
+        .Vextractf128 | .Vextracti128 => {
+            let .Some(s) = reg_ymm_op(insn, 1u8) else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 2u8) else { return .Unimplemented }
+            let src = read_ymm(cpu, s)
+            let lane = if (imm & 1u8) == 0u8 { src.lo_xmm() } else { src.hi_xmm() }
+            let op0 = insn.op(0u8)
+            match op0.kind {
+                .Reg => {
+                    let .Some(d) = xmm16_idx(op0.reg) else { return .Unimplemented }
+                    write_xmm_vex(mut cpu, d, lane)
+                    .Handled
+                }
+                .Mem => {
+                    let addr = avx_addr(cpu, insn, 0u8, next_ip, cfg)
+                    mem_wr_vec(addr, .W128, Ymm.from_lo(lane), false, cfg) catch { f => return .Fault(f) }
+                    .Handled
+                }
+                _ => .Unimplemented
+            }
+        }
+
+        // Permutes
+        .Vperm2f128 | .Vperm2i128 => {
+            let .Some(d) = reg_ymm_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(s1) = reg_ymm_op(insn, 1u8) else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 3u8) else { return .Unimplemented }
+            let s2_opt = read_vec_op(cpu, insn, 2u8, .W256, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = s2_opt else { return .Unimplemented }
+            let a = read_ymm(cpu, s1)
+            write_ymm(mut cpu, d, Ymm.from_xmm(perm2_pick(a, b, imm), perm2_pick(a, b, imm >> 4)))
+            .Handled
+        }
+        .Vpermilps => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            if insn.op_count >= 3u8 && insn.op(2u8).kind == .Imm {
+                let imm = insn.op(2u8).imm.to_u8()
+                let s_opt = read_vec_op(cpu, insn, 1u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+                let .Some(s) = s_opt else { return .Unimplemented }
+                let lo = shufps_lane(s.lo_xmm(), s.lo_xmm(), imm)
+                let hi = if w.is_256() { shufps_lane(s.hi_xmm(), s.hi_xmm(), imm) } else { Xmm.zero() }
+                write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+                .Handled
+            } else {
+                let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+                if w1 != w { return .Unimplemented }
+                let c_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+                let .Some(c) = c_opt else { return .Unimplemented }
+                let v = read_vec_reg(cpu, s1, w)
+                let lo = permilps_var_lane(v.lo_xmm(), c.lo_xmm())
+                let hi = if w.is_256() { permilps_var_lane(v.hi_xmm(), c.hi_xmm()) } else { Xmm.zero() }
+                write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+                .Handled
+            }
+        }
+        .Vpermilpd => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            if insn.op_count >= 3u8 && insn.op(2u8).kind == .Imm {
+                let imm = insn.op(2u8).imm.to_u8()
+                let s_opt = read_vec_op(cpu, insn, 1u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+                let .Some(s) = s_opt else { return .Unimplemented }
+                let lo = shufpd_lane(s.lo_xmm(), s.lo_xmm(), imm)
+                let hi = if w.is_256() { shufpd_lane(s.hi_xmm(), s.hi_xmm(), imm >> 2) } else { Xmm.zero() }
+                write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+                .Handled
+            } else {
+                let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+                if w1 != w { return .Unimplemented }
+                let c_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+                let .Some(c) = c_opt else { return .Unimplemented }
+                let v = read_vec_reg(cpu, s1, w)
+                let lo = permilpd_var_lane(v.lo_xmm(), c.lo_xmm())
+                let hi = if w.is_256() { permilpd_var_lane(v.hi_xmm(), c.hi_xmm()) } else { Xmm.zero() }
+                write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+                .Handled
+            }
+        }
+        .Vpermps | .Vpermd => {
+            let .Some(d) = reg_ymm_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(idx_r) = reg_ymm_op(insn, 1u8) else { return .Unimplemented }
+            let tbl_opt = read_vec_op(cpu, insn, 2u8, .W256, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(tbl) = tbl_opt else { return .Unimplemented }
+            let idx = read_ymm(cpu, idx_r)
+            let lo = xmm_pack_u32x4(
+                ymm_get_u32(tbl, (ymm_get_u32(idx, 0u64) & 7u32).to_u64()),
+                ymm_get_u32(tbl, (ymm_get_u32(idx, 1u64) & 7u32).to_u64()),
+                ymm_get_u32(tbl, (ymm_get_u32(idx, 2u64) & 7u32).to_u64()),
+                ymm_get_u32(tbl, (ymm_get_u32(idx, 3u64) & 7u32).to_u64()),
+            )
+            let hi = xmm_pack_u32x4(
+                ymm_get_u32(tbl, (ymm_get_u32(idx, 4u64) & 7u32).to_u64()),
+                ymm_get_u32(tbl, (ymm_get_u32(idx, 5u64) & 7u32).to_u64()),
+                ymm_get_u32(tbl, (ymm_get_u32(idx, 6u64) & 7u32).to_u64()),
+                ymm_get_u32(tbl, (ymm_get_u32(idx, 7u64) & 7u32).to_u64()),
+            )
+            write_ymm(mut cpu, d, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+        .Vpermpd | .Vpermq => {
+            let .Some(d) = reg_ymm_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 2u8) else { return .Unimplemented }
+            let s_opt = read_vec_op(cpu, insn, 1u8, .W256, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s) = s_opt else { return .Unimplemented }
+            write_ymm(
+                mut cpu,
+                d,
+                Ymm.new(
+                    ymm_get_u64(s, (imm & 3u8).to_u64()),
+                    ymm_get_u64(s, ((imm >> 2) & 3u8).to_u64()),
+                    ymm_get_u64(s, ((imm >> 4) & 3u8).to_u64()),
+                    ymm_get_u64(s, ((imm >> 6) & 3u8).to_u64()),
+                ),
+            )
+            .Handled
+        }
+
+        // Blends
+        .Vblendps | .Vpblendd => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 3u8) else { return .Unimplemented }
+            let b_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let a = read_vec_reg(cpu, s1, w)
+            let lo = blendps_lane(a.lo_xmm(), b.lo_xmm(), imm & 0x0Fu8)
+            let hi = if w.is_256() { blendps_lane(a.hi_xmm(), b.hi_xmm(), imm >> 4) } else { Xmm.zero() }
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+        .Vblendpd => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 3u8) else { return .Unimplemented }
+            let b_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let a = read_vec_reg(cpu, s1, w)
+            let lo = blendpd_lane(a.lo_xmm(), b.lo_xmm(), imm & 3u8)
+            let hi = if w.is_256() { blendpd_lane(a.hi_xmm(), b.hi_xmm(), (imm >> 2) & 3u8) } else { Xmm.zero() }
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+        .Vpblendw => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 3u8) else { return .Unimplemented }
+            let b_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let a = read_vec_reg(cpu, s1, w)
+            let lo = blendw_lane(a.lo_xmm(), b.lo_xmm(), imm)
+            let hi = if w.is_256() { blendw_lane(a.hi_xmm(), b.hi_xmm(), imm) } else { Xmm.zero() }
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+        .Vblendvps | .Vblendvpd | .Vpblendvb => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            let .Some((m, wm)) = reg_vec_op(insn, 3u8) else { return .Unimplemented }
+            if w1 != w || wm != w { return .Unimplemented }
+            let b_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let a = read_vec_reg(cpu, s1, w)
+            let mv = read_vec_reg(cpu, m, w)
+            let (lo, hi) = match mn {
+                .Vblendvps => (
+                    blendvps_lane(a.lo_xmm(), b.lo_xmm(), mv.lo_xmm()),
+                    if w.is_256() { blendvps_lane(a.hi_xmm(), b.hi_xmm(), mv.hi_xmm()) } else { Xmm.zero() },
+                )
+                .Vblendvpd => (
+                    blendvpd_lane(a.lo_xmm(), b.lo_xmm(), mv.lo_xmm()),
+                    if w.is_256() { blendvpd_lane(a.hi_xmm(), b.hi_xmm(), mv.hi_xmm()) } else { Xmm.zero() },
+                )
+                _ => (
+                    blendvb_lane(a.lo_xmm(), b.lo_xmm(), mv.lo_xmm()),
+                    if w.is_256() { blendvb_lane(a.hi_xmm(), b.hi_xmm(), mv.hi_xmm()) } else { Xmm.zero() },
+                )
+            }
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+
+        // FP shuffles & unpacks
+        .Vshufps => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 3u8) else { return .Unimplemented }
+            let b_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let a = read_vec_reg(cpu, s1, w)
+            let lo = shufps_lane(a.lo_xmm(), b.lo_xmm(), imm)
+            let hi = if w.is_256() { shufps_lane(a.hi_xmm(), b.hi_xmm(), imm) } else { Xmm.zero() }
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+        .Vshufpd => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 3u8) else { return .Unimplemented }
+            let b_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let a = read_vec_reg(cpu, s1, w)
+            let lo = shufpd_lane(a.lo_xmm(), b.lo_xmm(), imm)
+            let hi = if w.is_256() { shufpd_lane(a.hi_xmm(), b.hi_xmm(), imm >> 2) } else { Xmm.zero() }
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+        .Vunpcklps | .Vunpckhps | .Vunpcklpd | .Vunpckhpd => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let b_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let a = read_vec_reg(cpu, s1, w)
+            let (lo, hi) = match mn {
+                .Vunpcklps => (unpcklps_lane(a.lo_xmm(), b.lo_xmm()), unpcklps_lane(a.hi_xmm(), b.hi_xmm()))
+                .Vunpckhps => (unpckhps_lane(a.lo_xmm(), b.lo_xmm()), unpckhps_lane(a.hi_xmm(), b.hi_xmm()))
+                .Vunpcklpd => (Xmm.new(a.w0, b.w0), Xmm.new(a.w2, b.w2))
+                _ => (Xmm.new(a.w1, b.w1), Xmm.new(a.w3, b.w3))
+            }
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+
+        // Packed & scalar FP arithmetic / min / max
+        .Vaddps => exec_vfp_bin_ps(mut cpu, insn, FP_ADD, next_ip, cfg)
+        .Vsubps => exec_vfp_bin_ps(mut cpu, insn, FP_SUB, next_ip, cfg)
+        .Vmulps => exec_vfp_bin_ps(mut cpu, insn, FP_MUL, next_ip, cfg)
+        .Vdivps => exec_vfp_bin_ps(mut cpu, insn, FP_DIV, next_ip, cfg)
+        .Vminps => exec_vfp_bin_ps(mut cpu, insn, FP_MIN, next_ip, cfg)
+        .Vmaxps => exec_vfp_bin_ps(mut cpu, insn, FP_MAX, next_ip, cfg)
+        .Vaddpd => exec_vfp_bin_pd(mut cpu, insn, FP_ADD, next_ip, cfg)
+        .Vsubpd => exec_vfp_bin_pd(mut cpu, insn, FP_SUB, next_ip, cfg)
+        .Vmulpd => exec_vfp_bin_pd(mut cpu, insn, FP_MUL, next_ip, cfg)
+        .Vdivpd => exec_vfp_bin_pd(mut cpu, insn, FP_DIV, next_ip, cfg)
+        .Vminpd => exec_vfp_bin_pd(mut cpu, insn, FP_MIN, next_ip, cfg)
+        .Vmaxpd => exec_vfp_bin_pd(mut cpu, insn, FP_MAX, next_ip, cfg)
+        .Vaddss => exec_vfp_bin_ss(mut cpu, insn, FP_ADD, next_ip, cfg)
+        .Vsubss => exec_vfp_bin_ss(mut cpu, insn, FP_SUB, next_ip, cfg)
+        .Vmulss => exec_vfp_bin_ss(mut cpu, insn, FP_MUL, next_ip, cfg)
+        .Vdivss => exec_vfp_bin_ss(mut cpu, insn, FP_DIV, next_ip, cfg)
+        .Vminss => exec_vfp_bin_ss(mut cpu, insn, FP_MIN, next_ip, cfg)
+        .Vmaxss => exec_vfp_bin_ss(mut cpu, insn, FP_MAX, next_ip, cfg)
+        .Vaddsd => exec_vfp_bin_sd(mut cpu, insn, FP_ADD, next_ip, cfg)
+        .Vsubsd => exec_vfp_bin_sd(mut cpu, insn, FP_SUB, next_ip, cfg)
+        .Vmulsd => exec_vfp_bin_sd(mut cpu, insn, FP_MUL, next_ip, cfg)
+        .Vdivsd => exec_vfp_bin_sd(mut cpu, insn, FP_DIV, next_ip, cfg)
+        .Vminsd => exec_vfp_bin_sd(mut cpu, insn, FP_MIN, next_ip, cfg)
+        .Vmaxsd => exec_vfp_bin_sd(mut cpu, insn, FP_MAX, next_ip, cfg)
+
+        // Square root
+        .Vsqrtps => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let s_opt = read_vec_op(cpu, insn, 1u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s) = s_opt else { return .Unimplemented }
+            let mxcsr = cpu.mxcsr()
+            let flags: u32 = 0u32
+            let lo = Xmm.zero()
+            for i in 0u64..4u64 {
+                let (r, f) = fp_sqrt32_mxcsr(xmm_get_u32(s.lo_xmm(), i), mxcsr)
+                flags |= f
+                lo = xmm_set_u32(lo, i, r)
+            }
+            let hi = Xmm.zero()
+            if w.is_256() {
+                for i in 0u64..4u64 {
+                    let (r, f) = fp_sqrt32_mxcsr(xmm_get_u32(s.hi_xmm(), i), mxcsr)
+                    flags |= f
+                    hi = xmm_set_u32(hi, i, r)
+                }
+            }
+            or_mxcsr_flags(mut cpu, flags)
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+        .Vsqrtpd => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let s_opt = read_vec_op(cpu, insn, 1u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s) = s_opt else { return .Unimplemented }
+            let mxcsr = cpu.mxcsr()
+            let (r0, f0) = fp_sqrt64_mxcsr(s.w0, mxcsr)
+            let (r1, f1) = fp_sqrt64_mxcsr(s.w1, mxcsr)
+            let flags = f0 | f1
+            let r2: u64 = 0u64
+            let r3: u64 = 0u64
+            if w.is_256() {
+                let (x2, f2) = fp_sqrt64_mxcsr(s.w2, mxcsr)
+                let (x3, f3) = fp_sqrt64_mxcsr(s.w3, mxcsr)
+                r2 = x2
+                r3 = x3
+                flags |= f2 | f3
+            }
+            or_mxcsr_flags(mut cpu, flags)
+            write_vec_vex(mut cpu, d, w, Ymm.new(r0, r1, r2, r3))
+            .Handled
+        }
+        .Vsqrtss => {
+            let .Some(d) = reg_xmm_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(s1) = reg_xmm_op(insn, 1u8) else { return .Unimplemented }
+            let b_opt = read_xmm_or_mem32(cpu, insn, 2u8, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let (r, flags) = fp_sqrt32_mxcsr(b, cpu.mxcsr())
+            or_mxcsr_flags(mut cpu, flags)
+            write_xmm_vex(mut cpu, d, xmm_set_u32(read_xmm(cpu, s1), 0u64, r))
+            .Handled
+        }
+        .Vsqrtsd => {
+            let .Some(d) = reg_xmm_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(s1) = reg_xmm_op(insn, 1u8) else { return .Unimplemented }
+            let b_opt = read_xmm_or_mem64(cpu, insn, 2u8, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let (r, flags) = fp_sqrt64_mxcsr(b, cpu.mxcsr())
+            or_mxcsr_flags(mut cpu, flags)
+            write_xmm_vex(mut cpu, d, Xmm.new(r, read_xmm(cpu, s1).hi))
+            .Handled
+        }
+
+        // Bitwise FP (no MXCSR flags)
+        .Vandps | .Vandpd => exec_vbitwise(mut cpu, insn, 0u8, next_ip, cfg)
+        .Vandnps | .Vandnpd => exec_vbitwise(mut cpu, insn, 1u8, next_ip, cfg)
+        .Vorps | .Vorpd => exec_vbitwise(mut cpu, insn, 2u8, next_ip, cfg)
+        .Vxorps | .Vxorpd => exec_vbitwise(mut cpu, insn, 3u8, next_ip, cfg)
+
+        // Compare (all 32 5-bit AVX predicates with exact quiet/signaling QNaN flags)
+        .Vcmpps => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 3u8) else { return .Unimplemented }
+            let b_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let a = read_vec_reg(cpu, s1, w)
+            let mxcsr = cpu.mxcsr()
+            let flags: u32 = 0u32
+            let lo = Xmm.zero()
+            for i in 0u64..4u64 {
+                let (ok, f) = fp_cmp32_mxcsr(xmm_get_u32(a.lo_xmm(), i), xmm_get_u32(b.lo_xmm(), i), imm, mxcsr)
+                flags |= f
+                lo = xmm_set_u32(lo, i, if ok { std.u32.MAX } else { 0u32 })
+            }
+            let hi = Xmm.zero()
+            if w.is_256() {
+                for i in 0u64..4u64 {
+                    let (ok, f) = fp_cmp32_mxcsr(xmm_get_u32(a.hi_xmm(), i), xmm_get_u32(b.hi_xmm(), i), imm, mxcsr)
+                    flags |= f
+                    hi = xmm_set_u32(hi, i, if ok { std.u32.MAX } else { 0u32 })
+                }
+            }
+            or_mxcsr_flags(mut cpu, flags)
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+        .Vcmppd => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 3u8) else { return .Unimplemented }
+            let b_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let a = read_vec_reg(cpu, s1, w)
+            let mxcsr = cpu.mxcsr()
+            let (ok0, f0) = fp_cmp64_mxcsr(a.w0, b.w0, imm, mxcsr)
+            let (ok1, f1) = fp_cmp64_mxcsr(a.w1, b.w1, imm, mxcsr)
+            let flags = f0 | f1
+            let r2: u64 = 0u64
+            let r3: u64 = 0u64
+            if w.is_256() {
+                let (ok2, f2) = fp_cmp64_mxcsr(a.w2, b.w2, imm, mxcsr)
+                let (ok3, f3) = fp_cmp64_mxcsr(a.w3, b.w3, imm, mxcsr)
+                r2 = if ok2 { std.u64.MAX } else { 0u64 }
+                r3 = if ok3 { std.u64.MAX } else { 0u64 }
+                flags |= f2 | f3
+            }
+            or_mxcsr_flags(mut cpu, flags)
+            write_vec_vex(
+                mut cpu,
+                d,
+                w,
+                Ymm.new(if ok0 { std.u64.MAX } else { 0u64 }, if ok1 { std.u64.MAX } else { 0u64 }, r2, r3),
+            )
+            .Handled
+        }
+        .Vcmpss => {
+            let .Some(d) = reg_xmm_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(s1) = reg_xmm_op(insn, 1u8) else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 3u8) else { return .Unimplemented }
+            let b_opt = read_xmm_or_mem32(cpu, insn, 2u8, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let a_vec = read_xmm(cpu, s1)
+            let (ok, flags) = fp_cmp32_mxcsr(a_vec.lo.to_u32(), b, imm, cpu.mxcsr())
+            or_mxcsr_flags(mut cpu, flags)
+            write_xmm_vex(mut cpu, d, xmm_set_u32(a_vec, 0u64, if ok { std.u32.MAX } else { 0u32 }))
+            .Handled
+        }
+        .Vcmpsd => {
+            let .Some(d) = reg_xmm_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(s1) = reg_xmm_op(insn, 1u8) else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 3u8) else { return .Unimplemented }
+            let b_opt = read_xmm_or_mem64(cpu, insn, 2u8, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let a_vec = read_xmm(cpu, s1)
+            let (ok, flags) = fp_cmp64_mxcsr(a_vec.lo, b, imm, cpu.mxcsr())
+            or_mxcsr_flags(mut cpu, flags)
+            write_xmm_vex(mut cpu, d, Xmm.new(if ok { std.u64.MAX } else { 0u64 }, a_vec.hi))
+            .Handled
+        }
+
+        // Approximate reciprocal & reciprocal square root (no MXCSR flags per Intel SDM)
+        .Vrcpps | .Vrsqrtps => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let s_opt = read_vec_op(cpu, insn, 1u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s) = s_opt else { return .Unimplemented }
+            let mxcsr = cpu.mxcsr()
+            let is_rsqrt = mn == .Vrsqrtps
+            let lo = Xmm.zero()
+            for i in 0u64..4u64 {
+                let x = xmm_get_u32(s.lo_xmm(), i)
+                lo = xmm_set_u32(lo, i, if is_rsqrt { fp_rsqrt32(x, mxcsr) } else { fp_rcp32(x, mxcsr) })
+            }
+            let hi = Xmm.zero()
+            if w.is_256() {
+                for i in 0u64..4u64 {
+                    let x = xmm_get_u32(s.hi_xmm(), i)
+                    hi = xmm_set_u32(hi, i, if is_rsqrt { fp_rsqrt32(x, mxcsr) } else { fp_rcp32(x, mxcsr) })
+                }
+            }
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+        .Vrcpss | .Vrsqrtss => {
+            let .Some(d) = reg_xmm_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(s1) = reg_xmm_op(insn, 1u8) else { return .Unimplemented }
+            let b_opt = read_xmm_or_mem32(cpu, insn, 2u8, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let mxcsr = cpu.mxcsr()
+            let r = if mn == .Vrsqrtss { fp_rsqrt32(b, mxcsr) } else { fp_rcp32(b, mxcsr) }
+            write_xmm_vex(mut cpu, d, xmm_set_u32(read_xmm(cpu, s1), 0u64, r))
+            .Handled
+        }
+
+        // Round
+        .Vroundps => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 2u8) else { return .Unimplemented }
+            let s_opt = read_vec_op(cpu, insn, 1u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s) = s_opt else { return .Unimplemented }
+            let mxcsr = cpu.mxcsr()
+            let flags: u32 = 0u32
+            let lo = Xmm.zero()
+            for i in 0u64..4u64 {
+                let (r, f) = fp_round32_mxcsr(xmm_get_u32(s.lo_xmm(), i), imm, mxcsr)
+                flags |= f
+                lo = xmm_set_u32(lo, i, r)
+            }
+            let hi = Xmm.zero()
+            if w.is_256() {
+                for i in 0u64..4u64 {
+                    let (r, f) = fp_round32_mxcsr(xmm_get_u32(s.hi_xmm(), i), imm, mxcsr)
+                    flags |= f
+                    hi = xmm_set_u32(hi, i, r)
+                }
+            }
+            or_mxcsr_flags(mut cpu, flags)
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+        .Vroundpd => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 2u8) else { return .Unimplemented }
+            let s_opt = read_vec_op(cpu, insn, 1u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s) = s_opt else { return .Unimplemented }
+            let mxcsr = cpu.mxcsr()
+            let (r0, f0) = fp_round64_mxcsr(s.w0, imm, mxcsr)
+            let (r1, f1) = fp_round64_mxcsr(s.w1, imm, mxcsr)
+            let flags = f0 | f1
+            let r2: u64 = 0u64
+            let r3: u64 = 0u64
+            if w.is_256() {
+                let (x2, f2) = fp_round64_mxcsr(s.w2, imm, mxcsr)
+                let (x3, f3) = fp_round64_mxcsr(s.w3, imm, mxcsr)
+                r2 = x2
+                r3 = x3
+                flags |= f2 | f3
+            }
+            or_mxcsr_flags(mut cpu, flags)
+            write_vec_vex(mut cpu, d, w, Ymm.new(r0, r1, r2, r3))
+            .Handled
+        }
+        .Vroundss => {
+            let .Some(d) = reg_xmm_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(s1) = reg_xmm_op(insn, 1u8) else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 3u8) else { return .Unimplemented }
+            let b_opt = read_xmm_or_mem32(cpu, insn, 2u8, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let (r, flags) = fp_round32_mxcsr(b, imm, cpu.mxcsr())
+            or_mxcsr_flags(mut cpu, flags)
+            write_xmm_vex(mut cpu, d, xmm_set_u32(read_xmm(cpu, s1), 0u64, r))
+            .Handled
+        }
+        .Vroundsd => {
+            let .Some(d) = reg_xmm_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(s1) = reg_xmm_op(insn, 1u8) else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 3u8) else { return .Unimplemented }
+            let b_opt = read_xmm_or_mem64(cpu, insn, 2u8, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let (r, flags) = fp_round64_mxcsr(b, imm, cpu.mxcsr())
+            or_mxcsr_flags(mut cpu, flags)
+            write_xmm_vex(mut cpu, d, Xmm.new(r, read_xmm(cpu, s1).hi))
+            .Handled
+        }
+
+        // Conversions
+        .Vcvtps2pd => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let src = if w.is_256() {
+                let s_opt = read_xmm_or_mem(cpu, insn, 1u8, false, next_ip, cfg) catch { f => return .Fault(f) }
+                let .Some(v) = s_opt else { return .Unimplemented }
+                v
+            } else {
+                let s_opt = read_xmm_or_mem64(cpu, insn, 1u8, next_ip, cfg) catch { f => return .Fault(f) }
+                let .Some(v) = s_opt else { return .Unimplemented }
+                Xmm.new(v, 0u64)
+            }
+            let mxcsr = cpu.mxcsr()
+            let (r0, f0) = fp_cvt_f32_to_f64(xmm_get_u32(src, 0u64), mxcsr)
+            let (r1, f1) = fp_cvt_f32_to_f64(xmm_get_u32(src, 1u64), mxcsr)
+            let flags = f0 | f1
+            let r2: u64 = 0u64
+            let r3: u64 = 0u64
+            if w.is_256() {
+                let (x2, f2) = fp_cvt_f32_to_f64(xmm_get_u32(src, 2u64), mxcsr)
+                let (x3, f3) = fp_cvt_f32_to_f64(xmm_get_u32(src, 3u64), mxcsr)
+                r2 = x2
+                r3 = x3
+                flags |= f2 | f3
+            }
+            or_mxcsr_flags(mut cpu, flags)
+            write_vec_vex(mut cpu, d, w, Ymm.new(r0, r1, r2, r3))
+            .Handled
+        }
+        .Vcvtpd2ps => {
+            let .Some(d) = reg_xmm_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(sw) = src_width_128_or_256(insn, 1u8) else { return .Unimplemented }
+            let s_opt = read_vec_op(cpu, insn, 1u8, sw, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s) = s_opt else { return .Unimplemented }
+            let mxcsr = cpu.mxcsr()
+            let (r0, f0) = fp_cvt_f64_to_f32(s.w0, mxcsr)
+            let (r1, f1) = fp_cvt_f64_to_f32(s.w1, mxcsr)
+            let flags = f0 | f1
+            let hi: u64 = 0u64
+            if sw.is_256() {
+                let (r2, f2) = fp_cvt_f64_to_f32(s.w2, mxcsr)
+                let (r3, f3) = fp_cvt_f64_to_f32(s.w3, mxcsr)
+                hi = r2.to_u64() | (r3.to_u64() << 32)
+                flags |= f2 | f3
+            }
+            or_mxcsr_flags(mut cpu, flags)
+            write_xmm_vex(mut cpu, d, Xmm.new(r0.to_u64() | (r1.to_u64() << 32), hi))
+            .Handled
+        }
+        .Vcvtss2sd => {
+            let .Some(d) = reg_xmm_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(s1) = reg_xmm_op(insn, 1u8) else { return .Unimplemented }
+            let b_opt = read_xmm_or_mem32(cpu, insn, 2u8, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let (r, flags) = fp_cvt_f32_to_f64(b, cpu.mxcsr())
+            or_mxcsr_flags(mut cpu, flags)
+            write_xmm_vex(mut cpu, d, Xmm.new(r, read_xmm(cpu, s1).hi))
+            .Handled
+        }
+        .Vcvtsd2ss => {
+            let .Some(d) = reg_xmm_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(s1) = reg_xmm_op(insn, 1u8) else { return .Unimplemented }
+            let b_opt = read_xmm_or_mem64(cpu, insn, 2u8, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let (r, flags) = fp_cvt_f64_to_f32(b, cpu.mxcsr())
+            or_mxcsr_flags(mut cpu, flags)
+            write_xmm_vex(mut cpu, d, xmm_set_u32(read_xmm(cpu, s1), 0u64, r))
+            .Handled
+        }
+        .Vcvtdq2ps => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let s_opt = read_vec_op(cpu, insn, 1u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s) = s_opt else { return .Unimplemented }
+            let mxcsr = cpu.mxcsr()
+            let flags: u32 = 0u32
+            let lo = Xmm.zero()
+            for i in 0u64..4u64 {
+                let (r, f) = fp_cvt_i64_to_f32(xmm_get_u32(s.lo_xmm(), i).cast_signed().to_i64(), mxcsr)
+                flags |= f
+                lo = xmm_set_u32(lo, i, r)
+            }
+            let hi = Xmm.zero()
+            if w.is_256() {
+                for i in 0u64..4u64 {
+                    let (r, f) = fp_cvt_i64_to_f32(xmm_get_u32(s.hi_xmm(), i).cast_signed().to_i64(), mxcsr)
+                    flags |= f
+                    hi = xmm_set_u32(hi, i, r)
+                }
+            }
+            or_mxcsr_flags(mut cpu, flags)
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+        .Vcvtdq2pd => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let src = if w.is_256() {
+                let s_opt = read_xmm_or_mem(cpu, insn, 1u8, false, next_ip, cfg) catch { f => return .Fault(f) }
+                let .Some(v) = s_opt else { return .Unimplemented }
+                v
+            } else {
+                let s_opt = read_xmm_or_mem64(cpu, insn, 1u8, next_ip, cfg) catch { f => return .Fault(f) }
+                let .Some(v) = s_opt else { return .Unimplemented }
+                Xmm.new(v, 0u64)
+            }
+            let mxcsr = cpu.mxcsr()
+            let (r0, _) = fp_cvt_i64_to_f64(xmm_get_u32(src, 0u64).cast_signed().to_i64(), mxcsr)
+            let (r1, _) = fp_cvt_i64_to_f64(xmm_get_u32(src, 1u64).cast_signed().to_i64(), mxcsr)
+            let (r2, _) = if w.is_256() { fp_cvt_i64_to_f64(xmm_get_u32(src, 2u64).cast_signed().to_i64(), mxcsr) } else { (0u64, 0u32) }
+            let (r3, _) = if w.is_256() { fp_cvt_i64_to_f64(xmm_get_u32(src, 3u64).cast_signed().to_i64(), mxcsr) } else { (0u64, 0u32) }
+            write_vec_vex(mut cpu, d, w, Ymm.new(r0, r1, r2, r3))
+            .Handled
+        }
+        .Vcvtps2dq | .Vcvttps2dq => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let s_opt = read_vec_op(cpu, insn, 1u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s) = s_opt else { return .Unimplemented }
+            let trunc = mn == .Vcvttps2dq
+            let mxcsr = cpu.mxcsr()
+            let flags: u32 = 0u32
+            let lo = Xmm.zero()
+            for i in 0u64..4u64 {
+                let (r, f) = fp_cvt_f32_to_int(xmm_get_u32(s.lo_xmm(), i), 32u32, trunc, mxcsr)
+                flags |= f
+                lo = xmm_set_u32(lo, i, r.to_u32())
+            }
+            let hi = Xmm.zero()
+            if w.is_256() {
+                for i in 0u64..4u64 {
+                    let (r, f) = fp_cvt_f32_to_int(xmm_get_u32(s.hi_xmm(), i), 32u32, trunc, mxcsr)
+                    flags |= f
+                    hi = xmm_set_u32(hi, i, r.to_u32())
+                }
+            }
+            or_mxcsr_flags(mut cpu, flags)
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+        .Vcvtpd2dq | .Vcvttpd2dq => {
+            let .Some(d) = reg_xmm_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(sw) = src_width_128_or_256(insn, 1u8) else { return .Unimplemented }
+            let s_opt = read_vec_op(cpu, insn, 1u8, sw, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s) = s_opt else { return .Unimplemented }
+            let trunc = mn == .Vcvttpd2dq
+            let mxcsr = cpu.mxcsr()
+            let (r0, f0) = fp_cvt_f64_to_int(s.w0, 32u32, trunc, mxcsr)
+            let (r1, f1) = fp_cvt_f64_to_int(s.w1, 32u32, trunc, mxcsr)
+            let flags = f0 | f1
+            let hi: u64 = 0u64
+            if sw.is_256() {
+                let (r2, f2) = fp_cvt_f64_to_int(s.w2, 32u32, trunc, mxcsr)
+                let (r3, f3) = fp_cvt_f64_to_int(s.w3, 32u32, trunc, mxcsr)
+                hi = (r2 & 0xFFFF_FFFFu64) | ((r3 & 0xFFFF_FFFFu64) << 32)
+                flags |= f2 | f3
+            }
+            or_mxcsr_flags(mut cpu, flags)
+            write_xmm_vex(mut cpu, d, Xmm.new((r0 & 0xFFFF_FFFFu64) | ((r1 & 0xFFFF_FFFFu64) << 32), hi))
+            .Handled
+        }
+        .Vcvtss2si | .Vcvttss2si | .Vcvtsd2si | .Vcvttsd2si => {
+            let .Some((dst, bits)) = dst_gpr_bits(insn, false) else { return .Unimplemented }
+            let is_sd = mn == .Vcvtsd2si || mn == .Vcvttsd2si
+            let trunc = mn == .Vcvttss2si || mn == .Vcvttsd2si
+            let mxcsr = cpu.mxcsr()
+            let (r, flags) = if is_sd {
+                let s_opt = read_xmm_or_mem64(cpu, insn, 1u8, next_ip, cfg) catch { f => return .Fault(f) }
+                let .Some(s) = s_opt else { return .Unimplemented }
+                fp_cvt_f64_to_int(s, bits, trunc, mxcsr)
+            } else {
+                let s_opt = read_xmm_or_mem32(cpu, insn, 1u8, next_ip, cfg) catch { f => return .Fault(f) }
+                let .Some(s) = s_opt else { return .Unimplemented }
+                fp_cvt_f32_to_int(s, bits, trunc, mxcsr)
+            }
+            or_mxcsr_flags(mut cpu, flags)
+            cpu.write_gpr(dst, r)
+            .Handled
+        }
+        .Vcvtsi2ss | .Vcvtsi2sd => {
+            let .Some(d) = reg_xmm_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(s1) = reg_xmm_op(insn, 1u8) else { return .Unimplemented }
+            if insn.op_count < 3u8 { return .Unimplemented }
+            let op2 = insn.op(2u8)
+            let bits: u32 = match op2.kind {
+                .Reg => op2.reg.bit_width().to_u32()
+                .Mem => if op2.mem.size_bytes == 8u8 || op2.width_bits == 64u16 {
+                    64u32
+                } else if op2.mem.size_bytes == 4u8 || op2.width_bits == 32u16 {
+                    32u32
+                } else {
+                    0u32
+                }
+                _ => 0u32
+            }
+            if bits != 32u32 && bits != 64u32 { return .Unimplemented }
+            let raw_opt = read_gpr_or_mem(cpu, insn, 2u8, bits, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(raw) = raw_opt else { return .Unimplemented }
+            let sv: i64 = if bits == 32u32 { raw.to_u32().cast_signed().to_i64() } else { raw.cast_signed() }
+            let base = read_xmm(cpu, s1)
+            let mxcsr = cpu.mxcsr()
+            if mn == .Vcvtsi2ss {
+                let (r, flags) = fp_cvt_i64_to_f32(sv, mxcsr)
+                or_mxcsr_flags(mut cpu, flags)
+                write_xmm_vex(mut cpu, d, xmm_set_u32(base, 0u64, r))
+            } else {
+                let (r, flags) = fp_cvt_i64_to_f64(sv, mxcsr)
+                or_mxcsr_flags(mut cpu, flags)
+                write_xmm_vex(mut cpu, d, Xmm.new(r, base.hi))
+            }
+            .Handled
+        }
+
+        // Masks & tests
+        .Vmovmskps => {
+            let .Some((dst, _)) = dst_gpr_bits(insn, false) else { return .Unimplemented }
+            let .Some((s, w)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            let v = read_vec_reg(cpu, s, w)
+            let n: u64 = if w.is_256() { 8u64 } else { 4u64 }
+            let mask: u64 = 0u64
+            for i in 0u64..n {
+                if (ymm_get_u32(v, i) & x86_x87_sse.F32_SIGN_MASK) != 0u32 {
+                    mask |= 1u64 << i
+                }
+            }
+            cpu.write_gpr(dst, mask)
+            .Handled
+        }
+        .Vmovmskpd => {
+            let .Some((dst, _)) = dst_gpr_bits(insn, false) else { return .Unimplemented }
+            let .Some((s, w)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            let v = read_vec_reg(cpu, s, w)
+            let n: u64 = if w.is_256() { 4u64 } else { 2u64 }
+            let mask: u64 = 0u64
+            for i in 0u64..n {
+                if (ymm_get_u64(v, i) & x86_x87_sse.F64_SIGN_MASK) != 0u64 {
+                    mask |= 1u64 << i
+                }
+            }
+            cpu.write_gpr(dst, mask)
+            .Handled
+        }
+        .Vtestps | .Vtestpd => {
+            let .Some((s1, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let b_opt = read_vec_op(cpu, insn, 1u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let sm = if mn == .Vtestps { 0x8000_0000_8000_0000u64 } else { 0x8000_0000_0000_0000u64 }
+            set_test_flags(mut cpu, read_vec_reg(cpu, s1, w), b, sm, sm, w.is_256())
+            .Handled
+        }
+
+        // FP gathers (VSIB)
+        .Vgatherdps => exec_gather(mut cpu, insn, 32u32, 32u32, cfg)
+        .Vgatherdpd => exec_gather(mut cpu, insn, 64u32, 32u32, cfg)
+        .Vgatherqps => exec_gather(mut cpu, insn, 32u32, 64u32, cfg)
+        .Vgatherqpd => exec_gather(mut cpu, insn, 64u32, 64u32, cfg)
+
+        _ => .Unimplemented
+    }
+}

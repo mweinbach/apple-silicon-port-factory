@@ -1,0 +1,344 @@
+/// BMI1, BMI2, LZCNT, POPCNT, and MOVBE scalar bit-manipulation semantics.
+///
+/// Follows the Intel SDM strictly for both 32-bit (zero-extending into 64-bit GPRs)
+/// and 64-bit widths (plus 16-bit for `tzcnt`, `lzcnt`, `popcnt`, and `movbe`):
+/// - `andn`, `bextr`, `blsi`, `blsmsk`, `blsr`: exact `CF`/`ZF`/`SF`/`OF` (including
+///   `blsi(0) -> CF=0`, `blsmsk(0) -> dst=ALL_ONES, ZF=0, CF=1`, `blsr(0) -> ZF=1, CF=1`).
+/// - `tzcnt`, `lzcnt`: on `0` input, `dst = width`, `CF = 1`, `ZF = 0`; otherwise
+///   `CF = 0`, `ZF = (dst == 0)`.
+/// - `popcnt`: `ZF = (src == 0)`, `CF = OF = SF = PF = 0` (`AF` is unmodeled in `Cpu`).
+/// - `bzhi`: the single flag-modifying BMI2 instruction (`index = src2[7:0]` unmasked;
+///   `CF = (index >= width)`, `ZF = (dst == 0)`, `SF = MSB(dst)`, `OF = 0`).
+/// - `mulx` (via `std.u64.mul_wide`), `pdep`, `pext`, `rorx`, `sarx`, `shrx`, `shlx`,
+///   and `movbe`: preserve all `RFLAGS`. When `mulx` encodes `dest_hi == dest_lo`, the
+///   low half is discarded (high half wins) per Intel SDM Vol. 2.
+namespace x86_avx
+
+/// Parallel bits deposit (`PDEP`): scatter contiguous low bits of `src` to set positions of `mask`.
+@overflow(wrap)
+pub fn bmi_pdep(src: u64, mask: u64) -> u64 {
+    let m = mask
+    let res: u64 = 0u64
+    let k: u64 = 0u64
+    while m != 0u64 {
+        let bit = m & (0u64 - m)
+        if ((src >> k) & 1u64) != 0u64 {
+            res |= bit
+        }
+        m &= m - 1u64
+        k += 1u64
+    }
+    res
+}
+
+/// Parallel bits extract (`PEXT`): gather bits of `src` at set positions of `mask` to contiguous low bits.
+@overflow(wrap)
+pub fn bmi_pext(src: u64, mask: u64) -> u64 {
+    let m = mask
+    let res: u64 = 0u64
+    let k: u64 = 0u64
+    while m != 0u64 {
+        let bit = m & (0u64 - m)
+        if (src & bit) != 0u64 {
+            res |= 1u64 << k
+        }
+        m &= m - 1u64
+        k += 1u64
+    }
+    res
+}
+
+/// Unsigned double-width multiply (`MULX`) returning `(hi, lo)` via `std.u64.mul_wide`.
+/// For `bits == 32`, inputs and both returned halves are masked to 32 bits.
+pub fn bmi_mulx(a: u64, b: u64, bits: u32) -> (u64, u64) {
+    let mask = width_mask(bits)
+    let w = std.u64.mul_wide(a & mask, b & mask)
+    if bits == 32u32 {
+        ((w.lo >> 32) & 0xFFFF_FFFFu64, w.lo & 0xFFFF_FFFFu64)
+    } else {
+        (w.hi, w.lo)
+    }
+}
+
+/// Bit field extract (`BEXTR`): extract `ctl[15:8]` bits starting at `ctl[7:0]` at width `bits` (`32`/`64`).
+pub fn bmi_bextr(src: u64, ctl: u64, bits: u32) -> u64 {
+    let mask = width_mask(bits)
+    let start = (ctl & 0xFFu64).to_u32()
+    let len = ((ctl >> 8) & 0xFFu64).to_u32()
+    if start >= bits || len == 0u32 {
+        return 0u64
+    }
+    let shifted = (src & mask) >> start.to_u64()
+    if len >= bits {
+        shifted & mask
+    } else {
+        shifted & ((1u64 << len.to_u64()) - 1u64)
+    }
+}
+
+/// Zero high bits starting at `index = ctl[7:0]` (`BZHI`). Returns `(result, cf)`.
+pub fn bmi_bzhi(src: u64, ctl: u64, bits: u32) -> (u64, bool) {
+    let mask = width_mask(bits)
+    let v = src & mask
+    let idx = (ctl & 0xFFu64).to_u32()
+    if idx >= bits {
+        (v, true)
+    } else {
+        (v & ((1u64 << idx.to_u64()) - 1u64), false)
+    }
+}
+
+priv fn dst_gpr_bits(insn: x86_ir.DecodedInsn, allow_16: bool) -> Option<(x86_ir.Reg, u32)> {
+    if insn.op_count < 2u8 { return .None }
+    let op0 = insn.op(0u8)
+    if op0.kind != .Reg || !op0.reg.is_gpr() { return .None }
+    let bits = op0.reg.bit_width().to_u32()
+    if bits == 32u32 || bits == 64u32 || (allow_16 && bits == 16u32) {
+        .Some((op0.reg, bits))
+    } else {
+        .None
+    }
+}
+
+priv fn req_gpr(insn: x86_ir.DecodedInsn, index: u8, bits: u32) -> Option<x86_ir.Reg> {
+    if index >= insn.op_count { return .None }
+    let op = insn.op(index)
+    if op.kind != .Reg || !op.reg.is_gpr() || op.reg.bit_width().to_u32() != bits {
+        return .None
+    }
+    .Some(op.reg)
+}
+
+priv fn byte_swap_width(v: u64, bits: u32) -> u64 {
+    match bits {
+        16u32 => v.to_u16().swap_bytes().to_u64()
+        32u32 => v.to_u32().swap_bytes().to_u64()
+        _ => v.swap_bytes()
+    }
+}
+
+@overflow(wrap)
+priv fn sar_width(v: u64, cnt: u64, bits: u32) -> u64 {
+    if cnt == 0u64 {
+        return v
+    }
+    if bits == 32u32 {
+        let d = v.to_u32()
+        let neg = (d & 0x8000_0000u32) != 0u32
+        let sh = cnt.to_u32()
+        let out = d >> sh
+        (if neg { out | (0xFFFF_FFFFu32 << (32u32 - sh)) } else { out }).to_u64()
+    } else {
+        let neg = (v & (1u64 << 63)) != 0u64
+        let out = v >> cnt
+        if neg { out | (std.u64.MAX << (64u64 - cnt)) } else { out }
+    }
+}
+
+@overflow(wrap)
+priv fn exec_bmi(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    cfg: AvxConfig,
+) -> AvxStepResult needs { port_guest_mem.GuestMemSys } {
+    let mn = insn.mnemonic
+    match mn {
+        .Andn => {
+            let .Some((dst, bits)) = dst_gpr_bits(insn, false) else { return .Unimplemented }
+            let .Some(s1) = req_gpr(insn, 1u8, bits) else { return .Unimplemented }
+            let s2_opt = read_gpr_or_mem(cpu, insn, 2u8, bits, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s2) = s2_opt else { return .Unimplemented }
+            let mask = width_mask(bits)
+            let res = ((std.u64.MAX ^ cpu.read_gpr(s1)) & s2) & mask
+            cpu.write_gpr(dst, res)
+            cpu.sf = (res & sign_bit_of(bits)) != 0u64
+            cpu.zf = res == 0u64
+            cpu.cf = false
+            cpu.of = false
+            .Handled
+        }
+        .Bextr => {
+            let .Some((dst, bits)) = dst_gpr_bits(insn, false) else { return .Unimplemented }
+            let s1_opt = read_gpr_or_mem(cpu, insn, 1u8, bits, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s1) = s1_opt else { return .Unimplemented }
+            let .Some(s2) = req_gpr(insn, 2u8, bits) else { return .Unimplemented }
+            let res = bmi_bextr(s1, cpu.read_gpr(s2), bits)
+            cpu.write_gpr(dst, res)
+            // Intel SDM: ZF = (dst == 0), CF = OF = 0; SF/PF/AF are undefined (cleared deterministically).
+            cpu.zf = res == 0u64
+            cpu.cf = false
+            cpu.of = false
+            cpu.sf = false
+            cpu.set_pf(false)
+            .Handled
+        }
+        .Blsi | .Blsmsk | .Blsr => {
+            let .Some((dst, bits)) = dst_gpr_bits(insn, false) else { return .Unimplemented }
+            let s_opt = read_gpr_or_mem(cpu, insn, 1u8, bits, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s_raw) = s_opt else { return .Unimplemented }
+            let mask = width_mask(bits)
+            let src = s_raw & mask
+            let res = match mn {
+                .Blsi => ((0u64 - src) & src) & mask
+                .Blsmsk => ((src - 1u64) ^ src) & mask
+                _ => ((src - 1u64) & src) & mask
+            }
+            cpu.write_gpr(dst, res)
+            cpu.sf = (res & sign_bit_of(bits)) != 0u64
+            cpu.of = false
+            match mn {
+                .Blsi => {
+                    cpu.zf = res == 0u64
+                    cpu.cf = src != 0u64
+                }
+                .Blsmsk => {
+                    cpu.zf = false
+                    cpu.cf = src == 0u64
+                }
+                _ => {
+                    cpu.zf = res == 0u64
+                    cpu.cf = src == 0u64
+                }
+            }
+            .Handled
+        }
+        .Tzcnt => {
+            let .Some((dst, bits)) = dst_gpr_bits(insn, true) else { return .Unimplemented }
+            let s_opt = read_gpr_or_mem(cpu, insn, 1u8, bits, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s_raw) = s_opt else { return .Unimplemented }
+            let src = s_raw & width_mask(bits)
+            let res = if src == 0u64 { bits.to_u64() } else { src.trailing_zeros() }
+            cpu.write_gpr(dst, res)
+            cpu.cf = src == 0u64
+            cpu.zf = res == 0u64
+            .Handled
+        }
+        .Lzcnt => {
+            let .Some((dst, bits)) = dst_gpr_bits(insn, true) else { return .Unimplemented }
+            let s_opt = read_gpr_or_mem(cpu, insn, 1u8, bits, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s_raw) = s_opt else { return .Unimplemented }
+            let src = s_raw & width_mask(bits)
+            let res = match bits {
+                16u32 => src.to_u16().leading_zeros().to_u64()
+                32u32 => src.to_u32().leading_zeros().to_u64()
+                _ => src.leading_zeros()
+            }
+            cpu.write_gpr(dst, res)
+            cpu.cf = src == 0u64
+            cpu.zf = res == 0u64
+            .Handled
+        }
+        .Popcnt => {
+            let .Some((dst, bits)) = dst_gpr_bits(insn, true) else { return .Unimplemented }
+            let s_opt = read_gpr_or_mem(cpu, insn, 1u8, bits, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s_raw) = s_opt else { return .Unimplemented }
+            let src = s_raw & width_mask(bits)
+            let res = src.popcount()
+            cpu.write_gpr(dst, res)
+            cpu.zf = src == 0u64
+            cpu.cf = false
+            cpu.of = false
+            cpu.sf = false
+            cpu.set_pf(false)
+            .Handled
+        }
+        .Movbe => {
+            if insn.op_count < 2u8 { return .Unimplemented }
+            let op0 = insn.op(0u8)
+            let op1 = insn.op(1u8)
+            if op0.kind == .Reg && op1.kind == .Mem && op0.reg.is_gpr() {
+                let bits = op0.reg.bit_width().to_u32()
+                if bits != 16u32 && bits != 32u32 && bits != 64u32 { return .Unimplemented }
+                let addr = avx_addr(cpu, insn, 1u8, next_ip, cfg)
+                let raw: u64 = match bits {
+                    16u32 => (mem_rd_u16(addr, cfg.tso) catch { f => return .Fault(f) }).to_u64()
+                    32u32 => (mem_rd_u32(addr, cfg.tso) catch { f => return .Fault(f) }).to_u64()
+                    _ => mem_rd_u64(addr, cfg.tso) catch { f => return .Fault(f) }
+                }
+                cpu.write_gpr(op0.reg, byte_swap_width(raw, bits))
+                .Handled
+            } else if op0.kind == .Mem && op1.kind == .Reg && op1.reg.is_gpr() {
+                let bits = op1.reg.bit_width().to_u32()
+                if bits != 16u32 && bits != 32u32 && bits != 64u32 { return .Unimplemented }
+                let swapped = byte_swap_width(cpu.read_gpr(op1.reg), bits)
+                let addr = avx_addr(cpu, insn, 0u8, next_ip, cfg)
+                match bits {
+                    16u32 => mem_wr_u16(addr, swapped.to_u16(), cfg.tso) catch { f => return .Fault(f) }
+                    32u32 => mem_wr_u32(addr, swapped.to_u32(), cfg.tso) catch { f => return .Fault(f) }
+                    _ => mem_wr_u64(addr, swapped, cfg.tso) catch { f => return .Fault(f) }
+                }
+                .Handled
+            } else {
+                .Unimplemented
+            }
+        }
+        .Bzhi => {
+            let .Some((dst, bits)) = dst_gpr_bits(insn, false) else { return .Unimplemented }
+            let s1_opt = read_gpr_or_mem(cpu, insn, 1u8, bits, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s1) = s1_opt else { return .Unimplemented }
+            let .Some(s2) = req_gpr(insn, 2u8, bits) else { return .Unimplemented }
+            let (res, cf) = bmi_bzhi(s1, cpu.read_gpr(s2), bits)
+            cpu.write_gpr(dst, res)
+            cpu.zf = res == 0u64
+            cpu.sf = (res & sign_bit_of(bits)) != 0u64
+            cpu.cf = cf
+            cpu.of = false
+            .Handled
+        }
+        .Mulx => {
+            let .Some((dst_hi, bits)) = dst_gpr_bits(insn, false) else { return .Unimplemented }
+            let .Some(dst_lo) = req_gpr(insn, 1u8, bits) else { return .Unimplemented }
+            let s2_opt = read_gpr_or_mem(cpu, insn, 2u8, bits, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s2) = s2_opt else { return .Unimplemented }
+            let rdx = cpu.gpr[x86_cpu.GPR_RDX]
+            let (hi, lo) = bmi_mulx(rdx, s2, bits)
+            // Write low half first so when `dst_hi == dst_lo`, the high half wins per Intel SDM.
+            cpu.write_gpr(dst_lo, lo)
+            cpu.write_gpr(dst_hi, hi)
+            .Handled
+        }
+        .Pdep | .Pext => {
+            let .Some((dst, bits)) = dst_gpr_bits(insn, false) else { return .Unimplemented }
+            let .Some(s1) = req_gpr(insn, 1u8, bits) else { return .Unimplemented }
+            let s2_opt = read_gpr_or_mem(cpu, insn, 2u8, bits, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s2) = s2_opt else { return .Unimplemented }
+            let mask = width_mask(bits)
+            let a = cpu.read_gpr(s1) & mask
+            let m = s2 & mask
+            let res = if mn == .Pdep { bmi_pdep(a, m) } else { bmi_pext(a, m) }
+            cpu.write_gpr(dst, res & mask)
+            .Handled
+        }
+        .Rorx => {
+            let .Some((dst, bits)) = dst_gpr_bits(insn, false) else { return .Unimplemented }
+            let s1_opt = read_gpr_or_mem(cpu, insn, 1u8, bits, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s1) = s1_opt else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 2u8) else { return .Unimplemented }
+            let res = if bits == 32u32 {
+                s1.to_u32().rotate_right((imm & 31u8).to_u32()).to_u64()
+            } else {
+                s1.rotate_right((imm & 63u8).to_u64())
+            }
+            cpu.write_gpr(dst, res)
+            .Handled
+        }
+        .Sarx | .Shrx | .Shlx => {
+            let .Some((dst, bits)) = dst_gpr_bits(insn, false) else { return .Unimplemented }
+            let s1_opt = read_gpr_or_mem(cpu, insn, 1u8, bits, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(s1) = s1_opt else { return .Unimplemented }
+            let .Some(s2) = req_gpr(insn, 2u8, bits) else { return .Unimplemented }
+            let mask = width_mask(bits)
+            let v = s1 & mask
+            let cnt = cpu.read_gpr(s2) & (bits - 1u32).to_u64()
+            let res = match mn {
+                .Shlx => (v << cnt) & mask
+                .Shrx => (v >> cnt) & mask
+                _ => sar_width(v, cnt, bits)
+            }
+            cpu.write_gpr(dst, res)
+            .Handled
+        }
+        _ => .Unimplemented
+    }
+}

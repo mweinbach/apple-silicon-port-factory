@@ -1,0 +1,852 @@
+/// `x86_avx`: architectural AVX/AVX2, true single-rounding FMA3, F16C, BMI1/BMI2,
+/// SSE4.2, AES-NI, and PCLMULQDQ execution semantics over `x86_ir.DecodedInsn`,
+/// `x86_cpu.Cpu` (which already stores 16x 128-bit `xmm` and `ymm_hi` lanes),
+/// `x86_x87_sse`, and `port_guest_mem.GuestMemSys`.
+///
+/// Spec-first invariants (Intel SDM):
+/// - Strict VEX-128 zero-upper rule: every VEX-128 write to `xmmN` zeroes `ymmN[255:128]`
+///   (updating `cpu.jx.ymm_dirty`); legacy non-VEX SSE4.2/AES-NI/PCLMULQDQ writes preserve
+///   `ymmN[255:128]`.
+/// - Strict VEX alignment rule: among VEX instructions, only `vmovaps`, `vmovapd`, and
+///   `vmovdqa` enforce 16-byte (`W128`) or 32-byte (`W256`) alignment (`#GP`); all VEX ALU,
+///   FMA, F16C, shuffle, broadcast, gather, and VEX crypto memory operands permit unaligned
+///   access via `port_guest_mem`'s `align 1` helpers. Legacy non-VEX 128-bit memory operands
+///   enforce 16-byte alignment when `cfg.check_alignment` is `true`.
+/// - Zero host `FPCR` mutation: floating-point arithmetic, FMA3, conversions, rounding, and
+///   comparisons run in exact integer/soft-float code honoring `MXCSR.RC`, `DAZ`, `FTZ`
+///   (tinyness before rounding, active when `UM = 1`), and sticky exception flags
+///   (`IE`/`DE`/`ZE`/`OE`/`UE`/`PE`).
+/// - Callers advance `cpu.rip` on `.Handled`; `.Fault` and `.Unimplemented` leave `cpu`
+///   unmodified.
+namespace x86_avx
+
+// -----------------------------------------------------------------------------
+// MXCSR exception flag & mask constants (Intel SDM Vol. 1 §10.2.3)
+// -----------------------------------------------------------------------------
+
+pub const MXCSR_IE: u32 = 1u32 << 0
+pub const MXCSR_DE: u32 = 1u32 << 1
+pub const MXCSR_ZE: u32 = 1u32 << 2
+pub const MXCSR_OE: u32 = 1u32 << 3
+pub const MXCSR_UE: u32 = 1u32 << 4
+pub const MXCSR_PE: u32 = 1u32 << 5
+pub const MXCSR_FLAGS_MASK: u32 = 0x003Fu32
+pub const MXCSR_UM: u32 = 1u32 << 11
+
+// -----------------------------------------------------------------------------
+// Vector width, Xmm / Ymm value types, and operation family classifier
+// -----------------------------------------------------------------------------
+
+/// Vector register/operation width for AVX/AVX2/FMA3/F16C instructions.
+@repr(u8)
+@derive(Copy, Eq, Hash, Show)
+pub enum VecWidth {
+    W128
+    W256
+}
+
+/// Return the architectural width of `w` in bytes (`16` or `32`).
+pub fn VecWidth.bytes(w: VecWidth) -> u64 {
+    match w {
+        .W128 => 16u64
+        .W256 => 32u64
+    }
+}
+
+/// Return `true` iff `w == .W256`.
+pub fn VecWidth.is_256(w: VecWidth) -> bool {
+    w == .W256
+}
+
+/// Little-endian 128-bit `XMM` vector (`lo` = bits `63:0`, `hi` = bits `127:64`).
+@derive(Copy, Eq, Hash, Show)
+pub struct Xmm {
+    pub lo: u64
+    pub hi: u64
+}
+
+pub fn Xmm.new(lo: u64, hi: u64) -> Xmm {
+    Xmm { lo, hi }
+}
+
+pub fn Xmm.zero() -> Xmm {
+    Xmm { lo: 0u64, hi: 0u64 }
+}
+
+pub fn Xmm.from_tuple(v: (u64, u64)) -> Xmm {
+    let (lo, hi) = v
+    Xmm { lo, hi }
+}
+
+pub fn Xmm.to_tuple(v: Xmm) -> (u64, u64) {
+    (v.lo, v.hi)
+}
+
+/// Little-endian 256-bit `YMM` vector (`w0` = `63:0`, `w1` = `127:64`, `w2` = `191:128`, `w3` = `255:192`).
+@derive(Copy, Eq, Hash, Show)
+pub struct Ymm {
+    pub w0: u64
+    pub w1: u64
+    pub w2: u64
+    pub w3: u64
+}
+
+pub fn Ymm.new(w0: u64, w1: u64, w2: u64, w3: u64) -> Ymm {
+    Ymm { w0, w1, w2, w3 }
+}
+
+pub fn Ymm.zero() -> Ymm {
+    Ymm { w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64 }
+}
+
+pub fn Ymm.from_xmm(lo: Xmm, hi: Xmm) -> Ymm {
+    Ymm { w0: lo.lo, w1: lo.hi, w2: hi.lo, w3: hi.hi }
+}
+
+pub fn Ymm.from_lo(lo: Xmm) -> Ymm {
+    Ymm { w0: lo.lo, w1: lo.hi, w2: 0u64, w3: 0u64 }
+}
+
+pub fn Ymm.lo_xmm(v: Ymm) -> Xmm {
+    Xmm { lo: v.w0, hi: v.w1 }
+}
+
+pub fn Ymm.hi_xmm(v: Ymm) -> Xmm {
+    Xmm { lo: v.w2, hi: v.w3 }
+}
+
+pub fn Ymm.from_tuple(v: (u64, u64, u64, u64)) -> Ymm {
+    let (w0, w1, w2, w3) = v
+    Ymm { w0, w1, w2, w3 }
+}
+
+pub fn Ymm.to_tuple(v: Ymm) -> (u64, u64, u64, u64) {
+    (v.w0, v.w1, v.w2, v.w3)
+}
+
+/// High-level semantic family handled by `x86_avx`.
+@repr(u8)
+@derive(Copy, Eq, Hash, Show)
+pub enum AvxOp {
+    /// `vzeroupper`, `vzeroall`.
+    State
+    /// BMI1 / BMI2 / scalar bit-manipulation (`andn`..`shlx`, `lzcnt`, `tzcnt`, `popcnt`, `movbe`).
+    Bmi
+    /// True single-rounding FMA3 (`vfmadd*`, `vfmsub*`, `vfnmadd*`, `vfnmsub*`, `vfmaddsub*`, `vfmsubadd*`).
+    Fma3
+    /// Half-precision conversions (`vcvtph2ps`, `vcvtps2ph`).
+    F16c
+    /// VEX vector moves, broadcasts, 128-bit lane insert/extract, permutes, blends, FP shuffles.
+    AvxShuffleMove
+    /// VEX packed/scalar FP arithmetic, bitwise, compare, approx, round, convert, mask, test, gather.
+    AvxFp
+    /// VEX packed integer arithmetic, multiply, bitwise, shift, compare, min/max, shuffle/pack, extend, mask, test, gather.
+    AvxInt
+    /// SSE4.2 (`crc32`, `pcmpgtq`, legacy & VEX `pcmp{e,i}str{i,m}`).
+    Sse42
+    /// AES-NI (`aes*` and VEX-128 `vaes*`).
+    AesNi
+    /// Carry-less multiply (`pclmulqdq` and VEX-128 `vpclmulqdq`).
+    Pclmul
+}
+
+/// Classify `mn` into its `AvxOp` family, or `.None` if `mn` is not handled by `x86_avx`.
+pub fn AvxOp.classify(mn: x86_ir.Mnemonic) -> Option<AvxOp> {
+    match mn {
+        .Vzeroupper | .Vzeroall => .Some(.State)
+
+        .Andn | .Bextr | .Blsi | .Blsmsk | .Blsr | .Tzcnt | .Lzcnt | .Popcnt | .Movbe
+        | .Bzhi | .Mulx | .Pdep | .Pext | .Rorx | .Sarx | .Shrx | .Shlx => .Some(.Bmi)
+
+        .Vfmadd132ss | .Vfmadd213ss | .Vfmadd231ss
+        | .Vfmadd132sd | .Vfmadd213sd | .Vfmadd231sd
+        | .Vfmadd132ps | .Vfmadd213ps | .Vfmadd231ps
+        | .Vfmadd132pd | .Vfmadd213pd | .Vfmadd231pd
+        | .Vfmsub132ss | .Vfmsub213ss | .Vfmsub231ss
+        | .Vfmsub132sd | .Vfmsub213sd | .Vfmsub231sd
+        | .Vfmsub132ps | .Vfmsub213ps | .Vfmsub231ps
+        | .Vfmsub132pd | .Vfmsub213pd | .Vfmsub231pd
+        | .Vfnmadd132ss | .Vfnmadd213ss | .Vfnmadd231ss
+        | .Vfnmadd132sd | .Vfnmadd213sd | .Vfnmadd231sd
+        | .Vfnmadd132ps | .Vfnmadd213ps | .Vfnmadd231ps
+        | .Vfnmadd132pd | .Vfnmadd213pd | .Vfnmadd231pd
+        | .Vfnmsub132ss | .Vfnmsub213ss | .Vfnmsub231ss
+        | .Vfnmsub132sd | .Vfnmsub213sd | .Vfnmsub231sd
+        | .Vfnmsub132ps | .Vfnmsub213ps | .Vfnmsub231ps
+        | .Vfnmsub132pd | .Vfnmsub213pd | .Vfnmsub231pd
+        | .Vfmaddsub132ps | .Vfmaddsub213ps | .Vfmaddsub231ps
+        | .Vfmaddsub132pd | .Vfmaddsub213pd | .Vfmaddsub231pd
+        | .Vfmsubadd132ps | .Vfmsubadd213ps | .Vfmsubadd231ps
+        | .Vfmsubadd132pd | .Vfmsubadd213pd | .Vfmsubadd231pd => .Some(.Fma3)
+
+        .Vcvtph2ps | .Vcvtps2ph => .Some(.F16c)
+
+        .Vmovaps | .Vmovapd | .Vmovups | .Vmovupd | .Vmovdqa | .Vmovdqu
+        | .Vbroadcastss | .Vbroadcastsd | .Vbroadcastf128 | .Vbroadcasti128
+        | .Vpbroadcastb | .Vpbroadcastw | .Vpbroadcastd | .Vpbroadcastq
+        | .Vinsertf128 | .Vextractf128 | .Vinserti128 | .Vextracti128
+        | .Vperm2f128 | .Vperm2i128 | .Vpermilps | .Vpermilpd
+        | .Vpermps | .Vpermpd | .Vpermd | .Vpermq
+        | .Vblendps | .Vblendpd | .Vblendvps | .Vblendvpd
+        | .Vpblendd | .Vpblendvb | .Vpblendw
+        | .Vshufps | .Vshufpd | .Vunpcklps | .Vunpckhps | .Vunpcklpd | .Vunpckhpd => .Some(.AvxShuffleMove)
+
+        .Vaddss | .Vaddsd | .Vaddps | .Vaddpd
+        | .Vsubss | .Vsubsd | .Vsubps | .Vsubpd
+        | .Vmulss | .Vmulsd | .Vmulps | .Vmulpd
+        | .Vdivss | .Vdivsd | .Vdivps | .Vdivpd
+        | .Vminss | .Vminsd | .Vminps | .Vminpd
+        | .Vmaxss | .Vmaxsd | .Vmaxps | .Vmaxpd
+        | .Vsqrtss | .Vsqrtsd | .Vsqrtps | .Vsqrtpd
+        | .Vandps | .Vandpd | .Vandnps | .Vandnpd
+        | .Vorps | .Vorpd | .Vxorps | .Vxorpd
+        | .Vcmpss | .Vcmpsd | .Vcmpps | .Vcmppd
+        | .Vrcpps | .Vrcpss | .Vrsqrtps | .Vrsqrtss
+        | .Vroundss | .Vroundsd | .Vroundps | .Vroundpd
+        | .Vcvtps2pd | .Vcvtpd2ps | .Vcvtss2sd | .Vcvtsd2ss
+        | .Vcvtdq2ps | .Vcvtdq2pd | .Vcvtps2dq | .Vcvttps2dq
+        | .Vcvtpd2dq | .Vcvttpd2dq | .Vcvtss2si | .Vcvttss2si
+        | .Vcvtsd2si | .Vcvttsd2si | .Vcvtsi2ss | .Vcvtsi2sd
+        | .Vmovmskps | .Vmovmskpd | .Vtestps | .Vtestpd
+        | .Vgatherdps | .Vgatherdpd | .Vgatherqps | .Vgatherqpd => .Some(.AvxFp)
+
+        .Vpaddb | .Vpaddw | .Vpaddd | .Vpaddq
+        | .Vpaddsb | .Vpaddsw | .Vpaddusb | .Vpaddusw
+        | .Vpsubb | .Vpsubw | .Vpsubd | .Vpsubq
+        | .Vpsubsb | .Vpsubsw | .Vpsubusb | .Vpsubusw
+        | .Vpmullw | .Vpmulhw | .Vpmulhuw | .Vpmulld
+        | .Vpmuludq | .Vpmuldq | .Vpmulhrsw | .Vpmaddwd | .Vpmaddubsw
+        | .Vpand | .Vpandn | .Vpor | .Vpxor
+        | .Vpsllw | .Vpslld | .Vpsllq | .Vpsrlw | .Vpsrld | .Vpsrlq
+        | .Vpsraw | .Vpsrad | .Vpsraq
+        | .Vpsllvd | .Vpsllvq | .Vpsrlvd | .Vpsrlvq | .Vpsravd | .Vpsravq
+        | .Vpslldq | .Vpsrldq
+        | .Vpcmpeqb | .Vpcmpeqw | .Vpcmpeqd | .Vpcmpeqq
+        | .Vpcmpgtb | .Vpcmpgtw | .Vpcmpgtd | .Vpcmpgtq
+        | .Vpminsb | .Vpminsw | .Vpminsd | .Vpminub | .Vpminuw | .Vpminud
+        | .Vpmaxsb | .Vpmaxsw | .Vpmaxsd | .Vpmaxub | .Vpmaxuw | .Vpmaxud
+        | .Vpabsb | .Vpabsw | .Vpabsd | .Vpavgb | .Vpavgw | .Vpsadbw
+        | .Vpshufb | .Vpshufd | .Vpshufhw | .Vpshuflw
+        | .Vpunpcklbw | .Vpunpcklwd | .Vpunpckldq | .Vpunpcklqdq
+        | .Vpunpckhbw | .Vpunpckhwd | .Vpunpckhdq | .Vpunpckhqdq
+        | .Vpacksswb | .Vpackuswb | .Vpackssdw | .Vpackusdw
+        | .Vpmovsxbw | .Vpmovsxbd | .Vpmovsxbq | .Vpmovsxwd | .Vpmovsxwq | .Vpmovsxdq
+        | .Vpmovzxbw | .Vpmovzxbd | .Vpmovzxbq | .Vpmovzxwd | .Vpmovzxwq | .Vpmovzxdq
+        | .Vpmovmskb | .Vptest
+        | .Vpgatherdd | .Vpgatherdq | .Vpgatherqd | .Vpgatherqq => .Some(.AvxInt)
+
+        .Crc32 | .Pcmpgtq
+        | .Pcmpestri | .Pcmpestri64 | .Pcmpestrm | .Pcmpestrm64 | .Pcmpistri | .Pcmpistrm
+        | .Vpcmpestri | .Vpcmpestri64 | .Vpcmpestrm | .Vpcmpestrm64 | .Vpcmpistri | .Vpcmpistrm => .Some(.Sse42)
+
+        .Aesenc | .Aesenclast | .Aesdec | .Aesdeclast | .Aesimc | .Aeskeygenassist
+        | .Vaesenc | .Vaesenclast | .Vaesdec | .Vaesdeclast | .Vaesimc | .Vaeskeygenassist => .Some(.AesNi)
+
+        .Pclmulqdq | .Vpclmulqdq => .Some(.Pclmul)
+
+        _ => .None
+    }
+}
+
+/// Return `true` iff `mn` is recognized by `x86_avx`.
+pub fn AvxOp.is_supported(mn: x86_ir.Mnemonic) -> bool {
+    AvxOp.classify(mn).is_some()
+}
+
+// -----------------------------------------------------------------------------
+// Cpu XMM / YMM accessors enforcing VEX zero-upper vs legacy SSE preservation
+// -----------------------------------------------------------------------------
+
+/// Read `XMM[idx]` (`idx < 16`) from `cpu`.
+pub fn read_xmm(cpu: x86_cpu.Cpu, idx: u8) -> Xmm {
+    Xmm.from_tuple(cpu.xmm_get(idx))
+}
+
+/// Write `XMM[idx]` preserving `YMM[idx][255:128]` (legacy non-VEX semantics).
+pub fn write_xmm_legacy(mut cpu: x86_cpu.Cpu, idx: u8, v: Xmm) {
+    cpu.write_vec(idx, .LegacySse, v.lo, v.hi, 0u64, 0u64)
+}
+
+/// Write `XMM[idx]` and zero `YMM[idx][255:128]` (strict VEX-128 semantics).
+pub fn write_xmm_vex(mut cpu: x86_cpu.Cpu, idx: u8, v: Xmm) {
+    cpu.write_vec(idx, .Vex128, v.lo, v.hi, 0u64, 0u64)
+}
+
+/// Read all 256 bits of `YMM[idx]` (`idx < 16`) from `cpu`.
+pub fn read_ymm(cpu: x86_cpu.Cpu, idx: u8) -> Ymm {
+    Ymm.from_tuple(cpu.ymm_get(idx))
+}
+
+/// Write all 256 bits of `YMM[idx]` (`idx < 16`) and update `cpu.jx.ymm_dirty`.
+pub fn write_ymm(mut cpu: x86_cpu.Cpu, idx: u8, v: Ymm) {
+    cpu.write_vec(idx, .Vex256, v.w0, v.w1, v.w2, v.w3)
+}
+
+/// Write `v` using VEX semantics for `width` (`W128` zeroes upper 128 bits; `W256` writes all 256).
+pub fn write_vec_vex(mut cpu: x86_cpu.Cpu, idx: u8, width: VecWidth, v: Ymm) {
+    match width {
+        .W128 => write_xmm_vex(mut cpu, idx, v.lo_xmm())
+        .W256 => write_ymm(mut cpu, idx, v)
+    }
+}
+
+/// Write `v` to `XMM[idx]`, zeroing `ymm_hi[idx]` iff `is_vex` is `true`.
+pub fn write_xmm_mode(mut cpu: x86_cpu.Cpu, idx: u8, v: Xmm, is_vex: bool) {
+    if is_vex {
+        write_xmm_vex(mut cpu, idx, v)
+    } else {
+        write_xmm_legacy(mut cpu, idx, v)
+    }
+}
+
+/// `VZEROUPPER`: zero bits `255:128` of `YMM0..YMM15`, preserving `XMM0..XMM15`.
+pub fn vzeroupper(mut cpu: x86_cpu.Cpu) {
+    cpu.ymm_hi_clear_all()
+}
+
+/// `VZEROALL`: zero all 256 bits of `YMM0..YMM15`.
+pub fn vzeroall(mut cpu: x86_cpu.Cpu) {
+    cpu.xmm = [0u64; 32]
+    cpu.ymm_hi_clear_all()
+}
+
+// -----------------------------------------------------------------------------
+// Fault, step result, and configuration types (matching `x86_x87_sse`)
+// -----------------------------------------------------------------------------
+
+/// Fault reason reported by `step_avx` and `step_avx_with`.
+@repr(u8)
+@derive(Copy, Eq, Hash, Show)
+pub enum AvxFault {
+    /// Aligned memory operand (`vmovaps`/`vmovapd`/`vmovdqa` or legacy 128-bit op) failed alignment (`#GP`).
+    Alignment
+    /// Guest memory operand resolved to address `0`.
+    NullAddress
+    /// Underlying `port_guest_mem` error other than `NullAddress`.
+    MemoryFault
+    /// Architectural `#UD` (e.g. `v(p)gather*` with aliasing `dest`/`vindex`/`mask` or invalid VSIB scale).
+    InvalidOpcode
+}
+
+/// Canonical alignment fault constant (`#GP`).
+pub const ALIGNMENT: AvxFault = .Alignment
+
+/// Outcome of executing a single decoded instruction through `x86_avx`.
+@derive(Copy, Eq, Hash, Show)
+pub enum AvxStepResult {
+    /// Instruction executed cleanly; caller should advance `cpu.rip` to `insn.next_ip()`.
+    Handled
+    /// Mnemonic or operand form (e.g. EVEX/AVX-512) is not handled by this module.
+    Unimplemented
+    /// Architectural fault occurred; `cpu` was left unmodified.
+    Fault(AvxFault)
+}
+
+/// Configuration for `step_avx_with` (mirrors `x86_x87_sse.SseConfig`).
+@derive(Copy, Eq, Hash, Show)
+pub struct AvxConfig {
+    /// Enforce 16/32-byte alignment on `vmovaps`/`vmovapd`/`vmovdqa` and 16-byte alignment
+    /// on legacy non-VEX 128-bit memory operands (defaults to `true` per Intel SDM).
+    pub check_alignment: bool
+    /// Enforce x86-TSO acquire/release ordering on guest memory accesses.
+    pub tso: bool
+    /// Optional guest `GS` segment base override (falls back to `cpu.jx.teb` when `0`).
+    pub gs_base: u64
+    /// Optional guest `FS` segment base override.
+    pub fs_base: u64
+}
+
+pub fn AvxConfig.default() -> AvxConfig {
+    AvxConfig {
+        check_alignment: true
+        tso: true
+        gs_base: 0u64
+        fs_base: 0u64
+    }
+}
+
+pub fn AvxConfig.with_alignment(cfg: AvxConfig, enabled: bool) -> AvxConfig {
+    AvxConfig {
+        check_alignment: enabled
+        tso: cfg.tso
+        gs_base: cfg.gs_base
+        fs_base: cfg.fs_base
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Top-level dispatch entrypoints
+// -----------------------------------------------------------------------------
+
+/// Execute a single decoded instruction with strict Intel SDM alignment (`AvxConfig.default()`).
+pub fn step_avx(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+) -> AvxStepResult needs { port_guest_mem.GuestMemSys } {
+    step_avx_with(mut cpu, insn, AvxConfig.default())
+}
+
+/// Execute a single decoded instruction with explicit `cfg`.
+pub fn step_avx_with(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    cfg: AvxConfig,
+) -> AvxStepResult needs { port_guest_mem.GuestMemSys } {
+    if !insn.mnemonic.is_valid() || insn.is_evex() {
+        return .Unimplemented
+    }
+    let .Some(family) = AvxOp.classify(insn.mnemonic) else {
+        return .Unimplemented
+    }
+    let next_ip = insn.next_ip()
+    match family {
+        .State => {
+            if insn.mnemonic == .Vzeroupper {
+                vzeroupper(mut cpu)
+            } else {
+                vzeroall(mut cpu)
+            }
+            .Handled
+        }
+        .Bmi => exec_bmi(mut cpu, insn, next_ip, cfg)
+        .Fma3 | .F16c => exec_fma_f16c(mut cpu, insn, next_ip, cfg)
+        .AvxShuffleMove | .AvxFp => exec_avx_fp(mut cpu, insn, next_ip, cfg)
+        .AvxInt | .Sse42 => exec_avx_int(mut cpu, insn, next_ip, cfg)
+        .AesNi | .Pclmul => exec_aes_clmul(mut cpu, insn, next_ip, cfg)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Shared internal guest-memory, operand, MXCSR, and lane helpers
+// -----------------------------------------------------------------------------
+
+priv fn map_mem_err(e: port_guest_mem.MemError) -> AvxFault {
+    match e {
+        .NullAddress => .NullAddress
+        _ => .MemoryFault
+    }
+}
+
+priv fn avx_addr(cpu: x86_cpu.Cpu, insn: x86_ir.DecodedInsn, index: u8, next_ip: u64, cfg: AvxConfig) -> u64 {
+    x86_x87_sse.default_eff_addr(cpu, insn.op(index).mem, insn.addr_size_bits, next_ip, cfg.gs_base, cfg.fs_base)
+}
+
+priv fn or_mxcsr_flags(mut cpu: x86_cpu.Cpu, flags: u32) {
+    let f = flags & MXCSR_FLAGS_MASK
+    if f != 0u32 {
+        cpu.set_mxcsr(cpu.mxcsr() | f)
+    }
+}
+
+priv fn mxcsr_um(mxcsr: u32) -> bool {
+    (mxcsr & MXCSR_UM) != 0u32
+}
+
+priv fn mem_rd_u8(addr: u64, tso: bool) -> u8 needs { port_guest_mem.GuestMemSys } fails { AvxFault } {
+    if tso {
+        port_guest_mem.atomic_load_u8(addr, .Acquire) catch { e => fail map_mem_err(e) }
+    } else {
+        port_guest_mem.rd_u8(addr) catch { e => fail map_mem_err(e) }
+    }
+}
+
+priv fn mem_rd_u16(addr: u64, tso: bool) -> u16 needs { port_guest_mem.GuestMemSys } fails { AvxFault } {
+    if tso && (addr & 1u64) == 0u64 {
+        port_guest_mem.atomic_load_u16(addr, .Acquire) catch { e => fail map_mem_err(e) }
+    } else {
+        let v = port_guest_mem.rd_u16(addr) catch { e => fail map_mem_err(e) }
+        if tso { port_guest_mem.fence(.Acquire) }
+        v
+    }
+}
+
+priv fn mem_rd_u32(addr: u64, tso: bool) -> u32 needs { port_guest_mem.GuestMemSys } fails { AvxFault } {
+    if tso && (addr & 3u64) == 0u64 {
+        port_guest_mem.atomic_load_u32(addr, .Acquire) catch { e => fail map_mem_err(e) }
+    } else {
+        let v = port_guest_mem.rd_u32(addr) catch { e => fail map_mem_err(e) }
+        if tso { port_guest_mem.fence(.Acquire) }
+        v
+    }
+}
+
+priv fn mem_rd_u64(addr: u64, tso: bool) -> u64 needs { port_guest_mem.GuestMemSys } fails { AvxFault } {
+    if tso && (addr & 7u64) == 0u64 {
+        port_guest_mem.atomic_load_u64(addr, .Acquire) catch { e => fail map_mem_err(e) }
+    } else {
+        let v = port_guest_mem.rd_u64(addr) catch { e => fail map_mem_err(e) }
+        if tso { port_guest_mem.fence(.Acquire) }
+        v
+    }
+}
+
+priv fn mem_rd_xmm(
+    addr: u64,
+    require_align: bool,
+    cfg: AvxConfig,
+) -> Xmm needs { port_guest_mem.GuestMemSys } fails { AvxFault } {
+    if require_align && cfg.check_alignment && (addr & 15u64) != 0u64 {
+        fail .Alignment
+    }
+    let w = port_guest_mem.rd_u128(addr) catch { e => fail map_mem_err(e) }
+    if cfg.tso { port_guest_mem.fence(.Acquire) }
+    Xmm.new(w.lo, w.hi)
+}
+
+@overflow(wrap)
+priv fn mem_rd_vec(
+    addr: u64,
+    width: VecWidth,
+    require_align: bool,
+    cfg: AvxConfig,
+) -> Ymm needs { port_guest_mem.GuestMemSys } fails { AvxFault } {
+    let align_mask = width.bytes() - 1u64
+    if require_align && cfg.check_alignment && (addr & align_mask) != 0u64 {
+        fail .Alignment
+    }
+    let lo = port_guest_mem.rd_u128(addr) catch { e => fail map_mem_err(e) }
+    if !width.is_256() {
+        if cfg.tso { port_guest_mem.fence(.Acquire) }
+        return Ymm.new(lo.lo, lo.hi, 0u64, 0u64)
+    }
+    let hi_addr = addr + 16u64
+    let hi = port_guest_mem.rd_u128(hi_addr) catch { e => fail map_mem_err(e) }
+    if cfg.tso { port_guest_mem.fence(.Acquire) }
+    Ymm.new(lo.lo, lo.hi, hi.lo, hi.hi)
+}
+
+priv fn mem_wr_u16(addr: u64, v: u16, tso: bool) needs { port_guest_mem.GuestMemSys } fails { AvxFault } {
+    if tso && (addr & 1u64) == 0u64 {
+        port_guest_mem.atomic_store_u16(addr, v, .Release) catch { e => fail map_mem_err(e) }
+    } else {
+        if tso { port_guest_mem.fence(.Release) }
+        port_guest_mem.wr_u16(addr, v) catch { e => fail map_mem_err(e) }
+    }
+}
+
+priv fn mem_wr_u32(addr: u64, v: u32, tso: bool) needs { port_guest_mem.GuestMemSys } fails { AvxFault } {
+    if tso && (addr & 3u64) == 0u64 {
+        port_guest_mem.atomic_store_u32(addr, v, .Release) catch { e => fail map_mem_err(e) }
+    } else {
+        if tso { port_guest_mem.fence(.Release) }
+        port_guest_mem.wr_u32(addr, v) catch { e => fail map_mem_err(e) }
+    }
+}
+
+priv fn mem_wr_u64(addr: u64, v: u64, tso: bool) needs { port_guest_mem.GuestMemSys } fails { AvxFault } {
+    if tso && (addr & 7u64) == 0u64 {
+        port_guest_mem.atomic_store_u64(addr, v, .Release) catch { e => fail map_mem_err(e) }
+    } else {
+        if tso { port_guest_mem.fence(.Release) }
+        port_guest_mem.wr_u64(addr, v) catch { e => fail map_mem_err(e) }
+    }
+}
+
+@overflow(wrap)
+priv fn mem_wr_vec(
+    addr: u64,
+    width: VecWidth,
+    v: Ymm,
+    require_align: bool,
+    cfg: AvxConfig,
+) needs { port_guest_mem.GuestMemSys } fails { AvxFault } {
+    let align_mask = width.bytes() - 1u64
+    if require_align && cfg.check_alignment && (addr & align_mask) != 0u64 {
+        fail .Alignment
+    }
+    if addr == 0u64 || (width.is_256() && (addr + 16u64) == 0u64) {
+        fail .NullAddress
+    }
+    if cfg.tso { port_guest_mem.fence(.Release) }
+    port_guest_mem.wr_u128(addr, port_guest_mem.U128.new(v.w0, v.w1)) catch { e => fail map_mem_err(e) }
+    if width.is_256() {
+        port_guest_mem.wr_u128(addr + 16u64, port_guest_mem.U128.new(v.w2, v.w3)) catch { e => fail map_mem_err(e) }
+    }
+}
+
+priv fn xmm16_idx(r: x86_ir.Reg) -> Option<u8> {
+    if !r.is_xmm() { return .None }
+    let idx = r.index()
+    if idx >= 16u8 { .None } else { .Some(idx) }
+}
+
+priv fn ymm16_idx(r: x86_ir.Reg) -> Option<u8> {
+    if !r.is_ymm() { return .None }
+    let idx = r.index()
+    if idx >= 16u8 { .None } else { .Some(idx) }
+}
+
+priv fn vec16_info(r: x86_ir.Reg) -> Option<(u8, VecWidth)> {
+    if r.is_xmm() {
+        let idx = r.index()
+        if idx < 16u8 { .Some((idx, .W128)) } else { .None }
+    } else if r.is_ymm() {
+        let idx = r.index()
+        if idx < 16u8 { .Some((idx, .W256)) } else { .None }
+    } else {
+        .None
+    }
+}
+
+priv fn reg_vec_op(insn: x86_ir.DecodedInsn, index: u8) -> Option<(u8, VecWidth)> {
+    if index >= insn.op_count { return .None }
+    let op = insn.op(index)
+    if op.kind != .Reg { return .None }
+    vec16_info(op.reg)
+}
+
+priv fn reg_xmm_op(insn: x86_ir.DecodedInsn, index: u8) -> Option<u8> {
+    if index >= insn.op_count { return .None }
+    let op = insn.op(index)
+    if op.kind != .Reg { return .None }
+    xmm16_idx(op.reg)
+}
+
+priv fn reg_ymm_op(insn: x86_ir.DecodedInsn, index: u8) -> Option<u8> {
+    if index >= insn.op_count { return .None }
+    let op = insn.op(index)
+    if op.kind != .Reg { return .None }
+    ymm16_idx(op.reg)
+}
+
+priv fn read_imm8(insn: x86_ir.DecodedInsn, index: u8) -> Option<u8> {
+    if index >= insn.op_count { return .None }
+    let op = insn.op(index)
+    if op.kind != .Imm { return .None }
+    .Some(op.imm.to_u8())
+}
+
+priv fn read_vec_reg(cpu: x86_cpu.Cpu, idx: u8, width: VecWidth) -> Ymm {
+    match width {
+        .W128 => Ymm.from_lo(read_xmm(cpu, idx))
+        .W256 => read_ymm(cpu, idx)
+    }
+}
+
+priv fn read_vec_op(
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    index: u8,
+    width: VecWidth,
+    require_align: bool,
+    next_ip: u64,
+    cfg: AvxConfig,
+) -> Option<Ymm> needs { port_guest_mem.GuestMemSys } fails { AvxFault } {
+    if index >= insn.op_count { return .None }
+    let op = insn.op(index)
+    match op.kind {
+        .Reg => {
+            let .Some((s, sw)) = vec16_info(op.reg) else { return .None }
+            if sw != width { return .None }
+            .Some(read_vec_reg(cpu, s, width))
+        }
+        .Mem => {
+            let addr = avx_addr(cpu, insn, index, next_ip, cfg)
+            .Some(mem_rd_vec(addr, width, require_align, cfg)?)
+        }
+        _ => .None
+    }
+}
+
+priv fn read_xmm_or_mem(
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    index: u8,
+    require_align: bool,
+    next_ip: u64,
+    cfg: AvxConfig,
+) -> Option<Xmm> needs { port_guest_mem.GuestMemSys } fails { AvxFault } {
+    if index >= insn.op_count { return .None }
+    let op = insn.op(index)
+    match op.kind {
+        .Reg => {
+            let .Some(s) = xmm16_idx(op.reg) else { return .None }
+            .Some(read_xmm(cpu, s))
+        }
+        .Mem => {
+            let addr = avx_addr(cpu, insn, index, next_ip, cfg)
+            .Some(mem_rd_xmm(addr, require_align, cfg)?)
+        }
+        _ => .None
+    }
+}
+
+priv fn read_xmm_or_mem64(
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    index: u8,
+    next_ip: u64,
+    cfg: AvxConfig,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } fails { AvxFault } {
+    if index >= insn.op_count { return .None }
+    let op = insn.op(index)
+    match op.kind {
+        .Reg => {
+            let .Some(s) = xmm16_idx(op.reg) else { return .None }
+            .Some(read_xmm(cpu, s).lo)
+        }
+        .Mem => {
+            let addr = avx_addr(cpu, insn, index, next_ip, cfg)
+            .Some(mem_rd_u64(addr, cfg.tso)?)
+        }
+        _ => .None
+    }
+}
+
+priv fn read_xmm_or_mem32(
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    index: u8,
+    next_ip: u64,
+    cfg: AvxConfig,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys } fails { AvxFault } {
+    if index >= insn.op_count { return .None }
+    let op = insn.op(index)
+    match op.kind {
+        .Reg => {
+            let .Some(s) = xmm16_idx(op.reg) else { return .None }
+            .Some(read_xmm(cpu, s).lo.to_u32())
+        }
+        .Mem => {
+            let addr = avx_addr(cpu, insn, index, next_ip, cfg)
+            .Some(mem_rd_u32(addr, cfg.tso)?)
+        }
+        _ => .None
+    }
+}
+
+priv fn read_xmm_or_mem16(
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    index: u8,
+    next_ip: u64,
+    cfg: AvxConfig,
+) -> Option<u16> needs { port_guest_mem.GuestMemSys } fails { AvxFault } {
+    if index >= insn.op_count { return .None }
+    let op = insn.op(index)
+    match op.kind {
+        .Reg => {
+            let .Some(s) = xmm16_idx(op.reg) else { return .None }
+            .Some(read_xmm(cpu, s).lo.to_u16())
+        }
+        .Mem => {
+            let addr = avx_addr(cpu, insn, index, next_ip, cfg)
+            .Some(mem_rd_u16(addr, cfg.tso)?)
+        }
+        _ => .None
+    }
+}
+
+priv fn read_xmm_or_mem8(
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    index: u8,
+    next_ip: u64,
+    cfg: AvxConfig,
+) -> Option<u8> needs { port_guest_mem.GuestMemSys } fails { AvxFault } {
+    if index >= insn.op_count { return .None }
+    let op = insn.op(index)
+    match op.kind {
+        .Reg => {
+            let .Some(s) = xmm16_idx(op.reg) else { return .None }
+            .Some(read_xmm(cpu, s).lo.to_u8())
+        }
+        .Mem => {
+            let addr = avx_addr(cpu, insn, index, next_ip, cfg)
+            .Some(mem_rd_u8(addr, cfg.tso)?)
+        }
+        _ => .None
+    }
+}
+
+priv fn read_gpr_or_mem(
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    index: u8,
+    bits: u32,
+    next_ip: u64,
+    cfg: AvxConfig,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } fails { AvxFault } {
+    if index >= insn.op_count { return .None }
+    let op = insn.op(index)
+    match op.kind {
+        .Reg => {
+            if !op.reg.is_gpr() || op.reg.bit_width().to_u32() != bits { return .None }
+            .Some(cpu.read_gpr(op.reg))
+        }
+        .Mem => {
+            let addr = avx_addr(cpu, insn, index, next_ip, cfg)
+            match bits {
+                8u32 => .Some((mem_rd_u8(addr, cfg.tso)?).to_u64())
+                16u32 => .Some((mem_rd_u16(addr, cfg.tso)?).to_u64())
+                32u32 => .Some((mem_rd_u32(addr, cfg.tso)?).to_u64())
+                64u32 => .Some(mem_rd_u64(addr, cfg.tso)?)
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn width_mask(bits: u32) -> u64 {
+    if bits >= 64u32 { std.u64.MAX } else { (1u64 << bits.to_u64()) - 1u64 }
+}
+
+priv fn sign_bit_of(bits: u32) -> u64 {
+    1u64 << (bits - 1u32).to_u64()
+}
+
+// -----------------------------------------------------------------------------
+// Shared 128-bit lane extraction & packing helpers
+// -----------------------------------------------------------------------------
+
+priv fn xmm_get_u8(v: Xmm, i: u64) -> u8 {
+    let w = if i < 8u64 { v.lo } else { v.hi }
+    ((w >> ((i & 7u64) * 8u64)) & 0xFFu64).to_u8()
+}
+
+priv fn xmm_set_u8(v: Xmm, i: u64, b: u8) -> Xmm {
+    let sh = (i & 7u64) * 8u64
+    let mask = std.u64.MAX ^ (0xFFu64 << sh)
+    let bits = b.to_u64() << sh
+    if i < 8u64 { Xmm.new((v.lo & mask) | bits, v.hi) } else { Xmm.new(v.lo, (v.hi & mask) | bits) }
+}
+
+priv fn xmm_get_u16(v: Xmm, i: u64) -> u16 {
+    let w = if i < 4u64 { v.lo } else { v.hi }
+    ((w >> ((i & 3u64) * 16u64)) & 0xFFFFu64).to_u16()
+}
+
+priv fn xmm_set_u16(v: Xmm, i: u64, x: u16) -> Xmm {
+    let sh = (i & 3u64) * 16u64
+    let mask = std.u64.MAX ^ (0xFFFFu64 << sh)
+    let bits = x.to_u64() << sh
+    if i < 4u64 { Xmm.new((v.lo & mask) | bits, v.hi) } else { Xmm.new(v.lo, (v.hi & mask) | bits) }
+}
+
+priv fn xmm_get_u32(v: Xmm, i: u64) -> u32 {
+    let w = if i < 2u64 { v.lo } else { v.hi }
+    ((w >> ((i & 1u64) * 32u64)) & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn xmm_set_u32(v: Xmm, i: u64, x: u32) -> Xmm {
+    let sh = (i & 1u64) * 32u64
+    let mask = std.u64.MAX ^ (0xFFFF_FFFFu64 << sh)
+    let bits = x.to_u64() << sh
+    if i < 2u64 { Xmm.new((v.lo & mask) | bits, v.hi) } else { Xmm.new(v.lo, (v.hi & mask) | bits) }
+}
+
+priv fn xmm_pack_u32x4(l0: u32, l1: u32, l2: u32, l3: u32) -> Xmm {
+    Xmm.new(
+        l0.to_u64() | (l1.to_u64() << 32),
+        l2.to_u64() | (l3.to_u64() << 32),
+    )
+}
+
+priv fn xmm_get_u64(v: Xmm, i: u64) -> u64 {
+    if (i & 1u64) == 0u64 { v.lo } else { v.hi }
+}
+
+priv fn xmm_set_u64(v: Xmm, i: u64, x: u64) -> Xmm {
+    if (i & 1u64) == 0u64 { Xmm.new(x, v.hi) } else { Xmm.new(v.lo, x) }
+}
