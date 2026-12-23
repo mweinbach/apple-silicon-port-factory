@@ -1,0 +1,1126 @@
+/// Format detection, unified request/response types, sealed cache-key
+/// derivation, producer provenance, and capability reporting for `shader_hub`.
+namespace shader_hub
+
+/// Monotonic schema version mixed into sealed `shader_hub` cache keys.
+pub const HUB_API_VERSION: u32 = 1u32
+
+/// Domain separator for non-SM1-3 sealed `shader_hub` cache keys.
+priv const HUB_CACHE_KEY_DOMAIN: str = "port-factory/shader-hub/v1"
+
+/// Reflection JSON marker persisted alongside `ShaderProducer.Msl` entries so
+/// `Producer.SpirvMsl` stays strictly distinguishable from `PassthroughMsl`
+/// without falsely tagging it as a foreign translator.
+pub const SPIRV_MSL_REFLECTION_TAG: str = "{\"shader_hub_producer\":\"spirv-msl\"}"
+
+/// Reflection JSON marker persisted alongside `ShaderProducer.Msl` entries for
+/// explicitly tagged passthrough MSL source inputs.
+pub const PASSTHROUGH_MSL_REFLECTION_TAG: str = "{\"shader_hub_producer\":\"msl\"}"
+
+priv const SPIRV_MAGIC_LE: u32 = 0x0723_0203u32
+priv const SPIRV_MAGIC_BE: u32 = 0x0302_2307u32
+
+// ---------------------------------------------------------------------------
+// Input format detection
+// ---------------------------------------------------------------------------
+
+/// Shader input container or source format recognized by `shader_hub`.
+/// Recognition alone does not imply translation or compilation support.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ShaderInputFormat {
+    Sm13
+    DxbcSm45
+    DxilSm6
+    Spirv
+    Mtlb
+    MslSource
+    Wgsl
+    Unknown
+}
+
+/// Canonical lowercase identifier for `fmt`.
+pub fn ShaderInputFormat.as_str(fmt: ShaderInputFormat) -> str {
+    match fmt {
+        .Sm13 => "sm13"
+        .DxbcSm45 => "dxbc-sm45"
+        .DxilSm6 => "dxil-sm6"
+        .Spirv => "spirv"
+        .Mtlb => "mtlb"
+        .MslSource => "msl"
+        .Wgsl => "wgsl"
+        .Unknown => "unknown"
+    }
+}
+
+/// Map `fmt` to the canonical `shader_types.ShaderFormatId` used by
+/// `shader_cache.SHADER_FORMAT_CATALOG`.
+pub fn ShaderInputFormat.to_format_id(fmt: ShaderInputFormat) -> shader_types.ShaderFormatId {
+    match fmt {
+        .Sm13 => .D3dTokensSm1_3
+        .DxbcSm45 => .DxbcFxcSm4_5
+        .DxilSm6 => .DxbcDxilSm6
+        .Spirv => .VulkanSpirvBinary
+        .Mtlb => .MetalMetallib
+        .MslSource => .MetalMslSource
+        .Wgsl => .WgslSource
+        .Unknown => .Unknown
+    }
+}
+
+/// Project a canonical `shader_types.ShaderFormatId` onto `ShaderInputFormat`.
+pub fn ShaderInputFormat.from_format_id(id: shader_types.ShaderFormatId) -> ShaderInputFormat {
+    match id {
+        .D3dTokensSm1_3 => .Sm13
+        .DxbcFxcSm4_5 => .DxbcSm45
+        .DxbcDxilSm6 => .DxilSm6
+        .VulkanSpirvBinary => .Spirv
+        .MetalMetallib => .Mtlb
+        .MetalMslSource => .MslSource
+        .WgslSource => .Wgsl
+        _ => .Unknown
+    }
+}
+
+/// Return the matching `shader_cache.ShaderFormatSpec` from `SHADER_FORMAT_CATALOG`.
+pub fn ShaderInputFormat.catalog_spec(fmt: ShaderInputFormat) -> shader_cache.ShaderFormatSpec {
+    shader_cache.format_spec(fmt.to_format_id())
+}
+
+/// Return the default `Producer` for `fmt`, or `.None` when `fmt` is unsupported.
+pub fn ShaderInputFormat.default_producer(fmt: ShaderInputFormat) -> Option<Producer> {
+    match fmt {
+        .Sm13 => .Some(.NativeSm13)
+        .DxbcSm45 => .Some(.NativeDxbc)
+        .DxilSm6 => .Some(.NativeDxil)
+        .Spirv => .Some(.SpirvMsl)
+        .MslSource => .Some(.PassthroughMsl)
+        .Mtlb => .Some(.PassthroughMtlb)
+        .Wgsl | .Unknown => .None
+    }
+}
+
+/// True when `fmt` can be passed to `translate`.
+pub fn ShaderInputFormat.can_translate(fmt: ShaderInputFormat) -> bool {
+    fmt is .Sm13 | .DxbcSm45 | .DxilSm6 | .Spirv | .MslSource
+}
+
+/// True when `fmt` can be passed to `compile_to_metallib`.
+pub fn ShaderInputFormat.can_compile(fmt: ShaderInputFormat) -> bool {
+    fmt.can_translate() || fmt == .Mtlb
+}
+
+/// Return all canonical `SHADER_FORMAT_CATALOG` entries from `shader_cache`.
+pub fn format_catalog() -> Vec<shader_cache.ShaderFormatSpec> {
+    shader_cache.shader_format_catalog()
+}
+
+priv fn has_valid_spirv_header(bytes: [u8]) -> bool {
+    if bytes.len() < 20u64 || (bytes.len() & 3u64) != 0u64 {
+        return false
+    }
+    let w0 = (try port_bytes.read_u32_le(bytes, 0)).ok() ?? 0u32
+    let is_le = w0 == SPIRV_MAGIC_LE
+    if !is_le && w0 != SPIRV_MAGIC_BE {
+        return false
+    }
+    let version = if is_le {
+        (try port_bytes.read_u32_le(bytes, 4)).ok() ?? 1u32
+    } else {
+        (try port_bytes.read_u32_be(bytes, 4)).ok() ?? 1u32
+    }
+    let schema = if is_le {
+        (try port_bytes.read_u32_le(bytes, 16)).ok() ?? 1u32
+    } else {
+        (try port_bytes.read_u32_be(bytes, 16)).ok() ?? 1u32
+    }
+    let major = (version >> 16) & 0xFFu32
+    (version & 0xFF00_00FFu32) == 0u32 && major >= 1u32 && schema == 0u32
+}
+
+/// Deterministically classify raw shader bytes by magic bytes and DXBC chunk tags.
+///
+/// - `MTLB` magic at offset 0 -> `Mtlb`.
+/// - Valid `DXBC` container containing `DXIL` or `ILDB` -> `DxilSm6`.
+/// - Valid `DXBC` container containing `SHEX` or `SHDR` -> `DxbcSm45`.
+/// - Aligned 20+ byte `0x07230203` (LE) / `0x03022307` (BE) header -> `Spirv`.
+/// - Aligned 4+ byte `0xFFFE`/`0xFFFF` SM 1-3 version token -> `Sm13`.
+/// - UTF-8 WGSL source (via `shader_cache.detect_shader_format`) -> `Wgsl`.
+/// - Raw MSL source is NOT sniffed implicitly; pass `req.format = .Some(.MslSource)`
+///   or `ShaderRequest.msl(...)` to tag raw MSL text explicitly.
+/// - Empty, truncated, corrupt, or unrecognized inputs return `Unknown`.
+pub fn detect_format(bytes: [u8]) -> ShaderInputFormat {
+    if bytes.len() < 4u64 {
+        return .Unknown
+    }
+
+    // 1. Compiled Apple `.metallib` (`MTLB`).
+    if shader_types.slice_eq(bytes[0..4], b"MTLB") {
+        return .Mtlb
+    }
+
+    // 2. DirectX `DXBC` container: distinguish `DXIL`/`ILDB` from `SHDR`/`SHEX`.
+    if dxbc_core.Container.is_container(bytes) {
+        if (try dxbc_core.Container.parse(bytes)) is .Ok(c) {
+            if c.part(dxbc_core.FOURCC_DXIL).is_some()
+                || c.part(shader_tools.FOURCC_ILDB).is_some()
+            {
+                return .DxilSm6
+            }
+            if c.part(dxbc_core.FOURCC_SHEX).is_some()
+                || c.part(dxbc_core.FOURCC_SHDR).is_some()
+            {
+                return .DxbcSm45
+            }
+        }
+        return .Unknown
+    }
+
+    // 3. SPIR-V binary module (`0x07230203` LE / `0x03022307` BE).
+    if has_valid_spirv_header(bytes) {
+        return .Spirv
+    }
+
+    // 4. Direct3D 8/9 SM 1-3 token stream (`0xFFFE` VS / `0xFFFF` PS, 4-byte aligned).
+    if (bytes.len() & 3u64) == 0u64 && shader_types.sm13_detect(bytes).is_some() {
+        return .Sm13
+    }
+
+    // 5. Recognize WGSL UTF-8 text honestly so callers get `UnsupportedFormat(.Wgsl)`.
+    //    Raw untagged MSL text intentionally stays `.Unknown` until explicitly tagged.
+    if shader_cache.detect_shader_format(.None, bytes) == .WgslSource {
+        return .Wgsl
+    }
+
+    .Unknown
+}
+
+/// Resolve the effective input format, honoring an explicit override when present.
+pub fn resolve_format(
+    bytes: [u8],
+    explicit: Option<ShaderInputFormat>,
+) -> ShaderInputFormat {
+    match explicit {
+        .Some(fmt) => fmt
+        .None => detect_format(bytes)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Producer provenance
+// ---------------------------------------------------------------------------
+
+/// Translation or passthrough producer preserved in every artifact and sealed cache key.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Producer {
+    NativeSm13
+    NativeDxbc
+    NativeDxil
+    SpirvMsl
+    PassthroughMsl
+    PassthroughMtlb
+}
+
+/// Stable lowercase producer label.
+pub fn Producer.as_str(p: Producer) -> str {
+    match p {
+        .NativeSm13 => "native-sm1-3"
+        .NativeDxbc => "native-dxbc"
+        .NativeDxil => "native-dxil"
+        .SpirvMsl => "spirv-msl"
+        .PassthroughMsl => "msl"
+        .PassthroughMtlb => "metallib"
+    }
+}
+
+/// Parse a canonical lowercase producer label.
+pub fn Producer.from_str(raw: str) -> Option<Producer> {
+    if raw == "native-sm1-3" { return .Some(.NativeSm13) }
+    if raw == "native-dxbc" { return .Some(.NativeDxbc) }
+    if raw == "native-dxil" { return .Some(.NativeDxil) }
+    if raw == "spirv-msl" { return .Some(.SpirvMsl) }
+    if raw == "msl" { return .Some(.PassthroughMsl) }
+    if raw == "metallib" { return .Some(.PassthroughMtlb) }
+    .None
+}
+
+/// Distinct, stable numeric tag used inside sealed cache keys (never reused).
+pub fn Producer.tag(p: Producer) -> u8 {
+    match p {
+        .NativeSm13 => 1u8
+        .NativeDxbc => 2u8
+        .NativeDxil => 3u8
+        .SpirvMsl => 4u8
+        .PassthroughMsl => 5u8
+        .PassthroughMtlb => 6u8
+    }
+}
+
+/// Input format accepted by `p`.
+pub fn Producer.expected_format(p: Producer) -> ShaderInputFormat {
+    match p {
+        .NativeSm13 => .Sm13
+        .NativeDxbc => .DxbcSm45
+        .NativeDxil => .DxilSm6
+        .SpirvMsl => .Spirv
+        .PassthroughMsl => .MslSource
+        .PassthroughMtlb => .Mtlb
+    }
+}
+
+/// Map `p` onto the persisted `shader_types.ShaderProducer` wire enum.
+/// `SpirvMsl` maps to `.Msl` (paired with `SPIRV_MSL_REFLECTION_TAG`) so it is
+/// never mislabeled as a foreign SPIR-V frontend.
+pub fn Producer.to_shader_producer(p: Producer) -> shader_types.ShaderProducer {
+    match p {
+        .NativeSm13 => .NativeSm13
+        .NativeDxbc => .NativeDxbc
+        .NativeDxil => .NativeDxil
+        .SpirvMsl => .Msl
+        .PassthroughMsl => .Msl
+        .PassthroughMtlb => .Metallib
+    }
+}
+
+/// Recover the exact `Producer` recorded in a `shader_types.CompiledShader`,
+/// returning `.None` for foreign or unlabelled producers.
+pub fn producer_of_compiled(shader: shader_types.CompiledShader) -> Option<Producer> {
+    match shader.producer {
+        .NativeSm13 => .Some(.NativeSm13)
+        .NativeDxbc => .Some(.NativeDxbc)
+        .NativeDxil => .Some(.NativeDxil)
+        .Metallib => .Some(.PassthroughMtlb)
+        .Msl => {
+            if shader.reflection.json == SPIRV_MSL_REFLECTION_TAG {
+                .Some(.SpirvMsl)
+            } else if shader.reflection.json == PASSTHROUGH_MSL_REFLECTION_TAG {
+                .Some(.PassthroughMsl)
+            } else {
+                .None
+            }
+        }
+        .Unrecorded | .Msc | .Naga => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Typed, recoverable error returned by `shader_hub` operations.
+/// Unsupported formats and unported shader stages are kept explicitly visible
+/// and never replaced with substitute shaders.
+@derive(Eq, Show)
+pub enum HubError {
+    InvalidInput { message: str }
+    UnsupportedFormat { format: ShaderInputFormat, message: str }
+    UnsupportedShader { producer: Producer, message: str }
+    ToolchainUnavailable { message: str }
+    CompileFailed { tool: str, exit_code: i32, stderr: str }
+    CacheError { message: str }
+    IoError { message: str }
+}
+
+/// Format `e` as a concise diagnostic string.
+pub fn HubError.message(e: HubError) -> str {
+    match e {
+        .InvalidInput { message } => "invalid input: $message"
+        .UnsupportedFormat { format, message } => "unsupported format (${format.as_str()}): $message"
+        .UnsupportedShader { producer, message } => "unsupported shader (${producer.as_str()}): $message"
+        .ToolchainUnavailable { message } => "toolchain unavailable: $message"
+        .CompileFailed { tool, exit_code, stderr } => {
+            if stderr.is_empty() {
+                "$tool failed with exit code $exit_code"
+            } else {
+                "$tool failed with exit code $exit_code: $stderr"
+            }
+        }
+        .CacheError { message } => "cache error: $message"
+        .IoError { message } => "I/O error: $message"
+    }
+}
+
+/// True when `e` represents an unsupported format or shader construct.
+pub fn HubError.is_unsupported(e: HubError) -> bool {
+    e is .UnsupportedFormat { .. } | .UnsupportedShader { .. }
+}
+
+/// True when `e` represents malformed or invalid caller input.
+pub fn HubError.is_invalid(e: HubError) -> bool {
+    e is .InvalidInput { .. }
+}
+
+// ---------------------------------------------------------------------------
+// Request, reflection summary, and response structs
+// ---------------------------------------------------------------------------
+
+/// Default `shader_types.CompileOptions` matching `native_dxil` (honors embedded `RTS0`).
+pub fn default_compile_options() -> shader_types.CompileOptions {
+    let opts = shader_types.CompileOptions.default()
+    opts.ignore_embedded_root_signature = false
+    opts
+}
+
+/// Unified request for `translate`, `compile_to_metallib`, and batch helpers.
+@derive(Eq, Show)
+pub struct ShaderRequest {
+    /// Raw input shader bytes (SM 1-3 tokens, DXBC, DXIL, SPIR-V, MTLB, or UTF-8 MSL).
+    pub bytes: Vec<u8>
+    /// Optional diagnostic label (excluded from sealed cache keys).
+    pub label: str = ""
+    /// Optional explicit format override (required for raw untagged MSL source).
+    pub format: Option<ShaderInputFormat> = .None
+    /// Optional explicit producer override (must agree with resolved format).
+    pub producer: Option<Producer> = .None
+    /// Optional entry-point name override (or expected exported name for passthrough).
+    pub entry_point: Option<str> = .None
+    /// Optional expected pipeline stage validated against backend / `MTLB` output.
+    pub expected_stage: Option<shader_types.ShaderStage> = .None
+    /// Lowering profile (`Strict` default, `Compat`, `DebugFaults`) for DXBC/DXIL.
+    pub profile: shader_types.Profile = .Strict
+    /// Backend optimization toggle honored by `native-sm13` (`native-dxil` runs its
+    /// default pass pipeline; `native-dxbc` and `spirv-msl` run their standard lowering).
+    pub optimize: bool = true
+    /// Optional explicit D3D12 root signature (used by `native-dxbc` and `native-dxil`).
+    pub root_signature: Option<dxbc_core.RootSignatureDesc> = .None
+    /// Allow `native-dxil` to synthesize a covering root signature when none is supplied or embedded.
+    pub synthesize_root_signature: bool = true
+    /// Enable RTZ half-float packing in `native-dxbc` / `native-dxil`.
+    pub rtz_half_pack: bool = false
+    /// Shared Direct3D compile options for `native-dxbc` and `native-dxil`.
+    pub compile_options: shader_types.CompileOptions
+    /// SPIR-V to MSL options (`msl_version` is derived from `msl_std`; `entry_point`
+    /// overrides `spirv_options.entry_point` when set).
+    pub spirv_options: spirv_msl.TranslateOptions
+    /// Target Apple SDK for offline `metal` compilation.
+    pub sdk: shader_tools.MetalSdk = .MacOs
+    /// Target MSL language standard (default `Metal4_0`).
+    pub msl_std: shader_tools.MetalStd = .Metal4_0
+    /// Optional minimum OS version override (e.g. `"26.0"`). Derived from `(sdk, msl_std)` if `.None`.
+    pub min_os_version: Option<str> = .None
+    /// Pass `-ffast-math` / `-ffp-contract=fast` to `metal` (default `false`, safe math).
+    pub fast_math: bool = false
+    /// Pass `-fpreserve-invariance` to `metal` (default `true`).
+    pub preserve_invariance: bool = true
+    /// Pass `-g -frecord-sources` to `metal` (default `false`).
+    pub debug_info: bool = false
+    /// Extra preprocessor defines passed to `metal`.
+    pub defines: Vec<shader_tools.MacroDefine> = []
+    /// Pass `-Wall -Wextra` to `metal` (default `false`).
+    pub extra_warnings: bool = false
+    /// Optional parent directory for scoped temporary compiler files (excluded from cache keys).
+    pub temp_dir: Option<str> = .None
+}
+
+/// Construct a `ShaderRequest` by copying `bytes` into an owned buffer with strict defaults.
+pub fn ShaderRequest.new(bytes: [u8]) -> ShaderRequest {
+    ShaderRequest {
+        bytes: shader_tools.slice_to_vec(bytes)
+        compile_options: default_compile_options()
+        spirv_options: spirv_msl.TranslateOptions.default()
+    }
+}
+
+/// Construct a `ShaderRequest` taking ownership of `bytes` with strict defaults.
+pub fn ShaderRequest.from_vec(move bytes: Vec<u8>) -> ShaderRequest {
+    ShaderRequest {
+        bytes
+        compile_options: default_compile_options()
+        spirv_options: spirv_msl.TranslateOptions.default()
+    }
+}
+
+/// Construct an explicitly tagged passthrough MSL `ShaderRequest`.
+pub fn ShaderRequest.msl(source: str, entry_point: Option<str>) -> ShaderRequest {
+    let raw: [u8] = source
+    let req = ShaderRequest.new(raw)
+    req.format = .Some(.MslSource)
+    req.producer = .Some(.PassthroughMsl)
+    req.entry_point = entry_point.clone()
+    req
+}
+
+/// Normalized resource binding class across all `shader_hub` producers.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum BindingKind {
+    ConstantBuffer
+    ReadBuffer
+    StorageBuffer
+    Texture
+    StorageTexture
+    Sampler
+    RootConstants
+    DescriptorTable
+    Unknown
+}
+
+/// One normalized resource binding reported in `ReflectionSummary`.
+@derive(Eq, Hash, Show)
+pub struct BindingInfo {
+    pub kind: BindingKind
+    pub space: u32
+    pub slot: u32
+    pub msl_index: Option<u32>
+    pub size_bytes: u64
+    pub read: bool
+    pub write: bool
+    pub name: str
+}
+
+/// Unified reflection and resource-binding summary across backends.
+@derive(Eq)
+pub struct ReflectionSummary {
+    pub stage: shader_types.ShaderStage
+    pub entry_point: str
+    pub threadgroup_size: Option<[u32; 3]>
+    pub bindings: Vec<BindingInfo>
+    pub input_count: u64
+    pub output_count: u64
+    pub constant_bytes: u64
+    pub push_constant_bytes: u32
+    pub discards: bool
+    pub uses_derivatives: bool
+    /// Canonical `shader_types.ShaderReflection` stored in `.aw2s` cache entries.
+    pub raw: shader_types.ShaderReflection
+}
+
+/// Output of `translate` (MSL source plus metadata; no `.metallib` compiled yet).
+@derive(Eq, Show)
+pub struct TranslatedShader {
+    pub msl: str
+    pub entry_point: str
+    pub stage: shader_types.ShaderStage
+    pub format: ShaderInputFormat
+    pub producer: Producer
+    pub reflection: ReflectionSummary
+    pub warnings: Vec<str>
+    pub input_hash: shader_types.Hash128
+}
+
+/// Output of `compile_to_metallib` / `compile_to_metallib_uncached`.
+@derive(Eq, Show)
+pub struct CompiledArtifact {
+    pub key: shader_types.Hash128
+    pub input_hash: shader_types.Hash128
+    pub format: ShaderInputFormat
+    pub producer: Producer
+    pub stage: shader_types.ShaderStage
+    pub entry_point: str
+    pub metallib: Vec<u8>
+    /// Populated on fresh translation/compilation; `.None` on cache hits and `PassthroughMtlb`.
+    pub msl: Option<str>
+    pub reflection: shader_types.ShaderReflection
+    pub warnings: Vec<str>
+    pub cache_hit: bool
+    pub toolchain_fingerprint: str
+}
+
+/// Per-item entry returned by `batch_translate`.
+@derive(Eq, Show)
+pub struct BatchTranslateItem {
+    pub index: u64
+    pub label: str
+    pub result: Result<TranslatedShader, HubError>
+}
+
+/// Per-item entry returned by `batch_compile`.
+@derive(Eq, Show)
+pub struct BatchCompileItem {
+    pub index: u64
+    pub label: str
+    pub result: Result<CompiledArtifact, HubError>
+}
+
+/// Exact aggregate counts for `batch_translate` and `batch_compile`.
+/// `ok` counts all successful items (including `cache_hits`);
+/// `ok + unsupported + invalid + failed` equals the input batch length.
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct BatchCounts {
+    pub ok: u64 = 0
+    pub cache_hits: u64 = 0
+    pub unsupported: u64 = 0
+    pub invalid: u64 = 0
+    pub failed: u64 = 0
+}
+
+/// Total number of items recorded in `c`.
+pub fn BatchCounts.total(c: BatchCounts) -> u64 {
+    c.ok + c.unsupported + c.invalid + c.failed
+}
+
+/// Number of successful items compiled or translated without a cache hit.
+pub fn BatchCounts.misses_compiled(c: BatchCounts) -> u64 {
+    if c.ok >= c.cache_hits { c.ok - c.cache_hits } else { 0u64 }
+}
+
+/// Output of `batch_translate`.
+@derive(Eq, Show)
+pub struct BatchTranslateSummary {
+    pub counts: BatchCounts
+    pub items: Vec<BatchTranslateItem>
+}
+
+/// Output of `batch_compile`.
+@derive(Eq, Show)
+pub struct BatchCompileSummary {
+    pub counts: BatchCounts
+    pub items: Vec<BatchCompileItem>
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities & format support (reflecting actual implemented behavior)
+// ---------------------------------------------------------------------------
+
+/// Support entry for one `ShaderInputFormat`.
+@derive(Eq, Show)
+pub struct FormatSupport {
+    pub format: ShaderInputFormat
+    pub code: str
+    pub can_translate: bool
+    pub can_compile: bool
+    pub default_producer: Option<Producer>
+    pub notes: str
+}
+
+/// Capability entry for one implemented `Producer`.
+@derive(Eq, Show)
+pub struct BackendCapability {
+    pub producer: Producer
+    pub format: ShaderInputFormat
+    pub supported_stages: Vec<shader_types.ShaderStage>
+    pub min_msl_std: shader_tools.MetalStd
+    pub max_msl_std: shader_tools.MetalStd
+    pub supports_root_signature: bool
+    pub supports_profile: bool
+    pub notes: str
+}
+
+/// Complete capability matrix reported by `shader_hub`.
+@derive(Eq, Show)
+pub struct HubCapabilities {
+    pub api_version: u32
+    pub uses_external_spirv_converter: bool
+    pub uses_reference_dxil_converter: bool
+    pub uses_dxilconv: bool
+    pub formats: Vec<FormatSupport>
+    pub backends: Vec<BackendCapability>
+}
+
+/// Return the formats currently accepted by `shader_hub` for translation or compilation.
+pub fn supported_formats() -> Vec<ShaderInputFormat> {
+    [.Sm13, .DxbcSm45, .DxilSm6, .Spirv, .MslSource, .Mtlb]
+}
+
+/// Return the honest runtime capability matrix for `shader_hub` (zero fabricated claims).
+pub fn capabilities() -> HubCapabilities {
+    let formats: Vec<FormatSupport> = [
+        FormatSupport {
+            format: .Sm13
+            code: ShaderInputFormat.Sm13.to_format_id().code()
+            can_translate: true
+            can_compile: true
+            default_producer: .Some(.NativeSm13)
+            notes: "Direct3D 8/9 SM 1-3 VS/PS via native_sm13 (safe-math Metal 4.0/4.1)"
+        },
+        FormatSupport {
+            format: .DxbcSm45
+            code: ShaderInputFormat.DxbcSm45.to_format_id().code()
+            can_translate: true
+            can_compile: true
+            default_producer: .Some(.NativeDxbc)
+            notes: "DXBC SM 4.0-5.0 SHDR/SHEX via native_dxbc"
+        },
+        FormatSupport {
+            format: .DxilSm6
+            code: ShaderInputFormat.DxilSm6.to_format_id().code()
+            can_translate: true
+            can_compile: true
+            default_producer: .Some(.NativeDxil)
+            notes: "DXBC-wrapped DXIL SM 6.0-6.6 CS/VS/PS subset via native_dxil"
+        },
+        FormatSupport {
+            format: .Spirv
+            code: ShaderInputFormat.Spirv.to_format_id().code()
+            can_translate: true
+            can_compile: true
+            default_producer: .Some(.SpirvMsl)
+            notes: "Direct SPIR-V 1.0-1.6 VS/PS/CS via spirv_msl (zero naga)"
+        },
+        FormatSupport {
+            format: .MslSource
+            code: ShaderInputFormat.MslSource.to_format_id().code()
+            can_translate: true
+            can_compile: true
+            default_producer: .Some(.PassthroughMsl)
+            notes: "Self-contained UTF-8 MSL source when explicitly tagged"
+        },
+        FormatSupport {
+            format: .Mtlb
+            code: ShaderInputFormat.Mtlb.to_format_id().code()
+            can_translate: false
+            can_compile: true
+            default_producer: .Some(.PassthroughMtlb)
+            notes: "Precompiled MTLB library validated and cached verbatim (no decompilation)"
+        },
+        FormatSupport {
+            format: .Wgsl
+            code: ShaderInputFormat.Wgsl.to_format_id().code()
+            can_translate: false
+            can_compile: false
+            default_producer: .None
+            notes: "Recognized only; no WGSL frontend is bundled"
+        },
+        FormatSupport {
+            format: .Unknown
+            code: ShaderInputFormat.Unknown.to_format_id().code()
+            can_translate: false
+            can_compile: false
+            default_producer: .None
+            notes: "Unrecognized, truncated, or untagged input"
+        },
+    ]
+    let backends: Vec<BackendCapability> = [
+        BackendCapability {
+            producer: .NativeSm13
+            format: .Sm13
+            supported_stages: [.Vertex, .Fragment]
+            min_msl_std: .Metal4_0
+            max_msl_std: .Metal4_1
+            supports_root_signature: false
+            supports_profile: false
+            notes: "SM 1.0-3.0 VS/PS; compile requires Metal 4.0/4.1 safe-math profile"
+        },
+        BackendCapability {
+            producer: .NativeDxbc
+            format: .DxbcSm45
+            supported_stages: [.Vertex, .Fragment, .Compute]
+            min_msl_std: .Metal3_1
+            max_msl_std: .Metal4_1
+            supports_root_signature: true
+            supports_profile: true
+            notes: "SM 4.0-5.0 standalone VS/PS/CS (GS/HS/DS only when geometry/tessellation lowering applies)"
+        },
+        BackendCapability {
+            producer: .NativeDxil
+            format: .DxilSm6
+            supported_stages: [.Vertex, .Fragment, .Compute]
+            min_msl_std: .Metal4_0
+            max_msl_std: .Metal4_1
+            supports_root_signature: true
+            supports_profile: true
+            notes: "SM 6.0-6.6 CS/VS/PS; HS/DS/GS/MS/AS/raytracing/SM 6.7+ fail honestly with UnsupportedShader"
+        },
+        BackendCapability {
+            producer: .SpirvMsl
+            format: .Spirv
+            supported_stages: [.Vertex, .Fragment, .Compute]
+            min_msl_std: .Metal3_1
+            max_msl_std: .Metal4_1
+            supports_root_signature: false
+            supports_profile: false
+            notes: "Direct SPIR-V 1.0-1.6 to MSL 3.2/4.0 (Vertex/Fragment/GLCompute); unsupported execution models fail honestly"
+        },
+        BackendCapability {
+            producer: .PassthroughMsl
+            format: .MslSource
+            supported_stages: [.Vertex, .Fragment, .Compute, .Mesh, .Amplification]
+            min_msl_std: .Metal3_1
+            max_msl_std: .Metal4_1
+            supports_root_signature: false
+            supports_profile: false
+            notes: "Compiles explicitly tagged UTF-8 MSL via Apple offline metal/metallib tools"
+        },
+        BackendCapability {
+            producer: .PassthroughMtlb
+            format: .Mtlb
+            supported_stages: [.Vertex, .Fragment, .Compute, .Mesh, .Amplification]
+            min_msl_std: .Metal3_1
+            max_msl_std: .Metal4_1
+            supports_root_signature: false
+            supports_profile: false
+            notes: "Validates MTLB header and function table without invoking metal/metallib"
+        },
+    ]
+    HubCapabilities {
+        api_version: HUB_API_VERSION
+        uses_external_spirv_converter: false
+        uses_reference_dxil_converter: false
+        uses_dxilconv: false
+        formats
+        backends
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Target helpers & sealed cache keys
+// ---------------------------------------------------------------------------
+
+/// Default minimum OS version string for `(sdk, std)`.
+pub fn default_min_os_version(sdk: shader_tools.MetalSdk, std: shader_tools.MetalStd) -> str {
+    match (sdk, std) {
+        (.MacOs, .Metal3_1) => "14.0"
+        (.MacOs, .Metal3_2) => "15.0"
+        (.MacOs, .Metal4_0) => "26.0"
+        (.MacOs, .Metal4_1) => "27.0"
+        (_, .Metal3_1) => "17.0"
+        (_, .Metal3_2) => "18.0"
+        (_, .Metal4_0) => "26.0"
+        (_, .Metal4_1) => "27.0"
+    }
+}
+
+/// Convert `shader_tools.MetalStd` to Apple's packed `MTLLanguageVersion` `u32`.
+pub fn metal_std_to_packed(std: shader_tools.MetalStd) -> u32 {
+    match std {
+        .Metal3_1 => 0x0003_0001u32
+        .Metal3_2 => 0x0003_0002u32
+        .Metal4_0 => 0x0004_0000u32
+        .Metal4_1 => 0x0004_0001u32
+    }
+}
+
+/// Resolve and validate `req`'s minimum OS deployment version `(string, major, minor)`.
+pub fn resolve_min_os(req: ShaderRequest) -> (str, u16, u16) fails { HubError } {
+    let raw = match req.min_os_version {
+        .Some(v) => v.clone()
+        .None => default_min_os_version(req.sdk, req.msl_std)
+    }
+    if raw.is_empty() || shader_tools.has_nul_byte(raw) || shader_tools.has_ascii_whitespace(raw) {
+        fail .InvalidInput { message: "invalid min_os_version '$raw'" }
+    }
+    let (major, minor) = try { shader_types.parse_os_version_2(raw)? } catch {
+        e => fail .InvalidInput { message: e.message() }
+    }
+    ("$major.$minor", major, minor)
+}
+
+/// Build the `shader_types.MetalTarget` corresponding to `req`.
+pub fn build_metal_target(req: ShaderRequest) -> shader_types.MetalTarget fails { HubError } {
+    let (_, major, minor) = resolve_min_os(req)?
+    let target = match req.sdk {
+        .MacOs => shader_types.MetalTarget.macos(major, minor)
+        .IOs => shader_types.MetalTarget.ios(major, minor)
+        .IOsSimulator => shader_types.MetalTarget.ios_simulator(major, minor)
+    }
+    target.msl.std_version = req.msl_std.as_str()
+    target.msl.fast_math = req.fast_math
+    target.msl.rtz_fp_conversion = req.rtz_half_pack && req.msl_std == .Metal4_1
+    match req.msl_std {
+        .Metal3_1 => { target.msl.naga_lang_major = 3u8; target.msl.naga_lang_minor = 1u8 }
+        .Metal3_2 => { target.msl.naga_lang_major = 3u8; target.msl.naga_lang_minor = 2u8 }
+        .Metal4_0 | .Metal4_1 => { target.msl.naga_lang_major = 4u8; target.msl.naga_lang_minor = 0u8 }
+    }
+    target
+}
+
+/// Build `shader_tools.CompileOptions` corresponding to `req`.
+pub fn build_tool_compile_options(req: ShaderRequest) -> shader_tools.CompileOptions fails { HubError } {
+    let (min_os, _, _) = resolve_min_os(req)?
+    shader_tools.CompileOptions {
+        sdk: req.sdk
+        std: req.msl_std
+        min_os_version: min_os
+        fast_math: req.fast_math
+        preserve_invariance: req.preserve_invariance
+        debug_info: req.debug_info
+        defines: req.defines.clone()
+        extra_warnings: req.extra_warnings
+    }
+}
+
+priv fn bool_u32(v: bool) -> u32 {
+    if v { 1u32 } else { 0u32 }
+}
+
+/// Validate `req`'s format/producer combination and return `(format, producer)`.
+pub fn resolve_format_and_producer(
+    req: ShaderRequest,
+) -> (ShaderInputFormat, Producer) fails { HubError } {
+    if req.bytes.is_empty() {
+        fail .InvalidInput { message: "shader input must not be empty" }
+    }
+    if req.entry_point is .Some(ep) {
+        if ep.is_empty() {
+            fail .InvalidInput { message: "entry_point override must not be empty" }
+        }
+        if shader_tools.has_nul_byte(ep) {
+            fail .InvalidInput { message: "entry_point override must not contain NUL bytes" }
+        }
+    }
+    let fmt = resolve_format(req.bytes, req.format)
+    match req.producer {
+        .Some(p) => {
+            if req.format.is_none() && fmt == .Unknown && p == .PassthroughMsl {
+                return (.MslSource, .PassthroughMsl)
+            }
+            if fmt != p.expected_format() {
+                fail .InvalidInput {
+                    message: "producer '${p.as_str()}' expects format '${p.expected_format().as_str()}', got '${fmt.as_str()}'"
+                }
+            }
+            (fmt, p)
+        }
+        .None => {
+            match fmt.default_producer() {
+                .Some(p) => (fmt, p)
+                .None => {
+                    if fmt == .Wgsl {
+                        fail .UnsupportedFormat {
+                            format: .Wgsl
+                            message: "WGSL translation is not supported (no WGSL frontend is bundled)"
+                        }
+                    }
+                    fail .UnsupportedFormat {
+                        format: .Unknown
+                        message: "unrecognized shader input format"
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn hash_request_options_into(
+    req: ShaderRequest,
+    producer: Producer,
+    min_os: str,
+    mut k: shader_types.KeyHasher,
+) fails { HubError } {
+    k.u32(HUB_API_VERSION)
+    k.u32(producer.tag().to_u32())
+    k.str(producer.as_str())
+    k.str(req.sdk.sdk_name())
+    k.str(req.msl_std.as_str())
+    k.str(min_os)
+    k.str(req.profile.as_str())
+    k.u32(bool_u32(req.optimize))
+    k.u32(bool_u32(req.synthesize_root_signature))
+    k.u32(bool_u32(req.rtz_half_pack))
+    k.u32(bool_u32(req.fast_math))
+    k.u32(bool_u32(req.preserve_invariance))
+    k.u32(bool_u32(req.debug_info))
+    k.u32(bool_u32(req.extra_warnings))
+    match req.entry_point {
+        .None => k.u32(0u32)
+        .Some(ep) => {
+            k.u32(1u32)
+            k.str(ep)
+        }
+    }
+    match req.expected_stage {
+        .None => k.u32(0u32)
+        .Some(st) => {
+            k.u32(1u32)
+            k.u32(st.to_raw())
+        }
+    }
+    match req.root_signature {
+        .None => k.u32(0u32)
+        .Some(rs) => {
+            let rts0 = try { rs.to_rts0()? } catch {
+                e => fail .InvalidInput { message: "invalid root signature: ${e.message()}" }
+            }
+            k.u32(1u32)
+            k.bytes(rts0)
+        }
+    }
+    req.compile_options.hash_into(mut k)
+    match req.compile_options.native_fragment {
+        .None => k.u32(0u32)
+        .Some(nf) => {
+            k.u32(1u32)
+            k.bytes(shader_types.encode_fragment_targets(nf.colors))
+            k.u32(nf.blend_alpha_only.to_u32())
+            k.u32(nf.r32_uint.to_u32())
+        }
+    }
+    k.u32(bool_u32(req.compile_options.native_ordered_routing))
+    match req.spirv_options.entry_point {
+        .None => k.u32(0u32)
+        .Some(ep) => {
+            k.u32(1u32)
+            k.str(ep)
+        }
+    }
+    k.u32(metal_std_to_packed(req.msl_std))
+    k.u32(bool_u32(req.spirv_options.flip_vertex_y))
+    k.u32(bool_u32(req.spirv_options.clamp_vertex_depth))
+    k.u32(req.spirv_options.push_constant_buffer_index)
+    k.u32(req.spirv_options.binding_map.len().to_u32())
+    for bm in req.spirv_options.binding_map {
+        k.u32(bm.set)
+        k.u32(bm.binding)
+        k.u32(bm.msl_index)
+    }
+    k.u32(req.defines.len().to_u32())
+    for def in req.defines {
+        k.str(def.name)
+        match def.value {
+            .None => k.u32(0u32)
+            .Some(v) => {
+                k.u32(1u32)
+                k.str(v)
+            }
+        }
+    }
+}
+
+/// Internal SM 1-3 build identity tuple matching `shader_types.CompiledShader.validate_sm13`.
+priv struct Sm13Identity {
+    compiler: str
+    toolchain: str
+    ns: str
+    stage: shader_types.ShaderStage
+}
+
+priv fn sm13_identity_for(
+    req: ShaderRequest,
+    toolchain_fingerprint: str,
+) -> Sm13Identity fails { HubError } {
+    let (min_os, major, minor) = resolve_min_os(req)?
+    let opt_hasher = shader_types.KeyHasher.new("port-factory/shader-hub-sm13-opts/v1")
+    hash_request_options_into(req, .NativeSm13, min_os, mut opt_hasher)?
+    opt_hasher.str(toolchain_fingerprint)
+    let opt_hex = opt_hasher.finish().to_hex()
+    let compiler = "shader-hub/sm13/v$HUB_API_VERSION/$opt_hex"
+
+    let fp_bytes: [u8] = toolchain_fingerprint
+    let fp_hex = shader_types.hash128(fp_bytes).to_hex()
+    let target = match req.sdk {
+        .MacOs => shader_types.MetalTarget.macos(major, minor)
+        .IOs => shader_types.MetalTarget.ios(major, minor)
+        .IOsSimulator => shader_types.MetalTarget.ios_simulator(major, minor)
+    }
+    let os_plain = target.os_string("")
+    let toolchain = "metal-offline/v1 sdk=${req.sdk.sdk_name()} target=air64-apple-$os_plain compiler=fp_$fp_hex flags=-mtargetos=$os_plain -std=${req.msl_std.as_str()}"
+    let ns = native_sm13.native_namespace(compiler, toolchain)
+    let stage = match shader_types.sm13_detect(req.bytes) {
+        .Some(v) => v.stage
+        .None => req.expected_stage ?? .Invalid
+    }
+    Sm13Identity { compiler, toolchain, ns, stage }
+}
+
+/// Compute the 128-bit sealed cache key for `req` with an explicit `producer`
+/// and `toolchain_fingerprint`. Distinct inputs, producers, MSL targets, options,
+/// or toolchain fingerprints yield distinct keys. `req.label` and `req.temp_dir`
+/// are intentionally excluded.
+pub fn cache_key_for_producer(
+    req: ShaderRequest,
+    producer: Producer,
+    toolchain_fingerprint: str,
+) -> shader_types.Hash128 fails { HubError } {
+    if shader_tools.has_nul_byte(toolchain_fingerprint) {
+        fail .InvalidInput { message: "toolchain_fingerprint must not contain NUL bytes" }
+    }
+    let input_hash = shader_types.hash128(req.bytes)
+    if producer == .NativeSm13 {
+        let ident = sm13_identity_for(req, toolchain_fingerprint)?
+        return shader_types.sm13_request_key(ident.ns, input_hash, ident.stage, req.optimize)
+    }
+    let (min_os, _, _) = resolve_min_os(req)?
+    let k = shader_types.KeyHasher.new(HUB_CACHE_KEY_DOMAIN)
+    k.hash128(input_hash)
+    k.str(toolchain_fingerprint)
+    hash_request_options_into(req, producer, min_os, mut k)?
+    k.finish()
+}
+
+/// Resolve `req`'s producer and compute its 128-bit sealed cache key.
+pub fn compute_cache_key(
+    req: ShaderRequest,
+    toolchain_fingerprint: str,
+) -> shader_types.Hash128 fails { HubError } {
+    let (_, producer) = resolve_format_and_producer(req)?
+    cache_key_for_producer(req, producer, toolchain_fingerprint)?
+}
+
+// ---------------------------------------------------------------------------
+// Reflection summary helpers
+// ---------------------------------------------------------------------------
+
+priv fn resource_type_to_binding_kind(rt: shader_types.ResourceType) -> BindingKind {
+    match rt {
+        .Constant => .RootConstants
+        .Cbv => .ConstantBuffer
+        .Srv => .ReadBuffer
+        .Uav => .StorageBuffer
+        .Sampler => .Sampler
+        .Table => .DescriptorTable
+        .Invalid => .Unknown
+    }
+}
+
+priv fn reflection_summary_from_raw(raw: shader_types.ShaderReflection) -> ReflectionSummary {
+    let bindings: Vec<BindingInfo> = Vec.with_capacity(raw.resources.len())
+    for r in raw.resources {
+        let is_write = r.resource_type == .Uav
+        let is_read = r.resource_type != .Invalid
+        bindings.push(BindingInfo {
+            kind: resource_type_to_binding_kind(r.resource_type)
+            space: r.space
+            slot: r.slot
+            msl_index: .None
+            size_bytes: r.size_bytes
+            read: is_read
+            write: is_write
+            name: r.name.clone()
+        })
+    }
+    let input_count: u64 = match raw.info {
+        .Vertex { inputs, .. } => inputs.len()
+        .Geometry { outputs, .. } => outputs.len()
+        _ => 0u64
+    }
+    let (output_count, discards): (u64, bool) = match raw.info.fragment_summary() {
+        .Some(fs) => {
+            let n = if fs.num_render_targets > 0i32 { fs.num_render_targets.to_u64() } else { 0u64 }
+            (n, fs.discards)
+        }
+        .None => (0u64, false)
+    }
+    ReflectionSummary {
+        stage: raw.stage
+        entry_point: raw.function_name.clone()
+        threadgroup_size: raw.threadgroup_size()
+        bindings
+        input_count
+        output_count
+        constant_bytes: 0u64
+        push_constant_bytes: 0u32
+        discards
+        uses_derivatives: false
+        raw: raw.clone()
+    }
+}
+
+impl std.Show for ReflectionSummary {
+    fn show(x: ReflectionSummary, mut s: str) {
+        s.push("ReflectionSummary { stage: ")
+        s.push(x.stage.as_str())
+        s.push(", entry_point: \"")
+        s.push(x.entry_point)
+        s.push("\", bindings: ")
+        std.text.push_u64(mut s, x.bindings.len())
+        s.push(", inputs: ")
+        std.text.push_u64(mut s, x.input_count)
+        s.push(", outputs: ")
+        std.text.push_u64(mut s, x.output_count)
+        s.push(" }")
+    }
+}
+
+priv fn make_empty_raw_reflection(
+    stage: shader_types.ShaderStage,
+    function_name: str,
+    json: str,
+) -> shader_types.ShaderReflection {
+    shader_types.ShaderReflection {
+        stage
+        function_name: function_name.clone()
+        resources: []
+        needs_function_constants: false
+        function_constants: []
+        info: .None
+        json: json.clone()
+    }
+}

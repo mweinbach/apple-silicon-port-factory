@@ -1,0 +1,1211 @@
+/// Unified shader translation, offline `.metallib` compilation, toolchain
+/// fingerprinting, Tier-1 cache integration, and batch execution for `shader_hub`.
+namespace shader_hub
+
+/// Synthetic toolchain fingerprint used when `PassthroughMtlb` caches a
+/// precompiled `.metallib` without invoking `metal` or `metallib`.
+pub const PASSTHROUGH_MTLB_FINGERPRINT: str = "passthrough-mtlb/v1"
+
+// ---------------------------------------------------------------------------
+// Error mapping helpers
+// ---------------------------------------------------------------------------
+
+priv fn io_kind_label(kind: std.sys.IoKind) -> str {
+    shader_cache.io_kind_str(kind)
+}
+
+priv fn map_tool_err(err: shader_tools.ToolError) -> HubError {
+    match err {
+        .InvalidInput { message } => .InvalidInput { message: message.clone() }
+        .Unsupported { message } => .InvalidInput { message: "unsupported toolchain option: $message" }
+        .ToolchainUnavailable { message } => .ToolchainUnavailable { message: message.clone() }
+        .CompileFailed { tool, exit_code, stderr } => .CompileFailed {
+            tool: tool.clone()
+            exit_code
+            stderr: stderr.clone()
+        }
+        .NotFound { message } => .ToolchainUnavailable { message: message.clone() }
+        .Io { message } => .IoError { message: message.clone() }
+        .Process { message } => .IoError { message: message.clone() }
+        .Compression { message } => .InvalidInput { message: message.clone() }
+        .Dxbc { error } => .InvalidInput { message: error.message() }
+    }
+}
+
+priv fn map_cache_err(err: shader_cache.CacheError) -> HubError {
+    .CacheError { message: err.message() }
+}
+
+priv fn map_sm13_err(err: native_sm13.Sm13Error) -> HubError {
+    match err.kind {
+        .Invalid => .InvalidInput { message: err.to_string() }
+        .Unsupported => .UnsupportedShader { producer: .NativeSm13, message: err.to_string() }
+    }
+}
+
+priv fn map_dxbc_err(err: native_dxbc.DxbcLowerError) -> HubError {
+    match err {
+        .Invalid(_) => .InvalidInput { message: err.message() }
+        .Unsupported(_) => .UnsupportedShader { producer: .NativeDxbc, message: err.message() }
+    }
+}
+
+priv fn map_dxil_err(err: native_dxil.Error) -> HubError {
+    match err {
+        .Invalid(_) => .InvalidInput { message: err.to_string() }
+        .Unsupported(_) => .UnsupportedShader { producer: .NativeDxil, message: err.to_string() }
+    }
+}
+
+priv fn map_spirv_err(err: spirv_msl.SpirvMslError) -> HubError {
+    match err {
+        .Invalid { .. } => .InvalidInput { message: err.message() }
+        .Unsupported { .. } => .UnsupportedShader { producer: .SpirvMsl, message: err.message() }
+    }
+}
+
+priv fn map_shader_err(producer: Producer, err: shader_types.ShaderError) -> HubError {
+    match err {
+        .Unsupported { .. } => .UnsupportedShader { producer, message: err.message() }
+        .InvalidInput { .. } | .StageMismatch { .. } => .InvalidInput { message: err.message() }
+        .Load { .. } => .ToolchainUnavailable { message: err.message() }
+        .Io { .. } => .IoError { message: err.message() }
+        .Convert { .. } | .Helper { .. } | .Metal { .. } => .CacheError { message: err.message() }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Toolchain discovery & path-independent version fingerprinting
+// ---------------------------------------------------------------------------
+
+priv fn is_regular_exec(st: std.sys.Stat) -> bool {
+    st.kind == .File && (st.mode == 0u16 || (st.mode & 0x0049u16) != 0u16)
+}
+
+/// Return `true` iff `path` (following symlinks via `Fs.resolve`) is an executable
+/// regular file. Callers must retain the un-resolved `path` for `argv[0]` because
+/// Apple's `metallib` is a multi-call symlink to `air-lld`.
+priv fn is_executable_following_links(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || shader_tools.has_nul_byte(path) {
+        return false
+    }
+    if (try std.sys.Fs.stat(path)) is .Ok(st) && is_regular_exec(st) {
+        return true
+    }
+    let .Ok(resolved) = try std.sys.Fs.resolve(path) else { return false }
+    match (try std.sys.Fs.stat(resolved)) {
+        .Ok(st) => is_regular_exec(st)
+        .Err(_) => false
+    }
+}
+
+priv fn resolve_tool_following_links(
+    env_name: str,
+    tool_name: str,
+    sdk: shader_tools.MetalSdk,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { HubError } {
+    if std.sys.Env.var_non_empty(env_name) is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            if !is_executable_following_links(trimmed) {
+                fail .ToolchainUnavailable {
+                    message: "$env_name does not point to an executable file: $trimmed"
+                }
+            }
+            return trimmed
+        }
+    }
+    let sdk_name = sdk.sdk_name()
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "-sdk")
+    std.sys.arg(mut cmd, sdk_name)
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, tool_name)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        err => {
+            if err.kind is .NotFound {
+                fail .ToolchainUnavailable {
+                    message: "xcrun is not installed; cannot locate $tool_name for sdk $sdk_name"
+                }
+            }
+            fail .IoError { message: "failed to spawn xcrun: ${io_kind_label(err.kind)}" }
+        }
+    }
+    match out.status {
+        .Code { code } if code == 0u8 => {}
+        .Code { code } => {
+            let detail = first_non_empty_line(out.stderr)
+            if detail.is_empty() {
+                fail .ToolchainUnavailable {
+                    message: "xcrun -sdk $sdk_name -f $tool_name exited with status $code"
+                }
+            }
+            fail .ToolchainUnavailable {
+                message: "xcrun -sdk $sdk_name -f $tool_name failed: $detail"
+            }
+        }
+        .Signal { number } => {
+            fail .ToolchainUnavailable {
+                message: "xcrun -sdk $sdk_name -f $tool_name terminated by signal $number"
+            }
+        }
+        .Unknown => {
+            fail .ToolchainUnavailable {
+                message: "xcrun -sdk $sdk_name -f $tool_name failed with unknown status"
+            }
+        }
+    }
+    let found = first_non_empty_line(out.stdout)
+    if found.is_empty() {
+        fail .ToolchainUnavailable {
+            message: "xcrun -sdk $sdk_name -f $tool_name returned empty output"
+        }
+    }
+    if !is_executable_following_links(found) {
+        fail .ToolchainUnavailable {
+            message: "xcrun returned non-executable path for $tool_name: $found"
+        }
+    }
+    found
+}
+
+/// Discover Apple's `metal` and `metallib` tools for macOS.
+pub fn discover_toolchain() -> shader_tools.MetalToolchain needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { HubError } {
+    discover_toolchain_for(.MacOs)?
+}
+
+/// Discover Apple's `metal` and `metallib` tools for an explicit Apple SDK.
+/// Delegates to `shader_tools.discover_metal_toolchain_for` first; if that
+/// rejects a symlinked binary (for example Apple's `metallib -> air-lld`
+/// multi-call symlink when `Fs.stat` reports `.Symlink`), validates the resolved
+/// target via `Fs.resolve` while preserving the original symlink path for `argv[0]`.
+pub fn discover_toolchain_for(
+    sdk: shader_tools.MetalSdk,
+) -> shader_tools.MetalToolchain needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { HubError } {
+    match (try shader_tools.discover_metal_toolchain_for(sdk)) {
+        .Ok(tc) => tc
+        .Err(.ToolchainUnavailable { message }) => {
+            if message.contains("non-executable path")
+                || message.contains("does not point to an executable file")
+            {
+                let metal_bin = resolve_tool_following_links(shader_tools.ENV_METAL_BIN, "metal", sdk)?
+                let metallib_bin = resolve_tool_following_links(shader_tools.ENV_METALLIB_BIN, "metallib", sdk)?
+                return shader_tools.MetalToolchain { sdk, metal_bin, metallib_bin }
+            }
+            fail .ToolchainUnavailable { message: message.clone() }
+        }
+        .Err(e) => fail map_tool_err(e)
+    }
+}
+
+priv fn first_non_empty_line(text: str) -> str {
+    let lines = shader_cache.split_lines(text)
+    for line in lines {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    ""
+}
+
+priv fn find_target_line(text: str) -> str {
+    let lines = shader_cache.split_lines(text)
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.starts_with("Target:") {
+            return trimmed[7..].trim()
+        }
+    }
+    ""
+}
+
+/// Normalize `metal --version` and `metallib --version` stdout into a stable,
+/// path-independent version fingerprint (omitting `InstalledDir:`).
+pub fn parse_toolchain_version(metal_output: str, metallib_output: str) -> str {
+    let metal_line = first_non_empty_line(metal_output)
+    let target_line = find_target_line(metal_output)
+    let metallib_line = first_non_empty_line(metallib_output)
+    if target_line.is_empty() {
+        "metal=$metal_line|metallib=$metallib_line"
+    } else {
+        "metal=$metal_line|target=$target_line|metallib=$metallib_line"
+    }
+}
+
+priv fn run_version_probe(
+    bin_path: str,
+    label: str,
+) -> str needs { std.sys.Process } fails { HubError } {
+    if bin_path.is_empty() || shader_tools.has_nul_byte(bin_path) {
+        fail .ToolchainUnavailable { message: "$label executable path is empty or contains NUL" }
+    }
+    let cmd = std.sys.command(bin_path)
+    std.sys.arg(mut cmd, "--version")
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        err => {
+            if err.kind is .NotFound | .Denied {
+                fail .ToolchainUnavailable { message: "$label executable unavailable ($bin_path): ${io_kind_label(err.kind)}" }
+            }
+            fail .IoError { message: "failed to probe $label --version ($bin_path): ${io_kind_label(err.kind)}" }
+        }
+    }
+    match out.status {
+        .Code { code } if code == 0u8 => {
+            if !out.stdout.trim().is_empty() { out.stdout } else { out.stderr }
+        }
+        .Code { code } => {
+            let detail = first_non_empty_line(out.stderr)
+            if detail.is_empty() {
+                fail .ToolchainUnavailable { message: "$label --version exited with status $code" }
+            }
+            fail .ToolchainUnavailable { message: "$label --version failed (exit $code): $detail" }
+        }
+        .Signal { number } => {
+            fail .ToolchainUnavailable { message: "$label --version terminated by signal $number" }
+        }
+        .Unknown => {
+            fail .ToolchainUnavailable { message: "$label --version exited with unknown status" }
+        }
+    }
+}
+
+/// Probe `toolchain.metal_bin --version` and `toolchain.metallib_bin --version`
+/// and return a normalized, path-independent fingerprint.
+/// Fails cleanly with `HubError.ToolchainUnavailable` when either binary is
+/// absent or a CLT-only stub.
+pub fn probe_toolchain_fingerprint(
+    toolchain: shader_tools.MetalToolchain,
+) -> str needs { std.sys.Process } fails { HubError } {
+    let metal_ver = run_version_probe(toolchain.metal_bin, "metal")?
+    let metallib_ver = run_version_probe(toolchain.metallib_bin, "metallib")?
+    let fp = parse_toolchain_version(metal_ver, metallib_ver)
+    if shader_tools.has_nul_byte(fp) {
+        fail .ToolchainUnavailable { message: "toolchain version output contained NUL byte" }
+    }
+    fp
+}
+
+// ---------------------------------------------------------------------------
+// Per-backend translation
+// ---------------------------------------------------------------------------
+
+priv fn check_expected_stage(
+    expected: Option<shader_types.ShaderStage>,
+    actual: shader_types.ShaderStage,
+) fails { HubError } {
+    if expected is .Some(want) && want != actual {
+        fail .InvalidInput {
+            message: "expected ${want.as_str()} shader, got ${actual.as_str()}"
+        }
+    }
+}
+
+priv fn sm13_reflection_summary(
+    t: native_sm13.Translation,
+    raw_bytes: [u8],
+    optimize: bool,
+) -> ReflectionSummary {
+    let meta = t.metadata(raw_bytes, optimize)
+    let raw = meta.reflection()
+    let cb_bytes = t.bindings.constant_bytes()
+    let bindings: Vec<BindingInfo> = []
+    if cb_bytes > 0u64 {
+        bindings.push(BindingInfo {
+            kind: .ConstantBuffer
+            space: 0u32
+            slot: 0u32
+            msl_index: .Some(native_sm13.CONSTANT_BUFFER.to_u32())
+            size_bytes: cb_bytes
+            read: true
+            write: false
+            name: "constants"
+        })
+    }
+    for s in t.bindings.samplers {
+        let idx = s.register.to_u32()
+        bindings.push(BindingInfo {
+            kind: .Texture
+            space: 0u32
+            slot: idx
+            msl_index: .Some(idx)
+            size_bytes: 0u64
+            read: true
+            write: false
+            name: "texture$idx"
+        })
+        bindings.push(BindingInfo {
+            kind: .Sampler
+            space: 0u32
+            slot: idx
+            msl_index: .Some(idx)
+            size_bytes: 0u64
+            read: true
+            write: false
+            name: "sampler$idx"
+        })
+    }
+    ReflectionSummary {
+        stage: t.version.stage
+        entry_point: t.entry_point.clone()
+        threadgroup_size: .None
+        bindings
+        input_count: t.inputs.len()
+        output_count: t.outputs.len()
+        constant_bytes: cb_bytes
+        push_constant_bytes: 0u32
+        discards: t.discards
+        uses_derivatives: t.uses_derivatives
+        raw
+    }
+}
+
+priv fn translate_sm13(
+    req: ShaderRequest,
+    input_hash: shader_types.Hash128,
+) -> TranslatedShader fails { HubError } {
+    let t = try { native_sm13.translate_with_options(req.bytes, req.optimize)? } catch {
+        e => fail map_sm13_err(e)
+    }
+    check_expected_stage(req.expected_stage, t.version.stage)?
+    if req.entry_point is .Some(ep) && ep != t.entry_point {
+        fail .InvalidInput {
+            message: "native-sm1-3 uses fixed entry point '${t.entry_point}', got '$ep'"
+        }
+    }
+    let reflection = sm13_reflection_summary(t, req.bytes, req.optimize)
+    TranslatedShader {
+        msl: t.msl
+        entry_point: t.entry_point
+        stage: t.version.stage
+        format: .Sm13
+        producer: .NativeSm13
+        reflection
+        warnings: []
+        input_hash
+    }
+}
+
+priv fn dxbc_binding_kind(b: native_dxbc.Binding) -> (BindingKind, u64) {
+    match b.resource {
+        .ConstantBuffer { vectors } => (.ConstantBuffer, vectors.to_u64() * 16u64)
+        .RawBuffer | .StructuredBuffer { .. } | .TypedBuffer(_) => {
+            if b.write { (.StorageBuffer, 0u64) } else { (.ReadBuffer, 0u64) }
+        }
+        .Texture2D(_) | .Texture2DArray(_) | .TextureCube(_) => {
+            if b.write { (.StorageTexture, 0u64) } else { (.Texture, 0u64) }
+        }
+        .Sampler => (.Sampler, 0u64)
+    }
+}
+
+priv fn dxbc_binding_name(b: native_dxbc.Binding) -> str {
+    let prefix = match b.class {
+        .Cbv => "cb"
+        .Srv => "t"
+        .Uav => "u"
+        .Sampler => "s"
+    }
+    "$prefix${b.register}"
+}
+
+priv fn translate_dxbc(
+    req: ShaderRequest,
+    input_hash: shader_types.Hash128,
+) -> TranslatedShader fails { HubError } {
+    let dxbc_req = native_dxbc.CompileRequest.new(req.bytes, req.root_signature, req.compile_options)
+    dxbc_req.entry_point = req.entry_point.clone()
+    dxbc_req.expected_stage = req.expected_stage
+    let t = try { native_dxbc.translate_with_profile(dxbc_req, req.profile, req.rtz_half_pack)? } catch {
+        e => fail map_dxbc_err(e)
+    }
+    let stage = t.reflection.stage
+    let entry_point = t.reflection.function_name.clone()
+    let bindings: Vec<BindingInfo> = Vec.with_capacity(t.bindings.len())
+    let const_bytes: u64 = 0u64
+    for b in t.bindings {
+        let (kind, sz) = dxbc_binding_kind(b)
+        const_bytes = std.u64.saturating_add(const_bytes, sz)
+        bindings.push(BindingInfo {
+            kind
+            space: 0u32
+            slot: b.register
+            msl_index: .None
+            size_bytes: sz
+            read: b.read
+            write: b.write
+            name: dxbc_binding_name(b)
+        })
+    }
+    let discards = match t.reflection.info.fragment_summary() {
+        .Some(fs) => fs.discards
+        .None => false
+    }
+    let reflection = ReflectionSummary {
+        stage
+        entry_point: entry_point.clone()
+        threadgroup_size: t.reflection.threadgroup_size()
+        bindings
+        input_count: t.inputs.len()
+        output_count: t.outputs.len()
+        constant_bytes: const_bytes
+        push_constant_bytes: 0u32
+        discards
+        uses_derivatives: false
+        raw: t.reflection
+    }
+    TranslatedShader {
+        msl: t.msl
+        entry_point
+        stage
+        format: .DxbcSm45
+        producer: .NativeDxbc
+        reflection
+        warnings: []
+        input_hash
+    }
+}
+
+priv fn translate_dxil(
+    req: ShaderRequest,
+    input_hash: shader_types.Hash128,
+) -> TranslatedShader fails { HubError } {
+    let target = build_metal_target(req)?
+    let dxil_req = native_dxil.CompileRequest.default_for(req.bytes)
+    dxil_req.entry = req.entry_point.clone()
+    dxil_req.root_signature = req.root_signature.clone()
+    dxil_req.options = req.compile_options.clone()
+    dxil_req.profile = req.profile
+    dxil_req.target = target
+    dxil_req.synthesize_root_signature = req.synthesize_root_signature
+    dxil_req.rtz_half_pack = req.rtz_half_pack
+    dxil_req.sample_mask = req.compile_options.sample_mask
+    let t = try { native_dxil.translate(dxil_req)? } catch {
+        e => fail map_dxil_err(e)
+    }
+    check_expected_stage(req.expected_stage, t.stage)?
+    let reflection = reflection_summary_from_raw(t.reflection)
+    if t.stage == .Compute {
+        reflection.threadgroup_size = .Some(t.numthreads)
+    }
+    let warnings = t.warnings
+    if t.refined_phi_count > 0u64 {
+        warnings.push("refined ${t.refined_phi_count} undef PHI edge(s)")
+    }
+    TranslatedShader {
+        msl: t.msl
+        entry_point: t.entry_name
+        stage: t.stage
+        format: .DxilSm6
+        producer: .NativeDxil
+        reflection
+        warnings
+        input_hash
+    }
+}
+
+priv fn spirv_binding_info(b: spirv_msl.ReflectedBinding) -> (BindingInfo, shader_types.ResourceLocation) {
+    let (kind, rtype, read, write): (BindingKind, shader_types.ResourceType, bool, bool) = match b.kind {
+        .UniformBuffer => (.ConstantBuffer, .Cbv, true, false)
+        .StorageBuffer => (.StorageBuffer, .Uav, true, true)
+        .Texture => (.Texture, .Srv, true, false)
+        .Sampler => (.Sampler, .Sampler, true, false)
+        .StorageTexture => (.StorageTexture, .Uav, true, true)
+    }
+    let info = BindingInfo {
+        kind
+        space: b.set
+        slot: b.binding
+        msl_index: .Some(b.msl_index)
+        size_bytes: 0u64
+        read
+        write
+        name: b.name.clone()
+    }
+    let loc = shader_types.ResourceLocation {
+        resource_type: rtype
+        space: b.set
+        slot: b.binding
+        top_level_offset: b.msl_index
+        size_bytes: 0u64
+        name: b.name.clone()
+    }
+    (info, loc)
+}
+
+priv fn translate_spirv(
+    req: ShaderRequest,
+    input_hash: shader_types.Hash128,
+) -> TranslatedShader fails { HubError } {
+    let opts = req.spirv_options.clone()
+    if req.entry_point is .Some(ep) {
+        opts.entry_point = .Some(ep.clone())
+    }
+    opts.msl_version = metal_std_to_packed(req.msl_std)
+    let t = try { spirv_msl.translate_bytes(req.bytes, opts)? } catch {
+        e => fail map_spirv_err(e)
+    }
+    check_expected_stage(req.expected_stage, t.stage)?
+    let bindings: Vec<BindingInfo> = Vec.with_capacity(t.bindings.len())
+    let resources: Vec<shader_types.ResourceLocation> = Vec.with_capacity(t.bindings.len())
+    for b in t.bindings {
+        let (bi, rl) = spirv_binding_info(b)
+        bindings.push(bi)
+        resources.push(rl)
+    }
+    let stage_info: shader_types.StageInfo = match t.stage {
+        .Compute => .Compute { threadgroup_size: [t.workgroup_size.0, t.workgroup_size.1, t.workgroup_size.2] }
+        .Vertex => {
+            let attrs: Vec<shader_types.VertexAttribute> = Vec.with_capacity(t.vertex_inputs.len())
+            for vi in t.vertex_inputs {
+                attrs.push(shader_types.VertexAttribute {
+                    name: vi.name.clone()
+                    attribute_index: (vi.location & 0xFFu32).to_u8()
+                })
+            }
+            .Vertex {
+                instance_id_index: -1i32
+                vertex_id_index: -1i32
+                vertex_output_size_in_bytes: 0u32
+                needs_draw_params: false
+                inputs: attrs
+            }
+        }
+        .Fragment => .Fragment {
+            num_render_targets: t.fragment_outputs.len().to_i32()
+            rt_index_int: 0u8
+            discards: false
+        }
+        _ => .None
+    }
+    let raw = shader_types.ShaderReflection {
+        stage: t.stage
+        function_name: t.entry_point.clone()
+        resources
+        needs_function_constants: false
+        function_constants: []
+        info: stage_info
+        json: SPIRV_MSL_REFLECTION_TAG
+    }
+    let tg: Option<[u32; 3]> = if t.stage == .Compute {
+        .Some([t.workgroup_size.0, t.workgroup_size.1, t.workgroup_size.2])
+    } else {
+        .None
+    }
+    let reflection = ReflectionSummary {
+        stage: t.stage
+        entry_point: t.entry_point.clone()
+        threadgroup_size: tg
+        bindings
+        input_count: t.vertex_inputs.len()
+        output_count: t.fragment_outputs.len()
+        constant_bytes: 0u64
+        push_constant_bytes: t.push_constant_size
+        discards: false
+        uses_derivatives: false
+        raw
+    }
+    TranslatedShader {
+        msl: t.msl
+        entry_point: t.entry_point
+        stage: t.stage
+        format: .Spirv
+        producer: .SpirvMsl
+        reflection
+        warnings: []
+        input_hash
+    }
+}
+
+priv fn translate_passthrough_msl(
+    req: ShaderRequest,
+    input_hash: shader_types.Hash128,
+) -> TranslatedShader fails { HubError } {
+    if std.bytes.find_byte(req.bytes, 0u64, req.bytes.len(), 0u8) < req.bytes.len() {
+        fail .InvalidInput { message: "MSL source must not contain NUL bytes" }
+    }
+    let msl = try { std.text.from_utf8_slice(req.bytes)? } catch {
+        std.Malformed { .. } => fail .InvalidInput { message: "MSL source is not valid UTF-8" }
+    }
+    if msl.trim().is_empty() {
+        fail .InvalidInput { message: "MSL source must not be empty or whitespace-only" }
+    }
+    let stage = req.expected_stage ?? .Invalid
+    let entry_point = (req.entry_point ?? "").clone()
+    let raw = make_empty_raw_reflection(stage, entry_point, PASSTHROUGH_MSL_REFLECTION_TAG)
+    let reflection = reflection_summary_from_raw(raw)
+    TranslatedShader {
+        msl
+        entry_point
+        stage
+        format: .MslSource
+        producer: .PassthroughMsl
+        reflection
+        warnings: []
+        input_hash
+    }
+}
+
+/// Translate `req` into Metal Shading Language source and unified reflection.
+/// Pure (zero filesystem, environment, or process effects).
+pub fn translate(req: ShaderRequest) -> TranslatedShader fails { HubError } {
+    let (_, producer) = resolve_format_and_producer(req)?
+    let input_hash = shader_types.hash128(req.bytes)
+    match producer {
+        .NativeSm13 => translate_sm13(req, input_hash)?
+        .NativeDxbc => translate_dxbc(req, input_hash)?
+        .NativeDxil => translate_dxil(req, input_hash)?
+        .SpirvMsl => translate_spirv(req, input_hash)?
+        .PassthroughMsl => translate_passthrough_msl(req, input_hash)?
+        .PassthroughMtlb => {
+            fail .UnsupportedFormat {
+                format: .Mtlb
+                message: "precompiled MTLB cannot be translated back to MSL source; use compile_to_metallib"
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Offline `.metallib` compilation & Tier-1 cache integration
+// ---------------------------------------------------------------------------
+
+priv fn resolve_temp_dir(explicit: Option<str>) -> str needs { std.sys.Env } fails { HubError } {
+    match explicit {
+        .Some(d) => {
+            if d.is_empty() || shader_tools.has_nul_byte(d) {
+                fail .InvalidInput { message: "temp_dir must be non-empty and contain no NUL bytes" }
+            }
+            d.clone()
+        }
+        .None => std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    }
+}
+
+priv fn metallib_export_stage(ft: shader_tools.MetallibFunctionType) -> Option<shader_types.ShaderStage> {
+    match ft {
+        .Vertex => .Some(.Vertex)
+        .Fragment => .Some(.Fragment)
+        .Kernel => .Some(.Compute)
+        .Mesh => .Some(.Mesh)
+        .Object => .Some(.Amplification)
+        _ => .None
+    }
+}
+
+priv fn select_exported_function(
+    info: shader_tools.MetallibInfo,
+    wanted: Option<str>,
+    is_compile: bool,
+) -> (str, shader_types.ShaderStage) fails { HubError } {
+    let func: shader_tools.MetallibFunction = match wanted {
+        .Some(ep) => {
+            match info.find_function(ep) {
+                .Some(f) => f
+                .None => {
+                    if is_compile {
+                        fail .CompileFailed {
+                            tool: "metallib"
+                            exit_code: 0i32
+                            stderr: "compiled MTLB does not export expected function '$ep'"
+                        }
+                    }
+                    fail .InvalidInput { message: "MTLB does not export function '$ep'" }
+                }
+            }
+        }
+        .None => {
+            if info.functions.is_empty() {
+                if is_compile {
+                    fail .CompileFailed {
+                        tool: "metallib"
+                        exit_code: 0i32
+                        stderr: "compiled MTLB contains no public functions"
+                    }
+                }
+                fail .InvalidInput { message: "MTLB contains no public functions" }
+            }
+            info.functions[0].clone()
+        }
+    }
+    let .Some(stage) = metallib_export_stage(func.func_type) else {
+        fail .UnsupportedShader {
+            producer: if is_compile { .PassthroughMsl } else { .PassthroughMtlb }
+            message: "MTLB function '${func.name}' has non-pipeline function type"
+        }
+    }
+    (func.name, stage)
+}
+
+priv fn validate_cached_entry(
+    cached: shader_types.CompiledShader,
+    expected_key: shader_types.Hash128,
+    expected_producer: Producer,
+) fails { HubError } {
+    if cached.key != expected_key {
+        fail .CacheError {
+            message: "cached shader key mismatch: expected ${expected_key.to_hex()}, got ${cached.key.to_hex()}"
+        }
+    }
+    match producer_of_compiled(cached) {
+        .Some(actual) if actual == expected_producer => {}
+        .Some(actual) => {
+            fail .CacheError {
+                message: "cached shader producer mismatch: expected '${expected_producer.as_str()}', got '${actual.as_str()}'"
+            }
+        }
+        .None => {
+            fail .CacheError {
+                message: "cached shader carries foreign or unlabelled producer '${cached.producer.as_str()}'"
+            }
+        }
+    }
+    let _ = try { shader_tools.parse_metallib(cached.metallib)? } catch {
+        e => fail .CacheError { message: "corrupt cached metallib: ${e.message()}" }
+    }
+    let _ = try { shader_types.verify_shader_library(cached)? } catch {
+        e => fail .CacheError { message: "cached metallib verification failed: ${e.message()}" }
+    }
+}
+
+priv fn validate_sm13_compile_profile(req: ShaderRequest) -> (shader_types.MetalTarget, u16, u16) fails { HubError } {
+    let (_, major, minor) = resolve_min_os(req)?
+    if !(req.msl_std is .Metal4_0 | .Metal4_1) {
+        fail .UnsupportedShader {
+            producer: .NativeSm13
+            message: "native-sm1-3 requires Metal 4.0 or 4.1 (got ${req.msl_std.as_str()})"
+        }
+    }
+    if req.fast_math {
+        fail .UnsupportedShader {
+            producer: .NativeSm13
+            message: "native-sm1-3 requires fast_math to be disabled"
+        }
+    }
+    if req.msl_std == .Metal4_1 && major < 27u16 {
+        fail .UnsupportedShader {
+            producer: .NativeSm13
+            message: "Metal 4.1 requires minimum OS version 27.0 or newer (got $major.$minor)"
+        }
+    }
+    let base = match req.sdk {
+        .MacOs => shader_types.MetalTarget.macos(major, minor)
+        .IOs => shader_types.MetalTarget.ios(major, minor)
+        .IOsSimulator => shader_types.MetalTarget.ios_simulator(major, minor)
+    }
+    let target = if req.msl_std == .Metal4_0 { base.with_msl40() } else { base }
+    (target, major, minor)
+}
+
+priv fn build_compiled_miss(
+    req: ShaderRequest,
+    fmt: ShaderInputFormat,
+    producer: Producer,
+    key: shader_types.Hash128,
+    input_hash: shader_types.Hash128,
+    toolchain: Option<shader_tools.MetalToolchain>,
+    fingerprint: str,
+) -> (shader_types.CompiledShader, CompiledArtifact) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { HubError } {
+    if producer == .PassthroughMtlb {
+        let info = try { shader_tools.parse_metallib(req.bytes)? } catch {
+            e => fail .InvalidInput { message: "invalid MTLB input: ${e.message()}" }
+        }
+        let (entry_point, stage) = select_exported_function(info, req.entry_point, false)?
+        check_expected_stage(req.expected_stage, stage)?
+        let raw = make_empty_raw_reflection(stage, entry_point, "")
+        let metallib = req.bytes.clone()
+        let compiled = shader_types.CompiledShader {
+            producer: .Metallib
+            native_bindings: .None
+            metallib: metallib.clone()
+            function_name: entry_point.clone()
+            stage
+            reflection: raw.clone()
+            key
+        }
+        let _ = try { shader_types.verify_shader_library(compiled)? } catch {
+            e => fail map_shader_err(.PassthroughMtlb, e)
+        }
+        let artifact = CompiledArtifact {
+            key
+            input_hash
+            format: fmt
+            producer
+            stage
+            entry_point
+            metallib
+            msl: .None
+            reflection: raw
+            warnings: []
+            cache_hit: false
+            toolchain_fingerprint: fingerprint.clone()
+        }
+        return (compiled, artifact)
+    }
+
+    let .Some(tc) = toolchain else {
+        fail .ToolchainUnavailable {
+            message: "no Metal toolchain available to compile '${producer.as_str()}' shader"
+        }
+    }
+
+    let tool_opts = build_tool_compile_options(req)?
+    let temp_dir = resolve_temp_dir(req.temp_dir)?
+
+    if producer == .NativeSm13 {
+        let (target, _, _) = validate_sm13_compile_profile(req)?
+        let ident = sm13_identity_for(req, fingerprint)?
+        let spec = native_sm13.ToolchainSpec {
+            compiler: ident.compiler.clone()
+            toolchain: ident.toolchain.clone()
+            target: .Some(target)
+        }
+        let prep = try {
+            native_sm13.prepare_compile_for_namespace(
+                req.bytes,
+                req.expected_stage,
+                spec,
+                ident.ns,
+                native_sm13.OfflineCompileOptions { optimize: req.optimize, cache_only: false },
+            )?
+        } catch {
+            e => fail map_shader_err(.NativeSm13, e)
+        }
+        if req.entry_point is .Some(ep) && ep != prep.translation.entry_point {
+            fail .InvalidInput {
+                message: "native-sm1-3 uses fixed entry point '${prep.translation.entry_point}', got '$ep'"
+            }
+        }
+        let msl = prep.translation.msl.clone()
+        let msl_bytes: [u8] = msl
+        let metallib = try {
+            shader_tools.compile_msl_to_metallib(tc, msl_bytes, tool_opts, temp_dir)?
+        } catch {
+            e => fail map_tool_err(e)
+        }
+        let info = try { shader_tools.parse_metallib(metallib)? } catch {
+            e => fail .CompileFailed {
+                tool: "metallib"
+                exit_code: 0i32
+                stderr: "invalid MTLB output: ${e.message()}"
+            }
+        }
+        if info.find_function(prep.translation.entry_point).is_none() {
+            fail .CompileFailed {
+                tool: "metallib"
+                exit_code: 0i32
+                stderr: "compiled MTLB missing expected function '${prep.translation.entry_point}'"
+            }
+        }
+        let compiled = prep.finish(metallib.clone())
+        if compiled.key != key {
+            fail .CacheError { message: "internal SM1-3 cache key mismatch" }
+        }
+        try { compiled.validate_sm13()? } catch {
+            e => fail map_shader_err(.NativeSm13, e)
+        }
+        let _ = try { shader_types.verify_shader_library(compiled)? } catch {
+            e => fail map_shader_err(.NativeSm13, e)
+        }
+        let artifact = CompiledArtifact {
+            key
+            input_hash
+            format: fmt
+            producer
+            stage: compiled.stage
+            entry_point: compiled.function_name.clone()
+            metallib
+            msl: .Some(msl)
+            reflection: compiled.reflection.clone()
+            warnings: []
+            cache_hit: false
+            toolchain_fingerprint: fingerprint.clone()
+        }
+        return (compiled, artifact)
+    }
+
+    let translated = match producer {
+        .NativeDxbc => translate_dxbc(req, input_hash)?
+        .NativeDxil => translate_dxil(req, input_hash)?
+        .SpirvMsl => translate_spirv(req, input_hash)?
+        .PassthroughMsl => translate_passthrough_msl(req, input_hash)?
+        _ => fail .InvalidInput { message: "unexpected producer '${producer.as_str()}'" }
+    }
+    let msl_bytes: [u8] = translated.msl
+    let metallib = try {
+        shader_tools.compile_msl_to_metallib(tc, msl_bytes, tool_opts, temp_dir)?
+    } catch {
+        e => fail map_tool_err(e)
+    }
+    let info = try { shader_tools.parse_metallib(metallib)? } catch {
+        e => fail .CompileFailed {
+            tool: "metallib"
+            exit_code: 0i32
+            stderr: "invalid MTLB output: ${e.message()}"
+        }
+    }
+    let final_entry = translated.entry_point.clone()
+    let final_stage = translated.stage
+    let final_raw = translated.reflection.raw.clone()
+    if producer == .PassthroughMsl {
+        let (ep, st) = select_exported_function(info, req.entry_point, true)?
+        check_expected_stage(req.expected_stage, st)?
+        final_entry = ep
+        final_stage = st
+        final_raw.function_name = final_entry.clone()
+        final_raw.stage = final_stage
+    } else if info.find_function(final_entry).is_none() {
+        fail .CompileFailed {
+            tool: "metallib"
+            exit_code: 0i32
+            stderr: "compiled MTLB missing expected function '$final_entry'"
+        }
+    }
+    let compiled = shader_types.CompiledShader {
+        producer: producer.to_shader_producer()
+        native_bindings: .None
+        metallib: metallib.clone()
+        function_name: final_entry.clone()
+        stage: final_stage
+        reflection: final_raw.clone()
+        key
+    }
+    let _ = try { shader_types.verify_shader_library(compiled)? } catch {
+        e => fail map_shader_err(producer, e)
+    }
+    let artifact = CompiledArtifact {
+        key
+        input_hash
+        format: fmt
+        producer
+        stage: final_stage
+        entry_point: final_entry
+        metallib
+        msl: .Some(translated.msl)
+        reflection: final_raw
+        warnings: translated.warnings
+        cache_hit: false
+        toolchain_fingerprint: fingerprint.clone()
+    }
+    (compiled, artifact)
+}
+
+/// Compile `req` to a validated `.metallib` using an explicit `toolchain_fingerprint`
+/// and optional `toolchain` (`.None` supports cache-only lookups and `PassthroughMtlb`,
+/// returning `HubError.ToolchainUnavailable` on any compilation miss without writing
+/// to `cache`).
+pub fn compile_to_metallib_with_fingerprint(
+    req: ShaderRequest,
+    toolchain: Option<shader_tools.MetalToolchain>,
+    toolchain_fingerprint: str,
+    mut cache: shader_cache.ShaderCache,
+) -> CompiledArtifact needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { HubError } {
+    let (fmt, producer) = resolve_format_and_producer(req)?
+    let input_hash = shader_types.hash128(req.bytes)
+    let key = cache_key_for_producer(req, producer, toolchain_fingerprint)?
+
+    let cached_opt = try { cache.load(key)? } catch {
+        e => fail map_cache_err(e)
+    }
+    if cached_opt is .Some(cached) {
+        validate_cached_entry(cached, key, producer)?
+        return CompiledArtifact {
+            key
+            input_hash
+            format: fmt
+            producer
+            stage: cached.stage
+            entry_point: cached.function_name
+            metallib: cached.metallib
+            msl: .None
+            reflection: cached.reflection
+            warnings: []
+            cache_hit: true
+            toolchain_fingerprint: toolchain_fingerprint.clone()
+        }
+    }
+
+    let (compiled, artifact) = build_compiled_miss(
+        req,
+        fmt,
+        producer,
+        key,
+        input_hash,
+        toolchain,
+        toolchain_fingerprint,
+    )?
+    try { cache.store(move compiled)? } catch {
+        e => fail map_cache_err(e)
+    }
+    artifact
+}
+
+/// Translate and compile `req` to a validated `.metallib`, checking `cache` first
+/// (validating `MTLB` structure via `shader_tools` and exact `Producer` tag) and
+/// persisting freshly compiled libraries back to `cache`.
+/// Probes `toolchain`'s version fingerprint via `metal --version` and
+/// `metallib --version` (skipped for `PassthroughMtlb`) and returns
+/// `HubError.ToolchainUnavailable` cleanly without writing bogus cache entries.
+pub fn compile_to_metallib(
+    req: ShaderRequest,
+    toolchain: shader_tools.MetalToolchain,
+    mut cache: shader_cache.ShaderCache,
+) -> CompiledArtifact needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { HubError } {
+    let (_, producer) = resolve_format_and_producer(req)?
+    let fingerprint = if producer == .PassthroughMtlb {
+        PASSTHROUGH_MTLB_FINGERPRINT
+    } else {
+        probe_toolchain_fingerprint(toolchain)?
+    }
+    compile_to_metallib_with_fingerprint(req, .Some(toolchain.clone()), fingerprint, mut cache)?
+}
+
+/// Compile `req` to a validated `.metallib` without reading or writing a cache,
+/// using a caller-supplied `toolchain_fingerprint`.
+pub fn compile_to_metallib_uncached_with_fingerprint(
+    req: ShaderRequest,
+    toolchain: Option<shader_tools.MetalToolchain>,
+    toolchain_fingerprint: str,
+) -> CompiledArtifact needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { HubError } {
+    let (fmt, producer) = resolve_format_and_producer(req)?
+    let input_hash = shader_types.hash128(req.bytes)
+    let key = cache_key_for_producer(req, producer, toolchain_fingerprint)?
+    let (_, artifact) = build_compiled_miss(
+        req,
+        fmt,
+        producer,
+        key,
+        input_hash,
+        toolchain,
+        toolchain_fingerprint,
+    )?
+    artifact
+}
+
+/// Compile `req` to a validated `.metallib` without reading or writing a cache.
+pub fn compile_to_metallib_uncached(
+    req: ShaderRequest,
+    toolchain: shader_tools.MetalToolchain,
+) -> CompiledArtifact needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { HubError } {
+    let (_, producer) = resolve_format_and_producer(req)?
+    let fingerprint = if producer == .PassthroughMtlb {
+        PASSTHROUGH_MTLB_FINGERPRINT
+    } else {
+        probe_toolchain_fingerprint(toolchain)?
+    }
+    compile_to_metallib_uncached_with_fingerprint(req, .Some(toolchain.clone()), fingerprint)?
+}
+
+// ---------------------------------------------------------------------------
+// Batch translation & compilation helpers
+// ---------------------------------------------------------------------------
+
+priv fn record_batch_error(mut counts: BatchCounts, err: HubError) {
+    match err {
+        .InvalidInput { .. } => counts.invalid += 1u64
+        .UnsupportedFormat { .. } | .UnsupportedShader { .. } => counts.unsupported += 1u64
+        .ToolchainUnavailable { .. }
+        | .CompileFailed { .. }
+        | .CacheError { .. }
+        | .IoError { .. } => counts.failed += 1u64
+    }
+}
+
+/// Translate every request in `requests` independently, returning exact outcome
+/// counts and per-item results in input order.
+pub fn batch_translate(requests: [ShaderRequest]) -> BatchTranslateSummary {
+    let counts = BatchCounts {}
+    let items: Vec<BatchTranslateItem> = Vec.with_capacity(requests.len())
+    for i in 0u64..requests.len() {
+        let req = requests[i]
+        let label = req.label.clone()
+        let res = try translate(req)
+        match res {
+            .Ok(_) => counts.ok += 1u64
+            .Err(err) => record_batch_error(mut counts, err)
+        }
+        items.push(BatchTranslateItem { index: i, label, result: res })
+    }
+    BatchTranslateSummary { counts, items }
+}
+
+/// Compile every request in `requests` independently against `cache`, using a
+/// caller-supplied `toolchain_fingerprint` (avoiding repeated version probes).
+pub fn batch_compile_with_fingerprint(
+    requests: [ShaderRequest],
+    toolchain: Option<shader_tools.MetalToolchain>,
+    toolchain_fingerprint: str,
+    mut cache: shader_cache.ShaderCache,
+) -> BatchCompileSummary needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let counts = BatchCounts {}
+    let items: Vec<BatchCompileItem> = Vec.with_capacity(requests.len())
+    for i in 0u64..requests.len() {
+        let req = requests[i]
+        let label = req.label.clone()
+        let res = try compile_to_metallib_with_fingerprint(
+            req,
+            toolchain,
+            toolchain_fingerprint,
+            mut cache,
+        )
+        match res {
+            .Ok(art) => {
+                counts.ok += 1u64
+                if art.cache_hit {
+                    counts.cache_hits += 1u64
+                }
+            }
+            .Err(err) => record_batch_error(mut counts, err)
+        }
+        items.push(BatchCompileItem { index: i, label, result: res })
+    }
+    BatchCompileSummary { counts, items }
+}
+
+/// Compile every request in `requests` independently against `cache`, probing
+/// `toolchain`'s version fingerprint at most once across the batch.
+pub fn batch_compile(
+    requests: [ShaderRequest],
+    toolchain: shader_tools.MetalToolchain,
+    mut cache: shader_cache.ShaderCache,
+) -> BatchCompileSummary needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let cached_fp: Option<Result<str, HubError>> = .None
+    let tc_opt: Option<shader_tools.MetalToolchain> = .Some(toolchain.clone())
+    let counts = BatchCounts {}
+    let items: Vec<BatchCompileItem> = Vec.with_capacity(requests.len())
+    for i in 0u64..requests.len() {
+        let req = requests[i]
+        let label = req.label.clone()
+        let res: Result<CompiledArtifact, HubError> = try {
+            let (_, producer) = resolve_format_and_producer(req)?
+            let fp = if producer == .PassthroughMtlb {
+                PASSTHROUGH_MTLB_FINGERPRINT
+            } else {
+                let probed = match cached_fp {
+                    .Some(prev) => prev.clone()
+                    .None => {
+                        let r = try probe_toolchain_fingerprint(toolchain)
+                        cached_fp = .Some(r.clone())
+                        r
+                    }
+                }
+                match probed {
+                    .Ok(s) => s
+                    .Err(e) => fail e
+                }
+            }
+            compile_to_metallib_with_fingerprint(req, tc_opt, fp, mut cache)?
+        }
+        match res {
+            .Ok(art) => {
+                counts.ok += 1u64
+                if art.cache_hit {
+                    counts.cache_hits += 1u64
+                }
+            }
+            .Err(err) => record_batch_error(mut counts, err)
+        }
+        items.push(BatchCompileItem { index: i, label, result: res })
+    }
+    BatchCompileSummary { counts, items }
+}

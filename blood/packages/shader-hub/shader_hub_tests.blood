@@ -1,0 +1,1142 @@
+/// Unit, cache-isolation, fixture, and live offline `xcrun metal` / `metallib`
+/// end-to-end tests for `shader_hub`.
+namespace shader_hub
+
+// ---------------------------------------------------------------------------
+// Minimal shader fixture builders (SM 1-3, DXBC SM 5.0, SPIR-V 1.3, MTLB)
+// ---------------------------------------------------------------------------
+
+priv fn words_to_le_bytes(words: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(words.len() * 4u64)
+    for w in words {
+        port_bytes.append_u32_le(mut out, w)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Minimal `vs_1_1` (`m4x4 oPos, v0, c4; mov oT0.xy, v7; end`).
+priv fn sample_sm13_vs1() -> Vec<u8> {
+    words_to_le_bytes([
+        0xFFFE_0101u32,
+        20u32, 0xC00F_0000u32, 0x90E4_0000u32, 0xA0E4_0004u32,
+        1u32, 0xE003_0000u32, 0x90E4_0007u32,
+        0x0000_FFFFu32,
+    ])
+}
+
+/// Minimal `ps_2_0` (`dcl t0.xy; dcl_2d s3; texld r0, t0, s3; mov oC0, r0.zyxw; end`).
+priv fn sample_sm13_ps2() -> Vec<u8> {
+    words_to_le_bytes([
+        0xFFFF_0200u32,
+        0x0200_001Fu32, 0x8000_0000u32, 0xB003_0000u32,
+        0x0200_001Fu32, 0x9000_0000u32, 0xA00F_0803u32,
+        0x0300_0042u32, 0x800F_0000u32, 0xB0E4_0000u32, 0xA0E4_0803u32,
+        0x0200_0001u32, 0x800F_0800u32, 0x80C6_0000u32,
+        0x0000_FFFFu32,
+    ])
+}
+
+priv struct SigRow {
+    name: str
+    idx: u32
+    sys: u32
+    ty: u32
+    reg: u32
+    mask: u8
+    rw: u8
+}
+
+priv fn make_signature(rows: [SigRow]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut out, rows.len().to_u32())
+    port_bytes.append_u32_le(mut out, 8u32)
+    let names = std.bytes.Bytes.new()
+    for r in rows {
+        let off = 8u64 + 24u64 * rows.len() + names.len()
+        port_bytes.append_u32_le(mut out, off.to_u32())
+        port_bytes.append_u32_le(mut out, r.idx)
+        port_bytes.append_u32_le(mut out, r.sys)
+        port_bytes.append_u32_le(mut out, r.ty)
+        port_bytes.append_u32_le(mut out, r.reg)
+        port_bytes.append_u32_le(mut out, r.mask.to_u32() | (r.rw.to_u32() << 8))
+        let nb: [u8] = r.name
+        names.push_bytes(nb)
+        names.push_byte(0u8)
+    }
+    out.push_bytes(names.view_of())
+    while (out.len() % 4u64) != 0u64 {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_shex(version: u32, body: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity((body.len() + 2u64) * 4u64)
+    port_bytes.append_u32_le(mut out, version)
+    port_bytes.append_u32_le(mut out, body.len().to_u32() + 2u32)
+    for w in body {
+        port_bytes.append_u32_le(mut out, w)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_dxbc_shader(
+    profile: u32,
+    inputs: [SigRow],
+    outputs: [SigRow],
+    body: [u32],
+) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let code = make_shex(profile, body)
+    let isgn = make_signature(inputs)
+    let osgn = make_signature(outputs)
+    let part = if (profile & 0xFFu32) < 0x50u32 { dxbc_core.FOURCC_SHDR } else { dxbc_core.FOURCC_SHEX }
+    let b = dxbc_core.ContainerBuilder.new()
+    b.push(dxbc_core.FOURCC_ISGN, isgn)?
+    b.push(dxbc_core.FOURCC_OSGN, osgn)?
+    b.push(part, code)?
+    b.finish()?
+}
+
+priv fn sample_dxbc_vs5() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    make_dxbc_shader(
+        0x0001_0050u32,
+        [SigRow { name: "POSITION", idx: 0u32, sys: 0u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 15u8 }],
+        [SigRow { name: "SV_Position", idx: 0u32, sys: 1u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 0u8 }],
+        [
+            0x0300_005Fu32, 0x0010_10F2u32, 0u32,
+            0x0400_0067u32, 0x0010_20F2u32, 0u32, 1u32,
+            0x0500_0036u32, 0x0010_20F2u32, 0u32, 0x0010_1E46u32, 0u32,
+            0x0100_003Eu32,
+        ],
+    )?
+}
+
+priv fn sample_dxbc_ps5() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    make_dxbc_shader(
+        0x0000_0050u32,
+        [],
+        [SigRow { name: "SV_Target", idx: 0u32, sys: 0u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 0u8 }],
+        [
+            0x0300_0065u32, 0x0010_20F2u32, 0u32,
+            0x0800_0036u32, 0x0010_20F2u32, 0u32, 0x0000_4002u32,
+            0u32, 0x3F80_0000u32, 0x3F80_0000u32, 0x3F80_0000u32,
+            0x0100_003Eu32,
+        ],
+    )?
+}
+
+priv fn sample_dxbc_cs5() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    make_dxbc_shader(
+        0x0005_0050u32,
+        [],
+        [],
+        [
+            0x0100_086Au32,
+            0x0400_0059u32, 0x0020_8E46u32, 0u32, 1u32,
+            0x0400_089Cu32, 0x0011_E000u32, 0u32, 0x0000_5555u32,
+            0x0200_005Fu32, 0x0002_0012u32,
+            0x0400_009Bu32, 64u32, 1u32, 1u32,
+            0x0700_00A4u32, 0x0011_E0F2u32, 0u32, 0x0002_0006u32, 0x0020_8E46u32, 0u32, 0u32,
+            0x0100_003Eu32,
+        ],
+    )?
+}
+
+priv fn mk_desc_range(ty: dxbc_core.DescriptorRangeType, n: u32) -> dxbc_core.DescriptorRange {
+    dxbc_core.DescriptorRange {
+        range_type: ty
+        num_descriptors: n
+        base_shader_register: 0u32
+        register_space: 0u32
+        flags: 0u32
+        offset_in_descriptors_from_table_start: dxbc_core.DESCRIPTOR_RANGE_OFFSET_APPEND
+    }
+}
+
+priv fn sample_compute_root() -> dxbc_core.RootSignatureDesc {
+    dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: 1u32
+        parameters: [
+            dxbc_core.RootParameter {
+                visibility: 0u32
+                kind: .DescriptorTable([
+                    mk_desc_range(.Cbv, 14u32),
+                    mk_desc_range(.Srv, 128u32),
+                    mk_desc_range(.Uav, 8u32),
+                ])
+            },
+            dxbc_core.RootParameter {
+                visibility: 0u32
+                kind: .DescriptorTable([mk_desc_range(.Sampler, 16u32)])
+            },
+        ]
+        static_samplers: []
+    }
+}
+
+/// Minimal SPIR-V 1.3 word-stream assembler (avoids pulling `spirv_decode` into package deps).
+priv struct SpvAsm {
+    words: Vec<u32>
+}
+
+priv fn SpvAsm.new() -> SpvAsm {
+    SpvAsm { words: [0x0723_0203u32, 0x0001_0300u32, 0u32, 1u32, 0u32] }
+}
+
+priv fn SpvAsm.id(mut a: SpvAsm) -> u32 {
+    let next = a.words[3]
+    a.words[3] = next + 1u32
+    next
+}
+
+priv fn SpvAsm.op(mut a: SpvAsm, opcode: u32, operands: [u32]) {
+    let wc = (operands.len() + 1u64).to_u32()
+    a.words.push((wc << 16) | (opcode & 0xFFFFu32))
+    for w in operands {
+        a.words.push(w)
+    }
+}
+
+priv fn SpvAsm.op_str(mut a: SpvAsm, opcode: u32, prefix: [u32], text: str, suffix: [u32]) {
+    let raw: [u8] = text
+    let sw = (raw.len() / 4u64) + 1u64
+    let wc = (1u64 + prefix.len() + sw + suffix.len()).to_u32()
+    a.words.push((wc << 16) | (opcode & 0xFFFFu32))
+    for w in prefix { a.words.push(w) }
+    for wi in 0u64..sw {
+        let base = wi * 4u64
+        let b0 = if base < raw.len() { raw[base].to_u32() } else { 0u32 }
+        let b1 = if base + 1u64 < raw.len() { raw[base + 1u64].to_u32() } else { 0u32 }
+        let b2 = if base + 2u64 < raw.len() { raw[base + 2u64].to_u32() } else { 0u32 }
+        let b3 = if base + 3u64 < raw.len() { raw[base + 3u64].to_u32() } else { 0u32 }
+        a.words.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+    }
+    for w in suffix { a.words.push(w) }
+}
+
+/// Real SPIR-V 1.3 compute shader: `out[i] = in[i] * push.scale + 1.0`, `LocalSize(64, 1, 1)`.
+priv fn sample_spirv_compute() -> Vec<u8> {
+    let a = SpvAsm.new()
+    let t_void = a.id()
+    let t_fn = a.id()
+    let t_f32 = a.id()
+    let t_u32 = a.id()
+    let t_uvec3 = a.id()
+    let t_rta = a.id()
+    let t_buf = a.id()
+    let t_push = a.id()
+    let p_buf = a.id()
+    let p_push = a.id()
+    let p_in_uvec3 = a.id()
+    let p_in_u32 = a.id()
+    let p_sb_f32 = a.id()
+    let p_pc_f32 = a.id()
+    let c_u0 = a.id()
+    let c_f1 = a.id()
+    let v_in = a.id()
+    let v_out = a.id()
+    let v_push = a.id()
+    let v_gid = a.id()
+    let f_main = a.id()
+    let lbl = a.id()
+    let gx_ptr = a.id()
+    let gx = a.id()
+    let in_ptr = a.id()
+    let in_val = a.id()
+    let sc_ptr = a.id()
+    let sc_val = a.id()
+    let mul = a.id()
+    let add = a.id()
+    let out_ptr = a.id()
+
+    a.op(17u32, [1u32]) // OpCapability Shader
+    a.op(14u32, [0u32, 1u32]) // OpMemoryModel Logical GLSL450
+    a.op_str(15u32, [5u32, f_main], "main", [v_gid]) // OpEntryPoint GLCompute
+    a.op(16u32, [f_main, 17u32, 64u32, 1u32, 1u32]) // OpExecutionMode LocalSize
+
+    a.op_str(5u32, [t_buf], "FloatBuf", [])
+    a.op_str(6u32, [t_buf, 0u32], "data", [])
+    a.op_str(5u32, [t_push], "PushData", [])
+    a.op_str(6u32, [t_push, 0u32], "scale", [])
+    a.op_str(5u32, [v_in], "in_buf", [])
+    a.op_str(5u32, [v_out], "out_buf", [])
+
+    a.op(71u32, [t_rta, 6u32, 4u32]) // ArrayStride 4
+    a.op(71u32, [t_buf, 2u32]) // Block
+    a.op(72u32, [t_buf, 0u32, 35u32, 0u32]) // Offset 0
+    a.op(71u32, [t_push, 2u32]) // Block
+    a.op(72u32, [t_push, 0u32, 35u32, 0u32]) // Offset 0
+    a.op(71u32, [v_in, 34u32, 0u32]) // DescriptorSet 0
+    a.op(71u32, [v_in, 33u32, 0u32]) // Binding 0
+    a.op(71u32, [v_in, 24u32]) // NonWritable
+    a.op(71u32, [v_out, 34u32, 0u32]) // DescriptorSet 0
+    a.op(71u32, [v_out, 33u32, 1u32]) // Binding 1
+    a.op(71u32, [v_gid, 11u32, 28u32]) // BuiltIn GlobalInvocationId
+
+    a.op(19u32, [t_void]) // OpTypeVoid
+    a.op(33u32, [t_fn, t_void]) // OpTypeFunction
+    a.op(22u32, [t_f32, 32u32]) // OpTypeFloat 32
+    a.op(21u32, [t_u32, 32u32, 0u32]) // OpTypeInt 32 0
+    a.op(23u32, [t_uvec3, t_u32, 3u32]) // OpTypeVector
+    a.op(29u32, [t_rta, t_f32]) // OpTypeRuntimeArray
+    a.op(30u32, [t_buf, t_rta]) // OpTypeStruct
+    a.op(30u32, [t_push, t_f32]) // OpTypeStruct
+    a.op(32u32, [p_buf, 12u32, t_buf]) // StorageBuffer
+    a.op(32u32, [p_push, 9u32, t_push]) // PushConstant
+    a.op(32u32, [p_in_uvec3, 1u32, t_uvec3]) // Input
+    a.op(32u32, [p_in_u32, 1u32, t_u32])
+    a.op(32u32, [p_sb_f32, 12u32, t_f32])
+    a.op(32u32, [p_pc_f32, 9u32, t_f32])
+
+    a.op(43u32, [t_u32, c_u0, 0u32]) // OpConstant 0u
+    a.op(43u32, [t_f32, c_f1, 0x3F80_0000u32]) // OpConstant 1.0f
+
+    a.op(59u32, [p_buf, v_in, 12u32]) // OpVariable
+    a.op(59u32, [p_buf, v_out, 12u32])
+    a.op(59u32, [p_push, v_push, 9u32])
+    a.op(59u32, [p_in_uvec3, v_gid, 1u32])
+
+    a.op(54u32, [t_void, f_main, 0u32, t_fn]) // OpFunction
+    a.op(248u32, [lbl]) // OpLabel
+    a.op(65u32, [p_in_u32, gx_ptr, v_gid, c_u0]) // OpAccessChain
+    a.op(61u32, [t_u32, gx, gx_ptr]) // OpLoad
+    a.op(65u32, [p_sb_f32, in_ptr, v_in, c_u0, gx])
+    a.op(61u32, [t_f32, in_val, in_ptr])
+    a.op(65u32, [p_pc_f32, sc_ptr, v_push, c_u0])
+    a.op(61u32, [t_f32, sc_val, sc_ptr])
+    a.op(133u32, [t_f32, mul, in_val, sc_val]) // OpFMul
+    a.op(129u32, [t_f32, add, mul, c_f1]) // OpFAdd
+    a.op(65u32, [p_sb_f32, out_ptr, v_out, c_u0, gx])
+    a.op(62u32, [out_ptr, add]) // OpStore
+    a.op(253u32, []) // OpReturn
+    a.op(56u32, []) // OpFunctionEnd
+    words_to_le_bytes(a.words)
+}
+
+/// Build a minimal valid executable `MTLB` container with one `(name, kind)` export.
+priv fn make_synthetic_mtlb(fn_name: str, fn_kind: u8) -> Vec<u8> {
+    let nb: [u8] = fn_name
+    let rec_body = std.bytes.Bytes.new()
+    rec_body.push_bytes(b"NAME")
+    port_bytes.append_u16_le(mut rec_body, (nb.len() + 1u64).to_u16())
+    rec_body.push_bytes(nb)
+    rec_body.push_byte(0u8)
+    rec_body.push_bytes(b"TYPE")
+    port_bytes.append_u16_le(mut rec_body, 1u16)
+    rec_body.push_byte(fn_kind)
+    rec_body.push_bytes(b"ENDT")
+    let rec_size = (rec_body.len() + 4u64).to_u32()
+
+    let fn_list = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut fn_list, 1u32)
+    port_bytes.append_u32_le(mut fn_list, rec_size)
+    fn_list.push_bytes(rec_body.view_of())
+
+    let sec0_off: u64 = 88u64
+    let sec0_size: u64 = fn_list.len() - 4u64
+    let bc_off: u64 = sec0_off + fn_list.len()
+    let bc_size: u64 = 4u64
+    let total: u64 = bc_off + bc_size
+
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes(b"MTLB")
+    port_bytes.append_u16_le(mut out, 0x8001u16)
+    port_bytes.append_u16_le(mut out, 2u16)
+    port_bytes.append_u16_le(mut out, 9u16)
+    out.push_byte(0u8)
+    out.push_byte(0x81u8) // macOS
+    port_bytes.append_u16_le(mut out, 26u16)
+    port_bytes.append_u16_le(mut out, 0u16)
+    port_bytes.append_u64_le(mut out, total)
+    port_bytes.append_u64_le(mut out, sec0_off)
+    port_bytes.append_u64_le(mut out, sec0_size)
+    port_bytes.append_u64_le(mut out, bc_off)
+    port_bytes.append_u64_le(mut out, 0u64)
+    port_bytes.append_u64_le(mut out, bc_off)
+    port_bytes.append_u64_le(mut out, 0u64)
+    port_bytes.append_u64_le(mut out, bc_off)
+    port_bytes.append_u64_le(mut out, bc_size)
+    out.push_bytes(fn_list.view_of())
+    out.push_bytes([0x42u8, 0x43u8, 0xC0u8, 0xDEu8])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_single_chunk_dxbc(fcc: port_bytes.FourCc, payload: [u8]) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b = dxbc_core.ContainerBuilder.new()
+    b.push(fcc, payload)?
+    b.finish()?
+}
+
+priv fn xcrun_reports_metal_present() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "-sdk")
+    std.sys.arg(mut cmd, "macosx")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "metal")
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => match out.status {
+            .Code { code } => code == 0u8
+            _ => false
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn make_disk_cache(dir: str, ns: str) -> shader_cache.ShaderCache fails { shader_cache.CacheError } {
+    let cfg = shader_types.CacheConfig {
+        disk_dir: .Some(dir.clone())
+        memory_limit_bytes: 64u64 << 20
+    }
+    shader_cache.ShaderCache.new(cfg, ns)?
+}
+
+// ---------------------------------------------------------------------------
+// 1. Format detection & capabilities
+// ---------------------------------------------------------------------------
+
+test "detect format distinguishes all binary formats and rejects truncated bytes" {
+    // SM 1-3 VS/PS version tokens (and invalid SM 5 version in SM1-3 token).
+    assert detect_format(sample_sm13_vs1()) == .Sm13
+    assert detect_format(sample_sm13_ps2()) == .Sm13
+    assert detect_format(words_to_le_bytes([0xFFFE_0300u32])) == .Sm13
+    assert detect_format(words_to_le_bytes([0xFFFF_0104u32])) == .Sm13
+    assert detect_format(words_to_le_bytes([0xFFFE_0500u32])) == .Unknown
+    assert detect_format([0x01u8, 0x01u8, 0xFEu8, 0xFFu8, 0x00u8]) == .Unknown
+    assert detect_format([0x01u8, 0x01u8]) == .Unknown
+
+    // DXBC containers: distinguish DXIL and ILDB from SHDR and SHEX.
+    let dxil_c = make_single_chunk_dxbc(dxbc_core.FOURCC_DXIL, [0u8; 8])?
+    let ildb_c = make_single_chunk_dxbc(shader_tools.FOURCC_ILDB, [0u8; 8])?
+    let shdr_c = make_single_chunk_dxbc(dxbc_core.FOURCC_SHDR, [0u8; 8])?
+    let shex_c = make_single_chunk_dxbc(dxbc_core.FOURCC_SHEX, [0u8; 8])?
+    let rts0_c = make_single_chunk_dxbc(dxbc_core.FOURCC_RTS0, [0u8; 8])?
+    assert detect_format(dxil_c) == .DxilSm6
+    assert detect_format(ildb_c) == .DxilSm6
+    assert detect_format(shdr_c) == .DxbcSm45
+    assert detect_format(shex_c) == .DxbcSm45
+    assert detect_format(rts0_c) == .Unknown
+    // Truncated / corrupt DXBC container.
+    assert detect_format(dxil_c.view_of()[0..16]) == .Unknown
+    let corrupt_dxbc = dxil_c.clone()
+    corrupt_dxbc[24] = 0xFFu8 // inflated total_size
+    assert detect_format(corrupt_dxbc) == .Unknown
+
+    // SPIR-V LE & BE, plus truncated / unaligned / bad schema.
+    let spv = sample_spirv_compute()
+    assert detect_format(spv) == .Spirv
+    assert detect_format(spv.view_of()[0..4]) == .Unknown
+    assert detect_format(spv.view_of()[0..21]) == .Unknown
+    let spv_be = std.bytes.Bytes.new()
+    port_bytes.append_u32_be(mut spv_be, 0x0723_0203u32)
+    port_bytes.append_u32_be(mut spv_be, 0x0001_0600u32)
+    port_bytes.append_u32_be(mut spv_be, 0u32)
+    port_bytes.append_u32_be(mut spv_be, 1u32)
+    port_bytes.append_u32_be(mut spv_be, 0u32)
+    assert detect_format(spv_be.view_of()) == .Spirv
+    let bad_schema = words_to_le_bytes([0x0723_0203u32, 0x0001_0000u32, 0u32, 1u32, 7u32])
+    assert detect_format(bad_schema) == .Unknown
+
+    // MTLB magic vs truncated prefix.
+    let mtlb = make_synthetic_mtlb("k", 2u8)
+    assert detect_format(mtlb) == .Mtlb
+    assert detect_format(b"MTL") == .Unknown
+
+    // Empty, garbage, WGSL, and untagged raw MSL.
+    let empty: [u8; 0] = []
+    assert detect_format(empty) == .Unknown
+    assert detect_format(b"NOPE_RANDOM_DATA") == .Unknown
+    assert detect_format(b"@compute @workgroup_size(1) fn main() {}") == .Wgsl
+    let raw_msl = b"#include <metal_stdlib>\nusing namespace metal;\nkernel void k() {}\n"
+    assert detect_format(raw_msl) == .Unknown
+    assert resolve_format(raw_msl, .Some(.MslSource)) == .MslSource
+
+    // Deterministic repeatability and catalog linkage.
+    assert detect_format(spv) == detect_format(spv)
+    assert ShaderInputFormat.DxilSm6.catalog_spec().code == "DXBC_DXIL_SM6"
+    assert ShaderInputFormat.Spirv.catalog_spec().code == "VULKAN_SPIRV_BINARY"
+    assert format_catalog().len() == shader_cache.SHADER_FORMAT_COUNT
+}
+
+test "capabilities and supported formats reflect implemented reality" {
+    let sup = supported_formats()
+    assert sup.len() == 6u64
+    assert sup.contains(.Sm13)
+    assert sup.contains(.DxbcSm45)
+    assert sup.contains(.DxilSm6)
+    assert sup.contains(.Spirv)
+    assert sup.contains(.MslSource)
+    assert sup.contains(.Mtlb)
+    assert !sup.contains(.Wgsl)
+    assert !sup.contains(.Unknown)
+
+    let caps = capabilities()
+    assert caps.api_version == HUB_API_VERSION
+    assert !caps.uses_external_spirv_converter
+    assert !caps.uses_reference_dxil_converter
+    assert !caps.uses_dxilconv
+    assert caps.formats.len() == 8u64
+    assert caps.backends.len() == 6u64
+
+    for fs in caps.formats {
+        if fs.format == .Mtlb {
+            assert !fs.can_translate && fs.can_compile
+        } else if fs.format is .Wgsl | .Unknown {
+            assert !fs.can_translate && !fs.can_compile
+            assert fs.default_producer.is_none()
+        } else {
+            assert fs.can_translate && fs.can_compile
+            assert fs.default_producer.is_some()
+        }
+    }
+
+    assert Producer.from_str(Producer.SpirvMsl.as_str()) == .Some(.SpirvMsl)
+    assert Producer.from_str(Producer.NativeSm13.as_str()) == .Some(.NativeSm13)
+    assert Producer.from_str("nonexistent").is_none()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Toolchain version fingerprint & cache key isolation
+// ---------------------------------------------------------------------------
+
+test "toolchain version parser omits install path and preserves versions" {
+    let m_a = "Apple metal version 32023.928 (metalfe-32023.928.1)\nTarget: air64-apple-darwin27.2.0\nThread model: posix\nInstalledDir: /private/var/run/a\n"
+    let m_b = "Apple metal version 32023.928 (metalfe-32023.928.1)\nTarget: air64-apple-darwin27.2.0\nThread model: posix\nInstalledDir: /opt/other/path\n"
+    let m_c = "Apple metal version 32023.999 (metalfe-32023.999.0)\nTarget: air64-apple-darwin27.2.0\n"
+    let l_a = "AIR-LLD 32023.928 (metalfe-32023.928.1)\n"
+    let l_b = "AIR-LLD 32023.999 (metalfe-32023.999.0)\n"
+    let fp_a = parse_toolchain_version(m_a, l_a)
+    assert fp_a == parse_toolchain_version(m_b, l_a)
+    assert !fp_a.contains("InstalledDir")
+    assert fp_a != parse_toolchain_version(m_c, l_a)
+    assert fp_a != parse_toolchain_version(m_a, l_b)
+}
+
+test "sealed cache keys isolate producer, MSL target, options, and toolchain" {
+    let payload = sample_sm13_vs1()
+    let base = ShaderRequest.new(payload)
+    let fp1 = "metal=32023.928|metallib=32023.928"
+    let fp2 = "metal=32023.929|metallib=32023.929"
+
+    // All 6 producers produce pairwise distinct keys on identical bytes.
+    let producers: [Producer; 6] = [
+        .NativeSm13, .NativeDxbc, .NativeDxil, .SpirvMsl, .PassthroughMsl, .PassthroughMtlb,
+    ]
+    let seen: Set<shader_types.Hash128> = Set.new()
+    for p in producers {
+        let k = cache_key_for_producer(base, p, fp1)?
+        assert seen.insert(k)
+    }
+
+    // Diagnostic-only fields (`label`, `temp_dir`) do not alter the cache key.
+    let k_dxil = cache_key_for_producer(base, .NativeDxil, fp1)?
+    let with_meta = base.clone()
+    with_meta.label = "some-other-label"
+    with_meta.temp_dir = .Some("/tmp/other-scratch")
+    assert cache_key_for_producer(with_meta, .NativeDxil, fp1)? == k_dxil
+
+    // Every semantic option, MSL standard, SDK, OS version, profile, root sig, and fingerprint changes the key.
+    let variants: Vec<ShaderRequest> = []
+    let r_std = base.clone(); r_std.msl_std = .Metal3_2; variants.push(r_std)
+    let r_std41 = base.clone(); r_std41.msl_std = .Metal4_1; variants.push(r_std41)
+    let r_sdk = base.clone(); r_sdk.sdk = .IOs; variants.push(r_sdk)
+    let r_os = base.clone(); r_os.min_os_version = .Some("27.0"); variants.push(r_os)
+    let r_prof = base.clone(); r_prof.profile = .Compat; variants.push(r_prof)
+    let r_opt = base.clone(); r_opt.optimize = false; variants.push(r_opt)
+    let r_fm = base.clone(); r_fm.fast_math = true; variants.push(r_fm)
+    let r_inv = base.clone(); r_inv.preserve_invariance = false; variants.push(r_inv)
+    let r_dbg = base.clone(); r_dbg.debug_info = true; variants.push(r_dbg)
+    let r_ep = base.clone(); r_ep.entry_point = .Some("alt"); variants.push(r_ep)
+    let r_stg = base.clone(); r_stg.expected_stage = .Some(.Fragment); variants.push(r_stg)
+    let r_rs = base.clone(); r_rs.root_signature = .Some(sample_compute_root()); variants.push(r_rs)
+    let r_def = base.clone(); r_def.defines = [shader_tools.MacroDefine.flag("FOO")]; variants.push(r_def)
+    let r_flip = base.clone(); r_flip.spirv_options.flip_vertex_y = true; variants.push(r_flip)
+    let r_mfn = base.clone(); r_mfn.compile_options.metal_function_name = .Some("custom_fn"); variants.push(r_mfn)
+    for v in variants {
+        assert cache_key_for_producer(v, .NativeDxil, fp1)? != k_dxil
+        assert cache_key_for_producer(v, .NativeSm13, fp1)? != cache_key_for_producer(base, .NativeSm13, fp1)?
+    }
+
+    assert cache_key_for_producer(base, .NativeDxil, fp2)? != k_dxil
+    assert cache_key_for_producer(base, .NativeSm13, fp2)? != cache_key_for_producer(base, .NativeSm13, fp1)?
+
+    let diff_bytes = ShaderRequest.new(sample_sm13_ps2())
+    assert cache_key_for_producer(diff_bytes, .NativeDxil, fp1)? != k_dxil
+
+    // Toolchain fingerprint containing a whitespace/flags injection still hashes safely and distinctly.
+    let fp_weird = "metal=1 flags=-std=metal4.0 compiler=fake"
+    assert cache_key_for_producer(base, .NativeSm13, fp_weird)? != cache_key_for_producer(base, .NativeSm13, fp1)?
+}
+
+// ---------------------------------------------------------------------------
+// 3. Honest errors for empty / unknown / WGSL / mismatched / unported stages
+// ---------------------------------------------------------------------------
+
+test "honest errors for empty, unknown, WGSL, mismatched producer, and unported stages" {
+    let empty: [u8; 0] = []
+    assert (try translate(ShaderRequest.new(empty))) is .Err(.InvalidInput { .. })
+
+    let garbage = ShaderRequest.new(b"not a shader at all")
+    match (try translate(garbage)) {
+        .Err(.UnsupportedFormat { format, .. }) => assert format == .Unknown
+        _ => std.r#test.fail_msg("expected UnsupportedFormat(.Unknown)")
+    }
+
+    let wgsl = ShaderRequest.new(b"@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }")
+    match (try translate(wgsl)) {
+        .Err(.UnsupportedFormat { format, .. }) => assert format == .Wgsl
+        _ => std.r#test.fail_msg("expected UnsupportedFormat(.Wgsl)")
+    }
+
+    // Untagged raw MSL is rejected as Unknown; explicit tag succeeds in translate.
+    let raw_msl = "#include <metal_stdlib>\nusing namespace metal;\nkernel void k() {}\n"
+    let raw_msl_bytes: [u8] = raw_msl
+    assert (try translate(ShaderRequest.new(raw_msl_bytes))) is .Err(.UnsupportedFormat { format: .Unknown, .. })
+    let tagged_msl = translate(ShaderRequest.msl(raw_msl, .Some("k")))?
+    assert tagged_msl.producer == .PassthroughMsl
+    assert tagged_msl.entry_point == "k"
+    assert tagged_msl.msl == raw_msl
+
+    // Producer/format mismatch fails with InvalidInput.
+    let bad_override = ShaderRequest.new(sample_spirv_compute())
+    bad_override.producer = .Some(.NativeDxil)
+    assert (try translate(bad_override)) is .Err(.InvalidInput { .. })
+
+    // MTLB cannot be translated to MSL source.
+    assert (try translate(ShaderRequest.new(make_synthetic_mtlb("k", 2u8))))
+        is .Err(.UnsupportedFormat { format: .Mtlb, .. })
+
+    // Real tracked WGSL and unported DXIL stages (HS/DS/GS/MS/raytracing) fail honestly.
+    provide { std.sys.SystemFs } {
+        let wgsl_fixture = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/vulkan_dynamic.wgsl")?
+        assert detect_format(wgsl_fixture) == .Wgsl
+        assert (try translate(ShaderRequest.new(wgsl_fixture)))
+            is .Err(.UnsupportedFormat { format: .Wgsl, .. })
+
+        let unported = [
+            "../crates/dxil-metal/tests/fixtures/entry_hull_v2.hs.dxil",
+            "../crates/dxil-metal/tests/fixtures/tessellation/comparison.ds.dxil",
+            "../crates/dxil-metal/tests/fixtures/geometry/Adjacent.dxil",
+            "../crates/dxil-metal/src/native_dxil/fixtures/guard_stages.ms.dxil",
+            "../crates/dxil-metal/tests/fixtures/ray_paq.dxil",
+        ]
+        for p in unported {
+            let data = std.sys.Fs.read(p)?
+            assert detect_format(data) == .DxilSm6
+            match (try translate(ShaderRequest.new(data))) {
+                .Err(.UnsupportedShader { producer, .. }) => assert producer == .NativeDxil
+                _ => std.r#test.fail_msg("expected UnsupportedShader(.NativeDxil) for $p")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Corrupt cache rejection, producer collision guard & CLT-only behavior
+// ---------------------------------------------------------------------------
+
+test "corrupt cached metallib and producer mismatch are rejected in MemFs" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test } {
+        let cache = make_disk_cache("/cache", "hub-test")?
+        let fp = "metal=synthetic-1|metallib=synthetic-1"
+        let spv = sample_spirv_compute()
+        let req = ShaderRequest.new(spv)
+        let key = compute_cache_key(req, fp)?
+        let .Some(entry_path) = cache.entry_path(key) else {
+            std.r#test.fail_msg("expected entry_path")
+            return
+        }
+
+        // Case A: raw corrupt bytes at the `.aw2s` path.
+        std.sys.Fs.make_dir_all("/cache/hub-test/${key.shard_prefix()}")?
+        std.sys.Fs.write(entry_path, shader_tools.slice_to_vec(b"CORRUPT_CACHE_ENTRY"))?
+        assert (try compile_to_metallib_with_fingerprint(req, .None, fp, mut cache))
+            is .Err(.CacheError { .. })
+
+        // Case B: checksum-valid `.aw2s` wrapping a corrupt non-MTLB metallib payload.
+        let bad_lib_shader = shader_types.CompiledShader {
+            producer: .Msl
+            native_bindings: .None
+            metallib: shader_tools.slice_to_vec(b"MTLB_TRUNCATED_OR_GARBAGE")
+            function_name: "main0"
+            stage: .Compute
+            reflection: make_empty_raw_reflection(.Compute, "main0", SPIRV_MSL_REFLECTION_TAG)
+            key
+        }
+        std.sys.Fs.write(entry_path, shader_cache.encode_aw2s(bad_lib_shader))?
+        assert (try compile_to_metallib_with_fingerprint(req, .None, fp, mut cache))
+            is .Err(.CacheError { .. })
+
+        // Case C: checksum-valid `.aw2s` with valid MTLB, but wrong reflection producer tag
+        // (PassthroughMsl disguised under a SpirvMsl cache key).
+        let cache2 = make_disk_cache("/cache2", "hub-test")?
+        let .Some(ep2) = cache2.entry_path(key) else {
+            std.r#test.fail_msg("expected ep2")
+            return
+        }
+        let wrong_tag_shader = shader_types.CompiledShader {
+            producer: .Msl
+            native_bindings: .None
+            metallib: make_synthetic_mtlb("main0", 2u8)
+            function_name: "main0"
+            stage: .Compute
+            reflection: make_empty_raw_reflection(.Compute, "main0", PASSTHROUGH_MSL_REFLECTION_TAG)
+            key
+        }
+        std.sys.Fs.make_dir_all("/cache2/hub-test/${key.shard_prefix()}")?
+        std.sys.Fs.write(ep2, shader_cache.encode_aw2s(wrong_tag_shader))?
+        match (try compile_to_metallib_with_fingerprint(req, .None, fp, mut cache2)) {
+            .Err(.CacheError { message }) => assert message.contains("producer mismatch")
+            _ => std.r#test.fail_msg("expected CacheError producer mismatch")
+        }
+
+        // Case D: checksum-valid `.aw2s` with foreign producer `.Naga` is rejected.
+        let cache3 = make_disk_cache("/cache3", "hub-test")?
+        let .Some(ep3) = cache3.entry_path(key) else {
+            std.r#test.fail_msg("expected ep3")
+            return
+        }
+        let foreign_shader = shader_types.CompiledShader {
+            producer: .Naga
+            native_bindings: .None
+            metallib: make_synthetic_mtlb("main0", 2u8)
+            function_name: "main0"
+            stage: .Compute
+            reflection: make_empty_raw_reflection(.Compute, "main0", "")
+            key
+        }
+        std.sys.Fs.make_dir_all("/cache3/hub-test/${key.shard_prefix()}")?
+        std.sys.Fs.write(ep3, shader_cache.encode_aw2s(foreign_shader))?
+        assert (try compile_to_metallib_with_fingerprint(req, .None, fp, mut cache3))
+            is .Err(.CacheError { .. })
+
+        // Case E: checksum-valid `.aw2s` with matching producer and valid MTLB IS accepted
+        // even with `toolchain = .None` (cache-only host).
+        let cache4 = make_disk_cache("/cache4", "hub-test")?
+        let .Some(ep4) = cache4.entry_path(key) else {
+            std.r#test.fail_msg("expected ep4")
+            return
+        }
+        let good_shader = shader_types.CompiledShader {
+            producer: .Msl
+            native_bindings: .None
+            metallib: make_synthetic_mtlb("main0", 2u8)
+            function_name: "main0"
+            stage: .Compute
+            reflection: make_empty_raw_reflection(.Compute, "main0", SPIRV_MSL_REFLECTION_TAG)
+            key
+        }
+        std.sys.Fs.make_dir_all("/cache4/hub-test/${key.shard_prefix()}")?
+        std.sys.Fs.write(ep4, shader_cache.encode_aw2s(good_shader))?
+        let hit = compile_to_metallib_with_fingerprint(req, .None, fp, mut cache4)?
+        assert hit.cache_hit
+        assert hit.producer == .SpirvMsl
+        assert hit.entry_point == "main0"
+        assert hit.msl.is_none()
+
+        // Case F: miss on CLT-only host (`.None` toolchain) returns ToolchainUnavailable
+        // and writes zero entries to the cache.
+        let cache5 = make_disk_cache("/cache5", "hub-test")?
+        assert (try compile_to_metallib_with_fingerprint(req, .None, fp, mut cache5))
+            is .Err(.ToolchainUnavailable { .. })
+        assert !cache5.has_entry(key)
+        assert cache5.scan(true)?.entries.is_empty()
+
+        // Case G: PassthroughMtlb succeeds and caches without any toolchain!
+        let mtlb_req = ShaderRequest.new(make_synthetic_mtlb("prebuilt_cs", 2u8))
+        let p_miss = compile_to_metallib_with_fingerprint(mtlb_req, .None, PASSTHROUGH_MTLB_FINGERPRINT, mut cache5)?
+        assert !p_miss.cache_hit
+        assert p_miss.producer == .PassthroughMtlb
+        assert p_miss.entry_point == "prebuilt_cs"
+        assert p_miss.stage == .Compute
+        let p_hit = compile_to_metallib_with_fingerprint(mtlb_req, .None, PASSTHROUGH_MTLB_FINGERPRINT, mut cache5)?
+        assert p_hit.cache_hit
+        assert p_hit.metallib == p_miss.metallib
+    }
+}
+
+test "missing toolchain binary returns ToolchainUnavailable without writing cache" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        std.r#test.with_temp_dir("shader-hub-missing-tc-") { td =>
+            let cache_dir = std.path.join(td, "cache")
+            let cache = make_disk_cache(cache_dir, "hub-missing")?
+            let missing_tc = shader_tools.MetalToolchain {
+                sdk: .MacOs
+                metal_bin: "/nonexistent/shader-hub-metal"
+                metallib_bin: "/nonexistent/shader-hub-metallib"
+            }
+            let req = ShaderRequest.new(sample_spirv_compute())
+            assert (try compile_to_metallib(req, missing_tc, mut cache))
+                is .Err(.ToolchainUnavailable { .. })
+            assert cache.scan(true)?.entries.is_empty()
+
+            // Batch compile reports the missing toolchain as `failed` and writes zero cache files.
+            let empty_req = ShaderRequest.new([])
+            let wgsl_req = ShaderRequest.new(b"@compute @workgroup_size(1) fn c() {}")
+            let mtlb_req = ShaderRequest.new(make_synthetic_mtlb("pre_k", 2u8))
+            let batch = batch_compile([req, empty_req, wgsl_req, mtlb_req], missing_tc, mut cache)
+            assert batch.counts.ok == 1u64
+            assert batch.counts.cache_hits == 0u64
+            assert batch.counts.invalid == 1u64
+            assert batch.counts.unsupported == 1u64
+            assert batch.counts.failed == 1u64
+            assert batch.counts.total() == 4u64
+
+            // Truncated MTLB fails with InvalidInput and writes no cache entry.
+            let before_scan = cache.scan(true)?.shader_entries
+            let trunc_mtlb = ShaderRequest.new(b"MTLB\x00\x00")
+            assert (try compile_to_metallib(trunc_mtlb, missing_tc, mut cache))
+                is .Err(.InvalidInput { .. })
+            assert cache.scan(true)?.shader_entries == before_scan
+        }?
+    }
+}
+
+test "discover toolchain honors env overrides and rejects invalid SM1-3 compile profile" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set(shader_tools.ENV_METAL_BIN, "/missing/metal")
+        std.sys.Env.Test.set(shader_tools.ENV_METALLIB_BIN, "/missing/metallib")
+        assert (try discover_toolchain()) is .Err(.ToolchainUnavailable { .. })
+
+        std.sys.Fs.make_dir_all("/bin")?
+        std.sys.Fs.write("/bin/metal", shader_tools.slice_to_vec(b"m"))?
+        std.sys.Fs.write("/bin/metallib", shader_tools.slice_to_vec(b"l"))?
+        std.sys.Env.Test.set(shader_tools.ENV_METAL_BIN, "/bin/metal")
+        std.sys.Env.Test.set(shader_tools.ENV_METALLIB_BIN, "/bin/metallib")
+        let tc = discover_toolchain()?
+        assert tc.metal_bin == "/bin/metal"
+        assert tc.metallib_bin == "/bin/metallib"
+
+        let cache = make_disk_cache("/c", "sm13-check")?
+        let tc_opt: Option<shader_tools.MetalToolchain> = .Some(tc)
+        let sm_msl32 = ShaderRequest.new(sample_sm13_vs1())
+        sm_msl32.msl_std = .Metal3_2
+        assert (try compile_to_metallib_with_fingerprint(sm_msl32, tc_opt, "fp", mut cache))
+            is .Err(.UnsupportedShader { producer: .NativeSm13, .. })
+
+        let sm_fast = ShaderRequest.new(sample_sm13_vs1())
+        sm_fast.fast_math = true
+        assert (try compile_to_metallib_with_fingerprint(sm_fast, tc_opt, "fp", mut cache))
+            is .Err(.UnsupportedShader { producer: .NativeSm13, .. })
+        assert cache.scan(true)?.entries.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Pure batch_translate across all 4 backends + error buckets
+// ---------------------------------------------------------------------------
+
+test "batch translate routes all four native backends and counts outcomes" {
+    provide { std.sys.SystemFs } {
+        let dxil_cs = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        let dxil_hs = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/entry_hull_v2.hs.dxil")?
+
+        let r_sm13 = ShaderRequest.new(sample_sm13_vs1())
+        r_sm13.label = "sm13-vs1"
+        let r_dxbc = ShaderRequest.new(sample_dxbc_cs5()?)
+        r_dxbc.label = "dxbc-cs5"
+        r_dxbc.root_signature = .Some(sample_compute_root())
+        let r_dxil = ShaderRequest.new(dxil_cs)
+        r_dxil.label = "dxil-cs"
+        let r_spv = ShaderRequest.new(sample_spirv_compute())
+        r_spv.label = "spirv-cs"
+        let r_msl = ShaderRequest.msl("#include <metal_stdlib>\nkernel void nop() {}\n", .Some("nop"))
+        r_msl.label = "msl-nop"
+        let r_unsup_dxil = ShaderRequest.new(dxil_hs)
+        r_unsup_dxil.label = "dxil-hs"
+        let r_wgsl = ShaderRequest.new(b"@vertex fn v() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }")
+        r_wgsl.label = "wgsl-vs"
+        let r_unk = ShaderRequest.new(b"unknown bytes")
+        r_unk.label = "unknown"
+        let r_empty = ShaderRequest.new([])
+        r_empty.label = "empty"
+
+        let summary = batch_translate([
+            r_sm13, r_dxbc, r_dxil, r_spv, r_msl, r_unsup_dxil, r_wgsl, r_unk, r_empty,
+        ])
+        assert summary.counts.ok == 5u64
+        assert summary.counts.cache_hits == 0u64
+        assert summary.counts.unsupported == 3u64
+        assert summary.counts.invalid == 1u64
+        assert summary.counts.failed == 0u64
+        assert summary.counts.total() == 9u64
+        assert summary.items.len() == 9u64
+
+        // Verify unified reflection summaries populated from each real backend.
+        match summary.items[0].result {
+            .Ok(t) => {
+                assert t.producer == .NativeSm13 && t.stage == .Vertex && t.entry_point == "sm13_vertex"
+                assert t.reflection.constant_bytes > 0u64
+            }
+            .Err(_) => std.r#test.fail_msg("sm13-vs1 failed")
+        }
+        match summary.items[1].result {
+            .Ok(t) => {
+                assert t.producer == .NativeDxbc && t.stage == .Compute
+                assert t.reflection.threadgroup_size == .Some([64u32, 1u32, 1u32])
+                assert t.reflection.bindings.len() == 2u64
+            }
+            .Err(_) => std.r#test.fail_msg("dxbc-cs5 failed")
+        }
+        match summary.items[2].result {
+            .Ok(t) => {
+                assert t.producer == .NativeDxil && t.stage == .Compute
+                assert t.reflection.bindings.len() >= 1u64
+            }
+            .Err(_) => std.r#test.fail_msg("dxil-cs failed")
+        }
+        match summary.items[3].result {
+            .Ok(t) => {
+                assert t.producer == .SpirvMsl && t.stage == .Compute && t.entry_point == "main0"
+                assert t.reflection.threadgroup_size == .Some([64u32, 1u32, 1u32])
+                assert t.reflection.bindings.len() == 2u64
+                assert t.reflection.push_constant_bytes == 4u32
+            }
+            .Err(_) => std.r#test.fail_msg("spirv-cs failed")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Live `xcrun -sdk macosx metal` + `metallib` end-to-end across all 4 backends
+// ---------------------------------------------------------------------------
+
+priv fn verify_live_backend_roundtrip(
+    label: str,
+    req: ShaderRequest,
+    expected_producer: Producer,
+    expected_stage: shader_types.ShaderStage,
+    tc: shader_tools.MetalToolchain,
+    mut cache: shader_cache.ShaderCache,
+    cache_dir: str,
+    ns: str,
+) -> (shader_types.Hash128, u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.test.Asserts } fails { HubError, shader_tools.ToolError, shader_cache.CacheError } {
+    // 1. Uncached compile compiles and produces valid MTLB.
+    let uncached = compile_to_metallib_uncached(req, tc)?
+    assert !uncached.cache_hit
+    assert uncached.producer == expected_producer
+    assert uncached.stage == expected_stage
+    assert !uncached.metallib.is_empty()
+    let info_u = shader_tools.parse_metallib(uncached.metallib)?
+    assert info_u.find_function(uncached.entry_point).is_some()
+
+    // 2. First cached compile is a miss and writes back to `cache`.
+    let miss = compile_to_metallib(req, tc, mut cache)?
+    assert !miss.cache_hit
+    assert miss.key == uncached.key
+    assert miss.producer == expected_producer
+    assert miss.stage == expected_stage
+    assert miss.entry_point == uncached.entry_point
+    assert miss.msl.is_some() || expected_producer == .PassthroughMtlb
+    assert cache.has_entry(miss.key)
+    let info_m = shader_tools.parse_metallib(miss.metallib)?
+    assert info_m.find_function(miss.entry_point).is_some()
+
+    // 3. Second call against the same cache is a warm in-memory hit.
+    let warm_hit = compile_to_metallib(req, tc, mut cache)?
+    assert warm_hit.cache_hit
+    assert warm_hit.key == miss.key
+    assert warm_hit.producer == expected_producer
+    assert warm_hit.metallib == miss.metallib
+    assert warm_hit.msl.is_none()
+
+    // 4. Fresh ShaderCache over the same disk directory yields a verified cold disk hit.
+    let cold_cache = make_disk_cache(cache_dir, ns)?
+    let cold_hit = compile_to_metallib(req, tc, mut cold_cache)?
+    assert cold_hit.cache_hit
+    assert cold_hit.key == miss.key
+    assert cold_hit.producer == expected_producer
+    assert cold_hit.stage == expected_stage
+    assert cold_hit.entry_point == miss.entry_point
+    assert cold_hit.metallib == miss.metallib
+    assert !label.is_empty()
+    (miss.key, miss.metallib.len())
+}
+
+test "live xcrun metal compiles validates and caches all four backends" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let require_metal = std.sys.Env.var_non_empty("PORT_SHADER_HUB_REQUIRE_METAL") is .Some(v)
+            && v != "0"
+        let probed = try discover_toolchain()
+        let tc: shader_tools.MetalToolchain = match probed {
+            .Ok(found) => found
+            .Err(.ToolchainUnavailable { message }) => {
+                // Never silently skip when `xcrun -sdk macosx -f metal` is actually available
+                // or when the caller explicitly demanded live compilation.
+                if require_metal || xcrun_reports_metal_present() {
+                    std.r#test.fail_msg("Metal toolchain is available/required but discover_toolchain returned ToolchainUnavailable: $message")
+                }
+                return
+            }
+            .Err(other) => {
+                std.r#test.fail_msg("unexpected discover_toolchain error: ${other.message()}")
+                return
+            }
+        }
+
+        let fp = probe_toolchain_fingerprint(tc)?
+        assert fp.starts_with("metal=")
+        assert fp.contains("|metallib=")
+        assert !fp.contains("InstalledDir")
+
+        std.r#test.with_temp_dir("shader-hub-live-") { td =>
+            let cache_dir = std.path.join(td, "cache")
+            let scratch = std.path.join(td, "scratch")
+            std.sys.Fs.make_dir_all(scratch)?
+            let ns = "shader-hub-live-v1"
+            let cache = make_disk_cache(cache_dir, ns)?
+
+            // Backend 1: native-sm13 (vs_1_1 + ps_2_0).
+            let sm_vs = ShaderRequest.new(sample_sm13_vs1())
+            sm_vs.label = "sm13-vs1"
+            sm_vs.temp_dir = .Some(scratch.clone())
+            let (k_sm_vs, _) = verify_live_backend_roundtrip(
+                "sm13-vs1", sm_vs, .NativeSm13, .Vertex, tc, mut cache, cache_dir, ns,
+            )?
+            let sm_ps = ShaderRequest.new(sample_sm13_ps2())
+            sm_ps.label = "sm13-ps2"
+            sm_ps.temp_dir = .Some(scratch.clone())
+            let (k_sm_ps, _) = verify_live_backend_roundtrip(
+                "sm13-ps2", sm_ps, .NativeSm13, .Fragment, tc, mut cache, cache_dir, ns,
+            )?
+
+            // Backend 2: native-dxbc (vs_5_0, ps_5_0, cs_5_0 with explicit root signature).
+            let dxbc_vs = ShaderRequest.new(sample_dxbc_vs5()?)
+            dxbc_vs.label = "dxbc-vs5"
+            dxbc_vs.temp_dir = .Some(scratch.clone())
+            let (k_dxbc_vs, _) = verify_live_backend_roundtrip(
+                "dxbc-vs5", dxbc_vs, .NativeDxbc, .Vertex, tc, mut cache, cache_dir, ns,
+            )?
+            let dxbc_ps = ShaderRequest.new(sample_dxbc_ps5()?)
+            dxbc_ps.label = "dxbc-ps5"
+            dxbc_ps.temp_dir = .Some(scratch.clone())
+            let (k_dxbc_ps, _) = verify_live_backend_roundtrip(
+                "dxbc-ps5", dxbc_ps, .NativeDxbc, .Fragment, tc, mut cache, cache_dir, ns,
+            )?
+            let dxbc_cs = ShaderRequest.new(sample_dxbc_cs5()?)
+            dxbc_cs.label = "dxbc-cs5"
+            dxbc_cs.root_signature = .Some(sample_compute_root())
+            dxbc_cs.temp_dir = .Some(scratch.clone())
+            let (k_dxbc_cs, _) = verify_live_backend_roundtrip(
+                "dxbc-cs5", dxbc_cs, .NativeDxbc, .Compute, tc, mut cache, cache_dir, ns,
+            )?
+
+            // Backend 3: native-dxil (real tracked repo fixtures: CS, CS w/ RTS0, PS).
+            let dxil_cs_bytes = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+            let dxil_cs = ShaderRequest.new(dxil_cs_bytes)
+            dxil_cs.label = "dxil-dispatch-axis-cs"
+            dxil_cs.temp_dir = .Some(scratch.clone())
+            let (k_dxil_cs, _) = verify_live_backend_roundtrip(
+                "dxil-dispatch-axis-cs", dxil_cs, .NativeDxil, .Compute, tc, mut cache, cache_dir, ns,
+            )?
+            let dxil_lin_bytes = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/linear_bindings.cs.dxil")?
+            let dxil_lin = ShaderRequest.new(dxil_lin_bytes)
+            dxil_lin.label = "dxil-linear-bindings-cs"
+            dxil_lin.temp_dir = .Some(scratch.clone())
+            let (k_dxil_lin, _) = verify_live_backend_roundtrip(
+                "dxil-linear-bindings-cs", dxil_lin, .NativeDxil, .Compute, tc, mut cache, cache_dir, ns,
+            )?
+            let dxil_ps_bytes = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/native_graphics.ps.dxil")?
+            let dxil_ps = ShaderRequest.new(dxil_ps_bytes)
+            dxil_ps.label = "dxil-native-graphics-ps"
+            dxil_ps.profile = .Compat
+            dxil_ps.temp_dir = .Some(scratch.clone())
+            let (k_dxil_ps, _) = verify_live_backend_roundtrip(
+                "dxil-native-graphics-ps", dxil_ps, .NativeDxil, .Fragment, tc, mut cache, cache_dir, ns,
+            )?
+
+            // Backend 4: spirv-msl (real SPIR-V 1.3 compute shader at MSL 4.0 and MSL 3.2).
+            let spv_bytes = sample_spirv_compute()
+            let spv_cs40 = ShaderRequest.new(spv_bytes)
+            spv_cs40.label = "spirv-cs-msl40"
+            spv_cs40.msl_std = .Metal4_0
+            spv_cs40.temp_dir = .Some(scratch.clone())
+            let (k_spv_40, _) = verify_live_backend_roundtrip(
+                "spirv-cs-msl40", spv_cs40, .SpirvMsl, .Compute, tc, mut cache, cache_dir, ns,
+            )?
+            let spv_cs32 = ShaderRequest.new(spv_bytes)
+            spv_cs32.label = "spirv-cs-msl32"
+            spv_cs32.msl_std = .Metal3_2
+            spv_cs32.temp_dir = .Some(scratch.clone())
+            let (k_spv_32, _) = verify_live_backend_roundtrip(
+                "spirv-cs-msl32", spv_cs32, .SpirvMsl, .Compute, tc, mut cache, cache_dir, ns,
+            )?
+            assert k_spv_40 != k_spv_32
+
+            // Passthrough MSL (explicitly tagged, entry inferred from compiled MTLB) + Passthrough MTLB.
+            let msl_src = "#include <metal_stdlib>\nusing namespace metal;\nkernel void live_nop(device uint* out [[buffer(0)]]) { out[0] = 42u; }\n"
+            let msl_req = ShaderRequest.msl(msl_src, .None)
+            msl_req.label = "passthrough-msl"
+            msl_req.temp_dir = .Some(scratch.clone())
+            let (k_msl, _) = verify_live_backend_roundtrip(
+                "passthrough-msl", msl_req, .PassthroughMsl, .Compute, tc, mut cache, cache_dir, ns,
+            )?
+            let real_mtlb = compile_to_metallib(msl_req, tc, mut cache)?.metallib
+            let mtlb_req = ShaderRequest.new(real_mtlb)
+            mtlb_req.label = "passthrough-mtlb"
+            let (k_mtlb, _) = verify_live_backend_roundtrip(
+                "passthrough-mtlb", mtlb_req, .PassthroughMtlb, .Compute, tc, mut cache, cache_dir, ns,
+            )?
+
+            // All 12 cached entries are distinct and pass `ShaderCache.scan(verify: true)`.
+            let all_keys: [shader_types.Hash128; 12] = [
+                k_sm_vs, k_sm_ps, k_dxbc_vs, k_dxbc_ps, k_dxbc_cs,
+                k_dxil_cs, k_dxil_lin, k_dxil_ps, k_spv_40, k_spv_32,
+                k_msl, k_mtlb,
+            ]
+            let uniq: Set<shader_types.Hash128> = Set.new()
+            for k in all_keys {
+                assert uniq.insert(k)
+            }
+            let scan = cache.scan(true)?
+            assert scan.shader_entries == 12u64
+            assert scan.corrupt_entries == 0u64
+
+            // Scratch directory must be completely clean after all live compilations.
+            assert std.sys.Fs.list(scratch)?.is_empty()
+
+            // `batch_compile` against a fresh cache hits 0 on pass 1 and 4 on pass 2 (1 per backend).
+            let batch_dir = std.path.join(td, "batch-cache")
+            let batch_cache = make_disk_cache(batch_dir, ns)?
+            let batch_reqs = [sm_vs, dxbc_cs, dxil_cs, spv_cs40]
+            let pass1 = batch_compile(batch_reqs, tc, mut batch_cache)
+            assert pass1.counts.ok == 4u64
+            assert pass1.counts.cache_hits == 0u64
+            assert pass1.counts.misses_compiled() == 4u64
+            let pass2 = batch_compile(batch_reqs, tc, mut batch_cache)
+            assert pass2.counts.ok == 4u64
+            assert pass2.counts.cache_hits == 4u64
+            assert pass2.counts.misses_compiled() == 0u64
+
+            // Invalid MSL syntax and missing explicit entry point return CompileFailed
+            // without polluting the cache.
+            let bad_msl = ShaderRequest.msl("this is not valid metal;", .Some("broken"))
+            bad_msl.temp_dir = .Some(scratch.clone())
+            assert (try compile_to_metallib(bad_msl, tc, mut cache))
+                is .Err(.CompileFailed { tool: "metal", .. })
+            let wrong_ep = ShaderRequest.msl(msl_src, .Some("does_not_exist"))
+            wrong_ep.temp_dir = .Some(scratch.clone())
+            assert (try compile_to_metallib(wrong_ep, tc, mut cache))
+                is .Err(.CompileFailed { tool: "metallib", .. })
+            assert cache.scan(true)?.shader_entries == 12u64
+            assert std.sys.Fs.list(scratch)?.is_empty()
+
+            // Sealed read-only cache with `CompilerPolicy.Native` serves NativeSm13,
+            // NativeDxbc, and NativeDxil hits, rejects non-native `SpirvMsl` wire tag,
+            // and refuses writes on a miss.
+            let sealed_cfg = shader_types.CacheConfig {
+                disk_dir: .Some(cache_dir.clone())
+                memory_limit_bytes: 64u64 << 20
+            }
+            let sealed = shader_cache.ShaderCache.open_sealed(sealed_cfg, ns, .Native)?
+            assert compile_to_metallib_with_fingerprint(batch_reqs[0], .None, fp, mut sealed)?.cache_hit
+            assert compile_to_metallib_with_fingerprint(batch_reqs[1], .None, fp, mut sealed)?.cache_hit
+            assert compile_to_metallib_with_fingerprint(batch_reqs[2], .None, fp, mut sealed)?.cache_hit
+            assert (try compile_to_metallib_with_fingerprint(batch_reqs[3], .None, fp, mut sealed))
+                is .Err(.CacheError { .. })
+            let uncached_mtlb = ShaderRequest.new(make_synthetic_mtlb("unseen_k", 2u8))
+            assert (try compile_to_metallib_with_fingerprint(uncached_mtlb, .None, PASSTHROUGH_MTLB_FINGERPRINT, mut sealed))
+                is .Err(.CacheError { .. })
+        }?
+    }
+}
