@@ -1,0 +1,530 @@
+/// Per-thread intrusive EH record chain (ported from
+/// `crates/x86-runtime/src/eh_rt/chain.rs` and the chain walk helpers in
+/// `crates/win32-rt/src/unwind.rs`).
+///
+/// Every record begins at offset `0` with `win32_abi_core.EhLink` (16 bytes,
+/// at least 8-byte aligned so `EhCursor` can store its 2-bit tag in the low
+/// bits) and is linked through `TLS_SLOT_EH_CHAIN` (slot `8`).
+namespace x86_eh
+
+/// Required alignment (bytes) for every intrusive `EhLink` record.
+pub const EH_LINK_ALIGN: u64 = 8
+
+/// Field offsets inside `win32_abi_core.EhLink`.
+pub const EH_LINK_OFF_NEXT: u64 = 0x00
+pub const EH_LINK_OFF_KIND: u64 = 0x08
+pub const EH_LINK_OFF_FLAGS: u64 = 0x0C
+
+/// `EhBarrier` layout (`EH_BARRIER`): `EhLink` + `target: u64` (24 bytes).
+pub const EH_BARRIER_OFF_TARGET: u64 = 0x10
+pub const EH_BARRIER_SIZE: u64 = 0x18
+
+/// `EhHostFrame` layout (`EH_HOST_FRAME`): `EhLink` + 4 `u64`s (48 bytes).
+pub const EH_HOST_FRAME_OFF_HANDLER: u64 = 0x10
+pub const EH_HOST_FRAME_OFF_DATA: u64 = 0x18
+pub const EH_HOST_FRAME_OFF_LAND: u64 = 0x20
+pub const EH_HOST_FRAME_OFF_PC: u64 = 0x28
+pub const EH_HOST_FRAME_SIZE: u64 = 0x30
+
+/// `EhCrossing` layout (`EH_CROSSING`): `EhLink` + `Context` + `cursor_raw` + pad.
+pub const EH_CROSSING_OFF_RESUME: u64 = 0x10
+pub const EH_CROSSING_OFF_CURSOR: u64 = 0x4E0
+pub const EH_CROSSING_SIZE: u64 = 0x4F0
+
+/// Outcome returned by `eh_pop`.
+@derive(Copy, Eq, Show)
+pub enum PopOutcome {
+    /// Normal LIFO unlink: `rec_addr` was the innermost record.
+    Top
+    /// `rec_addr` was deeper in the chain and was unlinked in place (bookkeeping bug).
+    NonLifo
+    /// `rec_addr` was not present in the chain (for example already abandoned by a jump).
+    NotLinked
+}
+
+/// Opaque callback barrier pushed around a host API calling back into guest code.
+@repr(C)
+@derive(Copy, Default, Eq, Show)
+pub struct EhBarrier {
+    pub link: win32_abi_core.EhLink = win32_abi_core.EhLink {}
+    pub target: u64 = 0
+}
+
+pub fn EhBarrier.new(target: u64) -> EhBarrier {
+    EhBarrier {
+        link: win32_abi_core.EhLink { next: 0, kind: win32_abi_core.EH_BARRIER, flags: 0 }
+        target
+    }
+}
+
+/// Native frame record carrying a language handler and optional unwind landing.
+@repr(C)
+@derive(Copy, Default, Eq, Show)
+pub struct EhHostFrame {
+    pub link: win32_abi_core.EhLink = win32_abi_core.EhLink {}
+    pub handler: u64 = 0
+    pub data: u64 = 0
+    /// Optional landing entry point (`0` = search/cleanup only, not an unwind target).
+    pub land: u64 = 0
+    /// Optional synthetic return address reported by stack backtraces (`0` = none).
+    pub pc: u64 = 0
+}
+
+pub fn EhHostFrame.new(handler: u64, data: u64) -> EhHostFrame {
+    EhHostFrame {
+        link: win32_abi_core.EhLink { next: 0, kind: win32_abi_core.EH_HOST_FRAME, flags: 0 }
+        handler
+        data
+        land: 0
+        pc: 0
+    }
+}
+
+/// Dispatcher crossing record preserving the outer raise position across a
+/// nested call back into guest/lifted code (such as `STATUS_UNWIND_CONSOLIDATE`).
+@repr(C)
+@derive(Eq)
+pub struct EhCrossing {
+    pub link: win32_abi_core.EhLink
+    pub resume: win32_abi_core.Context
+    pub cursor_raw: u64
+    pub pad: u64
+}
+
+pub fn EhCrossing.new(resume: win32_abi_core.Context, cursor: win32_abi_core.EhCursor) -> EhCrossing {
+    EhCrossing {
+        link: win32_abi_core.EhLink { next: 0, kind: win32_abi_core.EH_CROSSING, flags: 0 }
+        resume: clone_context(resume)
+        cursor_raw: cursor.to_raw()
+        pad: 0
+    }
+}
+
+/// Return the current thread's innermost `EhLink` record VA (`0` = empty).
+pub fn eh_head() -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_EH_CHAIN)
+}
+
+/// Overwrite the current thread's innermost `EhLink` record VA.
+pub fn eh_set_head(rec_addr: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_EH_CHAIN, rec_addr)
+}
+
+/// Read the `EhLink` header at `rec_addr` (unaligned-safe).
+pub fn eh_read_link(rec_addr: u64) -> win32_abi_core.EhLink needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(rec_addr)?
+    let _ = add_u64(rec_addr, win32_abi_core.EH_LINK_SIZE)?
+    win32_abi_core.EhLink {
+        next: port_guest_mem.GuestMemSys.rd_u64(rec_addr + EH_LINK_OFF_NEXT)
+        kind: port_guest_mem.GuestMemSys.rd_u32(rec_addr + EH_LINK_OFF_KIND)
+        flags: port_guest_mem.GuestMemSys.rd_u32(rec_addr + EH_LINK_OFF_FLAGS)
+    }
+}
+
+/// Write the `EhLink` header at `rec_addr` (unaligned-safe).
+pub fn eh_write_link(rec_addr: u64, link: win32_abi_core.EhLink) needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(rec_addr)?
+    let _ = add_u64(rec_addr, win32_abi_core.EH_LINK_SIZE)?
+    port_guest_mem.GuestMemSys.wr_u64(rec_addr + EH_LINK_OFF_NEXT, link.next)
+    port_guest_mem.GuestMemSys.wr_u32(rec_addr + EH_LINK_OFF_KIND, link.kind)
+    port_guest_mem.GuestMemSys.wr_u32(rec_addr + EH_LINK_OFF_FLAGS, link.flags)
+}
+
+/// Initialize a raw `EhBarrier` record at `rec_addr` (does not push it).
+pub fn eh_write_barrier(rec_addr: u64, b: EhBarrier) needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_aligned(rec_addr, EH_LINK_ALIGN)?
+    let _ = add_u64(rec_addr, EH_BARRIER_SIZE)?
+    eh_write_link(rec_addr, b.link)?
+    port_guest_mem.GuestMemSys.wr_u64(rec_addr + EH_BARRIER_OFF_TARGET, b.target)
+}
+
+/// Read a raw `EhBarrier` record from `rec_addr`.
+pub fn eh_read_barrier(rec_addr: u64) -> EhBarrier needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(rec_addr)?
+    let _ = add_u64(rec_addr, EH_BARRIER_SIZE)?
+    EhBarrier {
+        link: eh_read_link(rec_addr)?
+        target: port_guest_mem.GuestMemSys.rd_u64(rec_addr + EH_BARRIER_OFF_TARGET)
+    }
+}
+
+/// Initialize a raw `EhHostFrame` record at `rec_addr` (does not push it).
+pub fn eh_write_host_frame(rec_addr: u64, hf: EhHostFrame) needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_aligned(rec_addr, EH_LINK_ALIGN)?
+    let _ = add_u64(rec_addr, EH_HOST_FRAME_SIZE)?
+    eh_write_link(rec_addr, hf.link)?
+    port_guest_mem.GuestMemSys.wr_u64(rec_addr + EH_HOST_FRAME_OFF_HANDLER, hf.handler)
+    port_guest_mem.GuestMemSys.wr_u64(rec_addr + EH_HOST_FRAME_OFF_DATA, hf.data)
+    port_guest_mem.GuestMemSys.wr_u64(rec_addr + EH_HOST_FRAME_OFF_LAND, hf.land)
+    port_guest_mem.GuestMemSys.wr_u64(rec_addr + EH_HOST_FRAME_OFF_PC, hf.pc)
+}
+
+/// Read a raw `EhHostFrame` record from `rec_addr`.
+pub fn eh_read_host_frame(rec_addr: u64) -> EhHostFrame needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(rec_addr)?
+    let _ = add_u64(rec_addr, EH_HOST_FRAME_SIZE)?
+    EhHostFrame {
+        link: eh_read_link(rec_addr)?
+        handler: port_guest_mem.GuestMemSys.rd_u64(rec_addr + EH_HOST_FRAME_OFF_HANDLER)
+        data: port_guest_mem.GuestMemSys.rd_u64(rec_addr + EH_HOST_FRAME_OFF_DATA)
+        land: port_guest_mem.GuestMemSys.rd_u64(rec_addr + EH_HOST_FRAME_OFF_LAND)
+        pc: port_guest_mem.GuestMemSys.rd_u64(rec_addr + EH_HOST_FRAME_OFF_PC)
+    }
+}
+
+/// Initialize a raw `EhCrossing` record at `rec_addr` (does not push it).
+pub fn eh_write_crossing(rec_addr: u64, xr: EhCrossing) needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_aligned(rec_addr, EH_LINK_ALIGN)?
+    let _ = add_u64(rec_addr, EH_CROSSING_SIZE)?
+    eh_write_link(rec_addr, xr.link)?
+    write_context_raw(rec_addr + EH_CROSSING_OFF_RESUME, xr.resume)?
+    port_guest_mem.GuestMemSys.wr_u64(rec_addr + EH_CROSSING_OFF_CURSOR, xr.cursor_raw)
+    port_guest_mem.GuestMemSys.wr_u64(rec_addr + EH_CROSSING_OFF_CURSOR + 8, xr.pad)
+}
+
+/// Read a raw `EhCrossing` record from `rec_addr`.
+pub fn eh_read_crossing(rec_addr: u64) -> EhCrossing needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(rec_addr)?
+    let _ = add_u64(rec_addr, EH_CROSSING_SIZE)?
+    EhCrossing {
+        link: eh_read_link(rec_addr)?
+        resume: read_context_raw(rec_addr + EH_CROSSING_OFF_RESUME)?
+        cursor_raw: port_guest_mem.GuestMemSys.rd_u64(rec_addr + EH_CROSSING_OFF_CURSOR)
+        pad: port_guest_mem.GuestMemSys.rd_u64(rec_addr + EH_CROSSING_OFF_CURSOR + 8)
+    }
+}
+
+/// Link `rec_addr` (non-null, 8-byte aligned) as this thread's innermost record.
+pub fn eh_push(rec_addr: u64) needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_aligned(rec_addr, EH_LINK_ALIGN)?
+    let head = eh_head()
+    port_guest_mem.GuestMemSys.wr_u64(rec_addr + EH_LINK_OFF_NEXT, head)
+    eh_set_head(rec_addr)
+}
+
+/// Unlink `rec_addr` from this thread's chain. Fast-paths LIFO removal from the
+/// head; if deeper in the chain, unlinks in place and returns `PopOutcome.NonLifo`.
+pub fn eh_pop(rec_addr: u64) -> PopOutcome needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_aligned(rec_addr, EH_LINK_ALIGN)?
+    let head = eh_head()
+    if head == rec_addr {
+        let next = port_guest_mem.GuestMemSys.rd_u64(rec_addr + EH_LINK_OFF_NEXT)
+        eh_set_head(next)
+        return .Top
+    }
+    let p = head
+    let steps: u64 = 0
+    while p != 0 {
+        if steps >= MAX_CHAIN_DEPTH {
+            fail .ChainCycle
+        }
+        let next = port_guest_mem.GuestMemSys.rd_u64(p + EH_LINK_OFF_NEXT)
+        if next == rec_addr {
+            let after = port_guest_mem.GuestMemSys.rd_u64(rec_addr + EH_LINK_OFF_NEXT)
+            port_guest_mem.GuestMemSys.wr_u64(p + EH_LINK_OFF_NEXT, after)
+            return .NonLifo
+        }
+        p = next
+        steps += 1
+    }
+    .NotLinked
+}
+
+/// Count records currently linked on this thread (capped at `MAX_CHAIN_DEPTH`).
+pub fn eh_depth() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n: u64 = 0
+    let p = eh_head()
+    while p != 0 && n < MAX_CHAIN_DEPTH {
+        n += 1
+        p = port_guest_mem.GuestMemSys.rd_u64(p + EH_LINK_OFF_NEXT)
+    }
+    n
+}
+
+/// What the innermost record on this thread says about the frame it owns.
+@derive(Eq)
+pub enum Innermost {
+    None
+    Callout(win32_abi_core.Context)
+    Emu { rec_addr: u64, entry_ip: u64, opaque: bool }
+    Lifted { rec_addr: u64, info: win32_abi_core.LiftedInfo }
+    Crossing { rec_addr: u64 }
+    HostFrame { rec_addr: u64, pc: u64 }
+    Barrier { rec_addr: u64, target: u64 }
+    Unknown { rec_addr: u64, kind: u32 }
+}
+
+/// Inspect the innermost EH chain record on this thread.
+pub fn innermost() -> Innermost needs { port_guest_mem.GuestMemSys, ChainHooks } fails { EhError } {
+    let r = eh_head()
+    if r == 0 {
+        return .None
+    }
+    let link = eh_read_link(r)?
+    if link.kind == win32_abi_core.EH_EMU_ENTRY {
+        if emu_callout_context(r)? is .Some(ctx) {
+            return .Callout(move ctx)
+        }
+        return .Emu {
+            rec_addr: r
+            entry_ip: emu_entry_ip(r)?
+            opaque: (link.flags & win32_abi_core.EH_F_OPAQUE) != 0
+        }
+    } else if link.kind == win32_abi_core.EH_LIFTED {
+        let info = ChainHooks.lifted_info(r) ?? win32_abi_core.LiftedInfo {}
+        return .Lifted { rec_addr: r, info }
+    } else if link.kind == win32_abi_core.EH_CROSSING {
+        return .Crossing { rec_addr: r }
+    } else if link.kind == win32_abi_core.EH_HOST_FRAME {
+        let hf = eh_read_host_frame(r)?
+        return .HostFrame { rec_addr: r, pc: hf.pc }
+    } else if link.kind == win32_abi_core.EH_BARRIER {
+        let b = eh_read_barrier(r)?
+        return .Barrier { rec_addr: r, target: b.target }
+    }
+    .Unknown { rec_addr: r, kind: link.kind }
+}
+
+/// Return a single-line human-readable description of the record at `rec_addr`.
+pub fn describe_record(
+    rec_addr: u64,
+) -> str needs { port_guest_mem.GuestMemSys, ChainHooks, win32_abi_core.Symbolizer } {
+    if rec_addr == 0 {
+        return "(none)"
+    }
+    let .Ok(link) = try eh_read_link(rec_addr) else {
+        return "(invalid EH record)"
+    }
+    if link.kind == win32_abi_core.EH_EMU_ENTRY {
+        emu_describe(rec_addr)
+    } else if link.kind == win32_abi_core.EH_LIFTED {
+        ChainHooks.describe_lifted(rec_addr)
+    } else if link.kind == win32_abi_core.EH_CROSSING {
+        "exception dispatcher crossing"
+    } else if link.kind == win32_abi_core.EH_BARRIER {
+        "host API guest callback barrier"
+    } else if link.kind == win32_abi_core.EH_HOST_FRAME {
+        "native exception-handling frame"
+    } else {
+        let k = link.kind
+        "EH record of unknown kind $k"
+    }
+}
+
+/// Return `true` iff `frame` is 8-byte aligned and falls either within
+/// `[stack_lo, stack_hi]` (the TEB stack) or inside an auxiliary stack approved
+/// by `ChainHooks.frame_ok`.
+pub fn frame_ok(frame: u64, stack_lo: u64, stack_hi: u64) -> bool needs { ChainHooks } {
+    if (frame & 7) != 0 {
+        return false
+    }
+    if stack_lo != 0 && frame >= stack_lo && frame <= stack_hi {
+        return true
+    }
+    ChainHooks.frame_ok(frame)
+}
+
+/// One settled frame produced by `step_chain_with`.
+@derive(Eq)
+pub struct ChainFrame {
+    pub handler: Option<u64>
+    pub handler_data: u64
+    pub establisher: u64
+    pub image_base: u64
+    pub function_entry: Option<pe_image.RuntimeFunction>
+    pub function_entry_addr: u64
+    pub next: win32_abi_core.Context
+    pub next_cursor: win32_abi_core.EhCursor
+}
+
+/// Settle a walk cursor `(ctx, cur)` until it rests on a concrete frame (`Host`,
+/// `Region`, `Lifted`, or `HostFrame`), following `Visit` / `EH_CROSSING` links
+/// and transitioning out of an emulated region when `ctx.rip == EMU_RET_SENTINEL`.
+pub fn settle_cursor(
+    mut ctx: win32_abi_core.Context,
+    mut cur: win32_abi_core.EhCursor,
+    is_pe_or_known: u64 -> bool,
+) needs { port_guest_mem.GuestMemSys, ChainHooks } fails { EhError } {
+    let steps: u64 = 0
+    while steps < MAX_CHAIN_DEPTH {
+        match cur {
+            .Host => {
+                if ctx.rip == 0 || is_pe_or_known(ctx.rip) {
+                    return
+                }
+                let head = eh_head()
+                if head == 0 {
+                    return
+                }
+                cur = .Visit(head)
+            }
+            .Visit(r) => {
+                if r == 0 {
+                    fail .EndOfChain
+                }
+                let link = eh_read_link(r)?
+                if link.kind == win32_abi_core.EH_EMU_ENTRY {
+                    let .Some(callout_ctx) = emu_callout_context(r)? else {
+                        fail .NotInCallout
+                    }
+                    ctx = clone_context(callout_ctx)
+                    cur = .Region(r)
+                } else if link.kind == win32_abi_core.EH_LIFTED {
+                    let .Some(li) = ChainHooks.lifted_info(r) else {
+                        fail .InvalidRecordKind { kind: link.kind }
+                    }
+                    ctx.rip = li.state_ip
+                    ctx.gpr[win32_abi_core.RSP] = li.establisher
+                    cur = .Lifted(r)
+                    return
+                } else if link.kind == win32_abi_core.EH_CROSSING {
+                    let xr = eh_read_crossing(r)?
+                    ctx = clone_context(xr.resume)
+                    cur = win32_abi_core.EhCursor.from_raw(xr.cursor_raw)
+                } else if link.kind == win32_abi_core.EH_BARRIER {
+                    fail .OpaqueFrame
+                } else if link.kind == win32_abi_core.EH_HOST_FRAME {
+                    cur = .HostFrame(r)
+                    return
+                } else {
+                    fail .InvalidRecordKind { kind: link.kind }
+                }
+            }
+            .Region(r) => {
+                if ctx.rip != win32_abi_core.EMU_RET_SENTINEL {
+                    return
+                }
+                let link = eh_read_link(r)?
+                if (link.flags & win32_abi_core.EH_F_OPAQUE) != 0 {
+                    fail .OpaqueFrame
+                }
+                cur = .Visit(link.next)
+            }
+            .Lifted(_) | .HostFrame(_) => return
+        }
+        steps += 1
+    }
+    fail .ChainCycle
+}
+
+/// Settle `(ctx, cur)` in place and unwind one frame across the EH record chain
+/// (mirrors `step_chain` in `crates/win32-rt/src/unwind.rs`).
+pub fn step_chain_with(
+    handler_type: u32,
+    mut ctx: win32_abi_core.Context,
+    mut cur: win32_abi_core.EhCursor,
+    allow_epilog: bool,
+    lookup_fn: u64 -> Option<FunctionLookup>,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> ChainFrame needs { port_guest_mem.GuestMemSys, ChainHooks } fails { EhError } {
+    settle_cursor(mut ctx, mut cur) { pc => lookup_fn(pc).is_some() }?
+    match cur {
+        .Host => {
+            let .Some(found) = lookup_fn(ctx.rip) else {
+                fail .MissingFunctionEntry { pc: ctx.rip }
+            }
+            let next = clone_context(ctx)
+            let res = virtual_unwind_with(
+                handler_type,
+                found.image_base,
+                ctx.rip,
+                found.entry,
+                mut next,
+                allow_epilog,
+                read_mem,
+            )?
+            ChainFrame {
+                handler: res.handler
+                handler_data: res.handler_data
+                establisher: res.establisher_frame
+                image_base: found.image_base
+                function_entry: .Some(found.entry)
+                function_entry_addr: found.entry_addr
+                next: move next
+                next_cursor: .Host
+            }
+        }
+        .Lifted(r) => {
+            let .Some(li) = ChainHooks.lifted_info(r) else {
+                fail .InvalidRecordKind { kind: win32_abi_core.EH_LIFTED }
+            }
+            let .Some(found) = lookup_fn(li.fn_va) else {
+                fail .MissingFunctionEntry { pc: li.fn_va }
+            }
+            let (handler, handler_data) = function_handler_with(
+                handler_type,
+                found.image_base,
+                found.entry,
+                read_mem,
+            )?
+            let link = eh_read_link(r)?
+            ChainFrame {
+                handler
+                handler_data
+                establisher: li.establisher
+                image_base: found.image_base
+                function_entry: .Some(found.entry)
+                function_entry_addr: found.entry_addr
+                next: clone_context(ctx)
+                next_cursor: .Visit(link.next)
+            }
+        }
+        .Region(r) => {
+            let pc = ctx.rip
+            let next = clone_context(ctx)
+            match lookup_fn(pc) {
+                .Some(found) => {
+                    let res = virtual_unwind_with(
+                        handler_type,
+                        found.image_base,
+                        pc,
+                        found.entry,
+                        mut next,
+                        allow_epilog,
+                        read_mem,
+                    )?
+                    ChainFrame {
+                        handler: res.handler
+                        handler_data: res.handler_data
+                        establisher: res.establisher_frame
+                        image_base: found.image_base
+                        function_entry: .Some(found.entry)
+                        function_entry_addr: found.entry_addr
+                        next: move next
+                        next_cursor: .Region(r)
+                    }
+                }
+                .None => {
+                    // Leaf guest function without `.pdata`: return address sits at `[rsp]`.
+                    let rsp = ctx.gpr[win32_abi_core.RSP]
+                    next.rip = read_u64_with(rsp, read_mem)?
+                    next.gpr[win32_abi_core.RSP] = add_u64(rsp, 8)?
+                    ChainFrame {
+                        handler: .None
+                        handler_data: 0
+                        establisher: rsp
+                        image_base: 0
+                        function_entry: .None
+                        function_entry_addr: 0
+                        next: move next
+                        next_cursor: .Region(r)
+                    }
+                }
+            }
+        }
+        .HostFrame(r) => {
+            let hf = eh_read_host_frame(r)?
+            ChainFrame {
+                handler: if hf.handler != 0 { .Some(hf.handler) } else { .None }
+                handler_data: hf.data
+                establisher: r
+                image_base: 0
+                function_entry: .None
+                function_entry_addr: 0
+                next: clone_context(ctx)
+                next_cursor: .Visit(hf.link.next)
+            }
+        }
+        .Visit(_) => fail .ChainCycle
+    }
+}

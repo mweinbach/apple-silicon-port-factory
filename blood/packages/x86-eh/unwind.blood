@@ -1,0 +1,941 @@
+/// Win64 `.pdata` `UNWIND_INFO` / `UNWIND_CODE` parser, epilog recognition &
+/// interpretation, `virtual_unwind`, chained unwind info (`UNW_FLAG_CHAININFO`),
+/// and C-specific handler (`__C_specific_handler`) `SCOPE_TABLE` decoding.
+///
+/// Reuses `pe_image.{RuntimeFunction, UnwindInfoHeader}` and
+/// `win32_abi_core.{Context, M128A, UNW_FLAG_*}`.
+namespace x86_eh
+
+// Win64 x86-64 `UNWIND_OP_CODES` (4-bit opcode field).
+pub const UWOP_PUSH_NONVOL: u8 = 0
+pub const UWOP_ALLOC_LARGE: u8 = 1
+pub const UWOP_ALLOC_SMALL: u8 = 2
+pub const UWOP_SET_FPREG: u8 = 3
+pub const UWOP_SAVE_NONVOL: u8 = 4
+pub const UWOP_SAVE_NONVOL_FAR: u8 = 5
+pub const UWOP_EPILOG: u8 = 6
+pub const UWOP_SPARE_CODE: u8 = 7
+pub const UWOP_SAVE_XMM128: u8 = 8
+pub const UWOP_SAVE_XMM128_FAR: u8 = 9
+pub const UWOP_PUSH_MACHFRAME: u8 = 10
+
+/// Maximum chained `UNWIND_INFO` hops allowed before failing with `UnwindChainTooDeep`.
+pub const MAX_UNWIND_CHAIN_DEPTH: u32 = 32
+
+/// Maximum instructions stepped when detecting or interpreting a Win64 epilog.
+pub const MAX_EPILOG_STEPS: u64 = 64
+
+/// Maximum accepted `SCOPE_TABLE.Count` entries (matches `win32-rt/src/unwind.rs`).
+pub const MAX_SCOPE_TABLE_ENTRIES: u32 = 128
+
+/// Byte size of one Win64 `SCOPE_RECORD`.
+pub const SCOPE_RECORD_SIZE: u64 = 16
+
+/// Win64 C-SEH filter return verdicts.
+pub const EXCEPTION_EXECUTE_HANDLER: i32 = 1
+pub const EXCEPTION_CONTINUE_SEARCH: i32 = 0
+pub const EXCEPTION_CONTINUE_EXECUTION: i32 = -1
+
+/// Decoded `UNWIND_CODE` operation.
+@derive(Copy, Eq, Show)
+pub enum UnwindOp {
+    PushNonvol { reg: u8 }
+    AllocLarge { size: u32 }
+    AllocSmall { size: u32 }
+    SetFpreg
+    SaveNonvol { reg: u8, offset: u32 }
+    SaveNonvolFar { reg: u8, offset: u32 }
+    /// `UWOP_EPILOG` (v2: 1 slot, `extra == 0`; v1: 2 slots, trailing `u16` in `extra`).
+    Epilog { flags: u8, extra: u16 }
+    SaveXmm128 { reg: u8, offset: u32 }
+    SaveXmm128Far { reg: u8, offset: u32 }
+    PushMachframe { error_code: bool }
+}
+
+/// One decoded `UNWIND_CODE` entry together with its prolog byte offset and
+/// consumed 16-bit slot count (`1..=3`).
+@derive(Copy, Eq, Show)
+pub struct UnwindCode {
+    pub code_offset: u8
+    pub op: UnwindOp
+    pub slots: u8
+}
+
+/// Optional tail record following the 4-byte-aligned `UNWIND_CODE` array.
+@derive(Copy, Eq, Show)
+pub enum UnwindTail {
+    None
+    Handler { handler_rva: u32, handler_data_offset: u64 }
+    Chained(pe_image.RuntimeFunction)
+}
+
+/// Parsed `UNWIND_INFO` block.
+@derive(Eq, Show)
+pub struct ParsedUnwindInfo {
+    pub header: pe_image.UnwindInfoHeader
+    pub codes: Vec<UnwindCode>
+    pub tail: UnwindTail
+    /// Byte offset from the start of `UNWIND_INFO` to the aligned handler or chained entry.
+    pub tail_offset: u64
+}
+
+/// Return the number of 16-bit `UNWIND_CODE` slots consumed by `(opcode, info)`
+/// under unwind info `version` (`1` or `2`).
+pub fn unwind_code_slots(version: u8, opcode: u8, info: u8) -> u8 fails { EhError } {
+    match opcode {
+        UWOP_PUSH_NONVOL | UWOP_ALLOC_SMALL | UWOP_SET_FPREG | UWOP_PUSH_MACHFRAME => 1u8
+        UWOP_ALLOC_LARGE => if info != 0u8 { 3u8 } else { 2u8 }
+        UWOP_SAVE_NONVOL | UWOP_SAVE_XMM128 => 2u8
+        UWOP_SAVE_NONVOL_FAR | UWOP_SAVE_XMM128_FAR => 3u8
+        UWOP_EPILOG => if version >= 2u8 { 1u8 } else { 2u8 }
+        _ => fail .UnknownUnwindOpcode { opcode }
+    }
+}
+
+priv fn aligned_codes_bytes(count_of_codes: u8) -> u64 {
+    let aligned_slots = (count_of_codes.to_u64() + 1) & (std.u64.MAX ^ 1)
+    aligned_slots * 2
+}
+
+/// Parse an `UNWIND_INFO` record from a byte slice (starting at byte `0`).
+pub fn parse_unwind_info(data: [u8]) -> ParsedUnwindInfo fails { EhError } {
+    let .Some(header) = pe_image.UnwindInfoHeader.parse(data) else {
+        fail .UnexpectedEof
+    }
+    if header.version != 1u8 && header.version != 2u8 {
+        fail .UnsupportedUnwindVersion { version: header.version }
+    }
+    let count = header.count_of_codes.to_u64()
+    let tail_offset = 4 + aligned_codes_bytes(header.count_of_codes)
+    if 4 + count * 2 > data.len() {
+        fail .UnexpectedEof
+    }
+    let codes: Vec<UnwindCode> = []
+    let i: u64 = 0
+    while i < count {
+        let code_offset = read_slice_u8(data, 4 + i * 2)?
+        let op_byte = read_slice_u8(data, 4 + i * 2 + 1)?
+        let opcode = op_byte & 0x0Fu8
+        let info = op_byte >> 4
+        let slots = unwind_code_slots(header.version, opcode, info)?
+        let sz = slots.to_u64()
+        if i + sz > count {
+            fail .InvalidUnwindCode
+        }
+        let op: UnwindOp = match opcode {
+            UWOP_PUSH_NONVOL => .PushNonvol { reg: info }
+            UWOP_ALLOC_LARGE => {
+                if info != 0u8 {
+                    let size = read_slice_u32_le(data, 4 + (i + 1) * 2)?
+                    .AllocLarge { size }
+                } else {
+                    let scaled = read_slice_u16_le(data, 4 + (i + 1) * 2)?.to_u32()
+                    .AllocLarge { size: scaled * 8u32 }
+                }
+            }
+            UWOP_ALLOC_SMALL => .AllocSmall { size: (info.to_u32() + 1u32) * 8u32 }
+            UWOP_SET_FPREG => .SetFpreg
+            UWOP_SAVE_NONVOL => {
+                let scaled = read_slice_u16_le(data, 4 + (i + 1) * 2)?.to_u32()
+                .SaveNonvol { reg: info, offset: scaled * 8u32 }
+            }
+            UWOP_SAVE_NONVOL_FAR => {
+                let offset = read_slice_u32_le(data, 4 + (i + 1) * 2)?
+                .SaveNonvolFar { reg: info, offset }
+            }
+            UWOP_EPILOG => {
+                let extra = if header.version >= 2u8 {
+                    0u16
+                } else {
+                    read_slice_u16_le(data, 4 + (i + 1) * 2)?
+                }
+                .Epilog { flags: info, extra }
+            }
+            UWOP_SAVE_XMM128 => {
+                let scaled = read_slice_u16_le(data, 4 + (i + 1) * 2)?.to_u32()
+                .SaveXmm128 { reg: info, offset: scaled * 16u32 }
+            }
+            UWOP_SAVE_XMM128_FAR => {
+                let offset = read_slice_u32_le(data, 4 + (i + 1) * 2)?
+                .SaveXmm128Far { reg: info, offset }
+            }
+            UWOP_PUSH_MACHFRAME => .PushMachframe { error_code: info != 0u8 }
+            _ => fail .UnknownUnwindOpcode { opcode }
+        }
+        codes.push(UnwindCode { code_offset, op, slots })
+        i += sz
+    }
+    let flags32 = header.flags.to_u32()
+    let has_chain = (flags32 & win32_abi_core.UNW_FLAG_CHAININFO) != 0
+    let has_handler = (flags32 & (win32_abi_core.UNW_FLAG_EHANDLER | win32_abi_core.UNW_FLAG_UHANDLER)) != 0
+    let tail: UnwindTail = if has_chain {
+        if tail_offset + RUNTIME_FUNCTION_SIZE > data.len() {
+            fail .UnexpectedEof
+        }
+        .Chained(read_runtime_function_le(data, tail_offset)?)
+    } else if has_handler {
+        if tail_offset + 4 > data.len() {
+            fail .UnexpectedEof
+        }
+        let handler_rva = read_slice_u32_le(data, tail_offset)?
+        .Handler { handler_rva, handler_data_offset: tail_offset + 4 }
+    } else {
+        .None
+    }
+    ParsedUnwindInfo { header, codes: move codes, tail, tail_offset }
+}
+
+/// Parse an `UNWIND_INFO` record at `info_addr` through `read_mem`.
+pub fn parse_unwind_info_with(
+    info_addr: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> ParsedUnwindInfo fails { EhError } {
+    let hdr_bytes: [u8; 4] = [0u8; 4]
+    if !read_mem(info_addr, mut hdr_bytes) {
+        fail .MemoryReadFailed { addr: info_addr }
+    }
+    let .Some(header) = pe_image.UnwindInfoHeader.parse(hdr_bytes) else {
+        fail .UnexpectedEof
+    }
+    if header.version != 1u8 && header.version != 2u8 {
+        fail .UnsupportedUnwindVersion { version: header.version }
+    }
+    let tail_offset = 4 + aligned_codes_bytes(header.count_of_codes)
+    let flags32 = header.flags.to_u32()
+    let has_chain = (flags32 & win32_abi_core.UNW_FLAG_CHAININFO) != 0
+    let has_handler = (flags32 & (win32_abi_core.UNW_FLAG_EHANDLER | win32_abi_core.UNW_FLAG_UHANDLER)) != 0
+    let total = if has_chain {
+        tail_offset + RUNTIME_FUNCTION_SIZE
+    } else if has_handler {
+        tail_offset + 4
+    } else {
+        4 + header.count_of_codes.to_u64() * 2
+    }
+    // Max size: 4 + 256*2 + 12 = 528 bytes.
+    let buf: [u8; 528] = [0u8; 528]
+    if total > 528 {
+        fail .OutOfBounds
+    }
+    if !read_mem(info_addr, mut buf[0..total]) {
+        fail .MemoryReadFailed { addr: info_addr }
+    }
+    parse_unwind_info(buf[0..total])?
+}
+
+// ---------------------------------------------------------------------------
+// Win64 x86-64 epilog recognition and single-frame interpretation
+// ---------------------------------------------------------------------------
+
+priv fn pc_in_func(pc: u64, image_base: u64, f: pe_image.RuntimeFunction) -> bool {
+    if pc < image_base {
+        return false
+    }
+    let rel = pc - image_base
+    rel >= f.begin_rva.to_u64() && rel < f.end_rva.to_u64()
+}
+
+/// Return `true` iff `pc` points inside a canonical Win64 x86-64 function epilog.
+pub fn is_inside_epilog_with(
+    pc_in: u64,
+    image_base: u64,
+    func: pe_image.RuntimeFunction,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> bool {
+    let pc = pc_in
+    let .Ok(b0) = try read_u8_with(pc, read_mem) else { return false }
+    if (b0 & 0xF8u8) == 0x48u8 {
+        let .Ok(b1) = try read_u8_with(std.u64.wrapping_add(pc, 1), read_mem) else { return false }
+        if b1 == 0x81u8 {
+            let .Ok(b2) = try read_u8_with(std.u64.wrapping_add(pc, 2), read_mem) else { return false }
+            if b0 == 0x48u8 && b2 == 0xC4u8 {
+                pc = std.u64.wrapping_add(pc, 7)
+            } else {
+                return false
+            }
+        } else if b1 == 0x83u8 {
+            let .Ok(b2) = try read_u8_with(std.u64.wrapping_add(pc, 2), read_mem) else { return false }
+            if b0 == 0x48u8 && b2 == 0xC4u8 {
+                pc = std.u64.wrapping_add(pc, 4)
+            } else {
+                return false
+            }
+        } else if b1 == 0x8Du8 {
+            let .Ok(modrm) = try read_u8_with(std.u64.wrapping_add(pc, 2), read_mem) else { return false }
+            if (b0 & 0x06u8) != 0u8 || ((modrm >> 3) & 7u8) != 4u8 || (modrm & 7u8) == 4u8 {
+                return false
+            }
+            let m = modrm >> 6
+            if m == 1u8 {
+                pc = std.u64.wrapping_add(pc, 4)
+            } else if m == 2u8 {
+                pc = std.u64.wrapping_add(pc, 7)
+            } else {
+                return false
+            }
+        }
+    }
+    let step: u64 = 0
+    while step < MAX_EPILOG_STEPS {
+        let .Ok(op0) = try read_u8_with(pc, read_mem) else { return false }
+        let op = op0
+        if (op & 0xF0u8) == 0x40u8 {
+            pc = std.u64.wrapping_add(pc, 1)
+            let .Ok(next_op) = try read_u8_with(pc, read_mem) else { return false }
+            op = next_op
+        }
+        if op >= 0x58u8 && op <= 0x5Fu8 {
+            pc = std.u64.wrapping_add(pc, 1)
+            step += 1
+            continue
+        } else if op == 0xC2u8 || op == 0xC3u8 {
+            return true
+        } else if op == 0xE9u8 {
+            let .Ok(rel) = try read_i32_with(std.u64.wrapping_add(pc, 1), read_mem) else { return false }
+            pc = add_signed_i32(std.u64.wrapping_add(pc, 5), rel)
+            if pc_in_func(pc, image_base, func) {
+                step += 1
+                continue
+            }
+        } else if op == 0xEBu8 {
+            let .Ok(rel) = try read_i8_with(std.u64.wrapping_add(pc, 1), read_mem) else { return false }
+            pc = add_signed_i8(std.u64.wrapping_add(pc, 2), rel)
+            if pc_in_func(pc, image_base, func) {
+                step += 1
+                continue
+            }
+        } else if op == 0xF3u8 {
+            let .Ok(next_op) = try read_u8_with(std.u64.wrapping_add(pc, 1), read_mem) else { return false }
+            return next_op == 0xC3u8
+        }
+        return false
+    }
+    false
+}
+
+priv fn interpret_epilog_with(
+    pc_in: u64,
+    mut ctx: win32_abi_core.Context,
+    read_mem: (u64, mut [u8]) -> bool,
+) fails { EhError } {
+    let pc = pc_in
+    let step: u64 = 0
+    while step < MAX_EPILOG_STEPS {
+        let rex: u8 = 0u8
+        let op = read_u8_with(pc, read_mem)?
+        if (op & 0xF0u8) == 0x40u8 {
+            rex = op & 0x0Fu8
+            pc = std.u64.wrapping_add(pc, 1)
+            op = read_u8_with(pc, read_mem)?
+        }
+        if op >= 0x58u8 && op <= 0x5Fu8 {
+            let r = (op - 0x58u8).to_u64() + (rex & 1u8).to_u64() * 8
+            let val = read_u64_with(ctx.gpr[win32_abi_core.RSP], read_mem)?
+            let next_rsp = add_u64(ctx.gpr[win32_abi_core.RSP], 8)?
+            ctx.gpr[r] = val
+            ctx.gpr[win32_abi_core.RSP] = next_rsp
+            pc = std.u64.wrapping_add(pc, 1)
+        } else if op == 0x81u8 {
+            let disp = read_i32_with(std.u64.wrapping_add(pc, 2), read_mem)?
+            ctx.gpr[win32_abi_core.RSP] = add_signed_i32(ctx.gpr[win32_abi_core.RSP], disp)
+            pc = std.u64.wrapping_add(pc, 6)
+        } else if op == 0x83u8 {
+            let disp = read_i8_with(std.u64.wrapping_add(pc, 2), read_mem)?
+            ctx.gpr[win32_abi_core.RSP] = add_signed_i8(ctx.gpr[win32_abi_core.RSP], disp)
+            pc = std.u64.wrapping_add(pc, 3)
+        } else if op == 0x8Du8 {
+            let modrm = read_u8_with(std.u64.wrapping_add(pc, 1), read_mem)?
+            let r = (modrm & 7u8).to_u64() + (rex & 1u8).to_u64() * 8
+            if (modrm >> 6) == 1u8 {
+                let disp = read_i8_with(std.u64.wrapping_add(pc, 2), read_mem)?
+                ctx.gpr[win32_abi_core.RSP] = add_signed_i8(ctx.gpr[r], disp)
+                pc = std.u64.wrapping_add(pc, 3)
+            } else {
+                let disp = read_i32_with(std.u64.wrapping_add(pc, 2), read_mem)?
+                ctx.gpr[win32_abi_core.RSP] = add_signed_i32(ctx.gpr[r], disp)
+                pc = std.u64.wrapping_add(pc, 6)
+            }
+        } else if op == 0xC2u8 {
+            let ret = read_u64_with(ctx.gpr[win32_abi_core.RSP], read_mem)?
+            let imm = read_u16_with(std.u64.wrapping_add(pc, 1), read_mem)?
+            let next_rsp = add_u64(ctx.gpr[win32_abi_core.RSP], 8 + imm.to_u64())?
+            ctx.rip = ret
+            ctx.gpr[win32_abi_core.RSP] = next_rsp
+            return
+        } else if op == 0xC3u8 || op == 0xF3u8 {
+            let ret = read_u64_with(ctx.gpr[win32_abi_core.RSP], read_mem)?
+            let next_rsp = add_u64(ctx.gpr[win32_abi_core.RSP], 8)?
+            ctx.rip = ret
+            ctx.gpr[win32_abi_core.RSP] = next_rsp
+            return
+        } else if op == 0xE9u8 {
+            let rel = read_i32_with(std.u64.wrapping_add(pc, 1), read_mem)?
+            pc = add_signed_i32(std.u64.wrapping_add(pc, 5), rel)
+        } else if op == 0xEBu8 {
+            let rel = read_i8_with(std.u64.wrapping_add(pc, 1), read_mem)?
+            pc = add_signed_i8(std.u64.wrapping_add(pc, 2), rel)
+        } else {
+            fail .InvalidEpilog
+        }
+        step += 1
+    }
+    fail .InvalidEpilog
+}
+
+// ---------------------------------------------------------------------------
+// Core `virtual_unwind`
+// ---------------------------------------------------------------------------
+
+/// Result of unwinding a single Win64 stack frame.
+@derive(Copy, Default, Eq, Show)
+pub struct UnwindResult {
+    /// Language handler VA when the root `UNWIND_INFO` flags match `handler_type`
+    /// and `control_pc` is outside the function prolog/epilog.
+    pub handler: Option<u64> = .None
+    /// Address immediately following the handler RVA (`0` when `handler` is `.None`).
+    pub handler_data: u64 = 0
+    /// Establisher frame address for this invocation.
+    pub establisher_frame: u64 = 0
+    pub in_prolog: bool = false
+    pub in_epilog: bool = false
+    pub mach_frame: bool = false
+    /// Number of `UNWIND_INFO` entries traversed (`1` for unchained, `>1` for chained).
+    pub chain_depth: u32 = 0
+    /// Raw 5-bit `flags` field of the final (root) `UNWIND_INFO` in the chain.
+    pub last_flags: u8 = 0
+}
+
+/// Fault-safe single-frame Win64 `.pdata` unwinder (`RtlVirtualUnwind`) reading
+/// all metadata, epilog bytes, and stack slots via `read_mem`.
+///
+/// Set `allow_epilog = false` when `control_pc` has been backed up by 1 byte
+/// into a `call` instruction (return addresses) so an operand byte such as
+/// `0xC3` is never mistaken for an epilog instruction boundary.
+pub fn virtual_unwind_with(
+    handler_type: u32,
+    image_base: u64,
+    control_pc: u64,
+    func_in: pe_image.RuntimeFunction,
+    mut ctx: win32_abi_core.Context,
+    allow_epilog: bool,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> UnwindResult fails { EhError } {
+    let func = func_in
+    let frame = ctx.gpr[win32_abi_core.RSP]
+    let establisher = frame
+    let mach_frame = false
+    let first = true
+    let in_primary_prolog = false
+    let last_in_prolog = false
+    let last_flags: u8 = 0u8
+    let last_tail: UnwindTail = .None
+    let last_info_addr: u64 = 0
+    let depth: u32 = 0u32
+
+    while depth < MAX_UNWIND_CHAIN_DEPTH {
+        let info_addr = add_u64(image_base, func.unwind_rva.to_u64())?
+        let parsed = parse_unwind_info_with(info_addr, read_mem)?
+        depth += 1u32
+        last_info_addr = info_addr
+        last_flags = parsed.header.flags
+        last_tail = parsed.tail
+
+        if parsed.header.frame_register != 0u8 {
+            let freg = parsed.header.frame_register.to_u64()
+            if freg >= 16 {
+                fail .InvalidUnwindCode
+            }
+            let foff = parsed.header.frame_offset.to_u64() * 16
+            frame = std.u64.wrapping_sub(ctx.gpr[freg], foff)
+        }
+        let fbegin = add_u64(image_base, func.begin_rva.to_u64())?
+        let prolog_end = add_u64(fbegin, parsed.header.size_of_prolog.to_u64())?
+        let in_prolog = control_pc >= fbegin && control_pc < prolog_end
+        let prolog_offset: u64 = if in_prolog {
+            control_pc - fbegin
+        } else {
+            if first && allow_epilog && is_inside_epilog_with(control_pc, image_base, func, read_mem) {
+                interpret_epilog_with(control_pc, mut ctx, read_mem)?
+                return UnwindResult {
+                    handler: .None
+                    handler_data: 0
+                    establisher_frame: frame
+                    in_prolog: false
+                    in_epilog: true
+                    mach_frame: false
+                    chain_depth: depth
+                    last_flags
+                }
+            }
+            std.u64.MAX
+        }
+        if first {
+            in_primary_prolog = in_prolog
+        }
+        last_in_prolog = in_prolog
+        first = false
+
+        for uc in parsed.codes {
+            if in_prolog && prolog_offset < uc.code_offset.to_u64() {
+                continue
+            }
+            match uc.op {
+                .PushNonvol { reg } => {
+                    let r = reg.to_u64()
+                    if r >= 16 { fail .InvalidUnwindCode }
+                    let val = read_u64_with(ctx.gpr[win32_abi_core.RSP], read_mem)?
+                    let next_rsp = add_u64(ctx.gpr[win32_abi_core.RSP], 8)?
+                    ctx.gpr[r] = val
+                    ctx.gpr[win32_abi_core.RSP] = next_rsp
+                }
+                .AllocLarge { size } => {
+                    ctx.gpr[win32_abi_core.RSP] = add_u64(ctx.gpr[win32_abi_core.RSP], size.to_u64())?
+                }
+                .AllocSmall { size } => {
+                    ctx.gpr[win32_abi_core.RSP] = add_u64(ctx.gpr[win32_abi_core.RSP], size.to_u64())?
+                }
+                .SetFpreg => {
+                    ctx.gpr[win32_abi_core.RSP] = frame
+                    establisher = frame
+                }
+                .SaveNonvol { reg, offset } | .SaveNonvolFar { reg, offset } => {
+                    let r = reg.to_u64()
+                    if r >= 16 { fail .InvalidUnwindCode }
+                    let addr = add_u64(frame, offset.to_u64())?
+                    ctx.gpr[r] = read_u64_with(addr, read_mem)?
+                }
+                .SaveXmm128 { reg, offset } | .SaveXmm128Far { reg, offset } => {
+                    let r = reg.to_u64()
+                    if r >= 16 { fail .InvalidUnwindCode }
+                    let addr = add_u64(frame, offset.to_u64())?
+                    ctx.set_xmm(r, read_m128a_with(addr, read_mem)?)
+                }
+                .PushMachframe { error_code } => {
+                    if error_code {
+                        ctx.gpr[win32_abi_core.RSP] = add_u64(ctx.gpr[win32_abi_core.RSP], 8)?
+                    }
+                    let rip = read_u64_with(ctx.gpr[win32_abi_core.RSP], read_mem)?
+                    let rsp_addr = add_u64(ctx.gpr[win32_abi_core.RSP], 24)?
+                    let next_rsp = read_u64_with(rsp_addr, read_mem)?
+                    ctx.rip = rip
+                    ctx.gpr[win32_abi_core.RSP] = next_rsp
+                    mach_frame = true
+                }
+                .Epilog { .. } => {}
+            }
+        }
+
+        if parsed.tail is .Chained(chained_fn) {
+            func = chained_fn
+        } else {
+            break
+        }
+        if depth == MAX_UNWIND_CHAIN_DEPTH {
+            fail .UnwindChainTooDeep
+        }
+    }
+
+    if !mach_frame {
+        let ret = read_u64_with(ctx.gpr[win32_abi_core.RSP], read_mem)?
+        let next_rsp = add_u64(ctx.gpr[win32_abi_core.RSP], 8)?
+        ctx.rip = ret
+        ctx.gpr[win32_abi_core.RSP] = next_rsp
+    }
+
+    let suppressed = in_primary_prolog || last_in_prolog
+    let mask = win32_abi_core.UNW_FLAG_EHANDLER | win32_abi_core.UNW_FLAG_UHANDLER
+    let want_flags = handler_type & mask
+    let handler: Option<u64> = .None
+    let handler_data: u64 = 0
+    if !suppressed && (last_flags.to_u32() & want_flags) != 0 {
+        if last_tail is .Handler { handler_rva, handler_data_offset } {
+            handler = .Some(add_u64(image_base, handler_rva.to_u64())?)
+            handler_data = add_u64(last_info_addr, handler_data_offset)?
+        }
+    }
+    UnwindResult {
+        handler
+        handler_data
+        establisher_frame: establisher
+        in_prolog: in_primary_prolog
+        in_epilog: false
+        mach_frame
+        chain_depth: depth
+        last_flags
+    }
+}
+
+/// Fault-safe single-frame unwind using `win32_abi_core.SafeMemory`.
+pub fn safe_virtual_unwind(
+    handler_type: u32,
+    image_base: u64,
+    control_pc: u64,
+    func: pe_image.RuntimeFunction,
+    mut ctx: win32_abi_core.Context,
+    allow_epilog: bool,
+) -> UnwindResult needs { win32_abi_core.SafeMemory } fails { EhError } {
+    virtual_unwind_with(handler_type, image_base, control_pc, func, mut ctx, allow_epilog) { addr, mut dst =>
+        win32_abi_core.SafeMemory.safe_read(addr, mut dst)
+    }?
+}
+
+/// Single-frame unwind reading raw guest memory through `port_guest_mem.GuestMemSys`.
+pub fn virtual_unwind(
+    handler_type: u32,
+    image_base: u64,
+    control_pc: u64,
+    func: pe_image.RuntimeFunction,
+    mut ctx: win32_abi_core.Context,
+) -> UnwindResult needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    virtual_unwind_with(handler_type, image_base, control_pc, func, mut ctx, true) { addr, mut dst =>
+        raw_read_bytes(addr, mut dst)
+    }?
+}
+
+/// Resolve the language handler `(handler_va, handler_data_va)` at the end of a
+/// function's `UNWIND_INFO` chain if its flags overlap `handler_type`.
+pub fn function_handler_with(
+    handler_type: u32,
+    image_base: u64,
+    func_in: pe_image.RuntimeFunction,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> (Option<u64>, u64) fails { EhError } {
+    let func = func_in
+    let depth: u32 = 0u32
+    while depth < MAX_UNWIND_CHAIN_DEPTH {
+        let info_addr = add_u64(image_base, func.unwind_rva.to_u64())?
+        let parsed = parse_unwind_info_with(info_addr, read_mem)?
+        depth += 1u32
+        match parsed.tail {
+            .Chained(next_fn) => {
+                func = next_fn
+                if depth == MAX_UNWIND_CHAIN_DEPTH {
+                    fail .UnwindChainTooDeep
+                }
+            }
+            .Handler { handler_rva, handler_data_offset } => {
+                let mask = win32_abi_core.UNW_FLAG_EHANDLER | win32_abi_core.UNW_FLAG_UHANDLER
+                if (parsed.header.flags.to_u32() & (handler_type & mask)) == 0 {
+                    return (.None, 0)
+                }
+                return (
+                    .Some(add_u64(image_base, handler_rva.to_u64())?),
+                    add_u64(info_addr, handler_data_offset)?,
+                )
+            }
+            .None => return (.None, 0)
+        }
+    }
+    fail .UnwindChainTooDeep
+}
+
+/// Resolve a function's language handler from raw guest memory.
+pub fn function_handler(
+    handler_type: u32,
+    image_base: u64,
+    func: pe_image.RuntimeFunction,
+) -> (Option<u64>, u64) needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    function_handler_with(handler_type, image_base, func) { addr, mut dst =>
+        raw_read_bytes(addr, mut dst)
+    }?
+}
+
+/// Compute `entry_rsp - EstablisherFrame` from `func`'s prolog unwind codes
+/// (static RSP delta up to `UWOP_SET_FPREG`, or the entire prolog if none).
+pub fn establisher_rsp_delta_with(
+    image_base: u64,
+    func_in: pe_image.RuntimeFunction,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> u64 fails { EhError } {
+    let func = func_in
+    let deltas: Vec<u64> = []
+    let first_fp: Option<u64> = .None
+    let depth: u32 = 0u32
+    while depth < MAX_UNWIND_CHAIN_DEPTH {
+        let info_addr = add_u64(image_base, func.unwind_rva.to_u64())?
+        let parsed = parse_unwind_info_with(info_addr, read_mem)?
+        depth += 1u32
+        for uc in parsed.codes {
+            let idx = deltas.len()
+            let d: u64 = match uc.op {
+                .PushNonvol { .. } => 8
+                .AllocLarge { size } | .AllocSmall { size } => size.to_u64()
+                .SetFpreg => {
+                    if first_fp.is_none() {
+                        first_fp = .Some(idx)
+                    }
+                    0
+                }
+                .SaveNonvol { .. } | .SaveNonvolFar { .. } | .SaveXmm128 { .. } | .SaveXmm128Far { .. } | .Epilog { .. } => 0
+                .PushMachframe { .. } => fail .InvalidUnwindCode
+            }
+            deltas.push(d)
+        }
+        if parsed.tail is .Chained(next_fn) {
+            func = next_fn
+            if depth == MAX_UNWIND_CHAIN_DEPTH {
+                fail .UnwindChainTooDeep
+            }
+        } else {
+            break
+        }
+    }
+    let start: u64 = match first_fp {
+        .Some(k) => k + 1
+        .None => 0
+    }
+    let total: u64 = 0
+    for i in start..deltas.len() {
+        total = add_u64(total, deltas[i])?
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// C-specific handler (`__C_specific_handler`) `SCOPE_TABLE`
+// ---------------------------------------------------------------------------
+
+/// One 16-byte entry in a Win64 C-SEH `SCOPE_TABLE`.
+@repr(C)
+@derive(Copy, Default, Eq, Show)
+pub struct ScopeRecord {
+    pub begin_rva: u32 = 0
+    pub end_rva: u32 = 0
+    /// Filter RVA (`1` = inline `EXCEPTION_EXECUTE_HANDLER`, `0` = continue search),
+    /// or `__finally` termination handler RVA when `jump_target_rva == 0`.
+    pub handler_rva: u32 = 0
+    /// `__except` target RVA, or `0` for a `__finally` termination handler.
+    pub jump_target_rva: u32 = 0
+}
+
+pub fn ScopeRecord.is_finally(s: ScopeRecord) -> bool {
+    s.jump_target_rva == 0u32
+}
+
+pub fn ScopeRecord.is_except(s: ScopeRecord) -> bool {
+    s.jump_target_rva != 0u32
+}
+
+pub fn ScopeRecord.contains_rva(s: ScopeRecord, rva: u32) -> bool {
+    rva >= s.begin_rva && rva < s.end_rva
+}
+
+/// Decoded Win64 C-SEH `SCOPE_TABLE`.
+@derive(Eq, Show)
+pub struct ScopeTable {
+    pub entries: Vec<ScopeRecord>
+}
+
+/// Parse a `SCOPE_TABLE` from `data` (starting at byte `0`).
+pub fn parse_scope_table(data: [u8]) -> ScopeTable fails { EhError } {
+    if data.len() < 4 {
+        fail .UnexpectedEof
+    }
+    let count = read_slice_u32_le(data, 0)?
+    if count > MAX_SCOPE_TABLE_ENTRIES {
+        fail .InvalidScopeTable
+    }
+    let count64 = count.to_u64()
+    let needed = add_u64(4, mul_u64(count64, SCOPE_RECORD_SIZE)?)?
+    if needed > data.len() {
+        fail .UnexpectedEof
+    }
+    let entries: Vec<ScopeRecord> = Vec.with_capacity(count64)
+    for i in 0u64..count64 {
+        let off = 4 + i * SCOPE_RECORD_SIZE
+        entries.push(ScopeRecord {
+            begin_rva: read_slice_u32_le(data, off)?
+            end_rva: read_slice_u32_le(data, off + 4)?
+            handler_rva: read_slice_u32_le(data, off + 8)?
+            jump_target_rva: read_slice_u32_le(data, off + 12)?
+        })
+    }
+    ScopeTable { entries: move entries }
+}
+
+/// Parse a `SCOPE_TABLE` at `addr` through `read_mem`.
+pub fn parse_scope_table_with(
+    addr: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> ScopeTable fails { EhError } {
+    let count = read_u32_with(addr, read_mem)?
+    if count > MAX_SCOPE_TABLE_ENTRIES {
+        fail .InvalidScopeTable
+    }
+    let count64 = count.to_u64()
+    let entries: Vec<ScopeRecord> = Vec.with_capacity(count64)
+    let base = add_u64(addr, 4)?
+    for i in 0u64..count64 {
+        let off = add_u64(base, i * SCOPE_RECORD_SIZE)?
+        entries.push(ScopeRecord {
+            begin_rva: read_u32_with(off, read_mem)?
+            end_rva: read_u32_with(add_u64(off, 4)?, read_mem)?
+            handler_rva: read_u32_with(add_u64(off, 8)?, read_mem)?
+            jump_target_rva: read_u32_with(add_u64(off, 12)?, read_mem)?
+        })
+    }
+    ScopeTable { entries: move entries }
+}
+
+/// Parse a `SCOPE_TABLE` from raw guest memory (unaligned-safe).
+pub fn parse_scope_table_raw(
+    addr: u64,
+) -> ScopeTable needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    parse_scope_table_with(addr) { a, mut dst => raw_read_bytes(a, mut dst) }?
+}
+
+/// Validate that a `SCOPE_TABLE` is non-empty and that every scope range and
+/// non-zero jump target falls inside `[func.begin_rva, func.end_rva)`.
+pub fn validate_scope_table(table: ScopeTable, func: pe_image.RuntimeFunction) -> bool {
+    if table.entries.is_empty() {
+        return false
+    }
+    for s in table.entries {
+        if s.begin_rva < func.begin_rva || s.begin_rva >= s.end_rva || s.end_rva > func.end_rva {
+            return false
+        }
+        if s.jump_target_rva != 0u32 && (s.jump_target_rva < func.begin_rva || s.jump_target_rva >= func.end_rva) {
+            return false
+        }
+    }
+    true
+}
+
+/// Compute the scope-lookup RVA for `pc`. For unwound return addresses
+/// (`is_return_addr = true`), subtracts 1 (saturating) to land inside the
+/// `call` instruction rather than the exclusive instruction after it.
+pub fn rel_pc_for_frame(pc: u64, image_base: u64, is_return_addr: bool) -> u32 fails { EhError } {
+    if pc < image_base {
+        fail .OutOfBounds
+    }
+    let rel = pc - image_base
+    if rel > std.u32.MAX_U64 {
+        fail .OutOfBounds
+    }
+    let raw = rel.to_u32()
+    if is_return_addr { std.u32.saturating_sub(raw, 1u32) } else { raw }
+}
+
+/// Outcome of scanning a `SCOPE_TABLE` during the exception dispatch phase.
+@derive(Copy, Eq, Show)
+pub enum CScopeAction {
+    ContinueSearch
+    ContinueExecution
+    ExecuteHandler { scope_index: u32, target_va: u64, jump_target_rva: u32 }
+}
+
+/// One `__finally` handler to invoke during a C-SEH unwind pass.
+@derive(Copy, Eq, Show)
+pub struct ScopeUnwindStep {
+    pub scope_index: u32
+    pub handler_va: u64
+}
+
+/// Scan `table` from `start_index` for a matching `__except` scope covering
+/// `rel_pc`, invoking `eval_filter(scope_index, filter_va)` for non-trivial filters.
+pub fn c_specific_search_scopes(
+    table: ScopeTable,
+    image_base: u64,
+    rel_pc: u32,
+    start_index: u32,
+    eval_filter: (u32, u64) -> i32 fails E,
+) -> CScopeAction fails { EhError, E } {
+    let i = start_index.to_u64()
+    while i < table.entries.len() {
+        let s = table.entries[i]
+        if s.jump_target_rva != 0u32 && s.contains_rva(rel_pc) {
+            let verdict: i32 = if s.handler_rva == 1u32 {
+                EXCEPTION_EXECUTE_HANDLER
+            } else if s.handler_rva == 0u32 {
+                EXCEPTION_CONTINUE_SEARCH
+            } else {
+                let filter_va = add_u64(image_base, s.handler_rva.to_u64())?
+                eval_filter(i.to_u32(), filter_va)?
+            }
+            if verdict < 0 {
+                return .ContinueExecution
+            }
+            if verdict > 0 {
+                return .ExecuteHandler {
+                    scope_index: i.to_u32()
+                    target_va: add_u64(image_base, s.jump_target_rva.to_u64())?
+                    jump_target_rva: s.jump_target_rva
+                }
+            }
+        }
+        i += 1
+    }
+    .ContinueSearch
+}
+
+/// Scan `table` via `c_specific_search_scopes`, routing guest filter functions
+/// through `GuestDispatch.call_guest4(filter_va, exception_pointers_addr, establisher_frame, 0, 0)`.
+pub fn c_specific_search_dispatch(
+    table: ScopeTable,
+    image_base: u64,
+    rel_pc: u32,
+    start_index: u32,
+    exception_pointers_addr: u64,
+    establisher_frame: u64,
+) -> CScopeAction needs { GuestDispatch } fails { EhError } {
+    c_specific_search_scopes(table, image_base, rel_pc, start_index) { _idx, filter_va =>
+        let raw = GuestDispatch.call_guest4(
+            filter_va,
+            exception_pointers_addr,
+            establisher_frame,
+            0,
+            0,
+        )?
+        (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    }?
+}
+
+/// Collect `__finally` handlers covering `rel_pc` from `start_index` onward.
+/// When `target_rva` is `.Some(tgt)` and falls inside a scope `[begin, end)`,
+/// stops scanning because control remains inside that enclosing `__try`.
+pub fn c_specific_collect_finally(
+    table: ScopeTable,
+    image_base: u64,
+    rel_pc: u32,
+    target_rva: Option<u32>,
+    start_index: u32,
+) -> Vec<ScopeUnwindStep> fails { EhError } {
+    let out: Vec<ScopeUnwindStep> = []
+    let i = start_index.to_u64()
+    while i < table.entries.len() {
+        let s = table.entries[i]
+        if s.contains_rva(rel_pc) {
+            if target_rva is .Some(tgt) {
+                if s.contains_rva(tgt) {
+                    break
+                }
+            }
+            if s.jump_target_rva == 0u32 && s.handler_rva != 0u32 {
+                out.push(ScopeUnwindStep {
+                    scope_index: i.to_u32()
+                    handler_va: add_u64(image_base, s.handler_rva.to_u64())?
+                })
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Invoke every matching `__finally` handler in `table` through
+/// `GuestDispatch.call_guest4(handler_va, 1, establisher_frame, 0, 0)`.
+pub fn c_specific_unwind_scopes(
+    table: ScopeTable,
+    image_base: u64,
+    rel_pc: u32,
+    target_rva: Option<u32>,
+    start_index: u32,
+    establisher_frame: u64,
+) -> u64 needs { GuestDispatch } fails { EhError } {
+    let steps = c_specific_collect_finally(table, image_base, rel_pc, target_rva, start_index)?
+    let ran: u64 = 0
+    for step in steps {
+        let _ = GuestDispatch.call_guest4(step.handler_va, 1, establisher_frame, 0, 0)?
+        ran += 1
+    }
+    ran
+}

@@ -1,0 +1,305 @@
+/// Chained host anchors and per-thread landing `Snapshot` (ported from
+/// `crates/x86-runtime/src/eh_rt/anchor.rs`), reusing `port_guest_mem.Anchor`,
+/// `port_guest_mem.anchor_enter`, and `port_guest_mem.anchor_jump`.
+///
+/// `anchor_enter` is NOT `returns-twice`: the caller sees an ordinary call that
+/// returns `0` when `f(arg)` returns normally, or a non-zero jump value (`0`
+/// normalized to `1`) when `anchor_jump` targets the live anchor. Any frames
+/// skipped between `anchor_enter` and `anchor_jump` are discarded without
+/// running `defer`; `anchor_enter_chained` and `Snapshot.restore` restore the
+/// TLS heads and side state owned by those abandoned frames.
+namespace x86_eh
+
+/// Byte size of `port_guest_mem.Anchor` (`[u64; 21]` aligned to 16 bytes = 176).
+pub const ANCHOR_SIZE: u64 = 0xB0
+
+/// Byte offset of `prev_anchor` inside a 16-byte-aligned `AnchorNode`.
+pub const ANCHOR_NODE_OFF_PREV: u64 = 0xB0
+
+/// Byte offset of `saved_eh_head` inside `AnchorNode`.
+pub const ANCHOR_NODE_OFF_SAVED_EH: u64 = 0xB8
+
+/// Byte offset of `saved_fh4_override` inside `AnchorNode`.
+pub const ANCHOR_NODE_OFF_SAVED_FH4: u64 = 0xC0
+
+/// Byte offset of `reserved` padding inside `AnchorNode`.
+pub const ANCHOR_NODE_OFF_RESERVED: u64 = 0xC8
+
+/// Total byte size of an `AnchorNode` (`208` bytes, 16-byte aligned).
+pub const ANCHOR_NODE_SIZE: u64 = 0xD0
+
+/// Required alignment (bytes) for `Anchor` and `AnchorNode` backing storage.
+pub const ANCHOR_ALIGN: u64 = 16
+
+/// 16-byte-aligned anchor header embedding `port_guest_mem.Anchor` at offset `0`
+/// so the node's own address can be passed directly to `anchor_enter` / `anchor_jump`.
+@repr(C)
+@align(16)
+pub struct AnchorNode {
+    pub anchor: port_guest_mem.Anchor
+    pub prev_anchor: u64
+    pub saved_eh_head: u64
+    pub saved_fh4_override: u64
+    pub reserved: u64
+}
+
+pub fn AnchorNode.zeroed() -> AnchorNode {
+    AnchorNode {
+        anchor: port_guest_mem.Anchor.zero()
+        prev_anchor: 0
+        saved_eh_head: 0
+        saved_fh4_override: 0
+        reserved: 0
+    }
+}
+
+/// Return the current thread's active `AnchorNode` head VA (`0` = none).
+pub fn anchor_head() -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_ANCHOR_HEAD)
+}
+
+/// Overwrite the current thread's active `AnchorNode` head VA (used by
+/// `Snapshot.restore` and teardown).
+pub fn anchor_set_head(node_addr: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_ANCHOR_HEAD, node_addr)
+}
+
+/// Count the active `AnchorNode` entries on this thread (capped at `MAX_CHAIN_DEPTH`).
+pub fn anchor_depth() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n: u64 = 0
+    let p = anchor_head()
+    while p != 0 && n < MAX_CHAIN_DEPTH {
+        n += 1
+        p = port_guest_mem.GuestMemSys.rd_u64(p + ANCHOR_NODE_OFF_PREV)
+    }
+    n
+}
+
+/// Enter `f(arg)` under the raw 16-byte-aligned `AnchorNode` at `node_addr`,
+/// pushing `node_addr` onto `TLS_SLOT_ANCHOR_HEAD` for the duration of the call.
+///
+/// - On normal return (`0`), restores `TLS_SLOT_ANCHOR_HEAD` to the outer link.
+/// - On non-local jump (`!= 0`), restores `TLS_SLOT_ANCHOR_HEAD`,
+///   `TLS_SLOT_EH_CHAIN`, and `TLS_SLOT_FH4_STATE_OVERRIDE` to the values saved
+///   at entry, cleanly discarding any inner anchors and `EhLink` records pushed
+///   by skipped frames.
+pub fn anchor_enter_chained(
+    node_addr: u64,
+    f: std.ffi.CFn<fn(u64) -> ()>,
+    arg: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_aligned(node_addr, ANCHOR_ALIGN)?
+    let _ = add_u64(node_addr, ANCHOR_NODE_SIZE)?
+    if f.is_null() {
+        fail .InvalidArgument
+    }
+    let prev_anchor = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_ANCHOR_HEAD)
+    let saved_eh = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_EH_CHAIN)
+    let saved_fh4 = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_FH4_STATE_OVERRIDE)
+    port_guest_mem.GuestMemSys.wr_u64(node_addr + ANCHOR_NODE_OFF_PREV, prev_anchor)
+    port_guest_mem.GuestMemSys.wr_u64(node_addr + ANCHOR_NODE_OFF_SAVED_EH, saved_eh)
+    port_guest_mem.GuestMemSys.wr_u64(node_addr + ANCHOR_NODE_OFF_SAVED_FH4, saved_fh4)
+    port_guest_mem.GuestMemSys.wr_u64(node_addr + ANCHOR_NODE_OFF_RESERVED, 0)
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_ANCHOR_HEAD, node_addr)
+
+    let landed = port_guest_mem.GuestMemSys.anchor_enter(node_addr, f, arg)
+
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_ANCHOR_HEAD, prev_anchor)
+    if landed != 0 {
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_EH_CHAIN, saved_eh)
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_FH4_STATE_OVERRIDE, saved_fh4)
+    }
+    landed
+}
+
+/// Non-locally return from the live `anchor_enter` / `anchor_enter_chained` for
+/// `anchor_addr` with `val` (`0` is normalized to `1` by `port_guest_mem`).
+/// Does not return when `anchor_addr` is a valid, live, 16-byte-aligned anchor.
+pub fn anchor_jump(anchor_addr: u64, val: u64) needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_aligned(anchor_addr, ANCHOR_ALIGN)?
+    try {
+        port_guest_mem.anchor_jump(anchor_addr, val)?
+    } catch {
+        e => fail .Mem(e)
+    }
+}
+
+/// Non-locally return to this thread's innermost active `AnchorNode` in
+/// `TLS_SLOT_ANCHOR_HEAD` (`0` normalized to `1`). Fails with `NoActiveAnchor`
+/// if no anchor is active on this thread.
+pub fn anchor_jump_current(val: u64) needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    let head = anchor_head()
+    if head == 0 {
+        fail .NoActiveAnchor
+    }
+    anchor_jump(head, val)?
+}
+
+/// Direct passthrough to `port_guest_mem.anchor_enter` without modifying TLS
+/// chains (for callers managing their own `Snapshot` and TLS restoration).
+pub fn anchor_enter_raw(
+    anchor_addr: u64,
+    f: std.ffi.CFn<fn(u64) -> ()>,
+    arg: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_aligned(anchor_addr, ANCHOR_ALIGN)?
+    if f.is_null() {
+        fail .InvalidArgument
+    }
+    try {
+        port_guest_mem.anchor_enter(anchor_addr, f, arg)?
+    } catch {
+        e => fail .Mem(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-thread landing `Snapshot` (256-byte fixed raw layout)
+// ---------------------------------------------------------------------------
+
+/// Fixed serialized byte size of `Snapshot` (`0x100` = 256 bytes, 16-byte aligned).
+pub const SNAPSHOT_SIZE: u64 = 0x100
+
+priv const SNAP_FLAG_XMM_IN_SET: u64 = 1
+priv const SNAP_FLAG_XMM_OUT_SET: u64 = 2
+
+/// Per-thread state saved before entering an anchor and restored on landing:
+/// `CallCtx` protocol fields, lifted-stack arena bounds (`ls_top`, `ls_lo`,
+/// `ls_anchor`), emulator `cur_cpu` / `emu_sp`, and `x86_eh`'s three TLS heads.
+@derive(Eq)
+pub struct Snapshot {
+    pub callctx: CallCtxSnapshot
+    pub eh_top: u64
+    pub anchor_top: u64
+    pub fh4_state_override: u64
+}
+
+pub fn Snapshot.zeroed() -> Snapshot {
+    Snapshot {
+        callctx: CallCtxSnapshot.zeroed()
+        eh_top: 0
+        anchor_top: 0
+        fh4_state_override: 0
+    }
+}
+
+/// Capture the calling thread's current `CallCtx` (via `CallCtxState`) and
+/// `x86_eh` TLS slot values.
+pub fn Snapshot.take() -> Snapshot needs { port_guest_mem.GuestMemSys, CallCtxState } {
+    Snapshot {
+        callctx: CallCtxState.capture()
+        eh_top: port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_EH_CHAIN)
+        anchor_top: port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_ANCHOR_HEAD)
+        fh4_state_override: port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_FH4_STATE_OVERRIDE)
+    }
+}
+
+/// Capture using an explicit `(cur_cpu, emu_sp)` pair (matching Rust's
+/// `Snapshot::take_with`).
+pub fn Snapshot.take_with(
+    cur_cpu: u64,
+    emu_sp: u64,
+) -> Snapshot needs { port_guest_mem.GuestMemSys, CallCtxState } {
+    let cc = CallCtxState.capture()
+    cc.cur_cpu = cur_cpu
+    cc.emu_sp = emu_sp
+    Snapshot {
+        callctx: move cc
+        eh_top: port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_EH_CHAIN)
+        anchor_top: port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_ANCHOR_HEAD)
+        fh4_state_override: port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_FH4_STATE_OVERRIDE)
+    }
+}
+
+/// Restore after a landing: zero any abandoned lifted-stack arena bytes
+/// `[current_ls_top, snap.callctx.ls_top)`, restore `CallCtxState`, and restore
+/// `TLS_SLOT_EH_CHAIN`, `TLS_SLOT_ANCHOR_HEAD`, and `TLS_SLOT_FH4_STATE_OVERRIDE`.
+pub fn Snapshot.restore(snap: Snapshot) needs { port_guest_mem.GuestMemSys, CallCtxState } {
+    let cur_top = CallCtxState.current_ls_top()
+    if snap.callctx.ls_top != 0 && cur_top != 0 && cur_top < snap.callctx.ls_top {
+        CallCtxState.zero_lstack(cur_top, snap.callctx.ls_top - cur_top)
+    }
+    CallCtxState.restore(snap.callctx)
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_EH_CHAIN, snap.eh_top)
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_ANCHOR_HEAD, snap.anchor_top)
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_FH4_STATE_OVERRIDE, snap.fh4_state_override)
+}
+
+/// Serialize `snap` into raw memory at `addr` (`SNAPSHOT_SIZE` bytes, unaligned-safe).
+pub fn Snapshot.write_raw(
+    snap: Snapshot,
+    addr: u64,
+) needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(addr)?
+    let _ = add_u64(addr, SNAPSHOT_SIZE)?
+    let buf: [u8; 0x100] = [0u8; 0x100]
+    try {
+        for i in 0u64..4 {
+            port_bytes.write_u64_le(mut buf, i * 16, snap.callctx.xmm_in[i].lo)?
+            port_bytes.write_u64_le(mut buf, i * 16 + 8, snap.callctx.xmm_in[i].hi)?
+        }
+        port_bytes.write_u64_le(mut buf, 0x40, snap.callctx.xmm_out.lo)?
+        port_bytes.write_u64_le(mut buf, 0x48, snap.callctx.xmm_out.hi)?
+        port_bytes.write_u64_le(mut buf, 0x50, snap.callctx.rax_in)?
+        port_bytes.write_u64_le(mut buf, 0x58, snap.callctx.incoming_rsp_lo)?
+        port_bytes.write_u64_le(mut buf, 0x60, snap.callctx.incoming_rsp_hi)?
+        port_bytes.write_u64_le(mut buf, 0x68, snap.callctx.outgoing_rsp_lo)?
+        port_bytes.write_u64_le(mut buf, 0x70, snap.callctx.outgoing_rsp_hi)?
+        port_bytes.write_u64_le(mut buf, 0x78, snap.callctx.ls_top)?
+        port_bytes.write_u64_le(mut buf, 0x80, snap.callctx.ls_lo)?
+        port_bytes.write_u64_le(mut buf, 0x88, snap.callctx.ls_anchor)?
+        port_bytes.write_u64_le(mut buf, 0x90, snap.eh_top)?
+        port_bytes.write_u64_le(mut buf, 0x98, snap.anchor_top)?
+        port_bytes.write_u64_le(mut buf, 0xA0, snap.fh4_state_override)?
+        port_bytes.write_u64_le(mut buf, 0xA8, snap.callctx.cur_cpu)?
+        port_bytes.write_u64_le(mut buf, 0xB0, snap.callctx.emu_sp)?
+        let flags: u64 = (if snap.callctx.xmm_in_set { SNAP_FLAG_XMM_IN_SET } else { 0 })
+            | (if snap.callctx.xmm_out_set { SNAP_FLAG_XMM_OUT_SET } else { 0 })
+        port_bytes.write_u64_le(mut buf, 0xB8, flags)?
+    } catch {
+        e => fail map_bytes_err(e)
+    }
+    port_guest_mem.GuestMemSys.write_from(addr, buf, SNAPSHOT_SIZE)
+}
+
+/// Deserialize a `Snapshot` from raw memory at `addr` (`SNAPSHOT_SIZE` bytes, unaligned-safe).
+pub fn Snapshot.read_raw(
+    addr: u64,
+) -> Snapshot needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(addr)?
+    let _ = add_u64(addr, SNAPSHOT_SIZE)?
+    let buf: [u8; 0x100] = [0u8; 0x100]
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf, SNAPSHOT_SIZE)
+    let snap = Snapshot.zeroed()
+    try {
+        for i in 0u64..4 {
+            snap.callctx.xmm_in[i] = port_guest_mem.U128 {
+                lo: port_bytes.read_u64_le(buf, i * 16)?
+                hi: port_bytes.read_u64_le(buf, i * 16 + 8)?
+            }
+        }
+        snap.callctx.xmm_out = port_guest_mem.U128 {
+            lo: port_bytes.read_u64_le(buf, 0x40)?
+            hi: port_bytes.read_u64_le(buf, 0x48)?
+        }
+        snap.callctx.rax_in = port_bytes.read_u64_le(buf, 0x50)?
+        snap.callctx.incoming_rsp_lo = port_bytes.read_u64_le(buf, 0x58)?
+        snap.callctx.incoming_rsp_hi = port_bytes.read_u64_le(buf, 0x60)?
+        snap.callctx.outgoing_rsp_lo = port_bytes.read_u64_le(buf, 0x68)?
+        snap.callctx.outgoing_rsp_hi = port_bytes.read_u64_le(buf, 0x70)?
+        snap.callctx.ls_top = port_bytes.read_u64_le(buf, 0x78)?
+        snap.callctx.ls_lo = port_bytes.read_u64_le(buf, 0x80)?
+        snap.callctx.ls_anchor = port_bytes.read_u64_le(buf, 0x88)?
+        snap.eh_top = port_bytes.read_u64_le(buf, 0x90)?
+        snap.anchor_top = port_bytes.read_u64_le(buf, 0x98)?
+        snap.fh4_state_override = port_bytes.read_u64_le(buf, 0xA0)?
+        snap.callctx.cur_cpu = port_bytes.read_u64_le(buf, 0xA8)?
+        snap.callctx.emu_sp = port_bytes.read_u64_le(buf, 0xB0)?
+        let flags = port_bytes.read_u64_le(buf, 0xB8)?
+        snap.callctx.xmm_in_set = (flags & SNAP_FLAG_XMM_IN_SET) != 0
+        snap.callctx.xmm_out_set = (flags & SNAP_FLAG_XMM_OUT_SET) != 0
+    } catch {
+        e => fail map_bytes_err(e)
+    }
+    snap
+}

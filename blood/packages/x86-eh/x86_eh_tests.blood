@@ -1,0 +1,1674 @@
+namespace x86_eh
+
+// ---------------------------------------------------------------------------
+// Assertion & byte-writing test helpers
+// ---------------------------------------------------------------------------
+
+priv fn assert_eh_err<T>(res: Result<T, EhError>, expected: EhError) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn put_u16(mut dst: [u8], off: u64, v: u16) {
+    std.bytes.store_u16_le_slice(mut dst, off, v)
+}
+
+priv fn put_u32(mut dst: [u8], off: u64, v: u32) {
+    std.bytes.store_u32_le_slice(mut dst, off, v)
+}
+
+priv fn put_u64(mut dst: [u8], off: u64, v: u64) {
+    std.bytes.store_u64_le_slice(mut dst, off, v)
+}
+
+priv fn put_code(mut dst: [u8], off: u64, code_off: u8, opcode: u8, info: u8) {
+    dst[off] = code_off
+    dst[off + 1] = (opcode & 0x0Fu8) | (info << 4)
+}
+
+priv fn put_rf(mut dst: [u8], off: u64, begin_rva: u32, end_rva: u32, unwind_rva: u32) {
+    put_u32(mut dst, off, begin_rva)
+    put_u32(mut dst, off + 4, end_rva)
+    put_u32(mut dst, off + 8, unwind_rva)
+}
+
+priv fn make_uw_header(version: u8, flags: u32, prolog: u8, count: u8, frame_reg: u8, frame_off: u8) -> [u8; 4] {
+    [
+        (version & 7u8) | ((flags.to_u8()) << 3)
+        prolog
+        count
+        (frame_reg & 0x0Fu8) | (frame_off << 4)
+    ]
+}
+
+priv fn reset_eh_tls() needs { port_guest_mem.GuestMemSys } {
+    eh_set_head(0)
+    anchor_set_head(0)
+    fh4_clear_state_override()
+}
+
+// ---------------------------------------------------------------------------
+// Test service layers
+// ---------------------------------------------------------------------------
+
+// Recording `GuestDispatch` layer backed by a raw scratch buffer (`log_addr`):
+//   +0x00: count (u64)
+//   +0x08: valid_exec_lo (u64)
+//   +0x10: valid_exec_hi (u64)
+//   +0x18: return_value (u64)
+//   +0x20 + i*40: [target, rcx, rdx, r8, r9]
+priv layer RecordingGuestDispatch(log_addr: u64): GuestDispatch needs { port_guest_mem.GuestMemSys } {
+    fn call_guest4(target_va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64) -> u64 fails { EhError } {
+        let count = port_guest_mem.GuestMemSys.rd_u64(log_addr)
+        let slot = log_addr + 0x20 + count * 40
+        port_guest_mem.GuestMemSys.wr_u64(slot, target_va)
+        port_guest_mem.GuestMemSys.wr_u64(slot + 8, rcx)
+        port_guest_mem.GuestMemSys.wr_u64(slot + 16, rdx)
+        port_guest_mem.GuestMemSys.wr_u64(slot + 24, r8)
+        port_guest_mem.GuestMemSys.wr_u64(slot + 32, r9)
+        port_guest_mem.GuestMemSys.wr_u64(log_addr, count + 1)
+        port_guest_mem.GuestMemSys.rd_u64(log_addr + 0x18)
+    }
+
+    fn is_executable_guest(addr: u64) -> bool {
+        let lo = port_guest_mem.GuestMemSys.rd_u64(log_addr + 0x08)
+        let hi = port_guest_mem.GuestMemSys.rd_u64(log_addr + 0x10)
+        addr >= lo && addr < hi
+    }
+}
+
+// `CallCtxState` layer backed by a raw 256-byte `Snapshot` slot at `state_addr`.
+priv layer RawCallCtxState(state_addr: u64): CallCtxState needs { port_guest_mem.GuestMemSys } {
+    fn capture() -> CallCtxSnapshot {
+        let .Ok(s) = try Snapshot.read_raw(state_addr) else {
+            return CallCtxSnapshot.zeroed()
+        }
+        s.callctx
+    }
+
+    fn current_ls_top() -> u64 {
+        port_guest_mem.GuestMemSys.rd_u64(state_addr + 0x78)
+    }
+
+    fn zero_lstack(base: u64, len: u64) {
+        zero_lstack_raw(base, len)
+    }
+
+    fn restore(snap: CallCtxSnapshot) {
+        let full = Snapshot {
+            callctx: clone_callctx_snapshot(snap)
+            eh_top: 0
+            anchor_top: 0
+            fh4_state_override: 0
+        }
+        let .Ok(_) = try full.write_raw(state_addr) else { return }
+    }
+}
+
+// `ChainHooks` layer backed by a raw control block at `cfg_addr`:
+//   +0x00: lifted_fn_va, +0x08: lifted_est, +0x10: lifted_state_ip
+//   +0x18: cpu_ctx_addr (points to a serialized `Context`, 0 = none)
+//   +0x20: aux_lo, +0x28: aux_hi
+priv layer RawChainHooks(cfg_addr: u64): ChainHooks needs { port_guest_mem.GuestMemSys } {
+    fn lifted_info(_rec_addr: u64) -> Option<win32_abi_core.LiftedInfo> {
+        let fn_va = port_guest_mem.GuestMemSys.rd_u64(cfg_addr)
+        if fn_va == 0 {
+            return .None
+        }
+        .Some(win32_abi_core.LiftedInfo {
+            fn_va
+            establisher: port_guest_mem.GuestMemSys.rd_u64(cfg_addr + 8)
+            state_ip: port_guest_mem.GuestMemSys.rd_u64(cfg_addr + 16)
+        })
+    }
+
+    fn read_cpu_callout(cpu_addr: u64) -> Option<win32_abi_core.Context> {
+        let expected = port_guest_mem.GuestMemSys.rd_u64(cfg_addr + 24)
+        if expected == 0 || cpu_addr != expected {
+            return .None
+        }
+        (try read_context_raw(expected)).ok()
+    }
+
+    fn insn_end(va: u64) -> u64 {
+        va + 5
+    }
+
+    fn frame_ok(frame: u64) -> bool {
+        let lo = port_guest_mem.GuestMemSys.rd_u64(cfg_addr + 32)
+        let hi = port_guest_mem.GuestMemSys.rd_u64(cfg_addr + 40)
+        lo != 0 && frame >= lo && frame < hi
+    }
+
+    fn describe_lifted(_rec_addr: u64) -> str {
+        "test lifted frame"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `@c_fn` callbacks for native anchor / emu_eh / host_try tests
+// ---------------------------------------------------------------------------
+
+@c_fn("aspf_eh_test_anchor_noop")
+priv fn test_anchor_noop(out_addr: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(out_addr, anchor_head())
+    port_guest_mem.GuestMemSys.wr_u64(out_addr + 8, anchor_depth())
+    port_guest_mem.GuestMemSys.wr_u64(out_addr + 16, 0xA11_C001)
+}
+
+priv fn deep_jump_helper(depth: u32, anchor_addr: u64, val: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if depth == 0u32 {
+        port_guest_mem.GuestMemSys.anchor_jump(anchor_addr, val)
+        return 0
+    }
+    let sub = deep_jump_helper(depth - 1u32, anchor_addr, val)
+    std.u64.black_box(sub) + 1
+}
+
+// `arg` points to [anchor_addr, depth, value, use_current_flag].
+@c_fn("aspf_eh_test_anchor_deep_jump")
+priv fn test_anchor_deep_jump(arg: u64) needs { port_guest_mem.GuestMemSys } {
+    let target = port_guest_mem.GuestMemSys.rd_u64(arg)
+    let depth = port_guest_mem.GuestMemSys.rd_u64(arg + 8).to_u32()
+    let val = port_guest_mem.GuestMemSys.rd_u64(arg + 16)
+    let use_cur = port_guest_mem.GuestMemSys.rd_u64(arg + 24)
+    if use_cur != 0 {
+        let .Ok(_) = try anchor_jump_current(val) else { return }
+        return
+    }
+    let _ = deep_jump_helper(depth, target, val)
+}
+
+// `arg` points to [outer_anchor, inner_anchor, inner_eh1, inner_eh2, seen_depth_out].
+@c_fn("aspf_eh_test_nested_inner_jump")
+priv fn test_nested_inner_jump(arg: u64) needs { port_guest_mem.GuestMemSys } {
+    let outer = port_guest_mem.GuestMemSys.rd_u64(arg)
+    let eh2 = port_guest_mem.GuestMemSys.rd_u64(arg + 24)
+    let out = port_guest_mem.GuestMemSys.rd_u64(arg + 32)
+    let .Ok(_) = try eh_push(eh2) else { return }
+    fh4_set_state_override(77)
+    port_guest_mem.GuestMemSys.wr_u64(out, anchor_depth())
+    port_guest_mem.GuestMemSys.wr_u64(out + 8, eh_depth())
+    port_guest_mem.GuestMemSys.anchor_jump(outer, 0x55)
+}
+
+@c_fn("aspf_eh_test_nested_outer_body")
+priv fn test_nested_outer_body(arg: u64) needs { port_guest_mem.GuestMemSys, TestEhSyms } {
+    let inner = port_guest_mem.GuestMemSys.rd_u64(arg + 8)
+    let eh1 = port_guest_mem.GuestMemSys.rd_u64(arg + 16)
+    let .Ok(_) = try eh_push(eh1) else { return }
+    let .Ok(_) = try anchor_enter_chained(inner, TestEhSyms.nested_inner_jump(), arg) else { return }
+}
+
+// `arg` points to [emu_rec_addr, target_ctx_addr, should_land_flag, inner_eh_addr].
+@c_fn("aspf_eh_test_emu_callout_body")
+priv fn test_emu_callout_body(arg: u64) needs { port_guest_mem.GuestMemSys } {
+    let rec = port_guest_mem.GuestMemSys.rd_u64(arg)
+    let ctx_addr = port_guest_mem.GuestMemSys.rd_u64(arg + 8)
+    let do_land = port_guest_mem.GuestMemSys.rd_u64(arg + 16)
+    let inner_eh = port_guest_mem.GuestMemSys.rd_u64(arg + 24)
+    if do_land == 0 {
+        port_guest_mem.GuestMemSys.wr_u64(arg + 32, emu_entry_callout_fn(rec) ?? 0)
+        return
+    }
+    let .Ok(_) = try eh_push(inner_eh) else { return }
+    let .Ok(ctx) = try read_context_raw(ctx_addr) else { return }
+    let .Ok(_) = try emu_land(rec, ctx) else { return }
+}
+
+// `claim_fn(rec_addr, claim_ctx, out_note_addr) -> u64`
+// Claims iff `claim_ctx != 0` and writes `[claim_ctx, rec.address]`.
+@c_fn("aspf_eh_test_claim_fn")
+priv fn test_claim_fn(rec_addr: u64, claim_ctx: u64, out_note_addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if claim_ctx == 0 {
+        return 0
+    }
+    let .Ok(rec) = try read_exception_record_raw(rec_addr) else { return 0 }
+    port_guest_mem.GuestMemSys.wr_u64(out_note_addr, claim_ctx)
+    port_guest_mem.GuestMemSys.wr_u64(out_note_addr + 8, rec.address)
+    1
+}
+
+// `unwind_fn(target_frame, target_ip, rec_addr, ret_val, ctx_addr, history) -> u64`
+// Jumps to `target_frame`'s landing hook (from `EhHostFrame.land`).
+@c_fn("aspf_eh_test_unwind_land")
+priv fn test_unwind_land(
+    target_frame: u64,
+    _target_ip: u64,
+    _rec_addr: u64,
+    _ret_val: u64,
+    ctx_addr: u64,
+    _history: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(hf) = try eh_read_host_frame(target_frame) else { return 0 }
+    if hf.land == 0 {
+        return 0
+    }
+    let cf = port_guest_mem.CallFrame.zero()
+    cf.gpr[0] = target_frame
+    cf.gpr[1] = ctx_addr
+    port_guest_mem.GuestMemSys.call_plain(hf.land, mut cf, 0)
+    0
+}
+
+// Unwind hook that intentionally returns without landing.
+@c_fn("aspf_eh_test_unwind_returns")
+priv fn test_unwind_returns(
+    _target_frame: u64,
+    _target_ip: u64,
+    _rec_addr: u64,
+    _ret_val: u64,
+    _ctx_addr: u64,
+    _history: u64,
+) -> u64 {
+    0
+}
+
+// `arg` points to [frame_addr, exc_rec_addr, inner_eh_addr, callctx_state_addr, lstack_dirty_addr, mode, disp_out].
+// mode 0 = normal return, 1 = call handler on `frame_addr`, 2 = jump raw to anchor without caught flag,
+// 3 = walk `eh_head()` calling each `EH_HOST_FRAME` handler until one lands.
+@c_fn("aspf_eh_test_host_try_body")
+priv fn test_host_try_body(arg: u64) needs { port_guest_mem.GuestMemSys } {
+    let frame = port_guest_mem.GuestMemSys.rd_u64(arg)
+    let exc = port_guest_mem.GuestMemSys.rd_u64(arg + 8)
+    let inner_eh = port_guest_mem.GuestMemSys.rd_u64(arg + 16)
+    let cc_addr = port_guest_mem.GuestMemSys.rd_u64(arg + 24)
+    let ls_dirty = port_guest_mem.GuestMemSys.rd_u64(arg + 32)
+    let mode = port_guest_mem.GuestMemSys.rd_u64(arg + 40)
+
+    if mode == 0 {
+        port_guest_mem.GuestMemSys.wr_u64(arg + 48, 0x9999)
+        return
+    }
+    if inner_eh != 0 {
+        let .Ok(_) = try eh_push(inner_eh) else { return }
+    }
+    fh4_set_state_override(12)
+    if cc_addr != 0 {
+        // Dirty `rax_in` (+0x50) and lower `ls_top` (+0x78) into the dirty lstack range.
+        port_guest_mem.GuestMemSys.wr_u64(cc_addr + 0x50, 0xBAD0_BAD0)
+        if ls_dirty != 0 {
+            port_guest_mem.GuestMemSys.wr_u64(cc_addr + 0x78, ls_dirty)
+            port_guest_mem.GuestMemSys.fill(ls_dirty, 0xAAu8, 64)
+        }
+    }
+    if mode == 2 {
+        port_guest_mem.GuestMemSys.anchor_jump(frame + HOST_TRY_OFF_ANCHOR, 7)
+        return
+    }
+    if mode == 3 {
+        let p = eh_head()
+        while p != 0 {
+            let .Ok(link) = try eh_read_link(p) else { return }
+            if link.kind == win32_abi_core.EH_HOST_FRAME {
+                let .Ok(hf) = try eh_read_host_frame(p) else { return }
+                let cf = port_guest_mem.CallFrame.zero()
+                cf.gpr[0] = exc
+                cf.gpr[1] = p
+                cf.gpr[2] = 0
+                cf.gpr[3] = 0
+                port_guest_mem.GuestMemSys.call_plain(hf.handler, mut cf, 0)
+            }
+            p = link.next
+        }
+        port_guest_mem.GuestMemSys.wr_u64(arg + 48, 1)
+        return
+    }
+    let .Ok(hf) = try eh_read_host_frame(frame) else { return }
+    let cf = port_guest_mem.CallFrame.zero()
+    cf.gpr[0] = exc
+    cf.gpr[1] = frame
+    cf.gpr[2] = 0
+    cf.gpr[3] = 0
+    port_guest_mem.GuestMemSys.call_plain(hf.handler, mut cf, 0)
+    port_guest_mem.GuestMemSys.wr_u64(arg + 48, cf.gpr[0])
+}
+
+// `arg` points to [inner_frame, inner_body_arg, inner_code, unwind_fn].
+@c_fn("aspf_eh_test_host_try_nested_outer")
+priv fn test_host_try_nested_outer(arg: u64) needs { port_guest_mem.GuestMemSys, EhCallbackSyms, TestEhSyms } {
+    let inner_frame = port_guest_mem.GuestMemSys.rd_u64(arg)
+    let inner_arg = port_guest_mem.GuestMemSys.rd_u64(arg + 8)
+    let inner_code = port_guest_mem.GuestMemSys.rd_u64(arg + 16).to_u32()
+    let unwind_fn = port_guest_mem.GuestMemSys.rd_u64(arg + 24)
+    let cfg = HostTryConfig.for_code(inner_code, unwind_fn)
+    let .Ok(_) = try host_try_enter_tls(inner_frame, cfg, TestEhSyms.host_try_body(), inner_arg) else {
+        return
+    }
+}
+
+priv shareable extern service TestEhSyms {
+    @c_symbol("aspf_eh_test_anchor_noop") fn anchor_noop() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_eh_test_anchor_deep_jump") fn anchor_deep_jump() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_eh_test_nested_inner_jump") fn nested_inner_jump() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_eh_test_nested_outer_body") fn nested_outer_body() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_eh_test_emu_callout_body") fn emu_callout_body() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_eh_test_claim_fn") fn claim_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("aspf_eh_test_unwind_land") fn unwind_land() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> u64>
+    @c_symbol("aspf_eh_test_unwind_returns") fn unwind_returns() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> u64>
+    @c_symbol("aspf_eh_test_host_try_body") fn host_try_body() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_eh_test_host_try_nested_outer") fn host_try_nested_outer() -> std.ffi.CFn<fn(u64) -> ()>
+}
+
+// ---------------------------------------------------------------------------
+// 1. Constants, layouts, and serialization tests
+// ---------------------------------------------------------------------------
+
+test "abi version tls slot reservations and struct layouts" {
+    assert ABI_VERSION == 1u32
+    assert abi_version() == 1u32
+    assert TLS_SLOT_EH_CHAIN == 8u32
+    assert TLS_SLOT_ANCHOR_HEAD == 9u32
+    assert TLS_SLOT_FH4_STATE_OVERRIDE == 10u32
+    assert TLS_SLOT_FH4_STATE_OVERRIDE < port_guest_mem.TLS_FAST_SLOTS
+
+    assert std.mem.size_of<AnchorNode>() == ANCHOR_NODE_SIZE
+    assert std.mem.align_of<AnchorNode>() == 16
+    assert std.mem.size_of<EhBarrier>() == EH_BARRIER_SIZE
+    assert std.mem.size_of<EhHostFrame>() == EH_HOST_FRAME_SIZE
+    assert std.mem.size_of<EhCrossing>() == EH_CROSSING_SIZE
+    assert std.mem.size_of<ScopeRecord>() == SCOPE_RECORD_SIZE
+}
+
+test "dispatcher context and unavailable guest dispatch" {
+    let dc = win32_abi_core.DispatcherContext {
+        control_pc: 0x1000_0123
+        image_base: 0x1000_0000
+        function_entry: 0x1000_2000
+        establisher_frame: 0x0020_FF00
+        target_ip: 0x1000_0456
+        context_record: 0x0020_F000
+        language_handler: 0x1000_0800
+        handler_data: 0x1000_3004
+        history_table: 0x0020_E000
+        scope_index: 5u32
+        fill0: 0xAAu32
+    }
+    let buf: [u8; 0x52] = [0x5Au8; 0x52]
+    write_dispatcher_context_le(dc, mut buf, 1)?
+    let got = read_dispatcher_context_le(buf, 1)?
+    assert got == dc
+    assert buf[0] == 0x5Au8 && buf[0x51] == 0x5Au8
+    assert_eh_err(try read_dispatcher_context_le(buf[0..0x40], 0), .OutOfBounds)
+
+    provide { GuestDispatch.Unavailable } {
+        assert !GuestDispatch.is_executable_guest(0x1000_1000)
+        assert_eh_err(try GuestDispatch.call_guest4(0x1000_1000, 1, 2, 3, 4), .GuestDispatchUnavailable)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. UNWIND_INFO & UNWIND_CODE parser tests (all opcodes)
+// ---------------------------------------------------------------------------
+
+test "parse unwind info covers all opcodes and aligned handler tail" {
+    // v2 UNWIND_INFO containing all 10 opcodes in 19 slots (padded to 20 slots = 40 bytes).
+    // Slot layout:
+    //   0:     PUSH_NONVOL rbx (3)                [1 slot]
+    //   1..3:  ALLOC_LARGE info=0, 0x20 -> 0x100  [2 slots]
+    //   3..6:  ALLOC_LARGE info=1, 0x123450       [3 slots]
+    //   6:     ALLOC_SMALL info=4 -> 0x28         [1 slot]
+    //   7:     SET_FPREG                          [1 slot]
+    //   8..10: SAVE_NONVOL rsi (6), 0x03 -> 0x18  [2 slots]
+    //  10..13: SAVE_NONVOL_FAR r12 (12), 0x2000   [3 slots]
+    //  13:     EPILOG v2 flags=1                  [1 slot]
+    //  14..16: SAVE_XMM128 xmm6 (6), 0x02 -> 0x20 [2 slots]
+    //  16..19: SAVE_XMM128_FAR xmm15 (15), 0x4000 [3 slots]
+    // Total = 19 slots (odd -> pad 2 bytes at offset 4 + 38 = 42, tail at 44).
+    let buf: [u8; 64] = [0u8; 64]
+    let hdr = make_uw_header(
+        2u8,
+        win32_abi_core.UNW_FLAG_EHANDLER | win32_abi_core.UNW_FLAG_UHANDLER,
+        0x30u8,
+        19u8,
+        5u8,
+        2u8,
+    )
+    for i in 0u64..4 { buf[i] = hdr[i] }
+    put_code(mut buf, 4 + 0, 2u8, UWOP_PUSH_NONVOL, 3u8)
+    put_code(mut buf, 4 + 2, 6u8, UWOP_ALLOC_LARGE, 0u8)
+    put_u16(mut buf, 4 + 4, 0x20u16)
+    put_code(mut buf, 4 + 6, 12u8, UWOP_ALLOC_LARGE, 1u8)
+    put_u32(mut buf, 4 + 8, 0x0012_3450u32)
+    put_code(mut buf, 4 + 12, 16u8, UWOP_ALLOC_SMALL, 4u8)
+    put_code(mut buf, 4 + 14, 20u8, UWOP_SET_FPREG, 0u8)
+    put_code(mut buf, 4 + 16, 24u8, UWOP_SAVE_NONVOL, 6u8)
+    put_u16(mut buf, 4 + 18, 0x03u16)
+    put_code(mut buf, 4 + 20, 30u8, UWOP_SAVE_NONVOL_FAR, 12u8)
+    put_u32(mut buf, 4 + 22, 0x2000u32)
+    put_code(mut buf, 4 + 26, 0x0Au8, UWOP_EPILOG, 1u8)
+    put_code(mut buf, 4 + 28, 36u8, UWOP_SAVE_XMM128, 6u8)
+    put_u16(mut buf, 4 + 30, 0x02u16)
+    put_code(mut buf, 4 + 32, 42u8, UWOP_SAVE_XMM128_FAR, 15u8)
+    put_u32(mut buf, 4 + 34, 0x4000u32)
+    put_u32(mut buf, 44, 0x0000_9900u32)
+
+    let parsed = parse_unwind_info(buf)?
+    assert parsed.header.version == 2u8
+    assert parsed.header.frame_register == 5u8
+    assert parsed.header.frame_offset == 2u8
+    assert parsed.tail_offset == 44
+    assert parsed.codes.len() == 10
+    assert parsed.codes[0] == UnwindCode { code_offset: 2u8, op: .PushNonvol { reg: 3u8 }, slots: 1u8 }
+    assert parsed.codes[1] == UnwindCode { code_offset: 6u8, op: .AllocLarge { size: 0x100u32 }, slots: 2u8 }
+    assert parsed.codes[2] == UnwindCode { code_offset: 12u8, op: .AllocLarge { size: 0x0012_3450u32 }, slots: 3u8 }
+    assert parsed.codes[3] == UnwindCode { code_offset: 16u8, op: .AllocSmall { size: 0x28u32 }, slots: 1u8 }
+    assert parsed.codes[4] == UnwindCode { code_offset: 20u8, op: .SetFpreg, slots: 1u8 }
+    assert parsed.codes[5] == UnwindCode { code_offset: 24u8, op: .SaveNonvol { reg: 6u8, offset: 0x18u32 }, slots: 2u8 }
+    assert parsed.codes[6] == UnwindCode { code_offset: 30u8, op: .SaveNonvolFar { reg: 12u8, offset: 0x2000u32 }, slots: 3u8 }
+    assert parsed.codes[7] == UnwindCode { code_offset: 0x0Au8, op: .Epilog { flags: 1u8, extra: 0u16 }, slots: 1u8 }
+    assert parsed.codes[8] == UnwindCode { code_offset: 36u8, op: .SaveXmm128 { reg: 6u8, offset: 0x20u32 }, slots: 2u8 }
+    assert parsed.codes[9] == UnwindCode { code_offset: 42u8, op: .SaveXmm128Far { reg: 15u8, offset: 0x4000u32 }, slots: 3u8 }
+    assert parsed.tail == .Handler { handler_rva: 0x9900u32, handler_data_offset: 48 }
+
+    // v1 EPILOG takes 2 slots + PUSH_MACHFRAME with/without error code + chained tail.
+    let v1: [u8; 24] = [0u8; 24]
+    let vh = make_uw_header(1u8, win32_abi_core.UNW_FLAG_CHAININFO, 8u8, 4u8, 0u8, 0u8)
+    for i in 0u64..4 { v1[i] = vh[i] }
+    put_code(mut v1, 4, 1u8, UWOP_EPILOG, 2u8)
+    put_u16(mut v1, 6, 0xBEEFu16)
+    put_code(mut v1, 8, 2u8, UWOP_PUSH_MACHFRAME, 0u8)
+    put_code(mut v1, 10, 3u8, UWOP_PUSH_MACHFRAME, 1u8)
+    put_rf(mut v1, 12, 0x100u32, 0x200u32, 0x300u32)
+    let pv1 = parse_unwind_info(v1)?
+    assert pv1.codes.len() == 3
+    assert pv1.codes[0] == UnwindCode { code_offset: 1u8, op: .Epilog { flags: 2u8, extra: 0xBEEFu16 }, slots: 2u8 }
+    assert pv1.codes[1] == UnwindCode { code_offset: 2u8, op: .PushMachframe { error_code: false }, slots: 1u8 }
+    assert pv1.codes[2] == UnwindCode { code_offset: 3u8, op: .PushMachframe { error_code: true }, slots: 1u8 }
+    assert pv1.tail == .Chained(pe_image.RuntimeFunction { begin_rva: 0x100u32, end_rva: 0x200u32, unwind_rva: 0x300u32 })
+
+    // Rejection cases.
+    assert_eh_err(try parse_unwind_info([1u8, 0u8]), .UnexpectedEof)
+    assert_eh_err(try parse_unwind_info([0u8, 0u8, 0u8, 0u8]), .UnsupportedUnwindVersion { version: 0u8 })
+    assert_eh_err(try parse_unwind_info([3u8, 0u8, 0u8, 0u8]), .UnsupportedUnwindVersion { version: 3u8 })
+    assert_eh_err(try parse_unwind_info([1u8, 4u8, 1u8, 0u8, 1u8, UWOP_ALLOC_LARGE]), .InvalidUnwindCode)
+    assert_eh_err(try parse_unwind_info([1u8, 4u8, 1u8, 0u8, 1u8, 0x0Fu8]), .UnknownUnwindOpcode { opcode: 0x0Fu8 })
+    assert_eh_err(try parse_unwind_info([1u8 | (1u8 << 3), 0u8, 0u8, 0u8]), .UnexpectedEof)
+    assert_eh_err(try parse_unwind_info([1u8 | (4u8 << 3), 0u8, 0u8, 0u8, 0u8, 0u8]), .UnexpectedEof)
+}
+
+// ---------------------------------------------------------------------------
+// 3. virtual_unwind, prolog, epilog, machframe, chained, and raw memory tests
+// ---------------------------------------------------------------------------
+
+test "virtual unwind restores gpr xmm fpreg rsp rip and handler" {
+    let img_base: u64 = 0x1000_0000
+    let stk_base: u64 = 0x0008_0000
+    let img: [u8; 0x200] = [0x90u8; 0x200]
+    let stk: [u8; 0x400] = [0u8; 0x400]
+
+    // Simulated prolog (entry_rsp = stk_base + 0x200):
+    //   [off 1]  push rbp            -> rsp = +0x1F8 (saved rbp = 0xB005...)
+    //   [off 5]  sub rsp, 0x60       -> rsp = +0x198 (ALLOC_SMALL info = 11)
+    //   [off 10] lea rbp, [rsp+0x10] -> rbp = +0x1A8 (frame = rbp - 0x10 = +0x198 = establisher)
+    //   [off 14] mov [frame+0x08], rsi   (+0x1A0) via SAVE_NONVOL slot 1
+    //   [off 20] mov [frame+0x100], r12  (+0x298) via SAVE_NONVOL_FAR 0x100
+    //   [off 26] movdqa [frame+0x20], xmm6  (+0x1B8..+0x1C8) via SAVE_XMM128 slot 2
+    //   [off 32] movdqa [frame+0x110], xmm14 (+0x2A8..+0x2B8) via SAVE_XMM128_FAR 0x110
+    let entry_rsp = stk_base + 0x200
+    put_u64(mut stk, 0x200, 0x1000_00F0) // return address at entry_rsp
+    put_u64(mut stk, 0x1F8, 0xB005_0000_0000_0005) // saved rbp
+    put_u64(mut stk, 0x198 + 0x08, 0x5151_5151_0000_0006) // saved rsi
+    put_u64(mut stk, 0x198 + 0x100, 0x1212_1212_0000_000C) // saved r12
+    put_u64(mut stk, 0x198 + 0x20, 0xAAAA_BBBB_CCCC_DDDD) // xmm6.lo
+    put_u64(mut stk, 0x198 + 0x28, 0x1111_2222_3333_4444) // xmm6.hi
+    put_u64(mut stk, 0x198 + 0x110, 0x9999_8888_7777_6666) // xmm14.lo
+    put_u64(mut stk, 0x198 + 0x118, 0xFEDC_BA98_7654_3210) // xmm14.hi
+
+    let uw_off: u64 = 0x100
+    // Reverse prolog order (14 slots total -> aligned 28 bytes, tail at 0x120):
+    //   0:     EPILOG v2 (1)
+    //   1..4:  SAVE_XMM128_FAR xmm14, 0x110 (3)
+    //   4..6:  SAVE_XMM128 xmm6, 2 (2)
+    //   6..9:  SAVE_NONVOL_FAR r12, 0x100 (3)
+    //   9..11: SAVE_NONVOL rsi, 1 (2)
+    //  11:     SET_FPREG (1)
+    //  12:     ALLOC_SMALL 0x60 (info=11) (1)
+    //  13:     PUSH_NONVOL rbp (5) (1)
+    let hdr = make_uw_header(2u8, win32_abi_core.UNW_FLAG_EHANDLER, 32u8, 14u8, 5u8, 1u8)
+    for i in 0u64..4 { img[uw_off + i] = hdr[i] }
+    put_code(mut img, uw_off + 4 + 0, 4u8, UWOP_EPILOG, 0u8)
+    put_code(mut img, uw_off + 4 + 2, 32u8, UWOP_SAVE_XMM128_FAR, 14u8)
+    put_u32(mut img, uw_off + 4 + 4, 0x110u32)
+    put_code(mut img, uw_off + 4 + 8, 26u8, UWOP_SAVE_XMM128, 6u8)
+    put_u16(mut img, uw_off + 4 + 10, 2u16)
+    put_code(mut img, uw_off + 4 + 12, 20u8, UWOP_SAVE_NONVOL_FAR, 12u8)
+    put_u32(mut img, uw_off + 4 + 14, 0x100u32)
+    put_code(mut img, uw_off + 4 + 18, 14u8, UWOP_SAVE_NONVOL, 6u8)
+    put_u16(mut img, uw_off + 4 + 20, 1u16)
+    put_code(mut img, uw_off + 4 + 22, 10u8, UWOP_SET_FPREG, 0u8)
+    put_code(mut img, uw_off + 4 + 24, 5u8, UWOP_ALLOC_SMALL, 11u8)
+    put_code(mut img, uw_off + 4 + 26, 1u8, UWOP_PUSH_NONVOL, 5u8)
+    put_u32(mut img, uw_off + 32, 0x0000_00E0u32) // handler_rva
+
+    let rf = pe_image.RuntimeFunction { begin_rva: 0x10u32, end_rva: 0x80u32, unwind_rva: 0x100u32 }
+    let spans: [MappedSpan; 2] = [
+        MappedSpan { base: img_base, data: img }
+        MappedSpan { base: stk_base, data: stk }
+    ]
+
+    let ctx = win32_abi_core.Context.zeroed()
+    ctx.rip = img_base + 0x40
+    ctx.gpr[win32_abi_core.RSP] = stk_base + 0x090 // dynamic alloca below frame
+    ctx.gpr[win32_abi_core.RBP] = stk_base + 0x1A8
+
+    let res = virtual_unwind_with(win32_abi_core.UNW_FLAG_EHANDLER, img_base, ctx.rip, rf, mut ctx, true) { a, mut b =>
+        read_from_spans(spans, a, mut b)
+    }?
+    assert res.handler == .Some(img_base + 0xE0)
+    assert res.handler_data == img_base + uw_off + 36
+    assert res.establisher_frame == stk_base + 0x198
+    assert !res.in_prolog && !res.in_epilog && !res.mach_frame
+    assert res.chain_depth == 1u32
+    assert ctx.rip == 0x1000_00F0
+    assert ctx.gpr[win32_abi_core.RSP] == entry_rsp + 8
+    assert ctx.gpr[win32_abi_core.RBP] == 0xB005_0000_0000_0005
+    assert ctx.gpr[win32_abi_core.RSI] == 0x5151_5151_0000_0006
+    assert ctx.gpr[win32_abi_core.R12] == 0x1212_1212_0000_000C
+    assert ctx.xmm(6) == win32_abi_core.M128A.from_parts(0xAAAA_BBBB_CCCC_DDDD, 0x1111_2222_3333_4444)
+    assert ctx.xmm(14) == win32_abi_core.M128A.from_parts(0x9999_8888_7777_6666, 0xFEDC_BA98_7654_3210)
+
+    // Unwind flag filter mismatch returns no handler.
+    let ctx_u = win32_abi_core.Context.zeroed()
+    ctx_u.rip = img_base + 0x40
+    ctx_u.gpr[win32_abi_core.RSP] = stk_base + 0x090
+    ctx_u.gpr[win32_abi_core.RBP] = stk_base + 0x1A8
+    let res_u = virtual_unwind_with(win32_abi_core.UNW_FLAG_UHANDLER, img_base, ctx_u.rip, rf, mut ctx_u, true) { a, mut b =>
+        read_from_spans(spans, a, mut b)
+    }?
+    assert res_u.handler.is_none()
+
+    // Partial prolog (at begin + 5: after `push rbp; sub rsp, 0x60`, before `SET_FPREG` and saves).
+    let ctx_p = win32_abi_core.Context.zeroed()
+    ctx_p.rip = img_base + 0x15
+    ctx_p.gpr[win32_abi_core.RSP] = stk_base + 0x198
+    ctx_p.gpr[win32_abi_core.RSI] = 0x7777
+    let res_p = virtual_unwind_with(win32_abi_core.UNW_FLAG_EHANDLER, img_base, ctx_p.rip, rf, mut ctx_p, true) { a, mut b =>
+        read_from_spans(spans, a, mut b)
+    }?
+    assert res_p.in_prolog && res_p.handler.is_none()
+    assert ctx_p.gpr[win32_abi_core.RSI] == 0x7777 // not restored yet
+    assert ctx_p.gpr[win32_abi_core.RBP] == 0xB005_0000_0000_0005
+    assert ctx_p.gpr[win32_abi_core.RSP] == entry_rsp + 8
+
+    // `establisher_rsp_delta_with` and `function_handler_with`.
+    let delta = establisher_rsp_delta_with(img_base, rf) { a, mut b => read_from_spans(spans, a, mut b) }?
+    assert delta == 0x68
+    let (fh, fhd) = function_handler_with(win32_abi_core.UNW_FLAG_EHANDLER, img_base, rf) { a, mut b =>
+        read_from_spans(spans, a, mut b)
+    }?
+    assert fh == .Some(img_base + 0xE0) && fhd == img_base + uw_off + 36
+}
+
+test "virtual unwind alloc large push nonvol machframe chained and epilog" {
+    let img_base: u64 = 0x2000_0000
+    let stk_base: u64 = 0x0009_0000
+    let img: [u8; 0x300] = [0x90u8; 0x300]
+    let stk: [u8; 0x400] = [0u8; 0x400]
+
+    // 1. ALLOC_LARGE (both info=0 and info=1) + PUSH_NONVOL rbx + CHAININFO to parent with EHANDLER.
+    // Child at 0x100: ALLOC_LARGE info=1 (0x40), PUSH_NONVOL rbx -> chains to parent at 0x140.
+    // Parent at 0x140: ALLOC_LARGE info=0 (0x08 -> 0x40), PUSH_NONVOL r15, handler = 0x200.
+    let ch = make_uw_header(1u8, win32_abi_core.UNW_FLAG_CHAININFO, 8u8, 4u8, 0u8, 0u8)
+    for i in 0u64..4 { img[0x100 + i] = ch[i] }
+    put_code(mut img, 0x104, 8u8, UWOP_ALLOC_LARGE, 1u8)
+    put_u32(mut img, 0x106, 0x40u32)
+    put_code(mut img, 0x10A, 2u8, UWOP_PUSH_NONVOL, 3u8)
+    put_rf(mut img, 0x10C, 0x00u32, 0x80u32, 0x140u32)
+
+    let ph = make_uw_header(1u8, win32_abi_core.UNW_FLAG_EHANDLER, 8u8, 3u8, 0u8, 0u8)
+    for i in 0u64..4 { img[0x140 + i] = ph[i] }
+    put_code(mut img, 0x144, 6u8, UWOP_ALLOC_LARGE, 0u8)
+    put_u16(mut img, 0x146, 0x08u16)
+    put_code(mut img, 0x148, 2u8, UWOP_PUSH_NONVOL, 15u8)
+    put_u32(mut img, 0x14C, 0x200u32)
+
+    // Stack: initial rsp = +0x100
+    //   +0x140: saved rbx = 0xBBBB
+    //   +0x188: saved r15 = 0x1515
+    //   +0x190: ret = 0x3333_4444
+    put_u64(mut stk, 0x140, 0xBBBB)
+    put_u64(mut stk, 0x188, 0x1515)
+    put_u64(mut stk, 0x190, 0x3333_4444)
+
+    // 2. PUSH_MACHFRAME without error code (0x180) and with error code (0x190).
+    let mh0 = make_uw_header(1u8, 0u32, 4u8, 1u8, 0u8, 0u8)
+    for i in 0u64..4 { img[0x180 + i] = mh0[i] }
+    put_code(mut img, 0x184, 1u8, UWOP_PUSH_MACHFRAME, 0u8)
+    let mh1 = make_uw_header(1u8, 0u32, 4u8, 1u8, 0u8, 0u8)
+    for i in 0u64..4 { img[0x190 + i] = mh1[i] }
+    put_code(mut img, 0x194, 1u8, UWOP_PUSH_MACHFRAME, 1u8)
+    put_u64(mut stk, 0x200, 0xEEEE) // error code slot
+    put_u64(mut stk, 0x208, 0xCAFE_0001) // rip
+    put_u64(mut stk, 0x220, stk_base + 0x300) // old rsp (+24 from rip)
+
+    // 3. Epilog bytes at RVA 0x50: `add rsp, 0x18; pop rbx; pop r12; ret`
+    img[0x50] = 0x48u8
+    img[0x51] = 0x83u8
+    img[0x52] = 0xC4u8
+    img[0x53] = 0x18u8
+    img[0x54] = 0x5Bu8
+    img[0x55] = 0x41u8
+    img[0x56] = 0x5Cu8
+    img[0x57] = 0xC3u8
+    // And a bare 0xC3 inside body at RVA 0x40 (pretend call operand byte).
+    img[0x40] = 0xC3u8
+    put_u64(mut stk, 0x318, 0x4444_0003) // rbx
+    put_u64(mut stk, 0x320, 0x4444_000C) // r12
+    put_u64(mut stk, 0x328, 0x9999_0000) // ret
+
+    // 4. Self-chaining UNWIND_INFO at 0x1B0 (must fail with UnwindChainTooDeep).
+    let lh = make_uw_header(1u8, win32_abi_core.UNW_FLAG_CHAININFO, 0u8, 0u8, 0u8, 0u8)
+    for i in 0u64..4 { img[0x1B0 + i] = lh[i] }
+    put_rf(mut img, 0x1B4, 0x00u32, 0x10u32, 0x1B0u32)
+
+    let spans: [MappedSpan; 2] = [
+        MappedSpan { base: img_base, data: img }
+        MappedSpan { base: stk_base, data: stk }
+    ]
+
+    let child_rf = pe_image.RuntimeFunction { begin_rva: 0x20u32, end_rva: 0x60u32, unwind_rva: 0x100u32 }
+    let ctx = win32_abi_core.Context.zeroed()
+    ctx.rip = img_base + 0x30
+    ctx.gpr[win32_abi_core.RSP] = stk_base + 0x100
+    let res = virtual_unwind_with(win32_abi_core.UNW_FLAG_EHANDLER, img_base, ctx.rip, child_rf, mut ctx, true) { a, mut b =>
+        read_from_spans(spans, a, mut b)
+    }?
+    assert res.chain_depth == 2u32
+    assert res.handler == .Some(img_base + 0x200)
+    assert res.handler_data == img_base + 0x150
+    assert ctx.gpr[win32_abi_core.RBX] == 0xBBBB
+    assert ctx.gpr[win32_abi_core.R15] == 0x1515
+    assert ctx.rip == 0x3333_4444
+    assert ctx.gpr[win32_abi_core.RSP] == stk_base + 0x198
+
+    // Child inside its own prolog suppresses parent's handler.
+    let ctx_cp = win32_abi_core.Context.zeroed()
+    ctx_cp.rip = img_base + 0x21
+    ctx_cp.gpr[win32_abi_core.RSP] = stk_base + 0x148
+    let res_cp = virtual_unwind_with(win32_abi_core.UNW_FLAG_EHANDLER, img_base, ctx_cp.rip, child_rf, mut ctx_cp, true) { a, mut b =>
+        read_from_spans(spans, a, mut b)
+    }?
+    assert res_cp.in_prolog && res_cp.handler.is_none()
+
+    // Machframe with error code.
+    let rf_m1 = pe_image.RuntimeFunction { begin_rva: 0x0u32, end_rva: 0x10u32, unwind_rva: 0x190u32 }
+    let ctx_m1 = win32_abi_core.Context.zeroed()
+    ctx_m1.rip = img_base + 0x08
+    ctx_m1.gpr[win32_abi_core.RSP] = stk_base + 0x200
+    let rm1 = virtual_unwind_with(0u32, img_base, ctx_m1.rip, rf_m1, mut ctx_m1, false) { a, mut b =>
+        read_from_spans(spans, a, mut b)
+    }?
+    assert rm1.mach_frame && ctx_m1.rip == 0xCAFE_0001 && ctx_m1.gpr[win32_abi_core.RSP] == stk_base + 0x300
+
+    // Machframe without error code (RSP starts at +0x208 directly).
+    let rf_m0 = pe_image.RuntimeFunction { begin_rva: 0x0u32, end_rva: 0x10u32, unwind_rva: 0x180u32 }
+    let ctx_m0 = win32_abi_core.Context.zeroed()
+    ctx_m0.rip = img_base + 0x08
+    ctx_m0.gpr[win32_abi_core.RSP] = stk_base + 0x208
+    let rm0 = virtual_unwind_with(0u32, img_base, ctx_m0.rip, rf_m0, mut ctx_m0, false) { a, mut b =>
+        read_from_spans(spans, a, mut b)
+    }?
+    assert rm0.mach_frame && ctx_m0.rip == 0xCAFE_0001 && ctx_m0.gpr[win32_abi_core.RSP] == stk_base + 0x300
+
+    // Epilog unwind when `allow_epilog = true`.
+    let ctx_e = win32_abi_core.Context.zeroed()
+    ctx_e.rip = img_base + 0x50
+    ctx_e.gpr[win32_abi_core.RSP] = stk_base + 0x300
+    let re = virtual_unwind_with(win32_abi_core.UNW_FLAG_EHANDLER, img_base, ctx_e.rip, child_rf, mut ctx_e, true) { a, mut b =>
+        read_from_spans(spans, a, mut b)
+    }?
+    assert re.in_epilog && re.handler.is_none()
+    assert ctx_e.gpr[win32_abi_core.RBX] == 0x4444_0003
+    assert ctx_e.gpr[win32_abi_core.R12] == 0x4444_000C
+    assert ctx_e.rip == 0x9999_0000
+    assert ctx_e.gpr[win32_abi_core.RSP] == stk_base + 0x330
+
+    // `allow_epilog = false` ignores the `0xC3` byte at RVA 0x40 and uses `.pdata`.
+    let ctx_ne = win32_abi_core.Context.zeroed()
+    ctx_ne.rip = img_base + 0x40
+    ctx_ne.gpr[win32_abi_core.RSP] = stk_base + 0x100
+    let rne = virtual_unwind_with(win32_abi_core.UNW_FLAG_EHANDLER, img_base, ctx_ne.rip, child_rf, mut ctx_ne, false) { a, mut b =>
+        read_from_spans(spans, a, mut b)
+    }?
+    assert !rne.in_epilog && rne.chain_depth == 2u32 && ctx_ne.rip == 0x3333_4444
+
+    // Cycle detection.
+    let rf_loop = pe_image.RuntimeFunction { begin_rva: 0x0u32, end_rva: 0x10u32, unwind_rva: 0x1B0u32 }
+    let ctx_l = win32_abi_core.Context.zeroed()
+    ctx_l.rip = img_base + 0x04
+    ctx_l.gpr[win32_abi_core.RSP] = stk_base + 0x100
+    assert_eh_err(
+        try virtual_unwind_with(0u32, img_base, ctx_l.rip, rf_loop, mut ctx_l, false) { a, mut b =>
+            read_from_spans(spans, a, mut b)
+        },
+        .UnwindChainTooDeep,
+    )
+
+    // `safe_virtual_unwind` with `SafeMemory.Deny` fails cleanly.
+    provide { win32_abi_core.SafeMemory.Deny } {
+        let ctx_d = win32_abi_core.Context.zeroed()
+        ctx_d.rip = img_base + 0x30
+        assert_eh_err(
+            try safe_virtual_unwind(0u32, img_base, ctx_d.rip, child_rf, mut ctx_d, false),
+            .MemoryReadFailed { addr: img_base + 0x100 },
+        )
+    }
+}
+
+test "virtual unwind over unaligned raw guest memory" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = port_guest_mem.page_size()
+        let mem = port_guest_mem.vm_alloc(0, ps, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.GuestMemSys.fill(mem, 0x90u8, 128)
+        // Odd-aligned UNWIND_INFO at +17 chained to odd-aligned UNWIND_INFO at +37.
+        port_guest_mem.GuestMemSys.wr_u8(mem + 17, 0x21u8)
+        port_guest_mem.GuestMemSys.wr_u8(mem + 18, 0u8)
+        port_guest_mem.GuestMemSys.wr_u8(mem + 19, 0u8)
+        port_guest_mem.GuestMemSys.wr_u8(mem + 20, 0u8)
+        port_guest_mem.GuestMemSys.wr_u32(mem + 21, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(mem + 25, 16u32)
+        port_guest_mem.GuestMemSys.wr_u32(mem + 29, 37u32)
+        port_guest_mem.GuestMemSys.wr_u8(mem + 37, 9u8)
+        port_guest_mem.GuestMemSys.wr_u8(mem + 38, 0u8)
+        port_guest_mem.GuestMemSys.wr_u8(mem + 39, 0u8)
+        port_guest_mem.GuestMemSys.wr_u8(mem + 40, 0u8)
+        port_guest_mem.GuestMemSys.wr_u32(mem + 41, 48u32)
+        let rsp = mem + 257
+        port_guest_mem.GuestMemSys.wr_u64(rsp, 0x1234_5678_9ABC_DEF0)
+        let ctx = win32_abi_core.Context.zeroed()
+        ctx.rip = mem + 8
+        ctx.gpr[win32_abi_core.RSP] = rsp
+        ctx.gpr[win32_abi_core.RBX] = 0xABCD
+        let rf = pe_image.RuntimeFunction { begin_rva: 1u32, end_rva: 16u32, unwind_rva: 17u32 }
+        let res = virtual_unwind(win32_abi_core.UNW_FLAG_EHANDLER, mem, ctx.rip, rf, mut ctx)?
+        assert res.handler == .Some(mem + 48)
+        assert res.handler_data == mem + 45
+        assert res.establisher_frame == rsp
+        assert ctx.rip == 0x1234_5678_9ABC_DEF0
+        assert ctx.gpr[win32_abi_core.RSP] == rsp + 8
+        assert ctx.gpr[win32_abi_core.RBX] == 0xABCD
+        port_guest_mem.vm_free(mem, ps)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. C-specific handler `SCOPE_TABLE` tests
+// ---------------------------------------------------------------------------
+
+test "scope table parse validate search and finally collection" {
+    let base: u64 = 0x3000_0000
+    let rf = pe_image.RuntimeFunction { begin_rva: 0x100u32, end_rva: 0x200u32, unwind_rva: 0x300u32 }
+    let buf: [u8; 52] = [0u8; 52]
+    put_u32(mut buf, 0, 3u32)
+    // Entry 0: inner __finally [0x110, 0x140), handler 0x1B0
+    put_u32(mut buf, 4 + 0, 0x110u32)
+    put_u32(mut buf, 4 + 4, 0x140u32)
+    put_u32(mut buf, 4 + 8, 0x1B0u32)
+    put_u32(mut buf, 4 + 12, 0u32)
+    // Entry 1: middle __except [0x108, 0x150), custom filter 0x1C0, target 0x160
+    put_u32(mut buf, 4 + 16, 0x108u32)
+    put_u32(mut buf, 4 + 20, 0x150u32)
+    put_u32(mut buf, 4 + 24, 0x1C0u32)
+    put_u32(mut buf, 4 + 28, 0x160u32)
+    // Entry 2: outer __finally [0x100, 0x190), handler 0x1D0
+    put_u32(mut buf, 4 + 32, 0x100u32)
+    put_u32(mut buf, 4 + 36, 0x190u32)
+    put_u32(mut buf, 4 + 40, 0x1D0u32)
+    put_u32(mut buf, 4 + 44, 0u32)
+
+    let table = parse_scope_table(buf)?
+    assert table.entries.len() == 3
+    assert table.entries[0].is_finally() && table.entries[1].is_except()
+    assert validate_scope_table(table, rf)
+
+    assert rel_pc_for_frame(base + 0x120, base, false)? == 0x120u32
+    assert rel_pc_for_frame(base + 0x120, base, true)? == 0x11Fu32
+
+    let act_exec = c_specific_search_scopes(table, base, 0x120u32, 0u32) { idx, va =>
+        if idx == 1u32 && va == base + 0x1C0 { 1 } else { 0 }
+    }?
+    assert act_exec == .ExecuteHandler { scope_index: 1u32, target_va: base + 0x160, jump_target_rva: 0x160u32 }
+
+    let act_cont = c_specific_search_scopes(table, base, 0x120u32, 0u32) { _idx, _va => -1 }?
+    assert act_cont == .ContinueExecution
+
+    let act_skip = c_specific_search_scopes(table, base, 0x120u32, 0u32) { _idx, _va => 0 }?
+    assert act_skip == .ContinueSearch
+
+    // Full unwind collects both __finally handlers (0 and 2).
+    let full = c_specific_collect_finally(table, base, 0x120u32, .None, 0u32)?
+    assert full.len() == 2
+    assert full[0] == ScopeUnwindStep { scope_index: 0u32, handler_va: base + 0x1B0 }
+    assert full[1] == ScopeUnwindStep { scope_index: 2u32, handler_va: base + 0x1D0 }
+
+    // Local unwind targeting 0x160 stops before outer __finally [0x100, 0x190).
+    let local = c_specific_collect_finally(table, base, 0x120u32, .Some(0x160u32), 0u32)?
+    assert local.len() == 1
+    assert local[0] == ScopeUnwindStep { scope_index: 0u32, handler_va: base + 0x1B0 }
+
+    // Inline filter `1` and `GuestDispatch` hook integration.
+    let inline_tbl = ScopeTable {
+        entries: [
+            ScopeRecord { begin_rva: 0x100u32, end_rva: 0x150u32, handler_rva: 1u32, jump_target_rva: 0x170u32 }
+        ]
+    }
+    provide { GuestDispatch.Unavailable } {
+        let act_inl = c_specific_search_dispatch(inline_tbl, base, 0x110u32, 0u32, 0, 0)?
+        assert act_inl == .ExecuteHandler { scope_index: 0u32, target_va: base + 0x170, jump_target_rva: 0x170u32 }
+        assert_eh_err(
+            try c_specific_search_dispatch(table, base, 0x120u32, 0u32, 0xAA, 0xBB),
+            .GuestDispatchUnavailable,
+        )
+    }
+
+    // Invalid scope table rejection.
+    let bad: [u8; 4] = [0xFFu8, 0u8, 0u8, 0u8]
+    assert_eh_err(try parse_scope_table(bad), .InvalidScopeTable)
+    assert_eh_err(try parse_scope_table([1u8, 0u8, 0u8, 0u8]), .UnexpectedEof)
+    assert !validate_scope_table(ScopeTable { entries: [] }, rf)
+    assert !validate_scope_table(
+        ScopeTable { entries: [ScopeRecord { begin_rva: 0x0F0u32, end_rva: 0x120u32, handler_rva: 1u32, jump_target_rva: 0x130u32 }] },
+        rf,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 5. MSVC FH4 decoder tests
+// ---------------------------------------------------------------------------
+
+test "fh4 varint widths boundaries round trip and truncation" {
+    let values: [u32; 10] = [
+        0u32,
+        127u32,
+        128u32,
+        16_383u32,
+        16_384u32,
+        2_097_151u32,
+        2_097_152u32,
+        268_435_455u32,
+        268_435_456u32,
+        std.u32.MAX,
+    ]
+    let lens: [u64; 10] = [1, 1, 2, 2, 3, 3, 4, 4, 5, 5]
+    for i in 0u64..10 {
+        let out = std.bytes.Bytes.new()
+        fh4_write_unsigned(mut out, values[i])
+        let vec = std.bytes.Bytes.into_vec(move out)
+        assert vec.len() == lens[i]
+        let (got, next) = fh4_read_unsigned_slice(vec, 0)?
+        assert got == values[i] && next == lens[i]
+    }
+    let (v_max, n_max) = fh4_read_unsigned_slice([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8], 0)?
+    assert v_max == std.u32.MAX && n_max == 5
+    let (v_128, n_128) = fh4_read_unsigned_slice([1u8, 2u8], 0)?
+    assert v_128 == 128u32 && n_128 == 2
+    assert_eh_err(try fh4_read_unsigned_slice([1u8], 0), .UnexpectedEof)
+    assert_eh_err(try fh4_read_unsigned_slice([3u8, 0u8], 0), .UnexpectedEof)
+    assert_eh_err(try fh4_read_unsigned_slice([7u8, 0u8, 0u8], 0), .UnexpectedEof)
+    assert_eh_err(try fh4_read_unsigned_slice([0x0Fu8, 0u8, 0u8, 0u8], 0), .UnexpectedEof)
+}
+
+test "fh4 funcinfo4 ipmap unwindmap tryblock and handlermap" {
+    // 1. Exact `unwind_map` fixture from `eh_rt/tests/fh4.rs`:
+    //    state 0: DtorWithObj(0x1234, 0x80)
+    //    state 1: NoOp
+    //    state 2: DtorWithObj(0x5678, 0x10)
+    let uw_fixture: [u8; 15] = [6u8, 10u8, 0x34u8, 0x12u8, 0u8, 0u8, 1u8, 2u8, 56u8, 10u8, 0x78u8, 0x56u8, 0u8, 0u8, 32u8]
+    let uw = decode_unwind_map4(uw_fixture)?
+    assert uw.len() == 3
+    assert uw[0].kind == FH4_UNWIND_DTOR_WITH_OBJ && uw[0].action == 0x1234 && uw[0].object == 0x80u32
+    assert uw[1].kind == FH4_UNWIND_NO_OP
+    assert uw[2].kind == FH4_UNWIND_DTOR_WITH_OBJ && uw[2].action == 0x5678 && uw[2].object == 0x10u32
+    assert fh4_previous_state(uw, 0) == .Some(-1)
+    assert fh4_previous_state(uw, 1) == .Some(0)
+    assert fh4_previous_state(uw, 2) == .Some(1)
+
+    // 2. Skip-link fixture from `vcruntime140_1.rs` (state 3 skips state 2 -> state 1 -> 0).
+    let skip_map: [u8; 17] = [
+        8u8, 8u8, 14u8, 24u8, 0u8, 0u8, 0u8, 46u8, 32u8, 0u8, 0u8, 0u8, 86u8, 40u8, 0u8, 0u8, 0u8,
+    ]
+    let sm = decode_unwind_map4(skip_map)?
+    assert fh4_previous_state(sm, 3) == .Some(1)
+    let steps = fh4_collect_unwind_steps(sm, 3, 0)?
+    assert steps.len() == 2
+    assert steps[0].0 == 1 && steps[0].1.action == 40
+    assert steps[1].0 == 0 && steps[1].1.action == 24
+
+    // Corrupt mid-entry link rejected.
+    let bad_map = skip_map
+    bad_map[7] = 38u8
+    let bm = decode_unwind_map4_prefix(bad_map, 2)?
+    assert fh4_previous_state(bm, 2).is_none()
+    assert_eh_err(try fh4_collect_unwind_steps(bm, 2, 0), .InvalidFh4UnwindLink { state: 2 })
+    assert_eh_err(try decode_unwind_map4_prefix(skip_map, 4), .Fh4StateOutOfRange { state: 4 })
+
+    // Prefix-only decode with forged count = u32.MAX succeeds without OOM.
+    let huge_hdr: [u8; 6] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 8u8]
+    let prefix = decode_unwind_map4_prefix(huge_hdr, 0)?
+    assert prefix.len() == 1 && fh4_previous_state(prefix, 0) == .Some(-1)
+
+    // 3. IPtoStateMap4 matching `fh4_state_ip_selects_state` (`(0x08, 0), (0x18, 1), (0x28, -1)`).
+    let ip_bytes = std.bytes.Bytes.new()
+    fh4_write_unsigned(mut ip_bytes, 3u32)
+    fh4_write_unsigned(mut ip_bytes, 0x08u32)
+    fh4_write_unsigned(mut ip_bytes, 1u32) // state 0
+    fh4_write_unsigned(mut ip_bytes, 0x10u32) // +0x10 = 0x18
+    fh4_write_unsigned(mut ip_bytes, 2u32) // state 1
+    fh4_write_unsigned(mut ip_bytes, 0x10u32) // +0x10 = 0x28
+    fh4_write_unsigned(mut ip_bytes, 0u32) // state -1
+    let ip_vec = std.bytes.Bytes.into_vec(move ip_bytes)
+    let ip_entries = decode_ip_to_state_map4(ip_vec)?
+    assert fh4_state_from_ip_entries(ip_entries, 0x1000, 0x1004) == -1
+    assert fh4_state_from_ip_entries(ip_entries, 0x1000, 0x100C) == 0
+    assert fh4_state_from_ip_entries(ip_entries, 0x1000, 0x101C) == 1
+    assert fh4_state_from_ip_entries(ip_entries, 0x1000, 0x102C) == -1
+
+    // 4. FuncInfo4 with all flags + separated segmented IP-to-state map.
+    let img: [u8; 64] = [0u8; 64]
+    let hdr = FH4_IS_CATCH | FH4_IS_SEPARATED | FH4_HAS_BBT | FH4_HAS_UNWIND_MAP | FH4_HAS_TRY_BLOCK_MAP | FH4_IS_EHS | FH4_IS_NOEXCEPT
+    img[0] = hdr
+    img[1] = 0x0Au8 // bbt_flags = 5
+    put_u32(mut img, 2, 0x100u32) // disp_unwind_map
+    put_u32(mut img, 6, 0x200u32) // disp_try_block_map
+    put_u32(mut img, 10, 0x20u32) // sep seg map RVA
+    img[14] = 0x40u8 // disp_frame = 0x20
+    // Segmented map at 0x20: 2 entries
+    img[0x20] = 4u8 // count = 2
+    put_u32(mut img, 0x21, 0x500u32)
+    put_u32(mut img, 0x25, 0x310u32)
+    put_u32(mut img, 0x29, 0x600u32)
+    put_u32(mut img, 0x2D, 0x320u32)
+
+    let fi = decode_func_info4(img, 0, 0x600u32)?
+    assert fi.is_catch() && fi.is_separated() && fi.has_bbt() && fi.is_ehs() && fi.is_noexcept()
+    assert fi.bbt_flags == 5u32
+    assert fi.disp_unwind_map == 0x100 && fi.disp_try_block_map == 0x200
+    assert fi.disp_ip_to_state_map == 0x320 && fi.disp_frame == 0x20u32
+
+    let fi_miss = decode_func_info4(img, 0, 0x999u32)?
+    assert fi_miss.disp_ip_to_state_map == 0
+
+    // 5. TryBlockMap4 & HandlerMap4 (fn-relative 1 cont + RVA 2 conts + invalid headers).
+    let tb_b = std.bytes.Bytes.new()
+    fh4_write_unsigned(mut tb_b, 1u32)
+    fh4_write_unsigned(mut tb_b, 1u32)
+    fh4_write_unsigned(mut tb_b, 2u32)
+    fh4_write_unsigned(mut tb_b, 3u32)
+    tb_b.push_u32_le(0x400u32)
+    let tbs = decode_try_block_map4(std.bytes.Bytes.into_vec(move tb_b))?
+    assert tbs.len() == 1
+    assert tbs[0] == TryBlockMapEntry4 { try_low: 1, try_high: 2, catch_high: 3, disp_handler_array: 0x400 }
+
+    let hm_b = std.bytes.Bytes.new()
+    fh4_write_unsigned(mut hm_b, 2u32)
+    // Entry 0: catch(...) with 1 fn-relative continuation
+    hm_b.push_byte(0x10u8)
+    hm_b.push_u32_le(0x550u32)
+    fh4_write_unsigned(mut hm_b, 0x34u32)
+    // Entry 1: typed catch with adjectives, type, catch_obj, and 2 RVA continuations
+    hm_b.push_byte(0x01u8 | 0x02u8 | 0x04u8 | 0x08u8 | 0x20u8)
+    fh4_write_unsigned(mut hm_b, 0x09u32) // adjectives
+    hm_b.push_u32_le(0x700u32) // disp_type
+    fh4_write_unsigned(mut hm_b, 0x18u32) // disp_catch_obj
+    hm_b.push_u32_le(0x660u32) // disp_of_handler
+    hm_b.push_u32_le(0x810u32) // cont0 RVA
+    hm_b.push_u32_le(0x820u32) // cont1 RVA
+    let hms = decode_handler_map4(std.bytes.Bytes.into_vec(move hm_b), 0x500u32)?
+    assert hms.len() == 2
+    assert hms[0].is_catch_all() && hms[0].disp_of_handler == 0x550 && hms[0].cont_count == 1u8
+    assert !hms[0].cont_is_rva && hms[0].cont_addr0 == 0x534
+    assert !hms[1].is_catch_all() && hms[1].adjectives == 9u32 && hms[1].disp_type == 0x700
+    assert hms[1].disp_catch_obj == 0x18u32 && hms[1].cont_is_rva && hms[1].cont_count == 2u8
+    assert hms[1].cont_addr0 == 0x810 && hms[1].cont_addr1 == 0x820
+
+    let bad_hdrs: [u8; 5] = [0x30u8, 0x38u8, 0x40u8, 0x80u8, 0xFFu8]
+    for bh in bad_hdrs {
+        assert_eh_err(try decode_handler_map4([2u8, bh], 0u32), .InvalidFh4HandlerHeader { header: bh })
+    }
+
+    assert fh4_select_current_state(4u32, .Some(1), 0) == 2
+    assert fh4_select_current_state(0u32, .Some(1), 0) == 1
+    assert fh4_select_current_state(0u32, .None, -1) == -1
+}
+
+test "fh4 unwind dispatch and state override tls slot" {
+    provide { port_guest_mem.GuestMemSys } {
+        reset_eh_tls()
+        assert fh4_peek_state_override().is_none()
+        let states: [i32; 5] = [-1, 0, 42, std.i32.MIN, std.i32.MAX]
+        for s in states {
+            fh4_set_state_override(s)
+            assert fh4_peek_state_override() == .Some(s)
+            assert fh4_take_state_override() == .Some(s)
+            assert fh4_peek_state_override().is_none()
+        }
+        fh4_set_state_override(FH4_STATE_OVERRIDE_NONE)
+        assert fh4_peek_state_override().is_none()
+
+        let ps = port_guest_mem.page_size()
+        let mem = port_guest_mem.vm_alloc(0, ps, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.GuestMemSys.zero(mem, 512)
+        let log_addr = mem
+        let est = mem + 0x200
+        port_guest_mem.GuestMemSys.wr_u64(est + 0x20, 0xDEAD_0001) // ptr-to-obj for kind 2
+
+        let entries: [UnwindMapEntry4; 3] = [
+            UnwindMapEntry4 { byte_offset: 1, next_offset: 1u32, kind: FH4_UNWIND_DTOR_WITH_OBJ, action: 0x10, object: 0x08u32 }
+            UnwindMapEntry4 { byte_offset: 7, next_offset: 6u32, kind: FH4_UNWIND_DTOR_WITH_PTR_TO_OBJ, action: 0x20, object: 0x20u32 }
+            UnwindMapEntry4 { byte_offset: 13, next_offset: 6u32, kind: FH4_UNWIND_RVA, action: 0x30, object: 0u32 }
+        ]
+        provide { RecordingGuestDispatch(log_addr) } {
+            let scope_idx: u32 = 0u32
+            let end_st = fh4_unwind_to_state_dispatch(entries, 0x5000, est, 2, -1, mut scope_idx)?
+            assert end_st == -1 && scope_idx == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u64(log_addr) == 3
+            // Call 0: state 2 RVA -> (0x5030, 0x5030, est)
+            assert port_guest_mem.GuestMemSys.rd_u64(log_addr + 0x20) == 0x5030
+            assert port_guest_mem.GuestMemSys.rd_u64(log_addr + 0x28) == 0x5030
+            assert port_guest_mem.GuestMemSys.rd_u64(log_addr + 0x30) == est
+            // Call 1: state 1 DtorWithPtrToObj -> (0x5020, 0xDEAD_0001, est)
+            assert port_guest_mem.GuestMemSys.rd_u64(log_addr + 0x20 + 40) == 0x5020
+            assert port_guest_mem.GuestMemSys.rd_u64(log_addr + 0x20 + 48) == 0xDEAD_0001
+            // Call 2: state 0 DtorWithObj -> (0x5010, est + 0x08, est)
+            assert port_guest_mem.GuestMemSys.rd_u64(log_addr + 0x20 + 80) == 0x5010
+            assert port_guest_mem.GuestMemSys.rd_u64(log_addr + 0x20 + 88) == est + 0x08
+        }
+        provide { GuestDispatch.Unavailable } {
+            let scope_idx: u32 = 0u32
+            assert_eh_err(
+                try fh4_unwind_to_state_dispatch(entries, 0x5000, est, 0, -1, mut scope_idx),
+                .GuestDispatchUnavailable,
+            )
+        }
+        port_guest_mem.vm_free(mem, ps)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Dynamic & static function table registry tests
+// ---------------------------------------------------------------------------
+
+test "function table registry static raw growable and callback" {
+    let reg = FunctionTableRegistry.new()
+    assert reg.is_empty()
+
+    // Static table (unsorted input gets sorted for binary search).
+    let rfs: Vec<pe_image.RuntimeFunction> = [
+        pe_image.RuntimeFunction { begin_rva: 0x200u32, end_rva: 0x280u32, unwind_rva: 0x900u32 }
+        pe_image.RuntimeFunction { begin_rva: 0x100u32, end_rva: 0x140u32, unwind_rva: 0x800u32 }
+    ]
+    assert reg.add_static_table(0x4000_0000, 0x1000, move rfs)
+    assert reg.in_static_image(0x4000_0100) && !reg.in_static_image(0x4000_1000)
+    assert reg.lookup_static(0x4000_0100) == .Some(FunctionLookup {
+        image_base: 0x4000_0000
+        entry: pe_image.RuntimeFunction { begin_rva: 0x100u32, end_rva: 0x140u32, unwind_rva: 0x800u32 }
+        entry_addr: 0
+    })
+    assert reg.lookup_static(0x4000_0140).is_none()
+    assert reg.lookup_static(0x4000_027F).is_some()
+    assert reg.remove_static_table(0x4000_0000) && !reg.remove_static_table(0x4000_0000)
+
+    // Raw & growable dynamic tables.
+    let buf: [u8; 64] = [0u8; 64]
+    let tbl_va: u64 = 0x5000_0000
+    put_rf(mut buf, 0, 0x10u32, 0x30u32, 0x100u32)
+    put_rf(mut buf, 12, 0x40u32, 0x60u32, 0x120u32)
+    put_rf(mut buf, 32, 0x70u32, 0x90u32, 0x140u32)
+    let spans: [MappedSpan; 1] = [MappedSpan { base: tbl_va, data: buf }]
+
+    assert !reg.add_function_table(0, 1u32, 0x6000_0000)
+    assert !reg.add_function_table(tbl_va, 0u32, 0x6000_0000)
+    assert reg.add_function_table(tbl_va, 1u32, 0x6000_0000)
+    let hit = reg.lookup_no_callbacks_with(0x6000_0020) { a, mut b => read_from_spans(spans, a, mut b) }
+    assert hit == .Some(FunctionLookup {
+        image_base: 0x6000_0000
+        entry: pe_image.RuntimeFunction { begin_rva: 0x10u32, end_rva: 0x30u32, unwind_rva: 0x100u32 }
+        entry_addr: tbl_va
+    })
+    assert reg.delete_function_table(tbl_va) && !reg.delete_function_table(tbl_va)
+
+    assert reg.add_growable_function_table(0, 1u32, 2u32, 0x6000_0000, 0x6000_1000) == win32_abi_core.STATUS_INVALID_PARAMETER
+    assert reg.add_growable_function_table(tbl_va, 3u32, 2u32, 0x6000_0000, 0x6000_1000) == win32_abi_core.STATUS_INVALID_PARAMETER
+    assert reg.add_growable_function_table(tbl_va, 1u32, 2u32, 0x6000_0000, 0x6000_1000) == win32_abi_core.STATUS_SUCCESS
+    assert reg.lookup_no_callbacks_with(0x6000_0050) { a, mut b => read_from_spans(spans, a, mut b) }.is_none()
+    assert !reg.grow_function_table(tbl_va, 3u32)
+    assert reg.grow_function_table(tbl_va, 2u32)
+    assert reg.lookup_no_callbacks_with(0x6000_0050) { a, mut b => read_from_spans(spans, a, mut b) }.is_some()
+    assert reg.delete_growable_function_table(tbl_va)
+
+    // Host callback tables.
+    let tid: u64 = 0x7000_0000 | 3
+    assert !reg.install_host_callback(0x7000_0000, 0x7000_0000, 0x100u32, 1, 0) // bad low bits
+    assert !reg.install_host_callback(tid, 0x7000_0000, 0u32, 1, 0) // zero len
+    assert !reg.install_host_callback(tid, std.u64.MAX - 4, 0x100u32, 1, 0) // overflow
+    assert reg.install_host_callback(tid, 0x7000_0000, 0x100u32, 0xCAFE, 0x1234)
+    assert !reg.install_host_callback(tid, 0x7000_0000, 0x100u32, 0xCAFE, 0x1234) // duplicate
+
+    let calls: u64 = 0
+    let cb_miss = reg.lookup_with(
+        0x7000_0100,
+        { a, mut b => read_from_spans(spans, a, mut b) },
+        { _c, _pc =>
+            calls += 1
+            .None
+        },
+    )
+    assert cb_miss.is_none() && calls == 0
+    let cb_hit = reg.lookup_with(
+        0x7000_0080,
+        { a, mut b => read_from_spans(spans, a, mut b) },
+        { c, _pc =>
+            calls += 1
+            if c.table_id == tid && c.context == 0x1234 { .Some(tbl_va + 32) } else { .None }
+        },
+    )
+    assert calls == 1 && cb_hit.is_some()
+    assert reg.delete_function_table(tid) && !reg.delete_function_table(tid)
+    assert reg.is_empty()
+}
+
+test "function table guest callback requires validated executable target" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = port_guest_mem.page_size()
+        let mem = port_guest_mem.vm_alloc(0, ps, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.GuestMemSys.zero(mem, 64)
+        port_guest_mem.GuestMemSys.wr_u64(mem + 0x08, 0x8000_0000)
+        port_guest_mem.GuestMemSys.wr_u64(mem + 0x10, 0x8000_1000)
+        let reg = FunctionTableRegistry.new()
+        let tid: u64 = 0x9000_0000 | 3
+        provide { RecordingGuestDispatch(mem) } {
+            assert !reg.install_guest_callback(tid, 0x9000_0000, 0x100u32, 0x7FFF_0000, 0)
+            assert reg.install_guest_callback(tid, 0x9000_0000, 0x100u32, 0x8000_0100, 0x55)
+            assert reg.callback_table_count() == 1
+        }
+        assert reg.delete_function_table(tid)
+        port_guest_mem.vm_free(mem, ps)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Anchor, chain, snapshot, emu_eh, and host_try native tests
+// ---------------------------------------------------------------------------
+
+test "anchor enter chained normal return deep jump and nested restore" {
+    provide { port_guest_mem.GuestMemSys, TestEhSyms } {
+        reset_eh_tls()
+        assert_eh_err(try anchor_jump_current(1), .NoActiveAnchor)
+
+        let ps = port_guest_mem.page_size()
+        let mem = port_guest_mem.vm_alloc(0, ps, port_guest_mem.PROT_RW, false)?
+        let outer = mem
+        let inner = mem + 0x100
+        let eh1 = mem + 0x200
+        let eh2 = mem + 0x240
+        let arg = mem + 0x300
+        let out = mem + 0x400
+
+        // Validation errors do not perturb TLS.
+        assert_eh_err(try anchor_enter_chained(0, TestEhSyms.anchor_noop(), out), .NullAddress)
+        assert_eh_err(try anchor_enter_chained(outer + 8, TestEhSyms.anchor_noop(), out), .InvalidAlignment)
+        assert_eh_err(try anchor_enter_chained(outer, std.ffi.CFn.null(), out), .InvalidArgument)
+        assert anchor_head() == 0 && eh_head() == 0
+
+        // Normal return.
+        let r0 = anchor_enter_chained(outer, TestEhSyms.anchor_noop(), out)?
+        assert r0 == 0
+        assert port_guest_mem.GuestMemSys.rd_u64(out) == outer
+        assert port_guest_mem.GuestMemSys.rd_u64(out + 8) == 1
+        assert port_guest_mem.GuestMemSys.rd_u64(out + 16) == 0xA11_C001
+        assert anchor_head() == 0 && anchor_depth() == 0
+
+        // Deep jump (50 frames) and zero-normalized jump via `anchor_jump_current`.
+        port_guest_mem.GuestMemSys.wr_u64(arg, outer)
+        port_guest_mem.GuestMemSys.wr_u64(arg + 8, 50)
+        port_guest_mem.GuestMemSys.wr_u64(arg + 16, 42)
+        port_guest_mem.GuestMemSys.wr_u64(arg + 24, 0)
+        assert anchor_enter_chained(outer, TestEhSyms.anchor_deep_jump(), arg)? == 42
+        assert anchor_head() == 0
+
+        port_guest_mem.GuestMemSys.wr_u64(arg + 16, 0)
+        port_guest_mem.GuestMemSys.wr_u64(arg + 24, 1)
+        assert anchor_enter_chained(outer, TestEhSyms.anchor_deep_jump(), arg)? == 1
+        assert anchor_head() == 0
+
+        // Nested 2-level anchor jumping straight to outer restores all three TLS slots.
+        eh_write_link(eh1, win32_abi_core.EhLink { next: 0, kind: win32_abi_core.EH_BARRIER, flags: 0 })?
+        eh_write_link(eh2, win32_abi_core.EhLink { next: 0, kind: win32_abi_core.EH_BARRIER, flags: 0 })?
+        fh4_set_state_override(3)
+        port_guest_mem.GuestMemSys.wr_u64(arg, outer)
+        port_guest_mem.GuestMemSys.wr_u64(arg + 8, inner)
+        port_guest_mem.GuestMemSys.wr_u64(arg + 16, eh1)
+        port_guest_mem.GuestMemSys.wr_u64(arg + 24, eh2)
+        port_guest_mem.GuestMemSys.wr_u64(arg + 32, out)
+        let rn = anchor_enter_chained(outer, TestEhSyms.nested_outer_body(), arg)?
+        assert rn == 0x55
+        assert port_guest_mem.GuestMemSys.rd_u64(out) == 2
+        assert port_guest_mem.GuestMemSys.rd_u64(out + 8) == 2
+        assert anchor_head() == 0 && eh_head() == 0
+        assert fh4_take_state_override() == .Some(3)
+
+        port_guest_mem.vm_free(mem, ps)?
+    }
+}
+
+test "eh chain push pop innermost settle and snapshot restore" {
+    provide { port_guest_mem.GuestMemSys, win32_abi_core.Symbolizer.Hex } {
+        reset_eh_tls()
+        let ps = port_guest_mem.page_size()
+        let mem = port_guest_mem.vm_alloc(0, ps, port_guest_mem.PROT_RW, false)?
+        let r1 = mem
+        let r2 = mem + 0x40
+        let r3 = mem + 0x80
+        eh_write_barrier(r1, EhBarrier.new(0x1111))?
+        eh_write_host_frame(r2, EhHostFrame.new(0x2222, 0x3333))?
+        eh_write_barrier(r3, EhBarrier.new(0x4444))?
+
+        eh_push(r1)?
+        eh_push(r2)?
+        eh_push(r3)?
+        assert eh_depth() == 3 && eh_head() == r3
+        assert eh_pop(r2)? == .NonLifo
+        assert eh_depth() == 2
+        assert eh_pop(r3)? == .Top
+        assert eh_pop(r3)? == .NotLinked
+        assert eh_pop(r1)? == .Top
+        assert eh_depth() == 0 && eh_head() == 0
+
+        // `settle_cursor` through crossing, lifted, and opaque barrier.
+        let cfg = mem + 0x200
+        let lifted_rec = mem + 0x240
+        let cross_rec = mem + 0x300
+        port_guest_mem.GuestMemSys.zero(cfg, 64)
+        port_guest_mem.GuestMemSys.wr_u64(cfg, 0x5000_0100)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 8, 0x0010_0F00)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 16, 0x5000_0120)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 32, 0x0010_0000)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 40, 0x0010_2000)
+        eh_write_link(lifted_rec, win32_abi_core.EhLink { next: 0, kind: win32_abi_core.EH_LIFTED, flags: 0 })?
+        eh_push(lifted_rec)?
+        let xr = EhCrossing.new(win32_abi_core.Context.zeroed(), .Visit(lifted_rec))
+        eh_write_crossing(cross_rec, xr)?
+        eh_push(cross_rec)?
+        provide { RawChainHooks(cfg) } {
+            assert frame_ok(0x0010_0F00, 0, 0)
+            assert !frame_ok(0x0010_0F04, 0, 0) // misaligned
+            assert innermost()? == .Crossing { rec_addr: cross_rec }
+            let ctx_zero = win32_abi_core.Context.zeroed()
+            let cur_zero: win32_abi_core.EhCursor = .Host
+            settle_cursor(mut ctx_zero, mut cur_zero) { _pc => false }?
+            assert cur_zero == .Host
+
+            let ctx = win32_abi_core.Context.zeroed()
+            ctx.rip = 0xDEAD_0001
+            let cur: win32_abi_core.EhCursor = .Host
+            settle_cursor(mut ctx, mut cur) { _pc => false }?
+            assert cur == .Lifted(lifted_rec)
+            assert ctx.rip == 0x5000_0120 && ctx.gpr[win32_abi_core.RSP] == 0x0010_0F00
+            let _ = eh_pop(cross_rec)?
+            let _ = eh_pop(lifted_rec)?
+            eh_push(r1)?
+            let ctx_b = win32_abi_core.Context.zeroed()
+            ctx_b.rip = 0xDEAD_0002
+            let cur_b: win32_abi_core.EhCursor = .Host
+            assert_eh_err(try settle_cursor(mut ctx_b, mut cur_b) { _pc => false }, .OpaqueFrame)
+            let _ = eh_pop(r1)?
+        }
+
+        // Snapshot raw round-trip & abandoned lstack zeroing.
+        let cc_state = mem + 0x900
+        let lstack_lo = mem + 0xB00
+        let lstack_hi = mem + 0xB80
+        let init_snap = Snapshot.zeroed()
+        init_snap.callctx.rax_in = 0x1234
+        init_snap.callctx.xmm_in_set = true
+        init_snap.callctx.ls_top = lstack_hi
+        init_snap.callctx.cur_cpu = 0xABCD
+        init_snap.callctx.emu_sp = 0xBEEF
+        init_snap.write_raw(cc_state)?
+        provide { RawCallCtxState(cc_state) } {
+            let taken = Snapshot.take()
+            assert taken.callctx.rax_in == 0x1234 && taken.callctx.ls_top == lstack_hi
+            // Simulate inner frames lowering `ls_top` and dirtying `[lstack_lo, lstack_hi)`.
+            port_guest_mem.GuestMemSys.wr_u64(cc_state + 0x50, 0x9999)
+            port_guest_mem.GuestMemSys.wr_u64(cc_state + 0x78, lstack_lo)
+            port_guest_mem.GuestMemSys.fill(lstack_lo, 0x55u8, lstack_hi - lstack_lo)
+            taken.restore()
+            let after = Snapshot.take()
+            assert after.callctx.rax_in == 0x1234 && after.callctx.ls_top == lstack_hi
+            assert port_guest_mem.GuestMemSys.rd_u64(lstack_lo) == 0
+            assert port_guest_mem.GuestMemSys.rd_u64(lstack_hi - 8) == 0
+        }
+        port_guest_mem.vm_free(mem, ps)?
+    }
+}
+
+test "emu eh resumed mxcsr callout normal return and land" {
+    let c = win32_abi_core.Context.zeroed()
+    c.context_flags = win32_abi_core.CONTEXT_CONTROL
+    std.bytes.store_u32_le_slice(mut c.flt_save, FLT_MXCSR, 0x1F80u32)
+    assert resumed_mxcsr(c).is_none()
+    c.context_flags = win32_abi_core.CONTEXT_FULL
+    c.mx_csr = 0u32
+    assert resumed_mxcsr(c) == .Some(0u32)
+    c.mx_csr = 0xDF80u32
+    assert resumed_mxcsr(c) == .Some(0xDF80u32)
+
+    provide { port_guest_mem.GuestMemSys, TestEhSyms, CallCtxState.Noop } {
+        reset_eh_tls()
+        let ps = port_guest_mem.page_size()
+        let mem = port_guest_mem.vm_alloc(0, ps * 2, port_guest_mem.PROT_RW, false)?
+        let rec = mem
+        let target_ctx_addr = mem + 0x400
+        let arg = mem + 0xA00
+        let inner_eh = mem + 0xB00
+        let cpu_addr: u64 = 0xCAFE_0100
+
+        emu_entry_init(rec, cpu_addr, 0x4000_1000, false)?
+        assert_eh_err(try emu_land(rec, c), .NotInCallout)
+        emu_entry_push(rec)?
+
+        // Normal return.
+        port_guest_mem.GuestMemSys.wr_u64(arg, rec)
+        port_guest_mem.GuestMemSys.wr_u64(arg + 8, target_ctx_addr)
+        port_guest_mem.GuestMemSys.wr_u64(arg + 16, 0)
+        port_guest_mem.GuestMemSys.wr_u64(arg + 24, inner_eh)
+        let r0 = emu_callout_enter(rec, cpu_addr, 0x7777_0000, 0x0020_0000, TestEhSyms.emu_callout_body(), arg)?
+        assert r0 is .Returned
+        assert port_guest_mem.GuestMemSys.rd_u64(arg + 32) == 0x7777_0000
+        assert emu_entry_callout_fn(rec)? == 0
+
+        // Non-local landing via `emu_land`.
+        let gpr: [u64; 16] = [0; 16]
+        gpr[win32_abi_core.RAX] = 0x5A5A
+        gpr[win32_abi_core.RSP] = 0x0020_1230
+        let xmm: [win32_abi_core.M128A; 16] = [win32_abi_core.M128A.zero(); 16]
+        xmm[6] = win32_abi_core.M128A.from_parts(0x1122, 0x3344)
+        let tctx = build_callout_context(gpr, xmm, 0x4000_2222, 0x246u32, 0u32)
+        write_context_raw(target_ctx_addr, tctx)?
+        port_guest_mem.GuestMemSys.wr_u64(arg + 16, 1)
+        let r1 = emu_callout_enter(rec, cpu_addr, 0x7777_0000, 0x0020_0000, TestEhSyms.emu_callout_body(), arg)?
+        match r1 {
+            .Landed { landing, .. } => {
+                assert landing.rip == 0x4000_2222
+                assert landing.gpr[win32_abi_core.RAX] == 0x5A5A
+                assert landing.gpr[win32_abi_core.RSP] == 0x0020_1230
+                assert landing.xmm[6] == win32_abi_core.M128A.from_parts(0x1122, 0x3344)
+                assert landing.mxcsr == .Some(0u32)
+            }
+            .Returned => assert false
+        }
+        assert emu_entry_callout_fn(rec)? == 0
+        assert eh_head() == rec && anchor_head() == 0
+        assert emu_entry_pop(rec)? == .Top
+        assert eh_head() == 0
+        port_guest_mem.vm_free(mem, ps * 2)?
+    }
+}
+
+test "host try normal return catch decline missing unwind nested and raw jump" {
+    provide { port_guest_mem.GuestMemSys, EhCallbackSyms, TestEhSyms } {
+        reset_eh_tls()
+        let ps = port_guest_mem.page_size()
+        let mem = port_guest_mem.vm_alloc(0, ps * 2, port_guest_mem.PROT_RW, false)?
+        let frame = mem
+        let inner_frame = mem + 0x400
+        let exc_addr = mem + 0x800
+        let inner_eh = mem + 0x900
+        let cc_state = mem + 0xA00
+        let lstack_lo = mem + 0xB00
+        let lstack_hi = mem + 0xB80
+        let arg = mem + 0xC00
+        let outer_arg = mem + 0xD00
+
+        let init_snap = Snapshot.zeroed()
+        init_snap.callctx.rax_in = 0x4242
+        init_snap.callctx.ls_top = lstack_hi
+        init_snap.write_raw(cc_state)?
+
+        let cfg = HostTryConfig {
+            code: win32_abi_core.CXX_EXCEPTION
+            match_any: false
+            claim_fn: TestEhSyms.claim_fn().raw()
+            claim_ctx: 0x1111_2222
+            unwind_fn: TestEhSyms.unwind_land().raw()
+            pc: 0x1000_0500
+        }
+
+        provide { RawCallCtxState(cc_state) } {
+            // 1. Normal return.
+            port_guest_mem.GuestMemSys.zero(arg, 64)
+            port_guest_mem.GuestMemSys.wr_u64(arg, frame)
+            port_guest_mem.GuestMemSys.wr_u64(arg + 40, 0)
+            let out0 = host_try_enter(frame, cfg, TestEhSyms.host_try_body(), arg)?
+            assert out0 is .Returned
+            assert port_guest_mem.GuestMemSys.rd_u64(arg + 48) == 0x9999
+            assert eh_head() == 0 && anchor_head() == 0
+
+            // 2. Matching CXX_EXCEPTION caught; TLS, CallCtx, and abandoned lstack restored.
+            let rec = win32_abi_core.ExceptionRecord.for_export(
+                win32_abi_core.CXX_EXCEPTION,
+                0x1000_1234,
+                win32_abi_core.EXCEPTION_NONCONTINUABLE,
+                [0x1993_0520, 0xCAFE],
+            )
+            write_exception_record_raw(exc_addr, rec)?
+            eh_write_barrier(inner_eh, EhBarrier.new(0x999))?
+            port_guest_mem.GuestMemSys.wr_u64(arg, frame)
+            port_guest_mem.GuestMemSys.wr_u64(arg + 8, exc_addr)
+            port_guest_mem.GuestMemSys.wr_u64(arg + 16, inner_eh)
+            port_guest_mem.GuestMemSys.wr_u64(arg + 24, cc_state)
+            port_guest_mem.GuestMemSys.wr_u64(arg + 32, lstack_lo)
+            port_guest_mem.GuestMemSys.wr_u64(arg + 40, 1)
+            let out1 = host_try_enter(frame, cfg, TestEhSyms.host_try_body(), arg)?
+            match out1 {
+                .Caught(c) => {
+                    assert c.rec.code == win32_abi_core.CXX_EXCEPTION
+                    assert c.rec.address == 0x1000_1234
+                    assert c.note[0] == 0x1111_2222 && c.note[1] == 0x1000_1234
+                }
+                .Returned => assert false
+            }
+            assert eh_head() == 0 && anchor_head() == 0 && fh4_peek_state_override().is_none()
+            assert port_guest_mem.GuestMemSys.rd_u64(cc_state + 0x50) == 0x4242
+            assert port_guest_mem.GuestMemSys.rd_u64(cc_state + 0x78) == lstack_hi
+            assert port_guest_mem.GuestMemSys.rd_u64(lstack_lo) == 0
+
+            // 3. Non-matching code continues search.
+            let other = win32_abi_core.ExceptionRecord.for_guest(0xE000_0001u32, 0x1000_2000, [])
+            write_exception_record_raw(exc_addr, other)?
+            port_guest_mem.GuestMemSys.wr_u64(arg + 16, 0)
+            port_guest_mem.GuestMemSys.wr_u64(arg + 24, 0)
+            port_guest_mem.GuestMemSys.wr_u64(arg + 48, 0)
+            assert host_try_enter(frame, cfg, TestEhSyms.host_try_body(), arg)? is .Returned
+            assert port_guest_mem.GuestMemSys.rd_u64(arg + 48) == win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP.to_u64()
+            fh4_clear_state_override()
+
+            // 4. Unwinding flags continue search.
+            let unw = clone_exception_record(rec)
+            unw.flags = unw.flags | win32_abi_core.EXCEPTION_UNWINDING
+            write_exception_record_raw(exc_addr, unw)?
+            port_guest_mem.GuestMemSys.wr_u64(arg + 48, 0)
+            assert host_try_enter(frame, cfg, TestEhSyms.host_try_body(), arg)? is .Returned
+            assert port_guest_mem.GuestMemSys.rd_u64(arg + 48) == win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP.to_u64()
+            fh4_clear_state_override()
+
+            // 5. Claim returning 0 declines.
+            write_exception_record_raw(exc_addr, rec)?
+            let cfg_decline = HostTryConfig {
+                code: win32_abi_core.CXX_EXCEPTION
+                match_any: false
+                claim_fn: TestEhSyms.claim_fn().raw()
+                claim_ctx: 0
+                unwind_fn: TestEhSyms.unwind_land().raw()
+                pc: 0
+            }
+            assert host_try_enter(frame, cfg_decline, TestEhSyms.host_try_body(), arg)? is .Returned
+            assert port_guest_mem.GuestMemSys.rd_u64(arg + 48) == 1
+            fh4_clear_state_override()
+
+            // 6. Returning unwind hook clears caught_flag and continues search.
+            let cfg_ret_unw = HostTryConfig.for_cxx(TestEhSyms.unwind_returns().raw())
+            assert host_try_enter(frame, cfg_ret_unw, TestEhSyms.host_try_body(), arg)? is .Returned
+            assert port_guest_mem.GuestMemSys.rd_u32(frame + HOST_TRY_OFF_CAUGHT_FLAG) == 0u32
+            fh4_clear_state_override()
+
+            // 7. Nested host_try: inner misses CXX_EXCEPTION, outer catches and restores TLS.
+            port_guest_mem.GuestMemSys.wr_u64(arg, inner_frame)
+            port_guest_mem.GuestMemSys.wr_u64(arg + 8, exc_addr)
+            port_guest_mem.GuestMemSys.wr_u64(arg + 16, inner_eh)
+            port_guest_mem.GuestMemSys.wr_u64(arg + 40, 3)
+            port_guest_mem.GuestMemSys.wr_u64(outer_arg, inner_frame)
+            port_guest_mem.GuestMemSys.wr_u64(outer_arg + 8, arg)
+            port_guest_mem.GuestMemSys.wr_u64(outer_arg + 16, 0xE000_0001u32.to_u64())
+            port_guest_mem.GuestMemSys.wr_u64(outer_arg + 24, TestEhSyms.unwind_land().raw())
+            let nested_out = host_try_enter(frame, cfg, TestEhSyms.host_try_nested_outer(), outer_arg)?
+            assert nested_out is .Caught(_)
+            assert eh_head() == 0 && anchor_head() == 0 && fh4_peek_state_override().is_none()
+
+            // 8. Raw jump to anchor without caught_flag fails honestly and cleans up TLS.
+            port_guest_mem.GuestMemSys.wr_u64(arg, frame)
+            port_guest_mem.GuestMemSys.wr_u64(arg + 16, 0)
+            port_guest_mem.GuestMemSys.wr_u64(arg + 40, 2)
+            assert_eh_err(
+                try host_try_enter(frame, cfg, TestEhSyms.host_try_body(), arg),
+                .LandedWithoutException { value: 7 },
+            )
+            assert eh_head() == 0 && anchor_head() == 0 && fh4_peek_state_override().is_none()
+
+            // 9. `host_try_eval_dispatch` closure helper.
+            port_guest_mem.GuestMemSys.wr_u32(frame + HOST_TRY_OFF_CODE, win32_abi_core.CXX_EXCEPTION)
+            port_guest_mem.GuestMemSys.wr_u32(frame + HOST_TRY_OFF_MATCH_ANY, 0u32)
+            let d = host_try_eval_dispatch(frame, rec) { r => .Some([r.code.to_u64(), 99]) }?
+            assert d is .Claimed { target_frame: _, caught: _ }
+        }
+        port_guest_mem.vm_free(mem, ps * 2)?
+    }
+}
+
+test "step chain epilog variants scope dispatch fh4 primary frame and caller context" {
+    // 1. Epilog variants: `lea rsp, [rbp+0x10]; pop rbp; ret 0x08` and `rep ret`.
+    let base: u64 = 0x2200_0000
+    let stk_base: u64 = 0x000A_0000
+    let img: [u8; 64] = [0x90u8; 64]
+    let stk: [u8; 128] = [0u8; 128]
+    img[0x10] = 0x48u8
+    img[0x11] = 0x8Du8
+    img[0x12] = 0x65u8
+    img[0x13] = 0x10u8
+    img[0x14] = 0x5Du8
+    img[0x15] = 0xC2u8
+    img[0x16] = 0x08u8
+    img[0x17] = 0x00u8
+    img[0x20] = 0xF3u8
+    img[0x21] = 0xC3u8
+    put_u64(mut stk, 0x30, 0xB000_0005) // saved rbp at rbp + 0x10
+    put_u64(mut stk, 0x38, 0x2200_9999) // return address
+    img[0x30] = 1u8 // v1, 0 codes
+    img[0x31] = 0u8
+    img[0x32] = 0u8
+    img[0x33] = 0u8
+    let spans: [MappedSpan; 2] = [
+        MappedSpan { base, data: img }
+        MappedSpan { base: stk_base, data: stk }
+    ]
+    let rf = pe_image.RuntimeFunction { begin_rva: 0u32, end_rva: 0x30u32, unwind_rva: 0x30u32 }
+    let ctx = win32_abi_core.Context.zeroed()
+    ctx.rip = base + 0x10
+    ctx.gpr[win32_abi_core.RBP] = stk_base + 0x20
+    ctx.gpr[win32_abi_core.RSP] = stk_base + 0x08
+    let re = virtual_unwind_with(0u32, base, ctx.rip, rf, mut ctx, true) { a, mut b =>
+        read_from_spans(spans, a, mut b)
+    }?
+    assert re.in_epilog && ctx.gpr[win32_abi_core.RBP] == 0xB000_0005
+    assert ctx.rip == 0x2200_9999 && ctx.gpr[win32_abi_core.RSP] == stk_base + 0x48
+    assert is_inside_epilog_with(base + 0x20, base, rf) { a, mut b => read_from_spans(spans, a, mut b) }
+
+    provide { port_guest_mem.GuestMemSys } {
+        reset_eh_tls()
+        let ps = port_guest_mem.page_size()
+        let mem = port_guest_mem.vm_alloc(0, ps * 2, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.GuestMemSys.zero(mem, ps * 2)
+
+        // 2. `fh4_primary_frame` for normal vs catch FuncInfo4.
+        let est = mem + 0x100
+        port_guest_mem.GuestMemSys.wr_u64(est + 0x28, 0x000F_1230)
+        assert fh4_primary_frame(est, FuncInfo4 { header: 0u8, disp_frame: 0x28u32 })? == est
+        assert fh4_primary_frame(est, FuncInfo4 { header: FH4_IS_CATCH, disp_frame: 0x28u32 })? == 0x000F_1230
+
+        // 3. `c_specific_search_dispatch` and `c_specific_unwind_scopes` via `RecordingGuestDispatch`.
+        let log_addr = mem + 0x200
+        port_guest_mem.GuestMemSys.wr_u64(log_addr + 0x18, 1)
+        let st = ScopeTable {
+            entries: [
+                ScopeRecord { begin_rva: 0x10u32, end_rva: 0x40u32, handler_rva: 0x80u32, jump_target_rva: 0u32 }
+                ScopeRecord { begin_rva: 0x10u32, end_rva: 0x40u32, handler_rva: 0x90u32, jump_target_rva: 0xA0u32 }
+            ]
+        }
+        provide { RecordingGuestDispatch(log_addr) } {
+            let act = c_specific_search_dispatch(st, base, 0x20u32, 0u32, 0xEE00, 0xFF00)?
+            assert act == .ExecuteHandler { scope_index: 1u32, target_va: base + 0xA0, jump_target_rva: 0xA0u32 }
+            let ran = c_specific_unwind_scopes(st, base, 0x20u32, .None, 0u32, 0xFF00)?
+            assert ran == 1 && port_guest_mem.GuestMemSys.rd_u64(log_addr) == 2
+            assert port_guest_mem.GuestMemSys.rd_u64(log_addr + 0x20) == base + 0x90
+            assert port_guest_mem.GuestMemSys.rd_u64(log_addr + 0x20 + 40) == base + 0x80
+        }
+
+        // 4. `step_chain_with` across `EmuEntry` (leaf -> `EMU_RET_SENTINEL`) -> `EhHostFrame`
+        //    and `guest_caller_context`.
+        let host_rec = mem + 0x400
+        let emu_rec = mem + 0x600
+        let cpu_ctx_addr = mem + 0xC00
+        let guest_stk = mem + 0x1200
+        let cfg = mem + 0x1300
+        eh_write_host_frame(host_rec, EhHostFrame.new(0x7000_0001, 0x7000_0002))?
+        eh_push(host_rec)?
+        emu_entry_init(emu_rec, cpu_ctx_addr, 0x3000_0000, false)?
+        emu_entry_set_callout_fn(emu_rec, 0x8888_0000)?
+        eh_push(emu_rec)?
+
+        port_guest_mem.GuestMemSys.wr_u64(guest_stk, win32_abi_core.EMU_RET_SENTINEL)
+        let gctx = win32_abi_core.Context.zeroed()
+        gctx.rip = 0x3000_0010
+        gctx.gpr[win32_abi_core.RSP] = guest_stk
+        write_context_raw(cpu_ctx_addr, gctx)?
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 24, cpu_ctx_addr)
+
+        provide { RawChainHooks(cfg) } {
+            assert guest_caller_context(0x9999)?.is_none()
+            let gcc = guest_caller_context(0x8888_0000)?
+            match gcc {
+                .Some(pair) => assert pair.0.rip == 0x3000_0010 && pair.1 == .Region(emu_rec)
+                .None => assert false
+            }
+            let wctx = win32_abi_core.Context.zeroed()
+            wctx.rip = 0xDEAD_0010
+            let wcur: win32_abi_core.EhCursor = .Host
+            let f0 = step_chain_with(
+                win32_abi_core.UNW_FLAG_EHANDLER,
+                mut wctx,
+                mut wcur,
+                false,
+                { _pc => .None },
+                { a, mut b => raw_read_bytes(a, mut b) },
+            )?
+            assert f0.establisher == guest_stk && f0.next.rip == win32_abi_core.EMU_RET_SENTINEL
+            let wctx1 = clone_context(f0.next)
+            let wcur1 = f0.next_cursor
+            let f1 = step_chain_with(
+                win32_abi_core.UNW_FLAG_EHANDLER,
+                mut wctx1,
+                mut wcur1,
+                false,
+                { _pc => .None },
+                { a, mut b => raw_read_bytes(a, mut b) },
+            )?
+            assert f1.handler == .Some(0x7000_0001) && f1.handler_data == 0x7000_0002
+            assert f1.establisher == host_rec && f1.next_cursor == .Visit(0)
+        }
+        reset_eh_tls()
+        port_guest_mem.vm_free(mem, ps * 2)?
+    }
+}

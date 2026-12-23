@@ -1,0 +1,373 @@
+/// EH chain records for emulated x86-64 regions (ported from
+/// `crates/x86-runtime/src/emu/eh.rs`).
+///
+/// While an emulated region is suspended in a host call (`callout_fn != 0`), its
+/// `EmuEntry` record holds the `Snapshot` and `AnchorNode` required to unwind
+/// and land back into that region with a restored guest `Context`.
+namespace x86_eh
+
+/// Offset of `xmm0` inside `CONTEXT.flt_save` (`XMM_SAVE_AREA32`).
+pub const FLT_XMM0: u64 = 0xA0
+
+/// Offset of `MxCsr` inside `CONTEXT.flt_save` (`XMM_SAVE_AREA32`).
+pub const FLT_MXCSR: u64 = 0x18
+
+/// Default Win64 user-mode `SegFs` selector populated on callout contexts.
+pub const DEFAULT_USER_FS: u16 = 0x53
+
+/// Fixed serialized byte size of `Landing` (`0x1A0` = 416 bytes, 16-byte aligned).
+pub const LANDING_SIZE: u64 = 0x1A0
+
+/// Field offsets and total size of a 16-byte-aligned `EmuEntry` raw record.
+/// `EhLink` lives at offset `0` so the record links directly into `TLS_SLOT_EH_CHAIN`.
+pub const EMU_ENTRY_OFF_LINK: u64 = 0x00
+pub const EMU_ENTRY_OFF_CPU: u64 = 0x10
+pub const EMU_ENTRY_OFF_ENTRY_IP: u64 = 0x18
+pub const EMU_ENTRY_OFF_CALLOUT_FN: u64 = 0x20
+pub const EMU_ENTRY_OFF_ANCHOR: u64 = 0x30
+pub const EMU_ENTRY_OFF_SNAP: u64 = 0x100
+pub const EMU_ENTRY_OFF_LANDING: u64 = 0x200
+pub const EMU_ENTRY_SIZE: u64 = 0x3A0
+
+/// Return the 16-bit `MXCSR` to restore on resumption when
+/// `CONTEXT_FLOATING_POINT` is set in `ctx.context_flags`, preserving `0` even
+/// if `flt_save` still holds a stale value (matches `emu/eh.rs`).
+pub fn resumed_mxcsr(ctx: win32_abi_core.Context) -> Option<u32> {
+    let mask = win32_abi_core.CONTEXT_FLOATING_POINT
+    if (ctx.context_flags & mask) == mask {
+        .Some(ctx.mx_csr & 0xFFFFu32)
+    } else {
+        .None
+    }
+}
+
+/// Guest register state loaded into an emulator `Cpu` when an unwind lands in
+/// an `EH_EMU_ENTRY` region.
+@derive(Eq)
+pub struct Landing {
+    pub gpr: [u64; 16]
+    pub xmm: [win32_abi_core.M128A; 16]
+    pub rip: u64
+    pub eflags: u32
+    pub mxcsr: Option<u32>
+}
+
+pub fn Landing.zeroed() -> Landing {
+    Landing {
+        gpr: [0; 16]
+        xmm: [win32_abi_core.M128A.zero(); 16]
+        rip: 0
+        eflags: 0
+        mxcsr: .None
+    }
+}
+
+/// Extract a `Landing` payload from a target Win64 `Context`.
+pub fn Landing.from_context(ctx: win32_abi_core.Context) -> Landing {
+    let xmm: [win32_abi_core.M128A; 16] = [win32_abi_core.M128A.zero(); 16]
+    for i in 0u64..16 {
+        xmm[i] = ctx.xmm(i)
+    }
+    Landing {
+        gpr: ctx.gpr
+        xmm
+        rip: ctx.rip
+        eflags: ctx.eflags
+        mxcsr: resumed_mxcsr(ctx)
+    }
+}
+
+/// Apply a `Landing` payload onto a `Context` (updates `gpr`, `xmm`, `rip`,
+/// `eflags`, and when `mxcsr` is `.Some`, `mx_csr` + `flt_save[0x18..0x1C]`).
+pub fn Landing.apply_to_context(l: Landing, mut ctx: win32_abi_core.Context) {
+    ctx.gpr = l.gpr
+    for i in 0u64..16 {
+        ctx.set_xmm(i, l.xmm[i])
+    }
+    ctx.rip = l.rip
+    ctx.eflags = l.eflags
+    if l.mxcsr is .Some(m) {
+        let masked = m & 0xFFFFu32
+        ctx.mx_csr = masked
+        std.bytes.store_u32_le_slice(mut ctx.flt_save, FLT_MXCSR, masked)
+    }
+}
+
+/// Serialize `l` into raw memory at `addr` (`LANDING_SIZE` bytes).
+pub fn Landing.write_raw(l: Landing, addr: u64) needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(addr)?
+    let _ = add_u64(addr, LANDING_SIZE)?
+    let buf: [u8; 0x1A0] = [0u8; 0x1A0]
+    try {
+        for i in 0u64..16 {
+            port_bytes.write_u64_le(mut buf, i * 8, l.gpr[i])?
+        }
+        for i in 0u64..16 {
+            port_bytes.write_u64_le(mut buf, 0x80 + i * 16, l.xmm[i].low)?
+            port_bytes.write_u64_le(mut buf, 0x80 + i * 16 + 8, l.xmm[i].high)?
+        }
+        port_bytes.write_u64_le(mut buf, 0x180, l.rip)?
+        port_bytes.write_u32_le(mut buf, 0x188, l.eflags)?
+        match l.mxcsr {
+            .Some(m) => {
+                port_bytes.write_u32_le(mut buf, 0x18C, m)?
+                port_bytes.write_u32_le(mut buf, 0x190, 1u32)?
+            }
+            .None => {
+                port_bytes.write_u32_le(mut buf, 0x18C, 0u32)?
+                port_bytes.write_u32_le(mut buf, 0x190, 0u32)?
+            }
+        }
+    } catch {
+        e => fail map_bytes_err(e)
+    }
+    port_guest_mem.GuestMemSys.write_from(addr, buf, LANDING_SIZE)
+}
+
+/// Deserialize a `Landing` from raw memory at `addr` (`LANDING_SIZE` bytes).
+pub fn Landing.read_raw(addr: u64) -> Landing needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(addr)?
+    let _ = add_u64(addr, LANDING_SIZE)?
+    let buf: [u8; 0x1A0] = [0u8; 0x1A0]
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf, LANDING_SIZE)
+    let out = Landing.zeroed()
+    try {
+        for i in 0u64..16 {
+            out.gpr[i] = port_bytes.read_u64_le(buf, i * 8)?
+        }
+        for i in 0u64..16 {
+            out.xmm[i] = win32_abi_core.M128A {
+                low: port_bytes.read_u64_le(buf, 0x80 + i * 16)?
+                high: port_bytes.read_u64_le(buf, 0x80 + i * 16 + 8)?
+            }
+        }
+        out.rip = port_bytes.read_u64_le(buf, 0x180)?
+        out.eflags = port_bytes.read_u32_le(buf, 0x188)?
+        let mx = port_bytes.read_u32_le(buf, 0x18C)?
+        let has_mx = port_bytes.read_u32_le(buf, 0x190)?
+        if has_mx != 0 {
+            out.mxcsr = .Some(mx)
+        }
+    } catch {
+        e => fail map_bytes_err(e)
+    }
+    out
+}
+
+/// Build the exact `CONTEXT_FULL` Win64 callout context matching
+/// `crates/x86-runtime/src/emu/eh.rs` (`callout_context`).
+pub fn build_callout_context(
+    gpr: [u64; 16],
+    xmm: [win32_abi_core.M128A; 16],
+    rip: u64,
+    eflags: u32,
+    mxcsr: u32,
+) -> win32_abi_core.Context {
+    let out = win32_abi_core.Context.zeroed()
+    out.context_flags = win32_abi_core.CONTEXT_FULL
+    out.gpr = gpr
+    out.rip = rip
+    out.eflags = eflags
+    let mx = mxcsr & 0xFFFFu32
+    out.mx_csr = mx
+    out.seg_cs = win32_abi_core.DEFAULT_USER_CS
+    out.seg_ss = win32_abi_core.DEFAULT_USER_SS
+    out.seg_ds = win32_abi_core.DEFAULT_USER_SS
+    out.seg_es = win32_abi_core.DEFAULT_USER_SS
+    out.seg_gs = win32_abi_core.DEFAULT_USER_SS
+    out.seg_fs = DEFAULT_USER_FS
+    std.bytes.store_u32_le_slice(mut out.flt_save, FLT_MXCSR, mx)
+    for i in 0u64..16 {
+        out.set_xmm(i, xmm[i])
+    }
+    out
+}
+
+/// Initialize a 16-byte-aligned `EmuEntry` record at `rec_addr` (does not push it).
+pub fn emu_entry_init(
+    rec_addr: u64,
+    cpu_addr: u64,
+    entry_ip: u64,
+    opaque: bool,
+) needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_aligned(rec_addr, ANCHOR_ALIGN)?
+    let _ = add_u64(rec_addr, EMU_ENTRY_SIZE)?
+    port_guest_mem.GuestMemSys.zero(rec_addr, EMU_ENTRY_SIZE)
+    let flags = if opaque { win32_abi_core.EH_F_OPAQUE } else { 0u32 }
+    eh_write_link(
+        rec_addr,
+        win32_abi_core.EhLink { next: 0, kind: win32_abi_core.EH_EMU_ENTRY, flags },
+    )?
+    port_guest_mem.GuestMemSys.wr_u64(rec_addr + EMU_ENTRY_OFF_CPU, cpu_addr)
+    port_guest_mem.GuestMemSys.wr_u64(rec_addr + EMU_ENTRY_OFF_ENTRY_IP, entry_ip)
+    port_guest_mem.GuestMemSys.wr_u64(rec_addr + EMU_ENTRY_OFF_CALLOUT_FN, 0)
+}
+
+/// Push an initialized `EmuEntry` record onto this thread's EH chain.
+pub fn emu_entry_push(rec_addr: u64) needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    eh_push(rec_addr)?
+}
+
+/// Pop an `EmuEntry` record from this thread's EH chain.
+pub fn emu_entry_pop(rec_addr: u64) -> PopOutcome needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    eh_pop(rec_addr)?
+}
+
+pub fn emu_entry_cpu(rec_addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(rec_addr)?
+    port_guest_mem.GuestMemSys.rd_u64(rec_addr + EMU_ENTRY_OFF_CPU)
+}
+
+pub fn emu_entry_ip(rec_addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(rec_addr)?
+    port_guest_mem.GuestMemSys.rd_u64(rec_addr + EMU_ENTRY_OFF_ENTRY_IP)
+}
+
+pub fn emu_entry_callout_fn(rec_addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(rec_addr)?
+    port_guest_mem.GuestMemSys.rd_u64(rec_addr + EMU_ENTRY_OFF_CALLOUT_FN)
+}
+
+pub fn emu_entry_set_callout_fn(
+    rec_addr: u64,
+    host_fn: u64,
+) needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(rec_addr)?
+    port_guest_mem.GuestMemSys.wr_u64(rec_addr + EMU_ENTRY_OFF_CALLOUT_FN, host_fn)
+}
+
+/// Return the 16-byte-aligned address of the embedded `AnchorNode` inside `rec_addr`.
+pub fn emu_entry_anchor_addr(rec_addr: u64) -> u64 fails { EhError } {
+    require_aligned(rec_addr, ANCHOR_ALIGN)?
+    add_u64(rec_addr, EMU_ENTRY_OFF_ANCHOR)?
+}
+
+/// Outcome of `emu_callout_enter`.
+@derive(Eq)
+pub enum CalloutOutcome {
+    /// The host call returned normally.
+    Returned
+    /// An unwind landed back into this emulated region via `emu_land`.
+    Landed { value: u64, snapshot: Snapshot, landing: Landing }
+}
+
+/// Execute `f(arg)` as a host callout of the innermost `EmuEntry` at `rec_addr`.
+/// When `emu_land` jumps to this region during `f`, `Snapshot.restore` restores
+/// per-thread state (including `TLS_SLOT_EH_CHAIN` and `TLS_SLOT_ANCHOR_HEAD`)
+/// and returns `CalloutOutcome.Landed` with the target guest state.
+pub fn emu_callout_enter(
+    rec_addr: u64,
+    cpu_addr: u64,
+    host_fn: u64,
+    emu_sp: u64,
+    f: std.ffi.CFn<fn(u64) -> ()>,
+    arg: u64,
+) -> CalloutOutcome needs { port_guest_mem.GuestMemSys, CallCtxState } fails { EhError } {
+    require_aligned(rec_addr, ANCHOR_ALIGN)?
+    if f.is_null() || host_fn == 0 {
+        fail .InvalidArgument
+    }
+    let head = eh_head()
+    if head != rec_addr {
+        fail .InvalidArgument
+    }
+    let link = eh_read_link(rec_addr)?
+    if link.kind != win32_abi_core.EH_EMU_ENTRY {
+        fail .InvalidRecordKind { kind: link.kind }
+    }
+    if emu_entry_cpu(rec_addr)? != cpu_addr {
+        fail .InvalidArgument
+    }
+    emu_entry_set_callout_fn(rec_addr, host_fn)?
+    let snap = Snapshot.take_with(cpu_addr, emu_sp)
+    snap.write_raw(rec_addr + EMU_ENTRY_OFF_SNAP)?
+    let anchor_addr = rec_addr + EMU_ENTRY_OFF_ANCHOR
+    let landed = anchor_enter_chained(anchor_addr, f, arg)?
+    emu_entry_set_callout_fn(rec_addr, 0)?
+    if landed == 0 {
+        return .Returned
+    }
+    let saved = Snapshot.read_raw(rec_addr + EMU_ENTRY_OFF_SNAP)?
+    saved.restore()
+    let landing = Landing.read_raw(rec_addr + EMU_ENTRY_OFF_LANDING)?
+    .Landed { value: landed, snapshot: move saved, landing: move landing }
+}
+
+/// Return the calling guest frame's `Context` if `rec_addr` is suspended in a
+/// host call (`callout_fn != 0`), else `.None`.
+pub fn emu_callout_context(
+    rec_addr: u64,
+) -> Option<win32_abi_core.Context> needs { port_guest_mem.GuestMemSys, ChainHooks } fails { EhError } {
+    let cf = emu_entry_callout_fn(rec_addr)?
+    if cf == 0 {
+        return .None
+    }
+    let cpu = emu_entry_cpu(rec_addr)?
+    if cpu == 0 {
+        return .None
+    }
+    ChainHooks.read_cpu_callout(cpu)
+}
+
+/// Land an unwind into the suspended `EmuEntry` at `rec_addr` with guest state
+/// `ctx`, writing the `Landing` payload and jumping to its embedded anchor.
+/// Fails with `NotInCallout` if `callout_fn == 0`.
+pub fn emu_land(
+    rec_addr: u64,
+    ctx: win32_abi_core.Context,
+) needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_aligned(rec_addr, ANCHOR_ALIGN)?
+    let cf = emu_entry_callout_fn(rec_addr)?
+    if cf == 0 {
+        fail .NotInCallout
+    }
+    let landing = Landing.from_context(ctx)
+    landing.write_raw(rec_addr + EMU_ENTRY_OFF_LANDING)?
+    anchor_jump(rec_addr + EMU_ENTRY_OFF_ANCHOR, 1)?
+}
+
+/// Format a human-readable description of the `EmuEntry` at `rec_addr`.
+pub fn emu_describe(
+    rec_addr: u64,
+) -> str needs { port_guest_mem.GuestMemSys, win32_abi_core.Symbolizer } {
+    let .Ok(link) = try eh_read_link(rec_addr) else {
+        return "(invalid EmuEntry)"
+    }
+    let entry_ip = emu_entry_ip(rec_addr) ?? 0
+    let cf = emu_entry_callout_fn(rec_addr) ?? 0
+    let out: str = "emulated region entered at "
+    out.push(win32_abi_core.Symbolizer.symbolize(entry_ip))
+    if (link.flags & win32_abi_core.EH_F_OPAQUE) != 0 {
+        out.push(" by a host API")
+    }
+    if cf != 0 {
+        out.push(", in a host call to ")
+        out.push(win32_abi_core.Symbolizer.symbolize(cf))
+    }
+    out
+}
+
+/// If the innermost EH record is an `EH_EMU_ENTRY` whose in-flight host call
+/// equals `host_fn`, return its calling guest frame's `Context` and cursor.
+pub fn guest_caller_context(
+    host_fn: u64,
+) -> Option<(win32_abi_core.Context, win32_abi_core.EhCursor)> needs { port_guest_mem.GuestMemSys, ChainHooks } fails { EhError } {
+    if host_fn == 0 {
+        return .None
+    }
+    let head = eh_head()
+    if head == 0 {
+        return .None
+    }
+    let link = eh_read_link(head)?
+    if link.kind != win32_abi_core.EH_EMU_ENTRY {
+        return .None
+    }
+    if emu_entry_callout_fn(head)? != host_fn {
+        return .None
+    }
+    if emu_callout_context(head)? is .Some(ctx) {
+        return .Some((move ctx, .Region(head)))
+    }
+    .None
+}

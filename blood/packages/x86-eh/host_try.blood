@@ -1,0 +1,335 @@
+/// Host-side exception catch boundary (ported from
+/// `crates/x86-runtime/src/eh_rt/host_try.rs`).
+///
+/// Pushes an `EH_HOST_FRAME` with a landing callback onto `TLS_SLOT_EH_CHAIN`,
+/// snapshots per-thread state (including `eh_top = frame_addr`), and enters the
+/// body callback under an embedded 16-byte-aligned `AnchorNode`. When the
+/// boundary's handler claims a matching exception in the dispatch phase, it
+/// stores `Caught { rec, note }` and invokes the caller-supplied `unwind_fn`
+/// (e.g. `RtlUnwindEx`), which unwinds inner frames and ends in `host_try_land`
+/// (jumping back to the anchor). `host_try_enter` then restores the snapshot
+/// and pops the `EH_HOST_FRAME`, leaving all TLS heads intact.
+namespace x86_eh
+
+/// Field offsets and total size of a 16-byte-aligned `HostTryFrame` raw record.
+/// `EhHostFrame` (whose first field is `EhLink`) sits at offset `0`.
+pub const HOST_TRY_OFF_FRAME: u64 = 0x00
+pub const HOST_TRY_OFF_ANCHOR: u64 = 0x30
+pub const HOST_TRY_OFF_SNAP: u64 = 0x100
+pub const HOST_TRY_OFF_CODE: u64 = 0x200
+pub const HOST_TRY_OFF_CAUGHT_FLAG: u64 = 0x204
+pub const HOST_TRY_OFF_CLAIM_FN: u64 = 0x208
+pub const HOST_TRY_OFF_CLAIM_CTX: u64 = 0x210
+pub const HOST_TRY_OFF_UNWIND_FN: u64 = 0x218
+pub const HOST_TRY_OFF_NOTE0: u64 = 0x220
+pub const HOST_TRY_OFF_NOTE1: u64 = 0x228
+pub const HOST_TRY_OFF_CAUGHT_REC: u64 = 0x230
+pub const HOST_TRY_OFF_MATCH_ANY: u64 = 0x2C8
+pub const HOST_TRY_FRAME_SIZE: u64 = 0x2D0
+
+/// Exception captured by a `host_try` boundary during the dispatch phase.
+@derive(Eq)
+pub struct Caught {
+    pub rec: win32_abi_core.ExceptionRecord
+    pub note: [u64; 2]
+}
+
+/// Configuration for a `host_try_enter` boundary.
+///
+/// Callback C-ABI contracts (invoked via `port_guest_mem.GuestMemSys.call_plain`):
+/// - `claim_fn(rec_addr: u64, claim_ctx: u64, out_note_addr: u64) -> u64`:
+///   returns non-zero to claim the exception (after optionally writing two `u64`
+///   words to `out_note_addr`), or `0` to continue searching. `0` claims every
+///   matching exception with `note = [0, 0]`.
+/// - `unwind_fn(target_frame: u64, target_ip: u64, rec_addr: u64, ret_val: u64, ctx_addr: u64, history: u64) -> u64`:
+///   mirrors `RtlUnwindEx`; expected to unwind inner frames and jump via
+///   `host_try_land(target_frame)`. When `0` (or if it returns), the handler
+///   clears `caught_flag` and honestly returns `EXCEPTION_CONTINUE_SEARCH_DISP`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostTryConfig {
+    pub code: u32 = win32_abi_core.CXX_EXCEPTION
+    pub match_any: bool = false
+    pub claim_fn: u64 = 0
+    pub claim_ctx: u64 = 0
+    pub unwind_fn: u64 = 0
+    pub pc: u64 = 0
+}
+
+pub fn HostTryConfig.for_cxx(unwind_fn: u64) -> HostTryConfig {
+    HostTryConfig {
+        code: win32_abi_core.CXX_EXCEPTION
+        match_any: false
+        claim_fn: 0
+        claim_ctx: 0
+        unwind_fn
+        pc: 0
+    }
+}
+
+pub fn HostTryConfig.for_code(code: u32, unwind_fn: u64) -> HostTryConfig {
+    HostTryConfig {
+        code
+        match_any: false
+        claim_fn: 0
+        claim_ctx: 0
+        unwind_fn
+        pc: 0
+    }
+}
+
+/// Outcome of `host_try_enter`.
+@derive(Eq)
+pub enum HostTryOutcome {
+    /// Body returned normally without catching an exception.
+    Returned
+    /// Body exited via a claimed exception unwound to this boundary.
+    Caught(Caught)
+}
+
+/// Pure dispatch decision returned by `host_try_eval_dispatch`.
+@derive(Eq)
+pub enum HostTryDispatch {
+    ContinueSearch
+    Claimed { target_frame: u64, caught: Caught }
+}
+
+/// C-ABI language handler registered in `HostTryFrame.frame.handler`.
+@c_fn("aspf_eh_host_try_handler")
+priv fn host_try_handler_cb(
+    rec_addr: u64,
+    frame: u64,
+    ctx_addr: u64,
+    _dc_addr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cont = win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP.to_u64()
+    if rec_addr == 0 || frame == 0 {
+        return cont
+    }
+    let .Ok(rec) = try read_exception_record_raw(rec_addr) else {
+        return cont
+    }
+    let unw_flags = win32_abi_core.EXCEPTION_UNWINDING | win32_abi_core.EXCEPTION_EXIT_UNWIND
+    if (rec.flags & unw_flags) != 0 {
+        return cont
+    }
+    let match_any = port_guest_mem.GuestMemSys.rd_u32(frame + HOST_TRY_OFF_MATCH_ANY)
+    let want_code = port_guest_mem.GuestMemSys.rd_u32(frame + HOST_TRY_OFF_CODE)
+    if match_any == 0 && rec.code != want_code {
+        return cont
+    }
+    let note_addr = frame + HOST_TRY_OFF_NOTE0
+    port_guest_mem.GuestMemSys.wr_u64(note_addr, 0)
+    port_guest_mem.GuestMemSys.wr_u64(note_addr + 8, 0)
+    let claim_fn = port_guest_mem.GuestMemSys.rd_u64(frame + HOST_TRY_OFF_CLAIM_FN)
+    if claim_fn != 0 {
+        let claim_ctx = port_guest_mem.GuestMemSys.rd_u64(frame + HOST_TRY_OFF_CLAIM_CTX)
+        let cf = port_guest_mem.CallFrame.zero()
+        cf.gpr[0] = rec_addr
+        cf.gpr[1] = claim_ctx
+        cf.gpr[2] = note_addr
+        port_guest_mem.GuestMemSys.call_plain(claim_fn, mut cf, 0)
+        if cf.gpr[0] == 0 {
+            return cont
+        }
+    }
+    let .Ok(_) = try write_exception_record_raw(frame + HOST_TRY_OFF_CAUGHT_REC, rec) else {
+        return cont
+    }
+    port_guest_mem.GuestMemSys.wr_u32(frame + HOST_TRY_OFF_CAUGHT_FLAG, 1u32)
+
+    let unwind_fn = port_guest_mem.GuestMemSys.rd_u64(frame + HOST_TRY_OFF_UNWIND_FN)
+    if unwind_fn != 0 {
+        let ucf = port_guest_mem.CallFrame.zero()
+        ucf.gpr[0] = frame
+        ucf.gpr[1] = 0
+        ucf.gpr[2] = rec_addr
+        ucf.gpr[3] = 0
+        ucf.gpr[4] = ctx_addr
+        ucf.gpr[5] = 0
+        port_guest_mem.GuestMemSys.call_plain(unwind_fn, mut ucf, 0)
+    }
+    // Missing unwind hook or an unwind hook that returned instead of landing:
+    // do not leave a stale caught record behind.
+    port_guest_mem.GuestMemSys.wr_u32(frame + HOST_TRY_OFF_CAUGHT_FLAG, 0u32)
+    cont
+}
+
+/// C-ABI landing callback registered in `HostTryFrame.frame.land`.
+@c_fn("aspf_eh_host_try_land")
+priv fn host_try_land_cb(rec_addr: u64, _ctx_addr: u64) needs { port_guest_mem.GuestMemSys } {
+    if rec_addr == 0 || (rec_addr & 15) != 0 {
+        return
+    }
+    port_guest_mem.GuestMemSys.anchor_jump(rec_addr + HOST_TRY_OFF_ANCHOR, 1)
+}
+
+/// Symbol table anchoring `x86_eh`'s internal `@c_fn` callbacks so callers can
+/// wire `HostTryFrame` and obtain their addresses without dead-stripping.
+pub shareable extern service EhCallbackSyms {
+    @c_symbol("aspf_eh_host_try_handler") fn host_try_handler() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>
+    @c_symbol("aspf_eh_host_try_land") fn host_try_land() -> std.ffi.CFn<fn(u64, u64) -> ()>
+}
+
+/// Return the raw address of `x86_eh`'s `HostTryFrame` language handler.
+pub fn host_try_handler_addr() -> u64 needs { EhCallbackSyms } {
+    EhCallbackSyms.host_try_handler().raw()
+}
+
+/// Return the raw address of `x86_eh`'s `HostTryFrame` landing callback.
+pub fn host_try_land_addr() -> u64 needs { EhCallbackSyms } {
+    EhCallbackSyms.host_try_land().raw()
+}
+
+/// Return the 16-byte-aligned address of the embedded `AnchorNode` inside `frame_addr`.
+pub fn host_try_anchor_addr(frame_addr: u64) -> u64 fails { EhError } {
+    require_aligned(frame_addr, ANCHOR_ALIGN)?
+    add_u64(frame_addr, HOST_TRY_OFF_ANCHOR)?
+}
+
+/// Record `rec` + `note` on `frame_addr` and jump directly to its anchor.
+/// Intended for unwinder landing paths once all inner frames have been unwound.
+pub fn host_try_land_with(
+    frame_addr: u64,
+    rec: win32_abi_core.ExceptionRecord,
+    note: [u64; 2],
+) needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_aligned(frame_addr, ANCHOR_ALIGN)?
+    let _ = add_u64(frame_addr, HOST_TRY_FRAME_SIZE)?
+    port_guest_mem.GuestMemSys.wr_u64(frame_addr + HOST_TRY_OFF_NOTE0, note[0])
+    port_guest_mem.GuestMemSys.wr_u64(frame_addr + HOST_TRY_OFF_NOTE1, note[1])
+    write_exception_record_raw(frame_addr + HOST_TRY_OFF_CAUGHT_REC, rec)?
+    port_guest_mem.GuestMemSys.wr_u32(frame_addr + HOST_TRY_OFF_CAUGHT_FLAG, 1u32)
+    anchor_jump(frame_addr + HOST_TRY_OFF_ANCHOR, 1)?
+}
+
+/// Jump to the live anchor of `frame_addr` (after its `Caught` record has been
+/// written by the handler or `host_try_eval_dispatch`).
+pub fn host_try_land(frame_addr: u64) needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_aligned(frame_addr, ANCHOR_ALIGN)?
+    let _ = add_u64(frame_addr, HOST_TRY_FRAME_SIZE)?
+    anchor_jump(frame_addr + HOST_TRY_OFF_ANCHOR, 1)?
+}
+
+/// Evaluate the dispatch-phase predicate for `frame_addr` using a Blood closure
+/// `claim` (no indirect C call required). When claimed, populates `frame_addr`'s
+/// `Caught` payload and returns `HostTryDispatch.Claimed` so the caller can run
+/// its unwinder and finish with `host_try_land(frame_addr)`.
+pub fn host_try_eval_dispatch(
+    frame_addr: u64,
+    rec: win32_abi_core.ExceptionRecord,
+    claim: win32_abi_core.ExceptionRecord -> Option<[u64; 2]>,
+) -> HostTryDispatch needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_aligned(frame_addr, ANCHOR_ALIGN)?
+    let _ = add_u64(frame_addr, HOST_TRY_FRAME_SIZE)?
+    let unw_flags = win32_abi_core.EXCEPTION_UNWINDING | win32_abi_core.EXCEPTION_EXIT_UNWIND
+    if (rec.flags & unw_flags) != 0 {
+        return .ContinueSearch
+    }
+    let match_any = port_guest_mem.GuestMemSys.rd_u32(frame_addr + HOST_TRY_OFF_MATCH_ANY)
+    let want_code = port_guest_mem.GuestMemSys.rd_u32(frame_addr + HOST_TRY_OFF_CODE)
+    if match_any == 0 && rec.code != want_code {
+        return .ContinueSearch
+    }
+    let .Some(note) = claim(rec) else {
+        return .ContinueSearch
+    }
+    port_guest_mem.GuestMemSys.wr_u64(frame_addr + HOST_TRY_OFF_NOTE0, note[0])
+    port_guest_mem.GuestMemSys.wr_u64(frame_addr + HOST_TRY_OFF_NOTE1, note[1])
+    write_exception_record_raw(frame_addr + HOST_TRY_OFF_CAUGHT_REC, rec)?
+    port_guest_mem.GuestMemSys.wr_u32(frame_addr + HOST_TRY_OFF_CAUGHT_FLAG, 1u32)
+    .Claimed {
+        target_frame: frame_addr
+        caught: Caught { rec: clone_exception_record(rec), note }
+    }
+}
+
+/// Run `body(body_arg)` inside a `host_try` boundary backed by the caller's
+/// 16-byte-aligned `HOST_TRY_FRAME_SIZE`-byte buffer at `frame_addr`.
+pub fn host_try_enter(
+    frame_addr: u64,
+    config: HostTryConfig,
+    body: std.ffi.CFn<fn(u64) -> ()>,
+    body_arg: u64,
+) -> HostTryOutcome needs { port_guest_mem.GuestMemSys, EhCallbackSyms, CallCtxState } fails { EhError } {
+    require_aligned(frame_addr, ANCHOR_ALIGN)?
+    let _ = add_u64(frame_addr, HOST_TRY_FRAME_SIZE)?
+    if body.is_null() {
+        fail .InvalidArgument
+    }
+    port_guest_mem.GuestMemSys.zero(frame_addr, HOST_TRY_FRAME_SIZE)
+    let hf = EhHostFrame {
+        link: win32_abi_core.EhLink { next: 0, kind: win32_abi_core.EH_HOST_FRAME, flags: 0 }
+        handler: host_try_handler_addr()
+        data: frame_addr
+        land: host_try_land_addr()
+        pc: config.pc
+    }
+    eh_write_host_frame(frame_addr, hf)?
+    port_guest_mem.GuestMemSys.wr_u32(frame_addr + HOST_TRY_OFF_CODE, config.code)
+    port_guest_mem.GuestMemSys.wr_u32(frame_addr + HOST_TRY_OFF_CAUGHT_FLAG, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(frame_addr + HOST_TRY_OFF_CLAIM_FN, config.claim_fn)
+    port_guest_mem.GuestMemSys.wr_u64(frame_addr + HOST_TRY_OFF_CLAIM_CTX, config.claim_ctx)
+    port_guest_mem.GuestMemSys.wr_u64(frame_addr + HOST_TRY_OFF_UNWIND_FN, config.unwind_fn)
+    port_guest_mem.GuestMemSys.wr_u32(
+        frame_addr + HOST_TRY_OFF_MATCH_ANY,
+        if config.match_any { 1u32 } else { 0u32 },
+    )
+
+    eh_push(frame_addr)?
+    // Snapshot AFTER pushing `frame_addr` so a landing restores `frame_addr`
+    // as the innermost record, then `eh_pop(frame_addr)` below unlinks it.
+    let snap = Snapshot.take()
+    snap.write_raw(frame_addr + HOST_TRY_OFF_SNAP)?
+
+    let landed = anchor_enter_chained(frame_addr + HOST_TRY_OFF_ANCHOR, body, body_arg)?
+    if landed == 0 {
+        let _ = eh_pop(frame_addr)?
+        return .Returned
+    }
+    let saved = Snapshot.read_raw(frame_addr + HOST_TRY_OFF_SNAP)?
+    saved.restore()
+    let _ = eh_pop(frame_addr)?
+    let flag = port_guest_mem.GuestMemSys.rd_u32(frame_addr + HOST_TRY_OFF_CAUGHT_FLAG)
+    if flag == 0 {
+        fail .LandedWithoutException { value: landed }
+    }
+    let rec = read_exception_record_raw(frame_addr + HOST_TRY_OFF_CAUGHT_REC)?
+    let note0 = port_guest_mem.GuestMemSys.rd_u64(frame_addr + HOST_TRY_OFF_NOTE0)
+    let note1 = port_guest_mem.GuestMemSys.rd_u64(frame_addr + HOST_TRY_OFF_NOTE1)
+    .Caught(Caught { rec: move rec, note: [note0, note1] })
+}
+
+/// Convenience wrapper over `host_try_enter` for callers that do not need a
+/// custom `CallCtxState` layer (wires `CallCtxState.Noop` and still restores
+/// `TLS_SLOT_EH_CHAIN`, `TLS_SLOT_ANCHOR_HEAD`, and `TLS_SLOT_FH4_STATE_OVERRIDE`).
+pub fn host_try_enter_tls(
+    frame_addr: u64,
+    config: HostTryConfig,
+    body: std.ffi.CFn<fn(u64) -> ()>,
+    body_arg: u64,
+) -> HostTryOutcome needs { port_guest_mem.GuestMemSys, EhCallbackSyms } fails { EhError } {
+    provide { CallCtxState.Noop } {
+        host_try_enter(frame_addr, config, body, body_arg)?
+    }
+}
+
+/// Convenience wrapper catching MSVC `CXX_EXCEPTION` (`0xE06D_7363`).
+pub fn host_try_catch_cxx(
+    frame_addr: u64,
+    unwind_fn: u64,
+    body: std.ffi.CFn<fn(u64) -> ()>,
+    body_arg: u64,
+) -> HostTryOutcome needs { port_guest_mem.GuestMemSys, EhCallbackSyms, CallCtxState } fails { EhError } {
+    host_try_enter(frame_addr, HostTryConfig.for_cxx(unwind_fn), body, body_arg)?
+}
+
+/// Convenience wrapper catching a specific Win32/NT exception `code`.
+pub fn host_try_catch_code(
+    frame_addr: u64,
+    code: u32,
+    unwind_fn: u64,
+    body: std.ffi.CFn<fn(u64) -> ()>,
+    body_arg: u64,
+) -> HostTryOutcome needs { port_guest_mem.GuestMemSys, EhCallbackSyms, CallCtxState } fails { EhError } {
+    host_try_enter(frame_addr, HostTryConfig.for_code(code, unwind_fn), body, body_arg)?
+}

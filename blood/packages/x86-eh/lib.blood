@@ -1,0 +1,614 @@
+/// Win64 SEH/FH4 unwind runtime, per-thread EH record chain, host anchors,
+/// dynamic function table registry, and host-side exception catch boundary.
+///
+/// # Reserved `port_guest_mem` Fast TLS Slots (`0..31`)
+///
+/// `port_guest_mem` provides 32 zero-initialized `_Thread_local` `u64` slots
+/// per OS thread (`port_guest_mem.TLS_FAST_SLOTS`). `x86_eh` reserves slots
+/// `8`, `9`, and `10` so `win32_rt_base` and `x86_exec` do not collide:
+///
+/// - Slots `0..7`: reserved for `win32_rt_base` / `x86_exec` (TEB, CPU,
+///   CallCtx, `last_error`, etc.).
+/// - Slot `8` (`TLS_SLOT_EH_CHAIN`): head VA (`0` = empty) of this thread's
+///   intrusive `win32_abi_core.EhLink` record chain.
+/// - Slot `9` (`TLS_SLOT_ANCHOR_HEAD`): head VA (`0` = empty) of this thread's
+///   active `AnchorNode` stack (pushed on `anchor_enter_chained`, restored on
+///   both normal return and non-local `anchor_jump`).
+/// - Slot `10` (`TLS_SLOT_FH4_STATE_OVERRIDE`): per-thread MSVC FH4 catch-frame
+///   state override (`0` = none / `-2`; otherwise `(state.to_i64() + 2).to_u64()`,
+///   so state `-1` encodes as `1`, state `0` as `2`, etc.).
+/// - Slots `11..31`: unreserved by `x86_eh`.
+namespace x86_eh
+
+/// ABI contract version for `x86_eh`.
+pub const ABI_VERSION: u32 = 1
+
+/// Return `ABI_VERSION` (also roots `--emit staticlib` / `--emit cdylib` builds).
+@export("aspf_eh_abi_version")
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Fast TLS slot (`port_guest_mem`) holding the head VA (`0` = empty) of this
+/// thread's intrusive `EhLink` record chain (`CallCtx::eh_top`).
+pub const TLS_SLOT_EH_CHAIN: u32 = 8
+
+/// Fast TLS slot (`port_guest_mem`) holding the head VA (`0` = empty) of this
+/// thread's active `AnchorNode` chain.
+pub const TLS_SLOT_ANCHOR_HEAD: u32 = 9
+
+/// Fast TLS slot (`port_guest_mem`) holding the per-thread MSVC FH4 state
+/// override (`0` = none / `-2`; otherwise `state + 2` stored as `u64`).
+pub const TLS_SLOT_FH4_STATE_OVERRIDE: u32 = 10
+
+/// Byte size of a Win64 `RUNTIME_FUNCTION` entry (`begin_rva`, `end_rva`, `unwind_rva`).
+pub const RUNTIME_FUNCTION_SIZE: u64 = 12
+
+/// Hard upper bound on intrusive EH / anchor chain walks to stop corrupt cycles.
+pub const MAX_CHAIN_DEPTH: u64 = 100_000
+
+/// Errors returned by `x86_eh` parsing, unwinding, anchor, and dispatch routines.
+@derive(Copy, Eq, Show)
+pub enum EhError {
+    NullAddress
+    InvalidAlignment
+    InvalidArgument
+    UnexpectedEof
+    OutOfBounds
+    Overflow
+    MemoryReadFailed { addr: u64 }
+    UnsupportedUnwindVersion { version: u8 }
+    UnknownUnwindOpcode { opcode: u8 }
+    InvalidUnwindCode
+    UnwindChainTooDeep
+    InvalidEpilog
+    InvalidScopeTable
+    InvalidFh4HandlerHeader { header: u8 }
+    InvalidFh4UnwindLink { state: i32 }
+    Fh4StateOutOfRange { state: i32 }
+    NoActiveAnchor
+    NotInCallout
+    LandedWithoutException { value: u64 }
+    GuestDispatchUnavailable
+    GuestDispatchFailed { code: u64 }
+    MissingUnwindHook
+    InvalidRecordKind { kind: u32 }
+    OpaqueFrame
+    EndOfChain
+    ChainCycle
+    MissingFunctionEntry { pc: u64 }
+    Mem(port_guest_mem.MemError)
+}
+
+/// Callback/dispatch hook for invoking guest x86-64 filters, `__finally`
+/// termination handlers, FH4 destructors, catch funclets, and function-table
+/// callbacks without depending on `x86_exec` (`x86_exec` depends on `x86_eh`).
+pub service GuestDispatch default GuestDispatch.Unavailable {
+    /// Invoke a guest x86-64 routine at `target_va` using Win64 integer args
+    /// `(rcx, rdx, r8, r9)` and return `rax`.
+    fn call_guest4(target_va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64) -> u64 fails { EhError }
+
+    /// Return `true` iff `addr` is a validated executable guest callback target
+    /// (mapped guest PE executable section or committed executable guest VM).
+    fn is_executable_guest(addr: u64) -> bool
+}
+
+/// Fail-closed `GuestDispatch` layer used when no x86-64 translator/interpreter
+/// is wired into the current context.
+pub layer GuestDispatch.Unavailable: GuestDispatch {
+    fn call_guest4(_target_va: u64, _rcx: u64, _rdx: u64, _r8: u64, _r9: u64) -> u64 fails { EhError } {
+        fail .GuestDispatchUnavailable
+    }
+
+    fn is_executable_guest(_addr: u64) -> bool {
+        false
+    }
+}
+
+/// Per-thread `CallCtx` and emulator-state snapshot payload managed outside
+/// `x86_eh` (for example by `x86_exec`).
+@derive(Eq)
+pub struct CallCtxSnapshot {
+    pub xmm_in: [port_guest_mem.U128; 4]
+    pub xmm_out: port_guest_mem.U128
+    pub xmm_out_set: bool
+    pub xmm_in_set: bool
+    pub rax_in: u64
+    pub incoming_rsp_lo: u64
+    pub incoming_rsp_hi: u64
+    pub outgoing_rsp_lo: u64
+    pub outgoing_rsp_hi: u64
+    pub ls_top: u64
+    pub ls_lo: u64
+    pub ls_anchor: u64
+    pub cur_cpu: u64
+    pub emu_sp: u64
+}
+
+pub fn CallCtxSnapshot.zeroed() -> CallCtxSnapshot {
+    CallCtxSnapshot {
+        xmm_in: [port_guest_mem.U128.zero(); 4]
+        xmm_out: port_guest_mem.U128.zero()
+        xmm_out_set: false
+        xmm_in_set: false
+        rax_in: 0
+        incoming_rsp_lo: 0
+        incoming_rsp_hi: 0
+        outgoing_rsp_lo: 0
+        outgoing_rsp_hi: 0
+        ls_top: 0
+        ls_lo: 0
+        ls_anchor: 0
+        cur_cpu: 0
+        emu_sp: 0
+    }
+}
+
+/// Hook service exposing the calling thread's mutable `CallCtx`, lifted-stack
+/// arena top/zeroing, and innermost emulator CPU/SP to `Snapshot.take` and
+/// `Snapshot.restore`.
+pub service CallCtxState default CallCtxState.Noop {
+    /// Ensure the lifted-stack arena is warmed (if applicable) and return the
+    /// thread's current `CallCtxSnapshot` fields.
+    fn capture() -> CallCtxSnapshot
+
+    /// Return the thread's current lifted-stack arena top (`0` if unused).
+    fn current_ls_top() -> u64
+
+    /// Zero `[base, base + len)` of the abandoned lifted-stack arena before
+    /// restoring `ls_top`.
+    fn zero_lstack(base: u64, len: u64)
+
+    /// Restore all `CallCtx` and emulator-state fields from `snap`.
+    fn restore(snap: CallCtxSnapshot)
+}
+
+/// Stateless `CallCtxState` layer for standalone callers and tests that only
+/// use `x86_eh`'s TLS slots (`eh_top`, `anchor_top`, `fh4_state_override`).
+pub layer CallCtxState.Noop: CallCtxState {
+    fn capture() -> CallCtxSnapshot {
+        CallCtxSnapshot.zeroed()
+    }
+
+    fn current_ls_top() -> u64 {
+        0
+    }
+
+    fn zero_lstack(_base: u64, _len: u64) {}
+
+    fn restore(_snap: CallCtxSnapshot) {}
+}
+
+/// Zero an abandoned lifted-stack range in raw memory via `port_guest_mem`.
+pub fn zero_lstack_raw(base: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if base == 0 || len == 0 {
+        return
+    }
+    port_guest_mem.GuestMemSys.zero(base, len)
+}
+
+/// Hook service decoupling `chain.blood` and `emu_eh.blood` from `x86_exec`'s
+/// concrete `Cpu` layout, lifted-frame metadata, instruction decoder, and
+/// auxiliary stack arenas.
+pub service ChainHooks default ChainHooks.Default {
+    /// Decode frame metadata for an `EH_LIFTED` record at `rec_addr`.
+    fn lifted_info(rec_addr: u64) -> Option<win32_abi_core.LiftedInfo>
+
+    /// Read the calling guest frame's `Context` from the emulator `Cpu` at `cpu_addr`.
+    fn read_cpu_callout(cpu_addr: u64) -> Option<win32_abi_core.Context>
+
+    /// End VA of the guest instruction starting at `va` (`va + 1` on decode failure).
+    fn insn_end(va: u64) -> u64
+
+    /// Return `true` iff `frame` falls inside a thread-owned auxiliary stack
+    /// outside the TEB stack (emulator stack, lifted-stack arena, big-frame arena).
+    fn frame_ok(frame: u64) -> bool
+
+    /// Short human-readable description of an `EH_LIFTED` record for diagnostics.
+    fn describe_lifted(rec_addr: u64) -> str
+}
+
+/// Default `ChainHooks` layer when no emulator or lifted-frame runtime is wired.
+pub layer ChainHooks.Default: ChainHooks {
+    fn lifted_info(_rec_addr: u64) -> Option<win32_abi_core.LiftedInfo> {
+        .None
+    }
+
+    fn read_cpu_callout(_cpu_addr: u64) -> Option<win32_abi_core.Context> {
+        .None
+    }
+
+    fn insn_end(va: u64) -> u64 {
+        std.u64.wrapping_add(va, 1)
+    }
+
+    fn frame_ok(_frame: u64) -> bool {
+        false
+    }
+
+    fn describe_lifted(rec_addr: u64) -> str {
+        let hex = win32_abi_core.format_hex_u64(rec_addr)
+        "lifted frame at $hex"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal arithmetic & byte-conversion helpers
+// ---------------------------------------------------------------------------
+
+priv fn map_bytes_err(err: port_bytes.BytesError) -> EhError {
+    match err {
+        .UnexpectedEof => .UnexpectedEof
+        .OutOfBounds => .OutOfBounds
+        .Overflow => .Overflow
+        .InvalidAlignment => .InvalidAlignment
+        .InvalidUtf8 | .InvalidUtf16 | .InvalidGuid => .InvalidArgument
+    }
+}
+
+priv fn add_u64(a: u64, b: u64) -> u64 fails { EhError } {
+    try { std.u64.checked_add(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn sub_u64(a: u64, b: u64) -> u64 fails { EhError } {
+    try { std.u64.checked_sub(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn mul_u64(a: u64, b: u64) -> u64 fails { EhError } {
+    try { std.u64.checked_mul(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn add_signed_i32(base: u64, disp: i32) -> u64 {
+    std.u64.wrapping_add(base, disp.to_i64().cast_unsigned())
+}
+
+priv fn add_signed_i8(base: u64, disp: i8) -> u64 {
+    std.u64.wrapping_add(base, disp.to_i64().cast_unsigned())
+}
+
+priv fn require_non_null(addr: u64) fails { EhError } {
+    if addr == 0 {
+        fail .NullAddress
+    }
+}
+
+priv fn require_aligned(addr: u64, align: u64) fails { EhError } {
+    require_non_null(addr)?
+    if !port_bytes.is_aligned_u64(addr, align) {
+        fail .InvalidAlignment
+    }
+}
+
+priv fn raw_read_bytes(addr: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = dst.len()
+    if n == 0 {
+        return true
+    }
+    if addr == 0 {
+        return false
+    }
+    let .Ok(_) = try std.u64.checked_add(addr, n) else {
+        return false
+    }
+    port_guest_mem.GuestMemSys.read_into(addr, mut dst, n)
+    true
+}
+
+priv fn read_u8_with(addr: u64, read_mem: (u64, mut [u8]) -> bool) -> u8 fails { EhError } {
+    let buf: [u8; 1] = [0u8; 1]
+    if !read_mem(addr, mut buf) {
+        fail .MemoryReadFailed { addr }
+    }
+    buf[0]
+}
+
+priv fn read_i8_with(addr: u64, read_mem: (u64, mut [u8]) -> bool) -> i8 fails { EhError } {
+    read_u8_with(addr, read_mem)?.to_i8()
+}
+
+priv fn read_u16_with(addr: u64, read_mem: (u64, mut [u8]) -> bool) -> u16 fails { EhError } {
+    let buf: [u8; 2] = [0u8; 2]
+    if !read_mem(addr, mut buf) {
+        fail .MemoryReadFailed { addr }
+    }
+    std.bytes.load_u16_le(buf, 0)
+}
+
+priv fn read_u32_with(addr: u64, read_mem: (u64, mut [u8]) -> bool) -> u32 fails { EhError } {
+    let buf: [u8; 4] = [0u8; 4]
+    if !read_mem(addr, mut buf) {
+        fail .MemoryReadFailed { addr }
+    }
+    std.bytes.load_u32_le(buf, 0)
+}
+
+priv fn read_i32_with(addr: u64, read_mem: (u64, mut [u8]) -> bool) -> i32 fails { EhError } {
+    read_u32_with(addr, read_mem)?.cast_signed()
+}
+
+priv fn read_u64_with(addr: u64, read_mem: (u64, mut [u8]) -> bool) -> u64 fails { EhError } {
+    let buf: [u8; 8] = [0u8; 8]
+    if !read_mem(addr, mut buf) {
+        fail .MemoryReadFailed { addr }
+    }
+    std.bytes.load_u64_le(buf, 0)
+}
+
+priv fn read_m128a_with(
+    addr: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> win32_abi_core.M128A fails { EhError } {
+    let buf: [u8; 16] = [0u8; 16]
+    if !read_mem(addr, mut buf) {
+        fail .MemoryReadFailed { addr }
+    }
+    win32_abi_core.M128A {
+        low: std.bytes.load_u64_le(buf, 0)
+        high: std.bytes.load_u64_le(buf, 8)
+    }
+}
+
+priv fn read_slice_u32_le(data: [u8], offset: u64) -> u32 fails { EhError } {
+    try { port_bytes.read_u32_le(data, offset)? } catch { e => fail map_bytes_err(e) }
+}
+
+priv fn read_slice_u16_le(data: [u8], offset: u64) -> u16 fails { EhError } {
+    try { port_bytes.read_u16_le(data, offset)? } catch { e => fail map_bytes_err(e) }
+}
+
+priv fn read_slice_u8(data: [u8], offset: u64) -> u8 fails { EhError } {
+    try { port_bytes.read_u8(data, offset)? } catch { e => fail map_bytes_err(e) }
+}
+
+// ---------------------------------------------------------------------------
+// Public cloning & unaligned-safe Win64 ABI serialization helpers
+// ---------------------------------------------------------------------------
+
+/// Contiguous read-only byte span mapped at virtual address `base`.
+@derive(Copy)
+pub struct MappedSpan {
+    pub base: u64
+    pub data: [u8]
+}
+
+/// Copy `dst.len()` bytes starting at `addr` from the first `MappedSpan` in
+/// `spans` that covers the entire range `[addr, addr + dst.len())`.
+pub fn read_from_spans(spans: [MappedSpan], addr: u64, mut dst: [u8]) -> bool {
+    let len = dst.len()
+    if len == 0 {
+        return true
+    }
+    let .Ok(end) = try std.u64.checked_add(addr, len) else {
+        return false
+    }
+    for s in spans {
+        let .Ok(s_end) = try std.u64.checked_add(s.base, s.data.len()) else {
+            continue
+        }
+        if addr >= s.base && end <= s_end {
+            let off = addr - s.base
+            for i in 0u64..len {
+                dst[i] = s.data[off + i]
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Zero-allocation field-by-field copy of a `win32_abi_core.Context`.
+pub fn clone_context(c: win32_abi_core.Context) -> win32_abi_core.Context {
+    win32_abi_core.Context {
+        p_home: c.p_home
+        context_flags: c.context_flags
+        mx_csr: c.mx_csr
+        seg_cs: c.seg_cs
+        seg_ds: c.seg_ds
+        seg_es: c.seg_es
+        seg_fs: c.seg_fs
+        seg_gs: c.seg_gs
+        seg_ss: c.seg_ss
+        eflags: c.eflags
+        dr: c.dr
+        gpr: c.gpr
+        rip: c.rip
+        flt_save: c.flt_save
+        vector_register: c.vector_register
+        vector_control: c.vector_control
+        debug_control: c.debug_control
+        last_branch_to_rip: c.last_branch_to_rip
+        last_branch_from_rip: c.last_branch_from_rip
+        last_exception_to_rip: c.last_exception_to_rip
+        last_exception_from_rip: c.last_exception_from_rip
+    }
+}
+
+/// Zero-allocation field-by-field copy of a `win32_abi_core.ExceptionRecord`.
+pub fn clone_exception_record(r: win32_abi_core.ExceptionRecord) -> win32_abi_core.ExceptionRecord {
+    win32_abi_core.ExceptionRecord {
+        code: r.code
+        flags: r.flags
+        record: r.record
+        address: r.address
+        number_parameters: r.number_parameters
+        reserved: r.reserved
+        information: r.information
+    }
+}
+
+/// Zero-allocation field-by-field copy of a `CallCtxSnapshot`.
+pub fn clone_callctx_snapshot(s: CallCtxSnapshot) -> CallCtxSnapshot {
+    CallCtxSnapshot {
+        xmm_in: s.xmm_in
+        xmm_out: s.xmm_out
+        xmm_out_set: s.xmm_out_set
+        xmm_in_set: s.xmm_in_set
+        rax_in: s.rax_in
+        incoming_rsp_lo: s.incoming_rsp_lo
+        incoming_rsp_hi: s.incoming_rsp_hi
+        outgoing_rsp_lo: s.outgoing_rsp_lo
+        outgoing_rsp_hi: s.outgoing_rsp_hi
+        ls_top: s.ls_top
+        ls_lo: s.ls_lo
+        ls_anchor: s.ls_anchor
+        cur_cpu: s.cur_cpu
+        emu_sp: s.emu_sp
+    }
+}
+
+/// Deserialize a 12-byte Win64 `RUNTIME_FUNCTION` from `data[offset..offset + 12]`.
+pub fn read_runtime_function_le(data: [u8], offset: u64) -> pe_image.RuntimeFunction fails { EhError } {
+    try {
+        let _ = port_bytes.checked_range(offset, RUNTIME_FUNCTION_SIZE, data.len())?
+        pe_image.RuntimeFunction {
+            begin_rva: port_bytes.read_u32_le(data, offset)?
+            end_rva: port_bytes.read_u32_le(data, offset + 4)?
+            unwind_rva: port_bytes.read_u32_le(data, offset + 8)?
+        }
+    } catch {
+        e => fail map_bytes_err(e)
+    }
+}
+
+/// Read a 12-byte Win64 `RUNTIME_FUNCTION` through a caller-supplied reader.
+pub fn read_runtime_function_with(
+    addr: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> pe_image.RuntimeFunction fails { EhError } {
+    let buf: [u8; 12] = [0u8; 12]
+    if !read_mem(addr, mut buf) {
+        fail .MemoryReadFailed { addr }
+    }
+    read_runtime_function_le(buf, 0)?
+}
+
+/// Read a 12-byte Win64 `RUNTIME_FUNCTION` from raw guest memory (unaligned-safe).
+pub fn read_runtime_function_raw(
+    addr: u64,
+) -> pe_image.RuntimeFunction needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(addr)?
+    let _ = add_u64(addr, RUNTIME_FUNCTION_SIZE)?
+    pe_image.RuntimeFunction {
+        begin_rva: port_guest_mem.GuestMemSys.rd_u32(addr)
+        end_rva: port_guest_mem.GuestMemSys.rd_u32(addr + 4)
+        unwind_rva: port_guest_mem.GuestMemSys.rd_u32(addr + 8)
+    }
+}
+
+/// Deserialize a Win64 `DISPATCHER_CONTEXT` (`0x50` bytes) from `data[offset..]`.
+pub fn read_dispatcher_context_le(
+    data: [u8],
+    offset: u64,
+) -> win32_abi_core.DispatcherContext fails { EhError } {
+    try {
+        let _ = port_bytes.checked_range(offset, win32_abi_core.DISPATCHER_CONTEXT_SIZE, data.len())?
+        win32_abi_core.DispatcherContext {
+            control_pc: port_bytes.read_u64_le(data, offset + 0x00)?
+            image_base: port_bytes.read_u64_le(data, offset + 0x08)?
+            function_entry: port_bytes.read_u64_le(data, offset + 0x10)?
+            establisher_frame: port_bytes.read_u64_le(data, offset + 0x18)?
+            target_ip: port_bytes.read_u64_le(data, offset + 0x20)?
+            context_record: port_bytes.read_u64_le(data, offset + 0x28)?
+            language_handler: port_bytes.read_u64_le(data, offset + 0x30)?
+            handler_data: port_bytes.read_u64_le(data, offset + 0x38)?
+            history_table: port_bytes.read_u64_le(data, offset + 0x40)?
+            scope_index: port_bytes.read_u32_le(data, offset + 0x48)?
+            fill0: port_bytes.read_u32_le(data, offset + 0x4C)?
+        }
+    } catch {
+        e => fail map_bytes_err(e)
+    }
+}
+
+/// Serialize a Win64 `DISPATCHER_CONTEXT` (`0x50` bytes) into `dst[offset..]`.
+pub fn write_dispatcher_context_le(
+    dc: win32_abi_core.DispatcherContext,
+    mut dst: [u8],
+    offset: u64,
+) fails { EhError } {
+    try {
+        let _ = port_bytes.checked_range(offset, win32_abi_core.DISPATCHER_CONTEXT_SIZE, dst.len())?
+        port_bytes.write_u64_le(mut dst, offset + 0x00, dc.control_pc)?
+        port_bytes.write_u64_le(mut dst, offset + 0x08, dc.image_base)?
+        port_bytes.write_u64_le(mut dst, offset + 0x10, dc.function_entry)?
+        port_bytes.write_u64_le(mut dst, offset + 0x18, dc.establisher_frame)?
+        port_bytes.write_u64_le(mut dst, offset + 0x20, dc.target_ip)?
+        port_bytes.write_u64_le(mut dst, offset + 0x28, dc.context_record)?
+        port_bytes.write_u64_le(mut dst, offset + 0x30, dc.language_handler)?
+        port_bytes.write_u64_le(mut dst, offset + 0x38, dc.handler_data)?
+        port_bytes.write_u64_le(mut dst, offset + 0x40, dc.history_table)?
+        port_bytes.write_u32_le(mut dst, offset + 0x48, dc.scope_index)?
+        port_bytes.write_u32_le(mut dst, offset + 0x4C, dc.fill0)?
+    } catch {
+        e => fail map_bytes_err(e)
+    }
+}
+
+/// Read a Win64 `CONTEXT` (`0x4D0` bytes) from raw guest memory (unaligned-safe).
+pub fn read_context_raw(
+    addr: u64,
+) -> win32_abi_core.Context needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(addr)?
+    let _ = add_u64(addr, win32_abi_core.CONTEXT_SIZE)?
+    let buf: [u8; 0x4D0] = [0u8; 0x4D0]
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf, win32_abi_core.CONTEXT_SIZE)
+    try { win32_abi_core.Context.read_le(buf, 0)? } catch { e => fail map_bytes_err(e) }
+}
+
+/// Write a Win64 `CONTEXT` (`0x4D0` bytes) into raw guest memory (unaligned-safe).
+pub fn write_context_raw(
+    addr: u64,
+    ctx: win32_abi_core.Context,
+) needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(addr)?
+    let _ = add_u64(addr, win32_abi_core.CONTEXT_SIZE)?
+    let buf: [u8; 0x4D0] = [0u8; 0x4D0]
+    try { ctx.write_le(mut buf, 0)? } catch { e => fail map_bytes_err(e) }
+    port_guest_mem.GuestMemSys.write_from(addr, buf, win32_abi_core.CONTEXT_SIZE)
+}
+
+/// Read a Win64 `EXCEPTION_RECORD` (`0x98` bytes) from raw guest memory (unaligned-safe).
+pub fn read_exception_record_raw(
+    addr: u64,
+) -> win32_abi_core.ExceptionRecord needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(addr)?
+    let _ = add_u64(addr, win32_abi_core.EXCEPTION_RECORD_SIZE)?
+    let buf: [u8; 0x98] = [0u8; 0x98]
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf, win32_abi_core.EXCEPTION_RECORD_SIZE)
+    try { win32_abi_core.ExceptionRecord.read_le(buf, 0)? } catch { e => fail map_bytes_err(e) }
+}
+
+/// Write a Win64 `EXCEPTION_RECORD` (`0x98` bytes) into raw guest memory (unaligned-safe).
+pub fn write_exception_record_raw(
+    addr: u64,
+    rec: win32_abi_core.ExceptionRecord,
+) needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(addr)?
+    let _ = add_u64(addr, win32_abi_core.EXCEPTION_RECORD_SIZE)?
+    let buf: [u8; 0x98] = [0u8; 0x98]
+    try { rec.write_le(mut buf, 0)? } catch { e => fail map_bytes_err(e) }
+    port_guest_mem.GuestMemSys.write_from(addr, buf, win32_abi_core.EXCEPTION_RECORD_SIZE)
+}
+
+/// Read a Win64 `DISPATCHER_CONTEXT` (`0x50` bytes) from raw guest memory (unaligned-safe).
+pub fn read_dispatcher_context_raw(
+    addr: u64,
+) -> win32_abi_core.DispatcherContext needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(addr)?
+    let _ = add_u64(addr, win32_abi_core.DISPATCHER_CONTEXT_SIZE)?
+    let buf: [u8; 0x50] = [0u8; 0x50]
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf, win32_abi_core.DISPATCHER_CONTEXT_SIZE)
+    read_dispatcher_context_le(buf, 0)?
+}
+
+/// Write a Win64 `DISPATCHER_CONTEXT` (`0x50` bytes) into raw guest memory (unaligned-safe).
+pub fn write_dispatcher_context_raw(
+    addr: u64,
+    dc: win32_abi_core.DispatcherContext,
+) needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    require_non_null(addr)?
+    let _ = add_u64(addr, win32_abi_core.DISPATCHER_CONTEXT_SIZE)?
+    let buf: [u8; 0x50] = [0u8; 0x50]
+    write_dispatcher_context_le(dc, mut buf, 0)?
+    port_guest_mem.GuestMemSys.write_from(addr, buf, win32_abi_core.DISPATCHER_CONTEXT_SIZE)
+}

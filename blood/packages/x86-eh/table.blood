@@ -1,0 +1,393 @@
+/// Dynamic and static Win64 `.pdata` function table registry backing
+/// `RtlAddFunctionTable`, `RtlDeleteFunctionTable`, `RtlAddGrowableFunctionTable`,
+/// `RtlGrowFunctionTable`, `RtlDeleteGrowableFunctionTable`, and
+/// `RtlInstallFunctionTableCallback` (reusing `pe_image.RuntimeFunction` and
+/// `pe_image.find_runtime_function`).
+///
+/// Blood `0.0.19` has no mutable global state; callers own a
+/// `FunctionTableRegistry` (or share it behind `std.sync.Mutex` / `Shared`).
+/// `matching_callbacks` returns an owned snapshot so callers can drop any lock
+/// before invoking callbacks (preserving lock-free reentry).
+namespace x86_eh
+
+/// Result of a function-table lookup.
+@derive(Copy, Eq, Show)
+pub struct FunctionLookup {
+    pub image_base: u64
+    pub entry: pe_image.RuntimeFunction
+    /// Guest VA of the `RUNTIME_FUNCTION` entry (`0` for owned static tables).
+    pub entry_addr: u64
+}
+
+/// Typed callback target for dynamic callback function tables.
+/// Guest registrations (`install_guest_callback`) are strictly distinguished from
+/// internal host registrations (`install_host_callback`).
+@derive(Copy, Eq, Show)
+pub enum CallbackTarget {
+    Guest { va: u64 }
+    Host { token: u64 }
+}
+
+/// Owned, sorted `.pdata` table for a mapped static image.
+@derive(Eq, Show)
+pub struct StaticFunctionTable {
+    pub base: u64
+    pub size: u64
+    pub entries: Vec<pe_image.RuntimeFunction>
+}
+
+/// Dynamically registered guest-memory `RUNTIME_FUNCTION` array.
+@derive(Copy, Eq, Show)
+pub struct RawFunctionTable {
+    pub table_addr: u64
+    pub count: u32
+    pub max_count: u32
+    pub base: u64
+    pub growable: bool
+}
+
+/// Dynamically registered range-callback function table (`table_id & 3 == 3`).
+@derive(Copy, Eq, Show)
+pub struct CallbackFunctionTable {
+    pub table_id: u64
+    pub base: u64
+    pub len: u32
+    pub target: CallbackTarget
+    pub context: u64
+}
+
+/// Pure, owned registry of static, raw dynamic, growable, and callback `.pdata` tables.
+@derive(Eq, Show)
+pub struct FunctionTableRegistry {
+    priv static_tables: Vec<StaticFunctionTable>
+    priv raw_tables: Vec<RawFunctionTable>
+    priv callback_tables: Vec<CallbackFunctionTable>
+}
+
+pub fn FunctionTableRegistry.new() -> FunctionTableRegistry {
+    FunctionTableRegistry {
+        static_tables: []
+        raw_tables: []
+        callback_tables: []
+    }
+}
+
+pub fn FunctionTableRegistry.static_table_count(r: FunctionTableRegistry) -> u64 {
+    r.static_tables.len()
+}
+
+pub fn FunctionTableRegistry.raw_table_count(r: FunctionTableRegistry) -> u64 {
+    r.raw_tables.len()
+}
+
+pub fn FunctionTableRegistry.callback_table_count(r: FunctionTableRegistry) -> u64 {
+    r.callback_tables.len()
+}
+
+pub fn FunctionTableRegistry.is_empty(r: FunctionTableRegistry) -> bool {
+    r.static_tables.is_empty() && r.raw_tables.is_empty() && r.callback_tables.is_empty()
+}
+
+pub fn FunctionTableRegistry.clear(mut r: FunctionTableRegistry) {
+    r.static_tables.clear()
+    r.raw_tables.clear()
+    r.callback_tables.clear()
+}
+
+priv fn cmp_u32_ord(a: u32, b: u32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Register a static image's `RUNTIME_FUNCTION` table (sorted by `begin_rva` so
+/// `pe_image.find_runtime_function` binary search applies).
+pub fn FunctionTableRegistry.add_static_table(
+    mut r: FunctionTableRegistry,
+    base: u64,
+    size: u64,
+    move entries: Vec<pe_image.RuntimeFunction>,
+) -> bool {
+    if base == 0 || size == 0 {
+        return false
+    }
+    let .Ok(_) = try std.u64.checked_add(base, size) else {
+        return false
+    }
+    entries.sort_unstable_by { a, b =>
+        let c = cmp_u32_ord(a.begin_rva, b.begin_rva)
+        if c == .Equal { cmp_u32_ord(a.end_rva, b.end_rva) } else { c }
+    }
+    r.static_tables.push(StaticFunctionTable { base, size, entries: move entries })
+    true
+}
+
+/// Remove all static tables registered at `base`. Returns `true` if any were removed.
+pub fn FunctionTableRegistry.remove_static_table(mut r: FunctionTableRegistry, base: u64) -> bool {
+    let before = r.static_tables.len()
+    r.static_tables.retain { t => t.base != base }
+    r.static_tables.len() != before
+}
+
+/// `RtlAddFunctionTable(table_addr, count, base)`.
+pub fn FunctionTableRegistry.add_function_table(
+    mut r: FunctionTableRegistry,
+    table_addr: u64,
+    count: u32,
+    base: u64,
+) -> bool {
+    if table_addr == 0 || count == 0u32 {
+        return false
+    }
+    r.raw_tables.push(RawFunctionTable {
+        table_addr
+        count
+        max_count: count
+        base
+        growable: false
+    })
+    true
+}
+
+/// `RtlAddGrowableFunctionTable`: returns `STATUS_SUCCESS` or `STATUS_INVALID_PARAMETER`.
+pub fn FunctionTableRegistry.add_growable_function_table(
+    mut r: FunctionTableRegistry,
+    table_addr: u64,
+    entry_count: u32,
+    max_entry_count: u32,
+    range_base: u64,
+    range_end: u64,
+) -> i32 {
+    if table_addr == 0 || entry_count > max_entry_count || range_end < range_base {
+        return win32_abi_core.STATUS_INVALID_PARAMETER
+    }
+    r.raw_tables.push(RawFunctionTable {
+        table_addr
+        count: entry_count
+        max_count: max_entry_count
+        base: range_base
+        growable: true
+    })
+    win32_abi_core.STATUS_SUCCESS
+}
+
+/// `RtlGrowFunctionTable`: update the active entry count of a growable table.
+/// Returns `true` iff a matching table was found and `new_entry_count <= max_count`.
+pub fn FunctionTableRegistry.grow_function_table(
+    mut r: FunctionTableRegistry,
+    table_addr: u64,
+    new_entry_count: u32,
+) -> bool {
+    for i in 0u64..r.raw_tables.len() {
+        if r.raw_tables[i].table_addr == table_addr && r.raw_tables[i].growable {
+            if new_entry_count > r.raw_tables[i].max_count {
+                return false
+            }
+            r.raw_tables[i].count = new_entry_count
+            return true
+        }
+    }
+    false
+}
+
+/// `RtlDeleteGrowableFunctionTable`.
+pub fn FunctionTableRegistry.delete_growable_function_table(
+    mut r: FunctionTableRegistry,
+    table_addr: u64,
+) -> bool {
+    r.delete_function_table(table_addr)
+}
+
+priv fn callback_params_valid(r: FunctionTableRegistry, table_id: u64, base: u64, len: u32) -> bool {
+    if (table_id & 3) != 3 || len == 0u32 {
+        return false
+    }
+    let .Ok(_) = try std.u64.checked_add(base, len.to_u64()) else {
+        return false
+    }
+    for c in r.callback_tables {
+        if c.table_id == table_id {
+            return false
+        }
+    }
+    true
+}
+
+/// Register an internal typed host callback table (`table_id & 3 == 3`).
+pub fn FunctionTableRegistry.install_host_callback(
+    mut r: FunctionTableRegistry,
+    table_id: u64,
+    base: u64,
+    len: u32,
+    token: u64,
+    context: u64,
+) -> bool {
+    if token == 0 || !callback_params_valid(r, table_id, base, len) {
+        return false
+    }
+    r.callback_tables.push(CallbackFunctionTable {
+        table_id
+        base
+        len
+        target: .Host { token }
+        context
+    })
+    true
+}
+
+/// Register a guest `RtlInstallFunctionTableCallback` entry after verifying
+/// `cb_va` via `GuestDispatch.is_executable_guest`.
+pub fn FunctionTableRegistry.install_guest_callback(
+    mut r: FunctionTableRegistry,
+    table_id: u64,
+    base: u64,
+    len: u32,
+    cb_va: u64,
+    context: u64,
+) -> bool needs { GuestDispatch } {
+    if cb_va == 0 || !callback_params_valid(r, table_id, base, len) {
+        return false
+    }
+    if !GuestDispatch.is_executable_guest(cb_va) {
+        return false
+    }
+    r.callback_tables.push(CallbackFunctionTable {
+        table_id
+        base
+        len
+        target: .Guest { va: cb_va }
+        context
+    })
+    true
+}
+
+/// `RtlDeleteFunctionTable`: when `(table_or_id & 3) == 3`, removes a callback
+/// table by identifier; otherwise removes any dynamic raw table at `table_or_id`.
+pub fn FunctionTableRegistry.delete_function_table(
+    mut r: FunctionTableRegistry,
+    table_or_id: u64,
+) -> bool {
+    if (table_or_id & 3) == 3 {
+        let before = r.callback_tables.len()
+        r.callback_tables.retain { c => c.table_id != table_or_id }
+        return r.callback_tables.len() != before
+    }
+    let before = r.raw_tables.len()
+    r.raw_tables.retain { t => t.table_addr != table_or_id }
+    r.raw_tables.len() != before
+}
+
+/// Return `true` iff `pc` falls inside any registered static image range.
+pub fn FunctionTableRegistry.in_static_image(r: FunctionTableRegistry, pc: u64) -> bool {
+    for t in r.static_tables {
+        if pc >= t.base && (pc - t.base) < t.size {
+            return true
+        }
+    }
+    false
+}
+
+/// Look up `pc` across registered static `.pdata` tables only (pure, uses
+/// `pe_image.find_runtime_function`).
+pub fn FunctionTableRegistry.lookup_static(r: FunctionTableRegistry, pc: u64) -> Option<FunctionLookup> {
+    for t in r.static_tables {
+        if pc < t.base || (pc - t.base) >= t.size {
+            continue
+        }
+        let rel = pc - t.base
+        if rel > std.u32.MAX_U64 {
+            continue
+        }
+        if pe_image.find_runtime_function(t.entries, rel.to_u32()) is .Some(entry) {
+            return .Some(FunctionLookup { image_base: t.base, entry, entry_addr: 0 })
+        }
+    }
+    .None
+}
+
+/// Return an owned snapshot of all callback tables whose `[base, base + len)`
+/// covers `pc` (so callers can drop locks before invoking callbacks).
+pub fn FunctionTableRegistry.matching_callbacks(
+    r: FunctionTableRegistry,
+    pc: u64,
+) -> Vec<CallbackFunctionTable> {
+    let out: Vec<CallbackFunctionTable> = []
+    for c in r.callback_tables {
+        let end = std.u64.saturating_add(c.base, c.len.to_u64())
+        if pc >= c.base && pc < end {
+            out.push(c)
+        }
+    }
+    out
+}
+
+priv fn lookup_raw_tables_with(
+    raw_tables: [RawFunctionTable],
+    pc: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> Option<FunctionLookup> {
+    for d in raw_tables {
+        if d.table_addr == 0 || d.count == 0u32 || pc < d.base {
+            continue
+        }
+        let rel = pc - d.base
+        if rel > std.u32.MAX_U64 {
+            continue
+        }
+        let rva = rel.to_u32()
+        for i in 0u64..d.count.to_u64() {
+            let .Ok(off) = try mul_u64(i, RUNTIME_FUNCTION_SIZE) else { break }
+            let .Ok(entry_addr) = try add_u64(d.table_addr, off) else { break }
+            let .Ok(entry) = try read_runtime_function_with(entry_addr, read_mem) else { break }
+            if rva >= entry.begin_rva && rva < entry.end_rva {
+                return .Some(FunctionLookup { image_base: d.base, entry, entry_addr })
+            }
+        }
+    }
+    .None
+}
+
+/// Look up `pc` across dynamic raw tables (via `read_mem`) and static tables,
+/// without invoking any callbacks (safe for crash snapshots and reentrant paths).
+pub fn FunctionTableRegistry.lookup_no_callbacks_with(
+    r: FunctionTableRegistry,
+    pc: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> Option<FunctionLookup> {
+    if lookup_raw_tables_with(r.raw_tables, pc, read_mem) is .Some(found) {
+        return .Some(found)
+    }
+    r.lookup_static(pc)
+}
+
+/// Look up `pc` across raw dynamic tables, callback tables (calling
+/// `invoke_cb(table, pc)` to get a `RUNTIME_FUNCTION` VA or `.None`), and static
+/// tables in Win64 `RtlLookupFunctionEntry` order.
+pub fn FunctionTableRegistry.lookup_with(
+    r: FunctionTableRegistry,
+    pc: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+    invoke_cb: (CallbackFunctionTable, u64) -> Option<u64>,
+) -> Option<FunctionLookup> {
+    if lookup_raw_tables_with(r.raw_tables, pc, read_mem) is .Some(found) {
+        return .Some(found)
+    }
+    let cbs = r.matching_callbacks(pc)
+    for c in cbs {
+        if invoke_cb(c, pc) is .Some(rf_addr) {
+            if rf_addr != 0 {
+                if (try read_runtime_function_with(rf_addr, read_mem)) is .Ok(entry) {
+                    return .Some(FunctionLookup { image_base: c.base, entry, entry_addr: rf_addr })
+                }
+            }
+        }
+    }
+    r.lookup_static(pc)
+}
+
+/// Look up `pc` across raw dynamic tables (via `port_guest_mem.GuestMemSys`) and
+/// static tables, without invoking callbacks.
+pub fn FunctionTableRegistry.lookup_raw(
+    r: FunctionTableRegistry,
+    pc: u64,
+) -> Option<FunctionLookup> needs { port_guest_mem.GuestMemSys } {
+    r.lookup_no_callbacks_with(pc) { addr, mut dst => raw_read_bytes(addr, mut dst) }
+}

@@ -1,0 +1,905 @@
+/// MSVC C++ Frame Handler 4 (`__CxxFrameHandler4` / FH4) compressed integer and
+/// metadata decoders: `FuncInfo4`, `IPtoStateMap4`, `UWMap4`, `TryBlockMap4`,
+/// and `HandlerMap4`, plus the per-thread FH4 state-override TLS slot (`10`).
+///
+/// Matches `crates/win32-rt/src/misc/vcruntime140_1.rs` (including exact
+/// byte-displacement unwind-map links, prefix-only unwind decoding against
+/// untrusted counts, and rejection of reserved/3-continuation handler headers).
+namespace x86_eh
+
+// `FuncInfo4.header` flags.
+pub const FH4_IS_CATCH: u8 = 0x01
+pub const FH4_IS_SEPARATED: u8 = 0x02
+pub const FH4_HAS_BBT: u8 = 0x04
+pub const FH4_HAS_UNWIND_MAP: u8 = 0x08
+pub const FH4_HAS_TRY_BLOCK_MAP: u8 = 0x10
+pub const FH4_IS_EHS: u8 = 0x20
+pub const FH4_IS_NOEXCEPT: u8 = 0x40
+
+// `UnwindMapEntry4.kind` encodings.
+pub const FH4_UNWIND_NO_OP: u8 = 0
+pub const FH4_UNWIND_DTOR_WITH_OBJ: u8 = 1
+pub const FH4_UNWIND_DTOR_WITH_PTR_TO_OBJ: u8 = 2
+pub const FH4_UNWIND_RVA: u8 = 3
+
+// `HandlerMapEntry4.header` flags.
+pub const FH4_HANDLER_HAS_ADJECTIVES: u8 = 0x01
+pub const FH4_HANDLER_HAS_TYPE: u8 = 0x02
+pub const FH4_HANDLER_HAS_CATCH_OBJ: u8 = 0x04
+pub const FH4_HANDLER_CONT_IS_RVA: u8 = 0x08
+pub const FH4_HANDLER_CONT_TYPE_MASK: u8 = 0x30
+pub const FH4_HANDLER_RESERVED_MASK: u8 = 0xC0
+
+/// Sentinel FH4 state indicating outside any state (no active destructors).
+pub const FH4_STATE_EMPTY: i32 = -1
+
+/// Sentinel FH4 state indicating no per-thread override is installed.
+pub const FH4_STATE_OVERRIDE_NONE: i32 = -2
+
+/// Safety cap on decoded FH4 segmented/table records when reading via a raw callback.
+priv const MAX_FH4_RECORDS: u32 = 1_048_576
+
+// ---------------------------------------------------------------------------
+// FH4 compressed unsigned integer (`FH4::ReadUnsigned`)
+// ---------------------------------------------------------------------------
+
+/// Decode a 1..5 byte FH4 compressed unsigned integer from `r`.
+/// Never reads before or past the encoded field.
+pub fn fh4_read_unsigned(mut r: port_bytes.Reader) -> u32 fails { EhError } {
+    try {
+        let first = r.u8()?
+        if (first & 1u8) == 0u8 {
+            return (first >> 1).to_u32()
+        }
+        let low = first & 0x0Fu8
+        if (low & 3u8) == 1u8 {
+            let b1 = r.u8()?.to_u32()
+            let combined = first.to_u32() | (b1 << 8)
+            return combined >> 2
+        }
+        if (low & 7u8) == 3u8 {
+            let rest = r.u16_le()?.to_u32()
+            return (first >> 3).to_u32() | (rest << 5)
+        }
+        if low == 7u8 {
+            let b1 = r.u8()?.to_u32()
+            let b2 = r.u8()?.to_u32()
+            let b3 = r.u8()?.to_u32()
+            let combined = first.to_u32() | (b1 << 8) | (b2 << 16) | (b3 << 24)
+            return combined >> 4
+        }
+        r.u32_le()?
+    } catch {
+        e => fail map_bytes_err(e)
+    }
+}
+
+/// Decode an FH4 compressed unsigned integer starting at `data[offset]`,
+/// returning `(value, next_offset)`.
+pub fn fh4_read_unsigned_slice(data: [u8], offset: u64) -> (u32, u64) fails { EhError } {
+    if offset > data.len() {
+        fail .OutOfBounds
+    }
+    let r = port_bytes.Reader.new(data[offset..data.len()])
+    let val = fh4_read_unsigned(mut r)?
+    (val, offset + r.pos())
+}
+
+/// Decode an FH4 compressed unsigned integer from `addr` through `read_mem`,
+/// returning `(value, next_addr)`.
+pub fn fh4_read_unsigned_with(
+    addr: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> (u32, u64) fails { EhError } {
+    let first = read_u8_with(addr, read_mem)?
+    let p1 = add_u64(addr, 1)?
+    if (first & 1u8) == 0u8 {
+        return ((first >> 1).to_u32(), p1)
+    }
+    let low = first & 0x0Fu8
+    if (low & 3u8) == 1u8 {
+        let b1 = read_u8_with(p1, read_mem)?.to_u32()
+        return ((first.to_u32() | (b1 << 8)) >> 2, add_u64(addr, 2)?)
+    }
+    if (low & 7u8) == 3u8 {
+        let rest = read_u16_with(p1, read_mem)?.to_u32()
+        return ((first >> 3).to_u32() | (rest << 5), add_u64(addr, 3)?)
+    }
+    if low == 7u8 {
+        let b1 = read_u8_with(p1, read_mem)?.to_u32()
+        let b2 = read_u8_with(add_u64(addr, 2)?, read_mem)?.to_u32()
+        let b3 = read_u8_with(add_u64(addr, 3)?, read_mem)?.to_u32()
+        let combined = first.to_u32() | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        return (combined >> 4, add_u64(addr, 4)?)
+    }
+    let val = read_u32_with(p1, read_mem)?
+    (val, add_u64(addr, 5)?)
+}
+
+/// Encode `value` in the shortest canonical 1..5 byte FH4 compressed format.
+pub fn fh4_write_unsigned(mut out: std.bytes.Bytes, value: u32) {
+    if value < 0x80u32 {
+        out.push_byte((value << 1).to_u8())
+    } else if value < 0x4000u32 {
+        let enc = (value << 2) | 1u32
+        out.push_u16_le(enc.to_u16())
+    } else if value < 0x20_0000u32 {
+        let enc = (value << 3) | 3u32
+        out.push_byte((enc & 0xFFu32).to_u8())
+        out.push_u16_le((enc >> 8).to_u16())
+    } else if value < 0x1000_0000u32 {
+        let enc = (value << 4) | 7u32
+        out.push_u32_le(enc)
+    } else {
+        out.push_byte(0x0Fu8)
+        out.push_u32_le(value)
+    }
+}
+
+priv fn reader_i32(mut r: port_bytes.Reader) -> i32 fails { EhError } {
+    try { r.i32_le()? } catch { e => fail map_bytes_err(e) }
+}
+
+priv fn reader_u8(mut r: port_bytes.Reader) -> u8 fails { EhError } {
+    try { r.u8()? } catch { e => fail map_bytes_err(e) }
+}
+
+priv fn reader_u32(mut r: port_bytes.Reader) -> u32 fails { EhError } {
+    try { r.u32_le()? } catch { e => fail map_bytes_err(e) }
+}
+
+// ---------------------------------------------------------------------------
+// `FuncInfo4`
+// ---------------------------------------------------------------------------
+
+/// Decoded MSVC `FH4::FuncInfo4`.
+@derive(Copy, Default, Eq, Show)
+pub struct FuncInfo4 {
+    pub header: u8 = 0
+    pub bbt_flags: u32 = 0
+    pub disp_unwind_map: i32 = 0
+    pub disp_try_block_map: i32 = 0
+    pub disp_ip_to_state_map: i32 = 0
+    pub disp_frame: u32 = 0
+}
+
+pub fn FuncInfo4.is_catch(fi: FuncInfo4) -> bool { (fi.header & FH4_IS_CATCH) != 0u8 }
+pub fn FuncInfo4.is_separated(fi: FuncInfo4) -> bool { (fi.header & FH4_IS_SEPARATED) != 0u8 }
+pub fn FuncInfo4.has_bbt(fi: FuncInfo4) -> bool { (fi.header & FH4_HAS_BBT) != 0u8 }
+pub fn FuncInfo4.has_unwind_map(fi: FuncInfo4) -> bool { (fi.header & FH4_HAS_UNWIND_MAP) != 0u8 }
+pub fn FuncInfo4.has_try_block_map(fi: FuncInfo4) -> bool { (fi.header & FH4_HAS_TRY_BLOCK_MAP) != 0u8 }
+pub fn FuncInfo4.is_ehs(fi: FuncInfo4) -> bool { (fi.header & FH4_IS_EHS) != 0u8 }
+pub fn FuncInfo4.is_noexcept(fi: FuncInfo4) -> bool { (fi.header & FH4_IS_NOEXCEPT) != 0u8 }
+
+/// Resolve the primary establisher frame for `fi`: when `fi.is_catch()`, reads
+/// `*(establisher_frame + fi.disp_frame)`; otherwise returns `establisher_frame`.
+pub fn fh4_primary_frame(
+    establisher_frame: u64,
+    fi: FuncInfo4,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    if !fi.is_catch() {
+        return establisher_frame
+    }
+    let addr = add_u64(establisher_frame, fi.disp_frame.to_u64())?
+    require_non_null(addr)?
+    port_guest_mem.GuestMemSys.rd_u64(addr)
+}
+
+/// Decode `FuncInfo4` at `fi_addr` through `read_mem`, resolving segmented
+/// IP-to-state maps against `function_begin_rva` when `FH4_IS_SEPARATED` is set.
+pub fn decode_func_info4_with(
+    fi_addr: u64,
+    image_base: u64,
+    function_begin_rva: u32,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> FuncInfo4 fails { EhError } {
+    require_non_null(fi_addr)?
+    let header = read_u8_with(fi_addr, read_mem)?
+    let fi = FuncInfo4 { header }
+    let p = add_u64(fi_addr, 1)?
+    if (header & FH4_HAS_BBT) != 0u8 {
+        let (bbt, next_p) = fh4_read_unsigned_with(p, read_mem)?
+        fi.bbt_flags = bbt
+        p = next_p
+    }
+    if (header & FH4_HAS_UNWIND_MAP) != 0u8 {
+        fi.disp_unwind_map = read_i32_with(p, read_mem)?
+        p = add_u64(p, 4)?
+    }
+    if (header & FH4_HAS_TRY_BLOCK_MAP) != 0u8 {
+        fi.disp_try_block_map = read_i32_with(p, read_mem)?
+        p = add_u64(p, 4)?
+    }
+    let ip_map_rva = read_i32_with(p, read_mem)?
+    p = add_u64(p, 4)?
+    if (header & FH4_IS_SEPARATED) != 0u8 {
+        if ip_map_rva != 0 {
+            let seg_addr = add_signed_i32(image_base, ip_map_rva)
+            let (num_segs, mut_seg) = fh4_read_unsigned_with(seg_addr, read_mem)?
+            if num_segs > MAX_FH4_RECORDS {
+                fail .OutOfBounds
+            }
+            let sp = mut_seg
+            for _ in 0u32..num_segs {
+                let seg_begin = read_u32_with(sp, read_mem)?
+                let seg_map = read_i32_with(add_u64(sp, 4)?, read_mem)?
+                sp = add_u64(sp, 8)?
+                if seg_begin == function_begin_rva {
+                    fi.disp_ip_to_state_map = seg_map
+                    break
+                }
+            }
+        }
+    } else {
+        fi.disp_ip_to_state_map = ip_map_rva
+    }
+    if (header & FH4_IS_CATCH) != 0u8 {
+        let (df, _) = fh4_read_unsigned_with(p, read_mem)?
+        fi.disp_frame = df
+    }
+    fi
+}
+
+/// Decode `FuncInfo4` from a mapped image byte slice (offset == RVA) at `offset`.
+pub fn decode_func_info4(
+    image: [u8],
+    offset: u64,
+    function_begin_rva: u32,
+) -> FuncInfo4 fails { EhError } {
+    if offset >= image.len() {
+        fail .OutOfBounds
+    }
+    let r = port_bytes.Reader.new(image[offset..image.len()])
+    let header = reader_u8(mut r)?
+    let fi = FuncInfo4 { header }
+    if (header & FH4_HAS_BBT) != 0u8 {
+        fi.bbt_flags = fh4_read_unsigned(mut r)?
+    }
+    if (header & FH4_HAS_UNWIND_MAP) != 0u8 {
+        fi.disp_unwind_map = reader_i32(mut r)?
+    }
+    if (header & FH4_HAS_TRY_BLOCK_MAP) != 0u8 {
+        fi.disp_try_block_map = reader_i32(mut r)?
+    }
+    let ip_map_rva = reader_i32(mut r)?
+    if (header & FH4_IS_SEPARATED) != 0u8 {
+        if ip_map_rva > 0 {
+            let seg_off = ip_map_rva.cast_unsigned().to_u64()
+            if seg_off >= image.len() {
+                fail .OutOfBounds
+            }
+            let sr = port_bytes.Reader.new(image[seg_off..image.len()])
+            let num_segs = fh4_read_unsigned(mut sr)?
+            for _ in 0u32..num_segs {
+                let seg_begin = reader_u32(mut sr)?
+                let seg_map = reader_i32(mut sr)?
+                if seg_begin == function_begin_rva {
+                    fi.disp_ip_to_state_map = seg_map
+                    break
+                }
+            }
+        } else if ip_map_rva < 0 {
+            fail .OutOfBounds
+        }
+    } else {
+        fi.disp_ip_to_state_map = ip_map_rva
+    }
+    if (header & FH4_IS_CATCH) != 0u8 {
+        fi.disp_frame = fh4_read_unsigned(mut r)?
+    }
+    fi
+}
+
+// ---------------------------------------------------------------------------
+// `IPtoStateMap4`
+// ---------------------------------------------------------------------------
+
+/// One entry in an FH4 IP-to-state map (`ip_offset` is relative to function begin).
+@derive(Copy, Default, Eq, Show)
+pub struct IpToStateEntry4 {
+    pub ip_offset: u32 = 0
+    pub state: i32 = FH4_STATE_EMPTY
+}
+
+/// Decode an `IPtoStateMap4` starting at `data[0]`.
+pub fn decode_ip_to_state_map4(data: [u8]) -> Vec<IpToStateEntry4> fails { EhError } {
+    let r = port_bytes.Reader.new(data)
+    let count = fh4_read_unsigned(mut r)?
+    // Each entry consumes at least 2 bytes (delta + encoded state).
+    let count64 = count.to_u64()
+    if count64 > r.remaining() / 2 {
+        fail .UnexpectedEof
+    }
+    let out: Vec<IpToStateEntry4> = Vec.with_capacity(count64)
+    let cur_off: u32 = 0u32
+    for _ in 0u64..count64 {
+        let delta = fh4_read_unsigned(mut r)?
+        cur_off = std.u32.wrapping_add(cur_off, delta)
+        let encoded_state = fh4_read_unsigned(mut r)?
+        let state = std.u32.wrapping_sub(encoded_state, 1u32).cast_signed()
+        out.push(IpToStateEntry4 { ip_offset: cur_off, state })
+    }
+    out
+}
+
+/// Look up the FH4 state for `ip` against decoded `entries` (`fn_begin = image_base + begin_rva`).
+pub fn fh4_state_from_ip_entries(entries: [IpToStateEntry4], fn_begin: u64, ip: u64) -> i32 {
+    if entries.is_empty() {
+        return FH4_STATE_EMPTY
+    }
+    let prev_state = FH4_STATE_EMPTY
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let edge = std.u64.wrapping_add(fn_begin, e.ip_offset.to_u64())
+        if ip < edge {
+            return if i == 0 { FH4_STATE_EMPTY } else { prev_state }
+        }
+        prev_state = e.state
+    }
+    prev_state
+}
+
+/// Evaluate `FH4::StateFromIp` directly through `read_mem`.
+pub fn fh4_state_from_ip_with(
+    fi: FuncInfo4,
+    image_base: u64,
+    fn_begin_rva: u32,
+    ip: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> i32 fails { EhError } {
+    if fi.disp_ip_to_state_map == 0 {
+        return FH4_STATE_EMPTY
+    }
+    let map_addr = add_signed_i32(image_base, fi.disp_ip_to_state_map)
+    let (count, next_p) = fh4_read_unsigned_with(map_addr, read_mem)?
+    if count == 0u32 {
+        return FH4_STATE_EMPTY
+    }
+    if count > MAX_FH4_RECORDS {
+        fail .OutOfBounds
+    }
+    let fn_begin = std.u64.wrapping_add(image_base, fn_begin_rva.to_u64())
+    let p = next_p
+    let cur_off: u32 = 0u32
+    let prev_state = FH4_STATE_EMPTY
+    for i in 0u32..count {
+        let (delta, p2) = fh4_read_unsigned_with(p, read_mem)?
+        cur_off = std.u32.wrapping_add(cur_off, delta)
+        if ip < std.u64.wrapping_add(fn_begin, cur_off.to_u64()) {
+            return if i == 0u32 { FH4_STATE_EMPTY } else { prev_state }
+        }
+        let (encoded_state, p3) = fh4_read_unsigned_with(p2, read_mem)?
+        prev_state = std.u32.wrapping_sub(encoded_state, 1u32).cast_signed()
+        p = p3
+    }
+    prev_state
+}
+
+/// Evaluate `FH4::StateFromIp` against a mapped image slice (offset == RVA).
+pub fn fh4_state_from_ip(
+    image: [u8],
+    fi: FuncInfo4,
+    image_base: u64,
+    fn_begin_rva: u32,
+    ip: u64,
+) -> i32 fails { EhError } {
+    if fi.disp_ip_to_state_map == 0 {
+        return FH4_STATE_EMPTY
+    }
+    if fi.disp_ip_to_state_map < 0 {
+        fail .OutOfBounds
+    }
+    let off = fi.disp_ip_to_state_map.cast_unsigned().to_u64()
+    if off >= image.len() {
+        fail .OutOfBounds
+    }
+    let r = port_bytes.Reader.new(image[off..image.len()])
+    let count = fh4_read_unsigned(mut r)?
+    let fn_begin = std.u64.wrapping_add(image_base, fn_begin_rva.to_u64())
+    let cur_off: u32 = 0u32
+    let prev_state = FH4_STATE_EMPTY
+    for i in 0u32..count {
+        let delta = fh4_read_unsigned(mut r)?
+        cur_off = std.u32.wrapping_add(cur_off, delta)
+        if ip < std.u64.wrapping_add(fn_begin, cur_off.to_u64()) {
+            return if i == 0u32 { FH4_STATE_EMPTY } else { prev_state }
+        }
+        let encoded_state = fh4_read_unsigned(mut r)?
+        prev_state = std.u32.wrapping_sub(encoded_state, 1u32).cast_signed()
+    }
+    prev_state
+}
+
+// ---------------------------------------------------------------------------
+// `UnwindMap4`
+// ---------------------------------------------------------------------------
+
+/// One decoded entry from an FH4 unwind map (`UWMap4`).
+@derive(Copy, Default, Eq, Show)
+pub struct UnwindMapEntry4 {
+    /// Byte offset of this entry's start from the start of the `UWMap4` table.
+    pub byte_offset: u64 = 0
+    /// Byte distance backwards from `byte_offset` to the previous state's entry.
+    pub next_offset: u32 = 0
+    /// Entry kind (`0` = no-op, `1` = `DtorWithObj`, `2` = `DtorWithPtrToObj`, `3` = RVA).
+    pub kind: u8 = 0
+    /// Action RVA displacement (`0` when `kind == 0`).
+    pub action: i32 = 0
+    /// Object offset from the primary establisher frame (`0` when `kind` is `0` or `3`).
+    pub object: u32 = 0
+}
+
+/// Decode only the prefix `0..=up_to_state` of an FH4 unwind map starting at
+/// `data[0]`. Never allocates from the full untrusted entry count stored in the
+/// map header (matches `vcruntime140_1.rs`).
+pub fn decode_unwind_map4_prefix(
+    data: [u8],
+    up_to_state: i32,
+) -> Vec<UnwindMapEntry4> fails { EhError } {
+    if up_to_state < 0 {
+        return []
+    }
+    let r = port_bytes.Reader.new(data)
+    let count = fh4_read_unsigned(mut r)?.to_u64()
+    let needed = up_to_state.cast_unsigned().to_u64() + 1
+    if needed > count {
+        fail .Fh4StateOutOfRange { state: up_to_state }
+    }
+    if needed > r.remaining() {
+        fail .UnexpectedEof
+    }
+    let out: Vec<UnwindMapEntry4> = Vec.with_capacity(std.num.min(needed, 256))
+    for _ in 0u64..needed {
+        let start = r.pos()
+        let v = fh4_read_unsigned(mut r)?
+        let next_offset = v >> 2
+        let kind = (v & 3u32).to_u8()
+        let action: i32 = if kind != 0u8 { reader_i32(mut r)? } else { 0 }
+        let object: u32 = if kind == 1u8 || kind == 2u8 { fh4_read_unsigned(mut r)? } else { 0u32 }
+        out.push(UnwindMapEntry4 { byte_offset: start, next_offset, kind, action, object })
+    }
+    out
+}
+
+/// Decode an entire FH4 unwind map starting at `data[0]` (bounded by `data.len()`).
+pub fn decode_unwind_map4(data: [u8]) -> Vec<UnwindMapEntry4> fails { EhError } {
+    let r = port_bytes.Reader.new(data)
+    let count = fh4_read_unsigned(mut r)?.to_u64()
+    if count > r.remaining() {
+        fail .UnexpectedEof
+    }
+    let out: Vec<UnwindMapEntry4> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let start = r.pos()
+        let v = fh4_read_unsigned(mut r)?
+        let next_offset = v >> 2
+        let kind = (v & 3u32).to_u8()
+        let action: i32 = if kind != 0u8 { reader_i32(mut r)? } else { 0 }
+        let object: u32 = if kind == 1u8 || kind == 2u8 { fh4_read_unsigned(mut r)? } else { 0u32 }
+        out.push(UnwindMapEntry4 { byte_offset: start, next_offset, kind, action, object })
+    }
+    out
+}
+
+/// Decode the prefix `0..=up_to_state` of an FH4 unwind map at `map_addr` via `read_mem`.
+pub fn decode_unwind_map4_prefix_with(
+    map_addr: u64,
+    up_to_state: i32,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> Vec<UnwindMapEntry4> fails { EhError } {
+    if up_to_state < 0 {
+        return []
+    }
+    let (count_u32, start_p) = fh4_read_unsigned_with(map_addr, read_mem)?
+    let count = count_u32.to_u64()
+    let needed = up_to_state.cast_unsigned().to_u64() + 1
+    if needed > count {
+        fail .Fh4StateOutOfRange { state: up_to_state }
+    }
+    let out: Vec<UnwindMapEntry4> = Vec.with_capacity(std.num.min(needed, 256))
+    let p = start_p
+    for _ in 0u64..needed {
+        let byte_offset = p - map_addr
+        let (v, p2) = fh4_read_unsigned_with(p, read_mem)?
+        let next_offset = v >> 2
+        let kind = (v & 3u32).to_u8()
+        let cur = p2
+        let action: i32 = if kind != 0u8 {
+            let a = read_i32_with(cur, read_mem)?
+            cur = add_u64(cur, 4)?
+            a
+        } else {
+            0
+        }
+        let object: u32 = if kind == 1u8 || kind == 2u8 {
+            let (obj, p3) = fh4_read_unsigned_with(cur, read_mem)?
+            cur = p3
+            obj
+        } else {
+            0u32
+        }
+        out.push(UnwindMapEntry4 { byte_offset, next_offset, kind, action, object })
+        p = cur
+    }
+    out
+}
+
+/// Resolve the predecessor state of `state` using its encoded backward byte
+/// displacement. Returns `.None` if `state` is out of bounds or the target
+/// offset falls in the middle of an entry (or fails to strictly decrease).
+pub fn fh4_previous_state(entries: [UnwindMapEntry4], state: u64) -> Option<i32> {
+    if state >= entries.len() || entries.is_empty() {
+        return .None
+    }
+    let entry = entries[state]
+    let dist = entry.next_offset.to_u64()
+    if dist == 0 || dist > entry.byte_offset {
+        return .None
+    }
+    let target = entry.byte_offset - dist
+    if target < entries[0].byte_offset {
+        return .Some(FH4_STATE_EMPTY)
+    }
+    if state > 0 && entries[state - 1].byte_offset == target {
+        return .Some((state - 1).to_i32())
+    }
+    let lo: u64 = 0
+    let hi = state
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let off = entries[mid].byte_offset
+        if off == target {
+            if mid > std.i32.MAX.to_u64() {
+                return .None
+            }
+            return .Some(mid.to_i32())
+        } else if off < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Collect the ordered `(next_state, entry)` unwind steps walking from
+/// `cur_state` down to `target_state` (exclusive). Fails if a link is malformed.
+pub fn fh4_collect_unwind_steps(
+    entries: [UnwindMapEntry4],
+    cur_state_in: i32,
+    target_state: i32,
+) -> Vec<(i32, UnwindMapEntry4)> fails { EhError } {
+    let out: Vec<(i32, UnwindMapEntry4)> = []
+    let cur = cur_state_in
+    while cur > target_state {
+        if cur < 0 {
+            break
+        }
+        let idx = cur.cast_unsigned().to_u64()
+        if idx >= entries.len() {
+            fail .Fh4StateOutOfRange { state: cur }
+        }
+        let entry = entries[idx]
+        let .Some(prev) = fh4_previous_state(entries, idx) else {
+            fail .InvalidFh4UnwindLink { state: cur }
+        }
+        cur = prev
+        out.push((prev, entry))
+    }
+    out
+}
+
+/// Execute FH4 unwind cleanup actions from `cur_state` down to `target_state`,
+/// invoking guest destructors/funclets through `GuestDispatch` and updating
+/// `scope_index` (`(next_state + 2).cast_unsigned()`). Returns the final state.
+pub fn fh4_unwind_to_state_dispatch(
+    entries: [UnwindMapEntry4],
+    image_base: u64,
+    primary_establisher: u64,
+    cur_state: i32,
+    target_state: i32,
+    mut scope_index: u32,
+) -> i32 needs { GuestDispatch, port_guest_mem.GuestMemSys } fails { EhError } {
+    let steps = fh4_collect_unwind_steps(entries, cur_state, target_state)?
+    let final_state = cur_state
+    for (next_state, entry) in steps {
+        final_state = next_state
+        scope_index = std.u32.wrapping_add(next_state.cast_unsigned(), 2u32)
+        if entry.kind == 0u8 || entry.action == 0 {
+            continue
+        }
+        let fn_va = add_signed_i32(image_base, entry.action)
+        if entry.kind == FH4_UNWIND_DTOR_WITH_OBJ {
+            let obj = std.u64.wrapping_add(primary_establisher, entry.object.to_u64())
+            let _ = GuestDispatch.call_guest4(fn_va, obj, primary_establisher, 0, 0)?
+        } else if entry.kind == FH4_UNWIND_DTOR_WITH_PTR_TO_OBJ {
+            let ptr_addr = std.u64.wrapping_add(primary_establisher, entry.object.to_u64())
+            require_non_null(ptr_addr)?
+            let obj = port_guest_mem.GuestMemSys.rd_u64(ptr_addr)
+            let _ = GuestDispatch.call_guest4(fn_va, obj, primary_establisher, 0, 0)?
+        } else if entry.kind == FH4_UNWIND_RVA {
+            let _ = GuestDispatch.call_guest4(fn_va, fn_va, primary_establisher, 0, 0)?
+        }
+    }
+    final_state
+}
+
+// ---------------------------------------------------------------------------
+// `TryBlockMap4` & `HandlerMap4`
+// ---------------------------------------------------------------------------
+
+/// One decoded entry from an FH4 `TryBlockMap4`.
+@derive(Copy, Default, Eq, Show)
+pub struct TryBlockMapEntry4 {
+    pub try_low: i32 = 0
+    pub try_high: i32 = 0
+    pub catch_high: i32 = 0
+    pub disp_handler_array: i32 = 0
+}
+
+/// Decode a `TryBlockMap4` starting at `data[0]`.
+pub fn decode_try_block_map4(data: [u8]) -> Vec<TryBlockMapEntry4> fails { EhError } {
+    let r = port_bytes.Reader.new(data)
+    let count = fh4_read_unsigned(mut r)?.to_u64()
+    // Each entry has 3 varints (>= 3 bytes) + 4-byte disp_handler_array = >= 7 bytes.
+    if count > r.remaining() / 7 {
+        fail .UnexpectedEof
+    }
+    let out: Vec<TryBlockMapEntry4> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let try_low = fh4_read_unsigned(mut r)?.cast_signed()
+        let try_high = fh4_read_unsigned(mut r)?.cast_signed()
+        let catch_high = fh4_read_unsigned(mut r)?.cast_signed()
+        let disp_handler_array = reader_i32(mut r)?
+        out.push(TryBlockMapEntry4 { try_low, try_high, catch_high, disp_handler_array })
+    }
+    out
+}
+
+/// Decode a `TryBlockMap4` at `map_addr` through `read_mem`.
+pub fn decode_try_block_map4_with(
+    map_addr: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> Vec<TryBlockMapEntry4> fails { EhError } {
+    let (count, next_p) = fh4_read_unsigned_with(map_addr, read_mem)?
+    if count > MAX_FH4_RECORDS {
+        fail .OutOfBounds
+    }
+    let out: Vec<TryBlockMapEntry4> = Vec.with_capacity(std.num.min(count.to_u64(), 256))
+    let p = next_p
+    for _ in 0u32..count {
+        let (tl, p1) = fh4_read_unsigned_with(p, read_mem)?
+        let (th, p2) = fh4_read_unsigned_with(p1, read_mem)?
+        let (ch, p3) = fh4_read_unsigned_with(p2, read_mem)?
+        let disp = read_i32_with(p3, read_mem)?
+        p = add_u64(p3, 4)?
+        out.push(TryBlockMapEntry4 {
+            try_low: tl.cast_signed()
+            try_high: th.cast_signed()
+            catch_high: ch.cast_signed()
+            disp_handler_array: disp
+        })
+    }
+    out
+}
+
+/// One decoded catch-handler entry from an FH4 `HandlerMap4`.
+@derive(Copy, Default, Eq, Show)
+pub struct HandlerMapEntry4 {
+    pub header: u8 = 0
+    pub adjectives: u32 = 0
+    pub disp_type: i32 = 0
+    pub disp_catch_obj: u32 = 0
+    pub disp_of_handler: i32 = 0
+    pub cont_count: u8 = 0
+    pub cont_is_rva: bool = false
+    /// First continuation address (signed image-relative when `cont_is_rva`,
+    /// else `fn_begin_rva + offset`; `0` if `cont_count == 0`).
+    pub cont_addr0: u64 = 0
+    /// Second continuation address (`0` if `cont_count < 2`).
+    pub cont_addr1: u64 = 0
+}
+
+pub fn HandlerMapEntry4.is_catch_all(h: HandlerMapEntry4) -> bool {
+    h.disp_type == 0
+}
+
+/// Decode a `HandlerMap4` starting at `data[0]`. Rejects reserved header bits
+/// (`header & 0xC0 != 0`) and the unsupported 3-continuation tag (`0x30`).
+pub fn decode_handler_map4(data: [u8], fn_begin_rva: u32) -> Vec<HandlerMapEntry4> fails { EhError } {
+    let r = port_bytes.Reader.new(data)
+    let count = fh4_read_unsigned(mut r)?.to_u64()
+    if count == 0 {
+        return []
+    }
+    let out: Vec<HandlerMapEntry4> = Vec.with_capacity(std.num.min(count, r.remaining() / 5))
+    for _ in 0u64..count {
+        let header = reader_u8(mut r)?
+        if (header & FH4_HANDLER_RESERVED_MASK) != 0u8
+            || (header & FH4_HANDLER_CONT_TYPE_MASK) == FH4_HANDLER_CONT_TYPE_MASK
+        {
+            fail .InvalidFh4HandlerHeader { header }
+        }
+        let adjectives = if (header & FH4_HANDLER_HAS_ADJECTIVES) != 0u8 {
+            fh4_read_unsigned(mut r)?
+        } else {
+            0u32
+        }
+        let disp_type = if (header & FH4_HANDLER_HAS_TYPE) != 0u8 {
+            reader_i32(mut r)?
+        } else {
+            0
+        }
+        let disp_catch_obj = if (header & FH4_HANDLER_HAS_CATCH_OBJ) != 0u8 {
+            fh4_read_unsigned(mut r)?
+        } else {
+            0u32
+        }
+        let disp_of_handler = reader_i32(mut r)?
+        let cont_count = (header & FH4_HANDLER_CONT_TYPE_MASK) >> 4
+        let cont_is_rva = (header & FH4_HANDLER_CONT_IS_RVA) != 0u8
+        let cont_addr0: u64 = 0
+        let cont_addr1: u64 = 0
+        if cont_is_rva {
+            if cont_count >= 1u8 {
+                cont_addr0 = reader_i32(mut r)?.to_i64().cast_unsigned()
+            }
+            if cont_count == 2u8 {
+                cont_addr1 = reader_i32(mut r)?.to_i64().cast_unsigned()
+            }
+        } else {
+            if cont_count >= 1u8 {
+                let off0 = fh4_read_unsigned(mut r)?
+                cont_addr0 = std.u32.wrapping_add(fn_begin_rva, off0).to_u64()
+            }
+            if cont_count == 2u8 {
+                let off1 = fh4_read_unsigned(mut r)?
+                cont_addr1 = std.u32.wrapping_add(fn_begin_rva, off1).to_u64()
+            }
+        }
+        out.push(HandlerMapEntry4 {
+            header
+            adjectives
+            disp_type
+            disp_catch_obj
+            disp_of_handler
+            cont_count
+            cont_is_rva
+            cont_addr0
+            cont_addr1
+        })
+    }
+    out
+}
+
+/// Decode a `HandlerMap4` at `map_addr` through `read_mem`.
+pub fn decode_handler_map4_with(
+    map_addr: u64,
+    fn_begin_rva: u32,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> Vec<HandlerMapEntry4> fails { EhError } {
+    let (count, next_p) = fh4_read_unsigned_with(map_addr, read_mem)?
+    if count > MAX_FH4_RECORDS {
+        fail .OutOfBounds
+    }
+    let out: Vec<HandlerMapEntry4> = Vec.with_capacity(std.num.min(count.to_u64(), 256))
+    let p = next_p
+    for _ in 0u32..count {
+        let header = read_u8_with(p, read_mem)?
+        if (header & FH4_HANDLER_RESERVED_MASK) != 0u8
+            || (header & FH4_HANDLER_CONT_TYPE_MASK) == FH4_HANDLER_CONT_TYPE_MASK
+        {
+            fail .InvalidFh4HandlerHeader { header }
+        }
+        p = add_u64(p, 1)?
+        let adjectives = if (header & FH4_HANDLER_HAS_ADJECTIVES) != 0u8 {
+            let (a, p2) = fh4_read_unsigned_with(p, read_mem)?
+            p = p2
+            a
+        } else {
+            0u32
+        }
+        let disp_type = if (header & FH4_HANDLER_HAS_TYPE) != 0u8 {
+            let t = read_i32_with(p, read_mem)?
+            p = add_u64(p, 4)?
+            t
+        } else {
+            0
+        }
+        let disp_catch_obj = if (header & FH4_HANDLER_HAS_CATCH_OBJ) != 0u8 {
+            let (o, p2) = fh4_read_unsigned_with(p, read_mem)?
+            p = p2
+            o
+        } else {
+            0u32
+        }
+        let disp_of_handler = read_i32_with(p, read_mem)?
+        p = add_u64(p, 4)?
+        let cont_count = (header & FH4_HANDLER_CONT_TYPE_MASK) >> 4
+        let cont_is_rva = (header & FH4_HANDLER_CONT_IS_RVA) != 0u8
+        let cont_addr0: u64 = 0
+        let cont_addr1: u64 = 0
+        if cont_is_rva {
+            if cont_count >= 1u8 {
+                cont_addr0 = read_i32_with(p, read_mem)?.to_i64().cast_unsigned()
+                p = add_u64(p, 4)?
+            }
+            if cont_count == 2u8 {
+                cont_addr1 = read_i32_with(p, read_mem)?.to_i64().cast_unsigned()
+                p = add_u64(p, 4)?
+            }
+        } else {
+            if cont_count >= 1u8 {
+                let (off0, p2) = fh4_read_unsigned_with(p, read_mem)?
+                p = p2
+                cont_addr0 = std.u32.wrapping_add(fn_begin_rva, off0).to_u64()
+            }
+            if cont_count == 2u8 {
+                let (off1, p2) = fh4_read_unsigned_with(p, read_mem)?
+                p = p2
+                cont_addr1 = std.u32.wrapping_add(fn_begin_rva, off1).to_u64()
+            }
+        }
+        out.push(HandlerMapEntry4 {
+            header
+            adjectives
+            disp_type
+            disp_catch_obj
+            disp_of_handler
+            cont_count
+            cont_is_rva
+            cont_addr0
+            cont_addr1
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Per-thread FH4 state override (`TLS_SLOT_FH4_STATE_OVERRIDE = 10`)
+// ---------------------------------------------------------------------------
+
+/// Set the calling thread's FH4 state override (passing `-2` clears it).
+pub fn fh4_set_state_override(state: i32) needs { port_guest_mem.GuestMemSys } {
+    if state == FH4_STATE_OVERRIDE_NONE {
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_FH4_STATE_OVERRIDE, 0)
+        return
+    }
+    let encoded = std.i64.wrapping_add(state.to_i64(), 2).cast_unsigned()
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_FH4_STATE_OVERRIDE, encoded)
+}
+
+/// Clear the calling thread's FH4 state override.
+pub fn fh4_clear_state_override() needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_FH4_STATE_OVERRIDE, 0)
+}
+
+priv fn decode_state_override(raw: u64) -> Option<i32> {
+    if raw == 0 {
+        return .None
+    }
+    .Some(std.i64.wrapping_sub(raw.cast_signed(), 2).to_i32())
+}
+
+/// Peek at the calling thread's FH4 state override without clearing it.
+pub fn fh4_peek_state_override() -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    decode_state_override(port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_FH4_STATE_OVERRIDE))
+}
+
+/// Read and clear the calling thread's FH4 state override.
+pub fn fh4_take_state_override() -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_FH4_STATE_OVERRIDE)
+    if raw != 0 {
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_FH4_STATE_OVERRIDE, 0)
+    }
+    decode_state_override(raw)
+}
+
+/// Select the active FH4 frame state: `scope_index` (when non-zero, `scope_index - 2`),
+/// else the one-shot state override, else `ip_state`.
+pub fn fh4_select_current_state(scope_index: u32, override_state: Option<i32>, ip_state: i32) -> i32 {
+    if scope_index != 0u32 {
+        return std.u32.wrapping_sub(scope_index, 2u32).cast_signed()
+    }
+    override_state ?? ip_state
+}
