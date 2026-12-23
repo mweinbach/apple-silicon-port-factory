@@ -60,6 +60,12 @@ pub const HCRYPTKEY_TAG: u64 = 0x3400_0000_0000_0000
 /// Tag `'5'` (`0x35 << 56`) for `ASN1module_t`, `ASN1encoding_t`, and `ASN1decoding_t` handles.
 pub const HASN1_TAG: u64 = 0x3500_0000_0000_0000
 
+/// Tag `'6'` (`0x36 << 56`) for Schannel `CredHandle` (`dwLower`) handles.
+pub const HSSPI_CRED_TAG: u64 = 0x3600_0000_0000_0000
+
+/// Tag `'7'` (`0x37 << 56`) for Schannel `CtxtHandle` (`dwLower`) handles.
+pub const HSSPI_CTX_TAG: u64 = 0x3700_0000_0000_0000
+
 // ---------------------------------------------------------------------------
 // Win32 booleans, error codes, HRESULTs, NTE_*, CRYPT_E_*, and SEC_E_* codes
 // ---------------------------------------------------------------------------
@@ -129,8 +135,12 @@ pub const CRYPT_E_NOT_FOUND: u32 = win32_crypt32.CRYPT_E_NOT_FOUND
 pub const CRYPT_E_NO_REVOCATION_CHECK: u32 = 0x8009_2012
 pub const CRYPT_E_INVALID_MSG_TYPE: u32 = 0x8009_200D
 
-// SSPI `SEC_E_*` signed 32-bit `SECURITY_STATUS` codes.
+// SSPI `SEC_E_*` / `SEC_I_*` signed 32-bit `SECURITY_STATUS` codes.
 pub const SEC_E_OK: i32 = win32_crypt32.SEC_E_OK
+/// `SEC_I_CONTINUE_NEEDED` (`0x0009_0312`).
+pub const SEC_I_CONTINUE_NEEDED: i32 = 0x0009_0312
+/// `SEC_I_CONTEXT_EXPIRED` (`0x0009_0317`).
+pub const SEC_I_CONTEXT_EXPIRED: i32 = 0x0009_0317
 /// `SEC_E_INSUFFICIENT_MEMORY` (`0x8009_0300`).
 pub const SEC_E_INSUFFICIENT_MEMORY: i32 = -0x7FF6_FD00
 /// `SEC_E_INVALID_HANDLE` (`0x8009_0301`).
@@ -143,8 +153,26 @@ pub const SEC_E_INTERNAL_ERROR: i32 = -0x7FF6_FCFC
 pub const SEC_E_SECPKG_NOT_FOUND: i32 = win32_crypt32.SEC_E_SECPKG_NOT_FOUND
 /// `SEC_E_INVALID_TOKEN` (`0x8009_0308`).
 pub const SEC_E_INVALID_TOKEN: i32 = win32_crypt32.SEC_E_INVALID_TOKEN
+/// `SEC_E_UNKNOWN_CREDENTIALS` (`0x8009_030D`).
+pub const SEC_E_UNKNOWN_CREDENTIALS: i32 = -0x7FF6_FCF3
 /// `SEC_E_NO_CREDENTIALS` (`0x8009_030E`).
 pub const SEC_E_NO_CREDENTIALS: i32 = -0x7FF6_FCF2
+/// `SEC_E_OUT_OF_SEQUENCE` (`0x8009_0310`).
+pub const SEC_E_OUT_OF_SEQUENCE: i32 = -0x7FF6_FCF0
+/// `SEC_E_INCOMPLETE_MESSAGE` (`0x8009_0318`).
+pub const SEC_E_INCOMPLETE_MESSAGE: i32 = -0x7FF6_FCE8
+/// `SEC_E_BUFFER_TOO_SMALL` (`0x8009_0321`).
+pub const SEC_E_BUFFER_TOO_SMALL: i32 = -0x7FF6_FCDF
+/// `SEC_E_WRONG_PRINCIPAL` (`0x8009_0322`).
+pub const SEC_E_WRONG_PRINCIPAL: i32 = -0x7FF6_FCDE
+/// `SEC_E_UNTRUSTED_ROOT` (`0x8009_0325`).
+pub const SEC_E_UNTRUSTED_ROOT: i32 = -0x7FF6_FCDB
+/// `SEC_E_CERT_EXPIRED` (`0x8009_0328`).
+pub const SEC_E_CERT_EXPIRED: i32 = -0x7FF6_FCD8
+/// `SEC_E_DECRYPT_FAILURE` (`0x8009_0330`).
+pub const SEC_E_DECRYPT_FAILURE: i32 = -0x7FF6_FCD0
+/// `SEC_E_ALGORITHM_MISMATCH` (`0x8009_0331`).
+pub const SEC_E_ALGORITHM_MISMATCH: i32 = -0x7FF6_FCCF
 
 // Internal bounds protecting host allocations against untrusted guest `u32` lengths.
 priv const GUEST_HEAP_INIT_BYTES: u64 = 64 * 1024
@@ -253,6 +281,22 @@ priv struct SslCertRecord {
 }
 
 @derive(Copy, Eq)
+priv struct SchannelCredEntry {
+    min_ver: u32
+    max_ver: u32
+    enabled_protocols: u32
+    manual_verify: bool
+}
+
+@derive(Copy, Eq)
+priv struct SchannelCtxEntry {
+    native_handle: u64
+    manual_verify: bool
+    established: bool
+    shutdown_requested: bool
+}
+
+@derive(Copy, Eq)
 priv struct CancelRetrievalRecord {
     fn_va: u64
     pv_arg: u64
@@ -296,6 +340,9 @@ pub struct CryptExtraState {
     priv asn1_ptrs: Set<u64>
     priv sspi_ptrs: Set<u64>
     priv ssl_certs: Map<u64, SslCertRecord>
+    priv sspi_creds: win32_rt_base.HandleTable<SchannelCredEntry>
+    priv sspi_ctxs: win32_rt_base.HandleTable<SchannelCtxEntry>
+    priv live_sspi_ctxs: Set<u64>
     priv sspi_table_page_va: u64
     priv sspi_table_page_len: u64
     priv sspi_table_a_va: u64
@@ -331,6 +378,9 @@ pub fn CryptExtraState.new() -> CryptExtraState {
         asn1_ptrs: Set.new()
         sspi_ptrs: Set.new()
         ssl_certs: Map.new()
+        sspi_creds: win32_rt_base.HandleTable.new()
+        sspi_ctxs: win32_rt_base.HandleTable.new()
+        live_sspi_ctxs: Set.new()
         sspi_table_page_va: 0
         sspi_table_page_len: 0
         sspi_table_a_va: 0
@@ -371,6 +421,43 @@ pub fn CryptExtraState.live_asn1_count(state: CryptExtraState) -> u64 {
 /// Total number of tracked guest heap allocations (`LocalAlloc`, `msasn1`, SSPI).
 pub fn CryptExtraState.live_alloc_count(state: CryptExtraState) -> u64 {
     state.local_ptrs.len() + state.asn1_ptrs.len() + state.sspi_ptrs.len() + state.ssl_certs.len()
+}
+
+/// Number of currently live Schannel `CredHandle` entries.
+pub fn CryptExtraState.live_sspi_cred_count(state: CryptExtraState) -> u64 {
+    state.sspi_creds.handle_count()
+}
+
+/// Number of currently live Schannel TLS `CtxtHandle` entries.
+pub fn CryptExtraState.live_tls_context_count(state: CryptExtraState) -> u64 {
+    state.live_sspi_ctxs.len()
+}
+
+/// Destroy all live native Schannel TLS handles via `Crypt32AppleFfi`, then
+/// invoke `destroy()`. Prefer this over `destroy()` when `Crypt32AppleFfi` is
+/// in scope so unclosed `SSLContextRef`s are released immediately rather than
+/// at process exit.
+pub fn CryptExtraState.destroy_with_tls(
+    mut state: CryptExtraState,
+) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, win32_crypt32.Crypt32AppleFfi } {
+    if state.destroyed {
+        return
+    }
+    let ctx_ids: Vec<u64> = Vec.new()
+    for h in state.live_sspi_ctxs.items_view() {
+        ctx_ids.push(h)
+    }
+    state.live_sspi_ctxs = Set.new()
+    for h in ctx_ids {
+        if (try state.sspi_ctxs.close(h)) is .Ok(.Destroyed { value, .. }) {
+            if value.native_handle != 0 {
+                let _ = win32_crypt32.Crypt32AppleFfi.tls_destroy(value.native_handle)
+            }
+        }
+    }
+    state.sspi_ctxs = win32_rt_base.HandleTable.new()
+    state.sspi_creds = win32_rt_base.HandleTable.new()
+    state.destroy()
 }
 
 /// Securely wipe and release every native crypto handle, ephemeral DPAPI key
@@ -462,6 +549,9 @@ pub fn CryptExtraState.destroy(
     state.asn1_ptrs = Set.new()
     state.sspi_ptrs = Set.new()
     state.ssl_certs = Map.new()
+    state.sspi_creds = win32_rt_base.HandleTable.new()
+    state.sspi_ctxs = win32_rt_base.HandleTable.new()
+    state.live_sspi_ctxs = Set.new()
     state.cancel_retrieval = .None
 
     state.bcrypt.destroy()

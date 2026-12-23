@@ -701,11 +701,13 @@ test "schannel cryptnet credui honest errors cert cracking and dispatch" {
             let cnt_va = page + 17
             let pkg_va = page + 33
             assert dispatch_va(mut st, enum_fn, Win64Args.from_regs(cnt_va, pkg_va, 0, 0, 0)) == .Some(0u64)
-            assert guest_read_u32(cnt_va) == .Some(0u32)
-            assert guest_read_u64(pkg_va) == .Some(0u64)
-            assert dispatch_va(mut st, init_ctx_fn, Win64Args {}) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
-            assert dispatch_va(mut st, enc_msg_fn, Win64Args {}) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
-            assert dispatch_va(mut st, acq_fn, Win64Args {}) == .Some(status_to_rax(SEC_E_NO_CREDENTIALS))
+            assert guest_read_u32(cnt_va) == .Some(1u32)
+            let pkg_info_va = guest_read_u64(pkg_va) ?? 0u64
+            assert pkg_info_va != 0u64
+            assert schannel_free_context_buffer(mut st, pkg_info_va) == SEC_E_OK
+            assert dispatch_va(mut st, init_ctx_fn, Win64Args {}) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
+            assert dispatch_va(mut st, enc_msg_fn, Win64Args {}) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
+            assert dispatch_va(mut st, acq_fn, Win64Args {}) == .Some(status_to_rax(SEC_E_SECPKG_NOT_FOUND))
             assert dispatch_name(mut st, "schannel.dll", "SslEmptyCacheW", Win64Args {}) == .Some(1u64)
 
             // SslCrackCertificate delegates to Apple Security.framework.
@@ -1072,20 +1074,204 @@ test "secur32 and sspicli sspi exports have zero collisions with win32_crypt32" 
             assert export_va(SECUR32_DLL, "SslEmptyCacheA").is_none()
 
             // Dispatch key SSPI exports directly through secur32.dll with honest status codes.
+            let page = alloc_scratch()
             let st = CryptExtraState.new()
-            defer { st.destroy() }
+            defer {
+                st.destroy_with_tls()
+                free_scratch(page)
+            }
+            let bogus_h = page + 0x10
+            assert guest_write_u64(bogus_h, 0xDEAD_BEEFu64)
+            assert guest_write_u64(bogus_h + 8, 0xCAFE_BABEu64)
             assert (dispatch_name(mut st, SECUR32_DLL, "InitSecurityInterfaceW", Win64Args {}) ?? 0u64) != 0u64
             assert dispatch_name(mut st, SECUR32_DLL, "DeleteSecurityContext", Win64Args {}) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
-            assert dispatch_name(mut st, SECUR32_DLL, "DeleteSecurityContext", Win64Args.from_regs(0x1000, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert dispatch_name(mut st, SECUR32_DLL, "DeleteSecurityContext", Win64Args.from_regs(bogus_h, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
             assert dispatch_name(mut st, SECUR32_DLL, "FreeCredentialsHandle", Win64Args {}) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
-            assert dispatch_name(mut st, SECUR32_DLL, "FreeCredentialsHandle", Win64Args.from_regs(0x1000, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
-            assert dispatch_name(mut st, SECUR32_DLL, "EncryptMessage", Win64Args {}) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
-            assert dispatch_name(mut st, SECUR32_DLL, "DecryptMessage", Win64Args {}) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
-            assert dispatch_name(mut st, SSPICLI_DLL, "InitializeSecurityContextW", Win64Args {}) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
-            assert dispatch_name(mut st, SSPICLI_DLL, "AcquireCredentialsHandleW", Win64Args {}) == .Some(status_to_rax(SEC_E_NO_CREDENTIALS))
+            assert dispatch_name(mut st, SECUR32_DLL, "FreeCredentialsHandle", Win64Args.from_regs(bogus_h, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
+            assert dispatch_name(mut st, SECUR32_DLL, "EncryptMessage", Win64Args {}) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
+            assert dispatch_name(mut st, SECUR32_DLL, "DecryptMessage", Win64Args {}) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
+            assert dispatch_name(mut st, SSPICLI_DLL, "InitializeSecurityContextW", Win64Args {}) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
+            assert dispatch_name(mut st, SSPICLI_DLL, "AcquireCredentialsHandleW", Win64Args {}) == .Some(status_to_rax(SEC_E_SECPKG_NOT_FOUND))
             assert dispatch_name(mut st, SECUR32_DLL, "QueryContextAttributesW", Win64Args {}) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
             assert dispatch_name(mut st, SECUR32_DLL, "MakeSignature", Win64Args {}) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
             assert dispatch_name(mut st, SECUR32_DLL, "VerifySignature", Win64Args {}) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
+        }
+    }
+}
+
+test "schannel tls clienthello stream sizes errors and lifecycle" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, win32_crypt32.Crypt32AppleFfi } {
+        provide { DpapiKeyHook.Ephemeral } {
+            let live_before = win32_crypt32.Crypt32AppleFfi.tls_live_count()
+            let page = alloc_scratch()
+            let st = CryptExtraState.new()
+            defer {
+                st.destroy_with_tls()
+                free_scratch(page)
+            }
+
+            let pkg_w_va = page + 0x10
+            let pkg_a_va = page + 0x100
+            let bad_pkg_va = page + 0x180
+            let host_w_va = page + 0x200
+            let host_a_va = page + 0x280
+            write_wide(pkg_w_va, "Microsoft Unified Security Protocol Provider")
+            write_ascii(pkg_a_va, "Schannel")
+            write_wide(bad_pkg_va, "Negotiate")
+            write_wide(host_w_va, "example.invalid")
+            write_ascii(host_a_va, "example.invalid")
+
+            // QuerySecurityPackageInfoA recognizes Schannel and rejects unknown packages.
+            let pp_info = page + 0x300
+            assert dispatch_name(mut st, SECUR32_DLL, "QuerySecurityPackageInfoA", Win64Args.from_regs(pkg_a_va, pp_info, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            let info_va = guest_read_u64(pp_info) ?? 0u64
+            assert info_va != 0u64
+            assert guest_read_u32(info_va + 8) == .Some(SCHANNEL_MAX_TOKEN)
+            assert dispatch_name(mut st, SECUR32_DLL, "FreeContextBuffer", Win64Args.from_regs(info_va, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert dispatch_name(mut st, SECUR32_DLL, "QuerySecurityPackageInfoW", Win64Args.from_regs(bad_pkg_va, pp_info, 0, 0, 0)) == .Some(status_to_rax(SEC_E_SECPKG_NOT_FOUND))
+
+            let auth_va = page + 0x400
+            let cred_va = page + 0x500
+            let ctx_va = page + 0x520
+            let attr_va = page + 0x540
+            let exp_va = page + 0x548
+            let rsp = page + 0x600
+
+            // TLS 1.3-only credential is rejected honestly (SecureTransport caps at TLS 1.2).
+            let zeros80: [u8; 80] = [0u8; 80]
+            assert guest_write_exact(auth_va, zeros80)
+            assert guest_write_u32(auth_va + 0x00, SCHANNEL_CRED_VERSION)
+            assert guest_write_u32(auth_va + 0x38, SP_PROT_TLS1_3_CLIENT)
+            write_stack_args(rsp, [auth_va, 0u64, 0u64, cred_va, exp_va])
+            assert dispatch_name(mut st, SECUR32_DLL, "AcquireCredentialsHandleW", Win64Args.from_regs(0, pkg_w_va, SECPKG_CRED_OUTBOUND.to_u64(), 0, rsp)) == .Some(status_to_rax(SEC_E_ALGORITHM_MISMATCH))
+
+            // TLS 1.2 | TLS 1.3 outbound credential succeeds and negotiates TLS 1.2.
+            assert guest_write_u32(auth_va + 0x38, SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT)
+            assert guest_write_u32(auth_va + 0x48, SCH_CRED_MANUAL_CRED_VALIDATION)
+            assert dispatch_name(mut st, SECUR32_DLL, "AcquireCredentialsHandleW", Win64Args.from_regs(0, pkg_w_va, SECPKG_CRED_OUTBOUND.to_u64(), 0, rsp)) == .Some(status_to_rax(SEC_E_OK))
+            assert st.live_sspi_cred_count() == 1
+            let prot_out = page + 0x560
+            assert dispatch_name(mut st, SECUR32_DLL, "QueryCredentialsAttributesW", Win64Args.from_regs(cred_va, SECPKG_ATTR_SUPPORTED_PROTOCOLS.to_u64(), prot_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(prot_out) == .Some(SP_PROT_TLS1_2_CLIENT)
+
+            // InitializeSecurityContextW emits a real TLS ClientHello (0x16 0x03 ... 0x01) with SEC_I_CONTINUE_NEEDED.
+            let out_desc = page + 0x700
+            let out_buf_ent = page + 0x720
+            assert guest_write_u32(out_desc + 0, SECBUFFER_VERSION)
+            assert guest_write_u32(out_desc + 4, 1u32)
+            assert guest_write_u64(out_desc + 8, out_buf_ent)
+            assert guest_write_u32(out_buf_ent + 0, 0u32)
+            assert guest_write_u32(out_buf_ent + 4, SECBUFFER_TOKEN)
+            assert guest_write_u64(out_buf_ent + 8, 0u64)
+
+            let req_flags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM
+            write_stack_args(rsp, [0u64, 0u64, 0u64, 0u64, ctx_va, out_desc, attr_va, exp_va])
+            let isc_res = dispatch_name(mut st, SECUR32_DLL, "InitializeSecurityContextW", Win64Args.from_regs(cred_va, 0, host_w_va, req_flags.to_u64(), rsp))
+            assert isc_res == .Some(status_to_rax(SEC_I_CONTINUE_NEEDED))
+            assert st.live_tls_context_count() == 1
+
+            let tok_len = guest_read_u32(out_buf_ent + 0) ?? 0u32
+            let tok_va = guest_read_u64(out_buf_ent + 8) ?? 0u64
+            assert tok_len >= 40u32 && tok_va != 0u64
+            assert guest_read_u8(tok_va + 0) == .Some(0x16u8) // TLS Handshake record
+            assert guest_read_u8(tok_va + 1) == .Some(0x03u8) // TLS major version 3
+            assert guest_read_u8(tok_va + 5) == .Some(0x01u8) // ClientHello
+            assert dispatch_name(mut st, SECUR32_DLL, "FreeContextBuffer", Win64Args.from_regs(tok_va, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+
+            // QueryContextAttributesW(SECPKG_ATTR_STREAM_SIZES).
+            let ss_va = page + 0x800
+            assert dispatch_name(mut st, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(ctx_va, SECPKG_ATTR_STREAM_SIZES.to_u64(), ss_va, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(ss_va + 0x00) == .Some(SCHANNEL_STREAM_HEADER)
+            assert guest_read_u32(ss_va + 0x04) == .Some(SCHANNEL_STREAM_TRAILER)
+            assert guest_read_u32(ss_va + 0x08) == .Some(SCHANNEL_STREAM_MAX_MESSAGE)
+            assert guest_read_u32(ss_va + 0x0C) == .Some(SCHANNEL_STREAM_BUFFERS)
+            assert guest_read_u32(ss_va + 0x10) == .Some(SCHANNEL_STREAM_BLOCK_SIZE)
+
+            // Issuer list is empty; connection info and remote cert fail before handshake completes.
+            assert dispatch_name(mut st, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(ctx_va, SECPKG_ATTR_ISSUER_LIST_EX.to_u64(), ss_va, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(ss_va + 8) == .Some(0u32)
+            assert dispatch_name(mut st, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(ctx_va, SECPKG_ATTR_CONNECTION_INFO.to_u64(), ss_va, 0, 0)) == .Some(status_to_rax(SEC_E_OUT_OF_SEQUENCE))
+            assert dispatch_name(mut st, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(ctx_va, SECPKG_ATTR_REMOTE_CERT_CONTEXT.to_u64(), ss_va, 0, 0)) == .Some(status_to_rax(SEC_E_NO_CREDENTIALS))
+
+            // Partial TLS record header returns SEC_E_INCOMPLETE_MESSAGE with SECBUFFER_MISSING == 2.
+            let in_desc = page + 0x900
+            let in_bufs = page + 0x920
+            let partial_va = page + 0x980
+            assert guest_write_exact(partial_va, [0x16u8, 0x03u8, 0x03u8])
+            assert guest_write_u32(in_desc + 0, SECBUFFER_VERSION)
+            assert guest_write_u32(in_desc + 4, 2u32)
+            assert guest_write_u64(in_desc + 8, in_bufs)
+            assert guest_write_u32(in_bufs + 0, 3u32)
+            assert guest_write_u32(in_bufs + 4, SECBUFFER_TOKEN)
+            assert guest_write_u64(in_bufs + 8, partial_va)
+            assert guest_write_u32(in_bufs + 16, 0u32)
+            assert guest_write_u32(in_bufs + 20, SECBUFFER_EMPTY)
+            assert guest_write_u64(in_bufs + 24, 0u64)
+            write_stack_args(rsp, [0u64, 0u64, in_desc, 0u64, ctx_va, out_desc, attr_va, exp_va])
+            assert dispatch_name(mut st, SECUR32_DLL, "InitializeSecurityContextW", Win64Args.from_regs(cred_va, ctx_va, host_w_va, req_flags.to_u64(), rsp)) == .Some(status_to_rax(SEC_E_INCOMPLETE_MESSAGE))
+            assert guest_read_u32(in_bufs + 16) == .Some(2u32)
+            assert guest_read_u32(in_bufs + 20) == .Some(SECBUFFER_MISSING)
+
+            // Bogus non-TLS record header returns SEC_E_INVALID_TOKEN.
+            assert guest_write_exact(partial_va, [0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8])
+            assert guest_write_u32(in_bufs + 0, 6u32)
+            assert guest_write_u32(in_bufs + 20, SECBUFFER_EMPTY)
+            assert dispatch_name(mut st, SECUR32_DLL, "InitializeSecurityContextW", Win64Args.from_regs(cred_va, ctx_va, host_w_va, req_flags.to_u64(), rsp)) == .Some(status_to_rax(SEC_E_INVALID_TOKEN))
+
+            // ApplyControlToken(SCHANNEL_SHUTDOWN) + InitializeSecurityContextW closes cleanly.
+            let ctrl_va = page + 0x9C0
+            assert guest_write_u32(ctrl_va, SCHANNEL_SHUTDOWN)
+            assert guest_write_u32(in_bufs + 0, 4u32)
+            assert guest_write_u32(in_bufs + 4, SECBUFFER_TOKEN)
+            assert guest_write_u64(in_bufs + 8, ctrl_va)
+            assert guest_write_u32(in_desc + 4, 1u32)
+            assert dispatch_name(mut st, SECUR32_DLL, "ApplyControlToken", Win64Args.from_regs(ctx_va, in_desc, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            write_stack_args(rsp, [0u64, 0u64, 0u64, 0u64, ctx_va, out_desc, attr_va, exp_va])
+            assert dispatch_name(mut st, SECUR32_DLL, "InitializeSecurityContextW", Win64Args.from_regs(cred_va, ctx_va, host_w_va, req_flags.to_u64(), rsp)) == .Some(status_to_rax(SEC_E_OK))
+            let close_tok_va = guest_read_u64(out_buf_ent + 8) ?? 0u64
+            if close_tok_va != 0u64 {
+                assert schannel_free_context_buffer(mut st, close_tok_va) == SEC_E_OK
+            }
+
+            // DeleteSecurityContext & FreeCredentialsHandle (and double-free rejection).
+            assert dispatch_name(mut st, SECUR32_DLL, "DeleteSecurityContext", Win64Args.from_regs(ctx_va, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert dispatch_name(mut st, SECUR32_DLL, "DeleteSecurityContext", Win64Args.from_regs(ctx_va, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
+            assert dispatch_name(mut st, SECUR32_DLL, "FreeCredentialsHandle", Win64Args.from_regs(cred_va, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert dispatch_name(mut st, SECUR32_DLL, "FreeCredentialsHandle", Win64Args.from_regs(cred_va, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
+            assert st.live_tls_context_count() == 0
+            assert st.live_sspi_cred_count() == 0
+            assert win32_crypt32.Crypt32AppleFfi.tls_live_count() == live_before
+
+            // Caller-supplied undersized buffer via SecurityFunctionTableA returns SEC_E_BUFFER_TOO_SMALL,
+            // and retry with a larger buffer succeeds without losing the queued ClientHello.
+            let tbl_a = init_security_interface_a(mut st)
+            let acq_a = guest_read_u64(tbl_a + 8 + 2 * 8) ?? 0u64
+            let isc_a = guest_read_u64(tbl_a + 8 + 5 * 8) ?? 0u64
+            let del_a = guest_read_u64(tbl_a + 8 + 8 * 8) ?? 0u64
+            let free_a = guest_read_u64(tbl_a + 8 + 3 * 8) ?? 0u64
+            write_stack_args(rsp, [0u64, 0u64, 0u64, cred_va, 0u64])
+            assert dispatch_va(mut st, acq_a, Win64Args.from_regs(0, pkg_a_va, SECPKG_CRED_OUTBOUND.to_u64(), 0, rsp)) == .Some(status_to_rax(SEC_E_OK))
+            let caller_buf = page + 0x1000
+            assert guest_write_u32(out_buf_ent + 0, 8u32)
+            assert guest_write_u32(out_buf_ent + 4, SECBUFFER_TOKEN)
+            assert guest_write_u64(out_buf_ent + 8, caller_buf)
+            let no_alloc_req = ISC_REQ_STREAM | ISC_REQ_CONFIDENTIALITY
+            write_stack_args(rsp, [0u64, 0u64, 0u64, 0u64, ctx_va, out_desc, attr_va, 0u64])
+            assert dispatch_va(mut st, isc_a, Win64Args.from_regs(cred_va, 0, host_a_va, no_alloc_req.to_u64(), rsp)) == .Some(status_to_rax(SEC_E_BUFFER_TOO_SMALL))
+            // Clean up context after caller-buffer test and also verify destroy_with_tls.
+            assert guest_write_u32(out_buf_ent + 0, 4096u32)
+            assert guest_write_u32(out_buf_ent + 4, SECBUFFER_TOKEN)
+            assert guest_write_u64(out_buf_ent + 8, caller_buf)
+            write_stack_args(rsp, [0u64, 0u64, 0u64, 0u64, ctx_va, out_desc, attr_va, 0u64])
+            assert dispatch_va(mut st, isc_a, Win64Args.from_regs(cred_va, ctx_va, host_a_va, no_alloc_req.to_u64(), rsp)) == .Some(status_to_rax(SEC_I_CONTINUE_NEEDED))
+            assert (guest_read_u32(out_buf_ent + 0) ?? 0u32) >= 40u32
+            assert guest_read_u8(caller_buf + 0) == .Some(0x16u8)
+            assert guest_read_u8(caller_buf + 1) == .Some(0x03u8)
+            assert guest_read_u8(caller_buf + 5) == .Some(0x01u8)
+            assert dispatch_va(mut st, del_a, Win64Args.from_regs(ctx_va, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert dispatch_va(mut st, free_a, Win64Args.from_regs(cred_va, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert st.live_alloc_count() == 0
+            assert win32_crypt32.Crypt32AppleFfi.tls_live_count() == live_before
         }
     }
 }

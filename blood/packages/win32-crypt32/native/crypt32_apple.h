@@ -10,26 +10,62 @@ extern "C" {
 /* ABI contract version returned by `aspf_c32_abi_version`. */
 #define ASPF_C32_ABI_VERSION 1u
 
-/* Bounded limits guarding DER parsing and chain/anchor flattening. */
+/* Bounded limits guarding DER, CMS, PFX, hash, and chain/anchor flattening. */
 #define ASPF_C32_MAX_DER_LEN (1024u * 1024u)
+#define ASPF_C32_MAX_CMS_LEN (16u * 1024u * 1024u)
+#define ASPF_C32_MAX_PFX_LEN (16u * 1024u * 1024u)
+#define ASPF_C32_MAX_HASH_LEN (16u * 1024u * 1024u)
 #define ASPF_C32_MAX_CHAIN 64u
 #define ASPF_C32_MAX_ANCHORS 256u
 #define ASPF_C32_MAX_HOSTNAME 1024u
+#define ASPF_C32_MAX_TLS_RECORD_PAYLOAD 16384u
+#define ASPF_C32_MAX_TLS_RECORD_WIRE (16384u + 2048u)
+#define ASPF_C32_MAX_TLS_BUF (4u * 1024u * 1024u)
 
-/* Status codes returned by all `aspf_c32_*` helpers. */
+/* Status codes returned by certificate/hash/CMS/PFX `aspf_c32_*` helpers. */
 enum {
     ASPF_C32_OK = 0,
     ASPF_C32_ERR_INVALID = -1,
     ASPF_C32_ERR_BUFFER_TOO_SMALL = -2,
     ASPF_C32_ERR_NOMEM = -3,
     ASPF_C32_ERR_INTERNAL = -4,
-    ASPF_C32_ERR_UNSUPPORTED = -5
+    ASPF_C32_ERR_UNSUPPORTED = -5,
+    ASPF_C32_ERR_AUTH = -6,
+    ASPF_C32_ERR_NOT_FOUND = -7
 };
 
 /* Verification flags accepted by `aspf_c32_verify_chain_flat`. */
 enum {
     ASPF_C32_VERIFY_SSL = 1u << 0,
     ASPF_C32_VERIFY_ALLOW_NETWORK = 1u << 1
+};
+
+/* One-shot digest algorithm selectors for `aspf_c32_hash`. */
+enum {
+    ASPF_C32_HASH_MD5 = 1u,
+    ASPF_C32_HASH_SHA1 = 2u,
+    ASPF_C32_HASH_SHA256 = 3u
+};
+
+/* Status codes returned by `aspf_c32_tls_*` synchronous memory-BIO TLS helpers. */
+enum {
+    ASPF_C32_TLS_OK = 0,
+    ASPF_C32_TLS_CONTINUE = 1,
+    ASPF_C32_TLS_INCOMPLETE = 2,
+    ASPF_C32_TLS_EXPIRED = 3,
+    ASPF_C32_TLS_RENEGOTIATE = 4,
+    ASPF_C32_TLS_ERR_INVALID = -1,
+    ASPF_C32_TLS_ERR_HANDLE = -2,
+    ASPF_C32_TLS_ERR_BUFFER = -3,
+    ASPF_C32_TLS_ERR_NOMEM = -4,
+    ASPF_C32_TLS_ERR_UNSUPPORTED = -5,
+    ASPF_C32_TLS_ERR_TOKEN = -6,
+    ASPF_C32_TLS_ERR_UNTRUSTED = -7,
+    ASPF_C32_TLS_ERR_EXPIRED_CERT = -8,
+    ASPF_C32_TLS_ERR_HOSTNAME = -9,
+    ASPF_C32_TLS_ERR_HANDSHAKE = -10,
+    ASPF_C32_TLS_ERR_ALGO = -11,
+    ASPF_C32_TLS_ERR_DECRYPT = -12
 };
 
 /* Return `ASPF_C32_ABI_VERSION` (`1`). */
@@ -39,11 +75,6 @@ uint32_t aspf_c32_abi_version(void);
  * Validate a single DER-encoded X.509 certificate with Apple
  * `SecCertificateCreateWithData` and optionally extract its UTF-8 subject
  * summary (without trailing NUL) and big-endian serial number bytes.
- *
- * Passing `subj_len != NULL` with `subj_buf == NULL` (or `subj_cap` too small)
- * writes the required UTF-8 byte length into `*subj_len` and returns
- * `ASPF_C32_ERR_BUFFER_TOO_SMALL` (same for `serial_len`). Passing both pointer
- * and length output as `NULL` skips retrieving that field.
  */
 int32_t aspf_c32_cert_validate_and_info(
     const uint8_t *der,
@@ -59,12 +90,6 @@ int32_t aspf_c32_cert_validate_and_info(
 /*
  * Evaluate a DER-encoded X.509 certificate chain (`ders[0]` = leaf, optional
  * intermediates in `ders[1..count)`) via Apple `SecTrustEvaluateWithError`.
- *
- * Always disables network fetches (`SecTrustSetNetworkFetchAllowed(trust, false)`).
- * Uses `SecPolicyCreateSSL(true, hostname)` when `hostname_len > 0`, otherwise
- * `SecPolicyCreateBasicX509()`. When `anchors_only != 0`, only `anchors` (or an
- * empty anchor set when `anchor_count == 0`) are trusted. Sets `*out_trusted`
- * to `1` strictly when `SecTrustEvaluateWithError` returns `true`, else `0`.
  */
 int32_t aspf_c32_verify_chain(
     const uint8_t *const *ders,
@@ -81,14 +106,7 @@ int32_t aspf_c32_verify_chain(
 
 /*
  * Flat-buffer counterpart to `aspf_c32_verify_chain` avoiding nested pointer
- * arrays across the Blood FFI boundary. `certs_blob` holds `cert_count`
- * concatenated DER certificates whose exact lengths sum to `certs_blob_len`
- * (and likewise for `anchors_blob` / `anchor_lens` / `anchor_count`).
- *
- * `flags` is a bitmask of `ASPF_C32_VERIFY_*`. Network fetch stays disabled
- * unless `ASPF_C32_VERIFY_ALLOW_NETWORK` is explicitly set. When
- * `out_osstatus != NULL`, receives `0` on trust or the `CFErrorGetCode` value
- * reported by `SecTrustEvaluateWithError` on rejection.
+ * arrays across the Blood FFI boundary.
  */
 int32_t aspf_c32_verify_chain_flat(
     const uint8_t *certs_blob,
@@ -105,6 +123,170 @@ int32_t aspf_c32_verify_chain_flat(
     uint32_t flags,
     uint32_t *out_trusted,
     int32_t *out_osstatus
+);
+
+/*
+ * Compute a one-shot digest (`ASPF_C32_HASH_MD5`, `SHA1`, or `SHA256`) via
+ * Apple `CommonCrypto` (`<CommonCrypto/CommonDigest.h>`).
+ */
+int32_t aspf_c32_hash(
+    uint32_t alg,
+    const uint8_t *data,
+    uint32_t data_len,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_len
+);
+
+/*
+ * Validate and inspect a DER-encoded CMS/PKCS#7 message with Apple
+ * `CMSDecoder` (stateless, in-memory, never touches the host Keychain).
+ */
+int32_t aspf_c32_cms_inspect(
+    const uint8_t *der,
+    uint32_t der_len,
+    uint32_t *out_num_signers,
+    uint32_t *out_num_certs,
+    uint32_t *out_has_content
+);
+
+/*
+ * Extract the encapsulated content bytes of a DER CMS/PKCS#7 message via
+ * Apple `CMSDecoder`. Returns `ASPF_C32_ERR_NOT_FOUND` for detached messages.
+ */
+int32_t aspf_c32_cms_copy_content(
+    const uint8_t *der,
+    uint32_t der_len,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_len
+);
+
+/*
+ * Extract the `cert_index`-th DER certificate from a CMS/PKCS#7 message via
+ * Apple `CMSDecoderCopyAllCerts`.
+ */
+int32_t aspf_c32_cms_copy_cert(
+    const uint8_t *der,
+    uint32_t der_len,
+    uint32_t cert_index,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_len
+);
+
+/*
+ * Extract certificates from a DER PKCS#12/PFX blob strictly in memory using
+ * `SecPKCS12Import` with `kSecImportToMemoryOnly = kCFBooleanTrue` (macOS 15+
+ * / iOS 18+; never modifies or prompts the host Keychain). Returns
+ * `ASPF_C32_ERR_UNSUPPORTED` on older OS releases and `ASPF_C32_ERR_AUTH` on
+ * passphrase mismatch.
+ */
+int32_t aspf_c32_pfx_extract_certs(
+    const uint8_t *pfx,
+    uint32_t pfx_len,
+    const uint8_t *pass_utf8,
+    uint32_t pass_len,
+    uint32_t has_pass,
+    uint8_t *certs_blob,
+    uint32_t certs_blob_cap,
+    uint32_t *out_certs_blob_len,
+    uint32_t *cert_lens,
+    uint32_t cert_lens_cap,
+    uint32_t *out_cert_count
+);
+
+/*
+ * Create a synchronous memory-BIO TLS client context backed by Apple
+ * `Security.framework` SecureTransport (`SSLCreateContext` / `SSLSetIOFuncs`).
+ * Supports TLS 1.0 (`0x0301`), TLS 1.1 (`0x0302`), and TLS 1.2 (`0x0303`);
+ * `0` defaults to TLS 1.2 (`0x0303`). SecureTransport caps at TLS 1.2 and
+ * returns `ASPF_C32_TLS_ERR_ALGO` if TLS 1.3 (`0x0304`) is demanded alone.
+ *
+ * When `manual_verify == 0`, Apple `SecTrust` validates the peer chain against
+ * system roots and rejects untrusted/expired/mismatched certificates. When
+ * `manual_verify != 0`, `kSSLSessionOptionBreakOnServerAuth` defers chain
+ * validation to the caller (matching `SCH_CRED_MANUAL_CRED_VALIDATION`).
+ */
+int32_t aspf_c32_tls_create(
+    const char *server_name,
+    uint32_t server_name_len,
+    uint32_t min_ver,
+    uint32_t max_ver,
+    uint32_t manual_verify,
+    uint64_t *out_handle
+);
+
+/* Destroy a TLS client context handle, wiping its I/O scratch buffers. */
+int32_t aspf_c32_tls_destroy(uint64_t handle);
+
+/* Return the number of currently live TLS client contexts (diagnostic/test). */
+uint32_t aspf_c32_tls_live_count(void);
+
+/*
+ * Advance the TLS client handshake synchronously. Only complete TLS records
+ * from `in_buf[0..in_len)` are fed to SecureTransport; any trailing partial
+ * or post-handshake bytes are left unconsumed (`*out_consumed < in_len`).
+ * If `out_cap` is smaller than pending outgoing handshake bytes, returns
+ * `ASPF_C32_TLS_ERR_BUFFER` with required `*out_len` and preserves the queued
+ * output for the next call.
+ */
+int32_t aspf_c32_tls_handshake(
+    uint64_t handle,
+    const uint8_t *in_buf,
+    uint32_t in_len,
+    uint32_t *out_consumed,
+    uint32_t *out_missing,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_len
+);
+
+/* Emit a TLS `close_notify` alert record via `SSLClose`. */
+int32_t aspf_c32_tls_shutdown(
+    uint64_t handle,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_len
+);
+
+/* Encrypt up to 16384 bytes of application data via `SSLWrite`. */
+int32_t aspf_c32_tls_encrypt(
+    uint64_t handle,
+    const uint8_t *plain,
+    uint32_t plain_len,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_len
+);
+
+/* Decrypt one complete TLS record from `in_buf[0..in_len)` via `SSLRead`. */
+int32_t aspf_c32_tls_decrypt(
+    uint64_t handle,
+    const uint8_t *in_buf,
+    uint32_t in_len,
+    uint32_t *out_consumed,
+    uint32_t *out_missing,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_len
+);
+
+/* Query negotiated TLS wire protocol (`0x0301..0x0303`), IANA cipher suite, and readiness. */
+int32_t aspf_c32_tls_get_info(
+    uint64_t handle,
+    uint32_t *out_protocol,
+    uint32_t *out_cipher_suite,
+    uint32_t *out_ready
+);
+
+/* Copy the `index`-th DER certificate from the peer chain after handshake. */
+int32_t aspf_c32_tls_copy_peer_cert(
+    uint64_t handle,
+    uint32_t index,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_len
 );
 
 #ifdef __cplusplus

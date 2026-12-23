@@ -36,14 +36,24 @@ pub const CERT_STORE_ADD_NEWER_INHERIT_PROPERTIES: u32 = 7
 // `CertFindCertificateInStore` find types (`wincrypt.h`).
 pub const CERT_FIND_ANY: u32 = 0x0000_0000
 pub const CERT_FIND_SHA1_HASH: u32 = 0x0001_0000
+pub const CERT_FIND_HASH: u32 = 0x0001_0000
+pub const CERT_FIND_MD5_HASH: u32 = 0x0004_0000
+pub const CERT_FIND_ISSUER_STR_A: u32 = 0x0007_0004
 pub const CERT_FIND_SUBJECT_STR_A: u32 = 0x0007_0007
+pub const CERT_FIND_ISSUER_STR_W: u32 = 0x0008_0004
 pub const CERT_FIND_SUBJECT_STR_W: u32 = 0x0008_0007
 pub const CERT_FIND_SUBJECT_STR: u32 = CERT_FIND_SUBJECT_STR_W
+pub const CERT_FIND_SUBJECT_CERT: u32 = 0x000B_0000
 pub const CERT_FIND_EXISTING: u32 = 0x000D_0000
 
 // `CertGetNameString` types and flags.
+pub const CERT_NAME_EMAIL_TYPE: u32 = 1
+pub const CERT_NAME_RDN_TYPE: u32 = 2
+pub const CERT_NAME_ATTR_TYPE: u32 = 3
 pub const CERT_NAME_SIMPLE_DISPLAY_TYPE: u32 = 4
 pub const CERT_NAME_FRIENDLY_DISPLAY_TYPE: u32 = 5
+pub const CERT_NAME_DNS_TYPE: u32 = 6
+pub const CERT_NAME_URL_TYPE: u32 = 7
 pub const CERT_NAME_ISSUER_FLAG: u32 = 0x0000_0001
 
 // `CertGetCertificateChain` engines and flags.
@@ -79,10 +89,20 @@ priv const GUEST_HEAP_INIT_BYTES: u64 = 64 * 1024
 priv struct CertRecord {
     ctx_va: u64
     der_va: u64
+    info_va: u64
     encoding_type: u32
     der: Vec<u8>
     subject: str
     serial: Vec<u8>
+    serial_le: Vec<u8>
+    issuer_der: Vec<u8>
+    subject_der: Vec<u8>
+    sha1: Vec<u8>
+    md5: Vec<u8>
+    sha256: Vec<u8>
+    pubkey_md5: Vec<u8>
+    extensions: Vec<ParsedExtension>
+    props: Map<u32, Vec<u8>>
     refcount: u64
     store_handle: u64
     in_store: bool
@@ -135,8 +155,11 @@ pub fn UserIdentity.default_identity() -> UserIdentity {
 pub struct Crypt32State {
     priv stores: win32_rt_base.HandleTable<StoreRecord>
     priv chains: win32_rt_base.HandleTable<ChainRecord>
+    priv msgs: win32_rt_base.HandleTable<MsgRecord>
+    priv engines: win32_rt_base.HandleTable<ChainEngineRecord>
     priv certs: Map<u64, CertRecord>
     priv heap: Option<win32_rt_base.GuestHeap>
+    priv local_ptrs: Set<u64>
     priv next_seq: u64
     priv pinned_anchors: Vec<Vec<u8>>
     priv anchors_only: bool
@@ -153,8 +176,11 @@ pub fn Crypt32State.new() -> Crypt32State {
     Crypt32State {
         stores: win32_rt_base.HandleTable.new()
         chains: win32_rt_base.HandleTable.new()
+        msgs: win32_rt_base.HandleTable.new()
+        engines: win32_rt_base.HandleTable.new()
         certs: Map.new()
         heap: .None
+        local_ptrs: Set.new()
         next_seq: 1
         pinned_anchors: Vec.new()
         anchors_only: false
@@ -236,6 +262,33 @@ pub fn Crypt32State.live_chain_count(state: Crypt32State) -> u64 {
     state.chains.handle_count()
 }
 
+/// Return the number of currently open `HCRYPTMSG` handles.
+pub fn Crypt32State.live_msg_count(state: Crypt32State) -> u64 {
+    state.msgs.handle_count()
+}
+
+/// Return `true` iff `va` is a buffer allocated by `CryptDecodeObjectEx` /
+/// `CryptEncodeObjectEx` with `CRYPT_*_ALLOC_FLAG` in `state`.
+pub fn Crypt32State.is_local_buffer(state: Crypt32State, va: u64) -> bool {
+    va != 0 && state.local_ptrs.contains(va)
+}
+
+/// Free a buffer allocated by `CryptDecodeObjectEx` / `CryptEncodeObjectEx`
+/// (`LocalFree`-compatible). Returns `true` for `NULL` or owned buffers.
+pub fn Crypt32State.local_free(
+    mut state: Crypt32State,
+    va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0 {
+        return true
+    }
+    if !state.local_ptrs.remove(va) {
+        return false
+    }
+    heap_free_bytes(mut state, va)
+    true
+}
+
 /// Return the current reference count of a live `CERT_CONTEXT` (`0` if invalid/freed).
 pub fn Crypt32State.cert_refcount(state: Crypt32State, ctx_va: u64) -> u64 {
     match state.certs.get_view(ctx_va) {
@@ -274,6 +327,9 @@ pub fn Crypt32State.destroy(mut state: Crypt32State) needs { port_guest_mem.Gues
     state.certs = Map.new()
     state.stores = win32_rt_base.HandleTable.new()
     state.chains = win32_rt_base.HandleTable.new()
+    state.msgs = win32_rt_base.HandleTable.new()
+    state.engines = win32_rt_base.HandleTable.new()
+    state.local_ptrs = Set.new()
     state.pinned_anchors.clear()
     state.vfs = .None
     state.destroyed = true
@@ -339,12 +395,33 @@ priv fn heap_free_bytes(
     }
 }
 
+priv struct CertDigests {
+    sha1: Vec<u8>
+    md5: Vec<u8>
+    sha256: Vec<u8>
+    pubkey_md5: Vec<u8>
+}
+
+priv fn compute_cert_digests(der: [u8]) -> CertDigests needs { Crypt32AppleFfi } {
+    let sha1 = (try compute_digest(C32_HASH_SHA1, der)).ok() ?? Vec.new()
+    let md5 = (try compute_digest(C32_HASH_MD5, der)).ok() ?? Vec.new()
+    let sha256 = (try compute_digest(C32_HASH_SHA256, der)).ok() ?? Vec.new()
+    let pubkey_md5: Vec<u8> = if parse_x509_tbs(der) is .Some(tbs) && !tbs.spki_pub_bytes.is_empty() {
+        (try compute_digest(C32_HASH_MD5, tbs.spki_pub_bytes.view_of())).ok() ?? Vec.new()
+    } else {
+        Vec.new()
+    }
+    CertDigests { sha1, md5, sha256, pubkey_md5 }
+}
+
 priv fn alloc_cert_context_record(
     mut state: Crypt32State,
     encoding_type: u32,
     der: [u8],
     subject: str,
     serial: [u8],
+    digests: CertDigests,
+    props: Map<u32, Vec<u8>>,
     initial_refs: u64,
     store_handle: u64,
     in_store: bool,
@@ -361,15 +438,28 @@ priv fn alloc_cert_context_record(
         set_last_error(ERROR_NOT_ENOUGH_MEMORY)
         return .None
     }
+    let info_va: u64 = 0
+    let serial_le: Vec<u8> = be_int_to_le_bytes(serial)
+    let issuer_der: Vec<u8> = Vec.new()
+    let subject_der: Vec<u8> = Vec.new()
+    let extensions: Vec<ParsedExtension> = Vec.new()
+    if parse_x509_tbs(der) is .Some(tbs) {
+        serial_le = clone_u8_slice(tbs.serial_le.view_of())
+        issuer_der = clone_u8_slice(tbs.issuer_der.view_of())
+        subject_der = clone_u8_slice(tbs.subject_der.view_of())
+        extensions = clone_ext_list(tbs.extensions.view_of())
+        info_va = alloc_cert_info_guest(mut state, tbs) ?? 0
+    }
     let hdr = std.bytes.Bytes.with_capacity(CERT_CONTEXT_SIZE)
     hdr.push_u32_le(encoding_type)
     hdr.push_u32_le(0u32)
     hdr.push_u64_le(der_va)
     hdr.push_u32_le(der.len().to_u32())
     hdr.push_u32_le(0u32)
-    hdr.push_u64_le(0u64) // pCertInfo: intentionally NULL (DER parsed via Security.framework)
+    hdr.push_u64_le(info_va)
     hdr.push_u64_le(store_handle)
     if !guest_write_exact(ctx_va, hdr.view_of()) {
+        if info_va != 0 { heap_free_bytes(mut state, info_va) }
         heap_free_bytes(mut state, der_va)
         heap_free_bytes(mut state, ctx_va)
         set_last_error(ERROR_NOT_ENOUGH_MEMORY)
@@ -382,10 +472,20 @@ priv fn alloc_cert_context_record(
     let rec = CertRecord {
         ctx_va
         der_va
+        info_va
         encoding_type
         der: std.bytes.Bytes.into_vec(move der_copy)
         subject: subject.clone()
         serial: std.bytes.Bytes.into_vec(move serial_copy)
+        serial_le
+        issuer_der
+        subject_der
+        sha1: clone_u8_slice(digests.sha1.view_of())
+        md5: clone_u8_slice(digests.md5.view_of())
+        sha256: clone_u8_slice(digests.sha256.view_of())
+        pubkey_md5: clone_u8_slice(digests.pubkey_md5.view_of())
+        extensions
+        props: clone_props_map(props)
         refcount: initial_refs
         store_handle
         in_store
@@ -399,9 +499,11 @@ priv fn destroy_cert_guest_mem(
     mut state: Crypt32State,
     ctx_va: u64,
     der_va: u64,
+    info_va: u64,
 ) needs { port_guest_mem.GuestMemSys } {
     let zeros: [u8; 40] = [0u8; 40]
     let _ = guest_write_exact(ctx_va, zeros)
+    if info_va != 0 { heap_free_bytes(mut state, info_va) }
     heap_free_bytes(mut state, der_va)
     heap_free_bytes(mut state, ctx_va)
 }
@@ -431,7 +533,8 @@ priv fn release_cert_ref(mut state: Crypt32State, ctx_va: u64) -> bool needs { p
         return true
     }
     let der_va = rec.der_va
-    destroy_cert_guest_mem(mut state, ctx_va, der_va)
+    let info_va = rec.info_va
+    destroy_cert_guest_mem(mut state, ctx_va, der_va, info_va)
     true
 }
 
@@ -501,6 +604,8 @@ priv fn add_validated_cert_to_store(
     der: [u8],
     subject: str,
     serial: [u8],
+    digests: CertDigests,
+    src_props: Map<u32, Vec<u8>>,
     disposition: u32,
     pp_cert_context: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
@@ -540,6 +645,7 @@ priv fn add_validated_cert_to_store(
         }
     }
 
+    let eff_props = clone_props_map(src_props)
     let existing = find_store_cert_by_der(state, inner, der)
     if existing is .Some(old_va) {
         match disposition {
@@ -559,6 +665,15 @@ priv fn add_validated_cert_to_store(
             CERT_STORE_ADD_REPLACE_EXISTING | CERT_STORE_ADD_REPLACE_EXISTING_INHERIT_PROPERTIES => {
                 let _ = store_remove_ctx(mut state, inner, old_va)
                 if state.certs.remove(old_va) is .Some(old_rec) {
+                    if disposition == CERT_STORE_ADD_REPLACE_EXISTING_INHERIT_PROPERTIES {
+                        for k in old_rec.props.keys_view() {
+                            if !eff_props.contains(k) {
+                                if old_rec.props.get_view(k) is .Some(v) {
+                                    eff_props.insert(k, clone_u8_slice(v.view_of()))
+                                }
+                            }
+                        }
+                    }
                     old_rec.in_store = false
                     state.certs.insert(old_va, move old_rec)
                     let _ = release_cert_ref(mut state, old_va)
@@ -577,6 +692,8 @@ priv fn add_validated_cert_to_store(
         der,
         subject,
         serial,
+        digests,
+        eff_props,
         init_refs,
         h_store,
         true,
@@ -733,7 +850,8 @@ pub fn cert_close_store(
             }
             if force || !ext_refs {
                 let der_va = rec.der_va
-                destroy_cert_guest_mem(mut state, ctx_va, der_va)
+                let info_va = rec.info_va
+                destroy_cert_guest_mem(mut state, ctx_va, der_va, info_va)
             } else {
                 rec.in_store = false
                 rec.refcount -= 1
@@ -748,9 +866,80 @@ pub fn cert_close_store(
     WIN32_TRUE
 }
 
+/// Create a guest-visible `CERT_CONTEXT` directly from host-side DER bytes
+/// (used by `CryptQueryObject` and `win32_crypt_extra` Schannel
+/// `SECPKG_ATTR_REMOTE_CERT_CONTEXT`). Returns `0` on error.
+pub fn cert_create_certificate_context_from_der(
+    mut state: Crypt32State,
+    dw_cert_encoding_type: u32,
+    der: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if (dw_cert_encoding_type & X509_ASN_ENCODING) == 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if der.is_empty() || der.len() > C32_MAX_DER_LEN {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let info = match (try validate_cert_der(der)) {
+        .Ok(v) => v
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            return 0
+        }
+    }
+    let digests = compute_cert_digests(der)
+    let empty_props: Map<u32, Vec<u8>> = Map.new()
+    match alloc_cert_context_record(
+        mut state,
+        X509_ASN_ENCODING,
+        der,
+        info.subject,
+        info.serial.view_of(),
+        digests,
+        empty_props,
+        1,
+        0,
+        false,
+        0,
+    ) {
+        .Some(va) => va
+        .None => 0
+    }
+}
+
+priv fn add_der_cert_to_store_internal(
+    mut state: Crypt32State,
+    h_cert_store: u64,
+    der: [u8],
+    disposition: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi } {
+    let .Ok(info) = (try validate_cert_der(der)) else { return false }
+    let digests = compute_cert_digests(der)
+    let empty_props: Map<u32, Vec<u8>> = Map.new()
+    add_validated_cert_to_store(
+        mut state,
+        h_cert_store,
+        X509_ASN_ENCODING,
+        der,
+        info.subject,
+        info.serial.view_of(),
+        digests,
+        empty_props,
+        disposition,
+        0,
+    ) == WIN32_TRUE
+}
+
 /// Win32 `CertCreateCertificateContext`. Validates `pbCertEncoded` via Apple
 /// `SecCertificateCreateWithData` and allocates a guest-visible 40-byte
-/// `CERT_CONTEXT` and copied DER buffer on `PROT_RW` guest pages.
+/// `CERT_CONTEXT`, populated `CERT_INFO`, and copied DER buffer on `PROT_RW`
+/// guest pages.
 pub fn cert_create_certificate_context(
     mut state: Crypt32State,
     dw_cert_encoding_type: u32,
@@ -775,27 +964,7 @@ pub fn cert_create_certificate_context(
         set_last_error(ERROR_NOACCESS)
         return 0
     }
-    let info = match (try validate_cert_der(der.view_of())) {
-        .Ok(v) => v
-        .Err(e) => {
-            set_last_error(e.win32_code())
-            return 0
-        }
-    }
-    match alloc_cert_context_record(
-        mut state,
-        X509_ASN_ENCODING,
-        der.view_of(),
-        info.subject,
-        info.serial.view_of(),
-        1,
-        0,
-        false,
-        0,
-    ) {
-        .Some(va) => va
-        .None => 0
-    }
+    cert_create_certificate_context_from_der(mut state, dw_cert_encoding_type, der.view_of())
 }
 
 /// Win32 `CertAddEncodedCertificateToStore`.
@@ -829,6 +998,8 @@ pub fn cert_add_encoded_certificate_to_store(
             return WIN32_FALSE
         }
     }
+    let digests = compute_cert_digests(der.view_of())
+    let empty_props: Map<u32, Vec<u8>> = Map.new()
     add_validated_cert_to_store(
         mut state,
         h_cert_store,
@@ -836,6 +1007,8 @@ pub fn cert_add_encoded_certificate_to_store(
         der.view_of(),
         info.subject,
         info.serial.view_of(),
+        digests,
+        empty_props,
         dw_add_disposition,
         pp_cert_context,
     )
@@ -857,6 +1030,13 @@ pub fn cert_add_certificate_context_to_store(
     let der = src.der.clone()
     let subject = src.subject.clone()
     let serial = src.serial.clone()
+    let digests = CertDigests {
+        sha1: clone_u8_slice(src.sha1.view_of())
+        md5: clone_u8_slice(src.md5.view_of())
+        sha256: clone_u8_slice(src.sha256.view_of())
+        pubkey_md5: clone_u8_slice(src.pubkey_md5.view_of())
+    }
+    let props = clone_props_map(src.props)
     add_validated_cert_to_store(
         mut state,
         h_cert_store,
@@ -864,6 +1044,8 @@ pub fn cert_add_certificate_context_to_store(
         der.view_of(),
         subject,
         serial.view_of(),
+        digests,
+        props,
         dw_add_disposition,
         pp_store_context,
     )
@@ -992,8 +1174,10 @@ pub fn cert_enum_certificates_in_store(
 }
 
 /// Win32 `CertFindCertificateInStore`. Supports `CERT_FIND_ANY`,
-/// `CERT_FIND_EXISTING`, and `CERT_FIND_SUBJECT_STR_{A,W}`; other find types
-/// (including `CERT_FIND_SHA1_HASH`) return `NULL` + `ERROR_NOT_SUPPORTED`.
+/// `CERT_FIND_EXISTING`, `CERT_FIND_SHA1_HASH`, `CERT_FIND_MD5_HASH`,
+/// `CERT_FIND_SUBJECT_CERT`, `CERT_FIND_SUBJECT_STR_{A,W}`, and
+/// `CERT_FIND_ISSUER_STR_{A,W}`; other find types return `NULL` +
+/// `ERROR_NOT_SUPPORTED`.
 pub fn cert_find_certificate_in_store(
     mut state: Crypt32State,
     h_cert_store: u64,
@@ -1023,6 +1207,9 @@ pub fn cert_find_certificate_in_store(
 
     let target_der: Option<Vec<u8>> = .None
     let target_subj: Option<str> = .None
+    let target_hash: Option<Vec<u8>> = .None
+    let target_issuer_der: Option<Vec<u8>> = .None
+    let target_serial_le: Option<Vec<u8>> = .None
     match dw_find_type {
         CERT_FIND_ANY => {}
         CERT_FIND_EXISTING => {
@@ -1035,7 +1222,39 @@ pub fn cert_find_certificate_in_store(
             }
             target_der = .Some(ref_rec.der.clone())
         }
-        CERT_FIND_SUBJECT_STR_A => {
+        CERT_FIND_SHA1_HASH | CERT_FIND_MD5_HASH => {
+            let .Some(hb) = read_guest_data_blob(pv_find_para, 64) else {
+                if p_prev_cert_context != 0 {
+                    let _ = release_cert_ref(mut state, p_prev_cert_context)
+                }
+                return 0
+            }
+            target_hash = .Some(move hb)
+        }
+        CERT_FIND_SUBJECT_CERT => {
+            if pv_find_para == 0 || !checked_va_span(pv_find_para, 0x40) {
+                if p_prev_cert_context != 0 {
+                    let _ = release_cert_ref(mut state, p_prev_cert_context)
+                }
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return 0
+            }
+            let .Some(ser) = read_guest_data_blob(pv_find_para + 0x08, 256) else {
+                if p_prev_cert_context != 0 {
+                    let _ = release_cert_ref(mut state, p_prev_cert_context)
+                }
+                return 0
+            }
+            let .Some(iss) = read_guest_data_blob(pv_find_para + 0x30, C32_MAX_DER_LEN) else {
+                if p_prev_cert_context != 0 {
+                    let _ = release_cert_ref(mut state, p_prev_cert_context)
+                }
+                return 0
+            }
+            target_serial_le = .Some(move ser)
+            target_issuer_der = .Some(move iss)
+        }
+        CERT_FIND_SUBJECT_STR_A | CERT_FIND_ISSUER_STR_A => {
             let s = match (try win32_rt_base.read_cstr_u8(pv_find_para, 4096)) {
                 .Ok(v) => v
                 .Err(e) => {
@@ -1048,7 +1267,7 @@ pub fn cert_find_certificate_in_store(
             }
             target_subj = .Some(move s)
         }
-        CERT_FIND_SUBJECT_STR_W => {
+        CERT_FIND_SUBJECT_STR_W | CERT_FIND_ISSUER_STR_W => {
             let s = match (try win32_rt_base.read_wstr_u16(pv_find_para, 4096)) {
                 .Ok(v) => v
                 .Err(e) => {
@@ -1083,8 +1302,40 @@ pub fn cert_find_certificate_in_store(
                     .Some(td) => slices_equal(rec.der.view_of(), td.view_of())
                     .None => false
                 }
+                CERT_FIND_SHA1_HASH => match target_hash {
+                    .Some(th) => !rec.sha1.is_empty() && slices_equal(rec.sha1.view_of(), th.view_of())
+                    .None => false
+                }
+                CERT_FIND_MD5_HASH => match target_hash {
+                    .Some(th) => !rec.md5.is_empty() && slices_equal(rec.md5.view_of(), th.view_of())
+                    .None => false
+                }
+                CERT_FIND_SUBJECT_CERT => match (target_issuer_der, target_serial_le) {
+                    (.Some(ti), .Some(ts)) =>
+                        slices_equal(rec.issuer_der.view_of(), ti.view_of())
+                        && slices_equal(rec.serial_le.view_of(), ts.view_of())
+                    _ => false
+                }
                 CERT_FIND_SUBJECT_STR_A | CERT_FIND_SUBJECT_STR_W => match target_subj {
-                    .Some(ts) => ascii_contains_ignore_case(rec.subject, ts)
+                    .Some(ts) => {
+                        if ascii_contains_ignore_case(rec.subject, ts) {
+                            true
+                        } else if parse_x500_name(rec.subject_der.view_of()) is .Some(attrs) {
+                            ascii_contains_ignore_case(format_x500_name(attrs.view_of(), CERT_SIMPLE_NAME_STR), ts)
+                        } else {
+                            false
+                        }
+                    }
+                    .None => false
+                }
+                CERT_FIND_ISSUER_STR_A | CERT_FIND_ISSUER_STR_W => match target_subj {
+                    .Some(ts) => {
+                        if parse_x500_name(rec.issuer_der.view_of()) is .Some(attrs) {
+                            ascii_contains_ignore_case(format_x500_name(attrs.view_of(), CERT_SIMPLE_NAME_STR), ts)
+                        } else {
+                            false
+                        }
+                    }
                     .None => false
                 }
                 _ => false
@@ -1122,20 +1373,115 @@ priv fn cert_get_name_string_impl(
     cch_name_string: u32,
     wide: bool,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
-    let _ = pv_type_para
-    if (dw_flags & CERT_NAME_ISSUER_FLAG) != 0u32 {
-        set_last_error(ERROR_NOT_SUPPORTED)
-        return 0u32
-    }
-    if dw_type != CERT_NAME_SIMPLE_DISPLAY_TYPE && dw_type != CERT_NAME_FRIENDLY_DISPLAY_TYPE {
-        set_last_error(ERROR_NOT_SUPPORTED)
-        return 0u32
-    }
     let .Some(rec) = state.certs.get_view(p_cert_context) else {
         set_last_error(ERROR_INVALID_HANDLE)
         return 0u32
     }
-    let text = rec.subject
+    let is_issuer = (dw_flags & CERT_NAME_ISSUER_FLAG) != 0u32
+    let name_der: [u8] = if is_issuer { rec.issuer_der.view_of() } else { rec.subject_der.view_of() }
+    let attrs = parse_x500_name(name_der) ?? Vec.new()
+    let text: str = match dw_type {
+        CERT_NAME_SIMPLE_DISPLAY_TYPE => {
+            if !is_issuer {
+                rec.subject.clone()
+            } else {
+                find_rdn_attr(attrs.view_of(), "2.5.4.3")
+                    ?? (find_rdn_attr(attrs.view_of(), "2.5.4.11")
+                    ?? (find_rdn_attr(attrs.view_of(), "2.5.4.10") ?? ""))
+            }
+        }
+        CERT_NAME_FRIENDLY_DISPLAY_TYPE => {
+            if !is_issuer {
+                if rec.props.get_view(CERT_FRIENDLY_NAME_PROP_ID) is .Some(fn_bytes) && (fn_bytes.len() % 2) == 0 && !fn_bytes.is_empty() {
+                    let units: Vec<u16> = Vec.with_capacity(fn_bytes.len() / 2)
+                    let i: u64 = 0
+                    while i + 2 <= fn_bytes.len() {
+                        let u = std.bytes.load_u16_le(fn_bytes.view_of(), i)
+                        if u == 0u16 { break }
+                        units.push(u)
+                        i += 2
+                    }
+                    let out = std.bytes.Bytes.with_capacity(units.len())
+                    for u in units {
+                        if u < 0x80u16 {
+                            out.push_byte(u.to_u8())
+                        } else if u < 0x800u16 {
+                            out.push_byte((0xC0u16 | (u >> 6)).to_u8())
+                            out.push_byte((0x80u16 | (u & 0x3Fu16)).to_u8())
+                        } else {
+                            out.push_byte((0xE0u16 | (u >> 12)).to_u8())
+                            out.push_byte((0x80u16 | ((u >> 6) & 0x3Fu16)).to_u8())
+                            out.push_byte((0x80u16 | (u & 0x3Fu16)).to_u8())
+                        }
+                    }
+                    (try std.bytes.Bytes.into_str(move out)).ok() ?? rec.subject.clone()
+                } else {
+                    rec.subject.clone()
+                }
+            } else {
+                find_rdn_attr(attrs.view_of(), "2.5.4.3")
+                    ?? (find_rdn_attr(attrs.view_of(), "2.5.4.11")
+                    ?? (find_rdn_attr(attrs.view_of(), "2.5.4.10") ?? ""))
+            }
+        }
+        CERT_NAME_RDN_TYPE => {
+            let str_type = if pv_type_para != 0 {
+                guest_read_u32(pv_type_para) ?? CERT_X500_NAME_STR
+            } else {
+                CERT_X500_NAME_STR
+            }
+            format_x500_name(attrs.view_of(), str_type)
+        }
+        CERT_NAME_ATTR_TYPE => {
+            let oid = if pv_type_para != 0 {
+                (try win32_rt_base.read_cstr_u8(pv_type_para, 256)).ok() ?? "2.5.4.3"
+            } else {
+                "2.5.4.3"
+            }
+            find_rdn_attr(attrs.view_of(), oid) ?? ""
+        }
+        CERT_NAME_EMAIL_TYPE => find_rdn_attr(attrs.view_of(), "1.2.840.113549.1.9.1") ?? ""
+        CERT_NAME_DNS_TYPE => {
+            let dns: str = ""
+            if !is_issuer {
+                if find_ext_value(rec.extensions.view_of(), OID_SUBJECT_ALT_NAME2) is .Some(san_der) {
+                    if parse_san_extension(san_der.view_of()) is .Some(entries) {
+                        for e in entries {
+                            if e.choice == CERT_ALT_NAME_DNS_NAME {
+                                dns = decode_asn1_string(TAG_IA5_STRING, e.raw.view_of())
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if dns.is_empty() {
+                find_rdn_attr(attrs.view_of(), "2.5.4.3") ?? ""
+            } else {
+                move dns
+            }
+        }
+        CERT_NAME_URL_TYPE => {
+            let url: str = ""
+            if !is_issuer {
+                if find_ext_value(rec.extensions.view_of(), OID_SUBJECT_ALT_NAME2) is .Some(san_der) {
+                    if parse_san_extension(san_der.view_of()) is .Some(entries) {
+                        for e in entries {
+                            if e.choice == CERT_ALT_NAME_URL {
+                                url = decode_asn1_string(TAG_IA5_STRING, e.raw.view_of())
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            move url
+        }
+        _ => {
+            set_last_error(ERROR_NOT_SUPPORTED)
+            return 0u32
+        }
+    }
     if psz_name_string == 0 || cch_name_string == 0u32 {
         let units = if wide { win32_rt_base.utf16_code_unit_len(text) } else { text.len() }
         let req = units + 1
@@ -1217,9 +1563,21 @@ pub fn cert_get_certificate_chain(
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }
+    let eng_anchors: Vec<Vec<u8>> = clone_der_vec(state.pinned_anchors.view_of())
+    let eng_anchors_only = state.anchors_only
     if h_chain_engine != HCCE_CURRENT_USER && h_chain_engine != HCCE_LOCAL_MACHINE {
-        set_last_error(ERROR_INVALID_HANDLE)
-        return WIN32_FALSE
+        let .Some(e_inner) = untag_handle(h_chain_engine, HCERTENGINE_TAG) else {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+        let .Some(eng) = state.engines.get(e_inner) else {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+        if eng.anchors_only {
+            eng_anchors = clone_der_vec(eng.anchors.view_of())
+            eng_anchors_only = true
+        }
     }
     if p_time != 0 {
         set_last_error(ERROR_NOT_SUPPORTED)
@@ -1267,8 +1625,8 @@ pub fn cert_get_certificate_chain(
     let disable_net = (dw_flags & (CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL | CERT_CHAIN_DISABLE_AIA)) != 0u32
     let record = ChainRecord {
         certs: move chain_certs
-        anchors: clone_der_vec(state.pinned_anchors.view_of())
-        anchors_only: state.anchors_only
+        anchors: move eng_anchors
+        anchors_only: eng_anchors_only
         allow_network: state.allow_network_fetch && !disable_net
     }
     match (try state.chains.insert(.Other, move record)) {

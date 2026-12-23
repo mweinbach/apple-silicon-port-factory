@@ -1,0 +1,940 @@
+/// Clean-room minimal ASN.1/DER TLV reader/writer, OID codec, X.509
+/// `TBSCertificate` extractor, X.500 `Name` (RDN) string formatter/parser, and
+/// RFC 5652 CMS/PKCS#7 `SignedData` extractor for `win32_crypt32`.
+///
+/// Strictly bounds-checked over `[u8]` slices (no `str[a..b]` slicing and no
+/// recursive unbounded traversal).
+namespace win32_crypt32
+
+// Universal ASN.1 DER tags (single-octet).
+priv const TAG_BOOLEAN: u8 = 0x01
+priv const TAG_INTEGER: u8 = 0x02
+priv const TAG_BIT_STRING: u8 = 0x03
+priv const TAG_OCTET_STRING: u8 = 0x04
+priv const TAG_NULL: u8 = 0x05
+priv const TAG_OID: u8 = 0x06
+priv const TAG_UTF8_STRING: u8 = 0x0C
+priv const TAG_PRINTABLE_STRING: u8 = 0x13
+priv const TAG_T61_STRING: u8 = 0x14
+priv const TAG_IA5_STRING: u8 = 0x16
+priv const TAG_UTC_TIME: u8 = 0x17
+priv const TAG_GEN_TIME: u8 = 0x18
+priv const TAG_BMP_STRING: u8 = 0x1E
+priv const TAG_SEQUENCE: u8 = 0x30
+priv const TAG_SET: u8 = 0x31
+
+// Well-known OID strings.
+pub const OID_PKCS7_DATA: str = "1.2.840.113549.1.7.1"
+pub const OID_PKCS7_SIGNED_DATA: str = "1.2.840.113549.1.7.2"
+pub const OID_ENHANCED_KEY_USAGE: str = "2.5.29.37"
+pub const OID_SUBJECT_ALT_NAME2: str = "2.5.29.17"
+pub const OID_SUBJECT_KEY_IDENTIFIER: str = "2.5.29.14"
+pub const OID_KEY_USAGE: str = "2.5.29.15"
+pub const OID_BASIC_CONSTRAINTS2: str = "2.5.29.19"
+
+@derive(Copy, Eq, Show)
+priv struct DerTlv {
+    tag: u8
+    start: u64
+    val_start: u64
+    val_end: u64
+}
+
+priv fn der_read_tlv(data: [u8], pos: u64, end: u64) -> Option<DerTlv> {
+    if pos >= end || end > data.len() {
+        return .None
+    }
+    let tag = data[pos]
+    let p = pos + 1
+    if (tag & 0x1Fu8) == 0x1Fu8 {
+        // High-tag-number form not needed by X.509/PKCS#7 headers.
+        return .None
+    }
+    if p >= end {
+        return .None
+    }
+    let l0 = data[p]
+    p += 1
+    if l0 == 0x80u8 {
+        // Indefinite length (BER) rejected by strict DER reader.
+        return .None
+    }
+    let len: u64 = 0
+    if (l0 & 0x80u8) == 0u8 {
+        len = l0.to_u64()
+    } else {
+        let noct = (l0 & 0x7Fu8).to_u64()
+        if noct == 0 || noct > 4 || p + noct > end {
+            return .None
+        }
+        for _ in 0u64..noct {
+            len = (len << 8) | data[p].to_u64()
+            p += 1
+        }
+        if len < 0x80u64 {
+            return .None
+        }
+    }
+    if len > end - p {
+        return .None
+    }
+    .Some(DerTlv { tag, start: pos, val_start: p, val_end: p + len })
+}
+
+priv fn der_copy_slice(data: [u8], a: u64, b: u64) -> Vec<u8> {
+    if a >= b || b > data.len() {
+        return Vec.new()
+    }
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    out.push_bytes(data[a..b])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn der_push_len(mut out: std.bytes.Bytes, len: u64) {
+    if len < 0x80u64 {
+        out.push_byte(len.to_u8())
+    } else if len <= 0xFFu64 {
+        out.push_byte(0x81u8)
+        out.push_byte(len.to_u8())
+    } else if len <= 0xFFFFu64 {
+        out.push_byte(0x82u8)
+        out.push_byte(((len >> 8) & 0xFFu64).to_u8())
+        out.push_byte((len & 0xFFu64).to_u8())
+    } else if len <= 0xFF_FFFFu64 {
+        out.push_byte(0x83u8)
+        out.push_byte(((len >> 16) & 0xFFu64).to_u8())
+        out.push_byte(((len >> 8) & 0xFFu64).to_u8())
+        out.push_byte((len & 0xFFu64).to_u8())
+    } else {
+        out.push_byte(0x84u8)
+        out.push_byte(((len >> 24) & 0xFFu64).to_u8())
+        out.push_byte(((len >> 16) & 0xFFu64).to_u8())
+        out.push_byte(((len >> 8) & 0xFFu64).to_u8())
+        out.push_byte((len & 0xFFu64).to_u8())
+    }
+}
+
+priv fn der_wrap(tag: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 6)
+    out.push_byte(tag)
+    der_push_len(mut out, body.len())
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn der_decode_oid(data: [u8]) -> Option<str> {
+    if data.is_empty() || data.len() > 256 {
+        return .None
+    }
+    let first = data[0].to_u64()
+    let a = if first < 40 { 0u64 } else if first < 80 { 1u64 } else { 2u64 }
+    let b = first - (a * 40u64)
+    let out = std.bytes.Bytes.new()
+    out.push_u64(a)
+    out.push_byte('.')
+    out.push_u64(b)
+    let i: u64 = 1
+    while i < data.len() {
+        let val: u64 = 0
+        let count: u64 = 0
+        while i < data.len() {
+            let byte = data[i]
+            if count == 0 && byte == 0x80u8 {
+                return .None
+            }
+            if count >= 9 {
+                return .None
+            }
+            val = (val << 7) | (byte & 0x7Fu8).to_u64()
+            i += 1
+            count += 1
+            if (byte & 0x80u8) == 0u8 {
+                break
+            }
+            if i == data.len() {
+                return .None
+            }
+        }
+        out.push_byte('.')
+        out.push_u64(val)
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok()
+}
+
+priv fn der_encode_oid_body(oid: str) -> Option<Vec<u8>> {
+    let parts = oid.split(".")
+    if parts.len() < 2 {
+        return .None
+    }
+    let a_opt: Option<u64> = try std.num.parse_u64(parts[0])
+    let b_opt: Option<u64> = try std.num.parse_u64(parts[1])
+    let a = a_opt ?? 99u64
+    let b = b_opt ?? 999u64
+    if a > 2 || (a < 2 && b >= 40) {
+        return .None
+    }
+    let first = (a * 40u64) + b
+    if first > 255u64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(first.to_u8())
+    for i in 2u64..parts.len() {
+        let v_opt: Option<u64> = try std.num.parse_u64(parts[i])
+        let .Some(v) = v_opt else { return .None }
+        if v == 0 {
+            out.push_byte(0u8)
+        } else {
+            let tmp: [u8; 10] = [0u8; 10]
+            let n: u64 = 0
+            let rem = v
+            while rem > 0 {
+                tmp[n] = (rem & 0x7Fu64).to_u8()
+                rem = rem >> 7
+                n += 1
+            }
+            let k = n
+            while k > 0 {
+                k -= 1
+                let b_out = tmp[k] | (if k > 0 { 0x80u8 } else { 0u8 })
+                out.push_byte(b_out)
+            }
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn parse_alg_id(data: [u8], pos: u64, end: u64) -> Option<(str, Vec<u8>, u64)> {
+    let .Some(seq) = der_read_tlv(data, pos, end) else { return .None }
+    if seq.tag != TAG_SEQUENCE {
+        return .None
+    }
+    let .Some(oid_tlv) = der_read_tlv(data, seq.val_start, seq.val_end) else { return .None }
+    if oid_tlv.tag != TAG_OID {
+        return .None
+    }
+    let .Some(oid) = der_decode_oid(data[oid_tlv.val_start..oid_tlv.val_end]) else { return .None }
+    let params = if oid_tlv.val_end < seq.val_end {
+        der_copy_slice(data, oid_tlv.val_end, seq.val_end)
+    } else {
+        Vec.new()
+    }
+    .Some((move oid, move params, seq.val_end))
+}
+
+priv fn parse_2digits(b: [u8], off: u64) -> Option<u32> {
+    if off + 2 > b.len() {
+        return .None
+    }
+    let d0 = b[off]
+    let d1 = b[off + 1]
+    if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' {
+        return .None
+    }
+    .Some(((d0 - '0').to_u32() * 10u32) + (d1 - '0').to_u32())
+}
+
+priv fn is_leap_year(y: u32) -> bool {
+    ((y % 4u32) == 0u32 && (y % 100u32) != 0u32) || ((y % 400u32) == 0u32)
+}
+
+priv fn days_in_month(y: u32, m: u32) -> u32 {
+    match m {
+        1u32 | 3u32 | 5u32 | 7u32 | 8u32 | 10u32 | 12u32 => 31u32
+        4u32 | 6u32 | 9u32 | 11u32 => 30u32
+        2u32 => if is_leap_year(y) { 29u32 } else { 28u32 }
+        _ => 0u32
+    }
+}
+
+priv fn ymdhms_to_filetime(y: u32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Option<u64> {
+    if y < 1601u32 || mo < 1u32 || mo > 12u32 || h > 23u32 || mi > 59u32 || s > 60u32 {
+        return .None
+    }
+    let dim = days_in_month(y, mo)
+    if d < 1u32 || d > dim {
+        return .None
+    }
+    let days: u64 = 0
+    for yr in 1601u32..y {
+        days += if is_leap_year(yr) { 366u64 } else { 365u64 }
+    }
+    for m in 1u32..mo {
+        days += days_in_month(y, m).to_u64()
+    }
+    days += (d - 1u32).to_u64()
+    let secs = (days * 86_400u64) + (h.to_u64() * 3600u64) + (mi.to_u64() * 60u64) + s.to_u64()
+    .Some(secs * 10_000_000u64)
+}
+
+priv fn parse_asn1_time_filetime(tlv: DerTlv, data: [u8]) -> u64 {
+    let slice = data[tlv.val_start..tlv.val_end]
+    if tlv.tag == TAG_UTC_TIME && slice.len() == 13 && slice[12] == 'Z' {
+        let .Some(yy) = parse_2digits(slice, 0) else { return 0 }
+        let y = if yy >= 50u32 { 1900u32 + yy } else { 2000u32 + yy }
+        let .Some(mo) = parse_2digits(slice, 2) else { return 0 }
+        let .Some(d) = parse_2digits(slice, 4) else { return 0 }
+        let .Some(h) = parse_2digits(slice, 6) else { return 0 }
+        let .Some(mi) = parse_2digits(slice, 8) else { return 0 }
+        let .Some(s) = parse_2digits(slice, 10) else { return 0 }
+        return ymdhms_to_filetime(y, mo, d, h, mi, s) ?? 0
+    }
+    if tlv.tag == TAG_GEN_TIME && slice.len() == 15 && slice[14] == 'Z' {
+        let .Some(c) = parse_2digits(slice, 0) else { return 0 }
+        let .Some(yy) = parse_2digits(slice, 2) else { return 0 }
+        let y = (c * 100u32) + yy
+        let .Some(mo) = parse_2digits(slice, 4) else { return 0 }
+        let .Some(d) = parse_2digits(slice, 6) else { return 0 }
+        let .Some(h) = parse_2digits(slice, 8) else { return 0 }
+        let .Some(mi) = parse_2digits(slice, 10) else { return 0 }
+        let .Some(s) = parse_2digits(slice, 12) else { return 0 }
+        return ymdhms_to_filetime(y, mo, d, h, mi, s) ?? 0
+    }
+    0
+}
+
+/// Convert a DER big-endian signed INTEGER payload to Windows little-endian
+/// `CRYPT_INTEGER_BLOB` bytes (preserving minimal sign/magnitude octets).
+priv fn be_int_to_le_bytes(be: [u8]) -> Vec<u8> {
+    if be.is_empty() {
+        return Vec.new()
+    }
+    let out = std.bytes.Bytes.with_capacity(be.len())
+    let i = be.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(be[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct ParsedExtension {
+    oid: str
+    critical: bool
+    value: Vec<u8>
+}
+
+priv struct ParsedTbsCert {
+    version: u32
+    serial_le: Vec<u8>
+    sig_alg_oid: str
+    sig_alg_params: Vec<u8>
+    issuer_der: Vec<u8>
+    not_before_ft: u64
+    not_after_ft: u64
+    subject_der: Vec<u8>
+    spki_alg_oid: str
+    spki_alg_params: Vec<u8>
+    spki_pub_bytes: Vec<u8>
+    spki_pub_unused_bits: u32
+    extensions: Vec<ParsedExtension>
+}
+
+priv fn parse_x509_tbs(der: [u8]) -> Option<ParsedTbsCert> {
+    let .Some(cert) = der_read_tlv(der, 0, der.len()) else { return .None }
+    if cert.tag != TAG_SEQUENCE { return .None }
+    let .Some(tbs) = der_read_tlv(der, cert.val_start, cert.val_end) else { return .None }
+    if tbs.tag != TAG_SEQUENCE { return .None }
+    let p = tbs.val_start
+    let end = tbs.val_end
+
+    let version: u32 = 0u32
+    let .Some(f0) = der_read_tlv(der, p, end) else { return .None }
+    if f0.tag == 0xA0u8 {
+        if der_read_tlv(der, f0.val_start, f0.val_end) is .Some(vtlv) {
+            if vtlv.tag == TAG_INTEGER && vtlv.val_end - vtlv.val_start == 1 {
+                version = der[vtlv.val_start].to_u32()
+            }
+        }
+        p = f0.val_end
+    }
+    let .Some(ser_tlv) = der_read_tlv(der, p, end) else { return .None }
+    if ser_tlv.tag != TAG_INTEGER { return .None }
+    let serial_le = be_int_to_le_bytes(der[ser_tlv.val_start..ser_tlv.val_end])
+    p = ser_tlv.val_end
+
+    let .Some((sig_alg_oid, sig_alg_params, next_p)) = parse_alg_id(der, p, end) else { return .None }
+    p = next_p
+
+    let .Some(iss_tlv) = der_read_tlv(der, p, end) else { return .None }
+    if iss_tlv.tag != TAG_SEQUENCE { return .None }
+    let issuer_der = der_copy_slice(der, iss_tlv.start, iss_tlv.val_end)
+    p = iss_tlv.val_end
+
+    let .Some(val_tlv) = der_read_tlv(der, p, end) else { return .None }
+    if val_tlv.tag != TAG_SEQUENCE { return .None }
+    let .Some(nb_tlv) = der_read_tlv(der, val_tlv.val_start, val_tlv.val_end) else { return .None }
+    let .Some(na_tlv) = der_read_tlv(der, nb_tlv.val_end, val_tlv.val_end) else { return .None }
+    let not_before_ft = parse_asn1_time_filetime(nb_tlv, der)
+    let not_after_ft = parse_asn1_time_filetime(na_tlv, der)
+    p = val_tlv.val_end
+
+    let .Some(sub_tlv) = der_read_tlv(der, p, end) else { return .None }
+    if sub_tlv.tag != TAG_SEQUENCE { return .None }
+    let subject_der = der_copy_slice(der, sub_tlv.start, sub_tlv.val_end)
+    p = sub_tlv.val_end
+
+    let .Some(spki_tlv) = der_read_tlv(der, p, end) else { return .None }
+    if spki_tlv.tag != TAG_SEQUENCE { return .None }
+    let .Some((spki_alg_oid, spki_alg_params, pk_pos)) = parse_alg_id(der, spki_tlv.val_start, spki_tlv.val_end) else { return .None }
+    let .Some(pk_tlv) = der_read_tlv(der, pk_pos, spki_tlv.val_end) else { return .None }
+    if pk_tlv.tag != TAG_BIT_STRING || pk_tlv.val_end <= pk_tlv.val_start { return .None }
+    let spki_pub_unused_bits = der[pk_tlv.val_start].to_u32()
+    let spki_pub_bytes = der_copy_slice(der, pk_tlv.val_start + 1, pk_tlv.val_end)
+    p = spki_tlv.val_end
+
+    let extensions: Vec<ParsedExtension> = Vec.new()
+    while p < end {
+        let .Some(opt) = der_read_tlv(der, p, end) else { break }
+        if opt.tag == 0xA3u8 {
+            if der_read_tlv(der, opt.val_start, opt.val_end) is .Some(ext_seq) && ext_seq.tag == TAG_SEQUENCE {
+                let ep = ext_seq.val_start
+                while ep < ext_seq.val_end && extensions.len() < 128 {
+                    let .Some(ex) = der_read_tlv(der, ep, ext_seq.val_end) else { break }
+                    ep = ex.val_end
+                    if ex.tag != TAG_SEQUENCE { continue }
+                    let .Some(eoid_tlv) = der_read_tlv(der, ex.val_start, ex.val_end) else { continue }
+                    if eoid_tlv.tag != TAG_OID { continue }
+                    let .Some(eoid) = der_decode_oid(der[eoid_tlv.val_start..eoid_tlv.val_end]) else { continue }
+                    let cp = eoid_tlv.val_end
+                    let critical = false
+                    let .Some(nxt) = der_read_tlv(der, cp, ex.val_end) else { continue }
+                    if nxt.tag == TAG_BOOLEAN && nxt.val_end - nxt.val_start == 1 {
+                        critical = der[nxt.val_start] != 0u8
+                        cp = nxt.val_end
+                    }
+                    let .Some(eval_tlv) = der_read_tlv(der, cp, ex.val_end) else { continue }
+                    if eval_tlv.tag != TAG_OCTET_STRING { continue }
+                    let value = der_copy_slice(der, eval_tlv.val_start, eval_tlv.val_end)
+                    extensions.push(ParsedExtension { oid: move eoid, critical, value: move value })
+                }
+            }
+        }
+        p = opt.val_end
+    }
+
+    .Some(ParsedTbsCert {
+        version
+        serial_le
+        sig_alg_oid
+        sig_alg_params
+        issuer_der
+        not_before_ft
+        not_after_ft
+        subject_der
+        spki_alg_oid
+        spki_alg_params
+        spki_pub_bytes
+        spki_pub_unused_bits
+        extensions
+    })
+}
+
+priv fn find_ext_value(exts: [ParsedExtension], oid: str) -> Option<Vec<u8>> {
+    for ex in exts {
+        if ex.oid == oid {
+            let b = std.bytes.Bytes.with_capacity(ex.value.len())
+            b.push_bytes(ex.value.view_of())
+            return .Some(std.bytes.Bytes.into_vec(move b))
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// X.500 Name (RDN) string helpers
+// ---------------------------------------------------------------------------
+
+priv struct RdnAttr {
+    oid: str
+    value: str
+}
+
+priv fn decode_asn1_string(tag: u8, bytes: [u8]) -> str {
+    if tag == TAG_BMP_STRING && (bytes.len() % 2) == 0 {
+        // UCS-2/UTF-16BE to UTF-8.
+        let units: Vec<u16> = Vec.with_capacity(bytes.len() / 2)
+        let i: u64 = 0
+        while i + 2 <= bytes.len() {
+            let u = (bytes[i].to_u16() << 8) | bytes[i + 1].to_u16()
+            units.push(u)
+            i += 2
+        }
+        let out = std.bytes.Bytes.with_capacity(units.len())
+        for u in units {
+            if u < 0x80u16 {
+                out.push_byte(u.to_u8())
+            } else if u < 0x800u16 {
+                out.push_byte((0xC0u16 | (u >> 6)).to_u8())
+                out.push_byte((0x80u16 | (u & 0x3Fu16)).to_u8())
+            } else {
+                out.push_byte((0xE0u16 | (u >> 12)).to_u8())
+                out.push_byte((0x80u16 | ((u >> 6) & 0x3Fu16)).to_u8())
+                out.push_byte((0x80u16 | (u & 0x3Fu16)).to_u8())
+            }
+        }
+        return (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+    }
+    if (try std.text.from_utf8_slice(bytes)) is .Ok(s) {
+        return s
+    }
+    // Lossy Latin-1 fallback for T61String/TeletexString.
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes {
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0xC0u8 | (b >> 6))
+            out.push_byte(0x80u8 | (b & 0x3Fu8))
+        }
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+}
+
+priv fn parse_x500_name(der: [u8]) -> Option<Vec<RdnAttr>> {
+    let .Some(seq) = der_read_tlv(der, 0, der.len()) else { return .None }
+    if seq.tag != TAG_SEQUENCE { return .None }
+    let out: Vec<RdnAttr> = Vec.new()
+    let p = seq.val_start
+    while p < seq.val_end && out.len() < 128 {
+        let .Some(rdn) = der_read_tlv(der, p, seq.val_end) else { return .None }
+        p = rdn.val_end
+        if rdn.tag != TAG_SET { return .None }
+        let ap = rdn.val_start
+        while ap < rdn.val_end && out.len() < 128 {
+            let .Some(atav) = der_read_tlv(der, ap, rdn.val_end) else { return .None }
+            ap = atav.val_end
+            if atav.tag != TAG_SEQUENCE { return .None }
+            let .Some(otlv) = der_read_tlv(der, atav.val_start, atav.val_end) else { return .None }
+            if otlv.tag != TAG_OID { return .None }
+            let .Some(oid) = der_decode_oid(der[otlv.val_start..otlv.val_end]) else { return .None }
+            let .Some(vtlv) = der_read_tlv(der, otlv.val_end, atav.val_end) else { return .None }
+            let value = decode_asn1_string(vtlv.tag, der[vtlv.val_start..vtlv.val_end])
+            out.push(RdnAttr { oid: move oid, value: move value })
+        }
+    }
+    .Some(move out)
+}
+
+priv fn oid_to_rdn_label(oid: str) -> str {
+    if oid == "2.5.4.3" { return "CN" }
+    if oid == "2.5.4.6" { return "C" }
+    if oid == "2.5.4.7" { return "L" }
+    if oid == "2.5.4.8" { return "S" }
+    if oid == "2.5.4.9" { return "STREET" }
+    if oid == "2.5.4.10" { return "O" }
+    if oid == "2.5.4.11" { return "OU" }
+    if oid == "2.5.4.12" { return "T" }
+    if oid == "2.5.4.42" { return "G" }
+    if oid == "2.5.4.4" { return "SN" }
+    if oid == "2.5.4.5" { return "SERIALNUMBER" }
+    if oid == "1.2.840.113549.1.9.1" { return "E" }
+    if oid == "0.9.2342.19200300.100.1.25" { return "DC" }
+    oid.clone()
+}
+
+priv fn rdn_label_to_oid(label: str) -> str {
+    let low = ascii_lower_str(label.trim())
+    if low == "cn" { return "2.5.4.3" }
+    if low == "c" { return "2.5.4.6" }
+    if low == "l" { return "2.5.4.7" }
+    if low == "s" || low == "st" { return "2.5.4.8" }
+    if low == "street" { return "2.5.4.9" }
+    if low == "o" { return "2.5.4.10" }
+    if low == "ou" { return "2.5.4.11" }
+    if low == "t" { return "2.5.4.12" }
+    if low == "g" || low == "givenname" { return "2.5.4.42" }
+    if low == "sn" || low == "surname" { return "2.5.4.4" }
+    if low == "serialnumber" { return "2.5.4.5" }
+    if low == "e" || low == "email" || low == "emailaddress" { return "1.2.840.113549.1.9.1" }
+    if low == "dc" { return "0.9.2342.19200300.100.1.25" }
+    if low.starts_with("oid.") {
+        let out = std.bytes.Bytes.new()
+        for i in 4u64..low.len() {
+            out.push_byte(low.byte(i))
+        }
+        return (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+    }
+    low
+}
+
+priv fn needs_rdn_quoting(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    if s.byte(0) == ' ' || s.byte(s.len() - 1) == ' ' {
+        return true
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == ',' || b == '+' || b == '"' || b == '=' || b == '<' || b == '>' || b == ';' || b == '#' || b == '\r' || b == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn format_x500_name(attrs: [RdnAttr], dw_str_type: u32) -> str {
+    let base = dw_str_type & 0x0000_FFFFu32
+    let reverse = (dw_str_type & 0x0200_0000u32) != 0u32
+    let semi = (dw_str_type & 0x4000_0000u32) != 0u32
+    let crlf = (dw_str_type & 0x0800_0000u32) != 0u32
+    let no_quote = (dw_str_type & 0x1000_0000u32) != 0u32
+    let sep = if crlf { "\r\n" } else if semi { "; " } else { ", " }
+    let out = std.bytes.Bytes.new()
+    let n = attrs.len()
+    for i in 0u64..n {
+        if i > 0 {
+            out.push_str(sep)
+        }
+        let idx = if reverse { (n - 1) - i } else { i }
+        let a = attrs[idx]
+        if base == 3u32 {
+            out.push_str(oid_to_rdn_label(a.oid))
+            out.push_byte('=')
+        } else if base == 2u32 {
+            out.push_str(a.oid)
+            out.push_byte('=')
+        }
+        if !no_quote && needs_rdn_quoting(a.value) {
+            out.push_byte('"')
+            for j in 0u64..a.value.len() {
+                let b = a.value.byte(j)
+                if b == '"' {
+                    out.push_byte('"')
+                }
+                out.push_byte(b)
+            }
+            out.push_byte('"')
+        } else {
+            out.push_str(a.value)
+        }
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+}
+
+priv fn find_rdn_attr(attrs: [RdnAttr], oid: str) -> Option<str> {
+    for a in attrs {
+        if a.oid == oid {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn encode_x500_name_str(input: str, reverse: bool) -> Option<Vec<u8>> {
+    let trimmed = input.trim()
+    if trimmed.is_empty() {
+        let empty: [u8; 0] = []
+        return .Some(der_wrap(TAG_SEQUENCE, empty))
+    }
+    let parts = trimmed.split(",")
+    let pairs: Vec<(str, str)> = Vec.new()
+    for raw_part in parts {
+        let sub_parts = raw_part.split(";")
+        for sp in sub_parts {
+            let item = sp.trim()
+            if item.is_empty() {
+                continue
+            }
+            let .Ok(eq_pos) = (try item.find("=")) else { return .None }
+            let kb = std.bytes.Bytes.with_capacity(eq_pos)
+            for i in 0u64..eq_pos { kb.push_byte(item.byte(i)) }
+            let vb = std.bytes.Bytes.with_capacity(item.len() - eq_pos - 1)
+            for i in (eq_pos + 1)..item.len() { vb.push_byte(item.byte(i)) }
+            let key = ((try std.bytes.Bytes.into_str(move kb)).ok() ?? "").trim()
+            let val = ((try std.bytes.Bytes.into_str(move vb)).ok() ?? "").trim()
+            if key.is_empty() {
+                return .None
+            }
+            let unq = if val.len() >= 2 && val.byte(0) == '"' && val.byte(val.len() - 1) == '"' {
+                let u = std.bytes.Bytes.with_capacity(val.len() - 2)
+                for i in 1u64..(val.len() - 1) { u.push_byte(val.byte(i)) }
+                (try std.bytes.Bytes.into_str(move u)).ok() ?? ""
+            } else {
+                val.clone()
+            }
+            pairs.push((move key, move unq))
+        }
+    }
+    let seq_body = std.bytes.Bytes.new()
+    let n = pairs.len()
+    for i in 0u64..n {
+        let idx = if reverse { (n - 1) - i } else { i }
+        let oid = rdn_label_to_oid(pairs[idx].0)
+        let .Some(oid_body) = der_encode_oid_body(oid) else { return .None }
+        let oid_tlv = der_wrap(TAG_OID, oid_body.view_of())
+        let val_bytes = std.bytes.of_str(pairs[idx].1)
+        let val_tlv = der_wrap(TAG_UTF8_STRING, val_bytes.view_of())
+        let atav_body = std.bytes.Bytes.with_capacity(oid_tlv.len() + val_tlv.len())
+        atav_body.push_bytes(oid_tlv.view_of())
+        atav_body.push_bytes(val_tlv.view_of())
+        let atav_tlv = der_wrap(TAG_SEQUENCE, atav_body.view_of())
+        let set_tlv = der_wrap(TAG_SET, atav_tlv.view_of())
+        seq_body.push_bytes(set_tlv.view_of())
+    }
+    .Some(der_wrap(TAG_SEQUENCE, seq_body.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// Extension DER helpers (EKU, SAN, BasicConstraints2, SKI)
+// ---------------------------------------------------------------------------
+
+priv fn parse_oid_sequence(der: [u8]) -> Option<Vec<str>> {
+    let .Some(seq) = der_read_tlv(der, 0, der.len()) else { return .None }
+    if seq.tag != TAG_SEQUENCE { return .None }
+    let out: Vec<str> = Vec.new()
+    let p = seq.val_start
+    while p < seq.val_end && out.len() < 256 {
+        let .Some(tlv) = der_read_tlv(der, p, seq.val_end) else { return .None }
+        p = tlv.val_end
+        if tlv.tag != TAG_OID { return .None }
+        let .Some(oid) = der_decode_oid(der[tlv.val_start..tlv.val_end]) else { return .None }
+        out.push(move oid)
+    }
+    .Some(move out)
+}
+
+priv struct ParsedSanEntry {
+    // Win32 `CERT_ALT_NAME_*` choice: 2=RFC822, 3=DNS, 5=DIRECTORY, 7=URL, 8=IP
+    choice: u32
+    raw: Vec<u8>
+}
+
+priv fn parse_san_extension(der: [u8]) -> Option<Vec<ParsedSanEntry>> {
+    let .Some(seq) = der_read_tlv(der, 0, der.len()) else { return .None }
+    if seq.tag != TAG_SEQUENCE { return .None }
+    let out: Vec<ParsedSanEntry> = Vec.new()
+    let p = seq.val_start
+    while p < seq.val_end && out.len() < 256 {
+        let .Some(tlv) = der_read_tlv(der, p, seq.val_end) else { return .None }
+        p = tlv.val_end
+        let choice: u32 = match tlv.tag {
+            0x81u8 => 2u32 // rfc822Name -> CERT_ALT_NAME_RFC822_NAME
+            0x82u8 => 3u32 // dNSName -> CERT_ALT_NAME_DNS_NAME
+            0xA4u8 => 5u32 // directoryName -> CERT_ALT_NAME_DIRECTORY_NAME
+            0x86u8 => 7u32 // uniformResourceIdentifier -> CERT_ALT_NAME_URL
+            0x87u8 => 8u32 // iPAddress -> CERT_ALT_NAME_IP_ADDRESS
+            _ => 0u32
+        }
+        if choice != 0u32 {
+            out.push(ParsedSanEntry {
+                choice
+                raw: der_copy_slice(der, tlv.val_start, tlv.val_end)
+            })
+        }
+    }
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 5652 CMS / PKCS#7 `ContentInfo` & `SignedData` parser
+// ---------------------------------------------------------------------------
+
+priv struct ParsedSignerInfo {
+    version: u32
+    issuer_der: Vec<u8>
+    serial_le: Vec<u8>
+    hash_alg_oid: str
+    hash_alg_params: Vec<u8>
+    sig_alg_oid: str
+    sig_alg_params: Vec<u8>
+    encrypted_hash: Vec<u8>
+}
+
+priv struct ParsedCmsMessage {
+    // 1 = CMSG_DATA, 2 = CMSG_SIGNED
+    msg_type: u32
+    version: u32
+    inner_content_type_oid: str
+    content: Vec<u8>
+    has_content: bool
+    certs: Vec<Vec<u8>>
+    signers: Vec<ParsedSignerInfo>
+}
+
+priv fn clone_parsed_cms(m: ParsedCmsMessage) -> ParsedCmsMessage {
+    let certs: Vec<Vec<u8>> = Vec.with_capacity(m.certs.len())
+    for c in m.certs.view_of() {
+        certs.push(c.clone())
+    }
+    let signers: Vec<ParsedSignerInfo> = Vec.with_capacity(m.signers.len())
+    for s in m.signers.view_of() {
+        signers.push(ParsedSignerInfo {
+            version: s.version
+            issuer_der: s.issuer_der.clone()
+            serial_le: s.serial_le.clone()
+            hash_alg_oid: s.hash_alg_oid.clone()
+            hash_alg_params: s.hash_alg_params.clone()
+            sig_alg_oid: s.sig_alg_oid.clone()
+            sig_alg_params: s.sig_alg_params.clone()
+            encrypted_hash: s.encrypted_hash.clone()
+        })
+    }
+    ParsedCmsMessage {
+        msg_type: m.msg_type
+        version: m.version
+        inner_content_type_oid: m.inner_content_type_oid.clone()
+        content: m.content.clone()
+        has_content: m.has_content
+        certs
+        signers
+    }
+}
+
+priv fn parse_signer_info_tlv(der: [u8], pos: u64, end: u64) -> Option<ParsedSignerInfo> {
+    let .Some(seq) = der_read_tlv(der, pos, end) else { return .None }
+    if seq.tag != TAG_SEQUENCE { return .None }
+    let p = seq.val_start
+    let send = seq.val_end
+    let .Some(vtlv) = der_read_tlv(der, p, send) else { return .None }
+    if vtlv.tag != TAG_INTEGER || vtlv.val_end - vtlv.val_start != 1 { return .None }
+    let version = der[vtlv.val_start].to_u32()
+    p = vtlv.val_end
+
+    let .Some(sid) = der_read_tlv(der, p, send) else { return .None }
+    p = sid.val_end
+    let issuer_der: Vec<u8> = Vec.new()
+    let serial_le: Vec<u8> = Vec.new()
+    if sid.tag == TAG_SEQUENCE {
+        let .Some(itlv) = der_read_tlv(der, sid.val_start, sid.val_end) else { return .None }
+        let .Some(stlv) = der_read_tlv(der, itlv.val_end, sid.val_end) else { return .None }
+        if itlv.tag != TAG_SEQUENCE || stlv.tag != TAG_INTEGER { return .None }
+        issuer_der = der_copy_slice(der, itlv.start, itlv.val_end)
+        serial_le = be_int_to_le_bytes(der[stlv.val_start..stlv.val_end])
+    }
+
+    let .Some((hash_alg_oid, hash_alg_params, p2)) = parse_alg_id(der, p, send) else { return .None }
+    p = p2
+
+    // Optional signedAttrs [0] IMPLICIT.
+    if p < send {
+        if der_read_tlv(der, p, send) is .Some(maybe_attrs) && maybe_attrs.tag == 0xA0u8 {
+            p = maybe_attrs.val_end
+        }
+    }
+
+    let .Some((sig_alg_oid, sig_alg_params, p3)) = parse_alg_id(der, p, send) else { return .None }
+    p = p3
+
+    let .Some(sig_tlv) = der_read_tlv(der, p, send) else { return .None }
+    if sig_tlv.tag != TAG_OCTET_STRING { return .None }
+    let encrypted_hash = der_copy_slice(der, sig_tlv.val_start, sig_tlv.val_end)
+
+    .Some(ParsedSignerInfo {
+        version
+        issuer_der
+        serial_le
+        hash_alg_oid
+        hash_alg_params
+        sig_alg_oid
+        sig_alg_params
+        encrypted_hash
+    })
+}
+
+priv fn parse_cms_content_info(der: [u8]) -> Option<ParsedCmsMessage> {
+    let .Some(ci) = der_read_tlv(der, 0, der.len()) else { return .None }
+    if ci.tag != TAG_SEQUENCE { return .None }
+    let .Some(ct_tlv) = der_read_tlv(der, ci.val_start, ci.val_end) else { return .None }
+    if ct_tlv.tag != TAG_OID { return .None }
+    let .Some(ct_oid) = der_decode_oid(der[ct_tlv.val_start..ct_tlv.val_end]) else { return .None }
+    let .Some(wrap_tlv) = der_read_tlv(der, ct_tlv.val_end, ci.val_end) else { return .None }
+    if wrap_tlv.tag != 0xA0u8 { return .None }
+
+    if ct_oid == OID_PKCS7_DATA {
+        let .Some(oct) = der_read_tlv(der, wrap_tlv.val_start, wrap_tlv.val_end) else { return .None }
+        if oct.tag != TAG_OCTET_STRING { return .None }
+        return .Some(ParsedCmsMessage {
+            msg_type: 1u32
+            version: 0u32
+            inner_content_type_oid: OID_PKCS7_DATA
+            content: der_copy_slice(der, oct.val_start, oct.val_end)
+            has_content: true
+            certs: Vec.new()
+            signers: Vec.new()
+        })
+    }
+    if ct_oid != OID_PKCS7_SIGNED_DATA {
+        return .None
+    }
+    let .Some(sd) = der_read_tlv(der, wrap_tlv.val_start, wrap_tlv.val_end) else { return .None }
+    if sd.tag != TAG_SEQUENCE { return .None }
+    let p = sd.val_start
+    let end = sd.val_end
+
+    let .Some(vtlv) = der_read_tlv(der, p, end) else { return .None }
+    if vtlv.tag != TAG_INTEGER || vtlv.val_end - vtlv.val_start != 1 { return .None }
+    let version = der[vtlv.val_start].to_u32()
+    p = vtlv.val_end
+
+    let .Some(dalgs) = der_read_tlv(der, p, end) else { return .None }
+    if dalgs.tag != TAG_SET { return .None }
+    p = dalgs.val_end
+
+    let .Some(eci) = der_read_tlv(der, p, end) else { return .None }
+    if eci.tag != TAG_SEQUENCE { return .None }
+    p = eci.val_end
+    let .Some(ect_tlv) = der_read_tlv(der, eci.val_start, eci.val_end) else { return .None }
+    if ect_tlv.tag != TAG_OID { return .None }
+    let .Some(inner_oid) = der_decode_oid(der[ect_tlv.val_start..ect_tlv.val_end]) else { return .None }
+    let content: Vec<u8> = Vec.new()
+    let has_content = false
+    if ect_tlv.val_end < eci.val_end {
+        if der_read_tlv(der, ect_tlv.val_end, eci.val_end) is .Some(ec_wrap) && ec_wrap.tag == 0xA0u8 {
+            has_content = true
+            if der_read_tlv(der, ec_wrap.val_start, ec_wrap.val_end) is .Some(ec_val) {
+                if ec_val.tag == TAG_OCTET_STRING {
+                    content = der_copy_slice(der, ec_val.val_start, ec_val.val_end)
+                } else {
+                    content = der_copy_slice(der, ec_val.start, ec_val.val_end)
+                }
+            }
+        }
+    }
+
+    let certs: Vec<Vec<u8>> = Vec.new()
+    if p < end {
+        if der_read_tlv(der, p, end) is .Some(ct_set) && ct_set.tag == 0xA0u8 {
+            let cp = ct_set.val_start
+            while cp < ct_set.val_end && certs.len() < C32_MAX_ANCHORS {
+                let .Some(c_tlv) = der_read_tlv(der, cp, ct_set.val_end) else { break }
+                cp = c_tlv.val_end
+                if c_tlv.tag == TAG_SEQUENCE {
+                    certs.push(der_copy_slice(der, c_tlv.start, c_tlv.val_end))
+                }
+            }
+            p = ct_set.val_end
+        }
+    }
+    // Optional crls [1] IMPLICIT.
+    if p < end {
+        if der_read_tlv(der, p, end) is .Some(crl_set) && crl_set.tag == 0xA1u8 {
+            p = crl_set.val_end
+        }
+    }
+
+    let signers: Vec<ParsedSignerInfo> = Vec.new()
+    if p < end {
+        let .Some(si_set) = der_read_tlv(der, p, end) else { return .None }
+        if si_set.tag != TAG_SET { return .None }
+        let sp = si_set.val_start
+        while sp < si_set.val_end && signers.len() < 64 {
+            let .Some(si_tlv) = der_read_tlv(der, sp, si_set.val_end) else { break }
+            if parse_signer_info_tlv(der, sp, si_set.val_end) is .Some(si) {
+                signers.push(move si)
+            }
+            sp = si_tlv.val_end
+        }
+    }
+
+    .Some(ParsedCmsMessage {
+        msg_type: 2u32
+        version
+        inner_content_type_oid: move inner_oid
+        content
+        has_content
+        certs
+        signers
+    })
+}
