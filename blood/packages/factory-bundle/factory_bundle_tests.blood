@@ -1195,3 +1195,182 @@ test "static aot v7 codegen hash rejects v6 checks knobs chain offset 16 hooks a
     assert (try read_static_aot_desc(v6.view_of())) is .Err(.InvalidAot { .. })
     assert (try read_static_aot_desc(desc_bytes[0..120])) is .Err(.InvalidAot { .. })
 }
+
+test "static aot v7 pinned stub bank got veneer chain offset auto zero and clang link" {
+    let base: u64 = 0x1_4000_0000u64
+    let cg_lo: u64 = 0x0123_4567_89AB_CDEFu64
+    let cg_hi: u64 = 0xFEDC_BA98_7654_3210u64
+    let pinned_knobs = (1u64 << aot_format.KNOB_BIT_RAS)
+        | (1u64 << aot_format.KNOB_BIT_FLAGLAZY)
+        | (1u64 << aot_format.KNOB_BIT_TSO)
+        | (1u64 << aot_format.KNOB_BIT_AOT_PROBE)
+        | (1u64 << aot_format.KNOB_BIT_XMM_PIN)
+        | (1u64 << aot_format.KNOB_BIT_FAST_NAN)
+        | (1u64 << aot_format.KNOB_BIT_BUDGET_LIGHT)
+    let .Ok(sb) = try x86_jit.emit_pinned_stub_bank_words(aot_format.BUILD_VBASE) else {
+        assert false
+        return
+    }
+    assert sb.words.len() == 241u64
+
+    let stubs = aot_format.AotStubOffs.absent()
+    stubs.offsets[aot_format.STUB_ENTER] = sb.offs.enter
+    stubs.offsets[aot_format.STUB_EXIT] = sb.offs.exit
+    stubs.offsets[aot_format.STUB_LOOKUP_RIP] = sb.offs.lookup_rip
+    stubs.offsets[aot_format.STUB_LOOKUP_JMP] = sb.offs.lookup_rip
+    stubs.offsets[aot_format.STUB_LOOKUP_CALL] = sb.offs.lookup_call
+    stubs.offsets[aot_format.STUB_RAS_MISS] = sb.offs.ret_ras
+    stubs.offsets[aot_format.STUB_RELOAD_XMM] = sb.offs.reload_xmm
+    stubs.offsets[aot_format.STUB_CLEAR_YMM_HI] = sb.offs.clear_ymm_hi
+
+    let img = aot_format.Image.new()
+    img.stubs = stubs
+    // Bank 0: block 0 @ 4096 (4 words): b.eq +0, nop (patched to block 1 @ 4112), adrp+ldr GOT pair
+    //         block 1 @ 4112 (6 words): ret + 5 nops (so default chain_entry_offset=16 would differ from 0!)
+    img.code = [
+        0x5400_0000u32,
+        aot_format.ARM64_NOP,
+        0x9000_0000u32,
+        0xF940_0000u32,
+        0xD65F_03C0u32, aot_format.ARM64_NOP, aot_format.ARM64_NOP, aot_format.ARM64_NOP, aot_format.ARM64_NOP, aot_format.ARM64_NOP,
+    ]
+    let bank1_off = img.start_new_bank(0u64)?
+    img.code.push(0xD65F_03C0u32)
+    let b2_off = (bank1_off + aot_format.AOT_STUBS_BYTES).to_u32()
+    img.blocks = [
+        aot_format.BlockEnt { ip: base + 0x100, code_off: 4096u32, cold_off: 4136u32, words: 4u32, main: 4u32, guest: 8u32, insn_count: 2u16, link_lo: 0u32, link_n: 1u32, reloc_lo: 0u32, reloc_n: 1u32 },
+        aot_format.BlockEnt { ip: base + 0x200, code_off: 4112u32, cold_off: 4136u32, words: 6u32, main: 6u32, guest: 4u32, insn_count: 1u16 },
+        aot_format.BlockEnt { ip: base + 0x300, code_off: b2_off, cold_off: b2_off + 4u32, words: 1u32, main: 1u32, guest: 1u32, insn_count: 1u16 },
+    ]
+    img.links = [
+        aot_format.LinkEnt { site_off: 4100u32, fallback_off: 4104u32, cond_off: 4096u32, target: base + 0x200 },
+    ]
+    img.relocs = [
+        aot_format.RelocEnt { slot_off: 4104u32, kind: aot_format.RELOC_QPC_STATE | aot_format.RELOC_GOT_FLAG, bail: false, va: 0u64, src: 0u64 },
+    ]
+    img.code_words_len = img.code.len()
+
+    let key = aot_format.AotKey.new([0xAA55_1122u64, 0x3344_CCEEu64], base, 0x4000u64, cg_lo, pinned_knobs)
+    let (obj, rep) = emit_static_aot_object("pinned.dll", key, img, StaticAotEmitOptions {
+        platform: .MacOs
+        codegen_hash_hi: cg_hi
+    })?
+    assert rep.emitted_blocks == 3u64
+    assert rep.linked_direct == 1u64
+    assert rep.linked_cond == 1u64
+    assert rep.got_count == 1u64
+    assert rep.host_xfer_veneer_count == 2u64
+
+    let info = inspect_macho(obj.view_of())?
+    assert info.sections.len() == 6u64
+    assert info.sections[5].segname == "__DATA" && info.sections[5].sectname == "__saot_got"
+    let desc_off = info.sections[3].offset.to_u64()
+    let hdr = read_static_aot_desc(obj.view_of()[desc_off..(desc_off + STATIC_AOT_DESC_SIZE)])?
+    assert hdr.version == 7u32
+    assert hdr.is_pinned()
+    assert (hdr.flags & STATIC_AOT_MOD_IS_PINNED) != 0u32
+    assert (hdr.flags & STATIC_AOT_MOD_HAS_XMM_PIN) != 0u32
+    assert (hdr.flags & STATIC_AOT_MOD_HAS_RAS) != 0u32
+    assert (hdr.flags & STATIC_AOT_MOD_HAS_AOT_PROBE) != 0u32
+    assert hdr.enter_off == sb.offs.enter * 4u32
+    assert hdr.lookup_rip_off == sb.offs.lookup_rip * 4u32
+    assert hdr.lookup_rip_off > 0u32
+    assert hdr.codegen_hash_lo == cg_lo
+    assert hdr.codegen_hash_hi == cg_hi
+    assert hdr.got_count == 1u32
+
+    // Auto-selected `chain_entry_offset = 0` for pinned: site 4100 -> 4112 (+3 words = 0x1400_0003).
+    let code_off = info.sections[1].offset.to_u64()
+    assert port_bytes.read_u32_le(obj.view_of(), code_off + 4100u64)? == 0x1400_0003u32
+    // Real non-NOP 241-word `PinnedStubBank` stamped into BOTH bank 0 and bank 1.
+    assert sb.words[0u64] != aot_format.ARM64_NOP
+    for wi in 0u64..sb.words.len() {
+        assert port_bytes.read_u32_le(obj.view_of(), code_off + wi * 4u64)? == sb.words[wi]
+        assert port_bytes.read_u32_le(obj.view_of(), code_off + bank1_off + wi * 4u64)? == sb.words[wi]
+    }
+    // 3-word `x16` GOT veneer stamped at `STATIC_AOT_HOST_XFER_VENEER_BANK_OFF` in both banks.
+    let voff = STATIC_AOT_HOST_XFER_VENEER_BANK_OFF.to_u64()
+    for bo in [0u64, bank1_off] {
+        assert port_bytes.read_u32_le(obj.view_of(), code_off + bo + voff)? == 0x9000_0010u32
+        assert port_bytes.read_u32_le(obj.view_of(), code_off + bo + voff + 4u64)? == 0xF940_0210u32
+        assert port_bytes.read_u32_le(obj.view_of(), code_off + bo + voff + 8u64)? == 0xD61F_0200u32
+    }
+    // Zero `BRANCH26` relocations; 2 `GOT_LOAD_PAGE21` + 2 `GOT_LOAD_PAGEOFF12` + 1 `PAGE21` + 1 `PAGEOFF12`.
+    let s2_relocs = read_section_relocs(obj.view_of(), info.sections[1])?
+    let got_p21: u64 = 0u64
+    let got_p12: u64 = 0u64
+    let p21: u64 = 0u64
+    let p12: u64 = 0u64
+    for r in s2_relocs {
+        assert r.rtype != ARM64_RELOC_BRANCH26
+        if r.rtype == ARM64_RELOC_GOT_LOAD_PAGE21 { got_p21 += 1u64 }
+        else if r.rtype == ARM64_RELOC_GOT_LOAD_PAGEOFF12 { got_p12 += 1u64 }
+        else if r.rtype == ARM64_RELOC_PAGE21 { p21 += 1u64 }
+        else if r.rtype == ARM64_RELOC_PAGEOFF12 { p12 += 1u64 }
+    }
+    assert got_p21 == 2u64 && got_p12 == 2u64 && p21 == 1u64 && p12 == 1u64
+
+    // Explicit `chain_entry_offset_override` overrides automatic `0` on pinned images.
+    let (obj_ov, _) = emit_static_aot_object("pinned.dll", key, img, StaticAotEmitOptions {
+        platform: .MacOs
+        chain_entry_offset_override: .Some(8u32)
+    })?
+    let info_ov = inspect_macho(obj_ov.view_of())?
+    let code_ov = info_ov.sections[1].offset.to_u64()
+    // 4100 -> 4112 + 8 = 4120 (+5 words = 0x1400_0005).
+    assert port_bytes.read_u32_le(obj_ov.view_of(), code_ov + 4100u64)? == 0x1400_0005u32
+
+    // Unpinned `use_stubs` (`RAS | AOT_PROBE`, `!XMM_PIN`): stamps real unpinned `StubBank` and keeps offset 16.
+    let .Ok(ub) = try x86_jit.emit_stub_bank_words(aot_format.BUILD_VBASE) else {
+        assert false
+        return
+    }
+    assert ub.words.len() > 0u64 && ub.words[0u64] != aot_format.ARM64_NOP
+    let unpin_knobs = (1u64 << aot_format.KNOB_BIT_RAS) | (1u64 << aot_format.KNOB_BIT_AOT_PROBE)
+    let ukey = aot_format.AotKey.new([0x1111u64, 0x2222u64], base, 0x4000u64, cg_lo, unpin_knobs)
+    let (uobj, _) = emit_static_aot_object("unpin.dll", ukey, img, StaticAotEmitOptions { platform: .MacOs })?
+    let uinfo = inspect_macho(uobj.view_of())?
+    let udesc_off = uinfo.sections[3].offset.to_u64()
+    let uhdr = read_static_aot_desc(uobj.view_of()[udesc_off..(udesc_off + STATIC_AOT_DESC_SIZE)])?
+    assert !uhdr.is_pinned()
+    let ucode_off = uinfo.sections[1].offset.to_u64()
+    assert port_bytes.read_u32_le(uobj.view_of(), ucode_off)? == ub.words[0u64]
+    // 4100 -> 4112 + 16 = 4128 (+7 words = 0x1400_0007).
+    assert port_bytes.read_u32_le(uobj.view_of(), ucode_off + 4100u64)? == 0x1400_0007u32
+
+    // Link pinned 2-bank GOT `.aot.o` via `xcrun clang -dynamiclib` -> exit 0 & empty stderr.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("fb_saot_p2d_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let obj_path = std.path.join(root, "pinned.aot.o")
+        let dylib_path = std.path.join(root, "libaot_pinned.dylib")
+        std.sys.Fs.write_atomic(obj_path, obj.view_of())?
+        let cmd = std.sys.command("xcrun")
+        let args: [str; 12] = [
+            "clang",
+            "-arch", "arm64",
+            "-dynamiclib",
+            "-mmacosx-version-min=14.0",
+            "-Wl,-U,_port_static_aot_register_desc",
+            "-Wl,-U,_port_static_aot_host_xfer",
+            "-install_name", "@rpath/libaot_pinned.dylib",
+            "-o", dylib_path.clone(),
+            obj_path.clone(),
+        ]
+        for a in args {
+            std.sys.arg(mut cmd, a)
+        }
+        let out = std.sys.Process.run_status(cmd)?
+        let code_i = match out.status {
+            .Code { code } => code.to_i32()
+            .Signal { number } => 128i32 + number.to_i32()
+            .Unknown => 1i32
+        }
+        std.r#test.assert_msg(code_i == 0i32, "xcrun clang failed ($code_i): ${out.stderr}")
+        std.r#test.assert_msg(out.stderr.trim().is_empty(), "unexpected clang stderr: ${out.stderr}")
+        let dylib_bytes = std.sys.Fs.read(dylib_path)?
+        let linked_ids = linked_static_aot_module_ids(dylib_bytes.view_of())?
+        assert linked_ids == [rep.symbol_id]
+    }
+}

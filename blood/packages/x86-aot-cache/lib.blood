@@ -34,7 +34,13 @@ pub const ABI_VERSION: u32 = 1u32
 /// Bumped from `2` to `3` when switching `runner_aot_jit_opts()` to `JitOptions.new_tuned()`,
 /// folding `stack_tso` (`KNOB_BIT_STACK_TSO`) and `ro_base`/`ro_end` (`KNOB_BIT_RO_PLAIN`)
 /// into `encode_jit_knobs` and `compute_codegen_hash_128`.
-pub const CACHE_SCHEMA_VERSION: u64 = 3u64
+/// Bumped from `3` to `4` for Phase 2D: flipping `runner_aot_jit_opts()` to the Phase 1D
+/// register-pinned ABI (`JitOptions.new_pinned()`), emitting real per-bank `PinnedStubBank`
+/// / `StubBank` code with direct `±128 MiB` stub branches and `±1 MiB` `b.cond` links,
+/// enabling inter-block dead-flag liveness on pinned blocks, folding `pin_regs`/`use_stubs`/
+/// `lse2_tso`/`budget_light` into `encode_jit_knobs` and `compute_codegen_hash_128`, and
+/// mixing the generated `CODEGEN_SOURCE_DIGEST_{LO,HI}` into `compute_codegen_hash_128`.
+pub const CACHE_SCHEMA_VERSION: u64 = 4u64
 
 /// Environment variable overriding the primary writable `.aot` cache directory.
 pub const ENV_AOT_DIR: str = "PORT_AOT_DIR"
@@ -193,6 +199,59 @@ pub fn standard_stub_offs() -> aot_format.AotStubOffs {
     aot_format.AotStubOffs.from_array(offs)
 }
 
+/// Build the 18-entry `AotStubOffs` table for a Phase 1D register-pinned stub bank
+/// (populating indices `[0,1,2,3,4,6,8,9,12,13,14,15]` matching `PinnedStubBank.to_aot_stub_addrs`;
+/// all remaining entries are `aot_format.STUB_ABSENT`).
+pub fn pinned_stub_offs(offs: x86_jit.StubBankOffsets) -> aot_format.AotStubOffs {
+    let arr: [u32; 18] = [aot_format.STUB_ABSENT; 18]
+    arr[aot_format.STUB_ENTER] = offs.enter
+    arr[aot_format.STUB_EXIT] = offs.exit
+    arr[aot_format.STUB_LOOKUP_RIP] = offs.lookup_rip
+    arr[aot_format.STUB_LOOKUP_JMP] = offs.lookup_rip
+    arr[aot_format.STUB_LOOKUP_CALL] = offs.lookup_call
+    arr[aot_format.STUB_RAS_MISS] = offs.ret_ras
+    arr[aot_format.STUB_RELOAD_XMM] = offs.reload_xmm
+    arr[aot_format.STUB_CLEAR_YMM_HI] = offs.clear_ymm_hi
+    arr[aot_format.STUB_LOOKUP_RIP_IC] = offs.lookup_rip
+    arr[aot_format.STUB_LOOKUP_JMP_IC] = offs.lookup_rip
+    arr[aot_format.STUB_LOOKUP_CALL_IC] = offs.lookup_call
+    arr[aot_format.STUB_RAS_MISS_IC] = offs.ret_ras
+    aot_format.AotStubOffs.from_array(arr)
+}
+
+/// Build the 18-entry `AotStubOffs` table for an unpinned shared `StubBank`
+/// (populating indices `[2,3,4,6,12,13,14,15]` matching `StubBank.to_aot_stub_addrs`;
+/// all remaining entries are `aot_format.STUB_ABSENT`).
+pub fn unpinned_stub_offs(offs: x86_jit.StubBankOffsets) -> aot_format.AotStubOffs {
+    let arr: [u32; 18] = [aot_format.STUB_ABSENT; 18]
+    arr[aot_format.STUB_LOOKUP_RIP] = offs.lookup_rip
+    arr[aot_format.STUB_LOOKUP_JMP] = offs.lookup_rip
+    arr[aot_format.STUB_LOOKUP_CALL] = offs.lookup_call
+    arr[aot_format.STUB_RAS_MISS] = offs.ret_ras
+    arr[aot_format.STUB_LOOKUP_RIP_IC] = offs.lookup_rip
+    arr[aot_format.STUB_LOOKUP_JMP_IC] = offs.lookup_rip
+    arr[aot_format.STUB_LOOKUP_CALL_IC] = offs.lookup_call
+    arr[aot_format.STUB_RAS_MISS_IC] = offs.ret_ras
+    aot_format.AotStubOffs.from_array(arr)
+}
+
+priv fn stub_kind_word_off(offs: x86_jit.StubBankOffsets, kind: x86_jit.StubKind) -> u32 {
+    match kind {
+        .LookupRip => offs.lookup_rip
+        .LookupRet => offs.lookup_ret
+        .LookupCall => offs.lookup_call
+        .RetRas => offs.ret_ras
+        .RasPush => offs.ras_push
+        .ProbeOnly => offs.probe_only
+        .Enter => offs.enter
+        .Exit => offs.exit
+        .ReloadXmm => offs.reload_xmm
+        .Vzeroupper => offs.vzeroupper
+        .ClearYmmHi => offs.clear_ymm_hi
+        .BudgetExit => offs.budget_exit
+    }
+}
+
 priv fn hash_mode_tag(mode: aot_format.ImageHashMode) -> u64 {
     match mode {
         .Base => 0u64
@@ -203,9 +262,10 @@ priv fn hash_mode_tag(mode: aot_format.ImageHashMode) -> u64 {
 
 /// Compute a deterministic 128-bit `codegen_hash` (`[lo, hi]`) binding
 /// `aot_format.AOT_CODEGEN_VERSION`, `aot_format.FORMAT_VERSION`, target ISA/ABI tag,
-/// `CACHE_SCHEMA_VERSION`, `x86_jit.ABI_VERSION`, `x86_cpu.CPU_SIZE_BYTES`, `jit_opts`
-/// (including `stack_tso` and active `[ro_base, ro_end)`, normalized to `(0, 0)` when
-/// `ro_base >= ro_end`), and caller `version_salt`.
+/// `CACHE_SCHEMA_VERSION`, `x86_jit.ABI_VERSION`, `CODEGEN_SOURCE_DIGEST_{LO,HI}`,
+/// `x86_cpu.CPU_SIZE_BYTES`, `jit_opts` (including `pin_regs`, `use_stubs`, `lse2_tso`,
+/// `budget_light`, `stack_tso`, and active `[ro_base, ro_end)`, normalized to `(0, 0)`
+/// when `ro_base >= ro_end`), and caller `version_salt`.
 ///
 /// Lane `0` (`lo`) matches `aot_format.finish_codegen_hash` over the same stream so
 /// `compute_codegen_hash` returns `lo` while v7 static descriptors can verify both
@@ -219,6 +279,8 @@ pub fn compute_codegen_hash_128(jit_opts: x86_jit.JitOptions, version_salt: u64)
     h.word(CACHE_SCHEMA_VERSION)
     h.word(ABI_VERSION.to_u64())
     h.word(x86_jit.ABI_VERSION.to_u64())
+    h.word(CODEGEN_SOURCE_DIGEST_LO)
+    h.word(CODEGEN_SOURCE_DIGEST_HI)
     h.word(if jit_opts.tso { 1u64 } else { 0u64 })
     h.word(if jit_opts.stack_tso { 1u64 } else { 0u64 })
     h.word(if jit_opts.track_last_bits { 1u64 } else { 0u64 })
@@ -226,6 +288,10 @@ pub fn compute_codegen_hash_128(jit_opts: x86_jit.JitOptions, version_salt: u64)
     h.word(if jit_opts.emit_chain_slots { 1u64 } else { 0u64 })
     h.word(if jit_opts.hw_fpcr { 1u64 } else { 0u64 })
     h.word(if jit_opts.gs_teb { 1u64 } else { 0u64 })
+    h.word(if jit_opts.use_stubs { 1u64 } else { 0u64 })
+    h.word(if jit_opts.pin_regs { 1u64 } else { 0u64 })
+    h.word(if jit_opts.lse2_tso { 1u64 } else { 0u64 })
+    h.word(if jit_opts.budget_light { 1u64 } else { 0u64 })
     h.word(if ro_plain { 1u64 } else { 0u64 })
     h.word(ro_lo)
     h.word(ro_hi)
@@ -243,11 +309,21 @@ pub fn compute_codegen_hash(jit_opts: x86_jit.JitOptions, version_salt: u64) -> 
 }
 
 /// Canonical `x86_jit.JitOptions` shared by `port-factory` offline prewarming and
-/// `port-runner` runtime AOT lookup (`x86_jit.JitOptions.new_tuned()`: `tso: true`,
-/// `track_last_bits: false`, `exact_nan: false`, `hw_fpcr: true`, `gs_teb: true`,
-/// `stack_tso: false`).
+/// `port-runner` runtime AOT lookup (`x86_jit.JitOptions.new_pinned()`: `pin_regs: true`,
+/// `use_stubs: true`, `budget_light: true`, `tso: true`, `lse2_tso: false`,
+/// `stack_tso: false`, `track_last_bits: false`, `exact_nan: false`, `hw_fpcr: true`,
+/// `gs_teb: true`).
 pub fn runner_aot_jit_opts() -> x86_jit.JitOptions {
-    x86_jit.JitOptions.new_tuned()
+    x86_jit.JitOptions.new_pinned()
+}
+
+/// Like `runner_aot_jit_opts()`, optionally enabling `lse2_tso` (callers must only pass
+/// `true` when the host reports `CPU_FEAT_LSE2 | CPU_FEAT_LRCPC2` and the async-signal-safe
+/// `SIGBUS` `DFSC == 0x21` alignment-fixup handler is installed).
+pub fn runner_aot_jit_opts_with_lse2(lse2: bool) -> x86_jit.JitOptions {
+    let opts = x86_jit.JitOptions.new_pinned()
+    opts.lse2_tso = lse2
+    opts
 }
 
 /// Normalize a Windows module filename for cache filenames and lookup keys (ASCII lowercase),
@@ -270,12 +346,15 @@ pub fn pe_meta_hash(headers: pe_image.Headers) -> u64 {
 }
 
 /// Encode `JitOptions`, `ImageHashMode`, and PE layout flag into `AotKey.knobs` using
-/// Rust-aligned explicit bit positions in bits `[38:0]` (`KNOB_BIT_RO_PLAIN = 3`,
+/// Rust-aligned explicit bit positions in bits `[38:0]` (`KNOB_BIT_RAS = 0` and
+/// `KNOB_BIT_AOT_PROBE = 27` when `use_stubs`, `KNOB_BIT_RO_PLAIN = 3`,
+/// `KNOB_BIT_FLAGLAZY = 12` and `KNOB_BIT_XMM_PIN = 30` when `pin_regs`,
 /// `KNOB_BIT_TSO = 15`, `KNOB_BIT_STACK_TSO = 16`, `KNOB_BIT_FAST_NAN = 31`,
-/// `KNOB_BIT_LAST_BITS = 32`; leaving `KNOB_BIT_RAS = 0`, `KNOB_BIT_AOT_PROBE = 27`,
-/// `KNOB_BIT_XMM_PIN = 30`, and `KNOB_BIT_LSE2_TRAP = 33` clear) and folding the full
-/// Blood option vector (including active `ro_base`/`ro_end`, normalized to `(0, 0)` when
-/// `ro_base >= ro_end`) into the 25-bit high digest slice `[63:39]` (XOR-composable with
+/// `KNOB_BIT_LAST_BITS = 32`, `KNOB_BIT_LSE2_TRAP = 33` when `lse2_tso`,
+/// `KNOB_BIT_BUDGET_LIGHT = 34` when `budget_light`) and folding the full
+/// Blood option vector (including `use_stubs`, `pin_regs`, `lse2_tso`, `budget_light`,
+/// and active `ro_base`/`ro_end`, normalized to `(0, 0)` when `ro_base >= ro_end`)
+/// into the 25-bit high digest slice `[63:39]` (XOR-composable with
 /// `aot_format.mix_lse2_digest`, matching Rust `aot_knob_bits`).
 pub fn encode_jit_knobs(
     jit_opts: x86_jit.JitOptions,
@@ -286,11 +365,21 @@ pub fn encode_jit_knobs(
     let ro_lo = if ro_plain { jit_opts.ro_base } else { 0u64 }
     let ro_hi = if ro_plain { jit_opts.ro_end } else { 0u64 }
     let low: u64 = 0u64
+    if jit_opts.use_stubs {
+        low |= 1u64 << aot_format.KNOB_BIT_RAS
+        low |= 1u64 << aot_format.KNOB_BIT_AOT_PROBE
+    }
     if ro_plain { low |= 1u64 << aot_format.KNOB_BIT_RO_PLAIN }
+    if jit_opts.pin_regs {
+        low |= 1u64 << aot_format.KNOB_BIT_FLAGLAZY
+        low |= 1u64 << aot_format.KNOB_BIT_XMM_PIN
+    }
     if jit_opts.tso { low |= 1u64 << aot_format.KNOB_BIT_TSO }
     if jit_opts.stack_tso { low |= 1u64 << aot_format.KNOB_BIT_STACK_TSO }
     if !jit_opts.exact_nan { low |= 1u64 << aot_format.KNOB_BIT_FAST_NAN }
     if jit_opts.track_last_bits { low |= 1u64 << aot_format.KNOB_BIT_LAST_BITS }
+    if jit_opts.lse2_tso { low |= 1u64 << aot_format.KNOB_BIT_LSE2_TRAP }
+    if jit_opts.budget_light { low |= 1u64 << aot_format.KNOB_BIT_BUDGET_LIGHT }
     let h = aot_format.H128.new(JIT_KNOB_DOMAIN)
     h.word(if jit_opts.tso { 1u64 } else { 0u64 })
     h.word(if jit_opts.stack_tso { 1u64 } else { 0u64 })
@@ -299,6 +388,10 @@ pub fn encode_jit_knobs(
     h.word(if jit_opts.emit_chain_slots { 1u64 } else { 0u64 })
     h.word(if jit_opts.hw_fpcr { 1u64 } else { 0u64 })
     h.word(if jit_opts.gs_teb { 1u64 } else { 0u64 })
+    h.word(if jit_opts.use_stubs { 1u64 } else { 0u64 })
+    h.word(if jit_opts.pin_regs { 1u64 } else { 0u64 })
+    h.word(if jit_opts.lse2_tso { 1u64 } else { 0u64 })
+    h.word(if jit_opts.budget_light { 1u64 } else { 0u64 })
     h.word(if ro_plain { 1u64 } else { 0u64 })
     h.word(ro_lo)
     h.word(ro_hi)

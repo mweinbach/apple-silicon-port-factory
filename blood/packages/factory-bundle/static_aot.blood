@@ -16,9 +16,13 @@
 /// - `mark_plist_static_aot` parses and re-serializes via `factory_doctor.plist_xml` instead of
 ///   raw string replacement of the first `<dict>`.
 ///
-/// Note: `emit_static_stubs_with_veneer` (the JIT stub machine-code assembler) is deferred to
-/// the `x86-runtime` port; callers may supply pre-assembled per-bank stub words and veneer/branch
-/// offsets via `StaticAotEmitOptions` (defaulting to `ARM64_NOP` placeholder stub banks).
+/// Emits real position-independent stub banks (241-word `PinnedStubBank` via
+/// `x86_jit.emit_pinned_stub_bank_words` when `KNOB_BIT_XMM_PIN` is set, or 149-word
+/// `StubBank` via `x86_jit.emit_stub_bank_words` when `KNOB_BIT_RAS && KNOB_BIT_AOT_PROBE`
+/// are set) at offset `0` of every stub bank, plus a 3-word `x16` GOT veneer targeting
+/// `_port_static_aot_host_xfer` (`GOT_LOAD_PAGE21`/`PAGEOFF12`, zero `BRANCH26`) when
+/// pinned, when `got_count != 0`, or when `emit_host_xfer_veneer` is set. Callers may
+/// also supply explicit per-bank stub words and veneer offsets via `StaticAotEmitOptions`.
 namespace factory_bundle
 
 // --- Static AOT runtime descriptor ABI (`exec_mem.rs`) ---
@@ -49,6 +53,13 @@ pub const STATIC_AOT_MOD_HAS_LSE2_RELOCS: u32 = 1u32 << 4
 /// Every emitted non-host-callable entry encodes a non-zero guest instruction count in
 /// `StaticAotEntry.flags` bits `16..=31` (callers may skip faulting in `__TEXT` to decode it).
 pub const STATIC_AOT_MOD_HAS_ENTRY_INSNS: u32 = 1u32 << 5
+/// Module was compiled with the Phase 1D register-pinned GPR/XMM ABI (`chain_entry_offset = 0`,
+/// entered via `code_base + enter_off` `PinnedStubBank.enter`).
+pub const STATIC_AOT_MOD_IS_PINNED: u32 = 1u32 << 6
+/// 16-byte-aligned byte offset inside each 4096-byte stub bank where the auto-emitted
+/// 3-word `x16` GOT veneer (`adrp x16, @GOTPAGE; ldr x16, [x16, @GOTPAGEOFF]; br x16`)
+/// for `_port_static_aot_host_xfer` is placed (leaves bytes `0..4080` for the stub bank).
+pub const STATIC_AOT_HOST_XFER_VENEER_BANK_OFF: u32 = 4080u32
 pub const STATIC_AOT_LSE2_TAIL_MAGIC: u32 = 0x4C53_4532u32
 pub const STATIC_AOT_FLAG_HOST_CALLABLE: u32 = 1u32 << 0
 /// Packed guest byte length inside `StaticAotEntry.flags` bits `4..=15` (`0` = absent or `> 4095`).
@@ -99,10 +110,18 @@ pub struct StaticAotEmitOptions {
     pub host_xfer_veneers: Vec<u32> = []
     /// Optional region byte offsets of `bl 0` sites to `_port_static_aot_host_xfer` (`BRANCH26`).
     pub host_xfer_branches: Vec<u32> = []
+    /// Emit a per-bank 3-word `x16` GOT veneer (`GOT_LOAD_PAGE21`/`PAGEOFF12`, zero `BRANCH26`)
+    /// referencing `_port_static_aot_host_xfer` at `STATIC_AOT_HOST_XFER_VENEER_BANK_OFF` even
+    /// for unpinned images with `got_count == 0` (always enabled automatically when pinned or
+    /// when `got_count != 0` and `host_xfer_veneers` is empty).
+    pub emit_host_xfer_veneer: bool = false
     /// Byte offset added to a target block's `code_off` when resolving intra-module
-    /// direct-branch links (`DEFAULT_CHAIN_ENTRY_OFFSET = 16` for `x86_jit` chained entry;
-    /// pass `0` explicitly for raw/synthetic blocks).
+    /// direct-branch links (`DEFAULT_CHAIN_ENTRY_OFFSET = 16` for unpinned `x86_jit`
+    /// chained entry; pinned images automatically use `0` unless overridden below).
     pub chain_entry_offset: u32 = DEFAULT_CHAIN_ENTRY_OFFSET
+    /// Optional explicit override for `chain_entry_offset` taking precedence over automatic
+    /// pinned-ABI selection (`.None` selects `0` when pinned and `chain_entry_offset` otherwise).
+    pub chain_entry_offset_override: Option<u32> = .None
     /// Ascending-sorted guest hook VAs; an intra-module direct branch targeting block `t`
     /// is left pointing at its fallback exit stub if any VA lies in `[t.ip, t.ip + t.guest)`.
     pub skip_hook_vas: Vec<u64> = []
@@ -132,6 +151,12 @@ pub struct StaticAotDescHeader {
     pub lse2_tail_off: u32
     pub codegen_hash_lo: u64
     pub codegen_hash_hi: u64
+}
+
+/// Return `true` iff this static AOT module descriptor marks the Phase 1D pinned ABI
+/// (`STATIC_AOT_MOD_IS_PINNED`).
+pub fn StaticAotDescHeader.is_pinned(h: StaticAotDescHeader) -> bool {
+    (h.flags & STATIC_AOT_MOD_IS_PINNED) != 0u32
 }
 
 /// Extract the packed guest instruction count (`0` if absent/unknown) from a `StaticAotEntry.flags` word.
@@ -222,6 +247,7 @@ pub struct StaticAotReport {
     pub linked_direct: u64
     pub linked_cond: u64
     pub got_count: u64
+    pub host_xfer_veneer_count: u64 = 0u64
     pub text_bytes: u64
     pub object_bytes: u64
 }
@@ -409,7 +435,42 @@ pub fn emit_static_aot_object(
         fail BundleError.InvalidAot { message: "$module_name: code buffer was released; full code words are required" }
     }
 
+    let is_pinned = aot_format.knob_bit_set(key.knobs, aot_format.KNOB_BIT_XMM_PIN)
+    let is_unpinned_stubs = !is_pinned
+        && aot_format.knob_bit_set(key.knobs, aot_format.KNOB_BIT_RAS)
+        && aot_format.knob_bit_set(key.knobs, aot_format.KNOB_BIT_AOT_PROBE)
+    let eff_chain_entry_offset: u32 = match opts.chain_entry_offset_override {
+        .Some(ov) => ov
+        .None => if is_pinned { 0u32 } else { opts.chain_entry_offset }
+    }
+
+    let auto_stub_words: Vec<u32> = []
+    let auto_stub_offs = x86_jit.StubBankOffsets.default()
+    if is_pinned {
+        let sb_img = try {
+            x86_jit.emit_pinned_stub_bank_words(aot_format.BUILD_VBASE)?
+        } catch {
+            e => fail BundleError.InvalidAot { message: "$module_name: failed to emit pinned stub bank: ${x86_jit.JitError.to_string(e)}" }
+        }
+        auto_stub_offs = sb_img.offs
+        auto_stub_words = move sb_img.words
+    } else if is_unpinned_stubs {
+        let sb_img = try {
+            x86_jit.emit_stub_bank_words(aot_format.BUILD_VBASE)?
+        } catch {
+            e => fail BundleError.InvalidAot { message: "$module_name: failed to emit unpinned stub bank: ${x86_jit.JitError.to_string(e)}" }
+        }
+        auto_stub_offs = sb_img.offs
+        auto_stub_words = move sb_img.words
+    }
+
     let stubs_words = aot_format.AOT_STUBS_BYTES / 4
+    let veneer_bank_word = (STATIC_AOT_HOST_XFER_VENEER_BANK_OFF / 4u32).to_u64()
+    if auto_stub_words.len() > veneer_bank_word {
+        fail BundleError.InvalidAot {
+            message: "$module_name: emitted stub bank (${auto_stub_words.len()} words) overlaps host_xfer veneer slot"
+        }
+    }
     let code_words = aot_add(stubs_words, img.code.len(), "code_words")?
     let code_len = aot_mul(code_words, 4, "code_len")?
     let code_len_u32 = push_u32_checked(code_len, "code_len")?
@@ -437,15 +498,21 @@ pub fn emit_static_aot_object(
             for wi in 0..supplied.len() {
                 code_buf[bank_w + wi] = supplied[wi]
             }
+        } else if !auto_stub_words.is_empty() {
+            for wi in 0..auto_stub_words.len() {
+                code_buf[bank_w + wi] = auto_stub_words[wi]
+            }
         }
     }
 
     // Validate caller-supplied host_xfer relocation offsets.
+    let all_veneers: Vec<u32> = Vec.with_capacity(opts.host_xfer_veneers.len())
     for vo in opts.host_xfer_veneers {
         let off = vo.to_u64()
         if (off & 3) != 0 || aot_add(off, 8, "veneer")? > code_len {
             fail BundleError.InvalidAot { message: "$module_name: invalid host_xfer veneer offset $vo" }
         }
+        all_veneers.push(vo)
     }
     for bo in opts.host_xfer_branches {
         let off = bo.to_u64()
@@ -521,8 +588,8 @@ pub fn emit_static_aot_object(
         entries.push(StaticAotEntry { rva: rva_u64.to_u32(), code_offset: b.code_off, flags: entry_flags })
         if !b.host_entry {
             let main_bytes = std.u32.saturating_mul(b.main, 4u32)
-            let target_off = if opts.chain_entry_offset > 0u32 && opts.chain_entry_offset < main_bytes {
-                std.u32.wrapping_add(b.code_off, opts.chain_entry_offset)
+            let target_off = if eff_chain_entry_offset > 0u32 && eff_chain_entry_offset < main_bytes {
+                std.u32.wrapping_add(b.code_off, eff_chain_entry_offset)
             } else {
                 b.code_off
             }
@@ -533,6 +600,35 @@ pub fn emit_static_aot_object(
     if entries.is_empty() {
         fail BundleError.InvalidAot {
             message: "$module_name: all $total_blocks block(s) require runtime literal relocations; re-prewarm for static GOT emission"
+        }
+    }
+
+    // Auto-emit a 3-word `x16` GOT veneer (`adrp x16, @GOTPAGE; ldr x16, [x16, @GOTPAGEOFF];
+    // br x16`) targeting `_port_static_aot_host_xfer` at the tail of every 4096-byte stub bank
+    // when pinned, when `__DATA,__saot_got` is non-empty, or when explicitly requested (zero
+    // `ARM64_RELOC_BRANCH26` relocations). Unpinned zero-GOT images without explicit veneers
+    // omit the undefined symbol so minimal link lines need only `-Wl,-U,_port_static_aot_register_desc`.
+    let has_got = !got_entries.is_empty()
+    if all_veneers.is_empty() && (is_pinned || has_got || opts.emit_host_xfer_veneer) {
+        for bi in 0..bank_count {
+            let bank_off = if banks.is_empty() { 0u32 } else { banks[bi] }
+            let vo = push_u32_checked(
+                aot_add(bank_off.to_u64(), STATIC_AOT_HOST_XFER_VENEER_BANK_OFF.to_u64(), "veneer")?,
+                "veneer",
+            )?
+            let vw = (vo.to_u64()) / 4
+            if code_buf[vw] != aot_format.ARM64_NOP
+                || code_buf[vw + 1] != aot_format.ARM64_NOP
+                || code_buf[vw + 2] != aot_format.ARM64_NOP
+            {
+                fail BundleError.InvalidAot {
+                    message: "$module_name: stub bank $bi overlaps auto-emitted host_xfer veneer at offset $STATIC_AOT_HOST_XFER_VENEER_BANK_OFF"
+                }
+            }
+            code_buf[vw] = ARM64_ADRP_X16
+            code_buf[vw + 1] = ARM64_LDR_X16_X16_IMM0
+            code_buf[vw + 2] = ARM64_BR_X16
+            all_veneers.push(vo)
         }
     }
 
@@ -615,7 +711,9 @@ pub fn emit_static_aot_object(
             if delta < -limit || delta >= limit { continue }
             let site_w = l.site_off.to_u64() / 4
             let old = code_buf[site_w]
-            if target_off == std.u32.wrapping_add(l.site_off, 4u32) && (old & 0xFC00_0000u32) == 0x1400_0000u32 {
+            if target_off == std.u32.wrapping_add(l.site_off, 4u32)
+                && (old == aot_format.ARM64_NOP || (old & 0xFC00_0000u32) == 0x1400_0000u32)
+            {
                 code_buf[site_w] = aot_format.ARM64_NOP
             } else {
                 let link_bit = if old == aot_format.ARM64_NOP { 0u32 } else { old & 0x8000_0000u32 }
@@ -674,7 +772,6 @@ pub fn emit_static_aot_object(
     sec3.push_byte(0u8)
 
     let aligned_after_name = aot_align(sec3.len(), 8, "sec3 after name")?
-    let has_got = !got_entries.is_empty()
     let got_entries_off_in_sec3: u64 = if has_got {
         sec3.resize(aligned_after_name, 0u8)
         let off = sec3.len()
@@ -722,7 +819,7 @@ pub fn emit_static_aot_object(
             0u32
         }
         let adrp_offs: Vec<u32> = []
-        for vo in opts.host_xfer_veneers {
+        for vo in all_veneers {
             adrp_offs.push(vo)
         }
         for pair in got_reloc_sites {
@@ -757,16 +854,30 @@ pub fn emit_static_aot_object(
     }
 
     // 6. Section 4: `(__DATA, __const)` — 136-byte `StaticAotModuleDesc` v7.
-    let enter_off = std.u32.saturating_mul(img.stubs.offsets[aot_format.STUB_ENTER], 4u32)
-    let lookup_rip_off = std.u32.saturating_mul(img.stubs.offsets[aot_format.STUB_LOOKUP_RIP], 4u32)
+    let raw_enter = img.stubs.offsets[aot_format.STUB_ENTER]
+    let enter_off: u32 = if raw_enter == aot_format.STUB_ABSENT {
+        if is_pinned { std.u32.saturating_mul(auto_stub_offs.enter, 4u32) } else { 0u32 }
+    } else {
+        std.u32.saturating_mul(raw_enter, 4u32)
+    }
+    let raw_lookup_rip = img.stubs.offsets[aot_format.STUB_LOOKUP_RIP]
+    let lookup_rip_off: u32 = if raw_lookup_rip == aot_format.STUB_ABSENT {
+        if is_pinned || is_unpinned_stubs {
+            std.u32.saturating_mul(auto_stub_offs.lookup_rip, 4u32)
+        } else {
+            0u32
+        }
+    } else {
+        std.u32.saturating_mul(raw_lookup_rip, 4u32)
+    }
     let mod_flags = STATIC_AOT_MOD_HAS_ROUTE_CHECKS
     if aot_format.knob_bit_set(key.knobs, aot_format.KNOB_BIT_RAS)
-        && img.stubs.offsets[aot_format.STUB_RAS_MISS] != aot_format.STUB_ABSENT
+        && (img.stubs.offsets[aot_format.STUB_RAS_MISS] != aot_format.STUB_ABSENT || is_pinned || is_unpinned_stubs)
     {
         mod_flags |= STATIC_AOT_MOD_HAS_RAS
     }
-    if aot_format.knob_bit_set(key.knobs, aot_format.KNOB_BIT_XMM_PIN) {
-        mod_flags |= STATIC_AOT_MOD_HAS_XMM_PIN
+    if is_pinned {
+        mod_flags |= STATIC_AOT_MOD_HAS_XMM_PIN | STATIC_AOT_MOD_IS_PINNED
     }
     if aot_format.knob_bit_set(key.knobs, aot_format.KNOB_BIT_AOT_PROBE) {
         mod_flags |= STATIC_AOT_MOD_HAS_AOT_PROBE
@@ -877,7 +988,7 @@ pub fn emit_static_aot_object(
     let iundefsym = push_u32_checked(syms.len(), "iundefsym")?
     let sym_register_desc = iundefsym
     syms.push(EmitSym { name: "_port_static_aot_register_desc", n_type: N_UNDF_EXT, n_sect: 0u8, n_desc: 0u16, n_value: 0u64 })
-    let need_host_xfer = !opts.host_xfer_veneers.is_empty() || !opts.host_xfer_branches.is_empty()
+    let need_host_xfer = !all_veneers.is_empty() || !opts.host_xfer_branches.is_empty()
     let sym_host_xfer: Option<u32> = if need_host_xfer {
         let idx = push_u32_checked(syms.len(), "sym_host_xfer")?
         syms.push(EmitSym { name: "_port_static_aot_host_xfer", n_type: N_UNDF_EXT, n_sect: 0u8, n_desc: 0u16, n_value: 0u64 })
@@ -900,7 +1011,7 @@ pub fn emit_static_aot_object(
 
     let s2_relocs: Vec<EmitReloc> = []
     if sym_host_xfer is .Some(hx) {
-        for vo in opts.host_xfer_veneers {
+        for vo in all_veneers {
             s2_relocs.push(EmitReloc { address: vo, sym_idx: hx, pcrel: true, length: 2u32, is_extern: true, rtype: ARM64_RELOC_GOT_LOAD_PAGE21 })
             s2_relocs.push(EmitReloc { address: vo + 4u32, sym_idx: hx, pcrel: false, length: 2u32, is_extern: true, rtype: ARM64_RELOC_GOT_LOAD_PAGEOFF12 })
         }
@@ -1073,6 +1184,7 @@ pub fn emit_static_aot_object(
         linked_direct
         linked_cond
         got_count: got_entries.len()
+        host_xfer_veneer_count: all_veneers.len()
         text_bytes: s2_size
         object_bytes
     }

@@ -11,6 +11,9 @@ namespace x86_aot_cache
 priv const ARM64_B_MASK: u32 = 0xFC00_0000u32
 priv const ARM64_B_OP: u32 = 0x1400_0000u32
 priv const ARM64_BL_OP: u32 = 0x9400_0000u32
+priv const ARM64_LDR_X16_LIT_P8: u32 = 0x5800_0050u32
+priv const ARM64_BR_X16: u32 = 0xD61F_0200u32
+priv const FAR_ISLAND_BYTES: u64 = 16u64
 priv const CODE_COPY_CHUNK_WORDS: u64 = 65_536u64
 
 /// External helper stub and relocation bindings supplied when loading an AOT image.
@@ -60,16 +63,21 @@ pub fn StubBindings.set_slot_val(mut b: StubBindings, src: u64, value: u64) {
 @derive(Eq, Show)
 pub struct LoaderOptions {
     /// Byte offset added to a target block's `code_off` when patching an internal
-    /// block-to-block `LinkEnt`. Defaults to `x86_jit.CHAIN_ENTRY_BYTE_OFFSET` (`16`).
-    /// Use `LoaderOptions.raw()` (`0`) for synthetic or raw-entry `.aot` images.
+    /// block-to-block `LinkEnt`. Defaults to `x86_jit.CHAIN_ENTRY_BYTE_OFFSET` (`16`)
+    /// for unpinned images; pinned images (`KNOB_BIT_XMM_PIN`) automatically select `0`
+    /// unless `chain_entry_offset_override` is `.Some(...)`.
     pub chain_entry_offset: u32
-    /// When `true`, fail if any declared (`!= STUB_ABSENT`) stub has `addrs[i] == 0`.
+    /// Optional explicit override for `chain_entry_offset` that applies even when loading
+    /// a pinned image (`.None` selects `0` for pinned images and `chain_entry_offset` for unpinned).
+    pub chain_entry_offset_override: Option<u32> = .None
+    /// When `true`, fail if any declared (`!= STUB_ABSENT`) stub has `addrs[i] == 0`
+    /// (legacy external-trampoline unpinned images only; pinned/shared stub banks emit directly).
     pub require_all_stubs: bool
     /// When `true`, stubs must be patched as single direct `B` branches within `±128 MiB`
     /// instead of emitting a `mov_imm` + `br x16` far trampoline.
     pub stub_direct_branch_only: bool
     /// When `true`, fail if an internal `LinkEnt` direct branch (`B`/`BL`) cannot
-    /// reach its target within `±128 MiB` (instead of keeping its fallback exit stub).
+    /// reach its target within `±128 MiB` (and no far-branch island slot is available).
     pub strict_link_range: bool = false
     /// When `true`, fail if a `LinkEnt.cond_off` hot conditional branch cannot reach its
     /// target directly (instead of leaving it pointing at `site_off`).
@@ -77,17 +85,22 @@ pub struct LoaderOptions {
     /// Ascending-sorted guest hook VAs; an intra-module direct link targeting block `t`
     /// is left on its fallback exit stub if any VA lies in `[t.ip, t.ip + t.guest)`.
     pub skip_hook_vas: Vec<u64> = []
+    /// Diagnostic/testing switch forcing every reachable direct `LinkEnt` (`NOP`/`B`/`BL`)
+    /// through the owning bank's 128 KiB far-branch island slab (`ldr x16, .+8; br x16; .quad`).
+    pub force_far_links: bool = false
 }
 
 /// Default loader options for images produced by `prewarm` (`x86_jit` chained-entry ABI).
 pub fn LoaderOptions.default() -> LoaderOptions {
     LoaderOptions {
         chain_entry_offset: x86_jit.CHAIN_ENTRY_BYTE_OFFSET.to_u32()
+        chain_entry_offset_override: .None
         require_all_stubs: false
         stub_direct_branch_only: false
         strict_link_range: false
         strict_cond_range: false
         skip_hook_vas: []
+        force_far_links: false
     }
 }
 
@@ -95,11 +108,13 @@ pub fn LoaderOptions.default() -> LoaderOptions {
 pub fn LoaderOptions.raw() -> LoaderOptions {
     LoaderOptions {
         chain_entry_offset: 0u32
+        chain_entry_offset_override: .None
         require_all_stubs: false
         stub_direct_branch_only: false
         strict_link_range: false
         strict_cond_range: false
         skip_hook_vas: []
+        force_far_links: false
     }
 }
 
@@ -113,6 +128,7 @@ pub struct LoadStats {
     pub links_patched: u64 = 0u64
     pub links_unresolved: u64 = 0u64
     pub cond_links_patched: u64 = 0u64
+    pub far_islands_emitted: u64 = 0u64
     pub relocs_patched: u64 = 0u64
     pub region_bytes: u64 = 0u64
 }
@@ -201,23 +217,71 @@ pub fn encode_cond_branch_checked(
 
 @derive(Copy)
 priv struct PlannedWordWrite {
-    off: u32
+    off: u64
     word: u32
 }
 
 @derive(Copy)
 priv struct PlannedU64Write {
-    off: u32
+    off: u64
     value: u64
+}
+
+@derive(Copy)
+priv struct PlannedFarIsland {
+    off: u64
+    target_rt_off: u64
+}
+
+priv struct FarSlabPlan {
+    lo_off: u64
+    len: u64
+    used: u64
+    islands: Map<u64, u64>
 }
 
 @derive(Copy)
 priv struct PlannedStub {
     bank_idx: u64
     stub_idx: u64
-    off: u32
+    off: u64
     target: u64
     slot_words: u32
+}
+
+priv fn rt_off_of(img: aot_format.Image, bank_shifts: [u64], flat_off: u32) -> u64 {
+    if bank_shifts.len() <= 1u64 {
+        flat_off.to_u64()
+    } else {
+        let bi = img.bank_index_of(flat_off)
+        flat_off.to_u64() + bank_shifts[bi]
+    }
+}
+
+priv fn alloc_far_island(
+    mut far_plans: Vec<FarSlabPlan>,
+    bank_idx: u64,
+    target_rt_off: u64,
+    mut islands: Vec<PlannedFarIsland>,
+    mut stats: LoadStats,
+) -> Option<u64> {
+    if bank_idx >= far_plans.len() {
+        return .None
+    }
+    if far_plans[bank_idx].islands.lookup(target_rt_off) is .Some(existing) {
+        return .Some(existing)
+    }
+    let used = far_plans[bank_idx].used
+    let len = far_plans[bank_idx].len
+    if len < FAR_ISLAND_BYTES || used > len - FAR_ISLAND_BYTES {
+        return .None
+    }
+    let isl_off = far_plans[bank_idx].lo_off + used
+    far_plans[bank_idx].used = used + FAR_ISLAND_BYTES
+    far_plans[bank_idx].islands.insert(target_rt_off, isl_off)
+    islands.push(PlannedFarIsland { off: isl_off, target_rt_off })
+    stats.far_islands_emitted += 1u64
+    .Some(isl_off)
 }
 
 priv fn sign_extend_u32(val: u32, bits: u32) -> i64 {
@@ -465,8 +529,7 @@ priv fn read_code_word(
 
 priv fn plan_stub_slots(
     stubs: aot_format.AotStubOffs,
-    bank_count: u64,
-    img: aot_format.Image,
+    bank_rt_offs: [u64],
     bindings: StubBindings,
     opts: LoaderOptions,
     mut stats: LoadStats,
@@ -499,8 +562,8 @@ priv fn plan_stub_slots(
         }
     }
 
-    for bi in 0u64..bank_count {
-        let bank_off = try { img.bank_at(bi)? } catch { e => fail .Format(e) }
+    for bi in 0u64..bank_rt_offs.len() {
+        let bank_off = bank_rt_offs[bi]
         for si in 0u64..aot_format.STUB_COUNT {
             let woff = stubs.offsets[si]
             if woff == aot_format.STUB_ABSENT {
@@ -526,14 +589,11 @@ priv fn plan_stub_slots(
             if avail == 0u32 {
                 fail .StubOverlap { index: si, word_off: woff }
             }
-            let byte_off = checked_add_u64_err(bank_off.to_u64(), woff.to_u64() * 4u64)?
-            if byte_off > std.u32.MAX.to_u64() {
-                fail .AddressOverflow
-            }
+            let byte_off = checked_add_u64_err(bank_off, woff.to_u64() * 4u64)?
             planned.push(PlannedStub {
                 bank_idx: bi
                 stub_idx: si
-                off: byte_off.to_u32()
+                off: byte_off
                 target
                 slot_words: avail
             })
@@ -578,6 +638,10 @@ pub struct LoadedAot {
     priv version_val: u32
     priv base_addr: u64
     priv size_bytes: u64
+    priv is_pinned_val: bool
+    priv enter_stub_addr: u64
+    priv stub_offs_val: x86_jit.StubBankOffsets
+    priv bank_bases: Vec<u64>
     priv block_index: Map<u64, u64>
     priv blocks: Vec<LoadedBlock>
     priv bank_stubs: Vec<[u64; 18]>
@@ -601,6 +665,71 @@ priv fn build_stub_trap_page() -> Vec<u8> {
         std.bytes.store_u32_le_slice(mut dst, i * aot_format.CODE_WORD_BYTES, ARM64_BRK_UNBOUND)
     }
     buf
+}
+
+priv fn build_stub_page_with_words(words: [u32]) -> Vec<u8> {
+    let buf = build_stub_trap_page()
+    let dst = buf.slice_mut(0u64, buf.len())
+    let n = std.num.min(words.len(), aot_format.AOT_STUBS_BYTES / aot_format.CODE_WORD_BYTES)
+    for i in 0u64..n {
+        std.bytes.store_u32_le_slice(mut dst, i * aot_format.CODE_WORD_BYTES, words[i])
+    }
+    buf
+}
+
+priv fn copy_code_slice(
+    dst_addr: u64,
+    src_word_off: u64,
+    nwords: u64,
+    code: [u32],
+    raw_code: [u8],
+    use_raw: bool,
+    mapped_code_addr: u64,
+    use_mapped: bool,
+    copy_chunk_words: u64,
+    mut copy_buf: Vec<u8>,
+) needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if nwords == 0u64 {
+        return
+    }
+    let src_byte_off = src_word_off * aot_format.CODE_WORD_BYTES
+    let nbytes = nwords * aot_format.CODE_WORD_BYTES
+    if use_mapped {
+        try {
+            port_guest_mem.copy(dst_addr, mapped_code_addr + src_byte_off, nbytes)?
+        } catch {
+            e => fail .Mem(e)
+        }
+    } else if use_raw {
+        try {
+            port_guest_mem.write_from(dst_addr, raw_code[src_byte_off..(src_byte_off + nbytes)])?
+        } catch {
+            e => fail .Mem(e)
+        }
+    } else {
+        let off_w: u64 = 0u64
+        while off_w < nwords {
+            let chunk_n = std.num.min(nwords - off_w, copy_chunk_words)
+            let chunk_bytes = chunk_n * aot_format.CODE_WORD_BYTES
+            let dst = copy_buf.slice_mut(0u64, chunk_bytes)
+            for j in 0u64..chunk_n {
+                std.bytes.store_u32_le_slice(
+                    mut dst,
+                    j * aot_format.CODE_WORD_BYTES,
+                    code[src_word_off + off_w + j],
+                )
+            }
+            try {
+                port_guest_mem.write_from(
+                    dst_addr + off_w * aot_format.CODE_WORD_BYTES,
+                    copy_buf.view_of()[0u64..chunk_bytes],
+                )?
+            } catch {
+                e => fail .Mem(e)
+            }
+            off_w += chunk_n
+        }
+    }
 }
 
 /// Load a validated `aot_format.Image` into a strictly W^X executable arena, patch
@@ -635,7 +764,14 @@ priv fn load_image_impl(
     if version < MIN_SUPPORTED_VERSION || version > EMITTED_VERSION {
         fail .Format(.UnsupportedVersion)
     }
-    if (opts.chain_entry_offset & 3u32) != 0u32 {
+    let is_pinned = aot_format.knob_bit_set(key.knobs, aot_format.KNOB_BIT_XMM_PIN)
+    let has_shared_stub_knobs = aot_format.knob_bit_set(key.knobs, aot_format.KNOB_BIT_RAS)
+        && aot_format.knob_bit_set(key.knobs, aot_format.KNOB_BIT_AOT_PROBE)
+    let eff_chain_off: u32 = match opts.chain_entry_offset_override {
+        .Some(ov) => ov
+        .None => if is_pinned { 0u32 } else { opts.chain_entry_offset }
+    }
+    if (eff_chain_off & 3u32) != 0u32 {
         fail .InvalidOptions { reason: "chain_entry_offset must be 4-byte aligned" }
     }
     try {
@@ -668,8 +804,8 @@ priv fn load_image_impl(
         code.len()
     }
     let code_bytes = checked_mul_u64_err(word_count, aot_format.CODE_WORD_BYTES)?
-    let total_bytes = checked_add_u64_err(aot_format.AOT_STUBS_BYTES, code_bytes)?
-    if total_bytes > std.u32.MAX.to_u64() {
+    let flat_total_bytes = checked_add_u64_err(aot_format.AOT_STUBS_BYTES, code_bytes)?
+    if flat_total_bytes > std.u32.MAX.to_u64() {
         fail .Format(.Overflow)
     }
 
@@ -688,6 +824,41 @@ priv fn load_image_impl(
     }
 
     let bank_count = img.bank_count()
+    let want_far_slabs = is_pinned || bank_count > 1u64 || opts.force_far_links
+    let bank_flat_offs: Vec<u32> = Vec.with_capacity(bank_count)
+    let bank_ends: Vec<u64> = Vec.with_capacity(bank_count)
+    let bank_rt_offs: Vec<u64> = Vec.with_capacity(bank_count)
+    let bank_shifts: Vec<u64> = Vec.with_capacity(bank_count)
+    let far_plans: Vec<FarSlabPlan> = Vec.with_capacity(bank_count)
+    let cursor: u64 = 0u64
+    for bi in 0u64..bank_count {
+        let bo = try { img.bank_at(bi)? } catch { e => fail .Format(e) }
+        let bo64 = bo.to_u64()
+        let b_end = img.bank_end(bi)
+        let bank_len = b_end - bo64
+        cursor = try { port_bytes.align_up_u64(cursor, 16u64)? } catch { _ => fail .AddressOverflow }
+        let rt_off = cursor
+        let shift = rt_off - bo64
+        bank_flat_offs.push(bo)
+        bank_ends.push(b_end)
+        bank_rt_offs.push(rt_off)
+        bank_shifts.push(shift)
+        let after_bank = checked_add_u64_err(rt_off, bank_len)?
+        let far_lo = try { port_bytes.align_up_u64(after_bank, 16u64)? } catch { _ => fail .AddressOverflow }
+        let far_hi = checked_add_u64_err(far_lo, aot_format.AOT_FAR_SLAB)?
+        let far_len: u64 = if want_far_slabs
+            && far_hi > rt_off
+            && far_hi - rt_off <= aot_format.AOT_BANK_MAX_REACH
+        {
+            aot_format.AOT_FAR_SLAB
+        } else {
+            0u64
+        }
+        far_plans.push(FarSlabPlan { lo_off: far_lo, len: far_len, used: 0u64, islands: Map.new() })
+        cursor = if far_len > 0u64 { far_hi } else { after_bank }
+    }
+    let total_bytes = cursor
+
     let stats = LoadStats {
         blocks_loaded: block_count
         stub_banks: bank_count
@@ -697,67 +868,113 @@ priv fn load_image_impl(
     // Plan and validate relative link patches (displacement is translation-invariant
     // inside the single contiguous mapping, so this runs before allocating `MAP_JIT`).
     let word_patches: Vec<PlannedWordWrite> = []
+    let far_islands: Vec<PlannedFarIsland> = []
     for i in 0u64..img.links.len() {
         let l = img.links[i]
         let orig = read_code_word(code, raw_code, use_raw, mapped_code_addr, use_mapped, word_count, l.site_off)?
         let is_nop = orig == aot_format.ARM64_NOP
         let is_b = (orig & ARM64_B_MASK) == ARM64_B_OP
         let is_bl = (orig & ARM64_B_MASK) == ARM64_BL_OP
-        if !is_nop && !is_b && !is_bl {
+        let is_cond_site = is_cond_branch_word(orig)
+        if !is_nop && !is_b && !is_bl && !is_cond_site {
             fail .InvalidLinkInstruction { site_off: l.site_off, word: orig }
         }
-        let site64 = l.site_off.to_u64()
+        let src_bi = img.bank_index_of(l.site_off)
+        let site_rt = rt_off_of(img, bank_shifts.view_of(), l.site_off)
+        let fb_rt = rt_off_of(img, bank_shifts.view_of(), l.fallback_off)
+        let site_va = checked_add_u64_err(aot_format.BUILD_VBASE, site_rt)?
         if (try idx_map.get(l.target)) is .Ok(dst_idx) {
             let dst = img.blocks[dst_idx]
             if !opts.skip_hook_vas.is_empty()
                 && aot_format.range_hits_sorted_va(opts.skip_hook_vas.view_of(), dst.ip, dst.guest)
             {
-                if !is_nop {
-                    let fb_word = encode_branch_checked(site64, l.fallback_off.to_u64(), is_bl)?
-                    word_patches.push(PlannedWordWrite { off: l.site_off, word: fb_word })
+                if !is_nop && !is_cond_site {
+                    let fb_word = encode_branch_checked(site_rt, fb_rt, is_bl)?
+                    word_patches.push(PlannedWordWrite { off: site_rt, word: fb_word })
                 }
                 stats.links_unresolved += 1u64
                 continue
             }
             let dst_main_bytes = checked_mul_u64_err(dst.main.to_u64(), aot_format.CODE_WORD_BYTES)?
-            if opts.chain_entry_offset.to_u64() >= dst_main_bytes {
+            if eff_chain_off.to_u64() >= dst_main_bytes {
                 fail .InvalidLinkTarget {
                     target_ip: dst.ip
-                    offset: opts.chain_entry_offset
+                    offset: eff_chain_off
                     block_bytes: dst_main_bytes.to_u32()
                 }
             }
-            let dst_off = checked_add_u64_err(dst.code_off.to_u64(), opts.chain_entry_offset.to_u64())?
-            match (try encode_branch_checked(site64, dst_off, is_bl)) {
-                .Ok(patched) => {
-                    word_patches.push(PlannedWordWrite { off: l.site_off, word: patched })
-                    if l.cond_off != aot_format.NO_COND_OFF {
-                        let cond_word = read_code_word(code, raw_code, use_raw, mapped_code_addr, use_mapped, word_count, l.cond_off)?
-                        if !is_cond_branch_word(cond_word) {
-                            fail .InvalidLinkInstruction { site_off: l.cond_off, word: cond_word }
-                        }
-                        if encode_cond_branch_checked(cond_word, l.cond_off.to_u64(), dst_off) is .Some(pw) {
-                            word_patches.push(PlannedWordWrite { off: l.cond_off, word: pw })
-                            stats.cond_links_patched += 1u64
-                        } else if opts.strict_cond_range {
-                            fail .BranchOutOfRange { from: l.cond_off.to_u64(), to: dst_off }
-                        }
-                    }
+            let dst_flat_u64 = checked_add_u64_err(dst.code_off.to_u64(), eff_chain_off.to_u64())?
+            if dst_flat_u64 > std.u32.MAX.to_u64() {
+                fail .AddressOverflow
+            }
+            let dst_rt = rt_off_of(img, bank_shifts.view_of(), dst_flat_u64.to_u32())
+            let dst_va = checked_add_u64_err(aot_format.BUILD_VBASE, dst_rt)?
+            if is_cond_site {
+                if x86_jit.encode_link_branch(orig, site_va, dst_va) is .Some(pw) {
+                    word_patches.push(PlannedWordWrite { off: site_rt, word: pw })
+                    stats.cond_links_patched += 1u64
                     stats.links_patched += 1u64
-                }
-                .Err(.BranchOutOfRange { .. }) if !opts.strict_link_range => {
-                    if !is_nop {
-                        let fb_word = encode_branch_checked(site64, l.fallback_off.to_u64(), is_bl)?
-                        word_patches.push(PlannedWordWrite { off: l.site_off, word: fb_word })
-                    }
+                } else if opts.strict_cond_range {
+                    fail .BranchOutOfRange { from: site_rt, to: dst_rt }
+                } else {
                     stats.links_unresolved += 1u64
                 }
-                .Err(e) => fail e
+                continue
+            }
+            let direct_opt: Option<u32> = if opts.force_far_links {
+                .None
+            } else {
+                x86_jit.encode_link_branch(orig, site_va, dst_va)
+            }
+            if direct_opt is .Some(patched) {
+                word_patches.push(PlannedWordWrite { off: site_rt, word: patched })
+                if l.cond_off != aot_format.NO_COND_OFF {
+                    let cond_word = read_code_word(code, raw_code, use_raw, mapped_code_addr, use_mapped, word_count, l.cond_off)?
+                    if !is_cond_branch_word(cond_word) {
+                        fail .InvalidLinkInstruction { site_off: l.cond_off, word: cond_word }
+                    }
+                    let cond_rt = rt_off_of(img, bank_shifts.view_of(), l.cond_off)
+                    let cond_va = checked_add_u64_err(aot_format.BUILD_VBASE, cond_rt)?
+                    if x86_jit.encode_link_branch(cond_word, cond_va, dst_va) is .Some(pw) {
+                        word_patches.push(PlannedWordWrite { off: cond_rt, word: pw })
+                        stats.cond_links_patched += 1u64
+                    } else if opts.strict_cond_range {
+                        fail .BranchOutOfRange { from: cond_rt, to: dst_rt }
+                    }
+                }
+                stats.links_patched += 1u64
+            } else if alloc_far_island(mut far_plans, src_bi, dst_rt, mut far_islands, mut stats) is .Some(isl_rt) {
+                let isl_va = checked_add_u64_err(aot_format.BUILD_VBASE, isl_rt)?
+                let .Some(isl_br) = x86_jit.encode_link_branch(orig, site_va, isl_va) else {
+                    fail .BranchOutOfRange { from: site_rt, to: isl_rt }
+                }
+                word_patches.push(PlannedWordWrite { off: site_rt, word: isl_br })
+                if l.cond_off != aot_format.NO_COND_OFF {
+                    let cond_word = read_code_word(code, raw_code, use_raw, mapped_code_addr, use_mapped, word_count, l.cond_off)?
+                    if !is_cond_branch_word(cond_word) {
+                        fail .InvalidLinkInstruction { site_off: l.cond_off, word: cond_word }
+                    }
+                    let cond_rt = rt_off_of(img, bank_shifts.view_of(), l.cond_off)
+                    let cond_va = checked_add_u64_err(aot_format.BUILD_VBASE, cond_rt)?
+                    if x86_jit.encode_link_branch(cond_word, cond_va, isl_va) is .Some(pw) {
+                        word_patches.push(PlannedWordWrite { off: cond_rt, word: pw })
+                        stats.cond_links_patched += 1u64
+                    }
+                }
+                stats.links_patched += 1u64
+            } else if opts.strict_link_range {
+                fail .BranchOutOfRange { from: site_rt, to: dst_rt }
+            } else {
+                if !is_nop {
+                    let fb_word = encode_branch_checked(site_rt, fb_rt, is_bl)?
+                    word_patches.push(PlannedWordWrite { off: site_rt, word: fb_word })
+                }
+                stats.links_unresolved += 1u64
             }
         } else {
-            if !is_nop {
-                let fb_word = encode_branch_checked(site64, l.fallback_off.to_u64(), is_bl)?
-                word_patches.push(PlannedWordWrite { off: l.site_off, word: fb_word })
+            if !is_nop && !is_cond_site {
+                let fb_word = encode_branch_checked(site_rt, fb_rt, is_bl)?
+                word_patches.push(PlannedWordWrite { off: site_rt, word: fb_word })
             }
             stats.links_unresolved += 1u64
         }
@@ -804,11 +1021,42 @@ priv fn load_image_impl(
             }
             _ => fail .UnsupportedRelocKind { kind: r.kind, slot_off: r.slot_off }
         }
-        reloc_patches.push(PlannedU64Write { off: r.slot_off, value: resolved })
+        let slot_rt = rt_off_of(img, bank_shifts.view_of(), r.slot_off)
+        reloc_patches.push(PlannedU64Write { off: slot_rt, value: resolved })
         stats.relocs_patched += 1u64
     }
 
-    let planned_stubs = plan_stub_slots(img.stubs, bank_count, img, bindings, opts, mut stats)?
+    // Assemble embedded real stub-bank code for pinned (241 words) or unpinned `use_stubs`
+    // (149 words) images; legacy images keep the external-trampoline `StubBindings` path.
+    let use_embedded_stubs = false
+    let stub_offs_val = x86_jit.StubBankOffsets.default()
+    let stub_page_buf: Vec<u8> = []
+    let planned_stubs: Vec<PlannedStub> = []
+    if is_pinned {
+        let sb_img = try {
+            x86_jit.emit_pinned_stub_bank_words(aot_format.BUILD_VBASE)?
+        } catch {
+            e => fail .Jit(e)
+        }
+        stub_offs_val = sb_img.offs
+        stub_page_buf = build_stub_page_with_words(sb_img.words.view_of())
+        use_embedded_stubs = true
+    } else if has_shared_stub_knobs {
+        let sb_img = try {
+            x86_jit.emit_stub_bank_words(aot_format.BUILD_VBASE)?
+        } catch {
+            e => fail .Jit(e)
+        }
+        if img.stubs == unpinned_stub_offs(sb_img.offs) {
+            stub_offs_val = sb_img.offs
+            stub_page_buf = build_stub_page_with_words(sb_img.words.view_of())
+            use_embedded_stubs = true
+        }
+    }
+    if !use_embedded_stubs {
+        planned_stubs = plan_stub_slots(img.stubs, bank_rt_offs.view_of(), bindings, opts, mut stats)?
+        stub_page_buf = build_stub_trap_page()
+    }
 
     // Allocate the executable mapping via `JitArena` (starts strictly RX) and release it
     // cleanly if any subsequent step fails.
@@ -818,7 +1066,9 @@ priv fn load_image_impl(
         e => fail .Exec(e)
     }
     let bank_stubs: Vec<[u64; 18]> = Vec.with_capacity(bank_count)
+    let bank_bases: Vec<u64> = Vec.with_capacity(bank_count)
     let region_base: u64 = 0u64
+    let enter_stub_addr: u64 = 0u64
     let populated = try {
         let base = try {
             arena.alloc_aligned(total_bytes, 16u64)?
@@ -828,14 +1078,32 @@ priv fn load_image_impl(
         let _ = checked_add_u64_err(base, total_bytes)?
         region_base = base
 
-        // Encode stub trampolines against the real `region_base` before toggling W^X writable.
-        let stub_writes: Vec<PlannedWordWrite> = []
-        for _ in 0u64..bank_count {
-            bank_stubs.push([0u64; 18])
+        for bi in 0u64..bank_count {
+            let bbase = checked_add_u64_err(region_base, bank_rt_offs[bi])?
+            bank_bases.push(bbase)
+            if use_embedded_stubs {
+                if is_pinned {
+                    let pb = x86_jit.PinnedStubBank.from_offsets(bbase, stub_offs_val)
+                    bank_stubs.push(pb.to_aot_stub_addrs())
+                    stats.stubs_bound += 12u64
+                    if bi == 0u64 {
+                        enter_stub_addr = pb.enter()
+                    }
+                } else {
+                    let ub = x86_jit.StubBank.from_offsets(bbase, stub_offs_val)
+                    bank_stubs.push(ub.to_aot_stub_addrs())
+                    stats.stubs_bound += 6u64
+                }
+            } else {
+                bank_stubs.push([0u64; 18])
+            }
         }
+
+        // Encode legacy external stub trampolines against the real `region_base` before W^X toggle.
+        let stub_writes: Vec<PlannedWordWrite> = []
         for i in 0u64..planned_stubs.len() {
             let ps = planned_stubs[i]
-            let stub_addr = checked_add_u64_err(region_base, ps.off.to_u64())?
+            let stub_addr = checked_add_u64_err(region_base, ps.off)?
             let woff = img.stubs.offsets[ps.stub_idx]
             let words = build_stub_trampoline(
                 stub_addr,
@@ -846,21 +1114,14 @@ priv fn load_image_impl(
                 opts.stub_direct_branch_only,
             )?
             for w_idx in 0u64..words.len() {
-                let wo = ps.off + w_idx.to_u32() * 4u32
+                let wo = ps.off + w_idx * 4u64
                 stub_writes.push(PlannedWordWrite { off: wo, word: words[w_idx] })
             }
             bank_stubs[ps.bank_idx][ps.stub_idx] = stub_addr
             stats.stubs_bound += 1u64
         }
 
-        // Collect bank offsets for stub-page initialization.
-        let bank_offs: Vec<u32> = Vec.with_capacity(bank_count)
-        for bi in 0u64..bank_count {
-            let bo = try { img.bank_at(bi)? } catch { e => fail .Format(e) }
-            bank_offs.push(bo)
-        }
-
-        // Pre-allocate bulk copy staging buffers before opening the W^X write window.
+        // Pre-allocate bulk copy staging buffer before opening the W^X write window.
         let copy_chunk_words: u64 = if use_mapped || use_raw {
             0u64
         } else {
@@ -871,82 +1132,73 @@ priv fn load_image_impl(
         } else {
             []
         }
-        let stub_trap_buf = build_stub_trap_page()
 
         // Populate the entire region inside one scoped W^X write window (`defer` restores RX +
         // invalidates icache + issues `dsb_isb()` even on error).
         x86_exec.with_writable(region_base, total_bytes) { =>
-            // 1. Bulk-copy translated ARM64 code (word 0 at `region_base + AOT_STUBS_BYTES`).
-            let code_base = region_base + aot_format.AOT_STUBS_BYTES
-            if code_bytes > 0u64 {
-                if use_mapped {
-                    try {
-                        port_guest_mem.copy(code_base, mapped_code_addr, code_bytes)?
-                    } catch {
-                        e => fail .Mem(e)
-                    }
-                } else if use_raw {
-                    try {
-                        port_guest_mem.write_from(code_base, raw_code[0u64..code_bytes])?
-                    } catch {
-                        e => fail .Mem(e)
-                    }
-                } else {
-                    let off_w: u64 = 0u64
-                    while off_w < word_count {
-                        let chunk_n = std.num.min(word_count - off_w, copy_chunk_words)
-                        let chunk_bytes = chunk_n * aot_format.CODE_WORD_BYTES
-                        let dst = copy_buf.slice_mut(0u64, chunk_bytes)
-                        for j in 0u64..chunk_n {
-                            std.bytes.store_u32_le_slice(
-                                mut dst,
-                                j * aot_format.CODE_WORD_BYTES,
-                                code[off_w + j],
-                            )
-                        }
-                        try {
-                            port_guest_mem.write_from(
-                                code_base + off_w * aot_format.CODE_WORD_BYTES,
-                                copy_buf.view_of()[0u64..chunk_bytes],
-                            )?
-                        } catch {
-                            e => fail .Mem(e)
-                        }
-                        off_w += chunk_n
-                    }
-                }
-            }
-            // 2. Fill every bank's `AOT_STUBS_BYTES` table with trap words, then write bound stubs.
-            for bi in 0u64..bank_offs.len() {
-                let bank_base = region_base + bank_offs[bi].to_u64()
+            // 1. Write each bank's stub page (real 241/149-word stub bank or trap words) and
+            //    bulk-copy its translated ARM64 code directly after `AOT_STUBS_BYTES`.
+            for bi in 0u64..bank_count {
+                let bbase = bank_bases[bi]
                 try {
-                    port_guest_mem.write_from(bank_base, stub_trap_buf.view_of())?
+                    port_guest_mem.write_from(bbase, stub_page_buf.view_of())?
                 } catch {
                     e => fail .Mem(e)
                 }
+                let bo64 = bank_flat_offs[bi].to_u64()
+                let code_flat_start = bo64 + aot_format.AOT_STUBS_BYTES
+                let bank_code_bytes = bank_ends[bi] - code_flat_start
+                let bank_code_words = bank_code_bytes / aot_format.CODE_WORD_BYTES
+                let src_word_off = (code_flat_start - aot_format.AOT_STUBS_BYTES) / aot_format.CODE_WORD_BYTES
+                copy_code_slice(
+                    bbase + aot_format.AOT_STUBS_BYTES,
+                    src_word_off,
+                    bank_code_words,
+                    code,
+                    raw_code,
+                    use_raw,
+                    mapped_code_addr,
+                    use_mapped,
+                    copy_chunk_words,
+                    mut copy_buf,
+                )?
             }
+            // 2. Write legacy bound stub trampolines (empty when `use_embedded_stubs`).
             for i in 0u64..stub_writes.len() {
                 let sw = stub_writes[i]
                 try {
-                    port_guest_mem.wr_u32(region_base + sw.off.to_u64(), sw.word)?
+                    port_guest_mem.wr_u32(region_base + sw.off, sw.word)?
                 } catch {
                     e => fail .Mem(e)
                 }
             }
-            // 3. Patch internal branch links (and any reachable hot conditional branches).
+            // 3. Emit 16-byte far-branch islands (`ldr x16, .+8; br x16; .quad target_addr`).
+            for i in 0u64..far_islands.len() {
+                let fi = far_islands[i]
+                let isl_addr = region_base + fi.off
+                let tgt_addr = region_base + fi.target_rt_off
+                try {
+                    port_guest_mem.wr_u32(isl_addr, ARM64_LDR_X16_LIT_P8)?
+                    port_guest_mem.wr_u32(isl_addr + 4u64, ARM64_BR_X16)?
+                    port_guest_mem.wr_u64(isl_addr + 8u64, tgt_addr)?
+                } catch {
+                    e => fail .Mem(e)
+                }
+            }
+            // 4. Patch internal branch links (and any reachable hot conditional branches).
             for i in 0u64..word_patches.len() {
                 let wp = word_patches[i]
                 try {
-                    port_guest_mem.wr_u32(region_base + wp.off.to_u64(), wp.word)?
+                    port_guest_mem.wr_u32(region_base + wp.off, wp.word)?
                 } catch {
                     e => fail .Mem(e)
                 }
             }
-            // 4. Write resolved 8-byte inline relocation literal slots.
+            // 5. Write resolved 8-byte inline relocation literal slots.
             for i in 0u64..reloc_patches.len() {
                 let rp = reloc_patches[i]
                 try {
-                    port_guest_mem.wr_u64(region_base + rp.off.to_u64(), rp.value)?
+                    port_guest_mem.wr_u64(region_base + rp.off, rp.value)?
                 } catch {
                     e => fail .Mem(e)
                 }
@@ -961,10 +1213,10 @@ priv fn load_image_impl(
     let loaded_blocks: Vec<LoadedBlock> = Vec.with_capacity(block_count)
     for i in 0u64..block_count {
         let b = img.blocks[i]
-        let host_addr = region_base + b.code_off.to_u64()
+        let host_addr = region_base + rt_off_of(img, bank_shifts.view_of(), b.code_off)
         let main_bytes = b.main.to_u64() * aot_format.CODE_WORD_BYTES
-        let chain_addr = if opts.chain_entry_offset.to_u64() < main_bytes {
-            host_addr + opts.chain_entry_offset.to_u64()
+        let chain_addr = if eff_chain_off.to_u64() < main_bytes {
+            host_addr + eff_chain_off.to_u64()
         } else {
             host_addr
         }
@@ -979,7 +1231,7 @@ priv fn load_image_impl(
                 use_mapped,
                 word_count,
                 b,
-                opts.chain_entry_offset,
+                eff_chain_off,
             )
         }
         loaded_blocks.push(LoadedBlock {
@@ -1000,6 +1252,10 @@ priv fn load_image_impl(
         version_val: version
         base_addr: region_base
         size_bytes: total_bytes
+        is_pinned_val: is_pinned
+        enter_stub_addr
+        stub_offs_val
+        bank_bases: move bank_bases
         block_index: move idx_map
         blocks: move loaded_blocks
         bank_stubs: move bank_stubs
@@ -1203,6 +1459,41 @@ pub fn LoadedAot.stats(loaded: LoadedAot) -> LoadStats {
     loaded.stats_val.clone()
 }
 
+/// Return `true` iff `loaded` uses the Phase 1D register-pinned GPR/XMM ABI
+/// (`KNOB_BIT_XMM_PIN` set and not yet destroyed).
+pub fn LoadedAot.is_pinned(loaded: LoadedAot) -> bool {
+    !loaded.destroyed && loaded.is_pinned_val
+}
+
+/// Return the host VA of bank 0's pinned `stub_enter` (`bank0_base + enter_off`),
+/// or `0` when unpinned or destroyed.
+pub fn LoadedAot.enter_addr(loaded: LoadedAot) -> u64 {
+    if loaded.destroyed || !loaded.is_pinned_val {
+        0u64
+    } else {
+        loaded.enter_stub_addr
+    }
+}
+
+/// Return bank 0's 18-slot `aot_format.STUB_*` address table (all zeros when destroyed).
+pub fn LoadedAot.stub_bank_addrs(loaded: LoadedAot) -> [u64; 18] {
+    if loaded.destroyed || loaded.bank_stubs.is_empty() {
+        [0u64; 18]
+    } else {
+        loaded.bank_stubs[0u64]
+    }
+}
+
+/// Return the `x86_jit.PinnedStubBank` handle for `bank_idx` (empty if unpinned/destroyed/OOB),
+/// ready to bind into a thread-private `x86_jit.StubRuntime` via `bind_pinned_bank`.
+pub fn LoadedAot.pinned_stub_bank(loaded: LoadedAot, bank_idx: u64) -> x86_jit.PinnedStubBank {
+    if loaded.destroyed || !loaded.is_pinned_val || bank_idx >= loaded.bank_bases.len() {
+        x86_jit.PinnedStubBank.empty()
+    } else {
+        x86_jit.PinnedStubBank.from_offsets(loaded.bank_bases[bank_idx], loaded.stub_offs_val)
+    }
+}
+
 pub fn LoadedAot.is_destroyed(loaded: LoadedAot) -> bool {
     loaded.destroyed
 }
@@ -1217,6 +1508,9 @@ pub fn LoadedAot.destroy(
     loaded.destroyed = true
     loaded.base_addr = 0u64
     loaded.size_bytes = 0u64
+    loaded.is_pinned_val = false
+    loaded.enter_stub_addr = 0u64
+    loaded.bank_bases.clear()
     loaded.block_index = Map.new()
     loaded.blocks.clear()
     loaded.bank_stubs.clear()
@@ -1243,7 +1537,11 @@ pub fn LoadedAot.exec_block_with_buf(
         fail .BlockNotFound { rip: guest_rip }
     }
     try {
-        x86_jit.exec_block_with_buf(host_addr, cpu_buf_addr, mut cpu, budget)?
+        if loaded.is_pinned_val {
+            x86_jit.exec_block_pinned_with_buf(loaded.enter_stub_addr, host_addr, cpu_buf_addr, mut cpu, budget)?
+        } else {
+            x86_jit.exec_block_with_buf(host_addr, cpu_buf_addr, mut cpu, budget)?
+        }
     } catch {
         e => fail .Jit(e)
     }
@@ -1337,7 +1635,11 @@ pub fn LoadedAot.run(
             return out
         }
         let res = try {
-            x86_jit.exec_block_with_buf(blk.host_addr, cpu_buf, mut cpu, remaining)?
+            if loaded.is_pinned_val {
+                x86_jit.exec_block_pinned_with_buf(loaded.enter_stub_addr, blk.host_addr, cpu_buf, mut cpu, remaining)?
+            } else {
+                x86_jit.exec_block_with_buf(blk.host_addr, cpu_buf, mut cpu, remaining)?
+            }
         } catch {
             e => fail .Jit(e)
         }
@@ -1395,7 +1697,11 @@ pub fn LoadedAot.run_with_interp(
                 need_interp = true
             } else {
                 let res = try {
-                    x86_jit.exec_block_with_buf(blk.host_addr, cpu_buf, mut cpu, remaining)?
+                    if loaded.is_pinned_val {
+                        x86_jit.exec_block_pinned_with_buf(loaded.enter_stub_addr, blk.host_addr, cpu_buf, mut cpu, remaining)?
+                    } else {
+                        x86_jit.exec_block_with_buf(blk.host_addr, cpu_buf, mut cpu, remaining)?
+                    }
                 } catch {
                     e => fail .Jit(e)
                 }

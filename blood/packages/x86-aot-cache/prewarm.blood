@@ -59,6 +59,8 @@ priv const MIN_CC_PAD: u64 = 4u64
 priv const MAX_TRAMP_LEN: u64 = 32u64
 priv const MAX_TRAMP_INSNS: u64 = 4u64
 priv const MAX_EXTRA_ROOTS: u64 = 4_000_000u64
+priv const MAX_LIVENESS_PEEK_INSNS: u32 = 8u32
+priv const MAX_LIVENESS_PEEK_BYTES: u32 = 64u32
 
 /// Default worker thread count for pure `PrewarmOptions.default()` (`1`; `x86_aot_cache`
 /// keeps `caps: []` and stays single-threaded unless a caller explicitly requests more).
@@ -135,6 +137,9 @@ pub struct PrewarmOptions {
     /// Optional module-relative RVAs loaded from `profile/*.tsv` to seed alongside static
     /// PE roots (RVAs outside executable sections are ignored).
     pub profile_roots: Vec<u32> = []
+    /// When `jit.use_stubs` is `true`, probe before pushing the return address on indirect
+    /// `call r/m64` (`W6-H3` host-hook safety; defaults to `true` for offline AOT).
+    pub guard_indirect_calls: bool = true
 }
 
 /// Default `PrewarmOptions` (`x86_jit.JitOptions.default()`, `standard_stub_offs()`,
@@ -158,6 +163,7 @@ pub fn PrewarmOptions.default() -> PrewarmOptions {
         schedule_layout: true
         threads: default_prewarm_threads()
         profile_roots: []
+        guard_indirect_calls: true
     }
 }
 
@@ -498,6 +504,8 @@ priv struct CompileConfig {
     leaf_limit: u32
     intra_limit: u32
     continue_after_bailout: bool
+    use_direct_stubs: bool
+    guard_indirect_calls: bool
     base_va: u64
     pref_base: u64
     img_size: u64
@@ -523,7 +531,7 @@ priv struct EdgeSpec {
 
 priv enum ItemOutcomeKind {
     Reanalyzed
-    Compiled(x86_jit.CompiledBlock)
+    Compiled { block: x86_jit.CompiledBlock, stub_sites: Vec<x86_jit.StubPatchSite> }
     Skipped { rip: u64, reason: SkipReason }
 }
 
@@ -544,6 +552,7 @@ priv struct PrewarmState {
     queue: Vec<QueueItem>
     head: u64
     compiled: Vec<x86_jit.CompiledBlock>
+    stub_sites: Vec<Vec<x86_jit.StubPatchSite>>
     emitted_code_bytes: u64
     jt_hints: Map<u64, JtRegs>
     jt_reanalyze: Map<u64, u8>
@@ -775,9 +784,64 @@ priv fn schedule_chunk_order(
     aot_format.layout.order(chunk_len, edges.view_of())
 }
 
+priv fn emit_block_words_into_bank(
+    mut img: aot_format.Image,
+    mut compiled: Vec<x86_jit.CompiledBlock>,
+    mut stub_sites: Vec<Vec<x86_jit.StubPatchSite>>,
+    idx: u64,
+    cur_bank_off: u64,
+    stub_offs_opt: Option<x86_jit.StubBankOffsets>,
+) -> (u32, u32) fails { AotCacheError } {
+    let off = checked_add_u64_err(
+        aot_format.AOT_STUBS_BYTES,
+        checked_mul_u64_err(img.code.len(), aot_format.CODE_WORD_BYTES)?,
+    )?
+    if off > std.u32.MAX.to_u64() {
+        fail .Format(.Overflow)
+    }
+    let wlen = compiled[idx].aot_words.len()
+    if wlen > std.u32.MAX.to_u64() {
+        fail .Format(.Overflow)
+    }
+    for w in compiled[idx].aot_words {
+        img.code.push(w)
+    }
+    if stub_offs_opt is .Some(soffs) && idx < stub_sites.len() && !stub_sites[idx].is_empty() {
+        for site in stub_sites[idx] {
+            let swo = site.word_offset.to_u64()
+            if swo >= wlen {
+                fail .Format(.InvalidLink)
+            }
+            let site_region_off = checked_add_u64_err(off, swo * aot_format.CODE_WORD_BYTES)?
+            let tgt_word = stub_kind_word_off(soffs, site.kind).to_u64()
+            let tgt_region_off = checked_add_u64_err(cur_bank_off, tgt_word * aot_format.CODE_WORD_BYTES)?
+            let b_word = encode_branch_checked(site_region_off, tgt_region_off, false)?
+            img.code[(site_region_off - aot_format.AOT_STUBS_BYTES) / aot_format.CODE_WORD_BYTES] = b_word
+        }
+    }
+    // Release each block's backing word and stub-site buffers immediately after streaming into `img.code`.
+    compiled[idx].aot_words = []
+    if idx < stub_sites.len() {
+        stub_sites[idx] = []
+    }
+    (off.to_u32(), wlen.to_u32())
+}
+
 priv fn pack_image(
     mut compiled: Vec<x86_jit.CompiledBlock>,
     stubs: aot_format.AotStubOffs,
+    mut stats: PrewarmStats,
+    schedule_layout: bool,
+) -> aot_format.Image fails { AotCacheError } {
+    let empty_sites: Vec<Vec<x86_jit.StubPatchSite>> = []
+    pack_image_with_stubs(mut compiled, mut empty_sites, stubs, .None, mut stats, schedule_layout)?
+}
+
+priv fn pack_image_with_stubs(
+    mut compiled: Vec<x86_jit.CompiledBlock>,
+    mut stub_sites: Vec<Vec<x86_jit.StubPatchSite>>,
+    stubs: aot_format.AotStubOffs,
+    stub_offs_opt: Option<x86_jit.StubBankOffsets>,
     mut stats: PrewarmStats,
     schedule_layout: bool,
 ) -> aot_format.Image fails { AotCacheError } {
@@ -866,45 +930,30 @@ priv fn pack_image(
             for p in 0u64..perm.len() {
                 let bi = perm[p]
                 let idx = order[chunk_start + bi].1
-                let off = checked_add_u64_err(
-                    aot_format.AOT_STUBS_BYTES,
-                    checked_mul_u64_err(img.code.len(), aot_format.CODE_WORD_BYTES)?,
+                let (off32, wlen32) = emit_block_words_into_bank(
+                    mut img,
+                    mut compiled,
+                    mut stub_sites,
+                    idx,
+                    cur_bank_off,
+                    stub_offs_opt,
                 )?
-                if off > std.u32.MAX.to_u64() {
-                    fail .Format(.Overflow)
-                }
-                let wlen = compiled[idx].aot_words.len()
-                if wlen > std.u32.MAX.to_u64() {
-                    fail .Format(.Overflow)
-                }
-                hot_offs[bi] = off.to_u32()
-                word_counts[bi] = wlen.to_u32()
-                for w in compiled[idx].aot_words {
-                    img.code.push(w)
-                }
-                // Release each block's backing word buffer immediately after streaming into `img.code`.
-                compiled[idx].aot_words = []
+                hot_offs[bi] = off32
+                word_counts[bi] = wlen32
             }
         } else {
             for bi in 0u64..chunk_len {
                 let idx = order[chunk_start + bi].1
-                let off = checked_add_u64_err(
-                    aot_format.AOT_STUBS_BYTES,
-                    checked_mul_u64_err(img.code.len(), aot_format.CODE_WORD_BYTES)?,
+                let (off32, wlen32) = emit_block_words_into_bank(
+                    mut img,
+                    mut compiled,
+                    mut stub_sites,
+                    idx,
+                    cur_bank_off,
+                    stub_offs_opt,
                 )?
-                if off > std.u32.MAX.to_u64() {
-                    fail .Format(.Overflow)
-                }
-                let wlen = compiled[idx].aot_words.len()
-                if wlen > std.u32.MAX.to_u64() {
-                    fail .Format(.Overflow)
-                }
-                hot_offs[bi] = off.to_u32()
-                word_counts[bi] = wlen.to_u32()
-                for w in compiled[idx].aot_words {
-                    img.code.push(w)
-                }
-                compiled[idx].aot_words = []
+                hot_offs[bi] = off32
+                word_counts[bi] = wlen32
             }
         }
 
@@ -928,17 +977,42 @@ priv fn pack_image(
             }
             let link_lo = img.links.len().to_u32()
             let link_n: u32 = 0u32
-            for l in compiled[idx].links {
+            let blks_links = compiled[idx].links.view_of()
+            let n_lk = blks_links.len()
+            for li in 0u64..n_lk {
+                let l = blks_links[li]
+                if l.orig_word != x86_jit.A64_NOP {
+                    // Direct `±1 MiB` `b.cond`/`cbz`/`cbnz` `CondTaken` links are paired onto
+                    // their matching `NOP` fallback slot's `cond_off` field below.
+                    continue
+                }
                 let woff = l.word_offset
                 if woff.to_u64() + 1u64 >= words_n.to_u64() {
                     fail .Format(.InvalidLink)
+                }
+                let cond_off = aot_format.NO_COND_OFF
+                if l.kind == .CondTaken {
+                    let lj = li
+                    while lj > 0u64 {
+                        lj -= 1u64
+                        let prev = blks_links[lj]
+                        if prev.kind == .CondTaken
+                            && prev.orig_word != x86_jit.A64_NOP
+                            && prev.target_rip == l.target_rip
+                        {
+                            if prev.word_offset.to_u64() < words_n.to_u64() {
+                                cond_off = code_off + prev.word_offset * 4u32
+                            }
+                            break
+                        }
+                    }
                 }
                 let site_off = code_off + woff * 4u32
                 let fallback_off = code_off + (woff + 1u32) * 4u32
                 img.links.push(aot_format.LinkEnt {
                     site_off
                     fallback_off
-                    cond_off: aot_format.NO_COND_OFF
+                    cond_off
                     target: l.target_rip
                 })
                 link_n += 1u32
@@ -1001,6 +1075,131 @@ priv fn append_jt_targets(targets: [u64], depth: u32, mut edges: Vec<EdgeSpec>) 
         edges.push(EdgeSpec { target: t, depth, is_jt: true, same_pdata_root: true, hint: .None })
     }
     true
+}
+
+priv fn insn_uses_fs_seg(ins: x86_ir.DecodedInsn) -> bool {
+    for oi in 0u8..ins.op_count {
+        let op = ins.op(oi)
+        if op.kind == .Mem && op.mem.seg == .FS {
+            return true
+        }
+    }
+    false
+}
+
+/// Conservatively compute the 5-bit architectural flag mask (`CF|PF|ZF|SF|OF`) live on
+/// entry to static successor `target_va` via a pure 1-hop decode (up to 8 instructions)
+/// and `x86_jit.compute_liveness(..., FLAG_ALL)`. Returns `FLAG_ALL` (`0x1F`) whenever
+/// `target_va` is outside executable spans, crosses `.pdata` function roots (so external
+/// hook entries are never assumed to kill flags), fails to decode, or does not kill flags
+/// before reading them. Pure and order-independent so parallel prewarm stays deterministic.
+priv fn target_entry_live_flags(
+    data: [u8],
+    spans: [CodeSpan],
+    pdata: [PdataRange],
+    cfg: CompileConfig,
+    cur_root: Option<u32>,
+    target_va: u64,
+) -> u8 {
+    let .Some(dst_rva) = va_to_exec_rva(spans, cfg.base_va, target_va) else {
+        return x86_jit.FLAG_ALL
+    }
+    let .Some(si) = find_span_idx(spans, dst_rva) else {
+        return x86_jit.FLAG_ALL
+    }
+    let sp = spans[si]
+    let span_rva_end = sp.rva_end
+    if !pdata.is_empty() {
+        let .Some(dpr) = find_pdata_range(pdata, dst_rva) else {
+            return x86_jit.FLAG_ALL
+        }
+        if cur_root != .Some(dpr.root_rva) {
+            return x86_jit.FLAG_ALL
+        }
+        let pr_end = dpr.end_rva.to_u64()
+        if pr_end < span_rva_end {
+            span_rva_end = pr_end
+        }
+    }
+    let slice_start = sp.data_off + (dst_rva - sp.rva_start)
+    let slice_end = sp.data_off + (span_rva_end - sp.rva_start)
+    if slice_start >= slice_end || slice_end > data.len() {
+        return x86_jit.FLAG_ALL
+    }
+    let max_n = std.num.min(cfg.jit.max_insns, MAX_LIVENESS_PEEK_INSNS)
+    let .Ok(t_insns) = try decode_slice_block(data[slice_start..slice_end], target_va, max_n, MAX_LIVENESS_PEEK_BYTES) else {
+        return x86_jit.FLAG_ALL
+    }
+    if t_insns.is_empty() {
+        return x86_jit.FLAG_ALL
+    }
+    let safe_len: u64 = 0u64
+    while safe_len < t_insns.len() {
+        let ti = t_insns[safe_len]
+        if !ti.is_valid() || ti.mnemonic == .Invalid || insn_uses_fs_seg(ti) {
+            break
+        }
+        safe_len += 1u64
+    }
+    if safe_len == 0u64 {
+        return x86_jit.FLAG_ALL
+    }
+    let live = x86_jit.compute_liveness(t_insns.view_of()[0u64..safe_len], cfg.jit, x86_jit.FLAG_ALL)
+    if live.is_empty() { x86_jit.FLAG_ALL } else { live[0u64] & x86_jit.FLAG_ALL }
+}
+
+/// Compute conservative inter-block `exit_live_flags` for `insns` under pinned AOT mode.
+/// Always keeps `FLAG_ALL` (`0x1F`) for unpinned mode, `ret`, `call`, indirect branches,
+/// and unknown or cross-function targets.
+priv fn compute_exit_live_flags(
+    data: [u8],
+    spans: [CodeSpan],
+    pdata: [PdataRange],
+    cfg: CompileConfig,
+    cur_root: Option<u32>,
+    insns: [x86_ir.DecodedInsn],
+) -> u8 {
+    if !cfg.jit.pin_regs || insns.is_empty() {
+        return x86_jit.FLAG_ALL
+    }
+    let last = insns[insns.len() - 1u64]
+    let last_tgt: u64 = if last.op_count >= 1u8 {
+        let op0 = last.op(0u8)
+        if op0.kind == .NearBranch || op0.kind == .Imm { op0.imm } else { 0u64 }
+    } else {
+        0u64
+    }
+    match last.flow {
+        .Next => {
+            let nxt = last.next_ip()
+            if nxt > last.ip {
+                target_entry_live_flags(data, spans, pdata, cfg, cur_root, nxt)
+            } else {
+                x86_jit.FLAG_ALL
+            }
+        }
+        .UnconditionalBranch => {
+            if last_tgt != 0u64 {
+                target_entry_live_flags(data, spans, pdata, cfg, cur_root, last_tgt)
+            } else {
+                x86_jit.FLAG_ALL
+            }
+        }
+        .ConditionalBranch => {
+            let nxt = last.next_ip()
+            let fall_live = if nxt > last.ip {
+                target_entry_live_flags(data, spans, pdata, cfg, cur_root, nxt)
+            } else {
+                x86_jit.FLAG_ALL
+            }
+            if fall_live == x86_jit.FLAG_ALL || last_tgt == 0u64 {
+                x86_jit.FLAG_ALL
+            } else {
+                fall_live | target_entry_live_flags(data, spans, pdata, cfg, cur_root, last_tgt)
+            }
+        }
+        _ => x86_jit.FLAG_ALL
+    }
 }
 
 priv fn compile_one_item(
@@ -1130,7 +1329,18 @@ priv fn compile_one_item(
         0u64
     }
 
-    match (try x86_jit.compile_block_outcome(insns.view_of(), cfg.jit)) {
+    let exit_live = compute_exit_live_flags(data, spans, pdata, cfg, cur_root, insns.view_of())
+    let stub_opts = if cfg.use_direct_stubs {
+        x86_jit.StubCompileOptions {
+            mode: .Direct
+            guard_indirect_call: cfg.guard_indirect_calls
+            enable_ic: true
+            enable_ras: true
+        }
+    } else {
+        x86_jit.StubCompileOptions.default()
+    }
+    match (try x86_jit.compile_block_outcome_with_stubs(insns.view_of(), cfg.jit, exit_live, stub_opts)) {
         .Err(je) => skip_or_reanalyze(va, false, va, .CompileError(je))
         .Ok(.Bailout { at_rip, reason }) => {
             let edges: Vec<EdgeSpec> = []
@@ -1174,7 +1384,9 @@ priv fn compile_one_item(
                 jt_found
             }
         }
-        .Ok(.Compiled(block)) => {
+        .Ok(.Compiled(sb)) => {
+            let block = move sb.block
+            let sites = move sb.stub_sites
             let edges: Vec<EdgeSpec> = []
             let jt_found = false
             let compiled_n = block.insn_count
@@ -1225,7 +1437,7 @@ priv fn compile_one_item(
                 reanalyze: false
                 in_pdata: cur_root.is_some()
                 analyzed_insns: compiled_n
-                kind: .Compiled(move block)
+                kind: .Compiled { block: move block, stub_sites: move sites }
                 edges: move edges
                 jt_found
             }
@@ -1344,6 +1556,7 @@ priv fn init_prewarm_state(
         queue
         head: 0u64
         compiled: []
+        stub_sites: []
         emitted_code_bytes: 0u64
         jt_hints: Map.new()
         jt_reanalyze: Map.new()
@@ -1435,7 +1648,7 @@ priv fn apply_wave_batches(
                 .Skipped { rip, reason } => {
                     record_skip(mut state.stats, mut state.skipped, max_skipped_records, rip, reason)
                 }
-                .Compiled(block) => {
+                .Compiled { block, stub_sites } => {
                     let blk_bytes = block.aot_words.len() * aot_format.CODE_WORD_BYTES
                     if blk_bytes > max_host_code_bytes - state.emitted_code_bytes {
                         record_skip(
@@ -1453,6 +1666,7 @@ priv fn apply_wave_batches(
                         state.stats.insns_compiled += block.insn_count.to_u64()
                         state.stats.guest_bytes_compiled += block.guest_bytes.to_u64()
                         state.compiled.push(move block)
+                        state.stub_sites.push(move stub_sites)
                     }
                 }
             }
@@ -1530,8 +1744,36 @@ priv fn finish_prewarm(
     state.jt_sites = Set.new()
 
     let compiled = std.mem.take(mut state.compiled)
-    let image = pack_image(mut compiled, opts.stubs, mut state.stats, opts.schedule_layout)?
+    let stub_sites = std.mem.take(mut state.stub_sites)
+    let eff_stubs = opts.stubs
+    let stub_offs_opt: Option<x86_jit.StubBankOffsets> = .None
+    if opts.jit.pin_regs {
+        let sb_img = try {
+            x86_jit.emit_pinned_stub_bank_words(aot_format.BUILD_VBASE)?
+        } catch {
+            e => fail .Jit(e)
+        }
+        eff_stubs = pinned_stub_offs(sb_img.offs)
+        stub_offs_opt = .Some(sb_img.offs)
+    } else if opts.jit.use_stubs {
+        let sb_img = try {
+            x86_jit.emit_stub_bank_words(aot_format.BUILD_VBASE)?
+        } catch {
+            e => fail .Jit(e)
+        }
+        eff_stubs = unpinned_stub_offs(sb_img.offs)
+        stub_offs_opt = .Some(sb_img.offs)
+    }
+    let image = pack_image_with_stubs(
+        mut compiled,
+        mut stub_sites,
+        eff_stubs,
+        stub_offs_opt,
+        mut state.stats,
+        opts.schedule_layout,
+    )?
     compiled = []
+    stub_sites = []
     let flags = 0u32
     let bytes = try {
         aot_format.encode(name, key, image, flags)?
@@ -1556,6 +1798,8 @@ priv fn make_compile_config(opts: PrewarmOptions, base_va: u64, pref_base: u64, 
         leaf_limit: opts.max_closure_depth
         intra_limit: std.num.max(opts.max_closure_depth, opts.max_intra_pdata_depth)
         continue_after_bailout: opts.continue_after_bailout
+        use_direct_stubs: opts.jit.use_stubs
+        guard_indirect_calls: opts.guard_indirect_calls
         base_va
         pref_base
         img_size
