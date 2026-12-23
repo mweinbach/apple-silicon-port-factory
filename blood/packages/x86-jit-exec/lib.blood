@@ -79,10 +79,11 @@ priv struct IcSiteRecord {
     insn_rip: u64
 }
 
-priv const HOT_COUNTER_SLOTS: u64 = 8192u64
-priv const HOT_COUNTER_MASK: u64 = 8191u64
-priv const FAST_MAP_SLOTS: u64 = 8192u64
-priv const FAST_MAP_SHIFT: u32 = 51u32
+priv const HOT_COUNTER_SLOTS: u64 = 32768u64
+priv const HOT_COUNTER_MASK: u64 = 32767u64
+priv const HOT_COUNTER_SHIFT: u32 = 49u32
+priv const FAST_MAP_SLOTS: u64 = 16384u64
+priv const FAST_MAP_SHIFT: u32 = 50u32
 priv const FAST_MAP_MUL: u64 = 0x9E37_79B9_7F4A_7C15u64
 priv const FAST_FLAG_BAILOUT: u8 = 1u8
 priv const FAST_FLAG_EXT: u8 = 2u8
@@ -118,6 +119,7 @@ priv struct JitExecInner {
     ic_capacity: u32
     hot_threshold: u32
     hot_counts: Vec<u32>
+    hot_tags: Vec<u64>
     fast_map: Vec<FastBlockSlot>
     fast_gen: u32
     bailout_rips: Map<u64, bool>
@@ -192,6 +194,7 @@ priv fn state_with_ic_capacity(
             ic_capacity
             hot_threshold: 0u32
             hot_counts: Vec.new()
+            hot_tags: Vec.new()
             fast_map: Vec.new()
             fast_gen: 1u32
             bailout_rips: Map.new()
@@ -234,10 +237,13 @@ pub fn JitExecState.set_hot_threshold(state: JitExecState, threshold: u32) {
         slot.hot_threshold = threshold
         if threshold > 0u32 && slot.hot_counts.is_empty() {
             let v: Vec<u32> = Vec.with_capacity(HOT_COUNTER_SLOTS)
+            let t: Vec<u64> = Vec.with_capacity(HOT_COUNTER_SLOTS)
             for _ in 0u64..HOT_COUNTER_SLOTS {
                 v.push(0u32)
+                t.push(0u64)
             }
             slot.hot_counts = move v
+            slot.hot_tags = move t
         }
         if threshold > 0u32 && slot.fast_map.is_empty() {
             let fm: Vec<FastBlockSlot> = Vec.with_capacity(FAST_MAP_SLOTS)
@@ -398,6 +404,11 @@ priv fn fast_map_idx(rip: u64) -> u64 {
     (std.u64.wrapping_mul(rip, FAST_MAP_MUL) >> FAST_MAP_SHIFT) & (FAST_MAP_SLOTS - 1u64)
 }
 
+@overflow(wrap)
+priv fn hot_counter_idx(rip: u64) -> u64 {
+    (std.u64.wrapping_mul(rip, FAST_MAP_MUL) >> HOT_COUNTER_SHIFT) & HOT_COUNTER_MASK
+}
+
 priv fn bump_fast_gen(mut slot: JitExecInner) {
     let next = std.u32.wrapping_add(slot.fast_gen, 1u32)
     if next == 0u32 {
@@ -441,6 +452,9 @@ priv fn clear_meta_only(mut slot: JitExecInner) {
     slot.ic_site_list.clear()
     slot.free_ic_sites.clear()
     slot.bailout_rips = Map.new()
+    for tag in mut slot.hot_tags {
+        tag = 0u64
+    }
     bump_fast_gen(mut slot)
 }
 
@@ -1101,10 +1115,11 @@ priv fn run_burst_locked(
                 }
                 continue
             }
-            if slot.hot_threshold > 0u32 && slot.hot_counts.len() == HOT_COUNTER_SLOTS {
-                let hidx = (rip >> 2u64) & HOT_COUNTER_MASK
-                let hc = slot.hot_counts[hidx]
+            if slot.hot_threshold > 0u32 && slot.hot_counts.len() == HOT_COUNTER_SLOTS && slot.hot_tags.len() == HOT_COUNTER_SLOTS {
+                let hidx = hot_counter_idx(rip)
+                let hc = if slot.hot_tags[hidx] == rip { slot.hot_counts[hidx] } else { 0u32 }
                 if hc < slot.hot_threshold {
+                    slot.hot_tags[hidx] = rip
                     slot.hot_counts[hidx] = hc + 1u32
                     pending_ic_site = .None
                     if step_interp_detail(mut cpu, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {

@@ -1055,99 +1055,144 @@ priv fn run_worker_task(
         let _ = (try port_guest_mem.vm_free(stack_region, total_stack)).is_ok()
     }
 
+    let (jit_enabled, verbose) = std.sync.Shared.with_mutex(h.meta) { mut m => (m.jit_enabled, m.verbose) }
     provide {
-            RunnerRuntimeClock,
-            RunnerStdioSink,
-            RunnerExternalHandleHook(share_runner_handle(h)),
-            RunnerModuleInfoHooks(share_runner_handle(h)),
-            win32_crt.CrtAllocator.SharedHeap(crt_heap.share()),
-            RunnerCrtStdio,
-            RunnerEventSignaler(share_runner_handle(h)),
-            win32_com_shell.ComRegistry.Empty,
-            RunnerChainHooks(share_runner_handle(h)),
-            x86_exec.JitRunner.Disabled,
-        } {
-            let cpu = x86_cpu.Cpu.new()
-            cpu.write_gpr(.RSP, stack_base)
-            cpu.jx.teb = teb_va
-            match msg {
-                .Thread { handle, start_va, param, done_event, resume_event, sync_cb, inherited_tref, inherited_pref, .. } => {
-                    if resume_event != 0u64 {
-                        let _ = wait_single_unlocked(h, resume_event, INFINITE_MS, 0u32)
-                    }
-                    let exit_code: u32 = 0u32
-                    if !is_process_exiting(h) {
-                        run_dll_thread_notify(h, mut cpu, DLL_THREAD_ATTACH)
-                    }
-                    let sync_ok = true
-                    if sync_cb != 0u64 && !is_process_exiting(h) {
-                        let sargs = x86_exec.GuestArgs.regs(param, 0u64, 0u64, 0u64)
-                        match run_guest_call(h, mut cpu, sync_cb, move sargs) {
-                            .Returned { .. } => {}
-                            .Stopped(.ThreadExit { code }) => {
-                                exit_code = code
-                                sync_ok = false
-                            }
-                            .Stopped(.Exit { code, reason }) => {
-                                mark_process_exiting(h)
-                                meta_set_pending_if_none(h, .Exit { code, reason })
-                                exit_code = code
-                                sync_ok = false
-                            }
-                            .Stopped(ps) => {
-                                meta_set_pending_if_none(h, ps)
-                                exit_code = 1u32
-                                sync_ok = false
-                            }
-                        }
-                    }
-                    if sync_ok && inherited_tref != 0u64 {
-                        shell_misc_install_inherited_tref(h, inherited_tref)
-                    }
-                    if sync_cb != 0u64 || inherited_tref != 0u64 || inherited_pref != 0u64 {
-                        if !sync_ok {
-                            shell_misc_release_com_refs(h, inherited_tref, inherited_pref)
-                        }
-                        set_thread_sync_done(h, handle, if sync_ok { 1u8 } else { 2u8 })
-                    }
-                    if sync_ok && !is_process_exiting(h) {
-                        let args = x86_exec.GuestArgs.regs(param, 0u64, 0u64, 0u64)
-                        exit_code = match run_guest_call(h, mut cpu, start_va, move args) {
-                            .Returned { rax } => (rax & 0xFFFF_FFFFu64).to_u32()
-                            .Stopped(.ThreadExit { code }) => code
-                            .Stopped(.Exit { code, reason }) => {
-                                mark_process_exiting(h)
-                                meta_set_pending_if_none(h, .Exit { code, reason })
-                                code
-                            }
-                            .Stopped(ps) => {
-                                meta_set_pending_if_none(h, ps)
-                                1u32
-                            }
-                        }
-                    }
-                    if sync_ok && (inherited_tref != 0u64 || inherited_pref != 0u64) {
-                        shell_misc_cleanup_worker_refs(h, inherited_pref)
-                    }
-                    if !is_process_exiting(h) {
-                        run_dll_thread_notify(h, mut cpu, DLL_THREAD_DETACH)
-                    }
-                    finish_guest_thread(h, handle, done_event, exit_code)
-                }
-                .TpWork { cb, ctx, pwk, group } => {
-                    defer {
-                        std.sync.Shared.with_mutex(h.meta) { mut m =>
-                            dec_inflight(mut m.tp_work_inflight, pwk)
-                            dec_inflight(mut m.tp_group_inflight, group)
-                        }
-                    }
-                    if !is_process_exiting(h) && cb != 0u64 {
-                        let args = x86_exec.GuestArgs.regs(0u64, ctx, pwk, 0u64)
-                        let _ = run_guest_call(h, mut cpu, cb, move args)
-                    }
-                }
-                .FenceWatcher => {}
+        RunnerRuntimeClock,
+        RunnerStdioSink,
+        RunnerExternalHandleHook(share_runner_handle(h)),
+        RunnerModuleInfoHooks(share_runner_handle(h)),
+        win32_crt.CrtAllocator.SharedHeap(crt_heap.share()),
+        RunnerCrtStdio,
+        RunnerEventSignaler(share_runner_handle(h)),
+        win32_com_shell.ComRegistry.Empty,
+        RunnerChainHooks(share_runner_handle(h)),
+    } {
+        if jit_enabled {
+            let (ic_cap, decode_cap): (u32, u64) = match msg {
+                .Thread { .. } => (4096u32, 16384u64)
+                _ => (1024u32, 4096u64)
             }
+            let w_jit = x86_jit_exec.JitExecState.new_tuned(32u32, ic_cap)
+            let w_obs = w_jit.share()
+            defer w_obs.destroy()
+            let fallback_interp = provide { x86_jit_exec.JitRunnerLive(move w_jit) } {
+                match (try make_runner_jit_engine(h, teb_va, decode_cap)) {
+                    .Ok(eng) => {
+                        put_jit_engine(h, move eng)
+                        defer destroy_jit_engine(h)
+                        run_worker_body(h, msg, stack_base, teb_va)
+                        if verbose {
+                            let jt = w_obs.totals()
+                            if jt.jit_insns > 0u64 {
+                                let jc = w_obs.cache_stats()
+                                let tid_hex = win32_abi_core.format_hex_u64(tid.to_u64())
+                                emit_stderr_line("worker jit stats tid=$tid_hex: jit_insns=${jt.jit_insns} interp_insns=${jt.interp_insns} blocks=${jt.blocks_entered} bailouts=${jt.bailouts} cached=${jc.entries} hits=${jc.hits} misses=${jc.misses}")
+                            }
+                        }
+                        false
+                    }
+                    .Err(_) => true
+                }
+            }
+            if fallback_interp {
+                provide { x86_exec.JitRunner.Disabled } {
+                    run_worker_body(h, msg, stack_base, teb_va)
+                }
+            }
+        } else {
+            provide { x86_exec.JitRunner.Disabled } {
+                run_worker_body(h, msg, stack_base, teb_va)
+            }
+        }
+    }
+}
+
+priv fn run_worker_body(
+    h: RunnerHandle,
+    msg: SpawnMsg,
+    stack_base: u64,
+    teb_va: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let cpu = x86_cpu.Cpu.new()
+    cpu.write_gpr(.RSP, stack_base)
+    cpu.jx.teb = teb_va
+    match msg {
+        .Thread { handle, start_va, param, done_event, resume_event, sync_cb, inherited_tref, inherited_pref, .. } => {
+            if resume_event != 0u64 {
+                let _ = wait_single_unlocked(h, resume_event, INFINITE_MS, 0u32)
+            }
+            let exit_code: u32 = 0u32
+            if !is_process_exiting(h) {
+                run_dll_thread_notify(h, mut cpu, DLL_THREAD_ATTACH)
+            }
+            let sync_ok = true
+            if sync_cb != 0u64 && !is_process_exiting(h) {
+                let sargs = x86_exec.GuestArgs.regs(param, 0u64, 0u64, 0u64)
+                match run_guest_call(h, mut cpu, sync_cb, move sargs) {
+                    .Returned { .. } => {}
+                    .Stopped(.ThreadExit { code }) => {
+                        exit_code = code
+                        sync_ok = false
+                    }
+                    .Stopped(.Exit { code, reason }) => {
+                        mark_process_exiting(h)
+                        meta_set_pending_if_none(h, .Exit { code, reason })
+                        exit_code = code
+                        sync_ok = false
+                    }
+                    .Stopped(ps) => {
+                        meta_set_pending_if_none(h, ps)
+                        exit_code = 1u32
+                        sync_ok = false
+                    }
+                }
+            }
+            if sync_ok && inherited_tref != 0u64 {
+                shell_misc_install_inherited_tref(h, inherited_tref)
+            }
+            if sync_cb != 0u64 || inherited_tref != 0u64 || inherited_pref != 0u64 {
+                if !sync_ok {
+                    shell_misc_release_com_refs(h, inherited_tref, inherited_pref)
+                }
+                set_thread_sync_done(h, handle, if sync_ok { 1u8 } else { 2u8 })
+            }
+            if sync_ok && !is_process_exiting(h) {
+                let args = x86_exec.GuestArgs.regs(param, 0u64, 0u64, 0u64)
+                exit_code = match run_guest_call(h, mut cpu, start_va, move args) {
+                    .Returned { rax } => (rax & 0xFFFF_FFFFu64).to_u32()
+                    .Stopped(.ThreadExit { code }) => code
+                    .Stopped(.Exit { code, reason }) => {
+                        mark_process_exiting(h)
+                        meta_set_pending_if_none(h, .Exit { code, reason })
+                        code
+                    }
+                    .Stopped(ps) => {
+                        meta_set_pending_if_none(h, ps)
+                        1u32
+                    }
+                }
+            }
+            if sync_ok && (inherited_tref != 0u64 || inherited_pref != 0u64) {
+                shell_misc_cleanup_worker_refs(h, inherited_pref)
+            }
+            if !is_process_exiting(h) {
+                run_dll_thread_notify(h, mut cpu, DLL_THREAD_DETACH)
+            }
+            finish_guest_thread(h, handle, done_event, exit_code)
+        }
+        .TpWork { cb, ctx, pwk, group } => {
+            defer {
+                std.sync.Shared.with_mutex(h.meta) { mut m =>
+                    dec_inflight(mut m.tp_work_inflight, pwk)
+                    dec_inflight(mut m.tp_group_inflight, group)
+                }
+            }
+            if !is_process_exiting(h) && cb != 0u64 {
+                let args = x86_exec.GuestArgs.regs(0u64, ctx, pwk, 0u64)
+                let _ = run_guest_call(h, mut cpu, cb, move args)
+            }
+        }
+        .FenceWatcher => {}
     }
 }
 

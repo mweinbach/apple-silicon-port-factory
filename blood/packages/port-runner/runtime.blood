@@ -522,7 +522,7 @@ priv struct SharedMeta {
     windowed: bool
     live_audio: bool
     win_pump_active: bool
-    jit_synced_hooks: u64
+    jit_synced_hooks: Map<u64, u64>
     limits: RunLimits
     host_calls: u64
     callback_depth: u64
@@ -578,7 +578,7 @@ priv linear struct RunnerHandle {
     reg_state: std.sync.Shared<std.sync.Mutex<Option<win32_registry.RegistryState>>>
     com: std.sync.Shared<std.sync.Mutex<Option<win32_com_shell.ComShellState>>>
     ext: ExtStates
-    jit_engine: std.sync.Shared<std.sync.Mutex<Option<x86_exec.ExecEngine>>>
+    jit_engines: std.sync.Shared<std.sync.Mutex<Map<u64, x86_exec.ExecEngine>>>
     mapper: std.sync.Shared<std.sync.Mutex<Option<port_mapper.ImageMapper>>>
     meta: std.sync.Shared<std.sync.Mutex<SharedMeta>>
     spawn_tx: std.sync.Sink<SpawnMsg>
@@ -596,7 +596,7 @@ priv fn RunnerHandle.share(h: RunnerHandle) -> RunnerHandle {
         reg_state: std.sync.Shared.share(h.reg_state)
         com: std.sync.Shared.share(h.com)
         ext: share_ext_states(h.ext)
-        jit_engine: std.sync.Shared.share(h.jit_engine)
+        jit_engines: std.sync.Shared.share(h.jit_engines)
         mapper: std.sync.Shared.share(h.mapper)
         meta: std.sync.Shared.share(h.meta)
         spawn_tx: std.sync.Sink.share(h.spawn_tx)
@@ -604,9 +604,9 @@ priv fn RunnerHandle.share(h: RunnerHandle) -> RunnerHandle {
 }
 
 priv fn RunnerHandle.close(move h: RunnerHandle) {
-    let RunnerHandle { nt, k32, crt, crt_files, winmm, uga, ws2, reg_state, com, ext, jit_engine, mapper, meta, spawn_tx } = h
+    let RunnerHandle { nt, k32, crt, crt_files, winmm, uga, ws2, reg_state, com, ext, jit_engines, mapper, meta, spawn_tx } = h
     std.sync.Sink.release(move spawn_tx)
-    std.sync.Shared.release_mutex(move jit_engine)
+    std.sync.Shared.release_mutex(move jit_engines)
     std.sync.Shared.release_mutex(move ws2)
     close_ext_states(move ext)
     std.sync.Shared.release_mutex(move com)
@@ -3003,9 +3003,55 @@ priv fn format_decode_err(rip: u64, tag: u64, detail: u64) -> str {
     }
 }
 
-priv fn sync_jit_hooks(h: RunnerHandle, mut eng: x86_exec.ExecEngine) {
+priv fn current_jit_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let t = port_guest_mem.thr_self_id()
+    if t == 0u64 { 1u64 } else { t }
+}
+
+priv fn has_jit_engine(h: RunnerHandle) -> bool needs { port_guest_mem.GuestMemSys } {
+    let tid = current_jit_tid()
+    std.sync.Shared.with_mutex(h.jit_engines) { mut tbl => tbl.contains(tid) }
+}
+
+priv fn take_jit_engine(h: RunnerHandle) -> Option<x86_exec.ExecEngine> needs { port_guest_mem.GuestMemSys } {
+    let tid = current_jit_tid()
+    std.sync.Shared.with_mutex(h.jit_engines) { mut tbl => tbl.remove(tid) }
+}
+
+priv fn put_jit_engine(h: RunnerHandle, move eng: x86_exec.ExecEngine) needs { port_guest_mem.GuestMemSys } {
+    let tid = current_jit_tid()
+    let box_eng = std.sync.Shared.new_mutex(Option<x86_exec.ExecEngine>.Some(move eng))
+    std.sync.Shared.with_mutex(h.jit_engines) { mut tbl =>
+        let got = std.sync.Shared.with_mutex(box_eng) { mut b => std.mem.take(mut b) }
+        if got is .Some(e) {
+            tbl.insert(tid, move e)
+        }
+    }
+    std.sync.Shared.release_mutex(move box_eng)
+}
+
+priv fn make_runner_jit_engine(
+    h: RunnerHandle,
+    teb_va: u64,
+    decode_cap: u64,
+) -> x86_exec.ExecEngine needs { port_guest_mem.GuestMemSys, x86_exec.JitRunner } fails { x86_exec.ExecError } {
+    let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+    eng.cache = x86_exec.DecodeCache.with_capacity(decode_cap)
+    let eng_ictx = x86_interp.InterpCtx.with_segments(teb_va, 0u64)
+    eng_ictx.tso = true
+    eng_ictx.features = runner_cpuid_features()
+    eng.set_interp_ctx(move eng_ictx)
+    for va in all_dispatch_vas() {
+        let _ = (try eng.hooks.register(va, "builtin", "dispatch", x86_exec.HOOK_FLAG_NONE)).is_ok()
+    }
+    sync_jit_hooks(h, mut eng)
+    eng
+}
+
+priv fn sync_jit_hooks(h: RunnerHandle, mut eng: x86_exec.ExecEngine) needs { port_guest_mem.GuestMemSys } {
+    let tid = current_jit_tid()
     let pending: Vec<u64> = std.sync.Shared.with_mutex(h.meta) { mut m =>
-        let start = m.jit_synced_hooks
+        let start = m.jit_synced_hooks.lookup(tid) ?? 0u64
         let total = m.hook_vas.len()
         if start >= total {
             return []
@@ -3016,7 +3062,7 @@ priv fn sync_jit_hooks(h: RunnerHandle, mut eng: x86_exec.ExecEngine) {
             out.push(m.hook_vas[i])
             i += 1u64
         }
-        m.jit_synced_hooks = total
+        m.jit_synced_hooks.insert(tid, total)
         out
     }
     for va in pending {
@@ -3029,7 +3075,10 @@ priv fn sync_jit_hooks(h: RunnerHandle, mut eng: x86_exec.ExecEngine) {
 priv fn destroy_jit_engine(
     h: RunnerHandle,
 ) needs { port_guest_mem.GuestMemSys, x86_exec.JitRunner } {
-    if take_slot(h.jit_engine) is .Some(eng) {
+    let tid = current_jit_tid()
+    let eng_opt = std.sync.Shared.with_mutex(h.jit_engines) { mut tbl => tbl.remove(tid) }
+    std.sync.Shared.with_mutex(h.meta) { mut m => let _ = m.jit_synced_hooks.remove(tid) }
+    if eng_opt is .Some(eng) {
         let _ = (try eng.destroy_jit()).is_ok()
     }
 }
@@ -3100,7 +3149,7 @@ priv fn handle_host_call_result(
 ///
 /// The initial entry runs via `ExecEngine.call_guest_jit` (after a fault-trapped
 /// `PROT_NONE` frame probe); subsequent bursts after a `HostCall` or `StepLimit`
-/// resume via `x86_exec.JitRunner.run_burst` so `h.jit_engine` is unlocked across
+/// resume via `x86_exec.JitRunner.run_burst` so `h.jit_engines` is unlocked across
 /// nested guest callbacks without pushing duplicate Win64 call frames.
 /// Note: because `JitRunnerLive` uses heap-backed `Map` caches, bursts are not
 /// `siglongjmp`-wrapped under `port_signals.with_fault_trap` (default `InterpOnly`
@@ -3125,7 +3174,9 @@ priv fn run_guest_call_jit(
     x87_addr: u64,
 ) -> GuestCallResult needs { RunnerHostServices, RunnerBaseLayers } {
     let saved_tls = x86_exec.SavedTls.capture()
-    let prev_rsp = get_thread_frame(h).active_rsp
+    let init_tf = get_thread_frame(h)
+    let prev_rsp = init_tf.active_rsp
+    let is_worker = init_tf.is_worker
     let call_ctx = x86_exec.CallCtx.new(teb, sentinel, DEFAULT_MAX_STEPS, entry_rip)
     let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
     let _ = (try call_ctx.enter_tls(ctx_addr, cpu_addr)).is_ok()
@@ -3136,17 +3187,66 @@ priv fn run_guest_call_jit(
 
     let entered = false
     let init_args_opt: Option<x86_exec.GuestArgs> = .Some(move args)
+    let avx_addr = x87_addr + (BP_OFF_AVX512 - BP_OFF_X87)
+    let held_eng: Option<x86_exec.ExecEngine> = .None
+    defer {
+        if std.mem.take(mut held_eng) is .Some(e) {
+            if cpu.jx.x87_state == x87_addr {
+                if (try x86_interp.read_x87_raw(x87_addr)) is .Ok(st) {
+                    e.set_x87_state(move st)
+                }
+                cpu.jx.x87_state = 0u64
+            }
+            if cpu.jx.avx512_state == avx_addr {
+                if (try x86_avx512.read_avx512_raw(avx_addr)) is .Ok(ast) {
+                    e.set_avx512_state(move ast)
+                }
+                cpu.jx.avx512_state = 0u64
+            }
+            put_jit_engine(h, move e)
+        }
+    }
 
     loop {
+        if is_worker && is_process_exiting(h) {
+            return .Stopped(.ThreadExit { code: 0u32 })
+        }
         if entered && cpu.rip == sentinel {
             cpu.write_gpr(.RSP, orig_rsp)
             return .Returned { rax: cpu.gpr[x86_cpu.GPR_RAX] }
         }
-        set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
         let now_ns = std.sys.Clock.now()
-        let (burst_cap, tripped) = std.sync.Shared.with_mutex(h.meta) { mut m =>
-            let tr = m.limits.check(now_ns)
-            (m.limits.next_burst(now_ns), tr)
+        let cur_rsp = cpu.gpr[x86_cpu.GPR_RSP]
+        let (burst_cap, tripped, hook_delta) = {
+            let os_tid = port_guest_mem.thr_self_id()
+            let jtid = if os_tid == 0u64 { 1u64 } else { os_tid }
+            std.sync.Shared.with_mutex(h.meta) { mut m =>
+                match m.thread_frames.get_cloned(os_tid) {
+                    .Some(f) => {
+                        let nf = f
+                        nf.active_rsp = cur_rsp
+                        m.thread_frames.insert(os_tid, nf)
+                    }
+                    .None => m.active_rsp = cur_rsp
+                }
+                let tr = m.limits.check(now_ns)
+                let cap = m.limits.next_burst_capped(now_ns, DEFAULT_JIT_BURST_STEPS)
+                let start = m.jit_synced_hooks.lookup(jtid) ?? 0u64
+                let total = m.hook_vas.len()
+                let delta: Vec<u64> = if cap > 0u64 && start < total {
+                    let out: Vec<u64> = Vec.with_capacity(total - start)
+                    let i = start
+                    while i < total {
+                        out.push(m.hook_vas[i])
+                        i += 1u64
+                    }
+                    m.jit_synced_hooks.insert(jtid, total)
+                    out
+                } else {
+                    []
+                }
+                (cap, tr, delta)
+            }
         }
         if burst_cap == 0u64 {
             let rip_sym = symbolize_addr(h, if entered { cpu.rip } else { entry_rip })
@@ -3162,11 +3262,21 @@ priv fn run_guest_call_jit(
             }
         }
 
-        let .Some(eng) = take_slot(h.jit_engine) else {
-            emit_stderr_line("error: JIT ExecEngine unavailable")
-            return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "jit engine unavailable" })
+        let eng = match std.mem.take(mut held_eng) {
+            .Some(e) => move e
+            .None => {
+                let .Some(e) = take_jit_engine(h) else {
+                    emit_stderr_line("error: JIT ExecEngine unavailable")
+                    return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "jit engine unavailable" })
+                }
+                move e
+            }
         }
-        sync_jit_hooks(h, mut eng)
+        for va in hook_delta {
+            if !eng.hooks.is_host_target(va) {
+                let _ = (try eng.hooks.register(va, "thunk", "dispatch", x86_exec.HOOK_FLAG_NONE)).is_ok()
+            }
+        }
 
         if !entered {
             entered = true
@@ -3176,7 +3286,7 @@ priv fn run_guest_call_jit(
                 hc_opt = .Some(call)
                 .Exit { code: JIT_HOST_CALL_STOP_CODE }
             }
-            put_slot(h.jit_engine, move eng)
+            held_eng = .Some(move eng)
 
             match exec_res {
                 .Err(e) => {
@@ -3195,6 +3305,9 @@ priv fn run_guest_call_jit(
                 .Ok(.Exited { code, steps }) => {
                     std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(steps) }
                     if code == JIT_HOST_CALL_STOP_CODE && hc_opt is .Some(hc) {
+                        if std.mem.take(mut held_eng) is .Some(e) {
+                            put_jit_engine(h, move e)
+                        }
                         if handle_host_call_result(h, hc.target_va, hc.return_rip, hc.call_rip, cpu_addr, sentinel, orig_rsp, mut cpu) is .Some(done) {
                             return done
                         }
@@ -3252,23 +3365,16 @@ priv fn run_guest_call_jit(
         let ictx = x86_interp.InterpCtx.with_segments(teb, 0u64).with_return_sentinel(sentinel)
         ictx.tso = true
         ictx.features = runner_cpuid_features()
-        let attached_x87 = cpu.jx.x87_state == 0u64
-        if attached_x87 {
+        if cpu.jx.x87_state == 0u64 {
             let x87_copy = eng.x87_state()
             if (try x86_interp.write_x87_raw(x87_addr, x87_copy)).is_ok() {
                 cpu.jx.x87_state = x87_addr
-            } else {
-                attached_x87 = false
             }
         }
-        let avx_addr = x87_addr + (BP_OFF_AVX512 - BP_OFF_X87)
-        let attached_avx = cpu.jx.avx512_state == 0u64
-        if attached_avx {
+        if cpu.jx.avx512_state == 0u64 {
             let avx_copy = eng.avx512_state()
             if (try x86_avx512.write_avx512_raw(avx_addr, avx_copy)).is_ok() {
                 cpu.jx.avx512_state = avx_addr
-            } else {
-                attached_avx = false
             }
         }
         let burst = x86_exec.JitRunner.run_burst(
@@ -3280,19 +3386,7 @@ priv fn run_guest_call_jit(
             mut eng.jit,
             eng.hooks,
         )
-        if attached_x87 && cpu.jx.x87_state == x87_addr {
-            if (try x86_interp.read_x87_raw(x87_addr)) is .Ok(st) {
-                eng.set_x87_state(move st)
-            }
-            cpu.jx.x87_state = 0u64
-        }
-        if attached_avx && cpu.jx.avx512_state == avx_addr {
-            if (try x86_avx512.read_avx512_raw(avx_addr)) is .Ok(ast) {
-                eng.set_avx512_state(move ast)
-            }
-            cpu.jx.avx512_state = 0u64
-        }
-        put_slot(h.jit_engine, move eng)
+        held_eng = .Some(move eng)
 
         match burst {
             .NullRip { stats } => {
@@ -3327,6 +3421,21 @@ priv fn run_guest_call_jit(
                         return .Returned { rax: cpu.gpr[x86_cpu.GPR_RAX] }
                     }
                     .HostCall { target_va, return_rip } => {
+                        if std.mem.take(mut held_eng) is .Some(e) {
+                            if cpu.jx.x87_state == x87_addr {
+                                if (try x86_interp.read_x87_raw(x87_addr)) is .Ok(st) {
+                                    e.set_x87_state(move st)
+                                }
+                                cpu.jx.x87_state = 0u64
+                            }
+                            if cpu.jx.avx512_state == avx_addr {
+                                if (try x86_avx512.read_avx512_raw(avx_addr)) is .Ok(ast) {
+                                    e.set_avx512_state(move ast)
+                                }
+                                cpu.jx.avx512_state = 0u64
+                            }
+                            put_jit_engine(h, move e)
+                        }
                         if handle_host_call_result(h, target_va, return_rip, call_rip, cpu_addr, sentinel, orig_rsp, mut cpu) is .Some(done) {
                             return done
                         }
@@ -3464,7 +3573,7 @@ priv fn run_guest_call(
     } else {
         tf.teb_va
     }
-    if jit_enabled && !tf.is_worker {
+    if jit_enabled && has_jit_engine(h) {
         // The fault-trapped frame probe above verified the stack page is writable;
         // `cpu` still holds pre-frame state for `ExecEngine.call_guest_jit`.
         return run_guest_call_jit(
@@ -3689,7 +3798,7 @@ priv fn make_empty_meta(
         windowed
         live_audio: false
         win_pump_active: false
-        jit_synced_hooks: 0u64
+        jit_synced_hooks: Map.new()
         limits
         host_calls: 0u64
         callback_depth: 0u64
@@ -3758,18 +3867,9 @@ priv fn run_main_guest_body(
             let jit_obs = jit_state.share()
             defer jit_obs.destroy()
             provide { x86_jit_exec.JitRunnerLive(move jit_state) } {
-                match (try x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)) {
+                match (try make_runner_jit_engine(handle, teb_va, 65536u64)) {
                     .Ok(eng) => {
-                        eng.cache = x86_exec.DecodeCache.with_capacity(65536u64)
-                        let eng_ictx = x86_interp.InterpCtx.with_segments(teb_va, 0u64)
-                        eng_ictx.tso = true
-                        eng_ictx.features = runner_cpuid_features()
-                        eng.set_interp_ctx(move eng_ictx)
-                        for va in all_dispatch_vas() {
-                            let _ = (try eng.hooks.register(va, "builtin", "dispatch", x86_exec.HOOK_FLAG_NONE)).is_ok()
-                        }
-                        sync_jit_hooks(handle, mut eng)
-                        put_slot(handle.jit_engine, move eng)
+                        put_jit_engine(handle, move eng)
                         defer destroy_jit_engine(handle)
                         let run_res = execute_mapped_guest(handle, teb_va, stack_base, entry_va)
                         if verbose {
@@ -4210,7 +4310,7 @@ pub fn run_config(
         reg_state: std.sync.Shared.new_mutex(.Some(move registry_state))
         com: std.sync.Shared.new_mutex(.Some(move com_state))
         ext: new_ext_states(std.mem.take(mut msvcp_opt))
-        jit_engine: std.sync.Shared.new_mutex(.None)
+        jit_engines: std.sync.Shared.new_mutex(Map.new())
         mapper: std.sync.Shared.new_mutex(.Some(move mapper))
         meta: std.sync.Shared.new_mutex(move meta)
         spawn_tx: move spawn_tx
