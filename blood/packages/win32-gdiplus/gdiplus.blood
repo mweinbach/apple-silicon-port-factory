@@ -1,0 +1,4078 @@
+/// Clean-room MIT/Apache-2.0 GDI+ Flat API (`gdiplus.dll`) implementation.
+///
+/// Covers lifecycle (`GdiplusStartup`/`Shutdown`/`NotificationHook`/`Unhook`,
+/// `GdipAlloc`/`GdipFree` via lazy `GuestHeap`), software-backed images and
+/// bitmaps (overflow-checked up to `16384x16384` / `256 MiB`, uncompressed
+/// 24/32-bit BMP decoding strictly via optional `Vfs` +
+/// `read_regular_bounded_nofollow`, `LockBits`/`UnlockBits`, `RotateFlip`,
+/// clone, honest BMP decoder entry, honest `NotImplemented` for stream I/O and
+/// saving), graphics contexts (clear, modes, DPI, clip rect, save/restore,
+/// world transform, alpha-blended `DrawImage*`, `FillRectangle`/`DrawRectangle`,
+/// `DrawLine`, `FillEllipse`/`DrawEllipse`), solid brushes, pens, 3x2 affine
+/// matrices, paths, string formats, and fonts.
+///
+/// # Synthetic `"Sans"` font metrics
+/// Because `win32_gdiplus` is pure Blood with zero host font-framework
+/// dependencies, font-family and font APIs resolve to a single clearly
+/// documented synthetic fallback family named `"Sans"` (`em_height = 2048`,
+/// `cell_ascent = 1638`, `cell_descent = 410`, `line_spacing = 2458`).
+/// `GdipMeasureString` computes deterministic fixed-advance metrics
+/// (`char_advance = size * 0.6`, `line_height = size * 1.2`). `GdipDrawString`
+/// validates all arguments and returns honest `GP_NOT_IMPLEMENTED` rather than
+/// faking glyph rasterization.
+namespace win32_gdiplus
+
+priv const DEG_TO_RAD_F64: f64 = std.f64.PI / 180.0
+priv const METERS_PER_INCH_F64: f64 = 0.0254
+
+priv const BMP_FILE_HEADER_SIZE: u64 = 14
+priv const BMP_INFO_HEADER_MIN_SIZE: u64 = 40
+priv const BMP_V4_HEADER_SIZE: u64 = 108
+priv const BMP_V4_ALPHA_MASK_OFF: u64 = 14 + 52
+priv const BMP_BI_RGB: u32 = 0
+
+priv const SYNTH_FONT_FAMILY: str = "Sans"
+priv const SYNTH_EM_HEIGHT: u16 = 2048
+priv const SYNTH_CELL_ASCENT: u16 = 1638
+priv const SYNTH_CELL_DESCENT: u16 = 410
+priv const SYNTH_LINE_SPACING: u16 = 2458
+priv const SYNTH_ADVANCE_RATIO: f64 = 0.6
+priv const SYNTH_LINE_HEIGHT_RATIO: f64 = 1.2
+
+priv const BMP_CODEC_NAME: str = "Built-in BMP Codec"
+priv const BMP_CODEC_DESC: str = "BMP"
+priv const BMP_CODEC_EXT: str = "*.BMP;*.DIB"
+priv const BMP_CODEC_MIME: str = "image/bmp"
+
+// ---------------------------------------------------------------------------
+// Pixel, color, unit, and row-conversion helpers
+// ---------------------------------------------------------------------------
+
+priv fn premul_chan(c: u8, a: u8) -> u8 {
+    ((c.to_u32() * a.to_u32() + 127) / 255).to_u8()
+}
+
+priv fn unpremul_chan(c: u8, a: u8) -> u8 {
+    if a == 0 { return 0 }
+    let au = a.to_u32()
+    std.num.min((c.to_u32() * 255 + au / 2) / au, 255u32).to_u8()
+}
+
+priv fn pack_argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
+    (a.to_u32() << 24) | (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32()
+}
+
+priv fn unpack_argb(argb: u32) -> (u8, u8, u8, u8) {
+    (
+        ((argb >> 24) & 0xFF).to_u8(),
+        ((argb >> 16) & 0xFF).to_u8(),
+        ((argb >> 8) & 0xFF).to_u8(),
+        (argb & 0xFF).to_u8(),
+    )
+}
+
+priv fn f64_unit_to_u8(v: f64) -> u8 {
+    if !std.f64.is_finite(v) || v <= 0.0 { return 0 }
+    if v >= 1.0 { return 255 }
+    clamp_f64_to_i64(std.f64.floor(v * 255.0 + 0.5), 0, 255).to_u8()
+}
+
+priv fn bmp_get_pixel_argb(bmp: BitmapObj, x: u32, y: u32) -> u32 {
+    let off = (y.to_u64() * bmp.width.to_u64() + x.to_u64()) * 4
+    let b = bmp.pixels[off]
+    let g = bmp.pixels[off + 1]
+    let r = bmp.pixels[off + 2]
+    let a = bmp.pixels[off + 3]
+    match bmp.format {
+        .Argb32 => pack_argb(a, r, g, b)
+        .Rgb32 | .Rgb24 => pack_argb(255u8, r, g, b)
+        .Pargb32 => pack_argb(a, unpremul_chan(r, a), unpremul_chan(g, a), unpremul_chan(b, a))
+    }
+}
+
+priv fn bmp_set_pixel_argb(mut bmp: BitmapObj, x: u32, y: u32, argb: u32) {
+    let off = (y.to_u64() * bmp.width.to_u64() + x.to_u64()) * 4
+    let (a, r, g, b) = unpack_argb(argb)
+    match bmp.format {
+        .Argb32 => {
+            bmp.pixels[off] = b
+            bmp.pixels[off + 1] = g
+            bmp.pixels[off + 2] = r
+            bmp.pixels[off + 3] = a
+        }
+        .Rgb32 | .Rgb24 => {
+            bmp.pixels[off] = b
+            bmp.pixels[off + 1] = g
+            bmp.pixels[off + 2] = r
+            bmp.pixels[off + 3] = 255u8
+        }
+        .Pargb32 => {
+            bmp.pixels[off] = premul_chan(b, a)
+            bmp.pixels[off + 1] = premul_chan(g, a)
+            bmp.pixels[off + 2] = premul_chan(r, a)
+            bmp.pixels[off + 3] = a
+        }
+    }
+}
+
+priv fn bmp_blend_pixel(mut bmp: BitmapObj, x: u32, y: u32, argb: u32, comp_mode: u32) {
+    if comp_mode == COMPOSITING_MODE_SOURCE_COPY {
+        bmp_set_pixel_argb(mut bmp, x, y, argb)
+        return
+    }
+    let (sa_u, sr_u, sg_u, sb_u) = unpack_argb(argb)
+    if sa_u == 0 { return }
+    if sa_u == 255 {
+        bmp_set_pixel_argb(mut bmp, x, y, argb)
+        return
+    }
+    let sa = sa_u.to_f64() / 255.0
+    let sr = sr_u.to_f64() / 255.0
+    let sg = sg_u.to_f64() / 255.0
+    let sb = sb_u.to_f64() / 255.0
+    let inv_a = 1.0 - sa
+    let off = (y.to_u64() * bmp.width.to_u64() + x.to_u64()) * 4
+    if bmp.format is .Pargb32 {
+        let db = bmp.pixels[off].to_f64() / 255.0
+        let dg = bmp.pixels[off + 1].to_f64() / 255.0
+        let dr = bmp.pixels[off + 2].to_f64() / 255.0
+        let da = bmp.pixels[off + 3].to_f64() / 255.0
+        bmp.pixels[off] = f64_unit_to_u8(sb * sa + db * inv_a)
+        bmp.pixels[off + 1] = f64_unit_to_u8(sg * sa + dg * inv_a)
+        bmp.pixels[off + 2] = f64_unit_to_u8(sr * sa + dr * inv_a)
+        bmp.pixels[off + 3] = f64_unit_to_u8(sa + da * inv_a)
+        return
+    }
+    let dst = bmp_get_pixel_argb(bmp, x, y)
+    let (da_u, dr_u, dg_u, db_u) = unpack_argb(dst)
+    let da = da_u.to_f64() / 255.0
+    let out_a = sa + da * inv_a
+    if out_a <= 0.0 {
+        bmp_set_pixel_argb(mut bmp, x, y, 0)
+        return
+    }
+    let k = da * inv_a
+    let or_u = f64_unit_to_u8((sr * sa + (dr_u.to_f64() / 255.0) * k) / out_a)
+    let og_u = f64_unit_to_u8((sg * sa + (dg_u.to_f64() / 255.0) * k) / out_a)
+    let ob_u = f64_unit_to_u8((sb * sa + (db_u.to_f64() / 255.0) * k) / out_a)
+    let oa_u = f64_unit_to_u8(out_a)
+    bmp_set_pixel_argb(mut bmp, x, y, pack_argb(oa_u, or_u, og_u, ob_u))
+}
+
+priv fn export_row(
+    bmp: BitmapObj,
+    rx: u32,
+    y: u32,
+    count: u32,
+    ext_fmt: SupportedPixelFormat,
+    mut out: [u8],
+) {
+    let ebpp = ext_fmt.bytes_per_pixel()
+    let row_base = (y.to_u64() * bmp.width.to_u64() + rx.to_u64()) * 4
+    let exact_32 = (ext_fmt == bmp.format) && (ext_fmt is .Argb32 | .Pargb32)
+    for i in 0u64..count.to_u64() {
+        let soff = row_base + i * 4
+        let doff = i * ebpp
+        if exact_32 {
+            out[doff] = bmp.pixels[soff]
+            out[doff + 1] = bmp.pixels[soff + 1]
+            out[doff + 2] = bmp.pixels[soff + 2]
+            out[doff + 3] = bmp.pixels[soff + 3]
+        } else {
+            let argb = bmp_get_pixel_argb(bmp, rx + i.to_u32(), y)
+            let (a, r, g, b) = unpack_argb(argb)
+            match ext_fmt {
+                .Rgb24 => {
+                    out[doff] = b
+                    out[doff + 1] = g
+                    out[doff + 2] = r
+                }
+                .Rgb32 => {
+                    out[doff] = b
+                    out[doff + 1] = g
+                    out[doff + 2] = r
+                    out[doff + 3] = 0u8
+                }
+                .Argb32 => {
+                    out[doff] = b
+                    out[doff + 1] = g
+                    out[doff + 2] = r
+                    out[doff + 3] = a
+                }
+                .Pargb32 => {
+                    out[doff] = premul_chan(b, a)
+                    out[doff + 1] = premul_chan(g, a)
+                    out[doff + 2] = premul_chan(r, a)
+                    out[doff + 3] = a
+                }
+            }
+        }
+    }
+}
+
+priv fn import_row(
+    mut bmp: BitmapObj,
+    rx: u32,
+    y: u32,
+    count: u32,
+    ext_fmt: SupportedPixelFormat,
+    src: [u8],
+) {
+    let ebpp = ext_fmt.bytes_per_pixel()
+    let row_base = (y.to_u64() * bmp.width.to_u64() + rx.to_u64()) * 4
+    let exact_32 = (ext_fmt == bmp.format) && (ext_fmt is .Argb32 | .Pargb32)
+    for i in 0u64..count.to_u64() {
+        let soff = i * ebpp
+        let doff = row_base + i * 4
+        if exact_32 {
+            bmp.pixels[doff] = src[soff]
+            bmp.pixels[doff + 1] = src[soff + 1]
+            bmp.pixels[doff + 2] = src[soff + 2]
+            bmp.pixels[doff + 3] = src[soff + 3]
+        } else {
+            let argb = match ext_fmt {
+                .Rgb24 => pack_argb(255u8, src[soff + 2], src[soff + 1], src[soff])
+                .Rgb32 => pack_argb(255u8, src[soff + 2], src[soff + 1], src[soff])
+                .Argb32 => pack_argb(src[soff + 3], src[soff + 2], src[soff + 1], src[soff])
+                .Pargb32 => {
+                    let a = src[soff + 3]
+                    pack_argb(
+                        a,
+                        unpremul_chan(src[soff + 2], a),
+                        unpremul_chan(src[soff + 1], a),
+                        unpremul_chan(src[soff], a),
+                    )
+                }
+            }
+            bmp_set_pixel_argb(mut bmp, rx + i.to_u32(), y, argb)
+        }
+    }
+}
+
+priv fn validate_strided_guest_span(
+    scan0: u64,
+    stride: i32,
+    height: u64,
+    row_bytes: u64,
+) -> Option<u64> {
+    if scan0 == 0 || stride == std.i32.MIN || height == 0 {
+        return .None
+    }
+    let stride_i64 = stride.to_i64()
+    let abs_stride = if stride_i64 < 0 { (0i64 - stride_i64).to_u64() } else { stride_i64.to_u64() }
+    if abs_stride < row_bytes || (abs_stride & 3) != 0 {
+        return .None
+    }
+    let last_delta = (try port_bytes.checked_mul_u64(height - 1, abs_stride)).ok()?
+    if stride_i64 >= 0 {
+        let last_row = (try port_bytes.checked_add_u64(scan0, last_delta)).ok()?
+        if !guest_span_ok(last_row, row_bytes) { return .None }
+    } else {
+        if last_delta >= scan0 { return .None }
+        let first_row = scan0 - last_delta
+        if first_row == 0 || !guest_span_ok(scan0, row_bytes) { return .None }
+    }
+    .Some(abs_stride)
+}
+
+priv fn strided_row_va(scan0: u64, stride: i32, y: u64) -> u64 {
+    let s = stride.to_i64()
+    if s >= 0 {
+        scan0 + y * s.to_u64()
+    } else {
+        scan0 - y * (0i64 - s).to_u64()
+    }
+}
+
+priv fn unit_to_px_scale(unit: u32, dpi: f32) -> f64 {
+    let d = dpi.to_f64()
+    match unit {
+        UNIT_WORLD | UNIT_DISPLAY | UNIT_PIXEL => 1.0
+        UNIT_POINT => d / 72.0
+        UNIT_INCH => d
+        UNIT_DOCUMENT => d / 300.0
+        UNIT_MILLIMETER => d / 25.4
+        _ => 1.0
+    }
+}
+
+priv fn is_valid_page_unit(unit: u32) -> bool {
+    unit >= UNIT_DISPLAY && unit <= UNIT_MILLIMETER
+}
+
+priv fn is_valid_matrix_order(order: u32) -> bool {
+    order == MATRIX_ORDER_PREPEND || order == MATRIX_ORDER_APPEND
+}
+
+// ---------------------------------------------------------------------------
+// 3x2 row-vector affine matrix math
+// ---------------------------------------------------------------------------
+
+priv fn matrix_is_finite(m: GpMatrix) -> bool {
+    std.f32.is_finite(m.m11)
+        && std.f32.is_finite(m.m12)
+        && std.f32.is_finite(m.m21)
+        && std.f32.is_finite(m.m22)
+        && std.f32.is_finite(m.dx)
+        && std.f32.is_finite(m.dy)
+}
+
+/// Row-vector affine product `a * b` (applies `a`, then `b`).
+pub fn matrix_mul(a: GpMatrix, b: GpMatrix) -> GpMatrix {
+    GpMatrix {
+        m11: (a.m11.to_f64() * b.m11.to_f64() + a.m12.to_f64() * b.m21.to_f64()).to_f32()
+        m12: (a.m11.to_f64() * b.m12.to_f64() + a.m12.to_f64() * b.m22.to_f64()).to_f32()
+        m21: (a.m21.to_f64() * b.m11.to_f64() + a.m22.to_f64() * b.m21.to_f64()).to_f32()
+        m22: (a.m21.to_f64() * b.m12.to_f64() + a.m22.to_f64() * b.m22.to_f64()).to_f32()
+        dx: (a.dx.to_f64() * b.m11.to_f64() + a.dy.to_f64() * b.m21.to_f64() + b.dx.to_f64()).to_f32()
+        dy: (a.dx.to_f64() * b.m12.to_f64() + a.dy.to_f64() * b.m22.to_f64() + b.dy.to_f64()).to_f32()
+    }
+}
+
+priv fn matrix_combine(cur: GpMatrix, op: GpMatrix, order: u32) -> GpMatrix {
+    if order == MATRIX_ORDER_PREPEND {
+        matrix_mul(op, cur)
+    } else {
+        matrix_mul(cur, op)
+    }
+}
+
+priv fn sin_cos_deg_f64(angle_deg: f64) -> (f64, f64) {
+    if !std.f64.is_finite(angle_deg) {
+        return std.f64.sin_cos(angle_deg)
+    }
+    let q = angle_deg / 90.0
+    if std.f64.floor(q) == q {
+        let m = std.f64.rem_euclid(angle_deg, 360.0)
+        if m == 0.0 { return (0.0, 1.0) }
+        if m == 90.0 { return (1.0, 0.0) }
+        if m == 180.0 { return (0.0, -1.0) }
+        if m == 270.0 { return (-1.0, 0.0) }
+    }
+    std.f64.sin_cos(angle_deg * DEG_TO_RAD_F64)
+}
+
+/// Invert a row-vector 3x2 affine matrix if finite and non-singular.
+pub fn matrix_invert(m: GpMatrix) -> Option<GpMatrix> {
+    if !matrix_is_finite(m) { return .None }
+    let a11 = m.m11.to_f64()
+    let a12 = m.m12.to_f64()
+    let a21 = m.m21.to_f64()
+    let a22 = m.m22.to_f64()
+    let adx = m.dx.to_f64()
+    let ady = m.dy.to_f64()
+    let det = a11 * a22 - a12 * a21
+    if det == 0.0 || !std.f64.is_finite(det) { return .None }
+    let inv = 1.0 / det
+    if !std.f64.is_finite(inv) { return .None }
+    let out = GpMatrix {
+        m11: (a22 * inv).to_f32()
+        m12: ((0.0 - a12) * inv).to_f32()
+        m21: ((0.0 - a21) * inv).to_f32()
+        m22: (a11 * inv).to_f32()
+        dx: ((a21 * ady - a22 * adx) * inv).to_f32()
+        dy: ((a12 * adx - a11 * ady) * inv).to_f32()
+    }
+    if !matrix_is_finite(out) { return .None }
+    .Some(out)
+}
+
+priv fn matrix_apply_f64(m: GpMatrix, x: f64, y: f64) -> (f64, f64) {
+    (
+        x * m.m11.to_f64() + y * m.m21.to_f64() + m.dx.to_f64(),
+        x * m.m12.to_f64() + y * m.m22.to_f64() + m.dy.to_f64(),
+    )
+}
+
+priv fn matrix_from_rect_plg(
+    rx: f64,
+    ry: f64,
+    rw: f64,
+    rh: f64,
+    p0x: f64,
+    p0y: f64,
+    p1x: f64,
+    p1y: f64,
+    p2x: f64,
+    p2y: f64,
+) -> Option<GpMatrix> {
+    if rw == 0.0 || rh == 0.0 || !std.f64.is_finite(rw) || !std.f64.is_finite(rh) {
+        return .None
+    }
+    let m11 = (p1x - p0x) / rw
+    let m12 = (p1y - p0y) / rw
+    let m21 = (p2x - p0x) / rh
+    let m22 = (p2y - p0y) / rh
+    let dx = p0x - rx * m11 - ry * m21
+    let dy = p0y - rx * m12 - ry * m22
+    let out = GpMatrix {
+        m11: m11.to_f32()
+        m12: m12.to_f32()
+        m21: m21.to_f32()
+        m22: m22.to_f32()
+        dx: dx.to_f32()
+        dy: dy.to_f32()
+    }
+    if !matrix_is_finite(out) { return .None }
+    .Some(out)
+}
+
+priv fn graphics_device_matrix(g: GraphicsObj) -> GpMatrix {
+    let sx = unit_to_px_scale(g.page_unit, g.dpi_x) * g.page_scale.to_f64()
+    let sy = unit_to_px_scale(g.page_unit, g.dpi_y) * g.page_scale.to_f64()
+    GpMatrix {
+        m11: (g.world_transform.m11.to_f64() * sx).to_f32()
+        m12: (g.world_transform.m12.to_f64() * sy).to_f32()
+        m21: (g.world_transform.m21.to_f64() * sx).to_f32()
+        m22: (g.world_transform.m22.to_f64() * sy).to_f32()
+        dx: (g.world_transform.dx.to_f64() * sx).to_f32()
+        dy: (g.world_transform.dy.to_f64() * sy).to_f32()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed object extractors
+// ---------------------------------------------------------------------------
+
+priv fn take_bitmap(mut st: GdiplusState, h: u64) -> Option<(u64, BitmapObj)> {
+    let (idx, obj) = take_obj(mut st, h, .Bitmap)?
+    match move obj {
+        .Bitmap(b) => .Some((idx, move b))
+        other => {
+            put_obj(mut st, idx, move other)
+            .None
+        }
+    }
+}
+
+priv fn put_bitmap(mut st: GdiplusState, idx: u64, move b: BitmapObj) {
+    put_obj(mut st, idx, .Bitmap(move b))
+}
+
+priv fn take_graphics(mut st: GdiplusState, h: u64) -> Option<(u64, GraphicsObj)> {
+    let (idx, obj) = take_obj(mut st, h, .Graphics)?
+    match move obj {
+        .Graphics(g) => .Some((idx, move g))
+        other => {
+            put_obj(mut st, idx, move other)
+            .None
+        }
+    }
+}
+
+priv fn put_graphics(mut st: GdiplusState, idx: u64, move g: GraphicsObj) {
+    put_obj(mut st, idx, .Graphics(move g))
+}
+
+priv fn take_path(mut st: GdiplusState, h: u64) -> Option<(u64, PathObj)> {
+    let (idx, obj) = take_obj(mut st, h, .Path)?
+    match move obj {
+        .Path(p) => .Some((idx, move p))
+        other => {
+            put_obj(mut st, idx, move other)
+            .None
+        }
+    }
+}
+
+priv fn put_path(mut st: GdiplusState, idx: u64, move p: PathObj) {
+    put_obj(mut st, idx, .Path(move p))
+}
+
+priv fn take_matrix(mut st: GdiplusState, h: u64) -> Option<(u64, GpMatrix)> {
+    let (idx, obj) = take_obj(mut st, h, .Matrix)?
+    match move obj {
+        .Matrix(m) => .Some((idx, m))
+        other => {
+            put_obj(mut st, idx, move other)
+            .None
+        }
+    }
+}
+
+priv fn take_brush(mut st: GdiplusState, h: u64) -> Option<(u64, SolidBrushObj)> {
+    let (idx, obj) = take_obj(mut st, h, .SolidBrush)?
+    match move obj {
+        .SolidBrush(b) => .Some((idx, b))
+        other => {
+            put_obj(mut st, idx, move other)
+            .None
+        }
+    }
+}
+
+priv fn take_pen(mut st: GdiplusState, h: u64) -> Option<(u64, PenObj)> {
+    let (idx, obj) = take_obj(mut st, h, .Pen)?
+    match move obj {
+        .Pen(p) => .Some((idx, p))
+        other => {
+            put_obj(mut st, idx, move other)
+            .None
+        }
+    }
+}
+
+priv fn take_string_format(mut st: GdiplusState, h: u64) -> Option<(u64, StringFormatObj)> {
+    let (idx, obj) = take_obj(mut st, h, .StringFormat)?
+    match move obj {
+        .StringFormat(sf) => .Some((idx, sf))
+        other => {
+            put_obj(mut st, idx, move other)
+            .None
+        }
+    }
+}
+
+priv fn take_font(mut st: GdiplusState, h: u64) -> Option<(u64, FontObj)> {
+    let (idx, obj) = take_obj(mut st, h, .Font)?
+    match move obj {
+        .Font(f) => .Some((idx, f))
+        other => {
+            put_obj(mut st, idx, move other)
+            .None
+        }
+    }
+}
+
+priv fn take_font_family(mut st: GdiplusState, h: u64) -> Option<(u64, FontFamilyObj)> {
+    let (idx, obj) = take_obj(mut st, h, .FontFamily)?
+    match move obj {
+        .FontFamily(ff) => .Some((idx, move ff))
+        other => {
+            put_obj(mut st, idx, move other)
+            .None
+        }
+    }
+}
+
+priv fn read_matrix(mut st: GdiplusState, h: u64) -> Option<GpMatrix> {
+    let (idx, m) = take_matrix(mut st, h)?
+    put_obj(mut st, idx, .Matrix(m))
+    .Some(m)
+}
+
+priv fn read_brush_color(mut st: GdiplusState, h: u64) -> Option<u32> {
+    let (idx, b) = take_brush(mut st, h)?
+    put_obj(mut st, idx, .SolidBrush(b))
+    .Some(b.color)
+}
+
+priv fn read_pen(mut st: GdiplusState, h: u64) -> Option<PenObj> {
+    let (idx, p) = take_pen(mut st, h)?
+    put_obj(mut st, idx, .Pen(p))
+    .Some(p)
+}
+
+// ---------------------------------------------------------------------------
+// Clipping and software rasterization
+// ---------------------------------------------------------------------------
+
+priv fn clip_bounds_px(w: u32, h: u32, clip: Option<GpRectF>) -> (u32, u32, u32, u32) {
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    match clip {
+        .None => (0, 0, w, h)
+        .Some(c) => {
+            if c.width <= 0.0 || c.height <= 0.0
+                || !std.f32.is_finite(c.x)
+                || !std.f32.is_finite(c.y)
+                || !std.f32.is_finite(c.width)
+                || !std.f32.is_finite(c.height)
+            {
+                return (0, 0, 0, 0)
+            }
+            let x0 = clamp_f64_to_i64(std.f64.floor(c.x.to_f64()), 0, w.to_i64()).to_u32()
+            let y0 = clamp_f64_to_i64(std.f64.floor(c.y.to_f64()), 0, h.to_i64()).to_u32()
+            let x1 = clamp_f64_to_i64(std.f64.ceil(std.f64.min(c.x.to_f64() + c.width.to_f64(), wf)), 0, w.to_i64()).to_u32()
+            let y1 = clamp_f64_to_i64(std.f64.ceil(std.f64.min(c.y.to_f64() + c.height.to_f64(), hf)), 0, h.to_i64()).to_u32()
+            if x0 >= x1 || y0 >= y1 { (0, 0, 0, 0) } else { (x0, y0, x1, y1) }
+        }
+    }
+}
+
+priv fn transform_rect_bbox(m: GpMatrix, x: f64, y: f64, w: f64, h: f64) -> Option<GpRectF> {
+    let (c0x, c0y) = matrix_apply_f64(m, x, y)
+    let (c1x, c1y) = matrix_apply_f64(m, x + w, y)
+    let (c2x, c2y) = matrix_apply_f64(m, x + w, y + h)
+    let (c3x, c3y) = matrix_apply_f64(m, x, y + h)
+    let min_x = std.f64.min(std.f64.min(c0x, c1x), std.f64.min(c2x, c3x))
+    let max_x = std.f64.max(std.f64.max(c0x, c1x), std.f64.max(c2x, c3x))
+    let min_y = std.f64.min(std.f64.min(c0y, c1y), std.f64.min(c2y, c3y))
+    let max_y = std.f64.max(std.f64.max(c0y, c1y), std.f64.max(c2y, c3y))
+    if !std.f64.is_finite(min_x) || !std.f64.is_finite(max_x)
+        || !std.f64.is_finite(min_y) || !std.f64.is_finite(max_y)
+    {
+        return .None
+    }
+    .Some(GpRectF {
+        x: min_x.to_f32()
+        y: min_y.to_f32()
+        width: std.f64.max(0.0, max_x - min_x).to_f32()
+        height: std.f64.max(0.0, max_y - min_y).to_f32()
+    })
+}
+
+priv fn intersect_span(
+    bbox: GpRectF,
+    cx0: u32,
+    cy0: u32,
+    cx1: u32,
+    cy1: u32,
+) -> (u32, u32, u32, u32) {
+    let bx0 = clamp_f64_to_i64(std.f64.floor(bbox.x.to_f64()), cx0.to_i64(), cx1.to_i64()).to_u32()
+    let by0 = clamp_f64_to_i64(std.f64.floor(bbox.y.to_f64()), cy0.to_i64(), cy1.to_i64()).to_u32()
+    let bx1 = clamp_f64_to_i64(std.f64.ceil(bbox.x.to_f64() + bbox.width.to_f64()), cx0.to_i64(), cx1.to_i64()).to_u32()
+    let by1 = clamp_f64_to_i64(std.f64.ceil(bbox.y.to_f64() + bbox.height.to_f64()), cy0.to_i64(), cy1.to_i64()).to_u32()
+    if bx0 >= bx1 || by0 >= by1 { (0, 0, 0, 0) } else { (bx0, by0, bx1, by1) }
+}
+
+priv fn raster_fill_rect(
+    mut bmp: BitmapObj,
+    m: GpMatrix,
+    clip: Option<GpRectF>,
+    comp_mode: u32,
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+    color: u32,
+) {
+    if rw <= 0.0 || rh <= 0.0 || !std.f32.is_finite(rx) || !std.f32.is_finite(ry)
+        || !std.f32.is_finite(rw) || !std.f32.is_finite(rh)
+    {
+        return
+    }
+    let (cx0, cy0, cx1, cy1) = clip_bounds_px(bmp.width, bmp.height, clip)
+    if cx0 >= cx1 || cy0 >= cy1 { return }
+    let x = rx.to_f64()
+    let y = ry.to_f64()
+    let w = rw.to_f64()
+    let h = rh.to_f64()
+    let .Some(bbox) = transform_rect_bbox(m, x, y, w, h) else { return }
+    let (bx0, by0, bx1, by1) = intersect_span(bbox, cx0, cy0, cx1, cy1)
+    if bx0 >= bx1 || by0 >= by1 { return }
+    let .Some(inv) = matrix_invert(m) else { return }
+    let x_end = x + w
+    let y_end = y + h
+    for py in by0..by1 {
+        let cy = py.to_f64() + 0.5
+        for px in bx0..bx1 {
+            let cx = px.to_f64() + 0.5
+            let (lx, ly) = matrix_apply_f64(inv, cx, cy)
+            if lx >= x && lx < x_end && ly >= y && ly < y_end {
+                bmp_blend_pixel(mut bmp, px, py, color, comp_mode)
+            }
+        }
+    }
+}
+
+priv fn liang_barsky_clip(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let ps: [f64; 4] = [0.0 - dx, dx, 0.0 - dy, dy]
+    let qs: [f64; 4] = [x0 - min_x, max_x - x0, y0 - min_y, max_y - y0]
+    let t0: f64 = 0.0
+    let t1: f64 = 1.0
+    for i in 0u64..4 {
+        let p = ps[i]
+        let q = qs[i]
+        if p == 0.0 {
+            if q < 0.0 { return .None }
+        } else {
+            let r = q / p
+            if p < 0.0 {
+                if r > t1 { return .None }
+                if r > t0 { t0 = r }
+            } else {
+                if r < t0 { return .None }
+                if r < t1 { t1 = r }
+            }
+        }
+    }
+    .Some((x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy))
+}
+
+priv fn raster_draw_line(
+    mut bmp: BitmapObj,
+    m: GpMatrix,
+    clip: Option<GpRectF>,
+    comp_mode: u32,
+    px0: f32,
+    py0: f32,
+    px1: f32,
+    py1: f32,
+    pen_width: f32,
+    color: u32,
+) {
+    let (cx0, cy0, cx1, cy1) = clip_bounds_px(bmp.width, bmp.height, clip)
+    if cx0 >= cx1 || cy0 >= cy1 { return }
+    let (ax, ay) = matrix_apply_f64(m, px0.to_f64(), py0.to_f64())
+    let (bx, by) = matrix_apply_f64(m, px1.to_f64(), py1.to_f64())
+    if !std.f64.is_finite(ax) || !std.f64.is_finite(ay)
+        || !std.f64.is_finite(bx) || !std.f64.is_finite(by)
+    {
+        return
+    }
+    let width = if !std.f32.is_finite(pen_width) || pen_width <= 0.0 { 1.0 } else { pen_width.to_f64() }
+    if width <= 1.0 {
+        let .Some((sx0, sy0, sx1, sy1)) = liang_barsky_clip(
+            ax,
+            ay,
+            bx,
+            by,
+            cx0.to_f64() - 1.0,
+            cy0.to_f64() - 1.0,
+            cx1.to_f64() + 1.0,
+            cy1.to_f64() + 1.0,
+        ) else {
+            return
+        }
+        let ix0 = clamp_f64_to_i64(std.f64.floor(sx0), -1_000_000, 1_000_000)
+        let iy0 = clamp_f64_to_i64(std.f64.floor(sy0), -1_000_000, 1_000_000)
+        let ix1 = clamp_f64_to_i64(std.f64.floor(sx1), -1_000_000, 1_000_000)
+        let iy1 = clamp_f64_to_i64(std.f64.floor(sy1), -1_000_000, 1_000_000)
+        let dx = if ix1 >= ix0 { ix1 - ix0 } else { ix0 - ix1 }
+        let dy = if iy1 >= iy0 { iy1 - iy0 } else { iy0 - iy1 }
+        let step_x: i64 = if ix0 < ix1 { 1 } else { -1 }
+        let step_y: i64 = if iy0 < iy1 { 1 } else { -1 }
+        let err = dx - dy
+        let x = ix0
+        let y = iy0
+        let max_steps = dx + dy + 1
+        for _ in 0i64..max_steps {
+            if x >= cx0.to_i64() && x < cx1.to_i64() && y >= cy0.to_i64() && y < cy1.to_i64() {
+                bmp_blend_pixel(mut bmp, x.to_u32(), y.to_u32(), color, comp_mode)
+            }
+            if x == ix1 && y == iy1 { break }
+            let e2 = err * 2
+            if e2 > 0i64 - dy {
+                err -= dy
+                x += step_x
+            }
+            if e2 < dx {
+                err += dx
+                y += step_y
+            }
+        }
+        return
+    }
+    let hw = width * 0.5
+    let hw2 = hw * hw
+    let min_x = std.f64.min(ax, bx) - hw
+    let max_x = std.f64.max(ax, bx) + hw
+    let min_y = std.f64.min(ay, by) - hw
+    let max_y = std.f64.max(ay, by) + hw
+    let x0 = clamp_f64_to_i64(std.f64.floor(min_x), cx0.to_i64(), cx1.to_i64()).to_u32()
+    let y0 = clamp_f64_to_i64(std.f64.floor(min_y), cy0.to_i64(), cy1.to_i64()).to_u32()
+    let x1 = clamp_f64_to_i64(std.f64.ceil(max_x), cx0.to_i64(), cx1.to_i64()).to_u32()
+    let y1 = clamp_f64_to_i64(std.f64.ceil(max_y), cy0.to_i64(), cy1.to_i64()).to_u32()
+    let abx = bx - ax
+    let aby = by - ay
+    let ab_len2 = abx * abx + aby * aby
+    for py in y0..y1 {
+        let cy = py.to_f64() + 0.5
+        for px in x0..x1 {
+            let cx = px.to_f64() + 0.5
+            let t = if ab_len2 == 0.0 {
+                0.0
+            } else {
+                std.f64.max(0.0, std.f64.min(1.0, ((cx - ax) * abx + (cy - ay) * aby) / ab_len2))
+            }
+            let dx = cx - (ax + t * abx)
+            let dy = cy - (ay + t * aby)
+            if dx * dx + dy * dy <= hw2 {
+                bmp_blend_pixel(mut bmp, px, py, color, comp_mode)
+            }
+        }
+    }
+}
+
+priv fn raster_fill_ellipse(
+    mut bmp: BitmapObj,
+    m: GpMatrix,
+    clip: Option<GpRectF>,
+    comp_mode: u32,
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+    color: u32,
+) {
+    if rw <= 0.0 || rh <= 0.0 || !std.f32.is_finite(rx) || !std.f32.is_finite(ry)
+        || !std.f32.is_finite(rw) || !std.f32.is_finite(rh)
+    {
+        return
+    }
+    let (cx0, cy0, cx1, cy1) = clip_bounds_px(bmp.width, bmp.height, clip)
+    if cx0 >= cx1 || cy0 >= cy1 { return }
+    let x = rx.to_f64()
+    let y = ry.to_f64()
+    let w = rw.to_f64()
+    let h = rh.to_f64()
+    let .Some(bbox) = transform_rect_bbox(m, x, y, w, h) else { return }
+    let (bx0, by0, bx1, by1) = intersect_span(bbox, cx0, cy0, cx1, cy1)
+    if bx0 >= bx1 || by0 >= by1 { return }
+    let .Some(inv) = matrix_invert(m) else { return }
+    let ecx = x + w * 0.5
+    let ecy = y + h * 0.5
+    let erx = w * 0.5
+    let ery = h * 0.5
+    for py in by0..by1 {
+        let cy = py.to_f64() + 0.5
+        for px in bx0..bx1 {
+            let cx = px.to_f64() + 0.5
+            let (lx, ly) = matrix_apply_f64(inv, cx, cy)
+            let nx = (lx - ecx) / erx
+            let ny = (ly - ecy) / ery
+            if nx * nx + ny * ny <= 1.0 {
+                bmp_blend_pixel(mut bmp, px, py, color, comp_mode)
+            }
+        }
+    }
+}
+
+priv fn raster_draw_ellipse(
+    mut bmp: BitmapObj,
+    m: GpMatrix,
+    clip: Option<GpRectF>,
+    comp_mode: u32,
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+    pen_width: f32,
+    color: u32,
+) {
+    if rw <= 0.0 || rh <= 0.0 || !std.f32.is_finite(rx) || !std.f32.is_finite(ry)
+        || !std.f32.is_finite(rw) || !std.f32.is_finite(rh)
+    {
+        return
+    }
+    let (cx0, cy0, cx1, cy1) = clip_bounds_px(bmp.width, bmp.height, clip)
+    if cx0 >= cx1 || cy0 >= cy1 { return }
+    let pw = if !std.f32.is_finite(pen_width) || pen_width <= 0.0 { 1.0 } else { pen_width.to_f64() }
+    let hw = std.f64.max(0.5, pw * 0.5)
+    let x = rx.to_f64()
+    let y = ry.to_f64()
+    let w = rw.to_f64()
+    let h = rh.to_f64()
+    let .Some(bbox) = transform_rect_bbox(m, x - hw, y - hw, w + pw, h + pw) else { return }
+    let (bx0, by0, bx1, by1) = intersect_span(bbox, cx0, cy0, cx1, cy1)
+    if bx0 >= bx1 || by0 >= by1 { return }
+    let .Some(inv) = matrix_invert(m) else { return }
+    let ecx = x + w * 0.5
+    let ecy = y + h * 0.5
+    let rx_out = w * 0.5 + hw
+    let ry_out = h * 0.5 + hw
+    let rx_in = w * 0.5 - hw
+    let ry_in = h * 0.5 - hw
+    let has_hole = rx_in > 0.0 && ry_in > 0.0
+    for py in by0..by1 {
+        let cy = py.to_f64() + 0.5
+        for px in bx0..bx1 {
+            let cx = px.to_f64() + 0.5
+            let (lx, ly) = matrix_apply_f64(inv, cx, cy)
+            let ox = (lx - ecx) / rx_out
+            let oy = (ly - ecy) / ry_out
+            if ox * ox + oy * oy <= 1.0 {
+                if !has_hole {
+                    bmp_blend_pixel(mut bmp, px, py, color, comp_mode)
+                } else {
+                    let ix = (lx - ecx) / rx_in
+                    let iy = (ly - ecy) / ry_in
+                    if ix * ix + iy * iy > 1.0 {
+                        bmp_blend_pixel(mut bmp, px, py, color, comp_mode)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn sample_bmp_nearest(
+    src_w: u32,
+    src_h: u32,
+    src_fmt: SupportedPixelFormat,
+    src_pixels: [u8],
+    sx: i64,
+    sy: i64,
+) -> Option<u32> {
+    if sx < 0 || sy < 0 || sx >= src_w.to_i64() || sy >= src_h.to_i64() {
+        return .None
+    }
+    let off = (sy.to_u64() * src_w.to_u64() + sx.to_u64()) * 4
+    let b = src_pixels[off]
+    let g = src_pixels[off + 1]
+    let r = src_pixels[off + 2]
+    let a = src_pixels[off + 3]
+    match src_fmt {
+        .Argb32 => .Some(pack_argb(a, r, g, b))
+        .Rgb32 | .Rgb24 => .Some(pack_argb(255u8, r, g, b))
+        .Pargb32 => .Some(pack_argb(a, unpremul_chan(r, a), unpremul_chan(g, a), unpremul_chan(b, a)))
+    }
+}
+
+priv fn raster_draw_image(
+    mut dst: BitmapObj,
+    src_w: u32,
+    src_h: u32,
+    src_fmt: SupportedPixelFormat,
+    src_pixels: [u8],
+    m: GpMatrix,
+    clip: Option<GpRectF>,
+    comp_mode: u32,
+    dx: f64,
+    dy: f64,
+    dw: f64,
+    dh: f64,
+    sx: f64,
+    sy: f64,
+    sw: f64,
+    sh: f64,
+) {
+    if dw == 0.0 || dh == 0.0 || sw == 0.0 || sh == 0.0 { return }
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy)
+        || !std.f64.is_finite(dw) || !std.f64.is_finite(dh)
+        || !std.f64.is_finite(sx) || !std.f64.is_finite(sy)
+        || !std.f64.is_finite(sw) || !std.f64.is_finite(sh)
+    {
+        return
+    }
+    let (cx0, cy0, cx1, cy1) = clip_bounds_px(dst.width, dst.height, clip)
+    if cx0 >= cx1 || cy0 >= cy1 { return }
+    let min_lx = std.f64.min(dx, dx + dw)
+    let min_ly = std.f64.min(dy, dy + dh)
+    let abs_dw = std.f64.abs(dw)
+    let abs_dh = std.f64.abs(dh)
+    let .Some(bbox) = transform_rect_bbox(m, min_lx, min_ly, abs_dw, abs_dh) else { return }
+    let (bx0, by0, bx1, by1) = intersect_span(bbox, cx0, cy0, cx1, cy1)
+    if bx0 >= bx1 || by0 >= by1 { return }
+    let .Some(inv) = matrix_invert(m) else { return }
+    for py in by0..by1 {
+        let cy = py.to_f64() + 0.5
+        for px in bx0..bx1 {
+            let cx = px.to_f64() + 0.5
+            let (lx, ly) = matrix_apply_f64(inv, cx, cy)
+            let u = (lx - dx) / dw
+            let v = (ly - dy) / dh
+            if u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0 {
+                let sample_x = clamp_f64_to_i64(std.f64.floor(sx + u * sw), -1, src_w.to_i64())
+                let sample_y = clamp_f64_to_i64(std.f64.floor(sy + v * sh), -1, src_h.to_i64())
+                if sample_bmp_nearest(src_w, src_h, src_fmt, src_pixels, sample_x, sample_y) is .Some(argb) {
+                    bmp_blend_pixel(mut dst, px, py, argb, comp_mode)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Uncompressed 24/32-bit BMP decoder and sandboxed VFS reader
+// ---------------------------------------------------------------------------
+
+/// Decode an uncompressed 24-bit or 32-bit `BI_RGB` BMP (top-down or bottom-up)
+/// into a `BitmapObj` with strict overflow checking and dimension/byte caps.
+/// Non-BMP or corrupt data returns `GP_UNKNOWN_IMAGE_FORMAT` (or
+/// `GP_OUT_OF_MEMORY` if the decoded bitmap exceeds `16384x16384` / `256 MiB`).
+pub fn decode_bmp(data: [u8]) -> Result<BitmapObj, u32> {
+    if data.len() < BMP_FILE_HEADER_SIZE + BMP_INFO_HEADER_MIN_SIZE {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    if data[0] != 'B' || data[1] != 'M' {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    let .Ok(bf_off_bits) = (try port_bytes.read_u32_le(data, 10)) else {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    let .Ok(bi_size) = (try port_bytes.read_u32_le(data, 14)) else {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    if bi_size.to_u64() < BMP_INFO_HEADER_MIN_SIZE {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    let .Ok(hdr_end) = (try port_bytes.checked_add_u64(BMP_FILE_HEADER_SIZE, bi_size.to_u64())) else {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    if hdr_end > data.len() || bf_off_bits.to_u64() < hdr_end {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    let .Ok(bi_width) = (try port_bytes.read_i32_le(data, 18)) else {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    let .Ok(bi_height) = (try port_bytes.read_i32_le(data, 22)) else {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    let .Ok(bi_planes) = (try port_bytes.read_u16_le(data, 26)) else {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    let .Ok(bi_bit_count) = (try port_bytes.read_u16_le(data, 28)) else {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    let .Ok(bi_compression) = (try port_bytes.read_u32_le(data, 30)) else {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    let .Ok(x_ppm) = (try port_bytes.read_i32_le(data, 38)) else {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    let .Ok(y_ppm) = (try port_bytes.read_i32_le(data, 42)) else {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    if bi_planes != 1 || bi_width <= 0 || bi_height == 0 || bi_height == std.i32.MIN {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    if bi_compression != BMP_BI_RGB {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    let top_down = bi_height < 0
+    let w = bi_width.to_i64().to_u64()
+    let h = if top_down { (0i64 - bi_height.to_i64()).to_u64() } else { bi_height.to_i64().to_u64() }
+    let .Some(internal_len) = checked_bitmap_bytes(w, h, 4) else {
+        return .Err(GP_OUT_OF_MEMORY)
+    }
+    let fmt: SupportedPixelFormat = if bi_bit_count == 24 {
+        .Rgb24
+    } else if bi_bit_count == 32 {
+        if bi_size.to_u64() >= BMP_V4_HEADER_SIZE {
+            let alpha_mask = (try port_bytes.read_u32_le(data, BMP_V4_ALPHA_MASK_OFF)).ok() ?? 0
+            if alpha_mask == 0xFF00_0000 { .Argb32 } else { .Rgb32 }
+        } else {
+            .Rgb32
+        }
+    } else {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    let src_bpp = fmt.bytes_per_pixel()
+    let .Ok(raw_row) = (try port_bytes.checked_mul_u64(w, src_bpp)) else {
+        return .Err(GP_OUT_OF_MEMORY)
+    }
+    let .Ok(src_stride) = (try port_bytes.align_up_u64(raw_row, 4)) else {
+        return .Err(GP_OUT_OF_MEMORY)
+    }
+    let .Ok(src_total) = (try port_bytes.checked_mul_u64(src_stride, h)) else {
+        return .Err(GP_OUT_OF_MEMORY)
+    }
+    let .Ok(src_end) = (try port_bytes.checked_add_u64(bf_off_bits.to_u64(), src_total)) else {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    if src_end > data.len() {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    let pixels = Vec.zeroed_u8(internal_len)
+    let pix_off = bf_off_bits.to_u64()
+    for y in 0u64..h {
+        let sy = if top_down { y } else { h - 1 - y }
+        let s_row = pix_off + sy * src_stride
+        let d_row = y * w * 4
+        for x in 0u64..w {
+            let sp = s_row + x * src_bpp
+            let dp = d_row + x * 4
+            pixels[dp] = data[sp]
+            pixels[dp + 1] = data[sp + 1]
+            pixels[dp + 2] = data[sp + 2]
+            pixels[dp + 3] = if fmt is .Argb32 { data[sp + 3] } else { 255u8 }
+        }
+    }
+    let dpi_x = if x_ppm > 0 { (x_ppm.to_f64() * METERS_PER_INCH_F64).to_f32() } else { DEFAULT_DPI }
+    let dpi_y = if y_ppm > 0 { (y_ppm.to_f64() * METERS_PER_INCH_F64).to_f32() } else { DEFAULT_DPI }
+    .Ok(BitmapObj {
+        width: w.to_u32()
+        height: h.to_u32()
+        format: fmt
+        raw_format: IMAGE_FORMAT_BMP
+        dpi_x
+        dpi_y
+        has_real_dpi: x_ppm > 0 && y_ppm > 0
+        pixels: move pixels
+        active_lock: .None
+    })
+}
+
+priv fn read_vfs_file_gp(st: GdiplusState, win_path: str) -> Result<Vec<u8>, u32> needs { std.sys.Fs } {
+    let host_path = match st.vfs {
+        .Some(vfs) => match (try vfs.resolve_case_insensitive(win_path)) {
+            .Ok(p) => p
+            .Err(e) => match e {
+                .EscapesRoot => return .Err(GP_ACCESS_DENIED)
+                .EmptyPath | .InvalidPath => return .Err(GP_INVALID_PARAMETER)
+                _ => return .Err(GP_FILE_NOT_FOUND)
+            }
+        }
+        .None => return .Err(GP_FILE_NOT_FOUND)
+    }
+    if (try std.sys.Fs.lstat(host_path)) is .Ok(info) {
+        if !(info.kind is .File) {
+            return .Err(GP_ACCESS_DENIED)
+        }
+    }
+    match (try std.sys.Fs.read_regular_bounded_nofollow(host_path, MAX_FILE_BYTES)) {
+        .Ok(b) => .Ok(std.bytes.Bytes.into_vec(move b))
+        .Err(e) => match e.kind {
+            .NotFound | .NotDir => .Err(GP_FILE_NOT_FOUND)
+            .Denied | .IsDir => .Err(GP_ACCESS_DENIED)
+            _ => .Err(GP_GENERIC_ERROR)
+        }
+    }
+}
+
+/// Host helper creating a `'6'`-tagged `GpBitmap` handle directly from in-memory
+/// uncompressed 24/32-bit BMP bytes (in place of unimplemented COM `IStream`
+/// callbacks in `GdipCreateBitmapFromStream`).
+pub fn GdiplusState.create_bitmap_from_bytes(mut st: GdiplusState, data: [u8]) -> Result<u64, u32> {
+    if !require_init(st) { return .Err(GP_GDIPLUS_NOT_INITIALIZED) }
+    let bmp = match decode_bmp(data) {
+        .Ok(b) => move b
+        .Err(code) => return .Err(code)
+    }
+    match alloc_handle(mut st, .Bitmap(move bmp)) {
+        .Some(h) => .Ok(h)
+        .None => .Err(GP_OUT_OF_MEMORY)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Lifecycle (`GdiplusStartup`, `Shutdown`, `NotificationHook/Unhook`, `Alloc/Free`)
+// ---------------------------------------------------------------------------
+
+/// `GdiplusStartup(token, input, output)`.
+/// Validates `GdiplusVersion == 1` or `2`. When `SuppressBackgroundThread != 0`,
+/// requires a non-null `output` and populates its `NotificationHook` and
+/// `NotificationUnhook` function pointers with the synthetic dispatch thunk VAs.
+pub fn gdip_startup(
+    mut st: GdiplusState,
+    token_va: u64,
+    input_va: u64,
+    output_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return GP_GENERIC_ERROR }
+    if token_va == 0 || input_va == 0 || !guest_span_ok(token_va, 8)
+        || !guest_span_ok(input_va, GDIPLUS_STARTUP_INPUT_SIZE)
+    {
+        return GP_INVALID_PARAMETER
+    }
+    let _ = guest_wr_u64(token_va, 0)
+    let .Some(version) = guest_rd_u32(input_va) else { return GP_INVALID_PARAMETER }
+    if version != 1 && version != 2 {
+        return GP_UNSUPPORTED_GDIPLUS_VERSION
+    }
+    let suppress_bg = (guest_rd_u32(input_va + 16) ?? 0) != 0
+    if suppress_bg && (output_va == 0 || !guest_span_ok(output_va, GDIPLUS_STARTUP_OUTPUT_SIZE)) {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some(tok) = alloc_handle(mut st, .StartupToken) else {
+        return GP_OUT_OF_MEMORY
+    }
+    if !increment_startup(mut st) {
+        let _ = close_handle(mut st, tok, .StartupToken)
+        return GP_OUT_OF_MEMORY
+    }
+    let _ = guest_wr_u64(token_va, tok)
+    if output_va != 0 && guest_span_ok(output_va, GDIPLUS_STARTUP_OUTPUT_SIZE) {
+        if suppress_bg {
+            let _ = guest_wr_u64(output_va, st.dispatch_base + EXPORT_IDX_NOTIFICATION_HOOK * DISPATCH_STRIDE)
+            let _ = guest_wr_u64(output_va + 8, st.dispatch_base + EXPORT_IDX_NOTIFICATION_UNHOOK * DISPATCH_STRIDE)
+        } else {
+            let _ = guest_wr_u64(output_va, 0)
+            let _ = guest_wr_u64(output_va + 8, 0)
+        }
+    }
+    GP_OK
+}
+
+/// `GdiplusShutdown(token)`. Ignores invalid, null, or already-shut-down tokens.
+pub fn gdip_shutdown(mut st: GdiplusState, token: u64) {
+    if close_handle(mut st, token, .StartupToken).is_some() {
+        decrement_startup(mut st)
+    }
+}
+
+/// `GdiplusNotificationHook(token)`.
+pub fn gdip_notification_hook(
+    mut st: GdiplusState,
+    token_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if token_va == 0 || !guest_span_ok(token_va, 8) { return GP_INVALID_PARAMETER }
+    let .Some(tok) = alloc_handle(mut st, .NotificationHook) else {
+        let _ = guest_wr_u64(token_va, 0)
+        return GP_OUT_OF_MEMORY
+    }
+    let _ = guest_wr_u64(token_va, tok)
+    GP_OK
+}
+
+/// `GdiplusNotificationUnhook(token)`.
+pub fn gdip_notification_unhook(mut st: GdiplusState, token: u64) {
+    let _ = close_handle(mut st, token, .NotificationHook)
+}
+
+/// `GdipAlloc(size)`. Allocates from the lazy `GuestHeap` (returns `0` on failure).
+pub fn gdip_alloc(mut st: GdiplusState, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    heap_alloc_zeroed(mut st, size) ?? 0
+}
+
+/// `GdipFree(ptr)`. Frees a pointer returned by `GdipAlloc` (null is a no-op).
+pub fn gdip_free(mut st: GdiplusState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    heap_free_ptr(mut st, ptr)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Images & Bitmaps
+// ---------------------------------------------------------------------------
+
+priv fn default_graphics_obj(target_bitmap: u64, dpi_x: f32, dpi_y: f32) -> GraphicsObj {
+    GraphicsObj {
+        target_bitmap
+        dpi_x
+        dpi_y
+        smoothing_mode: SMOOTHING_MODE_DEFAULT
+        interpolation_mode: INTERPOLATION_MODE_DEFAULT
+        compositing_mode: COMPOSITING_MODE_SOURCE_OVER
+        compositing_quality: COMPOSITING_QUALITY_DEFAULT
+        pixel_offset_mode: PIXEL_OFFSET_MODE_DEFAULT
+        text_rendering_hint: TEXT_RENDERING_HINT_SYSTEM_DEFAULT
+        page_unit: UNIT_DISPLAY
+        page_scale: 1.0
+        clip: .None
+        world_transform: GpMatrix.identity()
+        saved_states: Vec.new()
+        next_state_id: 1
+    }
+}
+
+priv fn new_blank_bitmap(
+    w: u32,
+    h: u32,
+    fmt: SupportedPixelFormat,
+    dpi_x: f32,
+    dpi_y: f32,
+) -> Option<BitmapObj> {
+    let total = checked_bitmap_bytes(w.to_u64(), h.to_u64(), 4)?
+    let pixels = Vec.zeroed_u8(total)
+    if fmt is .Rgb24 | .Rgb32 {
+        let count = w.to_u64() * h.to_u64()
+        for i in 0u64..count {
+            pixels[i * 4 + 3] = 255u8
+        }
+    }
+    .Some(BitmapObj {
+        width: w
+        height: h
+        format: fmt
+        raw_format: IMAGE_FORMAT_MEMORY_BMP
+        dpi_x
+        dpi_y
+        has_real_dpi: false
+        pixels: move pixels
+        active_lock: .None
+    })
+}
+
+/// `GdipCreateBitmapFromScan0(width, height, stride, format, scan0, bitmap)`.
+/// Note: when `scan0 != NULL`, pixel data is copied into the host-owned backing
+/// buffer (the bitmap does not retain a raw pointer into guest memory).
+pub fn gdip_create_bitmap_from_scan0(
+    mut st: GdiplusState,
+    width: i32,
+    height: i32,
+    stride: i32,
+    format_raw: i32,
+    scan0: u64,
+    out_bitmap_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_bitmap_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_bitmap_va == 0 || !guest_span_ok(out_bitmap_va, 8) { return GP_INVALID_PARAMETER }
+    if width <= 0 || height <= 0 { return GP_INVALID_PARAMETER }
+    let .Some(fmt) = SupportedPixelFormat.from_raw(format_raw) else { return GP_INVALID_PARAMETER }
+    let w_u64 = width.to_i64().to_u64()
+    let h_u64 = height.to_i64().to_u64()
+    let bpp = fmt.bytes_per_pixel()
+    let .Some(_) = checked_bitmap_bytes(w_u64, h_u64, bpp) else { return GP_OUT_OF_MEMORY }
+    let .Some(_) = checked_bitmap_bytes(w_u64, h_u64, 4) else { return GP_OUT_OF_MEMORY }
+    let row_bytes = w_u64 * bpp
+    if scan0 != 0 {
+        if validate_strided_guest_span(scan0, stride, h_u64, row_bytes).is_none() {
+            return GP_INVALID_PARAMETER
+        }
+    }
+    let .Some(bmp) = new_blank_bitmap(w_u64.to_u32(), h_u64.to_u32(), fmt, DEFAULT_DPI, DEFAULT_DPI) else {
+        return GP_OUT_OF_MEMORY
+    }
+    if scan0 != 0 {
+        let row_buf = Vec.zeroed_u8(row_bytes)
+        for y in 0u64..h_u64 {
+            let rva = strided_row_va(scan0, stride, y)
+            if !guest_rd_bytes_into(rva, mut row_buf.view_of_mut()) {
+                return GP_INVALID_PARAMETER
+            }
+            import_row(mut bmp, 0, y.to_u32(), w_u64.to_u32(), fmt, row_buf.view_of())
+        }
+    }
+    let .Some(h) = alloc_handle(mut st, .Bitmap(move bmp)) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_bitmap_va, h)
+    GP_OK
+}
+
+/// `GdipCreateBitmapFromGraphics(width, height, target, bitmap)`.
+pub fn gdip_create_bitmap_from_graphics(
+    mut st: GdiplusState,
+    width: i32,
+    height: i32,
+    target_graphics: u64,
+    out_bitmap_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_bitmap_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_bitmap_va == 0 || !guest_span_ok(out_bitmap_va, 8) { return GP_INVALID_PARAMETER }
+    if width <= 0 || height <= 0 { return GP_INVALID_PARAMETER }
+    let .Some((g_idx, g)) = take_graphics(mut st, target_graphics) else { return GP_INVALID_PARAMETER }
+    let dpi_x = g.dpi_x
+    let dpi_y = g.dpi_y
+    put_graphics(mut st, g_idx, move g)
+    let w_u64 = width.to_i64().to_u64()
+    let h_u64 = height.to_i64().to_u64()
+    let .Some(bmp) = new_blank_bitmap(w_u64.to_u32(), h_u64.to_u32(), .Pargb32, dpi_x, dpi_y) else {
+        return GP_OUT_OF_MEMORY
+    }
+    let .Some(h) = alloc_handle(mut st, .Bitmap(move bmp)) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_bitmap_va, h)
+    GP_OK
+}
+
+/// `GdipCreateBitmapFromFile` / `GdipLoadImageFromFile` (and `*ICM` variants).
+/// Resolves `filename` strictly through `st.vfs` + `read_regular_bounded_nofollow`
+/// and fails closed with `GP_FILE_NOT_FOUND` when no `Vfs` is configured.
+pub fn gdip_load_image_from_file(
+    mut st: GdiplusState,
+    filename_va: u64,
+    out_image_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    guest_zero_out_ptr(out_image_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_image_va == 0 || !guest_span_ok(out_image_va, 8) { return GP_INVALID_PARAMETER }
+    let .Some(path) = guest_rd_wstr_z(filename_va, MAX_WSTR_UNITS) else { return GP_INVALID_PARAMETER }
+    let bytes = match read_vfs_file_gp(st, path) {
+        .Ok(b) => move b
+        .Err(code) => return code
+    }
+    let bmp = match decode_bmp(bytes.view_of()) {
+        .Ok(b) => move b
+        .Err(code) => return code
+    }
+    let .Some(h) = alloc_handle(mut st, .Bitmap(move bmp)) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_image_va, h)
+    GP_OK
+}
+
+/// `GdipCreateBitmapFromStream` / `GdipLoadImageFromStream` (honest `NotImplemented`).
+pub fn gdip_load_image_from_stream(
+    st: GdiplusState,
+    stream_va: u64,
+    out_image_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_image_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if stream_va == 0 || out_image_va == 0 { return GP_INVALID_PARAMETER }
+    GP_NOT_IMPLEMENTED
+}
+
+/// `GdipCloneImage(image, cloneImage)`.
+pub fn gdip_clone_image(
+    mut st: GdiplusState,
+    image_h: u64,
+    out_clone_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_clone_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_clone_va == 0 || !guest_span_ok(out_clone_va, 8) { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
+    let copy = BitmapObj {
+        width: bmp.width
+        height: bmp.height
+        format: bmp.format
+        raw_format: bmp.raw_format
+        dpi_x: bmp.dpi_x
+        dpi_y: bmp.dpi_y
+        has_real_dpi: bmp.has_real_dpi
+        pixels: bmp.pixels.clone()
+        active_lock: .None
+    }
+    put_bitmap(mut st, idx, move bmp)
+    let .Some(h) = alloc_handle(mut st, .Bitmap(move copy)) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_clone_va, h)
+    GP_OK
+}
+
+/// `GdipCloneBitmapAreaI(x, y, width, height, format, srcBitmap, dstBitmap)`.
+pub fn gdip_clone_bitmap_area_i(
+    mut st: GdiplusState,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    format_raw: i32,
+    src_h: u64,
+    out_dst_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_dst_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_dst_va == 0 || !guest_span_ok(out_dst_va, 8) { return GP_INVALID_PARAMETER }
+    if x < 0 || y < 0 || width <= 0 || height <= 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, src)) = take_bitmap(mut st, src_h) else { return GP_INVALID_PARAMETER }
+    let dst_fmt: SupportedPixelFormat = if format_raw == PIXEL_FORMAT_DONT_CARE {
+        src.format
+    } else {
+        match SupportedPixelFormat.from_raw(format_raw) {
+            .Some(f) => f
+            .None => {
+                put_bitmap(mut st, idx, move src)
+                return GP_INVALID_PARAMETER
+            }
+        }
+    }
+    let x_end = x.to_i64() + width.to_i64()
+    let y_end = y.to_i64() + height.to_i64()
+    if x_end > src.width.to_i64() || y_end > src.height.to_i64() {
+        put_bitmap(mut st, idx, move src)
+        return GP_INVALID_PARAMETER
+    }
+    let uw = width.to_i64().to_u32()
+    let uh = height.to_i64().to_u32()
+    let ux = x.to_i64().to_u32()
+    let uy = y.to_i64().to_u32()
+    let .Some(dst) = new_blank_bitmap(uw, uh, dst_fmt, src.dpi_x, src.dpi_y) else {
+        put_bitmap(mut st, idx, move src)
+        return GP_OUT_OF_MEMORY
+    }
+    let row_buf = Vec.zeroed_u8(uw.to_u64() * dst_fmt.bytes_per_pixel())
+    for ry in 0u32..uh {
+        export_row(src, ux, uy + ry, uw, dst_fmt, mut row_buf.view_of_mut())
+        import_row(mut dst, 0, ry, uw, dst_fmt, row_buf.view_of())
+    }
+    put_bitmap(mut st, idx, move src)
+    let .Some(h) = alloc_handle(mut st, .Bitmap(move dst)) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_dst_va, h)
+    GP_OK
+}
+
+/// `GdipCloneBitmapArea(x, y, width, height, format, srcBitmap, dstBitmap)`.
+pub fn gdip_clone_bitmap_area(
+    mut st: GdiplusState,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    format_raw: i32,
+    src_h: u64,
+    out_dst_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) {
+        guest_zero_out_ptr(out_dst_va)
+        return GP_GDIPLUS_NOT_INITIALIZED
+    }
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y)
+        || !std.f32.is_finite(width) || !std.f32.is_finite(height)
+    {
+        guest_zero_out_ptr(out_dst_va)
+        return GP_INVALID_PARAMETER
+    }
+    gdip_clone_bitmap_area_i(
+        mut st,
+        clamp_f64_to_i64(x.to_f64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32(),
+        clamp_f64_to_i64(y.to_f64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32(),
+        clamp_f64_to_i64(width.to_f64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32(),
+        clamp_f64_to_i64(height.to_f64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32(),
+        format_raw,
+        src_h,
+        out_dst_va,
+    )
+}
+
+/// `GdipDisposeImage(image)`. Releases any active heap-owned `LockBits` buffer.
+pub fn gdip_dispose_image(mut st: GdiplusState, image_h: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(obj) = close_handle(mut st, image_h, .Bitmap) else { return GP_INVALID_PARAMETER }
+    if obj is .Bitmap(bmp) {
+        if bmp.active_lock is .Some(lk) && lk.owns_heap_buf {
+            heap_free_ptr(mut st, lk.buf_va)
+        }
+    }
+    GP_OK
+}
+
+/// `GdipGetImageType(image, type)`.
+pub fn gdip_get_image_type(st: GdiplusState, image_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || resolve_slot(st, image_h, .Bitmap).is_none() { return GP_INVALID_PARAMETER }
+    if guest_wr_u32(out_va, IMAGE_TYPE_BITMAP) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+/// `GdipGetImageWidth(image, width)`.
+pub fn gdip_get_image_width(mut st: GdiplusState, image_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
+    let w = bmp.width
+    put_bitmap(mut st, idx, move bmp)
+    if guest_wr_u32(out_va, w) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+/// `GdipGetImageHeight(image, height)`.
+pub fn gdip_get_image_height(mut st: GdiplusState, image_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
+    let h = bmp.height
+    put_bitmap(mut st, idx, move bmp)
+    if guest_wr_u32(out_va, h) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+/// `GdipGetImageDimension(image, width, height)`.
+pub fn gdip_get_image_dimension(
+    mut st: GdiplusState,
+    image_h: u64,
+    out_w_va: u64,
+    out_h_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_w_va == 0 || out_h_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
+    let w = bmp.width.to_f32()
+    let h = bmp.height.to_f32()
+    put_bitmap(mut st, idx, move bmp)
+    if guest_wr_f32(out_w_va, w) && guest_wr_f32(out_h_va, h) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+/// `GdipGetImagePixelFormat(image, format)`.
+pub fn gdip_get_image_pixel_format(mut st: GdiplusState, image_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
+    let raw = bmp.format.to_raw()
+    put_bitmap(mut st, idx, move bmp)
+    if guest_wr_i32(out_va, raw) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+/// `GdipGetImageHorizontalResolution(image, resolution)`.
+pub fn gdip_get_image_hres(mut st: GdiplusState, image_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
+    let d = bmp.dpi_x
+    put_bitmap(mut st, idx, move bmp)
+    if guest_wr_f32(out_va, d) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+/// `GdipGetImageVerticalResolution(image, resolution)`.
+pub fn gdip_get_image_vres(mut st: GdiplusState, image_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
+    let d = bmp.dpi_y
+    put_bitmap(mut st, idx, move bmp)
+    if guest_wr_f32(out_va, d) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+/// `GdipBitmapSetResolution(bitmap, xdpi, ydpi)`.
+pub fn gdip_bitmap_set_resolution(mut st: GdiplusState, image_h: u64, xdpi: f32, ydpi: f32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !std.f32.is_finite(xdpi) || !std.f32.is_finite(ydpi) || xdpi <= 0.0 || ydpi <= 0.0 {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
+    bmp.dpi_x = xdpi
+    bmp.dpi_y = ydpi
+    bmp.has_real_dpi = true
+    put_bitmap(mut st, idx, move bmp)
+    GP_OK
+}
+
+/// `GdipGetImageFlags(image, flags)`.
+pub fn gdip_get_image_flags(mut st: GdiplusState, image_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
+    let flags = IMAGE_FLAGS_COLOR_SPACE_RGB | IMAGE_FLAGS_HAS_REAL_PIXEL_SIZE
+    if bmp.format.has_alpha() {
+        flags |= IMAGE_FLAGS_HAS_ALPHA
+    }
+    if bmp.has_real_dpi {
+        flags |= IMAGE_FLAGS_HAS_REAL_DPI
+    }
+    put_bitmap(mut st, idx, move bmp)
+    if guest_wr_u32(out_va, flags) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+/// `GdipGetImageRawFormat(image, format)`.
+pub fn gdip_get_image_raw_format(mut st: GdiplusState, image_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
+    let rf = bmp.raw_format
+    put_bitmap(mut st, idx, move bmp)
+    if guest_wr_guid(out_va, rf) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+/// `GdipGetImageBounds(image, srcRect, srcUnit)`.
+pub fn gdip_get_image_bounds(
+    mut st: GdiplusState,
+    image_h: u64,
+    out_rect_va: u64,
+    out_unit_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_rect_va == 0 || out_unit_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
+    let r = GpRectF { x: 0.0, y: 0.0, width: bmp.width.to_f32(), height: bmp.height.to_f32() }
+    put_bitmap(mut st, idx, move bmp)
+    if guest_wr_rect_f(out_rect_va, r) && guest_wr_u32(out_unit_va, UNIT_PIXEL) {
+        GP_OK
+    } else {
+        GP_INVALID_PARAMETER
+    }
+}
+
+/// `GdipBitmapGetPixel(bitmap, x, y, color)`.
+pub fn gdip_bitmap_get_pixel(
+    mut st: GdiplusState,
+    bmp_h: u64,
+    x: i32,
+    y: i32,
+    out_color_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_color_va == 0 || x < 0 || y < 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, bmp_h) else { return GP_INVALID_PARAMETER }
+    if x.to_i64() >= bmp.width.to_i64() || y.to_i64() >= bmp.height.to_i64() {
+        put_bitmap(mut st, idx, move bmp)
+        return GP_INVALID_PARAMETER
+    }
+    let argb = bmp_get_pixel_argb(bmp, x.to_i64().to_u32(), y.to_i64().to_u32())
+    put_bitmap(mut st, idx, move bmp)
+    if guest_wr_u32(out_color_va, argb) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+/// `GdipBitmapSetPixel(bitmap, x, y, color)`.
+pub fn gdip_bitmap_set_pixel(mut st: GdiplusState, bmp_h: u64, x: i32, y: i32, color: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if x < 0 || y < 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, bmp_h) else { return GP_INVALID_PARAMETER }
+    if x.to_i64() >= bmp.width.to_i64() || y.to_i64() >= bmp.height.to_i64() {
+        put_bitmap(mut st, idx, move bmp)
+        return GP_INVALID_PARAMETER
+    }
+    bmp_set_pixel_argb(mut bmp, x.to_i64().to_u32(), y.to_i64().to_u32(), color)
+    put_bitmap(mut st, idx, move bmp)
+    GP_OK
+}
+
+/// `GdipBitmapLockBits(bitmap, rect, flags, format, lockedBitmapData)`.
+pub fn gdip_bitmap_lock_bits(
+    mut st: GdiplusState,
+    bmp_h: u64,
+    rect_va: u64,
+    flags: u32,
+    format_raw: i32,
+    locked_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if locked_va == 0 || !guest_span_ok(locked_va, BITMAP_DATA_SIZE) { return GP_INVALID_PARAMETER }
+    let valid_mask = IMAGE_LOCK_MODE_READ | IMAGE_LOCK_MODE_WRITE | IMAGE_LOCK_MODE_USER_INPUT_BUF
+    if (flags & valid_mask) != flags || (flags & (IMAGE_LOCK_MODE_READ | IMAGE_LOCK_MODE_WRITE)) == 0 {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some(ext_fmt) = SupportedPixelFormat.from_raw(format_raw) else { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, bmp_h) else { return GP_INVALID_PARAMETER }
+    if bmp.active_lock.is_some() {
+        put_bitmap(mut st, idx, move bmp)
+        return GP_OBJECT_BUSY
+    }
+    let (rx, ry, rw, rh): (u32, u32, u32, u32) = if rect_va == 0 {
+        (0, 0, bmp.width, bmp.height)
+    } else {
+        let .Some(r) = guest_rd_rect_i(rect_va) else {
+            put_bitmap(mut st, idx, move bmp)
+            return GP_INVALID_PARAMETER
+        }
+        if r.x < 0 || r.y < 0 || r.width <= 0 || r.height <= 0
+            || r.x.to_i64() + r.width.to_i64() > bmp.width.to_i64()
+            || r.y.to_i64() + r.height.to_i64() > bmp.height.to_i64()
+        {
+            put_bitmap(mut st, idx, move bmp)
+            return GP_INVALID_PARAMETER
+        }
+        (r.x.to_i64().to_u32(), r.y.to_i64().to_u32(), r.width.to_i64().to_u32(), r.height.to_i64().to_u32())
+    }
+    let ebpp = ext_fmt.bytes_per_pixel()
+    let row_bytes = rw.to_u64() * ebpp
+    let user_buf = (flags & IMAGE_LOCK_MODE_USER_INPUT_BUF) != 0
+    let (buf_va, stride, owns_heap): (u64, i32, bool) = if user_buf {
+        let u_stride = guest_rd_i32(locked_va + 8) ?? 0
+        let u_scan0 = guest_rd_u64(locked_va + 16) ?? 0
+        if validate_strided_guest_span(u_scan0, u_stride, rh.to_u64(), row_bytes).is_none() {
+            put_bitmap(mut st, idx, move bmp)
+            return GP_INVALID_PARAMETER
+        }
+        (u_scan0, u_stride, false)
+    } else {
+        let .Ok(aligned) = (try port_bytes.align_up_u64(row_bytes, 4)) else {
+            put_bitmap(mut st, idx, move bmp)
+            return GP_OUT_OF_MEMORY
+        }
+        if aligned > std.i32.MAX.to_u64() {
+            put_bitmap(mut st, idx, move bmp)
+            return GP_OUT_OF_MEMORY
+        }
+        let .Ok(total) = (try port_bytes.checked_mul_u64(aligned, rh.to_u64())) else {
+            put_bitmap(mut st, idx, move bmp)
+            return GP_OUT_OF_MEMORY
+        }
+        if total > MAX_IMAGE_BYTES {
+            put_bitmap(mut st, idx, move bmp)
+            return GP_OUT_OF_MEMORY
+        }
+        let .Some(va) = heap_alloc_zeroed(mut st, total) else {
+            put_bitmap(mut st, idx, move bmp)
+            return GP_OUT_OF_MEMORY
+        }
+        (va, aligned.to_i32(), true)
+    }
+    if (flags & IMAGE_LOCK_MODE_READ) != 0 {
+        let row_buf = Vec.zeroed_u8(row_bytes)
+        for y in 0u32..rh {
+            export_row(bmp, rx, ry + y, rw, ext_fmt, mut row_buf.view_of_mut())
+            let rva = strided_row_va(buf_va, stride, y.to_u64())
+            if !guest_wr_bytes(rva, row_buf.view_of()) {
+                if owns_heap { heap_free_ptr(mut st, buf_va) }
+                put_bitmap(mut st, idx, move bmp)
+                return GP_INVALID_PARAMETER
+            }
+        }
+    }
+    let tok = next_lock_token(mut st)
+    let _ = guest_wr_u32(locked_va, rw)
+    let _ = guest_wr_u32(locked_va + 4, rh)
+    let _ = guest_wr_i32(locked_va + 8, stride)
+    let _ = guest_wr_i32(locked_va + 12, ext_fmt.to_raw())
+    let _ = guest_wr_u64(locked_va + 16, buf_va)
+    let _ = guest_wr_u64(locked_va + 24, tok)
+    bmp.active_lock = .Some(BitmapLock {
+        x: rx
+        y: ry
+        width: rw
+        height: rh
+        stride
+        format: ext_fmt
+        flags
+        buf_va
+        owns_heap_buf: owns_heap
+        token: tok
+    })
+    put_bitmap(mut st, idx, move bmp)
+    GP_OK
+}
+
+/// `GdipBitmapUnlockBits(bitmap, lockedBitmapData)`.
+pub fn gdip_bitmap_unlock_bits(
+    mut st: GdiplusState,
+    bmp_h: u64,
+    locked_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if locked_va == 0 || !guest_span_ok(locked_va, BITMAP_DATA_SIZE) { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, bmp_h) else { return GP_INVALID_PARAMETER }
+    let .Some(lk) = bmp.active_lock else {
+        put_bitmap(mut st, idx, move bmp)
+        return GP_WRONG_STATE
+    }
+    let g_scan0 = guest_rd_u64(locked_va + 16) ?? 0
+    let g_tok = guest_rd_u64(locked_va + 24) ?? 0
+    if g_scan0 != lk.buf_va || g_tok != lk.token {
+        put_bitmap(mut st, idx, move bmp)
+        return GP_INVALID_PARAMETER
+    }
+    if (lk.flags & IMAGE_LOCK_MODE_WRITE) != 0 {
+        let row_bytes = lk.width.to_u64() * lk.format.bytes_per_pixel()
+        let row_buf = Vec.zeroed_u8(row_bytes)
+        for y in 0u32..lk.height {
+            let rva = strided_row_va(lk.buf_va, lk.stride, y.to_u64())
+            if guest_rd_bytes_into(rva, mut row_buf.view_of_mut()) {
+                import_row(mut bmp, lk.x, lk.y + y, lk.width, lk.format, row_buf.view_of())
+            }
+        }
+    }
+    bmp.active_lock = .None
+    put_bitmap(mut st, idx, move bmp)
+    if lk.owns_heap_buf {
+        heap_free_ptr(mut st, lk.buf_va)
+    }
+    GP_OK
+}
+
+/// `GdipImageRotateFlip(image, rfType)`.
+pub fn gdip_image_rotate_flip(mut st: GdiplusState, image_h: u64, rf_type: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if rf_type > 7 { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
+    if bmp.active_lock.is_some() {
+        put_bitmap(mut st, idx, move bmp)
+        return GP_OBJECT_BUSY
+    }
+    if rf_type == 0 {
+        put_bitmap(mut st, idx, move bmp)
+        return GP_OK
+    }
+    let rot = rf_type & 3
+    let flip_x = (rf_type & 4) != 0
+    let w = bmp.width.to_u64()
+    let h = bmp.height.to_u64()
+    let (rw, rh): (u64, u64) = if rot == 1 || rot == 3 { (h, w) } else { (w, h) }
+    let dst = Vec.zeroed_u8(rw * rh * 4)
+    for sy in 0u64..h {
+        for sx in 0u64..w {
+            let (rx, ry): (u64, u64) = match rot {
+                0 => (sx, sy)
+                1 => (h - 1 - sy, sx)
+                2 => (w - 1 - sx, h - 1 - sy)
+                _ => (sy, w - 1 - sx)
+            }
+            let dx = if flip_x { rw - 1 - rx } else { rx }
+            let soff = (sy * w + sx) * 4
+            let doff = (ry * rw + dx) * 4
+            dst[doff] = bmp.pixels[soff]
+            dst[doff + 1] = bmp.pixels[soff + 1]
+            dst[doff + 2] = bmp.pixels[soff + 2]
+            dst[doff + 3] = bmp.pixels[soff + 3]
+        }
+    }
+    bmp.width = rw.to_u32()
+    bmp.height = rh.to_u32()
+    bmp.pixels = move dst
+    put_bitmap(mut st, idx, move bmp)
+    GP_OK
+}
+
+priv fn bmp_decoder_info_total_size() -> u64 {
+    let s_name = (win32_rt_base.utf16_code_unit_len(BMP_CODEC_NAME) + 1) * 2
+    let s_desc = (win32_rt_base.utf16_code_unit_len(BMP_CODEC_DESC) + 1) * 2
+    let s_ext = (win32_rt_base.utf16_code_unit_len(BMP_CODEC_EXT) + 1) * 2
+    let s_mime = (win32_rt_base.utf16_code_unit_len(BMP_CODEC_MIME) + 1) * 2
+    IMAGE_CODEC_INFO_SIZE + s_name + s_desc + s_ext + s_mime + 4
+}
+
+/// `GdipGetImageEncodersSize(numEncoders, size)`. Reports `0` encoders honestly
+/// because `GdipSaveImageToFile` / `GdipSaveImageToStream` return `NotImplemented`.
+pub fn gdip_get_image_encoders_size(
+    st: GdiplusState,
+    out_num_va: u64,
+    out_size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_num_va == 0 || out_size_va == 0 { return GP_INVALID_PARAMETER }
+    if guest_wr_u32(out_num_va, 0) && guest_wr_u32(out_size_va, 0) {
+        GP_OK
+    } else {
+        GP_INVALID_PARAMETER
+    }
+}
+
+/// `GdipGetImageEncoders(numEncoders, size, encoders)`.
+pub fn gdip_get_image_encoders(
+    st: GdiplusState,
+    num_encoders: u32,
+    size: u32,
+    _encoders_va: u64,
+) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if num_encoders == 0 && size == 0 { return GP_OK }
+    GP_INVALID_PARAMETER
+}
+
+/// `GdipGetImageDecodersSize(numDecoders, size)`. Reports the single built-in BMP decoder.
+pub fn gdip_get_image_decoders_size(
+    st: GdiplusState,
+    out_num_va: u64,
+    out_size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_num_va == 0 || out_size_va == 0 { return GP_INVALID_PARAMETER }
+    let sz = bmp_decoder_info_total_size().to_u32()
+    if guest_wr_u32(out_num_va, 1u32) && guest_wr_u32(out_size_va, sz) {
+        GP_OK
+    } else {
+        GP_INVALID_PARAMETER
+    }
+}
+
+/// `GdipGetImageDecoders(numDecoders, size, decoders)`.
+/// Writes one Win64 `ImageCodecInfo` (104 B) followed by its packed UTF-16LE
+/// strings and `"BM"` signature pattern/mask inside the caller buffer.
+pub fn gdip_get_image_decoders(
+    st: GdiplusState,
+    num_decoders: u32,
+    size: u32,
+    decoders_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let needed = bmp_decoder_info_total_size()
+    if decoders_va == 0 { return GP_INVALID_PARAMETER }
+    if num_decoders != 1 || size.to_u64() < needed { return GP_INSUFFICIENT_BUFFER }
+    if !guest_span_ok(decoders_va, needed) { return GP_INVALID_PARAMETER }
+
+    let name_b = win32_rt_base.utf8_to_utf16le_z(BMP_CODEC_NAME)
+    let desc_b = win32_rt_base.utf8_to_utf16le_z(BMP_CODEC_DESC)
+    let ext_b = win32_rt_base.utf8_to_utf16le_z(BMP_CODEC_EXT)
+    let mime_b = win32_rt_base.utf8_to_utf16le_z(BMP_CODEC_MIME)
+
+    let cur = decoders_va + IMAGE_CODEC_INFO_SIZE
+    let name_va = cur
+    let _ = guest_wr_bytes(name_va, name_b.view_of())
+    cur += name_b.len()
+    let desc_va = cur
+    let _ = guest_wr_bytes(desc_va, desc_b.view_of())
+    cur += desc_b.len()
+    let ext_va = cur
+    let _ = guest_wr_bytes(ext_va, ext_b.view_of())
+    cur += ext_b.len()
+    let mime_va = cur
+    let _ = guest_wr_bytes(mime_va, mime_b.view_of())
+    cur += mime_b.len()
+    let sig_pat_va = cur
+    let pat: [u8; 2] = ['B', 'M']
+    let _ = guest_wr_bytes(sig_pat_va, pat)
+    cur += 2
+    let sig_mask_va = cur
+    let mask: [u8; 2] = [0xFFu8, 0xFFu8]
+    let _ = guest_wr_bytes(sig_mask_va, mask)
+
+    let _ = guest_wr_guid(decoders_va, CLSID_BMP_CODEC)
+    let _ = guest_wr_guid(decoders_va + 16, IMAGE_FORMAT_BMP)
+    let _ = guest_wr_u64(decoders_va + 32, name_va)
+    let _ = guest_wr_u64(decoders_va + 40, 0)
+    let _ = guest_wr_u64(decoders_va + 48, desc_va)
+    let _ = guest_wr_u64(decoders_va + 56, ext_va)
+    let _ = guest_wr_u64(decoders_va + 64, mime_va)
+    let flags = IMAGE_CODEC_FLAGS_DECODER | IMAGE_CODEC_FLAGS_SUPPORT_BITMAP | IMAGE_CODEC_FLAGS_BUILTIN
+    let _ = guest_wr_u32(decoders_va + 72, flags)
+    let _ = guest_wr_u32(decoders_va + 76, 1u32)
+    let _ = guest_wr_u32(decoders_va + 80, 1u32)
+    let _ = guest_wr_u32(decoders_va + 84, 2u32)
+    let _ = guest_wr_u64(decoders_va + 88, sig_pat_va)
+    let _ = guest_wr_u64(decoders_va + 96, sig_mask_va)
+    GP_OK
+}
+
+/// `GdipSaveImageToFile` (honest `GP_NOT_IMPLEMENTED`).
+pub fn gdip_save_image_to_file(
+    st: GdiplusState,
+    image_h: u64,
+    filename_va: u64,
+    clsid_va: u64,
+    _params_va: u64,
+) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if filename_va == 0 || clsid_va == 0 || resolve_slot(st, image_h, .Bitmap).is_none() {
+        return GP_INVALID_PARAMETER
+    }
+    GP_NOT_IMPLEMENTED
+}
+
+/// `GdipSaveImageToStream` (honest `GP_NOT_IMPLEMENTED`).
+pub fn gdip_save_image_to_stream(
+    st: GdiplusState,
+    image_h: u64,
+    stream_va: u64,
+    clsid_va: u64,
+    _params_va: u64,
+) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if stream_va == 0 || clsid_va == 0 || resolve_slot(st, image_h, .Bitmap).is_none() {
+        return GP_INVALID_PARAMETER
+    }
+    GP_NOT_IMPLEMENTED
+}
+
+/// `GdipImageGetFrameDimensionsCount(image, count)`.
+pub fn gdip_image_get_frame_dim_count(st: GdiplusState, image_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || resolve_slot(st, image_h, .Bitmap).is_none() { return GP_INVALID_PARAMETER }
+    if guest_wr_u32(out_va, 1u32) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+/// `GdipImageGetFrameDimensionsList(image, dimensionIDs, count)`.
+pub fn gdip_image_get_frame_dim_list(
+    st: GdiplusState,
+    image_h: u64,
+    out_ids_va: u64,
+    count: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_ids_va == 0 || count == 0 || resolve_slot(st, image_h, .Bitmap).is_none() {
+        return GP_INVALID_PARAMETER
+    }
+    if guest_wr_guid(out_ids_va, FRAME_DIMENSION_PAGE) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+/// `GdipImageGetFrameCount(image, dimensionID, count)`.
+pub fn gdip_image_get_frame_count(
+    st: GdiplusState,
+    image_h: u64,
+    dim_va: u64,
+    out_count_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if dim_va == 0 || out_count_va == 0 || resolve_slot(st, image_h, .Bitmap).is_none() {
+        return GP_INVALID_PARAMETER
+    }
+    if guest_wr_u32(out_count_va, 1u32) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+/// `GdipImageSelectActiveFrame(image, dimensionID, frameIndex)`.
+pub fn gdip_image_select_active_frame(st: GdiplusState, image_h: u64, dim_va: u64, frame_idx: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if dim_va == 0 || frame_idx != 0 || resolve_slot(st, image_h, .Bitmap).is_none() {
+        return GP_INVALID_PARAMETER
+    }
+    GP_OK
+}
+
+/// `GdipGetImagePaletteSize(image, size)`. True-color bitmaps report empty palette (`8` B header).
+pub fn gdip_get_image_palette_size(st: GdiplusState, image_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || resolve_slot(st, image_h, .Bitmap).is_none() { return GP_INVALID_PARAMETER }
+    if guest_wr_i32(out_va, 8) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+/// `GdipGetImagePalette(image, palette, size)`.
+pub fn gdip_get_image_palette(
+    st: GdiplusState,
+    image_h: u64,
+    out_va: u64,
+    size: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || resolve_slot(st, image_h, .Bitmap).is_none() { return GP_INVALID_PARAMETER }
+    if size < 8 { return GP_INSUFFICIENT_BUFFER }
+    if guest_wr_u32(out_va, 0) && guest_wr_u32(out_va + 4, 0) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+/// `GdipImageForceValidation(image)`.
+pub fn gdip_image_force_validation(st: GdiplusState, image_h: u64) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if resolve_slot(st, image_h, .Bitmap).is_none() { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+/// `GdipCreateImageAttributes(imageattr)`.
+pub fn gdip_create_image_attributes(mut st: GdiplusState, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
+    let .Some(h) = alloc_handle(mut st, .ImageAttributes(ImageAttributesObj { wrap_mode: 0 })) else {
+        return GP_OUT_OF_MEMORY
+    }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+/// `GdipDisposeImageAttributes(imageattr)`.
+pub fn gdip_dispose_image_attributes(mut st: GdiplusState, attr_h: u64) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if close_handle(mut st, attr_h, .ImageAttributes).is_none() { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+/// `GdipCloneImageAttributes(imageattr, cloneImageattr)`.
+pub fn gdip_clone_image_attributes(
+    mut st: GdiplusState,
+    attr_h: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
+    let .Some((idx, obj)) = take_obj(mut st, attr_h, .ImageAttributes) else { return GP_INVALID_PARAMETER }
+    let wm = match obj {
+        .ImageAttributes(ia) => ia.wrap_mode
+        _ => 0u32
+    }
+    put_obj(mut st, idx, move obj)
+    let .Some(h) = alloc_handle(mut st, .ImageAttributes(ImageAttributesObj { wrap_mode: wm })) else {
+        return GP_OUT_OF_MEMORY
+    }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+// ---------------------------------------------------------------------------
+// 3. Graphics lifecycle, state, clip, save/restore, world transform
+// ---------------------------------------------------------------------------
+
+/// `GdipCreateFromHDC(hdc, graphics)`. Creates a headless graphics context (96 DPI).
+pub fn gdip_create_from_hdc(
+    mut st: GdiplusState,
+    hdc: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if hdc == 0 || out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
+    let .Some(h) = alloc_handle(mut st, .Graphics(default_graphics_obj(0, DEFAULT_DPI, DEFAULT_DPI))) else {
+        return GP_OUT_OF_MEMORY
+    }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+/// `GdipCreateFromHWND(hwnd, graphics)`. `hwnd == 0` is permitted (desktop surface).
+pub fn gdip_create_from_hwnd(
+    mut st: GdiplusState,
+    _hwnd: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
+    let .Some(h) = alloc_handle(mut st, .Graphics(default_graphics_obj(0, DEFAULT_DPI, DEFAULT_DPI))) else {
+        return GP_OUT_OF_MEMORY
+    }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+/// `GdipGetImageGraphicsContext(image, graphics)`.
+pub fn gdip_get_image_graphics_context(
+    mut st: GdiplusState,
+    image_h: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
+    if bmp.active_lock.is_some() {
+        put_bitmap(mut st, idx, move bmp)
+        return GP_OBJECT_BUSY
+    }
+    let dpi_x = bmp.dpi_x
+    let dpi_y = bmp.dpi_y
+    put_bitmap(mut st, idx, move bmp)
+    let .Some(h) = alloc_handle(mut st, .Graphics(default_graphics_obj(image_h, dpi_x, dpi_y))) else {
+        return GP_OUT_OF_MEMORY
+    }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+/// `GdipDeleteGraphics(graphics)`.
+pub fn gdip_delete_graphics(mut st: GdiplusState, g_h: u64) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if close_handle(mut st, g_h, .Graphics).is_none() { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+/// `GdipFlush(graphics, intention)`.
+pub fn gdip_flush(st: GdiplusState, g_h: u64, intention: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if (intention != FLUSH_INTENTION_FLUSH && intention != FLUSH_INTENTION_SYNC)
+        || resolve_slot(st, g_h, .Graphics).is_none()
+    {
+        return GP_INVALID_PARAMETER
+    }
+    GP_OK
+}
+
+/// `GdipGraphicsClear(graphics, color)`.
+/// Overwrites all pixels inside the active clip rect directly (no alpha blend).
+pub fn gdip_graphics_clear(mut st: GdiplusState, g_h: u64, color: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((g_idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let target = g.target_bitmap
+    let clip = g.clip
+    put_graphics(mut st, g_idx, move g)
+    if target == 0 { return GP_OK }
+    let .Some((b_idx, bmp)) = take_bitmap(mut st, target) else { return GP_INVALID_PARAMETER }
+    let (x0, y0, x1, y1) = clip_bounds_px(bmp.width, bmp.height, clip)
+    for py in y0..y1 {
+        for px in x0..x1 {
+            bmp_set_pixel_argb(mut bmp, px, py, color)
+        }
+    }
+    put_bitmap(mut st, b_idx, move bmp)
+    GP_OK
+}
+
+pub fn gdip_set_smoothing_mode(mut st: GdiplusState, g_h: u64, mode: i32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if mode < SMOOTHING_MODE_DEFAULT || mode > SMOOTHING_MODE_ANTI_ALIAS_8X8 { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    g.smoothing_mode = mode
+    put_graphics(mut st, idx, move g)
+    GP_OK
+}
+
+pub fn gdip_get_smoothing_mode(mut st: GdiplusState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let v = g.smoothing_mode
+    put_graphics(mut st, idx, move g)
+    if guest_wr_i32(out_va, v) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_set_interpolation_mode(mut st: GdiplusState, g_h: u64, mode: i32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if mode < INTERPOLATION_MODE_DEFAULT || mode > INTERPOLATION_MODE_HIGH_QUALITY_BICUBIC {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    g.interpolation_mode = mode
+    put_graphics(mut st, idx, move g)
+    GP_OK
+}
+
+pub fn gdip_get_interpolation_mode(mut st: GdiplusState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let v = g.interpolation_mode
+    put_graphics(mut st, idx, move g)
+    if guest_wr_i32(out_va, v) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_set_compositing_mode(mut st: GdiplusState, g_h: u64, mode: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if mode != COMPOSITING_MODE_SOURCE_OVER && mode != COMPOSITING_MODE_SOURCE_COPY {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    g.compositing_mode = mode
+    put_graphics(mut st, idx, move g)
+    GP_OK
+}
+
+pub fn gdip_get_compositing_mode(mut st: GdiplusState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let v = g.compositing_mode
+    put_graphics(mut st, idx, move g)
+    if guest_wr_u32(out_va, v) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_set_compositing_quality(mut st: GdiplusState, g_h: u64, q: i32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if q < COMPOSITING_QUALITY_DEFAULT || q > COMPOSITING_QUALITY_ASSUME_LINEAR {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    g.compositing_quality = q
+    put_graphics(mut st, idx, move g)
+    GP_OK
+}
+
+pub fn gdip_get_compositing_quality(mut st: GdiplusState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let v = g.compositing_quality
+    put_graphics(mut st, idx, move g)
+    if guest_wr_i32(out_va, v) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_set_pixel_offset_mode(mut st: GdiplusState, g_h: u64, mode: i32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if mode < PIXEL_OFFSET_MODE_DEFAULT || mode > PIXEL_OFFSET_MODE_HALF { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    g.pixel_offset_mode = mode
+    put_graphics(mut st, idx, move g)
+    GP_OK
+}
+
+pub fn gdip_get_pixel_offset_mode(mut st: GdiplusState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let v = g.pixel_offset_mode
+    put_graphics(mut st, idx, move g)
+    if guest_wr_i32(out_va, v) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_set_text_rendering_hint(mut st: GdiplusState, g_h: u64, hint: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if hint > TEXT_RENDERING_HINT_CLEAR_TYPE_GRID_FIT { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    g.text_rendering_hint = hint
+    put_graphics(mut st, idx, move g)
+    GP_OK
+}
+
+pub fn gdip_get_text_rendering_hint(mut st: GdiplusState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let v = g.text_rendering_hint
+    put_graphics(mut st, idx, move g)
+    if guest_wr_u32(out_va, v) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_set_page_unit(mut st: GdiplusState, g_h: u64, unit: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !is_valid_page_unit(unit) { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    g.page_unit = unit
+    put_graphics(mut st, idx, move g)
+    GP_OK
+}
+
+pub fn gdip_get_page_unit(mut st: GdiplusState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let v = g.page_unit
+    put_graphics(mut st, idx, move g)
+    if guest_wr_u32(out_va, v) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_set_page_scale(mut st: GdiplusState, g_h: u64, scale: f32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !std.f32.is_finite(scale) || scale <= 0.0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    g.page_scale = scale
+    put_graphics(mut st, idx, move g)
+    GP_OK
+}
+
+pub fn gdip_get_page_scale(mut st: GdiplusState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let v = g.page_scale
+    put_graphics(mut st, idx, move g)
+    if guest_wr_f32(out_va, v) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_get_dpi_x(mut st: GdiplusState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let v = g.dpi_x
+    put_graphics(mut st, idx, move g)
+    if guest_wr_f32(out_va, v) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_get_dpi_y(mut st: GdiplusState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let v = g.dpi_y
+    put_graphics(mut st, idx, move g)
+    if guest_wr_f32(out_va, v) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+/// `GdipSetClipRect(graphics, x, y, width, height, combineMode)`.
+/// Stores a single axis-aligned device-space clip rectangle; supports `Replace`,
+/// `Intersect`, and bounding-box `Union`, and returns honest `GP_NOT_IMPLEMENTED`
+/// for non-rectangular `Xor`/`Exclude`/`Complement`.
+pub fn gdip_set_clip_rect(
+    mut st: GdiplusState,
+    g_h: u64,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    combine_mode: u32,
+) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if combine_mode > COMBINE_MODE_COMPLEMENT { return GP_INVALID_PARAMETER }
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y)
+        || !std.f32.is_finite(width) || !std.f32.is_finite(height)
+    {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let rect: GpRectF = if width <= 0.0 || height <= 0.0 {
+        GpRectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    } else {
+        let m = graphics_device_matrix(g)
+        match transform_rect_bbox(m, x.to_f64(), y.to_f64(), width.to_f64(), height.to_f64()) {
+            .Some(bb) => bb
+            .None => {
+                put_graphics(mut st, idx, move g)
+                return GP_INVALID_PARAMETER
+            }
+        }
+    }
+    let status = match combine_mode {
+        COMBINE_MODE_REPLACE => {
+            g.clip = .Some(rect)
+            GP_OK
+        }
+        COMBINE_MODE_INTERSECT => {
+            g.clip = match g.clip {
+                .None => .Some(rect)
+                .Some(cur) => {
+                    let nx0 = std.f32.max(cur.x, rect.x)
+                    let ny0 = std.f32.max(cur.y, rect.y)
+                    let nx1 = std.f32.min(cur.x + cur.width, rect.x + rect.width)
+                    let ny1 = std.f32.min(cur.y + cur.height, rect.y + rect.height)
+                    if nx1 <= nx0 || ny1 <= ny0 {
+                        .Some(GpRectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 })
+                    } else {
+                        .Some(GpRectF { x: nx0, y: ny0, width: nx1 - nx0, height: ny1 - ny0 })
+                    }
+                }
+            }
+            GP_OK
+        }
+        COMBINE_MODE_UNION => {
+            g.clip = match g.clip {
+                .None => .None
+                .Some(cur) => {
+                    if cur.width <= 0.0 || cur.height <= 0.0 {
+                        .Some(rect)
+                    } else if rect.width <= 0.0 || rect.height <= 0.0 {
+                        .Some(cur)
+                    } else {
+                        let nx0 = std.f32.min(cur.x, rect.x)
+                        let ny0 = std.f32.min(cur.y, rect.y)
+                        let nx1 = std.f32.max(cur.x + cur.width, rect.x + rect.width)
+                        let ny1 = std.f32.max(cur.y + cur.height, rect.y + rect.height)
+                        .Some(GpRectF { x: nx0, y: ny0, width: nx1 - nx0, height: ny1 - ny0 })
+                    }
+                }
+            }
+            GP_OK
+        }
+        _ => GP_NOT_IMPLEMENTED
+    }
+    put_graphics(mut st, idx, move g)
+    status
+}
+
+/// `GdipSetClipRectI(graphics, x, y, width, height, combineMode)`.
+pub fn gdip_set_clip_rect_i(
+    mut st: GdiplusState,
+    g_h: u64,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    combine_mode: u32,
+) -> u32 {
+    gdip_set_clip_rect(mut st, g_h, x.to_f32(), y.to_f32(), width.to_f32(), height.to_f32(), combine_mode)
+}
+
+priv fn compute_clip_bounds_f(mut st: GdiplusState, g_h: u64) -> Option<GpRectF> {
+    let (idx, g) = take_graphics(mut st, g_h)?
+    let clip = g.clip
+    let target = g.target_bitmap
+    put_graphics(mut st, idx, move g)
+    match clip {
+        .Some(r) => .Some(r)
+        .None => {
+            if target != 0 {
+                if take_bitmap(mut st, target) is .Some((b_idx, bmp)) {
+                    let out = GpRectF { x: 0.0, y: 0.0, width: bmp.width.to_f32(), height: bmp.height.to_f32() }
+                    put_bitmap(mut st, b_idx, move bmp)
+                    return .Some(out)
+                }
+            }
+            .Some(GpRectF { x: -4_194_304.0, y: -4_194_304.0, width: 8_388_608.0, height: 8_388_608.0 })
+        }
+    }
+}
+
+pub fn gdip_get_clip_bounds(mut st: GdiplusState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some(r) = compute_clip_bounds_f(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    if guest_wr_rect_f(out_va, r) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_get_clip_bounds_i(mut st: GdiplusState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some(r) = compute_clip_bounds_f(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let ri = GpRect {
+        x: round_f64_to_i32(r.x.to_f64())
+        y: round_f64_to_i32(r.y.to_f64())
+        width: round_f64_to_i32(r.width.to_f64())
+        height: round_f64_to_i32(r.height.to_f64())
+    }
+    if guest_wr_rect_i(out_va, ri) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_reset_clip(mut st: GdiplusState, g_h: u64) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    g.clip = .None
+    put_graphics(mut st, idx, move g)
+    GP_OK
+}
+
+pub fn gdip_is_clip_empty(mut st: GdiplusState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let empty = match g.clip {
+        .None => false
+        .Some(r) => r.width <= 0.0 || r.height <= 0.0
+    }
+    put_graphics(mut st, idx, move g)
+    let v = if empty { win32_abi_core.TRUE } else { win32_abi_core.FALSE }
+    if guest_wr_i32(out_va, v) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+/// `GdipSaveGraphics(graphics, state)`.
+pub fn gdip_save_graphics(mut st: GdiplusState, g_h: u64, out_state_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_state_va == 0 || !guest_span_ok(out_state_va, 4) { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    if g.saved_states.len() >= MAX_SAVED_GRAPHICS_STATES {
+        put_graphics(mut st, idx, move g)
+        return GP_OUT_OF_MEMORY
+    }
+    let sid = g.next_state_id
+    g.next_state_id = if sid == std.u32.MAX { 1 } else { sid + 1 }
+    g.saved_states.push(GraphicsSnapshot {
+        id: sid
+        smoothing_mode: g.smoothing_mode
+        interpolation_mode: g.interpolation_mode
+        compositing_mode: g.compositing_mode
+        compositing_quality: g.compositing_quality
+        pixel_offset_mode: g.pixel_offset_mode
+        text_rendering_hint: g.text_rendering_hint
+        page_unit: g.page_unit
+        page_scale: g.page_scale
+        clip: g.clip
+        world_transform: g.world_transform
+    })
+    put_graphics(mut st, idx, move g)
+    let _ = guest_wr_u32(out_state_va, sid)
+    GP_OK
+}
+
+/// `GdipRestoreGraphics(graphics, state)`.
+pub fn gdip_restore_graphics(mut st: GdiplusState, g_h: u64, state_id: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let found_pos: Option<u64> = .None
+    for i in 0u64..g.saved_states.len() {
+        let rev = g.saved_states.len() - 1 - i
+        if g.saved_states[rev].id == state_id {
+            found_pos = .Some(rev)
+            break
+        }
+    }
+    let .Some(pos) = found_pos else {
+        put_graphics(mut st, idx, move g)
+        return GP_INVALID_PARAMETER
+    }
+    let snap = g.saved_states[pos]
+    g.smoothing_mode = snap.smoothing_mode
+    g.interpolation_mode = snap.interpolation_mode
+    g.compositing_mode = snap.compositing_mode
+    g.compositing_quality = snap.compositing_quality
+    g.pixel_offset_mode = snap.pixel_offset_mode
+    g.text_rendering_hint = snap.text_rendering_hint
+    g.page_unit = snap.page_unit
+    g.page_scale = snap.page_scale
+    g.clip = snap.clip
+    g.world_transform = snap.world_transform
+    while g.saved_states.len() > pos {
+        let _ = g.saved_states.try_pop()
+    }
+    put_graphics(mut st, idx, move g)
+    GP_OK
+}
+
+pub fn gdip_set_world_transform(mut st: GdiplusState, g_h: u64, mat_h: u64) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(m) = read_matrix(mut st, mat_h) else { return GP_INVALID_PARAMETER }
+    if matrix_invert(m).is_none() { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    g.world_transform = m
+    put_graphics(mut st, idx, move g)
+    GP_OK
+}
+
+pub fn gdip_get_world_transform(mut st: GdiplusState, g_h: u64, mat_h: u64) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((g_idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let m = g.world_transform
+    put_graphics(mut st, g_idx, move g)
+    let .Some((m_idx, _)) = take_matrix(mut st, mat_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, m_idx, .Matrix(m))
+    GP_OK
+}
+
+pub fn gdip_reset_world_transform(mut st: GdiplusState, g_h: u64) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    g.world_transform = GpMatrix.identity()
+    put_graphics(mut st, idx, move g)
+    GP_OK
+}
+
+pub fn gdip_multiply_world_transform(mut st: GdiplusState, g_h: u64, mat_h: u64, order: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !is_valid_matrix_order(order) { return GP_INVALID_PARAMETER }
+    let .Some(op) = read_matrix(mut st, mat_h) else { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let next = matrix_combine(g.world_transform, op, order)
+    if matrix_invert(next).is_none() {
+        put_graphics(mut st, idx, move g)
+        return GP_INVALID_PARAMETER
+    }
+    g.world_transform = next
+    put_graphics(mut st, idx, move g)
+    GP_OK
+}
+
+pub fn gdip_translate_world_transform(mut st: GdiplusState, g_h: u64, dx: f32, dy: f32, order: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !is_valid_matrix_order(order) || !std.f32.is_finite(dx) || !std.f32.is_finite(dy) {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let op = GpMatrix { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, dx, dy }
+    g.world_transform = matrix_combine(g.world_transform, op, order)
+    put_graphics(mut st, idx, move g)
+    GP_OK
+}
+
+pub fn gdip_scale_world_transform(mut st: GdiplusState, g_h: u64, sx: f32, sy: f32, order: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !is_valid_matrix_order(order) || !std.f32.is_finite(sx) || !std.f32.is_finite(sy)
+        || sx == 0.0 || sy == 0.0
+    {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let op = GpMatrix { m11: sx, m12: 0.0, m21: 0.0, m22: sy, dx: 0.0, dy: 0.0 }
+    g.world_transform = matrix_combine(g.world_transform, op, order)
+    put_graphics(mut st, idx, move g)
+    GP_OK
+}
+
+pub fn gdip_rotate_world_transform(mut st: GdiplusState, g_h: u64, angle: f32, order: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !is_valid_matrix_order(order) || !std.f32.is_finite(angle) { return GP_INVALID_PARAMETER }
+    let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let (s, c) = sin_cos_deg_f64(angle.to_f64())
+    let op = GpMatrix { m11: c.to_f32(), m12: s.to_f32(), m21: (0.0 - s).to_f32(), m22: c.to_f32(), dx: 0.0, dy: 0.0 }
+    g.world_transform = matrix_combine(g.world_transform, op, order)
+    put_graphics(mut st, idx, move g)
+    GP_OK
+}
+
+// ---------------------------------------------------------------------------
+// 4. Drawing (`DrawImage*`, `FillRectangle`, `DrawRectangle`, `DrawLine`, `Ellipse`)
+// ---------------------------------------------------------------------------
+
+priv fn fetch_draw_ctx(mut st: GdiplusState, g_h: u64) -> Option<(u64, GpMatrix, Option<GpRectF>, u32)> {
+    let (idx, g) = take_graphics(mut st, g_h)?
+    let out = (g.target_bitmap, graphics_device_matrix(g), g.clip, g.compositing_mode)
+    put_graphics(mut st, idx, move g)
+    .Some(out)
+}
+
+pub fn gdip_draw_image_rect_rect(
+    mut st: GdiplusState,
+    g_h: u64,
+    img_h: u64,
+    dstx: f32,
+    dsty: f32,
+    dstw: f32,
+    dsth: f32,
+    srcx: f32,
+    srcy: f32,
+    srcw: f32,
+    srch: f32,
+    src_unit: u32,
+    attr_h: u64,
+) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if src_unit > UNIT_MILLIMETER { return GP_INVALID_PARAMETER }
+    if attr_h != 0 && resolve_slot(st, attr_h, .ImageAttributes).is_none() {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some((target, m, clip, comp)) = fetch_draw_ctx(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    if resolve_slot(st, img_h, .Bitmap).is_none() { return GP_INVALID_PARAMETER }
+    if target == 0 { return GP_OK }
+    if target == img_h {
+        let .Some((idx, bmp)) = take_bitmap(mut st, target) else { return GP_INVALID_PARAMETER }
+        let sw = bmp.width
+        let sh = bmp.height
+        let sfmt = bmp.format
+        let sx_scale = unit_to_px_scale(src_unit, bmp.dpi_x)
+        let sy_scale = unit_to_px_scale(src_unit, bmp.dpi_y)
+        let snap = bmp.pixels.clone()
+        raster_draw_image(
+            mut bmp,
+            sw,
+            sh,
+            sfmt,
+            snap.view_of(),
+            m,
+            clip,
+            comp,
+            dstx.to_f64(),
+            dsty.to_f64(),
+            dstw.to_f64(),
+            dsth.to_f64(),
+            srcx.to_f64() * sx_scale,
+            srcy.to_f64() * sy_scale,
+            srcw.to_f64() * sx_scale,
+            srch.to_f64() * sy_scale,
+        )
+        put_bitmap(mut st, idx, move bmp)
+        return GP_OK
+    }
+    let .Some((s_idx, src)) = take_bitmap(mut st, img_h) else { return GP_INVALID_PARAMETER }
+    let .Some((d_idx, dst)) = take_bitmap(mut st, target) else {
+        put_bitmap(mut st, s_idx, move src)
+        return GP_INVALID_PARAMETER
+    }
+    let sx_scale = unit_to_px_scale(src_unit, src.dpi_x)
+    let sy_scale = unit_to_px_scale(src_unit, src.dpi_y)
+    raster_draw_image(
+        mut dst,
+        src.width,
+        src.height,
+        src.format,
+        src.pixels.view_of(),
+        m,
+        clip,
+        comp,
+        dstx.to_f64(),
+        dsty.to_f64(),
+        dstw.to_f64(),
+        dsth.to_f64(),
+        srcx.to_f64() * sx_scale,
+        srcy.to_f64() * sy_scale,
+        srcw.to_f64() * sx_scale,
+        srch.to_f64() * sy_scale,
+    )
+    put_bitmap(mut st, d_idx, move dst)
+    put_bitmap(mut st, s_idx, move src)
+    GP_OK
+}
+
+pub fn gdip_draw_image_rect_rect_i(
+    mut st: GdiplusState,
+    g_h: u64,
+    img_h: u64,
+    dstx: i32,
+    dsty: i32,
+    dstw: i32,
+    dsth: i32,
+    srcx: i32,
+    srcy: i32,
+    srcw: i32,
+    srch: i32,
+    src_unit: u32,
+    attr_h: u64,
+) -> u32 {
+    gdip_draw_image_rect_rect(
+        mut st,
+        g_h,
+        img_h,
+        dstx.to_f32(),
+        dsty.to_f32(),
+        dstw.to_f32(),
+        dsth.to_f32(),
+        srcx.to_f32(),
+        srcy.to_f32(),
+        srcw.to_f32(),
+        srch.to_f32(),
+        src_unit,
+        attr_h,
+    )
+}
+
+pub fn gdip_draw_image_rect(
+    mut st: GdiplusState,
+    g_h: u64,
+    img_h: u64,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((s_idx, src)) = take_bitmap(mut st, img_h) else { return GP_INVALID_PARAMETER }
+    let sw = src.width.to_f32()
+    let sh = src.height.to_f32()
+    put_bitmap(mut st, s_idx, move src)
+    gdip_draw_image_rect_rect(mut st, g_h, img_h, x, y, w, h, 0.0, 0.0, sw, sh, UNIT_PIXEL, 0)
+}
+
+pub fn gdip_draw_image_rect_i(mut st: GdiplusState, g_h: u64, img_h: u64, x: i32, y: i32, w: i32, h: i32) -> u32 {
+    gdip_draw_image_rect(mut st, g_h, img_h, x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
+}
+
+pub fn gdip_draw_image(mut st: GdiplusState, g_h: u64, img_h: u64, x: f32, y: f32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((s_idx, src)) = take_bitmap(mut st, img_h) else { return GP_INVALID_PARAMETER }
+    let sw = src.width.to_f32()
+    let sh = src.height.to_f32()
+    put_bitmap(mut st, s_idx, move src)
+    gdip_draw_image_rect_rect(mut st, g_h, img_h, x, y, sw, sh, 0.0, 0.0, sw, sh, UNIT_PIXEL, 0)
+}
+
+pub fn gdip_draw_image_i(mut st: GdiplusState, g_h: u64, img_h: u64, x: i32, y: i32) -> u32 {
+    gdip_draw_image(mut st, g_h, img_h, x.to_f32(), y.to_f32())
+}
+
+pub fn gdip_draw_image_point_rect(
+    mut st: GdiplusState,
+    g_h: u64,
+    img_h: u64,
+    x: f32,
+    y: f32,
+    srcx: f32,
+    srcy: f32,
+    srcw: f32,
+    srch: f32,
+    src_unit: u32,
+) -> u32 {
+    gdip_draw_image_rect_rect(mut st, g_h, img_h, x, y, srcw, srch, srcx, srcy, srcw, srch, src_unit, 0)
+}
+
+pub fn gdip_draw_image_point_rect_i(
+    mut st: GdiplusState,
+    g_h: u64,
+    img_h: u64,
+    x: i32,
+    y: i32,
+    srcx: i32,
+    srcy: i32,
+    srcw: i32,
+    srch: i32,
+    src_unit: u32,
+) -> u32 {
+    gdip_draw_image_rect_rect(
+        mut st,
+        g_h,
+        img_h,
+        x.to_f32(),
+        y.to_f32(),
+        srcw.to_f32(),
+        srch.to_f32(),
+        srcx.to_f32(),
+        srcy.to_f32(),
+        srcw.to_f32(),
+        srch.to_f32(),
+        src_unit,
+        0,
+    )
+}
+
+pub fn gdip_fill_rectangle(
+    mut st: GdiplusState,
+    g_h: u64,
+    brush_h: u64,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((target, m, clip, comp)) = fetch_draw_ctx(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let .Some(color) = read_brush_color(mut st, brush_h) else { return GP_INVALID_PARAMETER }
+    if target == 0 { return GP_OK }
+    let .Some((b_idx, bmp)) = take_bitmap(mut st, target) else { return GP_INVALID_PARAMETER }
+    raster_fill_rect(mut bmp, m, clip, comp, x, y, w, h, color)
+    put_bitmap(mut st, b_idx, move bmp)
+    GP_OK
+}
+
+pub fn gdip_fill_rectangle_i(mut st: GdiplusState, g_h: u64, brush_h: u64, x: i32, y: i32, w: i32, h: i32) -> u32 {
+    gdip_fill_rectangle(mut st, g_h, brush_h, x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
+}
+
+pub fn gdip_draw_rectangle(
+    mut st: GdiplusState,
+    g_h: u64,
+    pen_h: u64,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((target, m, clip, comp)) = fetch_draw_ctx(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let .Some(pen) = read_pen(mut st, pen_h) else { return GP_INVALID_PARAMETER }
+    if target == 0 || w <= 0.0 || h <= 0.0 { return GP_OK }
+    let .Some((b_idx, bmp)) = take_bitmap(mut st, target) else { return GP_INVALID_PARAMETER }
+    let x2 = x + w
+    let y2 = y + h
+    raster_draw_line(mut bmp, m, clip, comp, x, y, x2, y, pen.width, pen.color)
+    raster_draw_line(mut bmp, m, clip, comp, x2, y, x2, y2, pen.width, pen.color)
+    raster_draw_line(mut bmp, m, clip, comp, x2, y2, x, y2, pen.width, pen.color)
+    raster_draw_line(mut bmp, m, clip, comp, x, y2, x, y, pen.width, pen.color)
+    put_bitmap(mut st, b_idx, move bmp)
+    GP_OK
+}
+
+pub fn gdip_draw_rectangle_i(mut st: GdiplusState, g_h: u64, pen_h: u64, x: i32, y: i32, w: i32, h: i32) -> u32 {
+    gdip_draw_rectangle(mut st, g_h, pen_h, x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
+}
+
+pub fn gdip_draw_line(
+    mut st: GdiplusState,
+    g_h: u64,
+    pen_h: u64,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((target, m, clip, comp)) = fetch_draw_ctx(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let .Some(pen) = read_pen(mut st, pen_h) else { return GP_INVALID_PARAMETER }
+    if target == 0 { return GP_OK }
+    let .Some((b_idx, bmp)) = take_bitmap(mut st, target) else { return GP_INVALID_PARAMETER }
+    raster_draw_line(mut bmp, m, clip, comp, x1, y1, x2, y2, pen.width, pen.color)
+    put_bitmap(mut st, b_idx, move bmp)
+    GP_OK
+}
+
+pub fn gdip_draw_line_i(mut st: GdiplusState, g_h: u64, pen_h: u64, x1: i32, y1: i32, x2: i32, y2: i32) -> u32 {
+    gdip_draw_line(mut st, g_h, pen_h, x1.to_f32(), y1.to_f32(), x2.to_f32(), y2.to_f32())
+}
+
+pub fn gdip_fill_ellipse(
+    mut st: GdiplusState,
+    g_h: u64,
+    brush_h: u64,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((target, m, clip, comp)) = fetch_draw_ctx(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let .Some(color) = read_brush_color(mut st, brush_h) else { return GP_INVALID_PARAMETER }
+    if target == 0 { return GP_OK }
+    let .Some((b_idx, bmp)) = take_bitmap(mut st, target) else { return GP_INVALID_PARAMETER }
+    raster_fill_ellipse(mut bmp, m, clip, comp, x, y, w, h, color)
+    put_bitmap(mut st, b_idx, move bmp)
+    GP_OK
+}
+
+pub fn gdip_fill_ellipse_i(mut st: GdiplusState, g_h: u64, brush_h: u64, x: i32, y: i32, w: i32, h: i32) -> u32 {
+    gdip_fill_ellipse(mut st, g_h, brush_h, x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
+}
+
+pub fn gdip_draw_ellipse(
+    mut st: GdiplusState,
+    g_h: u64,
+    pen_h: u64,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((target, m, clip, comp)) = fetch_draw_ctx(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let .Some(pen) = read_pen(mut st, pen_h) else { return GP_INVALID_PARAMETER }
+    if target == 0 { return GP_OK }
+    let .Some((b_idx, bmp)) = take_bitmap(mut st, target) else { return GP_INVALID_PARAMETER }
+    raster_draw_ellipse(mut bmp, m, clip, comp, x, y, w, h, pen.width, pen.color)
+    put_bitmap(mut st, b_idx, move bmp)
+    GP_OK
+}
+
+pub fn gdip_draw_ellipse_i(mut st: GdiplusState, g_h: u64, pen_h: u64, x: i32, y: i32, w: i32, h: i32) -> u32 {
+    gdip_draw_ellipse(mut st, g_h, pen_h, x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
+}
+
+// ---------------------------------------------------------------------------
+// 5. Solid Brushes
+// ---------------------------------------------------------------------------
+
+pub fn gdip_create_solid_fill(mut st: GdiplusState, color: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
+    let .Some(h) = alloc_handle(mut st, .SolidBrush(SolidBrushObj { color })) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+pub fn gdip_set_solid_fill_color(mut st: GdiplusState, brush_h: u64, color: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((idx, _)) = take_brush(mut st, brush_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .SolidBrush(SolidBrushObj { color }))
+    GP_OK
+}
+
+pub fn gdip_get_solid_fill_color(mut st: GdiplusState, brush_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some(color) = read_brush_color(mut st, brush_h) else { return GP_INVALID_PARAMETER }
+    if guest_wr_u32(out_va, color) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_get_brush_type(st: GdiplusState, brush_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || resolve_slot(st, brush_h, .SolidBrush).is_none() { return GP_INVALID_PARAMETER }
+    if guest_wr_u32(out_va, BRUSH_TYPE_SOLID_COLOR) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_delete_brush(mut st: GdiplusState, brush_h: u64) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if close_handle(mut st, brush_h, .SolidBrush).is_none() { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_clone_brush(mut st: GdiplusState, brush_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
+    let .Some(color) = read_brush_color(mut st, brush_h) else { return GP_INVALID_PARAMETER }
+    let .Some(h) = alloc_handle(mut st, .SolidBrush(SolidBrushObj { color })) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+// ---------------------------------------------------------------------------
+// 6. Pens
+// ---------------------------------------------------------------------------
+
+pub fn gdip_create_pen1(
+    mut st: GdiplusState,
+    color: u32,
+    width: f32,
+    unit: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
+    if unit > UNIT_MILLIMETER || !std.f32.is_finite(width) || width < 0.0 { return GP_INVALID_PARAMETER }
+    let .Some(h) = alloc_handle(mut st, .Pen(PenObj { color, width, unit })) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+pub fn gdip_set_pen_color(mut st: GdiplusState, pen_h: u64, color: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((idx, p)) = take_pen(mut st, pen_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .Pen(PenObj { color, width: p.width, unit: p.unit }))
+    GP_OK
+}
+
+pub fn gdip_get_pen_color(mut st: GdiplusState, pen_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some(p) = read_pen(mut st, pen_h) else { return GP_INVALID_PARAMETER }
+    if guest_wr_u32(out_va, p.color) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_set_pen_width(mut st: GdiplusState, pen_h: u64, width: f32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !std.f32.is_finite(width) || width < 0.0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, p)) = take_pen(mut st, pen_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .Pen(PenObj { color: p.color, width, unit: p.unit }))
+    GP_OK
+}
+
+pub fn gdip_get_pen_width(mut st: GdiplusState, pen_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some(p) = read_pen(mut st, pen_h) else { return GP_INVALID_PARAMETER }
+    if guest_wr_f32(out_va, p.width) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_get_pen_unit(mut st: GdiplusState, pen_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some(p) = read_pen(mut st, pen_h) else { return GP_INVALID_PARAMETER }
+    if guest_wr_u32(out_va, p.unit) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_get_pen_fill_type(st: GdiplusState, pen_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || resolve_slot(st, pen_h, .Pen).is_none() { return GP_INVALID_PARAMETER }
+    if guest_wr_u32(out_va, PEN_TYPE_SOLID_COLOR) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_delete_pen(mut st: GdiplusState, pen_h: u64) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if close_handle(mut st, pen_h, .Pen).is_none() { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_clone_pen(mut st: GdiplusState, pen_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
+    let .Some(p) = read_pen(mut st, pen_h) else { return GP_INVALID_PARAMETER }
+    let .Some(h) = alloc_handle(mut st, .Pen(p)) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+// ---------------------------------------------------------------------------
+// 7. Matrices
+// ---------------------------------------------------------------------------
+
+pub fn gdip_create_matrix(mut st: GdiplusState, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
+    let .Some(h) = alloc_handle(mut st, .Matrix(GpMatrix.identity())) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+pub fn gdip_create_matrix2(
+    mut st: GdiplusState,
+    m11: f32,
+    m12: f32,
+    m21: f32,
+    m22: f32,
+    dx: f32,
+    dy: f32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
+    let m = GpMatrix { m11, m12, m21, m22, dx, dy }
+    if !matrix_is_finite(m) { return GP_INVALID_PARAMETER }
+    let .Some(h) = alloc_handle(mut st, .Matrix(m)) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+pub fn gdip_create_matrix3(
+    mut st: GdiplusState,
+    rect_va: u64,
+    dstplg_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) || !guest_span_ok(dstplg_va, 24) {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some(r) = guest_rd_rect_f(rect_va) else { return GP_INVALID_PARAMETER }
+    let p0x = guest_rd_f32(dstplg_va) ?? 0.0
+    let p0y = guest_rd_f32(dstplg_va + 4) ?? 0.0
+    let p1x = guest_rd_f32(dstplg_va + 8) ?? 0.0
+    let p1y = guest_rd_f32(dstplg_va + 12) ?? 0.0
+    let p2x = guest_rd_f32(dstplg_va + 16) ?? 0.0
+    let p2y = guest_rd_f32(dstplg_va + 20) ?? 0.0
+    let .Some(m) = matrix_from_rect_plg(
+        r.x.to_f64(),
+        r.y.to_f64(),
+        r.width.to_f64(),
+        r.height.to_f64(),
+        p0x.to_f64(),
+        p0y.to_f64(),
+        p1x.to_f64(),
+        p1y.to_f64(),
+        p2x.to_f64(),
+        p2y.to_f64(),
+    ) else {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some(h) = alloc_handle(mut st, .Matrix(m)) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+pub fn gdip_create_matrix3_i(
+    mut st: GdiplusState,
+    rect_va: u64,
+    dstplg_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) || !guest_span_ok(dstplg_va, 24) {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some(r) = guest_rd_rect_i(rect_va) else { return GP_INVALID_PARAMETER }
+    let p0x = guest_rd_i32(dstplg_va) ?? 0
+    let p0y = guest_rd_i32(dstplg_va + 4) ?? 0
+    let p1x = guest_rd_i32(dstplg_va + 8) ?? 0
+    let p1y = guest_rd_i32(dstplg_va + 12) ?? 0
+    let p2x = guest_rd_i32(dstplg_va + 16) ?? 0
+    let p2y = guest_rd_i32(dstplg_va + 20) ?? 0
+    let .Some(m) = matrix_from_rect_plg(
+        r.x.to_f64(),
+        r.y.to_f64(),
+        r.width.to_f64(),
+        r.height.to_f64(),
+        p0x.to_f64(),
+        p0y.to_f64(),
+        p1x.to_f64(),
+        p1y.to_f64(),
+        p2x.to_f64(),
+        p2y.to_f64(),
+    ) else {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some(h) = alloc_handle(mut st, .Matrix(m)) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+pub fn gdip_delete_matrix(mut st: GdiplusState, mat_h: u64) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if close_handle(mut st, mat_h, .Matrix).is_none() { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_clone_matrix(mut st: GdiplusState, mat_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
+    let .Some(m) = read_matrix(mut st, mat_h) else { return GP_INVALID_PARAMETER }
+    let .Some(h) = alloc_handle(mut st, .Matrix(m)) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+pub fn gdip_multiply_matrix(mut st: GdiplusState, mat_h: u64, mat2_h: u64, order: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !is_valid_matrix_order(order) { return GP_INVALID_PARAMETER }
+    let .Some(m1) = read_matrix(mut st, mat_h) else { return GP_INVALID_PARAMETER }
+    let .Some(m2) = read_matrix(mut st, mat2_h) else { return GP_INVALID_PARAMETER }
+    let next = matrix_combine(m1, m2, order)
+    if !matrix_is_finite(next) { return GP_VALUE_OVERFLOW }
+    let .Some((idx, _)) = take_matrix(mut st, mat_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .Matrix(next))
+    GP_OK
+}
+
+pub fn gdip_invert_matrix(mut st: GdiplusState, mat_h: u64) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((idx, m)) = take_matrix(mut st, mat_h) else { return GP_INVALID_PARAMETER }
+    match matrix_invert(m) {
+        .Some(inv) => {
+            put_obj(mut st, idx, .Matrix(inv))
+            GP_OK
+        }
+        .None => {
+            put_obj(mut st, idx, .Matrix(m))
+            GP_INVALID_PARAMETER
+        }
+    }
+}
+
+pub fn gdip_is_matrix_invertible(mut st: GdiplusState, mat_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some(m) = read_matrix(mut st, mat_h) else { return GP_INVALID_PARAMETER }
+    let v = if matrix_invert(m).is_some() { win32_abi_core.TRUE } else { win32_abi_core.FALSE }
+    if guest_wr_i32(out_va, v) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_is_matrix_identity(mut st: GdiplusState, mat_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some(m) = read_matrix(mut st, mat_h) else { return GP_INVALID_PARAMETER }
+    let id = m.m11 == 1.0 && m.m12 == 0.0 && m.m21 == 0.0 && m.m22 == 1.0 && m.dx == 0.0 && m.dy == 0.0
+    let v = if id { win32_abi_core.TRUE } else { win32_abi_core.FALSE }
+    if guest_wr_i32(out_va, v) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_is_matrix_equal(
+    mut st: GdiplusState,
+    mat_h: u64,
+    mat2_h: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some(a) = read_matrix(mut st, mat_h) else { return GP_INVALID_PARAMETER }
+    let .Some(b) = read_matrix(mut st, mat2_h) else { return GP_INVALID_PARAMETER }
+    let eq = a.m11 == b.m11 && a.m12 == b.m12 && a.m21 == b.m21
+        && a.m22 == b.m22 && a.dx == b.dx && a.dy == b.dy
+    let v = if eq { win32_abi_core.TRUE } else { win32_abi_core.FALSE }
+    if guest_wr_i32(out_va, v) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_translate_matrix(mut st: GdiplusState, mat_h: u64, dx: f32, dy: f32, order: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !is_valid_matrix_order(order) || !std.f32.is_finite(dx) || !std.f32.is_finite(dy) {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some((idx, m)) = take_matrix(mut st, mat_h) else { return GP_INVALID_PARAMETER }
+    let op = GpMatrix { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, dx, dy }
+    put_obj(mut st, idx, .Matrix(matrix_combine(m, op, order)))
+    GP_OK
+}
+
+pub fn gdip_scale_matrix(mut st: GdiplusState, mat_h: u64, sx: f32, sy: f32, order: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !is_valid_matrix_order(order) || !std.f32.is_finite(sx) || !std.f32.is_finite(sy) {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some((idx, m)) = take_matrix(mut st, mat_h) else { return GP_INVALID_PARAMETER }
+    let op = GpMatrix { m11: sx, m12: 0.0, m21: 0.0, m22: sy, dx: 0.0, dy: 0.0 }
+    put_obj(mut st, idx, .Matrix(matrix_combine(m, op, order)))
+    GP_OK
+}
+
+pub fn gdip_rotate_matrix(mut st: GdiplusState, mat_h: u64, angle: f32, order: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !is_valid_matrix_order(order) || !std.f32.is_finite(angle) { return GP_INVALID_PARAMETER }
+    let .Some((idx, m)) = take_matrix(mut st, mat_h) else { return GP_INVALID_PARAMETER }
+    let (s, c) = sin_cos_deg_f64(angle.to_f64())
+    let op = GpMatrix { m11: c.to_f32(), m12: s.to_f32(), m21: (0.0 - s).to_f32(), m22: c.to_f32(), dx: 0.0, dy: 0.0 }
+    put_obj(mut st, idx, .Matrix(matrix_combine(m, op, order)))
+    GP_OK
+}
+
+pub fn gdip_shear_matrix(mut st: GdiplusState, mat_h: u64, shear_x: f32, shear_y: f32, order: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !is_valid_matrix_order(order) || !std.f32.is_finite(shear_x) || !std.f32.is_finite(shear_y) {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some((idx, m)) = take_matrix(mut st, mat_h) else { return GP_INVALID_PARAMETER }
+    let op = GpMatrix { m11: 1.0, m12: shear_y, m21: shear_x, m22: 1.0, dx: 0.0, dy: 0.0 }
+    put_obj(mut st, idx, .Matrix(matrix_combine(m, op, order)))
+    GP_OK
+}
+
+pub fn gdip_get_matrix_elements(mut st: GdiplusState, mat_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 24) { return GP_INVALID_PARAMETER }
+    let .Some(m) = read_matrix(mut st, mat_h) else { return GP_INVALID_PARAMETER }
+    let _ = guest_wr_f32(out_va, m.m11)
+    let _ = guest_wr_f32(out_va + 4, m.m12)
+    let _ = guest_wr_f32(out_va + 8, m.m21)
+    let _ = guest_wr_f32(out_va + 12, m.m22)
+    let _ = guest_wr_f32(out_va + 16, m.dx)
+    let _ = guest_wr_f32(out_va + 20, m.dy)
+    GP_OK
+}
+
+pub fn gdip_set_matrix_elements(
+    mut st: GdiplusState,
+    mat_h: u64,
+    m11: f32,
+    m12: f32,
+    m21: f32,
+    m22: f32,
+    dx: f32,
+    dy: f32,
+) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let m = GpMatrix { m11, m12, m21, m22, dx, dy }
+    if !matrix_is_finite(m) { return GP_INVALID_PARAMETER }
+    let .Some((idx, _)) = take_matrix(mut st, mat_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .Matrix(m))
+    GP_OK
+}
+
+pub fn gdip_transform_matrix_points(
+    mut st: GdiplusState,
+    mat_h: u64,
+    pts_va: u64,
+    count: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if pts_va == 0 || count <= 0 || count.to_i64().to_u64() > MAX_TRANSFORM_POINTS {
+        return GP_INVALID_PARAMETER
+    }
+    let n = count.to_i64().to_u64()
+    if !guest_span_ok(pts_va, n * 8) { return GP_INVALID_PARAMETER }
+    let .Some(m) = read_matrix(mut st, mat_h) else { return GP_INVALID_PARAMETER }
+    for i in 0u64..n {
+        let pva = pts_va + i * 8
+        let x = (guest_rd_f32(pva) ?? 0.0).to_f64()
+        let y = (guest_rd_f32(pva + 4) ?? 0.0).to_f64()
+        let (nx, ny) = matrix_apply_f64(m, x, y)
+        let _ = guest_wr_f32(pva, nx.to_f32())
+        let _ = guest_wr_f32(pva + 4, ny.to_f32())
+    }
+    GP_OK
+}
+
+pub fn gdip_transform_matrix_points_i(
+    mut st: GdiplusState,
+    mat_h: u64,
+    pts_va: u64,
+    count: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if pts_va == 0 || count <= 0 || count.to_i64().to_u64() > MAX_TRANSFORM_POINTS {
+        return GP_INVALID_PARAMETER
+    }
+    let n = count.to_i64().to_u64()
+    if !guest_span_ok(pts_va, n * 8) { return GP_INVALID_PARAMETER }
+    let .Some(m) = read_matrix(mut st, mat_h) else { return GP_INVALID_PARAMETER }
+    for i in 0u64..n {
+        let pva = pts_va + i * 8
+        let x = (guest_rd_i32(pva) ?? 0).to_f64()
+        let y = (guest_rd_i32(pva + 4) ?? 0).to_f64()
+        let (nx, ny) = matrix_apply_f64(m, x, y)
+        let _ = guest_wr_i32(pva, round_f64_to_i32(nx))
+        let _ = guest_wr_i32(pva + 4, round_f64_to_i32(ny))
+    }
+    GP_OK
+}
+
+// ---------------------------------------------------------------------------
+// 8. Paths
+// ---------------------------------------------------------------------------
+
+pub fn gdip_create_path(mut st: GdiplusState, fill_mode: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
+    if fill_mode != FILL_MODE_ALTERNATE && fill_mode != FILL_MODE_WINDING { return GP_INVALID_PARAMETER }
+    let p = PathObj {
+        fill_mode
+        points: Vec.new()
+        types: Vec.new()
+        start_new_figure: true
+    }
+    let .Some(h) = alloc_handle(mut st, .Path(move p)) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+pub fn gdip_delete_path(mut st: GdiplusState, path_h: u64) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if close_handle(mut st, path_h, .Path).is_none() { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_clone_path(mut st: GdiplusState, path_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
+    let .Some((idx, p)) = take_path(mut st, path_h) else { return GP_INVALID_PARAMETER }
+    let copy = PathObj {
+        fill_mode: p.fill_mode
+        points: p.points.clone()
+        types: p.types.clone()
+        start_new_figure: p.start_new_figure
+    }
+    put_path(mut st, idx, move p)
+    let .Some(h) = alloc_handle(mut st, .Path(move copy)) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+pub fn gdip_reset_path(mut st: GdiplusState, path_h: u64) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((idx, p)) = take_path(mut st, path_h) else { return GP_INVALID_PARAMETER }
+    p.points.clear()
+    p.types.clear()
+    p.start_new_figure = true
+    put_path(mut st, idx, move p)
+    GP_OK
+}
+
+pub fn gdip_start_path_figure(mut st: GdiplusState, path_h: u64) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((idx, p)) = take_path(mut st, path_h) else { return GP_INVALID_PARAMETER }
+    p.start_new_figure = true
+    put_path(mut st, idx, move p)
+    GP_OK
+}
+
+pub fn gdip_close_path_figure(mut st: GdiplusState, path_h: u64) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((idx, p)) = take_path(mut st, path_h) else { return GP_INVALID_PARAMETER }
+    let n = p.types.len()
+    if n > 0 && !p.start_new_figure {
+        p.types[n - 1] = p.types[n - 1] | PATH_POINT_TYPE_CLOSE_SUBPATH
+    }
+    p.start_new_figure = true
+    put_path(mut st, idx, move p)
+    GP_OK
+}
+
+pub fn gdip_add_path_line(mut st: GdiplusState, path_h: u64, x1: f32, y1: f32, x2: f32, y2: f32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !std.f32.is_finite(x1) || !std.f32.is_finite(y1)
+        || !std.f32.is_finite(x2) || !std.f32.is_finite(y2)
+    {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some((idx, p)) = take_path(mut st, path_h) else { return GP_INVALID_PARAMETER }
+    if p.points.len() + 2 > MAX_PATH_POINTS {
+        put_path(mut st, idx, move p)
+        return GP_OUT_OF_MEMORY
+    }
+    let t0 = if p.start_new_figure || p.points.is_empty() { PATH_POINT_TYPE_START } else { PATH_POINT_TYPE_LINE }
+    p.points.push(GpPointF { x: x1, y: y1 })
+    p.types.push(t0)
+    p.points.push(GpPointF { x: x2, y: y2 })
+    p.types.push(PATH_POINT_TYPE_LINE)
+    p.start_new_figure = false
+    put_path(mut st, idx, move p)
+    GP_OK
+}
+
+pub fn gdip_add_path_line_i(mut st: GdiplusState, path_h: u64, x1: i32, y1: i32, x2: i32, y2: i32) -> u32 {
+    gdip_add_path_line(mut st, path_h, x1.to_f32(), y1.to_f32(), x2.to_f32(), y2.to_f32())
+}
+
+pub fn gdip_add_path_rectangle(mut st: GdiplusState, path_h: u64, x: f32, y: f32, w: f32, h: f32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y)
+        || !std.f32.is_finite(w) || !std.f32.is_finite(h)
+    {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some((idx, p)) = take_path(mut st, path_h) else { return GP_INVALID_PARAMETER }
+    if w <= 0.0 || h <= 0.0 {
+        put_path(mut st, idx, move p)
+        return GP_OK
+    }
+    if p.points.len() + 4 > MAX_PATH_POINTS {
+        put_path(mut st, idx, move p)
+        return GP_OUT_OF_MEMORY
+    }
+    p.points.push(GpPointF { x, y })
+    p.types.push(PATH_POINT_TYPE_START)
+    p.points.push(GpPointF { x: x + w, y })
+    p.types.push(PATH_POINT_TYPE_LINE)
+    p.points.push(GpPointF { x: x + w, y: y + h })
+    p.types.push(PATH_POINT_TYPE_LINE)
+    p.points.push(GpPointF { x, y: y + h })
+    p.types.push(PATH_POINT_TYPE_LINE | PATH_POINT_TYPE_CLOSE_SUBPATH)
+    p.start_new_figure = true
+    put_path(mut st, idx, move p)
+    GP_OK
+}
+
+pub fn gdip_add_path_rectangle_i(mut st: GdiplusState, path_h: u64, x: i32, y: i32, w: i32, h: i32) -> u32 {
+    gdip_add_path_rectangle(mut st, path_h, x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
+}
+
+pub fn gdip_get_point_count(mut st: GdiplusState, path_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, p)) = take_path(mut st, path_h) else { return GP_INVALID_PARAMETER }
+    let n = p.points.len().to_u32().cast_signed()
+    put_path(mut st, idx, move p)
+    if guest_wr_i32(out_va, n) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_get_path_fill_mode(mut st: GdiplusState, path_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, p)) = take_path(mut st, path_h) else { return GP_INVALID_PARAMETER }
+    let fm = p.fill_mode
+    put_path(mut st, idx, move p)
+    if guest_wr_u32(out_va, fm) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_set_path_fill_mode(mut st: GdiplusState, path_h: u64, fill_mode: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if fill_mode != FILL_MODE_ALTERNATE && fill_mode != FILL_MODE_WINDING { return GP_INVALID_PARAMETER }
+    let .Some((idx, p)) = take_path(mut st, path_h) else { return GP_INVALID_PARAMETER }
+    p.fill_mode = fill_mode
+    put_path(mut st, idx, move p)
+    GP_OK
+}
+
+// ---------------------------------------------------------------------------
+// 9. StringFormat
+// ---------------------------------------------------------------------------
+
+pub fn gdip_create_string_format(
+    mut st: GdiplusState,
+    flags: i32,
+    language: u16,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
+    let sf = StringFormatObj {
+        flags
+        language
+        alignment: STRING_ALIGNMENT_NEAR
+        line_alignment: STRING_ALIGNMENT_NEAR
+    }
+    let .Some(h) = alloc_handle(mut st, .StringFormat(sf)) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+pub fn gdip_delete_string_format(mut st: GdiplusState, sf_h: u64) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if close_handle(mut st, sf_h, .StringFormat).is_none() { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_clone_string_format(
+    mut st: GdiplusState,
+    sf_h: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
+    let .Some((idx, sf)) = take_string_format(mut st, sf_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .StringFormat(sf))
+    let .Some(h) = alloc_handle(mut st, .StringFormat(sf)) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+pub fn gdip_set_string_format_align(mut st: GdiplusState, sf_h: u64, align: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if align > STRING_ALIGNMENT_FAR { return GP_INVALID_PARAMETER }
+    let .Some((idx, sf)) = take_string_format(mut st, sf_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .StringFormat(StringFormatObj {
+        flags: sf.flags
+        language: sf.language
+        alignment: align
+        line_alignment: sf.line_alignment
+    }))
+    GP_OK
+}
+
+pub fn gdip_get_string_format_align(mut st: GdiplusState, sf_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, sf)) = take_string_format(mut st, sf_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .StringFormat(sf))
+    if guest_wr_u32(out_va, sf.alignment) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_set_string_format_line_align(mut st: GdiplusState, sf_h: u64, align: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if align > STRING_ALIGNMENT_FAR { return GP_INVALID_PARAMETER }
+    let .Some((idx, sf)) = take_string_format(mut st, sf_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .StringFormat(StringFormatObj {
+        flags: sf.flags
+        language: sf.language
+        alignment: sf.alignment
+        line_alignment: align
+    }))
+    GP_OK
+}
+
+pub fn gdip_get_string_format_line_align(mut st: GdiplusState, sf_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, sf)) = take_string_format(mut st, sf_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .StringFormat(sf))
+    if guest_wr_u32(out_va, sf.line_alignment) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_set_string_format_flags(mut st: GdiplusState, sf_h: u64, flags: i32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((idx, sf)) = take_string_format(mut st, sf_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .StringFormat(StringFormatObj {
+        flags
+        language: sf.language
+        alignment: sf.alignment
+        line_alignment: sf.line_alignment
+    }))
+    GP_OK
+}
+
+pub fn gdip_get_string_format_flags(mut st: GdiplusState, sf_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, sf)) = take_string_format(mut st, sf_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .StringFormat(sf))
+    if guest_wr_i32(out_va, sf.flags) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_string_format_generic_default(mut st: GdiplusState, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    gdip_create_string_format(mut st, 0, 0, out_va)
+}
+
+pub fn gdip_string_format_generic_typographic(mut st: GdiplusState, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let flags = STRING_FORMAT_FLAGS_NO_FIT_BLACK_BOX
+        | STRING_FORMAT_FLAGS_LINE_LIMIT
+        | STRING_FORMAT_FLAGS_NO_CLIP
+    gdip_create_string_format(mut st, flags, 0, out_va)
+}
+
+// ---------------------------------------------------------------------------
+// 10. FontFamily, Font, MeasureString (synthetic "Sans"), DrawString
+// ---------------------------------------------------------------------------
+
+priv fn alloc_synth_font_family(mut st: GdiplusState, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
+    let ff = FontFamilyObj { family_name: SYNTH_FONT_FAMILY.clone() }
+    let .Some(h) = alloc_handle(mut st, .FontFamily(move ff)) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+/// `GdipCreateFontFamilyFromName(name, fontCollection, fontFamily)`.
+/// Maps any non-empty family name to the synthetic built-in `"Sans"` family.
+pub fn gdip_create_font_family_from_name(
+    mut st: GdiplusState,
+    name_va: u64,
+    _coll_h: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(name) = guest_rd_wstr_z(name_va, MAX_WSTR_UNITS) else { return GP_INVALID_PARAMETER }
+    if name.is_empty() { return GP_FONT_FAMILY_NOT_FOUND }
+    alloc_synth_font_family(mut st, out_va)
+}
+
+pub fn gdip_get_generic_font_family(mut st: GdiplusState, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    alloc_synth_font_family(mut st, out_va)
+}
+
+pub fn gdip_delete_font_family(mut st: GdiplusState, ff_h: u64) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if close_handle(mut st, ff_h, .FontFamily).is_none() { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_clone_font_family(mut st: GdiplusState, ff_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if resolve_slot(st, ff_h, .FontFamily).is_none() { return GP_INVALID_PARAMETER }
+    alloc_synth_font_family(mut st, out_va)
+}
+
+pub fn gdip_get_family_name(
+    mut st: GdiplusState,
+    ff_h: u64,
+    out_name_va: u64,
+    _lang: u16,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_name_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, ff)) = take_font_family(mut st, ff_h) else { return GP_INVALID_PARAMETER }
+    let name = ff.family_name.clone()
+    put_obj(mut st, idx, .FontFamily(move ff))
+    match (try win32_rt_base.write_wstr_u16(out_name_va, LF_FACESIZE, name)) {
+        .Ok(_) => GP_OK
+        .Err(_) => GP_INVALID_PARAMETER
+    }
+}
+
+pub fn gdip_get_font_family_metric_u16(
+    st: GdiplusState,
+    ff_h: u64,
+    out_va: u64,
+    val: u16,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || resolve_slot(st, ff_h, .FontFamily).is_none() { return GP_INVALID_PARAMETER }
+    if guest_wr_u16(out_va, val) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_is_style_available(st: GdiplusState, ff_h: u64, _style: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || resolve_slot(st, ff_h, .FontFamily).is_none() { return GP_INVALID_PARAMETER }
+    if guest_wr_i32(out_va, win32_abi_core.TRUE) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_get_em_height(st: GdiplusState, ff_h: u64, _style: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    gdip_get_font_family_metric_u16(st, ff_h, out_va, SYNTH_EM_HEIGHT)
+}
+
+pub fn gdip_get_cell_ascent(st: GdiplusState, ff_h: u64, _style: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    gdip_get_font_family_metric_u16(st, ff_h, out_va, SYNTH_CELL_ASCENT)
+}
+
+pub fn gdip_get_cell_descent(st: GdiplusState, ff_h: u64, _style: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    gdip_get_font_family_metric_u16(st, ff_h, out_va, SYNTH_CELL_DESCENT)
+}
+
+pub fn gdip_get_line_spacing(st: GdiplusState, ff_h: u64, _style: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    gdip_get_font_family_metric_u16(st, ff_h, out_va, SYNTH_LINE_SPACING)
+}
+
+/// `GdipCreateFont(fontFamily, emSize, style, unit, font)`.
+pub fn gdip_create_font(
+    mut st: GdiplusState,
+    ff_h: u64,
+    em_size: f32,
+    style: i32,
+    unit: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
+    if resolve_slot(st, ff_h, .FontFamily).is_none() { return GP_INVALID_PARAMETER }
+    if !std.f32.is_finite(em_size) || em_size <= 0.0 || !is_valid_page_unit(unit) {
+        return GP_INVALID_PARAMETER
+    }
+    let f = FontObj { em_size, style, unit }
+    let .Some(h) = alloc_handle(mut st, .Font(f)) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+pub fn gdip_delete_font(mut st: GdiplusState, font_h: u64) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if close_handle(mut st, font_h, .Font).is_none() { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_clone_font(mut st: GdiplusState, font_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
+    let .Some((idx, f)) = take_font(mut st, font_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .Font(f))
+    let .Some(h) = alloc_handle(mut st, .Font(f)) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+pub fn gdip_get_font_size(mut st: GdiplusState, font_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, f)) = take_font(mut st, font_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .Font(f))
+    if guest_wr_f32(out_va, f.em_size) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_get_font_style(mut st: GdiplusState, font_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, f)) = take_font(mut st, font_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .Font(f))
+    if guest_wr_i32(out_va, f.style) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_get_font_unit(mut st: GdiplusState, font_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, f)) = take_font(mut st, font_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .Font(f))
+    if guest_wr_u32(out_va, f.unit) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+priv fn font_size_in_px(f: FontObj, dpi: f32) -> f64 {
+    f.em_size.to_f64() * unit_to_px_scale(f.unit, dpi)
+}
+
+pub fn gdip_get_font_height_given_dpi(
+    mut st: GdiplusState,
+    font_h: u64,
+    dpi: f32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !std.f32.is_finite(dpi) || dpi <= 0.0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, f)) = take_font(mut st, font_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .Font(f))
+    let h = (font_size_in_px(f, dpi) * SYNTH_LINE_HEIGHT_RATIO).to_f32()
+    if guest_wr_f32(out_va, h) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_get_font_height(
+    mut st: GdiplusState,
+    font_h: u64,
+    g_h: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 { return GP_INVALID_PARAMETER }
+    let dpi = if g_h == 0 {
+        DEFAULT_DPI
+    } else {
+        let .Some((g_idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+        let d = g.dpi_y
+        put_graphics(mut st, g_idx, move g)
+        d
+    }
+    gdip_get_font_height_given_dpi(mut st, font_h, dpi, out_va)
+}
+
+pub fn gdip_get_family(mut st: GdiplusState, font_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if resolve_slot(st, font_h, .Font).is_none() { return GP_INVALID_PARAMETER }
+    alloc_synth_font_family(mut st, out_va)
+}
+
+/// `GdipMeasureString(graphics, string, length, font, layoutRect, stringFormat,
+/// boundingBox, codepointsFitted, linesFilled)`.
+/// Computes deterministic synthetic `"Sans"` metrics (`advance = size * 0.6`,
+/// `line_height = size * 1.2`).
+pub fn gdip_measure_string(
+    mut st: GdiplusState,
+    g_h: u64,
+    str_va: u64,
+    length: i32,
+    font_h: u64,
+    layout_va: u64,
+    sf_h: u64,
+    out_bbox_va: u64,
+    out_fitted_va: u64,
+    out_lines_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_bbox_va == 0 || layout_va == 0 { return GP_INVALID_PARAMETER }
+    let .Some((g_idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    let dpi_y = g.dpi_y
+    let page_unit = g.page_unit
+    put_graphics(mut st, g_idx, move g)
+    let .Some((f_idx, f)) = take_font(mut st, font_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, f_idx, .Font(f))
+    let sf = if sf_h == 0 {
+        StringFormatObj { flags: 0, language: 0, alignment: STRING_ALIGNMENT_NEAR, line_alignment: STRING_ALIGNMENT_NEAR }
+    } else {
+        let .Some((s_idx, s)) = take_string_format(mut st, sf_h) else { return GP_INVALID_PARAMETER }
+        put_obj(mut st, s_idx, .StringFormat(s))
+        s
+    }
+    let .Some(layout) = guest_rd_rect_f(layout_va) else { return GP_INVALID_PARAMETER }
+    if !std.f32.is_finite(layout.x) || !std.f32.is_finite(layout.y) {
+        return GP_INVALID_PARAMETER
+    }
+    let text = if length == 0 && str_va == 0 {
+        ""
+    } else {
+        let .Some(t) = guest_rd_wstr_len(str_va, length) else { return GP_INVALID_PARAMETER }
+        t
+    }
+    let page_scale_px = unit_to_px_scale(page_unit, dpi_y)
+    let size_units = if page_scale_px > 0.0 {
+        font_size_in_px(f, dpi_y) / page_scale_px
+    } else {
+        f.em_size.to_f64()
+    }
+    let adv = size_units * SYNTH_ADVANCE_RATIO
+    let line_h = size_units * SYNTH_LINE_HEIGHT_RATIO
+    let max_w = if std.f32.is_finite(layout.width) && layout.width > 0.0 { layout.width.to_f64() } else { 0.0 }
+    let max_h = if std.f32.is_finite(layout.height) && layout.height > 0.0 { layout.height.to_f64() } else { 0.0 }
+    let max_lines: u64 = if max_h > 0.0 && line_h > 0.0 {
+        let ml = clamp_f64_to_i64(std.f64.floor(max_h / line_h), 0, 1_000_000).to_u64()
+        if ml == 0 && (sf.flags & STRING_FORMAT_FLAGS_LINE_LIMIT) == 0 { 1u64 } else { ml }
+    } else {
+        1_000_000u64
+    }
+
+    let cps: Vec<u32> = Vec.new()
+    for cp in text.chars() {
+        let code: u32 = cp + 0u32
+        cps.push(code)
+    }
+    let total_w: f64 = 0.0
+    let lines: u64 = 0
+    let fitted: u64 = 0
+    if !cps.is_empty() && max_lines > 0 {
+        lines = 1
+        let cur_w: f64 = 0.0
+        let cur_n: u64 = 0
+        let i: u64 = 0
+        while i < cps.len() {
+            let cp = cps[i]
+            if cp == 13u32 || cp == 10u32 {
+                if cur_w > total_w { total_w = cur_w }
+                fitted += 1
+                if cp == 13u32 && i + 1 < cps.len() && cps[i + 1] == 10u32 {
+                    i += 1
+                    fitted += 1
+                }
+                i += 1
+                if i < cps.len() {
+                    if lines >= max_lines { break }
+                    lines += 1
+                    cur_w = 0.0
+                    cur_n = 0
+                }
+                continue
+            }
+            if max_w > 0.0 && cur_n > 0 && cur_w + adv > max_w {
+                if cur_w > total_w { total_w = cur_w }
+                if lines >= max_lines { break }
+                lines += 1
+                cur_w = 0.0
+                cur_n = 0
+            }
+            cur_w += adv
+            cur_n += 1
+            fitted += 1
+            i += 1
+        }
+        if cur_w > total_w { total_w = cur_w }
+    }
+    let total_h = lines.to_f64() * line_h
+    let bx = layout.x.to_f64() + if max_w > total_w {
+        match sf.alignment {
+            STRING_ALIGNMENT_CENTER => (max_w - total_w) * 0.5
+            STRING_ALIGNMENT_FAR => max_w - total_w
+            _ => 0.0
+        }
+    } else {
+        0.0
+    }
+    let by = layout.y.to_f64() + if max_h > total_h {
+        match sf.line_alignment {
+            STRING_ALIGNMENT_CENTER => (max_h - total_h) * 0.5
+            STRING_ALIGNMENT_FAR => max_h - total_h
+            _ => 0.0
+        }
+    } else {
+        0.0
+    }
+    let bbox = GpRectF {
+        x: bx.to_f32()
+        y: by.to_f32()
+        width: total_w.to_f32()
+        height: total_h.to_f32()
+    }
+    if !guest_wr_rect_f(out_bbox_va, bbox) { return GP_INVALID_PARAMETER }
+    if out_fitted_va != 0 {
+        let _ = guest_wr_i32(out_fitted_va, fitted.to_u32().cast_signed())
+    }
+    if out_lines_va != 0 {
+        let _ = guest_wr_i32(out_lines_va, lines.to_u32().cast_signed())
+    }
+    GP_OK
+}
+
+/// `GdipDrawString(graphics, string, length, font, layoutRect, stringFormat, brush)`.
+/// Validates all arguments and returns honest `GP_NOT_IMPLEMENTED` (no host
+/// glyph rasterizer exists in pure-Blood mode).
+pub fn gdip_draw_string(
+    st: GdiplusState,
+    g_h: u64,
+    str_va: u64,
+    length: i32,
+    font_h: u64,
+    layout_va: u64,
+    sf_h: u64,
+    brush_h: u64,
+) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if length < -1 || layout_va == 0 { return GP_INVALID_PARAMETER }
+    if length != 0 && str_va == 0 { return GP_INVALID_PARAMETER }
+    if resolve_slot(st, g_h, .Graphics).is_none()
+        || resolve_slot(st, font_h, .Font).is_none()
+        || resolve_slot(st, brush_h, .SolidBrush).is_none()
+    {
+        return GP_INVALID_PARAMETER
+    }
+    if sf_h != 0 && resolve_slot(st, sf_h, .StringFormat).is_none() {
+        return GP_INVALID_PARAMETER
+    }
+    GP_NOT_IMPLEMENTED
+}

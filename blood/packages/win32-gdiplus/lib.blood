@@ -1,0 +1,1015 @@
+/// Root constants, exact GDI+ Flat API and `dcomp`/`dxva2`/`ddraw` ABI codes,
+/// GUIDs, value structs, disjoint `'6'`-tagged generational handle storage,
+/// unaligned-safe `port_guest_mem` helpers, and caller-owned `GdiplusState`.
+///
+/// Derived strictly clean-room (MIT/Apache-2.0) from Microsoft Learn public
+/// Windows SDK documentation (`gdiplus*.h`, `dcomp.h`, `dxva2api.h`,
+/// `physicalmonitorenumerationapi.h`, `highlevelmonitorconfigurationapi.h`,
+/// `ddraw.h`) and `db/win32_apis.tsv` export names. Zero Wine/LGPL code is
+/// included. Zero new TLS or process-global slots are claimed.
+namespace win32_gdiplus
+
+// ---------------------------------------------------------------------------
+// Package contract, dispatch band, and handle tag
+// ---------------------------------------------------------------------------
+
+/// Package contract version for `win32_gdiplus`.
+pub const ABI_VERSION: u32 = 1
+
+/// Default non-user canonical synthetic dispatch base (ASCII `"GDP"`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4744_5000_0000
+
+/// Byte stride between adjacent synthetic dispatch thunk VAs.
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Reserved export slot indices for `GdiplusNotificationHook` / `Unhook`
+/// (returned via `GdiplusStartupOutput` when `SuppressBackgroundThread != 0`).
+pub const EXPORT_IDX_NOTIFICATION_HOOK: u64 = 2
+pub const EXPORT_IDX_NOTIFICATION_UNHOOK: u64 = 3
+
+/// Mask selecting the 8-bit subsystem tag in bits `56..63`.
+pub const HANDLE_TAG_MASK: u64 = 0xFF00_0000_0000_0000
+
+/// Mask selecting the underlying 56-bit `win32_rt_base.HandleTable` payload.
+pub const HANDLE_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
+
+/// Top-byte handle tag (`0x36 << 56`, ASCII `'6'`), disjoint from untagged
+/// kernel handles (`0x00`, not closed by `CloseHandle`), pseudo-handles
+/// (`0xFF`), and all sibling Win32 subsystems.
+pub const GDIPLUS_HANDLE_TAG: u64 = 0x3600_0000_0000_0000
+
+/// Per-DLL and total export counts registered by `dispatch.blood`.
+pub const GDIPLUS_EXPORT_COUNT: u64 = 190
+pub const DCOMP_EXPORT_COUNT: u64 = 8
+pub const DXVA2_EXPORT_COUNT: u64 = 12
+pub const DDRAW_EXPORT_COUNT: u64 = 9
+pub const TOTAL_EXPORT_COUNT: u64 =
+    GDIPLUS_EXPORT_COUNT + DCOMP_EXPORT_COUNT + DXVA2_EXPORT_COUNT + DDRAW_EXPORT_COUNT
+
+/// Exclusive upper bound of the default dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (TOTAL_EXPORT_COUNT * DISPATCH_STRIDE)
+
+// ---------------------------------------------------------------------------
+// Allocation caps and defaults
+// ---------------------------------------------------------------------------
+
+/// Maximum bitmap width or height accepted (16,384 px).
+pub const MAX_IMAGE_DIM: u32 = 16_384
+
+/// Maximum single bitmap or `GdipAlloc` allocation size (256 MiB).
+pub const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024
+
+/// Maximum file size read through the sandboxed `Vfs` (256 MiB).
+pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024
+
+/// Maximum UTF-16 code units scanned or read for strings.
+pub const MAX_WSTR_UNITS: u64 = 65_536
+
+/// Maximum points transformed in a single `GdipTransformMatrixPoints*` call.
+pub const MAX_TRANSFORM_POINTS: u64 = 1_048_576
+
+/// Maximum points stored inside a single `GpPath`.
+pub const MAX_PATH_POINTS: u64 = 1_048_576
+
+/// Maximum nested `GdipSaveGraphics` snapshots per `GpGraphics`.
+pub const MAX_SAVED_GRAPHICS_STATES: u64 = 4_096
+
+/// Maximum `PHYSICAL_MONITOR` entries accepted by `DestroyPhysicalMonitors`.
+pub const MAX_PHYSICAL_MONITORS: u64 = 4_096
+
+/// Standard Windows default logical DPI.
+pub const DEFAULT_DPI: f32 = 96.0
+
+/// `LF_FACESIZE` code-unit capacity for `GdipGetFamilyName`.
+pub const LF_FACESIZE: u64 = 32
+
+// ---------------------------------------------------------------------------
+// GDI+ `Status` / `GpStatus` codes (`gdiplustypes.h`)
+// ---------------------------------------------------------------------------
+
+pub const GP_OK: u32 = 0
+pub const GP_GENERIC_ERROR: u32 = 1
+pub const GP_INVALID_PARAMETER: u32 = 2
+pub const GP_OUT_OF_MEMORY: u32 = 3
+pub const GP_OBJECT_BUSY: u32 = 4
+pub const GP_INSUFFICIENT_BUFFER: u32 = 5
+pub const GP_NOT_IMPLEMENTED: u32 = 6
+pub const GP_WIN32_ERROR: u32 = 7
+pub const GP_WRONG_STATE: u32 = 8
+pub const GP_ABORTED: u32 = 9
+pub const GP_FILE_NOT_FOUND: u32 = 10
+pub const GP_VALUE_OVERFLOW: u32 = 11
+pub const GP_ACCESS_DENIED: u32 = 12
+pub const GP_UNKNOWN_IMAGE_FORMAT: u32 = 13
+pub const GP_FONT_FAMILY_NOT_FOUND: u32 = 14
+pub const GP_FONT_STYLE_NOT_FOUND: u32 = 15
+pub const GP_NOT_TRUE_TYPE_FONT: u32 = 16
+pub const GP_UNSUPPORTED_GDIPLUS_VERSION: u32 = 17
+pub const GP_GDIPLUS_NOT_INITIALIZED: u32 = 18
+pub const GP_PROPERTY_NOT_FOUND: u32 = 19
+pub const GP_PROPERTY_NOT_SUPPORTED: u32 = 20
+
+// ---------------------------------------------------------------------------
+// GDI+ `PixelFormat` (`gdipluspixelformats.h`)
+// ---------------------------------------------------------------------------
+
+pub const PIXEL_FORMAT_INDEXED: i32 = 0x0001_0000
+pub const PIXEL_FORMAT_GDI: i32 = 0x0002_0000
+pub const PIXEL_FORMAT_ALPHA: i32 = 0x0004_0000
+pub const PIXEL_FORMAT_PALPHA: i32 = 0x0008_0000
+pub const PIXEL_FORMAT_EXTENDED: i32 = 0x0010_0000
+pub const PIXEL_FORMAT_CANONICAL: i32 = 0x0020_0000
+
+pub const PIXEL_FORMAT_UNDEFINED: i32 = 0
+pub const PIXEL_FORMAT_DONT_CARE: i32 = 0
+pub const PIXEL_FORMAT_24BPP_RGB: i32 = 0x0002_1808
+pub const PIXEL_FORMAT_32BPP_RGB: i32 = 0x0002_2009
+pub const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x0026_200A
+pub const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200B
+
+// ---------------------------------------------------------------------------
+// GDI+ enums (`gdiplusenums.h` / `gdiplusimaging.h`)
+// ---------------------------------------------------------------------------
+
+pub const IMAGE_TYPE_UNKNOWN: u32 = 0
+pub const IMAGE_TYPE_BITMAP: u32 = 1
+pub const IMAGE_TYPE_METAFILE: u32 = 2
+
+pub const UNIT_WORLD: u32 = 0
+pub const UNIT_DISPLAY: u32 = 1
+pub const UNIT_PIXEL: u32 = 2
+pub const UNIT_POINT: u32 = 3
+pub const UNIT_INCH: u32 = 4
+pub const UNIT_DOCUMENT: u32 = 5
+pub const UNIT_MILLIMETER: u32 = 6
+
+pub const MATRIX_ORDER_PREPEND: u32 = 0
+pub const MATRIX_ORDER_APPEND: u32 = 1
+
+pub const COMBINE_MODE_REPLACE: u32 = 0
+pub const COMBINE_MODE_INTERSECT: u32 = 1
+pub const COMBINE_MODE_UNION: u32 = 2
+pub const COMBINE_MODE_XOR: u32 = 3
+pub const COMBINE_MODE_EXCLUDE: u32 = 4
+pub const COMBINE_MODE_COMPLEMENT: u32 = 5
+
+pub const COMPOSITING_MODE_SOURCE_OVER: u32 = 0
+pub const COMPOSITING_MODE_SOURCE_COPY: u32 = 1
+
+pub const COMPOSITING_QUALITY_INVALID: i32 = -1
+pub const COMPOSITING_QUALITY_DEFAULT: i32 = 0
+pub const COMPOSITING_QUALITY_HIGH_SPEED: i32 = 1
+pub const COMPOSITING_QUALITY_HIGH_QUALITY: i32 = 2
+pub const COMPOSITING_QUALITY_GAMMA_CORRECTED: i32 = 3
+pub const COMPOSITING_QUALITY_ASSUME_LINEAR: i32 = 4
+
+pub const SMOOTHING_MODE_INVALID: i32 = -1
+pub const SMOOTHING_MODE_DEFAULT: i32 = 0
+pub const SMOOTHING_MODE_HIGH_SPEED: i32 = 1
+pub const SMOOTHING_MODE_HIGH_QUALITY: i32 = 2
+pub const SMOOTHING_MODE_NONE: i32 = 3
+pub const SMOOTHING_MODE_ANTI_ALIAS: i32 = 4
+pub const SMOOTHING_MODE_ANTI_ALIAS_8X8: i32 = 5
+
+pub const INTERPOLATION_MODE_INVALID: i32 = -1
+pub const INTERPOLATION_MODE_DEFAULT: i32 = 0
+pub const INTERPOLATION_MODE_LOW_QUALITY: i32 = 1
+pub const INTERPOLATION_MODE_HIGH_QUALITY: i32 = 2
+pub const INTERPOLATION_MODE_BILINEAR: i32 = 3
+pub const INTERPOLATION_MODE_BICUBIC: i32 = 4
+pub const INTERPOLATION_MODE_NEAREST_NEIGHBOR: i32 = 5
+pub const INTERPOLATION_MODE_HIGH_QUALITY_BILINEAR: i32 = 6
+pub const INTERPOLATION_MODE_HIGH_QUALITY_BICUBIC: i32 = 7
+
+pub const PIXEL_OFFSET_MODE_INVALID: i32 = -1
+pub const PIXEL_OFFSET_MODE_DEFAULT: i32 = 0
+pub const PIXEL_OFFSET_MODE_HIGH_SPEED: i32 = 1
+pub const PIXEL_OFFSET_MODE_HIGH_QUALITY: i32 = 2
+pub const PIXEL_OFFSET_MODE_NONE: i32 = 3
+pub const PIXEL_OFFSET_MODE_HALF: i32 = 4
+
+pub const TEXT_RENDERING_HINT_SYSTEM_DEFAULT: u32 = 0
+pub const TEXT_RENDERING_HINT_SINGLE_BIT_PER_PIXEL_GRID_FIT: u32 = 1
+pub const TEXT_RENDERING_HINT_SINGLE_BIT_PER_PIXEL: u32 = 2
+pub const TEXT_RENDERING_HINT_ANTI_ALIAS_GRID_FIT: u32 = 3
+pub const TEXT_RENDERING_HINT_ANTI_ALIAS: u32 = 4
+pub const TEXT_RENDERING_HINT_CLEAR_TYPE_GRID_FIT: u32 = 5
+
+pub const FLUSH_INTENTION_FLUSH: u32 = 0
+pub const FLUSH_INTENTION_SYNC: u32 = 1
+
+pub const FILL_MODE_ALTERNATE: u32 = 0
+pub const FILL_MODE_WINDING: u32 = 1
+
+pub const PATH_POINT_TYPE_START: u8 = 0
+pub const PATH_POINT_TYPE_LINE: u8 = 1
+pub const PATH_POINT_TYPE_CLOSE_SUBPATH: u8 = 0x80
+
+pub const BRUSH_TYPE_SOLID_COLOR: u32 = 0
+pub const PEN_TYPE_SOLID_COLOR: u32 = 0
+
+pub const STRING_ALIGNMENT_NEAR: u32 = 0
+pub const STRING_ALIGNMENT_CENTER: u32 = 1
+pub const STRING_ALIGNMENT_FAR: u32 = 2
+
+pub const STRING_FORMAT_FLAGS_NO_FIT_BLACK_BOX: i32 = 0x0000_0004
+pub const STRING_FORMAT_FLAGS_LINE_LIMIT: i32 = 0x0000_2000
+pub const STRING_FORMAT_FLAGS_NO_CLIP: i32 = 0x0000_4000
+
+pub const IMAGE_LOCK_MODE_READ: u32 = 1
+pub const IMAGE_LOCK_MODE_WRITE: u32 = 2
+pub const IMAGE_LOCK_MODE_USER_INPUT_BUF: u32 = 4
+
+pub const IMAGE_FLAGS_HAS_ALPHA: u32 = 0x0000_0002
+pub const IMAGE_FLAGS_COLOR_SPACE_RGB: u32 = 0x0000_0010
+pub const IMAGE_FLAGS_HAS_REAL_DPI: u32 = 0x0000_1000
+pub const IMAGE_FLAGS_HAS_REAL_PIXEL_SIZE: u32 = 0x0000_2000
+
+pub const IMAGE_CODEC_FLAGS_ENCODER: u32 = 0x0000_0001
+pub const IMAGE_CODEC_FLAGS_DECODER: u32 = 0x0000_0002
+pub const IMAGE_CODEC_FLAGS_SUPPORT_BITMAP: u32 = 0x0000_0004
+pub const IMAGE_CODEC_FLAGS_BUILTIN: u32 = 0x0001_0000
+
+/// Win64 `sizeof(GdiplusStartupInput)` (`GdiplusVersion` at `+0x00`,
+/// `SuppressBackgroundThread` at `+0x10`).
+pub const GDIPLUS_STARTUP_INPUT_SIZE: u64 = 24
+/// Win64 `sizeof(GdiplusStartupOutput)`.
+pub const GDIPLUS_STARTUP_OUTPUT_SIZE: u64 = 16
+/// Win64 `sizeof(BitmapData)`.
+pub const BITMAP_DATA_SIZE: u64 = 32
+/// Win64 `sizeof(ImageCodecInfo)`.
+pub const IMAGE_CODEC_INFO_SIZE: u64 = 104
+
+// ---------------------------------------------------------------------------
+// Exact GDI+ image format, codec, and frame-dimension GUIDs
+// ---------------------------------------------------------------------------
+
+pub const IMAGE_FORMAT_UNDEFINED: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB96B_3CA9
+    data2: 0x0728
+    data3: 0x11D3
+    data4: [0x9D, 0x7B, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E]
+}
+
+pub const IMAGE_FORMAT_MEMORY_BMP: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB96B_3CAA
+    data2: 0x0728
+    data3: 0x11D3
+    data4: [0x9D, 0x7B, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E]
+}
+
+pub const IMAGE_FORMAT_BMP: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB96B_3CAB
+    data2: 0x0728
+    data3: 0x11D3
+    data4: [0x9D, 0x7B, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E]
+}
+
+pub const CLSID_BMP_CODEC: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x557C_F400
+    data2: 0x1A04
+    data3: 0x11D3
+    data4: [0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E]
+}
+
+pub const FRAME_DIMENSION_PAGE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x7462_DC86
+    data2: 0x6180
+    data3: 0x4C7E
+    data4: [0x8E, 0x3F, 0xEE, 0x73, 0x33, 0xA7, 0xA4, 0x83]
+}
+
+// ---------------------------------------------------------------------------
+// `dxva2.dll` and `ddraw.dll` constants
+// ---------------------------------------------------------------------------
+
+/// `PHYSICAL_MONITOR_DESCRIPTION_SIZE` in `WCHAR` units (`128`).
+pub const PHYSICAL_MONITOR_DESCRIPTION_SIZE: u64 = 128
+
+/// Win64 `sizeof(PHYSICAL_MONITOR)` (`HANDLE` 8 B + `WCHAR[128]` 256 B = 264 B).
+pub const PHYSICAL_MONITOR_SIZE: u64 = 8 + PHYSICAL_MONITOR_DESCRIPTION_SIZE * 2
+
+/// Synthetic monitor description reported by `GetPhysicalMonitorsFromHMONITOR`.
+pub const SYNTHETIC_MONITOR_DESCRIPTION: str = "Generic PnP Monitor"
+
+/// `MC_DISPLAY_TECHNOLOGY_TYPE` (`highlevelmonitorconfigurationapi.h`).
+pub const MC_SHADOW_MASK_CATHODE_RAY_TUBE: u32 = 0
+pub const MC_THIN_FILM_TRANSISTOR: u32 = 2
+
+/// `ddraw.h` HRESULT aliases.
+pub const DD_OK: i32 = win32_abi_core.S_OK
+pub const DDERR_UNSUPPORTED: i32 = win32_abi_core.E_NOTIMPL
+pub const DDERR_INVALIDPARAMS: i32 = win32_abi_core.E_INVALIDARG
+pub const DDERR_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const DDERR_GENERIC: i32 = win32_abi_core.E_FAIL
+
+// ---------------------------------------------------------------------------
+// Shared ABI value types (all <= 64 B)
+// ---------------------------------------------------------------------------
+
+/// Row-vector 3x2 affine transform (`[m11, m12, m21, m22, dx, dy]`, 24 bytes).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct GpMatrix {
+    pub m11: f32 = 1.0
+    pub m12: f32 = 0.0
+    pub m21: f32 = 0.0
+    pub m22: f32 = 1.0
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+}
+
+impl std.Default for GpMatrix {
+    fn default() -> GpMatrix {
+        GpMatrix.identity()
+    }
+}
+
+pub fn GpMatrix.identity() -> GpMatrix {
+    GpMatrix { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, dx: 0.0, dy: 0.0 }
+}
+
+/// GDI+ `RectF` (`x, y, width, height`, 16 bytes).
+@repr(C)
+@derive(Copy, Default, Eq, Show)
+pub struct GpRectF {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+}
+
+/// GDI+ `Rect` (`x, y, width, height`, 16 bytes).
+@repr(C)
+@derive(Copy, Default, Eq, Show)
+pub struct GpRect {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: i32 = 0
+    pub height: i32 = 0
+}
+
+/// GDI+ `PointF` (`x, y`, 8 bytes).
+@repr(C)
+@derive(Copy, Default, Eq, Show)
+pub struct GpPointF {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+/// Supported pixel formats for bitmap creation and `LockBits` conversion.
+@derive(Copy, Eq, Hash, Show)
+pub enum SupportedPixelFormat {
+    Rgb24
+    Rgb32
+    Argb32
+    Pargb32
+}
+
+pub fn SupportedPixelFormat.from_raw(fmt: i32) -> Option<SupportedPixelFormat> {
+    if fmt == PIXEL_FORMAT_24BPP_RGB { return .Some(.Rgb24) }
+    if fmt == PIXEL_FORMAT_32BPP_RGB { return .Some(.Rgb32) }
+    if fmt == PIXEL_FORMAT_32BPP_ARGB { return .Some(.Argb32) }
+    if fmt == PIXEL_FORMAT_32BPP_PARGB { return .Some(.Pargb32) }
+    .None
+}
+
+pub fn SupportedPixelFormat.to_raw(fmt: SupportedPixelFormat) -> i32 {
+    match fmt {
+        .Rgb24 => PIXEL_FORMAT_24BPP_RGB
+        .Rgb32 => PIXEL_FORMAT_32BPP_RGB
+        .Argb32 => PIXEL_FORMAT_32BPP_ARGB
+        .Pargb32 => PIXEL_FORMAT_32BPP_PARGB
+    }
+}
+
+pub fn SupportedPixelFormat.bytes_per_pixel(fmt: SupportedPixelFormat) -> u64 {
+    match fmt {
+        .Rgb24 => 3
+        .Rgb32 | .Argb32 | .Pargb32 => 4
+    }
+}
+
+pub fn SupportedPixelFormat.has_alpha(fmt: SupportedPixelFormat) -> bool {
+    fmt is .Argb32 | .Pargb32
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest-memory helpers (`port_guest_mem`, align 1)
+// ---------------------------------------------------------------------------
+
+pub fn hr_to_rax(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+pub fn bool_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+pub fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFF).to_u32()
+}
+
+pub fn low_i32(v: u64) -> i32 {
+    low_u32(v).cast_signed()
+}
+
+priv fn guest_span_ok(addr: u64, len: u64) -> bool {
+    if addr == 0 {
+        return false
+    }
+    (try port_bytes.checked_add_u64(addr, len)).is_ok()
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    .Some(guest_rd_u32(addr)?.cast_signed())
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    .Some(std.f32.from_bits(guest_rd_u32(addr)?))
+}
+
+priv fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+priv fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, v.cast_unsigned())
+}
+
+priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+priv fn guest_wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, std.f32.to_bits(v))
+}
+
+priv fn guest_zero_out_ptr(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0 {
+        let _ = guest_wr_u64(addr, 0)
+    }
+}
+
+priv fn guest_zero_span(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0 { return true }
+    if !guest_span_ok(addr, len) { return false }
+    port_guest_mem.GuestMemSys.zero(addr, len)
+    true
+}
+
+priv fn guest_rd_bytes_into(addr: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let len = dst.len()
+    if len == 0 { return true }
+    if !guest_span_ok(addr, len) { return false }
+    (try port_guest_mem.read_into(addr, mut dst)).is_ok()
+}
+
+priv fn guest_wr_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let len = data.len()
+    if len == 0 { return true }
+    if !guest_span_ok(addr, len) { return false }
+    (try port_guest_mem.write_from(addr, data)).is_ok()
+}
+
+priv fn guest_wr_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+    let enc = g.to_le_bytes()
+    guest_wr_bytes(addr, enc)
+}
+
+priv fn guest_rd_rect_f(addr: u64) -> Option<GpRectF> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 16) { return .None }
+    .Some(GpRectF {
+        x: guest_rd_f32(addr)?
+        y: guest_rd_f32(addr + 4)?
+        width: guest_rd_f32(addr + 8)?
+        height: guest_rd_f32(addr + 12)?
+    })
+}
+
+priv fn guest_wr_rect_f(addr: u64, r: GpRectF) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 16) { return false }
+    let _ = guest_wr_f32(addr, r.x)
+    let _ = guest_wr_f32(addr + 4, r.y)
+    let _ = guest_wr_f32(addr + 8, r.width)
+    let _ = guest_wr_f32(addr + 12, r.height)
+    true
+}
+
+priv fn guest_rd_rect_i(addr: u64) -> Option<GpRect> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 16) { return .None }
+    .Some(GpRect {
+        x: guest_rd_i32(addr)?
+        y: guest_rd_i32(addr + 4)?
+        width: guest_rd_i32(addr + 8)?
+        height: guest_rd_i32(addr + 12)?
+    })
+}
+
+priv fn guest_wr_rect_i(addr: u64, r: GpRect) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 16) { return false }
+    let _ = guest_wr_i32(addr, r.x)
+    let _ = guest_wr_i32(addr + 4, r.y)
+    let _ = guest_wr_i32(addr + 8, r.width)
+    let _ = guest_wr_i32(addr + 12, r.height)
+    true
+}
+
+priv fn guest_rd_wstr_z(addr: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return .None }
+    (try win32_rt_base.read_wstr_u16_lossy(addr, max_units)).ok()
+}
+
+priv fn guest_rd_wstr_len(addr: u64, length: i32) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || length < -1 { return .None }
+    if length == -1 {
+        return guest_rd_wstr_z(addr, MAX_WSTR_UNITS)
+    }
+    let count = length.to_i64().to_u64()
+    if count > MAX_WSTR_UNITS { return .None }
+    if count == 0 { return .Some("") }
+    let byte_len = count * 2
+    if !guest_span_ok(addr, byte_len) { return .None }
+    let raw = Vec.zeroed_u8(byte_len)
+    if !guest_rd_bytes_into(addr, mut raw.view_of_mut()) { return .None }
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok()
+}
+
+/// Set Win32 `LastError` using `win32_rt_base`'s shared fast TLS slot `3`.
+priv fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+// ---------------------------------------------------------------------------
+// Internal object records and tagged generational handle table
+// ---------------------------------------------------------------------------
+
+/// Active `GdipBitmapLockBits` lease tracked on the host side.
+@derive(Copy, Eq)
+pub struct BitmapLock {
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+    pub stride: i32
+    pub format: SupportedPixelFormat
+    pub flags: u32
+    pub buf_va: u64
+    pub owns_heap_buf: bool
+    pub token: u64
+}
+
+/// Software-backed GDI+ bitmap.
+///
+/// Pixels are stored tightly packed as 4 bytes per pixel (`[B, G, R, A]`,
+/// row-major top-down, stride `width * 4`). For `Pargb32`, `B/G/R` hold
+/// premultiplied values so `LockBits(PixelFormat32bppPARGB)` is lossless; for
+/// `Argb32`, `Rgb32`, and `Rgb24`, `B/G/R` hold straight channels (with `A = 255`
+/// for `Rgb24`/`Rgb32`).
+pub struct BitmapObj {
+    pub width: u32
+    pub height: u32
+    pub format: SupportedPixelFormat
+    pub raw_format: port_bytes.Guid
+    pub dpi_x: f32
+    pub dpi_y: f32
+    pub has_real_dpi: bool
+    pub pixels: Vec<u8>
+    pub active_lock: Option<BitmapLock>
+}
+
+/// Snapshot captured by `GdipSaveGraphics` and restored by `GdipRestoreGraphics`.
+pub struct GraphicsSnapshot {
+    pub id: u32
+    pub smoothing_mode: i32
+    pub interpolation_mode: i32
+    pub compositing_mode: u32
+    pub compositing_quality: i32
+    pub pixel_offset_mode: i32
+    pub text_rendering_hint: u32
+    pub page_unit: u32
+    pub page_scale: f32
+    pub clip: Option<GpRectF>
+    pub world_transform: GpMatrix
+}
+
+/// GDI+ graphics context (either headless or bound to a live `BitmapObj` handle).
+pub struct GraphicsObj {
+    /// Tagged handle of the backing bitmap, or `0` for headless HDC/HWND contexts.
+    pub target_bitmap: u64
+    pub dpi_x: f32
+    pub dpi_y: f32
+    pub smoothing_mode: i32
+    pub interpolation_mode: i32
+    pub compositing_mode: u32
+    pub compositing_quality: i32
+    pub pixel_offset_mode: i32
+    pub text_rendering_hint: u32
+    pub page_unit: u32
+    pub page_scale: f32
+    /// Active axis-aligned device-space clip rect (`.None` = unclipped/infinite).
+    pub clip: Option<GpRectF>
+    pub world_transform: GpMatrix
+    pub saved_states: Vec<GraphicsSnapshot>
+    pub next_state_id: u32
+}
+
+@derive(Copy, Eq)
+pub struct SolidBrushObj {
+    pub color: u32
+}
+
+@derive(Copy, Eq)
+pub struct PenObj {
+    pub color: u32
+    pub width: f32
+    pub unit: u32
+}
+
+pub struct PathObj {
+    pub fill_mode: u32
+    pub points: Vec<GpPointF>
+    pub types: Vec<u8>
+    pub start_new_figure: bool
+}
+
+@derive(Copy, Eq)
+pub struct StringFormatObj {
+    pub flags: i32
+    pub language: u16
+    pub alignment: u32
+    pub line_alignment: u32
+}
+
+pub struct FontFamilyObj {
+    /// Always `"Sans"` — clearly documented synthetic fallback family.
+    pub family_name: str
+}
+
+@derive(Copy, Eq)
+pub struct FontObj {
+    pub em_size: f32
+    pub style: i32
+    pub unit: u32
+}
+
+@derive(Copy, Eq)
+pub struct ImageAttributesObj {
+    pub wrap_mode: u32
+}
+
+@derive(Copy, Eq)
+pub struct PhysicalMonitorObj {
+    pub hmonitor: u64
+}
+
+/// Discriminant stored inside the generational `HandleTable` alongside the slot index.
+@derive(Copy, Eq, Hash, Show)
+pub enum ObjKind {
+    StartupToken
+    NotificationHook
+    Bitmap
+    Graphics
+    SolidBrush
+    Pen
+    Matrix
+    Path
+    StringFormat
+    FontFamily
+    Font
+    ImageAttributes
+    PhysicalMonitor
+}
+
+/// Compact `Copy` handle entry mapping a generational handle to `GdiplusState.objects[idx]`.
+@derive(Copy, Eq)
+priv struct ObjRef {
+    kind: ObjKind
+    idx: u32
+}
+
+pub enum GdiplusObject {
+    StartupToken
+    NotificationHook
+    Bitmap(BitmapObj)
+    Graphics(GraphicsObj)
+    SolidBrush(SolidBrushObj)
+    Pen(PenObj)
+    Matrix(GpMatrix)
+    Path(PathObj)
+    StringFormat(StringFormatObj)
+    FontFamily(FontFamilyObj)
+    Font(FontObj)
+    ImageAttributes(ImageAttributesObj)
+    PhysicalMonitor(PhysicalMonitorObj)
+}
+
+pub fn GdiplusObject.kind(obj: GdiplusObject) -> ObjKind {
+    match obj {
+        .StartupToken => .StartupToken
+        .NotificationHook => .NotificationHook
+        .Bitmap(_) => .Bitmap
+        .Graphics(_) => .Graphics
+        .SolidBrush(_) => .SolidBrush
+        .Pen(_) => .Pen
+        .Matrix(_) => .Matrix
+        .Path(_) => .Path
+        .StringFormat(_) => .StringFormat
+        .FontFamily(_) => .FontFamily
+        .Font(_) => .Font
+        .ImageAttributes(_) => .ImageAttributes
+        .PhysicalMonitor(_) => .PhysicalMonitor
+    }
+}
+
+/// Attach `GDIPLUS_HANDLE_TAG` (`0x36 << 56`, `'6'`) to a raw `HandleTable` handle.
+pub fn tag_handle(raw: u64) -> u64 {
+    GDIPLUS_HANDLE_TAG | (raw & HANDLE_PAYLOAD_MASK)
+}
+
+/// Strip `GDIPLUS_HANDLE_TAG`, returning `.None` for null, untagged, or foreign-tagged handles.
+pub fn untag_handle(h: u64) -> Option<u64> {
+    if (h & HANDLE_TAG_MASK) != GDIPLUS_HANDLE_TAG {
+        return .None
+    }
+    let raw = h & HANDLE_PAYLOAD_MASK
+    if raw == 0 { return .None }
+    .Some(raw)
+}
+
+/// Return `true` iff `h` carries the `win32_gdiplus` top-byte tag `'6'` (`0x36 << 56`).
+pub fn is_gdiplus_handle(h: u64) -> bool {
+    (h & HANDLE_TAG_MASK) == GDIPLUS_HANDLE_TAG
+}
+
+// ---------------------------------------------------------------------------
+// Caller-owned `GdiplusState`
+// ---------------------------------------------------------------------------
+
+/// Owned runtime state for `gdiplus.dll`, `dcomp.dll`, `dxva2.dll`, and
+/// `ddraw.dll`.
+///
+/// Allocates no guest memory until `GdipAlloc` or `GdipBitmapLockBits` runs
+/// (lazy `win32_rt_base.GuestHeap`). Call `destroy` (idempotent) to release the
+/// `GuestHeap` and all tracked handles.
+pub struct GdiplusState {
+    pub dispatch_base: u64
+    priv handles: win32_rt_base.HandleTable<ObjRef>
+    priv objects: Vec<Option<GdiplusObject>>
+    priv free_slots: Vec<u32>
+    priv startup_count: u32
+    priv next_lock_token: u64
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv vfs: Option<win32_rt_base.Vfs>
+    priv destroyed: bool
+}
+
+/// Construct a fresh, uninitialized `GdiplusState` bound to `DISPATCH_BASE`.
+pub fn GdiplusState.new() -> GdiplusState {
+    GdiplusState.new_at(DISPATCH_BASE)
+}
+
+/// Construct a fresh, uninitialized `GdiplusState` bound to `dispatch_base`.
+pub fn GdiplusState.new_at(dispatch_base: u64) -> GdiplusState {
+    GdiplusState {
+        dispatch_base
+        handles: win32_rt_base.HandleTable.new()
+        objects: Vec.new()
+        free_slots: Vec.new()
+        startup_count: 0
+        next_lock_token: 1
+        heap: .None
+        vfs: .None
+        destroyed: false
+    }
+}
+
+/// Construct a fresh `GdiplusState` configured with a sandboxed Windows `Vfs`.
+pub fn GdiplusState.with_vfs(move vfs: win32_rt_base.Vfs) -> GdiplusState {
+    let st = GdiplusState.new()
+    st.vfs = .Some(move vfs)
+    st
+}
+
+/// Attach or replace the sandboxed `Vfs` used by file-loading GDI+ APIs.
+pub fn GdiplusState.set_vfs(mut st: GdiplusState, move vfs: win32_rt_base.Vfs) {
+    st.vfs = .Some(move vfs)
+}
+
+/// Clear the attached `Vfs` so file-loading GDI+ APIs fail closed (`FileNotFound`).
+pub fn GdiplusState.clear_vfs(mut st: GdiplusState) {
+    st.vfs = .None
+}
+
+/// Number of active `GdiplusStartup` sessions not yet matched by `GdiplusShutdown`.
+pub fn GdiplusState.startup_count(st: GdiplusState) -> u32 {
+    st.startup_count
+}
+
+/// True iff GDI+ has at least one active `GdiplusStartup` session and is not destroyed.
+pub fn GdiplusState.is_initialized(st: GdiplusState) -> bool {
+    !st.destroyed && st.startup_count > 0
+}
+
+/// Total number of currently live `'6'`-tagged handles (GDI+ objects, tokens, monitors).
+pub fn GdiplusState.live_handle_count(st: GdiplusState) -> u64 {
+    st.handles.handle_count()
+}
+
+/// Number of live allocations inside the lazy `GuestHeap`.
+pub fn GdiplusState.heap_live_blocks(st: GdiplusState) -> u64 {
+    match st.heap {
+        .Some(h) => h.stats().live_blocks
+        .None => 0
+    }
+}
+
+/// Return the `ObjKind` of a live `'6'`-tagged handle, or `.None` if invalid/stale.
+pub fn GdiplusState.handle_kind(st: GdiplusState, h: u64) -> Option<ObjKind> {
+    if st.destroyed { return .None }
+    let raw = untag_handle(h)?
+    let r = st.handles.get(raw)?
+    .Some(r.kind)
+}
+
+/// Return `true` after `GdiplusState.destroy` has run.
+pub fn GdiplusState.is_destroyed(st: GdiplusState) -> bool {
+    st.destroyed
+}
+
+/// Destroy the lazy `GuestHeap`, clear all host-side objects and handles, and
+/// drop any attached `Vfs`. Idempotent.
+pub fn GdiplusState.destroy(mut st: GdiplusState) needs { port_guest_mem.GuestMemSys } {
+    st.destroyed = true
+    if std.mem.replace(mut st.heap, .None) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    st.handles = win32_rt_base.HandleTable.new()
+    st.objects.clear()
+    st.free_slots.clear()
+    st.startup_count = 0
+    st.vfs = .None
+}
+
+// ---------------------------------------------------------------------------
+// Internal handle-table and lazy `GuestHeap` helpers
+// ---------------------------------------------------------------------------
+
+priv fn alloc_handle(mut st: GdiplusState, move obj: GdiplusObject) -> Option<u64> {
+    if st.destroyed { return .None }
+    let kind = obj.kind()
+    let idx: u32 = match st.free_slots.try_pop() {
+        .Some(reuse) => {
+            st.objects[reuse.to_u64()] = .Some(move obj)
+            reuse
+        }
+        .None => {
+            let len = st.objects.len()
+            if len >= std.u32.MAX.to_u64() { return .None }
+            let new_idx = len.to_u32()
+            st.objects.push(.Some(move obj))
+            new_idx
+        }
+    }
+    match (try st.handles.insert(.Other, ObjRef { kind, idx })) {
+        .Ok(raw) => .Some(tag_handle(raw))
+        .Err(_) => {
+            st.objects[idx.to_u64()] = .None
+            st.free_slots.push(idx)
+            .None
+        }
+    }
+}
+
+priv fn resolve_slot(st: GdiplusState, h: u64, expected: ObjKind) -> Option<u64> {
+    if st.destroyed { return .None }
+    let raw = untag_handle(h)?
+    let r = st.handles.get(raw)?
+    if r.kind != expected { return .None }
+    let idx = r.idx.to_u64()
+    if idx >= st.objects.len() { return .None }
+    .Some(idx)
+}
+
+priv fn take_obj(mut st: GdiplusState, h: u64, expected: ObjKind) -> Option<(u64, GdiplusObject)> {
+    let idx = resolve_slot(st, h, expected)?
+    let obj = std.mem.replace(mut st.objects[idx], .None)?
+    .Some((idx, move obj))
+}
+
+priv fn put_obj(mut st: GdiplusState, idx: u64, move obj: GdiplusObject) {
+    if idx < st.objects.len() {
+        st.objects[idx] = .Some(move obj)
+    }
+}
+
+priv fn close_handle(mut st: GdiplusState, h: u64, expected: ObjKind) -> Option<GdiplusObject> {
+    if st.destroyed { return .None }
+    let raw = untag_handle(h)?
+    let idx: u32 = match st.handles.get(raw) {
+        .Some(r) => {
+            if r.kind != expected { return .None }
+            r.idx
+        }
+        .None => return .None
+    }
+    match (try st.handles.close(raw)) {
+        .Ok(_) => {}
+        .Err(_) => return .None
+    }
+    let idx_u64 = idx.to_u64()
+    let obj = if idx_u64 < st.objects.len() {
+        std.mem.replace(mut st.objects[idx_u64], .None)
+    } else {
+        .None
+    }
+    st.free_slots.push(idx)
+    obj
+}
+
+priv fn next_lock_token(mut st: GdiplusState) -> u64 {
+    let tok = st.next_lock_token
+    st.next_lock_token = if tok == std.u64.MAX { 1 } else { tok + 1 }
+    tok
+}
+
+priv fn heap_alloc_zeroed(mut st: GdiplusState, len: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || len > MAX_IMAGE_BYTES { return .None }
+    let req = if len == 0 { 1u64 } else { len }
+    let heap = match std.mem.replace(mut st.heap, .None) {
+        .Some(existing) => move existing
+        .None => (try win32_rt_base.GuestHeap.create(0, 0, 0)).ok()?
+    }
+    let res = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, req)).ok()
+    st.heap = .Some(move heap)
+    res
+}
+
+priv fn heap_free_ptr(mut st: GdiplusState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0 { return }
+    let .Some(heap) = std.mem.replace(mut st.heap, .None) else { return }
+    let _ = (try heap.free(ptr)).is_ok()
+    st.heap = .Some(move heap)
+}
+
+priv fn increment_startup(mut st: GdiplusState) -> bool {
+    if st.startup_count == std.u32.MAX { return false }
+    st.startup_count += 1
+    true
+}
+
+priv fn decrement_startup(mut st: GdiplusState) {
+    if st.startup_count > 0 {
+        st.startup_count -= 1
+    }
+}
+
+priv fn require_init(st: GdiplusState) -> bool {
+    !st.destroyed && st.startup_count > 0
+}
+
+priv fn checked_bitmap_bytes(width: u64, height: u64, bpp: u64) -> Option<u64> {
+    if width == 0 || height == 0 { return .None }
+    if width > MAX_IMAGE_DIM.to_u64() || height > MAX_IMAGE_DIM.to_u64() { return .None }
+    let row = (try port_bytes.checked_mul_u64(width, bpp)).ok()?
+    let total = (try port_bytes.checked_mul_u64(row, height)).ok()?
+    if total > MAX_IMAGE_BYTES || total > std.u32.MAX.to_u64() { return .None }
+    .Some(total)
+}
+
+/// Convert a finite `f64` clamped to `[lo, hi]` into an `i64` without trapping.
+priv fn clamp_f64_to_i64(v: f64, lo: i64, hi: i64) -> i64 {
+    if !std.f64.is_finite(v) { return lo }
+    let lo_f = lo.to_f64()
+    let hi_f = hi.to_f64()
+    if v <= lo_f { return lo }
+    if v >= hi_f { return hi }
+    v.to_i64()
+}
+
+/// Convert a finite `f64` rounded to nearest `i32` (clamped).
+priv fn round_f64_to_i32(v: f64) -> i32 {
+    if !std.f64.is_finite(v) { return 0 }
+    let r = if v >= 0.0 { std.f64.floor(v + 0.5) } else { std.f64.ceil(v - 0.5) }
+    clamp_f64_to_i64(r, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+}

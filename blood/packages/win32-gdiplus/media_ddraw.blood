@@ -1,0 +1,402 @@
+/// Clean-room MIT/Apache-2.0 implementations of `dcomp.dll`, `dxva2.dll`, and
+/// `ddraw.dll` exports.
+///
+/// - `dcomp.dll`: DirectComposition is unsupported in headless pure-Blood mode;
+///   creation exports zero their out-pointer and return honest `E_NOTIMPL`.
+/// - `dxva2.dll`: `DXVA2CreateDirect3DDeviceManager9` and
+///   `DXVA2CreateVideoService` zero out-pointers and return honest `E_NOTIMPL`.
+///   Physical monitor enumeration exposes one synthetic `"Generic PnP Monitor"`
+///   backed by a generational `'6'`-tagged handle (`0x36 << 56`), reporting
+///   `MC_THIN_FILM_TRANSISTOR` (`2`) for `GetMonitorTechnologyType` and honest
+///   `FALSE` + `ERROR_NOT_SUPPORTED` for DDC/CI capability/brightness/contrast
+///   queries and mutations (via `win32_rt_base.tls_set_last_error`, slot `3`).
+/// - `ddraw.dll`: DirectDraw creation zeroes `*lplpDD` and returns honest
+///   `DDERR_UNSUPPORTED` (never fakes surface blits or invokes arbitrary guest
+///   enumeration callbacks).
+namespace win32_gdiplus
+
+// ---------------------------------------------------------------------------
+// `dcomp.dll`
+// ---------------------------------------------------------------------------
+
+/// `DCompositionCreateDevice(dxgiDevice, iid, dcompositionDevice)`.
+pub fn dcomp_create_device(
+    _dxgi_device: u64,
+    _iid_va: u64,
+    out_device_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_device_va == 0 || !guest_wr_u64(out_device_va, 0) {
+        return win32_abi_core.E_POINTER
+    }
+    win32_abi_core.E_NOTIMPL
+}
+
+/// `DCompositionCreateDevice2(renderingDevice, iid, dcompositionDevice)`.
+pub fn dcomp_create_device2(
+    _rendering_device: u64,
+    _iid_va: u64,
+    out_device_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_device_va == 0 || !guest_wr_u64(out_device_va, 0) {
+        return win32_abi_core.E_POINTER
+    }
+    win32_abi_core.E_NOTIMPL
+}
+
+/// `DCompositionCreateDevice3(renderingDevice, iid, dcompositionDevice)`.
+pub fn dcomp_create_device3(
+    _rendering_device: u64,
+    _iid_va: u64,
+    out_device_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_device_va == 0 || !guest_wr_u64(out_device_va, 0) {
+        return win32_abi_core.E_POINTER
+    }
+    win32_abi_core.E_NOTIMPL
+}
+
+/// `DCompositionCreateSurfaceHandle(desiredAccess, securityAttributes, surfaceHandle)`.
+pub fn dcomp_create_surface_handle(
+    _desired_access: u32,
+    _security_attrs_va: u64,
+    out_handle_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_handle_va == 0 || !guest_wr_u64(out_handle_va, 0) {
+        return win32_abi_core.E_POINTER
+    }
+    win32_abi_core.E_NOTIMPL
+}
+
+/// `DCompositionAttachMouseWheelToHwnd(visual, hwnd, enable)`.
+pub fn dcomp_attach_mouse_wheel_to_hwnd(_visual: u64, _hwnd: u64, _enable: i32) -> i32 {
+    win32_abi_core.E_NOTIMPL
+}
+
+/// `DCompositionAttachMouseDragToHwnd(visual, hwnd, enable)`.
+pub fn dcomp_attach_mouse_drag_to_hwnd(_visual: u64, _hwnd: u64, _enable: i32) -> i32 {
+    win32_abi_core.E_NOTIMPL
+}
+
+/// Shared `DllCanUnloadNow` for `dcomp.dll` and `ddraw.dll` (`S_FALSE`).
+pub fn media_dll_can_unload_now() -> i32 {
+    win32_abi_core.S_FALSE
+}
+
+/// Shared `DllGetClassObject` for `dcomp.dll` and `ddraw.dll`.
+pub fn media_dll_get_class_object(
+    _rclsid_va: u64,
+    _riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0 || !guest_wr_u64(ppv_va, 0) {
+        return win32_abi_core.E_POINTER
+    }
+    win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+}
+
+// ---------------------------------------------------------------------------
+// `dxva2.dll`
+// ---------------------------------------------------------------------------
+
+/// `DXVA2CreateDirect3DDeviceManager9(pResetToken, ppDeviceManager)`.
+pub fn dxva2_create_d3d_device_manager9(
+    reset_token_va: u64,
+    out_manager_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if reset_token_va != 0 {
+        let _ = guest_wr_u32(reset_token_va, 0)
+    }
+    if out_manager_va == 0 || !guest_wr_u64(out_manager_va, 0) {
+        return win32_abi_core.E_POINTER
+    }
+    win32_abi_core.E_NOTIMPL
+}
+
+/// `DXVA2CreateVideoService(pDD, riid, ppService)`.
+pub fn dxva2_create_video_service(
+    _pdd: u64,
+    _riid_va: u64,
+    out_service_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_service_va == 0 || !guest_wr_u64(out_service_va, 0) {
+        return win32_abi_core.E_POINTER
+    }
+    win32_abi_core.E_NOTIMPL
+}
+
+/// `GetNumberOfPhysicalMonitorsFromHMONITOR(hMonitor, pdwNumberOfPhysicalMonitors)`.
+/// Reports `1` synthetic physical monitor for any non-zero `HMONITOR`.
+pub fn dxva2_get_num_physical_monitors_from_hmonitor(
+    hmonitor: u64,
+    out_count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if hmonitor == 0 || out_count_va == 0 || !guest_span_ok(out_count_va, 4) {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    let _ = guest_wr_u32(out_count_va, 1u32)
+    win32_abi_core.TRUE
+}
+
+/// `GetPhysicalMonitorsFromHMONITOR(hMonitor, dwPhysicalMonitorArraySize, pPhysicalMonitorArray)`.
+/// Populates entry `0` with a `'6'`-tagged handle and UTF-16LE `"Generic PnP Monitor"`.
+pub fn dxva2_get_physical_monitors_from_hmonitor(
+    mut st: GdiplusState,
+    hmonitor: u64,
+    array_size: u32,
+    out_array_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    if hmonitor == 0 || out_array_va == 0 {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    if array_size < 1 {
+        set_last_error(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+        return win32_abi_core.FALSE
+    }
+    if !guest_span_ok(out_array_va, PHYSICAL_MONITOR_SIZE) {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    let .Some(handle) = alloc_handle(mut st, .PhysicalMonitor(PhysicalMonitorObj { hmonitor })) else {
+        set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+        return win32_abi_core.FALSE
+    }
+    let _ = guest_zero_span(out_array_va, PHYSICAL_MONITOR_SIZE)
+    let _ = guest_wr_u64(out_array_va, handle)
+    let desc = win32_rt_base.utf8_to_utf16le_z(SYNTHETIC_MONITOR_DESCRIPTION)
+    let _ = guest_wr_bytes(out_array_va + 8, desc.view_of())
+    win32_abi_core.TRUE
+}
+
+/// `DestroyPhysicalMonitor(hMonitor)`.
+pub fn dxva2_destroy_physical_monitor(
+    mut st: GdiplusState,
+    hmonitor: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if close_handle(mut st, hmonitor, .PhysicalMonitor).is_none() {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    win32_abi_core.TRUE
+}
+
+/// `DestroyPhysicalMonitors(dwPhysicalMonitorArraySize, pPhysicalMonitorArray)`.
+pub fn dxva2_destroy_physical_monitors(
+    mut st: GdiplusState,
+    array_size: u32,
+    array_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if array_size == 0 {
+        return win32_abi_core.TRUE
+    }
+    let count = array_size.to_u64()
+    if array_va == 0 || count > MAX_PHYSICAL_MONITORS {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    let .Ok(total) = (try port_bytes.checked_mul_u64(count, PHYSICAL_MONITOR_SIZE)) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    if !guest_span_ok(array_va, total) {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    let all_ok = true
+    for i in 0u64..count {
+        let h = guest_rd_u64(array_va + i * PHYSICAL_MONITOR_SIZE) ?? 0
+        if close_handle(mut st, h, .PhysicalMonitor).is_none() {
+            all_ok = false
+        }
+    }
+    if !all_ok {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    win32_abi_core.TRUE
+}
+
+/// `GetMonitorTechnologyType(hMonitor, pdtyDisplayTechnologyType)`.
+/// Reports `MC_THIN_FILM_TRANSISTOR` (`2`) for any live synthetic physical monitor.
+pub fn dxva2_get_monitor_technology_type(
+    st: GdiplusState,
+    hmonitor: u64,
+    out_type_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_type_va == 0 || !guest_span_ok(out_type_va, 4) {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    if resolve_slot(st, hmonitor, .PhysicalMonitor).is_none() {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    let _ = guest_wr_u32(out_type_va, MC_THIN_FILM_TRANSISTOR)
+    win32_abi_core.TRUE
+}
+
+/// `GetMonitorCapabilities(hMonitor, pdwMonitorCapabilities, pdwSupportedColorTemperatures)`.
+/// Honest `FALSE` + `ERROR_NOT_SUPPORTED` (no DDC/CI hardware bus).
+pub fn dxva2_get_monitor_capabilities(
+    st: GdiplusState,
+    hmonitor: u64,
+    out_caps_va: u64,
+    out_temps_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_caps_va == 0 || out_temps_va == 0 {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    if resolve_slot(st, hmonitor, .PhysicalMonitor).is_none() {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    let _ = guest_wr_u32(out_caps_va, 0)
+    let _ = guest_wr_u32(out_temps_va, 0)
+    set_last_error(win32_abi_core.ERROR_NOT_SUPPORTED)
+    win32_abi_core.FALSE
+}
+
+priv fn dxva2_ddc_unsupported_3out(
+    st: GdiplusState,
+    hmonitor: u64,
+    out_a: u64,
+    out_b: u64,
+    out_c: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_a == 0 || out_b == 0 || out_c == 0 {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return win32_abi_core.FALSE
+    }
+    if resolve_slot(st, hmonitor, .PhysicalMonitor).is_none() {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    set_last_error(win32_abi_core.ERROR_NOT_SUPPORTED)
+    win32_abi_core.FALSE
+}
+
+/// `GetMonitorBrightness(hMonitor, pdwMinimum, pdwCurrent, pdwMaximum)`.
+/// Honest `FALSE` + `ERROR_NOT_SUPPORTED` (no DDC/CI hardware bus).
+pub fn dxva2_get_monitor_brightness(
+    st: GdiplusState,
+    hmonitor: u64,
+    out_min_va: u64,
+    out_cur_va: u64,
+    out_max_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    dxva2_ddc_unsupported_3out(st, hmonitor, out_min_va, out_cur_va, out_max_va)
+}
+
+/// `GetMonitorContrast(hMonitor, pdwMinimum, pdwCurrent, pdwMaximum)`.
+/// Honest `FALSE` + `ERROR_NOT_SUPPORTED` (no DDC/CI hardware bus).
+pub fn dxva2_get_monitor_contrast(
+    st: GdiplusState,
+    hmonitor: u64,
+    out_min_va: u64,
+    out_cur_va: u64,
+    out_max_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    dxva2_ddc_unsupported_3out(st, hmonitor, out_min_va, out_cur_va, out_max_va)
+}
+
+priv fn dxva2_ddc_unsupported_set(
+    st: GdiplusState,
+    hmonitor: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_slot(st, hmonitor, .PhysicalMonitor).is_none() {
+        set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return win32_abi_core.FALSE
+    }
+    set_last_error(win32_abi_core.ERROR_NOT_SUPPORTED)
+    win32_abi_core.FALSE
+}
+
+/// `SetMonitorBrightness(hMonitor, dwNewBrightness)`.
+pub fn dxva2_set_monitor_brightness(
+    st: GdiplusState,
+    hmonitor: u64,
+    _new_brightness: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    dxva2_ddc_unsupported_set(st, hmonitor)
+}
+
+/// `SetMonitorContrast(hMonitor, dwNewContrast)`.
+pub fn dxva2_set_monitor_contrast(
+    st: GdiplusState,
+    hmonitor: u64,
+    _new_contrast: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    dxva2_ddc_unsupported_set(st, hmonitor)
+}
+
+// ---------------------------------------------------------------------------
+// `ddraw.dll`
+// ---------------------------------------------------------------------------
+
+priv fn ddraw_unsupported_create(out_ptr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_ptr_va == 0 || !guest_wr_u64(out_ptr_va, 0) {
+        return DDERR_INVALIDPARAMS
+    }
+    DDERR_UNSUPPORTED
+}
+
+/// `DirectDrawCreate(lpGUID, lplpDD, pUnkOuter)`.
+pub fn ddraw_create(
+    _guid_va: u64,
+    out_dd_va: u64,
+    _unk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ddraw_unsupported_create(out_dd_va)
+}
+
+/// `DirectDrawCreateEx(lpGuid, lplpDD, iid, pUnkOuter)`.
+pub fn ddraw_create_ex(
+    _guid_va: u64,
+    out_dd_va: u64,
+    _iid_va: u64,
+    _unk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ddraw_unsupported_create(out_dd_va)
+}
+
+/// `DirectDrawCreateClipper(dwFlags, lplpDDClipper, pUnkOuter)`.
+pub fn ddraw_create_clipper(
+    _flags: u32,
+    out_clipper_va: u64,
+    _unk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ddraw_unsupported_create(out_clipper_va)
+}
+
+priv fn ddraw_unsupported_enum(callback_va: u64) -> i32 {
+    if callback_va == 0 {
+        return DDERR_INVALIDPARAMS
+    }
+    DDERR_UNSUPPORTED
+}
+
+/// `DirectDrawEnumerateA(lpCallback, lpContext)`.
+pub fn ddraw_enumerate_a(callback_va: u64, _ctx: u64) -> i32 {
+    ddraw_unsupported_enum(callback_va)
+}
+
+/// `DirectDrawEnumerateW(lpCallback, lpContext)`.
+pub fn ddraw_enumerate_w(callback_va: u64, _ctx: u64) -> i32 {
+    ddraw_unsupported_enum(callback_va)
+}
+
+/// `DirectDrawEnumerateExA(lpCallback, lpContext, dwFlags)`.
+pub fn ddraw_enumerate_ex_a(callback_va: u64, _ctx: u64, _flags: u32) -> i32 {
+    ddraw_unsupported_enum(callback_va)
+}
+
+/// `DirectDrawEnumerateExW(lpCallback, lpContext, dwFlags)`.
+pub fn ddraw_enumerate_ex_w(callback_va: u64, _ctx: u64, _flags: u32) -> i32 {
+    ddraw_unsupported_enum(callback_va)
+}
