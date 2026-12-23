@@ -114,16 +114,22 @@ under [Baseline test health](#3-baseline-test-health).
 An incremental Blood `0.0.19` rewrite workspace lives alongside `crates/` under
 [`blood/`](../blood/README.md) ([`blood/workspace.blood`](../blood/workspace.blood)). It is tracked
 separately from the Rust `crates/` catalog totals above (`games/`, `macos/ASPF`, and `ios/PortHost`
-remain outside Blood). Verified snapshot at `351a87150`:
+remain outside Blood):
 
-- **Scale & checks:** **`119` packages** (`1,023` `.blood` files / `687,529` LOC + `23` native
-  `.c`/`.h`/`.m`/`.S` files / `20,489` LOC = **`708,018` LOC** total, plus
+- **Scale & checks:** **`120` packages** (`1,030` `.blood` files / `692,835` LOC + `23` native
+  `.c`/`.h`/`.m`/`.S` files / `20,489` LOC = **`713,324` LOC** total, plus
   `blood/packages/wwise-vorbis/gen_codebooks.py`); `blood check --all-errors` `ok: check`,
-  `blood lint` `ok: 0 lint findings`, **`1,543 / 1,543`** `blood test` passing (`0` failed/skipped/refused),
+  `blood lint` `ok: 0 lint findings`, **`1,550 / 1,550`** `blood test` passing (`0` failed/skipped/refused),
   `scripts/audit_repo_hygiene.sh` **`[9/9]`** clean (`[7/9]` skipped without `--doctor`), and
   **`0 High / 0 Med / 0 Low`** open audit findings.
-- **3 standalone ARM64 binaries:** `port-runner 0.2.0 (blood)` (`6.1M` / `6,433,893` B; 33 wired
-  `win32-*` packages, 7 omitted), `port-factory 0.1.0 (blood)` (`8.5M` / `8,868,293` B; `49` live /
+- **CPU / ISA:** Pure-Blood `x86-decode-ext` covers baseline x86-64, x87, SSE–SSE4.2, AVX/AVX2/
+  FMA3/F16C/BMI1/2, EVEX/AVX-512 (maps 1/2/3/5/6, `disp8*N`, broadcast, ER/SAE, VSIB), VEX opmask
+  (`k0..k7`), and AMD XOP `vprot{b,w,d,q}` with zero vendored Zydis, and is the default backend in
+  `x86-audit`, `port-factory`, `port-runner`, and `x86-aot-cache`. `x86-avx512` executes EVEX,
+  VEX opmask, and XOP against `Avx512State` (wired into `x86-interp`, `x86-exec`, and `port-runner`;
+  `CPUID` AVX-512 bits remain unadvertised).
+- **3 standalone ARM64 binaries:** `port-runner 0.2.0 (blood)` (`6.2M` / `6,533,157` B; 33 wired
+  `win32-*` packages, 7 omitted), `port-factory 0.1.0 (blood)` (`8.6M` / `8,967,637` B; `49` live /
   `39` honest `rc=2` commands; `doctor --repo ..` `10 ok, 0 failed/drifted, 1 skipped`), and
   `d3d12-replay 0.2.0` (`4.5M` / `4,695,989` B; Tier-2 Metal 4 replay `60/82` trace calls,
   `--shaders`, `--golden` via Apple `CommonCrypto` `CC_SHA256`).
@@ -136,7 +142,7 @@ remain outside Blood). Verified snapshot at `351a87150`:
   **`35 / 36`** inventory selectors backed (`#13` `CounterHeap.pipeline_statistics` honestly
   unsupported; `#24` `dispatch_rays` compute-dispatch-backed).
 
-See [`blood/README.md`](../blood/README.md) for the full 119-package index, build commands,
+See [`blood/README.md`](../blood/README.md) for the full 120-package index, build commands,
 slot/VA-band/handle-tag invariants, and FFI rules.
 
 ---

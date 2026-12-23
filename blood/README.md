@@ -12,7 +12,7 @@ blood/
   data/
     versioned_forwards.tsv # extracted versioned DLL forwarders (tools/gen_win32_forwards.py)
   packages/
-    <name>/                # 119 universal Blood library or app packages
+    <name>/                # 120 universal Blood library or app packages
       native/              # optional package-local C, ObjC, and ARM64 ASM shims (0.0.19 rejects `../`)
 ```
 
@@ -20,20 +20,20 @@ blood/
 
 ## 1. Snapshot & Scope
 
-Verified at `351a87150` on `t3/swarm-blood-port-cleanup` (excluding gitignored `.blood/` stores;
-`1,047` tracked files under `blood/packages/`):
+Verified on `t3/swarm-blood-port-cleanup` (excluding gitignored `.blood/` stores;
+`1,054` tracked files under `blood/packages/`):
 
 | Metric | Value |
 |---|---|
-| Packages (`blood/packages/*`) | **`119`** (`116` libraries + `3` standalone executables) |
-| `.blood` source files | **`1,023`** files (`687,529` LOC) |
+| Packages (`blood/packages/*`) | **`120`** (`117` libraries + `3` standalone executables) |
+| `.blood` source files | **`1,030`** files (`692,835` LOC) |
 | Native companion files (`.c`/`.h`/`.m`/`.S`) | **`23`** files (`20,489` LOC) |
-| Grand total (`.blood` + native) | **`1,046`** files (`708,018` LOC) *(plus `blood/packages/wwise-vorbis/gen_codebooks.py`)* |
+| Grand total (`.blood` + native) | **`1,053`** files (`713,324` LOC) *(plus `blood/packages/wwise-vorbis/gen_codebooks.py`)* |
 | `blood check --all-errors` | `ok: check` (`rc=0`) |
 | `blood lint` | `ok: 0 lint findings` (`rc=0`) |
-| `blood test` | **`1,543 / 1,543`** passed (`0` failed, `0` skipped, `0` refused) |
+| `blood test` | **`1,550 / 1,550`** passed (`0` failed, `0` skipped, `0` refused) |
 | `scripts/audit_repo_hygiene.sh` | **`[9/9]` `PASSED`** (`[7/9]` skipped without `--doctor`) |
-| Open audit findings | **`0 High / 0 Med / 0 Low`** (all 4 delta findings closed in `351a87150`) |
+| Open audit findings | **`0 High / 0 Med / 0 Low`** |
 
 - **Kept outside Blood:** `games/` (including Alan Wake 2 lifted shards and per-game profiles),
   `macos/ASPF` (SwiftUI launcher), and `ios/PortHost` (Swift iOS host). The Rust `crates/` tree
@@ -43,7 +43,7 @@ Verified at `351a87150` on `t3/swarm-blood-port-cleanup` (excluding gitignored `
 
 ---
 
-## 2. Package Directory Index (`119` Packages)
+## 2. Package Directory Index (`120` Packages)
 
 Library packages use `snake_case` `name` in `package.blood` matching their `namespace` (e.g.
 `port-bytes` → `port_bytes`); standalone apps use `kebab-case`.
@@ -53,7 +53,7 @@ Library packages use `snake_case` `name` in `package.blood` matching their `name
 | Standalone executables | 3 | `d3d12-replay`, `port-factory`, `port-runner` |
 | Core formats & primitives | 6 | `aot-format`, `ms-cfb`, `pe-image`, `port-bytes`, `port-manifest`, `trace-format` |
 | Loader, signals & host shims | 6 | `port-builtin-pe`, `port-guest-mem`, `port-loader-diag`, `port-mapper`, `port-signals`, `port-zlib` |
-| CPU, x86-64 translation & execution | 16 | `a64-encode`, `x86-aot-cache`, `x86-audit`, `x86-avx`, `x86-cpu`, `x86-decode-ext`, `x86-decode-mini`, `x86-eh`, `x86-exec`, `x86-interp`, `x86-ir`, `x86-jit`, `x86-jit-exec`, `x86-jit-ext`, `x86-verify`, `x86-x87-sse` |
+| CPU, x86-64 translation & execution | 17 | `a64-encode`, `x86-aot-cache`, `x86-audit`, `x86-avx`, `x86-avx512`, `x86-cpu`, `x86-decode-ext`, `x86-decode-mini`, `x86-eh`, `x86-exec`, `x86-interp`, `x86-ir`, `x86-jit`, `x86-jit-exec`, `x86-jit-ext`, `x86-verify`, `x86-x87-sse` |
 | Factory & packaging libraries | 7 | `factory-bundle`, `factory-catalogs`, `factory-doctor`, `factory-ios-sign`, `factory-json`, `factory-report`, `factory-store` |
 | Shaders & shader caching | 19 | `dxbc-core`, `dxil-bind`, `dxil-emit`, `dxil-opt`, `dxil-parse`, `dxil-ray`, `dxil-stages`, `dxil-wave`, `llvm-bitcode`, `native-dxbc`, `native-dxil`, `native-sm13`, `pso-manifest`, `shader-cache`, `shader-hub`, `shader-tools`, `shader-types`, `spirv-decode`, `spirv-msl` |
 | Metal 4 & GPU API backends | 14 | `d3d12-cmdlist`, `d3d12-extras`, `d3d12-pipeline`, `d3d12-resources`, `d3d12-types`, `metal-core`, `opengl-metal`, `port-metal4`, `sm13-metal`, `vulkan-ext`, `vulkan-pipeline`, `vulkan-resources`, `vulkan-shader-hub`, `vulkan-types` |
@@ -82,8 +82,8 @@ All three emit `Mach-O 64-bit executable arm64` linking only Apple system librar
 
 | Binary (CLI banner) | Size | `otool -L` system libs / frameworks | Summary |
 |---|---:|---|---|
-| `port-runner 0.2.0 (blood)` | `6.1M` (`6,433,893` B) | `/usr/lib/libz.1.dylib`, `Security`, `CoreFoundation`, `CoreAudio`, `AudioToolbox`, `/usr/lib/libSystem.B.dylib` | Wires **33** `win32-*` packages (8 core + 25 extended, `111` DLLs / `3,521` concrete entries; `214` DLLs / `16,029` entries with `blood/data/versioned_forwards.tsv` [`7,916` rows] + `db/wine12_exports.tsv` [`4,585` rows]), `XMM0..3` dispatch, `x86-jit-exec` (`--jit` / `--no-jit` / `PORT_JIT`, `InterpOnly` default), `x86-decode-ext` + `X87State`, and `port-zlib`. |
-| `port-factory 0.1.0 (blood)` | `8.5M` (`8,868,293` B) | `/usr/lib/libz.1.dylib`, `/usr/lib/libSystem.B.dylib` | **`49`** live canonical commands, **`39`** honest `rc=2` unimplemented commands; `doctor --repo ..` reports `10 ok, 0 failed/drifted, 1 skipped` (`rc=0`). |
+| `port-runner 0.2.0 (blood)` | `6.2M` (`6,533,157` B) | `/usr/lib/libz.1.dylib`, `Security`, `CoreFoundation`, `CoreAudio`, `AudioToolbox`, `/usr/lib/libSystem.B.dylib` | Wires **33** `win32-*` packages (8 core + 25 extended, including `RtlPcToFileHeader`, `_lock_locales`/`_unlock_locales`, plus `blood/data/versioned_forwards.tsv` [`7,916` rows] + `db/wine12_exports.tsv` [`4,585` rows]), `XMM0..3` dispatch, `x86-jit-exec` (`--jit` / `--no-jit` / `PORT_JIT`, `InterpOnly` default), pure-Blood `x86-decode-ext` (incl. EVEX/AVX-512, VEX opmask, AMD XOP; zero Zydis), `X87State` + `Avx512State`, and `port-zlib`. |
+| `port-factory 0.1.0 (blood)` | `8.6M` (`8,967,637` B) | `/usr/lib/libz.1.dylib`, `/usr/lib/libSystem.B.dylib` | **`49`** live canonical commands, **`39`** honest `rc=2` unimplemented commands; defaults static scans to `x86-decode-ext`, embeds `vulkan-shader-hub` scanning in `app-audit`, and `doctor --repo ..` reports `10 ok, 0 failed/drifted, 1 skipped` (`rc=0`). |
 | `d3d12-replay 0.2.0` *(manifest `0.1.0`)* | `4.5M` (`4,695,989` B) | `/usr/lib/libz.1.dylib`, `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreFoundation`, `CoreGraphics`, `IOKit`, `/usr/lib/libSystem.B.dylib`, `/usr/lib/libobjc.A.dylib` | Tier-2 live Metal 4 replay (**`60/82`** trace calls), `--shaders`, and `--golden` (Apple `CommonCrypto` `CC_SHA256` via `native/sha256_apple.c`, zero `std.crypto`). |
 
 ### `port-runner` omitted `win32-*` packages & `os_guests` status
@@ -372,7 +372,7 @@ Package {
 - `[9/9]`: unique top-byte handle tags across `blood/packages/win32-*/` (excluding `0x00` and
   `0xFF`, allowing a single package to subdivide its own exclusive top byte via distinct 32-bit
   prefixes, and whitelisting the intentional `win32-window` `0x57` alias below).
-- **Additional audited invariants (zero hits across all 119 non-test, non-comment packages):**
+- **Additional audited invariants (zero hits across all 120 non-test, non-comment packages):**
   zero production `std.crypto` / `pkg/tls` (Apple `libSystem` `CommonCrypto`/`arc4random_buf` and
   `Security.framework` only), clean-room MIT/Apache-2.0 `win32-*`, strict W^X (`PROT_RWX = 7` is
   defined only as a constant in `port-guest-mem/lib.blood:25`, never passed), unaligned

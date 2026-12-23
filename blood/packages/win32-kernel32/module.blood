@@ -245,6 +245,27 @@ priv fn get_module_handle_ex_common(
 }
 
 /// `GetModuleHandleExA(dwFlags, lpModuleName, phModule)`.
+/// `RtlPcToFileHeader(PVOID PcValue, PVOID *BaseOfImage) -> PVOID`.
+/// Looks up the loaded module containing `pc_value`, writes its image base (or `0`)
+/// to `*base_of_image_va` when non-null, and returns that base address.
+pub fn rtl_pc_to_file_header(
+    pc_value: u64,
+    base_of_image_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ModuleInfoHooks } {
+    let base: u64 = if pc_value == 0 {
+        0
+    } else {
+        match ModuleInfoHooks.module_from_address(pc_value) {
+            .Some(h) => h
+            .None => 0
+        }
+    }
+    if base_of_image_va != 0 {
+        let _ = guest_write_u64(base_of_image_va, base)
+    }
+    base
+}
+
 pub fn get_module_handle_ex_a(
     mut state: Kernel32State,
     dw_flags: u32,
