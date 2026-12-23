@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Generate crates/aw2-game/src/shards/{ecs_more,r_more,subsystems}.rs by lifting
+Generate games/alan-wake-2/crates/aw2-game/src/shards/{ecs_more,r_more,subsystems}.rs by lifting
 remaining functions from AlanWake2.exe into deduplicated const-generic Rust
 functions partitioned by subsystem (ECS/Component, r:: core library, and general
 engine subsystems).
@@ -214,8 +214,8 @@ def lk_fl_l_stmt(call: str, bits: int) -> str:
 
 def collect_all_existing_vas() -> set[int]:
     existing = set()
-    reg_dir = ROOT / "crates" / "aw2-game" / "src" / "registry"
-    shards_dir = ROOT / "crates" / "aw2-game" / "src" / "shards"
+    reg_dir = ROOT / "games" / "alan-wake-2" / "crates" / "aw2-game" / "src" / "registry"
+    shards_dir = ROOT / "games" / "alan-wake-2" / "crates" / "aw2-game" / "src" / "shards"
     files = list(sorted(reg_dir.rglob("*.rs")))
     for p in sorted(shards_dir.rglob("*.rs")):
         rel_parts = p.relative_to(shards_dir).parts
@@ -895,7 +895,7 @@ def read_ymm_halves(op):
 
 
 # Trapping instructions raise the guest exception the emulator raises for them
-# (crates/aw2-game/src/lift_ops.rs `trap`: vectored handlers, then the unhandled path: crash
+# (crates/x86-runtime/src/lift_ops.rs `trap`: vectored handlers, then the unhandled path: crash
 # report, filter, exit). They used to lower to a plain `return rax`, which let e.g. the int3
 # after a noreturn `__scrt_fastfail` / `V8_Fatal` call "return" into a corrupt caller.
 TRAP_CODES = {"int3": 0x80000003, "ud2": 0xC000001D}
@@ -3878,7 +3878,7 @@ def format_aot_fn(
         if stack_words == 1:
             decl = f"crate::simd_ops::LiftedStack::<{stack_words}{win}>::new();"
         else:
-            # Clean per-thread arena frame (crates/aw2-game/src/lstack.rs): the second
+            # Clean per-thread arena frame (crates/x86-runtime/src/lstack.rs): the second
             # parameter is the static frame in qwords (zeroed window = frame + slack).
             frame_words = (sub_bytes + push_bytes) // 8
             decl = f"crate::simd_ops::LiftedFrame::<{stack_words}, {frame_words}{win}>::new();"
@@ -4031,13 +4031,13 @@ def parse_args(argv=None):
         "--out-dir",
         default=None,
         help="output directory; without --only-va, the full ecs_more/r_more/subsystems shard "
-        "dirs are emitted here instead of crates/aw2-game/src/shards",
+        "dirs are emitted here instead of games/alan-wake-2/crates/aw2-game/src/shards",
     )
     ap.add_argument(
         "--image",
         default=None,
         help="DLL mode (see dll_lift.py): lift this DLL instead of AlanWake2.exe; output goes to "
-        "crates/aw2-game/src/dll_native/lift/<module>/ (or --out-dir/<module>/)",
+        "games/alan-wake-2/crates/aw2-game/src/dll_native/lift/<module>/ (or --out-dir/<module>/)",
     )
     ap.add_argument("--base", default=None, help="DLL mode: pinned base VA (hex) the image is relocated to")
     ap.add_argument("--name", default=None, help="DLL mode: loader module name (default: lower-case file name)")
@@ -4517,7 +4517,7 @@ def main(argv=None):
         return
 
     if dll_info is not None:
-        out_root = Path(args.out_dir) if args.out_dir else ROOT / "crates" / "aw2-game" / "src" / "dll_native" / "lift"
+        out_root = Path(args.out_dir) if args.out_dir else ROOT / "games" / "alan-wake-2" / "crates" / "aw2-game" / "src" / "dll_native" / "lift"
         dll_lift.emit(out_root, dll_info, sys.modules[__name__], templates, lifted_by_va, all_rows, reject_reason, format_aot_fn)
         return
 
@@ -4558,7 +4558,7 @@ def main(argv=None):
         else:
             sub_entries.append(entry)
 
-    shards_dir = Path(args.out_dir) if args.out_dir else ROOT / "crates" / "aw2-game" / "src" / "shards"
+    shards_dir = Path(args.out_dir) if args.out_dir else ROOT / "games" / "alan-wake-2" / "crates" / "aw2-game" / "src" / "shards"
     shards_dir.mkdir(parents=True, exist_ok=True)
     emit_shard_file(
         shards_dir / "ecs_more.rs",

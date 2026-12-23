@@ -31,7 +31,7 @@ Differences from the exe mode:
     other lifted entries are `eh_mode` 0;
   * CFG dispatch / security-cookie / __chkstk helpers are found in the image itself
     (load config directory, byte patterns) and retargeted in gen_subsystems' globals;
-  * output is `crates/aw2-game/src/dll_native/lift/<module>/` with an `IMAGE` descriptor
+  * output is `games/alan-wake-2/crates/aw2-game/src/dll_native/lift/<module>/` with an `IMAGE` descriptor
     (base, .text range + FNV) and `Lifted` entries only (functions that do not lift keep
     running as guest code; there are no `aot_va` wrappers).
 """

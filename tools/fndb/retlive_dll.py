@@ -7,7 +7,7 @@
 rax and xmm0. This runs the same analysis (`fnsig retlive`, which loads any PE at its header
 image base) per DLL: functions = .pdata roots (+ chained fragments) and exports without
 .pdata, call sites = direct `call rel32` / tail `jmp rel32` found by disassembly, targets =
-the lifted entries (`Lifted::new(<pinned va>` in crates/aw2-game/src/dll_native/lift/<module>).
+the lifted entries (`Lifted::new(<pinned va>` in games/alan-wake-2/crates/aw2-game/src/dll_native/lift/<module>).
 Callers not all known -> `ind` (row omitted = full compare): exports, targets of a DIR64
 relocation (vtables, function-pointer tables) and of a rip-relative `lea`.
 Exports instead get a row from their declared return type ([`sig_exports`]: the MSVC-mangled

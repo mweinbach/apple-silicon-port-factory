@@ -305,7 +305,7 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
       Only explicit `msc` or `prefer-native` development builds may stage Apple MSC. The native launcher resolves staged libraries with an empty
       environment (verified by compiling and executing the generated launcher under `env_clear()`;
       cold Finder launch of a full converted game remains tracked in [the cold-launch milestone](WHATS_NEXT.md#package-and-relaunch)).
-- [x] **Verify `cargo opsdb -- doctor`:** Checks five generated TSVs, catalog source references, the zero-new-stub policy and the
+- [x] **Verify `cargo opsdb -- doctor`:** Checks six generated TSVs (five cross-target plus `isa_coverage.tsv` on `aarch64` macOS), catalog source references, the zero-new-stub policy and the
       [published totals](STATUS.md#catalog-totals). Exits nonzero on drift (`crates/port-factory/src/doctor.rs`
       with unit tests).
 - [x] **Overwatch 2 bring-up audit (`games/overwatch/game.toml`):** Ran `win32-audit`

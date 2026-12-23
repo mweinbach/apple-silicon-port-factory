@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CPU+GPU frame timeline from a jobprof capture (crates/aw2-game/src/jobprof.rs).
+"""CPU+GPU frame timeline from a jobprof capture (crates/x86-runtime/src/jobprof.rs).
 
 Usage: jobprof_gpu.py FILE
 

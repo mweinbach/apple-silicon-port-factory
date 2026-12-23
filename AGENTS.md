@@ -172,8 +172,11 @@ Key host paths and env vars:
 
 ### Blood packages
 
-Blood packages use `package.blood` / `workspace.blood` manifests alongside `.blood` source files
-(the local `.blood/` compiler store and native build objects are gitignored):
+The incremental Blood `0.0.19` rewrite workspace lives under `blood/` (see
+[`blood/README.md`](blood/README.md) and [`blood/workspace.blood`](blood/workspace.blood) for
+layout, store, and FFI rules). Blood packages use `package.blood` / `workspace.blood` manifests
+alongside `.blood` source files (the local `.blood/` compiler store and native build objects are
+gitignored):
 
 - Run `blood guide` for syntax and laws, `blood guide std` for typed stdlib signatures, and
   `blood guide list` for all topics.
@@ -220,8 +223,8 @@ Detailed step-by-step runbooks live in `.agents/skills/`:
 | `implement-win32-api` | Implementing or fixing Win32, CRT, COM, or middleware exports in `crates/win32-rt` |
 | `implement-x86-op` | Adding, promoting, or fixing x86-64 → ARM64/NEON instructions in `crates/x86-runtime` and `ops_db` |
 | `debug-runtime-and-nan` | Hunting CPU/NaN/MXCSR/AOT/crash bugs with `runtime-audit`, `verify-x86`, `live-probe`, `bisect-runtime`, `nan-trace`, Rosetta `oracle`, and `tools/lldb.sh` |
-| `graphics-metal4` | Working on D3D12, D3D11, Vulkan→MoltenVK, Metal 4, MetalFX, or `d3d12-replay` |
-| `shader-pipeline` | Working on `crates/dxil-metal`, `dxil-metald`, `libdxilconv`, `naga`, Tier-1/Tier-2 PSO caches, and `PsoManifest` |
+| `graphics-metal4` | Working on D3D12, D3D11, Vulkan (`vulkan-metal` default, optional MoltenVK), Metal 4, MetalFX, or `d3d12-replay` |
+| `shader-pipeline` | Working on `crates/dxil-metal` (native DXIL/DXBC/SM 1–3 default, optional `msc` / `prefer-native`), `dxil-metald`, `naga`, Tier-1/Tier-2 PSO caches, and `PsoManifest` |
 | `package-macos-and-ios` | Building & verifying portable macOS `.app` bundles, iOS `.app`/`.ipa` (static `.aot.o`), Steam ports, `optimize-assets`, and `ios/PortHost` |
 | `audio-and-windowing` | Working on AppKit/UIKit windowing & deadlock rules, raw input, gamepads/DualSense HID, WASAPI→CoreAudio, and `wwise-audio` |
 | `profile-and-verify` | Profiling boot/CPU/hitches/GPU passes and running pre-PR boundary, `cargo opsdb -- doctor`, and test gates |
@@ -294,13 +297,15 @@ next task, and update `docs/TODOS.md` / `docs/STATUS.md` when you finish a track
 | Doc | What it covers |
 |---|---|
 | `README.md` | High-level project overview and quick start |
+| [`docs/README.md`](docs/README.md) | Full index of top-level guides in `docs/` grouped by subsystem |
+| [`blood/README.md`](blood/README.md) | Incremental Blood `0.0.19` workspace layout, store workflow, FFI, and manifest rules |
 | `docs/END_GOAL.md` | What "done" looks like, finish-line criteria, and explicit non-goals |
 | `docs/WHATS_NEEDED.md` | Host machine prerequisites plus remaining engineering gaps across crates |
 | `docs/WHATS_NEXT.md` | Ordered immediate execution plan from right now forward |
 | `docs/TODOS.md` | Live checkboxed engineering backlog grouped by crate and priority |
 | `docs/STATUS.md` | Honest current state of every subsystem |
 | `docs/ROADMAP.md` | Completed milestones and active medium-term tracks |
-| `docs/D3D12.md` | Graphics stack: Metal 4 D3D12 + MetalFX, D3D11-on-Metal 4, Vulkan→MoltenVK, trace/replay |
+| `docs/D3D12.md` | Graphics stack: Metal 4 D3D12 + MetalFX, D3D11-on-Metal 4, Vulkan (`vulkan-metal` default, optional MoltenVK), trace/replay |
 | `docs/SHADERS.md` | `dxil-metal` compiler pipeline (DXIL, FXC SM 4/5, SPIR-V, WGSL), `dxil-metald`, PSO cache |
 | `docs/WINDOWING.md` | AppKit threading/deadlock rules, Retina/DPI, raw input, XInput, DualSense HID |
 | `docs/AUDIO.md` | WASAPI→CoreAudio shim, device hotplug, RT scheduling, `wwise-audio`, AW2 native Wwise |
@@ -311,3 +316,4 @@ next task, and update `docs/TODOS.md` / `docs/STATUS.md` when you finish a track
 | `crates/port-loader/README.md` | `port-runner` vs `aw2-loader`, `game.toml`, CLI flags |
 | `tools/README.md` | Factory scripts, profiling, LLDB attach workflow, and AW2 `fndb`/Ghidra tools |
 | `docs/FNDB.md` · `docs/FORMATS.md` | Alan Wake 2–specific function ownership classifier and Northlight `.rmdtoc`/`.binrfx` specs |
+| [`docs/design/README.md`](docs/design/README.md) | Index of historical design memos, audits, and experiment notes in `docs/design/` |

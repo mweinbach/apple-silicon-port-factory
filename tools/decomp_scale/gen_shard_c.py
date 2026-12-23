@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate crates/aw2-game/src/shards/templates_c.rs for Shard C."""
+"""Generate games/alan-wake-2/crates/aw2-game/src/shards/templates_c.rs for Shard C."""
 
 import bisect
 import os

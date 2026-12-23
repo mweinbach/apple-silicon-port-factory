@@ -153,7 +153,7 @@ run. The focused GPU test enables shader validation for the separate cold draw.
   coverage checks. Both stages must agree on the compiler profile and link
   against the recorded fetch layout. The device key also identifies the exact
   libraries. The synchronous D3D8/9 encoder binds the same CPU snapshots on
-  live and precompiled paths. `d3d12_metal::metal::sm13::link_prepared`
+  live and precompiled paths. `sm13_metal::link_prepared`
   validates caller-supplied stages and builds the matching device descriptor
   for offline coverage checks.
 * A missing or invalid stage fails creation. An unrecorded combination or

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Generate crates/aw2-game/src/shards/lifted_leaves.rs by lifting remaining
+Generate games/alan-wake-2/crates/aw2-game/src/shards/lifted_leaves.rs by lifting remaining
 small Remedy functions (5..512 bytes, 0..8 callees) from AlanWake2.exe into
 deduplicated const-generic Rust functions.
 """

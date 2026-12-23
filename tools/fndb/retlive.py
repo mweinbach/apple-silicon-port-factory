@@ -125,7 +125,7 @@ def main():
     ap.add_argument('--targets', default=os.path.join(ROOT, 'db/progress.tsv'))
     ap.add_argument('--out', default=os.path.join(ROOT, 'db/ret_liveness.tsv'))
     ap.add_argument('--exe', default=DEFAULT_EXE)
-    ap.add_argument('--src', default=os.path.join(ROOT, 'crates/aw2-game/src'))
+    ap.add_argument('--src', default=os.path.join(ROOT, 'games/alan-wake-2/crates/aw2-game/src'))
     a = ap.parse_args()
 
     db = sqlite3.connect(a.db)

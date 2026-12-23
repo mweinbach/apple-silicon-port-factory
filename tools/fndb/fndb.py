@@ -6,7 +6,7 @@
     tools/fndb.sh show <va|name-substring>    everything known about a function
     tools/fndb.sh next [--ns NS] [--max-size N] [--all-owners] [--limit N]
     tools/fndb.sh set <va> <todo|draft|verified|skip> [--rust PATH] [--notes TEXT]
-    tools/fndb.sh sync                         scan crates/aw2-game/src -> db/progress.tsv
+    tools/fndb.sh sync                         scan games/alan-wake-2/crates/aw2-game/src -> db/progress.tsv
     tools/fndb.sh disasm <va|name>             objdump disassembly annotated with fndb names
     tools/fndb.sh funcsig <substring>          search __FUNCSIG__ strings (ECS systems, types)
     tools/fndb.sh strings <substring>          search referenced strings + referencing functions
@@ -43,7 +43,7 @@ DB_PATH = os.environ.get('AW2_FNDB', os.path.join(ROOT, 'db', 'functions.sqlite'
 PROGRESS = os.path.join(ROOT, 'db', 'progress.tsv')
 THROWS_TSV = os.path.join(ROOT, 'db', 'throws.tsv')   # registry can-throw facts for the loader lint
 SYMMAP = os.path.join(ROOT, 're', 'symbol_map.json')
-GAME_SRC = os.path.join(ROOT, 'crates', 'aw2-game', 'src')
+GAME_SRC = os.path.join(ROOT, 'games', 'alan-wake-2', 'crates', 'aw2-game', 'src')
 STATUSES = ('todo', 'draft', 'verified', 'skip')
 
 u16 = lambda d, o: struct.unpack_from('<H', d, o)[0]
@@ -1870,7 +1870,7 @@ def main():
     p = sp.add_parser('set'); p.add_argument('va'); p.add_argument('status')
     p.add_argument('--rust'); p.add_argument('--notes'); p.set_defaults(fn=cmd_set)
     p = sp.add_parser('sync'); p.add_argument('--keep-missing', action='store_true')
-    p.add_argument('--src', help='source root to scan (default crates/aw2-game/src)')
+    p.add_argument('--src', help='source root to scan (default games/alan-wake-2/crates/aw2-game/src)')
     p.add_argument('--dry-run', action='store_true', help='print what would change, do not write')
     p.set_defaults(fn=cmd_sync)
     p = sp.add_parser('disasm'); p.add_argument('key'); p.set_defaults(fn=cmd_disasm)

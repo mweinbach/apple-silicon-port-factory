@@ -100,6 +100,11 @@ cargo test -p win32-rt --lib --target aarch64-apple-darwin -- d3d11 misc::vulkan
 cargo check -p aw2-game --no-default-features --target aarch64-apple-darwin
 ```
 
+For changes under the incremental Blood `0.0.19` workspace (`blood/`), follow
+[blood/README.md](blood/README.md) (keep `blood/packages/` game-agnostic, run `blood check`,
+`blood lint`, and `blood test` from `blood/` rather than inside a member directory, and never commit
+`.blood/` stores or compiled native artifacts).
+
 The headless Win32 corpus builds its Windows x86-64 fixtures with Zig 0.16.0. Install that
 version on your PATH or set `ZIG` to its executable, then run
 `cargo test -p port-loader --target aarch64-apple-darwin --test os_guest_corpus -- --test-threads=1`.

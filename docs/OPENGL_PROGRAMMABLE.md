@@ -153,8 +153,8 @@ floating-point overflow. An unmeasured result remains unknown.
 * `OpenGlRecipe::preflight` accepts ordered `(ShaderStage, &StageMetadata)`
   pairs and checks the recorded requests and interfaces. `compile` takes
   a pipeline and blob reader. `validate_prepared` checks exact libraries.
-  `d3d12_metal::metal::opengl::Program::link_prepared` accepts a destination
-  pipeline cache, the recipe and those libraries. Use `opengl::pipeline_key`
+  `opengl_metal::Program::link_prepared` accepts a destination
+  pipeline cache, the recipe and those libraries. Use `opengl_metal::pipeline_key`
   from that renderer when checking archive coverage. It includes each
   exact library hash and entry name alongside the request key. A successful source
   preflight by itself gives no evidence of a device link or execution.

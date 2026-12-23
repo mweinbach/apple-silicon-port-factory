@@ -33,7 +33,7 @@ sys.path.insert(0, str(ROOT / "tools" / "decomp_scale"))
 GAME_DIR_DEFAULT = Path(os.environ.get("PORT_GAME_DIR", os.environ.get("AW2_GAME_DIR", "")))
 TMP_DIR_DEFAULT = Path("/tmp/aw2_dll_full_audit")
 
-# Pinned bases from `crates/aw2-game/src/dll_native/mod.rs::PINNED`.
+# Pinned bases from `games/alan-wake-2/crates/aw2-game/src/dll_native/mod.rs::PINNED`.
 DLL_SPECS: list[tuple[str, str, int]] = [
     ("cohtml.windowsdesktop.dll", "cohtml.WindowsDesktop.dll", 0x70_0000_0000),
     ("v8.dll", "v8.dll", 0x70_006E_C000),

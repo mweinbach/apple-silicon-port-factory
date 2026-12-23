@@ -32,8 +32,10 @@ What to inspect in the output:
   [game_toml_schema.md](./references/game_toml_schema.md) for which DLLs are overridden by native
   ARM64 builtins (`BUILTIN_OVERRIDES`) vs run as retail PEs via ARM64 JIT (`PhysX3*`, `nrd.dll`,
   compression DLLs `oo2core_*`/`zstd`).
-- **Graphics API & embedded shaders:** D3D12, D3D11 (needs `libdxilconv.dylib` for SM 4/5), or
-  Vulkan (needs `libMoltenVK.dylib`), plus upscalers (DLSS/Streamline, FSR, XeSS) and engine profile.
+- **Graphics API & embedded shaders:** D3D12, D3D11 (native DXBC SM 4/5 default; optional
+  `msc` / `prefer-native` reference path), or Vulkan (native `vulkan-metal` default; optional
+  `PORT_VULKAN_BACKEND=moltenvk` / `PORT_VULKAN_DYLIB`), plus upscalers (DLSS/Streamline, FSR,
+  XeSS) and engine profile.
 - **Anti-cheat / anti-tamper:** Kernel drivers (Vanguard, kernel EAC/BattlEye, Ricochet), direct
   syscalls/SSNs, RWX/packed sections, or anti-tamper watchdogs are reported honestly as blockers or
   caveats.
