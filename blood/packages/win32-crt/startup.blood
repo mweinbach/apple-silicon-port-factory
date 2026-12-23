@@ -166,6 +166,16 @@ pub struct CrtState {
     priv thread_locale_mode: i32
     priv c_terminated: bool
     priv aligned_blocks: Map<u64, AlignedBlock>
+    priv new_mode: i32
+    priv new_handler: u64
+    priv purecall_handler: u64
+    priv abort_behavior: u32
+    priv fp_control_word: u32
+    priv signal_handlers: [u64; 8]
+    priv at_quick_exit_stack: Vec<u64>
+    priv quick_exited: bool
+    priv stream_locks: [u32; 3]
+    priv c_locale_va: u64
     priv destroyed: bool
 }
 
@@ -260,6 +270,10 @@ pub fn CrtState.new(
         arena.destroy()
         fail .OutOfMemory
     }
+    let .Some(c_locale_va) = arena.alloc_cstr("C") else {
+        arena.destroy()
+        fail .OutOfMemory
+    }
 
     let configured_argc = config.args.len().to_i32()
     let _ = guest_write_u32(argc_va, configured_argc.cast_unsigned())
@@ -301,6 +315,16 @@ pub fn CrtState.new(
         thread_locale_mode: CRT_DISABLE_PER_THREAD_LOCALE
         c_terminated: false
         aligned_blocks: Map.new()
+        new_mode: 0
+        new_handler: 0
+        purecall_handler: 0
+        abort_behavior: CRT_DEFAULT_ABORT_BEHAVIOR
+        fp_control_word: CRT_CW_DEFAULT_X64
+        signal_handlers: [0u64; 8]
+        at_quick_exit_stack: Vec.new()
+        quick_exited: false
+        stream_locks: [0u32; 3]
+        c_locale_va
         destroyed: false
     }
 }
@@ -345,8 +369,12 @@ pub fn CrtState.destroy(mut s: CrtState) needs { port_guest_mem.GuestMemSys } {
     s.doserrno_slots.clear()
     s.tls_invalid_param_handlers.clear()
     s.atexit_stack.clear()
+    s.at_quick_exit_stack.clear()
     s.active_onexit_tables.clear()
     s.aligned_blocks.clear()
+    s.signal_handlers = [0u64; 8]
+    s.stream_locks = [0u32; 3]
+    s.c_locale_va = 0
     s.arena.destroy()
     s.iob_base = 0
     s.argc_va = 0
@@ -610,6 +638,61 @@ pub fn CrtState.atexit_count(s: CrtState) -> u64 {
     s.atexit_stack.len()
 }
 
+/// Number of callbacks currently queued on `state`'s `at_quick_exit` stack.
+pub fn CrtState.at_quick_exit_count(s: CrtState) -> u64 {
+    s.at_quick_exit_stack.len()
+}
+
+/// Current recursive `_lock_file` nesting depth for sentinel stream `stream_id` (`0..3`).
+pub fn CrtState.stream_lock_depth(s: CrtState, stream_id: u32) -> u32 {
+    if stream_id.to_u64() >= CRT_IOB_COUNT { return 0u32 }
+    s.stream_locks[stream_id.to_u64()]
+}
+
+/// Current `new` handler mode (`0` or `1`).
+pub fn CrtState.new_mode(s: CrtState) -> i32 {
+    s.new_mode
+}
+
+/// Current `_set_abort_behavior` flag word.
+pub fn CrtState.abort_behavior(s: CrtState) -> u32 {
+    s.abort_behavior
+}
+
+/// Current abstract x64 floating-point control word tracked by `_controlfp_s`.
+pub fn CrtState.fp_control_word(s: CrtState) -> u32 {
+    s.fp_control_word
+}
+
+/// C11 `at_quick_exit(fn)` and UCRT `_crt_at_quick_exit(fn)`.
+/// Returns `0` on success, `-1` on null/destroyed/already-exited state.
+pub fn crt_at_quick_exit(mut state: CrtState, fn_va: u64) -> i32 {
+    if state.destroyed || state.quick_exited || fn_va == 0 { return -1 }
+    state.at_quick_exit_stack.push(fn_va)
+    0
+}
+
+/// C11 `quick_exit(code)`: drains `at_quick_exit` handlers in LIFO order (once)
+/// without flushing stdio or running `atexit` handlers, and returns
+/// `CrtCallOutcome.ExitProcess(code)`.
+pub fn crt_quick_exit(
+    mut state: CrtState,
+    code: i32,
+) -> CrtCallOutcome needs { CrtCallbackRunner } {
+    if !state.quick_exited {
+        state.quick_exited = true
+        while !state.at_quick_exit_stack.is_empty() {
+            let fn_va = state.at_quick_exit_stack.try_pop() ?? 0
+            if fn_va != 0 {
+                let _ = (try CrtCallbackRunner.call_void(fn_va)).is_ok()
+            }
+        }
+    }
+    let u = code.cast_unsigned()
+    state.exit_code = .Some(u)
+    .ExitProcess(u)
+}
+
 // ---------------------------------------------------------------------------
 // `argv`, `wargv`, `envp`, `wenvp`, `commode`, `fmode`, locale, and handlers
 // ---------------------------------------------------------------------------
@@ -814,6 +897,190 @@ pub fn crt_get_thread_local_invalid_parameter_handler(
     state: CrtState,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     state.tls_invalid_param_handlers.get_cloned(current_tid_u64()) ?? 0
+}
+
+// ---------------------------------------------------------------------------
+// `new` mode/handler, purecall, abort behavior, `_controlfp_s`, signals, locale
+// ---------------------------------------------------------------------------
+
+/// UCRT `_set_new_mode(mode)`. Accepts `0` or `1` and returns the previous mode;
+/// rejects any other value with `errno = EINVAL` and returns `-1`.
+pub fn crt_set_new_mode(
+    mut state: CrtState,
+    mode: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return -1 }
+    if mode != 0 && mode != 1 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return -1
+    }
+    let prev = state.new_mode
+    state.new_mode = mode
+    prev
+}
+
+/// UCRT `_query_new_mode()`. Returns the current `new` handler mode (`0` or `1`).
+pub fn crt_query_new_mode(state: CrtState) -> i32 {
+    state.new_mode
+}
+
+/// UCRT `_set_new_handler(handler)`. Returns the previous handler VA (`0` if unset).
+pub fn crt_set_new_handler(mut state: CrtState, handler: u64) -> u64 {
+    let prev = state.new_handler
+    state.new_handler = handler
+    prev
+}
+
+/// UCRT `_query_new_handler()`. Returns the current `new` handler VA (`0` if unset).
+pub fn crt_query_new_handler(state: CrtState) -> u64 {
+    state.new_handler
+}
+
+/// MSVC / UCRT `_set_purecall_handler(handler)`. Returns the previous handler VA.
+pub fn crt_set_purecall_handler(mut state: CrtState, handler: u64) -> u64 {
+    let prev = state.purecall_handler
+    state.purecall_handler = handler
+    prev
+}
+
+/// MSVC / UCRT `_get_purecall_handler()`. Returns the current purecall handler VA.
+pub fn crt_get_purecall_handler(state: CrtState) -> u64 {
+    state.purecall_handler
+}
+
+/// MSVC / UCRT `_set_abort_behavior(flags, mask)`. Updates `(prev & ~mask) | (flags & mask)`
+/// and returns the previous abort-behavior word.
+pub fn crt_set_abort_behavior(mut state: CrtState, flags: u32, mask: u32) -> u32 {
+    let prev = state.abort_behavior
+    state.abort_behavior = (prev & (mask ^ std.u32.MAX)) | (flags & mask)
+    prev
+}
+
+priv const CRT_CONTROLFP_X64_VALID_MASK: u32 = CRT_MCW_EM | CRT_MCW_RC | CRT_MCW_DN
+priv const CRT_CONTROLFP_X64_WRITE_MASK: u32 = CRT_CONTROLFP_X64_VALID_MASK ^ CRT_EM_DENORMAL
+
+/// MSVC / UCRT `_controlfp_s(current_control, new_control, mask)` on x64.
+/// Rejects unsupported x64 masks (including `_MCW_PC` and `_MCW_IC`) with `EINVAL`.
+/// Per MSVC `_controlfp_s`, `_EM_DENORMAL` is permitted in `mask` (`_MCW_EM`)
+/// without altering the denormal mask bit; `current_control` may be null.
+/// Tracks the abstract MSVC control word on `CrtState` (does not alter host `MXCSR`).
+pub fn crt_controlfp_s(
+    mut state: CrtState,
+    current_out_va: u64,
+    new_control: u32,
+    mask: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return EINVAL }
+    if (mask & (CRT_CONTROLFP_X64_VALID_MASK ^ std.u32.MAX)) != 0u32 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    if current_out_va != 0 && checked_add64(current_out_va, 4).is_none() {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let eff = mask & CRT_CONTROLFP_X64_WRITE_MASK
+    if eff != 0u32 {
+        state.fp_control_word = (state.fp_control_word & (eff ^ std.u32.MAX)) | (new_control & eff)
+    }
+    if current_out_va != 0 {
+        let _ = guest_write_u32(current_out_va, state.fp_control_word)
+    }
+    0
+}
+
+priv fn signal_slot(sig: i32) -> Option<u64> {
+    match sig {
+        SIGINT => .Some(0)
+        SIGILL => .Some(1)
+        SIGABRT_COMPAT => .Some(2)
+        SIGFPE => .Some(3)
+        SIGSEGV => .Some(4)
+        SIGTERM => .Some(5)
+        SIGBREAK => .Some(6)
+        SIGABRT => .Some(7)
+        _ => .None
+    }
+}
+
+/// C11 / UCRT `signal(sig, func)`. Validates `sig` against the 8 MSVC signal
+/// constants (setting `errno = EINVAL` and returning `SIG_ERR` otherwise),
+/// honors `SIG_GET` without mutating state, rejects `SIG_ERR` with `EINVAL`,
+/// stores `SIG_DFL` / `SIG_IGN` / guest handler VA per signal on `CrtState`,
+/// and returns the previous handler VA.
+pub fn crt_signal(
+    mut state: CrtState,
+    sig: i32,
+    handler: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return SIG_ERR }
+    let .Some(slot) = signal_slot(sig) else {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return SIG_ERR
+    }
+    if handler == SIG_ERR {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return SIG_ERR
+    }
+    let prev = state.signal_handlers[slot]
+    if handler == SIG_GET { return prev }
+    state.signal_handlers[slot] = handler
+    prev
+}
+
+/// C11 / UCRT `raise(sig)`. Returns `-1` (`errno = EINVAL`) on invalid signals,
+/// `0` when ignored or after a guest handler returns (resetting to `SIG_DFL`
+/// before calling), `-1` if `GuestDispatch` fails, and
+/// `ExitProcess(CRT_ABORT_EXIT_CODE)` for `SIG_DFL` (never kills the host).
+pub fn crt_raise(
+    mut state: CrtState,
+    sig: i32,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if state.destroyed { return .Return((-1i32).cast_unsigned()) }
+    let .Some(slot) = signal_slot(sig) else {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return .Return((-1i32).cast_unsigned())
+    }
+    let handler = state.signal_handlers[slot]
+    if handler == SIG_IGN {
+        return .Return(0)
+    }
+    if handler == SIG_DFL {
+        state.exit_code = .Some(CRT_ABORT_EXIT_CODE)
+        return .ExitProcess(CRT_ABORT_EXIT_CODE)
+    }
+    state.signal_handlers[slot] = SIG_DFL
+    let subcode: u64 = if sig == SIGFPE { FPE_EXPLICITGEN.to_u64() } else { 0u64 }
+    let .Ok(_) = try x86_eh.GuestDispatch.call_guest4(handler, sig.cast_unsigned().to_u64(), subcode, 0, 0) else {
+        return .Return((-1i32).cast_unsigned())
+    }
+    .Return(0)
+}
+
+/// C11 / UCRT `setlocale(category, locale)`.
+/// Supports querying (`NULL`) and selecting `"C"` or `""` (returning the active
+/// `"C"` locale string stored in `CrtState`'s arena). Invalid categories set
+/// `errno = EINVAL` and return `0`; unsupported locale names honestly return `0`
+/// without altering the active locale.
+pub fn crt_setlocale(
+    mut state: CrtState,
+    category: i32,
+    locale_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || category < CRT_LC_ALL || category > CRT_LC_TIME {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return 0
+    }
+    if locale_va == 0 {
+        return state.c_locale_va
+    }
+    let .Ok(raw) = try win32_rt_base.read_cstr_bytes(locale_va, 256) else {
+        return 0
+    }
+    if raw.is_empty() || (raw.len() == 1 && raw[0] == 'C') {
+        return state.c_locale_va
+    }
+    0
 }
 
 // ---------------------------------------------------------------------------

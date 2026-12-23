@@ -1,0 +1,539 @@
+/// Focused clean-room unit tests for extended `win32_crt` startup, handler,
+/// signal, quick-exit, file-lock, locale, and IEEE-754 math exports.
+namespace win32_crt
+
+priv const F64_NEG_ZERO_BITS: u64 = 0x8000_0000_0000_0000
+priv const F32_NEG_ZERO_BITS: u32 = 0x8000_0000
+
+priv fn approx_eq_f64(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn f64_bits(x: f64) -> u64 {
+    x.to_bits()
+}
+
+priv fn f32_bits(x: f32) -> u64 {
+    x.to_bits().to_u64()
+}
+
+priv fn xmm1(x0: u64) -> Win64XmmArgs {
+    Win64XmmArgs.new(x0, 0, 0, 0)
+}
+
+priv fn unwrap_xmm_f64(res: CrtDispatchResult) -> f64 {
+    assert res.returns_xmm0
+    assert res.outcome == .Return64(0)
+    std.f64.from_bits(res.xmm0)
+}
+
+priv fn unwrap_xmm_f32(res: CrtDispatchResult) -> f32 {
+    assert res.returns_xmm0
+    assert res.outcome == .Return64(0)
+    assert (res.xmm0 >> 32) == 0
+    std.f32.from_bits((res.xmm0 & 0xFFFF_FFFFu64).to_u32())
+}
+
+test "new mode/handler, purecall, abort behavior, and _controlfp_s" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide {
+            CrtAllocator.Unavailable,
+            CrtStdio.Buffered,
+            CrtCallbackRunner.Unavailable,
+            x86_eh.GuestDispatch.Unavailable,
+            x86_eh.ChainHooks.Default,
+        } {
+            let state = CrtState.default_state()?
+            let scratch = alloc_scratch(4096)
+            assert scratch != 0
+            defer {
+                free_scratch(scratch, 4096)
+                state.destroy()
+            }
+
+            // `_set_new_mode` / `_query_new_mode`.
+            assert state.new_mode() == 0
+            assert dispatch_crt(mut state, "_query_new_mode", Win64Args {}) == .Return(0u32)
+            assert dispatch_crt(mut state, "_set_new_mode", Win64Args.from_regs(1, 0, 0, 0, 0)) == .Return(0u32)
+            assert state.new_mode() == 1
+            assert dispatch_crt(mut state, "_query_new_mode", Win64Args {}) == .Return(1u32)
+            assert crt_set_errno(mut state, 0) == 0
+            assert crt_set_new_mode(mut state, 2) == -1
+            assert read_errno(mut state) == EINVAL
+            assert state.new_mode() == 1
+            assert crt_set_errno(mut state, 0) == 0
+            assert dispatch_crt(mut state, "_set_new_mode", Win64Args.from_regs((-1i32).cast_unsigned().to_u64(), 0, 0, 0, 0))
+                == .Return((-1i32).cast_unsigned())
+            assert read_errno(mut state) == EINVAL
+            assert dispatch_crt(mut state, "_set_new_mode", Win64Args.from_regs(0, 0, 0, 0, 0)) == .Return(1u32)
+            assert state.new_mode() == 0
+
+            // `_set_new_handler` / `_query_new_handler`.
+            assert dispatch_crt(mut state, "_query_new_handler", Win64Args {}) == .Return64(0)
+            assert dispatch_crt(mut state, "_set_new_handler", Win64Args.from_regs(0x1400_1111, 0, 0, 0, 0)) == .Return64(0)
+            assert dispatch_crt(mut state, "_query_new_handler", Win64Args {}) == .Return64(0x1400_1111)
+            assert dispatch_crt(mut state, "_set_new_handler", Win64Args.from_regs(0, 0, 0, 0, 0)) == .Return64(0x1400_1111)
+            assert dispatch_crt(mut state, "_query_new_handler", Win64Args {}) == .Return64(0)
+
+            // `_set_purecall_handler` / `_get_purecall_handler`.
+            assert dispatch_crt(mut state, "_get_purecall_handler", Win64Args {}) == .Return64(0)
+            assert dispatch_crt(mut state, "_set_purecall_handler", Win64Args.from_regs(0x1400_2222, 0, 0, 0, 0)) == .Return64(0)
+            assert dispatch_crt(mut state, "_get_purecall_handler", Win64Args {}) == .Return64(0x1400_2222)
+            assert dispatch_crt(mut state, "_set_purecall_handler", Win64Args.from_regs(0x1400_3333, 0, 0, 0, 0))
+                == .Return64(0x1400_2222)
+            assert dispatch_crt(mut state, "_get_purecall_handler", Win64Args {}) == .Return64(0x1400_3333)
+
+            // `_set_abort_behavior`.
+            assert state.abort_behavior() == CRT_DEFAULT_ABORT_BEHAVIOR
+            assert dispatch_crt(mut state, "_set_abort_behavior", Win64Args.from_regs(0, CRT_WRITE_ABORT_MSG.to_u64(), 0, 0, 0))
+                == .Return(CRT_DEFAULT_ABORT_BEHAVIOR)
+            assert state.abort_behavior() == CRT_CALL_REPORTFAULT
+            assert dispatch_crt(
+                mut state,
+                "_set_abort_behavior",
+                Win64Args.from_regs(CRT_WRITE_ABORT_MSG.to_u64(), CRT_DEFAULT_ABORT_BEHAVIOR.to_u64(), 0, 0, 0),
+            ) == .Return(CRT_CALL_REPORTFAULT)
+            assert state.abort_behavior() == CRT_WRITE_ABORT_MSG
+
+            // `_controlfp_s` (including unaligned output pointer and null query).
+            let cw_va = scratch + 3
+            assert dispatch_crt(mut state, "_controlfp_s", Win64Args.from_regs(cw_va, 0, 0, 0, 0)) == .Return(0u32)
+            assert guest_read_u32(cw_va) == .Some(CRT_CW_DEFAULT_X64)
+            assert dispatch_crt(mut state, "_controlfp_s", Win64Args.from_regs(0, CRT_RC_UP.to_u64(), CRT_MCW_RC.to_u64(), 0, 0))
+                == .Return(0u32)
+            assert state.fp_control_word() == (CRT_CW_DEFAULT_X64 | CRT_RC_UP)
+            assert dispatch_crt(
+                mut state,
+                "_controlfp_s",
+                Win64Args.from_regs(cw_va, CRT_DN_FLUSH.to_u64(), CRT_MCW_DN.to_u64(), 0, 0),
+            ) == .Return(0u32)
+            assert guest_read_u32(cw_va) == .Some(CRT_CW_DEFAULT_X64 | CRT_RC_UP | CRT_DN_FLUSH)
+            // Clearing `_MCW_EM` clears the 5 standard exception bits and preserves `_EM_DENORMAL`.
+            assert crt_controlfp_s(mut state, cw_va, CRT_EM_ZERODIVIDE, CRT_MCW_EM) == 0
+            let expected_cw = CRT_EM_DENORMAL | CRT_EM_ZERODIVIDE | CRT_RC_UP | CRT_DN_FLUSH
+            assert guest_read_u32(cw_va) == .Some(expected_cw)
+            // Unsupported x64 masks (`_MCW_PC`, `_MCW_IC`, unknown bit) and overflow address fail with `EINVAL`.
+            let bad_masks: [u32; 3] = [CRT_MCW_PC, CRT_MCW_IC, 0x8000_0000u32]
+            for bm in bad_masks {
+                assert crt_set_errno(mut state, 0) == 0
+                assert guest_write_u32(cw_va, 0xDEAD_BEEFu32)
+                assert crt_controlfp_s(mut state, cw_va, 0, bm) == EINVAL
+                assert read_errno(mut state) == EINVAL
+                assert state.fp_control_word() == expected_cw
+                assert guest_read_u32(cw_va) == .Some(0xDEAD_BEEFu32)
+            }
+            assert crt_set_errno(mut state, 0) == 0
+            assert crt_controlfp_s(mut state, std.u64.MAX, CRT_RC_DOWN, CRT_MCW_RC) == EINVAL
+            assert read_errno(mut state) == EINVAL
+            assert state.fp_control_word() == expected_cw
+        }
+    }
+}
+
+test "signal and raise validate MSVC signals and dispatch handlers" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide {
+            CrtAllocator.Unavailable,
+            CrtStdio.Buffered,
+            CrtCallbackRunner.Unavailable,
+            x86_eh.ChainHooks.Default,
+        } {
+            let state = CrtState.default_state()?
+            let log_va = alloc_scratch(4096)
+            assert log_va != 0
+            defer {
+                free_scratch(log_va, 4096)
+                state.destroy()
+            }
+
+            let valid_sigs: [i32; 8] = [SIGINT, SIGILL, SIGABRT_COMPAT, SIGFPE, SIGSEGV, SIGTERM, SIGBREAK, SIGABRT]
+            for i in 0u64..8u64 {
+                let sig = valid_sigs[i]
+                let fn_va = 0x1400_5000u64 + i * 0x10u64
+                assert crt_signal(mut state, sig, SIG_GET) == SIG_DFL
+                assert crt_signal(mut state, sig, fn_va) == SIG_DFL
+                assert crt_signal(mut state, sig, SIG_GET) == fn_va
+            }
+            // Confirm every slot remained distinct, then transition to `SIG_IGN`.
+            for i in 0u64..8u64 {
+                let sig = valid_sigs[i]
+                let fn_va = 0x1400_5000u64 + i * 0x10u64
+                assert crt_signal(mut state, sig, SIG_IGN) == fn_va
+                assert crt_signal(mut state, sig, SIG_GET) == SIG_IGN
+            }
+
+            // Invalid signal numbers and `SIG_ERR` handler.
+            let bad_sigs: [i32; 4] = [99, 0, -1, 1]
+            for bs in bad_sigs {
+                assert crt_set_errno(mut state, 0) == 0
+                assert crt_signal(mut state, bs, SIG_IGN) == SIG_ERR
+                assert read_errno(mut state) == EINVAL
+            }
+            assert crt_set_errno(mut state, 0) == 0
+            assert crt_signal(mut state, SIGINT, SIG_ERR) == SIG_ERR
+            assert read_errno(mut state) == EINVAL
+            assert crt_signal(mut state, SIGINT, SIG_GET) == SIG_IGN
+
+            provide { RecordingGuestDispatch(log_va) } {
+                // Invalid `raise`.
+                assert crt_set_errno(mut state, 0) == 0
+                assert dispatch_crt(mut state, "raise", Win64Args.from_regs(99, 0, 0, 0, 0))
+                    == .Return((-1i32).cast_unsigned())
+                assert read_errno(mut state) == EINVAL
+                // Ignored signal returns `0` without calling guest.
+                assert dispatch_crt(mut state, "raise", Win64Args.from_regs(SIGTERM.cast_unsigned().to_u64(), 0, 0, 0, 0))
+                    == .Return(0u32)
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 0
+                // Custom handler is invoked with `(sig, 0)` and reset to `SIG_DFL` first.
+                assert crt_signal(mut state, SIGINT, 0x1400_7000) == SIG_IGN
+                assert crt_raise(mut state, SIGINT) == .Return(0u32)
+                assert crt_signal(mut state, SIGINT, SIG_GET) == SIG_DFL
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 1
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x10) == 0x1400_7000
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x18) == SIGINT.cast_unsigned().to_u64()
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x20) == 0
+                // `SIGFPE` passes `FPE_EXPLICITGEN` in `rdx`.
+                assert crt_signal(mut state, SIGFPE, 0x1400_8000) == SIG_IGN
+                assert crt_raise(mut state, SIGFPE) == .Return(0u32)
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x28) == 0x1400_8000
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x30) == SIGFPE.cast_unsigned().to_u64()
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x38) == FPE_EXPLICITGEN.to_u64()
+                // `SIG_DFL` returns `ExitProcess(CRT_ABORT_EXIT_CODE)`.
+                assert crt_raise(mut state, SIGINT) == .ExitProcess(CRT_ABORT_EXIT_CODE)
+                assert state.exit_code == .Some(CRT_ABORT_EXIT_CODE)
+            }
+
+            // Unavailable `GuestDispatch` returns `-1` and resets handler to `SIG_DFL`.
+            provide { x86_eh.GuestDispatch.Unavailable } {
+                assert crt_signal(mut state, SIGABRT, 0x1400_9000) == SIG_IGN
+                assert crt_raise(mut state, SIGABRT) == .Return((-1i32).cast_unsigned())
+                assert crt_signal(mut state, SIGABRT, SIG_GET) == SIG_DFL
+            }
+        }
+    }
+}
+
+test "quick_exit, file locks, and setlocale semantics" {
+    provide { port_guest_mem.GuestMemSys } {
+        let stdio = CrtStdioBuffer.new()
+        let stdio_ref = stdio.share()
+        defer stdio.close()
+        let scratch = alloc_scratch(4096)
+        assert scratch != 0
+        defer free_scratch(scratch, 4096)
+        provide {
+            CrtAllocator.Unavailable,
+            CrtStdio.Memory(move stdio_ref),
+            RecordingCallbacks(scratch),
+            x86_eh.GuestDispatch.Unavailable,
+            x86_eh.ChainHooks.Default,
+        } {
+            let state = CrtState.default_state()?
+            defer state.destroy()
+            // `_crt_at_quick_exit` / `at_quick_exit` / `quick_exit`.
+            assert crt_at_quick_exit(mut state, 0) == -1
+            assert crt_atexit(mut state, 0x1400_AAAA) == 0
+            assert dispatch_crt(mut state, "_crt_at_quick_exit", Win64Args.from_regs(0x1400_0001, 0, 0, 0, 0)) == .Return(0u32)
+            assert dispatch_crt(mut state, "at_quick_exit", Win64Args.from_regs(0x1400_0002, 0, 0, 0, 0)) == .Return(0u32)
+            assert state.at_quick_exit_count() == 2
+            assert dispatch_crt(mut state, "quick_exit", Win64Args.from_regs(7, 0, 0, 0, 0)) == .ExitProcess(7)
+            assert state.exit_code == .Some(7)
+            assert state.at_quick_exit_count() == 0
+            assert state.atexit_count() == 1
+            assert port_guest_mem.GuestMemSys.rd_u64(scratch) == 2
+            assert port_guest_mem.GuestMemSys.rd_u64(scratch + 0x20) == 0x1400_0002
+            assert port_guest_mem.GuestMemSys.rd_u64(scratch + 0x28) == 0x1400_0001
+            assert stdio.stdout_flushes() == 0
+            assert crt_at_quick_exit(mut state, 0x1400_0003) == -1
+            assert crt_quick_exit(mut state, 9) == .ExitProcess(9)
+            assert port_guest_mem.GuestMemSys.rd_u64(scratch) == 2
+
+            // `_lock_file` / `_unlock_file`.
+            let stdout_p = crt_acrt_iob_func(mut state, STREAM_STDOUT)
+            assert stdout_p != 0
+            assert state.stream_lock_depth(STREAM_STDOUT) == 0
+            assert crt_set_errno(mut state, 0) == 0
+            crt_lock_file(mut state, 0)
+            assert read_errno(mut state) == EINVAL
+            assert crt_set_errno(mut state, 0) == 0
+            crt_lock_file(mut state, scratch + 0x100)
+            assert read_errno(mut state) == EBADF
+            assert crt_set_errno(mut state, 0) == 0
+            assert dispatch_crt(mut state, "_lock_file", Win64Args.from_regs(stdout_p, 0, 0, 0, 0)) == .Return(0u32)
+            crt_lock_file(mut state, stdout_p)
+            assert state.stream_lock_depth(STREAM_STDOUT) == 2
+            assert dispatch_crt(mut state, "_unlock_file", Win64Args.from_regs(stdout_p, 0, 0, 0, 0)) == .Return(0u32)
+            assert state.stream_lock_depth(STREAM_STDOUT) == 1
+            crt_unlock_file(mut state, stdout_p)
+            assert state.stream_lock_depth(STREAM_STDOUT) == 0
+            assert read_errno(mut state) == 0
+            crt_unlock_file(mut state, stdout_p)
+            assert read_errno(mut state) == EINVAL
+            assert state.stream_lock_depth(STREAM_STDOUT) == 0
+
+            // `setlocale`.
+            let loc_c = scratch + 0x200
+            let loc_empty = scratch + 0x210
+            let loc_bad = scratch + 0x220
+            put_cstr(loc_c, "C")
+            put_cstr(loc_empty, "")
+            put_cstr(loc_bad, "fr-FR")
+            let cats: [i32; 6] = [CRT_LC_ALL, CRT_LC_COLLATE, CRT_LC_CTYPE, CRT_LC_MONETARY, CRT_LC_NUMERIC, CRT_LC_TIME]
+            for cat in cats {
+                let q = crt_setlocale(mut state, cat, 0)
+                assert q != 0 && get_cstr(q) == "C"
+                assert crt_setlocale(mut state, cat, loc_c) == q
+                assert crt_setlocale(mut state, cat, loc_empty) == q
+            }
+            assert crt_set_errno(mut state, 0) == 0
+            assert dispatch_crt(mut state, "setlocale", Win64Args.from_regs(CRT_LC_ALL.cast_unsigned().to_u64(), loc_bad, 0, 0, 0))
+                == .Return64(0)
+            assert read_errno(mut state) == 0
+            assert crt_setlocale(mut state, -1, 0) == 0
+            assert read_errno(mut state) == EINVAL
+            assert crt_set_errno(mut state, 0) == 0
+            assert crt_setlocale(mut state, 6, loc_c) == 0
+            assert read_errno(mut state) == EINVAL
+        }
+    }
+}
+
+test "math exports follow IEEE-754, C11 errno, and Win64 XMM0 ABI" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide {
+            CrtAllocator.Unavailable,
+            CrtStdio.Buffered,
+            CrtCallbackRunner.Unavailable,
+            x86_eh.GuestDispatch.Unavailable,
+            x86_eh.ChainHooks.Default,
+        } {
+            let state = CrtState.default_state()?
+            let scratch = alloc_scratch(4096)
+            assert scratch != 0
+            defer {
+                free_scratch(scratch, 4096)
+                state.destroy()
+            }
+
+            // Integer-only `dispatch_crt` refuses float exports honestly instead of reading `rcx`/returning in `rax`.
+            let decoy_rcx = f64_bits(100.0)
+            let decoy_gpr = Win64Args.from_regs(decoy_rcx, decoy_rcx, 0, 0, 0)
+            assert dispatch_crt(mut state, "sqrt", decoy_gpr) == .Unimplemented
+
+            // `sqrt` core cases + strict `XMM0` reading (decoy `rcx` ignored).
+            assert crt_set_errno(mut state, 0) == 0
+            let r_pos0 = unwrap_xmm_f64(dispatch_crt_xmm(mut state, "sqrt", decoy_gpr, xmm1(0u64)))
+            assert r_pos0.to_bits() == 0u64
+            let r_neg0 = unwrap_xmm_f64(dispatch_crt_xmm(mut state, "sqrt", Win64Args {}, xmm1(F64_NEG_ZERO_BITS)))
+            assert r_neg0.to_bits() == F64_NEG_ZERO_BITS
+            assert unwrap_xmm_f64(dispatch_crt_xmm(mut state, "sqrt", Win64Args {}, xmm1(f64_bits(4.0)))) == 2.0
+            assert unwrap_xmm_f64(dispatch_crt_xmm(mut state, "sqrt", decoy_gpr, xmm1(f64_bits(49.0)))) == 7.0
+            let r_2 = unwrap_xmm_f64(dispatch_crt_xmm(mut state, "sqrt", Win64Args {}, xmm1(f64_bits(2.0))))
+            assert approx_eq_f64(r_2, 1.4142135623730951, 1e-15)
+            let r_inf = unwrap_xmm_f64(dispatch_crt_xmm(mut state, "sqrt", Win64Args {}, xmm1(std.f64.INFINITY.to_bits())))
+            assert r_inf == std.f64.INFINITY
+            let r_nan = unwrap_xmm_f64(dispatch_crt_xmm(mut state, "sqrt", Win64Args {}, xmm1(std.f64.NAN.to_bits())))
+            assert std.f64.is_nan(r_nan)
+            assert read_errno(mut state) == 0
+            let r_snan = crt_sqrt(mut state, std.f64.from_bits(0x7FF0_0000_0000_0001u64))
+            assert std.f64.is_nan(r_snan) && (r_snan.to_bits() & 0x0008_0000_0000_0000u64) != 0
+            assert read_errno(mut state) == 0
+            // Negative finite and `-Inf` set `EDOM` and return `NaN`.
+            let r_neg1 = unwrap_xmm_f64(dispatch_crt_xmm(mut state, "sqrt", Win64Args {}, xmm1(f64_bits(-1.0))))
+            assert std.f64.is_nan(r_neg1)
+            assert read_errno(mut state) == EDOM
+            assert crt_set_errno(mut state, 0) == 0
+            assert std.f64.is_nan(crt_sqrt(mut state, std.f64.NEG_INFINITY))
+            assert read_errno(mut state) == EDOM
+
+            // `sqrtf` (upper 32 bits of `xmm0` cleared; decoy upper bits in arg ignored).
+            assert crt_set_errno(mut state, 0) == 0
+            let arg_49f = 0xDEAD_BEEF_0000_0000u64 | f32_bits(49.0)
+            assert unwrap_xmm_f32(dispatch_crt_xmm(mut state, "sqrtf", Win64Args {}, xmm1(arg_49f))) == 7.0f32
+            let rf_neg0 = unwrap_xmm_f32(dispatch_crt_xmm(mut state, "sqrtf", Win64Args {}, xmm1(F32_NEG_ZERO_BITS.to_u64())))
+            assert rf_neg0.to_bits() == F32_NEG_ZERO_BITS
+            assert read_errno(mut state) == 0
+            assert std.f32.is_nan(unwrap_xmm_f32(dispatch_crt_xmm(mut state, "sqrtf", Win64Args {}, xmm1(f32_bits(-4.0)))))
+            assert read_errno(mut state) == EDOM
+
+            // `fabs`, `fabsf`, `floor`, `floorf`, `ceil`, `ceilf`, `round`, `roundf`, `trunc`, `truncf`.
+            assert unwrap_xmm_f64(dispatch_crt_xmm(mut state, "fabs", Win64Args {}, xmm1(f64_bits(-3.5)))) == 3.5
+            assert unwrap_xmm_f64(dispatch_crt_xmm(mut state, "fabs", Win64Args {}, xmm1(F64_NEG_ZERO_BITS))).to_bits() == 0u64
+            assert unwrap_xmm_f32(dispatch_crt_xmm(mut state, "fabsf", Win64Args {}, xmm1(f32_bits(-3.5)))) == 3.5f32
+            assert unwrap_xmm_f64(dispatch_crt_xmm(mut state, "floor", Win64Args {}, xmm1(f64_bits(-2.25)))) == -3.0
+            assert unwrap_xmm_f64(dispatch_crt_xmm(mut state, "floor", Win64Args {}, xmm1(F64_NEG_ZERO_BITS))).to_bits() == F64_NEG_ZERO_BITS
+            assert unwrap_xmm_f32(dispatch_crt_xmm(mut state, "floorf", Win64Args {}, xmm1(f32_bits(2.75)))) == 2.0f32
+            assert unwrap_xmm_f64(dispatch_crt_xmm(mut state, "ceil", Win64Args {}, xmm1(f64_bits(2.25)))) == 3.0
+            assert unwrap_xmm_f64(dispatch_crt_xmm(mut state, "ceil", Win64Args {}, xmm1(f64_bits(-0.5)))).to_bits() == F64_NEG_ZERO_BITS
+            assert unwrap_xmm_f32(dispatch_crt_xmm(mut state, "ceilf", Win64Args {}, xmm1(f32_bits(-2.75)))) == -2.0f32
+            assert unwrap_xmm_f64(dispatch_crt_xmm(mut state, "round", Win64Args {}, xmm1(f64_bits(2.5)))) == 3.0
+            assert unwrap_xmm_f64(dispatch_crt_xmm(mut state, "round", Win64Args {}, xmm1(f64_bits(-2.5)))) == -3.0
+            assert unwrap_xmm_f64(dispatch_crt_xmm(mut state, "round", Win64Args {}, xmm1(f64_bits(-0.25)))).to_bits() == F64_NEG_ZERO_BITS
+            assert unwrap_xmm_f32(dispatch_crt_xmm(mut state, "roundf", Win64Args {}, xmm1(f32_bits(-1.5)))) == -2.0f32
+            assert unwrap_xmm_f64(dispatch_crt_xmm(mut state, "trunc", Win64Args {}, xmm1(f64_bits(-2.9)))) == -2.0
+            assert unwrap_xmm_f64(dispatch_crt_xmm(mut state, "trunc", Win64Args {}, xmm1(f64_bits(-0.5)))).to_bits() == F64_NEG_ZERO_BITS
+            assert unwrap_xmm_f32(dispatch_crt_xmm(mut state, "truncf", Win64Args {}, xmm1(f32_bits(2.9)))) == 2.0f32
+
+            // `sin`, `cos`, `tan`, `atan2`.
+            assert approx_eq_f64(unwrap_xmm_f64(dispatch_crt_xmm(mut state, "sin", Win64Args {}, xmm1(std.f64.HALF_PI.to_bits()))), 1.0, 1e-15)
+            assert approx_eq_f64(unwrap_xmm_f64(dispatch_crt_xmm(mut state, "cos", Win64Args {}, xmm1(0u64))), 1.0, 1e-15)
+            assert approx_eq_f64(unwrap_xmm_f64(dispatch_crt_xmm(mut state, "tan", Win64Args {}, xmm1(f64_bits(std.f64.PI / 4.0)))), 1.0, 1e-15)
+            assert crt_set_errno(mut state, 0) == 0
+            assert std.f64.is_nan(crt_sin(mut state, std.f64.INFINITY)) && read_errno(mut state) == EDOM
+            assert crt_set_errno(mut state, 0) == 0
+            assert std.f64.is_nan(crt_cos(mut state, std.f64.NEG_INFINITY)) && read_errno(mut state) == EDOM
+            assert crt_set_errno(mut state, 0) == 0
+            assert std.f64.is_nan(crt_tan(mut state, std.f64.INFINITY)) && read_errno(mut state) == EDOM
+            let at = unwrap_xmm_f64(dispatch_crt_xmm(
+                mut state,
+                "atan2",
+                decoy_gpr,
+                Win64XmmArgs.new(f64_bits(1.0), f64_bits(-1.0), 0, 0),
+            ))
+            assert approx_eq_f64(at, 3.0 * std.f64.PI / 4.0, 1e-15)
+
+            // `pow`.
+            assert crt_set_errno(mut state, 0) == 0
+            assert unwrap_xmm_f64(dispatch_crt_xmm(mut state, "pow", Win64Args {}, Win64XmmArgs.new(f64_bits(2.0), f64_bits(10.0), 0, 0))) == 1024.0
+            assert crt_pow(mut state, -2.0, 2.0) == 4.0
+            assert crt_pow(mut state, 0.0, 0.0) == 1.0
+            assert crt_pow(mut state, 1.0, std.f64.NAN) == 1.0
+            assert crt_pow(mut state, 0.0, std.f64.NEG_INFINITY) == std.f64.INFINITY
+            assert read_errno(mut state) == 0
+            assert std.f64.is_nan(crt_pow(mut state, -2.0, 0.5)) && read_errno(mut state) == EDOM
+            assert crt_set_errno(mut state, 0) == 0
+            assert crt_pow(mut state, 0.0, -1.0) == std.f64.INFINITY && read_errno(mut state) == ERANGE
+            assert crt_set_errno(mut state, 0) == 0
+            assert crt_pow(mut state, 2.0, 2000.0) == std.f64.INFINITY && read_errno(mut state) == ERANGE
+            assert crt_set_errno(mut state, 0) == 0
+            assert crt_pow(mut state, 2.0, -2000.0) == 0.0 && read_errno(mut state) == ERANGE
+
+            // `exp`, `log`, `log10`.
+            assert crt_set_errno(mut state, 0) == 0
+            assert approx_eq_f64(unwrap_xmm_f64(dispatch_crt_xmm(mut state, "exp", Win64Args {}, xmm1(f64_bits(1.0)))), std.f64.E, 1e-14)
+            assert crt_exp(mut state, std.f64.INFINITY) == std.f64.INFINITY
+            assert crt_exp(mut state, std.f64.NEG_INFINITY) == 0.0
+            assert read_errno(mut state) == 0
+            assert crt_exp(mut state, 1000.0) == std.f64.INFINITY && read_errno(mut state) == ERANGE
+            assert crt_set_errno(mut state, 0) == 0
+            assert crt_exp(mut state, -1000.0) == 0.0 && read_errno(mut state) == ERANGE
+
+            assert crt_set_errno(mut state, 0) == 0
+            assert approx_eq_f64(unwrap_xmm_f64(dispatch_crt_xmm(mut state, "log", Win64Args {}, xmm1(std.f64.E.to_bits()))), 1.0, 1e-15)
+            assert crt_log(mut state, std.f64.INFINITY) == std.f64.INFINITY
+            assert read_errno(mut state) == 0
+            assert crt_log(mut state, 0.0) == std.f64.NEG_INFINITY && read_errno(mut state) == ERANGE
+            assert crt_set_errno(mut state, 0) == 0
+            assert std.f64.is_nan(crt_log(mut state, -1.0)) && read_errno(mut state) == EDOM
+
+            assert crt_set_errno(mut state, 0) == 0
+            assert unwrap_xmm_f64(dispatch_crt_xmm(mut state, "log10", Win64Args {}, xmm1(f64_bits(1000.0)))) == 3.0
+            assert crt_log10(mut state, std.f64.INFINITY) == std.f64.INFINITY
+            assert read_errno(mut state) == 0
+            assert crt_log10(mut state, std.f64.from_bits(F64_NEG_ZERO_BITS)) == std.f64.NEG_INFINITY && read_errno(mut state) == ERANGE
+            assert crt_set_errno(mut state, 0) == 0
+            assert std.f64.is_nan(crt_log10(mut state, -2.0)) && read_errno(mut state) == EDOM
+
+            // Non-math exports keep `returns_xmm0 == false`.
+            let non_math = dispatch_crt_xmm(mut state, "_query_new_mode", Win64Args {}, Win64XmmArgs {})
+            assert !non_math.returns_xmm0 && non_math.xmm0 == 0 && non_math.outcome == .Return(0u32)
+            assert !export_returns_xmm0(EXP_MALLOC)
+            assert !export_returns_xmm0(EXP_SET_NEW_MODE)
+            assert !export_returns_xmm0(EXP_SIGNAL)
+            assert !export_returns_xmm0(EXP_SETLOCALE)
+            for id in EXP_SQRT..=EXP_LOG10 {
+                assert export_returns_xmm0(id)
+            }
+
+            // `process_crt.c` `__stdio_common_vsprintf` formatting contract.
+            let fmt_va = scratch + 0x100
+            let out_va = scratch + 0x180
+            let va_va = scratch + 0x200
+            put_cstr(fmt_va, "%.2f:%I64x:%04d")
+            assert guest_write_u64(va_va, f64_bits(1.25))
+            assert guest_write_u64(va_va + 8, 0x112233445566u64)
+            assert guest_write_u64(va_va + 16, 17u64)
+            assert crt_stdio_common_vsprintf(
+                mut state,
+                CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR,
+                out_va,
+                64,
+                fmt_va,
+                0,
+                va_va,
+            ) == 22
+            assert get_cstr(out_va) == "1.25:112233445566:0017"
+            put_cstr(fmt_va, "%s")
+            put_cstr(scratch + 0x240, "abcdef")
+            assert guest_write_u64(va_va, scratch + 0x240)
+            assert crt_stdio_common_vsprintf(
+                mut state,
+                CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR,
+                out_va,
+                4,
+                fmt_va,
+                0,
+                va_va,
+            ) == 6
+            assert get_cstr(out_va) == "abc"
+        }
+    }
+}
+
+test "extended CRT exports register across canonical DLLs and api-sets" {
+    let reg = win32_abi_core.DllRegistry.new()
+    let base = 0x7100_0000u64
+    let stride = 16u64
+    assert CRT_SYMBOL_COUNT == 181u32
+    let total = register_exports_table(mut reg, base, stride)
+    assert total == 345u64
+    assert total == total_export_entries()
+
+    assert reg.resolve_name("api-ms-win-crt-heap-l1-1-0.dll", "_set_new_mode")?
+        == .FnPtr(base + EXP_SET_NEW_MODE.to_u64() * stride)
+    assert reg.resolve_name("ucrtbase.dll", "_query_new_mode")?
+        == .FnPtr(base + EXP_QUERY_NEW_MODE.to_u64() * stride)
+    assert reg.resolve_name("ucrtbase.dll", "_set_new_handler")?
+        == .FnPtr(base + EXP_SET_NEW_HANDLER.to_u64() * stride)
+    assert reg.resolve_name("ucrtbase.dll", "_query_new_handler")?
+        == .FnPtr(base + EXP_QUERY_NEW_HANDLER.to_u64() * stride)
+    assert reg.resolve_name("api-ms-win-crt-runtime-l1-1-0.dll", "signal")?
+        == .FnPtr(base + EXP_SIGNAL.to_u64() * stride)
+    assert reg.resolve_name("msvcrt.dll", "signal")?
+        == .FnPtr(base + EXP_SIGNAL.to_u64() * stride)
+    assert reg.resolve_name("msvcrt.dll", "raise")?
+        == .FnPtr(base + EXP_RAISE.to_u64() * stride)
+    assert reg.resolve_name("vcruntime140.dll", "_set_purecall_handler")?
+        == .FnPtr(base + EXP_SET_PURECALL_HANDLER.to_u64() * stride)
+    assert reg.resolve_name("vcruntime140.dll", "_get_purecall_handler")?
+        == .FnPtr(base + EXP_GET_PURECALL_HANDLER.to_u64() * stride)
+    assert reg.resolve_name("ucrtbase.dll", "_controlfp_s")?
+        == .FnPtr(base + EXP_CONTROLFP_S.to_u64() * stride)
+    assert reg.resolve_name("msvcrt.dll", "_controlfp_s")?
+        == .FnPtr(base + EXP_CONTROLFP_S.to_u64() * stride)
+    assert reg.resolve_name("ucrtbase.dll", "_set_abort_behavior")?
+        == .FnPtr(base + EXP_SET_ABORT_BEHAVIOR.to_u64() * stride)
+    assert reg.resolve_name("ucrtbase.dll", "_crt_at_quick_exit")?
+        == .FnPtr(base + EXP_CRT_AT_QUICK_EXIT.to_u64() * stride)
+    assert reg.resolve_name("ucrtbase.dll", "at_quick_exit")?
+        == .FnPtr(base + EXP_AT_QUICK_EXIT.to_u64() * stride)
+    assert reg.resolve_name("ucrtbase.dll", "quick_exit")?
+        == .FnPtr(base + EXP_QUICK_EXIT.to_u64() * stride)
+    assert reg.resolve_name("ucrtbase.dll", "_lock_file")?
+        == .FnPtr(base + EXP_LOCK_FILE.to_u64() * stride)
+    assert reg.resolve_name("msvcrt.dll", "_unlock_file")?
+        == .FnPtr(base + EXP_UNLOCK_FILE.to_u64() * stride)
+    assert reg.resolve_name("api-ms-win-crt-locale-l1-1-0.dll", "setlocale")?
+        == .FnPtr(base + EXP_SETLOCALE.to_u64() * stride)
+    assert reg.resolve_name("api-ms-win-crt-math-l1-1-0.dll", "sqrt")?
+        == .FnPtr(base + EXP_SQRT.to_u64() * stride)
+    assert reg.resolve_name("msvcrt.dll", "sqrt")?
+        == .FnPtr(base + EXP_SQRT.to_u64() * stride)
+    assert reg.resolve_name("msvcrt.dll", "round")?
+        == .FnPtr(base + EXP_ROUND.to_u64() * stride)
+    assert reg.resolve_name("ucrtbase.dll", "log10")?
+        == .FnPtr(base + EXP_LOG10.to_u64() * stride)
+    // `msvcrt.dll` compatibility forwarding for `_set_new_mode`.
+    assert reg.resolve_name("msvcrt.dll", "_set_new_mode")?
+        == .FnPtr(base + EXP_SET_NEW_MODE.to_u64() * stride)
+}

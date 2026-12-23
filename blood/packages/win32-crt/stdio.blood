@@ -211,6 +211,50 @@ pub fn crt_fflush(
     }
 }
 
+/// MSVC / UCRT `_lock_file(stream)`. Tracks recursive lock depth per sentinel
+/// stream inside `CrtState` (sets `EINVAL` on null, `EBADF` on unknown `FILE*`).
+/// Callers remain serialized by `CrtState`'s outer lock; cross-thread blocking
+/// is not performed while holding `CrtState`.
+pub fn crt_lock_file(
+    mut state: CrtState,
+    stream_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || stream_va == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return
+    }
+    let .Some(sid) = resolve_stream_id(state, stream_va) else {
+        let _ = crt_set_errno(mut state, EBADF)
+        return
+    }
+    let idx = sid.to_u64()
+    if state.stream_locks[idx] < std.u32.MAX {
+        state.stream_locks[idx] += 1u32
+    }
+}
+
+/// MSVC / UCRT `_unlock_file(stream)`. Decrements the recursive lock depth for
+/// a sentinel stream (sets `EINVAL` on null or underflow, `EBADF` on unknown `FILE*`).
+pub fn crt_unlock_file(
+    mut state: CrtState,
+    stream_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || stream_va == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return
+    }
+    let .Some(sid) = resolve_stream_id(state, stream_va) else {
+        let _ = crt_set_errno(mut state, EBADF)
+        return
+    }
+    let idx = sid.to_u64()
+    if state.stream_locks[idx] == 0u32 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return
+    }
+    state.stream_locks[idx] -= 1u32
+}
+
 // ---------------------------------------------------------------------------
 // Variadic argument cursor (`Win64Args` or Win64 `va_list`)
 // ---------------------------------------------------------------------------

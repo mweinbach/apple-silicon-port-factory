@@ -1,0 +1,197 @@
+/// Clean-room C11 / UCRT IEEE-754 floating-point math routines backed by
+/// Blood's `std.f64` and `std.f32` implementations, with C11/MSVC `EDOM` and
+/// `ERANGE` reporting via `crt_set_errno`.
+namespace win32_crt
+
+priv const F64_QNAN_BIT: u64 = 0x0008_0000_0000_0000
+priv const F32_QNAN_BIT: u32 = 0x0040_0000
+
+priv fn quiet_nan_f64(x: f64) -> f64 {
+    std.f64.from_bits(x.to_bits() | F64_QNAN_BIT)
+}
+
+priv fn quiet_nan_f32(x: f32) -> f32 {
+    std.f32.from_bits(x.to_bits() | F32_QNAN_BIT)
+}
+
+/// C11 / UCRT `sqrt(double x)`.
+/// Preserves `-0.0` (`sqrt(-0.0) == -0.0`) and `NaN` (no `errno`), returns
+/// `+Inf` for `+Inf`, and sets `errno = EDOM` + returns `NaN` for `x < 0.0`.
+pub fn crt_sqrt(mut state: CrtState, x: f64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if std.f64.is_nan(x) { return quiet_nan_f64(x) }
+    if x == 0.0 { return x }
+    if x < 0.0 {
+        let _ = crt_set_errno(mut state, EDOM)
+        return std.f64.NAN
+    }
+    std.f64.sqrt(x)
+}
+
+/// C11 / UCRT `sqrtf(float x)`.
+/// Preserves `-0.0` and `NaN` (no `errno`), and sets `errno = EDOM` + returns
+/// `NaN` for `x < 0.0`.
+pub fn crt_sqrtf(mut state: CrtState, x: f32) -> f32 needs { port_guest_mem.GuestMemSys } {
+    if std.f32.is_nan(x) { return quiet_nan_f32(x) }
+    if x == 0.0f32 { return x }
+    if x < 0.0f32 {
+        let _ = crt_set_errno(mut state, EDOM)
+        return std.f32.NAN
+    }
+    std.f32.sqrt(x)
+}
+
+/// C11 / UCRT `fabs(double x)`.
+pub fn crt_fabs(x: f64) -> f64 {
+    std.f64.abs(x)
+}
+
+/// C11 / UCRT `fabsf(float x)`.
+pub fn crt_fabsf(x: f32) -> f32 {
+    std.f32.abs(x)
+}
+
+/// C11 / UCRT `floor(double x)`.
+pub fn crt_floor(x: f64) -> f64 {
+    std.f64.floor(x)
+}
+
+/// C11 / UCRT `floorf(float x)`.
+pub fn crt_floorf(x: f32) -> f32 {
+    std.f32.floor(x)
+}
+
+/// C11 / UCRT `ceil(double x)`.
+pub fn crt_ceil(x: f64) -> f64 {
+    std.f64.ceil(x)
+}
+
+/// C11 / UCRT `ceilf(float x)`.
+pub fn crt_ceilf(x: f32) -> f32 {
+    std.f32.ceil(x)
+}
+
+/// C11 / UCRT `round(double x)` (ties away from zero).
+pub fn crt_round(x: f64) -> f64 {
+    std.f64.round(x)
+}
+
+/// C11 / UCRT `roundf(float x)` (ties away from zero).
+pub fn crt_roundf(x: f32) -> f32 {
+    std.f32.round(x)
+}
+
+/// C11 / UCRT `trunc(double x)`.
+pub fn crt_trunc(x: f64) -> f64 {
+    std.f64.trunc(x)
+}
+
+/// C11 / UCRT `truncf(float x)`.
+pub fn crt_truncf(x: f32) -> f32 {
+    std.f32.trunc(x)
+}
+
+/// C11 / UCRT `sin(double x)`. Sets `EDOM` and returns `NaN` for `+-Inf`.
+pub fn crt_sin(mut state: CrtState, x: f64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if std.f64.is_nan(x) { return quiet_nan_f64(x) }
+    if std.f64.is_infinite(x) {
+        let _ = crt_set_errno(mut state, EDOM)
+        return std.f64.NAN
+    }
+    std.f64.sin(x)
+}
+
+/// C11 / UCRT `cos(double x)`. Sets `EDOM` and returns `NaN` for `+-Inf`.
+pub fn crt_cos(mut state: CrtState, x: f64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if std.f64.is_nan(x) { return quiet_nan_f64(x) }
+    if std.f64.is_infinite(x) {
+        let _ = crt_set_errno(mut state, EDOM)
+        return std.f64.NAN
+    }
+    std.f64.cos(x)
+}
+
+/// C11 / UCRT `tan(double x)`. Sets `EDOM` for `+-Inf` and `ERANGE` on overflow.
+pub fn crt_tan(mut state: CrtState, x: f64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if std.f64.is_nan(x) { return quiet_nan_f64(x) }
+    if std.f64.is_infinite(x) {
+        let _ = crt_set_errno(mut state, EDOM)
+        return std.f64.NAN
+    }
+    let r = std.f64.tan(x)
+    if std.f64.is_infinite(r) {
+        let _ = crt_set_errno(mut state, ERANGE)
+    }
+    r
+}
+
+/// C11 / UCRT `atan2(double y, double x)`.
+pub fn crt_atan2(y: f64, x: f64) -> f64 {
+    std.f64.atan2(y, x)
+}
+
+/// C11 / UCRT `pow(double x, double y)`.
+/// Sets `EDOM` for finite negative `x` with non-integer finite `y`, and `ERANGE`
+/// for pole errors (`0^y` with finite `y < 0`) or finite overflow/underflow.
+pub fn crt_pow(mut state: CrtState, x: f64, y: f64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    let r = std.f64.pow(x, y)
+    if std.f64.is_nan(x) || std.f64.is_nan(y) {
+        return r
+    }
+    let fin_x = std.f64.is_finite(x)
+    let fin_y = std.f64.is_finite(y)
+    if fin_x && fin_y {
+        if x < 0.0 && std.f64.is_nan(r) {
+            let _ = crt_set_errno(mut state, EDOM)
+        } else if (x == 0.0 && y < 0.0 && std.f64.is_infinite(r))
+            || (x != 0.0 && (std.f64.is_infinite(r) || r == 0.0))
+        {
+            let _ = crt_set_errno(mut state, ERANGE)
+        }
+    }
+    r
+}
+
+/// C11 / UCRT `exp(double x)`. Sets `ERANGE` on finite overflow or underflow to `0.0`.
+pub fn crt_exp(mut state: CrtState, x: f64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if std.f64.is_nan(x) { return quiet_nan_f64(x) }
+    if std.f64.is_infinite(x) {
+        return if x > 0.0 { std.f64.INFINITY } else { 0.0 }
+    }
+    let r = std.f64.exp(x)
+    if std.f64.is_infinite(r) || r == 0.0 {
+        let _ = crt_set_errno(mut state, ERANGE)
+    }
+    r
+}
+
+/// C11 / UCRT `log(double x)` (natural logarithm).
+/// Sets `ERANGE` for `+-0.0` (`-Inf`) and `EDOM` for `x < 0.0` (`NaN`).
+pub fn crt_log(mut state: CrtState, x: f64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if std.f64.is_nan(x) { return quiet_nan_f64(x) }
+    if x == 0.0 {
+        let _ = crt_set_errno(mut state, ERANGE)
+        return std.f64.NEG_INFINITY
+    }
+    if x < 0.0 {
+        let _ = crt_set_errno(mut state, EDOM)
+        return std.f64.NAN
+    }
+    if x == std.f64.INFINITY { return std.f64.INFINITY }
+    std.f64.ln(x)
+}
+
+/// C11 / UCRT `log10(double x)` (base-10 logarithm).
+/// Sets `ERANGE` for `+-0.0` (`-Inf`) and `EDOM` for `x < 0.0` (`NaN`).
+pub fn crt_log10(mut state: CrtState, x: f64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if std.f64.is_nan(x) { return quiet_nan_f64(x) }
+    if x == 0.0 {
+        let _ = crt_set_errno(mut state, ERANGE)
+        return std.f64.NEG_INFINITY
+    }
+    if x < 0.0 {
+        let _ = crt_set_errno(mut state, EDOM)
+        return std.f64.NAN
+    }
+    if x == std.f64.INFINITY { return std.f64.INFINITY }
+    std.f64.log10(x)
+}
