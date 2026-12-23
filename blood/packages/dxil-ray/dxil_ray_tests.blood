@@ -1,0 +1,918 @@
+namespace dxil_ray
+
+// Unit tests and live `xcrun -sdk macosx metal -std=metal4.0` compilation
+// verification for `dxil_ray`.
+//
+// All pure lowering/validation tests run with zero host capabilities.
+// The live shader compilation test invokes
+// `xcrun -sdk macosx metal -std=metal4.0 -x metal -c - -o /dev/null` and skips
+// gracefully only when `xcrun -sdk macosx -f metal` reports the compiler absent
+// (unless `DXIL_RAY_REQUIRE_METAL=1`, which forces failure if absent).
+
+// --- Constants, flags, shader models, and ray bounds ---
+
+test "ray flag, status, candidate, and hit kind constants match DXR spec" {
+    assert RAY_FLAG_NONE == 0x00u32
+    assert RAY_FLAG_FORCE_OPAQUE == 0x01u32
+    assert RAY_FLAG_FORCE_NON_OPAQUE == 0x02u32
+    assert RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH == 0x04u32
+    assert RAY_FLAG_SKIP_CLOSEST_HIT_SHADER == 0x08u32
+    assert RAY_FLAG_CULL_BACK_FACING_TRIANGLES == 0x10u32
+    assert RAY_FLAG_CULL_FRONT_FACING_TRIANGLES == 0x20u32
+    assert RAY_FLAG_CULL_OPAQUE == 0x40u32
+    assert RAY_FLAG_CULL_NON_OPAQUE == 0x80u32
+    assert RAY_FLAG_SKIP_TRIANGLES == 0x100u32
+    assert RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES == 0x200u32
+    let combined = RAY_FLAG_FORCE_OPAQUE
+        | RAY_FLAG_FORCE_NON_OPAQUE
+        | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH
+        | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER
+        | RAY_FLAG_CULL_BACK_FACING_TRIANGLES
+        | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES
+        | RAY_FLAG_CULL_OPAQUE
+        | RAY_FLAG_CULL_NON_OPAQUE
+        | RAY_FLAG_SKIP_TRIANGLES
+        | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES
+    assert combined == RAY_FLAG_ALL_DXR_1_1
+    assert COMMITTED_NOTHING == 0u32
+    assert COMMITTED_TRIANGLE_HIT == 1u32
+    assert COMMITTED_PROCEDURAL_PRIMITIVE_HIT == 2u32
+    assert CANDIDATE_NON_OPAQUE_TRIANGLE == 0u32
+    assert CANDIDATE_PROCEDURAL_PRIMITIVE == 1u32
+    assert HIT_KIND_TRIANGLE_FRONT_FACE == 254u32
+    assert HIT_KIND_TRIANGLE_BACK_FACE == 255u32
+    assert HIT_KIND_PROCEDURAL_MAX == 127u32
+    assert DXR_MAX_ATTRIBUTE_BYTES == 32u32
+}
+
+test "decode_ray_flags combines const and dyn flags and enforces DXR 1.1 rules" {
+    let p0 = decode_ray_flags(RAY_FLAG_NONE, RAY_FLAG_NONE)?
+    assert p0.raw_flags == 0u32
+    assert p0.force_opacity == .None
+    assert !p0.accept_any_intersection
+    assert !p0.skip_closest_hit_shader
+    assert p0.triangle_cull_mode == .None
+    assert p0.opacity_cull_mode == .None
+    assert p0.geometry_cull_mode == .None
+    assert p0.front_facing_winding == .Clockwise
+    assert !p0.assume_identity_transforms
+
+    let p1 = decode_ray_flags(
+        RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+        RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES,
+    )?
+    assert p1.raw_flags == 0x21Du32
+    assert p1.force_opacity == .Opaque
+    assert p1.accept_any_intersection
+    assert p1.skip_closest_hit_shader
+    assert p1.triangle_cull_mode == .Back
+    assert p1.opacity_cull_mode == .None
+    assert p1.geometry_cull_mode == .BoundingBox
+    assert !p1.assume_identity_transforms
+
+    let p2 = decode_ray_flags(RAY_FLAG_CULL_NON_OPAQUE, RAY_FLAG_SKIP_TRIANGLES)?
+    assert p2.opacity_cull_mode == .NonOpaque
+    assert p2.geometry_cull_mode == .Triangle
+    assert p2.triangle_cull_mode == .None
+
+    let p3 = decode_ray_flags(RAY_FLAG_FORCE_NON_OPAQUE, RAY_FLAG_CULL_FRONT_FACING_TRIANGLES)?
+    assert p3.force_opacity == .NonOpaque
+    assert p3.triangle_cull_mode == .Front
+
+    let p4 = decode_ray_flags(RAY_FLAG_CULL_OPAQUE, RAY_FLAG_NONE)?
+    assert p4.opacity_cull_mode == .Opaque
+
+    // Mutually exclusive combinations -> Invalid.
+    let bad_pairs: [u32; 8] = [
+        RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_FORCE_NON_OPAQUE,
+        RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_OPAQUE,
+        RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_CULL_NON_OPAQUE,
+        RAY_FLAG_CULL_OPAQUE | RAY_FLAG_CULL_NON_OPAQUE,
+        RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES,
+        RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_TRIANGLES,
+        RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_TRIANGLES,
+        RAY_FLAG_SKIP_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES,
+    ]
+    for bits in bad_pairs {
+        assert (try validate_ray_flags(bits)) is .Err(.Invalid(_))
+    }
+    // Cross const|dyn conflict -> Invalid.
+    assert (try decode_ray_flags(RAY_FLAG_FORCE_OPAQUE, RAY_FLAG_CULL_NON_OPAQUE)) is .Err(.Invalid(_))
+
+    // Bits outside DXR 1.1 -> Unsupported.
+    assert (try validate_ray_flags(0x400u32)) is .Err(.Unsupported(_))
+    assert (try validate_ray_flags(0x80000000u32)) is .Err(.Unsupported(_))
+}
+
+test "shader model and ray descriptor constant validation" {
+    assert is_supported_shader_model(6u8, 3u8, false)
+    assert is_supported_shader_model(6u8, 4u8, false)
+    assert !is_supported_shader_model(6u8, 4u8, true)
+    assert is_supported_shader_model(6u8, 5u8, true)
+    assert is_supported_shader_model(6u8, 6u8, true)
+    assert !is_supported_shader_model(6u8, 7u8, false)
+    assert !is_supported_shader_model(5u8, 1u8, false)
+
+    assert (try validate_shader_model(6u8, 2u8, false)) is .Err(.Invalid(_))
+    assert (try validate_shader_model(6u8, 4u8, true)) is .Err(.Invalid(_))
+    assert (try validate_shader_model(6u8, 7u8, true)) is .Err(.Unsupported(_))
+    assert (try validate_shader_model(6u8, 9u8, false)) is .Err(.Unsupported(_))
+    assert (try validate_shader_model(5u8, 1u8, false)) is .Err(.Unsupported(_))
+
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let ninf = std.f32.from_bits(0xFF800000u32)
+    // Valid ray with +inf tmax.
+    validate_ray_desc_constants(
+        [.Some(0.0f32), .Some(1.0f32), .Some(-2.0f32)],
+        .Some(0.0f32),
+        [.Some(0.0f32), .Some(0.0f32), .Some(1.0f32)],
+        .Some(inf),
+    )?
+    // Dynamic fields pass.
+    validate_ray_desc_constants([.None, .None, .None], .None, [.None, .None, .None], .None)?
+    // Invalid NaN / negative extent / inverted bounds.
+    assert (try validate_ray_desc_constants([.Some(nan), .None, .None], .None, [.None, .None, .None], .None)) is .Err(.Invalid(_))
+    assert (try validate_ray_desc_constants([.None, .None, .None], .None, [.None, .Some(nan), .None], .None)) is .Err(.Invalid(_))
+    assert (try validate_ray_desc_constants([.None, .None, .None], .Some(-0.01f32), [.None, .None, .None], .None)) is .Err(.Invalid(_))
+    assert (try validate_ray_desc_constants([.None, .None, .None], .None, [.None, .None, .None], .Some(-1.0f32))) is .Err(.Invalid(_))
+    assert (try validate_ray_desc_constants([.None, .None, .None], .Some(5.0f32), [.None, .None, .None], .Some(2.0f32))) is .Err(.Invalid(_))
+    assert (try validate_ray_desc_constants([.None, .None, .None], .Some(nan), [.None, .None, .None], .None)) is .Err(.Invalid(_))
+    // Non-finite origin/direction -> Unsupported.
+    assert (try validate_ray_desc_constants([.Some(inf), .None, .None], .None, [.None, .None, .None], .None)) is .Err(.Unsupported(_))
+    assert (try validate_ray_desc_constants([.None, .None, .None], .None, [.None, .None, .Some(ninf)], .None)) is .Err(.Unsupported(_))
+}
+
+// --- Matrix 3x4 vs 4x3 element mapping ---
+
+test "3x4 and 4x3 matrix indexing maps all 12 elements and rejects out-of-bounds" {
+    assert MatrixLayout.RowMajor3x4.rows() == 3u32
+    assert MatrixLayout.RowMajor3x4.cols() == 4u32
+    assert MatrixLayout.RowMajor4x3.rows() == 4u32
+    assert MatrixLayout.RowMajor4x3.cols() == 3u32
+
+    // 3x4: row in 0..3, col in 0..4 -> m[col][row]
+    // Translation sits in column 3: (0,3)->m[3][0], (1,3)->m[3][1], (2,3)->m[3][2].
+    for r in 0u32..3u32 {
+        for c in 0u32..4u32 {
+            assert lower_matrix_element("m", .RowMajor3x4, r, c)? == "m[$c][$r]"
+        }
+    }
+    assert lower_matrix_element("m", .RowMajor3x4, 0u32, 3u32)? == "m[3][0]"
+    assert lower_matrix_element("m", .RowMajor3x4, 1u32, 3u32)? == "m[3][1]"
+    assert lower_matrix_element("m", .RowMajor3x4, 2u32, 3u32)? == "m[3][2]"
+    assert lower_matrix_element_dyn_row("m", .RowMajor3x4, "row_idx", 3u32)? == "m[3][row_idx]"
+
+    // 4x3: row in 0..4, col in 0..3 -> m[row][col]
+    // Translation sits in row 3: (3,0)->m[3][0], (3,1)->m[3][1], (3,2)->m[3][2].
+    for r in 0u32..4u32 {
+        for c in 0u32..3u32 {
+            assert lower_matrix_element("m", .RowMajor4x3, r, c)? == "m[$r][$c]"
+        }
+    }
+    assert lower_matrix_element("m", .RowMajor4x3, 3u32, 0u32)? == "m[3][0]"
+    assert lower_matrix_element("m", .RowMajor4x3, 3u32, 1u32)? == "m[3][1]"
+    assert lower_matrix_element("m", .RowMajor4x3, 3u32, 2u32)? == "m[3][2]"
+    assert lower_matrix_element_dyn_row("m", .RowMajor4x3, "row_idx", 2u32)? == "m[row_idx][2]"
+
+    // Bounds rejections.
+    assert (try lower_matrix_element("m", .RowMajor3x4, 3u32, 0u32)) is .Err(.Invalid(_))
+    assert (try lower_matrix_element("m", .RowMajor3x4, 0u32, 4u32)) is .Err(.Invalid(_))
+    assert (try lower_matrix_element("m", .RowMajor4x3, 4u32, 0u32)) is .Err(.Invalid(_))
+    assert (try lower_matrix_element("m", .RowMajor4x3, 0u32, 3u32)) is .Err(.Invalid(_))
+    assert (try lower_matrix_element_dyn_row("m", .RowMajor3x4, "r", 4u32)) is .Err(.Invalid(_))
+    assert (try lower_matrix_element_dyn_row("m", .RowMajor4x3, "r", 3u32)) is .Err(.Invalid(_))
+    assert (try lower_matrix_element("", .RowMajor3x4, 0u32, 0u32)) is .Err(.Invalid(_))
+}
+
+// --- All 37 RayQuery ops ---
+
+test "all 37 RayQuery opcodes round-trip and lower accurately" {
+    let all = RayQueryOp.all()
+    assert all.len() == ray_query_opcode_count().to_u64()
+    assert all.len() == 37u64
+    for op in all {
+        let code = op.opcode()
+        assert is_ray_query_opcode(code)
+        assert is_supported_dx_opcode(code)
+        assert RayQueryOp.from_opcode(code)? == op
+        assert !op.dxil_name().is_empty()
+    }
+    assert !is_ray_query_opcode(177u32)
+    assert !is_ray_query_opcode(213u32)
+    assert !is_ray_query_opcode(216u32)
+
+    assert query_object_name(7u64) == "q7"
+    assert query_state_name(7u64) == "v7"
+
+    let alloc = lower_ray_query_op(3u64, OP_ALLOCATE_RAY_QUERY, ["0x201"])?
+    assert alloc == "PFIntersectionQuery q3;\nPFRayQuery<0x00000201u> v3 = {};"
+
+    // Exact DXIL order: accel, flags, mask, ox, oy, oz, tmin, dx, dy, dz, tmax.
+    let trace = lower_ray_query_op(
+        3u64,
+        OP_RQ_TRACE_RAY_INLINE,
+        ["tlas", "dyn_f", "mask_in", "1.0f", "2.0f", "3.0f", "0.01f", "0.0f", "1.0f", "0.0f", "100.0f"],
+    )?
+    assert trace == "v3.trace(tlas, dyn_f, (mask_in) & 0xFFu, metal::raytracing::ray(metal::float3(1.0f, 2.0f, 3.0f), metal::float3(0.0f, 1.0f, 0.0f), 0.01f, 100.0f));"
+
+    assert lower_ray_query_op(3u64, OP_RQ_PROCEED, [])? == "v3.proceed(q3)"
+    assert lower_ray_query_op(3u64, OP_RQ_ABORT, [])? == "v3.abort_search();"
+    assert lower_ray_query_op(3u64, OP_RQ_COMMIT_NON_OPAQUE_TRIANGLE_HIT, [])? == "v3.commit_triangle(q3);"
+    assert lower_ray_query_op(3u64, OP_RQ_COMMIT_PROCEDURAL_PRIMITIVE_HIT, ["t_cand"])? == "v3.commit_procedural(q3, t_cand);"
+    assert lower_ray_query_op(3u64, OP_RQ_COMMITTED_STATUS, [])? == "v3.status(q3)"
+    assert lower_ray_query_op(3u64, OP_RQ_CANDIDATE_TYPE, [])? == "v3.candidate_type(q3)"
+
+    // 186..=189: Candidate/Committed ObjectToWorld3x4 and WorldToObject3x4.
+    assert lower_ray_query_op(3u64, OP_RQ_CANDIDATE_OBJECT_TO_WORLD_3X4, ["1", "3"])? == "q3.get_candidate_object_to_world_transform()[3][1]"
+    assert lower_ray_query_op(3u64, OP_RQ_CANDIDATE_WORLD_TO_OBJECT_3X4, ["2", "0"])? == "q3.get_candidate_world_to_object_transform()[0][2]"
+    assert lower_ray_query_op(3u64, OP_RQ_COMMITTED_OBJECT_TO_WORLD_3X4, ["0", "3"])? == "(v3.boxes ? v3.hit.object_to_world : q3.get_committed_object_to_world_transform())[3][0]"
+    assert lower_ray_query_op(3u64, OP_RQ_COMMITTED_WORLD_TO_OBJECT_3X4, ["2", "1"])? == "(v3.boxes ? v3.hit.world_to_object : q3.get_committed_world_to_object_transform())[1][2]"
+    // Dynamic row expression & explicit 4x3 layout helper.
+    assert lower_ray_query_op(3u64, OP_RQ_CANDIDATE_OBJECT_TO_WORLD_3X4, ["r_dyn", "3"])? == "q3.get_candidate_object_to_world_transform()[3][r_dyn]"
+    assert lower_ray_query_matrix_layout(3u64, OP_RQ_CANDIDATE_OBJECT_TO_WORLD_3X4, .RowMajor4x3, 3u32, 1u32)? == "q3.get_candidate_object_to_world_transform()[3][1]"
+    assert lower_ray_query_matrix_layout(3u64, OP_RQ_COMMITTED_WORLD_TO_OBJECT_3X4, .RowMajor4x3, 1u32, 2u32)? == "(v3.boxes ? v3.hit.world_to_object : q3.get_committed_world_to_object_transform())[1][2]"
+
+    assert lower_ray_query_op(3u64, OP_RQ_CANDIDATE_PROCEDURAL_PRIMITIVE_NON_OPAQUE, [])? == "q3.is_candidate_non_opaque_bounding_box()"
+    assert lower_ray_query_op(3u64, OP_RQ_CANDIDATE_TRIANGLE_FRONT_FACE, [])? == "q3.is_candidate_triangle_front_facing()"
+    assert lower_ray_query_op(3u64, OP_RQ_COMMITTED_TRIANGLE_FRONT_FACE, [])? == "(v3.boxes ? v3.hit.front : q3.is_committed_triangle_front_facing())"
+    assert lower_ray_query_op(3u64, OP_RQ_CANDIDATE_TRIANGLE_BARYCENTRICS, ["1"])? == "q3.get_candidate_triangle_barycentric_coord()[1]"
+    assert lower_ray_query_op(3u64, OP_RQ_COMMITTED_TRIANGLE_BARYCENTRICS, ["0"])? == "(v3.boxes ? v3.hit.barycentrics : q3.get_committed_triangle_barycentric_coord())[0]"
+    assert lower_ray_query_op(3u64, OP_RQ_RAY_FLAGS, [])? == "v3.flags"
+    assert lower_ray_query_op(3u64, OP_RQ_WORLD_RAY_ORIGIN, ["2"])? == "v3.world.origin[2]"
+    assert lower_ray_query_op(3u64, OP_RQ_WORLD_RAY_DIRECTION, ["0"])? == "v3.world.direction[0]"
+    assert lower_ray_query_op(3u64, OP_RQ_RAY_T_MIN, [])? == "v3.world.min_distance"
+    assert lower_ray_query_op(3u64, OP_RQ_CANDIDATE_TRIANGLE_RAY_T, [])? == "q3.get_candidate_triangle_distance()"
+    assert lower_ray_query_op(3u64, OP_RQ_COMMITTED_RAY_T, [])? == "v3.committed_t(q3)"
+
+    // InstanceIndex (201/207) -> instance_id; InstanceID (202/208) -> user_instance_id.
+    assert lower_ray_query_op(3u64, OP_RQ_CANDIDATE_INSTANCE_INDEX, [])? == "q3.get_candidate_instance_id()"
+    assert lower_ray_query_op(3u64, OP_RQ_CANDIDATE_INSTANCE_ID, [])? == "q3.get_candidate_user_instance_id()"
+    assert lower_ray_query_op(3u64, OP_RQ_CANDIDATE_GEOMETRY_INDEX, [])? == "q3.get_candidate_geometry_id()"
+    assert lower_ray_query_op(3u64, OP_RQ_CANDIDATE_PRIMITIVE_INDEX, [])? == "q3.get_candidate_primitive_id()"
+    assert lower_ray_query_op(3u64, OP_RQ_CANDIDATE_OBJECT_RAY_ORIGIN, ["1"])? == "q3.get_candidate_ray_origin()[1]"
+    assert lower_ray_query_op(3u64, OP_RQ_CANDIDATE_OBJECT_RAY_DIRECTION, ["2"])? == "v3.candidate_direction(q3)[2]"
+    assert lower_ray_query_op(3u64, OP_RQ_COMMITTED_INSTANCE_INDEX, [])? == "(v3.boxes ? v3.hit.index : q3.get_committed_instance_id())"
+    assert lower_ray_query_op(3u64, OP_RQ_COMMITTED_INSTANCE_ID, [])? == "(v3.boxes ? v3.hit.user_id : q3.get_committed_user_instance_id())"
+    assert lower_ray_query_op(3u64, OP_RQ_COMMITTED_GEOMETRY_INDEX, [])? == "(v3.boxes ? v3.hit.geometry : q3.get_committed_geometry_id())"
+    assert lower_ray_query_op(3u64, OP_RQ_COMMITTED_PRIMITIVE_INDEX, [])? == "(v3.boxes ? v3.hit.primitive : q3.get_committed_primitive_id())"
+    assert lower_ray_query_op(3u64, OP_RQ_COMMITTED_OBJECT_RAY_ORIGIN, ["0"])? == "(v3.boxes ? v3.hit.origin : q3.get_committed_ray_origin())[0]"
+    assert lower_ray_query_op(3u64, OP_RQ_COMMITTED_OBJECT_RAY_DIRECTION, ["1"])? == "(v3.boxes ? v3.hit.direction : q3.get_committed_ray_direction())[1]"
+    assert lower_ray_query_op(3u64, OP_RQ_CANDIDATE_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX, [])? == "v3.candidate_contribution(q3)"
+    assert lower_ray_query_op(3u64, OP_RQ_COMMITTED_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX, [])? == "v3.committed_contribution(q3)"
+
+    // Preamble carries required helpers.
+    let pre = ray_query_preamble()
+    assert pre.contains("pf_rq_make_params(uint flags)")
+    assert pre.contains("assume_identity_transforms(false)")
+    assert pre.contains("pf_rq_committed_status(")
+    assert pre.contains("pf_rq_candidate_type(")
+    assert pre.contains("metal::winding::clockwise")
+}
+
+test "RayQuery error paths for bounds, stage, operand counts, and SM 6.9 SER" {
+    assert (try lower_ray_query_vector(0u64, OP_RQ_CANDIDATE_TRIANGLE_BARYCENTRICS, 2u32)) is .Err(.Invalid(_))
+    assert (try lower_ray_query_vector(0u64, OP_RQ_COMMITTED_TRIANGLE_BARYCENTRICS, 2u32)) is .Err(.Invalid(_))
+    assert (try lower_ray_query_vector(0u64, OP_RQ_WORLD_RAY_ORIGIN, 3u32)) is .Err(.Invalid(_))
+    assert (try lower_ray_query_matrix(0u64, OP_RQ_CANDIDATE_OBJECT_TO_WORLD_3X4, 3u32, 0u32)) is .Err(.Invalid(_))
+    assert (try lower_ray_query_matrix(0u64, OP_RQ_CANDIDATE_OBJECT_TO_WORLD_3X4, 0u32, 4u32)) is .Err(.Invalid(_))
+    assert (try lower_ray_query_op(0u64, OP_RQ_TRACE_RAY_INLINE, ["only_one"])) is .Err(.Invalid(_))
+    assert (try lower_ray_query_op(0u64, OP_RQ_PROCEED, ["extra"])) is .Err(.Invalid(_))
+    assert (try lower_ray_query_op(0u64, OP_ALLOCATE_RAY_QUERY, ["not_a_num"])) is .Err(.Invalid(_))
+    assert (try lower_ray_query_op(0u64, OP_ALLOCATE_RAY_QUERY, ["0x03"])) is .Err(.Invalid(_))
+    assert (try lower_ray_query_op(0u64, OP_RQ_CANDIDATE_OBJECT_TO_WORLD_3X4, ["0", "dyn_col"])) is .Err(.Invalid(_))
+
+    // Stage checks for inline RayQuery.
+    require_ray_query_stage(.Compute)?
+    require_ray_query_stage(.Fragment)?
+    require_ray_query_stage(.Vertex)?
+    require_ray_query_stage(.ClosestHit)?
+    assert (try require_ray_query_stage(.Invalid)) is .Err(.InvalidStage(_))
+    assert (try require_ray_query_stage(.StreamOut)) is .Err(.InvalidStage(_))
+
+    // Unsupported opcodes and SM 6.9 SER / committedNodeType names.
+    assert (try lower_ray_query_op(0u64, 213u32, [])) is .Err(.Unsupported(_))
+    assert (try lower_ray_query_op(0u64, OP_ALLOCATE_RAY_QUERY_2, [])) is .Err(.Unsupported(_))
+    assert (try lower_ray_query_op(0u64, OP_HIT_OBJECT_TRACE_RAY, [])) is .Err(.Unsupported(_))
+    assert (try lower_ray_query_op(0u64, OP_MAYBE_REORDER_THREAD, [])) is .Err(.Unsupported(_))
+    assert (try lower_ray_query_op(0u64, 999u32, [])) is .Err(.Unsupported(_))
+    assert (try lower_ray_query_op_by_name(0u64, "dx.op.rayQuery_CommittedNodeType", 259u32, [])) is .Err(.Unsupported(_))
+    assert (try lower_ray_query_op_by_name(0u64, "dx.op.hitObject_MakeHit", 263u32, [])) is .Err(.Unsupported(_))
+    assert (try lower_ray_query_op_by_name(0u64, "dx.op.maybeReorderThread", 268u32, [])) is .Err(.Unsupported(_))
+    assert (try lower_ray_query_op_by_name(0u64, "dx.op.allocateRayQuery2", 258u32, ["0"])) is .Err(.Unsupported(_))
+    assert classify_unsupported_ray_op_name("dx.op.rayQuery_CommittedNodeType").is_some()
+    assert classify_unsupported_ray_op_name("dx.op.createHandleForLib").is_some()
+    assert classify_unsupported_ray_op_name("dx.op.rayQuery_Proceed.i1").is_none()
+}
+
+// --- All 21 DXR 1.0/1.1 ray-stage ops and exhaustive stage matrix ---
+
+test "all 21 DXR ray-stage opcodes round-trip and lower accurately" {
+    let all = RayTraceOp.all()
+    assert all.len() == ray_trace_opcode_count().to_u64()
+    assert all.len() == 21u64
+    for op in all {
+        let code = op.opcode()
+        assert is_ray_trace_opcode(code)
+        assert is_supported_dx_opcode(code)
+        assert !is_ray_query_opcode(code)
+        assert RayTraceOp.from_opcode(code)? == op
+    }
+    assert RayTraceOp.GeometryIndex.is_dxr_1_1()
+    assert !RayTraceOp.TraceRay.is_dxr_1_1()
+
+    // InstanceID = 141, InstanceIndex = 142 (DXIL.rst).
+    assert lower_ray_trace_op(.ClosestHit, 141u32, [])? == "ctx.instance_id"
+    assert lower_ray_trace_op(.ClosestHit, 142u32, [])? == "ctx.instance_index"
+    assert lower_ray_trace_op(.AnyHit, 143u32, [])? == "ctx.hit_kind"
+    assert lower_ray_trace_op(.Miss, 144u32, [])? == "ctx.ray_flags"
+    assert lower_ray_trace_op(.RayGeneration, 145u32, ["0"])? == "ctx.dispatch_idx[0]"
+    assert lower_ray_trace_op(.Callable, 146u32, ["2"])? == "ctx.dispatch_dims[2]"
+    assert lower_ray_trace_op(.Miss, 147u32, ["1"])? == "ctx.origin[1]"
+    assert lower_ray_trace_op(.Intersection, 148u32, ["2"])? == "ctx.direction[2]"
+    assert lower_ray_trace_op(.Intersection, 149u32, ["0"])? == "ctx.object_origin[0]"
+    assert lower_ray_trace_op(.AnyHit, 150u32, ["1"])? == "ctx.object_direction[1]"
+    // ObjectToWorld = 151, WorldToObject = 152, RayTMin = 153, RayTCurrent = 154.
+    assert lower_ray_trace_op(.ClosestHit, 151u32, ["2", "3"])? == "ctx.object_to_world[3][2]"
+    assert lower_ray_trace_op(.ClosestHit, 152u32, ["0", "2"])? == "ctx.world_to_object[2][0]"
+    assert lower_ray_trace_matrix_layout(.ClosestHit, 151u32, .RowMajor4x3, 3u32, 2u32)? == "ctx.object_to_world[3][2]"
+    assert lower_ray_trace_op(.ClosestHit, 151u32, ["ri", "1"])? == "ctx.object_to_world[1][ri]"
+    assert lower_ray_trace_op(.Miss, 153u32, [])? == "ctx.tmin"
+    assert lower_ray_trace_op(.ClosestHit, 154u32, [])? == "ctx.tmax"
+    assert lower_ray_trace_op(.AnyHit, 155u32, [])? == "return PF_ANYHIT_IGNORE;"
+    assert lower_ray_trace_op(.AnyHit, 156u32, [])? == "return PF_ANYHIT_ACCEPT_AND_END;"
+    let tr = lower_ray_trace_op(
+        .RayGeneration,
+        157u32,
+        ["tlas", "0u", "0x1FFu", "1u", "2u", "3u", "0.0f", "0.0f", "0.0f", "0.001f", "0.0f", "0.0f", "1.0f", "100.0f", "&payload", "16"],
+    )?
+    assert tr == "pf_rt_trace_ray(ctx, tlas, 0u, (0x1FFu) & 0xFFu, (1u) & 0xFu, (2u) & 0xFu, (3u) & 0xFFFFu, metal::float3(0.0f, 0.0f, 0.0f), metal::float3(0.0f, 0.0f, 1.0f), 0.001f, 100.0f, &payload, 16u);"
+    assert lower_ray_trace_op(.Intersection, 158u32, ["0.5f", "7u", "&attr", "8"])? == "pf_rt_report_hit(ctx, 0.5f, 7u, &attr, 8u)"
+    assert lower_ray_trace_op(.RayGeneration, 159u32, ["0u", "&param", "12"])? == "pf_rt_call_shader(ctx, 0u, &param, 12u);"
+    // PrimitiveIndex = 161, GeometryIndex = 213.
+    assert lower_ray_trace_op(.ClosestHit, 161u32, [])? == "ctx.primitive_index"
+    assert lower_ray_trace_op(.AnyHit, 213u32, [])? == "ctx.geometry_index"
+    assert lower_instance_contribution_to_hit_group_index(.ClosestHit)? == "ctx.instance_contribution_to_hit_group_index"
+    assert lower_instance_contribution_to_hit_group_index(.AnyHit)? == "ctx.instance_contribution_to_hit_group_index"
+    assert lower_instance_contribution_to_hit_group_index(.Intersection)? == "ctx.instance_contribution_to_hit_group_index"
+}
+
+priv fn dummy_rt_operands(op: RayTraceOp) -> Vec<str> {
+    match op {
+        .InstanceID
+        | .InstanceIndex
+        | .HitKind
+        | .RayFlags
+        | .RayTMin
+        | .RayTCurrent
+        | .PrimitiveIndex
+        | .GeometryIndex
+        | .IgnoreHit
+        | .AcceptHitAndEndSearch => []
+        .DispatchRaysIndex
+        | .DispatchRaysDimensions
+        | .WorldRayOrigin
+        | .WorldRayDirection
+        | .ObjectRayOrigin
+        | .ObjectRayDirection => ["0"]
+        .ObjectToWorld | .WorldToObject => ["0", "0"]
+        .TraceRay => [
+            "s", "0u", "0xFFu", "0u", "1u", "0u",
+            "0.0f", "0.0f", "0.0f", "0.0f", "0.0f", "0.0f", "1.0f", "10.0f",
+            "&p", "4",
+        ]
+        .ReportHit => ["0.5f", "0u", "&a", "8"]
+        .CallShader => ["0u", "&p", "4"]
+    }
+}
+
+test "exhaustive 6x21 DXR stage validity matrix and non-ray ShaderStage rejection" {
+    let stages = RayStageKind.all()
+    let ops = RayTraceOp.all()
+    let allowed_count: u32 = 0u32
+    let rejected_count: u32 = 0u32
+    for st in stages {
+        assert RayStageKind.from_shader_stage(st.to_shader_stage())? == st
+        for op in ops {
+            let args = dummy_rt_operands(op)
+            let res = try lower_ray_trace_op(st, op.opcode(), args)
+            if op.is_allowed_in(st) {
+                assert res.is_ok()
+                allowed_count += 1u32
+            } else {
+                assert res is .Err(.InvalidStage(_))
+                rejected_count += 1u32
+            }
+        }
+    }
+    assert allowed_count + rejected_count == 126u32
+    // Spot-check key restrictions.
+    assert RayTraceOp.IgnoreHit.is_allowed_in(.AnyHit)
+    assert !RayTraceOp.IgnoreHit.is_allowed_in(.ClosestHit)
+    assert RayTraceOp.AcceptHitAndEndSearch.is_allowed_in(.AnyHit)
+    assert !RayTraceOp.AcceptHitAndEndSearch.is_allowed_in(.Intersection)
+    assert RayTraceOp.ReportHit.is_allowed_in(.Intersection)
+    assert !RayTraceOp.ReportHit.is_allowed_in(.AnyHit)
+    assert RayTraceOp.HitKind.is_allowed_in(.AnyHit)
+    assert RayTraceOp.HitKind.is_allowed_in(.ClosestHit)
+    assert !RayTraceOp.HitKind.is_allowed_in(.Intersection)
+    assert !RayTraceOp.HitKind.is_allowed_in(.Miss)
+    assert !RayTraceOp.TraceRay.is_allowed_in(.Intersection)
+    assert !RayTraceOp.TraceRay.is_allowed_in(.AnyHit)
+    assert !RayTraceOp.CallShader.is_allowed_in(.Intersection)
+    assert !RayTraceOp.CallShader.is_allowed_in(.AnyHit)
+    assert (try lower_instance_contribution_to_hit_group_index(.RayGeneration)) is .Err(.InvalidStage(_))
+    assert (try lower_instance_contribution_to_hit_group_index(.Miss)) is .Err(.InvalidStage(_))
+    assert (try lower_instance_contribution_to_hit_group_index(.Callable)) is .Err(.InvalidStage(_))
+
+    // Non-ray stages (including Compute and Fragment/pixel) must fail with InvalidStage.
+    let non_ray: [shader_types.ShaderStage; 9] = [
+        .Compute, .Fragment, .Vertex, .Geometry, .Hull, .Domain, .Mesh, .Amplification, .Invalid,
+    ]
+    for ns in non_ray {
+        assert (try lower_ray_trace_op_for_shader_stage(ns, OP_RT_DISPATCH_RAYS_INDEX, ["0"])) is .Err(.InvalidStage(_))
+        assert (try lower_ray_trace_op_for_shader_stage(ns, OP_RT_DISPATCH_RAYS_DIMENSIONS, ["0"])) is .Err(.InvalidStage(_))
+        assert (try validate_ray_trace_shader_stage(ns, OP_RT_TRACE_RAY)) is .Err(.InvalidStage(_))
+    }
+    // Valid ShaderStage -> RayStageKind forwarding.
+    assert lower_ray_trace_op_for_shader_stage(.RayGeneration, OP_RT_DISPATCH_RAYS_INDEX, ["1"])? == "ctx.dispatch_idx[1]"
+
+    // Opcode 108 (PrimitiveID) is graphics-only -> InvalidStage; 160 -> Unsupported.
+    assert (try lower_ray_trace_op(.ClosestHit, OP_PRIMITIVE_ID_GRAPHICS, [])) is .Err(.InvalidStage(_))
+    assert (try lower_ray_trace_op(.RayGeneration, OP_CREATE_HANDLE_FOR_LIB, [])) is .Err(.Unsupported(_))
+    assert (try lower_ray_trace_op(.RayGeneration, OP_HIT_OBJECT_TRACE_RAY, [])) is .Err(.Unsupported(_))
+    assert (try lower_ray_trace_op(.RayGeneration, OP_MAYBE_REORDER_THREAD, [])) is .Err(.Unsupported(_))
+
+    // ReportHit bounds and identifier validation.
+    let _ = lower_report_hit(.Intersection, "1.0f", "127u", "&a", 32u32)?
+    assert (try lower_report_hit(.Intersection, "1.0f", "128u", "&a", 8u32)) is .Err(.Invalid(_))
+    assert (try lower_report_hit(.Intersection, "1.0f", "254u", "&a", 8u32)) is .Err(.Invalid(_))
+    assert (try lower_report_hit(.Intersection, "1.0f", "0u", "&a", 33u32)) is .Err(.Invalid(_))
+    assert (try emit_stage_wrapper(.RayGeneration, "1bad", "")) is .Err(.Invalid(_))
+    assert (try emit_stage_wrapper(.RayGeneration, "a;b", "")) is .Err(.Invalid(_))
+    assert (try emit_sbt_binding_struct(SbtConfig.default(), "")) is .Err(.Invalid(_))
+    let bad_cfg = SbtConfig {
+        buffer_index: 0u32
+        max_trace_depth: 1u32
+        max_call_depth: 1u32
+        max_attribute_bytes: 36u32
+        include_intersection_function_table: false
+    }
+    assert (try emit_sbt_binding_struct(bad_cfg, "BadSbt")) is .Err(.Invalid(_))
+    let no_ift = SbtConfig {
+        buffer_index: 2u32
+        max_trace_depth: 2u32
+        max_call_depth: 3u32
+        max_attribute_bytes: 16u32
+        include_intersection_function_table: false
+    }
+    let s_no_ift = emit_sbt_binding_struct(no_ift, "CompactSbt")?
+    assert !s_no_ift.contains("PfIntersectionTable")
+    assert s_no_ift.contains("visible_function_table")
+}
+
+// --- Live `xcrun -sdk macosx metal -std=metal4.0` compilation helpers ---
+
+priv fn probe_xcrun_metal() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "-sdk")
+    std.sys.arg(mut cmd, "macosx")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "metal")
+    let res = try std.sys.Process.run_status(cmd)
+    match res {
+        .Ok(out) => {
+            match out.status {
+                .Code { code } if code == 0u8 => !out.stdout.trim().is_empty()
+                _ => false
+            }
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn compile_msl4_stdin(label: str, msl: str) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "-sdk")
+    std.sys.arg(mut cmd, "macosx")
+    std.sys.arg(mut cmd, "metal")
+    std.sys.arg(mut cmd, "-std=metal4.0")
+    std.sys.arg(mut cmd, "-x")
+    std.sys.arg(mut cmd, "metal")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "-")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "/dev/null")
+    let child_res = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    let child = match child_res {
+        .Ok(c) => c
+        .Err(err) => return .Err("$label: failed to spawn xcrun metal: ${err.kind.message()}")
+    }
+    let bytes = std.bytes.of_str(msl)
+    let _ = try child.write_all(bytes)
+    child.close_stdin()
+    let out_res = try child.close()
+    let out = match out_res {
+        .Ok(o) => o
+        .Err(err) => return .Err("$label: failed to close xcrun metal: ${err.kind.message()}")
+    }
+    match out.status {
+        .Code { code } if code == 0u8 => .Ok(())
+        .Code { code } => .Err("$label: metal4.0 exited $code:\n${out.stderr}")
+        .Signal { number } => .Err("$label: metal4.0 killed by signal $number:\n${out.stderr}")
+        .Unknown => .Err("$label: metal4.0 exited with unknown status:\n${out.stderr}")
+    }
+}
+
+priv fn build_rq_triangle_compute_shader() -> str fails { RayError } {
+    let s = ray_query_preamble()
+    let alloc = lower_allocate_ray_query(0u64, RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES)?
+    let trace = lower_ray_query_op(
+        0u64,
+        OP_RQ_TRACE_RAY_INLINE,
+        ["tlas", "0x10u", "0xFFu", "float(tid.x)", "float(tid.y)", "-10.0f", "0.001f", "0.0f", "0.0f", "1.0f", "1000.0f"],
+    )?
+    let proc = lower_ray_query_proceed(0u64)
+    let ctype = lower_ray_query_scalar(0u64, OP_RQ_CANDIDATE_TYPE)?
+    let cfront = lower_ray_query_scalar(0u64, OP_RQ_CANDIDATE_TRIANGLE_FRONT_FACE)?
+    let ct = lower_ray_query_scalar(0u64, OP_RQ_CANDIDATE_TRIANGLE_RAY_T)?
+    let cbu = lower_ray_query_vector(0u64, OP_RQ_CANDIDATE_TRIANGLE_BARYCENTRICS, 0u32)?
+    let cbv = lower_ray_query_vector(0u64, OP_RQ_CANDIDATE_TRIANGLE_BARYCENTRICS, 1u32)?
+    let cidx = lower_ray_query_scalar(0u64, OP_RQ_CANDIDATE_INSTANCE_INDEX)?
+    let cid = lower_ray_query_scalar(0u64, OP_RQ_CANDIDATE_INSTANCE_ID)?
+    let cgeo = lower_ray_query_scalar(0u64, OP_RQ_CANDIDATE_GEOMETRY_INDEX)?
+    let cprim = lower_ray_query_scalar(0u64, OP_RQ_CANDIDATE_PRIMITIVE_INDEX)?
+    let ccon = lower_ray_query_scalar(0u64, OP_RQ_CANDIDATE_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX)?
+    let commit_tri = lower_commit_non_opaque_triangle_hit(0u64)
+    let abort_s = lower_ray_query_abort(0u64)
+    let st = lower_ray_query_scalar(0u64, OP_RQ_COMMITTED_STATUS)?
+    let kt = lower_ray_query_scalar(0u64, OP_RQ_COMMITTED_RAY_T)?
+    let kfront = lower_ray_query_scalar(0u64, OP_RQ_COMMITTED_TRIANGLE_FRONT_FACE)?
+    let kbu = lower_ray_query_vector(0u64, OP_RQ_COMMITTED_TRIANGLE_BARYCENTRICS, 0u32)?
+    let kbv = lower_ray_query_vector(0u64, OP_RQ_COMMITTED_TRIANGLE_BARYCENTRICS, 1u32)?
+    let km3x4 = lower_ray_query_matrix(0u64, OP_RQ_COMMITTED_OBJECT_TO_WORLD_3X4, 1u32, 3u32)?
+    let km4x3 = lower_ray_query_matrix_layout(0u64, OP_RQ_COMMITTED_OBJECT_TO_WORLD_3X4, .RowMajor4x3, 3u32, 1u32)?
+    let kcon = lower_ray_query_scalar(0u64, OP_RQ_COMMITTED_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX)?
+    s.push("\nkernel void rq_tri_cs(\n")
+    s.push("    const device PFAccelerationStructure* tlas [[buffer(0)]],\n")
+    s.push("    device float4* out [[buffer(1)]],\n")
+    s.push("    metal::uint2 tid [[thread_position_in_grid]]) {\n")
+    s.push("    metal::raytracing::intersection_params check_p = pf_rq_make_params(0x215u);\n")
+    s.push("    uint check_s = pf_rq_committed_status(metal::raytracing::intersection_type::triangle);\n")
+    s.push("    $alloc\n")
+    s.push("    $trace\n")
+    s.push("    float acc = check_p.should_assume_identity_transforms() ? 1.0f : float(check_s);\n")
+    s.push("    while ($proc) {\n")
+    s.push("        if ($ctype == 0u && $cfront) {\n")
+    s.push("            acc += $ct + $cbu + $cbv + float($cidx + $cid + $cgeo + $cprim + $ccon);\n")
+    s.push("            $commit_tri\n")
+    s.push("            if (acc > 100.0f) { $abort_s }\n")
+    s.push("        }\n")
+    s.push("    }\n")
+    s.push("    if ($st == 1u) {\n")
+    s.push("        out[tid.x] = metal::float4($kt, $kbu + $kbv, $km3x4 - $km4x3, $kfront ? float($kcon) : acc);\n")
+    s.push("    }\n")
+    s.push("}\n")
+    s
+}
+
+priv fn build_rq_procedural_compute_shader() -> str fails { RayError } {
+    let s = ray_query_preamble()
+    let alloc = lower_allocate_ray_query(1u64, RAY_FLAG_SKIP_TRIANGLES)?
+    let trace = lower_ray_query_op(
+        1u64,
+        OP_RQ_TRACE_RAY_INLINE,
+        ["tlas", "0u", "0x0Fu", "0.0f", "0.0f", "0.0f", "0.01f", "0.0f", "0.0f", "1.0f", "50.0f"],
+    )?
+    let proc = lower_ray_query_proceed(1u64)
+    let ctype = lower_ray_query_scalar(1u64, OP_RQ_CANDIDATE_TYPE)?
+    let cno = lower_ray_query_scalar(1u64, OP_RQ_CANDIDATE_PROCEDURAL_PRIMITIVE_NON_OPAQUE)?
+    let coro = lower_ray_query_vector(1u64, OP_RQ_CANDIDATE_OBJECT_RAY_ORIGIN, 2u32)?
+    let cord = lower_ray_query_vector(1u64, OP_RQ_CANDIDATE_OBJECT_RAY_DIRECTION, 2u32)?
+    let cw2o = lower_ray_query_matrix(1u64, OP_RQ_CANDIDATE_WORLD_TO_OBJECT_3X4, 2u32, 3u32)?
+    let commit_p = lower_commit_procedural_primitive_hit(1u64, "t_hit")?
+    let abort_s = lower_ray_query_abort(1u64)
+    let st = lower_ray_query_scalar(1u64, OP_RQ_COMMITTED_STATUS)?
+    let kt = lower_ray_query_scalar(1u64, OP_RQ_COMMITTED_RAY_T)?
+    let koro = lower_ray_query_vector(1u64, OP_RQ_COMMITTED_OBJECT_RAY_ORIGIN, 0u32)?
+    let kord = lower_ray_query_vector(1u64, OP_RQ_COMMITTED_OBJECT_RAY_DIRECTION, 1u32)?
+    let kw2o = lower_ray_query_matrix_layout(1u64, OP_RQ_COMMITTED_WORLD_TO_OBJECT_3X4, .RowMajor4x3, 3u32, 2u32)?
+    let kidx = lower_ray_query_scalar(1u64, OP_RQ_COMMITTED_INSTANCE_INDEX)?
+    let kid = lower_ray_query_scalar(1u64, OP_RQ_COMMITTED_INSTANCE_ID)?
+    let kgeo = lower_ray_query_scalar(1u64, OP_RQ_COMMITTED_GEOMETRY_INDEX)?
+    let kprim = lower_ray_query_scalar(1u64, OP_RQ_COMMITTED_PRIMITIVE_INDEX)?
+    s.push("\nkernel void rq_proc_cs(\n")
+    s.push("    const device PFAccelerationStructure* tlas [[buffer(0)]],\n")
+    s.push("    device float4* out [[buffer(1)]],\n")
+    s.push("    uint tid [[thread_position_in_grid]]) {\n")
+    s.push("    $alloc\n")
+    s.push("    $trace\n")
+    s.push("    while ($proc) {\n")
+    s.push("        if ($ctype == 1u) {\n")
+    s.push("            float t_hit = ($cno ? 0.5f : 0.25f) + metal::abs($coro + $cord + $cw2o);\n")
+    s.push("            $commit_p\n")
+    s.push("            if (tid == 0u) { $abort_s }\n")
+    s.push("        }\n")
+    s.push("    }\n")
+    s.push("    if ($st == 2u) {\n")
+    s.push("        out[tid] = metal::float4($kt, $koro + $kord, $kw2o, float($kidx ^ $kid ^ $kgeo ^ $kprim));\n")
+    s.push("    }\n")
+    s.push("}\n")
+    s
+}
+
+priv fn build_rq_all_ops_compute_shader() -> str fails { RayError } {
+    let s = ray_query_preamble()
+    let alloc0 = lower_allocate_ray_query(0u64, RAY_FLAG_NONE)?
+    let alloc1 = lower_allocate_ray_query(1u64, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH)?
+    let trace0 = lower_ray_query_op(
+        0u64,
+        OP_RQ_TRACE_RAY_INLINE,
+        ["tlas", "0x08u", "0xFFu", "0.0f", "0.0f", "0.0f", "0.0f", "0.0f", "0.0f", "1.0f", "100.0f"],
+    )?
+    let trace1 = lower_ray_query_op(
+        1u64,
+        OP_RQ_TRACE_RAY_INLINE,
+        ["tlas", "0x200u", "0x01u", "1.0f", "0.0f", "0.0f", "0.0f", "0.0f", "1.0f", "0.0f", "10.0f"],
+    )?
+    s.push("\nkernel void rq_all_37_cs(\n")
+    s.push("    const device PFAccelerationStructure* tlas [[buffer(0)]],\n")
+    s.push("    device float* out [[buffer(1)]],\n")
+    s.push("    uint tid [[thread_position_in_grid]]) {\n")
+    s.push("    $alloc0\n    $alloc1\n    $trace0\n    $trace1\n")
+    s.push("    uint r_dyn = tid % 3u;\n")
+    s.push("    float sum = 0.0f;\n")
+    s.push("    while (${lower_ray_query_op(0u64, OP_RQ_PROCEED, [])?}) {\n")
+    s.push("        sum += float(${lower_ray_query_op(0u64, OP_RQ_CANDIDATE_TYPE, [])?});\n")
+    s.push("        sum += ${lower_ray_query_op(0u64, OP_RQ_CANDIDATE_OBJECT_TO_WORLD_3X4, ["0", "0"])?};\n")
+    s.push("        sum += ${lower_ray_query_op(0u64, OP_RQ_CANDIDATE_OBJECT_TO_WORLD_3X4, ["r_dyn", "3"])?};\n")
+    s.push("        sum += ${lower_ray_query_matrix_layout(0u64, OP_RQ_CANDIDATE_OBJECT_TO_WORLD_3X4, .RowMajor4x3, 3u32, 0u32)?};\n")
+    s.push("        sum += ${lower_ray_query_op(0u64, OP_RQ_CANDIDATE_WORLD_TO_OBJECT_3X4, ["1", "2"])?};\n")
+    s.push("        sum += ${lower_ray_query_matrix_layout(0u64, OP_RQ_CANDIDATE_WORLD_TO_OBJECT_3X4, .RowMajor4x3, 2u32, 1u32)?};\n")
+    s.push("        sum += ${lower_ray_query_op(0u64, OP_RQ_CANDIDATE_PROCEDURAL_PRIMITIVE_NON_OPAQUE, [])?} ? 1.0f : 0.0f;\n")
+    s.push("        sum += ${lower_ray_query_op(0u64, OP_RQ_CANDIDATE_TRIANGLE_FRONT_FACE, [])?} ? 2.0f : 0.0f;\n")
+    s.push("        sum += ${lower_ray_query_op(0u64, OP_RQ_CANDIDATE_TRIANGLE_BARYCENTRICS, ["0"])?};\n")
+    s.push("        sum += ${lower_ray_query_op(0u64, OP_RQ_CANDIDATE_TRIANGLE_RAY_T, [])?};\n")
+    s.push("        sum += float(${lower_ray_query_op(0u64, OP_RQ_CANDIDATE_INSTANCE_INDEX, [])?});\n")
+    s.push("        sum += float(${lower_ray_query_op(0u64, OP_RQ_CANDIDATE_INSTANCE_ID, [])?});\n")
+    s.push("        sum += float(${lower_ray_query_op(0u64, OP_RQ_CANDIDATE_GEOMETRY_INDEX, [])?});\n")
+    s.push("        sum += float(${lower_ray_query_op(0u64, OP_RQ_CANDIDATE_PRIMITIVE_INDEX, [])?});\n")
+    s.push("        sum += ${lower_ray_query_op(0u64, OP_RQ_CANDIDATE_OBJECT_RAY_ORIGIN, ["1"])?};\n")
+    s.push("        sum += ${lower_ray_query_op(0u64, OP_RQ_CANDIDATE_OBJECT_RAY_DIRECTION, ["2"])?};\n")
+    s.push("        sum += float(${lower_ray_query_op(0u64, OP_RQ_CANDIDATE_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX, [])?});\n")
+    s.push("        if (${lower_ray_query_op(0u64, OP_RQ_CANDIDATE_TYPE, [])?} == 0u) {\n")
+    s.push("            ${lower_ray_query_op(0u64, OP_RQ_COMMIT_NON_OPAQUE_TRIANGLE_HIT, [])?}\n")
+    s.push("        } else {\n")
+    s.push("            ${lower_ray_query_op(0u64, OP_RQ_COMMIT_PROCEDURAL_PRIMITIVE_HIT, ["1.5f"])?}\n")
+    s.push("        }\n")
+    s.push("        if (sum > 1000.0f) { ${lower_ray_query_op(0u64, OP_RQ_ABORT, [])?} }\n")
+    s.push("    }\n")
+    s.push("    while (${lower_ray_query_op(1u64, OP_RQ_PROCEED, [])?}) { ${lower_ray_query_op(1u64, OP_RQ_ABORT, [])?} }\n")
+    s.push("    sum += float(${lower_ray_query_op(0u64, OP_RQ_COMMITTED_STATUS, [])?});\n")
+    s.push("    sum += ${lower_ray_query_op(0u64, OP_RQ_COMMITTED_OBJECT_TO_WORLD_3X4, ["2", "3"])?};\n")
+    s.push("    sum += ${lower_ray_query_matrix_layout(0u64, OP_RQ_COMMITTED_OBJECT_TO_WORLD_3X4, .RowMajor4x3, 3u32, 2u32)?};\n")
+    s.push("    sum += ${lower_ray_query_op(0u64, OP_RQ_COMMITTED_WORLD_TO_OBJECT_3X4, ["0", "1"])?};\n")
+    s.push("    sum += ${lower_ray_query_matrix_layout(0u64, OP_RQ_COMMITTED_WORLD_TO_OBJECT_3X4, .RowMajor4x3, 1u32, 0u32)?};\n")
+    s.push("    sum += ${lower_ray_query_op(0u64, OP_RQ_COMMITTED_TRIANGLE_FRONT_FACE, [])?} ? 1.0f : 0.0f;\n")
+    s.push("    sum += ${lower_ray_query_op(0u64, OP_RQ_COMMITTED_TRIANGLE_BARYCENTRICS, ["1"])?};\n")
+    s.push("    sum += float(${lower_ray_query_op(0u64, OP_RQ_RAY_FLAGS, [])?});\n")
+    s.push("    sum += ${lower_ray_query_op(0u64, OP_RQ_WORLD_RAY_ORIGIN, ["0"])?};\n")
+    s.push("    sum += ${lower_ray_query_op(0u64, OP_RQ_WORLD_RAY_DIRECTION, ["1"])?};\n")
+    s.push("    sum += ${lower_ray_query_op(0u64, OP_RQ_RAY_T_MIN, [])?};\n")
+    s.push("    sum += ${lower_ray_query_op(0u64, OP_RQ_COMMITTED_RAY_T, [])?};\n")
+    s.push("    sum += float(${lower_ray_query_op(0u64, OP_RQ_COMMITTED_INSTANCE_INDEX, [])?});\n")
+    s.push("    sum += float(${lower_ray_query_op(0u64, OP_RQ_COMMITTED_INSTANCE_ID, [])?});\n")
+    s.push("    sum += float(${lower_ray_query_op(0u64, OP_RQ_COMMITTED_GEOMETRY_INDEX, [])?});\n")
+    s.push("    sum += float(${lower_ray_query_op(0u64, OP_RQ_COMMITTED_PRIMITIVE_INDEX, [])?});\n")
+    s.push("    sum += ${lower_ray_query_op(0u64, OP_RQ_COMMITTED_OBJECT_RAY_ORIGIN, ["2"])?};\n")
+    s.push("    sum += ${lower_ray_query_op(0u64, OP_RQ_COMMITTED_OBJECT_RAY_DIRECTION, ["0"])?};\n")
+    s.push("    sum += float(${lower_ray_query_op(0u64, OP_RQ_COMMITTED_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX, [])?});\n")
+    s.push("    sum += ${lower_ray_query_op(1u64, OP_RQ_COMMITTED_RAY_T, [])?};\n")
+    s.push("    out[tid] = sum;\n")
+    s.push("}\n")
+    s
+}
+
+priv fn build_rq_fragment_shader() -> str fails { RayError } {
+    let s = ray_query_preamble()
+    s.push("\nfragment metal::float4 rq_fs(\n")
+    s.push("    metal::float4 pos [[position]],\n")
+    s.push("    const device PFAccelerationStructure* tlas [[buffer(0)]]) {\n")
+    s.push("    ${lower_allocate_ray_query(0u64, RAY_FLAG_CULL_BACK_FACING_TRIANGLES)?}\n")
+    s.push("    ${lower_ray_query_op(0u64, OP_RQ_TRACE_RAY_INLINE, ["tlas", "0u", "0xFFu", "pos.x", "pos.y", "0.0f", "0.001f", "0.0f", "0.0f", "1.0f", "500.0f"])?}\n")
+    s.push("    while (${lower_ray_query_proceed(0u64)}) {\n")
+    s.push("        if (${lower_ray_query_scalar(0u64, OP_RQ_CANDIDATE_TYPE)?} == 0u) {\n")
+    s.push("            if (${lower_ray_query_scalar(0u64, OP_RQ_CANDIDATE_TRIANGLE_FRONT_FACE)?}) {\n")
+    s.push("                ${lower_commit_non_opaque_triangle_hit(0u64)}\n")
+    s.push("            }\n")
+    s.push("        } else {\n")
+    s.push("            ${lower_commit_procedural_primitive_hit(0u64, "2.0f")?}\n")
+    s.push("            ${lower_ray_query_abort(0u64)}\n")
+    s.push("        }\n")
+    s.push("    }\n")
+    s.push("    uint st = ${lower_ray_query_scalar(0u64, OP_RQ_COMMITTED_STATUS)?};\n")
+    s.push("    float t = ${lower_ray_query_scalar(0u64, OP_RQ_COMMITTED_RAY_T)?};\n")
+    s.push("    float u = ${lower_ray_query_vector(0u64, OP_RQ_COMMITTED_TRIANGLE_BARYCENTRICS, 0u32)?};\n")
+    s.push("    float v = ${lower_ray_query_matrix(0u64, OP_RQ_COMMITTED_OBJECT_TO_WORLD_3X4, 0u32, 3u32)?};\n")
+    s.push("    return metal::float4(float(st), t, u, v);\n")
+    s.push("}\n")
+    s
+}
+
+priv fn build_dxr_raygen_shader() -> str fails { RayError } {
+    let s = ray_trace_preamble()
+    let body: str = ""
+    body.push("    metal::float4 payload = metal::float4(0.0f);\n")
+    body.push("    const device PFAccelerationStructure* tlas = reinterpret_cast<const device PFAccelerationStructure*>(ctx.local_root);\n")
+    body.push("    float ox = float(${lower_ray_trace_vector(.RayGeneration, OP_RT_DISPATCH_RAYS_INDEX, 0u32)?}) / float(metal::max(1u, ${lower_ray_trace_vector(.RayGeneration, OP_RT_DISPATCH_RAYS_DIMENSIONS, 0u32)?}));\n")
+    body.push("    float oy = float(${lower_ray_trace_vector(.RayGeneration, OP_RT_DISPATCH_RAYS_INDEX, 1u32)?}) / float(metal::max(1u, ${lower_ray_trace_vector(.RayGeneration, OP_RT_DISPATCH_RAYS_DIMENSIONS, 1u32)?}));\n")
+    body.push("    ${lower_ray_trace_op(.RayGeneration, OP_RT_TRACE_RAY, ["tlas", "0u", "0xFFu", "0u", "1u", "0u", "ox", "oy", "0.0f", "0.001f", "0.0f", "0.0f", "1.0f", "100.0f", "&payload", "16"])?}\n")
+    body.push("    ${lower_call_shader(.RayGeneration, "0u", "&payload", 16u32)?}\n")
+    s.push("\n")
+    s.push(emit_stage_wrapper(.RayGeneration, "pf_rg_main", body)?)
+    s.push("\n")
+    s.push(emit_dispatch_rays_kernel("pf_dispatch_rays", 0u32)?)
+    s.push("\n")
+    s
+}
+
+priv fn build_dxr_ch_miss_call_shader() -> str fails { RayError } {
+    let s = ray_trace_preamble()
+    let ch: str = ""
+    ch.push("    thread metal::float4* p = static_cast<thread metal::float4*>(ctx.payload);\n")
+    ch.push("    uint ids = ${lower_ray_trace_scalar(.ClosestHit, OP_RT_INSTANCE_ID)?}\n")
+    ch.push("        ^ ${lower_ray_trace_scalar(.ClosestHit, OP_RT_INSTANCE_INDEX)?}\n")
+    ch.push("        ^ ${lower_ray_trace_scalar(.ClosestHit, OP_RT_HIT_KIND)?}\n")
+    ch.push("        ^ ${lower_ray_trace_scalar(.ClosestHit, OP_RT_RAY_FLAGS)?}\n")
+    ch.push("        ^ ${lower_ray_trace_scalar(.ClosestHit, OP_RT_PRIMITIVE_INDEX)?}\n")
+    ch.push("        ^ ${lower_ray_trace_scalar(.ClosestHit, OP_RT_GEOMETRY_INDEX)?}\n")
+    ch.push("        ^ ${lower_instance_contribution_to_hit_group_index(.ClosestHit)?};\n")
+    ch.push("    float m = ${lower_ray_trace_matrix(.ClosestHit, OP_RT_OBJECT_TO_WORLD, 2u32, 3u32)?}\n")
+    ch.push("        + ${lower_ray_trace_matrix_layout(.ClosestHit, OP_RT_OBJECT_TO_WORLD, .RowMajor4x3, 3u32, 2u32)?}\n")
+    ch.push("        + ${lower_ray_trace_matrix(.ClosestHit, OP_RT_WORLD_TO_OBJECT, 1u32, 0u32)?}\n")
+    ch.push("        + ${lower_ray_trace_matrix_layout(.ClosestHit, OP_RT_WORLD_TO_OBJECT, .RowMajor4x3, 0u32, 1u32)?};\n")
+    ch.push("    float r = ${lower_ray_trace_vector(.ClosestHit, OP_RT_WORLD_RAY_ORIGIN, 0u32)?}\n")
+    ch.push("        + ${lower_ray_trace_vector(.ClosestHit, OP_RT_WORLD_RAY_DIRECTION, 1u32)?}\n")
+    ch.push("        + ${lower_ray_trace_vector(.ClosestHit, OP_RT_OBJECT_RAY_ORIGIN, 2u32)?}\n")
+    ch.push("        + ${lower_ray_trace_vector(.ClosestHit, OP_RT_OBJECT_RAY_DIRECTION, 0u32)?};\n")
+    ch.push("    if (p != nullptr) {\n")
+    ch.push("        *p = metal::float4(${lower_ray_trace_scalar(.ClosestHit, OP_RT_RAY_T_MIN)?}, ${lower_ray_trace_scalar(.ClosestHit, OP_RT_RAY_T_CURRENT)?}, m + r, float(ids));\n")
+    ch.push("        ${lower_call_shader(.ClosestHit, "1u", "p", 16u32)?}\n")
+    ch.push("    }\n")
+
+    let miss: str = ""
+    miss.push("    thread metal::float4* p = static_cast<thread metal::float4*>(ctx.payload);\n")
+    miss.push("    if (p != nullptr) {\n")
+    miss.push("        *p = metal::float4(${lower_ray_trace_vector(.Miss, OP_RT_WORLD_RAY_DIRECTION, 0u32)?}, ${lower_ray_trace_vector(.Miss, OP_RT_WORLD_RAY_DIRECTION, 1u32)?}, ${lower_ray_trace_scalar(.Miss, OP_RT_RAY_T_CURRENT)?}, float(${lower_ray_trace_scalar(.Miss, OP_RT_RAY_FLAGS)?}));\n")
+    miss.push("    }\n")
+
+    let call_body: str = ""
+    call_body.push("    thread metal::float4* p = static_cast<thread metal::float4*>(ctx.payload);\n")
+    call_body.push("    if (p != nullptr) {\n")
+    call_body.push("        p->x += float(${lower_ray_trace_vector(.Callable, OP_RT_DISPATCH_RAYS_INDEX, 2u32)?} + ${lower_ray_trace_vector(.Callable, OP_RT_DISPATCH_RAYS_DIMENSIONS, 2u32)?});\n")
+    call_body.push("    }\n")
+
+    s.push("\n")
+    s.push(emit_stage_wrapper(.ClosestHit, "pf_ch_main", ch)?)
+    s.push("\n")
+    s.push(emit_stage_wrapper(.Miss, "pf_miss_main", miss)?)
+    s.push("\n")
+    s.push(emit_stage_wrapper(.Callable, "pf_call_main", call_body)?)
+    s.push("\n")
+    s
+}
+
+priv fn build_dxr_ah_isect_shader() -> str fails { RayError } {
+    let s = ray_trace_preamble()
+    let ah: str = ""
+    ah.push("    if (${lower_ray_trace_scalar(.AnyHit, OP_RT_HIT_KIND)?} == PF_HIT_KIND_TRIANGLE_BACK_FACE) {\n")
+    ah.push("        ${lower_ignore_hit(.AnyHit)?}\n")
+    ah.push("    }\n")
+    ah.push("    if (${lower_ray_trace_scalar(.AnyHit, OP_RT_RAY_T_CURRENT)?} < 0.05f && ${lower_ray_trace_scalar(.AnyHit, OP_RT_PRIMITIVE_INDEX)?} == 0u) {\n")
+    ah.push("        ${lower_accept_hit_and_end_search(.AnyHit)?}\n")
+    ah.push("    }\n")
+
+    let isect: str = ""
+    isect.push("    metal::float2 attr = metal::float2(${lower_ray_trace_vector(.Intersection, OP_RT_OBJECT_RAY_ORIGIN, 0u32)?}, ${lower_ray_trace_vector(.Intersection, OP_RT_OBJECT_RAY_DIRECTION, 0u32)?});\n")
+    isect.push("    float t = 0.5f * (${lower_ray_trace_scalar(.Intersection, OP_RT_RAY_T_MIN)?} + ${lower_ray_trace_scalar(.Intersection, OP_RT_RAY_T_CURRENT)?});\n")
+    isect.push("    bool accepted = ${lower_report_hit(.Intersection, "t", "5u", "&attr", 8u32)?};\n")
+    isect.push("    if (accepted && ctx.end_search) { return; }\n")
+
+    s.push("\n")
+    s.push(emit_stage_wrapper(.AnyHit, "pf_ah_main", ah)?)
+    s.push("\n")
+    s.push(emit_stage_wrapper(.Intersection, "pf_isect_main", isect)?)
+    s.push("\n")
+    s
+}
+
+priv fn build_dxr_ift_and_custom_sbt_shader() -> str fails { RayError } {
+    let s = ray_trace_preamble()
+    let cfg = SbtConfig {
+        buffer_index: 3u32
+        max_trace_depth: 4u32
+        max_call_depth: 2u32
+        max_attribute_bytes: 32u32
+        include_intersection_function_table: true
+    }
+    s.push("\n")
+    s.push(emit_sbt_binding_struct(cfg, "PfCustomSbt")?)
+    s.push("\n")
+    s.push(emit_intersection_function_table_wrapper(
+        "pf_bbox_ift",
+        true,
+        "    if (min_distance <= max_distance && metal::length(direction) > 0.0f) { result.accept = true; result.distance = min_distance + origin.x * 0.0f; }\n",
+    )?)
+    s.push("\n")
+    s.push(emit_intersection_function_table_wrapper(
+        "pf_tri_ift",
+        false,
+        "    if (!(front_facing && distance > 0.0f && barycentrics.x >= 0.0f)) { return false; }\n",
+    )?)
+    s.push("\nkernel void pf_intersector_cs(\n")
+    s.push("    metal::raytracing::instance_acceleration_structure scene [[buffer(0)]],\n")
+    s.push("    constant PfCustomSbt& sbt [[buffer(3)]],\n")
+    s.push("    device uint* out [[buffer(1)]],\n")
+    s.push("    uint tid [[thread_position_in_grid]]) {\n")
+    s.push("    metal::raytracing::intersector<metal::raytracing::triangle_data, metal::raytracing::instancing> isect;\n")
+    s.push("    metal::raytracing::intersection_params p = pf_rq_make_params(0x14u);\n")
+    s.push("    isect.assume_identity_transforms(p.should_assume_identity_transforms());\n")
+    s.push("    isect.accept_any_intersection(p.should_accept_any_intersection());\n")
+    s.push("    isect.set_triangle_cull_mode(p.get_triangle_cull_mode());\n")
+    s.push("    isect.set_opacity_cull_mode(p.get_opacity_cull_mode());\n")
+    s.push("    isect.set_geometry_cull_mode(p.get_geometry_cull_mode());\n")
+    s.push("    isect.force_opacity(p.get_forced_opacity());\n")
+    s.push("    metal::raytracing::ray r(metal::float3(0.0f, 0.0f, -1.0f), metal::float3(0.0f, 0.0f, 1.0f), 0.0f, 100.0f);\n")
+    s.push("    auto res = isect.intersect(r, scene, 0xFFu, sbt.intersection_table);\n")
+    s.push("    out[tid] = pf_rq_committed_status(res.type);\n")
+    s.push("}\n")
+    s
+}
+
+priv fn build_dxr_combined_tu_shader() -> str fails { RayError } {
+    // Concatenate both preambles explicitly to confirm include guards prevent redefinition.
+    let s = ray_query_preamble()
+    s.push("\n")
+    s.push(ray_trace_preamble())
+    s.push("\n")
+    let ch_with_rq: str = ""
+    ch_with_rq.push("    const device PFAccelerationStructure* tlas = reinterpret_cast<const device PFAccelerationStructure*>(ctx.local_root);\n")
+    ch_with_rq.push("    ${lower_allocate_ray_query(9u64, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES)?}\n")
+    ch_with_rq.push("    ${lower_ray_query_op(9u64, OP_RQ_TRACE_RAY_INLINE, ["tlas", "0u", "0xFFu", "ctx.origin.x", "ctx.origin.y", "ctx.origin.z", "0.01f", "0.0f", "1.0f", "0.0f", "50.0f"])?}\n")
+    ch_with_rq.push("    while (${lower_ray_query_proceed(9u64)}) {}\n")
+    ch_with_rq.push("    thread float* p = static_cast<thread float*>(ctx.payload);\n")
+    ch_with_rq.push("    if (p != nullptr) { *p = ${lower_ray_query_scalar(9u64, OP_RQ_COMMITTED_RAY_T)?}; }\n")
+    s.push(emit_stage_wrapper(.RayGeneration, "tu_rg", "    float p = 0.0f;\n    ${lower_call_shader(.RayGeneration, "0u", "&p", 4u32)?}\n")?)
+    s.push("\n")
+    s.push(emit_stage_wrapper(.ClosestHit, "tu_ch", ch_with_rq)?)
+    s.push("\n")
+    s.push(emit_stage_wrapper(.AnyHit, "tu_ah", "")?)
+    s.push("\n")
+    s.push(emit_stage_wrapper(.Intersection, "tu_is", "")?)
+    s.push("\n")
+    s.push(emit_stage_wrapper(.Miss, "tu_ms", "")?)
+    s.push("\n")
+    s.push(emit_stage_wrapper(.Callable, "tu_cl", "")?)
+    s.push("\n")
+    s.push(emit_dispatch_rays_kernel("tu_dispatch", 0u32)?)
+    s.push("\n")
+    s
+}
+
+test "live xcrun metal -std=metal4.0 compiles all generated RayQuery and DXR 1.0 shaders" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let required = std.sys.Env.var("DXIL_RAY_REQUIRE_METAL") == .Some("1")
+        if !probe_xcrun_metal() {
+            if required {
+                std.r#test.fail_msg("DXIL_RAY_REQUIRE_METAL=1 set, but xcrun -sdk macosx -f metal is unavailable")
+            }
+            return
+        }
+
+        // Negative sanity check: confirm the compiler genuinely rejects invalid MSL.
+        let bad_res = compile_msl4_stdin("negative_sanity", "kernel void broken( { }\n")
+        assert bad_res.is_err()
+
+        let cases: Vec<(str, str)> = [
+            ("rq_tri_compute", build_rq_triangle_compute_shader()?),
+            ("rq_proc_compute", build_rq_procedural_compute_shader()?),
+            ("rq_all_37_compute", build_rq_all_ops_compute_shader()?),
+            ("rq_fragment", build_rq_fragment_shader()?),
+            ("dxr_raygen_dispatch", build_dxr_raygen_shader()?),
+            ("dxr_ch_miss_call", build_dxr_ch_miss_call_shader()?),
+            ("dxr_ah_isect", build_dxr_ah_isect_shader()?),
+            ("dxr_ift_custom_sbt", build_dxr_ift_and_custom_sbt_shader()?),
+            ("dxr_combined_tu", build_dxr_combined_tu_shader()?),
+        ]
+        assert cases.len() == 9u64
+        let compiled: u64 = 0u64
+        for pair in cases {
+            let (label, src) = pair
+            match compile_msl4_stdin(label, src) {
+                .Ok(()) => compiled += 1u64
+                .Err(msg) => std.r#test.fail_msg(msg)
+            }
+        }
+        assert compiled == 9u64
+    }
+}

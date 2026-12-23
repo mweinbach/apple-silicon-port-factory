@@ -1,0 +1,450 @@
+namespace dxil_ray
+
+// Shared typed errors, matrix layout indexing, shader-model validation, ray
+// descriptor checks, MSL identifier guards, and the 64-byte TLAS header ABI
+// for DXIL SM 6.3-6.6 DXR 1.0/1.1 and inline `RayQuery` MSL 4.0 lowering.
+//
+// Strictly pure (`caps: []`), zero FFI, zero host I/O, game-agnostic.
+
+/// Minimum DXIL shader model minor version for DXR 1.0 (SM 6.3).
+pub const DXR_1_0_MIN_SM_MINOR: u8 = 3u8
+
+/// Minimum DXIL shader model minor version for DXR 1.1 / inline `RayQuery` (SM 6.5).
+pub const DXR_1_1_MIN_SM_MINOR: u8 = 5u8
+
+/// Maximum DXIL shader model minor version supported by this package (SM 6.6).
+pub const DXR_MAX_SM_MINOR: u8 = 6u8
+
+/// Shared 64-byte TLAS header ABI matching the runtime acceleration-structure
+/// wrapper.
+///
+/// `contributions` is indexed by `instance_id` (TLAS array index, i.e. DXR
+/// `InstanceIndex`), NOT `user_instance_id` (DXR `InstanceID`).
+pub const ACCELERATION_STRUCTURE_MSL: str = r#"#ifndef PF_ACCELERATION_STRUCTURE_MSL
+#define PF_ACCELERATION_STRUCTURE_MSL
+#include <metal_stdlib>
+#include <metal_raytracing>
+
+struct PFAccelerationStructure {
+    metal::raytracing::instance_acceleration_structure scene;
+    const device uint* contributions;
+    ulong padding[6];
+};
+static_assert(sizeof(PFAccelerationStructure) == 64 &&
+              __builtin_offsetof(PFAccelerationStructure, contributions) == 8,
+              "TLAS header ABI");
+#endif
+"#
+
+/// Typed, recoverable error returned by `dxil_ray` validation and lowering.
+@derive(Eq)
+pub enum RayError {
+    /// Malformed operand, out-of-range index, invalid ray bound, or mutually exclusive flags.
+    Invalid(str)
+    /// Intrinsic invoked in a shader stage where DXR / DXIL forbids it.
+    InvalidStage(str)
+    /// Valid newer-model or out-of-scope operation (e.g. SM 6.7+, SM 6.9 SER, `HitObject`).
+    Unsupported(str)
+}
+
+/// Return `true` iff `e` is `RayError.Invalid`.
+pub fn RayError.is_invalid(e: RayError) -> bool {
+    e is .Invalid(_)
+}
+
+/// Return `true` iff `e` is `RayError.InvalidStage`.
+pub fn RayError.is_invalid_stage(e: RayError) -> bool {
+    e is .InvalidStage(_)
+}
+
+/// Return `true` iff `e` is `RayError.Unsupported`.
+pub fn RayError.is_unsupported(e: RayError) -> bool {
+    e is .Unsupported(_)
+}
+
+/// Return the inner diagnostic message of `e`.
+pub fn RayError.message(e: RayError) -> str {
+    match e {
+        .Invalid(s) => s.clone()
+        .InvalidStage(s) => s.clone()
+        .Unsupported(s) => s.clone()
+    }
+}
+
+/// Prefix `e`'s diagnostic message with `where_label`, preserving its variant.
+pub fn RayError.at(e: RayError, where_label: str) -> RayError {
+    match e {
+        .Invalid(s) => .Invalid("$where_label: $s")
+        .InvalidStage(s) => .InvalidStage("$where_label: $s")
+        .Unsupported(s) => .Unsupported("$where_label: $s")
+    }
+}
+
+/// Format `e` for human-readable diagnostics.
+pub fn RayError.to_string(e: RayError) -> str {
+    match e {
+        .Invalid(s) => "invalid DXIL ray operation: $s"
+        .InvalidStage(s) => "invalid DXIL ray shader stage: $s"
+        .Unsupported(s) => "unsupported DXIL ray operation: $s"
+    }
+}
+
+impl std.Show for RayError {
+    fn show(x: RayError, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+/// Result scalar/void classification for lowered DXIL ray intrinsics.
+@derive(Copy, Eq, Show)
+pub enum RayValueKind {
+    Void
+    Bool
+    Uint
+    Float
+}
+
+/// HLSL / DXIL matrix layout when indexing a column-major MSL `float4x3`
+/// affine transform (4 columns of `float3`, i.e. 4 columns x 3 rows).
+///
+/// For an affine transform with basis columns `X, Y, Z` and translation `T`,
+/// MSL stores `m[0] = X`, `m[1] = Y`, `m[2] = Z`, `m[3] = T`:
+/// - `RowMajor3x4` (`ObjectToWorld3x4` / `WorldToObject3x4`): 3 rows x 4 cols,
+///   so `mul(M3x4, float4(p, 1))` puts `T` in column 3 (`row in 0..3, col in 0..4`)
+///   and maps `(row, col)` to `m[col][row]`.
+/// - `RowMajor4x3` (`ObjectToWorld4x3` / `WorldToObject4x3`): 4 rows x 3 cols,
+///   so `mul(float4(p, 1), M4x3)` puts `T` in row 3 (`row in 0..4, col in 0..3`)
+///   and maps `(row, col)` to `m[row][col]`.
+@derive(Copy, Eq, Show)
+pub enum MatrixLayout {
+    RowMajor3x4
+    RowMajor4x3
+}
+
+/// Return the number of rows for `layout` (`3` for `3x4`, `4` for `4x3`).
+pub fn MatrixLayout.rows(layout: MatrixLayout) -> u32 {
+    match layout {
+        .RowMajor3x4 => 3u32
+        .RowMajor4x3 => 4u32
+    }
+}
+
+/// Return the number of columns for `layout` (`4` for `3x4`, `3` for `4x3`).
+pub fn MatrixLayout.cols(layout: MatrixLayout) -> u32 {
+    match layout {
+        .RowMajor3x4 => 4u32
+        .RowMajor4x3 => 3u32
+    }
+}
+
+/// Lower an element read `(row, col)` from an MSL column-major `float4x3`
+/// expression `matrix_expr` under `layout`.
+///
+/// - `RowMajor3x4`: validates `row < 3 && col < 4`, emits `matrix_expr[col][row]`.
+/// - `RowMajor4x3`: validates `row < 4 && col < 3`, emits `matrix_expr[row][col]`.
+pub fn lower_matrix_element(
+    matrix_expr: str,
+    layout: MatrixLayout,
+    row: u32,
+    col: u32,
+) -> str fails { RayError } {
+    validate_msl_expr(matrix_expr, "matrix expression")?
+    let max_rows = layout.rows()
+    let max_cols = layout.cols()
+    if row >= max_rows {
+        fail .Invalid("matrix row $row outside 0..$max_rows for $layout")
+    }
+    if col >= max_cols {
+        fail .Invalid("matrix column $col outside 0..$max_cols for $layout")
+    }
+    match layout {
+        .RowMajor3x4 => "$matrix_expr[$col][$row]"
+        .RowMajor4x3 => "$matrix_expr[$row][$col]"
+    }
+}
+
+/// Lower a matrix element read where `row_expr` is a dynamic MSL integer
+/// expression (matching `dx.op.rayQuery_StateMatrix.f32` / `dx.op.objectToWorld.f32`
+/// taking an `i32` row and a constant `i8` column) and `col` is constant.
+///
+/// Callers must ensure `row_expr` stays in `0..layout.rows()` at runtime.
+pub fn lower_matrix_element_dyn_row(
+    matrix_expr: str,
+    layout: MatrixLayout,
+    row_expr: str,
+    col: u32,
+) -> str fails { RayError } {
+    validate_msl_expr(matrix_expr, "matrix expression")?
+    validate_msl_expr(row_expr, "matrix row expression")?
+    let max_cols = layout.cols()
+    if col >= max_cols {
+        fail .Invalid("matrix column $col outside 0..$max_cols for $layout")
+    }
+    let row_trim = row_expr.trim()
+    match layout {
+        .RowMajor3x4 => "$matrix_expr[$col][$row_trim]"
+        .RowMajor4x3 => "$matrix_expr[$row_trim][$col]"
+    }
+}
+
+/// Return the shared 64-byte `PFAccelerationStructure` MSL header snippet.
+pub fn acceleration_structure_preamble() -> str {
+    ACCELERATION_STRUCTURE_MSL.clone()
+}
+
+/// Format `v` as an uppercase-free, 8-digit MSL unsigned hex literal (`0x00000000u`).
+pub fn fmt_hex_u32(v: u32) -> str {
+    let s: str = "0x"
+    std.text.push_hex_u64(mut s, v.to_u64(), 8u64)
+    s.push("u")
+    s
+}
+
+/// Return `true` iff `(major, minor)` lies inside the supported SM 6.3-6.6
+/// (DXR 1.0) or SM 6.5-6.6 (DXR 1.1) window.
+pub fn is_supported_shader_model(major: u8, minor: u8, needs_dxr_1_1: bool) -> bool {
+    let min_minor = if needs_dxr_1_1 { DXR_1_1_MIN_SM_MINOR } else { DXR_1_0_MIN_SM_MINOR }
+    major == 6u8 && minor >= min_minor && minor <= DXR_MAX_SM_MINOR
+}
+
+/// Validate `(major, minor)` against SM 6.3-6.6 (DXR 1.0) or SM 6.5-6.6 (DXR 1.1).
+///
+/// Older SM 6.x versions fail with `RayError.Invalid`; non-SM-6 or SM 6.7+
+/// versions fail with `RayError.Unsupported`.
+pub fn validate_shader_model(major: u8, minor: u8, needs_dxr_1_1: bool) fails { RayError } {
+    let label = if needs_dxr_1_1 { "DXR 1.1 / RayQuery" } else { "DXR 1.0" }
+    let min_minor = if needs_dxr_1_1 { DXR_1_1_MIN_SM_MINOR } else { DXR_1_0_MIN_SM_MINOR }
+    if major < 6u8 {
+        fail .Unsupported("$label requires shader model 6.$min_minor or later, got $major.$minor")
+    }
+    if major > 6u8 || minor > DXR_MAX_SM_MINOR {
+        fail .Unsupported("$label lowering supports SM 6.$min_minor-6.$DXR_MAX_SM_MINOR, got $major.$minor")
+    }
+    if minor < min_minor {
+        fail .Invalid("$label requires shader model 6.$min_minor or later, got $major.$minor")
+    }
+}
+
+/// Validate compile-time-known `RayDesc` scalar fields according to DXR rules.
+///
+/// - Rejects any `NaN` field with `RayError.Invalid`.
+/// - Rejects negative `tmin` or `tmax` and `tmin > tmax` with `RayError.Invalid`.
+/// - Rejects non-finite `origin` or `direction` with `RayError.Unsupported`
+///   (while permitting `+inf` for `tmax`, matching DXR).
+/// - Leaves dynamic (`.None`) operands to runtime clamping/checking.
+pub fn validate_ray_desc_constants(
+    origin: [Option<f32>; 3],
+    tmin: Option<f32>,
+    direction: [Option<f32>; 3],
+    tmax: Option<f32>,
+) fails { RayError } {
+    for i in 0u64..3u64 {
+        if origin[i] is .Some(v) {
+            if std.f32.is_nan(v) {
+                fail .Invalid("NaN in ray origin[$i]")
+            }
+            if !std.f32.is_finite(v) {
+                fail .Unsupported("non-finite ray origin[$i]")
+            }
+        }
+        if direction[i] is .Some(v) {
+            if std.f32.is_nan(v) {
+                fail .Invalid("NaN in ray direction[$i]")
+            }
+            if !std.f32.is_finite(v) {
+                fail .Unsupported("non-finite ray direction[$i]")
+            }
+        }
+    }
+    if tmin is .Some(lo) {
+        if std.f32.is_nan(lo) {
+            fail .Invalid("NaN in ray TMin")
+        }
+        if lo < 0.0f32 {
+            fail .Invalid("negative ray TMin")
+        }
+    }
+    if tmax is .Some(hi) {
+        if std.f32.is_nan(hi) {
+            fail .Invalid("NaN in ray TMax")
+        }
+        if hi < 0.0f32 {
+            fail .Invalid("negative ray TMax")
+        }
+    }
+    if tmin is .Some(lo) && tmax is .Some(hi) && lo > hi {
+        fail .Invalid("ray TMin exceeds TMax")
+    }
+}
+
+/// Return `true` iff `opcode` is lowered by either `ray_query` or `ray_trace`.
+pub fn is_supported_dx_opcode(opcode: u32) -> bool {
+    is_ray_query_opcode(opcode) || is_ray_trace_opcode(opcode)
+}
+
+/// Return a specific unsupported-reason diagnostic for known DXR 1.2 / SM 6.9
+/// (or binding-only) `dx.op.*` names, or `.None` if `name` is not one of them.
+pub fn classify_unsupported_ray_op_name(name: str) -> Option<str> {
+    let stripped = name.trim()
+    let short: str = if stripped.starts_with("dx.op.") {
+        stripped[6u64..stripped.len()].clone()
+    } else {
+        stripped.clone()
+    }
+    if short.starts_with("rayQuery_CommittedNodeType") || short.starts_with("RayQuery_CommittedNodeType") {
+        return .Some("RayQuery_CommittedNodeType is outside SM 6.5-6.6 DXR 1.1")
+    }
+    if short.starts_with("allocateRayQuery2") || short.starts_with("AllocateRayQuery2") {
+        return .Some("AllocateRayQuery2 (SM 6.9 / DXR 1.2) is unsupported")
+    }
+    if short.starts_with("hitObject_") || short.starts_with("HitObject_") {
+        return .Some("SM 6.9 Shader Execution Reordering HitObject intrinsic '$short' is unsupported")
+    }
+    if short.starts_with("maybeReorderThread") || short.starts_with("MaybeReorderThread") {
+        return .Some("SM 6.9 Shader Execution Reordering MaybeReorderThread is unsupported")
+    }
+    if short.starts_with("rayQuery_CandidateClusterID") || short.starts_with("rayQuery_CommittedClusterID") {
+        return .Some("DXR cluster acceleration structure intrinsic '$short' is unsupported")
+    }
+    if short.starts_with("rayQuery_CandidateTriangleObjectPosition")
+        || short.starts_with("rayQuery_CommittedTriangleObjectPosition")
+    {
+        return .Some("DXR triangle object position intrinsic '$short' is unsupported")
+    }
+    if short.starts_with("rayQuery_CandidateGeometryFlags")
+        || short.starts_with("rayQuery_CommittedGeometryFlags")
+    {
+        return .Some("DXR 1.2 geometry flags intrinsic '$short' is unsupported")
+    }
+    if short.starts_with("createHandleForLib") || short.starts_with("CreateHandleForLib") {
+        return .Some("CreateHandleForLib (160) must be resolved during resource binding")
+    }
+    .None
+}
+
+// --- Internal validation and parsing helpers ---
+
+priv fn validate_msl_expr(expr: str, label: str) fails { RayError } {
+    let trimmed = expr.trim()
+    if trimmed.is_empty() {
+        fail .Invalid("empty $label")
+    }
+    for i in 0u64..expr.len() {
+        let b = expr.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            fail .Invalid("control byte in $label")
+        }
+    }
+}
+
+priv fn validate_msl_ident(name: str, label: str) fails { RayError } {
+    if name.is_empty() {
+        fail .Invalid("empty $label")
+    }
+    let first = name.byte(0u64)
+    let first_ok = (first >= 65u8 && first <= 90u8)
+        || (first >= 97u8 && first <= 122u8)
+        || first == 95u8
+    if !first_ok {
+        fail .Invalid("invalid MSL identifier '$name' for $label")
+    }
+    for i in 1u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+        if !ok {
+            fail .Invalid("invalid MSL identifier '$name' for $label")
+        }
+    }
+}
+
+priv fn validate_component(component: u32, width: u32, label: str) fails { RayError } {
+    if component >= width {
+        fail .Invalid("$label component $component outside 0..$width")
+    }
+}
+
+/// Parse an unsigned decimal or `0x`-prefixed hexadecimal `u32` (with optional
+/// trailing `u`/`U` suffix), returning `.None` for non-literal MSL expressions.
+priv fn try_parse_u32_lit(raw: str) -> Option<u32> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    if s.ends_with("u") || s.ends_with("U") {
+        s = s[0u64..s.len() - 1u64].clone()
+    }
+    if s.is_empty() {
+        return .None
+    }
+    if s.starts_with("0x") || s.starts_with("0X") {
+        let hex = s[2u64..s.len()].clone()
+        if hex.is_empty() || hex.len() > 8u64 {
+            return .None
+        }
+        let acc: u64 = 0u64
+        for i in 0u64..hex.len() {
+            let b = hex.byte(i)
+            let d: u64 = if b >= 48u8 && b <= 57u8 {
+                (b - 48u8).to_u64()
+            } else if b >= 65u8 && b <= 70u8 {
+                (b - 55u8).to_u64()
+            } else if b >= 97u8 && b <= 102u8 {
+                (b - 87u8).to_u64()
+            } else {
+                return .None
+            }
+            acc = (acc << 4u64) | d
+        }
+        return .Some(acc.to_u32())
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    let .Some(v) = parsed else { return .None }
+    if v > 0xFFFFFFFFu64 {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+priv fn parse_required_u32_lit(raw: str, label: str) -> u32 fails { RayError } {
+    let .Some(v) = try_parse_u32_lit(raw) else {
+        fail .Invalid("$label must be a constant u32 literal, got '${raw.trim()}'")
+    }
+    v
+}
+
+priv fn require_operand_count(operands: [str], expected: u64, op_name: str) fails { RayError } {
+    if operands.len() != expected {
+        fail .Invalid("$op_name expects $expected operand(s), got ${operands.len()}")
+    }
+}
+
+priv fn shader_stage_label(stage: shader_types.ShaderStage) -> str {
+    match stage {
+        .Invalid => "Invalid"
+        .Vertex => "Vertex"
+        .Fragment => "Fragment"
+        .Hull => "Hull"
+        .Domain => "Domain"
+        .Mesh => "Mesh"
+        .Amplification => "Amplification"
+        .Geometry => "Geometry"
+        .Compute => "Compute"
+        .ClosestHit => "ClosestHit"
+        .Intersection => "Intersection"
+        .AnyHit => "AnyHit"
+        .Miss => "Miss"
+        .RayGeneration => "RayGeneration"
+        .Callable => "Callable"
+        .StreamOut => "StreamOut"
+        .StageIn => "StageIn"
+    }
+}
