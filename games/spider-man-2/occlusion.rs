@@ -39,7 +39,10 @@ impl GamePlugin for Profile {
 
     fn on_post_map(&self, ctx: &mut GamePostMapContext<'_>) -> Result<(), String> {
         if ctx.exe_file.len() == EXE_SIZE
-            && ring::digest::digest(&ring::digest::SHA256, ctx.exe_file).as_ref() == EXE_SHA256
+            && win32_rt::misc::bcrypt::Digest::Sha256
+                .hash(ctx.exe_file)
+                .as_slice()
+                == EXE_SHA256
         {
             x86_runtime::exe::register_native_va(
                 (ctx.exe_base + NOTIFY_RVA) as u64,
