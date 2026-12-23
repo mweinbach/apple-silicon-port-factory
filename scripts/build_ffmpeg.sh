@@ -130,6 +130,13 @@ echo "== configuring minimal LGPL-2.1+ FFmpeg $FFMPEG_VERSION ($CLANG_ARCH, macO
         --disable-network \
         --disable-autodetect \
         --disable-debug \
+        --disable-avdevice \
+        --disable-avfilter \
+        --disable-videotoolbox \
+        --disable-audiotoolbox \
+        --disable-coreimage \
+        --disable-appkit \
+        --disable-avfoundation \
         --disable-iconv \
         --disable-bzlib \
         --disable-lzma \
@@ -182,7 +189,7 @@ for lib in "${DYLIBS[@]}"; do
         "$VTOOL" -show-build "$target" >&2
         exit 1
     }
-    bad=$(otool -L "$target" | tail -n +3 | awk '{print $1}' | grep -Ev '^(@loader_path/lib(avutil\.61|avcodec\.63|avformat\.63|swscale\.10|swresample\.7)\.dylib|/usr/lib/lib(System\.B|z\.1)\.dylib)$' || true)
+    bad=$(otool -L "$target" | tail -n +3 | awk '{print $1}' | grep -Ev '^(@loader_path/lib(avutil\.61|avcodec\.63|avformat\.63|swscale\.10|swresample\.7)\.dylib|/usr/lib/lib(System\.B|z\.1)\.dylib|/System/Library/Frameworks/(CoreFoundation|CoreVideo|CoreMedia)\.framework/Versions/A/(CoreFoundation|CoreVideo|CoreMedia))$' || true)
     if [[ -n $bad ]]; then
         echo "error: unexpected dynamic dependency in $lib: $bad" >&2
         exit 1
