@@ -37,9 +37,8 @@ priv fn emit_clear_ymm_hi(mut em: Emitter, d: u8) {
     em.a.str(64u32, R_ZR, R_CPU, yo + 8u32)
     let mask = 1u32 << d.to_u32()
     em.a.ldr(16u32, R_TMP, R_CPU, O_YMM_DIRTY)
-    em.a.movz(false, R_TMP2, mask, 0u32)
-    em.a.logic_rr(false, 3u32, R_ZR, R_TMP, R_TMP2, 0u32, 0u32)
-    let skip = em.a.bcond(a64_encode.EQ)
+    // `tbz` saves 2 words and preserves live `NZCV` (local 4-word forward jump).
+    let skip = em.a.tbz(R_TMP, d.to_u32())
     em.a.movz(false, R_TMP2, 0xFFFFu32 ^ mask, 0u32)
     em.a.logic_rr(false, 0u32, R_TMP, R_TMP, R_TMP2, 0u32, 0u32)
     em.a.str(16u32, R_TMP, R_CPU, O_YMM_DIRTY)

@@ -1,0 +1,914 @@
+/// Intra-block x86-64 flag liveness analysis, live ARM64 `NZCV` tracking,
+/// deferred flag materialization, condition-code lowering, and `CompileStats`.
+///
+/// Architectural x86-64 flag bitmask layout:
+/// - `FLAG_CF = 1`  (bit 0)
+/// - `FLAG_PF = 2`  (bit 1)
+/// - `FLAG_ZF = 4`  (bit 2)
+/// - `FLAG_SF = 8`  (bit 3)
+/// - `FLAG_OF = 16` (bit 4)
+///
+/// Invariant maintained on `Emitter.flags` at every instruction boundary (and at
+/// every `BailSite` snapshot):
+/// - `host` is the subset of `FLAG_ALL` whose exact current architectural value
+///   can be read directly from ARM64 `PSTATE.NZCV` according to `src` (never
+///   assuming an unwritten/clobbered bit is valid).
+/// - `mem` is the subset of `FLAG_ALL` whose exact current architectural value
+///   is already stored in `Cpu.{cf,zf,sf,of,pfv}` at `[R_CPU + O_*]`.
+/// - For every flag `f` live at the current program point, `f` belongs to
+///   `host | mem`.
+namespace x86_jit
+
+/// Flag bitmask constant for Carry Flag (`CF`).
+pub const FLAG_CF: u8 = 1u8
+/// Flag bitmask constant for Parity Flag (`PF`).
+pub const FLAG_PF: u8 = 2u8
+/// Flag bitmask constant for Zero Flag (`ZF`).
+pub const FLAG_ZF: u8 = 4u8
+/// Flag bitmask constant for Sign Flag (`SF`).
+pub const FLAG_SF: u8 = 8u8
+/// Flag bitmask constant for Overflow Flag (`OF`).
+pub const FLAG_OF: u8 = 16u8
+/// Bitmask of all 5 tracked architectural flags (`CF | PF | ZF | SF | OF = 0x1F`).
+pub const FLAG_ALL: u8 = 0x1Fu8
+
+priv const F_CF: u8 = FLAG_CF
+priv const F_PF: u8 = FLAG_PF
+priv const F_ZF: u8 = FLAG_ZF
+priv const F_SF: u8 = FLAG_SF
+priv const F_OF: u8 = FLAG_OF
+priv const F_NZCV: u8 = F_CF | F_ZF | F_SF | F_OF
+priv const F_SZP: u8 = F_PF | F_ZF | F_SF
+priv const F_ALL: u8 = FLAG_ALL
+
+priv fn clear_f(v: u8, mask: u8) -> u8 {
+    v & (0xFFu8 ^ mask)
+}
+
+/// How live bits in ARM64 `PSTATE.NZCV` map onto x86-64 architectural flags.
+@repr(u8)
+@derive(Copy, Eq, Hash, Show)
+priv enum FlagSrc {
+    /// No flags are sourced from `NZCV`; live flags reside in `[R_CPU + O_*]`.
+    None
+    /// `subs`/`cmp`/`sbcs`: `CF = !C (LO)`, `ZF = Z (EQ)`, `SF = N (MI)`, `OF = V (VS)`.
+    Sub
+    /// `adds`/`adcs`: `CF = C (HS)`, `ZF = Z (EQ)`, `SF = N (MI)`, `OF = V (VS)`.
+    Add
+    /// `ands`/`tst` (or `add`/`sub`/`cmp` with `#0`): `CF = 0`, `ZF = Z (EQ)`, `SF = N (MI)`, `OF = 0`.
+    Logic
+    /// `inc`/`dec` via `adds`/`subs`: `ZF = Z`, `SF = N`, `OF = V`; `CF` is NOT in `NZCV`.
+    IncDec
+    /// `fcmp` (`ucomi*`/`comi*`): `CF = LT`, `ZF = EQ | VS`, `PF = VS (pfv = VC)`, `SF = OF = 0`.
+    Fcmp
+}
+
+/// Translation-time location of the 5 tracked x86-64 flags.
+@derive(Copy, Eq, Hash, Show)
+priv struct FlagState {
+    src: FlagSrc
+    host: u8
+    mem: u8
+}
+
+priv fn flag_state_mem_all() -> FlagState {
+    FlagState { src: .None, host: 0u8, mem: F_ALL }
+}
+
+/// Lowered representation of an x86-64 `CondCode` ready for `b.cond`, `cbz`/`cbnz`,
+/// `csel`, or `cset`.
+@derive(Copy, Eq)
+priv enum EvalCond {
+    /// Directly testable via a single ARM64 condition code on live `NZCV`.
+    Host(u32)
+    /// Strict `0`/`1` boolean in a scratch GPR; when `inv` is `true`, true iff `reg == 0`.
+    Reg { reg: u32, inv: bool }
+    /// Known statically at translation time (e.g. `jo` right after `test`).
+    Const(bool)
+}
+
+/// Code-density and flag-materialization metrics for a compiled ARM64 basic block.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct CompileStats {
+    pub total_words: u64 = 0u64
+    pub flag_stores: u64 = 0u64
+    pub flag_loads: u64 = 0u64
+    pub bcond_count: u64 = 0u64
+    pub cbz_cbnz_count: u64 = 0u64
+    pub link_count: u64 = 0u64
+}
+
+priv fn is_flag_byte_off(imm12: u32) -> bool {
+    imm12 == O_CF || imm12 == O_ZF || imm12 == O_SF || imm12 == O_OF || imm12 == O_PFV
+}
+
+/// Inspect `block.aot_words` and compute `CompileStats` (counting total ARM64
+/// words, `strb`/`ldrb` accesses to `Cpu.{cf,zf,sf,of,pfv}`, `b.cond`,
+/// `cbz`/`cbnz`, and patchable chain link slots).
+pub fn compile_stats(block: CompiledBlock) -> CompileStats {
+    let flag_stores: u64 = 0u64
+    let flag_loads: u64 = 0u64
+    let bcond_count: u64 = 0u64
+    let cbz_cbnz_count: u64 = 0u64
+    for w in block.aot_words {
+        let rn = (w >> 5) & 0x1Fu32
+        let imm12 = (w >> 10) & 0xFFFu32
+        if rn == R_CPU && is_flag_byte_off(imm12) {
+            if (w & 0xFFC0_0000u32) == 0x3900_0000u32 {
+                flag_stores += 1u64
+            } else if (w & 0xFFC0_0000u32) == 0x3940_0000u32 {
+                flag_loads += 1u64
+            }
+        }
+        if (w & 0xFF00_0010u32) == 0x5400_0000u32 {
+            bcond_count += 1u64
+        } else if (w & 0x7E00_0000u32) == 0x3400_0000u32 {
+            cbz_cbnz_count += 1u64
+        }
+    }
+    CompileStats {
+        total_words: block.aot_words.len()
+        flag_stores
+        flag_loads
+        bcond_count
+        cbz_cbnz_count
+        link_count: block.links.len()
+    }
+}
+
+/// Return the bitmask of x86-64 flags read by condition code `cc`.
+priv fn cc_reads(cc: x86_ir.CondCode) -> u8 {
+    match cc {
+        .O | .NO => F_OF
+        .B | .AE => F_CF
+        .E | .NE => F_ZF
+        .BE | .A => F_CF | F_ZF
+        .S | .NS => F_SF
+        .P | .NP => F_PF
+        .L | .GE => F_SF | F_OF
+        .LE | .G => F_ZF | F_SF | F_OF
+        .None => 0u8
+    }
+}
+
+priv fn flag_off(f: u8) -> u32 {
+    match f {
+        1u8 => O_CF
+        4u8 => O_ZF
+        8u8 => O_SF
+        _ => O_OF
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Backward intra-block flag liveness pass
+// ---------------------------------------------------------------------------
+
+priv fn has_disallowed_gs(ins: x86_ir.DecodedInsn, opts: JitOptions, allow_lea_ignore: bool) -> bool {
+    if opts.gs_teb || (allow_lea_ignore && ins.mnemonic == .Lea && !ins.is_lock()) {
+        return false
+    }
+    for oi in 0u8..ins.op_count {
+        let op = ins.op(oi)
+        if op.kind == .Mem && op.mem.seg == .GS {
+            return true
+        }
+    }
+    false
+}
+
+priv fn insn_has_mem_op(ins: x86_ir.DecodedInsn) -> bool {
+    for oi in 0u8..ins.op_count {
+        if ins.op(oi).kind == .Mem {
+            return true
+        }
+    }
+    false
+}
+
+priv fn shift_imm_is_nonzero(ins: x86_ir.DecodedInsn, cnt_op_idx: u8, bits: u32) -> bool {
+    let op = ins.op(cnt_op_idx)
+    if op.kind != .Imm {
+        return false
+    }
+    let cnt_mask: u64 = if bits == 64u32 { 63u64 } else { 31u64 }
+    (op.imm & 0xFFu64 & cnt_mask) != 0u64
+}
+
+/// Conservatively classify `(read_mask, kill_mask, is_terminator)` for `ins`
+/// while advancing `mxcsr_checked` and `mxcsr_no_daz_checked`.
+///
+/// Soundness contract:
+/// - `read_mask` is an over-approximation (includes `F_ALL` whenever `ins` may
+///   emit a runtime bailout branch or may stop compilation early).
+/// - `kill_mask` is an under-approximation (only lists flags guaranteed to be
+///   overwritten on every non-bailing execution of `ins`).
+priv fn insn_flag_effects(
+    ins: x86_ir.DecodedInsn,
+    opts: JitOptions,
+    mut mxcsr_checked: bool,
+    mut mxcsr_no_daz_checked: bool,
+) -> (u8, u8, bool) {
+    if !ins.is_valid() || ins.len == 0u8 || ins.rounding_control != x86_ir.ROUNDING_NONE || ins.op_count.to_u64() > x86_ir.MAX_OPERANDS {
+        return (F_ALL, 0u8, true)
+    }
+
+    // VEX subset (must match `try_lower_vex` in `lower_vex.blood`).
+    if (ins.flags & x86_ir.InsnFlags.VEX) != 0u32 {
+        if (ins.flags & UNSUPPORTED_VEX_FLAGS) != 0u32 || has_disallowed_gs(ins, opts, false) {
+            return (F_ALL, 0u8, true)
+        }
+        return match ins.mnemonic {
+            .Vmovups | .Vmovupd | .Vmovdqu | .Vmovss | .Vmovsd
+            | .Vxorps | .Vxorpd | .Vpxor | .Vandps | .Vandpd | .Vpand
+            | .Vorps | .Vorpd | .Vpor | .Vzeroupper => (0u8, 0u8, false)
+            .Vmovaps | .Vmovapd | .Vmovdqa => (if insn_has_mem_op(ins) { F_ALL } else { 0u8 }, 0u8, false)
+            .Vaddss | .Vsubss | .Vmulss | .Vdivss
+            | .Vaddsd | .Vsubsd | .Vmulsd | .Vdivsd
+            | .Vcvtsi2ss | .Vcvtsi2sd => {
+                let r = if !mxcsr_checked { F_ALL } else { 0u8 }
+                mxcsr_checked = true
+                (r, 0u8, false)
+            }
+            .Vucomiss | .Vcomiss | .Vucomisd | .Vcomisd => {
+                if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && x86_interp.xmm16_index(ins.op(0u8).reg).is_some() && validate_xmm_or_mem(ins, 1u8).is_none() {
+                    let r = if !mxcsr_checked { F_ALL } else { 0u8 }
+                    mxcsr_checked = true
+                    (r, F_ALL, false)
+                } else {
+                    (F_ALL, 0u8, true)
+                }
+            }
+            _ => (F_ALL, 0u8, true)
+        }
+    }
+
+    if (ins.flags & UNSUPPORTED_NON_LOCK_FLAGS) != 0u32 || has_disallowed_gs(ins, opts, true) {
+        return (F_ALL, 0u8, true)
+    }
+
+    // Atomics (with or without LOCK).
+    match ins.mnemonic {
+        .Xchg => {
+            let is_mem = ins.op(0u8).kind == .Mem || ins.op(1u8).kind == .Mem
+            if is_mem {
+                let reg_op = if ins.op(0u8).kind == .Reg { ins.op(0u8).reg } else { ins.op(1u8).reg }
+                let r = if reg_op.is_gpr() && reg_op.bit_width() != 8u16 { F_ALL } else { 0u8 }
+                return (r, 0u8, false)
+            }
+            if ins.is_lock() {
+                return (F_ALL, 0u8, true)
+            }
+            return (0u8, 0u8, false)
+        }
+        .Cmpxchg16b => {
+            return if ins.op_count == 1u8 && ins.op(0u8).kind == .Mem {
+                (F_ALL, F_ZF, false)
+            } else {
+                (F_ALL, 0u8, true)
+            }
+        }
+        _ => {}
+    }
+
+    if ins.is_lock() {
+        let bits = match ins.mnemonic {
+            .Cmpxchg | .Xadd => {
+                if ins.op(1u8).kind == .Reg && ins.op(1u8).reg.is_gpr() {
+                    ins.op(1u8).reg.bit_width().to_u32()
+                } else {
+                    0u32
+                }
+            }
+            _ => x86_interp.op_bits(ins, 0u8)
+        }
+        let bail_r = if bits != 8u32 { F_ALL } else { 0u8 }
+        return match ins.mnemonic {
+            .Cmpxchg | .Xadd | .Add | .Sub | .And | .Or | .Xor | .Neg => {
+                if ins.op(0u8).kind == .Mem { (bail_r, F_ALL, false) } else { (F_ALL, 0u8, true) }
+            }
+            .Inc | .Dec => {
+                if ins.op(0u8).kind == .Mem { (bail_r, F_SZP | F_OF, false) } else { (F_ALL, 0u8, true) }
+            }
+            .Not => {
+                if ins.op(0u8).kind == .Mem { (bail_r, 0u8, false) } else { (F_ALL, 0u8, true) }
+            }
+            .Bts | .Btr | .Btc => {
+                if ins.op(0u8).kind == .Mem { (bail_r, F_CF, false) } else { (F_ALL, 0u8, true) }
+            }
+            _ => (F_ALL, 0u8, true)
+        }
+    }
+
+    // Non-LOCK instructions.
+    match ins.mnemonic {
+        // Terminators (caller sets exit_live_flags after the terminator).
+        .Jmp | .Call | .Ret => (0u8, 0u8, true)
+
+        // Flag-preserving integer & scalar/vector data movement (no runtime bailout).
+        .Nop | .Mov | .Movzx | .Movsx | .Movsxd | .Lea | .Push | .Pop | .Leave
+        | .Cbw | .Cwde | .Cdqe | .Cwd | .Cdq | .Cqo | .Bswap | .Not
+        | .Movss | .Movups | .Movupd | .Movdqu | .Lddqu | .Movd | .Movq
+        | .Pmovmskb | .Movlhps | .Movhlps => (0u8, 0u8, false)
+        .Movsd => {
+            if ins.op(0u8).kind != .Reg && ins.op(1u8).kind != .Reg {
+                (F_ALL, 0u8, true)
+            } else {
+                (0u8, 0u8, false)
+            }
+        }
+
+        // Full-flag-writing integer ALU.
+        .Add | .Sub | .Cmp | .And | .Or | .Xor | .Test | .Neg => {
+            let bits = x86_interp.op_bits(ins, 0u8)
+            if is_valid_scalar_width(bits) { (0u8, F_ALL, false) } else { (F_ALL, 0u8, true) }
+        }
+        .Adc | .Sbb => {
+            let bits = x86_interp.op_bits(ins, 0u8)
+            if is_valid_scalar_width(bits) { (F_CF, F_ALL, false) } else { (F_ALL, 0u8, true) }
+        }
+        .Inc | .Dec => {
+            let bits = x86_interp.op_bits(ins, 0u8)
+            if is_valid_scalar_width(bits) { (0u8, F_SZP | F_OF, false) } else { (F_ALL, 0u8, true) }
+        }
+        .Imul => {
+            if ins.op_count == 2u8 || ins.op_count == 3u8 {
+                let bits = x86_interp.op_bits(ins, 0u8)
+                if is_16_32_64(bits) { (0u8, F_CF | F_OF, false) } else { (F_ALL, 0u8, true) }
+            } else {
+                (F_ALL, 0u8, true)
+            }
+        }
+
+        // Shifts & rotates: kill flags only when count is a known non-zero immediate.
+        .Shl | .Sal | .Shr | .Sar => {
+            let bits = x86_interp.op_bits(ins, 0u8)
+            if !is_valid_scalar_width(bits) {
+                (F_ALL, 0u8, true)
+            } else if shift_imm_is_nonzero(ins, 1u8, bits) {
+                (0u8, F_ALL, false)
+            } else {
+                (0u8, 0u8, false)
+            }
+        }
+        .Shld | .Shrd => {
+            let bits = x86_interp.op_bits(ins, 0u8)
+            if bits != 32u32 && bits != 64u32 {
+                (F_ALL, 0u8, true)
+            } else if shift_imm_is_nonzero(ins, 2u8, bits) {
+                (0u8, F_ALL, false)
+            } else {
+                (0u8, 0u8, false)
+            }
+        }
+        .Rol | .Ror => {
+            let bits = x86_interp.op_bits(ins, 0u8)
+            if !is_valid_scalar_width(bits) {
+                (F_ALL, 0u8, true)
+            } else if shift_imm_is_nonzero(ins, 1u8, bits) {
+                (0u8, F_CF | F_OF, false)
+            } else {
+                (0u8, 0u8, false)
+            }
+        }
+
+        // Bit-manipulation ops.
+        .Popcnt => {
+            let bits = x86_interp.op_bits(ins, 0u8)
+            if is_16_32_64(bits) { (0u8, F_ALL, false) } else { (F_ALL, 0u8, true) }
+        }
+        .Lzcnt | .Tzcnt => {
+            let bits = x86_interp.op_bits(ins, 0u8)
+            if is_16_32_64(bits) { (0u8, F_CF | F_ZF, false) } else { (F_ALL, 0u8, true) }
+        }
+        .Bsf | .Bsr => {
+            let bits = x86_interp.op_bits(ins, 0u8)
+            if is_16_32_64(bits) { (0u8, F_ZF, false) } else { (F_ALL, 0u8, true) }
+        }
+        .Bt | .Bts | .Btr | .Btc => {
+            let bits = x86_interp.op_bits(ins, 0u8)
+            if is_16_32_64(bits) { (0u8, F_CF, false) } else { (F_ALL, 0u8, true) }
+        }
+
+        // Scalar SSE FP arithmetic & compare (MXCSR guard).
+        .Addss | .Subss | .Mulss | .Divss | .Sqrtss
+        | .Addsd | .Subsd | .Mulsd | .Divsd | .Sqrtsd => {
+            if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && x86_interp.xmm16_index(ins.op(0u8).reg).is_some() && validate_xmm_or_mem(ins, 1u8).is_none() {
+                let r = if !mxcsr_checked { F_ALL } else { 0u8 }
+                mxcsr_checked = true
+                (r, 0u8, false)
+            } else {
+                (F_ALL, 0u8, true)
+            }
+        }
+        .Ucomiss | .Comiss | .Ucomisd | .Comisd => {
+            if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && x86_interp.xmm16_index(ins.op(0u8).reg).is_some() && validate_xmm_or_mem(ins, 1u8).is_none() {
+                let r = if !mxcsr_checked { F_ALL } else { 0u8 }
+                mxcsr_checked = true
+                (r, F_ALL, false)
+            } else {
+                (F_ALL, 0u8, true)
+            }
+        }
+
+        // Legacy 128-bit SSE/SSE2 ops with 16-byte alignment guard on memory operands.
+        .Movaps | .Movapd | .Movdqa
+        | .Andps | .Andpd | .Andnps | .Andnpd | .Orps | .Orpd | .Xorps | .Xorpd
+        | .Pand | .Pandn | .Por | .Pxor
+        | .Paddb | .Paddw | .Paddd | .Paddq
+        | .Psubb | .Psubw | .Psubd | .Psubq
+        | .Paddsb | .Paddsw | .Paddusb | .Paddusw
+        | .Psubsb | .Psubsw | .Psubusb | .Psubusw
+        | .Pcmpeqb | .Pcmpeqw | .Pcmpeqd
+        | .Pcmpgtb | .Pcmpgtw | .Pcmpgtd
+        | .Pminub | .Pminsw | .Pmaxub | .Pmaxsw
+        | .Pmullw | .Pshufd | .Shufps
+        | .Punpcklbw | .Punpcklwd | .Punpckldq | .Punpcklqdq
+        | .Punpckhbw | .Punpckhwd | .Punpckhdq | .Punpckhqdq => {
+            (if insn_has_mem_op(ins) { F_ALL } else { 0u8 }, 0u8, false)
+        }
+
+        // Packed FP arithmetic/sqrt (MXCSR + optional align16 guard).
+        .Addps | .Addpd | .Subps | .Subpd | .Mulps | .Mulpd | .Divps | .Divpd
+        | .Sqrtps | .Sqrtpd => {
+            if validate_xmm_rm128(ins).is_ok() {
+                let r = if !mxcsr_checked || insn_has_mem_op(ins) { F_ALL } else { 0u8 }
+                mxcsr_checked = true
+                (r, 0u8, false)
+            } else {
+                (F_ALL, 0u8, true)
+            }
+        }
+        // Packed FP min/max (MXCSR + DAZ guard + optional align16 guard).
+        .Minps | .Minpd | .Maxps | .Maxpd => {
+            if validate_xmm_rm128(ins).is_ok() {
+                let need_daz = opts.hw_fpcr && !mxcsr_no_daz_checked
+                let r = if !mxcsr_checked || need_daz || insn_has_mem_op(ins) { F_ALL } else { 0u8 }
+                mxcsr_checked = true
+                if opts.hw_fpcr {
+                    mxcsr_no_daz_checked = true
+                }
+                (r, 0u8, false)
+            } else {
+                (F_ALL, 0u8, true)
+            }
+        }
+
+        _ => {
+            let jcc = x86_interp.jcc_cond(ins.mnemonic)
+            if !jcc.is_none() {
+                return (cc_reads(jcc), 0u8, true)
+            }
+            let cmov = x86_interp.cmov_cond(ins.mnemonic)
+            if !cmov.is_none() {
+                return (cc_reads(cmov), 0u8, false)
+            }
+            let setc = x86_interp.setcc_cond(ins.mnemonic)
+            if !setc.is_none() {
+                return (cc_reads(setc), 0u8, false)
+            }
+            (F_ALL, 0u8, true)
+        }
+    }
+}
+
+/// Compute `live_in[0..=n]` for `insns` (where `live_in[i]` is the bitmask of
+/// flags live immediately before `insns[i]`, and `live_in[i + 1]` is live
+/// immediately after `insns[i]`). Flags at `limit` (block exit, terminator, or
+/// compile-time stop) start at `exit_live_flags & F_ALL`.
+priv fn compute_block_liveness(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+) -> Vec<u8> {
+    let n = insns.len()
+    let live: Vec<u8> = Vec.with_capacity(n + 1u64)
+    let exit_mask = exit_live_flags & F_ALL
+    for _ in 0u64..(n + 1u64) {
+        live.push(exit_mask)
+    }
+    if n == 0u64 {
+        return live
+    }
+
+    let reads: Vec<u8> = Vec.with_capacity(n)
+    let kills: Vec<u8> = Vec.with_capacity(n)
+    let limit: u64 = 0u64
+    let guest_bytes: u32 = 0u32
+    let expected_rip = insns[0u64].ip
+    let mxcsr_checked = false
+    let mxcsr_no_daz_checked = false
+    let max_n = opts.max_insns.to_u64()
+
+    let last_was_term = false
+    while limit < n && limit < max_n {
+        let ins = insns[limit]
+        let ilen = ins.len.to_u32()
+        if guest_bytes > std.u32.MAX - ilen {
+            live[limit] = F_ALL
+            break
+        }
+        if limit > 0u64 && ins.ip != expected_rip {
+            // Early stop due to non-contiguous IP: all flags live at exit.
+            live[limit] = F_ALL
+            break
+        }
+        let (r, k, is_term) = insn_flag_effects(ins, opts, mut mxcsr_checked, mut mxcsr_no_daz_checked)
+        reads.push(r)
+        kills.push(k)
+        limit += 1u64
+        guest_bytes += ilen
+        let nxt = ins.next_ip()
+        expected_rip = nxt
+        if is_term {
+            last_was_term = true
+            break
+        }
+        if nxt <= ins.ip {
+            live[limit] = F_ALL
+            break
+        }
+    }
+    if limit < n && !last_was_term {
+        // Truncated by `max_insns` (or stop condition) mid-slice: keep exit flags live.
+        live[limit] = F_ALL
+    }
+
+    // If compilation was truncated before the slice ended or stopped at an
+    // unknown/non-terminator op, keep `live[limit]` conservative (`exit_mask`
+    // for terminators / full-slice fallthrough, `F_ALL` for `r == F_ALL && k == 0`
+    // which already forces `live[limit - 1] = F_ALL`).
+    let idx = limit
+    while idx > 0u64 {
+        idx -= 1u64
+        let after = live[idx + 1u64]
+        live[idx] = clear_f(after, kills[idx]) | reads[idx]
+    }
+    live
+}
+
+// ---------------------------------------------------------------------------
+// Flag materialization & live condition evaluation (never clobbers `NZCV`)
+// ---------------------------------------------------------------------------
+
+/// Materialize single flag `f` (in `F_NZCV`) from live ARM64 `NZCV` (under `src`)
+/// into `dst` as strictly `0` or `1`. Does NOT clobber `NZCV`.
+priv fn emit_host_flag(mut a: a64_encode.Asm, src: FlagSrc, f: u8, dst: u32) {
+    match f {
+        1u8 => match src {
+            .Sub => a.cset(dst, a64_encode.LO)
+            .Add => a.cset(dst, a64_encode.HS)
+            .Fcmp => a.cset(dst, a64_encode.LT)
+            _ => a.movz(false, dst, 0u32, 0u32)
+        }
+        4u8 => match src {
+            .Fcmp => {
+                // After `fcmp`, `Z` and `V` are mutually exclusive; `ZF = Z | V`.
+                a.cset(dst, a64_encode.EQ)
+                a.csinc(false, dst, dst, dst, a64_encode.VC)
+            }
+            _ => a.cset(dst, a64_encode.EQ)
+        }
+        8u8 => match src {
+            .Fcmp => a.movz(false, dst, 0u32, 0u32)
+            _ => a.cset(dst, a64_encode.MI)
+        }
+        _ => match src {
+            .Logic | .Fcmp => a.movz(false, dst, 0u32, 0u32)
+            _ => a.cset(dst, a64_encode.VS)
+        }
+    }
+}
+
+/// Flush every flag in `need & fs.host & !fs.mem` from `NZCV` to `[R_CPU + O_*]`,
+/// returning the updated `FlagState`. Clobbers only `R_TMP`; preserves `NZCV`
+/// and all other GPRs (`R_T0..R_T5`, `R_ADDR`, `R_TMP2`, `R_TMP3`).
+priv fn emit_flush_flag_state_to_cpu(
+    mut a: a64_encode.Asm,
+    fs: FlagState,
+    need: u8,
+) -> FlagState {
+    let cur = fs
+    let todo = need & cur.host & clear_f(F_ALL, cur.mem)
+    if todo == 0u8 || cur.src == .None {
+        return cur
+    }
+    if (todo & F_PF) != 0u8 && cur.src == .Fcmp {
+        // `PF = VS`, so `pfv = VC` (`0` = even popcount -> PF=1, `1` = odd -> PF=0).
+        a.cset(R_TMP, a64_encode.VC)
+        a.str(8u32, R_TMP, R_CPU, O_PFV)
+        cur.mem = cur.mem | F_PF
+    }
+    let nzcv_todo = todo & F_NZCV
+    for f in [F_CF, F_ZF, F_SF, F_OF] {
+        if (nzcv_todo & f) != 0u8 {
+            if f == F_CF && cur.src == .IncDec {
+                continue
+            }
+            let is_const_zero = (cur.src == .Logic && (f == F_CF || f == F_OF))
+                || (cur.src == .Fcmp && (f == F_SF || f == F_OF))
+            if is_const_zero {
+                a.str(8u32, R_ZR, R_CPU, flag_off(f))
+            } else {
+                emit_host_flag(mut a, cur.src, f, R_TMP)
+                a.str(8u32, R_TMP, R_CPU, flag_off(f))
+            }
+            cur.mem = cur.mem | f
+        }
+    }
+    cur
+}
+
+/// Flush any live flags in `need` held exclusively in `NZCV` into `[R_CPU + O_*]`.
+/// Preserves `NZCV` and `R_T0..R_T5`; clobbers only `R_TMP`.
+priv fn flush_flags(mut em: Emitter, need: u8) {
+    em.flags = emit_flush_flag_state_to_cpu(mut em.a, em.flags, need)
+}
+
+/// Flush `need` and mark `NZCV` no longer holding any tracked x86-64 flags.
+priv fn flush_and_clobber_nzcv(mut em: Emitter, need: u8) {
+    flush_flags(mut em, need)
+    em.flags.src = .None
+    em.flags.host = 0u8
+}
+
+/// Compute `PF` (`even = true`) or `!PF` (`even = false`) as strictly `0`/`1`
+/// by XOR-folding `Cpu.pfv`. Preserves `NZCV`; clobbers `R_TMP` (must not alias `dst`).
+priv fn emit_eval_parity(mut em: Emitter, dst: u32, even: bool) {
+    em.a.ldr(8u32, dst, R_CPU, O_PFV)
+    em.a.logic_rr(false, 2u32, dst, dst, dst, 1u32, 4u32)
+    em.a.logic_rr(false, 2u32, dst, dst, dst, 1u32, 2u32)
+    em.a.logic_rr(false, 2u32, dst, dst, dst, 1u32, 1u32)
+    if even {
+        emit_logic_imm(mut em, false, 2u32, dst, dst, 1u64, R_TMP)
+    }
+    em.a.ubfx(dst, dst, 0u32, 1u32)
+}
+
+/// Load a single flag `f` as strictly `0`/`1` into `dst` (from live `NZCV` when
+/// available, otherwise from `[R_CPU + O_*]`). Preserves `NZCV`.
+priv fn emit_flag_to_reg(mut em: Emitter, f: u8, dst: u32) {
+    if f == F_PF {
+        if em.flags.src == .Fcmp && (em.flags.host & F_PF) != 0u8 {
+            em.a.cset(dst, a64_encode.VS)
+        } else {
+            emit_eval_parity(mut em, dst, true)
+        }
+    } else if (em.flags.host & f) != 0u8 && !(f == F_CF && em.flags.src == .IncDec) {
+        emit_host_flag(mut em.a, em.flags.src, f, dst)
+    } else {
+        em.a.ldr(8u32, dst, R_CPU, flag_off(f))
+    }
+}
+
+priv fn sub_cond_code(cc: x86_ir.CondCode) -> u32 {
+    match cc {
+        .O => a64_encode.VS
+        .NO => a64_encode.VC
+        .B => a64_encode.LO
+        .AE => a64_encode.HS
+        .E => a64_encode.EQ
+        .NE => a64_encode.NE
+        .BE => a64_encode.LS
+        .A => a64_encode.HI
+        .S => a64_encode.MI
+        .NS => a64_encode.PL
+        .L => a64_encode.LT
+        .GE => a64_encode.GE
+        .LE => a64_encode.LE
+        _ => a64_encode.GT
+    }
+}
+
+/// Evaluate `cc` directly against live `NZCV` when possible, falling back to
+/// synthesizing a strict `0`/`1` boolean in `dst` (clobbering `R_TMP`, never
+/// clobbering `NZCV`). Caller must not pass `R_TMP` as `dst`.
+priv fn eval_cond_live(mut em: Emitter, cc: x86_ir.CondCode, dst: u32) -> EvalCond {
+    if cc == .None {
+        return .Const(false)
+    }
+    let need = cc_reads(cc)
+    let all_in_host = (need & clear_f(F_ALL, em.flags.host)) == 0u8
+
+    if all_in_host && em.flags.src == .Fcmp {
+        match cc {
+            .O | .S | .L => return .Const(false)
+            .NO | .NS | .GE => return .Const(true)
+            .B => return .Host(a64_encode.LT)
+            .AE => return .Host(a64_encode.GE)
+            .BE => return .Host(a64_encode.LE)
+            .A => return .Host(a64_encode.GT)
+            .P => return .Host(a64_encode.VS)
+            .NP => return .Host(a64_encode.VC)
+            .E | .LE => {
+                emit_host_flag(mut em.a, .Fcmp, F_ZF, dst)
+                return .Reg { reg: dst, inv: false }
+            }
+            .NE | .G => {
+                emit_host_flag(mut em.a, .Fcmp, F_ZF, dst)
+                return .Reg { reg: dst, inv: true }
+            }
+            _ => {}
+        }
+    }
+
+    if all_in_host && (need & F_PF) == 0u8 {
+        match em.flags.src {
+            .Sub => return .Host(sub_cond_code(cc))
+            .Logic => match cc {
+                .O | .B => return .Const(false)
+                .NO | .AE => return .Const(true)
+                .BE => return .Host(a64_encode.EQ)
+                .A => return .Host(a64_encode.NE)
+                .L => return .Host(a64_encode.MI)
+                .GE => return .Host(a64_encode.PL)
+                // ARM64 `ANDS` clears both `C` and `V` to 0, so `LE`/`GT` match `Z|N` / `!(Z|N)`.
+                _ => return .Host(sub_cond_code(cc))
+            }
+            .Add => match cc {
+                .B => return .Host(a64_encode.HS)
+                .AE => return .Host(a64_encode.LO)
+                .BE | .A => {} // `C | Z` has no single ARM64 condition; combine below.
+                _ => return .Host(sub_cond_code(cc))
+            }
+            .IncDec => match cc {
+                .B | .AE | .BE | .A => {} // `CF` is not in `NZCV`.
+                _ => return .Host(sub_cond_code(cc))
+            }
+            .None | .Fcmp => {}
+        }
+    }
+
+    // Fallback: assemble a strict 0/1 boolean in `dst` without touching `NZCV`.
+    match cc {
+        .O => {
+            emit_flag_to_reg(mut em, F_OF, dst)
+            .Reg { reg: dst, inv: false }
+        }
+        .NO => {
+            emit_flag_to_reg(mut em, F_OF, dst)
+            .Reg { reg: dst, inv: true }
+        }
+        .B => {
+            emit_flag_to_reg(mut em, F_CF, dst)
+            .Reg { reg: dst, inv: false }
+        }
+        .AE => {
+            emit_flag_to_reg(mut em, F_CF, dst)
+            .Reg { reg: dst, inv: true }
+        }
+        .E => {
+            emit_flag_to_reg(mut em, F_ZF, dst)
+            .Reg { reg: dst, inv: false }
+        }
+        .NE => {
+            emit_flag_to_reg(mut em, F_ZF, dst)
+            .Reg { reg: dst, inv: true }
+        }
+        .BE | .A => {
+            emit_flag_to_reg(mut em, F_CF, dst)
+            emit_flag_to_reg(mut em, F_ZF, R_TMP)
+            em.a.logic_rr(false, 1u32, dst, dst, R_TMP, 0u32, 0u32)
+            .Reg { reg: dst, inv: cc == .A }
+        }
+        .S => {
+            emit_flag_to_reg(mut em, F_SF, dst)
+            .Reg { reg: dst, inv: false }
+        }
+        .NS => {
+            emit_flag_to_reg(mut em, F_SF, dst)
+            .Reg { reg: dst, inv: true }
+        }
+        .P => {
+            emit_flag_to_reg(mut em, F_PF, dst)
+            .Reg { reg: dst, inv: false }
+        }
+        .NP => {
+            emit_flag_to_reg(mut em, F_PF, dst)
+            .Reg { reg: dst, inv: true }
+        }
+        .L | .GE => {
+            emit_flag_to_reg(mut em, F_SF, dst)
+            emit_flag_to_reg(mut em, F_OF, R_TMP)
+            em.a.logic_rr(false, 2u32, dst, dst, R_TMP, 0u32, 0u32)
+            .Reg { reg: dst, inv: cc == .GE }
+        }
+        .LE | .G => {
+            emit_flag_to_reg(mut em, F_SF, dst)
+            emit_flag_to_reg(mut em, F_OF, R_TMP)
+            em.a.logic_rr(false, 2u32, dst, dst, R_TMP, 0u32, 0u32)
+            emit_flag_to_reg(mut em, F_ZF, R_TMP)
+            em.a.logic_rr(false, 1u32, dst, dst, R_TMP, 0u32, 0u32)
+            .Reg { reg: dst, inv: cc == .G }
+        }
+        .None => .Const(false)
+    }
+}
+
+/// Update `em.flags` after a `subs`/`adds`/`adcs`/`sbcs` that left exact `NZCV`
+/// for `add`/`sub`/`inc`/`dec`/`neg` (`res_reg` holds the result low byte).
+/// Stores `O_PFV` immediately iff `F_PF` is in `live_out`.
+priv fn record_add_sub_flags(
+    mut em: Emitter,
+    src: FlagSrc,
+    res_reg: u32,
+    preserve_cf_mem: bool,
+    live_out: u8,
+) {
+    let mem: u8 = if preserve_cf_mem { em.flags.mem & F_CF } else { 0u8 }
+    if (live_out & F_PF) != 0u8 {
+        em.a.str(8u32, res_reg, R_CPU, O_PFV)
+        mem = mem | F_PF
+    }
+    let host: u8 = if src == .IncDec { F_ZF | F_SF | F_OF } else { F_NZCV }
+    em.flags = FlagState { src, host, mem }
+}
+
+/// Emit `SZP` testing for `res_reg` at width `bits` (`8/16/32/64`) and record
+/// `ZF`/`SF` live in `NZCV` (with `host = F_ZF | F_SF`, preserving `mem_cf_of`
+/// already written to `[R_CPU + O_CF/O_OF]`), storing `O_PFV` iff `F_PF` is live.
+priv fn emit_set_szp_live(
+    mut em: Emitter,
+    res_reg: u32,
+    bits: u32,
+    mem_cf_of: u8,
+    live_out: u8,
+) {
+    let mem = mem_cf_of
+    if (live_out & F_PF) != 0u8 {
+        em.a.str(8u32, res_reg, R_CPU, O_PFV)
+        mem = mem | F_PF
+    }
+    if (live_out & (F_ZF | F_SF)) != 0u8 {
+        emit_tst_width(mut em, res_reg, bits)
+        em.flags = FlagState { src: .Logic, host: F_ZF | F_SF, mem }
+    } else {
+        em.flags = FlagState { src: .None, host: 0u8, mem }
+    }
+}
+
+/// Eagerly store the `live_out` subset of `ZF`/`SF`/`PF` from `res_reg` into
+/// `[R_CPU + O_*]` (used inside dynamic-count shift branches that join with a
+/// `count == 0` bypass path).
+priv fn emit_store_szp_eager(mut em: Emitter, res_reg: u32, bits: u32, live_out: u8) {
+    if (live_out & (F_ZF | F_SF)) != 0u8 {
+        emit_tst_width(mut em, res_reg, bits)
+        if (live_out & F_ZF) != 0u8 {
+            em.a.cset(R_TMP, a64_encode.EQ)
+            em.a.str(8u32, R_TMP, R_CPU, O_ZF)
+        }
+        if (live_out & F_SF) != 0u8 {
+            em.a.cset(R_TMP, a64_encode.MI)
+            em.a.str(8u32, R_TMP, R_CPU, O_SF)
+        }
+    }
+    if (live_out & F_PF) != 0u8 {
+        em.a.str(8u32, res_reg, R_CPU, O_PFV)
+    }
+}
+
+priv fn emit_tst_width(mut em: Emitter, res_reg: u32, bits: u32) {
+    if bits == 8u32 {
+        em.a.lsl_i(false, R_TMP, res_reg, 24u32)
+        em.a.logic_rr(false, 3u32, R_ZR, R_TMP, R_TMP, 0u32, 0u32)
+    } else if bits == 16u32 {
+        em.a.lsl_i(false, R_TMP, res_reg, 16u32)
+        em.a.logic_rr(false, 3u32, R_ZR, R_TMP, R_TMP, 0u32, 0u32)
+    } else {
+        em.a.logic_rr(bits == 64u32, 3u32, R_ZR, res_reg, res_reg, 0u32, 0u32)
+    }
+}
+
+/// Record logical flags (`CF = 0`, `OF = 0`, `ZF`/`SF` live in `NZCV`, `PFV`
+/// stored iff `F_PF` live) for `res_reg` at width `bits` after an op that did
+/// not already set `NZCV`.
+priv fn emit_set_logic_flags_live(mut em: Emitter, res_reg: u32, bits: u32, live_out: u8) {
+    if live_out == 0u8 {
+        em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
+        return
+    }
+    if (live_out & (F_ZF | F_SF)) == 0u8 {
+        let mem: u8 = 0u8
+        if (live_out & F_CF) != 0u8 {
+            em.a.str(8u32, R_ZR, R_CPU, O_CF)
+            mem = mem | F_CF
+        }
+        if (live_out & F_OF) != 0u8 {
+            em.a.str(8u32, R_ZR, R_CPU, O_OF)
+            mem = mem | F_OF
+        }
+        if (live_out & F_PF) != 0u8 {
+            em.a.str(8u32, res_reg, R_CPU, O_PFV)
+            mem = mem | F_PF
+        }
+        em.flags = FlagState { src: .None, host: 0u8, mem }
+        return
+    }
+    emit_tst_width(mut em, res_reg, bits)
+    let mem: u8 = 0u8
+    if (live_out & F_PF) != 0u8 {
+        em.a.str(8u32, res_reg, R_CPU, O_PFV)
+        mem = F_PF
+    }
+    em.flags = FlagState { src: .Logic, host: F_NZCV, mem }
+}

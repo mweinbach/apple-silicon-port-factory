@@ -448,53 +448,27 @@ priv fn is_ic_cf_mnemonic(ins: x86_ir.DecodedInsn) -> bool {
     }
 }
 
-priv fn validate_indirect_target(ins: x86_ir.DecodedInsn, index: u8) -> Option<x86_jit.BailoutReason> {
-    let op = ins.op(index)
-    match op.kind {
-        .Reg => if op.reg.is_gpr() && op.reg.bit_width() == 64u16 {
-            .None
-        } else {
-            .Some(.UnsupportedBranchTarget)
-        }
-        .Mem => {
-            let bits = x86_interp.op_bits(ins, index)
-            if bits != 64u32 {
-                return .Some(.UnsupportedWidth { bits })
-            }
-            validate_mem(ins, op.mem)
-        }
-        _ => .Some(.UnsupportedBranchTarget)
-    }
-}
-
-priv fn emit_push_return_rip(mut em: ExtEmitter, ret_rip: u64) {
-    emit_load_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
-    em.asm.addsub_ri(.W64, .Sub, .No, R_ADDR, R_ADDR, 8u32, .Lsl0)
-    em.asm.mov_imm(true, R_T1, ret_rip)
-    emit_store_mem_tso(mut em, R_ADDR, 64u32, R_T1, em.opts.tso && em.opts.stack_tso)
-    emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
-}
-
-priv fn emit_record_ic_miss(mut em: ExtEmitter, site: IcSite) {
-    em.asm.mov_imm(true, R_TMP, site.id.to_u64() + 1u64)
-    em.asm.str(64u32, R_TMP, R_CPU, O_CTX_ENTRY)
+priv fn emit_record_ic_miss(mut em: x86_jit.Emitter, site: IcSite) {
+    em.a.mov_imm(true, R_TMP, site.id.to_u64() + 1u64)
+    em.a.str(64u32, R_TMP, R_CPU, O_CTX_ENTRY)
 }
 
 priv fn emit_optional_ic_dispatch(
-    mut em: ExtEmitter,
+    mut em: x86_jit.Emitter,
+    mut ic_sites: Vec<IcSiteDesc>,
     kind: IcSiteKind,
     insn_rip: u64,
     ic_site: Option<IcSite>,
     record_miss_site: bool,
 ) {
     if ic_site is .Some(site) {
-        let word_off = em.asm.pos()
-        emit_ic_probe(mut em.asm, site)
+        let word_off = em.a.pos()
+        emit_ic_probe(mut em.a, site)
         if record_miss_site {
             emit_record_ic_miss(mut em, site)
         }
-        if !em.asm.overflow() && word_off <= std.u32.MAX.to_u64() {
-            em.ic_sites.push(IcSiteDesc {
+        if !em.a.overflow() && word_off <= std.u32.MAX.to_u64() {
+            ic_sites.push(IcSiteDesc {
                 site_id: site.id
                 kind
                 insn_rip
@@ -506,7 +480,8 @@ priv fn emit_optional_ic_dispatch(
 }
 
 priv fn try_lower_ic_cf(
-    mut em: ExtEmitter,
+    mut em: x86_jit.Emitter,
+    mut ic_sites: Vec<IcSiteDesc>,
     ins: x86_ir.DecodedInsn,
     done_count: u32,
     ic_site: Option<IcSite>,
@@ -515,32 +490,24 @@ priv fn try_lower_ic_cf(
 ) -> Option<ExtLowerStep> {
     match ins.mnemonic {
         .Jmp => {
-            if ins.op_count != 1u8 {
-                return .Some(.Bailout(.UnsupportedBranchTarget))
-            }
             let k = ins.op(0u8).kind
             if k != .Reg && k != .Mem {
                 return .None
             }
-            if validate_indirect_target(ins, 0u8) is .Some(r) {
+            if em.validate_and_load_indirect_target(ins) is .Some(r) {
                 return .Some(.Bailout(r))
             }
-            emit_read_int_op(mut em, ins, 0u8, 64u32, R_T0)
-            emit_sub_budget(mut em, done_count + 1u32)
-            emit_optional_ic_dispatch(mut em, .IndirectJmp, ins.ip, ic_site, record_miss_site)
-            emit_dynamic_exit(mut em, .IndirectBranch)
+            // Flush live `NZCV` before `emit_ic_probe` (`cmp`) clobbers flags.
+            em.flush_and_reset_flags(x86_jit.FLAG_ALL)
+            em.sub_budget(done_count + 1u32)
+            emit_optional_ic_dispatch(mut em, mut ic_sites, .IndirectJmp, ins.ip, ic_site, record_miss_site)
+            em.dynamic_exit(.IndirectBranch)
             .Some(.Terminated { exit_reason: .IndirectBranch, next_rip: 0u64, branch_target: 0u64 })
         }
         .Call => {
-            if ins.op_count != 1u8 {
-                return .Some(.Bailout(.UnsupportedBranchTarget))
-            }
             let k = ins.op(0u8).kind
             if k != .Reg && k != .Mem {
                 return .None
-            }
-            if validate_indirect_target(ins, 0u8) is .Some(r) {
-                return .Some(.Bailout(r))
             }
             let ret_rip = ins.next_ip()
             if guard_indirect_call {
@@ -548,11 +515,14 @@ priv fn try_lower_ic_cf(
                     return .Some(.Bailout(.UnsupportedBranchTarget))
                 }
                 // Resolve target before probing or touching `RSP` (`call [rsp+disp]`).
-                emit_read_int_op(mut em, ins, 0u8, 64u32, R_T0)
-                let word_off = em.asm.pos()
-                let hit_jumps = emit_ic_probe_impl(mut em.asm, site, false)
-                if !em.asm.overflow() && word_off <= std.u32.MAX.to_u64() {
-                    em.ic_sites.push(IcSiteDesc {
+                if em.validate_and_load_indirect_target(ins) is .Some(r) {
+                    return .Some(.Bailout(r))
+                }
+                em.flush_and_reset_flags(x86_jit.FLAG_ALL)
+                let word_off = em.a.pos()
+                let hit_jumps = emit_ic_probe_impl(mut em.a, site, false)
+                if !em.a.overflow() && word_off <= std.u32.MAX.to_u64() {
+                    ic_sites.push(IcSiteDesc {
                         site_id: site.id
                         kind: .IndirectCall
                         insn_rip: ins.ip
@@ -565,36 +535,45 @@ priv fn try_lower_ic_cf(
                 if record_miss_site {
                     emit_record_ic_miss(mut em, site)
                 }
-                emit_sub_budget(mut em, done_count)
-                em.asm.mov_imm(true, R_TMP, ins.ip)
-                em.asm.str(64u32, R_TMP, R_CPU, O_RIP)
-                em.asm.str(64u32, R_BUDGET, R_CPU, O_BUDGET)
-                em.asm.movz(false, R_T1, x86_jit.BlockExitReason.Bailout.to_u64().to_u32(), 0u32)
-                em.asm.str(64u32, R_T1, R_CPU, O_TARGET)
-                em.asm.movn(true, R_T0, 0u32, 0u32) // EXIT_BAILOUT
-                em.asm.ldp_post(R_BUDGET, R_CPU, R_SP, 16i32)
-                em.asm.ret()
+                em.sub_budget(done_count)
+                em.a.mov_imm(true, R_TMP, ins.ip)
+                em.a.str(64u32, R_TMP, R_CPU, O_RIP)
+                em.a.str(64u32, R_BUDGET, R_CPU, O_BUDGET)
+                em.a.movz(false, R_T1, x86_jit.BlockExitReason.Bailout.to_u64().to_u32(), 0u32)
+                em.a.str(64u32, R_T1, R_CPU, O_TARGET)
+                em.a.movn(true, R_T0, 0u32, 0u32) // EXIT_BAILOUT
+                em.a.ldp_post(R_BUDGET, R_CPU, R_SP, 16i32)
+                em.a.ret()
 
                 // Hit: `R_T3` holds a verified non-host target block's `chain_entry_addr()`.
                 // `emit_push_return_rip` and `emit_sub_budget` both preserve `R_T3`.
-                let hit_pos = em.asm.pos()
+                let hit_pos = em.a.pos()
                 for hj in hit_jumps {
-                    em.asm.patch(hj, hit_pos)
+                    em.a.patch(hj, hit_pos)
                 }
-                emit_push_return_rip(mut em, ret_rip)
-                emit_sub_budget(mut em, done_count + 1u32)
-                em.asm.br(R_T3)
+                em.push_return_rip(ret_rip)
+                em.sub_budget(done_count + 1u32)
+                em.a.br(R_T3)
                 return .Some(.Terminated { exit_reason: .Call, next_rip: ret_rip, branch_target: 0u64 })
             }
             // Resolve target before pushing return RIP (`call [rsp+disp]`).
-            emit_read_int_op(mut em, ins, 0u8, 64u32, R_T0)
-            emit_push_return_rip(mut em, ret_rip)
-            emit_sub_budget(mut em, done_count + 1u32)
-            emit_optional_ic_dispatch(mut em, .IndirectCall, ins.ip, ic_site, record_miss_site)
-            emit_dynamic_exit(mut em, .Call)
+            if em.validate_and_load_indirect_target(ins) is .Some(r) {
+                return .Some(.Bailout(r))
+            }
+            em.push_return_rip(ret_rip)
+            em.flush_and_reset_flags(x86_jit.FLAG_ALL)
+            em.sub_budget(done_count + 1u32)
+            emit_optional_ic_dispatch(mut em, mut ic_sites, .IndirectCall, ins.ip, ic_site, record_miss_site)
+            em.dynamic_exit(.Call)
             .Some(.Terminated { exit_reason: .Call, next_rip: ret_rip, branch_target: 0u64 })
         }
         .Ret => {
+            if em.check_common(ins) is .Some(r) {
+                return .Some(.Bailout(r))
+            }
+            if ins.is_lock() {
+                return .Some(.Bailout(.UnsupportedPrefix { flags: x86_ir.InsnFlags.LOCK }))
+            }
             let imm: u64 = 0u64
             if ins.op_count == 1u8 {
                 let op0 = ins.op(0u8)
@@ -605,13 +584,11 @@ priv fn try_lower_ic_cf(
             } else if ins.op_count != 0u8 {
                 return .Some(.Bailout(.UnsupportedOperand))
             }
-            emit_load_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
-            emit_load_mem_tso(mut em, R_ADDR, 64u32, R_T0, em.opts.tso && em.opts.stack_tso)
-            em.asm.add_imm(true, R_T1, R_ADDR, 8i64 + imm.to_i64())
-            emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_T1)
-            emit_sub_budget(mut em, done_count + 1u32)
-            emit_optional_ic_dispatch(mut em, .Ret, ins.ip, ic_site, record_miss_site)
-            emit_dynamic_exit(mut em, .Ret)
+            em.ret_pop(imm)
+            em.flush_and_reset_flags(x86_jit.FLAG_ALL)
+            em.sub_budget(done_count + 1u32)
+            emit_optional_ic_dispatch(mut em, mut ic_sites, .Ret, ins.ip, ic_site, record_miss_site)
+            em.dynamic_exit(.Ret)
             .Some(.Terminated { exit_reason: .Ret, next_rip: 0u64, branch_target: 0u64 })
         }
         _ => .None

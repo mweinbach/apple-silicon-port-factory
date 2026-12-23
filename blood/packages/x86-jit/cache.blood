@@ -843,7 +843,7 @@ pub fn compile_from_guest_into_cache(
 
 /// Execute a committed block starting at `host_addr` against `cpu`, using the
 /// caller-supplied 16-byte-aligned `cpu_buf_addr` (`>= x86_cpu.CPU_SIZE_BYTES`)
-/// and signed instruction budget `budget` via `port_guest_mem.call_fenced`.
+/// and signed instruction budget `budget` via `port_guest_mem.call_jit`.
 pub fn exec_block_with_buf(
     host_addr: u64,
     cpu_buf_addr: u64,
@@ -861,14 +861,11 @@ pub fn exec_block_with_buf(
     } catch {
         e => fail map_exec_err(e)
     }
-    let frame = port_guest_mem.CallFrame.zero()
-    frame.gpr[0u64] = cpu_buf_addr
-    try {
-        port_guest_mem.call_fenced(host_addr, mut frame)?
+    let raw_x0 = try {
+        port_guest_mem.call_jit(host_addr, cpu_buf_addr)?
     } catch {
         e => fail map_mem_err(e)
     }
-    let raw_x0 = frame.gpr[0u64]
     cpu = try {
         x86_exec.read_cpu_raw(cpu_buf_addr)?
     } catch {
@@ -893,10 +890,13 @@ pub fn exec_block_with_buf(
 }
 
 /// Execute a committed block starting at `host_addr` directly against a `Cpu`
-/// image already resident in `cpu_buf_addr` (`>= x86_cpu.CPU_SIZE_BYTES`),
-/// reusing `frame` and syncing only the 4 JIT-control words (`budget`, `target`,
-/// `ic_table`, `ctx_entry`) and `rip` instead of marshaling the full 912-byte
-/// `Cpu` struct. Returns `(result, missed_ic)`.
+/// image already resident in `cpu_buf_addr` (`>= x86_cpu.CPU_SIZE_BYTES`) via
+/// `port_guest_mem.call_jit` (3-instruction zero-frame tail branch; `frame` is
+/// retained for signature compatibility and receives `raw_x0` in `frame.gpr[0]`).
+/// Coalesces the contiguous `(budget, target)` pair with `wr_u128`/`rd_u128`,
+/// skips reading `OFF_RIP` when `raw_x0 != EXIT_BAILOUT` (normal epilogue
+/// returns `cpu.rip` in `x0`), and skips reading `OFF_CTX_ENTRY` on non-indirect,
+/// non-bailout exits (`Fallthrough`/`DirectBranch`/`CondBranch`).
 pub fn exec_block_in_place(
     host_addr: u64,
     cpu_buf_addr: u64,
@@ -911,21 +911,30 @@ pub fn exec_block_in_place(
         fail map_exec_err(.NullAddress)
     }
     let clamped = if budget > MAX_JIT_BUDGET { MAX_JIT_BUDGET } else { budget }
-    port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_BUDGET, clamped)
-    port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_TARGET, 0u64)
+    // `OFF_BUDGET` (`0x2A0`) and `OFF_TARGET` (`0x2A8`) are contiguous in `JitScratch`.
+    port_guest_mem.GuestMemSys.wr_u128(cpu_buf_addr + x86_cpu.OFF_BUDGET, clamped, 0u64)
     port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_IC_TABLE, ic_table)
     port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_CTX_ENTRY, 0u64)
-    frame.gpr[0u64] = cpu_buf_addr
-    try {
-        port_guest_mem.call_fenced(host_addr, mut frame)?
+    let raw_x0 = try {
+        port_guest_mem.call_jit(host_addr, cpu_buf_addr)?
     } catch {
         e => fail map_mem_err(e)
     }
-    let raw_x0 = frame.gpr[0u64]
-    let next_rip = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_RIP)
-    let raw_target = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_TARGET)
-    let after = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_BUDGET).cast_signed()
-    let missed_ic = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_CTX_ENTRY)
+    frame.gpr[0u64] = raw_x0
+    let after_raw: u64 = 0u64
+    let raw_target: u64 = 0u64
+    port_guest_mem.GuestMemSys.rd_u128(cpu_buf_addr + x86_cpu.OFF_BUDGET, mut after_raw, mut raw_target)
+    let next_rip = if raw_x0 == EXIT_BAILOUT {
+        port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_RIP)
+    } else {
+        raw_x0
+    }
+    let missed_ic = if raw_target >= 3u64 {
+        port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_CTX_ENTRY)
+    } else {
+        0u64
+    }
+    let after = after_raw.cast_signed()
     let reason = BlockExitReason.from_u64(raw_target) ?? .Bailout
     let executed = if after >= 0i64 && after.cast_unsigned() <= clamped {
         clamped - after.cast_unsigned()
@@ -975,7 +984,7 @@ pub struct JitRunResult {
     pub stop: x86_interp.InterpStop
     /// Total guest instructions executed (`jit_insns + interp_insns`).
     pub steps: u64
-    /// Number of JIT block invocations entered via `call_fenced`.
+    /// Number of JIT block invocations entered via `call_jit`.
     pub blocks_entered: u64
     /// Guest instructions executed inside compiled ARM64 code.
     pub jit_insns: u64

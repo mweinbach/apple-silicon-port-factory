@@ -41,8 +41,6 @@ priv fn try_lower_sse(
             }
             .Some(lower_mov_scalar(mut em, ins, true))
         }
-        .Movaps | .Movapd | .Movdqa => .Some(lower_mov_128(mut em, ins, true, done_count))
-        .Movups | .Movupd | .Movdqu => .Some(lower_mov_128(mut em, ins, false, done_count))
         .Movd => .Some(lower_movdq(mut em, ins, false))
         .Movq => .Some(lower_movdq(mut em, ins, true))
         .Addss => .Some(lower_scalar_arith(mut em, ins, 0u8, false, done_count))
@@ -55,9 +53,6 @@ priv fn try_lower_sse(
         .Divsd => .Some(lower_scalar_arith(mut em, ins, 3u8, true, done_count))
         .Sqrtss => .Some(lower_scalar_sqrt(mut em, ins, false, done_count))
         .Sqrtsd => .Some(lower_scalar_sqrt(mut em, ins, true, done_count))
-        .Xorps | .Xorpd | .Pxor => .Some(lower_bitwise_128(mut em, ins, 0u8, done_count))
-        .Andps | .Andpd => .Some(lower_bitwise_128(mut em, ins, 1u8, done_count))
-        .Orps | .Orpd => .Some(lower_bitwise_128(mut em, ins, 2u8, done_count))
         .Ucomiss | .Comiss => .Some(lower_ucomi(mut em, ins, false, done_count))
         .Ucomisd | .Comisd => .Some(lower_ucomi(mut em, ins, true, done_count))
         _ => .None
@@ -132,51 +127,6 @@ priv fn lower_mov_scalar(mut em: Emitter, ins: x86_ir.DecodedInsn, is_sd: bool) 
     }
 }
 
-priv fn lower_mov_128(
-    mut em: Emitter,
-    ins: x86_ir.DecodedInsn,
-    require_align16: bool,
-    done_count: u32,
-) -> LowerStep {
-    if ins.op_count != 2u8 {
-        return .Bailout(.UnsupportedOperand)
-    }
-    if validate_xmm_or_mem(ins, 0u8) is .Some(r) {
-        return .Bailout(r)
-    }
-    if validate_xmm_or_mem(ins, 1u8) is .Some(r) {
-        return .Bailout(r)
-    }
-    let op0 = ins.op(0u8)
-    let op1 = ins.op(1u8)
-    if op0.kind == .Mem && op1.kind == .Mem {
-        return .Bailout(.UnsupportedOperand)
-    }
-    if op0.kind == .Reg {
-        let .Some(d) = x86_interp.xmm16_index(op0.reg) else {
-            return .Bailout(.UnsupportedOperand)
-        }
-        if op1.kind == .Reg {
-            let .Some(s) = x86_interp.xmm16_index(op1.reg) else {
-                return .Bailout(.UnsupportedOperand)
-            }
-            em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(s))
-            em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
-        } else {
-            emit_load_mem128_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), V_T0, require_align16, ins.ip, done_count)
-            em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
-        }
-        .Continue
-    } else {
-        let .Some(s) = x86_interp.xmm16_index(op1.reg) else {
-            return .Bailout(.UnsupportedOperand)
-        }
-        em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(s))
-        emit_store_mem128_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), V_T0, require_align16, ins.ip, done_count)
-        .Continue
-    }
-}
-
 priv fn lower_movdq(mut em: Emitter, ins: x86_ir.DecodedInsn, is_64: bool) -> LowerStep {
     if ins.op_count != 2u8 {
         return .Bailout(.UnsupportedOperand)
@@ -243,48 +193,6 @@ priv fn lower_movdq(mut em: Emitter, ins: x86_ir.DecodedInsn, is_64: bool) -> Lo
 }
 
 // ---------------------------------------------------------------------------
-// 128-bit bitwise (`xorps`/`xorpd`/`pxor`, `andps`/`andpd`, `orps`/`orpd`)
-// ---------------------------------------------------------------------------
-
-priv fn lower_bitwise_128(
-    mut em: Emitter,
-    ins: x86_ir.DecodedInsn,
-    kind: u8,
-    done_count: u32,
-) -> LowerStep {
-    if ins.op_count != 2u8 {
-        return .Bailout(.UnsupportedOperand)
-    }
-    let op0 = ins.op(0u8)
-    if op0.kind != .Reg {
-        return .Bailout(.UnsupportedOperand)
-    }
-    let .Some(d) = x86_interp.xmm16_index(op0.reg) else {
-        return .Bailout(.UnsupportedOperand)
-    }
-    if validate_xmm_or_mem(ins, 1u8) is .Some(r) {
-        return .Bailout(r)
-    }
-    let op1 = ins.op(1u8)
-    if op1.kind == .Reg {
-        let .Some(s) = x86_interp.xmm16_index(op1.reg) else {
-            return .Bailout(.UnsupportedOperand)
-        }
-        em.a.ldr_v(128u32, V_T1, R_CPU, xmm_off(s))
-    } else {
-        emit_load_mem128_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), V_T1, true, ins.ip, done_count)
-    }
-    em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(d))
-    match kind {
-        0u8 => em.a.v_eor(V_T0, V_T0, V_T1)
-        1u8 => em.a.v_and(V_T0, V_T0, V_T1)
-        _ => em.a.v_orr(V_T0, V_T0, V_T1)
-    }
-    em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
-    .Continue
-}
-
-// ---------------------------------------------------------------------------
 // Scalar FP arithmetic, sqrt, exact x86 NaN propagation, and `ucomiss`/`ucomisd`
 // ---------------------------------------------------------------------------
 
@@ -312,6 +220,8 @@ priv fn emit_scalar_nan_fixup(mut em: Emitter, is_sd: bool, unary_b: bool) {
     if !em.opts.exact_nan {
         return
     }
+    // `fcmp` overwrites `PSTATE.NZCV`; flush live flags first.
+    flush_and_clobber_nzcv(mut em, em.cur_live_out)
     let qbit = if is_sd { F64_QNAN_BIT } else { F32_QNAN_BIT }
     let indef = if is_sd { F64_INDEF } else { F32_INDEF }
 
@@ -433,25 +343,20 @@ priv fn lower_ucomi(
         return .Bailout(r)
     }
     emit_mxcsr_default_guard(mut em, ins.ip, done_count)
+    let live_out = em.cur_live_out
+    if live_out == 0u8 {
+        if ins.op(1u8).kind == .Mem {
+            load_scalar_src(mut em, ins, 1u8, is_sd, V_T1)
+        }
+        em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
+        return .Continue
+    }
     let bits: u32 = if is_sd { 64u32 } else { 32u32 }
     em.a.ldr_v(bits, V_T0, R_CPU, xmm_off(d))
     load_scalar_src(mut em, ins, 1u8, is_sd, V_T1)
     em.a.fcmp(is_sd, V_T0, V_T1)
-    // ARM64 `fcmp` NZCV -> x86 `ucomiss`/`ucomisd`:
-    //   EQ:    N=0 Z=1 C=1 V=0 -> ZF=1 PF=0 CF=0
-    //   LT:    N=1 Z=0 C=0 V=0 -> ZF=0 PF=0 CF=1
-    //   GT:    N=0 Z=0 C=1 V=0 -> ZF=0 PF=0 CF=0
-    //   UNORD: N=0 Z=0 C=1 V=1 -> ZF=1 PF=1 CF=1
-    // Thus CF = LT (N != V), ZF = EQ | VS, PF = VS (pfv = VC), SF = OF = 0.
-    em.a.cset(R_T0, a64_encode.LT)
-    em.a.str(8u32, R_T0, R_CPU, O_CF)
-    em.a.cset(R_T0, a64_encode.EQ)
-    em.a.cset(R_T1, a64_encode.VS)
-    em.a.logic_rr(false, 1u32, R_T0, R_T0, R_T1, 0u32, 0u32)
-    em.a.str(8u32, R_T0, R_CPU, O_ZF)
-    em.a.str(8u32, R_ZR, R_CPU, O_SF)
-    em.a.str(8u32, R_ZR, R_CPU, O_OF)
-    em.a.cset(R_T0, a64_encode.VC)
-    em.a.str(8u32, R_T0, R_CPU, O_PFV)
+    // Keep all 5 flags live in `NZCV` (`FlagSrc.Fcmp`):
+    //   CF = LT, ZF = EQ | VS, PF = VS (pfv = VC), SF = OF = 0.
+    em.flags = FlagState { src: .Fcmp, host: F_ALL, mem: 0u8 }
     .Continue
 }

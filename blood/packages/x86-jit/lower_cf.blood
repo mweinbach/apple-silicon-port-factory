@@ -2,11 +2,10 @@
 /// and indirect, `CALL` direct and indirect, `RET` / `RET imm16`, and `LEAVE`).
 namespace x86_jit
 
-/// Mask of `DecodedInsn.flags` that disqualify an instruction from baseline JIT
-/// lowering (`LOCK`, `REP`/`REPE`, `REPNE`, `XACQUIRE`, `XRELEASE`, `BROADCAST`,
-/// `ZEROING`, `SUPPRESS_ALL_EXCEPTIONS`, `VEX`, `EVEX`, `XOP`).
-priv const UNSUPPORTED_INSN_FLAGS: u32 = x86_ir.InsnFlags.LOCK
-    | x86_ir.InsnFlags.REP
+/// Mask of `DecodedInsn.flags` always rejected before per-instruction dispatch
+/// (`LOCK` is permitted and checked individually in `lower_atomic` / `lower_bit_cmov`
+/// / `lower_one_insn`).
+priv const UNSUPPORTED_NON_LOCK_FLAGS: u32 = x86_ir.InsnFlags.REP
     | x86_ir.InsnFlags.REPNE
     | x86_ir.InsnFlags.XACQUIRE
     | x86_ir.InsnFlags.XRELEASE
@@ -17,16 +16,16 @@ priv const UNSUPPORTED_INSN_FLAGS: u32 = x86_ir.InsnFlags.LOCK
     | x86_ir.InsnFlags.EVEX
     | x86_ir.InsnFlags.XOP
 
-priv const UNSUPPORTED_VEX_FLAGS: u32 = UNSUPPORTED_INSN_FLAGS ^ x86_ir.InsnFlags.VEX
+priv const UNSUPPORTED_VEX_FLAGS: u32 = (UNSUPPORTED_NON_LOCK_FLAGS | x86_ir.InsnFlags.LOCK) ^ x86_ir.InsnFlags.VEX
 
-/// Reject invalid instructions, unsupported prefixes (`LOCK`, `REP*`, `VEX`/`EVEX`,
+/// Reject invalid instructions, unsupported non-`LOCK` prefixes (`REP*`, `VEX`/`EVEX`,
 /// etc.), and EVEX static rounding modes before mnemonic dispatch.
 priv fn check_insn_common(ins: x86_ir.DecodedInsn) -> Option<BailoutReason> {
     if !ins.is_valid() || ins.len == 0u8 {
         return .Some(.InvalidInstruction)
     }
-    if (ins.flags & UNSUPPORTED_INSN_FLAGS) != 0u32 {
-        return .Some(.UnsupportedPrefix { flags: ins.flags & UNSUPPORTED_INSN_FLAGS })
+    if (ins.flags & UNSUPPORTED_NON_LOCK_FLAGS) != 0u32 {
+        return .Some(.UnsupportedPrefix { flags: ins.flags & UNSUPPORTED_NON_LOCK_FLAGS })
     }
     if ins.rounding_control != x86_ir.ROUNDING_NONE {
         return .Some(.UnsupportedEncoding)
@@ -78,6 +77,69 @@ priv fn validate_indirect_target(ins: x86_ir.DecodedInsn, index: u8) -> Option<B
     }
 }
 
+/// Fuse `cmp reg, #0; je/jne` or `test reg, reg; je/jne` directly into
+/// `cbz`/`cbnz` when the caller has confirmed all flags are dead after `ins_jcc`.
+priv fn try_lower_fused_zero_jcc(
+    mut em: Emitter,
+    ins0: x86_ir.DecodedInsn,
+    ins1: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> Option<LowerStep> {
+    let nxt0 = ins0.next_ip()
+    if nxt0 != ins1.ip || nxt0 <= ins0.ip {
+        return .None
+    }
+    if check_insn_common(ins0).is_some() || ins0.is_lock() {
+        return .None
+    }
+    if check_insn_common(ins1).is_some() || ins1.is_lock() {
+        return .None
+    }
+    let cc = x86_interp.jcc_cond(ins1.mnemonic)
+    if cc != .E && cc != .NE {
+        return .None
+    }
+    if ins1.op_count != 1u8 {
+        return .None
+    }
+    let jop = ins1.op(0u8)
+    if jop.kind != .NearBranch && jop.kind != .Imm {
+        return .None
+    }
+    if ins0.op_count != 2u8 {
+        return .None
+    }
+    let op0 = ins0.op(0u8)
+    let op1 = ins0.op(1u8)
+    if op0.kind != .Reg || !op0.reg.is_gpr() {
+        return .None
+    }
+    let bits = op0.reg.bit_width().to_u32()
+    if !is_valid_scalar_width(bits) {
+        return .None
+    }
+    let matched = match ins0.mnemonic {
+        .Cmp => op1.kind == .Imm && eval_imm(op1, bits) == 0u64
+        .Test => op1.kind == .Reg && op1.reg == op0.reg
+        _ => false
+    }
+    if !matched {
+        return .None
+    }
+    let target = jop.imm
+    let fall = ins1.next_ip()
+    // `emit_load_gpr` zero-extends 8/16/32-bit GPRs (including `AH..BH`) to 64 bits.
+    emit_load_gpr(mut em, op0.reg, R_T0)
+    emit_sub_budget(mut em, done_count + 2u32)
+    let is_x = bits == 64u32
+    let taken_br = if cc == .E { em.a.cbz(is_x, R_T0) } else { em.a.cbnz(is_x, R_T0) }
+    emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
+    em.a.bind(taken_br)
+    emit_static_exit(mut em, target, .CondBranch, .CondTaken)
+    em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
+    .Some(.Terminated { exit_reason: .CondBranch, next_rip: fall, branch_target: target })
+}
+
 priv fn lower_jcc(
     mut em: Emitter,
     ins: x86_ir.DecodedInsn,
@@ -94,15 +156,29 @@ priv fn lower_jcc(
     let target = op0.imm
     let fall = ins.next_ip()
     let total = done_count + 1u32
+    let live_out = em.cur_live_out
 
-    emit_eval_cond(mut em, cc, R_T2)
+    // Evaluate against live `NZCV`, then flush `live_out` before branching
+    // (`cset`/`csinc`/`strb` and `emit_sub_budget` never clobber `NZCV` or `R_T2`).
+    let cond = eval_cond_live(mut em, cc, R_T2)
+    flush_flags(mut em, live_out)
     emit_sub_budget(mut em, total)
-    let taken_br = em.a.cbnz(false, R_T2)
-    // Untaken edge dynamically reports `Fallthrough` (0) so callers distinguish it
-    // from a taken tail-branch (`CondBranch` = 2) when intercepting host targets.
-    emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
-    em.a.bind(taken_br)
-    emit_static_exit(mut em, target, .CondBranch, .CondTaken)
+    match cond {
+        .Const(true) => emit_static_exit(mut em, target, .CondBranch, .CondTaken)
+        .Const(false) => emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
+        .Host(a64_cc) => {
+            let taken_br = em.a.bcond(a64_cc)
+            emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
+            em.a.bind(taken_br)
+            emit_static_exit(mut em, target, .CondBranch, .CondTaken)
+        }
+        .Reg { reg, inv } => {
+            let taken_br = if inv { em.a.cbz(false, reg) } else { em.a.cbnz(false, reg) }
+            emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
+            em.a.bind(taken_br)
+            emit_static_exit(mut em, target, .CondBranch, .CondTaken)
+        }
+    }
     .Terminated { exit_reason: .CondBranch, next_rip: fall, branch_target: target }
 }
 
@@ -112,8 +188,10 @@ priv fn lower_jmp(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> 
     }
     let op0 = ins.op(0u8)
     let total = done_count + 1u32
+    let live_out = em.cur_live_out
     if op0.kind == .NearBranch || op0.kind == .Imm {
         let target = op0.imm
+        flush_flags(mut em, live_out)
         emit_sub_budget(mut em, total)
         emit_static_exit(mut em, target, .DirectBranch, .DirectBranch)
         return .Terminated { exit_reason: .DirectBranch, next_rip: target, branch_target: target }
@@ -122,6 +200,7 @@ priv fn lower_jmp(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> 
         return .Bailout(r)
     }
     emit_read_int_op(mut em, ins, 0u8, 64u32, R_T0)
+    flush_flags(mut em, live_out)
     emit_sub_budget(mut em, total)
     emit_dynamic_exit(mut em, .IndirectBranch)
     .Terminated { exit_reason: .IndirectBranch, next_rip: 0u64, branch_target: 0u64 }
@@ -134,9 +213,11 @@ priv fn lower_call(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) ->
     let op0 = ins.op(0u8)
     let ret_rip = ins.next_ip()
     let total = done_count + 1u32
+    let live_out = em.cur_live_out
     if op0.kind == .NearBranch || op0.kind == .Imm {
         let target = op0.imm
         emit_push_return_rip(mut em, ret_rip)
+        flush_flags(mut em, live_out)
         emit_sub_budget(mut em, total)
         emit_static_exit(mut em, target, .Call, .Call)
         return .Terminated { exit_reason: .Call, next_rip: ret_rip, branch_target: target }
@@ -147,18 +228,28 @@ priv fn lower_call(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) ->
     // Resolve indirect target before decrementing `RSP` (`call [rsp+disp]`).
     emit_read_int_op(mut em, ins, 0u8, 64u32, R_T0)
     emit_push_return_rip(mut em, ret_rip)
+    flush_flags(mut em, live_out)
     emit_sub_budget(mut em, total)
     emit_dynamic_exit(mut em, .Call)
     .Terminated { exit_reason: .Call, next_rip: ret_rip, branch_target: 0u64 }
 }
 
-/// Push `ret_rip` onto the guest stack (`RSP -= 8; [RSP] = ret_rip`). Preserves `R_T0`.
+/// Push `ret_rip` onto the guest stack (`RSP -= 8; [RSP] = ret_rip`). Preserves `R_T0`, `R_T3`, and `NZCV`.
 priv fn emit_push_return_rip(mut em: Emitter, ret_rip: u64) {
     emit_load_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
     em.a.addsub_ri(.W64, .Sub, .No, R_ADDR, R_ADDR, 8u32, .Lsl0)
     em.a.mov_imm(true, R_T1, ret_rip)
     emit_store_mem_tso(mut em, R_ADDR, 64u32, R_T1, em.opts.tso && em.opts.stack_tso)
     emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
+}
+
+/// Pop a 64-bit return address from `[RSP]` into `R_T0` and advance `RSP` by `8 + imm`. Preserves `NZCV`.
+priv fn emit_ret_pop(mut em: Emitter, imm: u64) {
+    emit_load_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
+    emit_load_mem_tso(mut em, R_ADDR, 64u32, R_T0, em.opts.tso && em.opts.stack_tso)
+    let pop_bytes = 8i64 + imm.to_i64()
+    em.a.add_imm(true, R_T1, R_ADDR, pop_bytes)
+    emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_T1)
 }
 
 priv fn lower_ret(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
@@ -173,11 +264,8 @@ priv fn lower_ret(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> 
         return .Bailout(.UnsupportedOperand)
     }
     let total = done_count + 1u32
-    emit_load_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
-    emit_load_mem_tso(mut em, R_ADDR, 64u32, R_T0, em.opts.tso && em.opts.stack_tso)
-    let pop_bytes = 8i64 + imm.to_i64()
-    em.a.add_imm(true, R_T1, R_ADDR, pop_bytes)
-    emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_T1)
+    emit_ret_pop(mut em, imm)
+    flush_flags(mut em, em.cur_live_out)
     emit_sub_budget(mut em, total)
     emit_dynamic_exit(mut em, .Ret)
     .Terminated { exit_reason: .Ret, next_rip: 0u64, branch_target: 0u64 }

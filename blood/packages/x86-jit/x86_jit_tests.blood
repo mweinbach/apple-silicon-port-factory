@@ -335,9 +335,28 @@ test "pure compile block honest bailouts and mixed prefix termination" {
     let imul1 = x86_decode_mini.decode([0x48u8, 0xF7u8, 0xE9u8], 0x1070u64)?
     assert (compile_block_outcome([imul1], opts)?) is .Bailout { at_rip: 0x1070u64, reason: .UnsupportedOperand }
 
-    // `LOCK add [rax], rbx`, `REP movsb`, `REPNE scasb`, memory `xchg [rax], rbx`, string `movsd`.
-    let lock_add = x86_decode_mini.decode([0xF0u8, 0x48u8, 0x01u8, 0x18u8], 0x1080u64)?
-    assert (compile_block_outcome([lock_add], opts)?) is .Bailout { at_rip: 0x1080u64, reason: .UnsupportedPrefix { .. } }
+    // Invalid `LOCK add rax, rbx` (register dest), `REP movsb`, `REPNE scasb`, string `movsd` bail out;
+    // valid `LOCK add [rax], rbx` and memory `xchg [rax], rbx` compile directly in unified `x86_jit`.
+    let lock_add_reg = x86_ir.DecodedInsn {
+        ip: 0x1080u64
+        len: 4u8
+        mnemonic: .Add
+        op_count: 2u8
+        ops: [x86_ir.Operand.reg(.RAX), x86_ir.Operand.reg(.RBX), x86_ir.Operand.none(), x86_ir.Operand.none(), x86_ir.Operand.none()]
+        flow: .Next
+        cond: .None
+        flags: x86_ir.InsnFlags.LOCK
+        op_size_bits: 64u16
+        addr_size_bits: 64u8
+        gpr_read_mask: 0u16
+        gpr_write_mask: 0u16
+        flag_read_mask: 0u8
+        flag_write_mask: 0u8
+        rounding_control: x86_ir.ROUNDING_NONE
+    }
+    assert (compile_block_outcome([lock_add_reg], opts)?) is .Bailout { at_rip: 0x1080u64, reason: .UnsupportedPrefix { .. } }
+    let lock_add_mem = x86_decode_mini.decode([0xF0u8, 0x48u8, 0x01u8, 0x18u8], 0x1084u64)?
+    assert (compile_block([lock_add_mem], opts)?).insn_count == 1u32
 
     let rep_movsb = x86_decode_mini.decode([0xF3u8, 0xA4u8], 0x1090u64)?
     assert (compile_block_outcome([rep_movsb], opts)?) is .Bailout { at_rip: 0x1090u64, reason: .UnsupportedPrefix { .. } }
@@ -346,7 +365,7 @@ test "pure compile block honest bailouts and mixed prefix termination" {
     assert (compile_block_outcome([repne_scasb], opts)?) is .Bailout { at_rip: 0x10A0u64, reason: .UnsupportedPrefix { .. } }
 
     let xchg_m = x86_decode_mini.decode([0x48u8, 0x87u8, 0x18u8], 0x10B0u64)?
-    assert (compile_block_outcome([xchg_m], opts)?) is .Bailout { at_rip: 0x10B0u64, reason: .UnsupportedOperand }
+    assert (compile_block([xchg_m], opts)?).insn_count == 1u32
 
     let movsd_str = x86_decode_mini.decode([0xA5u8], 0x10C0u64)?
     assert (compile_block_outcome([movsd_str], opts)?) is .Bailout { at_rip: 0x10C0u64, reason: .UnsupportedOperand }
@@ -1090,7 +1109,9 @@ test "parity mixed supported and bailout blocks and host target hooks" {
         let init_data: [u8; 8] = [100u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
         let (res, out_cpu) = run_parity(code.view_of(), init, init_data, ctx, 64u64, true)?
         assert res.stop == .Returned
-        assert res.jit_insns > 0u64 && res.interp_insns == 4u64 && res.bailouts == 4u64
+        // `lock add qword [rdi], 5` now compiles directly in unified `x86_jit`;
+        // only `div`, `cpuid`, and `mov r9, gs:[0x30]` (with `gs_teb = false`) bail out.
+        assert res.jit_insns > 0u64 && res.interp_insns == 3u64 && res.bailouts == 3u64
         assert out_cpu.gpr[x86_cpu.GPR_R8] == 14u64
         assert out_cpu.gpr[x86_cpu.GPR_R10] == 2u64
         assert out_cpu.gpr[x86_cpu.GPR_R9] == 0xCAFE_1234_5678_9ABCu64
@@ -1498,7 +1519,7 @@ priv fn is_cpu_flag_store(w: u32) -> bool {
     let is_strw = (w & 0xFFC0_0000u32) == 0xB900_0000u32
     let imm12 = (w >> 10) & 0xFFFu32
     if is_strb {
-        imm12 == O_CF || imm12 == O_ZF || imm12 == O_SF || imm12 == O_OF
+        imm12 == O_CF || imm12 == O_ZF || imm12 == O_SF || imm12 == O_OF || imm12 == O_PFV
     } else if is_strw {
         imm12 * 4u32 == O_PFV
     } else {
@@ -1528,21 +1549,31 @@ priv fn assert_rmw_stores_before_flags(bytes: [u8], tso: bool) needs { std.test.
 }
 
 test "audit 228 movaps align16 cmovcc eager load rmw fault atomicity and cache free slot" {
-    // Low #9: `CMOVcc reg, [mem]` emits its memory read BEFORE the `cbz` branch.
+    // Low #9: branchless `CMOVcc reg, [mem]` emits its memory read unconditionally
+    // BEFORE `CSEL` (no conditional branch bypassing the load when `tso = false`).
     let cmov_ins = x86_decode_mini.decode([0x48u8, 0x0Fu8, 0x45u8, 0x07u8], 0x4000u64)? // cmovne rax, [rdi]
-    let cmov_blk = compile_block([cmov_ins], JitOptions.default())?
+    let cmov_opts = JitOptions.default()
+    cmov_opts.tso = false
+    let cmov_blk = compile_block([cmov_ins], cmov_opts)?
     let first_ldr: u64 = std.u64.MAX
-    let first_cbz: u64 = std.u64.MAX
-    for i in 0u64..cmov_blk.aot_words.len() {
+    let first_csel: u64 = std.u64.MAX
+    for i in 5u64..cmov_blk.aot_words.len() {
         let w = cmov_blk.aot_words[i]
         if first_ldr == std.u64.MAX && is_load_from_addr_reg(w) {
             first_ldr = i
         }
-        if first_cbz == std.u64.MAX && (w & 0xFF00_0000u32) == 0x3400_0000u32 {
-            first_cbz = i
+        if first_csel == std.u64.MAX && (w & 0x7FE0_0C00u32) == 0x1A80_0000u32 {
+            first_csel = i
         }
     }
-    assert first_ldr < first_cbz
+    assert first_ldr < first_csel && first_csel < cmov_blk.aot_words.len()
+    for p in 5u64..first_ldr {
+        let w = cmov_blk.aot_words[p]
+        assert (w & 0x7C00_0000u32) != 0x1400_0000u32
+        assert (w & 0xFF00_0010u32) != 0x5400_0000u32
+        assert (w & 0x7E00_0000u32) != 0x3400_0000u32
+        assert (w & 0x7E00_0000u32) != 0x3600_0000u32
+    }
 
     // Low #10: RMW ALU / shift stores to `[R_ADDR]` before writing `Cpu` flags (TSO on & off).
     let rmw_cases: [Vec<u8>; 9] = [
@@ -2423,5 +2454,548 @@ test "patch links batch and jit cache link pending" {
         assert patch_links_batch(restore)? == 2u64
         assert port_guest_mem.rd_u32(slot0)? == A64_NOP
         assert port_guest_mem.rd_u32(slot1)? == A64_NOP
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1A (`call_jit`) & Phase 1C (unified emitter, live NZCV, dead-flag elim)
+// ---------------------------------------------------------------------------
+
+test "phase 1c compile stats dead flag elim and zero jcc fusion" {
+    let def = JitOptions.default()
+    let tuned = JitOptions.new_tuned()
+
+    // 1. `add rax, rbx; cmp rax, rcx; je +0x10`:
+    //    - Zero flag `strb`s emitted before `subs` (`cmp`).
+    //    - Zero flag `ldrb`s (`je` branches directly via `b.eq` on live `NZCV`).
+    //    - Word count significantly reduced from baseline (53 def / 51 tuned).
+    let b1 = x86_decode_mini.decode_all([0x48u8, 0x01u8, 0xD8u8, 0x48u8, 0x39u8, 0xC8u8, 0x74u8, 0x10u8], 0x1000u64)?
+    let b1_def = compile_block(b1.view_of(), def)?
+    let b1_tuned = compile_block(b1.view_of(), tuned)?
+    let s1_def = compile_stats(b1_def)
+    let s1_tuned = compile_stats(b1_tuned)
+    assert s1_def.total_words < 45u64
+    assert s1_tuned.total_words < 43u64
+    assert s1_tuned.flag_loads == 0u64
+    // `bcond_count == 2`: `b.eq` in body + `b.ge` in `chain_check`.
+    assert s1_tuned.bcond_count == 2u64
+    // Locate `subs x2, x0, x1` (`0xEB01_0002`) and verify zero flag stores before it.
+    let subs_idx: u64 = std.u64.MAX
+    for i in 0u64..b1_tuned.aot_words.len() {
+        let w = b1_tuned.aot_words[i]
+        if subs_idx == std.u64.MAX && (w & 0xFFE0_0000u32) == 0xEB00_0000u32 {
+            subs_idx = i
+        }
+    }
+    assert subs_idx < std.u64.MAX
+    for i in 0u64..subs_idx {
+        assert !is_cpu_flag_store(b1_tuned.aot_words[i])
+    }
+    // Verify `b.eq` (`cond == 0`) appears in body and `b1_tuned` with `exit_live = 0` emits 0 flag stores.
+    let has_beq = false
+    for w in b1_tuned.aot_words {
+        if (w & 0xFF00_001Fu32) == 0x5400_0000u32 {
+            has_beq = true
+        }
+    }
+    assert has_beq
+    let .Compiled(b1_dead) = (compile_block_outcome_with_live_out(b1.view_of(), tuned, 0u8)?) else {
+        assert false
+        return
+    }
+    let s1_dead = compile_stats(b1_dead)
+    assert s1_dead.flag_stores == 0u64 && s1_dead.flag_loads == 0u64
+    assert s1_dead.total_words + 15u64 < 51u64
+
+    // 2. 4x ALU chain (`add; sub; and; xor; ret`): only final `xor` emits flag stores (was 72 words).
+    let b2 = x86_decode_mini.decode_all([
+        0x48u8, 0x01u8, 0xD8u8,
+        0x48u8, 0x29u8, 0xC8u8,
+        0x48u8, 0x21u8, 0xD0u8,
+        0x48u8, 0x31u8, 0xF0u8,
+        0xC3u8,
+    ], 0x1000u64)?
+    let s2 = compile_stats(compile_block(b2.view_of(), tuned)?)
+    assert s2.total_words <= 46u64
+    assert s2.flag_stores == 5u64
+
+    // 3. `test rax, rax; je +0x10` & `cmp rax, 0; jne +0x10`:
+    //    With `exit_live = 0`, fuse directly to `cbz`/`cbnz` with 0 flag stores and 0 `tst`/`subs`.
+    let b3 = x86_decode_mini.decode_all([0x48u8, 0x85u8, 0xC0u8, 0x74u8, 0x10u8], 0x1000u64)?
+    let b4 = x86_decode_mini.decode_all([0x48u8, 0x83u8, 0xF8u8, 0x00u8, 0x75u8, 0x10u8], 0x1000u64)?
+    let s3_live = compile_stats(compile_block(b3.view_of(), tuned)?)
+    let s4_live = compile_stats(compile_block(b4.view_of(), tuned)?)
+    assert s3_live.total_words < 37u64 && s3_live.flag_loads == 0u64
+    assert s4_live.total_words < 39u64 && s4_live.flag_loads == 0u64
+
+    let .Compiled(b3_dead) = (compile_block_outcome_with_live_out(b3.view_of(), tuned, 0u8)?) else {
+        assert false
+        return
+    }
+    let .Compiled(b4_dead) = (compile_block_outcome_with_live_out(b4.view_of(), tuned, 0u8)?) else {
+        assert false
+        return
+    }
+    assert b3_dead.insn_count == 2u32 && b3_dead.guest_bytes == 5u32 && b3_dead.branch_target == 0x1015u64
+    assert b4_dead.insn_count == 2u32 && b4_dead.guest_bytes == 6u32 && b4_dead.branch_target == 0x1016u64
+    let s3_dead = compile_stats(b3_dead)
+    let s4_dead = compile_stats(b4_dead)
+    assert s3_dead.flag_stores == 0u64 && s3_dead.cbz_cbnz_count == 1u64 && s3_dead.bcond_count == 1u64
+    assert s4_dead.flag_stores == 0u64 && s4_dead.cbz_cbnz_count == 1u64 && s4_dead.bcond_count == 1u64
+
+    // 4. Loop body `add rax, 1; inc rcx; cmp rcx, rdx; jl -0x10` (was 64 words).
+    let b5 = x86_decode_mini.decode_all([
+        0x48u8, 0x83u8, 0xC0u8, 0x01u8,
+        0x48u8, 0xFFu8, 0xC1u8,
+        0x48u8, 0x39u8, 0xD1u8,
+        0x7Cu8, 0xF0u8,
+    ], 0x1000u64)?
+    assert compile_stats(compile_block(b5.view_of(), tuned)?).total_words <= 44u64
+
+    // 5. `add rax, rbx; adc rdx, rcx; ret` (was 50 words): zero flag stores before `adcs`, 0 flag loads.
+    let b6 = x86_decode_mini.decode_all([0x48u8, 0x01u8, 0xD8u8, 0x48u8, 0x11u8, 0xCAu8, 0xC3u8], 0x1000u64)?
+    let s6 = compile_stats(compile_block(b6.view_of(), tuned)?)
+    assert s6.total_words <= 40u64 && s6.flag_loads == 0u64 && s6.flag_stores == 5u64
+
+    // 6. `ucomisd xmm0, xmm1; ja +0x10` (was 56 words): zero flag loads, direct `b.gt`.
+    let b7 = x86_decode_mini.decode_all([0x66u8, 0x0Fu8, 0x2Eu8, 0xC1u8, 0x77u8, 0x10u8], 0x1000u64)?
+    let s7 = compile_stats(compile_block(b7.view_of(), tuned)?)
+    assert s7.total_words < 56u64 && s7.flag_loads == 0u64 && s7.bcond_count == 2u64
+
+    // 7. `cmp rax, rbx; cmove rax, [rcx]; cmovne rdx, rsi; ret` (was 49 words branching):
+    //    now branchless `csel` with zero flag loads (48 words with `exit_live = 0x1F`, 39 with `0`).
+    let b8 = x86_decode_mini.decode_all([
+        0x48u8, 0x39u8, 0xD8u8,
+        0x48u8, 0x0Fu8, 0x44u8, 0x01u8,
+        0x48u8, 0x0Fu8, 0x45u8, 0xD6u8,
+        0xC3u8,
+    ], 0x1000u64)?
+    let b8_blk = compile_block(b8.view_of(), tuned)?
+    let s8 = compile_stats(b8_blk)
+    assert s8.total_words < 49u64 && s8.flag_loads == 0u64 && s8.bcond_count == 1u64
+    let csel_cnt: u64 = 0u64
+    for w in b8_blk.aot_words {
+        if (w & 0x7FE0_0C00u32) == 0x1A80_0000u32 { csel_cnt += 1u64 }
+    }
+    assert csel_cnt == 2u64
+
+    // 8. `imul rax, rbx, 7; add rax, rcx; ret` (was 45 words): drops `smulh` & `CF`/`OF` stores.
+    let b9 = x86_decode_mini.decode_all([0x48u8, 0x6Bu8, 0xC3u8, 0x07u8, 0x48u8, 0x01u8, 0xC8u8, 0xC3u8], 0x1000u64)?
+    let b9_blk = compile_block(b9.view_of(), tuned)?
+    let s9 = compile_stats(b9_blk)
+    assert s9.total_words <= 39u64 && s9.flag_stores == 5u64
+    for w in b9_blk.aot_words {
+        assert (w & 0xFFE0_FC00u32) != 0x9B40_7C00u32 // no `smulh` when OF/CF are dead
+    }
+
+    // 9. `and rax, rbx` uses single `ands` (`0xEA01_0002`) instead of `and` + `tst`.
+    let b_and = x86_decode_mini.decode_all([0x48u8, 0x21u8, 0xD8u8], 0x1000u64)?
+    let and_blk = compile_block(b_and.view_of(), tuned)?
+    let ands_cnt: u64 = 0u64
+    let and_cnt: u64 = 0u64
+    for w in and_blk.aot_words {
+        if (w & 0xFF20_0000u32) == 0xEA00_0000u32 { ands_cnt += 1u64 }
+        if (w & 0xFF20_0000u32) == 0x8A00_0000u32 { and_cnt += 1u64 }
+    }
+    assert ands_cnt == 1u64 && and_cnt == 0u64
+
+    // 10. Truncation with `exit_live = 0` keeps `add`'s flags when stopping before `cpuid` or at `max_insns`.
+    let trunc = x86_decode_mini.decode_all([0x48u8, 0x01u8, 0xD8u8, 0x0Fu8, 0xA2u8], 0x1000u64)?
+    let .Compiled(t_blk) = (compile_block_outcome_with_live_out(trunc.view_of(), tuned, 0u8)?) else {
+        assert false
+        return
+    }
+    assert compile_stats(t_blk).flag_stores == 5u64
+    let cap1 = tuned
+    cap1.max_insns = 1u32
+    let .Compiled(c_blk) = (compile_block_outcome_with_live_out(b1.view_of(), cap1, 0u8)?) else {
+        assert false
+        return
+    }
+    assert c_blk.insn_count == 1u32 && compile_stats(c_blk).flag_stores == 5u64
+
+    // 11. `ret` keeps all 5 flags live in `compile_block` (never dropped at `ret`).
+    let ret_ins = x86_decode_mini.decode_all([0x48u8, 0x01u8, 0xD8u8, 0xC3u8], 0x1000u64)?
+    assert compile_stats(compile_block(ret_ins.view_of(), tuned)?).flag_stores == 5u64
+}
+
+priv fn mk_ext_insn(
+    ip: u64,
+    len: u8,
+    mn: x86_ir.Mnemonic,
+    op_count: u8,
+    o0: x86_ir.Operand,
+    o1: x86_ir.Operand,
+    flags: u32,
+    op_bits: u16,
+) -> x86_ir.DecodedInsn {
+    x86_ir.DecodedInsn {
+        ip
+        len
+        mnemonic: mn
+        op_count
+        ops: [o0, o1, x86_ir.Operand.none(), x86_ir.Operand.none(), x86_ir.Operand.none()]
+        flow: .Next
+        cond: .None
+        flags
+        op_size_bits: op_bits
+        addr_size_bits: 64u8
+        gpr_read_mask: 0u16
+        gpr_write_mask: 0u16
+        flag_read_mask: 0u8
+        flag_write_mask: 0u8
+        rounding_control: x86_ir.ROUNDING_NONE
+    }
+}
+
+test "phase 1c unified single block mixes int cmov bit sse2 atomic and vex" {
+    let rdi_m8 = x86_ir.Operand.mem(x86_ir.MemOp { disp: 0i64, base: .RDI, index: .None, scale: 0u8, seg: .None, size_bytes: 8u8 })
+    let insns: Vec<x86_ir.DecodedInsn> = [
+        mk_ext_insn(0x4000u64, 4u8, .Add, 2u8, x86_ir.Operand.reg(.RAX), x86_ir.Operand.imm(7u64, 8u16), 0u32, 64u16),
+        mk_ext_insn(0x4004u64, 4u8, .Cmovne, 2u8, x86_ir.Operand.reg(.RBX), x86_ir.Operand.reg(.RCX), 0u32, 64u16),
+        mk_ext_insn(0x4008u64, 4u8, .Popcnt, 2u8, x86_ir.Operand.reg(.RDX), x86_ir.Operand.reg(.RAX), 0u32, 64u16),
+        mk_ext_insn(0x400Cu64, 4u8, .Paddd, 2u8, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16),
+        mk_ext_insn(0x4010u64, 4u8, .Minps, 2u8, x86_ir.Operand.reg(.XMM2), x86_ir.Operand.reg(.XMM3), 0u32, 128u16),
+        mk_ext_insn(0x4014u64, 4u8, .Xadd, 2u8, rdi_m8, x86_ir.Operand.reg(.RSI), x86_ir.InsnFlags.LOCK, 64u16),
+        mk_ext_insn(0x4018u64, 4u8, .Bts, 2u8, rdi_m8, x86_ir.Operand.imm(3u64, 8u16), x86_ir.InsnFlags.LOCK, 64u16),
+        mk_vex_insn(0x401Cu64, .Vaddsd, 3u8, x86_ir.Operand.reg(.XMM4), x86_ir.Operand.reg(.XMM5), x86_ir.Operand.reg(.XMM6), 64u16),
+        mk_ext_insn(0x4020u64, 4u8, .Sub, 2u8, x86_ir.Operand.reg(.R8), x86_ir.Operand.reg(.R9), 0u32, 64u16),
+    ]
+    let blk = compile_block(insns.view_of(), JitOptions.default())?
+    assert blk.insn_count == 9u32
+    assert blk.guest_bytes == 36u32
+    assert blk.exit_reason == .Fallthrough
+    assert blk.next_rip == 0x4024u64
+    // `minps` keeps the DAZ guard under `hw_fpcr = true`, and `LOCK` keeps `dmb ish`.
+    let hw = JitOptions.default()
+    hw.hw_fpcr = true
+    hw.stack_tso = false
+    let .Compiled(meta) = (compile_block_outcome_with_meta(insns.view_of(), hw, FLAG_ALL)?) else {
+        assert false
+        return
+    }
+    assert meta.block.insn_count == 9u32
+    // `MxcsrNonDefault` (FTZ!=DAZ) + `MxcsrNonDefault` (DAZ on minps) + 2x `UnalignedAtomic`.
+    assert meta.bail_kinds.len() == 4u64
+    assert meta.bail_kinds[0u64] == .MxcsrNonDefault
+    assert meta.bail_kinds[1u64] == .MxcsrNonDefault
+    assert meta.bail_kinds[2u64] == .UnalignedAtomic
+    assert meta.bail_kinds[3u64] == .UnalignedAtomic
+    assert count_word(meta.block.aot_words.view_of(), 0xD503_3BBFu32) == 2u64 // 2x dmb ish
+}
+
+priv fn assert_all_16_cc_parity(
+    producer: [u8],
+    init: x86_cpu.Cpu,
+    data: [u8],
+    intervening: [u8],
+) needs { port_guest_mem.GuestMemSys, std.r#test.Asserts } fails { port_guest_mem.MemError, x86_exec.ExecError, JitError } {
+    let ctx = x86_interp.InterpCtx.default()
+    // 1. Test all 16 `jcc` opcodes (`0x70..=0x7F`) in one block:
+    //    `producer; intervening; jcc +4; xor eax, eax; ret; mov eax, 1; ret`
+    //    Wait: use `r11d` for result so `ret` preserves producer's exact flags!
+    let cc: u8 = 0u8
+    while cc < 16u8 {
+        let code: Vec<u8> = []
+        push_bytes(mut code, producer)
+        push_bytes(mut code, intervening)
+        code.push(0x70u8 + cc)
+        code.push(7u8) // skip `mov r11d, 0x11` (6 B) + `ret` (1 B)
+        push_bytes(mut code, [0x41u8, 0xBBu8, 0x11u8, 0u8, 0u8, 0u8, 0xC3u8])
+        push_bytes(mut code, [0x41u8, 0xBBu8, 0x22u8, 0u8, 0u8, 0u8, 0xC3u8])
+        let (rj, _) = run_parity(code.view_of(), init, data, ctx, 64u64, false)?
+        assert rj.stop == .Returned && rj.bailouts == 0u64
+
+        // 2. Test all 16 `setcc r11b` (`41 0F 90..9F C3`) + `cmovcc r12, [rdi]` (`4C 0F 40..4F 27`)
+        //    + `cmovcc r13d, r14d` (`45 0F 40..4F EE`) + `cmovcc r15w, si` (`66 44 0F 40..4F FE`) + `ret`.
+        let code2: Vec<u8> = []
+        push_bytes(mut code2, producer)
+        push_bytes(mut code2, intervening)
+        push_bytes(mut code2, [0x41u8, 0x0Fu8, 0x90u8 + cc, 0xC3u8])
+        push_bytes(mut code2, [0x4Cu8, 0x0Fu8, 0x40u8 + cc, 0x27u8])
+        push_bytes(mut code2, [0x45u8, 0x0Fu8, 0x40u8 + cc, 0xEEu8])
+        push_bytes(mut code2, [0x66u8, 0x44u8, 0x0Fu8, 0x40u8 + cc, 0xFEu8])
+        code2.push(0xC3u8)
+        let (rj2, _) = run_parity(code2.view_of(), init, data, ctx, 64u64, false)?
+        assert rj2.stop == .Returned && rj2.bailouts == 0u64
+        cc += 1u8
+    }
+}
+
+test "phase 1c exhaustive live nzcv all 16 condition codes parity" {
+    provide { port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let data: [u8; 16] = [
+            0x78u8, 0x56u8, 0x34u8, 0x12u8, 0xEFu8, 0xCDu8, 0xABu8, 0x90u8,
+            0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8,
+        ]
+        let pairs: [(u64, u64); 7] = [
+            (0u64, 0u64),
+            (5u64, 5u64),
+            (3u64, 5u64),
+            (0x7FFF_FFFF_FFFF_FFFFu64, 1u64),
+            (0x8000_0000_0000_0000u64, 1u64),
+            (0xFFFF_FFFF_FFFF_FFFFu64, 1u64),
+            (0x8000_0000_0000_0000u64, 0x8000_0000_0000_0000u64),
+        ]
+        // Intervening sequence that exercises TSO 16/32/64-bit loads & stores (aligned + unaligned)
+        // to prove live `NZCV` survives without clobbering.
+        let tso_mid: [u8; 14] = [
+            0x66u8, 0x44u8, 0x8Bu8, 0x47u8, 0x01u8, // mov r8w, [rdi+1] (unaligned 16-bit TSO!)
+            0x44u8, 0x8Bu8, 0x4Fu8, 0x03u8,         // mov r9d, [rdi+3] (unaligned 32-bit TSO!)
+            0x4Cu8, 0x8Bu8, 0x57u8, 0x05u8,         // mov r10, [rdi+5] (unaligned 64-bit TSO!)
+            0x90u8,                                 // nop
+        ]
+        let empty: [u8; 0] = []
+        // Pre-seed `OF = 1` via `add rax, ...` before logical ops? Use `add al, 0x7F` or explicit `init.of = true`.
+        let producers: [Vec<u8>; 15] = [
+            [0x48u8, 0x01u8, 0xD8u8],                         // add rax, rbx
+            [0x48u8, 0x29u8, 0xD8u8],                         // sub rax, rbx
+            [0x48u8, 0x39u8, 0xD8u8],                         // cmp rax, rbx
+            [0x48u8, 0x83u8, 0xF8u8, 0x00u8],                 // cmp rax, 0
+            [0x48u8, 0x21u8, 0xD8u8],                         // and rax, rbx
+            [0x48u8, 0x09u8, 0xD8u8],                         // or rax, rbx
+            [0x48u8, 0x31u8, 0xD8u8],                         // xor rax, rbx
+            [0x48u8, 0x85u8, 0xD8u8],                         // test rax, rbx
+            [0x48u8, 0x85u8, 0xC0u8],                         // test rax, rax
+            [0x48u8, 0xFFu8, 0xC0u8],                         // inc rax
+            [0x48u8, 0xFFu8, 0xC8u8],                         // dec rax
+            [0x48u8, 0xF7u8, 0xD8u8],                         // neg rax
+            [0x48u8, 0xC1u8, 0xE0u8, 0x01u8],                 // shl rax, 1
+            [0x48u8, 0xC1u8, 0xE8u8, 0x01u8],                 // shr rax, 1
+            [0x48u8, 0xC1u8, 0xF8u8, 0x01u8],                 // sar rax, 1
+        ]
+        for pi in 0u64..pairs.len() {
+            let (a, b) = pairs[pi]
+            let init = x86_cpu.Cpu.new()
+            init.gpr[x86_cpu.GPR_RAX] = a
+            init.gpr[x86_cpu.GPR_RBX] = b
+            init.gpr[x86_cpu.GPR_RCX] = if (pi & 1u64) == 0u64 { 0u64 } else { 3u64 }
+            init.gpr[x86_cpu.GPR_RDI] = DATA_PTR_SENTINEL
+            init.gpr[x86_cpu.GPR_R12] = 0x1111_2222_3333_4444u64
+            init.gpr[x86_cpu.GPR_R13] = 0xAAAA_BBBB_CCCC_DDDDu64
+            init.gpr[x86_cpu.GPR_R14] = 0x5555_6666_7777_8888u64
+            init.gpr[x86_cpu.GPR_R15] = 0x9999_8888_7777_6666u64
+            init.gpr[x86_cpu.GPR_RSI] = 0x1234_5678_9ABC_DEF0u64
+            init.last_bits[x86_cpu.GPR_R12] = 8u8
+            init.last_bits[x86_cpu.GPR_R15] = 8u8
+            init.cf = (pi & 1u64) == 1u64
+            init.of = true
+            for pr in producers {
+                assert_all_16_cc_parity(pr.view_of(), init, data, empty)?
+            }
+            // Also verify `cmp`, `add`, `inc`, `and`, `shl` with intervening unaligned TSO loads.
+            assert_all_16_cc_parity([0x48u8, 0x39u8, 0xD8u8], init, data, tso_mid)?
+            assert_all_16_cc_parity([0x48u8, 0x01u8, 0xD8u8], init, data, tso_mid)?
+            assert_all_16_cc_parity([0x48u8, 0xFFu8, 0xC0u8], init, data, tso_mid)?
+            // `add rax, rbx; test rax, rax` ensures live `OF=1` in `NZCV` before `test`.
+            assert_all_16_cc_parity([0x48u8, 0x01u8, 0xD8u8, 0x48u8, 0x85u8, 0xC0u8], init, data, empty)?
+            // `add rax, rbx; inc rcx` preserves live `CF` from `add` across `inc` (both `CF=0` and `CF=1`).
+            assert_all_16_cc_parity([0x48u8, 0x01u8, 0xD8u8, 0x48u8, 0xFFu8, 0xC1u8], init, data, empty)?
+            // Dynamic-count shifts (`cl = 0` and `cl = 3`) after `add rax, rbx`.
+            assert_all_16_cc_parity([0x48u8, 0x01u8, 0xD8u8, 0x48u8, 0xD3u8, 0xE0u8], init, data, empty)?
+            // `add; adc`, `sub; sbb`, `add; sbb`, `sub; adc`, plus 8-bit `add al, bl; adc al, dl`.
+            assert_all_16_cc_parity([0x48u8, 0x01u8, 0xD8u8, 0x48u8, 0x11u8, 0xDAu8], init, data, empty)?
+            assert_all_16_cc_parity([0x48u8, 0x29u8, 0xD8u8, 0x48u8, 0x19u8, 0xDAu8], init, data, empty)?
+            assert_all_16_cc_parity([0x48u8, 0x01u8, 0xD8u8, 0x48u8, 0x19u8, 0xDAu8], init, data, empty)?
+            assert_all_16_cc_parity([0x48u8, 0x29u8, 0xD8u8, 0x48u8, 0x11u8, 0xDAu8], init, data, empty)?
+            assert_all_16_cc_parity([0x00u8, 0xD8u8, 0x10u8, 0xD0u8], init, data, empty)?
+        }
+
+        // `ucomiss` and `ucomisd` across LT, EQ, GT, and UNORD (NaN) with all 16 condition codes
+        // plus intervening `addsd` (`exact_nan = true`, flushes/clobbers NZCV via `fcmp`).
+        let fpairs: [(u64, u64); 5] = [
+            (std.f64.to_bits(1.0f64), std.f64.to_bits(2.0f64)),
+            (std.f64.to_bits(2.0f64), std.f64.to_bits(2.0f64)),
+            (std.f64.to_bits(3.0f64), std.f64.to_bits(2.0f64)),
+            (std.f64.to_bits(-0.0f64), std.f64.to_bits(0.0f64)),
+            (0x7FF8_0000_0000_0001u64, std.f64.to_bits(1.0f64)),
+        ]
+        for fp in fpairs {
+            let init = x86_cpu.Cpu.new()
+            init.gpr[x86_cpu.GPR_RDI] = DATA_PTR_SENTINEL
+            init.xmm_set(0u8, fp.0, 0u64)
+            init.xmm_set(1u8, fp.1, 0u64)
+            init.xmm_set(2u8, std.f64.to_bits(1.5f64), 0u64)
+            init.xmm_set(3u8, std.f64.to_bits(2.5f64), 0u64)
+            init.cf = true
+            init.of = true
+            init.sf = true
+            assert_all_16_cc_parity([0x66u8, 0x0Fu8, 0x2Eu8, 0xC1u8], init, data, empty)?
+            assert_all_16_cc_parity([0x66u8, 0x0Fu8, 0x2Eu8, 0xC1u8], init, data, [0xF2u8, 0x0Fu8, 0x58u8, 0xD3u8])?
+        }
+        let spairs: [(u32, u32); 4] = [
+            (std.f32.to_bits(1.0f32), std.f32.to_bits(2.0f32)),
+            (std.f32.to_bits(2.0f32), std.f32.to_bits(2.0f32)),
+            (std.f32.to_bits(3.0f32), std.f32.to_bits(2.0f32)),
+            (0x7FC0_0001u32, std.f32.to_bits(1.0f32)),
+        ]
+        for sp in spairs {
+            let init = x86_cpu.Cpu.new()
+            init.gpr[x86_cpu.GPR_RDI] = DATA_PTR_SENTINEL
+            init.xmm_set(0u8, sp.0.to_u64(), 0u64)
+            init.xmm_set(1u8, sp.1.to_u64(), 0u64)
+            assert_all_16_cc_parity([0x0Fu8, 0x2Eu8, 0xC1u8], init, data, empty)?
+        }
+    }
+}
+
+test "phase 1c bailout preserves prior live nzcv flags and exec block in place" {
+    provide { port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(64u64 * 1024u64)?
+        defer {
+            let _ = try arena.close()
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+        }
+
+        // 1. `add rax, rbx; ucomisd xmm0, xmm1; sub rax, rcx`:
+        //    When MXCSR is non-default, `ucomisd` bails out and MUST materialize `add`'s exact
+        //    5 flags (including `CF`, `OF`, `SF`, `ZF`, `PF`) even though `ucomisd` kills them!
+        let mx_insns = x86_decode_mini.decode_all([
+            0x48u8, 0x01u8, 0xD8u8,         // add rax, rbx
+            0x66u8, 0x0Fu8, 0x2Eu8, 0xC1u8, // ucomisd xmm0, xmm1 (bails on RC != 0)
+            0x48u8, 0x29u8, 0xC8u8,         // sub rax, rcx
+        ], 0x8000u64)?
+        let mx_blk = compile_block(mx_insns.view_of(), JitOptions.default())?
+        let mx_host = emit_block_to_arena(mut mx_blk, mut arena)?
+        let c = x86_cpu.Cpu.new()
+        c.write_gpr(.RAX, 0x7FFF_FFFF_FFFF_FFFFu64)
+        c.write_gpr(.RBX, 1u64) // sum = 0x8000_0000_0000_0000: CF=0, ZF=0, SF=1, OF=1, PF=1 (0x00)
+        c.set_mxcsr(0x3F80u32)  // round toward -inf
+        c.cf = true
+        c.zf = true
+        c.sf = false
+        c.of = false
+        c.set_pf(false)
+        let rm = exec_block_with_buf(mx_host, cpu_pg, mut c, 10u64)?
+        assert rm.reason == .Bailout && rm.raw_x0 == EXIT_BAILOUT && c.rip == 0x8003u64
+        assert !c.cf && !c.zf && c.sf && c.of && c.pf()
+
+        // 2. `add rax, rbx; movaps xmm0, [rdi+1]; xor eax, eax`: unaligned `movaps` bailout preserves `add` flags.
+        let al_insns = x86_decode_mini.decode_all([
+            0x48u8, 0x01u8, 0xD8u8,                 // add rax, rbx
+            0x0Fu8, 0x28u8, 0x47u8, 0x01u8,         // movaps xmm0, [rdi+1] (bails!)
+            0x31u8, 0xC0u8,                         // xor eax, eax
+        ], 0x8100u64)?
+        let al_blk = compile_block(al_insns.view_of(), JitOptions.default())?
+        let al_host = emit_block_to_arena(mut al_blk, mut arena)?
+        let c2 = x86_cpu.Cpu.new()
+        c2.write_gpr(.RAX, 0xFFFF_FFFF_FFFF_FFFFu64)
+        c2.write_gpr(.RBX, 2u64) // sum = 1: CF=1, ZF=0, SF=0, OF=0, PF=0 (0x01)
+        c2.write_gpr(.RDI, data_pg)
+        c2.cf = false
+        c2.zf = true
+        c2.sf = true
+        c2.of = true
+        c2.set_pf(true)
+        let ra = exec_block_with_buf(al_host, cpu_pg, mut c2, 10u64)?
+        assert ra.reason == .Bailout && c2.rip == 0x8103u64
+        assert c2.cf && !c2.zf && !c2.sf && !c2.of && !c2.pf()
+
+        // 3. `add rax, rbx; lock add qword [rdi+1], 1; xor eax, eax`: unaligned `LOCK` bailout preserves `add` flags.
+        let lk_insns = x86_decode_mini.decode_all([
+            0x48u8, 0x01u8, 0xD8u8,                         // add rax, rbx
+            0xF0u8, 0x48u8, 0x83u8, 0x47u8, 0x01u8, 0x01u8, // lock add qword [rdi+1], 1 (bails!)
+            0x31u8, 0xC0u8,                                 // xor eax, eax
+        ], 0x8200u64)?
+        let lk_blk = compile_block(lk_insns.view_of(), JitOptions.default())?
+        let lk_host = emit_block_to_arena(mut lk_blk, mut arena)?
+        let c3 = x86_cpu.Cpu.new()
+        c3.write_gpr(.RAX, 0xFFFF_FFFF_FFFF_FFFFu64)
+        c3.write_gpr(.RBX, 1u64) // sum = 0: CF=1, ZF=1, SF=0, OF=0, PF=1 (0x00)
+        c3.write_gpr(.RDI, data_pg)
+        c3.cf = false
+        c3.zf = false
+        c3.sf = true
+        c3.of = true
+        c3.set_pf(false)
+        let rl = exec_block_with_buf(lk_host, cpu_pg, mut c3, 10u64)?
+        assert rl.reason == .Bailout && c3.rip == 0x8203u64
+        assert c3.cf && c3.zf && !c3.sf && !c3.of && c3.pf()
+
+        // 4. `exec_block_in_place` via `call_jit` for normal fallthrough, `ret`, and `Bailout`
+        //    (including stale `ctx_entry` cleared and `frame.gpr[0]` updated).
+        let (nv_before, _) = port_guest_mem.capture_nv()
+        let ok_blk = compile_block(x86_decode_mini.decode_all([0x48u8, 0x83u8, 0xC0u8, 0x05u8], 0x9000u64)?.view_of(), JitOptions.default())?
+        let ok_host = emit_block_to_arena(mut ok_blk, mut arena)?
+        let ci = x86_cpu.Cpu.new()
+        ci.write_gpr(.RAX, 10u64)
+        ci.jx.ctx_entry = 99u64
+        x86_exec.write_cpu_raw(cpu_pg, ci)?
+        let frame = port_guest_mem.CallFrame.zero()
+        let (r_ok, miss_ok) = exec_block_in_place(ok_host, cpu_pg, 0x1234u64, 50u64, mut frame)?
+        assert r_ok.reason == .Fallthrough && r_ok.next_rip == 0x9004u64 && r_ok.raw_x0 == 0x9004u64
+        assert r_ok.insns_executed == 1u64 && miss_ok == 0u64 && frame.gpr[0u64] == 0x9004u64
+        assert port_guest_mem.rd_u64(cpu_pg + x86_cpu.OFF_GPR)? == 15u64
+        assert port_guest_mem.rd_u64(cpu_pg + x86_cpu.OFF_IC_TABLE)? == 0x1234u64
+
+        // `Bailout` path through `exec_block_in_place` reads `OFF_RIP` and `OFF_CTX_ENTRY`.
+        let cb = x86_cpu.Cpu.new()
+        cb.set_mxcsr(0x3F80u32)
+        x86_exec.write_cpu_raw(cpu_pg, cb)?
+        let (r_b, miss_b) = exec_block_in_place(mx_host, cpu_pg, 0u64, 20u64, mut frame)?
+        assert r_b.reason == .Bailout && r_b.raw_x0 == EXIT_BAILOUT && r_b.next_rip == 0x8003u64
+        assert r_b.insns_executed == 1u64 && miss_b == 0u64
+
+        // `Ret` path through `exec_block_in_place` (indirect exit reason `5 >= 3`).
+        let ret_blk = compile_block(x86_decode_mini.decode_all([0xC3u8], 0x9100u64)?.view_of(), JitOptions.default())?
+        let ret_host = emit_block_to_arena(mut ret_blk, mut arena)?
+        let rsp_top = stack_pg + stack_len - 0x40u64
+        port_guest_mem.wr_u64(rsp_top, 0xCAFE_BABEu64)?
+        let cr = x86_cpu.Cpu.new()
+        cr.write_gpr(.RSP, rsp_top)
+        x86_exec.write_cpu_raw(cpu_pg, cr)?
+        let (r_ret, miss_ret) = exec_block_in_place(ret_host, cpu_pg, 0u64, 10u64, mut frame)?
+        assert r_ret.reason == .Ret && r_ret.next_rip == 0xCAFE_BABEu64 && r_ret.insns_executed == 1u64 && miss_ret == 0u64
+
+        let (nv_after, _) = port_guest_mem.capture_nv()
+        assert nv_before.regs == nv_after.regs
+
+        // 5. Execute fused `test rax, rax; je` and `cmp al, 0; jne` compiled with `exit_live = 0`.
+        let .Compiled(f_test) = (compile_block_outcome_with_live_out(
+            x86_decode_mini.decode_all([0x48u8, 0x85u8, 0xC0u8, 0x74u8, 0x10u8], 0x9200u64)?.view_of(),
+            JitOptions.new_tuned(),
+            0u8,
+        )?) else {
+            assert false
+            return
+        }
+        let f_host = emit_block_to_arena(mut f_test, mut arena)?
+        let cf0 = x86_cpu.Cpu.new()
+        cf0.write_gpr(.RAX, 0u64)
+        let rf0 = exec_block_with_buf(f_host, cpu_pg, mut cf0, 10u64)?
+        assert rf0.reason == .CondBranch && rf0.next_rip == 0x9215u64 && rf0.insns_executed == 2u64
+        let cf1 = x86_cpu.Cpu.new()
+        cf1.write_gpr(.RAX, 0x8000_0000_0000_0000u64)
+        let rf1 = exec_block_with_buf(f_host, cpu_pg, mut cf1, 10u64)?
+        assert rf1.reason == .Fallthrough && rf1.next_rip == 0x9205u64 && rf1.insns_executed == 2u64
+
+        let .Compiled(f_cmp_al) = (compile_block_outcome_with_live_out(
+            x86_decode_mini.decode_all([0x3Cu8, 0x00u8, 0x75u8, 0x10u8], 0x9300u64)?.view_of(),
+            JitOptions.new_tuned(),
+            0u8,
+        )?) else {
+            assert false
+            return
+        }
+        let fa_host = emit_block_to_arena(mut f_cmp_al, mut arena)?
+        let cfa0 = x86_cpu.Cpu.new()
+        cfa0.write_gpr(.RAX, 0xFF00u64) // al == 0 even though ah != 0
+        let rfa0 = exec_block_with_buf(fa_host, cpu_pg, mut cfa0, 10u64)?
+        assert rfa0.reason == .Fallthrough && rfa0.next_rip == 0x9304u64
+        let cfa1 = x86_cpu.Cpu.new()
+        cfa1.write_gpr(.RAX, 0xFF01u64)
+        let rfa1 = exec_block_with_buf(fa_host, cpu_pg, mut cfa1, 10u64)?
+        assert rfa1.reason == .CondBranch && rfa1.next_rip == 0x9314u64
     }
 }

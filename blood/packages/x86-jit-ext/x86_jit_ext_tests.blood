@@ -1338,3 +1338,75 @@ test "phase 0c and 1a minmax daz gs teb stack tso ro range and dmb ishst" {
         assert port_guest_mem.rd_u64(teb_pg + 0x60u64)? == 123u64
     }
 }
+
+test "phase 1c ic probe flushes live nzcv and exec block in place reports missed ic" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(64u64 * 1024u64)?
+        let tbl = IcTable.with_default_ways(4u32)?
+        defer {
+            let _ = try tbl.destroy()
+            let _ = try arena.close()
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+        }
+        let site = tbl.allocate_site()?
+        let opts = x86_jit.JitOptions.default()
+        // Mixed block: `add rax, rbx; call rcx` with guarded indirect call + miss recording.
+        let .Compiled(call_ext) = (compile_ext_block_with_ic_guarded(
+            [
+                ins2(.Add, x86_ir.Operand.reg(.RAX), x86_ir.Operand.reg(.RBX), 0u32, 64u16, 0x7000u64),
+                ins1(.Call, x86_ir.Operand.reg(.RCX), 0u32, 64u16, 0x7004u64),
+            ],
+            opts,
+            .Some(site),
+            IcCompileOptions { guard_indirect_call: true, record_miss_site: true },
+        )?) else {
+            assert false
+            return
+        }
+        let call_host = emit_ext_block_to_arena(mut call_ext, mut arena)?
+        let tgt_blk = compile_ext_insn(ins2(.Mov, x86_ir.Operand.reg(.RDX), x86_ir.Operand.imm(0x55u64, 64u16), 0u32, 64u16, 0x9000u64), opts)?
+        let _ = x86_jit.emit_block_to_arena(mut tgt_blk, mut arena)?
+
+        let rsp_top = stack_pg + stack_len - 0x40u64
+        port_guest_mem.wr_u64(rsp_top - 8u64, 0x1111_2222_3333_4444u64)?
+
+        // 1. IC miss via `exec_block_in_place`: bails at `0x7004`, leaves `[RSP-8]` untouched,
+        //    reports `missed_ic == site.id + 1`, and preserves `add`'s exact flags (`OF=1, SF=1, PF=1`).
+        let c = x86_cpu.Cpu.new()
+        c.write_gpr(.RAX, 0x7FFF_FFFF_FFFF_FFFFu64)
+        c.write_gpr(.RBX, 1u64)
+        c.write_gpr(.RCX, 0x9000u64)
+        c.write_gpr(.RSP, rsp_top)
+        c.cf = true
+        c.zf = true
+        c.sf = false
+        c.of = false
+        c.set_pf(false)
+        x86_exec.write_cpu_raw(cpu_pg, c)?
+        let frame = port_guest_mem.CallFrame.zero()
+        let (rm, missed) = x86_jit.exec_block_in_place(call_host, cpu_pg, tbl.base_addr(), 10u64, mut frame)?
+        assert rm.reason == .Bailout && rm.next_rip == 0x7004u64 && rm.insns_executed == 1u64
+        assert missed == site.id.to_u64() + 1u64
+        assert port_guest_mem.rd_u64(rsp_top - 8u64)? == 0x1111_2222_3333_4444u64
+        let out_m = x86_exec.read_cpu_raw(cpu_pg)?
+        assert !out_m.cf && !out_m.zf && out_m.sf && out_m.of && out_m.pf()
+
+        // 2. Populate IC and re-run: chains straight into `tgt_blk`, pushes `0x7008`, preserves `add` flags,
+        //    and returns `missed_ic == 0`.
+        let _ = tbl.update_site(site.id, 0x9000u64, tgt_blk.chain_entry_addr())?
+        x86_exec.write_cpu_raw(cpu_pg, c)?
+        let (rh, missed_h) = x86_jit.exec_block_in_place(call_host, cpu_pg, tbl.base_addr(), 10u64, mut frame)?
+        assert rh.reason == .Fallthrough && rh.next_rip == 0x9004u64 && rh.insns_executed == 3u64
+        assert missed_h == 0u64
+        assert port_guest_mem.rd_u64(rsp_top - 8u64)? == 0x7008u64
+        let out_h = x86_exec.read_cpu_raw(cpu_pg)?
+        assert out_h.gpr[x86_cpu.GPR_RDX] == 0x55u64
+        assert !out_h.cf && !out_h.zf && out_h.sf && out_h.of && out_h.pf()
+    }
+}

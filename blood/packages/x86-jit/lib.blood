@@ -4,7 +4,7 @@
 ///
 /// Every compiled block is a standalone, position-independent native function
 /// with signature `fn(cpu: *mut x86_cpu.Cpu) -> u64` (callable via
-/// `port_guest_mem.call_fenced` or `port_guest_mem.call_plain`):
+/// `port_guest_mem.call_jit`, `call_plain`, or `call_fenced`):
 ///
 /// - **Public entry (`host_addr + 0`, word 0):**
 ///   1. `stp x27, x28, [sp, #-16]!` (preserves callee-saved `x27`/`x28` and
@@ -331,8 +331,9 @@ pub struct BlockExecResult {
 // Pure block compilation (`compile_block_outcome`, `compile_block`)
 // ---------------------------------------------------------------------------
 
-@derive(Copy)
-priv enum LowerStep {
+/// Outcome of attempting to lower a single decoded instruction into an `Emitter`.
+@derive(Copy, Eq, Show)
+pub enum LowerStep {
     /// Instruction lowered as a non-terminator; block compilation may continue.
     Continue
     /// Instruction lowered as a block terminator with `(exit_reason, next_rip, branch_target)`.
@@ -341,8 +342,211 @@ priv enum LowerStep {
     Bailout(BailoutReason)
 }
 
+/// Compiled block accompanied by the ordered `RuntimeBailKind` tags of all
+/// deferred runtime bailout sites emitted in the block.
+@derive(Eq)
+pub struct CompiledBlockWithMeta {
+    pub block: CompiledBlock
+    pub bail_kinds: Vec<RuntimeBailKind>
+}
+
+/// Outcome of `compile_block_outcome_with_meta`.
+pub enum CompileMetaOutcome {
+    Compiled(CompiledBlockWithMeta)
+    Bailout { at_rip: u64, reason: BailoutReason }
+}
+
+/// Snapshot metadata for all deferred runtime bailout sites recorded in `em`.
+pub fn Emitter.bail_sites(em: Emitter) -> Vec<BailSiteInfo> {
+    let out: Vec<BailSiteInfo> = Vec.with_capacity(em.bail_sites.len())
+    for s in em.bail_sites {
+        out.push(BailSiteInfo {
+            branch_pos: s.branch_pos
+            at_rip: s.at_rip
+            done_count: s.done_count
+            kind: s.kind
+        })
+    }
+    out
+}
+
+/// Return `true` iff `em.a` overflowed its capacity or branch reach.
+pub fn Emitter.overflow(em: Emitter) -> bool {
+    em.a.overflow()
+}
+
+/// Emit the canonical 5-word `x86_jit` prologue (word 4 = chained entry).
+pub fn Emitter.begin_prologue(mut em: Emitter) {
+    emit_prologue(mut em)
+}
+
+/// Flush any live flags still resident only in ARM64 `NZCV` into `Cpu.{cf,zf,sf,of,pfv}`.
+pub fn Emitter.flush_all_flags(mut em: Emitter) {
+    flush_flags(mut em, F_ALL)
+}
+
+/// Flush any live flags in `mask` still resident only in `NZCV` and mark `NZCV` unused.
+pub fn Emitter.flush_and_reset_flags(mut em: Emitter, mask: u8) {
+    flush_and_clobber_nzcv(mut em, mask & F_ALL)
+}
+
+/// Subtract `done_count` from `x27` (`R_BUDGET`). Does not clobber `NZCV`.
+pub fn Emitter.sub_budget(mut em: Emitter, done_count: u32) {
+    emit_sub_budget(mut em, done_count)
+}
+
+/// Emit a static exit targeting `target_rip` with optional patchable chain slot.
+pub fn Emitter.static_exit(
+    mut em: Emitter,
+    target_rip: u64,
+    reason: BlockExitReason,
+    kind: LinkKind,
+) {
+    emit_static_exit(mut em, target_rip, reason, kind)
+}
+
+/// Emit a dynamic exit whose next guest `RIP` is already in `x0`.
+pub fn Emitter.dynamic_exit(mut em: Emitter, reason: BlockExitReason) {
+    emit_dynamic_exit(mut em, reason)
+}
+
+/// Emit the tail `chain_check`, shared normal epilogue, and deferred bailout stubs.
+pub fn Emitter.end_epilogue(mut em: Emitter, insn_count: u32) {
+    emit_epilogue_and_patch(mut em, insn_count)
+}
+
+/// Validate an indirect `jmp`/`call` target operand and load it into `x0`
+/// (flushing live `NZCV` first if caller intends to execute an IC probe).
+pub fn Emitter.validate_and_load_indirect_target(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+) -> Option<BailoutReason> {
+    if check_insn_common(ins) is .Some(r) {
+        return .Some(r)
+    }
+    if ins.is_lock() {
+        return .Some(.UnsupportedPrefix { flags: x86_ir.InsnFlags.LOCK })
+    }
+    if has_disallowed_gs(ins, em.opts, false) {
+        return .Some(.UnsupportedSegment { seg: .GS })
+    }
+    if ins.op_count != 1u8 {
+        return .Some(.UnsupportedBranchTarget)
+    }
+    if validate_indirect_target(ins, 0u8) is .Some(r) {
+        return .Some(r)
+    }
+    emit_read_int_op(mut em, ins, 0u8, 64u32, R_T0)
+    .None
+}
+
+/// Push `ret_rip` onto the guest stack (`RSP -= 8; [RSP] = ret_rip`), preserving `x0` and `x3`.
+pub fn Emitter.push_return_rip(mut em: Emitter, ret_rip: u64) {
+    emit_push_return_rip(mut em, ret_rip)
+}
+
+/// Pop a 64-bit return RIP from `[RSP]` into `x0` and advance `RSP` by `8 + imm`.
+pub fn Emitter.ret_pop(mut em: Emitter, imm: u64) {
+    emit_ret_pop(mut em, imm)
+}
+
+/// Check common non-VEX instruction validity (excluding `LOCK`) and `GS:` policy.
+pub fn Emitter.check_common(em: Emitter, ins: x86_ir.DecodedInsn) -> Option<BailoutReason> {
+    if check_insn_common(ins) is .Some(r) {
+        return .Some(r)
+    }
+    if has_disallowed_gs(ins, em.opts, true) {
+        return .Some(.UnsupportedSegment { seg: .GS })
+    }
+    .None
+}
+
+/// Emit a single standalone instruction into `em` with all 5 architectural flags
+/// treated as live and flushed immediately into `Cpu` before returning.
+pub fn Emitter.emit_standalone_insn(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> LowerStep {
+    em.flags = flag_state_mem_all()
+    em.cur_live_out = F_ALL
+    let step = lower_one_insn(mut em, ins, done_count, ins.ip)
+    if !(step is .Bailout(_)) {
+        flush_and_clobber_nzcv(mut em, F_ALL)
+    }
+    step
+}
+
+/// Set the live-out flag bitmask for the next instruction lowered into `em`.
+pub fn Emitter.set_live_out(mut em: Emitter, mask: u8) {
+    em.cur_live_out = mask & F_ALL
+}
+
+/// Lower one instruction inside an active block compilation using `em`'s live
+/// `NZCV` state and previously set `cur_live_out` (without forcing an eager flush).
+pub fn Emitter.emit_block_insn(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+    expected_rip: u64,
+) -> LowerStep {
+    lower_one_insn(mut em, ins, done_count, expected_rip)
+}
+
+/// Compute intra-block backward flag liveness `live_in[0..=insns.len()]` for
+/// external block-compilation wrappers (e.g. `x86_jit_ext` IC compilation).
+pub fn compute_liveness(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+) -> Vec<u8> {
+    compute_block_liveness(insns, opts, exit_live_flags)
+}
+
+/// Consume `em` after `emit_epilogue_and_patch` and finalize a `CompiledBlockWithMeta`.
+pub fn Emitter.finish_block(
+    move em: Emitter,
+    guest_bytes: u32,
+    insn_count: u32,
+    exit_reason: BlockExitReason,
+    next_rip: u64,
+    branch_target: u64,
+) -> CompiledBlockWithMeta fails { JitError } {
+    if em.a.overflow() {
+        fail .AssemblerOverflow
+    }
+    let bail_kinds: Vec<RuntimeBailKind> = Vec.with_capacity(em.bail_sites.len())
+    for s in em.bail_sites {
+        bail_kinds.push(s.kind)
+    }
+    let entry_rip = em.entry_rip
+    let links = move em.links
+    let words = em.a.into_words()
+    if words.is_empty() || words.len() > (std.u32.MAX / 4u32).to_u64() {
+        fail .AssemblerOverflow
+    }
+    let host_bytes = (words.len() * 4u64).to_u32()
+    CompiledBlockWithMeta {
+        block: CompiledBlock {
+            entry_rip
+            guest_bytes
+            host_addr: 0u64
+            host_bytes
+            insn_count
+            exit_reason
+            next_rip
+            branch_target
+            aot_words: move words
+            links: move links
+        }
+        bail_kinds: move bail_kinds
+    }
+}
+
 /// Validate `opts` and compile the longest supported prefix of `insns` into
-/// position-independent ARM64 code without allocating `MAP_JIT` memory.
+/// position-independent ARM64 code without allocating `MAP_JIT` memory,
+/// keeping all 5 architectural flags (`FLAG_ALL = 0x1F`) live at every block
+/// exit / `jcc` / `call` / `ret`.
 ///
 /// Returns `CompileOutcome.Bailout { at_rip, reason }` when the first instruction
 /// cannot be lowered; stops cleanly with `BlockExitReason.Fallthrough` before any
@@ -351,6 +555,31 @@ pub fn compile_block_outcome(
     insns: [x86_ir.DecodedInsn],
     opts: JitOptions,
 ) -> CompileOutcome fails { JitError } {
+    compile_block_outcome_with_live_out(insns, opts, FLAG_ALL)?
+}
+
+/// Like `compile_block_outcome`, with an explicit `exit_live_flags` bitmask
+/// (`CF=1, PF=2, ZF=4, SF=8, OF=16`) assumed live at block exit / terminators.
+/// Passing `0` omits trailing flag flushes and enables `cmp reg, #0; je/jne`
+/// and `test reg, reg; je/jne` -> `cbz`/`cbnz` fusion.
+pub fn compile_block_outcome_with_live_out(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+) -> CompileOutcome fails { JitError } {
+    match move compile_block_outcome_with_meta(insns, opts, exit_live_flags)? {
+        .Compiled(meta) => .Compiled(move meta.block)
+        .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
+    }
+}
+
+/// Like `compile_block_outcome_with_live_out`, also returning the ordered
+/// `RuntimeBailKind` list for every deferred runtime bailout site emitted.
+pub fn compile_block_outcome_with_meta(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+) -> CompileMetaOutcome fails { JitError } {
     if opts.max_insns == 0u32 || opts.max_words == 0u64 {
         fail .InvalidOptions
     }
@@ -358,94 +587,129 @@ pub fn compile_block_outcome(
         fail .EmptyBlock
     }
 
-    let entry_rip = insns[0u64].ip
-    let em = emitter_new(entry_rip, opts)
-    emit_prologue(mut em)
+    let exit_mask = exit_live_flags & F_ALL
+    let slice_len = insns.len()
+    loop {
+        let cur_slice = insns[0u64..slice_len]
+        let entry_rip = cur_slice[0u64].ip
+        let live = compute_block_liveness(cur_slice, opts, exit_mask)
+        let em = emitter_new(entry_rip, opts)
+        emit_prologue(mut em)
 
-    let count: u32 = 0u32
-    let guest_bytes: u32 = 0u32
-    let expected_rip = entry_rip
-    let terminated = false
-    let exit_reason: BlockExitReason = .Fallthrough
-    let next_rip = entry_rip
-    let branch_target: u64 = 0u64
+        let count: u32 = 0u32
+        let guest_bytes: u32 = 0u32
+        let expected_rip = entry_rip
+        let terminated = false
+        let exit_reason: BlockExitReason = .Fallthrough
+        let next_rip = entry_rip
+        let branch_target: u64 = 0u64
+        let retry_prefix = false
 
-    let n = insns.len()
-    let i: u64 = 0u64
-    while i < n && count < opts.max_insns {
-        let ins = insns[i]
-        let ilen = ins.len.to_u32()
-        if guest_bytes > std.u32.MAX - ilen {
-            break
-        }
-        let step = lower_one_insn(mut em, ins, count, expected_rip)
-        match step {
-            .Continue => {
-                count += 1u32
-                guest_bytes += ilen
-                let nxt = ins.next_ip()
-                expected_rip = nxt
-                if nxt <= ins.ip {
-                    // Wraparound at `u64.MAX`: stop immediately after this instruction.
+        let i: u64 = 0u64
+        while i < slice_len && count < opts.max_insns {
+            let ins = cur_slice[i]
+            let ilen = ins.len.to_u32()
+            if guest_bytes > std.u32.MAX - ilen {
+                if count > 0u32 && live[i] != F_ALL {
+                    slice_len = i
+                    exit_mask = F_ALL
+                    retry_prefix = true
+                }
+                exit_mask = F_ALL
+                break
+            }
+
+            // Fuse `cmp reg, #0; je/jne` / `test reg, reg; je/jne` -> `cbz`/`cbnz`
+            // when all flags are dead after the branch.
+            if i + 1u64 < slice_len
+                && count + 1u32 < opts.max_insns
+                && (count == 0u32 || ins.ip == expected_rip)
+                && live[i + 2u64] == 0u8
+            {
+                let ins2 = cur_slice[i + 1u64]
+                let ilen2 = ins2.len.to_u32()
+                if ilen <= std.u32.MAX - ilen2 && guest_bytes <= std.u32.MAX - (ilen + ilen2) {
+                    if try_lower_fused_zero_jcc(mut em, ins, ins2, count) is .Some(step2) {
+                        match step2 {
+                            .Terminated { exit_reason: er, next_rip: nr, branch_target: bt } => {
+                                guest_bytes += ilen + ilen2
+                                count += 2u32
+                                terminated = true
+                                exit_reason = er
+                                next_rip = nr
+                                branch_target = bt
+                                break
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            em.cur_live_out = live[i + 1u64]
+            let step = lower_one_insn(mut em, ins, count, expected_rip)
+            match step {
+                .Continue => {
+                    count += 1u32
+                    guest_bytes += ilen
+                    let nxt = ins.next_ip()
+                    expected_rip = nxt
+                    if nxt <= ins.ip {
+                        break
+                    }
+                }
+                .Terminated { exit_reason: er, next_rip: nr, branch_target: bt } => {
+                    guest_bytes += ilen
+                    count += 1u32
+                    terminated = true
+                    exit_reason = er
+                    next_rip = nr
+                    branch_target = bt
+                    break
+                }
+                .Bailout(reason) => {
+                    if count == 0u32 {
+                        return .Bailout { at_rip: ins.ip, reason }
+                    }
+                    // If `ins` stopped compilation earlier than the liveness pass
+                    // predicted (e.g. a malformed operand width), recompile the
+                    // exact shorter prefix with `F_ALL` live at exit so no flag
+                    // was wrongly killed across the stop boundary.
+                    if live[i] != F_ALL {
+                        slice_len = i
+                        exit_mask = F_ALL
+                        retry_prefix = true
+                    } else {
+                        exit_mask = F_ALL
+                    }
                     break
                 }
             }
-            .Terminated { exit_reason: er, next_rip: nr, branch_target: bt } => {
-                guest_bytes += ilen
-                count += 1u32
-                terminated = true
-                exit_reason = er
-                next_rip = nr
-                branch_target = bt
-                break
-            }
-            .Bailout(reason) => {
-                if count == 0u32 {
-                    return .Bailout { at_rip: ins.ip, reason }
-                }
-                // Stop before the unsupported instruction so the runner falls
-                // through directly into `x86_interp.step_with` at `expected_rip`.
-                break
-            }
+            i += 1u64
         }
-        i += 1u64
-    }
 
-    if count == 0u32 {
-        return .Bailout { at_rip: entry_rip, reason: .InvalidInstruction }
-    }
+        if retry_prefix {
+            continue
+        }
 
-    if !terminated {
-        emit_sub_budget(mut em, count)
-        emit_static_exit(mut em, expected_rip, .Fallthrough, .Fallthrough)
-        exit_reason = .Fallthrough
-        next_rip = expected_rip
-        branch_target = 0u64
-    }
+        if count == 0u32 {
+            return .Bailout { at_rip: entry_rip, reason: .InvalidInstruction }
+        }
 
-    emit_epilogue_and_patch(mut em, count)
+        if !terminated {
+            let final_live = if i < slice_len { F_ALL } else { live[count.to_u64()] }
+            flush_flags(mut em, exit_mask | final_live)
+            emit_sub_budget(mut em, count)
+            emit_static_exit(mut em, expected_rip, .Fallthrough, .Fallthrough)
+            exit_reason = .Fallthrough
+            next_rip = expected_rip
+            branch_target = 0u64
+        }
 
-    if em.a.overflow() {
-        fail .AssemblerOverflow
+        emit_epilogue_and_patch(mut em, count)
+        let meta = em.finish_block(guest_bytes, count, exit_reason, next_rip, branch_target)?
+        return .Compiled(move meta)
     }
-    let words = em.a.into_words()
-    if words.is_empty() || words.len() > (std.u32.MAX / 4u32).to_u64() {
-        fail .AssemblerOverflow
-    }
-    let host_bytes = (words.len() * 4u64).to_u32()
-
-    .Compiled(CompiledBlock {
-        entry_rip
-        guest_bytes
-        host_addr: 0u64
-        host_bytes
-        insn_count: count
-        exit_reason
-        next_rip
-        branch_target
-        aot_words: move words
-        links: move em.links
-    })
 }
 
 /// Pure ARM64 block compiler returning `CompiledBlock` directly or failing with
@@ -616,7 +880,8 @@ pub fn compile_from_guest_with_opts(
     }
 }
 
-/// Instruction dispatcher combining `lower_cf`, `lower_int`, and `lower_sse`.
+/// Unified instruction dispatcher combining `lower_vex`, `lower_atomic`,
+/// `lower_bit_cmov`, `lower_cf`, `lower_int`, `lower_sse`, and `lower_neon_sse`.
 priv fn lower_one_insn(
     mut em: Emitter,
     ins: x86_ir.DecodedInsn,
@@ -633,13 +898,8 @@ priv fn lower_one_insn(
         && ins.rounding_control == x86_ir.ROUNDING_NONE
         && ins.op_count.to_u64() <= x86_ir.MAX_OPERANDS
     {
-        if !em.opts.gs_teb {
-            for oi in 0u8..ins.op_count {
-                let op = ins.op(oi)
-                if op.kind == .Mem && op.mem.seg == .GS {
-                    return .Bailout(.UnsupportedSegment { seg: .GS })
-                }
-            }
+        if has_disallowed_gs(ins, em.opts, false) {
+            return .Bailout(.UnsupportedSegment { seg: .GS })
         }
         if try_lower_vex(mut em, ins, done_count) is .Some(step) {
             return step
@@ -648,13 +908,17 @@ priv fn lower_one_insn(
     if check_insn_common(ins) is .Some(reason) {
         return .Bailout(reason)
     }
-    if !em.opts.gs_teb && ins.mnemonic != .Lea {
-        for oi in 0u8..ins.op_count {
-            let op = ins.op(oi)
-            if op.kind == .Mem && op.mem.seg == .GS {
-                return .Bailout(.UnsupportedSegment { seg: .GS })
-            }
-        }
+    if has_disallowed_gs(ins, em.opts, true) {
+        return .Bailout(.UnsupportedSegment { seg: .GS })
+    }
+    if try_lower_atomic(mut em, ins, done_count) is .Some(step) {
+        return step
+    }
+    if try_lower_bit_cmov(mut em, ins, done_count) is .Some(step) {
+        return step
+    }
+    if ins.is_lock() {
+        return .Bailout(.UnsupportedPrefix { flags: x86_ir.InsnFlags.LOCK })
     }
     if try_lower_cf(mut em, ins, done_count) is .Some(step) {
         return step
@@ -663,6 +927,9 @@ priv fn lower_one_insn(
         return step
     }
     if try_lower_sse(mut em, ins, done_count) is .Some(step) {
+        return step
+    }
+    if try_lower_neon_sse(mut em, ins, done_count) is .Some(step) {
         return step
     }
     .Bailout(.UnsupportedMnemonic { mnemonic: ins.mnemonic })
