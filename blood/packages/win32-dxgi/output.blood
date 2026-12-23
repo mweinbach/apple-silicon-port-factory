@@ -1,0 +1,495 @@
+/// `IDXGIOutput`..`IDXGIOutput6` COM methods (exact Windows x64 vtable: 29
+/// slots, `0..=28`).
+namespace win32_dxgi
+
+// ---------------------------------------------------------------------------
+// IDXGIOutput6 vtable slot indices (0..=28)
+// ---------------------------------------------------------------------------
+
+pub const OUT_QUERY_INTERFACE: u64 = 0
+pub const OUT_ADD_REF: u64 = 1
+pub const OUT_RELEASE: u64 = 2
+pub const OUT_SET_PRIVATE_DATA: u64 = 3
+pub const OUT_SET_PRIVATE_DATA_INTERFACE: u64 = 4
+pub const OUT_GET_PRIVATE_DATA: u64 = 5
+pub const OUT_GET_PARENT: u64 = 6
+pub const OUT_GET_DESC: u64 = 7
+pub const OUT_GET_DISPLAY_MODE_LIST: u64 = 8
+pub const OUT_FIND_CLOSEST_MATCHING_MODE: u64 = 9
+pub const OUT_WAIT_FOR_VBLANK: u64 = 10
+pub const OUT_TAKE_OWNERSHIP: u64 = 11
+pub const OUT_RELEASE_OWNERSHIP: u64 = 12
+pub const OUT_GET_GAMMA_CONTROL_CAPABILITIES: u64 = 13
+pub const OUT_SET_GAMMA_CONTROL: u64 = 14
+pub const OUT_GET_GAMMA_CONTROL: u64 = 15
+pub const OUT_SET_DISPLAY_SURFACE: u64 = 16
+pub const OUT_GET_DISPLAY_SURFACE_DATA: u64 = 17
+pub const OUT_GET_FRAME_STATISTICS: u64 = 18
+pub const OUT_GET_DISPLAY_MODE_LIST1: u64 = 19
+pub const OUT_FIND_CLOSEST_MATCHING_MODE1: u64 = 20
+pub const OUT_GET_DISPLAY_SURFACE_DATA1: u64 = 21
+pub const OUT_DUPLICATE_OUTPUT: u64 = 22
+pub const OUT_SUPPORTS_OVERLAYS: u64 = 23
+pub const OUT_CHECK_OVERLAY_SUPPORT: u64 = 24
+pub const OUT_CHECK_OVERLAY_COLOR_SPACE_SUPPORT: u64 = 25
+pub const OUT_DUPLICATE_OUTPUT1: u64 = 26
+pub const OUT_GET_DESC1: u64 = 27
+pub const OUT_CHECK_HARDWARE_COMPOSITION_SUPPORT: u64 = 28
+
+// ---------------------------------------------------------------------------
+// Internal helpers & display-mode matching
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff `format` is a scanout-capable `DXGI_FORMAT` for display modes.
+pub fn mode_format_supported(format: u32) -> bool {
+    format is DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        | DXGI_FORMAT_B8G8R8A8_UNORM
+        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        | DXGI_FORMAT_R10G10B10A2_UNORM
+        | DXGI_FORMAT_R16G16B16A16_FLOAT
+}
+
+priv fn resolve_output_data(st: DxgiState, this_va: u64) -> Option<OutputData> needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(this_va) else { return .None }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Output(o) => .Some(o)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn output_info_for(st: DxgiState, idx: u32) -> Option<view OutputInfo> from { st } {
+    let i = idx.to_u64()
+    if i < st.adapter.outputs.len() {
+        return .Some(st.adapter.outputs[i])
+    }
+    if !st.adapter.outputs.is_empty() {
+        return .Some(st.adapter.outputs[0])
+    }
+    .None
+}
+
+priv fn build_output_desc1(info: OutputInfo) -> OutputDesc1 {
+    OutputDesc1 {
+        device_name: info.device_name.clone()
+        desktop_rect: info.desktop_rect
+        attached_to_desktop: if info.attached_to_desktop { 1 } else { 0 }
+        rotation: info.rotation
+        monitor: info.monitor
+        bits_per_color: info.bits_per_color
+        color_space: info.color_space
+        red_primary: info.red_primary
+        green_primary: info.green_primary
+        blue_primary: info.blue_primary
+        white_point: info.white_point
+        min_luminance: info.min_luminance
+        max_luminance: info.max_luminance
+        max_full_frame_luminance: info.max_full_frame_luminance
+    }
+}
+
+priv fn abs_diff_u32(a: u32, b: u32) -> u64 {
+    if a >= b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn mode_hz(num: u32, den: u32) -> f64 {
+    if den == 0 {
+        num.to_f64()
+    } else {
+        num.to_f64() / den.to_f64()
+    }
+}
+
+/// Compare two `DisplayMode` candidates against `want` per Microsoft Learn
+/// `IDXGIOutput::FindClosestMatchingMode` (returns `true` if `a` beats `b`).
+/// Uses `f64` for cross-products so arbitrary `u32` inputs cannot overflow.
+priv fn mode_is_better(a: DisplayMode, b: DisplayMode, want: ModeDesc, native_w: u32, native_h: u32) -> bool {
+    if want.width == 0 && want.height == 0 {
+        let a_nat = a.width == native_w && a.height == native_h
+        let b_nat = b.width == native_w && b.height == native_h
+        if a_nat != b_nat {
+            return a_nat
+        }
+        let da = abs_diff_u32(a.width, native_w) + abs_diff_u32(a.height, native_h)
+        let db = abs_diff_u32(b.width, native_w) + abs_diff_u32(b.height, native_h)
+        if da != db {
+            return da < db
+        }
+    } else {
+        let da = abs_diff_u32(a.width, want.width) + abs_diff_u32(a.height, want.height)
+        let db = abs_diff_u32(b.width, want.width) + abs_diff_u32(b.height, want.height)
+        if da != db {
+            return da < db
+        }
+        let aa = std.f64.abs(a.width.to_f64() * want.height.to_f64() - want.width.to_f64() * a.height.to_f64())
+        let ab = std.f64.abs(b.width.to_f64() * want.height.to_f64() - want.width.to_f64() * b.height.to_f64())
+        if aa != ab {
+            return aa < ab
+        }
+    }
+
+    let ha = mode_hz(a.refresh_num, a.refresh_den)
+    let hb = mode_hz(b.refresh_num, b.refresh_den)
+    if want.refresh_num > 0 && want.refresh_den > 0 {
+        let target = want.refresh_num.to_f64() / want.refresh_den.to_f64()
+        let ra = std.f64.abs(ha - target)
+        let rb = std.f64.abs(hb - target)
+        if ra != rb {
+            return ra < rb
+        }
+    } else if ha != hb {
+        // Unspecified refresh rate picks the highest available refresh rate.
+        return ha > hb
+    }
+
+    if want.scanline_ordering != 0 {
+        let sa = a.scanline_ordering == want.scanline_ordering
+        let sb = b.scanline_ordering == want.scanline_ordering
+        if sa != sb {
+            return sa
+        }
+    }
+    if want.scaling != 0 {
+        let ca = a.scaling == want.scaling
+        let cb = b.scaling == want.scaling
+        if ca != cb {
+            return ca
+        }
+    }
+    false
+}
+
+/// Select the closest matching `DisplayMode` from `modes` for `want`.
+pub fn find_closest_mode(
+    modes: [DisplayMode],
+    want: ModeDesc,
+    native_w: u32,
+    native_h: u32,
+) -> Option<DisplayMode> {
+    if modes.is_empty() {
+        return .None
+    }
+    let best = modes[0]
+    for i in 1u64..modes.len() {
+        let cand = modes[i]
+        if mode_is_better(cand, best, want, native_w, native_h) {
+            best = cand
+        }
+    }
+    .Some(best)
+}
+
+/// Read monotonic QPC (10 MHz) ticks and scaled vblank count from `cntvct`/`cntfrq`.
+priv fn sample_vblank_and_qpc(refresh_hz: u32) -> (u32, i64) needs { port_guest_mem.GuestMemSys } {
+    let ticks = port_guest_mem.GuestMemSys.cntvct()
+    let freq = port_guest_mem.GuestMemSys.cntfrq()
+    let hz = std.num.max(refresh_hz, 1).to_u64()
+    if freq == 0 {
+        return (0, 0)
+    }
+    // Split quotient + remainder to avoid `ticks * 10_000_000` u64 overflow.
+    let q = ticks / freq
+    let r = ticks % freq
+    let qpc_u64 = std.u64.saturating_add(
+        std.u64.saturating_mul(q, 10_000_000),
+        (r * 10_000_000) / freq,
+    )
+    let vblanks_u64 = std.u64.saturating_add(
+        std.u64.saturating_mul(q, hz),
+        (r * hz) / freq,
+    )
+    let qpc_clamped = std.num.min(qpc_u64, std.i64.MAX.cast_unsigned()).cast_signed()
+    ((vblanks_u64 & 0xFFFF_FFFFu64).to_u32(), qpc_clamped)
+}
+
+// ---------------------------------------------------------------------------
+// IDXGIOutput..IDXGIOutput6 methods
+// ---------------------------------------------------------------------------
+
+/// `IDXGIOutput::GetDesc` (slot 7, 96 bytes).
+pub fn output_get_desc(st: DxgiState, this_va: u64, p_desc_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_desc_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(od) = resolve_output_data(st, this_va) else { return E_INVALIDARG }
+    let .Some(info) = output_info_for(st, od.output_index) else { return DXGI_ERROR_NOT_FOUND }
+    let d = build_output_desc1(info)
+    if d.write_desc_guest(p_desc_va) { S_OK } else { E_INVALIDARG }
+}
+
+/// `IDXGIOutput6::GetDesc1` (slot 27, 152 bytes).
+pub fn output_get_desc1(st: DxgiState, this_va: u64, p_desc_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_desc_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(od) = resolve_output_data(st, this_va) else { return E_INVALIDARG }
+    let .Some(info) = output_info_for(st, od.output_index) else { return DXGI_ERROR_NOT_FOUND }
+    let d = build_output_desc1(info)
+    if d.write_desc1_guest(p_desc_va) { S_OK } else { E_INVALIDARG }
+}
+
+priv fn output_get_mode_list_impl(
+    st: DxgiState,
+    this_va: u64,
+    format: u32,
+    p_num_modes_va: u64,
+    p_desc_va: u64,
+    is_desc1: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(cap_u32) = read_guest_u32(p_num_modes_va) else { return DXGI_ERROR_INVALID_CALL }
+    let .Some(od) = resolve_output_data(st, this_va) else { return E_INVALIDARG }
+    if !mode_format_supported(format) {
+        let _ = write_guest_u32(p_num_modes_va, 0)
+        return S_OK
+    }
+    let .Some(info) = output_info_for(st, od.output_index) else {
+        let _ = write_guest_u32(p_num_modes_va, 0)
+        return S_OK
+    }
+    let total = info.modes.len()
+    if p_desc_va == 0 {
+        let _ = write_guest_u32(p_num_modes_va, std.num.min(total, std.u32.MAX.to_u64()).to_u32())
+        return S_OK
+    }
+    let stride = if is_desc1 { DXGI_MODE_DESC1_SIZE } else { DXGI_MODE_DESC_SIZE }
+    let n = std.num.min(cap_u32.to_u64(), total)
+    let total_bytes = match (try port_bytes.checked_mul_u64(n, stride)) {
+        .Ok(b) => b
+        .Err(_) => return E_INVALIDARG
+    }
+    if !guest_range_ok(p_desc_va, total_bytes) {
+        return E_INVALIDARG
+    }
+    for i in 0u64..n {
+        let dm = info.modes[i]
+        let md = ModeDesc {
+            width: dm.width
+            height: dm.height
+            refresh_num: dm.refresh_num
+            refresh_den: dm.refresh_den
+            format
+            scanline_ordering: dm.scanline_ordering
+            scaling: dm.scaling
+        }
+        let dst = p_desc_va + i * stride
+        if is_desc1 {
+            let md1 = ModeDesc1 { mode: md, stereo: 0 }
+            let _ = md1.write_guest(dst)
+        } else {
+            let _ = md.write_guest(dst)
+        }
+    }
+    let _ = write_guest_u32(p_num_modes_va, n.to_u32())
+    if n < total { DXGI_ERROR_MORE_DATA } else { S_OK }
+}
+
+/// `IDXGIOutput::GetDisplayModeList` (slot 8).
+pub fn output_get_display_mode_list(
+    st: DxgiState,
+    this_va: u64,
+    format: u32,
+    p_num_modes_va: u64,
+    p_desc_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    output_get_mode_list_impl(st, this_va, format, p_num_modes_va, p_desc_va, false)
+}
+
+/// `IDXGIOutput1::GetDisplayModeList1` (slot 19).
+pub fn output_get_display_mode_list1(
+    st: DxgiState,
+    this_va: u64,
+    format: u32,
+    p_num_modes_va: u64,
+    p_desc_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    output_get_mode_list_impl(st, this_va, format, p_num_modes_va, p_desc_va, true)
+}
+
+priv fn output_find_closest_impl(
+    st: DxgiState,
+    this_va: u64,
+    p_want_va: u64,
+    p_out_va: u64,
+    concerned_device_va: u64,
+    is_desc1: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(od) = resolve_output_data(st, this_va) else { return E_INVALIDARG }
+    let .Some(want) = ModeDesc.read_guest(p_want_va) else { return DXGI_ERROR_INVALID_CALL }
+    if p_out_va == 0 {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    if want.format == 0 && concerned_device_va == 0 {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    if (want.width == 0) != (want.height == 0) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    let out_size = if is_desc1 { DXGI_MODE_DESC1_SIZE } else { DXGI_MODE_DESC_SIZE }
+    if !zero_guest_range(p_out_va, out_size) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    let fmt = if want.format == 0 { DXGI_FORMAT_R8G8B8A8_UNORM } else { want.format }
+    if !mode_format_supported(fmt) {
+        return DXGI_ERROR_NOT_FOUND
+    }
+    let .Some(info) = output_info_for(st, od.output_index) else { return DXGI_ERROR_NOT_FOUND }
+    let (nat_w, nat_h) = info.native_size()
+    let .Some(best) = find_closest_mode(info.modes.view_of(), want, nat_w, nat_h) else {
+        return DXGI_ERROR_NOT_FOUND
+    }
+    let md = ModeDesc {
+        width: best.width
+        height: best.height
+        refresh_num: best.refresh_num
+        refresh_den: best.refresh_den
+        format: fmt
+        scanline_ordering: best.scanline_ordering
+        scaling: best.scaling
+    }
+    if is_desc1 {
+        let md1 = ModeDesc1 { mode: md, stereo: 0 }
+        if md1.write_guest(p_out_va) { S_OK } else { DXGI_ERROR_INVALID_CALL }
+    } else if md.write_guest(p_out_va) {
+        S_OK
+    } else {
+        DXGI_ERROR_INVALID_CALL
+    }
+}
+
+/// `IDXGIOutput::FindClosestMatchingMode` (slot 9).
+pub fn output_find_closest_matching_mode(
+    st: DxgiState,
+    this_va: u64,
+    p_want_va: u64,
+    p_out_va: u64,
+    concerned_device_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    output_find_closest_impl(st, this_va, p_want_va, p_out_va, concerned_device_va, false)
+}
+
+/// `IDXGIOutput1::FindClosestMatchingMode1` (slot 20).
+pub fn output_find_closest_matching_mode1(
+    st: DxgiState,
+    this_va: u64,
+    p_want_va: u64,
+    p_out_va: u64,
+    concerned_device_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    output_find_closest_impl(st, this_va, p_want_va, p_out_va, concerned_device_va, true)
+}
+
+/// `IDXGIOutput::WaitForVBlank` (slot 10).
+pub fn output_wait_for_vblank(st: DxgiState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .Output) {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `IDXGIOutput::TakeOwnership` (slot 11).
+pub fn output_take_ownership(
+    mut st: DxgiState,
+    this_va: u64,
+    device_va: u64,
+    exclusive_u32: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(od) = resolve_output_data(st, this_va) else { return E_INVALIDARG }
+    if device_va == 0 {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    let exclusive = exclusive_u32 != 0
+    for i in 0u64..st.output_owners.len() {
+        let cur = st.output_owners[i]
+        if cur.output_index == od.output_index
+            && cur.owner_id != od.owner_id
+            && cur.device_va != device_va
+            && (cur.exclusive || exclusive)
+        {
+            return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+        }
+    }
+    for i in 0u64..st.output_owners.len() {
+        if st.output_owners[i].owner_id == od.owner_id {
+            st.output_owners[i] = OutputOwnership {
+                output_index: od.output_index
+                owner_id: od.owner_id
+                device_va
+                exclusive
+            }
+            return S_OK
+        }
+    }
+    st.output_owners.push(OutputOwnership {
+        output_index: od.output_index
+        owner_id: od.owner_id
+        device_va
+        exclusive
+    })
+    S_OK
+}
+
+/// `IDXGIOutput::ReleaseOwnership` (slot 12).
+pub fn output_release_ownership(mut st: DxgiState, this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(od) = resolve_output_data(st, this_va) else { return }
+    com_release_output_owner(mut st,od.owner_id)
+}
+
+/// `IDXGIOutput::GetFrameStatistics` (slot 18, 32 bytes).
+pub fn output_get_frame_statistics(st: DxgiState, this_va: u64, p_stats_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_stats_va == 0 {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    let .Some(od) = resolve_output_data(st, this_va) else { return E_INVALIDARG }
+    let hz: u32 = match output_info_for(st, od.output_index) {
+        .Some(info) => info.refresh_hz()
+        .None => 60
+    }
+    let (vblanks, qpc) = sample_vblank_and_qpc(hz)
+    let pr = if st.last_present_refresh != 0 { st.last_present_refresh } else { vblanks }
+    let fs = FrameStatistics {
+        present_count: st.global_presents
+        present_refresh_count: pr
+        sync_refresh_count: std.num.max(vblanks, pr)
+        sync_qpc_time: qpc
+        sync_gpu_time: qpc
+    }
+    if fs.write_guest(p_stats_va) { S_OK } else { DXGI_ERROR_INVALID_CALL }
+}
+
+/// `IDXGIOutput2::SupportsOverlays` (slot 23).
+pub fn output_supports_overlays() -> u32 { 0 }
+
+/// `IDXGIOutput3::CheckOverlaySupport` (slot 24),
+/// `IDXGIOutput4::CheckOverlayColorSpaceSupport` (slot 25), and
+/// `IDXGIOutput6::CheckHardwareCompositionSupport` (slot 28).
+pub fn output_check_zero_flags(st: DxgiState, this_va: u64, p_flags_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .Output) {
+        return E_INVALIDARG
+    }
+    if p_flags_va == 0 || !write_guest_u32(p_flags_va, 0) {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// Honest `E_NOTIMPL` helper for gamma/surface-copy slots (13..=17, 21).
+pub fn output_not_impl(st: DxgiState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .Output) {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}
+
+/// Honest `E_NOTIMPL` helper for `DuplicateOutput` (slot 22) and `DuplicateOutput1` (slot 26).
+pub fn output_duplicate_not_impl(st: DxgiState, this_va: u64, pp_dupl_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_dupl_va != 0 {
+        let _ = write_guest_u64(pp_dupl_va, 0)
+    }
+    if !st.is_live_kind(this_va, .Output) {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}

@@ -1,0 +1,416 @@
+/// `dxgi.dll` factory creation entry points and `IDXGIFactory`..`IDXGIFactory7`
+/// COM methods (exact Windows x64 vtable: 32 slots, `0..=31`).
+namespace win32_dxgi
+
+// ---------------------------------------------------------------------------
+// IDXGIFactory7 vtable slot indices (0..=31)
+// ---------------------------------------------------------------------------
+
+pub const FAC_QUERY_INTERFACE: u64 = 0
+pub const FAC_ADD_REF: u64 = 1
+pub const FAC_RELEASE: u64 = 2
+pub const FAC_SET_PRIVATE_DATA: u64 = 3
+pub const FAC_SET_PRIVATE_DATA_INTERFACE: u64 = 4
+pub const FAC_GET_PRIVATE_DATA: u64 = 5
+pub const FAC_GET_PARENT: u64 = 6
+pub const FAC_ENUM_ADAPTERS: u64 = 7
+pub const FAC_MAKE_WINDOW_ASSOCIATION: u64 = 8
+pub const FAC_GET_WINDOW_ASSOCIATION: u64 = 9
+pub const FAC_CREATE_SWAP_CHAIN: u64 = 10
+pub const FAC_CREATE_SOFTWARE_ADAPTER: u64 = 11
+pub const FAC_ENUM_ADAPTERS1: u64 = 12
+pub const FAC_IS_CURRENT: u64 = 13
+pub const FAC_IS_WINDOWED_STEREO_ENABLED: u64 = 14
+pub const FAC_CREATE_SWAP_CHAIN_FOR_HWND: u64 = 15
+pub const FAC_CREATE_SWAP_CHAIN_FOR_CORE_WINDOW: u64 = 16
+pub const FAC_GET_SHARED_RESOURCE_ADAPTER_LUID: u64 = 17
+pub const FAC_REGISTER_STEREO_STATUS_WINDOW: u64 = 18
+pub const FAC_REGISTER_STEREO_STATUS_EVENT: u64 = 19
+pub const FAC_UNREGISTER_STEREO_STATUS: u64 = 20
+pub const FAC_REGISTER_OCCLUSION_STATUS_WINDOW: u64 = 21
+pub const FAC_REGISTER_OCCLUSION_STATUS_EVENT: u64 = 22
+pub const FAC_UNREGISTER_OCCLUSION_STATUS: u64 = 23
+pub const FAC_CREATE_SWAP_CHAIN_FOR_COMPOSITION: u64 = 24
+pub const FAC_GET_CREATION_FLAGS: u64 = 25
+pub const FAC_ENUM_ADAPTER_BY_LUID: u64 = 26
+pub const FAC_ENUM_WARP_ADAPTER: u64 = 27
+pub const FAC_CHECK_FEATURE_SUPPORT: u64 = 28
+pub const FAC_ENUM_ADAPTER_BY_GPU_PREFERENCE: u64 = 29
+pub const FAC_REGISTER_ADAPTERS_CHANGED_EVENT: u64 = 30
+pub const FAC_UNREGISTER_ADAPTERS_CHANGED_EVENT: u64 = 31
+
+// ---------------------------------------------------------------------------
+// DLL exports
+// ---------------------------------------------------------------------------
+
+/// `CreateDXGIFactory(riid, ppFactory)`.
+pub fn create_dxgi_factory(
+    mut st: DxgiState,
+    riid_va: u64,
+    pp_factory_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    create_dxgi_factory2(mut st, 0, riid_va, pp_factory_va)
+}
+
+/// `CreateDXGIFactory1(riid, ppFactory)`.
+pub fn create_dxgi_factory1(
+    mut st: DxgiState,
+    riid_va: u64,
+    pp_factory_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    create_dxgi_factory2(mut st, 0, riid_va, pp_factory_va)
+}
+
+/// `CreateDXGIFactory2(Flags, riid, ppFactory)`.
+///
+/// Rejects unknown creation flag bits outside `DXGI_CREATE_FACTORY_DEBUG` with
+/// `DXGI_ERROR_INVALID_CALL` and validates the requested IID before allocating
+/// any COM slot or guest header.
+pub fn create_dxgi_factory2(
+    mut st: DxgiState,
+    flags: u32,
+    riid_va: u64,
+    pp_factory_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_factory_va == 0 || !write_guest_u64(pp_factory_va, 0) {
+        return E_POINTER
+    }
+    if (flags & (std.u32.MAX ^ DXGI_CREATE_FACTORY_DEBUG)) != 0 {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    let .Some(riid) = Guid.read_guest(riid_va) else { return E_INVALIDARG }
+    if !ComKind.Factory.supports_iid(riid) {
+        return E_NOINTERFACE
+    }
+    let payload = ComPayload.Factory(FactoryData { flags, window: 0, mwa_flags: 0 })
+    let .Some((_, guest_va)) = com_alloc_object(mut st,0, move payload) else {
+        return E_OUTOFMEMORY
+    }
+    let _ = write_guest_u64(pp_factory_va, guest_va)
+    S_OK
+}
+
+/// `DXGIDeclareAdapterRemovalSupport()`.
+pub fn dxgi_declare_adapter_removal_support(mut st: DxgiState) -> u32 {
+    if st.destroyed {
+        return E_FAIL
+    }
+    st.adapter_removal_declared = true
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn spawn_adapter_for_factory(
+    mut st: DxgiState,
+    factory_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let payload = ComPayload.Adapter(AdapterData { adapter_index: 0 })
+    let .Some((_, guest_va)) = com_alloc_object(mut st,factory_va, move payload) else {
+        return .None
+    }
+    let _ = com_add_ref(mut st, factory_va)
+    .Some(guest_va)
+}
+
+// ---------------------------------------------------------------------------
+// IDXGIFactory..IDXGIFactory7 methods
+// ---------------------------------------------------------------------------
+
+/// `IDXGIFactory::EnumAdapters` (slot 7) and `IDXGIFactory1::EnumAdapters1` (slot 12).
+pub fn factory_enum_adapters(
+    mut st: DxgiState,
+    this_va: u64,
+    adapter_idx: u32,
+    pp_adapter_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_adapter_va == 0 || !write_guest_u64(pp_adapter_va, 0) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    if !st.is_live_kind(this_va, .Factory) {
+        return E_INVALIDARG
+    }
+    if adapter_idx != 0 || !st.adapter.present {
+        return DXGI_ERROR_NOT_FOUND
+    }
+    let .Some(adp_va) = spawn_adapter_for_factory(mut st, this_va) else {
+        return E_OUTOFMEMORY
+    }
+    let _ = write_guest_u64(pp_adapter_va, adp_va)
+    S_OK
+}
+
+/// `IDXGIFactory::MakeWindowAssociation` (slot 8).
+pub fn factory_make_window_association(
+    mut st: DxgiState,
+    this_va: u64,
+    hwnd: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if (flags & (std.u32.MAX ^ DXGI_MWA_VALID)) != 0 {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    if hwnd == 0 && flags != 0 {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let .Some(entry) = com_take_entry(mut st,h) else { return E_INVALIDARG }
+    let prev_hwnd: u64 = 0
+    let ok = false
+    let next_payload = match move entry.payload {
+        .Factory(f) => {
+            prev_hwnd = f.window
+            ok = true
+            ComPayload.Factory(FactoryData { flags: f.flags, window: hwnd, mwa_flags: flags })
+        }
+        other => move other
+    }
+    entry.payload = move next_payload
+    com_put_entry(mut st,h, move entry)
+    if !ok {
+        return E_INVALIDARG
+    }
+    if prev_hwnd != 0 && prev_hwnd != hwnd {
+        if st.mwa_map.lookup(prev_hwnd) is .Some(mwa) && mwa.owner_factory_va == this_va {
+            let _ = st.mwa_map.remove(prev_hwnd)
+        }
+    }
+    if hwnd != 0 {
+        st.mwa_map.insert(hwnd, MwaEntry { owner_factory_va: this_va, flags })
+    }
+    S_OK
+}
+
+/// `IDXGIFactory::GetWindowAssociation` (slot 9).
+pub fn factory_get_window_association(
+    st: DxgiState,
+    this_va: u64,
+    p_hwnd_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_hwnd_va == 0 {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let hwnd: Option<u64> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Factory(f) => .Some(f.window)
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(w) = hwnd else { return E_INVALIDARG }
+    if !write_guest_u64(p_hwnd_va, w) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    S_OK
+}
+
+/// `IDXGIFactory::CreateSoftwareAdapter` (slot 11) — honestly unimplemented.
+pub fn factory_create_software_adapter(
+    st: DxgiState,
+    this_va: u64,
+    pp_adapter_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_adapter_va != 0 {
+        let _ = write_guest_u64(pp_adapter_va, 0)
+    }
+    if !st.is_live_kind(this_va, .Factory) {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}
+
+/// `IDXGIFactory1::IsCurrent` (slot 13).
+pub fn factory_is_current(st: DxgiState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if st.is_live_kind(this_va, .Factory) { 1 } else { 0 }
+}
+
+/// `IDXGIFactory2::IsWindowedStereoEnabled` (slot 14).
+pub fn factory_is_windowed_stereo_enabled() -> u32 { 0 }
+
+/// `IDXGIFactory3::GetCreationFlags` (slot 25).
+pub fn factory_get_creation_flags(st: DxgiState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(this_va) else { return 0 }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Factory(f) => f.flags
+            _ => 0
+        }
+        .None => 0
+    }
+}
+
+/// `IDXGIFactory4::EnumAdapterByLuid` (slot 26).
+pub fn factory_enum_adapter_by_luid(
+    mut st: DxgiState,
+    this_va: u64,
+    luid: u64,
+    riid_va: u64,
+    ppv_adapter_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_adapter_va == 0 || !write_guest_u64(ppv_adapter_va, 0) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    if !st.is_live_kind(this_va, .Factory) {
+        return E_INVALIDARG
+    }
+    let .Some(riid) = Guid.read_guest(riid_va) else { return E_INVALIDARG }
+    if !st.adapter.present || luid != st.adapter.adapter_luid {
+        return DXGI_ERROR_NOT_FOUND
+    }
+    if !ComKind.Adapter.supports_iid(riid) {
+        return E_NOINTERFACE
+    }
+    let .Some(adp_va) = spawn_adapter_for_factory(mut st, this_va) else {
+        return E_OUTOFMEMORY
+    }
+    let _ = write_guest_u64(ppv_adapter_va, adp_va)
+    S_OK
+}
+
+/// `IDXGIFactory4::EnumWarpAdapter` (slot 27).
+/// Returns `DXGI_ERROR_NOT_FOUND` (no software WARP adapter present).
+pub fn factory_enum_warp_adapter(
+    st: DxgiState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_adapter_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_adapter_va == 0 || !write_guest_u64(ppv_adapter_va, 0) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    if !st.is_live_kind(this_va, .Factory) {
+        return E_INVALIDARG
+    }
+    if riid_va == 0 {
+        return E_INVALIDARG
+    }
+    DXGI_ERROR_NOT_FOUND
+}
+
+/// `IDXGIFactory5::CheckFeatureSupport` (slot 28).
+pub fn factory_check_feature_support(
+    st: DxgiState,
+    this_va: u64,
+    feature: u32,
+    data_va: u64,
+    data_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .Factory) {
+        return E_INVALIDARG
+    }
+    if feature == DXGI_FEATURE_PRESENT_ALLOW_TEARING && data_size == 4 && data_va != 0 {
+        let val: u32 = if st.adapter.allow_tearing { 1 } else { 0 }
+        if !write_guest_u32(data_va, val) {
+            return DXGI_ERROR_INVALID_CALL
+        }
+        return S_OK
+    }
+    DXGI_ERROR_INVALID_CALL
+}
+
+/// `IDXGIFactory6::EnumAdapterByGpuPreference` (slot 29).
+pub fn factory_enum_adapter_by_gpu_preference(
+    mut st: DxgiState,
+    this_va: u64,
+    adapter_idx: u32,
+    gpu_preference: u32,
+    riid_va: u64,
+    ppv_adapter_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_adapter_va == 0 || !write_guest_u64(ppv_adapter_va, 0) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    if !st.is_live_kind(this_va, .Factory) {
+        return E_INVALIDARG
+    }
+    if gpu_preference > DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE {
+        return E_INVALIDARG
+    }
+    let .Some(riid) = Guid.read_guest(riid_va) else { return E_INVALIDARG }
+    if adapter_idx != 0 || !st.adapter.present {
+        return DXGI_ERROR_NOT_FOUND
+    }
+    if !ComKind.Adapter.supports_iid(riid) {
+        return E_NOINTERFACE
+    }
+    let .Some(adp_va) = spawn_adapter_for_factory(mut st, this_va) else {
+        return E_OUTOFMEMORY
+    }
+    let _ = write_guest_u64(ppv_adapter_va, adp_va)
+    S_OK
+}
+
+/// Honest `E_NOTIMPL` helper for factory methods producing an 8-byte out-pointer.
+priv fn factory_not_impl_ptr(
+    st: DxgiState,
+    this_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_va != 0 {
+        let _ = write_guest_u64(out_va, 0)
+    }
+    if !st.is_live_kind(this_va, .Factory) {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}
+
+/// Honest `E_NOTIMPL` helper for factory methods producing a 4-byte cookie.
+priv fn factory_not_impl_u32(
+    st: DxgiState,
+    this_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_va != 0 {
+        let _ = write_guest_u32(out_va, 0)
+    }
+    if !st.is_live_kind(this_va, .Factory) {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}
+
+pub fn factory_create_swap_chain_for_core_window(
+    st: DxgiState,
+    this_va: u64,
+    pp_swap_chain_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    factory_not_impl_ptr(st, this_va, pp_swap_chain_va)
+}
+
+pub fn factory_get_shared_resource_adapter_luid(
+    st: DxgiState,
+    this_va: u64,
+    p_luid_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    factory_not_impl_ptr(st, this_va, p_luid_va)
+}
+
+pub fn factory_register_event_not_impl(
+    st: DxgiState,
+    this_va: u64,
+    p_cookie_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    factory_not_impl_u32(st, this_va, p_cookie_va)
+}
+
+pub fn factory_create_swap_chain_for_composition(
+    st: DxgiState,
+    this_va: u64,
+    pp_swap_chain_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    factory_not_impl_ptr(st, this_va, pp_swap_chain_va)
+}
+
+pub fn factory_unregister_adapters_changed_event(
+    st: DxgiState,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .Factory) {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}

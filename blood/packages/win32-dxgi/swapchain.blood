@@ -1,0 +1,1211 @@
+/// `IDXGISwapChain`..`IDXGISwapChain4` COM methods (exact Windows x64 vtable:
+/// 41 slots, `0..=40`), backed strictly by `d3d12_resources.D3d12Device`.
+namespace win32_dxgi
+
+// ---------------------------------------------------------------------------
+// IDXGISwapChain4 vtable slot indices (0..=40)
+// ---------------------------------------------------------------------------
+
+pub const SC_QUERY_INTERFACE: u64 = 0
+pub const SC_ADD_REF: u64 = 1
+pub const SC_RELEASE: u64 = 2
+pub const SC_SET_PRIVATE_DATA: u64 = 3
+pub const SC_SET_PRIVATE_DATA_INTERFACE: u64 = 4
+pub const SC_GET_PRIVATE_DATA: u64 = 5
+pub const SC_GET_PARENT: u64 = 6
+pub const SC_GET_DEVICE: u64 = 7
+pub const SC_PRESENT: u64 = 8
+pub const SC_GET_BUFFER: u64 = 9
+pub const SC_SET_FULLSCREEN_STATE: u64 = 10
+pub const SC_GET_FULLSCREEN_STATE: u64 = 11
+pub const SC_GET_DESC: u64 = 12
+pub const SC_RESIZE_BUFFERS: u64 = 13
+pub const SC_RESIZE_TARGET: u64 = 14
+pub const SC_GET_CONTAINING_OUTPUT: u64 = 15
+pub const SC_GET_FRAME_STATISTICS: u64 = 16
+pub const SC_GET_LAST_PRESENT_COUNT: u64 = 17
+pub const SC_GET_DESC1: u64 = 18
+pub const SC_GET_FULLSCREEN_DESC: u64 = 19
+pub const SC_GET_HWND: u64 = 20
+pub const SC_GET_CORE_WINDOW: u64 = 21
+pub const SC_PRESENT1: u64 = 22
+pub const SC_IS_TEMPORARY_MONO_SUPPORTED: u64 = 23
+pub const SC_GET_RESTRICT_TO_OUTPUT: u64 = 24
+pub const SC_SET_BACKGROUND_COLOR: u64 = 25
+pub const SC_GET_BACKGROUND_COLOR: u64 = 26
+pub const SC_SET_ROTATION: u64 = 27
+pub const SC_GET_ROTATION: u64 = 28
+pub const SC_SET_SOURCE_SIZE: u64 = 29
+pub const SC_GET_SOURCE_SIZE: u64 = 30
+pub const SC_SET_MAXIMUM_FRAME_LATENCY: u64 = 31
+pub const SC_GET_MAXIMUM_FRAME_LATENCY: u64 = 32
+pub const SC_GET_FRAME_LATENCY_WAITABLE_OBJECT: u64 = 33
+pub const SC_SET_MATRIX_TRANSFORM: u64 = 34
+pub const SC_GET_MATRIX_TRANSFORM: u64 = 35
+pub const SC_GET_CURRENT_BACK_BUFFER_INDEX: u64 = 36
+pub const SC_CHECK_COLOR_SPACE_SUPPORT: u64 = 37
+pub const SC_SET_COLOR_SPACE1: u64 = 38
+pub const SC_RESIZE_BUFFERS1: u64 = 39
+pub const SC_SET_HDR_META_DATA: u64 = 40
+
+priv const DXGI_HDR_METADATA_TYPE_NONE: u32 = 0
+priv const DXGI_HDR_METADATA_TYPE_HDR10: u32 = 1
+priv const DXGI_HDR_METADATA_TYPE_HDR10PLUS: u32 = 2
+priv const DXGI_HDR_METADATA_HDR10_SIZE: u32 = 28
+priv const DXGI_PRESENT_PARAMETERS_SIZE: u64 = 32
+
+// ---------------------------------------------------------------------------
+// Color-space translation (dxgicommon.h -> d3d12_resources)
+// ---------------------------------------------------------------------------
+
+/// Map a standard `dxgicommon.h` `DXGI_COLOR_SPACE_TYPE` value to the
+/// corresponding `d3d12_resources` backend colorspace code.
+///
+/// `d3d12_resources` assigns `10`/`11` to SDR Rec.2020 and `12`/`17` to PQ
+/// (whereas `dxgicommon.h` assigns `3` = `RGB_STUDIO_G22_NONE_P2020`,
+/// `14` = `RGB_STUDIO_G2084_NONE_P2020`, `17` = `RGB_FULL_G22_NONE_P2020`,
+/// and `10`/`11` to YCbCr). Translating here keeps the Win64 guest ABI aligned
+/// with `dxgicommon.h` without editing `d3d12-resources`.
+priv fn backend_color_space(dxgi_cs: u32) -> Option<u32> {
+    let mapped: Option<u32> = match dxgi_cs {
+        0 => .Some(0)   // RGB_FULL_G22_NONE_P709 -> sRGB
+        1 => .Some(1)   // RGB_FULL_G10_NONE_P709 -> extended linear sRGB
+        2 => .Some(2)   // RGB_STUDIO_G22_NONE_P709 -> sRGB
+        3 => .Some(11)  // RGB_STUDIO_G22_NONE_P2020 -> ITUR_2020
+        12 => .Some(12) // RGB_FULL_G2084_NONE_P2020 -> ITUR_2100_PQ
+        14 => .Some(17) // RGB_STUDIO_G2084_NONE_P2020 -> ITUR_2100_PQ
+        17 => .Some(10) // RGB_FULL_G22_NONE_P2020 -> ITUR_2020
+        _ => .None
+    }
+    match mapped {
+        .Some(code) => if d3d12_resources.color_space_supported(code) { .Some(code) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn default_refresh_hz(st: DxgiState) -> u32 {
+    if !st.adapter.outputs.is_empty() {
+        return st.adapter.outputs[0].refresh_hz()
+    }
+    60
+}
+
+priv fn is_flip_swap_effect(swap_effect: u32) -> bool {
+    swap_effect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || swap_effect == DXGI_SWAP_EFFECT_FLIP_DISCARD
+}
+
+priv fn is_valid_swap_effect(swap_effect: u32) -> bool {
+    swap_effect == DXGI_SWAP_EFFECT_DISCARD
+        || swap_effect == DXGI_SWAP_EFFECT_SEQUENTIAL
+        || is_flip_swap_effect(swap_effect)
+}
+
+priv fn map_d3d12_swapchain_error(e: d3d12_resources.D3d12Error) -> u32 {
+    match e {
+        .OutOfBounds { .. } => DXGI_ERROR_INVALID_CALL
+        .StaleHandle { .. } => E_INVALIDARG
+        _ => e.to_hresult()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Creation (IDXGIFactory::CreateSwapChain & IDXGIFactory2::CreateSwapChainForHwnd)
+// ---------------------------------------------------------------------------
+
+/// `IDXGIFactory::CreateSwapChain` (slot 10).
+pub fn swapchain_create_legacy(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    factory_va: u64,
+    queue_va: u64,
+    p_desc_va: u64,
+    pp_swap_chain_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook, DxgiResourceHook } {
+    if pp_swap_chain_va == 0 || !write_guest_u64(pp_swap_chain_va, 0) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    let .Some(legacy) = SwapChainDesc.read_guest(p_desc_va) else { return DXGI_ERROR_INVALID_CALL }
+    let desc1 = SwapChainDesc1 {
+        width: legacy.buffer_desc.width
+        height: legacy.buffer_desc.height
+        format: legacy.buffer_desc.format
+        stereo: 0
+        sample_count: legacy.sample_count
+        sample_quality: legacy.sample_quality
+        buffer_usage: legacy.buffer_usage
+        buffer_count: legacy.buffer_count
+        scaling: DXGI_SCALING_STRETCH
+        swap_effect: legacy.swap_effect
+        alpha_mode: DXGI_ALPHA_MODE_UNSPECIFIED
+        flags: legacy.flags
+    }
+    let fs = SwapChainFullscreenDesc {
+        refresh_num: legacy.buffer_desc.refresh_num
+        refresh_den: legacy.buffer_desc.refresh_den
+        scanline_ordering: legacy.buffer_desc.scanline_ordering
+        scaling: legacy.buffer_desc.scaling
+        windowed: legacy.windowed
+    }
+    create_swapchain_core(mut st, mut dev, factory_va, queue_va, legacy.output_window, desc1, fs, 0, pp_swap_chain_va)
+}
+
+/// `IDXGIFactory2::CreateSwapChainForHwnd` (slot 15).
+pub fn swapchain_create_for_hwnd(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    factory_va: u64,
+    queue_va: u64,
+    hwnd: u64,
+    p_desc_va: u64,
+    p_fs_desc_va: u64,
+    restrict_output_va: u64,
+    pp_swap_chain_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook, DxgiResourceHook } {
+    if pp_swap_chain_va == 0 || !write_guest_u64(pp_swap_chain_va, 0) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    let .Some(desc1) = SwapChainDesc1.read_guest(p_desc_va) else { return DXGI_ERROR_INVALID_CALL }
+    let fs: SwapChainFullscreenDesc = if p_fs_desc_va == 0 {
+        SwapChainFullscreenDesc { windowed: 1 }
+    } else {
+        let .Some(parsed) = SwapChainFullscreenDesc.read_guest(p_fs_desc_va) else {
+            return DXGI_ERROR_INVALID_CALL
+        }
+        parsed
+    }
+    create_swapchain_core(mut st, mut dev, factory_va, queue_va, hwnd, desc1, fs, restrict_output_va, pp_swap_chain_va)
+}
+
+priv fn create_swapchain_core(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    factory_va: u64,
+    queue_va: u64,
+    hwnd: u64,
+    desc_in: SwapChainDesc1,
+    fs_in: SwapChainFullscreenDesc,
+    restrict_output_va: u64,
+    pp_swap_chain_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook, DxgiResourceHook } {
+    if !st.is_live_kind(factory_va, .Factory) {
+        return E_INVALIDARG
+    }
+    if queue_va == 0 || !DxgiResourceHook.resolve_queue_device(queue_va) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    if dev.is_destroyed() || dev.device_removed_reason() != S_OK {
+        return DXGI_ERROR_DEVICE_REMOVED
+    }
+    if desc_in.stereo != 0 {
+        return DXGI_ERROR_UNSUPPORTED
+    }
+    if !is_valid_swap_effect(desc_in.swap_effect) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    if desc_in.scaling > DXGI_SCALING_ASPECT_RATIO_STRETCH || desc_in.alpha_mode > DXGI_ALPHA_MODE_IGNORE {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    if desc_in.sample_count == 0 {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    if is_flip_swap_effect(desc_in.swap_effect) && (desc_in.sample_count != 1 || desc_in.sample_quality != 0) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    if desc_in.buffer_count < d3d12_resources.SWAPCHAIN_MIN_BUFFERS
+        || desc_in.buffer_count > d3d12_resources.SWAPCHAIN_MAX_BUFFERS
+    {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    if restrict_output_va != 0 && !st.is_live_kind(restrict_output_va, .Output) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+
+    let w = desc_in.width
+    let h = desc_in.height
+    if w == 0 || h == 0 {
+        let (cw, ch) = DxgiSurfaceHook.window_size(hwnd)
+        if w == 0 { w = cw }
+        if h == 0 { h = ch }
+    }
+    if w == 0 || h == 0 {
+        return E_INVALIDARG
+    }
+    if desc_in.format == DXGI_FORMAT_UNKNOWN {
+        return E_INVALIDARG
+    }
+    if d3d12_resources.swapchain_layer_format(desc_in.format).is_none() {
+        return DXGI_ERROR_UNSUPPORTED
+    }
+
+    let want_fs = fs_in.windowed == 0
+    let fs = fs_in
+    if want_fs {
+        if !DxgiSurfaceHook.set_fullscreen(hwnd, true) {
+            return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+        }
+    }
+
+    let hz = default_refresh_hz(st)
+    let sc_desc = d3d12_resources.SwapchainDesc {
+        width: w
+        height: h
+        format: desc_in.format
+        buffer_count: desc_in.buffer_count
+        flags: desc_in.flags
+        refresh_hz: hz
+    }
+    let sc_id = match (try dev.create_swapchain(.None, sc_desc)) {
+        .Ok(id) => id
+        .Err(e) => {
+            if want_fs {
+                let _ = DxgiSurfaceHook.set_fullscreen(hwnd, false)
+            }
+            return map_d3d12_swapchain_error(e)
+        }
+    }
+
+    let final_desc = desc_in
+    final_desc.width = w
+    final_desc.height = h
+    let init_cs = d3d12_resources.default_color_space_for_format(desc_in.format)
+    let waitable = (desc_in.flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0
+    let max_latency: u32 = if waitable { 1 } else { 3 }
+
+    let data = SwapChainData {
+        sc_id
+        queue_va
+        hwnd
+        restrict_output_va
+        fs_target_va: 0
+        desc: final_desc
+        fs
+        color_space: init_cs
+        max_latency
+        bg_color: [0.0, 0.0, 0.0, 1.0]
+        rotation: DXGI_MODE_ROTATION_IDENTITY
+        source_w: w
+        source_h: h
+        matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        present_count: 0
+        last_present_refresh: 0
+        live_proxies: 0
+    }
+    let .Some((_, guest_va)) = com_alloc_object(mut st,factory_va, ComPayload.SwapChain(move data)) else {
+        match (try dev.destroy_swapchain(sc_id)) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let _ = e.to_hresult()
+            }
+        }
+        if want_fs {
+            let _ = DxgiSurfaceHook.set_fullscreen(hwnd, false)
+        }
+        return E_OUTOFMEMORY
+    }
+    let _ = com_add_ref(mut st, factory_va)
+    if restrict_output_va != 0 {
+        let _ = com_add_ref(mut st, restrict_output_va)
+    }
+    let _ = write_guest_u64(pp_swap_chain_va, guest_va)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IDXGIDeviceSubObject (slot 7) & IDXGISwapChain..IDXGISwapChain4 (slots 8..=40)
+// ---------------------------------------------------------------------------
+
+/// `IDXGIDeviceSubObject::GetDevice` (slot 7).
+/// Returns honest `E_NOTIMPL` because `queue_va` is owned externally and cannot
+/// be queried/retained without guest re-entry.
+pub fn swapchain_get_device(st: DxgiState, this_va: u64, pp_device_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_device_va != 0 {
+        let _ = write_guest_u64(pp_device_va, 0)
+    }
+    if !st.is_live_kind(this_va, .SwapChain) {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}
+
+/// `IDXGISwapChain::Present` (slot 8).
+pub fn swapchain_present(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    this_va: u64,
+    sync_interval: u32,
+    flags: u32,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let .Some(entry) = com_take_entry(mut st,h) else { return E_INVALIDARG }
+    let hr: u32 = E_INVALIDARG
+    let presented = false
+    let hz = default_refresh_hz(st)
+    let next_payload = match move entry.payload {
+        .SwapChain(sc_in) => {
+            let sc = move sc_in
+            if dev.is_destroyed() || dev.device_removed_reason() != S_OK {
+                hr = DXGI_ERROR_DEVICE_REMOVED
+            } else {
+                match (try dev.swapchain_present(sc.sc_id, sync_interval, flags)) {
+                    .Ok(_) => {
+                        hr = S_OK
+                        if (flags & DXGI_PRESENT_TEST) == 0 {
+                            sc.present_count = std.u32.wrapping_add(sc.present_count, 1)
+                            let (vb, _) = sample_vblank_and_qpc(hz)
+                            sc.last_present_refresh = std.u32.wrapping_add(std.num.max(st.last_present_refresh, vb), 1)
+                            presented = true
+                        }
+                    }
+                    .Err(e) => {
+                        hr = map_d3d12_swapchain_error(e)
+                    }
+                }
+            }
+            ComPayload.SwapChain(move sc)
+        }
+        other => move other
+    }
+    entry.payload = move next_payload
+    if presented {
+        if entry.payload is .SwapChain(sc_ref) {
+            st.last_present_refresh = sc_ref.last_present_refresh
+        }
+        st.global_presents = std.u32.wrapping_add(st.global_presents, 1)
+    }
+    com_put_entry(mut st,h, move entry)
+    hr
+}
+
+/// `IDXGISwapChain1::Present1` (slot 22).
+/// Validates `pPresentParameters != NULL` (and `pDirtyRects != NULL` when
+/// `DirtyRectsCount > 0`) per Microsoft Learn.
+pub fn swapchain_present1(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    this_va: u64,
+    sync_interval: u32,
+    flags: u32,
+    p_params_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(p_params_va, DXGI_PRESENT_PARAMETERS_SIZE) || p_params_va == 0 {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    let dirty_count = port_guest_mem.GuestMemSys.rd_u32(p_params_va)
+    let dirty_ptr = port_guest_mem.GuestMemSys.rd_u64(p_params_va + 8)
+    if dirty_count > 0 && dirty_ptr == 0 {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    swapchain_present(mut st, mut dev, this_va, sync_interval, flags)
+}
+
+/// `IDXGISwapChain::GetBuffer` (slot 9).
+pub fn swapchain_get_buffer(
+    mut st: DxgiState,
+    dev: d3d12_resources.D3d12Device,
+    this_va: u64,
+    index: u32,
+    riid_va: u64,
+    pp_surface_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DxgiResourceHook } {
+    if pp_surface_va == 0 || !write_guest_u64(pp_surface_va, 0) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    let .Some(riid) = Guid.read_guest(riid_va) else { return E_INVALIDARG }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let sc_id_opt: Option<d3d12_resources.SwapchainId> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .SwapChain(sc) => .Some(sc.sc_id)
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(sc_id) = sc_id_opt else { return E_INVALIDARG }
+    let res_id = match (try dev.swapchain_get_buffer(sc_id, index)) {
+        .Ok(r) => r
+        .Err(e) => return map_d3d12_swapchain_error(e)
+    }
+    let hooked_va = DxgiResourceHook.wrap_back_buffer(sc_id.to_raw(), index, res_id.to_raw())
+    if hooked_va != 0 {
+        let _ = write_guest_u64(pp_surface_va, hooked_va)
+        return S_OK
+    }
+    if !ComKind.BackBufferProxy.supports_iid(riid) {
+        return E_NOINTERFACE
+    }
+    let proxy_payload = ComPayload.BackBufferProxy(BackBufferProxyData {
+        swapchain_handle: h
+        buffer_index: index
+        resource_id: res_id.to_raw()
+    })
+    let .Some((_, proxy_va)) = com_alloc_object(mut st,0, move proxy_payload) else {
+        return E_OUTOFMEMORY
+    }
+    if com_take_entry(mut st,h) is .Some(entry) {
+        let updated = match move entry.payload {
+            .SwapChain(sc_in) => {
+                let sc = move sc_in
+                sc.live_proxies = std.u32.saturating_add(sc.live_proxies, 1)
+                ComPayload.SwapChain(move sc)
+            }
+            other => move other
+        }
+        entry.payload = move updated
+        com_put_entry(mut st,h, move entry)
+    }
+    let _ = write_guest_u64(pp_surface_va, proxy_va)
+    S_OK
+}
+
+/// `IDXGISwapChain::SetFullscreenState` (slot 10).
+/// Never fakes success: calls `DxgiSurfaceHook.set_fullscreen` and returns
+/// `DXGI_ERROR_NOT_CURRENTLY_AVAILABLE` if the host declines the transition.
+pub fn swapchain_set_fullscreen_state(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    this_va: u64,
+    fullscreen_u32: u32,
+    target_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook } {
+    let want_fs = fullscreen_u32 != 0
+    if !want_fs && target_va != 0 {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    if want_fs && target_va != 0 && !st.is_live_kind(target_va, .Output) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let .Some(entry) = com_take_entry(mut st,h) else { return E_INVALIDARG }
+    let hr: u32 = E_INVALIDARG
+    let old_target: u64 = 0
+    let retain_target: u64 = 0
+    let next_payload = match move entry.payload {
+        .SwapChain(sc_in) => {
+            let sc = move sc_in
+            let cur_fs = sc.fs.windowed == 0
+            if cur_fs == want_fs {
+                if want_fs && target_va != 0 && target_va != sc.fs_target_va {
+                    old_target = sc.fs_target_va
+                    sc.fs_target_va = target_va
+                    retain_target = target_va
+                }
+                hr = S_OK
+            } else if DxgiSurfaceHook.set_fullscreen(sc.hwnd, want_fs) {
+                sc.fs.windowed = if want_fs { 0 } else { 1 }
+                old_target = sc.fs_target_va
+                if want_fs {
+                    sc.fs_target_va = target_va
+                    retain_target = target_va
+                } else {
+                    sc.fs_target_va = 0
+                }
+                hr = S_OK
+            } else {
+                hr = DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+            }
+            ComPayload.SwapChain(move sc)
+        }
+        other => move other
+    }
+    entry.payload = move next_payload
+    com_put_entry(mut st,h, move entry)
+    if retain_target != 0 {
+        let _ = com_add_ref(mut st, retain_target)
+    }
+    if old_target != 0 {
+        let _ = com_release(mut st, mut dev, old_target)
+    }
+    hr
+}
+
+/// `IDXGISwapChain::GetFullscreenState` (slot 11).
+pub fn swapchain_get_fullscreen_state(
+    mut st: DxgiState,
+    this_va: u64,
+    p_fullscreen_va: u64,
+    pp_target_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_target_va != 0 {
+        let _ = write_guest_u64(pp_target_va, 0)
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let info: Option<(bool, u64, u64)> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .SwapChain(sc) => .Some((sc.fs.windowed == 0, sc.fs_target_va, e.parent_va))
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some((is_fs, saved_target, factory_va)) = info else { return E_INVALIDARG }
+    if p_fullscreen_va != 0 {
+        let _ = write_guest_u32(p_fullscreen_va, if is_fs { 1 } else { 0 })
+    }
+    if pp_target_va != 0 && is_fs {
+        if saved_target != 0 && st.is_live_kind(saved_target, .Output) {
+            let _ = com_add_ref(mut st, saved_target)
+            let _ = write_guest_u64(pp_target_va, saved_target)
+        } else {
+            let _ = spawn_primary_output_for_factory(mut st, factory_va, pp_target_va)
+        }
+    }
+    S_OK
+}
+
+/// `IDXGISwapChain::GetDesc` (slot 12, 72 bytes).
+pub fn swapchain_get_desc(st: DxgiState, this_va: u64, p_desc_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_desc_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let out_opt: Option<SwapChainDesc> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .SwapChain(sc) => .Some(SwapChainDesc {
+                buffer_desc: ModeDesc {
+                    width: sc.desc.width
+                    height: sc.desc.height
+                    refresh_num: sc.fs.refresh_num
+                    refresh_den: sc.fs.refresh_den
+                    format: sc.desc.format
+                    scanline_ordering: sc.fs.scanline_ordering
+                    scaling: sc.fs.scaling
+                }
+                sample_count: sc.desc.sample_count
+                sample_quality: sc.desc.sample_quality
+                buffer_usage: sc.desc.buffer_usage
+                buffer_count: sc.desc.buffer_count
+                output_window: sc.hwnd
+                windowed: sc.fs.windowed
+                swap_effect: sc.desc.swap_effect
+                flags: sc.desc.flags
+            })
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(d) = out_opt else { return E_INVALIDARG }
+    if d.write_guest(p_desc_va) { S_OK } else { E_INVALIDARG }
+}
+
+/// `IDXGISwapChain::ResizeBuffers` (slot 13).
+///
+/// Per Microsoft Learn:
+/// - `buffer_count == 0` preserves existing buffer count; otherwise must be in `2..=16`.
+/// - `new_format == 0` (`DXGI_FORMAT_UNKNOWN`) preserves existing format.
+/// - `width == 0` or `height == 0` queries `DxgiSurfaceHook.window_size(hwnd)`; rejected with `E_INVALIDARG` if still `0`.
+/// - Immutable flags (`FRAME_LATENCY_WAITABLE_OBJECT`, `ALLOW_TEARING`) may not change (`E_INVALIDARG`).
+/// - Rejects with `DXGI_ERROR_INVALID_CALL` while any standalone back-buffer proxy is still live.
+pub fn swapchain_resize_buffers(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    this_va: u64,
+    buffer_count: u32,
+    width: u32,
+    height: u32,
+    new_format: u32,
+    flags: u32,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook } {
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let .Some(entry) = com_take_entry(mut st,h) else { return E_INVALIDARG }
+    let hr: u32 = E_INVALIDARG
+    let next_payload = match move entry.payload {
+        .SwapChain(sc_in) => {
+            let sc = move sc_in
+            let eff_count = if buffer_count == 0 { sc.desc.buffer_count } else { buffer_count }
+            let eff_fmt = if new_format == 0 { sc.desc.format } else { new_format }
+            let eff_w = width
+            let eff_h = height
+            if eff_w == 0 || eff_h == 0 {
+                let (cw, ch) = DxgiSurfaceHook.window_size(sc.hwnd)
+                if eff_w == 0 { eff_w = cw }
+                if eff_h == 0 { eff_h = ch }
+            }
+            if ((flags ^ sc.desc.flags) & DXGI_SWAP_CHAIN_IMMUTABLE_RESIZE_FLAGS) != 0 {
+                hr = E_INVALIDARG
+            } else if sc.live_proxies > 0 {
+                hr = DXGI_ERROR_INVALID_CALL
+            } else if eff_count < d3d12_resources.SWAPCHAIN_MIN_BUFFERS
+                || eff_count > d3d12_resources.SWAPCHAIN_MAX_BUFFERS
+            {
+                hr = DXGI_ERROR_INVALID_CALL
+            } else if eff_w == 0 || eff_h == 0 {
+                hr = E_INVALIDARG
+            } else if d3d12_resources.swapchain_layer_format(eff_fmt).is_none() {
+                hr = DXGI_ERROR_UNSUPPORTED
+            } else {
+                match (try dev.resize_swapchain_buffers(sc.sc_id, eff_count, eff_w, eff_h, eff_fmt, flags)) {
+                    .Ok(_) => {
+                        sc.desc.buffer_count = eff_count
+                        sc.desc.width = eff_w
+                        sc.desc.height = eff_h
+                        sc.desc.format = eff_fmt
+                        sc.desc.flags = flags
+                        sc.source_w = eff_w
+                        sc.source_h = eff_h
+                        hr = S_OK
+                    }
+                    .Err(e) => {
+                        hr = map_d3d12_swapchain_error(e)
+                    }
+                }
+            }
+            ComPayload.SwapChain(move sc)
+        }
+        other => move other
+    }
+    entry.payload = move next_payload
+    com_put_entry(mut st,h, move entry)
+    hr
+}
+
+/// `IDXGISwapChain3::ResizeBuffers1` (slot 39).
+pub fn swapchain_resize_buffers1(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    this_va: u64,
+    buffer_count: u32,
+    width: u32,
+    height: u32,
+    new_format: u32,
+    flags: u32,
+    p_node_masks_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook } {
+    if p_node_masks_va != 0 && buffer_count > 0 {
+        let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+        let _ = h
+        let bytes = match (try port_bytes.checked_mul_u64(buffer_count.to_u64(), 4)) {
+            .Ok(b) => b
+            .Err(_) => return E_INVALIDARG
+        }
+        if !guest_range_ok(p_node_masks_va, bytes) {
+            return E_INVALIDARG
+        }
+        for i in 0u64..buffer_count.to_u64() {
+            let mask = port_guest_mem.GuestMemSys.rd_u32(p_node_masks_va + i * 4)
+            if mask > 1 {
+                return E_INVALIDARG
+            }
+        }
+    }
+    swapchain_resize_buffers(mut st, mut dev, this_va, buffer_count, width, height, new_format, flags)
+}
+
+/// `IDXGISwapChain::ResizeTarget` (slot 14).
+pub fn swapchain_resize_target(
+    mut st: DxgiState,
+    this_va: u64,
+    p_mode_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(mode) = ModeDesc.read_guest(p_mode_va) else { return DXGI_ERROR_INVALID_CALL }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let .Some(entry) = com_take_entry(mut st,h) else { return E_INVALIDARG }
+    let hr: u32 = E_INVALIDARG
+    let next_payload = match move entry.payload {
+        .SwapChain(sc_in) => {
+            let sc = move sc_in
+            if mode.refresh_num > 0 && mode.refresh_den > 0 {
+                sc.fs.refresh_num = mode.refresh_num
+                sc.fs.refresh_den = mode.refresh_den
+            }
+            if mode.scanline_ordering != 0 {
+                sc.fs.scanline_ordering = mode.scanline_ordering
+            }
+            if mode.scaling != 0 {
+                sc.fs.scaling = mode.scaling
+            }
+            hr = S_OK
+            ComPayload.SwapChain(move sc)
+        }
+        other => move other
+    }
+    entry.payload = move next_payload
+    com_put_entry(mut st,h, move entry)
+    hr
+}
+
+priv fn spawn_primary_output_for_factory(
+    mut st: DxgiState,
+    factory_va: u64,
+    pp_output_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if st.adapter.outputs.is_empty() || !st.adapter.present {
+        return DXGI_ERROR_NOT_FOUND
+    }
+    let .Some(adp_va) = spawn_adapter_for_factory(mut st, factory_va) else {
+        return E_OUTOFMEMORY
+    }
+    let .Some(out_va) = spawn_output_for_adapter(mut st, adp_va, 0) else {
+        // Drop the temporary adapter's sole external ref (it owns no swapchain).
+        if st.resolve_handle(adp_va) is .Some(ah) {
+            if com_remove_slot_on_zero(mut st,ah) is .Some(dead) {
+                if dead.parent_va != 0 {
+                    if st.resolve_handle(dead.parent_va) is .Some(fh) {
+                        if com_take_entry(mut st,fh) is .Some(fe) {
+                            if fe.ref_count > 1 { fe.ref_count -= 1 }
+                            com_put_entry(mut st,fh, move fe)
+                        }
+                    }
+                }
+            }
+        }
+        return E_OUTOFMEMORY
+    }
+    // Transfer adapter ownership to the returned output (drop our temporary ref from 2 -> 1).
+    if st.resolve_handle(adp_va) is .Some(ah) {
+        if com_take_entry(mut st,ah) is .Some(ae) {
+            if ae.ref_count > 1 { ae.ref_count -= 1 }
+            com_put_entry(mut st,ah, move ae)
+        }
+    }
+    let _ = write_guest_u64(pp_output_va, out_va)
+    S_OK
+}
+
+/// `IDXGISwapChain::GetContainingOutput` (slot 15).
+pub fn swapchain_get_containing_output(
+    mut st: DxgiState,
+    this_va: u64,
+    pp_output_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_output_va == 0 || !write_guest_u64(pp_output_va, 0) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let parent_opt: Option<u64> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => if e.payload.kind() == .SwapChain { .Some(e.parent_va) } else { .None }
+        .None => .None
+    }
+    let .Some(factory_va) = parent_opt else { return E_INVALIDARG }
+    spawn_primary_output_for_factory(mut st, factory_va, pp_output_va)
+}
+
+/// `IDXGISwapChain::GetFrameStatistics` (slot 16, 32 bytes).
+pub fn swapchain_get_frame_statistics(st: DxgiState, this_va: u64, p_stats_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_stats_va == 0 {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let pair: Option<(u32, u32)> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .SwapChain(sc) => .Some((sc.present_count, sc.last_present_refresh))
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some((pc, pr_saved)) = pair else { return E_INVALIDARG }
+    let (vblanks, qpc) = sample_vblank_and_qpc(default_refresh_hz(st))
+    let pr = if pr_saved != 0 { pr_saved } else { vblanks }
+    let fs = FrameStatistics {
+        present_count: pc
+        present_refresh_count: pr
+        sync_refresh_count: std.num.max(vblanks, pr)
+        sync_qpc_time: qpc
+        sync_gpu_time: qpc
+    }
+    if fs.write_guest(p_stats_va) { S_OK } else { DXGI_ERROR_INVALID_CALL }
+}
+
+/// `IDXGISwapChain::GetLastPresentCount` (slot 17).
+pub fn swapchain_get_last_present_count(st: DxgiState, this_va: u64, p_count_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_count_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let cnt: Option<u32> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .SwapChain(sc) => .Some(sc.present_count)
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(c) = cnt else { return E_INVALIDARG }
+    if write_guest_u32(p_count_va, c) { S_OK } else { E_INVALIDARG }
+}
+
+/// `IDXGISwapChain1::GetDesc1` (slot 18, 48 bytes).
+pub fn swapchain_get_desc1(st: DxgiState, this_va: u64, p_desc_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_desc_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let desc_opt: Option<SwapChainDesc1> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .SwapChain(sc) => .Some(sc.desc)
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(d) = desc_opt else { return E_INVALIDARG }
+    if d.write_guest(p_desc_va) { S_OK } else { E_INVALIDARG }
+}
+
+/// `IDXGISwapChain1::GetFullscreenDesc` (slot 19, 20 bytes).
+pub fn swapchain_get_fullscreen_desc(st: DxgiState, this_va: u64, p_desc_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_desc_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let fs_opt: Option<SwapChainFullscreenDesc> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .SwapChain(sc) => .Some(sc.fs)
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(fs) = fs_opt else { return E_INVALIDARG }
+    if fs.write_guest(p_desc_va) { S_OK } else { E_INVALIDARG }
+}
+
+/// `IDXGISwapChain1::GetHwnd` (slot 20).
+pub fn swapchain_get_hwnd(st: DxgiState, this_va: u64, p_hwnd_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_hwnd_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let hwnd_opt: Option<u64> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .SwapChain(sc) => .Some(sc.hwnd)
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(hwnd) = hwnd_opt else { return E_INVALIDARG }
+    if write_guest_u64(p_hwnd_va, hwnd) { S_OK } else { E_INVALIDARG }
+}
+
+/// `IDXGISwapChain1::GetCoreWindow` (slot 21) — honestly unimplemented.
+pub fn swapchain_get_core_window(st: DxgiState, this_va: u64, pp_unk_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_unk_va != 0 {
+        let _ = write_guest_u64(pp_unk_va, 0)
+    }
+    if !st.is_live_kind(this_va, .SwapChain) {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}
+
+/// `IDXGISwapChain1::IsTemporaryMonoSupported` (slot 23).
+pub fn swapchain_is_temporary_mono_supported() -> u32 { 0 }
+
+/// `IDXGISwapChain1::GetRestrictToOutput` (slot 24).
+/// Returns `E_FAIL` when the swapchain was created without `pRestrictToOutput`.
+pub fn swapchain_get_restrict_to_output(
+    mut st: DxgiState,
+    this_va: u64,
+    pp_output_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_output_va == 0 || !write_guest_u64(pp_output_va, 0) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let out_opt: Option<u64> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .SwapChain(sc) => .Some(sc.restrict_output_va)
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(ova) = out_opt else { return E_INVALIDARG }
+    if ova == 0 || !st.is_live_kind(ova, .Output) {
+        return E_FAIL
+    }
+    let _ = com_add_ref(mut st, ova)
+    let _ = write_guest_u64(pp_output_va, ova)
+    S_OK
+}
+
+/// `IDXGISwapChain1::SetBackgroundColor` (slot 25).
+pub fn swapchain_set_background_color(mut st: DxgiState, this_va: u64, p_color_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(color) = read_rgba_guest(p_color_va) else { return E_INVALIDARG }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let .Some(entry) = com_take_entry(mut st,h) else { return E_INVALIDARG }
+    let hr: u32 = E_INVALIDARG
+    let next_payload = match move entry.payload {
+        .SwapChain(sc_in) => {
+            let sc = move sc_in
+            sc.bg_color = color
+            hr = S_OK
+            ComPayload.SwapChain(move sc)
+        }
+        other => move other
+    }
+    entry.payload = move next_payload
+    com_put_entry(mut st,h, move entry)
+    hr
+}
+
+/// `IDXGISwapChain1::GetBackgroundColor` (slot 26).
+pub fn swapchain_get_background_color(st: DxgiState, this_va: u64, p_color_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_color_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let color_opt: Option<[f32; 4]> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .SwapChain(sc) => .Some(sc.bg_color)
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(c) = color_opt else { return E_INVALIDARG }
+    if write_rgba_guest(c, p_color_va) { S_OK } else { E_INVALIDARG }
+}
+
+/// `IDXGISwapChain1::SetRotation` (slot 27).
+pub fn swapchain_set_rotation(mut st: DxgiState, this_va: u64, rotation: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if rotation < DXGI_MODE_ROTATION_IDENTITY || rotation > DXGI_MODE_ROTATION_ROTATE270 {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let .Some(entry) = com_take_entry(mut st,h) else { return E_INVALIDARG }
+    let hr: u32 = E_INVALIDARG
+    let next_payload = match move entry.payload {
+        .SwapChain(sc_in) => {
+            let sc = move sc_in
+            sc.rotation = rotation
+            hr = S_OK
+            ComPayload.SwapChain(move sc)
+        }
+        other => move other
+    }
+    entry.payload = move next_payload
+    com_put_entry(mut st,h, move entry)
+    hr
+}
+
+/// `IDXGISwapChain1::GetRotation` (slot 28).
+pub fn swapchain_get_rotation(st: DxgiState, this_va: u64, p_rot_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_rot_va == 0 {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let rot_opt: Option<u32> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .SwapChain(sc) => .Some(sc.rotation)
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(r) = rot_opt else { return E_INVALIDARG }
+    if write_guest_u32(p_rot_va, r) { S_OK } else { DXGI_ERROR_INVALID_CALL }
+}
+
+/// `IDXGISwapChain2::SetSourceSize` (slot 29).
+pub fn swapchain_set_source_size(mut st: DxgiState, this_va: u64, w: u32, h_px: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let .Some(entry) = com_take_entry(mut st,h) else { return E_INVALIDARG }
+    let hr: u32 = E_INVALIDARG
+    let next_payload = match move entry.payload {
+        .SwapChain(sc_in) => {
+            let sc = move sc_in
+            if w == 0 || h_px == 0 || w > sc.desc.width || h_px > sc.desc.height {
+                hr = E_INVALIDARG
+            } else {
+                sc.source_w = w
+                sc.source_h = h_px
+                hr = S_OK
+            }
+            ComPayload.SwapChain(move sc)
+        }
+        other => move other
+    }
+    entry.payload = move next_payload
+    com_put_entry(mut st,h, move entry)
+    hr
+}
+
+/// `IDXGISwapChain2::GetSourceSize` (slot 30).
+pub fn swapchain_get_source_size(st: DxgiState, this_va: u64, p_w_va: u64, p_h_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_w_va == 0 || p_h_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let sz_opt: Option<(u32, u32)> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .SwapChain(sc) => .Some((sc.source_w, sc.source_h))
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some((sw, sh)) = sz_opt else { return E_INVALIDARG }
+    if write_guest_u32(p_w_va, sw) && write_guest_u32(p_h_va, sh) { S_OK } else { E_INVALIDARG }
+}
+
+/// `IDXGISwapChain2::SetMaximumFrameLatency` (slot 31).
+pub fn swapchain_set_max_frame_latency(mut st: DxgiState, this_va: u64, max_latency: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let .Some(entry) = com_take_entry(mut st,h) else { return E_INVALIDARG }
+    let hr: u32 = E_INVALIDARG
+    let next_payload = match move entry.payload {
+        .SwapChain(sc_in) => {
+            let sc = move sc_in
+            if (sc.desc.flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0 {
+                hr = DXGI_ERROR_INVALID_CALL
+            } else if max_latency == 0 || max_latency > d3d12_resources.SWAPCHAIN_MAX_BUFFERS {
+                hr = DXGI_ERROR_INVALID_CALL
+            } else {
+                sc.max_latency = max_latency
+                hr = S_OK
+            }
+            ComPayload.SwapChain(move sc)
+        }
+        other => move other
+    }
+    entry.payload = move next_payload
+    com_put_entry(mut st,h, move entry)
+    hr
+}
+
+/// `IDXGISwapChain2::GetMaximumFrameLatency` (slot 32).
+pub fn swapchain_get_max_frame_latency(st: DxgiState, this_va: u64, p_latency_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_latency_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let info: Option<(u32, u32)> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .SwapChain(sc) => .Some((sc.desc.flags, sc.max_latency))
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some((flags, lat)) = info else { return E_INVALIDARG }
+    if (flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0 {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    if write_guest_u32(p_latency_va, lat) { S_OK } else { E_INVALIDARG }
+}
+
+/// `IDXGISwapChain2::GetFrameLatencyWaitableObject` (slot 33).
+/// Returns `0` (`NULL`) because `win32_dxgi` does not allocate kernel semaphore handles.
+pub fn swapchain_get_frame_latency_waitable_object() -> u64 { 0 }
+
+/// `IDXGISwapChain2::SetMatrixTransform` (slot 34).
+pub fn swapchain_set_matrix_transform(mut st: DxgiState, this_va: u64, p_matrix_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(m) = read_matrix_3x2_guest(p_matrix_va) else { return E_INVALIDARG }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let .Some(entry) = com_take_entry(mut st,h) else { return E_INVALIDARG }
+    let hr: u32 = E_INVALIDARG
+    let next_payload = match move entry.payload {
+        .SwapChain(sc_in) => {
+            let sc = move sc_in
+            sc.matrix = m
+            hr = S_OK
+            ComPayload.SwapChain(move sc)
+        }
+        other => move other
+    }
+    entry.payload = move next_payload
+    com_put_entry(mut st,h, move entry)
+    hr
+}
+
+/// `IDXGISwapChain2::GetMatrixTransform` (slot 35).
+pub fn swapchain_get_matrix_transform(st: DxgiState, this_va: u64, p_matrix_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_matrix_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let mat_opt: Option<[f32; 6]> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .SwapChain(sc) => .Some(sc.matrix)
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(m) = mat_opt else { return E_INVALIDARG }
+    if write_matrix_3x2_guest(m, p_matrix_va) { S_OK } else { E_INVALIDARG }
+}
+
+/// `IDXGISwapChain3::GetCurrentBackBufferIndex` (slot 36).
+pub fn swapchain_get_current_back_buffer_index(
+    st: DxgiState,
+    dev: d3d12_resources.D3d12Device,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sc_id) = st.swapchain_id(this_va) else { return 0 }
+    match (try dev.swapchain_current_back_buffer_index(sc_id)) {
+        .Ok(idx) => idx
+        .Err(_) => 0
+    }
+}
+
+/// `IDXGISwapChain3::CheckColorSpaceSupport` (slot 37).
+pub fn swapchain_check_color_space_support(
+    st: DxgiState,
+    this_va: u64,
+    color_space: u32,
+    p_support_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_support_va == 0 || !st.is_live_kind(this_va, .SwapChain) {
+        return E_INVALIDARG
+    }
+    let flags: u32 = if backend_color_space(color_space).is_some() {
+        DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT
+    } else {
+        0
+    }
+    if write_guest_u32(p_support_va, flags) { S_OK } else { E_INVALIDARG }
+}
+
+/// `IDXGISwapChain3::SetColorSpace1` (slot 38).
+/// Returns `E_INVALIDARG` per Microsoft Learn when `color_space` is unsupported.
+pub fn swapchain_set_color_space1(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    this_va: u64,
+    color_space: u32,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(backend_cs) = backend_color_space(color_space) else {
+        return E_INVALIDARG
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let .Some(entry) = com_take_entry(mut st,h) else { return E_INVALIDARG }
+    let hr: u32 = E_INVALIDARG
+    let next_payload = match move entry.payload {
+        .SwapChain(sc_in) => {
+            let sc = move sc_in
+            match (try dev.swapchain_set_colorspace(sc.sc_id, backend_cs)) {
+                .Ok(_) => {
+                    sc.color_space = color_space
+                    hr = S_OK
+                }
+                .Err(e) => {
+                    hr = match e {
+                        .Unsupported { .. } => E_INVALIDARG
+                        other => map_d3d12_swapchain_error(other)
+                    }
+                }
+            }
+            ComPayload.SwapChain(move sc)
+        }
+        other => move other
+    }
+    entry.payload = move next_payload
+    com_put_entry(mut st,h, move entry)
+    hr
+}
+
+/// `IDXGISwapChain4::SetHDRMetaData` (slot 40).
+pub fn swapchain_set_hdr_metadata(
+    st: DxgiState,
+    this_va: u64,
+    meta_type: u32,
+    size: u32,
+    p_data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .SwapChain) {
+        return E_INVALIDARG
+    }
+    if meta_type > DXGI_HDR_METADATA_TYPE_HDR10PLUS {
+        return E_INVALIDARG
+    }
+    if size > 0 && p_data_va == 0 {
+        return E_INVALIDARG
+    }
+    if meta_type == DXGI_HDR_METADATA_TYPE_NONE {
+        return if size == 0 { S_OK } else { E_INVALIDARG }
+    }
+    if meta_type == DXGI_HDR_METADATA_TYPE_HDR10 && size != DXGI_HDR_METADATA_HDR10_SIZE {
+        return E_INVALIDARG
+    }
+    S_OK
+}

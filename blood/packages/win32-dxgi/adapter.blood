@@ -1,0 +1,261 @@
+/// `IDXGIAdapter`..`IDXGIAdapter4` COM methods (exact Windows x64 vtable: 19
+/// slots, `0..=18`).
+namespace win32_dxgi
+
+// ---------------------------------------------------------------------------
+// IDXGIAdapter4 vtable slot indices (0..=18)
+// ---------------------------------------------------------------------------
+
+pub const ADP_QUERY_INTERFACE: u64 = 0
+pub const ADP_ADD_REF: u64 = 1
+pub const ADP_RELEASE: u64 = 2
+pub const ADP_SET_PRIVATE_DATA: u64 = 3
+pub const ADP_SET_PRIVATE_DATA_INTERFACE: u64 = 4
+pub const ADP_GET_PRIVATE_DATA: u64 = 5
+pub const ADP_GET_PARENT: u64 = 6
+pub const ADP_ENUM_OUTPUTS: u64 = 7
+pub const ADP_GET_DESC: u64 = 8
+pub const ADP_CHECK_INTERFACE_SUPPORT: u64 = 9
+pub const ADP_GET_DESC1: u64 = 10
+pub const ADP_GET_DESC2: u64 = 11
+pub const ADP_REGISTER_HCP_TEARDOWN_EVENT: u64 = 12
+pub const ADP_UNREGISTER_HCP_TEARDOWN: u64 = 13
+pub const ADP_QUERY_VIDEO_MEMORY_INFO: u64 = 14
+pub const ADP_SET_VIDEO_MEMORY_RESERVATION: u64 = 15
+pub const ADP_REGISTER_BUDGET_CHANGE_EVENT: u64 = 16
+pub const ADP_UNREGISTER_BUDGET_CHANGE: u64 = 17
+pub const ADP_GET_DESC3: u64 = 18
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn build_adapter_desc(st: DxgiState, use_flags3: bool) -> AdapterDesc {
+    let a = st.adapter
+    AdapterDesc {
+        description: a.description.clone()
+        vendor_id: a.vendor_id
+        device_id: a.device_id
+        sub_sys_id: a.sub_sys_id
+        revision: a.revision
+        dedicated_video_memory: a.dedicated_video_memory
+        dedicated_system_memory: a.dedicated_system_memory
+        shared_system_memory: a.shared_system_memory
+        adapter_luid: a.adapter_luid
+        flags: if use_flags3 { a.flags3 } else { a.flags }
+        graphics_preemption: a.graphics_preemption
+        compute_preemption: a.compute_preemption
+    }
+}
+
+priv fn spawn_output_for_adapter(
+    mut st: DxgiState,
+    adapter_va: u64,
+    output_index: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let owner_id = st.next_owner_id
+    st.next_owner_id = std.u64.wrapping_add(owner_id, 1)
+    if st.next_owner_id == 0 {
+        st.next_owner_id = 1
+    }
+    let payload = ComPayload.Output(OutputData { output_index, owner_id })
+    let .Some((_, guest_va)) = com_alloc_object(mut st,adapter_va, move payload) else {
+        return .None
+    }
+    let _ = com_add_ref(mut st, adapter_va)
+    .Some(guest_va)
+}
+
+// ---------------------------------------------------------------------------
+// IDXGIAdapter..IDXGIAdapter4 methods
+// ---------------------------------------------------------------------------
+
+/// `IDXGIAdapter::EnumOutputs` (slot 7).
+pub fn adapter_enum_outputs(
+    mut st: DxgiState,
+    this_va: u64,
+    output_idx: u32,
+    pp_output_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_output_va == 0 || !write_guest_u64(pp_output_va, 0) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    if !st.is_live_kind(this_va, .Adapter) {
+        return E_INVALIDARG
+    }
+    if output_idx.to_u64() >= st.adapter.outputs.len() {
+        return DXGI_ERROR_NOT_FOUND
+    }
+    let .Some(out_va) = spawn_output_for_adapter(mut st, this_va, output_idx) else {
+        return E_OUTOFMEMORY
+    }
+    let _ = write_guest_u64(pp_output_va, out_va)
+    S_OK
+}
+
+/// `IDXGIAdapter::GetDesc` (slot 8, 304 bytes).
+pub fn adapter_get_desc(st: DxgiState, this_va: u64, p_desc_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_desc_va == 0 || !st.is_live_kind(this_va, .Adapter) {
+        return E_INVALIDARG
+    }
+    let d = build_adapter_desc(st, false)
+    if d.write_desc_guest(p_desc_va) { S_OK } else { E_INVALIDARG }
+}
+
+/// `IDXGIAdapter::CheckInterfaceSupport` (slot 9).
+///
+/// Per Microsoft Learn, reports the packed UMD version for Direct3D 10 and DXGI
+/// device interfaces (`ID3D10Device`, `IDXGIDevice`, `IDXGIDevice1`) and returns
+/// `DXGI_ERROR_UNSUPPORTED` for Direct3D 11/12 or unknown interfaces.
+pub fn adapter_check_interface_support(
+    st: DxgiState,
+    this_va: u64,
+    riid_va: u64,
+    p_umd_version_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_umd_version_va != 0 {
+        let _ = write_guest_u64(p_umd_version_va, 0)
+    }
+    if !st.is_live_kind(this_va, .Adapter) {
+        return E_INVALIDARG
+    }
+    let .Some(riid) = Guid.read_guest(riid_va) else { return E_INVALIDARG }
+    let ok = Guid.eq(riid, iid_idxgi_device())
+        || Guid.eq(riid, iid_idxgi_device1())
+        || Guid.eq(riid, iid_id3d10_device())
+    if !ok {
+        return DXGI_ERROR_UNSUPPORTED
+    }
+    if p_umd_version_va != 0 && !write_guest_u64(p_umd_version_va, st.adapter.driver_version) {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `IDXGIAdapter1::GetDesc1` (slot 10, 312 bytes).
+pub fn adapter_get_desc1(st: DxgiState, this_va: u64, p_desc_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_desc_va == 0 || !st.is_live_kind(this_va, .Adapter) {
+        return E_INVALIDARG
+    }
+    let d = build_adapter_desc(st, false)
+    if d.write_desc1_guest(p_desc_va) { S_OK } else { E_INVALIDARG }
+}
+
+/// `IDXGIAdapter2::GetDesc2` (slot 11, 320 bytes).
+pub fn adapter_get_desc2(st: DxgiState, this_va: u64, p_desc_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_desc_va == 0 || !st.is_live_kind(this_va, .Adapter) {
+        return E_INVALIDARG
+    }
+    let d = build_adapter_desc(st, false)
+    if d.write_desc2_guest(p_desc_va) { S_OK } else { E_INVALIDARG }
+}
+
+/// `IDXGIAdapter4::GetDesc3` (slot 18, 320 bytes).
+pub fn adapter_get_desc3(st: DxgiState, this_va: u64, p_desc_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_desc_va == 0 || !st.is_live_kind(this_va, .Adapter) {
+        return E_INVALIDARG
+    }
+    let d = build_adapter_desc(st, true)
+    if d.write_desc3_guest(p_desc_va) { S_OK } else { E_INVALIDARG }
+}
+
+/// `IDXGIAdapter3::QueryVideoMemoryInfo` (slot 14, 32 bytes).
+pub fn adapter_query_video_memory_info(
+    st: DxgiState,
+    dev: d3d12_resources.D3d12Device,
+    this_va: u64,
+    node_index: u32,
+    segment_group: u32,
+    p_info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_info_va == 0 || node_index != 0 || !st.is_live_kind(this_va, .Adapter) {
+        return E_INVALIDARG
+    }
+    let info: VideoMemoryInfo = if segment_group == DXGI_MEMORY_SEGMENT_GROUP_LOCAL {
+        let budget = st.adapter.dedicated_video_memory
+        let stats = dev.stats()
+        let tracked = std.u64.saturating_add(
+            std.u64.saturating_add(stats.live_heap_bytes, stats.live_committed_buffer_bytes),
+            stats.live_committed_texture_bytes,
+        )
+        let usage = std.num.min(std.num.max(st.adapter.current_usage, tracked), budget)
+        VideoMemoryInfo {
+            budget
+            current_usage: usage
+            available_for_reservation: budget / 2
+            current_reservation: st.local_reservation
+        }
+    } else if segment_group == DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL {
+        if st.adapter.unified_memory {
+            VideoMemoryInfo {
+                budget: 0
+                current_usage: 0
+                available_for_reservation: 0
+                current_reservation: 0
+            }
+        } else {
+            let budget = st.adapter.shared_system_memory
+            VideoMemoryInfo {
+                budget
+                current_usage: 0
+                available_for_reservation: budget / 2
+                current_reservation: st.non_local_reservation
+            }
+        }
+    } else {
+        return E_INVALIDARG
+    }
+    if info.write_guest(p_info_va) { S_OK } else { E_INVALIDARG }
+}
+
+/// `IDXGIAdapter3::SetVideoMemoryReservation` (slot 15).
+pub fn adapter_set_video_memory_reservation(
+    mut st: DxgiState,
+    this_va: u64,
+    node_index: u32,
+    segment_group: u32,
+    reservation: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if node_index != 0 || !st.is_live_kind(this_va, .Adapter) {
+        return E_INVALIDARG
+    }
+    if segment_group == DXGI_MEMORY_SEGMENT_GROUP_LOCAL {
+        let max_res = st.adapter.dedicated_video_memory / 2
+        if reservation > max_res {
+            return E_INVALIDARG
+        }
+        st.local_reservation = reservation
+        return S_OK
+    }
+    if segment_group == DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL {
+        if st.adapter.unified_memory {
+            if reservation != 0 {
+                return E_INVALIDARG
+            }
+            st.non_local_reservation = 0
+            return S_OK
+        }
+        let max_res = st.adapter.shared_system_memory / 2
+        if reservation > max_res {
+            return E_INVALIDARG
+        }
+        st.non_local_reservation = reservation
+        return S_OK
+    }
+    E_INVALIDARG
+}
+
+/// Honest `E_NOTIMPL` helper for `IDXGIAdapter3` event-registration slots (12, 16).
+pub fn adapter_register_event_not_impl(
+    st: DxgiState,
+    this_va: u64,
+    p_cookie_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_cookie_va != 0 {
+        let _ = write_guest_u32(p_cookie_va, 0)
+    }
+    if !st.is_live_kind(this_va, .Adapter) {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}

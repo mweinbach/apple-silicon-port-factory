@@ -1,0 +1,319 @@
+/// 16-byte Microsoft mixed-endian `GUID` representation and standard COM / DXGI
+/// 1.0-1.6 / D3D12 interface identifiers (IIDs).
+///
+/// Wire layout (matching Windows `GUID` / RFC 4122 mixed-endian COM layout):
+/// - bytes `0..4`: `data1` (little-endian `u32`)
+/// - bytes `4..6`: `data2` (little-endian `u16`)
+/// - bytes `6..8`: `data3` (little-endian `u16`)
+/// - bytes `8..16`: `data4` (8 raw bytes in big-endian display order)
+namespace win32_dxgi
+
+/// Byte size of a Windows `GUID` / `IID`.
+pub const GUID_SIZE: u64 = 16
+
+/// 128-bit Microsoft mixed-endian `GUID` (16 bytes).
+@repr(C)
+@derive(Copy, Default, Eq, Hash)
+pub struct Guid {
+    pub data1: u32 = 0
+    pub data2: u16 = 0
+    pub data3: u16 = 0
+    pub data4: [u8; 8] = [0; 8]
+}
+
+/// Construct a `Guid` from its canonical `(data1, data2, data3, data4)` parts.
+pub fn Guid.from_parts(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Guid {
+    Guid { data1, data2, data3, data4 }
+}
+
+/// Return the all-zero `GUID` (`00000000-0000-0000-0000-000000000000`).
+pub fn Guid.zero() -> Guid {
+    Guid { data1: 0, data2: 0, data3: 0, data4: [0; 8] }
+}
+
+/// Return `true` iff `a` and `b` represent the exact same 16-byte `GUID`.
+pub fn Guid.eq(a: Guid, b: Guid) -> bool {
+    a.data1 == b.data1
+        && a.data2 == b.data2
+        && a.data3 == b.data3
+        && a.data4[0] == b.data4[0]
+        && a.data4[1] == b.data4[1]
+        && a.data4[2] == b.data4[2]
+        && a.data4[3] == b.data4[3]
+        && a.data4[4] == b.data4[4]
+        && a.data4[5] == b.data4[5]
+        && a.data4[6] == b.data4[6]
+        && a.data4[7] == b.data4[7]
+}
+
+/// Return `true` iff every bit of `g` is zero.
+pub fn Guid.is_zero(g: Guid) -> bool {
+    Guid.eq(g, Guid.zero())
+}
+
+/// Decode a `Guid` from 16 Windows mixed-endian bytes.
+pub fn Guid.from_le_bytes(b: [u8; 16]) -> Guid {
+    Guid.from_port_bytes(port_bytes.Guid.from_le_bytes(b))
+}
+
+/// Encode `g` into 16 Windows mixed-endian bytes.
+pub fn Guid.to_le_bytes(g: Guid) -> [u8; 16] {
+    g.to_port_bytes().to_le_bytes()
+}
+
+/// Convert `g` into a `port_bytes.Guid`.
+pub fn Guid.to_port_bytes(g: Guid) -> port_bytes.Guid {
+    port_bytes.Guid { data1: g.data1, data2: g.data2, data3: g.data3, data4: g.data4 }
+}
+
+/// Convert a `port_bytes.Guid` into a `Guid`.
+pub fn Guid.from_port_bytes(g: port_bytes.Guid) -> Guid {
+    Guid { data1: g.data1, data2: g.data2, data3: g.data3, data4: g.data4 }
+}
+
+/// Format `g` as canonical lowercase `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+pub fn Guid.to_string(g: Guid) -> str {
+    g.to_port_bytes().to_string()
+}
+
+impl std.Show for Guid {
+    fn show(x: Guid, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+/// Read a 16-byte mixed-endian `Guid` from unaligned guest memory at `addr`.
+/// Returns `.None` if `addr == 0` or `addr + 16` overflows.
+pub fn Guid.read_guest(addr: u64) -> Option<Guid> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, GUID_SIZE) {
+        return .None
+    }
+    let d1 = port_guest_mem.GuestMemSys.rd_u32(addr)
+    let d2 = port_guest_mem.GuestMemSys.rd_u16(addr + 4)
+    let d3 = port_guest_mem.GuestMemSys.rd_u16(addr + 6)
+    let d4: [u8; 8] = [
+        port_guest_mem.GuestMemSys.rd_u8(addr + 8),
+        port_guest_mem.GuestMemSys.rd_u8(addr + 9),
+        port_guest_mem.GuestMemSys.rd_u8(addr + 10),
+        port_guest_mem.GuestMemSys.rd_u8(addr + 11),
+        port_guest_mem.GuestMemSys.rd_u8(addr + 12),
+        port_guest_mem.GuestMemSys.rd_u8(addr + 13),
+        port_guest_mem.GuestMemSys.rd_u8(addr + 14),
+        port_guest_mem.GuestMemSys.rd_u8(addr + 15),
+    ]
+    .Some(Guid { data1: d1, data2: d2, data3: d3, data4: d4 })
+}
+
+/// Write `g` as 16 mixed-endian bytes into unaligned guest memory at `addr`.
+/// Returns `false` if `addr == 0` or `addr + 16` overflows.
+pub fn Guid.write_guest(g: Guid, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, GUID_SIZE) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u32(addr, g.data1)
+    port_guest_mem.GuestMemSys.wr_u16(addr + 4, g.data2)
+    port_guest_mem.GuestMemSys.wr_u16(addr + 6, g.data3)
+    for i in 0u64..8u64 {
+        port_guest_mem.GuestMemSys.wr_u8(addr + 8 + i, g.data4[i])
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Standard COM & DXGI 1.0-1.6 IIDs (Windows SDK headers)
+// ---------------------------------------------------------------------------
+
+/// `IUnknown` (`00000000-0000-0000-c000-000000000046`).
+pub fn iid_iunknown() -> Guid {
+    Guid.from_parts(0x0000_0000, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46])
+}
+
+/// `IDXGIObject` (`aec22fb8-76f3-4639-9be0-28eb43a67a2e`).
+pub fn iid_idxgi_object() -> Guid {
+    Guid.from_parts(0xAEC2_2FB8, 0x76F3, 0x4639, [0x9B, 0xE0, 0x28, 0xEB, 0x43, 0xA6, 0x7A, 0x2E])
+}
+
+/// `IDXGIDeviceSubObject` (`3d3e0379-f9de-4d58-bb6c-18d62992f1a6`).
+pub fn iid_idxgi_device_sub_object() -> Guid {
+    Guid.from_parts(0x3D3E_0379, 0xF9DE, 0x4D58, [0xBB, 0x6C, 0x18, 0xD6, 0x29, 0x92, 0xF1, 0xA6])
+}
+
+/// `IDXGIFactory` (`7b7166ec-21c7-44ae-b21a-c9ae321ae369`).
+pub fn iid_idxgi_factory() -> Guid {
+    Guid.from_parts(0x7B71_66EC, 0x21C7, 0x44AE, [0xB2, 0x1A, 0xC9, 0xAE, 0x32, 0x1A, 0xE3, 0x69])
+}
+
+/// `IDXGIFactory1` (`770aae78-f26f-4dba-a829-253c83d1b387`).
+pub fn iid_idxgi_factory1() -> Guid {
+    Guid.from_parts(0x770A_AE78, 0xF26F, 0x4DBA, [0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87])
+}
+
+/// `IDXGIFactory2` (`50c83a1c-e072-4c48-87b0-3630fa36a6d0`).
+pub fn iid_idxgi_factory2() -> Guid {
+    Guid.from_parts(0x50C8_3A1C, 0xE072, 0x4C48, [0x87, 0xB0, 0x36, 0x30, 0xFA, 0x36, 0xA6, 0xD0])
+}
+
+/// `IDXGIFactory3` (`25483823-cd46-4c7d-86ca-47aa95b837bd`).
+pub fn iid_idxgi_factory3() -> Guid {
+    Guid.from_parts(0x2548_3823, 0xCD46, 0x4C7D, [0x86, 0xCA, 0x47, 0xAA, 0x95, 0xB8, 0x37, 0xBD])
+}
+
+/// `IDXGIFactory4` (`1bc6ea02-ef36-464f-bf0c-21ca39e5168a`).
+pub fn iid_idxgi_factory4() -> Guid {
+    Guid.from_parts(0x1BC6_EA02, 0xEF36, 0x464F, [0xBF, 0x0C, 0x21, 0xCA, 0x39, 0xE5, 0x16, 0x8A])
+}
+
+/// `IDXGIFactory5` (`7632e1f5-ee65-4dca-87fd-84cd75f8838d`).
+pub fn iid_idxgi_factory5() -> Guid {
+    Guid.from_parts(0x7632_E1F5, 0xEE65, 0x4DCA, [0x87, 0xFD, 0x84, 0xCD, 0x75, 0xF8, 0x83, 0x8D])
+}
+
+/// `IDXGIFactory6` (`c1b6694f-ff09-44a9-b03c-77900a0a1d17`).
+pub fn iid_idxgi_factory6() -> Guid {
+    Guid.from_parts(0xC1B6_694F, 0xFF09, 0x44A9, [0xB0, 0x3C, 0x77, 0x90, 0x0A, 0x0A, 0x1D, 0x17])
+}
+
+/// `IDXGIFactory7` (`a4966eed-76db-44da-84c1-ee9a7afb20a8`).
+pub fn iid_idxgi_factory7() -> Guid {
+    Guid.from_parts(0xA496_6EED, 0x76DB, 0x44DA, [0x84, 0xC1, 0xEE, 0x9A, 0x7A, 0xFB, 0x20, 0xA8])
+}
+
+/// `IDXGIAdapter` (`2411e7e1-12ac-4ccf-bd14-9798e8534dc0`).
+pub fn iid_idxgi_adapter() -> Guid {
+    Guid.from_parts(0x2411_E7E1, 0x12AC, 0x4CCF, [0xBD, 0x14, 0x97, 0x98, 0xE8, 0x53, 0x4D, 0xC0])
+}
+
+/// `IDXGIAdapter1` (`29038f61-3839-4626-91fd-086879011a05`).
+pub fn iid_idxgi_adapter1() -> Guid {
+    Guid.from_parts(0x2903_8F61, 0x3839, 0x4626, [0x91, 0xFD, 0x08, 0x68, 0x79, 0x01, 0x1A, 0x05])
+}
+
+/// `IDXGIAdapter2` (`0aa1ae0a-fa0e-4b84-8644-e05ff8e5acb5`).
+pub fn iid_idxgi_adapter2() -> Guid {
+    Guid.from_parts(0x0AA1_AE0A, 0xFA0E, 0x4B84, [0x86, 0x44, 0xE0, 0x5F, 0xF8, 0xE5, 0xAC, 0xB5])
+}
+
+/// `IDXGIAdapter3` (`645967a4-1392-4310-a798-8053ce3e93fd`).
+pub fn iid_idxgi_adapter3() -> Guid {
+    Guid.from_parts(0x6459_67A4, 0x1392, 0x4310, [0xA7, 0x98, 0x80, 0x53, 0xCE, 0x3E, 0x93, 0xFD])
+}
+
+/// `IDXGIAdapter4` (`3c8d99d1-4fbf-4181-a82c-af66bf7bd24e`).
+pub fn iid_idxgi_adapter4() -> Guid {
+    Guid.from_parts(0x3C8D_99D1, 0x4FBF, 0x4181, [0xA8, 0x2C, 0xAF, 0x66, 0xBF, 0x7B, 0xD2, 0x4E])
+}
+
+/// `IDXGIOutput` (`ae02eedb-c735-4690-8d52-5a8dc20213aa`).
+pub fn iid_idxgi_output() -> Guid {
+    Guid.from_parts(0xAE02_EEDB, 0xC735, 0x4690, [0x8D, 0x52, 0x5A, 0x8D, 0xC2, 0x02, 0x13, 0xAA])
+}
+
+/// `IDXGIOutput1` (`00cddea8-939b-4b83-a340-a685226666cc`).
+pub fn iid_idxgi_output1() -> Guid {
+    Guid.from_parts(0x00CD_DEA8, 0x939B, 0x4B83, [0xA3, 0x40, 0xA6, 0x85, 0x22, 0x66, 0x66, 0xCC])
+}
+
+/// `IDXGIOutput2` (`595e39d1-2724-4663-99b1-da969de28364`).
+pub fn iid_idxgi_output2() -> Guid {
+    Guid.from_parts(0x595E_39D1, 0x2724, 0x4663, [0x99, 0xB1, 0xDA, 0x96, 0x9D, 0xE2, 0x83, 0x64])
+}
+
+/// `IDXGIOutput3` (`8a6bb301-7e7e-41f4-a8e0-5b32f7f99b18`).
+pub fn iid_idxgi_output3() -> Guid {
+    Guid.from_parts(0x8A6B_B301, 0x7E7E, 0x41F4, [0xA8, 0xE0, 0x5B, 0x32, 0xF7, 0xF9, 0x9B, 0x18])
+}
+
+/// `IDXGIOutput4` (`dc7dca35-2196-414d-9f53-617884032a60`).
+pub fn iid_idxgi_output4() -> Guid {
+    Guid.from_parts(0xDC7D_CA35, 0x2196, 0x414D, [0x9F, 0x53, 0x61, 0x78, 0x84, 0x03, 0x2A, 0x60])
+}
+
+/// `IDXGIOutput5` (`80a07424-ab52-42eb-833c-0c42fd282d98`).
+pub fn iid_idxgi_output5() -> Guid {
+    Guid.from_parts(0x80A0_7424, 0xAB52, 0x42EB, [0x83, 0x3C, 0x0C, 0x42, 0xFD, 0x28, 0x2D, 0x98])
+}
+
+/// `IDXGIOutput6` (`068346e8-aaec-4b84-add7-137f513f77a1`).
+pub fn iid_idxgi_output6() -> Guid {
+    Guid.from_parts(0x0683_46E8, 0xAAEC, 0x4B84, [0xAD, 0xD7, 0x13, 0x7F, 0x51, 0x3F, 0x77, 0xA1])
+}
+
+/// `IDXGISwapChain` (`310d36a0-d2e7-4c0a-aa04-6a9d23b8886a`).
+pub fn iid_idxgi_swap_chain() -> Guid {
+    Guid.from_parts(0x310D_36A0, 0xD2E7, 0x4C0A, [0xAA, 0x04, 0x6A, 0x9D, 0x23, 0xB8, 0x88, 0x6A])
+}
+
+/// `IDXGISwapChain1` (`790a45f7-0d42-4876-983a-0a55cfe6f4aa`).
+pub fn iid_idxgi_swap_chain1() -> Guid {
+    Guid.from_parts(0x790A_45F7, 0x0D42, 0x4876, [0x98, 0x3A, 0x0A, 0x55, 0xCF, 0xE6, 0xF4, 0xAA])
+}
+
+/// `IDXGISwapChain2` (`a8be2ac4-199f-4946-b331-79599fb98de7`).
+pub fn iid_idxgi_swap_chain2() -> Guid {
+    Guid.from_parts(0xA8BE_2AC4, 0x199F, 0x4946, [0xB3, 0x31, 0x79, 0x59, 0x9F, 0xB9, 0x8D, 0xE7])
+}
+
+/// `IDXGISwapChain3` (`94d99bdb-f1f8-4ab0-b236-7da0170edab1`).
+pub fn iid_idxgi_swap_chain3() -> Guid {
+    Guid.from_parts(0x94D9_9BDB, 0xF1F8, 0x4AB0, [0xB2, 0x36, 0x7D, 0xA0, 0x17, 0x0E, 0xDA, 0xB1])
+}
+
+/// `IDXGISwapChain4` (`3d585d5a-bd4a-489e-b1f4-3dbcb6452ffb`).
+pub fn iid_idxgi_swap_chain4() -> Guid {
+    Guid.from_parts(0x3D58_5D5A, 0xBD4A, 0x489E, [0xB1, 0xF4, 0x3D, 0xBC, 0xB6, 0x45, 0x2F, 0xFB])
+}
+
+/// `IDXGIDevice` (`54ec77fa-1377-44e6-8c32-88fd5f44c84c`).
+pub fn iid_idxgi_device() -> Guid {
+    Guid.from_parts(0x54EC_77FA, 0x1377, 0x44E6, [0x8C, 0x32, 0x88, 0xFD, 0x5F, 0x44, 0xC8, 0x4C])
+}
+
+/// `IDXGIDevice1` (`77db970f-6276-48ba-ba28-070143b4392c`).
+pub fn iid_idxgi_device1() -> Guid {
+    Guid.from_parts(0x77DB_970F, 0x6276, 0x48BA, [0xBA, 0x28, 0x07, 0x01, 0x43, 0xB4, 0x39, 0x2C])
+}
+
+/// `IDXGIDevice2` (`05008617-fbfd-4051-a790-144884b4f6a9`).
+pub fn iid_idxgi_device2() -> Guid {
+    Guid.from_parts(0x0500_8617, 0xFBFD, 0x4051, [0xA7, 0x90, 0x14, 0x48, 0x84, 0xB4, 0xF6, 0xA9])
+}
+
+/// `IDXGIDevice3` (`6007896c-3244-4afd-bf18-a6d3beda5023`).
+pub fn iid_idxgi_device3() -> Guid {
+    Guid.from_parts(0x6007_896C, 0x3244, 0x4AFD, [0xBF, 0x18, 0xA6, 0xD3, 0xBE, 0xDA, 0x50, 0x23])
+}
+
+/// `IDXGIDevice4` (`95b4f95f-d8da-4ca4-9ee6-3b76d5968a10`).
+pub fn iid_idxgi_device4() -> Guid {
+    Guid.from_parts(0x95B4_F95F, 0xD8DA, 0x4CA4, [0x9E, 0xE6, 0x3B, 0x76, 0xD5, 0x96, 0x8A, 0x10])
+}
+
+/// `ID3D10Device` (`9b7e4c0f-342c-4106-a19f-4f2704f689f0`).
+pub fn iid_id3d10_device() -> Guid {
+    Guid.from_parts(0x9B7E_4C0F, 0x342C, 0x4106, [0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89, 0xF0])
+}
+
+/// `ID3D12Resource` (`696442be-a72e-4059-bc79-5b5c98040fad`).
+pub fn iid_id3d12_resource() -> Guid {
+    Guid.from_parts(0x6964_42BE, 0xA72E, 0x4059, [0xBC, 0x79, 0x5B, 0x5C, 0x98, 0x04, 0x0F, 0xAD])
+}
+
+/// `ID3D12CommandQueue` (`0ec870a6-5d7e-4c22-8cfc-5baae07616ed`).
+pub fn iid_id3d12_command_queue() -> Guid {
+    Guid.from_parts(0x0EC8_70A6, 0x5D7E, 0x4C22, [0x8C, 0xFC, 0x5B, 0xAA, 0xE0, 0x76, 0x16, 0xED])
+}
+
+/// `ID3D12Device` (`189819f1-1db6-4b57-be54-1821339b85f7`).
+pub fn iid_id3d12_device() -> Guid {
+    Guid.from_parts(0x1898_19F1, 0x1DB6, 0x4B57, [0xBE, 0x54, 0x18, 0x21, 0x33, 0x9B, 0x85, 0xF7])
+}
+
+/// `WKPDID_D3DDebugObjectName` (`429b8c22-9188-4b0c-8742-acb0bf85c200`).
+pub fn wkpdid_d3d_debug_object_name() -> Guid {
+    Guid.from_parts(0x429B_8C22, 0x9188, 0x4B0C, [0x87, 0x42, 0xAC, 0xB0, 0xBF, 0x85, 0xC2, 0x00])
+}
+
+/// `WKPDID_D3DDebugObjectNameW` (`4cca5fd8-921f-42c8-8566-70caf2a9b741`).
+pub fn wkpdid_d3d_debug_object_name_w() -> Guid {
+    Guid.from_parts(0x4CCA_5FD8, 0x921F, 0x42C8, [0x85, 0x66, 0x70, 0xCA, 0xF2, 0xA9, 0xB7, 0x41])
+}

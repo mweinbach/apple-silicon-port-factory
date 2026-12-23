@@ -1,0 +1,777 @@
+/// DXGI 1.0-1.6 status/error codes, enumeration constants, and unaligned Win64
+/// guest-memory struct readers/writers (MSVC x64 ABI).
+///
+/// Verified Win64 byte sizes (accounting for 64-bit `SIZE_T`/`HWND`/`HMONITOR`
+/// and `LARGE_INTEGER` 8-byte alignment plus tail padding):
+/// - `DXGI_SWAP_CHAIN_DESC`: 72 bytes (`0x48`)
+/// - `DXGI_SWAP_CHAIN_DESC1`: 48 bytes (`0x30`)
+/// - `DXGI_SWAP_CHAIN_FULLSCREEN_DESC`: 20 bytes (`0x14`)
+/// - `DXGI_ADAPTER_DESC`: 304 bytes (`0x130`; includes 8-byte `LUID AdapterLuid` at `0x128`)
+/// - `DXGI_ADAPTER_DESC1`: 312 bytes (`0x138`; 4-byte tail pad)
+/// - `DXGI_ADAPTER_DESC2`: 320 bytes (`0x140`; 4-byte tail pad)
+/// - `DXGI_ADAPTER_DESC3`: 320 bytes (`0x140`; identical layout to `DESC2`, `Flags` is `DXGI_ADAPTER_FLAG3`)
+/// - `DXGI_OUTPUT_DESC`: 96 bytes (`0x60`)
+/// - `DXGI_OUTPUT_DESC1`: 152 bytes (`0x98`; 96 + 52 + 4-byte tail pad)
+/// - `DXGI_MODE_DESC`: 28 bytes (`0x1C`)
+/// - `DXGI_MODE_DESC1`: 32 bytes (`0x20`)
+/// - `DXGI_QUERY_VIDEO_MEMORY_INFO`: 32 bytes (`0x20`)
+/// - `DXGI_FRAME_STATISTICS`: 32 bytes (`0x20`; 4-byte pad at `0x0C` before `LARGE_INTEGER`)
+namespace win32_dxgi
+
+// ---------------------------------------------------------------------------
+// Standard COM / Win32 / DXGI HRESULT constants (unsigned 32-bit bit patterns)
+// ---------------------------------------------------------------------------
+
+pub const S_OK: u32 = 0x0000_0000
+pub const E_NOTIMPL: u32 = 0x8000_4001
+pub const E_NOINTERFACE: u32 = 0x8000_4002
+pub const E_POINTER: u32 = 0x8000_4003
+pub const E_FAIL: u32 = 0x8000_4005
+pub const E_OUTOFMEMORY: u32 = 0x8007_000E
+pub const E_INVALIDARG: u32 = 0x8007_0057
+
+pub const DXGI_STATUS_OCCLUDED: u32 = 0x087A_0001
+pub const DXGI_STATUS_MODE_CHANGED: u32 = 0x087A_0007
+pub const DXGI_STATUS_MODE_CHANGE_IN_PROGRESS: u32 = 0x087A_0008
+
+pub const DXGI_ERROR_INVALID_CALL: u32 = 0x887A_0001
+pub const DXGI_ERROR_NOT_FOUND: u32 = 0x887A_0002
+pub const DXGI_ERROR_MORE_DATA: u32 = 0x887A_0003
+pub const DXGI_ERROR_UNSUPPORTED: u32 = 0x887A_0004
+pub const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005
+pub const DXGI_ERROR_DEVICE_HUNG: u32 = 0x887A_0006
+pub const DXGI_ERROR_DEVICE_RESET: u32 = 0x887A_0007
+pub const DXGI_ERROR_WAS_STILL_DRAWING: u32 = 0x887A_000A
+pub const DXGI_ERROR_NOT_CURRENTLY_AVAILABLE: u32 = 0x887A_0022
+
+// ---------------------------------------------------------------------------
+// Factory creation & feature constants
+// ---------------------------------------------------------------------------
+
+pub const DXGI_CREATE_FACTORY_DEBUG: u32 = 0x1
+pub const DXGI_FEATURE_PRESENT_ALLOW_TEARING: u32 = 0
+
+/// `DXGI_MWA_*` flags for `IDXGIFactory::MakeWindowAssociation`.
+pub const DXGI_MWA_NO_WINDOW_CHANGES: u32 = 0x1
+pub const DXGI_MWA_NO_ALT_ENTER: u32 = 0x2
+pub const DXGI_MWA_NO_PRINT_SCREEN: u32 = 0x4
+pub const DXGI_MWA_VALID: u32 = 0x7
+
+// ---------------------------------------------------------------------------
+// Adapter flags, GPU preference, preemption, memory segments
+// ---------------------------------------------------------------------------
+
+pub const DXGI_ADAPTER_FLAG_NONE: u32 = 0
+pub const DXGI_ADAPTER_FLAG_REMOTE: u32 = 1
+pub const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2
+pub const DXGI_ADAPTER_FLAG_FORCE_DWORD: u32 = 0xFFFF_FFFF
+
+pub const DXGI_ADAPTER_FLAG3_NONE: u32 = 0
+pub const DXGI_ADAPTER_FLAG3_REMOTE: u32 = 1
+pub const DXGI_ADAPTER_FLAG3_SOFTWARE: u32 = 2
+pub const DXGI_ADAPTER_FLAG3_ACG_COMPATIBLE: u32 = 4
+pub const DXGI_ADAPTER_FLAG3_SUPPORT_MONITORED_FENCES: u32 = 8
+pub const DXGI_ADAPTER_FLAG3_SUPPORT_NON_MONITORED_FENCES: u32 = 0x10
+pub const DXGI_ADAPTER_FLAG3_KEYED_MUTEX_CONFORMANCE: u32 = 0x20
+pub const DXGI_ADAPTER_FLAG3_FORCE_DWORD: u32 = 0xFFFF_FFFF
+
+pub const DXGI_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY: u32 = 0
+pub const DXGI_GRAPHICS_PREEMPTION_PRIMITIVE_BOUNDARY: u32 = 1
+pub const DXGI_GRAPHICS_PREEMPTION_TRIANGLE_BOUNDARY: u32 = 2
+pub const DXGI_GRAPHICS_PREEMPTION_PIXEL_BOUNDARY: u32 = 3
+pub const DXGI_GRAPHICS_PREEMPTION_INSTRUCTION_BOUNDARY: u32 = 4
+
+pub const DXGI_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY: u32 = 0
+pub const DXGI_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY: u32 = 1
+pub const DXGI_COMPUTE_PREEMPTION_THREAD_GROUP_BOUNDARY: u32 = 2
+pub const DXGI_COMPUTE_PREEMPTION_THREAD_BOUNDARY: u32 = 3
+pub const DXGI_COMPUTE_PREEMPTION_INSTRUCTION_BOUNDARY: u32 = 4
+
+pub const DXGI_GPU_PREFERENCE_UNSPECIFIED: u32 = 0
+pub const DXGI_GPU_PREFERENCE_MINIMUM_POWER: u32 = 1
+pub const DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE: u32 = 2
+
+pub const DXGI_MEMORY_SEGMENT_GROUP_LOCAL: u32 = 0
+pub const DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL: u32 = 1
+
+// ---------------------------------------------------------------------------
+// Swap effect, flags, usage, scaling, alpha, present
+// ---------------------------------------------------------------------------
+
+pub const DXGI_SWAP_EFFECT_DISCARD: u32 = 0
+pub const DXGI_SWAP_EFFECT_SEQUENTIAL: u32 = 1
+pub const DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL: u32 = 3
+pub const DXGI_SWAP_EFFECT_FLIP_DISCARD: u32 = 4
+
+pub const DXGI_SWAP_CHAIN_FLAG_NONPREROTATED: u32 = 1
+pub const DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH: u32 = 2
+pub const DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE: u32 = 4
+pub const DXGI_SWAP_CHAIN_FLAG_RESTRICTED_CONTENT: u32 = 8
+pub const DXGI_SWAP_CHAIN_FLAG_RESTRICT_SHARED_RESOURCE_DRIVER: u32 = 16
+pub const DXGI_SWAP_CHAIN_FLAG_DISPLAY_ONLY: u32 = 32
+pub const DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT: u32 = 64
+pub const DXGI_SWAP_CHAIN_FLAG_FOREGROUND_LAYER: u32 = 128
+pub const DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO: u32 = 256
+pub const DXGI_SWAP_CHAIN_FLAG_YUV_VIDEO: u32 = 512
+pub const DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED: u32 = 1024
+pub const DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING: u32 = 2048
+pub const DXGI_SWAP_CHAIN_FLAG_RESTRICTED_TO_ALL_HOLOGRAPHIC_DISPLAYS: u32 = 4096
+
+/// Flags that DXGI forbids toggling in `ResizeBuffers` after swapchain creation.
+pub const DXGI_SWAP_CHAIN_IMMUTABLE_RESIZE_FLAGS: u32 =
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+
+pub const DXGI_USAGE_SHADER_INPUT: u32 = 0x0000_0010
+pub const DXGI_USAGE_RENDER_TARGET_OUTPUT: u32 = 0x0000_0020
+pub const DXGI_USAGE_BACK_BUFFER: u32 = 0x0000_0040
+pub const DXGI_USAGE_SHARED: u32 = 0x0000_0080
+pub const DXGI_USAGE_READ_ONLY: u32 = 0x0000_0100
+pub const DXGI_USAGE_DISCARD_ON_PRESENT: u32 = 0x0000_0200
+pub const DXGI_USAGE_UNORDERED_ACCESS: u32 = 0x0000_0400
+
+pub const DXGI_SCALING_STRETCH: u32 = 0
+pub const DXGI_SCALING_NONE: u32 = 1
+pub const DXGI_SCALING_ASPECT_RATIO_STRETCH: u32 = 2
+
+pub const DXGI_ALPHA_MODE_UNSPECIFIED: u32 = 0
+pub const DXGI_ALPHA_MODE_PREMULTIPLIED: u32 = 1
+pub const DXGI_ALPHA_MODE_STRAIGHT: u32 = 2
+pub const DXGI_ALPHA_MODE_IGNORE: u32 = 3
+
+pub const DXGI_PRESENT_TEST: u32 = 0x1
+pub const DXGI_PRESENT_DO_NOT_SEQUENCE: u32 = 0x2
+pub const DXGI_PRESENT_RESTART: u32 = 0x4
+pub const DXGI_PRESENT_DO_NOT_WAIT: u32 = 0x8
+pub const DXGI_PRESENT_STEREO_PREFER_RIGHT: u32 = 0x10
+pub const DXGI_PRESENT_STEREO_TEMPORARY_MONO: u32 = 0x20
+pub const DXGI_PRESENT_RESTRICT_TO_OUTPUT: u32 = 0x40
+pub const DXGI_PRESENT_USE_DURATION: u32 = 0x100
+pub const DXGI_PRESENT_ALLOW_TEARING: u32 = 0x200
+
+pub const DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT: u32 = 0x1
+pub const DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_OVERLAY_PRESENT: u32 = 0x2
+
+// ---------------------------------------------------------------------------
+// Mode scanline order, scaling, rotation, color spaces (`dxgicommon.h`)
+// ---------------------------------------------------------------------------
+
+pub const DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED: u32 = 0
+pub const DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE: u32 = 1
+pub const DXGI_MODE_SCANLINE_ORDER_UPPER_FIELD_FIRST: u32 = 2
+pub const DXGI_MODE_SCANLINE_ORDER_LOWER_FIELD_FIRST: u32 = 3
+
+pub const DXGI_MODE_SCALING_UNSPECIFIED: u32 = 0
+pub const DXGI_MODE_SCALING_CENTERED: u32 = 1
+pub const DXGI_MODE_SCALING_STRETCHED: u32 = 2
+
+pub const DXGI_MODE_ROTATION_UNSPECIFIED: u32 = 0
+pub const DXGI_MODE_ROTATION_IDENTITY: u32 = 1
+pub const DXGI_MODE_ROTATION_ROTATE90: u32 = 2
+pub const DXGI_MODE_ROTATION_ROTATE180: u32 = 3
+pub const DXGI_MODE_ROTATION_ROTATE270: u32 = 4
+
+pub const DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709: u32 = 0
+pub const DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709: u32 = 1
+pub const DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709: u32 = 2
+pub const DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P2020: u32 = 3
+pub const DXGI_COLOR_SPACE_RESERVED: u32 = 4
+pub const DXGI_COLOR_SPACE_YCBCR_FULL_G22_NONE_P709_X601: u32 = 5
+pub const DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601: u32 = 6
+pub const DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601: u32 = 7
+pub const DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709: u32 = 8
+pub const DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709: u32 = 9
+pub const DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020: u32 = 10
+pub const DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020: u32 = 11
+pub const DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: u32 = 12
+pub const DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020: u32 = 13
+pub const DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020: u32 = 14
+pub const DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_TOPLEFT_P2020: u32 = 15
+pub const DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020: u32 = 16
+pub const DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020: u32 = 17
+pub const DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020: u32 = 18
+pub const DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020: u32 = 19
+pub const DXGI_COLOR_SPACE_RGB_STUDIO_G24_NONE_P709: u32 = 20
+pub const DXGI_COLOR_SPACE_RGB_STUDIO_G24_NONE_P2020: u32 = 21
+
+// Common DXGI_FORMAT values used by swapchains and display modes.
+pub const DXGI_FORMAT_UNKNOWN: u32 = 0
+pub const DXGI_FORMAT_R16G16B16A16_FLOAT: u32 = 10
+pub const DXGI_FORMAT_R10G10B10A2_UNORM: u32 = 24
+pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28
+pub const DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: u32 = 29
+pub const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87
+pub const DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: u32 = 91
+
+// ---------------------------------------------------------------------------
+// Exact Win64 (MSVC x64) struct byte sizes & offsets
+// ---------------------------------------------------------------------------
+
+pub const DXGI_MODE_DESC_SIZE: u64 = 28
+pub const DXGI_MODE_DESC1_SIZE: u64 = 32
+pub const DXGI_SWAP_CHAIN_DESC_SIZE: u64 = 72
+pub const DXGI_SWAP_CHAIN_DESC1_SIZE: u64 = 48
+pub const DXGI_SWAP_CHAIN_FULLSCREEN_DESC_SIZE: u64 = 20
+pub const DXGI_ADAPTER_DESC_SIZE: u64 = 304
+pub const DXGI_ADAPTER_DESC1_SIZE: u64 = 312
+pub const DXGI_ADAPTER_DESC2_SIZE: u64 = 320
+pub const DXGI_ADAPTER_DESC3_SIZE: u64 = 320
+pub const DXGI_OUTPUT_DESC_SIZE: u64 = 96
+pub const DXGI_OUTPUT_DESC1_SIZE: u64 = 152
+pub const DXGI_QUERY_VIDEO_MEMORY_INFO_SIZE: u64 = 32
+pub const DXGI_FRAME_STATISTICS_SIZE: u64 = 32
+pub const DXGI_RGBA_SIZE: u64 = 16
+pub const DXGI_MATRIX_3X2_F_SIZE: u64 = 24
+
+pub const ADAPTER_DESC_NAME_CHARS: u64 = 128
+pub const OUTPUT_DESC_NAME_CHARS: u64 = 32
+
+// ---------------------------------------------------------------------------
+// Guest range & unaligned scalar helpers
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff `[addr, addr + len)` is non-null (when `len > 0`) and does
+/// not overflow `u64`.
+pub fn guest_range_ok(addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    if addr == 0 {
+        return false
+    }
+    match (try port_bytes.checked_add_u64(addr, len)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn zero_guest_range(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, len) {
+        return false
+    }
+    if len > 0 {
+        port_guest_mem.GuestMemSys.zero(addr, len)
+    }
+    true
+}
+
+priv fn write_fixed_wstr(addr: u64, cap_units: u64, text: str) -> bool needs { port_guest_mem.GuestMemSys } {
+    let byte_len = match (try port_bytes.checked_mul_u64(cap_units, 2)) {
+        .Ok(n) => n
+        .Err(_) => return false
+    }
+    if !zero_guest_range(addr, byte_len) {
+        return false
+    }
+    match (try win32_rt_base.write_wstr_u16_trunc(addr, cap_units, text)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Value records (all structs > 64 bytes omit `Copy`)
+// ---------------------------------------------------------------------------
+
+/// `DXGI_MODE_DESC` (28 bytes in Win64 guest memory).
+@derive(Copy, Default, Eq, Show)
+pub struct ModeDesc {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub refresh_num: u32 = 0
+    pub refresh_den: u32 = 0
+    pub format: u32 = 0
+    pub scanline_ordering: u32 = 0
+    pub scaling: u32 = 0
+}
+
+/// `DXGI_MODE_DESC1` (32 bytes in Win64 guest memory).
+@derive(Copy, Default, Eq, Show)
+pub struct ModeDesc1 {
+    pub mode: ModeDesc = ModeDesc {}
+    pub stereo: u32 = 0
+}
+
+/// `DXGI_SWAP_CHAIN_DESC1` (48 bytes in Win64 guest memory).
+@derive(Copy, Default, Eq, Show)
+pub struct SwapChainDesc1 {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub format: u32 = 0
+    pub stereo: u32 = 0
+    pub sample_count: u32 = 0
+    pub sample_quality: u32 = 0
+    pub buffer_usage: u32 = 0
+    pub buffer_count: u32 = 0
+    pub scaling: u32 = 0
+    pub swap_effect: u32 = 0
+    pub alpha_mode: u32 = 0
+    pub flags: u32 = 0
+}
+
+/// `DXGI_SWAP_CHAIN_FULLSCREEN_DESC` (20 bytes in Win64 guest memory).
+@derive(Copy, Default, Eq, Show)
+pub struct SwapChainFullscreenDesc {
+    pub refresh_num: u32 = 0
+    pub refresh_den: u32 = 0
+    pub scanline_ordering: u32 = 0
+    pub scaling: u32 = 0
+    pub windowed: u32 = 1
+}
+
+/// Legacy `DXGI_SWAP_CHAIN_DESC` (64 bytes in Blood layout; 72 bytes in Win64
+/// guest memory due to `HWND` alignment and tail padding).
+@derive(Copy, Default, Eq, Show)
+pub struct SwapChainDesc {
+    pub buffer_desc: ModeDesc = ModeDesc {}
+    pub sample_count: u32 = 0
+    pub sample_quality: u32 = 0
+    pub buffer_usage: u32 = 0
+    pub buffer_count: u32 = 0
+    pub output_window: u64 = 0
+    pub windowed: u32 = 1
+    pub swap_effect: u32 = 0
+    pub flags: u32 = 0
+}
+
+/// Logical adapter descriptor backing `DXGI_ADAPTER_DESC{,1,2,3}` serialization.
+@derive(Default, Eq, Show)
+pub struct AdapterDesc {
+    pub description: str = ""
+    pub vendor_id: u32 = 0
+    pub device_id: u32 = 0
+    pub sub_sys_id: u32 = 0
+    pub revision: u32 = 0
+    pub dedicated_video_memory: u64 = 0
+    pub dedicated_system_memory: u64 = 0
+    pub shared_system_memory: u64 = 0
+    pub adapter_luid: u64 = 0
+    pub flags: u32 = 0
+    pub graphics_preemption: u32 = 0
+    pub compute_preemption: u32 = 0
+}
+
+/// Logical output descriptor backing `DXGI_OUTPUT_DESC{,1}` serialization.
+@derive(Default, Show)
+pub struct OutputDesc1 {
+    pub device_name: str = ""
+    pub desktop_rect: d3d12_types.Rect = d3d12_types.Rect {}
+    pub attached_to_desktop: u32 = 1
+    pub rotation: u32 = DXGI_MODE_ROTATION_IDENTITY
+    pub monitor: u64 = 0
+    pub bits_per_color: u32 = 8
+    pub color_space: u32 = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+    pub red_primary: [f32; 2] = [0.64, 0.33]
+    pub green_primary: [f32; 2] = [0.30, 0.60]
+    pub blue_primary: [f32; 2] = [0.15, 0.06]
+    pub white_point: [f32; 2] = [0.3127, 0.3290]
+    pub min_luminance: f32 = 0.5
+    pub max_luminance: f32 = 270.0
+    pub max_full_frame_luminance: f32 = 270.0
+}
+
+/// `DXGI_QUERY_VIDEO_MEMORY_INFO` (32 bytes in Win64 guest memory).
+@derive(Copy, Default, Eq, Show)
+pub struct VideoMemoryInfo {
+    pub budget: u64 = 0
+    pub current_usage: u64 = 0
+    pub available_for_reservation: u64 = 0
+    pub current_reservation: u64 = 0
+}
+
+/// `DXGI_FRAME_STATISTICS` (32 bytes in Win64 guest memory).
+@derive(Copy, Default, Eq, Show)
+pub struct FrameStatistics {
+    pub present_count: u32 = 0
+    pub present_refresh_count: u32 = 0
+    pub sync_refresh_count: u32 = 0
+    pub sync_qpc_time: i64 = 0
+    pub sync_gpu_time: i64 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned guest struct readers & writers
+// ---------------------------------------------------------------------------
+
+pub fn ModeDesc.read_guest(addr: u64) -> Option<ModeDesc> needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, DXGI_MODE_DESC_SIZE) {
+        return .None
+    }
+    .Some(ModeDesc {
+        width: port_guest_mem.GuestMemSys.rd_u32(addr)
+        height: port_guest_mem.GuestMemSys.rd_u32(addr + 4)
+        refresh_num: port_guest_mem.GuestMemSys.rd_u32(addr + 8)
+        refresh_den: port_guest_mem.GuestMemSys.rd_u32(addr + 12)
+        format: port_guest_mem.GuestMemSys.rd_u32(addr + 16)
+        scanline_ordering: port_guest_mem.GuestMemSys.rd_u32(addr + 20)
+        scaling: port_guest_mem.GuestMemSys.rd_u32(addr + 24)
+    })
+}
+
+pub fn ModeDesc.write_guest(m: ModeDesc, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, DXGI_MODE_DESC_SIZE) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u32(addr, m.width)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4, m.height)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8, m.refresh_num)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12, m.refresh_den)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 16, m.format)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 20, m.scanline_ordering)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 24, m.scaling)
+    true
+}
+
+pub fn ModeDesc1.read_guest(addr: u64) -> Option<ModeDesc1> needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, DXGI_MODE_DESC1_SIZE) {
+        return .None
+    }
+    let .Some(mode) = ModeDesc.read_guest(addr) else { return .None }
+    .Some(ModeDesc1 { mode, stereo: port_guest_mem.GuestMemSys.rd_u32(addr + 28) })
+}
+
+pub fn ModeDesc1.write_guest(m: ModeDesc1, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, DXGI_MODE_DESC1_SIZE) {
+        return false
+    }
+    if !m.mode.write_guest(addr) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u32(addr + 28, m.stereo)
+    true
+}
+
+pub fn SwapChainDesc1.read_guest(addr: u64) -> Option<SwapChainDesc1> needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, DXGI_SWAP_CHAIN_DESC1_SIZE) {
+        return .None
+    }
+    .Some(SwapChainDesc1 {
+        width: port_guest_mem.GuestMemSys.rd_u32(addr)
+        height: port_guest_mem.GuestMemSys.rd_u32(addr + 4)
+        format: port_guest_mem.GuestMemSys.rd_u32(addr + 8)
+        stereo: port_guest_mem.GuestMemSys.rd_u32(addr + 12)
+        sample_count: port_guest_mem.GuestMemSys.rd_u32(addr + 16)
+        sample_quality: port_guest_mem.GuestMemSys.rd_u32(addr + 20)
+        buffer_usage: port_guest_mem.GuestMemSys.rd_u32(addr + 24)
+        buffer_count: port_guest_mem.GuestMemSys.rd_u32(addr + 28)
+        scaling: port_guest_mem.GuestMemSys.rd_u32(addr + 32)
+        swap_effect: port_guest_mem.GuestMemSys.rd_u32(addr + 36)
+        alpha_mode: port_guest_mem.GuestMemSys.rd_u32(addr + 40)
+        flags: port_guest_mem.GuestMemSys.rd_u32(addr + 44)
+    })
+}
+
+pub fn SwapChainDesc1.write_guest(d: SwapChainDesc1, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, DXGI_SWAP_CHAIN_DESC1_SIZE) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u32(addr, d.width)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4, d.height)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8, d.format)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12, d.stereo)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 16, d.sample_count)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 20, d.sample_quality)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 24, d.buffer_usage)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 28, d.buffer_count)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 32, d.scaling)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 36, d.swap_effect)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 40, d.alpha_mode)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 44, d.flags)
+    true
+}
+
+pub fn SwapChainFullscreenDesc.read_guest(addr: u64) -> Option<SwapChainFullscreenDesc> needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, DXGI_SWAP_CHAIN_FULLSCREEN_DESC_SIZE) {
+        return .None
+    }
+    .Some(SwapChainFullscreenDesc {
+        refresh_num: port_guest_mem.GuestMemSys.rd_u32(addr)
+        refresh_den: port_guest_mem.GuestMemSys.rd_u32(addr + 4)
+        scanline_ordering: port_guest_mem.GuestMemSys.rd_u32(addr + 8)
+        scaling: port_guest_mem.GuestMemSys.rd_u32(addr + 12)
+        windowed: port_guest_mem.GuestMemSys.rd_u32(addr + 16)
+    })
+}
+
+pub fn SwapChainFullscreenDesc.write_guest(d: SwapChainFullscreenDesc, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, DXGI_SWAP_CHAIN_FULLSCREEN_DESC_SIZE) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u32(addr, d.refresh_num)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4, d.refresh_den)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8, d.scanline_ordering)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12, d.scaling)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 16, d.windowed)
+    true
+}
+
+pub fn SwapChainDesc.read_guest(addr: u64) -> Option<SwapChainDesc> needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, DXGI_SWAP_CHAIN_DESC_SIZE) {
+        return .None
+    }
+    let .Some(buffer_desc) = ModeDesc.read_guest(addr) else { return .None }
+    .Some(SwapChainDesc {
+        buffer_desc
+        sample_count: port_guest_mem.GuestMemSys.rd_u32(addr + 0x1C)
+        sample_quality: port_guest_mem.GuestMemSys.rd_u32(addr + 0x20)
+        buffer_usage: port_guest_mem.GuestMemSys.rd_u32(addr + 0x24)
+        buffer_count: port_guest_mem.GuestMemSys.rd_u32(addr + 0x28)
+        // 4 bytes alignment padding at 0x2C..0x30 on Win64.
+        output_window: port_guest_mem.GuestMemSys.rd_u64(addr + 0x30)
+        windowed: port_guest_mem.GuestMemSys.rd_u32(addr + 0x38)
+        swap_effect: port_guest_mem.GuestMemSys.rd_u32(addr + 0x3C)
+        flags: port_guest_mem.GuestMemSys.rd_u32(addr + 0x40)
+    })
+}
+
+pub fn SwapChainDesc.write_guest(d: SwapChainDesc, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !zero_guest_range(addr, DXGI_SWAP_CHAIN_DESC_SIZE) {
+        return false
+    }
+    if !d.buffer_desc.write_guest(addr) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x1C, d.sample_count)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x20, d.sample_quality)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x24, d.buffer_usage)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x28, d.buffer_count)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x2C, 0)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x30, d.output_window)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x38, d.windowed)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x3C, d.swap_effect)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x40, d.flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x44, 0)
+    true
+}
+
+priv fn write_adapter_desc_prefix(d: AdapterDesc, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !write_fixed_wstr(addr, ADAPTER_DESC_NAME_CHARS, d.description) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x100, d.vendor_id)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x104, d.device_id)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x108, d.sub_sys_id)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x10C, d.revision)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x110, d.dedicated_video_memory)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x118, d.dedicated_system_memory)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x120, d.shared_system_memory)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x128, d.adapter_luid)
+    true
+}
+
+/// Write `DXGI_ADAPTER_DESC` (304 bytes) to unaligned guest `addr`.
+pub fn AdapterDesc.write_desc_guest(d: AdapterDesc, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !zero_guest_range(addr, DXGI_ADAPTER_DESC_SIZE) {
+        return false
+    }
+    write_adapter_desc_prefix(d, addr)
+}
+
+/// Write `DXGI_ADAPTER_DESC1` (312 bytes) to unaligned guest `addr`.
+pub fn AdapterDesc.write_desc1_guest(d: AdapterDesc, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !zero_guest_range(addr, DXGI_ADAPTER_DESC1_SIZE) {
+        return false
+    }
+    if !write_adapter_desc_prefix(d, addr) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x130, d.flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x134, 0)
+    true
+}
+
+/// Write `DXGI_ADAPTER_DESC2` (320 bytes) to unaligned guest `addr`.
+pub fn AdapterDesc.write_desc2_guest(d: AdapterDesc, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !zero_guest_range(addr, DXGI_ADAPTER_DESC2_SIZE) {
+        return false
+    }
+    if !write_adapter_desc_prefix(d, addr) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x130, d.flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x134, d.graphics_preemption)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x138, d.compute_preemption)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x13C, 0)
+    true
+}
+
+/// Write `DXGI_ADAPTER_DESC3` (320 bytes) to unaligned guest `addr`.
+pub fn AdapterDesc.write_desc3_guest(d: AdapterDesc, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    d.write_desc2_guest(addr)
+}
+
+priv fn write_output_desc_prefix(d: OutputDesc1, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !write_fixed_wstr(addr, OUTPUT_DESC_NAME_CHARS, d.device_name) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x40, d.desktop_rect.left.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x44, d.desktop_rect.top.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x48, d.desktop_rect.right.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x4C, d.desktop_rect.bottom.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x50, d.attached_to_desktop)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x54, d.rotation)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x58, d.monitor)
+    true
+}
+
+/// Write `DXGI_OUTPUT_DESC` (96 bytes) to unaligned guest `addr`.
+pub fn OutputDesc1.write_desc_guest(d: OutputDesc1, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !zero_guest_range(addr, DXGI_OUTPUT_DESC_SIZE) {
+        return false
+    }
+    write_output_desc_prefix(d, addr)
+}
+
+/// Write `DXGI_OUTPUT_DESC1` (152 bytes) to unaligned guest `addr`.
+pub fn OutputDesc1.write_desc1_guest(d: OutputDesc1, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !zero_guest_range(addr, DXGI_OUTPUT_DESC1_SIZE) {
+        return false
+    }
+    if !write_output_desc_prefix(d, addr) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x60, d.bits_per_color)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x64, d.color_space)
+    port_guest_mem.GuestMemSys.wr_f32(addr + 0x68, d.red_primary[0])
+    port_guest_mem.GuestMemSys.wr_f32(addr + 0x6C, d.red_primary[1])
+    port_guest_mem.GuestMemSys.wr_f32(addr + 0x70, d.green_primary[0])
+    port_guest_mem.GuestMemSys.wr_f32(addr + 0x74, d.green_primary[1])
+    port_guest_mem.GuestMemSys.wr_f32(addr + 0x78, d.blue_primary[0])
+    port_guest_mem.GuestMemSys.wr_f32(addr + 0x7C, d.blue_primary[1])
+    port_guest_mem.GuestMemSys.wr_f32(addr + 0x80, d.white_point[0])
+    port_guest_mem.GuestMemSys.wr_f32(addr + 0x84, d.white_point[1])
+    port_guest_mem.GuestMemSys.wr_f32(addr + 0x88, d.min_luminance)
+    port_guest_mem.GuestMemSys.wr_f32(addr + 0x8C, d.max_luminance)
+    port_guest_mem.GuestMemSys.wr_f32(addr + 0x90, d.max_full_frame_luminance)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x94, 0)
+    true
+}
+
+/// Write `DXGI_QUERY_VIDEO_MEMORY_INFO` (32 bytes) to unaligned guest `addr`.
+pub fn VideoMemoryInfo.write_guest(v: VideoMemoryInfo, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, DXGI_QUERY_VIDEO_MEMORY_INFO_SIZE) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v.budget)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 8, v.current_usage)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 16, v.available_for_reservation)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 24, v.current_reservation)
+    true
+}
+
+/// Read `DXGI_QUERY_VIDEO_MEMORY_INFO` (32 bytes) from unaligned guest `addr`.
+pub fn VideoMemoryInfo.read_guest(addr: u64) -> Option<VideoMemoryInfo> needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, DXGI_QUERY_VIDEO_MEMORY_INFO_SIZE) {
+        return .None
+    }
+    .Some(VideoMemoryInfo {
+        budget: port_guest_mem.GuestMemSys.rd_u64(addr)
+        current_usage: port_guest_mem.GuestMemSys.rd_u64(addr + 8)
+        available_for_reservation: port_guest_mem.GuestMemSys.rd_u64(addr + 16)
+        current_reservation: port_guest_mem.GuestMemSys.rd_u64(addr + 24)
+    })
+}
+
+/// Write `DXGI_FRAME_STATISTICS` (32 bytes) to unaligned guest `addr`.
+pub fn FrameStatistics.write_guest(fs: FrameStatistics, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, DXGI_FRAME_STATISTICS_SIZE) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u32(addr, fs.present_count)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4, fs.present_refresh_count)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8, fs.sync_refresh_count)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12, 0)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 16, fs.sync_qpc_time.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u64(addr + 24, fs.sync_gpu_time.cast_unsigned())
+    true
+}
+
+/// Read `DXGI_FRAME_STATISTICS` (32 bytes) from unaligned guest `addr`.
+pub fn FrameStatistics.read_guest(addr: u64) -> Option<FrameStatistics> needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, DXGI_FRAME_STATISTICS_SIZE) {
+        return .None
+    }
+    .Some(FrameStatistics {
+        present_count: port_guest_mem.GuestMemSys.rd_u32(addr)
+        present_refresh_count: port_guest_mem.GuestMemSys.rd_u32(addr + 4)
+        sync_refresh_count: port_guest_mem.GuestMemSys.rd_u32(addr + 8)
+        sync_qpc_time: port_guest_mem.GuestMemSys.rd_u64(addr + 16).cast_signed()
+        sync_gpu_time: port_guest_mem.GuestMemSys.rd_u64(addr + 24).cast_signed()
+    })
+}
+
+/// Read a 4-float `DXGI_RGBA` color (16 bytes) from unaligned guest `addr`.
+pub fn read_rgba_guest(addr: u64) -> Option<[f32; 4]> needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, DXGI_RGBA_SIZE) {
+        return .None
+    }
+    .Some([
+        port_guest_mem.GuestMemSys.rd_f32(addr),
+        port_guest_mem.GuestMemSys.rd_f32(addr + 4),
+        port_guest_mem.GuestMemSys.rd_f32(addr + 8),
+        port_guest_mem.GuestMemSys.rd_f32(addr + 12),
+    ])
+}
+
+/// Write a 4-float `DXGI_RGBA` color (16 bytes) to unaligned guest `addr`.
+pub fn write_rgba_guest(c: [f32; 4], addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, DXGI_RGBA_SIZE) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_f32(addr, c[0])
+    port_guest_mem.GuestMemSys.wr_f32(addr + 4, c[1])
+    port_guest_mem.GuestMemSys.wr_f32(addr + 8, c[2])
+    port_guest_mem.GuestMemSys.wr_f32(addr + 12, c[3])
+    true
+}
+
+/// Read a 6-float `DXGI_MATRIX_3X2_F` (24 bytes) from unaligned guest `addr`.
+pub fn read_matrix_3x2_guest(addr: u64) -> Option<[f32; 6]> needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, DXGI_MATRIX_3X2_F_SIZE) {
+        return .None
+    }
+    .Some([
+        port_guest_mem.GuestMemSys.rd_f32(addr),
+        port_guest_mem.GuestMemSys.rd_f32(addr + 4),
+        port_guest_mem.GuestMemSys.rd_f32(addr + 8),
+        port_guest_mem.GuestMemSys.rd_f32(addr + 12),
+        port_guest_mem.GuestMemSys.rd_f32(addr + 16),
+        port_guest_mem.GuestMemSys.rd_f32(addr + 20),
+    ])
+}
+
+/// Write a 6-float `DXGI_MATRIX_3X2_F` (24 bytes) to unaligned guest `addr`.
+pub fn write_matrix_3x2_guest(m: [f32; 6], addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, DXGI_MATRIX_3X2_F_SIZE) {
+        return false
+    }
+    for i in 0u64..6u64 {
+        port_guest_mem.GuestMemSys.wr_f32(addr + i * 4, m[i])
+    }
+    true
+}
+
+/// Read a `u32` from unaligned guest memory (returns `.None` if null or overflow).
+pub fn read_guest_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, 4) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+/// Write a `u32` to unaligned guest memory (returns `false` if null or overflow).
+pub fn write_guest_u32(addr: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, 4) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, val)
+    true
+}
+
+/// Read a `u64` from unaligned guest memory (returns `.None` if null or overflow).
+pub fn read_guest_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, 8) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+/// Write a `u64` to unaligned guest memory (returns `false` if null or overflow).
+pub fn write_guest_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(addr, 8) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, val)
+    true
+}

@@ -1,0 +1,945 @@
+/// Unit and live headless `D3d12Device` integration tests for `win32_dxgi`.
+namespace win32_dxgi
+
+// ---------------------------------------------------------------------------
+// Test helper layers & guest scratch buffer
+// ---------------------------------------------------------------------------
+
+priv layer TestWindowSurface: DxgiSurfaceHook {
+    fn window_size(hwnd: u64) -> (u32, u32) {
+        if hwnd == 0xCAFE { (640, 360) } else { (0, 0) }
+    }
+    fn set_fullscreen(hwnd: u64, _fullscreen: bool) -> bool {
+        hwnd == 0xCAFE
+    }
+}
+
+priv layer TestRejectQueueHook: DxgiResourceHook {
+    fn wrap_back_buffer(_swapchain_id: u64, _index: u32, _res_id: u64) -> u64 { 0 }
+    fn resolve_queue_device(queue_va: u64) -> bool { queue_va == 0x2000 }
+}
+
+priv layer TestWrapBufferHook: DxgiResourceHook {
+    fn wrap_back_buffer(_swapchain_id: u64, index: u32, _res_id: u64) -> u64 {
+        0xBEEF_0000 + index.to_u64() * 0x100
+    }
+    fn resolve_queue_device(queue_va: u64) -> bool { queue_va != 0 }
+}
+
+priv fn alloc_scratch(pages: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = std.num.max(port_guest_mem.page_size(), 4096u64)
+    let len = ps * pages
+    let base = port_guest_mem.vm_alloc(0, len, port_guest_mem.PROT_RW, false)?
+    port_guest_mem.GuestMemSys.zero(base, len)
+    (base, len)
+}
+
+priv fn free_scratch(base: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    match (try port_guest_mem.vm_free(base, len)) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = e
+        }
+    }
+}
+
+priv fn read_vtbl_slot(obj_va: u64, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8)
+}
+
+priv fn make_stack_args(rsp: u64, stack_vals: [u64]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..stack_vals.len() {
+        port_guest_mem.GuestMemSys.wr_u64(rsp + WIN64_STACK_ARG_OFFSET + i * 8, stack_vals[i])
+    }
+}
+
+priv fn call_vtbl(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    obj_va: u64,
+    slot: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook, DxgiResourceHook } {
+    let va = read_vtbl_slot(obj_va, slot)
+    let args = Win64Args.from_host_call(obj_va, rdx, r8, r9, rsp)
+    dispatch_va(mut st, mut dev, va, args) ?? 0xDEAD_BEEF
+}
+
+// ---------------------------------------------------------------------------
+// 1. GUIDs, IIDs, Copy-struct sizes, ABI constants, and DllRegistry wiring
+// ---------------------------------------------------------------------------
+
+test "guid mixed endian encoding and standard iids" {
+    let z = Guid.zero()
+    assert z.is_zero()
+    assert Guid.eq(z, Guid.from_parts(0, 0, 0, [0; 8]))
+
+    let g = iid_idxgi_factory2()
+    assert !g.is_zero()
+    assert g.to_string() == "50c83a1c-e072-4c48-87b0-3630fa36a6d0"
+    let raw = g.to_le_bytes()
+    assert raw[0] == 0x1Cu8 && raw[1] == 0x3Au8 && raw[2] == 0xC8u8 && raw[3] == 0x50u8
+    assert raw[4] == 0x72u8 && raw[5] == 0xE0u8
+    assert raw[6] == 0x48u8 && raw[7] == 0x4Cu8
+    assert raw[8] == 0x87u8 && raw[9] == 0xB0u8
+    assert Guid.eq(Guid.from_le_bytes(raw), g)
+
+    assert iid_iunknown().to_string() == "00000000-0000-0000-c000-000000000046"
+    assert iid_idxgi_object().to_string() == "aec22fb8-76f3-4639-9be0-28eb43a67a2e"
+    assert iid_idxgi_device_sub_object().to_string() == "3d3e0379-f9de-4d58-bb6c-18d62992f1a6"
+    assert iid_idxgi_factory7().to_string() == "a4966eed-76db-44da-84c1-ee9a7afb20a8"
+    assert iid_idxgi_adapter4().to_string() == "3c8d99d1-4fbf-4181-a82c-af66bf7bd24e"
+    assert iid_idxgi_output6().to_string() == "068346e8-aaec-4b84-add7-137f513f77a1"
+    assert iid_idxgi_swap_chain4().to_string() == "3d585d5a-bd4a-489e-b1f4-3dbcb6452ffb"
+    assert iid_idxgi_device4().to_string() == "95b4f95f-d8da-4ca4-9ee6-3b76d5968a10"
+    assert iid_id3d12_resource().to_string() == "696442be-a72e-4059-bc79-5b5c98040fad"
+    assert iid_id3d12_command_queue().to_string() == "0ec870a6-5d7e-4c22-8cfc-5baae07616ed"
+    assert iid_id3d12_device().to_string() == "189819f1-1db6-4b57-be54-1821339b85f7"
+
+    // Every `@derive(Copy)` struct stays <= 64 bytes.
+    assert std.mem.size_of<Guid>() == 16
+    assert std.mem.size_of<ComHandle>() == 8
+    assert std.mem.size_of<ModeDesc>() <= 64
+    assert std.mem.size_of<ModeDesc1>() <= 64
+    assert std.mem.size_of<SwapChainDesc>() <= 64
+    assert std.mem.size_of<SwapChainDesc1>() <= 64
+    assert std.mem.size_of<SwapChainFullscreenDesc>() <= 64
+    assert std.mem.size_of<VideoMemoryInfo>() <= 64
+    assert std.mem.size_of<FrameStatistics>() <= 64
+    assert std.mem.size_of<DisplayMode>() <= 64
+    assert std.mem.size_of<Win64Args>() <= 64
+    assert std.mem.size_of<VtableAddresses>() <= 64
+    assert std.mem.size_of<ArenaChunk>() <= 64
+    assert ABI_VERSION == 1
+}
+
+test "abi struct sizes vtable slot counts and registry wiring" {
+    assert DXGI_SWAP_CHAIN_DESC_SIZE == 72
+    assert DXGI_SWAP_CHAIN_DESC1_SIZE == 48
+    assert DXGI_SWAP_CHAIN_FULLSCREEN_DESC_SIZE == 20
+    assert DXGI_ADAPTER_DESC_SIZE == 304
+    assert DXGI_ADAPTER_DESC1_SIZE == 312
+    assert DXGI_ADAPTER_DESC2_SIZE == 320
+    assert DXGI_ADAPTER_DESC3_SIZE == 320
+    assert DXGI_OUTPUT_DESC_SIZE == 96
+    assert DXGI_OUTPUT_DESC1_SIZE == 152
+    assert DXGI_MODE_DESC_SIZE == 28
+    assert DXGI_MODE_DESC1_SIZE == 32
+    assert DXGI_QUERY_VIDEO_MEMORY_INFO_SIZE == 32
+    assert DXGI_FRAME_STATISTICS_SIZE == 32
+
+    assert FACTORY_VTABLE_LEN == 32
+    assert ADAPTER_VTABLE_LEN == 19
+    assert OUTPUT_VTABLE_LEN == 29
+    assert SWAPCHAIN_VTABLE_LEN == 41
+    assert PROXY_VTABLE_LEN == 3
+
+    assert FAC_ENUM_ADAPTERS == 7
+    assert FAC_ENUM_ADAPTERS1 == 12
+    assert FAC_CREATE_SWAP_CHAIN_FOR_HWND == 15
+    assert FAC_CREATE_SWAP_CHAIN_FOR_COMPOSITION == 24
+    assert FAC_GET_CREATION_FLAGS == 25
+    assert FAC_ENUM_ADAPTER_BY_LUID == 26
+    assert FAC_CHECK_FEATURE_SUPPORT == 28
+    assert FAC_ENUM_ADAPTER_BY_GPU_PREFERENCE == 29
+    assert FAC_UNREGISTER_ADAPTERS_CHANGED_EVENT == 31
+
+    assert ADP_ENUM_OUTPUTS == 7
+    assert ADP_GET_DESC == 8
+    assert ADP_GET_DESC1 == 10
+    assert ADP_QUERY_VIDEO_MEMORY_INFO == 14
+    assert ADP_GET_DESC3 == 18
+
+    assert OUT_GET_DESC == 7
+    assert OUT_GET_DISPLAY_MODE_LIST == 8
+    assert OUT_FIND_CLOSEST_MATCHING_MODE == 9
+    assert OUT_GET_FRAME_STATISTICS == 18
+    assert OUT_DUPLICATE_OUTPUT == 22
+    assert OUT_GET_DESC1 == 27
+    assert OUT_CHECK_HARDWARE_COMPOSITION_SUPPORT == 28
+
+    assert SC_GET_DEVICE == 7
+    assert SC_PRESENT == 8
+    assert SC_GET_BUFFER == 9
+    assert SC_RESIZE_BUFFERS == 13
+    assert SC_GET_DESC1 == 18
+    assert SC_PRESENT1 == 22
+    assert SC_GET_CURRENT_BACK_BUFFER_INDEX == 36
+    assert SC_CHECK_COLOR_SPACE_SUPPORT == 37
+    assert SC_SET_COLOR_SPACE1 == 38
+    assert SC_RESIZE_BUFFERS1 == 39
+    assert SC_SET_HDR_META_DATA == 40
+
+    assert DXGI_STATUS_OCCLUDED == 0x087A_0001
+    assert DXGI_STATUS_MODE_CHANGE_IN_PROGRESS == 0x087A_0008
+    assert DXGI_ERROR_MORE_DATA == 0x887A_0003
+    assert DXGI_ERROR_NOT_FOUND == 0x887A_0002
+
+    assert !is_dxgi_va(0)
+    assert !is_dxgi_va(DISPATCH_BASE - DISPATCH_STRIDE)
+    assert is_dxgi_va(DISPATCH_BASE)
+    assert !is_dxgi_va(DISPATCH_BASE + 1)
+    assert is_dxgi_va(DISPATCH_END - DISPATCH_STRIDE)
+    assert !is_dxgi_va(DISPATCH_END)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+    assert reg.resolve_name("DXGI.DLL", "CreateDXGIFactory")? == .FnPtr(export_va(0))
+    assert reg.resolve_name("dxgi.dll", "CreateDXGIFactory1")? == .FnPtr(export_va(1))
+    assert reg.resolve_name("dxgi.dll", "CreateDXGIFactory2")? == .FnPtr(export_va(2))
+    assert reg.resolve_name("dxgi.dll", "DXGIDeclareAdapterRemovalSupport")? == .FnPtr(export_va(3))
+
+    let bad_reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad_reg, 0, 16)).is_err()
+    assert (try register_exports_at(mut bad_reg, 0x1000, 0)).is_err()
+    assert (try register_exports_at(mut bad_reg, std.u64.MAX, 16)).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Factory lifecycle, QueryInterface, AddRef/Release, stale rejection
+// ---------------------------------------------------------------------------
+
+test "factory creation query interface refcount and stale rejection" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, DxgiResourceHook.Standalone } {
+        let dev = d3d12_resources.D3d12Device.open()?
+        defer dev.destroy()
+        let st = DxgiState.new(AdapterInfo.from_device(dev)?)?
+        defer st.destroy_with_device(mut dev)
+        assert st.vtbl_sealed
+
+        let (mem, mem_len) = alloc_scratch(1)?
+        defer free_scratch(mem, mem_len)
+        let iid_va = mem + 0x10
+        let out_va = mem + 0x40
+        let rsp = mem + 0x200
+
+        // Null ppFactory -> E_POINTER; unknown flags -> DXGI_ERROR_INVALID_CALL.
+        assert create_dxgi_factory2(mut st, 0, iid_va, 0) == E_POINTER
+        assert write_guest_u64(out_va, 0x1111)
+        assert iid_idxgi_factory2().write_guest(iid_va)
+        assert create_dxgi_factory2(mut st, 0x80, iid_va, out_va) == DXGI_ERROR_INVALID_CALL
+        assert read_guest_u64(out_va) == .Some(0)
+        assert st.live_objects == 0
+
+        // Unsupported IID -> E_NOINTERFACE, zeroes *ppFactory, allocates nothing.
+        assert iid_id3d12_device().write_guest(iid_va)
+        assert write_guest_u64(out_va, 0x2222)
+        assert create_dxgi_factory2(mut st, 0, iid_va, out_va) == E_NOINTERFACE
+        assert read_guest_u64(out_va) == .Some(0)
+        assert st.live_objects == 0
+
+        // Create via dispatch_va(CreateDXGIFactory2) with DXGI_CREATE_FACTORY_DEBUG.
+        assert iid_idxgi_factory7().write_guest(iid_va)
+        let c_args = Win64Args.from_host_call(DXGI_CREATE_FACTORY_DEBUG.to_u64(), iid_va, out_va, 0, rsp)
+        assert dispatch_va(mut st, mut dev, export_va(2), c_args) == .Some(S_OK.to_u64())
+        let .Some(fac) = read_guest_u64(out_va) else { assert false; return }
+        assert fac != 0
+        assert st.live_objects == 1
+        assert st.ref_count(fac) == 1
+        assert read_vtbl_slot(fac, 0) == com_slot_va(.Factory, 0)
+        assert read_vtbl_slot(fac, FAC_ENUM_ADAPTER_BY_GPU_PREFERENCE) == com_slot_va(.Factory, 29)
+        assert call_vtbl(mut st, mut dev, fac, FAC_GET_CREATION_FLAGS, 0, 0, 0, rsp) == DXGI_CREATE_FACTORY_DEBUG.to_u64()
+        assert call_vtbl(mut st, mut dev, fac, FAC_IS_CURRENT, 0, 0, 0, rsp) == 1
+        assert call_vtbl(mut st, mut dev, fac, FAC_IS_WINDOWED_STEREO_ENABLED, 0, 0, 0, rsp) == 0
+
+        // QueryInterface across IDXGIFactory..IDXGIFactory7 + IUnknown + IDXGIObject.
+        let iids: [Guid; 10] = [
+            iid_iunknown(),
+            iid_idxgi_object(),
+            iid_idxgi_factory(),
+            iid_idxgi_factory1(),
+            iid_idxgi_factory2(),
+            iid_idxgi_factory3(),
+            iid_idxgi_factory4(),
+            iid_idxgi_factory5(),
+            iid_idxgi_factory6(),
+            iid_idxgi_factory7(),
+        ]
+        for i in 0u64..10u64 {
+            assert iids[i].write_guest(iid_va)
+            assert write_guest_u64(out_va, 0)
+            assert call_vtbl(mut st, mut dev, fac, 0, iid_va, out_va, 0, rsp) == S_OK.to_u64()
+            assert read_guest_u64(out_va) == .Some(fac)
+            assert call_vtbl(mut st, mut dev, fac, 2, 0, 0, 0, rsp) == 1
+        }
+
+        // Unsupported IID -> E_NOINTERFACE and zeroes *ppv.
+        assert iid_idxgi_adapter().write_guest(iid_va)
+        assert write_guest_u64(out_va, 0xCAFEBABE)
+        assert call_vtbl(mut st, mut dev, fac, 0, iid_va, out_va, 0, rsp) == E_NOINTERFACE.to_u64()
+        assert read_guest_u64(out_va) == .Some(0)
+
+        // GetParent on root factory -> E_NOINTERFACE.
+        assert iid_iunknown().write_guest(iid_va)
+        assert write_guest_u64(out_va, 0x1234)
+        assert call_vtbl(mut st, mut dev, fac, FAC_GET_PARENT, iid_va, out_va, 0, rsp) == E_NOINTERFACE.to_u64()
+        assert read_guest_u64(out_va) == .Some(0)
+
+        // MakeWindowAssociation / GetWindowAssociation + invalid flags.
+        assert call_vtbl(mut st, mut dev, fac, FAC_MAKE_WINDOW_ASSOCIATION, 0x42, DXGI_MWA_NO_ALT_ENTER.to_u64(), 0, rsp) == S_OK.to_u64()
+        assert !st.alt_enter_allowed(0x42)
+        assert call_vtbl(mut st, mut dev, fac, FAC_GET_WINDOW_ASSOCIATION, out_va, 0, 0, rsp) == S_OK.to_u64()
+        assert read_guest_u64(out_va) == .Some(0x42)
+        assert call_vtbl(mut st, mut dev, fac, FAC_MAKE_WINDOW_ASSOCIATION, 0x42, 0x80, 0, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
+        assert call_vtbl(mut st, mut dev, fac, FAC_MAKE_WINDOW_ASSOCIATION, 0, 1, 0, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
+
+        // Honest E_NOTIMPL on unsupported factory methods.
+        make_stack_args(rsp, [out_va, out_va])
+        assert call_vtbl(mut st, mut dev, fac, FAC_CREATE_SWAP_CHAIN_FOR_COMPOSITION, 1, 2, 0, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, mut dev, fac, FAC_CREATE_SWAP_CHAIN_FOR_CORE_WINDOW, 1, 2, 3, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, mut dev, fac, FAC_REGISTER_OCCLUSION_STATUS_EVENT, 1, out_va, 0, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, mut dev, fac, FAC_CREATE_SOFTWARE_ADAPTER, 1, out_va, 0, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, mut dev, fac, FAC_REGISTER_ADAPTERS_CHANGED_EVENT, 1, out_va, 0, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, mut dev, fac, FAC_UNREGISTER_ADAPTERS_CHANGED_EVENT, 1, 0, 0, rsp) == E_NOTIMPL.to_u64()
+        assert iid_idxgi_adapter().write_guest(iid_va)
+        assert call_vtbl(mut st, mut dev, fac, FAC_ENUM_WARP_ADAPTER, iid_va, out_va, 0, rsp) == DXGI_ERROR_NOT_FOUND.to_u64()
+
+        // DXGIDeclareAdapterRemovalSupport.
+        assert dispatch_va(mut st, mut dev, export_va(3), Win64Args.from_host_call(0, 0, 0, 0, rsp)) == .Some(S_OK.to_u64())
+        assert st.adapter_removal_declared
+
+        // AddRef / Release lifecycle -> 0 retires header and clears MWA entry.
+        let vtbl_saved = port_guest_mem.GuestMemSys.rd_u64(fac)
+        assert call_vtbl(mut st, mut dev, fac, 1, 0, 0, 0, rsp) == 2
+        assert call_vtbl(mut st, mut dev, fac, 2, 0, 0, 0, rsp) == 1
+        assert call_vtbl(mut st, mut dev, fac, 2, 0, 0, 0, rsp) == 0
+        assert st.live_objects == 0
+        assert st.window_mwa_flags(0x42) == 0
+        assert port_guest_mem.GuestMemSys.rd_u64(fac) == 0
+        assert port_guest_mem.GuestMemSys.rd_u64(fac + 8) == 0
+
+        // Stale pointer rejected directly via thunk VA even after a new factory is created.
+        assert iid_idxgi_factory1().write_guest(iid_va)
+        assert create_dxgi_factory1(mut st, iid_va, out_va) == S_OK
+        let .Some(fac2) = read_guest_u64(out_va) else { assert false; return }
+        assert fac2 != fac
+        let qi_thunk = port_guest_mem.GuestMemSys.rd_u64(vtbl_saved)
+        assert dispatch_va(mut st, mut dev, qi_thunk, Win64Args.from_host_call(fac, iid_va, out_va, 0, rsp)) == .Some(E_INVALIDARG.to_u64())
+        assert com_add_ref(mut st, fac) == 0
+        assert com_release(mut st, mut dev, fac) == 0
+        assert com_release(mut st, mut dev, fac2) == 0
+        assert st.live_objects == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Adapter enumeration, descriptors, VRAM info, private data & unaligned +1
+// ---------------------------------------------------------------------------
+
+test "adapter enum desc video memory info private data and unaligned buffers" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, DxgiResourceHook.Standalone } {
+        let dev = d3d12_resources.D3d12Device.open()?
+        defer dev.destroy()
+        let info = AdapterInfo.from_device(dev)?
+        let expected_luid = info.adapter_luid
+        let expected_vram = info.dedicated_video_memory
+        assert expected_vram > 0
+        let st = DxgiState.new(move info)?
+        defer st.destroy_with_device(mut dev)
+
+        let (mem, mem_len) = alloc_scratch(1)?
+        defer free_scratch(mem, mem_len)
+        let iid_va = mem + 0x10
+        let out_va = mem + 0x40
+        let rsp = mem + 0x800
+
+        assert iid_idxgi_factory6().write_guest(iid_va)
+        assert create_dxgi_factory2(mut st, 0, iid_va, out_va) == S_OK
+        let .Some(fac) = read_guest_u64(out_va) else { assert false; return }
+
+        // EnumAdapters1: 0 succeeds, 1 -> DXGI_ERROR_NOT_FOUND.
+        assert call_vtbl(mut st, mut dev, fac, FAC_ENUM_ADAPTERS1, 0, out_va, 0, rsp) == S_OK.to_u64()
+        let .Some(adp) = read_guest_u64(out_va) else { assert false; return }
+        assert st.ref_count(fac) == 2
+        assert call_vtbl(mut st, mut dev, fac, FAC_ENUM_ADAPTERS1, 1, out_va, 0, rsp) == DXGI_ERROR_NOT_FOUND.to_u64()
+        assert read_guest_u64(out_va) == .Some(0)
+
+        // EnumAdapterByGpuPreference (5th arg on stack at [rsp + 0x20]).
+        assert iid_idxgi_adapter4().write_guest(iid_va)
+        make_stack_args(rsp, [out_va])
+        assert call_vtbl(mut st, mut dev, fac, FAC_ENUM_ADAPTER_BY_GPU_PREFERENCE, 0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE.to_u64(), iid_va, rsp) == S_OK.to_u64()
+        let .Some(adp2) = read_guest_u64(out_va) else { assert false; return }
+        assert adp2 != adp
+        assert call_vtbl(mut st, mut dev, fac, FAC_ENUM_ADAPTER_BY_GPU_PREFERENCE, 0, 99, iid_va, rsp) == E_INVALIDARG.to_u64()
+        assert com_release(mut st, mut dev, adp2) == 0
+
+        // EnumAdapterByLuid: matching vs non-matching.
+        assert call_vtbl(mut st, mut dev, fac, FAC_ENUM_ADAPTER_BY_LUID, expected_luid, iid_va, out_va, rsp) == S_OK.to_u64()
+        let .Some(adp3) = read_guest_u64(out_va) else { assert false; return }
+        assert com_release(mut st, mut dev, adp3) == 0
+        assert call_vtbl(mut st, mut dev, fac, FAC_ENUM_ADAPTER_BY_LUID, expected_luid ^ 0xFF, iid_va, out_va, rsp) == DXGI_ERROR_NOT_FOUND.to_u64()
+
+        // GetDesc1 at unaligned +1 guest buffer.
+        let desc1_va = mem + 0x101
+        port_guest_mem.GuestMemSys.wr_u8(desc1_va + DXGI_ADAPTER_DESC1_SIZE, 0xA5u8)
+        assert call_vtbl(mut st, mut dev, adp, ADP_GET_DESC1, desc1_va, 0, 0, rsp) == S_OK.to_u64()
+        let name = win32_rt_base.read_wstr_u16(desc1_va, ADAPTER_DESC_NAME_CHARS)?
+        assert !name.is_empty()
+        assert port_guest_mem.GuestMemSys.rd_u32(desc1_va + 0x100) == VENDOR_APPLE
+        assert port_guest_mem.GuestMemSys.rd_u64(desc1_va + 0x110) == expected_vram
+        assert port_guest_mem.GuestMemSys.rd_u64(desc1_va + 0x128) == expected_luid
+        // Sentinel byte right past 312 bytes untouched.
+        assert port_guest_mem.GuestMemSys.rd_u8(desc1_va + DXGI_ADAPTER_DESC1_SIZE) == 0xA5u8
+
+        // GetDesc3 (320 bytes) and GetDesc (304 bytes).
+        let desc3_va = mem + 0x301
+        port_guest_mem.GuestMemSys.wr_u8(desc3_va + DXGI_ADAPTER_DESC3_SIZE, 0x5Au8)
+        assert call_vtbl(mut st, mut dev, adp, ADP_GET_DESC3, desc3_va, 0, 0, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(desc3_va + 0x110) == expected_vram
+        assert port_guest_mem.GuestMemSys.rd_u32(desc3_va + 0x134) == DXGI_GRAPHICS_PREEMPTION_PRIMITIVE_BOUNDARY
+        assert port_guest_mem.GuestMemSys.rd_u32(desc3_va + 0x138) == DXGI_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY
+        assert port_guest_mem.GuestMemSys.rd_u8(desc3_va + DXGI_ADAPTER_DESC3_SIZE) == 0x5Au8
+
+        let desc0_va = mem + 0x501
+        port_guest_mem.GuestMemSys.wr_u8(desc0_va + DXGI_ADAPTER_DESC_SIZE, 0x7Eu8)
+        assert call_vtbl(mut st, mut dev, adp, ADP_GET_DESC, desc0_va, 0, 0, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(desc0_va + 0x128) == expected_luid
+        assert port_guest_mem.GuestMemSys.rd_u8(desc0_va + DXGI_ADAPTER_DESC_SIZE) == 0x7Eu8
+
+        // QueryVideoMemoryInfo (LOCAL & NON_LOCAL) + SetVideoMemoryReservation.
+        let vmi_va = mem + 0x701
+        assert call_vtbl(mut st, mut dev, adp, ADP_QUERY_VIDEO_MEMORY_INFO, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL.to_u64(), vmi_va, rsp) == S_OK.to_u64()
+        let .Some(local) = VideoMemoryInfo.read_guest(vmi_va) else { assert false; return }
+        assert local.budget == expected_vram
+        assert local.available_for_reservation == expected_vram / 2
+        assert local.current_reservation == 0
+
+        assert call_vtbl(mut st, mut dev, adp, ADP_SET_VIDEO_MEMORY_RESERVATION, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL.to_u64(), 4096, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, mut dev, adp, ADP_SET_VIDEO_MEMORY_RESERVATION, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL.to_u64(), expected_vram, rsp) == E_INVALIDARG.to_u64()
+        assert call_vtbl(mut st, mut dev, adp, ADP_QUERY_VIDEO_MEMORY_INFO, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL.to_u64(), vmi_va, rsp) == S_OK.to_u64()
+        let .Some(local2) = VideoMemoryInfo.read_guest(vmi_va) else { assert false; return }
+        assert local2.current_reservation == 4096
+
+        assert call_vtbl(mut st, mut dev, adp, ADP_QUERY_VIDEO_MEMORY_INFO, 0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL.to_u64(), vmi_va, rsp) == S_OK.to_u64()
+        let .Some(non_local) = VideoMemoryInfo.read_guest(vmi_va) else { assert false; return }
+        assert non_local.budget == 0
+        assert call_vtbl(mut st, mut dev, adp, ADP_QUERY_VIDEO_MEMORY_INFO, 1, 0, vmi_va, rsp) == E_INVALIDARG.to_u64()
+        assert call_vtbl(mut st, mut dev, adp, ADP_QUERY_VIDEO_MEMORY_INFO, 0, 2, vmi_va, rsp) == E_INVALIDARG.to_u64()
+
+        // CheckInterfaceSupport: ID3D10Device ok, ID3D12Device unsupported.
+        let umd_va = mem + 0x740
+        assert iid_id3d10_device().write_guest(iid_va)
+        assert call_vtbl(mut st, mut dev, adp, ADP_CHECK_INTERFACE_SUPPORT, iid_va, umd_va, 0, rsp) == S_OK.to_u64()
+        assert read_guest_u64(umd_va) == .Some(DEFAULT_UMD_DRIVER_VERSION)
+        assert iid_id3d12_device().write_guest(iid_va)
+        assert call_vtbl(mut st, mut dev, adp, ADP_CHECK_INTERFACE_SUPPORT, iid_va, umd_va, 0, rsp) == DXGI_ERROR_UNSUPPORTED.to_u64()
+        assert read_guest_u64(umd_va) == .Some(0)
+
+        // SetPrivateData / GetPrivateData (short buffer -> DXGI_ERROR_MORE_DATA, full -> S_OK, clear).
+        let key_va = mem + 0x760
+        let sz_va = mem + 0x770
+        let data_in = mem + 0x780
+        let data_out = mem + 0x7A0
+        assert wkpdid_d3d_debug_object_name().write_guest(key_va)
+        let tag: [u8; 5] = [0x41, 0x42, 0x43, 0x44, 0x45]
+        port_guest_mem.write_from(data_in, tag)?
+        assert call_vtbl(mut st, mut dev, adp, ADP_SET_PRIVATE_DATA, key_va, 5, data_in, rsp) == S_OK.to_u64()
+
+        // Short buffer returns DXGI_ERROR_MORE_DATA and reports required size 5.
+        assert write_guest_u32(sz_va, 2)
+        assert call_vtbl(mut st, mut dev, adp, ADP_GET_PRIVATE_DATA, key_va, sz_va, data_out, rsp) == DXGI_ERROR_MORE_DATA.to_u64()
+        assert read_guest_u32(sz_va) == .Some(5)
+
+        // Size query (pData == NULL) returns S_OK and required size 5.
+        assert write_guest_u32(sz_va, 0)
+        assert call_vtbl(mut st, mut dev, adp, ADP_GET_PRIVATE_DATA, key_va, sz_va, 0, rsp) == S_OK.to_u64()
+        assert read_guest_u32(sz_va) == .Some(5)
+
+        // Full read succeeds.
+        assert write_guest_u32(sz_va, 16)
+        assert call_vtbl(mut st, mut dev, adp, ADP_GET_PRIVATE_DATA, key_va, sz_va, data_out, rsp) == S_OK.to_u64()
+        assert read_guest_u32(sz_va) == .Some(5)
+        assert port_guest_mem.GuestMemSys.rd_u8(data_out) == 0x41u8
+        assert port_guest_mem.GuestMemSys.rd_u8(data_out + 4) == 0x45u8
+
+        // SetPrivateDataInterface retains owned object and rejects foreign pointer with E_NOTIMPL.
+        assert call_vtbl(mut st, mut dev, adp, ADP_SET_PRIVATE_DATA_INTERFACE, key_va, 0xDEAD_0000, 0, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, mut dev, adp, ADP_SET_PRIVATE_DATA_INTERFACE, key_va, fac, 0, rsp) == S_OK.to_u64()
+        assert st.ref_count(fac) == 3
+        assert call_vtbl(mut st, mut dev, adp, ADP_SET_PRIVATE_DATA, key_va, 0, 0, rsp) == S_OK.to_u64()
+        assert st.ref_count(fac) == 2
+        assert call_vtbl(mut st, mut dev, adp, ADP_GET_PRIVATE_DATA, key_va, sz_va, data_out, rsp) == DXGI_ERROR_NOT_FOUND.to_u64()
+
+        assert com_release(mut st, mut dev, adp) == 0
+        assert st.ref_count(fac) == 1
+        assert com_release(mut st, mut dev, fac) == 0
+        assert st.live_objects == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Output enum, descriptors, mode list, closest mode, tearing feature check
+// ---------------------------------------------------------------------------
+
+test "output enum desc mode list closest match and allow tearing" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, DxgiResourceHook.Standalone } {
+        let dev = d3d12_resources.D3d12Device.open()?
+        defer dev.destroy()
+        let st = DxgiState.new(AdapterInfo.default_headless())?
+        defer st.destroy_with_device(mut dev)
+
+        let (mem, mem_len) = alloc_scratch(1)?
+        defer free_scratch(mem, mem_len)
+        let iid_va = mem + 0x10
+        let out_va = mem + 0x40
+        let rsp = mem + 0x800
+
+        assert iid_idxgi_factory5().write_guest(iid_va)
+        assert create_dxgi_factory2(mut st, 0, iid_va, out_va) == S_OK
+        let .Some(fac) = read_guest_u64(out_va) else { assert false; return }
+
+        // CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING).
+        let feat_va = mem + 0x60
+        assert call_vtbl(mut st, mut dev, fac, FAC_CHECK_FEATURE_SUPPORT, DXGI_FEATURE_PRESENT_ALLOW_TEARING.to_u64(), feat_va, 4, rsp) == S_OK.to_u64()
+        assert read_guest_u32(feat_va) == .Some(1)
+        assert call_vtbl(mut st, mut dev, fac, FAC_CHECK_FEATURE_SUPPORT, DXGI_FEATURE_PRESENT_ALLOW_TEARING.to_u64(), feat_va, 8, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
+        assert call_vtbl(mut st, mut dev, fac, FAC_CHECK_FEATURE_SUPPORT, 99, feat_va, 4, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
+
+        assert factory_enum_adapters(mut st, fac, 0, out_va) == S_OK
+        let .Some(adp) = read_guest_u64(out_va) else { assert false; return }
+
+        // EnumOutputs: 0 succeeds, 1 -> DXGI_ERROR_NOT_FOUND.
+        assert call_vtbl(mut st, mut dev, adp, ADP_ENUM_OUTPUTS, 0, out_va, 0, rsp) == S_OK.to_u64()
+        let .Some(output) = read_guest_u64(out_va) else { assert false; return }
+        assert call_vtbl(mut st, mut dev, adp, ADP_ENUM_OUTPUTS, 1, out_va, 0, rsp) == DXGI_ERROR_NOT_FOUND.to_u64()
+        assert read_guest_u64(out_va) == .Some(0)
+
+        // GetDesc (96 B) at unaligned +1 and GetDesc1 (152 B) at unaligned +1.
+        let od_va = mem + 0x101
+        port_guest_mem.GuestMemSys.wr_u8(od_va + DXGI_OUTPUT_DESC_SIZE, 0xCCu8)
+        assert call_vtbl(mut st, mut dev, output, OUT_GET_DESC, od_va, 0, 0, rsp) == S_OK.to_u64()
+        let dev_name = win32_rt_base.read_wstr_u16(od_va, OUTPUT_DESC_NAME_CHARS)?
+        assert dev_name == r"\\.\DISPLAY1"
+        assert port_guest_mem.GuestMemSys.rd_u32(od_va + 0x48) == 1920
+        assert port_guest_mem.GuestMemSys.rd_u32(od_va + 0x4C) == 1080
+        assert port_guest_mem.GuestMemSys.rd_u32(od_va + 0x50) == 1
+        assert port_guest_mem.GuestMemSys.rd_u32(od_va + 0x54) == DXGI_MODE_ROTATION_IDENTITY
+        assert port_guest_mem.GuestMemSys.rd_u64(od_va + 0x58) == 1
+        assert port_guest_mem.GuestMemSys.rd_u8(od_va + DXGI_OUTPUT_DESC_SIZE) == 0xCCu8
+
+        let od1_va = mem + 0x201
+        port_guest_mem.GuestMemSys.wr_u8(od1_va + DXGI_OUTPUT_DESC1_SIZE, 0x33u8)
+        assert call_vtbl(mut st, mut dev, output, OUT_GET_DESC1, od1_va, 0, 0, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(od1_va + 0x60) == 8
+        assert port_guest_mem.GuestMemSys.rd_u32(od1_va + 0x64) == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        assert port_guest_mem.GuestMemSys.rd_u8(od1_va + DXGI_OUTPUT_DESC1_SIZE) == 0x33u8
+
+        // GetDisplayModeList two-call count + partial DXGI_ERROR_MORE_DATA + full fill.
+        let cnt_va = mem + 0x300
+        let list_va = mem + 0x320
+        make_stack_args(rsp, [0])
+        assert call_vtbl(mut st, mut dev, output, OUT_GET_DISPLAY_MODE_LIST, DXGI_FORMAT_R8G8B8A8_UNORM.to_u64(), 0, cnt_va, rsp) == S_OK.to_u64()
+        let .Some(count) = read_guest_u32(cnt_va) else { assert false; return }
+        assert count == 4
+
+        assert write_guest_u32(cnt_va, 2)
+        make_stack_args(rsp, [list_va])
+        assert call_vtbl(mut st, mut dev, output, OUT_GET_DISPLAY_MODE_LIST, DXGI_FORMAT_R8G8B8A8_UNORM.to_u64(), 0, cnt_va, rsp) == DXGI_ERROR_MORE_DATA.to_u64()
+        assert read_guest_u32(cnt_va) == .Some(2)
+
+        assert write_guest_u32(cnt_va, 4)
+        assert call_vtbl(mut st, mut dev, output, OUT_GET_DISPLAY_MODE_LIST, DXGI_FORMAT_R8G8B8A8_UNORM.to_u64(), 0, cnt_va, rsp) == S_OK.to_u64()
+        let .Some(m0) = ModeDesc.read_guest(list_va) else { assert false; return }
+        let .Some(m1) = ModeDesc.read_guest(list_va + DXGI_MODE_DESC_SIZE) else { assert false; return }
+        assert m0.width == 1280 && m0.height == 720 && m0.format == DXGI_FORMAT_R8G8B8A8_UNORM
+        assert m1.width == 1920 && m1.height == 1080
+
+        // Unsupported format returns 0 modes, S_OK.
+        make_stack_args(rsp, [0])
+        assert call_vtbl(mut st, mut dev, output, OUT_GET_DISPLAY_MODE_LIST, 999, 0, cnt_va, rsp) == S_OK.to_u64()
+        assert read_guest_u32(cnt_va) == .Some(0)
+
+        // FindClosestMatchingMode: exact, near, 0x0 -> native, partial zero rejected, format 0 without dev rejected.
+        let want_va = mem + 0x500
+        let match_va = mem + 0x540
+        let want = ModeDesc { width: 1900, height: 1060, format: DXGI_FORMAT_R8G8B8A8_UNORM }
+        assert want.write_guest(want_va)
+        assert call_vtbl(mut st, mut dev, output, OUT_FIND_CLOSEST_MATCHING_MODE, want_va, match_va, 0, rsp) == S_OK.to_u64()
+        let .Some(best) = ModeDesc.read_guest(match_va) else { assert false; return }
+        assert best.width == 1920 && best.height == 1080
+
+        let zero_want = ModeDesc { format: 0 }
+        assert zero_want.write_guest(want_va)
+        assert call_vtbl(mut st, mut dev, output, OUT_FIND_CLOSEST_MATCHING_MODE, want_va, match_va, 0, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
+        assert call_vtbl(mut st, mut dev, output, OUT_FIND_CLOSEST_MATCHING_MODE, want_va, match_va, 0x1000, rsp) == S_OK.to_u64()
+        let .Some(nat) = ModeDesc.read_guest(match_va) else { assert false; return }
+        assert nat.width == 1920 && nat.height == 1080 && nat.format == DXGI_FORMAT_R8G8B8A8_UNORM
+
+        let half_want = ModeDesc { width: 1920, height: 0, format: DXGI_FORMAT_R8G8B8A8_UNORM }
+        assert half_want.write_guest(want_va)
+        assert call_vtbl(mut st, mut dev, output, OUT_FIND_CLOSEST_MATCHING_MODE, want_va, match_va, 0, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
+
+        // Honest E_NOTIMPL on DuplicateOutput / SetGammaControl + overlay flags zero.
+        assert call_vtbl(mut st, mut dev, output, OUT_DUPLICATE_OUTPUT, 0x1000, out_va, 0, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, mut dev, output, OUT_SET_GAMMA_CONTROL, mem + 0x600, 0, 0, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, mut dev, output, OUT_SUPPORTS_OVERLAYS, 0, 0, 0, rsp) == 0
+        assert write_guest_u32(feat_va, 0xFF)
+        assert call_vtbl(mut st, mut dev, output, OUT_CHECK_HARDWARE_COMPOSITION_SUPPORT, feat_va, 0, 0, rsp) == S_OK.to_u64()
+        assert read_guest_u32(feat_va) == .Some(0)
+
+        // Release in reverse order cascades down to zero live objects.
+        assert com_release(mut st, mut dev, fac) == 1
+        assert com_release(mut st, mut dev, adp) == 1
+        assert com_release(mut st, mut dev, output) == 0
+        assert st.live_objects == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Headless swapchain lifecycle: Create, GetBuffer, Present1, ResizeBuffers,
+//    CheckColorSpaceSupport, SetColorSpace1, GetParent, Fullscreen honesty
+// ---------------------------------------------------------------------------
+
+test "swapchain headless lifecycle present resize colorspace and parent" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, DxgiResourceHook.Standalone } {
+        let dev = d3d12_resources.D3d12Device.open()?
+        defer dev.destroy()
+        let st = DxgiState.new(AdapterInfo.from_device(dev)?)?
+        defer st.destroy_with_device(mut dev)
+
+        let (mem, mem_len) = alloc_scratch(1)?
+        defer free_scratch(mem, mem_len)
+        let iid_va = mem + 0x10
+        let out_va = mem + 0x40
+        let desc_va = mem + 0x80
+        let read_desc_va = mem + 0x101
+        let legacy_desc_va = mem + 0x181
+        let params_va = mem + 0x200
+        let stats_va = mem + 0x240
+        let rsp = mem + 0x800
+
+        assert iid_idxgi_factory2().write_guest(iid_va)
+        assert create_dxgi_factory2(mut st, 0, iid_va, out_va) == S_OK
+        let .Some(fac) = read_guest_u64(out_va) else { assert false; return }
+
+        let d = SwapChainDesc1 {
+            width: 128
+            height: 64
+            format: DXGI_FORMAT_R8G8B8A8_UNORM
+            stereo: 0
+            sample_count: 1
+            sample_quality: 0
+            buffer_usage: DXGI_USAGE_RENDER_TARGET_OUTPUT
+            buffer_count: 2
+            scaling: DXGI_SCALING_STRETCH
+            swap_effect: DXGI_SWAP_EFFECT_FLIP_DISCARD
+            alpha_mode: DXGI_ALPHA_MODE_IGNORE
+            flags: DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+        }
+        assert d.write_guest(desc_va)
+        make_stack_args(rsp, [0, 0, out_va])
+        assert call_vtbl(mut st, mut dev, fac, FAC_CREATE_SWAP_CHAIN_FOR_HWND, 0x1000, 0x42, desc_va, rsp) == S_OK.to_u64()
+        let .Some(sc) = read_guest_u64(out_va) else { assert false; return }
+        assert st.ref_count(fac) == 2
+
+        // GetDesc1 (unaligned +1) and legacy GetDesc (unaligned +1).
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_DESC1, read_desc_va, 0, 0, rsp) == S_OK.to_u64()
+        let .Some(got1) = SwapChainDesc1.read_guest(read_desc_va) else { assert false; return }
+        assert got1.width == 128 && got1.height == 64
+        assert got1.format == DXGI_FORMAT_R8G8B8A8_UNORM
+        assert got1.buffer_count == 2
+        assert got1.swap_effect == DXGI_SWAP_EFFECT_FLIP_DISCARD
+        assert got1.flags == DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_DESC, legacy_desc_va, 0, 0, rsp) == S_OK.to_u64()
+        let .Some(got0) = SwapChainDesc.read_guest(legacy_desc_va) else { assert false; return }
+        assert got0.buffer_desc.width == 128 && got0.output_window == 0x42 && got0.windowed == 1
+
+        // Initial back-buffer index == 0; GetBuffer(0, &IID_ID3D12Resource) returns proxy.
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_CURRENT_BACK_BUFFER_INDEX, 0, 0, 0, rsp) == 0
+        assert iid_id3d12_resource().write_guest(iid_va)
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_BUFFER, 0, iid_va, out_va, rsp) == S_OK.to_u64()
+        let .Some(bb0) = read_guest_u64(out_va) else { assert false; return }
+        assert st.back_buffer_resource_id(bb0).is_some()
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_BUFFER, 2, iid_va, out_va, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
+
+        // Present1 validates pPresentParameters != NULL and cycles 0 -> 1 -> 0.
+        assert call_vtbl(mut st, mut dev, sc, SC_PRESENT1, 0, 0, 0, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_PRESENT1, 0, 0, params_va, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_CURRENT_BACK_BUFFER_INDEX, 0, 0, 0, rsp) == 1
+        assert call_vtbl(mut st, mut dev, sc, SC_PRESENT1, 0, DXGI_PRESENT_ALLOW_TEARING.to_u64(), params_va, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_CURRENT_BACK_BUFFER_INDEX, 0, 0, 0, rsp) == 0
+        assert call_vtbl(mut st, mut dev, sc, SC_PRESENT1, 0, 0, params_va, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_CURRENT_BACK_BUFFER_INDEX, 0, 0, 0, rsp) == 1
+
+        // Present with sync_interval > 4 rejected; tearing with sync_interval == 1 rejected.
+        assert call_vtbl(mut st, mut dev, sc, SC_PRESENT, 5, 0, 0, rsp) == E_INVALIDARG.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_PRESENT, 1, DXGI_PRESENT_ALLOW_TEARING.to_u64(), 0, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
+
+        // GetFrameStatistics & GetLastPresentCount reflect 3 presents.
+        let cnt_va = mem + 0x230
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_LAST_PRESENT_COUNT, cnt_va, 0, 0, rsp) == S_OK.to_u64()
+        assert read_guest_u32(cnt_va) == .Some(3)
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_FRAME_STATISTICS, stats_va, 0, 0, rsp) == S_OK.to_u64()
+        let .Some(fs) = FrameStatistics.read_guest(stats_va) else { assert false; return }
+        assert fs.present_count == 3
+
+        // ResizeBuffers fails while back-buffer proxy is still held.
+        make_stack_args(rsp, [DXGI_FORMAT_B8G8R8A8_UNORM.to_u64(), DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.to_u64()])
+        assert call_vtbl(mut st, mut dev, sc, SC_RESIZE_BUFFERS, 3, 256, 128, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
+        assert com_release(mut st, mut dev, bb0) == 0
+
+        // ResizeBuffers rejects zero extent (headless), invalid format, bad count, and toggled immutable flag.
+        assert call_vtbl(mut st, mut dev, sc, SC_RESIZE_BUFFERS, 2, 0, 128, rsp) == E_INVALIDARG.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_RESIZE_BUFFERS, 2, 256, 0, rsp) == E_INVALIDARG.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_RESIZE_BUFFERS, 1, 256, 128, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
+        make_stack_args(rsp, [999, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.to_u64()])
+        assert call_vtbl(mut st, mut dev, sc, SC_RESIZE_BUFFERS, 2, 256, 128, rsp) == DXGI_ERROR_UNSUPPORTED.to_u64()
+        make_stack_args(rsp, [DXGI_FORMAT_B8G8R8A8_UNORM.to_u64(), 0])
+        assert call_vtbl(mut st, mut dev, sc, SC_RESIZE_BUFFERS, 2, 256, 128, rsp) == E_INVALIDARG.to_u64()
+
+        // Valid ResizeBuffers resets index from 1 -> 0 and updates dimensions/count/format.
+        make_stack_args(rsp, [DXGI_FORMAT_B8G8R8A8_UNORM.to_u64(), DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.to_u64()])
+        assert call_vtbl(mut st, mut dev, sc, SC_RESIZE_BUFFERS, 3, 256, 128, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_CURRENT_BACK_BUFFER_INDEX, 0, 0, 0, rsp) == 0
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_DESC1, read_desc_va, 0, 0, rsp) == S_OK.to_u64()
+        let .Some(got2) = SwapChainDesc1.read_guest(read_desc_va) else { assert false; return }
+        assert got2.width == 256 && got2.height == 128 && got2.buffer_count == 3 && got2.format == DXGI_FORMAT_B8G8R8A8_UNORM
+
+        // CheckColorSpaceSupport & SetColorSpace1 (spec dxgicommon.h values).
+        assert call_vtbl(mut st, mut dev, sc, SC_CHECK_COLOR_SPACE_SUPPORT, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709.to_u64(), cnt_va, 0, rsp) == S_OK.to_u64()
+        assert read_guest_u32(cnt_va) == .Some(DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)
+        assert call_vtbl(mut st, mut dev, sc, SC_CHECK_COLOR_SPACE_SUPPORT, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020.to_u64(), cnt_va, 0, rsp) == S_OK.to_u64()
+        assert read_guest_u32(cnt_va) == .Some(0)
+        assert call_vtbl(mut st, mut dev, sc, SC_SET_COLOR_SPACE1, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020.to_u64(), 0, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_SET_COLOR_SPACE1, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709.to_u64(), 0, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_SET_COLOR_SPACE1, 999, 0, 0, rsp) == E_INVALIDARG.to_u64()
+
+        // Headless SetFullscreenState(TRUE) honestly fails without faking state.
+        assert call_vtbl(mut st, mut dev, sc, SC_SET_FULLSCREEN_STATE, 1, 0, 0, rsp) == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_FULLSCREEN_STATE, cnt_va, out_va, 0, rsp) == S_OK.to_u64()
+        assert read_guest_u32(cnt_va) == .Some(0)
+        assert read_guest_u64(out_va) == .Some(0)
+        // Already windowed -> S_OK; non-null target with FALSE -> DXGI_ERROR_INVALID_CALL.
+        assert call_vtbl(mut st, mut dev, sc, SC_SET_FULLSCREEN_STATE, 0, 0, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_SET_FULLSCREEN_STATE, 0, 0x1234, 0, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
+
+        // GetParent returns IDXGIFactory and increments its refcount.
+        assert iid_idxgi_factory().write_guest(iid_va)
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_PARENT, iid_va, out_va, 0, rsp) == S_OK.to_u64()
+        assert read_guest_u64(out_va) == .Some(fac)
+        assert st.ref_count(fac) == 3
+        assert com_release(mut st, mut dev, fac) == 2
+
+        // GetDevice / GetCoreWindow return honest E_NOTIMPL; GetRestrictToOutput returns E_FAIL.
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_DEVICE, iid_va, out_va, 0, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_CORE_WINDOW, iid_va, out_va, 0, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_RESTRICT_TO_OUTPUT, out_va, 0, 0, rsp) == E_FAIL.to_u64()
+
+        // Releasing swapchain destroys underlying D3d12Device swapchain.
+        assert dev.stats().swapchains == 1
+        assert com_release(mut st, mut dev, sc) == 0
+        assert dev.stats().swapchains == 0
+        assert com_release(mut st, mut dev, fac) == 0
+        assert st.live_objects == 0
+    }
+}
+
+test "swapchain state accessors containing output legacy create and ownership" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, DxgiResourceHook.Standalone } {
+        let dev = d3d12_resources.D3d12Device.open()?
+        defer dev.destroy()
+        let st = DxgiState.new(AdapterInfo.default_headless())?
+        defer st.destroy_with_device(mut dev)
+
+        let (mem, mem_len) = alloc_scratch(1)?
+        defer free_scratch(mem, mem_len)
+        let iid_va = mem + 0x10
+        let out_va = mem + 0x40
+        let desc_va = mem + 0x80
+        let buf_va = mem + 0x120
+        let rsp = mem + 0x800
+
+        assert iid_idxgi_factory2().write_guest(iid_va)
+        assert create_dxgi_factory(mut st, iid_va, out_va) == S_OK
+        let .Some(fac) = read_guest_u64(out_va) else { assert false; return }
+
+        // Legacy CreateSwapChain with waitable flag.
+        let legacy = SwapChainDesc {
+            buffer_desc: ModeDesc { width: 96, height: 48, format: DXGI_FORMAT_R8G8B8A8_UNORM }
+            sample_count: 1
+            buffer_usage: DXGI_USAGE_RENDER_TARGET_OUTPUT
+            buffer_count: 2
+            output_window: 0x77
+            windowed: 1
+            swap_effect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
+            flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+        }
+        assert legacy.write_guest(desc_va)
+        assert call_vtbl(mut st, mut dev, fac, FAC_CREATE_SWAP_CHAIN, 0x1000, desc_va, out_va, rsp) == S_OK.to_u64()
+        let .Some(sc) = read_guest_u64(out_va) else { assert false; return }
+
+        // ResizeBuffers with buffer_count=0 and new_format=0 preserves both.
+        make_stack_args(rsp, [0, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.to_u64()])
+        assert call_vtbl(mut st, mut dev, sc, SC_RESIZE_BUFFERS, 0, 160, 90, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_DESC1, buf_va, 0, 0, rsp) == S_OK.to_u64()
+        let .Some(d1) = SwapChainDesc1.read_guest(buf_va) else { assert false; return }
+        assert d1.width == 160 && d1.height == 90 && d1.buffer_count == 2 && d1.format == DXGI_FORMAT_R8G8B8A8_UNORM
+
+        // Background color, rotation, source size, matrix transform, frame latency, HDR metadata.
+        assert write_rgba_guest([0.25, 0.5, 0.75, 1.0], buf_va)
+        assert call_vtbl(mut st, mut dev, sc, SC_SET_BACKGROUND_COLOR, buf_va, 0, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_BACKGROUND_COLOR, buf_va + 32, 0, 0, rsp) == S_OK.to_u64()
+        let .Some(rgba) = read_rgba_guest(buf_va + 32) else { assert false; return }
+        assert rgba[0] == 0.25f32 && rgba[2] == 0.75f32
+
+        assert call_vtbl(mut st, mut dev, sc, SC_SET_ROTATION, 0, 0, 0, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_SET_ROTATION, DXGI_MODE_ROTATION_ROTATE90.to_u64(), 0, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_ROTATION, buf_va, 0, 0, rsp) == S_OK.to_u64()
+        assert read_guest_u32(buf_va) == .Some(DXGI_MODE_ROTATION_ROTATE90)
+
+        assert call_vtbl(mut st, mut dev, sc, SC_SET_SOURCE_SIZE, 200, 90, 0, rsp) == E_INVALIDARG.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_SET_SOURCE_SIZE, 80, 40, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_SOURCE_SIZE, buf_va, buf_va + 4, 0, rsp) == S_OK.to_u64()
+        assert read_guest_u32(buf_va) == .Some(80) && read_guest_u32(buf_va + 4) == .Some(40)
+
+        assert write_matrix_3x2_guest([2.0, 0.0, 0.0, 2.0, 1.0, 3.0], buf_va)
+        assert call_vtbl(mut st, mut dev, sc, SC_SET_MATRIX_TRANSFORM, buf_va, 0, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_MATRIX_TRANSFORM, buf_va + 32, 0, 0, rsp) == S_OK.to_u64()
+        let .Some(mat) = read_matrix_3x2_guest(buf_va + 32) else { assert false; return }
+        assert mat[0] == 2.0f32 && mat[5] == 3.0f32
+
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_MAXIMUM_FRAME_LATENCY, buf_va, 0, 0, rsp) == S_OK.to_u64()
+        assert read_guest_u32(buf_va) == .Some(1)
+        assert call_vtbl(mut st, mut dev, sc, SC_SET_MAXIMUM_FRAME_LATENCY, 0, 0, 0, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_SET_MAXIMUM_FRAME_LATENCY, 2, 0, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_FRAME_LATENCY_WAITABLE_OBJECT, 0, 0, 0, rsp) == 0
+
+        assert call_vtbl(mut st, mut dev, sc, SC_SET_HDR_META_DATA, 0, 0, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_SET_HDR_META_DATA, 1, 12, buf_va, rsp) == E_INVALIDARG.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_SET_HDR_META_DATA, 1, 28, buf_va, rsp) == S_OK.to_u64()
+
+        // Spec dxgicommon.h Rec.2020 colorspaces (3, 14, 17) translate cleanly.
+        assert call_vtbl(mut st, mut dev, sc, SC_CHECK_COLOR_SPACE_SUPPORT, DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P2020.to_u64(), buf_va, 0, rsp) == S_OK.to_u64()
+        assert read_guest_u32(buf_va) == .Some(DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)
+        assert call_vtbl(mut st, mut dev, sc, SC_CHECK_COLOR_SPACE_SUPPORT, DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020.to_u64(), buf_va, 0, rsp) == S_OK.to_u64()
+        assert read_guest_u32(buf_va) == .Some(DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)
+        assert call_vtbl(mut st, mut dev, sc, SC_CHECK_COLOR_SPACE_SUPPORT, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020.to_u64(), buf_va, 0, rsp) == S_OK.to_u64()
+        assert read_guest_u32(buf_va) == .Some(DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)
+        assert call_vtbl(mut st, mut dev, sc, SC_SET_COLOR_SPACE1, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020.to_u64(), 0, 0, rsp) == S_OK.to_u64()
+
+        // GetContainingOutput + TakeOwnership / ReleaseOwnership + cascade release.
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_CONTAINING_OUTPUT, out_va, 0, 0, rsp) == S_OK.to_u64()
+        let .Some(o1) = read_guest_u64(out_va) else { assert false; return }
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_CONTAINING_OUTPUT, out_va, 0, 0, rsp) == S_OK.to_u64()
+        let .Some(o2) = read_guest_u64(out_va) else { assert false; return }
+        assert call_vtbl(mut st, mut dev, o1, OUT_TAKE_OWNERSHIP, 0xA, 1, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, mut dev, o2, OUT_TAKE_OWNERSHIP, 0xB, 0, 0, rsp) == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE.to_u64()
+        assert call_vtbl(mut st, mut dev, o1, OUT_RELEASE_OWNERSHIP, 0, 0, 0, rsp) == 0
+        assert call_vtbl(mut st, mut dev, o2, OUT_TAKE_OWNERSHIP, 0xB, 1, 0, rsp) == S_OK.to_u64()
+
+        // Huge u32 width/height in FindClosestMatchingMode must not overflow.
+        let huge = ModeDesc { width: std.u32.MAX, height: std.u32.MAX, format: DXGI_FORMAT_R8G8B8A8_UNORM }
+        assert huge.write_guest(buf_va)
+        assert call_vtbl(mut st, mut dev, o1, OUT_FIND_CLOSEST_MATCHING_MODE, buf_va, buf_va + 32, 0, rsp) == S_OK.to_u64()
+
+        // Callee-entry Win64Args reads [rsp + 0x28].
+        let entry_rsp = mem + 0x600
+        port_guest_mem.GuestMemSys.wr_u64(entry_rsp + 0x28, 0x5555)
+        assert Win64Args.from_callee_entry(0, 0, 0, 0, entry_rsp).arg(4) == 0x5555
+
+        assert com_release(mut st, mut dev, o1) == 0
+        assert com_release(mut st, mut dev, o2) == 0
+        assert st.output_owners.is_empty()
+        assert com_release(mut st, mut dev, sc) == 0
+        assert com_release(mut st, mut dev, fac) == 0
+        assert st.live_objects == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Custom surface/resource hooks, unaligned stack args, and idempotent destroy
+// ---------------------------------------------------------------------------
+
+test "custom surface and resource hooks plus idempotent owned destroy" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, TestWindowSurface, TestWrapBufferHook } {
+        let dev = d3d12_resources.D3d12Device.open()?
+        defer dev.destroy()
+        let st = DxgiState.new(AdapterInfo.default_headless())?
+        defer st.destroy_with_device(mut dev)
+
+        let (mem, mem_len) = alloc_scratch(1)?
+        defer free_scratch(mem, mem_len)
+        let iid_va = mem + 0x10
+        let out_va = mem + 0x40
+        let desc_va = mem + 0x80
+        let cnt_va = mem + 0xC0
+        // Intentionally unaligned rsp (+1) to verify align-1 stack arg reads.
+        let rsp = mem + 0x401
+
+        assert iid_idxgi_factory2().write_guest(iid_va)
+        assert create_dxgi_factory2(mut st, 0, iid_va, out_va) == S_OK
+        let .Some(fac) = read_guest_u64(out_va) else { assert false; return }
+
+        // Width/height 0 resolves to (640, 360) from TestWindowSurface for hwnd 0xCAFE.
+        let d = SwapChainDesc1 {
+            width: 0
+            height: 0
+            format: DXGI_FORMAT_R8G8B8A8_UNORM
+            sample_count: 1
+            buffer_usage: DXGI_USAGE_RENDER_TARGET_OUTPUT
+            buffer_count: 2
+            swap_effect: DXGI_SWAP_EFFECT_FLIP_DISCARD
+        }
+        assert d.write_guest(desc_va)
+        make_stack_args(rsp, [0, 0, out_va])
+        assert call_vtbl(mut st, mut dev, fac, FAC_CREATE_SWAP_CHAIN_FOR_HWND, 0x2000, 0xCAFE, desc_va, rsp) == S_OK.to_u64()
+        let .Some(sc) = read_guest_u64(out_va) else { assert false; return }
+
+        let read_va = mem + 0x120
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_DESC1, read_va, 0, 0, rsp) == S_OK.to_u64()
+        let .Some(got) = SwapChainDesc1.read_guest(read_va) else { assert false; return }
+        assert got.width == 640 && got.height == 360
+
+        // Fullscreen toggles cleanly when hook accepts.
+        assert call_vtbl(mut st, mut dev, sc, SC_SET_FULLSCREEN_STATE, 1, 0, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_FULLSCREEN_STATE, cnt_va, 0, 0, rsp) == S_OK.to_u64()
+        assert read_guest_u32(cnt_va) == .Some(1)
+
+        // GetBuffer delegates to TestWrapBufferHook.
+        assert iid_id3d12_resource().write_guest(iid_va)
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_BUFFER, 1, iid_va, out_va, rsp) == S_OK.to_u64()
+        assert read_guest_u64(out_va) == .Some(0xBEEF_0100)
+
+        // Leave swapchain live and verify destroy_with_device cleans it up + is idempotent.
+        st.destroy_with_device(mut dev)
+        assert dev.stats().swapchains == 0
+        assert st.destroyed
+        st.destroy()
+        assert st.destroyed
+    }
+
+    // Queue rejection hook & owned-device destroy.
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, TestRejectQueueHook } {
+        let dev = d3d12_resources.D3d12Device.open()?
+        defer dev.destroy()
+        let st = DxgiState.new(AdapterInfo.default_headless())?
+        defer st.destroy()
+        let (mem, mem_len) = alloc_scratch(1)?
+        defer free_scratch(mem, mem_len)
+        let iid_va = mem + 0x10
+        let out_va = mem + 0x40
+        let desc_va = mem + 0x80
+        assert iid_idxgi_factory2().write_guest(iid_va)
+        assert create_dxgi_factory2(mut st, 0, iid_va, out_va) == S_OK
+        let .Some(fac) = read_guest_u64(out_va) else { assert false; return }
+        let d = SwapChainDesc1 {
+            width: 32, height: 32, format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_count: 1, buffer_count: 2, swap_effect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        }
+        assert d.write_guest(desc_va)
+        assert swapchain_create_for_hwnd(mut st, mut dev, fac, 0x1000, 0x1, desc_va, 0, 0, out_va) == DXGI_ERROR_INVALID_CALL
+    }
+
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let owned = d3d12_resources.D3d12Device.open()?
+        let st = DxgiState.new_owned(move owned, AdapterInfo.default_headless())?
+        st.destroy()
+        st.destroy()
+        assert st.destroyed
+    }
+}

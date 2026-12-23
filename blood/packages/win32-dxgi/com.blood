@@ -1,0 +1,878 @@
+/// Guest-visible COM object table, W^X-strict vtable/header arenas, `IUnknown`,
+/// and `IDXGIObject` private-data & parent dispatch.
+///
+/// Every COM object exposes a 16-byte guest header on a non-executable `PROT_RW`
+/// page:
+/// - offset `0x00`: `vtbl_va: u64` (points into the shared `PROT_READ` vtable page)
+/// - offset `0x08`: `handle_raw: u64` (generational `ComHandle`)
+///
+/// Guest header virtual addresses are never recycled during the lifetime of a
+/// `DxgiState`; on final `Release` (`ref_count == 0`), the 16-byte header is
+/// zeroed and removed from `va_to_slot` so stale pointers can never alias a
+/// newly allocated object or cause an unmapped read.
+///
+/// Exact Windows x64 vtable slot counts (verified against Windows SDK `dxgi*.h`):
+/// - `IDXGIFactory7`: 32 slots (`0..=31`)
+/// - `IDXGIAdapter4`: 19 slots (`0..=18`)
+/// - `IDXGIOutput6`: 29 slots (`0..=28`)
+/// - `IDXGISwapChain4`: 41 slots (`0..=40`)
+/// - `BackBufferProxy` (`IUnknown`): 3 slots (`0..=2`)
+namespace win32_dxgi
+
+// ---------------------------------------------------------------------------
+// Vtable slot counts & dispatch method-ID layout (stride 16 bytes)
+// ---------------------------------------------------------------------------
+
+/// Byte size of one guest-visible COM object header (`{ vtbl_va, handle_raw }`).
+pub const COM_HEADER_SIZE: u64 = 16
+
+/// Byte stride between adjacent synthetic dispatch thunk VAs.
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Default high non-user dispatch band (ASCII `"WDX"`), disjoint from other Win32 bands.
+pub const DISPATCH_BASE: u64 = 0xFFFF_5744_5800_0000
+
+/// Number of `dxgi.dll` exports in `DXGI_EXPORT_NAMES`.
+pub const DXGI_EXPORT_COUNT: u64 = 4
+
+/// Exact Windows x64 COM vtable slot counts.
+pub const IUNKNOWN_VTABLE_LEN: u64 = 3
+pub const DXGI_OBJECT_VTABLE_LEN: u64 = 7
+pub const FACTORY_VTABLE_LEN: u64 = 32
+pub const ADAPTER_VTABLE_LEN: u64 = 19
+pub const OUTPUT_VTABLE_LEN: u64 = 29
+pub const SWAPCHAIN_VTABLE_LEN: u64 = 41
+pub const PROXY_VTABLE_LEN: u64 = 3
+
+/// Contiguous method-ID bases inside `[dispatch_base, dispatch_end)`.
+pub const METHOD_EXPORT_BASE: u64 = 0
+pub const METHOD_FACTORY_BASE: u64 = METHOD_EXPORT_BASE + DXGI_EXPORT_COUNT
+pub const METHOD_ADAPTER_BASE: u64 = METHOD_FACTORY_BASE + FACTORY_VTABLE_LEN
+pub const METHOD_OUTPUT_BASE: u64 = METHOD_ADAPTER_BASE + ADAPTER_VTABLE_LEN
+pub const METHOD_SWAPCHAIN_BASE: u64 = METHOD_OUTPUT_BASE + OUTPUT_VTABLE_LEN
+pub const METHOD_PROXY_BASE: u64 = METHOD_SWAPCHAIN_BASE + SWAPCHAIN_VTABLE_LEN
+pub const TOTAL_METHOD_COUNT: u64 = METHOD_PROXY_BASE + PROXY_VTABLE_LEN
+
+/// Exclusive upper bound of the default dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (TOTAL_METHOD_COUNT * DISPATCH_STRIDE)
+
+/// Maximum single `SetPrivateData` payload accepted (16 MiB).
+pub const MAX_PRIVATE_DATA_SIZE: u64 = 16u64 << 20
+
+// ---------------------------------------------------------------------------
+// Generational ComHandle (8 bytes; generation == 0 is reserved for null/retired)
+// ---------------------------------------------------------------------------
+
+/// Opaque generational handle indexing `DxgiState.slots`.
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct ComHandle {
+    priv index: u32 = 0
+    priv generation: u32 = 0
+}
+
+pub fn ComHandle.null() -> ComHandle { ComHandle { index: 0, generation: 0 } }
+pub fn ComHandle.is_null(h: ComHandle) -> bool { h.generation == 0 }
+pub fn ComHandle.index(h: ComHandle) -> u32 { h.index }
+pub fn ComHandle.generation(h: ComHandle) -> u32 { h.generation }
+pub fn ComHandle.to_raw(h: ComHandle) -> u64 {
+    (h.generation.to_u64() << 32) | h.index.to_u64()
+}
+pub fn ComHandle.from_raw(raw: u64) -> ComHandle {
+    ComHandle {
+        index: (raw & 0xFFFF_FFFFu64).to_u32()
+        generation: (raw >> 32).to_u32()
+    }
+}
+priv fn ComHandle.from_parts(index: u32, generation: u32) -> ComHandle {
+    ComHandle { index, generation }
+}
+
+// ---------------------------------------------------------------------------
+// COM object classes & state payloads
+// ---------------------------------------------------------------------------
+
+/// Concrete COM interface family implemented by `win32_dxgi`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ComKind {
+    Factory
+    Adapter
+    Output
+    SwapChain
+    BackBufferProxy
+}
+
+/// Return the exact Win64 vtable slot count for `kind`.
+pub fn ComKind.vtable_len(kind: ComKind) -> u64 {
+    match kind {
+        .Factory => FACTORY_VTABLE_LEN
+        .Adapter => ADAPTER_VTABLE_LEN
+        .Output => OUTPUT_VTABLE_LEN
+        .SwapChain => SWAPCHAIN_VTABLE_LEN
+        .BackBufferProxy => PROXY_VTABLE_LEN
+    }
+}
+
+/// Return the starting method ID for `kind`'s vtable slot 0.
+pub fn ComKind.method_base(kind: ComKind) -> u64 {
+    match kind {
+        .Factory => METHOD_FACTORY_BASE
+        .Adapter => METHOD_ADAPTER_BASE
+        .Output => METHOD_OUTPUT_BASE
+        .SwapChain => METHOD_SWAPCHAIN_BASE
+        .BackBufferProxy => METHOD_PROXY_BASE
+    }
+}
+
+/// Return `true` iff `kind` answers `QueryInterface` for `iid`.
+pub fn ComKind.supports_iid(kind: ComKind, iid: Guid) -> bool {
+    if Guid.eq(iid, iid_iunknown()) {
+        return true
+    }
+    match kind {
+        .Factory =>
+            Guid.eq(iid, iid_idxgi_object())
+                || Guid.eq(iid, iid_idxgi_factory())
+                || Guid.eq(iid, iid_idxgi_factory1())
+                || Guid.eq(iid, iid_idxgi_factory2())
+                || Guid.eq(iid, iid_idxgi_factory3())
+                || Guid.eq(iid, iid_idxgi_factory4())
+                || Guid.eq(iid, iid_idxgi_factory5())
+                || Guid.eq(iid, iid_idxgi_factory6())
+                || Guid.eq(iid, iid_idxgi_factory7())
+        .Adapter =>
+            Guid.eq(iid, iid_idxgi_object())
+                || Guid.eq(iid, iid_idxgi_adapter())
+                || Guid.eq(iid, iid_idxgi_adapter1())
+                || Guid.eq(iid, iid_idxgi_adapter2())
+                || Guid.eq(iid, iid_idxgi_adapter3())
+                || Guid.eq(iid, iid_idxgi_adapter4())
+        .Output =>
+            Guid.eq(iid, iid_idxgi_object())
+                || Guid.eq(iid, iid_idxgi_output())
+                || Guid.eq(iid, iid_idxgi_output1())
+                || Guid.eq(iid, iid_idxgi_output2())
+                || Guid.eq(iid, iid_idxgi_output3())
+                || Guid.eq(iid, iid_idxgi_output4())
+                || Guid.eq(iid, iid_idxgi_output5())
+                || Guid.eq(iid, iid_idxgi_output6())
+        .SwapChain =>
+            Guid.eq(iid, iid_idxgi_object())
+                || Guid.eq(iid, iid_idxgi_device_sub_object())
+                || Guid.eq(iid, iid_idxgi_swap_chain())
+                || Guid.eq(iid, iid_idxgi_swap_chain1())
+                || Guid.eq(iid, iid_idxgi_swap_chain2())
+                || Guid.eq(iid, iid_idxgi_swap_chain3())
+                || Guid.eq(iid, iid_idxgi_swap_chain4())
+        .BackBufferProxy =>
+            Guid.eq(iid, iid_id3d12_resource())
+    }
+}
+
+/// Private-data value stored via `SetPrivateData` or `SetPrivateDataInterface`.
+pub enum PrivateDataValue {
+    Bytes(Vec<u8>)
+    Interface(u64)
+}
+
+pub struct PrivateDataEntry {
+    pub key: Guid
+    pub value: PrivateDataValue
+}
+
+/// Internal per-factory state.
+@derive(Copy, Eq)
+pub struct FactoryData {
+    pub flags: u32
+    pub window: u64
+    pub mwa_flags: u32
+}
+
+/// Internal per-adapter state.
+@derive(Copy, Eq)
+pub struct AdapterData {
+    pub adapter_index: u32
+}
+
+/// Internal per-output state.
+@derive(Copy, Eq)
+pub struct OutputData {
+    pub output_index: u32
+    pub owner_id: u64
+}
+
+/// Internal per-swapchain state (omits `Copy`, > 64 bytes).
+pub struct SwapChainData {
+    pub sc_id: d3d12_resources.SwapchainId
+    pub queue_va: u64
+    pub hwnd: u64
+    pub restrict_output_va: u64
+    pub fs_target_va: u64
+    pub desc: SwapChainDesc1
+    pub fs: SwapChainFullscreenDesc
+    pub color_space: u32
+    pub max_latency: u32
+    pub bg_color: [f32; 4]
+    pub rotation: u32
+    pub source_w: u32
+    pub source_h: u32
+    pub matrix: [f32; 6]
+    pub present_count: u32
+    pub last_present_refresh: u32
+    pub live_proxies: u32
+}
+
+/// Internal standalone `ID3D12Resource` back-buffer proxy state.
+@derive(Copy, Eq)
+pub struct BackBufferProxyData {
+    pub swapchain_handle: ComHandle
+    pub buffer_index: u32
+    pub resource_id: u64
+}
+
+/// Discriminated COM object payload (omits `Copy`).
+pub enum ComPayload {
+    Factory(FactoryData)
+    Adapter(AdapterData)
+    Output(OutputData)
+    SwapChain(SwapChainData)
+    BackBufferProxy(BackBufferProxyData)
+}
+
+pub fn ComPayload.kind(p: ComPayload) -> ComKind {
+    match p {
+        .Factory(_) => .Factory
+        .Adapter(_) => .Adapter
+        .Output(_) => .Output
+        .SwapChain(_) => .SwapChain
+        .BackBufferProxy(_) => .BackBufferProxy
+    }
+}
+
+/// Live COM object metadata stored inside `DxgiState.slots`.
+pub struct ComEntry {
+    pub guest_va: u64
+    pub ref_count: u64
+    pub parent_va: u64
+    pub payload: ComPayload
+    pub private_data: Vec<PrivateDataEntry>
+}
+
+pub struct ComSlot {
+    pub generation: u32
+    pub entry: Option<ComEntry>
+}
+
+/// One non-executable `PROT_RW` / `PROT_READ` page chunk owned by `DxgiState`.
+@derive(Copy, Eq)
+pub struct ArenaChunk {
+    pub base: u64
+    pub len: u64
+    pub used: u64
+}
+
+/// Guest VAs of the five shared COM vtables inside `DxgiState.vtbl_page`.
+@derive(Copy, Default, Eq, Show)
+pub struct VtableAddresses {
+    pub factory: u64 = 0
+    pub adapter: u64 = 0
+    pub output: u64 = 0
+    pub swapchain: u64 = 0
+    pub proxy: u64 = 0
+}
+
+pub fn VtableAddresses.for_kind(v: VtableAddresses, kind: ComKind) -> u64 {
+    match kind {
+        .Factory => v.factory
+        .Adapter => v.adapter
+        .Output => v.output
+        .SwapChain => v.swapchain
+        .BackBufferProxy => v.proxy
+    }
+}
+
+priv fn write_vtable_slots(vtbl_va: u64, dispatch_base: u64, method_base: u64, count: u64) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..count {
+        let thunk_va = dispatch_base + (method_base + i) * DISPATCH_STRIDE
+        port_guest_mem.GuestMemSys.wr_u64(vtbl_va + i * 8, thunk_va)
+    }
+}
+
+/// Allocate and populate the shared COM vtable page on non-executable memory
+/// (`PROT_RW` during initialization, then sealed to `PROT_READ`).
+priv fn alloc_vtable_page(dispatch_base: u64) -> (ArenaChunk, VtableAddresses, bool) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = std.num.max(raw_ps, 4096u64)
+    let total_slots = FACTORY_VTABLE_LEN + ADAPTER_VTABLE_LEN + OUTPUT_VTABLE_LEN + SWAPCHAIN_VTABLE_LEN + PROXY_VTABLE_LEN
+    let needed = total_slots * 8
+    let alloc_len = try { port_bytes.align_up_u64(needed, page_sz)? } catch {
+        _ => fail .InvalidLength
+    }
+    let base = port_guest_mem.vm_alloc(0, alloc_len, port_guest_mem.PROT_RW, false)?
+    port_guest_mem.GuestMemSys.zero(base, alloc_len)
+
+    let off: u64 = 0
+    let factory = base + off
+    write_vtable_slots(factory, dispatch_base, METHOD_FACTORY_BASE, FACTORY_VTABLE_LEN)
+    off += FACTORY_VTABLE_LEN * 8
+
+    let adapter = base + off
+    write_vtable_slots(adapter, dispatch_base, METHOD_ADAPTER_BASE, ADAPTER_VTABLE_LEN)
+    off += ADAPTER_VTABLE_LEN * 8
+
+    let output = base + off
+    write_vtable_slots(output, dispatch_base, METHOD_OUTPUT_BASE, OUTPUT_VTABLE_LEN)
+    off += OUTPUT_VTABLE_LEN * 8
+
+    let swapchain = base + off
+    write_vtable_slots(swapchain, dispatch_base, METHOD_SWAPCHAIN_BASE, SWAPCHAIN_VTABLE_LEN)
+    off += SWAPCHAIN_VTABLE_LEN * 8
+
+    let proxy = base + off
+    write_vtable_slots(proxy, dispatch_base, METHOD_PROXY_BASE, PROXY_VTABLE_LEN)
+    off += PROXY_VTABLE_LEN * 8
+
+    let sealed = match (try port_guest_mem.vm_protect(base, alloc_len, port_guest_mem.PROT_READ)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    let chunk = ArenaChunk { base, len: alloc_len, used: off }
+    let addrs = VtableAddresses { factory, adapter, output, swapchain, proxy }
+    (chunk, addrs, sealed)
+}
+
+/// Allocate a fresh 16-byte COM header from `st`'s non-executable `PROT_RW` arenas.
+priv fn com_alloc_header(mut st: DxgiState) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return .None
+    }
+    let n = st.object_arenas.len()
+    if n > 0 {
+        let last = st.object_arenas[n - 1]
+        if last.used + COM_HEADER_SIZE <= last.len {
+            let va = last.base + last.used
+            st.object_arenas[n - 1].used = last.used + COM_HEADER_SIZE
+            return .Some(va)
+        }
+    }
+    let page_sz = std.num.max(port_guest_mem.page_size(), 4096u64)
+    let base = match (try port_guest_mem.vm_alloc(0, page_sz, port_guest_mem.PROT_RW, false)) {
+        .Ok(p) => p
+        .Err(_) => return .None
+    }
+    port_guest_mem.GuestMemSys.zero(base, page_sz)
+    st.object_arenas.push(ArenaChunk { base, len: page_sz, used: COM_HEADER_SIZE })
+    .Some(base)
+}
+
+/// Insert a new COM object with `ref_count == 1` and optional retained `parent_va`.
+priv fn com_alloc_object(
+    mut st: DxgiState,
+    parent_va: u64,
+    move payload: ComPayload,
+) -> Option<(ComHandle, u64)> needs { port_guest_mem.GuestMemSys } {
+    let kind = payload.kind()
+    let vtbl_va = st.vtables.for_kind(kind)
+    if vtbl_va == 0 {
+        return .None
+    }
+    let .Some(guest_va) = com_alloc_header(mut st) else { return .None }
+    let (idx, gen): (u32, u32) = match (try st.free_slots.pop()) {
+        .Ok(reuse_idx) => {
+            let i = reuse_idx.to_u64()
+            let g = st.slots[i].generation
+            st.slots[i].entry = .Some(ComEntry {
+                guest_va
+                ref_count: 1
+                parent_va
+                payload: move payload
+                private_data: []
+            })
+            (reuse_idx, g)
+        }
+        .Err(_) => {
+            let len = st.slots.len()
+            if len >= std.u32.MAX.to_u64() {
+                port_guest_mem.GuestMemSys.wr_u64(guest_va, 0)
+                port_guest_mem.GuestMemSys.wr_u64(guest_va + 8, 0)
+                return .None
+            }
+            let new_idx = len.to_u32()
+            st.slots.push(ComSlot {
+                generation: 1
+                entry: .Some(ComEntry {
+                    guest_va
+                    ref_count: 1
+                    parent_va
+                    payload: move payload
+                    private_data: []
+                })
+            })
+            (new_idx, 1u32)
+        }
+    }
+    let handle = ComHandle.from_parts(idx, gen)
+    port_guest_mem.GuestMemSys.wr_u64(guest_va, vtbl_va)
+    port_guest_mem.GuestMemSys.wr_u64(guest_va + 8, handle.to_raw())
+    st.va_to_slot.insert(guest_va, idx)
+    st.live_objects += 1
+    .Some((handle, guest_va))
+}
+
+/// Resolve a guest COM object pointer `this_va` to its validated `ComHandle`.
+/// Never dereferences an address absent from `va_to_slot`.
+pub fn DxgiState.resolve_handle(st: DxgiState, this_va: u64) -> Option<ComHandle> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || this_va == 0 {
+        return .None
+    }
+    let .Some(idx) = st.va_to_slot.lookup(this_va) else { return .None }
+    let i = idx.to_u64()
+    if i >= st.slots.len() {
+        return .None
+    }
+    let gen = st.slots[i].generation
+    if gen == 0 {
+        return .None
+    }
+    match st.slots[i].entry {
+        .Some(e) => {
+            if e.guest_va != this_va {
+                return .None
+            }
+            let handle = ComHandle.from_parts(idx, gen)
+            let hdr_raw = port_guest_mem.GuestMemSys.rd_u64(this_va + 8)
+            if hdr_raw != handle.to_raw() {
+                return .None
+            }
+            .Some(handle)
+        }
+        .None => .None
+    }
+}
+
+/// Return `true` iff `this_va` resolves to a live COM object of `kind`.
+pub fn DxgiState.is_live_kind(st: DxgiState, this_va: u64, kind: ComKind) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(this_va) else { return false }
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => e.payload.kind() == kind
+        .None => false
+    }
+}
+
+/// Temporarily take the owned `ComEntry` for a validated `ComHandle`.
+/// Callers must always restore it via `put_entry` before returning.
+priv fn com_take_entry(mut st: DxgiState, h: ComHandle) -> Option<ComEntry> {
+    if h.generation == 0 {
+        return .None
+    }
+    let i = h.index.to_u64()
+    if i >= st.slots.len() || st.slots[i].generation != h.generation {
+        return .None
+    }
+    std.mem.replace(mut st.slots[i].entry, .None)
+}
+
+priv fn com_put_entry(mut st: DxgiState, h: ComHandle, move entry: ComEntry) {
+    let i = h.index.to_u64()
+    if i < st.slots.len() {
+        st.slots[i].entry = .Some(move entry)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IUnknown
+// ---------------------------------------------------------------------------
+
+/// `IUnknown::AddRef`. Returns the new reference count (`0` for null/stale objects).
+pub fn com_add_ref(mut st: DxgiState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(this_va) else { return 0 }
+    let .Some(entry) = com_take_entry(mut st,h) else { return 0 }
+    let next = if entry.ref_count < std.u32.MAX.to_u64() {
+        entry.ref_count + 1
+    } else {
+        std.u32.MAX.to_u64()
+    }
+    entry.ref_count = next
+    com_put_entry(mut st,h, move entry)
+    next.to_u32()
+}
+
+priv fn com_remove_slot_on_zero(mut st: DxgiState, h: ComHandle) -> Option<ComEntry> needs { port_guest_mem.GuestMemSys } {
+    let i = h.index.to_u64()
+    let .Some(entry) = std.mem.replace(mut st.slots[i].entry, .None) else { return .None }
+    let _ = st.va_to_slot.remove(entry.guest_va)
+    port_guest_mem.GuestMemSys.wr_u64(entry.guest_va, 0)
+    port_guest_mem.GuestMemSys.wr_u64(entry.guest_va + 8, 0)
+    let gen = st.slots[i].generation
+    if gen > 0 && gen < std.u32.MAX {
+        st.slots[i].generation = gen + 1
+        st.free_slots.push(h.index)
+    } else {
+        st.slots[i].generation = 0
+    }
+    if st.live_objects > 0 {
+        st.live_objects -= 1
+    }
+    .Some(move entry)
+}
+
+priv fn release_private_interfaces(pd: Vec<PrivateDataEntry>, mut queue: Vec<u64>) {
+    for i in 0u64..pd.len() {
+        if pd[i].value is .Interface(iva) && iva != 0 {
+            queue.push(iva)
+        }
+    }
+}
+
+priv fn com_decrement_swapchain_proxy_count(mut st: DxgiState, sc_handle: ComHandle) {
+    let .Some(entry) = com_take_entry(mut st,sc_handle) else { return }
+    let updated = match move entry.payload {
+        .SwapChain(sc) => {
+            let next_sc = move sc
+            if next_sc.live_proxies > 0 {
+                next_sc.live_proxies -= 1
+            }
+            ComPayload.SwapChain(move next_sc)
+        }
+        other => move other
+    }
+    entry.payload = move updated
+    com_put_entry(mut st,sc_handle, move entry)
+}
+
+priv fn com_release_output_owner(mut st: DxgiState, owner_id: u64) {
+    let kept: Vec<OutputOwnership> = []
+    for i in 0u64..st.output_owners.len() {
+        let cur = st.output_owners[i]
+        if cur.owner_id != owner_id {
+            kept.push(cur)
+        }
+    }
+    st.output_owners = move kept
+}
+
+priv fn com_finalize_entry(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    move entry: ComEntry,
+    mut to_release: Vec<u64>,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if entry.parent_va != 0 {
+        to_release.push(entry.parent_va)
+    }
+    release_private_interfaces(entry.private_data, mut to_release)
+    match move entry.payload {
+        .Factory(f) => {
+            if f.window != 0 {
+                if st.mwa_map.lookup(f.window) is .Some(mwa) && mwa.owner_factory_va == entry.guest_va {
+                    let _ = st.mwa_map.remove(f.window)
+                }
+            }
+        }
+        .Adapter(_) => {}
+        .Output(o) => {
+            com_release_output_owner(mut st,o.owner_id)
+        }
+        .SwapChain(sc) => {
+            if sc.fs_target_va != 0 {
+                to_release.push(sc.fs_target_va)
+            }
+            if sc.restrict_output_va != 0 {
+                to_release.push(sc.restrict_output_va)
+            }
+            if !dev.is_destroyed() {
+                match (try dev.destroy_swapchain(sc.sc_id)) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        let _ = e.to_hresult()
+                    }
+                }
+            }
+        }
+        .BackBufferProxy(bp) => {
+            com_decrement_swapchain_proxy_count(mut st,bp.swapchain_handle)
+        }
+    }
+}
+
+priv fn com_drain_release_queue(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    mut queue: Vec<u64>,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        let target_va = queue[cursor]
+        cursor += 1
+        let .Some(h) = st.resolve_handle(target_va) else { continue }
+        let .Some(entry) = com_take_entry(mut st,h) else { continue }
+        if entry.ref_count > 1 {
+            entry.ref_count -= 1
+            com_put_entry(mut st,h, move entry)
+        } else {
+            com_put_entry(mut st,h, move entry)
+            if com_remove_slot_on_zero(mut st,h) is .Some(dead) {
+                com_finalize_entry(mut st,mut dev, move dead, mut queue)
+            }
+        }
+    }
+}
+
+/// `IUnknown::Release`. Destroys underlying swapchains and releases retained
+/// parent/private-data COM references iteratively when the count hits `0`.
+pub fn com_release(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    this_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(this_va) else { return 0 }
+    let .Some(entry) = com_take_entry(mut st,h) else { return 0 }
+    if entry.ref_count > 1 {
+        let next = entry.ref_count - 1
+        entry.ref_count = next
+        com_put_entry(mut st,h, move entry)
+        return next.to_u32()
+    }
+    com_put_entry(mut st,h, move entry)
+    let .Some(dead) = com_remove_slot_on_zero(mut st,h) else { return 0 }
+    let queue: Vec<u64> = []
+    com_finalize_entry(mut st,mut dev, move dead, mut queue)
+    com_drain_release_queue(mut st,mut dev, mut queue)
+    0
+}
+
+/// `IUnknown::QueryInterface`. Always zeroes `*ppv_va` when `ppv_va != 0`.
+pub fn com_query_interface(
+    mut st: DxgiState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0 {
+        return E_POINTER
+    }
+    if !write_guest_u64(ppv_va, 0) {
+        return E_POINTER
+    }
+    let .Some(riid) = Guid.read_guest(riid_va) else { return E_INVALIDARG }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let supported = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => e.payload.kind().supports_iid(riid)
+        .None => false
+    }
+    if !supported {
+        return E_NOINTERFACE
+    }
+    let _ = com_add_ref(mut st, this_va)
+    let _ = write_guest_u64(ppv_va, this_va)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IDXGIObject (slots 3..=6)
+// ---------------------------------------------------------------------------
+
+priv fn find_private_data_index(pd: Vec<PrivateDataEntry>, key: Guid) -> Option<u64> {
+    for i in 0u64..pd.len() {
+        if Guid.eq(pd[i].key, key) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remove_private_data_at(mut pd: Vec<PrivateDataEntry>, idx: u64) -> Option<u64> {
+    let released_va: Option<u64> = .None
+    let out: Vec<PrivateDataEntry> = Vec.with_capacity(if pd.len() > 0 { pd.len() - 1 } else { 0 })
+    let taken = std.mem.replace(mut pd, [])
+    let i: u64 = 0
+    for item in move taken {
+        if i == idx {
+            if item.value is .Interface(iva) && iva != 0 {
+                released_va = .Some(iva)
+            }
+        } else {
+            out.push(move item)
+        }
+        i += 1
+    }
+    pd = move out
+    released_va
+}
+
+/// `IDXGIObject::SetPrivateData` (slot 3).
+pub fn dxgi_object_set_private_data(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    this_va: u64,
+    name_va: u64,
+    data_size: u32,
+    data_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(key) = Guid.read_guest(name_va) else { return E_INVALIDARG }
+    let sz = data_size.to_u64()
+    if sz > 0 && (data_va == 0 || !guest_range_ok(data_va, sz)) {
+        return E_INVALIDARG
+    }
+    if sz > MAX_PRIVATE_DATA_SIZE {
+        return E_OUTOFMEMORY
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let payload_opt: Option<Vec<u8>> = if sz == 0 {
+        .None
+    } else {
+        let buf = Vec.zeroed_u8(sz)
+        match (try port_guest_mem.read_into(data_va, mut buf.view_of_mut())) {
+            .Ok(_) => .Some(move buf)
+            .Err(_) => return E_INVALIDARG
+        }
+    }
+    let .Some(entry) = com_take_entry(mut st,h) else { return E_INVALIDARG }
+    let old_iface: Option<u64> = if find_private_data_index(entry.private_data, key) is .Some(idx) {
+        remove_private_data_at(mut entry.private_data, idx)
+    } else {
+        .None
+    }
+    if move payload_opt is .Some(bytes) {
+        entry.private_data.push(PrivateDataEntry { key, value: .Bytes(move bytes) })
+    }
+    com_put_entry(mut st,h, move entry)
+    if old_iface is .Some(iva) {
+        let _ = com_release(mut st, mut dev, iva)
+    }
+    S_OK
+}
+
+/// `IDXGIObject::SetPrivateDataInterface` (slot 4).
+///
+/// Retains (`AddRef`) interfaces owned by this `DxgiState` and releases any
+/// replaced entry. Clearing with `unknown_va == 0` removes the entry and returns
+/// `S_OK`. Foreign `IUnknown*` pointers not managed by `DxgiState` return honest
+/// `E_NOTIMPL` rather than skipping `AddRef`/`Release`.
+pub fn dxgi_object_set_private_data_interface(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    this_va: u64,
+    name_va: u64,
+    unknown_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(key) = Guid.read_guest(name_va) else { return E_INVALIDARG }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    if unknown_va != 0 {
+        if st.resolve_handle(unknown_va).is_none() {
+            return E_NOTIMPL
+        }
+        let _ = com_add_ref(mut st, unknown_va)
+    }
+    let .Some(entry) = com_take_entry(mut st,h) else {
+        if unknown_va != 0 {
+            let _ = com_release(mut st, mut dev, unknown_va)
+        }
+        return E_INVALIDARG
+    }
+    let old_iface: Option<u64> = if find_private_data_index(entry.private_data, key) is .Some(idx) {
+        remove_private_data_at(mut entry.private_data, idx)
+    } else {
+        .None
+    }
+    if unknown_va != 0 {
+        entry.private_data.push(PrivateDataEntry { key, value: .Interface(unknown_va) })
+    }
+    com_put_entry(mut st,h, move entry)
+    if old_iface is .Some(iva) {
+        let _ = com_release(mut st, mut dev, iva)
+    }
+    S_OK
+}
+
+/// `IDXGIObject::GetPrivateData` (slot 5).
+///
+/// Writes the required byte count into `*data_size_va` and returns
+/// `DXGI_ERROR_MORE_DATA` when `data_va != 0` and `*data_size_va` is smaller
+/// than the stored payload. When `data_va == 0`, writes the required byte count
+/// and returns `S_OK`.
+pub fn dxgi_object_get_private_data(
+    mut st: DxgiState,
+    this_va: u64,
+    name_va: u64,
+    data_size_va: u64,
+    data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(key) = Guid.read_guest(name_va) else { return E_INVALIDARG }
+    let .Some(cap_u32) = read_guest_u32(data_size_va) else { return E_INVALIDARG }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let .Some(entry) = com_take_entry(mut st,h) else { return E_INVALIDARG }
+    let found_idx = find_private_data_index(entry.private_data, key)
+    let .Some(idx) = found_idx else {
+        com_put_entry(mut st,h, move entry)
+        return DXGI_ERROR_NOT_FOUND
+    }
+    let add_ref_va: u64 = 0
+    let hr: u32 = match entry.private_data[idx].value {
+        .Bytes(ref_bytes) => {
+            let need = ref_bytes.len()
+            let need_u32 = need.to_u32()
+            if data_va == 0 {
+                let _ = write_guest_u32(data_size_va, need_u32)
+                S_OK
+            } else if cap_u32.to_u64() < need {
+                let _ = write_guest_u32(data_size_va, need_u32)
+                DXGI_ERROR_MORE_DATA
+            } else if !guest_range_ok(data_va, need) {
+                E_INVALIDARG
+            } else {
+                match (try port_guest_mem.write_from(data_va, ref_bytes.view_of())) {
+                    .Ok(_) => {
+                        let _ = write_guest_u32(data_size_va, need_u32)
+                        S_OK
+                    }
+                    .Err(_) => E_INVALIDARG
+                }
+            }
+        }
+        .Interface(iva) => {
+            if data_va == 0 {
+                let _ = write_guest_u32(data_size_va, 8)
+                S_OK
+            } else if cap_u32 < 8 {
+                let _ = write_guest_u32(data_size_va, 8)
+                DXGI_ERROR_MORE_DATA
+            } else if !write_guest_u64(data_va, iva) {
+                E_INVALIDARG
+            } else {
+                let _ = write_guest_u32(data_size_va, 8)
+                add_ref_va = iva
+                S_OK
+            }
+        }
+    }
+    com_put_entry(mut st,h, move entry)
+    if add_ref_va != 0 {
+        let _ = com_add_ref(mut st, add_ref_va)
+    }
+    hr
+}
+
+/// `IDXGIObject::GetParent` (slot 6).
+pub fn dxgi_object_get_parent(
+    mut st: DxgiState,
+    this_va: u64,
+    riid_va: u64,
+    pp_parent_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_parent_va == 0 {
+        return E_POINTER
+    }
+    if !write_guest_u64(pp_parent_va, 0) {
+        return E_POINTER
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let parent_va = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => e.parent_va
+        .None => return E_INVALIDARG
+    }
+    if parent_va == 0 {
+        return E_NOINTERFACE
+    }
+    com_query_interface(mut st, parent_va, riid_va, pp_parent_va)
+}

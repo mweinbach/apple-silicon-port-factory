@@ -1,0 +1,399 @@
+/// `dxgi.dll` export registry registration and Win64 ABI dispatch for both DLL
+/// exports and every COM vtable slot in `[dispatch_base, dispatch_end)`.
+///
+/// Under the `x86_interp.InterpStop.HostCall` convention, arguments `0..=3`
+/// arrive in `rcx`, `rdx`, `r8`, and `r9`, while the `(5 + k)`-th argument
+/// (`index = 4 + k`, `k >= 0`) lives at `[rsp + 0x20 + k * 8]` (past the
+/// 32-byte Win64 shadow space; no return address remains at `[rsp]`). All stack
+/// reads use overflow-checked arithmetic and `port_guest_mem` (`align 1`).
+namespace win32_dxgi
+
+/// Canonical lowercase DLL module name registered in `win32_abi_core.DllRegistry`.
+pub const DXGI_DLL: str = "dxgi.dll"
+
+/// Offset from `rsp` to the 5th Win64 argument (`index == 4`) on `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+
+/// Exact `dxgi.dll` export names in canonical dispatch order (`0..DXGI_EXPORT_COUNT`).
+pub const DXGI_EXPORT_NAMES: [str; 4] = [
+    "CreateDXGIFactory"
+    "CreateDXGIFactory1"
+    "CreateDXGIFactory2"
+    "DXGIDeclareAdapterRemovalSupport"
+]
+
+/// Errors returned when registering `dxgi.dll` exports at an invalid target base.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 integer/pointer argument frame (`rcx`, `rdx`, `r8`, `r9`, plus `rsp`
+/// pointing to the 32-byte shadow area so 5th+ args live at `[rsp + 0x20 + k*8]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` from an `InterpStop.HostCall` state (`[rsp + 0x20 + k*8]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from a raw Win64 callee entry frame (`[rsp + 0x28 + k*8]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj_rsp: u64 = if rsp == 0 {
+        0
+    } else {
+        match (try port_bytes.checked_add_u64(rsp, 8)) {
+            .Ok(v) => v
+            .Err(_) => 0
+        }
+    }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj_rsp }
+}
+
+/// Read the 0-based Win64 argument (`0..3` from `rcx..r9`, `4 + k` from `[rsp + 0x20 + k*8]`).
+/// Returns `0` if `rsp == 0` or the stack address overflows `u64`.
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => a.rcx
+        1 => a.rdx
+        2 => a.r8
+        3 => a.r9
+        _ => {
+            if a.rsp == 0 {
+                return 0
+            }
+            let k = index - 4
+            let k_off = match (try port_bytes.checked_mul_u64(k, 8)) {
+                .Ok(v) => v
+                .Err(_) => return 0
+            }
+            let disp = match (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, k_off)) {
+                .Ok(v) => v
+                .Err(_) => return 0
+            }
+            let va = match (try port_bytes.checked_add_u64(a.rsp, disp)) {
+                .Ok(v) => v
+                .Err(_) => return 0
+            }
+            match read_guest_u64(va) {
+                .Some(v) => v
+                .None => 0
+            }
+        }
+    }
+}
+
+/// Read the low 32 bits of the 0-based Win64 argument (Win64 ABI ignores upper 32 bits).
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Export registration & thunk VA predicates
+// ---------------------------------------------------------------------------
+
+/// Return the synthetic dispatch thunk VA for export index `i` at `DISPATCH_BASE`.
+pub fn export_va(index: u64) -> u64 {
+    DISPATCH_BASE + (METHOD_EXPORT_BASE + index) * DISPATCH_STRIDE
+}
+
+/// Return the synthetic dispatch thunk VA for COM class `kind` vtable `slot`.
+pub fn com_slot_va(kind: ComKind, slot: u64) -> u64 {
+    DISPATCH_BASE + (kind.method_base() + slot) * DISPATCH_STRIDE
+}
+
+/// Return `true` iff `va` is a `DISPATCH_STRIDE`-aligned thunk inside the
+/// default `[DISPATCH_BASE, DISPATCH_END)` band.
+pub fn is_dxgi_va(va: u64) -> bool {
+    is_dxgi_va_at(va, DISPATCH_BASE)
+}
+
+/// Return `true` iff `va` is a `DISPATCH_STRIDE`-aligned thunk inside `st`'s
+/// configured dispatch band.
+pub fn DxgiState.is_dxgi_va(st: DxgiState, va: u64) -> bool {
+    is_dxgi_va_at(va, st.dispatch_base)
+}
+
+priv fn is_dxgi_va_at(va: u64, base: u64) -> bool {
+    let span = TOTAL_METHOD_COUNT * DISPATCH_STRIDE
+    let end = match (try port_bytes.checked_add_u64(base, span)) {
+        .Ok(e) => e
+        .Err(_) => return false
+    }
+    if va < base || va >= end {
+        return false
+    }
+    ((va - base) & (DISPATCH_STRIDE - 1)) == 0
+}
+
+/// Register all `DXGI_EXPORT_NAMES` on `dxgi.dll` in `reg` at `DISPATCH_BASE`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0u64..DXGI_EXPORT_COUNT {
+        let name = DXGI_EXPORT_NAMES[i]
+        reg.register_export(DXGI_DLL, .Name(name.clone()), .FnPtr(export_va(i)))
+    }
+}
+
+/// Register all `DXGI_EXPORT_NAMES` on `dxgi.dll` in `reg` at `base + i * stride`.
+/// Validates the entire range atomically before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0 {
+        fail .NullBase
+    }
+    if stride == 0 {
+        fail .ZeroStride
+    }
+    let span = try { port_bytes.checked_mul_u64(DXGI_EXPORT_COUNT - 1, stride)? } catch {
+        _ => fail .AddressOverflow
+    }
+    let _ = try { port_bytes.checked_add_u64(base, span)? } catch {
+        _ => fail .AddressOverflow
+    }
+    for i in 0u64..DXGI_EXPORT_COUNT {
+        let name = DXGI_EXPORT_NAMES[i]
+        reg.register_export(DXGI_DLL, .Name(name.clone()), .FnPtr(base + i * stride))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-class & top-level dispatch
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_iunknown(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    match slot {
+        0 => com_query_interface(mut st, args.rcx, args.rdx, args.r8).to_u64()
+        1 => com_add_ref(mut st, args.rcx).to_u64()
+        2 => com_release(mut st, mut dev, args.rcx).to_u64()
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+priv fn dispatch_dxgi_object(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    match slot {
+        0 | 1 | 2 => dispatch_iunknown(mut st, mut dev, slot, args)
+        3 => dxgi_object_set_private_data(mut st, mut dev, args.rcx, args.rdx, args.u32(2), args.r9).to_u64()
+        4 => dxgi_object_set_private_data_interface(mut st, mut dev, args.rcx, args.rdx, args.r8).to_u64()
+        5 => dxgi_object_get_private_data(mut st, args.rcx, args.rdx, args.r8, args.r9).to_u64()
+        6 => dxgi_object_get_parent(mut st, args.rcx, args.rdx, args.r8).to_u64()
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+priv fn dispatch_factory(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook, DxgiResourceHook } {
+    if slot < DXGI_OBJECT_VTABLE_LEN {
+        return dispatch_dxgi_object(mut st, mut dev, slot, args)
+    }
+    match slot {
+        7 => factory_enum_adapters(mut st, args.rcx, args.u32(1), args.r8).to_u64()
+        8 => factory_make_window_association(mut st, args.rcx, args.rdx, args.u32(2)).to_u64()
+        9 => factory_get_window_association(st, args.rcx, args.rdx).to_u64()
+        10 => swapchain_create_legacy(mut st, mut dev, args.rcx, args.rdx, args.r8, args.r9).to_u64()
+        11 => factory_create_software_adapter(st, args.rcx, args.r8).to_u64()
+        12 => factory_enum_adapters(mut st, args.rcx, args.u32(1), args.r8).to_u64()
+        13 => factory_is_current(st, args.rcx).to_u64()
+        14 => factory_is_windowed_stereo_enabled().to_u64()
+        15 => swapchain_create_for_hwnd(
+            mut st, mut dev,
+            args.rcx, args.rdx, args.r8, args.r9,
+            args.arg(4), args.arg(5), args.arg(6),
+        ).to_u64()
+        16 => factory_create_swap_chain_for_core_window(st, args.rcx, args.arg(5)).to_u64()
+        17 => factory_get_shared_resource_adapter_luid(st, args.rcx, args.r8).to_u64()
+        18 => factory_register_event_not_impl(st, args.rcx, args.r9).to_u64()
+        19 => factory_register_event_not_impl(st, args.rcx, args.r8).to_u64()
+        20 => 0
+        21 => factory_register_event_not_impl(st, args.rcx, args.r9).to_u64()
+        22 => factory_register_event_not_impl(st, args.rcx, args.r8).to_u64()
+        23 => 0
+        24 => factory_create_swap_chain_for_composition(st, args.rcx, args.arg(4)).to_u64()
+        25 => factory_get_creation_flags(st, args.rcx).to_u64()
+        26 => factory_enum_adapter_by_luid(mut st, args.rcx, args.rdx, args.r8, args.r9).to_u64()
+        27 => factory_enum_warp_adapter(st, args.rcx, args.rdx, args.r8).to_u64()
+        28 => factory_check_feature_support(st, args.rcx, args.u32(1), args.r8, args.u32(3)).to_u64()
+        29 => factory_enum_adapter_by_gpu_preference(
+            mut st, args.rcx, args.u32(1), args.u32(2), args.r9, args.arg(4),
+        ).to_u64()
+        30 => factory_register_event_not_impl(st, args.rcx, args.r8).to_u64()
+        31 => factory_unregister_adapters_changed_event(st, args.rcx).to_u64()
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+priv fn dispatch_adapter(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if slot < DXGI_OBJECT_VTABLE_LEN {
+        return dispatch_dxgi_object(mut st, mut dev, slot, args)
+    }
+    match slot {
+        7 => adapter_enum_outputs(mut st, args.rcx, args.u32(1), args.r8).to_u64()
+        8 => adapter_get_desc(st, args.rcx, args.rdx).to_u64()
+        9 => adapter_check_interface_support(st, args.rcx, args.rdx, args.r8).to_u64()
+        10 => adapter_get_desc1(st, args.rcx, args.rdx).to_u64()
+        11 => adapter_get_desc2(st, args.rcx, args.rdx).to_u64()
+        12 => adapter_register_event_not_impl(st, args.rcx, args.r8).to_u64()
+        13 => 0
+        14 => adapter_query_video_memory_info(st, dev, args.rcx, args.u32(1), args.u32(2), args.r9).to_u64()
+        15 => adapter_set_video_memory_reservation(mut st, args.rcx, args.u32(1), args.u32(2), args.r9).to_u64()
+        16 => adapter_register_event_not_impl(st, args.rcx, args.r8).to_u64()
+        17 => 0
+        18 => adapter_get_desc3(st, args.rcx, args.rdx).to_u64()
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+priv fn dispatch_output(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if slot < DXGI_OBJECT_VTABLE_LEN {
+        return dispatch_dxgi_object(mut st, mut dev, slot, args)
+    }
+    match slot {
+        7 => output_get_desc(st, args.rcx, args.rdx).to_u64()
+        8 => output_get_display_mode_list(st, args.rcx, args.u32(1), args.r9, args.arg(4)).to_u64()
+        9 => output_find_closest_matching_mode(st, args.rcx, args.rdx, args.r8, args.r9).to_u64()
+        10 => output_wait_for_vblank(st, args.rcx).to_u64()
+        11 => output_take_ownership(mut st, args.rcx, args.rdx, args.u32(2)).to_u64()
+        12 => {
+            output_release_ownership(mut st, args.rcx)
+            0
+        }
+        13 | 14 | 15 | 16 | 17 | 21 => output_not_impl(st, args.rcx).to_u64()
+        18 => output_get_frame_statistics(st, args.rcx, args.rdx).to_u64()
+        19 => output_get_display_mode_list1(st, args.rcx, args.u32(1), args.r9, args.arg(4)).to_u64()
+        20 => output_find_closest_matching_mode1(st, args.rcx, args.rdx, args.r8, args.r9).to_u64()
+        22 => output_duplicate_not_impl(st, args.rcx, args.r8).to_u64()
+        23 => output_supports_overlays().to_u64()
+        24 => output_check_zero_flags(st, args.rcx, args.r9).to_u64()
+        25 => output_check_zero_flags(st, args.rcx, args.arg(4)).to_u64()
+        26 => output_duplicate_not_impl(st, args.rcx, args.arg(5)).to_u64()
+        27 => output_get_desc1(st, args.rcx, args.rdx).to_u64()
+        28 => output_check_zero_flags(st, args.rcx, args.rdx).to_u64()
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+priv fn dispatch_swapchain(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook, DxgiResourceHook } {
+    if slot < DXGI_OBJECT_VTABLE_LEN {
+        return dispatch_dxgi_object(mut st, mut dev, slot, args)
+    }
+    match slot {
+        7 => swapchain_get_device(st, args.rcx, args.r8).to_u64()
+        8 => swapchain_present(mut st, mut dev, args.rcx, args.u32(1), args.u32(2)).to_u64()
+        9 => swapchain_get_buffer(mut st, dev, args.rcx, args.u32(1), args.r8, args.r9).to_u64()
+        10 => swapchain_set_fullscreen_state(mut st, mut dev, args.rcx, args.u32(1), args.r8).to_u64()
+        11 => swapchain_get_fullscreen_state(mut st, args.rcx, args.rdx, args.r8).to_u64()
+        12 => swapchain_get_desc(st, args.rcx, args.rdx).to_u64()
+        13 => swapchain_resize_buffers(
+            mut st, mut dev,
+            args.rcx, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.u32(5),
+        ).to_u64()
+        14 => swapchain_resize_target(mut st, args.rcx, args.rdx).to_u64()
+        15 => swapchain_get_containing_output(mut st, args.rcx, args.rdx).to_u64()
+        16 => swapchain_get_frame_statistics(st, args.rcx, args.rdx).to_u64()
+        17 => swapchain_get_last_present_count(st, args.rcx, args.rdx).to_u64()
+        18 => swapchain_get_desc1(st, args.rcx, args.rdx).to_u64()
+        19 => swapchain_get_fullscreen_desc(st, args.rcx, args.rdx).to_u64()
+        20 => swapchain_get_hwnd(st, args.rcx, args.rdx).to_u64()
+        21 => swapchain_get_core_window(st, args.rcx, args.r8).to_u64()
+        22 => swapchain_present1(mut st, mut dev, args.rcx, args.u32(1), args.u32(2), args.r9).to_u64()
+        23 => swapchain_is_temporary_mono_supported().to_u64()
+        24 => swapchain_get_restrict_to_output(mut st, args.rcx, args.rdx).to_u64()
+        25 => swapchain_set_background_color(mut st, args.rcx, args.rdx).to_u64()
+        26 => swapchain_get_background_color(st, args.rcx, args.rdx).to_u64()
+        27 => swapchain_set_rotation(mut st, args.rcx, args.u32(1)).to_u64()
+        28 => swapchain_get_rotation(st, args.rcx, args.rdx).to_u64()
+        29 => swapchain_set_source_size(mut st, args.rcx, args.u32(1), args.u32(2)).to_u64()
+        30 => swapchain_get_source_size(st, args.rcx, args.rdx, args.r8).to_u64()
+        31 => swapchain_set_max_frame_latency(mut st, args.rcx, args.u32(1)).to_u64()
+        32 => swapchain_get_max_frame_latency(st, args.rcx, args.rdx).to_u64()
+        33 => swapchain_get_frame_latency_waitable_object()
+        34 => swapchain_set_matrix_transform(mut st, args.rcx, args.rdx).to_u64()
+        35 => swapchain_get_matrix_transform(st, args.rcx, args.rdx).to_u64()
+        36 => swapchain_get_current_back_buffer_index(st, dev, args.rcx).to_u64()
+        37 => swapchain_check_color_space_support(st, args.rcx, args.u32(1), args.r8).to_u64()
+        38 => swapchain_set_color_space1(mut st, mut dev, args.rcx, args.u32(1)).to_u64()
+        39 => swapchain_resize_buffers1(
+            mut st, mut dev,
+            args.rcx, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.u32(5), args.arg(6),
+        ).to_u64()
+        40 => swapchain_set_hdr_metadata(st, args.rcx, args.u32(1), args.u32(2), args.r9).to_u64()
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+/// Dispatch a synthetic `dxgi.dll` export or COM vtable thunk `va` using `args`.
+/// Returns `.None` when `va` does not lie on an aligned slot in `st`'s dispatch band.
+pub fn dispatch_va(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook, DxgiResourceHook } {
+    if !st.is_dxgi_va(va) {
+        return .None
+    }
+    let method_id = (va - st.dispatch_base) / DISPATCH_STRIDE
+    if method_id < METHOD_FACTORY_BASE {
+        let ret: u32 = match method_id {
+            0 => create_dxgi_factory(mut st, args.rcx, args.rdx)
+            1 => create_dxgi_factory1(mut st, args.rcx, args.rdx)
+            2 => create_dxgi_factory2(mut st, args.u32(0), args.rdx, args.r8)
+            3 => dxgi_declare_adapter_removal_support(mut st)
+            _ => E_NOTIMPL
+        }
+        return .Some(ret.to_u64())
+    }
+    if method_id < METHOD_ADAPTER_BASE {
+        return .Some(dispatch_factory(mut st, mut dev, method_id - METHOD_FACTORY_BASE, args))
+    }
+    if method_id < METHOD_OUTPUT_BASE {
+        return .Some(dispatch_adapter(mut st, mut dev, method_id - METHOD_ADAPTER_BASE, args))
+    }
+    if method_id < METHOD_SWAPCHAIN_BASE {
+        return .Some(dispatch_output(mut st, mut dev, method_id - METHOD_OUTPUT_BASE, args))
+    }
+    if method_id < METHOD_PROXY_BASE {
+        return .Some(dispatch_swapchain(mut st, mut dev, method_id - METHOD_SWAPCHAIN_BASE, args))
+    }
+    .Some(dispatch_iunknown(mut st, mut dev, method_id - METHOD_PROXY_BASE, args))
+}

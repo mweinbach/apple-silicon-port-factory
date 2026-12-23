@@ -1,0 +1,476 @@
+/// Public API root for `win32_dxgi`: package contract version, host hook
+/// services (`DxgiSurfaceHook`, `DxgiResourceHook`), adapter/output metadata,
+/// and the instance-owned `DxgiState` runtime container.
+///
+/// Zero process-global or TLS slots are claimed from `port_guest_mem`.
+namespace win32_dxgi
+
+/// Package contract version for `win32_dxgi`.
+pub const ABI_VERSION: u32 = 1
+
+/// Default PCI vendor ID reported to guests (Apple Inc.).
+pub const VENDOR_APPLE: u32 = 0x106B
+/// Default non-zero subsystem identifier.
+pub const SUBSYS_APPLE: u32 = 0x106B_0001
+/// Default non-zero hardware revision.
+pub const REVISION_APPLE: u32 = 1
+/// Packed WDDM 3.2 UMD driver version (`32.0.15.4000`) for `CheckInterfaceSupport`.
+pub const DEFAULT_UMD_DRIVER_VERSION: u64 = (32u64 << 48) | (15u64 << 16) | 4000u64
+
+// ---------------------------------------------------------------------------
+// Decoupling services (default headless / standalone layers)
+// ---------------------------------------------------------------------------
+
+/// Optional host windowing hook for resolving `HWND` client dimensions and
+/// performing fullscreen transitions without importing window-system crates.
+pub service DxgiSurfaceHook default DxgiSurfaceHook.Headless {
+    /// Return `(width, height)` in pixels for `hwnd`, or `(0, 0)` if headless/unknown.
+    fn window_size(hwnd: u64) -> (u32, u32)
+    /// Attempt to switch `hwnd` into or out of fullscreen mode; returns `true` iff applied.
+    fn set_fullscreen(hwnd: u64, fullscreen: bool) -> bool
+}
+
+/// Default headless surface hook (`(0, 0)` window size, fullscreen transitions declined).
+pub layer DxgiSurfaceHook.Headless: DxgiSurfaceHook {
+    fn window_size(_hwnd: u64) -> (u32, u32) { (0, 0) }
+    fn set_fullscreen(_hwnd: u64, _fullscreen: bool) -> bool { false }
+}
+
+/// Optional host hook bridging swapchain back buffers and command-queue/device
+/// COM pointers to an owning D3D12/D3D11 COM shim.
+pub service DxgiResourceHook default DxgiResourceHook.Standalone {
+    /// Wrap swapchain back buffer `(swapchain_id, index, res_id)` as a guest COM
+    /// pointer (returning `0` to fall back to a standalone `IUnknown` proxy).
+    fn wrap_back_buffer(swapchain_id: u64, index: u32, res_id: u64) -> u64
+    /// Return `true` iff `queue_va` is a valid device or direct command queue.
+    fn resolve_queue_device(queue_va: u64) -> bool
+}
+
+/// Default standalone resource hook (accepts any non-null `queue_va`; uses `BackBufferProxy`).
+pub layer DxgiResourceHook.Standalone: DxgiResourceHook {
+    fn wrap_back_buffer(_swapchain_id: u64, _index: u32, _res_id: u64) -> u64 { 0 }
+    fn resolve_queue_device(queue_va: u64) -> bool { queue_va != 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Adapter, output & display-mode descriptors
+// ---------------------------------------------------------------------------
+
+/// One advertised display mode (independent of `DXGI_FORMAT`, 24 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct DisplayMode {
+    pub width: u32 = 1920
+    pub height: u32 = 1080
+    pub refresh_num: u32 = 60
+    pub refresh_den: u32 = 1
+    pub scanline_ordering: u32 = DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE
+    pub scaling: u32 = DXGI_MODE_SCALING_UNSPECIFIED
+}
+
+/// Metadata for one logical DXGI output exposed by an adapter.
+@derive(Show)
+pub struct OutputInfo {
+    pub device_name: str
+    pub desktop_rect: d3d12_types.Rect
+    pub attached_to_desktop: bool
+    pub rotation: u32
+    pub monitor: u64
+    pub bits_per_color: u32
+    pub color_space: u32
+    pub red_primary: [f32; 2]
+    pub green_primary: [f32; 2]
+    pub blue_primary: [f32; 2]
+    pub white_point: [f32; 2]
+    pub min_luminance: f32
+    pub max_luminance: f32
+    pub max_full_frame_luminance: f32
+    pub modes: Vec<DisplayMode>
+}
+
+/// Return a standard primary SDR output (`\\.\DISPLAY1`, `1920x1080` @ 60 Hz).
+pub fn OutputInfo.default_primary() -> OutputInfo {
+    OutputInfo {
+        device_name: r"\\.\DISPLAY1"
+        desktop_rect: d3d12_types.Rect { left: 0, top: 0, right: 1920, bottom: 1080 }
+        attached_to_desktop: true
+        rotation: DXGI_MODE_ROTATION_IDENTITY
+        monitor: 1
+        bits_per_color: 8
+        color_space: DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        red_primary: [0.64, 0.33]
+        green_primary: [0.30, 0.60]
+        blue_primary: [0.15, 0.06]
+        white_point: [0.3127, 0.3290]
+        min_luminance: 0.5
+        max_luminance: 270.0
+        max_full_frame_luminance: 270.0
+        modes: [
+            DisplayMode { width: 1280, height: 720, refresh_num: 60, refresh_den: 1 },
+            DisplayMode { width: 1920, height: 1080, refresh_num: 60, refresh_den: 1 },
+            DisplayMode { width: 2560, height: 1440, refresh_num: 60, refresh_den: 1 },
+            DisplayMode { width: 3840, height: 2160, refresh_num: 60, refresh_den: 1 },
+        ]
+    }
+}
+
+/// Native width and height (clamped to `>= 1`) of `o`.
+pub fn OutputInfo.native_size(o: OutputInfo) -> (u32, u32) {
+    let w_i = o.desktop_rect.right.to_i64() - o.desktop_rect.left.to_i64()
+    let h_i = o.desktop_rect.bottom.to_i64() - o.desktop_rect.top.to_i64()
+    let w = if w_i > 0 { std.num.min(w_i, std.u32.MAX.to_i64()).to_u32() } else { 1920u32 }
+    let h = if h_i > 0 { std.num.min(h_i, std.u32.MAX.to_i64()).to_u32() } else { 1080u32 }
+    (w, h)
+}
+
+/// Nominal refresh rate in Hz (`>= 1`) of `o`.
+pub fn OutputInfo.refresh_hz(o: OutputInfo) -> u32 {
+    if !o.modes.is_empty() {
+        let m = o.modes[0]
+        if m.refresh_den > 0 && m.refresh_num >= m.refresh_den {
+            return m.refresh_num / m.refresh_den
+        }
+    }
+    60
+}
+
+/// Metadata for the single adapter exposed by `DxgiState`.
+@derive(Show)
+pub struct AdapterInfo {
+    pub description: str
+    pub vendor_id: u32
+    pub device_id: u32
+    pub sub_sys_id: u32
+    pub revision: u32
+    pub dedicated_video_memory: u64
+    pub dedicated_system_memory: u64
+    pub shared_system_memory: u64
+    pub adapter_luid: u64
+    pub flags: u32
+    pub flags3: u32
+    pub graphics_preemption: u32
+    pub compute_preemption: u32
+    pub driver_version: u64
+    pub unified_memory: bool
+    pub allow_tearing: bool
+    pub current_usage: u64
+    pub present: bool
+    pub outputs: Vec<OutputInfo>
+}
+
+/// Construct a deterministic mock `AdapterInfo` for headless tests.
+pub fn AdapterInfo.default_headless() -> AdapterInfo {
+    AdapterInfo {
+        description: "Apple Silicon Display Adapter"
+        vendor_id: VENDOR_APPLE
+        device_id: 1
+        sub_sys_id: SUBSYS_APPLE
+        revision: REVISION_APPLE
+        dedicated_video_memory: metal_core.device.MIN_REPORTED_VRAM
+        dedicated_system_memory: 0
+        shared_system_memory: 8u64 << 30
+        adapter_luid: 1
+        flags: DXGI_ADAPTER_FLAG_NONE
+        flags3: DXGI_ADAPTER_FLAG3_NONE
+        graphics_preemption: DXGI_GRAPHICS_PREEMPTION_PRIMITIVE_BOUNDARY
+        compute_preemption: DXGI_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY
+        driver_version: DEFAULT_UMD_DRIVER_VERSION
+        unified_memory: true
+        allow_tearing: true
+        current_usage: 64u64 << 20
+        present: true
+        outputs: [OutputInfo.default_primary()]
+    }
+}
+
+/// Populate `AdapterInfo` from a live `d3d12_resources.D3d12Device`.
+pub fn AdapterInfo.from_device(
+    dev: d3d12_resources.D3d12Device,
+) -> AdapterInfo needs { port_metal4.Metal4Ffi } fails { d3d12_resources.D3d12Error } {
+    AdapterInfo.from_device_with_vram_mb(dev, .None)?
+}
+
+/// Populate `AdapterInfo` from a live `d3d12_resources.D3d12Device`, optionally
+/// overriding the reported dedicated VRAM budget in MiB.
+pub fn AdapterInfo.from_device_with_vram_mb(
+    dev: d3d12_resources.D3d12Device,
+    override_mb: Option<u64>,
+) -> AdapterInfo needs { port_metal4.Metal4Ffi } fails { d3d12_resources.D3d12Error } {
+    let c = dev.core()?
+    let vram = c.reported_vram_with_override(override_mb, false)
+    let phys = metal_core.device.physical_memory()
+    let shared = if phys > vram { phys - vram } else { 0 }
+    let usage = metal_core.device.process_phys_footprint()
+    let dev_id = dev.pci_device_id()?
+    let luid = if c.registry_id == 0 { 1u64 } else { c.registry_id }
+    AdapterInfo {
+        description: c.name.clone()
+        vendor_id: VENDOR_APPLE
+        device_id: dev_id
+        sub_sys_id: SUBSYS_APPLE
+        revision: REVISION_APPLE
+        dedicated_video_memory: vram
+        dedicated_system_memory: 0
+        shared_system_memory: shared
+        adapter_luid: luid
+        flags: DXGI_ADAPTER_FLAG_NONE
+        flags3: DXGI_ADAPTER_FLAG3_NONE
+        graphics_preemption: DXGI_GRAPHICS_PREEMPTION_PRIMITIVE_BOUNDARY
+        compute_preemption: DXGI_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY
+        driver_version: DEFAULT_UMD_DRIVER_VERSION
+        unified_memory: c.unified_memory
+        allow_tearing: true
+        current_usage: usage
+        present: true
+        outputs: [OutputInfo.default_primary()]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal association & ownership records
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct MwaEntry {
+    pub owner_factory_va: u64
+    pub flags: u32
+}
+
+@derive(Copy, Eq)
+pub struct OutputOwnership {
+    pub output_index: u32
+    pub owner_id: u64
+    pub device_va: u64
+    pub exclusive: bool
+}
+
+// ---------------------------------------------------------------------------
+// DxgiState
+// ---------------------------------------------------------------------------
+
+/// Instance-owned DXGI 1.0-1.6 runtime state (COM table, W^X arenas, window
+/// associations, output ownership, memory reservations, and optional owned
+/// `D3d12Device`). Call `destroy` or `destroy_with_device` when done.
+pub struct DxgiState {
+    pub dispatch_base: u64
+    pub vtables: VtableAddresses
+    pub vtbl_sealed: bool
+    pub adapter: AdapterInfo
+    pub adapter_removal_declared: bool
+    pub local_reservation: u64
+    pub non_local_reservation: u64
+    pub global_presents: u32
+    pub last_present_refresh: u32
+    pub next_owner_id: u64
+    pub live_objects: u64
+    pub destroyed: bool
+    pub vtbl_page: Option<ArenaChunk>
+    pub object_arenas: Vec<ArenaChunk>
+    pub slots: Vec<ComSlot>
+    pub free_slots: Vec<u32>
+    pub va_to_slot: Map<u64, u32>
+    pub mwa_map: Map<u64, MwaEntry>
+    pub output_owners: Vec<OutputOwnership>
+    pub owned_device: Option<d3d12_resources.D3d12Device>
+}
+
+/// Create a `DxgiState` using the default `DISPATCH_BASE`.
+pub fn DxgiState.new(
+    move adapter: AdapterInfo,
+) -> DxgiState needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    DxgiState.new_at(DISPATCH_BASE, move adapter)?
+}
+
+/// Create a `DxgiState` using a caller-supplied `dispatch_base`.
+pub fn DxgiState.new_at(
+    dispatch_base: u64,
+    move adapter: AdapterInfo,
+) -> DxgiState needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if dispatch_base == 0 {
+        fail .NullAddress
+    }
+    let span = TOTAL_METHOD_COUNT * DISPATCH_STRIDE
+    let _ = try { port_bytes.checked_add_u64(dispatch_base, span)? } catch {
+        _ => fail .InvalidArgument
+    }
+    let (vtbl_chunk, vtables, vtbl_sealed) = alloc_vtable_page(dispatch_base)?
+    DxgiState {
+        dispatch_base
+        vtables
+        vtbl_sealed
+        adapter: move adapter
+        adapter_removal_declared: false
+        local_reservation: 0
+        non_local_reservation: 0
+        global_presents: 0
+        last_present_refresh: 0
+        next_owner_id: 1
+        live_objects: 0
+        destroyed: false
+        vtbl_page: .Some(vtbl_chunk)
+        object_arenas: []
+        slots: []
+        free_slots: []
+        va_to_slot: Map.new()
+        mwa_map: Map.new()
+        output_owners: []
+        owned_device: .None
+    }
+}
+
+/// Create a `DxgiState` that takes ownership of `dev` (destroyed by `DxgiState.destroy`).
+pub fn DxgiState.new_owned(
+    move dev: d3d12_resources.D3d12Device,
+    move adapter: AdapterInfo,
+) -> DxgiState needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let st = DxgiState.new(move adapter)?
+    st.owned_device = .Some(move dev)
+    st
+}
+
+/// Attach an owned `D3d12Device` to `st`, destroying any previously owned device.
+pub fn DxgiState.set_owned_device(
+    mut st: DxgiState,
+    move dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if std.mem.replace(mut st.owned_device, .Some(move dev)) is .Some(prev) {
+        prev.destroy()
+    }
+}
+
+/// Remove and return the owned `D3d12Device` (if any).
+pub fn DxgiState.take_owned_device(mut st: DxgiState) -> Option<d3d12_resources.D3d12Device> {
+    std.mem.replace(mut st.owned_device, .None)
+}
+
+/// Return the raw `d3d12_resources.ResourceId` behind a standalone `BackBufferProxy`.
+pub fn DxgiState.back_buffer_resource_id(st: DxgiState, proxy_va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(proxy_va) else { return .None }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .BackBufferProxy(bp) => .Some(bp.resource_id)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+/// Return the raw `d3d12_resources.SwapchainId` behind a live `IDXGISwapChain*`.
+pub fn DxgiState.swapchain_id(st: DxgiState, sc_va: u64) -> Option<d3d12_resources.SwapchainId> needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(sc_va) else { return .None }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .SwapChain(sc) => .Some(sc.sc_id)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+/// Return the active `DXGI_MWA_*` flags associated with `hwnd` (`0` if none).
+pub fn DxgiState.window_mwa_flags(st: DxgiState, hwnd: u64) -> u32 {
+    if hwnd == 0 {
+        return 0
+    }
+    match st.mwa_map.lookup(hwnd) {
+        .Some(e) => e.flags
+        .None => 0
+    }
+}
+
+/// Return `true` iff `Alt+Enter` fullscreen toggling is permitted for `hwnd`.
+pub fn DxgiState.alt_enter_allowed(st: DxgiState, hwnd: u64) -> bool {
+    (st.window_mwa_flags(hwnd) & (DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER)) == 0
+}
+
+/// Return the current reference count of a live COM object (`0` if null/stale).
+pub fn DxgiState.ref_count(st: DxgiState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(this_va) else { return 0 }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => e.ref_count
+        .None => 0
+    }
+}
+
+priv fn DxgiState.drain_live_swapchains_on(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if dev.is_destroyed() {
+        return
+    }
+    for slot in mut st.slots {
+        if std.mem.replace(mut slot.entry, .None) is .Some(entry) {
+            if entry.payload is .SwapChain(sc) {
+                match (try dev.destroy_swapchain(sc.sc_id)) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        let _ = e.to_hresult()
+                    }
+                }
+            }
+            slot.entry = .Some(move entry)
+        }
+    }
+}
+
+priv fn free_arena_chunk(chunk: ArenaChunk) needs { port_guest_mem.GuestMemSys } {
+    if chunk.base != 0 && chunk.len != 0 {
+        match (try port_guest_mem.vm_free(chunk.base, chunk.len)) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let _ = e
+            }
+        }
+    }
+}
+
+/// Destroy all remaining swapchains on the caller-supplied `dev`, then free all
+/// COM arenas, the vtable page, and any owned `D3d12Device`. Idempotent.
+pub fn DxgiState.destroy_with_device(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return
+    }
+    st.drain_live_swapchains_on(mut dev)
+    st.destroy()
+}
+
+/// Free all COM object arenas, the shared vtable page, and any owned `D3d12Device`
+/// (including any live swapchains created on it). Safe to call multiple times.
+pub fn DxgiState.destroy(
+    mut st: DxgiState,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return
+    }
+    st.destroyed = true
+
+    if std.mem.replace(mut st.owned_device, .None) is .Some(owned) {
+        st.drain_live_swapchains_on(mut owned)
+        owned.destroy()
+    }
+
+    let empty_slots: Vec<ComSlot> = []
+    st.slots = move empty_slots
+    let empty_free: Vec<u32> = []
+    st.free_slots = move empty_free
+    let empty_va: Map<u64, u32> = Map.new()
+    st.va_to_slot = move empty_va
+    let empty_mwa: Map<u64, MwaEntry> = Map.new()
+    st.mwa_map = move empty_mwa
+    let empty_owners: Vec<OutputOwnership> = []
+    st.output_owners = move empty_owners
+    st.live_objects = 0
+
+    let arenas = std.mem.replace(mut st.object_arenas, [])
+    for i in 0u64..arenas.len() {
+        free_arena_chunk(arenas[i])
+    }
+    if std.mem.replace(mut st.vtbl_page, .None) is .Some(vp) {
+        free_arena_chunk(vp)
+    }
+    st.vtables = VtableAddresses {}
+    st.vtbl_sealed = false
+}
