@@ -558,6 +558,7 @@ priv linear struct RunnerHandle {
     nt: std.sync.Shared<std.sync.Mutex<Option<win32_ntdll.NtdllState>>>
     k32: std.sync.Shared<std.sync.Mutex<Option<win32_kernel32.Kernel32State>>>
     crt: std.sync.Shared<std.sync.Mutex<Option<win32_crt.CrtState>>>
+    crt_files: std.sync.Shared<std.sync.Mutex<CrtFileTable>>
     winmm: std.sync.Shared<std.sync.Mutex<Option<win32_winmm.WinmmState>>>
     uga: std.sync.Shared<std.sync.Mutex<Option<win32_user_gdi_advapi.UserGdiAdvapiState>>>
     ws2: std.sync.Shared<std.sync.Mutex<Option<win32_ws2.Ws2State>>>
@@ -575,6 +576,7 @@ priv fn RunnerHandle.share(h: RunnerHandle) -> RunnerHandle {
         nt: std.sync.Shared.share(h.nt)
         k32: std.sync.Shared.share(h.k32)
         crt: std.sync.Shared.share(h.crt)
+        crt_files: std.sync.Shared.share(h.crt_files)
         winmm: std.sync.Shared.share(h.winmm)
         uga: std.sync.Shared.share(h.uga)
         ws2: std.sync.Shared.share(h.ws2)
@@ -589,7 +591,7 @@ priv fn RunnerHandle.share(h: RunnerHandle) -> RunnerHandle {
 }
 
 priv fn RunnerHandle.close(move h: RunnerHandle) {
-    let RunnerHandle { nt, k32, crt, winmm, uga, ws2, reg_state, com, ext, jit_engine, mapper, meta, spawn_tx } = h
+    let RunnerHandle { nt, k32, crt, crt_files, winmm, uga, ws2, reg_state, com, ext, jit_engine, mapper, meta, spawn_tx } = h
     std.sync.Sink.release(move spawn_tx)
     std.sync.Shared.release_mutex(move jit_engine)
     std.sync.Shared.release_mutex(move ws2)
@@ -598,6 +600,7 @@ priv fn RunnerHandle.close(move h: RunnerHandle) {
     std.sync.Shared.release_mutex(move reg_state)
     std.sync.Shared.release_mutex(move uga)
     std.sync.Shared.release_mutex(move winmm)
+    std.sync.Shared.release_mutex(move crt_files)
     std.sync.Shared.release_mutex(move crt)
     std.sync.Shared.release_mutex(move k32)
     std.sync.Shared.release_mutex(move nt)
@@ -638,6 +641,8 @@ priv fn destroy_runner_state(
     }
     // 1b. Extended 25 packages (idempotent, only lazily created states are destroyed).
     destroy_ext_states(h.ext)
+    // 1c. Unmap VFS-backed CRT `_iobuf` slabs and scratch pages before `nt.destroy()`.
+    destroy_crt_files(h)
     // 2. ComShell, Registry, UserGdiAdvapi, Winmm, CRT, Kernel32.
     std.sync.Shared.with_mutex(h.com) { mut slot =>
         if std.mem.take(mut slot) is .Some(st) {
@@ -2477,6 +2482,9 @@ priv fn dispatch_crt_call(
     if id == win32_crt.EXP_PUTCHAR {
         return .Continue { rax: win32_crt.crt_putchar(args.i32(0u64)).cast_unsigned().to_u64() }
     }
+    if try_dispatch_crt_fs(h, id, args) is .Some(rax_val) {
+        return .Continue { rax: rax_val }
+    }
 
     let .Some(crt) = take_slot_mt(h, SLOT_CRT, h.crt) else {
         let name = win32_crt.export_name_by_id(id) ?? "#$id"
@@ -3942,6 +3950,7 @@ pub fn run_config(
         nt: std.sync.Shared.new_mutex(.Some(move nt_state))
         k32: std.sync.Shared.new_mutex(.Some(move k32_state))
         crt: std.sync.Shared.new_mutex(std.mem.take(mut crt_opt))
+        crt_files: std.sync.Shared.new_mutex(new_crt_file_table())
         winmm: std.sync.Shared.new_mutex(.Some(move winmm_state))
         uga: std.sync.Shared.new_mutex(.Some(move uga_state))
         ws2: std.sync.Shared.new_mutex(.Some(move ws2_state))

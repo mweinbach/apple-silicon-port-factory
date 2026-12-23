@@ -1822,6 +1822,22 @@ pub fn crt_sys_nerr(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemS
     state.sys_nerr_va
 }
 
+/// UCRT/MSVCRT `__sys_errlist()`. Returns a pointer to the 43-entry `char*` table
+/// backed by `crt_strerror` strings inside `state`'s guest arena.
+pub fn crt_sys_errlist(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0 }
+    if state.sys_errlist_va == 0 {
+        let count: u64 = 43
+        let .Some(arr) = arena_alloc(mut state, count * 8, 8) else { return 0 }
+        for i in 0u64..count {
+            let s_va = crt_strerror(mut state, i.to_i32())
+            let _ = guest_write_u64(arr + i * 8, s_va)
+        }
+        state.sys_errlist_va = arr
+    }
+    state.sys_errlist_va
+}
+
 pub fn crt_wcspbrk(s: u64, accept: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     if s == 0 || accept == 0 { return 0 }
     let i: u64 = 0

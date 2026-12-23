@@ -739,12 +739,29 @@ priv fn parse_dec_u64(fmt: [u8], start: u64) -> (u64, u64) {
     (val, i)
 }
 
+/// Character-width convention for `format_printf_mode` (`Narrow` vs `Wide` `wprintf`).
+@repr(u8)
+@derive(Copy, Eq, Show)
+priv enum PrintfCharMode {
+    Narrow
+    Wide
+}
+
 /// Format `fmt` with sequential arguments from `args`.
 /// Returns `.Err(EINVAL)` if `%n` is encountered (never writes to guest memory).
 pub fn format_printf(
     fmt: [u8],
     mut args: PrintfArgs,
     options: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys } {
+    format_printf_mode(fmt, mut args, options, .Narrow)
+}
+
+priv fn format_printf_mode(
+    fmt: [u8],
+    mut args: PrintfArgs,
+    options: u64,
+    mode: PrintfCharMode,
 ) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys } {
     let out = std.bytes.Bytes.with_capacity(std.num.min(fmt.len(), MAX_FMT_OUTPUT_BYTES) + 16)
     let n = fmt.len()
@@ -895,7 +912,20 @@ pub fn format_printf(
             format_pointer(mut out, args.next_u64(), spec)
         } else if conv == 'c' || conv == 'C' {
             let raw = args.next_u64()
-            let wide = conv == 'C' || spec.len_mod == LEN_L
+            let wide = match mode {
+                .Narrow => (conv == 'C' && spec.len_mod != LEN_H) || spec.len_mod == LEN_L
+                .Wide => {
+                    if spec.len_mod == LEN_L {
+                        true
+                    } else if spec.len_mod == LEN_H {
+                        false
+                    } else if (options & CRT_PRINTF_LEGACY_WIDE_SPECIFIERS) != 0 {
+                        conv == 'c'
+                    } else {
+                        conv == 'C'
+                    }
+                }
+            }
             if wide {
                 let code = (raw & 0xFFFFu64).to_u32()
                 let s: str = ""
@@ -912,7 +942,20 @@ pub fn format_printf(
             }
         } else if conv == 's' || conv == 'S' {
             let ptr = args.next_u64()
-            let wide = (conv == 'S' && spec.len_mod != LEN_H) || (conv == 's' && spec.len_mod == LEN_L)
+            let wide = match mode {
+                .Narrow => (conv == 'S' && spec.len_mod != LEN_H) || (conv == 's' && spec.len_mod == LEN_L)
+                .Wide => {
+                    if spec.len_mod == LEN_L {
+                        true
+                    } else if spec.len_mod == LEN_H {
+                        false
+                    } else if (options & CRT_PRINTF_LEGACY_WIDE_SPECIFIERS) != 0 {
+                        conv == 's'
+                    } else {
+                        conv == 'S'
+                    }
+                }
+            }
             if wide {
                 format_wide_str(mut out, ptr, spec, rem + 1)
             } else {
@@ -929,6 +972,17 @@ pub fn format_printf(
         }
     }
     .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Render a narrow guest `printf` format string into owned UTF-8/raw bytes for
+/// host-managed `FILE*` routing (sets `errno` and returns `.None` on failure).
+pub fn format_printf_for_host(
+    mut state: CrtState,
+    fmt_va: u64,
+    mut args: PrintfArgs,
+    options: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    format_guest_fmt(mut state, fmt_va, mut args, options)
 }
 
 priv fn format_guest_fmt(

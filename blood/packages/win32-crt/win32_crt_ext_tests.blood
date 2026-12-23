@@ -484,11 +484,11 @@ test "extended CRT exports register across canonical DLLs and api-sets" {
     let reg = win32_abi_core.DllRegistry.new()
     let base = 0x7100_0000u64
     let stride = 16u64
-    assert CRT_SYMBOL_COUNT == 382u32
+    assert CRT_SYMBOL_COUNT == 430u32
     assert export_id_by_name("_lock_locales") == .Some(EXP_LOCK_LOCALES)
     assert export_id_by_name("_unlock_locales") == .Some(EXP_UNLOCK_LOCALES)
     let total = register_exports_table(mut reg, base, stride)
-    assert total == 713u64
+    assert total == 801u64
     assert total == total_export_entries()
 
     assert reg.resolve_name("api-ms-win-crt-heap-l1-1-0.dll", "_set_new_mode")?
@@ -538,4 +538,74 @@ test "extended CRT exports register across canonical DLLs and api-sets" {
     // `msvcrt.dll` compatibility forwarding for `_set_new_mode`.
     assert reg.resolve_name("msvcrt.dll", "_set_new_mode")?
         == .FnPtr(base + EXP_SET_NEW_MODE.to_u64() * stride)
+    // Newly wired file/FD/wide stdio exports.
+    assert reg.resolve_name("api-ms-win-crt-stdio-l1-1-0.dll", "_wfsopen")?
+        == .FnPtr(base + EXP_WFSOPEN.to_u64() * stride)
+    assert reg.resolve_name("msvcrt.dll", "_lseeki64")?
+        == .FnPtr(base + EXP_LSEEKI64.to_u64() * stride)
+    assert reg.resolve_name("ucrtbase.dll", "__stdio_common_vswprintf")?
+        == .FnPtr(base + EXP_STDIO_COMMON_VSWPRINTF.to_u64() * stride)
+}
+
+test "wide printf, vsscanf, vswscanf, sys_errlist, and standalone fopen ENOSYS" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = CrtState.default_state()?
+        let page = port_guest_mem.vm_alloc(0, 8192, port_guest_mem.PROT_RW, false)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(page, 8192)).is_ok()
+            state.destroy()
+        }
+        let fmt_w = win32_rt_base.utf8_to_utf16le_z("val=%d s=%s")
+        let arg_w = win32_rt_base.utf8_to_utf16le_z("hi")
+        port_guest_mem.write_from(page + 0, fmt_w.view_of())?
+        port_guest_mem.write_from(page + 128, arg_w.view_of())?
+        port_guest_mem.wr_u64(page + 256, 42u64)?
+        port_guest_mem.wr_u64(page + 264, page + 128)?
+        let out_va = page + 512
+        let opts = CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR | CRT_PRINTF_LEGACY_WIDE_SPECIFIERS
+        let n = crt_stdio_common_vswprintf(mut state, opts, out_va, 64, page + 0, 0, page + 256)
+        assert n == 11i32
+        assert win32_rt_base.read_wstr_u16(out_va, 64)? == "val=42 s=hi"
+
+        let ns = crt_stdio_common_vsnwprintf_s(mut state, opts, out_va, 6, CRT_TRUNCATE, page + 0, 0, page + 256)
+        assert ns == -1i32
+        assert win32_rt_base.read_wstr_u16(out_va, 64)? == "val=4"
+
+        // Narrow `vsscanf` with int, hex, float, string.
+        let src_b = std.bytes.of_str(" -17 0x2a 3.5 ok\0")
+        let sfmt_b = std.bytes.of_str("%d %x %lf %s\0")
+        port_guest_mem.write_from(page + 1024, src_b.view_of())?
+        port_guest_mem.write_from(page + 1152, sfmt_b.view_of())?
+        port_guest_mem.wr_u64(page + 1280, page + 1500)?
+        port_guest_mem.wr_u64(page + 1288, page + 1508)?
+        port_guest_mem.wr_u64(page + 1296, page + 1516)?
+        port_guest_mem.wr_u64(page + 1304, page + 1532)?
+        let matched = crt_stdio_common_vsscanf(mut state, 0, page + 1024, std.u64.MAX, page + 1152, 0, page + 1280)
+        assert matched == 4i32
+        assert port_guest_mem.rd_u32(page + 1500)?.cast_signed() == -17i32
+        assert port_guest_mem.rd_u32(page + 1508)? == 42u32
+        assert port_guest_mem.rd_u64(page + 1516)? == 3.5f64.to_bits()
+        assert port_guest_mem.rd_u8(page + 1532)? == 'o' && port_guest_mem.rd_u8(page + 1534)? == 0u8
+
+        // `__sys_errlist` returns 43-entry table aligned with `crt_strerror`.
+        let el = crt_sys_errlist(mut state)
+        assert el != 0u64
+        let e_ptr = port_guest_mem.rd_u64(el + ENOENT.to_u64() * 8)?
+        assert e_ptr != 0u64
+        assert crt_strcmp(e_ptr, crt_strerror(mut state, ENOENT)) == 0i32
+
+        // Standalone `fopen` without `port-runner` fails honestly with NULL / ENOSYS.
+        let r = provide {
+            CrtAllocator.Unavailable,
+            CrtStdio.Buffered,
+            CrtCallbackRunner.Unavailable,
+            x86_eh.GuestDispatch.Unavailable,
+            x86_eh.ChainHooks.Default,
+        } {
+            dispatch_crt_by_id(mut state, EXP_FOPEN, Win64Args {})
+        }
+        assert r == .Return64(0)
+        let errno_va = crt_errno(mut state)
+        assert port_guest_mem.rd_u32(errno_va)?.cast_signed() == ENOSYS
+    }
 }
