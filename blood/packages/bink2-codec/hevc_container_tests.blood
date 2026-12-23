@@ -1,0 +1,93 @@
+namespace bink2_codec
+
+// Unit tests for `hevc_container.blood` (both non-VideoToolbox Rust tests from
+// `crates/bink2-codec/src/hevc_container.rs` plus validation edge cases).
+// The macOS VideoToolbox test (`videotoolbox_encodes_hvcc_hevc_native_and_scaled`) is
+// skipped because VideoToolbox encoding is deferred to Wave 2.
+
+priv fn push_annex_nal(mut dst: Vec<u8>, bytes: [u8]) {
+    dst.push_bytes([0u8, 0, 0, 1])
+    dst.push_bytes(bytes)
+}
+
+test "annex b parse and kb2v roundtrip" {
+    let annex: Vec<u8> = []
+    push_annex_nal(mut annex, [(32u8 << 1), 1, 0xAA, 0xBB])
+    push_annex_nal(mut annex, [(33u8 << 1), 1, 0xCC, 0xDD, 0xEE])
+    push_annex_nal(mut annex, [(34u8 << 1), 1, 0x11])
+    push_annex_nal(mut annex, [(39u8 << 1), 1, 0x99])
+    push_annex_nal(mut annex, [(20u8 << 1), 1, 0x80, 0x01, 0x02])
+    push_annex_nal(mut annex, [(20u8 << 1), 1, 0x00, 0x03])
+    push_annex_nal(mut annex, [(1u8 << 1), 1, 0x80, 0x04, 0x05, 0x06])
+
+    let parsed = parse_annex_b_hevc(annex)?
+    assert_bytes_eq_slice(parsed.vps, [(32u8 << 1), 1, 0xAA, 0xBB])
+    assert_bytes_eq_slice(parsed.sps, [(33u8 << 1), 1, 0xCC, 0xDD, 0xEE])
+    assert_bytes_eq_slice(parsed.pps, [(34u8 << 1), 1, 0x11])
+    assert parsed.frames.len() == 2
+    assert parsed.frames[0].is_keyframe
+    assert !parsed.frames[1].is_keyframe
+    assert parsed.frames[0].hvcc_bytes.len() == 17
+
+    let kb2v = build_kb2v(1920, 1080, 30, 1, true, parsed)?
+    let .Some(hdr) = Bk2FileHeader.parse(kb2v) else { assert false; return }
+    assert hdr.magic == KB2V_MAGIC
+    assert is_kb2v_magic(hdr.fourcc())
+    assert hdr.width == 1920
+    assert hdr.height == 1080
+    assert hdr.frames == 2
+    assert hdr.video_flags == 0x10
+    assert hdr.file_size_minus_8.to_u64() + 8 == kb2v.len()
+
+    let .Some(meta) = Kb2vMeta.parse(kb2v[0x2C..]) else { assert false; return }
+    assert meta.vps_len == 4
+    assert meta.sps_len == 5
+    assert meta.pps_len == 3
+
+    let tables_off = 0x2Cu64 + KB2V_META_SIZE + meta.param_sets_padded_len()
+    let raw_offs: Vec<u32> = []
+    for i in 0u64..=2 {
+        raw_offs.push(std.bytes.load_u32_le(kb2v, tables_off + i * 4))
+    }
+    let .Some((expanded, _, _)) = expand_frame_offsets(2, raw_offs, 30) else { assert false; return }
+    assert (expanded[0] & 1) == 1
+    assert (expanded[1] & 1) == 0
+    assert expanded[2] == kb2v.len()
+}
+
+test "target video dims preserve aspect and even" {
+    assert compute_target_video_dims(2560, 1440, 1080) == (1920u32, 1080u32)
+    assert compute_target_video_dims(2560, 1440, 720) == (1280u32, 720u32)
+    assert compute_target_video_dims(1920, 1080, 1080) == (1920u32, 1080u32)
+    assert compute_target_video_dims(1563, 1080, 1080) == (1564u32, 1080u32)
+    assert compute_target_video_dims(2084, 1440, 1080) == (1564u32, 1080u32)
+}
+
+test "kb2v meta validation and annex b edge cases" {
+    assert std.mem.size_of<Kb2vMeta>() == KB2V_META_SIZE
+    let short: [u8; 8] = [0u8; 8]
+    assert Kb2vMeta.parse(short).is_none()
+
+    let bad_tag = Kb2vMeta { tag: b"NOPE", version: 1, vps_len: 4, sps_len: 4, pps_len: 4, reserved: 0 }
+    assert Kb2vMeta.parse(bad_tag.to_bytes()).is_none()
+    let bad_ver = Kb2vMeta { tag: KB2V_HEVC_TAG, version: 2, vps_len: 4, sps_len: 4, pps_len: 4, reserved: 0 }
+    assert Kb2vMeta.parse(bad_ver.to_bytes()).is_none()
+    let zero_len = Kb2vMeta { tag: KB2V_HEVC_TAG, version: 1, vps_len: 0, sps_len: 4, pps_len: 4, reserved: 0 }
+    assert Kb2vMeta.parse(zero_len.to_bytes()).is_none()
+
+    // 3-byte start codes and trailing zero stripping before next start code.
+    let annex: Vec<u8> = []
+    annex.push_bytes([0u8, 0, 1, (32u8 << 1), 1, 0x10, 0x00, 0x00])
+    annex.push_bytes([0u8, 0, 1, (33u8 << 1), 1, 0x20])
+    annex.push_bytes([0u8, 0, 1, (34u8 << 1), 1, 0x30])
+    annex.push_bytes([0u8, 0, 1, (19u8 << 1), 1, 0x80, 0x40])
+    let parsed = parse_annex_b_hevc(annex)?
+    assert_bytes_eq_slice(parsed.vps, [(32u8 << 1), 1, 0x10])
+    assert parsed.frames.len() == 1 && parsed.frames[0].is_keyframe
+
+    let empty: [u8; 0] = []
+    assert (try parse_annex_b_hevc(empty)) is .Err(.MissingVps)
+
+    let opts = HevcTranscodeOptions.default()
+    assert opts.max_height == 1080 && opts.bitrate_kbps == 5000 && opts.gop_size == 60
+}

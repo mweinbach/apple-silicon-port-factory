@@ -1,0 +1,1019 @@
+namespace bink2_codec
+
+// Unit tests for `codec.blood` (all 9 Rust tests from `crates/bink2-codec/src/codec.rs`).
+// Note: the two-pass slice decoder (`max_workers >= 2`) runs Pass 1 synchronously here
+// because `caps: []` forbids `.Scheduler`, exercising the exact same Pass 1 + Pass 2
+// decomposition and verifying bit-exact parity with single-pass sequential decoding.
+
+test "slices match bink2 rules" {
+    let kb2n = port_bytes.FourCc.from_bytes(b"KB2n").to_u32_le()
+    let s1080 = compute_slices(kb2n, 0, 1920, 1080)
+    assert s1080.num_slices == 2
+    assert s1080.slice_ends[0] == 544 && s1080.slice_ends[1] == 1088
+
+    let s4k = compute_slices(kb2n, 0, 3840, 2160)
+    assert s4k.num_slices == 2
+    assert s4k.slice_ends[0] == 1088 && s4k.slice_ends[1] == 2176
+
+    let s4k_4 = compute_slices(kb2n, 2, 3840, 2160)
+    assert s4k_4.num_slices == 4
+    assert s4k_4.slice_ends[0] == 544
+        && s4k_4.slice_ends[1] == 1088
+        && s4k_4.slice_ends[2] == 1632
+        && s4k_4.slice_ends[3] == 2176
+
+    let small = compute_slices(kb2n, 0, 64, 64)
+    assert small.num_slices == 1
+    assert small.slice_ends[0] == 64
+}
+
+test "bit reader cross word and align" {
+    let data: [u8; 12] = [0xAA, 0x55, 0xF0, 0x0F, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF1]
+    let bs = BitReader.new(data, 0)
+    assert bs.read_bits(4) == 0xAu32
+    assert bs.peek_bits(8) == 0x5Au32
+    assert bs.read_bits(12) == 0x55Au32
+    assert bs.read_bits(20) == 0x20FF0u32
+    bs.align_u32()
+    assert bs.byte_pos() == 8
+
+    let bs2 = BitReader.new(data, 0)
+    assert bs2.read_bits(5) == 0x0Au32
+    bit_reader_refill(mut bs2)
+    bs2.align_u32()
+    assert bs2.byte_pos() == 4
+    assert bs2.read_bits(8) == 0x12u32
+    assert bs2.read_bits(24) == 0x785634u32
+    assert bs2.byte_pos() == 8
+    assert bs2.read_bits(32) == 0xF1DEBC9Au32
+    assert bs2.byte_pos() == 12
+}
+
+test "decode scratch skips alpha hdr when absent and reuses capacity" {
+    let s = DecodeScratch.new()
+    scratch_prepare_all(mut s, 1920, 1088, false, false)
+    assert s.a_ab1.cap() == 0
+    assert s.a_ab2.cap() == 0
+    assert s.h_ab1.cap() == 0
+    assert s.h_ab2.cap() == 0
+    let y_cap = s.y_ab1.cap()
+    let mv_cap = s.mv_row_a.cap()
+    s.y_ab1[0] = 0x1234u16
+    s.q_row_a[0] = [3u8, 9u8]
+    scratch_prepare_all(mut s, 1920, 1088, false, false)
+    assert s.y_ab1.cap() == y_cap
+    assert s.mv_row_a.cap() == mv_cap
+    assert s.y_ab1[0] == 0
+    assert s.q_row_a[0] == [16u8, 16u8]
+    scratch_prepare_all(mut s, 1920, 1088, true, true)
+    assert !s.a_ab1.is_empty() && !s.a_ab2.is_empty()
+    assert !s.h_ab1.is_empty() && !s.h_ab2.is_empty()
+}
+
+priv struct BitWriter {
+    bytes: Vec<u8>
+    cur_word: u32
+    bits_used: u32
+}
+
+priv fn bw_new_with_header(hdr_bytes: u64) -> BitWriter {
+    BitWriter { bytes: filled_bytes(hdr_bytes, 0u8), cur_word: 0, bits_used: 0 }
+}
+
+priv fn bw_write_bit(mut bw: BitWriter, b: u32) {
+    bw.cur_word |= (b & 1u32) << bw.bits_used
+    bw.bits_used += 1
+    if bw.bits_used == 32 {
+        bw.bytes.push_u32_le(bw.cur_word)
+        bw.cur_word = 0
+        bw.bits_used = 0
+    }
+}
+
+priv fn bw_write_bits(mut bw: BitWriter, val: u32, n: u32) {
+    for i in 0u32..n {
+        bw_write_bit(mut bw, (val >> i) & 1u32)
+    }
+}
+
+priv fn bw_align_u32(mut bw: BitWriter) -> u64 {
+    if bw.bits_used != 0 {
+        bw.bytes.push_u32_le(bw.cur_word)
+        bw.cur_word = 0
+        bw.bits_used = 0
+    }
+    bw.bytes.len()
+}
+
+priv fn bw_set_u32(mut bw: BitWriter, off: u64, val: u32) {
+    bw.bytes.put_u32_le(off, val)
+}
+
+priv fn bw_finish(move bw: BitWriter) -> Vec<u8> {
+    let _ = bw_align_u32(mut bw)
+    bw.bytes
+}
+
+priv fn encode_mode_mtf(mut bw: BitWriter, mut mtf: [u8; 4], mode: u8) needs { std.test.Asserts } {
+    if mtf[0] == mode {
+        bw_write_bit(mut bw, 1)
+    } else if mtf[1] == mode {
+        bw_write_bits(mut bw, 0b10u32, 2)
+        swap_u8_4(mut mtf, 0, 1)
+    } else if mtf[2] == mode {
+        bw_write_bits(mut bw, 0b000u32, 3)
+        swap_u8_4(mut mtf, 1, 2)
+    } else {
+        assert mtf[3] == mode
+        bw_write_bits(mut bw, 0b100u32, 3)
+        swap_u8_4(mut mtf, 2, 3)
+    }
+}
+
+priv fn encode_qdelta(mut bw: BitWriter, delta: i32) needs { std.test.Asserts } {
+    let mag: u32 = if delta < 0 { (-delta).to_u32() } else { delta.to_u32() }
+    let sign: u32 = if delta < 0 { 1 } else { 0 }
+    if mag == 0 {
+        bw_write_bit(mut bw, 1)
+    } else if mag == 1 {
+        bw_write_bits(mut bw, 0b10u32, 2)
+        bw_write_bit(mut bw, sign)
+    } else if mag == 2 {
+        bw_write_bits(mut bw, 0b100u32, 3)
+        bw_write_bit(mut bw, sign)
+    } else if mag == 3 {
+        bw_write_bits(mut bw, 0b01000u32, 5)
+        bw_write_bit(mut bw, sign)
+    } else if mag == 4 {
+        bw_write_bits(mut bw, 0b11000u32, 5)
+        bw_write_bit(mut bw, sign)
+    } else if mag >= 5 && mag <= 36 {
+        bw_write_bits(mut bw, (mag - 5) << 4, 9)
+        bw_write_bit(mut bw, sign)
+    } else {
+        assert false
+    }
+}
+
+priv fn encode_cbp16(mut bw: BitWriter, prev: u32, cbp16: u32, alt: bool, flags: u32) -> u32 {
+    let cnt = (prev & 0xFFFFu32).popcount()
+    let invert: u32 = if cnt > 7 {
+        cnt = 16u32 - cnt
+        0xFFFFu32
+    } else {
+        0u32
+    }
+    let raw = (cbp16 ^ invert) & 0xFFFFu32
+    if raw == 0 {
+        bw_write_bit(mut bw, 1)
+    } else {
+        bw_write_bit(mut bw, 0)
+        if cnt < 4 {
+            for q in 0u32..4 {
+                let nib = (raw >> (q * 4)) & 0xFu32
+                if nib == 0 {
+                    bw_write_bit(mut bw, 1)
+                } else {
+                    bw_write_bit(mut bw, 0)
+                    bw_write_bits(mut bw, nib, 4)
+                }
+            }
+        } else {
+            bw_write_bits(mut bw, raw, 16)
+        }
+    }
+    let out = cbp16 & 0xFFFFu32
+    if ((flags >> 18) & 1u32) == 0 || out != 0 {
+        bw_write_bit(mut bw, if alt { 1u32 } else { 0u32 })
+        if alt {
+            out |= out << 16
+        }
+    }
+    out
+}
+
+priv fn encode_cbp4(mut bw: BitWriter, cbp4: u32, alt: bool) -> u32 {
+    let low = cbp4 & 0xFu32
+    bw_write_bit(mut bw, 0)
+    bw_write_bits(mut bw, low, 4)
+    bw_write_bit(mut bw, if alt { 1u32 } else { 0u32 })
+    if alt { low | (low << 16) } else { low }
+}
+
+priv fn encode_dc_deltas(mut bw: BitWriter, levels: [i32]) {
+    let all_zero = true
+    for v in levels {
+        if v != 0 { all_zero = false }
+    }
+    if all_zero {
+        bw_write_bit(mut bw, 0)
+        return
+    }
+    bw_write_bit(mut bw, 1)
+    for v in levels {
+        if v == 0 {
+            bw_write_bit(mut bw, 0)
+            continue
+        }
+        let mag: u32 = if v < 0 { (-v).to_u32() } else { v.to_u32() }
+        let sign: u32 = if v < 0 { 1 } else { 0 }
+        if mag <= 3 {
+            bw_write_bits(mut bw, (1u32 << mag) - 1u32, mag)
+            bw_write_bit(mut bw, 0)
+        } else {
+            let eb: u32 = 1
+            while mag >= 2u32 + (2u32 << eb) {
+                eb += 1
+            }
+            let k = eb + 3u32
+            bw_write_bits(mut bw, (1u32 << k) - 1u32, k)
+            bw_write_bit(mut bw, 0)
+            bw_write_bits(mut bw, mag - (2u32 + (1u32 << eb)), eb)
+        }
+        bw_write_bit(mut bw, sign)
+    }
+}
+
+priv fn encode_ac_block(mut bw: BitWriter, use_alt: bool, nz_count: u64, seed: u32) {
+    for i in 0u64..nz_count {
+        bw_write_bit(mut bw, 1)
+        let mag = (seed.wrapping_add(i.to_u32()) % 3u32) + 1u32
+        let k = mag - 1u32
+        if k > 0 {
+            bw_write_bits(mut bw, (1u32 << k) - 1u32, k)
+        }
+        bw_write_bit(mut bw, 0)
+        bw_write_bit(mut bw, (seed >> (i.to_u32() & 15u32)) & 1u32)
+    }
+    if use_alt {
+        bw_write_bits(mut bw, 0b110u32, 3)
+    } else {
+        bw_write_bits(mut bw, 0b10u32, 2)
+    }
+}
+
+priv fn encode_mv_delta(mut bw: BitWriter, d: i32) {
+    if d >= -7 && d <= 7 {
+        for idx in 0u64..MV_VLC.len() {
+            let entry = MV_VLC[idx]
+            if (idx & 0xFu64) != 0 && (entry >> 3).to_i32() == d {
+                let blen = (entry.to_u8() & 7u8).to_u32()
+                bw_write_bits(mut bw, idx.to_u32(), blen)
+                return
+            }
+        }
+    }
+    let raw: u32 = if d >= 0 { d.to_u32() << 1 } else { ((-d).to_u32() << 1) - 1u32 }
+    let tz: u32 = 4
+    while raw >= (1u32 << (tz + 1u32)) - 1u32 {
+        tz += 1
+    }
+    bw_write_bits(mut bw, 0, tz)
+    bw_write_bit(mut bw, 1)
+    bw_write_bits(mut bw, raw - ((1u32 << tz) - 1u32), tz)
+}
+
+priv fn encode_plane16_blocks(
+    mut bw: BitWriter,
+    mut cbp_state: u32,
+    cbp16: u32,
+    alt: bool,
+    plane_flags: u32,
+    dc_levels: [i32; 16],
+    nz_counts: [u64; 16],
+    seed: u32,
+) {
+    let cbp = encode_cbp16(mut bw, cbp_state, cbp16, alt, plane_flags)
+    cbp_state = cbp
+    encode_dc_deltas(mut bw, dc_levels)
+    let use_alt = (cbp & 0xFFFF_0000u32) != 0
+    for q in 0u64..4 {
+        if (cbp & 0xFu32) != 0 {
+            for b in 0u64..4 {
+                if ((cbp >> b.to_u32()) & 1u32) != 0 {
+                    let idx = q * 4 + b
+                    encode_ac_block(mut bw, use_alt, nz_counts[idx], seed ^ (idx.to_u32() * 17u32))
+                }
+            }
+        }
+        cbp >>= 4
+    }
+}
+
+priv fn encode_plane4_blocks(
+    mut bw: BitWriter,
+    mut cbp_state: u32,
+    cbp4: u32,
+    alt: bool,
+    dc_levels: [i32; 4],
+    nz_counts: [u64; 4],
+    seed: u32,
+) {
+    let cbp = encode_cbp4(mut bw, cbp4, alt)
+    cbp_state = cbp
+    encode_dc_deltas(mut bw, dc_levels)
+    let use_alt = (cbp & 0xFFFF_0000u32) != 0
+    if (cbp & 0xFu32) != 0 {
+        for b in 0u64..4 {
+            if ((cbp >> b.to_u32()) & 1u32) != 0 {
+                encode_ac_block(mut bw, use_alt, nz_counts[b], seed ^ (b.to_u32() * 31u32))
+            }
+        }
+    }
+}
+
+priv fn next_rng(mut state: u32) -> u32 {
+    let x = state
+    x ^= x << 13
+    x ^= x >> 17
+    x ^= x << 5
+    state = x
+    x
+}
+
+priv fn build_synthetic_packet(
+    ya_w: u64,
+    ya_h: u64,
+    slices: SliceInfo,
+    frame_flags: u32,
+    is_keyframe: bool,
+    has_alpha: bool,
+    has_hdr: bool,
+    skip_only_slice0: bool,
+    seed: u32,
+) -> (Vec<u8>, Vec<u64>) needs { std.test.Asserts } {
+    let num_slices = slices.num_slices.to_u64()
+    let hdr_offset: u64 = if num_slices < 3 { 8 } else { num_slices * 4 }
+    let bw = bw_new_with_header(hdr_offset)
+    bw_set_u32(mut bw, 0, frame_flags)
+
+    let rng = seed | 1u32
+    if (frame_flags & 0x10000u32) != 0 {
+        if (frame_flags & 0x8000u32) == 0 && (ya_h >> 3) > 1 {
+            bw_write_bit(mut bw, 0)
+            for i in 0u64..((ya_h >> 3) - 1) {
+                bw_write_bit(mut bw, if (i % 7 == 3) && !skip_only_slice0 { 1u32 } else { 0u32 })
+            }
+        }
+        if (frame_flags & 0x4000u32) == 0 && (ya_w >> 3) > 1 {
+            bw_write_bit(mut bw, 0)
+            for i in 0u64..((ya_w >> 3) - 1) {
+                bw_write_bit(mut bw, if (i % 5 == 2) && !skip_only_slice0 { 1u32 } else { 0u32 })
+            }
+        }
+    }
+
+    let mb_cols = ya_w >> 5
+    let const_alpha = (frame_flags & 0x80000u32) != 0
+    let alpha_coded = has_alpha && !const_alpha
+    let plane_flags = (frame_flags & 0x2E000u32) | (frame_flags & 0x40000u32)
+    let y_px: u64 = 0
+    let recorded_offsets: Vec<u64> = []
+
+    for cur_slice in 0u64..num_slices {
+        let slice_end = slices.slice_ends[cur_slice].to_u64()
+        let local_my: u64 = 0
+        while y_px < slice_end {
+            let mtf: [u8; 4] = [2u8, 3, 1, 0]
+            let cbp_iy: u32 = 0
+            let cbp_icr: u32 = 0
+            let cbp_icb: u32 = 0
+            let cbp_ia: u32 = 0
+            let cbp_ih: u32 = 0
+            let cbp_py: u32 = 0
+            let cbp_pcr: u32 = 0
+            let cbp_pcb: u32 = 0
+            let cbp_pa: u32 = 0
+            let cbp_ph: u32 = 0
+
+            for mx in 0u64..mb_cols {
+                let r = next_rng(mut rng)
+                let mode: u8 = if is_keyframe {
+                    0u8
+                } else if skip_only_slice0 && cur_slice == 0 {
+                    1u8
+                } else {
+                    ((cur_slice * 3 + local_my * 5 + mx * 7 + (r.to_u64() & 3)) & 3).to_u8()
+                }
+                if !is_keyframe {
+                    encode_mode_mtf(mut bw, mut mtf, mode)
+                }
+
+                match mode {
+                    0u8 => {
+                        let qd = (r & 3u32).to_i32() - 1i32
+                        encode_qdelta(mut bw, qd)
+                        let dc_only = ((local_my + mx + cur_slice) & 1) == 0
+                        let cbp16: u32 = if dc_only { 0u32 } else { (next_rng(mut rng) & 0xFFFFu32) | 0x0F0Fu32 }
+                        let alt = (r & 0x10u32) != 0
+                        let dc_y: [i32; 16] = [0i32; 16]
+                        let nz_y: [u64; 16] = [0u64; 16]
+                        for i in 0u64..16 {
+                            dc_y[i] = (next_rng(mut rng) % 13u32).to_i32() - 6i32
+                            nz_y[i] = match (i + mx + cur_slice) & 3 {
+                                0u64 => 0
+                                1u64 => 1
+                                2u64 => 5
+                                _ => 9
+                            }
+                        }
+                        encode_plane16_blocks(mut bw, mut cbp_iy, cbp16, alt, plane_flags, dc_y, nz_y, r)
+                        let dc_cr: [i32; 4] = [(r & 7u32).to_i32() - 3i32, 2, -4, 5]
+                        let dc_cb: [i32; 4] = [-2, ((r >> 3) & 7u32).to_i32() - 3i32, 3, -1]
+                        let nz_c: [u64; 4] = [1, 5, 0, 9]
+                        let c_cbp: u32 = if dc_only { 0u32 } else { (next_rng(mut rng) & 0xFu32) | 0x5u32 }
+                        encode_plane4_blocks(mut bw, mut cbp_icr, c_cbp, !alt, dc_cr, nz_c, r ^ 1u32)
+                        encode_plane4_blocks(mut bw, mut cbp_icb, c_cbp, alt, dc_cb, nz_c, r ^ 2u32)
+                        if alpha_coded {
+                            encode_plane16_blocks(mut bw, mut cbp_ia, cbp16 ^ 0x5555u32, false, plane_flags, dc_y, nz_y, r ^ 3u32)
+                        }
+                        if has_hdr {
+                            encode_plane16_blocks(mut bw, mut cbp_ih, cbp16 ^ 0xAAAAu32, true, plane_flags, dc_y, nz_y, r ^ 4u32)
+                        }
+                    }
+                    1u8 => {}
+                    _ => {
+                        let one_mv = (r & 0x20u32) != 0
+                        bw_write_bit(mut bw, if one_mv { 1u32 } else { 0u32 })
+                        let count: u64 = if one_mv { 1 } else { 4 }
+                        for axis in 0u64..2 {
+                            for q in 0u64..count {
+                                let mv_r = next_rng(mut rng)
+                                let delta: i32 = if (mv_r & 3u32) == 0 {
+                                    if axis == 1 && cur_slice > 0 {
+                                        -72i32 + q.to_i32() * 9i32
+                                    } else {
+                                        70i32 - q.to_i32() * 7i32
+                                    }
+                                } else {
+                                    (mv_r % 15u32).to_i32() - 7i32
+                                }
+                                encode_mv_delta(mut bw, delta)
+                            }
+                        }
+                        if mode == 3u8 {
+                            let qd = ((r >> 6) & 3u32).to_i32() - 1i32
+                            encode_qdelta(mut bw, qd)
+                            let cbp16 = (next_rng(mut rng) & 0xFFFFu32) | 0x3333u32
+                            let dc_y: [i32; 16] = [0i32; 16]
+                            let nz_y: [u64; 16] = [0u64; 16]
+                            let nz_lut: [u64; 4] = [1, 3, 6, 9]
+                            for i in 0u64..16 {
+                                dc_y[i] = (next_rng(mut rng) % 11u32).to_i32() - 5i32
+                                nz_y[i] = nz_lut[(i + local_my) & 3]
+                            }
+                            encode_plane16_blocks(mut bw, mut cbp_py, cbp16, (r & 0x100u32) != 0, plane_flags, dc_y, nz_y, r ^ 5u32)
+                            let coded_chroma = (r & 0x200u32) != 0
+                            bw_write_bit(mut bw, if coded_chroma { 1u32 } else { 0u32 })
+                            if !coded_chroma {
+                                cbp_pcr = 0
+                                cbp_pcb = 0
+                            } else {
+                                let dc_c: [i32; 4] = [3, -2, 1, -4]
+                                let nz_c: [u64; 4] = [1, 4, 2, 8]
+                                encode_plane4_blocks(mut bw, mut cbp_pcr, 0xFu32, false, dc_c, nz_c, r ^ 6u32)
+                                encode_plane4_blocks(mut bw, mut cbp_pcb, 0x9u32, true, dc_c, nz_c, r ^ 7u32)
+                            }
+                            if alpha_coded {
+                                encode_plane16_blocks(mut bw, mut cbp_pa, cbp16, false, plane_flags, dc_y, nz_y, r ^ 8u32)
+                            }
+                            if has_hdr {
+                                encode_plane16_blocks(mut bw, mut cbp_ph, cbp16, true, plane_flags, dc_y, nz_y, r ^ 9u32)
+                            }
+                        }
+                    }
+                }
+            }
+            y_px += 32
+            local_my += 1
+        }
+
+        let aligned = bw_align_u32(mut bw)
+        if cur_slice + 1 < num_slices {
+            bw_set_u32(mut bw, 4 + cur_slice * 4, aligned.to_u32())
+            recorded_offsets.push(aligned)
+        }
+    }
+
+    (bw_finish(move bw), move recorded_offsets)
+}
+
+priv struct OwnedPlanes {
+    y: Vec<u8>
+    cr: Vec<u8>
+    cb: Vec<u8>
+    a: Vec<u8>
+    has_a: bool
+    h: Vec<u8>
+    has_h: bool
+}
+
+priv fn gen_pattern(len: u64, fill_seed: u8, salt: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        let b = (i.wrapping_mul(37u64) ^ (i >> 3).wrapping_mul(13u64))
+            .to_u8()
+            .wrapping_add(fill_seed)
+            .wrapping_add(salt)
+        v.push_byte(b)
+    }
+    v
+}
+
+priv fn make_patterned_planes(
+    ya_pitch: u64,
+    ya_h: u64,
+    crcb_pitch: u64,
+    with_alpha: bool,
+    with_hdr: bool,
+    fill_seed: u8,
+) -> OwnedPlanes {
+    let ya_len = ya_pitch * ya_h
+    let c_len = crcb_pitch * (ya_h >> 1)
+    OwnedPlanes {
+        y: gen_pattern(ya_len, fill_seed, 11),
+        cr: gen_pattern(c_len, fill_seed, 53),
+        cb: gen_pattern(c_len, fill_seed, 97),
+        a: if with_alpha { gen_pattern(ya_len, fill_seed, 131) } else { [] },
+        has_a: with_alpha,
+        h: if with_hdr { gen_pattern(ya_len, fill_seed, 179) } else { [] },
+        has_h: with_hdr,
+    }
+}
+
+priv fn run_decode(
+    packet: [u8],
+    slices: SliceInfo,
+    ya_w: u64,
+    ya_h: u64,
+    ya_pitch: u64,
+    crcb_pitch: u64,
+    is_keyframe: bool,
+    has_alpha: bool,
+    has_hdr: bool,
+    with_dst_alpha: bool,
+    with_dst_hdr: bool,
+    refs: OwnedPlanes,
+    mut scratch: DecodeScratch,
+    max_workers: u64,
+) -> OwnedPlanes fails { Bink2Error } {
+    let ya_len = ya_pitch * ya_h
+    let c_len = crcb_pitch * (ya_h >> 1)
+    let dst = OwnedPlanes {
+        y: filled_bytes(ya_len, 0x5Au8),
+        cr: filled_bytes(c_len, 0x6Bu8),
+        cb: filled_bytes(c_len, 0x7Cu8),
+        a: if with_dst_alpha { filled_bytes(ya_len, 0x8Du8) } else { [] },
+        has_a: with_dst_alpha,
+        h: if with_dst_hdr { filled_bytes(ya_len, 0x9Eu8) } else { [] },
+        has_h: with_dst_hdr,
+    }
+    let layout = PlaneLayout { ya_width: ya_w, ya_height: ya_h, ya_pitch, crcb_pitch }
+    let dy = dst.y.view_of_mut()
+    let dcr = dst.cr.view_of_mut()
+    let dcb = dst.cb.view_of_mut()
+    let da = dst.a.view_of_mut()
+    let dh = dst.h.view_of_mut()
+    decode_frame_slices_inner(
+        packet, slices, is_keyframe, has_alpha, has_hdr, layout,
+        mut dy, mut dcr, mut dcb, mut da, with_dst_alpha, mut dh, with_dst_hdr,
+        refs.y, refs.cr, refs.cb, refs.a, refs.has_a, refs.h, refs.has_h,
+        mut scratch, max_workers,
+    )?
+    dst
+}
+
+priv fn assert_planes_eq(a: OwnedPlanes, b: OwnedPlanes) needs { std.test.Asserts } {
+    assert_bytes_eq_slice(a.y, b.y)
+    assert_bytes_eq_slice(a.cr, b.cr)
+    assert_bytes_eq_slice(a.cb, b.cb)
+    assert a.has_a == b.has_a
+    if a.has_a { assert_bytes_eq_slice(a.a, b.a) }
+    assert a.has_h == b.has_h
+    if a.has_h { assert_bytes_eq_slice(a.h, b.h) }
+}
+
+test "two pass matches sequential intra and inter across slice boundary" {
+    let ya_w: u64 = 160
+    let ya_h: u64 = 192
+    let ya_pitch = ya_w + 32
+    let crcb_pitch = (ya_w >> 1) + 16
+    let refs = make_patterned_planes(ya_pitch, ya_h, crcb_pitch, true, true, 0x20)
+    let configs: [SliceInfo; 3] = [
+        SliceInfo { num_slices: 2, slice_ends: [96, 192, 0, 0, 0, 0, 0, 0] },
+        SliceInfo { num_slices: 3, slice_ends: [64, 128, 192, 0, 0, 0, 0, 0] },
+        SliceInfo { num_slices: 4, slice_ends: [64, 128, 160, 192, 0, 0, 0, 0] },
+    ]
+
+    for ci in 0u64..3 {
+        let slices = configs[ci]
+        let key_flags = 0x2000u32 | 0x10000 | 0x20000 | 0x40000 | 0xFF
+        let (key_pkt, _) = build_synthetic_packet(
+            ya_w, ya_h, slices, key_flags, true, true, true, false, 0x1357_0001u32 + ci.to_u32(),
+        )
+        let seq_scratch = DecodeScratch.new()
+        let seq_key = run_decode(
+            key_pkt, slices, ya_w, ya_h, ya_pitch, crcb_pitch, true, true, true, true, true,
+            refs, mut seq_scratch, 1,
+        )?
+
+        if ci == 0 {
+            let (nofilt_pkt, _) = build_synthetic_packet(
+                ya_w, ya_h, slices, 0x2000u32 | 0x4000 | 0x8000 | 0x20000 | 0x40000,
+                true, true, true, false, 0x1357_0001u32,
+            )
+            let nf_scratch = DecodeScratch.new()
+            let nf_key = run_decode(
+                nofilt_pkt, slices, ya_w, ya_h, ya_pitch, crcb_pitch, true, true, true, true, true,
+                refs, mut nf_scratch, 1,
+            )?
+            let bnd = slices.slice_ends[0].to_u64()
+            let diff = false
+            for idx in (bnd - 2) * ya_pitch..(bnd + 2) * ya_pitch {
+                if seq_key.y[idx] != nf_key.y[idx] { diff = true }
+            }
+            assert diff
+        }
+
+        let par_scratch = DecodeScratch.new()
+        let workers: [u64; 4] = [2, 3, 4, 8]
+        for w in workers {
+            let par_key = run_decode(
+                key_pkt, slices, ya_w, ya_h, ya_pitch, crcb_pitch, true, true, true, true, true,
+                refs, mut par_scratch, w,
+            )?
+            assert_planes_eq(seq_key, par_key)
+        }
+
+        // Also confirm the public `decode_frame` entry point with `FramePlanes` matches.
+        let fp = FramePlanes {
+            ya_width: ya_w,
+            ya_height: ya_h,
+            ya_pitch,
+            crcb_pitch,
+            dst_y: filled_bytes(ya_pitch * ya_h, 0x5Au8),
+            dst_cr: filled_bytes(crcb_pitch * (ya_h >> 1), 0x6Bu8),
+            dst_cb: filled_bytes(crcb_pitch * (ya_h >> 1), 0x7Cu8),
+            dst_a: .Some(filled_bytes(ya_pitch * ya_h, 0x8Du8)),
+            dst_h: .Some(filled_bytes(ya_pitch * ya_h, 0x9Eu8)),
+            ref_y: refs.y,
+            ref_cr: refs.cr,
+            ref_cb: refs.cb,
+            ref_a: .Some(refs.a),
+            ref_h: .Some(refs.h),
+        }
+        decode_frame(key_pkt, slices, DecodeOptions { is_keyframe: true, has_alpha: true, has_hdr: true }, mut fp)?
+        assert_bytes_eq_slice(seq_key.y, fp.dst_y)
+        assert_bytes_eq_slice(seq_key.cr, fp.dst_cr)
+        assert_bytes_eq_slice(seq_key.cb, fp.dst_cb)
+        let .Some(fa) = fp.dst_a else { assert false; return }
+        assert_bytes_eq_slice(seq_key.a, fa)
+        let .Some(fh) = fp.dst_h else { assert false; return }
+        assert_bytes_eq_slice(seq_key.h, fh)
+
+        let p_flags = 0x2000u32 | 0x20000 | 0xFF
+        let (p_pkt, _) = build_synthetic_packet(
+            ya_w, ya_h, slices, p_flags, false, true, true, false, 0x2468_0001u32 + ci.to_u32(),
+        )
+        let seq_p = run_decode(
+            p_pkt, slices, ya_w, ya_h, ya_pitch, crcb_pitch, false, true, true, true, true,
+            seq_key, mut seq_scratch, 1,
+        )?
+        for w in workers {
+            let par_p = run_decode(
+                p_pkt, slices, ya_w, ya_h, ya_pitch, crcb_pitch, false, true, true, true, true,
+                seq_key, mut par_scratch, w,
+            )?
+            assert_planes_eq(seq_p, par_p)
+        }
+
+        let ca_flags = 0x2000u32 | 0x80000 | (0xA5u32 << 24) | 0x40
+        let (ca_pkt, _) = build_synthetic_packet(
+            ya_w, ya_h, slices, ca_flags, false, true, false, false, 0x369C_0001u32 + ci.to_u32(),
+        )
+        let ca_par_scratch = DecodeScratch.new()
+        let seq_ca = run_decode(
+            ca_pkt, slices, ya_w, ya_h, ya_pitch, crcb_pitch, false, true, false, true, false,
+            refs, mut seq_scratch, 1,
+        )?
+        let par_ca = run_decode(
+            ca_pkt, slices, ya_w, ya_h, ya_pitch, crcb_pitch, false, true, false, true, false,
+            refs, mut ca_par_scratch, 4,
+        )?
+        assert_planes_eq(seq_ca, par_ca)
+        for ws in ca_par_scratch.workers {
+            assert ws.a_info.cap() == 0
+        }
+    }
+
+    let narrow_slices = SliceInfo { num_slices: 3, slice_ends: [32, 96, 128, 0, 0, 0, 0, 0] }
+    let narrow_refs = make_patterned_planes(32, 128, 16, false, false, 7)
+    let (narrow_pkt, _) = build_synthetic_packet(
+        32, 128, narrow_slices, 0x2000u32 | 0x10000 | 0xC0, false, false, false, false, 0x9999u32,
+    )
+    let s1 = DecodeScratch.new()
+    let s2 = DecodeScratch.new()
+    let seq_n = run_decode(narrow_pkt, narrow_slices, 32, 128, 32, 16, false, false, false, false, false, narrow_refs, mut s1, 1)?
+    let par_n = run_decode(narrow_pkt, narrow_slices, 32, 128, 32, 16, false, false, false, false, false, narrow_refs, mut s2, 3)?
+    assert_planes_eq(seq_n, par_n)
+}
+
+test "two pass matches sequential odd and non divisible slice rows" {
+    let kb2n = port_bytes.FourCc.from_bytes(b"KB2n").to_u32_le()
+    let kb2f = port_bytes.FourCc.from_bytes(b"KB2f").to_u32_le()
+    let cases: [(u64, u64, SliceInfo); 10] = [
+        (96, 160, compute_slices(kb2n, 0, 96, 160)),
+        (96, 160, compute_slices(kb2n, 1, 96, 160)),
+        (96, 160, compute_slices(kb2n, 2, 96, 160)),
+        (96, 160, compute_slices(kb2n, 3, 96, 160)),
+        (128, 144, compute_slices(kb2n, 0, 128, 144)),
+        (128, 144, compute_slices(kb2n, 1, 128, 144)),
+        (128, 144, compute_slices(kb2n, 3, 128, 144)),
+        (64, 112, compute_slices(kb2f, 0, 64, 100)),
+        (64, 128, SliceInfo { num_slices: 3, slice_ends: [0, 64, 128, 0, 0, 0, 0, 0] }),
+        (64, 96, SliceInfo { num_slices: 3, slice_ends: [32, 32, 96, 0, 0, 0, 0, 0] }),
+    ]
+
+    let seq_scratch = DecodeScratch.new()
+    let par_scratch = DecodeScratch.new()
+    let key_flags: [bool; 2] = [true, false]
+    let workers: [u64; 3] = [2, 3, 8]
+    for idx in 0u64..10 {
+        let ya_w = cases[idx].0
+        let ya_h = cases[idx].1
+        let slices = cases[idx].2
+        let ya_pitch = (ya_w + 15) & ~15u64
+        let crcb_pitch = ((ya_w >> 1) + 15) & ~15u64
+        let refs = make_patterned_planes(ya_pitch, ya_h, crcb_pitch, true, false, 0x41)
+        for is_key in key_flags {
+            let flags = 0x2000u32 | 0x10000 | 0x20000 | 0x80
+            let seed = 0x5151_0000u32 + idx.to_u32() * 16u32 + (if is_key { 1u32 } else { 0u32 })
+            let (pkt, _) = build_synthetic_packet(ya_w, ya_h, slices, flags, is_key, true, false, false, seed)
+            let seq = run_decode(pkt, slices, ya_w, ya_h, ya_pitch, crcb_pitch, is_key, true, false, true, false, refs, mut seq_scratch, 1)?
+            for w in workers {
+                let par = run_decode(pkt, slices, ya_w, ya_h, ya_pitch, crcb_pitch, is_key, true, false, true, false, refs, mut par_scratch, w)?
+                assert_planes_eq(seq, par)
+            }
+        }
+    }
+}
+
+test "slice 0 fits inside partial bitmap word" {
+    let slices = SliceInfo { num_slices: 2, slice_ends: [32, 64, 0, 0, 0, 0, 0, 0] }
+    let refs = make_patterned_planes(32, 64, 16, false, false, 0x12)
+    let (pkt, offs) = build_synthetic_packet(32, 64, slices, 0x2000u32 | 0x10000 | 0x80, false, false, false, true, 0x7777u32)
+    assert offs.len() == 1 && offs[0] == 12
+    let s1 = DecodeScratch.new()
+    let s2 = DecodeScratch.new()
+    let seq = run_decode(pkt, slices, 32, 64, 32, 16, false, false, false, false, false, refs, mut s1, 1)?
+    let par = run_decode(pkt, slices, 32, 64, 32, 16, false, false, false, false, false, refs, mut s2, 2)?
+    assert_planes_eq(seq, par)
+}
+
+test "two pass reuses worker scratch and single slice allocates none" {
+    let refs_1 = make_patterned_planes(64, 64, 32, false, false, 1)
+    let one = SliceInfo { num_slices: 1, slice_ends: [64, 0, 0, 0, 0, 0, 0, 0] }
+    let (pkt_1, _) = build_synthetic_packet(64, 64, one, 0x2000u32, false, false, false, false, 11)
+    let s_single = DecodeScratch.new()
+    let _ = run_decode(pkt_1, one, 64, 64, 64, 32, false, false, false, false, false, refs_1, mut s_single, 8)?
+    assert s_single.workers.cap() == 0
+
+    let refs_2 = make_patterned_planes(128, 128, 64, false, false, 2)
+    let two = SliceInfo { num_slices: 2, slice_ends: [64, 128, 0, 0, 0, 0, 0, 0] }
+    let (pkt_2, _) = build_synthetic_packet(128, 128, two, 0x2000u32, false, false, false, false, 22)
+    let s_par = DecodeScratch.new()
+    let _ = run_decode(pkt_2, two, 128, 128, 128, 64, false, false, false, false, false, refs_2, mut s_par, 2)?
+    assert s_par.workers.len() == 2
+    assert s_par.workers[0].a_info.cap() == 0
+    assert s_par.workers[0].h_info.cap() == 0
+    let workers_cap = s_par.workers.cap()
+    let y0_cap = s_par.workers[0].y_info.cap()
+    let mv1_cap = s_par.workers[1].mv_rows.cap()
+
+    let _ = run_decode(pkt_2, two, 128, 128, 128, 64, false, false, false, false, false, refs_2, mut s_par, 2)?
+    assert s_par.workers.cap() == workers_cap
+    assert s_par.workers[0].y_info.cap() == y0_cap
+    assert s_par.workers[1].mv_rows.cap() == mv1_cap
+}
+
+priv fn expect_decode_err(
+    pkt: [u8],
+    sl: SliceInfo,
+    refs: OwnedPlanes,
+    mut sc: DecodeScratch,
+) needs { std.test.Asserts } {
+    let r1 = try run_decode(pkt, sl, 64, 96, 64, 32, false, false, false, false, false, refs, mut sc, 1)
+    assert r1.is_err()
+    let r3 = try run_decode(pkt, sl, 64, 96, 64, 32, false, false, false, false, false, refs, mut sc, 3)
+    assert r3.is_err()
+}
+
+test "invalid and truncated slice offsets return error" {
+    let slices3 = SliceInfo { num_slices: 3, slice_ends: [32, 64, 96, 0, 0, 0, 0, 0] }
+    let refs = make_patterned_planes(64, 96, 32, false, false, 3)
+    let (good, offs) = build_synthetic_packet(64, 96, slices3, 0x2000u32 | 0x10000, false, false, false, false, 42)
+    assert offs.len() == 2
+    let scratch = DecodeScratch.new()
+
+    expect_decode_err(good, SliceInfo { num_slices: 0, slice_ends: [0u32; 8] }, refs, mut scratch)
+    expect_decode_err(good, SliceInfo { num_slices: 9, slice_ends: [96u32; 8] }, refs, mut scratch)
+    expect_decode_err(good, SliceInfo { num_slices: 2, slice_ends: [64, 128, 0, 0, 0, 0, 0, 0] }, refs, mut scratch)
+    expect_decode_err(good[0..8], slices3, refs, mut scratch)
+    expect_decode_err(good[0..13], slices3, refs, mut scratch)
+    expect_decode_err(good[0..offs[1] - 4], slices3, refs, mut scratch)
+
+    let zero_off = good.clone()
+    zero_off.put_u32_le(4, 0u32)
+    expect_decode_err(zero_off, slices3, refs, mut scratch)
+
+    let overlap_bmp = good.clone()
+    overlap_bmp.put_u32_le(4, 12u32)
+    expect_decode_err(overlap_bmp, slices3, refs, mut scratch)
+
+    let misalign = good.clone()
+    misalign.put_u32_le(4, (offs[0] + 1).to_u32())
+    expect_decode_err(misalign, slices3, refs, mut scratch)
+
+    let non_mono = good.clone()
+    non_mono.put_u32_le(4, offs[1].to_u32())
+    non_mono.put_u32_le(8, offs[0].to_u32())
+    expect_decode_err(non_mono, slices3, refs, mut scratch)
+
+    expect_decode_err(good[0..offs[1]], slices3, refs, mut scratch)
+
+    let (no_bmp, _) = build_synthetic_packet(64, 96, slices3, 0x2000u32, false, false, false, false, 43)
+    let empty_s0 = no_bmp.clone()
+    empty_s0.put_u32_le(4, 12u32)
+    expect_decode_err(empty_s0, slices3, refs, mut scratch)
+
+    let shifted = good.clone()
+    shifted.put_u32_le(4, (offs[0] + 4).to_u32())
+    if offs[0] + 4 < offs[1] {
+        expect_decode_err(shifted, slices3, refs, mut scratch)
+    } else {
+        let shifted2 = good.clone()
+        shifted2.push_bytes([0u8; 8])
+        shifted2.put_u32_le(8, (offs[1] + 4).to_u32())
+        expect_decode_err(shifted2, slices3, refs, mut scratch)
+    }
+
+    let fp = FramePlanes {
+        ya_width: 64,
+        ya_height: 96,
+        ya_pitch: 64,
+        crcb_pitch: 32,
+        dst_y: filled_bytes(64 * 96 - 1, 0u8),
+        dst_cr: filled_bytes(32 * 48, 0u8),
+        dst_cb: filled_bytes(32 * 48, 0u8),
+        dst_a: .None,
+        dst_h: .None,
+        ref_y: refs.y,
+        ref_cr: refs.cr,
+        ref_cb: refs.cb,
+        ref_a: .None,
+        ref_h: .None,
+    }
+    assert (try decode_frame_with_scratch(good, slices3, DecodeOptions { is_keyframe: false }, mut fp, mut scratch)).is_err()
+}
+
+test "non parallelizable slice layouts match sequential" {
+    let kb2f = port_bytes.FourCc.from_bytes(b"KB2f").to_u32_le()
+    let s32 = compute_slices(kb2f, 0, 32, 32)
+    assert s32.num_slices == 2
+    assert s32.slice_ends[0] == 32 && s32.slice_ends[1] == 0
+    let (pkt32, _) = build_synthetic_packet(32, 32, s32, 0x2000u32, true, false, false, false, 101)
+    pkt32.put_u32_le(4, 0u32)
+    let refs32 = make_patterned_planes(32, 32, 16, false, false, 5)
+    let sc = DecodeScratch.new()
+    let _ = run_decode(pkt32, s32, 32, 32, 32, 16, true, false, false, false, false, refs32, mut sc, 4)?
+    assert sc.workers.cap() == 0
+
+    let unaligned = SliceInfo { num_slices: 2, slice_ends: [48, 128, 0, 0, 0, 0, 0, 0] }
+    let refs128 = make_patterned_planes(64, 128, 32, false, false, 9)
+    let (pkt128, _) = build_synthetic_packet(64, 128, unaligned, 0x2000u32 | 0x40, false, false, false, false, 202)
+    let s1 = DecodeScratch.new()
+    let s2 = DecodeScratch.new()
+    let seq = run_decode(pkt128, unaligned, 64, 128, 64, 32, false, false, false, false, false, refs128, mut s1, 1)?
+    let par = run_decode(pkt128, unaligned, 64, 128, 64, 32, false, false, false, false, false, refs128, mut s2, 4)?
+    assert_planes_eq(seq, par)
+    assert s2.workers.cap() == 0
+}
+
+priv fn fnv1a_update(h_in: u64, data: [u8]) -> u64 {
+    let h = h_in
+    for b in data {
+        h ^= b.to_u64()
+        h = h.wrapping_mul(0x0000_0100_0000_01B3u64)
+    }
+    h
+}
+
+priv fn hash_owned_planes(p: OwnedPlanes) -> u64 {
+    let h = 0xCBF2_9CE4_8422_2325u64
+    h = fnv1a_update(h, p.y)
+    h = fnv1a_update(h, p.cr)
+    h = fnv1a_update(h, p.cb)
+    if p.has_a { h = fnv1a_update(h, p.a) }
+    if p.has_h { h = fnv1a_update(h, p.h) }
+    h
+}
+
+priv fn xorshift64(mut s: u64) -> u64 {
+    s ^= s << 13
+    s ^= s >> 7
+    s ^= s << 17
+    s
+}
+
+test "bit exact parity with reference digests" {
+    let ya_w: u64 = 160
+    let ya_h: u64 = 192
+    let ya_pitch: u64 = 192
+    let crcb_pitch: u64 = 96
+    let refs = make_patterned_planes(ya_pitch, ya_h, crcb_pitch, true, true, 0x20)
+    let slices = SliceInfo { num_slices: 3, slice_ends: [64, 128, 192, 0, 0, 0, 0, 0] }
+    let sc = DecodeScratch.new()
+
+    let key_flags = 0x2000u32 | 0x10000 | 0x20000 | 0x40000 | 0xFF
+    let (key_pkt, _) = build_synthetic_packet(ya_w, ya_h, slices, key_flags, true, true, true, false, 0x1357_0002u32)
+    let key = run_decode(key_pkt, slices, ya_w, ya_h, ya_pitch, crcb_pitch, true, true, true, true, true, refs, mut sc, 1)?
+
+    let p_flags = 0x2000u32 | 0x20000 | 0xFF
+    let (p_pkt, _) = build_synthetic_packet(ya_w, ya_h, slices, p_flags, false, true, true, false, 0x2468_0002u32)
+    let pf = run_decode(p_pkt, slices, ya_w, ya_h, ya_pitch, crcb_pitch, false, true, true, true, true, key, mut sc, 1)?
+
+    let ca_flags = 0x2000u32 | 0x80000 | (0xA5u32 << 24) | 0x40
+    let (ca_pkt, _) = build_synthetic_packet(ya_w, ya_h, slices, ca_flags, false, true, false, false, 0x369C_0002u32)
+    let ca = run_decode(ca_pkt, slices, ya_w, ya_h, ya_pitch, crcb_pitch, false, true, false, true, false, refs, mut sc, 1)?
+
+    let kb2n = port_bytes.FourCc.from_bytes(b"KB2n").to_u32_le()
+    let sl144 = compute_slices(kb2n, 1, 128, 144)
+    let r144 = make_patterned_planes(128, 144, 64, true, false, 0x41)
+    let (p144k, _) = build_synthetic_packet(128, 144, sl144, 0x2000u32 | 0x10000 | 0x20000 | 0x80, true, true, false, false, 0x5151_0051u32)
+    let d144k = run_decode(p144k, sl144, 128, 144, 128, 64, true, true, false, true, false, r144, mut sc, 1)?
+    let (p144p, _) = build_synthetic_packet(128, 144, sl144, 0x2000u32 | 0x10000 | 0x20000 | 0x80, false, true, false, false, 0x5151_0050u32)
+    let d144p = run_decode(p144p, sl144, 128, 144, 128, 64, false, true, false, true, false, r144, mut sc, 1)?
+
+    let kb2f = port_bytes.FourCc.from_bytes(b"KB2f").to_u32_le()
+    let sl112 = compute_slices(kb2f, 0, 64, 112)
+    let r112 = make_patterned_planes(64, 112, 32, true, false, 0x41)
+    let (p112p, _) = build_synthetic_packet(64, 112, sl112, 0x2000u32 | 0x10000 | 0x20000 | 0x80, false, true, false, false, 0x5151_0070u32)
+    let d112p = run_decode(p112p, sl112, 64, 112, 64, 32, false, true, false, true, false, r112, mut sc, 1)?
+
+    let pkt_h = fnv1a_update(fnv1a_update(0xCBF2_9CE4_8422_2325u64, key_pkt), p_pkt)
+    assert pkt_h == 0x37B1_E2B8_CCB2_2A71u64
+    assert hash_owned_planes(key) == 0x57F6_3AF9_B106_A55Au64
+    assert hash_owned_planes(pf) == 0x7E38_93B6_8A3F_0A13u64
+    assert hash_owned_planes(ca) == 0x5578_C59D_8C2D_F879u64
+    assert hash_owned_planes(d144k) == 0x3E41_8A3B_A0C7_C170u64
+    assert hash_owned_planes(d144p) == 0x184B_25ED_220E_59A8u64
+    assert hash_owned_planes(d112p) == 0xFC1A_7868_DD25_C71Au64
+
+    let st: u64 = 0xB14C_1DC7_0000_0001u64
+    let dh: u64 = 0xCBF2_9CE4_8422_2325u64
+    let le2: [u8; 2] = [0u8; 2]
+    for _ in 0u64..64 {
+        let c: [i16; 64] = [0i16; 64]
+        for slot in mut c { slot = xorshift64(mut st).to_i16() }
+        let o: [i16; 64] = [0i16; 64]
+        idct8x8(c, mut o, 0, 8)
+        for v in o {
+            std.bytes.store_u16_le_slice(mut le2, 0, v.to_u16())
+            dh = fnv1a_update(dh, le2)
+        }
+    }
+    let plane: [u8; 1920] = [0u8; 1920]
+    for b in mut plane { b = xorshift64(mut st).to_u8() }
+    let mc_dst: [u8; 256] = [0u8; 256]
+    let modes: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)]
+    let coords: [(i32, i32); 4] = [(-3i32, -2i32), (0, 0), (15, 11), (30, 22)]
+    for m in modes {
+        for c in coords {
+            mc_luma_16x16(plane, 48, c.0, c.1, mut mc_dst, 0, 16, HalfPel { hx: m.0, hy: m.1 })
+            dh = fnv1a_update(dh, mc_dst)
+        }
+    }
+    let ch_dst: [u8; 64] = [0u8; 64]
+    for dx in 0u32..4 {
+        for dy in 0u32..4 {
+            mc_chroma_8x8(plane, 48, 7, 9, mut ch_dst, 0, 8, dx, dy)
+            dh = fnv1a_update(dh, ch_dst)
+        }
+    }
+    for _ in 0u64..32 {
+        let a: [u16; 4] = [xorshift64(mut st).to_u16(); 4]
+        let b: [u16; 4] = [xorshift64(mut st).to_u16(); 4]
+        let c: [u16; 4] = [xorshift64(mut st).to_u16(); 4]
+        let sd: [u8; 128] = [0u8; 128]
+        smooth_dc_pair(a, b, c, 2040, mut sd, 0, 16, 3)
+        dh = fnv1a_update(dh, sd)
+    }
+    assert dh == 0x1703_5248_0827_B4DDu64
+
+    let bmp: [u8; 16] = [0u8; 16]
+    let rle_data: [u8; 16] = [0x95, 0x3A, 0xF1, 0x0C, 0x7E, 0x55, 0xA3, 0x80, 0x11, 0x22, 0x33, 0x44, 0xFF, 0x00, 0xAA, 0x55]
+    let rbs = BitReader.new(rle_data, 0)
+    decode_rle_bitmap(mut bmp, 1, mut rbs, 63)
+    assert fnv1a_update(0xCBF2_9CE4_8422_2325u64, bmp) == 0xFD69_BE15_03FD_32E8u64
+    assert rbs.byte_pos() == 8
+}

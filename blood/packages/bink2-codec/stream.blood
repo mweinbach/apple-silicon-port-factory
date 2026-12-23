@@ -1,0 +1,451 @@
+namespace bink2_codec
+
+// Pure-Blood streaming Bink 2 (`KB2f`..`KB2n`) container parser and sequential YUV420p decoder.
+//
+// Used by offline asset optimizers to decode any standalone `.bk2` or embedded `KB2*` stream
+// into planar YUV420p frames without relying on external Bink binaries.
+
+/// Standard 44-byte Bink 2 / Bink 1 (`Bk2FileHeader`) file header at offset `0x00`.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Bk2FileHeader {
+    pub magic: [u8; 4]
+    pub file_size_minus_8: u32
+    pub frames: u32
+    pub largest_frame_size: u32
+    pub frames_dup: u32
+    pub width: u32
+    pub height: u32
+    pub fps_num: u32
+    pub fps_den: u32
+    pub video_flags: u32
+    pub num_tracks: u32
+}
+
+priv fn parse_bk2_header_inner(bytes: [u8]) -> Bk2FileHeader fails { port_bytes.BytesError } {
+    let r = port_bytes.Reader.new(bytes)
+    let magic = r.fourcc()?.bytes
+    let file_size_minus_8 = r.u32_le()?
+    let frames = r.u32_le()?
+    let largest_frame_size = r.u32_le()?
+    let frames_dup = r.u32_le()?
+    let width = r.u32_le()?
+    let height = r.u32_le()?
+    let fps_num = r.u32_le()?
+    let fps_den = r.u32_le()?
+    let video_flags = r.u32_le()?
+    let num_tracks = r.u32_le()?
+    Bk2FileHeader {
+        magic,
+        file_size_minus_8,
+        frames,
+        largest_frame_size,
+        frames_dup,
+        width,
+        height,
+        fps_num,
+        fps_den,
+        video_flags,
+        num_tracks,
+    }
+}
+
+pub fn Bk2FileHeader.parse(bytes: [u8]) -> Option<Bk2FileHeader> {
+    if bytes.len() < 0x2C {
+        return .None
+    }
+    let .Ok(h) = (try parse_bk2_header_inner(bytes)) else { return .None }
+    .Some(h)
+}
+
+pub fn Bk2FileHeader.to_bytes(h: Bk2FileHeader) -> [u8; 44] {
+    let out: [u8; 44] = [0u8; 44]
+    out[0] = h.magic[0]
+    out[1] = h.magic[1]
+    out[2] = h.magic[2]
+    out[3] = h.magic[3]
+    std.bytes.store_u32_le_slice(mut out, 0x04, h.file_size_minus_8)
+    std.bytes.store_u32_le_slice(mut out, 0x08, h.frames)
+    std.bytes.store_u32_le_slice(mut out, 0x0C, h.largest_frame_size)
+    std.bytes.store_u32_le_slice(mut out, 0x10, h.frames_dup)
+    std.bytes.store_u32_le_slice(mut out, 0x14, h.width)
+    std.bytes.store_u32_le_slice(mut out, 0x18, h.height)
+    std.bytes.store_u32_le_slice(mut out, 0x1C, h.fps_num)
+    std.bytes.store_u32_le_slice(mut out, 0x20, h.fps_den)
+    std.bytes.store_u32_le_slice(mut out, 0x24, h.video_flags)
+    std.bytes.store_u32_le_slice(mut out, 0x28, h.num_tracks)
+    out
+}
+
+pub fn Bk2FileHeader.fourcc(h: Bk2FileHeader) -> u32 {
+    port_bytes.FourCc.from_bytes(h.magic).to_u32_le()
+}
+
+pub fn Bk2FileHeader.display_width(h: Bk2FileHeader) -> u32 {
+    std.num.max(h.width & 0x7FFFu32, 16u32)
+}
+
+pub fn Bk2FileHeader.display_height(h: Bk2FileHeader) -> u32 {
+    std.num.max(h.height & 0x7FFFu32, 16u32)
+}
+
+pub fn Bk2FileHeader.has_alpha(h: Bk2FileHeader) -> bool {
+    (h.video_flags & 0x0010_0000u32) != 0
+}
+
+pub fn Bk2FileHeader.has_hdr(h: Bk2FileHeader) -> bool {
+    (h.video_flags & 0x0000_0004u32) != 0
+}
+
+pub fn Bk2FileHeader.is_full_range(h: Bk2FileHeader) -> bool {
+    (h.video_flags & 0x0000_0010u32) != 0
+}
+
+pub fn is_bink2_magic(fourcc: u32) -> bool {
+    let b = port_bytes.FourCc.from_u32_le(fourcc).bytes
+    b == b"KB2f"
+        || b == b"KB2g"
+        || b == b"KB2h"
+        || b == b"KB2i"
+        || b == b"KB2j"
+        || b == b"KB2k"
+        || b == b"KB2m"
+        || b == b"KB2n"
+}
+
+pub fn has_extended_header(fourcc: u32) -> bool {
+    let b = port_bytes.FourCc.from_u32_le(fourcc).bytes
+    b == b"KB2i"
+        || b == b"KB2j"
+        || b == b"KB2k"
+        || b == b"KB2m"
+        || b == b"KB2n"
+        || b == b"BIKk"
+}
+
+/// Convert a 32-bit Bink frame offset table into wrap-aware 64-bit offsets.
+/// Bit 0 of each entry indicates a keyframe; upper bits are the 4-byte aligned offset.
+/// Returns `(offsets, highest_rate_bytes_per_sec, highest_rate_frame)`.
+pub fn expand_frame_offsets(
+    frames: u64,
+    raw_offs: [u32],
+    fps_rounded: u32,
+) -> Option<(Vec<u64>, u64, u32)> {
+    let out: Vec<u64> = Vec.with_capacity(frames + 1)
+    for i in 0u64..=frames {
+        let v: u64 = if i < raw_offs.len() { raw_offs[i].to_u64() } else { 0 }
+        out.push(v)
+    }
+    let wrap: u64 = 0
+    for i in 0u64..frames {
+        let cur = out[i]
+        out[i] = cur + wrap
+        let next = out[i + 1]
+        let diff = (next & ~3u64).to_i64() - (cur & ~3u64).to_i64()
+        if diff > 0x1000_0000i64 {
+            return .None
+        }
+        if diff < 1 {
+            wrap += 0x1_0000_0000u64
+        }
+    }
+    out[frames] += wrap
+
+    let span = std.num.max(fps_rounded, 1u32).to_u64()
+    let highest_rate: u64 = 0
+    let highest_frame: u32 = 0
+    if frames > span {
+        for i in 0u64..(frames - span) {
+            let bytes = (out[i + span] & ~3u64).saturating_sub(out[i] & ~3u64)
+            if bytes > highest_rate {
+                highest_rate = bytes
+                highest_frame = i.to_u32()
+            }
+        }
+    }
+    if highest_rate == 0 && frames > 0 {
+        let total = (out[frames] & ~3u64).saturating_sub(out[0] & ~3u64)
+        highest_rate = total.saturating_mul(span) / frames
+    }
+    .Some((move out, highest_rate, highest_frame))
+}
+
+priv fn filled_bytes(len: u64, val: u8) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.resize_u8(len, val)
+    v
+}
+
+/// Sequential in-memory Bink 2 decoder producing tight even-dimension planar YUV420p frames.
+pub struct Bink2StreamDecoder {
+    priv data: [u8]
+    pub header: Bk2FileHeader
+    pub width: u32
+    pub height: u32
+    /// Even-aligned output dimensions suitable for `yuv420p` encoders.
+    pub yuv_width: u32
+    pub yuv_height: u32
+    priv ya_width: u64
+    priv ya_height: u64
+    priv ya_pitch: u64
+    priv crcb_pitch: u64
+    priv slices: SliceInfo
+    priv frame_offsets: Vec<u64>
+    priv num_tracks: u64
+    priv has_alpha: bool
+    priv has_hdr: bool
+    priv y_dst: Vec<u8>
+    priv y_ref: Vec<u8>
+    priv cr_dst: Vec<u8>
+    priv cr_ref: Vec<u8>
+    priv cb_dst: Vec<u8>
+    priv cb_ref: Vec<u8>
+    priv a_dst: Vec<u8>
+    priv a_ref: Vec<u8>
+    priv h_dst: Vec<u8>
+    priv h_ref: Vec<u8>
+    priv next_frame: u64
+    priv scratch: DecodeScratch
+}
+
+pub fn Bink2StreamDecoder.open(data: [u8]) -> Bink2StreamDecoder from { data } fails { Bink2Error } {
+    let .Some(header) = Bk2FileHeader.parse(data) else { fail .HeaderTooShort }
+    let fourcc = header.fourcc()
+    if !is_bink2_magic(fourcc) {
+        fail .UnsupportedMagic
+    }
+    if header.frames == 0 || header.width == 0 || header.height == 0 {
+        fail .InvalidHeader
+    }
+
+    let width = header.display_width()
+    let height = header.display_height()
+    let yuv_width = (width + 1) & ~1u32
+    let yuv_height = (height + 1) & ~1u32
+    let frames = header.frames.to_u64()
+    let num_tracks = std.num.min(header.num_tracks & 0x3FFFu32, 256u32).to_u64()
+    let has_alpha = header.has_alpha()
+    let has_hdr = header.has_hdr()
+
+    let extra_hdr_bytes: u64 = if has_extended_header(fourcc) {
+        let base = (header.video_flags >> 24).to_u64() * 4 + 4
+        if has_hdr {
+            base + 12
+        } else if (header.video_flags & 0x10000u32) != 0 {
+            base + 24
+        } else {
+            base
+        }
+    } else {
+        0
+    }
+
+    let tables_off = 0x2Cu64 + extra_hdr_bytes
+    let .Ok(t_plus_f) = (try port_bytes.checked_add_u64(num_tracks * 3, frames)) else {
+        fail .TablesOverflow
+    }
+    let .Ok(tables_dwords) = (try port_bytes.checked_add_u64(t_plus_f, 1)) else {
+        fail .TablesOverflow
+    }
+    let .Ok(tables_bytes) = (try port_bytes.checked_mul_u64(tables_dwords, 4)) else {
+        fail .TablesOverflow
+    }
+    let .Ok(tables_end) = (try port_bytes.checked_add_u64(tables_off, tables_bytes)) else {
+        fail .TablesOverflow
+    }
+    if tables_end > data.len() {
+        fail .OffsetTableTruncated
+    }
+
+    let fo_base = tables_off + num_tracks * 3 * 4
+    let raw_fo: Vec<u32> = Vec.with_capacity(frames + 1)
+    for i in 0u64..=frames {
+        let .Ok(off) = (try port_bytes.read_u32_le(data, fo_base + i * 4)) else {
+            fail .OffsetTableTruncated
+        }
+        raw_fo.push(off)
+    }
+
+    let fps_num = std.num.max(header.fps_num, 1u32)
+    let fps_den = std.num.max(header.fps_den, 1u32)
+    let fps_rounded = std.num.max((fps_den >> 1).saturating_add(fps_num) / fps_den, 1u32)
+    let .Some((frame_offsets, _, _)) = expand_frame_offsets(frames, raw_fo, fps_rounded) else {
+        fail .InvalidFrameOffsetTable
+    }
+
+    let open_flags = header.video_flags & 0x0006_0017u32
+    let slices = compute_slices(fourcc, open_flags, width, height)
+
+    let ya_width = ((width + 31) & ~31u32).to_u64()
+    let ya_height = ((height + 15) & ~15u32).to_u64()
+    let crcb_w = ya_width >> 1
+    let crcb_h = ya_height >> 1
+    let ya_pitch = (ya_width + 15) & ~15u64
+    let crcb_pitch = (crcb_w + 15) & ~15u64
+    let ya_bytes = ya_pitch * ya_height
+    let crcb_bytes = crcb_pitch * crcb_h
+
+    let a_dst: Vec<u8> = if has_alpha { filled_bytes(ya_bytes, 0xFFu8) } else { [] }
+    let a_ref: Vec<u8> = if has_alpha { filled_bytes(ya_bytes, 0xFFu8) } else { [] }
+    let h_dst: Vec<u8> = if has_hdr { filled_bytes(ya_bytes, 0x00u8) } else { [] }
+    let h_ref: Vec<u8> = if has_hdr { filled_bytes(ya_bytes, 0x00u8) } else { [] }
+
+    Bink2StreamDecoder {
+        data,
+        header,
+        width,
+        height,
+        yuv_width,
+        yuv_height,
+        ya_width,
+        ya_height,
+        ya_pitch,
+        crcb_pitch,
+        slices,
+        frame_offsets: move frame_offsets,
+        num_tracks,
+        has_alpha,
+        has_hdr,
+        y_dst: filled_bytes(ya_bytes, 0x10u8),
+        y_ref: filled_bytes(ya_bytes, 0x10u8),
+        cr_dst: filled_bytes(crcb_bytes, 0x80u8),
+        cr_ref: filled_bytes(crcb_bytes, 0x80u8),
+        cb_dst: filled_bytes(crcb_bytes, 0x80u8),
+        cb_ref: filled_bytes(crcb_bytes, 0x80u8),
+        a_dst: move a_dst,
+        a_ref: move a_ref,
+        h_dst: move h_dst,
+        h_ref: move h_ref,
+        next_frame: 0,
+        scratch: DecodeScratch.new(),
+    }
+}
+
+pub fn Bink2StreamDecoder.total_frames(dec: Bink2StreamDecoder) -> u64 {
+    dec.header.frames.to_u64()
+}
+
+/// Decode the next frame and write tight planar `YUV420p` (`Y`, then `U=Cb`, then `V=Cr`)
+/// of size `yuv_width * yuv_height * 3 / 2` into `out_yuv420p`.
+/// Returns `false` once all frames have been decoded.
+pub fn Bink2StreamDecoder.decode_next_yuv420p(
+    mut dec: Bink2StreamDecoder,
+    mut out_yuv420p: Vec<u8>,
+) -> bool fails { Bink2Error } {
+    let idx = dec.next_frame
+    if idx >= dec.total_frames() {
+        return false
+    }
+
+    let raw_start = dec.frame_offsets[idx]
+    let raw_end = dec.frame_offsets[idx + 1]
+    let is_key = (raw_start & 1) != 0
+    let start_off = raw_start & ~3u64
+    let end_off = raw_end & ~3u64
+    if end_off <= start_off || end_off > dec.data.len() {
+        fail .FrameOutOfBounds { frame: idx + 1 }
+    }
+
+    let pos: u64 = 0
+    {
+        let pkt = dec.data[start_off..end_off]
+        for _ in 0u64..dec.num_tracks {
+            if pkt.len() - pos < 4 {
+                pos = pkt.len()
+                break
+            }
+            let alen = std.bytes.load_u32_le(pkt, pos).to_u64()
+            pos = pos.saturating_add(4).saturating_add(alen)
+            if pos >= pkt.len() {
+                pos = pkt.len()
+                break
+            }
+        }
+        if pkt.len() - pos < 8 {
+            fail .FramePayloadTruncated { frame: idx + 1 }
+        }
+    }
+
+    let dims = PlaneLayout {
+        ya_width: dec.ya_width,
+        ya_height: dec.ya_height,
+        ya_pitch: dec.ya_pitch,
+        crcb_pitch: dec.crcb_pitch,
+    }
+    let slices = dec.slices
+    let has_alpha = dec.has_alpha
+    let has_hdr = dec.has_hdr
+    let dy = std.mem.replace(mut dec.y_dst, [])
+    let dcr = std.mem.replace(mut dec.cr_dst, [])
+    let dcb = std.mem.replace(mut dec.cb_dst, [])
+    let da = std.mem.replace(mut dec.a_dst, [])
+    let dh = std.mem.replace(mut dec.h_dst, [])
+    let scratch = std.mem.replace(mut dec.scratch, DecodeScratch.new())
+    let res = try decode_frame_vecs_mode(
+        dec.data[start_off + pos..end_off],
+        slices,
+        is_key,
+        has_alpha,
+        has_hdr,
+        dims,
+        mut dy,
+        mut dcr,
+        mut dcb,
+        mut da,
+        has_alpha,
+        mut dh,
+        has_hdr,
+        dec.y_ref,
+        dec.cr_ref,
+        dec.cb_ref,
+        dec.a_ref,
+        has_alpha,
+        dec.h_ref,
+        has_hdr,
+        mut scratch,
+        1,
+    )
+    dec.y_dst = move dy
+    dec.cr_dst = move dcr
+    dec.cb_dst = move dcb
+    dec.a_dst = move da
+    dec.h_dst = move dh
+    dec.scratch = move scratch
+    res?
+
+    let yw = dec.yuv_width.to_u64()
+    let yh = dec.yuv_height.to_u64()
+    let cw = yw >> 1
+    let ch = yh >> 1
+    let frame_bytes = yw * yh + cw * ch * 2
+    out_yuv420p.clear()
+    out_yuv420p.reserve(frame_bytes)
+
+    // Y plane
+    for row in 0u64..yh {
+        let off = row * dec.ya_pitch
+        out_yuv420p.push_bytes(dec.y_dst[off..off + yw])
+    }
+    // U (Cb) plane
+    for row in 0u64..ch {
+        let off = row * dec.crcb_pitch
+        out_yuv420p.push_bytes(dec.cb_dst[off..off + cw])
+    }
+    // V (Cr) plane
+    for row in 0u64..ch {
+        let off = row * dec.crcb_pitch
+        out_yuv420p.push_bytes(dec.cr_dst[off..off + cw])
+    }
+
+    std.mem.swap(mut dec.y_dst, mut dec.y_ref)
+    std.mem.swap(mut dec.cr_dst, mut dec.cr_ref)
+    std.mem.swap(mut dec.cb_dst, mut dec.cb_ref)
+    if dec.has_alpha {
+        std.mem.swap(mut dec.a_dst, mut dec.a_ref)
+    }
+    if dec.has_hdr {
+        std.mem.swap(mut dec.h_dst, mut dec.h_ref)
+    }
+    dec.next_frame += 1
+    true
+}

@@ -1,0 +1,809 @@
+namespace bink2_codec
+
+// Clean-room bit-exact scalar DSP primitives for the Bink 2 (`KB2f`..`KB2n`, integer path)
+// video decoder.
+//
+// All stride parameters are expressed in elements (`u8` for byte planes, `i16` for residual
+// buffers). Arithmetic matches the reference x86-64 SSE2/SSSE3 routines bit-for-bit, including
+// `i16` wrapping operations, rounding biases, and fixed-point shifts.
+//
+// NEON SIMD dispatch (`dsp_neon.rs`) is intentionally omitted and deferred to Wave 2.
+
+priv fn clamp_u8_i16(x: i16) -> u8 {
+    if x <= 0 {
+        0u8
+    } else if x >= 255 {
+        255u8
+    } else {
+        x.to_u8()
+    }
+}
+
+priv fn copy_row_u8(mut dst: [u8], d: u64, src: [u8], s: u64, n: u64) {
+    for c in 0u64..n {
+        dst[d + c] = src[s + c]
+    }
+}
+
+/// 1D 8-point integer IDCT butterfly using `i16` wrapping arithmetic and arithmetic right shifts.
+@overflow(wrap)
+priv fn idct1d(x: [i16; 8]) -> [i16; 8] {
+    let a0 = x[0] + x[4]
+    let a1 = x[0] - x[4]
+    let a2 = (x[6] >> 1) + x[2] + (x[2] >> 2)
+    let a3 = (x[2] >> 1) - (x[6] + (x[6] >> 2))
+    let b0 = a0 + a2
+    let b3 = a0 - a2
+    let b1 = a1 + a3
+    let b2 = a1 - a3
+
+    let p0 = x[3] + x[5]
+    let p1 = x[3] - x[5]
+    let t1 = x[1] + p0
+    let t3 = x[1] - p0
+    let t7 = p1 + x[7]
+    let t5 = p1 - x[7]
+
+    let o0 = (t7 >> 2) + (t1 + (t1 >> 2) - (t1 >> 4))
+    let o3 = (t1 >> 2) - (t7 + (t7 >> 2) - (t7 >> 4))
+    let o1 = t5 - (t5 >> 2) - (t5 >> 4) + t3
+    let o2 = t3 - (t3 >> 2) - (t3 >> 4) - t5
+
+    [
+        b0 + o0,
+        b1 + o1,
+        b2 + o2,
+        b3 + o3,
+        b3 - o3,
+        b2 - o2,
+        b1 - o1,
+        b0 - o0,
+    ]
+}
+
+/// Internal 8x8 integer IDCT reading from `coeffs[coeffs_off..coeffs_off + 64]`.
+priv fn idct8x8_at(coeffs: [i16], coeffs_off: u64, mut out: [i16], out_off: u64, out_stride: u64) {
+    let p1: [[i16; 8]; 8] = [[0i16; 8]; 8]
+    for v in 0u64..8 {
+        let base = coeffs_off + v
+        let col_in: [i16; 8] = [
+            coeffs[base],
+            coeffs[base + 8],
+            coeffs[base + 16],
+            coeffs[base + 24],
+            coeffs[base + 32],
+            coeffs[base + 40],
+            coeffs[base + 48],
+            coeffs[base + 56],
+        ]
+        p1[v] = idct1d(col_in)
+    }
+
+    for x in 0u64..8 {
+        let row_in: [i16; 8] = [
+            p1[0][x], p1[1][x], p1[2][x], p1[3][x], p1[4][x], p1[5][x], p1[6][x], p1[7][x],
+        ]
+        let p2 = idct1d(row_in)
+        for y in 0u64..8 {
+            out[out_off + y * out_stride + x] = p2[y] >> 6
+        }
+    }
+}
+
+/// 8x8 integer IDCT.
+///
+/// `coeffs` is indexed as `[u * 8 + v]` where `u` is X-frequency and `v` is Y-frequency.
+/// Writes spatial `[y][x]` outputs (shifted by `>> 6`, no rounding bias) to `out`.
+pub fn idct8x8(coeffs: [i16; 64], mut out: [i16], out_off: u64, out_stride: u64) {
+    idct8x8_at(coeffs, 0, mut out, out_off, out_stride)
+}
+
+/// Fast-path DC-only 8x8 IDCT: fills an 8x8 tile with `dc >> 6`.
+pub fn idct8x8_dc(dc: i16, mut out: [i16], out_off: u64, out_stride: u64) {
+    let val = dc >> 6
+    for y in 0u64..8 {
+        let row_start = out_off + y * out_stride
+        for x in 0u64..8 {
+            out[row_start + x] = val
+        }
+    }
+}
+
+/// Clamps a 16x8 `i16` block to `0..=255` and stores it into `dst`.
+pub fn clamp_store_16x8(
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+    src: [i16],
+    src_off: u64,
+    src_stride: u64,
+) {
+    for r in 0u64..8 {
+        let d_off = dst_off + r * dst_stride
+        let s_off = src_off + r * src_stride
+        for c in 0u64..16 {
+            dst[d_off + c] = clamp_u8_i16(src[s_off + c])
+        }
+    }
+}
+
+/// Adds a 16x8 `i16` residual to an 8-bit prediction block (wrapping in `i16`), clamps to
+/// `0..=255`, and stores into `dst`.
+pub fn add_clamp_16x8(
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+    res: [i16],
+    res_off: u64,
+    res_stride: u64,
+    pred: [u8],
+    pred_off: u64,
+    pred_stride: u64,
+) {
+    for r in 0u64..8 {
+        let d_off = dst_off + r * dst_stride
+        let r_off = res_off + r * res_stride
+        let p_off = pred_off + r * pred_stride
+        for c in 0u64..16 {
+            let sum = pred[p_off + c].to_i16().wrapping_add(res[r_off + c])
+            dst[d_off + c] = clamp_u8_i16(sum)
+        }
+    }
+}
+
+/// Copies a 16x16 byte block from `src` to `dst`.
+pub fn copy_16x16(
+    src: [u8],
+    src_off: u64,
+    src_stride: u64,
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+) {
+    for r in 0u64..16 {
+        copy_row_u8(mut dst, dst_off + r * dst_stride, src, src_off + r * src_stride, 16)
+    }
+}
+
+/// Copies a 16x8 byte block from `src` to `dst`.
+pub fn copy_16x8(
+    src: [u8],
+    src_off: u64,
+    src_stride: u64,
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+) {
+    for r in 0u64..8 {
+        copy_row_u8(mut dst, dst_off + r * dst_stride, src, src_off + r * src_stride, 16)
+    }
+}
+
+/// Copies an 8x8 byte block from `src` to `dst`.
+pub fn copy_8x8(
+    src: [u8],
+    src_off: u64,
+    src_stride: u64,
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+) {
+    for r in 0u64..8 {
+        copy_row_u8(mut dst, dst_off + r * dst_stride, src, src_off + r * src_stride, 8)
+    }
+}
+
+priv fn sample_clamped(src: [u8], src_stride: u64, src_h: u64, x: i64, y: i64) -> u8 {
+    let cx = std.num.clamp(x, 0i64, src_stride.to_i64() - 1).to_u64()
+    let cy = std.num.clamp(y, 0i64, src_h.to_i64() - 1).to_u64()
+    src[cy * src_stride + cx]
+}
+
+/// Exact 6-tap half-pel interpolation filter (`[1, -4, 19, 19, -4, 1] / 32` with per-pair `>> 1`).
+@overflow(wrap)
+priv fn filter6_i16(a: i16, b: i16, c: i16, d: i16, e: i16, f: i16) -> i16 {
+    let t_af = (a + f) >> 1
+    let t_cd = ((c + d) * 19) >> 1
+    let t_be = (b + e) << 1
+    (t_af + t_cd - t_be + 8) >> 4
+}
+
+/// Horizontal and vertical half-pel flags for 16x16 luma motion compensation.
+@derive(Copy, Eq, Show)
+pub struct HalfPel {
+    pub hx: bool
+    pub hy: bool
+}
+
+/// 16x16 luma motion compensation with 6-tap half-pel interpolation.
+///
+/// Out-of-bounds reference coordinates are defensively clamped to the source plane extents.
+pub fn mc_luma_16x16(
+    src: [u8],
+    src_stride: u64,
+    src_x: i32,
+    src_y: i32,
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+    hp: HalfPel,
+) {
+    let hx = hp.hx
+    let hy = hp.hy
+    if src.is_empty() || src_stride == 0 {
+        return
+    }
+    let src_h = src.len() / src_stride
+    if src_h == 0 {
+        return
+    }
+    let sx0 = src_x.to_i64()
+    let sy0 = src_y.to_i64()
+
+    if !hx && !hy {
+        if src_x >= 0
+            && src_y >= 0
+            && src_x.to_u64() + 16 <= src_stride
+            && src_y.to_u64() + 16 <= src_h
+        {
+            let src_off = src_y.to_u64() * src_stride + src_x.to_u64()
+            copy_16x16(src, src_off, src_stride, mut dst, dst_off, dst_stride)
+        } else {
+            for r in 0u64..16 {
+                let d_off = dst_off + r * dst_stride
+                let y = sy0 + r.to_i64()
+                for c in 0u64..16 {
+                    dst[d_off + c] = sample_clamped(src, src_stride, src_h, sx0 + c.to_i64(), y)
+                }
+            }
+        }
+    } else if !hx && hy {
+        if src_x >= 0
+            && src_y >= 2
+            && src_x.to_u64() + 16 <= src_stride
+            && src_y.to_u64() + 19 <= src_h
+        {
+            let x0 = src_x.to_u64()
+            let y0 = src_y.to_u64() - 2
+            for r in 0u64..16 {
+                let base = (y0 + r) * src_stride + x0
+                let d_off = dst_off + r * dst_stride
+                for c in 0u64..16 {
+                    let v = filter6_i16(
+                        src[base + c].to_i16(),
+                        src[base + src_stride + c].to_i16(),
+                        src[base + 2 * src_stride + c].to_i16(),
+                        src[base + 3 * src_stride + c].to_i16(),
+                        src[base + 4 * src_stride + c].to_i16(),
+                        src[base + 5 * src_stride + c].to_i16(),
+                    )
+                    dst[d_off + c] = clamp_u8_i16(v)
+                }
+            }
+        } else {
+            for r in 0u64..16 {
+                let d_off = dst_off + r * dst_stride
+                let y = sy0 + r.to_i64()
+                for c in 0u64..16 {
+                    let x = sx0 + c.to_i64()
+                    let a = sample_clamped(src, src_stride, src_h, x, y - 2).to_i16()
+                    let b = sample_clamped(src, src_stride, src_h, x, y - 1).to_i16()
+                    let s0 = sample_clamped(src, src_stride, src_h, x, y).to_i16()
+                    let s1 = sample_clamped(src, src_stride, src_h, x, y + 1).to_i16()
+                    let e = sample_clamped(src, src_stride, src_h, x, y + 2).to_i16()
+                    let f = sample_clamped(src, src_stride, src_h, x, y + 3).to_i16()
+                    dst[d_off + c] = clamp_u8_i16(filter6_i16(a, b, s0, s1, e, f))
+                }
+            }
+        }
+    } else if hx && !hy {
+        if src_x >= 2
+            && src_y >= 0
+            && src_x.to_u64() + 19 <= src_stride
+            && src_y.to_u64() + 16 <= src_h
+        {
+            let x0 = src_x.to_u64() - 2
+            let y0 = src_y.to_u64()
+            for r in 0u64..16 {
+                let base = (y0 + r) * src_stride + x0
+                let d_off = dst_off + r * dst_stride
+                for c in 0u64..16 {
+                    let v = filter6_i16(
+                        src[base + c].to_i16(),
+                        src[base + c + 1].to_i16(),
+                        src[base + c + 2].to_i16(),
+                        src[base + c + 3].to_i16(),
+                        src[base + c + 4].to_i16(),
+                        src[base + c + 5].to_i16(),
+                    )
+                    dst[d_off + c] = clamp_u8_i16(v)
+                }
+            }
+        } else {
+            for r in 0u64..16 {
+                let d_off = dst_off + r * dst_stride
+                let y = sy0 + r.to_i64()
+                for c in 0u64..16 {
+                    let x = sx0 + c.to_i64()
+                    let a = sample_clamped(src, src_stride, src_h, x - 2, y).to_i16()
+                    let b = sample_clamped(src, src_stride, src_h, x - 1, y).to_i16()
+                    let s0 = sample_clamped(src, src_stride, src_h, x, y).to_i16()
+                    let s1 = sample_clamped(src, src_stride, src_h, x + 1, y).to_i16()
+                    let e = sample_clamped(src, src_stride, src_h, x + 2, y).to_i16()
+                    let f = sample_clamped(src, src_stride, src_h, x + 3, y).to_i16()
+                    dst[d_off + c] = clamp_u8_i16(filter6_i16(a, b, s0, s1, e, f))
+                }
+            }
+        }
+    } else {
+        let tmp: [[i16; 16]; 21] = [[0i16; 16]; 21]
+        if src_x >= 2
+            && src_y >= 2
+            && src_x.to_u64() + 19 <= src_stride
+            && src_y.to_u64() + 19 <= src_h
+        {
+            let x0 = src_x.to_u64() - 2
+            let y0 = src_y.to_u64() - 2
+            for ry in 0u64..21 {
+                let base = (y0 + ry) * src_stride + x0
+                for c in 0u64..16 {
+                    tmp[ry][c] = filter6_i16(
+                        src[base + c].to_i16(),
+                        src[base + c + 1].to_i16(),
+                        src[base + c + 2].to_i16(),
+                        src[base + c + 3].to_i16(),
+                        src[base + c + 4].to_i16(),
+                        src[base + c + 5].to_i16(),
+                    )
+                }
+            }
+        } else {
+            for ry in 0u64..21 {
+                let y = sy0 + ry.to_i64() - 2
+                for c in 0u64..16 {
+                    let x = sx0 + c.to_i64()
+                    let a = sample_clamped(src, src_stride, src_h, x - 2, y).to_i16()
+                    let b = sample_clamped(src, src_stride, src_h, x - 1, y).to_i16()
+                    let s0 = sample_clamped(src, src_stride, src_h, x, y).to_i16()
+                    let s1 = sample_clamped(src, src_stride, src_h, x + 1, y).to_i16()
+                    let e = sample_clamped(src, src_stride, src_h, x + 2, y).to_i16()
+                    let f = sample_clamped(src, src_stride, src_h, x + 3, y).to_i16()
+                    tmp[ry][c] = filter6_i16(a, b, s0, s1, e, f)
+                }
+            }
+        }
+
+        for r in 0u64..16 {
+            let d_off = dst_off + r * dst_stride
+            for c in 0u64..16 {
+                let v = filter6_i16(
+                    tmp[r][c],
+                    tmp[r + 1][c],
+                    tmp[r + 2][c],
+                    tmp[r + 3][c],
+                    tmp[r + 4][c],
+                    tmp[r + 5][c],
+                )
+                dst[d_off + c] = clamp_u8_i16(v)
+            }
+        }
+    }
+}
+
+/// Exact fixed-point `.4` 1D quarter-pel interpolation (`0..4` fraction).
+priv fn qpel_lerp(a: i16, b: i16, frac: u32) -> i16 {
+    match frac & 3 {
+        0 => a
+        1 => a.wrapping_add(b.wrapping_sub(a) >> 2)
+        2 => ((a.to_u16().to_u32() + b.to_u16().to_u32() + 1) >> 1).to_i16()
+        _ => b.wrapping_add(a.wrapping_sub(b) >> 2)
+    }
+}
+
+/// 8x8 chroma quarter-pel bilinear motion compensation.
+///
+/// `dx` and `dy` are X and Y quarter-pel fractions (`0..4`, masked with `& 3`).
+/// Out-of-bounds reference coordinates are defensively clamped to the source plane extents.
+pub fn mc_chroma_8x8(
+    src: [u8],
+    src_stride: u64,
+    src_x: i32,
+    src_y: i32,
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+    dx_in: u32,
+    dy_in: u32,
+) {
+    if src.is_empty() || src_stride == 0 {
+        return
+    }
+    let src_h = src.len() / src_stride
+    if src_h == 0 {
+        return
+    }
+    let dx = dx_in & 3
+    let dy = dy_in & 3
+    let sx0 = src_x.to_i64()
+    let sy0 = src_y.to_i64()
+
+    if dx == 0 && dy == 0 {
+        if src_x >= 0
+            && src_y >= 0
+            && src_x.to_u64() + 8 <= src_stride
+            && src_y.to_u64() + 8 <= src_h
+        {
+            let src_off = src_y.to_u64() * src_stride + src_x.to_u64()
+            copy_8x8(src, src_off, src_stride, mut dst, dst_off, dst_stride)
+        } else {
+            for r in 0u64..8 {
+                let d_off = dst_off + r * dst_stride
+                let y = sy0 + r.to_i64()
+                for c in 0u64..8 {
+                    dst[d_off + c] = sample_clamped(src, src_stride, src_h, sx0 + c.to_i64(), y)
+                }
+            }
+        }
+        return
+    }
+
+    let need_x: u64 = if dx != 0 { 9 } else { 8 }
+    let need_y: u64 = if dy != 0 { 9 } else { 8 }
+
+    if src_x >= 0
+        && src_y >= 0
+        && src_x.to_u64() + need_x <= src_stride
+        && src_y.to_u64() + need_y <= src_h
+    {
+        let x0 = src_x.to_u64()
+        let y0 = src_y.to_u64()
+        for r in 0u64..8 {
+            let row0_base = (y0 + r) * src_stride + x0
+            let row1_base = if dy != 0 { row0_base + src_stride } else { row0_base }
+            let d_off = dst_off + r * dst_stride
+            for c in 0u64..8 {
+                let a = src[row0_base + c].to_i16() << 4
+                let b = if dx != 0 { src[row0_base + c + 1].to_i16() << 4 } else { a }
+                let c0 = src[row1_base + c].to_i16() << 4
+                let d0 = if dx != 0 { src[row1_base + c + 1].to_i16() << 4 } else { c0 }
+                let h0 = qpel_lerp(a, b, dx)
+                let h1 = qpel_lerp(c0, d0, dx)
+                let v = qpel_lerp(h0, h1, dy)
+                dst[d_off + c] = clamp_u8_i16(v.wrapping_add(8) >> 4)
+            }
+        }
+    } else {
+        for r in 0u64..8 {
+            let d_off = dst_off + r * dst_stride
+            let y = sy0 + r.to_i64()
+            for c in 0u64..8 {
+                let x = sx0 + c.to_i64()
+                let a = sample_clamped(src, src_stride, src_h, x, y).to_i16() << 4
+                let b = sample_clamped(src, src_stride, src_h, x + 1, y).to_i16() << 4
+                let c0 = sample_clamped(src, src_stride, src_h, x, y + 1).to_i16() << 4
+                let d0 = sample_clamped(src, src_stride, src_h, x + 1, y + 1).to_i16() << 4
+                let h0 = qpel_lerp(a, b, dx)
+                let h1 = qpel_lerp(c0, d0, dx)
+                let v = qpel_lerp(h0, h1, dy)
+                dst[d_off + c] = clamp_u8_i16(v.wrapping_add(8) >> 4)
+            }
+        }
+    }
+}
+
+/// Signed 16x16 -> high 16 bits (`PMULHW`).
+priv fn pmulhw(a: i16, b: i16) -> i16 {
+    ((a.to_i32() * b.to_i32()) >> 16).to_i16()
+}
+
+/// 8-tap smooth DC interpolation kernel matching SSE2 `pmulhw` + `psraw`.
+@overflow(wrap)
+priv fn interp8(base: i16, d_prev: i16, d_next: i16) -> [i16; 8] {
+    [
+        base + pmulhw(d_prev, 0x6800i16),
+        base + pmulhw(d_prev, 0x4800i16) + (d_next >> 7),
+        base + pmulhw(d_prev, 0x3000i16) + (d_next >> 5),
+        base + pmulhw(d_prev, 0x1C00i16) + (d_next >> 4),
+        base + pmulhw(d_next, 0x1C00i16) + (d_prev >> 4),
+        base + pmulhw(d_next, 0x3000i16) + (d_prev >> 5),
+        base + pmulhw(d_next, 0x4800i16) + (d_prev >> 7),
+        base + pmulhw(d_next, 0x6800i16),
+    ]
+}
+
+priv fn gate_dc_neighbor(n_raw: i16, c_raw: i16, thresh: i16, fallback: i16) -> i16 {
+    let d1 = n_raw.wrapping_sub(c_raw)
+    let d2 = c_raw.wrapping_sub(n_raw)
+    if std.num.max(d1, d2) < thresh {
+        (n_raw.to_u16() & 0x1FFFu16).to_i16()
+    } else {
+        fallback
+    }
+}
+
+priv fn smooth_dc_block(
+    row_above: [u16; 4],
+    row_curr: [u16; 4],
+    row_below: [u16; 4],
+    k: u64,
+    thresh: i16,
+    mut dst: [u8],
+    block_off: u64,
+    dst_stride: u64,
+) {
+    let c_raw = row_curr[k].to_i16()
+    let l_raw = row_curr[k - 1].to_i16()
+    let r_raw = row_curr[k + 1].to_i16()
+    let t_raw = row_above[k].to_i16()
+    let b_raw = row_below[k].to_i16()
+    let tl_raw = row_above[k - 1].to_i16()
+    let tr_raw = row_above[k + 1].to_i16()
+    let bl_raw = row_below[k - 1].to_i16()
+    let br_raw = row_below[k + 1].to_i16()
+
+    let c_dc = (c_raw.to_u16() & 0x1FFFu16).to_i16()
+    let l = gate_dc_neighbor(l_raw, c_raw, thresh, c_dc)
+    let r = gate_dc_neighbor(r_raw, c_raw, thresh, c_dc)
+    let t = gate_dc_neighbor(t_raw, c_raw, thresh, c_dc)
+    let b = gate_dc_neighbor(b_raw, c_raw, thresh, c_dc)
+    let tl = gate_dc_neighbor(tl_raw, c_raw, thresh, l)
+    let tr = gate_dc_neighbor(tr_raw, c_raw, thresh, r)
+    let bl = gate_dc_neighbor(bl_raw, c_raw, thresh, l)
+    let br = gate_dc_neighbor(br_raw, c_raw, thresh, r)
+
+    let row_c = interp8(c_dc.wrapping_add(4), l.wrapping_sub(c_dc), r.wrapping_sub(c_dc))
+    let row_t = interp8(t.wrapping_add(4), tl.wrapping_sub(t), tr.wrapping_sub(t))
+    let row_b = interp8(b.wrapping_add(4), bl.wrapping_sub(b), br.wrapping_sub(b))
+
+    for x in 0u64..8 {
+        let col = interp8(
+            row_c[x],
+            row_t[x].wrapping_sub(row_c[x]),
+            row_b[x].wrapping_sub(row_c[x]),
+        )
+        for y in 0u64..8 {
+            dst[block_off + y * dst_stride + x] = clamp_u8_i16(col[y] >> 3)
+        }
+    }
+}
+
+/// Smooths a pair of adjacent DC-only 8x8 blocks using their 3x4 neighbor DC grid.
+///
+/// - `mask == 0`: no-op
+/// - `mask & 1 != 0`: smooth left 8x8 block at `dst_off`
+/// - `mask & 2 != 0`: smooth right 8x8 block at `dst_off + 8`
+pub fn smooth_dc_pair(
+    row_above: [u16; 4],
+    row_curr: [u16; 4],
+    row_below: [u16; 4],
+    thresh: i16,
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+    mask: u32,
+) {
+    if (mask & 1) != 0 {
+        smooth_dc_block(row_above, row_curr, row_below, 1, thresh, mut dst, dst_off, dst_stride)
+    }
+    if (mask & 2) != 0 {
+        smooth_dc_block(row_above, row_curr, row_below, 2, thresh, mut dst, dst_off + 8, dst_stride)
+    }
+}
+
+/// Vertical edge deblocking filter across 8 rows.
+///
+/// `dst_off` points to `(x_boundary, y_top)`; modifies columns `x - 2, x - 1, x, x + 1`.
+pub fn deblock_vert_8(mut dst: [u8], dst_off: u64, dst_stride: u64, weight_idx: u64) {
+    let w = DEBLOCK_WEIGHTS[weight_idx & 15]
+    if !w[0] && !w[1] && !w[2] && !w[3] {
+        return
+    }
+    for r in 0u64..8 {
+        let p = dst_off + r * dst_stride
+        let d = dst[p].to_i16() - dst[p - 1].to_i16()
+        let d1 = (d + 2) >> 2
+        let d2 = (d + 4) >> 3
+        if w[0] {
+            dst[p - 2] = clamp_u8_i16(dst[p - 2].to_i16() + d2)
+        }
+        if w[1] {
+            dst[p - 1] = clamp_u8_i16(dst[p - 1].to_i16() + d1)
+        }
+        if w[2] {
+            dst[p] = clamp_u8_i16(dst[p].to_i16() - d1)
+        }
+        if w[3] {
+            dst[p + 1] = clamp_u8_i16(dst[p + 1].to_i16() - d2)
+        }
+    }
+}
+
+priv fn deblock_horiz_half(mut dst: [u8], base: u64, dst_stride: u64, w: [bool; 4]) {
+    if !w[0] && !w[1] && !w[2] && !w[3] {
+        return
+    }
+    for c in 0u64..8 {
+        let r0 = base + c
+        let r1 = r0 + dst_stride
+        let r2 = r1 + dst_stride
+        let r3 = r2 + dst_stride
+        let d = dst[r2].to_i16() - dst[r1].to_i16()
+        let d1 = (d + 2) >> 2
+        let d2 = (d + 4) >> 3
+        if w[0] {
+            dst[r0] = clamp_u8_i16(dst[r0].to_i16() + d2)
+        }
+        if w[1] {
+            dst[r1] = clamp_u8_i16(dst[r1].to_i16() + d1)
+        }
+        if w[2] {
+            dst[r2] = clamp_u8_i16(dst[r2].to_i16() - d1)
+        }
+        if w[3] {
+            dst[r3] = clamp_u8_i16(dst[r3].to_i16() - d2)
+        }
+    }
+}
+
+/// Horizontal edge deblocking filter across 16 columns (two 8-column halves).
+///
+/// `dst_off` points to `(x_left, y_boundary - 2)`; modifies rows `y - 2, y - 1, y, y + 1`.
+pub fn deblock_horiz_16(
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+    left_weight_idx: u64,
+    right_weight_idx: u64,
+) {
+    let wl = DEBLOCK_WEIGHTS[left_weight_idx & 15]
+    let wr = DEBLOCK_WEIGHTS[right_weight_idx & 15]
+    deblock_horiz_half(mut dst, dst_off, dst_stride, wl)
+    deblock_horiz_half(mut dst, dst_off + 8, dst_stride, wr)
+}
+
+priv fn should_smooth_inter(a: u16, b: u16) -> bool {
+    if (a | b) <= 0x1FFFu16 {
+        return false
+    }
+    if (a & b) >= 0x6000u16 {
+        let diff = (a ^ 0x1000u16).wrapping_sub(b ^ 0x1000u16).to_i16().to_i32()
+        if diff.wrapping_add(0x20i32).to_u32() <= 0x40u32 {
+            return false
+        }
+    }
+    true
+}
+
+/// Smooths a vertical boundary between two 8x8 inter-residual blocks horizontally across 8 rows.
+///
+/// `off` points to `p[-2]` of the 4-element horizontal boundary (`[off, off+1, off+2, off+3]`).
+pub fn smooth_inter_horiz(
+    mut buf: [i16],
+    off: u64,
+    stride: u64,
+    info_left: u16,
+    info_right: u16,
+) {
+    if !should_smooth_inter(info_left, info_right) {
+        return
+    }
+    let sl = ((info_left >> 13) & 3u16).to_u64()
+    let sr = ((info_right >> 13) & 3u16).to_u64()
+    let m0 = DEBLOCK_RESIDUAL_MASK[sl]
+    let m1 = DEBLOCK_RESIDUAL_MASK[sl + 1]
+    let m2 = DEBLOCK_RESIDUAL_MASK[sr + 1]
+    let m3 = DEBLOCK_RESIDUAL_MASK[sr]
+    if !m0 && !m1 && !m2 && !m3 {
+        return
+    }
+
+    for r in 0u64..8 {
+        let p = off + r * stride
+        let d = buf[p + 2].wrapping_sub(buf[p + 1])
+        let d1 = d.wrapping_add(2) >> 2
+        let d2 = d.wrapping_add(4) >> 3
+        if m0 {
+            buf[p] = buf[p].wrapping_add(d2)
+        }
+        if m1 {
+            buf[p + 1] = buf[p + 1].wrapping_add(d1)
+        }
+        if m2 {
+            buf[p + 2] = buf[p + 2].wrapping_sub(d1)
+        }
+        if m3 {
+            buf[p + 3] = buf[p + 3].wrapping_sub(d2)
+        }
+    }
+}
+
+/// Smooths a horizontal boundary between two 8x8 inter-residual blocks vertically across 8 columns.
+///
+/// `off` points to row `y_boundary - 2`; modifies rows `r0, r1, r2, r3` separated by `stride`.
+pub fn smooth_inter_vert(
+    mut buf: [i16],
+    off: u64,
+    stride: u64,
+    info_top: u16,
+    info_bot: u16,
+) {
+    if !should_smooth_inter(info_top, info_bot) {
+        return
+    }
+    let st = ((info_top >> 13) & 3u16).to_u64()
+    let sb = ((info_bot >> 13) & 3u16).to_u64()
+    let m0 = DEBLOCK_RESIDUAL_MASK[st]
+    let m1 = DEBLOCK_RESIDUAL_MASK[st + 1]
+    let m2 = DEBLOCK_RESIDUAL_MASK[sb + 1]
+    let m3 = DEBLOCK_RESIDUAL_MASK[sb]
+    if !m0 && !m1 && !m2 && !m3 {
+        return
+    }
+
+    for c in 0u64..8 {
+        let r0 = off + c
+        let r1 = r0 + stride
+        let r2 = r1 + stride
+        let r3 = r2 + stride
+        let d = buf[r2].wrapping_sub(buf[r1])
+        let d1 = d.wrapping_add(2) >> 2
+        let d2 = d.wrapping_add(4) >> 3
+        if m0 {
+            buf[r0] = buf[r0].wrapping_add(d2)
+        }
+        if m1 {
+            buf[r1] = buf[r1].wrapping_add(d1)
+        }
+        if m2 {
+            buf[r2] = buf[r2].wrapping_sub(d1)
+        }
+        if m3 {
+            buf[r3] = buf[r3].wrapping_sub(d2)
+        }
+    }
+}
+
+priv fn pavgb(a: u8, b: u8) -> u8 {
+    ((a.to_u16() + b.to_u16() + 1) >> 1).to_u8()
+}
+
+/// Computes the 8x8 block average using the exact hierarchical `pavgb` tree (`0..=2040`).
+pub fn avg_8x8_pavgb(src: [u8], off: u64, stride: u64) -> i32 {
+    let o1 = off + stride
+    let o2 = off + 2 * stride
+    let o3 = off + 3 * stride
+    let o4 = off + 4 * stride
+    let o5 = off + 5 * stride
+    let o6 = off + 6 * stride
+    let o7 = off + 7 * stride
+
+    let sum: i32 = 0
+    for c in 0u64..8 {
+        let a01 = pavgb(src[off + c], src[o1 + c])
+        let a23 = pavgb(src[o2 + c], src[o3 + c])
+        let a45 = pavgb(src[o4 + c], src[o5 + c])
+        let a67 = pavgb(src[o6 + c], src[o7 + c])
+        let a03 = pavgb(a01, a23)
+        let a47 = pavgb(a45, a67)
+        sum += pavgb(a03, a47).to_i32()
+    }
+    sum
+}
+
+/// Computes `pavgb`-tree averages for two adjacent 8x8 blocks (16x8).
+pub fn avg_16x8_pavgb(src: [u8], off: u64, stride: u64) -> [i32; 2] {
+    [
+        avg_8x8_pavgb(src, off, stride),
+        avg_8x8_pavgb(src, off + 8, stride),
+    ]
+}
+
+/// Computes `pavgb`-tree averages for four adjacent 8x8 blocks (32x8).
+pub fn avg_32x8_pavgb(src: [u8], off: u64, stride: u64) -> [i32; 4] {
+    [
+        avg_8x8_pavgb(src, off, stride),
+        avg_8x8_pavgb(src, off + 8, stride),
+        avg_8x8_pavgb(src, off + 16, stride),
+        avg_8x8_pavgb(src, off + 24, stride),
+    ]
+}

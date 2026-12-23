@@ -1,0 +1,119 @@
+namespace bink2_codec
+
+// Unit tests for `stream.blood` (header roundtrip, flags, magic predicates,
+// wrap-aware frame offset expansion, and end-to-end `Bink2StreamDecoder`).
+
+test "bk2 header parse serialize and flags" {
+    assert std.mem.size_of<Bk2FileHeader>() == 44
+    let short: [u8; 43] = [0u8; 43]
+    assert Bk2FileHeader.parse(short).is_none()
+
+    let hdr = Bk2FileHeader {
+        magic: b"KB2n",
+        file_size_minus_8: 1234,
+        frames: 10,
+        largest_frame_size: 256,
+        frames_dup: 10,
+        width: 1920 | 0x8000u32,
+        height: 8 | 0x8000u32,
+        fps_num: 30000,
+        fps_den: 1001,
+        video_flags: 0x0010_0014u32,
+        num_tracks: 2,
+    }
+    let raw = hdr.to_bytes()
+    let .Some(parsed) = Bk2FileHeader.parse(raw) else { assert false; return }
+    assert parsed == hdr
+    assert parsed.display_width() == 1920
+    assert parsed.display_height() == 16
+    assert parsed.has_alpha()
+    assert parsed.has_hdr()
+    assert parsed.is_full_range()
+}
+
+test "bink2 magic and extended header flags" {
+    let valid: [[u8; 4]; 8] = [b"KB2f", b"KB2g", b"KB2h", b"KB2i", b"KB2j", b"KB2k", b"KB2m", b"KB2n"]
+    for m in valid {
+        assert is_bink2_magic(port_bytes.FourCc.from_bytes(m).to_u32_le())
+    }
+    assert !is_bink2_magic(port_bytes.FourCc.from_bytes(b"KB2v").to_u32_le())
+    assert !is_bink2_magic(port_bytes.FourCc.from_bytes(b"BIKk").to_u32_le())
+
+    assert !has_extended_header(port_bytes.FourCc.from_bytes(b"KB2f").to_u32_le())
+    assert !has_extended_header(port_bytes.FourCc.from_bytes(b"KB2h").to_u32_le())
+    assert has_extended_header(port_bytes.FourCc.from_bytes(b"KB2i").to_u32_le())
+    assert has_extended_header(port_bytes.FourCc.from_bytes(b"KB2n").to_u32_le())
+    assert has_extended_header(port_bytes.FourCc.from_bytes(b"BIKk").to_u32_le())
+}
+
+test "expand frame offsets handles wrap and peak rate" {
+    // 32-bit wrap across 4 GiB boundary.
+    let raw: [u32; 3] = [0xFFFF_FF01u32, 0x0000_0040u32, 0x0000_0100u32]
+    let .Some((offs, rate, _)) = expand_frame_offsets(2, raw, 2) else { assert false; return }
+    assert offs.len() == 3
+    assert offs[0] == 0xFFFF_FF01u64
+    assert offs[1] == 0x1_0000_0040u64
+    assert offs[2] == 0x1_0000_0100u64
+    assert rate == 0x200u64
+
+    // Single frame delta > 256 MiB rejected.
+    let bad: [u32; 2] = [0u32, 0x1000_0004u32]
+    assert expand_frame_offsets(1, bad, 30).is_none()
+
+    // Peak bitrate over a 2-frame sliding window.
+    let rates: [u32; 5] = [101u32, 200u32, 600u32, 1200u32, 1220u32]
+    let .Some((_, peak, peak_idx)) = expand_frame_offsets(4, rates, 2) else { assert false; return }
+    assert peak == 1000u64
+    assert peak_idx == 1u32
+}
+
+test "stream decoder opens and decodes synthetic yuv420p" {
+    let kb2h = port_bytes.FourCc.from_bytes(b"KB2h").to_u32_le()
+    let slices = compute_slices(kb2h, 0, 32, 32)
+    let (key_pkt, _) = build_synthetic_packet(32, 32, slices, 0x2000u32, true, false, false, false, 0xABCDu32)
+    let (p_pkt, _) = build_synthetic_packet(32, 32, slices, 0x2000u32, false, false, false, false, 0xDCBAu32)
+
+    let tables_off = 44u64
+    let data_off = tables_off + 3 * 4
+    let f0_off = data_off
+    let f1_off = f0_off + key_pkt.len()
+    let f2_off = f1_off + p_pkt.len()
+    let hdr = Bk2FileHeader {
+        magic: b"KB2h",
+        file_size_minus_8: (f2_off - 8).to_u32(),
+        frames: 2,
+        largest_frame_size: std.num.max(key_pkt.len(), p_pkt.len()).to_u32(),
+        frames_dup: 2,
+        width: 31,
+        height: 31,
+        fps_num: 30,
+        fps_den: 1,
+        video_flags: 0,
+        num_tracks: 0,
+    }
+    let file_bytes: Vec<u8> = []
+    file_bytes.push_bytes(hdr.to_bytes())
+    file_bytes.push_u32_le(f0_off.to_u32() | 1u32)
+    file_bytes.push_u32_le(f1_off.to_u32())
+    file_bytes.push_u32_le(f2_off.to_u32())
+    file_bytes.push_bytes(key_pkt)
+    file_bytes.push_bytes(p_pkt)
+
+    let dec = Bink2StreamDecoder.open(file_bytes)?
+    assert dec.total_frames() == 2
+    assert dec.yuv_width == 32 && dec.yuv_height == 32
+    let out: Vec<u8> = []
+    assert dec.decode_next_yuv420p(mut out)?
+    assert out.len() == 32 * 32 * 3 / 2
+    assert dec.decode_next_yuv420p(mut out)?
+    assert out.len() == 32 * 32 * 3 / 2
+    assert !dec.decode_next_yuv420p(mut out)?
+
+    // Error paths.
+    let short: [u8; 4] = [0u8; 4]
+    assert (try Bink2StreamDecoder.open(short)) is .Err(.HeaderTooShort)
+    let bad_magic = Bk2FileHeader { magic: b"NOPE", ..hdr }
+    assert (try Bink2StreamDecoder.open(bad_magic.to_bytes())) is .Err(.UnsupportedMagic)
+    let zero_frames = Bk2FileHeader { frames: 0, ..hdr }
+    assert (try Bink2StreamDecoder.open(zero_frames.to_bytes())) is .Err(.InvalidHeader)
+}

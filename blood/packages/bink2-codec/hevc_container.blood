@@ -1,0 +1,347 @@
+namespace bink2_codec
+
+// Universal `KB2v` hardware-HEVC video container parser and muxer (pure-Blood core).
+//
+// Layout:
+// - `[0x00..0x2c]`: standard 44-byte `Bk2FileHeader` with `magic = b"KB2v"`.
+//   Keeping the exact 44-byte prefix + `"KB2"` 3-byte magic ensures engines that sniff
+//   `KB2*` headers or read `width`/`height`/`frames` directly before calling `bink2w64.dll`
+//   accept `KB2v` streams transparently.
+// - `[0x2c..0x44]`: 24-byte `Kb2vMeta` (`tag = b"HEVC"`, `version = 1`, `vps_len`, `sps_len`,
+//   `pps_len`, `reserved = 0`).
+// - `[0x44..0x44 + align4(vps_len + sps_len + pps_len)]`: raw VPS, SPS, PPS NAL units (no start
+//   codes) padded with zeroes to a 4-byte boundary.
+// - `[tables_off..tables_off + (frames + 1) * 4]`: standard Bink 2 32-bit frame offset table
+//   (`(byte_offset & ~3) | keyframe_bit`), compatible with `expand_frame_offsets`.
+// - `[data_off..]`: 4-byte-aligned HVCC access units (`[u32_be(nal_len)][nal_bytes]...`).
+//
+// Deferred to Wave 2 (Apple framework FFI, intentionally omitted here):
+// - `encode_yuv420p_to_hevc` (`VideoToolbox` / `CoreMedia` / `CoreVideo` / `CoreFoundation`)
+// - `transcode_bink2_to_kb2v` and `TranscodeOutcome`
+
+pub const KB2V_MAGIC: [u8; 4] = b"KB2v"
+pub const KB2V_HEVC_TAG: [u8; 4] = b"HEVC"
+pub const KB2V_VERSION: u32 = 1u32
+pub const KB2V_META_SIZE: u64 = 24u64
+
+pub fn is_kb2v_magic(fourcc: u32) -> bool {
+    port_bytes.FourCc.from_u32_le(fourcc).bytes == KB2V_MAGIC
+}
+
+pub fn align4(n: u64) -> u64 {
+    (n + 3) & ~3u64
+}
+
+/// 24-byte secondary header immediately following `Bk2FileHeader` at offset `0x2c`.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Kb2vMeta {
+    pub tag: [u8; 4]
+    pub version: u32
+    pub vps_len: u32
+    pub sps_len: u32
+    pub pps_len: u32
+    pub reserved: u32
+}
+
+priv fn parse_kb2v_meta_inner(bytes: [u8]) -> Kb2vMeta fails { port_bytes.BytesError } {
+    let r = port_bytes.Reader.new(bytes)
+    let tag = r.fourcc()?.bytes
+    let version = r.u32_le()?
+    let vps_len = r.u32_le()?
+    let sps_len = r.u32_le()?
+    let pps_len = r.u32_le()?
+    let reserved = r.u32_le()?
+    Kb2vMeta { tag, version, vps_len, sps_len, pps_len, reserved }
+}
+
+pub fn Kb2vMeta.parse(bytes: [u8]) -> Option<Kb2vMeta> {
+    if bytes.len() < KB2V_META_SIZE {
+        return .None
+    }
+    let .Ok(meta) = (try parse_kb2v_meta_inner(bytes)) else { return .None }
+    if meta.tag != KB2V_HEVC_TAG || meta.version != KB2V_VERSION {
+        return .None
+    }
+    if meta.vps_len == 0 || meta.sps_len == 0 || meta.pps_len == 0 {
+        return .None
+    }
+    if meta.vps_len > 65536 || meta.sps_len > 65536 || meta.pps_len > 65536 {
+        return .None
+    }
+    .Some(meta)
+}
+
+pub fn Kb2vMeta.to_bytes(m: Kb2vMeta) -> [u8; 24] {
+    let out: [u8; 24] = [0u8; 24]
+    out[0] = m.tag[0]
+    out[1] = m.tag[1]
+    out[2] = m.tag[2]
+    out[3] = m.tag[3]
+    std.bytes.store_u32_le_slice(mut out, 4, m.version)
+    std.bytes.store_u32_le_slice(mut out, 8, m.vps_len)
+    std.bytes.store_u32_le_slice(mut out, 12, m.sps_len)
+    std.bytes.store_u32_le_slice(mut out, 16, m.pps_len)
+    std.bytes.store_u32_le_slice(mut out, 20, m.reserved)
+    out
+}
+
+pub fn Kb2vMeta.param_sets_padded_len(m: Kb2vMeta) -> u64 {
+    align4(m.vps_len.to_u64() + m.sps_len.to_u64() + m.pps_len.to_u64())
+}
+
+/// One HEVC access unit in HVCC 4-byte-length-prefixed format.
+pub struct HevcAccessUnit {
+    pub is_keyframe: bool
+    pub hvcc_bytes: Vec<u8>
+}
+
+/// Parsed HEVC elementary stream split into parameter sets and per-frame HVCC packets.
+pub struct ParsedHevcStream {
+    pub vps: Vec<u8>
+    pub sps: Vec<u8>
+    pub pps: Vec<u8>
+    pub frames: Vec<HevcAccessUnit>
+}
+
+/// Parse an Annex-B HEVC elementary stream (encoded with zero B-frames) into VPS/SPS/PPS
+/// parameter sets and per-frame HVCC 4-byte-length-prefixed access units.
+pub fn parse_annex_b_hevc(data: [u8]) -> ParsedHevcStream fails { Bink2Error } {
+    let nal_spans: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    let n = data.len()
+    let has_cur = false
+    let cur_start: u64 = 0
+
+    while i + 2 < n {
+        let sc_len: u64 = if i + 3 < n
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            4
+        } else if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            3
+        } else {
+            0
+        }
+        if sc_len > 0 {
+            if has_cur {
+                let e = i
+                while e > cur_start && data[e - 1] == 0 {
+                    e -= 1
+                }
+                if e > cur_start {
+                    nal_spans.push((cur_start, e))
+                }
+            }
+            cur_start = i + sc_len
+            has_cur = true
+            i += sc_len
+        } else {
+            i += 1
+        }
+    }
+    if has_cur && n > cur_start {
+        nal_spans.push((cur_start, n))
+    }
+
+    let vps: Option<Vec<u8>> = .None
+    let sps: Option<Vec<u8>> = .None
+    let pps: Option<Vec<u8>> = .None
+    let frames: Vec<HevcAccessUnit> = []
+
+    for span in nal_spans {
+        let s = span.0
+        let e = span.1
+        if e - s < 2 {
+            continue
+        }
+        let nal = data[s..e]
+        let nal_type = (nal[0] >> 1) & 0x3Fu8
+        match nal_type {
+            32u8 => {
+                if vps.is_none() {
+                    let buf: Vec<u8> = Vec.with_capacity(nal.len())
+                    buf.push_bytes(nal)
+                    vps = .Some(move buf)
+                }
+            }
+            33u8 => {
+                if sps.is_none() {
+                    let buf: Vec<u8> = Vec.with_capacity(nal.len())
+                    buf.push_bytes(nal)
+                    sps = .Some(move buf)
+                }
+            }
+            34u8 => {
+                if pps.is_none() {
+                    let buf: Vec<u8> = Vec.with_capacity(nal.len())
+                    buf.push_bytes(nal)
+                    pps = .Some(move buf)
+                }
+            }
+            t if t <= 31u8 => {
+                let first_slice = nal.len() >= 3 && (nal[2] & 0x80u8) != 0
+                let is_irap = t >= 16u8 && t <= 21u8
+                if first_slice || frames.is_empty() {
+                    let hvcc: Vec<u8> = Vec.with_capacity(4 + nal.len())
+                    hvcc.push_u32_be(nal.len().to_u32())
+                    hvcc.push_bytes(nal)
+                    frames.push(HevcAccessUnit { is_keyframe: is_irap, hvcc_bytes: move hvcc })
+                } else {
+                    let last_idx = frames.len() - 1
+                    if is_irap {
+                        frames[last_idx].is_keyframe = true
+                    }
+                    frames[last_idx].hvcc_bytes.push_u32_be(nal.len().to_u32())
+                    frames[last_idx].hvcc_bytes.push_bytes(nal)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let .Some(vps_bytes) = vps else { fail .MissingVps }
+    let .Some(sps_bytes) = sps else { fail .MissingSps }
+    let .Some(pps_bytes) = pps else { fail .MissingPps }
+    if frames.is_empty() {
+        fail .EmptyHevcStream
+    }
+
+    ParsedHevcStream {
+        vps: move vps_bytes,
+        sps: move sps_bytes,
+        pps: move pps_bytes,
+        frames: move frames,
+    }
+}
+
+/// Mux a `ParsedHevcStream` into a self-contained `KB2v` byte buffer.
+pub fn build_kb2v(
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    full_range: bool,
+    stream: ParsedHevcStream,
+) -> Vec<u8> fails { Bink2Error } {
+    if stream.frames.is_empty() {
+        fail .EmptyKb2vFrames
+    }
+    if stream.vps.len() > std.u32.MAX || stream.sps.len() > std.u32.MAX || stream.pps.len() > std.u32.MAX {
+        fail .InvalidParamSetLength
+    }
+    if stream.frames.len() > std.u32.MAX {
+        fail .Kb2vSizeOverflow
+    }
+    let frame_count = stream.frames.len().to_u32()
+    let meta = Kb2vMeta {
+        tag: KB2V_HEVC_TAG,
+        version: KB2V_VERSION,
+        vps_len: stream.vps.len().to_u32(),
+        sps_len: stream.sps.len().to_u32(),
+        pps_len: stream.pps.len().to_u32(),
+        reserved: 0,
+    }
+
+    let ps_padded = meta.param_sets_padded_len()
+    let tables_off = 0x2Cu64 + KB2V_META_SIZE + ps_padded
+    let tables_bytes = (frame_count.to_u64() + 1) * 4
+    let data_start = tables_off + tables_bytes
+
+    let offsets: Vec<u32> = Vec.with_capacity(frame_count.to_u64() + 1)
+    let cur_off = data_start
+    let largest_frame: u32 = 0
+
+    for au in stream.frames {
+        let au_len = au.hvcc_bytes.len()
+        if au_len > std.u64.MAX - 3 {
+            fail .Kb2vSizeOverflow
+        }
+        let aligned_len = align4(au_len)
+        let aligned_u32 = aligned_len.to_u32()
+        if aligned_u32 > largest_frame {
+            largest_frame = aligned_u32
+        }
+        let key_bit: u32 = if au.is_keyframe { 1 } else { 0 }
+        offsets.push((cur_off.to_u32() & ~3u32) | key_bit)
+        let .Ok(next_off) = (try port_bytes.checked_add_u64(cur_off, aligned_len)) else {
+            fail .Kb2vSizeOverflow
+        }
+        cur_off = next_off
+    }
+    offsets.push(cur_off.to_u32() & ~3u32)
+
+    let total_len = cur_off
+    let out: Vec<u8> = Vec.with_capacity(total_len)
+
+    let hdr = Bk2FileHeader {
+        magic: KB2V_MAGIC,
+        file_size_minus_8: total_len.saturating_sub(8).to_u32(),
+        frames: frame_count,
+        largest_frame_size: largest_frame,
+        frames_dup: frame_count,
+        width,
+        height,
+        fps_num: std.num.max(fps_num, 1u32),
+        fps_den: std.num.max(fps_den, 1u32),
+        video_flags: if full_range { 0x10u32 } else { 0u32 },
+        num_tracks: 0,
+    }
+    let hdr_bytes = hdr.to_bytes()
+    let meta_bytes = meta.to_bytes()
+    out.push_bytes(hdr_bytes)
+    out.push_bytes(meta_bytes)
+    out.push_bytes(stream.vps)
+    out.push_bytes(stream.sps)
+    out.push_bytes(stream.pps)
+    while out.len() < tables_off {
+        out.push_byte(0)
+    }
+    for off in offsets {
+        out.push_u32_le(off)
+    }
+    for au in stream.frames {
+        out.push_bytes(au.hvcc_bytes)
+        let pad = align4(au.hvcc_bytes.len()) - au.hvcc_bytes.len()
+        for _ in 0u64..pad {
+            out.push_byte(0)
+        }
+    }
+    out
+}
+
+/// Compute aspect-preserving, even target dimensions capped to `max_height` (0 = keep original).
+pub fn compute_target_video_dims(src_w: u32, src_h: u32, max_height: u32) -> (u32, u32) {
+    let even_w = std.num.max((src_w + 1) & ~1u32, 16u32)
+    let even_h = std.num.max((src_h + 1) & ~1u32, 16u32)
+    if max_height == 0 || even_h <= max_height {
+        return (even_w, even_h)
+    }
+    let dst_h = std.num.max(max_height & ~1u32, 16u32)
+    let scaled_w = (even_w.to_u64() * dst_h.to_u64() + (even_h.to_u64() / 2)) / even_h.to_u64()
+    let dst_w = std.num.max((scaled_w.to_u32() + 1) & ~1u32, 16u32)
+    (dst_w, dst_h)
+}
+
+/// Options for offline `KB2* -> KB2v` hardware HEVC transcoding.
+///
+/// The actual encoder entry points live in a Wave 2 Apple-framework FFI package.
+@derive(Copy, Eq, Show)
+pub struct HevcTranscodeOptions {
+    pub max_height: u32
+    pub bitrate_kbps: u32
+    pub gop_size: u32
+    pub min_input_bytes: u64
+}
+
+pub fn HevcTranscodeOptions.default() -> HevcTranscodeOptions {
+    HevcTranscodeOptions {
+        max_height: 1080,
+        bitrate_kbps: 5000,
+        gop_size: 60,
+        min_input_bytes: 512 * 1024,
+    }
+}

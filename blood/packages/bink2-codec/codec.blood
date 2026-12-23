@@ -1,0 +1,2883 @@
+namespace bink2_codec
+
+// Clean-room pure-Blood Bink 2 (`KB2f`..`KB2n`, integer path) video decoder.
+//
+// Decodes multi-slice macroblock frames (32x32 luma/alpha/HDR, 16x16 Cr/Cb) into
+// caller-supplied planar frame buffers (`Y`, `cR`, `cB`, optional `A`, optional `H`).
+
+/// Frame-level coding options passed to `decode_frame` and `decode_frame_with_scratch`.
+@derive(Copy, Eq, Show)
+pub struct DecodeOptions {
+    pub is_keyframe: bool
+    pub has_alpha: bool = false
+    pub has_hdr: bool = false
+}
+
+/// Presence flags for optional destination and reference planes in `decode_frame_slices`.
+@derive(Copy, Eq, Show)
+pub struct OptionalPlanes {
+    pub dst_a: bool = false
+    pub dst_h: bool = false
+    pub ref_a: bool = false
+    pub ref_h: bool = false
+}
+
+/// Plane dimensions and row strides (in bytes) for one Bink 2 frame decode.
+@derive(Copy, Eq, Show)
+pub struct PlaneLayout {
+    pub ya_width: u64
+    pub ya_height: u64
+    pub ya_pitch: u64
+    pub crcb_pitch: u64
+}
+
+/// Planar destination and reference buffers for one Bink 2 frame decode.
+///
+/// Destination planes are owned `Vec<u8>`s (mutated in place); reference planes are
+/// borrowed `[u8]` slices. Callers with existing writable `[u8]` slices can call
+/// `decode_frame_slices` directly to avoid wrapping them in `Vec<u8>`.
+pub struct FramePlanes {
+    pub ya_width: u64
+    pub ya_height: u64
+    pub ya_pitch: u64
+    pub crcb_pitch: u64
+    pub dst_y: Vec<u8>
+    pub dst_cr: Vec<u8>
+    pub dst_cb: Vec<u8>
+    pub dst_a: Option<Vec<u8>>
+    pub dst_h: Option<Vec<u8>>
+    pub ref_y: [u8]
+    pub ref_cr: [u8]
+    pub ref_cb: [u8]
+    pub ref_a: Option<[u8]>
+    pub ref_h: Option<[u8]>
+}
+
+/// Slice partitioning for a Bink 2 video stream (`compute_slices`).
+@derive(Copy, Eq, Show)
+pub struct SliceInfo {
+    pub num_slices: u32
+    pub slice_ends: [u32; 8]
+}
+
+/// Compute slice count and per-slice ending Y rows (multiples of 32) from the
+/// Bink fourCC, open flags, and display dimensions.
+pub fn compute_slices(fourcc: u32, open_flags: u32, _width: u32, height: u32) -> SliceInfo {
+    let info = SliceInfo { num_slices: 1, slice_ends: [0u32; 8] }
+    let kb2f = port_bytes.FourCc.from_bytes(b"KB2f").to_u32_le()
+    let kb2g = port_bytes.FourCc.from_bytes(b"KB2g").to_u32_le()
+    if fourcc == kb2f {
+        info.num_slices = 2
+        let mid = (height.wrapping_add(32u32) >> 1) & ~31u32
+        info.slice_ends[0] = mid
+        if mid != height {
+            info.slice_ends[1] = height
+        }
+        return info
+    }
+    let h_pad = height.wrapping_add(31u32) & ~31u32
+    if fourcc == kb2g {
+        if h_pad >= 128 {
+            info.num_slices = 2
+            info.slice_ends[0] = (h_pad >> 1) & ~31u32
+            info.slice_ends[1] = h_pad
+            return info
+        }
+        info.num_slices = 1
+        info.slice_ends[0] = h_pad
+        return info
+    }
+    if h_pad >= 128 {
+        let n = SLICE_COUNT[(open_flags & 3u32).to_u64()]
+        info.num_slices = n
+        if n == 1 {
+            info.slice_ends[0] = h_pad
+            return info
+        }
+        let cur = ((n * 32 - 1 + h_pad) / n) & ~31u32
+        info.slice_ends[0] = cur
+        let rem = n - 1
+        if rem == 1 {
+            info.slice_ends[1] = h_pad
+            return info
+        }
+        let idx: u64 = 1
+        while rem > 1 {
+            let step = ((rem * 32 - 1 + h_pad - cur) / rem) & ~31u32
+            cur += step
+            info.slice_ends[idx] = cur
+            idx += 1
+            rem -= 1
+        }
+        info.slice_ends[idx] = h_pad
+        return info
+    }
+    info.num_slices = 1
+    info.slice_ends[0] = h_pad
+    info
+}
+
+priv fn read_tail_word(data: [u8], off: u64) -> u32 {
+    if off < data.len() {
+        let b: [u8; 4] = [0u8; 4]
+        let rem = data.len() - off
+        for i in 0u64..rem {
+            b[i] = data[off + i]
+        }
+        std.bytes.load_u32_le(b, 0)
+    } else {
+        0u32
+    }
+}
+
+/// LSB-first 64-bit buffered word-oriented bitstream reader matching Bink 2's reader layout.
+@derive(Copy)
+pub struct BitReader {
+    priv data: [u8]
+    priv base_offset: u64
+    priv next_word_idx: u64
+    priv bit_buf: u64
+    priv bits_left: u32
+}
+
+pub fn BitReader.new(data: [u8], byte_offset: u64) -> BitReader from { data } {
+    let slice = if byte_offset <= data.len() {
+        data[byte_offset..data.len()]
+    } else {
+        data[data.len()..data.len()]
+    }
+    BitReader {
+        data: slice,
+        base_offset: byte_offset,
+        next_word_idx: 0,
+        bit_buf: 0,
+        bits_left: 0,
+    }
+}
+
+priv fn bit_reader_word_at(r: BitReader, widx: u64) -> u32 {
+    let off = widx << 2
+    if off <= r.data.len() && r.data.len() - off >= 4 {
+        std.bytes.load_u32_le(r.data, off)
+    } else {
+        read_tail_word(r.data, off)
+    }
+}
+
+/// Ensure at least 32 valid bits are buffered in `bit_buf`.
+priv fn bit_reader_refill(mut r: BitReader) {
+    if r.bits_left < 32 {
+        let w = bit_reader_word_at(r, r.next_word_idx).to_u64()
+        r.bit_buf |= w << r.bits_left
+        r.next_word_idx += 1
+        r.bits_left += 32
+    }
+}
+
+pub fn BitReader.byte_pos(r: BitReader) -> u64 {
+    let unread_words = (r.bits_left >> 5).to_u64()
+    r.base_offset + (r.next_word_idx - unread_words) * 4
+}
+
+priv fn bit_reader_has_partial_word(r: BitReader) -> bool {
+    (r.bits_left & 31u32) != 0
+}
+
+priv fn bit_reader_truncated_to(r: BitReader, packet: [u8], end_byte: u64) -> BitReader from { packet } {
+    let limit = std.num.min(end_byte, packet.len())
+    let data = if r.base_offset <= limit {
+        packet[r.base_offset..limit]
+    } else {
+        packet[packet.len()..packet.len()]
+    }
+    BitReader {
+        data,
+        base_offset: r.base_offset,
+        next_word_idx: r.next_word_idx,
+        bit_buf: r.bit_buf,
+        bits_left: r.bits_left,
+    }
+}
+
+pub fn BitReader.align_u32(mut r: BitReader) {
+    let rem = r.bits_left & 31u32
+    if rem != 0 {
+        r.bit_buf >>= rem
+        r.bits_left -= rem
+    }
+}
+
+pub fn BitReader.read_bit(mut r: BitReader) -> u32 {
+    if r.bits_left == 0 {
+        let w = bit_reader_word_at(r, r.next_word_idx).to_u64()
+        r.next_word_idx += 1
+        r.bit_buf = w >> 1
+        r.bits_left = 31
+        w.to_u32() & 1u32
+    } else {
+        let b = r.bit_buf.to_u32() & 1u32
+        r.bit_buf >>= 1
+        r.bits_left -= 1
+        b
+    }
+}
+
+pub fn BitReader.read_bits(mut r: BitReader, n: u32) -> u32 {
+    if n == 0 {
+        return 0
+    }
+    if r.bits_left < n {
+        let w = bit_reader_word_at(r, r.next_word_idx).to_u64()
+        r.bit_buf |= w << r.bits_left
+        r.next_word_idx += 1
+        r.bits_left += 32
+    }
+    let v = r.bit_buf.to_u32()
+    r.bit_buf >>= n
+    r.bits_left -= n
+    let mask = if n >= 32 { std.u32.MAX } else { (1u32 << n) - 1u32 }
+    v & mask
+}
+
+pub fn BitReader.peek_bits(r: BitReader, n: u32) -> u32 {
+    if n == 0 {
+        return 0
+    }
+    let v = r.bit_buf
+    if r.bits_left < n {
+        let next = bit_reader_word_at(r, r.next_word_idx).to_u64()
+        v |= next << r.bits_left
+    }
+    let mask = if n >= 32 { std.u32.MAX } else { (1u32 << n) - 1u32 }
+    v.to_u32() & mask
+}
+
+pub fn BitReader.skip_bits(mut r: BitReader, n: u32) {
+    if n == 0 {
+        return
+    }
+    if r.bits_left < n {
+        let w = bit_reader_word_at(r, r.next_word_idx).to_u64()
+        r.bit_buf |= w << r.bits_left
+        r.next_word_idx += 1
+        r.bits_left += 32
+    }
+    r.bit_buf >>= n
+    r.bits_left -= n
+}
+
+priv fn bit_reader_consume_fast(mut r: BitReader, n: u32) {
+    r.bit_buf >>= n
+    r.bits_left -= n
+}
+
+/// Decode a row-skip or column-skip deblock bitmap.
+priv fn decode_rle_bitmap(mut out: [u8], bit_pos_in: u32, mut bs: BitReader, count_in: u32) {
+    for elem in mut out {
+        elem = 0u8
+    }
+    let count = count_in
+    let bit_pos = bit_pos_in
+    if count == 0 {
+        return
+    }
+    let byte_idx: u64 = 0
+    let acc: u32 = 0
+
+    if bs.read_bit() == 0 {
+        while count > 8 {
+            let b = bs.read_bits(8)
+            acc |= b << bit_pos
+            let next_pos = bit_pos + 8
+            if next_pos > 7 {
+                if byte_idx < out.len() {
+                    out[byte_idx] = acc.to_u8()
+                }
+                byte_idx += 1
+                acc >>= 8
+                bit_pos = next_pos - 8
+            } else {
+                bit_pos = next_pos
+            }
+            count -= 8
+        }
+        if count != 0 {
+            let b = bs.read_bits(count)
+            acc |= b << bit_pos
+            if byte_idx < out.len() {
+                out[byte_idx] = acc.to_u8()
+            }
+        }
+        return
+    }
+
+    let cur_bit: u32 = 0
+    let state: i32 = 0
+
+    while count != 0 {
+        if bs.read_bit() == 0 {
+            if state == 3 {
+                cur_bit ^= 1u32
+            } else {
+                cur_bit = bs.read_bit()
+            }
+            state = 2
+            let rem = count - 1
+            if rem < 4 {
+                let extra = bs.read_bits(rem)
+                acc |= (cur_bit << bit_pos) | (extra << (bit_pos + 1))
+                bit_pos += 1 + rem
+                count = 0
+            } else {
+                let extra = bs.read_bits(4)
+                acc |= (cur_bit << bit_pos) | (extra << (bit_pos + 1))
+                bit_pos += 5
+                count -= 5
+            }
+            if bit_pos > 7 {
+                if byte_idx < out.len() {
+                    out[byte_idx] = acc.to_u8()
+                }
+                byte_idx += 1
+                acc >>= 8
+                bit_pos -= 8
+            }
+        } else {
+            let len_bits: u32 = if count < 4 {
+                2
+            } else if count >= 16 {
+                5
+            } else {
+                4
+            }
+            let run: u32 = if state == 3 {
+                cur_bit ^= 1u32
+                len_bits + 1
+            } else {
+                cur_bit = bs.read_bit()
+                len_bits + 2
+            }
+            if count < run {
+                run = count
+            }
+            count -= run
+            if count != 0 {
+                let extra = bs.read_bits(len_bits)
+                state = if extra == (1u32 << len_bits) - 1u32 { 1 } else { 3 }
+                run += extra
+                count = count.saturating_sub(extra)
+            }
+            let fill_byte: u32 = if cur_bit != 0 { 0xFFu32 } else { 0u32 }
+            while run > 8 {
+                acc |= fill_byte << bit_pos
+                if byte_idx < out.len() {
+                    out[byte_idx] = acc.to_u8()
+                }
+                byte_idx += 1
+                acc >>= 8
+                run -= 8
+            }
+            if run != 0 {
+                let mask = (1u32 << run) - 1u32
+                acc |= (fill_byte & mask) << bit_pos
+                bit_pos += run
+                if bit_pos > 7 {
+                    if byte_idx < out.len() {
+                        out[byte_idx] = acc.to_u8()
+                    }
+                    byte_idx += 1
+                    acc >>= 8
+                    bit_pos -= 8
+                }
+            }
+        }
+    }
+    if bit_pos != 0 && byte_idx < out.len() {
+        out[byte_idx] = acc.to_u8()
+    }
+}
+
+priv fn swap_u8_4(mut mtf: [u8; 4], i: u64, j: u64) {
+    let tmp = mtf[i]
+    mtf[i] = mtf[j]
+    mtf[j] = tmp
+}
+
+/// Move-to-front macroblock mode decoder.
+priv fn decode_mode_mtf(mut bs: BitReader, mut mtf: [u8; 4]) -> u8 {
+    bit_reader_refill(mut bs)
+    let v = bs.bit_buf.to_u32() & 7u32
+    if (v & 1u32) != 0 {
+        bit_reader_consume_fast(mut bs, 1)
+        mtf[0]
+    } else if (v & 2u32) != 0 {
+        bit_reader_consume_fast(mut bs, 2)
+        swap_u8_4(mut mtf, 0, 1)
+        mtf[0]
+    } else if v == 0 {
+        bit_reader_consume_fast(mut bs, 3)
+        swap_u8_4(mut mtf, 1, 2)
+        mtf[1]
+    } else {
+        bit_reader_consume_fast(mut bs, 3)
+        swap_u8_4(mut mtf, 2, 3)
+        mtf[2]
+    }
+}
+
+/// Decode quantizer delta.
+priv fn decode_qdelta(mut bs: BitReader, prev_q: i32) -> i32 {
+    bit_reader_refill(mut bs)
+    let v = bs.bit_buf.to_u32() & 0x1FFu32
+    let mag: i32 = if (v & 7u32) != 0 {
+        let m = QDELTA_LUT[(v & 7u32).to_u64()].to_i32()
+        bit_reader_consume_fast(mut bs, (m + 1).to_u32())
+        m
+    } else if (v & 0xFu32) == 0 {
+        bit_reader_consume_fast(mut bs, 9)
+        ((v >> 4) + 5u32).to_i32()
+    } else {
+        bit_reader_consume_fast(mut bs, 5)
+        (((v >> 4) & 1u32) + 3u32).to_i32()
+    }
+    if mag != 0 {
+        let sign = bs.bit_buf.to_u32() & 1u32
+        bit_reader_consume_fast(mut bs, 1)
+        if sign != 0 {
+            mag = -mag
+        }
+    }
+    prev_q.wrapping_add(mag)
+}
+
+priv fn median3_i32(a: i32, b: i32, c: i32) -> i32 {
+    if a < b {
+        std.num.clamp(c, a, b)
+    } else {
+        std.num.clamp(c, b, a)
+    }
+}
+
+priv fn median3_u8(a: u8, b: u8, c: u8) -> u8 {
+    if a < b {
+        std.num.clamp(c, a, b)
+    } else {
+        std.num.clamp(c, b, a)
+    }
+}
+
+priv fn pred_grad(a: i16, b: i16, c: i16) -> i16 {
+    let mn = std.num.min(std.num.min(a, b), c)
+    let mx = std.num.max(std.num.max(a, b), c)
+    std.num.clamp(a.wrapping_add(b).wrapping_sub(c), mn, mx)
+}
+
+/// Decode 16-block coded-block-pattern.
+priv fn decode_cbp16(mut bs: BitReader, prev: u32, flags: u32) -> u32 {
+    let cnt = (prev & 0xFFFFu32).popcount()
+    let invert: u32 = if cnt > 7 {
+        cnt = 16u32 - cnt
+        0xFFFFu32
+    } else {
+        0u32
+    }
+    let cbp: u32 = 0
+    if bs.read_bit() == 0 {
+        if cnt < 4 {
+            for _ in 0u64..4 {
+                cbp >>= 4
+                if bs.read_bit() == 0 {
+                    cbp |= bs.read_bits(4) << 12
+                }
+            }
+        } else {
+            cbp = bs.read_bits(16)
+        }
+    }
+    cbp ^= invert
+    if (((flags >> 18) & 1u32) == 0 || (cbp & 0xFFFFu32) != 0) && bs.read_bit() != 0 {
+        cbp |= cbp << 16
+    }
+    cbp
+}
+
+/// Decode 4-block coded-block-pattern.
+priv fn decode_cbp4(mut bs: BitReader, prev: u32) -> u32 {
+    let def = CBP4_DEFAULT[(prev & 0xFu32).to_u64()]
+    if bs.read_bit() != 0 {
+        return def | (prev & 0xF_0000u32)
+    }
+    let cbp = bs.read_bits(4)
+    if bs.read_bit() != 0 {
+        cbp |= cbp << 16
+    }
+    cbp
+}
+
+priv fn decode_dc_delta_one(mut bs: BitReader, scale: i32) -> i16 {
+    bit_reader_refill(mut bs)
+    let peek = bs.bit_buf.to_u32() & 0x7FFu32
+    let k = (~peek).trailing_zeros()
+    bit_reader_consume_fast(mut bs, k + 1u32)
+    if k == 0 {
+        return 0i16
+    }
+    let level: i32 = if k > 3 {
+        let eb = k - 3u32
+        let extra = bs.bit_buf.to_u32() & ((1u32 << eb) - 1u32)
+        bit_reader_consume_fast(mut bs, eb)
+        (extra + 2u32 + (1u32 << eb)).to_i32()
+    } else {
+        k.to_i32()
+    }
+    let sign = bs.bit_buf.to_u32() & 1u32
+    bit_reader_consume_fast(mut bs, 1)
+    let mag = level.wrapping_mul(scale).wrapping_add(0x200i32) >> 10
+    if sign != 0 { (-mag).to_i16() } else { mag.to_i16() }
+}
+
+priv fn dc_quant_scale(q: u32) -> i32 {
+    let q_idx = std.num.min(std.num.max(q, 8u32).to_u64(), DC_QUANT.len() - 1)
+    DC_QUANT[q_idx].to_i32()
+}
+
+priv fn decode_dc_deltas_16(mut bs: BitReader, q: u32) -> ([i16; 16], bool) {
+    let out: [i16; 16] = [0i16; 16]
+    if bs.read_bit() == 0 {
+        return (out, false)
+    }
+    let scale = dc_quant_scale(q)
+    for i in 0u64..16 {
+        out[i] = decode_dc_delta_one(mut bs, scale)
+    }
+    (out, true)
+}
+
+priv fn decode_dc_deltas_4(mut bs: BitReader, q: u32) -> ([i16; 4], bool) {
+    let out: [i16; 4] = [0i16; 4]
+    if bs.read_bit() == 0 {
+        return (out, false)
+    }
+    let scale = dc_quant_scale(q)
+    for i in 0u64..4 {
+        out[i] = decode_dc_delta_one(mut bs, scale)
+    }
+    (out, true)
+}
+
+/// Decode 16-block DC grid in 4x4 Morton quad order.
+priv fn decode_dc16(
+    mut dc: [i32; 16],
+    above: [i32; 8],
+    has_above: bool,
+    q: u32,
+    mut bs: BitReader,
+    flags: u32,
+    min_dc: i16,
+    max_dc: i16,
+) {
+    let (deltas, nonzero) = decode_dc_deltas_16(mut bs, q)
+    if !nonzero && !has_above && (flags & 0xA8u32) == 0xA8u32 {
+        dc = [0i32; 16]
+        return
+    }
+
+    let left_edge = (flags & 0x20u32) != 0
+    let top_edge = (flags & 0x88u32) != 0
+
+    let l0 = dc[5].to_i16()
+    let l1 = dc[7].to_i16()
+    let l2 = dc[13].to_i16()
+    let l3 = dc[15].to_i16()
+
+    let al: i16 = if has_above { above[3].to_i16() } else { 0 }
+    let a0: i16 = if has_above { above[4].to_i16() } else { 0 }
+    let a1: i16 = if has_above { above[5].to_i16() } else { 0 }
+    let a2: i16 = if has_above { above[6].to_i16() } else { 0 }
+    let a3: i16 = if has_above { above[7].to_i16() } else { 0 }
+
+    let v: [i16; 16] = [0i16; 16]
+
+    let p0: i16 = if !left_edge && !top_edge {
+        pred_grad(l0, a0, al)
+    } else if !left_edge && top_edge {
+        l0
+    } else if left_edge && !top_edge {
+        a0
+    } else if has_above {
+        0x400i16
+    } else {
+        0i16
+    }
+    v[0] = std.num.clamp(p0.wrapping_add(deltas[0]), min_dc, max_dc)
+
+    let p1 = if !top_edge { pred_grad(v[0], a1, a0) } else { v[0] }
+    v[1] = std.num.clamp(p1.wrapping_add(deltas[1]), min_dc, max_dc)
+
+    let p2 = if !left_edge { pred_grad(v[0], l1, l0) } else { v[0] }
+    v[2] = std.num.clamp(p2.wrapping_add(deltas[2]), min_dc, max_dc)
+
+    v[3] = std.num.clamp(pred_grad(v[1], v[2], v[0]).wrapping_add(deltas[3]), min_dc, max_dc)
+
+    let p4 = if !top_edge { pred_grad(v[1], a2, a1) } else { v[1] }
+    v[4] = std.num.clamp(p4.wrapping_add(deltas[4]), min_dc, max_dc)
+
+    let p5 = if !top_edge { pred_grad(v[4], a3, a2) } else { v[4] }
+    v[5] = std.num.clamp(p5.wrapping_add(deltas[5]), min_dc, max_dc)
+
+    v[6] = std.num.clamp(pred_grad(v[4], v[3], v[1]).wrapping_add(deltas[6]), min_dc, max_dc)
+    v[7] = std.num.clamp(pred_grad(v[5], v[6], v[4]).wrapping_add(deltas[7]), min_dc, max_dc)
+
+    let p8 = if !left_edge { pred_grad(v[2], l2, l1) } else { v[2] }
+    v[8] = std.num.clamp(p8.wrapping_add(deltas[8]), min_dc, max_dc)
+
+    v[9] = std.num.clamp(pred_grad(v[3], v[8], v[2]).wrapping_add(deltas[9]), min_dc, max_dc)
+
+    let p10 = if !left_edge { pred_grad(v[8], l3, l2) } else { v[8] }
+    v[10] = std.num.clamp(p10.wrapping_add(deltas[10]), min_dc, max_dc)
+
+    v[11] = std.num.clamp(pred_grad(v[9], v[10], v[8]).wrapping_add(deltas[11]), min_dc, max_dc)
+
+    v[12] = std.num.clamp(pred_grad(v[6], v[9], v[3]).wrapping_add(deltas[12]), min_dc, max_dc)
+    v[13] = std.num.clamp(pred_grad(v[7], v[12], v[6]).wrapping_add(deltas[13]), min_dc, max_dc)
+    v[14] = std.num.clamp(pred_grad(v[12], v[11], v[9]).wrapping_add(deltas[14]), min_dc, max_dc)
+    v[15] = std.num.clamp(pred_grad(v[13], v[14], v[12]).wrapping_add(deltas[15]), min_dc, max_dc)
+
+    for i in 0u64..16 {
+        dc[i] = v[i].to_i32()
+    }
+}
+
+/// Decode 4-block chroma DC grid.
+priv fn decode_dc4(
+    mut dc: [i32; 4],
+    above: [i32; 4],
+    has_above: bool,
+    q: u32,
+    mut bs: BitReader,
+    flags: u32,
+    min_dc: i16,
+    max_dc: i16,
+) {
+    let (deltas, _) = decode_dc_deltas_4(mut bs, q)
+    let left_edge = (flags & 0x20u32) != 0
+    let top_edge = (flags & 0x88u32) != 0
+
+    let l0 = dc[1].to_i16()
+    let l1 = dc[3].to_i16()
+    let al: i16 = if has_above { above[1].to_i16() } else { 0 }
+    let a0: i16 = if has_above { above[2].to_i16() } else { 0 }
+    let a1: i16 = if has_above { above[3].to_i16() } else { 0 }
+
+    let p0: i16 = if !left_edge && !top_edge {
+        pred_grad(l0, a0, al)
+    } else if !left_edge && top_edge {
+        l0
+    } else if left_edge && !top_edge {
+        a0
+    } else if has_above {
+        0x400i16
+    } else {
+        0i16
+    }
+    let v0 = std.num.clamp(p0.wrapping_add(deltas[0]), min_dc, max_dc)
+    let p1 = if !top_edge { pred_grad(v0, a1, a0) } else { v0 }
+    let v1 = std.num.clamp(p1.wrapping_add(deltas[1]), min_dc, max_dc)
+    let p2 = if !left_edge { pred_grad(v0, l1, l0) } else { v0 }
+    let v2 = std.num.clamp(p2.wrapping_add(deltas[2]), min_dc, max_dc)
+    let v3 = std.num.clamp(pred_grad(v1, v2, v0).wrapping_add(deltas[3]), min_dc, max_dc)
+
+    dc[0] = v0.to_i32()
+    dc[1] = v1.to_i32()
+    dc[2] = v2.to_i32()
+    dc[3] = v3.to_i32()
+}
+
+/// Decode AC coefficients for a 4-block (16x16) quad.
+///
+/// Returns packed 4 bytes of `last_nz` (byte `b` = last nonzero zigzag index in block `b`,
+/// or `0` if DC-only).
+priv fn decode_ac_quad(
+    cbp_bits_in: u32,
+    mut coeffs: [i16; 256],
+    mut bs: BitReader,
+    q: u32,
+    qmat: [[u16; 64]; 4],
+    dcs: [i32; 4],
+    mut info_out: [u16; 4],
+    base_flag: u16,
+) -> u32 {
+    if (cbp_bits_in & 0xFu32) == 0 {
+        for b in 0u64..4 {
+            let dc = dcs[b].to_u16()
+            coeffs[b * 64] = dc.wrapping_add(4u16).wrapping_mul(8u16).to_i16()
+            info_out[b] = (dc & 0x1FFFu16) | base_flag | 0x6000u16
+        }
+        return 0
+    }
+
+    let use_alt = (cbp_bits_in & 0xFFFF_0000u32) != 0
+    let cbp_bits = cbp_bits_in
+    let q_phase = (q & 3u32).to_u64()
+    let q_shift = ((q >> 2) & 31u32).to_i32()
+    let last_nz_packed: u32 = 0
+
+    for b in 0u64..4 {
+        let base = b * 64
+        let nz_count: u32 = 0
+        let last_nz: u32 = 0
+        if (cbp_bits & 1u32) != 0 {
+            for z in 0u64..64 {
+                coeffs[base + z] = 0i16
+            }
+            let rem_nz: i32 = 0
+            let idx: u64 = 1
+            while idx < 64 {
+                rem_nz -= 1
+                let pos: u64 = if rem_nz < 1 {
+                    bit_reader_refill(mut bs)
+                    let entry = if use_alt {
+                        AC_VLC2[bs.bit_buf & 0xFFu64]
+                    } else {
+                        AC_VLC1[bs.bit_buf & 0x1FFu64]
+                    }
+                    let sym = ((entry >> 4) & 0xFu8).to_u64()
+                    let blen = (entry & 0xFu8).to_u32()
+                    bit_reader_consume_fast(mut bs, blen)
+                    let run = AC_RUN[sym]
+                    rem_nz = AC_COUNT[sym].to_i32()
+                    if run == 11 {
+                        run = bs.bit_buf & 0x3Fu64
+                        bit_reader_consume_fast(mut bs, 6)
+                    }
+                    let p = idx + run
+                    if p >= 64 {
+                        break
+                    }
+                    p
+                } else {
+                    idx
+                }
+
+                bit_reader_refill(mut bs)
+                let peek = bs.bit_buf.to_u32() & 0x7FFu32
+                let k = (~peek).trailing_zeros()
+                let n = k + 1u32
+                bit_reader_consume_fast(mut bs, n)
+                let mag: u32 = if n > 3 {
+                    let eb = k - 2u32
+                    let extra = bs.bit_buf.to_u32() & ((1u32 << eb) - 1u32)
+                    bit_reader_consume_fast(mut bs, eb)
+                    extra + 2u32 + (1u32 << eb)
+                } else {
+                    n
+                }
+                let sign = bs.bit_buf.to_u32() & 1u32
+                bit_reader_consume_fast(mut bs, 1)
+                let signed: i32 = if sign != 0 { -(mag.to_i32()) } else { mag.to_i32() }
+                let zz = (ZIGZAG_U8[pos] & 63u8).to_u64()
+                let prod = signed.wrapping_mul(qmat[q_phase][zz].to_i32())
+                let deq = (prod << q_shift).wrapping_add(0x40i32) >> 7
+                coeffs[base + zz] = deq.to_i16()
+                nz_count += 1
+                last_nz = pos.to_u32()
+                idx = pos + 1
+            }
+        }
+        let dc = dcs[b].to_u16()
+        coeffs[base] = dc.wrapping_add(4u16).wrapping_mul(8u16).to_i16()
+        last_nz_packed = (last_nz << 24) | (last_nz_packed >> 8)
+        let sp_cnt: u16 = (if nz_count < 4 { 1u16 } else { 0u16 })
+            + (if nz_count < 8 { 1u16 } else { 0u16 })
+            + (if nz_count == 0 { 1u16 } else { 0u16 })
+        let sp = sp_cnt * 0x2000u16
+        info_out[b] = sp | (dc & 0x1FFFu16) | base_flag
+        cbp_bits = (cbp_bits >> 1) & 0x7FFF_FFFFu32
+    }
+
+    last_nz_packed
+}
+
+/// Transform a 4-block (16x16) coefficient quad into a 16x16 `i16` buffer (stride `out_stride`).
+priv fn idct_quad(
+    coeffs: [i16; 256],
+    last_nz_in: u32,
+    mut out: [i16],
+    out_off: u64,
+    out_stride: u64,
+) {
+    let last_nz_packed = last_nz_in
+    let offsets: [u64; 4] = [0u64, 8u64, out_stride * 8, out_stride * 8 + 8]
+    for b in 0u64..4 {
+        let off = out_off + offsets[b]
+        if (last_nz_packed & 0xFFu32) == 0 {
+            idct8x8_dc(coeffs[b * 64], mut out, off, out_stride)
+        } else {
+            idct8x8_at(coeffs, b * 64, mut out, off, out_stride)
+        }
+        last_nz_packed >>= 8
+    }
+}
+
+/// Decode a 32x32 intra plane (Y, A, or H).
+priv fn decode_intra_plane16(
+    mut dc: [i32; 16],
+    above: [i32; 8],
+    mut dst: [u8],
+    has_dst: bool,
+    base_off: u64,
+    stride: u64,
+    mut bs: BitReader,
+    mut info_out: [u16; 16],
+    flags: u32,
+    q: u32,
+    mut cbp_state: u32,
+) {
+    let cbp = decode_cbp16(mut bs, cbp_state, flags)
+    cbp_state = cbp
+    decode_dc16(mut dc, above, true, q, mut bs, flags, 0i16, 0x7FFi16)
+
+    let coeffs: [i16; 256] = [0i16; 256]
+    let tmp: [i16; 256] = [0i16; 256]
+    for quad in 0u64..4 {
+        let dcs: [i32; 4] = [
+            dc[quad * 4],
+            dc[quad * 4 + 1],
+            dc[quad * 4 + 2],
+            dc[quad * 4 + 3],
+        ]
+        let qinfo: [u16; 4] = [0u16; 4]
+        let last_nz = decode_ac_quad(
+            cbp,
+            mut coeffs,
+            mut bs,
+            q,
+            QMAT_INTRA_LUMA,
+            dcs,
+            mut qinfo,
+            0x8000u16,
+        )
+        for k in 0u64..4 {
+            info_out[quad * 4 + k] = qinfo[k]
+        }
+        cbp >>= 4
+
+        let is_bot = (quad & 2u64) != 0
+        let write_this = ((!is_bot && (flags & 4u32) == 0) || (is_bot && (flags & 3u32) == 0))
+            && last_nz != 0
+        if write_this && has_dst {
+            idct_quad(coeffs, last_nz, mut tmp, 0, 16)
+            let qoff = base_off + (quad & 1u64) * 16 + (if is_bot { stride * 16 } else { 0u64 })
+            clamp_store_16x8(mut dst, qoff, stride, tmp, 0, 16)
+            clamp_store_16x8(mut dst, qoff + stride * 8, stride, tmp, 128, 16)
+        }
+    }
+}
+
+/// Decode a 16x16 intra chroma plane (Cr or Cb).
+priv fn decode_intra_plane4(
+    mut dc: [i32; 4],
+    above: [i32; 4],
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+    mut bs: BitReader,
+    mut info_out: [u16; 4],
+    flags: u32,
+    q: u32,
+    mut cbp_state: u32,
+) {
+    let cbp = decode_cbp4(mut bs, cbp_state)
+    cbp_state = cbp
+    decode_dc4(mut dc, above, true, q, mut bs, flags, 0i16, 0x7FFi16)
+
+    let coeffs: [i16; 256] = [0i16; 256]
+    let last_nz = decode_ac_quad(
+        cbp,
+        mut coeffs,
+        mut bs,
+        q,
+        QMAT_INTRA_CHROMA,
+        dc,
+        mut info_out,
+        0x8000u16,
+    )
+    if last_nz != 0 {
+        let tmp: [i16; 256] = [0i16; 256]
+        idct_quad(coeffs, last_nz, mut tmp, 0, 16)
+        if (flags & 3u32) == 0 {
+            if (flags & 4u32) == 0 {
+                clamp_store_16x8(mut dst, dst_off, dst_stride, tmp, 0, 16)
+            }
+            clamp_store_16x8(mut dst, dst_off + dst_stride * 8, dst_stride, tmp, 128, 16)
+        } else {
+            clamp_store_16x8(mut dst, dst_off, dst_stride, tmp, 0, 16)
+        }
+    }
+}
+
+priv fn mv_half_pel(mx: u32, my: u32) -> HalfPel {
+    HalfPel { hx: (mx & 1u32) != 0, hy: (my & 1u32) != 0 }
+}
+
+/// Decode a 32x32 inter plane with residual (Y, A, or H).
+priv fn decode_inter_plane16(
+    mut dst_buf: [u8],
+    has_dst: bool,
+    dst_base: u64,
+    dst_stride: u64,
+    ref_buf: [u8],
+    has_ref: bool,
+    ref_stride: u64,
+    mut bs: BitReader,
+    flags: u32,
+    clamped_mvs: [u32; 8],
+    q: u32,
+    mut cbp_state: u32,
+    mut scratch: [u8; 256],
+) {
+    let cbp = decode_cbp16(mut bs, cbp_state, flags)
+    cbp_state = cbp
+
+    let ext_bit = (flags >> 18) & 1u32
+    let min_dc: i16 = if ext_bit != 0 { -2047i16 } else { -1023i16 }
+    let max_dc: i16 = if ext_bit != 0 { 2047i16 } else { 1023i16 }
+    let dc: [i32; 16] = [0i32; 16]
+    let zero_above: [i32; 8] = [0i32; 8]
+    decode_dc16(mut dc, zero_above, false, q, mut bs, 0xA8u32, min_dc, max_dc)
+
+    let res: [i16; 1024] = [0i16; 1024]
+    let info: [u16; 16] = [0u16; 16]
+    let coeffs: [i16; 256] = [0i16; 256]
+
+    for quad in 0u64..4 {
+        let dcs: [i32; 4] = [
+            dc[quad * 4],
+            dc[quad * 4 + 1],
+            dc[quad * 4 + 2],
+            dc[quad * 4 + 3],
+        ]
+        let qinfo: [u16; 4] = [0u16; 4]
+        let last_nz = decode_ac_quad(cbp, mut coeffs, mut bs, q, QMAT_INTER, dcs, mut qinfo, 0u16)
+        for k in 0u64..4 {
+            info[quad * 4 + k] = qinfo[k]
+        }
+        cbp >>= 4
+
+        if has_ref {
+            let qoff = (quad & 2u64) * 256 + (quad & 1u64) * 16
+            idct_quad(coeffs, last_nz, mut res, qoff, 32)
+
+            if (flags & 0x44000u32) == 0 {
+                if (quad & 1u64) != 0 {
+                    smooth_inter_horiz(mut res, qoff - 2, 32, info[quad * 4 - 3], info[quad * 4])
+                    smooth_inter_horiz(
+                        mut res,
+                        qoff + 256 - 2,
+                        32,
+                        info[quad * 4 - 1],
+                        info[quad * 4 + 2],
+                    )
+                }
+                smooth_inter_horiz(mut res, qoff + 6, 32, info[quad * 4], info[quad * 4 + 1])
+                smooth_inter_horiz(
+                    mut res,
+                    qoff + 256 + 6,
+                    32,
+                    info[quad * 4 + 2],
+                    info[quad * 4 + 3],
+                )
+            }
+        }
+    }
+
+    if !has_ref {
+        return
+    }
+
+    if (flags & 0x48000u32) == 0 {
+        for col in 0u64..4 {
+            let x = col * 8
+            let idx_base = ((col & 2u64) * 2) | (col & 1u64)
+            let i0 = info[idx_base]
+            let i1 = info[idx_base + 2]
+            let i2 = info[idx_base + 8]
+            let i3 = info[idx_base + 10]
+            smooth_inter_vert(mut res, 6 * 32 + x, 32, i0, i1)
+            smooth_inter_vert(mut res, 14 * 32 + x, 32, i1, i2)
+            smooth_inter_vert(mut res, 22 * 32 + x, 32, i2, i3)
+        }
+    }
+
+    let pred: [u8; 256] = [0u8; 256]
+    for quad in 0u64..4 {
+        let to_scratch = if (flags & 7u32) == 0 {
+            false
+        } else if (flags & 4u32) == 0 {
+            if quad == 2 {
+                continue
+            }
+            quad == 3
+        } else {
+            if quad == 0 {
+                continue
+            }
+            quad == 1
+        }
+
+        let mx = clamped_mvs[quad * 2]
+        let my = clamped_mvs[quad * 2 + 1]
+        mc_luma_16x16(
+            ref_buf,
+            ref_stride,
+            (mx >> 1).to_i32(),
+            (my >> 1).to_i32(),
+            mut pred,
+            0,
+            16,
+            mv_half_pel(mx, my),
+        )
+        let roff = (quad & 2u64) * 256 + (quad & 1u64) * 16
+        if to_scratch {
+            add_clamp_16x8(mut scratch, 0, 16, res, roff, 32, pred, 0, 16)
+            add_clamp_16x8(mut scratch, 128, 16, res, roff + 256, 32, pred, 128, 16)
+        } else if has_dst {
+            let doff = dst_base
+                + (quad & 1u64) * 16
+                + (if (quad & 2u64) != 0 { dst_stride * 16 } else { 0u64 })
+            add_clamp_16x8(mut dst_buf, doff, dst_stride, res, roff, 32, pred, 0, 16)
+            add_clamp_16x8(
+                mut dst_buf,
+                doff + dst_stride * 8,
+                dst_stride,
+                res,
+                roff + 256,
+                32,
+                pred,
+                128,
+                16,
+            )
+        }
+    }
+}
+
+/// Decode a 16x16 inter chroma plane with residual (Cr or Cb).
+priv fn decode_inter_plane4(
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+    ref_buf: [u8],
+    ref_stride: u64,
+    mut bs: BitReader,
+    clamped_mvs: [u32; 8],
+    flags: u32,
+    q: u32,
+    mut cbp_state: u32,
+    mut scratch: [u8; 128],
+) {
+    let cbp = decode_cbp4(mut bs, cbp_state)
+    cbp_state = cbp
+
+    let ext_bit = (flags >> 18) & 1u32
+    let min_dc: i16 = if ext_bit != 0 { -2047i16 } else { -1023i16 }
+    let max_dc: i16 = if ext_bit != 0 { 2047i16 } else { 1023i16 }
+    let dc: [i32; 4] = [0i32; 4]
+    let zero_above: [i32; 4] = [0i32; 4]
+    decode_dc4(mut dc, zero_above, false, q, mut bs, 0x20A8u32, min_dc, max_dc)
+
+    let coeffs: [i16; 256] = [0i16; 256]
+    let info: [u16; 4] = [0u16; 4]
+    let last_nz = decode_ac_quad(cbp, mut coeffs, mut bs, q, QMAT_INTER, dc, mut info, 0u16)
+
+    let pred: [u8; 256] = [0u8; 256]
+    let pred_offs: [u64; 4] = [0u64, 8u64, 128u64, 136u64]
+    for q_idx in 0u64..4 {
+        let mx = clamped_mvs[q_idx * 2]
+        let my = clamped_mvs[q_idx * 2 + 1]
+        mc_chroma_8x8(
+            ref_buf,
+            ref_stride,
+            (mx >> 2).to_i32(),
+            (my >> 2).to_i32(),
+            mut pred,
+            pred_offs[q_idx],
+            16,
+            mx & 3u32,
+            my & 3u32,
+        )
+    }
+
+    let res: [i16; 256] = [0i16; 256]
+    idct_quad(coeffs, last_nz, mut res, 0, 16)
+
+    if (flags & 0x44000u32) == 0 {
+        smooth_inter_horiz(mut res, 6, 16, info[0], info[1])
+        smooth_inter_horiz(mut res, 128 + 6, 16, info[2], info[3])
+    }
+    if (flags & 0x48000u32) == 0 {
+        smooth_inter_vert(mut res, 6 * 16, 16, info[0], info[2])
+        smooth_inter_vert(mut res, 6 * 16 + 8, 16, info[1], info[3])
+    }
+
+    if (flags & 4u32) != 0 {
+        add_clamp_16x8(mut scratch, 0, 16, res, 0, 16, pred, 0, 16)
+    } else {
+        add_clamp_16x8(mut dst, dst_off, dst_stride, res, 0, 16, pred, 0, 16)
+    }
+    if (flags & 3u32) != 0 {
+        add_clamp_16x8(mut scratch, 0, 16, res, 128, 16, pred, 128, 16)
+    } else {
+        add_clamp_16x8(mut dst, dst_off + dst_stride * 8, dst_stride, res, 128, 16, pred, 128, 16)
+    }
+}
+
+/// Decode motion vector deltas and apply spatial median prediction.
+priv fn decode_mvs(
+    mut bs: BitReader,
+    mut mv_cur: [i32],
+    mv_above: [i32],
+    mb_x_idx: u64,
+    flags: u32,
+) {
+    let count: u64 = if bs.read_bit() != 0 { 1 } else { 4 }
+    let base = mb_x_idx * 8
+
+    for axis in 0u64..2 {
+        let deltas: [i32; 4] = [0i32; 4]
+        for s in 0u64..count {
+            bit_reader_refill(mut bs)
+            let v = bs.bit_buf.to_u32() & 0xFFFFu32
+            if (v & 0xFu32) != 0 {
+                let e = MV_VLC[(v & 0x7Fu32).to_u64()]
+                let blen = (e.to_u8() & 7u8).to_u32()
+                bit_reader_consume_fast(mut bs, blen)
+                deltas[s] = (e >> 3).to_i32()
+            } else {
+                let raw: u32 = if v == 0 {
+                    bit_reader_consume_fast(mut bs, 16)
+                    bs.read_bits(16).wrapping_add(0xFFFFu32)
+                } else {
+                    let tz = v.trailing_zeros()
+                    let total_bits = tz * 2u32 + 1u32
+                    let w = bs.bit_buf.to_u32() & ((1u32 << total_bits) - 1u32)
+                    bit_reader_consume_fast(mut bs, total_bits)
+                    (w >> (tz + 1u32)).wrapping_add((1u32 << tz) - 1u32)
+                }
+                deltas[s] = (raw >> 1).to_i32() ^ -(raw & 1u32).to_i32()
+            }
+        }
+
+        let top_edge = (flags & 0x88u32) != 0
+        let left_edge = (flags & 0x20u32) != 0
+
+        let (q0, q1, q2, q3): (i32, i32, i32, i32) = if count == 1 {
+            let pred: i32 = if !top_edge {
+                let ab_q2 = mv_above[base + 4 + axis]
+                if !left_edge {
+                    let al_q3 = mv_above[base - 2 + axis]
+                    let l_q1 = mv_cur[base - 6 + axis]
+                    median3_i32(ab_q2, al_q3, l_q1)
+                } else {
+                    let ab_q3 = mv_above[base + 6 + axis]
+                    let ab_q0 = mv_above[base + axis]
+                    median3_i32(ab_q2, ab_q3, ab_q0)
+                }
+            } else if left_edge {
+                0i32
+            } else {
+                let l_q3 = mv_cur[base - 2 + axis]
+                let l_q1 = mv_cur[base - 6 + axis]
+                let l_q0 = mv_cur[base - 8 + axis]
+                median3_i32(l_q1, l_q0, l_q3)
+            }
+            let val = pred.wrapping_add(deltas[0])
+            (val, val, val, val)
+        } else if !top_edge {
+            if left_edge {
+                let ab_q0 = mv_above[base + axis]
+                let ab_q2 = mv_above[base + 4 + axis]
+                let ab_q3 = mv_above[base + 6 + axis]
+                let r0 = median3_i32(ab_q0, ab_q2, ab_q3).wrapping_add(deltas[0])
+                let r1 = median3_i32(r0, ab_q2, ab_q3).wrapping_add(deltas[1])
+                let r2 = median3_i32(r0, r1, ab_q2).wrapping_add(deltas[2])
+                let r3 = median3_i32(r0, r1, r2).wrapping_add(deltas[3])
+                (r0, r1, r2, r3)
+            } else {
+                let ab_q2 = mv_above[base + 4 + axis]
+                let ab_q3 = mv_above[base + 6 + axis]
+                let al_q3 = mv_above[base - 2 + axis]
+                let l_q1 = mv_cur[base - 6 + axis]
+                let l_q3 = mv_cur[base - 2 + axis]
+                let r0 = median3_i32(l_q1, ab_q2, al_q3).wrapping_add(deltas[0])
+                let r1 = median3_i32(r0, ab_q2, ab_q3).wrapping_add(deltas[1])
+                let r2 = median3_i32(r0, l_q1, l_q3).wrapping_add(deltas[2])
+                let r3 = median3_i32(r0, r1, r2).wrapping_add(deltas[3])
+                (r0, r1, r2, r3)
+            }
+        } else if left_edge {
+            let r0 = deltas[0]
+            let r1 = deltas[1].wrapping_add(r0)
+            let r2 = deltas[2].wrapping_add(r0)
+            let r3 = median3_i32(r0, r1, r2).wrapping_add(deltas[3])
+            (r0, r1, r2, r3)
+        } else {
+            let l_q0 = mv_cur[base - 8 + axis]
+            let l_q1 = mv_cur[base - 6 + axis]
+            let l_q3 = mv_cur[base - 2 + axis]
+            let r0 = median3_i32(l_q1, l_q0, l_q3).wrapping_add(deltas[0])
+            let r2 = median3_i32(r0, l_q1, l_q3).wrapping_add(deltas[2])
+            let r1 = median3_i32(r0, r2, l_q1).wrapping_add(deltas[1])
+            let r3 = median3_i32(r0, r1, r2).wrapping_add(deltas[3])
+            (r0, r1, r2, r3)
+        }
+
+        mv_cur[base + axis] = q0
+        mv_cur[base + 2 + axis] = q1
+        mv_cur[base + 4 + axis] = q2
+        mv_cur[base + 6 + axis] = q3
+    }
+}
+
+/// Fill MV predictors for an Intra MB in a P-frame.
+priv fn intra_mv_median(mut mv_cur: [i32], mv_above: [i32], mb_x_idx: u64, flags: u32) {
+    let base = mb_x_idx * 8
+    let top_edge = (flags & 0x88u32) != 0
+    let left_edge = (flags & 0x20u32) != 0
+    let is_int = (flags & 0x2000u32) != 0
+
+    for axis in 0u64..2 {
+        let (q0, q1, q2, q3): (i32, i32, i32, i32) = if !top_edge {
+            if !left_edge {
+                let ab_q2 = mv_above[base + 4 + axis]
+                let ab_q3 = mv_above[base + 6 + axis]
+                let al_q3 = mv_above[base - 2 + axis]
+                let l_q1 = mv_cur[base - 6 + axis]
+                let l_q3 = mv_cur[base - 2 + axis]
+                let r0 = median3_i32(l_q1, ab_q2, al_q3)
+                let r1 = median3_i32(r0, ab_q3, ab_q2)
+                let r2 = if is_int {
+                    median3_i32(r0, l_q1, l_q3)
+                } else {
+                    median3_i32(r0, r1, ab_q2)
+                }
+                let r3 = median3_i32(r0, r1, r2)
+                (r0, r1, r2, r3)
+            } else {
+                let ab_q0 = mv_above[base + axis]
+                let ab_q2 = mv_above[base + 4 + axis]
+                let ab_q3 = mv_above[base + 6 + axis]
+                let r0 = median3_i32(ab_q0, ab_q2, ab_q3)
+                let r1 = median3_i32(r0, ab_q2, ab_q3)
+                let r2 = median3_i32(r0, r1, ab_q2)
+                let r3 = median3_i32(r0, r1, r2)
+                (r0, r1, r2, r3)
+            }
+        } else if left_edge {
+            (0i32, 0i32, 0i32, 0i32)
+        } else {
+            let l_q0 = mv_cur[base - 8 + axis]
+            let l_q1 = mv_cur[base - 6 + axis]
+            let l_q3 = mv_cur[base - 2 + axis]
+            let r0 = median3_i32(l_q0, l_q1, l_q3)
+            let r2 = median3_i32(r0, l_q1, l_q3)
+            let r1 = median3_i32(r0, r2, l_q1)
+            let r3 = median3_i32(r0, r1, r2)
+            (r0, r1, r2, r3)
+        }
+        mv_cur[base + axis] = q0
+        mv_cur[base + 2 + axis] = q1
+        mv_cur[base + 4 + axis] = q2
+        mv_cur[base + 6 + axis] = q3
+    }
+}
+
+priv fn clamp_axis(val: i32, limit2: i32, new_clamp: bool) -> u32 {
+    let odd = (val & 1i32).to_u64()
+    let span = limit2.wrapping_sub(MV_CLAMP[4 + odd]).to_u32()
+    if !new_clamp {
+        let mn = MV_CLAMP[odd].to_u32()
+        let u = val.to_u32()
+        if u.wrapping_sub(mn) > span {
+            if u < mn { mn } else { span }
+        } else {
+            u
+        }
+    } else {
+        let mn = MV_CLAMP[2 + odd]
+        if val.wrapping_sub(mn).to_u32() > span {
+            if val < mn { mn.to_u32() } else { mn.to_u32().wrapping_add(span) }
+        } else {
+            val.to_u32()
+        }
+    }
+}
+
+/// Convert relative MVs to clamped absolute half-pel coordinates.
+priv fn clamp_mvs(
+    mv_cur: [i32],
+    mb_x_idx: u64,
+    x_px: i32,
+    y_px: i32,
+    w2: i32,
+    h2: i32,
+    flags: u32,
+) -> [u32; 8] {
+    let base = mb_x_idx * 8
+    let out: [u32; 8] = [0u32; 8]
+    let new_clamp = (flags & 0x20000u32) != 0
+
+    for q in 0u64..4 {
+        let qx = mv_cur[base + q * 2]
+            .wrapping_add((q & 1u64).to_i32() * 32i32)
+            .wrapping_add(x_px * 2i32)
+        let qy = mv_cur[base + q * 2 + 1]
+            .wrapping_add((q >> 1).to_i32() * 32i32)
+            .wrapping_add(y_px * 2i32)
+        out[q * 2] = clamp_axis(qx, w2, new_clamp)
+        out[q * 2 + 1] = clamp_axis(qy, h2, new_clamp)
+    }
+    out
+}
+
+priv fn reset_scratch_vec<T: std.Copy>(mut buf: Vec<T>, len: u64, val: T) {
+    buf.clear()
+    if buf.cap() < len {
+        buf.reserve(len)
+    }
+    for _ in 0u64..len {
+        buf.push(val.clone())
+    }
+}
+
+priv fn resize_scratch_vec<T: std.Copy>(mut buf: Vec<T>, len: u64, val: T) {
+    if buf.len() >= len {
+        buf.truncate(len)
+        return
+    }
+    let add = len - buf.len()
+    buf.reserve(add)
+    for _ in 0u64..add {
+        buf.push(val.clone())
+    }
+}
+
+priv const MAX_SLICES: u64 = 8u64
+
+/// Reusable per-slice Pass 1 scratch and recorded Pass 2 post-filter metadata.
+priv struct SliceScratch {
+    q_row_a: Vec<[u8; 2]>
+    q_row_b: Vec<[u8; 2]>
+    y_info: Vec<[u16; 16]>
+    cr_info: Vec<[u16; 4]>
+    cb_info: Vec<[u16; 4]>
+    a_info: Vec<[u16; 16]>
+    h_info: Vec<[u16; 16]>
+    mv_rows: Vec<i32>
+    end_pos: u64
+}
+
+priv fn slice_scratch_new() -> SliceScratch {
+    SliceScratch {
+        q_row_a: [],
+        q_row_b: [],
+        y_info: [],
+        cr_info: [],
+        cb_info: [],
+        a_info: [],
+        h_info: [],
+        mv_rows: [],
+        end_pos: 0,
+    }
+}
+
+priv fn slice_scratch_prepare(
+    mut ws: SliceScratch,
+    mb_cols: u64,
+    mb_rows: u64,
+    is_keyframe: bool,
+    alpha_coded: bool,
+    hdr_coded: bool,
+) {
+    let total_mbs = mb_cols * mb_rows
+    reset_scratch_vec(mut ws.q_row_a, mb_cols, [16u8; 2])
+    reset_scratch_vec(mut ws.q_row_b, mb_cols, [16u8; 2])
+    resize_scratch_vec(mut ws.y_info, total_mbs, [0u16; 16])
+    resize_scratch_vec(mut ws.cr_info, total_mbs, [0u16; 4])
+    resize_scratch_vec(mut ws.cb_info, total_mbs, [0u16; 4])
+    if alpha_coded {
+        resize_scratch_vec(mut ws.a_info, total_mbs, [0u16; 16])
+    }
+    if hdr_coded {
+        resize_scratch_vec(mut ws.h_info, total_mbs, [0u16; 16])
+    }
+    if !is_keyframe {
+        resize_scratch_vec(mut ws.mv_rows, total_mbs * 8, 0i32)
+    }
+    ws.end_pos = 0
+}
+
+/// Reusable per-frame row/bitmap scratch buffers for `decode_frame_with_scratch`.
+///
+/// Reusing one `DecodeScratch` across frames eliminates per-frame `Vec` allocations
+/// (and skips allocating `a_ab*` / `h_ab*` when alpha / HDR destination planes are absent,
+/// and skips allocating `workers` when decoding on the single-pass sequential path).
+pub struct DecodeScratch {
+    priv row_skip: Vec<u8>
+    priv col_skip: Vec<u8>
+    priv mv_row_a: Vec<i32>
+    priv mv_row_b: Vec<i32>
+    priv q_row_a: Vec<[u8; 2]>
+    priv q_row_b: Vec<[u8; 2]>
+    priv y_ab2: Vec<u16>
+    priv y_ab1: Vec<u16>
+    priv a_ab2: Vec<u16>
+    priv a_ab1: Vec<u16>
+    priv h_ab2: Vec<u16>
+    priv h_ab1: Vec<u16>
+    priv cr_ab2: Vec<u16>
+    priv cr_ab1: Vec<u16>
+    priv cb_ab2: Vec<u16>
+    priv cb_ab1: Vec<u16>
+    priv workers: Vec<SliceScratch>
+}
+
+pub fn DecodeScratch.new() -> DecodeScratch {
+    DecodeScratch {
+        row_skip: [],
+        col_skip: [],
+        mv_row_a: [],
+        mv_row_b: [],
+        q_row_a: [],
+        q_row_b: [],
+        y_ab2: [],
+        y_ab1: [],
+        a_ab2: [],
+        a_ab1: [],
+        h_ab2: [],
+        h_ab1: [],
+        cr_ab2: [],
+        cr_ab1: [],
+        cb_ab2: [],
+        cb_ab1: [],
+        workers: [],
+    }
+}
+
+priv fn scratch_prepare_bitmaps(mut s: DecodeScratch, ya_w: u64, ya_h: u64) {
+    let row_skip_len = ((ya_h >> 3) + 7) >> 3
+    let col_skip_len = ((ya_w >> 3) + 7) >> 3
+    reset_scratch_vec(mut s.row_skip, std.num.max(row_skip_len, 1u64) + 4, 0u8)
+    reset_scratch_vec(mut s.col_skip, std.num.max(col_skip_len, 1u64) + 4, 0u8)
+}
+
+priv fn scratch_prepare_seq_rows(mut s: DecodeScratch, ya_w: u64) {
+    let mb_cols = ya_w >> 5
+    reset_scratch_vec(mut s.mv_row_a, mb_cols * 8, 0i32)
+    reset_scratch_vec(mut s.mv_row_b, mb_cols * 8, 0i32)
+    reset_scratch_vec(mut s.q_row_a, mb_cols, [16u8; 2])
+    reset_scratch_vec(mut s.q_row_b, mb_cols, [16u8; 2])
+}
+
+priv fn scratch_prepare_mv_rows(mut s: DecodeScratch, ya_w: u64) {
+    let mb_cols = ya_w >> 5
+    reset_scratch_vec(mut s.mv_row_a, mb_cols * 8, 0i32)
+    reset_scratch_vec(mut s.mv_row_b, mb_cols * 8, 0i32)
+}
+
+priv fn scratch_prepare_postfilter(mut s: DecodeScratch, ya_w: u64, need_alpha: bool, need_hdr: bool) {
+    let mb_cols = ya_w >> 5
+    let ya_info_len = mb_cols * 4 + 2
+    let c_info_len = mb_cols * 2 + 2
+    reset_scratch_vec(mut s.y_ab2, ya_info_len, 0u16)
+    reset_scratch_vec(mut s.y_ab1, ya_info_len, 0u16)
+    if need_alpha {
+        reset_scratch_vec(mut s.a_ab2, ya_info_len, 0u16)
+        reset_scratch_vec(mut s.a_ab1, ya_info_len, 0u16)
+    }
+    if need_hdr {
+        reset_scratch_vec(mut s.h_ab2, ya_info_len, 0u16)
+        reset_scratch_vec(mut s.h_ab1, ya_info_len, 0u16)
+    }
+    reset_scratch_vec(mut s.cr_ab2, c_info_len, 0u16)
+    reset_scratch_vec(mut s.cr_ab1, c_info_len, 0u16)
+    reset_scratch_vec(mut s.cb_ab2, c_info_len, 0u16)
+    reset_scratch_vec(mut s.cb_ab1, c_info_len, 0u16)
+}
+
+priv fn scratch_prepare_all(mut s: DecodeScratch, ya_w: u64, ya_h: u64, need_alpha: bool, need_hdr: bool) {
+    scratch_prepare_bitmaps(mut s, ya_w, ya_h)
+    scratch_prepare_seq_rows(mut s, ya_w)
+    scratch_prepare_postfilter(mut s, ya_w, need_alpha, need_hdr)
+}
+
+@derive(Copy)
+priv struct SlicePlan {
+    row_start: u64
+    row_end: u64
+    mb_rows: u64
+    byte_start: u64
+    byte_end: u64
+    check_end: bool
+}
+
+priv fn slice_plan_zero() -> SlicePlan {
+    SlicePlan {
+        row_start: 0,
+        row_end: 0,
+        mb_rows: 0,
+        byte_start: 0,
+        byte_end: 0,
+        check_end: false,
+    }
+}
+
+priv struct FrameDecodeCfg {
+    ya_w: u64
+    ya_h: u64
+    ya_s: u64
+    c_s: u64
+    mb_cols: u64
+    w2: i32
+    h2: i32
+    frame_flags: u32
+    base_flags: u32
+    is_keyframe: bool
+    alpha_coded: bool
+    const_alpha: bool
+    const_alpha_val: u8
+    hdr_coded: bool
+    has_dst_a: bool
+    has_dst_h: bool
+    has_ref_a: bool
+    has_ref_h: bool
+}
+
+priv struct MbRowState {
+    mtf: [u8; 4]
+    cbp_intra_y: u32
+    cbp_intra_cr: u32
+    cbp_intra_cb: u32
+    cbp_intra_a: u32
+    cbp_intra_h: u32
+    cbp_inter_y: u32
+    cbp_inter_cr: u32
+    cbp_inter_cb: u32
+    cbp_inter_a: u32
+    cbp_inter_h: u32
+    dc_y: [i32; 16]
+    dc_a: [i32; 16]
+    dc_h: [i32; 16]
+    dc_cr: [i32; 4]
+    dc_cb: [i32; 4]
+    prev_intra: bool
+}
+
+priv fn mb_row_state_new() -> MbRowState {
+    MbRowState {
+        mtf: [2u8, 3u8, 1u8, 0u8],
+        cbp_intra_y: 0,
+        cbp_intra_cr: 0,
+        cbp_intra_cb: 0,
+        cbp_intra_a: 0,
+        cbp_intra_h: 0,
+        cbp_inter_y: 0,
+        cbp_inter_cr: 0,
+        cbp_inter_cb: 0,
+        cbp_inter_a: 0,
+        cbp_inter_h: 0,
+        dc_y: [0i32; 16],
+        dc_a: [0i32; 16],
+        dc_h: [0i32; 16],
+        dc_cr: [0i32; 4],
+        dc_cb: [0i32; 4],
+        prev_intra: false,
+    }
+}
+
+priv struct EdgeScratch {
+    y: [u8; 256]
+    a: [u8; 256]
+    h: [u8; 256]
+    cr: [u8; 128]
+    cb: [u8; 128]
+}
+
+priv fn edge_scratch_new() -> EdgeScratch {
+    EdgeScratch {
+        y: [0u8; 256],
+        a: [0u8; 256],
+        h: [0u8; 256],
+        cr: [0u8; 128],
+        cb: [0u8; 128],
+    }
+}
+
+priv struct MbInfo {
+    y: [u16; 16]
+    cr: [u16; 4]
+    cb: [u16; 4]
+    a: [u16; 16]
+    h: [u16; 16]
+}
+
+@derive(Copy)
+priv struct AboveRowInfo {
+    y: [u16; 5]
+    a: [u16; 5]
+    h: [u16; 5]
+    cr: [u16; 3]
+    cb: [u16; 3]
+}
+
+priv fn above_row_info_zero() -> AboveRowInfo {
+    AboveRowInfo {
+        y: [0u16; 5],
+        a: [0u16; 5],
+        h: [0u16; 5],
+        cr: [0u16; 3],
+        cb: [0u16; 3],
+    }
+}
+
+priv fn slice_init_flags(row_start: u64, row_skip: [u8], base_flags: u32, is_keyframe: bool) -> u32 {
+    let flags: u32 = if row_start == 0 {
+        0x80u32
+    } else {
+        let prev_y = row_start - 32
+        let shift = ((prev_y >> 3) & 4u64).to_u8()
+        let nib = (row_skip[prev_y >> 6] >> shift).to_u32()
+        (nib << 28) | 8u32
+    }
+    flags |= base_flags
+    if is_keyframe {
+        flags |= 0x10000u32
+    }
+    flags
+}
+
+priv fn step_row_flags(mut row_flags_state: u32, row_skip: [u8], y_px: u64, ya_h: u64) -> u32 {
+    let shift = ((y_px >> 3) & 4u64).to_u8()
+    let nib = (row_skip[y_px >> 6] >> shift).to_u32()
+    row_flags_state =
+        (nib << 28) | ((row_flags_state >> 4) & 0x0C00_0000u32) | (row_flags_state & 0x03FF_FFFFu32)
+    let row_flags = row_flags_state
+    let next_y = y_px + 32
+    if ya_h <= next_y {
+        row_flags |= 0x100u32
+        if ya_h < next_y {
+            row_flags |= 0x101u32
+        }
+    }
+    row_flags
+}
+
+priv fn compute_mb_flags(
+    col_carry: u32,
+    row_flags: u32,
+    col_skip: [u8],
+    mx: u64,
+    mb_cols: u64,
+) -> (u32, u32) {
+    let x_px = mx * 32
+    let f = (col_carry & 0x03FC_0000u32) | row_flags
+    if mx == 0 {
+        f |= 0x20u32
+    }
+    if mx + 1 >= mb_cols {
+        f |= 0x40u32
+    }
+    if mx == 1 {
+        f |= 0x200u32
+    }
+    let shift = ((x_px >> 3) & 4u64).to_u8()
+    let cnib = ((col_skip[x_px >> 6] >> shift) & 0xFu8).to_u32()
+    let mb_flags = (cnib << 22) | ((f >> 4) & 0x003C_0000u32) | (f & 0xFC03_FFFFu32)
+    (f, mb_flags)
+}
+
+priv fn fill_const_alpha_row(
+    mut dst_a: [u8],
+    has_dst_a: bool,
+    y_px: u64,
+    ya_w: u64,
+    ya_s: u64,
+    row_flags: u32,
+    val: u8,
+) {
+    if !has_dst_a {
+        return
+    }
+    if (row_flags & 4u32) == 0 {
+        for r in 0u64..16 {
+            let off = (y_px + r) * ya_s
+            for c in 0u64..ya_w {
+                dst_a[off + c] = val
+            }
+        }
+    }
+    if (row_flags & 3u32) == 0 {
+        for r in 16u64..32 {
+            let off = (y_px + r) * ya_s
+            for c in 0u64..ya_w {
+                dst_a[off + c] = val
+            }
+        }
+    }
+}
+
+priv fn copy_skip_plane16(
+    ref_buf: [u8],
+    ref_off: u64,
+    mut dst_buf: [u8],
+    dst_off: u64,
+    stride: u64,
+    f: u32,
+    mut scratch: [u8; 256],
+) {
+    if (f & 4u32) == 0 {
+        copy_16x16(ref_buf, ref_off, stride, mut dst_buf, dst_off, stride)
+        copy_16x16(ref_buf, ref_off + 16, stride, mut dst_buf, dst_off + 16, stride)
+    } else {
+        copy_16x16(ref_buf, ref_off + 16, stride, mut scratch, 0, 16)
+    }
+    if (f & 3u32) == 0 {
+        let s16 = stride * 16
+        copy_16x16(ref_buf, ref_off + s16, stride, mut dst_buf, dst_off + s16, stride)
+        copy_16x16(ref_buf, ref_off + s16 + 16, stride, mut dst_buf, dst_off + s16 + 16, stride)
+    } else if (f & 1u32) == 0 {
+        copy_16x16(ref_buf, ref_off + stride * 16 + 16, stride, mut scratch, 0, 16)
+    } else {
+        copy_16x16(ref_buf, ref_off + 16, stride, mut scratch, 0, 16)
+    }
+}
+
+priv fn mc_only_plane16(
+    ref_buf: [u8],
+    mut dst_buf: [u8],
+    off: u64,
+    stride: u64,
+    cmv: [u32; 8],
+    f: u32,
+    mut scratch: [u8; 256],
+) {
+    if (f & 4u32) == 0 {
+        mc_luma_16x16(ref_buf, stride, (cmv[0] >> 1).to_i32(), (cmv[1] >> 1).to_i32(), mut dst_buf, off, stride, mv_half_pel(cmv[0], cmv[1]))
+        mc_luma_16x16(ref_buf, stride, (cmv[2] >> 1).to_i32(), (cmv[3] >> 1).to_i32(), mut dst_buf, off + 16, stride, mv_half_pel(cmv[2], cmv[3]))
+    } else {
+        mc_luma_16x16(ref_buf, stride, (cmv[2] >> 1).to_i32(), (cmv[3] >> 1).to_i32(), mut scratch, 0, 16, mv_half_pel(cmv[2], cmv[3]))
+    }
+    if (f & 3u32) == 0 {
+        let s16 = stride * 16
+        mc_luma_16x16(ref_buf, stride, (cmv[4] >> 1).to_i32(), (cmv[5] >> 1).to_i32(), mut dst_buf, off + s16, stride, mv_half_pel(cmv[4], cmv[5]))
+        mc_luma_16x16(ref_buf, stride, (cmv[6] >> 1).to_i32(), (cmv[7] >> 1).to_i32(), mut dst_buf, off + s16 + 16, stride, mv_half_pel(cmv[6], cmv[7]))
+    } else {
+        mc_luma_16x16(ref_buf, stride, (cmv[6] >> 1).to_i32(), (cmv[7] >> 1).to_i32(), mut scratch, 0, 16, mv_half_pel(cmv[6], cmv[7]))
+    }
+}
+
+priv fn mc_only_chroma(
+    ref_cr: [u8],
+    mut dst_cr: [u8],
+    ref_cb: [u8],
+    mut dst_cb: [u8],
+    off: u64,
+    stride: u64,
+    cmv: [u32; 8],
+    f: u32,
+    mut scratch_cr: [u8; 128],
+    mut scratch_cb: [u8; 128],
+) {
+    if (f & 4u32) == 0 {
+        mc_chroma_8x8(ref_cr, stride, (cmv[0] >> 2).to_i32(), (cmv[1] >> 2).to_i32(), mut dst_cr, off, stride, cmv[0] & 3u32, cmv[1] & 3u32)
+        mc_chroma_8x8(ref_cr, stride, (cmv[2] >> 2).to_i32(), (cmv[3] >> 2).to_i32(), mut dst_cr, off + 8, stride, cmv[2] & 3u32, cmv[3] & 3u32)
+        mc_chroma_8x8(ref_cb, stride, (cmv[0] >> 2).to_i32(), (cmv[1] >> 2).to_i32(), mut dst_cb, off, stride, cmv[0] & 3u32, cmv[1] & 3u32)
+        mc_chroma_8x8(ref_cb, stride, (cmv[2] >> 2).to_i32(), (cmv[3] >> 2).to_i32(), mut dst_cb, off + 8, stride, cmv[2] & 3u32, cmv[3] & 3u32)
+    } else {
+        mc_chroma_8x8(ref_cr, stride, (cmv[2] >> 2).to_i32(), (cmv[3] >> 2).to_i32(), mut scratch_cr, 8, 16, cmv[2] & 3u32, cmv[3] & 3u32)
+        mc_chroma_8x8(ref_cb, stride, (cmv[2] >> 2).to_i32(), (cmv[3] >> 2).to_i32(), mut scratch_cb, 8, 16, cmv[2] & 3u32, cmv[3] & 3u32)
+    }
+    if (f & 3u32) == 0 {
+        let s8 = stride * 8
+        mc_chroma_8x8(ref_cr, stride, (cmv[4] >> 2).to_i32(), (cmv[5] >> 2).to_i32(), mut dst_cr, off + s8, stride, cmv[4] & 3u32, cmv[5] & 3u32)
+        mc_chroma_8x8(ref_cr, stride, (cmv[6] >> 2).to_i32(), (cmv[7] >> 2).to_i32(), mut dst_cr, off + s8 + 8, stride, cmv[6] & 3u32, cmv[7] & 3u32)
+        mc_chroma_8x8(ref_cb, stride, (cmv[4] >> 2).to_i32(), (cmv[5] >> 2).to_i32(), mut dst_cb, off + s8, stride, cmv[4] & 3u32, cmv[5] & 3u32)
+        mc_chroma_8x8(ref_cb, stride, (cmv[6] >> 2).to_i32(), (cmv[7] >> 2).to_i32(), mut dst_cb, off + s8 + 8, stride, cmv[6] & 3u32, cmv[7] & 3u32)
+    } else {
+        mc_chroma_8x8(ref_cr, stride, (cmv[6] >> 2).to_i32(), (cmv[7] >> 2).to_i32(), mut scratch_cr, 8, 16, cmv[6] & 3u32, cmv[7] & 3u32)
+        mc_chroma_8x8(ref_cb, stride, (cmv[6] >> 2).to_i32(), (cmv[7] >> 2).to_i32(), mut scratch_cb, 8, 16, cmv[6] & 3u32, cmv[7] & 3u32)
+    }
+}
+
+/// Decode one macroblock (pre-postfilter pixel reconstruction, MVs, and block info).
+priv fn decode_macroblock(
+    cfg: FrameDecodeCfg,
+    mut bs: BitReader,
+    mut dst_y: [u8],
+    mut dst_cr: [u8],
+    mut dst_cb: [u8],
+    mut dst_a: [u8],
+    mut dst_h: [u8],
+    ref_y: [u8],
+    ref_cr: [u8],
+    ref_cb: [u8],
+    ref_a: [u8],
+    ref_h: [u8],
+    mut row_state: MbRowState,
+    mut edge: EdgeScratch,
+    mut mv_cur: [i32],
+    mv_above: [i32],
+    mut q_cur: [[u8; 2]],
+    mx: u64,
+    y_px: u64,
+    f: u32,
+    mb_flags: u32,
+    ab: AboveRowInfo,
+) -> MbInfo {
+    let ya_s = cfg.ya_s
+    let c_s = cfg.c_s
+    let x_px = mx * 32
+    let plane_flags = (f & 0x3FFFFu32) | (cfg.frame_flags & 0x40000u32)
+    let y_off = y_px * ya_s + x_px
+    let c_off = (y_px >> 1) * c_s + (x_px >> 1)
+
+    let mode: u8 = if cfg.is_keyframe {
+        0u8
+    } else {
+        decode_mode_mtf(mut bs, mut row_state.mtf)
+    }
+
+    let cur_y_info: [u16; 16] = [0u16; 16]
+    let cur_cr_info: [u16; 4] = [0u16; 4]
+    let cur_cb_info: [u16; 4] = [0u16; 4]
+    let cur_a_info: [u16; 16] = [0u16; 16]
+    let cur_h_info: [u16; 16] = [0u16; 16]
+
+    match mode {
+        0u8 => {
+            let above_y: [i32; 8] = [0i32; 8]
+            let above_a: [i32; 8] = [0i32; 8]
+            let above_h: [i32; 8] = [0i32; 8]
+            let above_cr: [i32; 4] = [0i32; 4]
+            let above_cb: [i32; 4] = [0i32; 4]
+
+            if (f & 0x88u32) == 0 {
+                // Sign-extend 12-bit DCs from above row info
+                for k in 0u64..5 {
+                    above_y[3 + k] = ((ab.y[k] << 4).to_i16() >> 4).to_i32()
+                }
+                for k in 0u64..3 {
+                    above_cr[1 + k] = ((ab.cr[k] << 4).to_i16() >> 4).to_i32()
+                    above_cb[1 + k] = ((ab.cb[k] << 4).to_i16() >> 4).to_i32()
+                }
+                if cfg.alpha_coded {
+                    for k in 0u64..5 {
+                        above_a[3 + k] = ((ab.a[k] << 4).to_i16() >> 4).to_i32()
+                    }
+                }
+                if cfg.hdr_coded {
+                    for k in 0u64..5 {
+                        above_h[3 + k] = ((ab.h[k] << 4).to_i16() >> 4).to_i32()
+                    }
+                }
+
+                let ya8 = ya_s * 8
+                let c8 = c_s * 8
+                if (ab.y[0] & 0x8000u16) == 0 && (mb_flags & 0x20u32) == 0 {
+                    above_y[3] = avg_8x8_pavgb(dst_y, y_off - ya8 - 8, ya_s)
+                    above_cr[1] = avg_8x8_pavgb(dst_cr, c_off - c8 - 8, c_s)
+                    above_cb[1] = avg_8x8_pavgb(dst_cb, c_off - c8 - 8, c_s)
+                    if cfg.alpha_coded && cfg.has_dst_a {
+                        above_a[3] = avg_8x8_pavgb(dst_a, y_off - ya8 - 8, ya_s)
+                    }
+                    if cfg.hdr_coded && cfg.has_dst_h {
+                        above_h[3] = avg_8x8_pavgb(dst_h, y_off - ya8 - 8, ya_s)
+                    }
+                }
+                if (ab.y[1] & 0x8000u16) == 0 {
+                    let av_y = avg_32x8_pavgb(dst_y, y_off - ya8, ya_s)
+                    for k in 0u64..4 { above_y[4 + k] = av_y[k] }
+                    let av_cr = avg_16x8_pavgb(dst_cr, c_off - c8, c_s)
+                    above_cr[2] = av_cr[0]
+                    above_cr[3] = av_cr[1]
+                    let av_cb = avg_16x8_pavgb(dst_cb, c_off - c8, c_s)
+                    above_cb[2] = av_cb[0]
+                    above_cb[3] = av_cb[1]
+                    if cfg.alpha_coded && cfg.has_dst_a {
+                        let av_a = avg_32x8_pavgb(dst_a, y_off - ya8, ya_s)
+                        for k in 0u64..4 { above_a[4 + k] = av_a[k] }
+                    }
+                    if cfg.hdr_coded && cfg.has_dst_h {
+                        let av_h = avg_32x8_pavgb(dst_h, y_off - ya8, ya_s)
+                        for k in 0u64..4 { above_h[4 + k] = av_h[k] }
+                    }
+                }
+            }
+
+            if mx > 0 && !row_state.prev_intra {
+                let use_top_scratch = (f & 4u32) != 0
+                let use_bot_scratch = !use_top_scratch && (f & 3u32) != 0
+                if use_top_scratch {
+                    row_state.dc_y[5] = avg_8x8_pavgb(edge.y, 8, 16)
+                    row_state.dc_y[7] = avg_8x8_pavgb(edge.y, 8 + 128, 16)
+                    row_state.dc_cr[1] = avg_8x8_pavgb(edge.cr, 8, 16)
+                    row_state.dc_cb[1] = avg_8x8_pavgb(edge.cb, 8, 16)
+                    if cfg.alpha_coded {
+                        row_state.dc_a[5] = avg_8x8_pavgb(edge.a, 8, 16)
+                        row_state.dc_a[7] = avg_8x8_pavgb(edge.a, 8 + 128, 16)
+                    }
+                    if cfg.hdr_coded {
+                        row_state.dc_h[5] = avg_8x8_pavgb(edge.h, 8, 16)
+                        row_state.dc_h[7] = avg_8x8_pavgb(edge.h, 8 + 128, 16)
+                    }
+                } else {
+                    row_state.dc_y[5] = avg_8x8_pavgb(dst_y, y_off - 8, ya_s)
+                    row_state.dc_y[7] = avg_8x8_pavgb(dst_y, y_off + ya_s * 8 - 8, ya_s)
+                    row_state.dc_cr[1] = avg_8x8_pavgb(dst_cr, c_off - 8, c_s)
+                    row_state.dc_cb[1] = avg_8x8_pavgb(dst_cb, c_off - 8, c_s)
+                    if cfg.alpha_coded && cfg.has_dst_a {
+                        row_state.dc_a[5] = avg_8x8_pavgb(dst_a, y_off - 8, ya_s)
+                        row_state.dc_a[7] = avg_8x8_pavgb(dst_a, y_off + ya_s * 8 - 8, ya_s)
+                    }
+                    if cfg.hdr_coded && cfg.has_dst_h {
+                        row_state.dc_h[5] = avg_8x8_pavgb(dst_h, y_off - 8, ya_s)
+                        row_state.dc_h[7] = avg_8x8_pavgb(dst_h, y_off + ya_s * 8 - 8, ya_s)
+                    }
+                }
+
+                if use_bot_scratch {
+                    row_state.dc_y[13] = avg_8x8_pavgb(edge.y, 8, 16)
+                    row_state.dc_y[15] = avg_8x8_pavgb(edge.y, 8 + 128, 16)
+                    row_state.dc_cr[3] = avg_8x8_pavgb(edge.cr, 8, 16)
+                    row_state.dc_cb[3] = avg_8x8_pavgb(edge.cb, 8, 16)
+                    if cfg.alpha_coded {
+                        row_state.dc_a[13] = avg_8x8_pavgb(edge.a, 8, 16)
+                        row_state.dc_a[15] = avg_8x8_pavgb(edge.a, 8 + 128, 16)
+                    }
+                    if cfg.hdr_coded {
+                        row_state.dc_h[13] = avg_8x8_pavgb(edge.h, 8, 16)
+                        row_state.dc_h[15] = avg_8x8_pavgb(edge.h, 8 + 128, 16)
+                    }
+                } else {
+                    row_state.dc_y[13] = avg_8x8_pavgb(dst_y, y_off + ya_s * 16 - 8, ya_s)
+                    row_state.dc_y[15] = avg_8x8_pavgb(dst_y, y_off + ya_s * 24 - 8, ya_s)
+                    row_state.dc_cr[3] = avg_8x8_pavgb(dst_cr, c_off + c_s * 8 - 8, c_s)
+                    row_state.dc_cb[3] = avg_8x8_pavgb(dst_cb, c_off + c_s * 8 - 8, c_s)
+                    if cfg.alpha_coded && cfg.has_dst_a {
+                        row_state.dc_a[13] = avg_8x8_pavgb(dst_a, y_off + ya_s * 16 - 8, ya_s)
+                        row_state.dc_a[15] = avg_8x8_pavgb(dst_a, y_off + ya_s * 24 - 8, ya_s)
+                    }
+                    if cfg.hdr_coded && cfg.has_dst_h {
+                        row_state.dc_h[13] = avg_8x8_pavgb(dst_h, y_off + ya_s * 16 - 8, ya_s)
+                        row_state.dc_h[15] = avg_8x8_pavgb(dst_h, y_off + ya_s * 24 - 8, ya_s)
+                    }
+                }
+            }
+
+            let q_val = (decode_qdelta(mut bs, q_cur[mx][0].to_i32()) & 0xFFi32).to_u32()
+            q_cur[mx][0] = q_val.to_u8()
+
+            decode_intra_plane16(
+                mut row_state.dc_y, above_y, mut dst_y, true, y_off, ya_s,
+                mut bs, mut cur_y_info, plane_flags, q_val, mut row_state.cbp_intra_y,
+            )
+            decode_intra_plane4(
+                mut row_state.dc_cr, above_cr, mut dst_cr, c_off, c_s,
+                mut bs, mut cur_cr_info, mb_flags, q_val, mut row_state.cbp_intra_cr,
+            )
+            decode_intra_plane4(
+                mut row_state.dc_cb, above_cb, mut dst_cb, c_off, c_s,
+                mut bs, mut cur_cb_info, mb_flags, q_val, mut row_state.cbp_intra_cb,
+            )
+            if cfg.alpha_coded {
+                decode_intra_plane16(
+                    mut row_state.dc_a, above_a, mut dst_a, cfg.has_dst_a, y_off, ya_s,
+                    mut bs, mut cur_a_info, plane_flags, q_val, mut row_state.cbp_intra_a,
+                )
+            }
+            if cfg.hdr_coded {
+                decode_intra_plane16(
+                    mut row_state.dc_h, above_h, mut dst_h, cfg.has_dst_h, y_off, ya_s,
+                    mut bs, mut cur_h_info, plane_flags, q_val, mut row_state.cbp_intra_h,
+                )
+            }
+            if !cfg.is_keyframe {
+                intra_mv_median(mut mv_cur, mv_above, mx, mb_flags)
+            }
+        }
+        1u8 => {
+            if (f & 4u32) == 0 {
+                copy_16x16(ref_y, y_off, ya_s, mut dst_y, y_off, ya_s)
+                copy_16x16(ref_y, y_off + 16, ya_s, mut dst_y, y_off + 16, ya_s)
+                copy_16x8(ref_cr, c_off, c_s, mut dst_cr, c_off, c_s)
+                copy_16x8(ref_cb, c_off, c_s, mut dst_cb, c_off, c_s)
+            } else {
+                copy_16x16(ref_y, y_off + 16, ya_s, mut edge.y, 0, 16)
+                copy_16x8(ref_cr, c_off, c_s, mut edge.cr, 0, 16)
+                copy_16x8(ref_cb, c_off, c_s, mut edge.cb, 0, 16)
+            }
+            if (f & 3u32) == 0 {
+                let y16 = ya_s * 16
+                let c8 = c_s * 8
+                copy_16x16(ref_y, y_off + y16, ya_s, mut dst_y, y_off + y16, ya_s)
+                copy_16x16(ref_y, y_off + y16 + 16, ya_s, mut dst_y, y_off + y16 + 16, ya_s)
+                copy_16x8(ref_cr, c_off + c8, c_s, mut dst_cr, c_off + c8, c_s)
+                copy_16x8(ref_cb, c_off + c8, c_s, mut dst_cb, c_off + c8, c_s)
+            } else if (f & 1u32) == 0 {
+                copy_16x16(ref_y, y_off + ya_s * 16 + 16, ya_s, mut edge.y, 0, 16)
+                copy_16x8(ref_cr, c_off + c_s * 8, c_s, mut edge.cr, 0, 16)
+                copy_16x8(ref_cb, c_off + c_s * 8, c_s, mut edge.cb, 0, 16)
+            } else {
+                copy_16x16(ref_y, y_off + 16, ya_s, mut edge.y, 0, 16)
+                copy_16x8(ref_cr, c_off, c_s, mut edge.cr, 0, 16)
+                copy_16x8(ref_cb, c_off, c_s, mut edge.cb, 0, 16)
+            }
+            if cfg.alpha_coded && cfg.has_dst_a && cfg.has_ref_a {
+                copy_skip_plane16(ref_a, y_off, mut dst_a, y_off, ya_s, f, mut edge.a)
+            }
+            if cfg.hdr_coded && cfg.has_dst_h && cfg.has_ref_h {
+                copy_skip_plane16(ref_h, y_off, mut dst_h, y_off, ya_s, f, mut edge.h)
+            }
+            for k in 0u64..8 {
+                mv_cur[mx * 8 + k] = 0i32
+            }
+        }
+        2u8 => {
+            decode_mvs(mut bs, mut mv_cur, mv_above, mx, mb_flags)
+            let cmv = clamp_mvs(mv_cur, mx, x_px.to_i32(), y_px.to_i32(), cfg.w2, cfg.h2, mb_flags)
+            mc_only_plane16(ref_y, mut dst_y, y_off, ya_s, cmv, f, mut edge.y)
+            mc_only_chroma(
+                ref_cr, mut dst_cr, ref_cb, mut dst_cb, c_off, c_s, cmv, f,
+                mut edge.cr, mut edge.cb,
+            )
+            if cfg.alpha_coded && cfg.has_dst_a && cfg.has_ref_a {
+                mc_only_plane16(ref_a, mut dst_a, y_off, ya_s, cmv, f, mut edge.a)
+            }
+            if cfg.hdr_coded && cfg.has_dst_h && cfg.has_ref_h {
+                mc_only_plane16(ref_h, mut dst_h, y_off, ya_s, cmv, f, mut edge.h)
+            }
+        }
+        _ => {
+            decode_mvs(mut bs, mut mv_cur, mv_above, mx, mb_flags)
+            let cmv = clamp_mvs(mv_cur, mx, x_px.to_i32(), y_px.to_i32(), cfg.w2, cfg.h2, mb_flags)
+            let q_val = (decode_qdelta(mut bs, q_cur[mx][1].to_i32()) & 0xFFi32).to_u32()
+            q_cur[mx][1] = q_val.to_u8()
+
+            decode_inter_plane16(
+                mut dst_y, true, y_off, ya_s, ref_y, true, ya_s,
+                mut bs, plane_flags, cmv, q_val, mut row_state.cbp_inter_y, mut edge.y,
+            )
+
+            if bs.read_bit() == 0 {
+                row_state.cbp_inter_cr = 0
+                row_state.cbp_inter_cb = 0
+                mc_only_chroma(
+                    ref_cr, mut dst_cr, ref_cb, mut dst_cb, c_off, c_s, cmv, f,
+                    mut edge.cr, mut edge.cb,
+                )
+            } else {
+                decode_inter_plane4(
+                    mut dst_cr, c_off, c_s, ref_cr, c_s,
+                    mut bs, cmv, plane_flags, q_val, mut row_state.cbp_inter_cr, mut edge.cr,
+                )
+                decode_inter_plane4(
+                    mut dst_cb, c_off, c_s, ref_cb, c_s,
+                    mut bs, cmv, plane_flags, q_val, mut row_state.cbp_inter_cb, mut edge.cb,
+                )
+            }
+
+            if cfg.alpha_coded {
+                decode_inter_plane16(
+                    mut dst_a, cfg.has_dst_a, y_off, ya_s, ref_a, cfg.has_ref_a, ya_s,
+                    mut bs, plane_flags, cmv, q_val, mut row_state.cbp_inter_a, mut edge.a,
+                )
+            }
+            if cfg.hdr_coded {
+                decode_inter_plane16(
+                    mut dst_h, cfg.has_dst_h, y_off, ya_s, ref_h, cfg.has_ref_h, ya_s,
+                    mut bs, plane_flags, cmv, q_val, mut row_state.cbp_inter_h, mut edge.h,
+                )
+            }
+        }
+    }
+
+    row_state.prev_intra = (cur_y_info[0] & 0x8000u16) != 0
+    MbInfo { y: cur_y_info, cr: cur_cr_info, cb: cur_cb_info, a: cur_a_info, h: cur_h_info }
+}
+
+priv fn luma_above_from_row(row: [[u16; 16]], base: u64, mx: u64) -> [u16; 5] {
+    let left = if mx == 0 { 0u16 } else { row[base + mx - 1][15] }
+    let cur = row[base + mx]
+    [left, cur[10], cur[11], cur[14], cur[15]]
+}
+
+priv fn chroma_above_from_row(row: [[u16; 4]], base: u64, mx: u64) -> [u16; 3] {
+    let left = if mx == 0 { 0u16 } else { row[base + mx - 1][3] }
+    let cur = row[base + mx]
+    [left, cur[2], cur[3]]
+}
+
+priv fn predict_next_q(mut q_cur: [[u8; 2]], q_above: [[u8; 2]], mx: u64, mb_flags: u32) {
+    if (mb_flags & 0x88u32) == 0 {
+        q_cur[mx + 1][0] = median3_u8(q_above[mx][0], q_above[mx + 1][0], q_cur[mx][0])
+        q_cur[mx + 1][1] = median3_u8(q_above[mx][1], q_above[mx + 1][1], q_cur[mx][1])
+    } else {
+        q_cur[mx + 1] = q_cur[mx]
+    }
+}
+
+/// Pass 1 helper: decode one independent KB2 slice into its row range of the destination planes
+/// and record per-MB filter info + MVs into `ws` for the whole-frame Pass 2 post-filter.
+priv fn decode_slice_pass1(
+    plan: SlicePlan,
+    mut bs: BitReader,
+    cfg: FrameDecodeCfg,
+    row_skip: [u8],
+    col_skip: [u8],
+    mut dst_y: [u8],
+    mut dst_cr: [u8],
+    mut dst_cb: [u8],
+    mut dst_a: [u8],
+    mut dst_h: [u8],
+    ref_y: [u8],
+    ref_cr: [u8],
+    ref_cb: [u8],
+    ref_a: [u8],
+    ref_h: [u8],
+    mut mv_row_a: [i32],
+    mut mv_row_b: [i32],
+    mut ws: SliceScratch,
+) {
+    let mb_cols = cfg.mb_cols
+    let row_mv_len = mb_cols * 8
+    let edge = edge_scratch_new()
+    let cur_is_a = true
+    let row_flags_state = slice_init_flags(plan.row_start, row_skip, cfg.base_flags, cfg.is_keyframe)
+    let y_px = plan.row_start
+
+    for local_my in 0u64..plan.mb_rows {
+        let row_flags = step_row_flags(mut row_flags_state, row_skip, y_px, cfg.ya_h)
+
+        if cfg.const_alpha {
+            fill_const_alpha_row(mut dst_a, cfg.has_dst_a, y_px, cfg.ya_w, cfg.ya_s, row_flags, cfg.const_alpha_val)
+        }
+
+        let mb_base = local_my * mb_cols
+        let row_state = mb_row_state_new()
+        let col_carry: u32 = 0
+
+        if cur_is_a {
+            ws.q_row_a[0] = if (row_flags & 0x88u32) == 0 { ws.q_row_b[0] } else { [16u8; 2] }
+            for mx in 0u64..mb_cols {
+                let (f, mb_flags) = compute_mb_flags(col_carry, row_flags, col_skip, mx, mb_cols)
+                col_carry = mb_flags
+                let ab = if (f & 0x88u32) == 0 {
+                    let prev_base = mb_base - mb_cols
+                    AboveRowInfo {
+                        y: luma_above_from_row(ws.y_info, prev_base, mx),
+                        a: if cfg.alpha_coded { luma_above_from_row(ws.a_info, prev_base, mx) } else { [0u16; 5] },
+                        h: if cfg.hdr_coded { luma_above_from_row(ws.h_info, prev_base, mx) } else { [0u16; 5] },
+                        cr: chroma_above_from_row(ws.cr_info, prev_base, mx),
+                        cb: chroma_above_from_row(ws.cb_info, prev_base, mx),
+                    }
+                } else {
+                    above_row_info_zero()
+                }
+                let qa_cur = ws.q_row_a.view_of_mut()
+                let info = decode_macroblock(
+                    cfg, mut bs, mut dst_y, mut dst_cr, mut dst_cb, mut dst_a, mut dst_h,
+                    ref_y, ref_cr, ref_cb, ref_a, ref_h,
+                    mut row_state, mut edge, mut mv_row_a, mv_row_b, mut qa_cur,
+                    mx, y_px, f, mb_flags, ab,
+                )
+                ws.y_info[mb_base + mx] = info.y
+                ws.cr_info[mb_base + mx] = info.cr
+                ws.cb_info[mb_base + mx] = info.cb
+                if cfg.alpha_coded { ws.a_info[mb_base + mx] = info.a }
+                if cfg.hdr_coded { ws.h_info[mb_base + mx] = info.h }
+                if mx + 1 < mb_cols {
+                    let qa_mut = ws.q_row_a.view_of_mut()
+                    predict_next_q(mut qa_mut, ws.q_row_b, mx, mb_flags)
+                }
+            }
+            if !cfg.is_keyframe {
+                let dst_mv_base = local_my * row_mv_len
+                for i in 0u64..row_mv_len {
+                    ws.mv_rows[dst_mv_base + i] = mv_row_a[i]
+                }
+            }
+        } else {
+            ws.q_row_b[0] = if (row_flags & 0x88u32) == 0 { ws.q_row_a[0] } else { [16u8; 2] }
+            for mx in 0u64..mb_cols {
+                let (f, mb_flags) = compute_mb_flags(col_carry, row_flags, col_skip, mx, mb_cols)
+                col_carry = mb_flags
+                let ab = if (f & 0x88u32) == 0 {
+                    let prev_base = mb_base - mb_cols
+                    AboveRowInfo {
+                        y: luma_above_from_row(ws.y_info, prev_base, mx),
+                        a: if cfg.alpha_coded { luma_above_from_row(ws.a_info, prev_base, mx) } else { [0u16; 5] },
+                        h: if cfg.hdr_coded { luma_above_from_row(ws.h_info, prev_base, mx) } else { [0u16; 5] },
+                        cr: chroma_above_from_row(ws.cr_info, prev_base, mx),
+                        cb: chroma_above_from_row(ws.cb_info, prev_base, mx),
+                    }
+                } else {
+                    above_row_info_zero()
+                }
+                let qb_cur = ws.q_row_b.view_of_mut()
+                let info = decode_macroblock(
+                    cfg, mut bs, mut dst_y, mut dst_cr, mut dst_cb, mut dst_a, mut dst_h,
+                    ref_y, ref_cr, ref_cb, ref_a, ref_h,
+                    mut row_state, mut edge, mut mv_row_b, mv_row_a, mut qb_cur,
+                    mx, y_px, f, mb_flags, ab,
+                )
+                ws.y_info[mb_base + mx] = info.y
+                ws.cr_info[mb_base + mx] = info.cr
+                ws.cb_info[mb_base + mx] = info.cb
+                if cfg.alpha_coded { ws.a_info[mb_base + mx] = info.a }
+                if cfg.hdr_coded { ws.h_info[mb_base + mx] = info.h }
+                if mx + 1 < mb_cols {
+                    let qb_mut = ws.q_row_b.view_of_mut()
+                    predict_next_q(mut qb_mut, ws.q_row_a, mx, mb_flags)
+                }
+            }
+            if !cfg.is_keyframe {
+                let dst_mv_base = local_my * row_mv_len
+                for i in 0u64..row_mv_len {
+                    ws.mv_rows[dst_mv_base + i] = mv_row_b[i]
+                }
+            }
+        }
+
+        cur_is_a = !cur_is_a
+        row_flags_state = ((row_flags & 4u32) << 2) | (row_flags & 0xFFFF_FE60u32)
+        y_px += 32
+    }
+
+    bs.align_u32()
+    ws.end_pos = bs.byte_pos()
+}
+
+/// Decode one complete Bink 2 (`KB2f`..`KB2n`, integer path) video packet into `planes`.
+///
+/// Allocates a fresh `DecodeScratch` (Blood `0.0.19` has no `thread_local`). Callers decoding
+/// multiple frames should reuse a `DecodeScratch` via `decode_frame_with_scratch`.
+pub fn decode_frame(
+    packet: [u8],
+    slices: SliceInfo,
+    opts: DecodeOptions,
+    mut planes: FramePlanes,
+) fails { Bink2Error } {
+    let scratch = DecodeScratch.new()
+    decode_frame_with_scratch(packet, slices, opts, mut planes, mut scratch)?
+}
+
+/// Decode one complete Bink 2 (`KB2f`..`KB2n`, integer path) video packet into `planes`,
+/// reusing caller-supplied `scratch` buffers.
+///
+/// Because this package has `caps: []` (no `.Scheduler`), decoding executes on the
+/// zero-overhead single-pass sequential path. The two-pass slice-decomposed path is also
+/// implemented in `decode_frame_slices_inner` and verified bit-exact with sequential decoding
+/// for future Wave 2 parallel dispatch.
+pub fn decode_frame_with_scratch(
+    packet: [u8],
+    slices: SliceInfo,
+    opts: DecodeOptions,
+    mut planes: FramePlanes,
+    mut scratch: DecodeScratch,
+) fails { Bink2Error } {
+    decode_frame_with_scratch_mode(
+        packet, slices, opts.is_keyframe, opts.has_alpha, opts.has_hdr, mut planes, mut scratch, 1,
+    )?
+}
+
+priv fn decode_frame_with_scratch_mode(
+    packet: [u8],
+    slices: SliceInfo,
+    is_keyframe: bool,
+    has_alpha: bool,
+    has_hdr: bool,
+    mut planes: FramePlanes,
+    mut scratch: DecodeScratch,
+    max_workers: u64,
+) fails { Bink2Error } {
+    let has_dst_a = planes.dst_a.is_some()
+    let has_dst_h = planes.dst_h.is_some()
+    let dy = std.mem.replace(mut planes.dst_y, [])
+    let dcr = std.mem.replace(mut planes.dst_cr, [])
+    let dcb = std.mem.replace(mut planes.dst_cb, [])
+    let da = std.mem.replace(mut planes.dst_a, .None).unwrap_or([])
+    let dh = std.mem.replace(mut planes.dst_h, .None).unwrap_or([])
+    let res = {
+        let empty_u8: [u8; 0] = []
+        let has_ref_a = planes.ref_a.is_some()
+        let ra: [u8] = match planes.ref_a {
+            .Some(s) => s
+            .None => empty_u8
+        }
+        let has_ref_h = planes.ref_h.is_some()
+        let rh: [u8] = match planes.ref_h {
+            .Some(s) => s
+            .None => empty_u8
+        }
+        let layout = PlaneLayout {
+            ya_width: planes.ya_width,
+            ya_height: planes.ya_height,
+            ya_pitch: planes.ya_pitch,
+            crcb_pitch: planes.crcb_pitch,
+        }
+        try decode_frame_vecs_mode(
+            packet, slices, is_keyframe, has_alpha, has_hdr, layout,
+            mut dy, mut dcr, mut dcb,
+            mut da, has_dst_a, mut dh, has_dst_h,
+            planes.ref_y, planes.ref_cr, planes.ref_cb, ra, has_ref_a, rh, has_ref_h,
+            mut scratch, max_workers,
+        )
+    }
+    planes.dst_y = move dy
+    planes.dst_cr = move dcr
+    planes.dst_cb = move dcb
+    if has_dst_a {
+        planes.dst_a = .Some(move da)
+    }
+    if has_dst_h {
+        planes.dst_h = .Some(move dh)
+    }
+    res?
+}
+
+priv fn decode_frame_vecs_mode(
+    packet: [u8],
+    slices: SliceInfo,
+    is_keyframe: bool,
+    has_alpha: bool,
+    has_hdr: bool,
+    layout: PlaneLayout,
+    mut dst_y: Vec<u8>,
+    mut dst_cr: Vec<u8>,
+    mut dst_cb: Vec<u8>,
+    mut dst_a: Vec<u8>,
+    has_dst_a: bool,
+    mut dst_h: Vec<u8>,
+    has_dst_h: bool,
+    ref_y: [u8],
+    ref_cr: [u8],
+    ref_cb: [u8],
+    ref_a: [u8],
+    has_ref_a: bool,
+    ref_h: [u8],
+    has_ref_h: bool,
+    mut scratch: DecodeScratch,
+    max_workers: u64,
+) fails { Bink2Error } {
+    let dy = dst_y.view_of_mut()
+    let dcr = dst_cr.view_of_mut()
+    let dcb = dst_cb.view_of_mut()
+    let da = dst_a.view_of_mut()
+    let dh = dst_h.view_of_mut()
+    decode_frame_slices_inner(
+        packet, slices, is_keyframe, has_alpha, has_hdr, layout,
+        mut dy, mut dcr, mut dcb, mut da, has_dst_a, mut dh, has_dst_h,
+        ref_y, ref_cr, ref_cb, ref_a, has_ref_a, ref_h, has_ref_h,
+        mut scratch, max_workers,
+    )?
+}
+
+/// Decode one complete Bink 2 video packet directly into caller-provided mutable byte slices.
+pub fn decode_frame_slices(
+    packet: [u8],
+    slices: SliceInfo,
+    opts: DecodeOptions,
+    layout: PlaneLayout,
+    present: OptionalPlanes,
+    mut dst_y: [u8],
+    mut dst_cr: [u8],
+    mut dst_cb: [u8],
+    mut dst_a: [u8],
+    mut dst_h: [u8],
+    ref_y: [u8],
+    ref_cr: [u8],
+    ref_cb: [u8],
+    ref_a: [u8],
+    ref_h: [u8],
+    mut scratch: DecodeScratch,
+) fails { Bink2Error } {
+    decode_frame_slices_inner(
+        packet, slices, opts.is_keyframe, opts.has_alpha, opts.has_hdr, layout,
+        mut dst_y, mut dst_cr, mut dst_cb, mut dst_a, present.dst_a, mut dst_h, present.dst_h,
+        ref_y, ref_cr, ref_cb, ref_a, present.ref_a, ref_h, present.ref_h,
+        mut scratch, 1,
+    )?
+}
+
+priv fn read_above_from_ab1(
+    y_ab1: [u16],
+    a_ab1: [u16],
+    h_ab1: [u16],
+    cr_ab1: [u16],
+    cb_ab1: [u16],
+    mx: u64,
+    alpha_coded: bool,
+    hdr_coded: bool,
+) -> AboveRowInfo {
+    let ya_idx = mx * 4
+    let c_idx = mx * 2
+    AboveRowInfo {
+        y: [y_ab1[ya_idx], y_ab1[ya_idx + 1], y_ab1[ya_idx + 2], y_ab1[ya_idx + 3], y_ab1[ya_idx + 4]],
+        a: if alpha_coded {
+            [a_ab1[ya_idx], a_ab1[ya_idx + 1], a_ab1[ya_idx + 2], a_ab1[ya_idx + 3], a_ab1[ya_idx + 4]]
+        } else {
+            [0u16; 5]
+        },
+        h: if hdr_coded {
+            [h_ab1[ya_idx], h_ab1[ya_idx + 1], h_ab1[ya_idx + 2], h_ab1[ya_idx + 3], h_ab1[ya_idx + 4]]
+        } else {
+            [0u16; 5]
+        },
+        cr: [cr_ab1[c_idx], cr_ab1[c_idx + 1], cr_ab1[c_idx + 2]],
+        cb: [cb_ab1[c_idx], cb_ab1[c_idx + 1], cb_ab1[c_idx + 2]],
+    }
+}
+
+priv fn decode_frame_slices_inner(
+    packet: [u8],
+    slices: SliceInfo,
+    is_keyframe: bool,
+    has_alpha: bool,
+    has_hdr: bool,
+    layout: PlaneLayout,
+    mut dst_y: [u8],
+    mut dst_cr: [u8],
+    mut dst_cb: [u8],
+    mut dst_a: [u8],
+    has_dst_a: bool,
+    mut dst_h: [u8],
+    has_dst_h: bool,
+    ref_y: [u8],
+    ref_cr: [u8],
+    ref_cb: [u8],
+    ref_a: [u8],
+    has_ref_a: bool,
+    ref_h: [u8],
+    has_ref_h: bool,
+    mut scratch: DecodeScratch,
+    max_workers: u64,
+) fails { Bink2Error } {
+    if packet.len() < 8 {
+        fail .PacketTooShort
+    }
+    let frame_flags = std.bytes.load_u32_le(packet, 0)
+    if (frame_flags & 0x2000u32) == 0 {
+        fail .LegacyFloatUnsupported
+    }
+
+    let ya_w = layout.ya_width
+    let ya_h = layout.ya_height
+    let ya_s = layout.ya_pitch
+    let c_s = layout.crcb_pitch
+    if ya_w == 0 || ya_h == 0 || (ya_w & 31u64) != 0 || (ya_h & 15u64) != 0 {
+        fail .InvalidPlaneDimensions
+    }
+
+    let alpha_coded = has_alpha && has_dst_a
+    let const_alpha = (frame_flags & 0x80000u32) != 0
+    let const_alpha_val = (frame_flags >> 24).to_u8()
+    if const_alpha {
+        alpha_coded = false
+        if !has_dst_a {
+            frame_flags &= ~0x80000u32
+        }
+    }
+    let hdr_coded = has_hdr && has_dst_h
+
+    let c_w = ya_w >> 1
+    let c_h = ya_h >> 1
+    let .Ok(ya_bytes) = (try port_bytes.checked_mul_u64(ya_h, ya_s)) else { fail .PlaneSizeOverflow }
+    let .Ok(c_bytes) = (try port_bytes.checked_mul_u64(c_h, c_s)) else { fail .PlaneSizeOverflow }
+    if ya_s < ya_w
+        || c_s < c_w
+        || dst_y.len() < ya_bytes
+        || dst_cr.len() < c_bytes
+        || dst_cb.len() < c_bytes
+        || (has_dst_a && dst_a.len() < ya_bytes)
+        || (has_dst_h && dst_h.len() < ya_bytes)
+        || (!is_keyframe
+            && (ref_y.len() < ya_bytes
+                || ref_cr.len() < c_bytes
+                || ref_cb.len() < c_bytes
+                || (alpha_coded && has_ref_a && ref_a.len() < ya_bytes)
+                || (hdr_coded && has_ref_h && ref_h.len() < ya_bytes)))
+    {
+        fail .PlaneBufferTooSmall
+    }
+
+    let num_slices = slices.num_slices.to_u64()
+    if num_slices == 0 || num_slices > MAX_SLICES {
+        fail .InvalidSliceCount
+    }
+
+    let hdr_offset: u64 = if num_slices < 3 { 8 } else { num_slices * 4 }
+    if hdr_offset > packet.len() {
+        fail .SliceHeaderTruncated
+    }
+
+    let ya_h_pad32 = (ya_h + 31) & ~31u64
+    let plans: [SlicePlan; 8] = [slice_plan_zero(); 8]
+    let y_cursor: u64 = 0
+    let active_slices: u64 = 0
+    let last_non_empty: u64 = 0
+    let interior_aligned = true
+    let monotonic_ends = true
+    let prev_raw_end: u64 = 0
+    for k in 0u64..num_slices {
+        let slice_end = slices.slice_ends[k].to_u64()
+        if k > 0 && slice_end < prev_raw_end {
+            monotonic_ends = false
+        }
+        prev_raw_end = slice_end
+        let mb_rows = (slice_end.saturating_sub(y_cursor) + 31) / 32
+        let row_end = y_cursor + mb_rows * 32
+        if row_end > ya_h_pad32 {
+            fail .SliceEndExceedsHeight
+        }
+        if k + 1 < num_slices && (slice_end & 31u64) != 0 {
+            interior_aligned = false
+        }
+        plans[k] = SlicePlan {
+            row_start: y_cursor,
+            row_end,
+            mb_rows,
+            byte_start: 0,
+            byte_end: packet.len(),
+            check_end: false,
+        }
+        if mb_rows > 0 {
+            active_slices += 1
+            last_non_empty = k
+        }
+        y_cursor = row_end
+    }
+
+    let mb_cols = ya_w >> 5
+    let w2 = (ya_w * 2).to_i32()
+    let h2 = (ya_h * 2).to_i32()
+
+    let bs = BitReader.new(packet, hdr_offset)
+
+    scratch_prepare_bitmaps(mut scratch, ya_w, ya_h)
+    if (frame_flags & 0x10000u32) != 0 {
+        if (frame_flags & 0x8000u32) == 0 && (ya_h >> 3) > 1 {
+            let rs_mut = scratch.row_skip.view_of_mut()
+            decode_rle_bitmap(mut rs_mut, 1, mut bs, ((ya_h >> 3) - 1).to_u32())
+        }
+        if (frame_flags & 0x4000u32) == 0 && (ya_w >> 3) > 1 {
+            let cs_mut = scratch.col_skip.view_of_mut()
+            decode_rle_bitmap(mut cs_mut, 1, mut bs, ((ya_w >> 3) - 1).to_u32())
+        }
+    }
+
+    let slice_offsets_valid = false
+    if num_slices >= 2 && active_slices >= 2 {
+        let min_slice1_off = bs.byte_pos()
+        let has_partial_bitmap_word = bit_reader_has_partial_word(bs)
+        if min_slice1_off > packet.len() {
+            fail .SliceHeaderTruncated
+        }
+        let prev = min_slice1_off
+        plans[0].byte_start = hdr_offset
+        for k in 1u64..num_slices {
+            let off_pos = 4 + (k - 1) * 4
+            let start = std.bytes.load_u32_le(packet, off_pos).to_u64()
+            if start > packet.len() {
+                fail .SliceOffsetOutOfBounds
+            }
+            if (start & 3u64) != 0 || start < hdr_offset || start < min_slice1_off || start < prev {
+                fail .InvalidSliceOffset
+            }
+            if plans[k - 1].mb_rows == 0 {
+                if start != prev {
+                    fail .InvalidSliceOffset
+                }
+            } else if (k > 1 || !has_partial_bitmap_word) && start == prev {
+                fail .SlicePayloadTruncated
+            }
+            plans[k - 1].byte_end = start
+            plans[k - 1].check_end = true
+            plans[k].byte_start = start
+            prev = start
+        }
+        plans[num_slices - 1].byte_end = packet.len()
+        plans[num_slices - 1].check_end = false
+        if plans[last_non_empty].byte_start >= plans[last_non_empty].byte_end
+            && !(last_non_empty == 0 && has_partial_bitmap_word)
+        {
+            fail .SlicePayloadTruncated
+        }
+        slice_offsets_valid = true
+    }
+
+    let thresh = ((frame_flags & 0xFFu32) << 3).to_i16()
+    let base_flags = frame_flags & 0x2E000u32
+    let use_two_pass = slice_offsets_valid
+        && monotonic_ends
+        && interior_aligned
+        && active_slices >= 2
+        && max_workers >= 2
+
+    scratch_prepare_postfilter(mut scratch, ya_w, has_dst_a, has_dst_h)
+    if !use_two_pass {
+        scratch_prepare_seq_rows(mut scratch, ya_w)
+    } else {
+        if !is_keyframe {
+            scratch_prepare_mv_rows(mut scratch, ya_w)
+        }
+        while scratch.workers.len() < num_slices {
+            scratch.workers.push(slice_scratch_new())
+        }
+    }
+
+    let cfg = FrameDecodeCfg {
+        ya_w, ya_h, ya_s, c_s, mb_cols, w2, h2,
+        frame_flags, base_flags, is_keyframe,
+        alpha_coded, const_alpha, const_alpha_val, hdr_coded,
+        has_dst_a, has_dst_h, has_ref_a, has_ref_h,
+    }
+
+    if use_two_pass {
+        // Pass 1: decode each independent slice into its row range (executed synchronously here;
+        // ready for parallel dispatch once wrapped in a scheduler-capable Wave 2 package).
+        for k in 0u64..num_slices {
+            let plan = plans[k]
+            if plan.mb_rows == 0 {
+                continue
+            }
+            let ws = std.mem.replace(mut scratch.workers[k], slice_scratch_new())
+            slice_scratch_prepare(mut ws, mb_cols, plan.mb_rows, is_keyframe, alpha_coded, hdr_coded)
+            let slice_bs = if k == 0 {
+                bit_reader_truncated_to(bs, packet, plan.byte_end)
+            } else {
+                BitReader.new(packet[0..plan.byte_end], plan.byte_start)
+            }
+            let mva = scratch.mv_row_a.view_of_mut()
+            let mvb = scratch.mv_row_b.view_of_mut()
+            decode_slice_pass1(
+                plan, mut slice_bs, cfg, scratch.row_skip, scratch.col_skip,
+                mut dst_y, mut dst_cr, mut dst_cb, mut dst_a, mut dst_h,
+                ref_y, ref_cr, ref_cb, ref_a, ref_h,
+                mut mva, mut mvb, mut ws,
+            )
+            let _ = std.mem.replace(mut scratch.workers[k], move ws)
+        }
+
+        for k in 0u64..num_slices {
+            let plan = plans[k]
+            if plan.mb_rows > 0 && plan.check_end && scratch.workers[k].end_pos != plan.byte_end {
+                fail .SliceOffsetMismatch
+            }
+        }
+
+        // Pass 2: run `postfilter_mb` across the full frame in exact raster order.
+        let pf = post_filter_state_new()
+        let zero_info16: [u16; 16] = [0u16; 16]
+        let empty_mv: [i32; 0] = []
+        let row_mv_len = mb_cols * 8
+        let has_prev_mv = false
+        let prev_mv_k: u64 = 0
+        let prev_mv_my: u64 = 0
+
+        for k in 0u64..num_slices {
+            let plan = plans[k]
+            if plan.mb_rows == 0 {
+                continue
+            }
+            let row_flags_state = slice_init_flags(plan.row_start, scratch.row_skip, base_flags, is_keyframe)
+            let y_px = plan.row_start
+            for local_my in 0u64..plan.mb_rows {
+                let row_flags = step_row_flags(mut row_flags_state, scratch.row_skip, y_px, ya_h)
+                let row_mb_base = local_my * mb_cols
+                let mv_cur: [i32] = if is_keyframe {
+                    empty_mv
+                } else {
+                    scratch.workers[k].mv_rows[local_my * row_mv_len..(local_my + 1) * row_mv_len]
+                }
+                let mv_above: [i32] = if is_keyframe || y_px == 0 {
+                    empty_mv
+                } else if local_my > 0 {
+                    scratch.workers[k].mv_rows[(local_my - 1) * row_mv_len..local_my * row_mv_len]
+                } else if has_prev_mv {
+                    scratch.workers[prev_mv_k].mv_rows[prev_mv_my * row_mv_len..(prev_mv_my + 1) * row_mv_len]
+                } else {
+                    empty_mv
+                }
+
+                let col_carry: u32 = 0
+                for mx in 0u64..mb_cols {
+                    let (_, mb_flags) = compute_mb_flags(col_carry, row_flags, scratch.col_skip, mx, mb_cols)
+                    col_carry = mb_flags
+                    let idx = row_mb_base + mx
+                    let cur_y = scratch.workers[k].y_info[idx]
+                    let cur_cr = scratch.workers[k].cr_info[idx]
+                    let cur_cb = scratch.workers[k].cb_info[idx]
+                    let cur_a = if alpha_coded { scratch.workers[k].a_info[idx] } else { zero_info16 }
+                    let cur_h = if hdr_coded { scratch.workers[k].h_info[idx] } else { zero_info16 }
+
+                    let ya2 = scratch.y_ab2.view_of_mut()
+                    let ya1 = scratch.y_ab1.view_of_mut()
+                    let aa2 = scratch.a_ab2.view_of_mut()
+                    let aa1 = scratch.a_ab1.view_of_mut()
+                    let ha2 = scratch.h_ab2.view_of_mut()
+                    let ha1 = scratch.h_ab1.view_of_mut()
+                    let cra2 = scratch.cr_ab2.view_of_mut()
+                    let cra1 = scratch.cr_ab1.view_of_mut()
+                    let cba2 = scratch.cb_ab2.view_of_mut()
+                    let cba1 = scratch.cb_ab1.view_of_mut()
+                    postfilter_mb(
+                        mut pf, mut ya2, mut ya1, mut aa2, mut aa1, mut ha2, mut ha1,
+                        mut cra2, mut cra1, mut cba2, mut cba1,
+                        cur_y, cur_cr, cur_cb, cur_a, cur_h,
+                        mb_flags, mut dst_y, mut dst_cr, mut dst_cb,
+                        mut dst_a, has_dst_a, mut dst_h, has_dst_h,
+                        ya_s, c_s, mx, y_px, mv_cur, mv_above, thresh,
+                    )
+                }
+
+                if !is_keyframe {
+                    has_prev_mv = true
+                    prev_mv_k = k
+                    prev_mv_my = local_my
+                }
+                row_flags_state = ((row_flags & 4u32) << 2) | (row_flags & 0xFFFF_FE60u32)
+                y_px += 32
+            }
+        }
+
+        return
+    }
+
+    // Single-pass sequential path.
+    let cur_is_a = true
+    let pf = post_filter_state_new()
+    let edge = edge_scratch_new()
+    let y_px: u64 = 0
+
+    for cur_slice in 0u64..num_slices {
+        let plan = plans[cur_slice]
+        let row_flags_state = slice_init_flags(y_px, scratch.row_skip, base_flags, is_keyframe)
+
+        while y_px < plan.row_end {
+            let row_flags = step_row_flags(mut row_flags_state, scratch.row_skip, y_px, ya_h)
+
+            if const_alpha {
+                fill_const_alpha_row(mut dst_a, has_dst_a, y_px, ya_w, ya_s, row_flags, const_alpha_val)
+            }
+
+            let row_state = mb_row_state_new()
+            let col_carry: u32 = 0
+
+            if cur_is_a {
+                scratch.q_row_a[0] = if (row_flags & 0x88u32) == 0 { scratch.q_row_b[0] } else { [16u8; 2] }
+                for mx in 0u64..mb_cols {
+                    let (f, mb_flags) = compute_mb_flags(col_carry, row_flags, scratch.col_skip, mx, mb_cols)
+                    col_carry = mb_flags
+                    let ab = if (f & 0x88u32) == 0 {
+                        read_above_from_ab1(
+                            scratch.y_ab1, scratch.a_ab1, scratch.h_ab1,
+                            scratch.cr_ab1, scratch.cb_ab1, mx, alpha_coded, hdr_coded,
+                        )
+                    } else {
+                        above_row_info_zero()
+                    }
+                    let mva_mut = scratch.mv_row_a.view_of_mut()
+                    let qa_mut = scratch.q_row_a.view_of_mut()
+                    let info = decode_macroblock(
+                        cfg, mut bs, mut dst_y, mut dst_cr, mut dst_cb, mut dst_a, mut dst_h,
+                        ref_y, ref_cr, ref_cb, ref_a, ref_h,
+                        mut row_state, mut edge, mut mva_mut, scratch.mv_row_b, mut qa_mut,
+                        mx, y_px, f, mb_flags, ab,
+                    )
+                    let ya2 = scratch.y_ab2.view_of_mut()
+                    let ya1 = scratch.y_ab1.view_of_mut()
+                    let aa2 = scratch.a_ab2.view_of_mut()
+                    let aa1 = scratch.a_ab1.view_of_mut()
+                    let ha2 = scratch.h_ab2.view_of_mut()
+                    let ha1 = scratch.h_ab1.view_of_mut()
+                    let cra2 = scratch.cr_ab2.view_of_mut()
+                    let cra1 = scratch.cr_ab1.view_of_mut()
+                    let cba2 = scratch.cb_ab2.view_of_mut()
+                    let cba1 = scratch.cb_ab1.view_of_mut()
+                    postfilter_mb(
+                        mut pf, mut ya2, mut ya1, mut aa2, mut aa1, mut ha2, mut ha1,
+                        mut cra2, mut cra1, mut cba2, mut cba1,
+                        info.y, info.cr, info.cb, info.a, info.h,
+                        mb_flags, mut dst_y, mut dst_cr, mut dst_cb,
+                        mut dst_a, has_dst_a, mut dst_h, has_dst_h,
+                        ya_s, c_s, mx, y_px, scratch.mv_row_a, scratch.mv_row_b, thresh,
+                    )
+                    if mx + 1 < mb_cols {
+                        let qa2 = scratch.q_row_a.view_of_mut()
+                        predict_next_q(mut qa2, scratch.q_row_b, mx, mb_flags)
+                    }
+                }
+            } else {
+                scratch.q_row_b[0] = if (row_flags & 0x88u32) == 0 { scratch.q_row_a[0] } else { [16u8; 2] }
+                for mx in 0u64..mb_cols {
+                    let (f, mb_flags) = compute_mb_flags(col_carry, row_flags, scratch.col_skip, mx, mb_cols)
+                    col_carry = mb_flags
+                    let ab = if (f & 0x88u32) == 0 {
+                        read_above_from_ab1(
+                            scratch.y_ab1, scratch.a_ab1, scratch.h_ab1,
+                            scratch.cr_ab1, scratch.cb_ab1, mx, alpha_coded, hdr_coded,
+                        )
+                    } else {
+                        above_row_info_zero()
+                    }
+                    let mvb_mut = scratch.mv_row_b.view_of_mut()
+                    let qb_mut = scratch.q_row_b.view_of_mut()
+                    let info = decode_macroblock(
+                        cfg, mut bs, mut dst_y, mut dst_cr, mut dst_cb, mut dst_a, mut dst_h,
+                        ref_y, ref_cr, ref_cb, ref_a, ref_h,
+                        mut row_state, mut edge, mut mvb_mut, scratch.mv_row_a, mut qb_mut,
+                        mx, y_px, f, mb_flags, ab,
+                    )
+                    let ya2 = scratch.y_ab2.view_of_mut()
+                    let ya1 = scratch.y_ab1.view_of_mut()
+                    let aa2 = scratch.a_ab2.view_of_mut()
+                    let aa1 = scratch.a_ab1.view_of_mut()
+                    let ha2 = scratch.h_ab2.view_of_mut()
+                    let ha1 = scratch.h_ab1.view_of_mut()
+                    let cra2 = scratch.cr_ab2.view_of_mut()
+                    let cra1 = scratch.cr_ab1.view_of_mut()
+                    let cba2 = scratch.cb_ab2.view_of_mut()
+                    let cba1 = scratch.cb_ab1.view_of_mut()
+                    postfilter_mb(
+                        mut pf, mut ya2, mut ya1, mut aa2, mut aa1, mut ha2, mut ha1,
+                        mut cra2, mut cra1, mut cba2, mut cba1,
+                        info.y, info.cr, info.cb, info.a, info.h,
+                        mb_flags, mut dst_y, mut dst_cr, mut dst_cb,
+                        mut dst_a, has_dst_a, mut dst_h, has_dst_h,
+                        ya_s, c_s, mx, y_px, scratch.mv_row_b, scratch.mv_row_a, thresh,
+                    )
+                    if mx + 1 < mb_cols {
+                        let qb2 = scratch.q_row_b.view_of_mut()
+                        predict_next_q(mut qb2, scratch.q_row_a, mx, mb_flags)
+                    }
+                }
+            }
+
+            cur_is_a = !cur_is_a
+            row_flags_state = ((row_flags & 4u32) << 2) | (row_flags & 0xFFFF_FE60u32)
+            y_px += 32
+        }
+
+        let next_slice = cur_slice + 1
+        bs.align_u32()
+        if next_slice < num_slices {
+            let expected_off = 4 + cur_slice * 4
+            if expected_off + 4 <= hdr_offset {
+                let hdr_slice_end = std.bytes.load_u32_le(packet, expected_off).to_u64()
+                let actual = bs.byte_pos()
+                if actual != hdr_slice_end && slice_offsets_valid {
+                    fail .SliceOffsetMismatch
+                }
+            }
+        }
+    }
+}

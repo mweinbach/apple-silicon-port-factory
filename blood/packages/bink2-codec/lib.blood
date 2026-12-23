@@ -1,0 +1,54 @@
+namespace bink2_codec
+
+// Clean-room pure-Blood Bink 2 (`KB2f`..`KB2n`, integer path) video decoder, scalar DSP
+// primitives, streaming container parser, and `KB2v` HEVC container parser/builder.
+//
+// Scope and intentional deferrals (Wave 2):
+// - NEON SIMD DSP (`dsp_neon.rs`): omitted; all 17 DSP entry points execute the
+//   bit-exact scalar routines in `dsp.blood` (no inline assembly in Blood `0.0.19`).
+// - VideoToolbox HEVC encoding (`encode_yuv420p_to_hevc`, `transcode_bink2_to_kb2v`):
+//   omitted; requires Apple framework FFI (`VideoToolbox`, `CoreMedia`, `CoreVideo`,
+//   `CoreFoundation`) and belongs in a Wave 2 FFI package. Only the pure `KB2v` container
+//   metadata, Annex-B HEVC parser, `KB2v` muxer, and pure dimension helper live here.
+// - Multi-threaded slice execution: `caps: []` forbids `.Scheduler` (`std.tasks.Tasks`).
+//   Both the single-pass sequential decoder and the two-pass slice-decomposed decoder
+//   (Pass 1 per-slice decode + Pass 2 whole-frame post-filter) are implemented and verified
+//   bit-exact; Pass 1 runs synchronously here and is ready for parallel dispatch in Wave 2.
+// - Thread-local scratch: Blood `0.0.19` has no `thread_local`; `decode_frame` allocates
+//   a fresh `DecodeScratch` per call. Callers decoding multiple frames should retain one
+//   `DecodeScratch` and call `decode_frame_with_scratch` (or `Bink2StreamDecoder`).
+
+/// Error returned by Bink 2 stream/frame decoding and `KB2v` HEVC container operations.
+@derive(Copy, Eq, Show)
+pub enum Bink2Error {
+    // Stream / header errors
+    HeaderTooShort
+    UnsupportedMagic
+    InvalidHeader
+    TablesOverflow
+    OffsetTableTruncated
+    InvalidFrameOffsetTable
+    FrameOutOfBounds { frame: u64 }
+    FramePayloadTruncated { frame: u64 }
+    // Frame decoder errors
+    PacketTooShort
+    LegacyFloatUnsupported
+    InvalidPlaneDimensions
+    PlaneSizeOverflow
+    PlaneBufferTooSmall
+    InvalidSliceCount
+    SliceHeaderTruncated
+    SliceEndExceedsHeight
+    SliceOffsetOutOfBounds
+    InvalidSliceOffset
+    SlicePayloadTruncated
+    SliceOffsetMismatch
+    // KB2v / HEVC container errors
+    MissingVps
+    MissingSps
+    MissingPps
+    EmptyHevcStream
+    EmptyKb2vFrames
+    InvalidParamSetLength
+    Kb2vSizeOverflow
+}
