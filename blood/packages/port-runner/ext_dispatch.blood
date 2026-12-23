@@ -95,6 +95,260 @@ priv struct DxgiBundle {
     dev: d3d12_resources.D3d12Device
 }
 
+priv struct PendingFenceWait {
+    event: metal_core.sync.SharedEvent
+    target: u64
+    event_handle: u64
+}
+
+priv struct FenceWaitQueue {
+    wake_sem: port_metal4.Semaphore
+    started: bool
+    pending: Vec<PendingFenceWait>
+}
+
+priv fn new_fence_wait_queue() -> FenceWaitQueue {
+    FenceWaitQueue {
+        wake_sem: port_metal4.Semaphore.null()
+        started: false
+        pending: []
+    }
+}
+
+priv fn ensure_fence_wake_sem(
+    h: RunnerHandle,
+) -> Option<port_metal4.Semaphore> needs { port_metal4.Metal4Ffi } {
+    let existing = std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q => q.wake_sem }
+    if !existing.is_null() {
+        return .Some(existing)
+    }
+    let .Ok(created) = try port_metal4.Semaphore.create(0i64) else { return .None }
+    let kept = std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q =>
+        if q.wake_sem.is_null() {
+            q.wake_sem = created
+            true
+        } else {
+            false
+        }
+    }
+    if kept {
+        return .Some(created)
+    }
+    created.release()
+    .Some(std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q => q.wake_sem })
+}
+
+priv fn wake_fence_watcher(h: RunnerHandle) needs { port_metal4.Metal4Ffi } {
+    let sem = std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q => q.wake_sem }
+    if !sem.is_null() {
+        let _ = sem.signal()
+    }
+}
+
+priv fn signal_nt_event(h: RunnerHandle, event_handle: u64) needs { port_guest_mem.GuestMemSys } {
+    if event_handle == 0u64 { return }
+    if take_slot_mt(h, SLOT_NT, h.nt) is .Some(nt) {
+        let _ = win32_ntdll.nt_set_event(nt, event_handle, 0u64)
+        put_slot_mt(h, SLOT_NT, h.nt, move nt)
+    }
+}
+
+priv fn is_valid_nt_event(h: RunnerHandle, event_handle: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if event_handle == 0u64 { return false }
+    let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else { return false }
+    let ok = match nt.handles.get(event_handle) {
+        .Some(.Event(_)) => true
+        _ => false
+    }
+    put_slot_mt(h, SLOT_NT, h.nt, move nt)
+    ok
+}
+
+priv fn enqueue_fence_wait(
+    h: RunnerHandle,
+    event: metal_core.sync.SharedEvent,
+    target: u64,
+    event_handle: u64,
+) -> bool needs { port_metal4.Metal4Ffi } {
+    let item_box: std.sync.Shared<std.sync.Mutex<Option<PendingFenceWait>>> =
+        std.sync.Shared.new_mutex(.Some(PendingFenceWait { event, target, event_handle }))
+    let need_start = std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q =>
+        let got = std.sync.Shared.with_mutex(item_box) { mut b => std.mem.take(mut b) }
+        if got is .Some(item) {
+            q.pending.push(move item)
+        }
+        if !q.started {
+            q.started = true
+            true
+        } else {
+            false
+        }
+    }
+    std.sync.Shared.release_mutex(move item_box)
+    if need_start {
+        if h.spawn_tx.try_send(.FenceWatcher).is_err() {
+            std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q => q.started = false }
+            return false
+        }
+    }
+    wake_fence_watcher(h)
+    true
+}
+
+priv fn run_fence_watcher(
+    h: RunnerHandle,
+) needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+    loop {
+        let exiting = is_process_exiting(h)
+        let batch = std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q =>
+            std.mem.replace(mut q.pending, [])
+        }
+        let done_events: Vec<u64> = []
+        let keep: Vec<PendingFenceWait> = []
+        for item in move batch {
+            if exiting {
+                let ev = item.event
+                metal_core.sync.SharedEvent.close(move ev)
+            } else if item.event.completed() >= item.target {
+                done_events.push(item.event_handle)
+                let ev = item.event
+                metal_core.sync.SharedEvent.close(move ev)
+            } else {
+                keep.push(move item)
+            }
+        }
+        if exiting {
+            return
+        }
+        let has_pending = !keep.is_empty()
+        if has_pending {
+            let keep_box = std.sync.Shared.new_mutex(move keep)
+            std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q =>
+                let rest = std.sync.Shared.with_mutex(keep_box) { mut b => std.mem.replace(mut b, []) }
+                for it in move rest {
+                    q.pending.push(move it)
+                }
+            }
+            std.sync.Shared.release_mutex(move keep_box)
+        }
+        for eh in done_events {
+            signal_nt_event(h, eh)
+        }
+        let sem = std.sync.Shared.with_mutex(h.ext.fence_waits) { mut q => q.wake_sem }
+        if sem.is_null() {
+            sleep_brief_ns(20_000_000u64)
+        } else {
+            let ns = if has_pending { 5_000_000u64 } else { 50_000_000u64 }
+            let _ = (try sem.wait_ns(ns)).is_ok()
+        }
+    }
+}
+
+priv fn dispatch_d3d12_set_event_on_completion(
+    h: RunnerHandle,
+    fence_va: u64,
+    value: u64,
+    event_handle: u64,
+) -> DispatchAction needs { RunnerHostServices } {
+    if event_handle != 0u64 && !is_valid_nt_event(h, event_handle) {
+        return .Continue { rax: win32_d3d12_com.E_INVALIDARG.to_u64() }
+    }
+    let wake_sem: port_metal4.Semaphore = if event_handle != 0u64 {
+        let .Some(s) = ensure_fence_wake_sem(h) else {
+            return .Continue { rax: win32_d3d12_com.E_OUTOFMEMORY.to_u64() }
+        }
+        s
+    } else {
+        port_metal4.Semaphore.null()
+    }
+    let st = match take_lazy(h.ext.d3d12) {
+        .Ready(s) => move s
+        .Init => {
+            release_lazy_uninit(h.ext.d3d12)
+            return .Continue { rax: win32_d3d12_com.E_INVALIDARG.to_u64() }
+        }
+        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-d3d12-com" })
+    }
+    let .Some(fid) = st.fence_id(fence_va) else {
+        put_lazy(h.ext.d3d12, move st)
+        return .Continue { rax: win32_d3d12_com.E_INVALIDARG.to_u64() }
+    }
+    let .Some(be) = std.mem.replace(mut st.backend, .None) else {
+        put_lazy(h.ext.d3d12, move st)
+        return .Continue { rax: win32_d3d12_com.DXGI_ERROR_DEVICE_REMOVED.to_u64() }
+    }
+    let already_done = match (try be.dev.fence_completed_value(fid)) {
+        .Ok(cur) => cur >= value
+        .Err(e) => {
+            let hr = e.to_hresult()
+            st.backend = .Some(move be)
+            put_lazy(h.ext.d3d12, move st)
+            return .Continue { rax: hr.to_u64() }
+        }
+    }
+    if already_done {
+        st.backend = .Some(move be)
+        put_lazy(h.ext.d3d12, move st)
+        if event_handle != 0u64 {
+            signal_nt_event(h, event_handle)
+        }
+        return .Continue { rax: win32_d3d12_com.S_OK.to_u64() }
+    }
+    if event_handle == 0u64 {
+        let waiter_opt = match (try be.dev.fence_set_event_on_completion(fid, value)) {
+            .Ok(w) => move w
+            .Err(e) => {
+                let hr = e.to_hresult()
+                st.backend = .Some(move be)
+                put_lazy(h.ext.d3d12, move st)
+                return .Continue { rax: hr.to_u64() }
+            }
+        }
+        st.backend = .Some(move be)
+        put_lazy(h.ext.d3d12, move st)
+        if move waiter_opt is .Some(w) {
+            let done = false
+            while !done {
+                if check_wait_abort(h) is .Timeout {
+                    w.close()
+                    return .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout waiting for D3D12 fence" })
+                }
+                if is_process_exiting(h) {
+                    w.close()
+                    return .Continue { rax: win32_d3d12_com.S_OK.to_u64() }
+                }
+                if (try w.wait_ms(20u64)) is .Ok(.Signaled) {
+                    done = true
+                }
+            }
+            w.close()
+        }
+        return .Continue { rax: win32_d3d12_com.S_OK.to_u64() }
+    }
+    let arm_res = try {
+        let f = be.dev.get_fence(fid)?
+        let ev = f.shared_event().share()
+        errdefer {
+            let ce = ev
+            metal_core.sync.SharedEvent.close(move ce)
+        }
+        f.set_event_on_completion_sem(value, wake_sem)?
+        ev
+    }
+    st.backend = .Some(move be)
+    put_lazy(h.ext.d3d12, move st)
+    let ev = match arm_res {
+        .Ok(e) => e
+        .Err(e) => return .Continue { rax: e.to_hresult().to_u64() }
+    }
+    if !enqueue_fence_wait(h, ev, value, event_handle) {
+        let close_ev = ev
+        metal_core.sync.SharedEvent.close(move close_ev)
+        return .Continue { rax: win32_d3d12_com.E_FAIL.to_u64() }
+    }
+    .Continue { rax: win32_d3d12_com.S_OK.to_u64() }
+}
+
 priv linear struct ExtStates {
     shell_misc: std.sync.Shared<std.sync.Mutex<LazySlot<win32_shell_misc.ShellMiscState>>>
     msi: std.sync.Shared<std.sync.Mutex<LazySlot<win32_msi.MsiState>>>
@@ -127,6 +381,7 @@ priv linear struct ExtStates {
     vulkan: std.sync.Shared<std.sync.Mutex<LazySlot<win32_vulkan.VulkanBridgeState>>>
     d3d9: std.sync.Shared<std.sync.Mutex<LazySlot<win32_d3d9.D3d9State>>>
     opengl32: std.sync.Shared<std.sync.Mutex<LazySlot<win32_opengl32.OpenGl32State>>>
+    fence_waits: std.sync.Shared<std.sync.Mutex<FenceWaitQueue>>
 }
 
 priv fn new_ext_states(
@@ -168,6 +423,7 @@ priv fn new_ext_states(
         vulkan: std.sync.Shared.new_mutex(.Uninit)
         d3d9: std.sync.Shared.new_mutex(.Uninit)
         opengl32: std.sync.Shared.new_mutex(.Uninit)
+        fence_waits: std.sync.Shared.new_mutex(new_fence_wait_queue())
     }
 }
 
@@ -204,6 +460,7 @@ priv fn share_ext_states(e: ExtStates) -> ExtStates {
         vulkan: std.sync.Shared.share(e.vulkan)
         d3d9: std.sync.Shared.share(e.d3d9)
         opengl32: std.sync.Shared.share(e.opengl32)
+        fence_waits: std.sync.Shared.share(e.fence_waits)
     }
 }
 
@@ -212,8 +469,9 @@ priv fn close_ext_states(move e: ExtStates) {
         shell_misc, msi, bcrypt, vcomp, msvcp, crypt32, crypt_extra, cabinet,
         net, dbghelp, setupapi, system_misc, d2d, mf, d3dcompiler, bink2,
         d3dx, gpu_vendor, gdiplus, media_extra, input, dinput, xaudio2,
-        dsound, audio, dxgi, d3d12, d3d11, vulkan, d3d9, opengl32,
+        dsound, audio, dxgi, d3d12, d3d11, vulkan, d3d9, opengl32, fence_waits,
     } = e
+    std.sync.Shared.release_mutex(move fence_waits)
     std.sync.Shared.release_mutex(move opengl32)
     std.sync.Shared.release_mutex(move d3d9)
     std.sync.Shared.release_mutex(move vulkan)
@@ -260,6 +518,17 @@ priv fn destroy_ext_states(
     if take_lazy_opt(e.vulkan) is .Some(st) { st.destroy() }
     if take_lazy_opt(e.d3d11) is .Some(st) { st.destroy() }
     if take_lazy_opt(e.d3d12) is .Some(st) { st.destroy() }
+    std.sync.Shared.with_mutex(e.fence_waits) { mut q =>
+        let leftover = std.mem.replace(mut q.pending, [])
+        for item in move leftover {
+            let ev = item.event
+            metal_core.sync.SharedEvent.close(move ev)
+        }
+        if !q.wake_sem.is_null() {
+            q.wake_sem.release()
+            q.wake_sem = port_metal4.Semaphore.null()
+        }
+    }
     if take_lazy_opt(e.dxgi) is .Some(b) {
         b.state.destroy_with_device(mut b.dev)
         b.dev.destroy()
@@ -1233,6 +1502,9 @@ priv fn dispatch_ext_target(
             finish_opt_u64(h, target, res)
         }
         .D3d12(va) => {
+            if va == win32_d3d12_com.com_slot_va(.Fence, 9u64) {
+                return dispatch_d3d12_set_event_on_completion(h, rcx, rdx, r8)
+            }
             let st = match take_lazy(h.ext.d3d12) {
                 .Ready(s) => move s
                 .Init => {
@@ -1250,6 +1522,9 @@ priv fn dispatch_ext_target(
             )
             let res = win32_d3d12_com.dispatch_va(mut st, va, args)
             put_lazy(h.ext.d3d12, move st)
+            if va == win32_d3d12_com.com_slot_va(.Fence, 10u64) {
+                wake_fence_watcher(h)
+            }
             finish_opt_u64(h, target, res)
         }
         .D3d11(va) => {

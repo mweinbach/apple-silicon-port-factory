@@ -170,7 +170,10 @@ test "object iids copy struct sizes and vtable counts" {
     assert std.mem.size_of<DescHeapData>() <= 64
     assert std.mem.size_of<BlobData>() <= 64
     assert std.mem.size_of<MaterializedDesc>() <= 64
-    assert std.mem.size_of<VtableAddresses>() == 104
+    assert std.mem.size_of<VtableAddresses>() == 120
+    assert iid_id3d12_query_heap().to_string() == "0d9658ae-ed45-469e-a61d-970ec583cab4"
+    assert iid_id3d12_command_signature().to_string() == "c36a797c-ec80-4f0a-8985-a7b2475082d1"
+    assert QUERY_HEAP_VTABLE_LEN == 8 && COMMAND_SIG_VTABLE_LEN == 8
 
     assert DEVICE_CORE_VTABLE_LEN == 44 && DEVICE_VTABLE_LEN == 79
     assert QUEUE_VTABLE_LEN == 19 && ALLOCATOR_VTABLE_LEN == 9
@@ -443,16 +446,16 @@ test "live gpu com device queries feature support and qi lifecycle" {
         assert call_vtbl(mut st, dev, 13, 12, feat, 4, rsp) == S_OK.to_u64()
         assert port_guest_mem.GuestMemSys.rd_u32(feat) == 2
 
-        // Unported Device slots return honest E_NOTIMPL and zero out-ptr.
+        // Null descriptor validation on implemented slots + unported slot E_NOTIMPL.
         let _ = write_guest_u64(out2, 0x1111)
-        assert call_vtbl(mut st, dev, 39, 0, iid_va, out2, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, dev, 39, 0, iid_va, out2, rsp) == E_INVALIDARG.to_u64()
         assert port_guest_mem.GuestMemSys.rd_u64(out2) == 0
         set_stack_args(rsp, [iid_va, out2])
         let _ = write_guest_u64(out2, 0x2222)
         assert call_vtbl(mut st, dev, 30, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
         assert port_guest_mem.GuestMemSys.rd_u64(out2) == 0
         let _ = write_guest_u64(out2, 0x3333)
-        assert call_vtbl(mut st, dev, 47, 0, iid_va, out2, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, dev, 47, 0, iid_va, out2, rsp) == E_INVALIDARG.to_u64()
         assert port_guest_mem.GuestMemSys.rd_u64(out2) == 0
 
         assert call_vtbl(mut st, dev, 2, 0, 0, 0, rsp) == 0
@@ -573,12 +576,12 @@ test "live gpu com end to end upload default readback copy and fence" {
         assert call_vtbl(mut st, fence, 8, 0, 0, 0, rsp) == 42
         assert call_vtbl(mut st, queue, 15, fence, 42, 0, rsp) == S_OK.to_u64()
 
-        // Deferred ExecuteIndirect & other unported cmdlist slots -> E_NOTIMPL, Reset recovers.
+        // Invalid ExecuteIndirect latches E_INVALIDARG; unported cmdlist slots latch E_NOTIMPL; Reset recovers.
         assert call_vtbl(mut st, alloc, 8, 0, 0, 0, rsp) == S_OK.to_u64()
         assert call_vtbl(mut st, cmd, 10, alloc, 0, 0, rsp) == S_OK.to_u64()
         set_stack_args(rsp, [0, 0, 0])
-        assert call_vtbl(mut st, cmd, 59, 0, 1, 0, rsp) == E_NOTIMPL.to_u64()
-        assert call_vtbl(mut st, cmd, 9, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
+        let _ = call_vtbl(mut st, cmd, 59, 0, 1, 0, rsp)
+        assert call_vtbl(mut st, cmd, 9, 0, 0, 0, rsp) == E_INVALIDARG.to_u64()
         assert call_vtbl(mut st, cmd, 10, alloc, 0, 0, rsp) == S_OK.to_u64()
         assert call_vtbl(mut st, cmd, 18, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
         assert call_vtbl(mut st, cmd, 27, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
@@ -842,5 +845,174 @@ test "live gpu com rootsig state binding and void error diagnostics" {
         assert st.void_error_count == 0
         let _ = call_vtbl(mut st, up, 9, 0, 0, 0, rsp)
         assert st.void_error_count == 1 && st.last_void_error == E_INVALIDARG
+    }
+}
+
+test "live gpu com query heaps command signatures stream pso and device4_9" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        let (base, len) = alloc_scratch(6)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x100
+        let iid_va = base + 0x300
+        let out_va = base + 0x320
+        let dev = create_test_device(mut st, base, rsp)
+
+        // CreateQueryHeap: Timestamp, Occlusion, PipelineStatistics (unbacked tracker).
+        assert iid_id3d12_query_heap().write_guest(iid_va)
+        let qhd = base + 0x400
+        let _ = write_guest_u32(qhd, d3d12_extras.QUERY_HEAP_TYPE_TIMESTAMP)
+        let _ = write_guest_u32(qhd + 4, 8)
+        let _ = write_guest_u32(qhd + 8, 1)
+        assert call_vtbl(mut st, dev, 39, qhd, iid_va, out_va, rsp) == S_OK.to_u64()
+        let ts_heap = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert ts_heap != 0 && st.is_live_kind(ts_heap, .QueryHeap)
+        assert ComKind.QueryHeap.is_pageable()
+        let _ = write_guest_u32(qhd, d3d12_extras.QUERY_HEAP_TYPE_OCCLUSION)
+        assert call_vtbl(mut st, dev, 39, qhd, iid_va, out_va, rsp) == S_OK.to_u64()
+        let occ_heap = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let _ = write_guest_u32(qhd, d3d12_extras.QUERY_HEAP_TYPE_PIPELINE_STATISTICS)
+        assert call_vtbl(mut st, dev, 39, qhd, iid_va, out_va, rsp) == S_OK.to_u64()
+        let ps_heap = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert ps_heap != 0
+
+        // SetName on QueryHeap (matches engine setup).
+        let wstr_va = base + 0x420
+        let _ = win32_rt_base.write_wstr_u16_trunc(wstr_va, 16, "Statistics")?
+        assert call_vtbl(mut st, ps_heap, 6, wstr_va, 0, 0, rsp) == S_OK.to_u64()
+
+        // CreateCommandQueue1 (slot 75), CreateCommandAllocator, CreateCommandList.
+        let qdesc = base + 0x450
+        let _ = write_command_queue_desc(qdesc, d3d12_types.CommandQueueDesc { list_type: 0, priority: 0, flags: 0, node_mask: 1 })
+        let creator_id = base + 0x470
+        assert Guid.zero().write_guest(creator_id)
+        assert iid_id3d12_command_queue().write_guest(iid_va)
+        set_stack_args(rsp, [out_va])
+        assert call_vtbl(mut st, dev, 75, qdesc, 0, iid_va, rsp) == E_INVALIDARG.to_u64()
+        set_stack_args(rsp, [out_va])
+        assert call_vtbl(mut st, dev, 75, qdesc, creator_id, iid_va, rsp) == S_OK.to_u64()
+        let queue = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert iid_id3d12_command_allocator().write_guest(iid_va)
+        assert call_vtbl(mut st, dev, 9, 0, iid_va, out_va, rsp) == S_OK.to_u64()
+        let alloc = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert iid_id3d12_graphics_command_list().write_guest(iid_va)
+        set_stack_args(rsp, [0, iid_va, out_va])
+        assert call_vtbl(mut st, dev, 12, 0, 0, alloc, rsp) == S_OK.to_u64()
+        let cmd = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let rb = create_test_buffer(mut st, dev, base, rsp, d3d12_types.HEAP_TYPE_READBACK, 256, d3d12_resources.STATE_COPY_DEST)
+
+        // Pre-fill readback slot 2 (occlusion) with sentinel to verify empty occlusion zeroes it.
+        assert call_vtbl(mut st, rb, 8, 0, 0, out_va, rsp) == S_OK.to_u64()
+        let rb_ptr = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let _ = write_guest_u64(rb_ptr, 0)
+        let _ = write_guest_u64(rb_ptr + 8, 0)
+        let _ = write_guest_u64(rb_ptr + 16, 0xDEAD_BEEF)
+        let _ = call_vtbl(mut st, rb, 9, 0, 0, 0, rsp)
+
+        // Live Timestamp EndQuery + ResolveQueryData & empty Occlusion Begin/End/Resolve.
+        let _ = call_vtbl(mut st, cmd, 53, ts_heap, d3d12_extras.QUERY_TYPE_TIMESTAMP.to_u64(), 0, rsp)
+        let _ = call_vtbl(mut st, cmd, 53, ts_heap, d3d12_extras.QUERY_TYPE_TIMESTAMP.to_u64(), 1, rsp)
+        set_stack_args(rsp, [2, rb, 0])
+        let _ = call_vtbl(mut st, cmd, 54, ts_heap, d3d12_extras.QUERY_TYPE_TIMESTAMP.to_u64(), 0, rsp)
+        let _ = call_vtbl(mut st, cmd, 52, occ_heap, d3d12_extras.QUERY_TYPE_OCCLUSION.to_u64(), 0, rsp)
+        let _ = call_vtbl(mut st, cmd, 53, occ_heap, d3d12_extras.QUERY_TYPE_OCCLUSION.to_u64(), 0, rsp)
+        set_stack_args(rsp, [1, rb, 16])
+        let _ = call_vtbl(mut st, cmd, 54, occ_heap, d3d12_extras.QUERY_TYPE_OCCLUSION.to_u64(), 0, rsp)
+
+        // CreateCommandSignature (slot 41) + ExecuteIndirect (0-count succeeds cleanly).
+        let arg_desc = base + 0x4A0
+        let _ = zero_guest_range(arg_desc, 16)
+        let _ = write_guest_u32(arg_desc, d3d12_extras.INDIRECT_ARG_DRAW)
+        let cs_desc = base + 0x4C0
+        let _ = zero_guest_range(cs_desc, 24)
+        let _ = write_guest_u32(cs_desc, 16)
+        let _ = write_guest_u32(cs_desc + 4, 1)
+        let _ = write_guest_u64(cs_desc + 8, arg_desc)
+        assert iid_id3d12_command_signature().write_guest(iid_va)
+        set_stack_args(rsp, [out_va])
+        assert call_vtbl(mut st, dev, 41, cs_desc, 0, iid_va, rsp) == S_OK.to_u64()
+        let cmd_sig = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let arg_buf = create_test_buffer(mut st, dev, base, rsp, d3d12_types.HEAP_TYPE_UPLOAD, 256, d3d12_resources.STATE_GENERIC_READ)
+        set_stack_args(rsp, [0, 0, 0])
+        let _ = call_vtbl(mut st, cmd, 59, cmd_sig, 0, arg_buf, rsp)
+
+        assert call_vtbl(mut st, cmd, 9, 0, 0, 0, rsp) == S_OK.to_u64()
+        let list_arr = base + 0x500
+        let _ = write_guest_u64(list_arr, cmd)
+        let _ = call_vtbl(mut st, queue, 10, 1, list_arr, 0, rsp)
+        assert iid_id3d12_fence().write_guest(iid_va)
+        set_stack_args(rsp, [out_va])
+        assert call_vtbl(mut st, dev, 36, 0, 0, iid_va, rsp) == S_OK.to_u64()
+        let fence = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert st.fence_id(fence).is_some()
+        assert call_vtbl(mut st, queue, 14, fence, 1, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, fence, 9, 1, 0, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, rb, 8, 0, 0, out_va, rsp) == S_OK.to_u64()
+        let rb2 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert port_guest_mem.GuestMemSys.rd_u64(rb2 + 16) == 0
+        let _ = call_vtbl(mut st, rb, 9, 0, 0, 0, rsp)
+
+        // CreateCommittedResource1 (53), CreateHeap1 (54), CreateCommittedResource2 (69),
+        // CreatePlacedResource1 (70), GetResourceAllocationInfo2 (68).
+        let hp_va = base + 0x520
+        let _ = write_heap_properties(hp_va, d3d12_types.HeapProperties { heap_type: d3d12_types.HEAP_TYPE_DEFAULT })
+        let rd1_va = base + 0x540
+        let _ = zero_guest_range(rd1_va, RESOURCE_DESC1_SIZE)
+        write_buf_desc(rd1_va, 512, 0)
+        assert iid_id3d12_resource().write_guest(iid_va)
+        set_stack_args(rsp, [0, 0, 0x1234, iid_va, out_va])
+        assert call_vtbl(mut st, dev, 53, hp_va, 0, rd1_va, rsp) == E_NOTIMPL.to_u64()
+        set_stack_args(rsp, [0, 0, 0, iid_va, out_va])
+        assert call_vtbl(mut st, dev, 53, hp_va, 0, rd1_va, rsp) == S_OK.to_u64()
+        let _ = write_guest_u32(rd1_va + 56, 4) // non-zero sampler feedback
+        set_stack_args(rsp, [0, 0, 0, iid_va, out_va])
+        assert call_vtbl(mut st, dev, 69, hp_va, 0, rd1_va, rsp) == E_NOTIMPL.to_u64()
+        let _ = write_guest_u32(rd1_va + 56, 0)
+        set_stack_args(rsp, [0, 0, 0, iid_va, out_va])
+        assert call_vtbl(mut st, dev, 69, hp_va, 0, rd1_va, rsp) == S_OK.to_u64()
+
+        let hdesc = base + 0x5A0
+        let _ = write_heap_desc(hdesc, d3d12_types.HeapDesc {
+            size_in_bytes: 65536
+            properties: d3d12_types.HeapProperties { heap_type: d3d12_types.HEAP_TYPE_DEFAULT }
+            alignment: 65536
+            flags: d3d12_resources.HEAP_FLAG_ALLOW_ONLY_BUFFERS
+        })
+        assert iid_id3d12_heap().write_guest(iid_va)
+        set_stack_args(rsp, [out_va])
+        assert call_vtbl(mut st, dev, 54, hdesc, 0x1234, iid_va, rsp) == E_NOTIMPL.to_u64()
+        set_stack_args(rsp, [out_va])
+        assert call_vtbl(mut st, dev, 54, hdesc, 0, iid_va, rsp) == S_OK.to_u64()
+        let heap1 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert iid_id3d12_resource().write_guest(iid_va)
+        set_stack_args(rsp, [0, 0, iid_va, out_va])
+        assert call_vtbl(mut st, dev, 70, heap1, 0, rd1_va, rsp) == S_OK.to_u64()
+        let sret = base + 0x5E0
+        set_stack_args(rsp, [rd1_va, 0])
+        assert call_vtbl(mut st, dev, 68, sret, 0, 1, rsp) == sret
+        assert port_guest_mem.GuestMemSys.rd_u64(sret) >= 512
+
+        // CreatePipelineState (47) stream validation: empty -> E_INVALIDARG, MS subobject -> E_NOTIMPL.
+        let sdesc = base + 0x600
+        let stream = base + 0x620
+        let _ = zero_guest_range(stream, 64)
+        let _ = write_guest_u32(stream, 9) // SAMPLE_MASK
+        let _ = write_guest_u32(stream + 4, 0xFFFF_FFFF)
+        let _ = write_guest_u64(sdesc, 8)
+        let _ = write_guest_u64(sdesc + 8, stream)
+        assert iid_id3d12_pipeline_state().write_guest(iid_va)
+        assert call_vtbl(mut st, dev, 47, sdesc, iid_va, out_va, rsp) == E_INVALIDARG.to_u64()
+        let _ = write_guest_u32(stream, 25) // MS
+        let _ = write_guest_u64(stream + 8, base + 0x700)
+        let _ = write_guest_u64(stream + 16, 16)
+        let _ = write_guest_u64(sdesc, 24)
+        assert call_vtbl(mut st, dev, 47, sdesc, iid_va, out_va, rsp) == E_NOTIMPL.to_u64()
+
+        // PipelineStatistics BeginQuery still returns honest E_NOTIMPL (no fake stats).
+        assert call_vtbl(mut st, alloc, 8, 0, 0, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, cmd, 10, alloc, 0, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, cmd, 52, ps_heap, d3d12_extras.QUERY_TYPE_PIPELINE_STATISTICS.to_u64(), 0, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, cmd, 9, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
     }
 }

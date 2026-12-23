@@ -354,13 +354,21 @@ pub fn dispatch_va(
         }
         return .Some(if slot == 3 { root_sig_deser_get_desc(st, args.rcx) } else { E_NOTIMPL.to_u64() })
     }
-    let slot = mid - METHOD_VERSIONED_ROOT_SIG_DESER_BASE
-    if slot < IUNKNOWN_VTABLE_LEN {
-        return .Some(dispatch_iunknown(mut st, slot, args))
+    if mid < METHOD_QUERY_HEAP_BASE {
+        let slot = mid - METHOD_VERSIONED_ROOT_SIG_DESER_BASE
+        if slot < IUNKNOWN_VTABLE_LEN {
+            return .Some(dispatch_iunknown(mut st, slot, args))
+        }
+        return .Some(match slot {
+            3 => versioned_root_sig_deser_get_at_version(mut st, args.rcx, args.u32(1), args.r8).to_u64()
+            4 => versioned_root_sig_deser_get_unconverted(st, args.rcx)
+            _ => E_NOTIMPL.to_u64()
+        })
     }
-    .Some(match slot {
-        3 => versioned_root_sig_deser_get_at_version(mut st, args.rcx, args.u32(1), args.r8).to_u64()
-        4 => versioned_root_sig_deser_get_unconverted(st, args.rcx)
-        _ => E_NOTIMPL.to_u64()
-    })
+    if mid < METHOD_COMMAND_SIG_BASE {
+        let slot = mid - METHOD_QUERY_HEAP_BASE
+        return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+    }
+    let slot = mid - METHOD_COMMAND_SIG_BASE
+    .Some(dispatch_d3d12_device_child(mut st, slot, args))
 }

@@ -1368,3 +1368,135 @@ pub fn resolve_query_data(
         cur_dst += bytes
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live `d3d12_cmdlist` entrypoints (without exposing `port_metal4` types)
+// ---------------------------------------------------------------------------
+
+/// Live `ID3D12GraphicsCommandList::BeginQuery` wired through `d3d12_cmdlist`.
+/// Supports `Occlusion` and `BinaryOcclusion`; fails honestly with
+/// `UnsupportedBridge` for `PipelineStatistics*` and `InvalidCall` for `Timestamp`.
+pub fn QueryHeap.begin_live(
+    mut h: QueryHeap,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    query_type: QueryType,
+    index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let info = try { rt.cmdlist_info(cmd_id)? } catch { e => fail err_from_cmd(e) }
+    if info.status != .Open {
+        fail .InvalidCall { message: "BeginQuery requires an open command list" }
+    }
+    h.check_begin(query_type, index)?
+    match query_type {
+        .PipelineStatistics | .PipelineStatistics1 => fail .UnsupportedBridge(BRIDGE_PIPELINE_STATISTICS)
+        .Timestamp => fail .UnsupportedBridge(BRIDGE_WRITE_TIMESTAMP)
+        .Occlusion | .BinaryOcclusion => {}
+    }
+    let slice = h.visibility_slice(dev, index)?
+    let mode = if query_type == .BinaryOcclusion {
+        port_metal4.VISIBILITY_MODE_BOOLEAN
+    } else {
+        port_metal4.VISIBILITY_MODE_COUNTING
+    }
+    try { rt.begin_occlusion_query(dev, cmd_id, slice.buffer, slice.byte_offset, mode)? } catch {
+        e => fail err_from_cmd(e)
+    }
+    h.active = .Some(ActiveQuery { query_type, index })
+}
+
+/// Live `ID3D12GraphicsCommandList::EndQuery` wired through `d3d12_cmdlist`.
+/// Supports `Timestamp`, `Occlusion`, and `BinaryOcclusion`; fails honestly
+/// with `UnsupportedBridge` for `PipelineStatistics*`.
+pub fn QueryHeap.end_live(
+    mut h: QueryHeap,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    query_type: QueryType,
+    index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let info = try { rt.cmdlist_info(cmd_id)? } catch { e => fail err_from_cmd(e) }
+    if info.status != .Open {
+        fail .InvalidCall { message: "EndQuery requires an open command list" }
+    }
+    h.check_end(query_type, index)?
+    match query_type {
+        .Timestamp => {
+            let ch = h.require_timestamp_heap()?
+            try { rt.write_timestamp(dev, cmd_id, ch, index)? } catch { e => fail err_from_cmd(e) }
+            return
+        }
+        .PipelineStatistics | .PipelineStatistics1 => fail .UnsupportedBridge(BRIDGE_PIPELINE_STATISTICS)
+        .Occlusion | .BinaryOcclusion => {}
+    }
+    try { rt.end_occlusion_query(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
+    h.active = .None
+}
+
+/// Live `ID3D12GraphicsCommandList::ResolveQueryData` wired through `d3d12_cmdlist`.
+/// Supports `Occlusion` (buffer copy), `BinaryOcclusion` (GPU 0/1 normalize),
+/// and `Timestamp` (`MTL4CommandBuffer.resolveCounterHeap`); fails honestly with
+/// `UnsupportedBridge` for `PipelineStatistics*`.
+pub fn QueryHeap.resolve_live(
+    mut h: QueryHeap,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    query_type: QueryType,
+    start_index: u32,
+    num_queries: u32,
+    dst_resource: d3d12_resources.ResourceId,
+    aligned_dst_offset: u64,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let info = try { rt.cmdlist_info(cmd_id)? } catch { e => fail err_from_cmd(e) }
+    if info.status != .Open {
+        fail .InvalidCall { message: "ResolveQueryData requires an open command list" }
+    }
+    let (dst_buf, dst_width) = try {
+        let r = dev.get_resource(dst_resource)?
+        let .Some(b) = r.mtl_buffer() else {
+            fail d3d12_resources.D3d12Error.InvalidArg { message: "ResolveQueryData destination must be a buffer" }
+        }
+        (b, r.desc().width)
+    } catch { e => fail err_from_resource(e) }
+    let total_bytes = h.validate_resolve(query_type, start_index, num_queries, aligned_dst_offset, dst_width)?
+    match query_type {
+        .Occlusion => {
+            resolve_query_data(h, mut rt, dev, cmd_id, .Occlusion, start_index, num_queries, dst_resource, aligned_dst_offset)?
+        }
+        .Timestamp => {
+            let ch = h.require_timestamp_heap()?
+            if num_queries > 0u32 {
+                try {
+                    rt.resolve_counter_heap(
+                        dev, cmd_id, ch, start_index, num_queries, dst_resource, aligned_dst_offset, total_bytes,
+                    )?
+                } catch { e => fail err_from_cmd(e) }
+            }
+        }
+        .BinaryOcclusion => {
+            if h.backing != .VisibilityBuffers {
+                fail .InvalidCall { message: "occlusion QueryHeap has no GPU visibility buffers" }
+            }
+            if num_queries > 0u32 {
+                let ce = try { rt.begin_ext_compute_encoder(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
+                let enc_res = try h.resolve_on_compute_encoder(
+                    dev, ce, .BinaryOcclusion, start_index, num_queries, dst_buf, aligned_dst_offset,
+                )
+                let keep: [port_metal4.MtlHandle; 4] = [
+                    dst_buf.handle(),
+                    h.norm_pso.handle(),
+                    h.norm_table.handle(),
+                    h.norm_lib.handle(),
+                ]
+                try { rt.finish_ext_compute_encoder(cmd_id, keep)? } catch { e => fail err_from_cmd(e) }
+                if enc_res is .Err(e) {
+                    fail e
+                }
+            }
+        }
+        .PipelineStatistics | .PipelineStatistics1 => fail .UnsupportedBridge(BRIDGE_PIPELINE_STATISTICS)
+    }
+}

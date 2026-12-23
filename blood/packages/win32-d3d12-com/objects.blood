@@ -26,6 +26,14 @@ priv fn lookup_queue(st: D3d12ComState, va: u64) -> Option<QueueData> needs { po
     }
 }
 
+/// Return the live `d3d12_resources.FenceId` behind a guest `ID3D12Fence*`.
+pub fn D3d12ComState.fence_id(st: D3d12ComState, va: u64) -> Option<d3d12_resources.FenceId> needs { port_guest_mem.GuestMemSys } {
+    match lookup_fence(st, va) {
+        .Some(f) => .Some(f.id)
+        .None => .None
+    }
+}
+
 priv fn lookup_fence(st: D3d12ComState, va: u64) -> Option<FenceData> needs { port_guest_mem.GuestMemSys } {
     let .Some(h) = st.resolve_handle(va) else { return .None }
     match st.slots[h.index().to_u64()].entry {
@@ -114,15 +122,26 @@ pub fn queue_wait(
 
 /// `ID3D12CommandQueue::GetTimestampFrequency` (slot 16).
 pub fn queue_get_timestamp_frequency(
-    st: D3d12ComState,
+    mut st: D3d12ComState,
     this_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if lookup_queue(st, this_va).is_none() || out_va == 0 {
         return E_INVALIDARG
     }
-    let hw = port_guest_mem.cntfrq()
-    let freq = if hw == 0 { FALLBACK_TIMESTAMP_FREQUENCY } else { hw }
+    let gpu_freq: u64 = if take_backend(mut st) is .Some(be) {
+        let f = (try d3d12_extras.timestamp_frequency(be.dev)).ok() ?? 0u64
+        put_backend(mut st, move be)
+        f
+    } else {
+        0u64
+    }
+    let freq = if gpu_freq != 0 {
+        gpu_freq
+    } else {
+        let hw = port_guest_mem.cntfrq()
+        if hw == 0 { FALLBACK_TIMESTAMP_FREQUENCY } else { hw }
+    }
     if !write_guest_u64(out_va, freq) {
         return E_INVALIDARG
     }
@@ -174,7 +193,7 @@ priv fn dispatch_queue_slots(
         11 | 12 | 13 => 0 // SetMarker, BeginEvent, EndEvent
         14 => queue_signal(mut st, args.rcx, args.rdx, args.r8).to_u64()
         15 => queue_wait(mut st, args.rcx, args.rdx, args.r8).to_u64()
-        16 => queue_get_timestamp_frequency(st, args.rcx, args.rdx).to_u64()
+        16 => queue_get_timestamp_frequency(mut st, args.rcx, args.rdx).to_u64()
         17 => queue_get_clock_calibration(st, args.rcx, args.rdx, args.r8).to_u64()
         18 => queue_get_desc(st, args.rcx, args.rdx)
         _ => E_NOTIMPL.to_u64()

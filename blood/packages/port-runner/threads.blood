@@ -72,6 +72,7 @@ priv enum SpawnMsg {
         pwk: u64
         group: u64
     }
+    FenceWatcher
 }
 
 priv fn is_thread_handle(h_obj: u64) -> bool {
@@ -958,6 +959,10 @@ priv fn run_worker_task(
 ) needs { RunnerHostServices } {
     defer close_runner_handle(move h)
     defer crt_heap.destroy()
+    if msg is .FenceWatcher {
+        run_fence_watcher(h)
+        return
+    }
     let _ = (try port_signals.install_altstack(0u64)).is_ok()
     let main_teb = std.sync.Shared.with_mutex(h.meta) { mut m => m.teb_va }
     let (tid, req_stack): (u32, u64) = match msg {
@@ -970,6 +975,7 @@ priv fn run_worker_task(
             }
             (t, 0u64)
         }
+        .FenceWatcher => (0u32, 0u64)
     }
     let env_opt = alloc_guest_thread_env(main_teb, tid, req_stack)
     let .Some((stack_region, total_stack, stack_limit, stack_base, teb_va, teb_bytes)) = env_opt else {
@@ -981,6 +987,7 @@ priv fn run_worker_task(
                     dec_inflight(mut m.tp_group_inflight, group)
                 }
             }
+            .FenceWatcher => {}
         }
         return
     }
@@ -1004,6 +1011,7 @@ priv fn run_worker_task(
                     dec_inflight(mut m.tp_group_inflight, group)
                 }
             }
+            .FenceWatcher => {}
         }
         return
     }
@@ -1120,6 +1128,7 @@ priv fn run_worker_task(
                         let _ = run_guest_call(h, mut cpu, cb, move args)
                     }
                 }
+                .FenceWatcher => {}
             }
     }
 }

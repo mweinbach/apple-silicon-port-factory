@@ -146,6 +146,8 @@ priv fn end_active_encoder_raw(mut state: RecordedState, mut enc: EncoderState) 
             enc.open_dsv = .None
             enc.pass_width = 0u32
             enc.pass_height = 0u32
+            enc.open_vis_buf_bits = 0u64
+            enc.open_vis_type = port_metal4.VISIBILITY_TYPE_RESET
             // If pending_barrier had a render-pass break, that break has now occurred.
             enc.pending_barrier.needs_render_pass_break = false
         }
@@ -965,7 +967,13 @@ priv fn ensure_render_encoder(
             cl.enc.open_rtvs.view_of(), cl.enc.open_dsv,
             cur_rtvs.view_of(), cur_dsv,
         )
-        if same && (cl.state.dirty & DIRTY_GFX_TARGETS) == 0u32 {
+        let want_vis_bits = if cl.enc.active_vis_buf.is_null() {
+            0u64
+        } else {
+            cl.enc.active_vis_buf.handle().bits()
+        }
+        let vis_ok = want_vis_bits == 0u64 || cl.enc.open_vis_buf_bits == want_vis_bits
+        if same && vis_ok && (cl.state.dirty & DIRTY_GFX_TARGETS) == 0u32 {
             if !cl.enc.pending_barrier.is_empty() {
                 if cl.enc.pending_barrier.needs_render_pass_break {
                     end_active_encoder_raw(mut cl.state, mut cl.enc)
@@ -1094,6 +1102,12 @@ priv fn ensure_render_encoder(
         }
     }
 
+    let vis_buf = cl.enc.active_vis_buf
+    let vis_type = if cl.enc.active_vis_opened {
+        port_metal4.VISIBILITY_TYPE_ACCUMULATE
+    } else {
+        port_metal4.VISIBILITY_TYPE_RESET
+    }
     let rp_opt: Option<port_metal4.RenderPassDesc> = if pass_w == 0u32 || pass_h == 0u32 {
         let rw = if !cl.state.viewports.is_empty() {
             std.num.max(std.f32.to_u32_sat(cl.state.viewports[0].x + cl.state.viewports[0].w), 1u32)
@@ -1111,6 +1125,15 @@ priv fn ensure_render_encoder(
         rp.render_target_width = rw
         rp.render_target_height = rh
         rp.default_raster_sample_count = std.num.max(default_samples, 1u32)
+        if !vis_buf.is_null() {
+            rp.visibility_result_buf = vis_buf
+            rp.visibility_result_type = vis_type
+        }
+        .Some(rp)
+    } else if !vis_buf.is_null() {
+        let rp = port_metal4.RenderPassDesc.defaults()
+        rp.visibility_result_buf = vis_buf
+        rp.visibility_result_type = vis_type
         .Some(rp)
     } else {
         .None
@@ -1127,11 +1150,20 @@ priv fn ensure_render_encoder(
     cl.enc.open_dsv = cur_dsv
     cl.enc.pass_width = pass_w
     cl.enc.pass_height = pass_h
+    cl.enc.open_vis_buf_bits = if vis_buf.is_null() { 0u64 } else { vis_buf.handle().bits() }
+    cl.enc.open_vis_type = vis_type
     cl.enc.enc_written_stages = 0u64
     cl.enc.enc_close_vis = port_metal4.VISIBILITY_DEVICE
     cl.enc.render_pass_count += 1u64
     if !cl.enc.pending_barrier.is_empty() {
         cl.enc.barrier_emit_count += flush_pending_barriers(.Render(re), mut cl.enc.pending_barrier, false)
+    }
+    if !vis_buf.is_null() {
+        retain_aux_once(mut cl, vis_buf.handle())
+        if cl.enc.active_vis_mode != port_metal4.VISIBILITY_MODE_DISABLED {
+            re.set_visibility_mode(cl.enc.active_vis_mode, cl.enc.active_vis_offset)
+            cl.enc.active_vis_opened = true
+        }
     }
     re
 }
@@ -3109,6 +3141,239 @@ pub fn CmdRuntime.execute_spatial_scaler(
             visibility: port_metal4.VISIBILITY_DEVICE
             needs_render_pass_break: true
         })
+    }
+    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+}
+
+// ---------------------------------------------------------------------------
+// Live timestamp, occlusion-query, and extension compute-encoder helpers
+// ---------------------------------------------------------------------------
+
+/// Record a GPU timestamp into `heap` at `index` on the currently active
+/// render/compute encoder, or directly on the `MTL4CommandBuffer` when no
+/// encoder is open. Retains `heap` for the lifetime of the submission.
+pub fn CmdRuntime.write_timestamp(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    heap: port_metal4.CounterHeap,
+    index: u32,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let res = try {
+        require_open(cl)?
+        let _ = rt.ensure_device(dev)?
+        if heap.is_null() {
+            fail .InvalidArg { message: "write_timestamp requires a non-null CounterHeap" }
+        }
+        retain_aux_once(mut cl, heap.handle())
+        match cl.state.active_encoder {
+            .Render(re) => {
+                try {
+                    re.write_timestamp(
+                        port_metal4.TIMESTAMP_GRANULARITY_PRECISE,
+                        port_metal4.RENDER_STAGE_FRAGMENT,
+                        heap,
+                        index,
+                    )?
+                } catch { e => fail err_from_metal(e) }
+            }
+            .Compute(ce) => {
+                try {
+                    ce.write_timestamp(port_metal4.TIMESTAMP_GRANULARITY_PRECISE, heap, index)?
+                } catch { e => fail err_from_metal(e) }
+            }
+            .None => {
+                try { cl.cb.write_timestamp(heap, index)? } catch { e => fail err_from_metal(e) }
+            }
+        }
+    }
+    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+}
+
+/// Resolve timestamp counter slots `[start_index, start_index + num_queries)`
+/// into `dst_resource` at `dst_offset` (`dst_len` bytes) on the command buffer.
+pub fn CmdRuntime.resolve_counter_heap(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    heap: port_metal4.CounterHeap,
+    start_index: u32,
+    num_queries: u32,
+    dst_resource: d3d12_resources.ResourceId,
+    dst_offset: u64,
+    dst_len: u64,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let res = try {
+        require_open(cl)?
+        let _ = rt.ensure_device(dev)?
+        if heap.is_null() {
+            fail .InvalidArg { message: "resolve_counter_heap requires a non-null CounterHeap" }
+        }
+        let dst_buf = try {
+            let .Some(b) = dev.get_resource(dst_resource)?.mtl_buffer() else {
+                fail d3d12_resources.D3d12Error.InvalidArg { message: "resolve_counter_heap destination must be a buffer" }
+            }
+            b
+        } catch { e => fail CmdError.from_resource(e) }
+        if num_queries > 0u32 && dst_len > 0u64 {
+            let base_va = dst_buf.gpu_address()
+            if base_va == 0u64 {
+                fail .InvalidArg { message: "resolve_counter_heap destination buffer has null GPU address" }
+            }
+            let dst_va = checked_add_u64(base_va, dst_offset, "resolve_counter_heap destination VA")?
+            flush_all_pending_clears(dev, mut cl)?
+            end_active_encoder_raw(mut cl.state, mut cl.enc)
+            retain_aux_once(mut cl, heap.handle())
+            retain_aux_once(mut cl, dst_buf.handle())
+            try {
+                cl.cb.resolve_counter_heap(
+                    heap,
+                    start_index,
+                    num_queries,
+                    dst_va,
+                    dst_len,
+                    port_metal4.Fence.null(),
+                    port_metal4.Fence.null(),
+                )?
+            } catch { e => fail err_from_metal(e) }
+            cl.enc.pending_barrier.merge(PendingBarrier {
+                after_stages: STAGE_MASK_ALL
+                before_stages: STAGE_MASK_ALL
+                visibility: port_metal4.VISIBILITY_DEVICE
+                needs_render_pass_break: false
+            })
+        }
+    }
+    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+}
+
+/// Begin an occlusion query writing into `vis_buf` at `byte_offset` using
+/// `visibility_mode` (`VISIBILITY_MODE_BOOLEAN` or `VISIBILITY_MODE_COUNTING`).
+pub fn CmdRuntime.begin_occlusion_query(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    vis_buf: port_metal4.Buffer,
+    byte_offset: u64,
+    visibility_mode: u32,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let res = try {
+        require_open(cl)?
+        require_direct(cl, "begin_occlusion_query")?
+        let _ = rt.ensure_device(dev)?
+        if vis_buf.is_null() {
+            fail .InvalidArg { message: "begin_occlusion_query requires a non-null visibility buffer" }
+        }
+        if visibility_mode != port_metal4.VISIBILITY_MODE_BOOLEAN
+            && visibility_mode != port_metal4.VISIBILITY_MODE_COUNTING
+        {
+            fail .InvalidArg { message: "invalid visibility_mode $visibility_mode" }
+        }
+        retain_aux_once(mut cl, vis_buf.handle())
+        let bits = vis_buf.handle().bits()
+        cl.enc.active_vis_buf = vis_buf
+        cl.enc.active_vis_offset = byte_offset
+        cl.enc.active_vis_mode = visibility_mode
+        if cl.state.active_encoder is .Render(re)
+            && cl.enc.open_vis_buf_bits == bits
+            && cl.enc.open_vis_type == port_metal4.VISIBILITY_TYPE_RESET
+        {
+            re.set_visibility_mode(visibility_mode, byte_offset)
+            cl.enc.active_vis_opened = true
+        } else {
+            end_active_encoder_raw(mut cl.state, mut cl.enc)
+            cl.enc.active_vis_opened = false
+        }
+    }
+    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+}
+
+/// End the active occlusion query on `cmd_id`. If no render pass opened while
+/// the query was bracketed, zeroes the 8-byte visibility slot on the GPU.
+pub fn CmdRuntime.end_occlusion_query(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let res = try {
+        require_open(cl)?
+        require_direct(cl, "end_occlusion_query")?
+        let _ = rt.ensure_device(dev)?
+        let was_active = cl.enc.active_vis_mode != port_metal4.VISIBILITY_MODE_DISABLED
+        let was_opened = cl.enc.active_vis_opened
+        let vis_buf = cl.enc.active_vis_buf
+        let vis_off = cl.enc.active_vis_offset
+        if cl.state.active_encoder is .Render(re) && was_active && was_opened {
+            re.set_visibility_mode(port_metal4.VISIBILITY_MODE_DISABLED, 0u64)
+        }
+        cl.enc.active_vis_mode = port_metal4.VISIBILITY_MODE_DISABLED
+        cl.enc.active_vis_opened = false
+        if was_active && !was_opened && !vis_buf.is_null() {
+            let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_BLIT)?
+            try { ce.fill_buffer(vis_buf, vis_off, 8u64, 0u8)? } catch { e => fail err_from_metal(e) }
+            cl.enc.enc_written_stages |= port_metal4.STAGE_BLIT
+        }
+    }
+    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+}
+
+/// Open (or reuse) the active compute encoder on `cmd_id` for an external
+/// extension pass (e.g. `BinaryOcclusion` normalization). Pair with
+/// `finish_ext_compute_encoder`.
+pub fn CmdRuntime.begin_ext_compute_encoder(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+) -> port_metal4.ComputeEncoder needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let ce_res = try {
+        require_open(cl)?
+        require_compute_capable(cl, "begin_ext_compute_encoder")?
+        let _ = rt.ensure_device(dev)?
+        ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_DISPATCH | port_metal4.STAGE_BLIT)?
+    }
+    match ce_res {
+        .Ok(ce) => {
+            rt.cmdlists.put_back(cmd_id.index(), move cl)
+            ce
+        }
+        .Err(e) => {
+            if was_open {
+                record_error(mut cl, e)
+            }
+            let out = e.duplicate()
+            rt.cmdlists.put_back(cmd_id.index(), move cl)
+            fail out
+        }
+    }
+}
+
+/// Mark compute encoder state dirty after an external extension pass encoded
+/// onto `begin_ext_compute_encoder`, retaining every non-null handle in `keep`
+/// for the lifetime of the submitted command buffer.
+pub fn CmdRuntime.finish_ext_compute_encoder(
+    mut rt: CmdRuntime,
+    cmd_id: CmdListId,
+    keep: [port_metal4.MtlHandle],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let res = try {
+        require_open(cl)?
+        for i in 0u64..keep.len() {
+            retain_aux_once(mut cl, keep[i])
+        }
+        cl.state.dirty |= DIRTY_CS_ALL
+        cl.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH | port_metal4.STAGE_BLIT
     }
     finish_record(mut rt, cmd_id, move cl, was_open, res)?
 }

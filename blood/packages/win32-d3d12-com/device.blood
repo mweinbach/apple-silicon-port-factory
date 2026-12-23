@@ -1398,6 +1398,497 @@ pub fn device_get_copyable_footprints(
     }
 }
 
+/// `ID3D12Device::CreateQueryHeap` (slot 39).
+/// `D3D12_QUERY_HEAP_DESC` (12 bytes): `{ Type: u32, Count: u32, NodeMask: u32 }`.
+pub fn device_create_query_heap(
+    mut st: D3d12ComState,
+    this_va: u64,
+    desc_va: u64,
+    riid_va: u64,
+    pp_va: u64,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_va)
+    let .Some(dh) = resolve_device(st, this_va) else { return E_INVALIDARG }
+    if desc_va == 0 || !guest_range_ok(desc_va, 12) {
+        return E_INVALIDARG
+    }
+    let raw_ty = port_guest_mem.GuestMemSys.rd_u32(desc_va)
+    let count = port_guest_mem.GuestMemSys.rd_u32(desc_va + 4)
+    let node_mask = port_guest_mem.GuestMemSys.rd_u32(desc_va + 8)
+    let heap_type = match (try d3d12_extras.QueryHeapType.from_raw(raw_ty)) {
+        .Ok(t) => t
+        .Err(e) => return e.to_hresult()
+    }
+    let desc = d3d12_extras.QueryHeapDesc { heap_type, count, node_mask }
+    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let rem = check_device_alive_or_removed(be)
+    if rem != S_OK {
+        put_backend(mut st, move be)
+        return rem
+    }
+    let qh = match (try d3d12_extras.QueryHeap.create(mut be.dev, desc, "")) {
+        .Ok(h) => move h
+        .Err(e) => {
+            put_backend(mut st, move be)
+            return e.to_hresult()
+        }
+    }
+    if pp_va == 0 {
+        qh.destroy(mut be.dev)
+        put_backend(mut st, move be)
+        return S_FALSE
+    }
+    put_backend(mut st, move be)
+    com_finish_create(mut st, this_va, dh, .QueryHeap(move qh), riid_va, pp_va)
+}
+
+/// `ID3D12Device::CreateCommandSignature` (slot 41).
+/// `D3D12_COMMAND_SIGNATURE_DESC` (Win64, 24 bytes):
+/// `{ ByteStride: u32, NumArgumentDescs: u32, pArgumentDescs: u64, NodeMask: u32 }`.
+pub fn device_create_command_signature(
+    mut st: D3d12ComState,
+    this_va: u64,
+    desc_va: u64,
+    rs_va: u64,
+    riid_va: u64,
+    pp_va: u64,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_va)
+    let .Some(dh) = resolve_device(st, this_va) else { return E_INVALIDARG }
+    if desc_va == 0 || !guest_range_ok(desc_va, 20) {
+        return E_INVALIDARG
+    }
+    let byte_stride = port_guest_mem.GuestMemSys.rd_u32(desc_va)
+    let num_args = port_guest_mem.GuestMemSys.rd_u32(desc_va + 4).to_u64()
+    let args_va = port_guest_mem.GuestMemSys.rd_u64(desc_va + 8)
+    let node_mask = port_guest_mem.GuestMemSys.rd_u32(desc_va + 16)
+    if num_args == 0 || num_args > 1024 || guest_array_ok(args_va, num_args, 16).is_none() {
+        return E_INVALIDARG
+    }
+    let raw_args: Vec<d3d12_extras.RawIndirectArgument> = Vec.with_capacity(num_args)
+    for i in 0u64..num_args {
+        let .Some(ea) = checked_elem_addr(args_va, i, 16) else { return E_INVALIDARG }
+        raw_args.push(d3d12_extras.RawIndirectArgument {
+            raw_type: port_guest_mem.GuestMemSys.rd_u32(ea)
+            words: [
+                port_guest_mem.GuestMemSys.rd_u32(ea + 4),
+                port_guest_mem.GuestMemSys.rd_u32(ea + 8),
+                port_guest_mem.GuestMemSys.rd_u32(ea + 12),
+            ]
+        })
+    }
+    let desc = match (try d3d12_extras.CommandSignatureDesc.from_raw(byte_stride, raw_args.view_of(), node_mask)) {
+        .Ok(d) => move d
+        .Err(e) => return e.to_hresult()
+    }
+    let rs_opt: Option<d3d12_pipeline.RootSigId> = if rs_va == 0 {
+        .None
+    } else {
+        let .Some(rid) = resolve_root_sig_id(st, rs_va) else { return E_INVALIDARG }
+        .Some(rid)
+    }
+    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let rem = check_device_alive_or_removed(be)
+    if rem != S_OK {
+        put_backend(mut st, move be)
+        return rem
+    }
+    let sig = match (try d3d12_extras.CommandSignature.create_with_store(be.psos, desc, rs_opt)) {
+        .Ok(s) => move s
+        .Err(e) => {
+            put_backend(mut st, move be)
+            return e.to_hresult()
+        }
+    }
+    put_backend(mut st, move be)
+    if pp_va == 0 {
+        return S_FALSE
+    }
+    com_finish_create(mut st, this_va, dh, .CommandSignature(move sig), riid_va, pp_va)
+}
+
+priv fn read_input_elements_guest(
+    il_ptr: u64,
+    il_count: u64,
+) -> Option<Vec<shader_types.InputElement>> needs { port_guest_mem.GuestMemSys } {
+    if il_count > MAX_INPUT_ELEMENTS || (il_count > 0 && guest_array_ok(il_ptr, il_count, INPUT_ELEMENT_DESC_SIZE).is_none()) {
+        return .None
+    }
+    let out: Vec<shader_types.InputElement> = Vec.with_capacity(il_count)
+    for i in 0u64..il_count {
+        let .Some(ea) = checked_elem_addr(il_ptr, i, INPUT_ELEMENT_DESC_SIZE) else { return .None }
+        let name_va = port_guest_mem.GuestMemSys.rd_u64(ea)
+        if name_va == 0 {
+            return .None
+        }
+        let sem = match (try win32_rt_base.read_cstr_u8_lossy(name_va, MAX_SEMANTIC_NAME_BYTES)) {
+            .Ok(s) => s
+            .Err(_) => return .None
+        }
+        out.push(shader_types.InputElement {
+            semantic_name: sem
+            semantic_index: port_guest_mem.GuestMemSys.rd_u32(ea + 8)
+            format: port_guest_mem.GuestMemSys.rd_u32(ea + 12)
+            input_slot: port_guest_mem.GuestMemSys.rd_u32(ea + 16)
+            aligned_byte_offset: port_guest_mem.GuestMemSys.rd_u32(ea + 20)
+            input_slot_class: port_guest_mem.GuestMemSys.rd_u32(ea + 24)
+            instance_data_step_rate: port_guest_mem.GuestMemSys.rd_u32(ea + 28)
+        })
+    }
+    .Some(move out)
+}
+
+priv fn stream_subobject_layout(ty: u32) -> Option<(u64, u64)> {
+    match ty {
+        0 => .Some((8, 8))
+        1 | 2 | 3 | 4 | 5 | 6 | 24 | 25 => .Some((8, 16))
+        7 => .Some((8, 32))
+        8 => .Some((4, 328))
+        9 | 13 | 14 | 16 | 18 | 20 => .Some((4, 4))
+        10 | 27 => .Some((4, 44))
+        11 => .Some((4, 52))
+        12 => .Some((8, 16))
+        15 => .Some((4, 36))
+        17 => .Some((4, 8))
+        19 => .Some((8, 16))
+        21 => .Some((4, 56))
+        22 => .Some((8, 24))
+        26 => .Some((4, 60))
+        28 => .Some((4, 40))
+        _ => .None
+    }
+}
+
+priv fn align_up_guest(v: u64, align: u64) -> Option<u64> {
+    (try port_bytes.align_up_u64(v, align)).ok()
+}
+
+/// `ID3D12Device2::CreatePipelineState` (slot 47).
+/// Parses the 8-byte-aligned `D3D12_PIPELINE_STATE_STREAM_DESC` subobject stream
+/// (subobject types `0..=28`) and delegates to `PipelineStore` compute or
+/// graphics PSO creation (honest `E_NOTIMPL` on AS/MS and view instancing > 1).
+pub fn device_create_pipeline_state(
+    mut st: D3d12ComState,
+    this_va: u64,
+    desc_va: u64,
+    riid_va: u64,
+    pp_va: u64,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_va)
+    let .Some(dh) = resolve_device(st, this_va) else { return E_INVALIDARG }
+    if desc_va == 0 || !guest_range_ok(desc_va, 16) {
+        return E_INVALIDARG
+    }
+    let size = port_guest_mem.GuestMemSys.rd_u64(desc_va)
+    let stream_va = port_guest_mem.GuestMemSys.rd_u64(desc_va + 8)
+    if stream_va == 0 || size == 0 || size > (1u64 << 20) || !guest_range_ok(stream_va, size) {
+        return E_INVALIDARG
+    }
+    let rs_va: u64 = 0
+    let vs: Option<d3d12_pipeline.ShaderSource> = .None
+    let ps: Option<d3d12_pipeline.ShaderSource> = .None
+    let ds: Option<d3d12_pipeline.ShaderSource> = .None
+    let hs: Option<d3d12_pipeline.ShaderSource> = .None
+    let gs: Option<d3d12_pipeline.ShaderSource> = .None
+    let cs: Option<d3d12_pipeline.ShaderSource> = .None
+    let has_mesh_or_amp = false
+    let has_view_instancing = false
+    let has_stream_output = false
+    let blend = d3d12_pipeline.BlendDesc.default()
+    let sample_mask: u32 = 0xFFFF_FFFF
+    let rasterizer = d3d12_pipeline.RasterizerDesc.default()
+    let depth_stencil = d3d12_pipeline.D3dDepthStencilDesc.default()
+    let input_elements: Vec<shader_types.InputElement> = []
+    let strip_cut_value: u32 = 0
+    let topology_type: u32 = 3u32 // D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+    let rtv_formats: Vec<u32> = []
+    let dsv_format: u32 = 0
+    let sample_count: u32 = 1u32
+
+    let off: u64 = 0
+    while off + 4 <= size {
+        let ty = port_guest_mem.GuestMemSys.rd_u32(stream_va + off)
+        let .Some((al, sz)) = stream_subobject_layout(ty) else { return E_INVALIDARG }
+        let .Some(i) = align_up_guest(off + 4, al) else { return E_INVALIDARG }
+        let .Some(end) = (try port_bytes.checked_add_u64(i, sz)).ok() else { return E_INVALIDARG }
+        if end > size {
+            return E_INVALIDARG
+        }
+        let q = stream_va + i
+        match ty {
+            0 => rs_va = port_guest_mem.GuestMemSys.rd_u64(q)
+            1 => match read_shader_bytecode_opt(q) {
+                .Ok(s) => vs = move s
+                .Err(hr) => return hr
+            }
+            2 => match read_shader_bytecode_opt(q) {
+                .Ok(s) => ps = move s
+                .Err(hr) => return hr
+            }
+            3 => match read_shader_bytecode_opt(q) {
+                .Ok(s) => ds = move s
+                .Err(hr) => return hr
+            }
+            4 => match read_shader_bytecode_opt(q) {
+                .Ok(s) => hs = move s
+                .Err(hr) => return hr
+            }
+            5 => match read_shader_bytecode_opt(q) {
+                .Ok(s) => gs = move s
+                .Err(hr) => return hr
+            }
+            6 => match read_shader_bytecode_opt(q) {
+                .Ok(s) => cs = move s
+                .Err(hr) => return hr
+            }
+            24 | 25 => {
+                if port_guest_mem.GuestMemSys.rd_u64(q) != 0 && port_guest_mem.GuestMemSys.rd_u64(q + 8) != 0 {
+                    has_mesh_or_amp = true
+                }
+            }
+            7 => has_stream_output = port_guest_mem.GuestMemSys.rd_u32(q + 8) != 0
+            8 => blend = read_blend_desc(q)
+            9 => sample_mask = port_guest_mem.GuestMemSys.rd_u32(q)
+            10 => rasterizer = read_rasterizer_desc(q)
+            27 => {
+                let r = read_rasterizer_desc(q)
+                r.depth_bias = std.f32.to_i32_sat(std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(q + 12)))
+                rasterizer = r
+            }
+            28 => {
+                let line_mode = port_guest_mem.GuestMemSys.rd_u32(q + 28)
+                rasterizer = d3d12_pipeline.RasterizerDesc {
+                    fill_mode: port_guest_mem.GuestMemSys.rd_u32(q)
+                    cull_mode: port_guest_mem.GuestMemSys.rd_u32(q + 4)
+                    front_counter_clockwise: port_guest_mem.GuestMemSys.rd_u32(q + 8).to_i32()
+                    depth_bias: std.f32.to_i32_sat(std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(q + 12)))
+                    depth_bias_clamp: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(q + 16))
+                    slope_scaled_depth_bias: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(q + 20))
+                    depth_clip_enable: port_guest_mem.GuestMemSys.rd_u32(q + 24).to_i32()
+                    multisample_enable: if line_mode == 2 || line_mode == 3 { 1i32 } else { 0i32 }
+                    antialiased_line_enable: if line_mode == 1 { 1i32 } else { 0i32 }
+                    forced_sample_count: port_guest_mem.GuestMemSys.rd_u32(q + 32)
+                    conservative_raster: port_guest_mem.GuestMemSys.rd_u32(q + 36)
+                }
+            }
+            11 | 21 => depth_stencil = read_depth_stencil_desc(q)
+            26 => {
+                depth_stencil = d3d12_pipeline.D3dDepthStencilDesc {
+                    depth_enable: port_guest_mem.GuestMemSys.rd_u32(q).to_i32()
+                    depth_write_mask: port_guest_mem.GuestMemSys.rd_u32(q + 4)
+                    depth_func: port_guest_mem.GuestMemSys.rd_u32(q + 8)
+                    stencil_enable: port_guest_mem.GuestMemSys.rd_u32(q + 12).to_i32()
+                    stencil_read_mask: port_guest_mem.GuestMemSys.rd_u8(q + 32)
+                    stencil_write_mask: port_guest_mem.GuestMemSys.rd_u8(q + 33)
+                    front_face: read_ds_op_desc(q + 16)
+                    back_face: read_ds_op_desc(q + 36)
+                }
+            }
+            12 => {
+                let il_ptr = port_guest_mem.GuestMemSys.rd_u64(q)
+                let il_count = port_guest_mem.GuestMemSys.rd_u32(q + 8).to_u64()
+                let .Some(elems) = read_input_elements_guest(il_ptr, il_count) else { return E_INVALIDARG }
+                input_elements = move elems
+            }
+            13 => strip_cut_value = port_guest_mem.GuestMemSys.rd_u32(q)
+            14 => topology_type = port_guest_mem.GuestMemSys.rd_u32(q)
+            15 => {
+                let n = port_guest_mem.GuestMemSys.rd_u32(q + 32).to_u64()
+                if n > 8 {
+                    return E_INVALIDARG
+                }
+                let fmts: Vec<u32> = Vec.with_capacity(n)
+                for k in 0u64..n {
+                    fmts.push(port_guest_mem.GuestMemSys.rd_u32(q + k * 4))
+                }
+                rtv_formats = move fmts
+            }
+            16 => dsv_format = port_guest_mem.GuestMemSys.rd_u32(q)
+            17 => {
+                let sc = port_guest_mem.GuestMemSys.rd_u32(q)
+                sample_count = if sc == 0 { 1u32 } else { sc }
+            }
+            22 => {
+                if port_guest_mem.GuestMemSys.rd_u32(q) > 1 {
+                    has_view_instancing = true
+                }
+            }
+            _ => {}
+        }
+        let .Some(next_off) = align_up_guest(end, 8) else { return E_INVALIDARG }
+        off = next_off
+    }
+
+    if move cs is .Some(cs_src) {
+        let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+        let rem = check_device_alive_or_removed(be)
+        if rem != S_OK {
+            put_backend(mut st, move be)
+            return rem
+        }
+        let rs_desc = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
+            .Ok(d) => move d
+            .Err(hr) => {
+                put_backend(mut st, move be)
+                return hr
+            }
+        }
+        let cid = match (try be.psos.create_compute_pso(d3d12_pipeline.ComputePipelineDesc {
+            shader: move cs_src
+            root_signature: move rs_desc
+        })) {
+            .Ok(id) => id
+            .Err(e) => {
+                put_backend(mut st, move be)
+                return e.to_hresult()
+            }
+        }
+        if pp_va == 0 {
+            let _ = be.psos.release_compute_pso(cid)
+            put_backend(mut st, move be)
+            return S_FALSE
+        }
+        put_backend(mut st, move be)
+        return com_finish_create(mut st, this_va, dh, .ComputePso(ComputePsoData { id: cid }), riid_va, pp_va)
+    }
+
+    if has_mesh_or_amp || has_view_instancing {
+        return E_NOTIMPL
+    }
+    let .Some(vs_src) = move vs else { return E_INVALIDARG }
+    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let rem = check_device_alive_or_removed(be)
+    if rem != S_OK {
+        put_backend(mut st, move be)
+        return rem
+    }
+    let rs_desc = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
+        .Ok(d) => move d
+        .Err(hr) => {
+            put_backend(mut st, move be)
+            return hr
+        }
+    }
+    let pso_desc = d3d12_pipeline.GraphicsPipelineDesc {
+        vs: move vs_src
+        ps: move ps
+        hs: move hs
+        ds: move ds
+        gs: move gs
+        has_stream_output
+        root_signature: move rs_desc
+        blend: move blend
+        sample_mask
+        rasterizer
+        depth_stencil
+        input_elements: move input_elements
+        rtv_formats: move rtv_formats
+        dsv_format
+        topology_type
+        strip_cut_value
+        sample_count
+    }
+    let gid = match (try be.psos.create_graphics_pso(pso_desc)) {
+        .Ok(id) => id
+        .Err(e) => {
+            put_backend(mut st, move be)
+            return e.to_hresult()
+        }
+    }
+    if pp_va == 0 {
+        let _ = be.psos.release_graphics_pso(gid)
+        put_backend(mut st, move be)
+        return S_FALSE
+    }
+    put_backend(mut st, move be)
+    com_finish_create(mut st, this_va, dh, .GraphicsPso(GraphicsPsoData { id: gid }), riid_va, pp_va)
+}
+
+/// Validate that a `D3D12_RESOURCE_DESC1` has an all-zero `SamplerFeedbackMipRegion`.
+priv fn check_resource_desc1_no_feedback(addr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, RESOURCE_DESC1_SIZE) {
+        return E_INVALIDARG
+    }
+    let fw = port_guest_mem.GuestMemSys.rd_u32(addr + 56)
+    let fh = port_guest_mem.GuestMemSys.rd_u32(addr + 60)
+    let fd = port_guest_mem.GuestMemSys.rd_u32(addr + 64)
+    if fw != 0 || fh != 0 || fd != 0 {
+        return E_NOTIMPL
+    }
+    S_OK
+}
+
+/// `ID3D12Device8::GetResourceAllocationInfo2` (slot 68, MSVC hidden-`RDX` sret).
+pub fn device_get_resource_allocation_info2(
+    mut st: D3d12ComState,
+    this_va: u64,
+    ret_va: u64,
+    _visible_mask: u32,
+    num_u32: u32,
+    descs1_va: u64,
+    infos1_va: u64,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let invalid = (d3d12_resources.ALLOCATION_INFO_INVALID_SIZE, 0u64)
+    if ret_va == 0 {
+        return 0
+    }
+    let n = num_u32.to_u64()
+    if resolve_device(st, this_va).is_none() {
+        let _ = write_alloc_info(ret_va, invalid.0, invalid.1)
+        return ret_va
+    }
+    if n == 0 {
+        let _ = write_alloc_info(ret_va, 0, 0)
+        return ret_va
+    }
+    if n > MAX_ALLOC_INFO_DESCS || guest_array_ok(descs1_va, n, RESOURCE_DESC1_SIZE).is_none() {
+        let _ = write_alloc_info(ret_va, invalid.0, invalid.1)
+        return ret_va
+    }
+    if infos1_va != 0 && guest_array_ok(infos1_va, n, d3d12_types.ALLOCATION_INFO1_SIZE).is_none() {
+        let _ = write_alloc_info(ret_va, invalid.0, invalid.1)
+        return ret_va
+    }
+    let descs: Vec<d3d12_types.ResourceDesc> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let .Some(da) = checked_elem_addr(descs1_va, i, RESOURCE_DESC1_SIZE) else {
+            let _ = write_alloc_info(ret_va, invalid.0, invalid.1)
+            return ret_va
+        }
+        if check_resource_desc1_no_feedback(da) != S_OK {
+            let _ = write_alloc_info(ret_va, invalid.0, invalid.1)
+            return ret_va
+        }
+        let .Some(d) = read_resource_desc(da) else {
+            let _ = write_alloc_info(ret_va, invalid.0, invalid.1)
+            return ret_va
+        }
+        descs.push(d)
+    }
+    let .Some(be) = take_backend(mut st) else {
+        let _ = write_alloc_info(ret_va, invalid.0, invalid.1)
+        return ret_va
+    }
+    let res = try be.dev.get_resource_allocation_info_batch(descs.view_of())
+    put_backend(mut st, move be)
+    match move res {
+        .Ok((total, per)) => {
+            if infos1_va != 0 {
+                for i in 0u64..per.len() {
+                    if checked_elem_addr(infos1_va, i, d3d12_types.ALLOCATION_INFO1_SIZE) is .Some(ia) {
+                        let _ = write_alloc_info1(ia, per[i])
+                    }
+                }
+            }
+            let _ = write_alloc_info(ret_va, total.size_in_bytes, total.alignment)
+        }
+        .Err(_) => {
+            let _ = write_alloc_info(ret_va, invalid.0, invalid.1)
+        }
+    }
+    ret_va
+}
+
 /// `ID3D12Device::SetStablePowerState` (slot 40).
 pub fn device_set_stable_power_state(
     st: D3d12ComState,
@@ -1517,22 +2008,39 @@ priv fn dispatch_device_slots(
             )
             0
         }
-        39 => device_not_impl_out(args.r9) // CreateQueryHeap
+        39 => device_create_query_heap(mut st, args.rcx, args.rdx, args.r8, args.r9).to_u64()
         40 => device_set_stable_power_state(st, args.rcx, args.u32(1)).to_u64()
-        41 => device_not_impl_out(args.arg(4)) // CreateCommandSignature
+        41 => device_create_command_signature(
+            mut st, args.rcx, args.rdx, args.r8, args.r9, args.arg(4),
+        ).to_u64()
         42 => E_NOTIMPL.to_u64()               // GetResourceTiling
         43 => device_get_adapter_luid(mut st, args.rcx, args.rdx)
         // Extended ID3D12Device1..10 slots (44..=78)
         44 => device_not_impl_out(args.r9)     // CreatePipelineLibrary
-        47 => device_not_impl_out(args.r9)     // CreatePipelineState
+        47 => device_create_pipeline_state(mut st, args.rcx, args.rdx, args.r8, args.r9).to_u64()
         48 => device_not_impl_out(args.r9)     // OpenExistingHeapFromAddress
         49 => device_not_impl_out(args.r9)     // OpenExistingHeapFromFileMapping
         51 => device_create_command_list1(
             mut st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.arg(4), args.arg(5),
         ).to_u64()
         52 => device_not_impl_out(args.r9)     // CreateProtectedResourceSession
-        53 => device_not_impl_out(args.arg(8)) // CreateCommittedResource1
-        54 => device_not_impl_out(args.arg(4)) // CreateHeap1
+        53 => {
+            if args.arg(6) != 0 {
+                device_not_impl_out(args.arg(8))
+            } else {
+                device_create_committed_resource(
+                    mut st, args.rcx, args.rdx, args.u32(2), args.r9,
+                    args.u32(4), args.arg(5), args.arg(7), args.arg(8),
+                ).to_u64()
+            }
+        }
+        54 => {
+            if args.r8 != 0 {
+                device_not_impl_out(args.arg(4))
+            } else {
+                device_create_heap(mut st, args.rcx, args.rdx, args.r9, args.arg(4)).to_u64()
+            }
+        }
         55 => device_not_impl_out(args.arg(6)) // CreateReservedResource1
         56 => device_get_resource_allocation_info1(
             mut st, args.rcx, args.rdx, args.u32(2), args.u32(3), args.arg(4), args.arg(5),
@@ -1549,17 +2057,46 @@ priv fn dispatch_device_slots(
         }
         66 => device_not_impl_out(args.arg(4)) // AddToStateObject
         67 => device_not_impl_out(args.r9)     // CreateProtectedResourceSession1
-        68 => {
-            // GetResourceAllocationInfo2 (hidden-RDX sret; ResourceDesc1 unported)
-            if args.rdx != 0 {
-                let _ = write_alloc_info(args.rdx, d3d12_resources.ALLOCATION_INFO_INVALID_SIZE, 0)
+        68 => device_get_resource_allocation_info2(
+            mut st, args.rcx, args.rdx, args.u32(2), args.u32(3), args.arg(4), args.arg(5),
+        )
+        69 => {
+            if args.arg(6) != 0 {
+                device_not_impl_out(args.arg(8))
+            } else {
+                let chk = check_resource_desc1_no_feedback(args.r9)
+                if chk != S_OK {
+                    zero_out_ptr(args.arg(8))
+                    chk.to_u64()
+                } else {
+                    device_create_committed_resource(
+                        mut st, args.rcx, args.rdx, args.u32(2), args.r9,
+                        args.u32(4), args.arg(5), args.arg(7), args.arg(8),
+                    ).to_u64()
+                }
             }
-            args.rdx
         }
-        69 => device_not_impl_out(args.arg(8))  // CreateCommittedResource2
-        70 => device_not_impl_out(args.arg(7))  // CreatePlacedResource1
+        70 => {
+            let chk = check_resource_desc1_no_feedback(args.r9)
+            if chk != S_OK {
+                zero_out_ptr(args.arg(7))
+                chk.to_u64()
+            } else {
+                device_create_placed_resource(
+                    mut st, args.rcx, args.rdx, args.r8, args.r9,
+                    args.u32(4), args.arg(5), args.arg(6), args.arg(7),
+                ).to_u64()
+            }
+        }
         73 => device_not_impl_out(args.r9)      // CreateShaderCacheSession
-        75 => device_not_impl_out(args.arg(4))  // CreateCommandQueue1
+        75 => {
+            if Guid.read_guest(args.r8).is_none() {
+                zero_out_ptr(args.arg(4))
+                E_INVALIDARG.to_u64()
+            } else {
+                device_create_command_queue(mut st, args.rcx, args.rdx, args.r9, args.arg(4)).to_u64()
+            }
+        }
         76 => device_not_impl_out(args.arg(10)) // CreateCommittedResource3
         77 => device_not_impl_out(args.arg(9))  // CreatePlacedResource2
         78 => device_not_impl_out(args.arg(8))  // CreateReservedResource2

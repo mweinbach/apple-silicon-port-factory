@@ -65,6 +65,173 @@ priv fn finish_void_cmd(mut st: D3d12ComState, h: ComHandle, res: Result<(), d3d
     }
 }
 
+priv fn finish_void_extras(mut st: D3d12ComState, h: ComHandle, res: Result<(), d3d12_extras.ExtrasError>) -> u64 {
+    match res {
+        .Ok(_) => 0
+        .Err(e) => {
+            let hr = e.to_hresult()
+            latch_cmdlist_error(mut st, h, hr)
+            if hr == E_NOTIMPL { E_NOTIMPL.to_u64() } else { 0 }
+        }
+    }
+}
+
+priv fn take_query_heap(
+    mut st: D3d12ComState,
+    va: u64,
+) -> Option<(ComHandle, d3d12_extras.QueryHeap)> needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(va) else { return .None }
+    let .Some(entry) = com_take_entry(mut st, h) else { return .None }
+    match move entry.payload {
+        .QueryHeap(qh) => {
+            entry.payload = .CommandSignature(d3d12_extras.CommandSignature {
+                byte_stride: 0
+                min_byte_stride: 0
+                node_mask: 0
+                terminal: .Draw
+                terminal_offset: 0
+                modifies_root_args: false
+                arguments: []
+            })
+            com_put_entry(mut st, h, move entry)
+            .Some((h, move qh))
+        }
+        other => {
+            entry.payload = move other
+            com_put_entry(mut st, h, move entry)
+            .None
+        }
+    }
+}
+
+priv fn put_query_heap(mut st: D3d12ComState, h: ComHandle, move qh: d3d12_extras.QueryHeap) {
+    if com_take_entry(mut st, h) is .Some(entry) {
+        entry.payload = .QueryHeap(move qh)
+        com_put_entry(mut st, h, move entry)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum QueryOp {
+    Begin
+    End
+}
+
+priv fn cmdlist_begin_or_end_query(
+    mut st: D3d12ComState,
+    this_va: u64,
+    heap_va: u64,
+    raw_ty: u32,
+    index: u32,
+    op: QueryOp,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return 0 }
+    let qtype = match (try d3d12_extras.QueryType.from_raw(raw_ty)) {
+        .Ok(t) => t
+        .Err(e) => return finish_void_extras(mut st, h, .Err(e))
+    }
+    let .Some((qh_h, qh)) = take_query_heap(mut st, heap_va) else {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return 0
+    }
+    let .Some(be) = take_backend(mut st) else {
+        put_query_heap(mut st, qh_h, move qh)
+        return 0
+    }
+    let res = match op {
+        .End => try qh.end_live(mut be.cmd, be.dev, cl.id, qtype, index)
+        .Begin => try qh.begin_live(mut be.cmd, be.dev, cl.id, qtype, index)
+    }
+    put_backend(mut st, move be)
+    put_query_heap(mut st, qh_h, move qh)
+    finish_void_extras(mut st, h, res)
+}
+
+priv fn cmdlist_resolve_query_data(
+    mut st: D3d12ComState,
+    this_va: u64,
+    heap_va: u64,
+    raw_ty: u32,
+    start_index: u32,
+    num_queries: u32,
+    dst_va: u64,
+    aligned_dst_offset: u64,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return 0 }
+    let qtype = match (try d3d12_extras.QueryType.from_raw(raw_ty)) {
+        .Ok(t) => t
+        .Err(e) => return finish_void_extras(mut st, h, .Err(e))
+    }
+    let .Some(dst_id) = resolve_resource_id(st, dst_va) else {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return 0
+    }
+    let .Some((qh_h, qh)) = take_query_heap(mut st, heap_va) else {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return 0
+    }
+    let .Some(be) = take_backend(mut st) else {
+        put_query_heap(mut st, qh_h, move qh)
+        return 0
+    }
+    let res = try qh.resolve_live(
+        mut be.cmd, be.dev, cl.id, qtype, start_index, num_queries, dst_id, aligned_dst_offset,
+    )
+    put_backend(mut st, move be)
+    put_query_heap(mut st, qh_h, move qh)
+    finish_void_extras(mut st, h, res)
+}
+
+priv fn cmdlist_execute_indirect(
+    mut st: D3d12ComState,
+    this_va: u64,
+    sig_va: u64,
+    max_count: u32,
+    arg_va: u64,
+    arg_offset: u64,
+    cnt_va: u64,
+    cnt_offset: u64,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return 0 }
+    let .Some(arg_id) = resolve_resource_id(st, arg_va) else {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return 0
+    }
+    let cnt_opt: Option<d3d12_extras.IndirectCountBuffer> = if cnt_va == 0 {
+        .None
+    } else {
+        let .Some(cid) = resolve_resource_id(st, cnt_va) else {
+            latch_cmdlist_error(mut st, h, E_INVALIDARG)
+            return 0
+        }
+        .Some(d3d12_extras.IndirectCountBuffer { resource: cid, byte_offset: cnt_offset })
+    }
+    let .Some(sig_h) = st.resolve_handle(sig_va) else {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return 0
+    }
+    let .Some(sig_entry) = com_take_entry(mut st, sig_h) else {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return 0
+    }
+    let .Some(be) = take_backend(mut st) else {
+        com_put_entry(mut st, sig_h, move sig_entry)
+        return 0
+    }
+    let res: Result<(), d3d12_extras.ExtrasError> = match sig_entry.payload {
+        .CommandSignature(sig) => match (try d3d12_extras.execute_indirect(
+            mut be.cmd, be.dev, be.psos, cl.id, sig, max_count, arg_id, arg_offset, cnt_opt,
+        )) {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err(e)
+        }
+        _ => .Err(.InvalidArg { message: "object is not an ID3D12CommandSignature" })
+    }
+    put_backend(mut st, move be)
+    com_put_entry(mut st, sig_h, move sig_entry)
+    finish_void_extras(mut st, h, res)
+}
+
 priv fn record_deferred_not_impl(mut st: D3d12ComState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     if lookup_cmdlist(st, this_va) is .Some((h, _cl)) {
         latch_cmdlist_error(mut st, h, E_NOTIMPL)
@@ -834,36 +1001,16 @@ priv fn dispatch_cmdlist_slots(
             finish_void_cmd(mut st, h, res)
         }
         51 => 0 // DiscardResource (safe no-op)
-        52 => {
-            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return E_NOTIMPL.to_u64() }
-            let .Some(be) = take_backend(mut st) else { return E_NOTIMPL.to_u64() }
-            let res = try be.cmd.begin_query(cl.id)
-            put_backend(mut st, move be)
-            finish_void_cmd(mut st, h, res)
-        }
-        53 => {
-            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return E_NOTIMPL.to_u64() }
-            let .Some(be) = take_backend(mut st) else { return E_NOTIMPL.to_u64() }
-            let res = try be.cmd.end_query(cl.id)
-            put_backend(mut st, move be)
-            finish_void_cmd(mut st, h, res)
-        }
-        54 => {
-            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return E_NOTIMPL.to_u64() }
-            let .Some(be) = take_backend(mut st) else { return E_NOTIMPL.to_u64() }
-            let res = try be.cmd.resolve_query_data(cl.id)
-            put_backend(mut st, move be)
-            finish_void_cmd(mut st, h, res)
-        }
+        52 => cmdlist_begin_or_end_query(mut st, args.rcx, args.rdx, args.u32(2), args.u32(3), .Begin)
+        53 => cmdlist_begin_or_end_query(mut st, args.rcx, args.rdx, args.u32(2), args.u32(3), .End)
+        54 => cmdlist_resolve_query_data(
+            mut st, args.rcx, args.rdx, args.u32(2), args.u32(3), args.u32(4), args.arg(5), args.arg(6),
+        )
         55 => record_deferred_not_impl(mut st, args.rcx) // SetPredication
         56 | 57 | 58 => 0 // SetMarker, BeginEvent, EndEvent
-        59 => {
-            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return E_NOTIMPL.to_u64() }
-            let .Some(be) = take_backend(mut st) else { return E_NOTIMPL.to_u64() }
-            let res = try be.cmd.execute_indirect(cl.id)
-            put_backend(mut st, move be)
-            finish_void_cmd(mut st, h, res)
-        }
+        59 => cmdlist_execute_indirect(
+            mut st, args.rcx, args.rdx, args.u32(2), args.r9, args.arg(4), args.arg(5), args.arg(6),
+        )
         // Extended ID3D12GraphicsCommandList1..7 deferred slots (60..=80)
         72 => {
             let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return E_NOTIMPL.to_u64() }

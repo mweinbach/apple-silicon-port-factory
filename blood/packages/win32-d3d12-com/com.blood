@@ -67,6 +67,8 @@ pub const FENCE_CORE_VTABLE_LEN: u64 = 11
 pub const FENCE_VTABLE_LEN: u64 = 12
 pub const PSO_VTABLE_LEN: u64 = 9
 pub const ROOT_SIG_VTABLE_LEN: u64 = 8
+pub const QUERY_HEAP_VTABLE_LEN: u64 = 8
+pub const COMMAND_SIG_VTABLE_LEN: u64 = 8
 pub const BLOB_VTABLE_LEN: u64 = 5
 pub const ROOT_SIG_DESER_VTABLE_LEN: u64 = 4
 pub const VERSIONED_ROOT_SIG_DESER_VTABLE_LEN: u64 = 5
@@ -86,7 +88,9 @@ pub const METHOD_ROOT_SIG_BASE: u64 = METHOD_PSO_BASE + PSO_VTABLE_LEN
 pub const METHOD_BLOB_BASE: u64 = METHOD_ROOT_SIG_BASE + ROOT_SIG_VTABLE_LEN
 pub const METHOD_ROOT_SIG_DESER_BASE: u64 = METHOD_BLOB_BASE + BLOB_VTABLE_LEN
 pub const METHOD_VERSIONED_ROOT_SIG_DESER_BASE: u64 = METHOD_ROOT_SIG_DESER_BASE + ROOT_SIG_DESER_VTABLE_LEN
-pub const TOTAL_METHOD_COUNT: u64 = METHOD_VERSIONED_ROOT_SIG_DESER_BASE + VERSIONED_ROOT_SIG_DESER_VTABLE_LEN
+pub const METHOD_QUERY_HEAP_BASE: u64 = METHOD_VERSIONED_ROOT_SIG_DESER_BASE + VERSIONED_ROOT_SIG_DESER_VTABLE_LEN
+pub const METHOD_COMMAND_SIG_BASE: u64 = METHOD_QUERY_HEAP_BASE + QUERY_HEAP_VTABLE_LEN
+pub const TOTAL_METHOD_COUNT: u64 = METHOD_COMMAND_SIG_BASE + COMMAND_SIG_VTABLE_LEN
 
 /// Exclusive upper bound of the default dispatch range.
 pub const DISPATCH_END: u64 = DISPATCH_BASE + (TOTAL_METHOD_COUNT * DISPATCH_STRIDE)
@@ -138,6 +142,8 @@ pub enum ComKind {
     GraphicsPso
     ComputePso
     RootSig
+    QueryHeap
+    CommandSignature
     Blob
     RootSigDeserializer
     VersionedRootSigDeserializer
@@ -156,6 +162,8 @@ pub fn ComKind.vtable_len(kind: ComKind) -> u64 {
         .Fence => FENCE_VTABLE_LEN
         .GraphicsPso | .ComputePso => PSO_VTABLE_LEN
         .RootSig => ROOT_SIG_VTABLE_LEN
+        .QueryHeap => QUERY_HEAP_VTABLE_LEN
+        .CommandSignature => COMMAND_SIG_VTABLE_LEN
         .Blob => BLOB_VTABLE_LEN
         .RootSigDeserializer => ROOT_SIG_DESER_VTABLE_LEN
         .VersionedRootSigDeserializer => VERSIONED_ROOT_SIG_DESER_VTABLE_LEN
@@ -175,6 +183,8 @@ pub fn ComKind.method_base(kind: ComKind) -> u64 {
         .Fence => METHOD_FENCE_BASE
         .GraphicsPso | .ComputePso => METHOD_PSO_BASE
         .RootSig => METHOD_ROOT_SIG_BASE
+        .QueryHeap => METHOD_QUERY_HEAP_BASE
+        .CommandSignature => METHOD_COMMAND_SIG_BASE
         .Blob => METHOD_BLOB_BASE
         .RootSigDeserializer => METHOD_ROOT_SIG_DESER_BASE
         .VersionedRootSigDeserializer => METHOD_VERSIONED_ROOT_SIG_DESER_BASE
@@ -199,7 +209,9 @@ pub fn ComKind.is_pageable(kind: ComKind) -> bool {
             | .DescHeap
             | .Fence
             | .GraphicsPso
-            | .ComputePso => true
+            | .ComputePso
+            | .QueryHeap
+            | .CommandSignature => true
         _ => false
     }
 }
@@ -278,6 +290,16 @@ pub fn ComKind.supports_iid(kind: ComKind, iid: Guid) -> bool {
             Guid.eq(iid, iid_id3d12_object())
                 || Guid.eq(iid, iid_id3d12_device_child())
                 || Guid.eq(iid, iid_id3d12_root_signature())
+        .QueryHeap =>
+            Guid.eq(iid, iid_id3d12_object())
+                || Guid.eq(iid, iid_id3d12_device_child())
+                || Guid.eq(iid, iid_id3d12_pageable())
+                || Guid.eq(iid, iid_id3d12_query_heap())
+        .CommandSignature =>
+            Guid.eq(iid, iid_id3d12_object())
+                || Guid.eq(iid, iid_id3d12_device_child())
+                || Guid.eq(iid, iid_id3d12_pageable())
+                || Guid.eq(iid, iid_id3d12_command_signature())
         .Blob =>
             Guid.eq(iid, iid_id3d10_blob())
         .RootSigDeserializer =>
@@ -422,6 +444,8 @@ pub enum ComPayload {
     GraphicsPso(GraphicsPsoData)
     ComputePso(ComputePsoData)
     RootSig(RootSigData)
+    QueryHeap(d3d12_extras.QueryHeap)
+    CommandSignature(d3d12_extras.CommandSignature)
     Blob(BlobData)
     RootSigDeserializer(RootSigDeserData)
     VersionedRootSigDeserializer(VersionedRootSigDeserData)
@@ -440,6 +464,8 @@ pub fn ComPayload.kind(p: ComPayload) -> ComKind {
         .GraphicsPso(_) => .GraphicsPso
         .ComputePso(_) => .ComputePso
         .RootSig(_) => .RootSig
+        .QueryHeap(_) => .QueryHeap
+        .CommandSignature(_) => .CommandSignature
         .Blob(_) => .Blob
         .RootSigDeserializer(_) => .RootSigDeserializer
         .VersionedRootSigDeserializer(_) => .VersionedRootSigDeserializer
@@ -464,7 +490,7 @@ pub struct ComSlot {
 }
 
 /// Guest VAs of the shared COM vtables inside `D3d12ComState.vtbl_page`.
-/// Omits `Copy` (`13 * 8 = 104 > 64` bytes).
+/// Omits `Copy` (`15 * 8 = 120 > 64` bytes).
 @derive(Default, Eq, Show)
 pub struct VtableAddresses {
     pub device: u64 = 0
@@ -477,6 +503,8 @@ pub struct VtableAddresses {
     pub fence: u64 = 0
     pub pso: u64 = 0
     pub root_sig: u64 = 0
+    pub query_heap: u64 = 0
+    pub command_sig: u64 = 0
     pub blob: u64 = 0
     pub root_sig_deser: u64 = 0
     pub versioned_root_sig_deser: u64 = 0
@@ -494,6 +522,8 @@ pub fn VtableAddresses.for_kind(v: VtableAddresses, kind: ComKind) -> u64 {
         .Fence => v.fence
         .GraphicsPso | .ComputePso => v.pso
         .RootSig => v.root_sig
+        .QueryHeap => v.query_heap
+        .CommandSignature => v.command_sig
         .Blob => v.blob
         .RootSigDeserializer => v.root_sig_deser
         .VersionedRootSigDeserializer => v.versioned_root_sig_deser
@@ -586,6 +616,8 @@ priv fn alloc_vtable_page(dispatch_base: u64) -> (ArenaChunk, VtableAddresses, b
         + FENCE_VTABLE_LEN
         + PSO_VTABLE_LEN
         + ROOT_SIG_VTABLE_LEN
+        + QUERY_HEAP_VTABLE_LEN
+        + COMMAND_SIG_VTABLE_LEN
         + BLOB_VTABLE_LEN
         + ROOT_SIG_DESER_VTABLE_LEN
         + VERSIONED_ROOT_SIG_DESER_VTABLE_LEN
@@ -649,6 +681,14 @@ priv fn alloc_vtable_page(dispatch_base: u64) -> (ArenaChunk, VtableAddresses, b
     write_vtable_slots(versioned_root_sig_deser, dispatch_base, METHOD_VERSIONED_ROOT_SIG_DESER_BASE, VERSIONED_ROOT_SIG_DESER_VTABLE_LEN)
     off += VERSIONED_ROOT_SIG_DESER_VTABLE_LEN * 8
 
+    let query_heap = base + off
+    write_vtable_slots(query_heap, dispatch_base, METHOD_QUERY_HEAP_BASE, QUERY_HEAP_VTABLE_LEN)
+    off += QUERY_HEAP_VTABLE_LEN * 8
+
+    let command_sig = base + off
+    write_vtable_slots(command_sig, dispatch_base, METHOD_COMMAND_SIG_BASE, COMMAND_SIG_VTABLE_LEN)
+    off += COMMAND_SIG_VTABLE_LEN * 8
+
     let sealed = match (try port_guest_mem.vm_protect(base, alloc_len, port_guest_mem.PROT_READ)) {
         .Ok(_) => true
         .Err(_) => false
@@ -665,6 +705,8 @@ priv fn alloc_vtable_page(dispatch_base: u64) -> (ArenaChunk, VtableAddresses, b
         fence
         pso
         root_sig
+        query_heap
+        command_sig
         blob
         root_sig_deser
         versioned_root_sig_deser
@@ -1133,6 +1175,13 @@ priv fn com_finalize_payload(
                 put_backend(mut st, move be)
             }
         }
+        .QueryHeap(qh) => {
+            if take_backend(mut st) is .Some(be) {
+                qh.destroy(mut be.dev)
+                put_backend(mut st, move be)
+            }
+        }
+        .CommandSignature(_) => {}
         .Blob(b) => free_arena_chunk(b.chunk)
         .RootSigDeserializer(d) => free_arena_chunk(d.v10.chunk)
         .VersionedRootSigDeserializer(d) => {
@@ -1566,14 +1615,25 @@ pub fn D3d12ComState.destroy(
     }
     st.destroyed = true
 
-    if take_backend(mut st) is .Some(be) {
-        destroy_backend(move be)
-    }
-
     let taken_slots = std.mem.replace(mut st.slots, [])
-    for slot in move taken_slots {
-        if slot.entry is .Some(entry) {
-            free_payload_guest_chunks(entry.payload)
+    let be_opt = take_backend(mut st)
+    if move be_opt is .Some(be) {
+        be.cmd.destroy()
+        be.psos.destroy()
+        for slot in mut taken_slots {
+            if std.mem.replace(mut slot.entry, .None) is .Some(entry) {
+                match move entry.payload {
+                    .QueryHeap(qh) => qh.destroy(mut be.dev)
+                    other => free_payload_guest_chunks(other)
+                }
+            }
+        }
+        be.dev.destroy()
+    } else {
+        for slot in move taken_slots {
+            if slot.entry is .Some(entry) {
+                free_payload_guest_chunks(entry.payload)
+            }
         }
     }
     let empty_free: Vec<u32> = []
