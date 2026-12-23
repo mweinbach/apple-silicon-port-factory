@@ -229,6 +229,36 @@ priv fn try_patch_slot_link(
     cache.links_patched += 1u64
 }
 
+priv fn is_host_xfer_link(kind: LinkKind) -> bool {
+    kind == .DirectBranch || kind == .CondTaken || kind == .Call
+}
+
+priv fn block_needs_host_call_interp(block: CompiledBlock, is_host_target: u64 -> bool) -> bool {
+    block.exit_reason == .Call
+        && (block.branch_target == 0u64 || is_host_target(block.branch_target))
+}
+
+priv fn unpatch_slot_link(
+    mut cache: JitCache,
+    src_slot: u64,
+    link_idx: u64,
+) needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    let link = cache.slots[src_slot].block.links[link_idx]
+    if link.patched_host_addr == 0u64 {
+        return
+    }
+    let byte_off = link.word_offset.to_u64() * 4u64
+    let hbytes = cache.slots[src_slot].block.host_bytes.to_u64()
+    let haddr = cache.slots[src_slot].block.host_addr
+    if hbytes < 4u64 || byte_off > hbytes - 4u64 || haddr > std.u64.MAX - byte_off {
+        fail .InvalidLinkIndex
+    }
+    let patch_addr = haddr + byte_off
+    write_patch_word(patch_addr, A64_NOP)?
+    cache.slots[src_slot].block.links[link_idx].patched_host_addr = 0u64
+    cache.links_unpatched += 1u64
+}
+
 priv fn unpatch_links_to_rip(
     mut cache: JitCache,
     target_rip: u64,
@@ -242,16 +272,7 @@ priv fn unpatch_links_to_rip(
             while j < nl {
                 let link = cache.slots[i].block.links[j]
                 if link.target_rip == target_rip && link.patched_host_addr != 0u64 {
-                    let byte_off = link.word_offset.to_u64() * 4u64
-                    let hbytes = cache.slots[i].block.host_bytes.to_u64()
-                    let haddr = cache.slots[i].block.host_addr
-                    if hbytes < 4u64 || byte_off > hbytes - 4u64 || haddr > std.u64.MAX - byte_off {
-                        fail .InvalidLinkIndex
-                    }
-                    let patch_addr = haddr + byte_off
-                    write_patch_word(patch_addr, A64_NOP)?
-                    cache.slots[i].block.links[j].patched_host_addr = 0u64
-                    cache.links_unpatched += 1u64
+                    unpatch_slot_link(mut cache, i, j)?
                 }
                 j += 1u64
             }
@@ -260,25 +281,102 @@ priv fn unpatch_links_to_rip(
     }
 }
 
-priv fn chain_slot_edges(
+/// Evict any pre-cached block ending in an indirect `call` (or `call 0`) or a
+/// static `call` matching `is_host_target`, and unpatch all direct-branch links
+/// that would bypass host-target interception (any incoming link targeting an
+/// evicted `.Call` block, plus any `DirectBranch`/`CondTaken`/`Call` link whose
+/// target itself matches `is_host_target`). Unpatching completes before eviction
+/// so a failed W^X write cannot leave a dangling branch into a dropped block.
+priv fn prepare_cache_for_host_targets(
+    mut cache: JitCache,
+    is_host_target: u64 -> bool,
+) needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if cache.live_count == 0u64 {
+        return
+    }
+    let n = cache.slots.len()
+    let blocked_slots: Vec<u64> = []
+    let blocked_rips: Set<u64> = Set.new()
+    let i: u64 = 0u64
+    while i < n {
+        if cache.slots[i].live && block_needs_host_call_interp(cache.slots[i].block, is_host_target) {
+            blocked_slots.push(i)
+            let _ = blocked_rips.insert(cache.slots[i].block.entry_rip)
+        }
+        i += 1u64
+    }
+
+    let has_blocked = !blocked_slots.is_empty()
+    let s: u64 = 0u64
+    while s < n {
+        if cache.slots[s].live && cache.slots[s].block.is_emitted() {
+            let erip = cache.slots[s].block.entry_rip
+            if !(has_blocked && blocked_rips.contains(erip)) {
+                let nl = cache.slots[s].block.links.len()
+                let j: u64 = 0u64
+                while j < nl {
+                    let link = cache.slots[s].block.links[j]
+                    if link.patched_host_addr != 0u64 {
+                        let drop_link = (has_blocked && blocked_rips.contains(link.target_rip))
+                            || (is_host_xfer_link(link.kind) && is_host_target(link.target_rip))
+                        if drop_link {
+                            unpatch_slot_link(mut cache, s, j)?
+                        }
+                    }
+                    j += 1u64
+                }
+            }
+        }
+        s += 1u64
+    }
+
+    if !has_blocked {
+        return
+    }
+    let removed = blocked_slots.len()
+    for slot_idx in blocked_slots {
+        let erip = cache.slots[slot_idx].block.entry_rip
+        let _ = cache.index.remove(erip)
+        cache.slots[slot_idx] = CacheSlot { live: false, block: empty_block() }
+        cache.free_slots.push(slot_idx)
+    }
+    cache.live_count -= removed
+    cache.invalidations += removed
+}
+
+priv fn chain_slot_edges_with(
     mut cache: JitCache,
     slot_idx: u64,
+    allow_host_targets: bool,
+    is_host_target: u64 -> bool,
 ) needs { port_guest_mem.GuestMemSys } fails { JitError } {
     if !cache.enable_chaining || !cache.slots[slot_idx].live || !cache.slots[slot_idx].block.is_emitted() {
         return
     }
+    let self_blocks_chain = allow_host_targets
+        && block_needs_host_call_interp(cache.slots[slot_idx].block, is_host_target)
+    if self_blocks_chain {
+        return
+    }
     let entry_rip = cache.slots[slot_idx].block.entry_rip
     let chain_addr = cache.slots[slot_idx].block.chain_entry_addr()
+    let self_is_host_entry = allow_host_targets && is_host_target(entry_rip)
 
     // 1. Patch outgoing links of `slot_idx` whose target is already cached (including self).
     let nl = cache.slots[slot_idx].block.links.len()
     let j: u64 = 0u64
     while j < nl {
-        let target_rip = cache.slots[slot_idx].block.links[j].target_rip
+        let link = cache.slots[slot_idx].block.links[j]
+        let target_rip = link.target_rip
         if (try cache.index.get(target_rip)) is .Ok(dst_slot) {
             if dst_slot < cache.slots.len() && cache.slots[dst_slot].live {
-                let dst_chain = cache.slots[dst_slot].block.chain_entry_addr()
-                try_patch_slot_link(mut cache, slot_idx, j, dst_chain)?
+                let blocked = allow_host_targets
+                    && (block_needs_host_call_interp(cache.slots[dst_slot].block, is_host_target)
+                        || (is_host_xfer_link(link.kind) && is_host_target(target_rip)))
+                if !blocked {
+                    let dst_chain = cache.slots[dst_slot].block.chain_entry_addr()
+                    try_patch_slot_link(mut cache, slot_idx, j, dst_chain)?
+                }
             }
         }
         j += 1u64
@@ -292,7 +390,10 @@ priv fn chain_slot_edges(
             let m = cache.slots[i].block.links.len()
             let k: u64 = 0u64
             while k < m {
-                if cache.slots[i].block.links[k].target_rip == entry_rip {
+                let link = cache.slots[i].block.links[k]
+                if link.target_rip == entry_rip
+                    && !(self_is_host_entry && is_host_xfer_link(link.kind))
+                {
                     try_patch_slot_link(mut cache, i, k, chain_addr)?
                 }
                 k += 1u64
@@ -302,12 +403,11 @@ priv fn chain_slot_edges(
     }
 }
 
-/// Insert `block` into `cache`, replacing any prior block at `block.entry_rip`
-/// (unpatching stale incoming links first) and chaining outgoing/incoming direct
-/// edges when `cache.enable_chaining` is `true` and `block.is_emitted()`.
-pub fn JitCache.insert(
+priv fn insert_with(
     mut cache: JitCache,
     move block: CompiledBlock,
+    allow_host_targets: bool,
+    is_host_target: u64 -> bool,
 ) needs { port_guest_mem.GuestMemSys } fails { JitError } {
     let entry_rip = block.entry_rip
     if cache.index.remove(entry_rip) is .Some(old_idx) {
@@ -330,7 +430,17 @@ pub fn JitCache.insert(
     cache.index.insert(entry_rip, slot_idx)
     cache.live_count += 1u64
     cache.inserts += 1u64
-    chain_slot_edges(mut cache, slot_idx)?
+    chain_slot_edges_with(mut cache, slot_idx, allow_host_targets, is_host_target)?
+}
+
+/// Insert `block` into `cache`, replacing any prior block at `block.entry_rip`
+/// (unpatching stale incoming links first) and chaining outgoing/incoming direct
+/// edges when `cache.enable_chaining` is `true` and `block.is_emitted()`.
+pub fn JitCache.insert(
+    mut cache: JitCache,
+    move block: CompiledBlock,
+) needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    insert_with(mut cache, move block, false) { _ => false }?
 }
 
 priv fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
@@ -561,6 +671,19 @@ priv fn is_indirect_call(ins: x86_ir.DecodedInsn) -> bool {
     op0.kind != .NearBranch && op0.kind != .Imm
 }
 
+priv fn is_direct_host_call(ins: x86_ir.DecodedInsn, is_host_target: u64 -> bool) -> bool {
+    if ins.mnemonic != .Call || ins.op_count != 1u8 {
+        return false
+    }
+    let op0 = ins.op(0u8)
+    (op0.kind == .NearBranch || op0.kind == .Imm)
+        && (op0.imm == 0u64 || is_host_target(op0.imm))
+}
+
+priv fn needs_host_call_interp(ins: x86_ir.DecodedInsn, is_host_target: u64 -> bool) -> bool {
+    is_indirect_call(ins) || is_direct_host_call(ins, is_host_target)
+}
+
 priv fn step_interp_insn(
     mut cpu: x86_cpu.Cpu,
     ins: x86_ir.DecodedInsn,
@@ -662,6 +785,10 @@ priv fn run_jit_loop_impl(
         eff_opts.max_insns = cfg.max_block_insns
     }
 
+    if allow_host_targets {
+        prepare_cache_for_host_targets(mut cache, is_host_target)?
+    }
+
     let ps = port_guest_mem.page_size()
     let buf_len = if ps < x86_cpu.CPU_SIZE_BYTES { x86_cpu.CPU_SIZE_BYTES } else { ps }
     let cpu_buf = try {
@@ -692,19 +819,12 @@ priv fn run_jit_loop_impl(
         // Look up or compile block at `rip`.
         let host_addr: u64 = 0u64
         let blk_insns: u32 = 0u32
-        let blk_static_host_call = false
-        let blk_indirect_call = false
+        let blk_host_call = false
         let found = false
         if cache.lookup(rip) is .Some(blk) {
             host_addr = blk.host_addr
             blk_insns = blk.insn_count
-            blk_static_host_call = allow_host_targets
-                && blk.exit_reason == .Call
-                && blk.branch_target != 0u64
-                && is_host_target(blk.branch_target)
-            blk_indirect_call = allow_host_targets
-                && blk.exit_reason == .Call
-                && blk.branch_target == 0u64
+            blk_host_call = allow_host_targets && block_needs_host_call_interp(blk, is_host_target)
             found = true
         }
         if !found {
@@ -713,22 +833,24 @@ priv fn run_jit_loop_impl(
                 let n = insns.len()
                 if n == 0u64 {
                     .Bailout { at_rip: rip, reason: .ByteLimitExceeded }
-                } else if n == 1u64 && is_indirect_call(insns[0u64]) {
-                    // Step indirect `call` directly via `x86_interp.step_with` without
-                    // caching it (so predecessor blocks cannot chain into it). That
-                    // checks `is_host_target` before pushing `return_rip`, leaving
-                    // `[RSP - 8 .. RSP)` untouched (and guard-page safe) on host calls.
-                    let stop = step_interp_insn(mut cpu, insns[0u64], ctx, is_host_target)?
-                    steps += 1u64
-                    interp_insns += 1u64
-                    if stop != .Step {
-                        return JitRunResult { stop, steps, blocks_entered, jit_insns, interp_insns, bailouts }
-                    }
-                    continue
                 } else {
-                    // Keep all instructions before a trailing indirect `call` compiled
-                    // and chainable in JIT, stopping right at the indirect `call`.
-                    let compile_n = if is_indirect_call(insns[n - 1u64]) { n - 1u64 } else { n }
+                    // Stop before any indirect `call` (or `call 0`) or static `call`
+                    // targeting a host hook so it is stepped via `x86_interp.step_with`
+                    // without caching it (preventing predecessors from chaining into it
+                    // and touching `[RSP - 8 .. RSP)` before `is_host_target` runs).
+                    let compile_n: u64 = 0u64
+                    while compile_n < n && !needs_host_call_interp(insns[compile_n], is_host_target) {
+                        compile_n += 1u64
+                    }
+                    if compile_n == 0u64 {
+                        let stop = step_interp_insn(mut cpu, insns[0u64], ctx, is_host_target)?
+                        steps += 1u64
+                        interp_insns += 1u64
+                        if stop != .Step {
+                            return JitRunResult { stop, steps, blocks_entered, jit_insns, interp_insns, bailouts }
+                        }
+                        continue
+                    }
                     let co = compile_block_outcome(insns.view_of()[0u64..compile_n], eff_opts)?
                     match move co {
                         .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
@@ -762,27 +884,22 @@ priv fn run_jit_loop_impl(
                 .Compiled(blk) => {
                     host_addr = blk.host_addr
                     blk_insns = blk.insn_count
-                    blk_static_host_call = allow_host_targets
-                        && blk.exit_reason == .Call
-                        && blk.branch_target != 0u64
-                        && is_host_target(blk.branch_target)
-                    blk_indirect_call = allow_host_targets
-                        && blk.exit_reason == .Call
-                        && blk.branch_target == 0u64
-                    cache.insert(move blk)?
+                    blk_host_call = allow_host_targets && block_needs_host_call_interp(blk, is_host_target)
+                    if !blk_host_call {
+                        insert_with(mut cache, move blk, allow_host_targets, is_host_target)?
+                    }
                 }
             }
         }
 
-        // If fewer steps remain than this block's full length, a direct `call`
-        // targets a host hook, or a pre-cached block ends in an indirect `call`
-        // while host interception is active, step cleanly with `x86_interp` for
-        // instruction-exact parity without pushing `return_rip` below `RSP`.
+        // If fewer steps remain than this block's full length, or a cached block
+        // ends in a direct host `call` or indirect `call` while host interception
+        // is active, step cleanly with `x86_interp` for instruction-exact parity
+        // without pushing `return_rip` below `RSP`.
         if host_addr == 0u64
             || blk_insns == 0u32
             || remaining < blk_insns.to_u64()
-            || blk_static_host_call
-            || blk_indirect_call
+            || blk_host_call
         {
             let stop = step_interp_one(mut cpu, ctx, mut decode_cache, is_host_target)?
             steps += 1u64

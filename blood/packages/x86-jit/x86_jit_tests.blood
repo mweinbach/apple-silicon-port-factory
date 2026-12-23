@@ -1640,3 +1640,327 @@ test "audit 228 movaps align16 cmovcc eager load rmw fault atomicity and cache f
         assert jc.free_slots.contains(0u64)
     }
 }
+
+priv fn link0_patch_addr(cache: JitCache, entry_rip: u64) -> (u64, u64) {
+    if cache.peek(entry_rip) is .Some(blk) {
+        if !blk.links.is_empty() {
+            let link = blk.links[0u64]
+            return (blk.host_addr + link.word_offset.to_u64() * 4u64, link.patched_host_addr)
+        }
+    }
+    (0u64, 0u64)
+}
+
+test "direct chaining never bypasses static host call or touches below rsp" {
+    provide { port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let before_tls = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(64u64 * 1024u64)?
+        defer {
+            let _ = try arena.close()
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            assert_tls_eq(before_tls)
+        }
+
+        let sentinel: u64 = 0x5A5A_5A5A_5A5A_5A5Au64
+        let ctx = x86_interp.InterpCtx.default()
+        let cfg = JitRunConfig.default()
+        let dc = x86_exec.DecodeCache.new()
+        let jc = JitCache.new()
+        let rsp_top = stack_pg + stack_len - 0x40u64
+        let host_va = code_pg + 0x300u64
+
+        // Case 1: `A1` (`add rcx, 1; jmp B1`) -> `B1` (`call host_va; ret`).
+        let a1 = code_pg
+        let b1 = code_pg + 0x20u64
+        let a1_bytes: Vec<u8> = [0x48u8, 0x83u8, 0xC1u8, 0x01u8, 0xE9u8]
+        push_u32_le(mut a1_bytes, (b1 - (a1 + 9u64)).to_u32())
+        port_guest_mem.write_from(a1, a1_bytes.view_of())?
+        let b1_bytes: Vec<u8> = [0xE8u8]
+        push_u32_le(mut b1_bytes, (host_va - (b1 + 5u64)).to_u32())
+        b1_bytes.push(0xC3u8)
+        port_guest_mem.write_from(b1, b1_bytes.view_of())?
+
+        for iter in 0u64..4u64 {
+            port_guest_mem.wr_u64(rsp_top, ctx.return_sentinel)?
+            port_guest_mem.wr_u64(rsp_top - 8u64, sentinel)?
+            let cpu = x86_cpu.Cpu.new()
+            cpu.rip = a1
+            cpu.write_gpr(.RSP, rsp_top)
+            cpu.write_gpr(.RCX, iter)
+            let res = run_jit_loop_with(mut cpu, ctx, 16u64, cfg, mut dc, mut arena, mut jc) { va =>
+                va == host_va
+            }?
+            assert res.stop == .HostCall { target_va: host_va, return_rip: b1 + 5u64 }
+            assert res.steps == 3u64 && res.jit_insns == 2u64 && res.interp_insns == 1u64
+            assert cpu.gpr[x86_cpu.GPR_RCX] == iter + 1u64
+            assert cpu.gpr[x86_cpu.GPR_RSP] == rsp_top
+            assert cpu.rip == b1 + 5u64
+            assert port_guest_mem.rd_u64(rsp_top - 8u64)? == sentinel
+        }
+        assert !jc.contains(b1)
+        let (a1_patch, a1_dst) = link0_patch_addr(jc, a1)
+        assert a1_patch != 0u64 && a1_dst == 0u64
+        assert port_guest_mem.rd_u32(a1_patch)? == A64_NOP
+
+        // Case 2: `A2` (`jmp B2`) -> `B2` (`mov eax, 0x2A; call host_va; ret`).
+        // The `mov` prefix is split, cached, and chained from `A2`; the trailing
+        // static host `call` stays uncached and leaves `[RSP - 8]` untouched.
+        let a2 = code_pg + 0x40u64
+        let b2 = code_pg + 0x60u64
+        let a2_bytes: Vec<u8> = [0xE9u8]
+        push_u32_le(mut a2_bytes, (b2 - (a2 + 5u64)).to_u32())
+        port_guest_mem.write_from(a2, a2_bytes.view_of())?
+        let b2_bytes: Vec<u8> = [0xB8u8, 0x2Au8, 0u8, 0u8, 0u8, 0xE8u8]
+        push_u32_le(mut b2_bytes, (host_va - (b2 + 10u64)).to_u32())
+        b2_bytes.push(0xC3u8)
+        port_guest_mem.write_from(b2, b2_bytes.view_of())?
+
+        for iter in 0u64..3u64 {
+            port_guest_mem.wr_u64(rsp_top, ctx.return_sentinel)?
+            port_guest_mem.wr_u64(rsp_top - 8u64, sentinel)?
+            let cpu = x86_cpu.Cpu.new()
+            cpu.rip = a2
+            cpu.write_gpr(.RSP, rsp_top)
+            let res = run_jit_loop_with(mut cpu, ctx, 16u64, cfg, mut dc, mut arena, mut jc) { va =>
+                va == host_va
+            }?
+            assert res.stop == .HostCall { target_va: host_va, return_rip: b2 + 10u64 }
+            assert res.steps == 3u64 && res.jit_insns == 2u64 && res.interp_insns == 1u64
+            if iter > 0u64 {
+                assert res.blocks_entered == 1u64
+            }
+            assert cpu.gpr[x86_cpu.GPR_RAX] == 0x2Au64
+            assert cpu.gpr[x86_cpu.GPR_RSP] == rsp_top
+            assert cpu.rip == b2 + 10u64
+            assert port_guest_mem.rd_u64(rsp_top - 8u64)? == sentinel
+        }
+        assert jc.contains(b2) && !jc.contains(b2 + 5u64)
+
+        // Exact `step_limit = 2` stops right before the trailing static host `call`.
+        port_guest_mem.wr_u64(rsp_top - 8u64, sentinel)?
+        let lim_cpu = x86_cpu.Cpu.new()
+        lim_cpu.rip = a2
+        lim_cpu.write_gpr(.RSP, rsp_top)
+        let lim_res = run_jit_loop_with(mut lim_cpu, ctx, 2u64, cfg, mut dc, mut arena, mut jc) { va =>
+            va == host_va
+        }?
+        assert lim_res.stop == .StepLimit && lim_res.steps == 2u64
+        assert lim_cpu.rip == b2 + 5u64 && lim_cpu.gpr[x86_cpu.GPR_RAX] == 0x2Au64
+        assert port_guest_mem.rd_u64(rsp_top - 8u64)? == sentinel
+    }
+}
+
+test "reused jit cache unchains pre cached indirect static and tail host calls" {
+    provide { port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let before_tls = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(64u64 * 1024u64)?
+        defer {
+            let _ = try arena.close()
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            assert_tls_eq(before_tls)
+        }
+
+        let sentinel: u64 = 0x5A5A_5A5A_5A5A_5A5Au64
+        let ctx = x86_interp.InterpCtx.default()
+        let cfg = JitRunConfig.default()
+        let rsp_top = stack_pg + stack_len - 0x40u64
+
+        // Guest stub (`mov eax, 0x77; ret`) used during `run_jit_loop` warmup and
+        // later treated as a host target in `run_jit_loop_with`.
+        let stub_va = code_pg + 0x300u64
+        let other_hook: u64 = 0x7FFE_0000_4000u64
+        port_guest_mem.write_from(stub_va, [0xB8u8, 0x77u8, 0u8, 0u8, 0u8, 0xC3u8])?
+
+        // `a_ind -> b_ind` (`mov ecx, 3; call rax; ret`).
+        let a_ind = code_pg + 0x00u64
+        let b_ind = code_pg + 0x20u64
+        port_guest_mem.write_from(a_ind, [0xEBu8, 0x1Eu8])?
+        port_guest_mem.write_from(b_ind, [0xB9u8, 3u8, 0u8, 0u8, 0u8, 0xFFu8, 0xD0u8, 0xC3u8])?
+
+        // `a_ind1 -> b_ind1` (`call rax; ret`).
+        let a_ind1 = code_pg + 0x40u64
+        let b_ind1 = code_pg + 0x60u64
+        port_guest_mem.write_from(a_ind1, [0xEBu8, 0x1Eu8])?
+        port_guest_mem.write_from(b_ind1, [0xFFu8, 0xD0u8, 0xC3u8])?
+
+        // `a_dir -> b_dir` (`mov ecx, 4; call stub_va; ret`).
+        let a_dir = code_pg + 0x80u64
+        let b_dir = code_pg + 0xA0u64
+        port_guest_mem.write_from(a_dir, [0xEBu8, 0x1Eu8])?
+        let b_dir_bytes: Vec<u8> = [0xB9u8, 4u8, 0u8, 0u8, 0u8, 0xE8u8]
+        push_u32_le(mut b_dir_bytes, (stub_va - (b_dir + 10u64)).to_u32())
+        b_dir_bytes.push(0xC3u8)
+        port_guest_mem.write_from(b_dir, b_dir_bytes.view_of())?
+
+        // `a_dir1 -> b_dir1` (`call stub_va; ret`).
+        let a_dir1 = code_pg + 0xC0u64
+        let b_dir1 = code_pg + 0xE0u64
+        port_guest_mem.write_from(a_dir1, [0xEBu8, 0x1Eu8])?
+        let b_dir1_bytes: Vec<u8> = [0xE8u8]
+        push_u32_le(mut b_dir1_bytes, (stub_va - (b_dir1 + 5u64)).to_u32())
+        b_dir1_bytes.push(0xC3u8)
+        port_guest_mem.write_from(b_dir1, b_dir1_bytes.view_of())?
+
+        // `a_tail` (`jmp stub_va`) and `a_tail2` (`jmp stub_va`, compiled later).
+        let a_tail = code_pg + 0x100u64
+        let a_tail_bytes: Vec<u8> = [0xE9u8]
+        push_u32_le(mut a_tail_bytes, (stub_va - (a_tail + 5u64)).to_u32())
+        port_guest_mem.write_from(a_tail, a_tail_bytes.view_of())?
+        let a_tail2 = code_pg + 0x120u64
+        let a_tail2_bytes: Vec<u8> = [0xE9u8]
+        push_u32_le(mut a_tail2_bytes, (stub_va - (a_tail2 + 5u64)).to_u32())
+        port_guest_mem.write_from(a_tail2, a_tail2_bytes.view_of())?
+
+        // Warm up with `run_jit_loop` (`allow_host_targets = false`) so every `A -> B`
+        // and `a_tail -> stub_va` edge is actively patched in `jc`.
+        let dc = x86_exec.DecodeCache.new()
+        let jc = JitCache.new()
+        for entry in [a_ind, a_ind1, a_dir, a_dir1, a_tail] {
+            port_guest_mem.wr_u64(rsp_top, ctx.return_sentinel)?
+            let wcpu = x86_cpu.Cpu.new()
+            wcpu.rip = entry
+            wcpu.write_gpr(.RSP, rsp_top)
+            wcpu.write_gpr(.RAX, stub_va)
+            let wres = run_jit_loop(mut wcpu, ctx, 32u64, cfg, mut dc, mut arena, mut jc)?
+            assert wres.stop == .Returned && wcpu.gpr[x86_cpu.GPR_RAX] == 0x77u64
+            let (paddr, pdst) = link0_patch_addr(jc, entry)
+            assert paddr != 0u64 && pdst != 0u64
+            assert port_guest_mem.rd_u32(paddr)? != A64_NOP
+        }
+
+        // Reuse `jc` in `run_jit_loop_with` under hook closure H1 (`other_hook` only):
+        // pre-cached indirect calls must be unchained and intercepted cleanly, while
+        // the static call to non-host `stub_va` continues executing in JIT.
+        for iter in 0u64..2u64 {
+            port_guest_mem.wr_u64(rsp_top, ctx.return_sentinel)?
+            port_guest_mem.wr_u64(rsp_top - 8u64, sentinel)?
+            let c = x86_cpu.Cpu.new()
+            c.rip = a_ind
+            c.write_gpr(.RSP, rsp_top)
+            c.write_gpr(.RAX, other_hook)
+            let r = run_jit_loop_with(mut c, ctx, 32u64, cfg, mut dc, mut arena, mut jc) { va =>
+                va == other_hook
+            }?
+            assert r.stop == .HostCall { target_va: other_hook, return_rip: b_ind + 7u64 }
+            assert r.steps == 3u64 && r.jit_insns == 2u64 && r.interp_insns == 1u64
+            if iter > 0u64 {
+                assert r.blocks_entered == 1u64
+            }
+            assert c.gpr[x86_cpu.GPR_RCX] == 3u64
+            assert c.gpr[x86_cpu.GPR_RSP] == rsp_top
+            assert port_guest_mem.rd_u64(rsp_top - 8u64)? == sentinel
+        }
+
+        port_guest_mem.wr_u64(rsp_top, ctx.return_sentinel)?
+        port_guest_mem.wr_u64(rsp_top - 8u64, sentinel)?
+        let ci1 = x86_cpu.Cpu.new()
+        ci1.rip = a_ind1
+        ci1.write_gpr(.RSP, rsp_top)
+        ci1.write_gpr(.RAX, other_hook)
+        let ri1 = run_jit_loop_with(mut ci1, ctx, 32u64, cfg, mut dc, mut arena, mut jc) { va =>
+            va == other_hook
+        }?
+        assert ri1.stop == .HostCall { target_va: other_hook, return_rip: b_ind1 + 2u64 }
+        assert ci1.gpr[x86_cpu.GPR_RSP] == rsp_top
+        assert port_guest_mem.rd_u64(rsp_top - 8u64)? == sentinel
+        assert !jc.contains(b_ind1)
+
+        // Under H1, `a_dir -> b_dir -> stub_va` is still a regular guest call.
+        port_guest_mem.wr_u64(rsp_top, ctx.return_sentinel)?
+        let cd_guest = x86_cpu.Cpu.new()
+        cd_guest.rip = a_dir
+        cd_guest.write_gpr(.RSP, rsp_top)
+        let rd_guest = run_jit_loop_with(mut cd_guest, ctx, 32u64, cfg, mut dc, mut arena, mut jc) { va =>
+            va == other_hook
+        }?
+        assert rd_guest.stop == .Returned && cd_guest.gpr[x86_cpu.GPR_RAX] == 0x77u64
+
+        // Switch to hook closure H2 (`stub_va` is now a host target): pre-cached
+        // static `call` blocks and direct tail `jmp stub_va` must be unchained and
+        // intercepted without touching `[RSP - 8]`.
+        for iter in 0u64..2u64 {
+            port_guest_mem.wr_u64(rsp_top, ctx.return_sentinel)?
+            port_guest_mem.wr_u64(rsp_top - 8u64, sentinel)?
+            let c = x86_cpu.Cpu.new()
+            c.rip = a_dir
+            c.write_gpr(.RSP, rsp_top)
+            let r = run_jit_loop_with(mut c, ctx, 32u64, cfg, mut dc, mut arena, mut jc) { va =>
+                va == stub_va
+            }?
+            assert r.stop == .HostCall { target_va: stub_va, return_rip: b_dir + 10u64 }
+            assert r.steps == 3u64 && r.jit_insns == 2u64 && r.interp_insns == 1u64
+            if iter > 0u64 {
+                assert r.blocks_entered == 1u64
+            }
+            assert c.gpr[x86_cpu.GPR_RCX] == 4u64
+            assert c.gpr[x86_cpu.GPR_RSP] == rsp_top
+            assert port_guest_mem.rd_u64(rsp_top - 8u64)? == sentinel
+        }
+
+        port_guest_mem.wr_u64(rsp_top, ctx.return_sentinel)?
+        port_guest_mem.wr_u64(rsp_top - 8u64, sentinel)?
+        let cd1 = x86_cpu.Cpu.new()
+        cd1.rip = a_dir1
+        cd1.write_gpr(.RSP, rsp_top)
+        let rd1 = run_jit_loop_with(mut cd1, ctx, 32u64, cfg, mut dc, mut arena, mut jc) { va =>
+            va == stub_va
+        }?
+        assert rd1.stop == .HostCall { target_va: stub_va, return_rip: b_dir1 + 5u64 }
+        assert cd1.gpr[x86_cpu.GPR_RSP] == rsp_top
+        assert port_guest_mem.rd_u64(rsp_top - 8u64)? == sentinel
+        assert !jc.contains(b_dir1)
+
+        // Pre-cached and newly compiled direct tail `jmp stub_va` both intercept cleanly.
+        for tail_rip in [a_tail, a_tail2] {
+            port_guest_mem.wr_u64(rsp_top, ctx.return_sentinel)?
+            port_guest_mem.wr_u64(rsp_top - 8u64, sentinel)?
+            let ct = x86_cpu.Cpu.new()
+            ct.rip = tail_rip
+            ct.write_gpr(.RSP, rsp_top)
+            let rt = run_jit_loop_with(mut ct, ctx, 32u64, cfg, mut dc, mut arena, mut jc) { va =>
+                va == stub_va
+            }?
+            assert rt.stop == .HostCall { target_va: stub_va, return_rip: ctx.return_sentinel }
+            assert ct.gpr[x86_cpu.GPR_RSP] == rsp_top + 8u64
+            assert port_guest_mem.rd_u64(rsp_top - 8u64)? == sentinel
+            let (tp, td) = link0_patch_addr(jc, tail_rip)
+            assert tp != 0u64 && td == 0u64
+            assert port_guest_mem.rd_u32(tp)? == A64_NOP
+        }
+
+        // Direct `run_jit_loop` -> `run_jit_loop_with` transition on static `call rel32`
+        // even when `enable_chaining` is toggled `false` after warming up patched edges.
+        let jc2 = JitCache.new()
+        port_guest_mem.wr_u64(rsp_top, ctx.return_sentinel)?
+        let w2 = x86_cpu.Cpu.new()
+        w2.rip = a_dir1
+        w2.write_gpr(.RSP, rsp_top)
+        let wr2 = run_jit_loop(mut w2, ctx, 32u64, cfg, mut dc, mut arena, mut jc2)?
+        assert wr2.stop == .Returned && w2.gpr[x86_cpu.GPR_RAX] == 0x77u64
+        jc2.enable_chaining = false
+        port_guest_mem.wr_u64(rsp_top, ctx.return_sentinel)?
+        port_guest_mem.wr_u64(rsp_top - 8u64, sentinel)?
+        let h2 = x86_cpu.Cpu.new()
+        h2.rip = a_dir1
+        h2.write_gpr(.RSP, rsp_top)
+        let hr2 = run_jit_loop_with(mut h2, ctx, 32u64, cfg, mut dc, mut arena, mut jc2) { va =>
+            va == stub_va
+        }?
+        assert hr2.stop == .HostCall { target_va: stub_va, return_rip: b_dir1 + 5u64 }
+        assert h2.gpr[x86_cpu.GPR_RSP] == rsp_top
+        assert port_guest_mem.rd_u64(rsp_top - 8u64)? == sentinel
+        assert jc2.stats().links_unpatched >= 1u64
+    }
+}
