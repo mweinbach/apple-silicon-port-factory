@@ -1,0 +1,51 @@
+/// Wwise sound-engine 64-bit linear congruential generator (PCG/LCG multiplier
+/// `0x5851f42d4c957f2d`, increment `1`, returning the top 31 bits `state >> 33`).
+namespace wwise_dsp.rng
+
+/// `2^-31` as `f32` (exact bit pattern `0x30000000`).
+pub const INV_2_31_F32: f32 = 1.0f32 / 2_147_483_648.0f32
+
+/// `2^-31` as `f64`.
+pub const INV_2_31_F64: f64 = 1.0f64 / 2_147_483_648.0f64
+
+priv const LCG_MULT: u64 = 0x5851_f42d_4c95_7f2du64
+
+/// Stateful 64-bit LCG matching `AK::SoundEngine::SetRandomSeed` and property
+/// modifier / container draw shapes.
+@derive(Copy, Eq, Show)
+pub struct AkRng {
+    pub state: u64
+    /// Total number of LCG draws consumed (diagnostics).
+    pub draws: u64
+}
+
+/// Initialize the generator after `SetRandomSeed(seed)` (zero-extended to 64 bits).
+pub fn AkRng.new(seed: u32) -> AkRng {
+    AkRng { state: seed.to_u64(), draws: 0u64 }
+}
+
+/// Advance the LCG by one step and return `state >> 33` (31-bit unsigned value).
+pub fn AkRng.next(mut r: AkRng) -> u32 {
+    r.state = std.u64.wrapping_add(std.u64.wrapping_mul(r.state, LCG_MULT), 1u64)
+    r.draws = std.u64.wrapping_add(r.draws, 1u64)
+    (r.state >> 33u64).to_u32()
+}
+
+/// Ranged property modifier offset in `[0, max - min)` (without adding `min`).
+/// Consumes no draw when `max - min == 0.0`.
+pub fn AkRng.ranged_offset(mut r: AkRng, min_val: f32, max_val: f32) -> f32 {
+    let d = max_val - min_val
+    if d == 0.0f32 {
+        return 0.0f32
+    }
+    r.next().to_f32() * INV_2_31_F32 * d
+}
+
+/// Random/sequence loop-count offset for `range = max - min`.
+/// Consumes no draw when `range == 0`.
+pub fn AkRng.loop_offset(mut r: AkRng, range: i16) -> i16 {
+    if range == 0i16 {
+        return 0i16
+    }
+    (r.next().to_f64() * INV_2_31_F64 * range.to_f64() + 0.5f64).to_i32().to_i16()
+}

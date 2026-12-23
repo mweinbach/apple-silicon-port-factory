@@ -1,0 +1,486 @@
+/// Core FX DSP primitives (`DspBiquad`, `DelayLine`) and Gain, Parametric EQ,
+/// Delay, and Stereo Delay processors.
+namespace wwise_dsp.fx
+
+/// RBJ Audio EQ Cookbook biquad filter (`Direct Form II Transposed`) supporting
+/// all 7 Wwise Parametric EQ curve types.
+@derive(Copy)
+pub struct DspBiquad {
+    pub b0: f32
+    pub b1: f32
+    pub b2: f32
+    pub a1: f32
+    pub a2: f32
+}
+
+/// Unity passthrough biquad coefficients.
+pub fn DspBiquad.identity() -> DspBiquad {
+    DspBiquad { b0: 1.0f32, b1: 0.0f32, b2: 0.0f32, a1: 0.0f32, a2: 0.0f32 }
+}
+
+/// Design a `DspBiquad` for `band` at `sample_rate` Hz using the RBJ Audio EQ
+/// Cookbook formulas.
+///
+/// Guards `sample_rate` to at least `32` Hz (so `10.0 <= fs * 0.49` always holds)
+/// and returns `identity()` when the band is off or any of `freq_hz`, `q_factor`,
+/// or `gain_db` is non-finite.
+///
+/// For `LowShelf` and `HighShelf`, `q_factor` controls the RBJ shelf slope `S`:
+/// `q_factor <= 0.0` maps to `S = 1.0` (standard Wwise shelf default when Q is
+/// unused); positive values clamp to `[0.05, 4.0]` with the RBJ radicand
+/// clamped `>= 0.0`.
+pub fn DspBiquad.design(band: EqBandParams, sample_rate: u32) -> DspBiquad {
+    if !band.on_off {
+        return DspBiquad.identity()
+    }
+    if !std.f32.is_finite(band.freq_hz)
+        || !std.f32.is_finite(band.q_factor)
+        || !std.f32.is_finite(band.gain_db)
+    {
+        return DspBiquad.identity()
+    }
+    let fs_u32 = if sample_rate < 32u32 { 32u32 } else { sample_rate }
+    let fs = fs_u32.to_f32()
+    let f0 = wwise_dsp.clamp_f32(band.freq_hz, 10.0f32, fs * 0.49f32, 1000.0f32)
+    let q = wwise_dsp.clamp_f32(band.q_factor, 0.05f32, 40.0f32, 1.0f32)
+    let w0 = 2.0f32 * std.f32.PI * f0 / fs
+    let (sin_w0, cos_w0) = std.f32.sin_cos(w0)
+    let alpha = sin_w0 / (2.0f32 * q)
+    let gain = wwise_dsp.clamp_f32(band.gain_db, -48.0f32, 48.0f32, 0.0f32)
+    let a = std.f32.pow(10.0f32, gain / 40.0f32)
+
+    let b0: f32 = 1.0f32
+    let b1: f32 = 0.0f32
+    let b2: f32 = 0.0f32
+    let a0: f32 = 1.0f32
+    let a1: f32 = 0.0f32
+    let a2: f32 = 0.0f32
+
+    match band.filter_type {
+        .LowPass => {
+            b1 = 1.0f32 - cos_w0
+            b0 = b1 * 0.5f32
+            b2 = b0
+            a0 = 1.0f32 + alpha
+            a1 = -2.0f32 * cos_w0
+            a2 = 1.0f32 - alpha
+        }
+        .HighPass => {
+            b0 = (1.0f32 + cos_w0) * 0.5f32
+            b1 = -(1.0f32 + cos_w0)
+            b2 = b0
+            a0 = 1.0f32 + alpha
+            a1 = -2.0f32 * cos_w0
+            a2 = 1.0f32 - alpha
+        }
+        .BandPass => {
+            b0 = alpha
+            b1 = 0.0f32
+            b2 = -alpha
+            a0 = 1.0f32 + alpha
+            a1 = -2.0f32 * cos_w0
+            a2 = 1.0f32 - alpha
+        }
+        .Notch => {
+            b0 = 1.0f32
+            b1 = -2.0f32 * cos_w0
+            b2 = 1.0f32
+            a0 = 1.0f32 + alpha
+            a1 = -2.0f32 * cos_w0
+            a2 = 1.0f32 - alpha
+        }
+        .Peaking => {
+            b0 = 1.0f32 + alpha * a
+            b1 = -2.0f32 * cos_w0
+            b2 = 1.0f32 - alpha * a
+            a0 = 1.0f32 + alpha / a
+            a1 = -2.0f32 * cos_w0
+            a2 = 1.0f32 - alpha / a
+        }
+        .LowShelf => {
+            let slope = if band.q_factor <= 0.0f32 {
+                1.0f32
+            } else {
+                wwise_dsp.clamp_f32(band.q_factor, 0.05f32, 4.0f32, 1.0f32)
+            }
+            let rad_raw = (a + 1.0f32 / a) * (1.0f32 / slope - 1.0f32) + 2.0f32
+            let rad = if rad_raw > 0.0f32 { rad_raw } else { 0.0f32 }
+            let alpha_s = sin_w0 * 0.5f32 * std.f32.sqrt(rad)
+            let sq = 2.0f32 * std.f32.sqrt(a) * alpha_s
+            let ap1 = a + 1.0f32
+            let am1 = a - 1.0f32
+            b0 = a * (ap1 - am1 * cos_w0 + sq)
+            b1 = 2.0f32 * a * (am1 - ap1 * cos_w0)
+            b2 = a * (ap1 - am1 * cos_w0 - sq)
+            a0 = ap1 + am1 * cos_w0 + sq
+            a1 = -2.0f32 * (am1 + ap1 * cos_w0)
+            a2 = ap1 + am1 * cos_w0 - sq
+        }
+        .HighShelf => {
+            let slope = if band.q_factor <= 0.0f32 {
+                1.0f32
+            } else {
+                wwise_dsp.clamp_f32(band.q_factor, 0.05f32, 4.0f32, 1.0f32)
+            }
+            let rad_raw = (a + 1.0f32 / a) * (1.0f32 / slope - 1.0f32) + 2.0f32
+            let rad = if rad_raw > 0.0f32 { rad_raw } else { 0.0f32 }
+            let alpha_s = sin_w0 * 0.5f32 * std.f32.sqrt(rad)
+            let sq = 2.0f32 * std.f32.sqrt(a) * alpha_s
+            let ap1 = a + 1.0f32
+            let am1 = a - 1.0f32
+            b0 = a * (ap1 + am1 * cos_w0 + sq)
+            b1 = -2.0f32 * a * (am1 + ap1 * cos_w0)
+            b2 = a * (ap1 + am1 * cos_w0 - sq)
+            a0 = ap1 - am1 * cos_w0 + sq
+            a1 = 2.0f32 * (am1 - ap1 * cos_w0)
+            a2 = ap1 - am1 * cos_w0 - sq
+        }
+    }
+
+    if !std.f32.is_finite(a0) || std.f32.abs(a0) <= 1e-12f32 {
+        return DspBiquad.identity()
+    }
+    let inv_a0 = 1.0f32 / a0
+    DspBiquad {
+        b0: b0 * inv_a0
+        b1: b1 * inv_a0
+        b2: b2 * inv_a0
+        a1: a1 * inv_a0
+        a2: a2 * inv_a0
+    }
+}
+
+/// Process one sample through the biquad (`Direct Form II Transposed`).
+pub fn DspBiquad.tick(bq: DspBiquad, x: f32, mut state: [f32; 2]) -> f32 {
+    let y = bq.b0 * x + state[0]
+    state[0] = bq.b1 * x - bq.a1 * y + state[1]
+    state[1] = bq.b2 * x - bq.a2 * y
+    y
+}
+
+/// Process a mutable slice in place.
+pub fn DspBiquad.process_slice(bq: DspBiquad, mut state: [f32; 2], mut buf: [f32]) {
+    for s in mut buf {
+        s = bq.tick(s, mut state)
+    }
+}
+
+/// Circular `f32` delay line with safe integer and fractional reads.
+pub struct DelayLine {
+    pub buf: Vec<f32>
+    priv write_pos: u64
+}
+
+/// Create a zeroed delay line holding at least `max(max_samples, 4)` samples.
+pub fn delay_line_new(max_samples: u64) -> DelayLine {
+    let len = wwise_dsp.max_u64(max_samples, 4u64)
+    DelayLine { buf: Vec.filled(len, 0.0f32), write_pos: 0u64 }
+}
+
+/// Read the sample `delay_samples` behind `write_pos` (clamped to `len - 1`).
+pub fn delay_line_read(line: DelayLine, delay_samples: u64) -> f32 {
+    let len = line.buf.len()
+    if len == 0u64 {
+        return 0.0f32
+    }
+    let d = wwise_dsp.min_u64(delay_samples, len - 1u64)
+    line.buf[(line.write_pos + len - d) % len]
+}
+
+/// Linearly interpolated fractional delay read.
+///
+/// Guards `!(delay_samples > 0.0)` (including `NaN` and negatives) and clamps
+/// the integer index to `<= len - 2` so `i1` can never underflow.
+pub fn delay_line_read_frac(line: DelayLine, delay_samples: f32) -> f32 {
+    let len = line.buf.len()
+    if len == 0u64 {
+        return 0.0f32
+    }
+    if len == 1u64 || !(delay_samples > 0.0f32) {
+        return line.buf[line.write_pos % len]
+    }
+    let max_d_u64 = len - 2u64
+    let max_d = max_d_u64.to_f32()
+    let d = if delay_samples > max_d { max_d } else { delay_samples }
+    let raw_int = d.to_u64()
+    let d_int = if raw_int > max_d_u64 { max_d_u64 } else { raw_int }
+    let frac = wwise_dsp.clamp_f32(d - d_int.to_f32(), 0.0f32, 1.0f32, 0.0f32)
+    let i0 = (line.write_pos + len - d_int) % len
+    let i1 = (line.write_pos + len - d_int - 1u64) % len
+    line.buf[i0] * (1.0f32 - frac) + line.buf[i1] * frac
+}
+
+/// Write `val` at `write_pos` and advance the circular cursor.
+pub fn delay_line_write(mut line: DelayLine, val: f32) {
+    let len = line.buf.len()
+    if len == 0u64 {
+        return
+    }
+    line.buf[line.write_pos] = val
+    line.write_pos += 1u64
+    if line.write_pos >= len {
+        line.write_pos = 0u64
+    }
+}
+
+priv fn delay_line_ensure_len(mut line: DelayLine, min_len: u64) {
+    if min_len > line.buf.len() {
+        line.buf.reserve(min_len - line.buf.len())
+        while line.buf.len() < min_len {
+            line.buf.push(0.0f32)
+        }
+    }
+}
+
+priv fn ensure_delay_lines(mut lines: Vec<DelayLine>, count: u64, cap: u64) {
+    if count > lines.len() {
+        lines.reserve(count - lines.len())
+        while lines.len() < count {
+            lines.push(delay_line_new(cap))
+        }
+    }
+}
+
+priv fn ensure_vec_f32(mut v: Vec<f32>, count: u64) {
+    if count > v.len() {
+        v.reserve(count - v.len())
+        while v.len() < count {
+            v.push(0.0f32)
+        }
+    }
+}
+
+priv fn ensure_vec_state2(mut v: Vec<[f32; 2]>, count: u64) {
+    if count > v.len() {
+        v.reserve(count - v.len())
+        while v.len() < count {
+            v.push([0.0f32; 2])
+        }
+    }
+}
+
+priv fn ensure_vec_state2x2(mut v: Vec<[[f32; 2]; 2]>, count: u64) {
+    if count > v.len() {
+        v.reserve(count - v.len())
+        while v.len() < count {
+            v.push([[0.0f32; 2]; 2])
+        }
+    }
+}
+
+priv fn ensure_vec_state2x3(mut v: Vec<[[f32; 2]; 3]>, count: u64) {
+    if count > v.len() {
+        v.reserve(count - v.len())
+        while v.len() < count {
+            v.push([[0.0f32; 2]; 3])
+        }
+    }
+}
+
+priv fn ensure_vec_state2x6(mut v: Vec<[[f32; 2]; 6]>, count: u64) {
+    if count > v.len() {
+        v.reserve(count - v.len())
+        while v.len() < count {
+            v.push([[0.0f32; 2]; 6])
+        }
+    }
+}
+
+priv fn is_lfe(lfe_channel: Option<u64>, ch: u64) -> bool {
+    match lfe_channel {
+        .Some(c) => c == ch
+        .None => false
+    }
+}
+
+priv fn common_frames(buf: [Vec<f32>]) -> u64 {
+    if buf.is_empty() {
+        return 0u64
+    }
+    let n = buf[0].len()
+    for c in 1u64..buf.len() {
+        n = wwise_dsp.min_u64(n, buf[c].len())
+    }
+    n
+}
+
+priv fn aux_filter_type(code: u32) -> EqFilterType {
+    match code {
+        1u32 => .LowShelf
+        2u32 => .Peaking
+        3u32 => .HighShelf
+        4u32 => .LowPass
+        5u32 => .HighPass
+        6u32 => .BandPass
+        _ => .Notch
+    }
+}
+
+priv fn wrap_unit(phase: f32) -> f32 {
+    if !std.f32.is_finite(phase) {
+        return 0.0f32
+    }
+    std.f32.rem_euclid(phase, 1.0f32)
+}
+
+priv fn process_gain(p: GainParams, mut buf: [Vec<f32>], lfe_channel: Option<u64>) {
+    let fb_lin = wwise_dsp.math.db_to_lin(p.fullband_gain_db)
+    let lfe_lin = wwise_dsp.math.db_to_lin(p.lfe_gain_db)
+    for c in 0u64..buf.len() {
+        let g = if is_lfe(lfe_channel, c) { lfe_lin } else { fb_lin }
+        if std.f32.abs(g - 1.0f32) > 1e-6f32 {
+            for i in 0u64..buf[c].len() {
+                buf[c][i] *= g
+            }
+        }
+    }
+}
+
+priv fn process_parametric_eq(
+    p: ParametricEqParams,
+    mut states: Vec<[[f32; 2]; 3]>,
+    mut buf: [Vec<f32>],
+    lfe_channel: Option<u64>,
+) {
+    let num_ch = buf.len()
+    ensure_vec_state2x3(mut states, num_ch)
+    let biquads = [
+        DspBiquad.design(p.bands[0], wwise_dsp.RATE),
+        DspBiquad.design(p.bands[1], wwise_dsp.RATE),
+        DspBiquad.design(p.bands[2], wwise_dsp.RATE),
+    ]
+    let out_lin = wwise_dsp.math.db_to_lin(p.output_level_db)
+    for c in 0u64..num_ch {
+        if !(is_lfe(lfe_channel, c) && !p.process_lfe) {
+            let n = buf[c].len()
+            for b in 0u64..3u64 {
+                if p.bands[b].on_off {
+                    for i in 0u64..n {
+                        buf[c][i] = biquads[b].tick(buf[c][i], mut states[c][b])
+                    }
+                }
+            }
+            if std.f32.abs(out_lin - 1.0f32) > 1e-6f32 {
+                for i in 0u64..n {
+                    buf[c][i] *= out_lin
+                }
+            }
+        }
+    }
+}
+
+priv fn process_delay(
+    p: DelayParams,
+    mut lines: Vec<DelayLine>,
+    mut buf: [Vec<f32>],
+    lfe_channel: Option<u64>,
+) {
+    let num_ch = buf.len()
+    let dt = wwise_dsp.clamp_f32(p.delay_time_s, 0.0001f32, 5.0f32, 0.01f32)
+    let ds_raw = std.f32.round(dt * wwise_dsp.RATE.to_f32()).to_u64()
+    let delay_samples = wwise_dsp.max_u64(ds_raw, 1u64)
+    ensure_delay_lines(mut lines, num_ch, delay_samples + 4096u64)
+    for c in 0u64..num_ch {
+        if lines[c].buf.len() <= delay_samples + 2u64 {
+            delay_line_ensure_len(mut lines[c], delay_samples + 256u64)
+        }
+    }
+    let fb = if p.feedback_enabled {
+        wwise_dsp.clamp_f32(p.feedback * 0.01f32, 0.0f32, 0.995f32, 0.0f32)
+    } else {
+        0.0f32
+    }
+    let wet = wwise_dsp.clamp_f32(p.wet_dry_mix * 0.01f32, 0.0f32, 1.0f32, 0.5f32)
+    let dry = 1.0f32 - wet
+    let out_lin = wwise_dsp.math.db_to_lin(p.output_level_db)
+    for c in 0u64..num_ch {
+        if !(is_lfe(lfe_channel, c) && !p.process_lfe) {
+            for i in 0u64..buf[c].len() {
+                let x = buf[c][i]
+                let delayed = delay_line_read(lines[c], delay_samples)
+                let fb_in = wwise_dsp.clamp_f32(x + delayed * fb, -8.0f32, 8.0f32, 0.0f32)
+                delay_line_write(mut lines[c], fb_in)
+                buf[c][i] = (x * dry + delayed * wet) * out_lin
+            }
+        }
+    }
+}
+
+priv fn process_stereo_delay(
+    p: StereoDelayParams,
+    mut lines: [DelayLine; 2],
+    mut fb_filter_state: [[f32; 2]; 2],
+    mut buf: [Vec<f32>],
+) {
+    let num_ch = buf.len()
+    let frames = common_frames(buf)
+    if frames == 0u64 {
+        return
+    }
+    let dt0 = wwise_dsp.clamp_f32(p.channels[0].delay_time_s, 0.0001f32, 5.0f32, 0.01f32)
+    let dt1 = wwise_dsp.clamp_f32(p.channels[1].delay_time_s, 0.0001f32, 5.0f32, 0.01f32)
+    let d0 = wwise_dsp.max_u64(std.f32.round(dt0 * wwise_dsp.RATE.to_f32()).to_u64(), 1u64)
+    let d1 = wwise_dsp.max_u64(std.f32.round(dt1 * wwise_dsp.RATE.to_f32()).to_u64(), 1u64)
+    if lines[0].buf.len() <= d0 + 2u64 {
+        delay_line_ensure_len(mut lines[0], d0 + 256u64)
+    }
+    if lines[1].buf.len() <= d1 + 2u64 {
+        delay_line_ensure_len(mut lines[1], d1 + 256u64)
+    }
+    let fb0 = if p.enable_feedback {
+        wwise_dsp.clamp_f32(wwise_dsp.math.db_to_lin(p.channels[0].feedback_db), 0.0f32, 0.995f32, 0.0f32)
+    } else {
+        0.0f32
+    }
+    let fb1 = if p.enable_feedback {
+        wwise_dsp.clamp_f32(wwise_dsp.math.db_to_lin(p.channels[1].feedback_db), 0.0f32, 0.995f32, 0.0f32)
+    } else {
+        0.0f32
+    }
+    let cf0 = if p.enable_crossfeed {
+        wwise_dsp.clamp_f32(wwise_dsp.math.db_to_lin(p.channels[0].crossfeed_db), 0.0f32, 0.995f32, 0.0f32)
+    } else {
+        0.0f32
+    }
+    let cf1 = if p.enable_crossfeed {
+        wwise_dsp.clamp_f32(wwise_dsp.math.db_to_lin(p.channels[1].crossfeed_db), 0.0f32, 0.995f32, 0.0f32)
+    } else {
+        0.0f32
+    }
+    let dry_lin = wwise_dsp.math.db_to_lin(p.dry_level_db)
+    let wet_lin = wwise_dsp.math.db_to_lin(p.wet_level_db)
+    let has_flt = p.filter_type > 0u32
+    let flt = if has_flt {
+        DspBiquad.design(
+            EqBandParams {
+                filter_type: aux_filter_type(p.filter_type)
+                gain_db: p.filter_gain_db
+                freq_hz: p.filter_freq_hz
+                q_factor: p.filter_q
+                on_off: true
+            },
+            wwise_dsp.RATE,
+        )
+    } else {
+        DspBiquad.identity()
+    }
+
+    for i in 0u64..frames {
+        let x0 = buf[0][i]
+        let x1 = if num_ch > 1u64 { buf[1][i] } else { x0 }
+        let y0 = delay_line_read(lines[0], d0)
+        let y1 = delay_line_read(lines[1], d1)
+        let in0 = wwise_dsp.clamp_f32(x0 + y0 * fb0 + y1 * cf1, -8.0f32, 8.0f32, 0.0f32)
+        let in1 = wwise_dsp.clamp_f32(x1 + y1 * fb1 + y0 * cf0, -8.0f32, 8.0f32, 0.0f32)
+        if has_flt {
+            in0 = flt.tick(in0, mut fb_filter_state[0])
+            in1 = flt.tick(in1, mut fb_filter_state[1])
+        }
+        delay_line_write(mut lines[0], in0)
+        delay_line_write(mut lines[1], in1)
+        buf[0][i] = x0 * dry_lin + y0 * wet_lin
+        if num_ch > 1u64 {
+            buf[1][i] = x1 * dry_lin + y1 * wet_lin
+        }
+    }
+}

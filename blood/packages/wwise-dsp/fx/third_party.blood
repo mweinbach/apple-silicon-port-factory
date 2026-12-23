@@ -1,0 +1,366 @@
+/// Third-party and mastering DSP processors: McDSP FutzBox, iZotope Trash,
+/// and Wwise Mastering Suite.
+namespace wwise_dsp.fx
+
+/// Internal filter, gate, and decimator state for `McDSP FutzBox`.
+pub struct FutzBoxState {
+    priv hpf_states: Vec<[f32; 2]>
+    priv lpf_states: Vec<[f32; 2]>
+    priv sim_states: Vec<[f32; 2]>
+    priv eq_states: Vec<[f32; 2]>
+    priv gate_env: Vec<f32>
+    priv decim_hold: Vec<f32>
+    priv decim_phase: f32
+}
+
+priv fn futzbox_state_new() -> FutzBoxState {
+    FutzBoxState {
+        hpf_states: []
+        lpf_states: []
+        sim_states: []
+        eq_states: []
+        gate_env: []
+        decim_hold: []
+        decim_phase: 0.0f32
+    }
+}
+
+/// Internal EQ and dynamics state for `Mastering Suite`.
+pub struct MasteringSuiteState {
+    priv eq_states: Vec<[[f32; 2]; 6]>
+    priv comp_env: f32
+    priv lim_env: f32
+}
+
+priv fn mastering_suite_state_new() -> MasteringSuiteState {
+    MasteringSuiteState { eq_states: [], comp_env: 0.0f32, lim_env: 0.0f32 }
+}
+
+priv fn process_mcdsp_futzbox(p: McDspFutzBoxParams, mut st: FutzBoxState, mut buf: [Vec<f32>]) {
+    let num_ch = buf.len()
+    let frames = common_frames(buf)
+    if frames == 0u64 {
+        return
+    }
+    ensure_vec_state2(mut st.hpf_states, num_ch)
+    ensure_vec_state2(mut st.lpf_states, num_ch)
+    ensure_vec_state2(mut st.sim_states, num_ch)
+    ensure_vec_state2(mut st.eq_states, num_ch)
+    ensure_vec_f32(mut st.gate_env, num_ch)
+    ensure_vec_f32(mut st.decim_hold, num_ch)
+
+    let in_lin = wwise_dsp.math.db_to_lin(p.input_gain_db)
+    let out_lin = wwise_dsp.math.db_to_lin(p.output_gain_db)
+    let wet = wwise_dsp.clamp_f32(p.balance_pct * 0.01f32, 0.0f32, 1.0f32, 1.0f32)
+    let dry = 1.0f32 - wet
+
+    let hpf = if p.filter_enable {
+        DspBiquad.design(
+            EqBandParams {
+                filter_type: .HighPass
+                gain_db: 0.0f32
+                freq_hz: wwise_dsp.clamp_f32(p.hpf_freq_hz, 20.0f32, 8000.0f32, 200.0f32)
+                q_factor: wwise_dsp.clamp_f32(0.707f32 + wwise_dsp.clamp_f32(p.hpf_q, -12.0f32, 12.0f32, 0.0f32) * 0.05f32, 0.2f32, 10.0f32, 0.707f32)
+                on_off: true
+            },
+            wwise_dsp.RATE,
+        )
+    } else {
+        DspBiquad.identity()
+    }
+    let lpf = if p.filter_enable {
+        DspBiquad.design(
+            EqBandParams {
+                filter_type: .LowPass
+                gain_db: 0.0f32
+                freq_hz: wwise_dsp.clamp_f32(p.lpf_freq_hz, 200.0f32, 20_000.0f32, 4000.0f32)
+                q_factor: wwise_dsp.clamp_f32(0.707f32 + wwise_dsp.clamp_f32(p.lpf_q, -12.0f32, 12.0f32, 0.0f32) * 0.05f32, 0.2f32, 10.0f32, 0.707f32)
+                on_off: true
+            },
+            wwise_dsp.RATE,
+        )
+    } else {
+        DspBiquad.identity()
+    }
+    let sim_bq = if p.sim_enable {
+        let tune_scale = std.f32.pow(2.0f32, wwise_dsp.clamp_f32(p.sim_tuning, -24.0f32, 24.0f32, 0.0f32) / 12.0f32)
+        let base_freq = (900.0f32 + (p.sim_index % 16u32).to_f32() * 140.0f32) * tune_scale
+        DspBiquad.design(
+            EqBandParams {
+                filter_type: .BandPass
+                gain_db: 0.0f32
+                freq_hz: wwise_dsp.clamp_f32(base_freq, 300.0f32, 6000.0f32, 1200.0f32)
+                q_factor: 1.4f32
+                on_off: true
+            },
+            wwise_dsp.RATE,
+        )
+    } else {
+        DspBiquad.identity()
+    }
+    let eq_bq = if p.eq_enable {
+        let ft: EqFilterType = match p.eq_mode {
+            0u32 => .LowShelf
+            2u32 => .HighShelf
+            3u32 => .BandPass
+            4u32 => .Notch
+            _ => .Peaking
+        }
+        DspBiquad.design(
+            EqBandParams {
+                filter_type: ft
+                gain_db: p.eq_gain_db
+                freq_hz: wwise_dsp.clamp_f32(p.eq_freq_hz, 40.0f32, 18_000.0f32, 1000.0f32)
+                q_factor: wwise_dsp.clamp_f32(std.f32.abs(p.eq_q), 0.2f32, 12.0f32, 1.0f32)
+                on_off: true
+            },
+            wwise_dsp.RATE,
+        )
+    } else {
+        DspBiquad.identity()
+    }
+
+    let drive = if p.dist_enable {
+        1.0f32
+            + wwise_dsp.clamp_f32(p.dist_amount * 0.01f32, 0.0f32, 1.0f32, 0.0f32) * 12.0f32
+            + wwise_dsp.clamp_f32(p.dist_intensity * 0.01f32, 0.0f32, 1.0f32, 0.0f32) * 12.0f32
+    } else {
+        1.0f32
+    }
+    let rect = wwise_dsp.clamp_f32(p.dist_rectify * 0.01f32, 0.0f32, 1.0f32, 0.0f32)
+    let gate_thresh = wwise_dsp.math.db_to_lin(p.gate_thresh_db)
+    let gate_range_db = if p.gate_range_db < 0.0f32 { p.gate_range_db } else { 0.0f32 }
+    let gate_range = wwise_dsp.math.db_to_lin(gate_range_db)
+    let att_ms = if p.gate_attack_ms > 0.1f32 { p.gate_attack_ms } else { 0.1f32 }
+    let rel_ms = if p.gate_release_ms > 1.0f32 { p.gate_release_ms } else { 1.0f32 }
+    let rate_f = wwise_dsp.RATE.to_f32()
+    let gate_att = std.f32.exp(-1.0f32 / (att_ms * 0.001f32 * rate_f))
+    let gate_rel = std.f32.exp(-1.0f32 / (rel_ms * 0.001f32 * rate_f))
+    let decim_step = if p.sim_enable { 0.5f32 } else { 1.0f32 }
+
+    for i in 0u64..frames {
+        st.decim_phase += decim_step
+        let sample_tick = st.decim_phase >= 1.0f32
+        if sample_tick {
+            st.decim_phase -= 1.0f32
+        }
+        for c in 0u64..num_ch {
+            let dry_x = buf[c][i]
+            let x = dry_x * in_lin
+            if p.gate_enable {
+                let ax = std.f32.abs(x)
+                let a = if ax > st.gate_env[c] { gate_att } else { gate_rel }
+                st.gate_env[c] = a * st.gate_env[c] + (1.0f32 - a) * ax
+                if st.gate_env[c] < gate_thresh {
+                    x *= gate_range
+                }
+            }
+            if p.filter_enable {
+                x = hpf.tick(x, mut st.hpf_states[c])
+                x = lpf.tick(x, mut st.lpf_states[c])
+            }
+            if p.sim_enable {
+                let resonated = sim_bq.tick(x, mut st.sim_states[c]) * 1.6f32
+                if sample_tick {
+                    st.decim_hold[c] = std.f32.round(resonated * 2048.0f32) / 2048.0f32
+                }
+                x = 0.35f32 * x + 0.65f32 * st.decim_hold[c]
+            }
+            if p.dist_enable {
+                let d = x * drive
+                let shaped = match p.dist_mode {
+                    0u32 => std.f32.tanh(d)
+                    1u32 => std.f32.tanh(d * 1.4f32)
+                    2u32 => wwise_dsp.clamp_f32(d, -0.85f32, 0.85f32, 0.0f32)
+                    _ => d / (1.0f32 + std.f32.abs(d))
+                }
+                if rect > 0.0f32 {
+                    shaped = shaped * (1.0f32 - rect) + std.f32.abs(shaped) * rect
+                }
+                x = shaped
+            }
+            if p.eq_enable {
+                x = eq_bq.tick(x, mut st.eq_states[c])
+            }
+            buf[c][i] = dry_x * dry + x * out_lin * wet
+        }
+    }
+}
+
+priv fn process_izotope_trash(
+    p: IzotopeTrashParams,
+    mut filter_states: Vec<[[f32; 2]; 2]>,
+    mut buf: [Vec<f32>],
+) {
+    let num_ch = buf.len()
+    ensure_vec_state2x2(mut filter_states, num_ch)
+    let post_lpf = DspBiquad.design(
+        EqBandParams {
+            filter_type: .LowPass
+            gain_db: 0.0f32
+            freq_hz: wwise_dsp.clamp_f32(p.filter_freq_hz, 500.0f32, 20_000.0f32, 8000.0f32)
+            q_factor: wwise_dsp.clamp_f32(p.filter_q, 0.2f32, 10.0f32, 0.707f32)
+            on_off: true
+        },
+        wwise_dsp.RATE,
+    )
+    let dc_hpf = DspBiquad.design(
+        EqBandParams {
+            filter_type: .HighPass
+            gain_db: 0.0f32
+            freq_hz: 25.0f32
+            q_factor: 0.707f32
+            on_off: true
+        },
+        wwise_dsp.RATE,
+    )
+
+    for c in 0u64..num_ch {
+        for i in 0u64..buf[c].len() {
+            let x = buf[c][i]
+            for si in 0u64..2u64 {
+                let st = p.stages[si]
+                let mix = wwise_dsp.clamp_f32(st.mix_pct * 0.01f32, 0.0f32, 1.0f32, 0.0f32)
+                if mix > 1e-5f32 {
+                    let in_g = wwise_dsp.math.db_to_lin(st.input_gain_db)
+                    let out_g = wwise_dsp.math.db_to_lin(st.output_gain_db)
+                    let od = wwise_dsp.clamp_f32(st.overdrive, 0.0f32, 30.0f32, 0.0f32)
+                    let drive = 1.0f32 + od * 1.2f32
+                    let trash = wwise_dsp.clamp_f32(st.trash, 0.0f32, 1.0f32, 0.0f32)
+                    let u = x * in_g * drive
+                    let shaped = match st.algo_type % 4u32 {
+                        0u32 => {
+                            let sym = std.f32.tanh(u)
+                            let bias = std.f32.tanh(trash * 0.4f32)
+                            let asym = wwise_dsp.clamp_f32(std.f32.tanh(u + trash * 0.4f32) - bias, -1.0f32, 1.0f32, 0.0f32)
+                            sym * (1.0f32 - trash) + asym * trash
+                        }
+                        1u32 => {
+                            let soft = u / (1.0f32 + std.f32.abs(u))
+                            let fold = std.f32.sin(u * (1.0f32 + trash))
+                            soft * (1.0f32 - 0.5f32 * trash) + fold * (0.5f32 * trash)
+                        }
+                        2u32 => {
+                            let fz = std.f32.tanh(u * 1.5f32)
+                            fz * (1.0f32 - 0.4f32 * trash) + std.f32.abs(fz) * (0.4f32 * trash)
+                        }
+                        _ => wwise_dsp.clamp_f32(u, -1.0f32, 1.0f32, 0.0f32)
+                    }
+                    x = x * (1.0f32 - mix) + shaped * out_g * mix
+                }
+            }
+            x = dc_hpf.tick(x, mut filter_states[c][0])
+            x = post_lpf.tick(x, mut filter_states[c][1])
+            buf[c][i] = wwise_dsp.clamp_f32(x, -4.0f32, 4.0f32, 0.0f32)
+        }
+    }
+}
+
+priv fn process_mastering_suite(
+    p: MasteringSuiteParams,
+    mut st: MasteringSuiteState,
+    mut buf: [Vec<f32>],
+) {
+    let num_ch = buf.len()
+    let frames = common_frames(buf)
+    if frames == 0u64 {
+        return
+    }
+    ensure_vec_state2x6(mut st.eq_states, num_ch)
+    let eq_biquads = [
+        DspBiquad.design(p.eq_bands[0], wwise_dsp.RATE),
+        DspBiquad.design(p.eq_bands[1], wwise_dsp.RATE),
+        DspBiquad.design(p.eq_bands[2], wwise_dsp.RATE),
+        DspBiquad.design(p.eq_bands[3], wwise_dsp.RATE),
+        DspBiquad.design(p.eq_bands[4], wwise_dsp.RATE),
+        DspBiquad.design(p.eq_bands[5], wwise_dsp.RATE),
+    ]
+    let rate_f = wwise_dsp.RATE.to_f32()
+    let comp_att_s = if p.comp_attack_s > 0.0001f32 { p.comp_attack_s } else { 0.0001f32 }
+    let comp_rel_s = if p.comp_release_s > 0.001f32 { p.comp_release_s } else { 0.001f32 }
+    let comp_att = std.f32.exp(-1.0f32 / (comp_att_s * rate_f))
+    let comp_rel = std.f32.exp(-1.0f32 / (comp_rel_s * rate_f))
+    let comp_ratio = if p.comp_ratio > 1.0f32 { p.comp_ratio } else { 1.0f32 }
+    let comp_makeup = wwise_dsp.math.db_to_lin(p.comp_makeup_db)
+    let lim_rel_s = if p.limiter_release_s > 0.001f32 { p.limiter_release_s } else { 0.001f32 }
+    let lim_rel = std.f32.exp(-1.0f32 / (lim_rel_s * rate_f))
+    let lim_thresh = wwise_dsp.math.db_to_lin(p.limiter_threshold_db)
+    let lim_ceil = wwise_dsp.math.db_to_lin(p.limiter_ceiling_db)
+    let lim_bound = if lim_ceil > 0.01f32 { lim_ceil } else { 0.01f32 }
+    let master_gain = wwise_dsp.math.db_to_lin(p.master_output_gain_db)
+    let width = if p.width_enable {
+        (wwise_dsp.clamp_f32(p.stereo_width, -100.0f32, 100.0f32, 0.0f32) + 100.0f32) * 0.01f32
+    } else {
+        1.0f32
+    }
+
+    for i in 0u64..frames {
+        if p.eq_enable {
+            for c in 0u64..num_ch {
+                let s = buf[c][i]
+                for b in 0u64..6u64 {
+                    if p.eq_bands[b].on_off {
+                        s = eq_biquads[b].tick(s, mut st.eq_states[c][b])
+                    }
+                }
+                buf[c][i] = s
+            }
+        }
+        if p.comp_enable {
+            let peak: f32 = 0.0f32
+            for c in 0u64..num_ch {
+                let a = std.f32.abs(buf[c][i])
+                if a > peak { peak = a }
+            }
+            let alpha = if peak > st.comp_env { comp_att } else { comp_rel }
+            st.comp_env = alpha * st.comp_env + (1.0f32 - alpha) * peak
+            let env_db = if st.comp_env <= 1e-6f32 {
+                -96.3f32
+            } else {
+                wwise_dsp.math.fast_pow_to_db(st.comp_env * st.comp_env)
+            }
+            let gr_db = if env_db > p.comp_threshold_db {
+                (p.comp_threshold_db - env_db) * (1.0f32 - 1.0f32 / comp_ratio)
+            } else {
+                0.0f32
+            }
+            let g = wwise_dsp.math.db_to_lin(gr_db) * comp_makeup
+            for c in 0u64..num_ch {
+                buf[c][i] *= g
+            }
+        }
+        if p.width_enable && num_ch >= 2u64 {
+            let l = buf[0][i]
+            let r = buf[1][i]
+            let mid = 0.5f32 * (l + r)
+            let side = 0.5f32 * (l - r) * width
+            buf[0][i] = mid + side
+            buf[1][i] = mid - side
+        }
+        let out_peak: f32 = 0.0f32
+        for c in 0u64..num_ch {
+            buf[c][i] *= master_gain
+            let a = std.f32.abs(buf[c][i])
+            if a > out_peak { out_peak = a }
+        }
+        if p.limiter_enable {
+            if out_peak > st.lim_env {
+                st.lim_env = out_peak
+            } else {
+                st.lim_env = lim_rel * st.lim_env + (1.0f32 - lim_rel) * out_peak
+            }
+            let lim_g = if st.lim_env > lim_thresh && st.lim_env > 1e-6f32 {
+                let r = lim_ceil / st.lim_env
+                if r < 1.0f32 { r } else { 1.0f32 }
+            } else if lim_thresh > 1e-6f32 {
+                let r = lim_ceil / lim_thresh
+                if r < 1.0f32 { r } else { 1.0f32 }
+            } else {
+                1.0f32
+            }
+            for c in 0u64..num_ch {
+                buf[c][i] = wwise_dsp.clamp_f32(buf[c][i] * lim_g, -lim_bound, lim_bound, 0.0f32)
+            }
+        }
+    }
+}

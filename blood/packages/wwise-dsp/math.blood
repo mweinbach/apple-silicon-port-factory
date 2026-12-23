@@ -1,0 +1,319 @@
+/// Numeric primitives, decibel conversions, conversion graphs, and transition
+/// interpolation shared across the Wwise DSP pipeline.
+namespace wwise_dsp.math
+
+/// Default engine frame size in sample frames (`AkInitSettings::uNumSamplesPerFrame`).
+pub const FRAME: u64 = 512
+
+/// Default engine sample rate in Hz.
+pub const RATE: u32 = 48_000
+
+/// Nominal milliseconds per 512-sample buffer tick at 48 kHz (`floor(512 / 48) = 10`).
+pub const MS_PER_BUFFER_TICK: u32 = 10
+
+/// Fast dB-to-linear amplitude conversion (`AkMath::dBToLin` / `FastPow10`).
+///
+/// Relative error against `10^(dB / 20)` is up to ~1e-3 (0 dB maps to ~0.999039).
+pub fn db_to_lin(db: f32) -> f32 {
+    fast_pow10(db * 0.05f32)
+}
+
+/// Fast `10^x` approximation (`AkMath::FastPow10`), also used by logarithmic
+/// conversion-table scaling.
+///
+/// Returns `0.0` for `NaN` or `x < -37.0`, and `+inf` for `x > 38.533` so the
+/// IEEE-754 exponent-packing cast never wraps or traps on overflow.
+pub fn fast_pow10(x: f32) -> f32 {
+    if !(x >= -37.0f32) {
+        return 0.0f32
+    }
+    if x > 38.533f32 {
+        return std.f32.INFINITY
+    }
+    let t = x * 27_866_352.0f32 + 1_065_353_216.0f32
+    let u = t.to_u32()
+    let m = std.f32.from_bits(std.u32.wrapping_add(u & 0x007f_ffffu32, 0x3f80_0000u32))
+    let e = std.f32.from_bits(u & 0xff80_0000u32)
+    ((m * 0.325_189_77f32 + 0.020_805_772f32) * m + 0.653_043_45f32) * e
+}
+
+/// Exact `10^(dB * 0.05)`.
+pub fn db_to_lin_exact(db: f32) -> f32 {
+    std.f32.pow(10.0f32, db * 0.05f32)
+}
+
+/// Fast linear power-to-dB conversion (`10 * log10(p)`).
+///
+/// Returns `-f32.MAX` for `p <= 0.0` or `NaN`, and `+inf` for `+inf`.
+pub fn fast_pow_to_db(p: f32) -> f32 {
+    if !(p > 0.0f32) {
+        return -std.f32.MAX
+    }
+    if std.f32.is_infinite(p) {
+        return std.f32.INFINITY
+    }
+    let u = std.f32.to_bits(p)
+    let m = std.f32.from_bits((u & 0x007f_ffffu32) + 0x3f80_0000u32)
+    let m1 = m + 1.0f32
+    (((m * m * m - 1.0f32) * 1.158_118_6f32) / (m1 * m1 * m1)) * 10.0f32
+        + (((u >> 23u32) & 0xffu32).to_f32() - 127.0f32) * 3.010_300_2f32
+}
+
+/// Evaluate one normalized `AkCurveInterpolation` shape for `t` clamped to `[0, 1]`.
+///
+/// `0` Log3, `1` Sine, `2` Log1, `3` InvSCurve, `4` Linear, `5` SCurve,
+/// `6` Exp1, `7` SineRecip, `8` Exp3, `9` Constant.
+pub fn interp_shape(shape: u32, raw_t: f32) -> f32 {
+    let t = wwise_dsp.clamp_f32(raw_t, 0.0f32, 1.0f32, 0.0f32)
+    let half_pi = std.f32.HALF_PI
+    match shape {
+        0u32 => {
+            let u = 1.0f32 - t
+            1.0f32 - u * u * u
+        }
+        1u32 => std.f32.sin(t * half_pi)
+        2u32 => 1.0f32 - std.f32.pow(1.0f32 - t, 1.41f32)
+        3u32 => if t < 0.5f32 {
+            let u = 1.0f32 - 2.0f32 * t
+            0.5f32 * (1.0f32 - u * u)
+        } else {
+            let u = 2.0f32 * t - 1.0f32
+            0.5f32 + 0.5f32 * u * u
+        }
+        5u32 => 0.5f32 * (1.0f32 - std.f32.cos(std.f32.PI * t))
+        6u32 => std.f32.pow(t, 1.41f32)
+        7u32 => 1.0f32 - std.f32.cos(t * half_pi)
+        8u32 => t * t * t
+        9u32 => 0.0f32
+        _ => t
+    }
+}
+
+priv fn inv_scurve_poly(u: f32) -> f32 {
+    let u2 = u * u
+    (((std.f32.from_bits(0x3b88_1741u32) - u2 * std.f32.from_bits(0x38c0_8e8fu32)) * u2
+        - std.f32.from_bits(0x3daa_a5d9u32)) * u2
+        + std.f32.from_bits(0x3eff_ffc7u32)) * u
+}
+
+/// Evaluate a Wwise RTPC / conversion graph (`CAkConversionTable::Convert`) at `x`.
+///
+/// Endpoints hold `points[0].to` when `!(x > points[0].from)` (including `NaN`)
+/// and `points[n - 1].to` when `x >= points[n - 1].from`. Constant segments
+/// (`shape == 9`) and degenerate segments (`from[i + 1] <= from[i]`) return `ya`
+/// directly without dividing by zero or multiplying `0.0 * inf`.
+///
+/// Scaling modes:
+/// - `2`: symmetric dB curve mapping `[-1, 1]` via fast `20 * log10`
+/// - `3`: logarithmic (`fast_pow10(y)`)
+/// - `4`: dB-to-linear (`fast_pow10(y * 0.05)`)
+/// - otherwise: linear identity (`y`)
+pub fn eval_graph(points: [wwise_format.bnk.hirc.GraphPoint], scaling: u8, x: f32) -> f32 {
+    let n = points.len()
+    if n == 0u64 {
+        return 0.0f32
+    }
+    let y: f32 = 0.0f32
+    if !(x > points[0].from) {
+        y = points[0].to
+    } else if x >= points[n - 1].from {
+        y = points[n - 1].to
+    } else {
+        let i: u64 = 0
+        while i + 1 < n && x >= points[i + 1].from {
+            i += 1
+        }
+        let x0 = points[i].from
+        let x1 = points[i + 1].from
+        let ya = points[i].to
+        let yb = points[i + 1].to
+        let shape = points[i].interp
+        if shape == 9u32 || !(x1 > x0) {
+            y = ya
+        } else {
+            let dy_raw = yb - ya
+            let dy = match shape {
+                2u32 => dy_raw * -0.5f32
+                6u32 => dy_raw * 0.5f32
+                _ => dy_raw
+            }
+            let dx_f32 = x1 - x0
+            let off_f32 = x - x0
+            let t: f32 = if std.f32.is_finite(dx_f32) && std.f32.is_finite(off_f32) && dx_f32 > 0.0f32 {
+                let inv: f32 = 1.0f32 / dx_f32
+                let scaled_inv = match shape {
+                    4u32 => inv * dy
+                    1u32 | 7u32 => inv * 1.570_796_4f32
+                    3u32 | 5u32 => inv * std.f32.PI
+                    _ => inv
+                }
+                off_f32 * scaled_inv
+            } else {
+                let u64_val = (x.to_f64() - x0.to_f64()) / (x1.to_f64() - x0.to_f64())
+                let u = wwise_dsp.clamp_f32(u64_val.to_f32(), 0.0f32, 1.0f32, 0.0f32)
+                match shape {
+                    4u32 => u * dy
+                    1u32 | 7u32 => u * 1.570_796_4f32
+                    3u32 | 5u32 => u * std.f32.PI
+                    _ => u
+                }
+            }
+            y = match shape {
+                4u32 => t + ya
+                0u32 => {
+                    let u = 1.0f32 - t
+                    yb - u * u * (dy * u)
+                }
+                1u32 => {
+                    let a = std.f32.from_bits(0x3eba_c154u32) - t * std.f32.from_bits(0x3ded_c8bau32)
+                    let b = std.f32.from_bits(0x3ded_c8b9u32) - t * std.f32.from_bits(0x3d17_60c7u32)
+                    a *= t
+                    b = b * t * t
+                    a -= b
+                    a += std.f32.from_bits(0x3f7c_9c57u32) - t * std.f32.from_bits(0x3ea0_d125u32)
+                    a * t * dy + ya
+                }
+                2u32 => (t - 3.0f32) * t * dy + ya
+                3u32 => if t > 1.570_796_4f32 {
+                    (1.0f32 - inv_scurve_poly(std.f32.PI - t)) * dy + ya
+                } else {
+                    inv_scurve_poly(t) * dy + ya
+                }
+                5u32 => {
+                    let t2 = t * t
+                    let p = ((t2 * std.f32.from_bits(0x39fe_3151u32) - std.f32.from_bits(0x3ca0_ad34u32)) * t2
+                        + std.f32.from_bits(0x3e7d_9e76u32)) * t2
+                        + std.f32.from_bits(0x3a36_a2e4u32)
+                    let pm = if p < 1.0f32 { p } else { 1.0f32 }
+                    pm * dy + ya
+                }
+                6u32 => (t + 1.0f32) * t * dy + ya
+                7u32 => {
+                    let t2 = t * t
+                    let c = ((std.f32.from_bits(0x3d29_ef0fu32) - t2 * std.f32.from_bits(0x3aa6_9eb6u32)) * t2
+                        - std.f32.from_bits(0x3eff_f486u32)) * t2
+                        + std.f32.from_bits(0x3f7f_ff90u32)
+                    yb - c * dy
+                }
+                8u32 => dy * t * (t * t) + ya
+                _ => 0.0f32
+            }
+        }
+    }
+    match scaling {
+        2u8 => {
+            let s: f32 = if y >= 0.0f32 { -1.0f32 } else { 1.0f32 }
+            let m: f32 = if y >= 0.0f32 {
+                if y < 1.0f32 { y } else { 1.0f32 }
+            } else if y >= -1.0f32 {
+                if y < 1.0f32 { y } else { 1.0f32 }
+            } else {
+                -1.0f32
+            }
+            let x0 = s * m + 1.0f32
+            let u = std.f32.to_bits(x0)
+            let mm = std.f32.from_bits((u & 0x007f_ffffu32) + 0x3f80_0000u32)
+            let m1 = mm + 1.0f32
+            let num = (mm * mm * mm - 1.0f32) * std.f32.from_bits(0x3f94_3d3bu32)
+            let r = (num / (m1 * m1 * m1)) * 20.0f32
+                + (((u >> 23u32) & 0xffu32).to_f32() - 127.0f32) * std.f32.from_bits(0x40c0_a8c2u32)
+            r * s
+        }
+        3u8 => fast_pow10(y)
+        4u8 => fast_pow10(y * 0.05f32)
+        _ => y
+    }
+}
+
+/// Evaluate Wwise's polynomial transition curve (`AkInterpolation::InterpolateNoCheck`)
+/// for `t` in `[0, 1]`.
+pub fn ak_interpolate(t: f32, a: f32, b: f32, curve: u32) -> f32 {
+    match curve {
+        0u32 => {
+            let u = 1.0f32 - t
+            (a - b) * u * (u * u) + b
+        }
+        1u32 => {
+            let x3 = t * std.f32.from_bits(0x3fc9_0fdbu32)
+            let x2 = std.f32.from_bits(0x3e92_ad5cu32) - x3 * std.f32.from_bits(0x3dba_c154u32)
+            let x0 = t * std.f32.from_bits(0x4049_0fdbu32)
+            let t2 = t * t
+            let x4 = t * x2 * x0
+            let x1 = x3 * x2 * t2
+            x4 -= x1
+            let y2 = (std.f32.from_bits(0x3f7c_9c57u32) - x3 * std.f32.from_bits(0x3ea0_d125u32)) * x3
+            (x4 + y2) * (b - a) + a
+        }
+        2u32 => (t - 3.0f32) * t * ((a - b) * 0.5f32) + a
+        3u32 => {
+            let pi = std.f32.from_bits(0x4049_0fdbu32)
+            let x2 = t * pi
+            if t > 0.5f32 {
+                let x3 = pi - x2
+                let u2 = x3 * x3
+                let poly = ((std.f32.from_bits(0x3b88_1741u32) - u2 * std.f32.from_bits(0x38c0_8e8fu32)) * u2
+                    - std.f32.from_bits(0x3daa_a5d9u32)) * u2
+                    + std.f32.from_bits(0x3eff_ffc7u32)
+                (1.0f32 - poly * x3) * (b - a) + a
+            } else {
+                let t2 = t * t * std.f32.from_bits(0x411d_e9e7u32)
+                let poly = ((std.f32.from_bits(0x3b88_1741u32) - t2 * std.f32.from_bits(0x38c0_8e8fu32)) * t2
+                    - std.f32.from_bits(0x3daa_a5d9u32)) * t2
+                    + std.f32.from_bits(0x3eff_ffc7u32)
+                poly * x2 * (b - a) + a
+            }
+        }
+        4u32 => (b - a) * t + a
+        5u32 => {
+            let t2 = t * t * std.f32.from_bits(0x411d_e9e7u32)
+            let x0 = ((t2 * std.f32.from_bits(0x39fe_3151u32) - std.f32.from_bits(0x3ca0_ad34u32)) * t2
+                + std.f32.from_bits(0x3e7d_9e76u32)) * t2
+                + std.f32.from_bits(0x3a36_a2e4u32)
+            if x0 >= 1.0f32 {
+                x0 = 1.0f32
+            }
+            (b - a) * x0 + a
+        }
+        6u32 => (t + 1.0f32) * t * ((b - a) * 0.5f32) + a
+        7u32 => {
+            let t2 = t * t * std.f32.from_bits(0x401d_e9e7u32)
+            (((std.f32.from_bits(0x3d29_ef0fu32) - t2 * std.f32.from_bits(0x3aa6_9eb6u32)) * t2
+                - std.f32.from_bits(0x3eff_f486u32)) * t2
+                + std.f32.from_bits(0x3f7f_ff90u32)) * (a - b) + b
+        }
+        8u32 => (b - a) * t * (t * t) + a
+        _ => 0.0f32
+    }
+}
+
+/// Convert a fade duration in 48 kHz samples (`ms * 48`) into nominal buffer ticks
+/// using ceiling division without `u64` overflow.
+pub fn transition_ticks(len_samples: u64) -> u64 {
+    if len_samples == 0u64 {
+        return 0u64
+    }
+    let per = (MS_PER_BUFFER_TICK * RATE / 1000u32).to_u64()
+    (len_samples - 1u64) / per + 1u64
+}
+
+/// Evaluate a transition `from_val -> to_val` after `elapsed` of `ticks` total ticks.
+///
+/// Returns `to_val` once `elapsed >= ticks`. Divides in `f64` before casting to
+/// `f32` so durations exceeding `u32.MAX` never truncate. Mirrors `curve` to
+/// `8 - curve` when `to_val <= from_val` (except SCurve `5` and InvSCurve `3`).
+pub fn transition_value(from_val: f32, to_val: f32, curve: u32, elapsed: u64, ticks: u64) -> f32 {
+    if elapsed >= ticks {
+        return to_val
+    }
+    let t = if elapsed == 0u64 {
+        0.0f32
+    } else {
+        (elapsed.to_f64() / ticks.to_f64()).to_f32()
+    }
+    let eff_curve = if to_val <= from_val && curve != 3u32 && curve != 5u32 && curve <= 8u32 {
+        8u32 - curve
+    } else {
+        curve
+    }
+    ak_interpolate(t, from_val, to_val, eff_curve)
+}

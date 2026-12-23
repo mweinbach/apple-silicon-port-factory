@@ -1,0 +1,60 @@
+/// `wwise_dsp`: pure in-memory Wwise v145 DSP primitives, 3D spatial panner,
+/// attenuation curves, partitioned overlap-add FFT convolver, and FX processors.
+namespace wwise_dsp
+
+/// Default engine frame size in sample frames (`AkInitSettings::uNumSamplesPerFrame`).
+pub const FRAME: u64 = 512
+
+/// Default engine sample rate in Hz.
+pub const RATE: u32 = 48_000
+
+/// Typed error returned by DSP parsers and constructors.
+@derive(Eq, Show)
+pub enum DspError {
+    /// Input ended before the required byte count was available.
+    UnexpectedEof { offset: u64, needed: u64, available: u64 }
+    /// A size, index, or count calculation overflowed its integer width.
+    Overflow { detail: str }
+    /// Structural, magic-byte, or parameter validation failed.
+    InvalidFormat { detail: str }
+    /// An argument (e.g. FFT length, block length, channel count) was out of range.
+    InvalidArgument { detail: str }
+    /// A RIFF/WAVE container uses a codec not handled directly (e.g. Wwise-coded `.wem`).
+    UnsupportedCodec { format_tag: u16, bits_per_sample: u16, detail: str }
+}
+
+/// Convert a `port_bytes.BytesError` into a `DspError` with caller-supplied offset context.
+pub fn map_bytes_error(err: port_bytes.BytesError, offset: u64, available: u64) -> DspError {
+    match err {
+        .UnexpectedEof | .OutOfBounds => .UnexpectedEof { offset, needed: 0, available }
+        .Overflow => .Overflow { detail: "byte offset overflow" }
+        .InvalidUtf8 => .InvalidFormat { detail: "invalid UTF-8" }
+        .InvalidUtf16 => .InvalidFormat { detail: "invalid UTF-16" }
+        .InvalidGuid => .InvalidFormat { detail: "invalid GUID" }
+        .InvalidAlignment => .InvalidFormat { detail: "invalid alignment" }
+    }
+}
+
+/// Clamp `x` to `[lo, hi]`, returning `fallback` when `x` is `NaN`.
+/// Caller must ensure `lo <= hi`.
+pub fn clamp_f32(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if std.f32.is_nan(x) {
+        fallback
+    } else if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+/// Return the smaller of `a` and `b`.
+pub fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// Return the larger of `a` and `b`.
+pub fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}

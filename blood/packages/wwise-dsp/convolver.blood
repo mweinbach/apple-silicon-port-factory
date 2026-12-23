@@ -1,0 +1,1343 @@
+/// Wwise Convolution Reverb preprocessed IR parser (`uMediaType` 0 Float32 / 2 BFloat16),
+/// standard RIFF/WAVE PCM16 & IEEE float32 IR parser, pure-Blood radix-2 FFT, and
+/// uniformly partitioned overlap-add FFT convolution engine with lock-free Apple
+/// Accelerate `vDSP` acceleration and pure-Blood fallback.
+namespace wwise_dsp.convolver
+
+/// Header size of Wwise's preprocessed Convolution Reverb IR binary format.
+pub const WWISE_IR_HEADER_SIZE: u64 = 0x30
+
+/// Minimum allowed partition block length for `PreprocessedIr.from_time_domain`.
+pub const MIN_BLOCK_LENGTH: u64 = 16
+
+/// Maximum allowed partition block length for `PreprocessedIr.from_time_domain`
+/// (ensures `num_bins = block_length <= 32_768` never wraps `u16` and `fft_length <= 65_536`).
+pub const MAX_BLOCK_LENGTH: u64 = 32_768
+
+/// Maximum supported IR channel count.
+pub const MAX_IR_CHANNELS: u64 = 16
+
+/// Maximum supported partition count.
+pub const MAX_PARTITIONS: u64 = 65_536
+
+/// Spectral bin storage precision inside a Wwise preprocessed IR blob (`uMediaType`).
+@derive(Copy, Eq, Show)
+pub enum IrPrecision {
+    /// `uMediaType == 0`: IEEE-754 `f32` complex pairs `(re, im)` (8 bytes/bin).
+    Float32
+    /// `uMediaType == 2`: bfloat16 (upper 16 bits of IEEE-754 `f32`) complex pairs (4 bytes/bin).
+    BFloat16
+}
+
+/// Convert a raw `uMediaType` word (`0` or `2`) into `IrPrecision`.
+pub fn IrPrecision.from_media_type(media_type: u16) -> Option<IrPrecision> {
+    match media_type {
+        0u16 => .Some(.Float32)
+        2u16 => .Some(.BFloat16)
+        _ => .None
+    }
+}
+
+/// Convert `IrPrecision` back into its `uMediaType` wire tag.
+pub fn IrPrecision.to_media_type(p: IrPrecision) -> u16 {
+    match p {
+        .Float32 => 0u16
+        .BFloat16 => 2u16
+    }
+}
+
+/// Return the encoded byte width of one complex spectral bin.
+pub fn IrPrecision.bytes_per_bin(p: IrPrecision) -> u64 {
+    match p {
+        .Float32 => 8u64
+        .BFloat16 => 4u64
+    }
+}
+
+/// Expand a bfloat16 value (upper 16 bits of IEEE-754 binary32) to `f32`.
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    std.f32.from_bits(bits.to_u32() << 16u32)
+}
+
+/// Truncate an `f32` to its upper 16-bit bfloat16 representation.
+pub fn f32_to_bf16(v: f32) -> u16 {
+    (std.f32.to_bits(v) >> 16u32).to_u16()
+}
+
+/// Complex number `(re, im)` used by the FFT and convolver.
+@repr(C)
+@derive(Copy)
+pub struct Complex32 {
+    pub re: f32
+    pub im: f32
+}
+
+/// Construct a `Complex32` value.
+pub fn Complex32.new(re: f32, im: f32) -> Complex32 {
+    Complex32 { re, im }
+}
+
+/// Complex zero `(0.0, 0.0)`.
+pub fn Complex32.zero() -> Complex32 {
+    Complex32 { re: 0.0f32, im: 0.0f32 }
+}
+
+priv fn is_pow2(n: u64) -> bool {
+    n != 0u64 && (n & (n - 1u64)) == 0u64
+}
+
+priv fn next_pow2(n: u64) -> u64 {
+    if n <= 1u64 {
+        return 1u64
+    }
+    let shift = 64u64 - std.u64.leading_zeros(n - 1u64)
+    if shift >= 63u64 {
+        1u64 << 63u64
+    } else {
+        1u64 << shift
+    }
+}
+
+priv fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 { 0u64 } else { (a - 1u64) / b + 1u64 }
+}
+
+priv fn read_u16(bytes: [u8], off: u64) -> u16 fails { wwise_dsp.DspError } {
+    try { port_bytes.read_u16_le(bytes, off)? } catch {
+        err => fail wwise_dsp.map_bytes_error(err, off, bytes.len())
+    }
+}
+
+priv fn read_i16(bytes: [u8], off: u64) -> i16 fails { wwise_dsp.DspError } {
+    try { port_bytes.read_i16_le(bytes, off)? } catch {
+        err => fail wwise_dsp.map_bytes_error(err, off, bytes.len())
+    }
+}
+
+priv fn read_u32(bytes: [u8], off: u64) -> u32 fails { wwise_dsp.DspError } {
+    try { port_bytes.read_u32_le(bytes, off)? } catch {
+        err => fail wwise_dsp.map_bytes_error(err, off, bytes.len())
+    }
+}
+
+priv fn read_f32(bytes: [u8], off: u64) -> f32 fails { wwise_dsp.DspError } {
+    try { port_bytes.read_f32_le(bytes, off)? } catch {
+        err => fail wwise_dsp.map_bytes_error(err, off, bytes.len())
+    }
+}
+
+priv fn read_fourcc(bytes: [u8], off: u64) -> port_bytes.FourCc fails { wwise_dsp.DspError } {
+    try { port_bytes.read_fourcc(bytes, off)? } catch {
+        err => fail wwise_dsp.map_bytes_error(err, off, bytes.len())
+    }
+}
+
+priv fn checked_mul(a: u64, b: u64, detail: str) -> u64 fails { wwise_dsp.DspError } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch {
+        _ => fail .Overflow { detail: detail.clone() }
+    }
+}
+
+priv fn checked_add(a: u64, b: u64, detail: str) -> u64 fails { wwise_dsp.DspError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch {
+        _ => fail .Overflow { detail: detail.clone() }
+    }
+}
+
+/// Pure-Blood iterative radix-2 Cooley-Tukey FFT/IFFT with precomputed
+/// bit-reversal and stage twiddle tables.
+pub struct Radix2Fft {
+    priv n: u64
+    priv log2: u32
+    priv bit_rev: Vec<u64>
+    /// Forward twiddles `exp(-j * 2*pi*k / len)` per stage; inverse conjugates `im`.
+    priv twiddles_fwd: Vec<Vec<Complex32>>
+}
+
+/// Construct a radix-2 FFT plan for a power-of-two length `n >= 2`.
+pub fn Radix2Fft.new(n: u64) -> Radix2Fft fails { wwise_dsp.DspError } {
+    if !is_pow2(n) || n < 2u64 {
+        fail .InvalidArgument { detail: "FFT size must be a power of two >= 2" }
+    }
+    let bits = std.u64.trailing_zeros(n).to_u32()
+    let shift = 64u64 - bits.to_u64()
+    let bit_rev: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        bit_rev.push(std.u64.reverse_bits(i) >> shift)
+    }
+    let twiddles_fwd: Vec<Vec<Complex32>> = Vec.with_capacity(bits.to_u64())
+    let half: u64 = 1
+    while half < n {
+        let len = half * 2u64
+        let step = -2.0f32 * std.f32.PI / len.to_f32()
+        let stage: Vec<Complex32> = Vec.with_capacity(half)
+        for k in 0u64..half {
+            let ang = step * k.to_f32()
+            let (s, c) = std.f32.sin_cos(ang)
+            stage.push(Complex32.new(c, s))
+        }
+        twiddles_fwd.push(stage)
+        half = len
+    }
+    Radix2Fft { n, log2: bits, bit_rev, twiddles_fwd }
+}
+
+/// FFT length `N`.
+pub fn Radix2Fft.len(fft: Radix2Fft) -> u64 {
+    fft.n
+}
+
+/// Base-2 logarithm of the FFT length (`log2(N)`).
+pub fn Radix2Fft.log2_n(fft: Radix2Fft) -> u32 {
+    fft.log2
+}
+
+priv fn radix2_transform(fft: Radix2Fft, mut data: [Complex32], inverse: bool) {
+    let n = fft.n
+    if data.len() < n {
+        return
+    }
+    for i in 0u64..n {
+        let j = fft.bit_rev[i]
+        if i < j {
+            let tmp = data[i]
+            data[i] = data[j]
+            data[j] = tmp
+        }
+    }
+    let half: u64 = 1
+    for si in 0u64..fft.twiddles_fwd.len() {
+        let len = half * 2u64
+        let base: u64 = 0
+        while base < n {
+            for k in 0u64..half {
+                let w = fft.twiddles_fwd[si][k]
+                let w_im = if inverse { -w.im } else { w.im }
+                let u = data[base + k]
+                let v = data[base + k + half]
+                let t_re = v.re * w.re - v.im * w_im
+                let t_im = v.re * w_im + v.im * w.re
+                data[base + k] = Complex32.new(u.re + t_re, u.im + t_im)
+                data[base + k + half] = Complex32.new(u.re - t_re, u.im - t_im)
+            }
+            base += len
+        }
+        half = len
+    }
+}
+
+/// In-place unscaled forward DFT: `X[k] = sum_n x[n] * exp(-j 2*pi*k*n / N)`.
+pub fn Radix2Fft.forward(fft: Radix2Fft, mut data: [Complex32]) {
+    radix2_transform(fft, mut data, false)
+}
+
+/// In-place unscaled inverse DFT: `x[n] = sum_k X[k] * exp(+j 2*pi*k*n / N)`.
+pub fn Radix2Fft.inverse_unscaled(fft: Radix2Fft, mut data: [Complex32]) {
+    radix2_transform(fft, mut data, true)
+}
+
+/// In-place scaled inverse DFT: `x[n] = (1/N) * sum_k X[k] * exp(+j 2*pi*k*n / N)`.
+pub fn Radix2Fft.inverse(fft: Radix2Fft, mut data: [Complex32]) {
+    radix2_transform(fft, mut data, true)
+    let inv_n = 1.0f32 / fft.n.to_f32()
+    let n = wwise_dsp.min_u64(data.len(), fft.n)
+    for i in 0u64..n {
+        data[i] = Complex32.new(data[i].re * inv_n, data[i].im * inv_n)
+    }
+}
+
+/// Pure-Blood split-complex multiply-accumulate: `acc[i] += a[i] * b[i]` for `0..len`.
+pub fn zvma_scalar(
+    a_re: [f32],
+    a_im: [f32],
+    b_re: [f32],
+    b_im: [f32],
+    mut acc_re: [f32],
+    mut acc_im: [f32],
+    len: u64,
+) {
+    for i in 0u64..len {
+        let ar = a_re[i]
+        let ai = a_im[i]
+        let br = b_re[i]
+        let bi = b_im[i]
+        acc_re[i] += ar * br - ai * bi
+        acc_im[i] += ar * bi + ai * br
+    }
+}
+
+/// Pure-Blood zero-padded real-to-complex forward FFT matching Apple `vDSP_fft_zrip`
+/// conventions: packed `(Re(DC), Re(Nyquist))` at bin 0, bins `1..N/2`, with the
+/// matching factor of `2.0` applied so FDL entries are interchangeable between
+/// `vDSP` and the pure-Blood fallback.
+pub fn fft_real_fwd_scalar(
+    fft: Radix2Fft,
+    mut scratch: [Complex32],
+    time_in: [f32],
+    mut dst_re: [f32],
+    mut dst_im: [f32],
+) {
+    let n = fft.n
+    let nyq = n >> 1u64
+    let copy_len = wwise_dsp.min_u64(time_in.len(), n)
+    for i in 0u64..copy_len {
+        scratch[i] = Complex32.new(time_in[i], 0.0f32)
+    }
+    for i in copy_len..n {
+        scratch[i] = Complex32.zero()
+    }
+    fft.forward(mut scratch)
+    dst_re[0] = scratch[0].re * 2.0f32
+    dst_im[0] = scratch[nyq].re * 2.0f32
+    for k in 1u64..nyq {
+        dst_re[k] = scratch[k].re * 2.0f32
+        dst_im[k] = scratch[k].im * 2.0f32
+    }
+}
+
+/// Pure-Blood packed split-complex to real inverse FFT matching Apple `vDSP_fft_zrip`
+/// conventions: unscaled inverse DFT followed by multiplying `dst_real[0..scale_len]`
+/// by `scale` (pass `0.5 / N` when paired with `fft_real_fwd_scalar` or `vDSP`).
+pub fn fft_real_inv_scalar(
+    fft: Radix2Fft,
+    mut scratch: [Complex32],
+    spec_re: [f32],
+    spec_im: [f32],
+    mut dst_real: [f32],
+    scale_len: u64,
+    scale: f32,
+) {
+    let n = fft.n
+    let nyq = n >> 1u64
+    scratch[0] = Complex32.new(spec_re[0], 0.0f32)
+    for k in 1u64..nyq {
+        let re = spec_re[k]
+        let im = spec_im[k]
+        scratch[k] = Complex32.new(re, im)
+        scratch[n - k] = Complex32.new(re, -im)
+    }
+    scratch[nyq] = Complex32.new(spec_im[0], 0.0f32)
+    fft.inverse_unscaled(mut scratch)
+    let sl = wwise_dsp.min_u64(scale_len, n)
+    for i in 0u64..sl {
+        dst_real[i] = scratch[i].re * scale
+    }
+    for i in sl..n {
+        dst_real[i] = scratch[i].re
+    }
+}
+
+/// Parsed impulse response ready for partitioned overlap-add FFT convolution.
+pub struct PreprocessedIr {
+    pub block_length: u64
+    pub precision: IrPrecision
+    pub fft_length: u64
+    pub sample_rate: u32
+    pub channel_config: u32
+    pub num_channels: u64
+    pub orig_partitions: u32
+    pub ir_metric: f32
+    pub ir_level_db: f32
+    pub num_partitions: u64
+    pub channel_stride_bins: u64
+    pub max_bins_per_partition: u64
+    /// Number of stored complex bins for each partition `0..num_partitions`.
+    pub partition_bins: Vec<u16>
+    /// Start bin offset for each partition within `channels[ch]`.
+    pub partition_offsets: Vec<u64>
+    /// Decoded complex spectra per channel (`channels[ch][partition_offsets[p] + k]`).
+    pub channels: Vec<Vec<Complex32>>
+}
+
+/// Parse a Convolution Reverb IR from either a standard RIFF/WAVE PCM16/float32
+/// file (default `block_length = 1024`) or Wwise's 48-byte-header preprocessed
+/// partitioned FFT format.
+///
+/// Wwise-coded `.wem` containers (e.g. Vorbis, ADPCM, Opus) fail with
+/// `DspError.UnsupportedCodec` so higher layers can decode them externally and
+/// call `PreprocessedIr.from_time_domain`.
+pub fn PreprocessedIr.parse(bytes: [u8]) -> PreprocessedIr fails { wwise_dsp.DspError } {
+    if bytes.len() >= 12u64 {
+        let riff = read_fourcc(bytes, 0u64)?
+        let wave = read_fourcc(bytes, 8u64)?
+        if riff == port_bytes.FourCc.from_bytes(b"RIFF")
+            && wave == port_bytes.FourCc.from_bytes(b"WAVE")
+        {
+            return PreprocessedIr.parse_riff_wave_pcm(bytes, 1024u64)?
+        }
+    }
+    PreprocessedIr.parse_wwise_preprocessed(bytes)?
+}
+
+/// Parse Wwise's 48-byte-header preprocessed Convolution Reverb IR binary format
+/// (`uMediaType` `0` Float32 or `2` BFloat16).
+pub fn PreprocessedIr.parse_wwise_preprocessed(bytes: [u8]) -> PreprocessedIr fails { wwise_dsp.DspError } {
+    if bytes.len() <= WWISE_IR_HEADER_SIZE {
+        fail .InvalidFormat { detail: "Wwise IR media too small" }
+    }
+    let block_length = read_u16(bytes, 0x00u64)?.to_u64()
+    let media_type = read_u16(bytes, 0x02u64)?
+    let .Some(precision) = IrPrecision.from_media_type(media_type) else {
+        fail .UnsupportedCodec {
+            format_tag: media_type
+            bits_per_sample: 0u16
+            detail: "unsupported Wwise IR media type $media_type"
+        }
+    }
+    let fft_length = read_u32(bytes, 0x04u64)?.to_u64()
+    let sample_rate = read_u32(bytes, 0x08u64)?
+    let channel_config = read_u32(bytes, 0x0cu64)?
+    let num_channels = (channel_config & 0xffu32).to_u64()
+    let orig_partitions = read_u32(bytes, 0x10u64)?
+    let ir_metric = read_f32(bytes, 0x14u64)?
+    let ir_level_db = read_f32(bytes, 0x18u64)?
+    let num_partitions = read_u32(bytes, 0x1cu64)?.to_u64()
+    let channel_stride_bins = read_u32(bytes, 0x20u64)?.to_u64()
+    let max_bins_raw = read_u16(bytes, 0x24u64)?.to_u64()
+
+    if !is_pow2(block_length) || block_length > MAX_BLOCK_LENGTH {
+        fail .InvalidFormat { detail: "invalid Wwise IR block_length $block_length" }
+    }
+    if fft_length < block_length * 2u64 || !is_pow2(fft_length) || fft_length > 65_536u64 {
+        fail .InvalidFormat { detail: "invalid Wwise IR fft_length $fft_length" }
+    }
+    if sample_rate == 0u32 {
+        fail .InvalidFormat { detail: "invalid Wwise IR sample_rate 0" }
+    }
+    if num_channels == 0u64 || num_channels > MAX_IR_CHANNELS {
+        fail .InvalidFormat { detail: "invalid Wwise IR channel count $num_channels" }
+    }
+    if num_partitions == 0u64 || num_partitions > MAX_PARTITIONS {
+        fail .InvalidFormat { detail: "invalid Wwise IR num_partitions $num_partitions" }
+    }
+
+    let table_bytes = checked_mul(num_partitions, 2u64, "Wwise IR partition table overflow")?
+    let aligned_table = (checked_add(table_bytes, 15u64, "Wwise IR table align overflow")?) & (std.u64.MAX ^ 15u64)
+    let data_offset = checked_add(WWISE_IR_HEADER_SIZE, aligned_table, "Wwise IR data offset overflow")?
+    if bytes.len() < data_offset {
+        fail .UnexpectedEof { offset: WWISE_IR_HEADER_SIZE, needed: data_offset, available: bytes.len() }
+    }
+
+    let partition_bins: Vec<u16> = Vec.with_capacity(num_partitions)
+    let partition_offsets: Vec<u64> = Vec.with_capacity(num_partitions)
+    let total_bins: u64 = 0
+    let bin_cap = fft_length / 2u64 + 1u64
+    for p in 0u64..num_partitions {
+        let nb = read_u16(bytes, WWISE_IR_HEADER_SIZE + p * 2u64)?
+        let nb_u64 = nb.to_u64()
+        if nb_u64 > bin_cap {
+            fail .InvalidFormat { detail: "Wwise IR partition $p bin count $nb exceeds $bin_cap" }
+        }
+        partition_offsets.push(total_bins)
+        partition_bins.push(nb)
+        total_bins = checked_add(total_bins, nb_u64, "Wwise IR bin count overflow")?
+    }
+    if channel_stride_bins < total_bins {
+        fail .InvalidFormat { detail: "Wwise IR channel_stride_bins smaller than sum of partition bins" }
+    }
+
+    let bpb = precision.bytes_per_bin()
+    let ch_bytes = checked_mul(channel_stride_bins, bpb, "Wwise IR channel byte size overflow")?
+    let payload_bytes = checked_mul(num_channels, ch_bytes, "Wwise IR payload size overflow")?
+    let needed = checked_add(data_offset, payload_bytes, "Wwise IR total size overflow")?
+    if bytes.len() < needed {
+        fail .UnexpectedEof { offset: data_offset, needed, available: bytes.len() }
+    }
+
+    let channels: Vec<Vec<Complex32>> = Vec.with_capacity(num_channels)
+    for c in 0u64..num_channels {
+        let ch_base = data_offset + c * ch_bytes
+        let bins: Vec<Complex32> = Vec.with_capacity(total_bins)
+        match precision {
+            .BFloat16 => for k in 0u64..total_bins {
+                let off = ch_base + k * 4u64
+                let re = bf16_to_f32(read_u16(bytes, off)?)
+                let im = bf16_to_f32(read_u16(bytes, off + 2u64)?)
+                bins.push(Complex32.new(re, im))
+            }
+            .Float32 => for k in 0u64..total_bins {
+                let off = ch_base + k * 8u64
+                let re = read_f32(bytes, off)?
+                let im = read_f32(bytes, off + 4u64)?
+                bins.push(Complex32.new(re, im))
+            }
+        }
+        channels.push(bins)
+    }
+
+    PreprocessedIr {
+        block_length
+        precision
+        fft_length
+        sample_rate
+        channel_config
+        num_channels
+        orig_partitions
+        ir_metric
+        ir_level_db
+        num_partitions
+        channel_stride_bins
+        max_bins_per_partition: if max_bins_raw == 0u64 { fft_length / 2u64 } else { max_bins_raw }
+        partition_bins
+        partition_offsets
+        channels
+    }
+}
+
+/// Validate the standard `KSDATAFORMAT_SUBTYPE` GUID tail
+/// (`0000-0010-8000-00aa00389b71`) for `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`).
+priv fn is_ksdataformat_tail(g: port_bytes.Guid) -> bool {
+    g.data2 == 0x0000u16
+        && g.data3 == 0x0010u16
+        && g.data4[0] == 0x80u8
+        && g.data4[1] == 0x00u8
+        && g.data4[2] == 0x00u8
+        && g.data4[3] == 0xaau8
+        && g.data4[4] == 0x00u8
+        && g.data4[5] == 0x38u8
+        && g.data4[6] == 0x9bu8
+        && g.data4[7] == 0x71u8
+}
+
+/// Parse a standard `RIFF`/`WAVE` impulse response (uncompressed PCM16 or IEEE
+/// float32, including `WAVE_FORMAT_EXTENSIBLE` `0xFFFE` with a valid
+/// `KSDATAFORMAT_SUBTYPE` GUID) into partitioned FFT form.
+///
+/// Fails with `DspError.UnsupportedCodec` for Wwise-coded `.wem` streams or
+/// non-PCM/float32 subformats.
+pub fn PreprocessedIr.parse_riff_wave_pcm(bytes: [u8], block_length: u64) -> PreprocessedIr fails { wwise_dsp.DspError } {
+    if bytes.len() < 12u64 {
+        fail .UnexpectedEof { offset: 0u64, needed: 12u64, available: bytes.len() }
+    }
+    let riff = read_fourcc(bytes, 0u64)?
+    let wave = read_fourcc(bytes, 8u64)?
+    if riff != port_bytes.FourCc.from_bytes(b"RIFF")
+        || wave != port_bytes.FourCc.from_bytes(b"WAVE")
+    {
+        fail .InvalidFormat { detail: "not a RIFF/WAVE container" }
+    }
+
+    let fmt_tag = port_bytes.FourCc.from_bytes(b"fmt ")
+    let data_tag = port_bytes.FourCc.from_bytes(b"data")
+    let has_fmt = false
+    let format_tag: u16 = 0
+    let num_channels: u16 = 0
+    let sample_rate: u32 = 0
+    let bits_per_sample: u16 = 0
+    let has_valid_ext = false
+    let ext_subformat: u16 = 0
+    let has_data = false
+    let data_start: u64 = 0
+    let data_end: u64 = 0
+
+    let pos: u64 = 12
+    while pos <= bytes.len() && bytes.len() - pos >= 8u64 {
+        let id = read_fourcc(bytes, pos)?
+        let sz = read_u32(bytes, pos + 4u64)?.to_u64()
+        let body_start = pos + 8u64
+        let avail = bytes.len() - body_start
+        let body_len = wwise_dsp.min_u64(sz, avail)
+        let body_end = body_start + body_len
+        if id == fmt_tag {
+            if sz > avail || body_len < 16u64 {
+                fail .InvalidFormat { detail: "RIFF/WAVE fmt chunk truncated or too small" }
+            }
+            has_fmt = true
+            format_tag = read_u16(bytes, body_start)?
+            num_channels = read_u16(bytes, body_start + 2u64)?
+            sample_rate = read_u32(bytes, body_start + 4u64)?
+            bits_per_sample = read_u16(bytes, body_start + 14u64)?
+            has_valid_ext = false
+            ext_subformat = 0u16
+            if format_tag == 0xfffeu16 && body_len >= 40u64 {
+                let cb_size = read_u16(bytes, body_start + 16u64)?
+                if cb_size >= 22u16 {
+                    let guid = try { port_bytes.read_guid_le(bytes, body_start + 24u64)? } catch {
+                        err => fail wwise_dsp.map_bytes_error(err, body_start + 24u64, bytes.len())
+                    }
+                    if is_ksdataformat_tail(guid) && (guid.data1 == 1u32 || guid.data1 == 3u32) {
+                        has_valid_ext = true
+                        ext_subformat = guid.data1.to_u16()
+                    }
+                }
+            }
+        } else if id == data_tag {
+            has_data = true
+            data_start = body_start
+            data_end = body_end
+        }
+        let padded = std.u64.saturating_add(sz, sz & 1u64)
+        pos = std.u64.saturating_add(body_start, padded)
+    }
+
+    if !has_fmt {
+        fail .InvalidFormat { detail: "RIFF/WAVE missing fmt chunk" }
+    }
+    let nch = num_channels.to_u64()
+    if nch == 0u64 || nch > MAX_IR_CHANNELS {
+        fail .InvalidFormat { detail: "invalid RIFF/WAVE channel count $num_channels" }
+    }
+    if sample_rate == 0u32 {
+        fail .InvalidFormat { detail: "invalid RIFF/WAVE sample_rate 0" }
+    }
+
+    let eff_tag = if format_tag == 0xfffeu16 {
+        if !has_valid_ext {
+            fail .UnsupportedCodec {
+                format_tag
+                bits_per_sample
+                detail: "WAVEFORMATEXTENSIBLE requires valid KSDATAFORMAT_SUBTYPE PCM/IEEE_FLOAT GUID"
+            }
+        }
+        ext_subformat
+    } else {
+        format_tag
+    }
+
+    if !((eff_tag == 1u16 && bits_per_sample == 16u16) || (eff_tag == 3u16 && bits_per_sample == 32u16)) {
+        fail .UnsupportedCodec {
+            format_tag: eff_tag
+            bits_per_sample
+            detail: "unsupported RIFF/WAVE format tag $eff_tag ($bits_per_sample bits)"
+        }
+    }
+
+    if !has_data {
+        fail .InvalidFormat { detail: "RIFF/WAVE missing data chunk" }
+    }
+    let data_len = data_end - data_start
+    let planar: Vec<Vec<f32>> = Vec.with_capacity(nch)
+    if eff_tag == 1u16 {
+        let frame_bytes = nch * 2u64
+        let frames = data_len / frame_bytes
+        for _ in 0u64..nch {
+            planar.push(Vec.with_capacity(frames))
+        }
+        for f in 0u64..frames {
+            for c in 0u64..nch {
+                let off = data_start + (f * nch + c) * 2u64
+                let s = read_i16(bytes, off)?
+                planar[c].push(s.to_f32() / 32_768.0f32)
+            }
+        }
+    } else {
+        let frame_bytes = nch * 4u64
+        let frames = data_len / frame_bytes
+        for _ in 0u64..nch {
+            planar.push(Vec.with_capacity(frames))
+        }
+        for f in 0u64..frames {
+            for c in 0u64..nch {
+                let off = data_start + (f * nch + c) * 4u64
+                let s = read_f32(bytes, off)?
+                planar[c].push(s)
+            }
+        }
+    }
+    PreprocessedIr.from_time_domain(sample_rate, block_length, planar, .Float32)?
+}
+
+/// Partition planar time-domain impulse responses into zero-padded FFT blocks
+/// (`fft_length = 2 * block_length`).
+///
+/// `block_length` must be a power of two in `16..=32_768` so `num_bins` fits
+/// safely in `u16` without wrapping.
+pub fn PreprocessedIr.from_time_domain(
+    sample_rate: u32,
+    block_length: u64,
+    time_channels: [Vec<f32>],
+    precision: IrPrecision,
+) -> PreprocessedIr fails { wwise_dsp.DspError } {
+    if !is_pow2(block_length) || block_length < MIN_BLOCK_LENGTH || block_length > MAX_BLOCK_LENGTH {
+        fail .InvalidArgument { detail: "block_length must be a power of two in 16..=32768" }
+    }
+    let nch = time_channels.len()
+    if nch == 0u64 || nch > MAX_IR_CHANNELS {
+        fail .InvalidArgument { detail: "time-domain IR channel count must be in 1..=16" }
+    }
+    let max_len: u64 = 0
+    for c in 0u64..nch {
+        max_len = wwise_dsp.max_u64(max_len, time_channels[c].len())
+    }
+    if max_len == 0u64 {
+        fail .InvalidArgument { detail: "time-domain IR has 0 samples" }
+    }
+
+    let fft_length = block_length * 2u64
+    let num_bins = fft_length / 2u64
+    let num_partitions = div_ceil_u64(max_len, block_length)
+    if num_partitions > MAX_PARTITIONS {
+        fail .InvalidArgument { detail: "time-domain IR exceeds maximum partition count" }
+    }
+    let channel_stride_bins = checked_mul(num_partitions, num_bins, "IR channel stride overflow")?
+    let fft = Radix2Fft.new(fft_length)?
+
+    let partition_bins = Vec.filled(num_partitions, num_bins.to_u16())
+    let partition_offsets: Vec<u64> = Vec.with_capacity(num_partitions)
+    for p in 0u64..num_partitions {
+        partition_offsets.push(p * num_bins)
+    }
+
+    let channels: Vec<Vec<Complex32>> = Vec.with_capacity(nch)
+    let buf = Vec.filled(fft_length, Complex32.zero())
+    for c in 0u64..nch {
+        let tc_len = time_channels[c].len()
+        let ch_spec: Vec<Complex32> = Vec.with_capacity(channel_stride_bins)
+        for p in 0u64..num_partitions {
+            let start = p * block_length
+            let take = if start < tc_len { wwise_dsp.min_u64(tc_len - start, block_length) } else { 0u64 }
+            for i in 0u64..take {
+                buf[i] = Complex32.new(time_channels[c][start + i], 0.0f32)
+            }
+            for i in take..fft_length {
+                buf[i] = Complex32.zero()
+            }
+            fft.forward(mut buf)
+            // Packed real-FFT layout: bin 0 stores `(Re(DC), Re(Nyquist))`.
+            buf[0] = Complex32.new(buf[0].re, buf[num_bins].re)
+            for k in 0u64..num_bins {
+                let bin = buf[k]
+                match precision {
+                    .Float32 => ch_spec.push(bin)
+                    .BFloat16 => ch_spec.push(Complex32.new(
+                        bf16_to_f32(f32_to_bf16(bin.re)),
+                        bf16_to_f32(f32_to_bf16(bin.im)),
+                    ))
+                }
+            }
+        }
+        channels.push(ch_spec)
+    }
+
+    let nch_u32 = nch.to_u32()
+    let mask: u32 = match nch_u32 {
+        1u32 => 0x0004u32
+        2u32 => 0x0003u32
+        4u32 => 0x0033u32
+        6u32 => 0x060fu32
+        _ => 0u32
+    }
+    let channel_config = nch_u32 | (1u32 << 8u32) | (mask << 12u32)
+    let sr_safe = if sample_rate == 0u32 { 1u32 } else { sample_rate }
+
+    PreprocessedIr {
+        block_length
+        precision
+        fft_length
+        sample_rate
+        channel_config
+        num_channels: nch
+        orig_partitions: num_partitions.to_u32()
+        ir_metric: max_len.to_f32() / sr_safe.to_f32()
+        ir_level_db: 0.0f32
+        num_partitions
+        channel_stride_bins
+        max_bins_per_partition: num_bins
+        partition_bins
+        partition_offsets
+        channels
+    }
+}
+
+/// Serialize a `PreprocessedIr` into Wwise's binary preprocessed IR container.
+pub fn PreprocessedIr.encode_wwise_bytes(ir: PreprocessedIr, precision: IrPrecision) -> Vec<u8> {
+    let table_bytes = ir.num_partitions * 2u64
+    let aligned_table = (table_bytes + 15u64) & (std.u64.MAX ^ 15u64)
+    let data_offset = WWISE_IR_HEADER_SIZE + aligned_table
+    let bpb = precision.bytes_per_bin()
+    let total_size = data_offset + ir.num_channels * ir.channel_stride_bins * bpb
+    let out = Vec.filled(total_size, 0u8)
+
+    std.bytes.store_u16_le_slice(mut out, 0x00u64, ir.block_length.to_u16())
+    std.bytes.store_u16_le_slice(mut out, 0x02u64, precision.to_media_type())
+    std.bytes.store_u32_le_slice(mut out, 0x04u64, ir.fft_length.to_u32())
+    std.bytes.store_u32_le_slice(mut out, 0x08u64, ir.sample_rate)
+    std.bytes.store_u32_le_slice(mut out, 0x0cu64, ir.channel_config)
+    std.bytes.store_u32_le_slice(mut out, 0x10u64, ir.orig_partitions)
+    std.bytes.store_u32_le_slice(mut out, 0x14u64, std.f32.to_bits(ir.ir_metric))
+    std.bytes.store_u32_le_slice(mut out, 0x18u64, std.f32.to_bits(ir.ir_level_db))
+    std.bytes.store_u32_le_slice(mut out, 0x1cu64, ir.num_partitions.to_u32())
+    std.bytes.store_u32_le_slice(mut out, 0x20u64, ir.channel_stride_bins.to_u32())
+    std.bytes.store_u16_le_slice(mut out, 0x24u64, ir.max_bins_per_partition.to_u16())
+
+    for p in 0u64..ir.num_partitions {
+        std.bytes.store_u16_le_slice(mut out, WWISE_IR_HEADER_SIZE + p * 2u64, ir.partition_bins[p])
+    }
+
+    let ch_bytes = ir.channel_stride_bins * bpb
+    for c in 0u64..ir.num_channels {
+        let ch_base = data_offset + c * ch_bytes
+        let n_bins = wwise_dsp.min_u64(ir.channels[c].len(), ir.channel_stride_bins)
+        match precision {
+            .BFloat16 => for k in 0u64..n_bins {
+                let off = ch_base + k * 4u64
+                let bin = ir.channels[c][k]
+                std.bytes.store_u16_le_slice(mut out, off, f32_to_bf16(bin.re))
+                std.bytes.store_u16_le_slice(mut out, off + 2u64, f32_to_bf16(bin.im))
+            }
+            .Float32 => for k in 0u64..n_bins {
+                let off = ch_base + k * 8u64
+                let bin = ir.channels[c][k]
+                std.bytes.store_u32_le_slice(mut out, off, std.f32.to_bits(bin.re))
+                std.bytes.store_u32_le_slice(mut out, off + 4u64, std.f32.to_bits(bin.im))
+            }
+        }
+    }
+    out
+}
+
+/// Total time-domain impulse length in samples (`block_length * num_partitions`).
+pub fn PreprocessedIr.total_samples(ir: PreprocessedIr) -> u64 {
+    ir.block_length * ir.num_partitions
+}
+
+/// Power-of-two circular `f32` sample ring buffer with contiguous slice operations.
+priv struct SampleRing {
+    buf: Vec<f32>
+    head: u64
+    len: u64
+}
+
+priv fn ring_new(min_cap: u64) -> SampleRing {
+    let cap = next_pow2(wwise_dsp.max_u64(min_cap, 1u64))
+    SampleRing { buf: Vec.filled(cap, 0.0f32), head: 0u64, len: 0u64 }
+}
+
+priv fn ring_clear(mut r: SampleRing) {
+    r.head = 0u64
+    r.len = 0u64
+}
+
+priv fn ring_ensure_spare(mut r: SampleRing, extra: u64) {
+    let need = r.len + extra
+    let cap = r.buf.len()
+    if need <= cap {
+        return
+    }
+    let new_cap = next_pow2(need)
+    let next = Vec.filled(new_cap, 0.0f32)
+    let first = wwise_dsp.min_u64(r.len, cap - r.head)
+    for i in 0u64..first {
+        next[i] = r.buf[r.head + i]
+    }
+    if r.len > first {
+        let rem = r.len - first
+        for i in 0u64..rem {
+            next[first + i] = r.buf[i]
+        }
+    }
+    r.buf = next
+    r.head = 0u64
+}
+
+priv fn ring_push_slice(mut r: SampleRing, src: [f32]) {
+    let n = src.len()
+    if n == 0u64 {
+        return
+    }
+    ring_ensure_spare(mut r, n)
+    let cap = r.buf.len()
+    let tail = (r.head + r.len) & (cap - 1u64)
+    let first = wwise_dsp.min_u64(n, cap - tail)
+    for i in 0u64..first {
+        r.buf[tail + i] = src[i]
+    }
+    if n > first {
+        let rem = n - first
+        for i in 0u64..rem {
+            r.buf[i] = src[first + i]
+        }
+    }
+    r.len += n
+}
+
+priv fn ring_push_overlap_add(mut r: SampleRing, time: [f32], mut ov: [f32]) {
+    let b = ov.len()
+    ring_ensure_spare(mut r, b)
+    let cap = r.buf.len()
+    let tail = (r.head + r.len) & (cap - 1u64)
+    let first = wwise_dsp.min_u64(b, cap - tail)
+    for i in 0u64..first {
+        r.buf[tail + i] = time[i] + ov[i]
+        ov[i] = time[b + i]
+    }
+    if b > first {
+        let rem = b - first
+        for j in 0u64..rem {
+            let i = first + j
+            r.buf[j] = time[i] + ov[i]
+            ov[i] = time[b + i]
+        }
+    }
+    r.len += b
+}
+
+priv fn ring_pop_into(mut r: SampleRing, mut dst: [f32]) {
+    let n = dst.len()
+    let cap = r.buf.len()
+    let first = wwise_dsp.min_u64(n, cap - r.head)
+    for i in 0u64..first {
+        dst[i] = r.buf[r.head + i]
+    }
+    if n > first {
+        let rem = n - first
+        for i in 0u64..rem {
+            dst[first + i] = r.buf[i]
+        }
+    }
+    r.head = (r.head + n) & (cap - 1u64)
+    r.len -= n
+}
+
+/// Uniformly partitioned overlap-add FFT convolution engine matching Wwise's
+/// `CAkPartitionedConvolutionEngine` / `CAkHalfPrecisionConvolutionEngine`.
+pub struct PartitionedConvolver {
+    priv ir: PreprocessedIr
+    priv ir_re: Vec<Vec<f32>>
+    priv ir_im: Vec<Vec<f32>>
+    priv fft: Radix2Fft
+    priv half_bins: u64
+    priv in_buf: Vec<Vec<f32>>
+    priv in_len: u64
+    priv out_ring: Vec<SampleRing>
+    priv fdl_re: Vec<Vec<Vec<f32>>>
+    priv fdl_im: Vec<Vec<Vec<f32>>>
+    priv fdl_active: Vec<Vec<bool>>
+    priv fdl_head: u64
+    priv overlap: Vec<Vec<f32>>
+    priv time_scratch: Vec<f32>
+    priv fft_scratch: Vec<Complex32>
+    priv acc_re: Vec<f32>
+    priv acc_im: Vec<f32>
+    priv vdsp_enabled: bool
+}
+
+/// Construct a `PartitionedConvolver` from a validated `PreprocessedIr`,
+/// pre-allocating all FDL, overlap, ring, and FFT scratch buffers.
+pub fn PartitionedConvolver.new(move ir: PreprocessedIr) -> PartitionedConvolver fails { wwise_dsp.DspError } {
+    let nch = ir.num_channels
+    let b = ir.block_length
+    let n = ir.fft_length
+    let np = ir.num_partitions
+    if nch == 0u64 || nch > MAX_IR_CHANNELS || ir.channels.len() < nch {
+        fail .InvalidArgument { detail: "invalid IR channel count" }
+    }
+    if !is_pow2(b) || !is_pow2(n) || n < b * 2u64 {
+        fail .InvalidArgument { detail: "invalid IR FFT/block geometry" }
+    }
+    if np == 0u64 || ir.partition_bins.len() < np || ir.partition_offsets.len() < np {
+        fail .InvalidArgument { detail: "invalid IR partition metadata" }
+    }
+    let half_bins = n >> 1u64
+    let fft = Radix2Fft.new(n)?
+
+    let ir_re: Vec<Vec<f32>> = Vec.with_capacity(nch)
+    let ir_im: Vec<Vec<f32>> = Vec.with_capacity(nch)
+    for c in 0u64..nch {
+        let len = ir.channels[c].len()
+        let re: Vec<f32> = Vec.with_capacity(len)
+        let im: Vec<f32> = Vec.with_capacity(len)
+        for k in 0u64..len {
+            let z = ir.channels[c][k]
+            re.push(z.re)
+            im.push(z.im)
+        }
+        ir_re.push(re)
+        ir_im.push(im)
+    }
+
+    let ring_cap = wwise_dsp.max_u64(b * 2u64, wwise_dsp.FRAME * 2u64)
+    let in_buf: Vec<Vec<f32>> = Vec.with_capacity(nch)
+    let out_ring: Vec<SampleRing> = Vec.with_capacity(nch)
+    let fdl_re: Vec<Vec<Vec<f32>>> = Vec.with_capacity(nch)
+    let fdl_im: Vec<Vec<Vec<f32>>> = Vec.with_capacity(nch)
+    let fdl_active: Vec<Vec<bool>> = Vec.with_capacity(nch)
+    let overlap: Vec<Vec<f32>> = Vec.with_capacity(nch)
+    for _ in 0u64..nch {
+        in_buf.push(Vec.filled(b, 0.0f32))
+        out_ring.push(ring_new(ring_cap))
+        let ch_re: Vec<Vec<f32>> = Vec.with_capacity(np)
+        let ch_im: Vec<Vec<f32>> = Vec.with_capacity(np)
+        for _ in 0u64..np {
+            ch_re.push(Vec.filled(half_bins, 0.0f32))
+            ch_im.push(Vec.filled(half_bins, 0.0f32))
+        }
+        fdl_re.push(ch_re)
+        fdl_im.push(ch_im)
+        fdl_active.push(Vec.filled(np, false))
+        overlap.push(Vec.filled(b, 0.0f32))
+    }
+
+    PartitionedConvolver {
+        ir
+        ir_re
+        ir_im
+        fft
+        half_bins
+        in_buf
+        in_len: 0u64
+        out_ring
+        fdl_re
+        fdl_im
+        fdl_active
+        fdl_head: 0u64
+        overlap
+        time_scratch: Vec.filled(n, 0.0f32)
+        fft_scratch: Vec.filled(n, Complex32.zero())
+        acc_re: Vec.filled(half_bins, 0.0f32)
+        acc_im: Vec.filled(half_bins, 0.0f32)
+        vdsp_enabled: true
+    }
+}
+
+/// Number of IR channels.
+pub fn PartitionedConvolver.num_channels(c: PartitionedConvolver) -> u64 {
+    c.ir.num_channels
+}
+
+/// Partition block length in samples.
+pub fn PartitionedConvolver.block_length(c: PartitionedConvolver) -> u64 {
+    c.ir.block_length
+}
+
+/// FFT length in samples (`>= 2 * block_length`).
+pub fn PartitionedConvolver.fft_length(c: PartitionedConvolver) -> u64 {
+    c.ir.fft_length
+}
+
+/// Enable or disable `vDSP` acceleration for subsequent `process_channels` calls.
+/// When disabled, `process_channels` uses the pure-Blood `Radix2Fft` and
+/// `zvma_scalar` fallback with matching FDL scaling (safe to toggle mid-stream).
+pub fn PartitionedConvolver.set_vdsp_enabled(mut c: PartitionedConvolver, enabled: bool) {
+    c.vdsp_enabled = enabled
+}
+
+/// Return whether `vDSP` acceleration is enabled for this convolver.
+pub fn PartitionedConvolver.is_vdsp_enabled(c: PartitionedConvolver) -> bool {
+    c.vdsp_enabled
+}
+
+/// Clear input staging, FDL, output ring, and overlap buffers without reallocating.
+pub fn PartitionedConvolver.reset(mut conv: PartitionedConvolver) {
+    conv.in_len = 0u64
+    conv.fdl_head = 0u64
+    for c in 0u64..conv.ir.num_channels {
+        for i in 0u64..conv.in_buf[c].len() {
+            conv.in_buf[c][i] = 0.0f32
+        }
+        ring_clear(mut conv.out_ring[c])
+        for p in 0u64..conv.ir.num_partitions {
+            for k in 0u64..conv.half_bins {
+                conv.fdl_re[c][p][k] = 0.0f32
+                conv.fdl_im[c][p][k] = 0.0f32
+            }
+            conv.fdl_active[c][p] = false
+        }
+        for i in 0u64..conv.overlap[c].len() {
+            conv.overlap[c][i] = 0.0f32
+        }
+    }
+}
+
+/// Pre-populate the lock-free cached `vDSP` `FFTSetup` for this convolver's FFT size.
+pub fn PartitionedConvolver.warmup(mut conv: PartitionedConvolver) needs { wwise_dsp.VdspFfi } {
+    if wwise_dsp.VdspFfi.available() != 0i32 {
+        let empty: [f32; 0] = []
+        let _ = wwise_dsp.VdspFfi.fft_real_fwd(
+            conv.fft.log2,
+            empty,
+            0u64,
+            mut conv.acc_re,
+            mut conv.acc_im,
+            conv.half_bins,
+        )
+    }
+}
+
+priv fn is_all_zero(xs: [f32]) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] != 0.0f32 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn process_partition_block_vdsp(mut conv: PartitionedConvolver) needs { wwise_dsp.VdspFfi } {
+    let nch = conv.ir.num_channels
+    let b = conv.ir.block_length
+    let n = conv.ir.fft_length
+    let np = conv.ir.num_partitions
+    let head = conv.fdl_head
+    let nyq = conv.half_bins
+    let log2_n = conv.fft.log2
+    let use_vdsp = conv.vdsp_enabled && wwise_dsp.VdspFfi.available() != 0i32
+    let inv_scale = 0.5f32 / n.to_f32()
+
+    for c in 0u64..nch {
+        let silent = is_all_zero(conv.in_buf[c])
+        conv.fdl_active[c][head] = !silent
+        if !silent {
+            let mut_ok = false
+            if use_vdsp {
+                let rc = wwise_dsp.VdspFfi.fft_real_fwd(
+                    log2_n,
+                    conv.in_buf[c],
+                    b,
+                    mut conv.fdl_re[c][head],
+                    mut conv.fdl_im[c][head],
+                    nyq,
+                )
+                mut_ok = rc == 0i32
+            }
+            if !mut_ok {
+                fft_real_fwd_scalar(
+                    conv.fft,
+                    mut conv.fft_scratch,
+                    conv.in_buf[c],
+                    mut conv.fdl_re[c][head],
+                    mut conv.fdl_im[c][head],
+                )
+            }
+        }
+
+        for k in 0u64..nyq {
+            conv.acc_re[k] = 0.0f32
+            conv.acc_im[k] = 0.0f32
+        }
+        let any_active = false
+        let slot = head
+        for p in 0u64..np {
+            if conv.fdl_active[c][slot] {
+                let nb = wwise_dsp.min_u64(conv.ir.partition_bins[p].to_u64(), nyq)
+                let ir_off = conv.ir.partition_offsets[p]
+                let avail_ir = if ir_off < conv.ir_re[c].len() { conv.ir_re[c].len() - ir_off } else { 0u64 }
+                let nb_safe = wwise_dsp.min_u64(nb, avail_ir)
+                if nb_safe > 0u64 {
+                    any_active = true
+                    conv.acc_re[0] += conv.fdl_re[c][slot][0] * conv.ir_re[c][ir_off]
+                    conv.acc_im[0] += conv.fdl_im[c][slot][0] * conv.ir_im[c][ir_off]
+                    if nb_safe > 1u64 {
+                        let tail_len = nb_safe - 1u64
+                        let xr = conv.fdl_re[c][slot][1u64..nb_safe]
+                        let xi = conv.fdl_im[c][slot][1u64..nb_safe]
+                        let hr = conv.ir_re[c][ir_off + 1u64..ir_off + nb_safe]
+                        let hi = conv.ir_im[c][ir_off + 1u64..ir_off + nb_safe]
+                        let ar = conv.acc_re.slice_mut(1u64, nb_safe)
+                        let ai = conv.acc_im.slice_mut(1u64, nb_safe)
+                        let mac_ok = false
+                        if use_vdsp {
+                            mac_ok = wwise_dsp.VdspFfi.zvma(xr, xi, hr, hi, mut ar, mut ai, tail_len) == 0i32
+                        }
+                        if !mac_ok {
+                            zvma_scalar(xr, xi, hr, hi, mut ar, mut ai, tail_len)
+                        }
+                    }
+                }
+            }
+            slot = if slot == 0u64 { np - 1u64 } else { slot - 1u64 }
+        }
+
+        if !any_active {
+            ring_push_slice(mut conv.out_ring[c], conv.overlap[c])
+            for i in 0u64..b {
+                conv.overlap[c][i] = 0.0f32
+            }
+        } else {
+            let inv_ok = false
+            if use_vdsp {
+                let rc = wwise_dsp.VdspFfi.fft_real_inv(
+                    log2_n,
+                    mut conv.acc_re,
+                    mut conv.acc_im,
+                    nyq,
+                    mut conv.time_scratch,
+                    n,
+                    b * 2u64,
+                    inv_scale,
+                )
+                inv_ok = rc == 0i32
+            }
+            if !inv_ok {
+                fft_real_inv_scalar(
+                    conv.fft,
+                    mut conv.fft_scratch,
+                    conv.acc_re,
+                    conv.acc_im,
+                    mut conv.time_scratch,
+                    b * 2u64,
+                    inv_scale,
+                )
+            }
+            ring_push_overlap_add(mut conv.out_ring[c], conv.time_scratch, mut conv.overlap[c])
+        }
+    }
+
+    conv.fdl_head = (head + 1u64) % np
+}
+
+priv fn process_partition_block_scalar(mut conv: PartitionedConvolver) {
+    let nch = conv.ir.num_channels
+    let b = conv.ir.block_length
+    let n = conv.ir.fft_length
+    let np = conv.ir.num_partitions
+    let head = conv.fdl_head
+    let nyq = conv.half_bins
+    let inv_scale = 0.5f32 / n.to_f32()
+
+    for c in 0u64..nch {
+        let silent = is_all_zero(conv.in_buf[c])
+        conv.fdl_active[c][head] = !silent
+        if !silent {
+            fft_real_fwd_scalar(
+                conv.fft,
+                mut conv.fft_scratch,
+                conv.in_buf[c],
+                mut conv.fdl_re[c][head],
+                mut conv.fdl_im[c][head],
+            )
+        }
+
+        for k in 0u64..nyq {
+            conv.acc_re[k] = 0.0f32
+            conv.acc_im[k] = 0.0f32
+        }
+        let any_active = false
+        let slot = head
+        for p in 0u64..np {
+            if conv.fdl_active[c][slot] {
+                let nb = wwise_dsp.min_u64(conv.ir.partition_bins[p].to_u64(), nyq)
+                let ir_off = conv.ir.partition_offsets[p]
+                let avail_ir = if ir_off < conv.ir_re[c].len() { conv.ir_re[c].len() - ir_off } else { 0u64 }
+                let nb_safe = wwise_dsp.min_u64(nb, avail_ir)
+                if nb_safe > 0u64 {
+                    any_active = true
+                    conv.acc_re[0] += conv.fdl_re[c][slot][0] * conv.ir_re[c][ir_off]
+                    conv.acc_im[0] += conv.fdl_im[c][slot][0] * conv.ir_im[c][ir_off]
+                    if nb_safe > 1u64 {
+                        let xr = conv.fdl_re[c][slot][1u64..nb_safe]
+                        let xi = conv.fdl_im[c][slot][1u64..nb_safe]
+                        let hr = conv.ir_re[c][ir_off + 1u64..ir_off + nb_safe]
+                        let hi = conv.ir_im[c][ir_off + 1u64..ir_off + nb_safe]
+                        let ar = conv.acc_re.slice_mut(1u64, nb_safe)
+                        let ai = conv.acc_im.slice_mut(1u64, nb_safe)
+                        zvma_scalar(xr, xi, hr, hi, mut ar, mut ai, nb_safe - 1u64)
+                    }
+                }
+            }
+            slot = if slot == 0u64 { np - 1u64 } else { slot - 1u64 }
+        }
+
+        if !any_active {
+            ring_push_slice(mut conv.out_ring[c], conv.overlap[c])
+            for i in 0u64..b {
+                conv.overlap[c][i] = 0.0f32
+            }
+        } else {
+            fft_real_inv_scalar(
+                conv.fft,
+                mut conv.fft_scratch,
+                conv.acc_re,
+                conv.acc_im,
+                mut conv.time_scratch,
+                b * 2u64,
+                inv_scale,
+            )
+            ring_push_overlap_add(mut conv.out_ring[c], conv.time_scratch, mut conv.overlap[c])
+        }
+    }
+
+    conv.fdl_head = (head + 1u64) % np
+}
+
+priv fn drain_output(mut conv: PartitionedConvolver, mut output: [Vec<f32>], frames: u64) {
+    let nch = wwise_dsp.min_u64(conv.ir.num_channels, output.len())
+    for c in 0u64..nch {
+        let out_n = wwise_dsp.min_u64(frames, output[c].len())
+        if conv.out_ring[c].len >= out_n {
+            let dst = output[c].slice_mut(0u64, out_n)
+            ring_pop_into(mut conv.out_ring[c], mut dst)
+        } else {
+            let ready = conv.out_ring[c].len
+            let pad = out_n - ready
+            for i in 0u64..pad {
+                output[c][i] = 0.0f32
+            }
+            if ready > 0u64 {
+                let dst = output[c].slice_mut(pad, out_n)
+                ring_pop_into(mut conv.out_ring[c], mut dst)
+            }
+        }
+    }
+}
+
+/// Convolve `input[ch][0..frames]` into `output[ch][0..frames]` (one channel
+/// per IR channel) using `VdspFfi` with automatic fallback to pure-Blood
+/// `Radix2Fft` + `zvma_scalar`.
+pub fn PartitionedConvolver.process_channels(
+    mut conv: PartitionedConvolver,
+    input: [Vec<f32>],
+    mut output: [Vec<f32>],
+    frames: u64,
+) needs { wwise_dsp.VdspFfi } {
+    if frames == 0u64 {
+        return
+    }
+    let nch = conv.ir.num_channels
+    if input.len() < nch || output.len() < nch {
+        return
+    }
+    let b = conv.ir.block_length
+    let cursor: u64 = 0
+    while cursor < frames {
+        let space = b - conv.in_len
+        let take = wwise_dsp.min_u64(frames - cursor, space)
+        for c in 0u64..nch {
+            for i in 0u64..take {
+                conv.in_buf[c][conv.in_len + i] = input[c][cursor + i]
+            }
+        }
+        conv.in_len += take
+        cursor += take
+        if conv.in_len == b {
+            process_partition_block_vdsp(mut conv)
+            conv.in_len = 0u64
+        }
+    }
+    drain_output(mut conv, mut output, frames)
+}
+
+/// Pure-Blood (no-FFI) equivalent of `PartitionedConvolver.process_channels`,
+/// used for differential testing against Apple `vDSP`.
+pub fn PartitionedConvolver.process_channels_scalar(
+    mut conv: PartitionedConvolver,
+    input: [Vec<f32>],
+    mut output: [Vec<f32>],
+    frames: u64,
+) {
+    if frames == 0u64 {
+        return
+    }
+    let nch = conv.ir.num_channels
+    if input.len() < nch || output.len() < nch {
+        return
+    }
+    let b = conv.ir.block_length
+    let cursor: u64 = 0
+    while cursor < frames {
+        let space = b - conv.in_len
+        let take = wwise_dsp.min_u64(frames - cursor, space)
+        for c in 0u64..nch {
+            for i in 0u64..take {
+                conv.in_buf[c][conv.in_len + i] = input[c][cursor + i]
+            }
+        }
+        conv.in_len += take
+        cursor += take
+        if conv.in_len == b {
+            process_partition_block_scalar(mut conv)
+            conv.in_len = 0u64
+        }
+    }
+    drain_output(mut conv, mut output, frames)
+}

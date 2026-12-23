@@ -1,0 +1,495 @@
+/// Reverb DSP processors: Matrix Reverb, RoomVerb, and Convolution Reverb
+/// (partitioned FFT convolution with pre-allocated reusable scratch buffers
+/// and parameterized FDN fallback when no IR is attached).
+namespace wwise_dsp.fx
+
+/// Internal FDN and tone-filter state for `Matrix Reverb` and `RoomVerb`.
+pub struct ReverbState {
+    priv predelay: DelayLine
+    priv er_line: DelayLine
+    priv fdn_lines: [DelayLine; 4]
+    priv fdn_lp: [f32; 4]
+    priv tone_states: Vec<[[f32; 2]; 3]>
+}
+
+priv fn reverb_state_new() -> ReverbState {
+    let pre_cap = (0.5f32 * wwise_dsp.RATE.to_f32()).to_u64() + 256u64
+    let er_cap = (0.15f32 * wwise_dsp.RATE.to_f32()).to_u64() + 256u64
+    ReverbState {
+        predelay: delay_line_new(pre_cap)
+        er_line: delay_line_new(er_cap)
+        fdn_lines: [
+            delay_line_new(1427u64),
+            delay_line_new(1783u64),
+            delay_line_new(1973u64),
+            delay_line_new(2099u64),
+        ]
+        fdn_lp: [0.0f32; 4]
+        tone_states: []
+    }
+}
+
+/// Internal state for `Convolution Reverb`, owning pre-allocated scratch buffers
+/// (`non_lfe`, `wet_in`, `wet_out`, `predelay_ch`) so steady-state audio blocks
+/// perform zero heap allocation and zero project/filesystem I/O.
+pub struct ConvolutionReverbState {
+    priv ir_media_id: Option<u32>
+    priv convolver: Option<wwise_dsp.convolver.PartitionedConvolver>
+    priv predelay_ch: Vec<DelayLine>
+    priv non_lfe: Vec<u64>
+    priv wet_in: Vec<Vec<f32>>
+    priv wet_out: Vec<Vec<f32>>
+    priv predelay: DelayLine
+    priv er_line: DelayLine
+    priv fdn_lines: [DelayLine; 4]
+    priv fdn_lp: [f32; 4]
+    priv rear_delay: DelayLine
+}
+
+priv fn conv_reverb_state_new() -> ConvolutionReverbState {
+    let pre_cap = (0.5f32 * wwise_dsp.RATE.to_f32()).to_u64() + 256u64
+    let er_cap = (0.15f32 * wwise_dsp.RATE.to_f32()).to_u64() + 256u64
+    ConvolutionReverbState {
+        ir_media_id: .None
+        convolver: .None
+        predelay_ch: []
+        non_lfe: Vec.with_capacity(16u64)
+        wet_in: []
+        wet_out: []
+        predelay: delay_line_new(pre_cap)
+        er_line: delay_line_new(er_cap)
+        fdn_lines: [
+            delay_line_new(1303u64),
+            delay_line_new(1699u64),
+            delay_line_new(1999u64),
+            delay_line_new(2311u64),
+        ]
+        fdn_lp: [0.0f32; 4]
+        rear_delay: delay_line_new(er_cap)
+    }
+}
+
+priv fn ensure_planar_scratch(mut planes: Vec<Vec<f32>>, channels: u64, frames: u64) {
+    while planes.len() < channels {
+        planes.push(Vec.filled(frames, 0.0f32))
+    }
+    for c in 0u64..channels {
+        if planes[c].len() < frames {
+            while planes[c].len() < frames {
+                planes[c].push(0.0f32)
+            }
+        }
+    }
+}
+
+priv fn conv_reverb_set_ir(
+    mut st: ConvolutionReverbState,
+    move ir: wwise_dsp.convolver.PreprocessedIr,
+) fails { wwise_dsp.DspError } {
+    let ir_ch = ir.num_channels
+    let scratch_frames = wwise_dsp.max_u64(ir.block_length, wwise_dsp.FRAME)
+    let conv = wwise_dsp.convolver.PartitionedConvolver.new(move ir)?
+    let max_pre = (0.5f32 * wwise_dsp.RATE.to_f32()).to_u64() + 256u64
+    ensure_delay_lines(mut st.predelay_ch, ir_ch, max_pre)
+    for c in 0u64..ir_ch {
+        for i in 0u64..st.predelay_ch[c].buf.len() {
+            st.predelay_ch[c].buf[i] = 0.0f32
+        }
+    }
+    ensure_planar_scratch(mut st.wet_in, ir_ch, scratch_frames)
+    ensure_planar_scratch(mut st.wet_out, ir_ch, scratch_frames)
+    st.convolver = .Some(move conv)
+}
+
+priv fn conv_reverb_warmup(mut st: ConvolutionReverbState) needs { wwise_dsp.VdspFfi } {
+    let opt = std.mem.replace(mut st.convolver, .None)
+    match move opt {
+        .Some(conv) => {
+            conv.warmup()
+            st.convolver = .Some(move conv)
+        }
+        .None => {}
+    }
+}
+
+priv fn fdn_gains(lines: [DelayLine; 4], rt60: f32) -> ([u64; 4], [f32; 4]) {
+    let l0 = lines[0].buf.len() - 1u64
+    let l1 = lines[1].buf.len() - 1u64
+    let l2 = lines[2].buf.len() - 1u64
+    let l3 = lines[3].buf.len() - 1u64
+    let rate_f = wwise_dsp.RATE.to_f32()
+    let g0 = wwise_dsp.clamp_f32(std.f32.pow(10.0f32, -3.0f32 * (l0.to_f32() / rate_f) / rt60), 0.0f32, 0.985f32, 0.0f32)
+    let g1 = wwise_dsp.clamp_f32(std.f32.pow(10.0f32, -3.0f32 * (l1.to_f32() / rate_f) / rt60), 0.0f32, 0.985f32, 0.0f32)
+    let g2 = wwise_dsp.clamp_f32(std.f32.pow(10.0f32, -3.0f32 * (l2.to_f32() / rate_f) / rt60), 0.0f32, 0.985f32, 0.0f32)
+    let g3 = wwise_dsp.clamp_f32(std.f32.pow(10.0f32, -3.0f32 * (l3.to_f32() / rate_f) / rt60), 0.0f32, 0.985f32, 0.0f32)
+    ([l0, l1, l2, l3], [g0, g1, g2, g3])
+}
+
+priv fn process_matrix_reverb(
+    p: MatrixReverbParams,
+    mut st: ReverbState,
+    mut buf: [Vec<f32>],
+    lfe_channel: Option<u64>,
+) {
+    let num_ch = buf.len()
+    let frames = common_frames(buf)
+    if frames == 0u64 {
+        return
+    }
+    let pre_s = wwise_dsp.clamp_f32(p.pre_delay_s, 0.0f32, 0.45f32, 0.0f32)
+    let pre_samples = wwise_dsp.max_u64(std.f32.round(pre_s * wwise_dsp.RATE.to_f32()).to_u64(), 1u64)
+    let rt60 = wwise_dsp.clamp_f32(p.reverb_time_s, 0.05f32, 20.0f32, 1.0f32)
+    let hf = wwise_dsp.clamp_f32(p.hf_ratio, 1.0f32, 10.0f32, 1.0f32)
+    let damp = wwise_dsp.clamp_f32(1.0f32 - 1.0f32 / hf, 0.05f32, 0.85f32, 0.2f32)
+    let dry_lin = wwise_dsp.math.db_to_lin(p.dry_level_db)
+    let wet_lin = wwise_dsp.math.db_to_lin(p.wet_level_db) * 0.35f32
+    let (lens, gains) = fdn_gains(st.fdn_lines, rt60)
+    let inv_ch = 1.0f32 / wwise_dsp.max_u64(num_ch, 1u64).to_f32()
+
+    for i in 0u64..frames {
+        let mono_in: f32 = 0.0f32
+        for c in 0u64..num_ch {
+            if !(is_lfe(lfe_channel, c) && !p.process_lfe) {
+                mono_in += buf[c][i]
+            }
+        }
+        mono_in *= inv_ch
+        let pre_out = delay_line_read(st.predelay, pre_samples)
+        delay_line_write(mut st.predelay, mono_in)
+
+        let y = [0.0f32; 4]
+        for k in 0u64..4u64 {
+            let raw = delay_line_read(st.fdn_lines[k], lens[k])
+            st.fdn_lp[k] = st.fdn_lp[k] * damp + raw * (1.0f32 - damp)
+            y[k] = st.fdn_lp[k] * gains[k]
+        }
+        let sum_y = 0.5f32 * (y[0] + y[1] + y[2] + y[3])
+        for k in 0u64..4u64 {
+            let fb = sum_y - y[k]
+            delay_line_write(mut st.fdn_lines[k], wwise_dsp.clamp_f32(pre_out + fb, -8.0f32, 8.0f32, 0.0f32))
+        }
+        let wet_l = (y[0] + y[2]) * wet_lin
+        let wet_r = (y[1] + y[3]) * wet_lin
+        for c in 0u64..num_ch {
+            if !(is_lfe(lfe_channel, c) && !p.process_lfe) {
+                let w = if (c & 1u64) == 0u64 { wet_l } else { wet_r }
+                buf[c][i] = buf[c][i] * dry_lin + w
+            }
+        }
+    }
+}
+
+priv fn process_room_verb(
+    p: RoomVerbParams,
+    mut st: ReverbState,
+    mut buf: [Vec<f32>],
+    lfe_channel: Option<u64>,
+) {
+    let num_ch = buf.len()
+    let frames = common_frames(buf)
+    if frames == 0u64 {
+        return
+    }
+    ensure_vec_state2x3(mut st.tone_states, num_ch)
+    let pre_ms = wwise_dsp.clamp_f32(p.reverb_delay_ms, 0.0f32, 400.0f32, 0.0f32)
+    let pre_samples = wwise_dsp.max_u64(std.f32.round(pre_ms * 0.001f32 * wwise_dsp.RATE.to_f32()).to_u64(), 1u64)
+    let rt60 = wwise_dsp.clamp_f32(p.decay_time_s, 0.05f32, 20.0f32, 1.0f32)
+    let damp = wwise_dsp.clamp_f32(p.hf_damping / 10.0f32, 0.05f32, 0.85f32, 0.3f32)
+    let dry_lin = wwise_dsp.math.db_to_lin(p.dry_level_db)
+    let er_lin = if p.enable_early_reflections {
+        wwise_dsp.math.db_to_lin(p.er_level_db) * 0.35f32
+    } else {
+        0.0f32
+    }
+    let rev_lin = wwise_dsp.math.db_to_lin(p.reverb_level_db) * 0.35f32
+    let front_lin = wwise_dsp.math.db_to_lin(p.front_level_db)
+    let width = wwise_dsp.clamp_f32(p.stereo_width / 180.0f32, 0.0f32, 1.0f32, 1.0f32)
+    let (lens, gains) = fdn_gains(st.fdn_lines, rt60)
+    let er_taps = [347u64, 683u64, 1103u64, 1597u64]
+    let tone_bq = [
+        DspBiquad.design(p.filter_bands[0], wwise_dsp.RATE),
+        DspBiquad.design(p.filter_bands[1], wwise_dsp.RATE),
+        DspBiquad.design(p.filter_bands[2], wwise_dsp.RATE),
+    ]
+    let inv_ch = 1.0f32 / wwise_dsp.max_u64(num_ch, 1u64).to_f32()
+
+    for i in 0u64..frames {
+        let mono_in: f32 = 0.0f32
+        for c in 0u64..num_ch {
+            if !is_lfe(lfe_channel, c) {
+                mono_in += buf[c][i]
+            }
+        }
+        mono_in *= inv_ch
+
+        let er_l = if er_lin > 0.0f32 {
+            (delay_line_read(st.er_line, er_taps[0]) * 0.7f32
+                + delay_line_read(st.er_line, er_taps[2]) * 0.5f32) * er_lin
+        } else {
+            0.0f32
+        }
+        let er_r = if er_lin > 0.0f32 {
+            (delay_line_read(st.er_line, er_taps[1]) * 0.7f32
+                + delay_line_read(st.er_line, er_taps[3]) * 0.5f32) * er_lin
+        } else {
+            0.0f32
+        }
+        delay_line_write(mut st.er_line, mono_in)
+
+        let pre_out = delay_line_read(st.predelay, pre_samples)
+        delay_line_write(mut st.predelay, mono_in)
+
+        let y = [0.0f32; 4]
+        for k in 0u64..4u64 {
+            let raw = delay_line_read(st.fdn_lines[k], lens[k])
+            st.fdn_lp[k] = st.fdn_lp[k] * damp + raw * (1.0f32 - damp)
+            y[k] = st.fdn_lp[k] * gains[k]
+        }
+        let sum_y = 0.5f32 * (y[0] + y[1] + y[2] + y[3])
+        for k in 0u64..4u64 {
+            let fb = sum_y - y[k]
+            delay_line_write(mut st.fdn_lines[k], wwise_dsp.clamp_f32(pre_out + fb, -8.0f32, 8.0f32, 0.0f32))
+        }
+        let rev_l = (y[0] + y[2]) * rev_lin
+        let rev_r = (y[1] + y[3]) * rev_lin
+        let mid = 0.5f32 * ((er_l + rev_l) + (er_r + rev_r))
+        let side = 0.5f32 * ((er_l + rev_l) - (er_r + rev_r)) * width
+        let wet_l = (mid + side) * front_lin
+        let wet_r = (mid - side) * front_lin
+
+        for c in 0u64..num_ch {
+            if !is_lfe(lfe_channel, c) {
+                let w = if (c & 1u64) == 0u64 { wet_l } else { wet_r }
+                if p.enable_tone_controls {
+                    for b in 0u64..3u64 {
+                        if p.filter_bands[b].on_off {
+                            w = tone_bq[b].tick(w, mut st.tone_states[c][b])
+                        }
+                    }
+                }
+                buf[c][i] = buf[c][i] * dry_lin + w
+            }
+        }
+    }
+}
+
+priv fn process_convolution_reverb(
+    p: ConvolutionReverbParams,
+    mut st: ConvolutionReverbState,
+    mut buf: [Vec<f32>],
+    lfe_channel: Option<u64>,
+) needs { wwise_dsp.VdspFfi } {
+    let num_ch = buf.len()
+    let frames = common_frames(buf)
+    if frames == 0u64 {
+        return
+    }
+
+    let dry_lin = wwise_dsp.math.db_to_lin(p.dry_level_db)
+    let front_lin = wwise_dsp.math.db_to_lin(p.front_level_db)
+    let rear_lin = wwise_dsp.math.db_to_lin(p.rear_level_db)
+    let center_lin = wwise_dsp.math.db_to_lin(p.center_level_db)
+    let width = wwise_dsp.clamp_f32(p.stereo_width / 180.0f32, 0.0f32, 1.0f32, 1.0f32)
+
+    let opt_conv = std.mem.replace(mut st.convolver, .None)
+    if move opt_conv is .Some(conv) {
+        let ir_ch = conv.num_channels()
+        let pre_ms = wwise_dsp.clamp_f32(p.pre_delay_ms, 0.0f32, 400.0f32, 0.0f32)
+        let pre_samples = std.f32.round(pre_ms * 0.001f32 * wwise_dsp.RATE.to_f32()).to_u64()
+        let wet_lin = wwise_dsp.math.db_to_lin(p.wet_level_db)
+        let in_ctr_lin = wwise_dsp.math.db_to_lin(p.input_center_level_db)
+        let in_lfe_lin = wwise_dsp.math.db_to_lin(p.input_lfe_level_db)
+
+        if pre_samples > 0u64 && st.predelay_ch.len() < ir_ch {
+            let max_pre = (0.5f32 * wwise_dsp.RATE.to_f32()).to_u64() + 256u64
+            ensure_delay_lines(mut st.predelay_ch, ir_ch, max_pre)
+        }
+
+        // Reuse pre-allocated scratch buffers (zero heap allocation in steady state).
+        st.non_lfe.clear()
+        for c in 0u64..num_ch {
+            if !is_lfe(lfe_channel, c) {
+                st.non_lfe.push(c)
+            }
+        }
+        let n_non_lfe = st.non_lfe.len()
+        if st.wet_in.len() < ir_ch || (ir_ch > 0u64 && st.wet_in[0].len() < frames) {
+            ensure_planar_scratch(mut st.wet_in, ir_ch, frames)
+        }
+        if st.wet_out.len() < ir_ch || (ir_ch > 0u64 && st.wet_out[0].len() < frames) {
+            ensure_planar_scratch(mut st.wet_out, ir_ch, frames)
+        }
+        for ic in 0u64..ir_ch {
+            for i in 0u64..frames {
+                st.wet_in[ic][i] = 0.0f32
+                st.wet_out[ic][i] = 0.0f32
+            }
+        }
+
+        if n_non_lfe > 0u64 {
+            for ic in 0u64..ir_ch {
+                if p.algo_type == 0u32 && n_non_lfe != ir_ch {
+                    if ir_ch == 1u64 {
+                        let scale = 1.0f32 / n_non_lfe.to_f32()
+                        for si in 0u64..n_non_lfe {
+                            let sc = st.non_lfe[si]
+                            for i in 0u64..frames {
+                                st.wet_in[ic][i] += buf[sc][i] * scale
+                            }
+                        }
+                    } else if n_non_lfe == 2u64 && ir_ch == 6u64 {
+                        let l_ch = st.non_lfe[0]
+                        let r_ch = st.non_lfe[1]
+                        match ic {
+                            0u64 | 4u64 => for i in 0u64..frames { st.wet_in[ic][i] = buf[l_ch][i] }
+                            1u64 | 5u64 => for i in 0u64..frames { st.wet_in[ic][i] = buf[r_ch][i] }
+                            2u64 => {
+                                let g = 0.5f32 * in_ctr_lin
+                                for i in 0u64..frames {
+                                    st.wet_in[ic][i] = (buf[l_ch][i] + buf[r_ch][i]) * g
+                                }
+                            }
+                            3u64 => if lfe_channel is .Some(lc) {
+                                if lc < num_ch {
+                                    for i in 0u64..frames {
+                                        st.wet_in[ic][i] = buf[lc][i] * in_lfe_lin
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        let sc = st.non_lfe[ic % n_non_lfe]
+                        for i in 0u64..frames { st.wet_in[ic][i] = buf[sc][i] }
+                    }
+                } else {
+                    let sc = st.non_lfe[ic % n_non_lfe]
+                    for i in 0u64..frames { st.wet_in[ic][i] = buf[sc][i] }
+                }
+                if pre_samples > 0u64 {
+                    for i in 0u64..frames {
+                        let d = delay_line_read(st.predelay_ch[ic], pre_samples)
+                        delay_line_write(mut st.predelay_ch[ic], st.wet_in[ic][i])
+                        st.wet_in[ic][i] = d
+                    }
+                }
+            }
+        }
+
+        conv.process_channels(st.wet_in, mut st.wet_out, frames)
+        st.convolver = .Some(move conv)
+
+        if n_non_lfe == 2u64 && ir_ch >= 2u64 {
+            let l_ch = st.non_lfe[0]
+            let r_ch = st.non_lfe[1]
+            for i in 0u64..frames {
+                let raw_l = st.wet_out[0][i] * front_lin
+                let raw_r = st.wet_out[1][i] * front_lin
+                if ir_ch == 4u64 {
+                    raw_l += st.wet_out[2][i] * rear_lin * 0.707_106_77f32
+                    raw_r += st.wet_out[3][i] * rear_lin * 0.707_106_77f32
+                } else if ir_ch >= 6u64 {
+                    let c_term = st.wet_out[2][i] * center_lin * 0.707_106_77f32
+                    raw_l += c_term + st.wet_out[4][i] * rear_lin * 0.707_106_77f32
+                    raw_r += c_term + st.wet_out[5][i] * rear_lin * 0.707_106_77f32
+                }
+                let mid = 0.5f32 * (raw_l + raw_r)
+                let side = 0.5f32 * (raw_l - raw_r) * width
+                buf[l_ch][i] = buf[l_ch][i] * dry_lin + (mid + side) * wet_lin
+                buf[r_ch][i] = buf[r_ch][i] * dry_lin + (mid - side) * wet_lin
+            }
+        } else if n_non_lfe == 1u64 {
+            let ch0 = st.non_lfe[0]
+            let scale = front_lin * wet_lin / ir_ch.to_f32()
+            for i in 0u64..frames {
+                let sum: f32 = 0.0f32
+                for ic in 0u64..ir_ch {
+                    sum += st.wet_out[ic][i]
+                }
+                buf[ch0][i] = buf[ch0][i] * dry_lin + sum * scale
+            }
+        } else {
+            for idx in 0u64..n_non_lfe {
+                let c = st.non_lfe[idx]
+                let base_g = if idx < 2u64 {
+                    front_lin
+                } else if idx == 2u64 && n_non_lfe >= 5u64 {
+                    center_lin
+                } else {
+                    rear_lin
+                }
+                let ch_gain = base_g * wet_lin
+                let wc = idx % ir_ch
+                for i in 0u64..frames {
+                    buf[c][i] = buf[c][i] * dry_lin + st.wet_out[wc][i] * ch_gain
+                }
+            }
+        }
+        return
+    }
+
+    // Fallback parameterized FDN when no IR is attached.
+    let pre_ms = wwise_dsp.clamp_f32(p.pre_delay_ms, 0.0f32, 400.0f32, 0.0f32)
+    let rear_ms = wwise_dsp.clamp_f32(p.front_rear_delay_ms, 0.0f32, 120.0f32, 0.0f32)
+    let pre_samples = wwise_dsp.max_u64(std.f32.round(pre_ms * 0.001f32 * wwise_dsp.RATE.to_f32()).to_u64(), 1u64)
+    let rear_samples = wwise_dsp.max_u64(std.f32.round(rear_ms * 0.001f32 * wwise_dsp.RATE.to_f32()).to_u64(), 1u64)
+    let wet_lin = wwise_dsp.math.db_to_lin(p.wet_level_db) * 0.35f32
+
+    let er_taps_l = [193u64, 467u64, 853u64, 1361u64]
+    let er_gains_l = [0.65f32, -0.45f32, 0.35f32, -0.25f32]
+    let er_taps_r = [241u64, 557u64, 977u64, 1489u64]
+    let er_gains_r = [0.60f32, -0.42f32, 0.32f32, -0.22f32]
+    let (lens, gains) = fdn_gains(st.fdn_lines, 1.6f32)
+    let damp = 0.32f32
+    let inv_ch = 1.0f32 / wwise_dsp.max_u64(num_ch, 1u64).to_f32()
+
+    for i in 0u64..frames {
+        let mono_in: f32 = 0.0f32
+        for c in 0u64..num_ch {
+            if !is_lfe(lfe_channel, c) {
+                mono_in += buf[c][i]
+            }
+        }
+        mono_in *= inv_ch
+
+        let pre_out = delay_line_read(st.predelay, pre_samples)
+        delay_line_write(mut st.predelay, mono_in)
+
+        let er_l: f32 = 0.0f32
+        let er_r: f32 = 0.0f32
+        for t in 0u64..4u64 {
+            er_l += delay_line_read(st.er_line, er_taps_l[t]) * er_gains_l[t]
+            er_r += delay_line_read(st.er_line, er_taps_r[t]) * er_gains_r[t]
+        }
+        delay_line_write(mut st.er_line, pre_out)
+
+        let y = [0.0f32; 4]
+        for k in 0u64..4u64 {
+            let raw = delay_line_read(st.fdn_lines[k], lens[k])
+            st.fdn_lp[k] = st.fdn_lp[k] * damp + raw * (1.0f32 - damp)
+            y[k] = st.fdn_lp[k] * gains[k]
+        }
+        let sum_y = 0.5f32 * (y[0] + y[1] + y[2] + y[3])
+        for k in 0u64..4u64 {
+            let fb = sum_y - y[k]
+            delay_line_write(mut st.fdn_lines[k], wwise_dsp.clamp_f32(pre_out + fb, -8.0f32, 8.0f32, 0.0f32))
+        }
+
+        let rear_out = delay_line_read(st.rear_delay, rear_samples)
+        delay_line_write(mut st.rear_delay, 0.5f32 * (y[2] + y[3]))
+
+        let raw_l = (er_l + y[0] + y[2]) * front_lin + rear_out * rear_lin * 0.5f32
+        let raw_r = (er_r + y[1] + y[3]) * front_lin - rear_out * rear_lin * 0.5f32
+        let mid = 0.5f32 * (raw_l + raw_r)
+        let side = 0.5f32 * (raw_l - raw_r) * width
+        let wet_l = (mid + side) * wet_lin
+        let wet_r = (mid - side) * wet_lin
+
+        for c in 0u64..num_ch {
+            if !is_lfe(lfe_channel, c) {
+                let w = if (c & 1u64) == 0u64 { wet_l } else { wet_r }
+                buf[c][i] = buf[c][i] * dry_lin + w
+            }
+        }
+    }
+}

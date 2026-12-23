@@ -1,0 +1,540 @@
+namespace wwise_dsp_convolver_tests
+
+priv fn build_wav_header(
+    mut out: std.bytes.Bytes,
+    format_tag: u16,
+    channels: u16,
+    rate: u32,
+    bits: u16,
+    data_len: u32,
+) {
+    let block = channels * (bits / 8u16)
+    let riff_size = 4u32 + 8u32 + 16u32 + 8u32 + data_len
+    out.push_bytes(b"RIFF")
+    port_bytes.append_u32_le(mut out, riff_size)
+    out.push_bytes(b"WAVE")
+    out.push_bytes(b"fmt ")
+    port_bytes.append_u32_le(mut out, 16u32)
+    port_bytes.append_u16_le(mut out, format_tag)
+    port_bytes.append_u16_le(mut out, channels)
+    port_bytes.append_u32_le(mut out, rate)
+    port_bytes.append_u32_le(mut out, rate * block.to_u32())
+    port_bytes.append_u16_le(mut out, block)
+    port_bytes.append_u16_le(mut out, bits)
+}
+
+priv fn build_extensible_wav(
+    sub_data1: u32,
+    guid_tail_byte7: u8,
+    channels: u16,
+    rate: u32,
+    bits: u16,
+    payload: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let block = channels * (bits / 8u16)
+    let data_len = payload.len().to_u32()
+    let riff_size = 4u32 + 8u32 + 40u32 + 8u32 + data_len
+    out.push_bytes(b"RIFF")
+    port_bytes.append_u32_le(mut out, riff_size)
+    out.push_bytes(b"WAVE")
+    out.push_bytes(b"fmt ")
+    port_bytes.append_u32_le(mut out, 40u32)
+    port_bytes.append_u16_le(mut out, 0xfffeu16)
+    port_bytes.append_u16_le(mut out, channels)
+    port_bytes.append_u32_le(mut out, rate)
+    port_bytes.append_u32_le(mut out, rate * block.to_u32())
+    port_bytes.append_u16_le(mut out, block)
+    port_bytes.append_u16_le(mut out, bits)
+    port_bytes.append_u16_le(mut out, 22u16) // cbSize
+    port_bytes.append_u16_le(mut out, bits)  // wValidBitsPerSample
+    port_bytes.append_u32_le(mut out, 4u32)  // dwChannelMask (FC)
+    port_bytes.append_u32_le(mut out, sub_data1)
+    port_bytes.append_u16_le(mut out, 0x0000u16)
+    port_bytes.append_u16_le(mut out, 0x0010u16)
+    out.push_bytes([0x80u8, 0x00u8, 0x00u8, 0xaau8, 0x00u8, 0x38u8, 0x9bu8, guid_tail_byte7])
+    out.push_bytes(b"data")
+    port_bytes.append_u32_le(mut out, data_len)
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "vDSP shim validates invalid arguments and handles zero-length zvma" {
+    provide { wwise_dsp.VdspFfi } {
+        let empty: [f32; 0] = []
+        let small = Vec.filled(4u64, 0.0f32)
+        let small2 = Vec.filled(4u64, 0.0f32)
+        let small3 = Vec.filled(8u64, 0.0f32)
+        let avail = wwise_dsp.vdsp_available()
+        if std.os.macos() {
+            assert avail
+        }
+        // Invalid log2_n (0 and 21) always fail with -1.
+        assert wwise_dsp.VdspFfi.fft_complex(0u32, 0i32, mut small3, 4u64, mut small, mut small2, 4u64) == -1i32
+        assert wwise_dsp.VdspFfi.fft_complex(21u32, 0i32, mut small3, 4u64, mut small, mut small2, 4u64) == -1i32
+        // Undersized scratch/complex buffers.
+        assert wwise_dsp.VdspFfi.fft_complex(3u32, 0i32, mut small3, 4u64, mut small, mut small2, 4u64) == -1i32
+        // time_len > N and scale_len > N.
+        assert wwise_dsp.VdspFfi.fft_real_fwd(2u32, small3, 5u64, mut small, mut small2, 4u64) == -1i32
+        assert wwise_dsp.VdspFfi.fft_real_inv(2u32, mut small, mut small2, 4u64, mut small3, 8u64, 5u64, 0.125f32) == -1i32
+        // Zero-length zvma with empty slices returns 0 on Apple without touching NULL.
+        let emp_mut1: Vec<f32> = []
+        let emp_mut2: Vec<f32> = []
+        let zrc = wwise_dsp.VdspFfi.zvma(empty, empty, empty, empty, mut emp_mut1, mut emp_mut2, 0u64)
+        if avail {
+            assert zrc == 0i32
+        } else {
+            assert zrc == -1i32
+        }
+    }
+}
+
+test "vDSP complex FFT, real FFT, and zvma match pure-Blood Radix2Fft within 1e-5" {
+    provide { wwise_dsp.VdspFfi } {
+        let sizes = [2u64, 4u64, 8u64, 16u64, 64u64, 256u64, 1024u64, 2048u64, 4096u64]
+        for si in 0u64..sizes.len() {
+            let n = sizes[si]
+            let nyq = n >> 1u64
+            let fft = wwise_dsp.convolver.Radix2Fft.new(n)?
+            let log2_n = fft.log2_n()
+            let scale = 1.0f32 / std.f32.sqrt(n.to_f32())
+
+            // 1. Complex FFT/IFFT parity.
+            let ref_buf: Vec<wwise_dsp.convolver.Complex32> = Vec.with_capacity(n)
+            let ri: Vec<f32> = Vec.with_capacity(n * 2u64)
+            for i in 0u64..n {
+                let re = std.f32.sin(i.to_f32() * 0.31f32 + 0.1f32) * scale
+                let im = std.f32.cos(i.to_f32() * 0.73f32 - 0.2f32) * scale
+                ref_buf.push(wwise_dsp.convolver.Complex32.new(re, im))
+                ri.push(re)
+                ri.push(im)
+            }
+            let sr = Vec.filled(n, 0.0f32)
+            let sm = Vec.filled(n, 0.0f32)
+            fft.forward(mut ref_buf)
+            let rc_fwd = wwise_dsp.VdspFfi.fft_complex(log2_n, 0i32, mut ri, n, mut sr, mut sm, n)
+            assert rc_fwd == 0i32
+            for k in 0u64..n {
+                assert std.f32.abs(ri[k * 2u64] - ref_buf[k].re) < 1e-5f32
+                assert std.f32.abs(ri[k * 2u64 + 1u64] - ref_buf[k].im) < 1e-5f32
+            }
+            fft.inverse(mut ref_buf)
+            let rc_inv = wwise_dsp.VdspFfi.fft_complex(log2_n, 1i32, mut ri, n, mut sr, mut sm, n)
+            assert rc_inv == 0i32
+            for k in 0u64..n {
+                assert std.f32.abs(ri[k * 2u64] - ref_buf[k].re) < 1e-5f32
+                assert std.f32.abs(ri[k * 2u64 + 1u64] - ref_buf[k].im) < 1e-5f32
+            }
+
+            // 2. Real packed FFT/IFFT parity (including odd zero-padded length).
+            let tlen = if n > 2u64 { (n >> 1u64) + 1u64 } else { 1u64 }
+            let time_in: Vec<f32> = Vec.with_capacity(tlen)
+            for i in 0u64..tlen {
+                time_in.push(std.f32.sin(i.to_f32() * 0.43f32 - 0.17f32) * scale)
+            }
+            let v_re = Vec.filled(nyq, 0.0f32)
+            let v_im = Vec.filled(nyq, 0.0f32)
+            let s_re = Vec.filled(nyq, 0.0f32)
+            let s_im = Vec.filled(nyq, 0.0f32)
+            let c_scratch = Vec.filled(n, wwise_dsp.convolver.Complex32.zero())
+            assert wwise_dsp.VdspFfi.fft_real_fwd(log2_n, time_in, tlen, mut v_re, mut v_im, nyq) == 0i32
+            wwise_dsp.convolver.fft_real_fwd_scalar(fft, mut c_scratch, time_in, mut s_re, mut s_im)
+            for k in 0u64..nyq {
+                assert std.f32.abs(v_re[k] - s_re[k]) < 2e-5f32
+                assert std.f32.abs(v_im[k] - s_im[k]) < 2e-5f32
+            }
+            let v_time = Vec.filled(n, 0.0f32)
+            let s_time = Vec.filled(n, 0.0f32)
+            let inv_scale = 0.5f32 / n.to_f32()
+            assert wwise_dsp.VdspFfi.fft_real_inv(log2_n, mut v_re, mut v_im, nyq, mut v_time, n, n, inv_scale) == 0i32
+            wwise_dsp.convolver.fft_real_inv_scalar(fft, mut c_scratch, s_re, s_im, mut s_time, n, inv_scale)
+            for i in 0u64..n {
+                let want = if i < tlen { time_in[i] } else { 0.0f32 }
+                assert std.f32.abs(v_time[i] - s_time[i]) < 1e-5f32
+                assert std.f32.abs(v_time[i] - want) < 1e-5f32
+            }
+
+            // 3. zvma parity.
+            let ar: Vec<f32> = Vec.with_capacity(nyq)
+            let ai: Vec<f32> = Vec.with_capacity(nyq)
+            let br: Vec<f32> = Vec.with_capacity(nyq)
+            let bi: Vec<f32> = Vec.with_capacity(nyq)
+            let vacc_r = Vec.filled(nyq, 0.25f32)
+            let vacc_i = Vec.filled(nyq, -0.125f32)
+            let sacc_r = vacc_r.clone()
+            let sacc_i = vacc_i.clone()
+            for k in 0u64..nyq {
+                ar.push(std.f32.sin(k.to_f32() * 0.11f32))
+                ai.push(std.f32.cos(k.to_f32() * 0.23f32))
+                br.push(std.f32.cos(k.to_f32() * 0.37f32))
+                bi.push(std.f32.sin(k.to_f32() * 0.53f32))
+            }
+            assert wwise_dsp.VdspFfi.zvma(ar, ai, br, bi, mut vacc_r, mut vacc_i, nyq) == 0i32
+            wwise_dsp.convolver.zvma_scalar(ar, ai, br, bi, mut sacc_r, mut sacc_i, nyq)
+            for k in 0u64..nyq {
+                assert std.f32.abs(vacc_r[k] - sacc_r[k]) < 1e-6f32
+                assert std.f32.abs(vacc_i[k] - sacc_i[k]) < 1e-6f32
+            }
+        }
+    }
+}
+
+test "wwise bfloat16 00 04 02 00 roundtrip and exact partitioned convolution" {
+    let block_len: u64 = 1024
+    let ir_len = block_len * 2u64 + 300u64
+    let ir_l = Vec.filled(ir_len, 0.0f32)
+    let ir_r = Vec.filled(ir_len, 0.0f32)
+    ir_l[0] = 0.8f32
+    ir_l[137] = -0.35f32
+    ir_r[12] = 0.65f32
+    ir_r[419] = 0.25f32
+    ir_l[1200] = 0.4f32
+    ir_r[1500] = -0.3f32
+    ir_l[2200] = 0.2f32
+    ir_r[2300] = 0.15f32
+
+    let ir = wwise_dsp.convolver.PreprocessedIr.from_time_domain(
+        48_000u32,
+        block_len,
+        [ir_l.clone(), ir_r.clone()],
+        .BFloat16,
+    )?
+    let blob = ir.encode_wwise_bytes(.BFloat16)
+    assert blob[0] == 0x00u8 && blob[1] == 0x04u8 && blob[2] == 0x02u8 && blob[3] == 0x00u8
+    assert blob.len() == 0x40u64 + 2u64 * (3u64 * 1024u64) * 4u64
+
+    let parsed = wwise_dsp.convolver.PreprocessedIr.parse(blob)?
+    assert parsed.block_length == 1024u64
+    assert parsed.fft_length == 2048u64
+    assert parsed.sample_rate == 48_000u32
+    assert parsed.precision == .BFloat16
+    assert parsed.num_channels == 2u64
+    assert parsed.num_partitions == 3u64
+
+    provide { wwise_dsp.VdspFfi } {
+        let conv = wwise_dsp.convolver.PartitionedConvolver.new(move parsed)?
+        let out_l: Vec<f32> = Vec.with_capacity(4096u64)
+        let out_r: Vec<f32> = Vec.with_capacity(4096u64)
+        for f in 0u64..8u64 {
+            let in_l = Vec.filled(512u64, 0.0f32)
+            let in_r = Vec.filled(512u64, 0.0f32)
+            if f == 0u64 {
+                in_l[0] = 1.0f32
+                in_r[0] = 1.0f32
+            }
+            let o: Vec<Vec<f32>> = [Vec.filled(512u64, 0.0f32), Vec.filled(512u64, 0.0f32)]
+            conv.process_channels([in_l, in_r], mut o, 512u64)
+            out_l.append_copy(o[0])
+            out_r.append_copy(o[1])
+        }
+        for i in 0u64..512u64 {
+            assert out_l[i] == 0.0f32
+        }
+        let max_l: f32 = 0.0f32
+        let max_r: f32 = 0.0f32
+        for i in 0u64..ir_len {
+            let el = std.f32.abs(out_l[512u64 + i] - ir_l[i])
+            let er = std.f32.abs(out_r[512u64 + i] - ir_r[i])
+            if el > max_l { max_l = el }
+            if er > max_r { max_r = er }
+        }
+        assert max_l < 5e-3f32 && max_r < 5e-3f32
+    }
+}
+
+test "partitioned convolver matches scalar reference and falls back when vDSP fails" {
+    let block_lens = [16u64, 64u64, 256u64, 1024u64]
+    let part_counts = [4u64, 5u64, 3u64, 4u64]
+    let precs: [wwise_dsp.convolver.IrPrecision; 4] = [.Float32, .Float32, .BFloat16, .Float32]
+    for ci in 0u64..4u64 {
+        let block_len = block_lens[ci]
+        let num_parts = part_counts[ci]
+        let precision = precs[ci]
+        let ir_len = block_len * (num_parts - 1u64) + block_len / 2u64 + 3u64
+        let ir0 = Vec.filled(ir_len, 0.0f32)
+        let ir1 = Vec.filled(ir_len, 0.0f32)
+        for i in 0u64..ir_len {
+            let t = i.to_f32() / ir_len.to_f32()
+            let env = std.f32.exp(-t * 3.5f32) * 0.08f32
+            ir0[i] = env * std.f32.sin(i.to_f32() * 0.19f32) + env * 0.3f32 * std.f32.cos(i.to_f32() * 1.13f32)
+            ir1[i] = env * std.f32.cos(i.to_f32() * 0.41f32 + 0.5f32) - env * 0.25f32 * std.f32.sin(i.to_f32() * 0.87f32)
+        }
+        let ir = wwise_dsp.convolver.PreprocessedIr.from_time_domain(48_000u32, block_len, [ir0, ir1], precision)?
+        // Truncate final partition high-frequency bins.
+        let last_p = ir.num_partitions - 1u64
+        let keep = wwise_dsp.max_u64(block_len / 3u64, 1u64)
+        let old_bins = ir.partition_bins[last_p].to_u64()
+        ir.partition_bins[last_p] = keep.to_u16()
+        ir.channel_stride_bins -= old_bins - keep
+        ir.channels[0].truncate(ir.channel_stride_bins)
+        ir.channels[1].truncate(ir.channel_stride_bins)
+
+        let num_blocks = num_parts * 4u64 + 3u64
+        let total = num_blocks * block_len
+        let inp0 = Vec.filled(total, 0.0f32)
+        let inp1 = Vec.filled(total, 0.0f32)
+        for blk in 0u64..num_blocks {
+            if blk != num_parts && blk != num_parts * 2u64 + 1u64 {
+                for i in 0u64..block_len {
+                    let idx = blk * block_len + i
+                    inp0[idx] = std.f32.sin(idx.to_f32() * 0.13f32) * 0.25f32 + std.f32.cos(idx.to_f32() * 0.57f32) * 0.1f32
+                    inp1[idx] = std.f32.cos(idx.to_f32() * 0.29f32 + 0.7f32) * 0.2f32 - std.f32.sin(idx.to_f32() * 0.91f32) * 0.1f32
+                }
+            }
+        }
+        let inp: Vec<Vec<f32>> = [inp0, inp1]
+        let conv_ref = wwise_dsp.convolver.PartitionedConvolver.new(ir.clone())?
+        let want: Vec<Vec<f32>> = [Vec.filled(total, 0.0f32), Vec.filled(total, 0.0f32)]
+        conv_ref.process_channels_scalar(inp, mut want, total)
+
+        let conv_vdsp = wwise_dsp.convolver.PartitionedConvolver.new(ir.clone())?
+        let got_vdsp: Vec<Vec<f32>> = [Vec.filled(total, 0.0f32), Vec.filled(total, 0.0f32)]
+        provide { wwise_dsp.VdspFfi } {
+            // Exercise ring growth/wrap via variable chunk sizes (1x, 3x, 2x, 1x block_len).
+            let pat = [block_len, block_len * 3u64, block_len * 2u64, block_len]
+            let pos: u64 = 0
+            let pi: u64 = 0
+            while pos < total {
+                let take = wwise_dsp.min_u64(pat[pi % 4u64], total - pos)
+                pi += 1u64
+                let in_c: Vec<Vec<f32>> = [inp[0].slice(pos, pos + take), inp[1].slice(pos, pos + take)]
+                let out_c: Vec<Vec<f32>> = [Vec.filled(take, 0.0f32), Vec.filled(take, 0.0f32)]
+                conv_vdsp.process_channels(in_c, mut out_c, take)
+                for i in 0u64..take {
+                    got_vdsp[0][pos + i] = out_c[0][i]
+                    got_vdsp[1][pos + i] = out_c[1][i]
+                }
+                pos += take
+            }
+        }
+        for c in 0u64..2u64 {
+            let max_err: f32 = 0.0f32
+            for i in 0u64..total {
+                let e = std.f32.abs(got_vdsp[c][i] - want[c][i])
+                if e > max_err { max_err = e }
+            }
+            assert max_err < 1e-5f32
+        }
+
+        // Verify fallback mode inside process_channels is bit-exact with scalar reference,
+        // and mid-stream toggling between vDSP and scalar stays within 1e-5 (matching 2x FDL scaling).
+        let conv_fb = wwise_dsp.convolver.PartitionedConvolver.new(ir.clone())?
+        conv_fb.set_vdsp_enabled(false)
+        assert !conv_fb.is_vdsp_enabled()
+        let got_fb: Vec<Vec<f32>> = [Vec.filled(total, 0.0f32), Vec.filled(total, 0.0f32)]
+        let conv_mix = wwise_dsp.convolver.PartitionedConvolver.new(ir.clone())?
+        let got_mix: Vec<Vec<f32>> = [Vec.filled(total, 0.0f32), Vec.filled(total, 0.0f32)]
+        provide { wwise_dsp.VdspFfi } {
+            conv_fb.process_channels(inp, mut got_fb, total)
+            let mid = (total / 2u64 / block_len) * block_len
+            let in_a: Vec<Vec<f32>> = [inp[0].slice(0u64, mid), inp[1].slice(0u64, mid)]
+            let out_a: Vec<Vec<f32>> = [Vec.filled(mid, 0.0f32), Vec.filled(mid, 0.0f32)]
+            conv_mix.process_channels(in_a, mut out_a, mid)
+            conv_mix.set_vdsp_enabled(false)
+            let rem = total - mid
+            let in_b: Vec<Vec<f32>> = [inp[0].slice(mid, total), inp[1].slice(mid, total)]
+            let out_b: Vec<Vec<f32>> = [Vec.filled(rem, 0.0f32), Vec.filled(rem, 0.0f32)]
+            conv_mix.process_channels(in_b, mut out_b, rem)
+            for i in 0u64..mid {
+                got_mix[0][i] = out_a[0][i]
+                got_mix[1][i] = out_a[1][i]
+            }
+            for i in 0u64..rem {
+                got_mix[0][mid + i] = out_b[0][i]
+                got_mix[1][mid + i] = out_b[1][i]
+            }
+        }
+        for c in 0u64..2u64 {
+            for i in 0u64..total {
+                assert std.f32.to_bits(got_fb[c][i]) == std.f32.to_bits(want[c][i])
+                assert std.f32.abs(got_mix[c][i] - want[c][i]) < 1e-5f32
+            }
+        }
+
+        // Verify fixed sub-block framing (block_len / 2) with exact priming latency.
+        let sub = block_len / 2u64
+        let conv_sub = wwise_dsp.convolver.PartitionedConvolver.new(move ir)?
+        let got_sub: Vec<Vec<f32>> = [Vec.with_capacity(total), Vec.with_capacity(total)]
+        provide { wwise_dsp.VdspFfi } {
+            let off: u64 = 0
+            while off < total {
+                let in_s: Vec<Vec<f32>> = [inp[0].slice(off, off + sub), inp[1].slice(off, off + sub)]
+                let out_s: Vec<Vec<f32>> = [Vec.filled(sub, 0.0f32), Vec.filled(sub, 0.0f32)]
+                conv_sub.process_channels(in_s, mut out_s, sub)
+                got_sub[0].append_copy(out_s[0])
+                got_sub[1].append_copy(out_s[1])
+                off += sub
+            }
+        }
+        for c in 0u64..2u64 {
+            for i in 0u64..sub {
+                assert got_sub[c][i] == 0.0f32
+            }
+            for i in sub..total {
+                assert std.f32.abs(got_sub[c][i] - want[c][i - sub]) < 1e-5f32
+            }
+        }
+    }
+}
+
+test "from_time_domain caps block_length at 32768 and parse_riff_wave_pcm validates headers" {
+    let impulse = Vec.filled(16u64, 0.0f32)
+    impulse[0] = 1.0f32
+    let too_big = try wwise_dsp.convolver.PreprocessedIr.from_time_domain(48_000u32, 65_536u64, [impulse.clone()], .Float32)
+    assert too_big.is_err()
+    let too_small = try wwise_dsp.convolver.PreprocessedIr.from_time_domain(48_000u32, 8u64, [impulse.clone()], .Float32)
+    assert too_small.is_err()
+    let max_ok = wwise_dsp.convolver.PreprocessedIr.from_time_domain(48_000u32, 32_768u64, [impulse], .Float32)?
+    assert max_ok.partition_bins[0] == 32_768u16
+    assert max_ok.fft_length == 65_536u64
+
+    // Reject < 12 bytes and non-RIFF.
+    assert (try wwise_dsp.convolver.PreprocessedIr.parse_riff_wave_pcm(b"RIFF", 1024u64)).is_err()
+    assert (try wwise_dsp.convolver.PreprocessedIr.parse_riff_wave_pcm(b"NOPE01234567", 1024u64)).is_err()
+
+    // Reject 0 channels and 17 channels.
+    let bad0 = std.bytes.Bytes.new()
+    build_wav_header(mut bad0, 1u16, 0u16, 48_000u32, 16u16, 4u32)
+    bad0.push_bytes(b"data")
+    port_bytes.append_u32_le(mut bad0, 4u32)
+    bad0.push_bytes([0u8, 0u8, 0u8, 0u8])
+    assert (try wwise_dsp.convolver.PreprocessedIr.parse_riff_wave_pcm(bad0, 64u64)).is_err()
+
+    let bad17 = std.bytes.Bytes.new()
+    build_wav_header(mut bad17, 1u16, 17u16, 48_000u32, 16u16, 34u32)
+    bad17.push_bytes(b"data")
+    port_bytes.append_u32_le(mut bad17, 34u32)
+    for _ in 0u64..34u64 { bad17.push_byte(0u8) }
+    assert (try wwise_dsp.convolver.PreprocessedIr.parse_riff_wave_pcm(bad17, 64u64)).is_err()
+
+    // Reject Wwise-coded Vorbis .wem (0xFFFF) with UnsupportedCodec.
+    let wem = std.bytes.Bytes.new()
+    build_wav_header(mut wem, 0xffffu16, 1u16, 48_000u32, 16u16, 4u32)
+    wem.push_bytes(b"data")
+    port_bytes.append_u32_le(mut wem, 4u32)
+    wem.push_bytes([0u8, 0u8, 0u8, 0u8])
+    let wem_res = try wwise_dsp.convolver.PreprocessedIr.parse_riff_wave_pcm(wem, 64u64)
+    assert wem_res is .Err(.UnsupportedCodec { .. })
+
+    // Reject WAVEFORMATEXTENSIBLE with bogus GUID tail byte.
+    let pcm_payload = [0u8, 0x40u8, 0u8, 0u8] // [0.5, 0.0] in i16
+    let bad_guid = build_extensible_wav(1u32, 0x72u8, 1u16, 48_000u32, 16u16, pcm_payload)
+    assert (try wwise_dsp.convolver.PreprocessedIr.parse_riff_wave_pcm(bad_guid, 64u64)) is .Err(.UnsupportedCodec { .. })
+
+    // Accept valid WAVEFORMATEXTENSIBLE PCM16 and IEEE float32.
+    let ok_pcm = build_extensible_wav(1u32, 0x71u8, 1u16, 48_000u32, 16u16, pcm_payload)
+    let ir_pcm = wwise_dsp.convolver.PreprocessedIr.parse_riff_wave_pcm(ok_pcm, 64u64)?
+    assert ir_pcm.num_channels == 1u64 && ir_pcm.sample_rate == 48_000u32
+
+    let f32_bytes = std.bytes.Bytes.new()
+    port_bytes.append_f32_le(mut f32_bytes, 0.5f32)
+    port_bytes.append_f32_le(mut f32_bytes, -0.25f32)
+    let ok_f32 = build_extensible_wav(3u32, 0x71u8, 1u16, 48_000u32, 32u16, f32_bytes)
+    let ir_f32 = wwise_dsp.convolver.PreprocessedIr.parse_riff_wave_pcm(ok_f32, 64u64)?
+    let conv = wwise_dsp.convolver.PartitionedConvolver.new(move ir_f32)?
+    let inp_ch = Vec.filled(64u64, 0.0f32)
+    inp_ch[0] = 1.0f32
+    let out: Vec<Vec<f32>> = [Vec.filled(64u64, 0.0f32)]
+    provide { wwise_dsp.VdspFfi } {
+        conv.process_channels([inp_ch], mut out, 64u64)
+    }
+    assert std.f32.abs(out[0][0] - 0.5f32) < 1e-5f32
+    assert std.f32.abs(out[0][1] - -0.25f32) < 1e-5f32
+}
+
+priv fn run_concurrent_fft(seed: u64) -> bool needs { wwise_dsp.VdspFfi } {
+    let n: u64 = 256
+    let log2_n: u32 = 8
+    let orig: Vec<f32> = Vec.with_capacity(n * 2u64)
+    for i in 0u64..n {
+        orig.push(std.f32.sin((i + seed).to_f32() * 0.1f32))
+        orig.push(0.0f32)
+    }
+    let buf = orig.clone()
+    let sr = Vec.filled(n, 0.0f32)
+    let sm = Vec.filled(n, 0.0f32)
+    if wwise_dsp.VdspFfi.fft_complex(log2_n, 0i32, mut buf, n, mut sr, mut sm, n) != 0i32 {
+        return false
+    }
+    if wwise_dsp.VdspFfi.fft_complex(log2_n, 1i32, mut buf, n, mut sr, mut sm, n) != 0i32 {
+        return false
+    }
+    for i in 0u64..(n * 2u64) {
+        if std.f32.abs(buf[i] - orig[i]) >= 1e-5f32 {
+            return false
+        }
+    }
+    true
+}
+
+test "vDSP lock-free setup cache handles concurrent threads cleanly" {
+    provide { std.tasks.PoolTasks } {
+        provide { wwise_dsp.VdspFfi } {
+            let ok0 = false
+            let ok1 = false
+            let ok2 = false
+            let ok3 = false
+            scope {
+                let t0 = fork { run_concurrent_fft(0u64) }
+                let t1 = fork { run_concurrent_fft(1u64) }
+                let t2 = fork { run_concurrent_fft(2u64) }
+                let t3 = fork { run_concurrent_fft(3u64) }
+                ok0 = std.tasks.Task.join_ok(move t0)
+                ok1 = std.tasks.Task.join_ok(move t1)
+                ok2 = std.tasks.Task.join_ok(move t2)
+                ok3 = std.tasks.Task.join_ok(move t3)
+            }
+            assert ok0 && ok1 && ok2 && ok3
+        }
+    }
+}
+
+test "wwise float32 00 04 00 00 with truncated tail partitions convolves accurately" {
+    let block_len: u64 = 256
+    let ir_ch = Vec.filled(400u64, 0.0f32)
+    for i in 0u64..400u64 {
+        let t = i.to_f32() / 48_000.0f32
+        ir_ch[i] = std.f32.exp(-t * 150.0f32) * std.f32.cos(2.0f32 * std.f32.PI * 300.0f32 * t) * 0.25f32
+    }
+    let ir = wwise_dsp.convolver.PreprocessedIr.from_time_domain(48_000u32, block_len, [ir_ch.clone()], .Float32)?
+    let p0_bins = ir.partition_bins[0].to_u64()
+    ir.partition_bins[1] = 64u16
+    ir.channels[0].truncate(p0_bins + 64u64)
+    ir.channel_stride_bins = p0_bins + 64u64
+
+    let blob = ir.encode_wwise_bytes(.Float32)
+    assert blob[0] == 0x00u8 && blob[1] == 0x01u8 && blob[2] == 0x00u8 && blob[3] == 0x00u8
+    let parsed = wwise_dsp.convolver.PreprocessedIr.parse(blob)?
+    assert parsed.partition_bins[0] == 256u16 && parsed.partition_bins[1] == 64u16
+    assert parsed.channel_stride_bins == 320u64
+
+    let x = Vec.filled(1024u64, 0.0f32)
+    for i in 0u64..512u64 {
+        x[i] = std.f32.sin(2.0f32 * std.f32.PI * 220.0f32 * i.to_f32() / 48_000.0f32)
+    }
+    let conv = wwise_dsp.convolver.PartitionedConvolver.new(move parsed)?
+    let y: Vec<Vec<f32>> = [Vec.filled(512u64, 0.0f32)]
+    let out_all: Vec<f32> = Vec.with_capacity(1024u64)
+    provide { wwise_dsp.VdspFfi } {
+        conv.process_channels([x.slice(0u64, 512u64)], mut y, 512u64)
+        out_all.append_copy(y[0])
+        conv.process_channels([x.slice(512u64, 1024u64)], mut y, 512u64)
+        out_all.append_copy(y[0])
+    }
+    for n in 0u64..256u64 {
+        let exact: f32 = 0.0f32
+        for k in 0u64..=n {
+            exact += x[n - k] * ir_ch[k]
+        }
+        assert std.f32.abs(out_all[n] - exact) < 1e-4f32
+    }
+
+    // Reject garbage and truncated Wwise IR headers.
+    assert (try wwise_dsp.convolver.PreprocessedIr.parse(b"NOPE")).is_err()
+    let trunc = Vec.filled(48u64, 0u8)
+    trunc[0] = 0x00u8
+    trunc[1] = 0x04u8
+    trunc[2] = 0x02u8
+    trunc[3] = 0x00u8
+    assert (try wwise_dsp.convolver.PreprocessedIr.parse(trunc)).is_err()
+}

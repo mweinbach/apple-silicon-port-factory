@@ -1,0 +1,483 @@
+/// 16.16 fixed-point linear voice resampler and pitch-ramp shifter.
+///
+/// Output sample at index `idx` interpolates between input `i - 1` and `i`
+/// where `i = idx >> 16` and input `-1` is `prev`. Starting `idx` at `0x10000`
+/// emits `in[0]` on the first sample with zero delay.
+namespace wwise_dsp.resample
+
+/// Active resampling dispatch mode.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Bypass
+    Fixed
+    Interpolating
+}
+
+/// Stateful per-voice resampler.
+pub struct Resampler {
+    pub idx: u32
+    pub step: u32
+    pub target: u32
+    pub counter: u32
+    pub ramp_inc: u32
+    pub mode: Mode
+    pub ratio: f32
+    pub last_cents: f32
+    pub first: bool
+    pub prev: Vec<f32>
+    /// Use fused multiply-add in the fixed-step interpolation kernel.
+    pub fma: bool
+}
+
+/// Convert pitch shift in cents and `src_rate / out_rate` ratio into a 16.16
+/// fixed-point step in `[1, 0x7fff_ffff]`.
+///
+/// Non-positive and `NaN` intermediate products return `1` instead of wrapping
+/// or saturating to maximum playback speed.
+pub fn pitch_to_step(cents: f32, ratio: f32) -> u32 {
+    let f = std.f32.pow(2.0f32, cents * 0.000_833_333_35f32) * ratio * 65_536.0f32 + 0.5f32
+    if !(f > 0.0f32) {
+        return 1u32
+    }
+    if f < 2.147_483_6e9f32 {
+        let s = f.to_u32()
+        if s == 0u32 { 1u32 } else { s }
+    } else {
+        0x7fff_ffffu32
+    }
+}
+
+priv fn lerp_sse(a: f32, b: f32, frac: u32) -> f32 {
+    (b - a) * frac.to_f32() * 1.525_878_9e-5f32 + a
+}
+
+priv fn lerp_fma(a: f32, b: f32, frac: u32) -> f32 {
+    std.f32.fma(b - a, frac.to_f32() * 1.525_878_9e-5f32, a)
+}
+
+priv fn fixed_channel(
+    inp: [f32],
+    mut out: [f32],
+    prev: f32,
+    idx0: u32,
+    step: u32,
+    n1: u64,
+    total_out: u64,
+    fma: bool,
+) {
+    let idx = idx0
+    let first = inp[0]
+    for s in 0u64..n1 {
+        out[s] = lerp_sse(prev, first, idx & 0xffffu32)
+        idx = std.u32.wrapping_add(idx, step)
+    }
+    for s in n1..total_out {
+        let i = (idx >> 16u32).to_u64()
+        out[s] = if fma {
+            lerp_fma(inp[i - 1u64], inp[i], idx & 0xffffu32)
+        } else {
+            lerp_sse(inp[i - 1u64], inp[i], idx & 0xffffu32)
+        }
+        idx = std.u32.wrapping_add(idx, step)
+    }
+}
+
+/// Create a new resampler for `channels` channels at `src_rate` Hz targeting
+/// the default engine rate (`48_000` Hz).
+pub fn Resampler.new(channels: u64, src_rate: u32, fma: bool) -> Resampler {
+    Resampler {
+        idx: 0x10000u32
+        step: 0u32
+        target: 0u32
+        counter: 0u32
+        ramp_inc: 1u32
+        mode: .Bypass
+        ratio: src_rate.to_f32() / wwise_dsp.RATE.to_f32()
+        last_cents: 0.0f32
+        first: true
+        prev: Vec.filled(channels, 0.0f32)
+        fma
+    }
+}
+
+/// Reset fractional index and previous-sample history.
+pub fn Resampler.reset(mut r: Resampler) {
+    r.idx = 0x10000u32
+    for s in mut r.prev {
+        s = 0.0f32
+    }
+}
+
+/// Update target pitch in cents. When `interpolate` is `true` after the first
+/// call and the pitch changes, ramps linearly over 1024 ramp units.
+pub fn Resampler.set_pitch(mut r: Resampler, cents: f32, interpolate: bool) {
+    let cur: u32 = 0
+    let tgt: u32 = 0
+    if r.first {
+        let s = pitch_to_step(cents, r.ratio)
+        r.last_cents = cents
+        r.step = s
+        r.target = s
+        r.counter = 0x400u32
+        r.first = false
+        cur = s
+        tgt = s
+    } else {
+        cur = r.step
+        tgt = r.target
+    }
+    if cents != r.last_cents {
+        if r.mode == .Interpolating {
+            let diff_i32 = std.u32.wrapping_sub(tgt, cur).to_i32()
+            let d = std.i32.wrapping_mul(diff_i32, r.counter.to_i32())
+            let bias = (d >> 31i32) & 0x3ffi32
+            let delta = (std.i32.wrapping_add(d, bias) >> 10i32).to_u32()
+            cur = std.u32.wrapping_add(delta, r.step)
+            if cur < 1u32 {
+                cur = 1u32
+            } else if cur > 0x7fff_ffffu32 {
+                cur = 0x7fff_ffffu32
+            }
+            r.step = cur
+        }
+        r.counter = 0u32
+        tgt = pitch_to_step(cents, r.ratio)
+        r.last_cents = cents
+        r.target = tgt
+        if !interpolate {
+            r.step = tgt
+            cur = tgt
+        }
+    }
+    r.mode = if cur != tgt {
+        .Interpolating
+    } else if tgt != 0x10000u32 {
+        .Fixed
+    } else {
+        .Bypass
+    }
+}
+
+priv fn available_in(input: [Vec<f32>], in_start: u64, in_len: u64, channels: u64) -> u64 {
+    let n = in_len
+    for c in 0u64..channels {
+        let clen = input[c].len()
+        if in_start >= clen {
+            return 0u64
+        }
+        n = wwise_dsp.min_u64(n, clen - in_start)
+    }
+    n
+}
+
+priv fn available_out(out: [Vec<f32>], out_start: u64, max_out: u64, channels: u64) -> u64 {
+    let n = max_out
+    for c in 0u64..channels {
+        let clen = out[c].len()
+        if out_start >= clen {
+            return 0u64
+        }
+        n = wwise_dsp.min_u64(n, clen - out_start)
+    }
+    n
+}
+
+priv fn finish_ramp(mut r: Resampler) {
+    if r.mode == .Interpolating && r.counter > 0x3ffu32 {
+        r.step = r.target
+        r.mode = .Fixed
+    }
+}
+
+priv fn process_bypass(
+    mut r: Resampler,
+    input: [Vec<f32>],
+    in_start: u64,
+    n_in: u64,
+    mut out: [Vec<f32>],
+    out_start: u64,
+    max_out: u64,
+    channels: u64,
+) -> (u64, u64) {
+    let n = wwise_dsp.min_u64(n_in, max_out)
+    for c in 0u64..channels {
+        for i in 0u64..n {
+            out[c][out_start + i] = input[c][in_start + i]
+        }
+        if n > 0u64 {
+            r.prev[c] = input[c][in_start + n - 1u64]
+        }
+    }
+    r.idx = 0x10000u32
+    (n, n)
+}
+
+priv fn process_fixed(
+    mut r: Resampler,
+    input: [Vec<f32>],
+    in_start: u64,
+    n_in: u64,
+    mut out: [Vec<f32>],
+    out_start: u64,
+    max_out: u64,
+    channels: u64,
+) -> (u64, u64) {
+    if n_in == 0u64 || max_out == 0u64 {
+        return (0u64, 0u64)
+    }
+    let step_u32 = if r.step == 0u32 { 1u32 } else { r.step }
+    let step = step_u32.to_u64()
+    let idx0 = r.idx.to_u64()
+    let raw_n1 = if idx0 < 0x10000u64 {
+        (0x10000u64 - idx0 - 1u64) / step + 1u64
+    } else {
+        0u64
+    }
+    let n1 = wwise_dsp.min_u64(raw_n1, max_out)
+    let idx1 = idx0 + n1 * step
+    let lim = n_in << 16u64
+    let raw_n2 = if idx1 < lim {
+        (lim - idx1 - 1u64) / step + 1u64
+    } else {
+        0u64
+    }
+    let n2 = wwise_dsp.min_u64(raw_n2, max_out - n1)
+    let total = n1 + n2
+    for c in 0u64..channels {
+        let in_slice = input[c][in_start..in_start + n_in]
+        let out_slice = out[c].slice_mut(out_start, out_start + total)
+        fixed_channel(in_slice, mut out_slice, r.prev[c], r.idx, step_u32, n1, total, r.fma)
+    }
+    let idx_end = idx0 + total * step
+    let consumed = wwise_dsp.min_u64(idx_end >> 16u64, n_in)
+    if consumed > 0u64 {
+        for c in 0u64..channels {
+            r.prev[c] = input[c][in_start + consumed - 1u64]
+        }
+    }
+    r.idx = (idx_end - (consumed << 16u64)).to_u32()
+    (consumed, total)
+}
+
+priv fn emit_interp_frame(
+    prev: [f32],
+    input: [Vec<f32>],
+    in_start: u64,
+    mut out: [Vec<f32>],
+    out_idx: u64,
+    channels: u64,
+    idx: u32,
+    phase1: bool,
+) {
+    let frac = idx & 0xffffu32
+    let i = (idx >> 16u32).to_u64()
+    for c in 0u64..channels {
+        out[c][out_idx] = if phase1 {
+            lerp_sse(prev[c], input[c][in_start], frac)
+        } else {
+            lerp_sse(input[c][in_start + i - 1u64], input[c][in_start + i], frac)
+        }
+    }
+}
+
+priv fn process_interpolating(
+    mut r: Resampler,
+    input: [Vec<f32>],
+    in_start: u64,
+    n_in_u64: u64,
+    mut out: [Vec<f32>],
+    out_start: u64,
+    max_out: u64,
+    channels: u64,
+) -> (u64, u64) {
+    let n_in = wwise_dsp.min_u64(n_in_u64, 0x0000_ffffu64).to_u32()
+    let d_u32 = std.u32.wrapping_sub(r.target, r.step)
+    let d = d_u32.to_i32()
+    let base = std.u32.wrapping_mul(r.step, 0x400u32)
+    let inc = if r.ramp_inc == 0u32 { 1u32 } else { r.ramp_inc }
+    let produced: u64 = 0
+    let idx = r.idx
+    let counter = r.counter
+    let acc = std.u32.wrapping_add(std.i32.wrapping_mul(d, counter.to_i32()).to_u32(), base)
+    if n_in > 0u32 {
+        if (idx >> 16u32) == 0u32 && counter < 0x400u32 {
+            let n = wwise_dsp.min_u64(((0x400u32 - counter) / inc).to_u64(), max_out)
+            while n > 0u64 && (idx >> 16u32) == 0u32 {
+                n -= 1u64
+                acc = std.u32.wrapping_add(acc, std.u32.wrapping_mul(d_u32, inc))
+                counter = std.u32.wrapping_add(counter, inc)
+                emit_interp_frame(r.prev, input, in_start, mut out, out_start + produced, channels, idx, true)
+                produced += 1u64
+                idx = std.u32.wrapping_add(idx, acc >> 10u32)
+            }
+        }
+        let clamped_c = if counter < 0x400u32 { counter } else { 0x400u32 }
+        let n2 = wwise_dsp.min_u64(((0x400u32 - clamped_c) / inc).to_u64(), max_out - produced)
+        if (idx >> 16u32) != 0u32 && (idx >> 16u32) <= n_in - 1u32 {
+            acc = std.u32.wrapping_add(std.i32.wrapping_mul(d, counter.to_i32()).to_u32(), base)
+            while n2 > 0u64 && (idx >> 16u32) <= n_in - 1u32 {
+                n2 -= 1u64
+                acc = std.u32.wrapping_add(acc, std.u32.wrapping_mul(d_u32, inc))
+                counter = std.u32.wrapping_add(counter, inc)
+                emit_interp_frame(r.prev, input, in_start, mut out, out_start + produced, channels, idx, false)
+                produced += 1u64
+                idx = std.u32.wrapping_add(idx, acc >> 10u32)
+            }
+        }
+    }
+    r.counter = counter
+    let idx_hi = idx >> 16u32
+    let consumed = if idx_hi < n_in { idx_hi } else { n_in }
+    if consumed > 0u32 {
+        let cu = consumed.to_u64()
+        for c in 0u64..channels {
+            r.prev[c] = input[c][in_start + cu - 1u64]
+        }
+    }
+    r.idx = std.u32.wrapping_sub(idx, consumed << 16u32)
+    (consumed.to_u64(), produced)
+}
+
+/// Resample `input[c][in_start..in_start + in_len]` into
+/// `out[c][out_start..out_start + max_out]`.
+///
+/// Returns `(input_frames_consumed, output_frames_produced)`.
+pub fn Resampler.process(
+    mut r: Resampler,
+    input: [Vec<f32>],
+    in_start: u64,
+    in_len: u64,
+    mut out: [Vec<f32>],
+    out_start: u64,
+    max_out: u64,
+) -> (u64, u64) {
+    let channels = wwise_dsp.min_u64(r.prev.len(), wwise_dsp.min_u64(input.len(), out.len()))
+    if channels == 0u64 {
+        return (0u64, 0u64)
+    }
+    let n_in = available_in(input, in_start, in_len, channels)
+    let n_out = available_out(out, out_start, max_out, channels)
+    let res = match r.mode {
+        .Bypass => process_bypass(mut r, input, in_start, n_in, mut out, out_start, n_out, channels)
+        .Fixed => process_fixed(mut r, input, in_start, n_in, mut out, out_start, n_out, channels)
+        .Interpolating => process_interpolating(mut r, input, in_start, n_in, mut out, out_start, n_out, channels)
+    }
+    finish_ramp(mut r)
+    res
+}
+
+/// Advance resampler state by up to `max_out` output frames without writing
+/// samples or evaluating interpolation math (for virtual voices).
+///
+/// Returns `(input_frames_consumed, output_frames_skipped)`, matching `process`.
+pub fn Resampler.skip(
+    mut r: Resampler,
+    input: [Vec<f32>],
+    in_start: u64,
+    in_len: u64,
+    max_out: u64,
+) -> (u64, u64) {
+    let channels = wwise_dsp.min_u64(r.prev.len(), input.len())
+    if channels == 0u64 {
+        return (0u64, 0u64)
+    }
+    let n_in = available_in(input, in_start, in_len, channels)
+    let res = match r.mode {
+        .Bypass => {
+            let n = wwise_dsp.min_u64(n_in, max_out)
+            if n > 0u64 {
+                for c in 0u64..channels {
+                    r.prev[c] = input[c][in_start + n - 1u64]
+                }
+            }
+            r.idx = 0x10000u32
+            (n, n)
+        }
+        .Fixed => if n_in == 0u64 || max_out == 0u64 {
+            (0u64, 0u64)
+        } else {
+            let step = (if r.step == 0u32 { 1u32 } else { r.step }).to_u64()
+            let idx0 = r.idx.to_u64()
+            let raw_n1 = if idx0 < 0x10000u64 { (0x10000u64 - idx0 - 1u64) / step + 1u64 } else { 0u64 }
+            let n1 = wwise_dsp.min_u64(raw_n1, max_out)
+            let idx1 = idx0 + n1 * step
+            let lim = n_in << 16u64
+            let raw_n2 = if idx1 < lim { (lim - idx1 - 1u64) / step + 1u64 } else { 0u64 }
+            let n2 = wwise_dsp.min_u64(raw_n2, max_out - n1)
+            let idx_end = idx0 + (n1 + n2) * step
+            let consumed = wwise_dsp.min_u64(idx_end >> 16u64, n_in)
+            if consumed > 0u64 {
+                for c in 0u64..channels {
+                    r.prev[c] = input[c][in_start + consumed - 1u64]
+                }
+            }
+            r.idx = (idx_end - (consumed << 16u64)).to_u32()
+            (consumed, n1 + n2)
+        }
+        .Interpolating => {
+            let n_in32 = wwise_dsp.min_u64(n_in, 0x0000_ffffu64).to_u32()
+            let d_u32 = std.u32.wrapping_sub(r.target, r.step)
+            let d = d_u32.to_i32()
+            let base = std.u32.wrapping_mul(r.step, 0x400u32)
+            let inc = if r.ramp_inc == 0u32 { 1u32 } else { r.ramp_inc }
+            let produced: u64 = 0
+            let idx = r.idx
+            let counter = r.counter
+            let acc = std.u32.wrapping_add(std.i32.wrapping_mul(d, counter.to_i32()).to_u32(), base)
+            if n_in32 > 0u32 {
+                if (idx >> 16u32) == 0u32 && counter < 0x400u32 {
+                    let n = wwise_dsp.min_u64(((0x400u32 - counter) / inc).to_u64(), max_out)
+                    while n > 0u64 && (idx >> 16u32) == 0u32 {
+                        n -= 1u64
+                        acc = std.u32.wrapping_add(acc, std.u32.wrapping_mul(d_u32, inc))
+                        counter = std.u32.wrapping_add(counter, inc)
+                        produced += 1u64
+                        idx = std.u32.wrapping_add(idx, acc >> 10u32)
+                    }
+                }
+                let clamped_c = if counter < 0x400u32 { counter } else { 0x400u32 }
+                let n2 = wwise_dsp.min_u64(((0x400u32 - clamped_c) / inc).to_u64(), max_out - produced)
+                if (idx >> 16u32) != 0u32 && (idx >> 16u32) <= n_in32 - 1u32 {
+                    acc = std.u32.wrapping_add(std.i32.wrapping_mul(d, counter.to_i32()).to_u32(), base)
+                    while n2 > 0u64 && (idx >> 16u32) <= n_in32 - 1u32 {
+                        n2 -= 1u64
+                        acc = std.u32.wrapping_add(acc, std.u32.wrapping_mul(d_u32, inc))
+                        counter = std.u32.wrapping_add(counter, inc)
+                        produced += 1u64
+                        idx = std.u32.wrapping_add(idx, acc >> 10u32)
+                    }
+                }
+            }
+            r.counter = counter
+            let idx_hi = idx >> 16u32
+            let consumed = if idx_hi < n_in32 { idx_hi } else { n_in32 }
+            if consumed > 0u32 {
+                let cu = consumed.to_u64()
+                for c in 0u64..channels {
+                    r.prev[c] = input[c][in_start + cu - 1u64]
+                }
+            }
+            r.idx = std.u32.wrapping_sub(idx, consumed << 16u32)
+            (consumed.to_u64(), produced)
+        }
+    }
+    finish_ramp(mut r)
+    res
+}
+
+/// Number of output frames a fresh fixed-step resampler produces from `n_in`
+/// input frames (`0x10000 + k * step < n_in << 16`).
+pub fn Resampler.output_len(n_in: u64, step: u32) -> u64 {
+    if n_in == 0u64 {
+        return 0u64
+    }
+    if step == 0x10000u32 {
+        return n_in
+    }
+    if n_in == 1u64 {
+        return 0u64
+    }
+    let s = (if step == 0u32 { 1u32 } else { step }).to_u64()
+    let lim = n_in << 16u64
+    (lim - 0x10000u64 - 1u64) / s + 1u64
+}

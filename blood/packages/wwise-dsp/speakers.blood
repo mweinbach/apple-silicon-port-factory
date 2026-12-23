@@ -1,0 +1,183 @@
+/// Wwise channel layouts (`AkChannelConfig`) and 2D direct speaker assignment
+/// / standard downmix matrices (`[in_channel][out_channel]`).
+///
+/// Buffer ordering places speakers in mask-bit order with LFE (bit 3) last.
+namespace wwise_dsp.speakers
+
+/// Front-left speaker bit.
+pub const FL: u32 = 0x1u32
+/// Front-right speaker bit.
+pub const FR: u32 = 0x2u32
+/// Front-center speaker bit.
+pub const FC: u32 = 0x4u32
+/// Low-frequency effects speaker bit.
+pub const LFE: u32 = 0x8u32
+
+priv const H: f32 = 0.707_106_77f32 // 1 / sqrt(2)
+
+/// Standard Wwise mono downmix coefficients indexed by input speaker bit position.
+priv const TABLE_MONO: [f32; 18] = [
+    H, H, 1.0f32, 0.0f32, 0.5f32, 0.5f32, 0.0f32, 0.0f32, 0.5f32,
+    0.5f32, 0.5f32, 1.0f32, 0.5f32, H, 0.5f32, 0.353_553_4f32, 0.0f32, 0.353_553_4f32,
+]
+
+/// Standard Wwise stereo downmix coefficients indexed by input speaker bit position.
+priv const TABLE_STEREO: [[f32; 2]; 18] = [
+    [1.0f32, 0.0f32],
+    [0.0f32, 1.0f32],
+    [H, H],
+    [0.0f32, 0.0f32],
+    [H, 0.0f32],
+    [0.0f32, H],
+    [0.0f32, 0.0f32],
+    [0.0f32, 0.0f32],
+    [H, H],
+    [H, 0.0f32],
+    [0.0f32, H],
+    [H, H],
+    [H, 0.0f32],
+    [0.5f32, 0.5f32],
+    [0.0f32, H],
+    [0.5f32, 0.0f32],
+    [0.0f32, 0.0f32],
+    [0.0f32, 0.5f32],
+]
+
+/// Decoded `AkChannelConfig`: `uNumChannels:8 | eConfigType:4 | uChannelMask:20`.
+/// `kind`: `0` anonymous, `1` standard, `2` ambisonic.
+@derive(Copy, Eq, Show)
+pub struct Layout {
+    pub channels: u64
+    pub kind: u8
+    pub mask: u32
+}
+
+/// Standard stereo (`FL | FR`) layout.
+pub const STEREO: Layout = Layout { channels: 2u64, kind: 1u8, mask: FL | FR }
+
+/// Standard mono (`FC`) layout.
+pub const MONO: Layout = Layout { channels: 1u64, kind: 1u8, mask: FC }
+
+/// Decode an `AkChannelConfig` word; returns `.None` when `cfg == 0`.
+pub fn Layout.from_config(cfg: u32) -> Option<Layout> {
+    if cfg == 0u32 {
+        return .None
+    }
+    .Some(Layout {
+        channels: (cfg & 0xffu32).to_u64()
+        kind: ((cfg >> 8u32) & 0xfu32).to_u8()
+        mask: cfg >> 12u32
+    })
+}
+
+/// Build a `Layout` from `.wem` header fields.
+pub fn Layout.from_wem(channels: u16, kind: u8, mask: u32) -> Layout {
+    let eff_mask = if kind == 1u8
+        || (kind == 0u8 && mask != 0u32 && std.u32.popcount(mask).to_u16() == channels)
+    {
+        mask
+    } else if channels == 1u16 {
+        FC
+    } else if channels == 2u16 {
+        FL | FR
+    } else {
+        0u32
+    }
+    Layout {
+        channels: channels.to_u64()
+        kind: if eff_mask != 0u32 { 1u8 } else { kind }
+        mask: eff_mask
+    }
+}
+
+/// Return the speaker bit index for each buffer channel (LFE last).
+/// Returns an empty vector for non-standard or mismatched layouts.
+pub fn Layout.speakers(layout: Layout) -> Vec<u32> {
+    if layout.kind != 1u8 || std.u32.popcount(layout.mask).to_u64() != layout.channels {
+        return []
+    }
+    let v: Vec<u32> = Vec.with_capacity(layout.channels)
+    for b in 0u32..20u32 {
+        if (layout.mask & (1u32 << b)) != 0u32 && b != 3u32 {
+            v.push(b)
+        }
+    }
+    if (layout.mask & LFE) != 0u32 {
+        v.push(3u32)
+    }
+    v
+}
+
+priv fn find_speaker(speakers: [u32], bit: u32) -> Option<u64> {
+    for i in 0u64..speakers.len() {
+        if speakers[i] == bit {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Compute the 2D direct speaker assignment matrix (`[in_channel][out_channel]`)
+/// and diagnostic notes. `center` is `Center% / 100` (used for mono input).
+pub fn direct_matrix(input: Layout, output: Layout, center: f32) -> (Vec<Vec<f32>>, Vec<str>) {
+    let notes: Vec<str> = []
+    let ni = input.channels
+    let no = output.channels
+    let m: Vec<Vec<f32>> = Vec.with_capacity(ni)
+    for _ in 0u64..ni {
+        m.push(Vec.filled(no, 0.0f32))
+    }
+    let ospk = output.speakers()
+    if input.kind == 2u8 || output.kind == 2u8 {
+        notes.push("ambisonics")
+        return (m, notes)
+    }
+    let ispk = input.speakers()
+    if ispk.is_empty() || ospk.is_empty() {
+        notes.push("anonymous_layout")
+        let diag = wwise_dsp.min_u64(no, ni)
+        for c in 0u64..diag {
+            m[c][c] = 1.0f32
+        }
+        return (m, notes)
+    }
+    if ni == 1u64 && input.mask == FC {
+        if no == 1u64 {
+            m[0][0] = 1.0f32
+        } else if (output.mask & (FL | FR | FC)) == (FL | FR | FC) {
+            let c = wwise_dsp.clamp_f32(center, 0.0f32, 1.0f32, 0.0f32)
+            let lr = std.f32.sqrt((1.0f32 - c) * 0.5f32)
+            if find_speaker(ospk, 0u32) is .Some(i0) { m[0][i0] = lr }
+            if find_speaker(ospk, 1u32) is .Some(i1) { m[0][i1] = lr }
+            if find_speaker(ospk, 2u32) is .Some(i2) { m[0][i2] = std.f32.sqrt(c) }
+            if c != 0.0f32 {
+                notes.push("center_pct")
+            }
+        } else if (output.mask & (FL | FR)) == (FL | FR) {
+            if find_speaker(ospk, 0u32) is .Some(i0) { m[0][i0] = H }
+            if find_speaker(ospk, 1u32) is .Some(i1) { m[0][i1] = H }
+        } else {
+            notes.push("mono_to_unusual_layout")
+        }
+        return (m, notes)
+    }
+    for i in 0u64..ispk.len() {
+        let bit = ispk[i]
+        if bit == 3u32 {
+            if find_speaker(ospk, 3u32) is .Some(o) {
+                m[i][o] = 1.0f32
+            }
+        } else if find_speaker(ospk, bit) is .Some(o) {
+            m[i][o] = 1.0f32
+        } else if bit < 18u32 && output.mask == (FL | FR) {
+            let bi = bit.to_u64()
+            m[i][0] = TABLE_STEREO[bi][0]
+            m[i][1] = TABLE_STEREO[bi][1]
+        } else if bit < 18u32 && output.mask == FC {
+            m[i][0] = TABLE_MONO[bit.to_u64()]
+        } else {
+            notes.push("downmix_table_missing")
+        }
+    }
+    (m, notes)
+}

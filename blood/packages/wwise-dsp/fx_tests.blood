@@ -1,0 +1,690 @@
+namespace wwise_dsp_fx_tests
+
+priv fn approx(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= tol
+}
+
+priv fn make_conv_reverb_params() -> Vec<u8> {
+    let raw = std.bytes.Bytes.new()
+    port_bytes.append_f32_le(mut raw, 0.0f32)   // pre_delay_ms
+    port_bytes.append_f32_le(mut raw, 0.0f32)   // front_rear_delay_ms
+    port_bytes.append_f32_le(mut raw, 180.0f32) // stereo_width
+    port_bytes.append_f32_le(mut raw, 0.0f32)   // input_center_level_db
+    port_bytes.append_f32_le(mut raw, -96.3f32) // input_lfe_level_db
+    port_bytes.append_f32_le(mut raw, 180.0f32) // input_stereo_width
+    port_bytes.append_f32_le(mut raw, 0.0f32)   // front_level_db
+    port_bytes.append_f32_le(mut raw, 0.0f32)   // rear_level_db
+    port_bytes.append_f32_le(mut raw, 0.0f32)   // center_level_db
+    port_bytes.append_f32_le(mut raw, -96.3f32) // lfe_level_db
+    port_bytes.append_f32_le(mut raw, -96.3f32) // dry_level_db
+    port_bytes.append_f32_le(mut raw, 0.0f32)   // wet_level_db
+    port_bytes.append_u32_le(mut raw, 1u32)     // algo_type = Direct
+    port_bytes.append_f32_le(mut raw, -60.0f32) // threshold_db
+    raw.push_byte(2u8)                          // channel_config
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+test "gain fx scales fullband and LFE separately" {
+    let raw = std.bytes.Bytes.new()
+    port_bytes.append_f32_le(mut raw, 6.0f32)
+    port_bytes.append_f32_le(mut raw, -6.0f32)
+    let params = wwise_dsp.fx.parse_fx_params(wwise_dsp.fx.plugin_id.GAIN, raw)?
+    let proc = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.GAIN, params)
+    let buf: Vec<Vec<f32>> = [Vec.filled(64u64, 0.5f32), Vec.filled(64u64, 0.5f32)]
+    provide { wwise_dsp.VdspFfi } {
+        assert proc.process(params, mut buf, .Some(1u64)).is_none()
+    }
+    assert approx(buf[0][0], 0.5f32 * wwise_dsp.math.db_to_lin(6.0f32), 1e-4f32)
+    assert approx(buf[1][0], 0.5f32 * wwise_dsp.math.db_to_lin(-6.0f32), 1e-4f32)
+}
+
+test "DspBiquad guards low sample rates, NaN params, and honors shelf slope S" {
+    let rates = [0u32, 1u32, 10u32, 20u32, 32u32]
+    for i in 0u64..rates.len() {
+        let bq = wwise_dsp.fx.DspBiquad.design(
+            wwise_dsp.fx.EqBandParams {
+                filter_type: .LowPass
+                gain_db: 0.0f32
+                freq_hz: 1000.0f32
+                q_factor: 0.707f32
+                on_off: true
+            },
+            rates[i],
+        )
+        assert std.f32.is_finite(bq.b0) && std.f32.is_finite(bq.a1) && std.f32.is_finite(bq.a2)
+    }
+    // NaN/Inf in freq_hz, q_factor, or gain_db -> identity passthrough.
+    let nan_f = wwise_dsp.fx.DspBiquad.design(
+        wwise_dsp.fx.EqBandParams { freq_hz: std.f32.NAN, on_off: true },
+        48_000u32,
+    )
+    let nan_q = wwise_dsp.fx.DspBiquad.design(
+        wwise_dsp.fx.EqBandParams { q_factor: std.f32.NAN, on_off: true },
+        48_000u32,
+    )
+    let inf_g = wwise_dsp.fx.DspBiquad.design(
+        wwise_dsp.fx.EqBandParams { gain_db: std.f32.INFINITY, on_off: true },
+        48_000u32,
+    )
+    assert nan_f.b0 == 1.0f32 && nan_f.b1 == 0.0f32
+    assert nan_q.b0 == 1.0f32 && nan_q.b1 == 0.0f32
+    assert inf_g.b0 == 1.0f32 && inf_g.b1 == 0.0f32
+
+    // LowShelf and HighShelf honor q_factor as RBJ slope S (0.0 maps to S = 1.0).
+    let ls_0 = wwise_dsp.fx.DspBiquad.design(
+        wwise_dsp.fx.EqBandParams { filter_type: .LowShelf, gain_db: 6.0f32, freq_hz: 500.0f32, q_factor: 0.0f32, on_off: true },
+        48_000u32,
+    )
+    let ls_1 = wwise_dsp.fx.DspBiquad.design(
+        wwise_dsp.fx.EqBandParams { filter_type: .LowShelf, gain_db: 6.0f32, freq_hz: 500.0f32, q_factor: 1.0f32, on_off: true },
+        48_000u32,
+    )
+    let ls_half = wwise_dsp.fx.DspBiquad.design(
+        wwise_dsp.fx.EqBandParams { filter_type: .LowShelf, gain_db: 6.0f32, freq_hz: 500.0f32, q_factor: 0.5f32, on_off: true },
+        48_000u32,
+    )
+    assert std.f32.to_bits(ls_0.b0) == std.f32.to_bits(ls_1.b0)
+    assert std.f32.abs(ls_half.b0 - ls_1.b0) > 1e-4f32
+
+    let hs_1 = wwise_dsp.fx.DspBiquad.design(
+        wwise_dsp.fx.EqBandParams { filter_type: .HighShelf, gain_db: 6.0f32, freq_hz: 4000.0f32, q_factor: 1.0f32, on_off: true },
+        48_000u32,
+    )
+    let hs_half = wwise_dsp.fx.DspBiquad.design(
+        wwise_dsp.fx.EqBandParams { filter_type: .HighShelf, gain_db: 6.0f32, freq_hz: 4000.0f32, q_factor: 0.5f32, on_off: true },
+        48_000u32,
+    )
+    assert std.f32.abs(hs_half.b0 - hs_1.b0) > 1e-3f32
+}
+
+test "DelayLine read_frac guards NaN, negative, zero, and upper boundary delays" {
+    let dl = wwise_dsp.fx.delay_line_new(4u64)
+    wwise_dsp.fx.delay_line_write(mut dl, 10.0f32)
+    wwise_dsp.fx.delay_line_write(mut dl, 20.0f32)
+    wwise_dsp.fx.delay_line_write(mut dl, 30.0f32)
+    // buf = [10, 20, 30, 0], write_pos = 3.
+    assert wwise_dsp.fx.delay_line_read_frac(dl, std.f32.NAN) == 0.0f32
+    assert wwise_dsp.fx.delay_line_read_frac(dl, -5.0f32) == 0.0f32
+    assert wwise_dsp.fx.delay_line_read_frac(dl, -0.0f32) == 0.0f32
+    assert wwise_dsp.fx.delay_line_read_frac(dl, 0.0f32) == 0.0f32
+    assert approx(wwise_dsp.fx.delay_line_read_frac(dl, 1.5f32), 25.0f32, 1e-5f32)
+    // len - 2 = 2 -> clamped to 2.0 (reads buf[1] = 20.0, does not underflow i1).
+    assert approx(wwise_dsp.fx.delay_line_read_frac(dl, 2.0f32), 20.0f32, 1e-5f32)
+    assert approx(wwise_dsp.fx.delay_line_read_frac(dl, 100.0f32), 20.0f32, 1e-5f32)
+    assert approx(wwise_dsp.fx.delay_line_read_frac(dl, std.f32.INFINITY), 20.0f32, 1e-5f32)
+}
+
+test "parametric EQ lowpass and peaking boost" {
+    let raw = std.bytes.Bytes.new()
+    // Band 0: LowPass 500 Hz, Q 0.707, On
+    port_bytes.append_u32_le(mut raw, 0u32)
+    port_bytes.append_f32_le(mut raw, 0.0f32)
+    port_bytes.append_f32_le(mut raw, 500.0f32)
+    port_bytes.append_f32_le(mut raw, 0.707f32)
+    raw.push_byte(1u8)
+    // Band 1: Peaking +12 dB at 200 Hz, Q 1.0, On
+    port_bytes.append_u32_le(mut raw, 6u32)
+    port_bytes.append_f32_le(mut raw, 12.0f32)
+    port_bytes.append_f32_le(mut raw, 200.0f32)
+    port_bytes.append_f32_le(mut raw, 1.0f32)
+    raw.push_byte(1u8)
+    // Band 2: HighShelf off
+    port_bytes.append_u32_le(mut raw, 5u32)
+    port_bytes.append_f32_le(mut raw, 0.0f32)
+    port_bytes.append_f32_le(mut raw, 4000.0f32)
+    port_bytes.append_f32_le(mut raw, 1.0f32)
+    raw.push_byte(0u8)
+    port_bytes.append_f32_le(mut raw, 0.0f32)
+    raw.push_byte(1u8)
+    assert raw.len() == 56u64
+
+    let params = wwise_dsp.fx.parse_fx_params(wwise_dsp.fx.plugin_id.PARAMETRIC_EQ, raw)?
+    let p_lo = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.PARAMETRIC_EQ, params)
+    let p_hi = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.PARAMETRIC_EQ, params)
+    let lo_sine: Vec<f32> = Vec.with_capacity(512u64)
+    let hi_sine: Vec<f32> = Vec.with_capacity(512u64)
+    for n in 0u64..512u64 {
+        lo_sine.push(std.f32.sin(2.0f32 * std.f32.PI * 200.0f32 * n.to_f32() / 48_000.0f32) * 0.25f32)
+        hi_sine.push(std.f32.sin(2.0f32 * std.f32.PI * 8000.0f32 * n.to_f32() / 48_000.0f32) * 0.25f32)
+    }
+    let buf_lo: Vec<Vec<f32>> = [lo_sine]
+    let buf_hi: Vec<Vec<f32>> = [hi_sine]
+    provide { wwise_dsp.VdspFfi } {
+        let _ = p_lo.process(params, mut buf_lo, .None)
+        let _ = p_hi.process(params, mut buf_hi, .None)
+    }
+    let peak_lo: f32 = 0.0f32
+    let peak_hi: f32 = 0.0f32
+    for n in 256u64..512u64 {
+        let al = std.f32.abs(buf_lo[0][n])
+        let ah = std.f32.abs(buf_hi[0][n])
+        if al > peak_lo { peak_lo = al }
+        if ah > peak_hi { peak_hi = ah }
+    }
+    assert peak_lo > 0.5f32
+    assert peak_hi < 0.05f32
+}
+
+test "meter envelope follower hold and release" {
+    let raw = std.bytes.Bytes.new()
+    port_bytes.append_f32_le(mut raw, 0.0f32)
+    port_bytes.append_f32_le(mut raw, 0.5f32)
+    port_bytes.append_f32_le(mut raw, -48.0f32)
+    port_bytes.append_f32_le(mut raw, 0.0f32)
+    port_bytes.append_f32_le(mut raw, 0.05f32)
+    raw.push_byte(0u8)
+    raw.push_byte(0u8)
+    raw.push_byte(0u8)
+    raw.push_byte(0u8)
+    port_bytes.append_u32_le(mut raw, 999u32)
+    assert raw.len() == 28u64
+
+    let params = wwise_dsp.fx.parse_fx_params(wwise_dsp.fx.plugin_id.METER, raw)?
+    let proc = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.METER, params)
+    let loud: Vec<Vec<f32>> = [Vec.filled(512u64, 0.5f32)]
+    let silent: Vec<Vec<f32>> = [Vec.filled(512u64, 0.0f32)]
+    provide { wwise_dsp.VdspFfi } {
+        let .Some((pid, db_loud)) = proc.process(params, mut loud, .None) else { assert false }
+        assert pid == 999u32
+        assert approx(db_loud, -6.02f32, 0.2f32)
+        let .Some((_, db_held)) = proc.process(params, mut silent, .None) else { assert false }
+        assert approx(db_held, db_loud, 1e-4f32)
+        let db_rel = db_held
+        for _ in 0u64..10u64 {
+            let .Some((_, d)) = proc.process(params, mut silent, .None) else { assert false }
+            db_rel = d
+        }
+        assert db_rel < db_loud - 2.0f32 && db_rel >= -48.0f32
+    }
+}
+
+test "delay, stereo delay, dynamics, modulation, reverb, and third-party FX process cleanly" {
+    provide { wwise_dsp.VdspFfi } {
+        // Delay (10 samples, 50% feedback, 50% wet)
+        let raw_d = std.bytes.Bytes.new()
+        port_bytes.append_f32_le(mut raw_d, 10.0f32 / 48_000.0f32)
+        port_bytes.append_f32_le(mut raw_d, 50.0f32)
+        port_bytes.append_f32_le(mut raw_d, 50.0f32)
+        port_bytes.append_f32_le(mut raw_d, 0.0f32)
+        raw_d.push_byte(1u8)
+        raw_d.push_byte(1u8)
+        assert raw_d.len() == 18u64
+        let dp = wwise_dsp.fx.parse_fx_params(wwise_dsp.fx.plugin_id.DELAY, raw_d)?
+        let dproc = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.DELAY, dp)
+        let dbuf: Vec<Vec<f32>> = [Vec.filled(64u64, 0.0f32)]
+        dbuf[0][0] = 1.0f32
+        let _ = dproc.process(dp, mut dbuf, .None)
+        assert approx(dbuf[0][0], 0.5f32, 1e-3f32)
+        assert approx(dbuf[0][10], 0.5f32, 1e-3f32)
+        assert approx(dbuf[0][20], 0.25f32, 1e-3f32)
+
+        // Stereo delay crossfeed
+        let sdp = wwise_dsp.fx.FxParams.StereoDelay(wwise_dsp.fx.StereoDelayParams {
+            channels: [
+                wwise_dsp.fx.StereoDelayChannelParams { delay_time_s: 8.0f32 / 48_000.0f32, feedback_db: -6.0f32, crossfeed_db: -6.0f32 },
+                wwise_dsp.fx.StereoDelayChannelParams { delay_time_s: 12.0f32 / 48_000.0f32, feedback_db: -6.0f32, crossfeed_db: -6.0f32 },
+            ]
+            filter_type: 0u32
+            filter_gain_db: 0.0f32
+            filter_freq_hz: 1000.0f32
+            filter_q: 1.0f32
+            dry_level_db: 0.0f32
+            wet_level_db: 0.0f32
+            front_rear_balance: 0.0f32
+            enable_feedback: true
+            enable_crossfeed: true
+        })
+        let sdproc = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.STEREO_DELAY, sdp)
+        let sbuf: Vec<Vec<f32>> = [Vec.filled(64u64, 0.0f32), Vec.filled(64u64, 0.0f32)]
+        sbuf[0][0] = 1.0f32
+        let _ = sdproc.process(sdp, mut sbuf, .None)
+        assert sbuf[0][8] > 0.9f32 && sbuf[1][20] > 0.4f32
+
+        // Compressor & Expander
+        let cp = wwise_dsp.fx.FxParams.Dynamics(wwise_dsp.fx.DynamicsParams {
+            kind: .Compressor
+            threshold_db: -12.0f32
+            ratio: 4.0f32
+            attack_or_lookahead_s: 0.0005f32
+            release_s: 0.05f32
+            output_level_db: 0.0f32
+            process_lfe: true
+            channel_link: true
+        })
+        let comp = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.COMPRESSOR, cp)
+        let loud: Vec<Vec<f32>> = [Vec.filled(512u64, 1.0f32)]
+        let _ = comp.process(cp, mut loud, .None)
+        assert loud[0][511] < 0.45f32 && loud[0][511] > 0.25f32
+
+        let ep = wwise_dsp.fx.FxParams.Dynamics(wwise_dsp.fx.DynamicsParams {
+            kind: .Expander
+            threshold_db: -20.0f32
+            ratio: 4.0f32
+            attack_or_lookahead_s: 0.0005f32
+            release_s: 0.005f32
+            output_level_db: 0.0f32
+            process_lfe: true
+            channel_link: true
+        })
+        let exp = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.EXPANDER, ep)
+        let quiet: Vec<Vec<f32>> = [Vec.filled(512u64, 0.02f32)]
+        let _ = exp.process(ep, mut quiet, .None)
+        assert quiet[0][511] < 0.005f32
+
+        // Tremolo
+        let tp = wwise_dsp.fx.FxParams.Tremolo(wwise_dsp.fx.TremoloParams {
+            mod_depth: 100.0f32
+            lfo_freq_hz: 100.0f32
+            lfo_waveform: 0u32
+            lfo_smooth: 0.0f32
+            lfo_pwm: 50.0f32
+            phase_offset_deg: 0.0f32
+            phase_mode: 0u32
+            phase_spread_deg: 0.0f32
+            output_level_db: 0.0f32
+            process_center: true
+            process_lfe: true
+        })
+        let trem = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.TREMOLO, tp)
+        let dc: Vec<Vec<f32>> = [Vec.filled(512u64, 1.0f32)]
+        let _ = trem.process(tp, mut dc, .None)
+        let tmin = std.f32.INFINITY
+        let tmax = std.f32.NEG_INFINITY
+        for i in 0u64..512u64 {
+            if dc[0][i] < tmin { tmin = dc[0][i] }
+            if dc[0][i] > tmax { tmax = dc[0][i] }
+        }
+        assert tmin < 0.05f32 && tmax > 0.95f32
+
+        // Mastering Suite brickwall ceiling
+        let msp = wwise_dsp.fx.FxParams.MasteringSuite(wwise_dsp.fx.MasteringSuiteParams {
+            eq_enable: true
+            comp_enable: true
+            width_enable: true
+            limiter_enable: true
+            eq_bands: [
+                wwise_dsp.fx.EqBandParams { filter_type: .Peaking, gain_db: 3.0f32, freq_hz: 1000.0f32, q_factor: 1.0f32, on_off: true },
+                wwise_dsp.fx.EqBandParams.default(),
+                wwise_dsp.fx.EqBandParams.default(),
+                wwise_dsp.fx.EqBandParams.default(),
+                wwise_dsp.fx.EqBandParams.default(),
+                wwise_dsp.fx.EqBandParams.default(),
+            ]
+            stereo_width: 20.0f32
+            comp_threshold_db: -12.0f32
+            comp_ratio: 3.0f32
+            comp_attack_s: 0.002f32
+            comp_release_s: 0.05f32
+            comp_makeup_db: 2.0f32
+            limiter_threshold_db: -3.0f32
+            limiter_release_s: 0.05f32
+            limiter_ceiling_db: -1.0f32
+            master_output_gain_db: 0.0f32
+        })
+        let ms = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.MASTERING_SUITE, msp)
+        let ms_buf: Vec<Vec<f32>> = [Vec.filled(512u64, 0.95f32), Vec.filled(512u64, -0.95f32)]
+        let _ = ms.process(msp, mut ms_buf, .None)
+        let ceil = wwise_dsp.math.db_to_lin(-1.0f32) + 1e-3f32
+        for c in 0u64..2u64 {
+            for i in 0u64..512u64 {
+                assert std.f32.is_finite(ms_buf[c][i]) && std.f32.abs(ms_buf[c][i]) <= ceil
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_conv_block_zero_alloc(
+    mut proc: wwise_dsp.fx.FxProcessor,
+    params: wwise_dsp.fx.FxParams,
+    mut buf: [Vec<f32>],
+) needs { wwise_dsp.VdspFfi } {
+    let _ = proc.process(params, mut buf, .None)
+}
+
+test "convolution reverb decouples project IO and allocates zero heap in steady state" {
+    let raw_cr = make_conv_reverb_params()
+    assert raw_cr.len() == 57u64
+    let fx_base = wwise_format.bnk.hirc.FxBase {
+        plugin_id: wwise_dsp.fx.plugin_id.CONVOLUTION_REVERB
+        params: .Some(raw_cr)
+        media: [(0u8, 900_001u32)]
+        rtpcs: []
+        states: wwise_format.bnk.hirc.StateChunk.empty()
+        property_values: []
+    }
+    let (params, proc) = wwise_dsp.fx.FxProcessor.from_fx_base(fx_base)?
+    assert proc.plugin_id() == wwise_dsp.fx.plugin_id.CONVOLUTION_REVERB
+    assert proc.ir_media_id() == .Some(900_001u32)
+    assert !proc.has_convolution_ir()
+
+    let ir_l = Vec.filled(1500u64, 0.0f32)
+    let ir_r = Vec.filled(1500u64, 0.0f32)
+    ir_l[0] = 0.75f32
+    ir_l[1100] = -0.35f32
+    ir_r[24] = 0.5f32
+    ir_r[1200] = 0.25f32
+    let ir = wwise_dsp.convolver.PreprocessedIr.from_time_domain(48_000u32, 1024u64, [ir_l, ir_r], .BFloat16)?
+    proc.set_convolution_ir(move ir)?
+    assert proc.has_convolution_ir()
+
+    provide { wwise_dsp.VdspFfi } {
+        proc.warmup()
+        let buf: Vec<Vec<f32>> = [Vec.filled(512u64, 0.0f32), Vec.filled(512u64, 0.0f32)]
+        let out_l: Vec<f32> = Vec.with_capacity(3072u64)
+        let out_r: Vec<f32> = Vec.with_capacity(3072u64)
+        for f in 0u64..6u64 {
+            for i in 0u64..512u64 {
+                buf[0][i] = 0.0f32
+                buf[1][i] = 0.0f32
+            }
+            if f == 0u64 {
+                buf[0][0] = 1.0f32
+                buf[1][0] = 1.0f32
+            }
+            run_conv_block_zero_alloc(mut proc, params, mut buf)
+            out_l.append_copy(buf[0])
+            out_r.append_copy(buf[1])
+        }
+        let gain = wwise_dsp.math.db_to_lin(0.0f32) * wwise_dsp.math.db_to_lin(0.0f32)
+        assert approx(out_l[512], 0.75f32 * gain, 1e-2f32)
+        assert approx(out_l[512 + 1100], -0.35f32 * gain, 1e-2f32)
+        assert approx(out_r[512 + 24], 0.5f32 * gain, 1e-2f32)
+        assert approx(out_r[512 + 1200], 0.25f32 * gain, 1e-2f32)
+
+        // Also confirm pre_delay_ms > 0 allocates zero heap (predelay_ch pre-allocated in set_convolution_ir).
+        let pre_params = wwise_dsp.fx.FxParams.ConvolutionReverb(wwise_dsp.fx.ConvolutionReverbParams {
+            pre_delay_ms: 5.0f32
+            front_rear_delay_ms: 0.0f32
+            stereo_width: 180.0f32
+            input_center_level_db: 0.0f32
+            input_lfe_level_db: -96.3f32
+            input_stereo_width: 180.0f32
+            front_level_db: 0.0f32
+            rear_level_db: 0.0f32
+            center_level_db: 0.0f32
+            lfe_level_db: -96.3f32
+            dry_level_db: -96.3f32
+            wet_level_db: 0.0f32
+            algo_type: 1u32
+            threshold_db: -60.0f32
+            channel_config: 2u8
+        })
+        run_conv_block_zero_alloc(mut proc, pre_params, mut buf)
+    }
+}
+
+test "flanger, guitar distortion, matrix reverb, and roomverb process cleanly" {
+    provide { wwise_dsp.VdspFfi } {
+        let sine: Vec<f32> = Vec.with_capacity(512u64)
+        for n in 0u64..512u64 {
+            sine.push(std.f32.sin(2.0f32 * std.f32.PI * 440.0f32 * n.to_f32() / 48_000.0f32))
+        }
+        let flp = wwise_dsp.fx.FxParams.Flanger(wwise_dsp.fx.FlangerParams {
+            delay_time_ms: 5.0f32
+            dry_level: 0.5f32
+            ffwd_level: 0.5f32
+            fback_level: 0.3f32
+            mod_depth: 50.0f32
+            lfo_freq_hz: 2.0f32
+            lfo_waveform: 0u32
+            lfo_smooth: 0.0f32
+            lfo_pwm: 50.0f32
+            phase_offset_deg: 0.0f32
+            phase_mode: 0u32
+            phase_spread_deg: 0.0f32
+            output_level_db: 0.0f32
+            wet_dry_mix: 50.0f32
+            enable_lfo: true
+            process_center: true
+            process_lfe: true
+        })
+        let fl = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.FLANGER, flp)
+        let fl_buf: Vec<Vec<f32>> = [sine.clone()]
+        let _ = fl.process(flp, mut fl_buf, .None)
+        let changed = false
+        for i in 0u64..512u64 {
+            if std.f32.abs(fl_buf[0][i] - sine[i]) > 0.05f32 { changed = true }
+        }
+        assert changed
+
+        let gdp = wwise_dsp.fx.FxParams.GuitarDistortion(wwise_dsp.fx.GuitarDistortionParams {
+            pre_eq: [wwise_dsp.fx.EqBandParams.default(); 3]
+            post_eq: [wwise_dsp.fx.EqBandParams.default(); 3]
+            distortion_type: 0u32
+            drive: 90.0f32
+            tone: 20.0f32
+            rectification: 25.0f32
+            output_level_db: 0.0f32
+            wet_dry_mix: 100.0f32
+        })
+        let gd = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.GUITAR_DISTORTION, gdp)
+        let gd_buf: Vec<Vec<f32>> = [sine.clone()]
+        let _ = gd.process(gdp, mut gd_buf, .None)
+        for i in 0u64..512u64 {
+            assert std.f32.is_finite(gd_buf[0][i]) && std.f32.abs(gd_buf[0][i]) <= 1.5f32
+        }
+
+        let mrp = wwise_dsp.fx.FxParams.MatrixReverb(wwise_dsp.fx.MatrixReverbParams {
+            reverb_time_s: 1.5f32
+            hf_ratio: 2.0f32
+            num_delays: 8u32
+            dry_level_db: -96.3f32
+            wet_level_db: 0.0f32
+            pre_delay_s: 0.002f32
+            process_lfe: false
+            delay_lengths_mode: 0u32
+            custom_delay_lengths_ms: []
+        })
+        let mr = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.MATRIX_REVERB, mrp)
+        let buf: Vec<Vec<f32>> = [Vec.filled(512u64, 0.0f32), Vec.filled(512u64, 0.0f32)]
+        buf[0][0] = 1.0f32
+        buf[1][0] = 1.0f32
+        let tail_e: f32 = 0.0f32
+        for frame in 0u64..8u64 {
+            if frame > 0u64 {
+                for i in 0u64..512u64 { buf[0][i] = 0.0f32; buf[1][i] = 0.0f32 }
+            }
+            let _ = mr.process(mrp, mut buf, .None)
+            if frame >= 3u64 {
+                for i in 0u64..512u64 { tail_e += buf[0][i] * buf[0][i] }
+            }
+        }
+        assert tail_e > 1e-5f32
+
+        let rvp = wwise_dsp.fx.FxParams.RoomVerb(wwise_dsp.fx.RoomVerbParams {
+            decay_time_s: 2.0f32
+            hf_damping: 3.0f32
+            diffusion: 100.0f32
+            stereo_width: 180.0f32
+            filter_bands: [wwise_dsp.fx.EqBandParams.default(); 3]
+            front_level_db: 0.0f32
+            rear_level_db: 0.0f32
+            center_level_db: 0.0f32
+            lfe_level_db: -96.3f32
+            dry_level_db: -96.3f32
+            er_level_db: 0.0f32
+            reverb_level_db: 0.0f32
+            enable_early_reflections: true
+            er_pattern: 9u32
+            reverb_delay_ms: 10.0f32
+            room_size: 50.0f32
+            er_front_back_delay_ms: 10.0f32
+            density: 80.0f32
+            room_shape: 50.0f32
+            num_reverb_units: 8u32
+            enable_tone_controls: false
+            filter_pos: [0u32; 3]
+            input_center_level_db: 0.0f32
+            input_lfe_level_db: -96.3f32
+        })
+        let rv = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.ROOM_VERB, rvp)
+        let rbuf: Vec<Vec<f32>> = [Vec.filled(512u64, 0.0f32), Vec.filled(512u64, 0.0f32)]
+        rbuf[0][0] = 1.0f32
+        let rv_e: f32 = 0.0f32
+        for frame in 0u64..6u64 {
+            if frame > 0u64 {
+                for i in 0u64..512u64 { rbuf[0][i] = 0.0f32; rbuf[1][i] = 0.0f32 }
+            }
+            let _ = rv.process(rvp, mut rbuf, .None)
+            for i in 0u64..512u64 { rv_e += rbuf[0][i] * rbuf[0][i] }
+        }
+        assert rv_e > 1e-4f32
+    }
+}
+
+test "pitch shifter, harmonizer, time stretch, conv FDN fallback, futzbox, and trash parse and run" {
+    provide { wwise_dsp.VdspFfi } {
+        let sine: Vec<f32> = Vec.with_capacity(1024u64)
+        for n in 0u64..1024u64 {
+            sine.push(std.f32.sin(2.0f32 * std.f32.PI * 220.0f32 * n.to_f32() / 48_000.0f32) * 0.5f32)
+        }
+
+        // Pitch Shifter (38 bytes)
+        let raw_ps = std.bytes.Bytes.new()
+        port_bytes.append_u32_le(mut raw_ps, 0u32)
+        port_bytes.append_f32_le(mut raw_ps, -96.3f32)
+        port_bytes.append_f32_le(mut raw_ps, 0.0f32)
+        port_bytes.append_f32_le(mut raw_ps, 30.0f32)
+        raw_ps.push_byte(1u8)
+        raw_ps.push_byte(0u8)
+        port_bytes.append_f32_le(mut raw_ps, 1200.0f32)
+        port_bytes.append_u32_le(mut raw_ps, 0u32)
+        port_bytes.append_f32_le(mut raw_ps, 0.0f32)
+        port_bytes.append_f32_le(mut raw_ps, 1000.0f32)
+        port_bytes.append_f32_le(mut raw_ps, 1.0f32)
+        assert raw_ps.len() == 38u64
+        let psp = wwise_dsp.fx.parse_fx_params(wwise_dsp.fx.plugin_id.PITCH_SHIFTER, raw_ps)?
+        let ps = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.PITCH_SHIFTER, psp)
+        let ps_buf: Vec<Vec<f32>> = [sine.clone()]
+        let _ = ps.process(psp, mut ps_buf, .None)
+        let ps_e: f32 = 0.0f32
+        for i in 256u64..1024u64 {
+            assert std.f32.is_finite(ps_buf[0][i]) && std.f32.abs(ps_buf[0][i]) <= 1.0f32
+            ps_e += ps_buf[0][i] * ps_buf[0][i]
+        }
+        assert ps_e > 1.0f32
+
+        // Harmonizer (68 bytes)
+        let raw_hm = std.bytes.Bytes.new()
+        let hm_cents = [700.0f32, -500.0f32]
+        for vi in 0u64..2u64 {
+            raw_hm.push_byte(1u8)
+            port_bytes.append_f32_le(mut raw_hm, hm_cents[vi])
+            port_bytes.append_f32_le(mut raw_hm, -3.0f32)
+            port_bytes.append_u32_le(mut raw_hm, 0u32)
+            port_bytes.append_f32_le(mut raw_hm, 0.0f32)
+            port_bytes.append_f32_le(mut raw_hm, 1000.0f32)
+            port_bytes.append_f32_le(mut raw_hm, 1.0f32)
+        }
+        port_bytes.append_u32_le(mut raw_hm, 0u32)
+        port_bytes.append_f32_le(mut raw_hm, -6.0f32)
+        port_bytes.append_f32_le(mut raw_hm, 0.0f32)
+        port_bytes.append_u32_le(mut raw_hm, 1024u32)
+        raw_hm.push_byte(1u8)
+        raw_hm.push_byte(0u8)
+        assert raw_hm.len() == 68u64
+        let hmp = wwise_dsp.fx.parse_fx_params(wwise_dsp.fx.plugin_id.HARMONIZER, raw_hm)?
+        let hm = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.HARMONIZER, hmp)
+        let hm_buf: Vec<Vec<f32>> = [sine.clone()]
+        let _ = hm.process(hmp, mut hm_buf, .None)
+        for i in 0u64..1024u64 {
+            assert std.f32.is_finite(hm_buf[0][i]) && std.f32.abs(hm_buf[0][i]) <= 2.0f32
+        }
+
+        // Time Stretch (32 bytes)
+        let raw_ts = std.bytes.Bytes.new()
+        port_bytes.append_u32_le(mut raw_ts, 1024u32)
+        port_bytes.append_f32_le(mut raw_ts, 125.0f32)
+        port_bytes.append_f32_le(mut raw_ts, 0.0f32)
+        port_bytes.append_f32_le(mut raw_ts, 300.0f32)
+        port_bytes.append_f32_le(mut raw_ts, 0.0f32)
+        port_bytes.append_f32_le(mut raw_ts, 0.0f32)
+        port_bytes.append_f32_le(mut raw_ts, 50.0f32)
+        port_bytes.append_u16_le(mut raw_ts, 0u16)
+        port_bytes.append_u16_le(mut raw_ts, 1u16)
+        assert raw_ts.len() == 32u64
+        let tsp = wwise_dsp.fx.parse_fx_params(wwise_dsp.fx.plugin_id.TIME_STRETCH, raw_ts)?
+        let ts = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.TIME_STRETCH, tsp)
+        let ts_buf: Vec<Vec<f32>> = [sine.clone()]
+        let _ = ts.process(tsp, mut ts_buf, .None)
+        for i in 0u64..1024u64 {
+            assert std.f32.is_finite(ts_buf[0][i]) && std.f32.abs(ts_buf[0][i]) <= 1.0f32
+        }
+
+        // Convolution Reverb FDN fallback (no IR attached)
+        let crp = wwise_dsp.fx.parse_fx_params(wwise_dsp.fx.plugin_id.CONVOLUTION_REVERB, make_conv_reverb_params())?
+        let cr = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.CONVOLUTION_REVERB, crp)
+        let cr_buf: Vec<Vec<f32>> = [Vec.filled(512u64, 0.0f32), Vec.filled(512u64, 0.0f32)]
+        cr_buf[0][0] = 1.0f32
+        cr_buf[1][0] = 1.0f32
+        let cr_e: f32 = 0.0f32
+        for f in 0u64..6u64 {
+            if f > 0u64 {
+                for i in 0u64..512u64 { cr_buf[0][i] = 0.0f32; cr_buf[1][i] = 0.0f32 }
+            }
+            let _ = cr.process(crp, mut cr_buf, .None)
+            for i in 0u64..512u64 { cr_e += cr_buf[0][i] * cr_buf[0][i] }
+        }
+        assert cr_e > 1e-4f32
+
+        // McDSP FutzBox
+        let fbp = wwise_dsp.fx.FxParams.McDspFutzBox(wwise_dsp.fx.McDspFutzBoxParams {
+            filter_enable: true
+            lpf_mode: 0u32
+            lpf_freq_hz: 3200.0f32
+            lpf_q: 0.7f32
+            hpf_mode: 0u32
+            hpf_freq_hz: 400.0f32
+            hpf_q: 0.7f32
+            dist_enable: true
+            dist_mode: 0u32
+            dist_amount: 60.0f32
+            dist_intensity: 50.0f32
+            dist_rectify: 20.0f32
+            eq_enable: true
+            eq_mode: 1u32
+            eq_freq_hz: 1200.0f32
+            eq_gain_db: 6.0f32
+            eq_q: 1.5f32
+            gate_enable: false
+            gate_thresh_db: -60.0f32
+            gate_range_db: -40.0f32
+            gate_attack_ms: 1.0f32
+            gate_hold_ms: 10.0f32
+            gate_release_ms: 50.0f32
+            sim_enable: true
+            sim_type: 1u32
+            sim_index: 3u32
+            sim_tuning: 0.0f32
+            input_gain_db: 0.0f32
+            output_gain_db: 0.0f32
+            balance_pct: 100.0f32
+        })
+        let fb = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.MCDSP_FUTZBOX, fbp)
+        let fb_buf: Vec<Vec<f32>> = [sine.clone()]
+        let _ = fb.process(fbp, mut fb_buf, .None)
+        for i in 0u64..1024u64 {
+            assert std.f32.is_finite(fb_buf[0][i]) && std.f32.abs(fb_buf[0][i]) <= 2.0f32
+        }
+
+        // iZotope Trash Distortion (48 bytes)
+        let raw_tr = std.bytes.Bytes.new()
+        for _ in 0u64..2u64 {
+            port_bytes.append_f32_le(mut raw_tr, 3.0f32)
+            port_bytes.append_f32_le(mut raw_tr, 8.0f32)
+            port_bytes.append_f32_le(mut raw_tr, 0.6f32)
+            port_bytes.append_f32_le(mut raw_tr, 100.0f32)
+            port_bytes.append_f32_le(mut raw_tr, -3.0f32)
+            port_bytes.append_u32_le(mut raw_tr, 0u32)
+        }
+        assert raw_tr.len() == 48u64
+        let trp = wwise_dsp.fx.parse_fx_params(wwise_dsp.fx.plugin_id.IZOTOPE_TRASH_DISTORTION, raw_tr)?
+        let tr = wwise_dsp.fx.FxProcessor.new(wwise_dsp.fx.plugin_id.IZOTOPE_TRASH_DISTORTION, trp)
+        let tr_buf: Vec<Vec<f32>> = [sine]
+        let _ = tr.process(trp, mut tr_buf, .None)
+        for i in 0u64..1024u64 {
+            assert std.f32.is_finite(tr_buf[0][i]) && std.f32.abs(tr_buf[0][i]) <= 2.0f32
+        }
+    }
+}

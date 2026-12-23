@@ -1,0 +1,204 @@
+/// Wwise speaker setup (`AK::SoundEngine::SetSpeakerAngles`) and planar VBAP
+/// pair solver (`CAkSpeakerPan`).
+namespace wwise_dsp.spatial.vbap
+
+/// Degrees-to-radians constant matching Wwise's float32 conversion (`0x3c8efa36`).
+pub const DEG2RAD: f32 = 0.017_453_294f32
+
+/// Pair-to-(speaker bit, output index) table for the full planar layer.
+/// Entry format: low 16 bits = speaker bit, high 16 bits = output channel index.
+/// Row index = `planar_count - 1`.
+pub const PAIR_TABLE: [[u32; 8]; 7] = [
+    [0x4u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
+    [0x1u32, 0x10002u32, 0x10002u32, 0x1u32, 0x1u32, 0u32, 0u32, 0u32],
+    [0x1u32, 0x20004u32, 0x10002u32, 0x10002u32, 0x1u32, 0x1u32, 0u32, 0u32],
+    [0x20200u32, 0x1u32, 0x10002u32, 0x30400u32, 0x20200u32, 0u32, 0u32, 0u32],
+    [0x30200u32, 0x1u32, 0x20004u32, 0x10002u32, 0x40400u32, 0x30200u32, 0u32, 0u32],
+    [0x20010u32, 0x40200u32, 0x1u32, 0x10002u32, 0x50400u32, 0x30020u32, 0x20010u32, 0u32],
+    [0x30010u32, 0x50200u32, 0x1u32, 0x20004u32, 0x10002u32, 0x60400u32, 0x40020u32, 0x30010u32],
+]
+
+/// Same pair table without the center channel, used for center-percentage blending.
+pub const PAIR_TABLE_NOC: [[u32; 8]; 7] = [
+    [0x4u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
+    [0x1u32, 0x10002u32, 0x10002u32, 0x1u32, 0x1u32, 0u32, 0u32, 0u32],
+    [0x1u32, 0x20004u32, 0x10002u32, 0x10002u32, 0x1u32, 0x1u32, 0u32, 0u32],
+    [0x30200u32, 0x1u32, 0x10002u32, 0x40400u32, 0x30200u32, 0u32, 0u32, 0u32],
+    [0x30200u32, 0x1u32, 0x20004u32, 0x10002u32, 0x40400u32, 0x30200u32, 0u32, 0u32],
+    [0x30010u32, 0x50200u32, 0x1u32, 0x10002u32, 0x60400u32, 0x40020u32, 0x30010u32, 0u32],
+    [0x30010u32, 0x50200u32, 0x1u32, 0x20004u32, 0x10002u32, 0x60400u32, 0x40020u32, 0x30010u32],
+]
+
+/// Panning rule (`AkPanningRule`).
+@derive(Copy, Eq, Show)
+pub enum PanningRule {
+    Speakers
+    Headphones
+}
+
+/// Output-device speaker geometry: azimuths in radians, height angle, and spread density.
+pub struct SpeakerSetup {
+    /// Per-speaker azimuths in radians (front, side, rear, ...).
+    pub angles: Vec<f32>
+    /// Height-layer elevation angle in radians.
+    pub height: f32
+    /// Spread point density (points per radian).
+    pub density: f32
+    pub rule: PanningRule
+}
+
+/// Validate and construct a `SpeakerSetup` from speaker azimuth angles in degrees
+/// and a height-layer elevation angle in degrees (`SetSpeakerAngles`).
+///
+/// Returns `.None` when the configuration is empty, contains non-finite values,
+/// fails monotonicity/range checks, or has a minimum angular gap under 5 degrees.
+pub fn SpeakerSetup.new(angles_deg: [f32], height_deg: f32) -> Option<SpeakerSetup> {
+    let n = angles_deg.len()
+    if n == 0u64 || !std.f32.is_finite(height_deg) {
+        return .None
+    }
+    for i in 0u64..n {
+        let a = angles_deg[i]
+        if !(a >= 0.0f32 && a < 180.0f32) {
+            return .None
+        }
+    }
+    if !(angles_deg[0] < 90.0f32) {
+        return .None
+    }
+    let gap = angles_deg[0]
+    for k in 1u64..n {
+        let d = angles_deg[k] - angles_deg[k - 1u64]
+        if !(d > 0.0f32 && d < 180.0f32) {
+            return .None
+        }
+        if d < gap {
+            gap = d
+        }
+    }
+    if n > 1u64 {
+        let rear_gap = 360.0f32 - (angles_deg[n - 1u64] + angles_deg[n - 1u64])
+        if rear_gap < gap {
+            gap = rear_gap
+        }
+    }
+    if !(gap >= 5.0f32) {
+        return .None
+    }
+    let angles: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        angles.push(angles_deg[i] * DEG2RAD)
+    }
+    .Some(SpeakerSetup {
+        angles
+        height: height_deg * DEG2RAD
+        density: 1.0f32 / (gap * DEG2RAD)
+        rule: .Speakers
+    })
+}
+
+/// Standard ITU-R BS.775 / 7.1 surround speaker setup (`{30, 110, 135}`, `45` deg).
+pub fn SpeakerSetup.standard_surround() -> SpeakerSetup {
+    let deg = [30.0f32, 110.0f32, 135.0f32]
+    match SpeakerSetup.new(deg, 45.0f32) {
+        .Some(s) => s
+        .None => SpeakerSetup {
+            angles: [30.0f32 * DEG2RAD, 110.0f32 * DEG2RAD, 135.0f32 * DEG2RAD]
+            height: 45.0f32 * DEG2RAD
+            density: 1.0f32 / (25.0f32 * DEG2RAD)
+            rule: .Speakers
+        }
+    }
+}
+
+priv fn setup_angle(setup: SpeakerSetup, i: u64) -> f32 {
+    if i < setup.angles.len() {
+        setup.angles[i]
+    } else if setup.angles.is_empty() {
+        30.0f32 * DEG2RAD
+    } else {
+        setup.angles[setup.angles.len() - 1u64]
+    }
+}
+
+/// Precompute 2x2 VBAP pair inverse matrices `[b.z, -b.x, -a.z, a.x] / det`
+/// for `n` planar output channels (LFE excluded).
+pub fn SpeakerSetup.pairs(setup: SpeakerSetup, n: u64) -> Vec<[f32; 4]> {
+    if n < 2u64 || n > 7u64 {
+        return []
+    }
+    let af = setup_angle(setup, 0u64)
+    let as_ = setup_angle(setup, 1u64)
+    let ar = setup_angle(setup, 2u64)
+    let (sf, cf) = std.f32.sin_cos(af)
+    let (ss, cs) = std.f32.sin_cos(as_)
+    let mid = (ar - as_) * 0.5f32 + as_
+    let (sm, cm) = std.f32.sin_cos(mid)
+    let (sr, cr) = std.f32.sin_cos(ar)
+    let fl = [-sf, cf]
+    let fr = [sf, cf]
+    let c = [0.0f32, 1.0f32]
+    let ring: Vec<[f32; 2]> = match n {
+        2u64 => [fl, fr, [sr, cr], [-sr, cr], fl]
+        3u64 => [fl, c, fr, [sr, cr], [-sr, cr], fl]
+        4u64 => [[-sm, cm], fl, fr, [sm, cm], [-sm, cm]]
+        5u64 => [[-sm, cm], fl, c, fr, [sm, cm], [-sm, cm]]
+        6u64 => [[-sr, cr], [-ss, cs], fl, fr, [ss, cs], [sr, cr], [-sr, cr]]
+        _ => [[-sr, cr], [-ss, cs], fl, c, fr, [ss, cs], [sr, cr], [-sr, cr]]
+    }
+    let npairs = if n <= 3u64 { n + 2u64 } else { n }
+    let out: Vec<[f32; 4]> = Vec.with_capacity(npairs)
+    for i in 0u64..npairs {
+        let a = ring[i]
+        let b = ring[i + 1u64]
+        let det = a[0] * b[1] - a[1] * b[0]
+        let inv = if det != 0.0f32 { 1.0f32 / det } else { 0.0f32 }
+        out.push([b[1] * inv, -(b[0] * inv), -(a[1] * inv), a[0] * inv])
+    }
+    out
+}
+
+/// Accumulate weighted planar VBAP powers for listener-relative direction `p`
+/// (`x` right, `z` front) into `out` (indexed by output channel).
+pub fn vbap_accumulate(pairs: [[f32; 4]], p: [f32; 3], w: f32, table: [u32; 8], mut out: [f32]) {
+    let np = pairs.len()
+    if np == 0u64 {
+        return
+    }
+    let i: u64 = 0
+    let a: f32 = 0.0f32
+    let b: f32 = 0.0f32
+    let c: f32 = 0.0f32
+    let d: f32 = 0.0f32
+    loop {
+        let m = pairs[i]
+        a = p[2] * m[1]
+        b = p[0] * m[0]
+        c = p[0] * m[2]
+        d = p[2] * m[3]
+        if -a <= b && -d <= c {
+            break
+        }
+        if i + 1u64 >= np || i + 2u64 >= 8u64 {
+            break
+        }
+        i += 1u64
+    }
+    let ga = c + d + 1.192_092_9e-7f32
+    let gb = a + b + 1.192_092_9e-7f32
+    ga *= ga
+    gb *= gb
+    let denom = ga + gb
+    if !(denom > 0.0f32) {
+        return
+    }
+    let scale = w / denom
+    let o1 = (table[i] >> 16u32).to_u64()
+    let o2 = (table[i + 1u64] >> 16u32).to_u64()
+    if o1 < out.len() {
+        out[o1] += scale * gb
+    }
+    if o2 < out.len() {
+        out[o2] += scale * ga
+    }
+}

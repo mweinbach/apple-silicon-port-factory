@@ -1,0 +1,438 @@
+/// Modulation, distortion, pitch-shifting, and time-stretch processors:
+/// Tremolo, Flanger, Guitar Distortion, Pitch Shifter, Harmonizer, Time Stretch.
+namespace wwise_dsp.fx
+
+/// Internal filter state for `Wwise Guitar Distortion`.
+pub struct GuitarDistortionState {
+    priv pre_states: Vec<[[f32; 2]; 3]>
+    priv post_states: Vec<[[f32; 2]; 3]>
+    priv tone_states: Vec<[f32; 2]>
+}
+
+priv fn guitar_distortion_state_new() -> GuitarDistortionState {
+    GuitarDistortionState { pre_states: [], post_states: [], tone_states: [] }
+}
+
+/// Internal delay-line and filter state for `Wwise Pitch Shifter`.
+pub struct PitchShifterState {
+    priv lines: Vec<DelayLine>
+    priv phase: f32
+    priv filter_states: Vec<[f32; 2]>
+}
+
+priv fn pitch_shifter_state_new() -> PitchShifterState {
+    PitchShifterState {
+        lines: [delay_line_new(8192u64), delay_line_new(8192u64)]
+        phase: 0.0f32
+        filter_states: []
+    }
+}
+
+/// Internal delay-line and filter state for `Wwise Harmonizer`.
+pub struct HarmonizerState {
+    priv lines: Vec<DelayLine>
+    priv phases: [f32; 2]
+    priv filter_states: Vec<[[f32; 2]; 2]>
+}
+
+priv fn harmonizer_state_new() -> HarmonizerState {
+    HarmonizerState {
+        lines: [delay_line_new(8192u64), delay_line_new(8192u64)]
+        phases: [0.0f32, 0.0f32]
+        filter_states: []
+    }
+}
+
+priv fn eval_lfo(waveform: u32, phase: f32, pwm_pct: f32) -> f32 {
+    let p = wrap_unit(phase)
+    match waveform {
+        0u32 => std.f32.sin(2.0f32 * std.f32.PI * p)
+        1u32 => if p < 0.5f32 { 4.0f32 * p - 1.0f32 } else { 3.0f32 - 4.0f32 * p }
+        2u32 => {
+            let duty = wwise_dsp.clamp_f32(pwm_pct * 0.01f32, 0.05f32, 0.95f32, 0.5f32)
+            if p < duty { 1.0f32 } else { -1.0f32 }
+        }
+        3u32 => 2.0f32 * p - 1.0f32
+        4u32 => 1.0f32 - 2.0f32 * p
+        _ => std.f32.sin(2.0f32 * std.f32.PI * p)
+    }
+}
+
+priv fn process_tremolo(
+    p: TremoloParams,
+    mut phase: f32,
+    mut buf: [Vec<f32>],
+    lfe_channel: Option<u64>,
+) {
+    let num_ch = buf.len()
+    let frames = common_frames(buf)
+    if frames == 0u64 {
+        return
+    }
+    let depth = wwise_dsp.clamp_f32(p.mod_depth * 0.01f32, 0.0f32, 1.0f32, 0.0f32)
+    let out_lin = wwise_dsp.math.db_to_lin(p.output_level_db)
+    let freq = if p.lfo_freq_hz > 0.0f32 { p.lfo_freq_hz } else { 0.0f32 }
+    let dphase = freq / wwise_dsp.RATE.to_f32()
+    for i in 0u64..frames {
+        let ph_base = wrap_unit(phase + p.phase_offset_deg / 360.0f32)
+        for c in 0u64..num_ch {
+            if !(is_lfe(lfe_channel, c) && !p.process_lfe) {
+                let ch_spread = if p.phase_mode != 0u32 && num_ch > 1u64 {
+                    (c.to_f32() / (num_ch - 1u64).to_f32()) * (p.phase_spread_deg / 360.0f32)
+                } else {
+                    0.0f32
+                }
+                let lfo = eval_lfo(p.lfo_waveform, wrap_unit(ph_base + ch_spread), p.lfo_pwm)
+                let mod_gain = 1.0f32 - depth * 0.5f32 * (1.0f32 - lfo)
+                buf[c][i] *= mod_gain * out_lin
+            }
+        }
+        phase = wrap_unit(phase + dphase)
+    }
+}
+
+priv fn process_flanger(
+    p: FlangerParams,
+    mut lines: Vec<DelayLine>,
+    mut phase: f32,
+    mut buf: [Vec<f32>],
+    lfe_channel: Option<u64>,
+) {
+    let num_ch = buf.len()
+    let frames = common_frames(buf)
+    if frames == 0u64 {
+        return
+    }
+    let default_cap = (0.05f32 * wwise_dsp.RATE.to_f32()).to_u64() + 256u64
+    ensure_delay_lines(mut lines, num_ch, default_cap)
+    let delay_ms = wwise_dsp.clamp_f32(p.delay_time_ms, 0.1f32, 40.0f32, 1.0f32)
+    let base_raw = delay_ms * 0.001f32 * wwise_dsp.RATE.to_f32()
+    let base_delay_samples = if base_raw > 1.0f32 { base_raw } else { 1.0f32 }
+    let depth = wwise_dsp.clamp_f32(p.mod_depth * 0.01f32, 0.0f32, 1.0f32, 0.0f32)
+    let dphase = if p.enable_lfo && p.lfo_freq_hz > 0.0f32 {
+        p.lfo_freq_hz / wwise_dsp.RATE.to_f32()
+    } else {
+        0.0f32
+    }
+    let wet = wwise_dsp.clamp_f32(p.wet_dry_mix * 0.01f32, 0.0f32, 1.0f32, 0.5f32)
+    let dry = 1.0f32 - wet
+    let out_lin = wwise_dsp.math.db_to_lin(p.output_level_db)
+    let fback = wwise_dsp.clamp_f32(p.fback_level, -0.98f32, 0.98f32, 0.0f32)
+    let ffwd = wwise_dsp.clamp_f32(p.ffwd_level, -1.0f32, 1.0f32, 0.0f32)
+    let dry_inner = wwise_dsp.clamp_f32(p.dry_level, 0.0f32, 1.0f32, 1.0f32)
+
+    for i in 0u64..frames {
+        let ph_base = wrap_unit(phase + p.phase_offset_deg / 360.0f32)
+        for c in 0u64..num_ch {
+            if !(is_lfe(lfe_channel, c) && !p.process_lfe) {
+                let ch_spread = if p.phase_mode != 0u32 && num_ch > 1u64 {
+                    (c.to_f32() / (num_ch - 1u64).to_f32()) * (p.phase_spread_deg / 360.0f32)
+                } else {
+                    0.0f32
+                }
+                let lfo = if p.enable_lfo {
+                    eval_lfo(p.lfo_waveform, wrap_unit(ph_base + ch_spread), p.lfo_pwm)
+                } else {
+                    0.0f32
+                }
+                let cur_raw = base_delay_samples * (1.0f32 + depth * 0.5f32 * (1.0f32 + lfo))
+                let cur_delay = if cur_raw > 1.0f32 { cur_raw } else { 1.0f32 }
+                let x = buf[c][i]
+                let delayed = delay_line_read_frac(lines[c], cur_delay)
+                delay_line_write(mut lines[c], wwise_dsp.clamp_f32(x + delayed * fback, -8.0f32, 8.0f32, 0.0f32))
+                let y_flange = x * dry_inner + delayed * ffwd
+                buf[c][i] = (x * dry + y_flange * wet) * out_lin
+            }
+        }
+        phase = wrap_unit(phase + dphase)
+    }
+}
+
+priv fn process_guitar_distortion(
+    p: GuitarDistortionParams,
+    mut st: GuitarDistortionState,
+    mut buf: [Vec<f32>],
+) {
+    let num_ch = buf.len()
+    ensure_vec_state2x3(mut st.pre_states, num_ch)
+    ensure_vec_state2x3(mut st.post_states, num_ch)
+    ensure_vec_state2(mut st.tone_states, num_ch)
+    let pre_bq = [
+        DspBiquad.design(p.pre_eq[0], wwise_dsp.RATE),
+        DspBiquad.design(p.pre_eq[1], wwise_dsp.RATE),
+        DspBiquad.design(p.pre_eq[2], wwise_dsp.RATE),
+    ]
+    let post_bq = [
+        DspBiquad.design(p.post_eq[0], wwise_dsp.RATE),
+        DspBiquad.design(p.post_eq[1], wwise_dsp.RATE),
+        DspBiquad.design(p.post_eq[2], wwise_dsp.RATE),
+    ]
+    let has_tone = std.f32.abs(p.tone) > 0.1f32
+    let tone_bq = if has_tone {
+        DspBiquad.design(
+            EqBandParams {
+                filter_type: .HighShelf
+                gain_db: wwise_dsp.clamp_f32(p.tone * 0.15f32, -15.0f32, 15.0f32, 0.0f32)
+                freq_hz: 1200.0f32
+                q_factor: 0.707f32
+                on_off: true
+            },
+            wwise_dsp.RATE,
+        )
+    } else {
+        DspBiquad.identity()
+    }
+    let drive_norm = wwise_dsp.clamp_f32(p.drive * 0.01f32, 0.0f32, 1.0f32, 0.0f32)
+    let drive_gain = 1.0f32 + drive_norm * 24.0f32
+    let rect = wwise_dsp.clamp_f32(p.rectification * 0.01f32, 0.0f32, 1.0f32, 0.0f32)
+    let wet = wwise_dsp.clamp_f32(p.wet_dry_mix * 0.01f32, 0.0f32, 1.0f32, 1.0f32)
+    let dry = 1.0f32 - wet
+    let out_lin = wwise_dsp.math.db_to_lin(p.output_level_db)
+
+    for c in 0u64..num_ch {
+        for i in 0u64..buf[c].len() {
+            let dry_x = buf[c][i]
+            let x = dry_x
+            for b in 0u64..3u64 {
+                if p.pre_eq[b].on_off {
+                    x = pre_bq[b].tick(x, mut st.pre_states[c][b])
+                }
+            }
+            if p.drive > 0.0f32 || p.rectification > 0.0f32 {
+                let driven = x * drive_gain
+                let shaped = match p.distortion_type {
+                    0u32 => std.f32.tanh(driven)
+                    1u32 => std.f32.tanh(driven * 1.5f32)
+                    2u32 => if driven >= 0.0f32 {
+                        1.0f32 - std.f32.exp(-driven * 1.8f32)
+                    } else {
+                        -(1.0f32 - std.f32.exp(driven * 1.2f32)) * 0.8f32
+                    }
+                    _ => wwise_dsp.clamp_f32(driven, -1.0f32, 1.0f32, 0.0f32)
+                }
+                if rect > 0.0f32 {
+                    shaped = shaped * (1.0f32 - rect) + std.f32.abs(shaped) * rect
+                }
+                x = shaped
+            }
+            if has_tone {
+                x = tone_bq.tick(x, mut st.tone_states[c])
+            }
+            for b in 0u64..3u64 {
+                if p.post_eq[b].on_off {
+                    x = post_bq[b].tick(x, mut st.post_states[c][b])
+                }
+            }
+            buf[c][i] = (dry_x * dry + x * wet) * out_lin
+        }
+    }
+}
+
+priv fn process_pitch_shifter(
+    p: PitchShifterParams,
+    mut st: PitchShifterState,
+    mut buf: [Vec<f32>],
+    lfe_channel: Option<u64>,
+) {
+    let num_ch = buf.len()
+    let frames = common_frames(buf)
+    if frames == 0u64 {
+        return
+    }
+    ensure_delay_lines(mut st.lines, num_ch, 8192u64)
+    ensure_vec_state2(mut st.filter_states, num_ch)
+    let delay_ms = wwise_dsp.clamp_f32(p.delay_time_ms, 1.0f32, 150.0f32, 30.0f32)
+    let win_samples = wwise_dsp.clamp_f32(delay_ms * 0.001f32 * wwise_dsp.RATE.to_f32(), 64.0f32, 4096.0f32, 1024.0f32)
+    let cents = wwise_dsp.clamp_f32(p.pitch_cents, -2400.0f32, 2400.0f32, 0.0f32)
+    let pitch_ratio = std.f32.pow(2.0f32, cents / 1200.0f32)
+    let dphase = (1.0f32 - pitch_ratio) / win_samples
+    let dry_lin = wwise_dsp.math.db_to_lin(p.dry_level_db)
+    let wet_lin = wwise_dsp.math.db_to_lin(p.wet_level_db)
+    let has_flt = p.filter_type > 0u32
+    let flt = if has_flt {
+        DspBiquad.design(
+            EqBandParams {
+                filter_type: aux_filter_type(p.filter_type)
+                gain_db: p.filter_gain_db
+                freq_hz: p.filter_freq_hz
+                q_factor: p.filter_q
+                on_off: true
+            },
+            wwise_dsp.RATE,
+        )
+    } else {
+        DspBiquad.identity()
+    }
+    let sync_delay = (win_samples * 0.5f32).to_u64()
+
+    for i in 0u64..frames {
+        let ph0 = wrap_unit(st.phase)
+        let ph1 = wrap_unit(ph0 + 0.5f32)
+        let w0 = 0.5f32 * (1.0f32 - std.f32.cos(2.0f32 * std.f32.PI * ph0))
+        let w1 = 1.0f32 - w0
+        let d0 = ph0 * win_samples + 1.0f32
+        let d1 = ph1 * win_samples + 1.0f32
+
+        for c in 0u64..num_ch {
+            if !(is_lfe(lfe_channel, c) && !p.process_lfe) {
+                let x = buf[c][i]
+                delay_line_write(mut st.lines[c], x)
+                let wet = delay_line_read_frac(st.lines[c], d0) * w0
+                    + delay_line_read_frac(st.lines[c], d1) * w1
+                if has_flt {
+                    wet = flt.tick(wet, mut st.filter_states[c])
+                }
+                let dry_x = if p.sync_dry { delay_line_read(st.lines[c], sync_delay) } else { x }
+                buf[c][i] = dry_x * dry_lin + wet * wet_lin
+            }
+        }
+        st.phase = wrap_unit(ph0 + dphase)
+    }
+}
+
+priv fn make_voice_filter(vp: HarmonizerVoiceParams) -> (bool, DspBiquad) {
+    if vp.enable && vp.filter_type > 0u32 {
+        (
+            true,
+            DspBiquad.design(
+                EqBandParams {
+                    filter_type: aux_filter_type(vp.filter_type)
+                    gain_db: vp.filter_gain_db
+                    freq_hz: vp.filter_freq_hz
+                    q_factor: vp.filter_q
+                    on_off: true
+                },
+                wwise_dsp.RATE,
+            ),
+        )
+    } else {
+        (false, DspBiquad.identity())
+    }
+}
+
+priv fn process_harmonizer(
+    p: HarmonizerParams,
+    mut st: HarmonizerState,
+    mut buf: [Vec<f32>],
+    lfe_channel: Option<u64>,
+) {
+    let num_ch = buf.len()
+    let frames = common_frames(buf)
+    if frames == 0u64 {
+        return
+    }
+    ensure_delay_lines(mut st.lines, num_ch, 8192u64)
+    ensure_vec_state2x2(mut st.filter_states, num_ch)
+    let win_u32 = if p.window_size < 64u32 {
+        64u32
+    } else if p.window_size > 4096u32 {
+        4096u32
+    } else {
+        p.window_size
+    }
+    let win_samples = win_u32.to_f32()
+    let dry_lin = wwise_dsp.math.db_to_lin(p.dry_level_db)
+    let wet_lin = wwise_dsp.math.db_to_lin(p.wet_level_db)
+    let sync_delay = (win_samples * 0.5f32).to_u64()
+
+    let v0 = p.voices[0]
+    let v1 = p.voices[1]
+    let dph0 = (1.0f32 - std.f32.pow(2.0f32, wwise_dsp.clamp_f32(v0.pitch_cents, -2400.0f32, 2400.0f32, 0.0f32) / 1200.0f32)) / win_samples
+    let dph1 = (1.0f32 - std.f32.pow(2.0f32, wwise_dsp.clamp_f32(v1.pitch_cents, -2400.0f32, 2400.0f32, 0.0f32) / 1200.0f32)) / win_samples
+    let gain0 = wwise_dsp.math.db_to_lin(v0.gain_db)
+    let gain1 = wwise_dsp.math.db_to_lin(v1.gain_db)
+    let (hf0, bq0) = make_voice_filter(v0)
+    let (hf1, bq1) = make_voice_filter(v1)
+    let v_en = [v0.enable, v1.enable]
+    let v_gain = [gain0, gain1]
+    let v_hf = [hf0, hf1]
+    let v_bq = [bq0, bq1]
+
+    for i in 0u64..frames {
+        let ph_v0 = wrap_unit(st.phases[0])
+        let ph_v1 = wrap_unit(st.phases[1])
+        for c in 0u64..num_ch {
+            if !(is_lfe(lfe_channel, c) && !p.process_lfe) {
+                let x = buf[c][i]
+                delay_line_write(mut st.lines[c], x)
+                let wet_sum: f32 = 0.0f32
+                for v in 0u64..2u64 {
+                    if v_en[v] {
+                        let ph0 = if v == 0u64 { ph_v0 } else { ph_v1 }
+                        let ph1 = wrap_unit(ph0 + 0.5f32)
+                        let w0 = 0.5f32 * (1.0f32 - std.f32.cos(2.0f32 * std.f32.PI * ph0))
+                        let w1 = 1.0f32 - w0
+                        let d0 = ph0 * win_samples + 1.0f32
+                        let d1 = ph1 * win_samples + 1.0f32
+                        let y = (delay_line_read_frac(st.lines[c], d0) * w0
+                            + delay_line_read_frac(st.lines[c], d1) * w1) * v_gain[v]
+                        if v_hf[v] {
+                            y = v_bq[v].tick(y, mut st.filter_states[c][v])
+                        }
+                        wet_sum += y
+                    }
+                }
+                let dry_x = if p.sync_dry { delay_line_read(st.lines[c], sync_delay) } else { x }
+                buf[c][i] = dry_x * dry_lin + wet_sum * wet_lin
+            }
+        }
+        st.phases[0] = wrap_unit(ph_v0 + dph0)
+        st.phases[1] = wrap_unit(ph_v1 + dph1)
+    }
+}
+
+priv fn process_time_stretch(
+    p: TimeStretchParams,
+    mut lines: Vec<DelayLine>,
+    mut phase: f32,
+    mut buf: [Vec<f32>],
+) {
+    let num_ch = buf.len()
+    let frames = common_frames(buf)
+    if frames == 0u64 {
+        return
+    }
+    ensure_delay_lines(mut lines, num_ch, 8192u64)
+    let win_u32 = if p.window_size < 128u32 {
+        128u32
+    } else if p.window_size > 4096u32 {
+        4096u32
+    } else {
+        p.window_size
+    }
+    let win_samples = win_u32.to_f32()
+    let stretch_ratio = if p.time_stretch > 10.0f32 {
+        wwise_dsp.clamp_f32(p.time_stretch * 0.01f32, 0.25f32, 4.0f32, 1.0f32)
+    } else if p.time_stretch > 0.01f32 {
+        wwise_dsp.clamp_f32(p.time_stretch, 0.25f32, 4.0f32, 1.0f32)
+    } else {
+        1.0f32
+    }
+    let cents = wwise_dsp.clamp_f32(p.pitch_shift_cents, -2400.0f32, 2400.0f32, 0.0f32)
+    let pitch_ratio = std.f32.pow(2.0f32, cents / 1200.0f32)
+    let eff_ratio = wwise_dsp.clamp_f32(pitch_ratio / stretch_ratio, 0.25f32, 4.0f32, 1.0f32)
+    let dphase = (1.0f32 - eff_ratio) / win_samples
+    let out_lin = wwise_dsp.math.db_to_lin(p.output_gain_db)
+    let active = p.enable || std.f32.abs(eff_ratio - 1.0f32) > 1e-4f32
+
+    for i in 0u64..frames {
+        let ph0 = wrap_unit(phase)
+        let ph1 = wrap_unit(ph0 + 0.5f32)
+        let w0 = 0.5f32 * (1.0f32 - std.f32.cos(2.0f32 * std.f32.PI * ph0))
+        let w1 = 1.0f32 - w0
+        let d0 = ph0 * win_samples + 1.0f32
+        let d1 = ph1 * win_samples + 1.0f32
+        for c in 0u64..num_ch {
+            let x = buf[c][i]
+            delay_line_write(mut lines[c], x)
+            let y = if active {
+                delay_line_read_frac(lines[c], d0) * w0
+                    + delay_line_read_frac(lines[c], d1) * w1
+            } else {
+                x
+            }
+            buf[c][i] = y * out_lin
+        }
+        phase = wrap_unit(ph0 + dphase)
+    }
+}

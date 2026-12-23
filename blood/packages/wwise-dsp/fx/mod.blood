@@ -1,0 +1,322 @@
+/// Pure DSP half of Wwise v145 FX plugins (`FxProcessor` and `DspState`).
+///
+/// Project lookups, media loading, and RTPC evaluation live in higher-level
+/// engine layers; callers pass already-evaluated `FxParams` into `process` and
+/// inject impulse responses into Convolution Reverb via `set_convolution_ir`.
+namespace wwise_dsp.fx
+
+/// Per-effect internal DSP state.
+pub enum DspState {
+    Gain
+    ParametricEq { states: Vec<[[f32; 2]; 3]> }
+    Delay { lines: Vec<DelayLine> }
+    StereoDelay { lines: [DelayLine; 2], fb_filter_state: [[f32; 2]; 2] }
+    Dynamics { env: Vec<f32> }
+    Meter { env_db: f32, hold_remaining_s: f32, held_peak_db: f32 }
+    Tremolo { phase: f32 }
+    Flanger { lines: Vec<DelayLine>, phase: f32 }
+    GuitarDistortion(GuitarDistortionState)
+    Reverb(ReverbState)
+    PitchShifter(PitchShifterState)
+    Harmonizer(HarmonizerState)
+    TimeStretch { lines: Vec<DelayLine>, phase: f32 }
+    ConvolutionReverb(ConvolutionReverbState)
+    McDspFutzBox(FutzBoxState)
+    IzotopeTrash { filter_states: Vec<[[f32; 2]; 2]> }
+    MasteringSuite(MasteringSuiteState)
+    QAnalyzer { peak_db: f32 }
+    Passthrough
+}
+
+/// Stateful pure-DSP processor for a single Wwise FX plugin slot.
+pub struct FxProcessor {
+    pub plugin_id: u32
+    priv state: DspState
+}
+
+/// Construct an `FxProcessor` whose initial DSP state matches `params`.
+pub fn FxProcessor.new(pid: u32, params: FxParams) -> FxProcessor {
+    let state: DspState = match params {
+        .Gain(_) => .Gain
+        .ParametricEq(_) => .ParametricEq { states: [] }
+        .Delay(p) => {
+            let dt = wwise_dsp.clamp_f32(p.delay_time_s, 0.001f32, 5.0f32, 0.01f32)
+            let max_s = (dt * wwise_dsp.RATE.to_f32()).to_u64() + 4096u64
+            .Delay { lines: [delay_line_new(max_s), delay_line_new(max_s)] }
+        }
+        .StereoDelay(p) => {
+            let dt0 = wwise_dsp.clamp_f32(p.channels[0].delay_time_s, 0.001f32, 5.0f32, 0.01f32)
+            let dt1 = wwise_dsp.clamp_f32(p.channels[1].delay_time_s, 0.001f32, 5.0f32, 0.01f32)
+            let max_0 = (dt0 * wwise_dsp.RATE.to_f32()).to_u64() + 4096u64
+            let max_1 = (dt1 * wwise_dsp.RATE.to_f32()).to_u64() + 4096u64
+            .StereoDelay {
+                lines: [delay_line_new(max_0), delay_line_new(max_1)]
+                fb_filter_state: [[0.0f32; 2]; 2]
+            }
+        }
+        .Dynamics(_) => .Dynamics { env: [] }
+        .Meter(p) => .Meter {
+            env_db: p.min_db
+            hold_remaining_s: 0.0f32
+            held_peak_db: p.min_db
+        }
+        .Tremolo(_) => .Tremolo { phase: 0.0f32 }
+        .Flanger(_) => {
+            let cap = (0.05f32 * wwise_dsp.RATE.to_f32()).to_u64() + 256u64
+            .Flanger { lines: [delay_line_new(cap), delay_line_new(cap)], phase: 0.0f32 }
+        }
+        .GuitarDistortion(_) => .GuitarDistortion(guitar_distortion_state_new())
+        .MatrixReverb(_) | .RoomVerb(_) => .Reverb(reverb_state_new())
+        .PitchShifter(_) => .PitchShifter(pitch_shifter_state_new())
+        .Harmonizer(_) => .Harmonizer(harmonizer_state_new())
+        .TimeStretch(_) => .TimeStretch {
+            lines: [delay_line_new(8192u64), delay_line_new(8192u64)]
+            phase: 0.0f32
+        }
+        .ConvolutionReverb(_) => .ConvolutionReverb(conv_reverb_state_new())
+        .McDspFutzBox(_) => .McDspFutzBox(futzbox_state_new())
+        .IzotopeTrash(_) => .IzotopeTrash { filter_states: [] }
+        .MasteringSuite(_) => .MasteringSuite(mastering_suite_state_new())
+        .QAnalyzer(_) => .QAnalyzer { peak_db: -96.3f32 }
+        .Passthrough { .. } => .Passthrough
+    }
+    FxProcessor { plugin_id: pid, state }
+}
+
+/// Parse `fx.params` from a `wwise_format.bnk.hirc.FxBase` and build its
+/// `(FxParams, FxProcessor)`, recording the primary IR media ID (slot 0, else
+/// first entry) when the plugin is Convolution Reverb.
+pub fn FxProcessor.from_fx_base(
+    fx: wwise_format.bnk.hirc.FxBase,
+) -> (FxParams, FxProcessor) fails { wwise_dsp.DspError } {
+    let empty: [u8; 0] = []
+    let params = match fx.params {
+        .Some(raw) => parse_fx_params(fx.plugin_id, raw)?
+        .None => parse_fx_params(fx.plugin_id, empty)?
+    }
+    let proc = FxProcessor.new(fx.plugin_id, params)
+    let media_id: Option<u32> = .None
+    for i in 0u64..fx.media.len() {
+        let entry = fx.media[i]
+        if entry.0 == 0u8 {
+            media_id = .Some(entry.1)
+            break
+        }
+        if media_id.is_none() {
+            media_id = .Some(entry.1)
+        }
+    }
+    if media_id.is_some() {
+        proc.set_ir_media_id(media_id)
+    }
+    (params, proc)
+}
+
+/// Return the plugin's Wwise ID (`AkPluginType_id`).
+pub fn FxProcessor.plugin_id(proc: FxProcessor) -> u32 {
+    proc.plugin_id
+}
+
+/// Return the impulse-response media ID attached to a Convolution Reverb
+/// processor, or `.None` for other effects or unset media.
+pub fn FxProcessor.ir_media_id(proc: FxProcessor) -> Option<u32> {
+    match proc.state {
+        .ConvolutionReverb(st) => st.ir_media_id
+        _ => .None
+    }
+}
+
+/// Record the impulse-response media ID for a Convolution Reverb processor.
+pub fn FxProcessor.set_ir_media_id(mut proc: FxProcessor, media_id: Option<u32>) {
+    let state = std.mem.replace(mut proc.state, .Passthrough)
+    match move state {
+        .ConvolutionReverb(st) => {
+            st.ir_media_id = media_id
+            proc.state = .ConvolutionReverb(move st)
+        }
+        other => {
+            proc.state = move other
+        }
+    }
+}
+
+/// Attach a parsed `PreprocessedIr` to a Convolution Reverb processor and
+/// pre-allocate its per-block scratch buffers and pre-delay lines.
+///
+/// Fails with `DspError.InvalidArgument` if the processor is not a Convolution
+/// Reverb or if the IR metadata is invalid.
+pub fn FxProcessor.set_convolution_ir(
+    mut proc: FxProcessor,
+    move ir: wwise_dsp.convolver.PreprocessedIr,
+) fails { wwise_dsp.DspError } {
+    let state = std.mem.replace(mut proc.state, .Passthrough)
+    match move state {
+        .ConvolutionReverb(st) => {
+            let res = try conv_reverb_set_ir(mut st, move ir)
+            proc.state = .ConvolutionReverb(move st)
+            match move res {
+                .Ok(_) => {}
+                .Err(e) => fail move e
+            }
+        }
+        other => {
+            proc.state = move other
+            fail .InvalidArgument { detail: "set_convolution_ir requires a ConvolutionReverb processor" }
+        }
+    }
+}
+
+/// Return `true` when this processor is a Convolution Reverb with an attached IR.
+pub fn FxProcessor.has_convolution_ir(proc: FxProcessor) -> bool {
+    match proc.state {
+        .ConvolutionReverb(st) => st.convolver.is_some()
+        _ => false
+    }
+}
+
+/// Pre-populate cached `vDSP` FFT tables for an attached Convolution Reverb IR.
+pub fn FxProcessor.warmup(mut proc: FxProcessor) needs { wwise_dsp.VdspFfi } {
+    let state = std.mem.replace(mut proc.state, .Passthrough)
+    match move state {
+        .ConvolutionReverb(st) => {
+            conv_reverb_warmup(mut st)
+            proc.state = .ConvolutionReverb(move st)
+        }
+        other => {
+            proc.state = move other
+        }
+    }
+}
+
+/// Process a planar multi-channel audio block in place using `eff_params`.
+///
+/// When the effect is `Wwise Meter` with a non-zero `game_param_id`, returns
+/// `.Some((game_param_id, meter_output_db))`.
+pub fn FxProcessor.process(
+    mut proc: FxProcessor,
+    eff_params: FxParams,
+    mut buf: [Vec<f32>],
+    lfe_channel: Option<u64>,
+) -> Option<(u32, f32)> needs { wwise_dsp.VdspFfi } {
+    if buf.is_empty() || buf[0].is_empty() {
+        return .None
+    }
+    let state = std.mem.replace(mut proc.state, .Passthrough)
+    let out: Option<(u32, f32)> = .None
+    match move state {
+        .Gain => {
+            if eff_params is .Gain(p) {
+                process_gain(p, mut buf, lfe_channel)
+            }
+            proc.state = .Gain
+        }
+        .ParametricEq { states } => {
+            if eff_params is .ParametricEq(p) {
+                process_parametric_eq(p, mut states, mut buf, lfe_channel)
+            }
+            proc.state = .ParametricEq { states }
+        }
+        .Delay { lines } => {
+            if eff_params is .Delay(p) {
+                process_delay(p, mut lines, mut buf, lfe_channel)
+            }
+            proc.state = .Delay { lines }
+        }
+        .StereoDelay { lines, fb_filter_state } => {
+            if eff_params is .StereoDelay(p) {
+                process_stereo_delay(p, mut lines, mut fb_filter_state, mut buf)
+            }
+            proc.state = .StereoDelay { lines, fb_filter_state }
+        }
+        .Dynamics { env } => {
+            if eff_params is .Dynamics(p) {
+                process_dynamics(p, mut env, mut buf, lfe_channel)
+            }
+            proc.state = .Dynamics { env }
+        }
+        .Meter { env_db, hold_remaining_s, held_peak_db } => {
+            if eff_params is .Meter(p) {
+                out = process_meter(p, mut env_db, mut hold_remaining_s, mut held_peak_db, buf)
+            }
+            proc.state = .Meter { env_db, hold_remaining_s, held_peak_db }
+        }
+        .Tremolo { phase } => {
+            if eff_params is .Tremolo(p) {
+                process_tremolo(p, mut phase, mut buf, lfe_channel)
+            }
+            proc.state = .Tremolo { phase }
+        }
+        .Flanger { lines, phase } => {
+            if eff_params is .Flanger(p) {
+                process_flanger(p, mut lines, mut phase, mut buf, lfe_channel)
+            }
+            proc.state = .Flanger { lines, phase }
+        }
+        .GuitarDistortion(st) => {
+            if eff_params is .GuitarDistortion(p) {
+                process_guitar_distortion(p, mut st, mut buf)
+            }
+            proc.state = .GuitarDistortion(move st)
+        }
+        .Reverb(st) => {
+            if eff_params is .MatrixReverb(p) {
+                process_matrix_reverb(p, mut st, mut buf, lfe_channel)
+            } else if eff_params is .RoomVerb(p) {
+                process_room_verb(p, mut st, mut buf, lfe_channel)
+            }
+            proc.state = .Reverb(move st)
+        }
+        .PitchShifter(st) => {
+            if eff_params is .PitchShifter(p) {
+                process_pitch_shifter(p, mut st, mut buf, lfe_channel)
+            }
+            proc.state = .PitchShifter(move st)
+        }
+        .Harmonizer(st) => {
+            if eff_params is .Harmonizer(p) {
+                process_harmonizer(p, mut st, mut buf, lfe_channel)
+            }
+            proc.state = .Harmonizer(move st)
+        }
+        .TimeStretch { lines, phase } => {
+            if eff_params is .TimeStretch(p) {
+                process_time_stretch(p, mut lines, mut phase, mut buf)
+            }
+            proc.state = .TimeStretch { lines, phase }
+        }
+        .ConvolutionReverb(st) => {
+            if eff_params is .ConvolutionReverb(p) {
+                process_convolution_reverb(p, mut st, mut buf, lfe_channel)
+            }
+            proc.state = .ConvolutionReverb(move st)
+        }
+        .McDspFutzBox(st) => {
+            if eff_params is .McDspFutzBox(p) {
+                process_mcdsp_futzbox(p, mut st, mut buf)
+            }
+            proc.state = .McDspFutzBox(move st)
+        }
+        .IzotopeTrash { filter_states } => {
+            if eff_params is .IzotopeTrash(p) {
+                process_izotope_trash(p, mut filter_states, mut buf)
+            }
+            proc.state = .IzotopeTrash { filter_states }
+        }
+        .MasteringSuite(st) => {
+            if eff_params is .MasteringSuite(p) {
+                process_mastering_suite(p, mut st, mut buf)
+            }
+            proc.state = .MasteringSuite(move st)
+        }
+        .QAnalyzer { peak_db } => {
+            if eff_params is .QAnalyzer(_) {
+                process_q_analyzer(mut peak_db, buf)
+            }
+            proc.state = .QAnalyzer { peak_db }
+        }
+        .Passthrough => {
+            proc.state = .Passthrough
+        }
+    }
+    out
+}

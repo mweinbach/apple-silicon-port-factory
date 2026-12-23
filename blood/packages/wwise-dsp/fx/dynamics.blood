@@ -1,0 +1,165 @@
+/// Dynamics (Compressor, Expander, Peak Limiter), Meter, and QAnalyzer processors.
+namespace wwise_dsp.fx
+
+priv fn dynamics_gain(kind: DynamicsKind, env: f32, thresh_db: f32, ratio: f32, out_lin: f32) -> f32 {
+    let lvl_db = if env <= 1e-6f32 {
+        -96.3f32
+    } else {
+        wwise_dsp.math.fast_pow_to_db(env * env)
+    }
+    let gr_db = match kind {
+        .Compressor | .PeakLimiter => if lvl_db > thresh_db {
+            (thresh_db - lvl_db) * (1.0f32 - 1.0f32 / ratio)
+        } else {
+            0.0f32
+        }
+        .Expander => if lvl_db < thresh_db {
+            (lvl_db - thresh_db) * (ratio - 1.0f32)
+        } else {
+            0.0f32
+        }
+    }
+    wwise_dsp.math.db_to_lin(gr_db) * out_lin
+}
+
+priv fn process_dynamics(
+    p: DynamicsParams,
+    mut env: Vec<f32>,
+    mut buf: [Vec<f32>],
+    lfe_channel: Option<u64>,
+) {
+    let num_ch = buf.len()
+    let frames = common_frames(buf)
+    if frames == 0u64 {
+        return
+    }
+    ensure_vec_f32(mut env, num_ch)
+    let att_s = if p.attack_or_lookahead_s > 0.0001f32 { p.attack_or_lookahead_s } else { 0.0001f32 }
+    let rel_s = if p.release_s > 0.0001f32 { p.release_s } else { 0.0001f32 }
+    let rate_f = wwise_dsp.RATE.to_f32()
+    let alpha_att = std.f32.exp(-1.0f32 / (att_s * rate_f))
+    let alpha_rel = std.f32.exp(-1.0f32 / (rel_s * rate_f))
+    let ratio = if p.ratio > 1.0f32 { p.ratio } else { 1.0f32 }
+    let thresh_db = p.threshold_db
+    let out_lin = wwise_dsp.math.db_to_lin(p.output_level_db)
+
+    if p.channel_link {
+        let linked_env = env[0]
+        for i in 0u64..frames {
+            let peak: f32 = 0.0f32
+            for c in 0u64..num_ch {
+                if !(is_lfe(lfe_channel, c) && !p.process_lfe) {
+                    let a = std.f32.abs(buf[c][i])
+                    if a > peak { peak = a }
+                }
+            }
+            let alpha = if peak > linked_env { alpha_att } else { alpha_rel }
+            linked_env = alpha * linked_env + (1.0f32 - alpha) * peak
+            let g = dynamics_gain(p.kind, linked_env, thresh_db, ratio, out_lin)
+            for c in 0u64..num_ch {
+                if !(is_lfe(lfe_channel, c) && !p.process_lfe) {
+                    buf[c][i] *= g
+                }
+            }
+        }
+        for slot in mut env {
+            slot = linked_env
+        }
+    } else {
+        for c in 0u64..num_ch {
+            if !(is_lfe(lfe_channel, c) && !p.process_lfe) {
+                let e = env[c]
+                for i in 0u64..frames {
+                    let x = std.f32.abs(buf[c][i])
+                    let alpha = if x > e { alpha_att } else { alpha_rel }
+                    e = alpha * e + (1.0f32 - alpha) * x
+                    buf[c][i] *= dynamics_gain(p.kind, e, thresh_db, ratio, out_lin)
+                }
+                env[c] = e
+            }
+        }
+    }
+}
+
+priv fn process_meter(
+    p: MeterParams,
+    mut env_db: f32,
+    mut hold_remaining_s: f32,
+    mut held_peak_db: f32,
+    buf: [Vec<f32>],
+) -> Option<(u32, f32)> {
+    let num_ch = buf.len()
+    let frames = common_frames(buf)
+    if frames == 0u64 {
+        return .None
+    }
+    let sum_sq: f32 = 0.0f32
+    let peak: f32 = 0.0f32
+    let total_samples = wwise_dsp.max_u64(num_ch * frames, 1u64).to_f32()
+    for c in 0u64..num_ch {
+        for i in 0u64..frames {
+            let s = buf[c][i]
+            let a = std.f32.abs(s)
+            if a > peak { peak = a }
+            sum_sq += s * s
+        }
+    }
+    let block_db = if p.mode == 1u8 {
+        let rms_sq = sum_sq / total_samples
+        if rms_sq <= 1e-12f32 { -96.3f32 } else { wwise_dsp.math.fast_pow_to_db(rms_sq) }
+    } else if peak <= 1e-6f32 {
+        -96.3f32
+    } else {
+        wwise_dsp.math.fast_pow_to_db(peak * peak)
+    }
+
+    let dt = frames.to_f32() / wwise_dsp.RATE.to_f32()
+    if p.infinite_hold {
+        if block_db > env_db {
+            env_db = block_db
+        }
+    } else if block_db >= env_db {
+        let att = if p.attack_s > 0.0f32 { p.attack_s } else { 0.0f32 }
+        if att <= 1e-5f32 {
+            env_db = block_db
+        } else {
+            let alpha = std.f32.exp(-dt / att)
+            env_db = alpha * env_db + (1.0f32 - alpha) * block_db
+        }
+        held_peak_db = env_db
+        hold_remaining_s = if p.hold_s > 0.0f32 { p.hold_s } else { 0.0f32 }
+    } else if hold_remaining_s > 0.0f32 {
+        let rem = hold_remaining_s - dt
+        hold_remaining_s = if rem > 0.0f32 { rem } else { 0.0f32 }
+        env_db = held_peak_db
+    } else {
+        let rel = if p.release_s > 0.0f32 { p.release_s } else { 0.0f32 }
+        if rel <= 1e-5f32 {
+            env_db = block_db
+        } else {
+            let alpha = std.f32.exp(-dt / rel)
+            env_db = alpha * env_db + (1.0f32 - alpha) * block_db
+        }
+    }
+    let lo = if std.f32.is_finite(p.min_db) { p.min_db } else { -96.3f32 }
+    let hi_raw = if std.f32.is_finite(p.max_db) { p.max_db } else { 0.0f32 }
+    let hi = if hi_raw >= lo { hi_raw } else { lo }
+    let clamped = wwise_dsp.clamp_f32(env_db, lo, hi, lo)
+    env_db = clamped
+    if p.game_param_id != 0u32 {
+        .Some((p.game_param_id, clamped))
+    } else {
+        .None
+    }
+}
+
+priv fn process_q_analyzer(mut peak_db: f32, buf: [Vec<f32>]) {
+    let peak: f32 = 0.0f32
+    for c in 0u64..buf.len() {
+        for i in 0u64..buf[c].len() {
+            let a = std.f32.abs(buf[c][i])
+            if a > peak { peak = a }
+        }
+    }
+    peak_db = if peak <= 1e-6f32 { -96.3f32 } else { wwise_dsp.math.fast_pow_to_db(peak * peak) }
+}

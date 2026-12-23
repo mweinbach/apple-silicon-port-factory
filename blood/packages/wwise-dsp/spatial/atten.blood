@@ -1,0 +1,506 @@
+/// Attenuation curve slot indices (`AkAttenuationCurveType`).
+namespace wwise_dsp.spatial.atten.slot
+
+pub const VOLUME_DRY: u64 = 0
+pub const VOLUME_AUX_GAME: u64 = 1
+pub const VOLUME_AUX_USER: u64 = 2
+pub const LPF: u64 = 3
+pub const HPF: u64 = 4
+pub const SPREAD: u64 = 5
+pub const FOCUS: u64 = 6
+pub const OBS_VOLUME: u64 = 7
+pub const OBS_LPF: u64 = 8
+pub const OBS_HPF: u64 = 9
+pub const OCC_VOLUME: u64 = 10
+pub const OCC_LPF: u64 = 11
+pub const OCC_HPF: u64 = 12
+pub const DIFF_VOLUME: u64 = 13
+pub const DIFF_LPF: u64 = 14
+pub const DIFF_HPF: u64 = 15
+pub const TRANS_VOLUME: u64 = 16
+pub const TRANS_LPF: u64 = 17
+pub const TRANS_HPF: u64 = 18
+
+/// Emitter-listener geometry and attenuation (`CAkAttenuation`, ray gains and filters).
+namespace wwise_dsp.spatial.atten
+
+priv const VOLUME_SLOTS: [u64; 7] = [0u64, 1u64, 2u64, 7u64, 10u64, 13u64, 16u64]
+
+/// Loaded conversion curve after volume-slot scaling normalization.
+pub struct Curve {
+    pub scaling: u8
+    pub points: Vec<wwise_format.bnk.hirc.GraphPoint>
+}
+
+/// Evaluate the curve at `x`, returning `0.0` for an empty point list.
+pub fn Curve.eval(c: Curve, x: f32) -> f32 {
+    if c.points.is_empty() {
+        return 0.0f32
+    }
+    wwise_dsp.math.eval_graph(c.points, c.scaling, x)
+}
+
+priv fn curve_clone_points(points: [wwise_format.bnk.hirc.GraphPoint]) -> Vec<wwise_format.bnk.hirc.GraphPoint> {
+    let out: Vec<wwise_format.bnk.hirc.GraphPoint> = Vec.with_capacity(points.len())
+    for i in 0u64..points.len() {
+        out.push(points[i])
+    }
+    out
+}
+
+priv fn curve_as_volume(scaling: u8, points: [wwise_format.bnk.hirc.GraphPoint]) -> Curve {
+    match scaling {
+        0u8 => Curve { scaling: 4u8, points: curve_clone_points(points) }
+        2u8 => {
+            let shifted: Vec<wwise_format.bnk.hirc.GraphPoint> = Vec.with_capacity(points.len())
+            for i in 0u64..points.len() {
+                let p = points[i]
+                shifted.push(wwise_format.bnk.hirc.GraphPoint {
+                    from: p.from
+                    to: p.to + 1.0f32
+                    interp: p.interp
+                })
+            }
+            Curve { scaling: 0u8, points: shifted }
+        }
+        s => Curve { scaling: s, points: curve_clone_points(points) }
+    }
+}
+
+/// Project-wide obstruction/occlusion curves (`ENVS`):
+/// `[obs vol, obs LPF, obs HPF, occ vol, occ LPF, occ HPF]`; `.None` when disabled.
+pub struct ProjectCurves {
+    pub curves: [Option<Curve>; 6]
+}
+
+/// Construct empty project curves (all disabled).
+pub fn ProjectCurves.empty() -> ProjectCurves {
+    ProjectCurves { curves: [.None, .None, .None, .None, .None, .None] }
+}
+
+/// Construct `ProjectCurves` from `wwise_format.bnk.EnvCurve` entries.
+pub fn ProjectCurves.from_env(env: [wwise_format.bnk.EnvCurve]) -> ProjectCurves {
+    let p = ProjectCurves.empty()
+    let count = wwise_dsp.min_u64(env.len(), 6u64)
+    for i in 0u64..count {
+        if env[i].enabled && !env[i].points.is_empty() {
+            if (i % 3u64) == 0u64 {
+                p.curves[i] = .Some(curve_as_volume(env[i].scaling, env[i].points))
+            } else {
+                p.curves[i] = .Some(Curve {
+                    scaling: env[i].scaling
+                    points: curve_clone_points(env[i].points)
+                })
+            }
+        }
+    }
+    p
+}
+
+priv fn eval_project_curve(proj: ProjectCurves, idx: u64, x: f32) -> Option<f32> {
+    if idx >= 6u64 {
+        return .None
+    }
+    match proj.curves[idx] {
+        .Some(c) => .Some(c.eval(x))
+        .None => .None
+    }
+}
+
+/// Emitter cone parameters (half-angles stored in radians).
+@derive(Copy)
+pub struct Cone {
+    pub inside: f32
+    pub outside: f32
+    /// Outside volume in dB, LPF and HPF values.
+    pub volume: f32
+    pub lpf: f32
+    pub hpf: f32
+}
+
+@derive(Copy, Eq)
+priv enum CurveRef {
+    None
+    Own(u64)
+    Project
+}
+
+/// Loaded `CAkAttenuation` model with volume-slot curves converted.
+pub struct AttenModel {
+    pub height_spread: bool
+    pub cone: Option<Cone>
+    priv slots: Vec<CurveRef>
+    priv curves: Vec<Curve>
+}
+
+priv fn is_volume_referenced(curve_to_use: [i8; 19], curve_idx: u64) -> bool {
+    for vi in 0u64..7u64 {
+        let s = VOLUME_SLOTS[vi]
+        let c = curve_to_use[s]
+        if c >= 0i8 && c.to_u64() == curve_idx {
+            return true
+        }
+    }
+    false
+}
+
+/// Build an `AttenModel` from a parsed `wwise_format.bnk.hirc.Attenuation`.
+pub fn AttenModel.new(a: wwise_format.bnk.hirc.Attenuation) -> AttenModel {
+    let slots: Vec<CurveRef> = Vec.with_capacity(19u64)
+    let n_curves = a.curves.len()
+    for i in 0u64..19u64 {
+        let c = a.curve_to_use[i]
+        if c == -2i8 {
+            slots.push(.Project)
+        } else if c >= 0i8 && c.to_u64() < n_curves {
+            slots.push(.Own(c.to_u64()))
+        } else {
+            slots.push(.None)
+        }
+    }
+    let curves: Vec<Curve> = Vec.with_capacity(n_curves)
+    for i in 0u64..n_curves {
+        if is_volume_referenced(a.curve_to_use, i) {
+            curves.push(curve_as_volume(a.curves[i].scaling, a.curves[i].points))
+        } else {
+            curves.push(Curve {
+                scaling: a.curves[i].scaling
+                points: curve_clone_points(a.curves[i].points)
+            })
+        }
+    }
+    let cone: Option<Cone> = match a.cone {
+        .Some(c) => .Some(Cone {
+            inside: c.inside_degrees * 0.008_726_646f32
+            outside: c.outside_degrees * 0.008_726_646f32
+            volume: c.outside_volume
+            lpf: c.lo_pass
+            hpf: c.hi_pass
+        })
+        .None => .None
+    }
+    AttenModel {
+        height_spread: a.height_spread_enabled
+        cone
+        slots
+        curves
+    }
+}
+
+priv fn atten_own(a: AttenModel, s: u64) -> Option<u64> {
+    if s >= a.slots.len() {
+        return .None
+    }
+    match a.slots[s] {
+        .Own(i) => .Some(i)
+        _ => .None
+    }
+}
+
+priv fn atten_eval_slot_proj(a: AttenModel, s: u64, proj: ProjectCurves, pi: Option<u64>, x: f32) -> Option<f32> {
+    if s >= a.slots.len() {
+        return .None
+    }
+    match a.slots[s] {
+        .None => .None
+        .Own(i) => .Some(a.curves[i].eval(x))
+        .Project => match pi {
+            .Some(idx) => eval_project_curve(proj, idx, x)
+            .None => .None
+        }
+    }
+}
+
+/// Return `true` if slot `s` references either a local or project curve.
+pub fn AttenModel.has_curve(a: AttenModel, s: u64) -> bool {
+    if s >= a.slots.len() {
+        return false
+    }
+    match a.slots[s] {
+        .None => false
+        _ => true
+    }
+}
+
+/// Evaluate a local attenuation slot (e.g. spread slot 5 or focus slot 6) at `dist`.
+pub fn AttenModel.eval_slot(a: AttenModel, s: u64, dist: f32) -> Option<f32> {
+    match atten_own(a, s) {
+        .Some(i) => .Some(a.curves[i].eval(dist))
+        .None => .None
+    }
+}
+
+/// World-space transform (`AkWorldTransform`) with `f64` position.
+@derive(Copy)
+pub struct WorldTransform {
+    pub front: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    pub top: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    pub pos: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+}
+
+/// Default identity transform at the origin facing `+Z`, up `+Y`.
+pub fn WorldTransform.default() -> WorldTransform {
+    WorldTransform {}
+}
+
+priv fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[1] * b[1] + a[0] * b[0] + a[2] * b[2]
+}
+
+/// Polynomial `acos` approximation matching Wwise's emitter-listener geometry.
+pub fn acos_ak(x: f32) -> f32 {
+    let c = wwise_dsp.clamp_f32(x, -1.0f32, 1.0f32, 0.0f32)
+    let a = std.f32.abs(c)
+    let r = 1.537_952_7f32
+        - (((((a * 84.314_66f32 - 242.719_96f32) * a + 262.813_05f32) * a - 131.112_35f32) * a
+            + 29.661_54f32) * a - 1.451_838_4f32) * a
+    if c < 0.0f32 { std.f32.PI - r } else { r }
+}
+
+/// Emitter-listener ray geometry, gains, and filters (92 bytes; intentionally non-`Copy`).
+pub struct Ray {
+    /// Curve distance (`dist / scaling`).
+    pub distance: f32
+    pub emitter_angle: f32
+    pub listener_angle: f32
+    pub scaling: f32
+    pub dry: f32
+    pub game_aux: f32
+    pub user_aux: f32
+    pub occlusion: f32
+    pub obstruction: f32
+    pub diffraction: f32
+    pub transmission: f32
+    /// Cone interpolation factor (`0` inside, `1` outside).
+    pub cone_t: f32
+    pub lpf: f32
+    pub hpf: f32
+    /// Listener-space position (`x` right, `y` up, `z` front) divided by `scaling`.
+    pub pos_l: [f32; 3]
+    /// Emitter front vector in listener space.
+    pub front_l: [f32; 3]
+    /// Emitter top vector in listener space.
+    pub top_l: [f32; 3]
+}
+
+/// Compute listener-relative geometry for one emitter-listener pair.
+pub fn ray_geometry(
+    listener: WorldTransform,
+    listener_scaling: f32,
+    emitter: WorldTransform,
+    emitter_scaling: f32,
+) -> Ray {
+    let d = [
+        (emitter.pos[0] - listener.pos[0]).to_f32(),
+        (emitter.pos[1] - listener.pos[1]).to_f32(),
+        (emitter.pos[2] - listener.pos[2]).to_f32(),
+    ]
+    let dist = std.f32.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+    let ea: f32 = 0.0f32
+    let la: f32 = 0.0f32
+    if dist > 0.0f32 {
+        let ce = -(dot(d, emitter.front) / dist)
+        let cl = dot(d, listener.front) / dist
+        ea = acos_ak(ce)
+        la = acos_ak(cl)
+    }
+    let raw_scaling = listener_scaling * emitter_scaling
+    let scaling = if raw_scaling > 0.0f32 && std.f32.is_finite(raw_scaling) { raw_scaling } else { 1.0f32 }
+    let side = cross(listener.top, listener.front)
+    let up = listener.top
+    let fr = listener.front
+    let inv = 1.0f32 / scaling
+    Ray {
+        distance: dist / scaling
+        emitter_angle: ea
+        listener_angle: la
+        scaling
+        dry: 1.0f32
+        game_aux: 1.0f32
+        user_aux: 1.0f32
+        occlusion: 0.0f32
+        obstruction: 0.0f32
+        diffraction: 0.0f32
+        transmission: 0.0f32
+        cone_t: 0.0f32
+        lpf: 0.0f32
+        hpf: 0.0f32
+        pos_l: [dot(d, side) * inv, dot(d, up) * inv, dot(d, fr) * inv]
+        front_l: [dot(emitter.front, side), dot(emitter.front, up), dot(emitter.front, fr)]
+        top_l: [dot(emitter.top, side), dot(emitter.top, up), dot(emitter.top, fr)]
+    }
+}
+
+/// Optional per-voice overrides for cone volume/LPF/HPF after RTPC evaluation.
+@derive(Copy)
+pub struct ConeOverride {
+    pub volume: Option<f32> = .None
+    pub lpf: Option<f32> = .None
+    pub hpf: Option<f32> = .None
+}
+
+/// Empty `ConeOverride` (use the attenuation's cone parameters unchanged).
+pub fn ConeOverride.default() -> ConeOverride {
+    ConeOverride {}
+}
+
+priv fn max_opt(cur: f32, val: Option<f32>) -> f32 {
+    match val {
+        .Some(f) => if f > cur { f } else { cur }
+        .None => cur
+    }
+}
+
+/// Evaluate ray gains and LPF/HPF filters using `att` and `proj`.
+pub fn ray_gains_with(
+    mut ray: Ray,
+    att: AttenModel,
+    proj: ProjectCurves,
+    cone_ovr: ConeOverride,
+    dry_connection: bool,
+) {
+    let dry = atten_eval_slot_proj(att, slot.VOLUME_DRY, proj, .None, ray.distance) ?? 1.0f32
+    ray.dry = dry
+    let dry_own = atten_own(att, slot.VOLUME_DRY)
+    let same_game = dry_own.is_some() && atten_own(att, slot.VOLUME_AUX_GAME) == dry_own
+    ray.game_aux = if !att.has_curve(slot.VOLUME_AUX_GAME) {
+        1.0f32
+    } else if same_game {
+        dry
+    } else {
+        atten_eval_slot_proj(att, slot.VOLUME_AUX_GAME, proj, .None, ray.distance) ?? 1.0f32
+    }
+    let same_user = dry_own.is_some() && atten_own(att, slot.VOLUME_AUX_USER) == dry_own
+    ray.user_aux = if !att.has_curve(slot.VOLUME_AUX_USER) {
+        1.0f32
+    } else if same_user {
+        dry
+    } else {
+        atten_eval_slot_proj(att, slot.VOLUME_AUX_USER, proj, .None, ray.distance) ?? 1.0f32
+    }
+    let cone_lpf: f32 = 0.0f32
+    let cone_hpf: f32 = 0.0f32
+    if att.cone is .Some(cone) {
+        let vol = cone_ovr.volume ?? cone.volume
+        cone_lpf = cone_ovr.lpf ?? cone.lpf
+        cone_hpf = cone_ovr.hpf ?? cone.hpf
+        if cone.inside < ray.emitter_angle {
+            let t = if ray.emitter_angle < cone.outside {
+                (ray.emitter_angle - cone.inside) / (cone.outside - cone.inside)
+            } else {
+                1.0f32
+            }
+            ray.cone_t = t
+            ray.dry *= wwise_dsp.math.fast_pow10(t * vol * 0.05f32)
+        } else {
+            ray.cone_t = 0.0f32
+        }
+    }
+    if ray.occlusion != 0.0f32 {
+        if atten_eval_slot_proj(att, slot.OCC_VOLUME, proj, .Some(3u64), ray.occlusion) is .Some(f) {
+            ray.dry *= f
+            ray.game_aux *= f
+            ray.user_aux *= f
+        }
+    }
+    if ray.transmission != 0.0f32 {
+        if atten_eval_slot_proj(att, slot.TRANS_VOLUME, proj, .Some(3u64), ray.transmission) is .Some(f) {
+            ray.dry *= f
+            ray.game_aux *= f
+            ray.user_aux *= f
+        }
+    }
+    if ray.obstruction != 0.0f32 {
+        if atten_eval_slot_proj(att, slot.OBS_VOLUME, proj, .Some(0u64), ray.obstruction) is .Some(f) {
+            ray.dry *= f
+        }
+    }
+    if ray.diffraction != 0.0f32 {
+        if atten_eval_slot_proj(att, slot.DIFF_VOLUME, proj, .Some(0u64), ray.diffraction) is .Some(f) {
+            ray.dry *= f
+        }
+    }
+    let lpf = atten_eval_slot_proj(att, slot.LPF, proj, .None, ray.distance) ?? 0.0f32
+    let hpf = atten_eval_slot_proj(att, slot.HPF, proj, .None, ray.distance) ?? 0.0f32
+    let cl = ray.cone_t * cone_lpf
+    let ch = ray.cone_t * cone_hpf
+    if cl > lpf { lpf = cl }
+    if ch > hpf { hpf = ch }
+    if ray.occlusion != 0.0f32 {
+        lpf = max_opt(lpf, atten_eval_slot_proj(att, slot.OCC_LPF, proj, .Some(4u64), ray.occlusion))
+        hpf = max_opt(hpf, atten_eval_slot_proj(att, slot.OCC_HPF, proj, .Some(5u64), ray.occlusion))
+    }
+    if ray.transmission != 0.0f32 {
+        lpf = max_opt(lpf, atten_eval_slot_proj(att, slot.TRANS_LPF, proj, .Some(4u64), ray.transmission))
+        hpf = max_opt(hpf, atten_eval_slot_proj(att, slot.TRANS_HPF, proj, .Some(5u64), ray.transmission))
+    }
+    if dry_connection {
+        if ray.obstruction != 0.0f32 {
+            lpf = max_opt(lpf, atten_eval_slot_proj(att, slot.OBS_LPF, proj, .Some(1u64), ray.obstruction))
+            hpf = max_opt(hpf, atten_eval_slot_proj(att, slot.OBS_HPF, proj, .Some(2u64), ray.obstruction))
+        }
+        if ray.diffraction != 0.0f32 {
+            lpf = max_opt(lpf, atten_eval_slot_proj(att, slot.DIFF_LPF, proj, .Some(1u64), ray.diffraction))
+            hpf = max_opt(hpf, atten_eval_slot_proj(att, slot.DIFF_HPF, proj, .Some(2u64), ray.diffraction))
+        }
+    }
+    ray.lpf = lpf
+    ray.hpf = hpf
+}
+
+/// Evaluate ray gains and LPF/HPF filters using only project-wide curves (no attenuation).
+pub fn ray_gains_without(mut ray: Ray, proj: ProjectCurves, dry_connection: bool) {
+    if ray.occlusion != 0.0f32 {
+        if eval_project_curve(proj, 3u64, ray.occlusion) is .Some(f) {
+            ray.dry *= f
+            ray.game_aux *= f
+            ray.user_aux *= f
+        }
+    }
+    if ray.transmission != 0.0f32 {
+        if eval_project_curve(proj, 3u64, ray.transmission) is .Some(f) {
+            ray.dry *= f
+            ray.game_aux *= f
+            ray.user_aux *= f
+        }
+    }
+    if ray.obstruction != 0.0f32 {
+        if eval_project_curve(proj, 0u64, ray.obstruction) is .Some(f) {
+            ray.dry *= f
+        }
+    }
+    let lpf: f32 = 0.0f32
+    let hpf: f32 = 0.0f32
+    if ray.occlusion != 0.0f32 {
+        lpf = max_opt(lpf, eval_project_curve(proj, 4u64, ray.occlusion))
+        hpf = max_opt(hpf, eval_project_curve(proj, 5u64, ray.occlusion))
+    }
+    if dry_connection && ray.obstruction != 0.0f32 {
+        lpf = max_opt(lpf, eval_project_curve(proj, 1u64, ray.obstruction))
+        hpf = max_opt(hpf, eval_project_curve(proj, 2u64, ray.obstruction))
+    }
+    ray.lpf = lpf
+    ray.hpf = hpf
+}
+
+/// Evaluate ray gains and LPF/HPF filters with an optional `AttenModel`.
+pub fn ray_gains(
+    mut ray: Ray,
+    att: Option<AttenModel>,
+    proj: ProjectCurves,
+    cone_ovr: ConeOverride,
+    dry_connection: bool,
+) {
+    match att {
+        .Some(a) => ray_gains_with(mut ray, a, proj, cone_ovr, dry_connection)
+        .None => ray_gains_without(mut ray, proj, dry_connection)
+    }
+}

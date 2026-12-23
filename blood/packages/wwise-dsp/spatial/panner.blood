@@ -1,0 +1,486 @@
+/// Wwise 3D speaker panner (`CAkSpeakerPan`): spread point sets, focus,
+/// per-channel rotation, VBAP accumulation, height spread, and 2D blend.
+///
+/// Coordinates are listener-relative: `x` right, `y` up, `z` front.
+namespace wwise_dsp.spatial.panner
+
+/// Front-center speaker bit.
+pub const FC: u32 = 0x4u32
+/// Low-frequency effects speaker bit.
+pub const LFE: u32 = 0x8u32
+/// Planar speaker mask handled by the 3D panner for standard inputs.
+pub const PLANAR_IN: u32 = 0x637u32
+
+priv const H: f32 = 0.707_106_77f32
+
+/// Per-channel source directions for multichannel spread
+/// (`row = active_channel_count - 1`, channels in pair-table order).
+priv const CHANNEL_DIRS: [[[f32; 3]; 7]; 7] = [
+    [[0.0f32, 0.0f32, 1.0f32], [0.0f32; 3], [0.0f32; 3], [0.0f32; 3], [0.0f32; 3], [0.0f32; 3], [0.0f32; 3]],
+    [[-1.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32; 3], [0.0f32; 3], [0.0f32; 3], [0.0f32; 3], [0.0f32; 3]],
+    [[-1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32; 3], [0.0f32; 3], [0.0f32; 3], [0.0f32; 3]],
+    [[-H, 0.0f32, -H], [-H, 0.0f32, H], [H, 0.0f32, H], [H, 0.0f32, -H], [0.0f32; 3], [0.0f32; 3], [0.0f32; 3]],
+    [
+        [-0.587_785_24f32, 0.0f32, -0.809_017f32],
+        [-0.951_056_5f32, 0.0f32, 0.309_017f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.951_056_5f32, 0.0f32, 0.309_017f32],
+        [0.587_785_24f32, 0.0f32, -0.809_017f32],
+        [0.0f32; 3],
+        [0.0f32; 3],
+    ],
+    [
+        [-0.5f32, 0.0f32, -0.866_025_4f32],
+        [-1.0f32, 0.0f32, 0.0f32],
+        [-0.5f32, 0.0f32, 0.866_025_4f32],
+        [0.5f32, 0.0f32, 0.866_025_4f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.5f32, 0.0f32, -0.866_025_4f32],
+        [0.0f32; 3],
+    ],
+    [
+        [-0.433_883_73f32, 0.0f32, -0.900_968_9f32],
+        [-0.974_927_9f32, 0.0f32, -0.222_520_93f32],
+        [-0.781_831_5f32, 0.0f32, 0.623_489_8f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.781_831_5f32, 0.0f32, 0.623_489_8f32],
+        [0.974_927_9f32, 0.0f32, -0.222_520_93f32],
+        [0.433_883_73f32, 0.0f32, -0.900_968_9f32],
+    ],
+]
+
+/// Channel configuration (`AkChannelConfig`): count, type (`1` standard), speaker mask.
+@derive(Copy, Eq, Show)
+pub struct Cfg {
+    pub n: u32
+    pub kind: u32
+    pub mask: u32
+}
+
+/// Construct a standard (`kind == 1`) channel configuration from a speaker mask.
+pub fn Cfg.standard(mask: u32) -> Cfg {
+    Cfg { n: std.u32.popcount(mask), kind: 1u32, mask }
+}
+
+/// Pack into the 32-bit `AkChannelConfig` word.
+pub fn Cfg.word(c: Cfg) -> u32 {
+    c.n | (c.kind << 8u32) | (c.mask << 12u32)
+}
+
+/// Unpack from a 32-bit `AkChannelConfig` word.
+pub fn Cfg.from_word(w: u32) -> Cfg {
+    Cfg { n: w & 0xffu32, kind: (w >> 8u32) & 0xfu32, mask: w >> 12u32 }
+}
+
+priv fn cfg_is_planar_std(c: Cfg) -> bool {
+    c.kind == 1u32 && (c.mask & 0xff9c0u32) == 0u32
+}
+
+priv fn cfg_without(c: Cfg, bits: u32) -> Cfg {
+    let removed = std.u32.popcount(c.mask & bits)
+    let mask = c.mask & (std.u32.MAX ^ bits)
+    Cfg { n: if c.n >= removed { c.n - removed } else { 0u32 }, kind: c.kind, mask }
+}
+
+/// Emitter orientation, listener-relative position, spread/focus in `[0, 1]`,
+/// and active channel mask (`Ak3dData`).
+@derive(Copy)
+pub struct Ray3d {
+    pub front: [f32; 3]
+    pub top: [f32; 3]
+    pub pos: [f32; 3]
+    pub spread: f32
+    pub focus: f32
+    pub mask: u32
+}
+
+/// Positioning parameters (`AkPositioningData`).
+@derive(Copy)
+pub struct PanParams {
+    pub center: f32 = 1.0f32
+    pub pan_lr: f32 = 0.0f32
+    pub pan_bf: f32 = 0.0f32
+    pub pan_du: f32 = 0.0f32
+    pub spat_mix: f32 = 1.0f32
+    /// `0` none (2D only), `1` position only (identity orientation), `2` position + orientation.
+    pub spat_mode: u8 = 2u8
+    pub panner_type: u8 = 0u8
+    pub height_spread: bool = false
+}
+
+/// Default `PanParams` (full 3D position + orientation, center = 1.0).
+pub fn PanParams.default() -> PanParams {
+    PanParams {}
+}
+
+priv fn xf(m: [f32; 9], p: [f32; 3]) -> [f32; 3] {
+    [
+        p[1] * m[3] + p[0] * m[0] + p[2] * m[6],
+        p[1] * m[4] + p[0] * m[1] + p[2] * m[7],
+        p[1] * m[5] + p[0] * m[2] + p[2] * m[8],
+    ]
+}
+
+/// Rotation whose third row is `normalize(d)` (Rodrigues rotation about the
+/// axis perpendicular to `+Z` and `d`).
+pub fn dir_rotation(d: [f32; 3]) -> [f32; 9] {
+    let dx = d[0]
+    let dy = d[1]
+    let dz = d[2]
+    let n2 = dy * dy + dx * dx + dz * dz
+    if !(n2 > 0.0f32) {
+        return [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let r = 1.0f32 / std.f32.sqrt(n2)
+    let x = r * dx
+    let z = r * dz
+    let ny = -(r * dy)
+    let q = x * x + ny * ny
+    if q <= 1.192_092_9e-7f32 {
+        let s: f32 = if z >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        return [1.0f32, 0.0f32, 0.0f32, 0.0f32, s, 0.0f32, 0.0f32, 0.0f32, s]
+    }
+    let s = std.f32.sqrt(q)
+    let c1 = 1.0f32 - z
+    let inv_s = 1.0f32 / s
+    x *= inv_s
+    ny *= inv_s
+    let f9 = x * s
+    let f4 = ny * s
+    let f8 = x * ny * c1
+    let f5 = ny * ny * c1 + z
+    let f6 = x * x * c1 + z
+    [f5, f8, -f9, f8, f6, f4, f9, -f4, z]
+}
+
+priv fn ray_bases(ray: Ray3d) -> ([f32; 9], [f32; 9]) {
+    let r = dir_rotation(ray.pos)
+    let f6 = ray.front[0]
+    let f5 = ray.front[1]
+    let f4 = ray.front[2]
+    let f1 = ray.top[0]
+    let f2 = ray.top[1]
+    let f3 = ray.top[2]
+    let f9 = f4 * f2 - f5 * f3
+    let f8 = f6 * f3 - f1 * f4
+    let f7 = f1 * f5 - f6 * f2
+    let b = [
+        f8 * r[1] + f9 * r[0] + f7 * r[2],
+        f9 * r[3] + f8 * r[4] + f7 * r[5],
+        f9 * r[6] + f8 * r[7] + f7 * r[8],
+        f1 * r[0] + f2 * r[1] + f3 * r[2],
+        f1 * r[3] + f2 * r[4] + f3 * r[5],
+        f1 * r[6] + f2 * r[7] + f3 * r[8],
+        f6 * r[0] + f5 * r[1] + f4 * r[2],
+        f6 * r[3] + f5 * r[4] + f4 * r[5],
+        f5 * r[7] + f6 * r[6] + f4 * r[8],
+    ]
+    (r, b)
+}
+
+/// Generate `n` channels' worth of planar fan points around `+Z` for the given
+/// angular density (count rounded up to a multiple of 4).
+pub fn fan_points(n: u32, density: f32) -> Vec<[f32; 3]> {
+    if n == 0u32 {
+        return []
+    }
+    let w = (1.0f32 / n.to_f32()) * std.f32.PI
+    let raw = if std.f32.is_finite(density) && density >= 0.0f32 {
+        wwise_dsp.clamp_f32(w * density + 1.01f32, 1.0f32, 4096.0f32, 4.0f32)
+    } else {
+        4.0f32
+    }
+    let cnt = raw.to_u32()
+    if (cnt & 3u32) != 0u32 {
+        cnt += 4u32 - (cnt & 3u32)
+    }
+    let step = w / cnt.to_f32()
+    let a = (cnt - 1u32).to_f32() * step
+    let v: Vec<[f32; 3]> = Vec.with_capacity(cnt.to_u64())
+    for _ in 0u32..cnt {
+        let (s, c) = std.f32.sin_cos(-a)
+        v.push([s, 0.0f32, c])
+        a -= step + step
+    }
+    v
+}
+
+priv fn fast_sin_recip(s: f32) -> f32 {
+    let a = s * std.f32.PI
+    let f = a * 1.273_239_5f32 - std.f32.abs(a) * a * 0.405_284_7f32
+    1.0f32 / ((std.f32.abs(f) * f - f) * 0.225f32 + f + 0.0001f32)
+}
+
+priv fn remap_wide(x: f32, y: f32, z: f32, s: f32) -> (f32, f32) {
+    let base = (1.0f32 - s) * 1.570_796_4f32
+    let zc = if z > -1.0f32 { z } else { -1.0f32 }
+    let r2 = y * y + x * x
+    let zz = if r2 - 0.0001f32 >= 0.0f32 {
+        zc
+    } else if zc >= 0.0f32 {
+        1.0f32
+    } else {
+        -1.0f32
+    }
+    let zz2 = zz * zz
+    let ang = ((zz2 * 0.719_088f32 - 0.35786f32) * zz2 + 1.085_865f32) * zz * s + base
+    let a2 = ang * ang
+    let sn = ((a2 * 0.008_332_16f32 - 0.166_666_55f32) * a2 + 1.0f32) * ang
+    let c2 = -sn * sn + 1.0f32
+    let cr = c2 * r2
+    let t = if cr > 0.0001f32 { cr } else { 0.0001f32 }
+    (c2 / std.f32.sqrt(t), sn)
+}
+
+priv fn focus_points(pts: [[f32; 3]], s: f32) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.with_capacity(pts.len())
+    if s > 0.5f32 {
+        for i in 0u64..pts.len() {
+            let p = pts[i]
+            let (f, sn) = remap_wide(p[0], p[1], p[2], s)
+            out.push([p[0] * f, p[1] * f, sn])
+        }
+    } else {
+        let k = fast_sin_recip(s)
+        for i in 0u64..pts.len() {
+            let p = pts[i]
+            let z0 = if p[2] > -0.999f32 { p[2] } else { -0.999f32 }
+            let z = z0 + k
+            let r = 1.0f32 / std.f32.sqrt((p[0] * p[0] + p[1] * p[1]) + z * z)
+            out.push([p[0] * r, p[1] * r, z * r])
+        }
+    }
+    out
+}
+
+priv fn rotate_per_channel(n: u64, pts: [[f32; 3]]) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.with_capacity(n * pts.len())
+    for c in 0u64..n {
+        let dir = CHANNEL_DIRS[n - 1u64][c]
+        let s = dir[0]
+        let yy = dir[1]
+        let cc = dir[2]
+        for i in 0u64..pts.len() {
+            let p = pts[i]
+            out.push([p[2] * s + p[0] * cc, p[1] + p[2] * yy, p[2] * cc + p[0] * -s])
+        }
+    }
+    out
+}
+
+priv fn spread_points(pts: [[f32; 3]], ray: Ray3d, spread: f32) -> Vec<[f32; 3]> {
+    let (r, b) = ray_bases(ray)
+    let out: Vec<[f32; 3]> = Vec.with_capacity(pts.len())
+    if spread > 0.5f32 {
+        for i in 0u64..pts.len() {
+            let q = xf(b, pts[i])
+            let (f, sn) = remap_wide(q[0], q[1], q[2], spread)
+            out.push(xf(r, [q[0] * f, q[1] * f, sn]))
+        }
+    } else {
+        let k = fast_sin_recip(spread)
+        for i in 0u64..pts.len() {
+            let q = xf(b, pts[i])
+            let z0 = if q[2] > -0.999f32 { q[2] } else { -0.999f32 }
+            let z = z0 + k
+            let rr = 1.0f32 / std.f32.sqrt(q[1] * q[1] + q[0] * q[0] + z * z)
+            out.push(xf(r, [q[0] * rr, q[1] * rr, z * rr]))
+        }
+    }
+    out
+}
+
+priv fn zero_matrix(rows: u64, cols: u64) -> Vec<Vec<f32>> {
+    let mx: Vec<Vec<f32>> = Vec.with_capacity(rows)
+    for _ in 0u64..rows {
+        mx.push(Vec.filled(cols, 0.0f32))
+    }
+    mx
+}
+
+/// Compute the 3D amplitude matrix `[in_channel][out_channel]` for one ray
+/// from a standard input to a standard planar output.
+pub fn matrix_3d(
+    setup: wwise_dsp.spatial.vbap.SpeakerSetup,
+    ray: Ray3d,
+    center: f32,
+    raw_spread: f32,
+    focus: f32,
+    in_cfg: Cfg,
+    out_cfg: Cfg,
+) -> Vec<Vec<f32>> {
+    let mx = zero_matrix(in_cfg.n.to_u64(), out_cfg.n.to_u64())
+    let in_mask = in_cfg.mask & PLANAR_IN
+    let n_in_raw = std.u32.popcount(in_mask)
+    let n_in = if n_in_raw < 7u32 { n_in_raw } else { 7u32 }
+    let active = in_mask & ray.mask
+    let n_act = std.u32.popcount(active) & 7u32
+    let out_pl = cfg_without(out_cfg, LFE)
+    if n_in == 0u32 || n_act == 0u32 || out_cfg.kind != 1u32 || !cfg_is_planar_std(out_pl) {
+        return mx
+    }
+    let spread = raw_spread
+    let pts: Vec<[f32; 3]> = []
+    let count: u64 = 1
+    if spread > 0.0f32 {
+        let base = fan_points(n_act, setup.density)
+        count = base.len()
+        let s = 1.0f32 - focus
+        if n_act == 1u32 {
+            spread *= s
+            pts = spread_points(base, ray, spread)
+        } else {
+            let rotated = if s < 1.0f32 {
+                let focused = focus_points(base, s)
+                rotate_per_channel(n_act.to_u64(), focused)
+            } else {
+                rotate_per_channel(n_act.to_u64(), base)
+            }
+            pts = spread_points(rotated, ray, spread)
+        }
+    } else {
+        let r = dir_rotation(ray.pos)
+        let dir = [r[6], r[7], r[8]]
+        pts = Vec.filled(n_act.to_u64(), dir)
+        count = 1u64
+    }
+    let n_out = out_pl.n.to_u64()
+    if n_out < 2u64 || n_out > 7u64 || count == 0u64 {
+        return mx
+    }
+    let pairs = setup.pairs(n_out)
+    let has_fc = (out_pl.mask & FC) != 0u32
+    let pairs_noc: Vec<[f32; 4]> = if has_fc && center < 1.0f32 {
+        setup.pairs(n_out - 1u64)
+    } else {
+        []
+    }
+    let scale = (1.0f32 / n_act.to_f32()) / count.to_f32()
+    let in_row = wwise_dsp.spatial.vbap.PAIR_TABLE[n_in.to_u64() - 1u64]
+    let out_table = wwise_dsp.spatial.vbap.PAIR_TABLE[n_out - 1u64]
+    let out_table_noc = wwise_dsp.spatial.vbap.PAIR_TABLE_NOC[n_out - 2u64]
+    let headphones = setup.rule == .Headphones && out_pl.mask == 3u32
+    let j: u64 = 0
+    for k in 0u64..n_in.to_u64() {
+        let ent = in_row[k]
+        if (ent & active & 0xffffu32) != 0u32 {
+            let row_idx = (ent >> 16u32).to_u64()
+            if row_idx < mx.len() {
+                for pi in 0u64..count {
+                    let p = pts[j * count + pi]
+                    if headphones {
+                        let x = p[0]
+                        let r0 = (x * 0.5f32 + 0.707_106_77f32) - x * 0.207_106_77f32 * x
+                        let r = r0 * r0
+                        mx[row_idx][0] += if 1.0f32 < r { 0.0f32 } else { 1.0f32 - r }
+                        mx[row_idx][1] += r
+                    } else if pairs_noc.is_empty() {
+                        wwise_dsp.spatial.vbap.vbap_accumulate(pairs, p, 1.0f32, out_table, mut mx[row_idx])
+                    } else {
+                        wwise_dsp.spatial.vbap.vbap_accumulate(pairs, p, center, out_table, mut mx[row_idx])
+                        wwise_dsp.spatial.vbap.vbap_accumulate(pairs_noc, p, 1.0f32 - center, out_table_noc, mut mx[row_idx])
+                    }
+                }
+                for oi in 0u64..mx[row_idx].len() {
+                    let v = mx[row_idx][oi] * scale
+                    mx[row_idx][oi] = if v > 0.0f32 { std.f32.sqrt(v) } else { 0.0f32 }
+                }
+            }
+            j += 1u64
+        }
+    }
+    mx
+}
+
+/// Compute one ray's matrix including height spread and blend with `m2d` when
+/// `pp.spat_mix < 1.0` (pass an empty slice when no 2D matrix is supplied).
+pub fn ray_matrix(
+    setup: wwise_dsp.spatial.vbap.SpeakerSetup,
+    ray: Ray3d,
+    pp: PanParams,
+    in_cfg: Cfg,
+    out_cfg: Cfg,
+    m2d: [Vec<f32>],
+) -> Vec<Vec<f32>> {
+    let spread = ray.spread
+    if pp.height_spread && out_cfg.kind == 1u32 {
+        let x = ray.pos[0]
+        let y = ray.pos[1]
+        let z = ray.pos[2]
+        if (out_cfg.mask & 0xff9c0u32) == 0u32 {
+            let y2 = y * y
+            let n2 = x * x + y2 + z * z
+            if n2 > 0.0f32 {
+                let r = y2 / n2
+                if r > spread {
+                    spread = r
+                }
+            }
+        } else if y < 0.0f32 {
+            let n2 = x * x + y * y + z * z
+            if n2 > 0.0f32 {
+                let v = (-1.0f32 / std.f32.sqrt(n2)) * y
+                let a = std.f32.abs(v)
+                let s = (((((a * 84.314_66f32 - 242.719_96f32) * a + 262.813_05f32) * a - 131.112_35f32) * a
+                    + 29.661_54f32) * a - 1.451_838_4f32) * a + 0.032_843_7f32
+                if v < 0.0f32 {
+                    s = -s
+                }
+                let ss = s * 0.318_309_87f32
+                if ss > spread {
+                    spread = ss
+                }
+            }
+        }
+    }
+    let mx = matrix_3d(setup, ray, pp.center, spread, ray.focus, in_cfg, out_cfg)
+    if pp.spat_mix < 1.0f32 && !m2d.is_empty() {
+        let a = pp.spat_mix
+        let b = 1.0f32 - a
+        let rows = wwise_dsp.min_u64(mx.len(), m2d.len())
+        for ri in 0u64..rows {
+            let cols = wwise_dsp.min_u64(mx[ri].len(), m2d[ri].len())
+            for ci in 0u64..cols {
+                mx[ri][ci] = m2d[ri][ci] * b + a * mx[ri][ci]
+            }
+        }
+    }
+    mx
+}
+
+/// Full positioning matrix for a single-ray emitter, including LFE-to-LFE
+/// passthrough. Pass an empty `m2d` slice when no 2D panner matrix is provided.
+pub fn positioning_matrix(
+    setup: wwise_dsp.spatial.vbap.SpeakerSetup,
+    ray: Ray3d,
+    pp: PanParams,
+    in_cfg: Cfg,
+    out_cfg: Cfg,
+    m2d: [Vec<f32>],
+) -> Vec<Vec<f32>> {
+    if pp.spat_mode == 0u8 {
+        if m2d.is_empty() {
+            return zero_matrix(in_cfg.n.to_u64(), out_cfg.n.to_u64())
+        }
+        let copy: Vec<Vec<f32>> = Vec.with_capacity(m2d.len())
+        for i in 0u64..m2d.len() {
+            copy.push(m2d[i].clone())
+        }
+        return copy
+    }
+    let r = ray
+    if pp.spat_mode == 1u8 {
+        r.front = [0.0f32, 0.0f32, 1.0f32]
+        r.top = [0.0f32, 1.0f32, 0.0f32]
+    }
+    let adj = if in_cfg.kind == 1u32 { Cfg.standard(in_cfg.mask & PLANAR_IN) } else { in_cfg }
+    let mx = if adj.n != 0u32 {
+        ray_matrix(setup, r, pp, in_cfg, out_cfg, m2d)
+    } else {
+        zero_matrix(in_cfg.n.to_u64(), out_cfg.n.to_u64())
+    }
+    if (in_cfg.mask & LFE) != 0u32 && (out_cfg.mask & LFE) != 0u32 && in_cfg.n > 0u32 && out_cfg.n > 0u32 {
+        mx[in_cfg.n.to_u64() - 1u64][out_cfg.n.to_u64() - 1u64] = 1.0f32
+    }
+    mx
+}

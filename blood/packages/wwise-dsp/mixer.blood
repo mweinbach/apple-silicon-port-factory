@@ -1,0 +1,146 @@
+/// Software mixer core with per-frame linear gain ramping using safe portable
+/// `std.simd.f32x4` vectorization (zero unsafe platform intrinsics).
+namespace wwise_dsp.mixer
+
+priv const EPS: f32 = 1.192_092_9e-7f32
+
+priv fn mul_add(x: f32, g: f32, acc: f32, fma: bool) -> f32 {
+    if fma { std.f32.fma(x, g, acc) } else { x * g + acc }
+}
+
+priv fn vmac(acc: simd<f32, 4>, x: simd<f32, 4>, g: simd<f32, 4>, fma: bool) -> simd<f32, 4> {
+    if fma {
+        std.simd.f32x4.fma(x, g, acc)
+    } else {
+        std.simd.f32x4.add(acc, std.simd.f32x4.mul(x, g))
+    }
+}
+
+/// Mix one input channel into one output channel with Wwise's 16-lane
+/// accumulated per-frame linear gain ramp from `start` to `target`.
+pub fn mix_channel(input: [f32], mut out: [f32], start: f32, target: f32, fma: bool) {
+    mix_channel_simd(input, mut out, start, target, fma)
+}
+
+/// Safe `std.simd.f32x4` implementation of `mix_channel`, bit-exact with
+/// `mix_channel_scalar`.
+pub fn mix_channel_simd(input: [f32], mut out: [f32], start: f32, target: f32, fma: bool) {
+    let frames = wwise_dsp.min_u64(input.len(), out.len())
+    if frames == 0u64 {
+        return
+    }
+    let inv = 1.0f32 / frames.to_f32()
+    let diff = target - start
+    if std.f32.abs(diff) > EPS {
+        let delta = diff * inv
+        let g: [f32; 16] = [0.0f32; 16]
+        for k in 0u64..16u64 {
+            g[k] = delta * (k.to_f32() + 1.0f32) + start
+        }
+        let g0 = std.simd.f32x4.from_array([g[0], g[1], g[2], g[3]])
+        let g1 = std.simd.f32x4.from_array([g[4], g[5], g[6], g[7]])
+        let g2 = std.simd.f32x4.from_array([g[8], g[9], g[10], g[11]])
+        let g3 = std.simd.f32x4.from_array([g[12], g[13], g[14], g[15]])
+        let vd16 = std.simd.f32x4.splat(delta * 16.0f32)
+        let full = frames & (std.u64.MAX ^ 15u64)
+        let n: u64 = 0
+        while n < full {
+            let x0 = std.simd.f32x4.load_slice(input, n)
+            let x1 = std.simd.f32x4.load_slice(input, n + 4u64)
+            let x2 = std.simd.f32x4.load_slice(input, n + 8u64)
+            let x3 = std.simd.f32x4.load_slice(input, n + 12u64)
+            let y0 = vmac(std.simd.f32x4.load_slice(out, n), x0, g0, fma)
+            let y1 = vmac(std.simd.f32x4.load_slice(out, n + 4u64), x1, g1, fma)
+            let y2 = vmac(std.simd.f32x4.load_slice(out, n + 8u64), x2, g2, fma)
+            let y3 = vmac(std.simd.f32x4.load_slice(out, n + 12u64), x3, g3, fma)
+            std.simd.f32x4.store_slice(y0, mut out, n)
+            std.simd.f32x4.store_slice(y1, mut out, n + 4u64)
+            std.simd.f32x4.store_slice(y2, mut out, n + 8u64)
+            std.simd.f32x4.store_slice(y3, mut out, n + 12u64)
+            g0 = std.simd.f32x4.add(g0, vd16)
+            g1 = std.simd.f32x4.add(g1, vd16)
+            g2 = std.simd.f32x4.add(g2, vd16)
+            g3 = std.simd.f32x4.add(g3, vd16)
+            n += 16u64
+        }
+        let vd4 = std.simd.f32x4.splat(delta * 4.0f32)
+        while n + 4u64 <= frames {
+            let x0 = std.simd.f32x4.load_slice(input, n)
+            let y0 = vmac(std.simd.f32x4.load_slice(out, n), x0, g0, fma)
+            std.simd.f32x4.store_slice(y0, mut out, n)
+            g0 = std.simd.f32x4.add(g0, vd4)
+            n += 4u64
+        }
+        if n < frames {
+            let tail = std.simd.f32x4.to_array(g0)
+            let rem = frames - n
+            for k in 0u64..rem {
+                out[n + k] = mul_add(input[n + k], tail[k], out[n + k], fma)
+            }
+        }
+    } else if std.f32.abs(start) > EPS {
+        let vg = std.simd.f32x4.splat(start)
+        let full = frames & (std.u64.MAX ^ 15u64)
+        let n: u64 = 0
+        while n < full {
+            let y0 = vmac(std.simd.f32x4.load_slice(out, n), std.simd.f32x4.load_slice(input, n), vg, fma)
+            let y1 = vmac(std.simd.f32x4.load_slice(out, n + 4u64), std.simd.f32x4.load_slice(input, n + 4u64), vg, fma)
+            let y2 = vmac(std.simd.f32x4.load_slice(out, n + 8u64), std.simd.f32x4.load_slice(input, n + 8u64), vg, fma)
+            let y3 = vmac(std.simd.f32x4.load_slice(out, n + 12u64), std.simd.f32x4.load_slice(input, n + 12u64), vg, fma)
+            std.simd.f32x4.store_slice(y0, mut out, n)
+            std.simd.f32x4.store_slice(y1, mut out, n + 4u64)
+            std.simd.f32x4.store_slice(y2, mut out, n + 8u64)
+            std.simd.f32x4.store_slice(y3, mut out, n + 12u64)
+            n += 16u64
+        }
+        while n + 4u64 <= frames {
+            let y0 = vmac(std.simd.f32x4.load_slice(out, n), std.simd.f32x4.load_slice(input, n), vg, fma)
+            std.simd.f32x4.store_slice(y0, mut out, n)
+            n += 4u64
+        }
+        while n < frames {
+            out[n] = mul_add(input[n], start, out[n], fma)
+            n += 1u64
+        }
+    }
+}
+
+/// Scalar reference implementation of `mix_channel`.
+pub fn mix_channel_scalar(input: [f32], mut out: [f32], start: f32, target: f32, fma: bool) {
+    let frames = wwise_dsp.min_u64(input.len(), out.len())
+    if frames == 0u64 {
+        return
+    }
+    let inv = 1.0f32 / frames.to_f32()
+    let diff = target - start
+    if std.f32.abs(diff) > EPS {
+        let delta = diff * inv
+        let g: [f32; 16] = [0.0f32; 16]
+        for k in 0u64..16u64 {
+            g[k] = delta * (k.to_f32() + 1.0f32) + start
+        }
+        let d16 = delta * 16.0f32
+        let d4 = delta * 4.0f32
+        let full = frames & (std.u64.MAX ^ 15u64)
+        let n: u64 = 0
+        while n < full {
+            for k in 0u64..16u64 {
+                out[n + k] = mul_add(input[n + k], g[k], out[n + k], fma)
+                g[k] += d16
+            }
+            n += 16u64
+        }
+        while n < frames {
+            let rem = wwise_dsp.min_u64(4u64, frames - n)
+            for k in 0u64..rem {
+                out[n + k] = mul_add(input[n + k], g[k], out[n + k], fma)
+                g[k] += d4
+            }
+            n += 4u64
+        }
+    } else if std.f32.abs(start) > EPS {
+        for n in 0u64..frames {
+            out[n] = mul_add(input[n], start, out[n], fma)
+        }
+    }
+}

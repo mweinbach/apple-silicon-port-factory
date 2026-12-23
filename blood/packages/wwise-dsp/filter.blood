@@ -1,0 +1,354 @@
+/// Per-connection 2nd-order Butterworth LPF / HPF filtering for Wwise mixing
+/// connections (voice-to-bus and bus-to-bus).
+namespace wwise_dsp.filter
+
+priv const SQRT_2_F32: f32 = 1.414_213_5f32
+
+/// Map a Wwise LPF value `v` in `[0, 100]` to a cutoff frequency in Hz for sample
+/// rate `rate`. An HPF passes `100.0 - v`.
+///
+/// `NaN` and negative values clamp to `0.0` (filter open); values above `100.0`
+/// clamp to `100.0`. Returns `0.0` when `rate == 0`. The output is clamped to
+/// `rate * 0.45`.
+pub fn cutoff(v: f32, rate: u32) -> f32 {
+    if rate == 0u32 {
+        return 0.0f32
+    }
+    let vc = wwise_dsp.clamp_f32(v, 0.0f32, 100.0f32, 0.0f32)
+    let f = if vc >= 30.0f32 {
+        let t = (100.0f32 - vc) * 1_042_939.94f32 + 1_065_353_216.0f32
+        let u = t.to_u32()
+        let m = std.f32.from_bits(std.u32.wrapping_add(u & 0x007f_ffffu32, 0x3f80_0000u32))
+        ((m * 0.325_189_77f32 + 0.020_805_772f32) * m + 0.653_043_45f32)
+            * std.f32.from_bits(u & 0xff80_0000u32)
+            * 16.797_443f32
+    } else {
+        (30.0f32 - vc) * 433.333_34f32 + 7000.0f32
+    }
+    let lim = rate.to_f32() * 0.45f32
+    if f <= lim { f } else { lim }
+}
+
+/// Biquad coefficients (`y = b0*x + b1*x1 + b2*x2 - a1*y1 - a2*y2`).
+@derive(Copy)
+pub struct Biquad {
+    pub b0: f32
+    pub b1: f32
+    pub b2: f32
+    pub a1: f32
+    pub a2: f32
+}
+
+/// Identity (passthrough) biquad coefficients.
+pub fn Biquad.bypass() -> Biquad {
+    Biquad { b0: 1.0f32, b1: 0.0f32, b2: 0.0f32, a1: 0.0f32, a2: 0.0f32 }
+}
+
+/// Zero (silence) biquad coefficients.
+pub fn Biquad.zero() -> Biquad {
+    Biquad { b0: 0.0f32, b1: 0.0f32, b2: 0.0f32, a1: 0.0f32, a2: 0.0f32 }
+}
+
+/// 2nd-order Butterworth low-pass filter (bilinear transform).
+///
+/// Returns `bypass()` when `rate == 0`, `fc` is `NaN`, or `fc >= rate * 0.499`,
+/// and `zero()` when `fc <= 0.0`.
+pub fn Biquad.lowpass(fc: f32, rate: u32) -> Biquad {
+    if rate == 0u32 || std.f32.is_nan(fc) {
+        return Biquad.bypass()
+    }
+    if fc <= 0.0f32 {
+        return Biquad.zero()
+    }
+    let fs = rate.to_f32()
+    if fc >= fs * 0.499f32 {
+        return Biquad.bypass()
+    }
+    let tv = std.f32.tan((fc / fs) * std.f32.PI)
+    if !(tv > 0.0f32) || !std.f32.is_finite(tv) {
+        return Biquad.bypass()
+    }
+    let k = 1.0f32 / tv
+    if !std.f32.is_finite(k) {
+        return Biquad.zero()
+    }
+    let k2 = k * k
+    let denom = k * SQRT_2_F32 + 1.0f32 + k2
+    if !(denom > 0.0f32) || !std.f32.is_finite(denom) {
+        return Biquad.zero()
+    }
+    let n = 1.0f32 / denom
+    Biquad {
+        b0: n
+        b1: n + n
+        b2: n
+        a1: ((1.0f32 - k2) + (1.0f32 - k2)) * n
+        a2: ((1.0f32 - k * SQRT_2_F32) + k2) * n
+    }
+}
+
+/// 2nd-order Butterworth high-pass filter (bilinear transform).
+///
+/// Returns `bypass()` when `rate == 0`, `fc` is `NaN`, or `fc <= 0.0`, and
+/// `zero()` when `fc >= rate * 0.499`.
+pub fn Biquad.highpass(fc: f32, rate: u32) -> Biquad {
+    if rate == 0u32 || std.f32.is_nan(fc) || fc <= 0.0f32 {
+        return Biquad.bypass()
+    }
+    let fs = rate.to_f32()
+    if fc >= fs * 0.499f32 {
+        return Biquad.zero()
+    }
+    let k = std.f32.tan((fc / fs) * std.f32.PI)
+    if !(k > 0.0f32) || !std.f32.is_finite(k) {
+        return Biquad.bypass()
+    }
+    let t = k * k + 1.0f32
+    let denom = t + k * SQRT_2_F32
+    if !(denom > 0.0f32) || !std.f32.is_finite(denom) {
+        return Biquad.zero()
+    }
+    let n = 1.0f32 / denom
+    Biquad {
+        b0: n
+        b1: n * -2.0f32
+        b2: n
+        a1: (1.0f32 - k * k) * n * -2.0f32
+        a2: (t - k * SQRT_2_F32) * n
+    }
+}
+
+/// Precomputed impulse-response vectors for the 4-sample-at-a-time block kernel.
+/// Intentionally non-`Copy` (116 bytes).
+priv struct Vectors {
+    xm2: [f32; 4]
+    xm1: [f32; 4]
+    b0: f32
+    x2: [f32; 4]
+    x1: [f32; 4]
+    x0: [f32; 4]
+    ym1: [f32; 4]
+    ym2: [f32; 4]
+}
+
+priv fn make_vectors(b: Biquad) -> Vectors {
+    let b0 = b.b0
+    let b1 = b.b1
+    let b2 = b.b2
+    let a1 = -b.a1
+    let a2 = -b.a2
+    let h1 = a1 * b0 + b1
+    let h2 = (h1 * a1 + b2) + a2 * b0
+    let h3 = (h2 * a1 + (a2 * a1) * b0) + a2 * b1
+    let g1 = a1 * b1 + b2
+    let g2 = g1 * a1 + a2 * b1
+    let g3 = (g2 + a2 * b1) * a1 + a2 * b2
+    let e1 = a1 * b2
+    let e2 = e1 * a1 + a2 * b2
+    let e3 = ((b2 + b2) * a2 + e1 * a1) * a1
+    let a1a1 = a1 * a1
+    let p1 = a1a1 + a2
+    let p2 = ((a2 + a2) + a1a1) * a1
+    let p3 = ((a2 * 3.0f32 + a1a1) * a1) * a1 + a2 * a2
+    let a2a1 = a2 * a1
+    let q2 = a2a1 * a1 + a2 * a2
+    let q3 = ((a2 + a2) * a2 + a2a1 * a1) * a1
+    Vectors {
+        xm2: [b2, e1, e2, e3]
+        xm1: [b1, g1, g2, g3]
+        b0
+        x2: [0.0f32, 0.0f32, 0.0f32, h1]
+        x1: [0.0f32, 0.0f32, h1, h2]
+        x0: [0.0f32, h1, h2, h3]
+        ym1: [a1, p1, p2, p3]
+        ym2: [a2, a2a1, q2, q3]
+    }
+}
+
+/// Filter `inp` into `out` (processing `min(inp.len(), out.len())` samples) with
+/// state `mem = [y[n-2], y[n-1], x[n-2], x[n-1]]`.
+///
+/// Full 4-sample chunks use the block-of-4 impulse-response kernel; any trailing
+/// `0..3` samples (`n % 4`) are processed with scalar Direct Form I updating `mem`.
+pub fn Biquad.process(b: Biquad, mut mem: [f32; 4], inp: [f32], mut out: [f32]) {
+    let v = make_vectors(b)
+    let ym2 = mem[0]
+    let ym1 = mem[1]
+    let xm2 = mem[2]
+    let xm1 = mem[3]
+    let n = wwise_dsp.min_u64(inp.len(), out.len())
+    let i: u64 = 0
+    while i + 4u64 <= n {
+        let x0 = inp[i]
+        let x1 = inp[i + 1u64]
+        let x2 = inp[i + 2u64]
+        let x3 = inp[i + 3u64]
+        let x = [x0, x1, x2, x3]
+        for l in 0u64..4u64 {
+            let acc = v.xm2[l] * xm2 + v.xm1[l] * xm1
+            acc += v.b0 * x[l]
+            acc += v.x2[l] * x2
+            acc += v.x1[l] * x1
+            acc += v.x0[l] * x0
+            acc += v.ym1[l] * ym1
+            acc += v.ym2[l] * ym2
+            out[i + l] = acc
+        }
+        ym2 = out[i + 2u64]
+        ym1 = out[i + 3u64]
+        xm2 = x2
+        xm1 = x3
+        i += 4u64
+    }
+    while i < n {
+        let xn = inp[i]
+        let yn = b.b0 * xn + b.b1 * xm1 + b.b2 * xm2 - b.a1 * ym1 - b.a2 * ym2
+        out[i] = yn
+        xm2 = xm1
+        xm1 = xn
+        ym2 = ym1
+        ym1 = yn
+        i += 1u64
+    }
+    mem[0] = ym2
+    mem[1] = ym1
+    mem[2] = xm2
+    mem[3] = xm1
+}
+
+/// Filter `buf` in place, bit-exact with `Biquad.process` for all lengths
+/// including trailing `0..3` samples (`n % 4`).
+pub fn Biquad.process_in_place(b: Biquad, mut mem: [f32; 4], mut buf: [f32]) {
+    let v = make_vectors(b)
+    let ym2 = mem[0]
+    let ym1 = mem[1]
+    let xm2 = mem[2]
+    let xm1 = mem[3]
+    let n = buf.len()
+    let i: u64 = 0
+    while i + 4u64 <= n {
+        let x0 = buf[i]
+        let x1 = buf[i + 1u64]
+        let x2 = buf[i + 2u64]
+        let x3 = buf[i + 3u64]
+        let x = [x0, x1, x2, x3]
+        for l in 0u64..4u64 {
+            let acc = v.xm2[l] * xm2 + v.xm1[l] * xm1
+            acc += v.b0 * x[l]
+            acc += v.x2[l] * x2
+            acc += v.x1[l] * x1
+            acc += v.x0[l] * x0
+            acc += v.ym1[l] * ym1
+            acc += v.ym2[l] * ym2
+            buf[i + l] = acc
+        }
+        ym2 = buf[i + 2u64]
+        ym1 = buf[i + 3u64]
+        xm2 = x2
+        xm1 = x3
+        i += 4u64
+    }
+    while i < n {
+        let xn = buf[i]
+        let yn = b.b0 * xn + b.b1 * xm1 + b.b2 * xm2 - b.a1 * ym1 - b.a2 * ym2
+        buf[i] = yn
+        xm2 = xm1
+        xm1 = xn
+        ym2 = ym1
+        ym1 = yn
+        i += 1u64
+    }
+    mem[0] = ym2
+    mem[1] = ym1
+    mem[2] = xm2
+    mem[3] = xm1
+}
+
+/// Per-channel LPF + HPF state for one mixing connection.
+pub struct ConnectionFilter {
+    pub lpf: Option<Biquad>
+    pub hpf: Option<Biquad>
+    pub lpf_mem: Vec<[f32; 4]>
+    pub hpf_mem: Vec<[f32; 4]>
+}
+
+/// Construct a connection filter with `lpf` and `hpf` values in `[0, 100]` (`0` = bypassed).
+pub fn ConnectionFilter.new(lpf: f32, hpf: f32, channels: u64, rate: u32) -> ConnectionFilter {
+    let lpf_bq: Option<Biquad> = if lpf > 0.0f32 {
+        .Some(Biquad.lowpass(cutoff(lpf, rate), rate))
+    } else {
+        .None
+    }
+    let hpf_bq: Option<Biquad> = if hpf > 0.0f32 {
+        .Some(Biquad.highpass(cutoff(100.0f32 - hpf, rate), rate))
+    } else {
+        .None
+    }
+    ConnectionFilter {
+        lpf: lpf_bq
+        hpf: hpf_bq
+        lpf_mem: Vec.filled(channels, [0.0f32; 4])
+        hpf_mem: Vec.filled(channels, [0.0f32; 4])
+    }
+}
+
+priv fn resize_mem(mut v: Vec<[f32; 4]>, channels: u64) {
+    if v.len() > channels {
+        v.truncate(channels)
+    } else if channels > v.len() {
+        v.reserve(channels - v.len())
+        while v.len() < channels {
+            v.push([0.0f32; 4])
+        }
+    }
+}
+
+priv fn zero_mem(mut v: Vec<[f32; 4]>) {
+    for slot in mut v {
+        slot = [0.0f32; 4]
+    }
+}
+
+/// Update LPF/HPF coefficients in place without resetting delay state for bands
+/// that remain active. Resets delay memory only for a band transitioning to bypassed.
+pub fn ConnectionFilter.set_params(mut f: ConnectionFilter, lpf: f32, hpf: f32, channels: u64, rate: u32) {
+    resize_mem(mut f.lpf_mem, channels)
+    resize_mem(mut f.hpf_mem, channels)
+    let next_lpf: Option<Biquad> = if lpf > 0.0f32 {
+        .Some(Biquad.lowpass(cutoff(lpf, rate), rate))
+    } else {
+        .None
+    }
+    if next_lpf.is_none() && f.lpf.is_some() {
+        zero_mem(mut f.lpf_mem)
+    }
+    f.lpf = next_lpf
+    let next_hpf: Option<Biquad> = if hpf > 0.0f32 {
+        .Some(Biquad.highpass(cutoff(100.0f32 - hpf, rate), rate))
+    } else {
+        .None
+    }
+    if next_hpf.is_none() && f.hpf.is_some() {
+        zero_mem(mut f.hpf_mem)
+    }
+    f.hpf = next_hpf
+}
+
+/// Return `true` if either the LPF or HPF band is currently enabled.
+pub fn ConnectionFilter.is_active(f: ConnectionFilter) -> bool {
+    f.lpf.is_some() || f.hpf.is_some()
+}
+
+/// Filter channel `ch` in place (LPF first, then HPF).
+pub fn ConnectionFilter.process(mut f: ConnectionFilter, ch: u64, mut buf: [f32]) {
+    if f.lpf is .Some(b) {
+        if ch < f.lpf_mem.len() {
+            b.process_in_place(mut f.lpf_mem[ch], mut buf)
+        }
+    }
+    if f.hpf is .Some(b) {
+        if ch < f.hpf_mem.len() {
+            b.process_in_place(mut f.hpf_mem[ch], mut buf)
+        }
+    }
+}

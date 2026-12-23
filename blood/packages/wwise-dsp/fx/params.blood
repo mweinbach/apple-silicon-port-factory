@@ -1,0 +1,1109 @@
+/// Wwise v145 FX plugin IDs (`AkPluginType_id`).
+namespace wwise_dsp.fx.plugin_id
+
+pub const Q_ANALYZER: u32 = 0x0000_0403u32
+pub const IZOTOPE_TRASH_DISTORTION: u32 = 0x0003_1033u32
+pub const IZOTOPE_TRASH_DELAY: u32 = 0x0004_1033u32
+pub const IZOTOPE_TRASH_DYNAMICS: u32 = 0x0005_1033u32
+pub const IZOTOPE_TRASH_FILTERS: u32 = 0x0006_1033u32
+pub const IZOTOPE_TRASH_BOX_MODELER: u32 = 0x0007_1033u32
+pub const IZOTOPE_TRASH_MULTIBAND: u32 = 0x0009_1033u32
+pub const PARAMETRIC_EQ: u32 = 0x0069_0003u32
+pub const DELAY: u32 = 0x006A_0003u32
+pub const COMPRESSOR: u32 = 0x006C_0003u32
+pub const EXPANDER: u32 = 0x006D_0003u32
+pub const PEAK_LIMITER: u32 = 0x006E_0003u32
+pub const MCDSP_FUTZBOX: u32 = 0x006E_1003u32
+pub const MATRIX_REVERB: u32 = 0x0073_0003u32
+pub const ROOM_VERB: u32 = 0x0076_0003u32
+pub const FLANGER: u32 = 0x007D_0003u32
+pub const GUITAR_DISTORTION: u32 = 0x007E_0003u32
+pub const CONVOLUTION_REVERB: u32 = 0x007F_0003u32
+pub const METER: u32 = 0x0081_0003u32
+pub const TIME_STRETCH: u32 = 0x0082_0003u32
+pub const TREMOLO: u32 = 0x0083_0003u32
+pub const STEREO_DELAY: u32 = 0x0087_0003u32
+pub const PITCH_SHIFTER: u32 = 0x0088_0003u32
+pub const HARMONIZER: u32 = 0x008A_0003u32
+pub const GAIN: u32 = 0x008B_0003u32
+pub const MASTERING_SUITE: u32 = 0x00BA_0003u32
+
+/// Wwise v145 FX parameter structs and binary parameter block parser.
+namespace wwise_dsp.fx
+
+/// Wwise Parametric EQ filter curve type.
+@derive(Copy, Eq, Show)
+pub enum EqFilterType {
+    LowPass
+    HighPass
+    BandPass
+    Notch
+    LowShelf
+    HighShelf
+    Peaking
+}
+
+/// Convert a wire `u32` filter-curve tag (`0..=6`) to `EqFilterType`.
+pub fn EqFilterType.from_u32(v: u32) -> EqFilterType {
+    match v {
+        0u32 => .LowPass
+        1u32 => .HighPass
+        2u32 => .BandPass
+        3u32 => .Notch
+        4u32 => .LowShelf
+        5u32 => .HighShelf
+        _ => .Peaking
+    }
+}
+
+/// Single parametric EQ band (20 bytes).
+@derive(Copy)
+pub struct EqBandParams {
+    pub filter_type: EqFilterType = .Peaking
+    pub gain_db: f32 = 0.0f32
+    pub freq_hz: f32 = 1000.0f32
+    pub q_factor: f32 = 1.0f32
+    pub on_off: bool = false
+}
+
+/// Default bypassed peaking EQ band at 1 kHz.
+pub fn EqBandParams.default() -> EqBandParams {
+    EqBandParams {}
+}
+
+@derive(Copy)
+pub struct GainParams {
+    pub fullband_gain_db: f32
+    pub lfe_gain_db: f32
+}
+
+@derive(Copy)
+pub struct ParametricEqParams {
+    pub bands: [EqBandParams; 3]
+    pub output_level_db: f32
+    pub process_lfe: bool
+}
+
+@derive(Copy)
+pub struct DelayParams {
+    pub delay_time_s: f32
+    pub feedback: f32
+    pub wet_dry_mix: f32
+    pub output_level_db: f32
+    pub feedback_enabled: bool
+    pub process_lfe: bool
+}
+
+@derive(Copy)
+pub struct StereoDelayChannelParams {
+    pub input_type: u32 = 0u32
+    pub delay_time_s: f32 = 0.0f32
+    pub feedback_db: f32 = -96.3f32
+    pub crossfeed_db: f32 = -96.3f32
+}
+
+@derive(Copy)
+pub struct StereoDelayParams {
+    pub channels: [StereoDelayChannelParams; 2]
+    pub filter_type: u32
+    pub filter_gain_db: f32
+    pub filter_freq_hz: f32
+    pub filter_q: f32
+    pub dry_level_db: f32
+    pub wet_level_db: f32
+    pub front_rear_balance: f32
+    pub enable_feedback: bool
+    pub enable_crossfeed: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum DynamicsKind {
+    Compressor
+    Expander
+    PeakLimiter
+}
+
+@derive(Copy)
+pub struct DynamicsParams {
+    pub kind: DynamicsKind
+    pub threshold_db: f32
+    pub ratio: f32
+    /// Attack time (s) for Compressor/Expander, or lookahead time (s) for PeakLimiter.
+    pub attack_or_lookahead_s: f32
+    pub release_s: f32
+    pub output_level_db: f32
+    pub process_lfe: bool
+    pub channel_link: bool
+}
+
+@derive(Copy)
+pub struct MeterParams {
+    pub attack_s: f32
+    pub release_s: f32
+    pub min_db: f32
+    pub max_db: f32
+    pub hold_s: f32
+    pub infinite_hold: bool
+    /// `0` = Peak, `1` = RMS.
+    pub mode: u8
+    pub scope: u8
+    pub apply_downstream_volume: bool
+    pub game_param_id: u32
+}
+
+@derive(Copy)
+pub struct TremoloParams {
+    pub mod_depth: f32
+    pub lfo_freq_hz: f32
+    pub lfo_waveform: u32
+    pub lfo_smooth: f32
+    pub lfo_pwm: f32
+    pub phase_offset_deg: f32
+    pub phase_mode: u32
+    pub phase_spread_deg: f32
+    pub output_level_db: f32
+    pub process_center: bool
+    pub process_lfe: bool
+}
+
+@derive(Copy)
+pub struct FlangerParams {
+    pub delay_time_ms: f32
+    pub dry_level: f32
+    pub ffwd_level: f32
+    pub fback_level: f32
+    pub mod_depth: f32
+    pub lfo_freq_hz: f32
+    pub lfo_waveform: u32
+    pub lfo_smooth: f32
+    pub lfo_pwm: f32
+    pub phase_offset_deg: f32
+    pub phase_mode: u32
+    pub phase_spread_deg: f32
+    pub output_level_db: f32
+    pub wet_dry_mix: f32
+    pub enable_lfo: bool
+    pub process_center: bool
+    pub process_lfe: bool
+}
+
+pub struct GuitarDistortionParams {
+    pub pre_eq: [EqBandParams; 3]
+    pub post_eq: [EqBandParams; 3]
+    /// `0` = Overdrive, `1` = Heavy, `2` = Fuzz, `3` = Clip.
+    pub distortion_type: u32
+    pub drive: f32
+    pub tone: f32
+    pub rectification: f32
+    pub output_level_db: f32
+    pub wet_dry_mix: f32
+}
+
+pub struct MatrixReverbParams {
+    pub reverb_time_s: f32
+    pub hf_ratio: f32
+    pub num_delays: u32
+    pub dry_level_db: f32
+    pub wet_level_db: f32
+    pub pre_delay_s: f32
+    pub process_lfe: bool
+    pub delay_lengths_mode: u32
+    pub custom_delay_lengths_ms: Vec<f32>
+}
+
+pub struct RoomVerbParams {
+    pub decay_time_s: f32
+    pub hf_damping: f32
+    pub diffusion: f32
+    pub stereo_width: f32
+    pub filter_bands: [EqBandParams; 3]
+    pub front_level_db: f32
+    pub rear_level_db: f32
+    pub center_level_db: f32
+    pub lfe_level_db: f32
+    pub dry_level_db: f32
+    pub er_level_db: f32
+    pub reverb_level_db: f32
+    pub enable_early_reflections: bool
+    pub er_pattern: u32
+    pub reverb_delay_ms: f32
+    pub room_size: f32
+    pub er_front_back_delay_ms: f32
+    pub density: f32
+    pub room_shape: f32
+    pub num_reverb_units: u32
+    pub enable_tone_controls: bool
+    pub filter_pos: [u32; 3]
+    pub input_center_level_db: f32
+    pub input_lfe_level_db: f32
+}
+
+@derive(Copy)
+pub struct PitchShifterParams {
+    pub input_type: u32
+    pub dry_level_db: f32
+    pub wet_level_db: f32
+    pub delay_time_ms: f32
+    pub process_lfe: bool
+    pub sync_dry: bool
+    pub pitch_cents: f32
+    pub filter_type: u32
+    pub filter_gain_db: f32
+    pub filter_freq_hz: f32
+    pub filter_q: f32
+}
+
+@derive(Copy)
+pub struct HarmonizerVoiceParams {
+    pub enable: bool = false
+    pub pitch_cents: f32 = 0.0f32
+    pub gain_db: f32 = 0.0f32
+    pub filter_type: u32 = 0u32
+    pub filter_gain_db: f32 = 0.0f32
+    pub filter_freq_hz: f32 = 1000.0f32
+    pub filter_q: f32 = 1.0f32
+}
+
+pub struct HarmonizerParams {
+    pub voices: [HarmonizerVoiceParams; 2]
+    pub input_type: u32
+    pub dry_level_db: f32
+    pub wet_level_db: f32
+    pub window_size: u32
+    pub process_lfe: bool
+    pub sync_dry: bool
+}
+
+@derive(Copy)
+pub struct TimeStretchParams {
+    pub window_size: u32
+    pub time_stretch: f32
+    pub time_stretch_random: f32
+    pub pitch_shift_cents: f32
+    pub pitch_shift_random: f32
+    pub output_gain_db: f32
+    pub quality: f32
+    pub stereo_proc: u16
+    pub enable: bool
+}
+
+@derive(Copy)
+pub struct ConvolutionReverbParams {
+    pub pre_delay_ms: f32
+    pub front_rear_delay_ms: f32
+    pub stereo_width: f32
+    pub input_center_level_db: f32
+    pub input_lfe_level_db: f32
+    pub input_stereo_width: f32
+    pub front_level_db: f32
+    pub rear_level_db: f32
+    pub center_level_db: f32
+    pub lfe_level_db: f32
+    pub dry_level_db: f32
+    pub wet_level_db: f32
+    pub algo_type: u32
+    /// `fThreshold` in dB (sparse spectral bin silence threshold; not an output gain multiplier).
+    pub threshold_db: f32
+    pub channel_config: u8
+}
+
+pub struct McDspFutzBoxParams {
+    pub filter_enable: bool
+    pub lpf_mode: u32
+    pub lpf_freq_hz: f32
+    pub lpf_q: f32
+    pub hpf_mode: u32
+    pub hpf_freq_hz: f32
+    pub hpf_q: f32
+    pub dist_enable: bool
+    pub dist_mode: u32
+    pub dist_amount: f32
+    pub dist_intensity: f32
+    pub dist_rectify: f32
+    pub eq_enable: bool
+    pub eq_mode: u32
+    pub eq_freq_hz: f32
+    pub eq_gain_db: f32
+    pub eq_q: f32
+    pub gate_enable: bool
+    pub gate_thresh_db: f32
+    pub gate_range_db: f32
+    pub gate_attack_ms: f32
+    pub gate_hold_ms: f32
+    pub gate_release_ms: f32
+    pub sim_enable: bool
+    pub sim_type: u32
+    pub sim_index: u32
+    pub sim_tuning: f32
+    pub input_gain_db: f32
+    pub output_gain_db: f32
+    pub balance_pct: f32
+}
+
+@derive(Copy)
+pub struct TrashDistortionStage {
+    pub input_gain_db: f32 = 0.0f32
+    pub overdrive: f32 = 5.0f32
+    pub trash: f32 = 0.5f32
+    pub mix_pct: f32 = 100.0f32
+    pub output_gain_db: f32 = 0.0f32
+    pub algo_type: u32 = 0u32
+}
+
+@derive(Copy)
+pub struct IzotopeTrashParams {
+    pub stages: [TrashDistortionStage; 2]
+    pub filter_freq_hz: f32
+    pub filter_q: f32
+}
+
+pub struct MasteringSuiteParams {
+    pub eq_enable: bool
+    pub comp_enable: bool
+    pub width_enable: bool
+    pub limiter_enable: bool
+    pub eq_bands: [EqBandParams; 6]
+    pub stereo_width: f32
+    pub comp_threshold_db: f32
+    pub comp_ratio: f32
+    pub comp_attack_s: f32
+    pub comp_release_s: f32
+    pub comp_makeup_db: f32
+    pub limiter_threshold_db: f32
+    pub limiter_release_s: f32
+    pub limiter_ceiling_db: f32
+    pub master_output_gain_db: f32
+}
+
+pub struct QAnalyzerParams {
+    pub labels: [str; 4]
+    pub enabled: [bool; 4]
+    pub thresholds_db: [f32; 4]
+    pub window_s: f32
+}
+
+/// Parsed parameter payload for a supported Wwise FX plugin (or `Passthrough`).
+pub enum FxParams {
+    Gain(GainParams)
+    ParametricEq(ParametricEqParams)
+    Delay(DelayParams)
+    StereoDelay(StereoDelayParams)
+    Dynamics(DynamicsParams)
+    Meter(MeterParams)
+    Tremolo(TremoloParams)
+    Flanger(FlangerParams)
+    GuitarDistortion(GuitarDistortionParams)
+    MatrixReverb(MatrixReverbParams)
+    RoomVerb(RoomVerbParams)
+    PitchShifter(PitchShifterParams)
+    Harmonizer(HarmonizerParams)
+    TimeStretch(TimeStretchParams)
+    ConvolutionReverb(ConvolutionReverbParams)
+    McDspFutzBox(McDspFutzBoxParams)
+    IzotopeTrash(IzotopeTrashParams)
+    MasteringSuite(MasteringSuiteParams)
+    QAnalyzer(QAnalyzerParams)
+    /// Unrecognized or pass-through FX plugin.
+    Passthrough { plugin_id: u32, raw_len: u64 }
+}
+
+priv fn rd_u8(mut r: port_bytes.Reader) -> u8 fails { wwise_dsp.DspError } {
+    try { r.u8()? } catch { err => fail wwise_dsp.map_bytes_error(err, r.pos(), r.len()) }
+}
+
+priv fn rd_bool(mut r: port_bytes.Reader) -> bool fails { wwise_dsp.DspError } {
+    rd_u8(mut r)? != 0u8
+}
+
+priv fn rd_u16(mut r: port_bytes.Reader) -> u16 fails { wwise_dsp.DspError } {
+    try { r.u16_le()? } catch { err => fail wwise_dsp.map_bytes_error(err, r.pos(), r.len()) }
+}
+
+priv fn rd_u32(mut r: port_bytes.Reader) -> u32 fails { wwise_dsp.DspError } {
+    try { r.u32_le()? } catch { err => fail wwise_dsp.map_bytes_error(err, r.pos(), r.len()) }
+}
+
+priv fn rd_f32(mut r: port_bytes.Reader) -> f32 fails { wwise_dsp.DspError } {
+    try { r.f32_le()? } catch { err => fail wwise_dsp.map_bytes_error(err, r.pos(), r.len()) }
+}
+
+priv fn rd_cstr(mut r: port_bytes.Reader) -> str fails { wwise_dsp.DspError } {
+    try { r.cstr_lossy()? } catch { err => fail wwise_dsp.map_bytes_error(err, r.pos(), r.len()) }
+}
+
+priv fn rd_eq_band(mut r: port_bytes.Reader) -> EqBandParams fails { wwise_dsp.DspError } {
+    let filter_type = EqFilterType.from_u32(rd_u32(mut r)?)
+    let gain_db = rd_f32(mut r)?
+    let freq_hz = rd_f32(mut r)?
+    let q_factor = rd_f32(mut r)?
+    let on_off = rd_bool(mut r)?
+    EqBandParams { filter_type, gain_db, freq_hz, q_factor, on_off }
+}
+
+priv fn map_room_curve(c: u32) -> EqFilterType {
+    match c {
+        0u32 => .LowShelf
+        1u32 => .Peaking
+        _ => .HighShelf
+    }
+}
+
+priv fn map_mastering_curve(c: u32) -> EqFilterType {
+    match c {
+        0u32 => .Peaking
+        1u32 => .LowShelf
+        2u32 => .HighShelf
+        3u32 => .LowPass
+        4u32 => .HighPass
+        _ => .Notch
+    }
+}
+
+/// Parse the binary parameter block of a Wwise v145 `FxCustom` or `FxShareSet`.
+pub fn parse_fx_params(pid: u32, bytes: [u8]) -> FxParams fails { wwise_dsp.DspError } {
+    let r = port_bytes.Reader.new(bytes)
+    match pid {
+        plugin_id.GAIN => {
+            let fullband_gain_db = rd_f32(mut r)?
+            let lfe_gain_db = rd_f32(mut r)?
+            .Gain(GainParams { fullband_gain_db, lfe_gain_db })
+        }
+        plugin_id.PARAMETRIC_EQ => {
+            let b0 = rd_eq_band(mut r)?
+            let b1 = rd_eq_band(mut r)?
+            let b2 = rd_eq_band(mut r)?
+            let output_level_db = rd_f32(mut r)?
+            let process_lfe = rd_bool(mut r)?
+            .ParametricEq(ParametricEqParams { bands: [b0, b1, b2], output_level_db, process_lfe })
+        }
+        plugin_id.DELAY => {
+            let delay_time_s = rd_f32(mut r)?
+            let feedback = rd_f32(mut r)?
+            let wet_dry_mix = rd_f32(mut r)?
+            let output_level_db = rd_f32(mut r)?
+            let feedback_enabled = rd_bool(mut r)?
+            let process_lfe = rd_bool(mut r)?
+            .Delay(DelayParams {
+                delay_time_s
+                feedback
+                wet_dry_mix
+                output_level_db
+                feedback_enabled
+                process_lfe
+            })
+        }
+        plugin_id.STEREO_DELAY => {
+            let channels = [StereoDelayChannelParams {}, StereoDelayChannelParams {}]
+            for i in 0u64..2u64 {
+                let input_type = rd_u32(mut r)?
+                let delay_time_s = rd_f32(mut r)?
+                let feedback_db = rd_f32(mut r)?
+                let crossfeed_db = rd_f32(mut r)?
+                channels[i] = StereoDelayChannelParams { input_type, delay_time_s, feedback_db, crossfeed_db }
+            }
+            let filter_type = rd_u32(mut r)?
+            let filter_gain_db = rd_f32(mut r)?
+            let filter_freq_hz = rd_f32(mut r)?
+            let filter_q = rd_f32(mut r)?
+            let dry_level_db = rd_f32(mut r)?
+            let wet_level_db = rd_f32(mut r)?
+            let front_rear_balance = rd_f32(mut r)?
+            let enable_feedback = rd_bool(mut r)?
+            let enable_crossfeed = rd_bool(mut r)?
+            .StereoDelay(StereoDelayParams {
+                channels
+                filter_type
+                filter_gain_db
+                filter_freq_hz
+                filter_q
+                dry_level_db
+                wet_level_db
+                front_rear_balance
+                enable_feedback
+                enable_crossfeed
+            })
+        }
+        plugin_id.COMPRESSOR | plugin_id.EXPANDER | plugin_id.PEAK_LIMITER => {
+            let kind: DynamicsKind = match pid {
+                plugin_id.COMPRESSOR => .Compressor
+                plugin_id.EXPANDER => .Expander
+                _ => .PeakLimiter
+            }
+            let threshold_db = rd_f32(mut r)?
+            let ratio = rd_f32(mut r)?
+            let attack_or_lookahead_s = rd_f32(mut r)?
+            let release_s = rd_f32(mut r)?
+            let output_level_db = rd_f32(mut r)?
+            let process_lfe = rd_bool(mut r)?
+            let channel_link = rd_bool(mut r)?
+            .Dynamics(DynamicsParams {
+                kind
+                threshold_db
+                ratio
+                attack_or_lookahead_s
+                release_s
+                output_level_db
+                process_lfe
+                channel_link
+            })
+        }
+        plugin_id.METER => {
+            let attack_s = rd_f32(mut r)?
+            let release_s = rd_f32(mut r)?
+            let min_db = rd_f32(mut r)?
+            let max_db = rd_f32(mut r)?
+            let hold_s = rd_f32(mut r)?
+            let infinite_hold = rd_bool(mut r)?
+            let mode = rd_u8(mut r)?
+            let scope = rd_u8(mut r)?
+            let apply_downstream_volume = rd_bool(mut r)?
+            let game_param_id = rd_u32(mut r)?
+            .Meter(MeterParams {
+                attack_s
+                release_s
+                min_db
+                max_db
+                hold_s
+                infinite_hold
+                mode
+                scope
+                apply_downstream_volume
+                game_param_id
+            })
+        }
+        plugin_id.TREMOLO => {
+            let mod_depth = rd_f32(mut r)?
+            let lfo_freq_hz = rd_f32(mut r)?
+            let lfo_waveform = rd_u32(mut r)?
+            let lfo_smooth = rd_f32(mut r)?
+            let lfo_pwm = rd_f32(mut r)?
+            let phase_offset_deg = rd_f32(mut r)?
+            let phase_mode = rd_u32(mut r)?
+            let phase_spread_deg = rd_f32(mut r)?
+            let output_level_db = rd_f32(mut r)?
+            let process_center = rd_bool(mut r)?
+            let process_lfe = rd_bool(mut r)?
+            .Tremolo(TremoloParams {
+                mod_depth
+                lfo_freq_hz
+                lfo_waveform
+                lfo_smooth
+                lfo_pwm
+                phase_offset_deg
+                phase_mode
+                phase_spread_deg
+                output_level_db
+                process_center
+                process_lfe
+            })
+        }
+        plugin_id.FLANGER => {
+            let delay_time_ms = rd_f32(mut r)?
+            let dry_level = rd_f32(mut r)?
+            let ffwd_level = rd_f32(mut r)?
+            let fback_level = rd_f32(mut r)?
+            let mod_depth = rd_f32(mut r)?
+            let lfo_freq_hz = rd_f32(mut r)?
+            let lfo_waveform = rd_u32(mut r)?
+            let lfo_smooth = rd_f32(mut r)?
+            let lfo_pwm = rd_f32(mut r)?
+            let phase_offset_deg = rd_f32(mut r)?
+            let phase_mode = rd_u32(mut r)?
+            let phase_spread_deg = rd_f32(mut r)?
+            let output_level_db = rd_f32(mut r)?
+            let wet_dry_mix = rd_f32(mut r)?
+            let enable_lfo = rd_bool(mut r)?
+            let process_center = rd_bool(mut r)?
+            let process_lfe = rd_bool(mut r)?
+            .Flanger(FlangerParams {
+                delay_time_ms
+                dry_level
+                ffwd_level
+                fback_level
+                mod_depth
+                lfo_freq_hz
+                lfo_waveform
+                lfo_smooth
+                lfo_pwm
+                phase_offset_deg
+                phase_mode
+                phase_spread_deg
+                output_level_db
+                wet_dry_mix
+                enable_lfo
+                process_center
+                process_lfe
+            })
+        }
+        plugin_id.GUITAR_DISTORTION => {
+            let pre0 = rd_eq_band(mut r)?
+            let pre1 = rd_eq_band(mut r)?
+            let pre2 = rd_eq_band(mut r)?
+            let post0 = rd_eq_band(mut r)?
+            let post1 = rd_eq_band(mut r)?
+            let post2 = rd_eq_band(mut r)?
+            let distortion_type = rd_u32(mut r)?
+            let drive = rd_f32(mut r)?
+            let tone = rd_f32(mut r)?
+            let rectification = rd_f32(mut r)?
+            let output_level_db = rd_f32(mut r)?
+            let wet_dry_mix = rd_f32(mut r)?
+            .GuitarDistortion(GuitarDistortionParams {
+                pre_eq: [pre0, pre1, pre2]
+                post_eq: [post0, post1, post2]
+                distortion_type
+                drive
+                tone
+                rectification
+                output_level_db
+                wet_dry_mix
+            })
+        }
+        plugin_id.MATRIX_REVERB => {
+            let reverb_time_s = rd_f32(mut r)?
+            let hf_ratio = rd_f32(mut r)?
+            let num_delays = rd_u32(mut r)?
+            let dry_level_db = rd_f32(mut r)?
+            let wet_level_db = rd_f32(mut r)?
+            let pre_delay_s = rd_f32(mut r)?
+            let process_lfe = rd_bool(mut r)?
+            let delay_lengths_mode = rd_u32(mut r)?
+            let custom_delay_lengths_ms: Vec<f32> = []
+            if delay_lengths_mode == 1u32 {
+                let count = wwise_dsp.min_u64(num_delays.to_u64(), 32u64)
+                for _ in 0u64..count {
+                    custom_delay_lengths_ms.push(rd_f32(mut r)?)
+                }
+            }
+            .MatrixReverb(MatrixReverbParams {
+                reverb_time_s
+                hf_ratio
+                num_delays
+                dry_level_db
+                wet_level_db
+                pre_delay_s
+                process_lfe
+                delay_lengths_mode
+                custom_delay_lengths_ms
+            })
+        }
+        plugin_id.ROOM_VERB => {
+            let decay_time_s = rd_f32(mut r)?
+            let hf_damping = rd_f32(mut r)?
+            let diffusion = rd_f32(mut r)?
+            let stereo_width = rd_f32(mut r)?
+            let f1_gain = rd_f32(mut r)?
+            let f1_freq = rd_f32(mut r)?
+            let f1_q = rd_f32(mut r)?
+            let f2_gain = rd_f32(mut r)?
+            let f2_freq = rd_f32(mut r)?
+            let f2_q = rd_f32(mut r)?
+            let f3_gain = rd_f32(mut r)?
+            let f3_freq = rd_f32(mut r)?
+            let f3_q = rd_f32(mut r)?
+            let front_level_db = rd_f32(mut r)?
+            let rear_level_db = rd_f32(mut r)?
+            let center_level_db = rd_f32(mut r)?
+            let lfe_level_db = rd_f32(mut r)?
+            let dry_level_db = rd_f32(mut r)?
+            let er_level_db = rd_f32(mut r)?
+            let reverb_level_db = rd_f32(mut r)?
+            let enable_early_reflections = rd_bool(mut r)?
+            let er_pattern = rd_u32(mut r)?
+            let reverb_delay_ms = rd_f32(mut r)?
+            let room_size = rd_f32(mut r)?
+            let er_front_back_delay_ms = rd_f32(mut r)?
+            let density = rd_f32(mut r)?
+            let room_shape = rd_f32(mut r)?
+            let num_reverb_units = rd_u32(mut r)?
+            let enable_tone_controls = rd_bool(mut r)?
+            let f1_pos = rd_u32(mut r)?
+            let f1_curve = rd_u32(mut r)?
+            let f2_pos = rd_u32(mut r)?
+            let f2_curve = rd_u32(mut r)?
+            let f3_pos = rd_u32(mut r)?
+            let f3_curve = rd_u32(mut r)?
+            let input_center_level_db = rd_f32(mut r)?
+            let input_lfe_level_db = rd_f32(mut r)?
+            // Remaining 44 bytes (when present) hold 11 AlgorithmTunings floats.
+            let filter_bands = [
+                EqBandParams {
+                    filter_type: map_room_curve(f1_curve)
+                    gain_db: f1_gain
+                    freq_hz: f1_freq
+                    q_factor: f1_q
+                    on_off: enable_tone_controls && f1_pos != 0u32
+                },
+                EqBandParams {
+                    filter_type: map_room_curve(f2_curve)
+                    gain_db: f2_gain
+                    freq_hz: f2_freq
+                    q_factor: f2_q
+                    on_off: enable_tone_controls && f2_pos != 0u32
+                },
+                EqBandParams {
+                    filter_type: map_room_curve(f3_curve)
+                    gain_db: f3_gain
+                    freq_hz: f3_freq
+                    q_factor: f3_q
+                    on_off: enable_tone_controls && f3_pos != 0u32
+                },
+            ]
+            .RoomVerb(RoomVerbParams {
+                decay_time_s
+                hf_damping
+                diffusion
+                stereo_width
+                filter_bands
+                front_level_db
+                rear_level_db
+                center_level_db
+                lfe_level_db
+                dry_level_db
+                er_level_db
+                reverb_level_db
+                enable_early_reflections
+                er_pattern
+                reverb_delay_ms
+                room_size
+                er_front_back_delay_ms
+                density
+                room_shape
+                num_reverb_units
+                enable_tone_controls
+                filter_pos: [f1_pos, f2_pos, f3_pos]
+                input_center_level_db
+                input_lfe_level_db
+            })
+        }
+        plugin_id.PITCH_SHIFTER => {
+            let input_type = rd_u32(mut r)?
+            let dry_level_db = rd_f32(mut r)?
+            let wet_level_db = rd_f32(mut r)?
+            let delay_time_ms = rd_f32(mut r)?
+            let process_lfe = rd_bool(mut r)?
+            let sync_dry = rd_bool(mut r)?
+            let pitch_cents = rd_f32(mut r)?
+            let filter_type = rd_u32(mut r)?
+            let filter_gain_db = rd_f32(mut r)?
+            let filter_freq_hz = rd_f32(mut r)?
+            let filter_q = rd_f32(mut r)?
+            .PitchShifter(PitchShifterParams {
+                input_type
+                dry_level_db
+                wet_level_db
+                delay_time_ms
+                process_lfe
+                sync_dry
+                pitch_cents
+                filter_type
+                filter_gain_db
+                filter_freq_hz
+                filter_q
+            })
+        }
+        plugin_id.HARMONIZER => {
+            let voices = [HarmonizerVoiceParams {}, HarmonizerVoiceParams {}]
+            for i in 0u64..2u64 {
+                let enable = rd_bool(mut r)?
+                let pitch_cents = rd_f32(mut r)?
+                let gain_db = rd_f32(mut r)?
+                let filter_type = rd_u32(mut r)?
+                let filter_gain_db = rd_f32(mut r)?
+                let filter_freq_hz = rd_f32(mut r)?
+                let filter_q = rd_f32(mut r)?
+                voices[i] = HarmonizerVoiceParams {
+                    enable
+                    pitch_cents
+                    gain_db
+                    filter_type
+                    filter_gain_db
+                    filter_freq_hz
+                    filter_q
+                }
+            }
+            let input_type = rd_u32(mut r)?
+            let dry_level_db = rd_f32(mut r)?
+            let wet_level_db = rd_f32(mut r)?
+            let window_size = rd_u32(mut r)?
+            let process_lfe = rd_bool(mut r)?
+            let sync_dry = rd_bool(mut r)?
+            .Harmonizer(HarmonizerParams {
+                voices
+                input_type
+                dry_level_db
+                wet_level_db
+                window_size
+                process_lfe
+                sync_dry
+            })
+        }
+        plugin_id.TIME_STRETCH => {
+            let window_size = rd_u32(mut r)?
+            let time_stretch = rd_f32(mut r)?
+            let time_stretch_random = rd_f32(mut r)?
+            let pitch_shift_cents = rd_f32(mut r)?
+            let pitch_shift_random = rd_f32(mut r)?
+            let output_gain_db = rd_f32(mut r)?
+            let quality = rd_f32(mut r)?
+            let stereo_proc = rd_u16(mut r)?
+            let enable = rd_u16(mut r)? == 1u16
+            .TimeStretch(TimeStretchParams {
+                window_size
+                time_stretch
+                time_stretch_random
+                pitch_shift_cents
+                pitch_shift_random
+                output_gain_db
+                quality
+                stereo_proc
+                enable
+            })
+        }
+        plugin_id.CONVOLUTION_REVERB => {
+            let pre_delay_ms = rd_f32(mut r)?
+            let front_rear_delay_ms = rd_f32(mut r)?
+            let stereo_width = rd_f32(mut r)?
+            let input_center_level_db = rd_f32(mut r)?
+            let input_lfe_level_db = rd_f32(mut r)?
+            let input_stereo_width = if bytes.len() >= 0x34u64 { rd_f32(mut r)? } else { 180.0f32 }
+            let front_level_db = rd_f32(mut r)?
+            let rear_level_db = rd_f32(mut r)?
+            let center_level_db = rd_f32(mut r)?
+            let lfe_level_db = rd_f32(mut r)?
+            let dry_level_db = rd_f32(mut r)?
+            let wet_level_db = rd_f32(mut r)?
+            let algo_type = rd_u32(mut r)?
+            let threshold_db = if bytes.len() >= 0x38u64 { rd_f32(mut r)? } else { -96.3f32 }
+            let channel_config = if bytes.len() >= 0x39u64 { rd_u8(mut r)? } else { 2u8 }
+            .ConvolutionReverb(ConvolutionReverbParams {
+                pre_delay_ms
+                front_rear_delay_ms
+                stereo_width
+                input_center_level_db
+                input_lfe_level_db
+                input_stereo_width
+                front_level_db
+                rear_level_db
+                center_level_db
+                lfe_level_db
+                dry_level_db
+                wet_level_db
+                algo_type
+                threshold_db
+                channel_config
+            })
+        }
+        plugin_id.MCDSP_FUTZBOX => {
+            let filter_enable = rd_bool(mut r)?
+            let lpf_mode = rd_u32(mut r)?
+            let lpf_freq_hz = rd_f32(mut r)?
+            let lpf_q = rd_f32(mut r)?
+            let hpf_mode = rd_u32(mut r)?
+            let hpf_freq_hz = rd_f32(mut r)?
+            let hpf_q = rd_f32(mut r)?
+
+            let dist_enable = rd_bool(mut r)?
+            let dist_mode = rd_u32(mut r)?
+            let dist_amount = rd_f32(mut r)?
+            let dist_intensity = rd_f32(mut r)?
+            let dist_rectify = rd_f32(mut r)?
+
+            let eq_enable = rd_bool(mut r)?
+            let eq_mode = rd_u32(mut r)?
+            let eq_freq_hz = rd_f32(mut r)?
+            let eq_gain_db = rd_f32(mut r)?
+            let eq_q = rd_f32(mut r)?
+
+            // Noise generator block (34 bytes: 1 bool + 6 f32 + 1 bool + 2 f32).
+            let _ = rd_bool(mut r)?
+            for _ in 0u64..6u64 { let _ = rd_f32(mut r)? }
+            let _ = rd_bool(mut r)?
+            let _ = rd_f32(mut r)?
+            let _ = rd_f32(mut r)?
+
+            let gate_enable = rd_bool(mut r)?
+            let gate_thresh_db = rd_f32(mut r)?
+            let gate_range_db = rd_f32(mut r)?
+            let gate_attack_ms = rd_f32(mut r)?
+            let gate_hold_ms = rd_f32(mut r)?
+            let gate_release_ms = rd_f32(mut r)?
+
+            let sim_enable = rd_bool(mut r)?
+            let sim_type = rd_u32(mut r)?
+            let sim_index = rd_u32(mut r)?
+            let sim_tuning = rd_f32(mut r)?
+
+            let input_gain_db = rd_f32(mut r)?
+            let output_gain_db = rd_f32(mut r)?
+            let balance_pct = rd_f32(mut r)?
+
+            .McDspFutzBox(McDspFutzBoxParams {
+                filter_enable
+                lpf_mode
+                lpf_freq_hz
+                lpf_q
+                hpf_mode
+                hpf_freq_hz
+                hpf_q
+                dist_enable
+                dist_mode
+                dist_amount
+                dist_intensity
+                dist_rectify
+                eq_enable
+                eq_mode
+                eq_freq_hz
+                eq_gain_db
+                eq_q
+                gate_enable
+                gate_thresh_db
+                gate_range_db
+                gate_attack_ms
+                gate_hold_ms
+                gate_release_ms
+                sim_enable
+                sim_type
+                sim_index
+                sim_tuning
+                input_gain_db
+                output_gain_db
+                balance_pct
+            })
+        }
+        plugin_id.IZOTOPE_TRASH_DISTORTION => {
+            let stages = [TrashDistortionStage {}, TrashDistortionStage {}]
+            for i in 0u64..2u64 {
+                let input_gain_db = rd_f32(mut r)?
+                let overdrive = rd_f32(mut r)?
+                let trash = rd_f32(mut r)?
+                let mix_pct = rd_f32(mut r)?
+                let output_gain_db = rd_f32(mut r)?
+                let algo_type = rd_u32(mut r)?
+                stages[i] = TrashDistortionStage {
+                    input_gain_db
+                    overdrive
+                    trash
+                    mix_pct
+                    output_gain_db
+                    algo_type
+                }
+            }
+            .IzotopeTrash(IzotopeTrashParams {
+                stages
+                filter_freq_hz: 8000.0f32
+                filter_q: 0.707f32
+            })
+        }
+        plugin_id.IZOTOPE_TRASH_MULTIBAND
+        | plugin_id.IZOTOPE_TRASH_BOX_MODELER
+        | plugin_id.IZOTOPE_TRASH_DELAY
+        | plugin_id.IZOTOPE_TRASH_DYNAMICS
+        | plugin_id.IZOTOPE_TRASH_FILTERS => {
+            let def = TrashDistortionStage { overdrive: 4.0f32, trash: 0.4f32 }
+            let stages = [def, def]
+            if bytes.len() >= 24u64 {
+                stages[0] = TrashDistortionStage {
+                    input_gain_db: wwise_dsp.clamp_f32(rd_f32(mut r)?, -24.0f32, 24.0f32, 0.0f32)
+                    overdrive: wwise_dsp.clamp_f32(rd_f32(mut r)?, 0.0f32, 20.0f32, 4.0f32)
+                    trash: wwise_dsp.clamp_f32(rd_f32(mut r)?, 0.0f32, 1.0f32, 0.4f32)
+                    mix_pct: wwise_dsp.clamp_f32(rd_f32(mut r)?, 0.0f32, 100.0f32, 100.0f32)
+                    output_gain_db: wwise_dsp.clamp_f32(rd_f32(mut r)?, -24.0f32, 24.0f32, 0.0f32)
+                    algo_type: rd_u32(mut r)?
+                }
+            }
+            .IzotopeTrash(IzotopeTrashParams {
+                stages
+                filter_freq_hz: 6000.0f32
+                filter_q: 0.707f32
+            })
+        }
+        plugin_id.MASTERING_SUITE => {
+            let eq_enable = rd_bool(mut r)?
+            let comp_enable = rd_bool(mut r)?
+            let width_enable = rd_bool(mut r)?
+            let limiter_enable = rd_bool(mut r)?
+            let _ = rd_u32(mut r)?
+            let band_on = [false; 6]
+            for i in 0u64..6u64 {
+                band_on[i] = rd_bool(mut r)?
+            }
+            let eq_bands = [EqBandParams.default(); 6]
+            for i in 0u64..6u64 {
+                let ftype = rd_u32(mut r)?
+                let freq_hz = rd_f32(mut r)?
+                let q_raw = rd_f32(mut r)?
+                let gain_db = rd_f32(mut r)?
+                eq_bands[i] = EqBandParams {
+                    filter_type: map_mastering_curve(ftype)
+                    gain_db
+                    freq_hz
+                    q_factor: if q_raw > 0.1f32 { q_raw } else { 0.1f32 }
+                    on_off: eq_enable && band_on[i]
+                }
+            }
+            let stereo_width = rd_f32(mut r)?
+            let _ = rd_f32(mut r)?
+            let _ = rd_f32(mut r)?
+            let _ = rd_bool(mut r)?
+            for _ in 0u64..4u64 { let _ = rd_bool(mut r)? }
+            for _ in 0u64..3u64 { let _ = rd_f32(mut r)? }
+            let comp_threshold_db = rd_f32(mut r)?
+            let comp_ratio_raw = rd_f32(mut r)?
+            let comp_ratio = if comp_ratio_raw > 1.0f32 { comp_ratio_raw } else { 1.0f32 }
+            let comp_att_raw = rd_f32(mut r)? * 0.001f32
+            let comp_attack_s = if comp_att_raw > 0.0001f32 { comp_att_raw } else { 0.0001f32 }
+            let comp_rel_raw = rd_f32(mut r)? * 0.001f32
+            let comp_release_s = if comp_rel_raw > 0.001f32 { comp_rel_raw } else { 0.001f32 }
+            let _ = rd_f32(mut r)?
+            let comp_makeup_db = rd_f32(mut r)?
+            for _ in 0u64..30u64 { let _ = rd_f32(mut r)? }
+            let limiter_threshold_db = rd_f32(mut r)?
+            let _ = rd_f32(mut r)?
+            let lim_rel_raw = rd_f32(mut r)? * 0.001f32
+            let limiter_release_s = if lim_rel_raw > 0.001f32 { lim_rel_raw } else { 0.001f32 }
+            let limiter_ceiling_db = rd_f32(mut r)?
+            let master_output_gain_db = rd_f32(mut r)?
+            let _ = rd_bool(mut r)?
+            .MasteringSuite(MasteringSuiteParams {
+                eq_enable
+                comp_enable
+                width_enable
+                limiter_enable
+                eq_bands
+                stereo_width
+                comp_threshold_db
+                comp_ratio
+                comp_attack_s
+                comp_release_s
+                comp_makeup_db
+                limiter_threshold_db
+                limiter_release_s
+                limiter_ceiling_db
+                master_output_gain_db
+            })
+        }
+        plugin_id.Q_ANALYZER => {
+            let l0 = rd_cstr(mut r)?
+            let l1 = rd_cstr(mut r)?
+            let l2 = rd_cstr(mut r)?
+            let l3 = rd_cstr(mut r)?
+            let e0 = rd_bool(mut r)?
+            let e1 = rd_bool(mut r)?
+            let e2 = rd_bool(mut r)?
+            let e3 = rd_bool(mut r)?
+            let t0 = rd_f32(mut r)?
+            let t1 = rd_f32(mut r)?
+            let t2 = rd_f32(mut r)?
+            let t3 = rd_f32(mut r)?
+            let window_s = rd_f32(mut r)?
+            .QAnalyzer(QAnalyzerParams {
+                labels: [l0, l1, l2, l3]
+                enabled: [e0, e1, e2, e3]
+                thresholds_db: [t0, t1, t2, t3]
+                window_s
+            })
+        }
+        _ => .Passthrough { plugin_id: pid, raw_len: bytes.len() }
+    }
+}

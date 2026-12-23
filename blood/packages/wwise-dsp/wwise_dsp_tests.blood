@@ -1,0 +1,447 @@
+namespace wwise_dsp_tests
+
+priv fn approx(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= tol
+}
+
+priv fn approx64(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.is_finite(a) && std.f64.is_finite(b) && std.f64.abs(a - b) <= tol
+}
+
+// --- math ---
+
+test "fast db_to_lin matches exact pow across audible range" {
+    let i: i32 = -960
+    while i <= 240i32 {
+        let db = i.to_f32() * 0.1f32
+        let a = wwise_dsp.math.db_to_lin(db)
+        let b = wwise_dsp.math.db_to_lin_exact(db)
+        assert std.f32.abs((a - b) / b) < 3e-3f32
+        i += 1i32
+    }
+    assert wwise_dsp.math.db_to_lin(-800.0f32) == 0.0f32
+}
+
+test "fast db_to_lin unity matches Wwise polynomial" {
+    let v = wwise_dsp.math.db_to_lin(0.0f32)
+    let want = (0.325_189_77f32 + 0.020_805_772f32) * 1.0f32 + 0.653_043_45f32
+    assert std.f32.to_bits(v) == std.f32.to_bits(want)
+}
+
+test "fast_pow10 handles overflow, underflow, and NaN without wrap" {
+    assert wwise_dsp.math.fast_pow10(std.f32.NAN) == 0.0f32
+    assert wwise_dsp.math.fast_pow10(std.f32.NEG_INFINITY) == 0.0f32
+    assert wwise_dsp.math.fast_pow10(-37.001f32) == 0.0f32
+    let hi = wwise_dsp.math.fast_pow10(38.53f32)
+    assert std.f32.is_finite(hi) && hi > 0.0f32
+    let edge = wwise_dsp.math.fast_pow10(38.533f32)
+    assert edge > 0.0f32 && !std.f32.is_nan(edge)
+    assert std.f32.to_bits(wwise_dsp.math.fast_pow10(38.534f32)) == std.f32.to_bits(std.f32.INFINITY)
+    assert std.f32.to_bits(wwise_dsp.math.fast_pow10(100.0f32)) == std.f32.to_bits(std.f32.INFINITY)
+    assert std.f32.to_bits(wwise_dsp.math.fast_pow10(1.0e20f32)) == std.f32.to_bits(std.f32.INFINITY)
+    assert std.f32.to_bits(wwise_dsp.math.fast_pow10(std.f32.INFINITY)) == std.f32.to_bits(std.f32.INFINITY)
+}
+
+test "fast_pow_to_db handles NaN, zero, negative, and infinity" {
+    let neg_max = -std.f32.MAX
+    assert std.f32.to_bits(wwise_dsp.math.fast_pow_to_db(std.f32.NAN)) == std.f32.to_bits(neg_max)
+    assert std.f32.to_bits(wwise_dsp.math.fast_pow_to_db(0.0f32)) == std.f32.to_bits(neg_max)
+    assert std.f32.to_bits(wwise_dsp.math.fast_pow_to_db(-0.0f32)) == std.f32.to_bits(neg_max)
+    assert std.f32.to_bits(wwise_dsp.math.fast_pow_to_db(-1.5f32)) == std.f32.to_bits(neg_max)
+    assert std.f32.to_bits(wwise_dsp.math.fast_pow_to_db(std.f32.NEG_INFINITY)) == std.f32.to_bits(neg_max)
+    assert std.f32.to_bits(wwise_dsp.math.fast_pow_to_db(std.f32.INFINITY)) == std.f32.to_bits(std.f32.INFINITY)
+    assert approx(wwise_dsp.math.fast_pow_to_db(1.0f32), 0.0f32, 0.05f32)
+    assert approx(wwise_dsp.math.fast_pow_to_db(0.25f32), -6.0206f32, 0.05f32)
+}
+
+test "eval_graph avoids NaN on NaN input, duplicate from, constant, and extreme sentinels" {
+    let empty: Vec<wwise_format.bnk.hirc.GraphPoint> = []
+    assert wwise_dsp.math.eval_graph(empty, 0u8, 1.0f32) == 0.0f32
+
+    let dup: Vec<wwise_format.bnk.hirc.GraphPoint> = [
+        wwise_format.bnk.hirc.GraphPoint { from: 1.0f32, to: 2.0f32, interp: 4u32 },
+        wwise_format.bnk.hirc.GraphPoint { from: 1.0f32, to: 9.0f32, interp: 4u32 },
+        wwise_format.bnk.hirc.GraphPoint { from: 2.0f32, to: 5.0f32, interp: 4u32 },
+    ]
+    assert wwise_dsp.math.eval_graph(dup, 0u8, std.f32.NAN) == 2.0f32
+    assert wwise_dsp.math.eval_graph(dup, 0u8, 0.0f32) == 2.0f32
+    assert wwise_dsp.math.eval_graph(dup, 0u8, 1.0f32) == 2.0f32
+    assert approx(wwise_dsp.math.eval_graph(dup, 0u8, 1.5f32), 7.0f32, 1e-5f32)
+    assert wwise_dsp.math.eval_graph(dup, 0u8, 10.0f32) == 5.0f32
+
+    // Interior duplicate `from` segment: must return `ya` without 0 * inf = NaN.
+    let mid_dup: Vec<wwise_format.bnk.hirc.GraphPoint> = [
+        wwise_format.bnk.hirc.GraphPoint { from: 0.0f32, to: 0.0f32, interp: 4u32 },
+        wwise_format.bnk.hirc.GraphPoint { from: 5.0f32, to: 3.0f32, interp: 4u32 },
+        wwise_format.bnk.hirc.GraphPoint { from: 5.0f32, to: 7.0f32, interp: 4u32 },
+        wwise_format.bnk.hirc.GraphPoint { from: 10.0f32, to: 10.0f32, interp: 4u32 },
+    ]
+    let at_dup = wwise_dsp.math.eval_graph(mid_dup, 0u8, 5.0f32)
+    assert std.f32.is_finite(at_dup)
+
+    // Constant shape (9) and extreme f32 sentinels (previously (+inf) * 0.0 = NaN).
+    let ext: Vec<wwise_format.bnk.hirc.GraphPoint> = [
+        wwise_format.bnk.hirc.GraphPoint { from: -std.f32.MAX, to: 4.0f32, interp: 9u32 },
+        wwise_format.bnk.hirc.GraphPoint { from: std.f32.MAX, to: 8.0f32, interp: 4u32 },
+    ]
+    assert wwise_dsp.math.eval_graph(ext, 0u8, 0.0f32) == 4.0f32
+    assert wwise_dsp.math.eval_graph(ext, 0u8, std.f32.MAX) == 8.0f32
+
+    let ext_lin: Vec<wwise_format.bnk.hirc.GraphPoint> = [
+        wwise_format.bnk.hirc.GraphPoint { from: -std.f32.MAX, to: 0.0f32, interp: 4u32 },
+        wwise_format.bnk.hirc.GraphPoint { from: std.f32.MAX, to: 10.0f32, interp: 4u32 },
+    ]
+    assert approx(wwise_dsp.math.eval_graph(ext_lin, 0u8, 0.0f32), 5.0f32, 1e-4f32)
+
+    // Scaling (dBToLin = 4) still applies to clamped endpoints.
+    let db_curve: Vec<wwise_format.bnk.hirc.GraphPoint> = [
+        wwise_format.bnk.hirc.GraphPoint { from: 0.0f32, to: 0.0f32, interp: 4u32 },
+        wwise_format.bnk.hirc.GraphPoint { from: 10.0f32, to: -20.0f32, interp: 4u32 },
+    ]
+    assert approx(wwise_dsp.math.eval_graph(db_curve, 4u8, -5.0f32), wwise_dsp.math.db_to_lin(0.0f32), 1e-6f32)
+    assert approx(wwise_dsp.math.eval_graph(db_curve, 4u8, 20.0f32), wwise_dsp.math.db_to_lin(-20.0f32), 1e-6f32)
+}
+
+test "transition_value preserves 64-bit tick precision above u32 max" {
+    let ticks = 1u64 << 33u64
+    let half = 1u64 << 32u64
+    let v = wwise_dsp.math.transition_value(0.0f32, 100.0f32, 4u32, half, ticks)
+    assert approx(v, 50.0f32, 1e-4f32)
+    assert wwise_dsp.math.transition_value(0.0f32, 100.0f32, 4u32, ticks, ticks) == 100.0f32
+    assert wwise_dsp.math.transition_value(10.0f32, 20.0f32, 4u32, 0u64, 0u64) == 20.0f32
+    assert wwise_dsp.math.transition_ticks(0u64) == 0u64
+    assert wwise_dsp.math.transition_ticks(1250u64 * 48u64) == 125u64
+    assert wwise_dsp.math.transition_ticks(std.u64.MAX) > 0u64
+}
+
+// --- rng ---
+
+test "rng constants and LCG sequence match Wwise spec" {
+    assert std.f32.to_bits(wwise_dsp.rng.INV_2_31_F32) == 0x3000_0000u32
+    assert std.f64.to_bits(wwise_dsp.rng.INV_2_31_F64) == std.f64.to_bits(std.f64.pow(2.0f64, -31.0f64))
+    let r = wwise_dsp.rng.AkRng.new(0x5eedu32)
+    let s1 = std.u64.wrapping_add(std.u64.wrapping_mul(0x5eedu64, 0x5851_f42d_4c95_7f2du64), 1u64)
+    assert r.next() == (s1 >> 33u64).to_u32()
+    let s2 = std.u64.wrapping_add(std.u64.wrapping_mul(s1, 0x5851_f42d_4c95_7f2du64), 1u64)
+    assert r.next() == (s2 >> 33u64).to_u32()
+    assert r.ranged_offset(1.0f32, 1.0f32) == 0.0f32
+    assert r.loop_offset(0i16) == 0i16
+    assert r.draws == 2u64
+}
+
+// --- filter ---
+
+test "filter cutoff clamps NaN and out-of-range values and guards zero rate" {
+    assert wwise_dsp.filter.cutoff(0.0f32, 48_000u32) == 20_000.0f32
+    assert approx(wwise_dsp.filter.cutoff(17.0f32, 48_000u32), 12_633.333f32, 0.02f32)
+    assert approx(wwise_dsp.filter.cutoff(100.0f32, 48_000u32), 16.79f32, 0.1f32)
+    assert wwise_dsp.filter.cutoff(std.f32.NAN, 48_000u32) == 20_000.0f32
+    assert wwise_dsp.filter.cutoff(-25.0f32, 48_000u32) == 20_000.0f32
+    assert wwise_dsp.filter.cutoff(150.0f32, 48_000u32) == wwise_dsp.filter.cutoff(100.0f32, 48_000u32)
+    assert wwise_dsp.filter.cutoff(50.0f32, 0u32) == 0.0f32
+}
+
+test "filter Biquad guards zero rate, non-positive cutoff, and NaN" {
+    let lp0 = wwise_dsp.filter.Biquad.lowpass(1000.0f32, 0u32)
+    assert lp0.b0 == 1.0f32 && lp0.b1 == 0.0f32 && lp0.a1 == 0.0f32
+    let lp_dc = wwise_dsp.filter.Biquad.lowpass(0.0f32, 48_000u32)
+    assert lp_dc.b0 == 0.0f32 && lp_dc.b1 == 0.0f32 && lp_dc.b2 == 0.0f32
+    let lp_neg = wwise_dsp.filter.Biquad.lowpass(-10.0f32, 48_000u32)
+    assert lp_neg.b0 == 0.0f32
+    let lp_nan = wwise_dsp.filter.Biquad.lowpass(std.f32.NAN, 48_000u32)
+    assert lp_nan.b0 == 1.0f32 && lp_nan.b1 == 0.0f32
+    let hp0 = wwise_dsp.filter.Biquad.highpass(1000.0f32, 0u32)
+    assert hp0.b0 == 1.0f32 && hp0.b1 == 0.0f32
+    let hp_dc = wwise_dsp.filter.Biquad.highpass(0.0f32, 48_000u32)
+    assert hp_dc.b0 == 1.0f32 && hp_dc.b1 == 0.0f32
+    let hp_nyq = wwise_dsp.filter.Biquad.highpass(24_000.0f32, 48_000u32)
+    assert hp_nyq.b0 == 0.0f32
+}
+
+test "filter Biquad block kernel processes trailing n mod 4 samples and updates mem" {
+    let b = wwise_dsp.filter.Biquad.lowpass(wwise_dsp.filter.cutoff(17.0f32, 48_000u32), 48_000u32)
+    let x: Vec<f32> = Vec.with_capacity(515u64)
+    for i in 0u64..515u64 {
+        x.push(((i * 7919u64) % 1000u64).to_f32() / 500.0f32 - 1.0f32)
+    }
+    let y_ref: Vec<f64> = Vec.with_capacity(515u64)
+    let x1: f64 = 0.0
+    let x2: f64 = 0.0
+    let y1: f64 = 0.0
+    let y2: f64 = 0.0
+    for i in 0u64..515u64 {
+        let xn = x[i].to_f64()
+        let yn = b.b0.to_f64() * xn + b.b1.to_f64() * x1 + b.b2.to_f64() * x2
+            - b.a1.to_f64() * y1 - b.a2.to_f64() * y2
+        y_ref.push(yn)
+        x2 = x1
+        x1 = xn
+        y2 = y1
+        y1 = yn
+    }
+    // Check uneven chunk lengths (1, 2, 3, 5, 6, 7, 13, 17, remainder) streamed continuously.
+    let chunks = [1u64, 2u64, 3u64, 5u64, 6u64, 7u64, 13u64, 17u64, 64u64, 397u64]
+    let mem_oop = [0.0f32; 4]
+    let mem_ip = [0.0f32; 4]
+    let y_oop = Vec.filled(515u64, 0.0f32)
+    let y_ip = x.clone()
+    let pos: u64 = 0
+    for ci in 0u64..chunks.len() {
+        let len = chunks[ci]
+        let out_sl = y_oop.slice_mut(pos, pos + len)
+        b.process(mut mem_oop, x[pos..pos + len], mut out_sl)
+        let ip_sl = y_ip.slice_mut(pos, pos + len)
+        b.process_in_place(mut mem_ip, mut ip_sl)
+        pos += len
+    }
+    assert pos == 515u64
+    for i in 0u64..515u64 {
+        assert std.f32.to_bits(y_oop[i]) == std.f32.to_bits(y_ip[i])
+        assert approx64(y_oop[i].to_f64(), y_ref[i], 1e-5f64)
+    }
+    for k in 0u64..4u64 {
+        assert std.f32.to_bits(mem_oop[k]) == std.f32.to_bits(mem_ip[k])
+    }
+    assert approx64(mem_oop[0].to_f64(), y_ref[513], 1e-5f64)
+    assert approx64(mem_oop[1].to_f64(), y_ref[514], 1e-5f64)
+    assert mem_oop[2] == x[513]
+    assert mem_oop[3] == x[514]
+}
+
+test "ConnectionFilter set_params preserves active state and resets bypassed band" {
+    let flt = wwise_dsp.filter.ConnectionFilter.new(30.0f32, 10.0f32, 1u64, 48_000u32)
+    assert flt.is_active()
+    let buf = Vec.filled(64u64, 1.0f32)
+    flt.process(0u64, mut buf)
+    let saved_lpf = flt.lpf_mem[0]
+    let saved_hpf = flt.hpf_mem[0]
+    flt.set_params(45.0f32, 20.0f32, 1u64, 48_000u32)
+    for k in 0u64..4u64 {
+        assert std.f32.to_bits(flt.lpf_mem[0][k]) == std.f32.to_bits(saved_lpf[k])
+        assert std.f32.to_bits(flt.hpf_mem[0][k]) == std.f32.to_bits(saved_hpf[k])
+    }
+    flt.set_params(0.0f32, 20.0f32, 1u64, 48_000u32)
+    assert flt.lpf.is_none()
+    for k in 0u64..4u64 {
+        assert flt.lpf_mem[0][k] == 0.0f32
+        assert std.f32.to_bits(flt.hpf_mem[0][k]) == std.f32.to_bits(saved_hpf[k])
+    }
+}
+
+// --- mixer ---
+
+test "mixer simd matches scalar bit-exact for constant gain and ramps" {
+    let lens = [0u64, 1u64, 3u64, 4u64, 5u64, 15u64, 16u64, 17u64, 23u64, 31u64, 32u64, 512u64, 519u64]
+    let starts = [0.0f32, 0.37f32, -0.75f32, 1.0f32, 0.0f32]
+    let targets = [0.0f32, 0.37f32, 0.85f32, 0.0f32, 1e-9f32]
+    for li in 0u64..lens.len() {
+        let len = lens[li]
+        let input: Vec<f32> = Vec.with_capacity(len)
+        let base: Vec<f32> = Vec.with_capacity(len)
+        for i in 0u64..len {
+            input.push(std.f32.sin(i.to_f32() * 0.37f32 - 1.2f32) * 0.9f32)
+            base.push(std.f32.cos(i.to_f32() * 0.19f32 + 0.4f32) * 0.5f32)
+        }
+        for gi in 0u64..starts.len() {
+            let st = starts[gi]
+            let tg = targets[gi]
+            let s0 = base.clone()
+            let n0 = base.clone()
+            wwise_dsp.mixer.mix_channel_scalar(input, mut s0, st, tg, false)
+            wwise_dsp.mixer.mix_channel_simd(input, mut n0, st, tg, false)
+            let s1 = base.clone()
+            let n1 = base.clone()
+            wwise_dsp.mixer.mix_channel_scalar(input, mut s1, st, tg, true)
+            wwise_dsp.mixer.mix_channel_simd(input, mut n1, st, tg, true)
+            for i in 0u64..len {
+                assert std.f32.to_bits(n0[i]) == std.f32.to_bits(s0[i])
+                assert std.f32.to_bits(n1[i]) == std.f32.to_bits(s1[i])
+            }
+        }
+    }
+    let ones = Vec.filled(512u64, 1.0f32)
+    let out = Vec.filled(512u64, 0.0f32)
+    wwise_dsp.mixer.mix_channel(ones, mut out, 0.0f32, 1.0f32, false)
+    assert out[0] == 1.0f32 / 512.0f32
+    assert approx(out[511], 1.0f32, 1e-6f32)
+}
+
+// --- resample ---
+
+test "pitch_to_step handles common rates, NaN, negative, and extreme pitches" {
+    assert wwise_dsp.resample.pitch_to_step(0.0f32, 44_100.0f32 / 48_000.0f32) == 60_211u32
+    assert wwise_dsp.resample.pitch_to_step(0.0f32, 32_000.0f32 / 48_000.0f32) == 43_691u32
+    assert wwise_dsp.resample.pitch_to_step(0.0f32, 22_050.0f32 / 48_000.0f32) == 30_106u32
+    assert wwise_dsp.resample.pitch_to_step(0.0f32, 16_000.0f32 / 48_000.0f32) == 21_845u32
+    assert wwise_dsp.resample.pitch_to_step(0.0f32, 1.0f32) == 0x10000u32
+    assert wwise_dsp.resample.pitch_to_step(1200.0f32, 1.0f32) == 0x20000u32
+    // Bug #6 regression: NaN and non-positive f must return 1, never 0x7fff_ffff.
+    assert wwise_dsp.resample.pitch_to_step(std.f32.NAN, 1.0f32) == 1u32
+    assert wwise_dsp.resample.pitch_to_step(0.0f32, std.f32.NAN) == 1u32
+    assert wwise_dsp.resample.pitch_to_step(0.0f32, -1.0f32) == 1u32
+    assert wwise_dsp.resample.pitch_to_step(0.0f32, -1000.0f32) == 1u32
+    assert wwise_dsp.resample.pitch_to_step(0.0f32, 0.0f32) == 1u32
+    assert wwise_dsp.resample.pitch_to_step(-1_000_000.0f32, 1.0f32) == 1u32
+    assert wwise_dsp.resample.pitch_to_step(1_000_000.0f32, 1.0f32) == 0x7fff_ffffu32
+    assert wwise_dsp.resample.pitch_to_step(std.f32.INFINITY, 1.0f32) == 0x7fff_ffffu32
+}
+
+test "resampler uneven blocks are bit-exact with single call and skip matches process" {
+    let src: Vec<f32> = Vec.with_capacity(1000u64)
+    for i in 0u64..1000u64 {
+        src.push(std.f32.sin(i.to_f32() * 0.37f32))
+    }
+    let inp: Vec<Vec<f32>> = [src.clone()]
+    let whole = wwise_dsp.resample.Resampler.new(1u64, 44_100u32, false)
+    whole.set_pitch(0.0f32, false)
+    assert whole.mode == .Fixed
+    let o1: Vec<Vec<f32>> = [Vec.filled(2000u64, 0.0f32)]
+    let (c1, p1) = whole.process(inp, 0u64, 1000u64, mut o1, 0u64, 2000u64)
+    assert c1 == 1000u64
+    assert std.f32.to_bits(o1[0][0]) == std.f32.to_bits(src[0])
+    assert p1 == wwise_dsp.resample.Resampler.output_len(1000u64, whole.step)
+    assert wwise_dsp.resample.Resampler.output_len(1u64, 32_768u32) == 0u64
+    assert wwise_dsp.resample.Resampler.output_len(1u64, 0x10000u32) == 1u64
+
+    let r = wwise_dsp.resample.Resampler.new(1u64, 44_100u32, false)
+    r.set_pitch(0.0f32, false)
+    let o2: Vec<Vec<f32>> = [Vec.filled(2000u64, 0.0f32)]
+    let blocks = [7u64, 100u64, 1u64, 333u64, 559u64]
+    let pos: u64 = 0
+    let produced: u64 = 0
+    let bi: u64 = 0
+    while pos < 1000u64 {
+        let end = wwise_dsp.min_u64(pos + blocks[bi % blocks.len()], 1000u64)
+        bi += 1u64
+        let sub = pos
+        while sub < end {
+            let max_o = wwise_dsp.min_u64(37u64, 2000u64 - produced)
+            let (c, p) = r.process(inp, sub, end - sub, mut o2, produced, max_o)
+            sub += c
+            produced += p
+            if c == 0u64 && p == 0u64 { break }
+        }
+        pos = end
+    }
+    assert produced == p1
+    for i in 0u64..p1 {
+        assert std.f32.to_bits(o1[0][i]) == std.f32.to_bits(o2[0][i])
+    }
+
+    // Pitch ramp reaches target and skip matches process across all modes.
+    let src_l: Vec<f32> = Vec.with_capacity(4000u64)
+    let src_r: Vec<f32> = Vec.with_capacity(4000u64)
+    for i in 0u64..4000u64 {
+        src_l.push(std.f32.sin(i.to_f32() * 0.13f32))
+        src_r.push(std.f32.cos(i.to_f32() * 0.29f32))
+    }
+    let st_in: Vec<Vec<f32>> = [src_l, src_r]
+    let a = wwise_dsp.resample.Resampler.new(2u64, 48_000u32, false)
+    let b = wwise_dsp.resample.Resampler.new(2u64, 48_000u32, false)
+    a.set_pitch(0.0f32, true)
+    b.set_pitch(0.0f32, true)
+    a.set_pitch(700.0f32, true)
+    b.set_pitch(700.0f32, true)
+    assert a.mode == .Interpolating
+    let out: Vec<Vec<f32>> = [Vec.filled(512u64, 0.0f32), Vec.filled(512u64, 0.0f32)]
+    let spos: u64 = 0
+    while spos < 3000u64 {
+        let ra = a.process(st_in, spos, 3000u64 - spos, mut out, 0u64, 127u64)
+        let rb = b.skip(st_in, spos, 3000u64 - spos, 127u64)
+        assert ra.0 == rb.0 && ra.1 == rb.1
+        assert a.idx == b.idx && a.step == b.step && a.target == b.target
+        assert a.counter == b.counter && a.mode == b.mode
+        assert std.f32.to_bits(a.prev[0]) == std.f32.to_bits(b.prev[0])
+        assert std.f32.to_bits(a.prev[1]) == std.f32.to_bits(b.prev[1])
+        spos += ra.0
+        if ra.0 == 0u64 && ra.1 == 0u64 { break }
+    }
+    assert a.mode == .Fixed
+}
+
+// --- speakers & spatial ---
+
+test "speaker layouts and 7.1.4 stereo downmix" {
+    let .Some(l) = wwise_dsp.speakers.Layout.from_config(0x2d63_f10cu32) else { assert false }
+    assert l.channels == 12u64
+    assert l.mask == 0x2d63fu32
+    let spk = l.speakers()
+    assert spk.len() == 12u64
+    assert spk[11] == 3u32
+    let h = 0.707_106_77f32
+    let (m_ms, _) = wwise_dsp.speakers.direct_matrix(wwise_dsp.speakers.MONO, wwise_dsp.speakers.STEREO, 0.0f32)
+    assert m_ms[0][0] == h && m_ms[0][1] == h
+    let (m_fold, _) = wwise_dsp.speakers.direct_matrix(l, wwise_dsp.speakers.STEREO, 0.0f32)
+    assert m_fold[0][0] == 1.0f32 && m_fold[0][1] == 0.0f32
+    assert m_fold[2][0] == h && m_fold[2][1] == h
+    assert m_fold[9][0] == 0.5f32 && m_fold[9][1] == 0.0f32
+    assert m_fold[11][0] == 0.0f32 && m_fold[11][1] == 0.0f32
+}
+
+test "spatial VBAP, panner, and attenuation evaluate cleanly" {
+    let bad_empty: [f32; 0] = []
+    assert wwise_dsp.spatial.vbap.SpeakerSetup.new(bad_empty, 45.0f32).is_none()
+    assert wwise_dsp.spatial.vbap.SpeakerSetup.new([std.f32.NAN, 110.0f32], 45.0f32).is_none()
+    assert wwise_dsp.spatial.vbap.SpeakerSetup.new([3.0f32, 110.0f32], 45.0f32).is_none()
+    let setup = wwise_dsp.spatial.vbap.SpeakerSetup.standard_surround()
+    let ray = wwise_dsp.spatial.panner.Ray3d {
+        front: [0.0f32, 0.0f32, 1.0f32]
+        top: [0.0f32, 1.0f32, 0.0f32]
+        pos: [0.0f32, 0.0f32, 5.0f32]
+        spread: 0.0f32
+        focus: 0.0f32
+        mask: wwise_dsp.spatial.panner.FC
+    }
+    let in_cfg = wwise_dsp.spatial.panner.Cfg.standard(wwise_dsp.spatial.panner.FC)
+    let out_cfg = wwise_dsp.spatial.panner.Cfg.standard(3u32)
+    let no_m2d: [Vec<f32>; 0] = []
+    let mx = wwise_dsp.spatial.panner.positioning_matrix(
+        setup,
+        ray,
+        wwise_dsp.spatial.panner.PanParams.default(),
+        in_cfg,
+        out_cfg,
+        no_m2d,
+    )
+    assert approx(mx[0][0], mx[0][1], 1e-5f32)
+    assert approx(mx[0][0] * mx[0][0] + mx[0][1] * mx[0][1], 1.0f32, 1e-4f32)
+
+    let listener = wwise_dsp.spatial.atten.WorldTransform.default()
+    let emitter = wwise_dsp.spatial.atten.WorldTransform {
+        front: [0.0f32, 0.0f32, -1.0f32]
+        top: [0.0f32, 1.0f32, 0.0f32]
+        pos: [3.0f64, 0.0f64, 4.0f64]
+    }
+    let rg = wwise_dsp.spatial.atten.ray_geometry(listener, 1.0f32, emitter, 1.0f32)
+    assert approx(rg.distance, 5.0f32, 1e-4f32)
+    assert approx(rg.pos_l[0], 3.0f32, 1e-4f32)
+    assert approx(rg.pos_l[2], 4.0f32, 1e-4f32)
+
+    let ctu = [-1i8; 19]
+    ctu[0] = 0i8
+    let att_raw = wwise_format.bnk.hirc.Attenuation {
+        height_spread_enabled: false
+        cone: .None
+        curve_to_use: ctu
+        curves: [
+            wwise_format.bnk.hirc.ConversionCurve {
+                scaling: 0u8
+                points: [
+                    wwise_format.bnk.hirc.GraphPoint { from: 0.0f32, to: 0.0f32, interp: 4u32 },
+                    wwise_format.bnk.hirc.GraphPoint { from: 10.0f32, to: -20.0f32, interp: 4u32 },
+                ]
+            },
+        ]
+        rtpcs: []
+    }
+    let model = wwise_dsp.spatial.atten.AttenModel.new(att_raw)
+    let proj = wwise_dsp.spatial.atten.ProjectCurves.empty()
+    wwise_dsp.spatial.atten.ray_gains_with(
+        mut rg,
+        model,
+        proj,
+        wwise_dsp.spatial.atten.ConeOverride.default(),
+        true,
+    )
+    assert approx(rg.dry, wwise_dsp.math.db_to_lin(-10.0f32), 1e-4f32)
+}

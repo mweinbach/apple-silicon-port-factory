@@ -1,0 +1,53 @@
+namespace wwise_dsp
+
+/// Lock-free Apple Accelerate `vDSP` FFT and split-complex MAC service backed
+/// by `native/vdsp_fft.c`.
+///
+/// Consumers with `Dep { name: "wwise_dsp", allow_ffi: true }` wire this service
+/// explicitly via `provide { wwise_dsp.VdspFfi } { ... }`. On non-Apple targets
+/// `available()` returns `0` and all operations return `-1`, allowing callers to
+/// fall back to the pure-Blood `Radix2Fft` and `zvma_scalar` paths.
+pub shareable extern service VdspFfi {
+    fn available() -> i32 = "aspf_vdsp_available"
+    fn fft_complex(
+        log2_n: u32,
+        inverse: i32,
+        @ptr mut interleaved_ri: [f32],
+        complex_len: u64,
+        @ptr mut scratch_re: [f32],
+        @ptr mut scratch_im: [f32],
+        scratch_len: u64,
+    ) -> i32 = "aspf_vdsp_fft_complex"
+    fn fft_real_fwd(
+        log2_n: u32,
+        @ptr time_in: [f32],
+        time_len: u64,
+        @ptr mut dst_re: [f32],
+        @ptr mut dst_im: [f32],
+        half_len: u64,
+    ) -> i32 = "aspf_vdsp_fft_real_fwd"
+    fn fft_real_inv(
+        log2_n: u32,
+        @ptr mut spec_re: [f32],
+        @ptr mut spec_im: [f32],
+        half_len: u64,
+        @ptr mut dst_real: [f32],
+        dst_len: u64,
+        scale_len: u64,
+        scale: f32,
+    ) -> i32 = "aspf_vdsp_fft_real_inv"
+    fn zvma(
+        @ptr a_re: [f32],
+        @ptr a_im: [f32],
+        @ptr b_re: [f32],
+        @ptr b_im: [f32],
+        @ptr mut acc_re: [f32],
+        @ptr mut acc_im: [f32],
+        len: u64,
+    ) -> i32 = "aspf_vdsp_zvma"
+}
+
+/// Return `true` when Apple Accelerate `vDSP` FFT acceleration is available.
+pub fn vdsp_available() -> bool needs { VdspFfi } {
+    VdspFfi.available() != 0i32
+}
