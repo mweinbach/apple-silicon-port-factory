@@ -319,21 +319,35 @@ priv fn lower_bit_test(
             em.asm.movz(true, R_T1, (op1.imm & mask_imm).to_u32(), 0u32)
         }
 
+        // Only immediate bit-index forms stay at the literal `op0.mem` address;
+        // register bit-index forms add a dynamic signed element offset to `R_ADDR`.
+        let fixed_mem = op1.kind == .Imm
         if mode == 0u8 {
-            emit_load_mem(mut em, R_ADDR, bits, R_T0)
+            let ld_tso = if fixed_mem {
+                mem_needs_load_tso(em.opts, op0.mem, ins.addr_size_bits, ins.next_ip(), (bits / 8u32).to_u64())
+            } else {
+                em.opts.tso
+            }
+            emit_load_mem_tso(mut em, R_ADDR, bits, R_T0, ld_tso)
         } else {
             em.asm.movz(true, R_T2, 1u32, 0u32)
             em.asm.shiftv(true, 8u32, R_T2, R_T2, R_T1) // bit_mask = 1 << bit_idx
             if ins.is_lock() {
                 emit_atomic_bit_rmw(mut em, R_ADDR, bits, mode, R_T2, R_T0, ins.ip, done_count)
             } else {
-                emit_load_mem(mut em, R_ADDR, bits, R_T0)
+                let ld_tso = if fixed_mem {
+                    mem_needs_load_tso(em.opts, op0.mem, ins.addr_size_bits, ins.next_ip(), (bits / 8u32).to_u64())
+                } else {
+                    em.opts.tso
+                }
+                let st_tso = if fixed_mem { mem_needs_store_tso(em.opts, op0.mem) } else { em.opts.tso }
+                emit_load_mem_tso(mut em, R_ADDR, bits, R_T0, ld_tso)
                 match mode {
                     1u8 => em.asm.logic_rr(true, 1u32, R_T3, R_T0, R_T2, 0u32, 0u32)
                     2u8 => em.asm.bic_rr(true, R_T3, R_T0, R_T2)
                     _ => em.asm.logic_rr(true, 2u32, R_T3, R_T0, R_T2, 0u32, 0u32)
                 }
-                emit_store_mem(mut em, R_ADDR, bits, R_T3)
+                emit_store_mem_tso(mut em, R_ADDR, bits, R_T3, st_tso)
             }
         }
         // Store `CF` after memory write succeeds so faulting accesses leave flags untouched.
@@ -393,7 +407,6 @@ priv fn lower_rotate(mut em: ExtEmitter, ins: x86_ir.DecodedInsn, is_right: bool
         emit_logic_imm(mut em, true, 0u32, R_T1, R_T1, cnt_mask, R_TMP)
     }
     emit_read_int_op(mut em, ins, 0u8, bits, R_T0)
-    emit_zext(mut em, R_T0, bits)
 
     let zero_cnt = em.asm.cbz(false, R_T1)
     let x = bits == 64u32
@@ -477,7 +490,6 @@ priv fn lower_double_shift(mut em: ExtEmitter, ins: x86_ir.DecodedInsn, is_right
     }
     emit_load_gpr(mut em, ins.op(1u8).reg, R_T1)
     emit_read_int_op(mut em, ins, 0u8, bits, R_T0)
-    emit_zext(mut em, R_T0, bits)
 
     let zero_cnt = em.asm.cbz(false, R_T2)
     let x = bits == 64u32

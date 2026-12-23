@@ -148,6 +148,26 @@ pub fn encode_chain_branch(patch_addr: u64, target_addr: u64) -> Option<u32> {
     .Some(a.read(0u64))
 }
 
+/// One queued 4-byte ARM64 branch-slot patch applied by `patch_links_batch`.
+@derive(Copy, Eq, Hash, Show)
+pub struct LinkPatch {
+    /// 4-byte-aligned address of the patchable slot in executable `MAP_JIT` memory.
+    pub patch_addr: u64
+    /// Encoded 32-bit ARM64 instruction word to write (e.g. from
+    /// `encode_chain_branch` or `A64_NOP`).
+    pub word: u32
+}
+
+@derive(Copy)
+priv struct PendingSlotPatch {
+    src_slot: u64
+    link_idx: u64
+    patch_addr: u64
+    word: u32
+    new_host_addr: u64
+    is_unpatch: bool
+}
+
 priv fn write_patch_word(patch_addr: u64, word: u32) needs { port_guest_mem.GuestMemSys } fails { JitError } {
     try {
         x86_exec.with_writable(patch_addr, 4u64) { =>
@@ -156,6 +176,67 @@ priv fn write_patch_word(patch_addr: u64, word: u32) needs { port_guest_mem.Gues
     } catch {
         e => fail map_mem_err(e)
     }
+}
+
+/// Write every queued 4-byte `LinkPatch` inside a single `x86_exec.with_writable`
+/// W^X toggle, restoring execute mode and invalidating the instruction cache for
+/// every written slot (plus a single `dsb_isb`) before returning.
+///
+/// Validates that every `patch_addr` is non-zero and 4-byte aligned before
+/// toggling W^X (`JitError.InvalidLinkIndex` otherwise). Invalidating each
+/// written 4-byte slot individually avoids spanning unmapped gaps between
+/// disjoint `JitArena` slabs. Returns the number of words written.
+pub fn patch_links_batch(
+    patches: [LinkPatch],
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    let n = patches.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let v: u64 = 0u64
+    while v < n {
+        let addr = patches[v].patch_addr
+        if addr == 0u64 || (addr & 3u64) != 0u64 || addr > std.u64.MAX - 3u64 {
+            fail .InvalidLinkIndex
+        }
+        v += 1u64
+    }
+    if n == 1u64 {
+        write_patch_word(patches[0u64].patch_addr, patches[0u64].word)?
+        return 1u64
+    }
+    let (written, err) = write_link_patches_once(patches)
+    if err is .Some(e) {
+        fail map_mem_err(e)
+    }
+    written
+}
+
+priv fn write_link_patches_once(
+    patches: [LinkPatch],
+) -> (u64, Option<port_guest_mem.MemError>) needs { port_guest_mem.GuestMemSys } {
+    let n = patches.len()
+    let (written, err): (u64, Option<port_guest_mem.MemError>) = x86_exec.with_writable(0u64, 0u64) { =>
+        let i: u64 = 0u64
+        let fail_err: Option<port_guest_mem.MemError> = .None
+        while i < n {
+            if (try port_guest_mem.wr_u32(patches[i].patch_addr, patches[i].word)) is .Err(e) {
+                fail_err = .Some(e)
+                break
+            }
+            i += 1u64
+        }
+        (i, fail_err)
+    }
+    if written > 0u64 {
+        let k: u64 = 0u64
+        while k < written {
+            port_guest_mem.jit_icache_invalidate(patches[k].patch_addr, 4u64)
+            k += 1u64
+        }
+        port_guest_mem.dsb_isb()
+    }
+    (written, err)
 }
 
 /// Patch link `link_idx` of `src` to branch directly to `dst.chain_entry_addr()`
@@ -205,12 +286,13 @@ pub fn unpatch_block_link(
     true
 }
 
-priv fn try_patch_slot_link(
-    mut cache: JitCache,
+priv fn queue_patch_slot_link(
+    cache: JitCache,
     src_slot: u64,
     link_idx: u64,
     dst_chain_addr: u64,
-) needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    mut pending: Vec<PendingSlotPatch>,
+) {
     if !cache.slots[src_slot].live || !cache.slots[src_slot].block.is_emitted() {
         return
     }
@@ -227,9 +309,14 @@ priv fn try_patch_slot_link(
         // Target exceeds ±128 MiB: leave the slot cleanly unpatched (`NOP`).
         return
     }
-    write_patch_word(patch_addr, word)?
-    cache.slots[src_slot].block.links[link_idx].patched_host_addr = dst_chain_addr
-    cache.links_patched += 1u64
+    pending.push(PendingSlotPatch {
+        src_slot
+        link_idx
+        patch_addr
+        word
+        new_host_addr: dst_chain_addr
+        is_unpatch: false
+    })
 }
 
 priv fn is_host_xfer_link(kind: LinkKind) -> bool {
@@ -247,11 +334,12 @@ priv fn slot_needs_host_call_interp(slot: CacheSlot, is_host_target: u64 -> bool
             || (slot.block.branch_target != 0u64 && is_host_target(slot.block.branch_target)))
 }
 
-priv fn unpatch_slot_link(
-    mut cache: JitCache,
+priv fn queue_unpatch_slot_link(
+    cache: JitCache,
     src_slot: u64,
     link_idx: u64,
-) needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    mut pending: Vec<PendingSlotPatch>,
+) fails { JitError } {
     let link = cache.slots[src_slot].block.links[link_idx]
     if link.patched_host_addr == 0u64 {
         return
@@ -259,13 +347,70 @@ priv fn unpatch_slot_link(
     let byte_off = link.word_offset.to_u64() * 4u64
     let hbytes = cache.slots[src_slot].block.host_bytes.to_u64()
     let haddr = cache.slots[src_slot].block.host_addr
-    if hbytes < 4u64 || byte_off > hbytes - 4u64 || haddr > std.u64.MAX - byte_off {
+    if haddr == 0u64 || (haddr & 3u64) != 0u64 || hbytes < 4u64 || byte_off > hbytes - 4u64 || haddr > std.u64.MAX - byte_off {
         fail .InvalidLinkIndex
     }
-    let patch_addr = haddr + byte_off
-    write_patch_word(patch_addr, A64_NOP)?
-    cache.slots[src_slot].block.links[link_idx].patched_host_addr = 0u64
-    cache.links_unpatched += 1u64
+    pending.push(PendingSlotPatch {
+        src_slot
+        link_idx
+        patch_addr: haddr + byte_off
+        word: A64_NOP
+        new_host_addr: 0u64
+        is_unpatch: true
+    })
+}
+
+priv fn commit_slot_patch_meta(mut cache: JitCache, p: PendingSlotPatch) -> bool {
+    let cur = cache.slots[p.src_slot].block.links[p.link_idx].patched_host_addr
+    if p.is_unpatch {
+        if cur == 0u64 {
+            return false
+        }
+        cache.slots[p.src_slot].block.links[p.link_idx].patched_host_addr = 0u64
+        cache.links_unpatched += 1u64
+        true
+    } else {
+        if cur == p.new_host_addr {
+            return false
+        }
+        cache.slots[p.src_slot].block.links[p.link_idx].patched_host_addr = p.new_host_addr
+        cache.links_patched += 1u64
+        true
+    }
+}
+
+priv fn apply_slot_patches(
+    mut cache: JitCache,
+    pending: [PendingSlotPatch],
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    let n = pending.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    if n == 1u64 {
+        let p = pending[0u64]
+        write_patch_word(p.patch_addr, p.word)?
+        return if commit_slot_patch_meta(mut cache, p) { 1u64 } else { 0u64 }
+    }
+    let raw: Vec<LinkPatch> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        raw.push(LinkPatch { patch_addr: pending[i].patch_addr, word: pending[i].word })
+        i += 1u64
+    }
+    let (written, err) = write_link_patches_once(raw.view_of())
+    let applied: u64 = 0u64
+    let k: u64 = 0u64
+    while k < written {
+        if commit_slot_patch_meta(mut cache, pending[k]) {
+            applied += 1u64
+        }
+        k += 1u64
+    }
+    if err is .Some(e) {
+        fail map_mem_err(e)
+    }
+    applied
 }
 
 priv fn record_incoming_edges(mut cache: JitCache, slot_idx: u64) {
@@ -282,10 +427,11 @@ priv fn record_incoming_edges(mut cache: JitCache, slot_idx: u64) {
     }
 }
 
-priv fn unpatch_links_to_rip(
+priv fn collect_unpatches_for_rip(
     mut cache: JitCache,
     target_rip: u64,
-) needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    mut pending: Vec<PendingSlotPatch>,
+) fails { JitError } {
     let .Ok(srcs) = try cache.incoming.get(target_rip) else {
         return
     }
@@ -301,7 +447,7 @@ priv fn unpatch_links_to_rip(
                 if link.target_rip == target_rip {
                     has_edge = true
                     if link.patched_host_addr != 0u64 {
-                        unpatch_slot_link(mut cache, i, j)?
+                        queue_unpatch_slot_link(cache, i, j, mut pending)?
                     }
                 }
                 j += 1u64
@@ -322,6 +468,15 @@ priv fn unpatch_links_to_rip(
             cache.incoming.insert(target_rip, move keep)
         }
     }
+}
+
+priv fn unpatch_links_to_rip(
+    mut cache: JitCache,
+    target_rip: u64,
+) needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    let pending: Vec<PendingSlotPatch> = []
+    collect_unpatches_for_rip(mut cache, target_rip, mut pending)?
+    let _ = apply_slot_patches(mut cache, pending.view_of())?
 }
 
 /// Evict any pre-cached block ending in an indirect `call` (or `call 0`) or a
@@ -350,6 +505,7 @@ priv fn prepare_cache_for_host_targets(
     }
 
     let has_blocked = !blocked_slots.is_empty()
+    let pending: Vec<PendingSlotPatch> = []
     let s: u64 = 0u64
     while s < n {
         if cache.slots[s].live && cache.slots[s].block.is_emitted() {
@@ -363,7 +519,7 @@ priv fn prepare_cache_for_host_targets(
                         let drop_link = (has_blocked && blocked_rips.contains(link.target_rip))
                             || (is_host_xfer_link(link.kind) && is_host_target(link.target_rip))
                         if drop_link {
-                            unpatch_slot_link(mut cache, s, j)?
+                            queue_unpatch_slot_link(cache, s, j, mut pending)?
                         }
                     }
                     j += 1u64
@@ -372,6 +528,7 @@ priv fn prepare_cache_for_host_targets(
         }
         s += 1u64
     }
+    let _ = apply_slot_patches(mut cache, pending.view_of())?
 
     if !has_blocked {
         return
@@ -404,8 +561,9 @@ priv fn chain_slot_edges_with(
     let entry_rip = cache.slots[slot_idx].block.entry_rip
     let chain_addr = cache.slots[slot_idx].block.chain_entry_addr()
     let self_is_host_entry = allow_host_targets && is_host_target(entry_rip)
+    let pending: Vec<PendingSlotPatch> = []
 
-    // 1. Patch outgoing links of `slot_idx` whose target is already cached (including self).
+    // 1. Queue outgoing links of `slot_idx` whose target is already cached (including self).
     let nl = cache.slots[slot_idx].block.links.len()
     let j: u64 = 0u64
     while j < nl {
@@ -418,14 +576,14 @@ priv fn chain_slot_edges_with(
                         || (is_host_xfer_link(link.kind) && is_host_target(target_rip)))
                 if !blocked {
                     let dst_chain = cache.slots[dst_slot].block.chain_entry_addr()
-                    try_patch_slot_link(mut cache, slot_idx, j, dst_chain)?
+                    queue_patch_slot_link(cache, slot_idx, j, dst_chain, mut pending)
                 }
             }
         }
         j += 1u64
     }
 
-    // 2. Patch incoming links from other live blocks targeting `entry_rip` (O(in-degree)).
+    // 2. Queue incoming links from other live blocks targeting `entry_rip` (O(in-degree)).
     if (try cache.incoming.get(entry_rip)) is .Ok(srcs) {
         let keep: Vec<u64> = Vec.with_capacity(srcs.len())
         let pruned = false
@@ -443,7 +601,7 @@ priv fn chain_slot_edges_with(
                     if link.target_rip == entry_rip {
                         has_edge = true
                         if !(self_is_host_entry && is_host_xfer_link(link.kind)) {
-                            try_patch_slot_link(mut cache, i, k, chain_addr)?
+                            queue_patch_slot_link(cache, i, k, chain_addr, mut pending)
                         }
                     }
                     k += 1u64
@@ -465,6 +623,44 @@ priv fn chain_slot_edges_with(
             }
         }
     }
+    let _ = apply_slot_patches(mut cache, pending.view_of())?
+}
+
+/// Patch every unpatched resolvable direct-branch link across all live emitted
+/// blocks in `cache` under a single `x86_exec.with_writable` W^X toggle (no-op
+/// when `cache.enable_chaining` is `false`). Useful after inserting multiple
+/// blocks with `enable_chaining = false` and then re-enabling chaining.
+/// Chains without a host-target filter (matching `JitCache.insert`); returns the
+/// number of newly patched links.
+pub fn JitCache.link_pending(
+    mut cache: JitCache,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if !cache.enable_chaining || cache.live_count == 0u64 {
+        return 0u64
+    }
+    let pending: Vec<PendingSlotPatch> = []
+    let n = cache.slots.len()
+    let i: u64 = 0u64
+    while i < n {
+        if cache.slots[i].live && cache.slots[i].block.is_emitted() {
+            let nl = cache.slots[i].block.links.len()
+            let j: u64 = 0u64
+            while j < nl {
+                let link = cache.slots[i].block.links[j]
+                if link.patched_host_addr == 0u64 {
+                    if (try cache.index.get(link.target_rip)) is .Ok(dst_slot) {
+                        if dst_slot < cache.slots.len() && cache.slots[dst_slot].live {
+                            let dst_chain = cache.slots[dst_slot].block.chain_entry_addr()
+                            queue_patch_slot_link(cache, i, j, dst_chain, mut pending)
+                        }
+                    }
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    apply_slot_patches(mut cache, pending.view_of())?
 }
 
 priv fn insert_with_impl(
@@ -590,9 +786,11 @@ pub fn JitCache.invalidate_range(
     }
     cache.live_count -= removed
     cache.invalidations += removed
+    let pending: Vec<PendingSlotPatch> = []
     for erip in evicted_rips {
-        unpatch_links_to_rip(mut cache, erip)?
+        collect_unpatches_for_rip(mut cache, erip, mut pending)?
     }
+    let _ = apply_slot_patches(mut cache, pending.view_of())?
     removed
 }
 

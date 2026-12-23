@@ -15,12 +15,14 @@
 ///   `BR host_entry` preserves `x28 = cpu`, `x27 = remaining_budget`, and the
 ///   already-pushed `(x27, x28)` stack frame while enforcing the target block's
 ///   budget check.
-/// - Writers (`update_site`, `invalidate_site`, `invalidate_all`) publish updates
-///   with `SeqCst` atomic stores via `port_guest_mem.atomic_store_u64` in the
-///   order `host_entry = 0` -> `guest_rip = new_rip` -> `host_entry = new_host`.
-/// - Emitted ARM64 probes read `guest_rip` with `LDAR`, compare against `target_rip`,
-///   read `host_entry` with `LDAR`, skip if `0`, and re-read `guest_rip` with
-///   `LDAR` before `BR host_entry` to avoid jumping on a torn concurrent eviction.
+/// - **Thread-private ownership (no concurrent reader/writer access):** `IcTable`
+///   is strictly single-thread / thread-private (or externally serialized, e.g.
+///   under `x86_jit_exec.JitExecState`'s mutex, so no JIT block probes the table
+///   while another thread calls `update_site`, `invalidate_site`, `invalidate_all`,
+///   or `destroy`). It intentionally exposes no `share()` method. Eliminating
+///   concurrent reader/writer sharing removes the ABA torn-jump race completely
+///   and allows plain `wr_u64`/`rd_u64` host updates and plain `LDR` probes
+///   (2 `LDR`s per way, zero `LDAR`/`SeqCst` barriers).
 namespace x86_jit_ext
 
 /// Size of a single `(guest_rip, host_entry)` slot in bytes (`16`).
@@ -88,10 +90,13 @@ pub struct IcSiteDesc {
     pub ways: u32
 }
 
-/// Dedicated `PROT_RW` storage holding `capacity` polymorphic inline-cache sites
-/// of `ways` (`2..=4`) `(guest_rip, host_entry)` entries each.
+/// Dedicated, strictly thread-private `PROT_RW` storage holding `capacity`
+/// polymorphic inline-cache sites of `ways` (`2..=4`) `(guest_rip, host_entry)`
+/// entries each.
 ///
-/// Call `destroy()` (idempotent) before dropping an `IcTable` to release the
+/// Must not be probed by compiled JIT code concurrently with mutating methods
+/// (`update_site`, `invalidate_site`, `invalidate_all`, `destroy`). Call
+/// `destroy()` (idempotent) before dropping an `IcTable` to release the
 /// underlying `vm_alloc` mapping back to the OS.
 pub struct IcTable {
     priv base: u64
@@ -111,15 +116,14 @@ priv fn round_up_page(need: u64, ps: u64) -> Option<u64> {
     .Some(((need + page - 1u64) / page) * page)
 }
 
-priv fn write_entry_atomic(
+priv fn write_entry(
     entry_addr: u64,
     guest_rip: u64,
     host_entry: u64,
 ) needs { port_guest_mem.GuestMemSys } fails { IcError } {
     try {
-        port_guest_mem.atomic_store_u64(entry_addr + 8u64, IC_EMPTY_HOST_ENTRY, .SeqCst)?
-        port_guest_mem.atomic_store_u64(entry_addr, guest_rip, .SeqCst)?
-        port_guest_mem.atomic_store_u64(entry_addr + 8u64, host_entry, .SeqCst)?
+        port_guest_mem.wr_u64(entry_addr, guest_rip)?
+        port_guest_mem.wr_u64(entry_addr + 8u64, host_entry)?
     } catch {
         e => fail .Mem(e)
     }
@@ -164,7 +168,7 @@ pub fn IcTable.new(
     let total_entries = capacity.to_u64() * ways.to_u64()
     let i: u64 = 0u64
     while i < total_entries {
-        if (try write_entry_atomic(base + i * IC_ENTRY_BYTES, IC_EMPTY_GUEST_RIP, IC_EMPTY_HOST_ENTRY)) is .Err(e) {
+        if (try write_entry(base + i * IC_ENTRY_BYTES, IC_EMPTY_GUEST_RIP, IC_EMPTY_HOST_ENTRY)) is .Err(e) {
             init_err = .Some(e)
             break
         }
@@ -227,7 +231,7 @@ pub fn IcTable.allocate_site(mut table: IcTable) -> IcSite fails { IcError } {
     }
 }
 
-/// Read slot `way` (`0..ways`) of allocated site `site_id` with `Acquire` ordering.
+/// Read slot `way` (`0..ways`) of allocated site `site_id` (thread-private `IcTable`).
 pub fn IcTable.read_slot(
     table: IcTable,
     site_id: u32,
@@ -244,20 +248,20 @@ pub fn IcTable.read_slot(
     }
     let addr = table.base + site_id.to_u64() * site_stride_bytes(table.ways) + way.to_u64() * IC_ENTRY_BYTES
     let guest_rip = try {
-        port_guest_mem.atomic_load_u64(addr, .Acquire)?
+        port_guest_mem.rd_u64(addr)?
     } catch {
         e => fail .Mem(e)
     }
     let host_entry = try {
-        port_guest_mem.atomic_load_u64(addr + 8u64, .Acquire)?
+        port_guest_mem.rd_u64(addr + 8u64)?
     } catch {
         e => fail .Mem(e)
     }
     IcEntry { guest_rip, host_entry }
 }
 
-/// Install or refresh `(guest_rip, host_entry)` at `site_id` using atomic `SeqCst`
-/// writes strictly to the `PROT_RW` table (never touching RX code pages).
+/// Install or refresh `(guest_rip, host_entry)` at `site_id` using plain writes
+/// strictly to the thread-private `PROT_RW` table (never touching RX code pages).
 ///
 /// Reuses an existing slot matching `guest_rip`, otherwise fills the first empty
 /// slot (starting at slot 0), otherwise evicts round-robin. Returns the slot index
@@ -286,17 +290,17 @@ pub fn IcTable.update_site(
     while w < table.ways {
         let entry_addr = site_base + w.to_u64() * IC_ENTRY_BYTES
         let cur_rip = try {
-            port_guest_mem.atomic_load_u64(entry_addr, .Acquire)?
+            port_guest_mem.rd_u64(entry_addr)?
         } catch {
             e => fail .Mem(e)
         }
         let cur_host = try {
-            port_guest_mem.atomic_load_u64(entry_addr + 8u64, .Acquire)?
+            port_guest_mem.rd_u64(entry_addr + 8u64)?
         } catch {
             e => fail .Mem(e)
         }
         if cur_rip == guest_rip && cur_host != IC_EMPTY_HOST_ENTRY {
-            write_entry_atomic(entry_addr, guest_rip, host_entry)?
+            write_entry(entry_addr, guest_rip, host_entry)?
             return w
         }
         if first_empty == table.ways && cur_host == IC_EMPTY_HOST_ENTRY {
@@ -313,7 +317,7 @@ pub fn IcTable.update_site(
         victim
     }
     let entry_addr = site_base + target_way.to_u64() * IC_ENTRY_BYTES
-    write_entry_atomic(entry_addr, guest_rip, host_entry)?
+    write_entry(entry_addr, guest_rip, host_entry)?
     target_way
 }
 
@@ -331,7 +335,7 @@ pub fn IcTable.invalidate_site(
     let site_base = table.base + site_id.to_u64() * site_stride_bytes(table.ways)
     let w: u32 = 0u32
     while w < table.ways {
-        write_entry_atomic(site_base + w.to_u64() * IC_ENTRY_BYTES, IC_EMPTY_GUEST_RIP, IC_EMPTY_HOST_ENTRY)?
+        write_entry(site_base + w.to_u64() * IC_ENTRY_BYTES, IC_EMPTY_GUEST_RIP, IC_EMPTY_HOST_ENTRY)?
         w += 1u32
     }
     table.next_evict[site_id.to_u64()] = 0u32
@@ -349,7 +353,7 @@ pub fn IcTable.invalidate_all(
         let site_base = table.base + s.to_u64() * site_stride_bytes(table.ways)
         let w: u32 = 0u32
         while w < table.ways {
-            write_entry_atomic(site_base + w.to_u64() * IC_ENTRY_BYTES, IC_EMPTY_GUEST_RIP, IC_EMPTY_HOST_ENTRY)?
+            write_entry(site_base + w.to_u64() * IC_ENTRY_BYTES, IC_EMPTY_GUEST_RIP, IC_EMPTY_HOST_ENTRY)?
             w += 1u32
         }
         table.next_evict[s.to_u64()] = 0u32
@@ -390,7 +394,9 @@ pub fn IcTable.destroy(
 /// target `RIP` (preserved intact on miss). On hit, jumps directly to the
 /// cached `host_entry` via `BR x3`. On miss (or `cpu.jx.ic_table == 0`), falls
 /// straight through to the instruction immediately following this probe.
-/// Clobbers `x1..x4` (and `x17` via `add_imm` if `site.byte_offset >= 16 MiB`).
+/// Clobbers `x1..x3` (and `x17` via `add_imm` if `site.byte_offset >= 16 MiB`).
+/// Assumes `cpu.jx.ic_table` points to a thread-private `IcTable` (no concurrent
+/// mutations while this probe executes).
 pub fn emit_ic_probe(mut asm: a64_encode.Asm, site: IcSite) {
     let _ = emit_ic_probe_impl(mut asm, site, true)
 }
@@ -407,19 +413,12 @@ priv fn emit_ic_probe_impl(mut asm: a64_encode.Asm, site: IcSite, br_inline: boo
     }
     let w: u32 = 0u32
     while w < site.ways {
-        if w > 0u32 {
-            asm.addsub_ri(.W64, .Add, .No, R_T1, R_T1, IC_ENTRY_BYTES.to_u32(), .Lsl0)
-        }
-        asm.ldar(64u32, R_T2, R_T1)
+        let off = (w.to_u64() * IC_ENTRY_BYTES).to_u32()
+        asm.ldr(64u32, R_T2, R_T1, off)
         asm.addsub_rr(.W64, .Sub, .Yes, R_ZR, R_T2, R_T0, 0u32)
         let ne_rip = asm.bcond(a64_encode.NE)
-        asm.addsub_ri(.W64, .Add, .No, R_T4, R_T1, 8u32, .Lsl0)
-        asm.ldar(64u32, R_T3, R_T4)
+        asm.ldr(64u32, R_T3, R_T1, off + 8u32)
         let empty_host = asm.cbz(true, R_T3)
-        // Re-check `guest_rip` after acquiring `host_entry` to reject torn evictions.
-        asm.ldar(64u32, R_T4, R_T1)
-        asm.addsub_rr(.W64, .Sub, .Yes, R_ZR, R_T4, R_T0, 0u32)
-        let torn_rip = asm.bcond(a64_encode.NE)
         if br_inline {
             asm.br(R_T3)
         } else {
@@ -428,7 +427,6 @@ priv fn emit_ic_probe_impl(mut asm: a64_encode.Asm, site: IcSite, br_inline: boo
         }
         asm.bind(ne_rip)
         asm.bind(empty_host)
-        asm.bind(torn_rip)
         w += 1u32
     }
     asm.bind(null_table)
@@ -473,7 +471,7 @@ priv fn emit_push_return_rip(mut em: ExtEmitter, ret_rip: u64) {
     emit_load_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
     em.asm.addsub_ri(.W64, .Sub, .No, R_ADDR, R_ADDR, 8u32, .Lsl0)
     em.asm.mov_imm(true, R_T1, ret_rip)
-    emit_store_mem(mut em, R_ADDR, 64u32, R_T1)
+    emit_store_mem_tso(mut em, R_ADDR, 64u32, R_T1, em.opts.tso && em.opts.stack_tso)
     emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
 }
 
@@ -608,7 +606,7 @@ priv fn try_lower_ic_cf(
                 return .Some(.Bailout(.UnsupportedOperand))
             }
             emit_load_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
-            emit_load_mem(mut em, R_ADDR, 64u32, R_T0)
+            emit_load_mem_tso(mut em, R_ADDR, 64u32, R_T0, em.opts.tso && em.opts.stack_tso)
             em.asm.add_imm(true, R_T1, R_ADDR, 8i64 + imm.to_i64())
             emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_T1)
             emit_sub_budget(mut em, done_count + 1u32)

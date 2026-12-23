@@ -46,11 +46,13 @@ priv fn emit_clear_ymm_hi(mut em: Emitter, d: u8) {
     em.a.bind(skip)
 }
 
-priv fn emit_sync_ymm_dirty(mut em: Emitter, d: u8) {
-    let yo = ymm_off(d)
+/// Synchronize bit `d` of `Cpu.jx.ymm_dirty` directly from the already-loaded
+/// 128-bit upper half in NEON register `v_hi` (avoiding store-to-load forwarding
+/// stalls from reloading two 64-bit GPRs immediately after `str q`).
+priv fn emit_sync_ymm_dirty(mut em: Emitter, d: u8, v_hi: u32) {
     let mask = 1u32 << d.to_u32()
-    em.a.ldr(64u32, R_T0, R_CPU, yo)
-    em.a.ldr(64u32, R_T1, R_CPU, yo + 8u32)
+    em.a.fmov_fg(true, R_T0, v_hi)
+    em.a.v_umov_d(R_T1, v_hi, 1u32)
     em.a.logic_rr(true, 1u32, R_T0, R_T0, R_T1, 0u32, 0u32)
     em.a.ldr(16u32, R_TMP, R_CPU, O_YMM_DIRTY)
     em.a.movz(false, R_TMP2, 0xFFFFu32 ^ mask, 0u32)
@@ -62,20 +64,86 @@ priv fn emit_sync_ymm_dirty(mut em: Emitter, d: u8) {
     em.a.str(16u32, R_TMP, R_CPU, O_YMM_DIRTY)
 }
 
-priv fn emit_load_mem256(mut em: Emitter, addr: u32, v_lo: u32, v_hi: u32) {
-    em.a.ldr_v(128u32, v_lo, addr, 0u32)
-    em.a.ldr_v(128u32, v_hi, addr, 16u32)
-    if em.opts.tso {
+priv fn can_fold_direct_uoff256(
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    require_align32: bool,
+) -> Option<u32> {
+    let align_req = if require_align32 { 32u32 } else { 16u32 }
+    if can_fold_direct_uoff(mem, addr_size_bits, align_req) is .Some(off) {
+        if off / 16u32 + 1u32 < 4096u32 {
+            return .Some(off)
+        }
+    }
+    .None
+}
+
+priv fn emit_load_mem256_op(
+    mut em: Emitter,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    v_lo: u32,
+    v_hi: u32,
+    require_align32: bool,
+    at_rip: u64,
+    done_count: u32,
+) {
+    let use_tso = mem_needs_load_tso(em.opts, mem, addr_size_bits, next_ip, 32u64)
+    if !use_tso {
+        if can_fold_direct_uoff256(mem, addr_size_bits, require_align32) is .Some(off) {
+            emit_load_gpr(mut em, mem.base, R_ADDR)
+            if require_align32 {
+                emit_align_mask_guard(mut em, R_ADDR, 31u64, at_rip, done_count)
+            }
+            em.a.ldr_v(128u32, v_lo, R_ADDR, off)
+            em.a.ldr_v(128u32, v_hi, R_ADDR, off + 16u32)
+            return
+        }
+    }
+    emit_eff_addr(mut em, mem, addr_size_bits, next_ip, R_ADDR)
+    if require_align32 {
+        emit_align_mask_guard(mut em, R_ADDR, 31u64, at_rip, done_count)
+    }
+    em.a.ldr_v(128u32, v_lo, R_ADDR, 0u32)
+    em.a.ldr_v(128u32, v_hi, R_ADDR, 16u32)
+    if use_tso {
         em.a.dmb_ishld()
     }
 }
 
-priv fn emit_store_mem256(mut em: Emitter, addr: u32, v_lo: u32, v_hi: u32) {
-    if em.opts.tso {
-        em.a.dmb_ish()
+priv fn emit_store_mem256_op(
+    mut em: Emitter,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    v_lo: u32,
+    v_hi: u32,
+    require_align32: bool,
+    at_rip: u64,
+    done_count: u32,
+) {
+    let use_tso = mem_needs_store_tso(em.opts, mem)
+    if !use_tso {
+        if can_fold_direct_uoff256(mem, addr_size_bits, require_align32) is .Some(off) {
+            emit_load_gpr(mut em, mem.base, R_ADDR)
+            if require_align32 {
+                emit_align_mask_guard(mut em, R_ADDR, 31u64, at_rip, done_count)
+            }
+            em.a.str_v(128u32, v_lo, R_ADDR, off)
+            em.a.str_v(128u32, v_hi, R_ADDR, off + 16u32)
+            return
+        }
     }
-    em.a.str_v(128u32, v_lo, addr, 0u32)
-    em.a.str_v(128u32, v_hi, addr, 16u32)
+    emit_eff_addr(mut em, mem, addr_size_bits, next_ip, R_ADDR)
+    if require_align32 {
+        emit_align_mask_guard(mut em, R_ADDR, 31u64, at_rip, done_count)
+    }
+    if use_tso {
+        em.a.dmb_ishst()
+    }
+    em.a.str_v(128u32, v_lo, R_ADDR, 0u32)
+    em.a.str_v(128u32, v_hi, R_ADDR, 16u32)
 }
 
 priv fn lower_vmov_vec(
@@ -94,7 +162,6 @@ priv fn lower_vmov_vec(
         let .Some(d) = vec16_index(op0.reg, is_256) else {
             return .Bailout(.UnsupportedOperand)
         }
-        let align_mask: u64 = if is_256 { 31u64 } else { 15u64 }
         if op1.kind == .Reg {
             let .Some(s) = vec16_index(op1.reg, is_256) else {
                 return .Bailout(.UnsupportedOperand)
@@ -104,7 +171,7 @@ priv fn lower_vmov_vec(
             if is_256 {
                 em.a.ldr_v(128u32, V_T1, R_CPU, ymm_off(s))
                 em.a.str_v(128u32, V_T1, R_CPU, ymm_off(d))
-                emit_sync_ymm_dirty(mut em, d)
+                emit_sync_ymm_dirty(mut em, d, V_T1)
             } else {
                 emit_clear_ymm_hi(mut em, d)
             }
@@ -113,17 +180,13 @@ priv fn lower_vmov_vec(
             if validate_mem(ins, op1.mem, false) is .Some(r) {
                 return .Bailout(r)
             }
-            emit_eff_addr(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-            if require_align {
-                emit_align_mask_guard(mut em, R_ADDR, align_mask, ins.ip, done_count)
-            }
             if is_256 {
-                emit_load_mem256(mut em, R_ADDR, V_T0, V_T1)
+                emit_load_mem256_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), V_T0, V_T1, require_align, ins.ip, done_count)
                 em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
                 em.a.str_v(128u32, V_T1, R_CPU, ymm_off(d))
-                emit_sync_ymm_dirty(mut em, d)
+                emit_sync_ymm_dirty(mut em, d, V_T1)
             } else {
-                emit_load_mem128(mut em, R_ADDR, V_T0)
+                emit_load_mem128_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), V_T0, require_align, ins.ip, done_count)
                 em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
                 emit_clear_ymm_hi(mut em, d)
             }
@@ -139,18 +202,13 @@ priv fn lower_vmov_vec(
         let .Some(s) = vec16_index(op1.reg, is_256) else {
             return .Bailout(.UnsupportedOperand)
         }
-        let align_mask: u64 = if is_256 { 31u64 } else { 15u64 }
-        emit_eff_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-        if require_align {
-            emit_align_mask_guard(mut em, R_ADDR, align_mask, ins.ip, done_count)
-        }
         if is_256 {
             em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(s))
             em.a.ldr_v(128u32, V_T1, R_CPU, ymm_off(s))
-            emit_store_mem256(mut em, R_ADDR, V_T0, V_T1)
+            emit_store_mem256_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), V_T0, V_T1, require_align, ins.ip, done_count)
         } else {
             em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(s))
-            emit_store_mem128(mut em, R_ADDR, V_T0)
+            emit_store_mem128_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), V_T0, require_align, ins.ip, done_count)
         }
         .Continue
     } else {
@@ -170,8 +228,7 @@ priv fn lower_vmov_scalar(mut em: Emitter, ins: x86_ir.DecodedInsn, is_sd: bool)
             if validate_mem(ins, op1.mem, false) is .Some(r) {
                 return .Bailout(r)
             }
-            emit_eff_addr(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-            emit_load_mem(mut em, R_ADDR, bits, R_T0)
+            emit_load_mem_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), bits, R_T0)
             emit_store_xmm_zero_hi(mut em, d, R_T0)
             emit_clear_ymm_hi(mut em, d)
             .Continue
@@ -183,8 +240,7 @@ priv fn lower_vmov_scalar(mut em: Emitter, ins: x86_ir.DecodedInsn, is_sd: bool)
                 return .Bailout(r)
             }
             em.a.ldr(bits, R_T0, R_CPU, xmm_off(s))
-            emit_eff_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-            emit_store_mem(mut em, R_ADDR, bits, R_T0)
+            emit_store_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), bits, R_T0)
             .Continue
         } else {
             .Bailout(.UnsupportedOperand)
@@ -262,7 +318,7 @@ priv fn lower_vbitwise(mut em: Emitter, ins: x86_ir.DecodedInsn, kind: u8) -> Lo
             emit_vec_bitwise_op(mut em, kind, V_T2, V_T2, V_T3)
             em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
             em.a.str_v(128u32, V_T2, R_CPU, ymm_off(d))
-            emit_sync_ymm_dirty(mut em, d)
+            emit_sync_ymm_dirty(mut em, d, V_T2)
         } else {
             em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(s1))
             em.a.ldr_v(128u32, V_T1, R_CPU, xmm_off(s2))
@@ -275,18 +331,17 @@ priv fn lower_vbitwise(mut em: Emitter, ins: x86_ir.DecodedInsn, kind: u8) -> Lo
         if validate_mem(ins, op2.mem, false) is .Some(r) {
             return .Bailout(r)
         }
-        emit_eff_addr(mut em, op2.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
         if is_256 {
-            emit_load_mem256(mut em, R_ADDR, V_T1, V_T3)
+            emit_load_mem256_op(mut em, op2.mem, ins.addr_size_bits, ins.next_ip(), V_T1, V_T3, false, ins.ip, 0u32)
             em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(s1))
             em.a.ldr_v(128u32, V_T2, R_CPU, ymm_off(s1))
             emit_vec_bitwise_op(mut em, kind, V_T0, V_T0, V_T1)
             emit_vec_bitwise_op(mut em, kind, V_T2, V_T2, V_T3)
             em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
             em.a.str_v(128u32, V_T2, R_CPU, ymm_off(d))
-            emit_sync_ymm_dirty(mut em, d)
+            emit_sync_ymm_dirty(mut em, d, V_T2)
         } else {
-            emit_load_mem128(mut em, R_ADDR, V_T1)
+            emit_load_mem128_op(mut em, op2.mem, ins.addr_size_bits, ins.next_ip(), V_T1, false, ins.ip, 0u32)
             em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(s1))
             emit_vec_bitwise_op(mut em, kind, V_T0, V_T0, V_T1)
             em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
@@ -324,13 +379,24 @@ priv fn lower_vscalar_arith(
     }
     emit_mxcsr_default_guard(mut em, ins.ip, done_count)
     let bits: u32 = if is_sd { 64u32 } else { 32u32 }
-    em.a.ldr_v(128u32, V_T3, R_CPU, xmm_off(s1))
-    em.a.ldr_v(bits, V_T0, R_CPU, xmm_off(s1))
-    load_scalar_src(mut em, ins, 2u8, is_sd, V_T1)
-    em.a.s_farith(is_sd, op_code, V_T2, V_T0, V_T1)
-    emit_scalar_nan_fixup(mut em, is_sd, false)
-    em.a.str_v(128u32, V_T3, R_CPU, xmm_off(d))
-    em.a.str_v(bits, V_T2, R_CPU, xmm_off(d))
+    if d == s1 {
+        // Upper lanes of `XMM[d]` already match `s1`: load and store only the scalar lane.
+        em.a.ldr_v(bits, V_T0, R_CPU, xmm_off(s1))
+        load_scalar_src(mut em, ins, 2u8, is_sd, V_T1)
+        em.a.s_farith(is_sd, op_code, V_T2, V_T0, V_T1)
+        emit_scalar_nan_fixup(mut em, is_sd, false)
+        em.a.str_v(bits, V_T2, R_CPU, xmm_off(d))
+    } else {
+        // Load `s1` once as 128-bit (`s_farith` and `emit_scalar_nan_fixup` only read lane 0
+        // and leave `V_T0` unmodified), insert the scalar result into lane 0, and store once.
+        em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(s1))
+        load_scalar_src(mut em, ins, 2u8, is_sd, V_T1)
+        em.a.s_farith(is_sd, op_code, V_T2, V_T0, V_T1)
+        emit_scalar_nan_fixup(mut em, is_sd, false)
+        let lg: u32 = if is_sd { 3u32 } else { 2u32 }
+        em.a.v_ins_lane(lg, V_T0, 0u32, V_T2, 0u32)
+        em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
+    }
     emit_clear_ymm_hi(mut em, d)
     .Continue
 }

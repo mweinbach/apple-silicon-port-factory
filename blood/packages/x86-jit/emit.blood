@@ -342,7 +342,11 @@ priv fn emit_store_gpr(mut em: Emitter, r: x86_ir.Reg, src: u32) {
 
 /// Compute the segment-less effective address `[base + index * scale + disp]` into
 /// `dst` (matching `x86_interp.eff_offset`, including 32-bit address truncation).
-/// Clobbers `R_TMP`. Caller must not pass `R_TMP` as `dst`.
+/// Folds `next_ip + disp` at compile time for RIP/EIP-relative operands, skips
+/// `add #0` when `disp == 0`, and loads a GPR base directly into `dst`.
+/// Clobbers `R_TMP` (and `x17` via `add_imm` for large displacements).
+/// Caller must not pass `R_TMP` as `dst`.
+@overflow(wrap)
 priv fn emit_eff_addr_noseg(
     mut em: Emitter,
     mem: x86_ir.MemOp,
@@ -350,38 +354,58 @@ priv fn emit_eff_addr_noseg(
     next_ip: u64,
     dst: u32,
 ) {
+    let base_is_gpr = !mem.base.is_none() && mem.base != .RIP && mem.base != .EIP
+    let has_index = !mem.index.is_none()
     let is_a32 = addr_size_bits == 32u8
-    em.a.mov_imm(true, dst, mem.disp.cast_unsigned())
-    if !mem.base.is_none() {
-        if mem.base == .RIP {
-            em.a.mov_imm(true, R_TMP, next_ip)
-            em.a.addsub_rr(.W64, .Add, .No, dst, dst, R_TMP, 0u32)
-        } else if mem.base == .EIP {
-            em.a.mov_imm(false, R_TMP, next_ip & 0xFFFF_FFFFu64)
-            em.a.addsub_rr(.W64, .Add, .No, dst, dst, R_TMP, 0u32)
-            is_a32 = true
-        } else {
-            if mem.base.is_gpr() && mem.base.bit_width() == 32u16 {
-                is_a32 = true
+        || mem.base == .EIP
+        || (base_is_gpr && mem.base.is_gpr() && mem.base.bit_width() == 32u16)
+        || (has_index && mem.index.is_gpr() && mem.index.bit_width() == 32u16)
+    let shift: u32 = match mem.scale {
+        2u8 => 1u32
+        4u8 => 2u32
+        8u8 => 3u32
+        _ => 0u32
+    }
+    let aw: a64_encode.RegWidth = if is_a32 { .W32 } else { .W64 }
+    let already_zext32 = false
+
+    if mem.base == .RIP || mem.base == .EIP {
+        let base_ip = if mem.base == .EIP { next_ip & 0xFFFF_FFFFu64 } else { next_ip }
+        let folded = base_ip + mem.disp.cast_unsigned()
+        let val = if is_a32 { folded & 0xFFFF_FFFFu64 } else { folded }
+        em.a.mov_imm(!is_a32, dst, val)
+        already_zext32 = is_a32
+    } else if base_is_gpr {
+        emit_load_gpr(mut em, mem.base, dst)
+        if mem.base.bit_width() == 32u16 {
+            already_zext32 = true
+        }
+        if mem.disp != 0i64 {
+            em.a.add_imm(!is_a32, dst, dst, mem.disp)
+            already_zext32 = is_a32
+        }
+    } else if has_index && mem.disp == 0i64 {
+        if shift == 0u32 {
+            emit_load_gpr(mut em, mem.index, dst)
+            if is_a32 && mem.index.bit_width() != 32u16 {
+                em.a.mov_rr(false, dst, dst)
             }
-            emit_load_gpr(mut em, mem.base, R_TMP)
-            em.a.addsub_rr(.W64, .Add, .No, dst, dst, R_TMP, 0u32)
+        } else {
+            emit_load_gpr(mut em, mem.index, R_TMP)
+            em.a.addsub_rr(aw, .Add, .No, dst, R_ZR, R_TMP, shift)
         }
+        return
+    } else {
+        em.a.mov_imm(!is_a32, dst, mem.disp.cast_unsigned())
+        already_zext32 = is_a32
     }
-    if !mem.index.is_none() {
-        if mem.index.is_gpr() && mem.index.bit_width() == 32u16 {
-            is_a32 = true
-        }
+
+    if has_index {
         emit_load_gpr(mut em, mem.index, R_TMP)
-        let shift: u32 = match mem.scale {
-            2u8 => 1u32
-            4u8 => 2u32
-            8u8 => 3u32
-            _ => 0u32
-        }
-        em.a.addsub_rr(.W64, .Add, .No, dst, dst, R_TMP, shift)
+        em.a.addsub_rr(aw, .Add, .No, dst, dst, R_TMP, shift)
+        already_zext32 = is_a32
     }
-    if is_a32 {
+    if is_a32 && !already_zext32 {
         em.a.mov_rr(false, dst, dst)
     }
 }
@@ -395,6 +419,18 @@ priv fn emit_eff_addr(
     next_ip: u64,
     dst: u32,
 ) {
+    if mem.seg == .GS && em.opts.gs_teb && mem.base.is_none() && mem.index.is_none() {
+        let disp = if addr_size_bits == 32u8 {
+            (mem.disp.cast_unsigned() & 0xFFFF_FFFFu64).cast_signed()
+        } else {
+            mem.disp
+        }
+        em.a.ldr(64u32, dst, R_CPU, O_TEB)
+        if disp != 0i64 {
+            em.a.add_imm(true, dst, dst, disp)
+        }
+        return
+    }
     emit_eff_addr_noseg(mut em, mem, addr_size_bits, next_ip, dst)
     if mem.seg == .GS && em.opts.gs_teb {
         em.a.ldr(64u32, R_TMP, R_CPU, O_TEB)
@@ -402,12 +438,97 @@ priv fn emit_eff_addr(
     }
 }
 
+priv fn is_stack_mem(mem: x86_ir.MemOp) -> bool {
+    mem.seg != .GS && mem.seg != .FS && mem.base == .RSP && mem.index.is_none()
+}
+
+@overflow(wrap)
+priv fn is_ro_rip_mem(
+    opts: JitOptions,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    access_bytes: u64,
+) -> bool {
+    if opts.ro_base >= opts.ro_end || access_bytes == 0u64 {
+        return false
+    }
+    if mem.seg == .GS || mem.seg == .FS || !mem.index.is_none() {
+        return false
+    }
+    if mem.base != .RIP && mem.base != .EIP {
+        return false
+    }
+    let addr = if mem.base == .EIP || addr_size_bits == 32u8 {
+        (next_ip + mem.disp.cast_unsigned()) & 0xFFFF_FFFFu64
+    } else {
+        next_ip + mem.disp.cast_unsigned()
+    }
+    if addr < opts.ro_base || addr > std.u64.MAX - access_bytes {
+        return false
+    }
+    addr + access_bytes <= opts.ro_end
+}
+
+priv fn mem_needs_load_tso(
+    opts: JitOptions,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    bytes: u64,
+) -> bool {
+    if !opts.tso {
+        return false
+    }
+    if !opts.stack_tso && is_stack_mem(mem) {
+        return false
+    }
+    if is_ro_rip_mem(opts, mem, addr_size_bits, next_ip, bytes) {
+        return false
+    }
+    true
+}
+
+priv fn mem_needs_store_tso(opts: JitOptions, mem: x86_ir.MemOp) -> bool {
+    if !opts.tso {
+        return false
+    }
+    if !opts.stack_tso && is_stack_mem(mem) {
+        return false
+    }
+    true
+}
+
+priv fn fits_uoff12(disp: i64, scale_bytes: u32) -> Option<u32> {
+    if disp < 0i64 || scale_bytes == 0u32 {
+        return .None
+    }
+    let u = disp.cast_unsigned()
+    let b = scale_bytes.to_u64()
+    if u % b == 0u64 && u / b < 4096u64 {
+        .Some(u.to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn can_fold_direct_uoff(mem: x86_ir.MemOp, addr_size_bits: u8, scale_bytes: u32) -> Option<u32> {
+    if addr_size_bits != 64u8 || mem.seg == .GS || mem.seg == .FS || !mem.index.is_none() {
+        return .None
+    }
+    if mem.base.is_none() || mem.base == .RIP || mem.base == .EIP || !mem.base.is_gpr() || mem.base.bit_width() != 64u16 {
+        return .None
+    }
+    fits_uoff12(mem.disp, scale_bytes)
+}
+
 /// Load an 8/16/32/64-bit value from `[addr]` into `dst` (zero-extended to 64 bits).
-/// When `opts.tso` is enabled, uses `ldapr` for naturally aligned accesses and plain
+/// When `use_tso` is enabled, uses `ldapr` for naturally aligned accesses and plain
 /// `ldr` + `dmb ishld` for unaligned accesses (avoiding ARM64 16-byte-boundary
-/// alignment faults while preserving acquire semantics). Clobbers `R_TMP` and `NZCV`.
-priv fn emit_load_mem(mut em: Emitter, addr: u32, bits: u32, dst: u32) {
-    if !em.opts.tso {
+/// alignment faults while preserving acquire semantics). Clobbers `R_TMP` and `NZCV`
+/// only when `use_tso && bits != 8`.
+priv fn emit_load_mem_tso(mut em: Emitter, addr: u32, bits: u32, dst: u32, use_tso: bool) {
+    if !use_tso {
         em.a.ldr(bits, dst, addr, 0u32)
         return
     }
@@ -427,10 +548,11 @@ priv fn emit_load_mem(mut em: Emitter, addr: u32, bits: u32, dst: u32) {
 }
 
 /// Store the low 8/16/32/64 bits of `src` to `[addr]`.
-/// When `opts.tso` is enabled, uses `stlr` for naturally aligned accesses and
-/// `dmb ish` + plain `str` for unaligned accesses. Clobbers `R_TMP` and `NZCV`.
-priv fn emit_store_mem(mut em: Emitter, addr: u32, bits: u32, src: u32) {
-    if !em.opts.tso {
+/// When `use_tso` is enabled, uses `stlr` for naturally aligned accesses and
+/// `dmb ishst` + plain `str` for unaligned accesses. Clobbers `R_TMP` and `NZCV`
+/// only when `use_tso && bits != 8`.
+priv fn emit_store_mem_tso(mut em: Emitter, addr: u32, bits: u32, src: u32, use_tso: bool) {
+    if !use_tso {
         em.a.str(bits, src, addr, 0u32)
         return
     }
@@ -444,29 +566,148 @@ priv fn emit_store_mem(mut em: Emitter, addr: u32, bits: u32, src: u32) {
     em.a.stlr(bits, src, addr)
     let done = em.a.b()
     em.a.bind(unal)
-    em.a.dmb_ish()
+    em.a.dmb_ishst()
     em.a.str(bits, src, addr, 0u32)
     em.a.bind(done)
 }
 
-/// Load a 128-bit value from `[addr]` into `vd` (with trailing `dmb ishld` under TSO).
-priv fn emit_load_mem128(mut em: Emitter, addr: u32, vd: u32) {
-    em.a.ldr_v(128u32, vd, addr, 0u32)
-    if em.opts.tso {
+/// Load a scalar guest memory operand into `dst`, folding `[base, #imm]` when
+/// non-TSO and the unsigned scaled offset fits in 12 bits. Leaves `base` in
+/// `R_ADDR` when folded, or the full effective address in `R_ADDR` otherwise
+/// (matched by `emit_store_mem_reuse_op` for RMW instructions).
+priv fn emit_load_mem_op(
+    mut em: Emitter,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    bits: u32,
+    dst: u32,
+) {
+    let bytes = bits / 8u32
+    let use_tso = mem_needs_load_tso(em.opts, mem, addr_size_bits, next_ip, bytes.to_u64())
+    if !use_tso {
+        if can_fold_direct_uoff(mem, addr_size_bits, bytes) is .Some(off) {
+            emit_load_gpr(mut em, mem.base, R_ADDR)
+            em.a.ldr(bits, dst, R_ADDR, off)
+            return
+        }
+    }
+    emit_eff_addr(mut em, mem, addr_size_bits, next_ip, R_ADDR)
+    emit_load_mem_tso(mut em, R_ADDR, bits, dst, use_tso)
+}
+
+/// Store the low `bits` of `src` to a scalar guest memory operand, folding
+/// `[base, #imm]` when non-TSO and the unsigned scaled offset fits in 12 bits.
+priv fn emit_store_mem_op(
+    mut em: Emitter,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    bits: u32,
+    src: u32,
+) {
+    let bytes = bits / 8u32
+    let use_tso = mem_needs_store_tso(em.opts, mem)
+    if !use_tso {
+        if can_fold_direct_uoff(mem, addr_size_bits, bytes) is .Some(off) {
+            emit_load_gpr(mut em, mem.base, R_ADDR)
+            em.a.str(bits, src, R_ADDR, off)
+            return
+        }
+    }
+    emit_eff_addr(mut em, mem, addr_size_bits, next_ip, R_ADDR)
+    emit_store_mem_tso(mut em, R_ADDR, bits, src, use_tso)
+}
+
+/// Store the low `bits` of `src` back to `mem` reusing `R_ADDR` populated by
+/// `emit_load_mem_op` (applying the same `[base, #off]` fold when non-TSO).
+priv fn emit_store_mem_reuse_op(
+    mut em: Emitter,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    bits: u32,
+    src: u32,
+) {
+    let bytes = bits / 8u32
+    let use_tso = mem_needs_store_tso(em.opts, mem)
+    if !use_tso {
+        if can_fold_direct_uoff(mem, addr_size_bits, bytes) is .Some(off) {
+            em.a.str(bits, src, R_ADDR, off)
+            return
+        }
+    }
+    emit_store_mem_tso(mut em, R_ADDR, bits, src, use_tso)
+}
+
+/// Load a 128-bit guest memory operand into `vd` (optionally guarding 16-byte
+/// alignment before touching memory), with trailing `dmb ishld` under TSO.
+priv fn emit_load_mem128_op(
+    mut em: Emitter,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    vd: u32,
+    require_align16: bool,
+    at_rip: u64,
+    done_count: u32,
+) {
+    let use_tso = mem_needs_load_tso(em.opts, mem, addr_size_bits, next_ip, 16u64)
+    if !use_tso {
+        if can_fold_direct_uoff(mem, addr_size_bits, 16u32) is .Some(off) {
+            emit_load_gpr(mut em, mem.base, R_ADDR)
+            if require_align16 {
+                // `off` is a multiple of 16, so `(base + off) & 15 == base & 15`.
+                emit_align16_guard(mut em, R_ADDR, at_rip, done_count)
+            }
+            em.a.ldr_v(128u32, vd, R_ADDR, off)
+            return
+        }
+    }
+    emit_eff_addr(mut em, mem, addr_size_bits, next_ip, R_ADDR)
+    if require_align16 {
+        emit_align16_guard(mut em, R_ADDR, at_rip, done_count)
+    }
+    em.a.ldr_v(128u32, vd, R_ADDR, 0u32)
+    if use_tso {
         em.a.dmb_ishld()
     }
 }
 
-/// Store `vs` (128-bit) to `[addr]` (with leading `dmb ish` under TSO).
-priv fn emit_store_mem128(mut em: Emitter, addr: u32, vs: u32) {
-    if em.opts.tso {
-        em.a.dmb_ish()
+/// Store `vs` (128-bit) to a guest memory operand (optionally guarding 16-byte
+/// alignment before touching memory), with leading `dmb ishst` under TSO.
+priv fn emit_store_mem128_op(
+    mut em: Emitter,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    vs: u32,
+    require_align16: bool,
+    at_rip: u64,
+    done_count: u32,
+) {
+    let use_tso = mem_needs_store_tso(em.opts, mem)
+    if !use_tso {
+        if can_fold_direct_uoff(mem, addr_size_bits, 16u32) is .Some(off) {
+            emit_load_gpr(mut em, mem.base, R_ADDR)
+            if require_align16 {
+                emit_align16_guard(mut em, R_ADDR, at_rip, done_count)
+            }
+            em.a.str_v(128u32, vs, R_ADDR, off)
+            return
+        }
     }
-    em.a.str_v(128u32, vs, addr, 0u32)
+    emit_eff_addr(mut em, mem, addr_size_bits, next_ip, R_ADDR)
+    if require_align16 {
+        emit_align16_guard(mut em, R_ADDR, at_rip, done_count)
+    }
+    if use_tso {
+        em.a.dmb_ishst()
+    }
+    em.a.str_v(128u32, vs, R_ADDR, 0u32)
 }
 
 /// Read an integer operand (`index`) at width `bits` into `dst` (zero-extended to 64).
-/// For `.Mem`, computes the address into `R_ADDR` and loads from `[R_ADDR]`.
+/// For `.Mem`, populates `R_ADDR` and loads via `emit_load_mem_op`.
 priv fn emit_read_int_op(
     mut em: Emitter,
     ins: x86_ir.DecodedInsn,
@@ -478,12 +719,12 @@ priv fn emit_read_int_op(
     match op.kind {
         .Reg => {
             emit_load_gpr(mut em, op.reg, dst)
-            emit_zext(mut em, dst, bits)
+            // ARM64 `ldrb`/`ldrh`/32-bit `ldr` already zero-extend to 64 bits.
+            if op.reg.bit_width().to_u32() > bits {
+                emit_zext(mut em, dst, bits)
+            }
         }
-        .Mem => {
-            emit_eff_addr(mut em, op.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-            emit_load_mem(mut em, R_ADDR, bits, dst)
-        }
+        .Mem => emit_load_mem_op(mut em, op.mem, ins.addr_size_bits, ins.next_ip(), bits, dst)
         .Imm | .NearBranch | .FarBranch => {
             let v = eval_imm(op, bits)
             em.a.mov_imm(true, dst, v)
@@ -493,7 +734,7 @@ priv fn emit_read_int_op(
 }
 
 /// Write `src` to an integer operand (`index`) at width `bits` (recomputing `R_ADDR`
-/// for `.Mem`; use `emit_store_mem(R_ADDR, ...)` instead when reusing an already
+/// for `.Mem`; use `emit_store_mem_reuse_op` instead when reusing an already
 /// computed address).
 priv fn emit_write_int_op(
     mut em: Emitter,
@@ -505,10 +746,7 @@ priv fn emit_write_int_op(
     let op = ins.op(index)
     match op.kind {
         .Reg => emit_store_gpr(mut em, op.reg, src)
-        .Mem => {
-            emit_eff_addr(mut em, op.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-            emit_store_mem(mut em, R_ADDR, bits, src)
-        }
+        .Mem => emit_store_mem_op(mut em, op.mem, ins.addr_size_bits, ins.next_ip(), bits, src)
         _ => {}
     }
 }

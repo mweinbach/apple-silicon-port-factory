@@ -181,7 +181,7 @@ pub struct JitOptions {
     /// Maximum capacity of the `a64_encode.Asm` buffer in 32-bit ARM64 words.
     pub max_words: u64
     /// Emit x86-TSO acquire/release ordering (`ldapr`/`stlr` when aligned,
-    /// `dmb ishld`/`dmb ish` when unaligned or 128-bit) on guest memory accesses.
+    /// `dmb ishld`/`dmb ishst` when unaligned or 128/256-bit) on guest memory accesses.
     pub tso: bool
     /// Maintain `Cpu.last_bits[0..16]` on every GPR write (matches `Cpu.write_gpr`).
     pub track_last_bits: bool
@@ -198,11 +198,23 @@ pub struct JitOptions {
     /// Lower `GS:`-prefixed memory operands by adding `Cpu.jx.teb` (matching
     /// Windows x64 TEB addressing when `InterpCtx.gs_base == 0 || gs_base == teb`).
     pub gs_teb: bool = false
+    /// Emit x86-TSO ordering on implicit stack accesses (`push`, `pop`, `call`
+    /// return-address push, `ret` return-address pop) and explicit `[rsp + disp]`
+    /// memory operands. When `false`, those accesses emit plain `ldr`/`str` even
+    /// while `tso` remains `true` for general memory operands.
+    pub stack_tso: bool = true
+    /// Inclusive lower bound of an optional read-only guest address range
+    /// `[ro_base, ro_end)`. When `ro_base < ro_end`, RIP-relative loads that fall
+    /// completely inside `[ro_base, ro_end)` emit plain `ldr` without TSO ordering.
+    pub ro_base: u64 = 0u64
+    /// Exclusive upper bound of the optional read-only guest address range.
+    pub ro_end: u64 = 0u64
 }
 
-/// Default `JitOptions`: 64 insns, 16 Ki words, TSO enabled, `last_bits` tracked,
-/// exact x86 NaN propagation enabled, patchable chaining slots enabled, and
-/// `hw_fpcr`/`gs_teb` disabled (standalone callers keep default bailout contracts).
+/// Default `JitOptions`: 64 insns, 16 Ki words, TSO enabled, `stack_tso` enabled,
+/// `last_bits` tracked, exact x86 NaN propagation enabled, patchable chaining
+/// slots enabled, empty read-only range, and `hw_fpcr`/`gs_teb` disabled
+/// (standalone callers keep default bailout contracts).
 pub fn JitOptions.default() -> JitOptions {
     JitOptions {
         max_insns: DEFAULT_MAX_BLOCK_INSNS
@@ -213,6 +225,28 @@ pub fn JitOptions.default() -> JitOptions {
         emit_chain_slots: true
         hw_fpcr: false
         gs_teb: false
+        stack_tso: true
+        ro_base: 0u64
+        ro_end: 0u64
+    }
+}
+
+/// Performance-tuned `JitOptions` for runtime/AOT execution: preserves general
+/// `tso`, `emit_chain_slots`, `hw_fpcr = true`, and `gs_teb = true`, while
+/// disabling `track_last_bits`, `exact_nan`, and `stack_tso`.
+pub fn JitOptions.new_tuned() -> JitOptions {
+    JitOptions {
+        max_insns: DEFAULT_MAX_BLOCK_INSNS
+        max_words: DEFAULT_MAX_BLOCK_WORDS
+        tso: true
+        track_last_bits: false
+        exact_nan: false
+        emit_chain_slots: true
+        hw_fpcr: true
+        gs_teb: true
+        stack_tso: false
+        ro_base: 0u64
+        ro_end: 0u64
     }
 }
 

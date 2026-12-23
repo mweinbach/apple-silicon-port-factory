@@ -105,8 +105,6 @@ priv fn lower_movx(mut em: Emitter, ins: x86_ir.DecodedInsn, is_signed: bool) ->
     emit_read_int_op(mut em, ins, 1u8, src_bits, R_T0)
     if is_signed {
         emit_sext64(mut em, R_T0, src_bits)
-    } else {
-        emit_zext(mut em, R_T0, src_bits)
     }
     emit_store_gpr(mut em, ins.op(0u8).reg, R_T0)
     .Continue
@@ -151,7 +149,7 @@ priv fn lower_push(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
     emit_read_int_op(mut em, ins, 0u8, bits, R_T0)
     emit_load_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
     em.a.addsub_ri(.W64, .Sub, .No, R_ADDR, R_ADDR, bytes, .Lsl0)
-    emit_store_mem(mut em, R_ADDR, bits, R_T0)
+    emit_store_mem_tso(mut em, R_ADDR, bits, R_T0, em.opts.tso && em.opts.stack_tso)
     emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
     .Continue
 }
@@ -168,7 +166,7 @@ priv fn lower_pop(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
     // Load from `[RSP]` and advance `RSP` before evaluating the destination operand
     // so `pop rsp` and `pop [rsp+disp]` match x86 and `x86_interp`.
     emit_load_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
-    emit_load_mem(mut em, R_ADDR, bits, R_T0)
+    emit_load_mem_tso(mut em, R_ADDR, bits, R_T0, em.opts.tso && em.opts.stack_tso)
     em.a.addsub_ri(.W64, .Add, .No, R_T1, R_ADDR, bytes, .Lsl0)
     emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_T1)
     emit_write_int_op(mut em, ins, 0u8, bits, R_T0)
@@ -309,7 +307,7 @@ priv fn load_binop_operands(
 priv fn store_op0_reuse_addr(mut em: Emitter, ins: x86_ir.DecodedInsn, bits: u32, res_reg: u32) {
     let op0 = ins.op(0u8)
     if op0.kind == .Mem {
-        emit_store_mem(mut em, R_ADDR, bits, res_reg)
+        emit_store_mem_reuse_op(mut em, op0.mem, ins.addr_size_bits, bits, res_reg)
     } else if op0.kind == .Reg {
         emit_store_gpr(mut em, op0.reg, res_reg)
     }
@@ -349,11 +347,12 @@ priv fn emit_store_then_nzcv_flags(
     write_zf: bool,
 ) {
     if write_dst && ins.op(0u8).kind == .Mem {
-        let preserve_nzcv = em.opts.tso && bits != 8u32
+        let mem = ins.op(0u8).mem
+        let preserve_nzcv = mem_needs_store_tso(em.opts, mem) && bits != 8u32
         if preserve_nzcv {
             em.a.mrs_nzcv(R_TMP2)
         }
-        emit_store_mem(mut em, R_ADDR, bits, res_reg)
+        emit_store_mem_reuse_op(mut em, mem, ins.addr_size_bits, bits, res_reg)
         if preserve_nzcv {
             em.a.msr_nzcv(R_TMP2)
         }
@@ -590,7 +589,6 @@ priv fn lower_shift(mut em: Emitter, ins: x86_ir.DecodedInsn, kind: u8) -> Lower
         emit_logic_imm(mut em, true, 0u32, R_T1, R_T1, cnt_mask, R_TMP)
     }
     emit_read_int_op(mut em, ins, 0u8, bits, R_T0)
-    emit_zext(mut em, R_T0, bits)
 
     // Count-0 preserves all flags; still zero-extends 32-bit GPR destinations.
     let zero_cnt = em.a.cbz(false, R_T1)

@@ -1,7 +1,8 @@
 /// NEON-accelerated legacy 128-bit SSE/SSE2 packed instruction emitters.
 ///
 /// Legacy `XMM0..XMM15` only (preserving `ymm_hi[0..16]`); `XMM16..XMM31`,
-/// VEX/EVEX, and `GS:`/`FS:` operands bail out cleanly.
+/// VEX/EVEX, and `FS:` operands bail out cleanly (`GS:` is lowered via
+/// `Cpu.jx.teb` when `opts.gs_teb` is enabled).
 ///
 /// Covered families (73 mnemonics):
 /// - `Mov128` (7): `movaps`, `movapd`, `movdqa` (strict 16-byte `#GP` alignment
@@ -15,8 +16,12 @@
 ///   `pmax{ub,sw}`, `pmullw`, `pmovmskb`, `pshufd`, `punpck{l,h}{bw,wd,dq,qdq}`.
 /// - `PackedFp` (17): `add{ps,pd}`, `sub{ps,pd}`, `mul{ps,pd}`, `div{ps,pd}`,
 ///   `sqrt{ps,pd}`, `min{ps,pd}`, `max{ps,pd}`, `shufps`, `movlhps`, `movhlps`.
-///   - Arithmetic, `sqrt`, and `min`/`max` bail out cleanly before touching
-///     state when `MXCSR` has `RC != 0`, `FTZ`, or `DAZ` set.
+///   - Arithmetic and `sqrt` guard `MXCSR` via `emit_mxcsr_default_guard`
+///     (requiring RN-even and `DAZ == FTZ == 0` when `hw_fpcr == false`, or
+///     `FTZ == DAZ` across all 4 rounding modes when `hw_fpcr == true`).
+///     `min`/`max` additionally bail when `MXCSR.DAZ == 1` under `hw_fpcr == true`
+///     because `FCMGT + BSL` returns raw unflushed subnormal lanes instead of
+///     signed zero.
 ///   - `min{ps,pd}` and `max{ps,pd}` use strict-greater `FCMGT` + `BSL` (NOT
 ///     ARM64 `FMIN`/`FMAX` or `FCMGE`) so `a < b ? a : b` and `a > b ? a : b`
 ///     match x86's second-operand-wins rule for NaN (unquieted) AND `±0.0`.
@@ -169,11 +174,7 @@ priv fn emit_load_xmm_or_mem128(
     if op.kind == .Reg {
         em.asm.ldr_v(128u32, vd, R_CPU, xmm_off(op.reg.index()))
     } else {
-        emit_eff_addr(mut em, op.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-        if require_align {
-            emit_align_guard(mut em, R_ADDR, 16u64, ins.ip, done_count, .AlignmentGp)
-        }
-        emit_load_mem128(mut em, R_ADDR, vd)
+        emit_load_mem128_op(mut em, op.mem, ins.addr_size_bits, ins.next_ip(), vd, require_align, ins.ip, done_count)
     }
 }
 
@@ -238,12 +239,8 @@ priv fn lower_mov128(
             return .Bailout(.UnsupportedOperand)
         }
         // Check address alignment before touching memory or destination.
-        emit_eff_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-        if require_align {
-            emit_align_guard(mut em, R_ADDR, 16u64, ins.ip, done_count, .AlignmentGp)
-        }
         em.asm.ldr_v(128u32, V_T0, R_CPU, xmm_off(s))
-        emit_store_mem128(mut em, R_ADDR, V_T0)
+        emit_store_mem128_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), V_T0, require_align, ins.ip, done_count)
         .Continue
     }
 }
@@ -475,8 +472,10 @@ priv fn lower_packed_fp_minmax(
         .Ok(idx) => idx
         .Err(r) => return .Bailout(r)
     }
-    // Guard MXCSR so `DAZ` subnormal flushing falls back cleanly to `x86_x87_sse`.
+    // Guard MXCSR so `FTZ != DAZ` and `DAZ == 1` (even under `hw_fpcr == true`,
+    // e.g. `MXCSR = 0x9FC0`) fall back cleanly to `x86_x87_sse` for subnormal flushing.
     emit_mxcsr_default_guard(mut em, ins.ip, done_count)
+    emit_mxcsr_no_daz_guard(mut em, ins.ip, done_count)
     emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
     em.asm.ldr_v(128u32, V_T0, R_CPU, xmm_off(d))
     // `min(a, b) = (b > a) ? a : b`; `max(a, b) = (a > b) ? a : b`.

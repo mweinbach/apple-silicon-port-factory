@@ -5,8 +5,9 @@
 /// - Data movement (MXCSR-independent): `movss`, `movsd` (SSE2 only; string
 ///   `movsd` with two memory operands bails out), `movaps`, `movups`, `movd`,
 ///   `movq`.
-/// - 128-bit bitwise (MXCSR-independent): `xorps`, `xorpd`, `pxor`, `andps`,
-///   `andpd`, `orps`, `orpd`.
+/// - 128-bit bitwise (MXCSR-independent, strict 16-byte `#GP` alignment guard
+///   on memory operands): `xorps`, `xorpd`, `pxor`, `andps`, `andpd`, `orps`,
+///   `orpd`.
 /// - Scalar FP arithmetic & compare (guarded by a runtime `MXCSR` default check
 ///   requiring RN-even and `DAZ == 0 && FTZ == 0`; otherwise bails out honestly
 ///   to `x86_interp`): `addss`, `addsd`, `subss`, `subsd`, `mulss`, `mulsd`,
@@ -54,9 +55,9 @@ priv fn try_lower_sse(
         .Divsd => .Some(lower_scalar_arith(mut em, ins, 3u8, true, done_count))
         .Sqrtss => .Some(lower_scalar_sqrt(mut em, ins, false, done_count))
         .Sqrtsd => .Some(lower_scalar_sqrt(mut em, ins, true, done_count))
-        .Xorps | .Xorpd | .Pxor => .Some(lower_bitwise_128(mut em, ins, 0u8))
-        .Andps | .Andpd => .Some(lower_bitwise_128(mut em, ins, 1u8))
-        .Orps | .Orpd => .Some(lower_bitwise_128(mut em, ins, 2u8))
+        .Xorps | .Xorpd | .Pxor => .Some(lower_bitwise_128(mut em, ins, 0u8, done_count))
+        .Andps | .Andpd => .Some(lower_bitwise_128(mut em, ins, 1u8, done_count))
+        .Orps | .Orpd => .Some(lower_bitwise_128(mut em, ins, 2u8, done_count))
         .Ucomiss | .Comiss => .Some(lower_ucomi(mut em, ins, false, done_count))
         .Ucomisd | .Comisd => .Some(lower_ucomi(mut em, ins, true, done_count))
         _ => .None
@@ -114,8 +115,7 @@ priv fn lower_mov_scalar(mut em: Emitter, ins: x86_ir.DecodedInsn, is_sd: bool) 
             .Continue
         } else {
             // Reg-mem `movss`/`movsd` zero-extends to 128 bits.
-            emit_eff_addr(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-            emit_load_mem(mut em, R_ADDR, bits, R_T0)
+            emit_load_mem_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), bits, R_T0)
             emit_store_xmm_zero_hi(mut em, d, R_T0)
             .Continue
         }
@@ -127,8 +127,7 @@ priv fn lower_mov_scalar(mut em: Emitter, ins: x86_ir.DecodedInsn, is_sd: bool) 
             return .Bailout(.UnsupportedOperand)
         }
         em.a.ldr(bits, R_T0, R_CPU, xmm_off(s))
-        emit_eff_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-        emit_store_mem(mut em, R_ADDR, bits, R_T0)
+        emit_store_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), bits, R_T0)
         .Continue
     }
 }
@@ -164,11 +163,7 @@ priv fn lower_mov_128(
             em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(s))
             em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
         } else {
-            emit_eff_addr(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-            if require_align16 {
-                emit_align16_guard(mut em, R_ADDR, ins.ip, done_count)
-            }
-            emit_load_mem128(mut em, R_ADDR, V_T0)
+            emit_load_mem128_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), V_T0, require_align16, ins.ip, done_count)
             em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
         }
         .Continue
@@ -177,11 +172,7 @@ priv fn lower_mov_128(
             return .Bailout(.UnsupportedOperand)
         }
         em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(s))
-        emit_eff_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-        if require_align16 {
-            emit_align16_guard(mut em, R_ADDR, ins.ip, done_count)
-        }
-        emit_store_mem128(mut em, R_ADDR, V_T0)
+        emit_store_mem128_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), V_T0, require_align16, ins.ip, done_count)
         .Continue
     }
 }
@@ -214,8 +205,7 @@ priv fn lower_movdq(mut em: Emitter, ins: x86_ir.DecodedInsn, is_64: bool) -> Lo
                 if validate_mem(ins, op1.mem, false) is .Some(r) {
                     return .Bailout(r)
                 }
-                emit_eff_addr(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-                emit_load_mem(mut em, R_ADDR, bits, R_T0)
+                emit_load_mem_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), bits, R_T0)
             } else {
                 return .Bailout(.UnsupportedOperand)
             }
@@ -245,8 +235,7 @@ priv fn lower_movdq(mut em: Emitter, ins: x86_ir.DecodedInsn, is_64: bool) -> Lo
             return .Bailout(.UnsupportedOperand)
         }
         em.a.ldr(bits, R_T0, R_CPU, xmm_off(s))
-        emit_eff_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-        emit_store_mem(mut em, R_ADDR, bits, R_T0)
+        emit_store_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), bits, R_T0)
         .Continue
     } else {
         .Bailout(.UnsupportedOperand)
@@ -257,7 +246,12 @@ priv fn lower_movdq(mut em: Emitter, ins: x86_ir.DecodedInsn, is_64: bool) -> Lo
 // 128-bit bitwise (`xorps`/`xorpd`/`pxor`, `andps`/`andpd`, `orps`/`orpd`)
 // ---------------------------------------------------------------------------
 
-priv fn lower_bitwise_128(mut em: Emitter, ins: x86_ir.DecodedInsn, kind: u8) -> LowerStep {
+priv fn lower_bitwise_128(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    kind: u8,
+    done_count: u32,
+) -> LowerStep {
     if ins.op_count != 2u8 {
         return .Bailout(.UnsupportedOperand)
     }
@@ -271,7 +265,6 @@ priv fn lower_bitwise_128(mut em: Emitter, ins: x86_ir.DecodedInsn, kind: u8) ->
     if validate_xmm_or_mem(ins, 1u8) is .Some(r) {
         return .Bailout(r)
     }
-    em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(d))
     let op1 = ins.op(1u8)
     if op1.kind == .Reg {
         let .Some(s) = x86_interp.xmm16_index(op1.reg) else {
@@ -279,9 +272,9 @@ priv fn lower_bitwise_128(mut em: Emitter, ins: x86_ir.DecodedInsn, kind: u8) ->
         }
         em.a.ldr_v(128u32, V_T1, R_CPU, xmm_off(s))
     } else {
-        emit_eff_addr(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-        emit_load_mem128(mut em, R_ADDR, V_T1)
+        emit_load_mem128_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), V_T1, true, ins.ip, done_count)
     }
+    em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(d))
     match kind {
         0u8 => em.a.v_eor(V_T0, V_T0, V_T1)
         1u8 => em.a.v_and(V_T0, V_T0, V_T1)
@@ -308,8 +301,7 @@ priv fn load_scalar_src(
         let s = op.reg.index()
         em.a.ldr_v(bits, vd, R_CPU, xmm_off(s))
     } else {
-        emit_eff_addr(mut em, op.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-        emit_load_mem(mut em, R_ADDR, bits, R_T0)
+        emit_load_mem_op(mut em, op.mem, ins.addr_size_bits, ins.next_ip(), bits, R_T0)
         em.a.fmov_gf(is_sd, vd, R_T0)
     }
 }

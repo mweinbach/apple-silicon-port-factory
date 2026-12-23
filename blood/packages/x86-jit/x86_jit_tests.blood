@@ -1965,3 +1965,463 @@ test "reused jit cache unchains pre cached indirect static and tail host calls" 
         assert jc2.stats().links_unpatched >= 1u64
     }
 }
+
+priv fn count_word(words: [u32], needle: u32) -> u64 {
+    let n: u64 = 0u64
+    for w in words {
+        if w == needle {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn has_tso_barrier_or_ord(words: [u32]) -> bool {
+    for w in words {
+        let is_ldapr = (w & 0x3FFF_FC00u32) == 0x38BF_C000u32
+        let is_stlr = (w & 0x3FFF_FC00u32) == 0x089F_FC00u32
+        let is_dmb = w == 0xD503_3BBFu32 || w == 0xD503_39BFu32 || w == 0xD503_3ABFu32
+        if is_ldapr || is_stlr || is_dmb {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_last_bits_store(words: [u32]) -> bool {
+    let lo = x86_cpu.OFF_LAST_BITS.to_u32()
+    let hi = lo + 16u32
+    for w in words {
+        let rn = (w >> 5) & 0x1Fu32
+        if rn == R_CPU && (w & 0xFFC0_0000u32) == 0x3900_0000u32 {
+            let imm12 = (w >> 10) & 0xFFFu32
+            if imm12 >= lo && imm12 < hi {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn mk_vex_insn(
+    ip: u64,
+    mnemonic: x86_ir.Mnemonic,
+    op_count: u8,
+    o0: x86_ir.Operand,
+    o1: x86_ir.Operand,
+    o2: x86_ir.Operand,
+    op_size_bits: u16,
+) -> x86_ir.DecodedInsn {
+    x86_ir.DecodedInsn {
+        ip
+        len: 4u8
+        mnemonic
+        op_count
+        ops: [o0, o1, o2, x86_ir.Operand.none(), x86_ir.Operand.none()]
+        flow: .Next
+        cond: .None
+        flags: x86_ir.InsnFlags.VEX
+        op_size_bits
+        addr_size_bits: 64u8
+        gpr_read_mask: 0u16
+        gpr_write_mask: 0u16
+        flag_read_mask: 0u8
+        flag_write_mask: 0u8
+        rounding_control: x86_ir.ROUNDING_NONE
+    }
+}
+
+test "jit options tuned dmb ishst stack tso ro range and addr folding" {
+    let def = JitOptions.default()
+    assert def.tso && def.track_last_bits && def.exact_nan && def.emit_chain_slots
+    assert !def.hw_fpcr && !def.gs_teb && def.stack_tso
+    assert def.ro_base == 0u64 && def.ro_end == 0u64
+
+    let tuned = JitOptions.new_tuned()
+    assert tuned.tso && !tuned.track_last_bits && !tuned.exact_nan && tuned.emit_chain_slots
+    assert tuned.hw_fpcr && tuned.gs_teb && !tuned.stack_tso
+    assert tuned.ro_base == 0u64 && tuned.ro_end == 0u64
+
+    // Entry register ABI (words 0..4) stays strictly unchanged.
+    let nop_blk = compile_block([x86_decode_mini.decode([0x90u8], 0x1000u64)?], def)?
+    let nw = nop_blk.aot_words.view_of()
+    let exp_ldr_budget = 0xF940_0000u32 | ((x86_cpu.OFF_BUDGET.to_u32() / 8u32) << 10) | (28u32 << 5) | 27u32
+    assert nw[0u64] == 0xA9BF_73FBu32 // stp x27, x28, [sp, #-16]!
+    assert nw[1u64] == 0xAA00_03FCu32 // mov x28, x0
+    assert nw[2u64] == exp_ldr_budget // ldr x27, [x28, #OFF_BUDGET]
+    assert (nw[3u64] & 0xFC00_0000u32) == 0x1400_0000u32 // b body
+    assert (nw[4u64] & 0xFC00_0000u32) == 0x1400_0000u32 // b chain_check
+
+    // Unaligned scalar store, 128-bit store, and 256-bit store emit `dmb ishst`, never `dmb ish`.
+    let dmb_ish: u32 = 0xD503_3BBFu32
+    let dmb_ishld: u32 = 0xD503_39BFu32
+    let dmb_ishst: u32 = 0xD503_3ABFu32
+    let st_cases: [Vec<u8>; 2] = [
+        [0x48u8, 0x89u8, 0x07u8], // mov [rdi], rax
+        [0x0Fu8, 0x11u8, 0x07u8], // movups [rdi], xmm0
+    ]
+    for sc in st_cases {
+        let sb = compile_block([x86_decode_mini.decode(sc.view_of(), 0x1000u64)?], def)?
+        let sw = sb.aot_words.view_of()
+        assert count_word(sw, dmb_ish) == 0u64
+        assert count_word(sw, dmb_ishst) >= 1u64
+    }
+    let rdi_m32 = x86_ir.Operand.mem(x86_ir.MemOp { disp: 0i64, base: .RDI, index: .None, scale: 0u8, seg: .None, size_bytes: 32u8 })
+    let vst_blk = compile_block([mk_vex_insn(0x1000u64, .Vmovups, 2u8, rdi_m32, x86_ir.Operand.reg(.YMM0), x86_ir.Operand.none(), 256u16)], def)?
+    assert count_word(vst_blk.aot_words.view_of(), dmb_ish) == 0u64
+    assert count_word(vst_blk.aot_words.view_of(), dmb_ishst) == 1u64
+    let ld_blk = compile_block([x86_decode_mini.decode([0x0Fu8, 0x10u8, 0x07u8], 0x1000u64)?], def)?
+    assert count_word(ld_blk.aot_words.view_of(), dmb_ishld) == 1u64
+
+    // `stack_tso = false` emits zero TSO ordering for stack ops & `[rsp+disp]`,
+    // while keeping TSO ordering on general `[rdi+disp]`.
+    let no_stso = def
+    no_stso.stack_tso = false
+    let stack_insns = x86_decode_mini.decode_all([
+        0x50u8,                               // push rax
+        0x5Bu8,                               // pop rbx
+        0x48u8, 0x8Bu8, 0x44u8, 0x24u8, 0x18u8, // mov rax, [rsp+0x18]
+        0x48u8, 0x89u8, 0x44u8, 0x24u8, 0x20u8, // mov [rsp+0x20], rax
+        0x48u8, 0x83u8, 0x44u8, 0x24u8, 0x10u8, 0x05u8, // add qword ptr [rsp+0x10], 5
+        0x0Fu8, 0x10u8, 0x44u8, 0x24u8, 0x30u8, // movups xmm0, [rsp+0x30]
+        0xC3u8,                               // ret
+    ], 0x2000u64)?
+    let st_def = compile_block(stack_insns.view_of(), def)?
+    let st_opt = compile_block(stack_insns.view_of(), no_stso)?
+    assert has_tso_barrier_or_ord(st_def.aot_words.view_of())
+    assert !has_tso_barrier_or_ord(st_opt.aot_words.view_of())
+    assert st_opt.aot_words.len() < st_def.aot_words.len()
+
+    let call_ins = x86_decode_mini.decode([0xE8u8, 0x10u8, 0u8, 0u8, 0u8], 0x2100u64)?
+    assert has_tso_barrier_or_ord(compile_block([x86_exec.clone_decoded_insn(call_ins)], def)?.aot_words.view_of())
+    assert !has_tso_barrier_or_ord(compile_block([call_ins], no_stso)?.aot_words.view_of())
+
+    // Direct `[rsp, #0x18]` folded into `ldr x0, [x6, #0x18]` when `!stack_tso`.
+    let rsp_ld = compile_block([x86_decode_mini.decode([0x48u8, 0x8Bu8, 0x44u8, 0x24u8, 0x18u8], 0x2200u64)?], no_stso)?
+    let exp_ldr_rsp18: u32 = 0xF940_0000u32 | ((0x18u32 / 8u32) << 10) | (6u32 << 5) | 0u32
+    assert count_word(rsp_ld.aot_words.view_of(), exp_ldr_rsp18) == 1u64
+
+    // General `[rdi+0x18]` remains TSO when `tso = true, stack_tso = false`.
+    let gen_ld = compile_block([x86_decode_mini.decode([0x48u8, 0x8Bu8, 0x47u8, 0x18u8], 0x2200u64)?], no_stso)?
+    assert has_tso_barrier_or_ord(gen_ld.aot_words.view_of())
+
+    // `ro_base..ro_end` elides TSO only on fully-contained RIP-relative loads.
+    let ro_opts = def
+    ro_opts.ro_base = 0x5000u64
+    ro_opts.ro_end = 0x5100u64
+    // `mov rax, [rip+0xFF9]` at 0x4000 (len 7 -> next_ip = 0x4007, target = 0x5000).
+    let rip_in = x86_decode_mini.decode([0x48u8, 0x8Bu8, 0x05u8, 0xF9u8, 0x0Fu8, 0u8, 0u8], 0x4000u64)?
+    assert !has_tso_barrier_or_ord(compile_block([x86_exec.clone_decoded_insn(rip_in)], ro_opts)?.aot_words.view_of())
+    assert has_tso_barrier_or_ord(compile_block([rip_in], def)?.aot_words.view_of())
+    // Straddling `ro_end` (`0x50FC..0x5104`): `0x50FC - 0x4007 = 0x10F5`.
+    let rip_edge = x86_decode_mini.decode([0x48u8, 0x8Bu8, 0x05u8, 0xF5u8, 0x10u8, 0u8, 0u8], 0x4000u64)?
+    assert has_tso_barrier_or_ord(compile_block([rip_edge], ro_opts)?.aot_words.view_of())
+    // Store inside `[ro_base, ro_end)` still emits TSO.
+    let rip_st = x86_decode_mini.decode([0x48u8, 0x89u8, 0x05u8, 0xF9u8, 0x0Fu8, 0u8, 0u8], 0x4000u64)?
+    assert has_tso_barrier_or_ord(compile_block([rip_st], ro_opts)?.aot_words.view_of())
+    // 128-bit `movups xmm0, [rip+0xFF9]` at 0x4000 (len 7 -> 0x5000..0x5010) skips `dmb ishld`.
+    let rip_v = x86_decode_mini.decode([0x0Fu8, 0x10u8, 0x05u8, 0xF9u8, 0x0Fu8, 0u8, 0u8], 0x4000u64)?
+    assert !has_tso_barrier_or_ord(compile_block([rip_v], ro_opts)?.aot_words.view_of())
+
+    // RIP-relative address folds `next_ip + disp` into a single `movz x6, #0x5000`.
+    let rip_folded = compile_block([x86_decode_mini.decode([0x48u8, 0x8Bu8, 0x05u8, 0xF9u8, 0x0Fu8, 0u8, 0u8], 0x4000u64)?], ro_opts)?
+    assert count_word(rip_folded.aot_words.view_of(), 0xD28A_0006u32) == 1u64 // movz x6, #0x5000
+
+    // Redundant `mov w0, w0` (`0x2A00_03E0`) dropped after zero-extending 32-bit `ldr w0`.
+    let mov32 = compile_block([x86_decode_mini.decode([0x89u8, 0xC8u8], 0x1000u64)?], def)? // mov eax, ecx
+    assert count_word(mov32.aot_words.view_of(), 0x2A00_03E0u32) == 0u64
+
+    // `exact_nan = false` drops inline NaN fixup; `track_last_bits = false` drops `last_bits` stores.
+    let fp_ins = x86_decode_mini.decode([0xF2u8, 0x0Fu8, 0x58u8, 0xC1u8], 0x1000u64)? // addsd xmm0, xmm1
+    let fp_def = compile_block([x86_exec.clone_decoded_insn(fp_ins)], def)?
+    let fp_tuned = compile_block([fp_ins], tuned)?
+    assert fp_tuned.aot_words.len() + 10u64 < fp_def.aot_words.len()
+
+    let lb_insns = x86_decode_mini.decode_all([0x48u8, 0x89u8, 0xC8u8, 0x50u8, 0x5Au8], 0x1000u64)?
+    assert has_last_bits_store(compile_block(lb_insns.view_of(), def)?.aot_words.view_of())
+    assert !has_last_bits_store(compile_block(lb_insns.view_of(), tuned)?.aot_words.view_of())
+
+    // Live tuned execution matches interpreter (architectural regs/flags/memory; `last_bits` untouched).
+    provide { port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(64u64 * 1024u64)?
+        defer {
+            let _ = try arena.close()
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+        }
+        let ro_addr = code_pg + 0x200u64
+        port_guest_mem.wr_u64(ro_addr, 0x1122_3344_5566_7788u64)?
+        let rsp_top = stack_pg + stack_len - 0x80u64
+        // `push rcx; sub rsp, 0x18; mov rax, [rip+disp]; mov [rsp+8], rax; add qword ptr [rsp+8], 7; mov rdx, [rsp+8]; add rsp, 0x18; pop rbx; addsd xmm0, xmm1; ret`
+        let disp_rip = (ro_addr - (code_pg + 12u64)).to_u32()
+        let prog: Vec<u8> = [
+            0x51u8,                               // push rcx (1)
+            0x48u8, 0x83u8, 0xECu8, 0x18u8,       // sub rsp, 0x18 (5)
+            0x48u8, 0x8Bu8, 0x05u8,               // mov rax, [rip+disp] (12)
+        ]
+        push_u32_le(mut prog, disp_rip)
+        push_bytes(mut prog, [
+            0x48u8, 0x89u8, 0x44u8, 0x24u8, 0x08u8,       // mov [rsp+8], rax
+            0x48u8, 0x83u8, 0x44u8, 0x24u8, 0x08u8, 0x07u8, // add qword ptr [rsp+8], 7
+            0x48u8, 0x8Bu8, 0x54u8, 0x24u8, 0x08u8,       // mov rdx, [rsp+8]
+            0x48u8, 0x83u8, 0xC4u8, 0x18u8,               // add rsp, 0x18
+            0x5Bu8,                                       // pop rbx
+            0xF2u8, 0x0Fu8, 0x58u8, 0xC1u8,               // addsd xmm0, xmm1
+            0xC3u8,                                       // ret
+        ])
+        port_guest_mem.write_from(code_pg, prog.view_of())?
+        let ctx = x86_interp.InterpCtx.default()
+        port_guest_mem.wr_u64(rsp_top, ctx.return_sentinel)?
+
+        let cj = x86_cpu.Cpu.new()
+        let ci = x86_cpu.Cpu.new()
+        cj.rip = code_pg
+        ci.rip = code_pg
+        cj.write_gpr(.RSP, rsp_top)
+        ci.write_gpr(.RSP, rsp_top)
+        cj.write_gpr(.RCX, 0xDEAD_BEEFu64)
+        ci.write_gpr(.RCX, 0xDEAD_BEEFu64)
+        cj.last_bits[x86_cpu.GPR_RDX] = 8u8
+        cj.xmm_set(0u8, std.f64.to_bits(1.5f64), 0u64)
+        cj.xmm_set(1u8, std.f64.to_bits(2.25f64), 0u64)
+        ci.xmm_set(0u8, std.f64.to_bits(1.5f64), 0u64)
+        ci.xmm_set(1u8, std.f64.to_bits(2.25f64), 0u64)
+
+        let tcfg = JitRunConfig.default()
+        tcfg.opts = JitOptions.new_tuned()
+        tcfg.opts.ro_base = ro_addr
+        tcfg.opts.ro_end = ro_addr + 8u64
+        let dc = x86_exec.DecodeCache.new()
+        let jc = JitCache.new()
+        let rj = run_jit_loop(mut cj, ctx, 32u64, tcfg, mut dc, mut arena, mut jc)?
+        let idc = x86_exec.DecodeCache.new()
+        let ri = x86_interp.run_burst(mut ci, ctx, 32u64) { rip =>
+            idc.decode_guest(rip)?
+        }?
+        assert rj.stop == .Returned && ri.stop == .Returned && rj.bailouts == 0u64
+        assert cj.gpr[x86_cpu.GPR_RDX] == ci.gpr[x86_cpu.GPR_RDX]
+        assert cj.gpr[x86_cpu.GPR_RBX] == ci.gpr[x86_cpu.GPR_RBX]
+        assert cj.gpr[x86_cpu.GPR_RSP] == ci.gpr[x86_cpu.GPR_RSP]
+        assert cj.xmm_get(0u8) == ci.xmm_get(0u8)
+        assert cj.last_bits[x86_cpu.GPR_RDX] == 8u8 // not overwritten when `track_last_bits = false`
+    }
+}
+
+test "legacy sse bitwise 128 requires 16 byte alignment" {
+    provide { port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let (data_pg, data_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(64u64 * 1024u64)?
+        defer {
+            let _ = try arena.close()
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+        }
+        port_guest_mem.wr_u64(data_pg + 0x20u64, 0x0F0F_0F0F_0F0F_0F0Fu64)?
+        port_guest_mem.wr_u64(data_pg + 0x28u64, 0xF0F0_F0F0_F0F0_F0F0u64)?
+
+        let cases: [Vec<u8>; 7] = [
+            [0x90u8, 0x0Fu8, 0x57u8, 0x47u8, 0x08u8],         // xorps xmm0, [rdi+8]
+            [0x90u8, 0x66u8, 0x0Fu8, 0x57u8, 0x47u8, 0x01u8], // xorpd xmm0, [rdi+1]
+            [0x90u8, 0x66u8, 0x0Fu8, 0xEFu8, 0x47u8, 0x08u8], // pxor xmm0, [rdi+8]
+            [0x90u8, 0x0Fu8, 0x54u8, 0x47u8, 0x04u8],         // andps xmm0, [rdi+4]
+            [0x90u8, 0x66u8, 0x0Fu8, 0x54u8, 0x47u8, 0x18u8], // andpd xmm0, [rdi+0x18]
+            [0x90u8, 0x0Fu8, 0x56u8, 0x47u8, 0x08u8],         // orps xmm0, [rdi+8]
+            [0x90u8, 0x66u8, 0x0Fu8, 0x56u8, 0x47u8, 0x0Cu8], // orpd xmm0, [rdi+0xC]
+        ]
+        for bytes in cases {
+            let insns = x86_decode_mini.decode_all(bytes.view_of(), 0x7000u64)?
+            let blk = compile_block(insns.view_of(), JitOptions.default())?
+            let _ = emit_block_to_arena(mut blk, mut arena)?
+            let cpu = x86_cpu.Cpu.new()
+            cpu.write_gpr(.RDI, data_pg)
+            cpu.xmm_set(0u8, 0xAAAA_BBBB_CCCC_DDDDu64, 0x1111_2222_3333_4444u64)
+            let r = exec_block(blk, mut cpu, 16u64)?
+            assert r.reason == .Bailout && cpu.rip == 0x7001u64 && r.insns_executed == 1u64
+            assert cpu.xmm_get(0u8) == (0xAAAA_BBBB_CCCC_DDDDu64, 0x1111_2222_3333_4444u64)
+        }
+        // Aligned `andpd xmm0, [rdi+0x20]` succeeds.
+        let ok_insns = x86_decode_mini.decode_all([0x90u8, 0x66u8, 0x0Fu8, 0x54u8, 0x47u8, 0x20u8], 0x7100u64)?
+        let ok_blk = compile_block(ok_insns.view_of(), JitOptions.default())?
+        let _ = emit_block_to_arena(mut ok_blk, mut arena)?
+        let ok_cpu = x86_cpu.Cpu.new()
+        ok_cpu.write_gpr(.RDI, data_pg)
+        ok_cpu.xmm_set(0u8, 0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64)
+        let ro = exec_block(ok_blk, mut ok_cpu, 16u64)?
+        assert ro.reason == .Fallthrough && ro.insns_executed == 2u64
+        assert ok_cpu.xmm_get(0u8) == (0x0F0F_0F0F_0F0F_0F0Fu64, 0xF0F0_F0F0_F0F0_F0F0u64)
+    }
+}
+
+test "vex ymm dirty sync and vscalar arith stl stall free parity" {
+    let def = JitOptions.default()
+    // `vmovups ymm1, [rdi]` extracts `v1` lanes via `fmov`/`umov` with zero `ldr x, [x28, #OFF_YMM_HI+...]`.
+    let rdi_m32 = x86_ir.Operand.mem(x86_ir.MemOp { disp: 0i64, base: .RDI, index: .None, scale: 0u8, seg: .None, size_bytes: 32u8 })
+    let vm_blk = compile_block([mk_vex_insn(0x1000u64, .Vmovups, 2u8, x86_ir.Operand.reg(.YMM1), rdi_m32, x86_ir.Operand.none(), 256u16)], def)?
+    let yhi_lo = x86_cpu.OFF_YMM_HI.to_u32()
+    let yhi_hi = yhi_lo + 256u32
+    for w in vm_blk.aot_words {
+        let rn = (w >> 5) & 0x1Fu32
+        if rn == R_CPU && (w & 0xFFC0_0000u32) == 0xF940_0000u32 {
+            let off = ((w >> 10) & 0xFFFu32) * 8u32
+            assert off < yhi_lo || off >= yhi_hi
+        }
+    }
+    assert count_word(vm_blk.aot_words.view_of(), 0x9E66_0020u32) == 1u64 // fmov x0, d1
+    assert count_word(vm_blk.aot_words.view_of(), 0x4E18_3C21u32) == 1u64 // umov x1, v1.d[1]
+
+    // `vaddss xmm0, xmm0, xmm1` (`d == s1`): zero 128-bit `ldr q`/`str q`.
+    let vs_same = compile_block([mk_vex_insn(0x1000u64, .Vaddss, 3u8, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 32u16)], def)?
+    for w in vs_same.aot_words {
+        assert (w & 0xFFC0_0000u32) != 0x3DC0_0000u32 // ldr q
+        assert (w & 0xFFC0_0000u32) != 0x3D80_0000u32 // str q
+    }
+    // `vaddsd xmm2, xmm0, xmm1` (`d != s1`): single 128-bit `ldr q`, single 128-bit `str q`, and `ins v0.d[0], v2.d[0]`.
+    let vs_diff = compile_block([mk_vex_insn(0x1000u64, .Vaddsd, 3u8, x86_ir.Operand.reg(.XMM2), x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 64u16)], def)?
+    let ldr_q: u64 = 0u64
+    let str_q: u64 = 0u64
+    for w in vs_diff.aot_words {
+        if (w & 0xFFC0_0000u32) == 0x3DC0_0000u32 { ldr_q += 1u64 }
+        if (w & 0xFFC0_0000u32) == 0x3D80_0000u32 { str_q += 1u64 }
+    }
+    assert ldr_q == 1u64 && str_q == 1u64
+    assert count_word(vs_diff.aot_words.view_of(), 0x6E08_0440u32) == 1u64 // ins v0.d[0], v2.d[0]
+
+    provide { port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let ctx = x86_interp.InterpCtx.default()
+        let data: Vec<u8> = []
+        push_u64_le(mut data, 0x1111_2222_3333_4444u64)
+        push_u64_le(mut data, 0x5555_6666_7777_8888u64)
+        push_u64_le(mut data, 0u64)
+        push_u64_le(mut data, 0x0000_0001_0000_0000u64) // non-zero high 64 of ymm_hi
+        push_u64_le(mut data, 0xAAAAu64)
+        push_u64_le(mut data, 0xBBBBu64)
+        push_u64_le(mut data, 0u64)
+        push_u64_le(mut data, 0u64) // zero ymm_hi
+
+        let init = x86_cpu.Cpu.new()
+        init.gpr[x86_cpu.GPR_RDI] = DATA_PTR_SENTINEL
+        init.xmm_set(0u8, std.f64.to_bits(3.0f64), 0xDEAD_BEEF_CAFE_BABEu64)
+        init.xmm_set(1u8, std.f64.to_bits(4.5f64), 0x1234_5678_9ABC_DEF0u64)
+        init.xmm_set(2u8, std.f32.to_bits(2.0f32).to_u64() | 0xFACE_0000_0000_0000u64, 0x9999_8888_7777_6666u64)
+        init.xmm_set(3u8, std.f32.to_bits(5.5f32).to_u64() | 0xBEEF_0000_0000_0000u64, 0x1111_0000_2222_0000u64)
+        let code: [u8; 25] = [
+            0xC5u8, 0xFCu8, 0x10u8, 0x27u8,       // vmovups ymm4, [rdi] (sets dirty bit 4)
+            0xC5u8, 0xFCu8, 0x10u8, 0x6Fu8, 0x20u8, // vmovups ymm5, [rdi+0x20] (clears dirty bit 5)
+            0xC5u8, 0xD4u8, 0x57u8, 0xE5u8,       // vxorps ymm4, ymm5, ymm5 (clears dirty bit 4)
+            0xC5u8, 0xFBu8, 0x58u8, 0xE1u8,       // vaddsd xmm4, xmm0, xmm1 (d != s1)
+            0xC5u8, 0xFAu8, 0x59u8, 0xD3u8,       // vmulss xmm2, xmm0, xmm3 (d != s1)
+            0xC5u8, 0xEAu8, 0x58u8, 0xD2u8,       // vaddss xmm2, xmm2, xmm2 (d == s1 == s2)
+        ]
+        let prog: Vec<u8> = []
+        push_bytes(mut prog, code)
+        push_bytes(mut prog, [
+            0xC5u8, 0xFCu8, 0x10u8, 0x37u8, // vmovups ymm6, [rdi] (leaves dirty bit 6 set)
+            0xC5u8, 0xFAu8, 0x5Cu8, 0xC9u8, // vsubss xmm1, xmm0, xmm1 (d == s2)
+            0xC3u8,
+        ])
+        let (rv, jcpu) = run_parity(prog.view_of(), init, data.view_of(), ctx, 32u64, true)?
+        assert rv.stop == .Returned && rv.bailouts == 0u64
+        assert jcpu.xmm_get(4u8).1 == 0xDEAD_BEEF_CAFE_BABEu64
+        assert jcpu.xmm_get(1u8).1 == 0xDEAD_BEEF_CAFE_BABEu64
+        assert (jcpu.jx.ymm_dirty & (1u16 << 6u16)) != 0u16
+        assert (jcpu.jx.ymm_dirty & (1u16 << 4u16)) == 0u16
+        assert (jcpu.jx.ymm_dirty & (1u16 << 5u16)) == 0u16
+    }
+}
+
+test "patch links batch and jit cache link pending" {
+    provide { port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let empty: [LinkPatch; 0] = []
+        assert patch_links_batch(empty)? == 0u64
+
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(64u64 * 1024u64)?
+        defer {
+            let _ = try arena.close()
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+        }
+        let a_rip = code_pg
+        let b_real = a_rip + 4u64
+        let c_rip = code_pg + 0x20u64
+        // A: `test eax, eax; je C` (`85 C0 74 1C` -> fallthrough `a_rip + 4`, taken `a_rip + 0x20`).
+        port_guest_mem.write_from(a_rip, [0x85u8, 0xC0u8, 0x74u8, 0x1Cu8])?
+        port_guest_mem.write_from(b_real, [0xB8u8, 1u8, 0u8, 0u8, 0u8, 0xC3u8])?
+        port_guest_mem.write_from(c_rip, [0xB8u8, 2u8, 0u8, 0u8, 0u8, 0xC3u8])?
+
+        let dc = x86_exec.DecodeCache.new()
+        let jc = JitCache.with_chaining(false)
+        let opts = JitOptions.default()
+        for rip in [a_rip, b_real, c_rip] {
+            let .Compiled(blk) = (compile_from_guest_with_opts(rip, 16u32, 64u32, opts, mut dc, mut arena)?) else {
+                assert false
+                return
+            }
+            jc.insert(move blk)?
+        }
+        assert jc.stats().links_patched == 0u64
+        assert jc.link_pending()? == 0u64 // disabled
+
+        let slot0: u64 = 0u64
+        let slot1: u64 = 0u64
+        if jc.peek(a_rip) is .Some(ba) {
+            assert ba.links.len() == 2u64
+            slot0 = ba.host_addr + ba.links[0u64].word_offset.to_u64() * 4u64
+            slot1 = ba.host_addr + ba.links[1u64].word_offset.to_u64() * 4u64
+        }
+        assert port_guest_mem.rd_u32(slot0)? == A64_NOP
+        assert port_guest_mem.rd_u32(slot1)? == A64_NOP
+
+        // Invalid second address rejects entire batch before mutating `slot0`.
+        let bad: [LinkPatch; 2] = [
+            LinkPatch { patch_addr: slot0, word: 0x1400_0001u32 },
+            LinkPatch { patch_addr: slot1 + 2u64, word: A64_NOP },
+        ]
+        assert (try patch_links_batch(bad)) is .Err(.InvalidLinkIndex)
+        assert port_guest_mem.rd_u32(slot0)? == A64_NOP
+
+        // Batch-link both edges of A under one W^X toggle.
+        jc.enable_chaining = true
+        assert jc.link_pending()? == 2u64
+        assert jc.stats().links_patched == 2u64
+        assert port_guest_mem.rd_u32(slot0)? != A64_NOP
+        assert port_guest_mem.rd_u32(slot1)? != A64_NOP
+
+        let ctx = x86_interp.InterpCtx.default()
+        let rsp_top = stack_pg + stack_len - 0x40u64
+        for in_ax in [0u64, 5u64] {
+            port_guest_mem.wr_u64(rsp_top, ctx.return_sentinel)?
+            let c = x86_cpu.Cpu.new()
+            c.rip = a_rip
+            c.write_gpr(.RSP, rsp_top)
+            c.write_gpr(.RAX, in_ax)
+            let r = run_jit_loop(mut c, ctx, 16u64, JitRunConfig.default(), mut dc, mut arena, mut jc)?
+            assert r.stop == .Returned && r.blocks_entered == 1u64
+            let want = if in_ax == 0u64 { 2u64 } else { 1u64 }
+            assert c.gpr[x86_cpu.GPR_RAX] == want
+        }
+
+        // Batch-unpatch both slots back to `A64_NOP`.
+        let restore: [LinkPatch; 2] = [
+            LinkPatch { patch_addr: slot0, word: A64_NOP },
+            LinkPatch { patch_addr: slot1, word: A64_NOP },
+        ]
+        assert patch_links_batch(restore)? == 2u64
+        assert port_guest_mem.rd_u32(slot0)? == A64_NOP
+        assert port_guest_mem.rd_u32(slot1)? == A64_NOP
+    }
+}

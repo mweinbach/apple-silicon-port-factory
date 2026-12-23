@@ -392,12 +392,16 @@ test "pure abi constants errors bailouts and encodings" {
     let expected_ldr_ic: u32 = 0xF940_0000u32 | ((x86_cpu.OFF_IC_TABLE.to_u32() / 8u32) << 10) | (28u32 << 5) | 1u32
     assert contains_word(iw, expected_ldr_ic)
     let br_count: u32 = 0u32
+    let ldar_count: u32 = 0u32
     for w in iw {
         if w == 0xD61F_0060u32 { // br x3
             br_count += 1u32
         }
+        if (w & 0x3FFF_FC00u32) == 0x08DF_FC00u32 { // ldar*
+            ldar_count += 1u32
+        }
     }
-    assert br_count == 3u32
+    assert br_count == 3u32 && ldar_count == 0u32
     assert is_ext_mnemonic(ins2(.Paddusb, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0u64))
     assert is_ext_mnemonic(ins2(.Xchg, mem_base_disp(.RDI, 0i64, 8u8), x86_ir.Operand.reg(.RAX), 0u32, 64u16, 0u64))
     assert !is_ext_mnemonic(ins2(.Add, x86_ir.Operand.reg(.RAX), x86_ir.Operand.reg(.RCX), 0u32, 64u16, 0u64))
@@ -1189,5 +1193,148 @@ test "live wx polymorphic inline cache hits misses invalidation and rx immutabil
         for i in 0u64..rw_len {
             assert port_guest_mem.rd_u32(ret_host + i * 4u64)? == ret_ext.block.aot_words[i]
         }
+    }
+}
+
+priv fn ext_has_tso_ord(words: [u32]) -> bool {
+    for w in words {
+        let is_ldapr = (w & 0x3FFF_FC00u32) == 0x38BF_C000u32
+        let is_stlr = (w & 0x3FFF_FC00u32) == 0x089F_FC00u32
+        let is_dmb = w == 0xD503_3BBFu32 || w == 0xD503_39BFu32 || w == 0xD503_3ABFu32
+        if is_ldapr || is_stlr || is_dmb {
+            return true
+        }
+    }
+    false
+}
+
+test "phase 0c and 1a minmax daz gs teb stack tso ro range and dmb ishst" {
+    let def = x86_jit.JitOptions.default()
+    let dmb_ish: u32 = 0xD503_3BBFu32
+    let dmb_ishld: u32 = 0xD503_39BFu32
+    let dmb_ishst: u32 = 0xD503_3ABFu32
+
+    // Non-atomic stores emit `dmb ishst`, never `dmb ish`; `LOCK` atomics retain `dmb ish`.
+    let st64 = compile_ext_insn(ins2(.Mov, mem_base_disp(.RDI, 0i64, 8u8), x86_ir.Operand.reg(.RAX), 0u32, 64u16, 0x1000u64), def)?
+    assert !contains_word(st64.aot_words.view_of(), dmb_ish) && contains_word(st64.aot_words.view_of(), dmb_ishst)
+    let st128 = compile_ext_insn(ins2(.Movups, mem_base_disp(.RDI, 0i64, 16u8), x86_ir.Operand.reg(.XMM0), 0u32, 128u16, 0x1000u64), def)?
+    assert !contains_word(st128.aot_words.view_of(), dmb_ish) && contains_word(st128.aot_words.view_of(), dmb_ishst)
+    let lck = compile_ext_insn(ins2(.Add, mem_base_disp(.RDI, 0i64, 8u8), x86_ir.Operand.imm(1u64, 8u16), x86_ir.InsnFlags.LOCK, 64u16, 0x1000u64), def)?
+    assert contains_word(lck.aot_words.view_of(), dmb_ish)
+
+    // `stack_tso = false` skips TSO on `[rsp+disp]`, `call` push, and `ret` pop, while keeping `[rdi+disp]` TSO.
+    let no_stso = def
+    no_stso.stack_tso = false
+    let rsp_ld = compile_ext_insn(ins2(.Mov, x86_ir.Operand.reg(.RAX), mem_base_disp(.RSP, 0x18i64, 8u8), 0u32, 64u16, 0x1000u64), no_stso)?
+    assert !ext_has_tso_ord(rsp_ld.aot_words.view_of())
+    let exp_ldr_rsp18: u32 = 0xF940_0000u32 | ((0x18u32 / 8u32) << 10) | (6u32 << 5) | 0u32
+    assert contains_word(rsp_ld.aot_words.view_of(), exp_ldr_rsp18)
+    let rsp_v = compile_ext_insn(ins2(.Movups, x86_ir.Operand.reg(.XMM0), mem_base_disp(.RSP, 0x20i64, 16u8), 0u32, 128u16, 0x1000u64), no_stso)?
+    assert !ext_has_tso_ord(rsp_v.aot_words.view_of())
+    let call_b = compile_ext_insn(ins1(.Call, x86_ir.Operand.reg(.RCX), 0u32, 64u16, 0x1000u64), no_stso)?
+    assert !ext_has_tso_ord(call_b.aot_words.view_of())
+    let ret_b = compile_ext_insn(ins0(.Ret, 0u32, 0x1000u64), no_stso)?
+    assert !ext_has_tso_ord(ret_b.aot_words.view_of())
+    let rdi_ld = compile_ext_insn(ins2(.Mov, x86_ir.Operand.reg(.RAX), mem_base_disp(.RDI, 0x18i64, 8u8), 0u32, 64u16, 0x1000u64), no_stso)?
+    assert ext_has_tso_ord(rdi_ld.aot_words.view_of())
+    // Register-indexed `bt [rsp], rax` keeps TSO because the dynamic index moves off `[rsp]`.
+    let bt_reg = compile_ext_insn(ins2(.Bt, mem_base_disp(.RSP, 0i64, 8u8), x86_ir.Operand.reg(.RAX), 0u32, 64u16, 0x1000u64), no_stso)?
+    assert ext_has_tso_ord(bt_reg.aot_words.view_of())
+
+    // `ro_base..ro_end` elides TSO only on fully-contained RIP-relative loads.
+    let ro_opts = def
+    ro_opts.ro_base = 0x5000u64
+    ro_opts.ro_end = 0x5100u64
+    let rip_in_mem = x86_ir.Operand.mem(x86_ir.MemOp { disp: 0x3FFCi64, base: .RIP, index: .None, scale: 0u8, seg: .None, size_bytes: 16u8 })
+    let rip_in = compile_ext_insn(ins2(.Movups, x86_ir.Operand.reg(.XMM0), rip_in_mem, 0u32, 128u16, 0x1000u64), ro_opts)?
+    assert !contains_word(rip_in.aot_words.view_of(), dmb_ishld)
+    let rip_edge_mem = x86_ir.Operand.mem(x86_ir.MemOp { disp: 0x40F4i64, base: .RIP, index: .None, scale: 0u8, seg: .None, size_bytes: 16u8 })
+    let rip_edge = compile_ext_insn(ins2(.Movups, x86_ir.Operand.reg(.XMM0), rip_edge_mem, 0u32, 128u16, 0x1000u64), ro_opts)?
+    assert contains_word(rip_edge.aot_words.view_of(), dmb_ishld)
+    let rip_st = compile_ext_insn(ins2(.Movups, rip_in_mem, x86_ir.Operand.reg(.XMM0), 0u32, 128u16, 0x1000u64), ro_opts)?
+    assert contains_word(rip_st.aot_words.view_of(), dmb_ishst)
+
+    // `FS:` still bails even when `gs_teb = true`.
+    let gs_opts = def
+    gs_opts.gs_teb = true
+    let fs_mem = x86_ir.Operand.mem(x86_ir.MemOp { disp: 0x10i64, base: .None, index: .None, scale: 0u8, seg: .FS, size_bytes: 8u8 })
+    assert (compile_ext_block_outcome([ins2(.Mov, x86_ir.Operand.reg(.RAX), fs_mem, 0u32, 64u16, 0x1000u64)], gs_opts)?)
+        is .Bailout { reason: .UnsupportedSegment { seg: .FS }, .. }
+
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        let (teb_pg, teb_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(128u64 * 1024u64)?
+        defer {
+            let _ = try arena.close()
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+            let _ = try port_guest_mem.vm_free(teb_pg, teb_len)
+        }
+
+        // `minps`/`maxps`/`minpd`/`maxpd` under `hw_fpcr = true` bail when `MXCSR.DAZ = 1` (`0x9FC0`).
+        let hw_opts = def
+        hw_opts.hw_fpcr = true
+        let mx_ftz_daz: u32 = 0x9FC0u32
+        let orig_x0 = (0x8000_0001_0000_0001u64, 0x0000_0000_0000_0001u64)
+        for mn in [x86_ir.Mnemonic.Minps, .Maxps, .Minpd, .Maxpd] {
+            let c = seed_cpu()
+            c.set_mxcsr(mx_ftz_daz)
+            c.xmm_set(0u8, orig_x0.0, orig_x0.1)
+            c.xmm_set(1u8, 0u64, 0u64)
+            let r = run_single_ext(mut arena, cpu_pg, ins2(mn, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x4000u64), hw_opts, mut c, 8u64)?
+            assert r.reason == .Bailout && r.raw_x0 == x86_jit.EXIT_BAILOUT
+            assert c.rip == 0x4000u64 && r.insns_executed == 0u64 && c.xmm_get(0u8) == orig_x0
+        }
+        // `[addps; minps]` under `hw_fpcr = true` with `MXCSR = 0x9FC0`: `addps` runs, `minps` bails!
+        let blk = compile_ext_block([
+            ins2(.Addps, x86_ir.Operand.reg(.XMM2), x86_ir.Operand.reg(.XMM3), 0u32, 128u16, 0x5000u64),
+            ins2(.Minps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x5004u64),
+        ], hw_opts)?
+        let _ = x86_jit.emit_block_to_arena(mut blk, mut arena)?
+        let c2 = seed_cpu()
+        c2.set_mxcsr(mx_ftz_daz)
+        c2.xmm_set(0u8, orig_x0.0, orig_x0.1)
+        c2.xmm_set(1u8, 0u64, 0u64)
+        c2.xmm_set(2u8, 0u64, 0u64)
+        c2.xmm_set(3u8, 0u64, 0u64)
+        let r2 = x86_jit.exec_block_with_buf(blk.host_addr, cpu_pg, mut c2, 8u64)?
+        assert r2.reason == .Bailout && r2.insns_executed == 1u64 && c2.rip == 0x5004u64
+        assert c2.xmm_get(0u8) == orig_x0
+
+        // `minps` with `RC = RZ` (`DAZ == FTZ == 0`) stays in JIT under `hw_fpcr = true`.
+        let c3 = seed_cpu()
+        c3.set_mxcsr(x86_cpu.MXCSR_DEFAULT | (3u32 << x86_cpu.MXCSR_RC_SHIFT))
+        c3.xmm_set(0u8, std.f32.to_bits(3.0f32).to_u64(), 0u64)
+        c3.xmm_set(1u8, std.f32.to_bits(1.0f32).to_u64(), 0u64)
+        let r3 = run_single_ext(mut arena, cpu_pg, ins2(.Minps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x5100u64), hw_opts, mut c3, 8u64)?
+        assert r3.reason == .Fallthrough && c3.xmm_get(0u8).0 == std.f32.to_bits(1.0f32).to_u64()
+
+        // Live `gs_teb = true` addressing for `movups gs:[rdi+0x10]`, `mov rax, gs:[0x58]`, and `lock xadd gs:[0x60], rcx`.
+        port_guest_mem.wr_u64(teb_pg + 0x30u64, 0x1111_2222_3333_4444u64)?
+        port_guest_mem.wr_u64(teb_pg + 0x38u64, 0x5555_6666_7777_8888u64)?
+        port_guest_mem.wr_u64(teb_pg + 0x58u64, 0xCAFE_BABE_DEAD_BEEFu64)?
+        port_guest_mem.wr_u64(teb_pg + 0x60u64, 100u64)?
+        let gs_vec = x86_ir.Operand.mem(x86_ir.MemOp { disp: 0x10i64, base: .RDI, index: .None, scale: 0u8, seg: .GS, size_bytes: 16u8 })
+        let gs_abs = x86_ir.Operand.mem(x86_ir.MemOp { disp: 0x58i64, base: .None, index: .None, scale: 0u8, seg: .GS, size_bytes: 8u8 })
+        let gs_lck = x86_ir.Operand.mem(x86_ir.MemOp { disp: 0x60i64, base: .None, index: .None, scale: 0u8, seg: .GS, size_bytes: 8u8 })
+        let gblk = compile_ext_block([
+            ins2(.Movups, x86_ir.Operand.reg(.XMM0), gs_vec, 0u32, 128u16, 0x6000u64),
+            ins2(.Mov, x86_ir.Operand.reg(.RAX), gs_abs, 0u32, 64u16, 0x6004u64),
+            ins2(.Xadd, gs_lck, x86_ir.Operand.reg(.RCX), x86_ir.InsnFlags.LOCK, 64u16, 0x6008u64),
+        ], gs_opts)?
+        let _ = x86_jit.emit_block_to_arena(mut gblk, mut arena)?
+        let gc = seed_cpu()
+        gc.jx.teb = teb_pg
+        gc.write_gpr(.RDI, 0x20u64)
+        gc.write_gpr(.RCX, 23u64)
+        let gr = x86_jit.exec_block_with_buf(gblk.host_addr, cpu_pg, mut gc, 8u64)?
+        assert gr.reason == .Fallthrough && gr.insns_executed == 3u64
+        assert gc.xmm_get(0u8) == (0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64)
+        assert gc.gpr[x86_cpu.GPR_RAX] == 0xCAFE_BABE_DEAD_BEEFu64
+        assert gc.gpr[x86_cpu.GPR_RCX] == 100u64
+        assert port_guest_mem.rd_u64(teb_pg + 0x60u64)? == 123u64
     }
 }

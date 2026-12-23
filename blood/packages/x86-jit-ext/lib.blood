@@ -74,6 +74,7 @@ priv const O_PFV: u32 = x86_cpu.OFF_PFV.to_u32()
 priv const O_BUDGET: u32 = x86_cpu.OFF_BUDGET.to_u32()
 priv const O_TARGET: u32 = x86_cpu.OFF_TARGET.to_u32()
 priv const O_CTX_ENTRY: u32 = x86_cpu.OFF_CTX_ENTRY.to_u32()
+priv const O_TEB: u32 = x86_cpu.OFF_TEB.to_u32()
 priv const O_MXCSR: u32 = x86_cpu.OFF_MXCSR.to_u32()
 priv const O_IC_TABLE: u32 = x86_cpu.OFF_IC_TABLE.to_u32()
 
@@ -156,6 +157,7 @@ pub struct ExtEmitter {
     priv links: Vec<x86_jit.BlockLink>
     priv ic_sites: Vec<IcSiteDesc>
     priv mxcsr_checked: bool
+    priv mxcsr_no_daz_checked: bool
 }
 
 /// Create a fresh standalone `ExtEmitter` targeting `entry_rip` with `opts`.
@@ -182,6 +184,7 @@ pub fn ExtEmitter.with_asm(
         links: []
         ic_sites: []
         mxcsr_checked: false
+        mxcsr_no_daz_checked: false
     }
 }
 
@@ -471,6 +474,14 @@ priv fn lower_one_ext_insn(
     if check_ext_insn_common(ins) is .Some(reason) {
         return .Bailout(reason)
     }
+    if !em.opts.gs_teb {
+        for oi in 0u8..ins.op_count {
+            let op = ins.op(oi)
+            if op.kind == .Mem && op.mem.seg == .GS {
+                return .Bailout(.UnsupportedSegment { seg: .GS })
+            }
+        }
+    }
     if try_lower_atomic(mut em, ins, done_count) is .Some(step) {
         return step
     }
@@ -616,6 +627,27 @@ priv fn emit_mxcsr_default_guard(mut em: ExtEmitter, at_rip: u64, done_count: u3
     em.mxcsr_checked = true
 }
 
+/// Guard once per block that `MXCSR.DAZ == 0` when `opts.hw_fpcr` is `true`.
+/// Packed `minps`/`maxps`/`minpd`/`maxpd` lower to `FCMGT + BSL`, which copies
+/// raw unflushed subnormal bits even when `FPCR.FZ = 1` (`MXCSR = 0x9FC0`,
+/// `FTZ == DAZ == 1`). When `opts.hw_fpcr` is `false`, `emit_mxcsr_default_guard`
+/// already enforces `DAZ == 0`.
+priv fn emit_mxcsr_no_daz_guard(mut em: ExtEmitter, at_rip: u64, done_count: u32) {
+    if !em.opts.hw_fpcr || em.mxcsr_no_daz_checked {
+        return
+    }
+    em.asm.ldr(32u32, R_TMP, R_CPU, O_MXCSR)
+    emit_logic_imm(mut em, false, 3u32, R_ZR, R_TMP, x86_cpu.MXCSR_DAZ_BIT.to_u64(), R_TMP2)
+    let fail_br = em.asm.bcond(a64_encode.NE)
+    em.bail_sites.push(ExtBailSite {
+        branch_pos: fail_br
+        at_rip
+        done_count
+        kind: .MxcsrNonDefault
+    })
+    em.mxcsr_no_daz_checked = true
+}
+
 /// Emit `tst addr, #(align - 1); b.ne bail` for power-of-two `align > 1`.
 /// Clobbers `NZCV` (and `R_TMP` only if `align - 1` is not a logical immediate).
 priv fn emit_align_guard(
@@ -655,7 +687,9 @@ priv fn last_bits_off(idx: u8) -> u32 {
 }
 
 priv fn validate_mem(ins: x86_ir.DecodedInsn, mem: x86_ir.MemOp) -> Option<x86_jit.BailoutReason> {
-    if mem.seg == .GS || mem.seg == .FS {
+    // In 64-bit mode CS/DS/ES/SS bases are architecturally zero; FS always bails
+    // out, and GS is permitted only when `em.opts.gs_teb` is checked in `lower_one_ext_insn`.
+    if mem.seg == .FS {
         return .Some(.UnsupportedSegment { seg: mem.seg })
     }
     if ins.addr_size_bits != 64u8 && ins.addr_size_bits != 32u8 {
@@ -793,6 +827,70 @@ priv fn emit_store_gpr(mut em: ExtEmitter, r: x86_ir.Reg, src: u32) {
     }
 }
 
+@overflow(wrap)
+priv fn emit_eff_addr_noseg(
+    mut em: ExtEmitter,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    dst: u32,
+) {
+    let base_is_gpr = !mem.base.is_none() && mem.base != .RIP && mem.base != .EIP
+    let has_index = !mem.index.is_none()
+    let is_a32 = addr_size_bits == 32u8
+        || mem.base == .EIP
+        || (base_is_gpr && mem.base.is_gpr() && mem.base.bit_width() == 32u16)
+        || (has_index && mem.index.is_gpr() && mem.index.bit_width() == 32u16)
+    let shift: u32 = match mem.scale {
+        2u8 => 1u32
+        4u8 => 2u32
+        8u8 => 3u32
+        _ => 0u32
+    }
+    let aw: a64_encode.RegWidth = if is_a32 { .W32 } else { .W64 }
+    let already_zext32 = false
+
+    if mem.base == .RIP || mem.base == .EIP {
+        let base_ip = if mem.base == .EIP { next_ip & 0xFFFF_FFFFu64 } else { next_ip }
+        let folded = base_ip + mem.disp.cast_unsigned()
+        let val = if is_a32 { folded & 0xFFFF_FFFFu64 } else { folded }
+        em.asm.mov_imm(!is_a32, dst, val)
+        already_zext32 = is_a32
+    } else if base_is_gpr {
+        emit_load_gpr(mut em, mem.base, dst)
+        if mem.base.bit_width() == 32u16 {
+            already_zext32 = true
+        }
+        if mem.disp != 0i64 {
+            em.asm.add_imm(!is_a32, dst, dst, mem.disp)
+            already_zext32 = is_a32
+        }
+    } else if has_index && mem.disp == 0i64 {
+        if shift == 0u32 {
+            emit_load_gpr(mut em, mem.index, dst)
+            if is_a32 && mem.index.bit_width() != 32u16 {
+                em.asm.mov_rr(false, dst, dst)
+            }
+        } else {
+            emit_load_gpr(mut em, mem.index, R_TMP)
+            em.asm.addsub_rr(aw, .Add, .No, dst, R_ZR, R_TMP, shift)
+        }
+        return
+    } else {
+        em.asm.mov_imm(!is_a32, dst, mem.disp.cast_unsigned())
+        already_zext32 = is_a32
+    }
+
+    if has_index {
+        emit_load_gpr(mut em, mem.index, R_TMP)
+        em.asm.addsub_rr(aw, .Add, .No, dst, dst, R_TMP, shift)
+        already_zext32 = is_a32
+    }
+    if is_a32 && !already_zext32 {
+        em.asm.mov_rr(false, dst, dst)
+    }
+}
+
 priv fn emit_eff_addr(
     mut em: ExtEmitter,
     mem: x86_ir.MemOp,
@@ -800,44 +898,111 @@ priv fn emit_eff_addr(
     next_ip: u64,
     dst: u32,
 ) {
-    let is_a32 = addr_size_bits == 32u8
-    em.asm.mov_imm(true, dst, mem.disp.cast_unsigned())
-    if !mem.base.is_none() {
-        if mem.base == .RIP {
-            em.asm.mov_imm(true, R_TMP, next_ip)
-            em.asm.addsub_rr(.W64, .Add, .No, dst, dst, R_TMP, 0u32)
-        } else if mem.base == .EIP {
-            em.asm.mov_imm(false, R_TMP, next_ip & 0xFFFF_FFFFu64)
-            em.asm.addsub_rr(.W64, .Add, .No, dst, dst, R_TMP, 0u32)
-            is_a32 = true
+    if mem.seg == .GS && em.opts.gs_teb && mem.base.is_none() && mem.index.is_none() {
+        let disp = if addr_size_bits == 32u8 {
+            (mem.disp.cast_unsigned() & 0xFFFF_FFFFu64).cast_signed()
         } else {
-            if mem.base.is_gpr() && mem.base.bit_width() == 32u16 {
-                is_a32 = true
-            }
-            emit_load_gpr(mut em, mem.base, R_TMP)
-            em.asm.addsub_rr(.W64, .Add, .No, dst, dst, R_TMP, 0u32)
+            mem.disp
         }
+        em.asm.ldr(64u32, dst, R_CPU, O_TEB)
+        if disp != 0i64 {
+            em.asm.add_imm(true, dst, dst, disp)
+        }
+        return
     }
-    if !mem.index.is_none() {
-        if mem.index.is_gpr() && mem.index.bit_width() == 32u16 {
-            is_a32 = true
-        }
-        emit_load_gpr(mut em, mem.index, R_TMP)
-        let shift: u32 = match mem.scale {
-            2u8 => 1u32
-            4u8 => 2u32
-            8u8 => 3u32
-            _ => 0u32
-        }
-        em.asm.addsub_rr(.W64, .Add, .No, dst, dst, R_TMP, shift)
-    }
-    if is_a32 {
-        em.asm.mov_rr(false, dst, dst)
+    emit_eff_addr_noseg(mut em, mem, addr_size_bits, next_ip, dst)
+    if mem.seg == .GS && em.opts.gs_teb {
+        em.asm.ldr(64u32, R_TMP, R_CPU, O_TEB)
+        em.asm.addsub_rr(.W64, .Add, .No, dst, dst, R_TMP, 0u32)
     }
 }
 
-priv fn emit_load_mem(mut em: ExtEmitter, addr: u32, bits: u32, dst: u32) {
-    if !em.opts.tso {
+priv fn is_stack_mem(mem: x86_ir.MemOp) -> bool {
+    mem.seg != .GS && mem.seg != .FS && mem.base == .RSP && mem.index.is_none()
+}
+
+@overflow(wrap)
+priv fn is_ro_rip_mem(
+    opts: x86_jit.JitOptions,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    access_bytes: u64,
+) -> bool {
+    if opts.ro_base >= opts.ro_end || access_bytes == 0u64 {
+        return false
+    }
+    if mem.seg == .GS || mem.seg == .FS || !mem.index.is_none() {
+        return false
+    }
+    if mem.base != .RIP && mem.base != .EIP {
+        return false
+    }
+    let addr = if mem.base == .EIP || addr_size_bits == 32u8 {
+        (next_ip + mem.disp.cast_unsigned()) & 0xFFFF_FFFFu64
+    } else {
+        next_ip + mem.disp.cast_unsigned()
+    }
+    if addr < opts.ro_base || addr > std.u64.MAX - access_bytes {
+        return false
+    }
+    addr + access_bytes <= opts.ro_end
+}
+
+priv fn mem_needs_load_tso(
+    opts: x86_jit.JitOptions,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    bytes: u64,
+) -> bool {
+    if !opts.tso {
+        return false
+    }
+    if !opts.stack_tso && is_stack_mem(mem) {
+        return false
+    }
+    if is_ro_rip_mem(opts, mem, addr_size_bits, next_ip, bytes) {
+        return false
+    }
+    true
+}
+
+priv fn mem_needs_store_tso(opts: x86_jit.JitOptions, mem: x86_ir.MemOp) -> bool {
+    if !opts.tso {
+        return false
+    }
+    if !opts.stack_tso && is_stack_mem(mem) {
+        return false
+    }
+    true
+}
+
+priv fn fits_uoff12(disp: i64, scale_bytes: u32) -> Option<u32> {
+    if disp < 0i64 || scale_bytes == 0u32 {
+        return .None
+    }
+    let u = disp.cast_unsigned()
+    let b = scale_bytes.to_u64()
+    if u % b == 0u64 && u / b < 4096u64 {
+        .Some(u.to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn can_fold_direct_uoff(mem: x86_ir.MemOp, addr_size_bits: u8, scale_bytes: u32) -> Option<u32> {
+    if addr_size_bits != 64u8 || mem.seg == .GS || mem.seg == .FS || !mem.index.is_none() {
+        return .None
+    }
+    if mem.base.is_none() || mem.base == .RIP || mem.base == .EIP || !mem.base.is_gpr() || mem.base.bit_width() != 64u16 {
+        return .None
+    }
+    fits_uoff12(mem.disp, scale_bytes)
+}
+
+priv fn emit_load_mem_tso(mut em: ExtEmitter, addr: u32, bits: u32, dst: u32, use_tso: bool) {
+    if !use_tso {
         em.asm.ldr(bits, dst, addr, 0u32)
         return
     }
@@ -856,8 +1021,8 @@ priv fn emit_load_mem(mut em: ExtEmitter, addr: u32, bits: u32, dst: u32) {
     em.asm.bind(done)
 }
 
-priv fn emit_store_mem(mut em: ExtEmitter, addr: u32, bits: u32, src: u32) {
-    if !em.opts.tso {
+priv fn emit_store_mem_tso(mut em: ExtEmitter, addr: u32, bits: u32, src: u32, use_tso: bool) {
+    if !use_tso {
         em.asm.str(bits, src, addr, 0u32)
         return
     }
@@ -871,23 +1036,131 @@ priv fn emit_store_mem(mut em: ExtEmitter, addr: u32, bits: u32, src: u32) {
     em.asm.stlr(bits, src, addr)
     let done = em.asm.b()
     em.asm.bind(unal)
-    em.asm.dmb_ish()
+    em.asm.dmb_ishst()
     em.asm.str(bits, src, addr, 0u32)
     em.asm.bind(done)
 }
 
-priv fn emit_load_mem128(mut em: ExtEmitter, addr: u32, vd: u32) {
-    em.asm.ldr_v(128u32, vd, addr, 0u32)
-    if em.opts.tso {
+priv fn emit_load_mem_op(
+    mut em: ExtEmitter,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    bits: u32,
+    dst: u32,
+) {
+    let bytes = bits / 8u32
+    let use_tso = mem_needs_load_tso(em.opts, mem, addr_size_bits, next_ip, bytes.to_u64())
+    if !use_tso {
+        if can_fold_direct_uoff(mem, addr_size_bits, bytes) is .Some(off) {
+            emit_load_gpr(mut em, mem.base, R_ADDR)
+            em.asm.ldr(bits, dst, R_ADDR, off)
+            return
+        }
+    }
+    emit_eff_addr(mut em, mem, addr_size_bits, next_ip, R_ADDR)
+    emit_load_mem_tso(mut em, R_ADDR, bits, dst, use_tso)
+}
+
+priv fn emit_store_mem_op(
+    mut em: ExtEmitter,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    bits: u32,
+    src: u32,
+) {
+    let bytes = bits / 8u32
+    let use_tso = mem_needs_store_tso(em.opts, mem)
+    if !use_tso {
+        if can_fold_direct_uoff(mem, addr_size_bits, bytes) is .Some(off) {
+            emit_load_gpr(mut em, mem.base, R_ADDR)
+            em.asm.str(bits, src, R_ADDR, off)
+            return
+        }
+    }
+    emit_eff_addr(mut em, mem, addr_size_bits, next_ip, R_ADDR)
+    emit_store_mem_tso(mut em, R_ADDR, bits, src, use_tso)
+}
+
+priv fn emit_store_mem_reuse_op(
+    mut em: ExtEmitter,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    bits: u32,
+    src: u32,
+) {
+    let bytes = bits / 8u32
+    let use_tso = mem_needs_store_tso(em.opts, mem)
+    if !use_tso {
+        if can_fold_direct_uoff(mem, addr_size_bits, bytes) is .Some(off) {
+            em.asm.str(bits, src, R_ADDR, off)
+            return
+        }
+    }
+    emit_store_mem_tso(mut em, R_ADDR, bits, src, use_tso)
+}
+
+priv fn emit_load_mem128_op(
+    mut em: ExtEmitter,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    vd: u32,
+    require_align: bool,
+    at_rip: u64,
+    done_count: u32,
+) {
+    let use_tso = mem_needs_load_tso(em.opts, mem, addr_size_bits, next_ip, 16u64)
+    if !use_tso {
+        if can_fold_direct_uoff(mem, addr_size_bits, 16u32) is .Some(off) {
+            emit_load_gpr(mut em, mem.base, R_ADDR)
+            if require_align {
+                emit_align_guard(mut em, R_ADDR, 16u64, at_rip, done_count, .AlignmentGp)
+            }
+            em.asm.ldr_v(128u32, vd, R_ADDR, off)
+            return
+        }
+    }
+    emit_eff_addr(mut em, mem, addr_size_bits, next_ip, R_ADDR)
+    if require_align {
+        emit_align_guard(mut em, R_ADDR, 16u64, at_rip, done_count, .AlignmentGp)
+    }
+    em.asm.ldr_v(128u32, vd, R_ADDR, 0u32)
+    if use_tso {
         em.asm.dmb_ishld()
     }
 }
 
-priv fn emit_store_mem128(mut em: ExtEmitter, addr: u32, vs: u32) {
-    if em.opts.tso {
-        em.asm.dmb_ish()
+priv fn emit_store_mem128_op(
+    mut em: ExtEmitter,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    vs: u32,
+    require_align: bool,
+    at_rip: u64,
+    done_count: u32,
+) {
+    let use_tso = mem_needs_store_tso(em.opts, mem)
+    if !use_tso {
+        if can_fold_direct_uoff(mem, addr_size_bits, 16u32) is .Some(off) {
+            emit_load_gpr(mut em, mem.base, R_ADDR)
+            if require_align {
+                emit_align_guard(mut em, R_ADDR, 16u64, at_rip, done_count, .AlignmentGp)
+            }
+            em.asm.str_v(128u32, vs, R_ADDR, off)
+            return
+        }
     }
-    em.asm.str_v(128u32, vs, addr, 0u32)
+    emit_eff_addr(mut em, mem, addr_size_bits, next_ip, R_ADDR)
+    if require_align {
+        emit_align_guard(mut em, R_ADDR, 16u64, at_rip, done_count, .AlignmentGp)
+    }
+    if use_tso {
+        em.asm.dmb_ishst()
+    }
+    em.asm.str_v(128u32, vs, R_ADDR, 0u32)
 }
 
 priv fn emit_read_int_op(
@@ -901,12 +1174,12 @@ priv fn emit_read_int_op(
     match op.kind {
         .Reg => {
             emit_load_gpr(mut em, op.reg, dst)
-            emit_zext(mut em, dst, bits)
+            // ARM64 `ldrb`/`ldrh`/32-bit `ldr` already zero-extend to 64 bits.
+            if op.reg.bit_width().to_u32() > bits {
+                emit_zext(mut em, dst, bits)
+            }
         }
-        .Mem => {
-            emit_eff_addr(mut em, op.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-            emit_load_mem(mut em, R_ADDR, bits, dst)
-        }
+        .Mem => emit_load_mem_op(mut em, op.mem, ins.addr_size_bits, ins.next_ip(), bits, dst)
         .Imm | .NearBranch | .FarBranch => {
             em.asm.mov_imm(true, dst, eval_imm(op, bits))
         }
@@ -924,10 +1197,7 @@ priv fn emit_write_int_op(
     let op = ins.op(index)
     match op.kind {
         .Reg => emit_store_gpr(mut em, op.reg, src)
-        .Mem => {
-            emit_eff_addr(mut em, op.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-            emit_store_mem(mut em, R_ADDR, bits, src)
-        }
+        .Mem => emit_store_mem_op(mut em, op.mem, ins.addr_size_bits, ins.next_ip(), bits, src)
         _ => {}
     }
 }
@@ -935,7 +1205,7 @@ priv fn emit_write_int_op(
 priv fn store_op0_reuse_addr(mut em: ExtEmitter, ins: x86_ir.DecodedInsn, bits: u32, src: u32) {
     let op0 = ins.op(0u8)
     if op0.kind == .Mem {
-        emit_store_mem(mut em, R_ADDR, bits, src)
+        emit_store_mem_reuse_op(mut em, op0.mem, ins.addr_size_bits, bits, src)
     } else if op0.kind == .Reg {
         emit_store_gpr(mut em, op0.reg, src)
     }
