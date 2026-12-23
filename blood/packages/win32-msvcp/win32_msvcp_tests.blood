@@ -1,0 +1,796 @@
+/// Unit tests for `win32_msvcp`: mutexes, condition variables, `_Lockit`,
+/// `_Thrd_*`, `xtime` / QPC, `msvcp140_atomic_wait`, throw helpers, error maps,
+/// `msvcp140_1` PMR, `msvcp140_2` `hypot3`, `concrt140` primitives, Win64
+/// `[rsp + 0x20 + k * 8]` stack arguments, unaligned `+1` guest buffers, and
+/// idempotent `MsvcpState.destroy()`.
+namespace win32_msvcp
+
+priv fn alloc_test_page() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let len = if ps == 0 { 4096 } else { ps }
+    let va = (try port_guest_mem.vm_alloc(0, len, port_guest_mem.PROT_RW, false)).ok() ?? 0
+    assert va != 0
+    let _ = (try port_guest_mem.zero(va, len)).is_ok()
+    va
+}
+
+priv fn free_test_page(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let len = if ps == 0 { 4096 } else { ps }
+    let _ = (try port_guest_mem.vm_free(va, len)).is_ok()
+}
+
+priv fn write_test_cstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let res = try win32_rt_base.write_cstr_u8(va, text.len() + 1, text)
+    assert res.is_ok()
+}
+
+priv fn read_test_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let res = try win32_rt_base.read_cstr_u8(va, 4096)
+    assert res.is_ok()
+    res.ok() ?? ""
+}
+
+priv layer FixedPredicate(result: bool): MsvcpCallbackRunner {
+    fn atomic_are_equal(
+        _fn_va: u64,
+        _storage: u64,
+        _comparand: u64,
+        _size: u64,
+        _param: u64,
+    ) -> bool fails { CallbackError } {
+        result
+    }
+
+    fn run_tp_work(
+        _callback_va: u64,
+        _instance_va: u64,
+        context_va: u64,
+        _work_va: u64,
+    ) fails { CallbackError } {
+        if context_va == 0 { fail .NullTarget }
+    }
+}
+
+priv layer RecordingTpRunner: MsvcpCallbackRunner needs { port_guest_mem.GuestMemSys } {
+    fn atomic_are_equal(
+        _fn_va: u64,
+        _storage: u64,
+        _comparand: u64,
+        _size: u64,
+        _param: u64,
+    ) -> bool fails { CallbackError } {
+        fail .Unavailable
+    }
+
+    fn run_tp_work(
+        _callback_va: u64,
+        _instance_va: u64,
+        context_va: u64,
+        _work_va: u64,
+    ) fails { CallbackError } {
+        if context_va != 0 {
+            let cur = port_guest_mem.GuestMemSys.rd_u64(context_va)
+            port_guest_mem.GuestMemSys.wr_u64(context_va, cur + 1)
+        }
+    }
+}
+
+test "registry registers all five dlls with unique tokens and byte reverse data" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = (try MsvcpState.default_new()).ok()
+        assert state.is_some()
+        if move state is .Some(st) {
+            defer st.destroy()
+            let reg = win32_abi_core.DllRegistry.new()
+            let count = register_exports(mut reg, st)
+            assert count == MSVCP_TOTAL_EXPORT_COUNT
+            assert reg.builtin_count() == MSVCP_TOTAL_EXPORT_COUNT
+            assert export_count_for_dll(MSVCP140_DLL) == 80
+            assert export_count_for_dll(MSVCP140_1_DLL) == 7
+            assert export_count_for_dll(MSVCP140_2_DLL) == 2
+            assert export_count_for_dll(MSVCP140_ATOMIC_WAIT_DLL) == 24
+            assert export_count_for_dll(CONCRT140_DLL) == 59
+
+            // Verify raw-string streambuf symbol and debug DLL alias resolution.
+            let sb = r#"?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ"#
+            assert (try reg.resolve_name("msvcp140.dll", sb)).is_ok()
+            assert (try reg.resolve_name("msvcp140_1d.dll", "_Aligned_get_default_resource")).is_ok()
+            assert (try reg.resolve_name("msvcp140_2d.dll", "__std_smf_hypot3")).is_ok()
+            assert (try reg.resolve_name("msvcp140_atomic_waitd.dll", "__std_atomic_wait_direct")).is_ok()
+            assert (try reg.resolve_name("concrt140d.dll", "?GetProcessorCount@Concurrency@@YAIXZ")).is_ok()
+
+            // Verify data export `_Byte_reverse_table`.
+            let rev_res = try reg.resolve_name("concrt140.dll", CONCRT_BYTE_REVERSE_TABLE_SYMBOL)
+            assert rev_res is .Ok(win32_abi_core.ExportTarget.DataPtr(_))
+            let tbl = st.byte_reverse_table()
+            assert tbl != 0
+            assert port_guest_mem.GuestMemSys.rd_u8(tbl + 0x00) == 0x00u8
+            assert port_guest_mem.GuestMemSys.rd_u8(tbl + 0x01) == 0x80u8
+            assert port_guest_mem.GuestMemSys.rd_u8(tbl + 0x80) == 0x01u8
+            assert port_guest_mem.GuestMemSys.rd_u8(tbl + 0xB4) == 0x2Du8
+            assert port_guest_mem.GuestMemSys.rd_u8(tbl + 0xFF) == 0xFFu8
+
+            // Token round-trip and misaligned/out-of-range rejection.
+            assert export_id_from_token(DISPATCH_BASE) == .Some(0)
+            assert export_id_from_token(DISPATCH_BASE + 1).is_none()
+            assert export_id_from_token(DISPATCH_BASE - DISPATCH_STRIDE).is_none()
+            assert export_id_from_token(DISPATCH_END).is_none()
+
+            // `register_exports_at` validation fails before mutating registry.
+            let empty_reg = win32_abi_core.DllRegistry.new()
+            assert (try register_exports_at(mut empty_reg, 0, 16, 0)) is .Err(.NullBase)
+            assert (try register_exports_at(mut empty_reg, 0x1000, 0, 0)) is .Err(.ZeroStride)
+            assert (try register_exports_at(mut empty_reg, std.u64.MAX - 8, 16, 0)) is .Err(.AddressOverflow)
+            assert empty_reg.builtin_count() == 0
+        }
+    }
+}
+
+test "mutex plain and recursive semantics on unaligned guest buffers" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Fixed(0, .Some(win32_abi_core.EPOCH_DIFF_100NS + 50_000_000)),
+    } {
+        let page = alloc_test_page()
+        defer free_test_page(page)
+        let st_opt = (try MsvcpState.default_new()).ok()
+        assert st_opt.is_some()
+        if move st_opt is .Some(st) {
+            defer st.destroy()
+
+            // Heap-allocated `_Mtx_init` into unaligned `+1` output slot.
+            let out_va = page + 1
+            assert mtx_init(mut st, out_va, MTX_PLAIN) == THRD_SUCCESS
+            let heap_mtx = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            assert heap_mtx != 0
+            assert st.mutex_count() == 1
+            assert mtx_current_owns(st, heap_mtx) == 0
+            assert mtx_lock(mut st, heap_mtx) == THRD_SUCCESS
+            assert mtx_current_owns(st, heap_mtx) == 1
+            // Non-recursive trylock returns THRD_BUSY; recursive lock returns THRD_ERROR (no deadlock).
+            assert mtx_trylock(mut st, heap_mtx) == THRD_BUSY
+            assert mtx_lock(mut st, heap_mtx) == THRD_ERROR
+            // Guest-mirrored count stays 1.
+            assert port_guest_mem.GuestMemSys.rd_u32(heap_mtx + MTX_OFF_COUNT) == 1u32
+            assert mtx_unlock(mut st, heap_mtx) == THRD_SUCCESS
+            assert mtx_current_owns(st, heap_mtx) == 0
+            // Double unlock fails honestly.
+            assert mtx_unlock(mut st, heap_mtx) == THRD_ERROR
+            // Clear/reset owner pair.
+            assert mtx_lock(mut st, heap_mtx) == THRD_SUCCESS
+            mtx_clear_owner(mut st, heap_mtx)
+            assert mtx_current_owns(st, heap_mtx) == 0
+            mtx_reset_owner(mut st, heap_mtx)
+            assert mtx_current_owns(st, heap_mtx) == 1
+            assert mtx_unlock(mut st, heap_mtx) == THRD_SUCCESS
+            // `_Mtx_getconcrtcs` points inside the 80-byte block.
+            assert mtx_getconcrtcs(mut st, heap_mtx) == heap_mtx + MTX_OFF_CONCRT_CS
+            // Destroy is idempotent.
+            mtx_destroy(mut st, heap_mtx)
+            mtx_destroy(mut st, heap_mtx)
+            assert st.mutex_count() == 0
+
+            // Recursive `_Mtx_init_in_situ` on unaligned `+1` buffer (80 bytes).
+            let rec_va = page + 65
+            let _ = (try port_guest_mem.fill(rec_va, 0xAAu8, MTX_IMP_SIZE)).is_ok()
+            mtx_init_in_situ(mut st, rec_va, MTX_PLAIN | MTX_RECURSIVE)
+            assert port_guest_mem.GuestMemSys.rd_u32(rec_va + MTX_OFF_TYPE) == (MTX_PLAIN | MTX_RECURSIVE).cast_unsigned()
+            assert port_guest_mem.GuestMemSys.rd_u32(rec_va + MTX_OFF_COUNT) == 0u32
+            assert mtx_lock(mut st, rec_va) == THRD_SUCCESS
+            assert mtx_trylock(mut st, rec_va) == THRD_SUCCESS
+            assert mtx_lock(mut st, rec_va) == THRD_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(rec_va + MTX_OFF_COUNT) == 3u32
+            assert mtx_current_owns(st, rec_va) == 1
+            assert mtx_unlock(mut st, rec_va) == THRD_SUCCESS
+            assert mtx_current_owns(st, rec_va) == 1
+            assert mtx_unlock(mut st, rec_va) == THRD_SUCCESS
+            assert mtx_unlock(mut st, rec_va) == THRD_SUCCESS
+            assert mtx_current_owns(st, rec_va) == 0
+            mtx_destroy_in_situ(mut st, rec_va)
+            assert st.mutex_count() == 0
+
+            // Timedlock with past deadline on held plain mutex returns THRD_TIMEDOUT.
+            let past_va = page + 257
+            port_guest_mem.GuestMemSys.wr_u64(past_va, 1u64)
+            port_guest_mem.GuestMemSys.wr_u32(past_va + 8, 0u32)
+            mtx_init_in_situ(mut st, rec_va, MTX_TIMED)
+            assert mtx_timedlock(mut st, rec_va, past_va) == THRD_SUCCESS
+            assert mtx_timedlock(mut st, rec_va, past_va) == THRD_TIMEDOUT
+            assert mtx_unlock(mut st, rec_va) == THRD_SUCCESS
+            mtx_destroy_in_situ(mut st, rec_va)
+
+            // Null checks.
+            assert mtx_init(mut st, 0, MTX_PLAIN) == THRD_ERROR
+            assert mtx_lock(mut st, 0) == THRD_ERROR
+            assert mtx_trylock(mut st, 0) == THRD_ERROR
+            assert mtx_unlock(mut st, 0) == THRD_ERROR
+            assert mtx_current_owns(st, 0) == 0
+        }
+    }
+}
+
+test "condvar timedwait immediate timeout preserves recursive lock and signal bumps generation" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Fixed(0, .Some(win32_abi_core.EPOCH_DIFF_100NS + 100_000_000)),
+    } {
+        let page = alloc_test_page()
+        defer free_test_page(page)
+        let st_opt = (try MsvcpState.default_new()).ok()
+        assert st_opt.is_some()
+        if move st_opt is .Some(st) {
+            defer st.destroy()
+
+            let mtx_va = page + 1
+            let cnd_va = page + 129
+            let xt_va = page + 257
+            let ready_va = page + 321
+
+            mtx_init_in_situ(mut st, mtx_va, MTX_PLAIN | MTX_RECURSIVE)
+            cnd_init_in_situ(mut st, cnd_va)
+            assert st.condvar_count() == 1
+            assert st.condvar_generation(cnd_va) == .Some(0)
+
+            // Lock recursively twice, then timedwait with an already-expired deadline (sec=5 < 10).
+            assert mtx_lock(mut st, mtx_va) == THRD_SUCCESS
+            assert mtx_lock(mut st, mtx_va) == THRD_SUCCESS
+            port_guest_mem.GuestMemSys.wr_u64(xt_va, 5u64)
+            port_guest_mem.GuestMemSys.wr_u32(xt_va + 8, 0u32)
+            assert cnd_timedwait(mut st, cnd_va, mtx_va, xt_va) == THRD_TIMEDOUT
+            // Mutex must be re-locked with exact recursion count 2!
+            assert mtx_current_owns(st, mtx_va) == 1
+            assert port_guest_mem.GuestMemSys.rd_u32(mtx_va + MTX_OFF_COUNT) == 2u32
+
+            // Signal and broadcast bump generation.
+            assert cnd_signal(mut st, cnd_va) == THRD_SUCCESS
+            assert st.condvar_generation(cnd_va) == .Some(1)
+            assert cnd_broadcast(mut st, cnd_va) == THRD_SUCCESS
+            assert st.condvar_generation(cnd_va) == .Some(2)
+
+            // At-thread-exit registration: sets *ready = 1, unlocks mutex once, broadcasts cnd.
+            assert mtx_unlock(mut st, mtx_va) == THRD_SUCCESS
+            port_guest_mem.GuestMemSys.wr_u32(ready_va, 0u32)
+            cnd_register_at_thread_exit(mut st, cnd_va, mtx_va, ready_va)
+            cnd_do_broadcast_at_thread_exit(mut st)
+            assert port_guest_mem.GuestMemSys.rd_u32(ready_va) == 1u32
+            assert mtx_current_owns(st, mtx_va) == 0
+            assert st.condvar_generation(cnd_va) == .Some(3)
+
+            // Waiting without owning mutex returns THRD_ERROR.
+            assert cnd_timedwait(mut st, cnd_va, mtx_va, xt_va) == THRD_ERROR
+
+            // Unregister suppresses broadcast.
+            port_guest_mem.GuestMemSys.wr_u32(ready_va, 0u32)
+            cnd_register_at_thread_exit(mut st, cnd_va, mtx_va, ready_va)
+            cnd_unregister_at_thread_exit(mut st, mtx_va)
+            cnd_do_broadcast_at_thread_exit(mut st)
+            assert port_guest_mem.GuestMemSys.rd_u32(ready_va) == 0u32
+            assert st.condvar_generation(cnd_va) == .Some(3)
+
+            // Heap `_Cnd_init` / `_Cnd_destroy`.
+            let cnd_out = page + 401
+            assert cnd_init(mut st, cnd_out) == THRD_SUCCESS
+            let heap_cnd = port_guest_mem.GuestMemSys.rd_u64(cnd_out)
+            assert heap_cnd != 0
+            assert st.condvar_count() == 2
+            cnd_destroy(mut st, heap_cnd)
+            cnd_destroy(mut st, heap_cnd)
+            cnd_destroy_in_situ(mut st, cnd_va)
+            mtx_destroy_in_situ(mut st, mtx_va)
+            assert st.condvar_count() == 0
+        }
+    }
+}
+
+test "lockit nested constructors and destructors plus streambuf and stdext mutex" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+    } {
+        let page = alloc_test_page()
+        defer free_test_page(page)
+        let st_opt = (try MsvcpState.default_new()).ok()
+        assert st_opt.is_some()
+        if move st_opt is .Some(st) {
+            defer st.destroy()
+
+            let l1 = page + 1
+            let l2 = page + 9
+            let r1 = dispatch_msvcp(mut st, "??0_Lockit@std@@QEAA@XZ", l1, 0, 0, 0, 0)
+            assert r1 == .Return(l1)
+            assert st.lockit_recursion(0) == 1
+            let r2 = dispatch_msvcp(mut st, "??0_Lockit@std@@QEAA@H@Z", l2, 0, 0, 0, 0)
+            assert r2 == .Return(l2)
+            assert st.lockit_recursion(0) == 2
+            assert dispatch_msvcp(mut st, "??1_Lockit@std@@QEAA@XZ", l2, 0, 0, 0, 0) == .Return(0)
+            assert st.lockit_recursion(0) == 1
+            assert dispatch_msvcp(mut st, "??1_Lockit@std@@QEAA@XZ", l1, 0, 0, 0, 0) == .Return(0)
+            assert st.lockit_recursion(0) == 0
+
+            // Slot 3 and static ctor/dtor.
+            let _ = dispatch_msvcp(mut st, "?_Lockit_ctor@_Lockit@std@@SAXH@Z", 3, 0, 0, 0, 0)
+            assert st.lockit_recursion(3) == 1
+            let _ = dispatch_msvcp(mut st, "?_Lockit_dtor@_Lockit@std@@SAXH@Z", 3, 0, 0, 0, 0)
+            assert st.lockit_recursion(3) == 0
+
+            // `basic_streambuf::_Lock` / `_Unlock` are clean no-ops.
+            let sb_lock = r#"?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ"#
+            let sb_unlock = r#"?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ"#
+            assert dispatch_msvcp(mut st, sb_lock, page + 32, 0, 0, 0, 0) == .Return(0)
+            assert dispatch_msvcp(mut st, sb_unlock, page + 32, 0, 0, 0, 0) == .Return(0)
+
+            // `stdext::threads::_Mtx_*` lifecycle.
+            let out_va = page + 65
+            let _ = dispatch_msvcp(mut st, "?_Mtx_new@threads@stdext@@YAXAEAPEAX@Z", out_va, 0, 0, 0, 0)
+            let cs_va = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            assert cs_va != 0
+            let _ = dispatch_msvcp(mut st, "?_Mtx_lock@threads@stdext@@YAXPEAX@Z", cs_va, 0, 0, 0, 0)
+            let _ = dispatch_msvcp(mut st, "?_Mtx_unlock@threads@stdext@@YAXPEAX@Z", cs_va, 0, 0, 0, 0)
+            let _ = dispatch_msvcp(mut st, "?_Mtx_delete@threads@stdext@@YAXPEAX@Z", cs_va, 0, 0, 0, 0)
+        }
+    }
+}
+
+test "time qpc xtime_get _Xtime_get_ticks and _Thrd helpers" {
+    let fixed_unix_ticks: i64 = 17_000_000_001_234_567
+    let offset_ticks: i64 = 20_000_000 // +2 seconds
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Fixed(0, .Some(win32_abi_core.EPOCH_DIFF_100NS + fixed_unix_ticks.cast_unsigned())),
+    } {
+        let page = alloc_test_page()
+        defer free_test_page(page)
+        let cfg = MsvcpConfig { num_cpus: 12, utc_offset_ticks: offset_ticks }
+        let st_opt = (try MsvcpState.new(cfg)).ok()
+        assert st_opt.is_some()
+        if move st_opt is .Some(st) {
+            defer st.destroy()
+
+            let f = query_perf_frequency()
+            let t0 = query_perf_counter()
+            let t1 = query_perf_counter()
+            assert f > 0
+            assert t1 >= t0
+
+            assert xtime_get_ticks(st) == fixed_unix_ticks + offset_ticks
+            let xt_va = page + 1
+            assert xtime_get(st, xt_va, TIME_UTC) == TIME_UTC
+            assert xtime_get(st, xt_va, 99) == 0
+            assert xtime_get(st, 0, TIME_UTC) == 0
+            assert port_guest_mem.GuestMemSys.rd_u64(xt_va).cast_signed() == 1_700_000_002
+            assert port_guest_mem.GuestMemSys.rd_u32(xt_va + 8).cast_signed() == 123_456_700
+            assert port_guest_mem.GuestMemSys.rd_u32(xt_va + 12) == 0u32
+
+            // `_Xtime_diff_to_millis2` rounds up sub-millisecond deltas.
+            let xt2_va = page + 33
+            port_guest_mem.GuestMemSys.wr_u64(xt2_va, 1_700_000_003u64)
+            port_guest_mem.GuestMemSys.wr_u32(xt2_va + 8, 123_456_701u32)
+            assert xtime_diff_to_millis2(xt2_va, xt_va) == 1001
+            assert xtime_diff_to_millis2(xt_va, xt2_va) == 0
+
+            // `_Thrd_*` identity and honest failure for unspawable threads.
+            assert thrd_hardware_concurrency(st) == 12
+            let tid = thrd_id()
+            assert tid != 0
+            let ta = page + 65
+            let tb = page + 97
+            assert thrd_current(ta) == ta
+            assert thrd_current(tb) == tb
+            assert port_guest_mem.GuestMemSys.rd_u64(ta) == win32_abi_core.CURRENT_THREAD_HANDLE
+            assert port_guest_mem.GuestMemSys.rd_u32(ta + 8) == tid
+            assert thrd_equal(ta, tb) == 1
+            port_guest_mem.GuestMemSys.wr_u32(tb + 8, tid + 1)
+            assert thrd_equal(ta, tb) == 0
+            assert thrd_start(ta, 0x1000, 0) == THRD_ERROR
+            assert thrd_join(ta, 0) == THRD_ERROR
+            assert thrd_detach(ta) == THRD_ERROR
+            assert thrd_exit(7).is_throw()
+            thrd_yield()
+        }
+    }
+}
+
+test "live clock xtime_get returns plausible unix timestamp" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Clock.Live,
+        win32_abi_core.RuntimeClock.Zero,
+    } {
+        let st_opt = (try MsvcpState.default_new()).ok()
+        assert st_opt.is_some()
+        if move st_opt is .Some(st) {
+            defer st.destroy()
+            let ticks = xtime_get_ticks(st)
+            assert ticks > 15_000_000_000_000_000
+        }
+    }
+}
+
+test "atomic_wait direct widths 1 2 4 8 unaligned plus notify cas128 indirect and crt alloc" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+    } {
+        let page = alloc_test_page()
+        defer free_test_page(page)
+        let st_opt = (try MsvcpState.default_new()).ok()
+        assert st_opt.is_some()
+        if move st_opt is .Some(st) {
+            defer st.destroy()
+
+            let s = page + 1
+            let c = page + 17
+
+            // Width 1
+            port_guest_mem.GuestMemSys.wr_u8(s, 0x12u8)
+            port_guest_mem.GuestMemSys.wr_u8(c, 0x12u8)
+            assert atomic_wait_direct(mut st, s, c, 1, 0) == 0
+            port_guest_mem.GuestMemSys.wr_u8(c, 0x13u8)
+            assert atomic_wait_direct(mut st, s, c, 1, win32_abi_core.INFINITE) == 1
+
+            // Width 2
+            port_guest_mem.GuestMemSys.wr_u16(s, 0x1234u16)
+            port_guest_mem.GuestMemSys.wr_u16(c, 0x1234u16)
+            assert atomic_wait_direct(mut st, s, c, 2, 0) == 0
+            port_guest_mem.GuestMemSys.wr_u16(c, 0x1235u16)
+            assert atomic_wait_direct(mut st, s, c, 2, win32_abi_core.INFINITE) == 1
+
+            // Width 4
+            port_guest_mem.GuestMemSys.wr_u32(s, 0xDEAD_BEEFu32)
+            port_guest_mem.GuestMemSys.wr_u32(c, 0xDEAD_BEEFu32)
+            assert atomic_wait_direct(mut st, s, c, 4, 0) == 0
+            port_guest_mem.GuestMemSys.wr_u32(c, 0xCAFE_BABEu32)
+            assert atomic_wait_direct(mut st, s, c, 4, 100) == 1
+
+            // Width 8 (unaligned)
+            port_guest_mem.GuestMemSys.wr_u64(s, 0x0102_0304_0506_0708u64)
+            port_guest_mem.GuestMemSys.wr_u64(c, 0x0102_0304_0506_0708u64)
+            assert atomic_wait_direct(mut st, s, c, 8, 0) == 0
+            port_guest_mem.GuestMemSys.wr_u64(c, 0x0102_0304_0506_0709u64)
+            assert atomic_wait_direct(mut st, s, c, 8, 100) == 1
+
+            // Invalid widths & null pointers
+            assert atomic_wait_direct(mut st, s, c, 3, 0) == 0
+            assert atomic_wait_direct(mut st, 0, c, 4, 0) == 0
+
+            // Notify bumps generation
+            atomic_notify_one_direct(mut st, s)
+            assert st.atomic_wait_generation(s) == .Some(1)
+            atomic_notify_all_direct(mut st, s)
+            assert st.atomic_wait_generation(s) == .Some(2)
+            atomic_notify_one_indirect(mut st, s)
+            atomic_notify_all_indirect(mut st, s)
+            assert st.indirect_wait_generation(s) == .Some(2)
+
+            // 128-bit CAS (unaligned destination & comparand)
+            assert atomic_has_cmpxchg16b() == 1
+            let d128 = page + 65
+            let cmp128 = page + 97
+            port_guest_mem.GuestMemSys.wr_u64(d128, 11)
+            port_guest_mem.GuestMemSys.wr_u64(d128 + 8, 22)
+            port_guest_mem.GuestMemSys.wr_u64(cmp128, 11)
+            port_guest_mem.GuestMemSys.wr_u64(cmp128 + 8, 22)
+            // Note: arg order is (dest, exchange_high, exchange_low, comparand_result).
+            assert atomic_compare_exchange_128(d128, 44, 33, cmp128) == 1u8
+            assert port_guest_mem.GuestMemSys.rd_u64(d128) == 33
+            assert port_guest_mem.GuestMemSys.rd_u64(d128 + 8) == 44
+            // Mismatch updates comparand with current value and returns 0.
+            assert atomic_compare_exchange_128(d128, 99, 88, cmp128) == 0u8
+            assert port_guest_mem.GuestMemSys.rd_u64(cmp128) == 33
+            assert port_guest_mem.GuestMemSys.rd_u64(cmp128 + 8) == 44
+
+            // Indirect wait uses Win64 stack args `[rsp + 0x20]` (are_equal) and `[rsp + 0x28]` (timeout_ms).
+            let rsp = page + 256
+            port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, 0x1234u64) // are_equal_fn
+            port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, 0u64)      // timeout_ms = 0
+            // Unwired callback runner reports honest Unsupported.
+            let unsup = dispatch_msvcp(mut st, "__std_atomic_wait_indirect", s, c, 8, 0, rsp)
+            assert unsup is .Unsupported { .. }
+            // Wired predicate returning false -> immediate 1 (mismatch).
+            provide { FixedPredicate(false) } {
+                let r = dispatch_msvcp_with_callbacks(mut st, "__std_atomic_wait_indirect", s, c, 8, 0, rsp)
+                assert r == .Return(1)
+            }
+            // Wired predicate returning true with timeout 0 -> immediate 0 (timeout).
+            provide { FixedPredicate(true) } {
+                let r = dispatch_msvcp_with_callbacks(mut st, "__std_atomic_wait_indirect", s, c, 8, 0, rsp)
+                assert r == .Return(0)
+            }
+
+            // Threadpool work lifecycle & bulk submit.
+            let counter_va = page + 384
+            port_guest_mem.GuestMemSys.wr_u64(counter_va, 0)
+            let work = create_threadpool_work(mut st, 0x5678, counter_va, 0)
+            assert work != 0
+            assert dispatch_msvcp(mut st, "__std_bulk_submit_threadpool_work", work, 3, 0, 0, 0) is .Unsupported { .. }
+            provide { RecordingTpRunner } {
+                assert bulk_submit_threadpool_work(st, work, 5) == .Return(0)
+            }
+            assert port_guest_mem.GuestMemSys.rd_u64(counter_va) == 5
+            wait_for_threadpool_work_callbacks(work, 0)
+            close_threadpool_work(mut st, work)
+
+            // Shared mutex per-instance refcounting.
+            let sm1 = acquire_shared_mutex_for_instance(mut st, 0xABCD)
+            let sm2 = acquire_shared_mutex_for_instance(mut st, 0xABCD)
+            assert sm1 != 0 && sm1 == sm2
+            release_shared_mutex_for_instance(mut st, 0xABCD)
+            release_shared_mutex_for_instance(mut st, 0xABCD)
+
+            // `__std_calloc_crt` / `__std_free_crt` + overflow check.
+            assert calloc_crt(mut st, std.u64.MAX, 2) == 0
+            let mem = calloc_crt(mut st, 4, 16)
+            assert mem != 0
+            assert port_guest_mem.GuestMemSys.rd_u64(mem) == 0
+            free_crt(mut st, mem)
+            free_crt(mut st, 0)
+        }
+    }
+}
+
+test "throw helpers error maps pmr resources hypot3 and concrt140 locks" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+    } {
+        let page = alloc_test_page()
+        defer free_test_page(page)
+        let st_opt = (try MsvcpState.new(MsvcpConfig { num_cpus: 6, utc_offset_ticks: 0 })).ok()
+        assert st_opt.is_some()
+        if move st_opt is .Some(st) {
+            defer st.destroy()
+
+            // Throw helpers decode unaligned guest ASCII strings.
+            let msg_va = page + 1
+            write_test_cstr(msg_va, "vector too long")
+            let t_len = dispatch_msvcp(mut st, "?_Xlength_error@std@@YAXPEBD@Z", msg_va, 0, 0, 0, 0)
+            assert t_len == .Throw { kind: "std::length_error", msg: "vector too long" }
+            let t_alloc = dispatch_msvcp(mut st, "?_Xbad_alloc@std@@YAXXZ", 0, 0, 0, 0, 0)
+            assert t_alloc == .Throw { kind: "std::bad_alloc", msg: "bad allocation" }
+            let t_fn = dispatch_msvcp(mut st, "?_Xbad_function_call@std@@YAXXZ", 0, 0, 0, 0, 0)
+            assert t_fn == .Throw { kind: "std::bad_function_call", msg: "bad function call" }
+            assert throw_cpp_error(5) == .Throw { kind: "std::system_error", msg: "resource deadlock would occur" }
+            let ec_va = page + 65
+            port_guest_mem.GuestMemSys.wr_u32(ec_va, 1u32)
+            assert throw_future_error(ec_va) == .Throw { kind: "std::future_error", msg: "broken promise" }
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_ACCESS_DENIED)
+            assert x_get_last_error().is_throw()
+
+            // Error maps and string-cache pointer stability.
+            let p1 = syserror_map(mut st, 22)
+            let p2 = syserror_map(mut st, 22)
+            assert p1 != 0 && p1 == p2
+            assert read_test_cstr(p1) == "invalid argument"
+            let punk = syserror_map(mut st, 9999)
+            assert read_test_cstr(punk) == "unknown error"
+            assert winerror_map(2) == 2
+            assert winerror_map(5) == 13
+            assert winerror_map(87) == 22
+            assert winerror_map(1460) == 138
+            assert winerror_map(999_999) == 0
+            let buf_va = page + 129
+            let n_ok = winerror_message(87, buf_va, 64)
+            assert n_ok == 16
+            assert read_test_cstr(buf_va) == "invalid argument"
+            assert winerror_message(87, buf_va, 4) == 0
+            assert winerror_message(999_999, buf_va, 64) == 0
+
+            // `msvcp140_1` PMR handles & synthetic vtable dispatch.
+            let al_nd = pmr_aligned_new_delete_resource(st)
+            let un_nd = pmr_unaligned_new_delete_resource(st)
+            let nu = pmr_null_memory_resource(st)
+            assert al_nd != 0 && un_nd != 0 && nu != 0
+            assert al_nd != un_nd && al_nd != nu && un_nd != nu
+            assert pmr_aligned_get_default_resource(st) == al_nd
+            assert pmr_aligned_set_default_resource(mut st, 0xCAFE) == al_nd
+            assert pmr_aligned_get_default_resource(st) == 0xCAFE
+            assert pmr_aligned_set_default_resource(mut st, 0) == 0xCAFE
+            assert pmr_aligned_get_default_resource(st) == al_nd
+            let al_vt = port_guest_mem.GuestMemSys.rd_u64(al_nd)
+            let alloc_tok = port_guest_mem.GuestMemSys.rd_u64(al_vt + 8)
+            let dealloc_tok = port_guest_mem.GuestMemSys.rd_u64(al_vt + 16)
+            let eq_tok = port_guest_mem.GuestMemSys.rd_u64(al_vt + 24)
+            assert dispatch_pmr_vcall(mut st, eq_tok, al_nd, al_nd, 0, 0) == .Some(.Return(1))
+            assert dispatch_pmr_vcall(mut st, eq_tok, al_nd, nu, 0, 0) == .Some(.Return(0))
+            let a_res = dispatch_pmr_vcall(mut st, alloc_tok, al_nd, 32, 64, 0)
+            assert a_res is .Some(.Return(_))
+            if a_res is .Some(.Return(ptr)) {
+                assert (ptr & 63) == 0
+                let _ = dispatch_pmr_vcall(mut st, dealloc_tok, al_nd, ptr, 32, 64)
+            }
+            let nu_vt = port_guest_mem.GuestMemSys.rd_u64(nu)
+            let nu_alloc = port_guest_mem.GuestMemSys.rd_u64(nu_vt + 8)
+            assert dispatch_pmr_vcall(mut st, nu_alloc, nu, 16, 8, 0) == .Some(.Throw {
+                kind: "std::bad_alloc"
+                msg: "bad allocation"
+            })
+
+            // `msvcp140_2` `hypot3` via `CallFrame` (`XMM0..XMM2`) and overflow-safe scaling.
+            let frame = port_guest_mem.CallFrame.zero()
+            frame.xmm[0] = std.f64.to_bits(2.0)
+            frame.xmm[2] = std.f64.to_bits(3.0)
+            frame.xmm[4] = std.f64.to_bits(6.0)
+            let _ = dispatch_msvcp_frame(mut st, "__std_smf_hypot3", mut frame, 0)
+            assert std.f64.abs(std.f64.from_bits(frame.xmm[0]) - 7.0) < 1e-12
+            assert std.f64.is_infinite(smf_hypot3(std.f64.NEG_INFINITY, std.f64.NAN, 0.0))
+            assert smf_hypot3(1e200, 1e200, 1e200) > 1e200
+            assert std.f32.abs(smf_hypot3f(2.0f32, 3.0f32, 6.0f32) - 7.0f32) < 1e-5f32
+
+            // `concrt140` `critical_section`, `scoped_lock`, `reader_writer_lock`, `event`, `GetProcessorCount`.
+            assert dispatch_msvcp(mut st, "?GetProcessorCount@Concurrency@@YAIXZ", 0, 0, 0, 0, 0) == .Return(6)
+            let cs_va = page + 257
+            let sl_va = page + 321
+            assert dispatch_msvcp(mut st, "??0critical_section@Concurrency@@QEAA@XZ", cs_va, 0, 0, 0, 0) == .Return(cs_va)
+            assert dispatch_msvcp(mut st, "?lock@critical_section@Concurrency@@QEAAXXZ", cs_va, 0, 0, 0, 0) == .Return(0)
+            assert dispatch_msvcp(mut st, "?try_lock@critical_section@Concurrency@@QEAA_NXZ", cs_va, 0, 0, 0, 0) == .Return(0)
+            assert dispatch_msvcp(mut st, "?lock@critical_section@Concurrency@@QEAAXXZ", cs_va, 0, 0, 0, 0).is_throw()
+            assert dispatch_msvcp(mut st, "?unlock@critical_section@Concurrency@@QEAAXXZ", cs_va, 0, 0, 0, 0) == .Return(0)
+            assert dispatch_msvcp(mut st, "??0scoped_lock@critical_section@Concurrency@@QEAA@AEAV12@@Z", sl_va, cs_va, 0, 0, 0) == .Return(sl_va)
+            assert dispatch_msvcp(mut st, "?try_lock@critical_section@Concurrency@@QEAA_NXZ", cs_va, 0, 0, 0, 0) == .Return(0)
+            assert dispatch_msvcp(mut st, "??1scoped_lock@critical_section@Concurrency@@QEAA@XZ", sl_va, 0, 0, 0, 0) == .Return(0)
+            assert dispatch_msvcp(mut st, "?try_lock@critical_section@Concurrency@@QEAA_NXZ", cs_va, 0, 0, 0, 0) == .Return(1)
+            assert dispatch_msvcp(mut st, "?unlock@critical_section@Concurrency@@QEAAXXZ", cs_va, 0, 0, 0, 0) == .Return(0)
+            assert dispatch_msvcp(mut st, "??1critical_section@Concurrency@@QEAA@XZ", cs_va, 0, 0, 0, 0) == .Return(0)
+
+            let rwl_va = page + 385
+            assert dispatch_msvcp(mut st, "??0reader_writer_lock@Concurrency@@QEAA@XZ", rwl_va, 0, 0, 0, 0) == .Return(rwl_va)
+            assert dispatch_msvcp(mut st, "?try_lock_read@reader_writer_lock@Concurrency@@QEAA_NXZ", rwl_va, 0, 0, 0, 0) == .Return(1)
+            assert dispatch_msvcp(mut st, "?try_lock@reader_writer_lock@Concurrency@@QEAA_NXZ", rwl_va, 0, 0, 0, 0) == .Return(0)
+            assert dispatch_msvcp(mut st, "?unlock@reader_writer_lock@Concurrency@@QEAAXXZ", rwl_va, 0, 0, 0, 0) == .Return(0)
+            assert dispatch_msvcp(mut st, "?try_lock@reader_writer_lock@Concurrency@@QEAA_NXZ", rwl_va, 0, 0, 0, 0) == .Return(1)
+            assert dispatch_msvcp(mut st, "?unlock@reader_writer_lock@Concurrency@@QEAAXXZ", rwl_va, 0, 0, 0, 0) == .Return(0)
+            assert dispatch_msvcp(mut st, "??1reader_writer_lock@Concurrency@@QEAA@XZ", rwl_va, 0, 0, 0, 0) == .Return(0)
+
+            let ev_va = page + 449
+            let _ = dispatch_msvcp(mut st, "??0event@Concurrency@@QEAA@XZ", ev_va, 0, 0, 0, 0)
+            assert dispatch_msvcp(mut st, "?wait@event@Concurrency@@QEAA_KI@Z", ev_va, 0, 0, 0, 0) == .Return(COOPERATIVE_WAIT_TIMEOUT)
+            let _ = dispatch_msvcp(mut st, "?set@event@Concurrency@@QEAAXXZ", ev_va, 0, 0, 0, 0)
+            assert dispatch_msvcp(mut st, "?wait@event@Concurrency@@QEAA_KI@Z", ev_va, 0, 0, 0, 0) == .Return(0)
+            let _ = dispatch_msvcp(mut st, "?reset@event@Concurrency@@QEAAXXZ", ev_va, 0, 0, 0, 0)
+            assert dispatch_msvcp(mut st, "?wait@event@Concurrency@@QEAA_KI@Z", ev_va, 0, 0, 0, 0) == .Return(COOPERATIVE_WAIT_TIMEOUT)
+            let _ = dispatch_msvcp(mut st, "??1event@Concurrency@@QEAA@XZ", ev_va, 0, 0, 0, 0)
+
+            // Idempotent `MsvcpState.destroy()`.
+            st.destroy()
+            st.destroy()
+            assert st.is_destroyed()
+            assert st.byte_reverse_table() == 0
+            assert st.heap_stats().mapped_bytes == 0
+            assert mtx_init(mut st, page + 1, MTX_PLAIN) == THRD_ERROR
+            assert pmr_aligned_set_default_resource(mut st, 0x1234) == 0
+            assert pmr_aligned_get_default_resource(st) == 0
+        }
+    }
+}
+
+test "edge cases constexpr mutex getconcrtcs coherence concrt cv blocking locks and timeouts" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Fixed(0, .Some(win32_abi_core.EPOCH_DIFF_100NS + 50_000_000)),
+    } {
+        let page = alloc_test_page()
+        defer free_test_page(page)
+        let st_opt = (try MsvcpState.default_new()).ok()
+        assert st_opt.is_some()
+        if move st_opt is .Some(st) {
+            defer st.destroy()
+
+            // Zero-initialized (`constexpr`) mutex works without prior `_Mtx_init_in_situ`.
+            let lazy_mtx = page + 1
+            let _ = (try port_guest_mem.zero(lazy_mtx, MTX_IMP_SIZE)).is_ok()
+            assert mtx_lock(mut st, lazy_mtx) == THRD_SUCCESS
+            assert mtx_current_owns(st, lazy_mtx) == 1
+            assert mtx_unlock(mut st, lazy_mtx) == THRD_SUCCESS
+            mtx_destroy_in_situ(mut st, lazy_mtx)
+
+            // `_Mtx_getconcrtcs` shares the underlying lock with `Concurrency::critical_section`.
+            let m_va = page + 129
+            mtx_init_in_situ(mut st, m_va, MTX_PLAIN)
+            let cs_va = mtx_getconcrtcs(mut st, m_va)
+            assert cs_va == m_va + MTX_OFF_CONCRT_CS
+            assert concrt_cs_try_lock(mut st, cs_va)
+            assert mtx_trylock(mut st, m_va) == THRD_BUSY
+            assert !concrt_cs_try_lock_for(mut st, cs_va, win32_abi_core.INFINITE)
+            concrt_cs_unlock(st, cs_va)
+            assert mtx_trylock(mut st, m_va) == THRD_SUCCESS
+            assert !concrt_cs_try_lock(mut st, cs_va)
+            assert mtx_unlock(mut st, m_va) == THRD_SUCCESS
+            mtx_destroy_in_situ(mut st, m_va)
+
+            // Destroying a condvar drops stale at-thread-exit entries without resurrecting it.
+            let c_va = page + 257
+            let ready_va = page + 385
+            mtx_init_in_situ(mut st, m_va, MTX_PLAIN)
+            cnd_init_in_situ(mut st, c_va)
+            assert mtx_lock(mut st, m_va) == THRD_SUCCESS
+            port_guest_mem.GuestMemSys.wr_u32(ready_va, 0u32)
+            cnd_register_at_thread_exit(mut st, c_va, m_va, ready_va)
+            cnd_destroy_in_situ(mut st, c_va)
+            cnd_do_broadcast_at_thread_exit(mut st)
+            assert st.condvar_count() == 0
+            assert port_guest_mem.GuestMemSys.rd_u32(ready_va) == 0u32
+            assert mtx_unlock(mut st, m_va) == THRD_SUCCESS
+            mtx_destroy_in_situ(mut st, m_va)
+
+            // Short non-zero timeout on `_Cnd_timedwait` (2 ms) & `__std_atomic_wait_direct` (2 ms).
+            mtx_init_in_situ(mut st, m_va, MTX_PLAIN)
+            cnd_init_in_situ(mut st, c_va)
+            assert mtx_lock(mut st, m_va) == THRD_SUCCESS
+            let xt_va = page + 401
+            port_guest_mem.GuestMemSys.wr_u64(xt_va, 5u64)
+            port_guest_mem.GuestMemSys.wr_u32(xt_va + 8, 2_000_000u32)
+            assert cnd_timedwait(mut st, c_va, m_va, xt_va) == THRD_TIMEDOUT
+            assert mtx_current_owns(st, m_va) == 1
+            assert mtx_unlock(mut st, m_va) == THRD_SUCCESS
+            cnd_destroy_in_situ(mut st, c_va)
+            mtx_destroy_in_situ(mut st, m_va)
+
+            let aw_s = page + 433
+            let aw_c = page + 449
+            port_guest_mem.GuestMemSys.wr_u32(aw_s, 42u32)
+            port_guest_mem.GuestMemSys.wr_u32(aw_c, 42u32)
+            assert atomic_wait_direct(mut st, aw_s, aw_c, 4, 2) == 0
+            assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_TIMEOUT
+
+            // Striped atomic mutex, deadline helpers, and `dispatch_msvcp_token`.
+            let am = atomic_get_mutex(st, aw_s)
+            assert am != 0 && am == atomic_get_mutex(st, aw_s)
+            assert atomic_wait_get_deadline(win32_abi_core.INFINITE.to_u64()) == std.u64.MAX
+            assert atomic_wait_get_remaining_timeout(std.u64.MAX) == win32_abi_core.INFINITE
+            let tok = export_token(EXP_ATOMIC_HAS_CMPXCHG16B)
+            assert dispatch_msvcp_token(mut st, tok, 0, 0, 0, 0, 0) == .Some(.Return(1))
+            assert dispatch_msvcp_token(mut st, DISPATCH_BASE + 1, 0, 0, 0, 0, 0).is_none()
+
+            // ConCRT `_NonReentrantBlockingLock`, `_ReentrantBlockingLock`, and `_Condition_variable`.
+            let nrbl = page + 513
+            let rbl = page + 577
+            let cv = page + 641
+            let cs2 = page + 705
+            let _ = dispatch_msvcp(mut st, "??0_NonReentrantBlockingLock@details@Concurrency@@QEAA@XZ", nrbl, 0, 0, 0, 0)
+            assert dispatch_msvcp(mut st, "?_Acquire@_NonReentrantBlockingLock@details@Concurrency@@QEAAXXZ", nrbl, 0, 0, 0, 0) == .Return(0)
+            assert dispatch_msvcp(mut st, "?_TryAcquire@_NonReentrantBlockingLock@details@Concurrency@@QEAA_NXZ", nrbl, 0, 0, 0, 0) == .Return(0)
+            let _ = dispatch_msvcp(mut st, "?_Release@_NonReentrantBlockingLock@details@Concurrency@@QEAAXXZ", nrbl, 0, 0, 0, 0)
+            let _ = dispatch_msvcp(mut st, "??1_NonReentrantBlockingLock@details@Concurrency@@QEAA@XZ", nrbl, 0, 0, 0, 0)
+
+            let _ = dispatch_msvcp(mut st, "??0_ReentrantBlockingLock@details@Concurrency@@QEAA@XZ", rbl, 0, 0, 0, 0)
+            assert dispatch_msvcp(mut st, "?_Acquire@_ReentrantBlockingLock@details@Concurrency@@QEAAXXZ", rbl, 0, 0, 0, 0) == .Return(0)
+            assert dispatch_msvcp(mut st, "?_TryAcquire@_ReentrantBlockingLock@details@Concurrency@@QEAA_NXZ", rbl, 0, 0, 0, 0) == .Return(1)
+            let _ = dispatch_msvcp(mut st, "?_Release@_ReentrantBlockingLock@details@Concurrency@@QEAAXXZ", rbl, 0, 0, 0, 0)
+            let _ = dispatch_msvcp(mut st, "?_Release@_ReentrantBlockingLock@details@Concurrency@@QEAAXXZ", rbl, 0, 0, 0, 0)
+            let _ = dispatch_msvcp(mut st, "??1_ReentrantBlockingLock@details@Concurrency@@QEAA@XZ", rbl, 0, 0, 0, 0)
+
+            let _ = dispatch_msvcp(mut st, "??0critical_section@Concurrency@@QEAA@XZ", cs2, 0, 0, 0, 0)
+            let _ = dispatch_msvcp(mut st, "??0_Condition_variable@details@Concurrency@@QEAA@XZ", cv, 0, 0, 0, 0)
+            let _ = dispatch_msvcp(mut st, "?lock@critical_section@Concurrency@@QEAAXXZ", cs2, 0, 0, 0, 0)
+            assert dispatch_msvcp(mut st, "?wait_for@_Condition_variable@details@Concurrency@@QEAA_NAEAVcritical_section@3@I@Z", cv, cs2, 0, 0, 0) == .Return(0)
+            assert dispatch_msvcp(mut st, "?try_lock@critical_section@Concurrency@@QEAA_NXZ", cs2, 0, 0, 0, 0) == .Return(0)
+            let _ = dispatch_msvcp(mut st, "?notify_one@_Condition_variable@details@Concurrency@@QEAAXXZ", cv, 0, 0, 0, 0)
+            let _ = dispatch_msvcp(mut st, "?notify_all@_Condition_variable@details@Concurrency@@QEAAXXZ", cv, 0, 0, 0, 0)
+            let _ = dispatch_msvcp(mut st, "?unlock@critical_section@Concurrency@@QEAAXXZ", cs2, 0, 0, 0, 0)
+            let _ = dispatch_msvcp(mut st, "??1_Condition_variable@details@Concurrency@@QEAA@XZ", cv, 0, 0, 0, 0)
+            let _ = dispatch_msvcp(mut st, "??1critical_section@Concurrency@@QEAA@XZ", cs2, 0, 0, 0, 0)
+
+            // Remaining throw helpers & `__std_smf_hypot3f` via `CallFrame`.
+            assert x_out_of_range(0) == .Throw { kind: "std::out_of_range", msg: "out_of_range" }
+            assert x_invalid_argument(0) == .Throw { kind: "std::invalid_argument", msg: "invalid_argument" }
+            assert x_overflow_error(0) == .Throw { kind: "std::overflow_error", msg: "overflow_error" }
+            assert x_runtime_error(0) == .Throw { kind: "std::runtime_error", msg: "runtime_error" }
+            assert throw_c_error(12) == .Throw { kind: "std::system_error", msg: "not enough memory" }
+            assert rng_abort(0).is_throw()
+            let f32_frame = port_guest_mem.CallFrame.zero()
+            f32_frame.xmm[0] = std.f32.to_bits(3.0f32).to_u64()
+            f32_frame.xmm[2] = std.f32.to_bits(4.0f32).to_u64()
+            f32_frame.xmm[4] = std.f32.to_bits(12.0f32).to_u64()
+            let _ = dispatch_msvcp_frame(mut st, "__std_smf_hypot3f", mut f32_frame, 0)
+            assert std.f32.abs(std.f32.from_bits((f32_frame.xmm[0] & 0xFFFF_FFFFu64).to_u32()) - 13.0f32) < 1e-5f32
+        }
+    }
+}

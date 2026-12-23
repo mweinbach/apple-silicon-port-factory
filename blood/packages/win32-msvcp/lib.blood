@@ -1,0 +1,850 @@
+/// Clean-room MIT/Apache-2.0 MSVC C++14/17/20 runtime core (`msvcp140.dll`,
+/// `msvcp140_1.dll`, `msvcp140_2.dll`, `msvcp140_atomic_wait.dll`, and
+/// `concrt140.dll`) implemented in pure Blood over `port_guest_mem` and
+/// `win32_rt_base`.
+///
+/// All runtime state is owned by `MsvcpState` (zero new `port_guest_mem` TLS
+/// or global slots) and released idempotently by `MsvcpState.destroy()`.
+namespace win32_msvcp
+
+/// Package ABI contract version for `win32_msvcp`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical DLL module names registered by `win32_msvcp`.
+pub const MSVCP140_DLL: str = "msvcp140.dll"
+pub const MSVCP140_1_DLL: str = "msvcp140_1.dll"
+pub const MSVCP140_2_DLL: str = "msvcp140_2.dll"
+pub const MSVCP140_ATOMIC_WAIT_DLL: str = "msvcp140_atomic_wait.dll"
+pub const CONCRT140_DLL: str = "concrt140.dll"
+
+/// Default synthetic `FnPtr` base for `win32_msvcp` exports (ASCII `"MSV"`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4D53_5600_0000
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Synthetic vtable thunk base for `msvcp140_1.dll` `std::pmr` singletons
+/// (distinct from `DISPATCH_BASE..DISPATCH_END`).
+pub const PMR_VTABLE_BASE: u64 = 0xFFFF_4D53_5601_0000
+/// Byte stride between adjacent PMR vtable thunk tokens.
+pub const PMR_VTABLE_STRIDE: u64 = 16
+
+/// MSVC C++ EH exception code (`0xE06D_7363`, `"\xE0msc"`).
+pub const STATUS_CPP_EH_EXCEPTION: u32 = win32_abi_core.CXX_EXCEPTION
+
+/// Win64 `_Mtx_internal_imp_t` byte size (`0x50`, MSVC STL x64 ABI).
+pub const MTX_IMP_SIZE: u64 = 80
+/// Win64 `_Cnd_internal_imp_t` byte size (`0x48`, MSVC STL x64 ABI).
+pub const CND_IMP_SIZE: u64 = 72
+/// Win64 `xtime` byte size (`{ sec: i64, nsec: i32, pad: i32 }`).
+pub const XTIME_SIZE: u64 = 16
+/// Win64 `_Thrd_t` byte size (`{ _Hnd: u64, _Id: u32, pad: u32 }`).
+pub const THRD_T_SIZE: u64 = 16
+
+/// Offsets inside Win64 `_Mtx_internal_imp_t`.
+pub const MTX_OFF_TYPE: u64 = 0x00
+pub const MTX_OFF_CONCRT_CS: u64 = 0x10
+pub const MTX_OFF_THREAD_ID: u64 = 0x48
+pub const MTX_OFF_COUNT: u64 = 0x4C
+
+/// Number of global recursive `_Lockit` slots (`_LOCK_LOCALE.._LOCK_DEBUG`).
+pub const LOCKIT_SLOT_COUNT: u64 = 4
+/// Number of striped `SRWLOCK` buckets served by `__std_atomic_get_mutex`.
+pub const ATOMIC_MUTEX_BUCKETS: u64 = 64
+/// Cache-line stride (bytes) between striped `SRWLOCK` buckets.
+pub const ATOMIC_MUTEX_STRIDE: u64 = 64
+/// Size of `Concurrency::details::_Byte_reverse_table` in bytes.
+pub const BYTE_REVERSE_TABLE_SIZE: u64 = 256
+
+/// MSVC STL `TIME_UTC` selector for `xtime_get`.
+pub const TIME_UTC: i32 = 1
+
+/// MSVC STL `_Thrd_result` status codes (`stl/inc/xthreads.h`).
+pub const THRD_SUCCESS: i32 = 0
+pub const THRD_NOMEM: i32 = 1
+pub const THRD_TIMEDOUT: i32 = 2
+pub const THRD_BUSY: i32 = 3
+pub const THRD_ERROR: i32 = 4
+
+/// MSVC STL mutex type flags (`stl/inc/xthreads.h`).
+pub const MTX_PLAIN: i32 = 0x01
+pub const MTX_TRY: i32 = 0x02
+pub const MTX_TIMED: i32 = 0x04
+pub const MTX_RECURSIVE: i32 = 0x100
+
+/// `Concurrency::COOPERATIVE_TIMEOUT_INFINITE` / `COOPERATIVE_WAIT_TIMEOUT`.
+pub const COOPERATIVE_WAIT_TIMEOUT: u64 = 0xFFFF_FFFF
+
+/// Offset from `RSP` to the 5th Win64 argument (`k = 0`) at `InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20
+
+/// 100-nanosecond ticks per second.
+pub const HNS_PER_SEC: i64 = 10_000_000
+/// Nanoseconds per second.
+pub const NS_PER_SEC: i64 = 1_000_000_000
+
+priv const INITIAL_HEAP_BYTES: u64 = 64 * 1024
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFF
+priv const MAX_CSTR_SCAN: u64 = 64 * 1024
+priv const SPIN_ITERS_BEFORE_SLEEP: u32 = 64
+priv const MAX_SLEEP_SLICE_NS: u64 = 200_000
+priv const MAX_MONOTONIC_WAIT_SECS: u64 = 86_400 * 365
+
+/// Atomic backing slot offsets for `_Cnd_t` (24 bytes, 16-byte aligned in `GuestHeap`).
+priv const CND_SLOT_SIZE: u64 = 24
+priv const CND_SLOT_BROADCAST_GEN: u64 = 0
+priv const CND_SLOT_SIGNAL_TOKENS: u64 = 8
+priv const CND_SLOT_WAITERS: u64 = 16
+
+/// Atomic backing slot size for an atomic-wait address entry (`u64` generation).
+priv const WAIT_SLOT_SIZE: u64 = 8
+
+/// Synthetic PMR vtable indices (3 resources * 4 slots = 12 entries).
+pub const PMR_VT_ALIGNED_DTOR: u32 = 0
+pub const PMR_VT_ALIGNED_ALLOC: u32 = 1
+pub const PMR_VT_ALIGNED_DEALLOC: u32 = 2
+pub const PMR_VT_ALIGNED_EQUAL: u32 = 3
+pub const PMR_VT_UNALIGNED_DTOR: u32 = 4
+pub const PMR_VT_UNALIGNED_ALLOC: u32 = 5
+pub const PMR_VT_UNALIGNED_DEALLOC: u32 = 6
+pub const PMR_VT_UNALIGNED_EQUAL: u32 = 7
+pub const PMR_VT_NULL_DTOR: u32 = 8
+pub const PMR_VT_NULL_ALLOC: u32 = 9
+pub const PMR_VT_NULL_DEALLOC: u32 = 10
+pub const PMR_VT_NULL_EQUAL: u32 = 11
+pub const PMR_VT_COUNT: u32 = 12
+
+// ---------------------------------------------------------------------------
+// Configuration, errors, callback hook, and call outcome
+// ---------------------------------------------------------------------------
+
+/// Configuration for `MsvcpState.new`.
+@derive(Copy, Eq, Show)
+pub struct MsvcpConfig {
+    /// Logical CPU count reported by `_Thrd_hardware_concurrency`,
+    /// `__std_parallel_algorithms_hw_threads`, and `Concurrency::GetProcessorCount`.
+    pub num_cpus: u32
+    /// Signed 100-nanosecond offset added to UTC Unix-epoch ticks in
+    /// `_Xtime_get_ticks` and `xtime_get` (`0` for standard UTC).
+    pub utc_offset_ticks: i64
+}
+
+impl std.Default for MsvcpConfig {
+    fn default() -> MsvcpConfig {
+        MsvcpConfig {
+            num_cpus: 8
+            utc_offset_ticks: 0
+        }
+    }
+}
+
+/// Errors returned when constructing `MsvcpState`.
+@derive(Copy, Eq, Show)
+pub enum MsvcpError {
+    OutOfMemory
+    SyncInitFailed { pub cause: win32_rt_base.SyncError }
+    HeapInitFailed { pub cause: win32_rt_base.HeapError }
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Errors returned by `MsvcpCallbackRunner` when invoking guest callbacks.
+@derive(Copy, Eq, Show)
+pub enum CallbackError {
+    Unavailable
+    NullTarget
+    Fault { pub code: u64 }
+}
+
+/// Optional decoupled guest-callback runner used by `__std_atomic_wait_indirect`
+/// and `__std_submit_threadpool_work` / `__std_bulk_submit_threadpool_work`.
+pub service MsvcpCallbackRunner default MsvcpCallbackRunner.Unavailable {
+    /// Invoke `_Are_equal(storage, comparand, size, param) -> bool`.
+    fn atomic_are_equal(
+        fn_va: u64,
+        storage: u64,
+        comparand: u64,
+        size: u64,
+        param: u64,
+    ) -> bool fails { CallbackError }
+
+    /// Invoke a Win32 `PTP_WORK_CALLBACK(instance, context, work)`.
+    fn run_tp_work(
+        callback_va: u64,
+        instance_va: u64,
+        context_va: u64,
+        work_va: u64,
+    ) fails { CallbackError }
+}
+
+/// Fail-closed default `MsvcpCallbackRunner` when no guest execution engine is wired.
+pub layer MsvcpCallbackRunner.Unavailable: MsvcpCallbackRunner {
+    fn atomic_are_equal(
+        _fn_va: u64,
+        _storage: u64,
+        _comparand: u64,
+        _size: u64,
+        _param: u64,
+    ) -> bool fails { CallbackError } {
+        fail .Unavailable
+    }
+
+    fn run_tp_work(
+        _callback_va: u64,
+        _instance_va: u64,
+        _context_va: u64,
+        _work_va: u64,
+    ) fails { CallbackError } {
+        fail .Unavailable
+    }
+}
+
+/// Outcome returned by `win32_msvcp` exports and dispatchers.
+///
+/// Throw helpers (`_Xlength_error`, `_Xbad_alloc`, `_Throw_C_error`, etc.)
+/// return `.Throw` instead of faking success so callers can log, raise
+/// `STATUS_CPP_EH_EXCEPTION`, or abort the guest cleanly.
+@derive(Eq, Show)
+pub enum MsvcpOutcome {
+    /// Normal return value for `RAX` (or IEEE-754 return bits for FP helpers).
+    Return(u64)
+    /// Guest C++ exception or abort triggered by a runtime throw helper.
+    Throw { pub kind: str, pub msg: str }
+    /// Unimplemented symbol or operation requiring an unwired host callback/register ABI.
+    Unsupported { pub symbol: str }
+}
+
+/// Extract the `RAX` value when `outcome` is `.Return(v)`.
+pub fn MsvcpOutcome.to_rax(outcome: MsvcpOutcome) -> Option<u64> {
+    match outcome {
+        .Return(v) => .Some(v)
+        _ => .None
+    }
+}
+
+/// True iff `outcome` is `.Throw { .. }`.
+pub fn MsvcpOutcome.is_throw(outcome: MsvcpOutcome) -> bool {
+    outcome is .Throw { .. }
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument reader (`[rsp + 0x20 + k * 8]` for 5th+ arguments)
+// ---------------------------------------------------------------------------
+
+/// Win64 integer/pointer argument frame for a single inbound call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest VA of stack argument `k = 0` (5th Win64 argument, `[rsp + 0x20]`).
+    pub stack_args_va: u64 = 0
+}
+
+/// Construct `Win64Args` for an `InterpStop.HostCall` frame (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0 {
+        0
+    } else {
+        checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0
+    }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` with an explicit base pointer for the 5th+ stack slots.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (`[rsp + 0x20 + k * 8]` for `4 + k`).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => a.rcx
+        1 => a.rdx
+        2 => a.r8
+        3 => a.r9
+        _ => {
+            if a.stack_args_va == 0 { return 0 }
+            let k = index - 4
+            let .Some(off) = checked_mul64(k, 8) else { return 0 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0 }
+            guest_read_u64(va) ?? 0
+        }
+    }
+}
+
+/// Read a 32-bit unsigned Win64 argument at 0-based `index` (ignoring upper 32 bits).
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & LOW_U32_MASK).to_u32()
+}
+
+/// Read a 32-bit signed Win64 argument at 0-based `index` (ignoring upper 32 bits).
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Read an 8-bit unsigned Win64 argument at 0-based `index`.
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}
+
+// ---------------------------------------------------------------------------
+// Internal record types & owned `MsvcpState`
+// ---------------------------------------------------------------------------
+
+/// Tracked `_Mtx_t` record owned by `MsvcpState`.
+@derive(Copy, Eq, Show)
+pub struct MtxEntry {
+    pub mtx_va: u64
+    pub mtx_type: i32
+    pub lock: win32_rt_base.Mutex
+    pub count: u32
+    pub owner_tid: u64
+    pub heap_owned: bool
+    pub concrt_va: u64
+}
+
+/// Tracked `_Cnd_t` record owned by `MsvcpState`.
+@derive(Copy, Eq, Show)
+pub struct CndEntry {
+    pub cnd_va: u64
+    pub slot_va: u64
+    pub generation: u64
+    pub signal_count: u64
+    pub broadcast_count: u64
+    pub heap_owned: bool
+}
+
+/// Registered `_Cnd_register_at_thread_exit` notification record.
+@derive(Copy, Eq, Show)
+pub struct AtThreadExitEntry {
+    pub tid: u64
+    pub cnd_va: u64
+    pub mtx_va: u64
+    pub ready_va: u64
+}
+
+/// Atomic-wait generation tracking entry keyed by guest `addr`.
+@derive(Copy, Eq, Show)
+pub struct AtomicWaitEntry {
+    pub slot_va: u64
+    pub generation: u64
+    pub notify_one_count: u64
+    pub notify_all_count: u64
+}
+
+/// Reference-counted per-instance shared mutex entry (`__std_acquire_shared_mutex_for_instance`).
+@derive(Copy, Eq, Show)
+priv struct SharedMutexEntry {
+    refs: u64
+    srw_va: u64
+}
+
+/// Threadpool work handle entry (`__std_create_threadpool_work`).
+@derive(Copy, Eq, Show)
+priv struct TpWorkEntry {
+    callback_va: u64
+    context_va: u64
+    cbe_va: u64
+}
+
+/// ConCRT mutex-like lock entry (`critical_section`, `*BlockingLock`, `*PPLLock`).
+@derive(Copy, Eq, Show)
+priv struct ConcrtLockEntry {
+    lock: win32_rt_base.Mutex
+    recursive: bool
+    shared_with_mtx: bool
+}
+
+/// ConCRT `reader_writer_lock` entry backed by `win32_rt_base.SrwLock`.
+@derive(Copy, Eq, Show)
+priv struct ConcrtRwlEntry {
+    rw: win32_rt_base.SrwLock
+    writer_tid: u64
+}
+
+/// ConCRT `event` entry backed by a manual-reset `win32_rt_base.Event`.
+@derive(Copy, Eq, Show)
+priv struct ConcrtEventEntry {
+    ev: win32_rt_base.Event
+}
+
+/// Owned, global-free runtime state for `win32_msvcp`.
+/// Call `.destroy()` to release all mapped guest backing memory (idempotent).
+pub struct MsvcpState {
+    pub config: MsvcpConfig
+    priv destroyed: bool
+    priv heap: win32_rt_base.GuestHeap
+    priv mutexes: Map<u64, MtxEntry>
+    priv condvars: Map<u64, CndEntry>
+    priv at_thread_exit: Vec<AtThreadExitEntry>
+    priv lockit_slots: [win32_rt_base.Mutex; 4]
+    priv init_locks_refs: u64
+    priv shared_ptr_lock: win32_rt_base.Mutex
+    priv stdext_mutexes: Map<u64, win32_rt_base.CritSec>
+    priv atomic_waiters: Map<u64, AtomicWaitEntry>
+    priv indirect_waiters: Map<u64, AtomicWaitEntry>
+    priv atomic_mutex_table_va: u64
+    priv shared_mutexes: Map<u64, SharedMutexEntry>
+    priv tp_works: Map<u64, TpWorkEntry>
+    priv str_cache: Map<str, u64>
+    priv byte_reverse_table_va: u64
+    priv pmr_aligned_new_delete: u64
+    priv pmr_unaligned_new_delete: u64
+    priv pmr_null: u64
+    priv pmr_aligned_default: u64
+    priv pmr_unaligned_default: u64
+    priv pmr_overaligned: Map<u64, u64>
+    priv concrt_locks: Map<u64, ConcrtLockEntry>
+    priv concrt_rwls: Map<u64, ConcrtRwlEntry>
+    priv concrt_events: Map<u64, ConcrtEventEntry>
+}
+
+priv fn init_heap_mutex(
+    mut heap: win32_rt_base.GuestHeap,
+) -> win32_rt_base.Mutex needs { port_guest_mem.GuestMemSys } fails { MsvcpError } {
+    let va = try {
+        heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, win32_rt_base.MUTEX_STATE_SIZE)?
+    } catch {
+        e => fail .HeapInitFailed { cause: e }
+    }
+    try {
+        win32_rt_base.Mutex.init_at_tid(va, 0)?
+    } catch {
+        e => fail .SyncInitFailed { cause: e }
+    }
+}
+
+priv fn alloc_pmr_singleton(
+    mut heap: win32_rt_base.GuestHeap,
+    vt_base_idx: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { MsvcpError } {
+    let vt_va = try {
+        heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 32)?
+    } catch {
+        e => fail .HeapInitFailed { cause: e }
+    }
+    for slot in 0u64..4u64 {
+        let tok = PMR_VTABLE_BASE + ((vt_base_idx.to_u64() + slot) * PMR_VTABLE_STRIDE)
+        port_guest_mem.GuestMemSys.wr_u64(vt_va + slot * 8, tok)
+    }
+    let obj_va = try {
+        heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 16)?
+    } catch {
+        e => fail .HeapInitFailed { cause: e }
+    }
+    port_guest_mem.GuestMemSys.wr_u64(obj_va, vt_va)
+    obj_va
+}
+
+priv fn reverse_bits_u8(b: u8) -> u8 {
+    let v = b
+    let out: u8 = 0
+    for _ in 0..8 {
+        out = (out << 1) | (v & 1u8)
+        v = v >> 1
+    }
+    out
+}
+
+/// Create a fresh `MsvcpState` with its own `win32_rt_base.GuestHeap`,
+/// 4 recursive `_Lockit` slots, shared-pointer spin lock, striped atomic-mutex
+/// table, `std::pmr` singleton handles, and ConCRT byte-reverse lookup table.
+pub fn MsvcpState.new(
+    config: MsvcpConfig,
+) -> MsvcpState needs { port_guest_mem.GuestMemSys } fails { MsvcpError } {
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0, INITIAL_HEAP_BYTES, 0)?
+    } catch {
+        e => fail .HeapInitFailed { cause: e }
+    }
+    errdefer {
+        let _ = (try heap.destroy()).is_ok()
+    }
+
+    let l0 = init_heap_mutex(mut heap)?
+    let l1 = init_heap_mutex(mut heap)?
+    let l2 = init_heap_mutex(mut heap)?
+    let l3 = init_heap_mutex(mut heap)?
+    let sp_lock = init_heap_mutex(mut heap)?
+
+    let atomic_tbl_va = try {
+        heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, ATOMIC_MUTEX_BUCKETS * ATOMIC_MUTEX_STRIDE)?
+    } catch {
+        e => fail .HeapInitFailed { cause: e }
+    }
+
+    let rev_va = try {
+        heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, BYTE_REVERSE_TABLE_SIZE)?
+    } catch {
+        e => fail .HeapInitFailed { cause: e }
+    }
+    for i in 0u64..BYTE_REVERSE_TABLE_SIZE {
+        port_guest_mem.GuestMemSys.wr_u8(rev_va + i, reverse_bits_u8(i.to_u8()))
+    }
+
+    let pmr_aligned = alloc_pmr_singleton(mut heap, PMR_VT_ALIGNED_DTOR)?
+    let pmr_unaligned = alloc_pmr_singleton(mut heap, PMR_VT_UNALIGNED_DTOR)?
+    let pmr_null = alloc_pmr_singleton(mut heap, PMR_VT_NULL_DTOR)?
+
+    MsvcpState {
+        config
+        destroyed: false
+        heap: move heap
+        mutexes: Map.new()
+        condvars: Map.new()
+        at_thread_exit: Vec.new()
+        lockit_slots: [l0, l1, l2, l3]
+        init_locks_refs: 1
+        shared_ptr_lock: sp_lock
+        stdext_mutexes: Map.new()
+        atomic_waiters: Map.new()
+        indirect_waiters: Map.new()
+        atomic_mutex_table_va: atomic_tbl_va
+        shared_mutexes: Map.new()
+        tp_works: Map.new()
+        str_cache: Map.new()
+        byte_reverse_table_va: rev_va
+        pmr_aligned_new_delete: pmr_aligned
+        pmr_unaligned_new_delete: pmr_unaligned
+        pmr_null: pmr_null
+        pmr_aligned_default: pmr_aligned
+        pmr_unaligned_default: pmr_unaligned
+        pmr_overaligned: Map.new()
+        concrt_locks: Map.new()
+        concrt_rwls: Map.new()
+        concrt_events: Map.new()
+    }
+}
+
+/// Create an `MsvcpState` with default configuration (`num_cpus = 8`, `utc_offset_ticks = 0`).
+pub fn MsvcpState.default_new() -> MsvcpState needs { port_guest_mem.GuestMemSys } fails { MsvcpError } {
+    MsvcpState.new(MsvcpConfig.default())?
+}
+
+/// Release all tables and unmap all backing guest heap memory. Safe to call more than once.
+pub fn MsvcpState.destroy(mut state: MsvcpState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    state.mutexes.clear()
+    state.condvars.clear()
+    state.at_thread_exit.clear()
+    state.stdext_mutexes.clear()
+    state.atomic_waiters.clear()
+    state.indirect_waiters.clear()
+    state.shared_mutexes.clear()
+    state.tp_works.clear()
+    state.str_cache.clear()
+    state.pmr_overaligned.clear()
+    state.concrt_locks.clear()
+    state.concrt_rwls.clear()
+    state.concrt_events.clear()
+    let zero_mtx = win32_rt_base.Mutex { addr: 0 }
+    state.lockit_slots = [zero_mtx, zero_mtx, zero_mtx, zero_mtx]
+    state.shared_ptr_lock = zero_mtx
+    state.atomic_mutex_table_va = 0
+    state.byte_reverse_table_va = 0
+    state.pmr_aligned_new_delete = 0
+    state.pmr_unaligned_new_delete = 0
+    state.pmr_null = 0
+    state.pmr_aligned_default = 0
+    state.pmr_unaligned_default = 0
+    let _ = (try state.heap.destroy()).is_ok()
+}
+
+/// True after `MsvcpState.destroy` has been called.
+pub fn MsvcpState.is_destroyed(state: MsvcpState) -> bool {
+    state.destroyed
+}
+
+/// Guest VA of the 256-byte `Concurrency::details::_Byte_reverse_table` (`0` if destroyed).
+pub fn MsvcpState.byte_reverse_table(state: MsvcpState) -> u64 {
+    state.byte_reverse_table_va
+}
+
+/// Return current accounting snapshot for the state's internal `GuestHeap`.
+pub fn MsvcpState.heap_stats(state: MsvcpState) -> win32_rt_base.HeapStats {
+    state.heap.stats()
+}
+
+/// Number of currently tracked `_Mtx_t` instances.
+pub fn MsvcpState.mutex_count(state: MsvcpState) -> u64 {
+    state.mutexes.len()
+}
+
+/// Number of currently tracked `_Cnd_t` instances.
+pub fn MsvcpState.condvar_count(state: MsvcpState) -> u64 {
+    state.condvars.len()
+}
+
+/// Look up the generation counter for a tracked `_Cnd_t` instance.
+pub fn MsvcpState.condvar_generation(state: MsvcpState, cnd_va: u64) -> Option<u64> {
+    match state.condvars.get_cloned(cnd_va) {
+        .Some(entry) => .Some(entry.generation)
+        .None => .None
+    }
+}
+
+/// Look up the direct atomic-wait generation counter for guest address `addr`.
+pub fn MsvcpState.atomic_wait_generation(state: MsvcpState, addr: u64) -> Option<u64> {
+    match state.atomic_waiters.get_cloned(addr) {
+        .Some(entry) => .Some(entry.generation)
+        .None => .None
+    }
+}
+
+/// Look up the indirect atomic-wait generation counter for guest address `addr`.
+pub fn MsvcpState.indirect_wait_generation(state: MsvcpState, addr: u64) -> Option<u64> {
+    match state.indirect_waiters.get_cloned(addr) {
+        .Some(entry) => .Some(entry.generation)
+        .None => .None
+    }
+}
+
+/// Return the recursion depth of `_Lockit` slot `kind` (`0..4`), or `0` if invalid/destroyed.
+pub fn MsvcpState.lockit_recursion(state: MsvcpState, kind: i32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || kind < 0 || kind.to_u64() >= LOCKIT_SLOT_COUNT {
+        return 0
+    }
+    let m = state.lockit_slots[kind.to_u64()]
+    (try m.recursion_count()).ok() ?? 0
+}
+
+// ---------------------------------------------------------------------------
+// Shared internal helpers (checked arithmetic, align-1 guest memory, timing)
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+priv fn state_alloc(
+    mut state: MsvcpState,
+    bytes: u64,
+    zero: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return .None }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    (try state.heap.alloc(flags, bytes)).ok()
+}
+
+priv fn state_free(mut state: MsvcpState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || va == 0 { return }
+    let _ = (try state.heap.free(va)).is_ok()
+}
+
+priv fn state_alloc_mutex(
+    mut state: MsvcpState,
+) -> Option<win32_rt_base.Mutex> needs { port_guest_mem.GuestMemSys } {
+    let .Some(va) = state_alloc(mut state, win32_rt_base.MUTEX_STATE_SIZE, true) else {
+        return .None
+    }
+    match (try win32_rt_base.Mutex.init_at_tid(va, 0)) {
+        .Ok(m) => .Some(m)
+        .Err(_) => {
+            state_free(mut state, va)
+            .None
+        }
+    }
+}
+
+priv fn current_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.thr_self_id()
+    if tid == 0 || tid == std.u64.MAX { 1 } else { tid }
+}
+
+priv fn current_tid_u32() -> u32 needs { port_guest_mem.GuestMemSys } {
+    let lo = (current_tid() & LOW_U32_MASK).to_u32()
+    if lo == 0 { 1 } else { lo }
+}
+
+priv fn guest_read_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+priv fn guest_read_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 2).is_none() { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+priv fn guest_read_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 4).is_none() { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_read_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 8).is_none() { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_write_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 4).is_none() { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+priv fn guest_write_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 8).is_none() { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+priv fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0 { return true }
+    if addr == 0 || checked_add64(addr, len).is_none() { return false }
+    port_guest_mem.GuestMemSys.zero(addr, len)
+    true
+}
+
+priv fn read_guest_cstr_or(
+    addr: u64,
+    fallback: str,
+) -> str needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return fallback.clone() }
+    match (try win32_rt_base.read_cstr_u8_lossy(addr, MAX_CSTR_SCAN)) {
+        .Ok(s) => s
+        .Err(_) => fallback.clone()
+    }
+}
+
+priv fn intern_guest_cstr(
+    mut state: MsvcpState,
+    text: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0 }
+    if state.str_cache.get_cloned_str(text) is .Some(existing) {
+        return existing
+    }
+    let .Some(needed) = checked_add64(text.len(), 1) else { return 0 }
+    let .Some(va) = state_alloc(mut state, needed, true) else { return 0 }
+    if (try win32_rt_base.write_cstr_u8(va, needed, text)).is_err() {
+        state_free(mut state, va)
+        return 0
+    }
+    state.str_cache.insert(text.clone(), va)
+    va
+}
+
+priv fn ret_i32(v: i32) -> MsvcpOutcome {
+    .Return(v.cast_unsigned().to_u64())
+}
+
+priv fn ret_u32(v: u32) -> MsvcpOutcome {
+    .Return(v.to_u64())
+}
+
+priv fn ret_bool(v: bool) -> MsvcpOutcome {
+    .Return(if v { 1u64 } else { 0u64 })
+}
+
+// ---------------------------------------------------------------------------
+// Monotonic deadline & WaitFlag backoff helpers (matching `win32_rt_base`)
+// ---------------------------------------------------------------------------
+
+/// Compute a monotonic `cntvct` deadline for `rem_hns` (positive 100-ns ticks),
+/// capped at `MAX_MONOTONIC_WAIT_SECS` to prevent 64-bit signed wraparound.
+@overflow(wrap)
+priv fn make_deadline_hns(rem_hns: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let freq = port_guest_mem.cntfrq()
+    let now = port_guest_mem.cntvct_ordered()
+    if freq == 0 || rem_hns == 0 {
+        return (now, 1)
+    }
+    let max_hns = MAX_MONOTONIC_WAIT_SECS * HNS_PER_SEC.cast_unsigned()
+    let clamped = if rem_hns > max_hns { max_hns } else { rem_hns }
+    let secs = clamped / HNS_PER_SEC.cast_unsigned()
+    let frac_hns = clamped % HNS_PER_SEC.cast_unsigned()
+    let w = std.u64.mul_wide(frac_hns, freq)
+    let (frac_ticks, rem) = (try std.u64.div_rem_wide(w, HNS_PER_SEC.cast_unsigned())).ok() ?? (0, 0)
+    let round_up = if rem > 0 { 1u64 } else { 0u64 }
+    let delta = std.u64.saturating_add(
+        std.u64.saturating_mul(secs, freq),
+        std.u64.saturating_add(frac_ticks, round_up),
+    )
+    (now + delta, freq)
+}
+
+@overflow(wrap)
+priv fn make_deadline_ms(timeout_ms: u32) -> (bool, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    if timeout_ms == win32_abi_core.INFINITE {
+        return (false, 0, port_guest_mem.cntfrq())
+    }
+    let (dl, freq) = make_deadline_hns(timeout_ms.to_u64() * 10_000)
+    (true, dl, freq)
+}
+
+@overflow(wrap)
+priv fn remaining_ns(has_deadline: bool, deadline: u64, freq: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !has_deadline {
+        return .Some(MAX_SLEEP_SLICE_NS)
+    }
+    let now = port_guest_mem.cntvct_ordered()
+    let diff = deadline.cast_signed() - now.cast_signed()
+    if diff <= 0 {
+        return .None
+    }
+    let ticks = diff.cast_unsigned()
+    let whole_s = ticks / freq
+    if whole_s > 10_000_000 {
+        return .Some(MAX_SLEEP_SLICE_NS)
+    }
+    let rem_t = ticks % freq
+    let w = std.u64.mul_wide(rem_t, NS_PER_SEC.cast_unsigned())
+    let (frac_ns, _) = (try std.u64.div_rem_wide(w, freq)).ok() ?? (0, 0)
+    let ns = std.u64.saturating_add(std.u64.saturating_mul(whole_s, NS_PER_SEC.cast_unsigned()), frac_ns)
+    .Some(if ns == 0 { 1 } else { ns })
+}
+
+priv fn close_wait_flag(mut flag_opt: Option<std.sync.WaitFlag>) {
+    let taken = std.mem.replace(mut flag_opt, .None)
+    if move taken is .Some(flag) {
+        flag.close()
+    }
+}
+
+priv fn wait_backoff(
+    has_deadline: bool,
+    deadline: u64,
+    freq: u64,
+    spin: u32,
+    mut flag_opt: Option<std.sync.WaitFlag>,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(rem) = remaining_ns(has_deadline, deadline, freq) else {
+        return false
+    }
+    if spin < SPIN_ITERS_BEFORE_SLEEP {
+        port_guest_mem.fence(.Acquire)
+        return true
+    }
+    let slice = if rem < MAX_SLEEP_SLICE_NS { rem } else { MAX_SLEEP_SLICE_NS }
+    let taken = std.mem.replace(mut flag_opt, .None)
+    let flag = match move taken {
+        .Some(f) => move f
+        .None => std.sync.WaitFlag.new()
+    }
+    let _ = flag.wait_timeout(slice)
+    flag_opt = .Some(move flag)
+    true
+}
+
+priv fn monotonic_ms() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let q = port_guest_mem.cntvct_ordered()
+    let f = port_guest_mem.cntfrq()
+    if f == 0 { return 0 }
+    let whole = std.u64.saturating_mul(q / f, 1000)
+    let rem = q % f
+    let w = std.u64.mul_wide(rem, 1000)
+    let (frac, _) = (try std.u64.div_rem_wide(w, f)).ok() ?? (0, 0)
+    std.u64.saturating_add(whole, frac)
+}

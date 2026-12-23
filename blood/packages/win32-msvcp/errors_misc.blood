@@ -1,0 +1,787 @@
+/// Clean-room MSVC STL throw helpers, system/Win32 error maps, `msvcp140_1.dll`
+/// `std::pmr` singleton handles, `msvcp140_2.dll` 3D `hypot` helpers, and
+/// `concrt140.dll` concurrency primitives (`critical_section`, blocking/PPL
+/// locks, `reader_writer_lock`, `_Condition_variable`, `event`, processor/yield).
+namespace win32_msvcp
+
+// ---------------------------------------------------------------------------
+// MSVC STL throw helpers (all return `MsvcpOutcome.Throw`)
+// ---------------------------------------------------------------------------
+
+/// `std::_Xlength_error(const char*)`.
+pub fn x_length_error(msg_va: u64) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys } {
+    .Throw { kind: "std::length_error", msg: read_guest_cstr_or(msg_va, "length_error") }
+}
+
+/// `std::_Xout_of_range(const char*)`.
+pub fn x_out_of_range(msg_va: u64) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys } {
+    .Throw { kind: "std::out_of_range", msg: read_guest_cstr_or(msg_va, "out_of_range") }
+}
+
+/// `std::_Xinvalid_argument(const char*)`.
+pub fn x_invalid_argument(msg_va: u64) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys } {
+    .Throw { kind: "std::invalid_argument", msg: read_guest_cstr_or(msg_va, "invalid_argument") }
+}
+
+/// `std::_Xoverflow_error(const char*)`.
+pub fn x_overflow_error(msg_va: u64) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys } {
+    .Throw { kind: "std::overflow_error", msg: read_guest_cstr_or(msg_va, "overflow_error") }
+}
+
+/// `std::_Xruntime_error(const char*)`.
+pub fn x_runtime_error(msg_va: u64) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys } {
+    .Throw { kind: "std::runtime_error", msg: read_guest_cstr_or(msg_va, "runtime_error") }
+}
+
+/// `std::_Xbad_alloc()`.
+pub fn x_bad_alloc() -> MsvcpOutcome {
+    .Throw { kind: "std::bad_alloc", msg: "bad allocation" }
+}
+
+/// `std::_Xbad_function_call()`.
+pub fn x_bad_function_call() -> MsvcpOutcome {
+    .Throw { kind: "std::bad_function_call", msg: "bad function call" }
+}
+
+/// `std::_XGetLastError()`: reads calling thread's Win32 `LastError` (TLS slot 3).
+pub fn x_get_last_error() -> MsvcpOutcome needs { port_guest_mem.GuestMemSys } {
+    let code = win32_rt_base.tls_get_last_error()
+    let msg: str = "GetLastError="
+    std.text.push_u64(mut msg, code.to_u64())
+    if winerror_text(code) is .Some(desc) {
+        msg.push(": ")
+        msg.push(desc)
+    }
+    .Throw { kind: "std::system_error", msg }
+}
+
+/// `std::_Throw_C_error(int code)`.
+pub fn throw_c_error(code: i32) -> MsvcpOutcome {
+    let msg = syserror_text(code).clone()
+    .Throw { kind: "std::system_error", msg }
+}
+
+/// `std::_Throw_Cpp_error(int code)` (MSVC STL `_Cpp_error` table).
+pub fn throw_cpp_error(code: i32) -> MsvcpOutcome {
+    let msg: str = match code {
+        0 => "device or resource busy"
+        1 => "invalid argument"
+        2 => "no such process"
+        3 => "not enough memory"
+        4 => "operation not permitted"
+        5 => "resource deadlock would occur"
+        6 => "resource unavailable try again"
+        _ => {
+            let s: str = "C++ error "
+            std.text.push_i64(mut s, code.to_i64())
+            s
+        }
+    }
+    .Throw { kind: "std::system_error", msg }
+}
+
+/// `std::_Throw_future_error(const std::error_code&)`.
+pub fn throw_future_error(ec_va: u64) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys } {
+    let code = (guest_read_u32(ec_va) ?? 0u32).cast_signed()
+    let msg: str = match code {
+        1 => "broken promise"
+        2 => "future already retrieved"
+        3 => "promise already satisfied"
+        4 => "no state"
+        _ => {
+            let s: str = "future error "
+            std.text.push_i64(mut s, code.to_i64())
+            s
+        }
+    }
+    .Throw { kind: "std::future_error", msg }
+}
+
+/// `std::_Rng_abort(const char*)`.
+pub fn rng_abort(msg_va: u64) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys } {
+    .Throw { kind: "std::rng_abort", msg: read_guest_cstr_or(msg_va, "random number generator error") }
+}
+
+// ---------------------------------------------------------------------------
+// Error / system maps (MSVC `<errno.h>` / `std::errc` & Win32 `ERROR_*`)
+// ---------------------------------------------------------------------------
+
+priv fn syserror_text(err: i32) -> str {
+    match err {
+        1 => "operation not permitted"
+        2 => "no such file or directory"
+        3 => "no such process"
+        4 => "interrupted function call"
+        5 => "io error"
+        6 => "no such device or address"
+        7 => "argument list too long"
+        8 => "executable format error"
+        9 => "bad file descriptor"
+        10 => "no child process"
+        11 => "resource unavailable try again"
+        12 => "not enough memory"
+        13 => "permission denied"
+        14 => "bad address"
+        16 => "device or resource busy"
+        17 => "file exists"
+        18 => "cross device link"
+        19 => "no such device"
+        20 => "not a directory"
+        21 => "is a directory"
+        22 => "invalid argument"
+        23 => "too many files open in system"
+        24 => "too many files open"
+        25 => "inappropriate io control operation"
+        27 => "file too large"
+        28 => "no space on device"
+        29 => "invalid seek"
+        30 => "read only file system"
+        31 => "too many links"
+        32 => "broken pipe"
+        33 => "argument out of domain"
+        34 => "result out of range"
+        36 => "resource deadlock would occur"
+        38 => "filename too long"
+        39 => "no lock available"
+        40 => "function not supported"
+        41 => "directory not empty"
+        42 => "illegal byte sequence"
+        100 => "address in use"
+        101 => "address not available"
+        102 => "address family not supported"
+        103 => "connection already in progress"
+        104 => "bad message"
+        105 => "operation canceled"
+        106 => "connection aborted"
+        107 => "connection refused"
+        108 => "connection reset"
+        109 => "destination address required"
+        110 => "host unreachable"
+        111 => "identifier removed"
+        112 => "operation in progress"
+        113 => "already connected"
+        114 => "too many symbolic link levels"
+        115 => "message size"
+        116 => "network down"
+        117 => "network reset"
+        118 => "network unreachable"
+        119 => "no buffer space"
+        120 => "no message available"
+        121 => "no link"
+        122 => "no message"
+        123 => "no protocol option"
+        124 => "no stream resources"
+        125 => "not a stream"
+        126 => "not connected"
+        127 => "state not recoverable"
+        128 => "not a socket"
+        129 => "not supported"
+        130 => "operation not supported"
+        131 => "other"
+        132 => "value too large"
+        133 => "owner dead"
+        134 => "protocol error"
+        135 => "protocol not supported"
+        136 => "wrong protocol type"
+        137 => "stream timeout"
+        138 => "timed out"
+        139 => "text file busy"
+        140 => "operation would block"
+        _ => "unknown error"
+    }
+}
+
+/// `std::_Syserror_map(int err) -> const char*` (cached guest NUL-terminated ASCII string).
+pub fn syserror_map(
+    mut state: MsvcpState,
+    err: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    intern_guest_cstr(mut state, syserror_text(err))
+}
+
+/// `std::_Winerror_map(int winerr) -> int`: maps Win32/WSA error codes to MSVC `errc`
+/// (`0` if unmapped, matching MSVC STL `_Winerror_map`).
+pub fn winerror_map(winerr: i32) -> i32 {
+    match winerr {
+        1 => 22     // ERROR_INVALID_FUNCTION -> EINVAL
+        2 => 2      // ERROR_FILE_NOT_FOUND -> ENOENT
+        3 => 2      // ERROR_PATH_NOT_FOUND -> ENOENT
+        4 => 24     // ERROR_TOO_MANY_OPEN_FILES -> EMFILE
+        5 => 13     // ERROR_ACCESS_DENIED -> EACCES
+        6 => 9      // ERROR_INVALID_HANDLE -> EBADF
+        8 => 12     // ERROR_NOT_ENOUGH_MEMORY -> ENOMEM
+        12 => 13    // ERROR_INVALID_ACCESS -> EACCES
+        13 => 22    // ERROR_INVALID_DATA -> EINVAL
+        14 => 12    // ERROR_OUTOFMEMORY -> ENOMEM
+        15 => 2     // ERROR_INVALID_DRIVE -> ENOENT
+        16 => 13    // ERROR_CURRENT_DIRECTORY -> EACCES
+        17 => 18    // ERROR_NOT_SAME_DEVICE -> EXDEV
+        18 => 2     // ERROR_NO_MORE_FILES -> ENOENT
+        19 => 13    // ERROR_WRITE_PROTECT -> EACCES
+        20 => 19    // ERROR_BAD_UNIT -> ENODEV
+        21 => 11    // ERROR_NOT_READY -> EAGAIN
+        32 => 13    // ERROR_SHARING_VIOLATION -> EACCES
+        33 => 39    // ERROR_LOCK_VIOLATION -> ENOLCK
+        39 => 28    // ERROR_HANDLE_DISK_FULL -> ENOSPC
+        50 => 129   // ERROR_NOT_SUPPORTED -> ENOTSUP
+        53 => 2     // ERROR_BAD_NETPATH -> ENOENT
+        80 => 17    // ERROR_FILE_EXISTS -> EEXIST
+        82 => 13    // ERROR_CANNOT_MAKE -> EACCES
+        87 => 22    // ERROR_INVALID_PARAMETER -> EINVAL
+        109 => 32   // ERROR_BROKEN_PIPE -> EPIPE
+        110 => 5    // ERROR_OPEN_FAILED -> EIO
+        112 => 28   // ERROR_DISK_FULL -> ENOSPC
+        120 => 40   // ERROR_CALL_NOT_IMPLEMENTED -> ENOSYS
+        123 => 2    // ERROR_INVALID_NAME -> ENOENT
+        131 => 22   // ERROR_NEGATIVE_SEEK -> EINVAL
+        145 => 41   // ERROR_DIR_NOT_EMPTY -> ENOTEMPTY
+        170 => 16   // ERROR_BUSY -> EBUSY
+        183 => 17   // ERROR_ALREADY_EXISTS -> EEXIST
+        206 => 38   // ERROR_FILENAME_EXCED_RANGE -> ENAMETOOLONG
+        258 => 138  // WAIT_TIMEOUT -> ETIMEDOUT
+        267 => 20   // ERROR_DIRECTORY -> ENOTDIR
+        995 => 105  // ERROR_OPERATION_ABORTED -> ECANCELED
+        998 => 14   // ERROR_NOACCESS -> EFAULT
+        1237 => 11  // ERROR_RETRY -> EAGAIN
+        1460 => 138 // ERROR_TIMEOUT -> ETIMEDOUT
+        1920 => 13  // ERROR_CANT_ACCESS_FILE -> EACCES
+        10004 => 4   // WSAEINTR
+        10009 => 9   // WSAEBADF
+        10013 => 13  // WSAEACCES
+        10014 => 14  // WSAEFAULT
+        10022 => 22  // WSAEINVAL
+        10024 => 24  // WSAEMFILE
+        10035 => 140 // WSAEWOULDBLOCK
+        10036 => 112 // WSAEINPROGRESS
+        10037 => 103 // WSAEALREADY
+        10038 => 128 // WSAENOTSOCK
+        10039 => 109 // WSAEDESTADDRREQ
+        10040 => 115 // WSAEMSGSIZE
+        10041 => 136 // WSAEPROTOTYPE
+        10042 => 123 // WSAENOPROTOOPT
+        10043 => 135 // WSAEPROTONOSUPPORT
+        10045 => 130 // WSAEOPNOTSUPP
+        10047 => 102 // WSAEAFNOSUPPORT
+        10048 => 100 // WSAEADDRINUSE
+        10049 => 101 // WSAEADDRNOTAVAIL
+        10050 => 116 // WSAENETDOWN
+        10051 => 118 // WSAENETUNREACH
+        10052 => 117 // WSAENETRESET
+        10053 => 106 // WSAECONNABORTED
+        10054 => 108 // WSAECONNRESET
+        10055 => 119 // WSAENOBUFS
+        10056 => 113 // WSAEISCONN
+        10057 => 126 // WSAENOTCONN
+        10060 => 138 // WSAETIMEDOUT
+        10061 => 107 // WSAECONNREFUSED
+        10062 => 114 // WSAELOOP
+        10063 => 38  // WSAENAMETOOLONG
+        10065 => 110 // WSAEHOSTUNREACH
+        10066 => 41  // WSAENOTEMPTY
+        _ => 0
+    }
+}
+
+priv fn winerror_text(winerr: u32) -> Option<str> {
+    if winerr == 0 {
+        return .Some("The operation completed successfully.")
+    }
+    let mapped = winerror_map(winerr.cast_signed())
+    if mapped != 0 {
+        return .Some(syserror_text(mapped))
+    }
+    .None
+}
+
+/// `std::_Winerror_message(unsigned long id, char* buf, unsigned long size) -> unsigned long`.
+/// Writes a NUL-terminated message if `size >= msg.len() + 1` and returns the character count
+/// excluding NUL; returns `0` if unmapped, null, or buffer is too small.
+pub fn winerror_message(
+    winerr: u32,
+    buf_va: u64,
+    buf_len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if buf_va == 0 || buf_len == 0 { return 0 }
+    let .Some(text) = winerror_text(winerr) else { return 0 }
+    match (try win32_rt_base.write_cstr_u8(buf_va, buf_len.to_u64(), text)) {
+        .Ok(written) => (written & LOW_U32_MASK).to_u32()
+        .Err(_) => 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `msvcp140_1.dll`: `std::pmr` singleton memory resources
+// ---------------------------------------------------------------------------
+
+/// `_Aligned_new_delete_resource() -> memory_resource*`.
+pub fn pmr_aligned_new_delete_resource(state: MsvcpState) -> u64 {
+    state.pmr_aligned_new_delete
+}
+
+/// `_Unaligned_new_delete_resource() -> memory_resource*`.
+pub fn pmr_unaligned_new_delete_resource(state: MsvcpState) -> u64 {
+    state.pmr_unaligned_new_delete
+}
+
+/// `_Aligned_get_default_resource() -> memory_resource*`.
+pub fn pmr_aligned_get_default_resource(state: MsvcpState) -> u64 {
+    state.pmr_aligned_default
+}
+
+/// `_Aligned_set_default_resource(res) -> memory_resource*` (returns previous;
+/// `NULL` resets to `_Aligned_new_delete_resource()`).
+pub fn pmr_aligned_set_default_resource(mut state: MsvcpState, res_va: u64) -> u64 {
+    if state.destroyed { return 0 }
+    let prev = state.pmr_aligned_default
+    state.pmr_aligned_default = if res_va == 0 { state.pmr_aligned_new_delete } else { res_va }
+    prev
+}
+
+/// `_Unaligned_get_default_resource() -> memory_resource*`.
+pub fn pmr_unaligned_get_default_resource(state: MsvcpState) -> u64 {
+    state.pmr_unaligned_default
+}
+
+/// `_Unaligned_set_default_resource(res) -> memory_resource*` (returns previous;
+/// `NULL` resets to `_Unaligned_new_delete_resource()`).
+pub fn pmr_unaligned_set_default_resource(mut state: MsvcpState, res_va: u64) -> u64 {
+    if state.destroyed { return 0 }
+    let prev = state.pmr_unaligned_default
+    state.pmr_unaligned_default = if res_va == 0 { state.pmr_unaligned_new_delete } else { res_va }
+    prev
+}
+
+/// `null_memory_resource() -> memory_resource*`.
+pub fn pmr_null_memory_resource(state: MsvcpState) -> u64 {
+    state.pmr_null
+}
+
+priv fn pmr_alloc_aligned(
+    mut state: MsvcpState,
+    bytes: u64,
+    alignment: u64,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys } {
+    let eff_align = if alignment == 0 { 1u64 } else { alignment }
+    if (eff_align & (eff_align - 1)) != 0 {
+        return x_bad_alloc()
+    }
+    if eff_align <= win32_rt_base.HEAP_ALIGN {
+        let .Some(va) = state_alloc(mut state, bytes, false) else { return x_bad_alloc() }
+        return .Return(va)
+    }
+    let .Some(total) = checked_add64(bytes, eff_align) else { return x_bad_alloc() }
+    let .Some(raw_va) = state_alloc(mut state, total, false) else { return x_bad_alloc() }
+    let mask = eff_align - 1
+    let .Some(bumped) = checked_add64(raw_va, mask) else {
+        state_free(mut state, raw_va)
+        return x_bad_alloc()
+    }
+    let aligned_va = bumped & (std.u64.MAX ^ mask)
+    if aligned_va != raw_va {
+        state.pmr_overaligned.insert(aligned_va, raw_va)
+    }
+    .Return(aligned_va)
+}
+
+priv fn pmr_dealloc_aligned(
+    mut state: MsvcpState,
+    ptr_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || ptr_va == 0 { return }
+    let raw_va = state.pmr_overaligned.remove(ptr_va) ?? ptr_va
+    state_free(mut state, raw_va)
+}
+
+/// Dispatch a synthetic `std::pmr::memory_resource` vtable thunk token
+/// (`PMR_VTABLE_BASE + idx * PMR_VTABLE_STRIDE`). Returns `.None` if `token`
+/// is not a PMR vtable token.
+pub fn dispatch_pmr_vcall(
+    mut state: MsvcpState,
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    _r9: u64,
+) -> Option<MsvcpOutcome> needs { port_guest_mem.GuestMemSys } {
+    let end = PMR_VTABLE_BASE + (PMR_VT_COUNT.to_u64() * PMR_VTABLE_STRIDE)
+    if token < PMR_VTABLE_BASE || token >= end {
+        return .None
+    }
+    let off = token - PMR_VTABLE_BASE
+    if (off % PMR_VTABLE_STRIDE) != 0 {
+        return .None
+    }
+    let idx = (off / PMR_VTABLE_STRIDE).to_u32()
+    let out: MsvcpOutcome = match idx {
+        PMR_VT_ALIGNED_DTOR | PMR_VT_UNALIGNED_DTOR | PMR_VT_NULL_DTOR => .Return(rcx)
+        PMR_VT_ALIGNED_ALLOC => pmr_alloc_aligned(mut state, rdx, r8)
+        PMR_VT_UNALIGNED_ALLOC => pmr_alloc_aligned(mut state, rdx, 1)
+        PMR_VT_NULL_ALLOC => x_bad_alloc()
+        PMR_VT_ALIGNED_DEALLOC | PMR_VT_UNALIGNED_DEALLOC => {
+            pmr_dealloc_aligned(mut state, rdx)
+            .Return(0)
+        }
+        PMR_VT_NULL_DEALLOC => .Return(0)
+        PMR_VT_ALIGNED_EQUAL | PMR_VT_UNALIGNED_EQUAL | PMR_VT_NULL_EQUAL => {
+            ret_bool(rcx == rdx)
+        }
+        _ => return .None
+    }
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// `msvcp140_2.dll`: C++17 overflow-safe 3D `hypot`
+// ---------------------------------------------------------------------------
+
+/// `__std_smf_hypot3(double x, double y, double z) -> double` (overflow/underflow-safe).
+pub fn smf_hypot3(x: f64, y: f64, z: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    let ay = std.f64.abs(y)
+    let az = std.f64.abs(z)
+    if std.f64.is_infinite(ax) || std.f64.is_infinite(ay) || std.f64.is_infinite(az) {
+        return std.f64.INFINITY
+    }
+    if std.f64.is_nan(ax) || std.f64.is_nan(ay) || std.f64.is_nan(az) {
+        return std.f64.NAN
+    }
+    let m = std.f64.max(ax, std.f64.max(ay, az))
+    if m == 0.0 {
+        return 0.0
+    }
+    let sx = ax / m
+    let sy = ay / m
+    let sz = az / m
+    m * std.f64.sqrt((sx * sx) + (sy * sy) + (sz * sz))
+}
+
+/// `__std_smf_hypot3f(float x, float y, float z) -> float`.
+pub fn smf_hypot3f(x: f32, y: f32, z: f32) -> f32 {
+    smf_hypot3(x.to_f64(), y.to_f64(), z.to_f64()).to_f32()
+}
+
+// ---------------------------------------------------------------------------
+// `concrt140.dll`: locks, `reader_writer_lock`, `_Condition_variable`, `event`
+// ---------------------------------------------------------------------------
+
+priv fn concrt_lock_init(
+    mut state: MsvcpState,
+    this_va: u64,
+    recursive: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || this_va == 0 { return this_va }
+    if state.concrt_locks.remove(this_va) is .Some(prev) && !prev.shared_with_mtx {
+        state_free(mut state, prev.lock.addr)
+    }
+    if state_alloc_mutex(mut state) is .Some(lock) {
+        state.concrt_locks.insert(this_va, ConcrtLockEntry {
+            lock
+            recursive
+            shared_with_mtx: false
+        })
+    }
+    this_va
+}
+
+priv fn concrt_lock_ensure(
+    mut state: MsvcpState,
+    this_va: u64,
+    recursive: bool,
+) -> Option<ConcrtLockEntry> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || this_va == 0 { return .None }
+    if state.concrt_locks.get_cloned(this_va) is .Some(entry) {
+        return .Some(entry)
+    }
+    let _ = concrt_lock_init(mut state, this_va, recursive)
+    state.concrt_locks.get_cloned(this_va)
+}
+
+priv fn concrt_lock_destroy(
+    mut state: MsvcpState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || this_va == 0 { return }
+    if state.concrt_locks.remove(this_va) is .Some(entry) && !entry.shared_with_mtx {
+        state_free(mut state, entry.lock.addr)
+    }
+}
+
+priv fn concrt_lock_acquire(
+    mut state: MsvcpState,
+    this_va: u64,
+    recursive: bool,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = concrt_lock_ensure(mut state, this_va, recursive) else {
+        return .Return(0)
+    }
+    let tid = current_tid()
+    let owner = (try entry.lock.owner_tid()).ok() ?? 0
+    if owner == tid && !entry.recursive {
+        return .Throw {
+            kind: "Concurrency::improper_lock"
+            msg: "non-reentrant lock already held by calling thread"
+        }
+    }
+    let _ = entry.lock.wait_as(tid, win32_abi_core.INFINITE)
+    .Return(0)
+}
+
+priv fn concrt_lock_try_acquire(
+    mut state: MsvcpState,
+    this_va: u64,
+    recursive: bool,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = concrt_lock_ensure(mut state, this_va, recursive) else {
+        return false
+    }
+    let tid = current_tid()
+    let owner = (try entry.lock.owner_tid()).ok() ?? 0
+    if owner == tid && !entry.recursive {
+        return false
+    }
+    match entry.lock.try_acquire_as(tid) {
+        .Object0(_) | .Abandoned(_) => true
+        _ => false
+    }
+}
+
+priv fn concrt_lock_try_acquire_for(
+    mut state: MsvcpState,
+    this_va: u64,
+    timeout_ms: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = concrt_lock_ensure(mut state, this_va, false) else {
+        return false
+    }
+    let tid = current_tid()
+    let owner = (try entry.lock.owner_tid()).ok() ?? 0
+    if owner == tid && !entry.recursive {
+        // Already held by this thread; avoid sleeping forever on `INFINITE`.
+        return false
+    }
+    match entry.lock.wait_as(tid, timeout_ms) {
+        .Object0(_) | .Abandoned(_) => true
+        _ => false
+    }
+}
+
+priv fn concrt_lock_release(
+    state: MsvcpState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || this_va == 0 { return }
+    if state.concrt_locks.get_cloned(this_va) is .Some(entry) {
+        let _ = (try entry.lock.release_as(current_tid())).is_ok()
+    }
+}
+
+priv fn concrt_scoped_lock_ctor(
+    mut state: MsvcpState,
+    this_va: u64,
+    lock_va: u64,
+    recursive: bool,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0 {
+        let _ = guest_write_u64(this_va, lock_va)
+    }
+    match concrt_lock_acquire(mut state, lock_va, recursive) {
+        .Throw { kind, msg } => .Throw { kind, msg }
+        .Unsupported { symbol } => .Unsupported { symbol }
+        .Return(_) => .Return(this_va)
+    }
+}
+
+priv fn concrt_scoped_lock_dtor(
+    state: MsvcpState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0 { return }
+    if guest_read_u64(this_va) is .Some(lock_va) && lock_va != 0 {
+        concrt_lock_release(state, lock_va)
+        let _ = guest_write_u64(this_va, 0)
+    }
+}
+
+/// `Concurrency::critical_section::critical_section()`.
+pub fn concrt_cs_ctor(mut state: MsvcpState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    concrt_lock_init(mut state, this_va, false)
+}
+
+/// `Concurrency::critical_section::~critical_section()`.
+pub fn concrt_cs_dtor(mut state: MsvcpState, this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    concrt_lock_destroy(mut state, this_va)
+}
+
+/// `Concurrency::critical_section::lock()`.
+pub fn concrt_cs_lock(mut state: MsvcpState, this_va: u64) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys } {
+    concrt_lock_acquire(mut state, this_va, false)
+}
+
+/// `Concurrency::critical_section::try_lock() -> bool`.
+pub fn concrt_cs_try_lock(mut state: MsvcpState, this_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    concrt_lock_try_acquire(mut state, this_va, false)
+}
+
+/// `Concurrency::critical_section::try_lock_for(unsigned int timeout_ms) -> bool`.
+pub fn concrt_cs_try_lock_for(
+    mut state: MsvcpState,
+    this_va: u64,
+    timeout_ms: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    concrt_lock_try_acquire_for(mut state, this_va, timeout_ms)
+}
+
+/// `Concurrency::critical_section::unlock()`.
+pub fn concrt_cs_unlock(state: MsvcpState, this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    concrt_lock_release(state, this_va)
+}
+
+// --- `Concurrency::reader_writer_lock` ---
+
+priv fn concrt_rwl_ensure(
+    mut state: MsvcpState,
+    this_va: u64,
+) -> Option<ConcrtRwlEntry> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || this_va == 0 { return .None }
+    if state.concrt_rwls.get_cloned(this_va) is .Some(entry) {
+        return .Some(entry)
+    }
+    let .Some(slot_va) = state_alloc(mut state, win32_rt_base.SRWLOCK_SIZE, true) else {
+        return .None
+    }
+    let .Ok(rw) = (try win32_rt_base.SrwLock.init(slot_va)) else {
+        state_free(mut state, slot_va)
+        return .None
+    }
+    let entry = ConcrtRwlEntry { rw, writer_tid: 0 }
+    state.concrt_rwls.insert(this_va, entry)
+    .Some(entry)
+}
+
+/// `Concurrency::reader_writer_lock::reader_writer_lock()`.
+pub fn concrt_rwl_ctor(mut state: MsvcpState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !state.destroyed && this_va != 0 {
+        if state.concrt_rwls.remove(this_va) is .Some(prev) {
+            state_free(mut state, prev.rw.addr)
+        }
+        let _ = concrt_rwl_ensure(mut state, this_va)
+    }
+    this_va
+}
+
+/// `Concurrency::reader_writer_lock::~reader_writer_lock()`.
+pub fn concrt_rwl_dtor(mut state: MsvcpState, this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || this_va == 0 { return }
+    if state.concrt_rwls.remove(this_va) is .Some(entry) {
+        state_free(mut state, entry.rw.addr)
+    }
+}
+
+/// `Concurrency::reader_writer_lock::lock()`.
+pub fn concrt_rwl_lock(mut state: MsvcpState, this_va: u64) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = concrt_rwl_ensure(mut state, this_va) else { return .Return(0) }
+    let tid = current_tid()
+    if entry.writer_tid == tid {
+        return .Throw {
+            kind: "Concurrency::improper_lock"
+            msg: "reader_writer_lock is non-reentrant"
+        }
+    }
+    if (try entry.rw.acquire_exclusive()).is_ok() {
+        state.concrt_rwls.insert(this_va, ConcrtRwlEntry { rw: entry.rw, writer_tid: tid })
+    }
+    .Return(0)
+}
+
+/// `Concurrency::reader_writer_lock::try_lock() -> bool`.
+pub fn concrt_rwl_try_lock(mut state: MsvcpState, this_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = concrt_rwl_ensure(mut state, this_va) else { return false }
+    let tid = current_tid()
+    if entry.writer_tid == tid { return false }
+    let ok = (try entry.rw.try_acquire_exclusive()).ok() ?? false
+    if ok {
+        state.concrt_rwls.insert(this_va, ConcrtRwlEntry { rw: entry.rw, writer_tid: tid })
+    }
+    ok
+}
+
+/// `Concurrency::reader_writer_lock::lock_read()`.
+pub fn concrt_rwl_lock_read(mut state: MsvcpState, this_va: u64) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = concrt_rwl_ensure(mut state, this_va) else { return .Return(0) }
+    let tid = current_tid()
+    if entry.writer_tid == tid {
+        return .Throw {
+            kind: "Concurrency::improper_lock"
+            msg: "reader_writer_lock already held exclusively"
+        }
+    }
+    let _ = (try entry.rw.acquire_shared()).is_ok()
+    .Return(0)
+}
+
+/// `Concurrency::reader_writer_lock::try_lock_read() -> bool`.
+pub fn concrt_rwl_try_lock_read(mut state: MsvcpState, this_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = concrt_rwl_ensure(mut state, this_va) else { return false }
+    if entry.writer_tid == current_tid() { return false }
+    (try entry.rw.try_acquire_shared()).ok() ?? false
+}
+
+/// `Concurrency::reader_writer_lock::unlock()` (releases exclusive if owned by caller, else shared).
+pub fn concrt_rwl_unlock(mut state: MsvcpState, this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || this_va == 0 { return }
+    let .Some(entry) = state.concrt_rwls.get_cloned(this_va) else { return }
+    let tid = current_tid()
+    let is_excl = (try entry.rw.is_exclusive()).ok() ?? false
+    if is_excl && entry.writer_tid == tid {
+        state.concrt_rwls.insert(this_va, ConcrtRwlEntry { rw: entry.rw, writer_tid: 0 })
+        let _ = (try entry.rw.release_exclusive()).is_ok()
+        return
+    }
+    let _ = (try entry.rw.release_shared()).is_ok()
+}
+
+// --- `Concurrency::details::_Condition_variable` ---
+
+priv fn concrt_cv_wait_for(
+    mut state: MsvcpState,
+    cv_va: u64,
+    cs_va: u64,
+    timeout_ms: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || cv_va == 0 || cs_va == 0 { return false }
+    let .Some(cnd_entry) = cnd_ensure(mut state, cv_va) else { return false }
+    let .Some(lock_entry) = state.concrt_locks.get_cloned(cs_va) else { return false }
+    let tid = current_tid()
+    let owner = (try lock_entry.lock.owner_tid()).ok() ?? 0
+    if owner != tid { return false }
+    let slot_va = cnd_entry.slot_va
+    let snap_bgen = (try port_guest_mem.atomic_load_u64(slot_va + CND_SLOT_BROADCAST_GEN, .Acquire)).ok() ?? 0
+    let _ = (try port_guest_mem.atomic_fetch_add_u64(slot_va + CND_SLOT_WAITERS, 1, .AcqRel)).ok()
+    let _ = (try lock_entry.lock.release_as(tid)).is_ok()
+    let woke = cnd_wait_slot_ms(slot_va, snap_bgen, timeout_ms)
+    let _ = (try port_guest_mem.atomic_fetch_sub_u64(slot_va + CND_SLOT_WAITERS, 1, .AcqRel)).ok()
+    let _ = lock_entry.lock.wait_as(tid, win32_abi_core.INFINITE)
+    woke
+}
+
+// --- `Concurrency::event` (manual-reset) ---
+
+priv fn concrt_event_ensure(
+    mut state: MsvcpState,
+    this_va: u64,
+) -> Option<ConcrtEventEntry> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || this_va == 0 { return .None }
+    if state.concrt_events.get_cloned(this_va) is .Some(entry) {
+        return .Some(entry)
+    }
+    let .Some(slot_va) = state_alloc(mut state, win32_rt_base.EVENT_STATE_SIZE, true) else {
+        return .None
+    }
+    let .Ok(ev) = (try win32_rt_base.Event.init_at(slot_va, .Manual, false)) else {
+        state_free(mut state, slot_va)
+        return .None
+    }
+    let entry = ConcrtEventEntry { ev }
+    state.concrt_events.insert(this_va, entry)
+    .Some(entry)
+}

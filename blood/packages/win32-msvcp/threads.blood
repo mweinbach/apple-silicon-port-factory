@@ -1,0 +1,1166 @@
+/// Clean-room MSVC STL `thr/` threading, mutex, condition-variable, `_Lockit`,
+/// `_Init_locks`, `basic_streambuf` lock, and `xtime` / QPC routines.
+///
+/// Matches the Microsoft STL x64 ABI (`_Mtx_internal_imp_t` = 80 bytes,
+/// `_Cnd_internal_imp_t` = 72 bytes, `xtime` = 16 bytes, `_Thrd_t` = 16 bytes
+/// passed/returned indirectly per Microsoft x64 calling convention).
+namespace win32_msvcp
+
+// ---------------------------------------------------------------------------
+// High-resolution counter and `xtime` / `TIME_UTC`
+// ---------------------------------------------------------------------------
+
+/// `_Query_perf_counter() -> i64` (ARM64 ordered `cntvct_el0`).
+pub fn query_perf_counter() -> i64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.cntvct_ordered().cast_signed()
+}
+
+/// `_Query_perf_frequency() -> i64` (ARM64 `cntfrq_el0`).
+pub fn query_perf_frequency() -> i64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.cntfrq().cast_signed()
+}
+
+/// `_Xtime_get_ticks() -> i64`: 100-nanosecond ticks since 1970-01-01T00:00:00Z
+/// plus `state.config.utc_offset_ticks` (honors `RuntimeClock.frozen_filetime()`).
+pub fn xtime_get_ticks(
+    state: MsvcpState,
+) -> i64 needs { std.sys.Clock, win32_abi_core.RuntimeClock } {
+    let base: i64 = match win32_abi_core.RuntimeClock.frozen_filetime() {
+        .Some(ft) => {
+            if ft >= win32_abi_core.EPOCH_DIFF_100NS {
+                let diff = ft - win32_abi_core.EPOCH_DIFF_100NS
+                if diff > std.i64.MAX.cast_unsigned() {
+                    std.i64.MAX
+                } else {
+                    diff.cast_signed()
+                }
+            } else {
+                let diff = win32_abi_core.EPOCH_DIFF_100NS - ft
+                if diff > std.i64.MAX.cast_unsigned() {
+                    std.i64.MIN
+                } else {
+                    0 - diff.cast_signed()
+                }
+            }
+        }
+        .None => {
+            let ts = std.sys.Clock.wall()
+            std.i64.div_floor(ts.ns, 100)
+        }
+    }
+    std.i64.saturating_add(base, state.config.utc_offset_ticks)
+}
+
+/// `xtime_get(xt, type) -> int`: populates 16-byte `{ sec: i64, nsec: i32, pad: i32 }`
+/// and returns `TIME_UTC` (`1`), or `0` for null `xt` or unsupported `time_type`.
+pub fn xtime_get(
+    state: MsvcpState,
+    xt_va: u64,
+    time_type: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    if xt_va == 0 || time_type != TIME_UTC {
+        return 0
+    }
+    let .Some(nsec_va) = checked_add64(xt_va, 8) else { return 0 }
+    let .Some(pad_va) = checked_add64(xt_va, 12) else { return 0 }
+    if checked_add64(pad_va, 4).is_none() { return 0 }
+    let ticks = xtime_get_ticks(state)
+    let sec = std.i64.div_floor(ticks, HNS_PER_SEC)
+    let rem_hns = std.i64.rem_floor(ticks, HNS_PER_SEC)
+    let nsec = (rem_hns * 100).to_i32()
+    if !guest_write_u64(xt_va, sec.cast_unsigned()) { return 0 }
+    if !guest_write_u32(nsec_va, nsec.cast_unsigned()) { return 0 }
+    if !guest_write_u32(pad_va, 0u32) { return 0 }
+    TIME_UTC
+}
+
+priv fn read_xtime(xt_va: u64) -> Option<(i64, i32)> needs { port_guest_mem.GuestMemSys } {
+    if xt_va == 0 { return .None }
+    let .Some(nsec_va) = checked_add64(xt_va, 8) else { return .None }
+    let .Some(sec_u) = guest_read_u64(xt_va) else { return .None }
+    let .Some(nsec_u) = guest_read_u32(nsec_va) else { return .None }
+    let nsec = nsec_u.cast_signed()
+    if nsec < 0 || nsec >= NS_PER_SEC.to_i32() {
+        return .None
+    }
+    .Some((sec_u.cast_signed(), nsec))
+}
+
+priv fn xtime_to_hns(sec: i64, nsec: i32) -> i64 {
+    let sec_ticks = std.i64.saturating_mul(sec, HNS_PER_SEC)
+    std.i64.saturating_add(sec_ticks, (nsec / 100).to_i64())
+}
+
+priv fn xtime_diff_millis_pair(sec1: i64, nsec1: i32, sec2: i64, nsec2: i32) -> i32 {
+    if sec1 < sec2 || (sec1 == sec2 && nsec1 <= nsec2) {
+        return 0
+    }
+    let max_i32_secs: i64 = (std.i32.MAX / 1000).to_i64()
+    let diff_sec_raw = std.i64.checked_sub(sec1, sec2) catch {
+        std.Overflow { .. } => return std.i32.MAX
+    }
+    if diff_sec_raw > max_i32_secs {
+        return std.i32.MAX
+    }
+    let diff_nsec: i64 = nsec1.to_i64() - nsec2.to_i64()
+    let adj_sec = if diff_nsec < 0 { diff_sec_raw - 1 } else { diff_sec_raw }
+    let adj_nsec = if diff_nsec < 0 { diff_nsec + NS_PER_SEC } else { diff_nsec }
+    let rem_ms = (adj_nsec + 999_999) / 1_000_000
+    let total_ms = adj_sec * 1000 + rem_ms
+    if total_ms > std.i32.MAX.to_i64() {
+        std.i32.MAX
+    } else {
+        total_ms.to_i32()
+    }
+}
+
+/// `_Xtime_diff_to_millis2(xt1, xt2) -> long`: `ceil(xt1 - xt2)` in ms clamped to `[0, i32.MAX]`.
+pub fn xtime_diff_to_millis2(
+    xt1_va: u64,
+    xt2_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((s1, n1)) = read_xtime(xt1_va) else { return 0 }
+    let .Some((s2, n2)) = read_xtime(xt2_va) else { return 0 }
+    xtime_diff_millis_pair(s1, n1, s2, n2)
+}
+
+/// `_Xtime_diff_to_millis(xt) -> long`: `ceil(xt - now)` in ms clamped to `[0, i32.MAX]`.
+pub fn xtime_diff_to_millis(
+    state: MsvcpState,
+    xt_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    let .Some((s1, n1)) = read_xtime(xt_va) else { return 0 }
+    let now_ticks = xtime_get_ticks(state)
+    let s2 = std.i64.div_floor(now_ticks, HNS_PER_SEC)
+    let n2 = (std.i64.rem_floor(now_ticks, HNS_PER_SEC) * 100).to_i32()
+    xtime_diff_millis_pair(s1, n1, s2, n2)
+}
+
+// ---------------------------------------------------------------------------
+// `_Thrd_*` routines
+// ---------------------------------------------------------------------------
+
+/// `_Thrd_id() -> _Thrd_id_t` (`u32`).
+pub fn thrd_id() -> u32 needs { port_guest_mem.GuestMemSys } {
+    current_tid_u32()
+}
+
+/// `_Thrd_hardware_concurrency() -> unsigned int`.
+pub fn thrd_hardware_concurrency(state: MsvcpState) -> u32 {
+    state.config.num_cpus
+}
+
+/// `_Thrd_yield()`: cooperatively yield execution without busy-spinning.
+pub fn thrd_yield() needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.fence(.SeqCst)
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(1)
+    flag.close()
+}
+
+/// Sleep for `ms` milliseconds using bounded `WaitFlag.wait_timeout` slices.
+pub fn sleep_ms(ms: u32) needs { port_guest_mem.GuestMemSys } {
+    if ms == 0 {
+        thrd_yield()
+        return
+    }
+    let (has_dl, dl, freq) = make_deadline_ms(ms)
+    let flag_opt: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut flag_opt)
+    while wait_backoff(has_dl, dl, freq, SPIN_ITERS_BEFORE_SLEEP, mut flag_opt) {}
+}
+
+/// `_Thrd_sleep(xt)`: sleep until absolute `TIME_UTC` timestamp `xt`.
+pub fn thrd_sleep(
+    state: MsvcpState,
+    xt_va: u64,
+) needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    let .Some((sec, nsec)) = read_xtime(xt_va) else { return }
+    let target_hns = xtime_to_hns(sec, nsec)
+    let now_hns = xtime_get_ticks(state)
+    if target_hns <= now_hns {
+        return
+    }
+    let rem_hns = std.i64.saturating_sub(target_hns, now_hns).cast_unsigned()
+    let (dl, freq) = make_deadline_hns(rem_hns)
+    let flag_opt: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut flag_opt)
+    while wait_backoff(true, dl, freq, SPIN_ITERS_BEFORE_SLEEP, mut flag_opt) {
+        if xtime_get_ticks(state) >= target_hns {
+            break
+        }
+    }
+}
+
+/// `_Thrd_current(out_va) -> out_va`: Win64 hidden-sret 16-byte `_Thrd_t`.
+pub fn thrd_current(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return 0 }
+    let .Some(id_va) = checked_add64(out_va, 8) else { return 0 }
+    let .Some(pad_va) = checked_add64(out_va, 12) else { return 0 }
+    if checked_add64(pad_va, 4).is_none() { return 0 }
+    if !guest_write_u64(out_va, win32_abi_core.CURRENT_THREAD_HANDLE) { return 0 }
+    if !guest_write_u32(id_va, current_tid_u32()) { return 0 }
+    if !guest_write_u32(pad_va, 0u32) { return 0 }
+    out_va
+}
+
+/// `_Thrd_equal(a_va, b_va) -> int`: compares two indirectly-passed 16-byte `_Thrd_t`s by `_Id`.
+pub fn thrd_equal(a_va: u64, b_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if a_va == 0 || b_va == 0 { return 0 }
+    let .Some(a_id_va) = checked_add64(a_va, 8) else { return 0 }
+    let .Some(b_id_va) = checked_add64(b_va, 8) else { return 0 }
+    let .Some(id_a) = guest_read_u32(a_id_va) else { return 0 }
+    let .Some(id_b) = guest_read_u32(b_id_va) else { return 0 }
+    if id_a == id_b { 1 } else { 0 }
+}
+
+/// `_Thrd_start` / `_Thrd_create`: returns honest `THRD_ERROR` when guest thread spawning
+/// is not wired (zeroing `*thr_out_va` when non-null).
+pub fn thrd_start(thr_out_va: u64, _entry_va: u64, _arg: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if thr_out_va != 0 {
+        let _ = guest_zero(thr_out_va, THRD_T_SIZE)
+    }
+    THRD_ERROR
+}
+
+/// `_Thrd_join(thr_va, res_va) -> int`: honest `THRD_ERROR` (no guest threads spawned here).
+pub fn thrd_join(_thr_va: u64, _res_va: u64) -> i32 {
+    THRD_ERROR
+}
+
+/// `_Thrd_detach(thr_va) -> int`: honest `THRD_ERROR` (no guest threads spawned here).
+pub fn thrd_detach(_thr_va: u64) -> i32 {
+    THRD_ERROR
+}
+
+/// `_Thrd_exit(code)`: returns `MsvcpOutcome.Throw` instead of terminating the host thread.
+pub fn thrd_exit(code: i32) -> MsvcpOutcome {
+    let msg: str = "thread exit code "
+    std.text.push_i64(mut msg, code.to_i64())
+    .Throw { kind: "std::thread_exit", msg }
+}
+
+/// `_Thrd_abort(msg_va)`: returns `MsvcpOutcome.Throw` with the decoded C message.
+pub fn thrd_abort(msg_va: u64) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys } {
+    .Throw { kind: "std::abort", msg: read_guest_cstr_or(msg_va, "thread abort") }
+}
+
+// ---------------------------------------------------------------------------
+// `_Mtx_*` routines (80-byte `_Mtx_internal_imp_t`)
+// ---------------------------------------------------------------------------
+
+priv fn mirror_mtx_guest(mtx_va: u64, mtx_type: i32, tid_u32: u32, count: u32) needs { port_guest_mem.GuestMemSys } {
+    if mtx_va == 0 { return }
+    let _ = guest_write_u32(mtx_va + MTX_OFF_TYPE, mtx_type.cast_unsigned())
+    if checked_add64(mtx_va, MTX_OFF_THREAD_ID) is .Some(tva) {
+        let _ = guest_write_u32(tva, tid_u32)
+    }
+    if checked_add64(mtx_va, MTX_OFF_COUNT) is .Some(cva) {
+        let _ = guest_write_u32(cva, count)
+    }
+}
+
+priv fn mtx_is_recursive(mtx_type: i32) -> bool {
+    (mtx_type & MTX_RECURSIVE) != 0
+}
+
+priv fn mtx_init_internal(
+    mut state: MsvcpState,
+    mtx_va: u64,
+    mtx_type: i32,
+    heap_owned: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || mtx_va == 0 {
+        return THRD_ERROR
+    }
+    if checked_add64(mtx_va, MTX_IMP_SIZE).is_none() {
+        return THRD_ERROR
+    }
+    if !guest_zero(mtx_va, MTX_IMP_SIZE) {
+        return THRD_ERROR
+    }
+    let eff_type = if mtx_type == 0 { MTX_PLAIN } else { mtx_type }
+    if state.mutexes.remove(mtx_va) is .Some(prev) {
+        if prev.concrt_va != 0 {
+            let _ = state.concrt_locks.remove(prev.concrt_va)
+        }
+        state_free(mut state, prev.lock.addr)
+    }
+    let .Some(lock) = state_alloc_mutex(mut state) else {
+        return THRD_NOMEM
+    }
+    mirror_mtx_guest(mtx_va, eff_type, 0u32, 0u32)
+    state.mutexes.insert(mtx_va, MtxEntry {
+        mtx_va
+        mtx_type: eff_type
+        lock
+        count: 0
+        owner_tid: 0
+        heap_owned
+        concrt_va: 0
+    })
+    THRD_SUCCESS
+}
+
+/// Lazily register a `constexpr`/zero-initialized `_Mtx_t` if not yet in `state.mutexes`.
+priv fn mtx_ensure(
+    mut state: MsvcpState,
+    mtx_va: u64,
+) -> Option<MtxEntry> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || mtx_va == 0 { return .None }
+    if state.mutexes.get_cloned(mtx_va) is .Some(entry) {
+        return .Some(entry)
+    }
+    if checked_add64(mtx_va, MTX_IMP_SIZE).is_none() { return .None }
+    let raw_type = (guest_read_u32(mtx_va + MTX_OFF_TYPE) ?? 0u32).cast_signed()
+    let eff_type = if raw_type == 0 { MTX_PLAIN } else { raw_type }
+    let .Some(lock) = state_alloc_mutex(mut state) else { return .None }
+    let entry = MtxEntry {
+        mtx_va
+        mtx_type: eff_type
+        lock
+        count: 0
+        owner_tid: 0
+        heap_owned: false
+        concrt_va: 0
+    }
+    mirror_mtx_guest(mtx_va, eff_type, 0u32, 0u32)
+    state.mutexes.insert(mtx_va, entry)
+    .Some(entry)
+}
+
+/// `_Mtx_init(_Mtx_t* out_va, int type) -> int`: allocates an 80-byte `_Mtx_internal_imp_t`.
+pub fn mtx_init(
+    mut state: MsvcpState,
+    out_va: u64,
+    mtx_type: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || out_va == 0 {
+        return THRD_ERROR
+    }
+    if checked_add64(out_va, 8).is_none() {
+        return THRD_ERROR
+    }
+    let .Some(block_va) = state_alloc(mut state, MTX_IMP_SIZE, true) else {
+        let _ = guest_write_u64(out_va, 0)
+        return THRD_NOMEM
+    }
+    let rc = mtx_init_internal(mut state, block_va, mtx_type, true)
+    if rc != THRD_SUCCESS {
+        state_free(mut state, block_va)
+        let _ = guest_write_u64(out_va, 0)
+        return rc
+    }
+    if !guest_write_u64(out_va, block_va) {
+        mtx_destroy(mut state, block_va)
+        return THRD_ERROR
+    }
+    THRD_SUCCESS
+}
+
+/// `_Mtx_init_in_situ(_Mtx_t mtx, int type)`: initializes an 80-byte guest buffer in place.
+pub fn mtx_init_in_situ(
+    mut state: MsvcpState,
+    mtx_va: u64,
+    mtx_type: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = mtx_init_internal(mut state, mtx_va, mtx_type, false)
+}
+
+priv fn mtx_destroy_internal(
+    mut state: MsvcpState,
+    mtx_va: u64,
+    free_guest_block: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || mtx_va == 0 { return }
+    let .Some(entry) = state.mutexes.remove(mtx_va) else { return }
+    if entry.concrt_va != 0 {
+        let _ = state.concrt_locks.remove(entry.concrt_va)
+    }
+    if !state.at_thread_exit.is_empty() {
+        let kept: Vec<AtThreadExitEntry> = Vec.with_capacity(state.at_thread_exit.len())
+        for i in 0u64..state.at_thread_exit.len() {
+            let e = state.at_thread_exit[i]
+            if e.mtx_va != mtx_va {
+                kept.push(e)
+            }
+        }
+        state.at_thread_exit = move kept
+    }
+    state_free(mut state, entry.lock.addr)
+    if free_guest_block && entry.heap_owned {
+        state_free(mut state, mtx_va)
+    }
+}
+
+/// `_Mtx_destroy_in_situ(_Mtx_t mtx)`.
+pub fn mtx_destroy_in_situ(
+    mut state: MsvcpState,
+    mtx_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    mtx_destroy_internal(mut state, mtx_va, false)
+}
+
+/// `_Mtx_destroy(_Mtx_t mtx)`: destroys and frees an `_Mtx_init`-allocated block.
+pub fn mtx_destroy(
+    mut state: MsvcpState,
+    mtx_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    mtx_destroy_internal(mut state, mtx_va, true)
+}
+
+/// `_Mtx_current_owns(_Mtx_t mtx) -> int`: returns `1` iff the calling thread owns `mtx`.
+pub fn mtx_current_owns(
+    state: MsvcpState,
+    mtx_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || mtx_va == 0 { return 0 }
+    let .Some(entry) = state.mutexes.get_cloned(mtx_va) else { return 0 }
+    let tid = current_tid()
+    if entry.owner_tid == tid && entry.count > 0 { 1 } else { 0 }
+}
+
+priv fn mtx_record_acquired(
+    mut state: MsvcpState,
+    entry: MtxEntry,
+    tid: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let lock_rec = (try entry.lock.recursion_count()).ok() ?? 1
+    let next_count = if lock_rec > 0 { lock_rec } else { 1 }
+    let updated = MtxEntry {
+        mtx_va: entry.mtx_va
+        mtx_type: entry.mtx_type
+        lock: entry.lock
+        count: next_count
+        owner_tid: tid
+        heap_owned: entry.heap_owned
+        concrt_va: entry.concrt_va
+    }
+    state.mutexes.insert(entry.mtx_va, updated)
+    mirror_mtx_guest(entry.mtx_va, entry.mtx_type, current_tid_u32(), next_count)
+}
+
+/// `_Mtx_trylock(_Mtx_t mtx) -> int`: returns `THRD_SUCCESS` or `THRD_BUSY`
+/// (including same-thread re-entry on a non-recursive mutex).
+pub fn mtx_trylock(
+    mut state: MsvcpState,
+    mtx_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = mtx_ensure(mut state, mtx_va) else { return THRD_ERROR }
+    let tid = current_tid()
+    let rec = mtx_is_recursive(entry.mtx_type)
+    let lock_owner = (try entry.lock.owner_tid()).ok() ?? 0
+    if (entry.owner_tid == tid && entry.count > 0) || lock_owner == tid {
+        if !rec {
+            return THRD_BUSY
+        }
+        if entry.count == std.u32.MAX {
+            return THRD_ERROR
+        }
+    }
+    match entry.lock.try_acquire_as(tid) {
+        .Object0(_) | .Abandoned(_) => {
+            mtx_record_acquired(mut state, entry, tid)
+            THRD_SUCCESS
+        }
+        .Timeout => THRD_BUSY
+        .Failed => THRD_ERROR
+    }
+}
+
+/// `_Mtx_lock(_Mtx_t mtx) -> int`: returns `THRD_ERROR` on non-recursive self-reentry
+/// rather than self-deadlocking.
+pub fn mtx_lock(
+    mut state: MsvcpState,
+    mtx_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = mtx_ensure(mut state, mtx_va) else { return THRD_ERROR }
+    let tid = current_tid()
+    let rec = mtx_is_recursive(entry.mtx_type)
+    let lock_owner = (try entry.lock.owner_tid()).ok() ?? 0
+    if (entry.owner_tid == tid && entry.count > 0) || lock_owner == tid {
+        if !rec {
+            return THRD_ERROR
+        }
+        if entry.count == std.u32.MAX {
+            return THRD_ERROR
+        }
+    }
+    match entry.lock.wait_as(tid, win32_abi_core.INFINITE) {
+        .Object0(_) | .Abandoned(_) => {
+            mtx_record_acquired(mut state, entry, tid)
+            THRD_SUCCESS
+        }
+        .Timeout => THRD_TIMEDOUT
+        .Failed => THRD_ERROR
+    }
+}
+
+/// `_Mtx_timedlock(_Mtx_t mtx, const xtime* xt) -> int`.
+pub fn mtx_timedlock(
+    mut state: MsvcpState,
+    mtx_va: u64,
+    xt_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    let .Some(entry) = mtx_ensure(mut state, mtx_va) else { return THRD_ERROR }
+    let .Some((sec, nsec)) = read_xtime(xt_va) else { return THRD_ERROR }
+    let tid = current_tid()
+    let rec = mtx_is_recursive(entry.mtx_type)
+    let lock_owner = (try entry.lock.owner_tid()).ok() ?? 0
+    if ((entry.owner_tid == tid && entry.count > 0) || lock_owner == tid) && !rec {
+        let target_hns = xtime_to_hns(sec, nsec)
+        let now_hns = xtime_get_ticks(state)
+        return if target_hns <= now_hns { THRD_TIMEDOUT } else { THRD_ERROR }
+    }
+    match entry.lock.try_acquire_as(tid) {
+        .Object0(_) | .Abandoned(_) => {
+            mtx_record_acquired(mut state, entry, tid)
+            return THRD_SUCCESS
+        }
+        .Failed => return THRD_ERROR
+        .Timeout => {}
+    }
+    let target_hns = xtime_to_hns(sec, nsec)
+    let now_hns = xtime_get_ticks(state)
+    if target_hns <= now_hns {
+        return THRD_TIMEDOUT
+    }
+    let rem_hns = std.i64.saturating_sub(target_hns, now_hns).cast_unsigned()
+    let (dl, freq) = make_deadline_hns(rem_hns)
+    let spin: u32 = 0
+    let flag_opt: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut flag_opt)
+    while wait_backoff(true, dl, freq, spin, mut flag_opt) {
+        spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
+        match entry.lock.try_acquire_as(tid) {
+            .Object0(_) | .Abandoned(_) => {
+                mtx_record_acquired(mut state, entry, tid)
+                return THRD_SUCCESS
+            }
+            .Failed => return THRD_ERROR
+            .Timeout => {}
+        }
+        if xtime_get_ticks(state) >= target_hns {
+            break
+        }
+    }
+    THRD_TIMEDOUT
+}
+
+/// `_Mtx_unlock(_Mtx_t mtx) -> int`.
+pub fn mtx_unlock(
+    mut state: MsvcpState,
+    mtx_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || mtx_va == 0 { return THRD_ERROR }
+    let .Some(entry) = state.mutexes.get_cloned(mtx_va) else { return THRD_ERROR }
+    let tid = current_tid()
+    if entry.owner_tid != tid || entry.count == 0 {
+        return THRD_ERROR
+    }
+    if (try entry.lock.release_as(tid)).is_err() {
+        return THRD_ERROR
+    }
+    let next_count = entry.count - 1
+    let next_owner = if next_count == 0 { 0u64 } else { tid }
+    let guest_tid = if next_count == 0 { 0u32 } else { current_tid_u32() }
+    state.mutexes.insert(mtx_va, MtxEntry {
+        mtx_va: entry.mtx_va
+        mtx_type: entry.mtx_type
+        lock: entry.lock
+        count: next_count
+        owner_tid: next_owner
+        heap_owned: entry.heap_owned
+        concrt_va: entry.concrt_va
+    })
+    mirror_mtx_guest(mtx_va, entry.mtx_type, guest_tid, next_count)
+    THRD_SUCCESS
+}
+
+/// `_Mtx_clear_owner(_Mtx_t mtx)`: clears recorded ownership and decrements count
+/// by one (paired with `_Mtx_reset_owner` around external condition-variable waits).
+pub fn mtx_clear_owner(
+    mut state: MsvcpState,
+    mtx_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || mtx_va == 0 { return }
+    let .Some(entry) = state.mutexes.get_cloned(mtx_va) else { return }
+    let tid = current_tid()
+    let next_count = if entry.count > 0 { entry.count - 1 } else { 0 }
+    if entry.owner_tid == tid && entry.count > 0 {
+        let _ = (try entry.lock.release_as(tid)).is_ok()
+    }
+    state.mutexes.insert(mtx_va, MtxEntry {
+        mtx_va: entry.mtx_va
+        mtx_type: entry.mtx_type
+        lock: entry.lock
+        count: next_count
+        owner_tid: 0
+        heap_owned: entry.heap_owned
+        concrt_va: entry.concrt_va
+    })
+    mirror_mtx_guest(mtx_va, entry.mtx_type, 0xFFFF_FFFFu32, next_count)
+}
+
+/// `_Mtx_reset_owner(_Mtx_t mtx)`: restores ownership to the calling thread and
+/// increments count by one (paired with `_Mtx_clear_owner`).
+pub fn mtx_reset_owner(
+    mut state: MsvcpState,
+    mtx_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = mtx_ensure(mut state, mtx_va) else { return }
+    let tid = current_tid()
+    let _ = entry.lock.try_acquire_as(tid)
+    let next_count = if entry.count < std.u32.MAX { entry.count + 1 } else { entry.count }
+    state.mutexes.insert(mtx_va, MtxEntry {
+        mtx_va: entry.mtx_va
+        mtx_type: entry.mtx_type
+        lock: entry.lock
+        count: next_count
+        owner_tid: tid
+        heap_owned: entry.heap_owned
+        concrt_va: entry.concrt_va
+    })
+    mirror_mtx_guest(mtx_va, entry.mtx_type, current_tid_u32(), next_count)
+}
+
+/// `_Mtx_getconcrtcs(_Mtx_t mtx) -> void*`: returns the guest address of the
+/// embedded ConCRT `critical_section` slot inside `mtx` (`mtx + 0x10`) and
+/// links it to the same underlying `win32_rt_base.Mutex`.
+pub fn mtx_getconcrtcs(
+    mut state: MsvcpState,
+    mtx_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = mtx_ensure(mut state, mtx_va) else { return 0 }
+    if entry.concrt_va != 0 {
+        return entry.concrt_va
+    }
+    let .Some(cs_va) = checked_add64(mtx_va, MTX_OFF_CONCRT_CS) else { return 0 }
+    state.concrt_locks.insert(cs_va, ConcrtLockEntry {
+        lock: entry.lock
+        recursive: mtx_is_recursive(entry.mtx_type)
+        shared_with_mtx: true
+    })
+    state.mutexes.insert(mtx_va, MtxEntry {
+        mtx_va: entry.mtx_va
+        mtx_type: entry.mtx_type
+        lock: entry.lock
+        count: entry.count
+        owner_tid: entry.owner_tid
+        heap_owned: entry.heap_owned
+        concrt_va: cs_va
+    })
+    cs_va
+}
+
+// ---------------------------------------------------------------------------
+// `_Cnd_*` routines (72-byte `_Cnd_internal_imp_t`)
+// ---------------------------------------------------------------------------
+
+priv fn cnd_init_internal(
+    mut state: MsvcpState,
+    cnd_va: u64,
+    zero_guest: bool,
+    heap_owned: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || cnd_va == 0 {
+        return THRD_ERROR
+    }
+    if zero_guest {
+        if !guest_zero(cnd_va, CND_IMP_SIZE) {
+            return THRD_ERROR
+        }
+    }
+    if state.condvars.remove(cnd_va) is .Some(prev) {
+        state_free(mut state, prev.slot_va)
+    }
+    let .Some(slot_va) = state_alloc(mut state, CND_SLOT_SIZE, true) else {
+        return THRD_NOMEM
+    }
+    state.condvars.insert(cnd_va, CndEntry {
+        cnd_va
+        slot_va
+        generation: 0
+        signal_count: 0
+        broadcast_count: 0
+        heap_owned
+    })
+    THRD_SUCCESS
+}
+
+priv fn cnd_ensure(
+    mut state: MsvcpState,
+    cnd_va: u64,
+) -> Option<CndEntry> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || cnd_va == 0 { return .None }
+    if state.condvars.get_cloned(cnd_va) is .Some(entry) {
+        return .Some(entry)
+    }
+    if cnd_init_internal(mut state, cnd_va, false, false) != THRD_SUCCESS {
+        return .None
+    }
+    state.condvars.get_cloned(cnd_va)
+}
+
+/// `_Cnd_init(_Cnd_t* out_va) -> int`: allocates a 72-byte `_Cnd_internal_imp_t`.
+pub fn cnd_init(
+    mut state: MsvcpState,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || out_va == 0 {
+        return THRD_ERROR
+    }
+    if checked_add64(out_va, 8).is_none() {
+        return THRD_ERROR
+    }
+    let .Some(block_va) = state_alloc(mut state, CND_IMP_SIZE, true) else {
+        let _ = guest_write_u64(out_va, 0)
+        return THRD_NOMEM
+    }
+    let rc = cnd_init_internal(mut state, block_va, true, true)
+    if rc != THRD_SUCCESS {
+        state_free(mut state, block_va)
+        let _ = guest_write_u64(out_va, 0)
+        return rc
+    }
+    if !guest_write_u64(out_va, block_va) {
+        cnd_destroy(mut state, block_va)
+        return THRD_ERROR
+    }
+    THRD_SUCCESS
+}
+
+/// `_Cnd_init_in_situ(_Cnd_t cnd)`: initializes a 72-byte guest buffer in place.
+pub fn cnd_init_in_situ(
+    mut state: MsvcpState,
+    cnd_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = cnd_init_internal(mut state, cnd_va, true, false)
+}
+
+priv fn cnd_destroy_internal(
+    mut state: MsvcpState,
+    cnd_va: u64,
+    free_guest_block: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || cnd_va == 0 { return }
+    let .Some(entry) = state.condvars.remove(cnd_va) else { return }
+    if !state.at_thread_exit.is_empty() {
+        let kept: Vec<AtThreadExitEntry> = Vec.with_capacity(state.at_thread_exit.len())
+        for i in 0u64..state.at_thread_exit.len() {
+            let e = state.at_thread_exit[i]
+            if e.cnd_va != cnd_va {
+                kept.push(e)
+            }
+        }
+        state.at_thread_exit = move kept
+    }
+    state_free(mut state, entry.slot_va)
+    if free_guest_block && entry.heap_owned {
+        state_free(mut state, cnd_va)
+    }
+}
+
+/// `_Cnd_destroy_in_situ(_Cnd_t cnd)`.
+pub fn cnd_destroy_in_situ(
+    mut state: MsvcpState,
+    cnd_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    cnd_destroy_internal(mut state, cnd_va, false)
+}
+
+/// `_Cnd_destroy(_Cnd_t cnd)`: destroys and frees a `_Cnd_init`-allocated block.
+pub fn cnd_destroy(
+    mut state: MsvcpState,
+    cnd_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    cnd_destroy_internal(mut state, cnd_va, true)
+}
+
+/// `_Cnd_signal(_Cnd_t cnd) -> int`: wakes one waiting thread (if any) and bumps generation.
+pub fn cnd_signal(
+    mut state: MsvcpState,
+    cnd_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = cnd_ensure(mut state, cnd_va) else { return THRD_ERROR }
+    let waiters = (try port_guest_mem.atomic_load_u64(entry.slot_va + CND_SLOT_WAITERS, .Acquire)).ok() ?? 0
+    if waiters > 0 {
+        let tok_va = entry.slot_va + CND_SLOT_SIGNAL_TOKENS
+        loop {
+            let cur = (try port_guest_mem.atomic_load_u64(tok_va, .Acquire)).ok() ?? 0
+            if cur >= waiters { break }
+            let cas = (try port_guest_mem.atomic_cas_u64(tok_va, cur, cur + 1, .AcqRel, .Acquire)).ok()
+            if cas is .Some(r) && r.exchanged { break }
+            if cas.is_none() { break }
+        }
+    }
+    state.condvars.insert(cnd_va, CndEntry {
+        cnd_va: entry.cnd_va
+        slot_va: entry.slot_va
+        generation: std.u64.wrapping_add(entry.generation, 1)
+        signal_count: std.u64.wrapping_add(entry.signal_count, 1)
+        broadcast_count: entry.broadcast_count
+        heap_owned: entry.heap_owned
+    })
+    THRD_SUCCESS
+}
+
+/// `_Cnd_broadcast(_Cnd_t cnd) -> int`: wakes all waiting threads and bumps generation.
+pub fn cnd_broadcast(
+    mut state: MsvcpState,
+    cnd_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = cnd_ensure(mut state, cnd_va) else { return THRD_ERROR }
+    let _ = (try port_guest_mem.atomic_fetch_add_u64(entry.slot_va + CND_SLOT_BROADCAST_GEN, 1, .AcqRel)).ok()
+    state.condvars.insert(cnd_va, CndEntry {
+        cnd_va: entry.cnd_va
+        slot_va: entry.slot_va
+        generation: std.u64.wrapping_add(entry.generation, 1)
+        signal_count: entry.signal_count
+        broadcast_count: std.u64.wrapping_add(entry.broadcast_count, 1)
+        heap_owned: entry.heap_owned
+    })
+    THRD_SUCCESS
+}
+
+priv fn cnd_try_consume_wake(slot_va: u64, snap_bgen: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let cur_bgen = (try port_guest_mem.atomic_load_u64(slot_va + CND_SLOT_BROADCAST_GEN, .Acquire)).ok() ?? snap_bgen
+    if cur_bgen != snap_bgen {
+        return true
+    }
+    let tok_va = slot_va + CND_SLOT_SIGNAL_TOKENS
+    loop {
+        let cur = (try port_guest_mem.atomic_load_u64(tok_va, .Acquire)).ok() ?? 0
+        if cur == 0 { return false }
+        let cas = (try port_guest_mem.atomic_cas_u64(tok_va, cur, cur - 1, .AcqRel, .Acquire)).ok()
+        if cas is .Some(r) && r.exchanged { return true }
+        if cas.is_none() { return false }
+    }
+}
+
+priv fn cnd_wait_slot_ms(
+    slot_va: u64,
+    snap_bgen: u64,
+    timeout_ms: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if cnd_try_consume_wake(slot_va, snap_bgen) {
+        return true
+    }
+    if timeout_ms == 0 {
+        return false
+    }
+    let (has_dl, dl, freq) = make_deadline_ms(timeout_ms)
+    let spin: u32 = 0
+    let flag_opt: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut flag_opt)
+    while wait_backoff(has_dl, dl, freq, spin, mut flag_opt) {
+        spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
+        if cnd_try_consume_wake(slot_va, snap_bgen) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cnd_wait_internal(
+    mut state: MsvcpState,
+    cnd_va: u64,
+    mtx_va: u64,
+    target_hns_opt: Option<i64>,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    if state.destroyed || cnd_va == 0 || mtx_va == 0 {
+        return THRD_ERROR
+    }
+    let .Some(cnd_entry) = cnd_ensure(mut state, cnd_va) else { return THRD_ERROR }
+    let .Some(mtx_entry) = state.mutexes.get_cloned(mtx_va) else { return THRD_ERROR }
+    let tid = current_tid()
+    if mtx_entry.owner_tid != tid || mtx_entry.count == 0 {
+        return THRD_ERROR
+    }
+    let saved_count = mtx_entry.count
+    let slot_va = cnd_entry.slot_va
+
+    // Register as waiter and snapshot broadcast generation before releasing `mtx`.
+    let snap_bgen = (try port_guest_mem.atomic_load_u64(slot_va + CND_SLOT_BROADCAST_GEN, .Acquire)).ok() ?? 0
+    let _ = (try port_guest_mem.atomic_fetch_add_u64(slot_va + CND_SLOT_WAITERS, 1, .AcqRel)).ok()
+
+    // Release all recursion levels of `mtx`.
+    for _ in 0u64..saved_count.to_u64() {
+        let _ = mtx_unlock(mut state, mtx_va)
+    }
+
+    let woke = false
+    if cnd_try_consume_wake(slot_va, snap_bgen) {
+        woke = true
+    } else if target_hns_opt is .Some(target_hns) {
+        let now_hns = xtime_get_ticks(state)
+        if target_hns > now_hns {
+            let rem_hns = std.i64.saturating_sub(target_hns, now_hns).cast_unsigned()
+            let (dl, freq) = make_deadline_hns(rem_hns)
+            let spin: u32 = 0
+            let flag_opt: Option<std.sync.WaitFlag> = .None
+            defer close_wait_flag(mut flag_opt)
+            while wait_backoff(true, dl, freq, spin, mut flag_opt) {
+                spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
+                if cnd_try_consume_wake(slot_va, snap_bgen) {
+                    woke = true
+                    break
+                }
+                if xtime_get_ticks(state) >= target_hns {
+                    break
+                }
+            }
+        }
+    } else {
+        let spin: u32 = 0
+        let flag_opt: Option<std.sync.WaitFlag> = .None
+        defer close_wait_flag(mut flag_opt)
+        while wait_backoff(false, 0, 1, spin, mut flag_opt) {
+            spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
+            if cnd_try_consume_wake(slot_va, snap_bgen) {
+                woke = true
+                break
+            }
+        }
+    }
+
+    let _ = (try port_guest_mem.atomic_fetch_sub_u64(slot_va + CND_SLOT_WAITERS, 1, .AcqRel)).ok()
+
+    // Re-acquire `mtx` preserving the exact recursion count saved before waiting.
+    let _ = mtx_lock(mut state, mtx_va)
+    if saved_count > 1 {
+        if state.mutexes.get_cloned(mtx_va) is .Some(re) {
+            for _ in 1u64..saved_count.to_u64() {
+                let _ = re.lock.try_acquire_as(tid)
+            }
+            state.mutexes.insert(mtx_va, MtxEntry {
+                mtx_va: re.mtx_va
+                mtx_type: re.mtx_type
+                lock: re.lock
+                count: saved_count
+                owner_tid: tid
+                heap_owned: re.heap_owned
+                concrt_va: re.concrt_va
+            })
+            mirror_mtx_guest(mtx_va, re.mtx_type, current_tid_u32(), saved_count)
+        }
+    }
+
+    if woke { THRD_SUCCESS } else { THRD_TIMEDOUT }
+}
+
+/// `_Cnd_wait(_Cnd_t cnd, _Mtx_t mtx) -> int`.
+pub fn cnd_wait(
+    mut state: MsvcpState,
+    cnd_va: u64,
+    mtx_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    cnd_wait_internal(mut state, cnd_va, mtx_va, .None)
+}
+
+/// `_Cnd_timedwait(_Cnd_t cnd, _Mtx_t mtx, const xtime* xt) -> int`.
+pub fn cnd_timedwait(
+    mut state: MsvcpState,
+    cnd_va: u64,
+    mtx_va: u64,
+    xt_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    let .Some((sec, nsec)) = read_xtime(xt_va) else { return THRD_ERROR }
+    cnd_wait_internal(mut state, cnd_va, mtx_va, .Some(xtime_to_hns(sec, nsec)))
+}
+
+/// `_Cnd_register_at_thread_exit(_Cnd_t cnd, _Mtx_t mtx, int* ready)`.
+pub fn cnd_register_at_thread_exit(
+    mut state: MsvcpState,
+    cnd_va: u64,
+    mtx_va: u64,
+    ready_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || cnd_va == 0 || mtx_va == 0 { return }
+    state.at_thread_exit.push(AtThreadExitEntry {
+        tid: current_tid()
+        cnd_va
+        mtx_va
+        ready_va
+    })
+}
+
+/// `_Cnd_unregister_at_thread_exit(_Mtx_t mtx)`.
+pub fn cnd_unregister_at_thread_exit(
+    mut state: MsvcpState,
+    mtx_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || mtx_va == 0 { return }
+    let tid = current_tid()
+    let kept: Vec<AtThreadExitEntry> = Vec.with_capacity(state.at_thread_exit.len())
+    for i in 0u64..state.at_thread_exit.len() {
+        let e = state.at_thread_exit[i]
+        if !(e.tid == tid && e.mtx_va == mtx_va) {
+            kept.push(e)
+        }
+    }
+    state.at_thread_exit = move kept
+}
+
+/// `_Cnd_do_broadcast_at_thread_exit()`.
+pub fn cnd_do_broadcast_at_thread_exit(
+    mut state: MsvcpState,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || state.at_thread_exit.is_empty() { return }
+    let tid = current_tid()
+    let pending: Vec<AtThreadExitEntry> = Vec.new()
+    let kept: Vec<AtThreadExitEntry> = Vec.new()
+    for i in 0u64..state.at_thread_exit.len() {
+        let e = state.at_thread_exit[i]
+        if e.tid == tid {
+            pending.push(e)
+        } else {
+            kept.push(e)
+        }
+    }
+    state.at_thread_exit = move kept
+    for i in 0u64..pending.len() {
+        let e = pending[i]
+        if e.ready_va != 0 {
+            let _ = guest_write_u32(e.ready_va, 1u32)
+        }
+        let _ = mtx_unlock(mut state, e.mtx_va)
+        let _ = cnd_broadcast(mut state, e.cnd_va)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `_Lockit`, `_Init_locks`, shared_ptr spin lock, `stdext::threads::_Mtx_*`
+// ---------------------------------------------------------------------------
+
+/// Acquire `_Lockit` global recursive slot `kind` (`0..4`).
+pub fn lockit_acquire(
+    state: MsvcpState,
+    kind: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || kind < 0 || kind.to_u64() >= LOCKIT_SLOT_COUNT {
+        return
+    }
+    let m = state.lockit_slots[kind.to_u64()]
+    let _ = m.wait_as(current_tid(), win32_abi_core.INFINITE)
+}
+
+/// Release `_Lockit` global recursive slot `kind` (`0..4`).
+pub fn lockit_release(
+    state: MsvcpState,
+    kind: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || kind < 0 || kind.to_u64() >= LOCKIT_SLOT_COUNT {
+        return
+    }
+    let m = state.lockit_slots[kind.to_u64()]
+    let _ = (try m.release_as(current_tid())).is_ok()
+}
+
+/// `std::_Lockit::_Lockit(int kind)` (returns `this_va`).
+pub fn lockit_ctor(
+    state: MsvcpState,
+    this_va: u64,
+    kind: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0 {
+        let _ = guest_write_u32(this_va, kind.cast_unsigned())
+        lockit_acquire(state, kind)
+    }
+    this_va
+}
+
+/// `std::_Lockit::~_Lockit()`.
+pub fn lockit_dtor(
+    state: MsvcpState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0 { return }
+    if guest_read_u32(this_va) is .Some(raw) {
+        lockit_release(state, raw.cast_signed())
+    }
+}
+
+/// `std::_Init_locks::_Init_locks()` (returns `this_va`).
+pub fn init_locks_ctor(mut state: MsvcpState, this_va: u64) -> u64 {
+    state.init_locks_refs = std.u64.saturating_add(state.init_locks_refs, 1)
+    this_va
+}
+
+/// `std::_Init_locks::~_Init_locks()`.
+pub fn init_locks_dtor(mut state: MsvcpState) {
+    if state.init_locks_refs > 1 {
+        state.init_locks_refs -= 1
+    }
+}
+
+/// `_Lock_shared_ptr_spin_lock()`.
+pub fn lock_shared_ptr_spin_lock(state: MsvcpState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    let _ = state.shared_ptr_lock.wait_as(current_tid(), win32_abi_core.INFINITE)
+}
+
+/// `_Unlock_shared_ptr_spin_lock()`.
+pub fn unlock_shared_ptr_spin_lock(state: MsvcpState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    let _ = (try state.shared_ptr_lock.release_as(current_tid())).is_ok()
+}
+
+/// `stdext::threads::_Mtx_new(void*& out_va)`.
+pub fn stdext_mtx_new(
+    mut state: MsvcpState,
+    out_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || out_va == 0 { return }
+    let .Some(cs_va) = state_alloc(mut state, win32_rt_base.CRITSEC_SIZE, true) else {
+        let _ = guest_write_u64(out_va, 0)
+        return
+    }
+    match (try win32_rt_base.CritSec.init(cs_va, 0)) {
+        .Ok(cs) => {
+            state.stdext_mutexes.insert(cs_va, cs)
+            if !guest_write_u64(out_va, cs_va) {
+                let _ = state.stdext_mutexes.remove(cs_va)
+                state_free(mut state, cs_va)
+            }
+        }
+        .Err(_) => {
+            state_free(mut state, cs_va)
+            let _ = guest_write_u64(out_va, 0)
+        }
+    }
+}
+
+/// `stdext::threads::_Mtx_delete(void* ptr_va)`.
+pub fn stdext_mtx_delete(
+    mut state: MsvcpState,
+    ptr_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || ptr_va == 0 { return }
+    if state.stdext_mutexes.remove(ptr_va) is .Some(cs) {
+        let _ = (try cs.delete()).is_ok()
+        state_free(mut state, ptr_va)
+    }
+}
+
+/// `stdext::threads::_Mtx_lock(void* ptr_va)`.
+pub fn stdext_mtx_lock(
+    state: MsvcpState,
+    ptr_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || ptr_va == 0 { return }
+    if state.stdext_mutexes.get_cloned(ptr_va) is .Some(cs) {
+        let _ = (try cs.enter()).is_ok()
+    }
+}
+
+/// `stdext::threads::_Mtx_unlock(void* ptr_va)`.
+pub fn stdext_mtx_unlock(
+    state: MsvcpState,
+    ptr_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || ptr_va == 0 { return }
+    if state.stdext_mutexes.get_cloned(ptr_va) is .Some(cs) {
+        let _ = (try cs.leave()).is_ok()
+    }
+}

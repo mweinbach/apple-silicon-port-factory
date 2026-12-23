@@ -1,0 +1,531 @@
+/// Clean-room `msvcp140_atomic_wait.dll` core: C++20 atomic wait/notify
+/// (direct and indirect), 128-bit CAS, striped atomic mutex table, deadline
+/// helpers, per-instance shared mutex table, parallel-algorithm threadpool
+/// work handles, and CRT calloc/free wrappers.
+namespace win32_msvcp
+
+// ---------------------------------------------------------------------------
+// Waiter table helpers (keyed by guest address `addr`)
+// ---------------------------------------------------------------------------
+
+priv fn ensure_direct_waiter(
+    mut state: MsvcpState,
+    addr: u64,
+) -> Option<AtomicWaitEntry> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || addr == 0 { return .None }
+    if state.atomic_waiters.get_cloned(addr) is .Some(entry) {
+        return .Some(entry)
+    }
+    let .Some(slot_va) = state_alloc(mut state, WAIT_SLOT_SIZE, true) else { return .None }
+    let entry = AtomicWaitEntry {
+        slot_va
+        generation: 0
+        notify_one_count: 0
+        notify_all_count: 0
+    }
+    state.atomic_waiters.insert(addr, entry)
+    .Some(entry)
+}
+
+priv fn ensure_indirect_waiter(
+    mut state: MsvcpState,
+    addr: u64,
+) -> Option<AtomicWaitEntry> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || addr == 0 { return .None }
+    if state.indirect_waiters.get_cloned(addr) is .Some(entry) {
+        return .Some(entry)
+    }
+    let .Some(slot_va) = state_alloc(mut state, WAIT_SLOT_SIZE, true) else { return .None }
+    let entry = AtomicWaitEntry {
+        slot_va
+        generation: 0
+        notify_one_count: 0
+        notify_all_count: 0
+    }
+    state.indirect_waiters.insert(addr, entry)
+    .Some(entry)
+}
+
+priv fn read_comparand(cmp_va: u64, size: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match size {
+        1 => match guest_read_u8(cmp_va) {
+            .Some(v) => .Some(v.to_u64())
+            .None => .None
+        }
+        2 => match guest_read_u16(cmp_va) {
+            .Some(v) => .Some(v.to_u64())
+            .None => .None
+        }
+        4 => match guest_read_u32(cmp_va) {
+            .Some(v) => .Some(v.to_u64())
+            .None => .None
+        }
+        8 => guest_read_u64(cmp_va)
+        _ => .None
+    }
+}
+
+/// Alignment-safe atomic load (`port_guest_mem` uses striped-lock `memcpy` when unaligned).
+priv fn atomic_load_width(addr: u64, size: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, size).is_none() { return .None }
+    match size {
+        1 => match (try port_guest_mem.atomic_load_u8(addr, .Acquire)) {
+            .Ok(v) => .Some(v.to_u64())
+            .Err(_) => .None
+        }
+        2 => match (try port_guest_mem.atomic_load_u16(addr, .Acquire)) {
+            .Ok(v) => .Some(v.to_u64())
+            .Err(_) => .None
+        }
+        4 => match (try port_guest_mem.atomic_load_u32(addr, .Acquire)) {
+            .Ok(v) => .Some(v.to_u64())
+            .Err(_) => .None
+        }
+        8 => (try port_guest_mem.atomic_load_u64(addr, .Acquire)).ok()
+        _ => .None
+    }
+}
+
+priv fn wait_on_direct_value(
+    mut state: MsvcpState,
+    storage: u64,
+    expected: u64,
+    size: u64,
+    timeout_ms: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(cur0) = atomic_load_width(storage, size) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if cur0 != expected {
+        return 1
+    }
+    if timeout_ms == 0 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_TIMEOUT)
+        return 0
+    }
+    let .Some(entry) = ensure_direct_waiter(mut state, storage) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let slot_va = entry.slot_va
+    let snap_gen = (try port_guest_mem.atomic_load_u64(slot_va, .Acquire)).ok() ?? 0
+    let (has_dl, dl, freq) = make_deadline_ms(timeout_ms)
+    let spin: u32 = 0
+    let flag_opt: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut flag_opt)
+    while wait_backoff(has_dl, dl, freq, spin, mut flag_opt) {
+        spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
+        if atomic_load_width(storage, size) is .Some(cur) && cur != expected {
+            return 1
+        }
+        let cur_gen = (try port_guest_mem.atomic_load_u64(slot_va, .Acquire)).ok() ?? snap_gen
+        if cur_gen != snap_gen {
+            return 1
+        }
+    }
+    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_TIMEOUT)
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Direct atomic wait / notify
+// ---------------------------------------------------------------------------
+
+/// `__std_atomic_wait_direct(storage, cmp, size, timeout_ms) -> BOOL`.
+/// Supports widths 1, 2, 4, and 8 bytes (including unaligned guest addresses).
+/// Returns `1` on mismatch/change/notify, `0` on timeout or invalid parameter.
+pub fn atomic_wait_direct(
+    mut state: MsvcpState,
+    storage: u64,
+    cmp: u64,
+    size: u64,
+    timeout_ms: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || storage == 0 || cmp == 0 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if size != 1 && size != 2 && size != 4 && size != 8 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(expected) = read_comparand(cmp, size) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    wait_on_direct_value(mut state, storage, expected, size, timeout_ms)
+}
+
+priv fn bump_direct_notify(
+    mut state: MsvcpState,
+    storage: u64,
+    all: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || storage == 0 { return }
+    let .Some(entry) = ensure_direct_waiter(mut state, storage) else { return }
+    let _ = (try port_guest_mem.atomic_fetch_add_u64(entry.slot_va, 1, .AcqRel)).ok()
+    state.atomic_waiters.insert(storage, AtomicWaitEntry {
+        slot_va: entry.slot_va
+        generation: std.u64.wrapping_add(entry.generation, 1)
+        notify_one_count: if all { entry.notify_one_count } else { std.u64.wrapping_add(entry.notify_one_count, 1) }
+        notify_all_count: if all { std.u64.wrapping_add(entry.notify_all_count, 1) } else { entry.notify_all_count }
+    })
+}
+
+/// `__std_atomic_notify_one_direct(storage)`.
+pub fn atomic_notify_one_direct(
+    mut state: MsvcpState,
+    storage: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    bump_direct_notify(mut state, storage, false)
+}
+
+/// `__std_atomic_notify_all_direct(storage)`.
+pub fn atomic_notify_all_direct(
+    mut state: MsvcpState,
+    storage: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    bump_direct_notify(mut state, storage, true)
+}
+
+/// `__std_execution_wait_on_uchar(addr, val)`.
+pub fn execution_wait_on_uchar(
+    mut state: MsvcpState,
+    addr: u64,
+    val: u8,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || addr == 0 { return }
+    let _ = wait_on_direct_value(mut state, addr, val.to_u64(), 1, win32_abi_core.INFINITE)
+}
+
+/// `__std_execution_wake_by_address_all(addr)`.
+pub fn execution_wake_by_address_all(
+    mut state: MsvcpState,
+    addr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    atomic_notify_all_direct(mut state, addr)
+}
+
+// ---------------------------------------------------------------------------
+// Indirect atomic wait / notify
+// ---------------------------------------------------------------------------
+
+/// `__std_atomic_wait_indirect(storage, comparand, size, param, are_equal, timeout_ms)`.
+/// Invokes `MsvcpCallbackRunner.atomic_are_equal`; returns `MsvcpOutcome.Unsupported`
+/// (with `ERROR_CALL_NOT_IMPLEMENTED`) when no callback runner is wired.
+pub fn atomic_wait_indirect(
+    mut state: MsvcpState,
+    storage: u64,
+    comparand: u64,
+    size: u64,
+    param: u64,
+    are_equal_fn: u64,
+    timeout_ms: u32,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpCallbackRunner } {
+    if state.destroyed || storage == 0 || comparand == 0 || are_equal_fn == 0 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return .Return(0)
+    }
+    let .Some(entry) = ensure_indirect_waiter(mut state, storage) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+        return .Return(0)
+    }
+    let slot_va = entry.slot_va
+    let snap_gen = (try port_guest_mem.atomic_load_u64(slot_va, .Acquire)).ok() ?? 0
+    let eq0 = match (try MsvcpCallbackRunner.atomic_are_equal(are_equal_fn, storage, comparand, size, param)) {
+        .Ok(v) => v
+        .Err(.Unavailable) => {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
+            return .Unsupported { symbol: "__std_atomic_wait_indirect" }
+        }
+        .Err(.NullTarget) => {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            return .Return(0)
+        }
+        .Err(.Fault { .. }) => {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOACCESS)
+            return .Return(0)
+        }
+    }
+    if !eq0 {
+        return .Return(1)
+    }
+    let post_gen = (try port_guest_mem.atomic_load_u64(slot_va, .Acquire)).ok() ?? snap_gen
+    if post_gen != snap_gen {
+        return .Return(1)
+    }
+    if timeout_ms == 0 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_TIMEOUT)
+        return .Return(0)
+    }
+    let (has_dl, dl, freq) = make_deadline_ms(timeout_ms)
+    let spin: u32 = 0
+    let flag_opt: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut flag_opt)
+    while wait_backoff(has_dl, dl, freq, spin, mut flag_opt) {
+        spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
+        let cur_gen = (try port_guest_mem.atomic_load_u64(slot_va, .Acquire)).ok() ?? snap_gen
+        if cur_gen != snap_gen {
+            return .Return(1)
+        }
+    }
+    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_TIMEOUT)
+    .Return(0)
+}
+
+priv fn bump_indirect_notify(
+    mut state: MsvcpState,
+    storage: u64,
+    all: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || storage == 0 { return }
+    let .Some(entry) = ensure_indirect_waiter(mut state, storage) else { return }
+    let _ = (try port_guest_mem.atomic_fetch_add_u64(entry.slot_va, 1, .AcqRel)).ok()
+    state.indirect_waiters.insert(storage, AtomicWaitEntry {
+        slot_va: entry.slot_va
+        generation: std.u64.wrapping_add(entry.generation, 1)
+        notify_one_count: if all { entry.notify_one_count } else { std.u64.wrapping_add(entry.notify_one_count, 1) }
+        notify_all_count: if all { std.u64.wrapping_add(entry.notify_all_count, 1) } else { entry.notify_all_count }
+    })
+}
+
+/// `__std_atomic_notify_one_indirect(storage)`.
+pub fn atomic_notify_one_indirect(
+    mut state: MsvcpState,
+    storage: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    bump_indirect_notify(mut state, storage, false)
+}
+
+/// `__std_atomic_notify_all_indirect(storage)`.
+pub fn atomic_notify_all_indirect(
+    mut state: MsvcpState,
+    storage: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    bump_indirect_notify(mut state, storage, true)
+}
+
+// ---------------------------------------------------------------------------
+// 128-bit CAS, striped atomic mutex, API level, and deadline helpers
+// ---------------------------------------------------------------------------
+
+/// `__std_atomic_has_cmpxchg16b() -> int`: always `1` (ARM64 `caspal` via `port_guest_mem`).
+pub fn atomic_has_cmpxchg16b() -> i32 {
+    1
+}
+
+/// `__std_atomic_compare_exchange_128(dest, exchange_high, exchange_low, comparand_result) -> u8`.
+pub fn atomic_compare_exchange_128(
+    dest_va: u64,
+    exchange_high: u64,
+    exchange_low: u64,
+    comparand_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if dest_va == 0 || comparand_va == 0 { return 0u8 }
+    if checked_add64(dest_va, 16).is_none() || checked_add64(comparand_va, 16).is_none() {
+        return 0u8
+    }
+    let .Some(exp_lo) = guest_read_u64(comparand_va) else { return 0u8 }
+    let .Some(exp_hi) = guest_read_u64(comparand_va + 8) else { return 0u8 }
+    let exp = port_guest_mem.U128.new(exp_lo, exp_hi)
+    let des = port_guest_mem.U128.new(exchange_low, exchange_high)
+    let .Ok(res) = (try port_guest_mem.atomic_cas_u128(dest_va, exp, des)) else { return 0u8 }
+    if res.exchanged {
+        return 1u8
+    }
+    let _ = guest_write_u64(comparand_va, res.previous.lo)
+    let _ = guest_write_u64(comparand_va + 8, res.previous.hi)
+    0u8
+}
+
+/// `__std_atomic_get_mutex(key_va) -> void*`: returns a cache-line-spaced striped `SRWLOCK`.
+@overflow(wrap)
+pub fn atomic_get_mutex(state: MsvcpState, key_va: u64) -> u64 {
+    if state.destroyed || state.atomic_mutex_table_va == 0 {
+        return 0
+    }
+    let h = (key_va * 0x9E37_79B9_7F4A_7C15u64) >> 58
+    let idx = h & (ATOMIC_MUTEX_BUCKETS - 1)
+    state.atomic_mutex_table_va + (idx * ATOMIC_MUTEX_STRIDE)
+}
+
+/// `__std_atomic_set_api_level(requested) -> u32`.
+pub fn atomic_set_api_level(requested: u32) -> u32 {
+    requested
+}
+
+/// `__std_atomic_wait_get_deadline(timeout) -> u64`.
+pub fn atomic_wait_get_deadline(timeout: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if timeout == win32_abi_core.INFINITE.to_u64() || timeout == std.u64.MAX {
+        return std.u64.MAX
+    }
+    std.u64.saturating_add(monotonic_ms(), timeout)
+}
+
+/// `__std_atomic_wait_get_remaining_timeout(deadline) -> DWORD`.
+pub fn atomic_wait_get_remaining_timeout(deadline: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if deadline == std.u64.MAX {
+        return win32_abi_core.INFINITE
+    }
+    let now = monotonic_ms()
+    if now >= deadline {
+        return 0
+    }
+    let diff = deadline - now
+    let max_finite = win32_abi_core.INFINITE.to_u64() - 1
+    if diff > max_finite { max_finite.to_u32() } else { diff.to_u32() }
+}
+
+/// `__std_parallel_algorithms_hw_threads() -> u32`.
+pub fn parallel_algorithms_hw_threads(state: MsvcpState) -> u32 {
+    state.config.num_cpus
+}
+
+// ---------------------------------------------------------------------------
+// Threadpool work handles (parallel STL)
+// ---------------------------------------------------------------------------
+
+/// `__std_create_threadpool_work(callback, context, cbe) -> PTP_WORK`.
+pub fn create_threadpool_work(
+    mut state: MsvcpState,
+    callback_va: u64,
+    context_va: u64,
+    cbe_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || callback_va == 0 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(work_va) = state_alloc(mut state, 24, true) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let _ = guest_write_u64(work_va, callback_va)
+    let _ = guest_write_u64(work_va + 8, context_va)
+    let _ = guest_write_u64(work_va + 16, cbe_va)
+    state.tp_works.insert(work_va, TpWorkEntry { callback_va, context_va, cbe_va })
+    work_va
+}
+
+/// `__std_bulk_submit_threadpool_work(work, count)`.
+/// Runs synchronously via `MsvcpCallbackRunner.run_tp_work`; returns
+/// `MsvcpOutcome.Unsupported` when `count > 0` and no callback runner is wired.
+pub fn bulk_submit_threadpool_work(
+    state: MsvcpState,
+    work_va: u64,
+    count: u64,
+) -> MsvcpOutcome needs { MsvcpCallbackRunner } {
+    if state.destroyed || work_va == 0 || count == 0 {
+        return .Return(0)
+    }
+    let .Some(entry) = state.tp_works.get_cloned(work_va) else {
+        return .Return(0)
+    }
+    for _ in 0u64..count {
+        match (try MsvcpCallbackRunner.run_tp_work(entry.callback_va, 0, entry.context_va, work_va)) {
+            .Ok(_) => {}
+            .Err(.Unavailable) => {
+                return .Unsupported { symbol: "__std_bulk_submit_threadpool_work" }
+            }
+            .Err(.NullTarget) => return .Return(0)
+            .Err(.Fault { code }) => {
+                let msg: str = "threadpool work callback fault "
+                std.text.push_u64(mut msg, code)
+                return .Throw { kind: "std::runtime_error", msg }
+            }
+        }
+    }
+    .Return(0)
+}
+
+/// `__std_submit_threadpool_work(work)`.
+pub fn submit_threadpool_work(
+    state: MsvcpState,
+    work_va: u64,
+) -> MsvcpOutcome needs { MsvcpCallbackRunner } {
+    match bulk_submit_threadpool_work(state, work_va, 1) {
+        .Unsupported { .. } => .Unsupported { symbol: "__std_submit_threadpool_work" }
+        other => move other
+    }
+}
+
+/// `__std_wait_for_threadpool_work_callbacks(work, cancel_pending)`.
+/// Because `bulk_submit_threadpool_work` runs callbacks synchronously when wired,
+/// no callbacks remain queued by the time wait is invoked.
+pub fn wait_for_threadpool_work_callbacks(_work_va: u64, _cancel_pending: u32) {}
+
+/// `__std_close_threadpool_work(work)`.
+pub fn close_threadpool_work(
+    mut state: MsvcpState,
+    work_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || work_va == 0 { return }
+    if state.tp_works.remove(work_va).is_some() {
+        state_free(mut state, work_va)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-instance shared mutex & CRT calloc/free
+// ---------------------------------------------------------------------------
+
+/// `__std_acquire_shared_mutex_for_instance(ptr) -> _Smtx_t*` (`SRWLOCK*`).
+pub fn acquire_shared_mutex_for_instance(
+    mut state: MsvcpState,
+    ptr_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0 }
+    if state.shared_mutexes.get_cloned(ptr_va) is .Some(entry) {
+        state.shared_mutexes.insert(ptr_va, SharedMutexEntry {
+            refs: std.u64.saturating_add(entry.refs, 1)
+            srw_va: entry.srw_va
+        })
+        return entry.srw_va
+    }
+    let .Some(srw_va) = state_alloc(mut state, win32_rt_base.SRWLOCK_SIZE, true) else {
+        return 0
+    }
+    if (try win32_rt_base.SrwLock.init(srw_va)).is_err() {
+        state_free(mut state, srw_va)
+        return 0
+    }
+    state.shared_mutexes.insert(ptr_va, SharedMutexEntry { refs: 1, srw_va })
+    srw_va
+}
+
+/// `__std_release_shared_mutex_for_instance(ptr)`.
+pub fn release_shared_mutex_for_instance(
+    mut state: MsvcpState,
+    ptr_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    let .Some(entry) = state.shared_mutexes.get_cloned(ptr_va) else { return }
+    if entry.refs > 1 {
+        state.shared_mutexes.insert(ptr_va, SharedMutexEntry {
+            refs: entry.refs - 1
+            srw_va: entry.srw_va
+        })
+    } else {
+        let _ = state.shared_mutexes.remove(ptr_va)
+        state_free(mut state, entry.srw_va)
+    }
+}
+
+/// `__std_calloc_crt(count, size) -> void*` (overflow-checked zeroed allocation).
+pub fn calloc_crt(
+    mut state: MsvcpState,
+    count: u64,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(total) = checked_mul64(count, size) else { return 0 }
+    state_alloc(mut state, total, true) ?? 0
+}
+
+/// `__std_free_crt(ptr)` (`NULL` and unknown/already-freed pointers are safe no-ops).
+pub fn free_crt(
+    mut state: MsvcpState,
+    ptr_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    state_free(mut state, ptr_va)
+}

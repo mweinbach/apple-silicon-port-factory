@@ -1,0 +1,1081 @@
+/// Multi-DLL export registration across `msvcp140.dll`, `msvcp140_1.dll`,
+/// `msvcp140_2.dll`, `msvcp140_atomic_wait.dll`, and `concrt140.dll` plus
+/// Win64 ABI dispatch using `[rsp + 0x20 + k * 8]` for 5th+ stack arguments.
+///
+/// Every registered symbol name matches `db/win32_apis.tsv` verbatim.
+namespace win32_msvcp
+
+/// Numeric DLL selector inside `MsvcpExportSpec`.
+pub const DLL_ID_MSVCP140: u8 = 0
+pub const DLL_ID_MSVCP140_1: u8 = 1
+pub const DLL_ID_MSVCP140_2: u8 = 2
+pub const DLL_ID_MSVCP140_ATOMIC_WAIT: u8 = 3
+pub const DLL_ID_CONCRT140: u8 = 4
+
+/// Exact exported data symbol name for `Concurrency::details::_Byte_reverse_table`.
+pub const CONCRT_BYTE_REVERSE_TABLE_SYMBOL: str = "?_Byte_reverse_table@details@Concurrency@@3QBEB"
+
+/// Catalog entry pairing an exact exported function symbol with its owning DLL.
+@derive(Eq, Show)
+pub struct MsvcpExportSpec {
+    pub name: str
+    pub dll_id: u8
+}
+
+// ---------------------------------------------------------------------------
+// Function export IDs (`0..MSVCP_FN_EXPORT_COUNT`)
+// ---------------------------------------------------------------------------
+
+// msvcp140.dll — time / QPC (0..6)
+pub const EXP_QUERY_PERF_COUNTER: u32 = 0
+pub const EXP_QUERY_PERF_FREQUENCY: u32 = 1
+pub const EXP_XTIME_GET_TICKS: u32 = 2
+pub const EXP_XTIME_GET: u32 = 3
+pub const EXP_XTIME_DIFF_TO_MILLIS: u32 = 4
+pub const EXP_XTIME_DIFF_TO_MILLIS2: u32 = 5
+
+// msvcp140.dll — _Thrd_* (6..18)
+pub const EXP_THRD_ID: u32 = 6
+pub const EXP_THRD_HARDWARE_CONCURRENCY: u32 = 7
+pub const EXP_THRD_SLEEP: u32 = 8
+pub const EXP_THRD_YIELD: u32 = 9
+pub const EXP_THRD_CURRENT: u32 = 10
+pub const EXP_THRD_EQUAL: u32 = 11
+pub const EXP_THRD_START: u32 = 12
+pub const EXP_THRD_CREATE: u32 = 13
+pub const EXP_THRD_JOIN: u32 = 14
+pub const EXP_THRD_DETACH: u32 = 15
+pub const EXP_THRD_EXIT: u32 = 16
+pub const EXP_THRD_ABORT: u32 = 17
+
+// msvcp140.dll — _Mtx_* (18..30)
+pub const EXP_MTX_INIT: u32 = 18
+pub const EXP_MTX_INIT_IN_SITU: u32 = 19
+pub const EXP_MTX_DESTROY: u32 = 20
+pub const EXP_MTX_DESTROY_IN_SITU: u32 = 21
+pub const EXP_MTX_LOCK: u32 = 22
+pub const EXP_MTX_TRYLOCK: u32 = 23
+pub const EXP_MTX_TIMEDLOCK: u32 = 24
+pub const EXP_MTX_UNLOCK: u32 = 25
+pub const EXP_MTX_CURRENT_OWNS: u32 = 26
+pub const EXP_MTX_CLEAR_OWNER: u32 = 27
+pub const EXP_MTX_RESET_OWNER: u32 = 28
+pub const EXP_MTX_GETCONCRTCS: u32 = 29
+
+// msvcp140.dll — _Cnd_* (30..41)
+pub const EXP_CND_INIT: u32 = 30
+pub const EXP_CND_INIT_IN_SITU: u32 = 31
+pub const EXP_CND_DESTROY: u32 = 32
+pub const EXP_CND_DESTROY_IN_SITU: u32 = 33
+pub const EXP_CND_WAIT: u32 = 34
+pub const EXP_CND_TIMEDWAIT: u32 = 35
+pub const EXP_CND_SIGNAL: u32 = 36
+pub const EXP_CND_BROADCAST: u32 = 37
+pub const EXP_CND_REG_AT_THREAD_EXIT: u32 = 38
+pub const EXP_CND_UNREG_AT_THREAD_EXIT: u32 = 39
+pub const EXP_CND_BROADCAST_AT_THREAD_EXIT: u32 = 40
+
+// msvcp140.dll — _Lockit / _Init_locks / spin lock / streambuf / stdext (41..65)
+pub const EXP_LOCKIT_CTOR_DEFAULT: u32 = 41
+pub const EXP_LOCKIT_CTOR_INT: u32 = 42
+pub const EXP_LOCKIT_DTOR: u32 = 43
+pub const EXP_LOCKIT_CTOR_STATIC_SELF: u32 = 44
+pub const EXP_LOCKIT_CTOR_STATIC_SELF_INT: u32 = 45
+pub const EXP_LOCKIT_CTOR_STATIC_INT: u32 = 46
+pub const EXP_LOCKIT_DTOR_STATIC_SELF: u32 = 47
+pub const EXP_LOCKIT_DTOR_STATIC_INT: u32 = 48
+pub const EXP_INIT_LOCKS_CTOR: u32 = 49
+pub const EXP_INIT_LOCKS_DTOR: u32 = 50
+pub const EXP_INIT_LOCKS_CTOR_STATIC: u32 = 51
+pub const EXP_INIT_LOCKS_DTOR_STATIC: u32 = 52
+pub const EXP_LOCK_SHARED_PTR_SPIN: u32 = 53
+pub const EXP_UNLOCK_SHARED_PTR_SPIN: u32 = 54
+pub const EXP_STREAMBUF_LOCK_D: u32 = 55
+pub const EXP_STREAMBUF_LOCK_G: u32 = 56
+pub const EXP_STREAMBUF_LOCK_W: u32 = 57
+pub const EXP_STREAMBUF_UNLOCK_D: u32 = 58
+pub const EXP_STREAMBUF_UNLOCK_G: u32 = 59
+pub const EXP_STREAMBUF_UNLOCK_W: u32 = 60
+pub const EXP_STDEXT_MTX_NEW: u32 = 61
+pub const EXP_STDEXT_MTX_DELETE: u32 = 62
+pub const EXP_STDEXT_MTX_LOCK: u32 = 63
+pub const EXP_STDEXT_MTX_UNLOCK: u32 = 64
+
+// msvcp140.dll — throw helpers (65..77)
+pub const EXP_XLENGTH_ERROR: u32 = 65
+pub const EXP_XOUT_OF_RANGE: u32 = 66
+pub const EXP_XINVALID_ARGUMENT: u32 = 67
+pub const EXP_XOVERFLOW_ERROR: u32 = 68
+pub const EXP_XRUNTIME_ERROR: u32 = 69
+pub const EXP_XBAD_ALLOC: u32 = 70
+pub const EXP_XBAD_FUNCTION_CALL: u32 = 71
+pub const EXP_XGET_LAST_ERROR: u32 = 72
+pub const EXP_THROW_C_ERROR: u32 = 73
+pub const EXP_THROW_CPP_ERROR: u32 = 74
+pub const EXP_THROW_FUTURE_ERROR: u32 = 75
+pub const EXP_RNG_ABORT: u32 = 76
+
+// msvcp140.dll — error maps (77..80)
+pub const EXP_SYSERROR_MAP: u32 = 77
+pub const EXP_WINERROR_MAP: u32 = 78
+pub const EXP_WINERROR_MESSAGE: u32 = 79
+
+// msvcp140_1.dll — std::pmr (80..87)
+pub const EXP_PMR_ALIGNED_NEW_DELETE: u32 = 80
+pub const EXP_PMR_UNALIGNED_NEW_DELETE: u32 = 81
+pub const EXP_PMR_ALIGNED_GET_DEFAULT: u32 = 82
+pub const EXP_PMR_ALIGNED_SET_DEFAULT: u32 = 83
+pub const EXP_PMR_UNALIGNED_GET_DEFAULT: u32 = 84
+pub const EXP_PMR_UNALIGNED_SET_DEFAULT: u32 = 85
+pub const EXP_PMR_NULL_RESOURCE: u32 = 86
+
+// msvcp140_2.dll — special math (87..89)
+pub const EXP_SMF_HYPOT3: u32 = 87
+pub const EXP_SMF_HYPOT3F: u32 = 88
+
+// msvcp140_atomic_wait.dll (89..113)
+pub const EXP_ATOMIC_WAIT_DIRECT: u32 = 89
+pub const EXP_ATOMIC_NOTIFY_ONE_DIRECT: u32 = 90
+pub const EXP_ATOMIC_NOTIFY_ALL_DIRECT: u32 = 91
+pub const EXP_ATOMIC_WAIT_INDIRECT: u32 = 92
+pub const EXP_ATOMIC_NOTIFY_ONE_INDIRECT: u32 = 93
+pub const EXP_ATOMIC_NOTIFY_ALL_INDIRECT: u32 = 94
+pub const EXP_ATOMIC_HAS_CMPXCHG16B: u32 = 95
+pub const EXP_ATOMIC_CAS_128: u32 = 96
+pub const EXP_ATOMIC_GET_MUTEX: u32 = 97
+pub const EXP_ATOMIC_SET_API_LEVEL: u32 = 98
+pub const EXP_ATOMIC_GET_DEADLINE: u32 = 99
+pub const EXP_ATOMIC_GET_REM_TIMEOUT: u32 = 100
+pub const EXP_EXEC_WAIT_UCHAR: u32 = 101
+pub const EXP_EXEC_WAKE_ALL: u32 = 102
+pub const EXP_PARALLEL_HW_THREADS: u32 = 103
+pub const EXP_TP_CREATE_WORK: u32 = 104
+pub const EXP_TP_SUBMIT_WORK: u32 = 105
+pub const EXP_TP_BULK_SUBMIT_WORK: u32 = 106
+pub const EXP_TP_WAIT_WORK: u32 = 107
+pub const EXP_TP_CLOSE_WORK: u32 = 108
+pub const EXP_ACQUIRE_SHARED_MUTEX: u32 = 109
+pub const EXP_RELEASE_SHARED_MUTEX: u32 = 110
+pub const EXP_CALLOC_CRT: u32 = 111
+pub const EXP_FREE_CRT: u32 = 112
+
+// concrt140.dll — critical_section (113..122)
+pub const EXP_CONCRT_CS_CTOR: u32 = 113
+pub const EXP_CONCRT_CS_DTOR: u32 = 114
+pub const EXP_CONCRT_CS_LOCK: u32 = 115
+pub const EXP_CONCRT_CS_TRY_LOCK: u32 = 116
+pub const EXP_CONCRT_CS_TRY_LOCK_FOR: u32 = 117
+pub const EXP_CONCRT_CS_UNLOCK: u32 = 118
+pub const EXP_CONCRT_CS_NATIVE_HANDLE: u32 = 119
+pub const EXP_CONCRT_CS_SCOPED_CTOR: u32 = 120
+pub const EXP_CONCRT_CS_SCOPED_DTOR: u32 = 121
+
+// concrt140.dll — BlockingLock / PPLLock (122..142)
+pub const EXP_CONCRT_NRBL_CTOR: u32 = 122
+pub const EXP_CONCRT_NRBL_DTOR: u32 = 123
+pub const EXP_CONCRT_NRBL_ACQUIRE: u32 = 124
+pub const EXP_CONCRT_NRBL_TRY_ACQUIRE: u32 = 125
+pub const EXP_CONCRT_NRBL_RELEASE: u32 = 126
+pub const EXP_CONCRT_RBL_CTOR: u32 = 127
+pub const EXP_CONCRT_RBL_DTOR: u32 = 128
+pub const EXP_CONCRT_RBL_ACQUIRE: u32 = 129
+pub const EXP_CONCRT_RBL_TRY_ACQUIRE: u32 = 130
+pub const EXP_CONCRT_RBL_RELEASE: u32 = 131
+pub const EXP_CONCRT_NRPPL_CTOR: u32 = 132
+pub const EXP_CONCRT_NRPPL_ACQUIRE: u32 = 133
+pub const EXP_CONCRT_NRPPL_RELEASE: u32 = 134
+pub const EXP_CONCRT_RPPL_CTOR: u32 = 135
+pub const EXP_CONCRT_RPPL_ACQUIRE: u32 = 136
+pub const EXP_CONCRT_RPPL_RELEASE: u32 = 137
+pub const EXP_CONCRT_NRPPL_SCOPED_CTOR: u32 = 138
+pub const EXP_CONCRT_NRPPL_SCOPED_DTOR: u32 = 139
+pub const EXP_CONCRT_RPPL_SCOPED_CTOR: u32 = 140
+pub const EXP_CONCRT_RPPL_SCOPED_DTOR: u32 = 141
+
+// concrt140.dll — reader_writer_lock (142..153)
+pub const EXP_CONCRT_RWL_CTOR: u32 = 142
+pub const EXP_CONCRT_RWL_DTOR: u32 = 143
+pub const EXP_CONCRT_RWL_LOCK: u32 = 144
+pub const EXP_CONCRT_RWL_LOCK_READ: u32 = 145
+pub const EXP_CONCRT_RWL_TRY_LOCK: u32 = 146
+pub const EXP_CONCRT_RWL_TRY_LOCK_READ: u32 = 147
+pub const EXP_CONCRT_RWL_UNLOCK: u32 = 148
+pub const EXP_CONCRT_RWL_SCOPED_CTOR: u32 = 149
+pub const EXP_CONCRT_RWL_SCOPED_DTOR: u32 = 150
+pub const EXP_CONCRT_RWL_SCOPED_READ_CTOR: u32 = 151
+pub const EXP_CONCRT_RWL_SCOPED_READ_DTOR: u32 = 152
+
+// concrt140.dll — _Condition_variable (153..159)
+pub const EXP_CONCRT_CV_CTOR: u32 = 153
+pub const EXP_CONCRT_CV_DTOR: u32 = 154
+pub const EXP_CONCRT_CV_WAIT: u32 = 155
+pub const EXP_CONCRT_CV_WAIT_FOR: u32 = 156
+pub const EXP_CONCRT_CV_NOTIFY_ONE: u32 = 157
+pub const EXP_CONCRT_CV_NOTIFY_ALL: u32 = 158
+
+// concrt140.dll — event (159..164)
+pub const EXP_CONCRT_EV_CTOR: u32 = 159
+pub const EXP_CONCRT_EV_DTOR: u32 = 160
+pub const EXP_CONCRT_EV_SET: u32 = 161
+pub const EXP_CONCRT_EV_RESET: u32 = 162
+pub const EXP_CONCRT_EV_WAIT: u32 = 163
+
+// concrt140.dll — processor / context / wait helpers (164..171)
+pub const EXP_CONCRT_GET_PROC_COUNT: u32 = 164
+pub const EXP_CONCRT_CUR_SCHED_NUM_VP: u32 = 165
+pub const EXP_CONCRT_DET_SCHED_NUM_VP: u32 = 166
+pub const EXP_CONCRT_CTX_YIELD: u32 = 167
+pub const EXP_CONCRT_CTX_SPIN_YIELD: u32 = 168
+pub const EXP_CONCRT_CTX_ID: u32 = 169
+pub const EXP_CONCRT_WAIT: u32 = 170
+
+/// Number of function exports registered by `win32_msvcp`.
+pub const MSVCP_FN_EXPORT_COUNT: u64 = 171
+/// Number of data exports registered by `win32_msvcp` (`_Byte_reverse_table`).
+pub const MSVCP_DATA_EXPORT_COUNT: u64 = 1
+/// Total number of exports registered by `win32_msvcp` (`171 + 1 = 172`).
+pub const MSVCP_TOTAL_EXPORT_COUNT: u64 = MSVCP_FN_EXPORT_COUNT + MSVCP_DATA_EXPORT_COUNT
+/// Exclusive upper bound of the default function dispatch token range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (MSVCP_FN_EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Ordered table of all function exports indexed by `EXP_*` ID.
+pub const MSVCP_EXPORTS: [MsvcpExportSpec; 171] = [
+    // msvcp140.dll — time / QPC
+    MsvcpExportSpec { name: "_Query_perf_counter", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Query_perf_frequency", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Xtime_get_ticks", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "xtime_get", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Xtime_diff_to_millis", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Xtime_diff_to_millis2", dll_id: DLL_ID_MSVCP140 },
+    // msvcp140.dll — _Thrd_*
+    MsvcpExportSpec { name: "_Thrd_id", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Thrd_hardware_concurrency", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Thrd_sleep", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Thrd_yield", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Thrd_current", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Thrd_equal", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Thrd_start", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Thrd_create", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Thrd_join", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Thrd_detach", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Thrd_exit", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Thrd_abort", dll_id: DLL_ID_MSVCP140 },
+    // msvcp140.dll — _Mtx_*
+    MsvcpExportSpec { name: "_Mtx_init", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Mtx_init_in_situ", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Mtx_destroy", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Mtx_destroy_in_situ", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Mtx_lock", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Mtx_trylock", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Mtx_timedlock", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Mtx_unlock", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Mtx_current_owns", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Mtx_clear_owner", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Mtx_reset_owner", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Mtx_getconcrtcs", dll_id: DLL_ID_MSVCP140 },
+    // msvcp140.dll — _Cnd_*
+    MsvcpExportSpec { name: "_Cnd_init", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Cnd_init_in_situ", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Cnd_destroy", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Cnd_destroy_in_situ", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Cnd_wait", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Cnd_timedwait", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Cnd_signal", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Cnd_broadcast", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Cnd_register_at_thread_exit", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Cnd_unregister_at_thread_exit", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Cnd_do_broadcast_at_thread_exit", dll_id: DLL_ID_MSVCP140 },
+    // msvcp140.dll — _Lockit / _Init_locks / spin lock / streambuf / stdext
+    MsvcpExportSpec { name: "??0_Lockit@std@@QEAA@XZ", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "??0_Lockit@std@@QEAA@H@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "??1_Lockit@std@@QEAA@XZ", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Lockit_ctor@_Lockit@std@@CAXPEAV12@@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Lockit_ctor@_Lockit@std@@CAXPEAV12@H@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Lockit_ctor@_Lockit@std@@SAXH@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Lockit_dtor@_Lockit@std@@CAXPEAV12@@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Lockit_dtor@_Lockit@std@@SAXH@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "??0_Init_locks@std@@QEAA@XZ", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "??1_Init_locks@std@@QEAA@XZ", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Init_locks_ctor@_Init_locks@std@@CAXPEAV12@@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Init_locks_dtor@_Init_locks@std@@CAXPEAV12@@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Lock_shared_ptr_spin_lock", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "_Unlock_shared_ptr_spin_lock", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: r#"?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ"#, dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: r#"?_Lock@?$basic_streambuf@GU?$char_traits@G@std@@@std@@UEAAXXZ"#, dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: r#"?_Lock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ"#, dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: r#"?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ"#, dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: r#"?_Unlock@?$basic_streambuf@GU?$char_traits@G@std@@@std@@UEAAXXZ"#, dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: r#"?_Unlock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ"#, dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Mtx_new@threads@stdext@@YAXAEAPEAX@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Mtx_delete@threads@stdext@@YAXPEAX@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Mtx_lock@threads@stdext@@YAXPEAX@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Mtx_unlock@threads@stdext@@YAXPEAX@Z", dll_id: DLL_ID_MSVCP140 },
+    // msvcp140.dll — throw helpers
+    MsvcpExportSpec { name: "?_Xlength_error@std@@YAXPEBD@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Xout_of_range@std@@YAXPEBD@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Xinvalid_argument@std@@YAXPEBD@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Xoverflow_error@std@@YAXPEBD@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Xruntime_error@std@@YAXPEBD@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Xbad_alloc@std@@YAXXZ", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Xbad_function_call@std@@YAXXZ", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_XGetLastError@std@@YAXXZ", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Throw_C_error@std@@YAXH@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Throw_Cpp_error@std@@YAXH@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Throw_future_error@std@@YAXAEBVerror_code@1@@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Rng_abort@std@@YAXPEBD@Z", dll_id: DLL_ID_MSVCP140 },
+    // msvcp140.dll — error maps
+    MsvcpExportSpec { name: "?_Syserror_map@std@@YAPEBDH@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Winerror_map@std@@YAHH@Z", dll_id: DLL_ID_MSVCP140 },
+    MsvcpExportSpec { name: "?_Winerror_message@std@@YAKKPEADK@Z", dll_id: DLL_ID_MSVCP140 },
+    // msvcp140_1.dll
+    MsvcpExportSpec { name: "_Aligned_new_delete_resource", dll_id: DLL_ID_MSVCP140_1 },
+    MsvcpExportSpec { name: "_Unaligned_new_delete_resource", dll_id: DLL_ID_MSVCP140_1 },
+    MsvcpExportSpec { name: "_Aligned_get_default_resource", dll_id: DLL_ID_MSVCP140_1 },
+    MsvcpExportSpec { name: "_Aligned_set_default_resource", dll_id: DLL_ID_MSVCP140_1 },
+    MsvcpExportSpec { name: "_Unaligned_get_default_resource", dll_id: DLL_ID_MSVCP140_1 },
+    MsvcpExportSpec { name: "_Unaligned_set_default_resource", dll_id: DLL_ID_MSVCP140_1 },
+    MsvcpExportSpec { name: "null_memory_resource", dll_id: DLL_ID_MSVCP140_1 },
+    // msvcp140_2.dll
+    MsvcpExportSpec { name: "__std_smf_hypot3", dll_id: DLL_ID_MSVCP140_2 },
+    MsvcpExportSpec { name: "__std_smf_hypot3f", dll_id: DLL_ID_MSVCP140_2 },
+    // msvcp140_atomic_wait.dll
+    MsvcpExportSpec { name: "__std_atomic_wait_direct", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_atomic_notify_one_direct", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_atomic_notify_all_direct", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_atomic_wait_indirect", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_atomic_notify_one_indirect", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_atomic_notify_all_indirect", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_atomic_has_cmpxchg16b", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_atomic_compare_exchange_128", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_atomic_get_mutex", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_atomic_set_api_level", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_atomic_wait_get_deadline", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_atomic_wait_get_remaining_timeout", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_execution_wait_on_uchar", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_execution_wake_by_address_all", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_parallel_algorithms_hw_threads", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_create_threadpool_work", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_submit_threadpool_work", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_bulk_submit_threadpool_work", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_wait_for_threadpool_work_callbacks", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_close_threadpool_work", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_acquire_shared_mutex_for_instance", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_release_shared_mutex_for_instance", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_calloc_crt", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    MsvcpExportSpec { name: "__std_free_crt", dll_id: DLL_ID_MSVCP140_ATOMIC_WAIT },
+    // concrt140.dll — critical_section
+    MsvcpExportSpec { name: "??0critical_section@Concurrency@@QEAA@XZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "??1critical_section@Concurrency@@QEAA@XZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?lock@critical_section@Concurrency@@QEAAXXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?try_lock@critical_section@Concurrency@@QEAA_NXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?try_lock_for@critical_section@Concurrency@@QEAA_NI@Z", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?unlock@critical_section@Concurrency@@QEAAXXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?native_handle@critical_section@Concurrency@@QEAAAEAV12@XZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "??0scoped_lock@critical_section@Concurrency@@QEAA@AEAV12@@Z", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "??1scoped_lock@critical_section@Concurrency@@QEAA@XZ", dll_id: DLL_ID_CONCRT140 },
+    // concrt140.dll — BlockingLock / PPLLock
+    MsvcpExportSpec { name: "??0_NonReentrantBlockingLock@details@Concurrency@@QEAA@XZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "??1_NonReentrantBlockingLock@details@Concurrency@@QEAA@XZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?_Acquire@_NonReentrantBlockingLock@details@Concurrency@@QEAAXXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?_TryAcquire@_NonReentrantBlockingLock@details@Concurrency@@QEAA_NXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?_Release@_NonReentrantBlockingLock@details@Concurrency@@QEAAXXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "??0_ReentrantBlockingLock@details@Concurrency@@QEAA@XZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "??1_ReentrantBlockingLock@details@Concurrency@@QEAA@XZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?_Acquire@_ReentrantBlockingLock@details@Concurrency@@QEAAXXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?_TryAcquire@_ReentrantBlockingLock@details@Concurrency@@QEAA_NXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?_Release@_ReentrantBlockingLock@details@Concurrency@@QEAAXXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "??0_NonReentrantPPLLock@details@Concurrency@@QEAA@XZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?_Acquire@_NonReentrantPPLLock@details@Concurrency@@QEAAXPEAX@Z", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?_Release@_NonReentrantPPLLock@details@Concurrency@@QEAAXXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "??0_ReentrantPPLLock@details@Concurrency@@QEAA@XZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?_Acquire@_ReentrantPPLLock@details@Concurrency@@QEAAXPEAX@Z", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?_Release@_ReentrantPPLLock@details@Concurrency@@QEAAXXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "??0_Scoped_lock@_NonReentrantPPLLock@details@Concurrency@@QEAA@AEAV123@@Z", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "??1_Scoped_lock@_NonReentrantPPLLock@details@Concurrency@@QEAA@XZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "??0_Scoped_lock@_ReentrantPPLLock@details@Concurrency@@QEAA@AEAV123@@Z", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "??1_Scoped_lock@_ReentrantPPLLock@details@Concurrency@@QEAA@XZ", dll_id: DLL_ID_CONCRT140 },
+    // concrt140.dll — reader_writer_lock
+    MsvcpExportSpec { name: "??0reader_writer_lock@Concurrency@@QEAA@XZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "??1reader_writer_lock@Concurrency@@QEAA@XZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?lock@reader_writer_lock@Concurrency@@QEAAXXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?lock_read@reader_writer_lock@Concurrency@@QEAAXXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?try_lock@reader_writer_lock@Concurrency@@QEAA_NXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?try_lock_read@reader_writer_lock@Concurrency@@QEAA_NXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?unlock@reader_writer_lock@Concurrency@@QEAAXXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "??0scoped_lock@reader_writer_lock@Concurrency@@QEAA@AEAV12@@Z", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "??1scoped_lock@reader_writer_lock@Concurrency@@QEAA@XZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "??0scoped_lock_read@reader_writer_lock@Concurrency@@QEAA@AEAV12@@Z", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "??1scoped_lock_read@reader_writer_lock@Concurrency@@QEAA@XZ", dll_id: DLL_ID_CONCRT140 },
+    // concrt140.dll — _Condition_variable
+    MsvcpExportSpec { name: "??0_Condition_variable@details@Concurrency@@QEAA@XZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "??1_Condition_variable@details@Concurrency@@QEAA@XZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?wait@_Condition_variable@details@Concurrency@@QEAAXAEAVcritical_section@3@@Z", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?wait_for@_Condition_variable@details@Concurrency@@QEAA_NAEAVcritical_section@3@I@Z", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?notify_one@_Condition_variable@details@Concurrency@@QEAAXXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?notify_all@_Condition_variable@details@Concurrency@@QEAAXXZ", dll_id: DLL_ID_CONCRT140 },
+    // concrt140.dll — event
+    MsvcpExportSpec { name: "??0event@Concurrency@@QEAA@XZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "??1event@Concurrency@@QEAA@XZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?set@event@Concurrency@@QEAAXXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?reset@event@Concurrency@@QEAAXXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?wait@event@Concurrency@@QEAA_KI@Z", dll_id: DLL_ID_CONCRT140 },
+    // concrt140.dll — processor / context / wait helpers
+    MsvcpExportSpec { name: "?GetProcessorCount@Concurrency@@YAIXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?GetNumberOfVirtualProcessors@CurrentScheduler@Concurrency@@SAIXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?_GetNumberOfVirtualProcessors@_CurrentScheduler@details@Concurrency@@SAIXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?Yield@Context@Concurrency@@SAXXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?_SpinYield@Context@Concurrency@@SAXXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?Id@Context@Concurrency@@SAIXZ", dll_id: DLL_ID_CONCRT140 },
+    MsvcpExportSpec { name: "?wait@Concurrency@@YAXI@Z", dll_id: DLL_ID_CONCRT140 },
+]
+
+priv fn dll_name_for_id(dll_id: u8) -> str {
+    match dll_id {
+        DLL_ID_MSVCP140 => MSVCP140_DLL
+        DLL_ID_MSVCP140_1 => MSVCP140_1_DLL
+        DLL_ID_MSVCP140_2 => MSVCP140_2_DLL
+        DLL_ID_MSVCP140_ATOMIC_WAIT => MSVCP140_ATOMIC_WAIT_DLL
+        _ => CONCRT140_DLL
+    }
+}
+
+/// Look up a function export ID by exact symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..MSVCP_FN_EXPORT_COUNT {
+        if MSVCP_EXPORTS[i].name == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Look up the exact symbol name for a function export ID.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    if id.to_u64() >= MSVCP_FN_EXPORT_COUNT { return .None }
+    .Some(MSVCP_EXPORTS[id.to_u64()].name.clone())
+}
+
+/// Return the default synthetic `FnPtr` token for function export `id`.
+pub fn export_token(id: u32) -> u64 {
+    DISPATCH_BASE + (id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode a default synthetic `FnPtr` token back to its function export ID.
+pub fn export_id_from_token(token: u64) -> Option<u32> {
+    if token < DISPATCH_BASE || token >= DISPATCH_END {
+        return .None
+    }
+    let off = token - DISPATCH_BASE
+    if (off % DISPATCH_STRIDE) != 0 {
+        return .None
+    }
+    .Some((off / DISPATCH_STRIDE).to_u32())
+}
+
+/// Count exports belonging to canonical DLL name `dll` (including data exports).
+pub fn export_count_for_dll(dll: str) -> u64 {
+    let n: u64 = 0
+    for i in 0u64..MSVCP_FN_EXPORT_COUNT {
+        if dll_name_for_id(MSVCP_EXPORTS[i].dll_id) == dll {
+            n += 1
+        }
+    }
+    if dll == CONCRT140_DLL {
+        n += MSVCP_DATA_EXPORT_COUNT
+    }
+    n
+}
+
+priv fn register_with_base(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+    byte_reverse_table_va: u64,
+) -> u64 {
+    let count: u64 = 0
+    for i in 0u64..MSVCP_FN_EXPORT_COUNT {
+        let spec = MSVCP_EXPORTS[i]
+        let dll = dll_name_for_id(spec.dll_id)
+        let target = base + (i * stride)
+        reg.register_export(dll, .Name(spec.name.clone()), .FnPtr(target))
+        count += 1
+    }
+    if byte_reverse_table_va != 0 {
+        reg.register_export(
+            CONCRT140_DLL,
+            .Name(CONCRT_BYTE_REVERSE_TABLE_SYMBOL.clone()),
+            .DataPtr(byte_reverse_table_va),
+        )
+        count += 1
+    }
+    count
+}
+
+/// Register all 171 function exports (at `DISPATCH_BASE + id * DISPATCH_STRIDE`)
+/// and the `concrt140.dll` `_Byte_reverse_table` data export (`.DataPtr`) in `reg`.
+pub fn register_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    state: MsvcpState,
+) -> u64 {
+    register_with_base(mut reg, DISPATCH_BASE, DISPATCH_STRIDE, state.byte_reverse_table())
+}
+
+/// Register all function exports at `base + id * stride` (and optionally the
+/// `_Byte_reverse_table` `.DataPtr` when `byte_reverse_table_va != 0`).
+/// Validates the full range before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+    byte_reverse_table_va: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0 { fail .NullBase }
+    if stride == 0 { fail .ZeroStride }
+    let span = std.u64.checked_mul(MSVCP_FN_EXPORT_COUNT - 1, stride) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    let _ = std.u64.checked_add(base, span) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    register_with_base(mut reg, base, stride, byte_reverse_table_va)
+}
+
+// ---------------------------------------------------------------------------
+// Dispatchers
+// ---------------------------------------------------------------------------
+
+/// Dispatch a function export by numeric ID (`0..MSVCP_FN_EXPORT_COUNT`) with
+/// an explicit `MsvcpCallbackRunner` service wired.
+pub fn dispatch_msvcp_by_id_with_callbacks(
+    mut state: MsvcpState,
+    id: u32,
+    args: Win64Args,
+) -> MsvcpOutcome needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Clock,
+    win32_abi_core.RuntimeClock,
+    MsvcpCallbackRunner,
+} {
+    match id {
+        // msvcp140.dll — time / QPC
+        EXP_QUERY_PERF_COUNTER => .Return(query_perf_counter().cast_unsigned())
+        EXP_QUERY_PERF_FREQUENCY => .Return(query_perf_frequency().cast_unsigned())
+        EXP_XTIME_GET_TICKS => .Return(xtime_get_ticks(state).cast_unsigned())
+        EXP_XTIME_GET => ret_i32(xtime_get(state, args.rcx, args.i32(1)))
+        EXP_XTIME_DIFF_TO_MILLIS => ret_i32(xtime_diff_to_millis(state, args.rcx))
+        EXP_XTIME_DIFF_TO_MILLIS2 => ret_i32(xtime_diff_to_millis2(args.rcx, args.rdx))
+        // msvcp140.dll — _Thrd_*
+        EXP_THRD_ID => ret_u32(thrd_id())
+        EXP_THRD_HARDWARE_CONCURRENCY => ret_u32(thrd_hardware_concurrency(state))
+        EXP_THRD_SLEEP => {
+            thrd_sleep(state, args.rcx)
+            .Return(0)
+        }
+        EXP_THRD_YIELD => {
+            thrd_yield()
+            .Return(0)
+        }
+        EXP_THRD_CURRENT => .Return(thrd_current(args.rcx))
+        EXP_THRD_EQUAL => ret_i32(thrd_equal(args.rcx, args.rdx))
+        EXP_THRD_START | EXP_THRD_CREATE => ret_i32(thrd_start(args.rcx, args.rdx, args.r8))
+        EXP_THRD_JOIN => ret_i32(thrd_join(args.rcx, args.rdx))
+        EXP_THRD_DETACH => ret_i32(thrd_detach(args.rcx))
+        EXP_THRD_EXIT => thrd_exit(args.i32(0))
+        EXP_THRD_ABORT => thrd_abort(args.rcx)
+        // msvcp140.dll — _Mtx_*
+        EXP_MTX_INIT => ret_i32(mtx_init(mut state, args.rcx, args.i32(1)))
+        EXP_MTX_INIT_IN_SITU => {
+            mtx_init_in_situ(mut state, args.rcx, args.i32(1))
+            .Return(0)
+        }
+        EXP_MTX_DESTROY => {
+            mtx_destroy(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_MTX_DESTROY_IN_SITU => {
+            mtx_destroy_in_situ(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_MTX_LOCK => ret_i32(mtx_lock(mut state, args.rcx))
+        EXP_MTX_TRYLOCK => ret_i32(mtx_trylock(mut state, args.rcx))
+        EXP_MTX_TIMEDLOCK => ret_i32(mtx_timedlock(mut state, args.rcx, args.rdx))
+        EXP_MTX_UNLOCK => ret_i32(mtx_unlock(mut state, args.rcx))
+        EXP_MTX_CURRENT_OWNS => ret_i32(mtx_current_owns(state, args.rcx))
+        EXP_MTX_CLEAR_OWNER => {
+            mtx_clear_owner(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_MTX_RESET_OWNER => {
+            mtx_reset_owner(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_MTX_GETCONCRTCS => .Return(mtx_getconcrtcs(mut state, args.rcx))
+        // msvcp140.dll — _Cnd_*
+        EXP_CND_INIT => ret_i32(cnd_init(mut state, args.rcx))
+        EXP_CND_INIT_IN_SITU => {
+            cnd_init_in_situ(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_CND_DESTROY => {
+            cnd_destroy(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_CND_DESTROY_IN_SITU => {
+            cnd_destroy_in_situ(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_CND_WAIT => ret_i32(cnd_wait(mut state, args.rcx, args.rdx))
+        EXP_CND_TIMEDWAIT => ret_i32(cnd_timedwait(mut state, args.rcx, args.rdx, args.r8))
+        EXP_CND_SIGNAL => ret_i32(cnd_signal(mut state, args.rcx))
+        EXP_CND_BROADCAST => ret_i32(cnd_broadcast(mut state, args.rcx))
+        EXP_CND_REG_AT_THREAD_EXIT => {
+            cnd_register_at_thread_exit(mut state, args.rcx, args.rdx, args.r8)
+            .Return(0)
+        }
+        EXP_CND_UNREG_AT_THREAD_EXIT => {
+            cnd_unregister_at_thread_exit(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_CND_BROADCAST_AT_THREAD_EXIT => {
+            cnd_do_broadcast_at_thread_exit(mut state)
+            .Return(0)
+        }
+        // msvcp140.dll — _Lockit / _Init_locks / spin lock / streambuf / stdext
+        EXP_LOCKIT_CTOR_DEFAULT => .Return(lockit_ctor(state, args.rcx, 0))
+        EXP_LOCKIT_CTOR_INT => .Return(lockit_ctor(state, args.rcx, args.i32(1)))
+        EXP_LOCKIT_DTOR | EXP_LOCKIT_DTOR_STATIC_SELF => {
+            lockit_dtor(state, args.rcx)
+            .Return(0)
+        }
+        EXP_LOCKIT_CTOR_STATIC_SELF => {
+            let _ = lockit_ctor(state, args.rcx, 0)
+            .Return(0)
+        }
+        EXP_LOCKIT_CTOR_STATIC_SELF_INT => {
+            let _ = lockit_ctor(state, args.rcx, args.i32(1))
+            .Return(0)
+        }
+        EXP_LOCKIT_CTOR_STATIC_INT => {
+            lockit_acquire(state, args.i32(0))
+            .Return(0)
+        }
+        EXP_LOCKIT_DTOR_STATIC_INT => {
+            lockit_release(state, args.i32(0))
+            .Return(0)
+        }
+        EXP_INIT_LOCKS_CTOR => .Return(init_locks_ctor(mut state, args.rcx))
+        EXP_INIT_LOCKS_CTOR_STATIC => {
+            let _ = init_locks_ctor(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_INIT_LOCKS_DTOR | EXP_INIT_LOCKS_DTOR_STATIC => {
+            init_locks_dtor(mut state)
+            .Return(0)
+        }
+        EXP_LOCK_SHARED_PTR_SPIN => {
+            lock_shared_ptr_spin_lock(state)
+            .Return(0)
+        }
+        EXP_UNLOCK_SHARED_PTR_SPIN => {
+            unlock_shared_ptr_spin_lock(state)
+            .Return(0)
+        }
+        EXP_STREAMBUF_LOCK_D
+        | EXP_STREAMBUF_LOCK_G
+        | EXP_STREAMBUF_LOCK_W
+        | EXP_STREAMBUF_UNLOCK_D
+        | EXP_STREAMBUF_UNLOCK_G
+        | EXP_STREAMBUF_UNLOCK_W => .Return(0)
+        EXP_STDEXT_MTX_NEW => {
+            stdext_mtx_new(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_STDEXT_MTX_DELETE => {
+            stdext_mtx_delete(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_STDEXT_MTX_LOCK => {
+            stdext_mtx_lock(state, args.rcx)
+            .Return(0)
+        }
+        EXP_STDEXT_MTX_UNLOCK => {
+            stdext_mtx_unlock(state, args.rcx)
+            .Return(0)
+        }
+        // msvcp140.dll — throw helpers
+        EXP_XLENGTH_ERROR => x_length_error(args.rcx)
+        EXP_XOUT_OF_RANGE => x_out_of_range(args.rcx)
+        EXP_XINVALID_ARGUMENT => x_invalid_argument(args.rcx)
+        EXP_XOVERFLOW_ERROR => x_overflow_error(args.rcx)
+        EXP_XRUNTIME_ERROR => x_runtime_error(args.rcx)
+        EXP_XBAD_ALLOC => x_bad_alloc()
+        EXP_XBAD_FUNCTION_CALL => x_bad_function_call()
+        EXP_XGET_LAST_ERROR => x_get_last_error()
+        EXP_THROW_C_ERROR => throw_c_error(args.i32(0))
+        EXP_THROW_CPP_ERROR => throw_cpp_error(args.i32(0))
+        EXP_THROW_FUTURE_ERROR => throw_future_error(args.rcx)
+        EXP_RNG_ABORT => rng_abort(args.rcx)
+        // msvcp140.dll — error maps
+        EXP_SYSERROR_MAP => .Return(syserror_map(mut state, args.i32(0)))
+        EXP_WINERROR_MAP => ret_i32(winerror_map(args.i32(0)))
+        EXP_WINERROR_MESSAGE => ret_u32(winerror_message(args.u32(0), args.rdx, args.u32(2)))
+        // msvcp140_1.dll
+        EXP_PMR_ALIGNED_NEW_DELETE => .Return(pmr_aligned_new_delete_resource(state))
+        EXP_PMR_UNALIGNED_NEW_DELETE => .Return(pmr_unaligned_new_delete_resource(state))
+        EXP_PMR_ALIGNED_GET_DEFAULT => .Return(pmr_aligned_get_default_resource(state))
+        EXP_PMR_ALIGNED_SET_DEFAULT => .Return(pmr_aligned_set_default_resource(mut state, args.rcx))
+        EXP_PMR_UNALIGNED_GET_DEFAULT => .Return(pmr_unaligned_get_default_resource(state))
+        EXP_PMR_UNALIGNED_SET_DEFAULT => .Return(pmr_unaligned_set_default_resource(mut state, args.rcx))
+        EXP_PMR_NULL_RESOURCE => .Return(pmr_null_memory_resource(state))
+        // msvcp140_2.dll (require XMM0..XMM2 via `dispatch_msvcp_frame`)
+        EXP_SMF_HYPOT3 => .Unsupported { symbol: "__std_smf_hypot3" }
+        EXP_SMF_HYPOT3F => .Unsupported { symbol: "__std_smf_hypot3f" }
+        // msvcp140_atomic_wait.dll
+        EXP_ATOMIC_WAIT_DIRECT => ret_i32(atomic_wait_direct(
+            mut state, args.rcx, args.rdx, args.r8, args.u32(3),
+        ))
+        EXP_ATOMIC_NOTIFY_ONE_DIRECT => {
+            atomic_notify_one_direct(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_ATOMIC_NOTIFY_ALL_DIRECT => {
+            atomic_notify_all_direct(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_ATOMIC_WAIT_INDIRECT => atomic_wait_indirect(
+            mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4), args.u32(5),
+        )
+        EXP_ATOMIC_NOTIFY_ONE_INDIRECT => {
+            atomic_notify_one_indirect(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_ATOMIC_NOTIFY_ALL_INDIRECT => {
+            atomic_notify_all_indirect(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_ATOMIC_HAS_CMPXCHG16B => ret_i32(atomic_has_cmpxchg16b())
+        EXP_ATOMIC_CAS_128 => .Return(atomic_compare_exchange_128(
+            args.rcx, args.rdx, args.r8, args.r9,
+        ).to_u64())
+        EXP_ATOMIC_GET_MUTEX => .Return(atomic_get_mutex(state, args.rcx))
+        EXP_ATOMIC_SET_API_LEVEL => ret_u32(atomic_set_api_level(args.u32(0)))
+        EXP_ATOMIC_GET_DEADLINE => .Return(atomic_wait_get_deadline(args.rcx))
+        EXP_ATOMIC_GET_REM_TIMEOUT => ret_u32(atomic_wait_get_remaining_timeout(args.rcx))
+        EXP_EXEC_WAIT_UCHAR => {
+            execution_wait_on_uchar(mut state, args.rcx, args.u8(1))
+            .Return(0)
+        }
+        EXP_EXEC_WAKE_ALL => {
+            execution_wake_by_address_all(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_PARALLEL_HW_THREADS => ret_u32(parallel_algorithms_hw_threads(state))
+        EXP_TP_CREATE_WORK => .Return(create_threadpool_work(mut state, args.rcx, args.rdx, args.r8))
+        EXP_TP_SUBMIT_WORK => submit_threadpool_work(state, args.rcx)
+        EXP_TP_BULK_SUBMIT_WORK => bulk_submit_threadpool_work(state, args.rcx, args.rdx)
+        EXP_TP_WAIT_WORK => {
+            wait_for_threadpool_work_callbacks(args.rcx, args.u32(1))
+            .Return(0)
+        }
+        EXP_TP_CLOSE_WORK => {
+            close_threadpool_work(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_ACQUIRE_SHARED_MUTEX => .Return(acquire_shared_mutex_for_instance(mut state, args.rcx))
+        EXP_RELEASE_SHARED_MUTEX => {
+            release_shared_mutex_for_instance(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_CALLOC_CRT => .Return(calloc_crt(mut state, args.rcx, args.rdx))
+        EXP_FREE_CRT => {
+            free_crt(mut state, args.rcx)
+            .Return(0)
+        }
+        // concrt140.dll — critical_section
+        EXP_CONCRT_CS_CTOR => .Return(concrt_cs_ctor(mut state, args.rcx))
+        EXP_CONCRT_CS_DTOR => {
+            concrt_cs_dtor(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_CONCRT_CS_LOCK => concrt_cs_lock(mut state, args.rcx)
+        EXP_CONCRT_CS_TRY_LOCK => ret_bool(concrt_cs_try_lock(mut state, args.rcx))
+        EXP_CONCRT_CS_TRY_LOCK_FOR => ret_bool(concrt_cs_try_lock_for(mut state, args.rcx, args.u32(1)))
+        EXP_CONCRT_CS_UNLOCK => {
+            concrt_cs_unlock(state, args.rcx)
+            .Return(0)
+        }
+        EXP_CONCRT_CS_NATIVE_HANDLE => .Return(args.rcx)
+        EXP_CONCRT_CS_SCOPED_CTOR => concrt_scoped_lock_ctor(mut state, args.rcx, args.rdx, false)
+        EXP_CONCRT_CS_SCOPED_DTOR => {
+            concrt_scoped_lock_dtor(state, args.rcx)
+            .Return(0)
+        }
+        // concrt140.dll — BlockingLock / PPLLock
+        EXP_CONCRT_NRBL_CTOR | EXP_CONCRT_NRPPL_CTOR => .Return(concrt_lock_init(mut state, args.rcx, false))
+        EXP_CONCRT_RBL_CTOR | EXP_CONCRT_RPPL_CTOR => .Return(concrt_lock_init(mut state, args.rcx, true))
+        EXP_CONCRT_NRBL_DTOR | EXP_CONCRT_RBL_DTOR => {
+            concrt_lock_destroy(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_CONCRT_NRBL_ACQUIRE | EXP_CONCRT_NRPPL_ACQUIRE => concrt_lock_acquire(mut state, args.rcx, false)
+        EXP_CONCRT_RBL_ACQUIRE | EXP_CONCRT_RPPL_ACQUIRE => concrt_lock_acquire(mut state, args.rcx, true)
+        EXP_CONCRT_NRBL_TRY_ACQUIRE => ret_bool(concrt_lock_try_acquire(mut state, args.rcx, false))
+        EXP_CONCRT_RBL_TRY_ACQUIRE => ret_bool(concrt_lock_try_acquire(mut state, args.rcx, true))
+        EXP_CONCRT_NRBL_RELEASE
+        | EXP_CONCRT_RBL_RELEASE
+        | EXP_CONCRT_NRPPL_RELEASE
+        | EXP_CONCRT_RPPL_RELEASE => {
+            concrt_lock_release(state, args.rcx)
+            .Return(0)
+        }
+        EXP_CONCRT_NRPPL_SCOPED_CTOR => concrt_scoped_lock_ctor(mut state, args.rcx, args.rdx, false)
+        EXP_CONCRT_RPPL_SCOPED_CTOR => concrt_scoped_lock_ctor(mut state, args.rcx, args.rdx, true)
+        EXP_CONCRT_NRPPL_SCOPED_DTOR | EXP_CONCRT_RPPL_SCOPED_DTOR => {
+            concrt_scoped_lock_dtor(state, args.rcx)
+            .Return(0)
+        }
+        // concrt140.dll — reader_writer_lock
+        EXP_CONCRT_RWL_CTOR => .Return(concrt_rwl_ctor(mut state, args.rcx))
+        EXP_CONCRT_RWL_DTOR => {
+            concrt_rwl_dtor(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_CONCRT_RWL_LOCK => concrt_rwl_lock(mut state, args.rcx)
+        EXP_CONCRT_RWL_LOCK_READ => concrt_rwl_lock_read(mut state, args.rcx)
+        EXP_CONCRT_RWL_TRY_LOCK => ret_bool(concrt_rwl_try_lock(mut state, args.rcx))
+        EXP_CONCRT_RWL_TRY_LOCK_READ => ret_bool(concrt_rwl_try_lock_read(mut state, args.rcx))
+        EXP_CONCRT_RWL_UNLOCK => {
+            concrt_rwl_unlock(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_CONCRT_RWL_SCOPED_CTOR => {
+            if args.rcx != 0 { let _ = guest_write_u64(args.rcx, args.rdx) }
+            match concrt_rwl_lock(mut state, args.rdx) {
+                .Throw { kind, msg } => .Throw { kind, msg }
+                .Unsupported { symbol } => .Unsupported { symbol }
+                .Return(_) => .Return(args.rcx)
+            }
+        }
+        EXP_CONCRT_RWL_SCOPED_READ_CTOR => {
+            if args.rcx != 0 { let _ = guest_write_u64(args.rcx, args.rdx) }
+            match concrt_rwl_lock_read(mut state, args.rdx) {
+                .Throw { kind, msg } => .Throw { kind, msg }
+                .Unsupported { symbol } => .Unsupported { symbol }
+                .Return(_) => .Return(args.rcx)
+            }
+        }
+        EXP_CONCRT_RWL_SCOPED_DTOR | EXP_CONCRT_RWL_SCOPED_READ_DTOR => {
+            if args.rcx != 0 {
+                if guest_read_u64(args.rcx) is .Some(rwl_va) && rwl_va != 0 {
+                    concrt_rwl_unlock(mut state, rwl_va)
+                    let _ = guest_write_u64(args.rcx, 0)
+                }
+            }
+            .Return(0)
+        }
+        // concrt140.dll — _Condition_variable (do not zero 72 B; ConCRT CV is smaller)
+        EXP_CONCRT_CV_CTOR => {
+            if args.rcx != 0 {
+                let _ = cnd_init_internal(mut state, args.rcx, false, false)
+            }
+            .Return(args.rcx)
+        }
+        EXP_CONCRT_CV_DTOR => {
+            cnd_destroy_internal(mut state, args.rcx, false)
+            .Return(0)
+        }
+        EXP_CONCRT_CV_WAIT => {
+            let _ = concrt_cv_wait_for(mut state, args.rcx, args.rdx, win32_abi_core.INFINITE)
+            .Return(0)
+        }
+        EXP_CONCRT_CV_WAIT_FOR => ret_bool(concrt_cv_wait_for(mut state, args.rcx, args.rdx, args.u32(2)))
+        EXP_CONCRT_CV_NOTIFY_ONE => {
+            let _ = cnd_signal(mut state, args.rcx)
+            .Return(0)
+        }
+        EXP_CONCRT_CV_NOTIFY_ALL => {
+            let _ = cnd_broadcast(mut state, args.rcx)
+            .Return(0)
+        }
+        // concrt140.dll — event (manual-reset)
+        EXP_CONCRT_EV_CTOR => {
+            if !state.destroyed && args.rcx != 0 {
+                if state.concrt_events.remove(args.rcx) is .Some(prev) {
+                    state_free(mut state, prev.ev.addr)
+                }
+                let _ = concrt_event_ensure(mut state, args.rcx)
+            }
+            .Return(args.rcx)
+        }
+        EXP_CONCRT_EV_DTOR => {
+            if !state.destroyed && args.rcx != 0 {
+                if state.concrt_events.remove(args.rcx) is .Some(prev) {
+                    state_free(mut state, prev.ev.addr)
+                }
+            }
+            .Return(0)
+        }
+        EXP_CONCRT_EV_SET => {
+            if concrt_event_ensure(mut state, args.rcx) is .Some(entry) {
+                let _ = (try entry.ev.set()).is_ok()
+            }
+            .Return(0)
+        }
+        EXP_CONCRT_EV_RESET => {
+            if concrt_event_ensure(mut state, args.rcx) is .Some(entry) {
+                let _ = (try entry.ev.reset()).is_ok()
+            }
+            .Return(0)
+        }
+        EXP_CONCRT_EV_WAIT => {
+            let .Some(entry) = concrt_event_ensure(mut state, args.rcx) else {
+                return .Return(COOPERATIVE_WAIT_TIMEOUT)
+            }
+            match entry.ev.wait(args.u32(1)) {
+                .Object0(_) => .Return(0)
+                _ => .Return(COOPERATIVE_WAIT_TIMEOUT)
+            }
+        }
+        // concrt140.dll — processor / context / wait helpers
+        EXP_CONCRT_GET_PROC_COUNT
+        | EXP_CONCRT_CUR_SCHED_NUM_VP
+        | EXP_CONCRT_DET_SCHED_NUM_VP => ret_u32(state.config.num_cpus)
+        EXP_CONCRT_CTX_YIELD | EXP_CONCRT_CTX_SPIN_YIELD => {
+            thrd_yield()
+            .Return(0)
+        }
+        EXP_CONCRT_CTX_ID => ret_u32(thrd_id())
+        EXP_CONCRT_WAIT => {
+            sleep_ms(args.u32(0))
+            .Return(0)
+        }
+        _ => .Unsupported { symbol: "<unknown>" }
+    }
+}
+
+/// Dispatch an export by numeric ID (`0..MSVCP_FN_EXPORT_COUNT`) with
+/// `MsvcpCallbackRunner.Unavailable`.
+pub fn dispatch_msvcp_by_id(
+    mut state: MsvcpState,
+    id: u32,
+    args: Win64Args,
+) -> MsvcpOutcome needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Clock,
+    win32_abi_core.RuntimeClock,
+} {
+    provide { MsvcpCallbackRunner.Unavailable } {
+        dispatch_msvcp_by_id_with_callbacks(mut state, id, args)
+    }
+}
+
+/// Dispatch an export by exact symbol name with an explicit `MsvcpCallbackRunner`.
+pub fn dispatch_msvcp_with_callbacks(
+    mut state: MsvcpState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> MsvcpOutcome needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Clock,
+    win32_abi_core.RuntimeClock,
+    MsvcpCallbackRunner,
+} {
+    let .Some(id) = export_id_by_name(name) else {
+        return .Unsupported { symbol: name.clone() }
+    }
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    dispatch_msvcp_by_id_with_callbacks(mut state, id, args)
+}
+
+/// Dispatch an export by exact symbol name using the `InterpStop.HostCall`
+/// Win64 convention (`rcx, rdx, r8, r9`, 5th+ arg `k` at `[rsp + 0x20 + k * 8]`).
+pub fn dispatch_msvcp(
+    mut state: MsvcpState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> MsvcpOutcome needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Clock,
+    win32_abi_core.RuntimeClock,
+} {
+    let .Some(id) = export_id_by_name(name) else {
+        return .Unsupported { symbol: name.clone() }
+    }
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    dispatch_msvcp_by_id(mut state, id, args)
+}
+
+/// Dispatch an export by its default synthetic `FnPtr` token (or PMR vtable token)
+/// using the `InterpStop.HostCall` Win64 convention (`[rsp + 0x20 + k * 8]`).
+pub fn dispatch_msvcp_token(
+    mut state: MsvcpState,
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<MsvcpOutcome> needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Clock,
+    win32_abi_core.RuntimeClock,
+} {
+    if dispatch_pmr_vcall(mut state, token, rcx, rdx, r8, r9) is .Some(pmr_out) {
+        return .Some(move pmr_out)
+    }
+    let .Some(id) = export_id_from_token(token) else { return .None }
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    .Some(dispatch_msvcp_by_id(mut state, id, args))
+}
+
+/// Dispatch an export against a `port_guest_mem.CallFrame`, supporting both
+/// integer Win64 exports (`gpr[0..4]`, `stack_args_va`) and `msvcp140_2.dll`
+/// floating-point `XMM0..XMM2` exports (`__std_smf_hypot3`, `__std_smf_hypot3f`).
+pub fn dispatch_msvcp_frame(
+    mut state: MsvcpState,
+    name: str,
+    mut frame: port_guest_mem.CallFrame,
+    stack_args_va: u64,
+) -> MsvcpOutcome needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Clock,
+    win32_abi_core.RuntimeClock,
+} {
+    let .Some(id) = export_id_by_name(name) else {
+        return .Unsupported { symbol: name.clone() }
+    }
+    if id == EXP_SMF_HYPOT3 {
+        let x = std.f64.from_bits(frame.xmm[0])
+        let y = std.f64.from_bits(frame.xmm[2])
+        let z = std.f64.from_bits(frame.xmm[4])
+        let bits = std.f64.to_bits(smf_hypot3(x, y, z))
+        frame.xmm[0] = bits
+        frame.xmm[1] = 0
+        return .Return(bits)
+    }
+    if id == EXP_SMF_HYPOT3F {
+        let x = std.f32.from_bits((frame.xmm[0] & LOW_U32_MASK).to_u32())
+        let y = std.f32.from_bits((frame.xmm[2] & LOW_U32_MASK).to_u32())
+        let z = std.f32.from_bits((frame.xmm[4] & LOW_U32_MASK).to_u32())
+        let bits = std.f32.to_bits(smf_hypot3f(x, y, z)).to_u64()
+        frame.xmm[0] = bits
+        frame.xmm[1] = 0
+        return .Return(bits)
+    }
+    let args = Win64Args.from_regs(
+        frame.gpr[0], frame.gpr[1], frame.gpr[2], frame.gpr[3], stack_args_va,
+    )
+    let out = dispatch_msvcp_by_id(mut state, id, args)
+    if out is .Return(v) {
+        frame.gpr[0] = v
+    }
+    move out
+}
