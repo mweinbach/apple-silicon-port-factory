@@ -1,0 +1,922 @@
+/// `DllRegistry` registration for `d2d1.dll`, `dwrite.dll`, and
+/// `windowscodecs.dll`, plus Win64 ABI dispatch (`dispatch_d2d`) for all 18
+/// exports and all 356 COM vtable slots in `[dispatch_base, dispatch_end)`.
+///
+/// # Win64 `RSP` & `XMM` convention
+/// Matches `x86_interp.InterpStop.HostCall`:
+/// - Integer/pointer/8-byte-struct arguments `0..=3` arrive in `rcx`, `rdx`,
+///   `r8`, `r9`.
+/// - Floating-point (`f32`/`f64`) arguments `0..=3` arrive in the low 32/64
+///   bits of `xmm0..xmm3` (e.g. `D2D1MakeRotateMatrix` `angle` in `xmm0`,
+///   `IWICBitmap::SetResolution` `dpiX`/`dpiY` in `xmm1`/`xmm2`).
+/// - The `(5 + k)`-th argument (`index = 4 + k`, `k >= 0`) resides at
+///   `[rsp + 0x20 + k * 8]` (past the 32-byte Win64 shadow area; no return
+///   address remains at `[rsp]`), read unaligned-safely via `port_guest_mem`.
+/// - Scalar `f32`/`f64` returns set `DispatchResult.returns_xmm0 = true` and
+///   place their IEEE-754 bits in `DispatchResult.xmm0`.
+namespace win32_d2d
+
+pub const DLL_D2D1: str = "d2d1.dll"
+pub const DLL_DWRITE: str = "dwrite.dll"
+pub const DLL_WINDOWSCODECS: str = "windowscodecs.dll"
+
+/// Byte offset from `rsp` to the 5th Win64 argument (`k = 0`) on `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+
+/// Exact `d2d1.dll` export names (10, indices `0..10`).
+pub const D2D1_EXPORT_NAMES: [str; 10] = [
+    "D2D1CreateFactory"
+    "D2D1MakeRotateMatrix"
+    "D2D1MakeSkewMatrix"
+    "D2D1IsMatrixInvertible"
+    "D2D1InvertMatrix"
+    "D2D1CreateDevice"
+    "D2D1SinCos"
+    "D2D1Tan"
+    "D2D1Vec3Length"
+    "D2D1ConvertColorSpace"
+]
+
+/// Exact `dwrite.dll` export names (1, index `10`).
+pub const DWRITE_EXPORT_NAMES: [str; 1] = [
+    "DWriteCreateFactory"
+]
+
+/// Exact `windowscodecs.dll` export names (7, indices `11..18`).
+pub const WIC_EXPORT_NAMES: [str; 7] = [
+    "WICConvertBitmapSource"
+    "WICCreateBitmapFromSection"
+    "WICCreateBitmapFromSectionEx"
+    "WICMapGuidToShortName"
+    "WICMapShortNameToGuid"
+    "WICMapSchemaToName"
+    "DllGetClassObject"
+]
+
+/// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 call registers (`rcx`, `rdx`, `r8`, `r9`, `rsp`) plus the full low
+/// 64 IEEE-754 bits of `xmm0..xmm3` for `f32`/`f64` parameters (72 B; omits `Copy`).
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+    pub xmm0: u64 = 0
+    pub xmm1: u64 = 0
+    pub xmm2: u64 = 0
+    pub xmm3: u64 = 0
+}
+
+pub fn Win64Args.zero() -> Win64Args {
+    Win64Args.default()
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0: 0, xmm1: 0, xmm2: 0, xmm3: 0 }
+}
+
+/// Construct `Win64Args` from a raw Win64 callee entry frame (`[rsp + 0x28 + k*8]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp == 0 {
+        0u64
+    } else {
+        (try port_bytes.checked_add_u64(rsp, 8)).ok() ?? 0u64
+    }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj, xmm0: 0, xmm1: 0, xmm2: 0, xmm3: 0 }
+}
+
+pub fn Win64Args.from_regs_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3 }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+        xmm0: ctx.xmm(0).low
+        xmm1: ctx.xmm(1).low
+        xmm2: ctx.xmm(2).low
+        xmm3: ctx.xmm(3).low
+    }
+}
+
+/// Read Win64 stack argument `4 + k` from `[rsp + 0x20 + k * 8]`.
+pub fn Win64Args.stack_arg(args: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if args.rsp == 0 { return 0 }
+    let .Ok(k_off) = (try port_bytes.checked_mul_u64(k, 8)) else { return 0 }
+    let .Ok(disp) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, k_off)) else { return 0 }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(args.rsp, disp)) else { return 0 }
+    guest_rd_u64(addr) ?? 0
+}
+
+pub fn Win64Args.arg(args: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => args.rcx
+        1 => args.rdx
+        2 => args.r8
+        3 => args.r9
+        _ => args.stack_arg(index - 4)
+    }
+}
+
+pub fn Win64Args.u32_arg(args: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (args.arg(index) & 0xFFFF_FFFF).to_u32()
+}
+
+pub fn Win64Args.f32_arg(args: Win64Args, index: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let raw = match index {
+        0 => args.xmm0
+        1 => args.xmm1
+        2 => args.xmm2
+        3 => args.xmm3
+        _ => args.stack_arg(index - 4)
+    }
+    std.f32.from_bits((raw & 0xFFFF_FFFF).to_u32())
+}
+
+pub fn Win64Args.f64_arg(args: Win64Args, index: u64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    let raw = match index {
+        0 => args.xmm0
+        1 => args.xmm1
+        2 => args.xmm2
+        3 => args.xmm3
+        _ => args.stack_arg(index - 4)
+    }
+    std.f64.from_bits(raw)
+}
+
+/// Win64 return value produced by `dispatch_d2d` (24 B; safe for `Copy`).
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0
+    pub xmm0: u64 = 0
+    pub returns_xmm0: bool = false
+}
+
+priv fn ret_u64(v: u64) -> DispatchResult {
+    DispatchResult { rax: v, xmm0: 0, returns_xmm0: false }
+}
+
+priv fn ret_hr(hr: i32) -> DispatchResult {
+    DispatchResult { rax: hr_to_rax(hr), xmm0: 0, returns_xmm0: false }
+}
+
+priv fn ret_u32(v: u32) -> DispatchResult {
+    DispatchResult { rax: v.to_u64(), xmm0: 0, returns_xmm0: false }
+}
+
+priv fn ret_f32(v: f32) -> DispatchResult {
+    DispatchResult { rax: 0, xmm0: std.f32.to_bits(v).to_u64(), returns_xmm0: true }
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFF).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Export lookup, thunk VA predicates, and DllRegistry registration
+// ---------------------------------------------------------------------------
+
+/// Return the default synthetic thunk VA for `export` index `0..TOTAL_EXPORT_COUNT`.
+pub fn export_va_by_index(index: u64) -> u64 {
+    DISPATCH_BASE + (METHOD_EXPORT_BASE + index) * DISPATCH_STRIDE
+}
+
+/// Return the default synthetic thunk VA for a named export on `dll`, if any.
+pub fn export_va(name: str) -> Option<u64> {
+    for i in 0u64..D2D1_EXPORT_COUNT {
+        if D2D1_EXPORT_NAMES[i] == name { return .Some(export_va_by_index(i)) }
+    }
+    for i in 0u64..DWRITE_EXPORT_COUNT {
+        if DWRITE_EXPORT_NAMES[i] == name { return .Some(export_va_by_index(D2D1_EXPORT_COUNT + i)) }
+    }
+    for i in 0u64..WIC_EXPORT_COUNT {
+        if WIC_EXPORT_NAMES[i] == name {
+            return .Some(export_va_by_index(D2D1_EXPORT_COUNT + DWRITE_EXPORT_COUNT + i))
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic thunk VA for COM interface `kind` vtable `slot`.
+pub fn com_slot_va(kind: ComKind, slot: u64) -> u64 {
+    DISPATCH_BASE + (kind.method_base() + slot) * DISPATCH_STRIDE
+}
+
+priv fn is_d2d_va_at(va: u64, base: u64) -> bool {
+    let span = TOTAL_METHOD_COUNT * DISPATCH_STRIDE
+    let .Ok(end) = (try port_bytes.checked_add_u64(base, span)) else { return false }
+    if va < base || va >= end { return false }
+    ((va - base) & (DISPATCH_STRIDE - 1)) == 0
+}
+
+pub fn is_d2d_va(va: u64) -> bool {
+    is_d2d_va_at(va, DISPATCH_BASE)
+}
+
+pub fn D2dState.is_d2d_va(st: D2dState, va: u64) -> bool {
+    is_d2d_va_at(va, st.dispatch_base)
+}
+
+priv fn register_all_unchecked(mut reg: win32_abi_core.DllRegistry, base: u64, stride: u64) {
+    let idx: u64 = 0
+    for i in 0u64..D2D1_EXPORT_COUNT {
+        reg.register_export(DLL_D2D1, .Name(D2D1_EXPORT_NAMES[i].clone()), .FnPtr(base + idx * stride))
+        idx += 1
+    }
+    for i in 0u64..DWRITE_EXPORT_COUNT {
+        reg.register_export(DLL_DWRITE, .Name(DWRITE_EXPORT_NAMES[i].clone()), .FnPtr(base + idx * stride))
+        idx += 1
+    }
+    for i in 0u64..WIC_EXPORT_COUNT {
+        reg.register_export(DLL_WINDOWSCODECS, .Name(WIC_EXPORT_NAMES[i].clone()), .FnPtr(base + idx * stride))
+        idx += 1
+    }
+}
+
+/// Register all 18 exports across `d2d1.dll` (10), `dwrite.dll` (1), and
+/// `windowscodecs.dll` (7) at `DISPATCH_BASE` with stride `16`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    register_all_unchecked(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Register all 18 exports at `base + i * stride`, validating atomically first.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0 { fail .NullBase }
+    if stride == 0 { fail .ZeroStride }
+    let span = try { port_bytes.checked_mul_u64(TOTAL_EXPORT_COUNT - 1, stride)? } catch {
+        _ => fail .AddressOverflow
+    }
+    let _ = try { port_bytes.checked_add_u64(base, span)? } catch {
+        _ => fail .AddressOverflow
+    }
+    register_all_unchecked(mut reg, base, stride)
+}
+
+// ---------------------------------------------------------------------------
+// Per-export and per-interface dispatch helpers
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_export(
+    mut st: D2dState,
+    idx: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    match idx {
+        // d2d1.dll (0..10)
+        0 => ret_hr(d2d1_create_factory(mut st, low_u32(args.rcx), args.rdx, args.r8, args.r9))
+        1 => {
+            d2d1_make_rotate_matrix(args.f32_arg(0), args.rdx, args.r8)
+            ret_u64(0)
+        }
+        2 => {
+            d2d1_make_skew_matrix(args.f32_arg(0), args.f32_arg(1), args.r8, args.r9)
+            ret_u64(0)
+        }
+        3 => ret_u32(d2d1_is_matrix_invertible(args.rcx).cast_unsigned())
+        4 => ret_u32(d2d1_invert_matrix(args.rcx).cast_unsigned())
+        5 => ret_hr(d2d1_create_device(args.rcx, args.rdx, args.r8))
+        6 => {
+            d2d1_sin_cos(args.f32_arg(0), args.rdx, args.r8)
+            ret_u64(0)
+        }
+        7 => ret_f32(d2d1_tan(args.f32_arg(0)))
+        8 => ret_f32(d2d1_vec3_length(args.f32_arg(0), args.f32_arg(1), args.f32_arg(2)))
+        9 => ret_hr(d2d1_convert_color_space())
+        // dwrite.dll (10)
+        10 => ret_hr(dwrite_create_factory(mut st, low_u32(args.rcx), args.rdx, args.r8))
+        // windowscodecs.dll (11..18)
+        11 => ret_hr(wic_convert_bitmap_source(mut st, args.rcx, args.rdx, args.r8))
+        12 => ret_hr(wic_create_bitmap_from_section(args.stack_arg(2)))
+        13 => ret_hr(wic_create_bitmap_from_section_ex(args.stack_arg(3)))
+        14 => ret_hr(wic_map_guid_to_short_name(args.rcx, low_u32(args.rdx), args.r8, args.r9))
+        15 => ret_hr(wic_map_short_name_to_guid(args.rcx, args.rdx))
+        16 => ret_hr(wic_map_schema_to_name(args.rcx, args.rdx, low_u32(args.r8), args.r9, args.stack_arg(0)))
+        17 => ret_hr(wic_dll_get_class_object(mut st, args.rcx, args.rdx, args.r8))
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_iunknown(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0 => ret_hr(com_query_interface(mut st, args.rcx, args.rdx, args.r8))
+        1 => ret_u32(com_add_ref(mut st, args.rcx))
+        2 => ret_u32(com_release(mut st, args.rcx))
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn bad_this_result(slot: u64, args: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if slot == 0 {
+        guest_zero_out_ptr(args.r8)
+        return ret_hr(win32_abi_core.E_INVALIDARG)
+    }
+    if slot == 1 || slot == 2 {
+        return ret_u64(0)
+    }
+    ret_hr(win32_abi_core.E_INVALIDARG)
+}
+
+priv fn not_impl_out(out_va: u64) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    ret_hr(win32_abi_core.E_NOTIMPL)
+}
+
+priv fn dispatch_d2d_factory(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if com_resolve_kind(st, args.rcx, .D2dFactory).is_none() { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        3 => ret_hr(d2d_factory_reload_system_metrics(st, args.rcx))
+        4 => {
+            d2d_factory_get_desktop_dpi(st, args.rcx, args.rdx, args.r8)
+            ret_u64(0)
+        }
+        5 | 6 | 7 | 16 | 17 | 21 | 26 => not_impl_out(args.r8)
+        8 | 11 | 18 => not_impl_out(args.stack_arg(0))
+        9 | 12 | 14 | 15 | 20 => not_impl_out(args.r9)
+        10 | 19 => not_impl_out(args.rdx)
+        13 => ret_hr(d2d_factory_create_wic_bitmap_render_target(mut st, args.rcx, args.rdx, args.r8, args.r9))
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_d2d_rt(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if com_resolve_kind(st, args.rcx, .D2dRenderTarget).is_none() { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        3 => { d2d_rt_get_factory(mut st, args.rcx, args.rdx); ret_u64(0) }
+        4 | 9 | 12 => not_impl_out(args.stack_arg(1))
+        5 => not_impl_out(args.r9)
+        6 | 7 | 10 | 11 => not_impl_out(args.stack_arg(0))
+        8 => ret_hr(d2d_rt_create_solid_color_brush(mut st, args.rcx, args.rdx, args.r8, args.r9))
+        13 => not_impl_out(args.r8)
+        14 => not_impl_out(args.rdx)
+        15 => {
+            d2d_rt_draw_line(mut st, args.rcx, args.rdx, args.r8, args.r9, args.f32_arg(4), args.stack_arg(1))
+            ret_u64(0)
+        }
+        17 => { d2d_rt_fill_rectangle(mut st, args.rcx, args.rdx, args.r8); ret_u64(0) }
+        30 => { d2d_rt_set_transform(mut st, args.rcx, args.rdx); ret_u64(0) }
+        31 => { d2d_rt_get_transform(st, args.rcx, args.rdx); ret_u64(0) }
+        37 => { guest_zero_out_ptr(args.rdx); ret_u64(0) }
+        38 => { d2d_rt_set_tags(mut st, args.rcx, args.rdx, args.r8); ret_u64(0) }
+        39 => { d2d_rt_get_tags(st, args.rcx, args.rdx, args.r8); ret_u64(0) }
+        42 => ret_hr(d2d_rt_flush(st, args.rcx, args.rdx, args.r8))
+        47 => { d2d_rt_clear(mut st, args.rcx, args.rdx); ret_u64(0) }
+        48 => { d2d_rt_begin_draw(mut st, args.rcx); ret_u64(0) }
+        49 => ret_hr(d2d_rt_end_draw(mut st, args.rcx, args.rdx, args.r8))
+        50 => ret_u64(d2d_rt_get_pixel_format(st, args.rcx, args.rdx))
+        51 => { d2d_rt_set_dpi(mut st, args.rcx, args.f32_arg(1), args.f32_arg(2)); ret_u64(0) }
+        52 => { d2d_rt_get_dpi(st, args.rcx, args.rdx, args.r8); ret_u64(0) }
+        53 => ret_u64(d2d_rt_get_size(st, args.rcx, args.rdx))
+        54 => ret_u64(d2d_rt_get_pixel_size(st, args.rcx, args.rdx))
+        55 => ret_u32(MAX_IMAGE_DIM)
+        56 => ret_u32(win32_abi_core.FALSE.cast_unsigned())
+        // Remaining void drawing/state slots.
+        _ => ret_u64(0)
+    }
+}
+
+priv fn dispatch_d2d_brush(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if com_resolve_kind(st, args.rcx, .D2dSolidColorBrush).is_none() { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        3 => { d2d_brush_get_factory(mut st, args.rcx, args.rdx); ret_u64(0) }
+        4 => { d2d_brush_set_opacity(mut st, args.rcx, args.f32_arg(1)); ret_u64(0) }
+        5 => { d2d_brush_set_transform(mut st, args.rcx, args.rdx); ret_u64(0) }
+        6 => ret_f32(d2d_brush_get_opacity(st, args.rcx))
+        7 => { d2d_brush_get_transform(st, args.rcx, args.rdx); ret_u64(0) }
+        8 => { d2d_brush_set_color(mut st, args.rcx, args.rdx); ret_u64(0) }
+        9 => ret_u64(d2d_brush_get_color(st, args.rcx, args.rdx))
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_dw_factory(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if com_resolve_kind(st, args.rcx, .DWriteFactory).is_none() { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        3 => ret_hr(dw_factory_get_system_font_collection(mut st, args.rcx, args.rdx, low_u32(args.r8).cast_signed()))
+        4 | 8 | 22 => not_impl_out(args.stack_arg(0))
+        5 | 6 | 13 | 14 => ret_hr(win32_abi_core.E_NOTIMPL)
+        7 => not_impl_out(args.r9)
+        9 | 12 => not_impl_out(args.stack_arg(2))
+        10 | 16 | 17 | 21 => not_impl_out(args.rdx)
+        11 | 20 => not_impl_out(args.r8)
+        15 => ret_hr(dw_factory_create_text_format(
+            mut st,
+            args.rcx,
+            args.rdx,
+            args.r8,
+            low_u32(args.r9),
+            args.u32_arg(4),
+            args.u32_arg(5),
+            args.f32_arg(6),
+            args.arg(7),
+            args.arg(8),
+        ))
+        18 => ret_hr(dw_factory_create_text_layout(
+            mut st,
+            args.rcx,
+            args.rdx,
+            low_u32(args.r8),
+            args.r9,
+            args.f32_arg(4),
+            args.f32_arg(5),
+            args.arg(6),
+        ))
+        19 => not_impl_out(args.stack_arg(5))
+        23 => not_impl_out(args.stack_arg(4))
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_dw_font_coll(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if com_resolve_kind(st, args.rcx, .DWriteFontCollection).is_none() { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        3 => ret_u32(dw_font_coll_get_count(st, args.rcx))
+        4 => ret_hr(dw_font_coll_get_family(mut st, args.rcx, low_u32(args.rdx), args.r8))
+        5 => ret_hr(dw_font_coll_find_family_name(st, args.rcx, args.rdx, args.r8, args.r9))
+        6 => not_impl_out(args.r8)
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_dw_font_family(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if com_resolve_kind(st, args.rcx, .DWriteFontFamily).is_none() { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        3 => ret_hr(dw_font_family_get_collection(mut st, args.rcx, args.rdx))
+        4 => ret_u32(dw_font_family_get_font_count(st, args.rcx))
+        5 => ret_hr(dw_font_family_get_font(mut st, args.rcx, low_u32(args.rdx), args.r8))
+        6 => ret_hr(dw_font_family_get_names(mut st, args.rcx, args.rdx))
+        7 => ret_hr(dw_font_family_get_first_matching_font(
+            mut st, args.rcx, low_u32(args.rdx), low_u32(args.r8), low_u32(args.r9), args.stack_arg(0),
+        ))
+        8 => not_impl_out(args.stack_arg(0))
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_dw_font(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if com_resolve_kind(st, args.rcx, .DWriteFont).is_none() { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        3 => ret_hr(dw_font_get_family(mut st, args.rcx, args.rdx))
+        4 => ret_u32(dw_font_get_weight(st, args.rcx))
+        5 => ret_u32(DWRITE_FONT_STRETCH_NORMAL)
+        6 => ret_u32(DWRITE_FONT_STYLE_NORMAL)
+        7 => ret_u32(win32_abi_core.FALSE.cast_unsigned())
+        8 => ret_hr(dw_font_get_face_names(mut st, args.rcx, args.rdx))
+        9 => {
+            guest_zero_out_ptr(args.r8)
+            if args.r9 != 0 { let _ = guest_wr_i32(args.r9, win32_abi_core.FALSE) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        10 => ret_u32(DWRITE_FONT_SIMULATIONS_NONE)
+        11 => { dw_font_get_metrics(st, args.rcx, args.rdx); ret_u64(0) }
+        12 => ret_hr(dw_font_has_character(st, args.rcx, low_u32(args.rdx), args.r8))
+        13 => not_impl_out(args.rdx)
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_dw_loc_strings(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if com_resolve_kind(st, args.rcx, .DWriteLocalizedStrings).is_none() { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        3 => ret_u32(dw_loc_get_count(st, args.rcx))
+        4 => ret_hr(dw_loc_find_locale_name(st, args.rcx, args.rdx, args.r8, args.r9))
+        5 => ret_hr(dw_loc_get_locale_name_length(st, args.rcx, low_u32(args.rdx), args.r8))
+        6 => ret_hr(dw_loc_get_locale_name(st, args.rcx, low_u32(args.rdx), args.r8, low_u32(args.r9)))
+        7 => ret_hr(dw_loc_get_string_length(st, args.rcx, low_u32(args.rdx), args.r8))
+        8 => ret_hr(dw_loc_get_string(st, args.rcx, low_u32(args.rdx), args.r8, low_u32(args.r9)))
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_dw_text_format_slots(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        3 => ret_hr(dw_tf_set_text_alignment(mut st, args.rcx, low_u32(args.rdx)))
+        4 => ret_hr(dw_tf_set_paragraph_alignment(mut st, args.rcx, low_u32(args.rdx)))
+        5 => ret_hr(dw_tf_set_word_wrapping(mut st, args.rcx, low_u32(args.rdx)))
+        6 => ret_hr(dw_tf_set_reading_direction(mut st, args.rcx, low_u32(args.rdx)))
+        7 => ret_hr(dw_tf_set_flow_direction(mut st, args.rcx, low_u32(args.rdx)))
+        8 => ret_hr(dw_tf_set_incremental_tab_stop(mut st, args.rcx, args.f32_arg(1)))
+        9 => ret_hr(dw_tf_set_trimming(mut st, args.rcx, args.rdx, args.r8))
+        10 => ret_hr(dw_tf_set_line_spacing(mut st, args.rcx, low_u32(args.rdx), args.f32_arg(2), args.f32_arg(3)))
+        11 => ret_u32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.text_alignment, .None => 0 })
+        12 => ret_u32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.paragraph_alignment, .None => 0 })
+        13 => ret_u32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.word_wrapping, .None => 0 })
+        14 => ret_u32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.reading_direction, .None => 0 })
+        15 => ret_u32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.flow_direction, .None => 0 })
+        16 => ret_f32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.incremental_tab_stop, .None => 0.0 })
+        17 => ret_hr(dw_tf_get_trimming(st, args.rcx, args.rdx, args.r8))
+        18 => ret_hr(dw_tf_get_line_spacing(st, args.rcx, args.rdx, args.r8, args.r9))
+        19 => ret_hr(dw_tf_get_font_collection(mut st, args.rcx, args.rdx))
+        20 => ret_u32(match read_format_snapshot(st, args.rcx) {
+            .Some(tf) => win32_rt_base.utf16_code_unit_len(tf.family_name).to_u32()
+            .None => 0
+        })
+        21 => ret_hr(match read_format_snapshot(st, args.rcx) {
+            .Some(tf) => write_dwrite_wstr(args.rdx, low_u32(args.r8), tf.family_name)
+            .None => win32_abi_core.E_INVALIDARG
+        })
+        22 => ret_u32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.font_weight, .None => 0 })
+        23 => ret_u32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.font_style, .None => 0 })
+        24 => ret_u32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.font_stretch, .None => 0 })
+        25 => ret_f32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.font_size, .None => 0.0 })
+        26 => ret_u32(match read_format_snapshot(st, args.rcx) {
+            .Some(tf) => win32_rt_base.utf16_code_unit_len(tf.locale_name).to_u32()
+            .None => 0
+        })
+        27 => ret_hr(match read_format_snapshot(st, args.rcx) {
+            .Some(tf) => write_dwrite_wstr(args.rdx, low_u32(args.r8), tf.locale_name)
+            .None => win32_abi_core.E_INVALIDARG
+        })
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_dw_text_format(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if com_resolve_kind(st, args.rcx, .DWriteTextFormat).is_none() { return bad_this_result(slot, args) }
+    dispatch_dw_text_format_slots(mut st, slot, args)
+}
+
+priv fn dispatch_dw_text_layout(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if com_resolve_kind(st, args.rcx, .DWriteTextLayout).is_none() { return bad_this_result(slot, args) }
+    if slot < IDWRITE_TEXT_FORMAT_VTABLE_SLOTS {
+        return dispatch_dw_text_format_slots(mut st, slot, args)
+    }
+    match slot {
+        28 => ret_hr(dw_tl_set_max_width(mut st, args.rcx, args.f32_arg(1)))
+        29 => ret_hr(dw_tl_set_max_height(mut st, args.rcx, args.f32_arg(1)))
+        42 => ret_f32(dw_tl_get_max_width(st, args.rcx))
+        43 => ret_f32(dw_tl_get_max_height(st, args.rcx))
+        44 | 53 | 54 | 55 => not_impl_out(args.r8)
+        59 => ret_hr(dw_tl_get_line_metrics(st, args.rcx, args.rdx, low_u32(args.r8), args.r9))
+        60 => ret_hr(dw_tl_get_metrics(st, args.rcx, args.rdx))
+        63 => ret_hr(dw_tl_determine_min_width(st, args.rcx, args.rdx))
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_wic_factory(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if com_resolve_kind(st, args.rcx, .WicImagingFactory).is_none() { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        3 => ret_hr(wic_factory_create_decoder_from_filename(
+            mut st, args.rcx, args.rdx, args.r8, low_u32(args.r9), args.u32_arg(4), args.arg(5),
+        ))
+        4 => ret_hr(wic_factory_create_decoder_from_stream(
+            mut st, args.rcx, args.rdx, args.r8, low_u32(args.r9), args.arg(4),
+        ))
+        5 | 21 => not_impl_out(args.arg(4))
+        6 | 24 | 25 => not_impl_out(args.r8)
+        7 => ret_hr(wic_factory_create_decoder(mut st, args.rcx, args.rdx, args.r8, args.r9))
+        8 | 23 | 26 | 27 => not_impl_out(args.r9)
+        9 | 11 | 12 | 13 | 15 | 16 => not_impl_out(args.rdx)
+        10 => ret_hr(wic_factory_create_format_converter(mut st, args.rcx, args.rdx))
+        14 => ret_hr(wic_factory_create_stream(mut st, args.rcx, args.rdx))
+        17 => ret_hr(wic_factory_create_bitmap(
+            mut st, args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9, args.u32_arg(4), args.arg(5),
+        ))
+        18 => ret_hr(wic_factory_create_bitmap_from_source(mut st, args.rcx, args.rdx, low_u32(args.r8), args.r9))
+        19 => not_impl_out(args.arg(6))
+        20 => ret_hr(wic_factory_create_bitmap_from_memory(
+            mut st,
+            args.rcx,
+            low_u32(args.rdx),
+            low_u32(args.r8),
+            args.r9,
+            args.u32_arg(4),
+            args.u32_arg(5),
+            args.arg(6),
+            args.arg(7),
+        ))
+        22 => not_impl_out(args.r8)
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_wic_source_slots(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        3 => ret_hr(wic_src_get_size(st, args.rcx, args.rdx, args.r8))
+        4 => ret_hr(wic_src_get_pixel_format(st, args.rcx, args.rdx))
+        5 => ret_hr(wic_src_get_resolution(st, args.rcx, args.rdx, args.r8))
+        6 => ret_hr(WINCODEC_ERR_PALETTEUNAVAILABLE)
+        7 => ret_hr(wic_src_copy_pixels(st, args.rcx, args.rdx, low_u32(args.r8), low_u32(args.r9), args.stack_arg(0)))
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_wic_bitmap(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if com_resolve_kind(st, args.rcx, .WicBitmap).is_none() { return bad_this_result(slot, args) }
+    if slot < IWIC_BITMAP_SOURCE_VTABLE_SLOTS {
+        return dispatch_wic_source_slots(mut st, slot, args)
+    }
+    match slot {
+        8 => ret_hr(wic_bitmap_lock(mut st, args.rcx, args.rdx, low_u32(args.r8), args.r9))
+        9 => ret_hr(WINCODEC_ERR_PALETTEUNAVAILABLE)
+        10 => ret_hr(wic_bitmap_set_resolution(mut st, args.rcx, args.f64_arg(1), args.f64_arg(2)))
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_wic_lock(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if com_resolve_kind(st, args.rcx, .WicBitmapLock).is_none() { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        3 => ret_hr(wic_lock_get_size(st, args.rcx, args.rdx, args.r8))
+        4 => ret_hr(wic_lock_get_stride(st, args.rcx, args.rdx))
+        5 => ret_hr(wic_lock_get_data_pointer(st, args.rcx, args.rdx, args.r8))
+        6 => ret_hr(wic_lock_get_pixel_format(st, args.rcx, args.rdx))
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_wic_converter(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if com_resolve_kind(st, args.rcx, .WicFormatConverter).is_none() { return bad_this_result(slot, args) }
+    if slot < IWIC_BITMAP_SOURCE_VTABLE_SLOTS {
+        return dispatch_wic_source_slots(mut st, slot, args)
+    }
+    match slot {
+        8 => ret_hr(wic_conv_initialize(
+            mut st, args.rcx, args.rdx, args.r8, low_u32(args.r9), args.arg(4), args.f64_arg(5), args.u32_arg(6),
+        ))
+        9 => ret_hr(wic_conv_can_convert(st, args.rcx, args.rdx, args.r8, args.r9))
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_wic_decoder(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if com_resolve_kind(st, args.rcx, .WicBitmapDecoder).is_none() { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        3 => ret_hr(wic_dec_query_capability(st, args.rcx, args.rdx, args.r8))
+        4 => ret_hr(wic_dec_initialize(mut st, args.rcx, args.rdx, low_u32(args.r8)))
+        5 => ret_hr(wic_dec_get_container_format(st, args.rcx, args.rdx))
+        6 => not_impl_out(args.rdx)
+        7 => ret_hr(WINCODEC_ERR_PALETTEUNAVAILABLE)
+        8 | 9 => { guest_zero_out_ptr(args.rdx); ret_hr(WINCODEC_ERR_UNSUPPORTEDOPERATION) }
+        10 => {
+            if args.r9 == 0 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let _ = guest_wr_u32(args.r9, 0)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        11 => { guest_zero_out_ptr(args.rdx); ret_hr(WINCODEC_ERR_CODECNOTHUMBNAIL) }
+        12 => ret_hr(wic_dec_get_frame_count(st, args.rcx, args.rdx))
+        13 => ret_hr(wic_dec_get_frame(mut st, args.rcx, low_u32(args.rdx), args.r8))
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_wic_frame(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if com_resolve_kind(st, args.rcx, .WicBitmapFrameDecode).is_none() { return bad_this_result(slot, args) }
+    if slot < IWIC_BITMAP_SOURCE_VTABLE_SLOTS {
+        return dispatch_wic_source_slots(mut st, slot, args)
+    }
+    match slot {
+        8 => { guest_zero_out_ptr(args.rdx); ret_hr(WINCODEC_ERR_UNSUPPORTEDOPERATION) }
+        9 => {
+            if args.r9 == 0 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let _ = guest_wr_u32(args.r9, 0)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        10 => { guest_zero_out_ptr(args.rdx); ret_hr(WINCODEC_ERR_CODECNOTHUMBNAIL) }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_wic_stream(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if com_resolve_kind(st, args.rcx, .WicStream).is_none() { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        3 => ret_hr(wic_stream_read(mut st, args.rcx, args.rdx, low_u32(args.r8), args.r9))
+        4 => {
+            if args.r9 != 0 { let _ = guest_wr_u32(args.r9, 0) }
+            ret_hr(STG_E_ACCESSDENIED)
+        }
+        5 => ret_hr(wic_stream_seek(mut st, args.rcx, args.rdx.cast_signed(), low_u32(args.r8), args.r9))
+        6 => ret_hr(STG_E_ACCESSDENIED)
+        8 => ret_hr(win32_abi_core.S_OK)
+        12 => ret_hr(wic_stream_stat(st, args.rcx, args.rdx, low_u32(args.r8)))
+        13 => not_impl_out(args.rdx)
+        14 => ret_hr(wic_stream_init_from_istream(mut st, args.rcx, args.rdx))
+        15 => ret_hr(wic_stream_init_from_filename(mut st, args.rcx, args.rdx, low_u32(args.r8)))
+        16 => ret_hr(wic_stream_init_from_memory(mut st, args.rcx, args.rdx, low_u32(args.r8)))
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_wic_class_factory(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if com_resolve_kind(st, args.rcx, .WicClassFactory).is_none() { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        3 => ret_hr(wic_cf_create_instance(mut st, args.rcx, args.rdx, args.r8, args.r9))
+        4 => ret_hr(win32_abi_core.S_OK)
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level dispatchers
+// ---------------------------------------------------------------------------
+
+/// Dispatch any synthetic `d2d1.dll`, `dwrite.dll`, or `windowscodecs.dll`
+/// export or COM vtable thunk `va` in `st`'s `[dispatch_base, dispatch_end)`.
+/// Returns `.None` if `va` is outside the band or not 16-byte aligned.
+pub fn dispatch_d2d(
+    mut st: D2dState,
+    va: u64,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if !st.is_d2d_va(va) { return .None }
+    let id = (va - st.dispatch_base) / DISPATCH_STRIDE
+    if id < METHOD_D2D_FACTORY_BASE {
+        return .Some(dispatch_export(mut st, id - METHOD_EXPORT_BASE, args))
+    }
+    if id < METHOD_D2D_RT_BASE {
+        return .Some(dispatch_d2d_factory(mut st, id - METHOD_D2D_FACTORY_BASE, args))
+    }
+    if id < METHOD_D2D_BRUSH_BASE {
+        return .Some(dispatch_d2d_rt(mut st, id - METHOD_D2D_RT_BASE, args))
+    }
+    if id < METHOD_DW_FACTORY_BASE {
+        return .Some(dispatch_d2d_brush(mut st, id - METHOD_D2D_BRUSH_BASE, args))
+    }
+    if id < METHOD_DW_FONT_COLL_BASE {
+        return .Some(dispatch_dw_factory(mut st, id - METHOD_DW_FACTORY_BASE, args))
+    }
+    if id < METHOD_DW_FONT_FAMILY_BASE {
+        return .Some(dispatch_dw_font_coll(mut st, id - METHOD_DW_FONT_COLL_BASE, args))
+    }
+    if id < METHOD_DW_FONT_BASE {
+        return .Some(dispatch_dw_font_family(mut st, id - METHOD_DW_FONT_FAMILY_BASE, args))
+    }
+    if id < METHOD_DW_LOC_STRINGS_BASE {
+        return .Some(dispatch_dw_font(mut st, id - METHOD_DW_FONT_BASE, args))
+    }
+    if id < METHOD_DW_TEXT_FORMAT_BASE {
+        return .Some(dispatch_dw_loc_strings(mut st, id - METHOD_DW_LOC_STRINGS_BASE, args))
+    }
+    if id < METHOD_DW_TEXT_LAYOUT_BASE {
+        return .Some(dispatch_dw_text_format(mut st, id - METHOD_DW_TEXT_FORMAT_BASE, args))
+    }
+    if id < METHOD_WIC_FACTORY_BASE {
+        return .Some(dispatch_dw_text_layout(mut st, id - METHOD_DW_TEXT_LAYOUT_BASE, args))
+    }
+    if id < METHOD_WIC_BITMAP_BASE {
+        return .Some(dispatch_wic_factory(mut st, id - METHOD_WIC_FACTORY_BASE, args))
+    }
+    if id < METHOD_WIC_LOCK_BASE {
+        return .Some(dispatch_wic_bitmap(mut st, id - METHOD_WIC_BITMAP_BASE, args))
+    }
+    if id < METHOD_WIC_CONVERTER_BASE {
+        return .Some(dispatch_wic_lock(mut st, id - METHOD_WIC_LOCK_BASE, args))
+    }
+    if id < METHOD_WIC_DECODER_BASE {
+        return .Some(dispatch_wic_converter(mut st, id - METHOD_WIC_CONVERTER_BASE, args))
+    }
+    if id < METHOD_WIC_FRAME_BASE {
+        return .Some(dispatch_wic_decoder(mut st, id - METHOD_WIC_DECODER_BASE, args))
+    }
+    if id < METHOD_WIC_STREAM_BASE {
+        return .Some(dispatch_wic_frame(mut st, id - METHOD_WIC_FRAME_BASE, args))
+    }
+    if id < METHOD_WIC_CLASS_FACTORY_BASE {
+        return .Some(dispatch_wic_stream(mut st, id - METHOD_WIC_STREAM_BASE, args))
+    }
+    .Some(dispatch_wic_class_factory(mut st, id - METHOD_WIC_CLASS_FACTORY_BASE, args))
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context`, writing `RAX` or `XMM0`.
+/// Returns `false` without modifying `ctx` when `va` does not belong to `st`.
+pub fn dispatch_d2d_context(
+    mut st: D2dState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(res) = dispatch_d2d(mut st, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    if res.returns_xmm0 {
+        ctx.set_xmm(0, win32_abi_core.M128A.from_parts(res.xmm0, 0))
+    } else {
+        ctx.gpr[win32_abi_core.RAX] = res.rax
+    }
+    true
+}

@@ -1,0 +1,977 @@
+/// Unit and integration tests for `win32_d2d` (`d2d1.dll`, `dwrite.dll`,
+/// and `windowscodecs.dll`).
+///
+/// Covers `DllRegistry` registration, Win64 `RSP` (`[rsp + 0x20 + k*8]`) and
+/// `XMM` dispatch, Direct2D matrix math, `ID2D1RenderTarget` software
+/// alpha-blended rasterization into `IWICBitmap`, DirectWrite synthetic font
+/// enumeration and word-wrap layout metrics, WIC `DllGetClassObject`, all 64
+/// pixel-format conversion pairs, synthetic 24/32-bit BMP decoding (memory &
+/// `MemFs`/`Vfs`), `IWICBitmap::Lock` round-trips over `GuestHeap`, unaligned
+/// `+1` guest buffers, COM vtable slot counts, retired-VA quarantine, and
+/// idempotent `D2dState.destroy()`.
+namespace win32_d2d
+
+priv fn alloc_scratch(pages: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let ps = std.num.max(port_guest_mem.page_size(), 4096u64)
+    let len = ps * pages
+    let .Ok(base) = (try port_guest_mem.vm_alloc(0, len, port_guest_mem.PROT_RW, false)) else {
+        assert false
+        return (0, 0)
+    }
+    port_guest_mem.GuestMemSys.zero(base, len)
+    (base, len)
+}
+
+priv fn free_scratch(base: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if base != 0 && len != 0 {
+        let _ = (try port_guest_mem.vm_free(base, len)).is_ok()
+    }
+}
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn mat_mul(a: D2dMatrix3x2, b: D2dMatrix3x2) -> D2dMatrix3x2 {
+    D2dMatrix3x2 {
+        m11: a.m11 * b.m11 + a.m12 * b.m21
+        m12: a.m11 * b.m12 + a.m12 * b.m22
+        m21: a.m21 * b.m11 + a.m22 * b.m21
+        m22: a.m21 * b.m12 + a.m22 * b.m22
+        dx: a.dx * b.m11 + a.dy * b.m21 + b.dx
+        dy: a.dx * b.m12 + a.dy * b.m22 + b.dy
+    }
+}
+
+priv fn call_vtbl(
+    mut st: D2dState,
+    this_va: u64,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(this_va)
+    assert vtbl != 0
+    let thunk = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8)
+    let .Some(res) = dispatch_d2d(mut st, thunk, args) else {
+        assert false
+        return DispatchResult.default()
+    }
+    res
+}
+
+priv fn call_exp(
+    mut st: D2dState,
+    name: str,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(va) = export_va(name) else {
+        assert false
+        return DispatchResult.default()
+    }
+    let .Some(res) = dispatch_d2d(mut st, va, args) else {
+        assert false
+        return DispatchResult.default()
+    }
+    res
+}
+
+priv fn write_stack_arg(rsp: u64, k: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(rsp + WIN64_STACK_ARG_OFFSET + k * 8, val)
+}
+
+priv fn write_guid(addr: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+    assert guest_wr_guid(addr, g)
+}
+
+priv fn write_wstr(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(text)
+    assert (try port_guest_mem.write_from(addr, enc.view_of())).is_ok()
+}
+
+priv fn read_wstr(addr: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let .Ok(s) = (try win32_rt_base.read_wstr_u16(addr, 1024)) else {
+        assert false
+        return ""
+    }
+    s
+}
+
+priv fn create_wic_factory(mut st: D2dState, scratch: u64) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    write_guid(scratch, CLSID_WIC_IMAGING_FACTORY)
+    write_guid(scratch + 16, IID_ICLASS_FACTORY)
+    let r = call_exp(mut st, "DllGetClassObject", Win64Args.from_host_call(scratch, scratch + 16, scratch + 32, 0, 0))
+    assert r.rax == hr_to_rax(win32_abi_core.S_OK)
+    let cf = port_guest_mem.GuestMemSys.rd_u64(scratch + 32)
+    assert cf != 0
+    write_guid(scratch + 16, IID_IWIC_IMAGING_FACTORY)
+    let r2 = call_vtbl(mut st, cf, 3, Win64Args.from_host_call(cf, 0, scratch + 16, scratch + 40, 0))
+    assert r2.rax == hr_to_rax(win32_abi_core.S_OK)
+    let fac = port_guest_mem.GuestMemSys.rd_u64(scratch + 40)
+    assert fac != 0
+    let _ = call_vtbl(mut st, cf, 2, Win64Args.from_host_call(cf, 0, 0, 0, 0))
+    fac
+}
+
+/// Build a synthetic 2x2 uncompressed 24-bit BMP with 2-byte row padding
+/// (`2 * 3 = 6 -> 8` bytes per row).
+/// Logical top-left=(255,0,0) red, top-right=(0,255,0) green,
+/// bottom-left=(0,0,255) blue, bottom-right=(255,255,255) white.
+priv fn build_2x2_bmp24(top_down: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(70)
+    // BITMAPFILEHEADER (14 B)
+    out.push_byte('B')
+    out.push_byte('M')
+    out.push_u32_le(70) // bfSize
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u32_le(54) // bfOffBits
+    // BITMAPINFOHEADER (40 B)
+    out.push_u32_le(40) // biSize
+    out.push_u32_le(2)  // biWidth
+    let h_bits: u32 = if top_down { (-2i32).cast_unsigned() } else { 2u32 }
+    out.push_u32_le(h_bits) // biHeight
+    out.push_u16_le(1)  // biPlanes
+    out.push_u16_le(24) // biBitCount
+    out.push_u32_le(0)  // biCompression = BI_RGB
+    out.push_u32_le(16) // biSizeImage
+    out.push_u32_le(2835) // ~72 DPI X
+    out.push_u32_le(2835) // ~72 DPI Y
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    if top_down {
+        // Row 0 (top): red (BGR 0,0,255), green (BGR 0,255,0), pad 0,0
+        out.push_bytes([0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 0u8])
+        // Row 1 (bottom): blue (BGR 255,0,0), white (BGR 255,255,255), pad 0,0
+        out.push_bytes([255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 0u8, 0u8])
+    } else {
+        // Bottom row first
+        out.push_bytes([255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 0u8, 0u8])
+        // Top row second
+        out.push_bytes([0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 0u8])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "registry exposes all 18 exports and validates dispatch band" {
+    assert ABI_VERSION == 1
+    assert DISPATCH_BASE == 0xFFFF_4432_4400_0000
+    assert DISPATCH_STRIDE == 16
+    assert D2D1_EXPORT_COUNT == 10
+    assert DWRITE_EXPORT_COUNT == 1
+    assert WIC_EXPORT_COUNT == 7
+    assert TOTAL_EXPORT_COUNT == 18
+    assert TOTAL_VTABLE_SLOTS == 356
+
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+    assert reg.dll_count() == 3
+    assert reg.builtin_count() == 18
+
+    for i in 0u64..D2D1_EXPORT_COUNT {
+        let name = D2D1_EXPORT_NAMES[i]
+        let expected = DISPATCH_BASE + i * DISPATCH_STRIDE
+        assert (try reg.resolve_name("D2D1.DLL", name)) == .Ok(.FnPtr(expected))
+        assert is_d2d_va(expected)
+    }
+    for i in 0u64..DWRITE_EXPORT_COUNT {
+        let name = DWRITE_EXPORT_NAMES[i]
+        let expected = DISPATCH_BASE + (D2D1_EXPORT_COUNT + i) * DISPATCH_STRIDE
+        assert (try reg.resolve_name("dwrite", name)) == .Ok(.FnPtr(expected))
+    }
+    for i in 0u64..WIC_EXPORT_COUNT {
+        let name = WIC_EXPORT_NAMES[i]
+        let expected = DISPATCH_BASE + (D2D1_EXPORT_COUNT + DWRITE_EXPORT_COUNT + i) * DISPATCH_STRIDE
+        assert (try reg.resolve_name("WindowsCodecs.dll", name)) == .Ok(.FnPtr(expected))
+    }
+
+    assert !is_d2d_va(DISPATCH_BASE - DISPATCH_STRIDE)
+    assert !is_d2d_va(DISPATCH_BASE + 1)
+    assert !is_d2d_va(DISPATCH_END)
+
+    // Atomic validation in register_exports_at.
+    let bad = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad, 0, 16)) is .Err(.NullBase)
+    assert (try register_exports_at(mut bad, 0x1000, 0)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut bad, std.u64.MAX - 8, 16)) is .Err(.AddressOverflow)
+    assert bad.builtin_count() == 0
+
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let st = D2dState.new()
+        assert dispatch_d2d(mut st, DISPATCH_BASE + 1, Win64Args.zero()).is_none()
+        assert dispatch_d2d(mut st, DISPATCH_END, Win64Args.zero()).is_none()
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+    }
+}
+
+test "D2D1 matrix rotate, skew, invert, and scalar math via XMM dispatch" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let (base, len) = alloc_scratch(1)
+        defer free_scratch(base, len)
+        let st = D2dState.new()
+        defer st.destroy()
+
+        // Use unaligned +1 buffer for matrix output.
+        let mat_va = base + 1
+        let center = D2dPoint2F { x: 10.0, y: 20.0 }.to_u64()
+        let args_rot = Win64Args.from_regs_xmm(
+            0,
+            center,
+            mat_va,
+            0,
+            0,
+            std.f32.to_bits(90.0).to_u64(),
+            0,
+            0,
+            0,
+        )
+        let _ = call_exp(mut st, "D2D1MakeRotateMatrix", args_rot)
+        let .Some(rot) = guest_rd_matrix(mat_va) else { assert false; return }
+        assert approx(rot.m11, 0.0, 1.0e-6)
+        assert approx(rot.m12, 1.0, 1.0e-6)
+        assert approx(rot.m21, -1.0, 1.0e-6)
+        assert approx(rot.m22, 0.0, 1.0e-6)
+        // Rotating center (10, 20) around itself leaves it fixed.
+        let cx_p = 10.0f32 * rot.m11 + 20.0f32 * rot.m21 + rot.dx
+        let cy_p = 10.0f32 * rot.m12 + 20.0f32 * rot.m22 + rot.dy
+        assert approx(cx_p, 10.0, 1.0e-5)
+        assert approx(cy_p, 20.0, 1.0e-5)
+
+        let inv_check = call_exp(mut st, "D2D1IsMatrixInvertible", Win64Args.from_host_call(mat_va, 0, 0, 0, 0))
+        assert inv_check.rax == 1
+
+        let inv_ok = call_exp(mut st, "D2D1InvertMatrix", Win64Args.from_host_call(mat_va, 0, 0, 0, 0))
+        assert inv_ok.rax == 1
+        let .Some(inv) = guest_rd_matrix(mat_va) else { assert false; return }
+        let prod = mat_mul(rot, inv)
+        assert approx(prod.m11, 1.0, 1.0e-5)
+        assert approx(prod.m12, 0.0, 1.0e-5)
+        assert approx(prod.m21, 0.0, 1.0e-5)
+        assert approx(prod.m22, 1.0, 1.0e-5)
+        assert approx(prod.dx, 0.0, 1.0e-4)
+        assert approx(prod.dy, 0.0, 1.0e-4)
+
+        // Singular matrix: FALSE and contents untouched.
+        let sing_va = base + 65
+        let sing = D2dMatrix3x2 { m11: 2.0, m12: 4.0, m21: 1.0, m22: 2.0, dx: 7.0, dy: 9.0 }
+        assert guest_wr_matrix(sing_va, sing)
+        assert call_exp(mut st, "D2D1IsMatrixInvertible", Win64Args.from_host_call(sing_va, 0, 0, 0, 0)).rax == 0
+        assert call_exp(mut st, "D2D1InvertMatrix", Win64Args.from_host_call(sing_va, 0, 0, 0, 0)).rax == 0
+        assert guest_rd_matrix(sing_va) == .Some(sing)
+        assert call_exp(mut st, "D2D1InvertMatrix", Win64Args.zero()).rax == 0
+
+        // D2D1MakeSkewMatrix 45 deg X around (0, 2).
+        let skew_va = base + 129
+        let c_skew = D2dPoint2F { x: 0.0, y: 2.0 }.to_u64()
+        let _ = call_exp(mut st, "D2D1MakeSkewMatrix", Win64Args.from_regs_xmm(
+            0, 0, c_skew, skew_va, 0,
+            std.f32.to_bits(45.0).to_u64(),
+            std.f32.to_bits(0.0).to_u64(),
+            0, 0,
+        ))
+        let .Some(sk) = guest_rd_matrix(skew_va) else { assert false; return }
+        assert approx(sk.m11, 1.0, 1.0e-5)
+        assert approx(sk.m21, 1.0, 1.0e-5)
+        assert approx(sk.dx, -2.0, 1.0e-5)
+
+        // D2D1SinCos, D2D1Tan, D2D1Vec3Length (including Context XMM0 return).
+        let _ = call_exp(mut st, "D2D1SinCos", Win64Args.from_regs_xmm(
+            0, base + 201, base + 205, 0, 0,
+            std.f32.to_bits(std.f32.PI * 0.5).to_u64(),
+            0, 0, 0,
+        ))
+        assert approx(guest_rd_f32(base + 201) ?? 0.0, 1.0, 1.0e-5)
+        assert approx(guest_rd_f32(base + 205) ?? 1.0, 0.0, 1.0e-5)
+
+        let tan_r = call_exp(mut st, "D2D1Tan", Win64Args.from_regs_xmm(
+            0, 0, 0, 0, 0, std.f32.to_bits(std.f32.PI * 0.25).to_u64(), 0, 0, 0,
+        ))
+        assert tan_r.returns_xmm0
+        assert approx(std.f32.from_bits(tan_r.xmm0.to_u32()), 1.0, 1.0e-5)
+
+        let ctx = win32_abi_core.Context.zeroed()
+        ctx.set_xmm(0, win32_abi_core.M128A.from_parts(std.f32.to_bits(2.0).to_u64(), 0))
+        ctx.set_xmm(1, win32_abi_core.M128A.from_parts(std.f32.to_bits(3.0).to_u64(), 0))
+        ctx.set_xmm(2, win32_abi_core.M128A.from_parts(std.f32.to_bits(6.0).to_u64(), 0))
+        let .Some(vec_va) = export_va("D2D1Vec3Length") else { assert false; return }
+        assert dispatch_d2d_context(mut st, vec_va, mut ctx)
+        assert approx(std.f32.from_bits(ctx.xmm(0).low.to_u32()), 7.0, 1.0e-5)
+
+        // Honest E_NOTIMPL exports.
+        assert guest_wr_u64(base + 256, 0xDEAD)
+        assert call_exp(mut st, "D2D1CreateDevice", Win64Args.from_host_call(0, 0, base + 256, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.E_NOTIMPL)
+        assert (guest_rd_u64(base + 256) ?? 1) == 0
+        assert call_exp(mut st, "D2D1ConvertColorSpace", Win64Args.zero()).rax
+            == hr_to_rax(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+test "D2D1 WIC bitmap render target clears, alpha-blends FillRectangle, draws line, and reports exact pixels" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let (base, len) = alloc_scratch(2)
+        defer free_scratch(base, len)
+        let rsp = base + 3072
+        let st = D2dState.new()
+        defer st.destroy()
+
+        // Create D2D1 factory.
+        write_guid(base + 1, IID_ID2D1_FACTORY)
+        assert call_exp(mut st, "D2D1CreateFactory", Win64Args.from_host_call(0, base + 1, 0, base + 32, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let d2d_fac = guest_rd_u64(base + 32) ?? 0
+        assert d2d_fac != 0
+
+        // Verify ReloadSystemMetrics, GetDesktopDpi, and E_NOTIMPL creation slots.
+        assert call_vtbl(mut st, d2d_fac, 3, Win64Args.from_host_call(d2d_fac, 0, 0, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let _ = call_vtbl(mut st, d2d_fac, 4, Win64Args.from_host_call(d2d_fac, base + 40, base + 44, 0, 0))
+        assert approx(guest_rd_f32(base + 40) ?? 0.0, 96.0, 1.0e-5)
+        assert approx(guest_rd_f32(base + 44) ?? 0.0, 96.0, 1.0e-5)
+        assert call_vtbl(mut st, d2d_fac, 5, Win64Args.from_host_call(d2d_fac, 0, base + 48, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.E_NOTIMPL)
+        assert call_vtbl(mut st, d2d_fac, 14, Win64Args.from_host_call(d2d_fac, 0, 0, base + 48, 0)).rax
+            == hr_to_rax(win32_abi_core.E_NOTIMPL)
+        assert call_vtbl(mut st, d2d_fac, 15, Win64Args.from_host_call(d2d_fac, 0, 0, base + 48, 0)).rax
+            == hr_to_rax(win32_abi_core.E_NOTIMPL)
+
+        // Create 4x4 32bppRGBA WIC bitmap.
+        let wic_fac = create_wic_factory(mut st, base + 512)
+        write_guid(base + 600, GUID_WIC_PIXEL_FORMAT_32BPP_RGBA)
+        write_stack_arg(rsp, 0, WIC_BITMAP_CACHE_ON_LOAD.to_u64())
+        write_stack_arg(rsp, 1, base + 624)
+        assert call_vtbl(mut st, wic_fac, 17, Win64Args.from_host_call(wic_fac, 4, 4, base + 600, rsp)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let bmp = guest_rd_u64(base + 624) ?? 0
+        assert bmp != 0
+
+        // Create WIC bitmap render target with default properties (zeroed = UNKNOWN/96 DPI).
+        let props_va = base + 640
+        port_guest_mem.GuestMemSys.zero(props_va, 28)
+        assert call_vtbl(mut st, d2d_fac, 13, Win64Args.from_host_call(d2d_fac, bmp, props_va, base + 680, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let rt = guest_rd_u64(base + 680) ?? 0
+        assert rt != 0
+
+        // Verify GetSize / GetPixelSize / SetDpi / GetDpi (MSVC x64 hidden sret in rdx).
+        let sz_va = base + 704
+        let psz_va = base + 712
+        let r_sz = call_vtbl(mut st, rt, 53, Win64Args.from_host_call(rt, sz_va, 0, 0, 0))
+        assert r_sz.rax == sz_va
+        assert approx(guest_rd_f32(sz_va) ?? 0.0, 4.0, 1.0e-5)
+        assert approx(guest_rd_f32(sz_va + 4) ?? 0.0, 4.0, 1.0e-5)
+        let _ = call_vtbl(mut st, rt, 54, Win64Args.from_host_call(rt, psz_va, 0, 0, 0))
+        assert (guest_rd_u32(psz_va) ?? 0) == 4
+        assert (guest_rd_u32(psz_va + 4) ?? 0) == 4
+
+        let _ = call_vtbl(mut st, rt, 51, Win64Args.from_regs_xmm(
+            rt, 0, 0, 0, 0, 0, std.f32.to_bits(192.0).to_u64(), std.f32.to_bits(192.0).to_u64(), 0,
+        ))
+        let _ = call_vtbl(mut st, rt, 53, Win64Args.from_host_call(rt, sz_va, 0, 0, 0))
+        assert approx(guest_rd_f32(sz_va) ?? 0.0, 2.0, 1.0e-5)
+        let _ = call_vtbl(mut st, rt, 51, Win64Args.from_regs_xmm(
+            rt, 0, 0, 0, 0, 0, std.f32.to_bits(96.0).to_u64(), std.f32.to_bits(96.0).to_u64(), 0,
+        ))
+
+        // EndDraw outside BeginDraw returns D2DERR_WRONG_STATE.
+        assert call_vtbl(mut st, rt, 49, Win64Args.from_host_call(rt, 0, 0, 0, 0)).rax
+            == hr_to_rax(D2DERR_WRONG_STATE)
+
+        // Create semi-transparent red brush (1, 0, 0, 0.5) and opaque green brush (0, 1, 0, 1).
+        assert guest_wr_color(base + 720, D2dColorF { r: 1.0, g: 0.0, b: 0.0, a: 0.5 })
+        assert call_vtbl(mut st, rt, 8, Win64Args.from_host_call(rt, base + 720, 0, base + 736, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let red_brush = guest_rd_u64(base + 736) ?? 0
+
+        assert guest_wr_color(base + 744, D2dColorF { r: 0.0, g: 1.0, b: 0.0, a: 1.0 })
+        assert call_vtbl(mut st, rt, 8, Win64Args.from_host_call(rt, base + 744, 0, base + 760, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let green_brush = guest_rd_u64(base + 760) ?? 0
+
+        // BeginDraw -> Clear(blue) -> FillRectangle([1,1,3,3], red 50%) -> DrawLine((0,3),(3,3), green) -> Flush -> EndDraw.
+        let _ = call_vtbl(mut st, rt, 48, Win64Args.from_host_call(rt, 0, 0, 0, 0))
+        assert guest_wr_color(base + 768, D2dColorF { r: 0.0, g: 0.0, b: 1.0, a: 1.0 })
+        let _ = call_vtbl(mut st, rt, 47, Win64Args.from_host_call(rt, base + 768, 0, 0, 0))
+
+        // Translate by (+1, 0) and fill [0, 1, 2, 3] -> lands on [1, 1, 3, 3].
+        assert guest_wr_matrix(base + 784, D2dMatrix3x2 { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, dx: 1.0, dy: 0.0 })
+        let _ = call_vtbl(mut st, rt, 30, Win64Args.from_host_call(rt, base + 784, 0, 0, 0))
+        let _ = call_vtbl(mut st, rt, 31, Win64Args.from_host_call(rt, base + 808, 0, 0, 0))
+        assert approx((guest_rd_matrix(base + 808) ?? D2dMatrix3x2.identity()).dx, 1.0, 1.0e-5)
+
+        let rect_va = base + 833 // unaligned +1
+        let _ = guest_wr_f32(rect_va, 0.0)
+        let _ = guest_wr_f32(rect_va + 4, 1.0)
+        let _ = guest_wr_f32(rect_va + 8, 2.0)
+        let _ = guest_wr_f32(rect_va + 12, 3.0)
+        let _ = call_vtbl(mut st, rt, 17, Win64Args.from_host_call(rt, rect_va, red_brush, 0, 0))
+
+        // Reset transform and draw horizontal green line at y = 3.
+        assert guest_wr_matrix(base + 784, D2dMatrix3x2.identity())
+        let _ = call_vtbl(mut st, rt, 30, Win64Args.from_host_call(rt, base + 784, 0, 0, 0))
+        let p0 = D2dPoint2F { x: 0.0, y: 3.0 }.to_u64()
+        let p1 = D2dPoint2F { x: 3.0, y: 3.0 }.to_u64()
+        write_stack_arg(rsp, 0, std.f32.to_bits(1.0).to_u64())
+        write_stack_arg(rsp, 1, 0)
+        let _ = call_vtbl(mut st, rt, 15, Win64Args.from_host_call(rt, p0, p1, green_brush, rsp))
+
+        assert call_vtbl(mut st, rt, 42, Win64Args.from_host_call(rt, 0, 0, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert call_vtbl(mut st, rt, 49, Win64Args.from_host_call(rt, 0, 0, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+
+        // CopyPixels into unaligned +1 buffer (4x4x4 = 64 bytes).
+        let out_px = base + 1025
+        write_stack_arg(rsp, 0, out_px)
+        assert call_vtbl(mut st, bmp, 7, Win64Args.from_host_call(bmp, 0, 16, 64, rsp)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let .Some(px) = guest_rd_bytes(out_px, 64) else { assert false; return }
+
+        // (0, 0) = pure blue (0, 0, 255, 255).
+        assert px[0] == 0 && px[1] == 0 && px[2] == 255 && px[3] == 255
+        // (1, 1) = 50% red over opaque blue -> (128, 0, 128, 255).
+        let i11: u64 = (1 * 4 + 1) * 4
+        assert px[i11] == 128 && px[i11 + 1] == 0 && px[i11 + 2] == 128 && px[i11 + 3] == 255
+        // (2, 2) = same blended color.
+        let i22: u64 = (2 * 4 + 2) * 4
+        assert px[i22] == 128 && px[i22 + 1] == 0 && px[i22 + 2] == 128 && px[i22 + 3] == 255
+        // (3, 1) = untouched blue.
+        let i31: u64 = (1 * 4 + 3) * 4
+        assert px[i31] == 0 && px[i31 + 1] == 0 && px[i31 + 2] == 255 && px[i31 + 3] == 255
+        // (0, 3) and (3, 3) = opaque green from DrawLine.
+        let i03: u64 = (3 * 4 + 0) * 4
+        let i33: u64 = (3 * 4 + 3) * 4
+        assert px[i03] == 0 && px[i03 + 1] == 255 && px[i03 + 2] == 0 && px[i03 + 3] == 255
+        assert px[i33] == 0 && px[i33 + 1] == 255 && px[i33 + 2] == 0 && px[i33 + 3] == 255
+    }
+}
+
+test "DirectWrite factory, synthetic Sans collection, text format, and word-wrap layout metrics" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let (base, len) = alloc_scratch(2)
+        defer free_scratch(base, len)
+        let rsp = base + 3072
+        let st = D2dState.new()
+        defer st.destroy()
+
+        write_guid(base, IID_IDWRITE_FACTORY)
+        assert call_exp(mut st, "DWriteCreateFactory", Win64Args.from_host_call(DWRITE_FACTORY_TYPE_SHARED.to_u64(), base, base + 16, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let fac = guest_rd_u64(base + 16) ?? 0
+        assert fac != 0
+
+        // Invalid factory type rejected.
+        assert call_exp(mut st, "DWriteCreateFactory", Win64Args.from_host_call(9, base, base + 24, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.E_INVALIDARG)
+
+        // Honest E_NOTIMPL methods on IDWriteFactory.
+        assert call_vtbl(mut st, fac, 4, Win64Args.from_host_call(fac, 0, 0, 0, rsp)).rax == hr_to_rax(win32_abi_core.E_NOTIMPL)
+        assert call_vtbl(mut st, fac, 7, Win64Args.from_host_call(fac, 0, 0, 0, 0)).rax == hr_to_rax(win32_abi_core.E_NOTIMPL)
+        assert call_vtbl(mut st, fac, 10, Win64Args.from_host_call(fac, 0, 0, 0, 0)).rax == hr_to_rax(win32_abi_core.E_NOTIMPL)
+        assert call_vtbl(mut st, fac, 16, Win64Args.from_host_call(fac, 0, 0, 0, 0)).rax == hr_to_rax(win32_abi_core.E_NOTIMPL)
+        assert call_vtbl(mut st, fac, 17, Win64Args.from_host_call(fac, 0, 0, 0, 0)).rax == hr_to_rax(win32_abi_core.E_NOTIMPL)
+        assert call_vtbl(mut st, fac, 20, Win64Args.from_host_call(fac, 0, 0, 0, 0)).rax == hr_to_rax(win32_abi_core.E_NOTIMPL)
+        assert call_vtbl(mut st, fac, 22, Win64Args.from_host_call(fac, 0, 0, 0, rsp)).rax == hr_to_rax(win32_abi_core.E_NOTIMPL)
+
+        // System font collection -> 1 family "Sans" with Regular (400) & Bold (700).
+        assert call_vtbl(mut st, fac, 3, Win64Args.from_host_call(fac, base + 32, 0, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let coll = guest_rd_u64(base + 32) ?? 0
+        assert call_vtbl(mut st, coll, 3, Win64Args.from_host_call(coll, 0, 0, 0, 0)).rax == 1
+
+        write_wstr(base + 65, "sans") // unaligned +1, case-insensitive
+        assert call_vtbl(mut st, coll, 5, Win64Args.from_host_call(coll, base + 65, base + 96, base + 100, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert (guest_rd_u32(base + 96) ?? 99) == 0
+        assert (guest_rd_u32(base + 100) ?? 0) == 1
+
+        write_wstr(base + 112, "NonExistent")
+        assert call_vtbl(mut st, coll, 5, Win64Args.from_host_call(coll, base + 112, base + 96, base + 100, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert (guest_rd_u32(base + 100) ?? 1) == 0
+
+        assert call_vtbl(mut st, coll, 4, Win64Args.from_host_call(coll, 0, base + 160, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let fam = guest_rd_u64(base + 160) ?? 0
+        assert call_vtbl(mut st, fam, 4, Win64Args.from_host_call(fam, 0, 0, 0, 0)).rax == 2
+
+        // GetFamilyNames -> IDWriteLocalizedStrings.
+        assert call_vtbl(mut st, fam, 6, Win64Args.from_host_call(fam, base + 168, 0, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let names = guest_rd_u64(base + 168) ?? 0
+        assert call_vtbl(mut st, names, 3, Win64Args.from_host_call(names, 0, 0, 0, 0)).rax == 1
+        assert call_vtbl(mut st, names, 7, Win64Args.from_host_call(names, 0, base + 176, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert (guest_rd_u32(base + 176) ?? 0) == 4
+        assert call_vtbl(mut st, names, 8, Win64Args.from_host_call(names, 0, base + 184, 4, 0)).rax
+            == hr_to_rax(E_NOT_SUFFICIENT_BUFFER)
+        assert call_vtbl(mut st, names, 8, Win64Args.from_host_call(names, 0, base + 185, 5, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert read_wstr(base + 185) == "Sans"
+
+        // GetFirstMatchingFont (bold vs regular).
+        write_stack_arg(rsp, 0, base + 208)
+        assert call_vtbl(mut st, fam, 7, Win64Args.from_host_call(fam, 700, 5, 0, rsp)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let bold_font = guest_rd_u64(base + 208) ?? 0
+        assert call_vtbl(mut st, bold_font, 4, Win64Args.from_host_call(bold_font, 0, 0, 0, 0)).rax == 700
+
+        // CreateTextFormat (9 args: 5 on stack).
+        write_wstr(base + 256, "Sans")
+        write_wstr(base + 280, "en-US")
+        write_stack_arg(rsp, 0, DWRITE_FONT_STYLE_NORMAL.to_u64())
+        write_stack_arg(rsp, 1, DWRITE_FONT_STRETCH_NORMAL.to_u64())
+        write_stack_arg(rsp, 2, std.f32.to_bits(10.0).to_u64()) // fontSize = 10 -> char_adv = 6, line_h = 12
+        write_stack_arg(rsp, 3, base + 280)
+        write_stack_arg(rsp, 4, base + 304)
+        assert call_vtbl(mut st, fac, 15, Win64Args.from_host_call(fac, base + 256, coll, 400, rsp)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let fmt = guest_rd_u64(base + 304) ?? 0
+
+        assert call_vtbl(mut st, fmt, 3, Win64Args.from_host_call(fmt, DWRITE_TEXT_ALIGNMENT_CENTER.to_u64(), 0, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert call_vtbl(mut st, fmt, 11, Win64Args.from_host_call(fmt, 0, 0, 0, 0)).rax == 2
+        assert call_vtbl(mut st, fmt, 10, Win64Args.from_regs_xmm(
+            fmt, DWRITE_LINE_SPACING_METHOD_UNIFORM.to_u64(), 0, 0, 0,
+            0, 0, std.f32.to_bits(15.0).to_u64(), std.f32.to_bits(12.0).to_u64(),
+        )).rax == hr_to_rax(win32_abi_core.S_OK)
+        assert call_vtbl(mut st, fmt, 18, Win64Args.from_host_call(fmt, base + 312, base + 316, base + 320, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert approx(guest_rd_f32(base + 316) ?? 0.0, 15.0, 1.0e-5)
+
+        // CreateTextLayout: "hello world\nend" (15 UTF-16 units) with maxWidth = 40 (fits "hello" = 30, wraps "world" = 30, newline -> "end" = 18).
+        write_wstr(base + 352, "hello world\nend")
+        write_stack_arg(rsp, 0, std.f32.to_bits(40.0).to_u64())
+        write_stack_arg(rsp, 1, std.f32.to_bits(100.0).to_u64())
+        write_stack_arg(rsp, 2, base + 400)
+        assert call_vtbl(mut st, fac, 18, Win64Args.from_host_call(fac, base + 352, 15, fmt, rsp)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let layout = guest_rd_u64(base + 400) ?? 0
+
+        let metrics_va = base + 417 // unaligned +1
+        assert call_vtbl(mut st, layout, 60, Win64Args.from_host_call(layout, metrics_va, 0, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert approx(guest_rd_f32(metrics_va) ?? -1.0, 5.0, 1.0e-4) // centered: (40 - 30) / 2
+        assert approx(guest_rd_f32(metrics_va + 8) ?? 0.0, 30.0, 1.0e-4)
+        assert approx(guest_rd_f32(metrics_va + 16) ?? 0.0, 45.0, 1.0e-4) // 3 lines * 15 uniform
+        assert (guest_rd_u32(metrics_va + 32) ?? 0) == 3
+
+        // Widen maxWidth to 100 -> "hello world" fits on 1 line -> 2 lines total.
+        assert call_vtbl(mut st, layout, 28, Win64Args.from_regs_xmm(
+            layout, 0, 0, 0, 0, 0, std.f32.to_bits(100.0).to_u64(), 0, 0,
+        )).rax == hr_to_rax(win32_abi_core.S_OK)
+        let mw_r = call_vtbl(mut st, layout, 42, Win64Args.from_host_call(layout, 0, 0, 0, 0))
+        assert mw_r.returns_xmm0 && approx(std.f32.from_bits(mw_r.xmm0.to_u32()), 100.0, 1.0e-5)
+        assert call_vtbl(mut st, layout, 60, Win64Args.from_host_call(layout, metrics_va, 0, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert (guest_rd_u32(metrics_va + 32) ?? 0) == 2
+        assert approx(guest_rd_f32(metrics_va + 8) ?? 0.0, 66.0, 1.0e-4) // 11 * 6
+    }
+}
+
+test "WIC pixel converter handles all 64 pairs, chained conversion, and BMP/non-BMP decoding" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let (base, len) = alloc_scratch(2)
+        defer free_scratch(base, len)
+        let rsp = base + 3072
+
+        assert (try std.sys.Fs.make_dir_all("/drive_c")).is_ok()
+        let bmp_bottom = build_2x2_bmp24(false)
+        let bmp_top = build_2x2_bmp24(true)
+        assert (try std.sys.Fs.write("/drive_c/test2x2.bmp", bmp_bottom)).is_ok()
+        let png_sig: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+        assert (try std.sys.Fs.write("/drive_c/fake.png", png_sig)).is_ok()
+
+        let .Ok(vfs) = (try win32_rt_base.Vfs.new(win32_rt_base.VfsConfig.new("/drive_c", "C:\\", .None))) else {
+            assert false
+            return
+        }
+        let st = D2dState.with_vfs(move vfs)
+        defer st.destroy()
+
+        let fac = create_wic_factory(mut st, base)
+
+        // All 64 pixel-format pairs report CanConvert == TRUE.
+        let fmts: [port_bytes.Guid; 8] = [
+            GUID_WIC_PIXEL_FORMAT_32BPP_BGRA,
+            GUID_WIC_PIXEL_FORMAT_32BPP_RGBA,
+            GUID_WIC_PIXEL_FORMAT_32BPP_PBGRA,
+            GUID_WIC_PIXEL_FORMAT_32BPP_BGR,
+            GUID_WIC_PIXEL_FORMAT_24BPP_BGR,
+            GUID_WIC_PIXEL_FORMAT_24BPP_RGB,
+            GUID_WIC_PIXEL_FORMAT_8BPP_GRAY,
+            GUID_WIC_PIXEL_FORMAT_8BPP_ALPHA,
+        ]
+        assert call_vtbl(mut st, fac, 10, Win64Args.from_host_call(fac, base + 64, 0, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let probe_conv = guest_rd_u64(base + 64) ?? 0
+        for i in 0u64..8u64 {
+            write_guid(base + 80, fmts[i])
+            for j in 0u64..8u64 {
+                write_guid(base + 96, fmts[j])
+                assert call_vtbl(mut st, probe_conv, 9, Win64Args.from_host_call(probe_conv, base + 80, base + 96, base + 112, 0)).rax
+                    == hr_to_rax(win32_abi_core.S_OK)
+                assert (guest_rd_u32(base + 112) ?? 0) == 1
+            }
+        }
+        // Unknown format reports FALSE.
+        write_guid(base + 96, port_bytes.Guid.nil())
+        assert call_vtbl(mut st, probe_conv, 9, Win64Args.from_host_call(probe_conv, base + 80, base + 96, base + 112, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert (guest_rd_u32(base + 112) ?? 1) == 0
+
+        // Chain: 24bppRGB -> 32bppBGRA -> 32bppPBGRA -> 8bppGray.
+        let src_rgb_va = base + 129 // unaligned +1
+        assert guest_wr_bytes(src_rgb_va, [100u8, 150u8, 200u8])
+        write_guid(base + 144, GUID_WIC_PIXEL_FORMAT_24BPP_RGB)
+        write_stack_arg(rsp, 0, 3)
+        write_stack_arg(rsp, 1, 3)
+        write_stack_arg(rsp, 2, src_rgb_va)
+        write_stack_arg(rsp, 3, base + 160)
+        assert call_vtbl(mut st, fac, 20, Win64Args.from_host_call(fac, 1, 1, base + 144, rsp)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let bmp_rgb = guest_rd_u64(base + 160) ?? 0
+
+        write_guid(base + 176, GUID_WIC_PIXEL_FORMAT_32BPP_BGRA)
+        assert call_exp(mut st, "WICConvertBitmapSource", Win64Args.from_host_call(base + 176, bmp_rgb, base + 192, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let c_bgra = guest_rd_u64(base + 192) ?? 0
+
+        write_stack_arg(rsp, 0, base + 201)
+        assert call_vtbl(mut st, c_bgra, 7, Win64Args.from_host_call(c_bgra, 0, 4, 4, rsp)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let .Some(bgra) = guest_rd_bytes(base + 201, 4) else { assert false; return }
+        assert bgra[0] == 200 && bgra[1] == 150 && bgra[2] == 100 && bgra[3] == 255
+
+        write_guid(base + 176, GUID_WIC_PIXEL_FORMAT_32BPP_PBGRA)
+        assert call_exp(mut st, "WICConvertBitmapSource", Win64Args.from_host_call(base + 176, c_bgra, base + 208, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let c_pbgra = guest_rd_u64(base + 208) ?? 0
+
+        write_guid(base + 176, GUID_WIC_PIXEL_FORMAT_8BPP_GRAY)
+        assert call_exp(mut st, "WICConvertBitmapSource", Win64Args.from_host_call(base + 176, c_pbgra, base + 216, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let c_gray = guest_rd_u64(base + 216) ?? 0
+
+        write_stack_arg(rsp, 0, base + 225)
+        assert call_vtbl(mut st, c_gray, 7, Win64Args.from_host_call(c_gray, 0, 1, 1, rsp)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let .Some(gray) = guest_rd_bytes(base + 225, 1) else { assert false; return }
+        // (77*100 + 150*150 + 29*200 + 128) >> 8 = 36128 >> 8 = 141.
+        assert gray[0] == 141
+
+        // Premultiply/unpremultiply check (200, 100, 50, 128) -> PBGRA -> RGBA.
+        let pm_in: [u8; 4] = [200u8, 100u8, 50u8, 128u8]
+        let pm_mid = Vec.zeroed_u8(4)
+        assert convert_pixels(.Rgba32, pm_in, .Pbgra32, mut pm_mid.view_of_mut(), 1)
+        assert pm_mid[2] == 100 && pm_mid[1] == 50 && pm_mid[0] == 25 && pm_mid[3] == 128
+        let pm_back = Vec.zeroed_u8(4)
+        assert convert_pixels(.Pbgra32, pm_mid.view_of(), .Rgba32, mut pm_back.view_of_mut(), 1)
+        assert pm_back[0] == 199 && pm_back[1] == 100 && pm_back[2] == 50 && pm_back[3] == 128
+
+        // Same-format WICConvertBitmapSource returns identical pointer with AddRef.
+        write_guid(base + 176, GUID_WIC_PIXEL_FORMAT_24BPP_RGB)
+        assert call_exp(mut st, "WICConvertBitmapSource", Win64Args.from_host_call(base + 176, bmp_rgb, base + 232, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert (guest_rd_u64(base + 232) ?? 0) == bmp_rgb
+
+        // Decode bottom-up 2x2 BMP from MemFs/Vfs via CreateDecoderFromFilename (unaligned +1 path).
+        write_wstr(base + 257, "C:\\TEST2X2.BMP")
+        write_stack_arg(rsp, 0, 0)
+        write_stack_arg(rsp, 1, base + 320)
+        assert call_vtbl(mut st, fac, 3, Win64Args.from_host_call(fac, base + 257, 0, GENERIC_READ.to_u64(), rsp)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let dec = guest_rd_u64(base + 320) ?? 0
+        assert call_vtbl(mut st, dec, 12, Win64Args.from_host_call(dec, base + 328, 0, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert (guest_rd_u32(base + 328) ?? 0) == 1
+        assert call_vtbl(mut st, dec, 13, Win64Args.from_host_call(dec, 0, base + 336, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let frame = guest_rd_u64(base + 336) ?? 0
+        write_stack_arg(rsp, 0, base + 353)
+        assert call_vtbl(mut st, frame, 7, Win64Args.from_host_call(frame, 0, 6, 12, rsp)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let .Some(bpx) = guest_rd_bytes(base + 353, 12) else { assert false; return }
+        // Row 0: red (BGR 0,0,255), green (BGR 0,255,0). Row 1: blue (BGR 255,0,0), white (255,255,255).
+        assert bpx[0] == 0 && bpx[1] == 0 && bpx[2] == 255
+        assert bpx[3] == 0 && bpx[4] == 255 && bpx[5] == 0
+        assert bpx[6] == 255 && bpx[7] == 0 && bpx[8] == 0
+        assert bpx[9] == 255 && bpx[10] == 255 && bpx[11] == 255
+
+        // Decode top-down 2x2 BMP from IWICStream::InitializeFromMemory.
+        assert guest_wr_bytes(base + 513, bmp_top.view_of())
+        assert call_vtbl(mut st, fac, 14, Win64Args.from_host_call(fac, base + 600, 0, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let stm = guest_rd_u64(base + 600) ?? 0
+        assert call_vtbl(mut st, stm, 16, Win64Args.from_host_call(stm, base + 513, bmp_top.len(), 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        write_stack_arg(rsp, 0, base + 608)
+        assert call_vtbl(mut st, fac, 4, Win64Args.from_host_call(fac, stm, 0, 0, rsp)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let dec_top = guest_rd_u64(base + 608) ?? 0
+        assert call_vtbl(mut st, dec_top, 13, Win64Args.from_host_call(dec_top, 0, base + 616, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let frame_top = guest_rd_u64(base + 616) ?? 0
+        write_stack_arg(rsp, 0, base + 625)
+        assert call_vtbl(mut st, frame_top, 7, Win64Args.from_host_call(frame_top, 0, 6, 12, rsp)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let .Some(tpx) = guest_rd_bytes(base + 625, 12) else { assert false; return }
+        assert tpx == bpx
+
+        // Non-BMP (PNG) returns honest WINCODEC_ERR_COMPONENTNOTFOUND.
+        write_wstr(base + 700, "C:\\fake.png")
+        write_stack_arg(rsp, 0, 0)
+        write_stack_arg(rsp, 1, base + 744)
+        assert call_vtbl(mut st, fac, 3, Win64Args.from_host_call(fac, base + 700, 0, GENERIC_READ.to_u64(), rsp)).rax
+            == hr_to_rax(WINCODEC_ERR_COMPONENTNOTFOUND)
+
+        // Malformed BMPs (truncated, i32.MIN height).
+        let trunc = bmp_bottom.clone()
+        trunc.truncate(60)
+        assert decode_bmp(trunc.view_of()) is .Err(e1) && e1 == WINCODEC_ERR_BADIMAGE
+        let min_h = bmp_bottom.clone()
+        let _ = (try port_bytes.write_u32_le(mut min_h.view_of_mut(), 22, 0x8000_0000u32)).is_ok()
+        assert decode_bmp(min_h.view_of()) is .Err(e2) && e2 == WINCODEC_ERR_BADHEADER
+
+        // Metadata short-name & schema mapping exports + section stubs.
+        write_guid(base + 800, GUID_METADATA_FORMAT_EXIF)
+        assert call_exp(mut st, "WICMapGuidToShortName", Win64Args.from_host_call(base + 800, 0, 0, base + 816, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert (guest_rd_u32(base + 816) ?? 0) == 5
+        assert call_exp(mut st, "WICMapGuidToShortName", Win64Args.from_host_call(base + 800, 5, base + 820, base + 816, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert read_wstr(base + 820) == "exif"
+        assert call_exp(mut st, "WICMapShortNameToGuid", Win64Args.from_host_call(base + 820, base + 840, 0, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert guest_rd_guid(base + 840) == .Some(GUID_METADATA_FORMAT_EXIF)
+
+        write_guid(base + 864, GUID_METADATA_FORMAT_XMP)
+        write_wstr(base + 880, "http://purl.org/dc/elements/1.1/")
+        write_stack_arg(rsp, 0, base + 960)
+        assert call_exp(mut st, "WICMapSchemaToName", Win64Args.from_host_call(base + 864, base + 880, 16, base + 968, rsp)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert read_wstr(base + 968) == "dc"
+        assert call_exp(mut st, "WICCreateBitmapFromSection", Win64Args.from_host_call(0, 0, 0, 0, rsp)).rax
+            == hr_to_rax(win32_abi_core.E_NOTIMPL)
+        assert call_exp(mut st, "WICCreateBitmapFromSectionEx", Win64Args.from_host_call(0, 0, 0, 0, rsp)).rax
+            == hr_to_rax(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+test "IWICBitmap lock write-back, GuestHeap cleanup, and retired-VA quarantine" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let (base, len) = alloc_scratch(1)
+        defer free_scratch(base, len)
+        let rsp = base + 3072
+        let st = D2dState.new()
+        defer st.destroy()
+
+        let fac = create_wic_factory(mut st, base)
+        write_guid(base + 64, GUID_WIC_PIXEL_FORMAT_32BPP_RGBA)
+        write_stack_arg(rsp, 0, WIC_BITMAP_CACHE_ON_LOAD.to_u64())
+        write_stack_arg(rsp, 1, base + 80)
+        assert call_vtbl(mut st, fac, 17, Win64Args.from_host_call(fac, 2, 2, base + 64, rsp)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let bmp = guest_rd_u64(base + 80) ?? 0
+
+        // Lock sub-rect (1, 0, 1, 2) for write.
+        let rect_va = base + 97 // unaligned +1
+        let _ = guest_wr_i32(rect_va, 1)
+        let _ = guest_wr_i32(rect_va + 4, 0)
+        let _ = guest_wr_i32(rect_va + 8, 1)
+        let _ = guest_wr_i32(rect_va + 12, 2)
+        assert call_vtbl(mut st, bmp, 8, Win64Args.from_host_call(bmp, rect_va, (WIC_BITMAP_LOCK_READ | WIC_BITMAP_LOCK_WRITE).to_u64(), base + 120, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let lock = guest_rd_u64(base + 120) ?? 0
+        assert st.heap_live_blocks() == 1
+
+        // Second overlapping lock fails with WINCODEC_ERR_ALREADYLOCKED.
+        assert call_vtbl(mut st, bmp, 8, Win64Args.from_host_call(bmp, 0, WIC_BITMAP_LOCK_READ.to_u64(), base + 128, 0)).rax
+            == hr_to_rax(WINCODEC_ERR_ALREADYLOCKED)
+
+        assert call_vtbl(mut st, lock, 3, Win64Args.from_host_call(lock, base + 136, base + 140, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert (guest_rd_u32(base + 136) ?? 0) == 1 && (guest_rd_u32(base + 140) ?? 0) == 2
+        assert call_vtbl(mut st, lock, 4, Win64Args.from_host_call(lock, base + 144, 0, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert (guest_rd_u32(base + 144) ?? 0) == 4
+        assert call_vtbl(mut st, lock, 5, Win64Args.from_host_call(lock, base + 148, base + 152, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert (guest_rd_u32(base + 148) ?? 0) == 8
+        let ptr = guest_rd_u64(base + 152) ?? 0
+        assert ptr != 0
+        assert guest_wr_bytes(ptr, [11u8, 22u8, 33u8, 255u8, 44u8, 55u8, 66u8, 255u8])
+
+        // Release lock -> writes back to bitmap and frees GuestHeap allocation.
+        assert call_vtbl(mut st, lock, 2, Win64Args.from_host_call(lock, 0, 0, 0, 0)).rax == 0
+        assert st.heap_live_blocks() == 0
+        assert st.quarantined_va_count() >= 1
+        // Header of retired lock is zeroed and rejected by resolve_handle.
+        assert port_guest_mem.GuestMemSys.rd_u64(lock) == 0
+        assert port_guest_mem.GuestMemSys.rd_u64(lock + 8) == 0
+        assert st.resolve_handle(lock).is_none()
+
+        // Read back full 2x2 bitmap and verify only column x=1 changed.
+        write_stack_arg(rsp, 0, base + 200)
+        assert call_vtbl(mut st, bmp, 7, Win64Args.from_host_call(bmp, 0, 8, 16, rsp)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let .Some(out) = guest_rd_bytes(base + 200, 16) else { assert false; return }
+        assert out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0
+        assert out[4] == 11 && out[5] == 22 && out[6] == 33 && out[7] == 255
+        assert out[8] == 0 && out[9] == 0 && out[10] == 0 && out[11] == 0
+        assert out[12] == 44 && out[13] == 55 && out[14] == 66 && out[15] == 255
+
+        // Two concurrent read locks succeed; new COM object VA does not alias retired lock.
+        assert call_vtbl(mut st, bmp, 8, Win64Args.from_host_call(bmp, 0, WIC_BITMAP_LOCK_READ.to_u64(), base + 160, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let r1 = guest_rd_u64(base + 160) ?? 0
+        assert r1 != lock
+        assert call_vtbl(mut st, bmp, 8, Win64Args.from_host_call(bmp, 0, WIC_BITMAP_LOCK_READ.to_u64(), base + 168, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let r2 = guest_rd_u64(base + 168) ?? 0
+        let _ = call_vtbl(mut st, r1, 2, Win64Args.from_host_call(r1, 0, 0, 0, 0))
+        let _ = call_vtbl(mut st, r2, 2, Win64Args.from_host_call(r2, 0, 0, 0, 0))
+        let _ = call_vtbl(mut st, bmp, 2, Win64Args.from_host_call(bmp, 0, 0, 0, 0))
+        let _ = call_vtbl(mut st, fac, 2, Win64Args.from_host_call(fac, 0, 0, 0, 0))
+        assert st.live_object_count() == 0
+        assert st.heap_live_blocks() == 0
+    }
+}
+
+priv fn assert_vtable_slots(st: D2dState, kind: ComKind, expected_slots: u64) needs { port_guest_mem.GuestMemSys } {
+    assert kind.vtable_len() == expected_slots
+    let vtbl = st.vtables.for_kind(kind)
+    assert vtbl != 0
+    for s in 0u64..expected_slots {
+        assert port_guest_mem.GuestMemSys.rd_u64(vtbl + s * 8) == com_slot_va(kind, s)
+    }
+}
+
+test "all 18 COM vtables, QueryInterface, IWICStream IStream ops, and PBGRA rendering match spec" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let (base, len) = alloc_scratch(2)
+        defer free_scratch(base, len)
+        let rsp = base + 3072
+
+        // Fail-closed filename load when no Vfs is attached.
+        let st_novfs = D2dState.new()
+        let f_novfs = create_wic_factory(mut st_novfs, base)
+        write_wstr(base + 64, "C:\\missing.bmp")
+        write_stack_arg(rsp, 0, 0)
+        write_stack_arg(rsp, 1, base + 120)
+        assert call_vtbl(mut st_novfs, f_novfs, 3, Win64Args.from_host_call(f_novfs, base + 64, 0, GENERIC_READ.to_u64(), rsp)).rax
+            == hr_to_rax(win32_abi_core.hresult_from_win32(win32_abi_core.ERROR_PATH_NOT_FOUND))
+        st_novfs.destroy()
+
+        assert (try std.sys.Fs.make_dir_all("/drive_c")).is_ok()
+        assert (try std.sys.Fs.write("/drive_c/blob.bin", [1u8, 2u8, 3u8, 4u8, 5u8])).is_ok()
+        let .Ok(vfs) = (try win32_rt_base.Vfs.new(win32_rt_base.VfsConfig.new("/drive_c", "C:\\", .None))) else {
+            assert false
+            return
+        }
+        let st = D2dState.with_vfs(move vfs)
+        defer st.destroy()
+
+        // Force vtable init via D2D1 factory and verify QI + all 18 vtable thunk layouts.
+        write_guid(base, IID_ID2D1_FACTORY)
+        assert call_exp(mut st, "D2D1CreateFactory", Win64Args.from_host_call(1, base, 0, base + 16, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let d2d_fac = guest_rd_u64(base + 16) ?? 0
+
+        assert_vtable_slots(st, .D2dFactory, 27)
+        assert_vtable_slots(st, .D2dRenderTarget, 57)
+        assert_vtable_slots(st, .D2dSolidColorBrush, 10)
+        assert_vtable_slots(st, .DWriteFactory, 24)
+        assert_vtable_slots(st, .DWriteFontCollection, 7)
+        assert_vtable_slots(st, .DWriteFontFamily, 9)
+        assert_vtable_slots(st, .DWriteFont, 14)
+        assert_vtable_slots(st, .DWriteLocalizedStrings, 9)
+        assert_vtable_slots(st, .DWriteTextFormat, 28)
+        assert_vtable_slots(st, .DWriteTextLayout, 67)
+        assert_vtable_slots(st, .WicImagingFactory, 28)
+        assert_vtable_slots(st, .WicBitmap, 11)
+        assert_vtable_slots(st, .WicBitmapLock, 7)
+        assert_vtable_slots(st, .WicFormatConverter, 10)
+        assert_vtable_slots(st, .WicBitmapDecoder, 14)
+        assert_vtable_slots(st, .WicBitmapFrameDecode, 11)
+        assert_vtable_slots(st, .WicStream, 18)
+        assert_vtable_slots(st, .WicClassFactory, 5)
+
+        // QI ID2D1Factory -> ID2D1Factory1 succeeds; unknown IID returns E_NOINTERFACE and zeroes out-ptr.
+        write_guid(base + 32, IID_ID2D1_FACTORY1)
+        assert call_vtbl(mut st, d2d_fac, 0, Win64Args.from_host_call(d2d_fac, base + 32, base + 48, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert (guest_rd_u64(base + 48) ?? 0) == d2d_fac
+        write_guid(base + 32, IID_IWIC_IMAGING_FACTORY)
+        assert call_vtbl(mut st, d2d_fac, 0, Win64Args.from_host_call(d2d_fac, base + 32, base + 48, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.E_NOINTERFACE)
+        assert (guest_rd_u64(base + 48) ?? 1) == 0
+
+        // DllGetClassObject rejects unknown CLSID and aggregation.
+        write_guid(base + 32, port_bytes.Guid.nil())
+        write_guid(base + 48, IID_ICLASS_FACTORY)
+        assert call_exp(mut st, "DllGetClassObject", Win64Args.from_host_call(base + 32, base + 48, base + 64, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.CLASS_E_CLASSNOTAVAILABLE)
+        write_guid(base + 32, CLSID_WIC_IMAGING_FACTORY)
+        assert call_exp(mut st, "DllGetClassObject", Win64Args.from_host_call(base + 32, base + 48, base + 64, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let cf = guest_rd_u64(base + 64) ?? 0
+        write_guid(base + 48, IID_IWIC_IMAGING_FACTORY)
+        assert call_vtbl(mut st, cf, 3, Win64Args.from_host_call(cf, d2d_fac, base + 48, base + 72, 0)).rax
+            == hr_to_rax(win32_abi_core.CLASS_E_NOAGGREGATION)
+        let _ = call_vtbl(mut st, cf, 2, Win64Args.from_host_call(cf, 0, 0, 0, 0))
+
+        // IWICStream::InitializeFromFilename + Stat + Seek + Read.
+        let wic_fac = create_wic_factory(mut st, base + 128)
+        assert call_vtbl(mut st, wic_fac, 14, Win64Args.from_host_call(wic_fac, base + 200, 0, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let stm = guest_rd_u64(base + 200) ?? 0
+        write_wstr(base + 220, "C:\\blob.bin")
+        assert call_vtbl(mut st, stm, 15, Win64Args.from_host_call(stm, base + 220, GENERIC_READ.to_u64(), 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert call_vtbl(mut st, stm, 12, Win64Args.from_host_call(stm, base + 300, 0, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert (guest_rd_u32(base + 308) ?? 0) == STGTY_STREAM
+        assert (guest_rd_u64(base + 316) ?? 0) == 5
+        assert call_vtbl(mut st, stm, 5, Win64Args.from_host_call(stm, 2, STREAM_SEEK_SET.to_u64(), base + 400, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert (guest_rd_u64(base + 400) ?? 0) == 2
+        assert call_vtbl(mut st, stm, 3, Win64Args.from_host_call(stm, base + 409, 10, base + 424, 0)).rax
+            == hr_to_rax(win32_abi_core.S_FALSE)
+        assert (guest_rd_u32(base + 424) ?? 0) == 3
+        let .Some(tail) = guest_rd_bytes(base + 409, 3) else { assert false; return }
+        assert tail[0] == 3 && tail[1] == 4 && tail[2] == 5
+
+        // IWICBitmap SetResolution/GetResolution (f64 in xmm1/xmm2) + PBGRA premultiplied Clear.
+        write_guid(base + 500, GUID_WIC_PIXEL_FORMAT_32BPP_PBGRA)
+        write_stack_arg(rsp, 0, WIC_BITMAP_CACHE_ON_LOAD.to_u64())
+        write_stack_arg(rsp, 1, base + 520)
+        assert call_vtbl(mut st, wic_fac, 17, Win64Args.from_host_call(wic_fac, 1, 1, base + 500, rsp)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let pbmp = guest_rd_u64(base + 520) ?? 0
+        assert call_vtbl(mut st, pbmp, 10, Win64Args.from_regs_xmm(
+            pbmp, 0, 0, 0, 0, 0, std.f64.to_bits(144.5), std.f64.to_bits(150.25), 0,
+        )).rax == hr_to_rax(win32_abi_core.S_OK)
+        assert call_vtbl(mut st, pbmp, 5, Win64Args.from_host_call(pbmp, base + 528, base + 536, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        assert std.f64.from_bits(guest_rd_u64(base + 528) ?? 0) == 144.5
+        assert std.f64.from_bits(guest_rd_u64(base + 536) ?? 0) == 150.25
+
+        port_guest_mem.GuestMemSys.zero(base + 560, 28)
+        assert call_vtbl(mut st, d2d_fac, 13, Win64Args.from_host_call(d2d_fac, pbmp, base + 560, base + 600, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let prt = guest_rd_u64(base + 600) ?? 0
+        let _ = call_vtbl(mut st, prt, 48, Win64Args.from_host_call(prt, 0, 0, 0, 0))
+        assert guest_wr_color(base + 608, D2dColorF { r: 1.0, g: 0.0, b: 0.0, a: 0.5 })
+        let _ = call_vtbl(mut st, prt, 47, Win64Args.from_host_call(prt, base + 608, 0, 0, 0))
+        assert call_vtbl(mut st, prt, 49, Win64Args.from_host_call(prt, 0, 0, 0, 0)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        write_stack_arg(rsp, 0, base + 640)
+        assert call_vtbl(mut st, pbmp, 7, Win64Args.from_host_call(pbmp, 0, 4, 4, rsp)).rax
+            == hr_to_rax(win32_abi_core.S_OK)
+        let .Some(pp) = guest_rd_bytes(base + 640, 4) else { assert false; return }
+        // PBGRA: B=0, G=0, R=128 (premultiplied 1.0*0.5*255), A=128.
+        assert pp[0] == 0 && pp[1] == 0 && pp[2] == 128 && pp[3] == 128
+    }
+}

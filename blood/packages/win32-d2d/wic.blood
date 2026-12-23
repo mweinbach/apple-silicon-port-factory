@@ -1,0 +1,1690 @@
+/// Clean-room Windows Imaging Component (`windowscodecs.dll`) exports, 64-pair
+/// pixel-format converter, overflow-checked uncompressed 24/32-bit BMP decoder,
+/// and core COM interfaces:
+/// `IWICImagingFactory` (28 slots), `IWICBitmap` (11 slots),
+/// `IWICBitmapLock` (7 slots), `IWICFormatConverter` (10 slots),
+/// `IWICBitmapDecoder` (14 slots), `IWICBitmapFrameDecode` (11 slots),
+/// `IWICStream` (18 slots), and `IClassFactory` (5 slots).
+///
+/// Unsupported container formats (PNG, JPEG, TIFF, GIF, WEBP, etc.) return
+/// honest `WINCODEC_ERR_COMPONENTNOTFOUND`. Filename-based loading resolves
+/// Windows paths strictly through `D2dState.vfs` and `std.sys.Fs` (fail-closed
+/// when no `Vfs` is configured).
+namespace win32_d2d
+
+priv const BMP_FILE_HEADER_SIZE: u64 = 14
+priv const BMP_INFO_HEADER_MIN_SIZE: u64 = 40
+priv const BMP_V4_HEADER_SIZE: u64 = 108
+priv const BMP_V4_ALPHA_MASK_OFF: u64 = 14 + 52
+priv const BI_RGB: u32 = 0
+priv const METERS_PER_INCH: f64 = 0.0254
+priv const MAX_CONVERTER_CHAIN_DEPTH: u64 = 32
+
+// ---------------------------------------------------------------------------
+// Pixel-format codec & 64-pair converter (via straight RGBA8 intermediate)
+// ---------------------------------------------------------------------------
+
+/// Decode one pixel at `src[off..]` from `fmt` into straight `(r, g, b, a)`.
+priv fn decode_pixel_rgba8(fmt: WicPixelFormat, src: [u8], off: u64) -> (u8, u8, u8, u8) {
+    match fmt {
+        .Bgra32 => (src[off + 2], src[off + 1], src[off], src[off + 3])
+        .Rgba32 => (src[off], src[off + 1], src[off + 2], src[off + 3])
+        .Pbgra32 => {
+            let a = src[off + 3]
+            if a == 0 {
+                (0u8, 0u8, 0u8, 0u8)
+            } else {
+                let au = a.to_u32()
+                let half = au / 2
+                let b = std.num.min((src[off].to_u32() * 255 + half) / au, 255u32).to_u8()
+                let g = std.num.min((src[off + 1].to_u32() * 255 + half) / au, 255u32).to_u8()
+                let r = std.num.min((src[off + 2].to_u32() * 255 + half) / au, 255u32).to_u8()
+                (r, g, b, a)
+            }
+        }
+        .Bgr32 => (src[off + 2], src[off + 1], src[off], 255u8)
+        .Bgr24 => (src[off + 2], src[off + 1], src[off], 255u8)
+        .Rgb24 => (src[off], src[off + 1], src[off + 2], 255u8)
+        .Gray8 => {
+            let y = src[off]
+            (y, y, y, 255u8)
+        }
+        .Alpha8 => (0u8, 0u8, 0u8, src[off])
+    }
+}
+
+/// Encode straight `(r, g, b, a)` into one pixel of `fmt` at `dst[off..]`.
+priv fn encode_pixel_rgba8(
+    fmt: WicPixelFormat,
+    mut dst: [u8],
+    off: u64,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    match fmt {
+        .Bgra32 => {
+            dst[off] = b
+            dst[off + 1] = g
+            dst[off + 2] = r
+            dst[off + 3] = a
+        }
+        .Rgba32 => {
+            dst[off] = r
+            dst[off + 1] = g
+            dst[off + 2] = b
+            dst[off + 3] = a
+        }
+        .Pbgra32 => {
+            let au = a.to_u32()
+            dst[off] = ((b.to_u32() * au + 127) / 255).to_u8()
+            dst[off + 1] = ((g.to_u32() * au + 127) / 255).to_u8()
+            dst[off + 2] = ((r.to_u32() * au + 127) / 255).to_u8()
+            dst[off + 3] = a
+        }
+        .Bgr32 => {
+            dst[off] = b
+            dst[off + 1] = g
+            dst[off + 2] = r
+            dst[off + 3] = 0u8
+        }
+        .Bgr24 => {
+            dst[off] = b
+            dst[off + 1] = g
+            dst[off + 2] = r
+        }
+        .Rgb24 => {
+            dst[off] = r
+            dst[off + 1] = g
+            dst[off + 2] = b
+        }
+        .Gray8 => {
+            // BT.601 fixed-point luma (77 + 150 + 29 = 256; exact on pure grays).
+            let y = ((77 * r.to_u32() + 150 * g.to_u32() + 29 * b.to_u32() + 128) >> 8).to_u8()
+            dst[off] = y
+        }
+        .Alpha8 => {
+            dst[off] = a
+        }
+    }
+}
+
+/// Convert `count` contiguous pixels from `src_fmt` to `dst_fmt`.
+/// Preserves bytes verbatim when `src_fmt == dst_fmt` (no lossy round-trip on
+/// premultiplied `32bppPBGRA`).
+pub fn convert_pixels(
+    src_fmt: WicPixelFormat,
+    src: [u8],
+    dst_fmt: WicPixelFormat,
+    mut dst: [u8],
+    count: u64,
+) -> bool {
+    let sbpp = src_fmt.bytes_per_pixel()
+    let dbpp = dst_fmt.bytes_per_pixel()
+    let .Ok(sneed) = (try port_bytes.checked_mul_u64(count, sbpp)) else { return false }
+    let .Ok(dneed) = (try port_bytes.checked_mul_u64(count, dbpp)) else { return false }
+    if sneed > src.len() || dneed > dst.len() {
+        return false
+    }
+    if src_fmt == dst_fmt {
+        for i in 0u64..sneed {
+            dst[i] = src[i]
+        }
+        return true
+    }
+    for i in 0u64..count {
+        let (r, g, b, a) = decode_pixel_rgba8(src_fmt, src, i * sbpp)
+        encode_pixel_rgba8(dst_fmt, mut dst, i * dbpp, r, g, b, a)
+    }
+    true
+}
+
+priv fn convert_image_buffer(src: WicImageBuffer, dst_fmt: WicPixelFormat) -> Result<WicImageBuffer, i32> {
+    if src.format == dst_fmt {
+        return .Ok(clone_image_buffer(src))
+    }
+    let dbpp = dst_fmt.bytes_per_pixel()
+    let .Ok(dst_stride) = (try port_bytes.checked_mul_u64(src.width.to_u64(), dbpp)) else {
+        return .Err(WINCODEC_ERR_IMAGESIZEOUTOFRANGE)
+    }
+    let .Some(total) = checked_image_len(dst_stride, src.height.to_u64()) else {
+        return .Err(WINCODEC_ERR_IMAGESIZEOUTOFRANGE)
+    }
+    let out = Vec.zeroed_u8(total)
+    let sbpp = src.format.bytes_per_pixel()
+    let src_row_bytes = src.width.to_u64() * sbpp
+    let src_view = src.pixels.view_of()
+    let dst_row = Vec.zeroed_u8(dst_stride)
+    for y in 0u64..src.height.to_u64() {
+        let s_off = y * src.stride.to_u64()
+        let d_off = y * dst_stride
+        if s_off + src_row_bytes > src_view.len() {
+            return .Err(WINCODEC_ERR_INTERNALERROR)
+        }
+        if !convert_pixels(
+            src.format,
+            src_view[s_off..s_off + src_row_bytes],
+            dst_fmt,
+            mut dst_row.view_of_mut(),
+            src.width.to_u64(),
+        ) {
+            return .Err(WINCODEC_ERR_INTERNALERROR)
+        }
+        for k in 0u64..dst_stride {
+            out[d_off + k] = dst_row[k]
+        }
+    }
+    .Ok(WicImageBuffer {
+        width: src.width
+        height: src.height
+        stride: dst_stride.to_u32()
+        format: dst_fmt
+        dpi_x: src.dpi_x
+        dpi_y: src.dpi_y
+        pixels: move out
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Pure BMP decoder (BITMAPFILEHEADER + BITMAPINFOHEADER, 24/32-bit BI_RGB)
+// ---------------------------------------------------------------------------
+
+/// Decode an uncompressed 24-bit or 32-bit BMP image (top-down or bottom-up)
+/// with strict overflow-checked bounds. Non-BMP streams return honest
+/// `WINCODEC_ERR_COMPONENTNOTFOUND`.
+pub fn decode_bmp(data: [u8]) -> Result<WicImageBuffer, i32> {
+    if data.len() < 2 || data[0] != 'B' || data[1] != 'M' {
+        return .Err(WINCODEC_ERR_COMPONENTNOTFOUND)
+    }
+    if data.len() < BMP_FILE_HEADER_SIZE + BMP_INFO_HEADER_MIN_SIZE {
+        return .Err(WINCODEC_ERR_BADHEADER)
+    }
+    let .Ok(bf_off_bits) = (try port_bytes.read_u32_le(data, 10)) else {
+        return .Err(WINCODEC_ERR_BADHEADER)
+    }
+    let .Ok(bi_size) = (try port_bytes.read_u32_le(data, 14)) else {
+        return .Err(WINCODEC_ERR_BADHEADER)
+    }
+    if bi_size.to_u64() < BMP_INFO_HEADER_MIN_SIZE {
+        return .Err(WINCODEC_ERR_BADHEADER)
+    }
+    let .Ok(hdr_end) = (try port_bytes.checked_add_u64(BMP_FILE_HEADER_SIZE, bi_size.to_u64())) else {
+        return .Err(WINCODEC_ERR_BADHEADER)
+    }
+    if hdr_end > data.len() || bf_off_bits.to_u64() < hdr_end {
+        return .Err(WINCODEC_ERR_BADHEADER)
+    }
+    let .Ok(bi_width) = (try port_bytes.read_i32_le(data, 18)) else {
+        return .Err(WINCODEC_ERR_BADHEADER)
+    }
+    let .Ok(bi_height) = (try port_bytes.read_i32_le(data, 22)) else {
+        return .Err(WINCODEC_ERR_BADHEADER)
+    }
+    let .Ok(bi_planes) = (try port_bytes.read_u16_le(data, 26)) else {
+        return .Err(WINCODEC_ERR_BADHEADER)
+    }
+    let .Ok(bi_bit_count) = (try port_bytes.read_u16_le(data, 28)) else {
+        return .Err(WINCODEC_ERR_BADHEADER)
+    }
+    let .Ok(bi_compression) = (try port_bytes.read_u32_le(data, 30)) else {
+        return .Err(WINCODEC_ERR_BADHEADER)
+    }
+    let .Ok(x_ppm) = (try port_bytes.read_i32_le(data, 38)) else {
+        return .Err(WINCODEC_ERR_BADHEADER)
+    }
+    let .Ok(y_ppm) = (try port_bytes.read_i32_le(data, 42)) else {
+        return .Err(WINCODEC_ERR_BADHEADER)
+    }
+
+    if bi_planes != 1 || bi_width <= 0 || bi_height == 0 || bi_height == std.i32.MIN {
+        return .Err(WINCODEC_ERR_BADHEADER)
+    }
+    if bi_compression != BI_RGB {
+        return .Err(WINCODEC_ERR_UNSUPPORTEDOPERATION)
+    }
+    let top_down = bi_height < 0
+    let w_u64 = bi_width.to_i64().to_u64()
+    let h_u64 = if top_down { (0i64 - bi_height.to_i64()).to_u64() } else { bi_height.to_i64().to_u64() }
+    if w_u64 > MAX_IMAGE_DIM.to_u64() || h_u64 > MAX_IMAGE_DIM.to_u64() {
+        return .Err(WINCODEC_ERR_IMAGESIZEOUTOFRANGE)
+    }
+
+    let fmt: WicPixelFormat = if bi_bit_count == 24 {
+        .Bgr24
+    } else if bi_bit_count == 32 {
+        if bi_size.to_u64() >= BMP_V4_HEADER_SIZE {
+            let alpha_mask = (try port_bytes.read_u32_le(data, BMP_V4_ALPHA_MASK_OFF)).ok() ?? 0
+            if alpha_mask == 0xFF00_0000 { .Bgra32 } else { .Bgr32 }
+        } else {
+            .Bgr32
+        }
+    } else {
+        return .Err(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT)
+    }
+
+    let bpp = fmt.bytes_per_pixel()
+    let .Ok(raw_row) = (try port_bytes.checked_mul_u64(w_u64, bpp)) else {
+        return .Err(WINCODEC_ERR_IMAGESIZEOUTOFRANGE)
+    }
+    let .Ok(src_stride) = (try port_bytes.align_up_u64(raw_row, 4)) else {
+        return .Err(WINCODEC_ERR_IMAGESIZEOUTOFRANGE)
+    }
+    let .Ok(src_total) = (try port_bytes.checked_mul_u64(src_stride, h_u64)) else {
+        return .Err(WINCODEC_ERR_IMAGESIZEOUTOFRANGE)
+    }
+    let .Ok(src_end) = (try port_bytes.checked_add_u64(bf_off_bits.to_u64(), src_total)) else {
+        return .Err(WINCODEC_ERR_BADIMAGE)
+    }
+    if src_end > data.len() {
+        return .Err(WINCODEC_ERR_BADIMAGE)
+    }
+    let .Some(dst_total) = checked_image_len(raw_row, h_u64) else {
+        return .Err(WINCODEC_ERR_IMAGESIZEOUTOFRANGE)
+    }
+
+    let pixels = Vec.zeroed_u8(dst_total)
+    let pix_off = bf_off_bits.to_u64()
+    for y in 0u64..h_u64 {
+        let src_y = if top_down { y } else { h_u64 - 1 - y }
+        let s_row = pix_off + src_y * src_stride
+        let d_row = y * raw_row
+        for k in 0u64..raw_row {
+            pixels[d_row + k] = data[s_row + k]
+        }
+    }
+
+    let dpi_x = if x_ppm > 0 { x_ppm.to_f64() * METERS_PER_INCH } else { DEFAULT_DPI_F64 }
+    let dpi_y = if y_ppm > 0 { y_ppm.to_f64() * METERS_PER_INCH } else { DEFAULT_DPI_F64 }
+    .Ok(WicImageBuffer {
+        width: w_u64.to_u32()
+        height: h_u64.to_u32()
+        stride: raw_row.to_u32()
+        format: fmt
+        dpi_x
+        dpi_y
+        pixels: move pixels
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Sandboxed VFS file reader helper (fail-closed when `st.vfs` is `.None`)
+// ---------------------------------------------------------------------------
+
+priv fn map_io_err_to_hr(e: std.sys.IoError) -> i32 {
+    match e.kind {
+        .NotFound => win32_abi_core.hresult_from_win32(win32_abi_core.ERROR_FILE_NOT_FOUND)
+        .Denied | .IsDir => win32_abi_core.E_ACCESSDENIED
+        .NotDir => win32_abi_core.hresult_from_win32(win32_abi_core.ERROR_PATH_NOT_FOUND)
+        _ => WINCODEC_ERR_STREAMREAD
+    }
+}
+
+priv fn read_vfs_file_bounded(
+    st: D2dState,
+    win_path: str,
+) -> Result<Vec<u8>, i32> needs { std.sys.Fs } {
+    let host_path = match st.vfs {
+        .Some(vfs) => match (try vfs.resolve_case_insensitive(win_path)) {
+            .Ok(p) => p
+            .Err(e) => return .Err(win32_abi_core.hresult_from_win32(e.win32_code()))
+        }
+        .None => return .Err(win32_abi_core.hresult_from_win32(win32_abi_core.ERROR_PATH_NOT_FOUND))
+    }
+    if (try std.sys.Fs.lstat(host_path)) is .Ok(info) {
+        if !(info.kind is .File) {
+            return .Err(win32_abi_core.E_ACCESSDENIED)
+        }
+    }
+    match (try std.sys.Fs.read_regular_bounded_nofollow(host_path, MAX_STREAM_BYTES)) {
+        .Ok(b) => .Ok(std.bytes.Bytes.into_vec(move b))
+        .Err(e) => .Err(map_io_err_to_hr(e))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata short-name & schema-name tables
+// ---------------------------------------------------------------------------
+
+priv fn lookup_short_name_for_guid(g: port_bytes.Guid) -> Option<str> {
+    if g == GUID_METADATA_FORMAT_UNKNOWN { return .Some("unknown") }
+    if g == GUID_METADATA_FORMAT_IFD { return .Some("ifd") }
+    if g == GUID_METADATA_FORMAT_SUB_IFD { return .Some("subifd") }
+    if g == GUID_METADATA_FORMAT_EXIF { return .Some("exif") }
+    if g == GUID_METADATA_FORMAT_GPS { return .Some("gps") }
+    if g == GUID_METADATA_FORMAT_INTEROP { return .Some("interop") }
+    if g == GUID_METADATA_FORMAT_XMP { return .Some("xmp") }
+    if g == GUID_METADATA_FORMAT_IPTC { return .Some("iptc") }
+    if g == GUID_METADATA_FORMAT_APP0 { return .Some("app0") }
+    if g == GUID_METADATA_FORMAT_APP1 { return .Some("app1") }
+    if g == GUID_METADATA_FORMAT_APP13 { return .Some("app13") }
+    if g == GUID_METADATA_FORMAT_CHUNK_TEXT { return .Some("tEXt") }
+    if g == GUID_METADATA_FORMAT_CHUNK_SRGB { return .Some("sRGB") }
+    if g == GUID_METADATA_FORMAT_CHUNK_GAMA { return .Some("gAMA") }
+    .None
+}
+
+priv fn lookup_guid_for_short_name(name: str) -> Option<port_bytes.Guid> {
+    if win32_rt_base.ascii_eq_ignore_case(name, "unknown") { return .Some(GUID_METADATA_FORMAT_UNKNOWN) }
+    if win32_rt_base.ascii_eq_ignore_case(name, "ifd") { return .Some(GUID_METADATA_FORMAT_IFD) }
+    if win32_rt_base.ascii_eq_ignore_case(name, "subifd") { return .Some(GUID_METADATA_FORMAT_SUB_IFD) }
+    if win32_rt_base.ascii_eq_ignore_case(name, "exif") { return .Some(GUID_METADATA_FORMAT_EXIF) }
+    if win32_rt_base.ascii_eq_ignore_case(name, "gps") { return .Some(GUID_METADATA_FORMAT_GPS) }
+    if win32_rt_base.ascii_eq_ignore_case(name, "interop") { return .Some(GUID_METADATA_FORMAT_INTEROP) }
+    if win32_rt_base.ascii_eq_ignore_case(name, "xmp") { return .Some(GUID_METADATA_FORMAT_XMP) }
+    if win32_rt_base.ascii_eq_ignore_case(name, "iptc") { return .Some(GUID_METADATA_FORMAT_IPTC) }
+    if win32_rt_base.ascii_eq_ignore_case(name, "app0") { return .Some(GUID_METADATA_FORMAT_APP0) }
+    if win32_rt_base.ascii_eq_ignore_case(name, "app1") { return .Some(GUID_METADATA_FORMAT_APP1) }
+    if win32_rt_base.ascii_eq_ignore_case(name, "app13") { return .Some(GUID_METADATA_FORMAT_APP13) }
+    if win32_rt_base.ascii_eq_ignore_case(name, "tEXt") { return .Some(GUID_METADATA_FORMAT_CHUNK_TEXT) }
+    if win32_rt_base.ascii_eq_ignore_case(name, "sRGB") { return .Some(GUID_METADATA_FORMAT_CHUNK_SRGB) }
+    if win32_rt_base.ascii_eq_ignore_case(name, "gAMA") { return .Some(GUID_METADATA_FORMAT_CHUNK_GAMA) }
+    .None
+}
+
+priv fn lookup_schema_short_name(schema: str) -> Option<str> {
+    if schema == "http://purl.org/dc/elements/1.1/" { return .Some("dc") }
+    if schema == "http://ns.adobe.com/xap/1.0/" { return .Some("xmp") }
+    if schema == "http://ns.adobe.com/exif/1.0/" { return .Some("exif") }
+    if schema == "http://ns.adobe.com/tiff/1.0/" { return .Some("tiff") }
+    if schema == "http://ns.adobe.com/photoshop/1.0/" { return .Some("photoshop") }
+    if schema == "http://ns.microsoft.com/photo/1.0/" { return .Some("MicrosoftPhoto") }
+    .None
+}
+
+priv fn write_wic_counted_wstr(
+    cch_name: u32,
+    wz_name_va: u64,
+    pcch_actual_va: u64,
+    text: str,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let req = win32_rt_base.utf16_code_unit_len(text) + 1
+    if pcch_actual_va != 0 {
+        let _ = guest_wr_u32(pcch_actual_va, req.to_u32())
+    }
+    if wz_name_va == 0 {
+        if cch_name > 0 {
+            return win32_abi_core.E_INVALIDARG
+        }
+        return win32_abi_core.S_OK
+    }
+    if cch_name.to_u64() < req {
+        return WINCODEC_ERR_INSUFFICIENTBUFFER
+    }
+    match (try win32_rt_base.write_wstr_u16(wz_name_va, cch_name.to_u64(), text)) {
+        .Ok(_) => win32_abi_core.S_OK
+        .Err(win32_rt_base.StringError.InsufficientBuffer { .. }) => WINCODEC_ERR_INSUFFICIENTBUFFER
+        .Err(_) => win32_abi_core.E_INVALIDARG
+    }
+}
+
+// ---------------------------------------------------------------------------
+// windowscodecs.dll exports (7)
+// ---------------------------------------------------------------------------
+
+/// `WICConvertBitmapSource`. If `src_va` already matches `dst_fmt`, returns
+/// `src_va` with an incremented reference count; otherwise returns a newly
+/// initialized `IWICFormatConverter`.
+pub fn wic_convert_bitmap_source(
+    mut st: D2dState,
+    dst_fmt_va: u64,
+    src_va: u64,
+    out_dst_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_dst_va == 0 { return win32_abi_core.E_POINTER }
+    if !guest_wr_u64(out_dst_va, 0) { return win32_abi_core.E_POINTER }
+    let .Some(dst_guid) = guest_rd_guid(dst_fmt_va) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(dst_fmt) = WicPixelFormat.from_guid(dst_guid) else {
+        return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT
+    }
+    let src_fmt = match source_get_meta(st, src_va) {
+        .Ok((_, _, f, _, _)) => f
+        .Err(hr) => return hr
+    }
+    if src_fmt == dst_fmt {
+        let _ = com_add_ref(mut st, src_va)
+        let _ = guest_wr_u64(out_dst_va, src_va)
+        return win32_abi_core.S_OK
+    }
+    let .Some(conv_va) = com_alloc(mut st, .WicFormatConverter(WicFormatConverterData {
+        initialized: true
+        source_va: src_va
+        dst_format: dst_fmt
+    })) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = com_add_ref(mut st, src_va)
+    let _ = guest_wr_u64(out_dst_va, conv_va)
+    win32_abi_core.S_OK
+}
+
+/// `WICCreateBitmapFromSection` (honest `E_NOTIMPL`; kernel sections are outside scope).
+pub fn wic_create_bitmap_from_section(out_bmp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_bmp_va)
+    win32_abi_core.E_NOTIMPL
+}
+
+/// `WICCreateBitmapFromSectionEx` (honest `E_NOTIMPL`).
+pub fn wic_create_bitmap_from_section_ex(out_bmp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_bmp_va)
+    win32_abi_core.E_NOTIMPL
+}
+
+/// `WICMapGuidToShortName`.
+pub fn wic_map_guid_to_short_name(
+    guid_va: u64,
+    cch_name: u32,
+    wz_name_va: u64,
+    pcch_actual_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pcch_actual_va != 0 { let _ = guest_wr_u32(pcch_actual_va, 0) }
+    let .Some(g) = guest_rd_guid(guid_va) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(name) = lookup_short_name_for_guid(g) else { return WINCODEC_ERR_PROPERTYNOTFOUND }
+    write_wic_counted_wstr(cch_name, wz_name_va, pcch_actual_va, name)
+}
+
+/// `WICMapShortNameToGuid`.
+pub fn wic_map_short_name_to_guid(
+    wz_name_va: u64,
+    out_guid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_guid_va == 0 { return win32_abi_core.E_INVALIDARG }
+    let .Some(name) = guest_rd_wstr(wz_name_va, MAX_WSTR_UNITS) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(g) = lookup_guid_for_short_name(name) else { return WINCODEC_ERR_PROPERTYNOTFOUND }
+    if guest_wr_guid(out_guid_va, g) { win32_abi_core.S_OK } else { win32_abi_core.E_INVALIDARG }
+}
+
+/// `WICMapSchemaToName`.
+pub fn wic_map_schema_to_name(
+    fmt_guid_va: u64,
+    pwz_schema_va: u64,
+    cch_name: u32,
+    wz_name_va: u64,
+    pcch_actual_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pcch_actual_va != 0 { let _ = guest_wr_u32(pcch_actual_va, 0) }
+    let .Some(fmt_guid) = guest_rd_guid(fmt_guid_va) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(schema) = guest_rd_wstr(pwz_schema_va, MAX_WSTR_UNITS) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if fmt_guid != GUID_METADATA_FORMAT_XMP {
+        return WINCODEC_ERR_PROPERTYNOTFOUND
+    }
+    let .Some(name) = lookup_schema_short_name(schema) else { return WINCODEC_ERR_PROPERTYNOTFOUND }
+    write_wic_counted_wstr(cch_name, wz_name_va, pcch_actual_va, name)
+}
+
+/// `windowscodecs.dll!DllGetClassObject` (supports `CLSID_WICImagingFactory`).
+pub fn wic_dll_get_class_object(
+    mut st: D2dState,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0 { return win32_abi_core.E_POINTER }
+    if !guest_wr_u64(ppv_va, 0) { return win32_abi_core.E_POINTER }
+    let .Some(clsid) = guest_rd_guid(rclsid_va) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(riid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_INVALIDARG }
+    if clsid != CLSID_WIC_IMAGING_FACTORY {
+        return win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+    }
+    if riid != IID_IUNKNOWN && riid != IID_ICLASS_FACTORY {
+        return win32_abi_core.E_NOINTERFACE
+    }
+    let .Some(va) = com_alloc(mut st, .WicClassFactory(WicClassFactoryData { reserved: 0 })) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(ppv_va, va)
+    win32_abi_core.S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IClassFactory (for CLSID_WICImagingFactory)
+// ---------------------------------------------------------------------------
+
+pub fn wic_cf_create_instance(
+    mut st: D2dState,
+    this_va: u64,
+    outer_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0 { return win32_abi_core.E_POINTER }
+    if !guest_wr_u64(ppv_va, 0) { return win32_abi_core.E_POINTER }
+    if com_resolve_kind(st, this_va, .WicClassFactory).is_none() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if outer_va != 0 {
+        return win32_abi_core.CLASS_E_NOAGGREGATION
+    }
+    let .Some(riid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_INVALIDARG }
+    if riid != IID_IUNKNOWN && riid != IID_IWIC_IMAGING_FACTORY {
+        return win32_abi_core.E_NOINTERFACE
+    }
+    let .Some(va) = com_alloc(mut st, .WicImagingFactory(WicImagingFactoryData { reserved: 0 })) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(ppv_va, va)
+    win32_abi_core.S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IWICImagingFactory
+// ---------------------------------------------------------------------------
+
+pub fn wic_factory_create_decoder_from_filename(
+    mut st: D2dState,
+    this_va: u64,
+    filename_va: u64,
+    _vendor_va: u64,
+    desired_access: u32,
+    _metadata_opts: u32,
+    out_decoder_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if out_decoder_va == 0 { return win32_abi_core.E_POINTER }
+    if !guest_wr_u64(out_decoder_va, 0) { return win32_abi_core.E_POINTER }
+    if com_resolve_kind(st, this_va, .WicImagingFactory).is_none() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if (desired_access & GENERIC_WRITE) != 0 {
+        return win32_abi_core.E_ACCESSDENIED
+    }
+    let .Some(path) = guest_rd_wstr(filename_va, MAX_WSTR_UNITS) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let raw = match read_vfs_file_bounded(st, path) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let img = match decode_bmp(raw.view_of()) {
+        .Ok(buf) => move buf
+        .Err(hr) => return hr
+    }
+    let .Some(va) = com_alloc(mut st, .WicBitmapDecoder(WicBitmapDecoderData {
+        initialized: true
+        frame: move img
+    })) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_decoder_va, va)
+    win32_abi_core.S_OK
+}
+
+priv fn read_stream_bytes(st: D2dState, stream_va: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys } {
+    if stream_va == 0 { return .Err(win32_abi_core.E_INVALIDARG) }
+    let .Some(h) = com_resolve_kind(st, stream_va, .WicStream) else {
+        return .Err(win32_abi_core.E_NOTIMPL)
+    }
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .WicStream(s) => {
+                if !s.initialized {
+                    .Err(WINCODEC_ERR_NOTINITIALIZED)
+                } else {
+                    .Ok(s.data.clone())
+                }
+            }
+            _ => .Err(win32_abi_core.E_INVALIDARG)
+        }
+        .None => .Err(win32_abi_core.E_INVALIDARG)
+    }
+}
+
+pub fn wic_factory_create_decoder_from_stream(
+    mut st: D2dState,
+    this_va: u64,
+    stream_va: u64,
+    _vendor_va: u64,
+    _metadata_opts: u32,
+    out_decoder_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_decoder_va == 0 { return win32_abi_core.E_POINTER }
+    if !guest_wr_u64(out_decoder_va, 0) { return win32_abi_core.E_POINTER }
+    if com_resolve_kind(st, this_va, .WicImagingFactory).is_none() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let raw = match read_stream_bytes(st, stream_va) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let img = match decode_bmp(raw.view_of()) {
+        .Ok(buf) => move buf
+        .Err(hr) => return hr
+    }
+    let .Some(va) = com_alloc(mut st, .WicBitmapDecoder(WicBitmapDecoderData {
+        initialized: true
+        frame: move img
+    })) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_decoder_va, va)
+    win32_abi_core.S_OK
+}
+
+pub fn wic_factory_create_decoder(
+    mut st: D2dState,
+    this_va: u64,
+    container_va: u64,
+    _vendor_va: u64,
+    out_decoder_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_decoder_va == 0 { return win32_abi_core.E_POINTER }
+    if !guest_wr_u64(out_decoder_va, 0) { return win32_abi_core.E_POINTER }
+    if com_resolve_kind(st, this_va, .WicImagingFactory).is_none() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(fmt) = guest_rd_guid(container_va) else { return win32_abi_core.E_INVALIDARG }
+    if fmt != GUID_CONTAINER_FORMAT_BMP {
+        return WINCODEC_ERR_COMPONENTNOTFOUND
+    }
+    let .Some(va) = com_alloc(mut st, .WicBitmapDecoder(WicBitmapDecoderData {
+        initialized: false
+        frame: empty_image_buffer()
+    })) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_decoder_va, va)
+    win32_abi_core.S_OK
+}
+
+pub fn wic_factory_create_format_converter(
+    mut st: D2dState,
+    this_va: u64,
+    out_conv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_conv_va == 0 { return win32_abi_core.E_POINTER }
+    if !guest_wr_u64(out_conv_va, 0) { return win32_abi_core.E_POINTER }
+    if com_resolve_kind(st, this_va, .WicImagingFactory).is_none() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(va) = com_alloc(mut st, .WicFormatConverter(WicFormatConverterData {
+        initialized: false
+        source_va: 0
+        dst_format: .Bgra32
+    })) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_conv_va, va)
+    win32_abi_core.S_OK
+}
+
+pub fn wic_factory_create_stream(
+    mut st: D2dState,
+    this_va: u64,
+    out_stream_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_stream_va == 0 { return win32_abi_core.E_POINTER }
+    if !guest_wr_u64(out_stream_va, 0) { return win32_abi_core.E_POINTER }
+    if com_resolve_kind(st, this_va, .WicImagingFactory).is_none() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(va) = com_alloc(mut st, .WicStream(WicStreamData {
+        initialized: false
+        data: Vec.new()
+        pos: 0
+    })) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_stream_va, va)
+    win32_abi_core.S_OK
+}
+
+pub fn wic_factory_create_bitmap(
+    mut st: D2dState,
+    this_va: u64,
+    width: u32,
+    height: u32,
+    fmt_va: u64,
+    option: u32,
+    out_bmp_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_bmp_va == 0 { return win32_abi_core.E_POINTER }
+    if !guest_wr_u64(out_bmp_va, 0) { return win32_abi_core.E_POINTER }
+    if com_resolve_kind(st, this_va, .WicImagingFactory).is_none() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if width == 0 || height == 0 || option > WIC_BITMAP_CACHE_ON_LOAD {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+        return WINCODEC_ERR_IMAGESIZEOUTOFRANGE
+    }
+    let .Some(g) = guest_rd_guid(fmt_va) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(fmt) = WicPixelFormat.from_guid(g) else {
+        return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT
+    }
+    let .Ok(stride) = (try port_bytes.checked_mul_u64(width.to_u64(), fmt.bytes_per_pixel())) else {
+        return WINCODEC_ERR_IMAGESIZEOUTOFRANGE
+    }
+    let .Some(total) = checked_image_len(stride, height.to_u64()) else {
+        return WINCODEC_ERR_IMAGESIZEOUTOFRANGE
+    }
+    let img = WicImageBuffer {
+        width
+        height
+        stride: stride.to_u32()
+        format: fmt
+        dpi_x: DEFAULT_DPI_F64
+        dpi_y: DEFAULT_DPI_F64
+        pixels: Vec.zeroed_u8(total)
+    }
+    let .Some(va) = com_alloc(mut st, .WicBitmap(WicBitmapData {
+        image: move img
+        active_read_locks: 0
+        active_write_lock: false
+    })) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_bmp_va, va)
+    win32_abi_core.S_OK
+}
+
+pub fn wic_factory_create_bitmap_from_source(
+    mut st: D2dState,
+    this_va: u64,
+    src_va: u64,
+    option: u32,
+    out_bmp_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_bmp_va == 0 { return win32_abi_core.E_POINTER }
+    if !guest_wr_u64(out_bmp_va, 0) { return win32_abi_core.E_POINTER }
+    if com_resolve_kind(st, this_va, .WicImagingFactory).is_none() || option > WIC_BITMAP_CACHE_ON_LOAD {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let img = match source_materialize(st, src_va) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let .Some(va) = com_alloc(mut st, .WicBitmap(WicBitmapData {
+        image: move img
+        active_read_locks: 0
+        active_write_lock: false
+    })) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_bmp_va, va)
+    win32_abi_core.S_OK
+}
+
+pub fn wic_factory_create_bitmap_from_memory(
+    mut st: D2dState,
+    this_va: u64,
+    width: u32,
+    height: u32,
+    fmt_va: u64,
+    src_stride: u32,
+    buf_size: u32,
+    buf_va: u64,
+    out_bmp_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_bmp_va == 0 { return win32_abi_core.E_POINTER }
+    if !guest_wr_u64(out_bmp_va, 0) { return win32_abi_core.E_POINTER }
+    if com_resolve_kind(st, this_va, .WicImagingFactory).is_none() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if width == 0 || height == 0 || buf_va == 0 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+        return WINCODEC_ERR_IMAGESIZEOUTOFRANGE
+    }
+    let .Some(g) = guest_rd_guid(fmt_va) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(fmt) = WicPixelFormat.from_guid(g) else {
+        return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT
+    }
+    let .Ok(row_bytes) = (try port_bytes.checked_mul_u64(width.to_u64(), fmt.bytes_per_pixel())) else {
+        return WINCODEC_ERR_IMAGESIZEOUTOFRANGE
+    }
+    if src_stride.to_u64() < row_bytes {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Ok(tail) = (try port_bytes.checked_mul_u64((height - 1).to_u64(), src_stride.to_u64())) else {
+        return WINCODEC_ERR_IMAGESIZEOUTOFRANGE
+    }
+    let .Ok(min_in) = (try port_bytes.checked_add_u64(tail, row_bytes)) else {
+        return WINCODEC_ERR_IMAGESIZEOUTOFRANGE
+    }
+    if buf_size.to_u64() < min_in {
+        return WINCODEC_ERR_INSUFFICIENTBUFFER
+    }
+    let .Some(dst_total) = checked_image_len(row_bytes, height.to_u64()) else {
+        return WINCODEC_ERR_IMAGESIZEOUTOFRANGE
+    }
+    let pixels = Vec.zeroed_u8(dst_total)
+    let row_buf = Vec.zeroed_u8(row_bytes)
+    for y in 0u64..height.to_u64() {
+        let .Ok(src_off) = (try port_bytes.checked_mul_u64(y, src_stride.to_u64())) else {
+            return win32_abi_core.E_INVALIDARG
+        }
+        let .Ok(src_addr) = (try port_bytes.checked_add_u64(buf_va, src_off)) else {
+            return win32_abi_core.E_INVALIDARG
+        }
+        if !guest_span_ok(src_addr, row_bytes) {
+            return win32_abi_core.E_INVALIDARG
+        }
+        if (try port_guest_mem.read_into(src_addr, mut row_buf.view_of_mut())).is_err() {
+            return win32_abi_core.E_INVALIDARG
+        }
+        let d_off = y * row_bytes
+        for k in 0u64..row_bytes {
+            pixels[d_off + k] = row_buf[k]
+        }
+    }
+    let img = WicImageBuffer {
+        width
+        height
+        stride: row_bytes.to_u32()
+        format: fmt
+        dpi_x: DEFAULT_DPI_F64
+        dpi_y: DEFAULT_DPI_F64
+        pixels: move pixels
+    }
+    let .Some(va) = com_alloc(mut st, .WicBitmap(WicBitmapData {
+        image: move img
+        active_read_locks: 0
+        active_write_lock: false
+    })) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_bmp_va, va)
+    win32_abi_core.S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IWICBitmapSource shared helpers (Bitmap, FormatConverter, BitmapFrameDecode)
+// ---------------------------------------------------------------------------
+
+priv fn source_get_meta(
+    st: D2dState,
+    src_va: u64,
+) -> Result<(u32, u32, WicPixelFormat, f64, f64), i32> needs { port_guest_mem.GuestMemSys } {
+    let cur = src_va
+    let override_fmt: Option<WicPixelFormat> = .None
+    for _ in 0u64..MAX_CONVERTER_CHAIN_DEPTH {
+        let .Some(h) = st.resolve_handle(cur) else { return .Err(win32_abi_core.E_INVALIDARG) }
+        match st.slots[h.index.to_u64()].entry {
+            .Some(e) => match e.payload {
+                .WicBitmap(b) => {
+                    let f = match override_fmt { .Some(of) => of, .None => b.image.format }
+                    return .Ok((b.image.width, b.image.height, f, b.image.dpi_x, b.image.dpi_y))
+                }
+                .WicBitmapFrameDecode(fr) => {
+                    let f = match override_fmt { .Some(of) => of, .None => fr.image.format }
+                    return .Ok((fr.image.width, fr.image.height, f, fr.image.dpi_x, fr.image.dpi_y))
+                }
+                .WicFormatConverter(fc) => {
+                    if !fc.initialized { return .Err(WINCODEC_ERR_NOTINITIALIZED) }
+                    if override_fmt.is_none() { override_fmt = .Some(fc.dst_format) }
+                    cur = fc.source_va
+                }
+                _ => return .Err(win32_abi_core.E_INVALIDARG)
+            }
+            .None => return .Err(win32_abi_core.E_INVALIDARG)
+        }
+    }
+    .Err(WINCODEC_ERR_INTERNALERROR)
+}
+
+priv fn source_materialize(
+    st: D2dState,
+    src_va: u64,
+) -> Result<WicImageBuffer, i32> needs { port_guest_mem.GuestMemSys } {
+    // Collect converter destination formats outermost-first, then apply innermost-first.
+    let chain: Vec<WicPixelFormat> = Vec.new()
+    let cur = src_va
+    let base_img: Option<WicImageBuffer> = .None
+    for _ in 0u64..MAX_CONVERTER_CHAIN_DEPTH {
+        let .Some(h) = st.resolve_handle(cur) else { return .Err(win32_abi_core.E_INVALIDARG) }
+        match st.slots[h.index.to_u64()].entry {
+            .Some(e) => match e.payload {
+                .WicBitmap(b) => {
+                    base_img = .Some(clone_image_buffer(b.image))
+                    break
+                }
+                .WicBitmapFrameDecode(fr) => {
+                    base_img = .Some(clone_image_buffer(fr.image))
+                    break
+                }
+                .WicFormatConverter(fc) => {
+                    if !fc.initialized { return .Err(WINCODEC_ERR_NOTINITIALIZED) }
+                    chain.push(fc.dst_format)
+                    cur = fc.source_va
+                }
+                _ => return .Err(win32_abi_core.E_INVALIDARG)
+            }
+            .None => return .Err(win32_abi_core.E_INVALIDARG)
+        }
+    }
+    let .Some(img) = move base_img else { return .Err(WINCODEC_ERR_INTERNALERROR) }
+    let idx = chain.len()
+    while idx > 0 {
+        idx -= 1
+        img = match convert_image_buffer(img, chain[idx]) {
+            .Ok(next) => move next
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    .Ok(move img)
+}
+
+priv fn resolve_wic_rect(
+    rect_va: u64,
+    img_w: u32,
+    img_h: u32,
+) -> Option<(u32, u32, u32, u32)> needs { port_guest_mem.GuestMemSys } {
+    if rect_va == 0 {
+        return .Some((0, 0, img_w, img_h))
+    }
+    let r = guest_rd_wic_rect(rect_va)?
+    if r.x < 0 || r.y < 0 || r.width < 0 || r.height < 0 {
+        return .None
+    }
+    let x = r.x.to_i64()
+    let y = r.y.to_i64()
+    let w = r.width.to_i64()
+    let h = r.height.to_i64()
+    if x + w > img_w.to_i64() || y + h > img_h.to_i64() {
+        return .None
+    }
+    .Some((x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32()))
+}
+
+priv fn copy_image_pixels_to_guest(
+    img: WicImageBuffer,
+    rect_va: u64,
+    dst_stride: u32,
+    buf_size: u32,
+    buf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if buf_va == 0 { return win32_abi_core.E_INVALIDARG }
+    let .Some((rx, ry, rw, rh)) = resolve_wic_rect(rect_va, img.width, img.height) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let bpp = img.format.bytes_per_pixel()
+    let .Ok(row_bytes) = (try port_bytes.checked_mul_u64(rw.to_u64(), bpp)) else {
+        return WINCODEC_ERR_IMAGESIZEOUTOFRANGE
+    }
+    if dst_stride.to_u64() < row_bytes {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if rw == 0 || rh == 0 {
+        return win32_abi_core.S_OK
+    }
+    let .Ok(tail) = (try port_bytes.checked_mul_u64((rh - 1).to_u64(), dst_stride.to_u64())) else {
+        return WINCODEC_ERR_IMAGESIZEOUTOFRANGE
+    }
+    let .Ok(min_out) = (try port_bytes.checked_add_u64(tail, row_bytes)) else {
+        return WINCODEC_ERR_IMAGESIZEOUTOFRANGE
+    }
+    if buf_size.to_u64() < min_out {
+        return WINCODEC_ERR_INSUFFICIENTBUFFER
+    }
+    for y in 0u64..rh.to_u64() {
+        let s_off = (ry.to_u64() + y) * img.stride.to_u64() + rx.to_u64() * bpp
+        if s_off + row_bytes > img.pixels.len() {
+            return WINCODEC_ERR_INTERNALERROR
+        }
+        let .Ok(d_off) = (try port_bytes.checked_mul_u64(y, dst_stride.to_u64())) else {
+            return win32_abi_core.E_INVALIDARG
+        }
+        let .Ok(d_addr) = (try port_bytes.checked_add_u64(buf_va, d_off)) else {
+            return win32_abi_core.E_INVALIDARG
+        }
+        if !guest_wr_bytes(d_addr, img.pixels.view_of()[s_off..s_off + row_bytes]) {
+            return win32_abi_core.E_INVALIDARG
+        }
+    }
+    win32_abi_core.S_OK
+}
+
+pub fn wic_src_get_size(
+    st: D2dState,
+    this_va: u64,
+    out_w_va: u64,
+    out_h_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_w_va == 0 || out_h_va == 0 { return win32_abi_core.E_INVALIDARG }
+    let (w, h, _, _, _) = match source_get_meta(st, this_va) {
+        .Ok(m) => m
+        .Err(hr) => return hr
+    }
+    let _ = guest_wr_u32(out_w_va, w)
+    let _ = guest_wr_u32(out_h_va, h)
+    win32_abi_core.S_OK
+}
+
+pub fn wic_src_get_pixel_format(
+    st: D2dState,
+    this_va: u64,
+    out_fmt_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_fmt_va == 0 { return win32_abi_core.E_INVALIDARG }
+    let (_, _, fmt, _, _) = match source_get_meta(st, this_va) {
+        .Ok(m) => m
+        .Err(hr) => return hr
+    }
+    if guest_wr_guid(out_fmt_va, fmt.to_guid()) { win32_abi_core.S_OK } else { win32_abi_core.E_INVALIDARG }
+}
+
+pub fn wic_src_get_resolution(
+    st: D2dState,
+    this_va: u64,
+    out_dpix_va: u64,
+    out_dpiy_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_dpix_va == 0 || out_dpiy_va == 0 { return win32_abi_core.E_INVALIDARG }
+    let (_, _, _, dx, dy) = match source_get_meta(st, this_va) {
+        .Ok(m) => m
+        .Err(hr) => return hr
+    }
+    let _ = guest_wr_f64(out_dpix_va, dx)
+    let _ = guest_wr_f64(out_dpiy_va, dy)
+    win32_abi_core.S_OK
+}
+
+pub fn wic_src_copy_pixels(
+    st: D2dState,
+    this_va: u64,
+    rect_va: u64,
+    dst_stride: u32,
+    buf_size: u32,
+    buf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let img = match source_materialize(st, this_va) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    copy_image_pixels_to_guest(img, rect_va, dst_stride, buf_size, buf_va)
+}
+
+// ---------------------------------------------------------------------------
+// IWICBitmap & IWICBitmapLock
+// ---------------------------------------------------------------------------
+
+pub fn wic_bitmap_lock(
+    mut st: D2dState,
+    this_va: u64,
+    rect_va: u64,
+    flags: u32,
+    out_lock_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_lock_va == 0 { return win32_abi_core.E_POINTER }
+    if !guest_wr_u64(out_lock_va, 0) { return win32_abi_core.E_POINTER }
+    let valid_mask = WIC_BITMAP_LOCK_READ | WIC_BITMAP_LOCK_WRITE
+    if flags == 0 || (flags & (std.u32.MAX ^ valid_mask)) != 0 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let writable = (flags & WIC_BITMAP_LOCK_WRITE) != 0
+    let .Some(h) = com_resolve_kind(st, this_va, .WicBitmap) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let info_opt: Option<(u32, u32, WicPixelFormat, u32, u32, bool)> = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .WicBitmap(b) => .Some((b.image.width, b.image.height, b.image.format, b.image.stride, b.active_read_locks, b.active_write_lock))
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some((bw, bh, fmt, bstride, rlocks, wlock)) = info_opt else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if wlock || (writable && rlocks > 0) {
+        return WINCODEC_ERR_ALREADYLOCKED
+    }
+    let .Some((rx, ry, rw, rh)) = resolve_wic_rect(rect_va, bw, bh) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if rw == 0 || rh == 0 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let bpp = fmt.bytes_per_pixel()
+    let .Ok(lock_stride) = (try port_bytes.checked_mul_u64(rw.to_u64(), bpp)) else {
+        return WINCODEC_ERR_IMAGESIZEOUTOFRANGE
+    }
+    let .Some(lock_total) = checked_image_len(lock_stride, rh.to_u64()) else {
+        return WINCODEC_ERR_IMAGESIZEOUTOFRANGE
+    }
+    let .Some(buf_va) = heap_alloc_pixels(mut st, lock_total) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    // Copy current rect pixels into the GuestHeap lock buffer (preserves
+    // untouched bytes on write-only locks when written back on Release).
+    let copy_ok = true
+    if st.slots[h.index.to_u64()].entry is .Some(e) && e.payload is .WicBitmap(b) {
+        for y in 0u64..rh.to_u64() {
+            let s_off = (ry.to_u64() + y) * bstride.to_u64() + rx.to_u64() * bpp
+            let d_addr = buf_va + y * lock_stride
+            if !guest_wr_bytes(d_addr, b.image.pixels.view_of()[s_off..s_off + lock_stride]) {
+                copy_ok = false
+                break
+            }
+        }
+    } else {
+        copy_ok = false
+    }
+    if !copy_ok {
+        heap_free_pixels(mut st, buf_va)
+        return win32_abi_core.E_FAIL
+    }
+    let .Some(lock_va) = com_alloc(mut st, .WicBitmapLock(WicBitmapLockData {
+        bitmap_va: this_va
+        x: rx
+        y: ry
+        width: rw
+        height: rh
+        stride: lock_stride.to_u32()
+        format: fmt
+        writable
+        buf_va
+        buf_len: lock_total.to_u32()
+    })) else {
+        heap_free_pixels(mut st, buf_va)
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let .Some(entry) = com_take(mut st, h) else {
+        let _ = com_release(mut st, lock_va)
+        return win32_abi_core.E_FAIL
+    }
+    if move entry.payload is .WicBitmap(b) {
+        let next = move b
+        if writable {
+            next.active_write_lock = true
+        } else {
+            next.active_read_locks += 1
+        }
+        entry.payload = .WicBitmap(move next)
+        com_put(mut st, h, move entry)
+    }
+    let _ = com_add_ref(mut st, this_va)
+    let _ = guest_wr_u64(out_lock_va, lock_va)
+    win32_abi_core.S_OK
+}
+
+/// Flush dirty pixels (for write locks), release the `GuestHeap` buffer, clear
+/// the bitmap lock counter, and enqueue the owning `IWICBitmap` for `Release`.
+priv fn wic_finish_bitmap_lock(
+    mut st: D2dState,
+    lk: WicBitmapLockData,
+    mut queue: Vec<u64>,
+) needs { port_guest_mem.GuestMemSys } {
+    if lk.bitmap_va != 0 {
+        if com_resolve_kind(st, lk.bitmap_va, .WicBitmap) is .Some(bh) {
+            if com_take(mut st, bh) is .Some(entry) {
+                if move entry.payload is .WicBitmap(b) {
+                    let next = move b
+                    if lk.writable && lk.buf_va != 0 {
+                        let bpp = next.image.format.bytes_per_pixel()
+                        let row_bytes = lk.stride.to_u64()
+                        let row_buf = Vec.zeroed_u8(row_bytes)
+                        for y in 0u64..lk.height.to_u64() {
+                            let d_off = (lk.y.to_u64() + y) * next.image.stride.to_u64() + lk.x.to_u64() * bpp
+                            if d_off + row_bytes <= next.image.pixels.len()
+                                && (try port_guest_mem.read_into(lk.buf_va + y * row_bytes, mut row_buf.view_of_mut())).is_ok()
+                            {
+                                for k in 0u64..row_bytes {
+                                    next.image.pixels[d_off + k] = row_buf[k]
+                                }
+                            }
+                        }
+                    }
+                    if lk.writable {
+                        next.active_write_lock = false
+                    } else if next.active_read_locks > 0 {
+                        next.active_read_locks -= 1
+                    }
+                    entry.payload = .WicBitmap(move next)
+                    com_put(mut st, bh, move entry)
+                }
+            }
+        }
+        queue.push(lk.bitmap_va)
+    }
+    heap_free_pixels(mut st, lk.buf_va)
+}
+
+pub fn wic_bitmap_set_resolution(
+    mut st: D2dState,
+    this_va: u64,
+    dpi_x: f64,
+    dpi_y: f64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dpi_x <= 0.0 || dpi_y <= 0.0 || !std.f64.is_finite(dpi_x) || !std.f64.is_finite(dpi_y) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(h) = com_resolve_kind(st, this_va, .WicBitmap) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(entry) = com_take(mut st, h) else { return win32_abi_core.E_INVALIDARG }
+    if move entry.payload is .WicBitmap(b) {
+        let next = move b
+        next.image.dpi_x = dpi_x
+        next.image.dpi_y = dpi_y
+        entry.payload = .WicBitmap(move next)
+        com_put(mut st, h, move entry)
+    }
+    win32_abi_core.S_OK
+}
+
+pub fn wic_lock_get_size(st: D2dState, this_va: u64, out_w_va: u64, out_h_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_w_va == 0 || out_h_va == 0 { return win32_abi_core.E_INVALIDARG }
+    let .Some(h) = com_resolve_kind(st, this_va, .WicBitmapLock) else { return win32_abi_core.E_INVALIDARG }
+    if st.slots[h.index.to_u64()].entry is .Some(e) && e.payload is .WicBitmapLock(lk) {
+        let _ = guest_wr_u32(out_w_va, lk.width)
+        let _ = guest_wr_u32(out_h_va, lk.height)
+        return win32_abi_core.S_OK
+    }
+    win32_abi_core.E_INVALIDARG
+}
+
+pub fn wic_lock_get_stride(st: D2dState, this_va: u64, out_stride_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_stride_va == 0 { return win32_abi_core.E_INVALIDARG }
+    let .Some(h) = com_resolve_kind(st, this_va, .WicBitmapLock) else { return win32_abi_core.E_INVALIDARG }
+    if st.slots[h.index.to_u64()].entry is .Some(e) && e.payload is .WicBitmapLock(lk) {
+        let _ = guest_wr_u32(out_stride_va, lk.stride)
+        return win32_abi_core.S_OK
+    }
+    win32_abi_core.E_INVALIDARG
+}
+
+pub fn wic_lock_get_data_pointer(
+    st: D2dState,
+    this_va: u64,
+    out_size_va: u64,
+    out_ptr_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_size_va == 0 || out_ptr_va == 0 { return win32_abi_core.E_INVALIDARG }
+    let .Some(h) = com_resolve_kind(st, this_va, .WicBitmapLock) else { return win32_abi_core.E_INVALIDARG }
+    if st.slots[h.index.to_u64()].entry is .Some(e) && e.payload is .WicBitmapLock(lk) {
+        let _ = guest_wr_u32(out_size_va, lk.buf_len)
+        let _ = guest_wr_u64(out_ptr_va, lk.buf_va)
+        return win32_abi_core.S_OK
+    }
+    win32_abi_core.E_INVALIDARG
+}
+
+pub fn wic_lock_get_pixel_format(st: D2dState, this_va: u64, out_fmt_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_fmt_va == 0 { return win32_abi_core.E_INVALIDARG }
+    let .Some(h) = com_resolve_kind(st, this_va, .WicBitmapLock) else { return win32_abi_core.E_INVALIDARG }
+    if st.slots[h.index.to_u64()].entry is .Some(e) && e.payload is .WicBitmapLock(lk) {
+        return if guest_wr_guid(out_fmt_va, lk.format.to_guid()) {
+            win32_abi_core.S_OK
+        } else {
+            win32_abi_core.E_INVALIDARG
+        }
+    }
+    win32_abi_core.E_INVALIDARG
+}
+
+// ---------------------------------------------------------------------------
+// IWICFormatConverter
+// ---------------------------------------------------------------------------
+
+pub fn wic_conv_initialize(
+    mut st: D2dState,
+    this_va: u64,
+    src_va: u64,
+    dst_fmt_va: u64,
+    _dither: u32,
+    _palette_va: u64,
+    _alpha_threshold: f64,
+    _palette_translate: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0 || src_va == this_va { return win32_abi_core.E_INVALIDARG }
+    let .Some(h) = com_resolve_kind(st, this_va, .WicFormatConverter) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let already = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .WicFormatConverter(fc) => fc.initialized
+            _ => return win32_abi_core.E_INVALIDARG
+        }
+        .None => return win32_abi_core.E_INVALIDARG
+    }
+    if already { return WINCODEC_ERR_WRONGSTATE }
+    let .Some(dst_guid) = guest_rd_guid(dst_fmt_va) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(dst_fmt) = WicPixelFormat.from_guid(dst_guid) else {
+        return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT
+    }
+    if source_get_meta(st, src_va) is .Err(hr) {
+        return hr
+    }
+    let .Some(entry) = com_take(mut st, h) else { return win32_abi_core.E_INVALIDARG }
+    entry.payload = .WicFormatConverter(WicFormatConverterData {
+        initialized: true
+        source_va: src_va
+        dst_format: dst_fmt
+    })
+    com_put(mut st, h, move entry)
+    let _ = com_add_ref(mut st, src_va)
+    win32_abi_core.S_OK
+}
+
+pub fn wic_conv_can_convert(
+    st: D2dState,
+    this_va: u64,
+    src_fmt_va: u64,
+    dst_fmt_va: u64,
+    out_can_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_can_va == 0 { return win32_abi_core.E_INVALIDARG }
+    let _ = guest_wr_i32(out_can_va, win32_abi_core.FALSE)
+    if com_resolve_kind(st, this_va, .WicFormatConverter).is_none() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(sg) = guest_rd_guid(src_fmt_va) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(dg) = guest_rd_guid(dst_fmt_va) else { return win32_abi_core.E_INVALIDARG }
+    if WicPixelFormat.from_guid(sg).is_some() && WicPixelFormat.from_guid(dg).is_some() {
+        let _ = guest_wr_i32(out_can_va, win32_abi_core.TRUE)
+    }
+    win32_abi_core.S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IWICBitmapDecoder
+// ---------------------------------------------------------------------------
+
+pub fn wic_dec_query_capability(
+    st: D2dState,
+    this_va: u64,
+    stream_va: u64,
+    out_cap_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_cap_va == 0 { return win32_abi_core.E_INVALIDARG }
+    let _ = guest_wr_u32(out_cap_va, 0)
+    if com_resolve_kind(st, this_va, .WicBitmapDecoder).is_none() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let raw = match read_stream_bytes(st, stream_va) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    if decode_bmp(raw.view_of()).is_ok() {
+        let _ = guest_wr_u32(out_cap_va, WIC_DECODER_CAP_CAN_DECODE_ALL_IMAGES)
+    }
+    win32_abi_core.S_OK
+}
+
+pub fn wic_dec_initialize(
+    mut st: D2dState,
+    this_va: u64,
+    stream_va: u64,
+    _cache_opts: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = com_resolve_kind(st, this_va, .WicBitmapDecoder) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let already = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .WicBitmapDecoder(d) => d.initialized
+            _ => return win32_abi_core.E_INVALIDARG
+        }
+        .None => return win32_abi_core.E_INVALIDARG
+    }
+    if already { return WINCODEC_ERR_WRONGSTATE }
+    let raw = match read_stream_bytes(st, stream_va) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let img = match decode_bmp(raw.view_of()) {
+        .Ok(buf) => move buf
+        .Err(hr) => return hr
+    }
+    let .Some(entry) = com_take(mut st, h) else { return win32_abi_core.E_INVALIDARG }
+    entry.payload = .WicBitmapDecoder(WicBitmapDecoderData {
+        initialized: true
+        frame: move img
+    })
+    com_put(mut st, h, move entry)
+    win32_abi_core.S_OK
+}
+
+pub fn wic_dec_get_container_format(st: D2dState, this_va: u64, out_guid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_guid_va == 0 { return win32_abi_core.E_INVALIDARG }
+    if com_resolve_kind(st, this_va, .WicBitmapDecoder).is_none() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if guest_wr_guid(out_guid_va, GUID_CONTAINER_FORMAT_BMP) {
+        win32_abi_core.S_OK
+    } else {
+        win32_abi_core.E_INVALIDARG
+    }
+}
+
+pub fn wic_dec_get_frame_count(st: D2dState, this_va: u64, out_count_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_count_va == 0 { return win32_abi_core.E_INVALIDARG }
+    let .Some(h) = com_resolve_kind(st, this_va, .WicBitmapDecoder) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if st.slots[h.index.to_u64()].entry is .Some(e) && e.payload is .WicBitmapDecoder(d) {
+        if !d.initialized {
+            let _ = guest_wr_u32(out_count_va, 0)
+            return WINCODEC_ERR_NOTINITIALIZED
+        }
+        let _ = guest_wr_u32(out_count_va, 1)
+        return win32_abi_core.S_OK
+    }
+    win32_abi_core.E_INVALIDARG
+}
+
+pub fn wic_dec_get_frame(
+    mut st: D2dState,
+    this_va: u64,
+    index: u32,
+    out_frame_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_frame_va == 0 { return win32_abi_core.E_POINTER }
+    if !guest_wr_u64(out_frame_va, 0) { return win32_abi_core.E_POINTER }
+    let .Some(h) = com_resolve_kind(st, this_va, .WicBitmapDecoder) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let img_res: Result<WicImageBuffer, i32> = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .WicBitmapDecoder(d) => {
+                if !d.initialized {
+                    .Err(WINCODEC_ERR_NOTINITIALIZED)
+                } else if index != 0 {
+                    .Err(WINCODEC_ERR_FRAMEMISSING)
+                } else {
+                    .Ok(clone_image_buffer(d.frame))
+                }
+            }
+            _ => .Err(win32_abi_core.E_INVALIDARG)
+        }
+        .None => .Err(win32_abi_core.E_INVALIDARG)
+    }
+    let img = match move img_res {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let .Some(va) = com_alloc(mut st, .WicBitmapFrameDecode(WicBitmapFrameData { image: move img })) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_frame_va, va)
+    win32_abi_core.S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IWICStream (inherits ISequentialStream + IStream)
+// ---------------------------------------------------------------------------
+
+pub fn wic_stream_read(
+    mut st: D2dState,
+    this_va: u64,
+    pv_va: u64,
+    cb: u32,
+    out_read_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_read_va != 0 { let _ = guest_wr_u32(out_read_va, 0) }
+    if cb > 0 && pv_va == 0 { return win32_abi_core.E_INVALIDARG }
+    let .Some(h) = com_resolve_kind(st, this_va, .WicStream) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(entry) = com_take(mut st, h) else { return win32_abi_core.E_INVALIDARG }
+    let hr = win32_abi_core.S_OK
+    let read_n: u64 = 0
+    if move entry.payload is .WicStream(s) {
+        let next = move s
+        if !next.initialized {
+            hr = WINCODEC_ERR_NOTINITIALIZED
+        } else {
+            let rem = if next.pos < next.data.len() { next.data.len() - next.pos } else { 0 }
+            let want = cb.to_u64()
+            let take = std.num.min(want, rem)
+            if take > 0 {
+                if guest_wr_bytes(pv_va, next.data.view_of()[next.pos..next.pos + take]) {
+                    next.pos += take
+                    read_n = take
+                } else {
+                    hr = win32_abi_core.E_INVALIDARG
+                }
+            }
+            if hr == win32_abi_core.S_OK && take < want {
+                hr = win32_abi_core.S_FALSE
+            }
+        }
+        entry.payload = .WicStream(move next)
+        com_put(mut st, h, move entry)
+    }
+    if out_read_va != 0 { let _ = guest_wr_u32(out_read_va, read_n.to_u32()) }
+    hr
+}
+
+pub fn wic_stream_seek(
+    mut st: D2dState,
+    this_va: u64,
+    move_bytes: i64,
+    origin: u32,
+    out_pos_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = com_resolve_kind(st, this_va, .WicStream) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(entry) = com_take(mut st, h) else { return win32_abi_core.E_INVALIDARG }
+    let hr = win32_abi_core.S_OK
+    let new_pos: u64 = 0
+    if move entry.payload is .WicStream(s) {
+        let next = move s
+        if !next.initialized {
+            hr = WINCODEC_ERR_NOTINITIALIZED
+        } else {
+            let base: i64 = match origin {
+                STREAM_SEEK_SET => 0
+                STREAM_SEEK_CUR => next.pos.cast_signed()
+                STREAM_SEEK_END => next.data.len().cast_signed()
+                _ => {
+                    hr = STG_E_INVALIDFUNCTION
+                    0
+                }
+            }
+            if hr == win32_abi_core.S_OK {
+                match (try std.i64.checked_add(base, move_bytes)) {
+                    .Ok(target) => {
+                        if target < 0 {
+                            hr = STG_E_SEEKERROR
+                        } else {
+                            next.pos = target.cast_unsigned()
+                            new_pos = next.pos
+                        }
+                    }
+                    .Err(_) => { hr = STG_E_SEEKERROR }
+                }
+            }
+        }
+        entry.payload = .WicStream(move next)
+        com_put(mut st, h, move entry)
+    }
+    if hr == win32_abi_core.S_OK && out_pos_va != 0 {
+        let _ = guest_wr_u64(out_pos_va, new_pos)
+    }
+    hr
+}
+
+pub fn wic_stream_stat(st: D2dState, this_va: u64, out_stat_va: u64, _flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_stat_va == 0 { return win32_abi_core.E_INVALIDARG }
+    let .Some(h) = com_resolve_kind(st, this_va, .WicStream) else { return win32_abi_core.E_INVALIDARG }
+    let size: u64 = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .WicStream(s) => {
+                if !s.initialized { return WINCODEC_ERR_NOTINITIALIZED }
+                s.data.len()
+            }
+            _ => return win32_abi_core.E_INVALIDARG
+        }
+        .None => return win32_abi_core.E_INVALIDARG
+    }
+    if !guest_span_ok(out_stat_va, STATSTG_SIZE) { return win32_abi_core.E_INVALIDARG }
+    let _ = (try port_guest_mem.zero(out_stat_va, STATSTG_SIZE)).is_ok()
+    let _ = guest_wr_u32(out_stat_va + 8, STGTY_STREAM)
+    let _ = guest_wr_u64(out_stat_va + 16, size)
+    win32_abi_core.S_OK
+}
+
+pub fn wic_stream_init_from_istream(
+    mut st: D2dState,
+    this_va: u64,
+    src_stream_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src_stream_va == this_va { return win32_abi_core.E_INVALIDARG }
+    let .Some(h) = com_resolve_kind(st, this_va, .WicStream) else { return win32_abi_core.E_INVALIDARG }
+    if st.slots[h.index.to_u64()].entry is .Some(e) && e.payload is .WicStream(s) && s.initialized {
+        return WINCODEC_ERR_WRONGSTATE
+    }
+    let data = match read_stream_bytes(st, src_stream_va) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let .Some(entry) = com_take(mut st, h) else { return win32_abi_core.E_INVALIDARG }
+    entry.payload = .WicStream(WicStreamData { initialized: true, data: move data, pos: 0 })
+    com_put(mut st, h, move entry)
+    win32_abi_core.S_OK
+}
+
+pub fn wic_stream_init_from_filename(
+    mut st: D2dState,
+    this_va: u64,
+    filename_va: u64,
+    desired_access: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(h) = com_resolve_kind(st, this_va, .WicStream) else { return win32_abi_core.E_INVALIDARG }
+    if st.slots[h.index.to_u64()].entry is .Some(e) && e.payload is .WicStream(s) && s.initialized {
+        return WINCODEC_ERR_WRONGSTATE
+    }
+    if (desired_access & GENERIC_WRITE) != 0 {
+        return win32_abi_core.E_ACCESSDENIED
+    }
+    let .Some(path) = guest_rd_wstr(filename_va, MAX_WSTR_UNITS) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let data = match read_vfs_file_bounded(st, path) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let .Some(entry) = com_take(mut st, h) else { return win32_abi_core.E_INVALIDARG }
+    entry.payload = .WicStream(WicStreamData { initialized: true, data: move data, pos: 0 })
+    com_put(mut st, h, move entry)
+    win32_abi_core.S_OK
+}
+
+pub fn wic_stream_init_from_memory(
+    mut st: D2dState,
+    this_va: u64,
+    buf_va: u64,
+    buf_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = com_resolve_kind(st, this_va, .WicStream) else { return win32_abi_core.E_INVALIDARG }
+    if st.slots[h.index.to_u64()].entry is .Some(e) && e.payload is .WicStream(s) && s.initialized {
+        return WINCODEC_ERR_WRONGSTATE
+    }
+    let len = buf_size.to_u64()
+    if len > MAX_STREAM_BYTES {
+        return WINCODEC_ERR_IMAGESIZEOUTOFRANGE
+    }
+    if len > 0 && buf_va == 0 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(data) = guest_rd_bytes(buf_va, len) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(entry) = com_take(mut st, h) else { return win32_abi_core.E_INVALIDARG }
+    entry.payload = .WicStream(WicStreamData { initialized: true, data: move data, pos: 0 })
+    com_put(mut st, h, move entry)
+    win32_abi_core.S_OK
+}
