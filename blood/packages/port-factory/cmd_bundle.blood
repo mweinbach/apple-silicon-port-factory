@@ -206,13 +206,35 @@ priv fn default_aot_obj_out(input: str) -> str {
     }
 }
 
+/// Resolve the high 64 bits of the 128-bit `codegen_hash` corresponding to a `.aot` v5-v9
+/// header's 64-bit `codegen_hash` (`lo`). Because `.aot` v5-v9 stores only the low lane,
+/// only returns `cg128[1]` when `cg128[0]` matches a known current `x86_aot_cache`
+/// configuration (`runner_aot_jit_opts()`, `runner_aot_jit_opts_with_lse2(true)`, or
+/// `PrewarmOptions.default().jit`, all with `version_salt = 0`); returns `0` otherwise so
+/// the v7 descriptor never pairs an unrelated high lane with a stale or synthetic low lane.
+priv fn resolve_static_aot_codegen_hash_hi(codegen_hash_lo: u64) -> u64 {
+    let runner_cg = x86_aot_cache.compute_codegen_hash_128(x86_aot_cache.runner_aot_jit_opts(), 0u64)
+    if runner_cg[0u64] == codegen_hash_lo {
+        return runner_cg[1u64]
+    }
+    let lse2_cg = x86_aot_cache.compute_codegen_hash_128(x86_aot_cache.runner_aot_jit_opts_with_lse2(true), 0u64)
+    if lse2_cg[0u64] == codegen_hash_lo {
+        return lse2_cg[1u64]
+    }
+    let def_cg = x86_aot_cache.compute_codegen_hash_128(x86_aot_cache.PrewarmOptions.default().jit, 0u64)
+    if def_cg[0u64] == codegen_hash_lo {
+        return def_cg[1u64]
+    }
+    0u64
+}
+
 priv fn cmd_aot_static_obj(
     opts: GlobalOptions,
     input: str,
     out_path: Option<str>,
     platform_raw: str,
     minos_raw: Option<str>,
-    chain_entry_offset: u32,
+    chain_entry_offset_override: Option<u32>,
 ) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
     if !port_manifest.is_regular_file(input) {
         fail usage_error("aot-static-obj: input file not found: $input")
@@ -233,14 +255,24 @@ priv fn cmd_aot_static_obj(
         fail usage_error("aot-static-obj: '$input' is not a v5-v9 .aot cache file (run `aot-prewarm` first to compile a PE32+ image to .aot)")
     }
 
+    let decoded = try { aot_format.decode(bytes.view_of())? } catch { e => fail runtime_error(format_aot_error(e)) }
+    let codegen_hash_lo = decoded.key.codegen_hash
+    let codegen_hash_hi = resolve_static_aot_codegen_hash_hi(codegen_hash_lo)
+    let is_pinned = aot_format.knob_bit_set(decoded.key.knobs, aot_format.KNOB_BIT_XMM_PIN)
+    let eff_chain_entry_offset: u32 = match chain_entry_offset_override {
+        .Some(ov) => ov
+        .None => if is_pinned { 0u32 } else { factory_bundle.DEFAULT_CHAIN_ENTRY_OFFSET }
+    }
+
     let emit_opts = factory_bundle.StaticAotEmitOptions {
         platform
         minos
-        codegen_hash_hi: 0u64
-        chain_entry_offset
+        codegen_hash_hi
+        chain_entry_offset: factory_bundle.DEFAULT_CHAIN_ENTRY_OFFSET
+        chain_entry_offset_override
     }
     let (obj_bytes, rep) = try {
-        factory_bundle.emit_static_aot_object_from_aot_bytes(bytes.view_of(), emit_opts)?
+        factory_bundle.emit_static_aot_object(decoded.name, decoded.key, decoded.image, emit_opts)?
     } catch {
         e => fail map_bundle(e)
     }
@@ -254,7 +286,7 @@ priv fn cmd_aot_static_obj(
 
     let desc_ver = factory_bundle.STATIC_AOT_DESC_VERSION
     if opts.json {
-        let o = factory_json.JsonObj.with_capacity(17)
+        let o = factory_json.JsonObj.with_capacity(21)
         o.str("input", input)
         o.str("output", dest)
         o.str("module_name", rep.module_name)
@@ -262,7 +294,10 @@ priv fn cmd_aot_static_obj(
         o.str("platform", rep.platform.as_str())
         o.u64("desc_version", desc_ver.to_u64())
         o.u64("desc_bytes", factory_bundle.STATIC_AOT_DESC_BYTES)
-        o.u64("chain_entry_offset", chain_entry_offset.to_u64())
+        o.bool("is_pinned", is_pinned)
+        o.u64("chain_entry_offset", eff_chain_entry_offset.to_u64())
+        o.str("codegen_hash_lo", factory_json.fmt_hex_prefixed(codegen_hash_lo, 16))
+        o.str("codegen_hash_hi", factory_json.fmt_hex_prefixed(codegen_hash_hi, 16))
         o.str("image_base", factory_json.fmt_hex_prefixed(rep.image_base, 16))
         o.u64("image_size", rep.image_size)
         o.u64("total_blocks", rep.total_blocks)
@@ -271,15 +306,16 @@ priv fn cmd_aot_static_obj(
         o.u64("linked_direct", rep.linked_direct)
         o.u64("linked_cond", rep.linked_cond)
         o.u64("got_count", rep.got_count)
+        o.u64("host_xfer_veneer_count", rep.host_xfer_veneer_count)
         o.u64("object_bytes", rep.object_bytes)
         return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("aot-static-obj", o.build()), opts.pretty)
     }
 
     let b = std.text.Builder.new()
     b.push_line("Emitted ARM64 static AOT Mach-O object (desc v$desc_ver) -> $dest")
-    b.push_line("  Module   : ${rep.module_name} (symbol=${rep.symbol_id}, platform=${rep.platform.as_str()}, chain_entry_offset=$chain_entry_offset)")
+    b.push_line("  Module   : ${rep.module_name} (symbol=${rep.symbol_id}, platform=${rep.platform.as_str()}, pinned=$is_pinned, chain_entry_offset=$eff_chain_entry_offset)")
     b.push_line("  Blocks   : ${rep.emitted_blocks}/${rep.total_blocks} emitted (skipped_reloc=${rep.skipped_reloc_blocks}, direct=${rep.linked_direct}, cond=${rep.linked_cond})")
-    b.push_line("  Size     : text=${rep.text_bytes} B, object=${rep.object_bytes} B, got=${rep.got_count}")
+    b.push_line("  Size     : text=${rep.text_bytes} B, object=${rep.object_bytes} B, got=${rep.got_count}, host_xfer_veneers=${rep.host_xfer_veneer_count}")
     CliOutput.ok_text(b.finish())
 }
 

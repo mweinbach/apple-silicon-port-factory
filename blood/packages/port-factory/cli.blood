@@ -164,7 +164,7 @@ pub enum Command {
         out_path: Option<str>
         platform: str
         minos: Option<str>
-        chain_entry_offset: u32
+        chain_entry_offset_override: Option<u32>
     }
     BundlePlan { args: BundlePlanArgs }
     BundleApp { args: BundleAppArgs }
@@ -381,7 +381,7 @@ pub fn format_help(topic: Option<str>) -> str {
             "isa-coverage" => "usage: port-factory isa-coverage <PATH...> [--max-bytes N] [--tsv] [--json [--pretty]]\n\nCompute per-binary static ISA coverage via x86-decode-ext (exhaustive db/isa_coverage.tsv --sync requires iced-x86 + ARM64 lowerer).\n"
             "aot-coverage" => "usage: port-factory aot-coverage <PE> (--aot <FILE.aot> | --aot-dir <DIR>) [--profile <PATH.tsv>] [--max-residuals N] [--strict] [--tsv] [--json [--pretty]]\n\nMeasure .pdata function coverage (and optional profile/*.tsv RVA and weighted-hit coverage) of a PE32+ image by a v5-v9 .aot cache image.\n"
             "macho-inspect" => "usage: port-factory macho-inspect <FILE...> [--symbols] [--static-aot] [--json [--pretty]]\n\nInspect 64-bit Mach-O and universal fat binaries (load commands, dylibs, rpaths, UUID, build versions, optional symbols/static AOT IDs).\n"
-            "aot-static-obj" => "usage: port-factory aot-static-obj <FILE.aot> [--out <FILE.aot.o>] [--platform ios|ios-sim|macos] [--minos <VER>] [--chain-entry-offset <N>] [--json [--pretty]]\n       port-factory aot-to-o <IN.aot> [<OUT.o>] [--platform ios|ios-sim|macos] [--minos <VER>] [--chain-entry-offset <N>] [--json [--pretty]]\n\nEmit a relocatable ARM64 Mach-O .aot.o object (StaticAotModuleDesc v7) from a v5-v9 .aot cache file (use aot-prewarm first to compile a PE32+ image to .aot). Aliases: static-aot-obj, aot-to-o.\n"
+            "aot-static-obj" => "usage: port-factory aot-static-obj <FILE.aot> [--out <FILE.aot.o>] [--platform ios|ios-sim|macos] [--minos <VER>] [--chain-entry-offset <N>] [--json [--pretty]]\n       port-factory aot-to-o <IN.aot> [<OUT.o>] [--platform ios|ios-sim|macos] [--minos <VER>] [--chain-entry-offset <N>] [--json [--pretty]]\n\nEmit a relocatable ARM64 Mach-O .aot.o object (StaticAotModuleDesc v7) from a v5-v9 .aot cache file (use aot-prewarm first to compile a PE32+ image to .aot). When --chain-entry-offset is omitted, uses 0 for pinned .aot images and 16 for unpinned images. Aliases: static-aot-obj, aot-to-o.\n"
             "bundle-plan" => "usage: port-factory bundle-plan --out-dir <DIR> --exe-src <FILE> --name <TITLE> --bundle-id <ID> [--exe <NAME>] [--platform macos|ios|ios-sim] [--app-name <STEM>] [--version <V>] [--short-version <V>] [--min-os <V>] [--sign <ID>] [--entitlements <PATH>] [--static-aot-modules <N>] [--no-pkg-info] [--json [--pretty]]\n\nCompute a pure macOS/iOS .app bundle assembly plan without writing files or spawning codesign/install_name_tool.\n"
             "bundle-app" | "steam-convert" => "usage: port-factory bundle-app <SOURCE> --out <APP.app> [--manifest <TOML>] [--runner <BIN>] [--exe <NAME>] [--name <TITLE>] [--bundle-id <ID>] [--min-os <VER>] [--sign <ID> | --no-sign] [--prewarm-aot | --no-prewarm-aot] [--static-aot] [--static-exe-base <HEX>] [--aot-max-blocks <N>] [--aot-threads <N>] [--symlink-game] [--no-verify] [--no-codesign-verify] [--force] [--json [--pretty]]\n\nPackage a self-contained macOS .app bundle using APFS CoW cloning, offline AOT prewarming (default --aot-max-blocks 0 = full 4,000,000 cap; --aot-threads defaults from PORT_AOT_THREADS; or signed Frameworks/libaot_*.dylib with --static-aot, auto-selecting 0x8140000000 for qualifying large DIR64-relocatable EXEs), codesign, and bundle verification.\n"
             "ios-bundle" => "usage: port-factory ios-bundle <SOURCE> --plan [--out <PATH.app|.ipa>] [--target device|sim] [--title <NAME>] [--bundle-id <ID>] [--exe <NAME>] [--deployment-target <VER>] [--team-id <TEAM>] [--sign <ID>] [--allow-adhoc-offline] [--provisioning-profile <FILE>] [--static-aot <FILE.aot.o>...] [--require-static-aot] [--increased-memory-limit] [--extended-virtual-addressing] [--profile <P>] [--json [--pretty]]\n\nOffline iOS .app/.ipa bundle planner (--plan) via factory-ios-sign with strict reverse-DNS validation, zero-MAP_JIT entitlements XML preview, and optional .mobileprovision inspection (cms_signature_verified: false). Building, linking, and signing runnable bundles without --plan requires Xcode/Cargo/codesign and exits 2.\n"
@@ -1356,8 +1356,7 @@ priv fn parse_aot_static_obj(
         }
         fail make_parse_err(hints, "usage: port-factory aot-static-obj <file.aot> [--out <file.aot.o>] [--platform ios|ios-sim|macos] [--minos <ver>] [--chain-entry-offset <n>]")
     }
-    let chain_entry_offset = chain_entry_opt ?? factory_bundle.DEFAULT_CHAIN_ENTRY_OFFSET
-    .AotStaticObj { input: move inp, out_path, platform, minos, chain_entry_offset }
+    .AotStaticObj { input: move inp, out_path, platform, minos, chain_entry_offset_override: chain_entry_opt }
 }
 
 priv fn take_sign_identity(rest: [str], mut i: u64, flag: str, hints: ScanHints) -> Option<str> fails { ParseError } {

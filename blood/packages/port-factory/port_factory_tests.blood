@@ -1376,15 +1376,38 @@ priv layer AotPeekGuardFs(max_bytes: u64): std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
-priv fn make_linked_test_aot(name: str, image_base: u64, codegen_hash: u64) -> Vec<u8> fails { aot_format.AotError } {
+priv fn make_linked_test_aot_with_opts(
+    name: str,
+    image_base: u64,
+    codegen_hash: u64,
+    knobs: u64,
+    with_got: bool,
+) -> Vec<u8> fails { aot_format.AotError } {
     let key = aot_format.AotKey {
         image_hash: [0x2233_4455_6677_8899u64, 0xAABB_CCDD_EEFF_0011u64]
         image_base
         image_size: 0x3000u64
         codegen_hash
-        knobs: 0u64
+        knobs
     }
     let off = aot_format.AOT_STUBS_BYTES.to_u32()
+    let reloc_n: u32 = if with_got { 1u32 } else { 0u32 }
+    let relocs: Vec<aot_format.RelocEnt> = if with_got {
+        [
+            aot_format.RelocEnt {
+                slot_off: off + 8u32
+                kind: aot_format.RELOC_QPC_STATE | aot_format.RELOC_GOT_FLAG
+                bail: false
+                va: 0u64
+                src: 0u64
+            },
+        ]
+    } else {
+        []
+    }
+    let w2: u32 = if with_got { 0x9000_0000u32 } else { 0xD503_201Fu32 }
+    let w3: u32 = if with_got { 0xF940_0000u32 } else { 0xD503_201Fu32 }
+    let fallback_off: u32 = if with_got { off + 16u32 } else { off + 8u32 }
     let img = aot_format.Image {
         stub_banks: [0u32]
         blocks: [
@@ -1398,6 +1421,8 @@ priv fn make_linked_test_aot(name: str, image_base: u64, codegen_hash: u64) -> V
                 insn_count: 2u16
                 link_lo: 0u32
                 link_n: 1u32
+                reloc_lo: 0u32
+                reloc_n
             },
             aot_format.BlockEnt {
                 ip: image_base + 0x1020u64
@@ -1412,19 +1437,24 @@ priv fn make_linked_test_aot(name: str, image_base: u64, codegen_hash: u64) -> V
         links: [
             aot_format.LinkEnt {
                 site_off: off + 4u32
-                fallback_off: off + 8u32
+                fallback_off
                 cond_off: aot_format.NO_COND_OFF
                 target: image_base + 0x1020u64
             },
         ]
+        relocs: move relocs
         code: [
-            0xD503_201Fu32, 0x1400_0001u32, 0xD503_201Fu32, 0xD503_201Fu32, 0xD503_201Fu32, 0xD65F_03C0u32,
+            0xD503_201Fu32, 0x1400_0001u32, w2, w3, 0xD503_201Fu32, 0xD65F_03C0u32,
             0xD503_201Fu32, 0xD503_201Fu32, 0xD503_201Fu32, 0xD503_201Fu32, 0xD503_201Fu32, 0xD65F_03C0u32,
         ]
         code_words_len: 12u64
         blocks_sorted: true
     }
     aot_format.encode(name, key, img, 0u32)?
+}
+
+priv fn make_linked_test_aot(name: str, image_base: u64, codegen_hash: u64) -> Vec<u8> fails { aot_format.AotError } {
+    make_linked_test_aot_with_opts(name, image_base, codegen_hash, 0u64, false)?
 }
 
 priv fn make_large_test_aot(name: str, image_base: u64) -> Vec<u8> fails { aot_format.AotError } {
@@ -1507,6 +1537,103 @@ test "aot-static-obj v7 descriptor chain_entry_offset and aot-to-o alias" {
         assert run_args(["aot-to-o", "/w/linked.aot", "/w/a.o", "/w/extra.o"]).exit_code == factory_json.exit_codes.USAGE_ERROR
         assert run_args(["aot-static-obj", "/w/linked.aot", "/w/unexpected.o"]).exit_code == factory_json.exit_codes.USAGE_ERROR
         assert run_args(["aot-static-obj", "/w/linked.aot", "--chain-entry-offset", "0", "--chain-entry-offset", "16"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+    }
+}
+
+priv fn macho_has_undef_sym(bytes: [u8], name: str) -> bool fails { factory_bundle.BundleError } {
+    let info = factory_bundle.inspect_macho(bytes)?
+    let syms = factory_bundle.read_symbols(bytes, info)?
+    for s in syms {
+        let is_undef_ext = (s.n_type & factory_bundle.N_EXT) != 0u8
+            && (s.n_type & factory_bundle.N_TYPE_MASK) == factory_bundle.N_UNDF
+        if is_undef_ext && s.name == name {
+            return true
+        }
+    }
+    false
+}
+
+test "aot-static-obj pinned abi chain_entry_offset_override and codegen_hash_hi" {
+    assert x86_aot_cache.CACHE_SCHEMA_VERSION == 4u64
+    let cg_runner = x86_aot_cache.compute_codegen_hash_128(x86_aot_cache.runner_aot_jit_opts(), 0u64)
+    let cg_lse2 = x86_aot_cache.compute_codegen_hash_128(x86_aot_cache.runner_aot_jit_opts_with_lse2(true), 0u64)
+    let cg_def = x86_aot_cache.compute_codegen_hash_128(x86_aot_cache.PrewarmOptions.default().jit, 0u64)
+    assert cg_runner[1u64] != 0u64
+    assert resolve_static_aot_codegen_hash_hi(cg_runner[0u64]) == cg_runner[1u64]
+    assert resolve_static_aot_codegen_hash_hi(cg_lse2[0u64]) == cg_lse2[1u64]
+    assert resolve_static_aot_codegen_hash_hi(cg_def[0u64]) == cg_def[1u64]
+    assert resolve_static_aot_codegen_hash_hi(0x1122_3344_5566_7788u64) == 0u64
+
+    // CLI parser keeps `chain_entry_offset_override == .None` unless explicitly supplied.
+    let p_def = parse_args(["aot-static-obj", "/w/p.aot"])?
+    assert p_def.command is .AotStaticObj { chain_entry_offset_override: ov_def, .. } && ov_def.is_none()
+    let p_16 = parse_args(["aot-static-obj", "/w/p.aot", "--chain-entry-offset", "16"])?
+    assert p_16.command is .AotStaticObj { chain_entry_offset_override: ov_16, .. } && ov_16 == .Some(16u32)
+    let p_alias_def = parse_args(["aot-to-o", "/w/p.aot", "/w/p.o"])?
+    assert p_alias_def.command is .AotStaticObj { chain_entry_offset_override: ov_ad, .. } && ov_ad.is_none()
+    let p_alias_0 = parse_args(["aot-to-o", "/w/p.aot", "/w/p.o", "--chain-entry-offset", "0"])?
+    assert p_alias_0.command is .AotStaticObj { chain_entry_offset_override: ov_a0, .. } && ov_a0 == .Some(0u32)
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+        let pinned_knobs = (1u64 << aot_format.KNOB_BIT_XMM_PIN)
+            | (1u64 << aot_format.KNOB_BIT_RAS)
+            | (1u64 << aot_format.KNOB_BIT_AOT_PROBE)
+        write_bin(
+            "/w/pinned_got.aot",
+            make_linked_test_aot_with_opts("pinned.dll", 0x1_4000_0000u64, cg_runner[0u64], pinned_knobs, true)?,
+        )?
+
+        // Omitting `--chain-entry-offset` on a pinned .aot selects offset 0 and propagates `codegen_hash_hi`.
+        let rp = run_args(["aot-static-obj", "/w/pinned_got.aot", "--out", "/w/p0.aot.o", "--platform", "macos", "--json"])
+        std.r#test.assert_msg(rp.exit_code == 0, "aot-static-obj pinned failed: ${rp.stdout}\n${rp.stderr}")
+        let ep = factory_json.parse_envelope(rp.stdout)?
+        assert ep.data.get("is_pinned") is .Some(v) && v.as_bool() == .Some(true)
+        assert ep.data.get("chain_entry_offset") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert ep.data.get("got_count") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert ep.data.get("host_xfer_veneer_count") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert ep.data.get("codegen_hash_lo") is .Some(v) && v.as_str() == .Some(factory_json.fmt_hex_prefixed(cg_runner[0u64], 16))
+        assert ep.data.get("codegen_hash_hi") is .Some(v) && v.as_str() == .Some(factory_json.fmt_hex_prefixed(cg_runner[1u64], 16))
+
+        let obj_p0 = std.sys.Fs.read("/w/p0.aot.o")?
+        let info_p0 = factory_bundle.inspect_macho(obj_p0.view_of())?
+        let desc_off = info_p0.sections[3].offset.to_u64()
+        let hdr = factory_bundle.read_static_aot_desc(obj_p0.view_of()[desc_off..(desc_off + factory_bundle.STATIC_AOT_DESC_SIZE)])?
+        assert hdr.is_pinned()
+        assert hdr.codegen_hash_lo == cg_runner[0u64]
+        assert hdr.codegen_hash_hi == cg_runner[1u64]
+        assert macho_has_undef_sym(obj_p0.view_of(), "_port_static_aot_host_xfer")?
+        let code_p0 = info_p0.sections[1].offset.to_u64()
+        // Target 4096 + 24 + 0 = 4120 from site 4100 -> +20 bytes = +5 words.
+        assert port_bytes.read_u32_le(obj_p0.view_of(), code_p0 + 4100u64)? == 0x1400_0005u32
+
+        // Explicit `--chain-entry-offset 16` overrides automatic 0 on pinned .aot.
+        let rp16 = run_args(["aot-to-o", "/w/pinned_got.aot", "/w/p16.aot.o", "--platform", "macos", "--chain-entry-offset", "16", "--json"])
+        std.r#test.assert_msg(rp16.exit_code == 0, "aot-to-o pinned override failed: ${rp16.stdout}\n${rp16.stderr}")
+        let ep16 = factory_json.parse_envelope(rp16.stdout)?
+        assert ep16.data.get("chain_entry_offset") is .Some(v) && v.as_u64() == .Some(16u64)
+        let obj_p16 = std.sys.Fs.read("/w/p16.aot.o")?
+        let info_p16 = factory_bundle.inspect_macho(obj_p16.view_of())?
+        let code_p16 = info_p16.sections[1].offset.to_u64()
+        // Target 4096 + 24 + 16 = 4136 from site 4100 -> +36 bytes = +9 words.
+        assert port_bytes.read_u32_le(obj_p16.view_of(), code_p16 + 4100u64)? == 0x1400_0009u32
+
+        // End-to-end `aot-prewarm` -> `aot-static-obj` produces pinned v7 desc with matching 128-bit codegen_hash.
+        write_bin("/bin/pin.exe", make_test_pe_with_sections(b"\xB8\x07\x00\x00\x00\xC3", b"")?)?
+        let pw = run_args(["aot-prewarm", "/bin/pin.exe", "--out", "/w/pin.aot"])
+        std.r#test.assert_msg(pw.exit_code == 0, "aot-prewarm pin failed: ${pw.stdout}\n${pw.stderr}")
+        let so = run_args(["aot-static-obj", "/w/pin.aot", "--out", "/w/pin.aot.o", "--platform", "macos", "--json"])
+        std.r#test.assert_msg(so.exit_code == 0, "aot-static-obj pin failed: ${so.stdout}\n${so.stderr}")
+        let eso = factory_json.parse_envelope(so.stdout)?
+        assert eso.data.get("is_pinned") is .Some(v) && v.as_bool() == .Some(true)
+        assert eso.data.get("chain_entry_offset") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert eso.data.get("host_xfer_veneer_count") is .Some(v) && (v.as_u64() ?? 0u64) >= 1u64
+        let pin_obj = std.sys.Fs.read("/w/pin.aot.o")?
+        let pin_info = factory_bundle.inspect_macho(pin_obj.view_of())?
+        let pin_doff = pin_info.sections[3].offset.to_u64()
+        let pin_hdr = factory_bundle.read_static_aot_desc(pin_obj.view_of()[pin_doff..(pin_doff + factory_bundle.STATIC_AOT_DESC_SIZE)])?
+        assert pin_hdr.is_pinned()
+        assert pin_hdr.codegen_hash_lo == cg_runner[0u64]
+        assert pin_hdr.codegen_hash_hi == cg_runner[1u64]
     }
 }
 
@@ -1593,6 +1720,8 @@ test "bundle-app prewarm defaults and macos static-aot v7 dylib link verify clea
     let link_args = build_static_aot_link_args("/s/a.aot.o", "/fw/libaot_a.dylib", "libaot_a.dylib")
     assert link_args.contains("-mmacosx-version-min=14.0")
     assert link_args.contains("-dynamiclib")
+    assert link_args.contains("-Wl,-U,_port_static_aot_register_desc")
+    assert link_args.contains("-Wl,-U,_port_static_aot_host_xfer")
 
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         let tmp = std.r#test.TempDir.with_prefix("port_factory_saot_link_")?
@@ -1626,6 +1755,7 @@ test "bundle-app prewarm defaults and macos static-aot v7 dylib link verify clea
         let dinfo = factory_bundle.inspect_macho(dylib_bytes.view_of())?
         assert dinfo.build_versions.len() >= 1
         assert dinfo.build_versions[0].minos == factory_bundle.default_static_aot_minos(.MacOs)
+        assert !macho_has_undef_sym(dylib_bytes.view_of(), "_port_static_aot_host_xfer")?
         let ids = factory_bundle.linked_static_aot_module_ids(dylib_bytes.view_of())?
         assert ids.len() == 1
 
@@ -1641,10 +1771,44 @@ test "bundle-app prewarm defaults and macos static-aot v7 dylib link verify clea
         write_bin(std.path.join(app_root, "Contents/PkgInfo"), [b"APPL????"[0], b"APPL????"[1], b"APPL????"[2], b"APPL????"[3], b"APPL????"[4], b"APPL????"[5], b"APPL????"[6], b"APPL????"[7]])?
         write_bin(std.path.join(app_root, "Contents/MacOS/Sample"), make_minimal_arm64_exec(factory_bundle.PLATFORM_MACOS))?
 
-        let bv = run_args(["bundle-verify", app_root, "--json"])
+        let bv = run_args(["bundle-verify", app_root.clone(), "--json"])
         std.r#test.assert_msg(bv.exit_code == 0, "bundle-verify failed: ${bv.stdout}\n${bv.stderr}")
         let bv_env = factory_json.parse_bundle_verify_envelope(bv.stdout)?
         assert bv_env.data is .Some(d) && d.passed_bundles == 1 && d.failed_bundles == 0
+
+        // Also link a pinned + GOT `.aot.o` (and an unpinned GOT `.aot.o`) referencing `_port_static_aot_host_xfer`.
+        let cg_runner = x86_aot_cache.compute_codegen_hash_128(x86_aot_cache.runner_aot_jit_opts(), 0u64)
+        let pinned_knobs = (1u64 << aot_format.KNOB_BIT_XMM_PIN)
+            | (1u64 << aot_format.KNOB_BIT_RAS)
+            | (1u64 << aot_format.KNOB_BIT_AOT_PROBE)
+        let cases: [(str, u64, u64); 2] = [
+            ("pinned.dll", cg_runner[0u64], pinned_knobs),
+            ("gotonly.dll", 0xCAFE_1234u64, 0u64),
+        ]
+        for c in cases {
+            let mod_name = c.0
+            let mod_aot = std.path.join(root, "$mod_name.aot")
+            let mod_obj = std.path.join(root, "$mod_name.aot.o")
+            let mod_dy_name = "libaot_${sanitize_dylib_stem("$mod_name.aot.o")}.dylib"
+            let mod_dy = std.path.join(app_root, "Contents/Frameworks/$mod_dy_name")
+            write_bin(mod_aot, make_linked_test_aot_with_opts(mod_name, 0x1_4000_0000u64, c.1, c.2, true)?)?
+            let er = run_args(["aot-to-o", mod_aot, mod_obj.clone(), "--platform", "macos"])
+            std.r#test.assert_msg(er.exit_code == 0, "aot-to-o $mod_name failed: ${er.stderr}")
+            let ob = std.sys.Fs.read(mod_obj)?
+            assert macho_has_undef_sym(ob.view_of(), "_port_static_aot_host_xfer")?
+            let la = build_static_aot_link_args(mod_obj, mod_dy, mod_dy_name)
+            let lo = run_tool_status("xcrun", la.view_of())?
+            std.r#test.assert_msg(output_exit_code(lo) == 0i32, "xcrun clang $mod_name failed: ${lo.stderr}")
+            std.r#test.assert_msg(lo.stderr.trim().is_empty(), "unexpected linker warning for $mod_name: ${lo.stderr}")
+            let db = std.sys.Fs.read(mod_dy)?
+            assert factory_bundle.linked_static_aot_module_ids(db.view_of())?.len() == 1
+        }
+        let marked3 = factory_bundle.mark_plist_static_aot(base_plist, 3u64)?
+        write_txt(std.path.join(app_root, "Contents/Info.plist"), marked3)?
+        let bv3 = run_args(["bundle-verify", app_root, "--json"])
+        std.r#test.assert_msg(bv3.exit_code == 0, "bundle-verify 3 dylibs failed: ${bv3.stdout}\n${bv3.stderr}")
+        let bv3_env = factory_json.parse_bundle_verify_envelope(bv3.stdout)?
+        assert bv3_env.data is .Some(d) && d.passed_bundles == 1 && d.failed_bundles == 0
     }
 }
 
