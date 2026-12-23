@@ -1188,27 +1188,61 @@ test "parity ext neon sse2 packed int fp nan minmax mxcsr bailout and alignment"
                 assert eng_j.last_jit_stats().bailouts >= 1u64
             }
 
-            // 7 legacy SSE bitwise ops with unaligned memory operand stay on baseline `x86_jit`
-            // matching `x86_interp` with zero divergence and zero spurious bailouts.
-            let p_bw = code_pg + 0xD0u64
-            port_guest_mem.write_from(p_bw, [
-                0x0Fu8, 0x57u8, 0x41u8, 0x01u8,       // xorps xmm0, [rcx+1]
-                0x66u8, 0x0Fu8, 0x54u8, 0x41u8, 0x03u8, // andpd xmm0, [rcx+3]
-                0x0Fu8, 0x56u8, 0x41u8, 0x05u8,       // orps xmm0, [rcx+5]
-                0x66u8, 0x0Fu8, 0xEFu8, 0x41u8, 0x07u8, // pxor xmm0, [rcx+7]
+            // All 7 legacy SSE bitwise ops enforce 16-byte `#GP` alignment across
+            // `x86_interp`, baseline `x86_jit`, and `x86_jit_ext`: misaligned memory
+            // operands bail out to interpreter `#GP`, while aligned operands execute
+            // through `x86_jit_ext` with zero bailouts.
+            let p_xorps = code_pg + 0xD0u64
+            let p_xorpd = code_pg + 0xE0u64
+            let p_pxor = code_pg + 0xF0u64
+            let p_andps = code_pg + 0x100u64
+            let p_andpd = code_pg + 0x110u64
+            let p_orps = code_pg + 0x120u64
+            let p_orpd = code_pg + 0x130u64
+            port_guest_mem.write_from(p_xorps, [0x0Fu8, 0x57u8, 0x41u8, 0x01u8, 0xC3u8])?         // xorps xmm0, [rcx+1]
+            port_guest_mem.write_from(p_xorpd, [0x66u8, 0x0Fu8, 0x57u8, 0x41u8, 0x02u8, 0xC3u8])? // xorpd xmm0, [rcx+2]
+            port_guest_mem.write_from(p_pxor, [0x66u8, 0x0Fu8, 0xEFu8, 0x41u8, 0x03u8, 0xC3u8])?  // pxor xmm0, [rcx+3]
+            port_guest_mem.write_from(p_andps, [0x0Fu8, 0x54u8, 0x41u8, 0x04u8, 0xC3u8])?         // andps xmm0, [rcx+4]
+            port_guest_mem.write_from(p_andpd, [0x66u8, 0x0Fu8, 0x54u8, 0x41u8, 0x05u8, 0xC3u8])? // andpd xmm0, [rcx+5]
+            port_guest_mem.write_from(p_orps, [0x0Fu8, 0x56u8, 0x41u8, 0x06u8, 0xC3u8])?          // orps xmm0, [rcx+6]
+            port_guest_mem.write_from(p_orpd, [0x66u8, 0x0Fu8, 0x56u8, 0x41u8, 0x08u8, 0xC3u8])?  // orpd xmm0, [rcx+8]
+            for pbw in [p_xorps, p_xorpd, p_pxor, p_andps, p_andpd, p_orps, p_orpd] {
+                ci.reset()
+                cj.reset()
+                ci.write_gpr(.RSP, rsp_top)
+                cj.write_gpr(.RSP, rsp_top)
+                let bargs = x86_exec.GuestArgs.regs(data_pg, 0u64, 0u64, 0u64)
+                    .with_xmm(0u8, 0xAAAA_5555_FFFF_0000u64, 0x1234_5678_9ABC_DEF0u64)
+                let bwi = eng_i.call_guest_no_hooks(mut ci, pbw, clone_args(bargs), 32u64)?
+                let bwj = eng_j.call_guest_jit_no_hooks(mut cj, pbw, bargs, 32u64)?
+                assert bwi == bwj
+                assert bwj == .Fault { status: win32_abi_core.EXCEPTION_ACCESS_VIOLATION, addr: 0u64, rip: pbw, steps: 1u64 }
+                assert_cpu_arch_eq(ci, cj)
+                assert eng_j.last_jit_stats().bailouts >= 1u64
+                assert eng_j.last_jit_stats().interp_insns >= 1u64
+            }
+
+            let p_bw_al = code_pg + 0x140u64
+            port_guest_mem.write_from(p_bw_al, [
+                0x0Fu8, 0x57u8, 0x01u8,                 // xorps xmm0, [rcx]
+                0x66u8, 0x0Fu8, 0x54u8, 0x41u8, 0x10u8, // andpd xmm0, [rcx+0x10]
+                0x0Fu8, 0x56u8, 0x41u8, 0x20u8,         // orps xmm0, [rcx+0x20]
+                0x66u8, 0x0Fu8, 0xEFu8, 0x41u8, 0x30u8, // pxor xmm0, [rcx+0x30]
                 0xC3u8,
             ])?
             ci.reset()
             cj.reset()
             ci.write_gpr(.RSP, rsp_top)
             cj.write_gpr(.RSP, rsp_top)
-            let bargs = x86_exec.GuestArgs.regs(data_pg, 0u64, 0u64, 0u64)
+            let aargs = x86_exec.GuestArgs.regs(data_pg, 0u64, 0u64, 0u64)
                 .with_xmm(0u8, 0xAAAA_5555_FFFF_0000u64, 0x1234_5678_9ABC_DEF0u64)
-            let bwi = eng_i.call_guest_no_hooks(mut ci, p_bw, clone_args(bargs), 32u64)?
-            let bwj = eng_j.call_guest_jit_no_hooks(mut cj, p_bw, bargs, 32u64)?
-            assert bwi == bwj
+            let bai = eng_i.call_guest_no_hooks(mut ci, p_bw_al, clone_args(aargs), 32u64)?
+            let baj = eng_j.call_guest_jit_no_hooks(mut cj, p_bw_al, aargs, 32u64)?
+            assert bai == baj
             assert_cpu_arch_eq(ci, cj)
             assert eng_j.last_jit_stats().bailouts == 0u64
+            assert eng_j.last_jit_stats().jit_insns == 5u64
+            assert state_is_ext_block(obs, p_bw_al)
         }
     }
 }
@@ -1915,6 +1949,8 @@ test "parity hw_fpcr gs_teb and baseline vex lowering" {
         defer { let _ = try eng_i.close() }
 
         let tuned = JitExecState.new_tuned(0u32, 64u32)
+        assert state_jit_opts(tuned) == x86_jit.JitOptions.new_tuned()
+        assert !tuned.has_afp()
         provide { JitRunnerLive(move tuned) } {
             let eng_j = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
             defer { let _ = try eng_j.destroy_jit() }
@@ -2047,9 +2083,7 @@ test "aot_table with aot_only runs precompiled block and falls back without MAP_
         let p_interp = code_pg + 0x20u64
         port_guest_mem.write_from(p_interp, [0xB8u8, 0x78u8, 0x56u8, 0x00u8, 0x00u8, 0xC3u8])?
 
-        let opts = x86_jit.JitOptions.default()
-        opts.hw_fpcr = true
-        opts.gs_teb = true
+        let opts = x86_jit.JitOptions.new_tuned()
         let dc = x86_exec.DecodeCache.with_capacity(64u64)
         let insns = x86_jit.decode_guest_block(p_aot, opts.max_insns, 64u32, mut dc)?
         let aot_arena = x86_exec.JitArena.with_default_size()?
@@ -2129,9 +2163,7 @@ test "aot invalidate range cross state fast_gen tso mismatch and block flags" {
         port_guest_mem.write_from(p_s, [0xB8u8, 0x44u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])?
         port_guest_mem.write_from(p_u, [0xB8u8, 0x55u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])?
 
-        let opts = x86_jit.JitOptions.default()
-        opts.hw_fpcr = true
-        opts.gs_teb = true
+        let opts = x86_jit.JitOptions.new_tuned()
         let dc = x86_exec.DecodeCache.with_capacity(64u64)
         let ins_a = x86_jit.decode_guest_block(p_a, opts.max_insns, 64u32, mut dc)?
         let .Compiled(blk_a) = x86_jit.compile_block_outcome(ins_a.view_of(), opts)? else {

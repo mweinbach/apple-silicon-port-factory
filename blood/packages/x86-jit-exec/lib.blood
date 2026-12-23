@@ -25,13 +25,12 @@
 ///   targets are never inserted into `IcTable`, so `[RSP - 8 .. RSP)` is never
 ///   written before confirming a target is a non-host compiled guest block.
 /// - **7 legacy SSE bitwise ops (`xorps`/`xorpd`/`pxor`/`andps`/`andpd`/`orps`/
-///   `orpd`):** `x86_interp` currently permits unaligned memory operands on these
-///   7 ops (see `x86_interp/sse_ops.blood`). Their memory-operand forms remain on
-///   baseline `x86_jit` to match `x86_interp` with zero divergence and zero
-///   spurious bailouts, while register-register forms and all other SSE/SSE2 ops
-///   (including `movaps`/`movapd`/`movdqa`, `andnps`/`andnpd`/`pand`/`pandn`/
-///   `por`, and packed int/FP) compile through `x86_jit_ext` with strict 16-byte
-///   `#GP` alignment and `MXCSR` guards.
+///   `orpd`):** `x86_interp`, baseline `x86_jit`, and `x86_jit_ext` all enforce
+///   strict 16-byte `#GP` alignment on memory operands (matching
+///   `movaps`/`movapd`/`movdqa`, `andnps`/`andnpd`/`pand`/`pandn`/`por`, and
+///   packed int/FP), so both register-register and memory-operand forms are
+///   eligible for `x86_jit_ext` and misaligned accesses bail out to `x86_interp`
+///   to raise `#GP`.
 ///
 /// Call `engine.close_jit()` / `engine.destroy_jit()` before dropping the engine so
 /// cached block metadata and `IcTable` pages are cleared prior to unmapping
@@ -541,7 +540,10 @@ pub fn JitExecState.set_aot_table(mut state: JitExecState, move table: AotCodeTa
 /// `MAP_JIT` / `IcTable` (zero `MAP_JIT` runtime mode).
 pub fn JitExecState.set_aot_only(state: JitExecState, enabled: bool) {
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
-        slot.aot_only = enabled
+        if slot.aot_only != enabled {
+            slot.aot_only = enabled
+            bump_fast_gen(mut slot)
+        }
         if enabled {
             ensure_fast_map_locked(mut slot)
         }
@@ -620,13 +622,15 @@ pub fn JitExecState.with_ic_capacity(
     state_with_ic_capacity(cfg, chaining, ext, ic_capacity)
 }
 
-/// Construct a default `JitExecState` tuned with `hot_threshold`, `ic_capacity`,
-/// and hardware `FPCR` tracking (`hw_fpcr = true`, so `FTZ == DAZ` and all 4
-/// rounding modes stay inside JIT without bailing out to `x86_interp`).
+/// Construct a `JitExecState` tuned with `x86_jit.JitOptions.new_tuned()`
+/// (`tso = true`, `emit_chain_slots = true`, `hw_fpcr = true`, `gs_teb = true`,
+/// `track_last_bits = false`, `exact_nan = false`, `stack_tso = false`),
+/// `hot_threshold`, and `ic_capacity`. `has_afp` defaults to `false`; callers
+/// that probe host `port_guest_mem.cpu_features()` enable it via `set_has_afp`
+/// or `with_exec_config`.
 pub fn JitExecState.new_tuned(hot_threshold: u32, ic_capacity: u32) -> JitExecState {
     let cfg = x86_jit.JitRunConfig.default()
-    cfg.opts.hw_fpcr = true
-    cfg.opts.gs_teb = true
+    cfg.opts = x86_jit.JitOptions.new_tuned()
     let st = state_with_ic_capacity(cfg, .Enabled, .Enabled, ic_capacity)
     if hot_threshold > 0u32 {
         st.set_hot_threshold(hot_threshold)
@@ -1002,26 +1006,10 @@ priv fn is_ic_cf(ins: x86_ir.DecodedInsn) -> bool {
     }
 }
 
-/// The 7 legacy SSE bitwise ops whose memory-operand forms remain unaligned-tolerant
-/// in `x86_interp/sse_ops.blood` and `x86_jit/lower_sse.blood`.
-priv fn is_legacy_unaligned_bitwise_mem(ins: x86_ir.DecodedInsn) -> bool {
-    if ins.is_lock() || ins.op_count < 2u8 || ins.op(1u8).kind != .Mem {
-        return false
-    }
-    match ins.mnemonic {
-        .Xorps | .Xorpd | .Pxor | .Andps | .Andpd | .Orps | .Orpd => true
-        _ => false
-    }
-}
-
-priv fn is_ext_eligible(ins: x86_ir.DecodedInsn) -> bool {
-    x86_jit_ext.is_ext_mnemonic(ins) && !is_legacy_unaligned_bitwise_mem(ins)
-}
-
 /// Return `true` iff `ins` is either exclusively supported by `x86_jit_ext` or
 /// lowered with a strictly stronger implementation (`cmovcc` branchless `csel`).
 priv fn is_preferred_ext_insn(ins: x86_ir.DecodedInsn) -> bool {
-    if !is_ext_eligible(ins) {
+    if !x86_jit_ext.is_ext_mnemonic(ins) {
         return false
     }
     if ins.is_lock() {
@@ -1126,7 +1114,7 @@ priv fn compile_slice_for_slot(
 
     let ext_prefix: u64 = 0u64
     let has_preferred = false
-    while ext_prefix < m && is_ext_eligible(slice[ext_prefix]) {
+    while ext_prefix < m && x86_jit_ext.is_ext_mnemonic(slice[ext_prefix]) {
         if is_preferred_ext_insn(slice[ext_prefix]) {
             has_preferred = true
         }
@@ -2053,6 +2041,12 @@ priv fn invalidate_state_range(
 }
 
 // Private white-box inspection helpers used solely by `x86_jit_exec_tests.blood`.
+priv fn state_jit_opts(state: JitExecState) -> x86_jit.JitOptions {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.cfg.opts
+    }
+}
+
 priv fn state_fast_gen(state: JitExecState) -> u32 {
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
         slot.fast_gen
