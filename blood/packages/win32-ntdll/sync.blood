@@ -1000,6 +1000,27 @@ pub fn rtl_delete_critical_section(
     STATUS_SUCCESS
 }
 
+/// `RtlIsCriticalSectionLockedByThread(CriticalSection)`.
+/// Reads `RTL_CRITICAL_SECTION.OwningThread` (`+0x10`) unaligned-safely via
+/// `port_guest_mem.rd_u64` and returns `1` iff it matches the calling thread ID.
+pub fn rtl_is_critical_section_locked_by_thread(
+    cs_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if cs_va == 0 {
+        return 0u32
+    }
+    let .Some(owner_va) = checked_add64(cs_va, win32_rt_base.CRITSEC_OFF_OWNING_THREAD) else {
+        return 0u32
+    }
+    if checked_add64(owner_va, 8).is_none() {
+        return 0u32
+    }
+    let .Ok(owner) = try port_guest_mem.rd_u64(owner_va) else {
+        return 0u32
+    }
+    if owner == current_tid_u64() { 1u32 } else { 0u32 }
+}
+
 // ---------------------------------------------------------------------------
 // SRW locks (`RTL_SRWLOCK`)
 // ---------------------------------------------------------------------------

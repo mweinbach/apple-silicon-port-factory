@@ -968,3 +968,192 @@ test "unaligned plus one buffers and win64 dispatch with registry" {
         set_last_error(saved_err)
     }
 }
+
+test "extended user32, gdi32, and advapi32 exports" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        let page = port_guest_mem.vm_alloc(0, TEST_PAGE_SIZE, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, TEST_PAGE_SIZE)).is_ok() }
+
+        assert EXPORT_COUNT == 161u64
+        assert USER32_EXPORT_COUNT + GDI32_EXPORT_COUNT + ADVAPI32_EXPORT_COUNT == EXPORT_COUNT
+        assert export_entry(EXPORT_SEND_MESSAGE_W) is .Some(e_sm) && e_sm.symbol == "SendMessageW"
+        assert export_entry(EXPORT_MESSAGE_BOX_A) is .Some(e_mb) && e_mb.symbol == "MessageBoxA"
+
+        let reg = win32_abi_core.DllRegistry.new()
+        assert register_exports(mut reg) == EXPORT_COUNT
+        for pair in [
+            ("user32.dll", "DrawFocusRect"),
+            ("user32.dll", "EnableWindow"),
+            ("user32.dll", "FillRect"),
+            ("user32.dll", "GetSysColor"),
+            ("user32.dll", "InvalidateRect"),
+            ("user32.dll", "SendMessageW"),
+            ("user32.dll", "GetActiveWindow"),
+            ("user32.dll", "GetWindowLongA"),
+            ("user32.dll", "GetWindowLongPtrA"),
+            ("user32.dll", "MessageBoxA"),
+            ("user32.dll", "GetMonitorInfoW"),
+            ("user32.dll", "FindWindowExA"),
+            ("user32.dll", "RegisterWindowMessageW"),
+            ("user32.dll", "SendInput"),
+            ("gdi32.dll", "CreateDIBSection"),
+            ("gdi32.dll", "CreatePen"),
+            ("gdi32.dll", "CreateSolidBrush"),
+            ("advapi32.dll", "AllocateLocallyUniqueId"),
+            ("advapi32.dll", "PrivilegeCheck"),
+            ("advapi32.dll", "ChangeServiceConfig2W"),
+            ("advapi32.dll", "QueryServiceConfig2W"),
+            ("advapi32.dll", "RegCreateKeyTransactedW"),
+            ("advapi32.dll", "RegDeleteTreeW"),
+            ("advapi32.dll", "RegFlushKey"),
+            ("advapi32.dll", "RegNotifyChangeKeyValue"),
+        ] {
+            assert (try reg.resolve_name(pair.0, pair.1)).is_ok()
+        }
+
+        let st = UserGdiAdvapiState.new()
+        defer st.gdi32.destroy()
+        provide { GuestWndProc.Zero } {
+            // GetSysColor, MessageBoxA, SendInput.
+            assert dispatch_export(mut st, "user32.dll", "GetSysColor", Win64Args.from_regs(5, 0, 0, 0, 0)) == .Some(0x00FF_FFFFu64)
+            assert dispatch_export(mut st, "user32.dll", "GetSysColor", Win64Args.from_regs(8, 0, 0, 0, 0)) == .Some(0u64)
+            assert dispatch_export(mut st, "user32.dll", "MessageBoxA", Win64Args.default()) == .Some(1u64)
+            assert dispatch_export(mut st, "user32.dll", "SendInput", Win64Args.from_regs(1, page, 40, 0, 0)) == .Some(0u64)
+
+            // GetMonitorInfoW (MONITORINFOEXW = 104 bytes).
+            let mi_va = page + 0x100
+            let _ = guest_write_u32(mi_va, 104u32)
+            assert dispatch_export(mut st, "user32.dll", "GetMonitorInfoW", Win64Args.from_regs(HMONITOR_PRIMARY_PSEUDO, mi_va, 0, 0, 0)) == .Some(1u64)
+            assert guest_read_u32(mi_va + 36) == .Some(1u32)
+            assert win32_rt_base.read_wstr_u16(mi_va + 40, 32)? == "\\\\.\\DISPLAY1"
+
+            // RegisterWindowMessageW monotonic & case-insensitive in 0xC000..=0xFFFF.
+            let msg1_va = page + 0x200
+            let msg2_va = page + 0x240
+            let msg3_va = page + 0x280
+            let _ = guest_write_exact(msg1_va, win32_rt_base.utf8_to_utf16le_z("CustomMsg_A").view_of())
+            let _ = guest_write_exact(msg2_va, win32_rt_base.utf8_to_utf16le_z("custommsg_a").view_of())
+            let _ = guest_write_exact(msg3_va, win32_rt_base.utf8_to_utf16le_z("CustomMsg_B").view_of())
+            let a1 = dispatch_export(mut st, "user32.dll", "RegisterWindowMessageW", Win64Args.from_regs(msg1_va, 0, 0, 0, 0)) ?? 0u64
+            let a2 = dispatch_export(mut st, "user32.dll", "RegisterWindowMessageW", Win64Args.from_regs(msg2_va, 0, 0, 0, 0)) ?? 0u64
+            let a3 = dispatch_export(mut st, "user32.dll", "RegisterWindowMessageW", Win64Args.from_regs(msg3_va, 0, 0, 0, 0)) ?? 0u64
+            assert a1 >= 0xC000u64 && a1 <= 0xFFFFu64 && a1 == a2 && a3 == a1 + 1u64
+            assert dispatch_export(mut st, "user32.dll", "RegisterWindowMessageW", Win64Args.default()) == .Some(0u64)
+
+            // Window creation, EnableWindow, GetActiveWindow, GetWindowLong(Ptr)A, InvalidateRect, FindWindowExA, SendMessageW.
+            let cls_va = page + 0x300
+            let ttl_va = page + 0x340
+            let wc_va = page + 0x380
+            let _ = guest_write_exact(cls_va, win32_rt_base.utf8_to_utf16le_z("TestCls").view_of())
+            let _ = guest_write_exact(ttl_va, win32_rt_base.utf8_to_utf16le_z("Hello").view_of())
+            let _ = guest_write_u32(wc_va + 0, 80u32)
+            let _ = guest_write_u64(wc_va + 8, 0x1400_9000u64)
+            let _ = guest_write_u64(wc_va + 64, cls_va)
+            let catom = dispatch_export(mut st, "user32.dll", "RegisterClassExW", Win64Args.from_regs(wc_va, 0, 0, 0, 0)) ?? 0u64
+            assert catom != 0u64
+            let hwnd = create_window_ex_w(mut st.user32, CreateWindowExArgs {
+                ex_style: 0x10u32
+                class_name: cls_va
+                window_name: ttl_va
+                style: 0x1000_0000u32
+                x: 0
+                y: 0
+                width: 640
+                height: 480
+                parent: 0
+                menu: 0
+                instance: 0
+                param: 0
+            })
+            assert hwnd != 0u64
+            assert dispatch_export(mut st, "user32.dll", "ShowWindow", Win64Args.from_regs(hwnd, 5, 0, 0, 0)).is_some()
+            assert dispatch_export(mut st, "user32.dll", "GetActiveWindow", Win64Args.default()) == .Some(hwnd)
+            assert dispatch_export(mut st, "user32.dll", "EnableWindow", Win64Args.from_regs(hwnd, 0, 0, 0, 0)) == .Some(0u64)
+            assert dispatch_export(mut st, "user32.dll", "EnableWindow", Win64Args.from_regs(hwnd, 1, 0, 0, 0)) == .Some(1u64)
+            assert dispatch_export(mut st, "user32.dll", "InvalidateRect", Win64Args.from_regs(hwnd, 0, 1, 0, 0)) == .Some(1u64)
+            assert dispatch_export(mut st, "user32.dll", "InvalidateRect", Win64Args.from_regs(0, 0, 0, 0, 0)) == .Some(1u64)
+            assert dispatch_export(mut st, "user32.dll", "GetWindowLongA", Win64Args.from_regs(hwnd, (-16i32).cast_unsigned().to_u64(), 0, 0, 0)) == .Some(0x1000_0000u64)
+            let ud_val = 0x1122_3344_5566_7788u64
+            assert dispatch_export(mut st, "user32.dll", "SetWindowLongPtrW", Win64Args.from_regs(hwnd, (-21i32).cast_unsigned().to_u64(), ud_val, 0, 0)) == .Some(0u64)
+            assert dispatch_export(mut st, "user32.dll", "GetWindowLongPtrA", Win64Args.from_regs(hwnd, (-21i32).cast_unsigned().to_u64(), 0, 0, 0)) == .Some(ud_val)
+            assert dispatch_export(mut st, "user32.dll", "GetWindowLongA", Win64Args.from_regs(hwnd, (-21i32).cast_unsigned().to_u64(), 0, 0, 0)) == .Some(0x5566_7788u64)
+            assert dispatch_export(mut st, "user32.dll", "SendMessageW", Win64Args.from_regs(hwnd, 0x0010, 0, 0, 0)) == .Some(0u64)
+
+            let cls_a = page + 0x420
+            let ttl_a = page + 0x440
+            let _ = guest_write_exact(cls_a, b"testcls\0")
+            let _ = guest_write_exact(ttl_a, b"HELLO\0")
+            assert dispatch_export(mut st, "user32.dll", "FindWindowExA", Win64Args.from_regs(0, 0, cls_a, ttl_a, 0)) == .Some(hwnd)
+            assert dispatch_export(mut st, "user32.dll", "FindWindowExA", Win64Args.from_regs(0, hwnd, cls_a, 0, 0)) == .Some(0u64)
+
+            // GDI: CreatePen, CreateSolidBrush, CreateDIBSection, DeleteObject.
+            let dc = create_compatible_dc(mut st.gdi32, 0)
+            let pen = dispatch_export(mut st, "gdi32.dll", "CreatePen", Win64Args.from_regs(0, 2, 0x00FF_0000, 0, 0)) ?? 0u64
+            let brush = dispatch_export(mut st, "gdi32.dll", "CreateSolidBrush", Win64Args.from_regs(0x0000_FF00, 0, 0, 0, 0)) ?? 0u64
+            assert has_handle_tag(pen, HPEN_HANDLE_TAG) && has_handle_tag(brush, HBRUSH_HANDLE_TAG)
+            assert dispatch_export(mut st, "user32.dll", "DrawFocusRect", Win64Args.from_regs(dc, page + 0x480, 0, 0, 0)) == .Some(1u64)
+            assert dispatch_export(mut st, "user32.dll", "FillRect", Win64Args.from_regs(dc, page + 0x480, brush, 0, 0)) == .Some(1u64)
+            assert dispatch_export(mut st, "gdi32.dll", "DeleteObject", Win64Args.from_regs(pen, 0, 0, 0, 0)) == .Some(1u64)
+            assert dispatch_export(mut st, "gdi32.dll", "DeleteObject", Win64Args.from_regs(pen, 0, 0, 0, 0)) == .Some(0u64)
+            assert dispatch_export(mut st, "gdi32.dll", "DeleteObject", Win64Args.from_regs(brush, 0, 0, 0, 0)) == .Some(1u64)
+
+            let bmi_va = page + 0x500
+            let ppv_va = page + 0x543 // unaligned (+3)
+            let _ = guest_write_u32(bmi_va + 0, 40u32) // biSize
+            let _ = guest_write_u32(bmi_va + 4, 16u32) // biWidth
+            let _ = guest_write_u32(bmi_va + 8, (-8i32).cast_unsigned()) // top-down biHeight
+            let _ = (try port_guest_mem.wr_u16(bmi_va + 12, 1u16)).is_ok() // biPlanes
+            let _ = (try port_guest_mem.wr_u16(bmi_va + 14, 32u16)).is_ok() // biBitCount
+            let _ = guest_write_u32(bmi_va + 16, 0u32) // BI_RGB
+            let hbm = dispatch_export(mut st, "gdi32.dll", "CreateDIBSection", Win64Args.from_regs(dc, bmi_va, 0, ppv_va, 0)) ?? 0u64
+            assert has_handle_tag(hbm, HBITMAP_HANDLE_TAG)
+            let bits_va = guest_read_u64(ppv_va) ?? 0u64
+            assert bits_va != 0u64
+            assert guest_write_u32(bits_va, 0xAABB_CCDDu32)
+            assert dispatch_export(mut st, "gdi32.dll", "DeleteObject", Win64Args.from_regs(hbm, 0, 0, 0, 0)) == .Some(1u64)
+            assert dispatch_export(mut st, "gdi32.dll", "DeleteObject", Win64Args.from_regs(hbm, 0, 0, 0, 0)) == .Some(0u64)
+            // Invalid compression returns 0 and zeroes *ppvBits.
+            let _ = guest_write_u32(bmi_va + 16, 99u32)
+            let _ = guest_write_u64(ppv_va, 0xDEADu64)
+            assert dispatch_export(mut st, "gdi32.dll", "CreateDIBSection", Win64Args.from_regs(dc, bmi_va, 0, ppv_va, 0)) == .Some(0u64)
+            assert guest_read_u64(ppv_va) == .Some(0u64)
+            let _ = delete_dc(mut st.gdi32, dc)
+
+            // Advapi32: AllocateLocallyUniqueId, PrivilegeCheck, service config & Reg* stubs.
+            let luid1_va = page + 0x603
+            let luid2_va = page + 0x613
+            assert dispatch_export(mut st, "advapi32.dll", "AllocateLocallyUniqueId", Win64Args.from_regs(luid1_va, 0, 0, 0, 0)) == .Some(1u64)
+            assert dispatch_export(mut st, "advapi32.dll", "AllocateLocallyUniqueId", Win64Args.from_regs(luid2_va, 0, 0, 0, 0)) == .Some(1u64)
+            let l1 = guest_read_u64(luid1_va) ?? 0u64
+            let l2 = guest_read_u64(luid2_va) ?? 0u64
+            assert l1 != 0u64 && l2 == l1 + 1u64
+            assert dispatch_export(mut st, "advapi32.dll", "AllocateLocallyUniqueId", Win64Args.default()) == .Some(0u64)
+
+            let priv_res_va = page + 0x623
+            let _ = guest_write_u32(priv_res_va, 1u32)
+            assert dispatch_export(mut st, "advapi32.dll", "PrivilegeCheck", Win64Args.from_regs(1, page, priv_res_va, 0, 0)) == .Some(1u64)
+            assert guest_read_u32(priv_res_va) == .Some(0u32)
+
+            assert dispatch_export(mut st, "advapi32.dll", "ChangeServiceConfig2W", Win64Args.default()) == .Some(0u64)
+            assert get_last_error() == ERROR_ACCESS_DENIED
+            let rsp = page + 0x700
+            let pcb_va = page + 0x630
+            let _ = guest_write_u32(pcb_va, 99u32)
+            assert write_win64_stack_arg(rsp, 0, pcb_va)
+            assert dispatch_export(mut st, "advapi32.dll", "QueryServiceConfig2W", Win64Args.from_regs(0, 1, 0, 0, rsp)) == .Some(0u64)
+            assert get_last_error() == ERROR_ACCESS_DENIED
+            assert guest_read_u32(pcb_va) == .Some(0u32)
+
+            let phk_va = page + 0x640
+            let _ = guest_write_u64(phk_va, 0xCAFEu64)
+            assert write_win64_stack_arg(rsp, 3, phk_va) // arg 7 = phkResult
+            assert dispatch_export(mut st, "advapi32.dll", "RegCreateKeyTransactedW", Win64Args.from_regs(0, 0, 0, 0, rsp)) == .Some(120u64)
+            assert guest_read_u64(phk_va) == .Some(0u64)
+            assert dispatch_export(mut st, "advapi32.dll", "RegDeleteTreeW", Win64Args.default()) == .Some(120u64)
+            assert dispatch_export(mut st, "advapi32.dll", "RegFlushKey", Win64Args.default()) == .Some(120u64)
+            assert dispatch_export(mut st, "advapi32.dll", "RegNotifyChangeKeyValue", Win64Args.default()) == .Some(120u64)
+        }
+        set_last_error(saved_err)
+    }
+}

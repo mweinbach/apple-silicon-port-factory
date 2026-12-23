@@ -312,6 +312,7 @@ pub struct User32State {
     priv classes_by_atom: Map<u16, WindowClassRecord>
     priv atoms_by_lower_name: Map<str, u16>
     priv windows: win32_rt_base.HandleTable<WindowRecord>
+    priv live_hwnds: Vec<u64>
     priv queues: Map<u64, Vec<Msg>>
 }
 
@@ -322,6 +323,7 @@ pub fn User32State.new() -> User32State {
         classes_by_atom: Map.new()
         atoms_by_lower_name: Map.new()
         windows: win32_rt_base.HandleTable.new()
+        live_hwnds: Vec.new()
         queues: Map.new()
     }
 }
@@ -728,6 +730,7 @@ pub fn create_window_ex_w_for_tid(
         }
     }
     let hwnd = tag_handle(HWND_HANDLE_TAG, raw)
+    state.live_hwnds.push(hwnd)
     if parent_raw is .Some(p_raw) {
         let _ = state.windows.get_mut(p_raw) { (mut p: WindowRecord) -> () =>
             p.children.push(hwnd)
@@ -795,6 +798,13 @@ pub fn destroy_window(
             }
             adjust_class_window_count(mut state, value.class_atom, false)
             purge_messages_for_hwnd(mut state, cur)
+            let kept: Vec<u64> = Vec.with_capacity(state.live_hwnds.len())
+            for h in state.live_hwnds.view_of() {
+                if h != cur {
+                    kept.push(h)
+                }
+            }
+            state.live_hwnds = move kept
         }
     }
     WIN32_TRUE

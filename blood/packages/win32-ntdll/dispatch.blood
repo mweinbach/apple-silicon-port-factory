@@ -189,12 +189,19 @@ pub const EXP_RTL_ALLOC_AND_INIT_SID: u32 = 88
 pub const EXP_RTL_FREE_SID: u32 = 89
 pub const EXP_APISET_QUERY_PRESENCE: u32 = 90
 pub const EXP_APISET_QUERY_PRESENCE_EX: u32 = 91
+pub const EXP_KI_USER_EXCEPTION_DISPATCHER: u32 = 92
+pub const EXP_RTL_IS_CRITSEC_LOCKED_BY_THREAD: u32 = 93
+pub const EXP_RTL_QUERY_WNF_STATE_DATA: u32 = 94
+pub const EXP_RTL_SUBSCRIBE_WNF_STATE_CHANGE_NOTIFICATION: u32 = 95
+pub const EXP_RTL_UNSUBSCRIBE_WNF_NOTIFICATION_WAIT_FOR_COMPLETION: u32 = 96
+pub const EXP_NT_CREATE_TRANSACTION: u32 = 97
+pub const EXP_NT_COMMIT_TRANSACTION: u32 = 98
 
 /// Total number of implemented `ntdll.dll` exports registered by `register_exports`.
-pub const NTDLL_EXPORT_COUNT: u32 = 92
+pub const NTDLL_EXPORT_COUNT: u32 = 99
 
 /// Canonical ordered export names indexed by export ID (`0..NTDLL_EXPORT_COUNT`).
-pub const NTDLL_EXPORT_NAMES: [str; 92] = [
+pub const NTDLL_EXPORT_NAMES: [str; 99] = [
     "NtAllocateVirtualMemory",
     "NtFreeVirtualMemory",
     "NtProtectVirtualMemory",
@@ -287,7 +294,58 @@ pub const NTDLL_EXPORT_NAMES: [str; 92] = [
     "RtlFreeSid",
     "ApiSetQueryApiSetPresence",
     "ApiSetQueryApiSetPresenceEx",
+    "KiUserExceptionDispatcher",
+    "RtlIsCriticalSectionLockedByThread",
+    "RtlQueryWnfStateData",
+    "RtlSubscribeWnfStateChangeNotification",
+    "RtlUnsubscribeWnfNotificationWaitForCompletion",
+    "NtCreateTransaction",
+    "NtCommitTransaction",
 ]
+
+/// Return verified Windows 10/11 x64 (Build 19045) System Service Numbers (SSNs)
+/// for exported `Nt*` symbols in `NTDLL_EXPORT_NAMES` (strictly unique values,
+/// zero duplicates) for `port_mapper.MapperConfig.ntdll_ssns` under
+/// `StubArch.Arm64Dispatch`.
+///
+/// Covers the 23 exported `Nt*` symbols matching `x86_audit.KNOWN_WIN10_SSNS`
+/// plus the 7 invariant low-table Windows 10/11 x64 SSDT slots (`0x0000..=0x0062`).
+/// Build-dependent `>= 0x0063` `Nt*` exports are intentionally omitted rather than
+/// guessed so `port_builtin_pe` never emits an unverified SSN stub.
+pub fn standard_win10_ssns() -> Map<str, u32> {
+    let m: Map<str, u32> = Map.with_capacity(30u64)
+    m.insert("NtWaitForSingleObject", 0x0004u32)
+    m.insert("NtReadFile", 0x0006u32)
+    m.insert("NtWriteFile", 0x0008u32)
+    m.insert("NtReleaseSemaphore", 0x000Au32)
+    m.insert("NtSetEvent", 0x000Eu32)
+    m.insert("NtClose", 0x000Fu32)
+    m.insert("NtQueryInformationFile", 0x0011u32)
+    m.insert("NtAllocateVirtualMemory", 0x0018u32)
+    m.insert("NtQueryInformationProcess", 0x0019u32)
+    m.insert("NtFreeVirtualMemory", 0x001Eu32)
+    m.insert("NtReleaseMutant", 0x0020u32)
+    m.insert("NtQueryVirtualMemory", 0x0023u32)
+    m.insert("NtQueryInformationThread", 0x0025u32)
+    m.insert("NtSetInformationFile", 0x0027u32)
+    m.insert("NtTerminateProcess", 0x002Cu32)
+    m.insert("NtClearEvent", 0x002Eu32)
+    m.insert("NtQueryPerformanceCounter", 0x0031u32)
+    m.insert("NtOpenFile", 0x0033u32)
+    m.insert("NtDelayExecution", 0x0034u32)
+    m.insert("NtQuerySystemInformation", 0x0036u32)
+    m.insert("NtDuplicateObject", 0x003Cu32)
+    m.insert("NtYieldExecution", 0x0046u32)
+    m.insert("NtCreateEvent", 0x0048u32)
+    m.insert("NtProtectVirtualMemory", 0x0050u32)
+    m.insert("NtTerminateThread", 0x0053u32)
+    m.insert("NtCreateFile", 0x0055u32)
+    m.insert("NtQuerySystemTime", 0x005Au32)
+    m.insert("NtWaitForMultipleObjects", 0x005Bu32)
+    m.insert("NtCancelTimer", 0x0061u32)
+    m.insert("NtSetTimer", 0x0062u32)
+    m
+}
 
 /// Look up the numeric export ID for an `ntdll.dll` symbol name.
 pub fn export_id_by_name(name: str) -> Option<u32> {
@@ -592,6 +650,20 @@ pub fn dispatch_ntdll_by_id(
         EXP_RTL_FREE_SID => .Return64(rtl_free_sid(mut state, args.arg(0)))
         EXP_APISET_QUERY_PRESENCE => ret_st(api_set_query_presence(args.arg(0), args.arg(1)))
         EXP_APISET_QUERY_PRESENCE_EX => ret_st(api_set_query_presence_ex(args.arg(0), args.arg(1), args.arg(2)))
+        // Entered via the synthesized `ntdll.dll` PE stub under `StubArch.Arm64Dispatch`.
+        EXP_KI_USER_EXCEPTION_DISPATCHER => .Unimplemented
+        EXP_RTL_IS_CRITSEC_LOCKED_BY_THREAD => .Return(rtl_is_critical_section_locked_by_thread(args.arg(0)))
+        EXP_RTL_QUERY_WNF_STATE_DATA => ret_st(rtl_query_wnf_state_data(
+            args.arg(0), args.arg(1), args.arg(2), args.arg(3), args.arg(4),
+        ))
+        EXP_RTL_SUBSCRIBE_WNF_STATE_CHANGE_NOTIFICATION => ret_st(
+            rtl_subscribe_wnf_state_change_notification(args.arg(0)),
+        )
+        EXP_RTL_UNSUBSCRIBE_WNF_NOTIFICATION_WAIT_FOR_COMPLETION => ret_st(
+            rtl_unsubscribe_wnf_notification_wait_for_completion(args.arg(0)),
+        )
+        EXP_NT_CREATE_TRANSACTION => ret_st(nt_create_transaction(args.arg(0)))
+        EXP_NT_COMMIT_TRANSACTION => ret_st(nt_commit_transaction(args.arg(0), args.u8(1)))
         _ => .Unimplemented
     }
 }

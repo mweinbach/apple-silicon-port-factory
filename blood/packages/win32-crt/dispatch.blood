@@ -475,12 +475,29 @@ pub const EXP_LSEEK: u32 = 426
 pub const EXP_COMMIT_FD: u32 = 427
 pub const EXP_EOF_FD: u32 = 428
 pub const EXP_ACCESS: u32 = 429
+// Additional UCRT/MSVCRT and VCRuntime140 exports (430..446)
+pub const EXP_LDSIGN: u32 = 430
+pub const EXP_ASCTIME: u32 = 431
+pub const EXP_WCSCAT_S: u32 = 432
+pub const EXP_PURECALL: u32 = 433
+pub const EXP_STD_TERMINATE: u32 = 434
+pub const EXP_CURRENT_EXCEPTION: u32 = 435
+pub const EXP_CURRENT_EXCEPTION_CONTEXT: u32 = 436
+pub const EXP_PROCESSING_THROW: u32 = 437
+pub const EXP_UNCAUGHT_EXCEPTION: u32 = 438
+pub const EXP_UNCAUGHT_EXCEPTIONS: u32 = 439
+pub const EXP_STD_EXCEPTION_COPY: u32 = 440
+pub const EXP_STD_EXCEPTION_DESTROY: u32 = 441
+pub const EXP_STD_TYPE_INFO_COMPARE: u32 = 442
+pub const EXP_STD_TYPE_INFO_DESTROY_LIST: u32 = 443
+pub const EXP_STD_TYPE_INFO_HASH: u32 = 444
+pub const EXP_STD_TYPE_INFO_NAME: u32 = 445
 
 /// Number of unique canonical CRT export symbols (`0..CRT_SYMBOL_COUNT`).
-pub const CRT_SYMBOL_COUNT: u32 = 430
+pub const CRT_SYMBOL_COUNT: u32 = 446
 
 /// Ordered catalog of unique CRT exports indexed by export ID.
-pub const CRT_EXPORTS: [CrtExportSpec; 430] = [
+pub const CRT_EXPORTS: [CrtExportSpec; 446] = [
     // Heap
     CrtExportSpec { name: "malloc", dll_mask: DLL_UCRT_MSVCRT },
     CrtExportSpec { name: "calloc", dll_mask: DLL_UCRT_MSVCRT },
@@ -919,6 +936,23 @@ pub const CRT_EXPORTS: [CrtExportSpec; 430] = [
     CrtExportSpec { name: "_commit", dll_mask: DLL_UCRT_MSVCRT },
     CrtExportSpec { name: "_eof", dll_mask: DLL_UCRT_MSVCRT },
     CrtExportSpec { name: "_access", dll_mask: DLL_UCRT_MSVCRT },
+    // Additional UCRT/MSVCRT and VCRuntime140 exports
+    CrtExportSpec { name: "_ldsign", dll_mask: DLL_MASK_UCRTBASE },
+    CrtExportSpec { name: "asctime", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "wcscat_s", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_purecall", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "__std_terminate", dll_mask: DLL_MASK_VCRUNTIME140 },
+    CrtExportSpec { name: "__current_exception", dll_mask: DLL_MASK_VCRUNTIME140 },
+    CrtExportSpec { name: "__current_exception_context", dll_mask: DLL_MASK_VCRUNTIME140 },
+    CrtExportSpec { name: "__processing_throw", dll_mask: DLL_MASK_VCRUNTIME140 },
+    CrtExportSpec { name: "__uncaught_exception", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "__uncaught_exceptions", dll_mask: DLL_MASK_VCRUNTIME140 },
+    CrtExportSpec { name: "__std_exception_copy", dll_mask: DLL_MASK_VCRUNTIME140 },
+    CrtExportSpec { name: "__std_exception_destroy", dll_mask: DLL_MASK_VCRUNTIME140 },
+    CrtExportSpec { name: "__std_type_info_compare", dll_mask: DLL_MASK_VCRUNTIME140 },
+    CrtExportSpec { name: "__std_type_info_destroy_list", dll_mask: DLL_MASK_VCRUNTIME140 },
+    CrtExportSpec { name: "__std_type_info_hash", dll_mask: DLL_MASK_VCRUNTIME140 },
+    CrtExportSpec { name: "__std_type_info_name", dll_mask: DLL_MASK_VCRUNTIME140 },
 ]
 
 /// Look up the numeric export ID for a CRT symbol name.
@@ -1205,7 +1239,7 @@ pub fn dispatch_crt_by_id(
         EXP_EXIT => crt_exit(mut state, args.i32(0))
         EXP_U_EXIT | EXP_CAP_EXIT => crt_exit_immediate(mut state, args.i32(0))
         EXP_ABORT => crt_abort(mut state)
-        EXP_TERMINATE | EXP_MANGLED_TERMINATE => crt_terminate(mut state)
+        EXP_TERMINATE | EXP_MANGLED_TERMINATE | EXP_STD_TERMINATE => crt_terminate(mut state)
         EXP_ERRNO => .Return64(crt_errno(mut state))
         EXP_SET_ERRNO => ret_i32(crt_set_errno(mut state, args.i32(0)))
         EXP_GET_ERRNO => ret_i32(crt_get_errno(mut state, args.rcx))
@@ -1233,6 +1267,27 @@ pub fn dispatch_crt_by_id(
         EXP_RAISE => crt_raise(mut state, args.i32(0))
         EXP_SET_PURECALL_HANDLER => .Return64(crt_set_purecall_handler(mut state, args.rcx))
         EXP_GET_PURECALL_HANDLER => .Return64(crt_get_purecall_handler(state))
+        EXP_PURECALL => crt_purecall(mut state)
+        EXP_CURRENT_EXCEPTION => .Return64(crt_current_exception(mut state))
+        EXP_CURRENT_EXCEPTION_CONTEXT => .Return64(crt_current_exception_context(mut state))
+        EXP_PROCESSING_THROW => .Return64(crt_processing_throw(mut state))
+        EXP_UNCAUGHT_EXCEPTION => .Return(crt_uncaught_exception(state))
+        EXP_UNCAUGHT_EXCEPTIONS => ret_i32(crt_uncaught_exceptions(state))
+        EXP_STD_EXCEPTION_COPY => {
+            crt_std_exception_copy(mut state, args.rcx, args.rdx)
+            .Return(0)
+        }
+        EXP_STD_EXCEPTION_DESTROY => {
+            crt_std_exception_destroy(args.rcx)
+            .Return(0)
+        }
+        EXP_STD_TYPE_INFO_COMPARE => ret_i32(crt_std_type_info_compare(args.rcx, args.rdx))
+        EXP_STD_TYPE_INFO_DESTROY_LIST => {
+            crt_std_type_info_destroy_list(args.rcx)
+            .Return(0)
+        }
+        EXP_STD_TYPE_INFO_HASH => .Return64(crt_std_type_info_hash(args.rcx))
+        EXP_STD_TYPE_INFO_NAME => .Return64(crt_std_type_info_name(args.rcx, args.rdx))
         EXP_CONTROLFP_S => ret_i32(crt_controlfp_s(mut state, args.rcx, args.u32(1), args.u32(2)))
         EXP_SET_ABORT_BEHAVIOR => .Return(crt_set_abort_behavior(mut state, args.u32(0), args.u32(1)))
         EXP_CRT_AT_QUICK_EXIT | EXP_AT_QUICK_EXIT => ret_i32(crt_at_quick_exit(mut state, args.rcx))
@@ -1298,6 +1353,7 @@ pub fn dispatch_crt_by_id(
         EXP_STRNCPY_S => ret_i32(crt_strncpy_s(mut state, args.rcx, args.rdx, args.r8, args.r9))
         EXP_STRNCAT_S => ret_i32(crt_strncat_s(mut state, args.rcx, args.rdx, args.r8, args.r9))
         EXP_WCSCPY_S => ret_i32(crt_wcscpy_s(mut state, args.rcx, args.rdx, args.r8))
+        EXP_WCSCAT_S => ret_i32(crt_wcscat_s(mut state, args.rcx, args.rdx, args.r8))
         EXP_WCSNCPY_S => ret_i32(crt_wcsncpy_s(mut state, args.rcx, args.rdx, args.r8, args.r9))
         EXP_WCSNCAT_S => ret_i32(crt_wcsncat_s(mut state, args.rcx, args.rdx, args.r8, args.r9))
         EXP_STRCSPN => .Return64(crt_strcspn(args.rcx, args.rdx))
@@ -1375,6 +1431,7 @@ pub fn dispatch_crt_by_id(
         EXP_MKGMTIME64 => .Return64(crt_mkgmtime64(args.rcx).cast_unsigned())
         EXP_GMTIME64 | EXP_LOCALTIME64 => .Return64(crt_gmtime64(mut state, args.rcx))
         EXP_GMTIME64_S | EXP_LOCALTIME64_S => ret_i32(crt_gmtime64_s(mut state, args.rcx, args.rdx))
+        EXP_ASCTIME => .Return64(crt_asctime(mut state, args.rcx))
         EXP_TIME64 => {
             if args.rcx != 0 { let _ = guest_write_u64(args.rcx, 0u64) }
             .Return64(0u64)
@@ -1552,7 +1609,7 @@ pub fn dispatch_crt_by_id_xmm(
         // Scalar FP classifiers (`XMM0` input, `RAX` return)
         EXP_DCLASS | EXP_LDCLASS => CrtDispatchResult { outcome: ret_i32(crt_dclass(xmm.f64(0))), xmm0: 0, returns_xmm0: false }
         EXP_FDCLASS => CrtDispatchResult { outcome: ret_i32(crt_fdclass(xmm.f32(0))), xmm0: 0, returns_xmm0: false }
-        EXP_DSIGN => CrtDispatchResult { outcome: ret_i32(crt_dsign(xmm.f64(0))), xmm0: 0, returns_xmm0: false }
+        EXP_DSIGN | EXP_LDSIGN => CrtDispatchResult { outcome: ret_i32(crt_dsign(xmm.f64(0))), xmm0: 0, returns_xmm0: false }
         EXP_FDSIGN => CrtDispatchResult { outcome: ret_i32(crt_fdsign(xmm.f32(0))), xmm0: 0, returns_xmm0: false }
         EXP_FPCLASS => CrtDispatchResult { outcome: ret_i32(crt_fpclass(xmm.f64(0))), xmm0: 0, returns_xmm0: false }
         EXP_FINITE => CrtDispatchResult { outcome: ret_i32(if std.f64.is_finite(xmm.f64(0)) { 1 } else { 0 }), xmm0: 0, returns_xmm0: false }

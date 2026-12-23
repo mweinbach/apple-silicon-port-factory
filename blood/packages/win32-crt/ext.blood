@@ -574,6 +574,59 @@ pub fn crt_wcsncpy_s(
     0
 }
 
+pub fn crt_wcscat_s(
+    mut state: CrtState,
+    dst: u64,
+    dst_units: u64,
+    src: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0 || dst_units == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    if src == 0 {
+        let _ = guest_write_u16(dst, 0u16)
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let dlen = crt_wcsnlen(dst, dst_units)
+    if dlen >= dst_units {
+        let _ = guest_write_u16(dst, 0u16)
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let rem = dst_units - dlen
+    let slen = crt_wcsnlen(src, rem)
+    if slen >= rem {
+        let _ = guest_write_u16(dst, 0u16)
+        let _ = crt_set_errno(mut state, ERANGE)
+        return ERANGE
+    }
+    let .Some(d_bytes) = checked_mul64(dlen, 2) else {
+        let _ = guest_write_u16(dst, 0u16)
+        let _ = crt_set_errno(mut state, ERANGE)
+        return ERANGE
+    }
+    let .Some(s_bytes) = checked_mul64(slen, 2) else {
+        let _ = guest_write_u16(dst, 0u16)
+        let _ = crt_set_errno(mut state, ERANGE)
+        return ERANGE
+    }
+    let .Some(dst_tail) = checked_add64(dst, d_bytes) else {
+        let _ = guest_write_u16(dst, 0u16)
+        let _ = crt_set_errno(mut state, ERANGE)
+        return ERANGE
+    }
+    let .Some(nul_va) = checked_add64(dst_tail, s_bytes) else {
+        let _ = guest_write_u16(dst, 0u16)
+        let _ = crt_set_errno(mut state, ERANGE)
+        return ERANGE
+    }
+    let _ = crt_memmove(dst_tail, src, s_bytes)
+    let _ = guest_write_u16(nul_va, 0u16)
+    0
+}
+
 pub fn crt_wcsncat_s(
     mut state: CrtState,
     dst: u64,
@@ -1631,6 +1684,63 @@ pub fn crt_gmtime64(
     }
     if crt_gmtime64_s(mut state, state.tm_buf_va, time_in) != 0 { return 0 }
     state.tm_buf_va
+}
+
+/// C11 / MSVC `asctime(timeptr)` formatting `struct tm` into a reusable RW
+/// 26-byte guest buffer (`"Www Mmm dd hh:mm:ss yyyy\n\0"`, space-padded single-digit day).
+pub fn crt_asctime(
+    mut state: CrtState,
+    tm_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0 }
+    if tm_va == 0 || checked_add64(tm_va, 36).is_none() {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return 0
+    }
+    let sec = (guest_read_u32(tm_va + 0) ?? 0u32).cast_signed()
+    let min = (guest_read_u32(tm_va + 4) ?? 0u32).cast_signed()
+    let hour = (guest_read_u32(tm_va + 8) ?? 0u32).cast_signed()
+    let mday = (guest_read_u32(tm_va + 12) ?? 0u32).cast_signed()
+    let mon = (guest_read_u32(tm_va + 16) ?? 0u32).cast_signed()
+    let year_off = (guest_read_u32(tm_va + 20) ?? 0u32).cast_signed()
+    let wday = (guest_read_u32(tm_va + 24) ?? 0u32).cast_signed()
+    if sec < 0 || sec > 59 || min < 0 || min > 59 || hour < 0 || hour > 23
+        || mday < 1 || mday > 31 || mon < 0 || mon > 11 || wday < 0 || wday > 6
+        || year_off < -1900 || year_off > 8099
+    {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return 0
+    }
+    if state.asctime_buf_va == 0 {
+        let .Some(va) = arena_alloc(mut state, 26, 8) else { return 0 }
+        state.asctime_buf_va = va
+    }
+    let wdays: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let mons: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let out = std.bytes.Bytes.with_capacity(26)
+    out.push_str(wdays[wday.cast_unsigned().to_u64()])
+    out.push_byte(' ')
+    out.push_str(mons[mon.cast_unsigned().to_u64()])
+    out.push_byte(' ')
+    let d = mday.cast_unsigned()
+    if d < 10u32 {
+        out.push_byte(' ')
+        out.push_byte((48u32 + d).to_u8())
+    } else {
+        push_pad2(mut out, d)
+    }
+    out.push_byte(' ')
+    push_pad2(mut out, hour.cast_unsigned())
+    out.push_byte(':')
+    push_pad2(mut out, min.cast_unsigned())
+    out.push_byte(':')
+    push_pad2(mut out, sec.cast_unsigned())
+    out.push_byte(' ')
+    push_pad4(mut out, (year_off + 1900).cast_unsigned())
+    out.push_byte('\n')
+    out.push_byte(0u8)
+    let _ = guest_write_bytes(state.asctime_buf_va, out.view_of())
+    state.asctime_buf_va
 }
 
 pub fn crt_mkgmtime64(tm_va: u64) -> i64 needs { port_guest_mem.GuestMemSys } {

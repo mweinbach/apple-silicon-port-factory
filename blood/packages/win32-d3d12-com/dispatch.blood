@@ -16,8 +16,13 @@ pub const D3D12_DLL: str = "d3d12.dll"
 /// Offset from `rsp` to the 5th Win64 argument (`index == 4`) on `HostCall`.
 pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
 
+/// Canonical fixed Windows PE export ordinal for `d3d12.dll!D3D12CreateDevice`.
+pub const D3D12_ORD_CREATE_DEVICE: u16 = 101
+/// Canonical fixed Windows PE export ordinal for `d3d12.dll!D3D12GetDebugInterface`.
+pub const D3D12_ORD_GET_DEBUG_INTERFACE: u16 = 102
+
 /// Exact `d3d12.dll` export names in canonical dispatch order (`0..D3D12_EXPORT_COUNT`).
-pub const D3D12_EXPORT_NAMES: [str; 8] = [
+pub const D3D12_EXPORT_NAMES: [str; 11] = [
     "D3D12CreateDevice"
     "D3D12SerializeRootSignature"
     "D3D12SerializeVersionedRootSignature"
@@ -26,7 +31,27 @@ pub const D3D12_EXPORT_NAMES: [str; 8] = [
     "D3D12GetDebugInterface"
     "D3D12EnableExperimentalFeatures"
     "D3D12CreateDeviceFactory"
+    "D3D12CoreCreateLayeredDevice"
+    "D3D12CoreGetLayeredDeviceSize"
+    "D3D12CoreRegisterLayers"
 ]
+
+/// Return the canonical fixed export ordinal for index `i` in `D3D12_EXPORT_NAMES`, if any.
+pub fn d3d12_ordinal_for_index(i: u64) -> Option<u16> {
+    match i {
+        0u64 => .Some(D3D12_ORD_CREATE_DEVICE)
+        5u64 => .Some(D3D12_ORD_GET_DEBUG_INTERFACE)
+        _ => .None
+    }
+}
+
+/// Return all canonical fixed `(ordinal, symbol_name)` aliases exposed by `d3d12.dll`.
+pub fn export_ordinals() -> Vec<(u16, str)> {
+    [
+        (D3D12_ORD_CREATE_DEVICE, "D3D12CreateDevice")
+        (D3D12_ORD_GET_DEBUG_INTERFACE, "D3D12GetDebugInterface")
+    ]
+}
 
 /// Errors returned when registering `d3d12.dll` exports at an invalid target base.
 @derive(Copy, Eq, Show)
@@ -158,15 +183,21 @@ priv fn is_d3d12_va_at(va: u64, base: u64) -> bool {
     ((va - base) & (DISPATCH_STRIDE - 1)) == 0
 }
 
-/// Register all `D3D12_EXPORT_NAMES` on `d3d12.dll` in `reg` at `DISPATCH_BASE`.
+/// Register all `D3D12_EXPORT_NAMES` and fixed ordinal aliases (`#101`, `#102`)
+/// on `d3d12.dll` in `reg` at `DISPATCH_BASE`.
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
     for i in 0u64..D3D12_EXPORT_COUNT {
         let name = D3D12_EXPORT_NAMES[i]
-        reg.register_export(D3D12_DLL, .Name(name.clone()), .FnPtr(export_va(i)))
+        let va = export_va(i)
+        reg.register_export(D3D12_DLL, .Name(name.clone()), .FnPtr(va))
+        if d3d12_ordinal_for_index(i) is .Some(ord) {
+            reg.register_export(D3D12_DLL, .Ordinal(ord), .FnPtr(va))
+        }
     }
 }
 
-/// Register all `D3D12_EXPORT_NAMES` on `d3d12.dll` in `reg` at `base + i * stride`.
+/// Register all `D3D12_EXPORT_NAMES` and fixed ordinal aliases (`#101`, `#102`)
+/// on `d3d12.dll` in `reg` at `base + i * stride`.
 /// Validates the entire range atomically before mutating `reg`.
 pub fn register_exports_at(
     mut reg: win32_abi_core.DllRegistry,
@@ -187,7 +218,11 @@ pub fn register_exports_at(
     }
     for i in 0u64..D3D12_EXPORT_COUNT {
         let name = D3D12_EXPORT_NAMES[i]
-        reg.register_export(D3D12_DLL, .Name(name.clone()), .FnPtr(base + i * stride))
+        let va = base + i * stride
+        reg.register_export(D3D12_DLL, .Name(name.clone()), .FnPtr(va))
+        if d3d12_ordinal_for_index(i) is .Some(ord) {
+            reg.register_export(D3D12_DLL, .Ordinal(ord), .FnPtr(va))
+        }
     }
 }
 
@@ -249,6 +284,9 @@ pub fn dispatch_va(
     }
     let mid = (va - st.dispatch_base) / DISPATCH_STRIDE
     if mid < METHOD_DEVICE_BASE {
+        if mid == 9 {
+            return .Some(d3d12_core_get_layered_device_size(args.rcx, args.u32(1)))
+        }
         let ret: u32 = match mid {
             0 => d3d12_create_device(mut st, args.rcx, args.u32(1), args.r8, args.r9)
             1 => d3d12_serialize_root_signature(mut st, args.rcx, args.u32(1), args.r8, args.r9)
@@ -258,6 +296,8 @@ pub fn dispatch_va(
             5 => d3d12_get_debug_interface(args.rcx, args.rdx)
             6 => d3d12_enable_experimental_features(args.u32(0), args.rdx, args.r8, args.r9)
             7 => d3d12_create_device_factory(args.u32(0), args.rdx, args.r8, args.r9)
+            8 => d3d12_core_create_layered_device(args.rcx, args.u32(1), args.r8, args.r9, args.arg(4))
+            10 => d3d12_core_register_layers(args.rcx, args.u32(1))
             _ => E_NOTIMPL
         }
         return .Some(ret.to_u64())

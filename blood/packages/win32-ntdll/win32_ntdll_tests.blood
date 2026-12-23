@@ -634,7 +634,7 @@ test "register exports and dispatch round trip with host call stack args" {
         let stride: u64 = 16
         let n = register_exports_table(mut reg, base_thunk, stride)
         assert n == NTDLL_EXPORT_COUNT.to_u64()
-        assert n == 92
+        assert n == 99
 
         // Every export resolves to its exact thunk VA and round-trips through `export_id_by_name`.
         for i in 0u64..n {
@@ -1618,5 +1618,80 @@ test "vm code invalidation queue and GLOBAL_SLOT_CODE_GEN bumps" {
         assert code_gen() != cg5
         let inv4 = state.take_code_invalidations()
         assert inv4.len() == 1 && inv4[0] == (0u64, 0u64)
+    }
+}
+
+test "KiUserExceptionDispatcher, standard_win10_ssns, critsec owner, WNF, and transaction stubs" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+    } {
+        let state = NtdllState.with_drive_c("/tmp")?
+        defer state.destroy()
+        let page = port_guest_mem.vm_alloc(0, 0x4000, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 0x4000)).is_ok() }
+
+        assert export_id_by_name("KiUserExceptionDispatcher") == .Some(EXP_KI_USER_EXCEPTION_DISPATCHER)
+        assert dispatch_ntdll_by_id(mut state, EXP_KI_USER_EXCEPTION_DISPATCHER, Win64Args {}) == .Unimplemented
+
+        // Critical section lock ownership check (unaligned offset +3 also safe via rd_u64).
+        let cs_va = page + 0x100
+        assert rtl_initialize_critical_section(cs_va) == STATUS_SUCCESS
+        assert dispatch_ntdll(mut state, "RtlIsCriticalSectionLockedByThread", Win64Args.from_regs(cs_va, 0, 0, 0, 0))
+            == .Return(0u32)
+        assert rtl_enter_critical_section(cs_va) == STATUS_SUCCESS
+        assert dispatch_ntdll(mut state, "RtlIsCriticalSectionLockedByThread", Win64Args.from_regs(cs_va, 0, 0, 0, 0))
+            == .Return(1u32)
+        assert rtl_leave_critical_section(cs_va) == STATUS_SUCCESS
+        assert dispatch_ntdll(mut state, "RtlIsCriticalSectionLockedByThread", Win64Args.from_regs(cs_va, 0, 0, 0, 0))
+            == .Return(0u32)
+        // Null and other-thread-owned critical sections return 0.
+        assert rtl_is_critical_section_locked_by_thread(0) == 0u32
+        let unaligned_cs = page + 0x203
+        let _ = guest_write_u64(unaligned_cs + 0x10, current_tid_u64() ^ 0x1234u64)
+        assert rtl_is_critical_section_locked_by_thread(unaligned_cs) == 0u32
+        let _ = guest_write_u64(unaligned_cs + 0x10, current_tid_u64())
+        assert rtl_is_critical_section_locked_by_thread(unaligned_cs) == 1u32
+
+        // WNF & transaction stubs.
+        let out_va = page + 0x303
+        assert dispatch_ntdll(mut state, "RtlQueryWnfStateData", Win64Args {})
+            == .Return(status_to_u32(STATUS_OBJECT_NAME_NOT_FOUND))
+        let _ = guest_write_u64(out_va, 0xCAFEu64)
+        assert dispatch_ntdll(mut state, "RtlSubscribeWnfStateChangeNotification", Win64Args.from_regs(out_va, 0, 0, 0, 0))
+            == .Return(status_to_u32(STATUS_NOT_IMPLEMENTED))
+        assert guest_read_u64(out_va) == .Some(0u64)
+        assert dispatch_ntdll(mut state, "RtlUnsubscribeWnfNotificationWaitForCompletion", Win64Args {})
+            == .Return(0u32)
+        let _ = guest_write_u64(out_va, 0xBEEFu64)
+        assert dispatch_ntdll(mut state, "NtCreateTransaction", Win64Args.from_regs(out_va, 0, 0, 0, 0))
+            == .Return(status_to_u32(STATUS_NOT_IMPLEMENTED))
+        assert guest_read_u64(out_va) == .Some(0u64)
+        assert dispatch_ntdll(mut state, "NtCommitTransaction", Win64Args.from_regs(0x10, 1, 0, 0, 0))
+            == .Return(status_to_u32(STATUS_NOT_IMPLEMENTED))
+
+        // `standard_win10_ssns` covers only exported `Nt*` symbols with strictly unique SSNs.
+        let ssns = standard_win10_ssns()
+        assert ssns.len() == 30u64
+        let seen: Set<u32> = Set.new()
+        let keys = ssns.keys_view()
+        for k in keys {
+            assert k.starts_with("Nt")
+            assert export_id_by_name(k).is_some()
+            let .Some(num) = ssns.lookup(k) else { assert false; return }
+            assert seen.insert(num)
+        }
+        assert ssns.get_view_str("NtWaitForSingleObject") == .Some(0x0004u32)
+        assert ssns.get_view_str("NtClose") == .Some(0x000Fu32)
+        assert ssns.get_view_str("NtAllocateVirtualMemory") == .Some(0x0018u32)
+        assert ssns.get_view_str("NtProtectVirtualMemory") == .Some(0x0050u32)
+        assert ssns.get_view_str("NtCreateFile") == .Some(0x0055u32)
+        assert ssns.get_view_str("NtWaitForMultipleObjects") == .Some(0x005Bu32)
+        assert ssns.get_view_str("NtSetTimer") == .Some(0x0062u32)
     }
 }

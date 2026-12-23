@@ -286,3 +286,52 @@ pub fn api_set_query_presence_ex(
     let _ = (try port_guest_mem.wr_u8(present_va, if present { 1u8 } else { 0u8 })).is_ok()
     STATUS_SUCCESS
 }
+
+// ---------------------------------------------------------------------------
+// Windows Notification Facility (WNF) and KTM transaction stubs (honest)
+// ---------------------------------------------------------------------------
+
+/// `RtlQueryWnfStateData(ChangeStamp, StateName, Callback, CallbackContext, TypeId)`.
+/// Returns honest `STATUS_OBJECT_NAME_NOT_FOUND` (no WNF state store present).
+pub fn rtl_query_wnf_state_data(
+    _change_stamp_va: u64,
+    _state_name: u64,
+    _callback_va: u64,
+    _callback_ctx: u64,
+    _type_id_va: u64,
+) -> i32 {
+    STATUS_OBJECT_NAME_NOT_FOUND
+}
+
+/// `RtlSubscribeWnfStateChangeNotification(Subscription, StateName, ChangeStamp, Callback, CallbackContext, TypeId, SerializationGroup, Flags)`.
+/// Zeroes `*Subscription` when non-null and returns honest `STATUS_NOT_IMPLEMENTED`.
+pub fn rtl_subscribe_wnf_state_change_notification(
+    subscription_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if subscription_out_va != 0u64 {
+        let _ = guest_write_u64(subscription_out_va, 0u64)
+    }
+    STATUS_NOT_IMPLEMENTED
+}
+
+/// `RtlUnsubscribeWnfNotificationWaitForCompletion(Subscription)` -> `STATUS_SUCCESS` (`0`).
+pub fn rtl_unsubscribe_wnf_notification_wait_for_completion(_subscription: u64) -> i32 {
+    STATUS_SUCCESS
+}
+
+/// `NtCreateTransaction(TransactionHandle, ...)`.
+/// Zeroes `*TransactionHandle` when non-null and returns honest `STATUS_NOT_IMPLEMENTED`.
+pub fn nt_create_transaction(
+    transaction_handle_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if transaction_handle_out_va != 0u64 {
+        let _ = guest_write_u64(transaction_handle_out_va, 0u64)
+    }
+    STATUS_NOT_IMPLEMENTED
+}
+
+/// `NtCommitTransaction(TransactionHandle, Wait)`.
+/// Returns honest `STATUS_NOT_IMPLEMENTED`.
+pub fn nt_commit_transaction(_transaction_handle: u64, _wait: u8) -> i32 {
+    STATUS_NOT_IMPLEMENTED
+}

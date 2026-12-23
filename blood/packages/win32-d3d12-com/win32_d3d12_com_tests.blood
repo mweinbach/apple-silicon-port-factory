@@ -210,6 +210,17 @@ test "dispatch band bounds win64 args and dll registry wiring" {
         let expected = export_va(i)
         assert (try reg.resolve_name("D3D12.DLL", name)) is .Ok(.FnPtr(va)) && va == expected
     }
+    assert (try reg.resolve_ordinal("d3d12.dll", D3D12_ORD_CREATE_DEVICE)) is .Ok(.FnPtr(v0)) && v0 == export_va(0)
+    assert (try reg.resolve_ordinal("d3d12.dll", D3D12_ORD_GET_DEBUG_INTERFACE)) is .Ok(.FnPtr(v5)) && v5 == export_va(5)
+    assert d3d12_ordinal_for_index(0u64) == .Some(101u16)
+    assert d3d12_ordinal_for_index(5u64) == .Some(102u16)
+    assert d3d12_ordinal_for_index(1u64).is_none()
+    let ords = export_ordinals()
+    assert ords.len() == 2u64 && ords[0] == (101u16, "D3D12CreateDevice") && ords[1] == (102u16, "D3D12GetDebugInterface")
+    let reg_at = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg_at, 0xFFFF_1000u64, 32u64)).is_ok()
+    assert (try reg_at.resolve_ordinal("d3d12.dll", 101u16)) is .Ok(.FnPtr(va0)) && va0 == 0xFFFF_1000u64
+    assert (try reg_at.resolve_ordinal("d3d12.dll", 102u16)) is .Ok(.FnPtr(va5)) && va5 == 0xFFFF_1000u64 + 5u64 * 32u64
     assert (try register_exports_at(mut reg, 0, 16)) is .Err(.NullBase)
     assert (try register_exports_at(mut reg, 0x1000, 0)) is .Err(.ZeroStride)
     assert (try register_exports_at(mut reg, std.u64.MAX - 16, 16)) is .Err(.AddressOverflow)
@@ -249,6 +260,13 @@ test "stub exports and invalid dispatch return codes" {
         let _ = write_guest_u64(out_va, 0xBBBB)
         assert call_export(mut st, 7, 619, 0, iid_va, out_va, rsp) == E_NOTIMPL.to_u64()
         assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0
+
+        let _ = write_guest_u64(out_va, 0xCCCC)
+        let _ = write_guest_u64(rsp + WIN64_STACK_ARG_OFFSET, out_va)
+        assert call_export(mut st, 8, 0, 0, 0, iid_va, rsp) == E_NOTIMPL.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0
+        assert call_export(mut st, 9, 0, 0, 0, 0, rsp) == 0u64
+        assert call_export(mut st, 10, 0, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
 
         assert iid_id3d12_device().write_guest(iid_va)
         assert call_export(mut st, 0, 0, 0xC200, iid_va, out_va, rsp) == DXGI_ERROR_UNSUPPORTED.to_u64()

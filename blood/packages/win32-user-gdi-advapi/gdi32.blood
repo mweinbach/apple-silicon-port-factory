@@ -70,10 +70,30 @@ pub struct IconObj {
     pub mask: BitmapObj
 }
 
-/// Owned `gdi32` state tracking live compatible memory device contexts, bitmaps, and icons.
+/// Owned GDI pen backing `HPEN`.
+@derive(Copy, Eq, Show)
+pub struct PenObj {
+    pub style: u32
+    pub width: i32
+    pub color: u32
+}
+
+/// Owned GDI solid brush backing `HBRUSH`.
+@derive(Copy, Eq, Show)
+pub struct BrushObj {
+    pub color: u32
+}
+
+priv const MAX_DIB_SECTION_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+/// Owned `gdi32` state tracking live compatible memory device contexts, bitmaps,
+/// DIB section backing mappings, pens, brushes, and icons.
 pub struct Gdi32State {
     priv dcs: win32_rt_base.HandleTable<MemoryDc>
     priv bitmaps: win32_rt_base.HandleTable<BitmapObj>
+    priv dib_mappings: Map<u64, (u64, u64)>
+    priv pens: win32_rt_base.HandleTable<PenObj>
+    priv brushes: win32_rt_base.HandleTable<BrushObj>
     priv icons: win32_rt_base.HandleTable<IconObj>
 }
 
@@ -82,7 +102,23 @@ pub fn Gdi32State.new() -> Gdi32State {
     Gdi32State {
         dcs: win32_rt_base.HandleTable.new()
         bitmaps: win32_rt_base.HandleTable.new()
+        dib_mappings: Map.new()
+        pens: win32_rt_base.HandleTable.new()
+        brushes: win32_rt_base.HandleTable.new()
         icons: win32_rt_base.HandleTable.new()
+    }
+}
+
+/// Unmap any remaining `CreateDIBSection` RW guest backing buffers owned by `state`.
+pub fn Gdi32State.destroy(mut state: Gdi32State) needs { port_guest_mem.GuestMemSys } {
+    let keys: Vec<u64> = []
+    for k in state.dib_mappings.keys_view() {
+        keys.push(k)
+    }
+    for k in keys {
+        if state.dib_mappings.remove(k) is .Some((va, len)) {
+            let _ = (try port_guest_mem.vm_free(va, len)).is_ok()
+        }
     }
 }
 
@@ -191,6 +227,25 @@ pub fn get_bitmap_bits(
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     if cb < 0 { return 0 }
     let .Some(raw) = untag_handle(hbm, HBITMAP_HANDLE_TAG) else { return 0 }
+    let meta: Option<(u32, u32, u16)> = match state.bitmaps.get(raw) {
+        .Some(bmp) => .Some((bmp.width, bmp.height, bmp.bpp))
+        .None => .None
+    }
+    let .Some((w, h, bpp)) = meta else { return 0 }
+    if state.dib_mappings.lookup(hbm) is .Some((dib_va, dib_len)) {
+        let total = std.num.min(row_stride_32(w, bpp) * h.to_u64(), dib_len)
+        if lpv_bits == 0 {
+            return clamp_u32_to_i32((total & 0xFFFF_FFFFu64).to_u32())
+        }
+        let n = std.num.min(total, cb.cast_unsigned().to_u64())
+        if !checked_va_span(lpv_bits, n) { return 0 }
+        for i in 0u64..n {
+            if (try port_guest_mem.rd_u8(dib_va + i)) is .Ok(b) {
+                let _ = (try port_guest_mem.wr_u8(lpv_bits + i, b)).is_ok()
+            }
+        }
+        return clamp_u32_to_i32((n & 0xFFFF_FFFFu64).to_u32())
+    }
     let .Some(bmp) = state.bitmaps.get(raw) else { return 0 }
     let total = bmp.bits.len()
     if lpv_bits == 0 {
@@ -203,10 +258,120 @@ pub fn get_bitmap_bits(
     clamp_u32_to_i32((n & 0xFFFF_FFFFu64).to_u32())
 }
 
-/// Win32 `DeleteObject(ho)` — deletes a live `HBITMAP` or `HDC`.
+/// Win32 `CreateDIBSection(hdc, pbmi, usage, ppvBits, hSection, offset)`.
+/// Allocates a RW guest backing buffer for uncompressed `BI_RGB` (or 16/32-bpp
+/// `BI_BITFIELDS`) headers, stores its VA at `*ppvBits` when non-null, and
+/// returns a tracked `HBITMAP` freed by `delete_object_gdi` / `DeleteObject`.
+/// Returns `0` on invalid/unsupported headers or non-null `hSection`.
+pub fn create_dib_section(
+    mut state: Gdi32State,
+    _hdc: u64,
+    pbmi_va: u64,
+    _usage: u32,
+    ppv_bits_va: u64,
+    h_section: u64,
+    _offset: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ppv_bits_va != 0u64 && checked_va_span(ppv_bits_va, 8u64) {
+        let _ = guest_write_u64(ppv_bits_va, 0u64)
+    }
+    if h_section != 0u64 {
+        set_last_error(ERROR_NOT_SUPPORTED_U32)
+        return 0u64
+    }
+    if pbmi_va == 0u64 || !checked_va_span(pbmi_va, 40u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let bi_size = (try port_guest_mem.rd_u32(pbmi_va + 0u64)).ok() ?? 0u32
+    let bi_w_raw = ((try port_guest_mem.rd_u32(pbmi_va + 4u64)).ok() ?? 0u32).cast_signed()
+    let bi_h_raw = ((try port_guest_mem.rd_u32(pbmi_va + 8u64)).ok() ?? 0u32).cast_signed()
+    let bi_planes = (try port_guest_mem.rd_u16(pbmi_va + 12u64)).ok() ?? 0u16
+    let bi_bpp = (try port_guest_mem.rd_u16(pbmi_va + 14u64)).ok() ?? 0u16
+    let bi_comp = (try port_guest_mem.rd_u32(pbmi_va + 16u64)).ok() ?? 0u32
+    let valid_bpp = bi_bpp == 1u16 || bi_bpp == 4u16 || bi_bpp == 8u16
+        || bi_bpp == 16u16 || bi_bpp == 24u16 || bi_bpp == 32u16
+    let valid_comp = bi_comp == 0u32 || (bi_comp == 3u32 && (bi_bpp == 16u16 || bi_bpp == 32u16))
+    if bi_size < 40u32 || bi_w_raw <= 0i32 || bi_h_raw == 0i32 || bi_h_raw == std.i32.MIN
+        || bi_planes != 1u16 || !valid_bpp || !valid_comp
+    {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let w = bi_w_raw.cast_unsigned()
+    let h = if bi_h_raw < 0i32 { (0i32 - bi_h_raw).cast_unsigned() } else { bi_h_raw.cast_unsigned() }
+    let stride = row_stride_32(w, bi_bpp)
+    let .Ok(total) = try port_bytes.checked_mul_u64(stride, h.to_u64()) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    if total == 0u64 || total > MAX_DIB_SECTION_BYTES {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let ps = std.num.max(port_guest_mem.page_size(), 0x1000u64)
+    let .Ok(alloc_len) = try port_bytes.align_up_u64(total, ps) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let .Ok(buf_va) = try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    if buf_va == 0u64 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let hbm = insert_bitmap(mut state, BitmapObj { width: w, height: h, bpp: bi_bpp, bits: [] })
+    if hbm == 0u64 {
+        let _ = (try port_guest_mem.vm_free(buf_va, alloc_len)).is_ok()
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    state.dib_mappings.insert(hbm, (buf_va, alloc_len))
+    if ppv_bits_va != 0u64 && checked_va_span(ppv_bits_va, 8u64) {
+        let _ = guest_write_u64(ppv_bits_va, buf_va)
+    }
+    hbm
+}
+
+/// Win32 `CreatePen(iStyle, cWidth, color)` -> tracked `HPEN` handle (or `0` on failure).
+pub fn create_pen(mut state: Gdi32State, style: u32, width: i32, color: u32) -> u64 {
+    match (try state.pens.insert(.Other, PenObj { style, width, color })) {
+        .Ok(raw) => tag_handle(HPEN_HANDLE_TAG, raw)
+        .Err(_) => 0u64
+    }
+}
+
+/// Win32 `CreateSolidBrush(color)` -> tracked `HBRUSH` handle (or `0` on failure).
+pub fn create_solid_brush(mut state: Gdi32State, color: u32) -> u64 {
+    match (try state.brushes.insert(.Other, BrushObj { color })) {
+        .Ok(raw) => tag_handle(HBRUSH_HANDLE_TAG, raw)
+        .Err(_) => 0u64
+    }
+}
+
+/// Win32 `DeleteObject(ho)` — deletes a live `HBITMAP`, `HDC`, `HPEN`, or `HBRUSH`
+/// (stock objects return `1` without deletion). Call `delete_object_gdi` when
+/// `GuestMemSys` is available so `CreateDIBSection` backing buffers are unmapped.
 pub fn delete_object(mut state: Gdi32State, ho: u64) -> i32 {
+    if ho >= HGDIOBJ_STOCK_BASE && ho < HGDIOBJ_STOCK_BASE + 256u64 {
+        return WIN32_TRUE
+    }
     if untag_handle(ho, HBITMAP_HANDLE_TAG) is .Some(raw) {
         return match (try state.bitmaps.close(raw)) {
+            .Ok(_) => WIN32_TRUE
+            .Err(_) => WIN32_FALSE
+        }
+    }
+    if untag_handle(ho, HPEN_HANDLE_TAG) is .Some(raw) {
+        return match (try state.pens.close(raw)) {
+            .Ok(_) => WIN32_TRUE
+            .Err(_) => WIN32_FALSE
+        }
+    }
+    if untag_handle(ho, HBRUSH_HANDLE_TAG) is .Some(raw) {
+        return match (try state.brushes.close(raw)) {
             .Ok(_) => WIN32_TRUE
             .Err(_) => WIN32_FALSE
         }
@@ -215,6 +380,20 @@ pub fn delete_object(mut state: Gdi32State, ho: u64) -> i32 {
         return delete_dc(mut state, ho)
     }
     WIN32_FALSE
+}
+
+/// Win32 `DeleteObject(ho)` with guest-memory release for `CreateDIBSection` handles.
+pub fn delete_object_gdi(
+    mut state: Gdi32State,
+    ho: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let ok = delete_object(mut state, ho)
+    if ok == WIN32_TRUE {
+        if state.dib_mappings.remove(ho) is .Some((va, len)) {
+            let _ = (try port_guest_mem.vm_free(va, len)).is_ok()
+        }
+    }
+    ok
 }
 
 priv fn read_dib_plane(

@@ -1,5 +1,5 @@
-/// `DllRegistry` export registration and Win64 ABI dispatch across all 10 DLLs
-/// (82 exports total):
+/// `DllRegistry` export registration and Win64 ABI dispatch across all 11 DLLs
+/// (93 exports total):
 /// - `normaliz.dll`:   5 exports (`0..5`)
 /// - `msacm32.dll`:   19 exports (`5..24`)
 /// - `usp10.dll`:     23 exports (`24..47`)
@@ -10,6 +10,7 @@
 /// - `msxml6.dll`:     2 exports (`61..63`)
 /// - `riched20.dll`:   4 exports (`63..67`)
 /// - `mscoree.dll`:   15 exports (`67..82`)
+/// - `avifil32.dll`:  11 exports (`82..93`)
 ///
 /// Win64 `HostCall` convention: arguments `0..=3` arrive in `rcx`, `rdx`, `r8`,
 /// `r9`; argument `4 + k` (`k >= 0`) resides at `[rsp + 0x20 + k * 8]` and is
@@ -26,6 +27,7 @@ pub const XMLLITE_DLL: str = "xmllite.dll"
 pub const MSXML6_DLL: str = "msxml6.dll"
 pub const RICHED20_DLL: str = "riched20.dll"
 pub const MSCOREE_DLL: str = "mscoree.dll"
+pub const AVIFIL32_DLL: str = "avifil32.dll"
 
 pub const NORMALIZ_EXPORT_COUNT: u64 = 5
 pub const MSACM32_EXPORT_COUNT: u64 = 19
@@ -37,11 +39,12 @@ pub const XMLLITE_EXPORT_COUNT: u64 = 6
 pub const MSXML6_EXPORT_COUNT: u64 = 2
 pub const RICHED20_EXPORT_COUNT: u64 = 4
 pub const MSCOREE_EXPORT_COUNT: u64 = 15
+pub const AVIFIL32_EXPORT_COUNT: u64 = 11
 
 /// Byte offset from `rsp` to the 5th Win64 argument (`[rsp + 0x20 + k * 8]`).
 pub const WIN64_STACK_ARG_BASE: u64 = 0x20
 
-pub const EXPORT_NAMES: [str; 82] = [
+pub const EXPORT_NAMES: [str; 93] = [
     // normaliz.dll (0..5)
     "IdnToAscii",
     "IdnToUnicode",
@@ -134,6 +137,18 @@ pub const EXPORT_NAMES: [str; 82] = [
     "GetRealProcAddress",
     "_CorExeMain",
     "_CorDllMain",
+    // avifil32.dll (82..93)
+    "AVIFileInit",
+    "AVIFileExit",
+    "AVIFileOpenA",
+    "AVIFileCreateStreamA",
+    "AVIFileRelease",
+    "AVIMakeCompressedStream",
+    "AVISaveOptions",
+    "AVISaveOptionsFree",
+    "AVIStreamRelease",
+    "AVIStreamSetFormat",
+    "AVIStreamWrite",
 ]
 
 /// Return the owning DLL name for zero-based export index `i` (`0..EXPORT_COUNT`).
@@ -148,6 +163,7 @@ pub fn dll_name_for_index(i: u64) -> Option<str> {
     if i < 63u64 { return .Some(MSXML6_DLL) }
     if i < 67u64 { return .Some(RICHED20_DLL) }
     if i < 82u64 { return .Some(MSCOREE_DLL) }
+    if i < 93u64 { return .Some(AVIFIL32_DLL) }
     .None
 }
 
@@ -169,7 +185,7 @@ pub fn export_va(name: str) -> Option<u64> {
     .None
 }
 
-/// Register all 82 exports across the 10 DLLs in `reg` at `DISPATCH_BASE` (stride `16`).
+/// Register all exports across the 11 DLLs in `reg` at `DISPATCH_BASE` (stride `16`).
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
     for i in 0u64..EXPORT_COUNT {
         let .Some(dll) = dll_name_for_index(i) else { continue }
@@ -178,7 +194,7 @@ pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
     }
 }
 
-/// Register all 82 exports across the 10 DLLs at `base + i * stride` (validated atomically).
+/// Register all exports across the 11 DLLs at `base + i * stride` (validated atomically).
 pub fn register_exports_at(
     mut reg: win32_abi_core.DllRegistry,
     base: u64,
@@ -436,6 +452,27 @@ priv fn dispatch_export_index(
         79u64 => hr_to_rax(get_real_proc_address(args.rcx, args.rdx))
         80u64 => hr_to_rax(cor_exe_main())
         81u64 => cor_dll_main(args.rcx, low_u32(args.rdx), args.r8).cast_unsigned().to_u64()
+        // avifil32.dll (82..93)
+        82u64 => {
+            avi_file_init()
+            0u64
+        }
+        83u64 => {
+            avi_file_exit()
+            0u64
+        }
+        84u64 => hr_to_rax(avi_file_open_a(args.rcx, args.rdx, low_u32(args.r8), args.r9))
+        85u64 => hr_to_rax(avi_file_create_stream_a(args.rcx, args.rdx, args.r8))
+        86u64 => avi_file_release(args.rcx).to_u64()
+        87u64 => hr_to_rax(avi_make_compressed_stream(args.rcx, args.rdx, args.r8, args.r9))
+        88u64 => avi_save_options(args.rcx, low_u32(args.rdx), args.i32(2), args.r9, args.arg(4)).cast_unsigned().to_u64()
+        89u64 => hr_to_rax(avi_save_options_free(args.i32(0), args.rdx))
+        90u64 => avi_stream_release(args.rcx).to_u64()
+        91u64 => hr_to_rax(avi_stream_set_format(args.rcx, args.i32(1), args.r8, args.i32(3)))
+        92u64 => hr_to_rax(avi_stream_write(
+            args.rcx, args.i32(1), args.i32(2), args.r9,
+            args.i32(4), args.u32(5), args.arg(6), args.arg(7),
+        ))
         _ => hr_to_rax(E_NOTIMPL)
     }
 }

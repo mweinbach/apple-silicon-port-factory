@@ -484,11 +484,11 @@ test "extended CRT exports register across canonical DLLs and api-sets" {
     let reg = win32_abi_core.DllRegistry.new()
     let base = 0x7100_0000u64
     let stride = 16u64
-    assert CRT_SYMBOL_COUNT == 430u32
+    assert CRT_SYMBOL_COUNT == 446u32
     assert export_id_by_name("_lock_locales") == .Some(EXP_LOCK_LOCALES)
     assert export_id_by_name("_unlock_locales") == .Some(EXP_UNLOCK_LOCALES)
     let total = register_exports_table(mut reg, base, stride)
-    assert total == 801u64
+    assert total == 823u64
     assert total == total_export_entries()
 
     assert reg.resolve_name("api-ms-win-crt-heap-l1-1-0.dll", "_set_new_mode")?
@@ -607,5 +607,136 @@ test "wide printf, vsscanf, vswscanf, sys_errlist, and standalone fopen ENOSYS" 
         assert r == .Return64(0)
         let errno_va = crt_errno(mut state)
         assert port_guest_mem.rd_u32(errno_va)?.cast_signed() == ENOSYS
+    }
+}
+
+test "_ldsign, asctime, wcscat_s, and vcruntime140 exception/type_info exports" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = CrtState.default_state()?
+        defer state.destroy()
+        let page = port_guest_mem.vm_alloc(0, 0x4000, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 0x4000)).is_ok() }
+
+        // Registration check.
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_exports_table(mut reg, 0x7200_0000u64, 16u64)
+        assert (try reg.resolve_name("ucrtbase.dll", "_ldsign")).is_ok()
+        assert (try reg.resolve_name("ucrtbase.dll", "asctime")).is_ok()
+        assert (try reg.resolve_name("ucrtbase.dll", "wcscat_s")).is_ok()
+        assert (try reg.resolve_name("vcruntime140.dll", "_purecall")).is_ok()
+        assert (try reg.resolve_name("vcruntime140.dll", "__std_terminate")).is_ok()
+        assert (try reg.resolve_name("vcruntime140.dll", "__current_exception")).is_ok()
+        assert (try reg.resolve_name("vcruntime140.dll", "__current_exception_context")).is_ok()
+        assert (try reg.resolve_name("vcruntime140.dll", "__processing_throw")).is_ok()
+        assert (try reg.resolve_name("vcruntime140.dll", "__uncaught_exception")).is_ok()
+        assert (try reg.resolve_name("vcruntime140.dll", "__uncaught_exceptions")).is_ok()
+        assert (try reg.resolve_name("vcruntime140.dll", "__std_exception_copy")).is_ok()
+        assert (try reg.resolve_name("vcruntime140.dll", "__std_exception_destroy")).is_ok()
+        assert (try reg.resolve_name("vcruntime140.dll", "__std_type_info_compare")).is_ok()
+        assert (try reg.resolve_name("vcruntime140.dll", "__std_type_info_destroy_list")).is_ok()
+        assert (try reg.resolve_name("vcruntime140.dll", "__std_type_info_hash")).is_ok()
+        assert (try reg.resolve_name("vcruntime140.dll", "__std_type_info_name")).is_ok()
+
+        provide {
+            CrtAllocator.GuestHeap,
+            CrtStdio.Buffered,
+            CrtCallbackRunner.Unavailable,
+            x86_eh.GuestDispatch.Unavailable,
+            x86_eh.ChainHooks.Default,
+        } {
+            // `_ldsign` reads XMM0 (`long double` == IEEE-754 `f64` on Win64 MSVC).
+            let pos = dispatch_crt_by_id_xmm(mut state, EXP_LDSIGN, Win64Args {}, Win64XmmArgs.new((1.5f64).to_bits(), 0, 0, 0))
+            assert !pos.returns_xmm0 && pos.outcome == .Return(0u32)
+            let neg_zero = dispatch_crt_by_id_xmm(mut state, EXP_LDSIGN, Win64Args {}, Win64XmmArgs.new(0x8000_0000_0000_0000u64, 0, 0, 0))
+            assert !neg_zero.returns_xmm0 && neg_zero.outcome == .Return(0x8000u32)
+            let neg = dispatch_crt_by_id_xmm(mut state, EXP_LDSIGN, Win64Args {}, Win64XmmArgs.new((-42.0f64).to_bits(), 0, 0, 0))
+            assert !neg.returns_xmm0 && neg.outcome == .Return(0x8000u32)
+
+            // `asctime` formats `struct tm` into static 26-byte RW buffer ("Wed Jan  2 02:03:55 1980\n\0").
+            let tm_va = page + 0x100
+            let _ = guest_write_u32(tm_va + 0, 55u32) // tm_sec
+            let _ = guest_write_u32(tm_va + 4, 3u32) // tm_min
+            let _ = guest_write_u32(tm_va + 8, 2u32) // tm_hour
+            let _ = guest_write_u32(tm_va + 12, 2u32) // tm_mday
+            let _ = guest_write_u32(tm_va + 16, 0u32) // tm_mon (Jan)
+            let _ = guest_write_u32(tm_va + 20, 80u32) // tm_year (1980)
+            let _ = guest_write_u32(tm_va + 24, 3u32) // tm_wday (Wed)
+            let _ = guest_write_u32(tm_va + 28, 1u32)
+            let _ = guest_write_u32(tm_va + 32, 0u32)
+            let asc_out = dispatch_crt_by_id(mut state, EXP_ASCTIME, Win64Args.from_regs(tm_va, 0, 0, 0, 0))
+            let .Return64(asc_va) = asc_out else { assert false; return }
+            assert asc_va != 0u64
+            let expected = win32_rt_base.read_cstr_u8(asc_va, 32)?
+            assert expected == "Wed Jan  2 02:03:55 1980\n"
+            // Null / out-of-range tm returns 0.
+            assert dispatch_crt_by_id(mut state, EXP_ASCTIME, Win64Args.from_regs(0, 0, 0, 0, 0)) == .Return64(0)
+            let _ = guest_write_u32(tm_va + 16, 15u32)
+            assert dispatch_crt_by_id(mut state, EXP_ASCTIME, Win64Args.from_regs(tm_va, 0, 0, 0, 0)) == .Return64(0)
+
+            // `wcscat_s` concat, ERANGE, and EINVAL (zeroing dst[0] on error).
+            let dst = page + 0x200
+            let src = page + 0x240
+            let _ = guest_write_u16(dst + 0, 65u16)
+            let _ = guest_write_u16(dst + 2, 66u16)
+            let _ = guest_write_u16(dst + 4, 0u16)
+            let _ = guest_write_u16(src + 0, 67u16)
+            let _ = guest_write_u16(src + 2, 68u16)
+            let _ = guest_write_u16(src + 4, 0u16)
+            assert dispatch_crt_by_id(mut state, EXP_WCSCAT_S, Win64Args.from_regs(dst, 5, src, 0, 0)) == .Return(0u32)
+            assert win32_rt_base.read_wstr_u16(dst, 10)? == "ABCD"
+            assert dispatch_crt_by_id(mut state, EXP_WCSCAT_S, Win64Args.from_regs(dst, 5, src, 0, 0)) == .Return(ERANGE.cast_unsigned())
+            assert guest_read_u16(dst) == .Some(0u16)
+            let _ = guest_write_u16(dst, 88u16)
+            assert dispatch_crt_by_id(mut state, EXP_WCSCAT_S, Win64Args.from_regs(dst, 5, 0, 0, 0)) == .Return(EINVAL.cast_unsigned())
+            assert guest_read_u16(dst) == .Some(0u16)
+            assert dispatch_crt_by_id(mut state, EXP_WCSCAT_S, Win64Args.from_regs(0, 0, src, 0, 0)) == .Return(EINVAL.cast_unsigned())
+
+            // Exception slots and uncaught counts.
+            let .Return64(ce_va) = dispatch_crt_by_id(mut state, EXP_CURRENT_EXCEPTION, Win64Args {}) else { assert false; return }
+            let .Return64(ctx_va) = dispatch_crt_by_id(mut state, EXP_CURRENT_EXCEPTION_CONTEXT, Win64Args {}) else { assert false; return }
+            let .Return64(pt_va) = dispatch_crt_by_id(mut state, EXP_PROCESSING_THROW, Win64Args {}) else { assert false; return }
+            assert ce_va != 0 && ctx_va != 0 && pt_va != 0 && ce_va != ctx_va && ctx_va != pt_va
+            assert guest_read_u64(ce_va) == .Some(0u64)
+            assert dispatch_crt_by_id(mut state, EXP_UNCAUGHT_EXCEPTION, Win64Args {}) == .Return(0u32)
+            assert dispatch_crt_by_id(mut state, EXP_UNCAUGHT_EXCEPTIONS, Win64Args {}) == .Return(0u32)
+            let _ = guest_write_u32(pt_va, 2u32)
+            assert dispatch_crt_by_id(mut state, EXP_UNCAUGHT_EXCEPTION, Win64Args {}) == .Return(1u32)
+            assert dispatch_crt_by_id(mut state, EXP_UNCAUGHT_EXCEPTIONS, Win64Args {}) == .Return(2u32)
+
+            // `__std_exception_copy` / `__std_exception_destroy`.
+            let msg_va = page + 0x300
+            let _ = guest_write_bytes(msg_va, b"boom\0")
+            let from_ex = page + 0x320
+            let to_ex = page + 0x340
+            let _ = guest_write_u64(from_ex, msg_va)
+            let _ = guest_write_u8(from_ex + 8, 1u8)
+            assert dispatch_crt_by_id(mut state, EXP_STD_EXCEPTION_COPY, Win64Args.from_regs(from_ex, to_ex, 0, 0, 0)) == .Return(0u32)
+            let copied_ptr = guest_read_u64(to_ex) ?? 0u64
+            assert copied_ptr != 0 && copied_ptr != msg_va
+            assert guest_read_u8(to_ex + 8) == .Some(1u8)
+            assert win32_rt_base.read_cstr_u8(copied_ptr, 16)? == "boom"
+            assert dispatch_crt_by_id(mut state, EXP_STD_EXCEPTION_DESTROY, Win64Args.from_regs(to_ex, 0, 0, 0, 0)) == .Return(0u32)
+            assert guest_read_u64(to_ex) == .Some(0u64) && guest_read_u8(to_ex + 8) == .Some(0u8)
+
+            // `__std_type_info_*`.
+            let ti_a = page + 0x400
+            let ti_b = page + 0x440
+            let _ = guest_write_u64(ti_a, 0u64)
+            let _ = guest_write_bytes(ti_a + 8, b".?AVAlpha@@\0")
+            let _ = guest_write_u64(ti_b, 0u64)
+            let _ = guest_write_bytes(ti_b + 8, b".?AVBeta@@\0")
+            assert dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_COMPARE, Win64Args.from_regs(ti_a, ti_a, 0, 0, 0)) == .Return(0u32)
+            let cmp_ab = dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_COMPARE, Win64Args.from_regs(ti_a, ti_b, 0, 0, 0))
+            assert cmp_ab is .Return(v) && v.cast_signed() < 0
+            let .Return64(ha) = dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_HASH, Win64Args.from_regs(ti_a, 0, 0, 0, 0)) else { assert false; return }
+            let .Return64(hb) = dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_HASH, Win64Args.from_regs(ti_b, 0, 0, 0, 0)) else { assert false; return }
+            assert ha != 0 && ha != hb
+            assert dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_NAME, Win64Args.from_regs(ti_a, 0, 0, 0, 0)) == .Return64(ti_a + 8)
+            assert dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_DESTROY_LIST, Win64Args.from_regs(0, 0, 0, 0, 0)) == .Return(0u32)
+
+            // `_purecall` and `__std_terminate` exit cleanly with abort status 3.
+            assert dispatch_crt_by_id(mut state, EXP_PURECALL, Win64Args {}) == .ExitProcess(CRT_ABORT_EXIT_CODE)
+            assert dispatch_crt_by_id(mut state, EXP_STD_TERMINATE, Win64Args {}) == .ExitProcess(CRT_ABORT_EXIT_CODE)
+        }
     }
 }

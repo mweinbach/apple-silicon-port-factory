@@ -92,11 +92,11 @@ test "abi constants, hresult bits, and registry registration" {
     assert ABI_VERSION == 1u32
     assert DISPATCH_BASE == 0xFFFF_4D45_5800_0000u64
     assert DISPATCH_STRIDE == 16u64
-    assert EXPORT_COUNT == 82u64
+    assert EXPORT_COUNT == 93u64
     assert NORMALIZ_EXPORT_COUNT + MSACM32_EXPORT_COUNT + USP10_EXPORT_COUNT
         + WINTYPES_EXPORT_COUNT + XAPOFX1_5_EXPORT_COUNT + GAMEINPUT_EXPORT_COUNT
         + XMLLITE_EXPORT_COUNT + MSXML6_EXPORT_COUNT + RICHED20_EXPORT_COUNT
-        + MSCOREE_EXPORT_COUNT == EXPORT_COUNT
+        + MSCOREE_EXPORT_COUNT + AVIFIL32_EXPORT_COUNT == EXPORT_COUNT
     assert MEDIA_EXTRA_HANDLE_TAG == 0x3700_0000_0000_0000u64
     assert RO_E_METADATA_NAME_NOT_FOUND.cast_unsigned() == 0x8000_000Fu32
     assert RO_E_METADATA_INVALID_TYPE_FORMAT.cast_unsigned() == 0x8000_0011u32
@@ -104,6 +104,7 @@ test "abi constants, hresult bits, and registry registration" {
     assert STRSAFE_E_INSUFFICIENT_BUFFER.cast_unsigned() == 0x8007_007Au32
     assert CORSEC_E_CRYPTO.cast_unsigned() == 0x8013_1430u32
     assert CLR_E_SHIM_RUNTIMELOAD.cast_unsigned() == 0x8013_1700u32
+    assert AVIERR_UNSUPPORTED.cast_unsigned() == 0x8004_4065u32
     assert ACMSTREAMHEADER_SIZE_X64 == 128u32
     assert ACMERR_NOTPOSSIBLE == 512u32
     assert ACMSTREAMHEADER_STATUSF_DONE == 0x0001_0000u32
@@ -112,12 +113,15 @@ test "abi constants, hresult bits, and registry registration" {
     let reg = win32_abi_core.DllRegistry.new()
     register_exports(mut reg)
     assert reg.builtin_count() == EXPORT_COUNT
-    assert reg.dll_count() == 10u64
+    assert reg.dll_count() == 11u64
     // Spot-check DLL ownership and ensure excluded DLLs are absent.
     assert (try reg.resolve_name("normaliz.dll", "IdnToAscii")) == .Ok(.FnPtr(DISPATCH_BASE))
     assert (try reg.resolve_name("xapofx1_5.dll", "CreateFX")) == .Ok(.FnPtr(DISPATCH_BASE + 53u64 * 16u64))
     assert (try reg.resolve_name("xapofx1_4.dll", "CreateFX")) == .Ok(.FnPtr(DISPATCH_BASE + 53u64 * 16u64))
     assert (try reg.resolve_name("mscoreei.dll", "_CorExeMain")).is_ok()
+    assert (try reg.resolve_name("avifil32.dll", "AVIFileInit")) == .Ok(.FnPtr(DISPATCH_BASE + 82u64 * 16u64))
+    assert (try reg.resolve_name("avifil32.dll", "AVIStreamWrite")) == .Ok(.FnPtr(DISPATCH_BASE + 92u64 * 16u64))
+    assert (try reg.resolve_name("ext-ms-win-media-avi-l1-1-0.dll", "AVIFileOpenA")) == .Ok(.FnPtr(DISPATCH_BASE + 84u64 * 16u64))
     assert (try reg.resolve_name("x3daudio1_7.dll", "X3DAudioInitialize")).is_err()
     assert (try reg.resolve_name("mpr.dll", "WNetGetUserW")).is_err()
     assert (try reg.resolve_name("xmllite.dll", "DllGetClassObject")).is_err()
@@ -947,5 +951,52 @@ test "win64 dispatch_va stack args and idempotent destroy" {
         assert st.is_destroyed()
         assert !delete_hstring(mut st, hs)
         assert acm_driver_open(mut st, pp, drv_id, 0u32) == MMSYSERR_INVALHANDLE
+    }
+}
+
+test "avifil32 exports return honest unsupported and zero out-pointers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = MediaExtraState.new()
+        defer st.destroy()
+        let page = port_guest_mem.vm_alloc(0u64, 0x4000u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 0x4000u64)).is_ok() }
+        let rsp = page + 0x200u64
+        let out_ptr = page + 0x103u64 // intentionally unaligned (+3)
+        let out_samp = page + 0x121u64
+        let out_bytes = page + 0x129u64
+        let unsup = 0x8004_4065u64
+
+        assert dispatch_va(mut st, DISPATCH_BASE + 82u64 * 16u64, Win64Args.default()) == .Some(0u64)
+        assert dispatch_va(mut st, DISPATCH_BASE + 83u64 * 16u64, Win64Args.default()) == .Some(0u64)
+
+        assert guest_write_u64(out_ptr, 0xDEAD_BEEF_CAFE_BABEu64)
+        assert dispatch_va(mut st, DISPATCH_BASE + 84u64 * 16u64, Win64Args.from_regs(out_ptr, 0u64, 0u64, 0u64, rsp)) == .Some(unsup)
+        assert guest_read_u64(out_ptr) == .Some(0u64)
+        assert dispatch_va(mut st, DISPATCH_BASE + 84u64 * 16u64, Win64Args.default()) == .Some(unsup)
+
+        assert guest_write_u64(out_ptr, 0x1234_5678u64)
+        assert dispatch_va(mut st, DISPATCH_BASE + 85u64 * 16u64, Win64Args.from_regs(0u64, out_ptr, 0u64, 0u64, rsp)) == .Some(unsup)
+        assert guest_read_u64(out_ptr) == .Some(0u64)
+        assert dispatch_va(mut st, DISPATCH_BASE + 86u64 * 16u64, Win64Args.default()) == .Some(0u64)
+
+        assert guest_write_u64(out_ptr, 0x5555_AAAAu64)
+        assert dispatch_va(mut st, DISPATCH_BASE + 87u64 * 16u64, Win64Args.from_regs(out_ptr, 0u64, 0u64, 0u64, rsp)) == .Some(unsup)
+        assert guest_read_u64(out_ptr) == .Some(0u64)
+
+        assert dispatch_va(mut st, DISPATCH_BASE + 88u64 * 16u64, Win64Args.from_regs(0u64, 0u64, 1u64, 0u64, rsp)) == .Some(0u64)
+        assert dispatch_va(mut st, DISPATCH_BASE + 89u64 * 16u64, Win64Args.from_regs(1u64, 0u64, 0u64, 0u64, rsp)) == .Some(0u64)
+        assert dispatch_va(mut st, DISPATCH_BASE + 90u64 * 16u64, Win64Args.default()) == .Some(0u64)
+        assert dispatch_va(mut st, DISPATCH_BASE + 91u64 * 16u64, Win64Args.default()) == .Some(unsup)
+
+        assert guest_write_u32(out_samp, 77u32)
+        assert guest_write_u32(out_bytes, 999u32)
+        wr_stack(rsp, 0u64, 16u64) // cbBuffer (arg 4)
+        wr_stack(rsp, 1u64, 0u64) // dwFlags (arg 5)
+        wr_stack(rsp, 2u64, out_samp) // plSampWritten (arg 6)
+        wr_stack(rsp, 3u64, out_bytes) // plBytesWritten (arg 7)
+        assert dispatch_va(mut st, DISPATCH_BASE + 92u64 * 16u64, Win64Args.from_regs(0u64, 0u64, 1u64, 0u64, rsp)) == .Some(unsup)
+        assert rd_u32(out_samp) == 0u32
+        assert rd_u32(out_bytes) == 0u32
+        assert dispatch_va(mut st, DISPATCH_BASE + 93u64 * 16u64, Win64Args.default()).is_none()
     }
 }
