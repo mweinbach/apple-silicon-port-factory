@@ -1,0 +1,751 @@
+namespace llvm_bitcode
+
+@derive(Copy, Eq)
+priv enum FpShape {
+    DoubleScalar
+    DoubleVec(u64)
+    FloatScalar
+    FloatVec(u64)
+    HalfScalar
+    HalfVec(u64)
+    Other
+}
+
+priv fn FpShape.is_double(s: FpShape) -> bool {
+    match s {
+        .DoubleScalar => true
+        .DoubleVec(_) => true
+        _ => false
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ValTy {
+    Known(u64)
+    /// Pointee type of an `alloca` (or `globalvar`) whose operand was an explicit element type.
+    PtrTo(u64)
+    /// `shufflevector` result whose exact vector type ID may not exist in `types`.
+    Shape(FpShape)
+    /// Non-double value whose exact type ID is not needed once double-referencing
+    /// pointer/aggregate/function types have been rejected.
+    Unknown
+}
+
+priv enum RewrittenFnItem {
+    Record(u64, Vec<u64>)
+    Constants(u32, Vec<Record>)
+    RawSubblock { id: u64, abbrev_width: u32, start_byte: u64, end_byte: u64 }
+}
+
+priv struct RewrittenFn {
+    pub abbrev_width: u32
+    pub items: Vec<RewrittenFnItem>
+}
+
+priv fn fp_shape_of_tid(types: [Record], tid: u64) -> Option<FpShape> {
+    if tid >= types.len() { return .None }
+    let rc = types[tid].code
+    if rc == TYPE_CODE_DOUBLE { return .Some(.DoubleScalar) }
+    if rc == TYPE_CODE_FLOAT { return .Some(.FloatScalar) }
+    if rc == TYPE_CODE_HALF { return .Some(.HalfScalar) }
+    if rc == TYPE_CODE_VECTOR {
+        let n = op_at(types[tid].ops, 0)?
+        let elt = op_at(types[tid].ops, 1)?
+        if elt >= types.len() { return .None }
+        let erc = types[elt].code
+        if erc == TYPE_CODE_DOUBLE { return .Some(.DoubleVec(n)) }
+        if erc == TYPE_CODE_FLOAT { return .Some(.FloatVec(n)) }
+        if erc == TYPE_CODE_HALF { return .Some(.HalfVec(n)) }
+        return .Some(.Other)
+    }
+    .Some(.Other)
+}
+
+priv fn fp_shape_of_val(types: [Record], vt: ValTy) -> Option<FpShape> {
+    match vt {
+        .Known(tid) => fp_shape_of_tid(types, tid)
+        .PtrTo(_) => .Some(.Other)
+        .Shape(s) => .Some(s)
+        .Unknown => .None
+    }
+}
+
+priv fn rewrite_fp64_cast_opcode(castopc: u64, src: Option<FpShape>, dst: FpShape) -> Option<u64> {
+    let dst_dbl = dst.is_double()
+    let src_dbl = if src is .Some(s) { s.is_double() } else { false }
+    if castopc == CAST_FPTRUNC {
+        if src_dbl {
+            let s = src?
+            return match (s, dst) {
+                (.DoubleScalar, .FloatScalar) => .Some(CAST_BITCAST)
+                (.DoubleVec(n), .FloatVec(m)) if n == m => .Some(CAST_BITCAST)
+                (.DoubleScalar, .HalfScalar) => .Some(CAST_FPTRUNC)
+                (.DoubleVec(n), .HalfVec(m)) if n == m => .Some(CAST_FPTRUNC)
+                _ => .None
+            }
+        }
+        if src.is_none() && (dst is .FloatScalar || dst is .FloatVec(_)) {
+            // Unknown source truncated to float cannot be disambiguated safely.
+            return .None
+        }
+        return .Some(CAST_FPTRUNC)
+    }
+    if castopc == CAST_FPEXT {
+        if dst_dbl {
+            let s = src?
+            return match (s, dst) {
+                (.FloatScalar, .DoubleScalar) => .Some(CAST_BITCAST)
+                (.FloatVec(n), .DoubleVec(m)) if n == m => .Some(CAST_BITCAST)
+                (.HalfScalar, .DoubleScalar) => .Some(CAST_FPEXT)
+                (.HalfVec(n), .DoubleVec(m)) if n == m => .Some(CAST_FPEXT)
+                _ => .None
+            }
+        }
+        return .Some(CAST_FPEXT)
+    }
+    if castopc == CAST_BITCAST {
+        if src_dbl || dst_dbl {
+            // Only no-op bitcast between identical double shapes stays valid after lowering.
+            let s = src?
+            return if s == dst { .Some(CAST_BITCAST) } else { .None }
+        }
+        return .Some(CAST_BITCAST)
+    }
+    if castopc == CAST_FPTOUI
+        || castopc == CAST_FPTOSI
+        || castopc == CAST_UITOFP
+        || castopc == CAST_SITOFP
+    {
+        return .Some(castopc)
+    }
+    if src_dbl || dst_dbl { .None } else { .Some(castopc) }
+}
+
+priv fn f64_bits_to_f32_bits(bits: u64) -> u64 {
+    std.f32.to_bits(std.f64.from_bits(bits).to_f32()).to_u64()
+}
+
+priv fn rewrite_constants_block_fp64(
+    bitcode: [u8],
+    bit_start: u64,
+    bit_end: u64,
+    w_bits: u32,
+    init_abbrevs: [Abbrev],
+    types: [Record],
+    double_scalar_tys: Set<u64>,
+    double_vec_tys: Set<u64>,
+    mut out_val_types: Vec<ValTy>,
+) -> Option<Vec<Record>> fails { BitcodeError } {
+    let .Some(records) = parse_subblock_records_no_blob(bitcode, bit_start, bit_end, w_bits, init_abbrevs)? else {
+        return .None
+    }
+    let cur_ty: Option<u64> = .None
+    let out = Vec.with_capacity<Record>(records.len())
+    for rec in records {
+        if rec.code == CST_CODE_SETTYPE {
+            cur_ty = op_at(rec.ops, 0)
+            out.push(rec.clone())
+            continue
+        }
+        let .Some(ty) = cur_ty else { return .None }
+        let is_dbl_scalar = double_scalar_tys.contains(ty)
+        let is_dbl_vec = double_vec_tys.contains(ty)
+        let is_dbl = is_dbl_scalar || is_dbl_vec
+        let code = rec.code
+        let ops = rec.ops.clone()
+        if code == CST_CODE_FLOAT && is_dbl_scalar {
+            if ops.len() != 1 { return .None }
+            ops[0] = f64_bits_to_f32_bits(ops[0])
+        } else if code == CST_CODE_DATA && is_dbl_vec {
+            for x in mut ops {
+                x = f64_bits_to_f32_bits(x)
+            }
+        } else if code == CST_CODE_CE_CAST {
+            // [castopc, opty, opval]
+            if ops.len() != 3 { return .None }
+            let .Some(src) = fp_shape_of_tid(types, ops[1]) else { return .None }
+            let .Some(dst) = fp_shape_of_tid(types, ty) else { return .None }
+            let .Some(new_opc) = rewrite_fp64_cast_opcode(ops[0], .Some(src), dst) else { return .None }
+            ops[0] = new_opc
+        } else if code == CST_CODE_NULL
+            || code == CST_CODE_UNDEF
+            || code == CST_CODE_AGGREGATE
+            || code == CST_CODE_CE_BINOP
+            || code == CST_CODE_CE_SELECT
+            || code == CST_CODE_CE_EXTRACTELT
+            || code == CST_CODE_CE_INSERTELT
+            || code == CST_CODE_CE_SHUFFLEVEC
+            || code == CST_CODE_CE_CMP
+            || code == CST_CODE_CE_SHUFVEC_EX
+        {
+            // Unchanged.
+        } else if is_dbl {
+            return .None
+        }
+        out_val_types.push(.Known(ty))
+        out.push(Record { code, ops })
+    }
+    .Some(out)
+}
+
+@overflow(wrap)
+priv fn back_idx(raw: u64, cur_vid: u64) -> Option<u64> {
+    let cur32 = cur_vid.to_u32()
+    let val_no = cur32 - raw.to_u32()
+    if val_no < cur32 { .Some(val_no.to_u64()) } else { .None }
+}
+
+priv fn val_ty_at(val_types: [ValTy], idx: u64) -> Option<ValTy> {
+    if idx < val_types.len() { .Some(val_types[idx]) } else { .None }
+}
+
+priv fn resolve_op(raw: u64, explicit_ty: Option<u64>, cur_vid: u64, val_types: [ValTy]) -> Option<ValTy> {
+    if back_idx(raw, cur_vid) is .Some(i) {
+        val_ty_at(val_types, i)
+    } else {
+        .Some(.Known(explicit_ty?))
+    }
+}
+
+priv fn is_double_tid(double_scalar_tys: Set<u64>, double_vec_tys: Set<u64>, tid: u64) -> bool {
+    double_scalar_tys.contains(tid) || double_vec_tys.contains(tid)
+}
+
+priv fn is_void_fn_record(code: u64) -> bool {
+    code == FUNC_CODE_DECLAREBLOCKS
+        || code == FUNC_CODE_INST_RET
+        || code == FUNC_CODE_INST_BR
+        || code == FUNC_CODE_INST_SWITCH
+        || code == FUNC_CODE_INST_UNREACHABLE
+        || code == FUNC_CODE_INST_STORE_OLD
+        || code == FUNC_CODE_INST_INDIRECTBR
+        || code == FUNC_CODE_DEBUG_LOC_AGAIN
+        || code == FUNC_CODE_DEBUG_LOC
+        || code == FUNC_CODE_INST_FENCE
+        || code == FUNC_CODE_INST_RESUME
+        || code == FUNC_CODE_INST_STOREATOMIC_OLD
+        || code == FUNC_CODE_INST_STORE
+        || code == FUNC_CODE_INST_STOREATOMIC
+}
+
+priv fn types_allow_fp64_lowering(
+    types: [Record],
+    double_scalar_tys: Set<u64>,
+    double_vec_tys: Set<u64>,
+) -> bool {
+    for rec in types {
+        let rc = rec.code
+        if rc == TYPE_CODE_POINTER {
+            if op_at(rec.ops, 0) is .Some(t) && is_double_tid(double_scalar_tys, double_vec_tys, t) {
+                return false
+            }
+        } else if rc == TYPE_CODE_ARRAY {
+            if op_at(rec.ops, 1) is .Some(t) && is_double_tid(double_scalar_tys, double_vec_tys, t) {
+                return false
+            }
+        } else if rc == TYPE_CODE_STRUCT_ANON || rc == TYPE_CODE_STRUCT_NAMED || rc == TYPE_CODE_FUNCTION {
+            for i in 1u64..rec.ops.len() {
+                if is_double_tid(double_scalar_tys, double_vec_tys, rec.ops[i]) {
+                    return false
+                }
+            }
+        } else if rc == TYPE_CODE_FUNCTION_OLD {
+            for i in 2u64..rec.ops.len() {
+                if is_double_tid(double_scalar_tys, double_vec_tys, rec.ops[i]) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn rewrite_function_block_fp64(
+    bitcode: [u8],
+    bit_start: u64,
+    bit_end: u64,
+    fw: u32,
+    blockinfo: Map<u64, Vec<Abbrev>>,
+    types: [Record],
+    double_scalar_tys: Set<u64>,
+    double_vec_tys: Set<u64>,
+    module_val_types: [ValTy],
+    params: [u64],
+) -> Option<RewrittenFn> fails { BitcodeError } {
+    let val_types = Vec.with_capacity<ValTy>(module_val_types.len() + params.len())
+    for vt in module_val_types {
+        val_types.push(vt)
+    }
+    for pty in params {
+        val_types.push(.Known(pty))
+    }
+
+    let init = clone_abbrevs_for(blockinfo, FUNCTION_BLOCK)
+    let .Some(fitems) = parse_subblock_items(bitcode, bit_start, bit_end, fw, init)? else {
+        return .None
+    }
+    let out_fitems = Vec.with_capacity<RewrittenFnItem>(fitems.len())
+
+    for fi in fitems {
+        match fi {
+            .Subblock { id, abbrev_width, bit_start: cs, bit_end: ce, .. } if id == CONSTANTS_BLOCK => {
+                let cinit = clone_abbrevs_for(blockinfo, CONSTANTS_BLOCK)
+                let .Some(recs) = rewrite_constants_block_fp64(
+                    bitcode,
+                    cs,
+                    ce,
+                    abbrev_width,
+                    cinit,
+                    types,
+                    double_scalar_tys,
+                    double_vec_tys,
+                    mut val_types,
+                )? else {
+                    return .None
+                }
+                out_fitems.push(.Constants(abbrev_width, move recs))
+            }
+            .Subblock { id, abbrev_width, start_byte, end_byte, .. } => {
+                out_fitems.push(.RawSubblock { id, abbrev_width, start_byte, end_byte })
+            }
+            .Record(code, raw_ops) => {
+                let ops = clone_u64_slice(raw_ops)
+                let cur_vid = val_types.len()
+                if is_void_fn_record(code) {
+                    // Does not produce a value.
+                } else if code == FUNC_CODE_INST_BINOP
+                    || code == FUNC_CODE_INST_SELECT
+                    || code == FUNC_CODE_INST_VSELECT
+                    || code == FUNC_CODE_INST_INSERTELT
+                    || code == FUNC_CODE_INST_INSERTVAL
+                {
+                    let .Some(raw0) = op_at(ops, 0) else { return .None }
+                    let .Some(ty0) = resolve_op(raw0, op_at(ops, 1), cur_vid, val_types) else { return .None }
+                    val_types.push(ty0)
+                } else if code == FUNC_CODE_INST_CAST {
+                    let .Some(raw0) = op_at(ops, 0) else { return .None }
+                    let src_vt: ValTy = .Unknown
+                    let dst_tid: u64 = 0
+                    let opc_idx: u64 = 0
+                    if back_idx(raw0, cur_vid) is .Some(i) {
+                        if ops.len() != 3 { return .None }
+                        let .Some(src) = val_ty_at(val_types, i) else { return .None }
+                        src_vt = src
+                        dst_tid = ops[1]
+                        opc_idx = 2
+                    } else {
+                        if ops.len() != 4 { return .None }
+                        src_vt = .Known(ops[1])
+                        dst_tid = ops[2]
+                        opc_idx = 3
+                    }
+                    let .Some(dst_shape) = fp_shape_of_tid(types, dst_tid) else { return .None }
+                    let src_shape = fp_shape_of_val(types, src_vt)
+                    let .Some(new_opc) = rewrite_fp64_cast_opcode(ops[opc_idx], src_shape, dst_shape) else {
+                        return .None
+                    }
+                    ops[opc_idx] = new_opc
+                    val_types.push(.Known(dst_tid))
+                } else if code == FUNC_CODE_INST_EXTRACTELT {
+                    let .Some(raw0) = op_at(ops, 0) else { return .None }
+                    let .Some(vec_vt) = resolve_op(raw0, op_at(ops, 1), cur_vid, val_types) else { return .None }
+                    let elt_vt: ValTy = match vec_vt {
+                        .Known(tid) => {
+                            if tid < types.len() && types[tid].code == TYPE_CODE_VECTOR {
+                                if op_at(types[tid].ops, 1) is .Some(e) { .Known(e) } else { .Unknown }
+                            } else {
+                                .Unknown
+                            }
+                        }
+                        .Shape(.DoubleVec(_)) => .Shape(.DoubleScalar)
+                        .Shape(.FloatVec(_)) => .Shape(.FloatScalar)
+                        .Shape(.HalfVec(_)) => .Shape(.HalfScalar)
+                        _ => .Unknown
+                    }
+                    val_types.push(elt_vt)
+                } else if code == FUNC_CODE_INST_SHUFFLEVEC {
+                    let .Some(raw0) = op_at(ops, 0) else { return .None }
+                    let vec_vt: ValTy = .Unknown
+                    let next: u64 = 0
+                    if back_idx(raw0, cur_vid) is .Some(i) {
+                        let .Some(v) = val_ty_at(val_types, i) else { return .None }
+                        vec_vt = v
+                        next = 1
+                    } else {
+                        let .Some(t) = op_at(ops, 1) else { return .None }
+                        vec_vt = .Known(t)
+                        next = 2
+                    }
+                    next += 1 // skip op1 (same type as op0)
+                    let .Some(mask_raw) = op_at(ops, next) else { return .None }
+                    let .Some(mask_vt) = resolve_op(mask_raw, op_at(ops, next + 1), cur_vid, val_types) else {
+                        return .None
+                    }
+                    let mask_len: Option<u64> = match mask_vt {
+                        .Known(tid) => {
+                            if tid < types.len() && types[tid].code == TYPE_CODE_VECTOR {
+                                op_at(types[tid].ops, 0)
+                            } else {
+                                .None
+                            }
+                        }
+                        _ => .None
+                    }
+                    let out_vt: ValTy = match (fp_shape_of_val(types, vec_vt), mask_len) {
+                        (.Some(.DoubleVec(_)), .Some(m)) => .Shape(.DoubleVec(m))
+                        (.Some(.DoubleVec(_)), .None) => return .None
+                        (.Some(.FloatVec(_)), .Some(m)) => .Shape(.FloatVec(m))
+                        (.Some(.HalfVec(_)), .Some(m)) => .Shape(.HalfVec(m))
+                        _ => .Unknown
+                    }
+                    val_types.push(out_vt)
+                } else if code == FUNC_CODE_INST_PHI {
+                    let .Some(ty) = op_at(ops, 0) else { return .None }
+                    val_types.push(.Known(ty))
+                } else if code == FUNC_CODE_INST_ALLOCA {
+                    if ops.len() != 4 { return .None }
+                    let ty = ops[0]
+                    let explicit_type = (ops[3] & (1u64 << 6)) != 0
+                    if explicit_type {
+                        if is_double_tid(double_scalar_tys, double_vec_tys, ty) { return .None }
+                        val_types.push(.PtrTo(ty))
+                    } else {
+                        if ty >= types.len() || types[ty].code != TYPE_CODE_POINTER { return .None }
+                        val_types.push(.Known(ty))
+                    }
+                } else if code == FUNC_CODE_INST_LOAD || code == FUNC_CODE_INST_LOADATOMIC {
+                    let .Some(raw0) = op_at(ops, 0) else { return .None }
+                    let ptr_vt: ValTy = .Unknown
+                    let next: u64 = 0
+                    if back_idx(raw0, cur_vid) is .Some(i) {
+                        let .Some(v) = val_ty_at(val_types, i) else { return .None }
+                        ptr_vt = v
+                        next = 1
+                    } else {
+                        let .Some(t) = op_at(ops, 1) else { return .None }
+                        ptr_vt = .Known(t)
+                        next = 2
+                    }
+                    let explicit_loaded: Option<u64> = if code == FUNC_CODE_INST_LOAD && ops.len() == next + 3 {
+                        .Some(ops[next])
+                    } else if code == FUNC_CODE_INST_LOADATOMIC && ops.len() == next + 5 {
+                        .Some(ops[next])
+                    } else {
+                        .None
+                    }
+                    let loaded_vt: ValTy = if explicit_loaded is .Some(lt) {
+                        .Known(lt)
+                    } else {
+                        match ptr_vt {
+                            .PtrTo(t) => .Known(t)
+                            .Known(tid) => {
+                                if tid < types.len() && types[tid].code == TYPE_CODE_POINTER {
+                                    if op_at(types[tid].ops, 0) is .Some(p) { .Known(p) } else { .Unknown }
+                                } else {
+                                    .Unknown
+                                }
+                            }
+                            _ => .Unknown
+                        }
+                    }
+                    val_types.push(loaded_vt)
+                } else if code == FUNC_CODE_INST_EXTRACTVAL {
+                    let .Some(raw0) = op_at(ops, 0) else { return .None }
+                    let agg_vt: ValTy = .Unknown
+                    let idx_start: u64 = 0
+                    if back_idx(raw0, cur_vid) is .Some(i) {
+                        let .Some(v) = val_ty_at(val_types, i) else { return .None }
+                        agg_vt = v
+                        idx_start = 1
+                    } else {
+                        let .Some(t) = op_at(ops, 1) else { return .None }
+                        agg_vt = .Known(t)
+                        idx_start = 2
+                    }
+                    let cur: Option<u64> = match agg_vt {
+                        .Known(tid) => .Some(tid)
+                        _ => .None
+                    }
+                    for k in idx_start..ops.len() {
+                        let .Some(tid) = cur else { break }
+                        let field = ops[k]
+                        if tid >= types.len() {
+                            cur = .None
+                        } else if types[tid].code == TYPE_CODE_STRUCT_ANON
+                            || types[tid].code == TYPE_CODE_STRUCT_NAMED
+                        {
+                            let .Ok(fidx) = try port_bytes.checked_add_u64(1, field) else {
+                                cur = .None
+                                break
+                            }
+                            cur = op_at(types[tid].ops, fidx)
+                        } else if types[tid].code == TYPE_CODE_ARRAY {
+                            cur = op_at(types[tid].ops, 1)
+                        } else {
+                            cur = .None
+                        }
+                    }
+                    if cur is .Some(tid) {
+                        val_types.push(.Known(tid))
+                    } else {
+                        val_types.push(.Unknown)
+                    }
+                } else if code == FUNC_CODE_INST_CALL {
+                    let .Some(ccinfo) = op_at(ops, 1) else { return .None }
+                    let fn_ty: u64 = 0
+                    if (ccinfo & (1u64 << 15)) != 0 {
+                        let .Some(t) = op_at(ops, 2) else { return .None }
+                        fn_ty = t
+                    } else {
+                        let .Some(callee_raw) = op_at(ops, 2) else { return .None }
+                        let .Some(cv) = resolve_op(callee_raw, op_at(ops, 3), cur_vid, val_types) else {
+                            return .None
+                        }
+                        if cv is .Known(tid) {
+                            fn_ty = tid
+                        } else {
+                            return .None
+                        }
+                    }
+                    let .Some(sig) = lookup_fn_sig(types, fn_ty, true) else { return .None }
+                    if sig.ret_ty >= types.len() { return .None }
+                    if types[sig.ret_ty].code != TYPE_CODE_VOID {
+                        val_types.push(.Known(sig.ret_ty))
+                    }
+                } else if code == FUNC_CODE_INST_CMP
+                    || code == FUNC_CODE_INST_CMP2
+                    || code == FUNC_CODE_INST_GEP_OLD
+                    || code == FUNC_CODE_INST_INBOUNDS_GEP_OLD
+                    || code == FUNC_CODE_INST_GEP
+                {
+                    val_types.push(.Shape(.Other))
+                } else if code == FUNC_CODE_INST_CMPXCHG_OLD
+                    || code == FUNC_CODE_INST_ATOMICRMW
+                    || code == FUNC_CODE_INST_LANDINGPAD_OLD
+                    || code == FUNC_CODE_INST_CMPXCHG
+                    || code == FUNC_CODE_INST_LANDINGPAD
+                {
+                    val_types.push(.Unknown)
+                } else {
+                    // Unknown or unsupported function record code (e.g. INVOKE, VAARG): bail safely.
+                    return .None
+                }
+                out_fitems.push(.Record(code, move ops))
+            }
+        }
+    }
+
+    .Some(RewrittenFn { abbrev_width: fw, items: out_fitems })
+}
+
+/// Lower pure in-register FP64 (`double`) SSA operations in an LLVM 3.7 DXIL bitcode module to
+/// FP32 (`float`) so Apple Silicon GPUs (without hardware FP64) can compile the pipeline cleanly.
+///
+/// Safety gate: returns `.None` without modifying the module if `double` does not appear or if
+/// `double` (scalar or vector) is referenced by any memory/ABI type (`pointer`, `struct`, `array`,
+/// `function` signature), `alloca`, `bitcast` across differing types (e.g. `double <-> i64`),
+/// extended FP types, non-v1 module version, `Op.Blob` records inside rewritten blocks, or
+/// unrecognized function records. Fails with `BitcodeError` on malformed bitstream framing.
+pub fn lower_fp64_bitcode(bitcode: [u8]) -> Option<Vec<u8>> fails { BitcodeError } {
+    if !check_has_double_type(bitcode)? {
+        return .None
+    }
+
+    let parsed = parse_module_items(bitcode)?
+    if !parsed.found {
+        return .None
+    }
+
+    // Require LLVM 3.7 relative value IDs (VERSION = 1).
+    let version: Option<u64> = .None
+    for it in parsed.items {
+        if it is .Record(rc, ops) && rc == MODULE_CODE_VERSION {
+            version = op_at(ops, 0)
+        }
+    }
+    if version is .Some(v) && v != 1 {
+        return .None
+    }
+
+    // Parse TYPE_BLOCK_NEW once and validate safety gates.
+    let raw_type_records: Option<Vec<Record>> = .None
+    let types: Vec<Record> = []
+    for it in parsed.items {
+        if it is .Subblock { id, abbrev_width, bit_start, bit_end, .. } && id == TYPE_BLOCK_NEW {
+            if raw_type_records.is_some() { return .None }
+            let init = clone_abbrevs_for(parsed.blockinfo, TYPE_BLOCK_NEW)
+            let .Some(recs) = parse_subblock_records_no_blob(bitcode, bit_start, bit_end, abbrev_width, init)? else {
+                return .None
+            }
+            for rec in recs {
+                if rec.code == 0 || rec.code > TYPE_CODE_FUNCTION { return .None }
+                if rec.code == TYPE_CODE_X86_FP80
+                    || rec.code == TYPE_CODE_FP128
+                    || rec.code == TYPE_CODE_PPC_FP128
+                {
+                    return .None
+                }
+                if rec.code != TYPE_CODE_NUMENTRY && rec.code != TYPE_CODE_STRUCT_NAME {
+                    types.push(rec.clone())
+                }
+            }
+            raw_type_records = .Some(move recs)
+        }
+    }
+    let .Some(type_records) = raw_type_records else { return .None }
+
+    let double_scalar_tys: Set<u64> = Set.new()
+    for tid in 0u64..types.len() {
+        if types[tid].code == TYPE_CODE_DOUBLE {
+            let _ = double_scalar_tys.insert(tid)
+        }
+    }
+    if double_scalar_tys.is_empty() { return .None }
+
+    let double_vec_tys: Set<u64> = Set.new()
+    for tid in 0u64..types.len() {
+        if types[tid].code == TYPE_CODE_VECTOR {
+            if op_at(types[tid].ops, 1) is .Some(elt) && double_scalar_tys.contains(elt) {
+                let _ = double_vec_tys.insert(tid)
+            }
+        }
+    }
+
+    if !types_allow_fp64_lowering(types, double_scalar_tys, double_vec_tys) {
+        return .None
+    }
+
+    // Build exact module-level ValueList and rewrite module-level CONSTANTS_BLOCKs.
+    let module_val_types: Vec<ValTy> = []
+    let defined_fn_params: Vec<Vec<u64>> = []
+    let rewritten_mod_consts: Map<u64, Vec<Record>> = Map.new()
+
+    for idx in 0u64..parsed.items.len() {
+        match parsed.items[idx] {
+            .Record(rc, rops) => {
+                if rc == MODULE_CODE_GLOBALVAR {
+                    let .Some(tid) = op_at(rops, 0) else { return .None }
+                    if tid < types.len() && types[tid].code == TYPE_CODE_POINTER {
+                        module_val_types.push(.Known(tid))
+                    } else {
+                        module_val_types.push(.PtrTo(tid))
+                    }
+                } else if rc == MODULE_CODE_FUNCTION {
+                    let .Some(fty) = op_at(rops, 0) else { return .None }
+                    module_val_types.push(.Known(fty))
+                    if op_at(rops, 2) == .Some(0) {
+                        let .Some(sig) = lookup_fn_sig(types, fty, true) else { return .None }
+                        defined_fn_params.push(sig.params)
+                    }
+                } else if rc == MODULE_CODE_ALIAS || rc == MODULE_CODE_ALIAS_OLD {
+                    let .Some(tid) = op_at(rops, 0) else { return .None }
+                    module_val_types.push(.Known(tid))
+                }
+            }
+            .Subblock { id, abbrev_width, bit_start, bit_end, .. } if id == CONSTANTS_BLOCK => {
+                let init = clone_abbrevs_for(parsed.blockinfo, CONSTANTS_BLOCK)
+                let .Some(recs) = rewrite_constants_block_fp64(
+                    bitcode,
+                    bit_start,
+                    bit_end,
+                    abbrev_width,
+                    init,
+                    types,
+                    double_scalar_tys,
+                    double_vec_tys,
+                    mut module_val_types,
+                )? else {
+                    return .None
+                }
+                rewritten_mod_consts.insert(idx, move recs)
+            }
+            _ => {}
+        }
+    }
+
+    // Rewrite every FUNCTION_BLOCK with exact per-function ValueList tracking.
+    let rewritten_fns: Map<u64, RewrittenFn> = Map.new()
+    let fn_def_idx: u64 = 0
+    for idx in 0u64..parsed.items.len() {
+        if parsed.items[idx] is .Subblock { id, abbrev_width, bit_start, bit_end, .. }
+            && id == FUNCTION_BLOCK
+        {
+            if fn_def_idx >= defined_fn_params.len() { return .None }
+            let params = defined_fn_params[fn_def_idx].clone()
+            fn_def_idx += 1
+            let .Some(rf) = rewrite_function_block_fp64(
+                bitcode,
+                bit_start,
+                bit_end,
+                abbrev_width,
+                parsed.blockinfo,
+                types,
+                double_scalar_tys,
+                double_vec_tys,
+                module_val_types,
+                params,
+            )? else {
+                return .None
+            }
+            rewritten_fns.insert(idx, move rf)
+        }
+    }
+
+    // Re-emit complete module bitstream with TYPE_CODE_DOUBLE -> TYPE_CODE_FLOAT,
+    // rewritten double constants, and rewritten double<->float casts.
+    let mw = parsed.module_width
+    let w = W.with_magic()
+    if parsed.top_blockinfo is .Some(bi) {
+        w.copy_subblock(2, BLOCKINFO, bi.abbrev_width, bitcode[bi.start_byte..bi.end_byte])?
+    }
+    let m_at = w.enter(2, MODULE_BLOCK, mw)?
+
+    for idx in 0u64..parsed.items.len() {
+        match parsed.items[idx] {
+            .Record(rc, rops) => {
+                w.unabbrev(mw, rc, rops)?
+            }
+            .Subblock { id, abbrev_width, start_byte, end_byte, .. } => {
+                if id == TYPE_BLOCK_NEW {
+                    let t_at = w.enter(mw, TYPE_BLOCK_NEW, abbrev_width)?
+                    for trec in type_records {
+                        let out_code = if trec.code == TYPE_CODE_DOUBLE { TYPE_CODE_FLOAT } else { trec.code }
+                        w.unabbrev(abbrev_width, out_code, trec.ops)?
+                    }
+                    w.end(abbrev_width, t_at)?
+                } else if id == CONSTANTS_BLOCK {
+                    let .Some(recs) = rewritten_mod_consts.remove(idx) else { return .None }
+                    let c_at = w.enter(mw, CONSTANTS_BLOCK, abbrev_width)?
+                    for crec in recs {
+                        w.unabbrev(abbrev_width, crec.code, crec.ops)?
+                    }
+                    w.end(abbrev_width, c_at)?
+                } else if id == FUNCTION_BLOCK {
+                    let .Some(rf) = rewritten_fns.remove(idx) else { return .None }
+                    let f_at = w.enter(mw, FUNCTION_BLOCK, rf.abbrev_width)?
+                    for fi in rf.items {
+                        match fi {
+                            .Record(frc, fops) => w.unabbrev(rf.abbrev_width, frc, fops)?
+                            .Constants(cw, crecs) => {
+                                let c_at = w.enter(rf.abbrev_width, CONSTANTS_BLOCK, cw)?
+                                for crec in crecs {
+                                    w.unabbrev(cw, crec.code, crec.ops)?
+                                }
+                                w.end(cw, c_at)?
+                            }
+                            .RawSubblock { id: sid, abbrev_width: ssw, start_byte: sb, end_byte: eb } => {
+                                w.copy_subblock(rf.abbrev_width, sid, ssw, bitcode[sb..eb])?
+                            }
+                        }
+                    }
+                    w.end(rf.abbrev_width, f_at)?
+                } else {
+                    w.copy_subblock(mw, id, abbrev_width, bitcode[start_byte..end_byte])?
+                }
+            }
+        }
+    }
+
+    w.end(mw, m_at)?
+    .Some(w.out)
+}

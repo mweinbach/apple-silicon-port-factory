@@ -1,0 +1,682 @@
+namespace llvm_bitcode
+
+priv fn assert_err<T>(res: Result<T, BitcodeError>, expected: BitcodeError) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn str_to_u64_ops(s: str) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i).to_u64())
+    }
+    out
+}
+
+priv fn char6_index(c: u8) -> u64 {
+    for i in 0u64..64u64 {
+        if CHAR6_ALPHABET[i] == c {
+            return i
+        }
+    }
+    0
+}
+
+priv fn f64_bits(x: f64) -> u64 {
+    std.f64.to_bits(x)
+}
+
+priv fn f32_bits_u64(x: f32) -> u64 {
+    std.f32.to_bits(x).to_u64()
+}
+
+priv fn wrap_dxil_part(prog_ver: u32, dxil_ver: u32, raw_bc: [u8]) -> Vec<u8> {
+    let bc = Vec.with_capacity<u8>(raw_bc.len() + 4)
+    bc.push_bytes(raw_bc)
+    while (bc.len() & 3) != 0 {
+        bc.push(0u8)
+    }
+    let part = Vec.with_capacity<u8>(24 + bc.len())
+    part.push_u32_le(prog_ver)
+    part.push_u32_le(((24 + bc.len()) / 4).to_u32())
+    part.push_bytes(b"DXIL")
+    part.push_u32_le(dxil_ver)
+    part.push_u32_le(16u32)
+    part.push_u32_le(bc.len().to_u32())
+    part.push_bytes(bc)
+    part
+}
+
+/// Build a module with BLOCKINFO (VST char6 abbrev), a declared function, a defined function,
+/// a skipped function body block, and a VST naming both (ported from `bitcode.rs::tests::module`).
+priv fn build_sample_module(defined_name: str) -> Vec<u8> fails { BitcodeError } {
+    let w = W.with_magic()
+    // BLOCKINFO: SETBID 14, DEFINE_ABBREV [Literal(1), Vbr(8), Array, Char6]
+    let bi = w.enter(2, BLOCKINFO, 3)?
+    w.unabbrev(3, BLOCKINFO_CODE_SETBID, [VALUE_SYMTAB_BLOCK])?
+    w.put(2, 3)? // DEFINE_ABBREV
+    w.vbr(4, 5)?
+    w.put(1, 1)?
+    w.vbr(VST_CODE_ENTRY, 8)? // literal code
+    w.put(0, 1)?
+    w.put(2, 3)?
+    w.vbr(8, 5)? // vbr8 value id
+    w.put(0, 1)?
+    w.put(3, 3)? // array
+    w.put(0, 1)?
+    w.put(4, 3)? // char6
+    w.end(3, bi)?
+
+    let m = w.enter(2, MODULE_BLOCK, 3)?
+    w.unabbrev(3, MODULE_CODE_VERSION, [1u64])?
+    w.unabbrev(3, MODULE_CODE_GLOBALVAR, [0u64, 0u64, 0u64, 0u64])? // value 0
+    w.unabbrev(3, MODULE_CODE_FUNCTION, [5u64, 0u64, 1u64, 0u64, 0u64, 0u64])? // value 1: decl
+    w.unabbrev(3, MODULE_CODE_FUNCTION, [6u64, 0u64, 0u64, 0u64, 0u64, 0u64])? // value 2: def
+    // Function body block skipped by length.
+    let f = w.enter(3, FUNCTION_BLOCK, 4)?
+    w.unabbrev(4, 1, [7u64, 7u64, 7u64])?
+    w.end(4, f)?
+    // Module VST: value 1 unabbreviated, value 2 via char6 abbrev (id 4).
+    let v = w.enter(3, VALUE_SYMTAB_BLOCK, 4)?
+    let decl_name = "dx.op.loadInput.f32"
+    let decl = Vec.with_capacity<u64>(1 + decl_name.len())
+    decl.push(1u64)
+    for i in 0u64..decl_name.len() {
+        decl.push(decl_name.byte(i).to_u64())
+    }
+    w.unabbrev(4, VST_CODE_ENTRY, decl)?
+    w.put(4, 4)?
+    w.vbr(2, 8)?
+    w.vbr(defined_name.len(), 6)?
+    for i in 0u64..defined_name.len() {
+        w.put(char6_index(defined_name.byte(i)), 6)?
+    }
+    w.end(4, v)?
+    w.end(3, m)?
+    w.out
+}
+
+/// Ported from `bitcode.rs::tests::module_with_dx_entrypoints`.
+priv fn build_module_with_dx_entrypoints(entry_name: str) -> Vec<u8> fails { BitcodeError } {
+    let w = W.with_magic()
+    let m = w.enter(2, MODULE_BLOCK, 3)?
+    w.unabbrev(3, MODULE_CODE_VERSION, [1u64])?
+    w.unabbrev(3, MODULE_CODE_FUNCTION, [6u64, 0u64, 0u64, 0u64, 0u64, 0u64])?
+    let md = w.enter(3, METADATA_BLOCK, 4)?
+    // md 0: METADATA_STRING "other"
+    w.unabbrev(4, METADATA_STRING, str_to_u64_ops("other"))?
+    // METADATA_KIND does NOT allocate a metadata ID.
+    let kind_ops: Vec<u64> = [0u64]
+    let dbg_ops = str_to_u64_ops("dbg")
+    kind_ops.append_move(move dbg_ops)
+    w.unabbrev(4, METADATA_KIND, kind_ops)?
+    // md 1: METADATA_STRING entry_name
+    w.unabbrev(4, METADATA_STRING, str_to_u64_ops(entry_name))?
+    // md 2: METADATA_NODE [0 (null fn), 2 (1-based -> md 1), 0, 0, 0]
+    w.unabbrev(4, METADATA_NODE, [0u64, 2u64, 0u64, 0u64, 0u64])?
+    // Named metadata !dx.entryPoints = !{!2} (0-based -> md 2)
+    w.unabbrev(4, METADATA_NAME, str_to_u64_ops("dx.entryPoints"))?
+    w.unabbrev(4, METADATA_NAMED_NODE, [2u64])?
+    w.end(4, md)?
+    w.end(3, m)?
+    w.out
+}
+
+/// Ported from `bitcode.rs::tests::fp64_module`.
+priv fn build_fp64_module(include_illegal_bitcast: bool, include_double_ptr: bool) -> Vec<u8> fails { BitcodeError } {
+    let empty: [u64; 0] = []
+    let w = W.with_magic()
+    let m = w.enter(2, MODULE_BLOCK, 3)?
+    w.unabbrev(3, MODULE_CODE_VERSION, [1u64])?
+
+    // TYPE_BLOCK_NEW:
+    //   0: void, 1: half, 2: float, 3: double, 4: i64, 5: i1,
+    //   6: { float, float }, 7: void (), 8: { float, float } (),
+    //   9: <2 x double>, 10: <2 x float>, 11 (optional): double*
+    let t = w.enter(3, TYPE_BLOCK_NEW, 4)?
+    let n_types: u64 = if include_double_ptr { 12 } else { 11 }
+    w.unabbrev(4, TYPE_CODE_NUMENTRY, [n_types])?
+    w.unabbrev(4, TYPE_CODE_VOID, empty[..])? // 0
+    w.unabbrev(4, TYPE_CODE_HALF, empty[..])? // 1
+    w.unabbrev(4, TYPE_CODE_FLOAT, empty[..])? // 2
+    w.unabbrev(4, TYPE_CODE_DOUBLE, empty[..])? // 3
+    w.unabbrev(4, 7, [64u64])? // 4: i64
+    w.unabbrev(4, 7, [1u64])? // 5: i1
+    w.unabbrev(4, TYPE_CODE_STRUCT_ANON, [0u64, 2u64, 2u64])? // 6: { float, float }
+    w.unabbrev(4, TYPE_CODE_FUNCTION, [0u64, 0u64])? // 7: void ()
+    w.unabbrev(4, TYPE_CODE_FUNCTION, [0u64, 6u64])? // 8: { float, float } ()
+    w.unabbrev(4, TYPE_CODE_VECTOR, [2u64, 3u64])? // 9: <2 x double>
+    w.unabbrev(4, TYPE_CODE_VECTOR, [2u64, 2u64])? // 10: <2 x float>
+    if include_double_ptr {
+        w.unabbrev(4, TYPE_CODE_POINTER, [3u64, 0u64])? // 11: double*
+    }
+    w.end(4, t)?
+
+    // Module values: 0 decl void fn, 1 decl struct fn, 2 def void fn.
+    w.unabbrev(3, MODULE_CODE_FUNCTION, [7u64, 0u64, 1u64, 0u64, 0u64, 0u64])?
+    w.unabbrev(3, MODULE_CODE_FUNCTION, [8u64, 0u64, 1u64, 0u64, 0u64, 0u64])?
+    w.unabbrev(3, MODULE_CODE_FUNCTION, [7u64, 0u64, 0u64, 0u64, 0u64, 0u64])?
+
+    // Module-level CONSTANTS_BLOCK:
+    //   3: double 38.0, 4: double -0.05, 5: <2 x double> [1.0, -2.5], 6: i1 true, 7: half 0.0
+    let mc = w.enter(3, CONSTANTS_BLOCK, 4)?
+    w.unabbrev(4, CST_CODE_SETTYPE, [3u64])?
+    w.unabbrev(4, CST_CODE_FLOAT, [f64_bits(38.0)])? // 3
+    w.unabbrev(4, CST_CODE_FLOAT, [f64_bits(-0.05)])? // 4
+    w.unabbrev(4, CST_CODE_SETTYPE, [9u64])?
+    w.unabbrev(4, CST_CODE_DATA, [f64_bits(1.0), f64_bits(-2.5)])? // 5
+    w.unabbrev(4, CST_CODE_SETTYPE, [5u64])?
+    w.unabbrev(4, CST_CODE_INTEGER, [1u64 << 1])? // 6
+    w.unabbrev(4, CST_CODE_SETTYPE, [1u64])?
+    w.unabbrev(4, CST_CODE_NULL, empty[..])? // 7
+    w.end(4, mc)?
+
+    // FUNCTION_BLOCK for entry fn (val_types starts at 8):
+    let f = w.enter(3, FUNCTION_BLOCK, 4)?
+    w.unabbrev(4, FUNC_CODE_DECLAREBLOCKS, [1u64])?
+    let fc = w.enter(4, CONSTANTS_BLOCK, 4)?
+    w.unabbrev(4, CST_CODE_SETTYPE, [3u64])?
+    w.unabbrev(4, CST_CODE_FLOAT, [f64_bits(32.0)])? // 8
+    w.end(4, fc)?
+    // void call to fn 0 (must NOT increment cur_vid = 9)
+    w.unabbrev(4, FUNC_CODE_INST_CALL, [0u64, 0u64, 9u64])?
+    // call to fn 1 -> { float, float } (vid = 9)
+    w.unabbrev(4, FUNC_CODE_INST_CALL, [0u64, 0u64, 8u64])?
+    // extractvalue { float, float } %9, 0 -> float (vid = 10)
+    w.unabbrev(4, FUNC_CODE_INST_EXTRACTVAL, [1u64, 0u64])?
+    // fpext float %10 to double -> MUST become CAST_BITCAST (vid = 11)
+    w.unabbrev(4, FUNC_CODE_INST_CAST, [1u64, 3u64, CAST_FPEXT])?
+    // fpext half %7 to double -> MUST stay CAST_FPEXT (vid = 12)
+    w.unabbrev(4, FUNC_CODE_INST_CAST, [5u64, 3u64, CAST_FPEXT])?
+    // vselect i1 %6, double %3, double %8 (vid = 13)
+    w.unabbrev(4, FUNC_CODE_INST_VSELECT, [10u64, 5u64, 7u64])?
+    // fmul double %13, %11 (vid = 14)
+    w.unabbrev(4, FUNC_CODE_INST_BINOP, [1u64, 3u64, 2u64, 31u64])?
+    // fptrunc double %14 to float -> MUST become CAST_BITCAST (vid = 15)
+    w.unabbrev(4, FUNC_CODE_INST_CAST, [1u64, 2u64, CAST_FPTRUNC])?
+    // fptrunc double %14 to half -> MUST stay CAST_FPTRUNC (vid = 16)
+    w.unabbrev(4, FUNC_CODE_INST_CAST, [2u64, 1u64, CAST_FPTRUNC])?
+    // fptrunc <2 x double> %5 to <2 x float> -> MUST become CAST_BITCAST (vid = 17)
+    w.unabbrev(4, FUNC_CODE_INST_CAST, [12u64, 10u64, CAST_FPTRUNC])?
+    if include_illegal_bitcast {
+        // bitcast double %14 to i64 -> MUST reject lowering
+        w.unabbrev(4, FUNC_CODE_INST_CAST, [4u64, 4u64, CAST_BITCAST])?
+    }
+    w.unabbrev(4, FUNC_CODE_INST_RET, empty[..])?
+    w.end(4, f)?
+
+    w.end(3, m)?
+    w.out
+}
+
+priv fn push_vst_entry(mut w: W, width: u32, vid: u64, name: str) fails { BitcodeError } {
+    let ops = Vec.with_capacity<u64>(1 + name.len())
+    ops.push(vid)
+    for i in 0u64..name.len() {
+        ops.push(name.byte(i).to_u64())
+    }
+    w.unabbrev(width, VST_CODE_ENTRY, ops)?
+}
+
+test "bit windows match individual bits and never consume truncated fields" {
+    let bytes: [u8; 12] = [0x45, 0x93, 0xF0, 0x24, 0xCD, 0x01, 0x80, 0x7F, 0xAA, 0x56, 0x89, 0xFF]
+    for len in 0u64..=12u64 {
+        let data = bytes[0..len]
+        for pos in 0u64..=(len * 8) {
+            for n in 0u64..=65u64 {
+                let r = Bits.new(data, pos)
+                let res = try r.read(n.to_u32())
+                if n <= 64 && pos + n <= len * 8 {
+                    let expected: u64 = 0
+                    for j in 0u64..n {
+                        let bit = pos + j
+                        let b = ((data[bit / 8].to_u64() >> (bit % 8)) & 1u64)
+                        expected |= b << j
+                    }
+                    assert res == .Ok(expected)
+                    assert r.pos == pos + n
+                } else {
+                    assert res.is_err()
+                    assert r.pos == pos
+                }
+            }
+        }
+    }
+}
+
+test "vbr rejects payload bits above bit 63 and invalid widths" {
+    let data: [u8; 10] = [0xFF; 10]
+    data[9] = 1
+    let r = Bits.new(data, 0)
+    assert (try r.vbr(8)) == .Ok(std.u64.MAX)
+    for high in 2u8..=127u8 {
+        data[9] = high
+        let bad = Bits.new(data, 0)
+        assert (try bad.vbr(8)) == .Err(.VbrOverflow)
+    }
+    let w_low = Bits.new(data, 0)
+    assert (try w_low.vbr(1)) == .Err(.InvalidVbrWidth(1))
+    let w_high = Bits.new(data, 0)
+    assert (try w_high.vbr(33)) == .Err(.InvalidVbrWidth(33))
+}
+
+test "finds defined function and rejects malformed bitcode" {
+    let bc = build_sample_module("FullscreenVS_main2")?
+    assert defined_functions(bc)? == ["FullscreenVS_main2"]
+    assert entry_points(bc)? == .None
+    assert lower_sm69_bitcode(bc)? == .None
+    assert lower_fp64_bitcode(bc)? == .None
+
+    let magic_only: [u8; 4] = [0x42, 0x43, 0xC0, 0xDE]
+    assert (try defined_functions(magic_only)) == .Err(.MissingModuleBlock)
+    assert (try defined_functions(bc[0..bc.len() - 9])).is_err()
+    assert (try defined_functions(b"nope")) == .Err(.MissingMagic)
+}
+
+test "finds dx entrypoints metadata with null fn ptr" {
+    let bc = build_module_with_dx_entrypoints("HS_NullCP")?
+    assert entry_points(bc)? == .Some(["HS_NullCP"])
+    let empty = build_module_with_dx_entrypoints("")?
+    assert entry_points(empty)? == .None
+}
+
+test "lowers in register fp64 to fp32 and preserves half casts" {
+    let bc = build_fp64_module(false, false)?
+    assert bitcode_has_double_type(bc)
+    let .Some(lowered) = lower_fp64_bitcode(bc)? else {
+        assert false
+        return
+    }
+    assert !bitcode_has_double_type(lowered)
+    assert lower_fp64_bitcode(lowered)? == .None
+
+    let r = Reader.new(lowered, 32)
+    let top: Vec<Abbrev> = []
+    assert r.next(2, mut top)? == .Block(MODULE_BLOCK)
+    let mhdr = r.block_header()?
+    let mab: Vec<Abbrev> = []
+    let empty_ab: [Abbrev; 0] = []
+    let float_consts: Vec<u64> = []
+    let data_consts: Vec<u64> = []
+    let cast_opcs: Vec<u64> = []
+    while r.b.pos < mhdr.end_bit {
+        match r.next(mhdr.abbrev_width, mut mab)? {
+            .End => break
+            .Block(id) if id == CONSTANTS_BLOCK => {
+                let chdr = r.block_header()?
+                let .Some(recs) = parse_subblock_records_no_blob(
+                    lowered,
+                    r.b.pos,
+                    chdr.end_bit,
+                    chdr.abbrev_width,
+                    empty_ab[..],
+                )? else {
+                    assert false
+                    return
+                }
+                r.b.pos = chdr.end_bit
+                for rec in recs {
+                    if rec.code == CST_CODE_FLOAT {
+                        float_consts.push(rec.ops[0])
+                    } else if rec.code == CST_CODE_DATA {
+                        for x in rec.ops {
+                            data_consts.push(x)
+                        }
+                    }
+                }
+            }
+            .Block(id) if id == FUNCTION_BLOCK => {
+                let fhdr = r.block_header()?
+                let .Some(fitems) = parse_subblock_items(
+                    lowered,
+                    r.b.pos,
+                    fhdr.end_bit,
+                    fhdr.abbrev_width,
+                    empty_ab[..],
+                )? else {
+                    assert false
+                    return
+                }
+                r.b.pos = fhdr.end_bit
+                for fi in fitems {
+                    match fi {
+                        .Subblock { id: sid, abbrev_width: cw, bit_start, bit_end, .. } if sid == CONSTANTS_BLOCK => {
+                            let .Some(recs) = parse_subblock_records_no_blob(
+                                lowered,
+                                bit_start,
+                                bit_end,
+                                cw,
+                                empty_ab[..],
+                            )? else {
+                                assert false
+                                return
+                            }
+                            for rec in recs {
+                                if rec.code == CST_CODE_FLOAT {
+                                    float_consts.push(rec.ops[0])
+                                }
+                            }
+                        }
+                        .Record(code, ops) if code == FUNC_CODE_INST_CAST => {
+                            cast_opcs.push(ops[ops.len() - 1])
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .Block(_) => r.skip_block()?
+            .Record(_, _) => {}
+        }
+    }
+    assert float_consts == [f32_bits_u64(38.0), f32_bits_u64(-0.05), f32_bits_u64(32.0)]
+    assert data_consts == [f32_bits_u64(1.0), f32_bits_u64(-2.5)]
+    // 5 casts in order:
+    //   fpext float->double     => BITCAST
+    //   fpext half->double      => FPEXT
+    //   fptrunc double->float   => BITCAST
+    //   fptrunc double->half    => FPTRUNC
+    //   fptrunc <2xdbl>-><2xflt> => BITCAST
+    assert cast_opcs == [CAST_BITCAST, CAST_FPEXT, CAST_BITCAST, CAST_FPTRUNC, CAST_BITCAST]
+}
+
+test "rejects fp64 lowering for bitcast and memory abi types" {
+    let with_bitcast = build_fp64_module(true, false)?
+    assert lower_fp64_bitcode(with_bitcast)? == .None
+    let with_ptr = build_fp64_module(false, true)?
+    assert lower_fp64_bitcode(with_ptr)? == .None
+}
+
+test "lower dxil container clears sfi0 doubles and caches hash" {
+    let bc = build_fp64_module(false, false)?
+    let dxil_part = wrap_dxil_part(0x0005_0066u32, 0x0001_0006u32, bc)
+    // SFI0: Doubles (bit 0) + EarlyDepthStencil (bit 1) + 11_1_DoubleExtensions (bit 5).
+    let sfi0: Vec<u8> = []
+    sfi0.push_u64_le((1u64 << 0) | (1u64 << 1) | (1u64 << 5))
+    let parts = [
+        dxbc_core.PartSlice { fourcc: dxbc_core.FOURCC_SFI0, data: sfi0[..] },
+        dxbc_core.PartSlice { fourcc: dxbc_core.FOURCC_DXIL, data: dxil_part[..] },
+    ]
+    let container = dxbc_core.build_container(parts)?
+    assert needs_fp64_lowering(container)
+
+    let cache = Fp64LoweringCache.new()
+    assert cache.is_empty()
+    let digest = hash128(container)
+    assert needs_fp64_lowering_for_hash(mut cache, digest, container)
+    assert cache.len() == 1
+    // Cached result is returned without re-reading the payload.
+    assert needs_fp64_lowering_for_hash(mut cache, digest, b"ignored")
+
+    let .Some(lowered) = lower_dxil_container(container)? else {
+        assert false
+        return
+    }
+    assert dxbc_core.verify_checksum(lowered)
+    assert !needs_fp64_lowering_cached(mut cache, lowered)
+    assert cache.len() == 2
+    let parsed = dxbc_core.Container.parse(lowered)?
+    assert parsed.feature_flags() == (1u64 << 1)
+    assert lower_dxil_container(lowered)? == .None
+}
+
+test "sm4 container fp64 check inspects sfi0 doubles mask" {
+    let shex: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    let sfi_off: Vec<u8> = []
+    sfi_off.push_u64_le(1u64 << 1)
+    let c_off = dxbc_core.build_container([
+        dxbc_core.PartSlice { fourcc: dxbc_core.FOURCC_SHEX, data: shex[..] },
+        dxbc_core.PartSlice { fourcc: dxbc_core.FOURCC_SFI0, data: sfi_off[..] },
+    ])?
+    assert !needs_fp64_lowering(c_off)
+    assert lower_dxil_container(c_off)? == .None
+
+    let sfi_on: Vec<u8> = []
+    sfi_on.push_u64_le(1u64 << 5)
+    let c_on = dxbc_core.build_container([
+        dxbc_core.PartSlice { fourcc: dxbc_core.FOURCC_SHEX, data: shex[..] },
+        dxbc_core.PartSlice { fourcc: dxbc_core.FOURCC_SFI0, data: sfi_on[..] },
+    ])?
+    assert needs_fp64_lowering(c_on)
+}
+
+test "abbreviations decode fixed vbr literal char6 array and blob" {
+    let w = W.new()
+    // DEFINE_ABBREV: [Literal(7), Fixed(5), Vbr(4), Char6, Blob]
+    w.vbr(5, 5)?
+    w.put(1, 1)?
+    w.vbr(7, 8)?
+    w.put(0, 1)?
+    w.put(1, 3)?
+    w.vbr(5, 5)?
+    w.put(0, 1)?
+    w.put(2, 3)?
+    w.vbr(4, 5)?
+    w.put(0, 1)?
+    w.put(4, 3)?
+    w.put(0, 1)?
+    w.put(5, 3)?
+    // Payload for that abbrev: fixed=19, vbr=42, char6='Z' (51), blob=b"hi!"
+    w.put(19, 5)?
+    w.vbr(42, 4)?
+    w.put(char6_index('Z'), 6)?
+    w.vbr(3, 6)?
+    w.align()?
+    w.out.push_bytes(b"hi!")
+    w.bit += 24
+    w.align()?
+
+    let b = Bits.new(w.out, 0)
+    let ab = read_define_abbrev(mut b)?
+    assert ab.len() == 5
+    let saved = b.pos
+    assert (try read_abbrev_record_no_blob(mut b, ab)) == .Err(.BlobInRecord)
+    b.pos = saved
+    let rec = read_abbrev_record(mut b, ab)?
+    assert rec.code == 7
+    assert rec.ops == [19u64, 42u64, 90u64, 104u64, 105u64, 33u64]
+    assert (b.pos & 31) == 0
+}
+
+test "malformed bitcode streams fail cleanly without trapping" {
+    // DEFINE_ABBREV claiming 2^60 operands in a tiny buffer.
+    let w = W.new()
+    w.vbr(0x1000_0000_0000_0000u64, 5)?
+    let b = Bits.new(w.out, 0)
+    assert (try read_define_abbrev(mut b)) == .Err(.UnexpectedEof)
+
+    // Unabbreviated record claiming huge operand count.
+    let w2 = W.with_magic()
+    let m = w2.enter(2, MODULE_BLOCK, 3)?
+    w2.put(3, 3)?
+    w2.vbr(1, 6)?
+    w2.vbr(999_999u64, 6)?
+    w2.end(3, m)?
+    assert (try defined_functions(w2.out)).is_err()
+
+    // BLOCKINFO DEFINE_ABBREV before SETBID.
+    let w3 = W.with_magic()
+    let bi = w3.enter(2, BLOCKINFO, 3)?
+    w3.put(2, 3)?
+    w3.vbr(1, 5)?
+    w3.put(1, 1)?
+    w3.vbr(1, 8)?
+    w3.end(3, bi)?
+    assert (try defined_functions(w3.out)) == .Err(.MissingBlockInfoTarget)
+
+    // BLOCKINFO unknown abbreviation id (>= 4).
+    let w4 = W.with_magic()
+    let bi4 = w4.enter(2, BLOCKINFO, 3)?
+    w4.put(4, 3)?
+    w4.end(3, bi4)?
+    assert (try defined_functions(w4.out)) == .Err(.UnknownAbbrev(4))
+
+    // Zero-width Array(Literal) with huge count rejected.
+    let w5 = W.new()
+    w5.vbr(MAX_ZERO_WIDTH_ARRAY_LEN + 1, 6)?
+    let ab5 = Abbrev.new([.Array, .Literal(9)])
+    let b5 = Bits.new(w5.out, 0)
+    assert (try read_abbrev_record(mut b5, ab5)) == .Err(.InvalidAbbrev)
+
+    // Dangling Array at end of abbrev.
+    let ab6 = Abbrev.new([.Array])
+    let b6 = Bits.new(w5.out, 0)
+    assert (try read_abbrev_record(mut b6, ab6)) == .Err(.InvalidAbbrev)
+
+    // Bits at u64.MAX position never overflows.
+    let bmax = Bits.new(b"abcd", std.u64.MAX)
+    assert bmax.at_end()
+    assert bmax.remaining_bits() == 0
+    assert_err(try bmax.read(1), .UnexpectedEof)
+    assert_err(try bmax.align32(), .Overflow)
+
+    // Invalid DXIL part headers.
+    assert (try dxil_part_bitcode(b"short")) == .Err(.InvalidDxilHeader)
+    let bad_off: Vec<u8> = []
+    bad_off.push_u32_le(0)
+    bad_off.push_u32_le(6)
+    bad_off.push_bytes(b"DXIL")
+    bad_off.push_u32_le(0)
+    bad_off.push_u32_le(std.u32.MAX)
+    bad_off.push_u32_le(16)
+    assert (try dxil_part_bitcode(bad_off)) == .Err(.InvalidDxilHeader)
+
+    // Invalid W bit/vbr width and unaligned copy_subblock.
+    let ww = W.new()
+    assert_err(try ww.put(0, 65), .InvalidBitWidth(65))
+    assert_err(try ww.vbr(0, 1), .InvalidVbrWidth(1))
+    assert_err(try ww.copy_subblock(2, MODULE_BLOCK, 3, b"abc"), .InvalidBlockLength)
+}
+
+test "sm69 intrinsic predicate and lowering rewrites helpers cleanly" {
+    assert is_lowered_sm69_dxop("dx.op.maybeReorderThread")
+    assert is_lowered_sm69_dxop("dx.op.dot.v3f32")
+    assert is_lowered_sm69_dxop("dx.op.rawBufferVectorLoad.v1i32")
+    assert is_lowered_sm69_dxop("dx.op.rawBufferVectorLoad.v16f32")
+    assert !is_lowered_sm69_dxop("dx.op.rawBufferVectorLoad.v0f32")
+    assert !is_lowered_sm69_dxop("dx.op.rawBufferVectorLoad.v17f32")
+    assert !is_lowered_sm69_dxop("dx.op.dot.v5f32")
+
+    let empty: [u64; 0] = []
+    let w = W.with_magic()
+    let m = w.enter(2, MODULE_BLOCK, 3)?
+    w.unabbrev(3, MODULE_CODE_VERSION, [1u64])?
+    // Types:
+    //  0: void, 1: i32, 2: float, 3: i1, 4: i8
+    //  5: <2 x float>, 6: <2 x i1>, 7: <5 x float>
+    //  8: { i32 } (handle), 9: { float, float, float, float, i32 } (ResRet.f32)
+    // 10: { <5 x float>, i32 } (ResRet.v5f32)
+    // 11: void ()
+    // 12: i32 (i32)
+    // 13: float (i32, float, float, float, float)
+    // 14: float (i32, <2 x float>, <2 x float>)
+    // 15: i1 (i32, <2 x i1>)
+    // 16: i1 (i32, float)
+    // 17: <2 x i1> (i32, <2 x float>)
+    // 18: { float, float, float, float, i32 } (i32, { i32 }, i32, i32, i8, i32)
+    // 19: { <5 x float>, i32 } (i32, { i32 }, i32, i32, i32)
+    // 20: i32 (i32, i32)
+    let t = w.enter(3, TYPE_BLOCK_NEW, 4)?
+    w.unabbrev(4, TYPE_CODE_NUMENTRY, [21u64])?
+    w.unabbrev(4, TYPE_CODE_VOID, empty[..])? // 0
+    w.unabbrev(4, 7, [32u64])? // 1: i32
+    w.unabbrev(4, TYPE_CODE_FLOAT, empty[..])? // 2
+    w.unabbrev(4, 7, [1u64])? // 3: i1
+    w.unabbrev(4, 7, [8u64])? // 4: i8
+    w.unabbrev(4, TYPE_CODE_VECTOR, [2u64, 2u64])? // 5
+    w.unabbrev(4, TYPE_CODE_VECTOR, [2u64, 3u64])? // 6
+    w.unabbrev(4, TYPE_CODE_VECTOR, [5u64, 2u64])? // 7
+    w.unabbrev(4, TYPE_CODE_STRUCT_ANON, [0u64, 1u64])? // 8
+    w.unabbrev(4, TYPE_CODE_STRUCT_ANON, [0u64, 2u64, 2u64, 2u64, 2u64, 1u64])? // 9
+    w.unabbrev(4, TYPE_CODE_STRUCT_ANON, [0u64, 7u64, 1u64])? // 10
+    w.unabbrev(4, TYPE_CODE_FUNCTION, [0u64, 0u64])? // 11
+    w.unabbrev(4, TYPE_CODE_FUNCTION, [0u64, 1u64, 1u64])? // 12
+    w.unabbrev(4, TYPE_CODE_FUNCTION, [0u64, 2u64, 1u64, 2u64, 2u64, 2u64, 2u64])? // 13
+    w.unabbrev(4, TYPE_CODE_FUNCTION, [0u64, 2u64, 1u64, 5u64, 5u64])? // 14
+    w.unabbrev(4, TYPE_CODE_FUNCTION, [0u64, 3u64, 1u64, 6u64])? // 15
+    w.unabbrev(4, TYPE_CODE_FUNCTION, [0u64, 3u64, 1u64, 2u64])? // 16
+    w.unabbrev(4, TYPE_CODE_FUNCTION, [0u64, 6u64, 1u64, 5u64])? // 17
+    w.unabbrev(4, TYPE_CODE_FUNCTION, [0u64, 9u64, 1u64, 8u64, 1u64, 1u64, 4u64, 1u64])? // 18
+    w.unabbrev(4, TYPE_CODE_FUNCTION, [0u64, 10u64, 1u64, 8u64, 1u64, 1u64, 1u64])? // 19
+    w.unabbrev(4, TYPE_CODE_FUNCTION, [0u64, 1u64, 1u64, 1u64])? // 20
+    w.end(4, t)?
+
+    // Functions (0..12):
+    w.unabbrev(3, MODULE_CODE_FUNCTION, [11u64, 0u64, 0u64, 0u64])? // 0: main (def)
+    w.unabbrev(3, MODULE_CODE_FUNCTION, [11u64, 0u64, 1u64, 0u64])? // 1: maybeReorderThread
+    w.unabbrev(3, MODULE_CODE_FUNCTION, [12u64, 0u64, 1u64, 0u64])? // 2: hitObject_MakeNop
+    w.unabbrev(3, MODULE_CODE_FUNCTION, [13u64, 0u64, 1u64, 0u64])? // 3: dot2.f32
+    w.unabbrev(3, MODULE_CODE_FUNCTION, [14u64, 0u64, 1u64, 0u64])? // 4: dot.v2f32
+    w.unabbrev(3, MODULE_CODE_FUNCTION, [15u64, 0u64, 1u64, 0u64])? // 5: vectorReduce.v2i1
+    w.unabbrev(3, MODULE_CODE_FUNCTION, [16u64, 0u64, 1u64, 0u64])? // 6: isSpecialFloat.f32
+    w.unabbrev(3, MODULE_CODE_FUNCTION, [17u64, 0u64, 1u64, 0u64])? // 7: isSpecialFloat.v2f32
+    w.unabbrev(3, MODULE_CODE_FUNCTION, [18u64, 0u64, 1u64, 0u64])? // 8: rawBufferLoad.f32
+    w.unabbrev(3, MODULE_CODE_FUNCTION, [19u64, 0u64, 1u64, 0u64])? // 9: rawBufferVectorLoad.v5f32
+    w.unabbrev(3, MODULE_CODE_FUNCTION, [20u64, 0u64, 1u64, 0u64])? // 10: allocateRayQuery
+    w.unabbrev(3, MODULE_CODE_FUNCTION, [20u64, 0u64, 1u64, 0u64])? // 11: allocateRayQuery2
+
+    let f = w.enter(3, FUNCTION_BLOCK, 4)?
+    w.unabbrev(4, FUNC_CODE_DECLAREBLOCKS, [1u64])?
+    w.unabbrev(4, FUNC_CODE_INST_RET, empty[..])?
+    w.end(4, f)?
+
+    let v = w.enter(3, VALUE_SYMTAB_BLOCK, 4)?
+    push_vst_entry(mut w, 4, 0, "main")?
+    push_vst_entry(mut w, 4, 1, "dx.op.maybeReorderThread")?
+    push_vst_entry(mut w, 4, 2, "dx.op.hitObject_MakeNop")?
+    push_vst_entry(mut w, 4, 3, "dx.op.dot2.f32")?
+    push_vst_entry(mut w, 4, 4, "dx.op.dot.v2f32")?
+    push_vst_entry(mut w, 4, 5, "dx.op.vectorReduce.v2i1")?
+    push_vst_entry(mut w, 4, 6, "dx.op.isSpecialFloat.f32")?
+    push_vst_entry(mut w, 4, 7, "dx.op.isSpecialFloat.v2f32")?
+    push_vst_entry(mut w, 4, 8, "dx.op.rawBufferLoad.f32")?
+    push_vst_entry(mut w, 4, 9, "dx.op.rawBufferVectorLoad.v5f32")?
+    push_vst_entry(mut w, 4, 10, "dx.op.allocateRayQuery")?
+    push_vst_entry(mut w, 4, 11, "dx.op.allocateRayQuery2")?
+    w.end(4, v)?
+    w.end(3, m)?
+
+    let .Some(lowered) = lower_sm69_bitcode(w.out)? else {
+        assert false
+        return
+    }
+    // Idempotent: second pass finds no remaining lowered SM 6.9 dx.op.* names.
+    assert lower_sm69_bitcode(lowered)? == .None
+    // Synthetic dxil_lower.op.* helpers are filtered from defined_functions.
+    assert defined_functions(lowered)? == ["main"]
+    // Count FUNCTION_BLOCK subblocks in lowered module: 1 orig + 7 synthesized = 8.
+    let parsed = parse_module_items(lowered)?
+    let fn_blocks: u64 = 0
+    for it in parsed.items {
+        if it is .Subblock { id, .. } && id == FUNCTION_BLOCK {
+            fn_blocks += 1
+        }
+    }
+    assert fn_blocks == 8
+}
+
+test "hash128 matches dual seeded xxh64 reference vectors" {
+    assert std.hash.xxh64(b"", 0) == 0xEF46_DB37_51D8_E999u64
+    assert std.hash.xxh64(b"a", 0) == 0xD24E_C4F1_A98C_6E5Bu64
+    assert std.hash.xxh64(b"abc", 0) == 0x44BC_2CF5_AD77_0999u64
+    assert std.hash.xxh64(b"Nobody inspects the spammish repetition", 0) == 0xFBCE_A83C_8A37_8BF1u64
+
+    let h = hash128(b"dxil-payload")
+    assert h.hi == std.hash.xxh64(b"dxil-payload", HASH128_SEED_HI)
+    assert h.lo == std.hash.xxh64(b"dxil-payload", HASH128_SEED_LO)
+    assert h.to_hex().len() == 32
+    assert std.text.show(h) == h.to_hex()
+}
+
+test "vst fnentry and latin1 strings decode matching rust" {
+    let w = W.with_magic()
+    let m = w.enter(2, MODULE_BLOCK, 3)?
+    w.unabbrev(3, MODULE_CODE_FUNCTION, [0u64, 0u64, 0u64, 0u64])?
+    let v = w.enter(3, VALUE_SYMTAB_BLOCK, 4)?
+    // VST_CODE_FNENTRY: [vid, offset, name bytes...] with a non-ASCII Latin-1 byte 0xE9 ('é').
+    w.unabbrev(4, VST_CODE_FNENTRY, [0u64, 12u64, 99u64, 97u64, 102u64, 0xE9u64])?
+    w.end(4, v)?
+    w.end(3, m)?
+    assert defined_functions(w.out)? == ["café"]
+}

@@ -1,0 +1,568 @@
+namespace llvm_bitcode
+
+/// Typed, recoverable error for LLVM 3.7 bitstream parsing/writing and DXIL container operations.
+/// All malformed bitcode streams fail with `BitcodeError` rather than trapping.
+@derive(Copy, Eq)
+pub enum BitcodeError {
+    Bytes(port_bytes.BytesError)
+    Dxbc(dxbc_core.DxbcError)
+    MissingMagic
+    InvalidDxilHeader
+    UnexpectedEof
+    InvalidBitWidth(u32)
+    InvalidVbrWidth(u32)
+    VbrOverflow
+    InvalidAbbrev
+    UnknownAbbrev(u64)
+    InvalidBlockHeader
+    TruncatedBlock
+    InvalidBlockLength
+    MissingBlockInfoTarget
+    UnexpectedEntry
+    MissingModuleBlock
+    Overflow
+    OutputTooLarge
+    BlobInRecord
+}
+
+/// Return a human-readable diagnostic message for `e`.
+pub fn BitcodeError.message(e: BitcodeError) -> str {
+    match e {
+        .Bytes(be) => "bitcode: bytes error: ${std.text.show(be)}"
+        .Dxbc(de) => "bitcode: ${de.message()}"
+        .MissingMagic => "bitcode: missing BC\\xC0\\xDE magic"
+        .InvalidDxilHeader => "bitcode: invalid or truncated DXIL part header"
+        .UnexpectedEof => "bitcode: unexpected end of bitstream"
+        .InvalidBitWidth(w) => "bitcode: invalid bit width $w"
+        .InvalidVbrWidth(w) => "bitcode: invalid VBR width $w"
+        .VbrOverflow => "bitcode: VBR value exceeds 64 bits"
+        .InvalidAbbrev => "bitcode: malformed abbreviation definition or operand"
+        .UnknownAbbrev(id) => "bitcode: unknown abbreviation id $id"
+        .InvalidBlockHeader => "bitcode: invalid subblock header"
+        .TruncatedBlock => "bitcode: subblock extends past container or lacks END_BLOCK"
+        .InvalidBlockLength => "bitcode: unaligned or out-of-range block length"
+        .MissingBlockInfoTarget => "bitcode: DEFINE_ABBREV in BLOCKINFO before SETBID"
+        .UnexpectedEntry => "bitcode: unexpected top-level bitstream entry"
+        .MissingModuleBlock => "bitcode: missing MODULE_BLOCK"
+        .Overflow => "bitcode: integer overflow"
+        .OutputTooLarge => "bitcode: serialized output exceeds 32-bit DXIL/DXBC size limit"
+        .BlobInRecord => "bitcode: blob operand cannot be re-emitted unabbreviated"
+    }
+}
+
+impl std.Show for BitcodeError {
+    fn show(x: BitcodeError, mut s: str) {
+        s.push(x.message())
+    }
+}
+
+// --- LLVM 3.7 bitstream magic and standard block IDs ---
+
+/// Four-byte LLVM raw bitstream magic (`'B', 'C', 0xC0, 0xDE`).
+pub const BITCODE_MAGIC: [u8; 4] = [0x42, 0x43, 0xC0, 0xDE]
+
+pub const BLOCKINFO: u64 = 0
+pub const MODULE_BLOCK: u64 = 8
+pub const CONSTANTS_BLOCK: u64 = 11
+pub const FUNCTION_BLOCK: u64 = 12
+pub const VALUE_SYMTAB_BLOCK: u64 = 14
+pub const METADATA_BLOCK: u64 = 15
+pub const TYPE_BLOCK_NEW: u64 = 17
+
+/// `SFI0` feature flag bits indicating double-precision floating-point use
+/// (`Doubles` bit 0 and `11_1_DoubleExtensions` bit 5).
+pub const SFI0_DOUBLES_MASK: u64 = (1u64 << 0) | (1u64 << 5)
+
+/// Symbol prefix assigned to synthetic internal helper functions emitted by `lower_sm69_bitcode`.
+pub const LOWERED_OP_PREFIX: str = "dxil_lower.op."
+
+// --- Record codes (shared across files in `namespace llvm_bitcode`) ---
+
+priv const METADATA_STRING: u64 = 1
+priv const METADATA_VALUE: u64 = 2
+priv const METADATA_NODE: u64 = 3
+priv const METADATA_NAME: u64 = 4
+priv const METADATA_DISTINCT_NODE: u64 = 5
+priv const METADATA_KIND: u64 = 6
+priv const METADATA_LOCATION: u64 = 7
+priv const METADATA_OLD_NODE: u64 = 8
+priv const METADATA_OLD_FN_NODE: u64 = 9
+priv const METADATA_NAMED_NODE: u64 = 10
+priv const METADATA_GENERIC_DEBUG: u64 = 12
+priv const METADATA_MODULE: u64 = 32
+
+priv const MODULE_CODE_VERSION: u64 = 1
+priv const MODULE_CODE_GLOBALVAR: u64 = 7
+priv const MODULE_CODE_FUNCTION: u64 = 8
+priv const MODULE_CODE_ALIAS_OLD: u64 = 9
+priv const MODULE_CODE_ALIAS: u64 = 14
+
+priv const TYPE_CODE_NUMENTRY: u64 = 1
+priv const TYPE_CODE_VOID: u64 = 2
+priv const TYPE_CODE_FLOAT: u64 = 3
+priv const TYPE_CODE_DOUBLE: u64 = 4
+priv const TYPE_CODE_POINTER: u64 = 8
+priv const TYPE_CODE_FUNCTION_OLD: u64 = 9
+priv const TYPE_CODE_HALF: u64 = 10
+priv const TYPE_CODE_ARRAY: u64 = 11
+priv const TYPE_CODE_VECTOR: u64 = 12
+priv const TYPE_CODE_X86_FP80: u64 = 13
+priv const TYPE_CODE_FP128: u64 = 14
+priv const TYPE_CODE_PPC_FP128: u64 = 15
+priv const TYPE_CODE_STRUCT_ANON: u64 = 18
+priv const TYPE_CODE_STRUCT_NAME: u64 = 19
+priv const TYPE_CODE_STRUCT_NAMED: u64 = 20
+priv const TYPE_CODE_FUNCTION: u64 = 21
+
+priv const CST_CODE_SETTYPE: u64 = 1
+priv const CST_CODE_NULL: u64 = 2
+priv const CST_CODE_UNDEF: u64 = 3
+priv const CST_CODE_INTEGER: u64 = 4
+priv const CST_CODE_FLOAT: u64 = 6
+priv const CST_CODE_AGGREGATE: u64 = 7
+priv const CST_CODE_CE_BINOP: u64 = 10
+priv const CST_CODE_CE_CAST: u64 = 11
+priv const CST_CODE_CE_SELECT: u64 = 13
+priv const CST_CODE_CE_EXTRACTELT: u64 = 14
+priv const CST_CODE_CE_INSERTELT: u64 = 15
+priv const CST_CODE_CE_SHUFFLEVEC: u64 = 16
+priv const CST_CODE_CE_CMP: u64 = 17
+priv const CST_CODE_CE_SHUFVEC_EX: u64 = 19
+priv const CST_CODE_DATA: u64 = 22
+
+priv const FUNC_CODE_DECLAREBLOCKS: u64 = 1
+priv const FUNC_CODE_INST_BINOP: u64 = 2
+priv const FUNC_CODE_INST_CAST: u64 = 3
+priv const FUNC_CODE_INST_GEP_OLD: u64 = 4
+priv const FUNC_CODE_INST_SELECT: u64 = 5
+priv const FUNC_CODE_INST_EXTRACTELT: u64 = 6
+priv const FUNC_CODE_INST_INSERTELT: u64 = 7
+priv const FUNC_CODE_INST_SHUFFLEVEC: u64 = 8
+priv const FUNC_CODE_INST_CMP: u64 = 9
+priv const FUNC_CODE_INST_RET: u64 = 10
+priv const FUNC_CODE_INST_BR: u64 = 11
+priv const FUNC_CODE_INST_SWITCH: u64 = 12
+priv const FUNC_CODE_INST_UNREACHABLE: u64 = 15
+priv const FUNC_CODE_INST_PHI: u64 = 16
+priv const FUNC_CODE_INST_ALLOCA: u64 = 19
+priv const FUNC_CODE_INST_LOAD: u64 = 20
+priv const FUNC_CODE_INST_STORE_OLD: u64 = 24
+priv const FUNC_CODE_INST_EXTRACTVAL: u64 = 26
+priv const FUNC_CODE_INST_INSERTVAL: u64 = 27
+priv const FUNC_CODE_INST_CMP2: u64 = 28
+priv const FUNC_CODE_INST_VSELECT: u64 = 29
+priv const FUNC_CODE_INST_INBOUNDS_GEP_OLD: u64 = 30
+priv const FUNC_CODE_INST_INDIRECTBR: u64 = 31
+priv const FUNC_CODE_DEBUG_LOC_AGAIN: u64 = 33
+priv const FUNC_CODE_INST_CALL: u64 = 34
+priv const FUNC_CODE_DEBUG_LOC: u64 = 35
+priv const FUNC_CODE_INST_FENCE: u64 = 36
+priv const FUNC_CODE_INST_CMPXCHG_OLD: u64 = 37
+priv const FUNC_CODE_INST_ATOMICRMW: u64 = 38
+priv const FUNC_CODE_INST_RESUME: u64 = 39
+priv const FUNC_CODE_INST_LANDINGPAD_OLD: u64 = 40
+priv const FUNC_CODE_INST_LOADATOMIC: u64 = 41
+priv const FUNC_CODE_INST_STOREATOMIC_OLD: u64 = 42
+priv const FUNC_CODE_INST_GEP: u64 = 43
+priv const FUNC_CODE_INST_STORE: u64 = 44
+priv const FUNC_CODE_INST_STOREATOMIC: u64 = 45
+priv const FUNC_CODE_INST_CMPXCHG: u64 = 46
+priv const FUNC_CODE_INST_LANDINGPAD: u64 = 47
+
+priv const CAST_FPTOUI: u64 = 3
+priv const CAST_FPTOSI: u64 = 4
+priv const CAST_UITOFP: u64 = 5
+priv const CAST_SITOFP: u64 = 6
+priv const CAST_FPTRUNC: u64 = 7
+priv const CAST_FPEXT: u64 = 8
+priv const CAST_BITCAST: u64 = 11
+
+priv const BINOP_ADD: u64 = 0
+priv const BINOP_AND: u64 = 10
+priv const BINOP_OR: u64 = 11
+priv const ICMP_EQ: u64 = 32
+
+priv const VST_CODE_ENTRY: u64 = 1
+priv const VST_CODE_FNENTRY: u64 = 3
+
+priv const BLOCKINFO_CODE_SETBID: u64 = 1
+
+/// Guard bound for zero-width `Op.Array` elements (`Literal` / `Fixed(0)`) so a malformed
+/// count cannot spin or exhaust memory without reading input bits.
+priv const MAX_ZERO_WIDTH_ARRAY_LEN: u64 = 1_048_576
+
+// --- Shared checked arithmetic and collection helpers ---
+
+/// Return `true` iff `data` starts with the 4-byte LLVM raw bitcode magic (`BC\xC0\xDE`).
+pub fn has_bitcode_magic(data: [u8]) -> bool {
+    data.len() >= 4
+        && data[0] == BITCODE_MAGIC[0]
+        && data[1] == BITCODE_MAGIC[1]
+        && data[2] == BITCODE_MAGIC[2]
+        && data[3] == BITCODE_MAGIC[3]
+}
+
+priv fn add_u64(a: u64, b: u64) -> u64 fails { BitcodeError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch { _ => fail .Overflow }
+}
+
+priv fn sub_u64(a: u64, b: u64) -> u64 fails { BitcodeError } {
+    try { port_bytes.checked_sub_u64(a, b)? } catch { _ => fail .Overflow }
+}
+
+priv fn mul_u64(a: u64, b: u64) -> u64 fails { BitcodeError } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch { _ => fail .Overflow }
+}
+
+priv fn align_up_32(v: u64) -> u64 fails { BitcodeError } {
+    try { port_bytes.align_up_u64(v, 32)? } catch { _ => fail .Overflow }
+}
+
+priv fn op_at(ops: [u64], idx: u64) -> Option<u64> {
+    if idx < ops.len() { .Some(ops[idx]) } else { .None }
+}
+
+/// Decode `ops[skip..]` as Latin-1 bytes (`(c as u8) as char`), matching `bitcode.rs`.
+priv fn decode_latin1(ops: [u64], skip: u64) -> str {
+    if skip >= ops.len() { return "" }
+    let out = std.bytes.Bytes.with_capacity(ops.len() - skip)
+    for i in skip..ops.len() {
+        let b = (ops[i] & 0xFFu64).to_u8()
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte((0xC0u8 | (b >> 6)))
+            out.push_byte((0x80u8 | (b & 0x3Fu8)))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn strip_prefix_str(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) { return .None }
+    .Some(s[prefix.len()..s.len()].clone())
+}
+
+priv fn strip_suffix_str(s: str, suffix: str) -> Option<str> {
+    if !s.ends_with(suffix) { return .None }
+    .Some(s[0..s.len() - suffix.len()].clone())
+}
+
+/// Parse a strictly ASCII-decimal positive integer in `1..=16`.
+priv fn parse_dim_1_16(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 2 { return .None }
+    let val: u64 = 0
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        val = val * 10 + (b - '0').to_u64()
+    }
+    if val >= 1 && val <= 16 { .Some(val) } else { .None }
+}
+
+priv fn clone_u64_slice(src: [u64]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(src.len())
+    for x in src {
+        out.push(x)
+    }
+    out
+}
+
+priv fn clone_abbrevs_for(blockinfo: Map<u64, Vec<Abbrev>>, block_id: u64) -> Vec<Abbrev> {
+    blockinfo.get_cloned(block_id) ?? []
+}
+
+priv fn push_blockinfo_abbrev(mut blockinfo: Map<u64, Vec<Abbrev>>, block_id: u64, move abbrev: Abbrev) {
+    if blockinfo.remove(block_id) is .Some(list) {
+        list.push(move abbrev)
+        blockinfo.insert(block_id, move list)
+    } else {
+        let list: Vec<Abbrev> = []
+        list.push(move abbrev)
+        blockinfo.insert(block_id, move list)
+    }
+}
+
+priv fn append_named_node(mut named_nodes: Map<str, Vec<u64>>, move name: str, move ops: Vec<u64>) {
+    if named_nodes.remove(name) is .Some(existing) {
+        existing.append_move(move ops)
+        named_nodes.insert(move name, move existing)
+    } else {
+        named_nodes.insert(move name, move ops)
+    }
+}
+
+// --- Shared parsed module/subblock structures for rewrite passes ---
+
+@derive(Copy, Eq)
+priv struct BlockSpan {
+    pub abbrev_width: u32
+    pub start_byte: u64
+    pub end_byte: u64
+}
+
+priv enum ModuleItem {
+    Record(u64, Vec<u64>)
+    Subblock {
+        id: u64
+        abbrev_width: u32
+        bit_start: u64
+        bit_end: u64
+        start_byte: u64
+        end_byte: u64
+    }
+}
+
+priv struct ParsedModule {
+    pub found: bool
+    pub top_blockinfo: Option<BlockSpan>
+    pub module_width: u32
+    pub items: Vec<ModuleItem>
+    pub blockinfo: Map<u64, Vec<Abbrev>>
+}
+
+priv enum SubblockItem {
+    Record(u64, Vec<u64>)
+    Subblock {
+        id: u64
+        abbrev_width: u32
+        bit_start: u64
+        bit_end: u64
+        start_byte: u64
+        end_byte: u64
+    }
+}
+
+priv struct FnSig {
+    pub ret_ty: u64
+    pub params: Vec<u64>
+}
+
+/// Extract `(return_type, param_types)` for a function (or pointer-to-function) type ID.
+priv fn lookup_fn_sig(types: [Record], ty_id: u64, allow_old: bool) -> Option<FnSig> {
+    if ty_id >= types.len() { return .None }
+    let idx = ty_id
+    if types[idx].code == TYPE_CODE_POINTER {
+        let pointee = op_at(types[idx].ops, 0)?
+        if pointee >= types.len() { return .None }
+        idx = pointee
+    }
+    let rec = types[idx].clone()
+    if rec.code == TYPE_CODE_FUNCTION && rec.ops.len() >= 2 {
+        return .Some(FnSig {
+            ret_ty: rec.ops[1]
+            params: clone_u64_slice(rec.ops[2..rec.ops.len()])
+        })
+    }
+    if allow_old && rec.code == TYPE_CODE_FUNCTION_OLD && rec.ops.len() >= 3 {
+        return .Some(FnSig {
+            ret_ty: rec.ops[2]
+            params: clone_u64_slice(rec.ops[3..rec.ops.len()])
+        })
+    }
+    .None
+}
+
+/// Parse the top-level `BLOCKINFO` (if any) and the first `MODULE_BLOCK` into ordered items,
+/// recording byte spans of child subblocks for zero-copy passthrough.
+priv fn parse_module_items(bitcode: [u8]) -> ParsedModule fails { BitcodeError } {
+    if !has_bitcode_magic(bitcode) { fail .MissingMagic }
+    let r = Reader.new(bitcode, 32)
+    let top: Vec<Abbrev> = []
+    let top_blockinfo: Option<BlockSpan> = .None
+    let module_width: u32 = 3
+    let items: Vec<ModuleItem> = []
+    let found = false
+
+    while !r.b.at_end() {
+        match r.next(2, mut top)? {
+            .Block(id) if id == BLOCKINFO => {
+                let hdr = r.block_header()?
+                let bstart = r.b.pos
+                r.blockinfo_body(hdr.abbrev_width, hdr.end_bit)?
+                top_blockinfo = .Some(BlockSpan {
+                    abbrev_width: hdr.abbrev_width
+                    start_byte: bstart / 8
+                    end_byte: hdr.end_bit / 8
+                })
+            }
+            .Block(id) if id == MODULE_BLOCK => {
+                let hdr = r.block_header()?
+                module_width = hdr.abbrev_width
+                found = true
+                let mab = clone_abbrevs_for(r.blockinfo, MODULE_BLOCK)
+                while r.b.pos < hdr.end_bit {
+                    match r.next(module_width, mut mab)? {
+                        .End => {
+                            if r.b.pos > hdr.end_bit { fail .TruncatedBlock }
+                            break
+                        }
+                        .Block(sbid) => {
+                            let shdr = r.block_header()?
+                            let sstart = r.b.pos
+                            if shdr.end_bit > hdr.end_bit { fail .TruncatedBlock }
+                            if sbid == BLOCKINFO {
+                                r.blockinfo_body(shdr.abbrev_width, shdr.end_bit)?
+                                mab = clone_abbrevs_for(r.blockinfo, MODULE_BLOCK)
+                            } else {
+                                r.b.pos = shdr.end_bit
+                            }
+                            items.push(.Subblock {
+                                id: sbid
+                                abbrev_width: shdr.abbrev_width
+                                bit_start: sstart
+                                bit_end: shdr.end_bit
+                                start_byte: sstart / 8
+                                end_byte: shdr.end_bit / 8
+                            })
+                        }
+                        .Record(code, ops) => {
+                            if r.b.pos > hdr.end_bit { fail .TruncatedBlock }
+                            items.push(.Record(code, move ops))
+                        }
+                    }
+                }
+                break
+            }
+            .Block(_) => r.skip_block()?
+            .End => fail .UnexpectedEntry
+            .Record(_, _) => fail .UnexpectedEntry
+        }
+    }
+
+    ParsedModule {
+        found
+        top_blockinfo
+        module_width
+        items
+        blockinfo: r.blockinfo
+    }
+}
+
+/// Parse all records in a subblock body (skipping nested subblocks).
+priv fn parse_subblock_records(
+    bitcode: [u8],
+    bit_start: u64,
+    bit_end: u64,
+    w: u32,
+    init_abbrevs: [Abbrev],
+) -> Vec<Record> fails { BitcodeError } {
+    let r = Reader.new(bitcode, bit_start)
+    let abbrevs = Vec.with_capacity<Abbrev>(init_abbrevs.len())
+    for a in init_abbrevs {
+        abbrevs.push(a.clone())
+    }
+    let out: Vec<Record> = []
+    while r.b.pos < bit_end {
+        match r.next(w, mut abbrevs)? {
+            .End => {
+                if r.b.pos > bit_end { fail .TruncatedBlock }
+                break
+            }
+            .Block(_) => {
+                let hdr = r.block_header()?
+                if hdr.end_bit > bit_end { fail .TruncatedBlock }
+                r.b.pos = hdr.end_bit
+            }
+            .Record(code, ops) => {
+                if r.b.pos > bit_end { fail .TruncatedBlock }
+                out.push(Record { code, ops })
+            }
+        }
+    }
+    out
+}
+
+/// Parse records and nested subblock spans inside a subblock, rejecting `Op.Blob` abbreviations
+/// (returns `.None` on `Op.Blob`, fails with `BitcodeError` on malformed bitstream framing).
+priv fn parse_subblock_items(
+    bitcode: [u8],
+    bit_start: u64,
+    bit_end: u64,
+    w: u32,
+    init_abbrevs: [Abbrev],
+) -> Option<Vec<SubblockItem>> fails { BitcodeError } {
+    let b = Bits.new(bitcode, bit_start)
+    let abbrevs = Vec.with_capacity<Abbrev>(init_abbrevs.len())
+    for a in init_abbrevs {
+        abbrevs.push(a.clone())
+    }
+    let out: Vec<SubblockItem> = []
+    while b.pos < bit_end {
+        let tag = b.read(w)?
+        if b.pos > bit_end { fail .TruncatedBlock }
+        if tag == 0 {
+            b.align32()?
+            if b.pos > bit_end { fail .TruncatedBlock }
+            break
+        } else if tag == 1 {
+            let sbid = b.vbr(8)?
+            let sw_u64 = b.vbr(4)?
+            if sw_u64 < 2 || sw_u64 > 64 { fail .InvalidBlockHeader }
+            let sw = sw_u64.to_u32()
+            b.align32()?
+            let words = b.read(32)?
+            let sstart = b.pos
+            let send = add_u64(sstart, mul_u64(words, 32)?)?
+            if send > bit_end { fail .TruncatedBlock }
+            b.pos = send
+            out.push(.Subblock {
+                id: sbid
+                abbrev_width: sw
+                bit_start: sstart
+                bit_end: send
+                start_byte: sstart / 8
+                end_byte: send / 8
+            })
+        } else if tag == 2 {
+            let def = read_define_abbrev(mut b)?
+            if b.pos > bit_end { fail .TruncatedBlock }
+            abbrevs.push(move def)
+        } else if tag == 3 {
+            let code = b.vbr(6)?
+            let n = b.vbr(6)?
+            if n > (bit_end - b.pos) / 6 { fail .UnexpectedEof }
+            let ops = Vec.with_capacity<u64>(std.num.min(n, 4096))
+            for _ in 0u64..n {
+                ops.push(b.vbr(6)?)
+            }
+            if b.pos > bit_end { fail .TruncatedBlock }
+            out.push(.Record(code, move ops))
+        } else {
+            let idx = tag - 4
+            if idx >= abbrevs.len() { fail .UnknownAbbrev(tag) }
+            let ab = abbrevs[idx].clone()
+            let rec = try {
+                read_abbrev_record_no_blob(mut b, ab)?
+            } catch {
+                BitcodeError.BlobInRecord => return .None
+                other => fail other
+            }
+            if b.pos > bit_end { fail .TruncatedBlock }
+            out.push(.Record(rec.code, rec.ops))
+        }
+    }
+    .Some(out)
+}
+
+/// Parse flat records (no nested subblocks, no `Op.Blob` abbreviations).
+/// Returns `.None` if a nested subblock or `Op.Blob` is encountered.
+priv fn parse_subblock_records_no_blob(
+    bitcode: [u8],
+    bit_start: u64,
+    bit_end: u64,
+    w: u32,
+    init_abbrevs: [Abbrev],
+) -> Option<Vec<Record>> fails { BitcodeError } {
+    let .Some(items) = parse_subblock_items(bitcode, bit_start, bit_end, w, init_abbrevs)? else {
+        return .None
+    }
+    let out = Vec.with_capacity<Record>(items.len())
+    for it in items {
+        match it {
+            .Record(code, ops) => out.push(Record { code, ops: ops.clone() })
+            .Subblock { .. } => return .None
+        }
+    }
+    .Some(out)
+}

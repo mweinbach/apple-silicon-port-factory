@@ -1,0 +1,634 @@
+namespace llvm_bitcode
+
+/// Operand encoding descriptor inside an LLVM bitstream `DEFINE_ABBREV`.
+@derive(Copy, Eq)
+pub enum Op {
+    Literal(u64)
+    Fixed(u32)
+    Vbr(u32)
+    Array
+    Char6
+    Blob
+}
+
+/// A parsed LLVM bitstream abbreviation operand list.
+@derive(Eq)
+pub struct Abbrev {
+    pub ops: Vec<Op>
+}
+
+pub fn Abbrev.new(move ops: Vec<Op>) -> Abbrev {
+    Abbrev { ops }
+}
+
+pub fn Abbrev.len(a: Abbrev) -> u64 {
+    a.ops.len()
+}
+
+pub fn Abbrev.is_empty(a: Abbrev) -> bool {
+    a.ops.is_empty()
+}
+
+/// A decoded LLVM bitstream record (`code` followed by `ops`).
+@derive(Eq)
+pub struct Record {
+    pub code: u64
+    pub ops: Vec<u64>
+}
+
+pub fn Record.new(code: u64, move ops: Vec<u64>) -> Record {
+    Record { code, ops }
+}
+
+/// Next structural item yielded by `Reader.next`.
+@derive(Eq)
+pub enum Entry {
+    End
+    Block(u64)
+    Record(u64, Vec<u64>)
+}
+
+/// Parsed `ENTER_SUBBLOCK` header: inner abbreviation width and exclusive end bit position.
+@derive(Copy, Eq)
+pub struct BlockHeader {
+    pub abbrev_width: u32
+    pub end_bit: u64
+}
+
+/// LSB-first bitstream cursor borrowing `data` at bit offset `pos`.
+@derive(Copy)
+pub struct Bits {
+    pub data: [u8]
+    pub pos: u64
+}
+
+pub fn Bits.new(data: [u8], pos: u64) -> Bits from { data } {
+    Bits { data, pos }
+}
+
+/// Number of unread bits remaining in `b` (overflow-safe).
+pub fn Bits.remaining_bits(b: Bits) -> u64 {
+    let byte = b.pos / 8
+    if byte >= b.data.len() { return 0 }
+    let rem_bytes = b.data.len() - byte
+    let bit = b.pos % 8
+    let .Ok(scaled) = try port_bytes.checked_mul_u64(rem_bytes, 8) else { return std.u64.MAX }
+    scaled - bit
+}
+
+/// Return `true` iff `b.pos` is at or past the end of `b.data`.
+pub fn Bits.at_end(b: Bits) -> bool {
+    b.pos / 8 >= b.data.len()
+}
+
+/// Read `n` LSB-first bits (`0..=64`) into the low bits of a `u64`.
+/// Never advances `b.pos` on failure.
+pub fn Bits.read(mut b: Bits, n: u32) -> u64 fails { BitcodeError } {
+    let byte = b.pos / 8
+    if n <= 56 && byte <= b.data.len() && b.data.len() - byte >= 8 {
+        let next_pos = add_u64(b.pos, n.to_u64())?
+        let word = std.bytes.load_u64_le(b.data, byte)
+        let shift = b.pos % 8
+        b.pos = next_pos
+        return (word >> shift) & ((1u64 << n) - 1)
+    }
+    if n == 0 {
+        return 0
+    }
+    if n > 64 {
+        fail .InvalidBitWidth(n)
+    }
+    if n.to_u64() > b.remaining_bits() {
+        fail .UnexpectedEof
+    }
+    let next_pos = add_u64(b.pos, n.to_u64())?
+    let v: u64 = 0
+    let got: u32 = 0
+    let cur = b.pos
+    while got < n {
+        let byte_val = b.data[cur / 8].to_u64()
+        let bit = (cur % 8).to_u32()
+        let take = std.num.min(8u32 - bit, n - got)
+        let mask = (1u64 << take) - 1
+        v |= ((byte_val >> bit) & mask) << got
+        got += take
+        cur += take.to_u64()
+    }
+    b.pos = next_pos
+    v
+}
+
+/// Read an unsigned variable-bit-rate integer with chunk width `n` (`2..=32`).
+/// Rejects values whose payload bits exceed bit 63.
+pub fn Bits.vbr(mut b: Bits, n: u32) -> u64 fails { BitcodeError } {
+    if n < 2 || n > 32 {
+        fail .InvalidVbrWidth(n)
+    }
+    let hi = 1u64 << (n - 1)
+    let lo_mask = hi - 1
+    let v: u64 = 0
+    let shift: u32 = 0
+    loop {
+        let piece = b.read(n)?
+        let payload = piece & lo_mask
+        if payload > (std.u64.MAX >> shift) {
+            fail .VbrOverflow
+        }
+        v |= payload << shift
+        if (piece & hi) == 0 {
+            return v
+        }
+        shift += n - 1
+        if shift >= 64 {
+            fail .VbrOverflow
+        }
+    }
+}
+
+/// Advance `b.pos` up to the next 32-bit boundary.
+pub fn Bits.align32(mut b: Bits) fails { BitcodeError } {
+    b.pos = align_up_32(b.pos)?
+}
+
+priv const CHAR6_ALPHABET: [u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._"
+
+priv fn char6(v: u64) -> u64 {
+    CHAR6_ALPHABET[v & 63].to_u64()
+}
+
+priv fn read_scalar(mut b: Bits, op: Op) -> u64 fails { BitcodeError } {
+    match op {
+        .Literal(v) => v
+        .Fixed(w) => b.read(w)?
+        .Vbr(w) => b.vbr(w)?
+        .Char6 => char6(b.read(6)?)
+        .Array => fail .InvalidAbbrev
+        .Blob => fail .InvalidAbbrev
+    }
+}
+
+priv fn scalar_min_bits(op: Op) -> u64 fails { BitcodeError } {
+    match op {
+        .Literal(_) => 0
+        .Fixed(w) => {
+            if w > 64 { fail .InvalidBitWidth(w) }
+            w.to_u64()
+        }
+        .Vbr(w) => {
+            if w < 2 || w > 32 { fail .InvalidVbrWidth(w) }
+            w.to_u64()
+        }
+        .Char6 => 6
+        .Array => fail .InvalidAbbrev
+        .Blob => fail .InvalidAbbrev
+    }
+}
+
+/// Read an abbreviated record `(code, ops)`. `Op.Blob` bytes become one operand each.
+pub fn read_abbrev_record(mut b: Bits, a: Abbrev) -> Record fails { BitcodeError } {
+    let has_code = false
+    let code: u64 = 0
+    let ops: Vec<u64> = []
+    let i: u64 = 0
+    while i < a.ops.len() {
+        let op = a.ops[i]
+        match op {
+            .Array => {
+                if i + 1 >= a.ops.len() { fail .InvalidAbbrev }
+                let elt = a.ops[i + 1]
+                let min_bits = scalar_min_bits(elt)?
+                let n = b.vbr(6)?
+                if min_bits == 0 {
+                    if n > MAX_ZERO_WIDTH_ARRAY_LEN { fail .InvalidAbbrev }
+                } else if n > b.remaining_bits() / min_bits {
+                    fail .UnexpectedEof
+                }
+                for _ in 0u64..n {
+                    let v = read_scalar(mut b, elt)?
+                    if !has_code {
+                        code = v
+                        has_code = true
+                    } else {
+                        ops.push(v)
+                    }
+                }
+                i += 2
+                continue
+            }
+            .Blob => {
+                let n = b.vbr(6)?
+                b.align32()?
+                let byte_off = b.pos / 8
+                let _ = try {
+                    port_bytes.checked_range(byte_off, n, b.data.len())?
+                } catch {
+                    _ => fail .UnexpectedEof
+                }
+                let advance = mul_u64(n, 8)?
+                let end_pos = add_u64(b.pos, advance)?
+                for k in 0u64..n {
+                    let v = b.data[byte_off + k].to_u64()
+                    if !has_code {
+                        code = v
+                        has_code = true
+                    } else {
+                        ops.push(v)
+                    }
+                }
+                b.pos = end_pos
+                b.align32()?
+            }
+            _ => {
+                let v = read_scalar(mut b, op)?
+                if !has_code {
+                    code = v
+                    has_code = true
+                } else {
+                    ops.push(v)
+                }
+            }
+        }
+        i += 1
+    }
+    if !has_code {
+        fail .InvalidAbbrev
+    }
+    Record { code, ops }
+}
+
+/// Read an abbreviated record, failing with `BitcodeError.BlobInRecord` if the abbreviation
+/// contains `Op.Blob` (which cannot be losslessly re-emitted as an unabbreviated record).
+pub fn read_abbrev_record_no_blob(mut b: Bits, a: Abbrev) -> Record fails { BitcodeError } {
+    for op in a.ops {
+        if op is .Blob {
+            fail .BlobInRecord
+        }
+    }
+    read_abbrev_record(mut b, a)?
+}
+
+/// Read a `DEFINE_ABBREV` record body (immediately after abbreviation ID `2`).
+pub fn read_define_abbrev(mut b: Bits) -> Abbrev fails { BitcodeError } {
+    let n = b.vbr(5)?
+    if n > b.remaining_bits() {
+        fail .UnexpectedEof
+    }
+    let ops = Vec.with_capacity<Op>(std.num.min(n, 4096))
+    for _ in 0u64..n {
+        if b.read(1)? == 1 {
+            ops.push(.Literal(b.vbr(8)?))
+        } else {
+            let enc = b.read(3)?
+            match enc {
+                1 => {
+                    let w = b.vbr(5)?
+                    if w > std.u32.MAX.to_u64() { fail .InvalidAbbrev }
+                    ops.push(.Fixed(w.to_u32()))
+                }
+                2 => {
+                    let w = b.vbr(5)?
+                    if w > std.u32.MAX.to_u64() { fail .InvalidAbbrev }
+                    ops.push(.Vbr(w.to_u32()))
+                }
+                3 => ops.push(.Array)
+                4 => ops.push(.Char6)
+                5 => ops.push(.Blob)
+                _ => fail .InvalidAbbrev
+            }
+        }
+    }
+    Abbrev { ops }
+}
+
+/// Stateful LLVM bitstream reader tracking `BLOCKINFO`-defined abbreviations.
+pub struct Reader {
+    pub b: Bits
+    pub blockinfo: Map<u64, Vec<Abbrev>>
+}
+
+pub fn Reader.new(data: [u8], pos: u64) -> Reader from { data } {
+    Reader {
+        b: Bits.new(data, pos)
+        blockinfo: Map.new()
+    }
+}
+
+/// Read the next entry in a block with abbreviation width `w` and local table `abbrevs`.
+/// `DEFINE_ABBREV` records are absorbed directly into `abbrevs`.
+pub fn Reader.next(mut r: Reader, w: u32, mut abbrevs: Vec<Abbrev>) -> Entry fails { BitcodeError } {
+    loop {
+        let tag = r.b.read(w)?
+        if tag == 0 {
+            r.b.align32()?
+            return .End
+        } else if tag == 1 {
+            let id = r.b.vbr(8)?
+            return .Block(id)
+        } else if tag == 2 {
+            let def = read_define_abbrev(mut r.b)?
+            abbrevs.push(move def)
+        } else if tag == 3 {
+            let code = r.b.vbr(6)?
+            let n = r.b.vbr(6)?
+            if n > r.b.remaining_bits() / 6 {
+                fail .UnexpectedEof
+            }
+            let ops = Vec.with_capacity<u64>(std.num.min(n, 4096))
+            for _ in 0u64..n {
+                ops.push(r.b.vbr(6)?)
+            }
+            return .Record(code, move ops)
+        } else {
+            let idx = tag - 4
+            if idx >= abbrevs.len() {
+                fail .UnknownAbbrev(tag)
+            }
+            let ab = abbrevs[idx].clone()
+            let rec = read_abbrev_record(mut r.b, ab)?
+            return .Record(rec.code, rec.ops)
+        }
+    }
+}
+
+/// After `ENTER_SUBBLOCK`'s block ID: read the subblock header and validate its end bit position.
+pub fn Reader.block_header(mut r: Reader) -> BlockHeader fails { BitcodeError } {
+    let w_u64 = r.b.vbr(4)?
+    if w_u64 < 2 || w_u64 > 64 {
+        fail .InvalidBlockHeader
+    }
+    let w = w_u64.to_u32()
+    r.b.align32()?
+    let words = r.b.read(32)?
+    let span_bits = mul_u64(words, 32)?
+    if span_bits > r.b.remaining_bits() {
+        fail .TruncatedBlock
+    }
+    let end_bit = add_u64(r.b.pos, span_bits)?
+    BlockHeader { abbrev_width: w, end_bit }
+}
+
+/// Skip the subblock whose ID was just yielded by `Reader.next`.
+pub fn Reader.skip_block(mut r: Reader) fails { BitcodeError } {
+    let hdr = r.block_header()?
+    r.b.pos = hdr.end_bit
+}
+
+/// Parse the body of a `BLOCKINFO` block whose header was already read.
+pub fn Reader.blockinfo_body(mut r: Reader, w: u32, end_bit: u64) fails { BitcodeError } {
+    let cur: Option<u64> = .None
+    while r.b.pos < end_bit {
+        // DEFINE_ABBREV inside BLOCKINFO applies to the current SETBID target block.
+        let abbrev_id = r.b.read(w)?
+        if r.b.pos > end_bit { fail .TruncatedBlock }
+        if abbrev_id == 0 {
+            r.b.align32()?
+            if r.b.pos > end_bit { fail .TruncatedBlock }
+            r.b.pos = end_bit
+            return
+        } else if abbrev_id == 1 {
+            let _ = r.b.vbr(8)?
+            let sub = r.block_header()?
+            if sub.end_bit > end_bit { fail .TruncatedBlock }
+            r.b.pos = sub.end_bit
+        } else if abbrev_id == 2 {
+            let def = read_define_abbrev(mut r.b)?
+            if r.b.pos > end_bit { fail .TruncatedBlock }
+            let .Some(bid) = cur else { fail .MissingBlockInfoTarget }
+            push_blockinfo_abbrev(mut r.blockinfo, bid, move def)
+        } else if abbrev_id == 3 {
+            let code = r.b.vbr(6)?
+            let n = r.b.vbr(6)?
+            if n > (end_bit - r.b.pos) / 6 { fail .UnexpectedEof }
+            let first: Option<u64> = .None
+            for i in 0u64..n {
+                let v = r.b.vbr(6)?
+                if i == 0 { first = .Some(v) }
+            }
+            if r.b.pos > end_bit { fail .TruncatedBlock }
+            if code == BLOCKINFO_CODE_SETBID {
+                cur = first
+            }
+        } else {
+            // No abbreviations are defined for BLOCKINFO itself.
+            fail .UnknownAbbrev(abbrev_id)
+        }
+    }
+    fail .TruncatedBlock
+}
+
+/// Read a complete `BLOCKINFO` subblock (after its block ID).
+pub fn Reader.blockinfo_block(mut r: Reader) fails { BitcodeError } {
+    let hdr = r.block_header()?
+    r.blockinfo_body(hdr.abbrev_width, hdr.end_bit)?
+}
+
+/// Read a `VALUE_SYMTAB_BLOCK` (after its block ID) into `names`.
+pub fn Reader.value_symtab(mut r: Reader, mut names: Map<u64, str>) fails { BitcodeError } {
+    let hdr = r.block_header()?
+    let abbrevs = clone_abbrevs_for(r.blockinfo, VALUE_SYMTAB_BLOCK)
+    loop {
+        match r.next(hdr.abbrev_width, mut abbrevs)? {
+            .End => {
+                if r.b.pos > hdr.end_bit { fail .TruncatedBlock }
+                r.b.pos = hdr.end_bit
+                return
+            }
+            .Block(_) => {
+                let sub = r.block_header()?
+                if sub.end_bit > hdr.end_bit { fail .TruncatedBlock }
+                r.b.pos = sub.end_bit
+            }
+            .Record(code, ops) => {
+                if r.b.pos > hdr.end_bit { fail .TruncatedBlock }
+                let skip: u64 = if code == VST_CODE_ENTRY {
+                    1
+                } else if code == VST_CODE_FNENTRY {
+                    2
+                } else {
+                    continue
+                }
+                if ops.len() > skip {
+                    let name = decode_latin1(ops, skip)
+                    names.insert(ops[0], move name)
+                }
+            }
+        }
+    }
+}
+
+/// Read a `METADATA_BLOCK` (after its block ID) and populate strings, nodes, and named metadata.
+pub fn Reader.metadata_block(
+    mut r: Reader,
+    mut next_md_id: u64,
+    mut md_strings: Map<u64, str>,
+    mut md_nodes: Map<u64, Vec<u64>>,
+    mut named_nodes: Map<str, Vec<u64>>,
+) fails { BitcodeError } {
+    let hdr = r.block_header()?
+    let abbrevs = clone_abbrevs_for(r.blockinfo, METADATA_BLOCK)
+    let pending_name: Option<str> = .None
+    loop {
+        match r.next(hdr.abbrev_width, mut abbrevs)? {
+            .End => {
+                if r.b.pos > hdr.end_bit { fail .TruncatedBlock }
+                r.b.pos = hdr.end_bit
+                return
+            }
+            .Block(_) => {
+                let sub = r.block_header()?
+                if sub.end_bit > hdr.end_bit { fail .TruncatedBlock }
+                r.b.pos = sub.end_bit
+            }
+            .Record(code, ops) => {
+                if r.b.pos > hdr.end_bit { fail .TruncatedBlock }
+                if code == METADATA_NAME {
+                    pending_name = .Some(decode_latin1(ops, 0))
+                } else if code == METADATA_NAMED_NODE {
+                    let taken = std.mem.take(mut pending_name)
+                    if taken is .Some(name) {
+                        append_named_node(mut named_nodes, move name, move ops)
+                    }
+                } else if code == METADATA_STRING {
+                    let id = next_md_id
+                    next_md_id = add_u64(next_md_id, 1)?
+                    md_strings.insert(id, decode_latin1(ops, 0))
+                } else if code == METADATA_NODE || code == METADATA_DISTINCT_NODE {
+                    let id = next_md_id
+                    next_md_id = add_u64(next_md_id, 1)?
+                    md_nodes.insert(id, move ops)
+                } else if code == METADATA_VALUE
+                    || code == METADATA_LOCATION
+                    || code == METADATA_OLD_NODE
+                    || code == METADATA_OLD_FN_NODE
+                    || (code >= METADATA_GENERIC_DEBUG && code <= METADATA_MODULE)
+                {
+                    next_md_id = add_u64(next_md_id, 1)?
+                } else if code == METADATA_KIND {
+                    // METADATA_KIND does not allocate a metadata ID.
+                }
+            }
+        }
+    }
+}
+
+/// LSB-first bitstream writer, matching LLVM's `BitstreamWriter`.
+pub struct W {
+    pub out: Vec<u8>
+    pub bit: u64
+}
+
+pub fn W.new() -> W {
+    W { out: [], bit: 0 }
+}
+
+/// Create a `W` pre-populated with the 4-byte `BC\xC0\xDE` magic.
+pub fn W.with_magic() -> W {
+    let out = Vec.with_capacity<u8>(64)
+    out.push_bytes(BITCODE_MAGIC)
+    W { out, bit: 32 }
+}
+
+/// Append the low `n` bits (`0..=64`) of `v` in LSB-first order.
+pub fn W.put(mut w: W, v: u64, n: u32) fails { BitcodeError } {
+    if n > 64 {
+        fail .InvalidBitWidth(n)
+    }
+    let got: u32 = 0
+    while got < n {
+        let bit_off = (w.bit % 8).to_u32()
+        if bit_off == 0 {
+            w.out.push(0u8)
+        }
+        let take = std.num.min(8u32 - bit_off, n - got)
+        let mask = (1u64 << take) - 1
+        let chunk = ((v >> got) & mask).to_u8()
+        let last = w.out.len() - 1
+        w.out[last] = w.out[last] | ((chunk.to_u32() << bit_off).to_u8())
+        got += take
+        w.bit = add_u64(w.bit, take.to_u64())?
+    }
+}
+
+/// Append `v` as an unsigned VBR integer with chunk width `n` (`2..=64`).
+pub fn W.vbr(mut w: W, v: u64, n: u32) fails { BitcodeError } {
+    if n < 2 || n > 64 {
+        fail .InvalidVbrWidth(n)
+    }
+    let hi = 1u64 << (n - 1)
+    let lo_mask = hi - 1
+    let cur = v
+    loop {
+        if cur < hi {
+            w.put(cur, n)?
+            return
+        }
+        w.put((cur & lo_mask) | hi, n)?
+        cur = cur >> (n - 1)
+    }
+}
+
+/// Zero-pad up to the next 32-bit boundary.
+pub fn W.align(mut w: W) fails { BitcodeError } {
+    let rem = w.bit % 32
+    if rem != 0 {
+        w.put(0, (32 - rem).to_u32())?
+    }
+}
+
+/// Emit `ENTER_SUBBLOCK` with a placeholder 32-bit word-length field; returns its byte index.
+pub fn W.enter(mut w: W, width: u32, id: u64, new_width: u32) -> u64 fails { BitcodeError } {
+    w.put(1, width)?
+    w.vbr(id, 8)?
+    w.vbr(new_width.to_u64(), 4)?
+    w.align()?
+    let at = w.out.len()
+    w.put(0, 32)?
+    at
+}
+
+/// Emit `END_BLOCK`, align to 32 bits, and backpatch the subblock word length at `len_at`.
+pub fn W.end(mut w: W, width: u32, len_at: u64) fails { BitcodeError } {
+    w.put(0, width)?
+    w.align()?
+    let header_end = add_u64(len_at, 4)?
+    if header_end > w.out.len() {
+        fail .InvalidBlockLength
+    }
+    let payload_bytes = w.out.len() - header_end
+    if (payload_bytes & 3) != 0 {
+        fail .InvalidBlockLength
+    }
+    let words = payload_bytes / 4
+    if words > std.u32.MAX.to_u64() {
+        fail .InvalidBlockLength
+    }
+    w.out.put_u32_le(len_at, words.to_u32())
+}
+
+/// Emit an `UNABBREV_RECORD` with record `code` and operands `ops`.
+pub fn W.unabbrev(mut w: W, width: u32, code: u64, ops: [u64]) fails { BitcodeError } {
+    w.put(3, width)?
+    w.vbr(code, 6)?
+    w.vbr(ops.len(), 6)?
+    for o in ops {
+        w.vbr(o, 6)?
+    }
+}
+
+/// Emit `ENTER_SUBBLOCK` followed verbatim by the 32-bit-aligned raw subblock body `raw_bytes`.
+pub fn W.copy_subblock(mut w: W, width: u32, id: u64, sub_width: u32, raw_bytes: [u8]) fails { BitcodeError } {
+    if (raw_bytes.len() & 3) != 0 {
+        fail .InvalidBlockLength
+    }
+    let words = raw_bytes.len() / 4
+    if words > std.u32.MAX.to_u64() {
+        fail .InvalidBlockLength
+    }
+    w.put(1, width)?
+    w.vbr(id, 8)?
+    w.vbr(sub_width.to_u64(), 4)?
+    w.align()?
+    w.put(words, 32)?
+    w.out.push_bytes(raw_bytes)
+    w.bit = mul_u64(w.out.len(), 8)?
+}

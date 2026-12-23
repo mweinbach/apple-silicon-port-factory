@@ -1,0 +1,231 @@
+namespace llvm_bitcode
+
+// Fixed dual XXH64 seeds matching `crates/dxil-metal/src/hash.rs::hash128` (and `native_sm13`).
+// Swap `Hash128` / `hash128` to `shader_types.hash128` once W1-F (`shader-types`) lands.
+priv const HASH128_SEED_HI: u64 = 0x4157_3253_4841_4452
+priv const HASH128_SEED_LO: u64 = 0x6177_3273_6861_6472
+
+/// 128-bit non-cryptographic content digest matching `crates/dxil-metal/src/hash.rs::hash128`
+/// (`(hi << 64) | lo`). Swap to `shader_types` once W1-F (`shader-types`) merges.
+@derive(Copy, Eq, Hash)
+pub struct Hash128 {
+    pub hi: u64
+    pub lo: u64
+}
+
+/// Format `h` as 32 lowercase hexadecimal digits (`hi` then `lo`).
+pub fn Hash128.to_hex(h: Hash128) -> str {
+    let s: str = ""
+    std.text.push_hex_u64(mut s, h.hi, 16)
+    std.text.push_hex_u64(mut s, h.lo, 16)
+    s
+}
+
+impl std.Show for Hash128 {
+    fn show(x: Hash128, mut s: str) {
+        s.push(x.to_hex())
+    }
+}
+
+/// Compute the 128-bit content hash (two seeded XXH64 lanes) matching `dxil_metal::hash::hash128`.
+/// Swap to `shader_types.hash128` once W1-F (`shader-types`) merges.
+pub fn hash128(data: [u8]) -> Hash128 {
+    Hash128 {
+        hi: std.hash.xxh64(data, HASH128_SEED_HI)
+        lo: std.hash.xxh64(data, HASH128_SEED_LO)
+    }
+}
+
+/// Caller-owned memoization cache for `needs_fp64_lowering_for_hash`, replacing Rust's process-wide
+/// `OnceLock<RwLock<HashMap<u128, bool>>>` so this package stays pure with zero global mutable state.
+pub struct Fp64LoweringCache {
+    priv entries: Map<Hash128, bool>
+}
+
+pub fn Fp64LoweringCache.new() -> Fp64LoweringCache {
+    Fp64LoweringCache { entries: Map.new() }
+}
+
+pub fn Fp64LoweringCache.len(c: Fp64LoweringCache) -> u64 {
+    c.entries.len()
+}
+
+pub fn Fp64LoweringCache.is_empty(c: Fp64LoweringCache) -> bool {
+    c.entries.is_empty()
+}
+
+pub fn Fp64LoweringCache.clear(mut c: Fp64LoweringCache) {
+    c.entries = Map.new()
+}
+
+pub fn Fp64LoweringCache.get(c: Fp64LoweringCache, key: Hash128) -> Option<bool> {
+    c.entries.get_cloned(key)
+}
+
+pub fn Fp64LoweringCache.insert(mut c: Fp64LoweringCache, key: Hash128, value: bool) {
+    c.entries.insert(key, value)
+}
+
+/// Cached variant of `needs_fp64_lowering` keyed by `dxil_hash = hash128(dxil_container)`.
+pub fn needs_fp64_lowering_for_hash(
+    mut cache: Fp64LoweringCache,
+    dxil_hash: Hash128,
+    dxil_container: [u8],
+) -> bool {
+    if cache.get(dxil_hash) is .Some(cached) {
+        return cached
+    }
+    let val = compute_needs_fp64_lowering(dxil_container)
+    cache.insert(dxil_hash, val)
+    val
+}
+
+/// Convenience wrapper hashing `dxil_container` with `hash128` before consulting `cache`.
+pub fn needs_fp64_lowering_cached(mut cache: Fp64LoweringCache, dxil_container: [u8]) -> bool {
+    needs_fp64_lowering_for_hash(mut cache, hash128(dxil_container), dxil_container)
+}
+
+/// Return `true` when `dxil_container` is eligible for FP64-to-FP32 lowering (or is SM4/SM5
+/// bytecode with `SFI0_DOUBLES_MASK` set). Returns `false` for malformed containers.
+pub fn needs_fp64_lowering(dxil_container: [u8]) -> bool {
+    compute_needs_fp64_lowering(dxil_container)
+}
+
+priv fn compute_needs_fp64_lowering(dxil_container: [u8]) -> bool {
+    let .Ok(container) = try dxbc_core.Container.parse(dxil_container) else {
+        return false
+    }
+    if container.is_sm4_bytecode() {
+        return (container.feature_flags() & SFI0_DOUBLES_MASK) != 0
+    }
+    let .Some(dxil_part) = container.part(dxbc_core.FOURCC_DXIL) else {
+        return false
+    }
+    let .Ok(bc) = try dxil_part_bitcode(dxil_part) else {
+        return false
+    }
+    if !bitcode_has_double_type(bc) {
+        return false
+    }
+    let sm69 = (try lower_sm69_bitcode(bc)).ok() ?? .None
+    if sm69 is .Some(ref_bc) {
+        let .Ok(res) = try lower_fp64_bitcode(ref_bc) else { return false }
+        res.is_some()
+    } else {
+        let .Ok(res) = try lower_fp64_bitcode(bc) else { return false }
+        res.is_some()
+    }
+}
+
+/// Parse a DXBC container and return the defined function names inside its `DXIL` part.
+pub fn container_defined_functions(dxil_container: [u8]) -> Vec<str> fails { BitcodeError } {
+    let container = try {
+        dxbc_core.Container.parse(dxil_container)?
+    } catch {
+        e => fail .Dxbc(e)
+    }
+    let .Some(dxil_part) = container.part(dxbc_core.FOURCC_DXIL) else {
+        fail .Dxbc(.MissingPart(dxbc_core.FOURCC_DXIL.to_u32_le()))
+    }
+    let bc = dxil_part_bitcode(dxil_part)?
+    defined_functions(bc)?
+}
+
+/// Parse a DXBC container and return the `!dx.entryPoints` names inside its `DXIL` part.
+pub fn container_entry_points(dxil_container: [u8]) -> Option<Vec<str>> fails { BitcodeError } {
+    let container = try {
+        dxbc_core.Container.parse(dxil_container)?
+    } catch {
+        e => fail .Dxbc(e)
+    }
+    let .Some(dxil_part) = container.part(dxbc_core.FOURCC_DXIL) else {
+        fail .Dxbc(.MissingPart(dxbc_core.FOURCC_DXIL.to_u32_le()))
+    }
+    let bc = dxil_part_bitcode(dxil_part)?
+    entry_points(bc)?
+}
+
+/// If `dxil_container` is a DXBC container whose `DXIL` part uses unsupported SM 6.9 `dx.op.*`
+/// intrinsics or pure in-register FP64 (`double`) SSA operations, return a re-checksummed DXBC
+/// container with those lowered (and `SFI0_DOUBLES_MASK` cleared when FP64 lowering ran).
+/// Returns `.None` when no `DXIL` part is present or no lowering is needed.
+pub fn lower_dxil_container(dxil_container: [u8]) -> Option<Vec<u8>> fails { BitcodeError } {
+    let container = try {
+        dxbc_core.Container.parse(dxil_container)?
+    } catch {
+        e => fail .Dxbc(e)
+    }
+    let .Some(dxil_part) = container.part(dxbc_core.FOURCC_DXIL) else {
+        return .None
+    }
+    let bc = dxil_part_bitcode(dxil_part)?
+    let sm69 = lower_sm69_bitcode(bc)?
+    let fp64: Option<Vec<u8>> = if sm69 is .Some(ref_bc) {
+        lower_fp64_bitcode(ref_bc)?
+    } else {
+        lower_fp64_bitcode(bc)?
+    }
+    let fp64_lowered = fp64.is_some()
+    let new_bc: Vec<u8> = if fp64 is .Some(fb) {
+        move fb
+    } else if sm69 is .Some(sb) {
+        move sb
+    } else {
+        return .None
+    }
+    while (new_bc.len() & 3) != 0 {
+        new_bc.push(0u8)
+    }
+    if dxil_part.len() < 24 {
+        return .None
+    }
+    let total_part_len = add_u64(24, new_bc.len())?
+    if total_part_len > std.u32.MAX.to_u64() {
+        fail .OutputTooLarge
+    }
+    let new_dxil_part = Vec.with_capacity<u8>(total_part_len)
+    new_dxil_part.push_bytes(dxil_part[0..4]) // program version
+    new_dxil_part.push_u32_le((total_part_len / 4).to_u32())
+    new_dxil_part.push_bytes(dxbc_core.FOURCC_DXIL.as_bytes())
+    new_dxil_part.push_bytes(dxil_part[12..16]) // dxil version
+    new_dxil_part.push_u32_le(16u32) // bitcode offset from magic
+    new_dxil_part.push_u32_le(new_bc.len().to_u32())
+    new_dxil_part.push_bytes(new_bc)
+
+    let has_new_sfi0 = false
+    let new_sfi0: Vec<u8> = []
+    if fp64_lowered {
+        if container.part(dxbc_core.FOURCC_SFI0) is .Some(sfi0) && sfi0.len() >= 8 {
+            new_sfi0.push_bytes(sfi0)
+            let flags = std.bytes.load_u64_le(sfi0, 0) & (~SFI0_DOUBLES_MASK)
+            new_sfi0.put_u64_le(0, flags)
+            has_new_sfi0 = true
+        }
+    }
+
+    let parts = Vec.with_capacity<dxbc_core.PartSlice>(container.parts.len())
+    for entry in container.parts {
+        if entry.fourcc == dxbc_core.FOURCC_DXIL {
+            parts.push(dxbc_core.PartSlice {
+                fourcc: entry.fourcc
+                data: new_dxil_part[..]
+            })
+        } else if entry.fourcc == dxbc_core.FOURCC_SFI0 && has_new_sfi0 {
+            parts.push(dxbc_core.PartSlice {
+                fourcc: entry.fourcc
+                data: new_sfi0[..]
+            })
+        } else {
+            parts.push(dxbc_core.PartSlice {
+                fourcc: entry.fourcc
+                data: container.part_data(entry)
+            })
+        }
+    }
+    let rebuilt = try {
+        dxbc_core.build_container(parts)?
+    } catch {
+        e => fail .Dxbc(e)
+    }
+    .Some(rebuilt)
+}

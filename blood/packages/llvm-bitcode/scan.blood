@@ -1,0 +1,243 @@
+namespace llvm_bitcode
+
+priv fn read_module_entry_points(mut r: Reader) -> Option<Vec<str>> fails { BitcodeError } {
+    let hdr = r.block_header()?
+    let abbrevs = clone_abbrevs_for(r.blockinfo, MODULE_BLOCK)
+    let next_md_id: u64 = 0
+    let md_strings: Map<u64, str> = Map.new()
+    let md_nodes: Map<u64, Vec<u64>> = Map.new()
+    let named_nodes: Map<str, Vec<u64>> = Map.new()
+    loop {
+        match r.next(hdr.abbrev_width, mut abbrevs)? {
+            .End => {
+                if r.b.pos > hdr.end_bit { fail .TruncatedBlock }
+                break
+            }
+            .Block(id) if id == BLOCKINFO => {
+                r.blockinfo_block()?
+                abbrevs = clone_abbrevs_for(r.blockinfo, MODULE_BLOCK)
+            }
+            .Block(id) if id == METADATA_BLOCK => {
+                r.metadata_block(
+                    mut next_md_id,
+                    mut md_strings,
+                    mut md_nodes,
+                    mut named_nodes,
+                )?
+            }
+            .Block(_) => {
+                let sub = r.block_header()?
+                if sub.end_bit > hdr.end_bit { fail .TruncatedBlock }
+                r.b.pos = sub.end_bit
+            }
+            .Record(_, _) => {
+                if r.b.pos > hdr.end_bit { fail .TruncatedBlock }
+            }
+        }
+    }
+    let .Some(ep_ids) = named_nodes.get_cloned_str("dx.entryPoints") else {
+        return .None
+    }
+    let out: Vec<str> = []
+    for ep_id in ep_ids {
+        let .Some(tuple) = md_nodes.get_view(ep_id) else {
+            continue
+        }
+        // DXIL !dx.entryPoints tuple: !{fn_or_null, !"EntryName", !sigs, !resources, !props}
+        // METADATA_NODE operands are 1-based (0 = null, k = md[k - 1]).
+        if tuple.len() > 1 {
+            let name_ref = tuple[1]
+            if name_ref > 0 {
+                if md_strings.get_cloned(name_ref - 1) is .Some(name) && !name.is_empty() {
+                    out.push(move name)
+                }
+            }
+        }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn read_module_defined_functions(mut r: Reader) -> Vec<str> fails { BitcodeError } {
+    let hdr = r.block_header()?
+    let abbrevs = clone_abbrevs_for(r.blockinfo, MODULE_BLOCK)
+    let next_value: u64 = 0
+    let defined: Vec<u64> = []
+    let names: Map<u64, str> = Map.new()
+    loop {
+        match r.next(hdr.abbrev_width, mut abbrevs)? {
+            .End => {
+                if r.b.pos > hdr.end_bit { fail .TruncatedBlock }
+                break
+            }
+            .Block(id) if id == BLOCKINFO => {
+                r.blockinfo_block()?
+                abbrevs = clone_abbrevs_for(r.blockinfo, MODULE_BLOCK)
+            }
+            .Block(id) if id == VALUE_SYMTAB_BLOCK => {
+                r.value_symtab(mut names)?
+            }
+            .Block(_) => {
+                let sub = r.block_header()?
+                if sub.end_bit > hdr.end_bit { fail .TruncatedBlock }
+                r.b.pos = sub.end_bit
+            }
+            .Record(code, ops) => {
+                if r.b.pos > hdr.end_bit { fail .TruncatedBlock }
+                if code == MODULE_CODE_GLOBALVAR
+                    || code == MODULE_CODE_ALIAS
+                    || code == MODULE_CODE_ALIAS_OLD
+                {
+                    next_value = add_u64(next_value, 1)?
+                } else if code == MODULE_CODE_FUNCTION {
+                    // [type, callingconv, isproto, linkage, ...]
+                    if op_at(ops, 2) == .Some(0) {
+                        defined.push(next_value)
+                    }
+                    next_value = add_u64(next_value, 1)?
+                }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for id in defined {
+        if names.get_cloned(id) is .Some(name) && !name.starts_with(LOWERED_OP_PREFIX) {
+            out.push(move name)
+        }
+    }
+    out
+}
+
+/// Names of the functions defined (not just declared) in an LLVM 3.7 bitcode module, in
+/// definition order. Excludes synthetic internal helpers prefixed with `LOWERED_OP_PREFIX`
+/// (`"dxil_lower.op."`).
+pub fn defined_functions(bitcode: [u8]) -> Vec<str> fails { BitcodeError } {
+    if !has_bitcode_magic(bitcode) { fail .MissingMagic }
+    let r = Reader.new(bitcode, 32)
+    let top: Vec<Abbrev> = []
+    while !r.b.at_end() {
+        match r.next(2, mut top)? {
+            .Block(id) if id == BLOCKINFO => r.blockinfo_block()?
+            .Block(id) if id == MODULE_BLOCK => return read_module_defined_functions(mut r)?
+            .Block(_) => r.skip_block()?
+            .End => fail .UnexpectedEntry
+            .Record(_, _) => fail .UnexpectedEntry
+        }
+    }
+    fail .MissingModuleBlock
+}
+
+/// Non-empty DXIL entry point names from the LLVM bitcode's `!dx.entryPoints` named metadata.
+/// Returns `.None` if the module is valid bitcode without any non-empty `!dx.entryPoints` entry.
+pub fn entry_points(bitcode: [u8]) -> Option<Vec<str>> fails { BitcodeError } {
+    if !has_bitcode_magic(bitcode) { fail .MissingMagic }
+    let r = Reader.new(bitcode, 32)
+    let top: Vec<Abbrev> = []
+    while !r.b.at_end() {
+        match r.next(2, mut top)? {
+            .Block(id) if id == BLOCKINFO => r.blockinfo_block()?
+            .Block(id) if id == MODULE_BLOCK => return read_module_entry_points(mut r)?
+            .Block(_) => r.skip_block()?
+            .End => fail .UnexpectedEntry
+            .Record(_, _) => fail .UnexpectedEntry
+        }
+    }
+    fail .MissingModuleBlock
+}
+
+/// Extract the raw LLVM bitcode slice inside a `DXIL` part (after program and bitcode headers).
+pub fn dxil_part_bitcode(dxil_part: [u8]) -> [u8] from { dxil_part } fails { BitcodeError } {
+    let magic = try {
+        port_bytes.read_fourcc(dxil_part, 8)?
+    } catch {
+        _ => fail .InvalidDxilHeader
+    }
+    if magic != dxbc_core.FOURCC_DXIL {
+        fail .InvalidDxilHeader
+    }
+    let off = try {
+        port_bytes.read_u32_le(dxil_part, 16)?.to_u64()
+    } catch {
+        _ => fail .InvalidDxilHeader
+    }
+    let size = try {
+        port_bytes.read_u32_le(dxil_part, 20)?.to_u64()
+    } catch {
+        _ => fail .InvalidDxilHeader
+    }
+    let start = add_u64(8, off)?
+    try {
+        port_bytes.read_slice(dxil_part, start, size)?
+    } catch {
+        _ => fail .InvalidDxilHeader
+    }
+}
+
+/// Checked fast scan: returns `true` iff `bitcode` contains at least one `TYPE_CODE_DOUBLE`
+/// record in `TYPE_BLOCK_NEW` (skipping function bodies, constants, and metadata by length).
+priv fn check_has_double_type(bitcode: [u8]) -> bool fails { BitcodeError } {
+    if !has_bitcode_magic(bitcode) { fail .MissingMagic }
+    let r = Reader.new(bitcode, 32)
+    let top: Vec<Abbrev> = []
+    while !r.b.at_end() {
+        match r.next(2, mut top)? {
+            .Block(id) if id == BLOCKINFO => r.blockinfo_block()?
+            .Block(id) if id == MODULE_BLOCK => {
+                let hdr = r.block_header()?
+                let mab = clone_abbrevs_for(r.blockinfo, MODULE_BLOCK)
+                while r.b.pos < hdr.end_bit {
+                    match r.next(hdr.abbrev_width, mut mab)? {
+                        .End => {
+                            if r.b.pos > hdr.end_bit { fail .TruncatedBlock }
+                            return false
+                        }
+                        .Block(sbid) if sbid == BLOCKINFO => {
+                            r.blockinfo_block()?
+                            mab = clone_abbrevs_for(r.blockinfo, MODULE_BLOCK)
+                        }
+                        .Block(sbid) if sbid == TYPE_BLOCK_NEW => {
+                            let thdr = r.block_header()?
+                            if thdr.end_bit > hdr.end_bit { fail .TruncatedBlock }
+                            let tab = clone_abbrevs_for(r.blockinfo, TYPE_BLOCK_NEW)
+                            while r.b.pos < thdr.end_bit {
+                                match r.next(thdr.abbrev_width, mut tab)? {
+                                    .End => break
+                                    .Block(_) => {
+                                        let sub = r.block_header()?
+                                        if sub.end_bit > thdr.end_bit { fail .TruncatedBlock }
+                                        r.b.pos = sub.end_bit
+                                    }
+                                    .Record(code, _) => {
+                                        if r.b.pos > thdr.end_bit { fail .TruncatedBlock }
+                                        if code == TYPE_CODE_DOUBLE {
+                                            return true
+                                        }
+                                    }
+                                }
+                            }
+                            return false
+                        }
+                        .Block(_) => {
+                            let sub = r.block_header()?
+                            if sub.end_bit > hdr.end_bit { fail .TruncatedBlock }
+                            r.b.pos = sub.end_bit
+                        }
+                        .Record(_, _) => {
+                            if r.b.pos > hdr.end_bit { fail .TruncatedBlock }
+                        }
+                    }
+                }
+                return false
+            }
+            .Block(_) => r.skip_block()?
+            .End => fail .UnexpectedEntry
+            .Record(_, _) => fail .UnexpectedEntry
+        }
+    }
+    fail .MissingModuleBlock
+}
+
+/// Fast check: returns `true` iff `bitcode` is valid through its `TYPE_BLOCK_NEW` and contains
+/// at least one `TYPE_CODE_DOUBLE` record (skips function bodies, constants, and metadata in O(1)).
+pub fn bitcode_has_double_type(bitcode: [u8]) -> bool {
+    (try check_has_double_type(bitcode)).unwrap_or(false)
+}
