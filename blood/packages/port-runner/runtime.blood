@@ -519,6 +519,8 @@ priv struct SharedMeta {
     verbose: bool
     fail_on_unimpl_op: bool
     jit_enabled: bool
+    aot_enabled: bool
+    aot_only: bool
     windowed: bool
     live_audio: bool
     trace_gpu: bool
@@ -603,6 +605,8 @@ priv linear struct RunnerHandle {
     com: std.sync.Shared<std.sync.Mutex<Option<win32_com_shell.ComShellState>>>
     ext: ExtStates
     jit_engines: std.sync.Shared<std.sync.Mutex<Map<u64, RunnerJitSlot>>>
+    aot_table: x86_jit_exec.AotCodeTable
+    aot_rt: std.sync.Shared<std.sync.Mutex<AotRuntime>>
     mapper: std.sync.Shared<std.sync.Mutex<Option<port_mapper.ImageMapper>>>
     meta: std.sync.Shared<std.sync.Mutex<SharedMeta>>
     spawn_tx: std.sync.Sink<SpawnMsg>
@@ -621,6 +625,8 @@ priv fn RunnerHandle.share(h: RunnerHandle) -> RunnerHandle {
         com: std.sync.Shared.share(h.com)
         ext: share_ext_states(h.ext)
         jit_engines: std.sync.Shared.share(h.jit_engines)
+        aot_table: h.aot_table.share()
+        aot_rt: std.sync.Shared.share(h.aot_rt)
         mapper: std.sync.Shared.share(h.mapper)
         meta: std.sync.Shared.share(h.meta)
         spawn_tx: std.sync.Sink.share(h.spawn_tx)
@@ -628,9 +634,11 @@ priv fn RunnerHandle.share(h: RunnerHandle) -> RunnerHandle {
 }
 
 priv fn RunnerHandle.close(move h: RunnerHandle) {
-    let RunnerHandle { nt, k32, crt, crt_files, winmm, uga, ws2, reg_state, com, ext, jit_engines, mapper, meta, spawn_tx } = h
+    let RunnerHandle { nt, k32, crt, crt_files, winmm, uga, ws2, reg_state, com, ext, jit_engines, aot_table, aot_rt, mapper, meta, spawn_tx } = h
     std.sync.Sink.release(move spawn_tx)
     std.sync.Shared.release_mutex(move jit_engines)
+    aot_table.destroy()
+    std.sync.Shared.release_mutex(move aot_rt)
     std.sync.Shared.release_mutex(move ws2)
     close_ext_states(move ext)
     std.sync.Shared.release_mutex(move com)
@@ -715,7 +723,9 @@ priv fn destroy_runner_state(
             st.destroy()
         }
     }
-    // 4. ImageMapper (guest PEs, builtin PEs, PEB/TEB).
+    // 4. Release precompiled AOT arenas (after workers exit and table is cleared).
+    destroy_runner_aot(h)
+    // 5. ImageMapper (guest PEs, builtin PEs, PEB/TEB).
     std.sync.Shared.with_mutex(h.mapper) { mut slot =>
         if std.mem.take(mut slot) is .Some(m) {
             let _ = (try m.unload_all()).is_ok()
@@ -1705,6 +1715,9 @@ priv layer RunnerLoaderHooks(
             .Some(hp) => read_regular_dll_bounded(hp)
             .None => read_guest_dll_bytes(dirs.view_of(), base_name)
         }
+        let prev_mod_count: u64 = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+            if slot is .Some(m) { m.modules().len() } else { 0u64 }
+        }
         let load_res: Result<(u64, u32, str, str, bool), str> = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
             let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
             let res: Result<(u64, u32, str, str, bool), str> = match bytes_opt {
@@ -1751,6 +1764,8 @@ priv layer RunnerLoaderHooks(
         log_verbose(verbose || trace_gpu, "load_dll($base_name) -> ${win32_abi_core.format_hex_u64(info.0)} (builtin=${info.4})")
         sync_mapper_artifacts(h)
         if !info.4 {
+            let empty_exe: [u8] = []
+            load_aot_for_runner_modules(h, .None, empty_exe, prev_mod_count, verbose, false)
             attach_tls_to_all_live_threads(h)
             // Run `DllMain(DLL_PROCESS_ATTACH)` for the newly loaded guest DLL after
             // verifying recursion depth and live `active_rsp` against stack bounds.
@@ -4371,7 +4386,7 @@ priv fn run_guest_call(
     let pkt_addr = page.0 + BP_OFF_PKT
     let args_addr = page.0 + BP_OFF_STACK_ARGS
     let x87_addr = page.0 + BP_OFF_X87
-    let jit_enabled = std.sync.Shared.with_mutex(h.meta) { mut m => m.jit_enabled }
+    let jit_enabled = std.sync.Shared.with_mutex(h.meta) { mut m => m.jit_enabled || m.aot_only }
 
     // Execute Win64 call-frame writes inside `with_fault_trap` so a `PROT_NONE`
     // or unmapped page at `RSP` (even inside `[stack_limit, stack_base]`) cannot
@@ -4648,6 +4663,8 @@ priv fn make_empty_meta(
         verbose
         fail_on_unimpl_op
         jit_enabled
+        aot_enabled: false
+        aot_only: false
         windowed
         live_audio: false
         trace_gpu: false
@@ -4713,6 +4730,8 @@ priv fn run_main_guest_body(
     handle: RunnerHandle,
     crt_heap: win32_crt.CrtHeap,
     jit_enabled: bool,
+    aot_only: bool,
+    aot_enabled: bool,
     teb_va: u64,
     stack_base: u64,
     entry_va: u64,
@@ -4729,8 +4748,18 @@ priv fn run_main_guest_body(
         RunnerComRegistry(handle.share()),
         RunnerChainHooks(handle.share()),
     } {
-        if jit_enabled {
-            let jit_state = x86_jit_exec.JitExecState.new_tuned(32u32, 16384u32)
+        if jit_enabled || aot_only {
+            let jit_state = if aot_only {
+                x86_jit_exec.JitExecState.new_tuned(0u32, 0u32)
+            } else {
+                x86_jit_exec.JitExecState.new_tuned(32u32, 16384u32)
+            }
+            if aot_only {
+                jit_state.set_aot_only(true)
+            }
+            if aot_enabled {
+                jit_state.set_aot_table(handle.aot_table.share())
+            }
             let jit_obs = jit_state.share()
             defer jit_obs.destroy()
             provide { x86_jit_exec.JitRunnerLive(move jit_state) } {
@@ -4743,7 +4772,8 @@ priv fn run_main_guest_body(
                             let jt = jit_obs.totals()
                             let jc = jit_obs.cache_stats()
                             let je = jit_obs.ext_stats()
-                            emit_stderr_line("jit stats: jit_insns=${jt.jit_insns} interp_insns=${jt.interp_insns} blocks=${jt.blocks_entered} bailouts=${jt.bailouts} cached=${jc.entries} hits=${jc.hits} misses=${jc.misses} links=${jc.links_patched} ext=${je.ext_blocks_compiled} ic_upd=${je.ic_updates} ic_miss=${je.ic_misses}")
+                            let ah = jit_obs.aot_hits()
+                            emit_stderr_line("jit stats: jit_insns=${jt.jit_insns} interp_insns=${jt.interp_insns} blocks=${jt.blocks_entered} bailouts=${jt.bailouts} cached=${jc.entries} hits=${jc.hits} aot_hits=$ah misses=${jc.misses} links=${jc.links_patched} ext=${je.ext_blocks_compiled} ic_upd=${je.ic_updates} ic_miss=${je.ic_misses}")
                         }
                         run_res
                     }
@@ -4806,15 +4836,43 @@ pub fn run_config(
     env: RunnerEnv,
 ) -> RunOutput needs { RunnerHostServices, std.tasks.Tasks } {
     let verbose = cfg.verbose
+    let in_bundle = env.bundle_contents.is_some()
     let fail_on_unimpl = cfg.fail_on_unimpl_op ?? (env.fail_on_unimpl_op ?? true)
-    let jit_enabled = cfg.jit ?? (env.jit ?? false)
+    let aot_only = cfg.aot_only ?? (env.aot_only ?? false)
+    let jit_enabled = cfg.jit ?? (env.jit ?? (if in_bundle { !aot_only } else { false }))
+    let aot_enabled = cfg.aot ?? (env.aot ?? (jit_enabled || aot_only || in_bundle))
+    let offline_aot_mode = cfg.prewarm_aot || cfg.emit_static_o.is_some()
+    let static_platform = match parse_static_platform(cfg.static_platform) {
+        .Ok(p) => p
+        .Err(msg) => {
+            emit_stderr_line("error: $msg")
+            return RunOutput.with_code(EXIT_USAGE, "invalid --static-platform")
+        }
+    }
+    let eff_aot_dir = resolve_effective_aot_dir(cfg.aot_dir, env)
+    let eff_aot_fb: Option<str> = match env.aot_fallback_dir {
+        .Some(d) => .Some(d.clone())
+        .None => match env.bundle_contents {
+            .Some(bc) => .Some(std.path.join(bc, "Resources/AotCache"))
+            .None => .None
+        }
+    }
     let report_json_path: Option<str> = match cfg.report_json {
         .Some(p) => .Some(p.clone())
         .None => env.report_json.clone()
     }
     let manifest_path: Option<str> = match cfg.manifest_path {
         .Some(p) => .Some(p.clone())
-        .None => env.manifest.clone()
+        .None => match env.manifest {
+            .Some(p) => .Some(p.clone())
+            .None => match env.bundle_contents {
+                .Some(bc) => {
+                    let cand = std.path.join(bc, "Resources/game.toml")
+                    if (std.sys.Fs.exists(cand) ?? false) { .Some(move cand) } else { .None }
+                }
+                .None => .None
+            }
+        }
     }
     let target_opt: Option<port_mapper.TargetConfig> = match manifest_path {
         .Some(mp) => {
@@ -4832,7 +4890,16 @@ pub fn run_config(
     // Resolve PE path, game dir, and exe basename.
     let explicit_game_dir: Option<str> = match cfg.game_dir {
         .Some(d) => .Some(d.clone())
-        .None => env.game_dir.clone()
+        .None => match env.game_dir {
+            .Some(d) => .Some(d.clone())
+            .None => match env.bundle_contents {
+                .Some(bc) => {
+                    let cand = std.path.join(bc, "Resources/Game")
+                    if (std.sys.Fs.exists(cand) ?? false) { .Some(move cand) } else { .None }
+                }
+                .None => .None
+            }
+        }
     }
     let pe_path: str = match cfg.pe_path {
         .Some(p) => p.clone()
@@ -4862,12 +4929,35 @@ pub fn run_config(
     }
     let game_dir = explicit_game_dir ?? exe_dir.clone()
     let drive_c = resolve_drive_c(cfg.drive_c, env, exe_dir)
-    if !(std.sys.Fs.exists(drive_c) ?? false) {
-        let _ = (try std.sys.Fs.make_dir_all(drive_c)).is_ok()
+    // Keep the signed `.app/Contents` directory strictly read-only at runtime.
+    if env.bundle_contents is .Some(bc) {
+        if !offline_aot_mode && is_path_same_or_inside(bc, drive_c) {
+            emit_stderr_line("error: writable drive_c path '$drive_c' must not lie inside bundle '$bc'")
+            return RunOutput.with_code(EXIT_ERROR, "bundle read-only violation")
+        }
+        if !offline_aot_mode {
+            if env.pso_cache_root is .Some(pr) && is_path_same_or_inside(bc, pr) {
+                emit_stderr_line("error: writable shader/PSO cache path '$pr' must not lie inside bundle '$bc'")
+                return RunOutput.with_code(EXIT_ERROR, "bundle read-only violation")
+            }
+        }
+        if eff_aot_dir is .Some(ad) && is_path_same_or_inside(bc, ad) {
+            emit_stderr_line("error: writable AOT cache path '$ad' must not lie inside bundle '$bc'")
+            return RunOutput.with_code(EXIT_ERROR, "bundle read-only violation")
+        }
+        if cfg.emit_static_o is .Some(od) && is_path_same_or_inside(bc, od) {
+            emit_stderr_line("error: --emit-static-o path '$od' must not lie inside bundle '$bc'")
+            return RunOutput.with_code(EXIT_ERROR, "bundle read-only violation")
+        }
     }
-    let temp_host = std.path.join(drive_c, "Temp")
-    if !(std.sys.Fs.exists(temp_host) ?? false) {
-        let _ = (try std.sys.Fs.make_dir_all(temp_host)).is_ok()
+    if !offline_aot_mode {
+        if !(std.sys.Fs.exists(drive_c) ?? false) {
+            let _ = (try std.sys.Fs.make_dir_all(drive_c)).is_ok()
+        }
+        let temp_host = std.path.join(drive_c, "Temp")
+        if !(std.sys.Fs.exists(temp_host) ?? false) {
+            let _ = (try std.sys.Fs.make_dir_all(temp_host)).is_ok()
+        }
     }
 
     let pe_bytes = match (try std.sys.Fs.read(pe_path)) {
@@ -4925,8 +5015,8 @@ pub fn run_config(
         }
     }
     let windowed = cfg.windowed ?? match env.headless {
-        .Some(false) => true
-        _ => false
+        .Some(b) => !b
+        .None => in_bundle
     }
     let live_audio = env.audio ?? windowed
     if windowed {
@@ -5073,6 +5163,40 @@ pub fn run_config(
         }
     }
 
+    let exe_name_lower = port_manifest.to_ascii_lower(exe_name)
+    if cfg.prewarm_aot {
+        let .Some(out_aot_dir) = eff_aot_dir else {
+            let _ = (try mapper.unload_all()).is_ok()
+            emit_stderr_line("error: --prewarm-aot requires --aot-dir, PORT_AOT_DIR, or HOME")
+            return RunOutput.with_code(EXIT_USAGE, "missing aot-dir")
+        }
+        let (code, reason) = prewarm_mapped_modules(
+            mapper,
+            exe_name_lower,
+            pe_bytes.view_of(),
+            search_dirs.view_of(),
+            out_aot_dir,
+            cfg.aot_max_blocks,
+            verbose,
+        )
+        let _ = (try mapper.unload_all()).is_ok()
+        return RunOutput.with_code(code, reason)
+    }
+    if cfg.emit_static_o is .Some(out_obj_dir) {
+        let (code, reason) = emit_static_o_mapped_modules(
+            mapper,
+            exe_name_lower,
+            pe_bytes.view_of(),
+            search_dirs.view_of(),
+            out_obj_dir,
+            static_platform,
+            cfg.aot_max_blocks,
+            verbose,
+        )
+        let _ = (try mapper.unload_all()).is_ok()
+        return RunOutput.with_code(code, reason)
+    }
+
     let teb_va = mapper.teb_va()
     let exe_base = mapper.modules()[exe_idx].base
     let entry_opt = mapper.exe_entry_va()
@@ -5163,6 +5287,8 @@ pub fn run_config(
         windowed,
         limits,
     )
+    meta.aot_enabled = aot_enabled
+    meta.aot_only = aot_only
     meta.live_audio = live_audio
     meta.trace_gpu = env.trace_gpu ?? false
     meta.pso_cache_root = env.pso_cache_root.clone()
@@ -5170,6 +5296,13 @@ pub fn run_config(
         .Some(t) => t.manifest.v8_jitless ?? false
         .None => false
     }
+    let aot_rt_init = new_aot_runtime(
+        aot_enabled,
+        aot_only,
+        eff_aot_dir,
+        eff_aot_fb,
+        env.bundle_contents,
+    )
     let spawn_ch: std.sync.Channel<SpawnMsg> = std.sync.Channel.new(0u64)
     let spawn_tx = spawn_ch.sink()
     let handle = RunnerHandle {
@@ -5184,6 +5317,8 @@ pub fn run_config(
         com: std.sync.Shared.new_mutex(.Some(move com_state))
         ext: new_ext_states(std.mem.take(mut msvcp_opt))
         jit_engines: std.sync.Shared.new_mutex(Map.new())
+        aot_table: x86_jit_exec.AotCodeTable.new()
+        aot_rt: std.sync.Shared.new_mutex(move aot_rt_init)
         mapper: std.sync.Shared.new_mutex(.Some(move mapper))
         meta: std.sync.Shared.new_mutex(move meta)
         spawn_tx: move spawn_tx
@@ -5242,6 +5377,10 @@ pub fn run_config(
         }
     }
 
+    if aot_enabled {
+        load_aot_for_runner_modules(handle, .Some(exe_name_lower), pe_bytes.view_of(), 0u64, verbose || (env.trace_gpu ?? false), true)
+    }
+
     let final_code: u8 = EXIT_OK
     let final_reason: str = "ok"
 
@@ -5286,7 +5425,7 @@ pub fn run_config(
                         win32_rt_base.tls_set_teb(g_prev_teb)
                         win32_rt_base.tls_set_last_error(g_prev_err)
                     }
-                    run_main_guest_body(gh, gch, jit_enabled, teb_va, stack_base, entry_va, verbose)
+                    run_main_guest_body(gh, gch, jit_enabled, aot_only, aot_enabled, teb_va, stack_base, entry_va, verbose)
                 }
                 let pending_msgs: Vec<(u64, u32, u64, u64)> = []
                 loop {
@@ -5300,7 +5439,7 @@ pub fn run_config(
                 std.sync.Shared.with_mutex(handle.meta) { mut m => m.win_pump_active = false }
                 std.tasks.Task.join_ok(move guest_task)
             } else {
-                run_main_guest_body(handle, shared_crt_heap, jit_enabled, teb_va, stack_base, entry_va, verbose)
+                run_main_guest_body(handle, shared_crt_heap, jit_enabled, aot_only, aot_enabled, teb_va, stack_base, entry_va, verbose)
             }
             mark_process_exiting(handle)
             wake_fence_watcher(handle)

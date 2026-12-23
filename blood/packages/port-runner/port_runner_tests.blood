@@ -1198,3 +1198,90 @@ test "synthetic PE32+ XMM0 dispatch (sqrt and VarI4FromR8) works in interp and -
         assert out_env_jit.host_calls >= 3u64
     }
 }
+
+test "cli parses aot flags, ignores -psn_, and enforces bundle read-only containment" {
+    let parsed = parse_args([
+        "-psn_0_123456",
+        "--prewarm-aot",
+        "--emit-static-o", "/tmp/out-obj",
+        "--static-platform", "macos",
+        "--aot-dir", "/tmp/aot",
+        "--aot-max-blocks", "0",
+        "--aot-only",
+        "--no-aot",
+        "--aot",
+        "--pe", "app.exe",
+    ])?
+    let .Run(cfg) = parsed else {
+        assert false
+        return
+    }
+    assert cfg.prewarm_aot
+    assert cfg.emit_static_o == .Some("/tmp/out-obj")
+    assert cfg.static_platform == .Some("macos")
+    assert cfg.aot_dir == .Some("/tmp/aot")
+    assert cfg.aot_max_blocks == .Some(0u64)
+    assert cfg.aot_only == .Some(true)
+    assert cfg.aot == .Some(true)
+    assert cfg.pe_path == .Some("app.exe")
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-bundle-ro-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let contents = std.path.join(tmp.path(), "Demo.app/Contents")
+        std.sys.Fs.make_dir_all(std.path.join(contents, "Resources"))?
+        assert is_path_same_or_inside(contents, contents)
+        assert is_path_same_or_inside(contents, std.path.join(contents, "Resources/AotCache"))
+        assert !is_path_same_or_inside(contents, std.path.join(tmp.path(), "Container/drive_c"))
+    }
+}
+
+test "prewarm-aot and aot-only round-trip on synthetic PE" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_eh.EhCallbackSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        RunnerSyms,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-aot-rt-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        // `mov ecx, 42; call [ExitProcess]`
+        let code: Vec<u8> = [
+            0xB9u8, 42u8, 0u8, 0u8, 0u8,
+            0xFFu8, 0x15u8,
+        ]
+        push_u32_le(mut code, TEST_IAT_RVA - 0x100Bu32)
+        code.push(0xCCu8)
+        let k32_syms: Vec<str> = ["ExitProcess"]
+        let (pe_bytes, _) = build_synthetic_pe(code.view_of(), [("kernel32.dll", move k32_syms)], [])
+        let pe_path = std.path.join(tmp.path(), "demo.exe")
+        let drive_c = std.path.join(tmp.path(), "drive_c")
+        let aot_dir = std.path.join(tmp.path(), "aot")
+        std.sys.Fs.write(pe_path, pe_bytes)?
+
+        let pre = run_args(["--pe", pe_path.clone(), "--prewarm-aot", "--aot-dir", aot_dir.clone()], RunnerEnv {})
+        assert pre.exit_code == 0u8
+        assert pre.stderr.contains("[aot] prewarmed demo.exe")
+        assert !std.sys.Fs.exists(drive_c)?
+
+        let run = run_args(
+            ["--pe", pe_path, "--drive-c", drive_c, "--aot-only", "-v"],
+            RunnerEnv { aot_fallback_dir: .Some(aot_dir) },
+        )
+        assert run.exit_code == 42u8
+        assert run.stderr.contains("[aot] loaded modules=1 (static=0 disk=1)")
+        assert run.stderr.contains("cached=0")
+        assert run.stderr.contains("aot_hits=1")
+    }
+}

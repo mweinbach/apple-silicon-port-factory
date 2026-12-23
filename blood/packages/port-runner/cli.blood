@@ -23,6 +23,13 @@ pub struct RunnerConfig {
     pub timeout_secs: Option<u64> = .None
     pub fail_on_unimpl_op: Option<bool> = .None
     pub jit: Option<bool> = .None
+    pub aot: Option<bool> = .None
+    pub aot_only: Option<bool> = .None
+    pub prewarm_aot: bool = false
+    pub emit_static_o: Option<str> = .None
+    pub static_platform: Option<str> = .None
+    pub aot_dir: Option<str> = .None
+    pub aot_max_blocks: Option<u64> = .None
     pub windowed: Option<bool> = .None
     pub verbose: bool = false
     pub guest_args: Vec<str> = []
@@ -82,6 +89,14 @@ pub fn format_help() -> str {
           --no-fail-on-unimpl-op  Record unsupported opcodes before stopping
           --jit                   Enable baseline ARM64 block JIT with interp fallback
           --no-jit                Force interpreter-only execution (default)
+          --aot                   Enable precompiled AOT cache loading (default with --jit/.app)
+          --no-aot                Disable precompiled AOT cache loading
+          --aot-only              Run AOT blocks + interp fallback only (no runtime JIT)
+          --prewarm-aot           Offline-compile mapped modules to .aot cache and exit
+          --emit-static-o <dir>   Offline-emit ARM64 Mach-O .aot.o objects to <dir> and exit
+          --static-platform <p>   Target platform for --emit-static-o (macos|ios|ios-sim)
+          --aot-dir <dir>         Primary writable .aot cache directory override
+          --aot-max-blocks <n>    Max compiled blocks per module (0 = 1,000,000)
           --window                Enable AppKit/CAMetalLayer windowing (default headless)
           --headless              Force headless mode (no AppKit calls; default)
           -v, --verbose           Print verbose loader and dispatch diagnostics to stderr
@@ -95,6 +110,10 @@ pub fn format_help() -> str {
           PORT_MOUNTS                     Semicolon/comma-separated <win>=<host> mounts
           PORT_HEADLESS                   0/false to enable AppKit windowing (default 1/headless)
           PORT_JIT                        1/true to enable baseline ARM64 block JIT
+          PORT_AOT                        1/true to enable precompiled AOT cache loading
+          PORT_AOT_ONLY                   1/true to disable runtime JIT (AOT + interp only)
+          PORT_AOT_DIR / AW2_DLL_AOT_DIR  Primary writable .aot cache directory
+          PORT_AOT_FALLBACK_DIR           Read-only fallback .aot cache directory (e.g. .app)
           PORT_FAIL_ON_UNIMPL_OP          1/true to fail on unsupported opcodes
           PORT_REPORT_JSON                Default JSON summary output path
           PORT_BUILTIN_OVERRIDES          Optional DLL routing override list
@@ -127,6 +146,20 @@ priv fn parse_positive_u64(raw: str, flag: str) -> u64 fails { CliError } {
     val
 }
 
+priv fn parse_nonneg_u64(raw: str, flag: str) -> u64 fails { CliError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail CliError { message: "invalid $flag value: empty" }
+    }
+    try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail CliError { message: "invalid $flag value '$raw' (expected non-negative integer)" }
+        }
+    }
+}
+
 /// Parse `args` (`std.os.args()`, without argv[0]) into a `CliAction`.
 pub fn parse_args(args: [str]) -> CliAction fails { CliError } {
     let cfg = RunnerConfig.empty()
@@ -141,6 +174,11 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliError } {
                 j += 1u64
             }
             break
+        }
+        // Ignore legacy macOS Finder / LaunchServices process serial number flags.
+        if tok.starts_with("-psn_") {
+            i += 1u64
+            continue
         }
         match tok {
             "-h" | "--help" => return .Help
@@ -206,6 +244,39 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliError } {
             "--no-jit" => {
                 cfg.jit = .Some(false)
                 i += 1u64
+            }
+            "--aot" => {
+                cfg.aot = .Some(true)
+                i += 1u64
+            }
+            "--no-aot" => {
+                cfg.aot = .Some(false)
+                i += 1u64
+            }
+            "--aot-only" => {
+                cfg.aot_only = .Some(true)
+                i += 1u64
+            }
+            "--prewarm-aot" => {
+                cfg.prewarm_aot = true
+                i += 1u64
+            }
+            "--emit-static-o" => {
+                cfg.emit_static_o = .Some(next_arg(args, i, "--emit-static-o")?)
+                i += 2u64
+            }
+            "--static-platform" => {
+                cfg.static_platform = .Some(next_arg(args, i, "--static-platform")?)
+                i += 2u64
+            }
+            "--aot-dir" => {
+                cfg.aot_dir = .Some(next_arg(args, i, "--aot-dir")?)
+                i += 2u64
+            }
+            "--aot-max-blocks" => {
+                let raw = next_arg(args, i, "--aot-max-blocks")?
+                cfg.aot_max_blocks = .Some(parse_nonneg_u64(raw, "--aot-max-blocks")?)
+                i += 2u64
             }
             "--window" => {
                 cfg.windowed = .Some(true)

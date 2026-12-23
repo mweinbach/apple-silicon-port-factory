@@ -16,6 +16,11 @@ pub struct RunnerEnv {
     pub trace_gpu: Option<bool> = .None
     pub v8_jitless: Option<bool> = .None
     pub jit: Option<bool> = .None
+    pub aot: Option<bool> = .None
+    pub aot_only: Option<bool> = .None
+    pub aot_dir: Option<str> = .None
+    pub aot_fallback_dir: Option<str> = .None
+    pub bundle_contents: Option<str> = .None
     pub fail_on_unimpl_op: Option<bool> = .None
     pub report_json: Option<str> = .None
     pub builtin_overrides: Option<str> = .None
@@ -58,6 +63,19 @@ pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
         .Some(v) => parse_env_bool(v)
         .None => .None
     }
+    let aot: Option<bool> = match read_opt_env("PORT_AOT") {
+        .Some(v) => parse_env_bool(v)
+        .None => .None
+    }
+    let aot_only: Option<bool> = match read_opt_env("PORT_AOT_ONLY") {
+        .Some(v) => parse_env_bool(v)
+        .None => .None
+    }
+    let aot_dir: Option<str> = match read_opt_env("PORT_AOT_DIR") {
+        .Some(v) => .Some(move v)
+        .None => read_opt_env("AW2_DLL_AOT_DIR")
+    }
+    let aot_fallback_dir = read_opt_env("PORT_AOT_FALLBACK_DIR")
     let fail_unimpl: Option<bool> = match read_opt_env("PORT_FAIL_ON_UNIMPL_OP") {
         .Some(v) => parse_env_bool(v)
         .None => .None
@@ -74,11 +92,94 @@ pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
         trace_gpu
         v8_jitless
         jit
+        aot
+        aot_only
+        aot_dir
+        aot_fallback_dir
+        bundle_contents: .None
         fail_on_unimpl_op: fail_unimpl
         report_json: read_opt_env("PORT_REPORT_JSON")
         builtin_overrides: read_opt_env("PORT_BUILTIN_OVERRIDES")
         repo_root: read_opt_env("PORT_REPO_ROOT")
         pso_cache_root: d3d12_pipeline.default_pso_cache_root()
+    }
+}
+
+/// Detect whether the current executable lives inside a macOS `.app` bundle
+/// (`<App>.app/Contents/MacOS/<exec>`) via the OS executable path and return
+/// the canonical `<App>.app/Contents` path when `Resources` or `Info.plist` exists.
+pub fn detect_bundle_contents_from_arg0() -> Option<str> needs { std.sys.Fs, port_guest_mem.GuestMemSys } {
+    let .Some(exe_raw) = port_guest_mem.current_exe_path() else { return .None }
+    if exe_raw.is_empty() { return .None }
+    let resolved = match (try std.sys.Fs.resolve(exe_raw)) {
+        .Ok(r) => r
+        .Err(_) => std.path.normalize(exe_raw)
+    }
+    let .Ok(macos_dir) = try std.path.parent(resolved) else { return .None }
+    if path_basename(macos_dir) != "MacOS" {
+        return .None
+    }
+    let .Ok(contents) = try std.path.parent(macos_dir) else { return .None }
+    if path_basename(contents) != "Contents" {
+        return .None
+    }
+    let plist = std.path.join(contents, "Info.plist")
+    let res_dir = std.path.join(contents, "Resources")
+    let has_plist = (try std.sys.Fs.lstat(plist)) is .Ok(st) && st.kind == .File
+    let has_res = (try std.sys.Fs.lstat(res_dir)) is .Ok(st) && st.kind == .Dir
+    if has_plist || has_res {
+        .Some(contents)
+    } else {
+        .None
+    }
+}
+
+/// Populate container-isolated mutable paths and read-only bundle fallback paths
+/// onto `env` when launched from inside a macOS `.app` bundle.
+pub fn apply_host_bundle_defaults(mut env: RunnerEnv) needs { std.sys.Env, std.sys.Fs, port_guest_mem.GuestMemSys } {
+    let .Some(contents) = detect_bundle_contents_from_arg0() else { return }
+    env.bundle_contents = .Some(contents.clone())
+    let pairs = port_manifest.bundle_paths.runtime_paths(contents, "com.portfactory.standalone")
+    let has_explicit_pso = read_opt_env("PORT_PSO_CACHE").is_some()
+        || read_opt_env("AW2_PSO_CACHE").is_some()
+        || read_opt_env("PORT_SHADER_CACHE").is_some()
+        || read_opt_env("AW2_SHADER_CACHE").is_some()
+    for pair in pairs {
+        let k = pair.0
+        let v = pair.1
+        if k == "TRANSLATOR_HOME" && env.translator_home.is_none() && env.legacy_drive_c.is_none() {
+            env.translator_home = .Some(v.clone())
+        } else if k == "PORT_AOT_DIR" && env.aot_dir.is_none() {
+            env.aot_dir = .Some(v.clone())
+        } else if k == "PORT_AOT_FALLBACK_DIR" && env.aot_fallback_dir.is_none() {
+            env.aot_fallback_dir = .Some(v.clone())
+        } else if k == "PORT_SHADER_CACHE" && !has_explicit_pso {
+            env.pso_cache_root = .Some(v.clone())
+        }
+    }
+    if env.repo_root.is_none() {
+        let res_dir = std.path.join(contents, "Resources")
+        let bundled_fwd = std.path.join(res_dir, win32_rt_base.DEFAULT_VERSIONED_FORWARDS_REL)
+        let bundled_wine = std.path.join(res_dir, win32_rt_base.DEFAULT_WINE_EXPORTS_REL)
+        if (std.sys.Fs.exists(bundled_fwd) ?? false) || (std.sys.Fs.exists(bundled_wine) ?? false) {
+            env.repo_root = .Some(move res_dir)
+        }
+    }
+    // Static-AOT bundles omit `com.apple.security.cs.allow-jit`; default to
+    // zero-MAP_JIT `aot_only` mode unless explicitly overridden.
+    if env.aot_only.is_none() && env.jit.is_none() {
+        let plist_path = std.path.join(contents, "Info.plist")
+        let xml_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(plist_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if xml_opt is .Some(xml) {
+            if factory_bundle.extract_plist_string(xml, factory_bundle.STATIC_AOT_PLIST_KEY) is .Some(_) {
+                env.aot_only = .Some(true)
+            }
+        }
     }
 }
 

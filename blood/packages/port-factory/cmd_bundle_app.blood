@@ -1,0 +1,637 @@
+/// Real macOS `.app` bundle packager for `port-factory` (`bundle-app` and
+/// `steam-convert <source> --format app`).
+///
+/// Stages a self-contained `<App>.app/Contents/{MacOS,Frameworks,Resources/{Game,AotCache,ShaderCache,Licenses}}`
+/// tree using APFS copy-on-write cloning (`cp -cR`, falling back to `cp -R`),
+/// invokes the bundled `port-runner` binary offline in an external scratch
+/// directory to prewarm `.aot` caches (or emit `.aot.o` objects linked via
+/// `xcrun clang -dynamiclib` into signed `Contents/Frameworks/libaot_*.dylib`
+/// when `--static-aot` is set), enforces zero `*.mtl4a` GPU-specific files inside
+/// the bundle, signs inside-out with `codesign`, and runs `factory_bundle.verify_bundle_with_options`.
+namespace port_factory
+
+@derive(Eq, Show)
+priv struct BundleAppArgs {
+    command_name: str
+    source: str
+    out_path: str
+    manifest_path: Option<str>
+    runner_path: Option<str>
+    display_name: Option<str>
+    exe_name: Option<str>
+    bundle_id: Option<str>
+    min_os: str
+    sign_identity: Option<str>
+    no_sign: bool
+    prewarm_aot: bool
+    static_aot: bool
+    aot_max_blocks: Option<u64>
+    symlink_game: bool
+    verify: bool
+    codesign_verify: bool
+    force: bool
+}
+
+priv fn run_tool_status(
+    program: str,
+    args: [str],
+) -> std.sys.Output needs { std.sys.Process } fails { CmdError } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    try { std.sys.Process.run_status(cmd)? } catch {
+        err => fail runtime_error("failed to spawn '$program': ${err.kind}")
+    }
+}
+
+priv fn output_exit_code(out: std.sys.Output) -> i32 {
+    match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 128i32 + number.to_i32()
+        .Unknown => 1i32
+    }
+}
+
+priv fn run_tool_checked(
+    program: str,
+    args: [str],
+    label: str,
+) -> std.sys.Output needs { std.sys.Process } fails { CmdError } {
+    let out = run_tool_status(program, args)?
+    let rc = output_exit_code(out)
+    if rc != 0i32 {
+        let detail = out.stderr.trim()
+        if detail.is_empty() {
+            detail = out.stdout.trim()
+        }
+        if detail.is_empty() {
+            fail runtime_error("$label failed (exit $rc)")
+        }
+        fail runtime_error("$label failed (exit $rc): $detail")
+    }
+    out
+}
+
+priv fn remove_tree_best_effort(path: str) needs { std.sys.Process } {
+    if path.is_empty() || path == "/" || path == "." || path == ".." {
+        return
+    }
+    let _ = (try run_tool_status("/bin/rm", ["-rf", path.clone()])).is_ok()
+}
+
+priv fn make_exec_ident(display_name: str) -> str {
+    let clean = factory_bundle.sanitize_app_name(display_name)
+    let b = std.text.Builder.with_capacity(clean.len())
+    for i in 0u64..clean.len() {
+        let ch = clean.byte(i)
+        if ch < 128u8 && (std.text.is_ascii_alnum(ch) || ch == '-' || ch == '_') {
+            b.push_byte(ch)
+        }
+    }
+    let out = b.finish()
+    if out.is_empty() { "PortRunner" } else { out }
+}
+
+priv fn strip_exe_suffix(name: str) -> str {
+    if port_manifest.to_ascii_lower(name).ends_with(".exe") && name.len() > 4u64 {
+        name[0..(name.len() - 4u64)].clone()
+    } else {
+        name.clone()
+    }
+}
+
+priv fn sanitize_dylib_stem(fname: str) -> str {
+    let stem = if fname.ends_with(".aot.o") && fname.len() > 6u64 {
+        fname[0..(fname.len() - 6u64)].clone()
+    } else {
+        fname.clone()
+    }
+    let b = std.text.Builder.with_capacity(stem.len())
+    for i in 0u64..stem.len() {
+        let ch = stem.byte(i)
+        if ch < 128u8 && (std.text.is_ascii_alnum(ch) || ch == '_' || ch == '-') {
+            b.push_byte(ch)
+        } else {
+            b.push_byte('_')
+        }
+    }
+    let out = b.finish()
+    if out.is_empty() { "mod" } else { out }
+}
+
+priv fn is_auxiliary_exe(lower: str) -> bool {
+    lower.starts_with("unins")
+        || lower.starts_with("crash")
+        || lower.starts_with("vc_redist")
+        || lower.starts_with("vcredist")
+        || lower == "dxsetup.exe"
+        || lower == "ue4prereqsetup_x64.exe"
+        || lower == "ueprereqsetup_x64.exe"
+}
+
+priv fn discover_primary_exe_in_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return .None }
+    let best_name: Option<str> = .None
+    let best_size: u64 = 0u64
+    let fallback_name: Option<str> = .None
+    let names: Vec<str> = []
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    names.sort()
+    for name in names {
+        let lower = port_manifest.to_ascii_lower(name)
+        if !lower.ends_with(".exe") {
+            continue
+        }
+        let full = std.path.join(dir, name)
+        let .Ok(st) = try std.sys.Fs.lstat(full) else { continue }
+        if st.kind != .File {
+            continue
+        }
+        if fallback_name.is_none() {
+            fallback_name = .Some(name.clone())
+        }
+        if is_auxiliary_exe(lower) {
+            continue
+        }
+        if best_name.is_none() || st.len > best_size {
+            best_name = .Some(name.clone())
+            best_size = st.len
+        }
+    }
+    match best_name {
+        .Some(n) => .Some(move n)
+        .None => fallback_name
+    }
+}
+
+priv fn dir_has_v8_or_cohtml(dir: str) -> bool needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return false }
+    for e in entries {
+        let lower = port_manifest.to_ascii_lower(e.name)
+        if lower == "v8.dll" || (lower.starts_with("cohtml") && lower.ends_with(".dll")) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_runner_binary(explicit: Option<str>) -> str needs { std.sys.Fs, port_guest_mem.GuestMemSys } fails { CmdError } {
+    if explicit is .Some(p) {
+        let resolved = resolve_cli_read_path(p)
+        let .Ok(st) = try std.sys.Fs.stat(resolved) else {
+            fail usage_error("bundle-app: --runner '$p' not found")
+        }
+        if st.kind != .File {
+            fail usage_error("bundle-app: --runner '$p' is not a regular file")
+        }
+        return match (try std.sys.Fs.resolve(resolved)) {
+            .Ok(r) => r
+            .Err(_) => resolved
+        }
+    }
+    if port_guest_mem.current_exe_path() is .Some(exe_raw) && !exe_raw.is_empty() {
+        let self_path = match (try std.sys.Fs.resolve(exe_raw)) {
+            .Ok(r) => r
+            .Err(_) => std.path.normalize(exe_raw)
+        }
+        if std.path.parent_view(self_path) is .Some(pv) && !pv.is_empty() {
+            let cand = std.path.join(pv.to_owned(), "port-runner")
+            if (try std.sys.Fs.stat(cand)) is .Ok(st) && st.kind == .File {
+                return cand
+            }
+        }
+    }
+    fail usage_error("bundle-app: could not locate sibling 'port-runner' binary; pass --runner <path>")
+}
+
+priv fn path_is_same_or_under(root: str, cand: str) -> bool {
+    let rn = std.path.normalize(root)
+    let cn = std.path.normalize(cand)
+    while rn.len() > 1u64 && rn.byte(rn.len() - 1u64) == '/' {
+        rn = rn[0..(rn.len() - 1u64)].clone()
+    }
+    while cn.len() > 1u64 && cn.byte(cn.len() - 1u64) == '/' {
+        cn = cn[0..(cn.len() - 1u64)].clone()
+    }
+    cn == rn || cn.starts_with("$rn/")
+}
+
+priv fn find_mtl4a_under(root: str) -> Option<str> needs { std.sys.Fs } {
+    let stack: Vec<str> = [root.clone()]
+    while !stack.is_empty() {
+        let dir = try { stack.pop()? } catch { NotFound { .. } => break }
+        let .Ok(entries) = try std.sys.Fs.list(dir) else { continue }
+        for e in entries {
+            let full = std.path.join(dir, e.name)
+            match factory_doctor.lstat_kind(full) {
+                .Some(.Dir) => stack.push(move full)
+                .Some(.File) => {
+                    if port_manifest.to_ascii_lower(e.name).ends_with(".mtl4a") {
+                        return .Some(full)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    .None
+}
+
+priv fn copy_file_cow(src: str, dst: str, label: str) needs { std.sys.Process } fails { CmdError } {
+    let cow = run_tool_status("/bin/cp", ["-c", src.clone(), dst.clone()])?
+    if output_exit_code(cow) == 0i32 {
+        return
+    }
+    let _ = run_tool_checked("/bin/cp", [src.clone(), dst.clone()], label)?
+}
+
+priv fn copy_dir_cow(src: str, dst: str) -> bool needs { std.sys.Process } fails { CmdError } {
+    let src_dot = "$src/."
+    let cow = run_tool_status("/bin/cp", ["-cR", src_dot.clone(), dst.clone()])?
+    if output_exit_code(cow) == 0i32 {
+        return true
+    }
+    remove_tree_best_effort(dst)
+    let _ = run_tool_checked("/bin/mkdir", ["-p", dst.clone()], "mkdir Game")?
+    let _ = run_tool_checked("/bin/cp", ["-R", src_dot, dst.clone()], "copy game payload")?
+    false
+}
+
+priv fn cmd_bundle_app(
+    opts: GlobalOptions,
+    a: BundleAppArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let cmd_label = a.command_name
+    if a.source.is_empty() || factory_doctor.contains_nul(a.source) {
+        fail usage_error("$cmd_label: invalid source path")
+    }
+    if a.out_path.is_empty() || factory_doctor.contains_nul(a.out_path) || !a.out_path.ends_with(".app") {
+        fail usage_error("$cmd_label: --out must be a non-empty path ending in '.app'")
+    }
+    let out_norm = std.path.normalize(a.out_path)
+    if out_norm == "/" || out_norm == "." || out_norm == ".." {
+        fail usage_error("$cmd_label: unsafe --out path '${a.out_path}'")
+    }
+    for seg in out_norm.split("/") {
+        if seg == ".." {
+            fail usage_error("$cmd_label: --out must not contain '..' segments")
+        }
+    }
+    let src_resolved = resolve_cli_read_path(a.source)
+    let src_st = match (try std.sys.Fs.stat(src_resolved)) {
+        .Ok(st) => st
+        .Err(_) => fail usage_error("$cmd_label: source not found: '${a.source}'")
+    }
+    let src_is_dir = src_st.kind == .Dir
+    if !src_is_dir && src_st.kind != .File {
+        fail usage_error("$cmd_label: source must be a .exe file or game directory: '${a.source}'")
+    }
+    let src_canon = match (try std.sys.Fs.resolve(src_resolved)) {
+        .Ok(r) => r
+        .Err(_) => std.path.normalize(src_resolved)
+    }
+    if src_is_dir && (path_is_same_or_under(src_canon, out_norm) || path_is_same_or_under(out_norm, src_canon)) {
+        fail usage_error("$cmd_label: --out '$out_norm' and source '$src_canon' must not overlap")
+    }
+
+    let runner_bin = resolve_runner_binary(a.runner_path)?
+
+    if (try std.sys.Fs.lstat(out_norm)).is_ok() {
+        if !a.force {
+            fail usage_error("$cmd_label: output bundle already exists: '$out_norm' (remove it or pass --force)")
+        }
+        remove_tree_best_effort(out_norm)
+    }
+
+    // Load or synthesize embedded `game.toml`.
+    let manifest = match a.manifest_path {
+        .Some(mp) => {
+            let rp = resolve_cli_read_path(mp)
+            try { port_manifest.manifest.GameManifest.load_file(rp)? } catch {
+                std.sys.IoError { kind, .. } => fail usage_error("$cmd_label: failed to read manifest '$mp': $kind")
+                std.Malformed { .. } => fail usage_error("$cmd_label: malformed UTF-8 in manifest '$mp'")
+            }
+        }
+        .None => port_manifest.manifest.GameManifest.new()
+    }
+    let exe_rel: str = match a.exe_name {
+        .Some(e) => e.clone()
+        .None => match manifest.exe {
+            .Some(e) if !e.trim().is_empty() => e.trim()
+            _ => if !src_is_dir {
+                base_file_name(src_canon)
+            } else {
+                match discover_primary_exe_in_dir(src_canon) {
+                    .Some(found) => move found
+                    .None => fail usage_error("$cmd_label: no .exe found in '$src_canon'; pass --exe <name> or --manifest <toml>")
+                }
+            }
+        }
+    }
+    let display_name = match a.display_name {
+        .Some(n) => factory_bundle.sanitize_app_name(n)
+        .None => match manifest.name {
+            .Some(n) if !n.trim().is_empty() => factory_bundle.sanitize_app_name(n)
+            _ => factory_bundle.sanitize_app_name(strip_exe_suffix(base_file_name(exe_rel)))
+        }
+    }
+    let exec_ident = make_exec_ident(display_name)
+    let bundle_id = match a.bundle_id {
+        .Some(bid) => {
+            if !factory_bundle.is_valid_bundle_id(bid) {
+                fail usage_error("$cmd_label: invalid --bundle-id '$bid'")
+            }
+            bid.clone()
+        }
+        .None => factory_bundle.build_bundle_identifier(manifest.store, manifest.id, display_name)
+    }
+
+    if manifest.name.is_none() {
+        manifest.name = .Some(display_name.clone())
+    }
+    if manifest.id.is_none() {
+        manifest.id = .Some(port_manifest.to_ascii_lower(exec_ident))
+    }
+    manifest.exe = .Some(exe_rel.clone())
+    manifest.aot_dir = .Some("AotCache")
+    if manifest.v8_jitless.is_none() && src_is_dir && dir_has_v8_or_cohtml(src_canon) {
+        manifest.v8_jitless = .Some(true)
+    }
+
+    // Create bundle skeleton.
+    let contents = std.path.join(out_norm, "Contents")
+    let macos_dir = std.path.join(contents, "MacOS")
+    let fw_dir = std.path.join(contents, "Frameworks")
+    let res_dir = std.path.join(contents, "Resources")
+    let game_dst = std.path.join(res_dir, "Game")
+    let aot_dst = std.path.join(res_dir, "AotCache")
+    let shader_dst = std.path.join(res_dir, "ShaderCache")
+    let lic_dst = std.path.join(res_dir, "Licenses")
+    for d in [macos_dir.clone(), fw_dir.clone(), game_dst.clone(), aot_dst.clone(), shader_dst.clone(), lic_dst.clone()] {
+        try { std.sys.Fs.make_dir_all(d)? } catch {
+            err => fail runtime_error("$cmd_label: mkdir '$d' failed: ${err.kind}")
+        }
+    }
+
+    // Write `PkgInfo` and initial `Info.plist` (before invoking bundled runner).
+    let pkg_path = std.path.join(contents, "PkgInfo")
+    let pkg_bytes: Vec<u8> = []
+    for b in factory_bundle.PKG_INFO_BYTES { pkg_bytes.push(b) }
+    try { std.sys.Fs.write(pkg_path, pkg_bytes)? } catch {
+        err => fail runtime_error("$cmd_label: write PkgInfo failed: ${err.kind}")
+    }
+    let plist_cfg = factory_bundle.InfoPlistConfig {
+        platform: .MacOs
+        display_name: display_name.clone()
+        executable: exec_ident.clone()
+        bundle_id: bundle_id.clone()
+        min_os_version: a.min_os.clone()
+    }
+    let plist_xml = try { factory_bundle.render_info_plist(plist_cfg)? } catch { e => fail map_bundle(e) }
+    let plist_path = std.path.join(contents, "Info.plist")
+    try { std.sys.write_text(plist_path, plist_xml)? } catch {
+        err => fail runtime_error("$cmd_label: write Info.plist failed: ${err.kind}")
+    }
+
+    // Write embedded `Resources/game.toml`.
+    let manifest_dst = std.path.join(res_dir, "game.toml")
+    try { std.sys.write_text(manifest_dst, manifest.to_toml())? } catch {
+        err => fail runtime_error("$cmd_label: write game.toml failed: ${err.kind}")
+    }
+
+    // Bundle Win32 forward/export catalog TSVs when a repo root is discoverable
+    // so launching the `.app` outside the repository (e.g. from Finder or `/`)
+    // loads the full versioned-forward and export tables.
+    if find_repo_root(opts.repo)? is .Some(repo_root) {
+        let fwd_src = std.path.join(repo_root, "blood/data/versioned_forwards.tsv")
+        if port_manifest.is_regular_file(fwd_src) {
+            let fwd_dir = std.path.join(res_dir, "blood/data")
+            try { std.sys.Fs.make_dir_all(fwd_dir)? } catch {
+                err => fail runtime_error("$cmd_label: mkdir '$fwd_dir' failed: ${err.kind}")
+            }
+            copy_file_cow(fwd_src, std.path.join(fwd_dir, "versioned_forwards.tsv"), "copy versioned_forwards.tsv")?
+        }
+        let wine_src = std.path.join(repo_root, "db/wine12_exports.tsv")
+        if port_manifest.is_regular_file(wine_src) {
+            let wine_dir = std.path.join(res_dir, "db")
+            try { std.sys.Fs.make_dir_all(wine_dir)? } catch {
+                err => fail runtime_error("$cmd_label: mkdir '$wine_dir' failed: ${err.kind}")
+            }
+            copy_file_cow(wine_src, std.path.join(wine_dir, "wine12_exports.tsv"), "copy wine12_exports.tsv")?
+        }
+    }
+
+    // Copy/clone runner executable.
+    let runner_dst = std.path.join(macos_dir, exec_ident)
+    copy_file_cow(runner_bin, runner_dst, "copy port-runner")?
+    let _ = run_tool_checked("/bin/chmod", ["+x", runner_dst.clone()], "chmod port-runner")?
+
+    // Copy/clone or symlink game payload.
+    let used_cow = false
+    if !src_is_dir {
+        let exe_dst = std.path.join(game_dst, base_file_name(src_canon))
+        copy_file_cow(src_canon, exe_dst, "copy guest executable")?
+    } else if a.symlink_game {
+        remove_tree_best_effort(game_dst)
+        let _ = run_tool_checked("/bin/ln", ["-s", src_canon.clone(), game_dst.clone()], "symlink game payload")?
+    } else {
+        used_cow = copy_dir_cow(src_canon, game_dst)?
+    }
+
+    // Offline AOT prewarm or static `.aot.o` -> `libaot_*.dylib` build in an external scratch dir.
+    let aot_files_count: u64 = 0u64
+    let static_dylib_count: u64 = 0u64
+    let sign_id = a.sign_identity.clone() ?? "-"
+    if a.prewarm_aot {
+        let pid = std.sys.Process.pid()
+        let scratch = std.path.join(std.sys.temp_dir(), "pf-aot-$pid")
+        remove_tree_best_effort(scratch)
+        try { std.sys.Fs.make_dir_all(scratch)? } catch {
+            err => fail runtime_error("$cmd_label: mkdir scratch '$scratch' failed: ${err.kind}")
+        }
+        defer remove_tree_best_effort(scratch)
+
+        let rargs: Vec<str> = [
+            "--manifest", manifest_dst.clone(),
+            "--game-dir", game_dst.clone(),
+        ]
+        if a.static_aot {
+            rargs.push("--emit-static-o")
+            rargs.push(scratch.clone())
+            rargs.push("--static-platform")
+            rargs.push("macos")
+        } else {
+            rargs.push("--prewarm-aot")
+            rargs.push("--aot-dir")
+            rargs.push(scratch.clone())
+        }
+        if a.aot_max_blocks is .Some(mb) {
+            rargs.push("--aot-max-blocks")
+            rargs.push("$mb")
+        }
+        let _ = run_tool_checked(runner_dst, rargs.view_of(), "offline AOT prewarm")?
+
+        let .Ok(entries) = try std.sys.Fs.list(scratch) else {
+            fail runtime_error("$cmd_label: failed to list AOT scratch directory '$scratch'")
+        }
+        let names: Vec<str> = []
+        for e in entries { names.push(e.name.clone()) }
+        names.sort()
+
+        if a.static_aot {
+            for fname in names {
+                if !fname.ends_with(".aot.o") { continue }
+                let obj_path = std.path.join(scratch, fname)
+                let .Ok(st) = try std.sys.Fs.lstat(obj_path) else { continue }
+                if st.kind != .File || st.len == 0u64 { continue }
+                let stem = sanitize_dylib_stem(fname)
+                let dylib_name = "libaot_$stem.dylib"
+                let dylib_path = std.path.join(fw_dir, dylib_name)
+                let _ = run_tool_checked(
+                    "xcrun",
+                    [
+                        "clang",
+                        "-arch", "arm64",
+                        "-dynamiclib",
+                        obj_path.clone(),
+                        "-o", dylib_path.clone(),
+                        "-install_name", "@rpath/$dylib_name",
+                        "-Wl,-U,_port_static_aot_register_desc",
+                    ],
+                    "link $dylib_name",
+                )?
+                if !a.no_sign {
+                    let cs_args: Vec<str> = ["--force", "--sign", sign_id.clone()]
+                    if sign_id != "-" {
+                        cs_args.push("--options")
+                        cs_args.push("runtime")
+                    }
+                    cs_args.push(dylib_path.clone())
+                    let _ = run_tool_checked("/usr/bin/codesign", cs_args.view_of(), "codesign $dylib_name")?
+                }
+                static_dylib_count += 1u64
+            }
+            if static_dylib_count == 0u64 {
+                fail runtime_error("$cmd_label: --static-aot emitted zero .aot.o modules")
+            }
+            let updated_plist = try {
+                factory_bundle.mark_plist_static_aot(plist_xml, static_dylib_count)?
+            } catch {
+                e => fail map_bundle(e)
+            }
+            try { std.sys.write_text(plist_path, updated_plist)? } catch {
+                err => fail runtime_error("$cmd_label: update Info.plist with PortStaticAOTModules failed: ${err.kind}")
+            }
+        } else {
+            for fname in names {
+                if !fname.ends_with(".aot") { continue }
+                let src_aot = std.path.join(scratch, fname)
+                let .Ok(st) = try std.sys.Fs.lstat(src_aot) else { continue }
+                if st.kind != .File || st.len == 0u64 { continue }
+                let dst_aot = std.path.join(aot_dst, fname)
+                copy_file_cow(src_aot, dst_aot, "copy $fname")?
+                aot_files_count += 1u64
+            }
+        }
+    }
+
+    // Invariant: never ship host-specific `*.mtl4a` GPU archives inside the `.app`.
+    if find_mtl4a_under(contents) is .Some(bad_mtl4a) {
+        fail verify_error("$cmd_label: forbidden host-specific .mtl4a file found inside bundle: $bad_mtl4a")
+    }
+
+    // Sign the outer `.app` bundle (after all nested `Frameworks/libaot_*.dylib` are signed).
+    let signed = false
+    if !a.no_sign {
+        let cs_args: Vec<str> = ["--force", "--sign", sign_id.clone()]
+        if sign_id != "-" {
+            cs_args.push("--options")
+            cs_args.push("runtime")
+        }
+        let ent_path: Option<str> = if !a.static_aot {
+            let pid = std.sys.Process.pid()
+            let ep = std.path.join(std.sys.temp_dir(), "pf-ent-$pid.plist")
+            let ent_xml = try {
+                factory_bundle.render_entitlements_plist(factory_bundle.EntitlementsConfig { allow_jit: true })?
+            } catch {
+                e => fail map_bundle(e)
+            }
+            try { std.sys.write_text(ep, ent_xml)? } catch {
+                err => fail runtime_error("$cmd_label: write entitlements failed: ${err.kind}")
+            }
+            cs_args.push("--entitlements")
+            cs_args.push(ep.clone())
+            .Some(move ep)
+        } else {
+            .None
+        }
+        defer {
+            if ent_path is .Some(ep) {
+                let _ = (try std.sys.Fs.remove(ep)).is_ok()
+            }
+        }
+        cs_args.push(out_norm.clone())
+        let _ = run_tool_checked("/usr/bin/codesign", cs_args.view_of(), "codesign bundle")?
+        signed = true
+    }
+
+    // Verify bundle layout, Mach-O/dylib hygiene, static AOT pairing, and optional codesign seal.
+    let verified = false
+    let codesign_verified = false
+    if a.verify {
+        let vrep = factory_bundle.verify_bundle_with_options(
+            out_norm,
+            .MacOs,
+            factory_bundle.VerifyOptions {
+                check_privacy_keys: true
+                check_symlinks: !a.symlink_game
+            },
+        )
+        if !vrep.passed() {
+            fail verify_error(vrep.to_string())
+        }
+        verified = true
+        if signed && a.codesign_verify {
+            let _ = run_tool_checked("/usr/bin/codesign", ["--verify", "--deep", "--strict", out_norm.clone()], "codesign --verify")?
+            codesign_verified = true
+        }
+    }
+
+    if opts.json {
+        let d = factory_json.JsonObj.with_capacity(14)
+        d.str("app_path", out_norm)
+        d.str("display_name", display_name)
+        d.str("executable", exec_ident)
+        d.str("bundle_id", bundle_id)
+        d.str("exe", exe_rel)
+        d.bool("static_aot", a.static_aot)
+        d.bool("allow_jit_entitlement", !a.static_aot)
+        d.u64("aot_files", aot_files_count)
+        d.u64("static_aot_dylibs", static_dylib_count)
+        d.bool("cow_cloned", used_cow)
+        d.bool("signed", signed)
+        d.str("sign_identity", if signed { sign_id } else { "" })
+        d.bool("verified", verified)
+        d.bool("codesign_verified", codesign_verified)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok(cmd_label, d.build()), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    b.push_line("Bundled macOS app: $out_norm")
+    b.push_line("  Display name : $display_name ($bundle_id)")
+    b.push_line("  Executable   : Contents/MacOS/$exec_ident -> Game/$exe_rel")
+    if a.static_aot {
+        b.push_line("  AOT mode     : static ($static_dylib_count libaot_*.dylib, zero allow-jit)")
+    } else if a.prewarm_aot {
+        b.push_line("  AOT mode     : disk cache ($aot_files_count .aot file(s) in Resources/AotCache)")
+    } else {
+        b.push_line("  AOT mode     : disabled (--no-prewarm-aot)")
+    }
+    b.push_line("  Payload      : ${if a.symlink_game { "symlink" } else if used_cow { "APFS CoW clone" } else { "copy" }}")
+    b.push_line("  Signed       : ${if signed { sign_id } else { "no (--no-sign)" }}")
+    b.push_line("  Verified     : bundle=${if verified { "PASS" } else { "skipped" }} codesign=${if codesign_verified { "PASS" } else { "skipped" }}")
+    CliOutput.ok_text(b.finish())
+}

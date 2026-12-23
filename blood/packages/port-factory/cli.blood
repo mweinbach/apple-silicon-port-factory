@@ -11,7 +11,7 @@ pub const CLI_VERSION: str = "0.1.0"
 
 /// Canonical subcommands currently wired in standalone Blood `port-factory`
 /// (excluding meta-commands `help` and `--version`).
-pub const PORTED_COMMANDS: [str; 49] = [
+pub const PORTED_COMMANDS: [str; 51] = [
     "doctor",
     "win32-sync",
     "win32-audit",
@@ -40,6 +40,8 @@ pub const PORTED_COMMANDS: [str; 49] = [
     "macho-inspect",
     "aot-static-obj",
     "bundle-plan",
+    "bundle-app",
+    "steam-convert",
     "ios-bundle",
     "pso-prewarm",
     "provisioning-inspect",
@@ -73,9 +75,8 @@ pub const PARTIAL_MODE_COMMANDS: [str; 4] = [
 
 /// Canonical recognized subcommands still unimplemented in standalone Blood
 /// `port-factory` (each exits `2` with an explicit reason from `unimplemented_reason`).
-pub const UNIMPLEMENTED_COMMANDS: [str; 39] = [
+pub const UNIMPLEMENTED_COMMANDS: [str; 38] = [
     "steam-port",
-    "steam-convert",
     "steam-setup",
     "steam-update",
     "steam-download",
@@ -158,6 +159,7 @@ pub enum Command {
     MachoInspect { paths: Vec<str>, symbols: bool, static_aot: bool }
     AotStaticObj { input: str, out_path: Option<str>, platform: str, minos: Option<str> }
     BundlePlan { args: BundlePlanArgs }
+    BundleApp { args: BundleAppArgs }
     IosBundlePlan { args: IosBundlePlanArgs }
     PsoPrewarmPlan { args: PsoPrewarmPlanArgs }
     ProvisioningInspect { path: str, bundle_id: Option<str>, udid: Option<str> }
@@ -297,7 +299,6 @@ pub fn canonical_command_name(cmd: str) -> str {
 pub fn unimplemented_reason(canonical: str) -> Option<str> {
     match canonical {
         "steam-port" => .Some("requires DepotDownloader, port-runner build/linkage, codesign, and bundle export orchestration")
-        "steam-convert" => .Some("requires port-runner/Runtime SDK linkage, shader compiler toolchain, and codesign subprocesses")
         "steam-setup" => .Some("requires HTTPS download and installation of DepotDownloader")
         "steam-update" => .Some("requires network access and DepotDownloader subprocesses")
         "steam-download" => .Some("requires network access and DepotDownloader subprocesses")
@@ -372,6 +373,7 @@ pub fn format_help(topic: Option<str>) -> str {
             "macho-inspect" => "usage: port-factory macho-inspect <FILE...> [--symbols] [--static-aot] [--json [--pretty]]\n\nInspect 64-bit Mach-O and universal fat binaries (load commands, dylibs, rpaths, UUID, build versions, optional symbols/static AOT IDs).\n"
             "aot-static-obj" => "usage: port-factory aot-static-obj <FILE.aot> [--out <FILE.aot.o>] [--platform ios|ios-sim|macos] [--minos <VER>] [--json [--pretty]]\n\nEmit a relocatable ARM64 Mach-O .aot.o object from a v5-v9 .aot cache file (use aot-prewarm first to compile a PE32+ image to .aot).\n"
             "bundle-plan" => "usage: port-factory bundle-plan --out-dir <DIR> --exe-src <FILE> --name <TITLE> --bundle-id <ID> [--exe <NAME>] [--platform macos|ios|ios-sim] [--app-name <STEM>] [--version <V>] [--short-version <V>] [--min-os <V>] [--sign <ID>] [--entitlements <PATH>] [--static-aot-modules <N>] [--no-pkg-info] [--json [--pretty]]\n\nCompute a pure macOS/iOS .app bundle assembly plan without writing files or spawning codesign/install_name_tool.\n"
+            "bundle-app" | "steam-convert" => "usage: port-factory bundle-app <SOURCE> --out <APP.app> [--manifest <TOML>] [--runner <BIN>] [--exe <NAME>] [--name <TITLE>] [--bundle-id <ID>] [--min-os <VER>] [--sign <ID> | --no-sign] [--prewarm-aot | --no-prewarm-aot] [--static-aot] [--aot-max-blocks <N>] [--symlink-game] [--no-verify] [--no-codesign-verify] [--force] [--json [--pretty]]\n\nPackage a self-contained macOS .app bundle using APFS CoW cloning, offline AOT prewarming (or signed Frameworks/libaot_*.dylib with --static-aot), codesign, and bundle verification.\n"
             "ios-bundle" => "usage: port-factory ios-bundle <SOURCE> --plan [--out <PATH.app|.ipa>] [--target device|sim] [--title <NAME>] [--bundle-id <ID>] [--exe <NAME>] [--deployment-target <VER>] [--team-id <TEAM>] [--sign <ID>] [--allow-adhoc-offline] [--provisioning-profile <FILE>] [--static-aot <FILE.aot.o>...] [--require-static-aot] [--increased-memory-limit] [--extended-virtual-addressing] [--profile <P>] [--json [--pretty]]\n\nOffline iOS .app/.ipa bundle planner (--plan) via factory-ios-sign with strict reverse-DNS validation, zero-MAP_JIT entitlements XML preview, and optional .mobileprovision inspection (cms_signature_verified: false). Building, linking, and signing runnable bundles without --plan requires Xcode/Cargo/codesign and exits 2.\n"
             "pso-prewarm" => "usage: port-factory pso-prewarm --plan --manifest <DIR|records.p2m> (--index <DIR|precompiled.tsv> | --cache-dir <DIR>) [--platform macos|ios|ios-simulator] [--min-os <VER>] [--namespace <NS>] [--verify-files] [--verify-hashes] [--allow-torn-tail] [--allow-geometry] [--allow-tessellation] [--allow-emulation] [--no-exact-min-os] [--json [--pretty]]\n\nOffline PSO prewarm planner (--plan) via factory-ios-sign (always reports archive_compiled: false). Live Metal 4 MTL4Archive compilation without --plan exits 2.\n"
             "provisioning-inspect" => "usage: port-factory provisioning-inspect <FILE.mobileprovision> [--bundle-id <ID>] [--udid <UDID>] [--json [--pretty]]\n\nExtract and inspect the embedded XML plist inside a .mobileprovision profile via factory-ios-sign (cms_signature_verified is always false).\n"
@@ -442,6 +444,8 @@ pub fn format_help(topic: Option<str>) -> str {
     b.push_line("  macho-inspect <file...> [--symbols]   Inspect 64-bit Mach-O and universal fat binaries")
     b.push_line("  aot-static-obj <file.aot> [--out O]   Emit relocatable ARM64 Mach-O .aot.o from a v5-v9 .aot file")
     b.push_line("  bundle-plan --out-dir D --exe-src F.. Pure macOS/iOS .app bundle layout & command plan")
+    b.push_line("  bundle-app <src> --out App.app [..]   Build, AOT-prewarm, sign, and verify a macOS .app bundle")
+    b.push_line("  steam-convert <src> --format app [..] Alias for bundle-app (macOS .app packaging)")
     b.push_line("  ios-bundle <src> --plan [opts]        Offline iOS .app/.ipa planner with entitlements XML (--plan only)")
     b.push_line("  pso-prewarm --plan --manifest M ...   Offline PSO prewarm planner (archive_compiled: false)")
     b.push_line("  provisioning-inspect <file>           Inspect .mobileprovision plist (cms_signature_verified: false)")
@@ -718,6 +722,8 @@ pub fn parse_args(raw_args: [str]) -> ParsedCli fails { ParseError } {
         "macho-inspect" => parse_macho_inspect(rest, eoo, cmd_hints)?
         "aot-static-obj" => parse_aot_static_obj(rest, eoo, cmd_hints)?
         "bundle-plan" => parse_bundle_plan(rest, eoo, cmd_hints)?
+        "bundle-app" => parse_bundle_app(rest, eoo, "bundle-app", cmd_hints)?
+        "steam-convert" => parse_bundle_app(rest, eoo, "steam-convert", cmd_hints)?
         "ios-bundle" => parse_ios_bundle(rest, eoo, raw_cmd == "ios-ipa", cmd_hints)?
         "pso-prewarm" => parse_pso_prewarm(rest, eoo, cmd_hints)?
         "provisioning-inspect" => parse_provisioning_inspect(rest, eoo, cmd_hints)?
@@ -1333,6 +1339,117 @@ priv fn take_sign_identity(rest: [str], mut i: u64, flag: str, hints: ScanHints)
         fail make_parse_err(hints, "$flag requires an identity (or '-')")
     }
     strip_eq_flag(tok, FlagSpec { flag: flag.clone(), meta: "<identity>" }, hints)?
+}
+
+priv fn parse_bundle_app(
+    rest: [str],
+    eoo: Option<u64>,
+    cmd_name: str,
+    hints: ScanHints,
+) -> Command fails { ParseError } {
+    let source: Option<str> = .None
+    let out_path: Option<str> = .None
+    let manifest_path: Option<str> = .None
+    let runner_path: Option<str> = .None
+    let display_name: Option<str> = .None
+    let exe_name: Option<str> = .None
+    let bundle_id: Option<str> = .None
+    let min_os = ""
+    let sign_id: Option<str> = .None
+    let no_sign = false
+    let prewarm_aot = true
+    let static_aot = false
+    let aot_max_blocks: Option<u64> = .None
+    let symlink_game = false
+    let verify = true
+    let codesign_verify = true
+    let force = false
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--no-sign" {
+                no_sign = true
+            } else if tok == "--prewarm-aot" {
+                prewarm_aot = true
+            } else if tok == "--no-prewarm-aot" {
+                prewarm_aot = false
+            } else if tok == "--static-aot" {
+                static_aot = true
+                prewarm_aot = true
+            } else if tok == "--symlink-game" {
+                symlink_game = true
+            } else if tok == "--copy-game" {
+                symlink_game = false
+            } else if tok == "--no-verify" {
+                verify = false
+            } else if tok == "--no-codesign-verify" {
+                codesign_verify = false
+            } else if tok == "--force" {
+                force = true
+            } else if take_opt_val(rest, mut i, "--out", "<App.app>", hints)? is .Some(v) {
+                set_once_opt(mut out_path, "--out", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-o", "<App.app>", hints)? is .Some(v) {
+                set_once_opt(mut out_path, "--out", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--manifest", "<toml>", hints)? is .Some(v) {
+                set_once_opt(mut manifest_path, "--manifest", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--runner", "<bin>", hints)? is .Some(v) {
+                set_once_opt(mut runner_path, "--runner", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--name", "<title>", hints)? is .Some(v) {
+                set_once_opt(mut display_name, "--name", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--title", "<title>", hints)? is .Some(v) {
+                set_once_opt(mut display_name, "--name", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--exe", "<name>", hints)? is .Some(v) {
+                set_once_opt(mut exe_name, "--exe", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--bundle-id", "<id>", hints)? is .Some(v) {
+                set_once_opt(mut bundle_id, "--bundle-id", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--min-os", "<ver>", hints)? is .Some(v) {
+                min_os = move v
+            } else if take_sign_identity(rest, mut i, "--sign", hints)? is .Some(v) {
+                set_once_opt(mut sign_id, "--sign", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--aot-max-blocks", "<n>", hints)? is .Some(v) {
+                aot_max_blocks = .Some(parse_u64_flag(v, "--aot-max-blocks", hints)?)
+            } else if take_opt_val(rest, mut i, "--max-fns", "<n>", hints)? is .Some(v) {
+                aot_max_blocks = .Some(parse_u64_flag(v, "--max-fns", hints)?)
+            } else if take_opt_val(rest, mut i, "--format", "<fmt>", hints)? is .Some(v) {
+                if port_manifest.to_ascii_lower(v) != "app" {
+                    fail make_parse_err(hints, "$cmd_name: --format '$v' is not implemented (only 'app' is supported)")
+                }
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for $cmd_name")
+            }
+        } else {
+            if source.is_some() {
+                fail make_parse_err(hints, "unexpected argument '$tok' for $cmd_name")
+            }
+            source = .Some(tok.clone())
+        }
+        i += 1
+    }
+    let .Some(src) = source else { fail make_parse_err(hints, "$cmd_name requires <source> (.exe or game directory)") }
+    let .Some(out) = out_path else { fail make_parse_err(hints, "$cmd_name requires --out <App.app>") }
+    .BundleApp {
+        args: BundleAppArgs {
+            command_name: cmd_name.clone()
+            source: move src
+            out_path: move out
+            manifest_path
+            runner_path
+            display_name
+            exe_name
+            bundle_id
+            min_os
+            sign_identity: sign_id
+            no_sign
+            prewarm_aot
+            static_aot
+            aot_max_blocks
+            symlink_game
+            verify
+            codesign_verify
+            force
+        }
+    }
 }
 
 priv fn parse_bundle_plan(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
