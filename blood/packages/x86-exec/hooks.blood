@@ -59,6 +59,12 @@ pub struct HookEntry {
 /// Win32/runtime dispatch VAs (`0xFFFF_...`) from guest user-mode addresses.
 priv const HOOK_HIGH_BAND_SPLIT: u64 = 0x8000_0000_0000_0000u64
 
+/// Lower bound of the synthetic high dispatch band (`0xFFFF_0000_0000_0000..`).
+/// Hook insertions/removals strictly at or above this address can never overlap
+/// any compiled user-mode guest code page (`< 0x0001_0000_0000_0000`), so they
+/// do not advance `HookRegistry.low_band_generation()`.
+pub const HOOK_SYNTH_HIGH_BAND: u64 = 0xFFFF_0000_0000_0000u64
+
 priv const HOOK_BLOOM_MUL: u64 = 0x9E37_79B9_7F4A_7C15u64
 
 /// Registry mapping guest stub/thunk VAs to `HookId`s, metadata, and optional
@@ -67,6 +73,8 @@ pub struct HookRegistry {
     priv entries: Map<u64, HookEntry>
     priv next_id: u64
     priv gen: u64
+    priv low_band_gen: u64
+    priv low_band_count: u64
     priv low_min: u64
     priv low_max: u64
     priv high_min: u64
@@ -83,6 +91,8 @@ pub fn HookRegistry.new() -> HookRegistry {
         entries: Map.new()
         next_id: 1u64
         gen: 1u64
+        low_band_gen: 1u64
+        low_band_count: 0u64
         low_min: std.u64.MAX
         low_max: 0u64
         high_min: std.u64.MAX
@@ -138,6 +148,18 @@ priv fn bump_local_gen(mut reg: HookRegistry) {
     reg.gen = if next == 0u64 { 1u64 } else { next }
 }
 
+priv fn bump_low_band_gen(mut reg: HookRegistry) {
+    let next = std.u64.wrapping_add(reg.low_band_gen, 1u64)
+    reg.low_band_gen = if next == 0u64 { 1u64 } else { next }
+}
+
+priv fn note_low_band_insert(mut reg: HookRegistry, va: u64) {
+    if va < HOOK_SYNTH_HIGH_BAND {
+        reg.low_band_count += 1u64
+        bump_low_band_gen(mut reg)
+    }
+}
+
 /// Register `va` with `(module, name, flags)`, assigning a fresh monotonic `HookId`.
 /// Fails with `NullAddress` if `va == 0` or `DuplicateHook` if `va` is already registered.
 pub fn HookRegistry.register(
@@ -170,6 +192,7 @@ pub fn HookRegistry.register(
     }
     reg.entries.insert(va, HookEntry { meta: move meta, callback: .None })
     record_va_bounds(mut reg, va)
+    note_low_band_insert(mut reg, va)
     bump_local_gen(mut reg)
     id
 }
@@ -197,6 +220,7 @@ pub fn HookRegistry.register_meta(
     }
     reg.entries.insert(va, HookEntry { meta: move meta, callback: .None })
     record_va_bounds(mut reg, va)
+    note_low_band_insert(mut reg, va)
     bump_local_gen(mut reg)
     id
 }
@@ -238,6 +262,7 @@ pub fn HookRegistry.register_callback(
     }
     reg.entries.insert(va, HookEntry { meta: move meta, callback: .Some(callback) })
     record_va_bounds(mut reg, va)
+    note_low_band_insert(mut reg, va)
     bump_local_gen(mut reg)
     id
 }
@@ -248,6 +273,12 @@ pub fn HookRegistry.unregister(mut reg: HookRegistry, va: u64) -> bool {
     if removed {
         if va < HOOK_HIGH_BAND_SPLIT || va == reg.high_min || va == reg.high_max {
             rebuild_va_bounds(mut reg)
+        }
+        if va < HOOK_SYNTH_HIGH_BAND {
+            if reg.low_band_count > 0u64 {
+                reg.low_band_count -= 1u64
+            }
+            bump_low_band_gen(mut reg)
         }
         bump_local_gen(mut reg)
     }
@@ -263,6 +294,8 @@ pub fn HookRegistry.clear(mut reg: HookRegistry) {
         reg.high_min = std.u64.MAX
         reg.high_max = 0u64
         reg.low_page_bloom = [0u64; 4]
+        reg.low_band_count = 0u64
+        bump_low_band_gen(mut reg)
         bump_local_gen(mut reg)
     }
 }
@@ -342,6 +375,18 @@ pub fn HookRegistry.is_empty(reg: HookRegistry) -> bool {
 /// Return the registry's local monotonic generation (starts at `1`, never `0`).
 pub fn HookRegistry.generation(reg: HookRegistry) -> u64 {
     reg.gen
+}
+
+/// Return the monotonic generation for hooks strictly below `HOOK_SYNTH_HIGH_BAND`
+/// (`< 0xFFFF_0000_0000_0000`, starts at `1`, never `0`). Also advances whenever
+/// `clear()` empties a non-empty registry.
+pub fn HookRegistry.low_band_generation(reg: HookRegistry) -> u64 {
+    reg.low_band_gen
+}
+
+/// Return the number of registered hooks strictly below `HOOK_SYNTH_HIGH_BAND`.
+pub fn HookRegistry.low_band_len(reg: HookRegistry) -> u64 {
+    reg.low_band_count
 }
 
 // ---------------------------------------------------------------------------

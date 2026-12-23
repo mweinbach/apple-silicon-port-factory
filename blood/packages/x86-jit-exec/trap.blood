@@ -1,0 +1,1799 @@
+/// Synchronous hardware-fault trapping, zero-heap `@c_fn` single-instruction
+/// interpreter/fetch trampolines, and pinned-register (`GPR` + `XMM` + `NZCV` +
+/// exact `guest_rip`) recovery for `x86_jit_exec`.
+///
+/// # Scratch Page Layout (`trap_buf_va`, 1 page `>= 4096` B, 16-byte aligned)
+///
+/// Allocated lazily in `PROT_RW` memory on the first trapped burst (zero
+/// allocation on untrapped `JitRunnerLive` callers) and unmapped on
+/// `runner_release_and_destroy` / `JitExecState.release`:
+/// - `0x000..0x110` (`272` B): `ss_regs[0..33]` + zero-extended `cpsr` (slot 33)
+/// - `0x110..0x210` (`256` B): pinned `v16..v31` (`XMM0..15`)
+/// - `0x210..0x370` (`352` B): `port_signals.GuardTrap` frame
+/// - `0x370..0x490` (`288` B): flat `StepPkt` for `aspf_jit_exec_step_interp`
+///
+/// # Zero-Heap `siglongjmp` Safety
+///
+/// `aspf_jit_exec_step_interp` runs strictly inside `port_signals.with_fault_trap`
+/// with zero heap allocations, zero locks, and zero `provide` blocks. `DecodeCache`
+/// and `HookRegistry` `Map` accesses always remain strictly outside the trap.
+namespace x86_jit_exec
+
+/// Symbol table anchoring `x86_jit_exec`'s internal `@c_fn` fault-trap callback
+/// against dead-stripping (provide alongside `port_guest_mem.GuestMemSys` and
+/// `port_signals.SignalSyms` when using `JitRunnerLiveTrapped` or
+/// `JitExecState.run_burst_trapped`).
+pub shareable extern service JitExecSyms {
+    @c_symbol("aspf_jit_exec_step_interp") fn step_interp() -> std.ffi.CFn<fn(u64) -> ()>
+}
+
+/// Captured synchronous hardware fault recorded during a trapped JIT/AOT burst
+/// (`48` bytes, `Copy`). Retrieve via `take_last_hw_fault(state)` after
+/// `run_burst` returns `x86_exec.JitBurstOutcome.MemFault`.
+@derive(Copy, Eq, Show)
+pub struct JitHwFault {
+    pub fault_addr: u64
+    pub host_pc: u64
+    pub guest_rip: u64
+    pub sig: i32
+    pub esr: u32
+    pub ntstatus: u32
+    pub access_kind: port_signals.AccessKind
+    pub is_write: bool
+    pub is_lse2_align: bool
+    /// `true` iff the fault trapped inside JIT/AOT machine code; `false` when it
+    /// occurred during a trapped interpreter step, instruction fetch, or stack pop.
+    pub from_jit: bool
+}
+
+/// Convert `f` into a `port_signals.FaultInfo` suitable for `port-signals`
+/// formatting, `fault_to_exception_record`, or subpage-fault emulation.
+pub fn JitHwFault.to_fault_info(f: JitHwFault) -> port_signals.FaultInfo {
+    port_signals.FaultInfo {
+        sig: f.sig
+        fault_addr: f.fault_addr
+        pc: f.host_pc
+        lr: 0u64
+        sp: 0u64
+        esr: f.esr
+        ntstatus: f.ntstatus
+        access_kind: f.access_kind
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-`JitExecInner` `PROT_RW` scratch-page offsets
+// ---------------------------------------------------------------------------
+
+priv const TRAP_BUF_OFF_REGS: u64 = 0x000u64
+priv const TRAP_BUF_OFF_XMM: u64 = 0x110u64
+priv const TRAP_BUF_OFF_GUARD: u64 = 0x210u64
+priv const TRAP_BUF_OFF_PKT: u64 = 0x370u64
+priv const TRAP_BUF_MIN_BYTES: u64 = 0x500u64
+
+// Flat `StepPkt` offsets relative to `trap_buf_va + TRAP_BUF_OFF_PKT`.
+priv const SP_MODE: u64 = 0x00u64
+priv const SP_CPU_BUF: u64 = 0x08u64
+priv const SP_ARG0: u64 = 0x10u64
+priv const SP_ARG1: u64 = 0x18u64
+priv const SP_ARG2: u64 = 0x20u64
+priv const SP_PAGE_SZ: u64 = 0x28u64
+priv const SP_SINGLE_HOST_VA: u64 = 0x30u64
+priv const SP_GS_BASE: u64 = 0x38u64
+priv const SP_FS_BASE: u64 = 0x40u64
+priv const SP_SENTINEL: u64 = 0x48u64
+priv const SP_TSC_VAL: u64 = 0x50u64
+priv const SP_APIC_ID: u64 = 0x58u64 // u32
+priv const SP_TSC_AUX: u64 = 0x5Cu64 // u32
+priv const SP_FLAGS_U32: u64 = 0x60u64 // bit0=tso, bit1=tsc_frozen, bits8..15=features.bits
+priv const SP_TOPO_BASE: u64 = 0x64u64 // 11 x u32 (44 B, ends 0x90)
+priv const SP_OUT_STAGE: u64 = 0x90u64 // 0=fetch, 1=exec
+priv const SP_OUT_TAG: u64 = 0x98u64
+priv const SP_OUT_A: u64 = 0xA0u64
+priv const SP_OUT_B: u64 = 0xA8u64
+priv const SP_BYTES: u64 = 0xB0u64 // 16 B raw fetched instruction bytes
+
+priv const STEP_MODE_READ64: u64 = 1u64
+priv const STEP_MODE_WRITE64: u64 = 2u64
+priv const STEP_MODE_FETCH: u64 = 3u64
+priv const STEP_MODE_STEP: u64 = 4u64
+
+priv const STEP_TAG_OK: u64 = 0u64
+priv const STEP_TAG_STEP: u64 = 1u64
+priv const STEP_TAG_RETURNED: u64 = 2u64
+priv const STEP_TAG_HOST_CALL: u64 = 3u64
+priv const STEP_TAG_SYSCALL: u64 = 4u64
+priv const STEP_TAG_BREAKPOINT: u64 = 5u64
+priv const STEP_TAG_UD2: u64 = 6u64
+priv const STEP_TAG_DIV_ZERO: u64 = 7u64
+priv const STEP_TAG_DIV_OVF: u64 = 8u64
+priv const STEP_TAG_GP: u64 = 9u64
+priv const STEP_TAG_STEP_LIMIT: u64 = 10u64
+priv const STEP_TAG_UNIMPL: u64 = 11u64
+priv const STEP_TAG_NULL_RIP: u64 = 12u64
+priv const STEP_TAG_DECODE_ERR: u64 = 13u64
+priv const STEP_TAG_MEM_ERR: u64 = 14u64
+
+// Word count of `stub_enter` prologue before `br x16` (see `x86-jit/stubs.blood`).
+priv const PINNED_STUB_ENTER_BYTES: u64 = 24u64 * 4u64
+// Word offset of `exit_restore` (`ldp x19..x28`) inside `stub_exit`.
+priv const PINNED_STUB_EXIT_RESTORE_OFF: u64 = 23u64 * 4u64
+priv const PINNED_STUB_EXIT_END_OFF: u64 = 30u64 * 4u64
+
+// ---------------------------------------------------------------------------
+// Internal service selecting untrapped vs trapped execution without
+// duplicating `run_burst_locked` or widening `JitRunnerLive`'s `needs`.
+// ---------------------------------------------------------------------------
+
+/// Internal trap-dispatch service selecting untrapped (`ExecTrap.Off`) vs
+/// trapped (`ExecTrap.On`) execution without duplicating `run_burst_locked` or
+/// widening `JitRunnerLive`'s `needs`. Not intended for external callers; use
+/// `JitRunnerLiveTrapped` or `JitExecState.run_burst_trapped`.
+pub service ExecTrap default ExecTrap.Off {
+    fn is_trapped() -> bool
+    fn call_jit(
+        code_addr: u64,
+        cpu_addr: u64,
+        regs_out: u64,
+        xmm_out: u64,
+    ) -> port_signals.JitTrapOutcome fails { port_signals.SignalError }
+    fn run_step_trap(
+        guard_va: u64,
+        pkt_va: u64,
+    ) -> port_signals.GuardOutcome<()> fails { port_signals.SignalError }
+}
+
+pub layer ExecTrap.Off: ExecTrap {
+    fn is_trapped() -> bool {
+        false
+    }
+
+    fn call_jit(
+        _code_addr: u64,
+        _cpu_addr: u64,
+        _regs_out: u64,
+        _xmm_out: u64,
+    ) -> port_signals.JitTrapOutcome fails { port_signals.SignalError } {
+        fail .NotInstalled
+    }
+
+    fn run_step_trap(
+        _guard_va: u64,
+        _pkt_va: u64,
+    ) -> port_signals.GuardOutcome<()> fails { port_signals.SignalError } {
+        fail .NotInstalled
+    }
+}
+
+pub layer ExecTrap.On: ExecTrap needs {
+    port_guest_mem.GuestMemSys,
+    port_signals.SignalSyms,
+    JitExecSyms,
+} {
+    fn is_trapped() -> bool {
+        true
+    }
+
+    fn call_jit(
+        code_addr: u64,
+        cpu_addr: u64,
+        regs_out: u64,
+        xmm_out: u64,
+    ) -> port_signals.JitTrapOutcome fails { port_signals.SignalError } {
+        port_signals.call_jit_trapped_with_state(code_addr, cpu_addr, regs_out, xmm_out)?
+    }
+
+    fn run_step_trap(
+        guard_va: u64,
+        pkt_va: u64,
+    ) -> port_signals.GuardOutcome<()> fails { port_signals.SignalError } {
+        port_signals.with_fault_trap(
+            guard_va,
+            port_signals.SIG_MASK_ALL,
+            JitExecSyms.step_interp(),
+            pkt_va,
+        )?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-heap, lock-free `@c_fn` trampoline invoked under `with_fault_trap`
+// ---------------------------------------------------------------------------
+
+priv fn encode_mem_err(e: port_guest_mem.MemError) -> u64 {
+    match e {
+        .NullAddress => 1u64
+        .InvalidLength => 2u64
+        .InvalidProtection => 3u64
+        .InvalidSlot => 4u64
+        .InvalidArgument => 5u64
+        .Unsupported => 6u64
+        .Fault => 7u64
+        .Os { .. } => 8u64
+    }
+}
+
+priv fn decode_mem_err(code: u64) -> port_guest_mem.MemError {
+    match code {
+        1u64 => .NullAddress
+        2u64 => .InvalidLength
+        3u64 => .InvalidProtection
+        4u64 => .InvalidSlot
+        5u64 => .InvalidArgument
+        6u64 => .Unsupported
+        _ => .Fault
+    }
+}
+
+@overflow(wrap)
+priv fn raw_fetch_bytes(
+    rip: u64,
+    mut buf: [u8; 15],
+    page_sz: u64,
+    cross_page: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if rip == 0u64 {
+        return 0u64
+    }
+    let rem = std.u64.MAX - rip
+    let cap = if rem < 14u64 { rem + 1u64 } else { 15u64 }
+    let want = if cross_page {
+        cap
+    } else {
+        let mask = page_sz - 1u64
+        let page_rem = page_sz - (rip & mask)
+        if page_rem < cap { page_rem } else { cap }
+    }
+    if want == 0u64 {
+        return 0u64
+    }
+    port_guest_mem.GuestMemSys.read_into(rip, mut buf, want)
+    want
+}
+
+priv fn read_pkt_ctx(pkt: u64) -> x86_interp.InterpCtx needs { port_guest_mem.GuestMemSys } {
+    let gs_base = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_GS_BASE)
+    let fs_base = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_FS_BASE)
+    let return_sentinel = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_SENTINEL)
+    let tsc_value = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_TSC_VAL)
+    let apic_id = port_guest_mem.GuestMemSys.rd_u32(pkt + SP_APIC_ID)
+    let tsc_aux = port_guest_mem.GuestMemSys.rd_u32(pkt + SP_TSC_AUX)
+    let flags = port_guest_mem.GuestMemSys.rd_u32(pkt + SP_FLAGS_U32)
+    let tso = (flags & 1u32) != 0u32
+    let tsc_frozen = (flags & 2u32) != 0u32
+    let feat_bits = ((flags >> 8u32) & 0xFFu32).to_u8()
+    let tb = pkt + SP_TOPO_BASE
+    let topo = x86_cpu.CpuTopology {
+        host_logical: port_guest_mem.GuestMemSys.rd_u32(tb + 0u64)
+        host_p_cores: port_guest_mem.GuestMemSys.rd_u32(tb + 4u64)
+        host_e_cores: port_guest_mem.GuestMemSys.rd_u32(tb + 8u64)
+        guest_logical: port_guest_mem.GuestMemSys.rd_u32(tb + 12u64)
+        guest_p_cores: port_guest_mem.GuestMemSys.rd_u32(tb + 16u64)
+        guest_e_cores: port_guest_mem.GuestMemSys.rd_u32(tb + 20u64)
+        l1d_bytes: port_guest_mem.GuestMemSys.rd_u32(tb + 24u64)
+        l1i_bytes: port_guest_mem.GuestMemSys.rd_u32(tb + 28u64)
+        l2_bytes: port_guest_mem.GuestMemSys.rd_u32(tb + 32u64)
+        l3_bytes: port_guest_mem.GuestMemSys.rd_u32(tb + 36u64)
+        cache_line_bytes: port_guest_mem.GuestMemSys.rd_u32(tb + 40u64)
+    }
+    x86_interp.InterpCtx {
+        gs_base
+        fs_base
+        return_sentinel
+        features: x86_cpu.HostFeatures { bits: feat_bits }
+        topo
+        apic_id
+        tsc_frozen
+        tsc_value
+        tsc_aux
+        tso
+    }
+}
+
+priv fn write_pkt_ctx(pkt: u64, ctx: x86_interp.InterpCtx) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_GS_BASE, ctx.gs_base)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_FS_BASE, ctx.fs_base)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_SENTINEL, ctx.return_sentinel)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_TSC_VAL, ctx.tsc_value)
+    port_guest_mem.GuestMemSys.wr_u32(pkt + SP_APIC_ID, ctx.apic_id)
+    port_guest_mem.GuestMemSys.wr_u32(pkt + SP_TSC_AUX, ctx.tsc_aux)
+    let flags: u32 = (if ctx.tso { 1u32 } else { 0u32 })
+        | (if ctx.tsc_frozen { 2u32 } else { 0u32 })
+        | (ctx.features.bits.to_u32() << 8u32)
+    port_guest_mem.GuestMemSys.wr_u32(pkt + SP_FLAGS_U32, flags)
+    let tb = pkt + SP_TOPO_BASE
+    port_guest_mem.GuestMemSys.wr_u32(tb + 0u64, ctx.topo.host_logical)
+    port_guest_mem.GuestMemSys.wr_u32(tb + 4u64, ctx.topo.host_p_cores)
+    port_guest_mem.GuestMemSys.wr_u32(tb + 8u64, ctx.topo.host_e_cores)
+    port_guest_mem.GuestMemSys.wr_u32(tb + 12u64, ctx.topo.guest_logical)
+    port_guest_mem.GuestMemSys.wr_u32(tb + 16u64, ctx.topo.guest_p_cores)
+    port_guest_mem.GuestMemSys.wr_u32(tb + 20u64, ctx.topo.guest_e_cores)
+    port_guest_mem.GuestMemSys.wr_u32(tb + 24u64, ctx.topo.l1d_bytes)
+    port_guest_mem.GuestMemSys.wr_u32(tb + 28u64, ctx.topo.l1i_bytes)
+    port_guest_mem.GuestMemSys.wr_u32(tb + 32u64, ctx.topo.l2_bytes)
+    port_guest_mem.GuestMemSys.wr_u32(tb + 36u64, ctx.topo.l3_bytes)
+    port_guest_mem.GuestMemSys.wr_u32(tb + 40u64, ctx.topo.cache_line_bytes)
+}
+
+@overflow(wrap)
+@c_fn("aspf_jit_exec_step_interp")
+priv fn jit_exec_step_interp(pkt: u64) needs { port_guest_mem.GuestMemSys } {
+    let mode = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_MODE)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_STAGE, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_MEM_ERR)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_B, 0u64)
+
+    if mode == STEP_MODE_READ64 {
+        let addr = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_ARG0)
+        let tso = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_ARG1) != 0u64
+        port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_STAGE, 1u64)
+        match (try x86_interp.read_mem(addr, 64u32, tso)) {
+            .Ok(v) => {
+                port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, v)
+                port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_OK)
+            }
+            .Err(me) => {
+                port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, encode_mem_err(me))
+                port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_MEM_ERR)
+            }
+        }
+        return
+    }
+    if mode == STEP_MODE_WRITE64 {
+        let addr = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_ARG0)
+        let val = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_ARG1)
+        let tso = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_ARG2) != 0u64
+        port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_STAGE, 1u64)
+        match (try x86_interp.write_mem(addr, 64u32, val, tso)) {
+            .Ok(_) => {
+                port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_OK)
+            }
+            .Err(me) => {
+                port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, encode_mem_err(me))
+                port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_MEM_ERR)
+            }
+        }
+        return
+    }
+    if mode == STEP_MODE_FETCH {
+        let rip = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_ARG0)
+        let cross = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_ARG1) != 0u64
+        let raw_ps = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_PAGE_SZ)
+        let ps = if raw_ps >= 4096u64 { raw_ps } else { 4096u64 }
+        let buf: [u8; 15] = [0u8; 15]
+        let have = raw_fetch_bytes(rip, mut buf, ps, cross)
+        if have > 0u64 {
+            port_guest_mem.GuestMemSys.write_from(pkt + SP_BYTES, buf, have)
+        }
+        port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, have)
+        port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_OK)
+        return
+    }
+    if mode != STEP_MODE_STEP {
+        return
+    }
+
+    let cpu_buf = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_CPU_BUF)
+    let .Ok(cpu) = try x86_exec.read_cpu_raw(cpu_buf) else {
+        port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, 7u64)
+        port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_MEM_ERR)
+        return
+    }
+    let cur_rip = cpu.rip
+    if cur_rip == 0u64 {
+        port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_NULL_RIP)
+        return
+    }
+    let raw_ps = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_PAGE_SZ)
+    let ps = if raw_ps >= 4096u64 { raw_ps } else { 4096u64 }
+    let buf: [u8; 15] = [0u8; 15]
+    let have = raw_fetch_bytes(cur_rip, mut buf, ps, false)
+    if have == 0u64 {
+        port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_DECODE_ERR)
+        return
+    }
+    let decoded = x86_decode_ext.decode_ir(buf[0u64..have], cur_rip)
+    if decoded is .Err(.Truncated { .. }) && have < 15u64 {
+        let have2 = raw_fetch_bytes(cur_rip, mut buf, ps, true)
+        if have2 > have {
+            have = have2
+            decoded = x86_decode_ext.decode_ir(buf[0u64..have], cur_rip)
+        }
+    }
+    let ins = match move decoded {
+        .Ok(i) => i
+        .Err(_) => {
+            port_guest_mem.GuestMemSys.write_from(pkt + SP_BYTES, buf, have)
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, have)
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_DECODE_ERR)
+            return
+        }
+    }
+
+    let ictx = read_pkt_ctx(pkt)
+    let single_host = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_SINGLE_HOST_VA)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_STAGE, 1u64)
+    let step_res = try x86_interp.step_detail_with(mut cpu, ins, ictx) { va =>
+        single_host != 0u64 && va == single_host
+    }
+    match step_res {
+        .Err(me) => {
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, encode_mem_err(me))
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_MEM_ERR)
+        }
+        .Ok(stop) => {
+            // Only commit `cpu` back to `cpu_buf` once the instruction completes without faulting.
+            let _ = (try x86_exec.write_cpu_raw(cpu_buf, cpu)).is_ok()
+            match stop {
+                .Step => {
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_STEP)
+                }
+                .Returned => {
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_RETURNED)
+                }
+                .HostCall { target_va, return_rip } => {
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, target_va)
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_B, return_rip)
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_HOST_CALL)
+                }
+                .Syscall { next_rip } => {
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, next_rip)
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_SYSCALL)
+                }
+                .Breakpoint { rip } => {
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, rip)
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_BREAKPOINT)
+                }
+                .Ud2 { rip } => {
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, rip)
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_UD2)
+                }
+                .DivideByZero { rip } => {
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, rip)
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_DIV_ZERO)
+                }
+                .DivideOverflow { rip } => {
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, rip)
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_DIV_OVF)
+                }
+                .GeneralProtection { rip } => {
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, rip)
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_GP)
+                }
+                .StepLimit => {
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_STEP_LIMIT)
+                }
+                .Unimplemented { rip, mnemonic } => {
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, rip)
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_B, mnemonic.to_u16().to_u64())
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_UNIMPL)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scratch-page lifecycle & instruction classifiers
+// ---------------------------------------------------------------------------
+
+priv fn ensure_trap_buf_locked(
+    mut slot: JitExecInner,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if slot.trap_buf_va != 0u64 {
+        return .Some(slot.trap_buf_va)
+    }
+    let ps = port_guest_mem.page_size()
+    let len = if ps < TRAP_BUF_MIN_BYTES { 4096u64 } else { ps }
+    let .Ok(va) = try port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false) else {
+        return .None
+    }
+    slot.trap_buf_va = va
+    slot.trap_buf_len = len
+    .Some(va)
+}
+
+priv fn destroy_trap_buf_locked(mut slot: JitExecInner) needs { port_guest_mem.GuestMemSys } {
+    let va = slot.trap_buf_va
+    let len = slot.trap_buf_len
+    slot.trap_buf_va = 0u64
+    slot.trap_buf_len = 0u64
+    if va != 0u64 && len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(va, len)).is_ok()
+    }
+}
+
+priv fn hw_fault_from_info(
+    info: port_signals.FaultInfo,
+    guest_rip: u64,
+    force_execute: bool,
+    from_jit: bool,
+) -> JitHwFault {
+    let ak = if force_execute { port_signals.AccessKind.Execute } else { info.access_kind }
+    let nt = if force_execute { port_signals.EXCEPTION_ACCESS_VIOLATION } else { info.ntstatus }
+    JitHwFault {
+        fault_addr: info.fault_addr
+        host_pc: info.pc
+        guest_rip
+        sig: info.sig
+        esr: info.esr
+        ntstatus: nt
+        access_kind: ak
+        is_write: ak == .Write
+        is_lse2_align: info.sig == port_signals.SIGBUS && port_signals.esr_is_alignment_fault(info.esr)
+        from_jit
+    }
+}
+
+priv fn map_ext_decode_err_local(
+    err: x86_decode_ext.DecodeError,
+    bytes: [u8],
+) -> x86_decode_mini.DecodeError {
+    match err {
+        .Empty => .Empty
+        .Truncated { rip, need, have } => .Truncated { rip, need, have }
+        .TooLong { rip } => .TooLong { rip }
+        .UnsupportedOpcode { rip, prefix, opcode, opcode2, has_0f } => {
+            .UnsupportedOpcode { rip, prefix, opcode, opcode2, has_0f }
+        }
+        .InvalidModRm { rip } => .InvalidModRm { rip }
+        .InvalidLock { rip } => .InvalidLock { rip }
+        .UnsupportedMnemonic { rip, .. }
+        | .InvalidVex { rip, .. }
+        | .InvalidEvex { rip, .. } => {
+            let b0 = if !bytes.is_empty() { bytes[0u64] } else { 0u8 }
+            let b1 = if bytes.len() > 1u64 { bytes[1u64] } else { 0u8 }
+            .UnsupportedOpcode { rip, prefix: 0u8, opcode: b0, opcode2: b1, has_0f: false }
+        }
+    }
+}
+
+/// Conservative predicate: returns `false` only for instructions guaranteed never
+/// to dereference guest memory (mirrors `port-runner`'s `insn_may_fault_mem`).
+priv fn interp_insn_may_fault_mem(insn: x86_ir.DecodedInsn) -> bool {
+    if (insn.flags & (x86_ir.InsnFlags.LOCK | x86_ir.InsnFlags.REP | x86_ir.InsnFlags.REPNE)) != 0u32 {
+        return true
+    }
+    if insn.flow is .Call | .IndirectCall | .Return | .Interrupt | .Exception | .XbeginXabortXend {
+        return true
+    }
+    if insn.mnemonic != .Lea {
+        let n = std.num.min(insn.op_count.to_u64(), x86_ir.MAX_OPERANDS)
+        for i in 0u64..n {
+            if insn.ops[i].kind == .Mem {
+                return true
+            }
+        }
+    }
+    match insn.mnemonic {
+        .Push | .Pop | .Pushf | .Pushfd | .Pushfq | .Popf | .Popfd | .Popfq
+        | .Pusha | .Pushad | .Popa | .Popad | .Leave | .Enter | .Ret | .Retf
+        | .Iret | .Iretd | .Iretq | .Call
+        | .Movsb | .Movsw | .Movsq | .Stosb | .Stosw | .Stosd | .Stosq
+        | .Lodsb | .Lodsw | .Lodsd | .Lodsq | .Cmpsb | .Cmpsw | .Cmpsq
+        | .Scasb | .Scasw | .Scasd | .Scasq | .Xlatb
+        | .Maskmovq | .Maskmovdqu | .Vmaskmovdqu | .Vmaskmovps | .Vmaskmovpd
+        | .Insb | .Insw | .Insd | .Outsb | .Outsw | .Outsd
+        | .Clflush | .Clflushopt | .Clwb | .Cldemote | .Monitor | .Mwait
+        | .Fxsave | .Fxrstor | .Xsave | .Xrstor | .Ldmxcsr | .Stmxcsr
+        | .Fldenv | .Fstenv | .Fnstenv | .Fsave | .Fnsave | .Frstor
+        | .Fldcw | .Fstcw | .Fnstcw | .Fstsw | .Fnstsw
+        | .Lgdt | .Sgdt | .Lidt | .Sidt | .Invlpg | .Invpcid
+        | .Bound | .Into | .Int | .Int1 | .Int3
+        | .Syscall | .Sysenter | .Sysret | .Sysretq | .Ud2 | .Invalid => true
+        .Movsd | .Cmpsd => insn.op_count == 0u8
+        _ => false
+    }
+}
+
+/// Conservative predicate: returns `false` only for pure-integer, control-flow,
+/// and fence/NOP instructions that never depend on or observe host `FPCR`.
+priv fn interp_insn_needs_host_fpcr(insn: x86_ir.DecodedInsn) -> bool {
+    if (insn.flags & (x86_ir.InsnFlags.VEX | x86_ir.InsnFlags.EVEX | x86_ir.InsnFlags.XOP)) != 0u32 {
+        return true
+    }
+    match insn.mnemonic {
+        .Nop | .Fnop | .Pause | .Lfence | .Sfence | .Mfence
+        | .Mov | .Movsx | .Movsxd | .Movzx | .Lea | .Xchg | .Cmpxchg | .Xadd
+        | .Push | .Pop | .Leave | .Enter | .Pushf | .Pushfq | .Popf | .Popfq
+        | .Add | .Adc | .Sub | .Sbb | .Inc | .Dec | .Neg | .Not
+        | .And | .Or | .Xor | .Test | .Cmp
+        | .Shl | .Shr | .Sar | .Rol | .Ror | .Rcl | .Rcr | .Shld | .Shrd
+        | .Mul | .Imul | .Div | .Idiv | .Cbw | .Cwde | .Cdqe | .Cwd | .Cdq | .Cqo
+        | .Bsf | .Bsr | .Bt | .Bts | .Btr | .Btc | .Bswap | .Popcnt | .Lzcnt | .Tzcnt
+        | .Clc | .Stc | .Cmc | .Cld | .Std | .Lahf | .Sahf
+        | .Call | .Jmp | .Ret | .Loop | .Loope | .Loopne | .Jrcxz | .Jecxz
+        | .Cpuid | .Rdtsc | .Rdtscp
+        | .Movsb | .Movsw | .Movsq | .Stosb | .Stosw | .Stosd | .Stosq
+        | .Lodsb | .Lodsw | .Lodsd | .Lodsq | .Cmpsb | .Cmpsw | .Cmpsq
+        | .Scasb | .Scasw | .Scasd | .Scasq
+        | .Int3 | .Int1 | .Ud2 => false
+        _ => x86_interp.jcc_cond(insn.mnemonic).is_none()
+            && x86_interp.cmov_cond(insn.mnemonic).is_none()
+            && x86_interp.setcc_cond(insn.mnemonic).is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trapped single-word memory access, instruction fetch, and block decode
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum TrapMemResult<T> {
+    Ok(T)
+    Err(port_guest_mem.MemError)
+    Fault(port_signals.FaultInfo)
+}
+
+priv fn read_u64_maybe_trapped(
+    trap_buf: u64,
+    addr: u64,
+    tso: bool,
+) -> TrapMemResult<u64> needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    if addr == 0u64 {
+        return .Err(.NullAddress)
+    }
+    if trap_buf == 0u64 || !ExecTrap.is_trapped() {
+        return match (try x86_interp.read_mem(addr, 64u32, tso)) {
+            .Ok(v) => .Ok(v)
+            .Err(me) => .Err(me)
+        }
+    }
+    let pkt = trap_buf + TRAP_BUF_OFF_PKT
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_MODE, STEP_MODE_READ64)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_ARG0, addr)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_ARG1, if tso { 1u64 } else { 0u64 })
+    match (try ExecTrap.run_step_trap(trap_buf + TRAP_BUF_OFF_GUARD, pkt)) {
+        .Ok(.Faulted(info)) => .Fault(info)
+        .Ok(.Ok(_)) => {
+            if port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_TAG) == STEP_TAG_OK {
+                .Ok(port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_A))
+            } else {
+                .Err(decode_mem_err(port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_A)))
+            }
+        }
+        .Err(.NotInstalled) => match (try x86_interp.read_mem(addr, 64u32, tso)) {
+            .Ok(v) => .Ok(v)
+            .Err(me) => .Err(me)
+        }
+        .Err(_) => .Err(.Fault)
+    }
+}
+
+priv fn write_u64_maybe_trapped(
+    trap_buf: u64,
+    addr: u64,
+    val: u64,
+    tso: bool,
+) -> TrapMemResult<()> needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    if addr == 0u64 {
+        return .Err(.NullAddress)
+    }
+    if trap_buf == 0u64 || !ExecTrap.is_trapped() {
+        return match (try x86_interp.write_mem(addr, 64u32, val, tso)) {
+            .Ok(_) => .Ok(())
+            .Err(me) => .Err(me)
+        }
+    }
+    let pkt = trap_buf + TRAP_BUF_OFF_PKT
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_MODE, STEP_MODE_WRITE64)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_ARG0, addr)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_ARG1, val)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_ARG2, if tso { 1u64 } else { 0u64 })
+    match (try ExecTrap.run_step_trap(trap_buf + TRAP_BUF_OFF_GUARD, pkt)) {
+        .Ok(.Faulted(info)) => .Fault(info)
+        .Ok(.Ok(_)) => {
+            if port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_TAG) == STEP_TAG_OK {
+                .Ok(())
+            } else {
+                .Err(decode_mem_err(port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_A)))
+            }
+        }
+        .Err(.NotInstalled) => match (try x86_interp.write_mem(addr, 64u32, val, tso)) {
+            .Ok(_) => .Ok(())
+            .Err(me) => .Err(me)
+        }
+        .Err(_) => .Err(.Fault)
+    }
+}
+
+priv enum FetchDecodeTrapped {
+    Ok(x86_ir.DecodedInsn)
+    NullRip
+    Decode(x86_decode_mini.DecodeError)
+    Fault(port_signals.FaultInfo)
+    Error(port_guest_mem.MemError)
+}
+
+priv fn fetch_bytes_trapped(
+    trap_buf: u64,
+    rip: u64,
+    page_sz: u64,
+    cross_page: bool,
+    mut buf: [u8; 15],
+) -> TrapMemResult<u64> needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    if rip == 0u64 {
+        return .Err(.NullAddress)
+    }
+    let pkt = trap_buf + TRAP_BUF_OFF_PKT
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_MODE, STEP_MODE_FETCH)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_ARG0, rip)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_ARG1, if cross_page { 1u64 } else { 0u64 })
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_PAGE_SZ, page_sz)
+    match (try ExecTrap.run_step_trap(trap_buf + TRAP_BUF_OFF_GUARD, pkt)) {
+        .Ok(.Faulted(info)) => .Fault(info)
+        .Ok(.Ok(_)) => {
+            if port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_TAG) != STEP_TAG_OK {
+                return .Err(.Fault)
+            }
+            let have = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_A)
+            let clamped = if have > 15u64 { 15u64 } else { have }
+            if clamped > 0u64 {
+                port_guest_mem.GuestMemSys.read_into(pkt + SP_BYTES, mut buf, clamped)
+            }
+            .Ok(clamped)
+        }
+        .Err(_) => .Err(.Fault)
+    }
+}
+
+priv fn decode_one_trapped(
+    trap_buf: u64,
+    rip: u64,
+    page_sz: u64,
+) -> FetchDecodeTrapped needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    if rip == 0u64 {
+        return .NullRip
+    }
+    let buf: [u8; 15] = [0u8; 15]
+    let have = match fetch_bytes_trapped(trap_buf, rip, page_sz, false, mut buf) {
+        .Ok(n) => n
+        .Fault(info) => return .Fault(info)
+        .Err(me) => return .Error(me)
+    }
+    if have == 0u64 {
+        return .Decode(.Empty)
+    }
+    let dec = x86_decode_ext.decode_ir(buf[0u64..have], rip)
+    if dec is .Err(.Truncated { .. }) && have < 15u64 {
+        match fetch_bytes_trapped(trap_buf, rip, page_sz, true, mut buf) {
+            .Ok(n2) => {
+                if n2 > have {
+                    have = n2
+                    dec = x86_decode_ext.decode_ir(buf[0u64..have], rip)
+                }
+            }
+            .Fault(info) => return .Fault(info)
+            .Err(me) => return .Error(me)
+        }
+    }
+    match move dec {
+        .Ok(ins) => .Ok(move ins)
+        .Err(e) => .Decode(map_ext_decode_err_local(e, buf[0u64..have]))
+    }
+}
+
+priv enum BlockDecodeTrapped {
+    Ok(Vec<x86_ir.DecodedInsn>)
+    NullRip
+    Decode(x86_decode_mini.DecodeError)
+    Fault(port_signals.FaultInfo)
+    Error(x86_exec.ExecError)
+}
+
+priv fn clone_decoded_insn_local(ins: x86_ir.DecodedInsn) -> x86_ir.DecodedInsn {
+    x86_ir.DecodedInsn {
+        ip: ins.ip
+        len: ins.len
+        mnemonic: ins.mnemonic
+        op_count: ins.op_count
+        ops: ins.ops
+        flow: ins.flow
+        cond: ins.cond
+        flags: ins.flags
+        op_size_bits: ins.op_size_bits
+        addr_size_bits: ins.addr_size_bits
+        gpr_read_mask: ins.gpr_read_mask
+        gpr_write_mask: ins.gpr_write_mask
+        flag_read_mask: ins.flag_read_mask
+        flag_write_mask: ins.flag_write_mask
+        rounding_control: ins.rounding_control
+    }
+}
+
+/// Trap-safe equivalent of `x86_jit.decode_guest_block`. Uses `decode_cache` on
+/// hits and trapped `fetch_bytes_trapped` on misses (populating `decode_cache`
+/// when `allow_cache` is `true` so subsequent `call [iat]` fast-path peeks hit);
+/// stops cleanly before a faulting trailing page once at least one instruction
+/// has been decoded.
+priv fn decode_guest_block_trapped(
+    trap_buf: u64,
+    entry_rip: u64,
+    max_insns: u32,
+    max_bytes: u32,
+    page_sz: u64,
+    mut decode_cache: x86_exec.DecodeCache,
+    allow_cache: bool,
+) -> BlockDecodeTrapped needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    if max_insns == 0u32 || max_bytes == 0u32 {
+        return .Error(.InvalidArgument)
+    }
+    let out: Vec<x86_ir.DecodedInsn> = []
+    let rip = entry_rip
+    let count: u32 = 0u32
+    let total_bytes: u32 = 0u32
+    while count < max_insns {
+        let from_cache = false
+        let fetched: FetchDecodeTrapped = if allow_cache && decode_cache.peek(rip).is_some() {
+            from_cache = true
+            match move decode_cache.lookup(rip) {
+                .Some(ins) => .Ok(move ins)
+                .None => {
+                    from_cache = false
+                    decode_one_trapped(trap_buf, rip, page_sz)
+                }
+            }
+        } else {
+            decode_one_trapped(trap_buf, rip, page_sz)
+        }
+        match move fetched {
+            .Ok(ins) => {
+                if allow_cache && !from_cache && ins.is_valid() {
+                    decode_cache.insert(clone_decoded_insn_local(ins))
+                }
+                let ilen = ins.len.to_u32()
+                if ilen == 0u32 || total_bytes > max_bytes || ilen > max_bytes - total_bytes {
+                    break
+                }
+                let flow = ins.flow
+                let nxt = ins.next_ip()
+                out.push(move ins)
+                count += 1u32
+                total_bytes += ilen
+                if flow != .Next || nxt <= rip {
+                    break
+                }
+                rip = nxt
+            }
+            .NullRip => {
+                if count == 0u32 { return .NullRip }
+                break
+            }
+            .Decode(de) => {
+                if count == 0u32 { return .Decode(de) }
+                break
+            }
+            .Fault(info) => {
+                if count == 0u32 { return .Fault(info) }
+                break
+            }
+            .Error(me) => {
+                if count == 0u32 { return .Error(.Mem(me)) }
+                break
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn decode_block_for_burst(
+    trap_buf: u64,
+    entry_rip: u64,
+    max_insns: u32,
+    max_bytes: u32,
+    page_sz: u64,
+    mut decode_cache: x86_exec.DecodeCache,
+) -> BlockDecodeTrapped needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    if trap_buf != 0u64 {
+        return decode_guest_block_trapped(
+            trap_buf, entry_rip, max_insns, max_bytes, page_sz, mut decode_cache, true,
+        )
+    }
+    try {
+        .Ok(x86_jit.decode_guest_block(entry_rip, max_insns, max_bytes, mut decode_cache)?)
+    } catch {
+        x86_jit.JitError.Decode(de) => .Decode(de)
+        x86_jit.JitError.Exec(.NullAddress) => .NullRip
+        e => .Error(map_jit_err(e))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct `call`/`jmp` helpers (shared by trapped interpreter and `ic_miss`
+// fast path; avoids TOCTOU on `call [iat]` and skips `step_detail_with`).
+// ---------------------------------------------------------------------------
+
+priv fn read_gpr_from_buf(
+    cpu_buf_addr: u64,
+    r: x86_ir.Reg,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let v = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_GPR + r.index().to_u64() * 8u64)
+    match r.bit_width() {
+        64u16 => v
+        32u16 => v & 0xFFFF_FFFFu64
+        16u16 => v & 0xFFFFu64
+        8u16 => if r.is_high8() { (v >> 8u64) & 0xFFu64 } else { v & 0xFFu64 }
+        _ => v
+    }
+}
+
+@overflow(wrap)
+priv fn eff_addr_from_buf(
+    cpu_buf_addr: u64,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    ctx: x86_interp.InterpCtx,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let addr = mem.disp.cast_unsigned()
+    let is_a32 = addr_size_bits == 32u8
+    if !mem.base.is_none() {
+        if mem.base == .RIP {
+            addr += next_ip
+        } else if mem.base == .EIP {
+            addr += next_ip & 0xFFFF_FFFFu64
+            is_a32 = true
+        } else {
+            if mem.base.is_gpr() && mem.base.bit_width() == 32u16 {
+                is_a32 = true
+            }
+            addr += read_gpr_from_buf(cpu_buf_addr, mem.base)
+        }
+    }
+    if !mem.index.is_none() {
+        if mem.index.is_gpr() && mem.index.bit_width() == 32u16 {
+            is_a32 = true
+        }
+        let scale: u64 = if mem.scale == 0u8 { 1u64 } else { mem.scale.to_u64() }
+        addr += read_gpr_from_buf(cpu_buf_addr, mem.index) * scale
+    }
+    if is_a32 {
+        addr &= 0xFFFF_FFFFu64
+    }
+    let seg: u64 = match mem.seg {
+        .GS => if ctx.gs_base != 0u64 {
+            ctx.gs_base
+        } else {
+            port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_TEB)
+        }
+        .FS => ctx.fs_base
+        _ => 0u64
+    }
+    addr + seg
+}
+
+@derive(Copy)
+priv enum CallJmpStep {
+    NotHandled
+    Continue
+    Done(x86_exec.JitBurstOutcome)
+}
+
+@overflow(wrap)
+priv fn try_step_call_or_jmp_in_buf(
+    mut slot: JitExecInner,
+    trap_buf: u64,
+    cpu_buf_addr: u64,
+    mut cpu: x86_cpu.Cpu,
+    mut cpu_in_buf: bool,
+    saved_ic: u64,
+    saved_ctx: u64,
+    saved_table: u64,
+    cur_rip: u64,
+    ins: x86_ir.DecodedInsn,
+    ctx: x86_interp.InterpCtx,
+    hooks: x86_exec.HookRegistry,
+    mut stats: x86_exec.JitBurstStats,
+) -> CallJmpStep needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    if (ins.mnemonic != .Call && ins.mnemonic != .Jmp) || ins.op_count != 1u8 {
+        return .NotHandled
+    }
+    let op0 = ins.op(0u8)
+    let next_ip = ins.next_ip()
+    let target: u64 = match op0.kind {
+        .NearBranch | .Imm => op0.imm
+        .Reg => {
+            if !op0.reg.is_gpr() || op0.reg.bit_width() != 64u16 {
+                return .NotHandled
+            }
+            if cpu_in_buf {
+                read_gpr_from_buf(cpu_buf_addr, op0.reg)
+            } else {
+                cpu.read_gpr(op0.reg)
+            }
+        }
+        .Mem => {
+            if x86_interp.op_bits(ins, 0u8) != 64u32 {
+                return .NotHandled
+            }
+            let ea = if cpu_in_buf {
+                eff_addr_from_buf(cpu_buf_addr, op0.mem, ins.addr_size_bits, next_ip, ctx)
+            } else {
+                x86_interp.eff_addr(cpu, op0.mem, ins.addr_size_bits, next_ip, ctx)
+            }
+            match read_u64_maybe_trapped(trap_buf, ea, ctx.tso) {
+                .Ok(v) => v
+                .Err(me) => {
+                    if cpu_in_buf {
+                        let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
+                    }
+                    cpu.rip = cur_rip
+                    return .Done(.MemFault { rip: cur_rip, err: me, stats })
+                }
+                .Fault(info) => {
+                    if cpu_in_buf {
+                        let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
+                    }
+                    cpu.rip = cur_rip
+                    slot.last_hw_fault = .Some(hw_fault_from_info(info, cur_rip, false, false))
+                    return .Done(.MemFault { rip: cur_rip, err: .Fault, stats })
+                }
+            }
+        }
+        _ => return .NotHandled
+    }
+
+    if ins.mnemonic == .Call {
+        if hooks.is_host_target(target) {
+            if cpu_in_buf {
+                if (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)) is .Err(e) {
+                    return .Done(.Error { err: e, stats })
+                }
+            }
+            cpu.rip = next_ip
+            stats.steps += 1u64
+            stats.interp_insns += 1u64
+            return .Done(.Stopped {
+                stop: .HostCall { target_va: target, return_rip: next_ip }
+                call_rip: cur_rip
+                stats
+            })
+        }
+        let rsp = if cpu_in_buf {
+            port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_GPR + x86_cpu.GPR_RSP * 8u64)
+        } else {
+            cpu.gpr[x86_cpu.GPR_RSP]
+        }
+        let new_rsp = std.u64.wrapping_sub(rsp, 8u64)
+        match write_u64_maybe_trapped(trap_buf, new_rsp, next_ip, ctx.tso) {
+            .Ok(_) => {}
+            .Err(me) => {
+                if cpu_in_buf {
+                    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
+                }
+                cpu.rip = cur_rip
+                return .Done(.MemFault { rip: cur_rip, err: me, stats })
+            }
+            .Fault(info) => {
+                if cpu_in_buf {
+                    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
+                }
+                cpu.rip = cur_rip
+                slot.last_hw_fault = .Some(hw_fault_from_info(info, cur_rip, false, false))
+                return .Done(.MemFault { rip: cur_rip, err: .Fault, stats })
+            }
+        }
+        if cpu_in_buf {
+            port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_GPR + x86_cpu.GPR_RSP * 8u64, new_rsp)
+            port_guest_mem.GuestMemSys.wr_u8(cpu_buf_addr + x86_cpu.OFF_LAST_BITS + x86_cpu.GPR_RSP, 64u8)
+            port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_RIP, target)
+            cpu.rip = target
+        } else {
+            cpu.write_gpr(.RSP, new_rsp)
+            cpu.rip = target
+        }
+        stats.steps += 1u64
+        stats.interp_insns += 1u64
+        return .Continue
+    }
+
+    // `.Jmp`
+    if hooks.is_host_target(target) {
+        let rsp = if cpu_in_buf {
+            port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_GPR + x86_cpu.GPR_RSP * 8u64)
+        } else {
+            cpu.gpr[x86_cpu.GPR_RSP]
+        }
+        let ret_addr = match read_u64_maybe_trapped(trap_buf, rsp, ctx.tso) {
+            .Ok(v) => v
+            .Err(me) => {
+                if cpu_in_buf {
+                    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
+                }
+                cpu.rip = cur_rip
+                return .Done(.MemFault { rip: cur_rip, err: me, stats })
+            }
+            .Fault(info) => {
+                if cpu_in_buf {
+                    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
+                }
+                cpu.rip = cur_rip
+                slot.last_hw_fault = .Some(hw_fault_from_info(info, cur_rip, false, false))
+                return .Done(.MemFault { rip: cur_rip, err: .Fault, stats })
+            }
+        }
+        if cpu_in_buf {
+            if (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)) is .Err(e) {
+                return .Done(.Error { err: e, stats })
+            }
+        }
+        cpu.write_gpr(.RSP, std.u64.wrapping_add(rsp, 8u64))
+        cpu.rip = ret_addr
+        stats.steps += 1u64
+        stats.interp_insns += 1u64
+        return .Done(.Stopped {
+            stop: .HostCall { target_va: target, return_rip: ret_addr }
+            call_rip: cur_rip
+            stats
+        })
+    }
+    if cpu_in_buf {
+        port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_RIP, target)
+    }
+    cpu.rip = target
+    stats.steps += 1u64
+    stats.interp_insns += 1u64
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// Single-instruction trapped interpreter step
+// ---------------------------------------------------------------------------
+
+priv fn finish_step_stop(
+    mut cpu: x86_cpu.Cpu,
+    cur_rip: u64,
+    step_res: Result<x86_interp.StepStop, port_guest_mem.MemError>,
+    mut stats: x86_exec.JitBurstStats,
+) -> Option<x86_exec.JitBurstOutcome> {
+    match step_res {
+        .Err(me) => {
+            cpu.rip = cur_rip
+            .Some(.MemFault { rip: cur_rip, err: me, stats })
+        }
+        .Ok(stop) => {
+            stats.steps += 1u64
+            stats.interp_insns += 1u64
+            if stop == .Step {
+                .None
+            } else {
+                let crip = if stop is .HostCall { .. } || stop is .Syscall { .. } { cur_rip } else { 0u64 }
+                .Some(.Stopped { stop, call_rip: crip, stats })
+            }
+        }
+    }
+}
+
+priv fn step_interp_trapped(
+    mut slot: JitExecInner,
+    trap_buf: u64,
+    page_sz: u64,
+    cpu_buf_addr: u64,
+    mut cpu: x86_cpu.Cpu,
+    mut cpu_in_buf: bool,
+    saved_ic: u64,
+    saved_ctx: u64,
+    saved_table: u64,
+    host_fpcr: u64,
+    host_fpcr_loaded: bool,
+    ctx: x86_interp.InterpCtx,
+    mut decode_cache: x86_exec.DecodeCache,
+    hooks: x86_exec.HookRegistry,
+    mut stats: x86_exec.JitBurstStats,
+) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    let cur_rip = cpu.rip
+    if cur_rip == 0u64 {
+        if cpu_in_buf {
+            let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
+            cpu.rip = 0u64
+        }
+        return .Some(.NullRip { stats })
+    }
+
+    // Fast direct `call`/`jmp` when `cur_rip` is already cached (avoids flushing
+    // `cpu_buf` on non-host calls and avoids re-entering `step_detail_with`).
+    let peek_handled = false
+    let ins_opt: Option<x86_ir.DecodedInsn> = .None
+    if decode_cache.peek(cur_rip).is_some() {
+        match move (try decode_cache.decode_guest(cur_rip)) {
+            .Ok(i) => { ins_opt = .Some(move i) }
+            .Err(.NullAddress) => {
+                if cpu_in_buf {
+                    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
+                }
+                cpu.rip = 0u64
+                return .Some(.NullRip { stats })
+            }
+            .Err(.Decode(de)) => {
+                if cpu_in_buf {
+                    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
+                }
+                cpu.rip = cur_rip
+                return .Some(.DecodeErr { rip: cur_rip, err: de, stats })
+            }
+            .Err(e) => {
+                if cpu_in_buf {
+                    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
+                }
+                return .Some(.Error { err: e, stats })
+            }
+        }
+    } else {
+        match move decode_one_trapped(trap_buf, cur_rip, page_sz) {
+            .Ok(i) => { ins_opt = .Some(move i) }
+            .NullRip => {
+                if cpu_in_buf {
+                    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
+                }
+                cpu.rip = 0u64
+                return .Some(.NullRip { stats })
+            }
+            .Decode(de) => {
+                if cpu_in_buf {
+                    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
+                }
+                cpu.rip = cur_rip
+                return .Some(.DecodeErr { rip: cur_rip, err: de, stats })
+            }
+            .Fault(info) => {
+                if cpu_in_buf {
+                    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
+                }
+                cpu.rip = cur_rip
+                slot.last_hw_fault = .Some(hw_fault_from_info(info, cur_rip, true, false))
+                return .Some(.MemFault { rip: cur_rip, err: .Fault, stats })
+            }
+            .Error(me) => {
+                if cpu_in_buf {
+                    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
+                }
+                return .Some(.Error { err: .Mem(me), stats })
+            }
+        }
+    }
+    let .Some(ins) = move ins_opt else { return .Some(.Error { err: .InvalidArgument, stats }) }
+
+    match try_step_call_or_jmp_in_buf(
+        mut slot, trap_buf, cpu_buf_addr, mut cpu, mut cpu_in_buf,
+        saved_ic, saved_ctx, saved_table, cur_rip, ins, ctx, hooks, mut stats,
+    ) {
+        .Done(o) => return .Some(o)
+        .Continue => { peek_handled = true }
+        .NotHandled => {}
+    }
+    if peek_handled {
+        return .None
+    }
+
+    if cpu_in_buf {
+        if (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)) is .Err(e) {
+            return .Some(.Error { err: e, stats })
+        }
+    }
+    if host_fpcr_loaded && interp_insn_needs_host_fpcr(ins) {
+        set_fpcr_cached(mut slot, host_fpcr)
+    }
+
+    let single_host: u64 = 0u64
+    let jcc_is_host = false
+    if !x86_interp.jcc_cond(ins.mnemonic).is_none() && ins.op_count == 1u8 {
+        let op0 = ins.op(0u8)
+        if (op0.kind == .NearBranch || op0.kind == .Imm) && hooks.is_host_target(op0.imm) {
+            single_host = op0.imm
+            jcc_is_host = true
+        }
+    }
+
+    if !interp_insn_may_fault_mem(ins) && !jcc_is_host {
+        let sres = try x86_interp.step_detail_with(mut cpu, ins, ctx) { va =>
+            single_host != 0u64 && va == single_host
+        }
+        return finish_step_stop(mut cpu, cur_rip, sres, mut stats)
+    }
+
+    // Memory-touching (or host-tail `jcc`) instruction: run inside the zero-heap
+    // `@c_fn` trampoline under `port_signals.with_fault_trap`.
+    cpu.rip = cur_rip
+    if (try x86_exec.write_cpu_raw(cpu_buf_addr, cpu)) is .Err(e) {
+        return .Some(.Error { err: e, stats })
+    }
+    let pkt = trap_buf + TRAP_BUF_OFF_PKT
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_MODE, STEP_MODE_STEP)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_CPU_BUF, cpu_buf_addr)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_PAGE_SZ, page_sz)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_SINGLE_HOST_VA, single_host)
+    write_pkt_ctx(pkt, ctx)
+
+    match (try ExecTrap.run_step_trap(trap_buf + TRAP_BUF_OFF_GUARD, pkt)) {
+        .Ok(.Faulted(info)) => {
+            let stage = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_STAGE)
+            cpu.rip = cur_rip
+            slot.last_hw_fault = .Some(hw_fault_from_info(info, cur_rip, stage == 0u64, false))
+            .Some(.MemFault { rip: cur_rip, err: .Fault, stats })
+        }
+        .Ok(.Ok(_)) => {
+            let tag = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_TAG)
+            let out_a = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_A)
+            let out_b = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_B)
+            if tag == STEP_TAG_NULL_RIP {
+                cpu.rip = 0u64
+                return .Some(.NullRip { stats })
+            }
+            if tag == STEP_TAG_MEM_ERR {
+                cpu.rip = cur_rip
+                return .Some(.MemFault { rip: cur_rip, err: decode_mem_err(out_a), stats })
+            }
+            if tag == STEP_TAG_DECODE_ERR {
+                let raw: [u8; 15] = [0u8; 15]
+                let n = if out_a > 15u64 { 15u64 } else { out_a }
+                if n > 0u64 {
+                    port_guest_mem.GuestMemSys.read_into(pkt + SP_BYTES, mut raw, n)
+                }
+                let de: x86_decode_mini.DecodeError = if n == 0u64 {
+                    .Empty
+                } else {
+                    match x86_decode_ext.decode_ir(raw[0u64..n], cur_rip) {
+                        .Ok(_) => .InvalidModRm { rip: cur_rip }
+                        .Err(e) => map_ext_decode_err_local(e, raw[0u64..n])
+                    }
+                }
+                cpu.rip = cur_rip
+                return .Some(.DecodeErr { rip: cur_rip, err: de, stats })
+            }
+            if (try x86_exec.read_cpu_raw_into(cpu_buf_addr, mut cpu)) is .Err(e) {
+                return .Some(.Error { err: e, stats })
+            }
+            let stop: x86_interp.StepStop = match tag {
+                1u64 => .Step
+                2u64 => .Returned
+                3u64 => .HostCall { target_va: out_a, return_rip: out_b }
+                4u64 => .Syscall { next_rip: out_a }
+                5u64 => .Breakpoint { rip: out_a }
+                6u64 => .Ud2 { rip: out_a }
+                7u64 => .DivideByZero { rip: out_a }
+                8u64 => .DivideOverflow { rip: out_a }
+                9u64 => .GeneralProtection { rip: out_a }
+                10u64 => .StepLimit
+                11u64 => .Unimplemented {
+                    rip: out_a
+                    mnemonic: x86_ir.Mnemonic.from_u16(out_b.to_u16()) ?? .Invalid
+                }
+                _ => return .Some(.Error { err: .InvalidArgument, stats })
+            }
+            finish_step_stop(mut cpu, cur_rip, .Ok(stop), mut stats)
+        }
+        .Err(.NotInstalled) => {
+            let sres = try x86_interp.step_detail_with(mut cpu, ins, ctx) { va =>
+                hooks.is_host_target(va)
+            }
+            finish_step_stop(mut cpu, cur_rip, sres, mut stats)
+        }
+        .Err(_) => .Some(.Error { err: .JitUnavailable, stats })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trapped JIT/AOT block invocation and pinned GPR/XMM/NZCV/RIP recovery
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum JitCallExecResult {
+    Ok(x86_jit.BlockExecResult, u64)
+    Fault {
+        sig: i32
+        fault_addr: u64
+        esr: u32
+        pc: u64
+        is_write: bool
+        is_lse2_align: bool
+    }
+    Err(x86_jit.JitError)
+}
+
+priv fn decode_jit_return_buf(
+    cpu_buf_addr: u64,
+    clamped: u64,
+    raw_x0: u64,
+    mut frame: port_guest_mem.CallFrame,
+) -> (x86_jit.BlockExecResult, u64) needs { port_guest_mem.GuestMemSys } {
+    frame.gpr[0u64] = raw_x0
+    let after_raw: u64 = 0u64
+    let raw_target: u64 = 0u64
+    port_guest_mem.GuestMemSys.rd_u128(cpu_buf_addr + x86_cpu.OFF_BUDGET, mut after_raw, mut raw_target)
+    let next_rip = if raw_x0 == x86_jit.EXIT_BAILOUT {
+        port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_RIP)
+    } else {
+        raw_x0
+    }
+    let missed_ic = if raw_target >= 3u64 {
+        port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_CTX_ENTRY)
+    } else {
+        0u64
+    }
+    let after = after_raw.cast_signed()
+    let reason = x86_jit.BlockExitReason.from_u64(raw_target) ?? .Bailout
+    let executed = if after >= 0i64 && after.cast_unsigned() <= clamped {
+        clamped - after.cast_unsigned()
+    } else if after < 0i64 {
+        clamped + std.i64.unsigned_abs(after)
+    } else {
+        0u64
+    }
+    (
+        x86_jit.BlockExecResult {
+            raw_x0
+            next_rip
+            reason
+            insns_executed: executed
+        },
+        missed_ic,
+    )
+}
+
+priv fn call_block_pinned_maybe_trapped(
+    trap_buf: u64,
+    enter_stub: u64,
+    host_addr: u64,
+    cpu_buf_addr: u64,
+    budget: u64,
+    mut frame: port_guest_mem.CallFrame,
+) -> JitCallExecResult needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    if enter_stub == 0u64 || host_addr == 0u64 {
+        return .Err(.BlockNotEmitted)
+    }
+    if cpu_buf_addr == 0u64 {
+        return .Err(.Exec(.NullAddress))
+    }
+    if trap_buf == 0u64 || !ExecTrap.is_trapped() {
+        return match (try x86_jit.exec_block_pinned_in_place(enter_stub, host_addr, cpu_buf_addr, 0u64, budget, mut frame)) {
+            .Ok((r, m)) => .Ok(r, m)
+            .Err(e) => .Err(e)
+        }
+    }
+    let clamped = if budget > x86_jit.MAX_PINNED_JIT_BUDGET { x86_jit.MAX_PINNED_JIT_BUDGET } else { budget }
+    port_guest_mem.GuestMemSys.wr_u128(cpu_buf_addr + x86_cpu.OFF_BUDGET, clamped, host_addr)
+    port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_IC_TABLE, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_CTX_ENTRY, 0u64)
+    let regs_va = trap_buf + TRAP_BUF_OFF_REGS
+    let xmm_va = trap_buf + TRAP_BUF_OFF_XMM
+    match (try ExecTrap.call_jit(enter_stub, cpu_buf_addr, regs_va, xmm_va)) {
+        .Ok(.Returned { value }) => {
+            let (r, m) = decode_jit_return_buf(cpu_buf_addr, clamped, value, mut frame)
+            .Ok(r, m)
+        }
+        .Ok(.Faulted { sig, fault_addr, esr, pc, is_write, is_lse2_align }) => {
+            .Fault { sig, fault_addr, esr, pc, is_write, is_lse2_align }
+        }
+        .Err(.NotInstalled) => match (try port_guest_mem.call_jit(enter_stub, cpu_buf_addr)) {
+            .Ok(value) => {
+                let (r, m) = decode_jit_return_buf(cpu_buf_addr, clamped, value, mut frame)
+                .Ok(r, m)
+            }
+            .Err(me) => .Err(.Mem(me))
+        }
+        .Err(_) => .Err(.Exec(.JitUnavailable))
+    }
+}
+
+priv fn call_block_unpinned_maybe_trapped(
+    trap_buf: u64,
+    host_addr: u64,
+    cpu_buf_addr: u64,
+    ic_table: u64,
+    budget: u64,
+    mut frame: port_guest_mem.CallFrame,
+) -> JitCallExecResult needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    if host_addr == 0u64 {
+        return .Err(.BlockNotEmitted)
+    }
+    if cpu_buf_addr == 0u64 {
+        return .Err(.Exec(.NullAddress))
+    }
+    if trap_buf == 0u64 || !ExecTrap.is_trapped() {
+        return match (try x86_jit.exec_block_in_place(host_addr, cpu_buf_addr, ic_table, budget, mut frame)) {
+            .Ok((r, m)) => .Ok(r, m)
+            .Err(e) => .Err(e)
+        }
+    }
+    let clamped = if budget > x86_jit.MAX_JIT_BUDGET { x86_jit.MAX_JIT_BUDGET } else { budget }
+    port_guest_mem.GuestMemSys.wr_u128(cpu_buf_addr + x86_cpu.OFF_BUDGET, clamped, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_IC_TABLE, ic_table)
+    port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_CTX_ENTRY, 0u64)
+    let regs_va = trap_buf + TRAP_BUF_OFF_REGS
+    match (try ExecTrap.call_jit(host_addr, cpu_buf_addr, regs_va, 0u64)) {
+        .Ok(.Returned { value }) => {
+            let (r, m) = decode_jit_return_buf(cpu_buf_addr, clamped, value, mut frame)
+            .Ok(r, m)
+        }
+        .Ok(.Faulted { sig, fault_addr, esr, pc, is_write, is_lse2_align }) => {
+            .Fault { sig, fault_addr, esr, pc, is_write, is_lse2_align }
+        }
+        .Err(.NotInstalled) => match (try port_guest_mem.call_jit(host_addr, cpu_buf_addr)) {
+            .Ok(value) => {
+                let (r, m) = decode_jit_return_buf(cpu_buf_addr, clamped, value, mut frame)
+                .Ok(r, m)
+            }
+            .Err(me) => .Err(.Mem(me))
+        }
+        .Err(_) => .Err(.Exec(.JitUnavailable))
+    }
+}
+
+priv fn pc_in_pinned_stub_prologue_or_restore(
+    slot: JitExecInner,
+    enter_va: u64,
+    clean_pc: u64,
+) -> bool {
+    if enter_va != 0u64 && clean_pc >= enter_va && (clean_pc - enter_va) < PINNED_STUB_ENTER_BYTES {
+        return true
+    }
+    for bank in slot.pinned_stub_banks {
+        let ev = bank.enter()
+        if ev != 0u64 && clean_pc >= ev && (clean_pc - ev) < PINNED_STUB_ENTER_BYTES {
+            return true
+        }
+        let xv = bank.exit()
+        if xv != 0u64 && clean_pc >= xv + PINNED_STUB_EXIT_RESTORE_OFF && clean_pc < xv + PINNED_STUB_EXIT_END_OFF {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_fast_thunk_by_pc(slot: JitExecInner, clean_pc: u64) -> Option<u64> {
+    if slot.fast_thunk_code.is_empty() {
+        return .None
+    }
+    let max_bytes = x86_jit.FAST_THUNK_MAX_WORDS * 4u64
+    for va in slot.fast_thunk_vas {
+        if slot.fast_thunk_code.lookup(va) is .Some(cva) {
+            if cva != 0u64 && clean_pc >= cva && (clean_pc - cva) < max_bytes {
+                return .Some(va)
+            }
+        }
+    }
+    .None
+}
+
+priv fn trace_matched_block_pc(
+    slot: JitExecInner,
+    trap_buf: u64,
+    page_sz: u64,
+    entry_rip: u64,
+    host_addr: u64,
+    host_bytes: u32,
+    guest_bytes: u32,
+    insn_count: u32,
+    is_pinned: bool,
+    guarded_indirect_call: bool,
+    base_opts: x86_jit.JitOptions,
+    use_stubs_hint: bool,
+    clean_pc: u64,
+    mut decode_cache: x86_exec.DecodeCache,
+) -> Option<x86_jit.BlockPcTrace> needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    if entry_rip == 0u64 || host_addr == 0u64 || clean_pc < host_addr {
+        return .None
+    }
+    let byte_off = clean_pc - host_addr
+    if host_bytes != 0u32 && byte_off >= host_bytes.to_u64() {
+        return .None
+    }
+    let pc_word_off = byte_off / 4u64
+    let max_i = if insn_count == 0u32 { slot.cfg.max_block_insns } else { insn_count }
+    let max_b = if guest_bytes == 0u32 { slot.cfg.max_block_bytes } else { guest_bytes }
+    let .Ok(insns) = move decode_guest_block_trapped(
+        trap_buf, entry_rip, max_i, max_b, page_sz, mut decode_cache, false,
+    ) else {
+        return .None
+    }
+    if insns.is_empty() {
+        return .None
+    }
+    let opts = base_opts
+    opts.pin_regs = is_pinned
+    if is_pinned {
+        opts.use_stubs = true
+    } else if use_stubs_hint {
+        opts.use_stubs = true
+    }
+    let enable_ic = slot.ic_capacity > 0u32
+    let want_words = (host_bytes / 4u32)
+
+    let modes: [x86_jit.StubEmitMode; 3] = if opts.use_stubs {
+        [.Direct, .Indirect, .None]
+    } else {
+        [.None, .Direct, .Indirect]
+    }
+    let fallback: Option<x86_jit.BlockPcTrace> = .None
+    for mode in modes {
+        if mode != .None && !opts.use_stubs {
+            continue
+        }
+        let sopts = x86_jit.StubCompileOptions {
+            mode
+            guard_indirect_call: guarded_indirect_call
+            enable_ic
+            enable_ras: true
+        }
+        for live_out in [x86_jit.FLAG_ALL, 0u8] {
+            if x86_jit.trace_block_pc(insns.view_of(), opts, live_out, sopts, pc_word_off) is .Some(tr) {
+                if want_words == 0u32 || tr.total_words == want_words {
+                    return .Some(tr)
+                }
+                if fallback.is_none() && tr.matched_insn {
+                    fallback = .Some(tr)
+                }
+            }
+        }
+    }
+    // Retry with un-pinned/default flag-and-stub knobs if `AotCodeTable` was built
+    // with `JitOptions.new_pinned()` / `new_tuned()` while `slot.cfg` differed slightly.
+    let alt_opts = if is_pinned { x86_jit.JitOptions.new_pinned() } else { x86_jit.JitOptions.new_tuned() }
+    let alt_sopts = x86_jit.StubCompileOptions {
+        mode: .Direct
+        guard_indirect_call: guarded_indirect_call
+        enable_ic
+        enable_ras: true
+    }
+    for live_out in [x86_jit.FLAG_ALL, 0u8] {
+        if x86_jit.trace_block_pc(insns.view_of(), alt_opts, live_out, alt_sopts, pc_word_off) is .Some(tr) {
+            if want_words == 0u32 || tr.total_words == want_words {
+                return .Some(tr)
+            }
+            if fallback.is_none() && tr.matched_insn {
+                fallback = .Some(tr)
+            }
+        }
+    }
+    fallback
+}
+
+/// Recover full architectural `Cpu` state (pinned GPRs, lazy-loaded pinned
+/// `XMM0..15`, live `NZCV` flags, and exact faulting `guest_rip`) after
+/// `call_jit_trapped_with_state` returns `.Faulted`, store `JitHwFault` on
+/// `slot.last_hw_fault`, and return `JitBurstOutcome.MemFault`.
+@overflow(wrap)
+priv fn recover_jit_hw_fault(
+    mut slot: JitExecInner,
+    trap_buf: u64,
+    page_sz: u64,
+    cpu_buf_addr: u64,
+    mut cpu: x86_cpu.Cpu,
+    mut cpu_in_buf: bool,
+    saved_ic: u64,
+    saved_ctx: u64,
+    saved_table: u64,
+    entry_rip: u64,
+    enter_va: u64,
+    blk_is_pinned: bool,
+    clamped_budget: u64,
+    eff_opts: x86_jit.JitOptions,
+    use_stubs: bool,
+    aot: AotCodeTable,
+    mut decode_cache: x86_exec.DecodeCache,
+    sig: i32,
+    fault_addr: u64,
+    esr: u32,
+    pc: u64,
+    is_write: bool,
+    is_lse2_align: bool,
+    mut stats: x86_exec.JitBurstStats,
+) -> x86_exec.JitBurstOutcome needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    let regs_va = trap_buf + TRAP_BUF_OFF_REGS
+    let xmm_va = trap_buf + TRAP_BUF_OFF_XMM
+    let clean_pc = pc & port_signals.VA_MASK_48
+    let cpsr = port_guest_mem.GuestMemSys.rd_u64(regs_va + 33u64 * 8u64)
+
+    let snap_xcpu = port_guest_mem.GuestMemSys.rd_u64(regs_va + x86_jit.PINNED_CPU_REG.to_u64() * 8u64)
+    let snap_xbud = port_guest_mem.GuestMemSys.rd_u64(regs_va + x86_jit.PINNED_BUDGET_REG.to_u64() * 8u64)
+    let pinned_live = blk_is_pinned
+        && snap_xcpu == cpu_buf_addr
+        && !pc_in_pinned_stub_prologue_or_restore(slot, enter_va, clean_pc)
+
+    if pinned_live {
+        for i in 0u64..16u64 {
+            let hreg = x86_jit.PINNED_GPR_MAP[i].to_u64()
+            let v = port_guest_mem.GuestMemSys.rd_u64(regs_va + hreg * 8u64)
+            port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_GPR + i * 8u64, v)
+        }
+        // `XBUD_FLAG_XMM_UNLOADED` (bit 2) is set until `stub_reload_xmm` loads
+        // `v16..v31` and clears bit 2; mirror `emit_pinned_exit_body` (`tbnz #2`).
+        // `XBUD_FLAG_YMM_DIRTY` (bit 1) indicates live non-zero `cpu.ymm_hi` already
+        // maintained eagerly in `cpu_buf_addr`, so `ymm_hi` is never cleared here.
+        if (snap_xbud & x86_jit.XBUD_FLAG_XMM_UNLOADED) == 0u64 {
+            port_guest_mem.GuestMemSys.copy(
+                cpu_buf_addr + x86_cpu.OFF_XMM,
+                xmm_va,
+                port_signals.JIT_XMM_SNAP_BYTES,
+            )
+        }
+    }
+
+    // Reverse-locate the faulting block (supports multi-block direct/indirect chaining).
+    let guest_rip = entry_rip
+    let trace_opt: Option<x86_jit.BlockPcTrace> = .None
+    let matched_insn_count: u32 = 0u32
+    if slot.cache.find_block_by_host_pc(clean_pc) is .Some(m) {
+        guest_rip = m.entry_rip
+        matched_insn_count = m.insn_count
+        trace_opt = trace_matched_block_pc(
+            slot, trap_buf, page_sz, m.entry_rip, m.host_addr, m.host_bytes,
+            m.guest_bytes, m.insn_count, m.is_pinned, m.guarded_indirect_call,
+            eff_opts, use_stubs, clean_pc, mut decode_cache,
+        )
+    } else if blk_is_pinned && find_fast_thunk_by_pc(slot, clean_pc) is .Some(ft_va) {
+        guest_rip = ft_va
+    } else if slot.has_aot && aot_find_block_by_host_pc(aot, clean_pc) is .Some((arip, aent)) {
+        guest_rip = arip
+        matched_insn_count = aent.insn_count
+        trace_opt = trace_matched_block_pc(
+            slot, trap_buf, page_sz, arip, aent.host_addr, aent.host_bytes,
+            aent.guest_bytes, aent.insn_count, aent.is_pinned, false,
+            eff_opts, true, clean_pc, mut decode_cache,
+        )
+    }
+
+    if trace_opt is .Some(tr) {
+        guest_rip = tr.guest_rip
+    }
+
+    // Compute approximate/exact completed instructions before the faulting instruction.
+    let raw_after: i64 = if pinned_live {
+        snap_xbud.cast_signed() >> 3i64
+    } else if !blk_is_pinned {
+        let x28 = port_guest_mem.GuestMemSys.rd_u64(regs_va + 28u64 * 8u64)
+        if x28 == cpu_buf_addr {
+            port_guest_mem.GuestMemSys.rd_u64(regs_va + 27u64 * 8u64).cast_signed()
+        } else {
+            clamped_budget.cast_signed()
+        }
+    } else {
+        clamped_budget.cast_signed()
+    }
+    let executed: u64 = if raw_after >= 0i64 && raw_after.cast_unsigned() <= clamped_budget {
+        clamped_budget - raw_after.cast_unsigned()
+    } else if raw_after < 0i64 {
+        clamped_budget + std.i64.unsigned_abs(raw_after)
+    } else {
+        0u64
+    }
+    if trace_opt is .Some(tr) {
+        let idx = tr.insn_index.to_u64()
+        if tr.budget_debited_at_entry {
+            let ic = matched_insn_count.to_u64()
+            if ic > idx {
+                let refund = ic - idx
+                executed = if executed >= refund { executed - refund } else { 0u64 }
+            }
+        } else if idx > 0u64 {
+            executed += idx
+        }
+    }
+    stats.blocks_entered += 1u64
+    stats.steps += executed
+    stats.jit_insns += executed
+
+    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
+    if trace_opt is .Some(tr) {
+        x86_jit.apply_trace_flags_from_cpsr(mut cpu, tr, cpsr)
+    }
+    cpu.rip = guest_rip
+    slot.last_fpcr_valid = false
+
+    let classified = port_signals.classify_fault(sig, fault_addr, pc, esr)
+    slot.last_hw_fault = .Some(JitHwFault {
+        fault_addr
+        host_pc: pc
+        guest_rip
+        sig
+        esr
+        ntstatus: classified.ntstatus
+        access_kind: if is_write { port_signals.AccessKind.Write } else { classified.access_kind }
+        is_write
+        is_lse2_align
+        from_jit: true
+    })
+    .MemFault { rip: guest_rip, err: .Fault, stats }
+}
