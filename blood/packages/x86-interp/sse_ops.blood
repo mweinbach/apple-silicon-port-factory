@@ -1,0 +1,681 @@
+/// Legacy scalar and basic 128-bit SSE2 instruction execution.
+///
+/// Reuses `x86_cpu`'s exact x86 NaN propagation, `min`/`max` second-operand-wins, and
+/// integer-conversion saturation helpers, plus software `MXCSR.DAZ` and `MXCSR.FTZ`
+/// subnormal flushing (without mutating host `FPCR`). VEX/EVEX and `YMM`/`ZMM`/`XMM16..31`
+/// encodings return `false` so `step` reports `InterpStop.Unimplemented`.
+namespace x86_interp
+
+priv const F32_SIGN_MASK: u32 = 0x8000_0000u32
+priv const F32_ABS_MASK: u32 = 0x7FFF_FFFFu32
+priv const F32_MIN_NORMAL: u32 = 0x0080_0000u32
+priv const F32_QNAN_BIT: u32 = 0x0040_0000u32
+
+priv const F64_SIGN_MASK: u64 = 0x8000_0000_0000_0000u64
+priv const F64_ABS_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+priv const F64_MIN_NORMAL: u64 = 0x0010_0000_0000_0000u64
+priv const F64_QNAN_BIT: u64 = 0x0008_0000_0000_0000u64
+
+priv fn flush_denorm32(bits: u32, enabled: bool) -> u32 {
+    if enabled && (bits & F32_ABS_MASK) < F32_MIN_NORMAL {
+        bits & F32_SIGN_MASK
+    } else {
+        bits
+    }
+}
+
+priv fn flush_denorm64(bits: u64, enabled: bool) -> u64 {
+    if enabled && (bits & F64_ABS_MASK) < F64_MIN_NORMAL {
+        bits & F64_SIGN_MASK
+    } else {
+        bits
+    }
+}
+
+priv fn read_xmm_or_mem_u32(
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    index: u8,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op = insn.op(index)
+    match op.kind {
+        .Reg => {
+            let .Some(s) = xmm16_index(op.reg) else { return .None }
+            let (lo, _) = cpu.xmm_get(s)
+            .Some(lo.to_u32())
+        }
+        .Mem => {
+            let addr = op_addr(cpu, insn, index, next_ip, ctx)
+            .Some(read_mem(addr, 32u32, ctx.tso)?.to_u32())
+        }
+        _ => .None
+    }
+}
+
+priv fn read_xmm_or_mem_u64(
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    index: u8,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op = insn.op(index)
+    match op.kind {
+        .Reg => {
+            let .Some(s) = xmm16_index(op.reg) else { return .None }
+            let (lo, _) = cpu.xmm_get(s)
+            .Some(lo)
+        }
+        .Mem => {
+            let addr = op_addr(cpu, insn, index, next_ip, ctx)
+            .Some(read_mem(addr, 64u32, ctx.tso)?)
+        }
+        _ => .None
+    }
+}
+
+priv fn read_xmm_or_mem_128(
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    index: u8,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op = insn.op(index)
+    match op.kind {
+        .Reg => {
+            let .Some(s) = xmm16_index(op.reg) else { return .None }
+            .Some(cpu.xmm_get(s))
+        }
+        .Mem => {
+            let addr = op_addr(cpu, insn, index, next_ip, ctx)
+            .Some(read_mem128(addr, ctx.tso)?)
+        }
+        _ => .None
+    }
+}
+
+priv fn exec_mov_scalar(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    is_sd: bool,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op0 = insn.op(0)
+    let op1 = insn.op(1)
+    let bits = if is_sd { 64u32 } else { 32u32 }
+    match op0.kind {
+        .Reg => {
+            let .Some(d) = xmm16_index(op0.reg) else { return false }
+            match op1.kind {
+                .Reg => {
+                    let .Some(s) = xmm16_index(op1.reg) else { return false }
+                    let (d_lo, d_hi) = cpu.xmm_get(d)
+                    let (s_lo, _) = cpu.xmm_get(s)
+                    let new_lo = if is_sd {
+                        s_lo
+                    } else {
+                        (d_lo & 0xFFFF_FFFF_0000_0000u64) | (s_lo & 0xFFFF_FFFFu64)
+                    }
+                    cpu.xmm_set(d, new_lo, d_hi)
+                    true
+                }
+                .Mem => {
+                    let addr = op_addr(cpu, insn, 1, next_ip, ctx)
+                    let v = read_mem(addr, bits, ctx.tso)?
+                    cpu.xmm_set(d, v, 0u64)
+                    true
+                }
+                _ => false
+            }
+        }
+        .Mem => {
+            if op1.kind != .Reg {
+                return false
+            }
+            let .Some(s) = xmm16_index(op1.reg) else { return false }
+            let (s_lo, _) = cpu.xmm_get(s)
+            let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+            write_mem(addr, bits, s_lo, ctx.tso)?
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn exec_mov_128(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op0 = insn.op(0)
+    let op1 = insn.op(1)
+    match op0.kind {
+        .Reg => {
+            let .Some(d) = xmm16_index(op0.reg) else { return false }
+            let .Some((lo, hi)) = read_xmm_or_mem_128(cpu, insn, 1, next_ip, ctx)? else {
+                return false
+            }
+            cpu.xmm_set(d, lo, hi)
+            true
+        }
+        .Mem => {
+            if op1.kind != .Reg {
+                return false
+            }
+            let .Some(s) = xmm16_index(op1.reg) else { return false }
+            let (lo, hi) = cpu.xmm_get(s)
+            let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+            write_mem128(addr, lo, hi, ctx.tso)?
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn exec_movdq_scalar(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    is_64: bool,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op0 = insn.op(0)
+    let op1 = insn.op(1)
+    let bits = if is_64 { 64u32 } else { 32u32 }
+    let mask = width_mask(bits)
+    match op0.kind {
+        .Reg => {
+            if op0.reg.is_xmm() {
+                let .Some(d) = xmm16_index(op0.reg) else { return false }
+                match op1.kind {
+                    .Reg => {
+                        if op1.reg.is_xmm() {
+                            let .Some(s) = xmm16_index(op1.reg) else { return false }
+                            let (s_lo, _) = cpu.xmm_get(s)
+                            cpu.xmm_set(d, s_lo & mask, 0u64)
+                            true
+                        } else if op1.reg.is_gpr() {
+                            cpu.xmm_set(d, cpu.read_gpr(op1.reg) & mask, 0u64)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    .Mem => {
+                        let addr = op_addr(cpu, insn, 1, next_ip, ctx)
+                        let v = read_mem(addr, bits, ctx.tso)? & mask
+                        cpu.xmm_set(d, v, 0u64)
+                        true
+                    }
+                    _ => false
+                }
+            } else if op0.reg.is_gpr() {
+                if op1.kind != .Reg {
+                    return false
+                }
+                let .Some(s) = xmm16_index(op1.reg) else { return false }
+                let (s_lo, _) = cpu.xmm_get(s)
+                cpu.write_gpr(op0.reg, s_lo & mask)
+                true
+            } else {
+                false
+            }
+        }
+        .Mem => {
+            if op1.kind != .Reg {
+                return false
+            }
+            let .Some(s) = xmm16_index(op1.reg) else { return false }
+            let (s_lo, _) = cpu.xmm_get(s)
+            let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+            write_mem(addr, bits, s_lo & mask, ctx.tso)?
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn exec_scalar_arith(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    op: u8,
+    is_sd: bool,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op0 = insn.op(0)
+    if op0.kind != .Reg {
+        return false
+    }
+    let .Some(d) = xmm16_index(op0.reg) else { return false }
+    let mxcsr = cpu.mxcsr()
+    let daz = (mxcsr & x86_cpu.MXCSR_DAZ_BIT) != 0u32
+    let ftz = op <= 3u8 && (mxcsr & x86_cpu.MXCSR_FTZ_BIT) != 0u32
+    let (d_lo, d_hi) = cpu.xmm_get(d)
+    if is_sd {
+        let .Some(b_raw) = read_xmm_or_mem_u64(cpu, insn, 1, next_ip, ctx)? else {
+            return false
+        }
+        let fa = std.f64.from_bits(flush_denorm64(d_lo, daz))
+        let fb = std.f64.from_bits(flush_denorm64(b_raw, daz))
+        let r_bits = flush_denorm64(std.f64.to_bits(x86_cpu.sse_arith64(op, fa, fb)), ftz)
+        cpu.xmm_set(d, r_bits, d_hi)
+    } else {
+        let .Some(b_raw) = read_xmm_or_mem_u32(cpu, insn, 1, next_ip, ctx)? else {
+            return false
+        }
+        let fa = std.f32.from_bits(flush_denorm32(d_lo.to_u32(), daz))
+        let fb = std.f32.from_bits(flush_denorm32(b_raw, daz))
+        let r_bits = flush_denorm32(std.f32.to_bits(x86_cpu.sse_arith32(op, fa, fb)), ftz)
+        let new_lo = (d_lo & 0xFFFF_FFFF_0000_0000u64) | r_bits.to_u64()
+        cpu.xmm_set(d, new_lo, d_hi)
+    }
+    true
+}
+
+priv fn exec_scalar_sqrt(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    is_sd: bool,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op0 = insn.op(0)
+    if op0.kind != .Reg {
+        return false
+    }
+    let .Some(d) = xmm16_index(op0.reg) else { return false }
+    let daz = (cpu.mxcsr() & x86_cpu.MXCSR_DAZ_BIT) != 0u32
+    let (d_lo, d_hi) = cpu.xmm_get(d)
+    if is_sd {
+        let .Some(b_raw) = read_xmm_or_mem_u64(cpu, insn, 1, next_ip, ctx)? else {
+            return false
+        }
+        let fb = std.f64.from_bits(flush_denorm64(b_raw, daz))
+        let r_bits = std.f64.to_bits(x86_cpu.sse_sqrt64(fb))
+        cpu.xmm_set(d, r_bits, d_hi)
+    } else {
+        let .Some(b_raw) = read_xmm_or_mem_u32(cpu, insn, 1, next_ip, ctx)? else {
+            return false
+        }
+        let fb = std.f32.from_bits(flush_denorm32(b_raw, daz))
+        let r_bits = std.f32.to_bits(x86_cpu.sse_sqrt32(fb))
+        let new_lo = (d_lo & 0xFFFF_FFFF_0000_0000u64) | r_bits.to_u64()
+        cpu.xmm_set(d, new_lo, d_hi)
+    }
+    true
+}
+
+priv fn set_comi_flags(mut cpu: x86_cpu.Cpu, fa: f64, fb: f64) {
+    cpu.of = false
+    cpu.sf = false
+    if fa.is_nan() || fb.is_nan() {
+        cpu.zf = true
+        cpu.cf = true
+        cpu.set_pf(true)
+    } else if fa < fb {
+        cpu.zf = false
+        cpu.cf = true
+        cpu.set_pf(false)
+    } else if fa > fb {
+        cpu.zf = false
+        cpu.cf = false
+        cpu.set_pf(false)
+    } else {
+        cpu.zf = true
+        cpu.cf = false
+        cpu.set_pf(false)
+    }
+}
+
+priv fn exec_comi(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    is_sd: bool,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op0 = insn.op(0)
+    if op0.kind != .Reg {
+        return false
+    }
+    let .Some(d) = xmm16_index(op0.reg) else { return false }
+    let daz = (cpu.mxcsr() & x86_cpu.MXCSR_DAZ_BIT) != 0u32
+    let (d_lo, _) = cpu.xmm_get(d)
+    if is_sd {
+        let .Some(b_raw) = read_xmm_or_mem_u64(cpu, insn, 1, next_ip, ctx)? else {
+            return false
+        }
+        let fa = std.f64.from_bits(flush_denorm64(d_lo, daz))
+        let fb = std.f64.from_bits(flush_denorm64(b_raw, daz))
+        set_comi_flags(mut cpu, fa, fb)
+    } else {
+        let .Some(b_raw) = read_xmm_or_mem_u32(cpu, insn, 1, next_ip, ctx)? else {
+            return false
+        }
+        let fa = std.f32.from_bits(flush_denorm32(d_lo.to_u32(), daz)).to_f64()
+        let fb = std.f32.from_bits(flush_denorm32(b_raw, daz)).to_f64()
+        set_comi_flags(mut cpu, fa, fb)
+    }
+    true
+}
+
+priv fn exec_bitwise_128(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    kind: u8,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op0 = insn.op(0)
+    if op0.kind != .Reg {
+        return false
+    }
+    let .Some(d) = xmm16_index(op0.reg) else { return false }
+    let (a_lo, a_hi) = cpu.xmm_get(d)
+    let .Some((b_lo, b_hi)) = read_xmm_or_mem_128(cpu, insn, 1, next_ip, ctx)? else {
+        return false
+    }
+    let (r_lo, r_hi) = match kind {
+        0u8 => (a_lo ^ b_lo, a_hi ^ b_hi)
+        1u8 => (a_lo & b_lo, a_hi & b_hi)
+        2u8 => (a_lo | b_lo, a_hi | b_hi)
+        _ => ((std.u64.MAX ^ a_lo) & b_lo, (std.u64.MAX ^ a_hi) & b_hi)
+    }
+    cpu.xmm_set(d, r_lo, r_hi)
+    true
+}
+
+priv fn exec_cvtsi2fp(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    is_sd: bool,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op0 = insn.op(0)
+    if op0.kind != .Reg {
+        return false
+    }
+    let .Some(d) = xmm16_index(op0.reg) else { return false }
+    let op1 = insn.op(1)
+    if (op1.kind != .Reg && op1.kind != .Mem) || (op1.kind == .Reg && !op1.reg.is_gpr()) {
+        return false
+    }
+    let src_bits = op_bits(insn, 1)
+    let raw = read_op(cpu, insn, 1, src_bits, next_ip, ctx)?
+    let iv = if src_bits >= 64u32 {
+        raw.cast_signed()
+    } else {
+        raw.to_i32().to_i64()
+    }
+    let (d_lo, d_hi) = cpu.xmm_get(d)
+    if is_sd {
+        cpu.xmm_set(d, std.f64.to_bits(iv.to_f64()), d_hi)
+    } else {
+        let bits32 = std.f32.to_bits(iv.to_f32()).to_u64()
+        cpu.xmm_set(d, (d_lo & 0xFFFF_FFFF_0000_0000u64) | bits32, d_hi)
+    }
+    true
+}
+
+priv fn exec_cvtfp2si(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    is_sd: bool,
+    trunc: bool,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op0 = insn.op(0)
+    if op0.kind != .Reg || !op0.reg.is_gpr() {
+        return false
+    }
+    let dst_bits = op_bits(insn, 0)
+    let mxcsr = cpu.mxcsr()
+    let daz = (mxcsr & x86_cpu.MXCSR_DAZ_BIT) != 0u32
+    let rc = x86_cpu.mxcsr_rc(mxcsr)
+    let f = if is_sd {
+        let .Some(b_raw) = read_xmm_or_mem_u64(cpu, insn, 1, next_ip, ctx)? else {
+            return false
+        }
+        std.f64.from_bits(flush_denorm64(b_raw, daz))
+    } else {
+        let .Some(b_raw) = read_xmm_or_mem_u32(cpu, insn, 1, next_ip, ctx)? else {
+            return false
+        }
+        std.f32.from_bits(flush_denorm32(b_raw, daz)).to_f64()
+    }
+    let iv = if dst_bits >= 64u32 {
+        x86_cpu.sse_cvt_i64_rc(f, rc, trunc)
+    } else {
+        x86_cpu.sse_cvt_i32_rc(f, rc, trunc).to_u64()
+    }
+    cpu.write_gpr(op0.reg, iv)
+    true
+}
+
+priv fn exec_cvtfp2fp(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    to_sd: bool,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op0 = insn.op(0)
+    if op0.kind != .Reg {
+        return false
+    }
+    let .Some(d) = xmm16_index(op0.reg) else { return false }
+    let mxcsr = cpu.mxcsr()
+    let daz = (mxcsr & x86_cpu.MXCSR_DAZ_BIT) != 0u32
+    let ftz = (mxcsr & x86_cpu.MXCSR_FTZ_BIT) != 0u32
+    let (d_lo, d_hi) = cpu.xmm_get(d)
+    if to_sd {
+        let .Some(b_raw) = read_xmm_or_mem_u32(cpu, insn, 1, next_ip, ctx)? else {
+            return false
+        }
+        let fs = std.f32.from_bits(flush_denorm32(b_raw, daz))
+        let out_bits = std.f64.to_bits(fs.to_f64())
+        let quiet = if fs.is_nan() { out_bits | F64_QNAN_BIT } else { out_bits }
+        cpu.xmm_set(d, quiet, d_hi)
+    } else {
+        let .Some(b_raw) = read_xmm_or_mem_u64(cpu, insn, 1, next_ip, ctx)? else {
+            return false
+        }
+        let fd = std.f64.from_bits(flush_denorm64(b_raw, daz))
+        let out_bits = std.f32.to_bits(fd.to_f32())
+        let quiet = if fd.is_nan() { out_bits | F32_QNAN_BIT } else { flush_denorm32(out_bits, ftz) }
+        cpu.xmm_set(d, (d_lo & 0xFFFF_FFFF_0000_0000u64) | quiet.to_u64(), d_hi)
+    }
+    true
+}
+
+priv fn u32_lane(lo: u64, hi: u64, lane: u8) -> u64 {
+    match lane & 3u8 {
+        0u8 => lo & 0xFFFF_FFFFu64
+        1u8 => (lo >> 32) & 0xFFFF_FFFFu64
+        2u8 => hi & 0xFFFF_FFFFu64
+        _ => (hi >> 32) & 0xFFFF_FFFFu64
+    }
+}
+
+priv fn pcmpeqb_u64(a: u64, b: u64) -> u64 {
+    let out: u64 = 0u64
+    for i in 0u64..8u64 {
+        let shift = i * 8u64
+        if ((a >> shift) & 0xFFu64) == ((b >> shift) & 0xFFu64) {
+            out |= 0xFFu64 << shift
+        }
+    }
+    out
+}
+
+priv fn exec_pshufd(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op0 = insn.op(0)
+    if op0.kind != .Reg {
+        return false
+    }
+    let .Some(d) = xmm16_index(op0.reg) else { return false }
+    let .Some((s_lo, s_hi)) = read_xmm_or_mem_128(cpu, insn, 1, next_ip, ctx)? else {
+        return false
+    }
+    let imm = read_op(cpu, insn, 2, 8u32, next_ip, ctx)?.to_u8()
+    let l0 = u32_lane(s_lo, s_hi, imm)
+    let l1 = u32_lane(s_lo, s_hi, imm >> 2)
+    let l2 = u32_lane(s_lo, s_hi, imm >> 4)
+    let l3 = u32_lane(s_lo, s_hi, imm >> 6)
+    cpu.xmm_set(d, l0 | (l1 << 32), l2 | (l3 << 32))
+    true
+}
+
+priv fn exec_pcmpeqb(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op0 = insn.op(0)
+    if op0.kind != .Reg {
+        return false
+    }
+    let .Some(d) = xmm16_index(op0.reg) else { return false }
+    let (a_lo, a_hi) = cpu.xmm_get(d)
+    let .Some((b_lo, b_hi)) = read_xmm_or_mem_128(cpu, insn, 1, next_ip, ctx)? else {
+        return false
+    }
+    cpu.xmm_set(d, pcmpeqb_u64(a_lo, b_lo), pcmpeqb_u64(a_hi, b_hi))
+    true
+}
+
+priv fn exec_pmovmskb(mut cpu: x86_cpu.Cpu, insn: x86_ir.DecodedInsn) -> bool {
+    let op0 = insn.op(0)
+    let op1 = insn.op(1)
+    if op0.kind != .Reg || !op0.reg.is_gpr() || op1.kind != .Reg {
+        return false
+    }
+    let .Some(s) = xmm16_index(op1.reg) else { return false }
+    let (s_lo, s_hi) = cpu.xmm_get(s)
+    let mask: u64 = 0u64
+    for i in 0u64..8u64 {
+        let bit_shift = i * 8u64 + 7u64
+        if ((s_lo >> bit_shift) & 1u64) != 0u64 {
+            mask |= 1u64 << i
+        }
+        if ((s_hi >> bit_shift) & 1u64) != 0u64 {
+            mask |= 1u64 << (i + 8u64)
+        }
+    }
+    cpu.write_gpr(op0.reg, mask)
+    true
+}
+
+priv fn exec_punpcklbw(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op0 = insn.op(0)
+    if op0.kind != .Reg {
+        return false
+    }
+    let .Some(d) = xmm16_index(op0.reg) else { return false }
+    let (a_lo, _) = cpu.xmm_get(d)
+    let .Some((b_lo, _)) = read_xmm_or_mem_128(cpu, insn, 1, next_ip, ctx)? else {
+        return false
+    }
+    let out_lo: u64 = 0u64
+    let out_hi: u64 = 0u64
+    for i in 0u64..4u64 {
+        let sa = i * 8u64
+        let sb = (i + 4u64) * 8u64
+        let dst_shift = i * 16u64
+        out_lo |= ((a_lo >> sa) & 0xFFu64) << dst_shift
+        out_lo |= ((b_lo >> sa) & 0xFFu64) << (dst_shift + 8u64)
+        out_hi |= ((a_lo >> sb) & 0xFFu64) << dst_shift
+        out_hi |= ((b_lo >> sb) & 0xFFu64) << (dst_shift + 8u64)
+    }
+    cpu.xmm_set(d, out_lo, out_hi)
+    true
+}
+
+/// Dispatch legacy scalar and basic 128-bit SSE2 instructions. Returns `true` if handled.
+pub fn exec_sse(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if insn.is_vex() || insn.is_evex() {
+        return false
+    }
+    match insn.mnemonic {
+        .Movss => exec_mov_scalar(mut cpu, insn, false, next_ip, ctx)?
+        .Movsd => exec_mov_scalar(mut cpu, insn, true, next_ip, ctx)?
+        .Movaps | .Movups | .Movapd | .Movupd | .Movdqa | .Movdqu | .Lddqu | .Movntdq
+        | .Movntps | .Movntpd | .Movntdqa => exec_mov_128(mut cpu, insn, next_ip, ctx)?
+        .Movd => exec_movdq_scalar(mut cpu, insn, false, next_ip, ctx)?
+        .Movq => exec_movdq_scalar(mut cpu, insn, true, next_ip, ctx)?
+        .Addss => exec_scalar_arith(mut cpu, insn, 0u8, false, next_ip, ctx)?
+        .Subss => exec_scalar_arith(mut cpu, insn, 1u8, false, next_ip, ctx)?
+        .Mulss => exec_scalar_arith(mut cpu, insn, 2u8, false, next_ip, ctx)?
+        .Divss => exec_scalar_arith(mut cpu, insn, 3u8, false, next_ip, ctx)?
+        .Minss => exec_scalar_arith(mut cpu, insn, 4u8, false, next_ip, ctx)?
+        .Maxss => exec_scalar_arith(mut cpu, insn, 5u8, false, next_ip, ctx)?
+        .Addsd => exec_scalar_arith(mut cpu, insn, 0u8, true, next_ip, ctx)?
+        .Subsd => exec_scalar_arith(mut cpu, insn, 1u8, true, next_ip, ctx)?
+        .Mulsd => exec_scalar_arith(mut cpu, insn, 2u8, true, next_ip, ctx)?
+        .Divsd => exec_scalar_arith(mut cpu, insn, 3u8, true, next_ip, ctx)?
+        .Minsd => exec_scalar_arith(mut cpu, insn, 4u8, true, next_ip, ctx)?
+        .Maxsd => exec_scalar_arith(mut cpu, insn, 5u8, true, next_ip, ctx)?
+        .Sqrtss => exec_scalar_sqrt(mut cpu, insn, false, next_ip, ctx)?
+        .Sqrtsd => exec_scalar_sqrt(mut cpu, insn, true, next_ip, ctx)?
+        .Ucomiss | .Comiss => exec_comi(mut cpu, insn, false, next_ip, ctx)?
+        .Ucomisd | .Comisd => exec_comi(mut cpu, insn, true, next_ip, ctx)?
+        .Xorps | .Xorpd | .Pxor => exec_bitwise_128(mut cpu, insn, 0u8, next_ip, ctx)?
+        .Andps | .Andpd | .Pand => exec_bitwise_128(mut cpu, insn, 1u8, next_ip, ctx)?
+        .Orps | .Orpd | .Por => exec_bitwise_128(mut cpu, insn, 2u8, next_ip, ctx)?
+        .Andnps | .Andnpd | .Pandn => exec_bitwise_128(mut cpu, insn, 3u8, next_ip, ctx)?
+        .Cvtsi2ss => exec_cvtsi2fp(mut cpu, insn, false, next_ip, ctx)?
+        .Cvtsi2sd => exec_cvtsi2fp(mut cpu, insn, true, next_ip, ctx)?
+        .Cvttss2si => exec_cvtfp2si(mut cpu, insn, false, true, next_ip, ctx)?
+        .Cvtss2si => exec_cvtfp2si(mut cpu, insn, false, false, next_ip, ctx)?
+        .Cvttsd2si => exec_cvtfp2si(mut cpu, insn, true, true, next_ip, ctx)?
+        .Cvtsd2si => exec_cvtfp2si(mut cpu, insn, true, false, next_ip, ctx)?
+        .Cvtss2sd => exec_cvtfp2fp(mut cpu, insn, true, next_ip, ctx)?
+        .Cvtsd2ss => exec_cvtfp2fp(mut cpu, insn, false, next_ip, ctx)?
+        .Stmxcsr => {
+            if insn.op(0).kind != .Mem {
+                return false
+            }
+            let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+            write_mem(addr, 32u32, cpu.mxcsr().to_u64(), ctx.tso)?
+            true
+        }
+        .Ldmxcsr => {
+            if insn.op(0).kind != .Mem {
+                return false
+            }
+            let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+            let m = read_mem(addr, 32u32, ctx.tso)?.to_u32()
+            cpu.set_mxcsr(m)
+            true
+        }
+        .Pshufd => exec_pshufd(mut cpu, insn, next_ip, ctx)?
+        .Pcmpeqb => exec_pcmpeqb(mut cpu, insn, next_ip, ctx)?
+        .Pmovmskb => exec_pmovmskb(mut cpu, insn)
+        .Punpcklbw => exec_punpcklbw(mut cpu, insn, next_ip, ctx)?
+        _ => false
+    }
+}

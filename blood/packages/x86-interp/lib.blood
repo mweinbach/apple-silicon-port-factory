@@ -1,0 +1,291 @@
+/// `x86_interp`: core scalar integer and scalar SSE2 x86-64 interpreter over
+/// `x86_ir`, `x86_cpu`, `win32_abi_core`, and `port_guest_mem`.
+///
+/// All guest memory reads, writes, fences, and atomics go through `port_guest_mem`'s
+/// `align 1` `memcpy` and atomic helpers (zero `Ptr.read` / `MutPtr.write`).
+/// Deferred ISA families (x87, packed/full SSE vectors, AVX/AVX-512, MMX) return
+/// `InterpStop.Unimplemented { rip, mnemonic }` cleanly.
+namespace x86_interp
+
+/// Outcome returned by `step`, `step_with`, `run_burst`, and `run_burst_with`.
+@derive(Copy, Eq, Hash, Show)
+pub enum InterpStop {
+    /// Single instruction completed cleanly; continue at `cpu.rip`.
+    Step
+    /// `ret` popped `ctx.return_sentinel` (or `run_burst` started at `ctx.return_sentinel`).
+    Returned
+    /// `call` (or a tail `jmp` / taken `jcc`) targeted a host/import VA.
+    /// For `call`, `RSP` is unchanged (pointing at Win64 shadow space) and `cpu.rip == return_rip`.
+    /// For a tail `jmp`/`jcc`, the caller's return address has been popped into `return_rip` and
+    /// `cpu.rip == return_rip`.
+    HostCall { target_va: u64, return_rip: u64 }
+    /// `syscall` executed with `RCX = next_rip`, `R11 = rflags()`, and `cpu.rip = next_rip`.
+    Syscall { next_rip: u64 }
+    /// `int3` (or `int 3`) trap at `rip` (`cpu.rip == rip`).
+    Breakpoint { rip: u64 }
+    /// `ud2` undefined-instruction fault at `rip` (`cpu.rip == rip`).
+    Ud2 { rip: u64 }
+    /// `div` or `idiv` raised `#DE` (divisor zero or quotient overflow) at `rip` (`cpu.rip == rip`).
+    DivideError { rip: u64 }
+    /// `run_burst` reached `step_limit` dispatched instructions.
+    StepLimit
+    /// Instruction mnemonic or encoding is not implemented (`cpu.rip == rip`).
+    Unimplemented { rip: u64, mnemonic: x86_ir.Mnemonic }
+}
+
+/// Map a faulting/trapping `InterpStop` to its canonical Win64 `NTSTATUS` exception code,
+/// or `.None` for normal control-flow stops (`Step`, `Returned`, `HostCall`, `Syscall`, `StepLimit`).
+pub fn InterpStop.exception_status(stop: InterpStop) -> Option<i32> {
+    match stop {
+        .Breakpoint { .. } => .Some(win32_abi_core.STATUS_BREAKPOINT)
+        .Ud2 { .. } => .Some(win32_abi_core.STATUS_ILLEGAL_INSTRUCTION)
+        .DivideError { .. } => .Some(win32_abi_core.STATUS_INTEGER_DIVIDE_BY_ZERO)
+        .Unimplemented { .. } => .Some(win32_abi_core.STATUS_ILLEGAL_INSTRUCTION)
+        _ => .None
+    }
+}
+
+/// Return `true` iff `stop` is a trapping/faulting outcome carrying a Win64 exception status.
+pub fn InterpStop.is_fault(stop: InterpStop) -> bool {
+    stop.exception_status().is_some()
+}
+
+/// Execution environment configuration supplied to `step` and `run_burst`.
+/// Segment bases (`gs_base`, `fs_base`) are pure guest VAs; host `GS`/`FS` are never accessed.
+/// Intentionally non-`Copy` (88 bytes) so parameters borrow by default without copying.
+@derive(Eq, Hash)
+pub struct InterpCtx {
+    /// Guest `GS` segment base VA (falls back to `cpu.jx.teb` when `0`).
+    pub gs_base: u64
+    /// Guest `FS` segment base VA.
+    pub fs_base: u64
+    /// Return address sentinel signaling `InterpStop.Returned` (defaults to `x86_cpu.RET_SENTINEL`).
+    pub return_sentinel: u64
+    /// Host ISA feature bits forwarded to `CPUID` (`x86_cpu.cpuid_leaf`).
+    pub features: x86_cpu.HostFeatures
+    /// Guest/host CPU topology forwarded to `CPUID`.
+    pub topo: x86_cpu.CpuTopology
+    /// Calling-thread APIC ID forwarded to `CPUID`.
+    pub apic_id: u32
+    /// When `true`, `RDTSC`/`RDTSCP` return `tsc_value` deterministically instead of `cntvct`.
+    pub tsc_frozen: bool
+    /// Deterministic timestamp returned when `tsc_frozen` is `true`.
+    pub tsc_value: u64
+    /// `IA32_TSC_AUX` value written to `ECX` by `RDTSCP`.
+    pub tsc_aux: u32
+    /// Enable x86-TSO acquire/release ordering on non-atomic guest loads and stores.
+    pub tso: bool
+}
+
+/// Default `InterpCtx` (`return_sentinel = x86_cpu.RET_SENTINEL`, `tso = true`, zero segment bases).
+pub fn InterpCtx.default() -> InterpCtx {
+    InterpCtx {
+        gs_base: 0u64
+        fs_base: 0u64
+        return_sentinel: x86_cpu.RET_SENTINEL
+        features: x86_cpu.HostFeatures.empty()
+        topo: x86_cpu.CpuTopology.default()
+        apic_id: 0u32
+        tsc_frozen: false
+        tsc_value: GUEST_TSC
+        tsc_aux: 0u32
+        tso: true
+    }
+}
+
+/// Construct a default `InterpCtx` with explicit guest `GS` and `FS` segment base addresses.
+pub fn InterpCtx.with_segments(gs_base: u64, fs_base: u64) -> InterpCtx {
+    let ctx = InterpCtx.default()
+    ctx.gs_base = gs_base
+    ctx.fs_base = fs_base
+    ctx
+}
+
+/// Return `ctx` with `return_sentinel` replaced.
+pub fn InterpCtx.with_return_sentinel(move ctx: InterpCtx, return_sentinel: u64) -> InterpCtx {
+    let out = ctx
+    out.return_sentinel = return_sentinel
+    out
+}
+
+/// Return `ctx` with `RDTSC`/`RDTSCP` pinned to `tsc_value`.
+pub fn InterpCtx.with_frozen_tsc(move ctx: InterpCtx, tsc_value: u64) -> InterpCtx {
+    let out = ctx
+    out.tsc_frozen = true
+    out.tsc_value = tsc_value
+    out
+}
+
+/// Summary returned by `run_burst` and `run_burst_with`.
+@derive(Copy, Eq, Hash, Show)
+pub struct BurstResult {
+    /// Reason execution stopped.
+    pub stop: InterpStop
+    /// Number of instructions dispatched before stopping.
+    pub steps: u64
+}
+
+@overflow(wrap)
+priv fn handle_tail_target(
+    mut cpu: x86_cpu.Cpu,
+    target: u64,
+    ctx: InterpCtx,
+    is_host_target: u64 -> bool,
+) -> InterpStop needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if is_host_target(target) {
+        let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+        let ret_addr = read_mem(rsp, 64u32, ctx.tso)?
+        cpu.write_gpr(.RSP, rsp + 8u64)
+        cpu.rip = ret_addr
+        return .HostCall { target_va: target, return_rip: ret_addr }
+    }
+    cpu.rip = target
+    .Step
+}
+
+/// Execute a single decoded instruction on `cpu` without host-target interception.
+pub fn step(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    ctx: InterpCtx,
+) -> InterpStop needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    step_with(mut cpu, insn, ctx) { _ => false }?
+}
+
+/// Execute a single decoded instruction on `cpu`, invoking `is_host_target` on `call`,
+/// `jmp`, and taken `jcc` targets so calls into host/import VAs stop with `InterpStop.HostCall`
+/// without jumping into unmapped memory.
+@overflow(wrap)
+pub fn step_with(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    ctx: InterpCtx,
+    is_host_target: u64 -> bool,
+) -> InterpStop needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let cur_ip = insn.ip
+    let mn = insn.mnemonic
+    if !mn.is_valid() {
+        cpu.rip = cur_ip
+        return .Unimplemented { rip: cur_ip, mnemonic: mn }
+    }
+    let next_ip = insn.next_ip()
+    cpu.rip = next_ip
+
+    match mn {
+        .Int3 => {
+            cpu.rip = cur_ip
+            return .Breakpoint { rip: cur_ip }
+        }
+        .Int => {
+            let vec = read_op(cpu, insn, 0, 8u32, next_ip, ctx)?.to_u8()
+            if vec == 3u8 {
+                cpu.rip = cur_ip
+                return .Breakpoint { rip: cur_ip }
+            }
+            cpu.rip = cur_ip
+            return .Unimplemented { rip: cur_ip, mnemonic: mn }
+        }
+        .Ud2 => {
+            cpu.rip = cur_ip
+            return .Ud2 { rip: cur_ip }
+        }
+        .Syscall => {
+            cpu.write_gpr(.RCX, next_ip)
+            cpu.write_gpr(.R11, cpu.rflags().to_u64())
+            cpu.rip = next_ip
+            return .Syscall { next_rip: next_ip }
+        }
+        .Call => {
+            let target = branch_target(cpu, insn, 0, next_ip, ctx)?
+            if is_host_target(target) {
+                cpu.rip = next_ip
+                return .HostCall { target_va: target, return_rip: next_ip }
+            }
+            let new_rsp = cpu.gpr[x86_cpu.GPR_RSP] - 8u64
+            write_mem(new_rsp, 64u32, next_ip, ctx.tso)?
+            cpu.write_gpr(.RSP, new_rsp)
+            cpu.rip = target
+            return .Step
+        }
+        .Jmp => {
+            let target = branch_target(cpu, insn, 0, next_ip, ctx)?
+            return handle_tail_target(mut cpu, target, ctx, is_host_target)?
+        }
+        .Ret => {
+            let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+            let ret_addr = read_mem(rsp, 64u32, ctx.tso)?
+            let imm = if insn.op_count > 0u8 && insn.op(0).kind == .Imm {
+                insn.op(0).imm & 0xFFFFu64
+            } else {
+                0u64
+            }
+            cpu.write_gpr(.RSP, rsp + 8u64 + imm)
+            cpu.rip = ret_addr
+            if ret_addr == ctx.return_sentinel {
+                return .Returned
+            }
+            return .Step
+        }
+        _ => {}
+    }
+
+    let jcc = jcc_cond(mn)
+    if !jcc.is_none() {
+        if cpu.eval_cond(jcc) {
+            let target = branch_target(cpu, insn, 0, next_ip, ctx)?
+            return handle_tail_target(mut cpu, target, ctx, is_host_target)?
+        }
+        return .Step
+    }
+
+    if exec_int(mut cpu, insn, cur_ip, next_ip, ctx)? is .Some(stop) {
+        return stop
+    }
+    if exec_string(mut cpu, insn, ctx)? {
+        return .Step
+    }
+    if exec_sse(mut cpu, insn, next_ip, ctx)? {
+        return .Step
+    }
+
+    cpu.rip = cur_ip
+    .Unimplemented { rip: cur_ip, mnemonic: mn }
+}
+
+/// Execute up to `step_limit` instructions starting at `cpu.rip`, fetching each instruction
+/// via the caller-supplied `decode` closure (with no host-target interception).
+pub fn run_burst(
+    mut cpu: x86_cpu.Cpu,
+    ctx: InterpCtx,
+    step_limit: u64,
+    decode: u64 -> x86_ir.DecodedInsn fails E,
+) -> BurstResult needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError, E } {
+    run_burst_with(mut cpu, ctx, step_limit, decode) { _ => false }?
+}
+
+/// Execute up to `step_limit` instructions starting at `cpu.rip`, fetching each instruction
+/// via `decode` and stopping with `InterpStop.HostCall` whenever `is_host_target` returns
+/// `true` for a `call` (or tail `jmp` / taken `jcc`) target.
+pub fn run_burst_with(
+    mut cpu: x86_cpu.Cpu,
+    ctx: InterpCtx,
+    step_limit: u64,
+    decode: u64 -> x86_ir.DecodedInsn fails E,
+    is_host_target: u64 -> bool,
+) -> BurstResult needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError, E } {
+    let steps: u64 = 0u64
+    loop {
+        if cpu.rip == ctx.return_sentinel {
+            return BurstResult { stop: .Returned, steps }
+        }
+        if steps >= step_limit {
+            return BurstResult { stop: .StepLimit, steps }
+        }
+        let insn = decode(cpu.rip)?
+        let stop = step_with(mut cpu, insn, ctx, is_host_target)?
+        steps += 1u64
+        if stop != .Step {
+            return BurstResult { stop, steps }
+        }
+    }
+}

@@ -1,0 +1,917 @@
+/// Unit tests for effective addressing, segment bases, unaligned memory, scalar integer ALU,
+/// flags, shifts/rotates, multiply/divide (`#DE`), bit ops, `CMOVcc`/`SETcc`/`Jcc`, and
+/// system/flag instructions (`SAHF`/`LAHF`/`CPUID`/`RDTSC`/`RDTSCP`).
+namespace x86_interp
+
+// ---------------------------------------------------------------------------
+// Shared instruction-construction and scratch-memory helpers
+// ---------------------------------------------------------------------------
+
+priv const TEST_BASE_IP: u64 = 0x40_1000u64
+
+priv fn op_r(r: x86_ir.Reg) -> x86_ir.Operand {
+    x86_ir.Operand.reg(r)
+}
+
+priv fn op_i8(v: u8) -> x86_ir.Operand {
+    x86_ir.Operand.imm(v.to_u64(), 8u16)
+}
+
+priv fn op_i16(v: u16) -> x86_ir.Operand {
+    x86_ir.Operand.imm(v.to_u64(), 16u16)
+}
+
+priv fn op_i32(v: u32) -> x86_ir.Operand {
+    x86_ir.Operand.imm(v.to_u64(), 32u16)
+}
+
+priv fn op_i64(v: u64) -> x86_ir.Operand {
+    x86_ir.Operand.imm(v, 64u16)
+}
+
+priv fn op_br(target: u64) -> x86_ir.Operand {
+    x86_ir.Operand.near_branch(target, 64u16)
+}
+
+priv fn op_mb(base: x86_ir.Reg, size_bytes: u8) -> x86_ir.Operand {
+    x86_ir.Operand.mem(x86_ir.MemOp {
+        disp: 0i64
+        base
+        index: .None
+        scale: 0u8
+        seg: .None
+        size_bytes
+    })
+}
+
+priv fn op_mbd(base: x86_ir.Reg, disp: i64, size_bytes: u8) -> x86_ir.Operand {
+    x86_ir.Operand.mem(x86_ir.MemOp {
+        disp
+        base
+        index: .None
+        scale: 0u8
+        seg: .None
+        size_bytes
+    })
+}
+
+priv fn op_mbisd(
+    base: x86_ir.Reg,
+    index: x86_ir.Reg,
+    scale: u8,
+    disp: i64,
+    seg: x86_ir.Reg,
+    size_bytes: u8,
+) -> x86_ir.Operand {
+    x86_ir.Operand.mem(x86_ir.MemOp {
+        disp
+        base
+        index
+        scale
+        seg
+        size_bytes
+    })
+}
+
+priv fn op_segd(seg: x86_ir.Reg, disp: i64, size_bytes: u8) -> x86_ir.Operand {
+    x86_ir.Operand.mem(x86_ir.MemOp {
+        disp
+        base: .None
+        index: .None
+        scale: 0u8
+        seg
+        size_bytes
+    })
+}
+
+priv fn mk_insn(
+    ip: u64,
+    len: u8,
+    mnemonic: x86_ir.Mnemonic,
+    op_count: u8,
+    o0: x86_ir.Operand,
+    o1: x86_ir.Operand,
+    o2: x86_ir.Operand,
+) -> x86_ir.DecodedInsn {
+    x86_ir.DecodedInsn {
+        ip
+        len
+        mnemonic
+        op_count
+        ops: [o0, o1, o2, x86_ir.Operand.none(), x86_ir.Operand.none()]
+        flow: .Next
+        cond: .None
+        flags: 0u32
+        op_size_bits: 0u16
+        addr_size_bits: 64u8
+        gpr_read_mask: 0u16
+        gpr_write_mask: 0u16
+        flag_read_mask: 0u8
+        flag_write_mask: 0u8
+        rounding_control: 0u8
+    }
+}
+
+priv fn mk0(mn: x86_ir.Mnemonic) -> x86_ir.DecodedInsn {
+    mk_insn(TEST_BASE_IP, 1u8, mn, 0u8, x86_ir.Operand.none(), x86_ir.Operand.none(), x86_ir.Operand.none())
+}
+
+priv fn mk1(mn: x86_ir.Mnemonic, o0: x86_ir.Operand) -> x86_ir.DecodedInsn {
+    mk_insn(TEST_BASE_IP, 2u8, mn, 1u8, o0, x86_ir.Operand.none(), x86_ir.Operand.none())
+}
+
+priv fn mk2(mn: x86_ir.Mnemonic, o0: x86_ir.Operand, o1: x86_ir.Operand) -> x86_ir.DecodedInsn {
+    mk_insn(TEST_BASE_IP, 3u8, mn, 2u8, o0, o1, x86_ir.Operand.none())
+}
+
+priv fn mk3(
+    mn: x86_ir.Mnemonic,
+    o0: x86_ir.Operand,
+    o1: x86_ir.Operand,
+    o2: x86_ir.Operand,
+) -> x86_ir.DecodedInsn {
+    mk_insn(TEST_BASE_IP, 4u8, mn, 3u8, o0, o1, o2)
+}
+
+priv fn with_flag(move insn: x86_ir.DecodedInsn, flag: u32) -> x86_ir.DecodedInsn {
+    let out = insn
+    out.flags |= flag
+    out
+}
+
+priv fn alloc_scratch() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let len = port_guest_mem.page_size()
+    let base = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    port_guest_mem.zero(base, len)?
+    (base, len)
+}
+
+priv fn free_scratch(base: u64, len: u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    port_guest_mem.vm_free(base, len)?
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "effective address 64-bit 32-bit rip-relative and lea ignores segment" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cpu = x86_cpu.Cpu.new()
+        let ctx = InterpCtx.with_segments(0x1_0000_0000u64, 0x2_0000_0000u64)
+        cpu.write_gpr(.RBX, 0x0000_0002_FFFF_FFF0u64)
+        cpu.write_gpr(.RCX, 0x0000_0000_0000_0008u64)
+
+        // 64-bit SIB + negative disp
+        let m64 = x86_ir.MemOp {
+            disp: -16i64
+            base: .RBX
+            index: .RCX
+            scale: 4u8
+            seg: .None
+            size_bytes: 8u8
+        }
+        assert eff_addr(cpu, m64, 64u8, 0x5000u64, ctx) == 0x0000_0003_0000_0000u64
+
+        // 32-bit addressing wraps to 32 bits before adding GS base
+        let m32 = x86_ir.MemOp {
+            disp: 0x20i64
+            base: .EBX
+            index: .ECX
+            scale: 2u8
+            seg: .GS
+            size_bytes: 4u8
+        }
+        assert eff_addr(cpu, m32, 32u8, 0x5000u64, ctx) == 0x1_0000_0020u64
+
+        // RIP-relative and EIP-relative
+        let mrip = x86_ir.MemOp {
+            disp: 0x100i64
+            base: .RIP
+            index: .None
+            scale: 0u8
+            seg: .None
+            size_bytes: 8u8
+        }
+        assert eff_addr(cpu, mrip, 64u8, 0x1_4000_1234u64, ctx) == 0x1_4000_1334u64
+
+        let meip = x86_ir.MemOp {
+            disp: 0x20i64
+            base: .EIP
+            index: .None
+            scale: 0u8
+            seg: .None
+            size_bytes: 4u8
+        }
+        assert eff_addr(cpu, meip, 64u8, 0x5_FFFF_FFF0u64, ctx) == 0x10u64
+
+        // LEA ignores GS segment override and zero-extends 32-bit destination
+        cpu.write_gpr(.RAX, 0xFFFF_FFFF_FFFF_FFFFu64)
+        let lea_gs = mk2(.Lea, op_r(.RAX), op_mbisd(.RBX, .RCX, 4u8, 16i64, .GS, 8u8))
+        assert step(mut cpu, lea_gs, ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0x0000_0003_0000_0020u64
+
+        let lea_32 = mk2(.Lea, op_r(.EAX), op_mbisd(.RBX, .None, 0u8, 4i64, .FS, 4u8))
+        assert step(mut cpu, lea_32, ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0xFFFF_FFF4u64
+    }
+}
+
+test "gs and fs segment reads use ctx bases and teb fallback" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch()?
+        let gs_va = base
+        let fs_va = base + 0x400u64
+        port_guest_mem.wr_u64(gs_va + win32_abi_core.TEB_SELF, 0xCAFE_BABE_1234_5678u64)?
+        port_guest_mem.wr_u32(gs_va + win32_abi_core.TEB_LAST_ERROR, 0x57u32)?
+        port_guest_mem.wr_u64(fs_va + 0x18u64, 0x1122_3344_5566_7788u64)?
+
+        let cpu = x86_cpu.Cpu.new()
+        let ctx = InterpCtx.with_segments(gs_va, fs_va)
+        assert step(mut cpu, mk2(.Mov, op_r(.RAX), op_segd(.GS, 0x30i64, 8u8)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0xCAFE_BABE_1234_5678u64
+
+        assert step(mut cpu, mk2(.Mov, op_r(.ECX), op_segd(.GS, 0x68i64, 4u8)), ctx)? == .Step
+        assert cpu.read_gpr(.RCX) == 0x57u64
+
+        assert step(mut cpu, mk2(.Mov, op_r(.RDX), op_segd(.FS, 0x18i64, 8u8)), ctx)? == .Step
+        assert cpu.read_gpr(.RDX) == 0x1122_3344_5566_7788u64
+
+        // Fallback to cpu.jx.teb when ctx.gs_base == 0
+        cpu.jx.teb = gs_va
+        cpu.write_gpr(.RAX, 0u64)
+        let ctx_teb = InterpCtx.default()
+        assert step(mut cpu, mk2(.Mov, op_r(.RAX), op_segd(.GS, 0x30i64, 8u8)), ctx_teb)? == .Step
+        assert cpu.read_gpr(.RAX) == 0xCAFE_BABE_1234_5678u64
+
+        free_scratch(base, len)?
+    }
+}
+
+test "unaligned odd-offset memory loads stores push pop and leave" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch()?
+        let cpu = x86_cpu.Cpu.new()
+        cpu.write_gpr(.RDI, base)
+
+        let ctx_tso = InterpCtx.default()
+        let ctx_plain = InterpCtx.default()
+        ctx_plain.tso = false
+
+        // Write 8/16/32/64 at odd offsets with TSO enabled, read back with TSO disabled and enabled
+        cpu.write_gpr(.RAX, 0x0123_4567_89AB_CDEFu64)
+        assert step(mut cpu, mk2(.Mov, op_mbd(.RDI, 1i64, 1u8), op_r(.AL)), ctx_tso)? == .Step
+        assert step(mut cpu, mk2(.Mov, op_mbd(.RDI, 3i64, 2u8), op_r(.AX)), ctx_tso)? == .Step
+        assert step(mut cpu, mk2(.Mov, op_mbd(.RDI, 7i64, 4u8), op_r(.EAX)), ctx_tso)? == .Step
+        assert step(mut cpu, mk2(.Mov, op_mbd(.RDI, 13i64, 8u8), op_r(.RAX)), ctx_tso)? == .Step
+
+        cpu.write_gpr(.RBX, 0xFFFF_FFFF_FFFF_FFFFu64)
+        assert step(mut cpu, mk2(.Mov, op_r(.BL), op_mbd(.RDI, 1i64, 1u8)), ctx_tso)? == .Step
+        assert cpu.read_gpr(.RBX) == 0xFFFF_FFFF_FFFF_FFEFu64
+        assert step(mut cpu, mk2(.Mov, op_r(.CX), op_mbd(.RDI, 3i64, 2u8)), ctx_plain)? == .Step
+        assert cpu.read_gpr(.CX) == 0xCDEFu64
+        assert step(mut cpu, mk2(.Mov, op_r(.EDX), op_mbd(.RDI, 7i64, 4u8)), ctx_tso)? == .Step
+        assert cpu.read_gpr(.RDX) == 0x89AB_CDEFu64
+        assert step(mut cpu, mk2(.Mov, op_r(.R8), op_mbd(.RDI, 13i64, 8u8)), ctx_plain)? == .Step
+        assert cpu.read_gpr(.R8) == 0x0123_4567_89AB_CDEFu64
+
+        // Plain write + TSO read on misaligned 16/32/64
+        cpu.write_gpr(.R9, 0xFEDC_BA98_7654_3210u64)
+        assert step(mut cpu, mk2(.Mov, op_mbd(.RDI, 25i64, 2u8), op_r(.R9W)), ctx_plain)? == .Step
+        assert step(mut cpu, mk2(.Mov, op_mbd(.RDI, 29i64, 4u8), op_r(.R9D)), ctx_plain)? == .Step
+        assert step(mut cpu, mk2(.Mov, op_mbd(.RDI, 35i64, 8u8), op_r(.R9)), ctx_plain)? == .Step
+        assert step(mut cpu, mk2(.Mov, op_r(.R10), op_mbd(.RDI, 35i64, 8u8)), ctx_tso)? == .Step
+        assert cpu.read_gpr(.R10) == 0xFEDC_BA98_7654_3210u64
+
+        // Stack push/pop including `push rsp`, `pop rsp`, 16-bit push/pop, and `leave`
+        let stack_top = base + 0x800u64
+        cpu.write_gpr(.RSP, stack_top)
+        assert step(mut cpu, mk1(.Push, op_r(.RSP)), ctx_tso)? == .Step
+        assert cpu.read_gpr(.RSP) == stack_top - 8u64
+        assert port_guest_mem.rd_u64(stack_top - 8u64)? == stack_top
+
+        assert step(mut cpu, mk1(.Push, op_i8(0xFEu8)), ctx_tso)? == .Step
+        assert port_guest_mem.rd_u64(stack_top - 16u64)? == 0xFFFF_FFFF_FFFF_FFFEu64
+        assert step(mut cpu, mk1(.Pop, op_r(.R11)), ctx_tso)? == .Step
+        assert cpu.read_gpr(.R11) == 0xFFFF_FFFF_FFFF_FFFEu64
+
+        // `pop rsp` loads the popped value into RSP
+        assert step(mut cpu, mk1(.Pop, op_r(.RSP)), ctx_tso)? == .Step
+        assert cpu.read_gpr(.RSP) == stack_top
+
+        // 16-bit push/pop
+        cpu.write_gpr(.AX, 0xBEEFu64)
+        assert step(mut cpu, mk1(.Push, op_r(.AX)), ctx_tso)? == .Step
+        assert cpu.read_gpr(.RSP) == stack_top - 2u64
+        assert step(mut cpu, mk1(.Pop, op_r(.BX)), ctx_tso)? == .Step
+        assert cpu.read_gpr(.BX) == 0xBEEFu64
+        assert cpu.read_gpr(.RSP) == stack_top
+
+        // Frame prologue + `leave`
+        cpu.write_gpr(.RBP, 0xAAAA_BBBB_CCCC_DDDDu64)
+        assert step(mut cpu, mk1(.Push, op_r(.RBP)), ctx_tso)? == .Step
+        assert step(mut cpu, mk2(.Mov, op_r(.RBP), op_r(.RSP)), ctx_tso)? == .Step
+        cpu.write_gpr(.RSP, stack_top - 0x40u64)
+        assert step(mut cpu, mk0(.Leave), ctx_tso)? == .Step
+        assert cpu.read_gpr(.RSP) == stack_top
+        assert cpu.read_gpr(.RBP) == 0xAAAA_BBBB_CCCC_DDDDu64
+
+        free_scratch(base, len)?
+    }
+}
+
+test "movabs movzx movsx movsxd sign extensions and bswap" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cpu = x86_cpu.Cpu.new()
+        let ctx = InterpCtx.default()
+
+        // 64-bit movabs and sign-extending mov r64, imm32
+        assert step(mut cpu, mk2(.Mov, op_r(.RAX), op_i64(0x1122_3344_5566_7788u64)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0x1122_3344_5566_7788u64
+        assert step(mut cpu, mk2(.Mov, op_r(.RBX), op_i32(0x8000_0001u32)), ctx)? == .Step
+        assert cpu.read_gpr(.RBX) == 0xFFFF_FFFF_8000_0001u64
+
+        // movzx / movsx / movsxd
+        cpu.write_gpr(.RCX, 0xFFFF_FFFF_FFFF_FF85u64)
+        assert step(mut cpu, mk2(.Movzx, op_r(.EAX), op_r(.CL)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0x85u64
+        assert step(mut cpu, mk2(.Movsx, op_r(.RAX), op_r(.CL)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0xFFFF_FFFF_FFFF_FF85u64
+        assert step(mut cpu, mk2(.Movzx, op_r(.RAX), op_r(.CX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0xFF85u64
+        assert step(mut cpu, mk2(.Movsx, op_r(.RAX), op_r(.CX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0xFFFF_FFFF_FFFF_FF85u64
+        cpu.write_gpr(.RDX, 0x0000_0000_8000_0005u64)
+        assert step(mut cpu, mk2(.Movsxd, op_r(.R8), op_r(.EDX)), ctx)? == .Step
+        assert cpu.read_gpr(.R8) == 0xFFFF_FFFF_8000_0005u64
+
+        // cbw / cwde / cdqe / cwd / cdq / cqo
+        cpu.write_gpr(.RAX, 0x1234_5678_9ABC_0080u64)
+        assert step(mut cpu, mk0(.Cbw), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0x1234_5678_9ABC_FF80u64
+        assert step(mut cpu, mk0(.Cwde), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0x0000_0000_FFFF_FF80u64
+        assert step(mut cpu, mk0(.Cdqe), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0xFFFF_FFFF_FFFF_FF80u64
+
+        cpu.write_gpr(.RDX, 0x1111_2222_3333_4444u64)
+        assert step(mut cpu, mk0(.Cwd), ctx)? == .Step
+        assert cpu.read_gpr(.RDX) == 0x1111_2222_3333_FFFFu64
+        assert step(mut cpu, mk0(.Cdq), ctx)? == .Step
+        assert cpu.read_gpr(.RDX) == 0x0000_0000_FFFF_FFFFu64
+        assert step(mut cpu, mk0(.Cqo), ctx)? == .Step
+        assert cpu.read_gpr(.RDX) == 0xFFFF_FFFF_FFFF_FFFFu64
+
+        cpu.write_gpr(.RAX, 0x0000_0000_0000_0007u64)
+        assert step(mut cpu, mk0(.Cqo), ctx)? == .Step
+        assert cpu.read_gpr(.RDX) == 0u64
+
+        // bswap 32 and 64
+        cpu.write_gpr(.RAX, 0xFFFF_FFFF_1234_5678u64)
+        assert step(mut cpu, mk1(.Bswap, op_r(.EAX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0x7856_3412u64
+        cpu.write_gpr(.RAX, 0x0102_0304_0506_0708u64)
+        assert step(mut cpu, mk1(.Bswap, op_r(.RAX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0x0807_0605_0403_0201u64
+    }
+}
+
+test "add sub adc sbb flags across widths and 64-bit boundaries" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cpu = x86_cpu.Cpu.new()
+        let ctx = InterpCtx.default()
+
+        // 8-bit: 0x7F + 1 = 0x80 (OF=1, SF=1, CF=0, ZF=0, PF=0, AF=1)
+        cpu.write_gpr(.AL, 0x7Fu64)
+        assert step(mut cpu, mk2(.Add, op_r(.AL), op_i8(1u8)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0x80u64
+        assert cpu.of && cpu.sf && !cpu.cf && !cpu.zf && !cpu.pf()
+        assert compute_af(0x7Fu64, 1u64, 0x80u64)
+
+        // 8-bit: 0xFF + 1 = 0x00 (CF=1, ZF=1, OF=0, SF=0, PF=1)
+        cpu.write_gpr(.AL, 0xFFu64)
+        assert step(mut cpu, mk2(.Add, op_r(.AL), op_i8(1u8)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0u64
+        assert cpu.cf && cpu.zf && !cpu.of && !cpu.sf && cpu.pf()
+
+        // 8-bit: 0x80 - 1 = 0x7F (OF=1, CF=0, SF=0, ZF=0, PF=0)
+        cpu.write_gpr(.AL, 0x80u64)
+        assert step(mut cpu, mk2(.Sub, op_r(.AL), op_i8(1u8)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0x7Fu64
+        assert cpu.of && !cpu.cf && !cpu.sf && !cpu.zf && !cpu.pf()
+
+        // 8-bit: 0 - 1 = 0xFF (CF=1, SF=1, OF=0, ZF=0, PF=1)
+        cpu.write_gpr(.AL, 0u64)
+        assert step(mut cpu, mk2(.Sub, op_r(.AL), op_i8(1u8)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0xFFu64
+        assert cpu.cf && cpu.sf && !cpu.of && !cpu.zf && cpu.pf()
+
+        // 64-bit ADC: u64::MAX + 0 + CF(1) = 0 (CF=1, ZF=1, OF=0, PF=1)
+        cpu.write_gpr(.RAX, std.u64.MAX)
+        cpu.cf = true
+        assert step(mut cpu, mk2(.Adc, op_r(.RAX), op_i64(0u64)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0u64
+        assert cpu.cf && cpu.zf && !cpu.of && !cpu.sf && cpu.pf()
+
+        // 8-bit ADC: 0x7F + 0 + CF(1) = 0x80 (OF=1, CF=0)
+        cpu.write_gpr(.AL, 0x7Fu64)
+        cpu.cf = true
+        assert step(mut cpu, mk2(.Adc, op_r(.AL), op_i8(0u8)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0x80u64
+        assert cpu.of && !cpu.cf && cpu.sf
+
+        // 64-bit SBB: 0 - u64::MAX - CF(1) = 0 (CF=1, ZF=1, OF=0)
+        cpu.write_gpr(.RAX, 0u64)
+        cpu.cf = true
+        assert step(mut cpu, mk2(.Sbb, op_r(.RAX), op_i64(std.u64.MAX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0u64
+        assert cpu.cf && cpu.zf && !cpu.of && !cpu.sf && cpu.pf()
+
+        // 128-bit add via ADD + ADC: (0, u64::MAX) + (1, 5) = (2, 4)
+        cpu.write_gpr(.RAX, std.u64.MAX)
+        cpu.write_gpr(.RDX, 0u64)
+        assert step(mut cpu, mk2(.Add, op_r(.RAX), op_i8(5u8)), ctx)? == .Step
+        assert step(mut cpu, mk2(.Adc, op_r(.RDX), op_i8(1u8)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 4u64
+        assert cpu.read_gpr(.RDX) == 2u64
+        assert !cpu.cf
+
+        // Sign-extended narrow imm8 in 64-bit ADD: 10 + (-3) = 7
+        cpu.write_gpr(.RAX, 10u64)
+        assert step(mut cpu, mk2(.Add, op_r(.RAX), op_i8(0xFDu8)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 7u64
+        assert cpu.cf
+    }
+}
+
+test "inc dec preserve cf and neg not and or xor cmp test" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cpu = x86_cpu.Cpu.new()
+        let ctx = InterpCtx.default()
+
+        // INC preserves CF=false when wrapping 0xFF -> 0x00, and preserves CF=true when 0x7F -> 0x80
+        cpu.write_gpr(.AL, 0xFFu64)
+        cpu.cf = false
+        assert step(mut cpu, mk1(.Inc, op_r(.AL)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0u64
+        assert !cpu.cf && cpu.zf && !cpu.of
+
+        cpu.write_gpr(.AL, 0x7Fu64)
+        cpu.cf = true
+        assert step(mut cpu, mk1(.Inc, op_r(.AL)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0x80u64
+        assert cpu.cf && cpu.of && cpu.sf
+
+        // DEC preserves CF=false when 0 -> 0xFF, and preserves CF=true when 0x80 -> 0x7F
+        cpu.write_gpr(.AL, 0u64)
+        cpu.cf = false
+        assert step(mut cpu, mk1(.Dec, op_r(.AL)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0xFFu64
+        assert !cpu.cf && cpu.sf && !cpu.of
+
+        cpu.write_gpr(.AL, 0x80u64)
+        cpu.cf = true
+        assert step(mut cpu, mk1(.Dec, op_r(.AL)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0x7Fu64
+        assert cpu.cf && cpu.of && !cpu.sf
+
+        // NEG 0 -> CF=0, ZF=1; NEG 0x80 -> 0x80, CF=1, OF=1; NOT touches no flags
+        cpu.write_gpr(.EAX, 0u64)
+        assert step(mut cpu, mk1(.Neg, op_r(.EAX)), ctx)? == .Step
+        assert !cpu.cf && cpu.zf && !cpu.of
+
+        cpu.write_gpr(.RAX, 0x1234_5678_0000_0080u64)
+        assert step(mut cpu, mk1(.Neg, op_r(.AL)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0x80u64
+        assert cpu.cf && cpu.of && cpu.sf
+        let saved = cpu.rflags()
+        assert step(mut cpu, mk1(.Not, op_r(.AL)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0x7Fu64
+        assert cpu.rflags() == saved
+
+        // AND / OR / XOR / TEST / CMP
+        cpu.write_gpr(.RAX, 0xFFFF_FFFF_F0F0_0F0Fu64)
+        assert step(mut cpu, mk2(.And, op_r(.EAX), op_i32(0x0FF0_00FFu32)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0x00F0_000Fu64
+        assert !cpu.cf && !cpu.of && !cpu.zf && !cpu.sf && cpu.pf()
+
+        assert step(mut cpu, mk2(.Or, op_r(.EAX), op_i32(0x8000_0000u32)), ctx)? == .Step
+        assert cpu.sf && !cpu.cf && !cpu.of
+
+        assert step(mut cpu, mk2(.Xor, op_r(.EAX), op_r(.EAX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0u64 && cpu.zf && !cpu.sf && cpu.pf()
+
+        cpu.write_gpr(.RAX, 0x55u64)
+        assert step(mut cpu, mk2(.Test, op_r(.AL), op_i8(0xAAu8)), ctx)? == .Step
+        assert cpu.zf && !cpu.cf && !cpu.of
+        assert cpu.read_gpr(.RAX) == 0x55u64
+
+        assert step(mut cpu, mk2(.Cmp, op_r(.AL), op_i8(0x56u8)), ctx)? == .Step
+        assert cpu.cf && cpu.sf && !cpu.zf
+        assert cpu.read_gpr(.RAX) == 0x55u64
+    }
+}
+
+test "shifts and rotates count zero masking flags and double shifts" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cpu = x86_cpu.Cpu.new()
+        let ctx = InterpCtx.default()
+
+        // Count 0 and masked count 32 preserve flags, still zero-extending 32-bit GPR dest
+        cpu.write_gpr(.RAX, 0xDEAD_BEEF_0000_0005u64)
+        cpu.write_gpr(.CL, 32u64)
+        cpu.cf = true
+        cpu.of = true
+        cpu.zf = true
+        cpu.sf = true
+        cpu.set_pf(false)
+        let saved = cpu.rflags()
+        assert step(mut cpu, mk2(.Shl, op_r(.EAX), op_r(.CL)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 5u64
+        assert cpu.rflags() == saved
+
+        // 64-bit masks count by 63: count 32 shifts by 32, count 64 is a no-op on flags
+        cpu.write_gpr(.RAX, 1u64)
+        assert step(mut cpu, mk2(.Shl, op_r(.RAX), op_i8(32u8)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == (1u64 << 32)
+        cpu.cf = true
+        assert step(mut cpu, mk2(.Shl, op_r(.RAX), op_i8(64u8)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == (1u64 << 32) && cpu.cf
+
+        // SAL alias and count=1 OF
+        cpu.write_gpr(.AL, 0xC0u64)
+        assert step(mut cpu, mk2(.Sal, op_r(.AL), op_i8(1u8)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0x80u64 && cpu.cf && !cpu.of
+        cpu.write_gpr(.AL, 0x80u64)
+        assert step(mut cpu, mk2(.Shl, op_r(.AL), op_i8(1u8)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0u64 && cpu.cf && cpu.of && cpu.zf
+
+        // 8-bit shift with count >= 8 (masked by 31, not 7)
+        cpu.write_gpr(.AL, 0x01u64)
+        assert step(mut cpu, mk2(.Shl, op_r(.AL), op_i8(8u8)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0u64 && cpu.cf && cpu.zf
+        cpu.write_gpr(.AL, 0xFFu64)
+        assert step(mut cpu, mk2(.Shr, op_r(.AL), op_i8(9u8)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0u64 && !cpu.cf && cpu.zf
+
+        // SAR arithmetic sign-fill and CF
+        cpu.write_gpr(.AL, 0x81u64)
+        assert step(mut cpu, mk2(.Sar, op_r(.AL), op_i8(1u8)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0xC0u64 && cpu.cf && !cpu.of && cpu.sf
+        assert step(mut cpu, mk2(.Sar, op_r(.AL), op_i8(10u8)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0xFFu64 && cpu.cf
+
+        // ROL / ROR (including count=8 on 8-bit -> value unchanged, CF updated)
+        cpu.write_gpr(.AL, 0x81u64)
+        assert step(mut cpu, mk2(.Rol, op_r(.AL), op_i8(1u8)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0x03u64 && cpu.cf && cpu.of
+        assert step(mut cpu, mk2(.Ror, op_r(.AL), op_i8(1u8)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0x81u64 && cpu.cf && cpu.of
+        cpu.cf = false
+        assert step(mut cpu, mk2(.Rol, op_r(.AL), op_i8(8u8)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0x81u64 && cpu.cf
+
+        // RCL / RCR through CF (8-bit mod 9)
+        cpu.write_gpr(.AL, 0x80u64)
+        cpu.cf = true
+        assert step(mut cpu, mk2(.Rcl, op_r(.AL), op_i8(1u8)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0x01u64 && cpu.cf && cpu.of
+        assert step(mut cpu, mk2(.Rcr, op_r(.AL), op_i8(1u8)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0x80u64 && cpu.cf && cpu.of
+        // 18 mod 9 == 0 -> unchanged
+        cpu.write_gpr(.AL, 0x5Au64)
+        cpu.cf = false
+        assert step(mut cpu, mk2(.Rcl, op_r(.AL), op_i8(18u8)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0x5Au64 && !cpu.cf
+
+        // SHLD / SHRD 32-bit, 64-bit, count=0, and 16-bit count=16
+        cpu.write_gpr(.EAX, 0x1234_5678u64)
+        cpu.write_gpr(.EBX, 0xABCD_EF01u64)
+        assert step(mut cpu, mk3(.Shld, op_r(.EAX), op_r(.EBX), op_i8(8u8)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0x3456_78ABu64
+        assert !cpu.cf
+
+        cpu.write_gpr(.EAX, 0x4000_0000u64)
+        cpu.write_gpr(.EBX, 0u64)
+        assert step(mut cpu, mk3(.Shld, op_r(.EAX), op_r(.EBX), op_i8(1u8)), ctx)? == .Step
+        assert cpu.read_gpr(.EAX) == 0x8000_0000u64 && !cpu.cf && cpu.of
+
+        cpu.write_gpr(.RAX, 0x0000_0000_0000_0001u64)
+        cpu.write_gpr(.RBX, 0x0000_0000_0000_00F0u64)
+        assert step(mut cpu, mk3(.Shrd, op_r(.RAX), op_r(.RBX), op_i8(4u8)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0u64 && !cpu.cf && cpu.zf
+
+        cpu.write_gpr(.AX, 0x1111u64)
+        cpu.write_gpr(.BX, 0x2222u64)
+        assert step(mut cpu, mk3(.Shld, op_r(.AX), op_r(.BX), op_i8(16u8)), ctx)? == .Step
+        assert cpu.read_gpr(.AX) == 0x2222u64 && cpu.cf
+        cpu.write_gpr(.AX, 0x8000u64)
+        assert step(mut cpu, mk3(.Shrd, op_r(.AX), op_r(.BX), op_i8(16u8)), ctx)? == .Step
+        assert cpu.read_gpr(.AX) == 0x2222u64 && cpu.cf
+    }
+}
+
+test "mul and imul 1-op 2-op 3-op with exact cf and of" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cpu = x86_cpu.Cpu.new()
+        let ctx = InterpCtx.default()
+
+        // Unsigned MUL 64-bit: u64::MAX * 2 = (1, u64::MAX - 1)
+        cpu.write_gpr(.RAX, std.u64.MAX)
+        cpu.write_gpr(.RBX, 2u64)
+        assert step(mut cpu, mk1(.Mul, op_r(.RBX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == std.u64.MAX - 1u64
+        assert cpu.read_gpr(.RDX) == 1u64
+        assert cpu.cf && cpu.of
+
+        // Unsigned MUL 8-bit fits
+        cpu.write_gpr(.AL, 15u64)
+        cpu.write_gpr(.BL, 17u64)
+        assert step(mut cpu, mk1(.Mul, op_r(.BL)), ctx)? == .Step
+        assert cpu.read_gpr(.AX) == 255u64 && !cpu.cf && !cpu.of
+
+        // Signed IMUL 1-op 64-bit: (-3) * 4 = -12 (fits in i64 -> CF=OF=0, RDX = -1)
+        cpu.write_gpr(.RAX, (-3i64).cast_unsigned())
+        cpu.write_gpr(.RBX, 4u64)
+        assert step(mut cpu, mk1(.Imul, op_r(.RBX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == (-12i64).cast_unsigned()
+        assert cpu.read_gpr(.RDX) == std.u64.MAX
+        assert !cpu.cf && !cpu.of
+
+        // Signed IMUL 1-op 64-bit: INT64_MIN * INT64_MIN = 2^126
+        let i64_min = std.i64.MIN.cast_unsigned()
+        cpu.write_gpr(.RAX, i64_min)
+        cpu.write_gpr(.RBX, i64_min)
+        assert step(mut cpu, mk1(.Imul, op_r(.RBX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0u64
+        assert cpu.read_gpr(.RDX) == (1u64 << 62)
+        assert cpu.cf && cpu.of
+
+        // Signed IMUL 2-op 32-bit: 0x1_0000 * 0x1_0000 = 0 (overflow)
+        cpu.write_gpr(.EAX, 0x1_0000u64)
+        cpu.write_gpr(.EBX, 0x1_0000u64)
+        assert step(mut cpu, mk2(.Imul, op_r(.EAX), op_r(.EBX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0u64 && cpu.cf && cpu.of
+
+        // Signed IMUL 3-op 64-bit with sign-extended imm8: (-7) * (-6) = 42 (no overflow)
+        cpu.write_gpr(.RBX, (-7i64).cast_unsigned())
+        assert step(mut cpu, mk3(.Imul, op_r(.RAX), op_r(.RBX), op_i8(0xFAu8)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 42u64 && !cpu.cf && !cpu.of
+
+        // Signed IMUL 3-op 16-bit: 200 * 200 = 40000 (overflows i16)
+        cpu.write_gpr(.BX, 200u64)
+        assert step(mut cpu, mk3(.Imul, op_r(.AX), op_r(.BX), op_i16(200u16)), ctx)? == .Step
+        assert cpu.read_gpr(.AX) == 40000u64 && cpu.cf && cpu.of
+    }
+}
+
+test "div and idiv exact results and divide error on zero and overflow" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cpu = x86_cpu.Cpu.new()
+        let ctx = InterpCtx.default()
+
+        // Unsigned DIV 64-bit: (1 << 64) / 2 = (1 << 63), rem 0
+        cpu.write_gpr(.RDX, 1u64)
+        cpu.write_gpr(.RAX, 0u64)
+        cpu.write_gpr(.RBX, 2u64)
+        assert step(mut cpu, mk1(.Div, op_r(.RBX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == (1u64 << 63) && cpu.read_gpr(.RDX) == 0u64
+
+        // Unsigned DIV 8-bit overflow: 0x0200 / 2 = 0x100 > 0xFF -> #DE
+        cpu.write_gpr(.AX, 0x0200u64)
+        cpu.write_gpr(.BL, 2u64)
+        let st_ov8 = step(mut cpu, mk1(.Div, op_r(.BL)), ctx)?
+        assert st_ov8 == .DivideError { rip: TEST_BASE_IP }
+        assert st_ov8.exception_status() == .Some(win32_abi_core.STATUS_INTEGER_DIVIDE_BY_ZERO)
+        assert cpu.read_gpr(.AX) == 0x0200u64
+        assert cpu.rip == TEST_BASE_IP
+
+        // Unsigned DIV 64-bit by 0 -> #DE
+        cpu.write_gpr(.RBX, 0u64)
+        assert step(mut cpu, mk1(.Div, op_r(.RBX)), ctx)? == .DivideError { rip: TEST_BASE_IP }
+
+        // Signed IDIV 64-bit truncation toward zero: -7 / 2 = -3 rem -1; 7 / -2 = -3 rem 1
+        cpu.write_gpr(.RAX, (-7i64).cast_unsigned())
+        cpu.write_gpr(.RDX, std.u64.MAX)
+        cpu.write_gpr(.RBX, 2u64)
+        assert step(mut cpu, mk1(.Idiv, op_r(.RBX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == (-3i64).cast_unsigned()
+        assert cpu.read_gpr(.RDX) == (-1i64).cast_unsigned()
+
+        cpu.write_gpr(.RAX, 7u64)
+        cpu.write_gpr(.RDX, 0u64)
+        cpu.write_gpr(.RBX, (-2i64).cast_unsigned())
+        assert step(mut cpu, mk1(.Idiv, op_r(.RBX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == (-3i64).cast_unsigned()
+        assert cpu.read_gpr(.RDX) == 1u64
+
+        // INT64_MIN / -1 -> #DE, registers preserved
+        let i64_min = std.i64.MIN.cast_unsigned()
+        cpu.write_gpr(.RAX, i64_min)
+        cpu.write_gpr(.RDX, std.u64.MAX)
+        cpu.write_gpr(.RBX, std.u64.MAX)
+        assert step(mut cpu, mk1(.Idiv, op_r(.RBX)), ctx)? == .DivideError { rip: TEST_BASE_IP }
+        assert cpu.read_gpr(.RAX) == i64_min
+        assert cpu.read_gpr(.RDX) == std.u64.MAX
+        assert cpu.rip == TEST_BASE_IP
+
+        // INT64_MIN / 1 -> INT64_MIN rem 0 (valid!)
+        cpu.write_gpr(.RBX, 1u64)
+        assert step(mut cpu, mk1(.Idiv, op_r(.RBX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == i64_min && cpu.read_gpr(.RDX) == 0u64
+
+        // INT32_MIN / -1 -> #DE
+        cpu.write_gpr(.EAX, 0x8000_0000u64)
+        cpu.write_gpr(.EDX, 0xFFFF_FFFFu64)
+        cpu.write_gpr(.EBX, 0xFFFF_FFFFu64)
+        assert step(mut cpu, mk1(.Idiv, op_r(.EBX)), ctx)? == .DivideError { rip: TEST_BASE_IP }
+
+        // INT8_MIN / -1 -> #DE
+        cpu.write_gpr(.AX, 0xFF80u64)
+        cpu.write_gpr(.BL, 0xFFu64)
+        assert step(mut cpu, mk1(.Idiv, op_r(.BL)), ctx)? == .DivideError { rip: TEST_BASE_IP }
+    }
+}
+
+test "bit test scan count ops including negative memory bit offset" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch()?
+        let cpu = x86_cpu.Cpu.new()
+        let ctx = InterpCtx.default()
+
+        // Register BT/BTS/BTR/BTC
+        cpu.write_gpr(.RAX, 0b1010u64)
+        assert step(mut cpu, mk2(.Bt, op_r(.RAX), op_i8(1u8)), ctx)? == .Step
+        assert cpu.cf
+        assert step(mut cpu, mk2(.Bts, op_r(.RAX), op_i8(0u8)), ctx)? == .Step
+        assert !cpu.cf && cpu.read_gpr(.RAX) == 0b1011u64
+        assert step(mut cpu, mk2(.Btr, op_r(.RAX), op_i8(3u8)), ctx)? == .Step
+        assert cpu.cf && cpu.read_gpr(.RAX) == 0b0011u64
+        assert step(mut cpu, mk2(.Btc, op_r(.RAX), op_i8(1u8)), ctx)? == .Step
+        assert cpu.cf && cpu.read_gpr(.RAX) == 0b0001u64
+
+        // Memory BT/BTS with negative register bit offset: bit -1 of [base+8] is bit 31 of [base+4]
+        port_guest_mem.wr_u32(base + 4u64, 0u32)?
+        cpu.write_gpr(.RDI, base + 8u64)
+        cpu.write_gpr(.ECX, (-1i32).cast_unsigned().to_u64())
+        let lock_bts = with_flag(mk2(.Bts, op_mb(.RDI, 4u8), op_r(.ECX)), x86_ir.InsnFlags.LOCK)
+        assert step(mut cpu, lock_bts, ctx)? == .Step
+        assert !cpu.cf
+        assert port_guest_mem.rd_u32(base + 4u64)? == 0x8000_0000u32
+
+        assert step(mut cpu, mk2(.Bt, op_mb(.RDI, 4u8), op_r(.ECX)), ctx)? == .Step
+        assert cpu.cf
+
+        // BSF / BSR / TZCNT / LZCNT / POPCNT
+        cpu.write_gpr(.RAX, 0x99u64)
+        assert step(mut cpu, mk2(.Bsf, op_r(.EAX), op_i32(0u32)), ctx)? == .Step
+        assert cpu.zf && cpu.read_gpr(.RAX) == 0x99u64
+        assert step(mut cpu, mk2(.Bsr, op_r(.EAX), op_i32(0u32)), ctx)? == .Step
+        assert cpu.zf && cpu.read_gpr(.RAX) == 0x99u64
+
+        assert step(mut cpu, mk2(.Bsf, op_r(.EAX), op_i32(0x0010_0100u32)), ctx)? == .Step
+        assert !cpu.zf && cpu.read_gpr(.RAX) == 8u64
+        assert step(mut cpu, mk2(.Bsr, op_r(.EAX), op_i32(0x0010_0100u32)), ctx)? == .Step
+        assert !cpu.zf && cpu.read_gpr(.RAX) == 20u64
+
+        assert step(mut cpu, mk2(.Tzcnt, op_r(.EAX), op_i32(0u32)), ctx)? == .Step
+        assert cpu.cf && !cpu.zf && cpu.read_gpr(.RAX) == 32u64
+        assert step(mut cpu, mk2(.Tzcnt, op_r(.RAX), op_i64(1u64)), ctx)? == .Step
+        assert !cpu.cf && cpu.zf && cpu.read_gpr(.RAX) == 0u64
+
+        assert step(mut cpu, mk2(.Lzcnt, op_r(.EAX), op_i32(0u32)), ctx)? == .Step
+        assert cpu.cf && !cpu.zf && cpu.read_gpr(.RAX) == 32u64
+        assert step(mut cpu, mk2(.Lzcnt, op_r(.RAX), op_i64(0x8000_0000_0000_0000u64)), ctx)? == .Step
+        assert !cpu.cf && cpu.zf && cpu.read_gpr(.RAX) == 0u64
+
+        assert step(mut cpu, mk2(.Popcnt, op_r(.RAX), op_i64(0xF0F0_0001u64)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 9u64 && !cpu.zf && !cpu.cf && !cpu.of && !cpu.sf && !cpu.pf()
+
+        free_scratch(base, len)?
+    }
+}
+
+test "cmovcc setcc jcc jrcxz loop and 32-bit untaken cmov zeroing" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cpu = x86_cpu.Cpu.new()
+        let ctx = InterpCtx.default()
+
+        // Untaken 32-bit CMOVE still zeroes upper 32 bits of destination
+        cpu.zf = false
+        cpu.write_gpr(.RAX, 0xAAAA_BBBB_0000_0007u64)
+        cpu.write_gpr(.RBX, 0x1234u64)
+        assert step(mut cpu, mk2(.Cmove, op_r(.EAX), op_r(.EBX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 7u64
+
+        // Taken CMOVNE copies source
+        assert step(mut cpu, mk2(.Cmovne, op_r(.EAX), op_r(.EBX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0x1234u64
+
+        // SETcc for signed comparison (SF=1, OF=0, ZF=0 -> L=1, LE=1, G=0, GE=0)
+        cpu.sf = true
+        cpu.of = false
+        cpu.zf = false
+        assert step(mut cpu, mk1(.Setl, op_r(.AL)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 1u64
+        assert step(mut cpu, mk1(.Setle, op_r(.AL)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 1u64
+        assert step(mut cpu, mk1(.Setg, op_r(.AL)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0u64
+        assert step(mut cpu, mk1(.Setge, op_r(.AL)), ctx)? == .Step
+        assert cpu.read_gpr(.AL) == 0u64
+
+        // Jcc taken and untaken
+        assert step(mut cpu, mk1(.Jl, op_br(0x5000u64)), ctx)? == .Step
+        assert cpu.rip == 0x5000u64
+        assert step(mut cpu, mk1(.Jg, op_br(0x6000u64)), ctx)? == .Step
+        assert cpu.rip == TEST_BASE_IP + 2u64
+
+        // JRCXZ & LOOP
+        cpu.write_gpr(.RCX, 0u64)
+        assert step(mut cpu, mk1(.Jrcxz, op_br(0x7000u64)), ctx)? == .Step
+        assert cpu.rip == 0x7000u64
+        cpu.write_gpr(.RCX, 2u64)
+        assert step(mut cpu, mk1(.Loop, op_br(0x8000u64)), ctx)? == .Step
+        assert cpu.read_gpr(.RCX) == 1u64 && cpu.rip == 0x8000u64
+        assert step(mut cpu, mk1(.Loop, op_br(0x8000u64)), ctx)? == .Step
+        assert cpu.read_gpr(.RCX) == 0u64 && cpu.rip == TEST_BASE_IP + 2u64
+    }
+}
+
+test "flags sahf lahf pushfq popfq cpuid rdtsc rdtscp and fences" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch()?
+        let cpu = x86_cpu.Cpu.new()
+        let ctx = InterpCtx.default().with_frozen_tsc(0x1122_3344_5566_7788u64)
+        ctx.tsc_aux = 3u32
+        cpu.write_gpr(.RSP, base + 0x400u64)
+
+        assert step(mut cpu, mk0(.Stc), ctx)? == .Step
+        assert cpu.cf
+        assert step(mut cpu, mk0(.Cmc), ctx)? == .Step
+        assert !cpu.cf
+        assert step(mut cpu, mk0(.Clc), ctx)? == .Step
+        assert !cpu.cf
+        assert step(mut cpu, mk0(.Std), ctx)? == .Step
+        assert cpu.df
+        assert step(mut cpu, mk0(.Cld), ctx)? == .Step
+        assert !cpu.df
+
+        cpu.sf = true
+        cpu.zf = false
+        cpu.set_pf(true)
+        cpu.cf = true
+        assert step(mut cpu, mk0(.Lahf), ctx)? == .Step
+        assert cpu.read_gpr(.AH) == 0x87u64
+        cpu.write_gpr(.AH, 0x41u64)
+        assert step(mut cpu, mk0(.Sahf), ctx)? == .Step
+        assert !cpu.sf && cpu.zf && !cpu.pf() && cpu.cf
+
+        // PUSHFQ / POPFQ round-trip
+        cpu.of = true
+        cpu.df = true
+        let expected_flags = cpu.rflags()
+        assert step(mut cpu, mk0(.Pushfq), ctx)? == .Step
+        cpu.set_rflags(0u32)
+        assert step(mut cpu, mk0(.Popfq), ctx)? == .Step
+        assert cpu.rflags() == expected_flags
+
+        // CPUID leaf 0 -> GenuineIntel
+        cpu.write_gpr(.RAX, 0u64)
+        cpu.write_gpr(.RCX, 0u64)
+        assert step(mut cpu, mk0(.Cpuid), ctx)? == .Step
+        let expected_cpuid = x86_cpu.cpuid_leaf(0u32, 0u32, ctx.features, ctx.topo, ctx.apic_id)
+        assert cpu.read_gpr(.RAX) == expected_cpuid.eax.to_u64()
+        assert cpu.read_gpr(.RBX) == expected_cpuid.ebx.to_u64()
+        assert cpu.read_gpr(.RCX) == expected_cpuid.ecx.to_u64()
+        assert cpu.read_gpr(.RDX) == expected_cpuid.edx.to_u64()
+
+        // Frozen RDTSC / RDTSCP
+        assert step(mut cpu, mk0(.Rdtsc), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0x5566_7788u64
+        assert cpu.read_gpr(.RDX) == 0x1122_3344u64
+        assert step(mut cpu, mk0(.Rdtscp), ctx)? == .Step
+        assert cpu.read_gpr(.RCX) == 3u64
+
+        // Live RDTSC monotonic and scale_counter_to_tsc edge cases
+        let live = InterpCtx.default()
+        assert step(mut cpu, mk0(.Rdtsc), live)? == .Step
+        let t0 = (cpu.read_gpr(.RDX) << 32) | cpu.read_gpr(.RAX)
+        assert step(mut cpu, mk0(.Rdtscp), live)? == .Step
+        let t1 = (cpu.read_gpr(.RDX) << 32) | cpu.read_gpr(.RAX)
+        assert t1 >= t0
+        assert scale_counter_to_tsc(123u64, 0u64) == 123u64
+        assert scale_counter_to_tsc(123u64, TSC_NOMINAL_HZ) == 123u64
+        assert scale_counter_to_tsc(24_000_000u64, 24_000_000u64) == 1_000_000_000u64
+        assert scale_counter_to_tsc(3u64, 24_000_000u64) == 125u64
+        assert scale_counter_to_tsc(500u64, 1_000_000u64) == 500_000u64
+
+        // Fences and NOP/PAUSE
+        assert step(mut cpu, mk0(.Mfence), ctx)? == .Step
+        assert step(mut cpu, mk0(.Lfence), ctx)? == .Step
+        assert step(mut cpu, mk0(.Sfence), ctx)? == .Step
+        assert step(mut cpu, mk0(.Nop), ctx)? == .Step
+        assert step(mut cpu, mk0(.Pause), ctx)? == .Step
+
+        free_scratch(base, len)?
+    }
+}

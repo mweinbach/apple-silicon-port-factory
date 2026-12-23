@@ -1,0 +1,1169 @@
+/// Core scalar integer, multiply/divide, shift/rotate, bit-manipulation, atomic RMW/CAS,
+/// flag, and miscellaneous x86-64 instruction execution.
+namespace x86_interp
+
+priv const I64_SIGN_BIT: u64 = 1u64 << 63
+priv const I64_MAX_U64: u64 = (1u64 << 63) - 1u64
+
+@overflow(wrap)
+priv fn wrap_add3(a: u64, b: u64, c: u64) -> u64 {
+    a + b + c
+}
+
+@overflow(wrap)
+priv fn wrap_sub3(a: u64, b: u64, c: u64) -> u64 {
+    a - b - c
+}
+
+@overflow(wrap)
+priv fn wrap_neg(a: u64) -> u64 {
+    0u64 - a
+}
+
+/// Exact signed 64x64 -> 128-bit product returned as `(lo, hi)` (two's complement).
+@overflow(wrap)
+priv fn mul_wide_signed(a: i64, b: i64) -> (u64, u64) {
+    let ua = a.cast_unsigned()
+    let ub = b.cast_unsigned()
+    let w = std.u64.mul_wide(ua, ub)
+    let hi = w.hi
+    if a < 0i64 {
+        hi -= ub
+    }
+    if b < 0i64 {
+        hi -= ua
+    }
+    (w.lo, hi)
+}
+
+/// Signed `bits`-wide multiply returning `(low_result, overflowed)` for 2/3-op `IMUL`.
+@overflow(wrap)
+priv fn imul_narrow(a: u64, b: u64, bits: u32) -> (u64, bool) {
+    match bits {
+        8u32 => {
+            let prod = a.to_i8().to_i16() * b.to_i8().to_i16()
+            (prod.to_u16().to_u64() & 0xFFu64, prod != prod.to_i8().to_i16())
+        }
+        16u32 => {
+            let prod = a.to_i16().to_i32() * b.to_i16().to_i32()
+            (prod.cast_unsigned().to_u64() & 0xFFFFu64, prod != prod.to_i16().to_i32())
+        }
+        32u32 => {
+            let prod = a.to_i32().to_i64() * b.to_i32().to_i64()
+            (prod.cast_unsigned() & 0xFFFF_FFFFu64, prod != prod.to_i32().to_i64())
+        }
+        _ => {
+            let (lo, hi) = mul_wide_signed(a.cast_signed(), b.cast_signed())
+            let sign_ext = if (lo & I64_SIGN_BIT) != 0u64 { std.u64.MAX } else { 0u64 }
+            (lo, hi != sign_ext)
+        }
+    }
+}
+
+/// Exact 128-by-64 signed truncating division returning `.Some((quotient, remainder))`
+/// or `.None` on divide-by-zero or signed 64-bit quotient overflow.
+@overflow(wrap)
+priv fn idiv_wide_64(hi: u64, lo: u64, d_raw: u64) -> Option<(u64, u64)> {
+    if d_raw == 0u64 {
+        return .None
+    }
+    let neg_n = (hi & I64_SIGN_BIT) != 0u64
+    let abs_lo = lo
+    let abs_hi = hi
+    if neg_n {
+        let inv_lo = std.u64.MAX ^ lo
+        let inv_hi = std.u64.MAX ^ hi
+        let (n_lo, carry) = std.u64.carrying_add(inv_lo, 1u64, false)
+        abs_lo = n_lo
+        abs_hi = inv_hi + (if carry { 1u64 } else { 0u64 })
+    }
+    let neg_d = (d_raw & I64_SIGN_BIT) != 0u64
+    let abs_d = if neg_d { 0u64 - d_raw } else { d_raw }
+    if abs_hi >= abs_d {
+        return .None
+    }
+    let (q_abs, r_abs) = std.u64.div_rem_wide(std.u64.Wide { hi: abs_hi, lo: abs_lo }, abs_d) catch {
+        std.DivByZero {} => return .None
+        std.Overflow {} => return .None
+    }
+    let neg_q = neg_n != neg_d
+    if neg_q {
+        if q_abs > I64_SIGN_BIT {
+            return .None
+        }
+    } else if q_abs > I64_MAX_U64 {
+        return .None
+    }
+    let q = if neg_q { 0u64 - q_abs } else { q_abs }
+    let r = if neg_n { 0u64 - r_abs } else { r_abs }
+    .Some((q, r))
+}
+
+@overflow(wrap)
+priv fn exec_mul(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    ctx: InterpCtx,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let bits = op_bits(insn, 0)
+    let src = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+    let rax = cpu.gpr[x86_cpu.GPR_RAX]
+    match bits {
+        8u32 => {
+            let prod = (rax & 0xFFu64) * (src & 0xFFu64)
+            cpu.write_gpr(.AX, prod)
+            let ov = (prod >> 8) != 0u64
+            cpu.cf = ov
+            cpu.of = ov
+        }
+        16u32 => {
+            let prod = (rax & 0xFFFFu64) * (src & 0xFFFFu64)
+            cpu.write_gpr(.AX, prod)
+            cpu.write_gpr(.DX, prod >> 16)
+            let ov = (prod >> 16) != 0u64
+            cpu.cf = ov
+            cpu.of = ov
+        }
+        32u32 => {
+            let prod = (rax & 0xFFFF_FFFFu64) * (src & 0xFFFF_FFFFu64)
+            cpu.write_gpr(.EAX, prod)
+            cpu.write_gpr(.EDX, prod >> 32)
+            let ov = (prod >> 32) != 0u64
+            cpu.cf = ov
+            cpu.of = ov
+        }
+        _ => {
+            let w = std.u64.mul_wide(rax, src)
+            cpu.write_gpr(.RAX, w.lo)
+            cpu.write_gpr(.RDX, w.hi)
+            let ov = w.hi != 0u64
+            cpu.cf = ov
+            cpu.of = ov
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn exec_imul(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let bits = op_bits(insn, 0)
+    match insn.op_count {
+        1u8 => {
+            let src = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+            let rax = cpu.gpr[x86_cpu.GPR_RAX]
+            match bits {
+                8u32 => {
+                    let prod = rax.to_i8().to_i16() * src.to_i8().to_i16()
+                    cpu.write_gpr(.AX, prod.to_u16().to_u64())
+                    let ov = prod != prod.to_i8().to_i16()
+                    cpu.cf = ov
+                    cpu.of = ov
+                }
+                16u32 => {
+                    let prod = rax.to_i16().to_i32() * src.to_i16().to_i32()
+                    let up = prod.cast_unsigned().to_u64()
+                    cpu.write_gpr(.AX, up)
+                    cpu.write_gpr(.DX, up >> 16)
+                    let ov = prod != prod.to_i16().to_i32()
+                    cpu.cf = ov
+                    cpu.of = ov
+                }
+                32u32 => {
+                    let prod = rax.to_i32().to_i64() * src.to_i32().to_i64()
+                    let up = prod.cast_unsigned()
+                    cpu.write_gpr(.EAX, up)
+                    cpu.write_gpr(.EDX, up >> 32)
+                    let ov = prod != prod.to_i32().to_i64()
+                    cpu.cf = ov
+                    cpu.of = ov
+                }
+                _ => {
+                    let (lo, hi) = mul_wide_signed(rax.cast_signed(), src.cast_signed())
+                    cpu.write_gpr(.RAX, lo)
+                    cpu.write_gpr(.RDX, hi)
+                    let sign_ext = if (lo & I64_SIGN_BIT) != 0u64 { std.u64.MAX } else { 0u64 }
+                    let ov = hi != sign_ext
+                    cpu.cf = ov
+                    cpu.of = ov
+                }
+            }
+            true
+        }
+        2u8 => {
+            let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+            let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
+            let (res, ov) = imul_narrow(a, b, bits)
+            write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+            cpu.cf = ov
+            cpu.of = ov
+            true
+        }
+        3u8 => {
+            let a = read_op(cpu, insn, 1, bits, next_ip, ctx)?
+            let b = read_op(cpu, insn, 2, bits, next_ip, ctx)?
+            let (res, ov) = imul_narrow(a, b, bits)
+            write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+            cpu.cf = ov
+            cpu.of = ov
+            true
+        }
+        _ => false
+    }
+}
+
+/// Execute `DIV`, returning `true` on success or `false` on `#DE` (leaving `RAX`/`RDX` untouched).
+priv fn exec_div(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let bits = op_bits(insn, 0)
+    let d = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+    let rax = cpu.gpr[x86_cpu.GPR_RAX]
+    let rdx = cpu.gpr[x86_cpu.GPR_RDX]
+    match bits {
+        8u32 => {
+            let d8 = d & 0xFFu64
+            if d8 == 0u64 {
+                return false
+            }
+            let n = rax & 0xFFFFu64
+            let q = n / d8
+            if q > 0xFFu64 {
+                return false
+            }
+            let r = n % d8
+            cpu.write_gpr(.AL, q)
+            cpu.write_gpr(.AH, r)
+            true
+        }
+        16u32 => {
+            let d16 = d & 0xFFFFu64
+            if d16 == 0u64 {
+                return false
+            }
+            let n = ((rdx & 0xFFFFu64) << 16) | (rax & 0xFFFFu64)
+            let q = n / d16
+            if q > 0xFFFFu64 {
+                return false
+            }
+            let r = n % d16
+            cpu.write_gpr(.AX, q)
+            cpu.write_gpr(.DX, r)
+            true
+        }
+        32u32 => {
+            let d32 = d & 0xFFFF_FFFFu64
+            if d32 == 0u64 {
+                return false
+            }
+            let n = ((rdx & 0xFFFF_FFFFu64) << 32) | (rax & 0xFFFF_FFFFu64)
+            let q = n / d32
+            if q > 0xFFFF_FFFFu64 {
+                return false
+            }
+            let r = n % d32
+            cpu.write_gpr(.EAX, q)
+            cpu.write_gpr(.EDX, r)
+            true
+        }
+        _ => {
+            if d == 0u64 || rdx >= d {
+                return false
+            }
+            let (q, r) = std.u64.div_rem_wide(std.u64.Wide { hi: rdx, lo: rax }, d) catch {
+                std.DivByZero {} => return false
+                std.Overflow {} => return false
+            }
+            cpu.write_gpr(.RAX, q)
+            cpu.write_gpr(.RDX, r)
+            true
+        }
+    }
+}
+
+/// Execute `IDIV`, returning `true` on success or `false` on `#DE` (leaving `RAX`/`RDX` untouched).
+priv fn exec_idiv(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let bits = op_bits(insn, 0)
+    let d = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+    let rax = cpu.gpr[x86_cpu.GPR_RAX]
+    let rdx = cpu.gpr[x86_cpu.GPR_RDX]
+    match bits {
+        8u32 => {
+            let d8 = d.to_i8().to_i64()
+            if d8 == 0i64 {
+                return false
+            }
+            let n = rax.to_i16().to_i64()
+            let q = n / d8
+            if q < -128i64 || q > 127i64 {
+                return false
+            }
+            let r = n % d8
+            cpu.write_gpr(.AL, q.cast_unsigned())
+            cpu.write_gpr(.AH, r.cast_unsigned())
+            true
+        }
+        16u32 => {
+            let d16 = d.to_i16().to_i64()
+            if d16 == 0i64 {
+                return false
+            }
+            let n = (((rdx & 0xFFFFu64) << 16) | (rax & 0xFFFFu64)).to_i32().to_i64()
+            let q = n / d16
+            if q < -32768i64 || q > 32767i64 {
+                return false
+            }
+            let r = n % d16
+            cpu.write_gpr(.AX, q.cast_unsigned())
+            cpu.write_gpr(.DX, r.cast_unsigned())
+            true
+        }
+        32u32 => {
+            let d32 = d.to_i32().to_i64()
+            if d32 == 0i64 {
+                return false
+            }
+            let n = (((rdx & 0xFFFF_FFFFu64) << 32) | (rax & 0xFFFF_FFFFu64)).cast_signed()
+            if n == std.i64.MIN && d32 == -1i64 {
+                return false
+            }
+            let q = n / d32
+            if q < -2147483648i64 || q > 2147483647i64 {
+                return false
+            }
+            let r = n % d32
+            cpu.write_gpr(.EAX, q.cast_unsigned())
+            cpu.write_gpr(.EDX, r.cast_unsigned())
+            true
+        }
+        _ => {
+            let .Some((q, r)) = idiv_wide_64(rdx, rax, d) else { return false }
+            cpu.write_gpr(.RAX, q)
+            cpu.write_gpr(.RDX, r)
+            true
+        }
+    }
+}
+
+/// Zero-extend a 32-bit GPR destination when a shift/rotate count masks to 0 (matching hardware).
+priv fn zero_extend_r32_on_zero_count(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    bits: u32,
+    val: u64,
+    next_ip: u64,
+    ctx: InterpCtx,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if bits == 32u32 && insn.op(0).kind == .Reg {
+        write_op(mut cpu, insn, 0, 32u32, val, next_ip, ctx)?
+    }
+}
+
+@overflow(wrap)
+priv fn exec_shift(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    kind: u8,
+    next_ip: u64,
+    ctx: InterpCtx,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let bits = op_bits(insn, 0)
+    let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+    let cnt_mask = if bits >= 64u32 { 63u32 } else { 31u32 }
+    let cnt = read_op(cpu, insn, 1, 8u32, next_ip, ctx)?.to_u32() & cnt_mask
+    if cnt == 0u32 {
+        zero_extend_r32_on_zero_count(mut cpu, insn, bits, a, next_ip, ctx)?
+        return
+    }
+    let vm = width_mask(bits)
+    let ua = a & vm
+    let msb = width_sign_bit(bits)
+    let res: u64 = 0u64
+    let cf = false
+    let of = false
+    if kind == 0u8 {
+        // SHL / SAL
+        res = if cnt >= bits { 0u64 } else { (ua << cnt.to_u64()) & vm }
+        cf = cnt <= bits && ((ua >> (bits - cnt).to_u64()) & 1u64) != 0u64
+        of = ((res & msb) != 0u64) != cf
+    } else if kind == 1u8 {
+        // SHR
+        res = if cnt >= bits { 0u64 } else { ua >> cnt.to_u64() }
+        cf = cnt <= bits && ((ua >> (cnt - 1u32).to_u64()) & 1u64) != 0u64
+        of = (ua & msb) != 0u64
+    } else {
+        // SAR
+        let sa = sign_extend(ua, bits).cast_signed()
+        let sc = cnt.to_i64()
+        res = (sa >> sc).cast_unsigned() & vm
+        cf = ((sa >> (sc - 1i64)) & 1i64) != 0i64
+        of = false
+    }
+    set_flags_szp(mut cpu, res, bits, cf, of)
+    write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+}
+
+@overflow(wrap)
+priv fn exec_rotate(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    is_right: bool,
+    next_ip: u64,
+    ctx: InterpCtx,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let bits = op_bits(insn, 0)
+    let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+    let cnt_mask = if bits >= 64u32 { 63u32 } else { 31u32 }
+    let raw_cnt = read_op(cpu, insn, 1, 8u32, next_ip, ctx)?.to_u32() & cnt_mask
+    if raw_cnt == 0u32 {
+        zero_extend_r32_on_zero_count(mut cpu, insn, bits, a, next_ip, ctx)?
+        return
+    }
+    let vm = width_mask(bits)
+    let ua = a & vm
+    let eff = raw_cnt % bits
+    let res = if eff == 0u32 {
+        ua
+    } else if is_right {
+        match bits {
+            8u32 => ua.to_u8().rotate_right(eff.to_u8()).to_u64()
+            16u32 => ua.to_u16().rotate_right(eff.to_u16()).to_u64()
+            32u32 => ua.to_u32().rotate_right(eff).to_u64()
+            _ => ua.rotate_right(eff.to_u64())
+        }
+    } else {
+        match bits {
+            8u32 => ua.to_u8().rotate_left(eff.to_u8()).to_u64()
+            16u32 => ua.to_u16().rotate_left(eff.to_u16()).to_u64()
+            32u32 => ua.to_u32().rotate_left(eff).to_u64()
+            _ => ua.rotate_left(eff.to_u64())
+        }
+    }
+    write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+    let top = (bits - 1u32).to_u64()
+    if is_right {
+        let cf = ((res >> top) & 1u64) != 0u64
+        cpu.cf = cf
+        cpu.of = cf != (((res >> (top - 1u64)) & 1u64) != 0u64)
+    } else {
+        let cf = (res & 1u64) != 0u64
+        cpu.cf = cf
+        cpu.of = (((res >> top) & 1u64) != 0u64) != cf
+    }
+}
+
+@overflow(wrap)
+priv fn exec_rotate_carry(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    is_right: bool,
+    next_ip: u64,
+    ctx: InterpCtx,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let bits = op_bits(insn, 0)
+    let orig = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+    let cnt_mask = if bits >= 64u32 { 63u32 } else { 31u32 }
+    let raw_cnt = read_op(cpu, insn, 1, 8u32, next_ip, ctx)?.to_u32() & cnt_mask
+    if raw_cnt == 0u32 {
+        zero_extend_r32_on_zero_count(mut cpu, insn, bits, orig, next_ip, ctx)?
+        return
+    }
+    let cnt = match bits {
+        8u32 => raw_cnt % 9u32
+        16u32 => raw_cnt % 17u32
+        _ => raw_cnt
+    }
+    let vm = width_mask(bits)
+    let top = (bits - 1u32).to_u64()
+    let a = orig & vm
+    let cf = cpu.cf
+    let i: u32 = 0u32
+    while i < cnt {
+        if is_right {
+            let out_bit = (a & 1u64) != 0u64
+            let in_bit = if cf { 1u64 } else { 0u64 }
+            a = (a >> 1) | (in_bit << top)
+            cf = out_bit
+        } else {
+            let out_bit = ((a >> top) & 1u64) != 0u64
+            let in_bit = if cf { 1u64 } else { 0u64 }
+            a = ((a << 1) | in_bit) & vm
+            cf = out_bit
+        }
+        i += 1u32
+    }
+    write_op(mut cpu, insn, 0, bits, a, next_ip, ctx)?
+    cpu.cf = cf
+    if is_right {
+        cpu.of = (((a >> top) ^ (a >> (top - 1u64))) & 1u64) != 0u64
+    } else {
+        cpu.of = (((a >> top) & 1u64) != 0u64) != cf
+    }
+}
+
+@overflow(wrap)
+priv fn exec_double_shift(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    is_right: bool,
+    next_ip: u64,
+    ctx: InterpCtx,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let bits = op_bits(insn, 0)
+    let vm = width_mask(bits)
+    let dst = read_op(cpu, insn, 0, bits, next_ip, ctx)? & vm
+    let src = read_op(cpu, insn, 1, bits, next_ip, ctx)? & vm
+    let cnt_mask = if bits >= 64u32 { 63u32 } else { 31u32 }
+    let cnt = read_op(cpu, insn, 2, 8u32, next_ip, ctx)?.to_u32() & cnt_mask
+    if cnt == 0u32 {
+        zero_extend_r32_on_zero_count(mut cpu, insn, bits, dst, next_ip, ctx)?
+        return
+    }
+    let res: u64 = 0u64
+    let cf = false
+    if is_right {
+        if cnt < bits {
+            res = ((dst >> cnt.to_u64()) | (src << (bits - cnt).to_u64())) & vm
+            cf = ((dst >> (cnt - 1u32).to_u64()) & 1u64) != 0u64
+        } else {
+            let k = cnt - bits
+            res = (src >> k.to_u64()) & vm
+            cf = if k == 0u32 {
+                ((dst >> (bits - 1u32).to_u64()) & 1u64) != 0u64
+            } else {
+                ((src >> (k - 1u32).to_u64()) & 1u64) != 0u64
+            }
+        }
+    } else if cnt < bits {
+        res = ((dst << cnt.to_u64()) | (src >> (bits - cnt).to_u64())) & vm
+        cf = ((dst >> (bits - cnt).to_u64()) & 1u64) != 0u64
+    } else {
+        let k = cnt - bits
+        res = (src << k.to_u64()) & vm
+        cf = if k == 0u32 {
+            (dst & 1u64) != 0u64
+        } else {
+            ((src >> (bits - k).to_u64()) & 1u64) != 0u64
+        }
+    }
+    let of = ((dst ^ res) & width_sign_bit(bits)) != 0u64
+    set_flags_szp(mut cpu, res, bits, cf, of)
+    write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+}
+
+@overflow(wrap)
+priv fn exec_bit_test(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    mode: u8,
+    next_ip: u64,
+    ctx: InterpCtx,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let bits = op_bits(insn, 0)
+    let op0 = insn.op(0)
+    let op1 = insn.op(1)
+    if op0.kind == .Mem {
+        let base_addr = op_addr(cpu, insn, 0, next_ip, ctx)
+        let addr = base_addr
+        let bit_idx: u64 = 0u64
+        if op1.kind == .Reg {
+            let bit_off = sign_extend(read_op(cpu, insn, 1, bits, next_ip, ctx)?, bits).cast_signed()
+            let b_i64 = bits.to_i64()
+            let q = bit_off / b_i64
+            let r = bit_off % b_i64
+            if r < 0i64 {
+                r += b_i64
+                q -= 1i64
+            }
+            addr = base_addr + q.cast_unsigned() * (bits / 8u32).to_u64()
+            bit_idx = r.cast_unsigned()
+        } else {
+            bit_idx = read_op(cpu, insn, 1, 8u32, next_ip, ctx)? & (bits - 1u32).to_u64()
+        }
+        let bit_mask = 1u64 << bit_idx
+        let old: u64 = match mode {
+            1u8 => if insn.is_lock() {
+                atomic_rmw(addr, bits, .Or, bit_mask)?
+            } else {
+                let v = read_mem(addr, bits, ctx.tso)?
+                write_mem(addr, bits, v | bit_mask, ctx.tso)?
+                v
+            }
+            2u8 => if insn.is_lock() {
+                atomic_rmw(addr, bits, .And, std.u64.MAX ^ bit_mask)?
+            } else {
+                let v = read_mem(addr, bits, ctx.tso)?
+                write_mem(addr, bits, v & (std.u64.MAX ^ bit_mask), ctx.tso)?
+                v
+            }
+            3u8 => if insn.is_lock() {
+                atomic_rmw(addr, bits, .Xor, bit_mask)?
+            } else {
+                let v = read_mem(addr, bits, ctx.tso)?
+                write_mem(addr, bits, v ^ bit_mask, ctx.tso)?
+                v
+            }
+            _ => read_mem(addr, bits, ctx.tso)?
+        }
+        cpu.cf = ((old >> bit_idx) & 1u64) != 0u64
+    } else {
+        let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+        let bit_idx = read_op(cpu, insn, 1, bits, next_ip, ctx)? & (bits - 1u32).to_u64()
+        let bit_mask = 1u64 << bit_idx
+        cpu.cf = ((a >> bit_idx) & 1u64) != 0u64
+        match mode {
+            1u8 => write_op(mut cpu, insn, 0, bits, a | bit_mask, next_ip, ctx)?
+            2u8 => write_op(mut cpu, insn, 0, bits, a & (std.u64.MAX ^ bit_mask), next_ip, ctx)?
+            3u8 => write_op(mut cpu, insn, 0, bits, a ^ bit_mask, next_ip, ctx)?
+            _ => {}
+        }
+    }
+}
+
+/// Dispatch core integer, atomic, flag, and miscellaneous instructions.
+/// Returns `.Some(stop)` if handled (including `.DivideError` with `cpu.rip` kept at `cur_ip`),
+/// or `.None` if `insn` should be tried by another group or reported `.Unimplemented`.
+@overflow(wrap)
+pub fn exec_int(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    cur_ip: u64,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> Option<InterpStop> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let mn = insn.mnemonic
+    match mn {
+        .Nop | .Reservednop | .Pause | .Endbr64 | .Endbr32 | .Wait
+        | .Clflush | .Clflushopt | .Prefetch | .Prefetcht0 | .Prefetcht1
+        | .Prefetcht2 | .Prefetchnta | .Prefetchw | .Prefetchwt1 => {}
+        .Mfence | .Lfence | .Sfence => port_guest_mem.fence(.SeqCst)
+        .Clc => cpu.cf = false
+        .Stc => cpu.cf = true
+        .Cmc => cpu.cf = !cpu.cf
+        .Cld => cpu.df = false
+        .Std => cpu.df = true
+        .Lahf => {
+            let sf = if cpu.sf { 1u64 << 7 } else { 0u64 }
+            let zf = if cpu.zf { 1u64 << 6 } else { 0u64 }
+            let pf = if cpu.pf() { 1u64 << 2 } else { 0u64 }
+            let cf = if cpu.cf { 1u64 } else { 0u64 }
+            cpu.write_gpr(.AH, sf | zf | pf | 2u64 | cf)
+        }
+        .Sahf => {
+            let ah = cpu.read_gpr(.AH)
+            cpu.sf = (ah & 0x80u64) != 0u64
+            cpu.zf = (ah & 0x40u64) != 0u64
+            cpu.set_pf((ah & 0x04u64) != 0u64)
+            cpu.cf = (ah & 0x01u64) != 0u64
+        }
+        .Pushfq | .Pushf => {
+            let bits = if mn == .Pushf { 16u32 } else { 64u32 }
+            let flags = cpu.rflags().to_u64() & width_mask(bits)
+            let new_rsp = cpu.gpr[x86_cpu.GPR_RSP] - (bits / 8u32).to_u64()
+            write_mem(new_rsp, bits, flags, ctx.tso)?
+            cpu.write_gpr(.RSP, new_rsp)
+        }
+        .Popfq | .Popf => {
+            let bits = if mn == .Popf { 16u32 } else { 64u32 }
+            let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+            let flags = read_mem(rsp, bits, ctx.tso)?.to_u32()
+            cpu.write_gpr(.RSP, rsp + (bits / 8u32).to_u64())
+            cpu.set_rflags(flags)
+        }
+        .Leave => {
+            let rbp = cpu.gpr[x86_cpu.GPR_RBP]
+            let saved = read_mem(rbp, 64u32, ctx.tso)?
+            cpu.write_gpr(.RSP, rbp + 8u64)
+            cpu.write_gpr(.RBP, saved)
+        }
+        .Push => {
+            let bits = if op_bits(insn, 0) == 16u32 { 16u32 } else { 64u32 }
+            let op0 = insn.op(0)
+            if op0.kind == .Reg && !op0.reg.is_gpr() {
+                return .None
+            }
+            let v = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+            let new_rsp = cpu.gpr[x86_cpu.GPR_RSP] - (bits / 8u32).to_u64()
+            write_mem(new_rsp, bits, v, ctx.tso)?
+            cpu.write_gpr(.RSP, new_rsp)
+        }
+        .Pop => {
+            let bits = if op_bits(insn, 0) == 16u32 { 16u32 } else { 64u32 }
+            let op0 = insn.op(0)
+            if op0.kind == .Reg && !op0.reg.is_gpr() {
+                return .None
+            }
+            let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+            let v = read_mem(rsp, bits, ctx.tso)?
+            cpu.write_gpr(.RSP, rsp + (bits / 8u32).to_u64())
+            write_op(mut cpu, insn, 0, bits, v, next_ip, ctx)?
+        }
+        .Lea => {
+            let op0 = insn.op(0)
+            let op1 = insn.op(1)
+            if op0.kind != .Reg || !op0.reg.is_gpr() || op1.kind != .Mem {
+                return .None
+            }
+            let a = eff_offset(cpu, op1.mem, insn.addr_size_bits, next_ip)
+            cpu.write_gpr(op0.reg, a)
+        }
+        .Mov | .Movnti => {
+            let op0 = insn.op(0)
+            let op1 = insn.op(1)
+            if (op0.kind == .Reg && !op0.reg.is_gpr()) || (op1.kind == .Reg && !op1.reg.is_gpr()) {
+                return .None
+            }
+            let bits = op_bits(insn, 0)
+            let v = read_op(cpu, insn, 1, bits, next_ip, ctx)?
+            write_op(mut cpu, insn, 0, bits, v, next_ip, ctx)?
+        }
+        .Movzx => {
+            let dst_bits = op_bits(insn, 0)
+            let src_bits = op_bits(insn, 1)
+            let v = read_op(cpu, insn, 1, src_bits, next_ip, ctx)? & width_mask(src_bits)
+            write_op(mut cpu, insn, 0, dst_bits, v, next_ip, ctx)?
+        }
+        .Movsx | .Movsxd => {
+            let dst_bits = op_bits(insn, 0)
+            let src_bits = op_bits(insn, 1)
+            let v = sign_extend(read_op(cpu, insn, 1, src_bits, next_ip, ctx)?, src_bits)
+            write_op(mut cpu, insn, 0, dst_bits, v, next_ip, ctx)?
+        }
+        .Cbw => cpu.write_gpr(.AX, cpu.gpr[x86_cpu.GPR_RAX].to_i8().to_i16().to_u16().to_u64())
+        .Cwde => cpu.write_gpr(.EAX, cpu.gpr[x86_cpu.GPR_RAX].to_i16().to_i32().cast_unsigned().to_u64())
+        .Cdqe => cpu.write_gpr(.RAX, cpu.gpr[x86_cpu.GPR_RAX].to_i32().to_i64().cast_unsigned())
+        .Cwd => cpu.write_gpr(.DX, if cpu.gpr[x86_cpu.GPR_RAX].to_i16() < 0i16 { 0xFFFFu64 } else { 0u64 })
+        .Cdq => cpu.write_gpr(.EDX, if cpu.gpr[x86_cpu.GPR_RAX].to_i32() < 0i32 { 0xFFFF_FFFFu64 } else { 0u64 })
+        .Cqo => cpu.write_gpr(.RDX, if cpu.gpr[x86_cpu.GPR_RAX].cast_signed() < 0i64 { std.u64.MAX } else { 0u64 })
+        .Bswap => {
+            let bits = op_bits(insn, 0)
+            let src = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+            let res = match bits {
+                16u32 => 0u64
+                32u32 => src.to_u32().swap_bytes().to_u64()
+                _ => src.swap_bytes()
+            }
+            write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+        }
+        .Xchg => {
+            let bits = op_bits(insn, 0)
+            let op0 = insn.op(0)
+            let op1 = insn.op(1)
+            if op0.kind == .Mem {
+                let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
+                let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+                let a = atomic_rmw(addr, bits, .Xchg, b)?
+                write_op(mut cpu, insn, 1, bits, a, next_ip, ctx)?
+            } else if op1.kind == .Mem {
+                let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+                let addr = op_addr(cpu, insn, 1, next_ip, ctx)
+                let b = atomic_rmw(addr, bits, .Xchg, a)?
+                write_op(mut cpu, insn, 0, bits, b, next_ip, ctx)?
+            } else {
+                let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+                let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
+                write_op(mut cpu, insn, 0, bits, b, next_ip, ctx)?
+                write_op(mut cpu, insn, 1, bits, a, next_ip, ctx)?
+            }
+        }
+        .Add => {
+            let bits = op_bits(insn, 0)
+            let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
+            if insn.is_lock() && insn.op(0).kind == .Mem {
+                let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+                let a = atomic_rmw(addr, bits, .Add, b)?
+                let _ = cpu.update_flags_add(a, b, bits)
+            } else {
+                let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+                let res = cpu.update_flags_add(a, b, bits)
+                write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+            }
+        }
+        .Adc => {
+            let bits = op_bits(insn, 0)
+            let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
+            let cin = cpu.cf
+            let cin_u = if cin { 1u64 } else { 0u64 }
+            if insn.is_lock() && insn.op(0).kind == .Mem {
+                let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+                let (a, _) = atomic_cas_loop(addr, bits) { old => wrap_add3(old, b, cin_u) }?
+                let _ = update_flags_adc(mut cpu, a, b, cin, bits)
+            } else {
+                let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+                let res = update_flags_adc(mut cpu, a, b, cin, bits)
+                write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+            }
+        }
+        .Sub => {
+            let bits = op_bits(insn, 0)
+            let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
+            if insn.is_lock() && insn.op(0).kind == .Mem {
+                let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+                let a = atomic_rmw(addr, bits, .Sub, b)?
+                let _ = cpu.update_flags_sub(a, b, bits)
+            } else {
+                let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+                let res = cpu.update_flags_sub(a, b, bits)
+                write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+            }
+        }
+        .Sbb => {
+            let bits = op_bits(insn, 0)
+            let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
+            let bin = cpu.cf
+            let bin_u = if bin { 1u64 } else { 0u64 }
+            if insn.is_lock() && insn.op(0).kind == .Mem {
+                let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+                let (a, _) = atomic_cas_loop(addr, bits) { old => wrap_sub3(old, b, bin_u) }?
+                let _ = update_flags_sbb(mut cpu, a, b, bin, bits)
+            } else {
+                let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+                let res = update_flags_sbb(mut cpu, a, b, bin, bits)
+                write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+            }
+        }
+        .And => {
+            let bits = op_bits(insn, 0)
+            let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
+            if insn.is_lock() && insn.op(0).kind == .Mem {
+                let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+                let a = atomic_rmw(addr, bits, .And, b)?
+                cpu.update_flags_logic(a & b, bits)
+            } else {
+                let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+                let res = a & b
+                write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+                cpu.update_flags_logic(res, bits)
+            }
+        }
+        .Or => {
+            let bits = op_bits(insn, 0)
+            let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
+            if insn.is_lock() && insn.op(0).kind == .Mem {
+                let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+                let a = atomic_rmw(addr, bits, .Or, b)?
+                cpu.update_flags_logic(a | b, bits)
+            } else {
+                let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+                let res = a | b
+                write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+                cpu.update_flags_logic(res, bits)
+            }
+        }
+        .Xor => {
+            let bits = op_bits(insn, 0)
+            let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
+            if insn.is_lock() && insn.op(0).kind == .Mem {
+                let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+                let a = atomic_rmw(addr, bits, .Xor, b)?
+                cpu.update_flags_logic(a ^ b, bits)
+            } else {
+                let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+                let res = a ^ b
+                write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+                cpu.update_flags_logic(res, bits)
+            }
+        }
+        .Cmp => {
+            let bits = op_bits(insn, 0)
+            let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+            let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
+            let _ = cpu.update_flags_sub(a, b, bits)
+        }
+        .Test => {
+            let bits = op_bits(insn, 0)
+            let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+            let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
+            cpu.update_flags_logic(a & b, bits)
+        }
+        .Inc => {
+            let bits = op_bits(insn, 0)
+            let saved_cf = cpu.cf
+            if insn.is_lock() && insn.op(0).kind == .Mem {
+                let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+                let a = atomic_rmw(addr, bits, .Add, 1u64)?
+                let _ = cpu.update_flags_add(a, 1u64, bits)
+            } else {
+                let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+                let res = cpu.update_flags_add(a, 1u64, bits)
+                write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+            }
+            cpu.cf = saved_cf
+        }
+        .Dec => {
+            let bits = op_bits(insn, 0)
+            let saved_cf = cpu.cf
+            if insn.is_lock() && insn.op(0).kind == .Mem {
+                let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+                let a = atomic_rmw(addr, bits, .Sub, 1u64)?
+                let _ = cpu.update_flags_sub(a, 1u64, bits)
+            } else {
+                let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+                let res = cpu.update_flags_sub(a, 1u64, bits)
+                write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+            }
+            cpu.cf = saved_cf
+        }
+        .Neg => {
+            let bits = op_bits(insn, 0)
+            if insn.is_lock() && insn.op(0).kind == .Mem {
+                let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+                let (a, _) = atomic_cas_loop(addr, bits) { old => wrap_neg(old) }?
+                let _ = cpu.update_flags_sub(0u64, a, bits)
+            } else {
+                let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+                let res = cpu.update_flags_sub(0u64, a, bits)
+                write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+            }
+        }
+        .Not => {
+            let bits = op_bits(insn, 0)
+            if insn.is_lock() && insn.op(0).kind == .Mem {
+                let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+                let _ = atomic_cas_loop(addr, bits) { old => std.u64.MAX ^ old }?
+            } else {
+                let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+                write_op(mut cpu, insn, 0, bits, std.u64.MAX ^ a, next_ip, ctx)?
+            }
+        }
+        .Xadd => {
+            let bits = op_bits(insn, 0)
+            let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
+            if insn.op(0).kind == .Mem {
+                let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+                let a = atomic_rmw(addr, bits, .Add, b)?
+                let _ = cpu.update_flags_add(a, b, bits)
+                write_op(mut cpu, insn, 1, bits, a, next_ip, ctx)?
+            } else {
+                let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+                let res = cpu.update_flags_add(a, b, bits)
+                write_op(mut cpu, insn, 1, bits, a, next_ip, ctx)?
+                write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+            }
+        }
+        .Cmpxchg => {
+            let bits = op_bits(insn, 0)
+            let mask = width_mask(bits)
+            let src = read_op(cpu, insn, 1, bits, next_ip, ctx)? & mask
+            let acc = cpu.gpr[x86_cpu.GPR_RAX] & mask
+            if insn.op(0).kind == .Mem {
+                let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+                let (ok, actual) = atomic_cas(addr, bits, acc, src)?
+                let _ = cpu.update_flags_sub(acc, actual, bits)
+                if ok {
+                    cpu.zf = true
+                } else {
+                    cpu.zf = false
+                    write_acc(mut cpu, bits, actual)
+                }
+            } else {
+                let dst = read_op(cpu, insn, 0, bits, next_ip, ctx)? & mask
+                let _ = cpu.update_flags_sub(acc, dst, bits)
+                if acc == dst {
+                    cpu.zf = true
+                    write_op(mut cpu, insn, 0, bits, src, next_ip, ctx)?
+                } else {
+                    cpu.zf = false
+                    write_acc(mut cpu, bits, dst)
+                }
+            }
+        }
+        .Cmpxchg8b => {
+            if insn.op(0).kind != .Mem {
+                return .None
+            }
+            let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+            let expected = ((cpu.gpr[x86_cpu.GPR_RDX] & 0xFFFF_FFFFu64) << 32)
+                | (cpu.gpr[x86_cpu.GPR_RAX] & 0xFFFF_FFFFu64)
+            let desired = ((cpu.gpr[x86_cpu.GPR_RCX] & 0xFFFF_FFFFu64) << 32)
+                | (cpu.gpr[x86_cpu.GPR_RBX] & 0xFFFF_FFFFu64)
+            let res = port_guest_mem.atomic_cas_u64(addr, expected, desired, .SeqCst, .SeqCst)?
+            cpu.zf = res.exchanged
+            if !res.exchanged {
+                cpu.write_gpr(.EAX, res.previous & 0xFFFF_FFFFu64)
+                cpu.write_gpr(.EDX, res.previous >> 32)
+            }
+        }
+        .Cmpxchg16b => {
+            if insn.op(0).kind != .Mem {
+                return .None
+            }
+            let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+            let expected = port_guest_mem.U128.new(cpu.gpr[x86_cpu.GPR_RAX], cpu.gpr[x86_cpu.GPR_RDX])
+            let desired = port_guest_mem.U128.new(cpu.gpr[x86_cpu.GPR_RBX], cpu.gpr[x86_cpu.GPR_RCX])
+            let res = port_guest_mem.atomic_cas_u128(addr, expected, desired)?
+            cpu.zf = res.exchanged
+            if !res.exchanged {
+                cpu.write_gpr(.RAX, res.previous.lo)
+                cpu.write_gpr(.RDX, res.previous.hi)
+            }
+        }
+        .Mul => exec_mul(mut cpu, insn, next_ip, ctx)?
+        .Imul => {
+            if !exec_imul(mut cpu, insn, next_ip, ctx)? {
+                return .None
+            }
+        }
+        .Div => {
+            if !exec_div(mut cpu, insn, next_ip, ctx)? {
+                cpu.rip = cur_ip
+                return .Some(.DivideError { rip: cur_ip })
+            }
+        }
+        .Idiv => {
+            if !exec_idiv(mut cpu, insn, next_ip, ctx)? {
+                cpu.rip = cur_ip
+                return .Some(.DivideError { rip: cur_ip })
+            }
+        }
+        .Shl | .Sal => exec_shift(mut cpu, insn, 0u8, next_ip, ctx)?
+        .Shr => exec_shift(mut cpu, insn, 1u8, next_ip, ctx)?
+        .Sar => exec_shift(mut cpu, insn, 2u8, next_ip, ctx)?
+        .Rol => exec_rotate(mut cpu, insn, false, next_ip, ctx)?
+        .Ror => exec_rotate(mut cpu, insn, true, next_ip, ctx)?
+        .Rcl => exec_rotate_carry(mut cpu, insn, false, next_ip, ctx)?
+        .Rcr => exec_rotate_carry(mut cpu, insn, true, next_ip, ctx)?
+        .Shld => exec_double_shift(mut cpu, insn, false, next_ip, ctx)?
+        .Shrd => exec_double_shift(mut cpu, insn, true, next_ip, ctx)?
+        .Bt => exec_bit_test(mut cpu, insn, 0u8, next_ip, ctx)?
+        .Bts => exec_bit_test(mut cpu, insn, 1u8, next_ip, ctx)?
+        .Btr => exec_bit_test(mut cpu, insn, 2u8, next_ip, ctx)?
+        .Btc => exec_bit_test(mut cpu, insn, 3u8, next_ip, ctx)?
+        .Bsf => {
+            let bits = op_bits(insn, 0)
+            let v = read_op(cpu, insn, 1, bits, next_ip, ctx)? & width_mask(bits)
+            if v == 0u64 {
+                cpu.zf = true
+            } else {
+                cpu.zf = false
+                write_op(mut cpu, insn, 0, bits, v.trailing_zeros(), next_ip, ctx)?
+            }
+        }
+        .Bsr => {
+            let bits = op_bits(insn, 0)
+            let v = read_op(cpu, insn, 1, bits, next_ip, ctx)? & width_mask(bits)
+            if v == 0u64 {
+                cpu.zf = true
+            } else {
+                cpu.zf = false
+                let idx = 63u64 - v.leading_zeros()
+                write_op(mut cpu, insn, 0, bits, idx, next_ip, ctx)?
+            }
+        }
+        .Tzcnt => {
+            let bits = op_bits(insn, 0)
+            let v = read_op(cpu, insn, 1, bits, next_ip, ctx)? & width_mask(bits)
+            if v == 0u64 {
+                cpu.cf = true
+                cpu.zf = false
+                write_op(mut cpu, insn, 0, bits, bits.to_u64(), next_ip, ctx)?
+            } else {
+                let idx = v.trailing_zeros()
+                cpu.cf = false
+                cpu.zf = idx == 0u64
+                write_op(mut cpu, insn, 0, bits, idx, next_ip, ctx)?
+            }
+        }
+        .Lzcnt => {
+            let bits = op_bits(insn, 0)
+            let v = read_op(cpu, insn, 1, bits, next_ip, ctx)? & width_mask(bits)
+            let res = match bits {
+                16u32 => v.to_u16().leading_zeros().to_u64()
+                32u32 => v.to_u32().leading_zeros().to_u64()
+                _ => v.leading_zeros()
+            }
+            cpu.zf = res == 0u64
+            cpu.cf = res == bits.to_u64()
+            write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+        }
+        .Popcnt => {
+            let bits = op_bits(insn, 0)
+            let v = read_op(cpu, insn, 1, bits, next_ip, ctx)? & width_mask(bits)
+            let res = v.popcount()
+            cpu.zf = res == 0u64
+            cpu.cf = false
+            cpu.sf = false
+            cpu.of = false
+            cpu.set_pf(false)
+            write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+        }
+        .Cpuid => cpu.cpuid(ctx.features, ctx.topo, ctx.apic_id)
+        .Rdtsc => {
+            let t = read_tsc(ctx, false)
+            cpu.write_gpr(.EAX, t & 0xFFFF_FFFFu64)
+            cpu.write_gpr(.EDX, t >> 32)
+        }
+        .Rdtscp => {
+            let t = read_tsc(ctx, true)
+            cpu.write_gpr(.EAX, t & 0xFFFF_FFFFu64)
+            cpu.write_gpr(.EDX, t >> 32)
+            cpu.write_gpr(.ECX, ctx.tsc_aux.to_u64())
+        }
+        .Jcxz | .Jecxz | .Jrcxz => {
+            let count = match mn {
+                .Jcxz => cpu.gpr[x86_cpu.GPR_RCX] & 0xFFFFu64
+                .Jecxz => cpu.gpr[x86_cpu.GPR_RCX] & 0xFFFF_FFFFu64
+                _ => cpu.gpr[x86_cpu.GPR_RCX]
+            }
+            if count == 0u64 {
+                cpu.rip = branch_target(cpu, insn, 0, next_ip, ctx)?
+            }
+        }
+        .Loop | .Loope | .Loopne => {
+            let is_a32 = insn.addr_size_bits == 32u8
+            let next_rcx = if is_a32 {
+                let c = (cpu.gpr[x86_cpu.GPR_RCX] & 0xFFFF_FFFFu64) - 1u64
+                let masked = c & 0xFFFF_FFFFu64
+                cpu.write_gpr(.ECX, masked)
+                masked
+            } else {
+                let c = cpu.gpr[x86_cpu.GPR_RCX] - 1u64
+                cpu.write_gpr(.RCX, c)
+                c
+            }
+            let cond_ok = match mn {
+                .Loope => cpu.zf
+                .Loopne => !cpu.zf
+                _ => true
+            }
+            if next_rcx != 0u64 && cond_ok {
+                cpu.rip = branch_target(cpu, insn, 0, next_ip, ctx)?
+            }
+        }
+        _ => {
+            let cmov_cc = cmov_cond(mn)
+            if !cmov_cc.is_none() {
+                let bits = op_bits(insn, 0)
+                if cpu.eval_cond(cmov_cc) {
+                    let v = read_op(cpu, insn, 1, bits, next_ip, ctx)?
+                    write_op(mut cpu, insn, 0, bits, v, next_ip, ctx)?
+                } else if bits == 32u32 && insn.op(0).kind == .Reg {
+                    // Hardware zeroes the upper 32 bits of a 32-bit GPR dest even when untaken.
+                    let cur = read_op(cpu, insn, 0, 32u32, next_ip, ctx)?
+                    write_op(mut cpu, insn, 0, 32u32, cur, next_ip, ctx)?
+                }
+                return .Some(.Step)
+            }
+            let set_cc = setcc_cond(mn)
+            if !set_cc.is_none() {
+                let v = if cpu.eval_cond(set_cc) { 1u64 } else { 0u64 }
+                write_op(mut cpu, insn, 0, 8u32, v, next_ip, ctx)?
+                return .Some(.Step)
+            }
+            return .None
+        }
+    }
+    .Some(.Step)
+}

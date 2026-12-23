@@ -1,0 +1,55 @@
+/// Timestamp-counter (`RDTSC`/`RDTSCP`) scaling helpers mirroring
+/// `crates/x86-runtime/src/emu/tsc.rs`, backed by `port_guest_mem` counter reads.
+namespace x86_interp
+
+/// Default timestamp returned when `InterpCtx.tsc_frozen` is `true` and no custom value is set.
+pub const GUEST_TSC: u64 = 0x1000u64
+
+/// Nominal guest TSC frequency in Hz (1 GHz / 1 tick per nanosecond).
+pub const TSC_NOMINAL_HZ: u64 = 1_000_000_000u64
+
+priv const APPLE_CNTFRQ_HZ: u64 = 24_000_000u64
+
+// Rounded-up Q64 fixed-point representation of 2/3; `mul_hi(counter, TWO_THIRDS_Q64)`
+// equals `floor(2 * counter / 3)` for every `u64`.
+priv const TWO_THIRDS_Q64: u64 = 0xAAAA_AAAA_AAAA_AAABu64
+
+/// Convert a raw architectural counter reading at `frequency` Hz into wrapping 64-bit
+/// guest nanoseconds (preserving `counter` unchanged when `frequency` is `0` or 1 GHz).
+@overflow(wrap)
+pub fn scale_counter_to_tsc(counter: u64, frequency: u64) -> u64 {
+    if frequency == 0u64 || frequency == TSC_NOMINAL_HZ {
+        return counter
+    }
+    if frequency == APPLE_CNTFRQ_HZ {
+        let frac = std.u64.mul_wide(counter, TWO_THIRDS_Q64).hi
+        return counter * 41u64 + frac
+    }
+    // Avoid `div_rem_wide` overflow when `counter * TSC_NOMINAL_HZ >= frequency * 2^64`
+    // by reducing `counter` modulo `frequency` and preserving exact low-64 quotient bits.
+    let q_hi = counter / frequency
+    let rem = counter % frequency
+    let scaled_rem = std.u64.mul_wide(rem, TSC_NOMINAL_HZ)
+    let (q_lo, _) = std.u64.div_rem_wide(scaled_rem, frequency) catch {
+        std.DivByZero {} => (0u64, 0u64)
+        std.Overflow {} => (0u64, 0u64)
+    }
+    q_hi * TSC_NOMINAL_HZ + q_lo
+}
+
+/// Read the guest TSC for `RDTSC` (`ordered == false`) or `RDTSCP` (`ordered == true`).
+pub fn read_tsc(ctx: InterpCtx, ordered: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ctx.tsc_frozen {
+        if ordered {
+            port_guest_mem.fence(.SeqCst)
+        }
+        return ctx.tsc_value
+    }
+    let raw = if ordered {
+        port_guest_mem.cntvct_ordered()
+    } else {
+        port_guest_mem.cntvct()
+    }
+    let freq = port_guest_mem.cntfrq()
+    scale_counter_to_tsc(raw, freq)
+}

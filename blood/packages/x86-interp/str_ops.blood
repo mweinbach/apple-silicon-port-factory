@@ -1,0 +1,278 @@
+/// x86-64 string instructions (`MOVS`, `STOS`, `LODS`, `CMPS`, `SCAS`) at 8/16/32/64-bit
+/// element widths, honoring `DF`, `REP`/`REPE`/`REPNE`, 32/64-bit address size, and the
+/// architectural zero-count no-op contract.
+namespace x86_interp
+
+priv fn read_str_reg(cpu: x86_cpu.Cpu, idx: u64, is_a32: bool) -> u64 {
+    let v = cpu.gpr[idx]
+    if is_a32 { v & 0xFFFF_FFFFu64 } else { v }
+}
+
+priv fn write_str_reg(mut cpu: x86_cpu.Cpu, idx: u64, val: u64, is_a32: bool) {
+    cpu.gpr[idx] = if is_a32 { val & 0xFFFF_FFFFu64 } else { val }
+    cpu.last_bits[idx] = 64u8
+}
+
+@overflow(wrap)
+priv fn advance_ptr(ptr: u64, delta: u64, is_a32: bool) -> u64 {
+    let next = ptr + delta
+    if is_a32 { next & 0xFFFF_FFFFu64 } else { next }
+}
+
+@overflow(wrap)
+priv fn exec_movs(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    elem_bytes: u64,
+    ctx: InterpCtx,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let is_a32 = insn.addr_size_bits == 32u8
+    let rep = insn.is_rep() || insn.is_repne()
+    let count = if rep { read_str_reg(cpu, x86_cpu.GPR_RCX, is_a32) } else { 1u64 }
+    if count == 0u64 {
+        return
+    }
+    let src = read_str_reg(cpu, x86_cpu.GPR_RSI, is_a32)
+    let dst = read_str_reg(cpu, x86_cpu.GPR_RDI, is_a32)
+    let bits = (elem_bytes * 8u64).to_u32()
+    let step = if cpu.df { 0u64 - elem_bytes } else { elem_bytes }
+    let total_wide = std.u64.mul_wide(count, elem_bytes)
+    let total = total_wide.lo
+    if ctx.tso {
+        port_guest_mem.fence(.Release)
+    }
+    if !cpu.df && !is_a32 && total_wide.hi == 0u64 && src + total >= src && dst + total >= dst {
+        let dist = dst - src
+        if dist == 0u64 || dist >= total {
+            port_guest_mem.move_bytes(dst, src, total)?
+            src = advance_ptr(src, total, false)
+            dst = advance_ptr(dst, total, false)
+        } else if dist >= elem_bytes {
+            // Replicating overlap (`dst` inside `(src, src + total)`): chunked forward copy
+            // matches x86's element-by-element store-then-load semantics.
+            let off: u64 = 0u64
+            while off < total {
+                let rem = total - off
+                let chunk = if dist < rem { dist } else { rem }
+                port_guest_mem.copy(dst + off, src + off, chunk)?
+                off += chunk
+            }
+            src = advance_ptr(src, total, false)
+            dst = advance_ptr(dst, total, false)
+        } else {
+            let i: u64 = 0u64
+            while i < count {
+                let v = read_mem_plain(src, bits)?
+                write_mem_plain(dst, bits, v)?
+                src = advance_ptr(src, step, false)
+                dst = advance_ptr(dst, step, false)
+                i += 1u64
+            }
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < count {
+            let v = read_mem_plain(src, bits)?
+            write_mem_plain(dst, bits, v)?
+            src = advance_ptr(src, step, is_a32)
+            dst = advance_ptr(dst, step, is_a32)
+            i += 1u64
+        }
+    }
+    if ctx.tso {
+        port_guest_mem.fence(.Acquire)
+    }
+    write_str_reg(mut cpu, x86_cpu.GPR_RSI, src, is_a32)
+    write_str_reg(mut cpu, x86_cpu.GPR_RDI, dst, is_a32)
+    if rep {
+        write_str_reg(mut cpu, x86_cpu.GPR_RCX, 0u64, is_a32)
+    }
+}
+
+@overflow(wrap)
+priv fn exec_stos(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    elem_bytes: u64,
+    ctx: InterpCtx,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let is_a32 = insn.addr_size_bits == 32u8
+    let rep = insn.is_rep() || insn.is_repne()
+    let count = if rep { read_str_reg(cpu, x86_cpu.GPR_RCX, is_a32) } else { 1u64 }
+    if count == 0u64 {
+        return
+    }
+    let dst = read_str_reg(cpu, x86_cpu.GPR_RDI, is_a32)
+    let val = cpu.gpr[x86_cpu.GPR_RAX]
+    let bits = (elem_bytes * 8u64).to_u32()
+    let step = if cpu.df { 0u64 - elem_bytes } else { elem_bytes }
+    if ctx.tso {
+        port_guest_mem.fence(.Release)
+    }
+    if !cpu.df && !is_a32 && elem_bytes == 1u64 && dst + count >= dst {
+        port_guest_mem.fill(dst, val.to_u8(), count)?
+        dst = advance_ptr(dst, count, false)
+    } else {
+        let i: u64 = 0u64
+        while i < count {
+            write_mem_plain(dst, bits, val)?
+            dst = advance_ptr(dst, step, is_a32)
+            i += 1u64
+        }
+    }
+    write_str_reg(mut cpu, x86_cpu.GPR_RDI, dst, is_a32)
+    if rep {
+        write_str_reg(mut cpu, x86_cpu.GPR_RCX, 0u64, is_a32)
+    }
+}
+
+@overflow(wrap)
+priv fn exec_lods(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    elem_bytes: u64,
+    ctx: InterpCtx,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let is_a32 = insn.addr_size_bits == 32u8
+    let rep = insn.is_rep() || insn.is_repne()
+    let count = if rep { read_str_reg(cpu, x86_cpu.GPR_RCX, is_a32) } else { 1u64 }
+    if count == 0u64 {
+        return
+    }
+    let src = read_str_reg(cpu, x86_cpu.GPR_RSI, is_a32)
+    let bits = (elem_bytes * 8u64).to_u32()
+    let step = if cpu.df { 0u64 - elem_bytes } else { elem_bytes }
+    let last_addr = advance_ptr(src, step * (count - 1u64), is_a32)
+    let v = read_mem(last_addr, bits, ctx.tso)?
+    write_acc(mut cpu, bits, v)
+    write_str_reg(mut cpu, x86_cpu.GPR_RSI, advance_ptr(src, step * count, is_a32), is_a32)
+    if rep {
+        write_str_reg(mut cpu, x86_cpu.GPR_RCX, 0u64, is_a32)
+    }
+}
+
+@overflow(wrap)
+priv fn exec_cmps(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    elem_bytes: u64,
+    ctx: InterpCtx,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let is_a32 = insn.addr_size_bits == 32u8
+    let has_repe = insn.is_rep()
+    let has_repne = insn.is_repne()
+    let rep = has_repe || has_repne
+    let rem = if rep { read_str_reg(cpu, x86_cpu.GPR_RCX, is_a32) } else { 1u64 }
+    if rep && rem == 0u64 {
+        return
+    }
+    let src = read_str_reg(cpu, x86_cpu.GPR_RSI, is_a32)
+    let dst = read_str_reg(cpu, x86_cpu.GPR_RDI, is_a32)
+    let bits = (elem_bytes * 8u64).to_u32()
+    let step = if cpu.df { 0u64 - elem_bytes } else { elem_bytes }
+    loop {
+        let a = read_mem_plain(src, bits)?
+        let b = read_mem_plain(dst, bits)?
+        src = advance_ptr(src, step, is_a32)
+        dst = advance_ptr(dst, step, is_a32)
+        let _ = cpu.update_flags_sub(a, b, bits)
+        if !rep {
+            break
+        }
+        rem -= 1u64
+        if rem == 0u64 || (has_repe && !cpu.zf) || (has_repne && cpu.zf) {
+            break
+        }
+    }
+    if ctx.tso {
+        port_guest_mem.fence(.Acquire)
+    }
+    write_str_reg(mut cpu, x86_cpu.GPR_RSI, src, is_a32)
+    write_str_reg(mut cpu, x86_cpu.GPR_RDI, dst, is_a32)
+    if rep {
+        write_str_reg(mut cpu, x86_cpu.GPR_RCX, rem, is_a32)
+    }
+}
+
+@overflow(wrap)
+priv fn exec_scas(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    elem_bytes: u64,
+    ctx: InterpCtx,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let is_a32 = insn.addr_size_bits == 32u8
+    let has_repe = insn.is_rep()
+    let has_repne = insn.is_repne()
+    let rep = has_repe || has_repne
+    let rem = if rep { read_str_reg(cpu, x86_cpu.GPR_RCX, is_a32) } else { 1u64 }
+    if rep && rem == 0u64 {
+        return
+    }
+    let dst = read_str_reg(cpu, x86_cpu.GPR_RDI, is_a32)
+    let bits = (elem_bytes * 8u64).to_u32()
+    let acc = cpu.gpr[x86_cpu.GPR_RAX] & width_mask(bits)
+    let step = if cpu.df { 0u64 - elem_bytes } else { elem_bytes }
+    loop {
+        let m = read_mem_plain(dst, bits)?
+        dst = advance_ptr(dst, step, is_a32)
+        let _ = cpu.update_flags_sub(acc, m, bits)
+        if !rep {
+            break
+        }
+        rem -= 1u64
+        if rem == 0u64 || (has_repe && !cpu.zf) || (has_repne && cpu.zf) {
+            break
+        }
+    }
+    if ctx.tso {
+        port_guest_mem.fence(.Acquire)
+    }
+    write_str_reg(mut cpu, x86_cpu.GPR_RDI, dst, is_a32)
+    if rep {
+        write_str_reg(mut cpu, x86_cpu.GPR_RCX, rem, is_a32)
+    }
+}
+
+/// Dispatch string instructions. Returns `true` if handled (SSE2 `movsd`/`cmpsd` with an
+/// `XMM` register operand return `false` so `exec_sse` can handle or reject them).
+pub fn exec_string(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    ctx: InterpCtx,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    match insn.mnemonic {
+        .Movsb => exec_movs(mut cpu, insn, 1u64, ctx)?
+        .Movsw => exec_movs(mut cpu, insn, 2u64, ctx)?
+        .Movsd => {
+            if insn.op(0).kind == .Reg || insn.op(1).kind == .Reg {
+                return false
+            }
+            exec_movs(mut cpu, insn, 4u64, ctx)?
+        }
+        .Movsq => exec_movs(mut cpu, insn, 8u64, ctx)?
+        .Stosb => exec_stos(mut cpu, insn, 1u64, ctx)?
+        .Stosw => exec_stos(mut cpu, insn, 2u64, ctx)?
+        .Stosd => exec_stos(mut cpu, insn, 4u64, ctx)?
+        .Stosq => exec_stos(mut cpu, insn, 8u64, ctx)?
+        .Lodsb => exec_lods(mut cpu, insn, 1u64, ctx)?
+        .Lodsw => exec_lods(mut cpu, insn, 2u64, ctx)?
+        .Lodsd => exec_lods(mut cpu, insn, 4u64, ctx)?
+        .Lodsq => exec_lods(mut cpu, insn, 8u64, ctx)?
+        .Cmpsb => exec_cmps(mut cpu, insn, 1u64, ctx)?
+        .Cmpsw => exec_cmps(mut cpu, insn, 2u64, ctx)?
+        .Cmpsd => {
+            if insn.op(0).kind == .Reg || insn.op(1).kind == .Reg {
+                return false
+            }
+            exec_cmps(mut cpu, insn, 4u64, ctx)?
+        }
+        .Cmpsq => exec_cmps(mut cpu, insn, 8u64, ctx)?
+        .Scasb => exec_scas(mut cpu, insn, 1u64, ctx)?
+        .Scasw => exec_scas(mut cpu, insn, 2u64, ctx)?
+        .Scasd => exec_scas(mut cpu, insn, 4u64, ctx)?
+        .Scasq => exec_scas(mut cpu, insn, 8u64, ctx)?
+        _ => return false
+    }
+    true
+}

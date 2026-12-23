@@ -1,0 +1,366 @@
+/// Unaligned guest-memory access, effective-address calculation, operand I/O, and
+/// atomic RMW/CAS helpers routed exclusively through `port_guest_mem`.
+namespace x86_interp
+
+/// Compute the segment-less effective offset `[base + index * scale + disp]` (used by `LEA`
+/// and as the base offset for `eff_addr`). Truncates to 32 bits under 32-bit addressing.
+@overflow(wrap)
+pub fn eff_offset(cpu: x86_cpu.Cpu, mem: x86_ir.MemOp, addr_size_bits: u8, next_ip: u64) -> u64 {
+    let addr: u64 = mem.disp.cast_unsigned()
+    let is_a32 = addr_size_bits == 32u8
+    if !mem.base.is_none() {
+        if mem.base == .RIP {
+            addr += next_ip
+        } else if mem.base == .EIP {
+            addr += next_ip & 0xFFFF_FFFFu64
+            is_a32 = true
+        } else {
+            if mem.base.is_gpr() && mem.base.bit_width() == 32u16 {
+                is_a32 = true
+            }
+            addr += cpu.read_gpr(mem.base)
+        }
+    }
+    if !mem.index.is_none() {
+        if mem.index.is_gpr() && mem.index.bit_width() == 32u16 {
+            is_a32 = true
+        }
+        let scale: u64 = if mem.scale == 0u8 { 1u64 } else { mem.scale.to_u64() }
+        addr += cpu.read_gpr(mem.index) * scale
+    }
+    if is_a32 {
+        addr &= 0xFFFF_FFFFu64
+    }
+    addr
+}
+
+/// Resolve the guest virtual base address for segment register `seg`.
+/// Host `GS`/`FS` are never dereferenced; `.GS` reads `ctx.gs_base` (falling back to
+/// `cpu.jx.teb` when `ctx.gs_base == 0`), and `.FS` reads `ctx.fs_base`.
+pub fn seg_base(cpu: x86_cpu.Cpu, seg: x86_ir.Reg, ctx: InterpCtx) -> u64 {
+    match seg {
+        .GS => if ctx.gs_base != 0u64 { ctx.gs_base } else { cpu.jx.teb }
+        .FS => ctx.fs_base
+        _ => 0u64
+    }
+}
+
+/// Compute the full linear guest virtual address `seg:[base + index * scale + disp]`.
+@overflow(wrap)
+pub fn eff_addr(
+    cpu: x86_cpu.Cpu,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> u64 {
+    eff_offset(cpu, mem, addr_size_bits, next_ip) + seg_base(cpu, mem.seg, ctx)
+}
+
+/// Read an 8/16/32/64-bit little-endian value from guest memory using unaligned `memcpy`
+/// helpers without per-access TSO ordering (used inside fenced bulk string loops).
+pub fn read_mem_plain(
+    addr: u64,
+    bits: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    match bits {
+        8u32 => port_guest_mem.rd_u8(addr)?.to_u64()
+        16u32 => port_guest_mem.rd_u16(addr)?.to_u64()
+        32u32 => port_guest_mem.rd_u32(addr)?.to_u64()
+        _ => port_guest_mem.rd_u64(addr)?
+    }
+}
+
+/// Write the low 8/16/32/64 bits of `val` to guest memory using unaligned `memcpy`
+/// helpers without per-access TSO ordering (used inside fenced bulk string loops).
+pub fn write_mem_plain(
+    addr: u64,
+    bits: u32,
+    val: u64,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    match bits {
+        8u32 => port_guest_mem.wr_u8(addr, val.to_u8())?
+        16u32 => port_guest_mem.wr_u16(addr, val.to_u16())?
+        32u32 => port_guest_mem.wr_u32(addr, val.to_u32())?
+        _ => port_guest_mem.wr_u64(addr, val)?
+    }
+}
+
+/// Read an 8/16/32/64-bit value from guest memory, honoring `ctx.tso` acquire ordering
+/// (aligned atomic acquire load or unaligned `memcpy` + acquire fence).
+pub fn read_mem(
+    addr: u64,
+    bits: u32,
+    tso: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if !tso {
+        return read_mem_plain(addr, bits)?
+    }
+    match bits {
+        8u32 => port_guest_mem.atomic_load_u8(addr, .Acquire)?.to_u64()
+        16u32 => if (addr & 1u64) == 0u64 {
+            port_guest_mem.atomic_load_u16(addr, .Acquire)?.to_u64()
+        } else {
+            let v = port_guest_mem.rd_u16(addr)?.to_u64()
+            port_guest_mem.fence(.Acquire)
+            v
+        }
+        32u32 => if (addr & 3u64) == 0u64 {
+            port_guest_mem.atomic_load_u32(addr, .Acquire)?.to_u64()
+        } else {
+            let v = port_guest_mem.rd_u32(addr)?.to_u64()
+            port_guest_mem.fence(.Acquire)
+            v
+        }
+        _ => if (addr & 7u64) == 0u64 {
+            port_guest_mem.atomic_load_u64(addr, .Acquire)?
+        } else {
+            let v = port_guest_mem.rd_u64(addr)?
+            port_guest_mem.fence(.Acquire)
+            v
+        }
+    }
+}
+
+/// Write the low 8/16/32/64 bits of `val` to guest memory, honoring `ctx.tso` release
+/// ordering (aligned atomic release store or release fence + unaligned `memcpy`).
+pub fn write_mem(
+    addr: u64,
+    bits: u32,
+    val: u64,
+    tso: bool,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if !tso {
+        write_mem_plain(addr, bits, val)?
+        return
+    }
+    match bits {
+        8u32 => port_guest_mem.atomic_store_u8(addr, val.to_u8(), .Release)?
+        16u32 => if (addr & 1u64) == 0u64 {
+            port_guest_mem.atomic_store_u16(addr, val.to_u16(), .Release)?
+        } else {
+            port_guest_mem.fence(.Release)
+            port_guest_mem.wr_u16(addr, val.to_u16())?
+        }
+        32u32 => if (addr & 3u64) == 0u64 {
+            port_guest_mem.atomic_store_u32(addr, val.to_u32(), .Release)?
+        } else {
+            port_guest_mem.fence(.Release)
+            port_guest_mem.wr_u32(addr, val.to_u32())?
+        }
+        _ => if (addr & 7u64) == 0u64 {
+            port_guest_mem.atomic_store_u64(addr, val, .Release)?
+        } else {
+            port_guest_mem.fence(.Release)
+            port_guest_mem.wr_u64(addr, val)?
+        }
+    }
+}
+
+/// Read an unaligned 128-bit little-endian value from guest memory.
+pub fn read_mem128(
+    addr: u64,
+    tso: bool,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let w = port_guest_mem.rd_u128(addr)?
+    if tso {
+        port_guest_mem.fence(.Acquire)
+    }
+    (w.lo, w.hi)
+}
+
+/// Write an unaligned 128-bit little-endian value to guest memory.
+pub fn write_mem128(
+    addr: u64,
+    lo: u64,
+    hi: u64,
+    tso: bool,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if tso {
+        port_guest_mem.fence(.Release)
+    }
+    port_guest_mem.wr_u128(addr, port_guest_mem.U128.new(lo, hi))?
+}
+
+/// Perform an atomic 8/16/32/64-bit RMW (`SeqCst`) via `port_guest_mem`, returning the old value.
+pub fn atomic_rmw(
+    addr: u64,
+    bits: u32,
+    op: port_guest_mem.RmwOp,
+    val: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    match bits {
+        8u32 => port_guest_mem.atomic_rmw_u8(addr, op, val.to_u8(), .SeqCst)?.to_u64()
+        16u32 => port_guest_mem.atomic_rmw_u16(addr, op, val.to_u16(), .SeqCst)?.to_u64()
+        32u32 => port_guest_mem.atomic_rmw_u32(addr, op, val.to_u32(), .SeqCst)?.to_u64()
+        _ => port_guest_mem.atomic_rmw_u64(addr, op, val, .SeqCst)?
+    }
+}
+
+/// Perform an atomic 8/16/32/64-bit strong CAS (`SeqCst`) via `port_guest_mem`, returning
+/// `(exchanged, previous)`.
+pub fn atomic_cas(
+    addr: u64,
+    bits: u32,
+    expected: u64,
+    desired: u64,
+) -> (bool, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    match bits {
+        8u32 => {
+            let r = port_guest_mem.atomic_cas_u8(addr, expected.to_u8(), desired.to_u8(), .SeqCst, .SeqCst)?
+            (r.exchanged, r.previous.to_u64())
+        }
+        16u32 => {
+            let r = port_guest_mem.atomic_cas_u16(addr, expected.to_u16(), desired.to_u16(), .SeqCst, .SeqCst)?
+            (r.exchanged, r.previous.to_u64())
+        }
+        32u32 => {
+            let r = port_guest_mem.atomic_cas_u32(addr, expected.to_u32(), desired.to_u32(), .SeqCst, .SeqCst)?
+            (r.exchanged, r.previous.to_u64())
+        }
+        _ => {
+            let r = port_guest_mem.atomic_cas_u64(addr, expected, desired, .SeqCst, .SeqCst)?
+            (r.exchanged, r.previous)
+        }
+    }
+}
+
+/// Perform a `SeqCst` CAS-loop atomic update (`ADC`/`SBB`/`NEG`/`NOT`), returning `(old, new)`.
+pub fn atomic_cas_loop(
+    addr: u64,
+    bits: u32,
+    update: u64 -> u64,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let mask = width_mask(bits)
+    let cur = read_mem(addr, bits, true)? & mask
+    loop {
+        let next = update(cur) & mask
+        let (ok, prev) = atomic_cas(addr, bits, cur, next)?
+        if ok {
+            return (prev & mask, next)
+        }
+        cur = prev & mask
+    }
+}
+
+/// Determine the effective width in bits of operand `index` on `insn`.
+pub fn op_bits(insn: x86_ir.DecodedInsn, index: u8) -> u32 {
+    let op = insn.op(index)
+    match op.kind {
+        .Reg => {
+            let rw = op.reg.bit_width().to_u32()
+            if rw != 0u32 {
+                rw
+            } else if op.width_bits != 0u16 {
+                op.width_bits.to_u32()
+            } else if insn.op_size_bits != 0u16 {
+                insn.op_size_bits.to_u32()
+            } else {
+                64u32
+            }
+        }
+        .Mem => {
+            if op.mem.size_bytes != 0u8 {
+                op.mem.size_bytes.to_u32() * 8u32
+            } else if op.width_bits != 0u16 {
+                op.width_bits.to_u32()
+            } else if insn.op_size_bits != 0u16 {
+                insn.op_size_bits.to_u32()
+            } else {
+                64u32
+            }
+        }
+        .Imm | .NearBranch | .FarBranch => {
+            if op.width_bits != 0u16 {
+                op.width_bits.to_u32()
+            } else if insn.op_size_bits != 0u16 {
+                insn.op_size_bits.to_u32()
+            } else {
+                64u32
+            }
+        }
+        .None => if insn.op_size_bits != 0u16 { insn.op_size_bits.to_u32() } else { 64u32 }
+    }
+}
+
+/// Read operand `index` as an unsigned integer of `bits` width. Narrow immediates
+/// (`0 < op.width_bits < bits`) are sign-extended to `bits` per x86-64 encoding rules.
+pub fn read_op(
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    index: u8,
+    bits: u32,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op = insn.op(index)
+    let mask = width_mask(bits)
+    match op.kind {
+        .Reg => cpu.read_gpr(op.reg) & mask
+        .Mem => {
+            let addr = eff_addr(cpu, op.mem, insn.addr_size_bits, next_ip, ctx)
+            read_mem(addr, bits, ctx.tso)? & mask
+        }
+        .Imm | .NearBranch | .FarBranch => {
+            let w = op.width_bits.to_u32()
+            let raw = if w != 0u32 && w < bits {
+                sign_extend(op.imm, w)
+            } else {
+                op.imm
+            }
+            raw & mask
+        }
+        .None => 0u64
+    }
+}
+
+/// Write `val` to operand `index` at width `bits` (zero-extending 32-bit GPR writes and
+/// preserving upper bits on 8/16-bit GPR writes via `Cpu.write_gpr`).
+pub fn write_op(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    index: u8,
+    bits: u32,
+    val: u64,
+    next_ip: u64,
+    ctx: InterpCtx,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if bits == 0u32 {
+        return
+    }
+    let op = insn.op(index)
+    match op.kind {
+        .Reg => cpu.write_gpr(op.reg, val)
+        .Mem => {
+            let addr = eff_addr(cpu, op.mem, insn.addr_size_bits, next_ip, ctx)
+            write_mem(addr, bits, val, ctx.tso)?
+        }
+        _ => {}
+    }
+}
+
+/// Compute the effective address of memory operand `index` on `insn`.
+pub fn op_addr(
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    index: u8,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> u64 {
+    eff_addr(cpu, insn.op(index).mem, insn.addr_size_bits, next_ip, ctx)
+}
+
+/// Resolve a `call`/`jmp`/`jcc` target operand (direct `NearBranch` or indirect reg/mem).
+pub fn branch_target(
+    cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    index: u8,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op = insn.op(index)
+    match op.kind {
+        .NearBranch | .Imm => op.imm
+        _ => read_op(cpu, insn, index, 64u32, next_ip, ctx)?
+    }
+}

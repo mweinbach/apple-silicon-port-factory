@@ -1,0 +1,201 @@
+/// Width masks, sign extension, flag updates, and mnemonic-to-condition-code mapping.
+///
+/// Matches `x86_cpu.Cpu` (and `crates/x86-runtime/src/emu/cpu.rs`), which stores `CF`, `ZF`,
+/// `SF`, `OF`, lazy `PF` (`pfv`), and `DF`. Architectural `AF` (bit 4 of `RFLAGS`) is not
+/// stored in `x86_cpu.Cpu` and reads as `0` in `rflags()` and `LAHF`.
+namespace x86_interp
+
+/// Bitmask covering the low `bits` bits (`0` -> `0`, `>= 64` -> `std.u64.MAX`).
+pub fn width_mask(bits: u32) -> u64 {
+    if bits == 0u32 {
+        0u64
+    } else if bits >= 64u32 {
+        std.u64.MAX
+    } else {
+        (1u64 << bits.to_u64()) - 1u64
+    }
+}
+
+/// Single-bit mask selecting the sign bit of a `bits`-wide operand.
+pub fn width_sign_bit(bits: u32) -> u64 {
+    if bits == 0u32 {
+        0u64
+    } else if bits >= 64u32 {
+        1u64 << 63
+    } else {
+        1u64 << (bits - 1u32).to_u64()
+    }
+}
+
+/// Sign-extend the low `bits` (`8`, `16`, `32`, or `64`) of `val` to 64 bits.
+pub fn sign_extend(val: u64, bits: u32) -> u64 {
+    match bits {
+        8u32 => val.to_i8().to_i64().cast_unsigned()
+        16u32 => val.to_i16().to_i64().cast_unsigned()
+        32u32 => val.to_i32().to_i64().cast_unsigned()
+        _ => val
+    }
+}
+
+/// Compute auxiliary carry flag (`AF`, borrow/carry out of bit 3) for `add`/`adc`/`sub`/`sbb`/`cmp`.
+pub fn compute_af(a: u64, b: u64, res: u64) -> bool {
+    ((a ^ b ^ res) & 0x10u64) != 0u64
+}
+
+/// Compute wrapping `a + b + carry_in` at `bits`, update `CF`/`ZF`/`SF`/`OF`/`pfv`, and
+/// return the masked result.
+@overflow(wrap)
+pub fn update_flags_adc(mut cpu: x86_cpu.Cpu, a: u64, b: u64, carry_in: bool, bits: u32) -> u64 {
+    let mask = width_mask(bits)
+    let ua = a & mask
+    let ub = b & mask
+    let sign_bit = width_sign_bit(bits)
+    let res: u64 = 0u64
+    let cout = false
+    if bits >= 64u32 {
+        let (r, c) = std.u64.carrying_add(ua, ub, carry_in)
+        res = r
+        cout = c
+    } else {
+        let cin = if carry_in { 1u64 } else { 0u64 }
+        let full = ua + ub + cin
+        res = full & mask
+        cout = full > mask
+    }
+    cpu.cf = cout
+    cpu.of = ((ua ^ res) & (ub ^ res) & sign_bit) != 0u64
+    cpu.zf = res == 0u64
+    cpu.sf = (res & sign_bit) != 0u64
+    cpu.pfv = (res & 0xFFu64).to_u8()
+    res
+}
+
+/// Compute wrapping `a - b - borrow_in` at `bits`, update `CF`/`ZF`/`SF`/`OF`/`pfv`, and
+/// return the masked result.
+@overflow(wrap)
+pub fn update_flags_sbb(mut cpu: x86_cpu.Cpu, a: u64, b: u64, borrow_in: bool, bits: u32) -> u64 {
+    let mask = width_mask(bits)
+    let ua = a & mask
+    let ub = b & mask
+    let sign_bit = width_sign_bit(bits)
+    let res: u64 = 0u64
+    let bout = false
+    if bits >= 64u32 {
+        let (r, c) = std.u64.borrowing_sub(ua, ub, borrow_in)
+        res = r
+        bout = c
+    } else {
+        let bin = if borrow_in { 1u64 } else { 0u64 }
+        res = (ua - ub - bin) & mask
+        bout = ua < (ub + bin)
+    }
+    cpu.cf = bout
+    cpu.of = ((ua ^ ub) & (ua ^ res) & sign_bit) != 0u64
+    cpu.zf = res == 0u64
+    cpu.sf = (res & sign_bit) != 0u64
+    cpu.pfv = (res & 0xFFu64).to_u8()
+    res
+}
+
+/// Update `CF`, `OF`, `ZF`, `SF`, and `pfv` for a logical/shift result (leaving `CF` and `OF`
+/// set to the caller-supplied values).
+priv fn set_flags_szp(mut cpu: x86_cpu.Cpu, res: u64, bits: u32, cf: bool, of: bool) {
+    let r = res & width_mask(bits)
+    cpu.cf = cf
+    cpu.of = of
+    cpu.zf = r == 0u64
+    cpu.sf = (r & width_sign_bit(bits)) != 0u64
+    cpu.pfv = (r & 0xFFu64).to_u8()
+}
+
+/// Return the architectural `CondCode` for a `CMOVcc` mnemonic, or `.None` otherwise.
+pub fn cmov_cond(mn: x86_ir.Mnemonic) -> x86_ir.CondCode {
+    match mn {
+        .Cmovo => .O
+        .Cmovno => .NO
+        .Cmovb => .B
+        .Cmovae => .AE
+        .Cmove => .E
+        .Cmovne => .NE
+        .Cmovbe => .BE
+        .Cmova => .A
+        .Cmovs => .S
+        .Cmovns => .NS
+        .Cmovp => .P
+        .Cmovnp => .NP
+        .Cmovl => .L
+        .Cmovge => .GE
+        .Cmovle => .LE
+        .Cmovg => .G
+        _ => .None
+    }
+}
+
+/// Return the architectural `CondCode` for a `SETcc` mnemonic, or `.None` otherwise.
+pub fn setcc_cond(mn: x86_ir.Mnemonic) -> x86_ir.CondCode {
+    match mn {
+        .Seto => .O
+        .Setno => .NO
+        .Setb => .B
+        .Setae => .AE
+        .Sete => .E
+        .Setne => .NE
+        .Setbe => .BE
+        .Seta => .A
+        .Sets => .S
+        .Setns => .NS
+        .Setp => .P
+        .Setnp => .NP
+        .Setl => .L
+        .Setge => .GE
+        .Setle => .LE
+        .Setg => .G
+        _ => .None
+    }
+}
+
+/// Return the architectural `CondCode` for a `Jcc` mnemonic, or `.None` otherwise.
+pub fn jcc_cond(mn: x86_ir.Mnemonic) -> x86_ir.CondCode {
+    match mn {
+        .Jo => .O
+        .Jno => .NO
+        .Jb => .B
+        .Jae => .AE
+        .Je => .E
+        .Jne => .NE
+        .Jbe => .BE
+        .Ja => .A
+        .Js => .S
+        .Jns => .NS
+        .Jp => .P
+        .Jnp => .NP
+        .Jl => .L
+        .Jge => .GE
+        .Jle => .LE
+        .Jg => .G
+        _ => .None
+    }
+}
+
+/// Write `val` into the accumulator sub-register (`AL`, `AX`, `EAX`, or `RAX`) for `bits`.
+pub fn write_acc(mut cpu: x86_cpu.Cpu, bits: u32, val: u64) {
+    let reg: x86_ir.Reg = match bits {
+        8u32 => .AL
+        16u32 => .AX
+        32u32 => .EAX
+        _ => .RAX
+    }
+    cpu.write_gpr(reg, val)
+}
+
+/// Return the `XMM` register index (`0..=15`) when `r` is a legacy `XMM0..XMM15` register.
+pub fn xmm16_index(r: x86_ir.Reg) -> Option<u8> {
+    if !r.is_xmm() {
+        return .None
+    }
+    let idx = r.index()
+    if idx >= 16u8 {
+        return .None
+    }
+    .Some(idx)
+}
