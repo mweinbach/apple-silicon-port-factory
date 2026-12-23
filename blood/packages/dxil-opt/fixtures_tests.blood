@@ -132,12 +132,12 @@ priv fn sweep_dir(root: str) -> OptSweepReport needs { std.sys.Fs } fails { std.
                 rep.opt_ok += 1u64
                 assert res.plan.hints == res.hints
                 assert res.stats.rounds <= MAX_OPT_ROUNDS
-                let .Ok(vp) = (try dxil_parse.verify_ordinary(res.shader, rflags)) else {
+                let .Ok(vp) = (try dxil_parse.verify_ordinary_with_targets(res.shader, rflags, .Deferred)) else {
                     assert false
                     return rep
                 }
                 if vp.undef_phi_edges.is_empty() {
-                    assert (try dxil_parse.verify_check(res.shader, rflags)).is_ok()
+                    assert (try dxil_parse.verify_check_with_targets(res.shader, rflags, .Deferred)).is_ok()
                 }
                 assert (try check_convergence(res.shader, res.plan)).is_ok()
                 for ref_edge in res.hints.refined_edges {
@@ -185,12 +185,12 @@ test "optimizes all 392 tracked dxil fixtures with zero traps and exact counts" 
         assert t.total == 85u64
         assert t.non_csvsps == 14u64
         assert t.parse_err == 1u64
-        assert t.bind_ok == 55u64
-        assert t.bind_err == 15u64
-        assert t.opt_ok == 55u64
+        assert t.bind_ok == 56u64
+        assert t.bind_err == 14u64
+        assert t.opt_ok == 56u64
         assert t.opt_unsup == 0u64
         assert t.opt_inv == 0u64
-        assert t.none_ok == 55u64
+        assert t.none_ok == 56u64
         assert t.none_unsup == 0u64
         assert t.none_inv == 0u64
         assert t.unsup_undef_phi == 0u64
@@ -204,14 +204,14 @@ test "optimizes all 392 tracked dxil fixtures with zero traps and exact counts" 
         assert s.parse_err == 6u64
         assert s.bind_ok == 283u64
         assert s.bind_err == 14u64
-        assert s.opt_ok == 276u64
-        assert s.opt_unsup == 7u64
+        assert s.opt_ok == 280u64
+        assert s.opt_unsup == 3u64
         assert s.opt_inv == 0u64
-        assert s.none_ok == 276u64
-        assert s.none_unsup == 7u64
+        assert s.none_ok == 280u64
+        assert s.none_unsup == 3u64
         assert s.none_inv == 0u64
         assert s.unsup_group_sync == 3u64
-        assert s.unsup_implicit_deriv == 4u64
+        assert s.unsup_implicit_deriv == 0u64
         assert s.unsup_undef_phi == 0u64
         assert s.unsup_unclassified == 0u64
         assert s.refined_shaders == 5u64
@@ -219,25 +219,25 @@ test "optimizes all 392 tracked dxil fixtures with zero traps and exact counts" 
 
         // Combined totals across all 392 tracked `.dxil` fixtures (338 `dxil_bind` Ok).
         assert t.total + s.total == 392u64
-        assert t.bind_ok + s.bind_ok == 338u64
-        assert t.opt_ok + s.opt_ok == 331u64
-        assert t.opt_unsup + s.opt_unsup == 7u64
+        assert t.bind_ok + s.bind_ok == 339u64
+        assert t.opt_ok + s.opt_ok == 336u64
+        assert t.opt_unsup + s.opt_unsup == 3u64
         assert t.opt_inv + s.opt_inv == 0u64
 
         let combined = OptStats.zero()
         combined.add(t.stats)
         combined.add(s.stats)
-        assert combined.rounds == 440u64
-        assert combined.simplify == 180u64
+        assert combined.rounds == 446u64
+        assert combined.simplify == 183u64
         assert combined.prune_control_flow == 0u64
         assert combined.common_expressions == 22u64
         assert combined.dead_values == 1u64
-        assert combined.narrow_reads == 312u64
+        assert combined.narrow_reads == 320u64
         assert combined.terminal_texture_writes == 3u64
-        assert combined.eliminated_values == 203u64
+        assert combined.eliminated_values == 206u64
         assert combined.eliminated_blocks == 0u64
         assert combined.refined_phis == 9u64
-        assert combined.discarded_atomics == 50u64
+        assert combined.discarded_atomics == 54u64
 
         // Direct checks on `guard_masked.ps.dxil` (proved unobserved, 0 refinements)
         // and `guard_open.ps.dxil` (strictly rejected, 1 safe scalar refinement).

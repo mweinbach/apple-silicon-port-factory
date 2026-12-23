@@ -889,17 +889,35 @@ priv fn check_group_barriers(
     .None
 }
 
-/// Verify compute barrier and fragment implicit-derivative convergence.
+priv struct ConvergenceResult {
+    pub masked_rendezvous: Option<(u64, u64)>
+    pub fragment_gradients: Map<u64, dxil_bind.FragmentGradientSite>
+    pub varying_blocks: Set<u64>
+}
+
+priv fn apply_convergence(mut hints: dxil_bind.OptHints, move cr: ConvergenceResult) {
+    let ConvergenceResult { masked_rendezvous, fragment_gradients, varying_blocks } = cr
+    hints.masked_rendezvous = masked_rendezvous
+    hints.fragment_gradients = move fragment_gradients
+    hints.varying_blocks = move varying_blocks
+}
+
+/// Verify compute barrier convergence and record fragment implicit-derivative
+/// sites requiring quad-wide execution and/or descriptor-index election.
 priv fn check_convergence_impl(
     ir: dxil_parse.Shader,
     plan: dxil_bind.BindingPlan,
-) -> Option<(u64, u64)> fails { OptError } {
+) -> ConvergenceResult fails { OptError } {
     if ir.blocks.is_empty() {
-        return .None
+        return ConvergenceResult {
+            masked_rendezvous: .None
+            fragment_gradients: Map.new()
+            varying_blocks: Set.new()
+        }
     }
     let sync: Vec<(u64, dxil_parse.Location)> = []
     let candidates: Map<(u64, u64, u64), Vec<u64>> = Map.new()
-    let derivs: Vec<(u64, dxil_parse.Location)> = []
+    let derivs: Vec<(u64, u64)> = []
     let pixel = is_pixel_shader(ir)
 
     for b in 0u64..ir.blocks.len() {
@@ -939,7 +957,7 @@ priv fn check_convergence_impl(
                     }
                 }
                 .Dx { opcode, callee: _ } if pixel && is_implicit_derivative(opcode) => {
-                    derivs.push((b, inst.loc))
+                    derivs.push((b, n))
                 }
                 _ => {}
             }
@@ -952,19 +970,63 @@ priv fn check_convergence_impl(
         split = check_group_barriers(ir, plan, published, sync)?
     }
 
+    let fragment_gradients: Map<u64, dxil_bind.FragmentGradientSite> = Map.new()
+    let varying_blocks: Set<u64> = Set.new()
     if !derivs.is_empty() {
         let analysis = build_conv_analysis(ir, .Some(plan.clone()), Set.new())?
         let graph = build_fact_graph(ir, .None)?
         let variation = compute_variation(ir, analysis, graph)?
-        for d in derivs {
-            if graph.reachable[d.0] && variation.blocks[d.0] {
-                fail OptError.Unsupported(
-                    "implicit derivative in potentially nonuniform control flow",
-                ).at(d.1.to_string())
+        let any_masked = false
+        for (b, n) in derivs {
+            if !graph.reachable[b] {
+                continue
+            }
+            let inst = ir.blocks[b].code[n]
+            let .Some(rid) = inst.result else { continue }
+            let .Dx { opcode, callee: _ } = inst.op else { continue }
+            let masked = variation.blocks[b]
+            let indexed = false
+            let unmarked_index = false
+            if (opcode == 60u32 || opcode == 61u32 || opcode == 64u32) && inst.args.len() >= 2u64 {
+                for hi in 0u64..2u64 {
+                    if plan.handles.lookup(inst.args[hi]) is .Some(aidx) {
+                        let r = plan.access[aidx]
+                        if r.index_value is .Some(iv) {
+                            let iv_u = iv.to_u64()
+                            if iv_u < variation.values.len() && variation.values[iv_u] {
+                                indexed = true
+                                if !r.nonuniform {
+                                    unmarked_index = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if masked || indexed {
+                fragment_gradients.insert(rid, dxil_bind.FragmentGradientSite {
+                    masked
+                    indexed
+                    unmarked_index
+                })
+                if masked {
+                    any_masked = true
+                }
+            }
+        }
+        if any_masked {
+            for b in 0u64..variation.blocks.len() {
+                if variation.blocks[b] {
+                    let _ = varying_blocks.insert(b)
+                }
             }
         }
     }
-    split
+    ConvergenceResult {
+        masked_rendezvous: split
+        fragment_gradients: move fragment_gradients
+        varying_blocks: move varying_blocks
+    }
 }
 
 /// Public convergence check rejecting non-uniform compute synchronizing

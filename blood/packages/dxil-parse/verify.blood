@@ -106,10 +106,29 @@ pub fn verify_overload(ty: Ty) -> (Scalar, str) fails { DxilParseError } {
     }
 }
 
+/// Controls whether `verify_ordinary` / `verify_check` reject incomplete pixel
+/// `SV_Target` outputs. Callers that immediately validate pixel output writes
+/// against a `PixelOutputPlan` (`dxil-bind`, `dxil-opt`) pass `.Deferred`,
+/// matching `native_dxil::graphics::Interface::check_stage`.
+@derive(Copy, Eq, Show)
+pub enum TargetCompleteness {
+    Strict
+    Deferred
+}
+
 /// Run full front-end semantic verification and reject any unproved `Undef` PHI
 /// incoming edge (since `guards::recheck` is deferred to a later package).
 pub fn verify_check(ir: Shader, root_flags: Option<u32>) -> VerifyPlan fails { DxilParseError } {
-    let plan = verify_ordinary(ir, root_flags)?
+    verify_check_with_targets(ir, root_flags, .Strict)?
+}
+
+/// Like `verify_check`, with explicit pixel `SV_Target` completeness handling.
+pub fn verify_check_with_targets(
+    ir: Shader,
+    root_flags: Option<u32>,
+    targets: TargetCompleteness,
+) -> VerifyPlan fails { DxilParseError } {
+    let plan = verify_ordinary_with_targets(ir, root_flags, targets)?
     if !plan.undef_phi_edges.is_empty() {
         let first = plan.undef_phi_edges[0]
         fail err_unsupported("unproved undef PHI operand %${first.value} (guards pass deferred)")
@@ -122,6 +141,15 @@ pub fn verify_check(ir: Shader, root_flags: Option<u32>) -> VerifyPlan fails { D
 /// layout, graphics output-write, and resource-lane verification, mirroring
 /// `verify::ordinary` without requiring a physical root-signature layout.
 pub fn verify_ordinary(ir: Shader, root_flags: Option<u32>) -> VerifyPlan fails { DxilParseError } {
+    verify_ordinary_with_targets(ir, root_flags, .Strict)?
+}
+
+/// Like `verify_ordinary`, with explicit pixel `SV_Target` completeness handling.
+pub fn verify_ordinary_with_targets(
+    ir: Shader,
+    root_flags: Option<u32>,
+    targets: TargetCompleteness,
+) -> VerifyPlan fails { DxilParseError } {
     let plan = VerifyPlan.new(ir.resources, root_flags)
     let rpo = cfg_verify(ir)?
     let reachable: Vec<bool> = Vec.with_capacity(ir.blocks.len())
@@ -200,7 +228,7 @@ pub fn verify_ordinary(ir: Shader, root_flags: Option<u32>) -> VerifyPlan fails 
         }
     }
     if ir.graphics is .Some(g) {
-        graphics_check_stage(g, ir)?
+        graphics_check_stage(g, ir, targets)?
     }
     for b in ir.blocks {
         for inst in b.code {

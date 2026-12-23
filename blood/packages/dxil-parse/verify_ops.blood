@@ -1457,9 +1457,13 @@ priv fn graphics_check_complete(
     b: u64,
     set: [u8],
     what: str,
+    targets: TargetCompleteness,
 ) fails { DxilParseError } {
     for k in 0u64..g.outputs.len() {
         let f = g.outputs[k]
+        if (targets is .Deferred) && !g.vertex && f.semantic == .Target {
+            continue
+        }
         let required = ((1u32 << f.width) - 1u32).to_u8()
         let mask = set[k]
         if (mask & required) != required {
@@ -1470,7 +1474,11 @@ priv fn graphics_check_complete(
     }
 }
 
-priv fn graphics_check_stage(g: GraphicsInterface, ir: Shader) fails { DxilParseError } {
+priv fn graphics_check_stage(
+    g: GraphicsInterface,
+    ir: Shader,
+    targets: TargetCompleteness,
+) fails { DxilParseError } {
     for k in ir.globals.keys_view() {
         if ir.globals.get_view(k) is .Some(gl) && gl.initial.is_none() {
             fail .Unsupported("threadgroup storage or barrier in graphics")
@@ -1522,7 +1530,7 @@ priv fn graphics_check_stage(g: GraphicsInterface, ir: Shader) fails { DxilParse
             if ir.geometry.is_some()
                 && (inst.op is .Dx { opcode: 97, callee: _ } || inst.op is .Dx { opcode: 99, callee: _ })
             {
-                graphics_check_complete(g, b, cur_set, "emit")?
+                graphics_check_complete(g, b, cur_set, "emit", .Strict)?
             }
         } else {
             false
@@ -1531,7 +1539,7 @@ priv fn graphics_check_stage(g: GraphicsInterface, ir: Shader) fails { DxilParse
             continue
         }
         if ir.geometry.is_none() && ir.blocks[b].exit is .Return {
-            graphics_check_complete(g, b, cur_set, "return")?
+            graphics_check_complete(g, b, cur_set, "return", targets)?
         }
         for next in ir.blocks[b].exit.targets() {
             if next >= incoming.len() {

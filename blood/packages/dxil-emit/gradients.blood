@@ -1,0 +1,229 @@
+/// Quad-wide fragment implicit-derivative lowering (`emit/gradients.rs` mirror).
+///
+/// Keeps `Sample` (60), `SampleBias` (61), `SampleCmp` (64), and `deriv*`
+/// (83..=86) executing on a complete pixel quad whenever the enclosing block or
+/// a texture/sampler descriptor subscript is potentially non-uniform across a
+/// quad, while committing results strictly to the original active participants
+/// (`pf_live`).
+namespace dxil_emit
+
+priv fn flush_active_buf(
+    mut collective: std.bytes.Bytes,
+    mut text: std.bytes.Bytes,
+) fails { EmitError } {
+    if text.is_empty() {
+        return
+    }
+    let taken = std.mem.replace(mut text, std.bytes.Bytes.new())
+    let chunk = bytes_to_str(move taken)?
+    collective.push_str("if (pf_live) {\n")
+    push_indented(mut collective, chunk, 1u64)
+    collective.push_str("}\n")
+}
+
+priv fn push_first_quad_lane(mut out: std.bytes.Bytes, name: str, predicate: str) {
+    out.push_str("const ushort $name = ushort(ctz(uint(ushort(quad_ballot($predicate))) & 15u));\n")
+}
+
+priv fn build_def_sites(shader: dxil_parse.Shader) -> Vec<Option<(u64, u64)>> {
+    let defs: Vec<Option<(u64, u64)>> = Vec.with_capacity(shader.values.len())
+    for _ in 0u64..shader.values.len() {
+        defs.push(.None)
+    }
+    for b in 0u64..shader.blocks.len() {
+        let code = shader.blocks[b].code
+        for n in 0u64..code.len() {
+            if code[n].result is .Some(rid) && rid < defs.len() {
+                defs[rid] = .Some((b, n))
+            }
+        }
+    }
+    defs
+}
+
+priv fn gradient_operand(
+    shader: dxil_parse.Shader,
+    st: EmitState,
+    defs: [Option<(u64, u64)>],
+    varying_blocks: Set<u64>,
+    id: u64,
+    mode: FlowMode,
+    mut fill: std.bytes.Bytes,
+) -> str fails { EmitError } {
+    if !(mode is .MaskedQuad) {
+        return "v$id"
+    }
+    let .Some((b, n)) = defs[id] else {
+        return "v$id"
+    }
+    let def_inst = shader.blocks[b].code[n]
+    let skipped_copy = if def_inst.op is .Phi(_) {
+        for a in def_inst.args {
+            if shader_value(shader, a)?.data is .Undef {
+                break true
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if !varying_blocks.contains(b) && !skipped_copy {
+        return "v$id"
+    }
+    if def_inst.op is .Dx { opcode: 4u32, callee: _ } {
+        if shader.graphics is .Some(g) {
+            let (idx, col) = find_sig_field(g, shader, def_inst.args, true)?
+            let f = g.inputs[idx]
+            let is_interp = !g.vertex && st.interpolants.contains((f.id, f.row))
+            let load = field_load_expr(f, col, is_interp)?
+            return "(pf_live ? v$id : $load)"
+        }
+    }
+    let mty = msl_type_for(shader_ty(shader, id)?, st.native_half)?
+    if mty == "bool" {
+        fill.push_str("const bool fill$id = (quad_broadcast((pf_live && v$id) ? 1u : 0u, pf_donor) != 0u);\n")
+    } else {
+        fill.push_str("const $mty fill$id = quad_broadcast(pf_live ? v$id : $mty(0), pf_donor);\n")
+    }
+    "(pf_live ? v$id : fill$id)"
+}
+
+priv fn insert_sorted_unique(mut vec: Vec<u64>, val: u64) {
+    let i: u64 = 0u64
+    while i < vec.len() {
+        if vec[i] == val {
+            return
+        }
+        if vec[i] > val {
+            break
+        }
+        i += 1u64
+    }
+    vec.push(val)
+    let j = vec.len() - 1u64
+    while j > i {
+        vec[j] = vec[j - 1u64]
+        j -= 1u64
+    }
+    vec[i] = val
+}
+
+priv fn contains_u64(xs: [u64], val: u64) -> bool {
+    for x in xs {
+        if x == val {
+            return true
+        }
+    }
+    false
+}
+
+/// Emit one implicit-derivative instruction `inst` (producing SSA `rid`) in a
+/// quad-wide scope matching `native_dxil/emit/gradients.rs`.
+priv fn emit_gradient_site(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    hints: dxil_bind.OptHints,
+    cfg: dxil_bind.StageEmitConfig,
+    mut st: EmitState,
+    defs: [Option<(u64, u64)>],
+    inst: dxil_parse.Inst,
+    rid: u64,
+    site: dxil_bind.FragmentGradientSite,
+) fails { EmitError } {
+    let .Dx { opcode, callee: _ } = inst.op else {
+        fail .Invalid("gradient site is not a DXIL intrinsic")
+    }
+    let indices: Vec<u64> = []
+    if (opcode == 60u32 || opcode == 61u32 || opcode == 64u32) && inst.args.len() >= 2u64 {
+        for hi in 0u64..2u64 {
+            if plan.handles.lookup(inst.args[hi]) is .Some(aidx) {
+                if plan.access[aidx].index_value is .Some(iv) {
+                    insert_sorted_unique(mut indices, iv.to_u64())
+                }
+            }
+        }
+    }
+    let ids: Vec<u64> = []
+    for idx_id in indices {
+        insert_sorted_unique(mut ids, idx_id)
+    }
+    for arg in inst.args {
+        if arg < defs.len() && defs[arg].is_some() && shader_ty(shader, arg)? != .Handle {
+            insert_sorted_unique(mut ids, arg)
+        }
+    }
+    let mode: FlowMode = if site.masked { .MaskedQuad } else { .Normal }
+    let params: Vec<str> = Vec.with_capacity(ids.len())
+    let args: Vec<str> = Vec.with_capacity(ids.len())
+    let fill = std.bytes.Bytes.new()
+    for id in ids {
+        let mty = msl_type_for(shader_ty(shader, id)?, st.native_half)?
+        params.push("$mty v$id")
+        if contains_u64(indices.view_of(), id) {
+            args.push("pick$id")
+        } else {
+            args.push(gradient_operand(shader, st, defs, hints.varying_blocks, id, mode, mut fill)?)
+        }
+    }
+
+    let m_bit: u32 = if site.masked { 1u32 } else { 0u32 }
+    let i_bit: u32 = if site.indexed { 1u32 } else { 0u32 }
+    let u_bit: u32 = if site.unmarked_index { 1u32 } else { 0u32 }
+    out.push_str("// PF_QUAD_GRADIENT masked=$m_bit indexed=$i_bit unmarked_index=$u_bit ${inst.loc}\n")
+    let live = if site.masked { "pf_live" } else { "true" }
+    if site.masked {
+        out.push_str("if (quad_any(pf_live)) {\n")
+    } else {
+        out.push_str("{\n")
+    }
+
+    let res_mty = msl_type_for(shader_ty(shader, rid)?, st.native_half)?
+    let setup = std.bytes.Bytes.with_capacity(128u64)
+    setup.push_str("const auto pf_eval = [&](${join_comma(params)}) {\n")
+    setup.push_str("  $res_mty v$rid;\n")
+    emit_instruction(mut setup, shader, plan, hints, cfg, mut st, inst)?
+    setup.push_str("  return v$rid;\n};\n")
+    if !fill.is_empty() {
+        push_first_quad_lane(mut setup, "pf_donor", live)
+        setup.push_bytes(fill.view_of())
+    }
+    for id in indices {
+        let mty = msl_type_for(shader_ty(shader, id)?, st.native_half)?
+        if site.masked {
+            setup.push_str("const $mty key$id = pf_live ? v$id : $mty(0);\n")
+        } else {
+            setup.push_str("const $mty key$id = v$id;\n")
+        }
+    }
+    let take: str = live.clone()
+    if site.indexed {
+        setup.push_str("bool pf_pending = $live;\nwhile (quad_any(pf_pending)) {\n")
+        take = "pf_pending"
+    }
+    push_indented(mut out, bytes_to_str(move setup)?, 1u64)
+
+    let inner = std.bytes.Bytes.with_capacity(128u64)
+    if !indices.is_empty() {
+        push_first_quad_lane(mut inner, "pf_first", take)
+        for id in indices {
+            let mty = msl_type_for(shader_ty(shader, id)?, st.native_half)?
+            inner.push_str("const $mty pick$id = quad_broadcast(key$id, pf_first);\n")
+            if site.indexed {
+                take.push(" && key$id == pick$id")
+            }
+        }
+    }
+    inner.push_str("const bool pf_take = $take;\n")
+    inner.push_str("const auto pf_value = pf_eval(${join_comma(args)});\n")
+    inner.push_str("if (pf_take) v$rid = pf_value;\n")
+    if site.indexed {
+        inner.push_str("pf_pending = pf_pending && !pf_take;\n")
+        push_indented(mut out, bytes_to_str(move inner)?, 2u64)
+        out.push_str("  }\n")
+    } else {
+        push_indented(mut out, bytes_to_str(move inner)?, 1u64)
+    }
+    out.push_str("}\n")
+}

@@ -1071,11 +1071,19 @@ test "convergence rejects divergent fragment implicit derivative and allows samp
         exit: .Return
     })
 
-    // Smooth varying branch -> `derivCoarseX` rejected with `.Unsupported`.
+    // Smooth varying branch -> `derivCoarseX` is accepted and flagged for quad-wide lowering.
     let (p1, rs1, cfg1) = plan_strict(sh)?
-    assert (try optimize_default(sh, p1, rs1, cfg1)) is .Err(.Unsupported(_))
+    let res1 = optimize_default(sh, p1, rs1, cfg1)?
+    assert res1.hints.fragment_gradients.len() == 1u64
+    let .Some(site1) = res1.hints.fragment_gradients.get_cloned(ddx) else {
+        assert false
+        return
+    }
+    assert site1.masked
+    assert !site1.indexed
+    assert res1.hints.varying_blocks.contains(1u64)
 
-    // Flat varying branch -> quad-uniform -> `derivCoarseX` accepted!
+    // Flat varying branch -> quad-uniform -> `derivCoarseX` needs no quad widening!
     let sh_flat = sh.clone()
     if sh_flat.graphics is .Some(g) {
         let g2 = g.clone()
@@ -1083,7 +1091,9 @@ test "convergence rejects divergent fragment implicit derivative and allows samp
         sh_flat.graphics = .Some(move g2)
     }
     let (p2, rs2, cfg2) = plan_strict(sh_flat)?
-    assert (try optimize_default(sh_flat, p2, rs2, cfg2)).is_ok()
+    let res2 = optimize_default(sh_flat, p2, rs2, cfg2)?
+    assert res2.hints.fragment_gradients.is_empty()
+    assert res2.hints.varying_blocks.is_empty()
 
     // Explicit-LOD `SampleLevel` (62) inside smooth divergent branch -> accepted!
     let sh_lvl = base_pixel(.CenterPerspective)
@@ -1130,9 +1140,11 @@ test "convergence rejects divergent fragment implicit derivative and allows samp
         exit: .Return
     })
     let (p3, rs3, cfg3) = plan_strict(sh_lvl)?
-    assert (try optimize_default(sh_lvl, p3, rs3, cfg3)).is_ok()
+    let res3 = optimize_default(sh_lvl, p3, rs3, cfg3)?
+    assert res3.hints.fragment_gradients.is_empty()
 
-    // Implicit `Sample` (60) inside the same smooth divergent branch -> rejected!
+    // Implicit `Sample` (60) inside the same smooth divergent branch -> accepted
+    // and flagged for quad-wide lowering!
     let sh_samp = sh_lvl.clone()
     let l_sp = add_fn(mut sh_samp, "dx.op.sample.f32")
     let l_clamp = add_val(mut sh_samp, dxil_parse.FLOAT, .Undef)
@@ -1144,7 +1156,13 @@ test "convergence rejects divergent fragment implicit derivative and allows samp
         [ht, hs, linp, lf0, lfu, lfu, lu, lu, lu, l_clamp],
     )
     let (p4, rs4, cfg4) = plan_strict(sh_samp)?
-    assert (try optimize_default(sh_samp, p4, rs4, cfg4)) is .Err(.Unsupported(_))
+    let res4 = optimize_default(sh_samp, p4, rs4, cfg4)?
+    assert res4.hints.fragment_gradients.len() == 1u64
+    let .Some(site4) = res4.hints.fragment_gradients.get_cloned(sres) else {
+        assert false
+        return
+    }
+    assert site4.masked
 }
 
 test "analyze hints computes narrow reads without rewriting shader" {

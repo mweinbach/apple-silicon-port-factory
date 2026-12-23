@@ -337,6 +337,19 @@ pub fn PhiRefinement.ty_name(r: PhiRefinement) -> str {
 
 /// Side-table produced by `dxil-opt` and consumed by `dxil-emit` so both crates
 /// stay decoupled without modifying `dxil_parse.Shader`.
+/// One fragment implicit-derivative site (`Sample` 60, `SampleBias` 61,
+/// `SampleCmp` 64, `derivCoarseX/Y` 83/84, `derivFineX/Y` 85/86) requiring
+/// quad-wide execution and/or quad-uniform descriptor-index election.
+@derive(Copy, Eq, Hash, Show)
+pub struct FragmentGradientSite {
+    /// True iff the enclosing fragment block is potentially non-uniform across a quad.
+    pub masked: bool
+    /// True iff a texture or sampler handle subscript varies across a quad.
+    pub indexed: bool
+    /// True iff a varying descriptor subscript was not marked `NonUniformResourceIndex`.
+    pub unmarked_index: bool
+}
+
 /// Use `OptHints.empty()` for `translate_unoptimized`.
 /// Non-`Copy`.
 @derive(Eq, Show)
@@ -363,6 +376,11 @@ pub struct OptHints {
     /// (`dx.op.80` flags=9) widened to a masked rendezvous over lanes taking
     /// block 0's direct jump to the sole empty return.
     pub masked_rendezvous: Option<(u64, u64)> = .None
+    /// Fragment implicit-derivative sites keyed by SSA result ID (populated by `dxil-opt`).
+    pub fragment_gradients: Map<u64, FragmentGradientSite> = Map.new()
+    /// Potentially non-uniform fragment block indices (populated when at least one
+    /// entry in `fragment_gradients` has `masked == true`).
+    pub varying_blocks: Set<u64> = Set.new()
 }
 
 /// Construct an empty `OptHints` (for unoptimized emission).
@@ -377,6 +395,8 @@ pub fn OptHints.empty() -> OptHints {
         scalar_locals: Map.new()
         unobserved_phi_edges: Set.new()
         masked_rendezvous: .None
+        fragment_gradients: Map.new()
+        varying_blocks: Set.new()
     }
 }
 
@@ -391,6 +411,8 @@ pub fn OptHints.is_empty(h: OptHints) -> bool {
         && h.scalar_locals.is_empty()
         && h.unobserved_phi_edges.is_empty()
         && h.masked_rendezvous.is_none()
+        && h.fragment_gradients.is_empty()
+        && h.varying_blocks.is_empty()
 }
 
 /// Record a narrowed 4-bit component read mask (`1..=15`, or `0` for dead) for SSA load `id`.
@@ -935,7 +957,7 @@ pub fn plan_shader_with_profile(
     // Reuse `dxil_parse.verify_ordinary` for CFG, SSA dominance, opcode, and handle checks.
     // Unproved `undef` PHI edges are preserved in `BindingPlan.undef_phi_edges` so
     // `dxil-opt` can populate `OptHints.refined` or strict callers can call `require_no_undef_phi`.
-    let verify_plan = match (try dxil_parse.verify_ordinary(shader, root_flags)) {
+    let verify_plan = match (try dxil_parse.verify_ordinary_with_targets(shader, root_flags, .Deferred)) {
         .Ok(vp) => move vp
         .Err(e) => fail BindError.from_parse(e)
     }

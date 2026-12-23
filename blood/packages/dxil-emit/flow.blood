@@ -654,6 +654,51 @@ priv fn emit_block_selector(
     push_indented(mut out, "}", 1u64)
 }
 
+@derive(Copy, Eq)
+priv enum FlowMode {
+    Normal
+    MaskedQuad
+}
+
+/// Quad-locked scoped schedule mirroring `native_dxil/emit/flow/scoped.rs` `write_masked`.
+/// Every lane follows the same lexical loops until the last member of its quad
+/// leaves; returning lanes park at `_bb = ~0u` so they remain available for
+/// `quad_any` / `quad_broadcast` until all 4 lanes reach `exit_stmt`.
+priv fn emit_masked_quad(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    hints: dxil_bind.OptHints,
+    blocks: [str],
+    order: [u64],
+    natural: Map<u64, Set<u64>>,
+    exit_stmt: str,
+    native_half: bool,
+) fails { EmitError } {
+    let sched = schedule_loops(order, natural, blocks.len())
+    let ends: Vec<u64> = []
+    push_indented(mut out, "uint _bb = 0u;", 1u64)
+    for i in 0u64..sched.len() {
+        let b = sched[i]
+        if natural.get_view(b) is .Some(members) {
+            push_indented(mut out, "while (quad_any(_bb == ${b}u)) {", 1u64 + ends.len())
+            ends.push(i + members.len())
+        }
+        let depth = 1u64 + ends.len()
+        push_indented(mut out, "{", depth)
+        push_indented(mut out, "const bool pf_live = (_bb == ${b}u);", depth + 1u64)
+        push_indented(mut out, blocks[b], depth + 1u64)
+        push_indented(mut out, "if (pf_live) {", depth + 1u64)
+        emit_selector_transfer(mut out, shader, hints, native_half, b, "_bb = ~0u;", depth + 2u64)?
+        push_indented(mut out, "}", depth + 1u64)
+        push_indented(mut out, "}", depth)
+        while !ends.is_empty() && ends[ends.len() - 1u64] == i + 1u64 {
+            let _ = (try ends.pop()).is_ok()
+            push_indented(mut out, "}", 1u64 + ends.len())
+        }
+    }
+    push_indented(mut out, exit_stmt, 1u64)
+}
+
 /// Emit control flow for `shader` using pre-rendered per-block `blocks` text.
 priv fn emit_control_flow(
     mut out: std.bytes.Bytes,
@@ -664,10 +709,18 @@ priv fn emit_control_flow(
     exit_stmt: str,
     convergent: bool,
     native_half: bool,
+    mode: FlowMode,
 ) -> ControlFlow fails { EmitError } {
     let order = try { dxil_parse.cfg_order(shader.blocks)? } catch { e => fail EmitError.from_parse(e) }
     let pred = try { dxil_parse.cfg_predecessors(shader.blocks)? } catch { e => fail EmitError.from_parse(e) }
     let joins = dxil_parse.cfg_joins(shader.blocks, pred)
+    if mode is .MaskedQuad {
+        if dxil_parse.cfg_natural_loops(shader.blocks, order, pred) is .Some(natural) {
+            emit_masked_quad(mut out, shader, hints, blocks, order, natural, exit_stmt, native_half)?
+            return .Scoped
+        }
+        fail .Unsupported("masked fragment derivatives require reducible control flow")
+    }
     if dxil_parse.cfg_natural_loops(shader.blocks, order, pred) is .Some(natural) {
         if split_site.is_none() && try_emit_structured(
             mut out,

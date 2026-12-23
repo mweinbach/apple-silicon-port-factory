@@ -505,7 +505,7 @@ priv fn replan_shader(
                     g,
                     shader,
                     .Some(new_pp.clone()),
-                    [15u8; 8],
+                    old_linked.possibly_unwritten,
                 )) {
                     .Ok(w) => w
                     .Err(e) => fail OptError.from_bind(e)
@@ -586,12 +586,12 @@ priv fn verify_after_pass(
     mut hints: dxil_bind.OptHints,
 ) -> dxil_bind.BindingPlan fails { OptError } {
     let rflags = effective_root_flags(root_sig, cfg)
-    let vp = match (try dxil_parse.verify_ordinary(shader, rflags)) {
+    let vp = match (try dxil_parse.verify_ordinary_with_targets(shader, rflags, .Deferred)) {
         .Ok(p) => move p
         .Err(e) => fail OptError.Invalid("verification after $pass_name: ${e.message()}")
     }
     if vp.undef_phi_edges.is_empty() {
-        match (try dxil_parse.verify_check(shader, rflags)) {
+        match (try dxil_parse.verify_check_with_targets(shader, rflags, .Deferred)) {
             .Ok(_) => {}
             .Err(e) => fail OptError.Invalid("verification after $pass_name: ${e.message()}")
         }
@@ -606,7 +606,7 @@ priv fn verify_after_pass(
         .Err(e) => fail OptError.Invalid("verification after $pass_name: ${e.message()}")
     }
     match (try check_convergence_impl(shader, next_plan)) {
-        .Ok(mr) => hints.masked_rendezvous = mr
+        .Ok(cr) => apply_convergence(mut hints, move cr)
         .Err(e) => fail OptError.Invalid("verification after $pass_name: ${e.message()}")
     }
     next_plan
@@ -633,7 +633,7 @@ pub fn optimize_shader(
     let rflags = effective_root_flags(root_sig, cfg)
 
     // 1. Validate baseline IR (catches non-PHI live undefs and CFG/SSA issues).
-    match (try dxil_parse.verify_ordinary(cur_shader, rflags)) {
+    match (try dxil_parse.verify_ordinary_with_targets(cur_shader, rflags, .Deferred)) {
         .Ok(_) => {}
         .Err(e) => fail OptError.from_parse(e)
     }
@@ -651,7 +651,7 @@ pub fn optimize_shader(
     let scratch_hints = dxil_bind.OptHints.empty()
     let scratch_stats = OptStats.zero()
     run_select_lanes(cur_shader, cur_plan, false, mut scratch_hints, mut scratch_stats)?
-    hints.masked_rendezvous = check_convergence_impl(cur_shader, cur_plan)?
+    apply_convergence(mut hints, check_convergence_impl(cur_shader, cur_plan)?)
 
     // 4. Bounded 4-round fixed-point rewrite loop (skipped if disabled).
     let run_opt = !cur_shader.disable_optimizations
@@ -810,7 +810,7 @@ pub fn analyze_hints(
     cfg: dxil_bind.StageEmitConfig,
     passes: Passes,
 ) -> dxil_bind.OptHints fails { OptError } {
-    match (try dxil_parse.verify_ordinary(shader, cfg.root_flags)) {
+    match (try dxil_parse.verify_ordinary_with_targets(shader, cfg.root_flags, .Deferred)) {
         .Ok(_) => {}
         .Err(e) => fail OptError.from_parse(e)
     }
@@ -828,7 +828,7 @@ pub fn analyze_hints(
             hints.record_refinement(c.choice.clone())
         }
     }
-    hints.masked_rendezvous = check_convergence_impl(shader, plan)?
+    apply_convergence(mut hints, check_convergence_impl(shader, plan)?)
     let run_opt = !shader.disable_optimizations
     if run_opt && passes.dead_values {
         let live = compute_liveness(shader)

@@ -534,12 +534,24 @@ priv fn emit_common_body(
     for (phi_id, _) in hints.unobserved_phi_edges.items_view() {
         let _ = unobserved_phis.insert(phi_id)
     }
+    let has_gradients = !cfg.no_fragment_faults && !hints.fragment_gradients.is_empty()
+    let has_masked_grad = has_gradients && !hints.varying_blocks.is_empty()
+    let defs: Vec<Option<(u64, u64)>> = if has_gradients {
+        build_def_sites(shader)
+    } else {
+        []
+    }
     let block_texts: Vec<str> = Vec.with_capacity(shader.blocks.len())
     let split_site: Option<(u64, str, str)> = .None
     for n in 0u64..shader.blocks.len() {
         let blk = shader.blocks[n]
+        let collective = std.bytes.Bytes.new()
         let text = std.bytes.Bytes.with_capacity(32u64 * blk.code.len() + 16u64)
-        text.push_str("// block $n\n")
+        if has_masked_grad {
+            collective.push_str("// block $n\n")
+        } else {
+            text.push_str("// block $n\n")
+        }
         for inst_idx in 0u64..blk.code.len() {
             let inst = blk.code[inst_idx]
             if is_value_omitted(plan, hints, inst) {
@@ -584,7 +596,37 @@ priv fn emit_common_body(
                     }
                 }
             }
-            if hints.masked_rendezvous == .Some((n, inst_idx)) {
+            let grad_site: Option<(u64, dxil_bind.FragmentGradientSite)> = if has_gradients {
+                match inst.result {
+                    .Some(rid) => match hints.fragment_gradients.get_cloned(rid) {
+                        .Some(site) => .Some((rid, site))
+                        .None => .None
+                    }
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            if grad_site is .Some((rid, site)) {
+                if site.masked {
+                    flush_active_buf(mut collective, mut text)?
+                    try {
+                        emit_gradient_site(
+                            mut collective, shader, plan, hints, cfg, mut st, defs.view_of(), inst, rid, site,
+                        )?
+                    } catch {
+                        e => fail e.at(inst.loc.to_string())
+                    }
+                } else {
+                    try {
+                        emit_gradient_site(
+                            mut text, shader, plan, hints, cfg, mut st, defs.view_of(), inst, rid, site,
+                        )?
+                    } catch {
+                        e => fail e.at(inst.loc.to_string())
+                    }
+                }
+            } else if hints.masked_rendezvous == .Some((n, inst_idx)) {
                 let prefix_str = bytes_to_str(move text)?
                 let bar_buf = std.bytes.Bytes.new()
                 try {
@@ -602,7 +644,12 @@ priv fn emit_common_body(
                 }
             }
         }
-        block_texts.push(bytes_to_str(move text)?)
+        if has_masked_grad {
+            flush_active_buf(mut collective, mut text)?
+            block_texts.push(bytes_to_str(move collective)?)
+        } else {
+            block_texts.push(bytes_to_str(move text)?)
+        }
     }
     if hints.masked_rendezvous.is_some() && split_site.is_none() {
         fail .Invalid("masked rendezvous site out of range")
@@ -612,6 +659,7 @@ priv fn emit_common_body(
         || dxil_bind.shader_uses_derivatives(shader)
         || dxil_bind.shader_uses_opcode(shader, 81u32)
         || uses_wave
+    let flow_mode: FlowMode = if has_masked_grad { .MaskedQuad } else { .Normal }
     let cf = emit_control_flow(
         mut out,
         shader,
@@ -621,6 +669,7 @@ priv fn emit_common_body(
         exit_stmt,
         convergent,
         st.native_half,
+        flow_mode,
     )?
     if cf == .BlockSelector {
         if plan.memory.group_sync {
