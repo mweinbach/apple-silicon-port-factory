@@ -1,0 +1,1090 @@
+namespace wwise_format.bnk
+
+// ---------------------------------------------------------------------------------------------
+// Synthetic v145 SoundBank builder helpers
+
+priv fn push_chunk(mut out: std.bytes.Bytes, tag: [u8; 4], body: [u8]) {
+    out.push_bytes(tag)
+    port_bytes.append_u32_le(mut out, body.len().to_u32())
+    out.push_bytes(body)
+}
+
+priv fn push_bkhd(mut out: std.bytes.Bytes, version: u32, bank_id: u32) {
+    let b = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut b, version)
+    port_bytes.append_u32_le(mut b, bank_id)
+    port_bytes.append_u32_le(mut b, 0u32)       // language_id
+    port_bytes.append_u32_le(mut b, 16u32)      // alt_values
+    port_bytes.append_u32_le(mut b, 99u32)      // project_id
+    port_bytes.append_u32_le(mut b, 0u32)       // bank_type (User)
+    b.push_bytes([1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    b.push_bytes([0xEEu8; 8])                   // trailing padding ignored by parser
+    push_chunk(mut out, b"BKHD", b.view_of())
+}
+
+priv fn push_min_node_base(mut out: std.bytes.Bytes, direct_parent_id: u32) {
+    out.push_byte(0u8) // fx override_parent
+    out.push_byte(0u8) // fx slot count
+    out.push_byte(0u8) // metadata override_parent
+    out.push_byte(0u8) // metadata slot count
+    out.push_byte(0u8) // override_attachment_params
+    port_bytes.append_u32_le(mut out, 0u32) // override_bus_id
+    port_bytes.append_u32_le(mut out, direct_parent_id)
+    out.push_byte(0u8) // priority_bits
+    out.push_byte(0u8) // props count
+    out.push_byte(0u8) // ranged props count
+    out.push_byte(0u8) // positioning bits
+    out.push_byte(0u8) // aux bits
+    port_bytes.append_u32_le(mut out, 0u32) // reflections_aux_bus
+    out.push_byte(0u8) // adv.bits
+    out.push_byte(0u8) // adv.virtual_queue_behavior
+    port_bytes.append_u16_le(mut out, 0u16) // adv.max_num_instance
+    out.push_byte(0u8) // adv.below_threshold_behavior
+    out.push_byte(0u8) // adv.hdr_bits
+    out.push_byte(0u8) // state_chunk np (var)
+    out.push_byte(0u8) // state_chunk ng (var)
+    port_bytes.append_u16_le(mut out, 0u16) // rtpc count
+}
+
+priv fn push_rich_node_base(mut out: std.bytes.Bytes) {
+    out.push_byte(1u8) // fx override_parent
+    out.push_byte(1u8) // fx count
+    out.push_byte(0x02u8) // bypass_bits
+    out.push_byte(0u8) // slot index
+    port_bytes.append_u32_le(mut out, 700u32)
+    out.push_byte(1u8) // is_shareset
+    out.push_byte(0u8) // is_rendered
+    out.push_byte(1u8) // meta override_parent
+    out.push_byte(1u8) // meta count
+    out.push_byte(2u8)
+    port_bytes.append_u32_le(mut out, 701u32)
+    out.push_byte(0u8)
+    out.push_byte(1u8) // override_attachment_params
+    port_bytes.append_u32_le(mut out, 50u32) // override_bus_id
+    port_bytes.append_u32_le(mut out, 60u32) // direct_parent_id
+    out.push_byte(3u8) // priority_bits
+    // 1 prop: Volume = -6.0
+    out.push_byte(1u8)
+    out.push_byte(wwise_format.bnk.hirc.prop.VOLUME)
+    port_bytes.append_f32_le(mut out, -6.0f32)
+    // 1 ranged prop
+    out.push_byte(1u8)
+    out.push_byte(wwise_format.bnk.hirc.prop.PITCH)
+    port_bytes.append_u32_le(mut out, 10u32)
+    port_bytes.append_u32_le(mut out, 20u32)
+    // positioning: bits = 0xFF (override + 3D + panner=3 + e3d=3 + bit4 + bit7)
+    out.push_byte(0xFFu8)
+    out.push_byte(0x8Au8) // bits_3d: spatialization=2, attenuation=1, diffraction=1
+    // automation
+    out.push_byte(1u8) // path_mode
+    port_bytes.append_u32_le(mut out, 250u32) // transition_time
+    port_bytes.append_u32_le(mut out, 1u32)   // nv
+    port_bytes.append_f32_le(mut out, 1.0f32)
+    port_bytes.append_f32_le(mut out, 2.0f32)
+    port_bytes.append_f32_le(mut out, 3.0f32)
+    port_bytes.append_u32_le(mut out, 500u32)
+    port_bytes.append_u32_le(mut out, 1u32)   // np
+    port_bytes.append_u32_le(mut out, 0u32)   // vertex offset
+    port_bytes.append_u32_le(mut out, 1u32)   // vertex count
+    port_bytes.append_f32_le(mut out, 0.5f32) // range x
+    port_bytes.append_f32_le(mut out, 0.5f32) // range y
+    port_bytes.append_f32_le(mut out, 0.5f32) // range z
+    // aux: bit 0 + bit 3 (has aux) = 0x09
+    out.push_byte(0x09u8)
+    port_bytes.append_u32_le(mut out, 11u32)
+    port_bytes.append_u32_le(mut out, 12u32)
+    port_bytes.append_u32_le(mut out, 13u32)
+    port_bytes.append_u32_le(mut out, 14u32)
+    port_bytes.append_u32_le(mut out, 999u32) // reflections_aux_bus
+    // adv
+    out.push_byte(0x13u8)
+    out.push_byte(2u8)
+    port_bytes.append_u16_le(mut out, 32u16)
+    out.push_byte(1u8)
+    out.push_byte(0x05u8)
+    // states: 1 prop, 1 group with 1 state
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(2u8)
+    out.push_byte(1u8)
+    out.push_byte(1u8)
+    port_bytes.append_u32_le(mut out, 400u32)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    port_bytes.append_u32_le(mut out, 401u32)
+    port_bytes.append_u32_le(mut out, 402u32)
+    // 1 RTPC with 1 point
+    port_bytes.append_u16_le(mut out, 1u16)
+    port_bytes.append_u32_le(mut out, 500u32)
+    out.push_byte(0u8)
+    out.push_byte(2u8)
+    out.push_byte(0u8) // param_id var
+    port_bytes.append_u32_le(mut out, 501u32)
+    out.push_byte(2u8)
+    port_bytes.append_u16_le(mut out, 1u16)
+    port_bytes.append_f32_le(mut out, 0.0f32)
+    port_bytes.append_f32_le(mut out, 1.0f32)
+    port_bytes.append_u32_le(mut out, 4u32)
+}
+
+priv fn push_source(mut out: std.bytes.Bytes, plugin_id: u32, source_id: u32, params: [u8]) {
+    port_bytes.append_u32_le(mut out, plugin_id)
+    out.push_byte(0u8) // stream_type
+    port_bytes.append_u32_le(mut out, source_id)
+    port_bytes.append_u32_le(mut out, 128u32)
+    out.push_byte(1u8) // is_language_specific
+    if (plugin_id & 0xFu32) == 2u32 {
+        port_bytes.append_u32_le(mut out, params.len().to_u32())
+        out.push_bytes(params)
+    }
+}
+
+priv fn push_fx_base(mut out: std.bytes.Bytes, plugin_id: u32, params: [u8]) {
+    port_bytes.append_u32_le(mut out, plugin_id)
+    if plugin_id != 0u32 && plugin_id != 0xFFFF_FFFFu32 {
+        port_bytes.append_u32_le(mut out, params.len().to_u32())
+        out.push_bytes(params)
+    }
+    out.push_byte(0u8) // media count
+    port_bytes.append_u16_le(mut out, 0u16) // rtpc count
+    out.push_byte(0u8) // state props
+    out.push_byte(0u8) // state groups
+    port_bytes.append_u16_le(mut out, 0u16) // property_values count
+}
+
+priv fn push_music_node(mut out: std.bytes.Bytes, child_id: u32) {
+    out.push_byte(1u8) // flags
+    push_min_node_base(mut out, 0u32)
+    port_bytes.append_u32_le(mut out, 1u32)
+    port_bytes.append_u32_le(mut out, child_id)
+    port_bytes.append_f64_le(mut out, 500.0f64)
+    port_bytes.append_f64_le(mut out, 0.0f64)
+    port_bytes.append_f32_le(mut out, 120.0f32)
+    out.push_byte(4u8)
+    out.push_byte(4u8)
+    out.push_byte(1u8)
+    port_bytes.append_u32_le(mut out, 1u32) // 1 stinger
+    port_bytes.append_u32_le(mut out, 1u32)
+    port_bytes.append_u32_le(mut out, 2u32)
+    port_bytes.append_u32_le(mut out, 3u32)
+    port_bytes.append_u32_le(mut out, 4u32)
+    port_bytes.append_u32_le(mut out, 5u32)
+    port_bytes.append_u32_le(mut out, 6u32)
+}
+
+priv fn push_fade(mut out: std.bytes.Bytes) {
+    port_bytes.append_u32_le(mut out, 100u32)
+    port_bytes.append_u32_le(mut out, 4u32)
+    port_bytes.append_u32_le(mut out, 0u32)
+}
+
+priv fn push_music_trans_node(mut out: std.bytes.Bytes, with_rule: bool) {
+    push_music_node(mut out, 300u32)
+    if with_rule {
+        port_bytes.append_u32_le(mut out, 1u32) // nr
+        port_bytes.append_u32_le(mut out, 1u32) // ns
+        port_bytes.append_u32_le(mut out, 10u32)
+        port_bytes.append_u32_le(mut out, 1u32) // nd
+        port_bytes.append_u32_le(mut out, 20u32)
+        push_fade(mut out)
+        port_bytes.append_u32_le(mut out, 0u32)
+        port_bytes.append_u32_le(mut out, 0u32)
+        out.push_byte(1u8) // play_post_exit
+        push_fade(mut out)
+        port_bytes.append_u32_le(mut out, 0u32)
+        port_bytes.append_u32_le(mut out, 0u32)
+        port_bytes.append_u16_le(mut out, 0u16)
+        port_bytes.append_u16_le(mut out, 0u16)
+        out.push_byte(1u8) // play_pre_entry
+        out.push_byte(0u8) // dest_match_source_cue_name
+        out.push_byte(1u8) // has_obj
+        port_bytes.append_u32_le(mut out, 88u32)
+        push_fade(mut out)
+        push_fade(mut out)
+        out.push_byte(1u8)
+        out.push_byte(0u8)
+    } else {
+        port_bytes.append_u32_le(mut out, 0u32)
+    }
+}
+
+priv fn push_hirc_obj(mut out: std.bytes.Bytes, hirc_type: u8, body: [u8]) {
+    out.push_byte(hirc_type)
+    port_bytes.append_u32_le(mut out, body.len().to_u32())
+    out.push_bytes(body)
+}
+
+priv fn push_bus_body(mut out: std.bytes.Bytes, id: u32, override_bus_id: u32, with_3d: bool, with_aux: bool) {
+    port_bytes.append_u32_le(mut out, id)
+    port_bytes.append_u32_le(mut out, override_bus_id)
+    if override_bus_id == 0u32 {
+        port_bytes.append_u32_le(mut out, 0x00AE_0007u32)
+    }
+    out.push_byte(0u8) // props
+    if with_3d {
+        out.push_byte(0x03u8) // override + 3D, no automation
+        out.push_byte(0x01u8) // bits_3d
+    } else {
+        out.push_byte(0u8)
+    }
+    if with_aux {
+        out.push_byte(0x08u8)
+        port_bytes.append_u32_le(mut out, 1u32)
+        port_bytes.append_u32_le(mut out, 2u32)
+        port_bytes.append_u32_le(mut out, 3u32)
+        port_bytes.append_u32_le(mut out, 4u32)
+        port_bytes.append_u32_le(mut out, 55u32)
+    } else {
+        out.push_byte(0u8)
+        port_bytes.append_u32_le(mut out, 0u32)
+    }
+    out.push_byte(0u8) // bits
+    port_bytes.append_u16_le(mut out, 64u16)
+    port_bytes.append_u32_le(mut out, 0u32) // channel_config
+    out.push_byte(0u8) // hdr_bits
+    port_bytes.append_u32_le(mut out, 0u32) // recovery_time_ms
+    port_bytes.append_f32_le(mut out, -96.0f32)
+    port_bytes.append_u32_le(mut out, 1u32) // 1 duck
+    port_bytes.append_u32_le(mut out, 77u32)
+    port_bytes.append_f32_le(mut out, -12.0f32)
+    port_bytes.append_u32_le(mut out, 50u32)
+    port_bytes.append_u32_le(mut out, 50u32)
+    out.push_byte(4u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8) // fx count
+    port_bytes.append_u32_le(mut out, 0u32) // mixer_fx_id
+    out.push_byte(0u8) // mixer_is_shareset
+    out.push_byte(0u8) // override_attachment_params
+    out.push_byte(0u8) // metadata count
+    port_bytes.append_u16_le(mut out, 0u16) // rtpcs
+    out.push_byte(0u8) // states np
+    out.push_byte(0u8) // states ng
+}
+
+priv fn push_playlist_node(mut out: std.bytes.Bytes, seg_id: u32, item_id: u32, nchildren: u32) {
+    port_bytes.append_u32_le(mut out, seg_id)
+    port_bytes.append_u32_le(mut out, item_id)
+    port_bytes.append_u32_le(mut out, nchildren)
+    port_bytes.append_u32_le(mut out, 0u32) // rs_type
+    port_bytes.append_u16_le(mut out, 1u16) // loop_count
+    port_bytes.append_u16_le(mut out, 0u16) // loop_min
+    port_bytes.append_u16_le(mut out, 0u16) // loop_max
+    port_bytes.append_u32_le(mut out, 50000u32)
+    port_bytes.append_u16_le(mut out, 0u16)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bank top-level chunk tests
+
+priv fn build_full_bank() -> Vec<u8> {
+    let raw = std.bytes.Bytes.new()
+    push_bkhd(mut raw, SUPPORTED_VERSION, 1355168291u32)
+
+    // DIDX (2 valid entries + 1 out-of-bounds + 3 trailing bytes)
+    let didx = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut didx, 100u32)
+    port_bytes.append_u32_le(mut didx, 0u32)
+    port_bytes.append_u32_le(mut didx, 4u32)
+    port_bytes.append_u32_le(mut didx, 200u32)
+    port_bytes.append_u32_le(mut didx, 4u32)
+    port_bytes.append_u32_le(mut didx, 2u32)
+    port_bytes.append_u32_le(mut didx, 300u32)
+    port_bytes.append_u32_le(mut didx, 0xFFFF_FFFFu32)
+    port_bytes.append_u32_le(mut didx, 4u32)
+    didx.push_bytes([0xAAu8, 0xBB, 0xCC])
+    push_chunk(mut raw, b"DIDX", didx.view_of())
+
+    push_chunk(mut raw, b"DATA", b"WEM1XY")
+
+    // STID
+    let stid = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut stid, 1u32)
+    port_bytes.append_u32_le(mut stid, 1u32)
+    port_bytes.append_u32_le(mut stid, 1355168291u32)
+    stid.push_byte(4u8)
+    stid.push_bytes(b"Init")
+    push_chunk(mut raw, b"STID", stid.view_of())
+
+    // INIT
+    let init = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut init, 1u32)
+    port_bytes.append_u32_le(mut init, 0x0064_0002u32)
+    init.push_bytes(b"AkSineTone\x00")
+    push_chunk(mut raw, b"INIT", init.view_of())
+
+    // STMG
+    let stmg = std.bytes.Bytes.new()
+    port_bytes.append_u16_le(mut stmg, 1u16)
+    port_bytes.append_f32_le(mut stmg, -80.0f32)
+    port_bytes.append_u16_le(mut stmg, 256u16)
+    port_bytes.append_u16_le(mut stmg, 16u16)
+    // 1 state group with 1 transition
+    port_bytes.append_u32_le(mut stmg, 1u32)
+    port_bytes.append_u32_le(mut stmg, 10u32)
+    port_bytes.append_u32_le(mut stmg, 200u32)
+    port_bytes.append_u32_le(mut stmg, 1u32)
+    port_bytes.append_u32_le(mut stmg, 11u32)
+    port_bytes.append_u32_le(mut stmg, 12u32)
+    port_bytes.append_u32_le(mut stmg, 50u32)
+    // 1 switch group with 1 point
+    port_bytes.append_u32_le(mut stmg, 1u32)
+    port_bytes.append_u32_le(mut stmg, 20u32)
+    port_bytes.append_u32_le(mut stmg, 21u32)
+    stmg.push_byte(0u8)
+    port_bytes.append_u32_le(mut stmg, 1u32)
+    port_bytes.append_f32_le(mut stmg, 0.0f32)
+    port_bytes.append_f32_le(mut stmg, 100.0f32)
+    port_bytes.append_u32_le(mut stmg, 9u32)
+    // 1 rtpc ramping
+    port_bytes.append_u32_le(mut stmg, 1u32)
+    port_bytes.append_u32_le(mut stmg, 30u32)
+    port_bytes.append_f32_le(mut stmg, 50.0f32)
+    port_bytes.append_u32_le(mut stmg, 1u32)
+    port_bytes.append_f32_le(mut stmg, 10.0f32)
+    port_bytes.append_f32_le(mut stmg, 5.0f32)
+    stmg.push_byte(1u8)
+    // 1 acoustic texture
+    port_bytes.append_u32_le(mut stmg, 1u32)
+    port_bytes.append_u32_le(mut stmg, 40u32)
+    port_bytes.append_f32_le(mut stmg, 0.1f32)
+    port_bytes.append_f32_le(mut stmg, 0.2f32)
+    port_bytes.append_f32_le(mut stmg, 0.3f32)
+    port_bytes.append_f32_le(mut stmg, 0.4f32)
+    port_bytes.append_f32_le(mut stmg, 0.5f32)
+    port_bytes.append_f32_le(mut stmg, 0.6f32)
+    push_chunk(mut raw, b"STMG", stmg.view_of())
+
+    // ENVS (6 curves)
+    let envs = std.bytes.Bytes.new()
+    for i in 0u64..6u64 {
+        envs.push_byte(if i == 0 { 1u8 } else { 0u8 })
+        envs.push_byte(2u8)
+        port_bytes.append_u16_le(mut envs, if i == 0 { 1u16 } else { 0u16 })
+        if i == 0 {
+            port_bytes.append_f32_le(mut envs, 0.0f32)
+            port_bytes.append_f32_le(mut envs, 1.0f32)
+            port_bytes.append_u32_le(mut envs, 4u32)
+        }
+    }
+    push_chunk(mut raw, b"ENVS", envs.view_of())
+
+    push_chunk(mut raw, b"PLAT", b"Mac\x00")
+    push_chunk(mut raw, b"XTRA", b"\x01\x02")
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+test "bank parses all v145 chunks" {
+    let raw = build_full_bank()
+    let bank = Bank.parse(raw)?
+    assert bank.header.version == 145u32
+    assert bank.header.bank_id == 1355168291u32
+    assert bank.header.project_id == 99u32
+    assert bank.header.hash[0] == 1u8 && bank.header.hash[15] == 16u8
+    assert bank.chunks.len() == 9
+    assert bank.chunks[0].name() == "BKHD" && bank.chunks[8].name() == "XTRA"
+    assert bank.media_index.len() == 3
+
+    assert bank.bank_names.len() == 1 && bank.bank_names[0].1 == "Init"
+    assert bank.plugins.len() == 1 && bank.plugins[0].1 == "AkSineTone"
+    assert bank.env_curves.len() == 6 && bank.env_curves[0].enabled && bank.env_curves[0].points.len() == 1
+    assert bank.custom_platform == .Some("Mac")
+    match bank.global_settings {
+        .Some(gs) => {
+            assert gs.max_num_voices == 256u16
+            assert gs.state_groups.len() == 1 && gs.state_groups[0].transitions.len() == 1
+            assert gs.switch_groups.len() == 1 && gs.switch_groups[0].points.len() == 1
+            assert gs.rtpc_ramping.len() == 1 && gs.rtpc_ramping[0].bind_to_builtin == 1u8
+            assert gs.acoustic_textures.len() == 1 && std.f32.to_bits(gs.acoustic_textures[0].scattering) == std.f32.to_bits(0.6f32)
+        }
+        .None => assert false
+    }
+}
+
+test "bank serves media slices" {
+    let raw = build_full_bank()
+    let bank = Bank.parse(raw)?
+    match bank.media(raw, 100u32) {
+        .Some(m1) => assert m1.len() == 4 && m1[0] == 'W' && m1[3] == '1'
+        .None => assert false
+    }
+    match bank.media(raw, 200u32) {
+        .Some(m2) => assert m2.len() == 2 && m2[0] == 'X'
+        .None => assert false
+    }
+    assert bank.media(raw, 300u32).is_none()
+    assert bank.media(raw, 999u32).is_none()
+}
+
+test "bank media rejects missing data and truncated backing buffer" {
+    let empty_bank = Bank.empty()
+    let buf: [u8; 4] = [1, 2, 3, 4]
+    assert empty_bank.media(buf, 1u32).is_none()
+
+    let raw = std.bytes.Bytes.new()
+    let didx = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut didx, 10u32)
+    port_bytes.append_u32_le(mut didx, 0u32)
+    port_bytes.append_u32_le(mut didx, 4u32)
+    push_chunk(mut raw, b"DIDX", didx.view_of())
+    push_chunk(mut raw, b"DATA", b"ABCD")
+    let bank = Bank.parse(raw.view_of())?
+    let tiny: [u8; 2] = [0, 0]
+    assert bank.media(tiny, 10u32).is_none()
+    let empty_slice: [u8; 0] = []
+    assert bank.media(empty_slice, 10u32).is_none()
+    assert bank.media(raw.view_of(), 10u32).is_some()
+}
+
+test "bank lookup helpers plugin names and prop names" {
+    assert plugin_name(0u32) == "None"
+    assert plugin_name(0xFFFF_FFFFu32) == "None"
+    assert plugin_name(0x0004_0001u32) == "VORBIS"
+    assert plugin_name(0x0014_0001u32) == "OPUS_WEM"
+    assert plugin_name(0x0015_0001u32) == "OPUS_WEM"
+    assert plugin_name(0x00AE_0007u32) == "System (audio device)"
+    assert plugin_name(0x00BA_0003u32) == "Mastering Suite"
+    assert plugin_name(0x0000_0403u32) == "QAnalyzer (company 0x40, 'Plugin')"
+    assert plugin_name(0x1234_5678u32) == "?"
+
+    assert wwise_format.bnk.hirc.prop.name(0x00u8) == "Volume"
+    assert wwise_format.bnk.hirc.prop.name(0x36u8) == "PlaybackSpeed"
+    assert wwise_format.bnk.hirc.prop.name(0x46u8) == "AttenuationID"
+    assert wwise_format.bnk.hirc.prop.name(0x49u8) == "PAN_UD"
+    assert wwise_format.bnk.hirc.prop.name(0x4Au8) == "?"
+    assert wwise_format.bnk.hirc.prop.is_id(0x38u8)
+    assert wwise_format.bnk.hirc.prop.is_id(wwise_format.bnk.hirc.prop.ATTACHED_PLUGIN_FX_ID)
+    assert wwise_format.bnk.hirc.prop.is_id(wwise_format.bnk.hirc.prop.ATTENUATION_ID)
+    assert !wwise_format.bnk.hirc.prop.is_id(wwise_format.bnk.hirc.prop.VOLUME)
+
+    assert wwise_format.bnk.hirc.hirc_type_name(0x01u8) == "State"
+    assert wwise_format.bnk.hirc.hirc_type_name(0x13u8) == "LFOModulator"
+    assert wwise_format.bnk.hirc.hirc_type_name(0x15u8) == "AudioDevice"
+    assert wwise_format.bnk.hirc.hirc_type_name(0x16u8) == "TimeModulator"
+    assert wwise_format.bnk.hirc.hirc_type_name(0x00u8) == "Unknown"
+    assert wwise_format.bnk.hirc.hirc_type_name(0xFFu8) == "Unknown"
+
+    assert wwise_format.bnk.hirc.ActionKind.from_type(0x0403u16) == .Play
+    assert wwise_format.bnk.hirc.ActionKind.from_type(0x0800u16) == .SetAkProp
+    assert wwise_format.bnk.hirc.ActionKind.from_type(0x0F01u16) == .SetAkProp
+    assert wwise_format.bnk.hirc.ActionKind.from_type(0x1600u16) == .Event
+    assert wwise_format.bnk.hirc.ActionKind.from_type(0x1800u16) == .Unknown
+    assert wwise_format.bnk.hirc.ActionKind.from_type(0x3500u16) == .BypassFx
+    assert wwise_format.bnk.hirc.ActionKind.from_type(0x3100u16) == .SetFx
+}
+
+// ---------------------------------------------------------------------------------------------
+// HIRC object parsing tests (all 23 variants + error isolation)
+
+priv fn build_action_body(id: u32, action_type: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut b, id)
+    port_bytes.append_u16_le(mut b, action_type)
+    port_bytes.append_u32_le(mut b, 42u32) // target_id
+    b.push_byte(1u8) // target_is_bus
+    b.push_byte(0u8) // props
+    b.push_byte(0u8) // ranged
+    let kind = wwise_format.bnk.hirc.ActionKind.from_type(action_type)
+    match kind {
+        .Stop | .Pause | .Resume => {
+            b.push_byte(4u8)
+            b.push_byte(7u8)
+            b.push_byte(1u8) // 1 exception
+            port_bytes.append_u32_le(mut b, 9u32)
+            b.push_byte(1u8)
+        }
+        .ResetPlaylist => {
+            b.push_byte(4u8)
+            b.push_byte(0u8)
+        }
+        .Play | .PlayAndContinue => {
+            b.push_byte(4u8)
+            port_bytes.append_u32_le(mut b, 100u32)
+            port_bytes.append_u32_le(mut b, 0u32)
+        }
+        .Mute => {
+            b.push_byte(4u8)
+            b.push_byte(0u8)
+        }
+        .SetAkProp => {
+            b.push_byte(4u8)
+            b.push_byte(1u8)
+            port_bytes.append_f32_le(mut b, 1.0f32)
+            port_bytes.append_f32_le(mut b, 0.0f32)
+            port_bytes.append_f32_le(mut b, 0.0f32)
+            b.push_byte(0u8)
+        }
+        .SetGameParameter => {
+            b.push_byte(4u8)
+            b.push_byte(1u8)
+            b.push_byte(2u8)
+            port_bytes.append_f32_le(mut b, 5.0f32)
+            port_bytes.append_f32_le(mut b, -1.0f32)
+            port_bytes.append_f32_le(mut b, 1.0f32)
+            b.push_byte(0u8)
+        }
+        .SetState | .SetSwitch => {
+            port_bytes.append_u32_le(mut b, 11u32)
+            port_bytes.append_u32_le(mut b, 22u32)
+        }
+        .BypassFx => {
+            b.push_byte(1u8)
+            b.push_byte(0x10u8)
+            b.push_byte(0u8)
+        }
+        .Seek => {
+            b.push_byte(1u8)
+            port_bytes.append_f32_le(mut b, 0.25f32)
+            port_bytes.append_f32_le(mut b, 0.0f32)
+            port_bytes.append_f32_le(mut b, 0.0f32)
+            b.push_byte(1u8)
+            b.push_byte(0u8)
+        }
+        _ => {}
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "hirc parses all action variants and rejects unsupported action type" {
+    let types: [u16; 11] = [
+        0x0103u16, 0x2203u16, 0x0403u16, 0x0603u16, 0x0A03u16,
+        0x1303u16, 0x1203u16, 0x1903u16, 0x1A03u16, 0x1E03u16, 0x1C03u16,
+    ]
+    for i in 0u64..types.len() {
+        let raw = build_action_body(i.to_u32() + 1u32, types[i])
+        let r = wwise_format.reader.Reader.new(raw)
+        let (id, _) = wwise_format.bnk.hirc.parse_object(0x03u8, mut r)?
+        assert id == i.to_u32() + 1u32 && r.is_empty()
+    }
+    let bad = build_action_body(99u32, 0x3100u16)
+    let rb = wwise_format.reader.Reader.new(bad)
+    assert (try wwise_format.bnk.hirc.parse_object(0x03u8, mut rb)) is .Err(.UnsupportedFormat { .. })
+}
+
+priv fn build_all_hirc_bank() -> Vec<u8> {
+    let bank = std.bytes.Bytes.new()
+    push_bkhd(mut bank, SUPPORTED_VERSION, 1u32)
+    let h = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut h, 24u32)
+
+    // 0x01 State
+    let s1 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut s1, 1u32)
+    port_bytes.append_u16_le(mut s1, 1u16)
+    port_bytes.append_u16_le(mut s1, 0u16)
+    port_bytes.append_f32_le(mut s1, -3.0f32)
+    push_hirc_obj(mut h, 0x01u8, s1.view_of())
+
+    // 0x02 Sound (plugin source type 2 + rich node base)
+    let s2 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut s2, 2u32)
+    push_source(mut s2, 0x0064_0002u32, 222u32, b"\xAA\xBB")
+    push_rich_node_base(mut s2)
+    push_hirc_obj(mut h, 0x02u8, s2.view_of())
+
+    // 0x03 Action (Play)
+    let a3 = build_action_body(3u32, 0x0403u16)
+    push_hirc_obj(mut h, 0x03u8, a3.view_of())
+
+    // 0x04 Event
+    let e4 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut e4, 4u32)
+    e4.push_byte(1u8)
+    port_bytes.append_u32_le(mut e4, 3u32)
+    push_hirc_obj(mut h, 0x04u8, e4.view_of())
+
+    // 0x05 RanSeqCntr
+    let r5 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut r5, 5u32)
+    push_min_node_base(mut r5, 7u32)
+    port_bytes.append_u16_le(mut r5, 1u16)
+    port_bytes.append_u16_le(mut r5, 0u16)
+    port_bytes.append_u16_le(mut r5, 0u16)
+    port_bytes.append_f32_le(mut r5, 0.0f32)
+    port_bytes.append_f32_le(mut r5, 0.0f32)
+    port_bytes.append_f32_le(mut r5, 0.0f32)
+    port_bytes.append_u16_le(mut r5, 1u16)
+    r5.push_bytes([0u8, 1, 0, 1])
+    port_bytes.append_u32_le(mut r5, 1u32)
+    port_bytes.append_u32_le(mut r5, 2u32)
+    port_bytes.append_u16_le(mut r5, 1u16)
+    port_bytes.append_u32_le(mut r5, 2u32)
+    port_bytes.append_u32_le(mut r5, 50000u32)
+    push_hirc_obj(mut h, 0x05u8, r5.view_of())
+
+    // 0x06 SwitchCntr
+    let w6 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut w6, 6u32)
+    push_min_node_base(mut w6, 0u32)
+    w6.push_byte(0u8)
+    port_bytes.append_u32_le(mut w6, 10u32)
+    port_bytes.append_u32_le(mut w6, 11u32)
+    w6.push_byte(1u8)
+    port_bytes.append_u32_le(mut w6, 0u32) // children
+    port_bytes.append_u32_le(mut w6, 1u32) // switches
+    port_bytes.append_u32_le(mut w6, 11u32)
+    port_bytes.append_u32_le(mut w6, 1u32)
+    port_bytes.append_u32_le(mut w6, 2u32)
+    port_bytes.append_u32_le(mut w6, 1u32) // params
+    port_bytes.append_u32_le(mut w6, 2u32)
+    w6.push_byte(0u8)
+    w6.push_byte(0xFFu8) // masked & 7 -> 7
+    port_bytes.append_u32_le(mut w6, 10u32)
+    port_bytes.append_u32_le(mut w6, 20u32)
+    push_hirc_obj(mut h, 0x06u8, w6.view_of())
+
+    // 0x07 ActorMixer
+    let m7 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut m7, 7u32)
+    push_min_node_base(mut m7, 0u32)
+    port_bytes.append_u32_le(mut m7, 2u32)
+    port_bytes.append_u32_le(mut m7, 2u32)
+    port_bytes.append_u32_le(mut m7, 5u32)
+    push_hirc_obj(mut h, 0x07u8, m7.view_of())
+
+    // 0x08 Bus (root bus: override_bus_id == 0)
+    let b8 = std.bytes.Bytes.new()
+    push_bus_body(mut b8, 8u32, 0u32, true, true)
+    push_hirc_obj(mut h, 0x08u8, b8.view_of())
+
+    // 0x09 LayerCntr
+    let l9 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut l9, 9u32)
+    push_min_node_base(mut l9, 0u32)
+    port_bytes.append_u32_le(mut l9, 0u32)
+    port_bytes.append_u32_le(mut l9, 1u32)
+    port_bytes.append_u32_le(mut l9, 90u32)
+    port_bytes.append_u16_le(mut l9, 0u16)
+    port_bytes.append_u32_le(mut l9, 91u32)
+    l9.push_byte(0u8)
+    port_bytes.append_u32_le(mut l9, 1u32)
+    port_bytes.append_u32_le(mut l9, 2u32)
+    port_bytes.append_u32_le(mut l9, 0u32)
+    l9.push_byte(1u8)
+    push_hirc_obj(mut h, 0x09u8, l9.view_of())
+
+    // 0x0a MusicSegment
+    let ms10 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut ms10, 10u32)
+    push_music_node(mut ms10, 11u32)
+    port_bytes.append_f64_le(mut ms10, 2000.0f64)
+    port_bytes.append_u32_le(mut ms10, 1u32)
+    port_bytes.append_u32_le(mut ms10, 1u32)
+    port_bytes.append_f64_le(mut ms10, 100.0f64)
+    ms10.push_bytes(b"Entry\x00")
+    push_hirc_obj(mut h, 0x0au8, ms10.view_of())
+
+    // 0x0b MusicTrack (track_type == 3 Switch, np == 1)
+    let mt11 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut mt11, 11u32)
+    mt11.push_byte(0u8)
+    port_bytes.append_u32_le(mut mt11, 1u32)
+    push_source(mut mt11, 0x0004_0001u32, 333u32, [])
+    port_bytes.append_u32_le(mut mt11, 1u32) // np
+    port_bytes.append_u32_le(mut mt11, 11u32)
+    port_bytes.append_u32_le(mut mt11, 333u32)
+    port_bytes.append_u32_le(mut mt11, 0u32)
+    port_bytes.append_f64_le(mut mt11, 0.0f64)
+    port_bytes.append_f64_le(mut mt11, 0.0f64)
+    port_bytes.append_f64_le(mut mt11, 0.0f64)
+    port_bytes.append_f64_le(mut mt11, 1000.0f64)
+    port_bytes.append_u32_le(mut mt11, 2u32) // num_sub_track
+    port_bytes.append_u32_le(mut mt11, 0u32) // clip_automation
+    push_min_node_base(mut mt11, 10u32)
+    mt11.push_byte(3u8) // Switch
+    mt11.push_byte(0u8)
+    port_bytes.append_u32_le(mut mt11, 1u32)
+    port_bytes.append_u32_le(mut mt11, 2u32)
+    port_bytes.append_u32_le(mut mt11, 1u32)
+    port_bytes.append_u32_le(mut mt11, 2u32)
+    push_fade(mut mt11)
+    port_bytes.append_u32_le(mut mt11, 0u32)
+    port_bytes.append_u32_le(mut mt11, 0u32)
+    push_fade(mut mt11)
+    port_bytes.append_u32_le(mut mt11, 100u32) // look_ahead_time
+    push_hirc_obj(mut h, 0x0bu8, mt11.view_of())
+
+    // 0x0c MusicSwitchCntr
+    let msw12 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut msw12, 12u32)
+    push_music_trans_node(mut msw12, true)
+    msw12.push_byte(1u8)
+    port_bytes.append_u32_le(mut msw12, 1u32) // depth
+    port_bytes.append_u32_le(mut msw12, 50u32)
+    msw12.push_byte(1u8)
+    port_bytes.append_u32_le(mut msw12, 12u32) // tree bytes (1 node)
+    msw12.push_byte(0u8)
+    port_bytes.append_u32_le(mut msw12, 0u32)
+    port_bytes.append_u32_le(mut msw12, 10u32)
+    port_bytes.append_u16_le(mut msw12, 50u16)
+    port_bytes.append_u16_le(mut msw12, 100u16)
+    push_hirc_obj(mut h, 0x0cu8, msw12.view_of())
+
+    // 0x0d MusicRanSeqCntr (root + 1 child)
+    let mrs13 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut mrs13, 13u32)
+    push_music_trans_node(mut mrs13, false)
+    port_bytes.append_u32_le(mut mrs13, 2u32)
+    push_playlist_node(mut mrs13, 0u32, 1u32, 1u32)
+    push_playlist_node(mut mrs13, 10u32, 2u32, 0u32)
+    push_hirc_obj(mut h, 0x0du8, mrs13.view_of())
+
+    // 0x0e Attenuation (with cone)
+    let att14 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut att14, 14u32)
+    att14.push_byte(1u8)
+    att14.push_byte(1u8)
+    port_bytes.append_f32_le(mut att14, 30.0f32)
+    port_bytes.append_f32_le(mut att14, 60.0f32)
+    port_bytes.append_f32_le(mut att14, -6.0f32)
+    port_bytes.append_f32_le(mut att14, 20.0f32)
+    port_bytes.append_f32_le(mut att14, 5.0f32)
+    att14.push_bytes([0xFFu8; 19])
+    att14.push_byte(1u8)
+    att14.push_byte(0u8)
+    port_bytes.append_u16_le(mut att14, 1u16)
+    port_bytes.append_f32_le(mut att14, 0.0f32)
+    port_bytes.append_f32_le(mut att14, 100.0f32)
+    port_bytes.append_u32_le(mut att14, 4u32)
+    port_bytes.append_u16_le(mut att14, 0u16)
+    push_hirc_obj(mut h, 0x0eu8, att14.view_of())
+
+    // 0x0f DialogueEvent
+    let de15 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut de15, 15u32)
+    de15.push_byte(100u8)
+    port_bytes.append_u32_le(mut de15, 0u32)
+    port_bytes.append_u32_le(mut de15, 0u32)
+    de15.push_byte(1u8)
+    de15.push_byte(0u8)
+    de15.push_byte(0u8)
+    push_hirc_obj(mut h, 0x0fu8, de15.view_of())
+
+    // 0x10 FxShareSet (plugin_id == 0 -> no params size field)
+    let fx16 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut fx16, 16u32)
+    push_fx_base(mut fx16, 0u32, [])
+    push_hirc_obj(mut h, 0x10u8, fx16.view_of())
+
+    // 0x11 FxCustom (with params)
+    let fx17 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut fx17, 17u32)
+    push_fx_base(mut fx17, 0x008B_0003u32, b"\x01\x02\x03")
+    push_hirc_obj(mut h, 0x11u8, fx17.view_of())
+
+    // 0x12 AuxBus (non-root: override_bus_id != 0)
+    let ab18 = std.bytes.Bytes.new()
+    push_bus_body(mut ab18, 18u32, 8u32, false, false)
+    push_hirc_obj(mut h, 0x12u8, ab18.view_of())
+
+    // 0x13 LfoModulator, 0x14 EnvelopeModulator, 0x16 TimeModulator
+    let mod_types: [u8; 3] = [0x13u8, 0x14u8, 0x16u8]
+    for i in 0u64..3u64 {
+        let mb = std.bytes.Bytes.new()
+        port_bytes.append_u32_le(mut mb, mod_types[i].to_u32())
+        mb.push_byte(0u8)
+        mb.push_byte(0u8)
+        port_bytes.append_u16_le(mut mb, 0u16)
+        push_hirc_obj(mut h, mod_types[i], mb.view_of())
+    }
+
+    // 0x15 AudioDevice (with 1 FX slot, bypass_bits = 0x01)
+    let ad21 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut ad21, 21u32)
+    push_fx_base(mut ad21, 0x00AE_0007u32, [])
+    ad21.push_byte(1u8) // slot count
+    ad21.push_byte(0x01u8) // bypass_bits
+    ad21.push_byte(0u8) // index
+    port_bytes.append_u32_le(mut ad21, 0x00BA_0003u32)
+    ad21.push_byte(1u8)
+    ad21.push_byte(0u8)
+    push_hirc_obj(mut h, 0x15u8, ad21.view_of())
+
+    // 0x7F Unknown
+    let u23 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut u23, 23u32)
+    u23.push_bytes(b"RAW")
+    push_hirc_obj(mut h, 0x7Fu8, u23.view_of())
+
+    // Second 0x15 AudioDevice with 0 FX slots
+    let ad24 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut ad24, 24u32)
+    push_fx_base(mut ad24, 0xFFFF_FFFFu32, [])
+    ad24.push_byte(0u8)
+    push_hirc_obj(mut h, 0x15u8, ad24.view_of())
+
+    push_chunk(mut bank, b"HIRC", h.view_of())
+    std.bytes.Bytes.into_vec(move bank)
+}
+
+test "hirc parses all 23 variants and helper methods" {
+    let raw = build_all_hirc_bank()
+    let bank = Bank.parse(raw)?
+    assert bank.hirc.len() == 24
+    assert bank.hirc_errors.len() == 0
+
+    let .Some(snd) = bank.object(2u32) else {
+        assert false
+        return
+    }
+    let has_nb = snd.with_node_base { n =>
+        n.props.get_f32(wwise_format.bnk.hirc.prop.VOLUME).is_some()
+            && n.positioning.override_parent()
+            && n.positioning.has_listener_relative_routing()
+            && n.positioning.panner_type() == 3u8
+            && n.positioning.position_type_3d() == 3u8
+            && n.positioning.spatialization_mode() == 2u8
+            && n.positioning.enable_attenuation()
+            && n.positioning.enable_diffraction()
+            && n.positioning.automation.is_some()
+            && n.aux.aux_ids == .Some([11u32, 12u32, 13u32, 14u32])
+            && n.aux.reflections_aux_bus == 999u32
+    }
+    assert has_nb == .Some(true)
+    assert snd.node_base().is_some()
+    let .Some(rtpcs) = snd.rtpcs() else {
+        assert false
+        return
+    }
+    assert rtpcs.len() == 1
+    let srcs = snd.sources()
+    assert srcs.len() == 1 && srcs[0].plugin_type() == 2u32 && srcs[0].is_language_specific()
+
+    let .Some(mixer) = bank.object(7u32) else {
+        assert false
+        return
+    }
+    let .Some(kids) = mixer.children() else {
+        assert false
+        return
+    }
+    assert kids.len() == 2 && kids[0] == 2u32 && kids[1] == 5u32
+
+    let .Some(ev) = bank.object(4u32) else {
+        assert false
+        return
+    }
+    assert ev.node_base().is_none() && ev.children().is_none() && ev.rtpcs().is_none()
+    assert ev.sources().len() == 0
+    assert bank.object(9999u32).is_none()
+
+    // Check MusicTrack with np == 0 doesn't read num_sub_track
+    let mt = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut mt, 100u32)
+    mt.push_byte(0u8)
+    port_bytes.append_u32_le(mut mt, 0u32) // sources
+    port_bytes.append_u32_le(mut mt, 0u32) // np == 0
+    port_bytes.append_u32_le(mut mt, 0u32) // clip_automation
+    push_min_node_base(mut mt, 0u32)
+    mt.push_byte(0u8) // Normal
+    port_bytes.append_u32_le(mut mt, 0u32) // look_ahead_time
+    let mtr = wwise_format.reader.Reader.new(mt.view_of())
+    let _ = wwise_format.bnk.hirc.parse_object(0x0bu8, mut mtr)?
+    assert mtr.is_empty()
+}
+
+test "bank and hirc reject malformed inputs and isolate object errors" {
+    // Empty bank is accepted as empty
+    let empty = Bank.parse([])?
+    assert empty.chunks.len() == 0 && empty.header.version == 0u32
+
+    // Unsupported version
+    let bad_ver = std.bytes.Bytes.new()
+    push_bkhd(mut bad_ver, 140u32, 1u32)
+    assert (try Bank.parse(bad_ver.view_of())) is .Err(.UnsupportedVersion { version: 140u32, expected: 145u32, .. })
+
+    let zero_ver = std.bytes.Bytes.new()
+    push_bkhd(mut zero_ver, 0u32, 1u32)
+    assert (try Bank.parse(zero_ver.view_of())) is .Err(.UnsupportedVersion { version: 0u32, expected: 145u32, .. })
+
+    // STMG trailing bytes
+    let stmg = std.bytes.Bytes.new()
+    stmg.push_bytes([0u8; 26])
+    stmg.push_byte(0xFFu8)
+    let stmg_bank = std.bytes.Bytes.new()
+    push_bkhd(mut stmg_bank, 145u32, 1u32)
+    push_chunk(mut stmg_bank, b"STMG", stmg.view_of())
+    assert (try Bank.parse(stmg_bank.view_of())) is .Err(.TrailingData { remaining: 1, .. })
+
+    // Huge HIRC object count fails fast without OOM
+    let huge_hirc = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut huge_hirc, 0xFFFF_FFFFu32)
+    let huge_bank = std.bytes.Bytes.new()
+    push_chunk(mut huge_bank, b"HIRC", huge_hirc.view_of())
+    assert (try Bank.parse(huge_bank.view_of())) is .Err(.UnexpectedEof { .. })
+
+    // Per-object error isolation: 1 truncated + 1 trailing + 1 valid
+    let h = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut h, 3u32)
+    // truncated Event (claims 1 action, has none)
+    let e_trunc = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut e_trunc, 10u32)
+    e_trunc.push_byte(1u8)
+    push_hirc_obj(mut h, 0x04u8, e_trunc.view_of())
+    // trailing bytes Event (claims 0 actions, has 2 extra bytes)
+    let e_trail = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut e_trail, 20u32)
+    e_trail.push_bytes([0u8, 0xAA, 0xBB])
+    push_hirc_obj(mut h, 0x04u8, e_trail.view_of())
+    // valid Event
+    let e_ok = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut e_ok, 30u32)
+    e_ok.push_byte(0u8)
+    push_hirc_obj(mut h, 0x04u8, e_ok.view_of())
+    let iso_bank = std.bytes.Bytes.new()
+    push_chunk(mut iso_bank, b"HIRC", h.view_of())
+    let parsed = Bank.parse(iso_bank.view_of())?
+    assert parsed.hirc.len() == 1 && parsed.hirc[0].id == 30u32
+    assert parsed.hirc_errors.len() == 2
+    assert parsed.hirc_errors[0].id == 10u32 && parsed.hirc_errors[0].error is .UnexpectedEof { .. }
+    assert parsed.hirc_errors[1].id == 20u32 && parsed.hirc_errors[1].error is .TrailingData { remaining: 2, .. }
+
+    // Decision tree size not a multiple of 12
+    let de = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut de, 1u32)
+    de.push_byte(100u8)
+    port_bytes.append_u32_le(mut de, 0u32) // depth
+    port_bytes.append_u32_le(mut de, 13u32) // not multiple of 12
+    de.push_byte(0u8)
+    let rde = wwise_format.reader.Reader.new(de.view_of())
+    assert (try wwise_format.bnk.hirc.parse_object(0x0fu8, mut rde)) is .Err(.InvalidFormat { .. })
+
+    // Music playlist depth > 64 -> NestingTooDeep
+    let deep = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut deep, 1u32)
+    push_music_trans_node(mut deep, false)
+    port_bytes.append_u32_le(mut deep, 66u32)
+    for d in 0u64..66u64 {
+        push_playlist_node(mut deep, 0u32, d.to_u32(), if d == 65 { 0u32 } else { 1u32 })
+    }
+    let rdeep = wwise_format.reader.Reader.new(deep.view_of())
+    assert (try wwise_format.bnk.hirc.parse_object(0x0du8, mut rdeep)) is .Err(.NestingTooDeep { limit: 64, .. })
+}
+
+test "bank prefix truncation sweep never traps" {
+    let full = build_all_hirc_bank()
+    let raw = full.view_of()
+    // Every strict prefix (after header bytes) either parses or returns a typed error.
+    let ok_count: u64 = 0
+    for len in 1u64..raw.len() {
+        if (try Bank.parse(raw[0..len])).is_ok() {
+            ok_count += 1
+        }
+    }
+    // Only exact chunk boundaries (after BKHD) can succeed as valid partial banks.
+    assert ok_count == 1
+}
+
+// ---------------------------------------------------------------------------------------------
+// patch_2d tests
+
+test "patch_2d strips 3d and aux bypasses device fx and is idempotent" {
+    let bank = std.bytes.Bytes.new()
+    push_bkhd(mut bank, SUPPORTED_VERSION, 777u32)
+    push_chunk(mut bank, b"DATA", b"KEEPME")
+
+    let h = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut h, 6u32)
+
+    // 1. Rich Sound (3D + automation + panner + aux + reflections)
+    let s1 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut s1, 100u32)
+    push_source(mut s1, 0x0004_0001u32, 1u32, [])
+    push_rich_node_base(mut s1)
+    push_hirc_obj(mut h, 0x02u8, s1.view_of())
+
+    // 2. Root Bus with 3D + aux + reflections
+    let b2 = std.bytes.Bytes.new()
+    push_bus_body(mut b2, 200u32, 0u32, true, true)
+    push_hirc_obj(mut h, 0x08u8, b2.view_of())
+
+    // 3. Plain 2D AuxBus
+    let ab3 = std.bytes.Bytes.new()
+    push_bus_body(mut ab3, 300u32, 200u32, false, false)
+    push_hirc_obj(mut h, 0x12u8, ab3.view_of())
+
+    // 4. AudioDevice with 1 FX slot (bypass_bits = 0x01 -> 0x11)
+    let ad4 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut ad4, 400u32)
+    push_fx_base(mut ad4, 0x00AE_0007u32, [])
+    ad4.push_byte(1u8)
+    ad4.push_byte(0x01u8)
+    ad4.push_byte(0u8)
+    port_bytes.append_u32_le(mut ad4, 0x00BA_0003u32)
+    ad4.push_byte(1u8)
+    ad4.push_byte(0u8)
+    push_hirc_obj(mut h, 0x15u8, ad4.view_of())
+
+    // 5. AudioDevice with 0 FX slots (unchanged)
+    let ad5 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut ad5, 500u32)
+    push_fx_base(mut ad5, 0u32, [])
+    ad5.push_byte(0u8)
+    push_hirc_obj(mut h, 0x15u8, ad5.view_of())
+
+    // 6. Unparsed Event (copied verbatim, counted in unparsed)
+    let bad6 = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut bad6, 600u32)
+    bad6.push_byte(1u8)
+    push_hirc_obj(mut h, 0x04u8, bad6.view_of())
+
+    // Trailing HIRC bytes (copied verbatim)
+    h.push_bytes(b"TAIL")
+    push_chunk(mut bank, b"HIRC", h.view_of())
+
+    let input = bank.view_of()
+    let res1 = wwise_format.bnk.patch.patch_2d(input)?
+    assert res1.stats.objects == 3
+    assert res1.stats.had_3d == 2
+    assert res1.stats.had_panner == 1
+    assert res1.stats.had_aux == 2
+    assert res1.stats.had_reflections == 2
+    assert res1.stats.device_fx_bypassed == 1
+    assert res1.stats.unparsed == 1
+    assert res1.stats.bytes_in == input.len()
+    assert res1.stats.bytes_out == res1.data.len()
+    assert res1.stats.bytes_out < res1.stats.bytes_in
+
+    // Check trailing HIRC bytes preserved
+    let out_len = res1.data.len()
+    assert res1.data[out_len - 4] == 'T' && res1.data[out_len - 1] == 'L'
+
+    // Verify patched Sound bits (0xFF & 0x91 = 0x91; aux 0x09 & 0xF7 = 0x01; adv preserved)
+    let pbank = Bank.parse(res1.data)?
+    assert pbank.hirc.len() == 5 && pbank.hirc_errors.len() == 1
+    let .Some(psnd) = pbank.object(100u32) else {
+        assert false
+        return
+    }
+    let snd_ok = psnd.with_node_base { n =>
+        n.positioning.bits == 0x91u8
+            && n.positioning.automation.is_none()
+            && n.aux.bits == 0x01u8
+            && n.aux.aux_ids.is_none()
+            && n.aux.reflections_aux_bus == 0u32
+            && n.adv.max_num_instance == 32u16
+            && n.rtpcs.len() == 1
+    }
+    assert snd_ok == .Some(true)
+
+    let .Some(pad) = pbank.object(400u32) else {
+        assert false
+        return
+    }
+    match pad.body {
+        .AudioDevice(d) => assert d.slots.bypass_bits == 0x11u8
+        _ => assert false
+    }
+
+    // Determinism and idempotence
+    let res_dup = wwise_format.bnk.patch.patch_2d(input)?
+    assert std.bytes.eq(res1.data, res_dup.data)
+    let res2 = wwise_format.bnk.patch.patch_2d(res1.data)?
+    assert res2.stats.had_3d == 0 && res2.stats.had_panner == 0
+    assert res2.stats.had_aux == 0 && res2.stats.had_reflections == 0
+    assert std.bytes.eq(res1.data, res2.data)
+
+    // Invalid input fails cleanly
+    assert (try wwise_format.bnk.patch.patch_2d(b"BKHD")) is .Err(.UnexpectedEof { .. })
+}

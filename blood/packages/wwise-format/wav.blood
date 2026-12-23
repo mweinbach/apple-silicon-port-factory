@@ -1,0 +1,176 @@
+namespace wwise_format.wav
+
+/// Decoded RIFF WAVE stream with interleaved `f32` samples.
+pub struct WavData {
+    pub channels: u16
+    pub sample_rate: u32
+    pub samples: Vec<f32>
+}
+
+/// Convert an `f32` sample in `[-1.0, 1.0]` to PCM16 using round-half-to-even
+/// (`clamp16(round_ties_even(s * 32767.0))`). NaN yields `0`.
+pub fn f32_to_i16(s: f32) -> i16 {
+    let v = std.f32.round_ties_even(s * 32767.0f32)
+    if std.f32.is_nan(v) {
+        return 0i16
+    }
+    std.f32.clamp(v, -32768.0f32, 32767.0f32).to_i16()
+}
+
+/// Append a minimal RIFF WAVE file (PCM16 when `float` is `false`, IEEE float32 when `true`)
+/// into `out`. Fails with `Overflow` if header fields or chunk sizes exceed RIFF limits.
+pub fn write_wav_into(
+    mut out: std.bytes.Bytes,
+    channels: u16,
+    rate: u32,
+    samples: [f32],
+    is_float: bool
+) fails { wwise_format.WwiseFormatError } {
+    let tag: u16 = if is_float { 3u16 } else { 1u16 }
+    let bits: u16 = if is_float { 32u16 } else { 16u16 }
+    let bytes_per_sample: u64 = if is_float { 4 } else { 2 }
+
+    let block_u32 = channels.to_u32() * bytes_per_sample.to_u32()
+    if block_u32 > std.u16.MAX.to_u32() {
+        fail .Overflow { offset: 0, detail: "WAV block_align exceeds u16" }
+    }
+    let block = block_u32.to_u16()
+    let byte_rate = try {
+        port_bytes.checked_mul_u32(rate, block_u32)?
+    } catch {
+        _ => fail .Overflow { offset: 0, detail: "WAV byte rate exceeds u32" }
+    }
+    let data_len_u64 = try {
+        port_bytes.checked_mul_u64(samples.len(), bytes_per_sample)?
+    } catch {
+        _ => fail .Overflow { offset: 0, detail: "WAV data size overflow" }
+    }
+    let riff_len_u64 = try {
+        port_bytes.checked_add_u64(36, data_len_u64)?
+    } catch {
+        _ => fail .Overflow { offset: 0, detail: "WAV RIFF size overflow" }
+    }
+    if riff_len_u64 > std.u32.MAX.to_u64() {
+        fail .Overflow { offset: 0, detail: "WAV RIFF size exceeds u32" }
+    }
+    let total_len = try {
+        port_bytes.checked_add_u64(8, riff_len_u64)?
+    } catch {
+        _ => fail .Overflow { offset: 0, detail: "WAV total size overflow" }
+    }
+    out.reserve(total_len)
+
+    out.push_bytes(b"RIFF")
+    port_bytes.append_u32_le(mut out, riff_len_u64.to_u32())
+    out.push_bytes(b"WAVEfmt ")
+    port_bytes.append_u32_le(mut out, 16u32)
+    port_bytes.append_u16_le(mut out, tag)
+    port_bytes.append_u16_le(mut out, channels)
+    port_bytes.append_u32_le(mut out, rate)
+    port_bytes.append_u32_le(mut out, byte_rate)
+    port_bytes.append_u16_le(mut out, block)
+    port_bytes.append_u16_le(mut out, bits)
+    out.push_bytes(b"data")
+    port_bytes.append_u32_le(mut out, data_len_u64.to_u32())
+
+    if is_float {
+        for i in 0u64..samples.len() {
+            port_bytes.append_f32_le(mut out, samples[i])
+        }
+    } else {
+        for i in 0u64..samples.len() {
+            port_bytes.append_u16_le(mut out, f32_to_i16(samples[i]).to_u16())
+        }
+    }
+}
+
+/// Encode a minimal RIFF WAVE file (PCM16 or IEEE float32) into a new `Vec<u8>`.
+pub fn write_wav(
+    channels: u16,
+    rate: u32,
+    samples: [f32],
+    is_float: bool
+) -> Vec<u8> fails { wwise_format.WwiseFormatError } {
+    let out = std.bytes.Bytes.new()
+    write_wav_into(mut out, channels, rate, samples, is_float)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parse a PCM16 or IEEE float32 RIFF WAVE buffer (including `WAVE_FORMAT_EXTENSIBLE`
+/// `0xFFFE` headers) into interleaved `f32` samples.
+pub fn read_wav(buf: [u8]) -> WavData fails { wwise_format.WwiseFormatError } {
+    let riff_tag = port_bytes.FourCc.from_bytes(b"RIFF")
+    let wave_tag = port_bytes.FourCc.from_bytes(b"WAVE")
+    let fmt_tag = port_bytes.FourCc.from_bytes(b"fmt ")
+    let data_tag = port_bytes.FourCc.from_bytes(b"data")
+
+    if buf.len() < 12 {
+        fail .InvalidFormat { offset: 0, detail: "not a WAV" }
+    }
+    let r = wwise_format.reader.Reader.new(buf)
+    let riff = r.fourcc()?
+    let _riff_size = r.u32()?
+    let wave = r.fourcc()?
+    if riff != riff_tag || wave != wave_tag {
+        fail .InvalidFormat { offset: 0, detail: "not a WAV" }
+    }
+
+    let channels: u16 = 0
+    let rate: u32 = 0
+    let format_tag: u16 = 0
+    let bits: u16 = 0
+
+    while r.remaining() >= 8 {
+        let id = r.fourcc()?
+        let sz = r.u32()?.to_u64()
+        let body_off = r.pos()
+        let avail = r.remaining()
+        let body_len = if sz < avail { sz } else { avail }
+        let body = r.bytes(body_len)?
+
+        if id == fmt_tag {
+            if body.len() < 16 {
+                fail .InvalidFormat { offset: body_off, detail: "WAV fmt chunk too small" }
+            }
+            let fr = wwise_format.reader.Reader.with_base(body, body_off)
+            format_tag = fr.u16()?
+            channels = fr.u16()?
+            rate = fr.u32()?
+            fr.skip(6)?
+            bits = fr.u16()?
+            if format_tag == 0xFFFEu16 && body.len() >= 26 {
+                fr.skip(8)?
+                format_tag = fr.u16()?
+            }
+        } else if id == data_tag {
+            if format_tag == 1u16 && bits == 16u16 {
+                let count = body.len() / 2
+                let samples: Vec<f32> = Vec.with_capacity(count)
+                let dr = wwise_format.reader.Reader.with_base(body, body_off)
+                for _ in 0u64..count {
+                    samples.push(dr.i16()?.to_f32() / 32768.0f32)
+                }
+                return WavData { channels, sample_rate: rate, samples }
+            } else if format_tag == 3u16 && bits == 32u16 {
+                let count = body.len() / 4
+                let samples: Vec<f32> = Vec.with_capacity(count)
+                let dr = wwise_format.reader.Reader.with_base(body, body_off)
+                for _ in 0u64..count {
+                    samples.push(dr.f32()?)
+                }
+                return WavData { channels, sample_rate: rate, samples }
+            } else {
+                fail .UnsupportedFormat {
+                    offset: body_off
+                    detail: "unsupported WAV format tag $format_tag bits $bits"
+                }
+            }
+        }
+
+        if sz <= avail && (sz & 1) != 0 && !r.is_empty() {
+            r.skip(1)?
+        }
+    }
+
+    fail .InvalidFormat { offset: buf.len(), detail: "no data chunk" }
+}

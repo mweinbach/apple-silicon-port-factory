@@ -1,0 +1,450 @@
+namespace wwise_format
+
+// ---------------------------------------------------------------------------------------------
+// FNV-1 32-bit hashing tests (multiply-then-XOR, NOT FNV-1a)
+
+test "fnv1_32_lower matches known Wwise and Rust vectors" {
+    // Init.bnk BKHD dwSoundBankID = 1355168291
+    assert fnv1_32_lower("Init") == 1355168291u32
+    assert fnv1_32_lower("init") == 1355168291u32
+    assert fnv1_32_lower("INIT") == 1355168291u32
+    // Guard against accidental FNV-1a (XOR-then-multiply gives 380752755 for "init").
+    assert fnv1_32_lower("Init") != 380752755u32
+
+    assert fnv1_32_lower("") == 2166136261u32
+    assert fnv1_32_lower("a") == 84696446u32
+    assert fnv1_32_lower("A") == 84696446u32
+    assert fnv1_32_lower("Play_Test") == 3187507146u32
+    assert fnv1_32_lower("play_test") == 3187507146u32
+    assert fnv1_32_lower("Master Audio Bus") == 3803692087u32
+    assert fnv1_32_lower("System") == 3859886410u32
+    assert fnv1_32_lower("0123456789") == 1737638188u32
+    assert fnv1_32_lower("Hello_World!") == 267237731u32
+    assert fnv1_32_lower("foo/bar.bnk") == 4278760024u32
+    assert fnv1_32_lower("Stop_All") == 452547817u32
+
+    // Non-ASCII bytes are NOT folded (matches Rust `u8::to_ascii_lowercase`).
+    assert fnv1_32_lower("É") == 3463954909u32
+    assert fnv1_32_lower("é") == 3463954941u32
+    assert fnv1_32_lower("É") != fnv1_32_lower("é")
+
+    // Raw bytes helper matches ASCII-lowercased folding on non-UTF-8 sequences.
+    let raw_upper: [u8; 3] = [0x41, 0xFF, 0x5A]
+    let raw_lower: [u8; 3] = [0x61, 0xFF, 0x7A]
+    assert fnv1_32_lower_bytes(raw_upper) == fnv1_32_lower_bytes(raw_lower)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reader tests
+
+test "reader reads little endian scalars sub-readers and tracks base" {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0xFEu8)
+    port_bytes.append_u16_le(mut out, 0xFF01u16)
+    port_bytes.append_u32_le(mut out, 0x8000_0005u32)
+    port_bytes.append_f32_le(mut out, -1.5f32)
+    port_bytes.append_f64_le(mut out, 12.25f64)
+    out.push_bytes(b"RIFF")
+
+    let view = out.view_of()
+    let r = wwise_format.reader.Reader.with_base(view, 100)
+    assert r.pos() == 0 && r.abs_pos() == 100
+    assert r.len() == 23 && r.remaining() == 23 && !r.is_empty()
+    assert r.i8()? == -2i8
+    assert r.i16()? == -255i16
+    assert r.peek_u32()? == 0x8000_0005u32
+    assert r.u32()? == 0x8000_0005u32
+    assert std.f32.to_bits(r.f32()?) == std.f32.to_bits(-1.5f32)
+    let sub = r.sub(12)?
+    assert sub.pos() == 0 && sub.abs_pos() == 111
+    assert std.f64.to_bits(sub.f64()?) == std.f64.to_bits(12.25f64)
+    assert sub.fourcc()? == port_bytes.FourCc.from_bytes(b"RIFF")
+    assert sub.is_empty()
+    assert r.is_empty() && r.abs_pos() == 123
+
+    // abs_pos saturates cleanly near u64.MAX
+    let tiny: [u8; 2] = [1, 2]
+    let hi = wwise_format.reader.Reader.with_base(tiny, std.u64.MAX - 1)
+    let _ = hi.u8()?
+    assert hi.abs_pos() == std.u64.MAX
+    let _ = hi.u8()?
+    assert hi.abs_pos() == std.u64.MAX
+}
+
+test "reader varint stz string and ensure_items edge cases" {
+    // 1-byte (0, 0x7F), 2-byte (0x81 0x00 = 128), 5-byte (0x80 0x80 0x80 0x81 0x02 = 130)
+    let buf: [u8; 9] = [0x00, 0x7F, 0x81, 0x00, 0x80, 0x80, 0x80, 0x81, 0x02]
+    let r = wwise_format.reader.Reader.new(buf)
+    assert r.var()? == 0u32
+    assert r.var()? == 127u32
+    assert r.var()? == 128u32
+    assert r.var()? == 130u32
+    assert r.is_empty()
+
+    // 6-byte varint -> VarIntTooLong
+    let too_long: [u8; 6] = [0x81, 0x80, 0x80, 0x80, 0x80, 0x01]
+    let rl = wwise_format.reader.Reader.new(too_long)
+    assert (try rl.var()) is .Err(.VarIntTooLong { .. })
+
+    // Truncated continuation byte -> UnexpectedEof
+    let trunc: [u8; 2] = [0x81, 0x80]
+    let rt = wwise_format.reader.Reader.new(trunc)
+    assert (try rt.var()) is .Err(.UnexpectedEof { .. })
+
+    // stz lossy UTF-8 and unterminated
+    let sbuf: [u8; 8] = [0x41, 0x00, 0x00, 0xFF, 0x42, 0x00, 0x43, 0x44]
+    let rs = wwise_format.reader.Reader.new(sbuf)
+    assert rs.stz()? == "A"
+    assert rs.stz()? == ""
+    assert rs.stz()? == "\u{FFFD}B"
+    assert (try rs.stz()) is .Err(.UnterminatedString { offset: 6 })
+    assert rs.string(2)? == "CD"
+
+    // ensure_items rejects huge count and overflow without allocating
+    let small: [u8; 4] = [0, 0, 0, 0]
+    let rsmall = wwise_format.reader.Reader.new(small)
+    assert (try rsmall.ensure_items(0xFFFF_FFFF, 4)) is .Err(.UnexpectedEof { .. })
+    assert (try rsmall.ensure_items(std.u64.MAX, 12)) is .Err(.UnexpectedEof { .. })
+    rsmall.ensure_items(0, 12)?
+    rsmall.ensure_items(1, 4)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// WAV tests
+
+test "wav f32_to_i16 rounds ties to even and clamps extremes" {
+    assert wwise_format.wav.f32_to_i16(0.0f32) == 0i16
+    assert wwise_format.wav.f32_to_i16(-0.0f32) == 0i16
+    assert wwise_format.wav.f32_to_i16(1.0f32) == 32767i16
+    assert wwise_format.wav.f32_to_i16(-1.0f32) == -32767i16
+    assert wwise_format.wav.f32_to_i16(2.0f32) == 32767i16
+    assert wwise_format.wav.f32_to_i16(-2.0f32) == -32768i16
+    assert wwise_format.wav.f32_to_i16(std.f32.NAN) == 0i16
+    assert wwise_format.wav.f32_to_i16(std.f32.INFINITY) == 32767i16
+    assert wwise_format.wav.f32_to_i16(std.f32.NEG_INFINITY) == -32768i16
+    // 0.5 * 32767.0 == 16383.5 (exact in f32) -> 16384 (even)
+    assert wwise_format.wav.f32_to_i16(0.5f32) == 16384i16
+    assert wwise_format.wav.f32_to_i16(-0.5f32) == -16384i16
+}
+
+test "wav write and read roundtrip for pcm16 and float32" {
+    let samples: [f32; 4] = [0.0f32, 0.5f32, -0.5f32, -1.0f32]
+    let fwav = wwise_format.wav.write_wav(2u16, 48000u32, samples, true)?
+    let fdec = wwise_format.wav.read_wav(fwav)?
+    assert fdec.channels == 2u16 && fdec.sample_rate == 48000u32 && fdec.samples.len() == 4
+    for i in 0u64..4u64 {
+        assert std.f32.to_bits(fdec.samples[i]) == std.f32.to_bits(samples[i])
+    }
+
+    let pwav = wwise_format.wav.write_wav(1u16, 44100u32, [0.0f32, 0.5f32, -1.0f32], false)?
+    let pdec = wwise_format.wav.read_wav(pwav)?
+    assert pdec.channels == 1u16 && pdec.sample_rate == 44100u32 && pdec.samples.len() == 3
+    assert std.f32.to_bits(pdec.samples[0]) == std.f32.to_bits(0.0f32)
+    // 16384 / 32768.0 == 0.5 exact
+    assert std.f32.to_bits(pdec.samples[1]) == std.f32.to_bits(0.5f32)
+    // -32767 / 32768.0
+    assert std.f32.to_bits(pdec.samples[2]) == std.f32.to_bits(-32767.0f32 / 32768.0f32)
+
+    // Empty samples round-trip via write_wav_into
+    let buf = std.bytes.Bytes.new()
+    wwise_format.wav.write_wav_into(mut buf, 2u16, 48000u32, [], false)?
+    assert buf.len() == 44
+    let empty_dec = wwise_format.wav.read_wav(buf.view_of())?
+    assert empty_dec.samples.len() == 0
+}
+
+test "wav read handles extensible fmt odd chunk padding and malformed inputs" {
+    // WAVE_FORMAT_EXTENSIBLE (0xFFFE) with subformat 3 (float32) + odd-sized JUNK chunk
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"RIFF")
+    port_bytes.append_u32_le(mut out, 0u32)
+    out.push_bytes(b"WAVE")
+    out.push_bytes(b"fmt ")
+    port_bytes.append_u32_le(mut out, 26u32)
+    port_bytes.append_u16_le(mut out, 0xFFFEu16)
+    port_bytes.append_u16_le(mut out, 1u16)
+    port_bytes.append_u32_le(mut out, 48000u32)
+    port_bytes.append_u32_le(mut out, 192000u32)
+    port_bytes.append_u16_le(mut out, 4u16)
+    port_bytes.append_u16_le(mut out, 32u16)
+    port_bytes.append_u16_le(mut out, 8u16)
+    port_bytes.append_u16_le(mut out, 32u16)
+    port_bytes.append_u32_le(mut out, 4u32)
+    port_bytes.append_u16_le(mut out, 3u16) // subformat tag: IEEE float
+    out.push_bytes(b"JUNK")
+    port_bytes.append_u32_le(mut out, 3u32)
+    out.push_bytes([1u8, 2, 3, 0]) // 3 payload bytes + 1 pad byte
+    out.push_bytes(b"data")
+    port_bytes.append_u32_le(mut out, 100u32) // claims 100 bytes, only 6 follow -> 1 full f32
+    port_bytes.append_f32_le(mut out, 0.25f32)
+    out.push_bytes([0xAAu8, 0xBB])
+
+    let dec = wwise_format.wav.read_wav(out.view_of())?
+    assert dec.channels == 1u16 && dec.sample_rate == 48000u32
+    assert dec.samples.len() == 1
+    assert std.f32.to_bits(dec.samples[0]) == std.f32.to_bits(0.25f32)
+
+    // Malformed inputs never trap
+    assert (try wwise_format.wav.read_wav([])) is .Err(.InvalidFormat { .. })
+    assert (try wwise_format.wav.read_wav(b"OggS12345678")) is .Err(.InvalidFormat { .. })
+    assert (try wwise_format.wav.read_wav(b"RIFF\x04\x00\x00\x00AVI ")) is .Err(.InvalidFormat { .. })
+    assert (try wwise_format.wav.read_wav(b"RIFF\x04\x00\x00\x00WAVE")) is .Err(.InvalidFormat { .. })
+
+    // fmt chunk shorter than 16 bytes
+    let short_fmt = std.bytes.Bytes.new()
+    short_fmt.push_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt ")
+    port_bytes.append_u32_le(mut short_fmt, 8u32)
+    short_fmt.push_bytes([0u8; 8])
+    assert (try wwise_format.wav.read_wav(short_fmt.view_of())) is .Err(.InvalidFormat { .. })
+
+    // data before fmt -> UnsupportedFormat
+    let no_fmt = std.bytes.Bytes.new()
+    no_fmt.push_bytes(b"RIFF\x00\x00\x00\x00WAVEdata")
+    port_bytes.append_u32_le(mut no_fmt, 0u32)
+    assert (try wwise_format.wav.read_wav(no_fmt.view_of())) is .Err(.UnsupportedFormat { .. })
+
+    // Huge non-data chunk size -> cleanly returns InvalidFormat("no data chunk")
+    let huge = std.bytes.Bytes.new()
+    huge.push_bytes(b"RIFF\x00\x00\x00\x00WAVEJUNK")
+    port_bytes.append_u32_le(mut huge, 0xFFFF_FFFFu32)
+    assert (try wwise_format.wav.read_wav(huge.view_of())) is .Err(.InvalidFormat { .. })
+
+    // write_wav overflow guards
+    assert (try wwise_format.wav.write_wav(20000u16, 48000u32, [], true)) is .Err(.Overflow { .. })
+    assert (try wwise_format.wav.write_wav(40000u16, 48000u32, [], false)) is .Err(.Overflow { .. })
+    assert (try wwise_format.wav.write_wav(2u16, 0xFFFF_FFFFu32, [], false)) is .Err(.Overflow { .. })
+}
+
+// ---------------------------------------------------------------------------------------------
+// WEM tests
+
+test "wem codec tags and names match Wwise definitions" {
+    assert wwise_format.wem.Codec.from_tag(0x0001u16) == .Pcm
+    assert wwise_format.wem.Codec.from_tag(0xFFFEu16) == .Pcm
+    assert wwise_format.wem.Codec.from_tag(0x0002u16) == .WwiseIma
+    assert wwise_format.wem.Codec.from_tag(0xFFFFu16) == .Vorbis
+    assert wwise_format.wem.Codec.from_tag(0x3040u16) == .Opus
+    assert wwise_format.wem.Codec.from_tag(0x3041u16) == .OpusWem
+    assert wwise_format.wem.Codec.from_tag(0x8311u16) == .PtAdpcm
+    let other = wwise_format.wem.Codec.from_tag(0x00ABu16)
+    assert other == .Other(0x00ABu16)
+    assert other.name() == "unknown 0x00ab"
+    assert wwise_format.wem.Codec.Vorbis.name() == "Wwise Vorbis"
+    assert wwise_format.wem.Codec.PtAdpcm.name() == "PTADPCM"
+}
+
+test "wem parses vorbis smpl akd seek vorb and truncated prefetch data" {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"RIFF")
+    port_bytes.append_u32_le(mut out, 0xDEAD_BEEFu32) // ignored
+    out.push_bytes(b"WAVE")
+
+    // fmt  (0x42 bytes, extra_size = 0x30)
+    out.push_bytes(b"fmt ")
+    port_bytes.append_u32_le(mut out, 0x42u32)
+    port_bytes.append_u16_le(mut out, 0xFFFFu16) // Vorbis
+    port_bytes.append_u16_le(mut out, 2u16)      // channels
+    port_bytes.append_u32_le(mut out, 48000u32)  // sample_rate
+    port_bytes.append_u32_le(mut out, 16000u32)  // avg_bytes_per_sec
+    port_bytes.append_u16_le(mut out, 0u16)      // block_align
+    port_bytes.append_u16_le(mut out, 0u16)      // bits_per_sample
+    port_bytes.append_u16_le(mut out, 0x30u16)   // extra_size
+    port_bytes.append_u16_le(mut out, 0u16)      // reserved (+0x12)
+    // channel layout: channels=2, config_type=1 (standard), mask=0x3 (L|R)
+    port_bytes.append_u32_le(mut out, 2u32 | (1u32 << 8u32) | (3u32 << 12u32))
+    // vorbis extension at fmt+0x18 (0x2A bytes)
+    port_bytes.append_u32_le(mut out, 96000u32)  // num_samples (+0x00)
+    out.push_bytes([0u8; 0x0c])
+    port_bytes.append_u32_le(mut out, 24u32)     // seek_table_size (+0x10)
+    port_bytes.append_u32_le(mut out, 128u32)    // audio_offset (+0x14)
+    out.push_bytes([0u8; 0x10])
+    out.push_byte(8u8)                           // blocksize_0_exp (+0x28)
+    out.push_byte(11u8)                          // blocksize_1_exp (+0x29)
+
+    // vorb and seek ancillary chunks (preserved in chunks)
+    out.push_bytes(b"vorb")
+    port_bytes.append_u32_le(mut out, 4u32)
+    out.push_bytes([1u8, 2, 3, 4])
+    out.push_bytes(b"seek")
+    port_bytes.append_u32_le(mut out, 4u32)
+    out.push_bytes([5u8, 6, 7, 8])
+
+    // smpl chunk (0x34 bytes, 1 forward loop 100..=199 -> (100, 200))
+    out.push_bytes(b"smpl")
+    port_bytes.append_u32_le(mut out, 0x34u32)
+    out.push_bytes([0u8; 0x1c])
+    port_bytes.append_u32_le(mut out, 1u32)   // loop_count
+    port_bytes.append_u32_le(mut out, 0u32)   // sampler_data
+    port_bytes.append_u32_le(mut out, 0u32)   // cue_point_id
+    port_bytes.append_u32_le(mut out, 0u32)   // loop_type = forward
+    port_bytes.append_u32_le(mut out, 100u32) // start
+    port_bytes.append_u32_le(mut out, 199u32) // end (inclusive)
+
+    // akd  chunk (4 floats)
+    out.push_bytes(b"akd ")
+    port_bytes.append_u32_le(mut out, 16u32)
+    port_bytes.append_f32_le(mut out, 2.0f32)
+    port_bytes.append_f32_le(mut out, 1.5f32)
+    port_bytes.append_f32_le(mut out, 0.0f32)
+    port_bytes.append_f32_le(mut out, 0.0f32)
+
+    // Prefetch-truncated data chunk (declares 4096 bytes, only 16 present)
+    out.push_bytes(b"data")
+    port_bytes.append_u32_le(mut out, 4096u32)
+    out.push_bytes([0xCCu8; 16])
+
+    let w = wwise_format.wem.Wem.parse(out.view_of())?
+    assert w.codec == .Vorbis
+    assert w.channels == 2u16 && w.sample_rate == 48000u32
+    assert w.channel_config_type == 1u8 && w.channel_mask == 3u32
+    assert w.truncated
+    assert w.data.size == 4096
+    assert w.num_samples() == .Some(96000u32)
+    assert w.loop_points == .Some((100u32, 200u32))
+    assert std.f32.to_bits(w.akd_gain()) == std.f32.to_bits(3.0f32)
+    assert w.chunk_names() == "fmt,vorb,seek,smpl,akd,data"
+    assert w.find_chunk(port_bytes.FourCc.from_bytes(b"seek")).is_some()
+    assert w.find_chunk(port_bytes.FourCc.from_bytes(b"vorb")).is_some()
+    assert w.find_chunk(port_bytes.FourCc.from_bytes(b"JUNK")).is_none()
+    let .Some(v) = w.vorbis else {
+        assert false
+        return
+    }
+    assert v.num_samples == 96000u32
+    assert v.seek_table_size == 24u32
+    assert v.audio_offset == 128u32
+    assert v.blocksize_0_exp == 8u8 && v.blocksize_1_exp == 11u8
+    assert v.raw.len() == 0x30
+}
+
+test "wem pcm sample count and malformed edge cases" {
+    // PCM16 stereo with 12 bytes -> 3 frames, legacy channel mask (low byte != channels)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt ")
+    port_bytes.append_u32_le(mut out, 0x18u32)
+    port_bytes.append_u16_le(mut out, 1u16)
+    port_bytes.append_u16_le(mut out, 2u16)
+    port_bytes.append_u32_le(mut out, 48000u32)
+    port_bytes.append_u32_le(mut out, 192000u32)
+    port_bytes.append_u16_le(mut out, 4u16)
+    port_bytes.append_u16_le(mut out, 16u16)
+    port_bytes.append_u16_le(mut out, 6u16)
+    port_bytes.append_u16_le(mut out, 0u16)
+    port_bytes.append_u32_le(mut out, 0x0000_0003u32) // low byte 3 != 2 -> legacy mask
+    out.push_bytes(b"data")
+    port_bytes.append_u32_le(mut out, 12u32)
+    out.push_bytes([0u8; 12])
+    let w = wwise_format.wem.Wem.parse(out.view_of())?
+    assert w.codec == .Pcm && !w.truncated
+    assert w.channel_config_type == 0u8 && w.channel_mask == 3u32
+    assert w.num_samples() == .Some(3u32)
+    assert std.f32.to_bits(w.akd_gain()) == std.f32.to_bits(1.0f32)
+
+    // PCM with 0 channels returns None (no divide by zero)
+    let z = std.bytes.Bytes.new()
+    z.push_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt ")
+    port_bytes.append_u32_le(mut z, 0x10u32)
+    port_bytes.append_u16_le(mut z, 1u16)
+    port_bytes.append_u16_le(mut z, 0u16)
+    z.push_bytes([0u8; 10])
+    port_bytes.append_u16_le(mut z, 16u16)
+    z.push_bytes(b"data\x00\x00\x00\x00")
+    let wz = wwise_format.wem.Wem.parse(z.view_of())?
+    assert wz.num_samples().is_none()
+
+    // Malformed WEMs
+    assert (try wwise_format.wem.Wem.parse([])) is .Err(.UnexpectedEof { .. })
+    assert (try wwise_format.wem.Wem.parse(b"NOPE\x00\x00\x00\x00WAVE")) is .Err(.InvalidFormat { .. })
+    assert (try wwise_format.wem.Wem.parse(b"RIFF\x00\x00\x00\x00NOPE")) is .Err(.InvalidFormat { .. })
+    assert (try wwise_format.wem.Wem.parse(b"RIFF\x00\x00\x00\x00WAVEdata\x00\x00\x00\x00")) is .Err(.InvalidFormat { .. })
+    assert (try wwise_format.wem.Wem.parse(b"RIFF\x00\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x10\x00")) is .Err(.InvalidFormat { .. })
+
+    // data before truncated Vorbis fmt must return UnexpectedEof (never trap)
+    let tf = std.bytes.Bytes.new()
+    tf.push_bytes(b"RIFF\x00\x00\x00\x00WAVEdata\x00\x00\x00\x00fmt ")
+    port_bytes.append_u32_le(mut tf, 0x42u32)
+    port_bytes.append_u16_le(mut tf, 0xFFFFu16)
+    tf.push_bytes([0u8; 14])
+    port_bytes.append_u16_le(mut tf, 0x30u16)
+    assert (try wwise_format.wem.Wem.parse(tf.view_of())) is .Err(.UnexpectedEof { .. })
+
+    // fmt size 0x11 (odd truncated extra_size)
+    let odd_fmt = std.bytes.Bytes.new()
+    odd_fmt.push_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt ")
+    port_bytes.append_u32_le(mut odd_fmt, 0x11u32)
+    odd_fmt.push_bytes([0u8; 0x11])
+    odd_fmt.push_bytes(b"data\x00\x00\x00\x00")
+    assert (try wwise_format.wem.Wem.parse(odd_fmt.view_of())) is .Err(.UnexpectedEof { .. })
+
+    // Unsupported Vorbis extra_size
+    let bad_v = std.bytes.Bytes.new()
+    bad_v.push_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt ")
+    port_bytes.append_u32_le(mut bad_v, 0x12u32)
+    port_bytes.append_u16_le(mut bad_v, 0xFFFFu16)
+    bad_v.push_bytes([0u8; 14])
+    port_bytes.append_u16_le(mut bad_v, 0x10u16)
+    bad_v.push_bytes(b"data\x00\x00\x00\x00")
+    assert (try wwise_format.wem.Wem.parse(bad_v.view_of())) is .Err(.UnsupportedFormat { .. })
+
+    // smpl end == u32.MAX -> Overflow (never wraps/traps)
+    let sm = std.bytes.Bytes.new()
+    sm.push_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt ")
+    port_bytes.append_u32_le(mut sm, 0x10u32)
+    sm.push_bytes([0u8; 0x10])
+    sm.push_bytes(b"smpl")
+    port_bytes.append_u32_le(mut sm, 0x34u32)
+    sm.push_bytes([0u8; 0x1c])
+    port_bytes.append_u32_le(mut sm, 1u32)
+    port_bytes.append_u32_le(mut sm, 0u32)
+    port_bytes.append_u32_le(mut sm, 0u32)
+    port_bytes.append_u32_le(mut sm, 0u32)
+    port_bytes.append_u32_le(mut sm, 0u32)
+    port_bytes.append_u32_le(mut sm, 0xFFFF_FFFFu32)
+    sm.push_bytes(b"data\x00\x00\x00\x00")
+    assert (try wwise_format.wem.Wem.parse(sm.view_of())) is .Err(.Overflow { .. })
+}
+
+// ---------------------------------------------------------------------------------------------
+// AudioDataSource tests
+
+priv struct PrefixedSource {
+    prefix: str
+}
+
+impl wwise_format.data.AudioDataSource for PrefixedSource {
+    fn read(src: PrefixedSource, vpath: str) -> Vec<u8> fails { WwiseFormatError } {
+        fail .DataSource { path: "${src.prefix}$vpath", detail: "virtual" }
+    }
+    fn bank_vpath(src: PrefixedSource, spec: str) -> str {
+        "${src.prefix}${wwise_format.data.default_bank_vpath(spec)}"
+    }
+}
+
+priv fn load_bank_via<S: wwise_format.data.AudioDataSource>(src: S, name: str) -> Vec<u8> fails { WwiseFormatError } {
+    src.read(src.bank_vpath(name))?
+}
+
+test "audio data source trait defaults and memory source" {
+    let mem = wwise_format.data.MemoryAudioSource.new()
+    assert mem.is_empty() && mem.len() == 0
+    let payload: Vec<u8> = b"BKHD"
+    mem.insert("Init.bnk", move payload)
+    assert !mem.is_empty() && mem.len() == 1 && mem.contains("Init.bnk")
+    assert mem.bank_vpath("Init") == "Init.bnk"
+    assert mem.bank_vpath("Init.bnk") == "Init.bnk"
+    assert mem.media_vpath(42u32) == "42.wem"
+    let cands = mem.external_candidates("voice/line.wem")
+    assert cands.len() == 1 && cands[0] == "voice/line.wem"
+
+    let got = load_bank_via(mem, "Init")?
+    assert got.len() == 4 && got[0] == 'B'
+    assert (try load_bank_via(mem, "Missing")) is .Err(.DataSource { .. })
+
+    let custom = PrefixedSource { prefix: "banks/" }
+    assert custom.bank_vpath("SFX") == "banks/SFX.bnk"
+    assert custom.media_vpath(7u32) == "7.wem"
+    assert (try load_bank_via(custom, "SFX")) is .Err(.DataSource { .. })
+
+    let f = wwise_format.data.AudioFile { path: "Init.bnk", size: 64u32 }
+    assert f == wwise_format.data.AudioFile { path: "Init.bnk", size: 64u32 }
+}

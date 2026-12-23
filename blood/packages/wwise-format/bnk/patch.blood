@@ -1,0 +1,267 @@
+namespace wwise_format.bnk.patch
+
+/// Summary counters returned by `patch_2d`.
+@derive(Eq, Show)
+pub struct Patch2dStats {
+    /// Objects whose positioning and aux blocks were rewritten.
+    pub objects: u64
+    /// Of those, objects that had 3D (listener-relative routing) enabled.
+    pub had_3d: u64
+    /// Objects that had a non-zero panner type.
+    pub had_panner: u64
+    /// Objects that had user aux sends.
+    pub had_aux: u64
+    /// Objects that had a reflections aux bus.
+    pub had_reflections: u64
+    /// `AudioDevice` FX chains whose bypass-all bit was set.
+    pub device_fx_bypassed: u64
+    /// HIRC objects copied unchanged because they failed to parse.
+    pub unparsed: u64
+    pub bytes_in: u64
+    pub bytes_out: u64
+}
+
+/// Output of `patch_2d`: rewritten SoundBank bytes and rewrite statistics.
+pub struct Patch2dResult {
+    pub data: Vec<u8>
+    pub stats: Patch2dStats
+}
+
+@derive(Copy)
+priv struct NodeEdit {
+    obj_offset: u64
+    pos_bits: u8
+    panner_type: u8
+    pos_start: u64
+    aux_bits: u8
+    has_aux: bool
+    reflections_aux_bus: u32
+    aux_end: u64
+}
+
+@derive(Copy)
+priv struct BypassEdit {
+    obj_offset: u64
+    bypass_pos: u64
+}
+
+priv fn make_node_edit(
+    obj_id: u32,
+    hirc_type: u8,
+    obj_offset: u64,
+    obj_size: u64,
+    p: wwise_format.bnk.hirc.Positioning,
+    a: wwise_format.bnk.hirc.AuxParams
+) -> NodeEdit fails { wwise_format.WwiseFormatError } {
+    if p.span.1 != a.span.0 || p.span.0 < obj_offset || a.span.1 < p.span.0 || a.span.1 - obj_offset > obj_size {
+        let tag = wwise_format.format_hex(hirc_type.to_u64(), 2)
+        fail .InvalidFormat {
+            offset: obj_offset
+            detail: "object $obj_id (type $tag): positioning/aux blocks not contiguous"
+        }
+    }
+    NodeEdit {
+        obj_offset
+        pos_bits: p.bits
+        panner_type: p.panner_type()
+        pos_start: p.span.0
+        aux_bits: a.bits
+        has_aux: a.aux_ids.is_some()
+        reflections_aux_bus: a.reflections_aux_bus
+        aux_end: a.span.1
+    }
+}
+
+priv fn extract_node_edit(obj: wwise_format.bnk.hirc.HircObject) -> Option<NodeEdit> fails { wwise_format.WwiseFormatError } {
+    let from_node = obj.with_node_base { n =>
+        make_node_edit(obj.id, obj.hirc_type, obj.offset, obj.size, n.positioning, n.aux)?
+    }?
+    match from_node {
+        .Some(ed) => .Some(ed)
+        .None => match obj.body {
+            .Bus(b) | .AuxBus(b) => .Some(make_node_edit(obj.id, obj.hirc_type, obj.offset, obj.size, b.positioning, b.aux)?)
+            _ => .None
+        }
+    }
+}
+
+priv fn check_clean_2d(
+    obj_id: u32,
+    p: wwise_format.bnk.hirc.Positioning,
+    a: wwise_format.bnk.hirc.AuxParams
+) fails { wwise_format.WwiseFormatError } {
+    if (p.bits & 0x6Eu8) != 0u8 || a.aux_ids.is_some() || a.reflections_aux_bus != 0u32 {
+        fail .PatchVerificationFailed { detail: "patched bank: object $obj_id still has 3D/panner/aux" }
+    }
+}
+
+/// Deterministically rewrite a v145 SoundBank so every object renders as plain 2D:
+///
+/// - `uBitsPositioning`: clears bit 1 (`bHasListenerRelativeRouting`), bits 2-3 (`ePannerType`),
+///   and bits 5-6 (`e3DPositionType`), keeping bit 0 and all other bits; drops any 3D/automation block.
+/// - Aux block: clears bit 3 (`bHasAux`), drops the four user aux-send bus IDs, and zeroes
+///   `reflections_aux_bus`.
+/// - `AudioDevice` (type `0x15`) with an FX chain: sets bit 4 (bypass all) of `bypass_bits`.
+///
+/// Object sizes and `HIRC` chunk sizes are recomputed; all other chunks and unparsed objects are
+/// copied verbatim. The resulting buffer is re-parsed and verified before returning.
+pub fn patch_2d(buf: [u8]) -> Patch2dResult fails { wwise_format.WwiseFormatError } {
+    let bank = wwise_format.bnk.Bank.parse(buf)?
+    let stats = Patch2dStats {
+        objects: 0
+        had_3d: 0
+        had_panner: 0
+        had_aux: 0
+        had_reflections: 0
+        device_fx_bypassed: 0
+        unparsed: bank.hirc_errors.len()
+        bytes_in: buf.len()
+        bytes_out: 0
+    }
+
+    // `bank.hirc` is emitted in strictly increasing `offset` order, so linear cursor scans
+    // avoid hashing untrusted offsets while matching each object in O(1).
+    let edits: Vec<NodeEdit> = []
+    let bypasses: Vec<BypassEdit> = []
+    for i in 0u64..bank.hirc.len() {
+        let obj_offset = bank.hirc[i].offset
+        let obj_size = bank.hirc[i].size
+        match bank.hirc[i].body {
+            .AudioDevice(d) => if d.slots.bypass_pos is .Some(bpos) {
+                if bpos < obj_offset || bpos - obj_offset >= obj_size {
+                    fail .InvalidFormat {
+                        offset: obj_offset
+                        detail: "AudioDevice bypass offset out of bounds"
+                    }
+                }
+                bypasses.push(BypassEdit { obj_offset, bypass_pos: bpos })
+            }
+            _ => {}
+        }
+        if extract_node_edit(bank.hirc[i])? is .Some(edit) {
+            edits.push(edit)
+        }
+    }
+
+    let hirc_tag = port_bytes.FourCc.from_bytes(b"HIRC")
+    let out = std.bytes.Bytes.with_capacity(buf.len())
+    let r = wwise_format.reader.Reader.new(buf)
+    let edit_idx: u64 = 0
+    let bypass_idx: u64 = 0
+
+    while !r.is_empty() {
+        let fourcc = r.fourcc()?
+        let size = r.u32()?.to_u64()
+        let start = r.pos()
+        let body = r.bytes(size)?
+        out.push_bytes(fourcc.bytes)
+        if fourcc != hirc_tag {
+            port_bytes.append_u32_le(mut out, size.to_u32())
+            out.push_bytes(body)
+            continue
+        }
+
+        let h = std.bytes.Bytes.with_capacity(size)
+        let c = wwise_format.reader.Reader.with_base(body, start)
+        let n = c.u32()?
+        port_bytes.append_u32_le(mut h, n)
+        for _ in 0u64..n.to_u64() {
+            let hirc_type = c.u8()?
+            let osize = c.u32()?.to_u64()
+            let abs = c.abs_pos()
+            let ob = c.bytes(osize)?
+
+            while edit_idx < edits.len() && edits[edit_idx].obj_offset < abs {
+                edit_idx += 1
+            }
+            while bypass_idx < bypasses.len() && bypasses[bypass_idx].obj_offset < abs {
+                bypass_idx += 1
+            }
+
+            let nb = std.bytes.Bytes.with_capacity(osize)
+            if edit_idx < edits.len() && edits[edit_idx].obj_offset == abs {
+                let ed = edits[edit_idx]
+                edit_idx += 1
+                stats.objects += 1
+                if (ed.pos_bits & 0x02u8) != 0u8 {
+                    stats.had_3d += 1
+                }
+                if ed.panner_type != 0u8 {
+                    stats.had_panner += 1
+                }
+                if ed.has_aux {
+                    stats.had_aux += 1
+                }
+                if ed.reflections_aux_bus != 0u32 {
+                    stats.had_reflections += 1
+                }
+                let p0 = ed.pos_start - abs
+                let a1 = ed.aux_end - abs
+                nb.push_bytes(ob[0..p0])
+                nb.push_byte(ed.pos_bits & 0x91u8)
+                nb.push_byte(ed.aux_bits & 0xF7u8)
+                port_bytes.append_u32_le(mut nb, 0u32)
+                nb.push_bytes(ob[a1..osize])
+            } else {
+                nb.push_bytes(ob)
+                if bypass_idx < bypasses.len() && bypasses[bypass_idx].obj_offset == abs {
+                    let rel = bypasses[bypass_idx].bypass_pos - abs
+                    bypass_idx += 1
+                    stats.device_fx_bypassed += 1
+                    let cur = nb.byte(rel)
+                    nb.set(rel, cur | 0x10u8)
+                }
+            }
+
+            if nb.len() > std.u32.MAX.to_u64() {
+                fail .Overflow { offset: abs, detail: "patched HIRC object exceeds u32" }
+            }
+            h.push_byte(hirc_type)
+            port_bytes.append_u32_le(mut h, nb.len().to_u32())
+            h.push_bytes(nb.view_of())
+        }
+
+        if !c.is_empty() {
+            h.push_bytes(c.rest())
+        }
+        if h.len() > std.u32.MAX.to_u64() {
+            fail .Overflow { offset: start, detail: "patched HIRC chunk exceeds u32" }
+        }
+        port_bytes.append_u32_le(mut out, h.len().to_u32())
+        out.push_bytes(h.view_of())
+    }
+
+    let out_vec = std.bytes.Bytes.into_vec(move out)
+    stats.bytes_out = out_vec.len()
+
+    let b2 = try {
+        wwise_format.bnk.Bank.parse(out_vec)?
+    } catch {
+        err => fail .PatchVerificationFailed { detail: "patched bank does not parse: ${std.text.show(err)}" }
+    }
+    if b2.hirc.len() != bank.hirc.len() {
+        let got = b2.hirc.len()
+        let want = bank.hirc.len()
+        fail .PatchVerificationFailed { detail: "patched bank: $got objects parsed, expected $want" }
+    }
+    for i in 0u64..b2.hirc.len() {
+        let oid = b2.hirc[i].id
+        match b2.hirc[i].body {
+            .AudioDevice(d) => if d.slots.bypass_pos.is_some() && (d.slots.bypass_bits & 0x10u8) == 0u8 {
+                fail .PatchVerificationFailed { detail: "patched bank: AudioDevice $oid FX not bypassed" }
+            }
+            _ => {}
+        }
+        let checked = b2.hirc[i].with_node_base { n =>
+            check_clean_2d(oid, n.positioning, n.aux)?
+        }?
+        if checked.is_none() {
+            match b2.hirc[i].body {
+                .Bus(b) | .AuxBus(b) => check_clean_2d(oid, b.positioning, b.aux)?
+                _ => {}
+            }
+        }
+    }
+
+    Patch2dResult { data: out_vec, stats }
+}

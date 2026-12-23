@@ -1,0 +1,208 @@
+namespace wwise_format.reader
+
+/// Little-endian sequential cursor over a borrowed byte slice, backed by `port_bytes.Reader`
+/// with a tracked `base` offset for absolute positions in error reports and bank spans.
+@derive(Copy)
+pub struct Reader {
+    priv inner: port_bytes.Reader
+    priv base: u64
+}
+
+pub fn Reader.new(buf: [u8]) -> Reader from { buf } {
+    Reader { inner: port_bytes.Reader.new(buf), base: 0 }
+}
+
+pub fn Reader.with_base(buf: [u8], base: u64) -> Reader from { buf } {
+    Reader { inner: port_bytes.Reader.new(buf), base }
+}
+
+pub fn Reader.pos(r: Reader) -> u64 {
+    r.inner.pos()
+}
+
+/// Absolute offset of the cursor within the enclosing file (saturates at `u64.MAX`).
+pub fn Reader.abs_pos(r: Reader) -> u64 {
+    let p = r.inner.pos()
+    if r.base > std.u64.MAX - p {
+        std.u64.MAX
+    } else {
+        r.base + p
+    }
+}
+
+pub fn Reader.len(r: Reader) -> u64 {
+    r.inner.len()
+}
+
+pub fn Reader.remaining(r: Reader) -> u64 {
+    r.inner.remaining()
+}
+
+pub fn Reader.is_empty(r: Reader) -> bool {
+    r.inner.is_empty()
+}
+
+pub fn Reader.rest(r: Reader) -> [u8] from { r } {
+    r.inner.rest()
+}
+
+/// Verify that at least `count` items of at least `min_item_bytes` bytes each fit in
+/// `r.remaining()`, preventing unbounded `Vec.with_capacity` allocations on malformed input.
+pub fn Reader.ensure_items(r: Reader, count: u64, min_item_bytes: u64) fails { wwise_format.WwiseFormatError } {
+    if min_item_bytes == 0 || count == 0 {
+        return
+    }
+    let avail = r.inner.remaining()
+    if count > avail / min_item_bytes {
+        let needed = if count > std.u64.MAX / min_item_bytes {
+            std.u64.MAX
+        } else {
+            count * min_item_bytes
+        }
+        fail .UnexpectedEof { offset: r.abs_pos(), needed, available: avail }
+    }
+}
+
+pub fn Reader.bytes(mut r: Reader, n: u64) -> [u8] from { r } fails { wwise_format.WwiseFormatError } {
+    let avail = r.inner.remaining()
+    if n > avail {
+        fail .UnexpectedEof { offset: r.abs_pos(), needed: n, available: avail }
+    }
+    let off = r.abs_pos()
+    try {
+        r.inner.take(n)?
+    } catch {
+        _ => fail .UnexpectedEof { offset: off, needed: n, available: avail }
+    }
+}
+
+/// Copy the next `n` bytes into an owned `Vec<u8>` and advance `r`.
+pub fn Reader.bytes_vec(mut r: Reader, n: u64) -> Vec<u8> fails { wwise_format.WwiseFormatError } {
+    let slice = r.bytes(n)?
+    let out: Vec<u8> = Vec.with_capacity(n)
+    out.push_bytes(slice)
+    out
+}
+
+pub fn Reader.skip(mut r: Reader, n: u64) fails { wwise_format.WwiseFormatError } {
+    let off = r.abs_pos()
+    let avail = r.inner.remaining()
+    try {
+        r.inner.skip(n)?
+    } catch {
+        e => fail wwise_format.map_bytes_error(e, off, n, avail)
+    }
+}
+
+/// Sub-reader over the next `n` bytes (advances this reader past them).
+/// Finish using the returned sub-reader before calling further methods on `r`.
+pub fn Reader.sub(mut r: Reader, n: u64) -> Reader from { r } fails { wwise_format.WwiseFormatError } {
+    let base = r.abs_pos()
+    let slice = r.bytes(n)?
+    Reader.with_base(slice, base)
+}
+
+pub fn Reader.u8(mut r: Reader) -> u8 fails { wwise_format.WwiseFormatError } {
+    let off = r.abs_pos()
+    let avail = r.inner.remaining()
+    try { r.inner.u8()? } catch { e => fail wwise_format.map_bytes_error(e, off, 1, avail) }
+}
+
+pub fn Reader.i8(mut r: Reader) -> i8 fails { wwise_format.WwiseFormatError } {
+    let off = r.abs_pos()
+    let avail = r.inner.remaining()
+    try { r.inner.i8()? } catch { e => fail wwise_format.map_bytes_error(e, off, 1, avail) }
+}
+
+pub fn Reader.u16(mut r: Reader) -> u16 fails { wwise_format.WwiseFormatError } {
+    let off = r.abs_pos()
+    let avail = r.inner.remaining()
+    try { r.inner.u16_le()? } catch { e => fail wwise_format.map_bytes_error(e, off, 2, avail) }
+}
+
+pub fn Reader.i16(mut r: Reader) -> i16 fails { wwise_format.WwiseFormatError } {
+    let off = r.abs_pos()
+    let avail = r.inner.remaining()
+    try { r.inner.i16_le()? } catch { e => fail wwise_format.map_bytes_error(e, off, 2, avail) }
+}
+
+pub fn Reader.u32(mut r: Reader) -> u32 fails { wwise_format.WwiseFormatError } {
+    let off = r.abs_pos()
+    let avail = r.inner.remaining()
+    try { r.inner.u32_le()? } catch { e => fail wwise_format.map_bytes_error(e, off, 4, avail) }
+}
+
+pub fn Reader.i32(mut r: Reader) -> i32 fails { wwise_format.WwiseFormatError } {
+    let off = r.abs_pos()
+    let avail = r.inner.remaining()
+    try { r.inner.i32_le()? } catch { e => fail wwise_format.map_bytes_error(e, off, 4, avail) }
+}
+
+pub fn Reader.f32(mut r: Reader) -> f32 fails { wwise_format.WwiseFormatError } {
+    let off = r.abs_pos()
+    let avail = r.inner.remaining()
+    try { r.inner.f32_le()? } catch { e => fail wwise_format.map_bytes_error(e, off, 4, avail) }
+}
+
+pub fn Reader.f64(mut r: Reader) -> f64 fails { wwise_format.WwiseFormatError } {
+    let off = r.abs_pos()
+    let avail = r.inner.remaining()
+    try { r.inner.f64_le()? } catch { e => fail wwise_format.map_bytes_error(e, off, 8, avail) }
+}
+
+pub fn Reader.fourcc(mut r: Reader) -> port_bytes.FourCc fails { wwise_format.WwiseFormatError } {
+    let off = r.abs_pos()
+    let avail = r.inner.remaining()
+    try { r.inner.fourcc()? } catch { e => fail wwise_format.map_bytes_error(e, off, 4, avail) }
+}
+
+pub fn Reader.peek_u32(r: Reader) -> u32 fails { wwise_format.WwiseFormatError } {
+    let off = r.abs_pos()
+    let avail = r.inner.remaining()
+    try { r.inner.peek_u32_le()? } catch { e => fail wwise_format.map_bytes_error(e, off, 4, avail) }
+}
+
+/// Read `count` little-endian `u32` values after checking bounds.
+pub fn Reader.u32_vec(mut r: Reader, count: u64) -> Vec<u32> fails { wwise_format.WwiseFormatError } {
+    r.ensure_items(count, 4)?
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        out.push(r.u32()?)
+    }
+    out
+}
+
+/// Wwise 7-bit variable-length integer, most-significant group first
+/// (used in SoundBank v123+ `AK::ReadVariableSizeInt`).
+pub fn Reader.var(mut r: Reader) -> u32 fails { wwise_format.WwiseFormatError } {
+    let cur = r.u8()?
+    let value = (cur & 0x7Fu8).to_u32()
+    let n: u64 = 0
+    while (cur & 0x80u8) != 0u8 {
+        if n >= 4 {
+            fail .VarIntTooLong { offset: r.abs_pos() }
+        }
+        cur = r.u8()?
+        value = (value << 7u32) | (cur & 0x7Fu8).to_u32()
+        n += 1
+    }
+    value
+}
+
+/// NUL-terminated UTF-8 (lossy) string (bank v137+ `AK::ReadBankStringUtf8`).
+pub fn Reader.stz(mut r: Reader) -> str fails { wwise_format.WwiseFormatError } {
+    let off = r.abs_pos()
+    let avail = r.inner.remaining()
+    try {
+        r.inner.cstr_lossy()?
+    } catch {
+        port_bytes.BytesError.UnexpectedEof | port_bytes.BytesError.OutOfBounds => fail .UnterminatedString { offset: off }
+        e => fail wwise_format.map_bytes_error(e, off, 1, avail)
+    }
+}
+
+/// Fixed-length UTF-8 (lossy) string of `n` bytes.
+pub fn Reader.string(mut r: Reader, n: u64) -> str fails { wwise_format.WwiseFormatError } {
+    let raw = r.bytes(n)?
+    std.text.from_utf8_lossy(raw)
+}

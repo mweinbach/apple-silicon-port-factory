@@ -1,0 +1,88 @@
+namespace wwise_format.data
+
+/// Metadata for a virtual audio asset path.
+@derive(Eq, Show)
+pub struct AudioFile {
+    pub path: str
+    pub size: u32
+}
+
+/// Default SoundBank virtual-path resolver (appends `.bnk` if absent).
+pub fn default_bank_vpath(spec: str) -> str {
+    let v = spec.clone()
+    if !v.ends_with(".bnk") {
+        v.push(".bnk")
+    }
+    v
+}
+
+/// Default streamed media virtual-path resolver (`<source_id>.wem`).
+pub fn default_media_vpath(source_id: u32) -> str {
+    "${source_id}.wem"
+}
+
+/// Default candidate virtual paths for an external source name.
+pub fn default_external_candidates(norm: str) -> Vec<str> {
+    [norm.clone()]
+}
+
+/// Pluggable, game-agnostic audio asset provider for streamed `.wem` media,
+/// SoundBanks (`.bnk`), and external sources.
+///
+/// Implement this trait per engine or archive format so downstream Wwise decoders
+/// and runtimes never depend directly on a specific game's virtual filesystem.
+/// (`wwise_format` keeps `caps: []`; filesystem-backed adapters live in a caller
+/// package with `.Fs` capability.)
+pub trait AudioDataSource {
+    /// Read the bytes of a virtual or relative audio asset path.
+    fn read(src: Self, vpath: str) -> Vec<u8> fails { wwise_format.WwiseFormatError };
+
+    /// Resolve a bank spec (short name or relative path) to a virtual path.
+    fn bank_vpath(src: Self, spec: str) -> str {
+        default_bank_vpath(spec)
+    }
+
+    /// Resolve a streamed Wwise `source_id` to a virtual path.
+    fn media_vpath(src: Self, source_id: u32) -> str {
+        default_media_vpath(source_id)
+    }
+
+    /// Candidate virtual paths for an external source name (slash-normalized with `.wem`).
+    fn external_candidates(src: Self, norm: str) -> Vec<str> {
+        default_external_candidates(norm)
+    }
+}
+
+/// Pure in-memory `AudioDataSource` backed by a `Map<str, Vec<u8>>`.
+pub struct MemoryAudioSource {
+    priv files: Map<str, Vec<u8>>
+}
+
+pub fn MemoryAudioSource.new() -> MemoryAudioSource {
+    MemoryAudioSource { files: Map.new() }
+}
+
+pub fn MemoryAudioSource.insert(mut src: MemoryAudioSource, move vpath: str, move data: Vec<u8>) {
+    src.files.insert(move vpath, move data)
+}
+
+pub fn MemoryAudioSource.len(src: MemoryAudioSource) -> u64 {
+    src.files.len()
+}
+
+pub fn MemoryAudioSource.is_empty(src: MemoryAudioSource) -> bool {
+    src.files.len() == 0
+}
+
+pub fn MemoryAudioSource.contains(src: MemoryAudioSource, vpath: str) -> bool {
+    src.files.contains(vpath)
+}
+
+impl AudioDataSource for MemoryAudioSource {
+    fn read(src: MemoryAudioSource, vpath: str) -> Vec<u8> fails { wwise_format.WwiseFormatError } {
+        match src.files.get_cloned(vpath) {
+            .Some(bytes) => bytes
+            .None => fail .DataSource { path: vpath.clone(), detail: "asset not found" }
+        }
+    }
+}

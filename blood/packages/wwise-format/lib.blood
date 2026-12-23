@@ -1,0 +1,77 @@
+namespace wwise_format
+
+/// 32-bit FNV-1 offset basis (`0x811c9dc5`).
+pub const FNV1_32_OFFSET_BASIS: u32 = 2166136261u32
+
+/// 32-bit FNV-1 prime (`0x01000193`).
+pub const FNV1_32_PRIME: u32 = 16777619u32
+
+/// Typed error returned by Wwise format parsers, writers, patchers, and data sources.
+@derive(Eq, Show)
+pub enum WwiseFormatError {
+    /// Input ended before the required byte count was available.
+    UnexpectedEof { offset: u64, needed: u64, available: u64 }
+    /// An arithmetic or container-size calculation overflowed its integer width.
+    Overflow { offset: u64, detail: str }
+    /// A Wwise 7-bit variable-length integer exceeded 5 encoded bytes.
+    VarIntTooLong { offset: u64 }
+    /// A NUL-terminated string had no terminating `0x00` byte before EOF.
+    UnterminatedString { offset: u64 }
+    /// Structural or magic-byte validation failed.
+    InvalidFormat { offset: u64, detail: str }
+    /// A SoundBank header carried an unsupported generator version.
+    UnsupportedVersion { offset: u64, version: u32, expected: u32 }
+    /// A valid header referenced a codec, sample format, or action type not supported here.
+    UnsupportedFormat { offset: u64, detail: str }
+    /// Recursive structure exceeded its nesting limit.
+    NestingTooDeep { offset: u64, limit: u64 }
+    /// A chunk or object left unconsumed trailing bytes.
+    TrailingData { offset: u64, remaining: u64, detail: str }
+    /// Post-patch SoundBank verification failed.
+    PatchVerificationFailed { detail: str }
+    /// An `AudioDataSource` lookup or read failed.
+    DataSource { path: str, detail: str }
+}
+
+/// Format an unsigned integer as lowercase fixed-width hexadecimal with `0x` prefix.
+pub fn format_hex(value: u64, width: u64) -> str {
+    let s: str = "0x"
+    std.text.push_hex_u64(mut s, value, width)
+    s
+}
+
+/// Wwise short-ID hash: 32-bit FNV-1 (multiply-then-XOR, NOT FNV-1a) over the
+/// ASCII-lowercased UTF-8 bytes (`AK::SoundEngine::GetIDFromString`).
+pub fn fnv1_32_lower(name: str) -> u32 {
+    let raw: [u8] = name
+    fnv1_32_lower_bytes(raw)
+}
+
+/// 32-bit FNV-1 (multiply-then-XOR, NOT FNV-1a) over ASCII-lowercased bytes.
+pub fn fnv1_32_lower_bytes(bytes: [u8]) -> u32 {
+    let h = FNV1_32_OFFSET_BASIS
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let lower = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        h = std.u32.wrapping_mul(h, FNV1_32_PRIME)
+        h ^= lower.to_u32()
+    }
+    h
+}
+
+/// Convert a `port_bytes.BytesError` into a `WwiseFormatError` with absolute offset context.
+pub fn map_bytes_error(
+    err: port_bytes.BytesError,
+    offset: u64,
+    needed: u64,
+    available: u64
+) -> WwiseFormatError {
+    match err {
+        .UnexpectedEof | .OutOfBounds => .UnexpectedEof { offset, needed, available }
+        .Overflow => .Overflow { offset, detail: "arithmetic overflow" }
+        .InvalidUtf8 => .InvalidFormat { offset, detail: "invalid UTF-8" }
+        .InvalidUtf16 => .InvalidFormat { offset, detail: "invalid UTF-16" }
+        .InvalidGuid => .InvalidFormat { offset, detail: "invalid GUID" }
+        .InvalidAlignment => .InvalidFormat { offset, detail: "invalid alignment" }
+    }
+}

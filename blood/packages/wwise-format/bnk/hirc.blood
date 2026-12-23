@@ -1,0 +1,1713 @@
+namespace wwise_format.bnk.hirc
+
+// ---------------------------------------------------------------------------------------------
+// Common pieces (SoundBank generator version 145, Wwise 2022.1)
+
+/// `AkPropBundle<AkPropValue, unsigned char>`: property id -> raw 32-bit union (`f32` or int/ID).
+pub struct Props {
+    pub entries: Vec<(u8, u32)>
+}
+
+pub fn Props.empty() -> Props {
+    Props { entries: [] }
+}
+
+pub fn Props.get_raw(props: Props, id: u8) -> Option<u32> {
+    for i in 0u64..props.entries.len() {
+        let entry = props.entries[i]
+        if entry.0 == id {
+            return .Some(entry.1)
+        }
+    }
+    .None
+}
+
+pub fn Props.get_f32(props: Props, id: u8) -> Option<f32> {
+    match props.get_raw(id) {
+        .Some(bits) => .Some(std.f32.from_bits(bits))
+        .None => .None
+    }
+}
+
+/// `AkPropBundle<RANGED_MODIFIERS<AkPropValue>>`: property id -> `(min, max)` raw unions.
+pub struct RangedProps {
+    pub entries: Vec<(u8, u32, u32)>
+}
+
+pub fn RangedProps.empty() -> RangedProps {
+    RangedProps { entries: [] }
+}
+
+priv fn read_props(mut r: wwise_format.reader.Reader) -> Props fails { wwise_format.WwiseFormatError } {
+    let n = r.u8()?.to_u64()
+    r.ensure_items(n, 5)?
+    let ids = r.bytes_vec(n)?
+    let entries: Vec<(u8, u32)> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        entries.push((ids[i], r.u32()?))
+    }
+    Props { entries }
+}
+
+priv fn read_ranged_props(mut r: wwise_format.reader.Reader) -> RangedProps fails { wwise_format.WwiseFormatError } {
+    let n = r.u8()?.to_u64()
+    r.ensure_items(n, 9)?
+    let ids = r.bytes_vec(n)?
+    let entries: Vec<(u8, u32, u32)> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        entries.push((ids[i], r.u32()?, r.u32()?))
+    }
+    RangedProps { entries }
+}
+
+/// One curve point (`AkRTPCGraphPoint`).
+@derive(Copy)
+pub struct GraphPoint {
+    pub from: f32
+    pub to: f32
+    /// `AkCurveInterpolation`: 0 Log3, 1 Sine, 2 Log1, 3 InvSCurve, 4 Linear,
+    /// 5 SCurve, 6 Exp1, 7 SineRecip, 8 Exp3, 9 Constant.
+    pub interp: u32
+}
+
+/// Read `n` consecutive `GraphPoint` records (12 bytes each).
+pub fn read_graph(mut r: wwise_format.reader.Reader, n: u64) -> Vec<GraphPoint> fails { wwise_format.WwiseFormatError } {
+    r.ensure_items(n, 12)?
+    let out: Vec<GraphPoint> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let from_val = r.f32()?
+        let to_val = r.f32()?
+        let interp = r.u32()?
+        out.push(GraphPoint { from: from_val, to: to_val, interp })
+    }
+    out
+}
+
+/// One RTPC curve (`AK::RTPC::ReadRtpcCurves`).
+pub struct Rtpc {
+    pub rtpc_id: u32
+    /// `AkRtpcType`: 0 GameParameter, 1 MIDIParameter, 2 Modulator.
+    pub rtpc_type: u8
+    /// `AkRtpcAccum`: 0 None, 1 Exclusive, 2 Additive, 3 Multiply, 4 Boolean, 5 Maximum, 6 Filter.
+    pub accum: u8
+    /// `AkRTPC_ParameterID` (target property).
+    pub param_id: u32
+    pub curve_id: u32
+    /// `AkCurveScaling`: 0 None, 2 dB, 3 Log, 4 dBToLin.
+    pub scaling: u8
+    pub points: Vec<GraphPoint>
+}
+
+priv fn read_rtpcs(mut r: wwise_format.reader.Reader) -> Vec<Rtpc> fails { wwise_format.WwiseFormatError } {
+    let n = r.u16()?.to_u64()
+    r.ensure_items(n, 14)?
+    let out: Vec<Rtpc> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let rtpc_id = r.u32()?
+        let rtpc_type = r.u8()?
+        let accum = r.u8()?
+        let param_id = r.var()?
+        let curve_id = r.u32()?
+        let scaling = r.u8()?
+        let size = r.u16()?.to_u64()
+        let points = read_graph(mut r, size)?
+        out.push(Rtpc { rtpc_id, rtpc_type, accum, param_id, curve_id, scaling, points })
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub struct StateProp {
+    pub property_id: u32
+    pub accum: u8
+    pub in_db: u8
+}
+
+pub struct StateGroupChunk {
+    pub group_id: u32
+    /// `AkSyncType`.
+    pub sync_type: u8
+    /// `(state_id, CAkState_object_id)`
+    pub states: Vec<(u32, u32)>
+}
+
+pub struct StateChunk {
+    pub props: Vec<StateProp>
+    pub groups: Vec<StateGroupChunk>
+}
+
+pub fn StateChunk.empty() -> StateChunk {
+    StateChunk { props: [], groups: [] }
+}
+
+/// `CAkStateAware::ReadStateChunk` (v127..v145 layout).
+priv fn read_state_chunk(mut r: wwise_format.reader.Reader) -> StateChunk fails { wwise_format.WwiseFormatError } {
+    let np = r.var()?.to_u64()
+    r.ensure_items(np, 3)?
+    let props: Vec<StateProp> = Vec.with_capacity(np)
+    for _ in 0u64..np {
+        let property_id = r.var()?
+        let accum = r.u8()?
+        let in_db = r.u8()?
+        props.push(StateProp { property_id, accum, in_db })
+    }
+    let ng = r.var()?.to_u64()
+    r.ensure_items(ng, 6)?
+    let groups: Vec<StateGroupChunk> = Vec.with_capacity(ng)
+    for _ in 0u64..ng {
+        let group_id = r.u32()?
+        let sync_type = r.u8()?
+        let ns = r.var()?.to_u64()
+        r.ensure_items(ns, 8)?
+        let states: Vec<(u32, u32)> = Vec.with_capacity(ns)
+        for _ in 0u64..ns {
+            states.push((r.u32()?, r.u32()?))
+        }
+        groups.push(StateGroupChunk { group_id, sync_type, states })
+    }
+    StateChunk { props, groups }
+}
+
+@derive(Copy, Eq)
+pub struct FxSlot {
+    pub index: u8
+    pub fx_id: u32
+    pub is_shareset: bool
+    pub is_rendered: bool
+}
+
+pub struct FxChain {
+    pub override_parent: bool
+    pub bypass_bits: u8
+    /// Absolute byte offset of `bypass_bits` in the bank (present only when there are slots).
+    pub bypass_pos: Option<u64>
+    pub slots: Vec<FxSlot>
+}
+
+pub fn FxChain.empty() -> FxChain {
+    FxChain { override_parent: false, bypass_bits: 0u8, bypass_pos: .None, slots: [] }
+}
+
+priv fn read_fx_slots(mut r: wwise_format.reader.Reader, with_override: bool) -> FxChain fails { wwise_format.WwiseFormatError } {
+    let override_parent = if with_override { r.u8()? != 0u8 } else { false }
+    let n = r.u8()?.to_u64()
+    let bypass_pos: Option<u64> = .None
+    let bypass_bits: u8 = 0u8
+    let slots: Vec<FxSlot> = []
+    if n > 0 {
+        bypass_pos = .Some(r.abs_pos())
+        bypass_bits = r.u8()?
+        r.ensure_items(n, 7)?
+        slots = Vec.with_capacity(n)
+        for _ in 0u64..n {
+            let index = r.u8()?
+            let fx_id = r.u32()?
+            let is_shareset = r.u8()? != 0u8
+            let is_rendered = r.u8()? != 0u8
+            slots.push(FxSlot { index, fx_id, is_shareset, is_rendered })
+        }
+    }
+    FxChain { override_parent, bypass_bits, bypass_pos, slots }
+}
+
+pub struct MetadataFx {
+    pub override_parent: bool
+    /// `(slot_index, fx_id, is_shareset)`
+    pub slots: Vec<(u8, u32, bool)>
+}
+
+@derive(Copy)
+pub struct PathVertex {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub duration_ms: i32
+}
+
+pub struct Automation {
+    pub path_mode: u8
+    pub transition_time: i32
+    pub vertices: Vec<PathVertex>
+    /// `(vertices_offset, vertex_count)`
+    pub playlist: Vec<(u32, u32)>
+    /// `(x, y, z)` random ranges per playlist item
+    pub ranges: Vec<(f32, f32, f32)>
+}
+
+/// `CAkParameterNodeBase::SetPositioningParams` (v130+).
+pub struct Positioning {
+    pub bits: u8
+    pub bits_3d: u8
+    pub automation: Option<Automation>
+    /// Absolute byte range `(start, end)` of the positioning block in the bank file.
+    pub span: (u64, u64)
+}
+
+pub fn Positioning.override_parent(p: Positioning) -> bool {
+    (p.bits & 1u8) != 0u8
+}
+
+pub fn Positioning.has_listener_relative_routing(p: Positioning) -> bool {
+    (p.bits & 2u8) != 0u8
+}
+
+/// `AkSpeakerPanningType` (0 DirectSpeakerAssignment, 1 BalanceFadeHeight, 2 SteeringPanner).
+pub fn Positioning.panner_type(p: Positioning) -> u8 {
+    (p.bits >> 2u8) & 3u8
+}
+
+/// `Ak3DPositionType` (0 Emitter, 1 EmitterWithAutomation, 2 ListenerWithAutomation).
+pub fn Positioning.position_type_3d(p: Positioning) -> u8 {
+    (p.bits >> 5u8) & 3u8
+}
+
+/// `Ak3DSpatializationMode` (0 None, 1 PositionOnly, 2 PositionAndOrientation).
+pub fn Positioning.spatialization_mode(p: Positioning) -> u8 {
+    p.bits_3d & 3u8
+}
+
+pub fn Positioning.enable_attenuation(p: Positioning) -> bool {
+    (p.bits_3d & 0x08u8) != 0u8
+}
+
+pub fn Positioning.enable_diffraction(p: Positioning) -> bool {
+    (p.bits_3d & 0x80u8) != 0u8
+}
+
+priv fn read_positioning(mut r: wwise_format.reader.Reader) -> Positioning fails { wwise_format.WwiseFormatError } {
+    let start = r.abs_pos()
+    let bits = r.u8()?
+    let bits_3d: u8 = 0u8
+    let automation: Option<Automation> = .None
+    let has_positioning = (bits & 1u8) != 0u8
+    let has_3d = has_positioning && ((bits >> 1u8) & 1u8) != 0u8
+    if has_positioning && has_3d {
+        bits_3d = r.u8()?
+        let e3d = (bits >> 5u8) & 3u8
+        if e3d != 0u8 {
+            let path_mode = r.u8()?
+            let transition_time = r.i32()?
+            let nv = r.u32()?.to_u64()
+            r.ensure_items(nv, 16)?
+            let vertices: Vec<PathVertex> = Vec.with_capacity(nv)
+            for _ in 0u64..nv {
+                let x = r.f32()?
+                let y = r.f32()?
+                let z = r.f32()?
+                let duration_ms = r.i32()?
+                vertices.push(PathVertex { x, y, z, duration_ms })
+            }
+            let np = r.u32()?.to_u64()
+            r.ensure_items(np, 20)?
+            let playlist: Vec<(u32, u32)> = Vec.with_capacity(np)
+            for _ in 0u64..np {
+                playlist.push((r.u32()?, r.u32()?))
+            }
+            let ranges: Vec<(f32, f32, f32)> = Vec.with_capacity(np)
+            for _ in 0u64..np {
+                ranges.push((r.f32()?, r.f32()?, r.f32()?))
+            }
+            automation = .Some(Automation { path_mode, transition_time, vertices, playlist, ranges })
+        }
+    }
+    Positioning { bits, bits_3d, automation, span: (start, r.abs_pos()) }
+}
+
+@derive(Copy, Eq)
+pub struct AuxParams {
+    pub bits: u8
+    pub aux_ids: Option<[u32; 4]>
+    pub reflections_aux_bus: u32
+    /// Absolute byte range `(start, end)` of the aux block in the bank file.
+    pub span: (u64, u64)
+}
+
+/// `CAkParameterNodeBase::SetAuxParams` (v136+).
+priv fn read_aux(mut r: wwise_format.reader.Reader) -> AuxParams fails { wwise_format.WwiseFormatError } {
+    let start = r.abs_pos()
+    let bits = r.u8()?
+    let aux_ids: Option<[u32; 4]> = if ((bits >> 3u8) & 1u8) != 0u8 {
+        let a0 = r.u32()?
+        let a1 = r.u32()?
+        let a2 = r.u32()?
+        let a3 = r.u32()?
+        .Some([a0, a1, a2, a3])
+    } else {
+        .None
+    }
+    let reflections_aux_bus = r.u32()?
+    AuxParams { bits, aux_ids, reflections_aux_bus, span: (start, r.abs_pos()) }
+}
+
+@derive(Copy, Eq)
+pub struct AdvSettings {
+    /// bit0 bKillNewest, bit1 bUseVirtualBehavior, bit3 bIgnoreParentMaxNumInst,
+    /// bit4 bIsVVoicesOptOverrideParent
+    pub bits: u8
+    /// `AkVirtualQueueBehavior` (0 FromBeginning, 1 FromElapsedTime, 2 Resume)
+    pub virtual_queue_behavior: u8
+    pub max_num_instance: u16
+    /// `AkBelowThresholdBehavior` (0 ContinueToPlay, 1 KillVoice, 2 SetAsVirtualVoice,
+    /// 3 KillIfOneShotElseVirtual)
+    pub below_threshold_behavior: u8
+    /// bit0 bOverrideHdrEnvelope, bit1 bOverrideAnalysis, bit2 bNormalizeLoudness, bit3 bEnableEnvelope
+    pub hdr_bits: u8
+}
+
+/// `CAkParameterNodeBase::SetNodeBaseParams` for `CAkParameterNode`-derived objects.
+pub struct NodeBase {
+    pub fx: FxChain
+    pub metadata: MetadataFx
+    pub override_attachment_params: u8
+    pub override_bus_id: u32
+    pub direct_parent_id: u32
+    /// bit0 bPriorityOverrideParent, bit1 bPriorityApplyDistFactor, bits2-5 MIDI flags
+    pub priority_bits: u8
+    pub props: Props
+    pub ranged: RangedProps
+    pub positioning: Positioning
+    pub aux: AuxParams
+    pub adv: AdvSettings
+    pub states: StateChunk
+    pub rtpcs: Vec<Rtpc>
+}
+
+priv fn read_node_base(mut r: wwise_format.reader.Reader) -> NodeBase fails { wwise_format.WwiseFormatError } {
+    let fx = read_fx_slots(mut r, true)?
+    let meta_override = r.u8()? != 0u8
+    let nm = r.u8()?.to_u64()
+    r.ensure_items(nm, 6)?
+    let meta_slots: Vec<(u8, u32, bool)> = Vec.with_capacity(nm)
+    for _ in 0u64..nm {
+        let idx = r.u8()?
+        let fx_id = r.u32()?
+        let is_ss = r.u8()? != 0u8
+        meta_slots.push((idx, fx_id, is_ss))
+    }
+    let metadata = MetadataFx { override_parent: meta_override, slots: meta_slots }
+    let override_attachment_params = r.u8()?
+    let override_bus_id = r.u32()?
+    let direct_parent_id = r.u32()?
+    let priority_bits = r.u8()?
+    let props = read_props(mut r)?
+    let ranged = read_ranged_props(mut r)?
+    let positioning = read_positioning(mut r)?
+    let aux = read_aux(mut r)?
+    let adv_bits = r.u8()?
+    let virtual_queue_behavior = r.u8()?
+    let max_num_instance = r.u16()?
+    let below_threshold_behavior = r.u8()?
+    let hdr_bits = r.u8()?
+    let adv = AdvSettings {
+        bits: adv_bits
+        virtual_queue_behavior
+        max_num_instance
+        below_threshold_behavior
+        hdr_bits
+    }
+    let states = read_state_chunk(mut r)?
+    let rtpcs = read_rtpcs(mut r)?
+    NodeBase {
+        fx
+        metadata
+        override_attachment_params
+        override_bus_id
+        direct_parent_id
+        priority_bits
+        props
+        ranged
+        positioning
+        aux
+        adv
+        states
+        rtpcs
+    }
+}
+
+priv fn read_children(mut r: wwise_format.reader.Reader) -> Vec<u32> fails { wwise_format.WwiseFormatError } {
+    let n = r.u32()?.to_u64()
+    r.u32_vec(n)?
+}
+
+/// `CAkBankMgr::LoadSource` (v113..v150): `AkBankSourceData`.
+pub struct Source {
+    /// Codec/plugin id: low 4 bits plugin type (1 codec, 2 source plugin), bits 4-15 company,
+    /// high 16 bits id. `0x00040001` = Vorbis.
+    pub plugin_id: u32
+    /// `AKBKSourceType`: 0 Data (in-bank/loaded media), 1 PrefetchStreaming, 2 Streaming.
+    pub stream_type: u8
+    pub source_id: u32
+    pub in_memory_media_size: u32
+    /// bit0 bIsLanguageSpecific, bit1 bPrefetch, bit3 bNonCachable, bit7 bHasSource
+    pub source_bits: u8
+    /// Source-plugin parameter block (only for plugin type 2).
+    pub plugin_params: Option<Vec<u8>>
+}
+
+pub fn Source.is_language_specific(src: Source) -> bool {
+    (src.source_bits & 1u8) != 0u8
+}
+
+pub fn Source.plugin_type(src: Source) -> u32 {
+    src.plugin_id & 0xFu32
+}
+
+priv fn read_plugin_params(mut r: wwise_format.reader.Reader, plugin_id: u32) -> Option<Vec<u8>> fails { wwise_format.WwiseFormatError } {
+    if plugin_id == 0u32 || plugin_id == 0xFFFF_FFFFu32 {
+        return .None
+    }
+    let size = r.u32()?.to_u64()
+    .Some(r.bytes_vec(size)?)
+}
+
+priv fn read_source(mut r: wwise_format.reader.Reader) -> Source fails { wwise_format.WwiseFormatError } {
+    let plugin_id = r.u32()?
+    let stream_type = r.u8()?
+    let source_id = r.u32()?
+    let in_memory_media_size = r.u32()?
+    let source_bits = r.u8()?
+    let plugin_params: Option<Vec<u8>> = if (plugin_id & 0xFu32) == 2u32 {
+        read_plugin_params(mut r, plugin_id)?
+    } else {
+        .None
+    }
+    Source { plugin_id, stream_type, source_id, in_memory_media_size, source_bits, plugin_params }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Object types
+
+pub struct State {
+    /// `(AkRTPC_ParameterID, value)`
+    pub props: Vec<(u16, f32)>
+}
+
+pub struct Sound {
+    pub source: Source
+    pub node: NodeBase
+}
+
+/// Action type high byte (`ulActionType & 0xFF00`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ActionKind {
+    Stop
+    Pause
+    Resume
+    Play
+    PlayAndContinue
+    Mute
+    SetAkProp
+    UseState
+    SetState
+    SetGameParameter
+    Event
+    SetSwitch
+    BypassFx
+    Break
+    Trigger
+    Seek
+    Release
+    PlayEvent
+    ResetPlaylist
+    SetFx
+    Unknown
+}
+
+pub fn ActionKind.from_type(t: u16) -> ActionKind {
+    let hi = t & 0xFF00u16
+    match hi {
+        0x0100u16 => .Stop
+        0x0200u16 => .Pause
+        0x0300u16 => .Resume
+        0x0400u16 => .Play
+        0x0500u16 => .PlayAndContinue
+        0x0600u16 | 0x0700u16 => .Mute
+        0x2000u16 | 0x3000u16 => .SetAkProp
+        0x1000u16 | 0x1100u16 => .UseState
+        0x1200u16 => .SetState
+        0x1300u16 | 0x1400u16 => .SetGameParameter
+        0x1500u16 | 0x1600u16 | 0x1700u16 => .Event
+        0x1900u16 => .SetSwitch
+        0x1A00u16 | 0x1B00u16 => .BypassFx
+        0x1C00u16 => .Break
+        0x1D00u16 => .Trigger
+        0x1E00u16 => .Seek
+        0x1F00u16 => .Release
+        0x2100u16 => .PlayEvent
+        0x2200u16 => .ResetPlaylist
+        0x3100u16 | 0x3200u16 => .SetFx
+        v if v >= 0x0800u16 && v <= 0x0F00u16 => .SetAkProp
+        v if v >= 0x3300u16 && v <= 0x3700u16 => .BypassFx
+        _ => .Unknown
+    }
+}
+
+@derive(Copy)
+pub struct ValueModifier {
+    /// `AkValueMeaning`: 0 Default, 1 Independent (absolute), 2 Offset (relative).
+    pub meaning: u8
+    pub base: f32
+    pub min: f32
+    pub max: f32
+}
+
+pub enum ActionParams {
+    /// Stop/Pause/Resume/ResetPlaylist (`CAkActionActive`).
+    Active { fade_curve: u8, specific: Option<u8>, exceptions: Vec<(u32, bool)> }
+    Play { fade_curve: u8, bank_id: u32, bank_type: u32 }
+    /// Mute / SetAkProp (`CAkActionSetValue` + `CAkActionSetAkProp`).
+    SetValue { fade_curve: u8, value: Option<ValueModifier>, exceptions: Vec<(u32, bool)> }
+    SetGameParameter { fade_curve: u8, bypass_transition: bool, value: ValueModifier, exceptions: Vec<(u32, bool)> }
+    SetState { group_id: u32, state_id: u32 }
+    SetSwitch { group_id: u32, switch_id: u32 }
+    BypassFx { bypass: bool, target_mask: u8, exceptions: Vec<(u32, bool)> }
+    Seek { relative_to_duration: bool, value: (f32, f32, f32), snap_to_marker: bool, exceptions: Vec<(u32, bool)> }
+    None
+}
+
+pub struct Action {
+    pub action_type: u16
+    pub kind: ActionKind
+    /// Target element (or event / state value depending on type).
+    pub target_id: u32
+    pub target_is_bus: bool
+    pub props: Props
+    pub ranged: RangedProps
+    pub params: ActionParams
+}
+
+pub struct Event {
+    pub actions: Vec<u32>
+}
+
+pub struct RanSeqCntr {
+    pub node: NodeBase
+    pub loop_count: u16
+    pub loop_mod_min: u16
+    pub loop_mod_max: u16
+    pub transition_time: f32
+    pub transition_time_mod_min: f32
+    pub transition_time_mod_max: f32
+    pub avoid_repeat_count: u16
+    /// `AkTransitionMode`: 0 Disabled, 1 CrossFadeAmp, 2 CrossFadePower, 3 Delay,
+    /// 4 SampleAccurate, 5 TriggerRate
+    pub transition_mode: u8
+    /// `AkRandomMode`: 0 Normal, 1 Shuffle
+    pub random_mode: u8
+    /// `AkContainerMode`: 0 Random, 1 Sequence
+    pub mode: u8
+    /// bit0 IsUsingWeight, bit1 ResetPlayListAtEachPlay, bit2 IsRestartBackward,
+    /// bit3 IsContinuous, bit4 IsGlobal
+    pub bits: u8
+    pub children: Vec<u32>
+    /// `(child_id, weight)`
+    pub playlist: Vec<(u32, i32)>
+}
+
+@derive(Copy, Eq)
+pub struct SwitchNodeParams {
+    pub node_id: u32
+    pub bits: u8
+    pub on_switch_mode: u8
+    pub fade_out_ms: i32
+    pub fade_in_ms: i32
+}
+
+pub struct SwitchCntr {
+    pub node: NodeBase
+    /// `AkGroupType`: 0 Switch, 1 State
+    pub group_type: u8
+    pub group_id: u32
+    pub default_switch: u32
+    pub continuous_validation: bool
+    pub children: Vec<u32>
+    pub switches: Vec<(u32, Vec<u32>)>
+    pub params: Vec<SwitchNodeParams>
+}
+
+pub struct ActorMixer {
+    pub node: NodeBase
+    pub children: Vec<u32>
+}
+
+@derive(Copy)
+pub struct DuckInfo {
+    pub bus_id: u32
+    pub duck_volume: f32
+    pub fade_out_ms: i32
+    pub fade_in_ms: i32
+    pub fade_curve: u8
+    pub target_prop: u8
+}
+
+/// `CAkBus` / `CAkAuxBus`.
+pub struct Bus {
+    pub override_bus_id: u32
+    pub device_shareset_id: Option<u32>
+    pub props: Props
+    pub positioning: Positioning
+    pub aux: AuxParams
+    /// bit0 KillNewest, bit1 UseVirtualBehavior, bit2 IsMaxNumInstIgnoreParent, bit3 IsBackgroundMusic
+    pub bits: u8
+    pub max_num_instance: u16
+    /// bits 0-7 channels, 8-11 `AkChannelConfigType`, 12-31 mask
+    pub channel_config: u32
+    /// bit0 IsHdrBus, bit1 HdrReleaseModeExponential
+    pub hdr_bits: u8
+    pub recovery_time_ms: i32
+    pub max_duck_volume: f32
+    pub ducks: Vec<DuckInfo>
+    pub fx: FxChain
+    /// Mixer plugin slot (v90..v145 `fxID_0` / `bIsShareSet_0`).
+    pub mixer_fx_id: u32
+    pub mixer_is_shareset: bool
+    pub override_attachment_params: u8
+    pub metadata: Vec<(u8, u32, bool)>
+    pub rtpcs: Vec<Rtpc>
+    pub states: StateChunk
+}
+
+pub struct Layer {
+    pub layer_id: u32
+    pub rtpcs: Vec<Rtpc>
+    pub crossfade_rtpc_id: u32
+    pub crossfade_rtpc_type: u8
+    /// `(child_id, crossfade_curve)`
+    pub assocs: Vec<(u32, Vec<GraphPoint>)>
+}
+
+pub struct LayerCntr {
+    pub node: NodeBase
+    pub children: Vec<u32>
+    pub layers: Vec<Layer>
+    pub continuous_validation: bool
+}
+
+@derive(Copy)
+pub struct MeterInfo {
+    pub grid_period: f64
+    pub grid_offset: f64
+    pub tempo: f32
+    pub time_sig_num_beats: u8
+    pub time_sig_beat_value: u8
+    pub override_flag: u8
+}
+
+@derive(Copy, Eq)
+pub struct Stinger {
+    pub trigger_id: u32
+    pub segment_id: u32
+    pub sync_play_at: u32
+    pub cue_filter_hash: u32
+    pub dont_repeat_time: i32
+    pub num_segment_look_ahead: u32
+}
+
+/// `CAkMusicNode::SetMusicNodeParams`.
+pub struct MusicNode {
+    pub flags: u8
+    pub node: NodeBase
+    pub children: Vec<u32>
+    pub meter: MeterInfo
+    pub stingers: Vec<Stinger>
+}
+
+priv fn read_music_node(mut r: wwise_format.reader.Reader) -> MusicNode fails { wwise_format.WwiseFormatError } {
+    let flags = r.u8()?
+    let node = read_node_base(mut r)?
+    let children = read_children(mut r)?
+    let grid_period = r.f64()?
+    let grid_offset = r.f64()?
+    let tempo = r.f32()?
+    let time_sig_num_beats = r.u8()?
+    let time_sig_beat_value = r.u8()?
+    let override_flag = r.u8()?
+    let meter = MeterInfo {
+        grid_period
+        grid_offset
+        tempo
+        time_sig_num_beats
+        time_sig_beat_value
+        override_flag
+    }
+    let ns = r.u32()?.to_u64()
+    r.ensure_items(ns, 24)?
+    let stingers: Vec<Stinger> = Vec.with_capacity(ns)
+    for _ in 0u64..ns {
+        let trigger_id = r.u32()?
+        let segment_id = r.u32()?
+        let sync_play_at = r.u32()?
+        let cue_filter_hash = r.u32()?
+        let dont_repeat_time = r.i32()?
+        let num_segment_look_ahead = r.u32()?
+        stingers.push(Stinger {
+            trigger_id
+            segment_id
+            sync_play_at
+            cue_filter_hash
+            dont_repeat_time
+            num_segment_look_ahead
+        })
+    }
+    MusicNode { flags, node, children, meter, stingers }
+}
+
+pub struct MusicMarker {
+    pub id: u32
+    pub position_ms: f64
+    pub name: str
+}
+
+pub struct MusicSegment {
+    pub music: MusicNode
+    pub duration_ms: f64
+    pub markers: Vec<MusicMarker>
+}
+
+@derive(Copy)
+pub struct TrackSrcInfo {
+    pub track_id: u32
+    pub source_id: u32
+    pub event_id: u32
+    pub play_at: f64
+    pub begin_trim_offset: f64
+    pub end_trim_offset: f64
+    pub src_duration: f64
+}
+
+pub struct ClipAutomation {
+    pub clip_index: u32
+    /// `AkClipAutomationType`: 0 Volume, 1 LPF, 2 HPF, 3 FadeIn, 4 FadeOut
+    pub auto_type: u32
+    pub points: Vec<GraphPoint>
+}
+
+@derive(Copy, Eq)
+pub struct MusicFade {
+    pub transition_time: i32
+    pub fade_curve: u32
+    pub fade_offset: i32
+}
+
+priv fn read_fade(mut r: wwise_format.reader.Reader) -> MusicFade fails { wwise_format.WwiseFormatError } {
+    let transition_time = r.i32()?
+    let fade_curve = r.u32()?
+    let fade_offset = r.i32()?
+    MusicFade { transition_time, fade_curve, fade_offset }
+}
+
+pub struct TrackSwitch {
+    pub group_type: u8
+    pub group_id: u32
+    pub default_switch: u32
+    pub switch_assoc: Vec<u32>
+    pub src_fade: MusicFade
+    pub sync_type: u32
+    pub cue_filter_hash: u32
+    pub dest_fade: MusicFade
+}
+
+pub struct MusicTrack {
+    pub flags: u8
+    pub sources: Vec<Source>
+    pub playlist: Vec<TrackSrcInfo>
+    pub num_sub_track: u32
+    pub clip_automation: Vec<ClipAutomation>
+    pub node: NodeBase
+    /// `AkMusicTrackType`: 0 Normal, 1 Random, 2 Sequence, 3 Switch
+    pub track_type: u8
+    pub switch_info: Option<TrackSwitch>
+    pub look_ahead_time: i32
+}
+
+@derive(Copy, Eq)
+pub struct TransitionObject {
+    pub segment_id: u32
+    pub fade_in: MusicFade
+    pub fade_out: MusicFade
+    pub play_pre_entry: bool
+    pub play_post_exit: bool
+}
+
+pub struct TransitionRule {
+    pub src_ids: Vec<u32>
+    pub dst_ids: Vec<u32>
+    pub src_fade: MusicFade
+    pub src_sync_type: u32
+    pub src_cue_filter_hash: u32
+    pub play_post_exit: bool
+    pub dst_fade: MusicFade
+    pub dst_cue_filter_hash: u32
+    pub jump_to_id: u32
+    pub jump_to_type: u16
+    pub entry_type: u16
+    pub play_pre_entry: bool
+    pub dest_match_source_cue_name: bool
+    pub transition_object: Option<TransitionObject>
+}
+
+/// `CAkMusicTransAware::SetMusicTransNodeParams`.
+pub struct MusicTransNode {
+    pub music: MusicNode
+    pub rules: Vec<TransitionRule>
+}
+
+priv fn read_music_trans_node(mut r: wwise_format.reader.Reader) -> MusicTransNode fails { wwise_format.WwiseFormatError } {
+    let music = read_music_node(mut r)?
+    let nr = r.u32()?.to_u64()
+    r.ensure_items(nr, 56)?
+    let rules: Vec<TransitionRule> = Vec.with_capacity(nr)
+    for _ in 0u64..nr {
+        let ns = r.u32()?.to_u64()
+        let src_ids = r.u32_vec(ns)?
+        let nd = r.u32()?.to_u64()
+        let dst_ids = r.u32_vec(nd)?
+        let src_fade = read_fade(mut r)?
+        let src_sync_type = r.u32()?
+        let src_cue_filter_hash = r.u32()?
+        let play_post_exit = r.u8()? != 0u8
+        let dst_fade = read_fade(mut r)?
+        let dst_cue_filter_hash = r.u32()?
+        let jump_to_id = r.u32()?
+        let jump_to_type = r.u16()?
+        let entry_type = r.u16()?
+        let play_pre_entry = r.u8()? != 0u8
+        let dest_match_source_cue_name = r.u8()? != 0u8
+        let has_obj = r.u8()? != 0u8
+        let transition_object: Option<TransitionObject> = if has_obj {
+            let segment_id = r.u32()?
+            let fade_in = read_fade(mut r)?
+            let fade_out = read_fade(mut r)?
+            let obj_pre = r.u8()? != 0u8
+            let obj_post = r.u8()? != 0u8
+            .Some(TransitionObject {
+                segment_id
+                fade_in
+                fade_out
+                play_pre_entry: obj_pre
+                play_post_exit: obj_post
+            })
+        } else {
+            .None
+        }
+        rules.push(TransitionRule {
+            src_ids
+            dst_ids
+            src_fade
+            src_sync_type
+            src_cue_filter_hash
+            play_post_exit
+            dst_fade
+            dst_cue_filter_hash
+            jump_to_id
+            jump_to_type
+            entry_type
+            play_pre_entry
+            dest_match_source_cue_name
+            transition_object
+        })
+    }
+    MusicTransNode { music, rules }
+}
+
+/// One 12-byte `AkDecisionTree::Node`. For nodes above max depth `child_or_audio` holds
+/// `(children_index as u16) | ((children_count as u16) << 16)`; leaves hold an audio node id.
+@derive(Copy, Eq)
+pub struct DecisionNode {
+    pub key: u32
+    pub child_or_audio: u32
+    pub weight: u16
+    pub probability: u16
+}
+
+pub struct DecisionTree {
+    /// `(group_id, AkGroupType)` per depth level.
+    pub arguments: Vec<(u32, u8)>
+    /// `AkDecisionTree::Mode`: 0 BestMatch, 1 Weighted
+    pub mode: u8
+    pub nodes: Vec<DecisionNode>
+}
+
+priv fn read_decision_tree_args(mut r: wwise_format.reader.Reader) -> Vec<(u32, u8)> fails { wwise_format.WwiseFormatError } {
+    let depth = r.u32()?.to_u64()
+    r.ensure_items(depth, 5)?
+    let groups = r.u32_vec(depth)?
+    let types = r.bytes_vec(depth)?
+    let out: Vec<(u32, u8)> = Vec.with_capacity(depth)
+    for i in 0u64..depth {
+        out.push((groups[i], types[i]))
+    }
+    out
+}
+
+priv fn read_decision_tree(mut r: wwise_format.reader.Reader, move arguments: Vec<(u32, u8)>) -> DecisionTree fails { wwise_format.WwiseFormatError } {
+    let size = r.u32()?.to_u64()
+    let mode = r.u8()?
+    if size % 12 != 0 {
+        fail .InvalidFormat {
+            offset: r.abs_pos()
+            detail: "decision tree size $size not a multiple of 12"
+        }
+    }
+    let count = size / 12
+    r.ensure_items(count, 12)?
+    let nodes: Vec<DecisionNode> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let key = r.u32()?
+        let child_or_audio = r.u32()?
+        let weight = r.u16()?
+        let probability = r.u16()?
+        nodes.push(DecisionNode { key, child_or_audio, weight, probability })
+    }
+    DecisionTree { arguments, mode, nodes }
+}
+
+pub struct MusicSwitchCntr {
+    pub trans: MusicTransNode
+    pub continue_playback: bool
+    pub tree: DecisionTree
+}
+
+pub struct MusicPlaylistItem {
+    pub segment_id: u32
+    pub playlist_item_id: u32
+    /// `RSType`: 0 ContinuousSequence, 1 StepSequence, 2 ContinuousRandom, 3 StepRandom (`-1` leaf)
+    pub rs_type: u32
+    pub loop_count: i16
+    pub loop_min: i16
+    pub loop_max: i16
+    pub weight: u32
+    pub avoid_repeat_count: u16
+    pub is_using_weight: bool
+    pub is_shuffle: bool
+    pub children: Vec<MusicPlaylistItem>
+}
+
+const MAX_PLAYLIST_DEPTH: u64 = 64
+
+priv fn read_playlist(mut r: wwise_format.reader.Reader, count: u64, depth: u64) -> Vec<MusicPlaylistItem> fails { wwise_format.WwiseFormatError } {
+    if depth > MAX_PLAYLIST_DEPTH {
+        fail .NestingTooDeep { offset: r.abs_pos(), limit: MAX_PLAYLIST_DEPTH }
+    }
+    r.ensure_items(count, 30)?
+    let items: Vec<MusicPlaylistItem> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let segment_id = r.u32()?
+        let playlist_item_id = r.u32()?
+        let nchildren = r.u32()?.to_u64()
+        let rs_type = r.u32()?
+        let loop_count = r.i16()?
+        let loop_min = r.i16()?
+        let loop_max = r.i16()?
+        let weight = r.u32()?
+        let avoid_repeat_count = r.u16()?
+        let is_using_weight = r.u8()? != 0u8
+        let is_shuffle = r.u8()? != 0u8
+        let children = read_playlist(mut r, nchildren, depth + 1)?
+        items.push(MusicPlaylistItem {
+            segment_id
+            playlist_item_id
+            rs_type
+            loop_count
+            loop_min
+            loop_max
+            weight
+            avoid_repeat_count
+            is_using_weight
+            is_shuffle
+            children
+        })
+    }
+    items
+}
+
+pub struct MusicRanSeqCntr {
+    pub trans: MusicTransNode
+    pub num_playlist_items: u32
+    pub playlist: Vec<MusicPlaylistItem>
+}
+
+pub struct ConversionCurve {
+    pub scaling: u8
+    pub points: Vec<GraphPoint>
+}
+
+@derive(Copy)
+pub struct Cone {
+    pub inside_degrees: f32
+    pub outside_degrees: f32
+    pub outside_volume: f32
+    pub lo_pass: f32
+    pub hi_pass: f32
+}
+
+pub struct Attenuation {
+    pub height_spread_enabled: bool
+    pub cone: Option<Cone>
+    /// Index into `curves` per `AttenuationCurveType` (19 slots in v142..v154); `-1` = unused.
+    pub curve_to_use: [i8; 19]
+    pub curves: Vec<ConversionCurve>
+    pub rtpcs: Vec<Rtpc>
+}
+
+pub struct DialogueEvent {
+    pub probability: u8
+    pub tree: DecisionTree
+    pub props: Props
+    pub ranged: RangedProps
+}
+
+/// `CAkFxShareSet` / `CAkFxCustom` (`CAkFxBase::SetInitialValues`).
+pub struct FxBase {
+    pub plugin_id: u32
+    pub params: Option<Vec<u8>>
+    /// `(index, media_source_id)` — e.g. impulse responses for Convolution Reverb.
+    pub media: Vec<(u8, u32)>
+    pub rtpcs: Vec<Rtpc>
+    pub states: StateChunk
+    /// `(property_id, accum, value)`
+    pub property_values: Vec<(u32, u8, f32)>
+}
+
+priv fn read_fx_base(mut r: wwise_format.reader.Reader) -> FxBase fails { wwise_format.WwiseFormatError } {
+    let plugin_id = r.u32()?
+    let params = read_plugin_params(mut r, plugin_id)?
+    let nm = r.u8()?.to_u64()
+    r.ensure_items(nm, 5)?
+    let media: Vec<(u8, u32)> = Vec.with_capacity(nm)
+    for _ in 0u64..nm {
+        media.push((r.u8()?, r.u32()?))
+    }
+    let rtpcs = read_rtpcs(mut r)?
+    let states = read_state_chunk(mut r)?
+    let nv = r.u16()?.to_u64()
+    r.ensure_items(nv, 6)?
+    let property_values: Vec<(u32, u8, f32)> = Vec.with_capacity(nv)
+    for _ in 0u64..nv {
+        property_values.push((r.var()?, r.u8()?, r.f32()?))
+    }
+    FxBase { plugin_id, params, media, rtpcs, states, property_values }
+}
+
+pub struct Modulator {
+    pub props: Props
+    pub ranged: RangedProps
+    pub rtpcs: Vec<Rtpc>
+}
+
+pub struct AudioDevice {
+    pub fx: FxBase
+    pub slots: FxChain
+}
+
+pub enum HircBody {
+    State(State)
+    Sound(Sound)
+    Action(Action)
+    Event(Event)
+    RanSeqCntr(RanSeqCntr)
+    SwitchCntr(SwitchCntr)
+    ActorMixer(ActorMixer)
+    Bus(Bus)
+    LayerCntr(LayerCntr)
+    MusicSegment(MusicSegment)
+    MusicTrack(MusicTrack)
+    MusicSwitchCntr(MusicSwitchCntr)
+    MusicRanSeqCntr(MusicRanSeqCntr)
+    Attenuation(Attenuation)
+    DialogueEvent(DialogueEvent)
+    FxShareSet(FxBase)
+    FxCustom(FxBase)
+    AuxBus(Bus)
+    LfoModulator(Modulator)
+    EnvelopeModulator(Modulator)
+    AudioDevice(AudioDevice)
+    TimeModulator(Modulator)
+    Unknown(Vec<u8>)
+}
+
+/// Human-readable HIRC object type name for bank v127+.
+pub fn hirc_type_name(t: u8) -> str {
+    match t {
+        0x01u8 => "State"
+        0x02u8 => "Sound"
+        0x03u8 => "Action"
+        0x04u8 => "Event"
+        0x05u8 => "RanSeqCntr"
+        0x06u8 => "SwitchCntr"
+        0x07u8 => "ActorMixer"
+        0x08u8 => "Bus"
+        0x09u8 => "LayerCntr"
+        0x0au8 => "MusicSegment"
+        0x0bu8 => "MusicTrack"
+        0x0cu8 => "MusicSwitchCntr"
+        0x0du8 => "MusicRanSeqCntr"
+        0x0eu8 => "Attenuation"
+        0x0fu8 => "DialogueEvent"
+        0x10u8 => "FxShareSet"
+        0x11u8 => "FxCustom"
+        0x12u8 => "AuxBus"
+        0x13u8 => "LFOModulator"
+        0x14u8 => "EnvelopeModulator"
+        0x15u8 => "AudioDevice"
+        0x16u8 => "TimeModulator"
+        _ => "Unknown"
+    }
+}
+
+pub struct HircObject {
+    pub hirc_type: u8
+    pub id: u32
+    /// Absolute offset of the section body in the bank file.
+    pub offset: u64
+    pub size: u64
+    pub body: HircBody
+}
+
+priv fn read_bus(mut r: wwise_format.reader.Reader) -> Bus fails { wwise_format.WwiseFormatError } {
+    let override_bus_id = r.u32()?
+    let device_shareset_id: Option<u32> = if override_bus_id == 0u32 {
+        .Some(r.u32()?)
+    } else {
+        .None
+    }
+    let props = read_props(mut r)?
+    let positioning = read_positioning(mut r)?
+    let aux = read_aux(mut r)?
+    let bits = r.u8()?
+    let max_num_instance = r.u16()?
+    let channel_config = r.u32()?
+    let hdr_bits = r.u8()?
+    let recovery_time_ms = r.i32()?
+    let max_duck_volume = r.f32()?
+    let nd = r.u32()?.to_u64()
+    r.ensure_items(nd, 18)?
+    let ducks: Vec<DuckInfo> = Vec.with_capacity(nd)
+    for _ in 0u64..nd {
+        let bus_id = r.u32()?
+        let duck_volume = r.f32()?
+        let fade_out_ms = r.i32()?
+        let fade_in_ms = r.i32()?
+        let fade_curve = r.u8()?
+        let target_prop = r.u8()?
+        ducks.push(DuckInfo { bus_id, duck_volume, fade_out_ms, fade_in_ms, fade_curve, target_prop })
+    }
+    let fx = read_fx_slots(mut r, false)?
+    let mixer_fx_id = r.u32()?
+    let mixer_is_shareset = r.u8()? != 0u8
+    let override_attachment_params = r.u8()?
+    let nm = r.u8()?.to_u64()
+    r.ensure_items(nm, 6)?
+    let metadata: Vec<(u8, u32, bool)> = Vec.with_capacity(nm)
+    for _ in 0u64..nm {
+        metadata.push((r.u8()?, r.u32()?, r.u8()? != 0u8))
+    }
+    let rtpcs = read_rtpcs(mut r)?
+    let states = read_state_chunk(mut r)?
+    Bus {
+        override_bus_id
+        device_shareset_id
+        props
+        positioning
+        aux
+        bits
+        max_num_instance
+        channel_config
+        hdr_bits
+        recovery_time_ms
+        max_duck_volume
+        ducks
+        fx
+        mixer_fx_id
+        mixer_is_shareset
+        override_attachment_params
+        metadata
+        rtpcs
+        states
+    }
+}
+
+priv fn read_exceptions(mut r: wwise_format.reader.Reader) -> Vec<(u32, bool)> fails { wwise_format.WwiseFormatError } {
+    let n = r.var()?.to_u64()
+    r.ensure_items(n, 5)?
+    let out: Vec<(u32, bool)> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        out.push((r.u32()?, r.u8()? != 0u8))
+    }
+    out
+}
+
+priv fn read_value_modifier(mut r: wwise_format.reader.Reader) -> ValueModifier fails { wwise_format.WwiseFormatError } {
+    let meaning = r.u8()?
+    let base = r.f32()?
+    let min_val = r.f32()?
+    let max_val = r.f32()?
+    ValueModifier { meaning, base, min: min_val, max: max_val }
+}
+
+priv fn read_action(mut r: wwise_format.reader.Reader) -> Action fails { wwise_format.WwiseFormatError } {
+    let action_type = r.u16()?
+    let kind = ActionKind.from_type(action_type)
+    let target_id = r.u32()?
+    let target_is_bus = (r.u8()? & 1u8) != 0u8
+    let props = read_props(mut r)?
+    let ranged = read_ranged_props(mut r)?
+    let params: ActionParams = match kind {
+        .Stop | .Pause | .Resume => {
+            let fade_curve = r.u8()? & 0x1Fu8
+            let specific: Option<u8> = .Some(r.u8()?)
+            let exceptions = read_exceptions(mut r)?
+            .Active { fade_curve, specific, exceptions }
+        }
+        .ResetPlaylist => {
+            let fade_curve = r.u8()? & 0x1Fu8
+            let exceptions = read_exceptions(mut r)?
+            .Active { fade_curve, specific: .None, exceptions }
+        }
+        .Play | .PlayAndContinue => {
+            let fade_curve = r.u8()? & 0x1Fu8
+            let bank_id = r.u32()?
+            let bank_type = r.u32()?
+            .Play { fade_curve, bank_id, bank_type }
+        }
+        .Mute => {
+            let fade_curve = r.u8()? & 0x1Fu8
+            let exceptions = read_exceptions(mut r)?
+            .SetValue { fade_curve, value: .None, exceptions }
+        }
+        .SetAkProp => {
+            let fade_curve = r.u8()? & 0x1Fu8
+            let value: Option<ValueModifier> = .Some(read_value_modifier(mut r)?)
+            let exceptions = read_exceptions(mut r)?
+            .SetValue { fade_curve, value, exceptions }
+        }
+        .SetGameParameter => {
+            let fade_curve = r.u8()? & 0x1Fu8
+            let bypass_transition = r.u8()? != 0u8
+            let value = read_value_modifier(mut r)?
+            let exceptions = read_exceptions(mut r)?
+            .SetGameParameter { fade_curve, bypass_transition, value, exceptions }
+        }
+        .SetState => {
+            let group_id = r.u32()?
+            let state_id = r.u32()?
+            .SetState { group_id, state_id }
+        }
+        .SetSwitch => {
+            let group_id = r.u32()?
+            let switch_id = r.u32()?
+            .SetSwitch { group_id, switch_id }
+        }
+        .BypassFx => {
+            let bypass = r.u8()? != 0u8
+            let target_mask = r.u8()?
+            let exceptions = read_exceptions(mut r)?
+            .BypassFx { bypass, target_mask, exceptions }
+        }
+        .Seek => {
+            let relative_to_duration = r.u8()? != 0u8
+            let v0 = r.f32()?
+            let v1 = r.f32()?
+            let v2 = r.f32()?
+            let snap_to_marker = r.u8()? != 0u8
+            let exceptions = read_exceptions(mut r)?
+            .Seek { relative_to_duration, value: (v0, v1, v2), snap_to_marker, exceptions }
+        }
+        .UseState | .Event | .Break | .Trigger | .Release | .PlayEvent => .None
+        .SetFx | .Unknown => {
+            let tag = wwise_format.format_hex(action_type.to_u64(), 4)
+            fail .UnsupportedFormat {
+                offset: r.abs_pos()
+                detail: "action type $tag not supported for v145"
+            }
+        }
+    }
+    Action { action_type, kind, target_id, target_is_bus, props, ranged, params }
+}
+
+priv fn read_ran_seq_cntr(mut r: wwise_format.reader.Reader) -> RanSeqCntr fails { wwise_format.WwiseFormatError } {
+    let node = read_node_base(mut r)?
+    let loop_count = r.u16()?
+    let loop_mod_min = r.u16()?
+    let loop_mod_max = r.u16()?
+    let transition_time = r.f32()?
+    let transition_time_mod_min = r.f32()?
+    let transition_time_mod_max = r.f32()?
+    let avoid_repeat_count = r.u16()?
+    let transition_mode = r.u8()?
+    let random_mode = r.u8()?
+    let mode = r.u8()?
+    let bits = r.u8()?
+    let children = read_children(mut r)?
+    let np = r.u16()?.to_u64()
+    r.ensure_items(np, 8)?
+    let playlist: Vec<(u32, i32)> = Vec.with_capacity(np)
+    for _ in 0u64..np {
+        playlist.push((r.u32()?, r.i32()?))
+    }
+    RanSeqCntr {
+        node
+        loop_count
+        loop_mod_min
+        loop_mod_max
+        transition_time
+        transition_time_mod_min
+        transition_time_mod_max
+        avoid_repeat_count
+        transition_mode
+        random_mode
+        mode
+        bits
+        children
+        playlist
+    }
+}
+
+priv fn read_switch_cntr(mut r: wwise_format.reader.Reader) -> SwitchCntr fails { wwise_format.WwiseFormatError } {
+    let node = read_node_base(mut r)?
+    let group_type = r.u8()?
+    let group_id = r.u32()?
+    let default_switch = r.u32()?
+    let continuous_validation = r.u8()? != 0u8
+    let children = read_children(mut r)?
+    let ns = r.u32()?.to_u64()
+    r.ensure_items(ns, 8)?
+    let switches: Vec<(u32, Vec<u32>)> = Vec.with_capacity(ns)
+    for _ in 0u64..ns {
+        let sid = r.u32()?
+        let n = r.u32()?.to_u64()
+        let items = r.u32_vec(n)?
+        switches.push((sid, move items))
+    }
+    let np = r.u32()?.to_u64()
+    r.ensure_items(np, 14)?
+    let params: Vec<SwitchNodeParams> = Vec.with_capacity(np)
+    for _ in 0u64..np {
+        let node_id = r.u32()?
+        let bits = r.u8()?
+        let on_switch_mode = r.u8()? & 7u8
+        let fade_out_ms = r.i32()?
+        let fade_in_ms = r.i32()?
+        params.push(SwitchNodeParams { node_id, bits, on_switch_mode, fade_out_ms, fade_in_ms })
+    }
+    SwitchCntr {
+        node
+        group_type
+        group_id
+        default_switch
+        continuous_validation
+        children
+        switches
+        params
+    }
+}
+
+priv fn read_layer_cntr(mut r: wwise_format.reader.Reader) -> LayerCntr fails { wwise_format.WwiseFormatError } {
+    let node = read_node_base(mut r)?
+    let children = read_children(mut r)?
+    let nl = r.u32()?.to_u64()
+    r.ensure_items(nl, 15)?
+    let layers: Vec<Layer> = Vec.with_capacity(nl)
+    for _ in 0u64..nl {
+        let layer_id = r.u32()?
+        let rtpcs = read_rtpcs(mut r)?
+        let crossfade_rtpc_id = r.u32()?
+        let crossfade_rtpc_type = r.u8()?
+        let na = r.u32()?.to_u64()
+        r.ensure_items(na, 8)?
+        let assocs: Vec<(u32, Vec<GraphPoint>)> = Vec.with_capacity(na)
+        for _ in 0u64..na {
+            let child = r.u32()?
+            let n = r.u32()?.to_u64()
+            let curve = read_graph(mut r, n)?
+            assocs.push((child, move curve))
+        }
+        layers.push(Layer { layer_id, rtpcs, crossfade_rtpc_id, crossfade_rtpc_type, assocs })
+    }
+    let continuous_validation = r.u8()? != 0u8
+    LayerCntr { node, children, layers, continuous_validation }
+}
+
+priv fn read_music_track(mut r: wwise_format.reader.Reader) -> MusicTrack fails { wwise_format.WwiseFormatError } {
+    let flags = r.u8()?
+    let ns = r.u32()?.to_u64()
+    r.ensure_items(ns, 14)?
+    let sources: Vec<Source> = Vec.with_capacity(ns)
+    for _ in 0u64..ns {
+        sources.push(read_source(mut r)?)
+    }
+    let np = r.u32()?.to_u64()
+    r.ensure_items(np, 44)?
+    let playlist: Vec<TrackSrcInfo> = Vec.with_capacity(np)
+    let num_sub_track: u32 = 0u32
+    if np > 0 {
+        for _ in 0u64..np {
+            let track_id = r.u32()?
+            let source_id = r.u32()?
+            let event_id = r.u32()?
+            let play_at = r.f64()?
+            let begin_trim_offset = r.f64()?
+            let end_trim_offset = r.f64()?
+            let src_duration = r.f64()?
+            playlist.push(TrackSrcInfo {
+                track_id
+                source_id
+                event_id
+                play_at
+                begin_trim_offset
+                end_trim_offset
+                src_duration
+            })
+        }
+        num_sub_track = r.u32()?
+    }
+    let nc = r.u32()?.to_u64()
+    r.ensure_items(nc, 12)?
+    let clip_automation: Vec<ClipAutomation> = Vec.with_capacity(nc)
+    for _ in 0u64..nc {
+        let clip_index = r.u32()?
+        let auto_type = r.u32()?
+        let n = r.u32()?.to_u64()
+        let points = read_graph(mut r, n)?
+        clip_automation.push(ClipAutomation { clip_index, auto_type, points })
+    }
+    let node = read_node_base(mut r)?
+    let track_type = r.u8()?
+    let switch_info: Option<TrackSwitch> = if track_type == 3u8 {
+        let group_type = r.u8()?
+        let group_id = r.u32()?
+        let default_switch = r.u32()?
+        let n = r.u32()?.to_u64()
+        let switch_assoc = r.u32_vec(n)?
+        let src_fade = read_fade(mut r)?
+        let sync_type = r.u32()?
+        let cue_filter_hash = r.u32()?
+        let dest_fade = read_fade(mut r)?
+        .Some(TrackSwitch {
+            group_type
+            group_id
+            default_switch
+            switch_assoc
+            src_fade
+            sync_type
+            cue_filter_hash
+            dest_fade
+        })
+    } else {
+        .None
+    }
+    let look_ahead_time = r.i32()?
+    MusicTrack {
+        flags
+        sources
+        playlist
+        num_sub_track
+        clip_automation
+        node
+        track_type
+        switch_info
+        look_ahead_time
+    }
+}
+
+priv fn read_attenuation(mut r: wwise_format.reader.Reader) -> Attenuation fails { wwise_format.WwiseFormatError } {
+    let height_spread_enabled = r.u8()? != 0u8
+    let cone_enabled = r.u8()?
+    let cone: Option<Cone> = if (cone_enabled & 1u8) != 0u8 {
+        let inside_degrees = r.f32()?
+        let outside_degrees = r.f32()?
+        let outside_volume = r.f32()?
+        let lo_pass = r.f32()?
+        let hi_pass = r.f32()?
+        .Some(Cone { inside_degrees, outside_degrees, outside_volume, lo_pass, hi_pass })
+    } else {
+        .None
+    }
+    let curve_to_use: [i8; 19] = [0i8; 19]
+    for i in 0u64..19u64 {
+        curve_to_use[i] = r.i8()?
+    }
+    let nc = r.u8()?.to_u64()
+    r.ensure_items(nc, 3)?
+    let curves: Vec<ConversionCurve> = Vec.with_capacity(nc)
+    for _ in 0u64..nc {
+        let scaling = r.u8()?
+        let n = r.u16()?.to_u64()
+        let points = read_graph(mut r, n)?
+        curves.push(ConversionCurve { scaling, points })
+    }
+    let rtpcs = read_rtpcs(mut r)?
+    Attenuation { height_spread_enabled, cone, curve_to_use, curves, rtpcs }
+}
+
+/// Parse one HIRC section body (after the `u8` type and `u32` size header).
+pub fn parse_object(hirc_type: u8, mut r: wwise_format.reader.Reader) -> (u32, HircBody) fails { wwise_format.WwiseFormatError } {
+    let id = r.u32()?
+    let body: HircBody = match hirc_type {
+        0x01u8 => {
+            let n = r.u16()?.to_u64()
+            r.ensure_items(n, 6)?
+            let ids: Vec<u16> = Vec.with_capacity(n)
+            for _ in 0u64..n {
+                ids.push(r.u16()?)
+            }
+            let props: Vec<(u16, f32)> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                props.push((ids[i], r.f32()?))
+            }
+            .State(State { props })
+        }
+        0x02u8 => {
+            let source = read_source(mut r)?
+            let node = read_node_base(mut r)?
+            .Sound(Sound { source, node })
+        }
+        0x03u8 => .Action(read_action(mut r)?)
+        0x04u8 => {
+            let n = r.var()?.to_u64()
+            .Event(Event { actions: r.u32_vec(n)? })
+        }
+        0x05u8 => .RanSeqCntr(read_ran_seq_cntr(mut r)?)
+        0x06u8 => .SwitchCntr(read_switch_cntr(mut r)?)
+        0x07u8 => {
+            let node = read_node_base(mut r)?
+            let children = read_children(mut r)?
+            .ActorMixer(ActorMixer { node, children })
+        }
+        0x08u8 => .Bus(read_bus(mut r)?)
+        0x09u8 => .LayerCntr(read_layer_cntr(mut r)?)
+        0x0au8 => {
+            let music = read_music_node(mut r)?
+            let duration_ms = r.f64()?
+            let nm = r.u32()?.to_u64()
+            r.ensure_items(nm, 13)?
+            let markers: Vec<MusicMarker> = Vec.with_capacity(nm)
+            for _ in 0u64..nm {
+                let mid = r.u32()?
+                let position_ms = r.f64()?
+                let mname = r.stz()?
+                markers.push(MusicMarker { id: mid, position_ms, name: mname })
+            }
+            .MusicSegment(MusicSegment { music, duration_ms, markers })
+        }
+        0x0bu8 => .MusicTrack(read_music_track(mut r)?)
+        0x0cu8 => {
+            let trans = read_music_trans_node(mut r)?
+            let continue_playback = r.u8()? != 0u8
+            let args = read_decision_tree_args(mut r)?
+            let tree = read_decision_tree(mut r, move args)?
+            .MusicSwitchCntr(MusicSwitchCntr { trans, continue_playback, tree })
+        }
+        0x0du8 => {
+            let trans = read_music_trans_node(mut r)?
+            let num_playlist_items = r.u32()?
+            let playlist = read_playlist(mut r, 1, 0)?
+            .MusicRanSeqCntr(MusicRanSeqCntr { trans, num_playlist_items, playlist })
+        }
+        0x0eu8 => .Attenuation(read_attenuation(mut r)?)
+        0x0fu8 => {
+            let probability = r.u8()?
+            let args = read_decision_tree_args(mut r)?
+            let tree = read_decision_tree(mut r, move args)?
+            let props = read_props(mut r)?
+            let ranged = read_ranged_props(mut r)?
+            .DialogueEvent(DialogueEvent { probability, tree, props, ranged })
+        }
+        0x10u8 => .FxShareSet(read_fx_base(mut r)?)
+        0x11u8 => .FxCustom(read_fx_base(mut r)?)
+        0x12u8 => .AuxBus(read_bus(mut r)?)
+        0x13u8 => {
+            let props = read_props(mut r)?
+            let ranged = read_ranged_props(mut r)?
+            let rtpcs = read_rtpcs(mut r)?
+            .LfoModulator(Modulator { props, ranged, rtpcs })
+        }
+        0x14u8 => {
+            let props = read_props(mut r)?
+            let ranged = read_ranged_props(mut r)?
+            let rtpcs = read_rtpcs(mut r)?
+            .EnvelopeModulator(Modulator { props, ranged, rtpcs })
+        }
+        0x15u8 => {
+            let fx = read_fx_base(mut r)?
+            let slots = read_fx_slots(mut r, false)?
+            .AudioDevice(AudioDevice { fx, slots })
+        }
+        0x16u8 => {
+            let props = read_props(mut r)?
+            let ranged = read_ranged_props(mut r)?
+            let rtpcs = read_rtpcs(mut r)?
+            .TimeModulator(Modulator { props, ranged, rtpcs })
+        }
+        _ => .Unknown(r.bytes_vec(r.remaining())?)
+    }
+    (id, move body)
+}
+
+/// Invoke `f` with a read borrow of this object's `NodeBase` when present (without cloning).
+pub fn HircObject.with_node_base<R>(obj: HircObject, f: NodeBase -> R fails E) -> Option<R> fails E {
+    match obj.body {
+        .Sound(s) => .Some(f(s.node)?)
+        .RanSeqCntr(c) => .Some(f(c.node)?)
+        .SwitchCntr(c) => .Some(f(c.node)?)
+        .ActorMixer(c) => .Some(f(c.node)?)
+        .LayerCntr(c) => .Some(f(c.node)?)
+        .MusicSegment(m) => .Some(f(m.music.node)?)
+        .MusicTrack(m) => .Some(f(m.node)?)
+        .MusicSwitchCntr(m) => .Some(f(m.trans.music.node)?)
+        .MusicRanSeqCntr(m) => .Some(f(m.trans.music.node)?)
+        _ => .None
+    }
+}
+
+/// Return a cloned `NodeBase` for `CAkParameterNode`-derived HIRC objects.
+/// Prefer `with_node_base` to inspect without cloning.
+pub fn HircObject.node_base(obj: HircObject) -> Option<NodeBase> {
+    obj.with_node_base { n => n.clone() }
+}
+
+/// Borrow the direct child object IDs of container and music-node objects without cloning,
+/// or `.None` for object types that do not carry a child list.
+pub fn HircObject.children(obj: HircObject) -> Option<[u32]> from { obj } {
+    match obj.body {
+        .RanSeqCntr(c) => .Some(c.children.view_of())
+        .SwitchCntr(c) => .Some(c.children.view_of())
+        .ActorMixer(c) => .Some(c.children.view_of())
+        .LayerCntr(c) => .Some(c.children.view_of())
+        .MusicSegment(m) => .Some(m.music.children.view_of())
+        .MusicSwitchCntr(m) => .Some(m.trans.music.children.view_of())
+        .MusicRanSeqCntr(m) => .Some(m.trans.music.children.view_of())
+        _ => .None
+    }
+}
+
+/// Borrow the RTPC curves attached to this HIRC object without cloning,
+/// or `.None` for object types that do not carry RTPC curves.
+pub fn HircObject.rtpcs(obj: HircObject) -> Option<[Rtpc]> from { obj } {
+    match obj.body {
+        .Sound(s) => .Some(s.node.rtpcs.view_of())
+        .RanSeqCntr(c) => .Some(c.node.rtpcs.view_of())
+        .SwitchCntr(c) => .Some(c.node.rtpcs.view_of())
+        .ActorMixer(c) => .Some(c.node.rtpcs.view_of())
+        .LayerCntr(c) => .Some(c.node.rtpcs.view_of())
+        .MusicSegment(m) => .Some(m.music.node.rtpcs.view_of())
+        .MusicTrack(m) => .Some(m.node.rtpcs.view_of())
+        .MusicSwitchCntr(m) => .Some(m.trans.music.node.rtpcs.view_of())
+        .MusicRanSeqCntr(m) => .Some(m.trans.music.node.rtpcs.view_of())
+        .Bus(b) | .AuxBus(b) => .Some(b.rtpcs.view_of())
+        .Attenuation(a) => .Some(a.rtpcs.view_of())
+        .FxShareSet(f) | .FxCustom(f) => .Some(f.rtpcs.view_of())
+        .AudioDevice(d) => .Some(d.fx.rtpcs.view_of())
+        .LfoModulator(m) | .EnvelopeModulator(m) | .TimeModulator(m) => .Some(m.rtpcs.view_of())
+        _ => .None
+    }
+}
+
+/// Return cloned `Source` descriptors for `Sound` and `MusicTrack` objects.
+pub fn HircObject.sources(obj: HircObject) -> Vec<Source> {
+    match obj.body {
+        .Sound(s) => [s.source.clone()]
+        .MusicTrack(t) => t.sources.clone()
+        _ => []
+    }
+}

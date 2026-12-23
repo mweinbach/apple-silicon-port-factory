@@ -1,0 +1,304 @@
+namespace wwise_format.wem
+
+/// Wwise codec tags found in `fmt .wFormatTag`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Codec {
+    /// `0x0001` / `0xFFFE`
+    Pcm
+    /// `0x0002` (Wwise IMA ADPCM)
+    WwiseIma
+    /// `0xFFFF`
+    Vorbis
+    /// `0x3040`
+    Opus
+    /// `0x3041` (`OPUS_WEM`, Wwise 2019.2.3+)
+    OpusWem
+    /// `0x8311` (Wwise 2019.1+)
+    PtAdpcm
+    Other(u16)
+}
+
+pub fn Codec.from_tag(tag: u16) -> Codec {
+    match tag {
+        0x0001u16 | 0xFFFEu16 => .Pcm
+        0x0002u16 => .WwiseIma
+        0xFFFFu16 => .Vorbis
+        0x3040u16 => .Opus
+        0x3041u16 => .OpusWem
+        0x8311u16 => .PtAdpcm
+        _ => .Other(tag)
+    }
+}
+
+pub fn Codec.name(codec: Codec) -> str {
+    match codec {
+        .Pcm => "PCM"
+        .WwiseIma => "Wwise IMA ADPCM"
+        .Vorbis => "Wwise Vorbis"
+        .Opus => "Wwise Opus (0x3040)"
+        .OpusWem => "Wwise Opus WEM (0x3041)"
+        .PtAdpcm => "PTADPCM"
+        .Other(tag) => "unknown ${wwise_format.format_hex(tag.to_u64(), 4)}"
+    }
+}
+
+/// Byte span of a RIFF chunk payload within a `.wem` buffer.
+@derive(Copy, Eq)
+pub struct Chunk {
+    pub fourcc: port_bytes.FourCc
+    pub offset: u64
+    pub size: u64
+}
+
+/// Wwise Vorbis header extension (`fmt ` extra data, `extra_size == 0x30`, Wwise 2012+ / v62).
+pub struct VorbisInfo {
+    pub num_samples: u32
+    /// Size of the seek table at the start of `data` (offset of the setup packet).
+    pub seek_table_size: u32
+    /// Offset of the first audio packet within `data`.
+    pub audio_offset: u32
+    /// Vorbis blocksize exponents (`blocksize_0` = short, `blocksize_1` = long).
+    pub blocksize_0_exp: u8
+    pub blocksize_1_exp: u8
+    /// Raw `0x30`-byte extension starting at `fmt + 0x12`.
+    pub raw: Vec<u8>
+}
+
+/// Parsed Wwise RIFF/WAVE (`.wem`) media header.
+pub struct Wem {
+    pub format_tag: u16
+    pub codec: Codec
+    pub channels: u16
+    pub sample_rate: u32
+    pub avg_bytes_per_sec: u32
+    pub block_align: u16
+    pub bits_per_sample: u16
+    pub extra_size: u16
+    /// Raw channel layout word (`fmt + 0x14`). For Wwise >= 2018: bits 0-7 channels,
+    /// 8-11 config type (0 none, 1 standard, 2 ambisonic), 12-31 speaker mask.
+    pub channel_layout_raw: u32
+    pub channel_config_type: u8
+    pub channel_mask: u32
+    pub fmt: Chunk
+    pub data: Chunk
+    /// All scanned RIFF chunks (e.g. `fmt `, `vorb`, `seek`, `smpl`, `akd `, `data`, `JUNK`).
+    pub chunks: Vec<Chunk>
+    /// `(start, end_exclusive)` sample loop bounds from a single forward `smpl` loop.
+    pub loop_points: Option<(u32, u32)>
+    pub vorbis: Option<VorbisInfo>
+    /// `true` when `data` extends past the end of `buf` (in-bank prefetch copy of streamed media).
+    pub truncated: bool
+    /// Optional `akd ` chunk decoded as four `f32` values (the first two are linear gain factors).
+    pub akd: Option<[f32; 4]>
+}
+
+priv fn find_chunk_in(chunks: [Chunk], fourcc: port_bytes.FourCc) -> Option<Chunk> {
+    for i in 0u64..chunks.len() {
+        if chunks[i].fourcc == fourcc {
+            return .Some(chunks[i])
+        }
+    }
+    .None
+}
+
+/// Parse a Wwise RIFF (`.wem`) header from `buf`.
+///
+/// The top-level `RIFF` size is ignored (matching Wwise's parser), and chunks do not carry
+/// RIFF odd-byte padding. Prefetch truncation is permitted only for the `data` chunk.
+pub fn Wem.parse(buf: [u8]) -> Wem fails { wwise_format.WwiseFormatError } {
+    let riff_tag = port_bytes.FourCc.from_bytes(b"RIFF")
+    let wave_tag = port_bytes.FourCc.from_bytes(b"WAVE")
+    let fmt_tag = port_bytes.FourCc.from_bytes(b"fmt ")
+    let data_tag = port_bytes.FourCc.from_bytes(b"data")
+    let smpl_tag = port_bytes.FourCc.from_bytes(b"smpl")
+    let akd_tag = port_bytes.FourCc.from_bytes(b"akd ")
+
+    let r = wwise_format.reader.Reader.new(buf)
+    let riff = r.fourcc()?
+    if riff != riff_tag {
+        let label = std.text.from_utf8_lossy(riff.bytes)
+        fail .InvalidFormat { offset: r.pos(), detail: "not a RIFF wem ($label)" }
+    }
+    let _riff_size = r.u32()?
+    let wave = r.fourcc()?
+    if wave != wave_tag {
+        fail .InvalidFormat { offset: r.pos(), detail: "RIFF type is not WAVE" }
+    }
+
+    let chunks: Vec<Chunk> = []
+    while r.remaining() >= 8 {
+        let fourcc = r.fourcc()?
+        let size = r.u32()?.to_u64()
+        let offset = r.pos()
+        chunks.push(Chunk { fourcc, offset, size })
+        if size > r.remaining() {
+            // Only legal for `data` (prefetch truncation); stop scanning.
+            break
+        }
+        r.skip(size)?
+    }
+
+    let .Some(fmt) = find_chunk_in(chunks, fmt_tag) else {
+        fail .InvalidFormat { offset: 0, detail: "no fmt chunk" }
+    }
+    let .Some(data) = find_chunk_in(chunks, data_tag) else {
+        fail .InvalidFormat { offset: 0, detail: "no data chunk" }
+    }
+    if fmt.size < 0x10 {
+        fail .InvalidFormat { offset: fmt.offset, detail: "fmt too small" }
+    }
+    let fmt_avail = buf.len() - fmt.offset
+    if fmt.size > fmt_avail {
+        fail .UnexpectedEof { offset: fmt.offset, needed: fmt.size, available: fmt_avail }
+    }
+
+    let fmt_slice = buf[fmt.offset..fmt.offset + fmt.size]
+    let f = wwise_format.reader.Reader.with_base(fmt_slice, fmt.offset)
+    let format_tag = f.u16()?
+    let channels = f.u16()?
+    let sample_rate = f.u32()?
+    let avg_bytes_per_sec = f.u32()?
+    let block_align = f.u16()?
+    let bits_per_sample = f.u16()?
+    let extra_size: u16 = if fmt.size > 0x10 { f.u16()? } else { 0u16 }
+    let channel_layout_raw: u32 = 0
+    let channel_config_type: u8 = 0
+    let channel_mask: u32 = 0
+    if extra_size >= 6u16 && fmt.size >= 0x18 {
+        f.skip(2)?
+        channel_layout_raw = f.u32()?
+        if (channel_layout_raw & 0xFFu32).to_u16() == channels {
+            channel_config_type = ((channel_layout_raw >> 8u32) & 0xFu32).to_u8()
+            channel_mask = channel_layout_raw >> 12u32
+        } else {
+            channel_mask = channel_layout_raw
+        }
+    }
+    let codec = Codec.from_tag(format_tag)
+
+    let loop_points: Option<(u32, u32)> = .None
+    if find_chunk_in(chunks, smpl_tag) is .Some(smpl) {
+        if smpl.size >= 0x34 && smpl.size <= buf.len() - smpl.offset {
+            let s = wwise_format.reader.Reader.with_base(
+                buf[smpl.offset..smpl.offset + smpl.size],
+                smpl.offset
+            )
+            s.skip(0x1c)?
+            let loop_count = s.u32()?
+            s.skip(8)?
+            let loop_type = s.u32()?
+            let start = s.u32()?
+            let end_inc = s.u32()?
+            if loop_count == 1u32 && loop_type == 0u32 {
+                let end_exc = try {
+                    port_bytes.checked_add_u32(end_inc, 1u32)?
+                } catch {
+                    _ => fail .Overflow { offset: smpl.offset, detail: "smpl loop end overflow" }
+                }
+                loop_points = .Some((start, end_exc))
+            }
+        }
+    }
+
+    let vorbis: Option<VorbisInfo> = .None
+    if codec == .Vorbis {
+        if extra_size != 0x30u16 || fmt.size < 0x42 {
+            let es = wwise_format.format_hex(extra_size.to_u64(), 1)
+            let fs = wwise_format.format_hex(fmt.size, 1)
+            fail .UnsupportedFormat {
+                offset: fmt.offset
+                detail: "unsupported Wwise Vorbis fmt (extra_size $es, fmt size $fs)"
+            }
+        }
+        let raw: Vec<u8> = Vec.with_capacity(0x30)
+        raw.push_bytes(fmt_slice[0x12..0x42])
+        let e = wwise_format.reader.Reader.with_base(fmt_slice[0x18..0x42], fmt.offset + 0x18)
+        let num_samples = e.u32()?
+        e.skip(0x0c)?
+        let seek_table_size = e.u32()?
+        let audio_offset = e.u32()?
+        e.skip(0x10)?
+        let bs0 = e.u8()?
+        let bs1 = e.u8()?
+        vorbis = .Some(VorbisInfo {
+            num_samples
+            seek_table_size
+            audio_offset
+            blocksize_0_exp: bs0
+            blocksize_1_exp: bs1
+            raw
+        })
+    }
+
+    let akd: Option<[f32; 4]> = .None
+    if find_chunk_in(chunks, akd_tag) is .Some(ac) {
+        if ac.size >= 16 && buf.len() - ac.offset >= 16 {
+            let ar = wwise_format.reader.Reader.with_base(buf[ac.offset..ac.offset + 16], ac.offset)
+            let f0 = ar.f32()?
+            let f1 = ar.f32()?
+            let f2 = ar.f32()?
+            let f3 = ar.f32()?
+            akd = .Some([f0, f1, f2, f3])
+        }
+    }
+
+    let truncated = data.size > buf.len() - data.offset
+    Wem {
+        format_tag
+        codec
+        channels
+        sample_rate
+        avg_bytes_per_sec
+        block_align
+        bits_per_sample
+        extra_size
+        channel_layout_raw
+        channel_config_type
+        channel_mask
+        fmt
+        data
+        chunks
+        loop_points
+        vorbis
+        truncated
+        akd
+    }
+}
+
+/// Find the first chunk with matching `fourcc` (e.g. `vorb`, `seek`, `smpl`, `akd `).
+pub fn Wem.find_chunk(w: Wem, fourcc: port_bytes.FourCc) -> Option<Chunk> {
+    find_chunk_in(w.chunks, fourcc)
+}
+
+/// Linear gain derived from the `akd ` chunk (product of its first two floats), or `1.0`.
+pub fn Wem.akd_gain(w: Wem) -> f32 {
+    match w.akd {
+        .Some(a) => a[0] * a[1]
+        .None => 1.0f32
+    }
+}
+
+/// Comma-separated list of trimmed FourCC chunk names in file order.
+pub fn Wem.chunk_names(w: Wem) -> str {
+    let parts: Vec<str> = Vec.with_capacity(w.chunks.len())
+    for i in 0u64..w.chunks.len() {
+        parts.push(std.text.from_utf8_lossy(w.chunks[i].fourcc.bytes).trim())
+    }
+    std.text.join(parts, ",")
+}
+
+/// Total sample frames per channel for codecs whose length is encoded in the header.
+pub fn Wem.num_samples(w: Wem) -> Option<u32> {
+    match w.codec {
+        .Vorbis => match w.vorbis {
+            .Some(v) => .Some(v.num_samples)
+            .None => .None
+        }
+        .Pcm => if w.bits_per_sample == 16u16 && w.channels > 0u16 {
+            .Some((w.data.size / (2u64 * w.channels.to_u64())).to_u32())
+        } else {
+            .None
+        }
+        _ => .None
+    }
+}

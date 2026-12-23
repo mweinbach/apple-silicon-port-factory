@@ -1,0 +1,452 @@
+namespace wwise_format.bnk
+
+/// Supported Wwise SoundBank generator version (Wwise 2022.1.x).
+pub const SUPPORTED_VERSION: u32 = 145u32
+
+@derive(Copy, Eq)
+pub struct BankHeader {
+    pub version: u32
+    pub bank_id: u32
+    pub language_id: u32
+    /// bits 0-15 `uAlignment`, 16-31 `bDeviceAllocated`
+    pub alt_values: u32
+    pub project_id: u32
+    /// `AkBankTypeEnum`: 0 User, 1 Event (auto-defined), 2 Bus, ...
+    pub bank_type: u32
+    pub hash: [u8; 16]
+}
+
+pub fn BankHeader.empty() -> BankHeader {
+    BankHeader {
+        version: 0u32
+        bank_id: 0u32
+        language_id: 0u32
+        alt_values: 0u32
+        project_id: 0u32
+        bank_type: 0u32
+        hash: [0u8; 16]
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ChunkInfo {
+    pub fourcc: port_bytes.FourCc
+    pub offset: u64
+    pub size: u64
+}
+
+pub fn ChunkInfo.name(info: ChunkInfo) -> str {
+    std.text.from_utf8_lossy(info.fourcc.bytes)
+}
+
+/// `DIDX` entry: media embedded in the `DATA` chunk.
+@derive(Copy, Eq, Show)
+pub struct MediaEntry {
+    pub id: u32
+    pub offset: u32
+    pub size: u32
+}
+
+pub struct StateGroupDef {
+    pub id: u32
+    pub default_transition_time: u32
+    /// `(from, to, time_ms)`
+    pub transitions: Vec<(u32, u32, u32)>
+}
+
+pub struct SwitchGroupDef {
+    pub id: u32
+    pub rtpc_id: u32
+    pub rtpc_type: u8
+    pub points: Vec<wwise_format.bnk.hirc.GraphPoint>
+}
+
+@derive(Copy)
+pub struct RtpcRamping {
+    pub rtpc_id: u32
+    pub default_value: f32
+    /// `AkTransitionRampingType`: 0 None, 1 SlewRate, 2 FilteringOverTime
+    pub ramp_type: u32
+    pub ramp_up: f32
+    pub ramp_down: f32
+    /// `AkBuiltInParam`: 0 None, 1 Distance, 2 Azimuth, 3 Elevation, 4 EmitterCone,
+    /// 5 Obstruction, 6 Occlusion, 7 ListenerCone, 8 Diffraction, ...
+    pub bind_to_builtin: u8
+}
+
+@derive(Copy)
+pub struct AcousticTexture {
+    pub id: u32
+    pub absorption_offset: f32
+    pub absorption: [f32; 4]
+    pub scattering: f32
+}
+
+/// `STMG` (`Init.bnk`): global SoundEngine settings.
+pub struct GlobalSettings {
+    pub filter_behavior: u16
+    pub volume_threshold: f32
+    pub max_num_voices: u16
+    pub max_num_dangerous_virt_voices: u16
+    pub state_groups: Vec<StateGroupDef>
+    pub switch_groups: Vec<SwitchGroupDef>
+    pub rtpc_ramping: Vec<RtpcRamping>
+    pub acoustic_textures: Vec<AcousticTexture>
+}
+
+/// `ENVS`: obstruction/occlusion conversion curves `[obstruction, occlusion][volume, LPF, HPF]`.
+pub struct EnvCurve {
+    pub enabled: bool
+    pub scaling: u8
+    pub points: Vec<wwise_format.bnk.hirc.GraphPoint>
+}
+
+/// Record of an individual HIRC object that failed to parse or left trailing bytes.
+@derive(Eq, Show)
+pub struct HircError {
+    pub hirc_type: u8
+    pub id: u32
+    pub offset: u64
+    pub error: wwise_format.WwiseFormatError
+}
+
+/// Parsed Wwise SoundBank (`.bnk`) for generator version 145.
+pub struct Bank {
+    pub header: BankHeader
+    pub chunks: Vec<ChunkInfo>
+    pub media_index: Vec<MediaEntry>
+    /// Absolute `(offset, size)` of the `DATA` chunk payload.
+    pub data: Option<(u64, u64)>
+    pub hirc: Vec<wwise_format.bnk.hirc.HircObject>
+    pub hirc_errors: Vec<HircError>
+    /// `STID`: `(bank_id, file_name)`.
+    pub bank_names: Vec<(u32, str)>
+    /// `INIT`: plugins registered by the project `(id, library_name)`.
+    pub plugins: Vec<(u32, str)>
+    pub global_settings: Option<GlobalSettings>
+    pub env_curves: Vec<EnvCurve>
+    pub custom_platform: Option<str>
+}
+
+pub fn Bank.empty() -> Bank {
+    Bank {
+        header: BankHeader.empty()
+        chunks: []
+        media_index: []
+        data: .None
+        hirc: []
+        hirc_errors: []
+        bank_names: []
+        plugins: []
+        global_settings: .None
+        env_curves: []
+        custom_platform: .None
+    }
+}
+
+priv fn parse_bkhd(mut c: wwise_format.reader.Reader) -> BankHeader fails { wwise_format.WwiseFormatError } {
+    let ver_off = c.abs_pos()
+    let version = c.u32()?
+    if version != SUPPORTED_VERSION {
+        fail .UnsupportedVersion { offset: ver_off, version, expected: SUPPORTED_VERSION }
+    }
+    let bank_id = c.u32()?
+    let language_id = c.u32()?
+    let alt_values = c.u32()?
+    let project_id = c.u32()?
+    let bank_type = c.u32()?
+    let raw_hash = c.bytes(16)?
+    let hash: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        hash[i] = raw_hash[i]
+    }
+    BankHeader { version, bank_id, language_id, alt_values, project_id, bank_type, hash }
+}
+
+priv fn parse_hirc(mut c: wwise_format.reader.Reader, mut bank: Bank) fails { wwise_format.WwiseFormatError } {
+    let n = c.u32()?.to_u64()
+    c.ensure_items(n, 5)?
+    for _ in 0u64..n {
+        let hirc_type = c.u8()?
+        let size = c.u32()?.to_u64()
+        let offset = c.abs_pos()
+        let s = c.sub(size)?
+        let id_peek = s.peek_u32() ?? 0u32
+        try {
+            let (id, body) = wwise_format.bnk.hirc.parse_object(hirc_type, mut s)?
+            if s.is_empty() {
+                bank.hirc.push(wwise_format.bnk.hirc.HircObject { hirc_type, id, offset, size, body })
+            } else {
+                let rem = s.remaining()
+                bank.hirc_errors.push(HircError {
+                    hirc_type
+                    id
+                    offset
+                    error: .TrailingData {
+                        offset: s.abs_pos()
+                        remaining: rem
+                        detail: "$rem bytes left unparsed of $size"
+                    }
+                })
+            }
+        } catch {
+            err => bank.hirc_errors.push(HircError { hirc_type, id: id_peek, offset, error: err })
+        }
+    }
+}
+
+priv fn parse_stmg(mut c: wwise_format.reader.Reader) -> GlobalSettings fails { wwise_format.WwiseFormatError } {
+    let filter_behavior = c.u16()?
+    let volume_threshold = c.f32()?
+    let max_num_voices = c.u16()?
+    let max_num_dangerous_virt_voices = c.u16()?
+
+    let n_sg = c.u32()?.to_u64()
+    c.ensure_items(n_sg, 12)?
+    let state_groups: Vec<StateGroupDef> = Vec.with_capacity(n_sg)
+    for _ in 0u64..n_sg {
+        let id = c.u32()?
+        let default_transition_time = c.u32()?
+        let nt = c.u32()?.to_u64()
+        c.ensure_items(nt, 12)?
+        let transitions: Vec<(u32, u32, u32)> = Vec.with_capacity(nt)
+        for _ in 0u64..nt {
+            transitions.push((c.u32()?, c.u32()?, c.u32()?))
+        }
+        state_groups.push(StateGroupDef { id, default_transition_time, transitions })
+    }
+
+    let n_sw = c.u32()?.to_u64()
+    c.ensure_items(n_sw, 13)?
+    let switch_groups: Vec<SwitchGroupDef> = Vec.with_capacity(n_sw)
+    for _ in 0u64..n_sw {
+        let id = c.u32()?
+        let rtpc_id = c.u32()?
+        let rtpc_type = c.u8()?
+        let np = c.u32()?.to_u64()
+        let points = wwise_format.bnk.hirc.read_graph(mut c, np)?
+        switch_groups.push(SwitchGroupDef { id, rtpc_id, rtpc_type, points })
+    }
+
+    let n_rr = c.u32()?.to_u64()
+    c.ensure_items(n_rr, 21)?
+    let rtpc_ramping: Vec<RtpcRamping> = Vec.with_capacity(n_rr)
+    for _ in 0u64..n_rr {
+        let rtpc_id = c.u32()?
+        let default_value = c.f32()?
+        let ramp_type = c.u32()?
+        let ramp_up = c.f32()?
+        let ramp_down = c.f32()?
+        let bind_to_builtin = c.u8()?
+        rtpc_ramping.push(RtpcRamping {
+            rtpc_id
+            default_value
+            ramp_type
+            ramp_up
+            ramp_down
+            bind_to_builtin
+        })
+    }
+
+    let n_at = c.u32()?.to_u64()
+    c.ensure_items(n_at, 28)?
+    let acoustic_textures: Vec<AcousticTexture> = Vec.with_capacity(n_at)
+    for _ in 0u64..n_at {
+        let id = c.u32()?
+        let absorption_offset = c.f32()?
+        let a0 = c.f32()?
+        let a1 = c.f32()?
+        let a2 = c.f32()?
+        let a3 = c.f32()?
+        let scattering = c.f32()?
+        acoustic_textures.push(AcousticTexture {
+            id
+            absorption_offset
+            absorption: [a0, a1, a2, a3]
+            scattering
+        })
+    }
+
+    if !c.is_empty() {
+        let rem = c.remaining()
+        fail .TrailingData {
+            offset: c.abs_pos()
+            remaining: rem
+            detail: "STMG: $rem trailing bytes"
+        }
+    }
+
+    GlobalSettings {
+        filter_behavior
+        volume_threshold
+        max_num_voices
+        max_num_dangerous_virt_voices
+        state_groups
+        switch_groups
+        rtpc_ramping
+        acoustic_textures
+    }
+}
+
+/// Parse a v145 Wwise SoundBank (`.bnk`) from `buf`.
+pub fn Bank.parse(buf: [u8]) -> Bank fails { wwise_format.WwiseFormatError } {
+    let tag_bkhd = port_bytes.FourCc.from_bytes(b"BKHD")
+    let tag_didx = port_bytes.FourCc.from_bytes(b"DIDX")
+    let tag_data = port_bytes.FourCc.from_bytes(b"DATA")
+    let tag_hirc = port_bytes.FourCc.from_bytes(b"HIRC")
+    let tag_stid = port_bytes.FourCc.from_bytes(b"STID")
+    let tag_init = port_bytes.FourCc.from_bytes(b"INIT")
+    let tag_stmg = port_bytes.FourCc.from_bytes(b"STMG")
+    let tag_envs = port_bytes.FourCc.from_bytes(b"ENVS")
+    let tag_plat = port_bytes.FourCc.from_bytes(b"PLAT")
+
+    let r = wwise_format.reader.Reader.new(buf)
+    let bank = Bank.empty()
+    while !r.is_empty() {
+        let fourcc = r.fourcc()?
+        let size = r.u32()?.to_u64()
+        let offset = r.pos()
+        let c = r.sub(size)?
+        bank.chunks.push(ChunkInfo { fourcc, offset, size })
+        if fourcc == tag_bkhd {
+            bank.header = parse_bkhd(mut c)?
+        } else if fourcc == tag_didx {
+            let count = size / 12
+            for _ in 0u64..count {
+                let id = c.u32()?
+                let moff = c.u32()?
+                let msize = c.u32()?
+                bank.media_index.push(MediaEntry { id, offset: moff, size: msize })
+            }
+        } else if fourcc == tag_data {
+            bank.data = .Some((offset, size))
+        } else if fourcc == tag_hirc {
+            parse_hirc(mut c, mut bank)?
+        } else if fourcc == tag_stid {
+            let _kind = c.u32()?
+            let n = c.u32()?.to_u64()
+            c.ensure_items(n, 5)?
+            for _ in 0u64..n {
+                let id = c.u32()?
+                let len = c.u8()?.to_u64()
+                bank.bank_names.push((id, c.string(len)?))
+            }
+        } else if fourcc == tag_init {
+            let n = c.u32()?.to_u64()
+            c.ensure_items(n, 5)?
+            for _ in 0u64..n {
+                let id = c.u32()?
+                bank.plugins.push((id, c.stz()?))
+            }
+        } else if fourcc == tag_stmg {
+            bank.global_settings = .Some(parse_stmg(mut c)?)
+        } else if fourcc == tag_envs {
+            for _ in 0u64..6u64 {
+                let enabled = c.u8()? != 0u8
+                let scaling = c.u8()?
+                let n = c.u16()?.to_u64()
+                let points = wwise_format.bnk.hirc.read_graph(mut c, n)?
+                bank.env_curves.push(EnvCurve { enabled, scaling, points })
+            }
+        } else if fourcc == tag_plat {
+            bank.custom_platform = .Some(c.stz()?)
+        }
+    }
+    bank
+}
+
+/// Return the in-bank media bytes (a complete or prefetch-truncated `.wem`) for a `DIDX` id.
+pub fn Bank.media(bank: Bank, buf: [u8], id: u32) -> Option<[u8]> from { buf } {
+    let .Some((data_off, data_size)) = bank.data else { return .None }
+    for i in 0u64..bank.media_index.len() {
+        let entry = bank.media_index[i]
+        if entry.id == id {
+            let e_off = entry.offset.to_u64()
+            let e_size = entry.size.to_u64()
+            if e_off > data_size || e_size > data_size - e_off {
+                return .None
+            }
+            if data_off > buf.len() || e_off > buf.len() - data_off {
+                return .None
+            }
+            let start = data_off + e_off
+            if e_size > buf.len() - start {
+                return .None
+            }
+            return .Some(buf[start..start + e_size])
+        }
+    }
+    .None
+}
+
+/// Look up the first parsed HIRC object with matching `id` without cloning.
+pub fn Bank.object(bank: Bank, id: u32) -> Option<view wwise_format.bnk.hirc.HircObject> from { bank } {
+    for i in 0u64..bank.hirc.len() {
+        if bank.hirc[i].id == id {
+            return bank.hirc.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Map a Wwise plugin id (`AkPluginType_id`) to its human-readable name, or `"?"` if unknown.
+pub fn plugin_name(id: u32) -> str {
+    match id {
+        0x0000_0000u32 | 0xFFFF_FFFFu32 => "None"
+        0x0000_0001u32 => "BANK"
+        0x0001_0001u32 => "PCM"
+        0x0002_0001u32 => "ADPCM"
+        0x0003_0001u32 => "XMA"
+        0x0004_0001u32 => "VORBIS"
+        0x0007_0001u32 => "PCMEX"
+        0x0008_0001u32 => "EXTERNAL_SOURCE"
+        0x000A_0001u32 => "AAC"
+        0x0010_0001u32 => "MIDI"
+        0x0011_0001u32 => "OPUSNX"
+        0x0013_0001u32 => "OPUS"
+        0x0014_0001u32 | 0x0015_0001u32 => "OPUS_WEM"
+        0x0064_0002u32 => "Wwise Sine"
+        0x0065_0002u32 => "Wwise Silence"
+        0x0066_0002u32 => "Wwise Tone Generator"
+        0x0069_0003u32 => "Wwise Parametric EQ"
+        0x006A_0003u32 => "Wwise Delay"
+        0x006C_0003u32 => "Wwise Compressor"
+        0x006D_0003u32 => "Wwise Expander"
+        0x006E_0003u32 => "Wwise Peak Limiter"
+        0x0073_0003u32 => "Wwise Matrix Reverb"
+        0x0074_0003u32 => "SoundSeed Impact"
+        0x0076_0003u32 => "Wwise RoomVerb"
+        0x0077_0002u32 => "SoundSeed Air Wind"
+        0x0078_0002u32 => "SoundSeed Air Woosh"
+        0x007D_0003u32 => "Wwise Flanger"
+        0x007E_0003u32 => "Wwise Guitar Distortion"
+        0x007F_0003u32 => "Wwise Convolution Reverb"
+        0x0081_0003u32 => "Wwise Meter"
+        0x0082_0003u32 => "Wwise Time Stretch"
+        0x0083_0003u32 => "Wwise Tremolo"
+        0x0084_0003u32 => "Wwise Recorder"
+        0x0087_0003u32 => "Wwise Stereo Delay"
+        0x0088_0003u32 => "Wwise Pitch Shifter"
+        0x008A_0003u32 => "Wwise Harmonizer"
+        0x008B_0003u32 => "Wwise Gain"
+        0x0094_0002u32 => "Wwise Synth One"
+        0x00AB_0003u32 => "Wwise Reflect"
+        0x00AE_0007u32 => "System (audio device)"
+        0x00B0_0007u32 => "Communication (audio device)"
+        0x00B1_0007u32 => "Controller Headphones (audio device)"
+        0x00B3_0007u32 => "Controller Speaker (audio device)"
+        0x00B5_0007u32 => "No Output (audio device)"
+        0x00B7_0002u32 => "SoundSeed Grain"
+        0x00BA_0003u32 => "Mastering Suite"
+        0x00BE_0003u32 => "Wwise 3D Audio Bed Mixer"
+        0x00C8_0002u32 => "Wwise Audio Input"
+        0x0199_0002u32 => "Wwise Motion Source"
+        0x01FB_0007u32 => "Wwise Motion (audio device)"
+        0x006E_1003u32 => "McDSP FutzBox"
+        0x0067_1003u32 => "McDSP ML1"
+        0x0003_1033u32 => "iZotope Trash Distortion"
+        0x0002_1033u32 => "iZotope Hybrid Reverb"
+        0x0000_0403u32 => "QAnalyzer (company 0x40, 'Plugin')"
+        _ => "?"
+    }
+}
