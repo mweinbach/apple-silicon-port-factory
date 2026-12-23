@@ -1,0 +1,513 @@
+/// Unit and 4-tier end-to-end differential tests for `x86_verify`.
+namespace x86_verify
+
+priv fn snap_tls() -> [u64; 16] needs { port_guest_mem.GuestMemSys } {
+    let out: [u64; 16] = [0u64; 16]
+    let i: u32 = 0u32
+    while i < 16u32 {
+        out[i.to_u64()] = port_guest_mem.GuestMemSys.tls_get(i)
+        i += 1u32
+    }
+    out
+}
+
+priv fn assert_tls_unchanged(before: [u64; 16]) needs { port_guest_mem.GuestMemSys } {
+    let after = snap_tls()
+    for i in 0u64..16u64 {
+        assert after[i] == before[i]
+    }
+}
+
+priv fn assert_jit_gate(report: SuiteReport) needs { std.sys.Env, port_guest_mem.GuestMemSys } {
+    if require_jit_from_env() {
+        assert port_guest_mem.jit_probe_writable()
+        assert report.skipped_no_jit == 0u64
+    }
+}
+
+/// Build a minimal valid PE32+ file-layout image with one executable `.text` section
+/// containing `text_code` at RVA `0x1000` (file offset `0x200`).
+priv fn build_minimal_pe_file(text_code: [u8]) -> Vec<u8> fails { port_bytes.BytesError } {
+    let total: u64 = 0x400u64
+    let buf = std.bytes.Bytes.zeroed(total)
+    let img = buf.slice_mut(0u64, total)
+    port_bytes.write_bytes(mut img, 0u64, b"MZ")?
+    port_bytes.write_u32_le(mut img, 0x3Cu64, 0x80u32)?
+    port_bytes.write_u32_le(mut img, 0x80u64, 0x0000_4550u32)?
+    port_bytes.write_u16_le(mut img, 0x84u64, pe_image.consts.IMAGE_FILE_MACHINE_AMD64)?
+    port_bytes.write_u16_le(mut img, 0x86u64, 1u16)?
+    port_bytes.write_u16_le(mut img, 0x94u64, 0xF0u16)?
+    port_bytes.write_u16_le(mut img, 0x96u64, 0x2022u16)?
+
+    let opt: u64 = 0x98u64
+    port_bytes.write_u16_le(mut img, opt, pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC)?
+    port_bytes.write_u32_le(mut img, opt + 16u64, 0x1000u32)?
+    port_bytes.write_u64_le(mut img, opt + 24u64, 0x1_8000_0000u64)?
+    port_bytes.write_u32_le(mut img, opt + 32u64, 0x1000u32)?
+    port_bytes.write_u32_le(mut img, opt + 36u64, 0x200u32)?
+    port_bytes.write_u32_le(mut img, opt + 56u64, 0x2000u32)?
+    port_bytes.write_u32_le(mut img, opt + 60u64, 0x200u32)?
+    port_bytes.write_u32_le(mut img, opt + 108u64, 16u32)?
+
+    let s0 = opt + 0xF0u64
+    port_bytes.write_bytes(mut img, s0, b".text")?
+    port_bytes.write_u32_le(mut img, s0 + 8u64, text_code.len().to_u32())?
+    port_bytes.write_u32_le(mut img, s0 + 12u64, 0x1000u32)?
+    port_bytes.write_u32_le(mut img, s0 + 16u64, 0x200u32)?
+    port_bytes.write_u32_le(mut img, s0 + 20u64, 0x200u32)?
+    port_bytes.write_u32_le(
+        mut img,
+        s0 + 36u64,
+        pe_image.consts.IMAGE_SCN_CNT_CODE
+            | pe_image.consts.IMAGE_SCN_MEM_EXECUTE
+            | pe_image.consts.IMAGE_SCN_MEM_READ,
+    )?
+    if !text_code.is_empty() {
+        port_bytes.write_bytes(mut img, 0x200u64, text_code)?
+    }
+    buf.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Diff engine & FlagMask unit tests (pure)
+// ---------------------------------------------------------------------------
+
+test "diff engine detects intentional gpr rip rflags xmm mxcsr stop and memory divergences" {
+    let base_cpu = x86_cpu.Cpu.new()
+    base_cpu.rip = 0x1000u64
+    base_cpu.gpr[0u64] = 0x1111u64
+    base_cpu.gpr[7u64] = 0x2222u64
+    base_cpu.cf = true
+    base_cpu.zf = false
+    base_cpu.xmm_set(3u8, 0xAAAAu64, 0xBBBBu64)
+    base_cpu.set_mxcsr(0x1F80u32)
+
+    let exp = CpuSnapshot.from_cpu(base_cpu, .Returned, 5u64)
+    let emem: Vec<u8> = [0x10u8, 0x20u8, 0x30u8, 0x40u8]
+    exp.add_memory(MemoryRegion.new("scratch", 0x8000u64, 0u64, move emem))
+
+    let mut_cpu = clone_cpu(base_cpu)
+    mut_cpu.rip = 0x1004u64
+    mut_cpu.gpr[7u64] = 0x9999u64
+    mut_cpu.zf = true
+    mut_cpu.xmm_set(3u8, 0xAAAAu64, 0xCCCCu64)
+    mut_cpu.set_mxcsr(0x3F80u32)
+
+    let act = CpuSnapshot.from_cpu(mut_cpu, .StepLimit, 5u64)
+    let amem: Vec<u8> = [0x10u8, 0x20u8, 0xFFu8, 0x40u8]
+    act.add_memory(MemoryRegion.new("scratch", 0x8000u64, 0u64, move amem))
+
+    // Identical snapshots yield zero diffs.
+    let same = CpuSnapshot.from_cpu(base_cpu, .Returned, 5u64)
+    let smem: Vec<u8> = [0x10u8, 0x20u8, 0x30u8, 0x40u8]
+    same.add_memory(MemoryRegion.new("scratch", 0x8000u64, 0u64, move smem))
+    assert diff_snapshots(exp, same, FlagMask.default()).is_empty()
+
+    let diffs = diff_snapshots(exp, act, FlagMask.default())
+    assert diffs.len() == 7u64
+    assert diffs[0u64] == .StopReason { expected: .Returned, actual: .StepLimit }
+    assert diffs[1u64] == .Rip { expected: 0x1000u64, actual: 0x1004u64 }
+    assert diffs[2u64] == .Gpr { reg: 7u8, expected: 0x2222u64, actual: 0x9999u64 }
+    assert diffs[3u64] == .Rflags {
+        mask: RFLAGS_OSZAPC
+        expected: RFLAG_CF
+        actual: RFLAG_CF | RFLAG_ZF
+    }
+    assert diffs[4u64] == .Xmm {
+        reg: 3u8
+        lo_exp: 0xAAAAu64
+        hi_exp: 0xBBBBu64
+        lo_act: 0xAAAAu64
+        hi_act: 0xCCCCu64
+    }
+    assert diffs[5u64] == .Mxcsr { expected: 0x1F80u32, actual: 0x3F80u32 }
+    assert diffs[6u64] == .Memory { offset: 2u64, expected: 0x30u8, actual: 0xFFu8 }
+}
+
+test "flag mask honors intel sdm defined vs undefined bits and strict mode" {
+    assert RFLAGS_OSZAPC == 0x8D5u32
+    assert FlagMask.default().effective_bits() == 0x8D5u32
+    assert FlagMask.mul_imul().bits == 0x801u32
+    assert FlagMask.logic().bits == 0x8C5u32
+    assert FlagMask.inc_dec().bits == 0x8D5u32
+    assert FlagMask.inc_dec_written().bits == 0x8D4u32
+    assert FlagMask.bt().bits == 0x041u32
+    assert FlagMask.bsf_bsr().bits == 0x040u32
+    assert FlagMask.for_shift(0u32, 64u32).bits == 0x8D5u32
+    assert FlagMask.for_shift(1u32, 64u32).bits == 0x8C5u32
+    assert FlagMask.for_shift(3u32, 64u32).bits == 0x0C5u32
+    assert FlagMask.for_shift(9u32, 8u32).bits == 0x0C4u32
+
+    assert FlagMask.for_mnemonic(.Mul).bits == 0x801u32
+    assert FlagMask.for_mnemonic(.Imul).bits == 0x801u32
+    assert FlagMask.for_mnemonic(.And).bits == 0x8C5u32
+    assert FlagMask.for_mnemonic(.Or).bits == 0x8C5u32
+    assert FlagMask.for_mnemonic(.Xor).bits == 0x8C5u32
+    assert FlagMask.for_mnemonic(.Bt).bits == 0x041u32
+    assert FlagMask.for_mnemonic(.Bsf).bits == 0x040u32
+    assert FlagMask.for_mnemonic(.Bsr).bits == 0x040u32
+
+    // Mask filtering: undefined ZF diff ignored by IMUL mask, caught by default/strict.
+    let c1 = x86_cpu.Cpu.new()
+    let c2 = x86_cpu.Cpu.new()
+    c1.cf = true
+    c1.of = false
+    c1.zf = false
+    c1.df = false
+    c2.cf = true
+    c2.of = false
+    c2.zf = true
+    c2.df = false
+    let s1 = CpuSnapshot.from_cpu(c1, .Returned, 1u64)
+    let s2 = CpuSnapshot.from_cpu(c2, .Returned, 1u64)
+    assert diff_snapshots(s1, s2, FlagMask.mul_imul()).is_empty()
+    assert diff_snapshots(s1, s2, FlagMask.default()).len() == 1u64
+    assert diff_snapshots(s1, s2, FlagMask.strict_all()).len() == 1u64
+
+    // DF difference ignored by default 0x8D5, caught by strict_all().
+    let d1 = x86_cpu.Cpu.new()
+    let d2 = x86_cpu.Cpu.new()
+    d2.df = true
+    let ds1 = CpuSnapshot.from_cpu(d1, .Returned, 1u64)
+    let ds2 = CpuSnapshot.from_cpu(d2, .Returned, 1u64)
+    assert diff_snapshots(ds1, ds2, FlagMask.default()).is_empty()
+    assert diff_snapshots(ds1, ds2, FlagMask.strict_all()).len() == 1u64
+
+    // Sequence dataflow: `imul rax, rcx` followed by `add rax, 1` restores all status flags.
+    let seq = x86_decode_mini.decode_all([0x48u8, 0x0Fu8, 0xAFu8, 0xC1u8, 0x48u8, 0x83u8, 0xC0u8, 0x01u8], 0x1000u64)?
+    assert FlagMask.for_insn(seq[0u64]).bits == 0x801u32
+    assert FlagMask.for_sequence(seq.view_of(), false).bits == 0x8D5u32
+    assert FlagMask.for_sequence(seq.view_of(), true).effective_bits() == 0xFFFF_FFFFu32
+
+    // Shift immediate inspection: `shl rax, 1` keeps OF; `shl rax, 2` masks OF & AF; `shl rax, 64` masks to 0.
+    let sh = x86_decode_mini.decode_all([0x48u8, 0xD1u8, 0xE0u8, 0x48u8, 0xC1u8, 0xE0u8, 0x02u8, 0x48u8, 0xC1u8, 0xE0u8, 0x40u8], 0x1000u64)?
+    assert FlagMask.for_insn(sh[0u64]).bits == 0x8C5u32
+    assert FlagMask.for_insn(sh[1u64]).bits == 0x0C5u32
+    assert FlagMask.for_insn(sh[2u64]).bits == 0x8D5u32
+}
+
+test "suite report format text and format json emit valid json" {
+    let rep = SuiteReport.new(.Tier2JitBlock)
+    rep.record("ok_case", .Pass, 3u64, 3u64, 0u64)
+    let diffs: Vec<DiffEntry> = [
+        .Gpr { reg: 0u8, expected: 1u64, actual: 2u64 },
+        .Rflags { mask: 0x8D5u32, expected: 0x01u32, actual: 0x41u32 },
+        .Xmm { reg: 1u8, lo_exp: 1u64, hi_exp: 2u64, lo_act: 3u64, hi_act: 4u64 },
+        .Mxcsr { expected: 0x1F80u32, actual: 0x3F80u32 },
+        .Memory { offset: 7u64, expected: 0xAAu8, actual: 0xBBu8 },
+        .StopReason { expected: .Returned, actual: .StepLimit },
+    ]
+    rep.record("bad \"case\"\\1", .Diverged { diffs: move diffs, steps: 2u64 }, 2u64, 2u64, 0u64)
+    rep.record("skip_case", .SkippedUnsupported { reason: "bailout" }, 0u64, 0u64, 0u64)
+    rep.record("nojit_case", .SkippedNoJit, 0u64, 0u64, 0u64)
+    rep.record("err_case", .Error { msg: "boom\nline2" }, 0u64, 0u64, 0u64)
+
+    assert rep.passed == 1u64
+    assert rep.diverged == 1u64
+    assert rep.skipped_unsupported == 1u64
+    assert rep.skipped_no_jit == 1u64
+    assert rep.errors == 1u64
+    assert rep.total() == 5u64
+    assert !rep.is_clean()
+
+    let txt = rep.format_text()
+    assert txt.contains("[tier2-jit-block]")
+    assert txt.contains("diverged=1")
+    assert txt.contains("DIVERGED")
+    assert txt.contains("SKIP_UNSUPPORTED")
+    assert txt.contains("SKIP_NO_JIT")
+    assert txt.contains("ERROR")
+
+    let js = rep.format_json()
+    let opts = std.json.ParseOptions { max_depth: std.json.MAX_DEPTH, surrogates: .Reject }
+    let doc = std.json.Doc.parse_with(js, opts)?
+    let root = doc.root()
+    let .Some(n_tier) = root.get("tier") else { assert false; return }
+    assert n_tier.as_str() == .Some("tier2-jit-block")
+    let .Some(n_pass) = root.get("passed") else { assert false; return }
+    assert n_pass.as_u64() == .Some(1u64)
+    let .Some(n_div) = root.get("diverged") else { assert false; return }
+    assert n_div.as_u64() == .Some(1u64)
+    let .Some(n_su) = root.get("skipped_unsupported") else { assert false; return }
+    assert n_su.as_u64() == .Some(1u64)
+    let .Some(n_nj) = root.get("skipped_no_jit") else { assert false; return }
+    assert n_nj.as_u64() == .Some(1u64)
+    let .Some(n_err) = root.get("errors") else { assert false; return }
+    assert n_err.as_u64() == .Some(1u64)
+    let .Some(cases_node) = root.get("cases") else { assert false; return }
+    assert cases_node.len() == 5u64
+    let .Some(c1) = cases_node.at(1u64) else { assert false; return }
+    let .Some(c1_name) = c1.get("name") else { assert false; return }
+    assert c1_name.as_str() == .Some("bad \"case\"\\1")
+    let .Some(c1_diffs) = c1.get("diffs") else { assert false; return }
+    assert c1_diffs.len() == 6u64
+}
+
+test "verify rng is deterministic and env gate parses truthy values" {
+    let r1 = VerifyRng.new(0u64)
+    let r2 = VerifyRng.new(0u64)
+    for _ in 0u64..16u64 {
+        assert r1.next_u64() == r2.next_u64()
+    }
+    let r0 = VerifyRng.new(0u64)
+    let r3 = VerifyRng.new(1u64)
+    assert r0.next_u64() != r3.next_u64()
+
+    provide { std.sys.Env.Test } {
+        assert !require_jit_from_env()
+        std.sys.Env.Test.set(ENV_REQUIRE_JIT, "1")
+        assert require_jit_from_env()
+        std.sys.Env.Test.set(ENV_REQUIRE_JIT, "true")
+        assert require_jit_from_env()
+        std.sys.Env.Test.set(ENV_REQUIRE_JIT, "0")
+        assert !require_jit_from_env()
+    }
+}
+
+test "verify pe blocks audits executable section without executing code" {
+    let text: Vec<u8> = []
+    // Block 0 (JIT-eligible): xor rax, rax; add rax, 7; ret
+    push_slice(mut text, [0x48u8, 0x31u8, 0xC0u8, 0x48u8, 0x83u8, 0xC0u8, 0x07u8, 0xC3u8])
+    // Padding: int3 int3
+    push_slice(mut text, [0xCCu8, 0xCCu8])
+    // Block 1 (decode ok, JIT bailout on cpuid): cpuid
+    push_slice(mut text, [0x0Fu8, 0xA2u8])
+    // Block 2 (decode ok, JIT-eligible): ret
+    text.push(0xC3u8)
+
+    let pe_bytes = build_minimal_pe_file(text.view_of())?
+    let audit = verify_pe_blocks(pe_bytes.view_of(), 16u64)?
+    assert audit.exec_sections == 1u64
+    assert audit.blocks_sampled == 3u64
+    assert audit.blocks_decoded == 3u64
+    assert audit.blocks_decode_failed == 0u64
+    assert audit.blocks_jit_compiled == 2u64
+    assert audit.blocks_jit_bailed == 1u64
+    assert audit.blocks[0u64].jit_eligible
+    assert !audit.blocks[1u64].jit_eligible
+    assert audit.blocks[2u64].jit_eligible
+
+    // Cap enforcement (`max_blocks = 1`).
+    let capped = verify_pe_blocks(pe_bytes.view_of(), 1u64)?
+    assert capped.blocks_sampled == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. Explicit known divergences in untouched sibling packages (TEST-ONLY)
+// ---------------------------------------------------------------------------
+
+/// `SuiteReport.diverged` ALWAYS counts every divergence honestly. This table is
+/// used strictly by the test assertions below to distinguish documented upstream
+/// bugs in read-only sibling packages (`x86-jit`, `x86-aot-cache`) from new
+/// regressions.
+@derive(Eq)
+priv struct KnownDivergence {
+    tier: VerifyTier
+    case_name: str
+    expected_diffs: u64
+    reason: str
+}
+
+priv fn known_divergences() -> Vec<KnownDivergence> {
+    [
+        // REAL DIVERGENCE in `blood/packages/x86-jit/cache.blood` (`run_jit_loop_with`):
+        // Direct `call rel32` to a host target sets `blk_static_host_call = true` and
+        // delegates to `x86_interp.step_with`, leaving `[RSP - 8 .. RSP)` untouched.
+        // Indirect `call r/m64` (e.g. `call rax`, `FF D0`) has `branch_target == 0`, so
+        // `run_jit_loop_with` enters the JIT block, which runs `emit_push_return_rip`
+        // (writing the 8-byte `return_rip` to `[RSP - 8 .. RSP)`), then pops it and
+        // restores `RSP += 8`. `RSP`, `RIP`, GPRs, and `StopReason.HostCall` match,
+        // but the 8 stack bytes immediately below `RSP` remain clobbered vs `x86_interp`.
+        KnownDivergence {
+            tier: .Tier3JitLoop
+            case_name: "hostcall_indirect_rax"
+            expected_diffs: 8u64
+            reason: "x86-jit run_jit_loop_with clobbers [RSP-8..RSP) on indirect call HostCall"
+        },
+    ]
+}
+
+priv fn expected_known_diffs(tier: VerifyTier, name: str) -> Option<u64> {
+    let list = known_divergences()
+    for i in 0u64..list.len() {
+        if list[i].tier == tier && list[i].case_name == name && !list[i].reason.is_empty() {
+            return .Some(list[i].expected_diffs)
+        }
+    }
+    .None
+}
+
+priv fn assert_report_only_known_divergences(report: SuiteReport) needs { std.r#test.Asserts } {
+    std.r#test.assert_msg(report.errors == 0u64, report.format_text())
+    let matched_known: u64 = 0u64
+    for i in 0u64..report.cases.len() {
+        let c = report.cases[i]
+        if c.verdict is .Diverged { diffs, .. } {
+            if expected_known_diffs(report.tier, c.name) is .Some(exp_n) {
+                std.r#test.assert_msg(diffs.len() == exp_n, report.format_text())
+                if c.name == "hostcall_indirect_rax" {
+                    let base = STACK_REGION_LOGICAL_OFFSET + DEFAULT_STACK_WATCH_BYTES - DEFAULT_STACK_HEADROOM - 8u64
+                    for di in 0u64..diffs.len() {
+                        assert diffs[di] is .Memory { offset, expected: 0x5Au8, actual: _ } && offset == base + di
+                    }
+                }
+                matched_known += 1u64
+            } else {
+                std.r#test.fail_msg("unexpected divergence:\n${report.format_text()}")
+            }
+        }
+    }
+    // Honest accounting: `SuiteReport.diverged` still equals every divergence observed.
+    assert report.diverged == matched_known
+}
+
+// ---------------------------------------------------------------------------
+// 3. Full 200+ curated corpus across Tiers 1, 2, 3, and 4
+// ---------------------------------------------------------------------------
+
+test "curated corpus passes tier 1 decode sanity and exact length coverage" {
+    let corpus = builtin_corpus()
+    assert corpus.len() == 207u64
+    let rep = run_tier1_suite(corpus.view_of())
+    std.r#test.assert_msg(rep.diverged == 0u64 && rep.errors == 0u64 && rep.skipped_unsupported == 0u64, rep.format_text())
+    assert rep.passed == 207u64
+}
+
+test "curated corpus passes tier 2 single block interp vs jit" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let tls = snap_tls()
+        let corpus = builtin_corpus()
+        let rep = run_tier2_suite(corpus.view_of())
+        assert_jit_gate(rep)
+        assert rep.total() == 207u64
+        if rep.skipped_no_jit == 0u64 {
+            assert_report_only_known_divergences(rep)
+            assert rep.passed == 193u64
+            assert rep.skipped_unsupported == 14u64
+            assert rep.diverged == 0u64
+            assert rep.errors == 0u64
+        }
+        assert_tls_unchanged(tls)
+    }
+}
+
+test "curated corpus passes tier 3 multi block jit loop with chaining and hostcall" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let tls = snap_tls()
+        let corpus = builtin_corpus()
+        let rep = run_tier3_suite(corpus.view_of(), true)
+        assert_jit_gate(rep)
+        assert rep.total() == 207u64
+        if rep.skipped_no_jit == 0u64 {
+            assert_report_only_known_divergences(rep)
+            assert rep.passed == 206u64
+            assert rep.diverged == 1u64
+            assert rep.skipped_unsupported == 0u64
+            assert rep.errors == 0u64
+        }
+        // Also verify without chaining on the same corpus.
+        let rep_nc = run_tier3_suite(corpus.view_of(), false)
+        assert_jit_gate(rep_nc)
+        if rep_nc.skipped_no_jit == 0u64 {
+            assert_report_only_known_divergences(rep_nc)
+            assert rep_nc.passed == 206u64
+            assert rep_nc.diverged == 1u64
+            assert rep_nc.skipped_unsupported == 0u64
+            assert rep_nc.errors == 0u64
+        }
+        assert_tls_unchanged(tls)
+    }
+}
+
+test "curated corpus passes tier 4 aot serialize decode wx load round trip" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let tls = snap_tls()
+        let corpus = builtin_corpus()
+        let rep = run_tier4_suite(corpus.view_of())
+        assert_jit_gate(rep)
+        assert rep.total() == 207u64
+        if rep.skipped_no_jit == 0u64 {
+            assert_report_only_known_divergences(rep)
+            assert rep.passed == 204u64
+            assert rep.skipped_unsupported == 3u64
+            assert rep.diverged == 0u64
+            assert rep.errors == 0u64
+        }
+        assert_tls_unchanged(tls)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. 240 deterministic seeded randomized fuzz cases across Tiers 1, 2, and 3
+// ---------------------------------------------------------------------------
+
+test "deterministic seeded fuzz suite 240 cases passes tiers 1 2 and 3" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let tls = snap_tls()
+        let seed: u64 = 0x5836_5645_5249_4659u64
+        let fuzz = generate_fuzz_cases(seed, 240u64)
+        let fuzz_again = generate_fuzz_cases(seed, 240u64)
+        assert fuzz.len() == 240u64
+        assert fuzz[0u64].code == fuzz_again[0u64].code
+        assert fuzz[239u64].code == fuzz_again[239u64].code
+
+        let t1 = run_tier1_suite(fuzz.view_of())
+        std.r#test.assert_msg(t1.passed == 240u64, t1.format_text())
+
+        let t2 = run_tier2_suite(fuzz.view_of())
+        assert_jit_gate(t2)
+        if t2.skipped_no_jit == 0u64 {
+            std.r#test.assert_msg(t2.errors == 0u64 && t2.diverged == 0u64 && t2.skipped_unsupported == 0u64, t2.format_text())
+            assert t2.passed == 240u64
+            let t3 = run_tier3_suite(fuzz.view_of(), true)
+            std.r#test.assert_msg(t3.errors == 0u64 && t3.diverged == 0u64 && t3.skipped_unsupported == 0u64, t3.format_text())
+            assert t3.passed == 240u64
+        }
+        assert_tls_unchanged(tls)
+    }
+}
+
+test "midblock step limit matches on tier 2 and tier 3 and exposes aot overshoot" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let tls = snap_tls()
+        let avail = jit_available()
+        assert !require_jit_from_env() || avail
+        // 3-instruction block: `add rax, 1; add rcx, 2; ret` with `max_steps = 1`.
+        let code = code_ret([0x48u8, 0x83u8, 0xC0u8, 0x01u8, 0x48u8, 0x83u8, 0xC1u8, 0x02u8])
+        let c = VerifyCase.new("midblock_step_limit_1", move code, x86_cpu.Cpu.new(), [], 1u64, FlagMask.strict_all())
+        let v2 = run_tier2_case(c)
+        let v3 = run_tier3_case(c, true)
+        let v4 = run_tier4_case(c)
+        if avail {
+            assert v2 == .Pass
+            assert v3 == .Pass
+            // REAL DIVERGENCE in `blood/packages/x86-aot-cache/loader.blood` (`LoadedAot.run_with_interp`):
+            // Unlike `x86_jit.run_jit_loop_with`, it does not check `remaining < blk_insns`
+            // before calling `exec_block_with_buf`, which enters at word 0 (skipping the
+            // chained-entry budget check) and runs all 3 instructions instead of 1.
+            assert v4 is .Diverged { diffs, steps: 3u64 } && diffs.len() >= 4u64
+        } else {
+            assert v2 == .SkippedNoJit
+            assert v3 == .SkippedNoJit
+            assert v4 == .SkippedNoJit
+        }
+        assert_tls_unchanged(tls)
+    }
+}
+
+test "tier 2 sdm flag mask and require jit env gate succeed on jit capable host" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let required = require_jit_from_env()
+        let avail = jit_available()
+        assert !required || avail
+        let c = VerifyCase.new("smoke_ret", code_ret([0x48u8, 0x31u8, 0xC0u8]), x86_cpu.Cpu.new(), [], 8u64, FlagMask.default())
+        c.use_sdm_flag_mask = true
+        let v2 = run_tier2_case(c)
+        let v3 = run_tier3_case(c, true)
+        let v4 = run_tier4_case(c)
+        assert (v2 == .Pass) == avail
+        assert (v2 == .SkippedNoJit) == !avail
+        assert (v3 == .Pass) == avail
+        assert (v4 == .Pass) == avail
+    }
+}

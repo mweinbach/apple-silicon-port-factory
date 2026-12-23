@@ -1,0 +1,615 @@
+/// Built-in curated deterministic x86-64 differential verification corpus (120+ cases).
+///
+/// Covers:
+/// - `ADD`/`ADC`/`SUB`/`SBB`/`CMP`/`INC`/`DEC`/`NEG`/`NOT`/`AND`/`OR`/`XOR`/`TEST`
+///   across 8/16/32/64-bit operands (plus legacy high-byte `AH`/`CH`) and boundary values
+///   (`0`, `1`, `-1`, `0x7F`, `0x80`, `0x7FFF_FFFF`, `0x8000_0000`, `i64.MIN`, `i64.MAX`, `u64.MAX`).
+/// - `SHL`/`SHR`/`SAR` (counts `0`, `1`, `8`, `31`, `32`, `63`, `64`, and `CL`).
+/// - `IMUL` (1-op widening, 2-op, and 3-op `imm8`/`imm32`).
+/// - `MOVZX`/`MOVSX`/`MOVSXD`/`CDQE`/`CQO`/`LEA` (complex SIB + disp, RIP-relative).
+/// - `PUSH`/`POP`/`CALL`/`RET` (including `push rsp`, 16-bit push/pop, `ret imm16`, indirect call).
+/// - `Jcc` (all 16 condition codes, both taken and untaken) + backward loop + branching loop.
+/// - `CMOVcc` (taken & untaken, incl. 32-bit untaken zero-extension) and `SETcc`.
+/// - `XCHG` (reg-reg & implicit-lock reg-mem) and `CMPXCHG` (equal & unequal).
+/// - Scalar & 128-bit SSE2: `MOVSS`/`MOVSD`/`ADDSS`/`ADDSD`/`SUBSS`/`SUBSD`/`MULSS`/
+///   `MULSD`/`DIVSS`/`DIVSD`/`SQRTSS`/`SQRTSD`/`UCOMISS`/`UCOMISD`/`CVTSI2SD`/`CVTTSD2SI`/
+///   `MOVUPS`/`MOVDQU`/`MOVAPS`/`ANDPD`/`XORPS` (16-byte-aligned addresses for `MOVAPS`/`ANDPD`),
+///   including NaN payload preservation, indefinite QNaNs, `-0.0`, and non-default `MXCSR` bailout.
+/// - Unaligned GPR memory loads/stores at `+1`, `+3`, and `+7`.
+/// - Tier 3 `HostCall` interception (direct `call rel32`, indirect `call rax`, tail `jmp rax`).
+namespace x86_verify
+
+priv const BIT_RSI: u16 = 1u16 << 6
+priv const BIT_RDI: u16 = 1u16 << 7
+priv const BIT_RSI_RDI: u16 = BIT_RSI | BIT_RDI
+
+priv const I64_MIN_U: u64 = 0x8000_0000_0000_0000u64
+priv const I64_MAX_U: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+priv const U64_MAX_U: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv fn push_slice(mut dst: Vec<u8>, src: [u8]) {
+    for b in src {
+        dst.push(b)
+    }
+}
+
+priv fn push_u64_le(mut dst: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        dst.push(((v >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn code_ret(body: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(body.len() + 1u64)
+    push_slice(mut v, body)
+    v.push(0xC3u8)
+    v
+}
+
+priv fn code_raw(body: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(body.len())
+    push_slice(mut v, body)
+    v
+}
+
+priv fn set_all_flags(mut cpu: x86_cpu.Cpu, cf: bool, pf: bool, zf: bool, sf: bool, of: bool) {
+    cpu.cf = cf
+    cpu.set_pf(pf)
+    cpu.zf = zf
+    cpu.sf = sf
+    cpu.of = of
+}
+
+priv fn cpu_ac(rax: u64, rcx: u64, cf: bool, of: bool) -> x86_cpu.Cpu {
+    let c = x86_cpu.Cpu.new()
+    c.gpr[x86_cpu.GPR_RAX] = rax
+    c.gpr[x86_cpu.GPR_RCX] = rcx
+    c.gpr[x86_cpu.GPR_RDX] = 0x1111_2222_3333_4444u64
+    c.cf = cf
+    c.of = of
+    c.zf = !cf
+    c.sf = of
+    c.set_pf(cf)
+    c
+}
+
+priv fn cpu_xmm2(lo0: u64, hi0: u64, lo1: u64, hi1: u64) -> x86_cpu.Cpu {
+    let c = x86_cpu.Cpu.new()
+    c.xmm_set(0u8, lo0, hi0)
+    c.xmm_set(1u8, lo1, hi1)
+    c.xmm_set(2u8, 0xAAAA_BBBB_CCCC_DDDDu64, 0x1234_5678_9ABC_DEF0u64)
+    c.gpr[x86_cpu.GPR_RSI] = 0x100u64 // 16-byte aligned in scratch
+    c.gpr[x86_cpu.GPR_RDI] = 0x200u64
+    c
+}
+
+priv fn default_pattern_scratch() -> Vec<u8> {
+    let s: Vec<u8> = Vec.with_capacity(0x300u64)
+    for i in 0u64..0x300u64 {
+        s.push(((i * 37u64 + 13u64) & 0xFFu64).to_u8())
+    }
+    s
+}
+
+priv fn add_case(
+    mut out: Vec<VerifyCase>,
+    name: str,
+    move code: Vec<u8>,
+    move cpu: x86_cpu.Cpu,
+) {
+    let empty: Vec<u8> = []
+    out.push(VerifyCase.new(name, move code, move cpu, move empty, DEFAULT_MAX_STEPS, FlagMask.default()))
+}
+
+priv fn add_mem_case(
+    mut out: Vec<VerifyCase>,
+    name: str,
+    move code: Vec<u8>,
+    move cpu: x86_cpu.Cpu,
+    move scratch: Vec<u8>,
+    scratch_regs: u16,
+) {
+    let vc = VerifyCase.new(name, move code, move cpu, move scratch, DEFAULT_MAX_STEPS, FlagMask.default())
+    vc.scratch_regs = scratch_regs
+    out.push(move vc)
+}
+
+priv fn push_alu_cases(mut out: Vec<VerifyCase>) {
+    // ADD (8/16/32/64 + AH/CH)
+    add_case(mut out, "add_8_ov_0x7f_1", code_ret([0x00u8, 0xC8u8]), cpu_ac(0xDEAD_BEEF_CAFE_007Fu64, 1u64, true, false))
+    add_case(mut out, "add_8_carry_0xff_1", code_ret([0x00u8, 0xC8u8]), cpu_ac(0x1234_5678_9ABC_DEFFu64, 1u64, false, true))
+    add_case(mut out, "add_8_ah_ch", code_ret([0x00u8, 0xECu8]), cpu_ac(0x0000_0000_0000_7F11u64, 0x0000_0000_0000_0122u64, false, false))
+    add_case(mut out, "add_16_ov_0x7fff_1", code_ret([0x66u8, 0x01u8, 0xC8u8]), cpu_ac(0xAAAA_BBBB_CCCC_7FFFu64, 1u64, false, false))
+    add_case(mut out, "add_32_zeroext_ov", code_ret([0x01u8, 0xC8u8]), cpu_ac(0xDEAD_BEEF_7FFF_FFFFu64, 1u64, false, false))
+    add_case(mut out, "add_64_i64max_1", code_ret([0x48u8, 0x01u8, 0xC8u8]), cpu_ac(I64_MAX_U, 1u64, false, false))
+    add_case(mut out, "add_64_u64max_1", code_ret([0x48u8, 0x01u8, 0xC8u8]), cpu_ac(U64_MAX_U, 1u64, false, true))
+    add_case(mut out, "add_64_zero_zero", code_ret([0x48u8, 0x01u8, 0xC8u8]), cpu_ac(0u64, 0u64, true, true))
+    add_case(mut out, "add_64_neg1_neg1", code_ret([0x48u8, 0x01u8, 0xC8u8]), cpu_ac(U64_MAX_U, U64_MAX_U, false, false))
+
+    // ADC (8/16/32/64)
+    add_case(mut out, "adc_8_cf1_wrap", code_ret([0x10u8, 0xC8u8]), cpu_ac(0xFFu64, 0u64, true, false))
+    add_case(mut out, "adc_8_cf1_0x7f", code_ret([0x10u8, 0xC8u8]), cpu_ac(0x7Fu64, 0u64, true, false))
+    add_case(mut out, "adc_16_cf1_ffff", code_ret([0x66u8, 0x11u8, 0xC8u8]), cpu_ac(0xFFFFu64, 0xFFFFu64, true, false))
+    add_case(mut out, "adc_32_cf1_7fffffff", code_ret([0x11u8, 0xC8u8]), cpu_ac(0x5555_0000_7FFF_FFFFu64, 0u64, true, false))
+    add_case(mut out, "adc_64_cf1_u64max_u64max", code_ret([0x48u8, 0x11u8, 0xC8u8]), cpu_ac(U64_MAX_U, U64_MAX_U, true, false))
+    add_case(mut out, "adc_64_cf0_u64max_1", code_ret([0x48u8, 0x11u8, 0xC8u8]), cpu_ac(U64_MAX_U, 1u64, false, false))
+
+    // SUB (8/16/32/64)
+    add_case(mut out, "sub_8_borrow_0_1", code_ret([0x28u8, 0xC8u8]), cpu_ac(0xAABB_0000u64, 1u64, false, false))
+    add_case(mut out, "sub_8_ov_0x80_1", code_ret([0x28u8, 0xC8u8]), cpu_ac(0x80u64, 1u64, false, false))
+    add_case(mut out, "sub_16_ov_0x8000_1", code_ret([0x66u8, 0x29u8, 0xC8u8]), cpu_ac(0x8000u64, 1u64, false, false))
+    add_case(mut out, "sub_32_self_zeroext", code_ret([0x29u8, 0xC0u8]), cpu_ac(0xAAAA_5555_1234_5678u64, 0u64, true, true))
+    add_case(mut out, "sub_64_i64min_1", code_ret([0x48u8, 0x29u8, 0xC8u8]), cpu_ac(I64_MIN_U, 1u64, false, false))
+    add_case(mut out, "sub_64_0_i64min", code_ret([0x48u8, 0x29u8, 0xC8u8]), cpu_ac(0u64, I64_MIN_U, false, false))
+
+    // SBB (8/16/32/64)
+    add_case(mut out, "sbb_8_cf1_0_0", code_ret([0x18u8, 0xC8u8]), cpu_ac(0u64, 0u64, true, false))
+    add_case(mut out, "sbb_16_cf1_0_ffff", code_ret([0x66u8, 0x19u8, 0xC8u8]), cpu_ac(0u64, 0xFFFFu64, true, false))
+    add_case(mut out, "sbb_32_cf1_80000000_0", code_ret([0x19u8, 0xC8u8]), cpu_ac(0x8000_0000u64, 0u64, true, false))
+    add_case(mut out, "sbb_64_cf1_0_u64max", code_ret([0x48u8, 0x19u8, 0xC8u8]), cpu_ac(0u64, U64_MAX_U, true, false))
+    add_case(mut out, "sbb_64_cf1_i64min_0", code_ret([0x48u8, 0x19u8, 0xC8u8]), cpu_ac(I64_MIN_U, 0u64, true, false))
+
+    // CMP (8/16/32/64)
+    add_case(mut out, "cmp_8_eq_0x80", code_ret([0x38u8, 0xC8u8]), cpu_ac(0x80u64, 0x80u64, true, true))
+    add_case(mut out, "cmp_16_7fff_8000", code_ret([0x66u8, 0x39u8, 0xC8u8]), cpu_ac(0x7FFFu64, 0x8000u64, false, false))
+    add_case(mut out, "cmp_32_7fffffff_80000000", code_ret([0x39u8, 0xC8u8]), cpu_ac(0x7FFF_FFFFu64, 0x8000_0000u64, false, false))
+    add_case(mut out, "cmp_64_i64max_i64min", code_ret([0x48u8, 0x39u8, 0xC8u8]), cpu_ac(I64_MAX_U, I64_MIN_U, false, false))
+
+    // INC / DEC (verify CF preservation across all widths)
+    add_case(mut out, "inc_8_0x7f_keeps_cf1", code_ret([0xFEu8, 0xC0u8]), cpu_ac(0x7Fu64, 0u64, true, false))
+    add_case(mut out, "inc_8_0xff_keeps_cf0", code_ret([0xFEu8, 0xC0u8]), cpu_ac(0xFFu64, 0u64, false, true))
+    add_case(mut out, "inc_16_0xffff_keeps_cf1", code_ret([0x66u8, 0xFFu8, 0xC0u8]), cpu_ac(0x1234_FFFFu64, 0u64, true, false))
+    add_case(mut out, "inc_32_0x7fffffff_zeroext", code_ret([0xFFu8, 0xC0u8]), cpu_ac(0xFFFF_0000_7FFF_FFFFu64, 0u64, false, false))
+    add_case(mut out, "inc_64_i64max_keeps_cf1", code_ret([0x48u8, 0xFFu8, 0xC0u8]), cpu_ac(I64_MAX_U, 0u64, true, false))
+    add_case(mut out, "inc_64_u64max_keeps_cf0", code_ret([0x48u8, 0xFFu8, 0xC0u8]), cpu_ac(U64_MAX_U, 0u64, false, true))
+    add_case(mut out, "dec_8_0_keeps_cf0", code_ret([0xFEu8, 0xC8u8]), cpu_ac(0u64, 0u64, false, true))
+    add_case(mut out, "dec_8_0x80_keeps_cf1", code_ret([0xFEu8, 0xC8u8]), cpu_ac(0x80u64, 0u64, true, false))
+    add_case(mut out, "dec_16_1_keeps_cf1", code_ret([0x66u8, 0xFFu8, 0xC8u8]), cpu_ac(1u64, 0u64, true, false))
+    add_case(mut out, "dec_32_0x80000000", code_ret([0xFFu8, 0xC8u8]), cpu_ac(0x8000_0000u64, 0u64, false, false))
+    add_case(mut out, "dec_64_i64min_keeps_cf1", code_ret([0x48u8, 0xFFu8, 0xC8u8]), cpu_ac(I64_MIN_U, 0u64, true, false))
+
+    // NEG / NOT
+    add_case(mut out, "neg_8_0", code_ret([0xF6u8, 0xD8u8]), cpu_ac(0u64, 0u64, true, true))
+    add_case(mut out, "neg_8_0x80", code_ret([0xF6u8, 0xD8u8]), cpu_ac(0x80u64, 0u64, false, false))
+    add_case(mut out, "neg_16_1", code_ret([0x66u8, 0xF7u8, 0xD8u8]), cpu_ac(1u64, 0u64, false, false))
+    add_case(mut out, "neg_32_0x80000000", code_ret([0xF7u8, 0xD8u8]), cpu_ac(0xAAAA_0000_8000_0000u64, 0u64, false, false))
+    add_case(mut out, "neg_64_i64min", code_ret([0x48u8, 0xF7u8, 0xD8u8]), cpu_ac(I64_MIN_U, 0u64, false, false))
+    let nf = cpu_ac(0xDEAD_BEEF_0F0F_55AAu64, 0u64, true, true)
+    set_all_flags(mut nf, true, true, true, true, true)
+    add_case(mut out, "not_8_preserves_flags", code_ret([0xF6u8, 0xD0u8]), clone_cpu(nf))
+    add_case(mut out, "not_16_preserves_flags", code_ret([0x66u8, 0xF7u8, 0xD0u8]), clone_cpu(nf))
+    add_case(mut out, "not_32_zeroext_preserves_flags", code_ret([0xF7u8, 0xD0u8]), clone_cpu(nf))
+    add_case(mut out, "not_64_preserves_flags", code_ret([0x48u8, 0xF7u8, 0xD0u8]), move nf)
+
+    // AND / OR / XOR / TEST
+    add_case(mut out, "and_8_clears_cf_of", code_ret([0x20u8, 0xC8u8]), cpu_ac(0xF3u64, 0x3Fu64, true, true))
+    add_case(mut out, "and_16_zero", code_ret([0x66u8, 0x21u8, 0xC8u8]), cpu_ac(0x5555u64, 0xAAAAu64, true, true))
+    add_case(mut out, "and_32_parity_odd", code_ret([0x21u8, 0xC8u8]), cpu_ac(0xFFFF_FFFFu64, 7u64, true, true))
+    add_case(mut out, "and_64_parity_even_sign", code_ret([0x48u8, 0x21u8, 0xC8u8]), cpu_ac(U64_MAX_U, 0x8000_0000_0000_0003u64, true, true))
+    add_case(mut out, "or_8_sign", code_ret([0x08u8, 0xC8u8]), cpu_ac(1u64, 0x80u64, true, true))
+    add_case(mut out, "or_16_zero", code_ret([0x66u8, 0x09u8, 0xC8u8]), cpu_ac(0u64, 0u64, true, true))
+    add_case(mut out, "or_32_zeroext", code_ret([0x09u8, 0xC8u8]), cpu_ac(0x1111_2222_0000_000Fu64, 0xF0u64, true, true))
+    add_case(mut out, "or_64_i64min", code_ret([0x48u8, 0x09u8, 0xC8u8]), cpu_ac(1u64, I64_MIN_U, true, true))
+    add_case(mut out, "xor_8_self", code_ret([0x30u8, 0xC0u8]), cpu_ac(0xAAu64, 0u64, true, true))
+    add_case(mut out, "xor_16_invert", code_ret([0x66u8, 0x31u8, 0xC8u8]), cpu_ac(0x1234u64, 0xFFFFu64, true, true))
+    add_case(mut out, "xor_32_self_zeroext", code_ret([0x31u8, 0xC0u8]), cpu_ac(0xDEAD_BEEF_CAFE_BABEu64, 0u64, true, true))
+    add_case(mut out, "xor_64_all_ones", code_ret([0x48u8, 0x31u8, 0xC8u8]), cpu_ac(0x0123_4567_89AB_CDEFu64, U64_MAX_U, true, true))
+    add_case(mut out, "test_8_zero", code_ret([0x84u8, 0xC8u8]), cpu_ac(0x0Fu64, 0xF0u64, true, true))
+    add_case(mut out, "test_16_sign", code_ret([0x66u8, 0x85u8, 0xC8u8]), cpu_ac(0x8000u64, 0xFFFFu64, true, true))
+    add_case(mut out, "test_32_nz", code_ret([0x85u8, 0xC8u8]), cpu_ac(0x8000_0003u64, 0x8000_0003u64, true, true))
+    let t64: Vec<u8> = [0x48u8, 0xF7u8, 0xC0u8]
+    push_u32_le(mut t64, 0x7FFF_FFFFu32)
+    t64.push(0xC3u8)
+    add_case(mut out, "test_64_imm32", move t64, cpu_ac(0x8000_0000_8000_0003u64, 0u64, true, true))
+}
+
+priv fn push_shift_and_imul_cases(mut out: Vec<VerifyCase>) {
+    // SHL (counts 0, 1, 8, 31, 32, 63, 64, CL)
+    add_case(mut out, "shl_32_cnt0_zeroext", code_ret([0xC1u8, 0xE0u8, 0x00u8]), cpu_ac(0xDEAD_BEEF_1234_5678u64, 0u64, true, true))
+    add_case(mut out, "shl_32_cnt1_ov", code_ret([0xD1u8, 0xE0u8]), cpu_ac(0x8000_0001u64, 0u64, false, false))
+    add_case(mut out, "shl_32_cnt31", code_ret([0xC1u8, 0xE0u8, 0x1Fu8]), cpu_ac(1u64, 0u64, true, true))
+    add_case(mut out, "shl_32_cnt32_masked0", code_ret([0xC1u8, 0xE0u8, 0x20u8]), cpu_ac(0x5555_6666_8000_0001u64, 0u64, true, false))
+    add_case(mut out, "shl_64_cnt1_no_ov", code_ret([0x48u8, 0xD1u8, 0xE0u8]), cpu_ac(0xC000_0000_0000_0000u64, 0u64, false, true))
+    add_case(mut out, "shl_64_cnt32", code_ret([0x48u8, 0xC1u8, 0xE0u8, 0x20u8]), cpu_ac(0x0000_0001_8000_0001u64, 0u64, false, false))
+    add_case(mut out, "shl_64_cnt63", code_ret([0x48u8, 0xC1u8, 0xE0u8, 0x3Fu8]), cpu_ac(1u64, 0u64, true, true))
+    add_case(mut out, "shl_64_cnt64_masked0", code_ret([0x48u8, 0xC1u8, 0xE0u8, 0x40u8]), cpu_ac(0x1234_5678_9ABC_DEF0u64, 0u64, true, true))
+    add_case(mut out, "shl_8_cnt8_overwidth", code_ret([0xC0u8, 0xE0u8, 0x08u8]), cpu_ac(0xFFu64, 0u64, false, false))
+    add_case(mut out, "shl_64_cl_63", code_ret([0x48u8, 0xD3u8, 0xE0u8]), cpu_ac(3u64, 63u64, false, false))
+
+    // SHR (counts 0, 1, 31, 32, 63, 64, CL)
+    add_case(mut out, "shr_32_cnt0_zeroext", code_ret([0xC1u8, 0xE8u8, 0x00u8]), cpu_ac(0xCAFE_BABE_8000_0001u64, 0u64, true, true))
+    add_case(mut out, "shr_32_cnt1", code_ret([0xD1u8, 0xE8u8]), cpu_ac(0x8000_0001u64, 0u64, false, false))
+    add_case(mut out, "shr_32_cnt31", code_ret([0xC1u8, 0xE8u8, 0x1Fu8]), cpu_ac(0x8000_0000u64, 0u64, false, false))
+    add_case(mut out, "shr_32_cnt32_masked0", code_ret([0xC1u8, 0xE8u8, 0x20u8]), cpu_ac(0x8000_0000u64, 0u64, true, false))
+    add_case(mut out, "shr_64_cnt63", code_ret([0x48u8, 0xC1u8, 0xE8u8, 0x3Fu8]), cpu_ac(I64_MIN_U, 0u64, false, false))
+    add_case(mut out, "shr_64_cnt64_masked0", code_ret([0x48u8, 0xC1u8, 0xE8u8, 0x40u8]), cpu_ac(I64_MIN_U, 0u64, true, true))
+    add_case(mut out, "shr_64_cl_17", code_ret([0x48u8, 0xD3u8, 0xE8u8]), cpu_ac(0x8000_0000_0002_0000u64, 17u64, false, false))
+
+    // SAR (counts 0, 1, 31, 32, 63, 64, CL)
+    add_case(mut out, "sar_32_cnt0_zeroext", code_ret([0xC1u8, 0xF8u8, 0x00u8]), cpu_ac(0xAAAA_BBBB_8000_0001u64, 0u64, true, true))
+    add_case(mut out, "sar_32_cnt1_neg", code_ret([0xD1u8, 0xF8u8]), cpu_ac(0x8000_0001u64, 0u64, false, true))
+    add_case(mut out, "sar_32_cnt31_neg", code_ret([0xC1u8, 0xF8u8, 0x1Fu8]), cpu_ac(0x8000_0000u64, 0u64, false, true))
+    add_case(mut out, "sar_32_cnt32_masked0", code_ret([0xC1u8, 0xF8u8, 0x20u8]), cpu_ac(0x8000_0000u64, 0u64, true, true))
+    add_case(mut out, "sar_64_cnt63_neg", code_ret([0x48u8, 0xC1u8, 0xF8u8, 0x3Fu8]), cpu_ac(I64_MIN_U, 0u64, false, true))
+    add_case(mut out, "sar_64_cnt64_masked0", code_ret([0x48u8, 0xC1u8, 0xF8u8, 0x40u8]), cpu_ac(I64_MIN_U, 0u64, false, true))
+    add_case(mut out, "sar_64_cl_63_pos", code_ret([0x48u8, 0xD3u8, 0xF8u8]), cpu_ac(I64_MAX_U, 63u64, true, true))
+
+    // IMUL (1-op, 2-op, 3-op)
+    add_case(mut out, "imul_1op_64_ov", code_ret([0x48u8, 0xF7u8, 0xE9u8]), cpu_ac(0x4000_0000_0000_0000u64, 4u64, false, false))
+    add_case(mut out, "imul_1op_32_neg", code_ret([0xF7u8, 0xE9u8]), cpu_ac(0xFFFF_FFF9u64, 6u64, true, true))
+    add_case(mut out, "imul_2op_16_ov", code_ret([0x66u8, 0x0Fu8, 0xAFu8, 0xC1u8]), cpu_ac(0x1000u64, 0x1000u64, false, false))
+    add_case(mut out, "imul_2op_32_ok", code_ret([0x0Fu8, 0xAFu8, 0xC1u8]), cpu_ac(0xFFFF_FF9Cu64, 200u64, true, true))
+    add_case(mut out, "imul_2op_32_ov", code_ret([0x0Fu8, 0xAFu8, 0xC1u8]), cpu_ac(0x4000_0000u64, 4u64, false, false))
+    add_case(mut out, "imul_2op_64_i64min_neg1", code_ret([0x48u8, 0x0Fu8, 0xAFu8, 0xC1u8]), cpu_ac(I64_MIN_U, U64_MAX_U, false, false))
+    add_case(mut out, "imul_3op_32_imm8", code_ret([0x6Bu8, 0xC1u8, 0xF9u8]), cpu_ac(0xDEAD_BEEF_0000_0000u64, 123u64, true, true))
+    let im3: Vec<u8> = [0x48u8, 0x69u8, 0xC1u8]
+    push_u32_le(mut im3, 1_000_000u32)
+    im3.push(0xC3u8)
+    add_case(mut out, "imul_3op_64_imm32", move im3, cpu_ac(0u64, 0xFFFF_FFFF_FFFF_FFEBu64, false, false))
+}
+
+priv fn push_ext_lea_stack_cases(mut out: Vec<VerifyCase>) {
+    // MOVZX / MOVSX / MOVSXD / CDQE / CQO
+    add_case(mut out, "movzx_8_to_32", code_ret([0x0Fu8, 0xB6u8, 0xC1u8]), cpu_ac(U64_MAX_U, 0xFEu64, false, false))
+    add_case(mut out, "movzx_16_to_64", code_ret([0x48u8, 0x0Fu8, 0xB7u8, 0xC1u8]), cpu_ac(U64_MAX_U, 0x8001u64, false, false))
+    add_case(mut out, "movsx_8_to_64_neg", code_ret([0x48u8, 0x0Fu8, 0xBEu8, 0xC1u8]), cpu_ac(0u64, 0x80u64, false, false))
+    add_case(mut out, "movsx_16_to_32_neg", code_ret([0x0Fu8, 0xBFu8, 0xC1u8]), cpu_ac(U64_MAX_U, 0x8001u64, false, false))
+    add_case(mut out, "movsxd_32_to_64_neg", code_ret([0x48u8, 0x63u8, 0xC1u8]), cpu_ac(0u64, 0x8000_0001u64, false, false))
+    add_case(mut out, "cdqe_neg", code_ret([0x48u8, 0x98u8]), cpu_ac(0x1234_5678_8000_0005u64, 0u64, false, false))
+    add_case(mut out, "cqo_neg", code_ret([0x48u8, 0x99u8]), cpu_ac(I64_MIN_U, 0u64, false, false))
+    add_case(mut out, "cqo_pos", code_ret([0x48u8, 0x99u8]), cpu_ac(I64_MAX_U, 0u64, false, false))
+
+    // LEA (complex SIB + disp, 32-bit zero-ext, RIP-relative)
+    let lc = cpu_ac(U64_MAX_U, 0x15u64, false, false)
+    lc.gpr[x86_cpu.GPR_RDI] = 0x100u64
+    add_mem_case(mut out, "lea_sib_scale4_disp8", code_ret([0x48u8, 0x8Du8, 0x44u8, 0x8Fu8, 0x10u8]), clone_cpu(lc), default_pattern_scratch(), BIT_RDI)
+    let lneg: Vec<u8> = [0x48u8, 0x8Du8, 0x84u8, 0xCFu8]
+    push_u32_le(mut lneg, 0xFFFF_FFF0u32) // -16
+    lneg.push(0xC3u8)
+    add_mem_case(mut out, "lea_sib_scale8_disp32_neg", move lneg, clone_cpu(lc), default_pattern_scratch(), BIT_RDI)
+    add_mem_case(mut out, "lea_32_sib_zeroext", code_ret([0x8Du8, 0x44u8, 0x4Fu8, 0x08u8]), move lc, default_pattern_scratch(), BIT_RDI)
+    let lrip: Vec<u8> = [0x48u8, 0x8Du8, 0x05u8]
+    push_u32_le(mut lrip, 8u32)
+    lrip.push(0xC3u8)
+    add_case(mut out, "lea_rip_rel", move lrip, cpu_ac(0u64, 0u64, false, false))
+
+    // PUSH / POP / CALL / RET
+    add_case(mut out, "push_pop_64", code_ret([0x50u8, 0x51u8, 0x5Au8, 0x5Bu8]), cpu_ac(0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64, false, false))
+    add_case(mut out, "push_rsp_semantics", code_ret([0x54u8, 0x58u8]), cpu_ac(0u64, 0u64, false, false))
+    add_case(mut out, "push_pop_16", code_ret([0x66u8, 0x50u8, 0x66u8, 0x59u8]), cpu_ac(0xAABB_CCDD_1234_5678u64, 0xFFFF_FFFF_FFFF_0000u64, false, false))
+    add_case(mut out, "push_imm8_pop", code_ret([0x6Au8, 0xF9u8, 0x58u8]), cpu_ac(0u64, 0u64, false, false))
+    add_case(
+        mut out,
+        "call_ret_direct",
+        code_raw([0xE8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8, 0x48u8, 0x83u8, 0xC0u8, 0x2Au8, 0xC3u8]),
+        cpu_ac(100u64, 0u64, false, false),
+    )
+    add_case(
+        mut out,
+        "call_ret_imm16",
+        code_raw([0x6Au8, 0x11u8, 0xE8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8, 0xC2u8, 0x08u8, 0x00u8]),
+        cpu_ac(7u64, 0u64, false, false),
+    )
+    add_case(
+        mut out,
+        "call_indirect_rax",
+        code_raw([
+            0x48u8, 0x8Du8, 0x05u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8,
+            0xFFu8, 0xD0u8,
+            0xC3u8,
+            0x48u8, 0x83u8, 0xC1u8, 0x07u8,
+            0xC3u8,
+        ]),
+        cpu_ac(0u64, 10u64, false, false),
+    )
+}
+
+priv fn jcc_name(cc: u8) -> str {
+    match cc {
+        0u8 => "jo"
+        1u8 => "jno"
+        2u8 => "jb"
+        3u8 => "jae"
+        4u8 => "je"
+        5u8 => "jne"
+        6u8 => "jbe"
+        7u8 => "ja"
+        8u8 => "js"
+        9u8 => "jns"
+        10u8 => "jp"
+        11u8 => "jnp"
+        12u8 => "jl"
+        13u8 => "jge"
+        14u8 => "jle"
+        _ => "jg"
+    }
+}
+
+priv fn cpu_for_cc(cc: u8, want_true: bool) -> x86_cpu.Cpu {
+    let c = x86_cpu.Cpu.new()
+    // Base flags satisfying the even condition code when `want` is true.
+    let even = cc & 0xFEu8
+    let is_odd = (cc & 1u8) != 0u8
+    let sat_even = if is_odd { !want_true } else { want_true }
+    match even {
+        0u8 => set_all_flags(mut c, false, false, false, false, sat_even)            // O: OF
+        2u8 => set_all_flags(mut c, sat_even, false, false, false, false)            // B: CF
+        4u8 => set_all_flags(mut c, false, false, sat_even, false, false)            // E: ZF
+        6u8 => set_all_flags(mut c, sat_even, false, false, false, false)            // BE: CF | ZF
+        8u8 => set_all_flags(mut c, false, false, false, sat_even, false)            // S: SF
+        10u8 => set_all_flags(mut c, false, sat_even, false, false, false)           // P: PF
+        12u8 => set_all_flags(mut c, false, false, false, sat_even, false)           // L: SF != OF
+        _ => set_all_flags(mut c, false, false, sat_even, false, false)              // LE: ZF | (SF != OF)
+    }
+    c
+}
+
+priv fn push_cf_and_atomic_cases(mut out: Vec<VerifyCase>) {
+    // All 16 Jcc conditions: both taken and untaken (32 cases)
+    for cc in 0u8..16u8 {
+        let nm = jcc_name(cc)
+        let taken_code = code_raw([
+            0x70u8 + cc, 0x04u8,
+            0x48u8, 0x83u8, 0xC0u8, 0x01u8,
+            0x48u8, 0x83u8, 0xC0u8, 0x10u8,
+            0xC3u8,
+        ])
+        let untaken_code = code_raw([
+            0x70u8 + cc, 0x04u8,
+            0x48u8, 0x83u8, 0xC0u8, 0x01u8,
+            0x48u8, 0x83u8, 0xC0u8, 0x10u8,
+            0xC3u8,
+        ])
+        add_case(mut out, "${nm}_taken", move taken_code, cpu_for_cc(cc, true))
+        add_case(mut out, "${nm}_untaken", move untaken_code, cpu_for_cc(cc, false))
+    }
+
+    // Backward counted loop: sum(1..=12) = 78
+    add_case(
+        mut out,
+        "loop_backward_sum12",
+        code_raw([
+            0x48u8, 0x31u8, 0xC0u8, // xor rax, rax
+            0x48u8, 0x01u8, 0xC8u8, // add rax, rcx
+            0x48u8, 0xFFu8, 0xC9u8, // dec rcx
+            0x75u8, 0xF8u8,         // jne -8
+            0xC3u8,                 // ret
+        ]),
+        cpu_ac(0u64, 12u64, false, false),
+    )
+
+    // Multi-block loop with conditional branch, memory load/store, and call/ret
+    let lc = x86_cpu.Cpu.new()
+    lc.gpr[x86_cpu.GPR_RDI] = 0u64
+    let lscratch: Vec<u8> = []
+    push_u64_le(mut lscratch, 10u64)
+    push_u64_le(mut lscratch, 0u64)
+    let lprog: Vec<u8> = []
+    push_slice(mut lprog, [0x48u8, 0x31u8, 0xC0u8])             // 0x00: xor rax, rax
+    push_slice(mut lprog, [0x48u8, 0x8Bu8, 0x0Fu8])             // 0x03: mov rcx, [rdi]
+    push_slice(mut lprog, [0x48u8, 0x31u8, 0xD2u8])             // 0x06: xor rdx, rdx
+    push_slice(mut lprog, [0x48u8, 0x39u8, 0xCAu8])             // 0x09: cmp rdx, rcx
+    push_slice(mut lprog, [0x73u8, 0x11u8])                     // 0x0C: jae 0x1F (0x0E + 0x11)
+    push_slice(mut lprog, [0x48u8, 0x01u8, 0xD0u8])             // 0x0E: add rax, rdx
+    push_slice(mut lprog, [0xF6u8, 0xC2u8, 0x01u8])             // 0x11: test dl, 1
+    push_slice(mut lprog, [0x74u8, 0x04u8])                     // 0x14: jz 0x1A
+    push_slice(mut lprog, [0x48u8, 0x83u8, 0xC0u8, 0x05u8])     // 0x16: add rax, 5
+    push_slice(mut lprog, [0x48u8, 0xFFu8, 0xC2u8])             // 0x1A: inc rdx
+    push_slice(mut lprog, [0xEBu8, 0xEAu8])                     // 0x1D: jmp 0x09 (0x1F - 0x16)
+    lprog.push(0xE8u8)                                          // 0x1F: call 0x29 (0x24 + 5)
+    push_u32_le(mut lprog, 5u32)
+    push_slice(mut lprog, [0x48u8, 0x89u8, 0x47u8, 0x08u8])     // 0x24: mov [rdi+8], rax
+    lprog.push(0xC3u8)                                          // 0x28: ret
+    push_slice(mut lprog, [0x48u8, 0x6Bu8, 0xC0u8, 0x03u8])     // 0x29: imul rax, rax, 3
+    lprog.push(0xC3u8)                                          // 0x2D: ret
+    add_mem_case(mut out, "loop_branch_call_mem", move lprog, move lc, move lscratch, BIT_RDI)
+
+    // CMOVcc (taken & untaken, incl. 32-bit untaken zero-extension)
+    let cm1 = cpu_ac(0x1111_2222_3333_4444u64, 0x9999_8888_7777_6666u64, false, false)
+    cm1.zf = true
+    add_case(mut out, "cmove_64_taken", code_ret([0x48u8, 0x0Fu8, 0x44u8, 0xC1u8]), clone_cpu(cm1))
+    add_case(mut out, "cmovne_32_untaken_zeroext", code_ret([0x0Fu8, 0x45u8, 0xC1u8]), clone_cpu(cm1))
+    cm1.zf = false
+    add_case(mut out, "cmove_64_untaken", code_ret([0x48u8, 0x0Fu8, 0x44u8, 0xC1u8]), clone_cpu(cm1))
+    cm1.sf = true
+    cm1.of = false
+    add_case(mut out, "cmovl_64_taken", code_ret([0x48u8, 0x0Fu8, 0x4Cu8, 0xC1u8]), clone_cpu(cm1))
+    cm1.of = true
+    add_case(mut out, "cmovg_32_taken", code_ret([0x0Fu8, 0x4Fu8, 0xC1u8]), move cm1)
+
+    // SETcc (true & false, preserving upper 56 bits)
+    let sc = cpu_ac(0xDEAD_BEEF_CAFE_BA00u64, 0xFFFF_FFFF_FFFF_FFFFu64, true, false)
+    sc.zf = true
+    sc.set_pf(true)
+    add_case(mut out, "sete_true_preserves_hi", code_ret([0x0Fu8, 0x94u8, 0xC0u8]), clone_cpu(sc))
+    add_case(mut out, "setne_false_clears_lo", code_ret([0x0Fu8, 0x95u8, 0xC1u8]), clone_cpu(sc))
+    add_case(mut out, "setb_true_and_setp_true", code_ret([0x0Fu8, 0x92u8, 0xC0u8, 0x0Fu8, 0x9Au8, 0xC1u8]), move sc)
+
+    // XCHG / CMPXCHG
+    add_case(mut out, "xchg_64_reg_reg", code_ret([0x48u8, 0x87u8, 0xC1u8]), cpu_ac(0x1122_3344_5566_7788u64, 0x8877_6655_4433_2211u64, false, false))
+    add_case(mut out, "xchg_32_reg_reg_zeroext", code_ret([0x87u8, 0xC1u8]), cpu_ac(0xDEAD_BEEF_1111_2222u64, 0xCAFE_BABE_3333_4444u64, false, false))
+    add_case(mut out, "xchg_8_reg_reg", code_ret([0x86u8, 0xC1u8]), cpu_ac(0x1234_5678u64, 0x9ABC_DEF0u64, false, false))
+
+    let xm = cpu_ac(0xAAAA_BBBB_CCCC_DDDDu64, 0u64, false, false)
+    xm.gpr[x86_cpu.GPR_RDI] = 0x10u64
+    add_mem_case(mut out, "xchg_64_mem_reg", code_ret([0x48u8, 0x87u8, 0x07u8]), move xm, default_pattern_scratch(), BIT_RDI)
+
+    let cs_eq: Vec<u8> = []
+    push_u64_le(mut cs_eq, 0x1122_3344_5566_7788u64)
+    let cm_eq = cpu_ac(0x1122_3344_5566_7788u64, 0x99AA_BBCC_DDEE_FF00u64, false, false)
+    cm_eq.gpr[x86_cpu.GPR_RDI] = 0u64
+    add_mem_case(mut out, "cmpxchg_64_equal", code_ret([0x48u8, 0x0Fu8, 0xB1u8, 0x0Fu8]), move cm_eq, move cs_eq, BIT_RDI)
+
+    let cs_ne: Vec<u8> = []
+    push_u64_le(mut cs_ne, 0x1122_3344_5566_7788u64)
+    let cm_ne = cpu_ac(0x0000_0000_0000_0042u64, 0x99AA_BBCC_DDEE_FF00u64, false, false)
+    cm_ne.gpr[x86_cpu.GPR_RDI] = 0u64
+    add_mem_case(mut out, "cmpxchg_64_nequal", code_ret([0x48u8, 0x0Fu8, 0xB1u8, 0x0Fu8]), move cm_ne, move cs_ne, BIT_RDI)
+}
+
+priv fn push_sse_and_mem_cases(mut out: Vec<VerifyCase>) {
+    let f32_1_5: u64 = 0x3FC0_0000u64
+    let f32_2_25: u64 = 0x4010_0000u64
+    let f32_9_0: u64 = 0x4110_0000u64
+    let f32_neg1: u64 = 0xBF80_0000u64
+    let f32_neg0: u64 = 0x8000_0000u64
+    let f32_3_0: u64 = 0x4040_0000u64
+    let f32_1_0: u64 = 0x3F80_0000u64
+    let f32_2_0: u64 = 0x4000_0000u64
+    let f32_qnan1: u64 = 0x7FC0_1234u64
+    let f32_qnan2: u64 = 0x7FC0_5678u64
+
+    let f64_1_5: u64 = 0x3FF8_0000_0000_0000u64
+    let f64_neg0_5: u64 = 0xBFE0_0000_0000_0000u64
+    let f64_7_0: u64 = 0x401C_0000_0000_0000u64
+    let f64_2_0: u64 = 0x4000_0000_0000_0000u64
+    let f64_5_0: u64 = 0x4014_0000_0000_0000u64
+    let f64_neg0: u64 = 0x8000_0000_0000_0000u64
+    let f64_pinf: u64 = 0x7FF0_0000_0000_0000u64
+    let f64_snan: u64 = 0x7FF0_0000_0000_0005u64
+    let f64_qnan: u64 = 0x7FF8_0000_CAFE_BABEu64
+    let f64_neg3_9: u64 = 0xC00F_3333_3333_3333u64
+    let f64_42_9: u64 = 0x4045_7333_3333_3333u64
+    let hi_keep: u64 = 0xDEAD_BEEF_CAFE_BABEu64
+
+    // MOVSS / MOVSD
+    add_case(mut out, "movss_reg_reg_preserves_hi", code_ret([0xF3u8, 0x0Fu8, 0x10u8, 0xC1u8]), cpu_xmm2(0x1111_2222_3333_4444u64, hi_keep, f32_1_5 | (0x9999_8888u64 << 32), 0u64))
+    add_mem_case(mut out, "movss_reg_mem_zeroes_hi", code_ret([0xF3u8, 0x0Fu8, 0x10u8, 0x07u8]), cpu_xmm2(U64_MAX_U, U64_MAX_U, 0u64, 0u64), default_pattern_scratch(), BIT_RSI_RDI)
+    add_mem_case(mut out, "movss_mem_reg", code_ret([0xF3u8, 0x0Fu8, 0x11u8, 0x07u8]), cpu_xmm2(f32_2_25, hi_keep, 0u64, 0u64), default_pattern_scratch(), BIT_RSI_RDI)
+    add_case(mut out, "movsd_reg_reg_preserves_hi", code_ret([0xF2u8, 0x0Fu8, 0x10u8, 0xC1u8]), cpu_xmm2(f64_1_5, hi_keep, f64_7_0, 0x5555_6666u64))
+    add_mem_case(mut out, "movsd_reg_mem_zeroes_hi", code_ret([0xF2u8, 0x0Fu8, 0x10u8, 0x07u8]), cpu_xmm2(U64_MAX_U, U64_MAX_U, 0u64, 0u64), default_pattern_scratch(), BIT_RSI_RDI)
+    add_mem_case(mut out, "movsd_mem_reg", code_ret([0xF2u8, 0x0Fu8, 0x11u8, 0x07u8]), cpu_xmm2(f64_7_0, hi_keep, 0u64, 0u64), default_pattern_scratch(), BIT_RSI_RDI)
+
+    // ADDSS / ADDSD / SUBSS / SUBSD / MULSS / MULSD / DIVSS / DIVSD / SQRTSS / SQRTSD
+    add_case(mut out, "addss_normal", code_ret([0xF3u8, 0x0Fu8, 0x58u8, 0xC1u8]), cpu_xmm2(f32_1_5 | (0xABCD_0000u64 << 32), hi_keep, f32_2_25, 0u64))
+    add_case(mut out, "addss_nan_first_wins", code_ret([0xF3u8, 0x0Fu8, 0x58u8, 0xC1u8]), cpu_xmm2(f32_qnan1, hi_keep, f32_qnan2, 0u64))
+    add_case(mut out, "addsd_normal", code_ret([0xF2u8, 0x0Fu8, 0x58u8, 0xC1u8]), cpu_xmm2(f64_1_5, hi_keep, f64_neg0_5, 0u64))
+    add_case(mut out, "addsd_snan_quieted", code_ret([0xF2u8, 0x0Fu8, 0x58u8, 0xC1u8]), cpu_xmm2(f64_snan, hi_keep, f64_1_5, 0u64))
+    add_case(mut out, "subss_normal", code_ret([0xF3u8, 0x0Fu8, 0x5Cu8, 0xC1u8]), cpu_xmm2(f32_2_25, hi_keep, f32_1_5, 0u64))
+    add_case(mut out, "subsd_inf_minus_inf_indef", code_ret([0xF2u8, 0x0Fu8, 0x5Cu8, 0xC1u8]), cpu_xmm2(f64_pinf, hi_keep, f64_pinf, 0u64))
+    add_case(mut out, "mulss_negzero", code_ret([0xF3u8, 0x0Fu8, 0x59u8, 0xC1u8]), cpu_xmm2(f32_neg0, hi_keep, f32_3_0, 0u64))
+    add_case(mut out, "mulsd_zero_inf_indef", code_ret([0xF2u8, 0x0Fu8, 0x59u8, 0xC1u8]), cpu_xmm2(0u64, hi_keep, f64_pinf, 0u64))
+    add_case(mut out, "divss_zero_zero_indef", code_ret([0xF3u8, 0x0Fu8, 0x5Eu8, 0xC1u8]), cpu_xmm2(0u64, hi_keep, 0u64, 0u64))
+    add_case(mut out, "divsd_normal", code_ret([0xF2u8, 0x0Fu8, 0x5Eu8, 0xC1u8]), cpu_xmm2(f64_7_0, hi_keep, f64_2_0, 0u64))
+    add_case(mut out, "sqrtss_9", code_ret([0xF3u8, 0x0Fu8, 0x51u8, 0xC1u8]), cpu_xmm2(0x1111_0000_0000_0000u64, hi_keep, f32_9_0, 0u64))
+    add_case(mut out, "sqrtss_neg_indef", code_ret([0xF3u8, 0x0Fu8, 0x51u8, 0xC1u8]), cpu_xmm2(0u64, hi_keep, f32_neg1, 0u64))
+    add_case(mut out, "sqrtsd_2", code_ret([0xF2u8, 0x0Fu8, 0x51u8, 0xC1u8]), cpu_xmm2(0u64, hi_keep, f64_2_0, 0u64))
+    add_case(mut out, "sqrtsd_negzero", code_ret([0xF2u8, 0x0Fu8, 0x51u8, 0xC1u8]), cpu_xmm2(0u64, hi_keep, f64_neg0, 0u64))
+
+    // UCOMISS / UCOMISD
+    add_case(mut out, "ucomiss_lt", code_ret([0x0Fu8, 0x2Eu8, 0xC1u8]), cpu_xmm2(f32_1_0, 0u64, f32_2_0, 0u64))
+    add_case(mut out, "ucomiss_eq_pmzero", code_ret([0x0Fu8, 0x2Eu8, 0xC1u8]), cpu_xmm2(0u64, 0u64, f32_neg0, 0u64))
+    add_case(mut out, "ucomiss_unord", code_ret([0x0Fu8, 0x2Eu8, 0xC1u8]), cpu_xmm2(f32_qnan1, 0u64, f32_1_0, 0u64))
+    add_case(mut out, "ucomisd_gt", code_ret([0x66u8, 0x0Fu8, 0x2Eu8, 0xC1u8]), cpu_xmm2(f64_5_0, 0u64, f64_2_0, 0u64))
+    add_case(mut out, "ucomisd_unord", code_ret([0x66u8, 0x0Fu8, 0x2Eu8, 0xC1u8]), cpu_xmm2(f64_1_5, 0u64, f64_qnan, 0u64))
+
+    // CVTSI2SD / CVTTSD2SI (Tier 2 bailout -> Tier 3/4 fallback)
+    let cv1 = cpu_xmm2(0u64, hi_keep, 0u64, 0u64)
+    cv1.gpr[x86_cpu.GPR_RAX] = 0xFFFF_FFFF_FFFF_FFD6u64 // -42
+    add_case(mut out, "cvtsi2sd_64_neg", code_ret([0xF2u8, 0x48u8, 0x0Fu8, 0x2Au8, 0xC0u8]), move cv1)
+    let cv2 = cpu_xmm2(0u64, hi_keep, 0u64, 0u64)
+    cv2.gpr[x86_cpu.GPR_RAX] = 123_456u64
+    add_case(mut out, "cvtsi2sd_32_pos", code_ret([0xF2u8, 0x0Fu8, 0x2Au8, 0xC0u8]), move cv2)
+    add_case(mut out, "cvttsd2si_64_neg_trunc", code_ret([0xF2u8, 0x48u8, 0x0Fu8, 0x2Cu8, 0xC0u8]), cpu_xmm2(f64_neg3_9, hi_keep, 0u64, 0u64))
+    add_case(mut out, "cvttsd2si_32_pos_trunc", code_ret([0xF2u8, 0x0Fu8, 0x2Cu8, 0xC0u8]), cpu_xmm2(f64_42_9, hi_keep, 0u64, 0u64))
+
+    // MOVUPS / MOVDQU (unaligned) and MOVAPS / ANDPD (strictly 16-byte aligned [rsi = 0x100])
+    add_mem_case(
+        mut out,
+        "movups_unaligned_load_store",
+        code_ret([0x0Fu8, 0x10u8, 0x47u8, 0x03u8, 0x0Fu8, 0x11u8, 0x47u8, 0x17u8]),
+        cpu_xmm2(0u64, 0u64, 0u64, 0u64),
+        default_pattern_scratch(),
+        BIT_RSI_RDI,
+    )
+    add_mem_case(
+        mut out,
+        "movdqu_unaligned_load_store",
+        code_ret([0xF3u8, 0x0Fu8, 0x6Fu8, 0x47u8, 0x03u8, 0xF3u8, 0x0Fu8, 0x7Fu8, 0x47u8, 0x17u8]),
+        cpu_xmm2(0u64, 0u64, 0u64, 0u64),
+        default_pattern_scratch(),
+        BIT_RSI_RDI,
+    )
+    add_mem_case(
+        mut out,
+        "andpd_aligned16_mem",
+        code_ret([0x66u8, 0x0Fu8, 0x54u8, 0x06u8]),
+        cpu_xmm2(0x0F0F_F0F0_AA55_55AAu64, 0xFFFF_0000_1234_5678u64, 0u64, 0u64),
+        default_pattern_scratch(),
+        BIT_RSI_RDI,
+    )
+    add_mem_case(
+        mut out,
+        "movaps_xorps_aligned16",
+        code_ret([0x0Fu8, 0x28u8, 0x06u8, 0x0Fu8, 0x57u8, 0x46u8, 0x10u8]),
+        cpu_xmm2(0u64, 0u64, 0u64, 0u64),
+        default_pattern_scratch(),
+        BIT_RSI_RDI,
+    )
+
+    // Non-default MXCSR runtime bailout (entry and mid-block)
+    let mx1 = cpu_xmm2(0x3FF0_0000_0000_0000u64, hi_keep, 0x3CB0_0000_0000_0001u64, 0u64)
+    mx1.set_mxcsr(0x3F80u32) // round toward -Inf
+    add_case(mut out, "mxcsr_nondefault_entry_addsd", code_ret([0xF2u8, 0x0Fu8, 0x58u8, 0xC1u8]), move mx1)
+    let mx2 = cpu_xmm2(0x3FF0_0000_0000_0000u64, hi_keep, 0x3CB0_0000_0000_0001u64, 0u64)
+    mx2.gpr[x86_cpu.GPR_RAX] = 41u64
+    mx2.set_mxcsr(0x7F80u32) // round toward zero
+    add_case(mut out, "mxcsr_nondefault_midblock_addsd", code_ret([0x48u8, 0x83u8, 0xC0u8, 0x01u8, 0xF2u8, 0x0Fu8, 0x58u8, 0xC1u8]), move mx2)
+
+    // Unaligned GPR loads/stores at +1, +3, +7 (16/32/64-bit)
+    let offsets: [u8; 3] = [1u8, 3u8, 7u8]
+    for off in offsets {
+        let uc = x86_cpu.Cpu.new()
+        uc.gpr[x86_cpu.GPR_RDI] = 0x40u64
+        uc.gpr[x86_cpu.GPR_R8] = 0x1122_3344_5566_7788u64
+        let ucode = code_ret([
+            0x66u8, 0x8Bu8, 0x47u8, off,              // mov ax, [rdi + off]
+            0x8Bu8, 0x4Fu8, off + 0x10u8,             // mov ecx, [rdi + off + 0x10]
+            0x48u8, 0x8Bu8, 0x57u8, off + 0x20u8,     // mov rdx, [rdi + off + 0x20]
+            0x66u8, 0x44u8, 0x89u8, 0x47u8, off + 0x30u8,         // mov [rdi + off + 0x30], r8w
+            0x44u8, 0x89u8, 0x47u8, off + 0x40u8,                 // mov [rdi + off + 0x40], r8d
+            0x4Cu8, 0x89u8, 0x47u8, off + 0x50u8,                 // mov [rdi + off + 0x50], r8
+        ])
+        add_mem_case(mut out, "mem_unaligned_gpr_plus$off", move ucode, move uc, default_pattern_scratch(), BIT_RDI)
+    }
+    let ua = cpu_ac(0u64, 0x0102_0304_0506_0708u64, false, false)
+    ua.gpr[x86_cpu.GPR_RDI] = 0x40u64
+    add_mem_case(mut out, "mem_unaligned_add64_plus3", code_ret([0x48u8, 0x01u8, 0x4Fu8, 0x03u8]), move ua, default_pattern_scratch(), BIT_RDI)
+}
+
+priv fn push_hostcall_cases(mut out: Vec<VerifyCase>) {
+    // Direct `call rel32` to `code_pg + 0x1009`
+    let hc1_code: Vec<u8> = [0x48u8, 0x83u8, 0xC0u8, 0x05u8, 0xE8u8]
+    push_u32_le(mut hc1_code, 0x1000u32)
+    push_slice(mut hc1_code, [0x48u8, 0x83u8, 0xC0u8, 0x01u8, 0xC3u8])
+    let empty1: Vec<u8> = []
+    let hc1 = VerifyCase.new("hostcall_direct_rel32", move hc1_code, cpu_ac(10u64, 0u64, false, false), move empty1, 64u64, FlagMask.default())
+    hc1.host_target_rvas.push(0x1009u64)
+    out.push(move hc1)
+
+    // Indirect `call rax` to synthetic unmapped host VA
+    let host_va1: u64 = 0x0000_7FFF_F000_1000u64
+    let empty2: Vec<u8> = []
+    let hc2 = VerifyCase.new("hostcall_indirect_rax", code_ret([0x48u8, 0x83u8, 0xC1u8, 0x07u8, 0xFFu8, 0xD0u8]), cpu_ac(host_va1, 3u64, false, false), move empty2, 64u64, FlagMask.default())
+    hc2.host_targets.push(host_va1)
+    out.push(move hc2)
+
+    // Tail `jmp rax` to synthetic unmapped host VA
+    let host_va2: u64 = 0x0000_7FFF_F000_2000u64
+    let empty3: Vec<u8> = []
+    let hc3 = VerifyCase.new("hostcall_tail_jmp_rax", code_raw([0x48u8, 0x83u8, 0xC1u8, 0x09u8, 0xFFu8, 0xE0u8]), cpu_ac(host_va2, 5u64, false, false), move empty3, 64u64, FlagMask.default())
+    hc3.host_targets.push(host_va2)
+    out.push(move hc3)
+}
+
+/// Return the full built-in curated deterministic corpus (120+ cases).
+pub fn builtin_corpus() -> Vec<VerifyCase> {
+    let out: Vec<VerifyCase> = Vec.with_capacity(200u64)
+    push_alu_cases(mut out)
+    push_shift_and_imul_cases(mut out)
+    push_ext_lea_stack_cases(mut out)
+    push_cf_and_atomic_cases(mut out)
+    push_sse_and_mem_cases(mut out)
+    push_hostcall_cases(mut out)
+    out
+}

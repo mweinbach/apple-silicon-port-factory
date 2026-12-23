@@ -1,0 +1,875 @@
+/// Architectural CPU + guest-memory snapshots, Intel SDM defined-vs-undefined
+/// `FlagMask`, exact `diff_snapshots` engine, and `VerifyCase` / `CaseVerdict` /
+/// `SuiteReport` text & JSON formatters.
+///
+/// All guest memory reads go strictly through `port_guest_mem.read_into`
+/// (`align 1` `memcpy`, zero `Ptr.read` / `MutPtr.write`).
+namespace x86_verify
+
+// ---------------------------------------------------------------------------
+// Architectural RFLAGS bit positions
+// ---------------------------------------------------------------------------
+
+pub const RFLAG_CF: u32 = 1u32 << 0  // 0x001
+pub const RFLAG_PF: u32 = 1u32 << 2  // 0x004
+pub const RFLAG_AF: u32 = 1u32 << 4  // 0x010
+pub const RFLAG_ZF: u32 = 1u32 << 6  // 0x040
+pub const RFLAG_SF: u32 = 1u32 << 7  // 0x080
+pub const RFLAG_DF: u32 = 1u32 << 10 // 0x400
+pub const RFLAG_OF: u32 = 1u32 << 11 // 0x800
+
+/// All six status flags: `CF | PF | AF | ZF | SF | OF` (`0x8D5`).
+pub const RFLAGS_OSZAPC: u32 = RFLAG_CF | RFLAG_PF | RFLAG_AF | RFLAG_ZF | RFLAG_SF | RFLAG_OF
+
+/// Status flags excluding `AF` (`CF | PF | ZF | SF | OF` = `0x8C5`).
+pub const RFLAGS_OSZPC: u32 = RFLAG_CF | RFLAG_PF | RFLAG_ZF | RFLAG_SF | RFLAG_OF
+
+/// Status flags excluding `OF` and `AF` (`CF | PF | ZF | SF` = `0x0C5`).
+pub const RFLAGS_SZPC: u32 = RFLAG_CF | RFLAG_PF | RFLAG_ZF | RFLAG_SF
+
+/// Status flags excluding `CF`, `OF`, and `AF` (`PF | ZF | SF` = `0x0C4`).
+pub const RFLAGS_SZP: u32 = RFLAG_PF | RFLAG_ZF | RFLAG_SF
+
+/// Status flags written by `INC`/`DEC` (`OF | SF | ZF | AF | PF` = `0x8D4`; `CF` is preserved).
+pub const RFLAGS_OSZAP: u32 = RFLAG_OF | RFLAG_SF | RFLAG_ZF | RFLAG_AF | RFLAG_PF
+
+/// Status flags defined by `MUL`/`IMUL` (`CF | OF` = `0x801`).
+pub const RFLAGS_OC: u32 = RFLAG_CF | RFLAG_OF
+
+/// Status flags defined after `BT`/`BTS`/`BTR`/`BTC` (`CF` written, `ZF` preserved = `0x041`).
+pub const RFLAGS_CZ: u32 = RFLAG_CF | RFLAG_ZF
+
+/// All six status flags plus direction flag `DF` (`0xCD5`).
+pub const RFLAGS_OSZAPCD: u32 = RFLAGS_OSZAPC | RFLAG_DF
+
+/// Strict all-32-bit `EFLAGS`/`RFLAGS` comparison mask (`0xFFFF_FFFF`).
+pub const RFLAGS_ALL_BITS: u32 = 0xFFFF_FFFFu32
+
+// ---------------------------------------------------------------------------
+// `FlagMask` (Intel SDM defined-vs-undefined + strict-all-bits mode)
+// ---------------------------------------------------------------------------
+
+/// Controls which `RFLAGS` bits `diff_snapshots` compares.
+///
+/// When `strict` is `true`, all 32 `RFLAGS` bits (`0xFFFF_FFFF`) are compared
+/// regardless of `bits` (including `AF`, `DF`, `IF`, and reserved/undefined bits).
+/// When `strict` is `false`, only bits set in `bits` are compared.
+@derive(Copy, Eq, Hash, Show)
+pub struct FlagMask {
+    pub bits: u32
+    pub strict: bool
+}
+
+/// Default status-flag mask (`0x8D5` = `CF | PF | AF | ZF | SF | OF`, non-strict).
+pub fn FlagMask.default() -> FlagMask {
+    FlagMask { bits: RFLAGS_OSZAPC, strict: false }
+}
+
+impl std.Default for FlagMask {
+    fn default() -> FlagMask {
+        FlagMask.default()
+    }
+}
+
+/// Strict all-bits mask comparing every bit of `RFLAGS` (`0xFFFF_FFFF`).
+pub fn FlagMask.strict_all() -> FlagMask {
+    FlagMask { bits: RFLAGS_ALL_BITS, strict: true }
+}
+
+/// Construct a custom non-strict mask comparing exactly `bits`.
+pub fn FlagMask.from_bits(bits: u32) -> FlagMask {
+    FlagMask { bits, strict: false }
+}
+
+/// Status flags plus `DF` (`0xCD5`).
+pub fn FlagMask.with_df() -> FlagMask {
+    FlagMask { bits: RFLAGS_OSZAPCD, strict: false }
+}
+
+/// Return the effective 32-bit mask applied to `RFLAGS`.
+pub fn FlagMask.effective_bits(m: FlagMask) -> u32 {
+    if m.strict { RFLAGS_ALL_BITS } else { m.bits }
+}
+
+/// Return `m` with `AF` cleared (matching `x86_cpu.Cpu`, which omits architectural `AF`,
+/// or logical operations where Intel SDM marks `AF` undefined).
+pub fn FlagMask.without_af(m: FlagMask) -> FlagMask {
+    if m.strict {
+        m
+    } else {
+        FlagMask { bits: m.bits & (RFLAGS_ALL_BITS ^ RFLAG_AF), strict: false }
+    }
+}
+
+/// Intel SDM defined flags after `MUL`/`IMUL` (`CF | OF`; `SF/ZF/AF/PF` undefined).
+pub fn FlagMask.mul_imul() -> FlagMask {
+    FlagMask { bits: RFLAGS_OC, strict: false }
+}
+
+/// Intel SDM defined flags after `AND`/`OR`/`XOR`/`TEST` (`CF|PF|ZF|SF|OF`; `AF` undefined).
+pub fn FlagMask.logic() -> FlagMask {
+    FlagMask { bits: RFLAGS_OSZPC, strict: false }
+}
+
+/// Intel SDM defined flags after `INC`/`DEC` (`0x8D5`: `OF/SF/ZF/AF/PF` updated, `CF` preserved).
+/// Use `FlagMask.inc_dec_written()` (`0x8D4`) to inspect only the modified bits.
+pub fn FlagMask.inc_dec() -> FlagMask {
+    FlagMask { bits: RFLAGS_OSZAPC, strict: false }
+}
+
+/// Status flags modified by `INC`/`DEC` (`OF|SF|ZF|AF|PF` = `0x8D4`, excluding preserved `CF`).
+pub fn FlagMask.inc_dec_written() -> FlagMask {
+    FlagMask { bits: RFLAGS_OSZAP, strict: false }
+}
+
+/// Intel SDM defined flags after `BT`/`BTS`/`BTR`/`BTC` (`CF` written, `ZF` preserved;
+/// `OF/SF/AF/PF` undefined).
+pub fn FlagMask.bt() -> FlagMask {
+    FlagMask { bits: RFLAGS_CZ, strict: false }
+}
+
+/// Intel SDM defined flags after `BSF`/`BSR` (`ZF` written; `CF/OF/SF/AF/PF` undefined).
+pub fn FlagMask.bsf_bsr() -> FlagMask {
+    FlagMask { bits: RFLAG_ZF, strict: false }
+}
+
+/// Intel SDM defined flags after `SHL`/`SAL`/`SHR`/`SAR` given masked count and width:
+/// - `count == 0`: no flags modified (all `0x8D5` preserved).
+/// - `count == 1`: `CF|PF|ZF|SF|OF` defined (`AF` undefined).
+/// - `1 < count <= width_bits`: `CF|PF|ZF|SF` defined (`OF` and `AF` undefined).
+/// - `count > width_bits`: `PF|ZF|SF` defined (`CF`, `OF`, and `AF` undefined).
+pub fn FlagMask.for_shift(masked_count: u32, width_bits: u32) -> FlagMask {
+    if masked_count == 0u32 {
+        FlagMask { bits: RFLAGS_OSZAPC, strict: false }
+    } else if masked_count == 1u32 {
+        FlagMask { bits: RFLAGS_OSZPC, strict: false }
+    } else if masked_count <= width_bits {
+        FlagMask { bits: RFLAGS_SZPC, strict: false }
+    } else {
+        FlagMask { bits: RFLAGS_SZP, strict: false }
+    }
+}
+
+/// Intel SDM status-flag transition `(written_defined, made_undefined)` for `mn` when
+/// starting from a fully defined status-flag state (without inspecting immediate count).
+/// For shifts and rotates, returns the conservative non-1 count transition (or inspect
+/// the decoded immediate via `FlagMask.step` / `FlagMask.for_insn`).
+pub fn mnemonic_flag_effect(mn: x86_ir.Mnemonic) -> (u32, u32) {
+    match mn {
+        .Add | .Adc | .Sub | .Sbb | .Cmp | .Neg | .Cmpxchg | .Xadd
+        | .Cmpsb | .Cmpsw | .Cmpsd | .Cmpsq | .Scasb | .Scasw | .Scasd | .Scasq
+        | .Comiss | .Comisd | .Ucomiss | .Ucomisd => (RFLAGS_OSZAPC, 0u32)
+
+        .Inc | .Dec => (RFLAGS_OSZAP, 0u32)
+
+        .And | .Or | .Xor | .Test => (RFLAGS_OSZPC, RFLAG_AF)
+
+        .Mul | .Imul => (RFLAGS_OC, RFLAG_SF | RFLAG_ZF | RFLAG_AF | RFLAG_PF)
+
+        .Div | .Idiv => (0u32, RFLAGS_OSZAPC)
+
+        .Shl | .Sal | .Shr | .Sar => (RFLAGS_SZP, RFLAG_CF | RFLAG_OF | RFLAG_AF)
+
+        .Rol | .Ror | .Rcl | .Rcr => (RFLAG_CF, RFLAG_OF)
+
+        .Bt | .Bts | .Btr | .Btc => (RFLAG_CF, RFLAG_OF | RFLAG_SF | RFLAG_AF | RFLAG_PF)
+
+        .Bsf | .Bsr => (RFLAG_ZF, RFLAG_CF | RFLAG_OF | RFLAG_SF | RFLAG_AF | RFLAG_PF)
+
+        .Clc | .Stc | .Cmc => (RFLAG_CF, 0u32)
+
+        .Sahf => (RFLAG_SF | RFLAG_ZF | RFLAG_AF | RFLAG_PF | RFLAG_CF, 0u32)
+
+        _ => (0u32, 0u32)
+    }
+}
+
+/// Conservative Intel SDM defined-flag mask after executing a single `mn` from a
+/// defined prior status-flag state (`0x8D5`).
+pub fn FlagMask.for_mnemonic(mn: x86_ir.Mnemonic) -> FlagMask {
+    let (def, undef) = mnemonic_flag_effect(mn)
+    let bits = (RFLAGS_OSZAPC & (RFLAGS_ALL_BITS ^ undef)) | def
+    FlagMask { bits, strict: false }
+}
+
+priv fn shift_or_rotate_imm_count(ins: x86_ir.DecodedInsn) -> Option<(u32, u32)> {
+    if ins.op_count < 2u8 {
+        return .None
+    }
+    let op1 = ins.op(1u8)
+    if op1.kind != .Imm {
+        return .None
+    }
+    let op0 = ins.op(0u8)
+    let width = if op0.width_bits != 0u16 {
+        op0.width_bits.to_u32()
+    } else if ins.op_size_bits != 0u16 {
+        ins.op_size_bits.to_u32()
+    } else {
+        64u32
+    }
+    let mask = if width >= 64u32 { 63u32 } else { 31u32 }
+    .Some(((op1.imm & 0xFFu64).to_u32() & mask, width))
+}
+
+/// Advance a defined-flag mask across one decoded instruction `ins`:
+/// `next = (cur & ~undef(ins)) | defined(ins)`.
+///
+/// Re-defining a previously undefined flag (e.g. `IMUL` followed by `ADD`) restores
+/// that bit cleanly. Strict masks pass through unchanged.
+pub fn FlagMask.step(cur: FlagMask, ins: x86_ir.DecodedInsn) -> FlagMask {
+    if cur.strict {
+        return cur
+    }
+    let mn = ins.mnemonic
+    let (def, undef) = match mn {
+        .Shl | .Sal | .Shr | .Sar => {
+            if shift_or_rotate_imm_count(ins) is .Some((cnt, width)) {
+                let fm = FlagMask.for_shift(cnt, width)
+                if cnt == 0u32 {
+                    (0u32, 0u32)
+                } else {
+                    (fm.bits, RFLAGS_OSZAPC & (RFLAGS_ALL_BITS ^ fm.bits))
+                }
+            } else {
+                mnemonic_flag_effect(mn)
+            }
+        }
+        .Rol | .Ror | .Rcl | .Rcr => {
+            if shift_or_rotate_imm_count(ins) is .Some((cnt, _)) {
+                if cnt == 0u32 {
+                    (0u32, 0u32)
+                } else if cnt == 1u32 {
+                    (RFLAGS_OC, 0u32)
+                } else {
+                    (RFLAG_CF, RFLAG_OF)
+                }
+            } else {
+                mnemonic_flag_effect(mn)
+            }
+        }
+        _ => mnemonic_flag_effect(mn)
+    }
+    FlagMask {
+        bits: (cur.bits & (RFLAGS_ALL_BITS ^ undef)) | def
+        strict: false
+    }
+}
+
+/// Defined-flag mask after executing a single decoded instruction from `0x8D5`.
+pub fn FlagMask.for_insn(ins: x86_ir.DecodedInsn) -> FlagMask {
+    FlagMask.default().step(ins)
+}
+
+/// Compute the Intel SDM defined-flag mask across a straight-line sequence `insns`,
+/// starting from `0x8D5` (or returning `FlagMask.strict_all()` when `strict` is `true`).
+pub fn FlagMask.for_sequence(insns: [x86_ir.DecodedInsn], strict: bool) -> FlagMask {
+    if strict {
+        return FlagMask.strict_all()
+    }
+    let cur = FlagMask.default()
+    for i in 0u64..insns.len() {
+        cur = cur.step(insns[i])
+    }
+    cur
+}
+
+// ---------------------------------------------------------------------------
+// `StopReason`, `MemoryRegion`, `CpuSnapshot`
+// ---------------------------------------------------------------------------
+
+/// Unified terminal/exit stop status across `x86_interp`, `x86_jit`, and `x86_aot_cache`.
+@derive(Copy, Eq, Hash, Show)
+pub enum StopReason {
+    None
+    Step
+    Returned
+    StepLimit
+    Fallthrough
+    DirectBranch
+    CondBranch
+    IndirectBranch
+    Call
+    Ret
+    Bailout
+    HostCall { target_va: u64, return_rip: u64 }
+    Syscall { next_rip: u64 }
+    Breakpoint { rip: u64 }
+    Ud2 { rip: u64 }
+    DivideError { rip: u64 }
+    Unimplemented { rip: u64, mnemonic: x86_ir.Mnemonic }
+    AotMiss { rip: u64 }
+}
+
+/// Convert `x86_interp.InterpStop` to `StopReason`.
+pub fn StopReason.from_interp(stop: x86_interp.InterpStop) -> StopReason {
+    match stop {
+        .Step => .Step
+        .Returned => .Returned
+        .HostCall { target_va, return_rip } => .HostCall { target_va, return_rip }
+        .Syscall { next_rip } => .Syscall { next_rip }
+        .Breakpoint { rip } => .Breakpoint { rip }
+        .Ud2 { rip } => .Ud2 { rip }
+        .DivideError { rip } => .DivideError { rip }
+        .StepLimit => .StepLimit
+        .Unimplemented { rip, mnemonic } => .Unimplemented { rip, mnemonic }
+    }
+}
+
+/// Convert `x86_aot_cache.AotStop` to `StopReason`.
+pub fn StopReason.from_aot(stop: x86_aot_cache.AotStop) -> StopReason {
+    match stop {
+        .Returned => .Returned
+        .StepLimit => .StepLimit
+        .Miss { rip } => .AotMiss { rip }
+        .Bailout { .. } => .Bailout
+        .Interp(istop) => StopReason.from_interp(istop)
+    }
+}
+
+/// Convert `x86_jit.BlockExitReason` to `StopReason`.
+pub fn StopReason.from_block_exit(reason: x86_jit.BlockExitReason) -> StopReason {
+    match reason {
+        .Fallthrough => .Fallthrough
+        .DirectBranch => .DirectBranch
+        .CondBranch => .CondBranch
+        .IndirectBranch => .IndirectBranch
+        .Call => .Call
+        .Ret => .Ret
+        .Bailout => .Bailout
+    }
+}
+
+/// Human-readable description of `stop`.
+pub fn StopReason.describe(stop: StopReason) -> str {
+    match stop {
+        .None => "None"
+        .Step => "Step"
+        .Returned => "Returned"
+        .StepLimit => "StepLimit"
+        .Fallthrough => "Fallthrough"
+        .DirectBranch => "DirectBranch"
+        .CondBranch => "CondBranch"
+        .IndirectBranch => "IndirectBranch"
+        .Call => "Call"
+        .Ret => "Ret"
+        .Bailout => "Bailout"
+        .HostCall { target_va, return_rip } => {
+            "HostCall(target=${hex_u64(target_va)}, ret=${hex_u64(return_rip)})"
+        }
+        .Syscall { next_rip } => "Syscall(next=${hex_u64(next_rip)})"
+        .Breakpoint { rip } => "Breakpoint(${hex_u64(rip)})"
+        .Ud2 { rip } => "Ud2(${hex_u64(rip)})"
+        .DivideError { rip } => "DivideError(${hex_u64(rip)})"
+        .Unimplemented { rip, mnemonic } => "Unimplemented(${hex_u64(rip)}, ${mnemonic.to_name()})"
+        .AotMiss { rip } => "AotMiss(${hex_u64(rip)})"
+    }
+}
+
+/// Snapshot of one contiguous guest-memory region.
+@derive(Eq)
+pub struct MemoryRegion {
+    pub name: str
+    pub base_va: u64
+    pub logical_offset: u64
+    pub bytes: Vec<u8>
+}
+
+/// Construct a `MemoryRegion` from an owned byte buffer.
+pub fn MemoryRegion.new(
+    name: str,
+    base_va: u64,
+    logical_offset: u64,
+    move bytes: Vec<u8>,
+) -> MemoryRegion {
+    MemoryRegion { name: name.clone(), base_va, logical_offset, bytes: move bytes }
+}
+
+/// Capture `len` bytes starting at raw guest VA `base_va` via `port_guest_mem.read_into`
+/// (`align 1` `memcpy`, zero `Ptr.read`).
+pub fn MemoryRegion.capture(
+    name: str,
+    base_va: u64,
+    len: u64,
+    logical_offset: u64,
+) -> MemoryRegion needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if len == 0u64 {
+        return MemoryRegion { name: name.clone(), base_va, logical_offset, bytes: [] }
+    }
+    let buf: Vec<u8> = Vec.filled(len, 0u8)
+    let dst = buf.slice_mut(0u64, len)
+    port_guest_mem.read_into(base_va, mut dst)?
+    MemoryRegion { name: name.clone(), base_va, logical_offset, bytes: move buf }
+}
+
+/// Deep architectural snapshot of a guest x86-64 CPU plus optional memory regions.
+@derive(Eq)
+pub struct CpuSnapshot {
+    pub gpr: [u64; 16]
+    pub rip: u64
+    pub rflags: u32
+    /// 16 `XMM` registers stored as little-endian `(lo, hi)` `u64` pairs.
+    pub xmm: [u64; 32]
+    pub mxcsr: u32
+    pub stop: StopReason
+    pub steps: u64
+    pub memory: Vec<MemoryRegion>
+}
+
+/// Capture architectural register state from `cpu`, `stop`, and `steps` (no memory regions).
+pub fn CpuSnapshot.from_cpu(cpu: x86_cpu.Cpu, stop: StopReason, steps: u64) -> CpuSnapshot {
+    let gpr: [u64; 16] = [0u64; 16]
+    for i in 0u64..16u64 {
+        gpr[i] = cpu.gpr[i]
+    }
+    let xmm: [u64; 32] = [0u64; 32]
+    for i in 0u64..32u64 {
+        xmm[i] = cpu.xmm[i]
+    }
+    CpuSnapshot {
+        gpr
+        rip: cpu.rip
+        rflags: cpu.rflags()
+        xmm
+        mxcsr: cpu.mxcsr()
+        stop
+        steps
+        memory: []
+    }
+}
+
+/// Append a captured guest-memory region to `snap`.
+pub fn CpuSnapshot.add_memory(mut snap: CpuSnapshot, move reg: MemoryRegion) {
+    snap.memory.push(move reg)
+}
+
+// ---------------------------------------------------------------------------
+// `DiffEntry` and `diff_snapshots`
+// ---------------------------------------------------------------------------
+
+/// One exact architectural divergence between `expected` (reference interpreter)
+/// and `actual` (JIT or AOT).
+@derive(Copy, Eq, Hash, Show)
+pub enum DiffEntry {
+    Gpr { reg: u8, expected: u64, actual: u64 }
+    Rip { expected: u64, actual: u64 }
+    Rflags { mask: u32, expected: u32, actual: u32 }
+    Xmm { reg: u8, lo_exp: u64, hi_exp: u64, lo_act: u64, hi_act: u64 }
+    Mxcsr { expected: u32, actual: u32 }
+    StopReason { expected: StopReason, actual: StopReason }
+    Memory { offset: u64, expected: u8, actual: u8 }
+    StepCount { expected: u64, actual: u64 }
+}
+
+/// Compare two `CpuSnapshot`s under `flag_mask`, returning every detected difference
+/// (recording at most `max_mem_diffs` byte-level `DiffEntry.Memory` entries).
+pub fn diff_snapshots_with_limit(
+    expected: CpuSnapshot,
+    actual: CpuSnapshot,
+    flag_mask: FlagMask,
+    max_mem_diffs: u64,
+) -> Vec<DiffEntry> {
+    let diffs: Vec<DiffEntry> = []
+
+    if expected.stop != actual.stop {
+        diffs.push(.StopReason { expected: expected.stop, actual: actual.stop })
+    }
+    if expected.steps != actual.steps {
+        diffs.push(.StepCount { expected: expected.steps, actual: actual.steps })
+    }
+    if expected.rip != actual.rip {
+        diffs.push(.Rip { expected: expected.rip, actual: actual.rip })
+    }
+    for i in 0u64..16u64 {
+        if expected.gpr[i] != actual.gpr[i] {
+            diffs.push(.Gpr { reg: i.to_u8(), expected: expected.gpr[i], actual: actual.gpr[i] })
+        }
+    }
+    let eff = flag_mask.effective_bits()
+    let exp_f = expected.rflags & eff
+    let act_f = actual.rflags & eff
+    if exp_f != act_f {
+        diffs.push(.Rflags { mask: eff, expected: exp_f, actual: act_f })
+    }
+    for i in 0u64..16u64 {
+        let lo_e = expected.xmm[i * 2u64]
+        let hi_e = expected.xmm[i * 2u64 + 1u64]
+        let lo_a = actual.xmm[i * 2u64]
+        let hi_a = actual.xmm[i * 2u64 + 1u64]
+        if lo_e != lo_a || hi_e != hi_a {
+            diffs.push(.Xmm {
+                reg: i.to_u8()
+                lo_exp: lo_e
+                hi_exp: hi_e
+                lo_act: lo_a
+                hi_act: hi_a
+            })
+        }
+    }
+    if expected.mxcsr != actual.mxcsr {
+        diffs.push(.Mxcsr { expected: expected.mxcsr, actual: actual.mxcsr })
+    }
+
+    let mem_diffs: u64 = 0u64
+    let r_count = std.num.max(expected.memory.len(), actual.memory.len())
+    for ri in 0u64..r_count {
+        if mem_diffs >= max_mem_diffs {
+            break
+        }
+        let has_e = ri < expected.memory.len()
+        let has_a = ri < actual.memory.len()
+        let base_off: u64 = if has_e {
+            expected.memory[ri].logical_offset
+        } else {
+            actual.memory[ri].logical_offset
+        }
+        let len_e: u64 = if has_e { expected.memory[ri].bytes.len() } else { 0u64 }
+        let len_a: u64 = if has_a { actual.memory[ri].bytes.len() } else { 0u64 }
+        let len_max = std.num.max(len_e, len_a)
+        for bi in 0u64..len_max {
+            let eb: u8 = if bi < len_e { expected.memory[ri].bytes[bi] } else { 0u8 }
+            let ab: u8 = if bi < len_a { actual.memory[ri].bytes[bi] } else { 0u8 }
+            if eb != ab || (bi >= len_e) != (bi >= len_a) {
+                diffs.push(.Memory {
+                    offset: std.u64.wrapping_add(base_off, bi)
+                    expected: eb
+                    actual: ab
+                })
+                mem_diffs += 1u64
+                if mem_diffs >= max_mem_diffs {
+                    break
+                }
+            }
+        }
+    }
+    diffs
+}
+
+/// Compare two `CpuSnapshot`s under `flag_mask` with `DEFAULT_MAX_MEM_DIFFS` (`256`).
+pub fn diff_snapshots(
+    expected: CpuSnapshot,
+    actual: CpuSnapshot,
+    flag_mask: FlagMask,
+) -> Vec<DiffEntry> {
+    diff_snapshots_with_limit(expected, actual, flag_mask, DEFAULT_MAX_MEM_DIFFS)
+}
+
+/// Format a single `DiffEntry` as a concise single-line diagnostic string.
+pub fn DiffEntry.format_text(d: DiffEntry) -> str {
+    match d {
+        .Gpr { reg, expected, actual } => {
+            "${gpr_name(reg)}: exp=${hex_u64(expected)} act=${hex_u64(actual)}"
+        }
+        .Rip { expected, actual } => "RIP: exp=${hex_u64(expected)} act=${hex_u64(actual)}"
+        .Rflags { mask, expected, actual } => {
+            "RFLAGS(mask=${hex_u32(mask)}): exp=${hex_u32(expected)} act=${hex_u32(actual)}"
+        }
+        .Xmm { reg, lo_exp, hi_exp, lo_act, hi_act } => {
+            "XMM$reg: exp=(${hex_u64(lo_exp)},${hex_u64(hi_exp)}) act=(${hex_u64(lo_act)},${hex_u64(hi_act)})"
+        }
+        .Mxcsr { expected, actual } => "MXCSR: exp=${hex_u32(expected)} act=${hex_u32(actual)}"
+        .StopReason { expected, actual } => {
+            "StopReason: exp=${expected.describe()} act=${actual.describe()}"
+        }
+        .Memory { offset, expected, actual } => {
+            "MEM[${hex_u64(offset)}]: exp=${hex_u8(expected)} act=${hex_u8(actual)}"
+        }
+        .StepCount { expected, actual } => "Steps: exp=$expected act=$actual"
+    }
+}
+
+priv fn write_diff_json(d: DiffEntry, mut w: std.json.Writer) {
+    w.begin_object()
+    match d {
+        .Gpr { reg, expected, actual } => {
+            w.field_str("kind", "gpr")
+            w.field_u64("reg", reg.to_u64())
+            w.field_str("name", gpr_name(reg))
+            w.field_str("expected", hex_u64(expected))
+            w.field_str("actual", hex_u64(actual))
+        }
+        .Rip { expected, actual } => {
+            w.field_str("kind", "rip")
+            w.field_str("expected", hex_u64(expected))
+            w.field_str("actual", hex_u64(actual))
+        }
+        .Rflags { mask, expected, actual } => {
+            w.field_str("kind", "rflags")
+            w.field_str("mask", hex_u32(mask))
+            w.field_str("expected", hex_u32(expected))
+            w.field_str("actual", hex_u32(actual))
+        }
+        .Xmm { reg, lo_exp, hi_exp, lo_act, hi_act } => {
+            w.field_str("kind", "xmm")
+            w.field_u64("reg", reg.to_u64())
+            w.field_str("lo_exp", hex_u64(lo_exp))
+            w.field_str("hi_exp", hex_u64(hi_exp))
+            w.field_str("lo_act", hex_u64(lo_act))
+            w.field_str("hi_act", hex_u64(hi_act))
+        }
+        .Mxcsr { expected, actual } => {
+            w.field_str("kind", "mxcsr")
+            w.field_str("expected", hex_u32(expected))
+            w.field_str("actual", hex_u32(actual))
+        }
+        .StopReason { expected, actual } => {
+            w.field_str("kind", "stop_reason")
+            w.field_str("expected", expected.describe())
+            w.field_str("actual", actual.describe())
+        }
+        .Memory { offset, expected, actual } => {
+            w.field_str("kind", "memory")
+            w.field_u64("offset", offset)
+            w.field_str("expected", hex_u8(expected))
+            w.field_str("actual", hex_u8(actual))
+        }
+        .StepCount { expected, actual } => {
+            w.field_str("kind", "step_count")
+            w.field_u64("expected", expected)
+            w.field_u64("actual", actual)
+        }
+    }
+    w.end_object()
+}
+
+// ---------------------------------------------------------------------------
+// `VerifyCase`, `CaseVerdict`, `CaseResult`, `SuiteReport`
+// ---------------------------------------------------------------------------
+
+/// Self-contained differential verification case.
+///
+/// Any GPR whose bit `1 << r` is set in `scratch_regs` has its initial value treated
+/// as a byte offset into the isolated scratch page and relocated to `scratch_base + gpr[r]`
+/// identically for both reference and candidate runs. If `RSP` (`r = 4`) is neither set
+/// in `scratch_regs` nor non-zero, the runner initializes it to the 16-byte-aligned
+/// sandbox stack top holding `x86_cpu.RET_SENTINEL`.
+pub struct VerifyCase {
+    pub name: str
+    pub code: Vec<u8>
+    pub initial_cpu: x86_cpu.Cpu
+    pub scratch: Vec<u8>
+    pub max_steps: u64
+    pub flag_mask: FlagMask
+    pub scratch_regs: u16 = 0u16
+    pub host_targets: Vec<u64> = []
+    pub host_target_rvas: Vec<u64> = []
+    pub use_sdm_flag_mask: bool = false
+    pub tso: bool = true
+    pub exact_nan: bool = true
+}
+
+/// Construct a `VerifyCase` with default optional fields.
+pub fn VerifyCase.new(
+    name: str,
+    move code: Vec<u8>,
+    move initial_cpu: x86_cpu.Cpu,
+    move scratch: Vec<u8>,
+    max_steps: u64,
+    flag_mask: FlagMask,
+) -> VerifyCase {
+    VerifyCase {
+        name: name.clone()
+        code: move code
+        initial_cpu: move initial_cpu
+        scratch: move scratch
+        max_steps
+        flag_mask
+    }
+}
+
+/// Outcome of verifying a single `VerifyCase` on one tier.
+@derive(Eq)
+pub enum CaseVerdict {
+    Pass
+    Diverged { diffs: Vec<DiffEntry>, steps: u64 }
+    SkippedUnsupported { reason: str }
+    SkippedNoJit
+    Error { msg: str }
+}
+
+/// Short canonical status keyword for `verdict`.
+pub fn CaseVerdict.status(v: CaseVerdict) -> str {
+    match v {
+        .Pass => "pass"
+        .Diverged { .. } => "diverged"
+        .SkippedUnsupported { .. } => "skipped_unsupported"
+        .SkippedNoJit => "skipped_no_jit"
+        .Error { .. } => "error"
+    }
+}
+
+/// Recorded per-case result inside a `SuiteReport`.
+@derive(Eq)
+pub struct CaseResult {
+    pub name: str
+    pub verdict: CaseVerdict
+    pub steps: u64
+    pub jit_insns: u64
+    pub interp_insns: u64
+}
+
+/// Aggregate differential verification report for one `VerifyTier`.
+@derive(Eq)
+pub struct SuiteReport {
+    pub tier: VerifyTier
+    pub passed: u64
+    pub diverged: u64
+    pub skipped_unsupported: u64
+    pub skipped_no_jit: u64
+    pub errors: u64
+    pub cases: Vec<CaseResult>
+}
+
+/// Construct an empty `SuiteReport` for `tier`.
+pub fn SuiteReport.new(tier: VerifyTier) -> SuiteReport {
+    SuiteReport {
+        tier
+        passed: 0u64
+        diverged: 0u64
+        skipped_unsupported: 0u64
+        skipped_no_jit: 0u64
+        errors: 0u64
+        cases: []
+    }
+}
+
+/// Record one `CaseVerdict` honestly into `report`.
+pub fn SuiteReport.record(
+    mut report: SuiteReport,
+    name: str,
+    move verdict: CaseVerdict,
+    steps: u64,
+    jit_insns: u64,
+    interp_insns: u64,
+) {
+    match verdict {
+        .Pass => report.passed += 1u64
+        .Diverged { .. } => report.diverged += 1u64
+        .SkippedUnsupported { .. } => report.skipped_unsupported += 1u64
+        .SkippedNoJit => report.skipped_no_jit += 1u64
+        .Error { .. } => report.errors += 1u64
+    }
+    report.cases.push(CaseResult {
+        name: name.clone()
+        verdict: move verdict
+        steps
+        jit_insns
+        interp_insns
+    })
+}
+
+/// Total number of cases recorded in `report`.
+pub fn SuiteReport.total(report: SuiteReport) -> u64 {
+    report.passed + report.diverged + report.skipped_unsupported + report.skipped_no_jit + report.errors
+}
+
+/// Return `true` iff zero cases diverged and zero cases errored.
+pub fn SuiteReport.is_clean(report: SuiteReport) -> bool {
+    report.diverged == 0u64 && report.errors == 0u64
+}
+
+/// Format `report` as a concise human-readable multi-line summary (listing every
+/// diverged, errored, or skipped case with its diffs/reason).
+pub fn SuiteReport.format_text(report: SuiteReport) -> str {
+    let out = std.text.with_capacity(512u64)
+    out.push("[")
+    out.push(report.tier.label())
+    out.push("] total=")
+    std.text.push_u64(mut out, report.total())
+    out.push(" passed=")
+    std.text.push_u64(mut out, report.passed)
+    out.push(" diverged=")
+    std.text.push_u64(mut out, report.diverged)
+    out.push(" skipped_unsupported=")
+    std.text.push_u64(mut out, report.skipped_unsupported)
+    out.push(" skipped_no_jit=")
+    std.text.push_u64(mut out, report.skipped_no_jit)
+    out.push(" errors=")
+    std.text.push_u64(mut out, report.errors)
+    out.push("\n")
+    for i in 0u64..report.cases.len() {
+        let c = report.cases[i]
+        match c.verdict {
+            .Pass => {}
+            .Diverged { diffs, steps } => {
+                out.push("  DIVERGED ")
+                out.push(c.name)
+                out.push(" (steps=")
+                std.text.push_u64(mut out, steps)
+                out.push(", diffs=")
+                std.text.push_u64(mut out, diffs.len())
+                out.push(")\n")
+                for di in 0u64..diffs.len() {
+                    out.push("    - ")
+                    out.push(diffs[di].format_text())
+                    out.push("\n")
+                }
+            }
+            .SkippedUnsupported { reason } => {
+                out.push("  SKIP_UNSUPPORTED ")
+                out.push(c.name)
+                out.push(": ")
+                out.push(reason)
+                out.push("\n")
+            }
+            .SkippedNoJit => {
+                out.push("  SKIP_NO_JIT ")
+                out.push(c.name)
+                out.push("\n")
+            }
+            .Error { msg } => {
+                out.push("  ERROR ")
+                out.push(c.name)
+                out.push(": ")
+                out.push(msg)
+                out.push("\n")
+            }
+        }
+    }
+    out
+}
+
+/// Serialize `report` to strict RFC 8259 JSON via `std.json.Writer`.
+pub fn SuiteReport.format_json(report: SuiteReport) -> str {
+    let w = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_str("tier", report.tier.label())
+    w.field_u64("total", report.total())
+    w.field_u64("passed", report.passed)
+    w.field_u64("diverged", report.diverged)
+    w.field_u64("skipped_unsupported", report.skipped_unsupported)
+    w.field_u64("skipped_no_jit", report.skipped_no_jit)
+    w.field_u64("errors", report.errors)
+    w.key("cases")
+    w.begin_array()
+    for i in 0u64..report.cases.len() {
+        let c = report.cases[i]
+        w.begin_object()
+        w.field_str("name", c.name)
+        w.field_str("status", c.verdict.status())
+        w.field_u64("steps", c.steps)
+        w.field_u64("jit_insns", c.jit_insns)
+        w.field_u64("interp_insns", c.interp_insns)
+        match c.verdict {
+            .Pass | .SkippedNoJit => {}
+            .Diverged { diffs, steps: _ } => {
+                w.key("diffs")
+                w.begin_array()
+                for di in 0u64..diffs.len() {
+                    write_diff_json(diffs[di], mut w)
+                }
+                w.end_array()
+            }
+            .SkippedUnsupported { reason } => {
+                w.field_str("reason", reason)
+            }
+            .Error { msg } => {
+                w.field_str("msg", msg)
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

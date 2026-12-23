@@ -1,0 +1,1582 @@
+/// 4-tier x86-64 differential runner (`Tier 1` decode, `Tier 2` single-block JIT,
+/// `Tier 3` multi-block `JitCache` + `run_jit_loop_with`, `Tier 4` AOT round-trip),
+/// deterministic `splitmix64` PRNG (`VerifyRng`), seeded fuzz-case generator, and
+/// non-executing PE32+ executable-section auditor (`verify_pe_blocks`).
+///
+/// Safety invariants:
+/// - Live native execution (Tiers 2–4) is strictly gated on `port_guest_mem.jit_probe_writable()`.
+/// - Scratch, code, and stack pages are allocated strictly `PROT_RW` without `MAP_FIXED`.
+/// - Executable pages live solely inside `x86_exec.JitArena` / `x86_aot_cache.LoadedAot`
+///   under strict W^X, and every allocation/arena/loaded image is destroyed on `defer`.
+/// - Zero `Ptr.read` / `MutPtr.write`, zero new TLS/global slots.
+namespace x86_verify
+
+// ---------------------------------------------------------------------------
+// Deterministic `splitmix64` PRNG (`VerifyRng`)
+// ---------------------------------------------------------------------------
+
+/// Deterministic 64-bit `splitmix64` pseudo-random generator for reproducible fuzzing.
+@derive(Copy, Eq, Hash, Show)
+pub struct VerifyRng {
+    pub state: u64
+}
+
+/// Construct a `VerifyRng` from an explicit `seed` (including `0`).
+pub fn VerifyRng.new(seed: u64) -> VerifyRng {
+    VerifyRng { state: seed }
+}
+
+/// Advance the generator and return the next pseudo-random `u64`.
+@overflow(wrap)
+pub fn VerifyRng.next_u64(mut rng: VerifyRng) -> u64 {
+    rng.state += 0x9E37_79B9_7F4A_7C15u64
+    let z = rng.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31)
+}
+
+pub fn VerifyRng.next_u32(mut rng: VerifyRng) -> u32 {
+    (rng.next_u64() & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn VerifyRng.next_u8(mut rng: VerifyRng) -> u8 {
+    (rng.next_u64() & 0xFFu64).to_u8()
+}
+
+pub fn VerifyRng.next_bool(mut rng: VerifyRng) -> bool {
+    (rng.next_u64() & 1u64) != 0u64
+}
+
+/// Return a pseudo-random `u64` in `[0, bound)` (returns `0` when `bound == 0`).
+pub fn VerifyRng.range_u64(mut rng: VerifyRng, bound: u64) -> u64 {
+    if bound == 0u64 {
+        return 0u64
+    }
+    rng.next_u64() % bound
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1: Pure decode sanity & exact length coverage
+// ---------------------------------------------------------------------------
+
+/// Run Tier 1 decode verification on a single `VerifyCase` starting at `base_rip`.
+/// Returns `(verdict, insn_count)`.
+pub fn run_tier1_case(case: VerifyCase, base_rip: u64) -> (CaseVerdict, u64) {
+    let total = case.code.len()
+    if total == 0u64 {
+        return (.Error { msg: "empty code buffer" }, 0u64)
+    }
+    let insns = try {
+        x86_decode_mini.decode_all(case.code.view_of(), base_rip)?
+    } catch {
+        x86_decode_mini.DecodeError.UnsupportedOpcode { rip, prefix, opcode, opcode2, has_0f } => {
+            return (
+                .SkippedUnsupported {
+                    reason: "unsupported opcode at ${hex_u64(rip)} (pfx=${hex_u8(prefix)}, 0f=$has_0f, op=${hex_u8(opcode)}, op2=${hex_u8(opcode2)})"
+                },
+                0u64,
+            )
+        }
+        err => return (.Error { msg: "decode error: ${std.text.show(err)}" }, 0u64)
+    }
+
+    let expected_rip = base_rip
+    let covered: u64 = 0u64
+    let n = insns.len()
+    for i in 0u64..n {
+        let ins = insns[i]
+        if !ins.is_valid() {
+            return (.Error { msg: "invalid decoded insn at index $i" }, i)
+        }
+        if ins.len == 0u8 || ins.len.to_u64() > x86_decode_mini.MAX_INSN_LEN {
+            return (.Error { msg: "out-of-range insn length ${ins.len} at index $i" }, i)
+        }
+        if ins.ip != expected_rip {
+            return (
+                .Error {
+                    msg: "non-contiguous rip at index $i: exp=${hex_u64(expected_rip)} act=${hex_u64(ins.ip)}"
+                },
+                i,
+            )
+        }
+        if ins.op_count.to_u64() > x86_ir.MAX_OPERANDS {
+            return (.Error { msg: "op_count ${ins.op_count} exceeds MAX_OPERANDS at index $i" }, i)
+        }
+        covered += ins.len.to_u64()
+        expected_rip = std.u64.wrapping_add(expected_rip, ins.len.to_u64())
+    }
+    if covered != total {
+        return (
+            .Error { msg: "decode length coverage mismatch: covered=$covered total=$total" },
+            n,
+        )
+    }
+    (.Pass, n)
+}
+
+/// Run Tier 1 decode verification across every case in `cases`.
+pub fn run_tier1_suite(cases: [VerifyCase]) -> SuiteReport {
+    let report = SuiteReport.new(.Tier1Decode)
+    for i in 0u64..cases.len() {
+        let (verdict, count) = run_tier1_case(cases[i], DEFAULT_DECODE_RIP)
+        report.record(cases[i].name, move verdict, count, 0u64, 0u64)
+    }
+    report
+}
+
+// ---------------------------------------------------------------------------
+// Isolated `PROT_RW` guest sandbox (reused per suite, always freed on `defer`)
+// ---------------------------------------------------------------------------
+
+priv struct GuestSandbox {
+    page_sz: u64
+    code_pg: u64
+    code_len: u64
+    scratch_pg: u64
+    scratch_len: u64
+    stack_pg: u64
+    stack_len: u64
+    cpu_buf: u64
+    cpu_buf_len: u64
+}
+
+priv fn round_up_page(min_bytes: u64, page_sz: u64) -> u64 fails { port_guest_mem.MemError } {
+    let target = if min_bytes < page_sz { page_sz } else { min_bytes }
+    match (try port_bytes.align_up_u64(target, page_sz)) {
+        .Ok(v) => v
+        .Err(_) => fail .InvalidLength
+    }
+}
+
+priv fn alloc_rw_bytes(min_bytes: u64, page_sz: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let len = round_up_page(min_bytes, page_sz)?
+    let base = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    (base, len)
+}
+
+priv fn GuestSandbox.new(
+    min_code: u64,
+    min_scratch: u64,
+) -> GuestSandbox needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let sb = GuestSandbox {
+        page_sz
+        code_pg: 0u64
+        code_len: 0u64
+        scratch_pg: 0u64
+        scratch_len: 0u64
+        stack_pg: 0u64
+        stack_len: 0u64
+        cpu_buf: 0u64
+        cpu_buf_len: 0u64
+    }
+    let init = try {
+        let (cp, cl) = alloc_rw_bytes(std.num.max(min_code, page_sz), page_sz)?
+        sb.code_pg = cp
+        sb.code_len = cl
+        let (sp, sl) = alloc_rw_bytes(std.num.max(min_scratch, DEFAULT_SCRATCH_BYTES), page_sz)?
+        sb.scratch_pg = sp
+        sb.scratch_len = sl
+        let (stp, stl) = alloc_rw_bytes(std.num.max(DEFAULT_STACK_WATCH_BYTES, page_sz), page_sz)?
+        sb.stack_pg = stp
+        sb.stack_len = stl
+        let (cb, cbl) = alloc_rw_bytes(x86_cpu.CPU_SIZE_BYTES, page_sz)?
+        sb.cpu_buf = cb
+        sb.cpu_buf_len = cbl
+    }
+    if init is .Err(e) {
+        try {
+            sb.destroy()?
+        } catch {
+            de => fail de
+        }
+        fail e
+    }
+    sb
+}
+
+priv fn GuestSandbox.destroy(mut sb: GuestSandbox) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let first_err: Option<port_guest_mem.MemError> = .None
+    if sb.code_pg != 0u64 && sb.code_len != 0u64 {
+        let p = sb.code_pg
+        let n = sb.code_len
+        sb.code_pg = 0u64
+        sb.code_len = 0u64
+        if (try port_guest_mem.vm_free(p, n)) is .Err(e) && first_err.is_none() {
+            first_err = .Some(e)
+        }
+    }
+    if sb.scratch_pg != 0u64 && sb.scratch_len != 0u64 {
+        let p = sb.scratch_pg
+        let n = sb.scratch_len
+        sb.scratch_pg = 0u64
+        sb.scratch_len = 0u64
+        if (try port_guest_mem.vm_free(p, n)) is .Err(e) && first_err.is_none() {
+            first_err = .Some(e)
+        }
+    }
+    if sb.stack_pg != 0u64 && sb.stack_len != 0u64 {
+        let p = sb.stack_pg
+        let n = sb.stack_len
+        sb.stack_pg = 0u64
+        sb.stack_len = 0u64
+        if (try port_guest_mem.vm_free(p, n)) is .Err(e) && first_err.is_none() {
+            first_err = .Some(e)
+        }
+    }
+    if sb.cpu_buf != 0u64 && sb.cpu_buf_len != 0u64 {
+        let p = sb.cpu_buf
+        let n = sb.cpu_buf_len
+        sb.cpu_buf = 0u64
+        sb.cpu_buf_len = 0u64
+        if (try port_guest_mem.vm_free(p, n)) is .Err(e) && first_err.is_none() {
+            first_err = .Some(e)
+        }
+    }
+    if first_err is .Some(err) {
+        fail err
+    }
+}
+
+priv fn GuestSandbox.ensure_capacity(
+    mut sb: GuestSandbox,
+    code_need: u64,
+    scratch_need: u64,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if code_need > sb.code_len {
+        let (np, nl) = alloc_rw_bytes(code_need, sb.page_sz)?
+        let old_p = sb.code_pg
+        let old_n = sb.code_len
+        sb.code_pg = np
+        sb.code_len = nl
+        if old_p != 0u64 {
+            port_guest_mem.vm_free(old_p, old_n)?
+        }
+    }
+    if scratch_need > sb.scratch_len {
+        let (np, nl) = alloc_rw_bytes(scratch_need, sb.page_sz)?
+        let old_p = sb.scratch_pg
+        let old_n = sb.scratch_len
+        sb.scratch_pg = np
+        sb.scratch_len = nl
+        if old_p != 0u64 {
+            port_guest_mem.vm_free(old_p, old_n)?
+        }
+    }
+}
+
+priv fn GuestSandbox.load_code(
+    sb: GuestSandbox,
+    code: [u8],
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    port_guest_mem.fill(sb.code_pg, 0xCCu8, sb.code_len)?
+    if !code.is_empty() {
+        port_guest_mem.write_from(sb.code_pg, code)?
+    }
+}
+
+priv fn scratch_watch_len(sb: GuestSandbox, case: VerifyCase) -> u64 {
+    std.num.min(sb.scratch_len, std.num.max(case.scratch.len(), DEFAULT_SCRATCH_BYTES))
+}
+
+priv fn stack_watch_len(sb: GuestSandbox) -> u64 {
+    std.num.min(sb.stack_len, DEFAULT_STACK_WATCH_BYTES)
+}
+
+priv fn GuestSandbox.prepare_cpu(
+    sb: GuestSandbox,
+    case: VerifyCase,
+    sentinel: u64,
+) -> x86_cpu.Cpu needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let sw = scratch_watch_len(sb, case)
+    port_guest_mem.zero(sb.scratch_pg, sw)?
+    if !case.scratch.is_empty() {
+        port_guest_mem.write_from(sb.scratch_pg, case.scratch.view_of())?
+    }
+    let stw = stack_watch_len(sb)
+    let st_base = sb.stack_pg + sb.stack_len - stw
+    port_guest_mem.fill(st_base, 0x5Au8, stw)?
+    let rsp_init = sb.stack_pg + sb.stack_len - DEFAULT_STACK_HEADROOM
+    port_guest_mem.wr_u64(rsp_init, sentinel)?
+
+    let cpu = x86_exec.clone_cpu(case.initial_cpu)
+    cpu.rip = sb.code_pg
+    for r in 0u64..16u64 {
+        let bit = 1u16 << r.to_u16()
+        if (case.scratch_regs & bit) != 0u16 {
+            let off = cpu.gpr[r]
+            if off > sb.scratch_len {
+                fail .InvalidArgument
+            }
+            cpu.gpr[r] = sb.scratch_pg + off
+        }
+    }
+    let rsp_bound = (case.scratch_regs & (1u16 << x86_cpu.GPR_RSP.to_u16())) != 0u16
+    if !rsp_bound && cpu.gpr[x86_cpu.GPR_RSP] == 0u64 {
+        cpu.write_gpr(.RSP, rsp_init)
+    }
+    cpu
+}
+
+priv fn GuestSandbox.attach_memory(
+    sb: GuestSandbox,
+    case: VerifyCase,
+    mut snap: CpuSnapshot,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let sw = scratch_watch_len(sb, case)
+    let scratch_reg = MemoryRegion.capture("scratch", sb.scratch_pg, sw, 0u64)?
+    let stw = stack_watch_len(sb)
+    let st_base = sb.stack_pg + sb.stack_len - stw
+    let stack_reg = MemoryRegion.capture("stack", st_base, stw, STACK_REGION_LOGICAL_OFFSET)?
+    snap.add_memory(move scratch_reg)
+    snap.add_memory(move stack_reg)
+}
+
+priv fn run_interp_with(
+    mut cpu: x86_cpu.Cpu,
+    ctx: x86_interp.InterpCtx,
+    step_limit: u64,
+    is_host_target: u64 -> bool,
+) -> x86_interp.BurstResult needs { port_guest_mem.GuestMemSys } fails { x86_exec.ExecError } {
+    let dc = x86_exec.DecodeCache.new()
+    let steps: u64 = 0u64
+    loop {
+        if cpu.rip == ctx.return_sentinel {
+            return x86_interp.BurstResult { stop: .Returned, steps }
+        }
+        if steps >= step_limit {
+            return x86_interp.BurstResult { stop: .StepLimit, steps }
+        }
+        let ins = dc.decode_guest(cpu.rip)?
+        let stop = try {
+            x86_interp.step_with(mut cpu, ins, ctx, is_host_target)?
+        } catch {
+            e => fail .Mem(e)
+        }
+        steps += 1u64
+        if stop != .Step {
+            return x86_interp.BurstResult { stop, steps }
+        }
+    }
+}
+
+priv fn verdict_from_interp_err(label: str, err: x86_exec.ExecError) -> CaseVerdict {
+    match err {
+        .Decode(x86_decode_mini.DecodeError.UnsupportedOpcode { opcode, has_0f, .. }) => {
+            .SkippedUnsupported { reason: "$label unsupported opcode (0f=$has_0f, op=${hex_u8(opcode)})" }
+        }
+        _ => .Error { msg: "$label: ${err.to_string()}" }
+    }
+}
+
+priv fn make_interp_ctx(case: VerifyCase) -> x86_interp.InterpCtx {
+    let ctx = x86_interp.InterpCtx.default()
+    ctx.tso = case.tso
+    ctx.tsc_frozen = true
+    ctx.tsc_value = 0x1_0000_0000u64
+    ctx
+}
+
+priv fn has_host_hooks(case: VerifyCase) -> bool {
+    !case.host_targets.is_empty() || !case.host_target_rvas.is_empty()
+}
+
+priv fn matches_host_target(case: VerifyCase, code_pg: u64, va: u64) -> bool {
+    for t in case.host_targets {
+        if t == va {
+            return true
+        }
+    }
+    for rva in case.host_target_rvas {
+        if std.u64.wrapping_add(code_pg, rva) == va {
+            return true
+        }
+    }
+    false
+}
+
+priv fn decode_first_block(
+    code: [u8],
+    entry_rip: u64,
+    max_insns: u32,
+) -> Vec<x86_ir.DecodedInsn> fails { x86_decode_mini.DecodeError } {
+    let out: Vec<x86_ir.DecodedInsn> = []
+    let off: u64 = 0u64
+    let total = code.len()
+    let rip = entry_rip
+    let count: u32 = 0u32
+    while off < total && count < max_insns {
+        let res = try x86_decode_mini.decode(code[off..total], rip)
+        match move res {
+            .Ok(ins) => {
+                let ilen = ins.len.to_u64()
+                let flow = ins.flow
+                let nxt = ins.next_ip()
+                out.push(move ins)
+                off += ilen
+                count += 1u32
+                if flow != .Next || nxt <= rip {
+                    break
+                }
+                rip = nxt
+            }
+            .Err(err) => {
+                if count == 0u32 {
+                    fail err
+                }
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn sanitize_aot_name(name: str, index: u64) -> str {
+    let raw: [u8] = name
+    let out = std.bytes.Bytes.with_capacity(std.num.min(raw.len() + 16u64, 96u64))
+    out.push_str("v")
+    let idx_s: str = ""
+    std.text.push_u64(mut idx_s, index)
+    out.push_str(idx_s)
+    out.push_byte('_')
+    let limit = std.num.min(raw.len(), 64u64)
+    for i in 0u64..limit {
+        let b = raw[i]
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        out.push_byte(if ok { b } else { '_' })
+    }
+    std.bytes.Bytes.into_str(move out) ?? "verify_case"
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2: `x86_interp` vs `x86_jit` single-block
+// ---------------------------------------------------------------------------
+
+priv fn run_tier2_in(
+    mut sb: GuestSandbox,
+    mut arena: x86_exec.JitArena,
+    case: VerifyCase,
+) -> (CaseVerdict, u64, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    if case.code.is_empty() {
+        return (.Error { msg: "empty code buffer" }, 0u64, 0u64, 0u64)
+    }
+    if case.max_steps == 0u64 {
+        return (.Error { msg: "max_steps must be positive" }, 0u64, 0u64, 0u64)
+    }
+    if has_host_hooks(case) {
+        return (
+            .SkippedUnsupported {
+                reason: "single-block JIT tier does not intercept HostCall; verified in Tier 3"
+            },
+            0u64,
+            0u64,
+            0u64,
+        )
+    }
+    if (try sb.ensure_capacity(case.code.len(), case.scratch.len())) is .Err(e) {
+        return (.Error { msg: "sandbox alloc: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    if (try sb.load_code(case.code.view_of())) is .Err(e) {
+        return (.Error { msg: "load code: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+
+    let max_blk = std.num.min(case.max_steps, x86_jit.DEFAULT_MAX_BLOCK_INSNS.to_u64()).to_u32()
+    let block_insns = try {
+        decode_first_block(case.code.view_of(), sb.code_pg, max_blk)?
+    } catch {
+        x86_decode_mini.DecodeError.UnsupportedOpcode { opcode, has_0f, .. } => {
+            return (
+                .SkippedUnsupported {
+                    reason: "decode unsupported opcode (0f=$has_0f, op=${hex_u8(opcode)})"
+                },
+                0u64,
+                0u64,
+                0u64,
+            )
+        }
+        err => return (.Error { msg: "decode: ${std.text.show(err)}" }, 0u64, 0u64, 0u64)
+    }
+    if block_insns.is_empty() {
+        return (.Error { msg: "decoded empty basic block" }, 0u64, 0u64, 0u64)
+    }
+
+    let opts = x86_jit.JitOptions.default()
+    opts.max_insns = max_blk
+    opts.tso = case.tso
+    opts.exact_nan = case.exact_nan
+    opts.emit_chain_slots = false
+
+    let outcome = try {
+        x86_jit.compile_block_outcome(block_insns.view_of(), opts)?
+    } catch {
+        err => return (.Error { msg: "jit compile: ${err.to_string()}" }, 0u64, 0u64, 0u64)
+    }
+    let block = match outcome {
+        .Compiled(b) => b
+        .Bailout { reason, .. } => {
+            return (
+                .SkippedUnsupported { reason: "jit compile bailout: ${std.text.show(reason)}" },
+                0u64,
+                0u64,
+                0u64,
+            )
+        }
+    }
+
+    if (try x86_jit.emit_block_to_arena(mut block, mut arena)) is .Err(err) {
+        return (.Error { msg: "jit emit: ${err.to_string()}" }, 0u64, 0u64, 0u64)
+    }
+
+    let ctx = make_interp_ctx(case)
+    let jcpu = try {
+        sb.prepare_cpu(case, ctx.return_sentinel)?
+    } catch {
+        e => return (.Error { msg: "prepare jit cpu: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    let blk_count = block.insn_count.to_u64()
+    let jres = match (try x86_jit.exec_block_with_buf(block.host_addr, sb.cpu_buf, mut jcpu, blk_count)) {
+        .Ok(r) => r
+        .Err(e) => return (.Error { msg: "jit exec: ${e.to_string()}" }, 0u64, 0u64, 0u64)
+    }
+    if jres.reason == .Bailout && jres.insns_executed == 0u64 {
+        return (
+            .SkippedUnsupported { reason: "jit runtime bailout at block entry (e.g. MXCSR)" },
+            0u64,
+            0u64,
+            0u64,
+        )
+    }
+    let jstop: StopReason = if jcpu.rip == ctx.return_sentinel { .Returned } else { .StepLimit }
+    let jsnap = CpuSnapshot.from_cpu(jcpu, jstop, jres.insns_executed)
+    if (try sb.attach_memory(case, mut jsnap)) is .Err(e) {
+        return (.Error { msg: "snapshot jit mem: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+
+    let interp_limit = if jres.reason == .Bailout { jres.insns_executed } else { blk_count }
+    let icpu = try {
+        sb.prepare_cpu(case, ctx.return_sentinel)?
+    } catch {
+        e => return (.Error { msg: "prepare interp cpu: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    let ires = match (try run_interp_with(mut icpu, ctx, interp_limit) { _ => false }) {
+        .Ok(r) => r
+        .Err(e) => return (verdict_from_interp_err("interp exec", e), 0u64, 0u64, 0u64)
+    }
+    let isnap = CpuSnapshot.from_cpu(icpu, StopReason.from_interp(ires.stop), ires.steps)
+    if (try sb.attach_memory(case, mut isnap)) is .Err(e) {
+        return (.Error { msg: "snapshot interp mem: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+
+    let eff_mask = if case.use_sdm_flag_mask {
+        let prefix_n = std.num.min(interp_limit, block_insns.len())
+        FlagMask.for_sequence(block_insns.view_of()[0u64..prefix_n], case.flag_mask.strict)
+    } else {
+        case.flag_mask
+    }
+    let diffs = diff_snapshots(isnap, jsnap, eff_mask)
+    if diffs.is_empty() {
+        (.Pass, jres.insns_executed, jres.insns_executed, 0u64)
+    } else {
+        (.Diverged { diffs: move diffs, steps: jres.insns_executed }, jres.insns_executed, jres.insns_executed, 0u64)
+    }
+}
+
+/// Run Tier 2 single-block JIT differential verification on one `VerifyCase`.
+pub fn run_tier2_case(case: VerifyCase) -> CaseVerdict needs { port_guest_mem.GuestMemSys } {
+    if !port_guest_mem.jit_probe_writable() {
+        return .SkippedNoJit
+    }
+    let sb = try {
+        GuestSandbox.new(case.code.len(), case.scratch.len())?
+    } catch {
+        e => return .Error { msg: "sandbox init: ${std.text.show(e)}" }
+    }
+    defer { let _ = try sb.destroy() }
+    let arena = try {
+        x86_exec.JitArena.new(64u64 * 1024u64)?
+    } catch {
+        e => return .Error { msg: "jit arena: ${e.to_string()}" }
+    }
+    defer { let _ = try arena.destroy() }
+    let (verdict, _, _, _) = run_tier2_in(mut sb, mut arena, case)
+    verdict
+}
+
+/// Run Tier 2 single-block JIT differential verification across all `cases`.
+pub fn run_tier2_suite(cases: [VerifyCase]) -> SuiteReport needs { port_guest_mem.GuestMemSys } {
+    let report = SuiteReport.new(.Tier2JitBlock)
+    if !port_guest_mem.jit_probe_writable() {
+        for i in 0u64..cases.len() {
+            report.record(cases[i].name, .SkippedNoJit, 0u64, 0u64, 0u64)
+        }
+        return report
+    }
+    let sb = try {
+        GuestSandbox.new(4096u64, DEFAULT_SCRATCH_BYTES)?
+    } catch {
+        e => {
+            report.record("<sandbox>", .Error { msg: "sandbox init: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+            return report
+        }
+    }
+    defer { let _ = try sb.destroy() }
+    let arena = try {
+        x86_exec.JitArena.new(256u64 * 1024u64)?
+    } catch {
+        e => {
+            report.record("<arena>", .Error { msg: "jit arena: ${e.to_string()}" }, 0u64, 0u64, 0u64)
+            return report
+        }
+    }
+    defer { let _ = try arena.destroy() }
+    for i in 0u64..cases.len() {
+        let (verdict, steps, jit_i, interp_i) = run_tier2_in(mut sb, mut arena, cases[i])
+        report.record(cases[i].name, move verdict, steps, jit_i, interp_i)
+    }
+    report
+}
+
+// ---------------------------------------------------------------------------
+// Tier 3: `x86_interp` vs `x86_jit` `JitCache` + `run_jit_loop_with`
+// ---------------------------------------------------------------------------
+
+priv fn run_tier3_in(
+    mut sb: GuestSandbox,
+    mut arena: x86_exec.JitArena,
+    case: VerifyCase,
+    enable_chaining: bool,
+) -> (CaseVerdict, u64, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    if case.code.is_empty() {
+        return (.Error { msg: "empty code buffer" }, 0u64, 0u64, 0u64)
+    }
+    if (try sb.ensure_capacity(case.code.len(), case.scratch.len())) is .Err(e) {
+        return (.Error { msg: "sandbox alloc: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    if (try sb.load_code(case.code.view_of())) is .Err(e) {
+        return (.Error { msg: "load code: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+
+    let ctx = make_interp_ctx(case)
+    let code_pg = sb.code_pg
+
+    // Reference run via `x86_interp.run_burst_with`.
+    let icpu = try {
+        sb.prepare_cpu(case, ctx.return_sentinel)?
+    } catch {
+        e => return (.Error { msg: "prepare interp cpu: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    let ires = match (try run_interp_with(mut icpu, ctx, case.max_steps) { va =>
+        matches_host_target(case, code_pg, va)
+    }) {
+        .Ok(r) => r
+        .Err(e) => return (verdict_from_interp_err("interp burst", e), 0u64, 0u64, 0u64)
+    }
+    let isnap = CpuSnapshot.from_cpu(icpu, StopReason.from_interp(ires.stop), ires.steps)
+    if (try sb.attach_memory(case, mut isnap)) is .Err(e) {
+        return (.Error { msg: "snapshot interp mem: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+
+    // Candidate run via `x86_jit.run_jit_loop_with` (fresh caches so reused `code_pg` is never stale).
+    let jcpu = try {
+        sb.prepare_cpu(case, ctx.return_sentinel)?
+    } catch {
+        e => return (.Error { msg: "prepare jit cpu: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    let jdc = x86_exec.DecodeCache.new()
+    let jcache = x86_jit.JitCache.with_chaining(enable_chaining)
+    let cfg = x86_jit.JitRunConfig.default()
+    cfg.opts.tso = case.tso
+    cfg.opts.exact_nan = case.exact_nan
+    let jres = match (try x86_jit.run_jit_loop_with(
+        mut jcpu,
+        ctx,
+        case.max_steps,
+        cfg,
+        mut jdc,
+        mut arena,
+        mut jcache,
+    ) { va => matches_host_target(case, code_pg, va) }) {
+        .Ok(r) => r
+        .Err(e) => return (.Error { msg: "jit loop: ${e.to_string()}" }, 0u64, 0u64, 0u64)
+    }
+    let jsnap = CpuSnapshot.from_cpu(jcpu, StopReason.from_interp(jres.stop), jres.steps)
+    if (try sb.attach_memory(case, mut jsnap)) is .Err(e) {
+        return (.Error { msg: "snapshot jit mem: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+
+    let diffs = diff_snapshots(isnap, jsnap, case.flag_mask)
+    if diffs.is_empty() {
+        (.Pass, jres.steps, jres.jit_insns, jres.interp_insns)
+    } else {
+        (.Diverged { diffs: move diffs, steps: jres.steps }, jres.steps, jres.jit_insns, jres.interp_insns)
+    }
+}
+
+/// Run Tier 3 multi-block JIT loop differential verification on one `VerifyCase`.
+pub fn run_tier3_case(
+    case: VerifyCase,
+    enable_chaining: bool,
+) -> CaseVerdict needs { port_guest_mem.GuestMemSys } {
+    if !port_guest_mem.jit_probe_writable() {
+        return .SkippedNoJit
+    }
+    let sb = try {
+        GuestSandbox.new(case.code.len(), case.scratch.len())?
+    } catch {
+        e => return .Error { msg: "sandbox init: ${std.text.show(e)}" }
+    }
+    defer { let _ = try sb.destroy() }
+    let arena = try {
+        x86_exec.JitArena.new(64u64 * 1024u64)?
+    } catch {
+        e => return .Error { msg: "jit arena: ${e.to_string()}" }
+    }
+    defer { let _ = try arena.destroy() }
+    let (verdict, _, _, _) = run_tier3_in(mut sb, mut arena, case, enable_chaining)
+    verdict
+}
+
+/// Run Tier 3 multi-block JIT loop differential verification across all `cases`.
+pub fn run_tier3_suite(
+    cases: [VerifyCase],
+    enable_chaining: bool,
+) -> SuiteReport needs { port_guest_mem.GuestMemSys } {
+    let report = SuiteReport.new(.Tier3JitLoop)
+    if !port_guest_mem.jit_probe_writable() {
+        for i in 0u64..cases.len() {
+            report.record(cases[i].name, .SkippedNoJit, 0u64, 0u64, 0u64)
+        }
+        return report
+    }
+    let sb = try {
+        GuestSandbox.new(4096u64, DEFAULT_SCRATCH_BYTES)?
+    } catch {
+        e => {
+            report.record("<sandbox>", .Error { msg: "sandbox init: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+            return report
+        }
+    }
+    defer { let _ = try sb.destroy() }
+    let arena = try {
+        x86_exec.JitArena.new(512u64 * 1024u64)?
+    } catch {
+        e => {
+            report.record("<arena>", .Error { msg: "jit arena: ${e.to_string()}" }, 0u64, 0u64, 0u64)
+            return report
+        }
+    }
+    defer { let _ = try arena.destroy() }
+    for i in 0u64..cases.len() {
+        let (verdict, steps, jit_i, interp_i) = run_tier3_in(mut sb, mut arena, cases[i], enable_chaining)
+        report.record(cases[i].name, move verdict, steps, jit_i, interp_i)
+    }
+    report
+}
+
+// ---------------------------------------------------------------------------
+// Tier 4: `x86_interp` vs `x86_aot_cache` serialize -> decode -> W^X `LoadedAot`
+// ---------------------------------------------------------------------------
+
+priv fn run_tier4_in(
+    mut sb: GuestSandbox,
+    case: VerifyCase,
+    index: u64,
+) -> (CaseVerdict, u64, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    if case.code.is_empty() {
+        return (.Error { msg: "empty code buffer" }, 0u64, 0u64, 0u64)
+    }
+    if has_host_hooks(case) {
+        return (
+            .SkippedUnsupported {
+                reason: "LoadedAot.run_with_interp does not intercept HostCall targets"
+            },
+            0u64,
+            0u64,
+            0u64,
+        )
+    }
+    if (try sb.ensure_capacity(case.code.len(), case.scratch.len())) is .Err(e) {
+        return (.Error { msg: "sandbox alloc: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    if (try sb.load_code(case.code.view_of())) is .Err(e) {
+        return (.Error { msg: "load code: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+
+    let safe_name = sanitize_aot_name(case.name, index)
+    let pre_opts = x86_aot_cache.PrewarmOptions.default()
+    pre_opts.jit.tso = case.tso
+    pre_opts.jit.exact_nan = case.exact_nan
+    pre_opts.version_salt = 1u64
+    let no_roots: [u64; 0] = []
+    let pre = try {
+        x86_aot_cache.prewarm_code(safe_name, case.code.view_of(), sb.code_pg, no_roots, pre_opts)?
+    } catch {
+        e => return (.Error { msg: "aot prewarm: ${e.message()}" }, 0u64, 0u64, 0u64)
+    }
+    if pre.stats.blocks_compiled == 0u64 {
+        return (
+            .SkippedUnsupported {
+                reason: "aot prewarm compiled 0 blocks (decode=${pre.stats.skipped_decode}, bailout=${pre.stats.skipped_bailout})"
+            },
+            0u64,
+            0u64,
+            0u64,
+        )
+    }
+
+    let decoded = try {
+        aot_format.decode(pre.bytes.view_of())?
+    } catch {
+        e => return (.Error { msg: "aot decode: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    if decoded.version != aot_format.FORMAT_VERSION_V9 {
+        return (
+            .Error { msg: "aot version mismatch: exp=${aot_format.FORMAT_VERSION_V9} act=${decoded.version}" },
+            0u64,
+            0u64,
+            0u64,
+        )
+    }
+    if decoded.key != pre.key {
+        return (.Error { msg: "aot key mismatch after decode round-trip" }, 0u64, 0u64, 0u64)
+    }
+
+    let loaded = try {
+        x86_aot_cache.load_decoded(
+            decoded,
+            x86_aot_cache.StubBindings.empty(),
+            x86_aot_cache.LoaderOptions.default(),
+        )?
+    } catch {
+        e => return (.Error { msg: "aot load: ${e.message()}" }, 0u64, 0u64, 0u64)
+    }
+    defer { let _ = try loaded.destroy() }
+
+    let ctx = make_interp_ctx(case)
+
+    // Reference run via `x86_interp.run_burst`.
+    let icpu = try {
+        sb.prepare_cpu(case, ctx.return_sentinel)?
+    } catch {
+        e => return (.Error { msg: "prepare interp cpu: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    let ires = match (try run_interp_with(mut icpu, ctx, case.max_steps) { _ => false }) {
+        .Ok(r) => r
+        .Err(e) => return (verdict_from_interp_err("interp burst", e), 0u64, 0u64, 0u64)
+    }
+    let isnap = CpuSnapshot.from_cpu(icpu, StopReason.from_interp(ires.stop), ires.steps)
+    if (try sb.attach_memory(case, mut isnap)) is .Err(e) {
+        return (.Error { msg: "snapshot interp mem: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+
+    // Candidate run via `LoadedAot.run_with_interp`.
+    let acpu = try {
+        sb.prepare_cpu(case, ctx.return_sentinel)?
+    } catch {
+        e => return (.Error { msg: "prepare aot cpu: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+    let adc = x86_exec.DecodeCache.new()
+    let ares = match (try loaded.run_with_interp(mut acpu, ctx, case.max_steps, mut adc)) {
+        .Ok(r) => r
+        .Err(e) => return (.Error { msg: "aot run: ${e.message()}" }, 0u64, 0u64, 0u64)
+    }
+    let asnap = CpuSnapshot.from_cpu(acpu, StopReason.from_aot(ares.stop), ares.steps)
+    if (try sb.attach_memory(case, mut asnap)) is .Err(e) {
+        return (.Error { msg: "snapshot aot mem: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+    }
+
+    let diffs = diff_snapshots(isnap, asnap, case.flag_mask)
+    if diffs.is_empty() {
+        (.Pass, ares.steps, ares.aot_insns, ares.interp_insns)
+    } else {
+        (.Diverged { diffs: move diffs, steps: ares.steps }, ares.steps, ares.aot_insns, ares.interp_insns)
+    }
+}
+
+/// Run Tier 4 AOT round-trip differential verification on one `VerifyCase`.
+pub fn run_tier4_case(case: VerifyCase) -> CaseVerdict needs { port_guest_mem.GuestMemSys } {
+    if !port_guest_mem.jit_probe_writable() {
+        return .SkippedNoJit
+    }
+    let sb = try {
+        GuestSandbox.new(case.code.len(), case.scratch.len())?
+    } catch {
+        e => return .Error { msg: "sandbox init: ${std.text.show(e)}" }
+    }
+    defer { let _ = try sb.destroy() }
+    let (verdict, _, _, _) = run_tier4_in(mut sb, case, 0u64)
+    verdict
+}
+
+/// Run Tier 4 AOT round-trip differential verification across all `cases`.
+pub fn run_tier4_suite(cases: [VerifyCase]) -> SuiteReport needs { port_guest_mem.GuestMemSys } {
+    let report = SuiteReport.new(.Tier4Aot)
+    if !port_guest_mem.jit_probe_writable() {
+        for i in 0u64..cases.len() {
+            report.record(cases[i].name, .SkippedNoJit, 0u64, 0u64, 0u64)
+        }
+        return report
+    }
+    let sb = try {
+        GuestSandbox.new(4096u64, DEFAULT_SCRATCH_BYTES)?
+    } catch {
+        e => {
+            report.record("<sandbox>", .Error { msg: "sandbox init: ${std.text.show(e)}" }, 0u64, 0u64, 0u64)
+            return report
+        }
+    }
+    defer { let _ = try sb.destroy() }
+    for i in 0u64..cases.len() {
+        let (verdict, steps, aot_i, interp_i) = run_tier4_in(mut sb, cases[i], i)
+        report.record(cases[i].name, move verdict, steps, aot_i, interp_i)
+    }
+    report
+}
+
+// ---------------------------------------------------------------------------
+// Optional PE32+ code-block sampler (pure Tier 1 decode + Tier 2 compile audit)
+// ---------------------------------------------------------------------------
+
+/// Audit record for one sampled basic block inside a PE32+ executable section.
+@derive(Eq)
+pub struct PeBlockAudit {
+    pub rva: u32
+    pub va: u64
+    pub bytes_decoded: u32
+    pub insns_decoded: u32
+    pub jit_eligible: bool
+    pub jit_insns: u32
+    pub reason: str
+}
+
+/// Aggregate result of `verify_pe_blocks` / `verify_pe_blocks_with_layout`.
+/// Performs zero native execution of untrusted PE code.
+@derive(Eq)
+pub struct PeAuditReport {
+    pub image_base: u64
+    pub exec_sections: u64
+    pub blocks_sampled: u64
+    pub blocks_decoded: u64
+    pub blocks_decode_failed: u64
+    pub blocks_jit_compiled: u64
+    pub blocks_jit_bailed: u64
+    pub insns_decoded: u64
+    pub insns_jit_compiled: u64
+    pub blocks: Vec<PeBlockAudit>
+}
+
+/// Parse `pe_bytes` using `layout` and run a pure, non-executing Tier 1 decode +
+/// Tier 2 JIT compile-eligibility audit over up to `max_blocks` basic blocks in
+/// executable sections (`IMAGE_SCN_MEM_EXECUTE`).
+pub fn verify_pe_blocks_with_layout(
+    pe_bytes: [u8],
+    layout: pe_image.Layout,
+    max_blocks: u64,
+) -> PeAuditReport fails { pe_image.PeError } {
+    let pe = pe_image.Pe.parse_with_layout(pe_bytes, layout)?
+    let report = PeAuditReport {
+        image_base: pe.headers.image_base
+        exec_sections: 0u64
+        blocks_sampled: 0u64
+        blocks_decoded: 0u64
+        blocks_decode_failed: 0u64
+        blocks_jit_compiled: 0u64
+        blocks_jit_bailed: 0u64
+        insns_decoded: 0u64
+        insns_jit_compiled: 0u64
+        blocks: []
+    }
+    let jit_opts = x86_jit.JitOptions.default()
+    let data = pe.data()
+    let is_file = layout == .File
+
+    for si in 0u64..pe.sections.len() {
+        let sec = pe.sections[si]
+        if !sec.is_exec() {
+            continue
+        }
+        report.exec_sections += 1u64
+        let raw_off = if is_file { sec.raw_offset.to_u64() } else { sec.rva.to_u64() }
+        let span = if is_file {
+            std.num.min(sec.mem_size(), sec.raw_size).to_u64()
+        } else {
+            sec.mem_size().to_u64()
+        }
+        if raw_off >= data.len() || span == 0u64 {
+            continue
+        }
+        let avail = std.num.min(span, data.len() - raw_off)
+        let sec_bytes = data[raw_off..(raw_off + avail)]
+        let pos: u64 = 0u64
+        while pos < avail && report.blocks_sampled < max_blocks {
+            // Skip inter-function alignment padding (`0xCC` int3 / `0x00` zero fill).
+            while pos < avail && (sec_bytes[pos] == 0xCCu8 || sec_bytes[pos] == 0x00u8) {
+                pos += 1u64
+            }
+            if pos >= avail {
+                break
+            }
+            let rva = std.u32.wrapping_add(sec.rva, pos.to_u32())
+            let va = std.u64.wrapping_add(pe.headers.image_base, rva.to_u64())
+            let slice = sec_bytes[pos..avail]
+            report.blocks_sampled += 1u64
+            match (try decode_first_block(slice, va, x86_jit.DEFAULT_MAX_BLOCK_INSNS)) {
+                .Err(de) => {
+                    report.blocks_decode_failed += 1u64
+                    report.blocks.push(PeBlockAudit {
+                        rva
+                        va
+                        bytes_decoded: 0u32
+                        insns_decoded: 0u32
+                        jit_eligible: false
+                        jit_insns: 0u32
+                        reason: "decode: ${std.text.show(de)}"
+                    })
+                    pos += 1u64
+                }
+                .Ok(insns) => {
+                    let n_insns = insns.len()
+                    let n_bytes: u64 = 0u64
+                    for k in 0u64..n_insns {
+                        n_bytes += insns[k].len.to_u64()
+                    }
+                    let first_len = if n_insns > 0u64 && insns[0u64].len > 0u8 {
+                        insns[0u64].len.to_u64()
+                    } else {
+                        1u64
+                    }
+                    report.blocks_decoded += 1u64
+                    match (try x86_jit.compile_block_outcome(insns.view_of(), jit_opts)) {
+                        .Ok(.Compiled(blk)) => {
+                            report.insns_decoded += n_insns
+                            report.blocks_jit_compiled += 1u64
+                            report.insns_jit_compiled += blk.insn_count.to_u64()
+                            report.blocks.push(PeBlockAudit {
+                                rva
+                                va
+                                bytes_decoded: n_bytes.to_u32()
+                                insns_decoded: n_insns.to_u32()
+                                jit_eligible: true
+                                jit_insns: blk.insn_count
+                                reason: "ok"
+                            })
+                            pos += if n_bytes > 0u64 { n_bytes } else { 1u64 }
+                        }
+                        .Ok(.Bailout { reason, .. }) => {
+                            report.insns_decoded += 1u64
+                            report.blocks_jit_bailed += 1u64
+                            report.blocks.push(PeBlockAudit {
+                                rva
+                                va
+                                bytes_decoded: first_len.to_u32()
+                                insns_decoded: 1u32
+                                jit_eligible: false
+                                jit_insns: 0u32
+                                reason: "bailout: ${std.text.show(reason)}"
+                            })
+                            pos += first_len
+                        }
+                        .Err(je) => {
+                            report.insns_decoded += 1u64
+                            report.blocks_jit_bailed += 1u64
+                            report.blocks.push(PeBlockAudit {
+                                rva
+                                va
+                                bytes_decoded: first_len.to_u32()
+                                insns_decoded: 1u32
+                                jit_eligible: false
+                                jit_insns: 0u32
+                                reason: "error: ${je.to_string()}"
+                            })
+                            pos += first_len
+                        }
+                    }
+                }
+            }
+        }
+    }
+    report
+}
+
+/// Convenience wrapper for `verify_pe_blocks_with_layout(pe_bytes, pe_image.Layout.File, max_blocks)`.
+pub fn verify_pe_blocks(
+    pe_bytes: [u8],
+    max_blocks: u64,
+) -> PeAuditReport fails { pe_image.PeError } {
+    verify_pe_blocks_with_layout(pe_bytes, .File, max_blocks)?
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic seeded randomized fuzz-case generator
+// ---------------------------------------------------------------------------
+
+// Safe scratch-free GPR pool (excludes RSP=4, RBP=5, RSI=6, RDI=7).
+priv const FUZZ_GPRS: [u8; 8] = [0u8, 1u8, 2u8, 3u8, 8u8, 9u8, 10u8, 11u8]
+
+priv const EDGE_INTS: [u64; 18] = [
+    0u64
+    1u64
+    2u64
+    0x7Fu64
+    0x80u64
+    0xFFu64
+    0x7FFFu64
+    0x8000u64
+    0xFFFFu64
+    0x7FFF_FFFFu64
+    0x8000_0000u64
+    0xFFFF_FFFFu64
+    0x7FFF_FFFF_FFFF_FFFFu64
+    0x8000_0000_0000_0000u64
+    0xFFFF_FFFF_FFFF_FFFFu64
+    0xFFFF_FFFF_FFFF_FFFEu64
+    0x0123_4567_89AB_CDEFu64
+    0x5555_5555_AAAA_AAAAu64
+]
+
+priv const EDGE_F32: [u32; 16] = [
+    0x0000_0000u32 // +0.0
+    0x8000_0000u32 // -0.0
+    0x3F80_0000u32 // +1.0
+    0xBF80_0000u32 // -1.0
+    0x4000_0000u32 // +2.0
+    0xBF00_0000u32 // -0.5
+    0x4060_0000u32 // +3.5
+    0x0000_0001u32 // smallest +subnormal
+    0x8000_0001u32 // smallest -subnormal
+    0x7F7F_FFFFu32 // f32 max
+    0x7F80_0000u32 // +Inf
+    0xFF80_0000u32 // -Inf
+    0x7FC0_0000u32 // +qNaN
+    0xFFC0_0000u32 // -qNaN (indefinite)
+    0x7FC0_1234u32 // payload qNaN
+    0x7F80_0005u32 // sNaN
+]
+
+priv const EDGE_F64: [u64; 16] = [
+    0x0000_0000_0000_0000u64 // +0.0
+    0x8000_0000_0000_0000u64 // -0.0
+    0x3FF0_0000_0000_0000u64 // +1.0
+    0xBFF0_0000_0000_0000u64 // -1.0
+    0x4000_0000_0000_0000u64 // +2.0
+    0xBFE0_0000_0000_0000u64 // -0.5
+    0x400C_0000_0000_0000u64 // +3.5
+    0x0000_0000_0000_0001u64 // smallest +subnormal
+    0x8000_0000_0000_0001u64 // smallest -subnormal
+    0x7FEF_FFFF_FFFF_FFFFu64 // f64 max
+    0x7FF0_0000_0000_0000u64 // +Inf
+    0xFFF0_0000_0000_0000u64 // -Inf
+    0x7FF8_0000_0000_0000u64 // +qNaN
+    0xFFF8_0000_0000_0000u64 // -qNaN (indefinite)
+    0x7FF8_0000_CAFE_BABEu64 // payload qNaN
+    0x7FF0_0000_0000_0007u64 // sNaN
+]
+
+priv const SHIFT_COUNTS: [u8; 12] = [0u8, 1u8, 2u8, 7u8, 8u8, 15u8, 16u8, 31u8, 32u8, 63u8, 64u8, 65u8]
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn modrm(m: u8, reg: u8, rm: u8) -> u8 {
+    ((m & 3u8) << 6) | ((reg & 7u8) << 3) | (rm & 7u8)
+}
+
+priv fn emit_rex(mut code: Vec<u8>, w: bool, r: u8, x: u8, b: u8, force: bool) {
+    let rex: u8 = 0x40u8
+        | (if w { 0x08u8 } else { 0u8 })
+        | (if (r & 8u8) != 0u8 { 0x04u8 } else { 0u8 })
+        | (if (x & 8u8) != 0u8 { 0x02u8 } else { 0u8 })
+        | (if (b & 8u8) != 0u8 { 0x01u8 } else { 0u8 })
+    if force || rex != 0x40u8 {
+        code.push(rex)
+    }
+}
+
+priv fn pick_gpr(mut rng: VerifyRng) -> u8 {
+    FUZZ_GPRS[rng.range_u64(8u64)]
+}
+
+priv fn pick_int(mut rng: VerifyRng) -> u64 {
+    if rng.next_bool() {
+        EDGE_INTS[rng.range_u64(18u64)]
+    } else {
+        rng.next_u64()
+    }
+}
+
+priv fn seed_fuzz_cpu(mut rng: VerifyRng, misalign: u64) -> (x86_cpu.Cpu, u16) {
+    let cpu = x86_cpu.Cpu.new()
+    for i in 0u64..8u64 {
+        let r = FUZZ_GPRS[i].to_u64()
+        cpu.gpr[r] = pick_int(mut rng)
+    }
+    cpu.gpr[x86_cpu.GPR_RSI] = 0x100u64 // 16-byte aligned base inside scratch
+    cpu.gpr[x86_cpu.GPR_RDI] = 0x200u64 + misalign // aligned or +1/+3/+7 base inside scratch
+    let f = rng.next_u64()
+    cpu.cf = (f & 1u64) != 0u64
+    cpu.zf = (f & 2u64) != 0u64
+    cpu.sf = (f & 4u64) != 0u64
+    cpu.of = (f & 8u64) != 0u64
+    cpu.set_pf((f & 16u64) != 0u64)
+    for xi in 0u8..8u8 {
+        if rng.next_bool() {
+            let lo = EDGE_F32[rng.range_u64(16u64)].to_u64()
+                | (EDGE_F32[rng.range_u64(16u64)].to_u64() << 32)
+            let hi = EDGE_F32[rng.range_u64(16u64)].to_u64()
+                | (EDGE_F32[rng.range_u64(16u64)].to_u64() << 32)
+            cpu.xmm_set(xi, lo, hi)
+        } else {
+            let lo = EDGE_F64[rng.range_u64(16u64)]
+            let hi = EDGE_F64[rng.range_u64(16u64)]
+            cpu.xmm_set(xi, lo, hi)
+        }
+    }
+    let mask = (1u16 << x86_cpu.GPR_RSI.to_u16()) | (1u16 << x86_cpu.GPR_RDI.to_u16())
+    (move cpu, mask)
+}
+
+priv fn seed_fuzz_scratch(mut rng: VerifyRng) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(1024u64)
+    for _ in 0u64..128u64 {
+        let v = if rng.range_u64(3u64) == 0u64 {
+            EDGE_F64[rng.range_u64(16u64)]
+        } else {
+            rng.next_u64()
+        }
+        for b in 0u64..8u64 {
+            buf.push(((v >> (b * 8u64)) & 0xFFu64).to_u8())
+        }
+    }
+    buf
+}
+
+priv fn emit_fuzz_alu_one(mut rng: VerifyRng, mut code: Vec<u8>) {
+    let w_sel = rng.range_u64(4u64) // 0=8, 1=16, 2=32, 3=64
+    let is_w = w_sel == 3u64
+    let dst = pick_gpr(mut rng)
+    let src = pick_gpr(mut rng)
+    let kind = rng.range_u64(4u64)
+    if w_sel == 1u64 {
+        code.push(0x66u8)
+    }
+    if kind == 0u64 {
+        // Binary ALU reg-reg: ADD/OR/ADC/SBB/AND/SUB/XOR/CMP
+        let alu = rng.range_u64(8u64).to_u8()
+        let op = alu * 8u8 + (if w_sel == 0u64 { 0u8 } else { 1u8 })
+        emit_rex(mut code, is_w, src, 0u8, dst, w_sel == 0u64)
+        code.push(op)
+        code.push(modrm(3u8, src, dst))
+    } else if kind == 1u64 {
+        // Binary ALU reg-imm8 (0x80 for 8-bit, 0x83 sign-ext for 16/32/64-bit)
+        let alu = rng.range_u64(8u64).to_u8()
+        let op = if w_sel == 0u64 { 0x80u8 } else { 0x83u8 }
+        emit_rex(mut code, is_w, 0u8, 0u8, dst, w_sel == 0u64)
+        code.push(op)
+        code.push(modrm(3u8, alu, dst))
+        code.push(rng.next_u8())
+    } else if kind == 2u64 {
+        // TEST reg-reg
+        let op = if w_sel == 0u64 { 0x84u8 } else { 0x85u8 }
+        emit_rex(mut code, is_w, src, 0u8, dst, w_sel == 0u64)
+        code.push(op)
+        code.push(modrm(3u8, src, dst))
+    } else {
+        // Unary: INC (FE/FF /0), DEC (FE/FF /1), NOT (F6/F7 /2), NEG (F6/F7 /3)
+        let u = rng.range_u64(4u64).to_u8()
+        emit_rex(mut code, is_w, 0u8, 0u8, dst, w_sel == 0u64)
+        if u < 2u8 {
+            code.push(if w_sel == 0u64 { 0xFEu8 } else { 0xFFu8 })
+            code.push(modrm(3u8, u, dst))
+        } else {
+            code.push(if w_sel == 0u64 { 0xF6u8 } else { 0xF7u8 })
+            code.push(modrm(3u8, u, dst))
+        }
+    }
+}
+
+priv fn emit_fuzz_shift_or_imul(mut rng: VerifyRng, mut code: Vec<u8>) {
+    if rng.range_u64(3u64) < 2u64 {
+        // SHL (/4), SHR (/5), SAR (/7)
+        let w_sel = rng.range_u64(4u64)
+        let is_w = w_sel == 3u64
+        let dst = pick_gpr(mut rng)
+        let dir = match rng.range_u64(3u64) {
+            0u64 => 4u8
+            1u64 => 5u8
+            _ => 7u8
+        }
+        let cnt_mode = rng.range_u64(3u64) // 0=imm8, 1=1, 2=CL
+        if w_sel == 1u64 {
+            code.push(0x66u8)
+        }
+        emit_rex(mut code, is_w, 0u8, 0u8, dst, w_sel == 0u64)
+        if cnt_mode == 0u64 {
+            code.push(if w_sel == 0u64 { 0xC0u8 } else { 0xC1u8 })
+            code.push(modrm(3u8, dir, dst))
+            code.push(SHIFT_COUNTS[rng.range_u64(12u64)])
+        } else if cnt_mode == 1u64 {
+            code.push(if w_sel == 0u64 { 0xD0u8 } else { 0xD1u8 })
+            code.push(modrm(3u8, dir, dst))
+        } else {
+            code.push(if w_sel == 0u64 { 0xD2u8 } else { 0xD3u8 })
+            code.push(modrm(3u8, dir, dst))
+        }
+    } else {
+        // IMUL 2-op (0F AF) or 3-op imm8 (6B) at 16/32/64-bit
+        let w_sel = rng.range_u64(3u64) // 0=16, 1=32, 2=64
+        let is_w = w_sel == 2u64
+        let dst = pick_gpr(mut rng)
+        let src = pick_gpr(mut rng)
+        if w_sel == 0u64 {
+            code.push(0x66u8)
+        }
+        emit_rex(mut code, is_w, dst, 0u8, src, false)
+        if rng.next_bool() {
+            code.push(0x0Fu8)
+            code.push(0xAFu8)
+            code.push(modrm(3u8, dst, src))
+        } else {
+            code.push(0x6Bu8)
+            code.push(modrm(3u8, dst, src))
+            code.push(rng.next_u8())
+        }
+    }
+}
+
+priv fn emit_fuzz_cond(mut rng: VerifyRng, mut code: Vec<u8>) {
+    emit_fuzz_alu_one(mut rng, mut code)
+    let cc = rng.range_u64(16u64).to_u8()
+    let kind = rng.range_u64(3u64)
+    if kind == 0u64 {
+        // CMOVcc 32 or 64-bit
+        let is_w = rng.next_bool()
+        let dst = pick_gpr(mut rng)
+        let src = pick_gpr(mut rng)
+        emit_rex(mut code, is_w, dst, 0u8, src, false)
+        code.push(0x0Fu8)
+        code.push(0x40u8 + cc)
+        code.push(modrm(3u8, dst, src))
+    } else if kind == 1u64 {
+        // SETcc r/m8
+        let dst = pick_gpr(mut rng)
+        emit_rex(mut code, false, 0u8, 0u8, dst, true)
+        code.push(0x0Fu8)
+        code.push(0x90u8 + cc)
+        code.push(modrm(3u8, 0u8, dst))
+    } else {
+        // Jcc +4; add rax, 0x17 (4 bytes); ret
+        code.push(0x70u8 + cc)
+        code.push(0x04u8)
+        code.push(0x48u8)
+        code.push(0x83u8)
+        code.push(0xC0u8)
+        code.push(0x17u8)
+    }
+}
+
+priv fn emit_fuzz_mem(mut rng: VerifyRng, mut code: Vec<u8>) {
+    let kind = rng.range_u64(5u64)
+    let r = pick_gpr(mut rng)
+    let disp = (rng.range_u64(64u64)).to_u8()
+    if kind == 0u64 {
+        // MOV load or store [rdi + disp8] at 8/16/32/64-bit
+        let w_sel = rng.range_u64(4u64)
+        let is_store = rng.next_bool()
+        if w_sel == 1u64 {
+            code.push(0x66u8)
+        }
+        emit_rex(mut code, w_sel == 3u64, r, 0u8, 7u8, w_sel == 0u64)
+        let op = if is_store {
+            if w_sel == 0u64 { 0x88u8 } else { 0x89u8 }
+        } else if w_sel == 0u64 {
+            0x8Au8
+        } else {
+            0x8Bu8
+        }
+        code.push(op)
+        code.push(modrm(1u8, r, 7u8))
+        code.push(disp)
+    } else if kind == 1u64 {
+        // MOVZX / MOVSX from [rdi + disp8]
+        let is_sx = rng.next_bool()
+        let is_16 = rng.next_bool()
+        let is_w = rng.next_bool()
+        emit_rex(mut code, is_w, r, 0u8, 7u8, false)
+        code.push(0x0Fu8)
+        code.push(if is_sx {
+            if is_16 { 0xBFu8 } else { 0xBEu8 }
+        } else if is_16 {
+            0xB7u8
+        } else {
+            0xB6u8
+        })
+        code.push(modrm(1u8, r, 7u8))
+        code.push(disp)
+    } else if kind == 2u64 {
+        // LEA r, [rdi + idx*scale + disp8] (idx in 0..3, never RSP)
+        let idx = rng.range_u64(4u64).to_u8()
+        let scale = rng.range_u64(4u64).to_u8()
+        let is_w = rng.next_bool()
+        emit_rex(mut code, is_w, r, 0u8, 7u8, false)
+        code.push(0x8Du8)
+        code.push(modrm(1u8, r, 4u8))
+        code.push(modrm(scale, idx, 7u8))
+        code.push(rng.next_u8())
+    } else if kind == 3u64 {
+        // PUSH r; POP r2
+        let r2 = pick_gpr(mut rng)
+        emit_rex(mut code, false, 0u8, 0u8, r, false)
+        code.push(0x50u8 + (r & 7u8))
+        emit_rex(mut code, false, 0u8, 0u8, r2, false)
+        code.push(0x58u8 + (r2 & 7u8))
+    } else {
+        // BSWAP / CDQE / CQO / CBW / CWDE / CDQ
+        match rng.range_u64(5u64) {
+            0u64 => {
+                emit_rex(mut code, rng.next_bool(), 0u8, 0u8, r, false)
+                code.push(0x0Fu8)
+                code.push(0xC8u8 + (r & 7u8))
+            }
+            1u64 => { code.push(0x48u8); code.push(0x98u8) } // cdqe
+            2u64 => { code.push(0x48u8); code.push(0x99u8) } // cqo
+            3u64 => { code.push(0x66u8); code.push(0x98u8) } // cbw
+            _ => code.push(0x99u8)                           // cdq
+        }
+    }
+}
+
+priv fn emit_fuzz_sse_scalar(mut rng: VerifyRng, mut code: Vec<u8>) {
+    let is_sd = rng.next_bool()
+    let xd = rng.range_u64(8u64).to_u8()
+    let xs = rng.range_u64(8u64).to_u8()
+    let use_mem = rng.next_bool()
+    let disp = (rng.range_u64(32u64)).to_u8()
+    let kind = rng.range_u64(7u64)
+    if kind == 6u64 {
+        // UCOMISS (0F 2E) / UCOMISD (66 0F 2E)
+        if is_sd {
+            code.push(0x66u8)
+        }
+        code.push(0x0Fu8)
+        code.push(0x2Eu8)
+    } else {
+        code.push(if is_sd { 0xF2u8 } else { 0xF3u8 })
+        code.push(0x0Fu8)
+        let op = match kind {
+            0u64 => 0x58u8 // addss/addsd
+            1u64 => 0x5Cu8 // subss/subsd
+            2u64 => 0x59u8 // mulss/mulsd
+            3u64 => 0x5Eu8 // divss/divsd
+            4u64 => 0x51u8 // sqrtss/sqrtsd
+            _ => 0x10u8    // movss/movsd load / reg-reg
+        }
+        code.push(op)
+    }
+    if use_mem {
+        code.push(modrm(1u8, xd, 7u8))
+        code.push(disp)
+    } else {
+        code.push(modrm(3u8, xd, xs))
+    }
+}
+
+priv fn emit_fuzz_sse_128_or_multi(mut rng: VerifyRng, mut code: Vec<u8>) {
+    let kind = rng.range_u64(5u64)
+    let xd = rng.range_u64(8u64).to_u8()
+    let xs = rng.range_u64(8u64).to_u8()
+    let disp16 = (rng.range_u64(4u64) * 16u64).to_u8() // strictly 16-byte aligned off RSI
+    if kind == 0u64 {
+        // MOVUPS load/store via unaligned [rdi + disp8]
+        code.push(0x0Fu8)
+        code.push(if rng.next_bool() { 0x10u8 } else { 0x11u8 })
+        code.push(modrm(1u8, xd, 7u8))
+        code.push(rng.range_u64(32u64).to_u8())
+    } else if kind == 1u64 {
+        // MOVAPS load/store via 16-byte aligned [rsi + disp16]
+        code.push(0x0Fu8)
+        code.push(if rng.next_bool() { 0x28u8 } else { 0x29u8 })
+        code.push(modrm(1u8, xd, 6u8))
+        code.push(disp16)
+    } else if kind == 2u64 {
+        // Bitwise 128-bit: ANDPD (66 0F 54), ORPS (0F 56), XORPS (0F 57)
+        match rng.range_u64(3u64) {
+            0u64 => { code.push(0x66u8); code.push(0x0Fu8); code.push(0x54u8) }
+            1u64 => { code.push(0x0Fu8); code.push(0x56u8) }
+            _ => { code.push(0x0Fu8); code.push(0x57u8) }
+        }
+        if rng.next_bool() {
+            code.push(modrm(1u8, xd, 6u8))
+            code.push(disp16)
+        } else {
+            code.push(modrm(3u8, xd, xs))
+        }
+    } else if kind == 3u64 {
+        // MOVD / MOVQ between GPR and XMM
+        let is_64 = rng.next_bool()
+        let to_gpr = rng.next_bool()
+        let r = pick_gpr(mut rng)
+        code.push(0x66u8)
+        emit_rex(mut code, is_64, xd, 0u8, r, false)
+        code.push(0x0Fu8)
+        code.push(if to_gpr { 0x7Eu8 } else { 0x6Eu8 })
+        code.push(modrm(3u8, xd, r))
+    } else {
+        // Multi-instruction random sequence (3..6 integer ops)
+        let n = 3u64 + rng.range_u64(4u64)
+        for _ in 0u64..n {
+            if rng.range_u64(3u64) == 0u64 {
+                emit_fuzz_shift_or_imul(mut rng, mut code)
+            } else {
+                emit_fuzz_alu_one(mut rng, mut code)
+            }
+        }
+    }
+}
+
+/// Generate `count` deterministic, reproducible `VerifyCase`s from `seed` covering
+/// integer ALU/flags, shifts/`IMUL`, `CMOVcc`/`SETcc`/`Jcc`, aligned and unaligned
+/// memory/`LEA`/`PUSH`/`POP`, scalar SSE2 (with adversarial floats/NaNs), 128-bit
+/// SSE2 (with 16-byte-aligned addresses for legacy aligned ops), and multi-instruction
+/// blocks. Every generated case ends with `RET` so it runs across Tiers 1–4.
+pub fn generate_fuzz_cases(seed: u64, count: u64) -> Vec<VerifyCase> {
+    let rng = VerifyRng.new(seed)
+    let out: Vec<VerifyCase> = Vec.with_capacity(count)
+    let misaligns: [u64; 4] = [0u64, 1u64, 3u64, 7u64]
+    for i in 0u64..count {
+        let family = i % 6u64
+        let mis = misaligns[rng.range_u64(4u64)]
+        let (cpu, scratch_mask) = seed_fuzz_cpu(mut rng, mis)
+        let scratch = seed_fuzz_scratch(mut rng)
+        let code: Vec<u8> = []
+        let tag = match family {
+            0u64 => { emit_fuzz_alu_one(mut rng, mut code); "alu" }
+            1u64 => { emit_fuzz_shift_or_imul(mut rng, mut code); "shift_imul" }
+            2u64 => { emit_fuzz_cond(mut rng, mut code); "cond" }
+            3u64 => { emit_fuzz_mem(mut rng, mut code); "mem" }
+            4u64 => { emit_fuzz_sse_scalar(mut rng, mut code); "sse_scalar" }
+            _ => { emit_fuzz_sse_128_or_multi(mut rng, mut code); "sse128_multi" }
+        }
+        code.push(0xC3u8) // ret
+        let vc = VerifyCase.new(
+            "fuzz_${hex_u64(seed)}_${i}_$tag",
+            move code,
+            move cpu,
+            move scratch,
+            64u64,
+            FlagMask.default(),
+        )
+        vc.scratch_regs = scratch_mask
+        out.push(move vc)
+    }
+    out
+}

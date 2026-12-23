@@ -1,0 +1,131 @@
+/// `x86_verify`: 4-tier x86-64 interpreter vs JIT vs AOT differential verifier.
+///
+/// - `lib.blood`: package constants, tier enum, environment gate helper, and formatting helpers.
+/// - `diff.blood`: `CpuSnapshot`, `MemoryRegion` (captured via `port_guest_mem` `align 1`
+///   helpers), Intel SDM defined-vs-undefined `FlagMask`, `DiffEntry`, `diff_snapshots`,
+///   `VerifyCase`, `CaseVerdict`, `CaseResult`, and `SuiteReport` (`format_text`/`format_json`).
+/// - `runner.blood`: `VerifyRng` (`splitmix64`), isolated W^X-safe guest sandbox, Tier 1–4
+///   single-case and suite runners, deterministic fuzz generator, and non-executing PE32+
+///   code-block sampler (`verify_pe_blocks`).
+/// - `corpus.blood`: 100+ curated deterministic x86-64 test cases spanning integer ALU/flags,
+///   shifts, `IMUL`, extension/addressing, stack/calls, all 16 `Jcc` conditions, `CMOVcc`,
+///   `SETcc`, `XCHG`/`CMPXCHG`, scalar/128-bit SSE2, unaligned GPR memory ops, `MXCSR`
+///   runtime bailout, and `HostCall` interception.
+namespace x86_verify
+
+/// Package ABI/contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Environment variable requiring live `MAP_JIT` execution (failing if unavailable).
+pub const ENV_REQUIRE_JIT: str = "X86_VERIFY_REQUIRE_JIT"
+
+/// Default synthetic base RIP used by pure Tier 1 decoding when no mapped page exists.
+pub const DEFAULT_DECODE_RIP: u64 = 0x1_0000_0000u64
+
+/// Default maximum guest instructions executed per case.
+pub const DEFAULT_MAX_STEPS: u64 = 1024u64
+
+/// Minimum scratch memory region bytes allocated and compared per case (`4 KiB`).
+pub const DEFAULT_SCRATCH_BYTES: u64 = 4096u64
+
+/// Stack window bytes captured and compared per case (`4 KiB`).
+pub const DEFAULT_STACK_WATCH_BYTES: u64 = 4096u64
+
+/// Initial offset below the top of the allocated stack page (`16`-byte aligned).
+pub const DEFAULT_STACK_HEADROOM: u64 = 0x200u64
+
+/// Logical base offset assigned to the stack region in `DiffEntry.Memory.offset`
+/// so scratch-region diffs (`0..`) and stack-region diffs remain unambiguous.
+pub const STACK_REGION_LOGICAL_OFFSET: u64 = 0x0001_0000_0000u64
+
+/// Default maximum number of individual `DiffEntry.Memory` byte diffs recorded per case.
+pub const DEFAULT_MAX_MEM_DIFFS: u64 = 256u64
+
+/// Verification tier selector.
+@repr(u8)
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum VerifyTier {
+    /// Tier 1: `x86_decode_mini.decode_all` sanity, contiguity, and exact length coverage.
+    Tier1Decode
+    /// Tier 2: `x86_interp` vs `x86_jit` single-block compilation and execution.
+    Tier2JitBlock
+    /// Tier 3: `x86_interp` vs `x86_jit` `JitCache` + `run_jit_loop_with` multi-block execution.
+    Tier3JitLoop
+    /// Tier 4: `x86_interp` vs `x86_aot_cache` prewarm -> decode -> W^X `LoadedAot` round-trip.
+    Tier4Aot
+}
+
+/// Short canonical label for `tier`.
+pub fn VerifyTier.label(tier: VerifyTier) -> str {
+    match tier {
+        .Tier1Decode => "tier1-decode"
+        .Tier2JitBlock => "tier2-jit-block"
+        .Tier3JitLoop => "tier3-jit-loop"
+        .Tier4Aot => "tier4-aot"
+    }
+}
+
+/// Return `true` iff `X86_VERIFY_REQUIRE_JIT` is set to a truthy value (`1`, `true`, `yes`).
+pub fn require_jit_from_env() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty(ENV_REQUIRE_JIT) {
+        .Some(raw) => {
+            let v = raw.trim()
+            v == "1" || v == "true" || v == "TRUE" || v == "yes" || v == "YES"
+        }
+        .None => false
+    }
+}
+
+/// Return `true` iff `port_guest_mem` reports writable+executable `MAP_JIT` availability.
+pub fn jit_available() -> bool needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.jit_probe_writable()
+}
+
+/// Deep-copy an `x86_cpu.Cpu` via `x86_exec.clone_cpu`.
+pub fn clone_cpu(cpu: x86_cpu.Cpu) -> x86_cpu.Cpu {
+    x86_exec.clone_cpu(cpu)
+}
+
+/// Architectural name for a 64-bit GPR index (`0..=15`).
+pub fn gpr_name(idx: u8) -> str {
+    match idx {
+        0u8 => "RAX"
+        1u8 => "RCX"
+        2u8 => "RDX"
+        3u8 => "RBX"
+        4u8 => "RSP"
+        5u8 => "RBP"
+        6u8 => "RSI"
+        7u8 => "RDI"
+        8u8 => "R8"
+        9u8 => "R9"
+        10u8 => "R10"
+        11u8 => "R11"
+        12u8 => "R12"
+        13u8 => "R13"
+        14u8 => "R14"
+        15u8 => "R15"
+        _ => "GPR?"
+    }
+}
+
+/// Format a `u64` as `0x` followed by 16 lowercase hex digits.
+pub fn hex_u64(v: u64) -> str {
+    let s: str = "0x"
+    std.text.push_hex_u64(mut s, v, 16u64)
+    s
+}
+
+/// Format a `u32` as `0x` followed by 8 lowercase hex digits.
+pub fn hex_u32(v: u32) -> str {
+    let s: str = "0x"
+    std.text.push_hex_u64(mut s, v.to_u64(), 8u64)
+    s
+}
+
+/// Format a `u8` as `0x` followed by 2 lowercase hex digits.
+pub fn hex_u8(v: u8) -> str {
+    let s: str = "0x"
+    std.text.push_hex_u64(mut s, v.to_u64(), 2u64)
+    s
+}
