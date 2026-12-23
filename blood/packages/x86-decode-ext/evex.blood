@@ -1,0 +1,2023 @@
+/// EVEX (`0x62`), VEX opmask (`k0..k7`), and AMD XOP (`0x8F`) 64-bit instruction decoder.
+///
+/// Strictly pure, zero-FFI, zero-heap. Implements Intel SDM Vol. 2A §2.6 EVEX prefix
+/// validation, 5-bit vector registers (`XMM0..31`/`YMM0..31`/`ZMM0..31`), opmask (`k0..k7`)
+/// with merge/zero rules, `disp8*N` compressed displacement scaling (`mod == 1` only),
+/// embedded broadcast (`EVEX.b` on memory), embedded rounding / SAE (`EVEX.b` on register),
+/// VSIB gather/scatter indexing, AVX-512F/CD/DQ/BW/VL/IFMA/VBMI/VBMI2/VNNI/BITALG/
+/// VPOPCNTDQ/GFNI/VAES/VPCLMULQDQ/BF16/FP16 opcode maps (1, 2, 3, 5, 6), all VEX-encoded
+/// `k*` opmask operations, and AMD XOP `vprotd`/`vprotq`.
+namespace x86_decode_ext
+
+/// Specific reason an EVEX-prefixed (`0x62`) or XOP-prefixed (`0x8F`) encoding was rejected.
+@repr(u8)
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum EvexError {
+    /// A `REX` (`0x40..=0x4F`) prefix preceded an EVEX/XOP prefix (`#UD`).
+    RexBeforeEvex
+    /// A legacy `0x66`, `0xF2`, or `0xF3` prefix preceded an EVEX/XOP prefix (`#UD`).
+    MandatoryPrefixBeforeEvex
+    /// A `LOCK` (`0xF0`) prefix preceded an EVEX/XOP prefix (`#UD`).
+    LockBeforeEvex
+    /// `EVEX.mmm` was outside the defined maps (`1`, `2`, `3`, `5`, `6`).
+    InvalidMap
+    /// Fixed EVEX header bits (`P0[3] == 0`, `P1[2] == 1`) were violated.
+    InvalidFixedBits
+    /// Inverted `EVEX.V'vvvv` (or `XOP.vvvv`) was non-zero when required to be `11111b`.
+    InvalidVvvv
+    /// `EVEX.L'L` did not match the instruction's allowed vector length.
+    InvalidVectorLength
+    /// `EVEX.W` (or `XOP.W`) did not match the instruction's required `W0`/`W1` encoding.
+    InvalidW
+    /// `EVEX.b` was set on a memory or register operand that does not permit broadcast/ER/SAE.
+    InvalidBroadcast
+    /// Zeroing-masking (`EVEX.z = 1`) was set with unmasked `EVEX.aaa = 0` (`k0`).
+    ZeroingWithoutMask
+    /// Zeroing-masking (`EVEX.z = 1`) was set on a store, compare, or mask-dest instruction.
+    ZeroingNotAllowed
+    /// A non-zero opmask (`EVEX.aaa != 0`) was set on an unmaskable instruction.
+    MaskNotAllowed
+    /// A required opmask (`EVEX.aaa != 0`, e.g. `vpgather*`/`vpscatter*`) was `0`.
+    MaskRequired
+    /// An opmask register index was outside `0..=7`.
+    InvalidOpmaskReg
+}
+
+@derive(Copy, Eq, Hash)
+priv struct EvexInfo {
+    mmm: u8
+    pp: u8
+    w: u8
+    ll: u8
+    r: u8
+    rp: u8
+    x: u8
+    b_reg: u8
+    vvvv: u8
+    vp: u8
+    br: bool
+    z: bool
+    aaa: u8
+}
+
+@repr(u8)
+@derive(Copy, Eq, Hash)
+priv enum MaskMode {
+    None
+    Any
+    MergeOnly
+    Required
+}
+
+@repr(u8)
+@derive(Copy, Eq, Hash)
+priv enum VlMode {
+    Any
+    Only128
+    Only256_512
+    Only512
+    ScalarLig
+}
+
+@repr(u8)
+@derive(Copy, Eq, Hash)
+priv enum SaeMode {
+    None
+    SaeOnly
+    Rounding
+}
+
+@derive(Copy)
+priv struct EvexModRm {
+    raw: u8
+    reg_op: u8
+    reg_vec: u8
+    rm_vec: u8
+    rm_gpr: u8
+    is_mem: bool
+    is_disp8: bool
+    mem: x86_ir.MemOp
+}
+
+priv fn k_reg(idx: u8) -> x86_ir.Reg {
+    x86_ir.Reg.k(idx) ?? .None
+}
+
+priv fn req_evex_v0(rip: u64, ev: EvexInfo) fails { DecodeError } {
+    if ev.vvvv != 0u8 {
+        fail .InvalidEvex { rip, reason: .InvalidVvvv }
+    }
+}
+
+priv fn req_evex_w0(rip: u64, ev: EvexInfo) fails { DecodeError } {
+    if ev.w != 0u8 {
+        fail .InvalidEvex { rip, reason: .InvalidW }
+    }
+}
+
+priv fn req_evex_w1(rip: u64, ev: EvexInfo) fails { DecodeError } {
+    if ev.w != 1u8 {
+        fail .InvalidEvex { rip, reason: .InvalidW }
+    }
+}
+
+priv fn req_evex_k(rip: u64, idx: u8) -> x86_ir.Reg fails { DecodeError } {
+    if idx >= 8u8 {
+        fail .InvalidEvex { rip, reason: .InvalidOpmaskReg }
+    }
+    k_reg(idx)
+}
+
+priv fn req_evex_gpr_reg(rip: u64, ev: EvexInfo, m: EvexModRm) -> u8 fails { DecodeError } {
+    if ev.rp != 0u8 {
+        fail .InvalidEvex { rip, reason: .InvalidFixedBits }
+    }
+    m.reg_op | ev.r
+}
+
+priv fn evex_fail(rip: u64, pfx: Prefixes, ev: EvexInfo, op: u8) -> DecodeError {
+    match ev.mmm {
+        1u8 => fail_unsup(rip, pfx, op, 0u8, true)
+        2u8 => fail_unsup(rip, pfx, 0x38u8, op, true)
+        3u8 => fail_unsup(rip, pfx, 0x3Au8, op, true)
+        _ => fail_unsup(rip, pfx, ev.mmm, op, true)
+    }
+}
+
+priv fn half_vl(vl: u8) -> u8 {
+    if vl == 2u8 { 1u8 } else { 0u8 }
+}
+
+priv fn vl_half_bytes(vl: u8) -> u8 {
+    match vl {
+        2u8 => 32u8
+        1u8 => 16u8
+        _ => 8u8
+    }
+}
+
+priv fn vl_quarter_bytes(vl: u8) -> u8 {
+    match vl {
+        2u8 => 16u8
+        1u8 => 8u8
+        _ => 4u8
+    }
+}
+
+priv fn vl_eighth_bytes(vl: u8) -> u8 {
+    match vl {
+        2u8 => 8u8
+        1u8 => 4u8
+        _ => 2u8
+    }
+}
+
+/// Resolve effective vector length (`0=128, 1=256, 2=512`), broadcast flag, SAE flag,
+/// and static rounding control (`ROUNDING_*`) from `ev` and whether ModRM is memory.
+priv fn resolve_evex_vl(
+    rip: u64,
+    ev: EvexInfo,
+    is_mem: bool,
+    vl_mode: VlMode,
+    allow_bcast: bool,
+    sae_mode: SaeMode,
+) -> (u8, bool, bool, u8) fails { DecodeError } {
+    let is_scalar = vl_mode == .ScalarLig
+    let is_bcast = false
+    let is_sae = false
+    let rc = x86_ir.ROUNDING_NONE
+    let vl: u8 = 0u8
+    if ev.br {
+        if is_mem {
+            if !allow_bcast {
+                fail .InvalidEvex { rip, reason: .InvalidBroadcast }
+            }
+            is_bcast = true
+            if is_scalar {
+                vl = 0u8
+            } else if ev.ll == 3u8 {
+                fail .InvalidEvex { rip, reason: .InvalidVectorLength }
+            } else {
+                vl = ev.ll
+            }
+        } else {
+            match sae_mode {
+                .None => fail .InvalidEvex { rip, reason: .InvalidBroadcast }
+                .SaeOnly => {
+                    is_sae = true
+                    vl = if is_scalar { 0u8 } else { 2u8 }
+                }
+                .Rounding => {
+                    is_sae = true
+                    rc = ev.ll + 1u8
+                    vl = if is_scalar { 0u8 } else { 2u8 }
+                }
+            }
+        }
+    } else if is_scalar {
+        vl = 0u8
+    } else {
+        if ev.ll == 3u8 {
+            fail .InvalidEvex { rip, reason: .InvalidVectorLength }
+        }
+        vl = ev.ll
+    }
+    match vl_mode {
+        .Only128 => if vl != 0u8 { fail .InvalidEvex { rip, reason: .InvalidVectorLength } }
+        .Only256_512 => if vl == 0u8 { fail .InvalidEvex { rip, reason: .InvalidVectorLength } }
+        .Only512 => if vl != 2u8 { fail .InvalidEvex { rip, reason: .InvalidVectorLength } }
+        .Any | .ScalarLig => {}
+    }
+    (vl, is_bcast, is_sae, rc)
+}
+
+/// Validate EVEX masking rules and attach `EVEX`, `OPMASK`, `ZEROING`, `BROADCAST`,
+/// `SUPPRESS_ALL_EXCEPTIONS`, and `rounding_control` to `d`.
+priv fn apply_evex_flags(
+    rip: u64,
+    ev: EvexInfo,
+    mask_mode: MaskMode,
+    is_bcast: bool,
+    is_sae: bool,
+    rc: u8,
+    mut d: Draft,
+) fails { DecodeError } {
+    match mask_mode {
+        .None => {
+            if ev.aaa != 0u8 || ev.z {
+                fail .InvalidEvex { rip, reason: .MaskNotAllowed }
+            }
+        }
+        .Any => {
+            if ev.z && ev.aaa == 0u8 {
+                fail .InvalidEvex { rip, reason: .ZeroingWithoutMask }
+            }
+        }
+        .MergeOnly => {
+            if ev.z {
+                if ev.aaa == 0u8 {
+                    fail .InvalidEvex { rip, reason: .ZeroingWithoutMask }
+                }
+                fail .InvalidEvex { rip, reason: .ZeroingNotAllowed }
+            }
+        }
+        .Required => {
+            if ev.aaa == 0u8 {
+                fail .InvalidEvex { rip, reason: .MaskRequired }
+            }
+            if ev.z {
+                fail .InvalidEvex { rip, reason: .ZeroingNotAllowed }
+            }
+        }
+    }
+    d.extra_flags |= x86_ir.InsnFlags.EVEX | x86_ir.InsnFlags.opmask_bits(ev.aaa)
+    if ev.z {
+        d.extra_flags |= x86_ir.InsnFlags.ZEROING
+    }
+    if is_bcast {
+        d.extra_flags |= x86_ir.InsnFlags.BROADCAST
+    }
+    if is_sae {
+        d.extra_flags |= x86_ir.InsnFlags.SUPPRESS_ALL_EXCEPTIONS
+    }
+    d.rounding_control = rc
+}
+
+priv fn scale_evex_disp8(mut m: EvexModRm, n: u8) {
+    if m.is_mem && m.is_disp8 && n > 1u8 {
+        m.mem.disp *= n.to_i64()
+        m.is_disp8 = false
+    }
+}
+
+priv fn decode_evex_modrm(mut c: Cursor, pfx: Prefixes, ev: EvexInfo) -> EvexModRm fails { DecodeError } {
+    let raw = cur_u8(mut c)?
+    let md = (raw >> 6) & 3u8
+    let reg_op = (raw >> 3) & 7u8
+    let rm_low = raw & 7u8
+    let reg_vec = reg_op | ev.r | ev.rp
+    let rm_gpr = rm_low | ev.b_reg
+    if md == 3u8 {
+        let rm_vec = rm_low | ev.b_reg | (ev.x << 1)
+        return EvexModRm {
+            raw
+            reg_op
+            reg_vec
+            rm_vec
+            rm_gpr
+            is_mem: false
+            is_disp8: false
+            mem: x86_ir.MemOp.none()
+        }
+    }
+    let a_size = addr_size(pfx)
+    let base: x86_ir.Reg = .None
+    let index: x86_ir.Reg = .None
+    let scale: u8 = 1u8
+    let disp: i64 = 0i64
+    let is_disp8 = false
+    if rm_low == 4u8 {
+        let sib = cur_u8(mut c)?
+        let ss = (sib >> 6) & 3u8
+        let idx_ext = ((sib >> 3) & 7u8) | ev.x
+        let base_low = sib & 7u8
+        if idx_ext != 4u8 {
+            index = addr_reg(idx_ext, a_size)
+            scale = 1u8 << ss
+        }
+        let (b, d) = decode_sib_base_disp(mut c, pfx, md, base_low, index != .None)?
+        base = b
+        disp = d
+        is_disp8 = md == 1u8
+    } else if rm_low == 5u8 && md == 0u8 {
+        base = if a_size == 32u8 { .EIP } else { .RIP }
+        disp = cur_i32_le(mut c)?
+    } else {
+        base = addr_reg(rm_gpr, a_size)
+        if md == 1u8 {
+            disp = cur_i8(mut c)?
+            is_disp8 = true
+        } else if md == 2u8 {
+            disp = cur_i32_le(mut c)?
+        }
+    }
+    EvexModRm {
+        raw
+        reg_op
+        reg_vec
+        rm_vec: rm_gpr
+        rm_gpr
+        is_mem: true
+        is_disp8
+        mem: x86_ir.MemOp { disp, base, index, scale, seg: pfx.seg, size_bytes: 0u8 }
+    }
+}
+
+priv fn evex_rm_vec(m: EvexModRm, rm_vl: u8, mem_bytes: u8) -> x86_ir.Operand {
+    if m.is_mem {
+        let mem = m.mem
+        mem.size_bytes = mem_bytes
+        x86_ir.Operand.mem(mem)
+    } else {
+        x86_ir.Operand.reg(vec_reg(m.rm_vec, rm_vl))
+    }
+}
+
+priv fn evex_rm_gpr(m: EvexModRm, reg_bits: u16, mem_bytes: u8) -> x86_ir.Operand {
+    if m.is_mem {
+        let mem = m.mem
+        mem.size_bytes = mem_bytes
+        x86_ir.Operand.mem(mem)
+    } else {
+        x86_ir.Operand.reg(gpr_reg(m.rm_gpr, reg_bits, true))
+    }
+}
+
+priv fn evex_elem_bytes(ev: EvexInfo) -> u8 {
+    if ev.w == 1u8 { 8u8 } else { 4u8 }
+}
+
+priv fn evex_finish(c: Cursor, pfx: Prefixes, d: Draft) -> ExtDecoded fails { DecodeError } {
+    finish(c, pfx, VexInfo.none(), d)?
+}
+
+// -----------------------------------------------------------------------------
+// Reusable EVEX instruction builders
+// -----------------------------------------------------------------------------
+
+/// 3-operand packed vector `dst(reg), src1(vvvv), src2(rm)` with optional broadcast, ER/SAE, and imm8.
+priv fn ev_alu(
+    mut c: Cursor,
+    pfx: Prefixes,
+    ev: EvexInfo,
+    mn: x86_ir.Mnemonic,
+    vl_mode: VlMode,
+    elem_bytes: u8,
+    allow_bcast: bool,
+    sae_mode: SaeMode,
+    mask_mode: MaskMode,
+    has_imm: bool,
+) -> ExtDecoded fails { DecodeError } {
+    let m = decode_evex_modrm(mut c, pfx, ev)?
+    let (vl, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, vl_mode, allow_bcast, sae_mode)?
+    let mbytes = if is_bcast { elem_bytes } else { vec_bytes(vl) }
+    scale_evex_disp8(mut m, mbytes)
+    let imm = if has_imm { cur_u8(mut c)? } else { 0u8 }
+    let d = draft_core(mn, vec_bits(vl))
+    apply_evex_flags(c.rip, ev, mask_mode, is_bcast, is_sae, rc, mut d)?
+    let s2 = evex_rm_vec(m, vl, mbytes)
+    if has_imm {
+        set_op4(mut d, x86_ir.Operand.reg(vec_reg(m.reg_vec, vl)), x86_ir.Operand.reg(vec_reg(ev.vvvv, vl)), s2, x86_ir.Operand.imm(imm.to_u64(), 8u16))
+    } else {
+        set_op3(mut d, x86_ir.Operand.reg(vec_reg(m.reg_vec, vl)), x86_ir.Operand.reg(vec_reg(ev.vvvv, vl)), s2)
+    }
+    note_read(mut d, s2)
+    evex_finish(c, pfx, d)?
+}
+
+/// 3-operand scalar `xmm(reg), xmm(vvvv), xmm/mN(rm)` with optional ER/SAE and imm8.
+priv fn ev_scalar3(
+    mut c: Cursor,
+    pfx: Prefixes,
+    ev: EvexInfo,
+    mn: x86_ir.Mnemonic,
+    elem_bytes: u8,
+    sae_mode: SaeMode,
+    mask_mode: MaskMode,
+    has_imm: bool,
+) -> ExtDecoded fails { DecodeError } {
+    let m = decode_evex_modrm(mut c, pfx, ev)?
+    let (_, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .ScalarLig, false, sae_mode)?
+    scale_evex_disp8(mut m, elem_bytes)
+    let imm = if has_imm { cur_u8(mut c)? } else { 0u8 }
+    let d = draft_core(mn, elem_bytes.to_u16() * 8u16)
+    apply_evex_flags(c.rip, ev, mask_mode, is_bcast, is_sae, rc, mut d)?
+    let s2 = evex_rm_vec(m, 0u8, elem_bytes)
+    if has_imm {
+        set_op4(mut d, x86_ir.Operand.reg(xmm_reg(m.reg_vec)), x86_ir.Operand.reg(xmm_reg(ev.vvvv)), s2, x86_ir.Operand.imm(imm.to_u64(), 8u16))
+    } else {
+        set_op3(mut d, x86_ir.Operand.reg(xmm_reg(m.reg_vec)), x86_ir.Operand.reg(xmm_reg(ev.vvvv)), s2)
+    }
+    note_read(mut d, s2)
+    evex_finish(c, pfx, d)?
+}
+
+/// 2-operand vector move/unary `reg <-> rm` (same VL on both sides, optional broadcast/ER/SAE/imm8).
+priv fn ev_rm2(
+    mut c: Cursor,
+    pfx: Prefixes,
+    ev: EvexInfo,
+    mn: x86_ir.Mnemonic,
+    vl_mode: VlMode,
+    elem_bytes: u8,
+    allow_bcast: bool,
+    sae_mode: SaeMode,
+    mask_mode: MaskMode,
+    store: bool,
+    mem_only: bool,
+    has_imm: bool,
+    disp8_override: u8,
+) -> ExtDecoded fails { DecodeError } {
+    req_evex_v0(c.rip, ev)?
+    let m = decode_evex_modrm(mut c, pfx, ev)?
+    if mem_only && !m.is_mem {
+        fail .InvalidModRm { rip: c.rip }
+    }
+    let (vl, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, vl_mode, allow_bcast, sae_mode)?
+    let mbytes = if is_bcast { elem_bytes } else { vec_bytes(vl) }
+    let dn = if is_bcast { elem_bytes } else if disp8_override != 0u8 { disp8_override } else { mbytes }
+    scale_evex_disp8(mut m, dn)
+    let imm = if has_imm { cur_u8(mut c)? } else { 0u8 }
+    let eff_mask = if store && m.is_mem && mask_mode == .Any { MaskMode.MergeOnly } else { mask_mode }
+    let d = draft_core(mn, vec_bits(vl))
+    apply_evex_flags(c.rip, ev, eff_mask, is_bcast, is_sae, rc, mut d)?
+    let vr = x86_ir.Operand.reg(vec_reg(m.reg_vec, vl))
+    let rm = evex_rm_vec(m, vl, mbytes)
+    if has_imm {
+        let im = x86_ir.Operand.imm(imm.to_u64(), 8u16)
+        if store { set_op3(mut d, rm, vr, im) } else { set_op3(mut d, vr, rm, im) }
+    } else {
+        if store { set_op2(mut d, rm, vr) } else { set_op2(mut d, vr, rm) }
+    }
+    note_read(mut d, rm)
+    evex_finish(c, pfx, d)?
+}
+
+/// 2-operand vector op with explicit `sub_div` (`2`=half, `4`=quarter, `8`=eighth) for widening/narrowing.
+/// When `narrow` is false, `dst` has `vl` and `src` is `rm` of `vl / sub_div`.
+/// When `narrow` is true and `store` is false, `dst` is `reg` of `vl / sub_div` and `src` is `rm` of `vl` (e.g. `vcvtpd2ps`).
+/// When `narrow` is true and `store` is true, `dst` is `rm` of `vl / sub_div` and `src` is `reg` of `vl` (e.g. `vpmovdb`).
+priv fn ev_widen_narrow(
+    mut c: Cursor,
+    pfx: Prefixes,
+    ev: EvexInfo,
+    mn: x86_ir.Mnemonic,
+    sub_div: u8,
+    elem_bytes: u8,
+    allow_bcast: bool,
+    sae_mode: SaeMode,
+    narrow: bool,
+    store: bool,
+    has_imm: bool,
+) -> ExtDecoded fails { DecodeError } {
+    req_evex_v0(c.rip, ev)?
+    let m = decode_evex_modrm(mut c, pfx, ev)?
+    let (vl, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .Any, allow_bcast && !store, sae_mode)?
+    let sub_vl: u8 = if sub_div == 2u8 { half_vl(vl) } else { 0u8 }
+    let sub_bytes: u8 = match sub_div {
+        2u8 => vl_half_bytes(vl)
+        4u8 => vl_quarter_bytes(vl)
+        _ => vl_eighth_bytes(vl)
+    }
+    let mbytes = if is_bcast {
+        elem_bytes
+    } else if narrow && !store {
+        vec_bytes(vl)
+    } else {
+        sub_bytes
+    }
+    scale_evex_disp8(mut m, mbytes)
+    let imm = if has_imm { cur_u8(mut c)? } else { 0u8 }
+    let mask_mode = if store && m.is_mem { MaskMode.MergeOnly } else { MaskMode.Any }
+    let d = draft_core(mn, vec_bits(if narrow { sub_vl } else { vl }))
+    apply_evex_flags(c.rip, ev, mask_mode, is_bcast, is_sae, rc, mut d)?
+    let vr = x86_ir.Operand.reg(vec_reg(m.reg_vec, if narrow && !store { sub_vl } else { vl }))
+    let rm = evex_rm_vec(m, if narrow && !store { vl } else { sub_vl }, mbytes)
+    if has_imm {
+        let im = x86_ir.Operand.imm(imm.to_u64(), 8u16)
+        if store { set_op3(mut d, rm, vr, im) } else { set_op3(mut d, vr, rm, im) }
+    } else {
+        if store { set_op2(mut d, rm, vr) } else { set_op2(mut d, vr, rm) }
+    }
+    note_read(mut d, rm)
+    evex_finish(c, pfx, d)?
+}
+
+/// Compare / test / bit-extract into opmask `k(reg), vec(vvvv), vec/m(rm)[, imm8]`.
+priv fn ev_cmp_k(
+    mut c: Cursor,
+    pfx: Prefixes,
+    ev: EvexInfo,
+    mn: x86_ir.Mnemonic,
+    vl_mode: VlMode,
+    elem_bytes: u8,
+    allow_bcast: bool,
+    sae_mode: SaeMode,
+    has_vvvv: bool,
+    has_imm: bool,
+) -> ExtDecoded fails { DecodeError } {
+    if !has_vvvv {
+        req_evex_v0(c.rip, ev)?
+    }
+    let m = decode_evex_modrm(mut c, pfx, ev)?
+    let kd = req_evex_k(c.rip, m.reg_vec)?
+    let (vl, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, vl_mode, allow_bcast, sae_mode)?
+    let mbytes = if vl_mode == .ScalarLig || is_bcast { elem_bytes } else { vec_bytes(vl) }
+    scale_evex_disp8(mut m, mbytes)
+    let imm = if has_imm { cur_u8(mut c)? } else { 0u8 }
+    let d = draft_core(mn, if vl_mode == .ScalarLig { elem_bytes.to_u16() * 8u16 } else { vec_bits(vl) })
+    apply_evex_flags(c.rip, ev, .MergeOnly, is_bcast, is_sae, rc, mut d)?
+    let op_k = x86_ir.Operand.reg(kd)
+    let rm = evex_rm_vec(m, vl, mbytes)
+    let im = x86_ir.Operand.imm(imm.to_u64(), 8u16)
+    if has_vvvv {
+        let s1 = x86_ir.Operand.reg(vec_reg(ev.vvvv, vl))
+        if has_imm { set_op4(mut d, op_k, s1, rm, im) } else { set_op3(mut d, op_k, s1, rm) }
+    } else if has_imm {
+        set_op3(mut d, op_k, rm, im)
+    } else {
+        set_op2(mut d, op_k, rm)
+    }
+    note_read(mut d, rm)
+    evex_finish(c, pfx, d)?
+}
+
+/// Broadcast a fixed-size scalar/subvector operand into `vec(reg)`.
+priv fn ev_bcast_fixed(
+    mut c: Cursor,
+    pfx: Prefixes,
+    ev: EvexInfo,
+    mn: x86_ir.Mnemonic,
+    vl_mode: VlMode,
+    src_vl: u8,
+    src_bytes: u8,
+    mem_only: bool,
+) -> ExtDecoded fails { DecodeError } {
+    req_evex_v0(c.rip, ev)?
+    let m = decode_evex_modrm(mut c, pfx, ev)?
+    if mem_only && !m.is_mem {
+        fail .InvalidModRm { rip: c.rip }
+    }
+    let (vl, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, vl_mode, false, .None)?
+    scale_evex_disp8(mut m, src_bytes)
+    let d = draft_core(mn, vec_bits(vl))
+    apply_evex_flags(c.rip, ev, .Any, is_bcast, is_sae, rc, mut d)?
+    let src = evex_rm_vec(m, src_vl, src_bytes)
+    set_op2(mut d, x86_ir.Operand.reg(vec_reg(m.reg_vec, vl)), src)
+    note_read(mut d, src)
+    evex_finish(c, pfx, d)?
+}
+
+/// `vinsert{f,i}{32x4,64x2,32x8,64x4}` / `vextract{f,i}{32x4,64x2,32x8,64x4}`.
+priv fn ev_ins_ext(
+    mut c: Cursor,
+    pfx: Prefixes,
+    ev: EvexInfo,
+    mn: x86_ir.Mnemonic,
+    vl_mode: VlMode,
+    sub_vl: u8,
+    sub_bytes: u8,
+    is_extract: bool,
+) -> ExtDecoded fails { DecodeError } {
+    if is_extract {
+        req_evex_v0(c.rip, ev)?
+    }
+    let m = decode_evex_modrm(mut c, pfx, ev)?
+    let (vl, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, vl_mode, false, .None)?
+    scale_evex_disp8(mut m, sub_bytes)
+    let imm = x86_ir.Operand.imm(cur_u8(mut c)?.to_u64(), 8u16)
+    let mask_mode = if is_extract && m.is_mem { MaskMode.MergeOnly } else { MaskMode.Any }
+    let d = draft_core(mn, vec_bits(if is_extract { sub_vl } else { vl }))
+    apply_evex_flags(c.rip, ev, mask_mode, is_bcast, is_sae, rc, mut d)?
+    let rm = evex_rm_vec(m, sub_vl, sub_bytes)
+    let vr = x86_ir.Operand.reg(vec_reg(m.reg_vec, vl))
+    if is_extract {
+        set_op3(mut d, rm, vr, imm)
+    } else {
+        set_op4(mut d, vr, x86_ir.Operand.reg(vec_reg(ev.vvvv, vl)), rm, imm)
+    }
+    note_read(mut d, rm)
+    evex_finish(c, pfx, d)?
+}
+
+/// EVEX scalar convert `xmm/mN -> r32/r64`.
+priv fn ev_cvt_to_gpr(
+    mut c: Cursor,
+    pfx: Prefixes,
+    ev: EvexInfo,
+    mn: x86_ir.Mnemonic,
+    src_bytes: u8,
+    sae_mode: SaeMode,
+) -> ExtDecoded fails { DecodeError } {
+    req_evex_v0(c.rip, ev)?
+    let m = decode_evex_modrm(mut c, pfx, ev)?
+    let gidx = req_evex_gpr_reg(c.rip, ev, m)?
+    let (_, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .ScalarLig, false, sae_mode)?
+    scale_evex_disp8(mut m, src_bytes)
+    let gbits: u16 = if ev.w == 1u8 { 64u16 } else { 32u16 }
+    let d = draft_core(mn, gbits)
+    apply_evex_flags(c.rip, ev, .None, is_bcast, is_sae, rc, mut d)?
+    let dst = x86_ir.Operand.reg(gpr_reg(gidx, gbits, true))
+    let src = evex_rm_vec(m, 0u8, src_bytes)
+    set_op2(mut d, dst, src)
+    note_write(mut d, dst)
+    note_read(mut d, src)
+    evex_finish(c, pfx, d)?
+}
+
+/// EVEX scalar convert `xmm, xmm, r32/r64/m32/m64`.
+priv fn ev_cvt_from_gpr(
+    mut c: Cursor,
+    pfx: Prefixes,
+    ev: EvexInfo,
+    mn: x86_ir.Mnemonic,
+    allow_er: bool,
+) -> ExtDecoded fails { DecodeError } {
+    let m = decode_evex_modrm(mut c, pfx, ev)?
+    let sae = if allow_er { SaeMode.Rounding } else { SaeMode.None }
+    let (_, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .ScalarLig, false, sae)?
+    let gbits: u16 = if ev.w == 1u8 { 64u16 } else { 32u16 }
+    let mbytes: u8 = if ev.w == 1u8 { 8u8 } else { 4u8 }
+    scale_evex_disp8(mut m, mbytes)
+    let d = draft_core(mn, gbits)
+    apply_evex_flags(c.rip, ev, .None, is_bcast, is_sae, rc, mut d)?
+    let src = evex_rm_gpr(m, gbits, mbytes)
+    set_op3(mut d, x86_ir.Operand.reg(xmm_reg(m.reg_vec)), x86_ir.Operand.reg(xmm_reg(ev.vvvv)), src)
+    note_read(mut d, src)
+    evex_finish(c, pfx, d)?
+}
+
+priv fn ev_alu_fp4(
+    mut c: Cursor,
+    pfx: Prefixes,
+    ev: EvexInfo,
+    ps: x86_ir.Mnemonic,
+    pd: x86_ir.Mnemonic,
+    ss: x86_ir.Mnemonic,
+    sd: x86_ir.Mnemonic,
+    sae_mode: SaeMode,
+) -> ExtDecoded fails { DecodeError } {
+    match ev.pp {
+        0u8 => { req_evex_w0(c.rip, ev)?; ev_alu(mut c, pfx, ev, ps, .Any, 4u8, true, sae_mode, .Any, false)? }
+        1u8 => { req_evex_w1(c.rip, ev)?; ev_alu(mut c, pfx, ev, pd, .Any, 8u8, true, sae_mode, .Any, false)? }
+        2u8 => { req_evex_w0(c.rip, ev)?; ev_scalar3(mut c, pfx, ev, ss, 4u8, sae_mode, .Any, false)? }
+        _ => { req_evex_w1(c.rip, ev)?; ev_scalar3(mut c, pfx, ev, sd, 8u8, sae_mode, .Any, false)? }
+    }
+}
+
+priv fn ev_pextr(
+    mut c: Cursor,
+    pfx: Prefixes,
+    ev: EvexInfo,
+    mn: x86_ir.Mnemonic,
+    reg_bits: u16,
+    mem_bytes: u8,
+) -> ExtDecoded fails { DecodeError } {
+    req_evex_v0(c.rip, ev)?
+    let m = decode_evex_modrm(mut c, pfx, ev)?
+    let (_, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .Only128, false, .None)?
+    scale_evex_disp8(mut m, mem_bytes)
+    let imm = x86_ir.Operand.imm(cur_u8(mut c)?.to_u64(), 8u16)
+    let dst = evex_rm_gpr(m, reg_bits, mem_bytes)
+    let d = draft_core(mn, if m.is_mem { mem_bytes.to_u16() * 8u16 } else { reg_bits })
+    apply_evex_flags(c.rip, ev, .None, is_bcast, is_sae, rc, mut d)?
+    set_op3(mut d, dst, x86_ir.Operand.reg(xmm_reg(m.reg_vec)), imm)
+    note_write(mut d, dst)
+    evex_finish(c, pfx, d)?
+}
+
+priv fn ev_pinsr(
+    mut c: Cursor,
+    pfx: Prefixes,
+    ev: EvexInfo,
+    mn: x86_ir.Mnemonic,
+    reg_bits: u16,
+    mem_bytes: u8,
+) -> ExtDecoded fails { DecodeError } {
+    let m = decode_evex_modrm(mut c, pfx, ev)?
+    let (_, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .Only128, false, .None)?
+    scale_evex_disp8(mut m, mem_bytes)
+    let imm = x86_ir.Operand.imm(cur_u8(mut c)?.to_u64(), 8u16)
+    let src = evex_rm_gpr(m, reg_bits, mem_bytes)
+    let d = draft_core(mn, 128u16)
+    apply_evex_flags(c.rip, ev, .None, is_bcast, is_sae, rc, mut d)?
+    set_op4(mut d, x86_ir.Operand.reg(xmm_reg(m.reg_vec)), x86_ir.Operand.reg(xmm_reg(ev.vvvv)), src, imm)
+    note_read(mut d, src)
+    evex_finish(c, pfx, d)?
+}
+
+priv fn decode_evex_vsib(mut c: Cursor, pfx: Prefixes, ev: EvexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
+    if ev.pp != 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
+    if (ev.vvvv & 0x0Fu8) != 0u8 {
+        fail .InvalidEvex { rip: c.rip, reason: .InvalidVvvv }
+    }
+    if ev.br {
+        fail .InvalidEvex { rip: c.rip, reason: .InvalidBroadcast }
+    }
+    if ev.ll == 3u8 {
+        fail .InvalidEvex { rip: c.rip, reason: .InvalidVectorLength }
+    }
+    let vl = ev.ll
+    let w1 = ev.w == 1u8
+    let is_scatter = op >= 0xA0u8
+    let (mn, dst_vl, idx_vl, elem): (x86_ir.Mnemonic, u8, u8, u8) = match (op, w1) {
+        (0x90u8, false) => (.Vpgatherdd, vl, vl, 4u8)
+        (0x90u8, true) => (.Vpgatherdq, vl, half_vl(vl), 8u8)
+        (0x91u8, false) => (.Vpgatherqd, half_vl(vl), vl, 4u8)
+        (0x91u8, true) => (.Vpgatherqq, vl, vl, 8u8)
+        (0x92u8, false) => (.Vgatherdps, vl, vl, 4u8)
+        (0x92u8, true) => (.Vgatherdpd, vl, half_vl(vl), 8u8)
+        (0x93u8, false) => (.Vgatherqps, half_vl(vl), vl, 4u8)
+        (0x93u8, true) => (.Vgatherqpd, vl, vl, 8u8)
+        (0xA0u8, false) => (.Vpscatterdd, vl, vl, 4u8)
+        (0xA0u8, true) => (.Vpscatterdq, vl, half_vl(vl), 8u8)
+        (0xA1u8, false) => (.Vpscatterqd, half_vl(vl), vl, 4u8)
+        (0xA1u8, true) => (.Vpscatterqq, vl, vl, 8u8)
+        (0xA2u8, false) => (.Vscatterdps, vl, vl, 4u8)
+        (0xA2u8, true) => (.Vscatterdpd, vl, half_vl(vl), 8u8)
+        (0xA3u8, false) => (.Vscatterqps, half_vl(vl), vl, 4u8)
+        _ => (.Vscatterqpd, vl, vl, 8u8)
+    }
+    let raw = cur_u8(mut c)?
+    let md = (raw >> 6) & 3u8
+    let reg_vec = ((raw >> 3) & 7u8) | ev.r | ev.rp
+    let rm_low = raw & 7u8
+    if md == 3u8 || rm_low != 4u8 {
+        fail .InvalidModRm { rip: c.rip }
+    }
+    let sib = cur_u8(mut c)?
+    let ss = (sib >> 6) & 3u8
+    let idx_ext = ((sib >> 3) & 7u8) | ev.x | ev.vp
+    let base_low = sib & 7u8
+    if !is_scatter && reg_vec == idx_ext {
+        fail .InvalidModRm { rip: c.rip }
+    }
+    let (base, raw_disp) = decode_sib_base_disp(mut c, pfx, md, base_low, true)?
+    let disp = if md == 1u8 { raw_disp * elem.to_i64() } else { raw_disp }
+    let mem = x86_ir.Operand.mem(x86_ir.MemOp {
+        disp
+        base
+        index: vec_reg(idx_ext, idx_vl)
+        scale: 1u8 << ss
+        seg: pfx.seg
+        size_bytes: elem
+    })
+    let vr = x86_ir.Operand.reg(vec_reg(reg_vec, dst_vl))
+    let d = draft_core(mn, vec_bits(dst_vl))
+    apply_evex_flags(c.rip, ev, .Required, false, false, x86_ir.ROUNDING_NONE, mut d)?
+    if is_scatter { set_op2(mut d, mem, vr) } else { set_op2(mut d, vr, mem) }
+    note_read(mut d, mem)
+    evex_finish(c, pfx, d)?
+}
+
+/// Top-level EVEX (`0x62 P0 P1 P2`) decoder entry point.
+priv fn decode_evex(mut c: Cursor, mut pfx: Prefixes, saw_rex: bool) -> ExtDecoded fails { DecodeError } {
+    if pfx.has_lock {
+        fail .InvalidEvex { rip: c.rip, reason: .LockBeforeEvex }
+    }
+    if saw_rex {
+        fail .InvalidEvex { rip: c.rip, reason: .RexBeforeEvex }
+    }
+    if pfx.has_66 || pfx.rep_prefix != 0u8 {
+        fail .InvalidEvex { rip: c.rip, reason: .MandatoryPrefixBeforeEvex }
+    }
+    c.pos += 1 // consume 0x62
+    let p0 = cur_u8(mut c)?
+    let p1 = cur_u8(mut c)?
+    let p2 = cur_u8(mut c)?
+    if (p0 & 0x08u8) != 0u8 || (p1 & 0x04u8) == 0u8 {
+        fail .InvalidEvex { rip: c.rip, reason: .InvalidFixedBits }
+    }
+    let mmm = p0 & 0x07u8
+    if mmm != 1u8 && mmm != 2u8 && mmm != 3u8 && mmm != 5u8 && mmm != 6u8 {
+        fail .InvalidEvex { rip: c.rip, reason: .InvalidMap }
+    }
+    let r = if (p0 & 0x80u8) == 0u8 { 8u8 } else { 0u8 }
+    let x = if (p0 & 0x40u8) == 0u8 { 8u8 } else { 0u8 }
+    let b_reg = if (p0 & 0x20u8) == 0u8 { 8u8 } else { 0u8 }
+    let rp = if (p0 & 0x10u8) == 0u8 { 16u8 } else { 0u8 }
+    let w = (p1 >> 7) & 0x01u8
+    let pp = p1 & 0x03u8
+    let vp = if (p2 & 0x08u8) == 0u8 { 16u8 } else { 0u8 }
+    let vvvv = (((p1 >> 3) ^ 0x0Fu8) & 0x0Fu8) | vp
+    pfx.rex_r = r
+    pfx.rex_x = x
+    pfx.rex_b = b_reg
+    pfx.rex_w = w != 0u8
+    pfx.mand_prefix = pp_to_mand(pp)
+    pfx.prefix_len = c.pos.to_u8()
+    let ev = EvexInfo {
+        mmm
+        pp
+        w
+        ll: (p2 >> 5) & 0x03u8
+        r
+        rp
+        x
+        b_reg
+        vvvv
+        vp
+        br: (p2 & 0x10u8) != 0u8
+        z: (p2 & 0x80u8) != 0u8
+        aaa: p2 & 0x07u8
+    }
+    let op = cur_u8(mut c)?
+    match mmm {
+        1u8 => decode_evex_map1(mut c, pfx, ev, op)?
+        2u8 => decode_evex_map2(mut c, pfx, ev, op)?
+        3u8 => decode_evex_map3(mut c, pfx, ev, op)?
+        5u8 => decode_evex_map5(mut c, pfx, ev, op)?
+        _ => decode_evex_map6(mut c, pfx, ev, op)?
+    }
+}
+
+// -----------------------------------------------------------------------------
+// EVEX map 1 (`0x0F`)
+// -----------------------------------------------------------------------------
+
+priv fn decode_evex_map1(mut c: Cursor, pfx: Prefixes, ev: EvexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
+    let pp = ev.pp
+    let w1 = ev.w == 1u8
+    match op {
+        0x10u8 | 0x11u8 => {
+            let store = op == 0x11u8
+            match pp {
+                0u8 => { req_evex_w0(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vmovups, .Any, 4u8, false, .None, .Any, store, false, false, 0u8)? }
+                1u8 => { req_evex_w1(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vmovupd, .Any, 8u8, false, .None, .Any, store, false, false, 0u8)? }
+                _ => {
+                    let is_sd = pp == 3u8
+                    if is_sd { req_evex_w1(c.rip, ev)? } else { req_evex_w0(c.rip, ev)? }
+                    let mn: x86_ir.Mnemonic = if is_sd { .Vmovsd } else { .Vmovss }
+                    let eb: u8 = if is_sd { 8u8 } else { 4u8 }
+                    let m = decode_evex_modrm(mut c, pfx, ev)?
+                    let (_, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .ScalarLig, false, .None)?
+                    scale_evex_disp8(mut m, eb)
+                    let d = draft_core(mn, eb.to_u16() * 8u16)
+                    if m.is_mem {
+                        req_evex_v0(c.rip, ev)?
+                        apply_evex_flags(c.rip, ev, if store { .MergeOnly } else { .Any }, is_bcast, is_sae, rc, mut d)?
+                        let mem = evex_rm_vec(m, 0u8, eb)
+                        let xr = x86_ir.Operand.reg(xmm_reg(m.reg_vec))
+                        if store { set_op2(mut d, mem, xr) } else { set_op2(mut d, xr, mem) }
+                        note_read(mut d, mem)
+                    } else {
+                        apply_evex_flags(c.rip, ev, .Any, is_bcast, is_sae, rc, mut d)?
+                        let a = x86_ir.Operand.reg(xmm_reg(m.reg_vec))
+                        let b = x86_ir.Operand.reg(xmm_reg(ev.vvvv))
+                        let e = x86_ir.Operand.reg(xmm_reg(m.rm_vec))
+                        if store { set_op3(mut d, e, b, a) } else { set_op3(mut d, a, b, e) }
+                    }
+                    evex_finish(c, pfx, d)?
+                }
+            }
+        }
+        0x12u8 | 0x16u8 => {
+            let is_hi = op == 0x16u8
+            match pp {
+                0u8 | 1u8 => {
+                    if pp == 1u8 { req_evex_w1(c.rip, ev)? } else { req_evex_w0(c.rip, ev)? }
+                    let m = decode_evex_modrm(mut c, pfx, ev)?
+                    if pp == 1u8 && !m.is_mem { fail .InvalidModRm { rip: c.rip } }
+                    let (_, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .Only128, false, .None)?
+                    scale_evex_disp8(mut m, 8u8)
+                    let mn: x86_ir.Mnemonic = match (is_hi, pp, m.is_mem) {
+                        (false, 0u8, true) => .Vmovlps
+                        (false, 0u8, false) => .Vmovhlps
+                        (false, _, _) => .Vmovlpd
+                        (true, 0u8, true) => .Vmovhps
+                        (true, 0u8, false) => .Vmovlhps
+                        _ => .Vmovhpd
+                    }
+                    let d = draft_core(mn, 64u16)
+                    apply_evex_flags(c.rip, ev, .None, is_bcast, is_sae, rc, mut d)?
+                    let rm = evex_rm_vec(m, 0u8, 8u8)
+                    set_op3(mut d, x86_ir.Operand.reg(xmm_reg(m.reg_vec)), x86_ir.Operand.reg(xmm_reg(ev.vvvv)), rm)
+                    note_read(mut d, rm)
+                    evex_finish(c, pfx, d)?
+                }
+                2u8 => {
+                    req_evex_w0(c.rip, ev)?
+                    ev_rm2(mut c, pfx, ev, if is_hi { .Vmovshdup } else { .Vmovsldup }, .Any, 4u8, false, .None, .Any, false, false, false, 0u8)?
+                }
+                _ => {
+                    if is_hi { fail evex_fail(c.rip, pfx, ev, op) }
+                    req_evex_w1(c.rip, ev)?
+                    req_evex_v0(c.rip, ev)?
+                    let m = decode_evex_modrm(mut c, pfx, ev)?
+                    let (vl, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .Any, false, .None)?
+                    let mb: u8 = if vl == 0u8 { 8u8 } else { vec_bytes(vl) }
+                    scale_evex_disp8(mut m, mb)
+                    let d = draft_core(.Vmovddup, vec_bits(vl))
+                    apply_evex_flags(c.rip, ev, .Any, is_bcast, is_sae, rc, mut d)?
+                    let rm = evex_rm_vec(m, vl, mb)
+                    set_op2(mut d, x86_ir.Operand.reg(vec_reg(m.reg_vec, vl)), rm)
+                    note_read(mut d, rm)
+                    evex_finish(c, pfx, d)?
+                }
+            }
+        }
+        0x13u8 | 0x17u8 => {
+            if pp > 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
+            if pp == 1u8 { req_evex_w1(c.rip, ev)? } else { req_evex_w0(c.rip, ev)? }
+            req_evex_v0(c.rip, ev)?
+            let m = decode_evex_modrm(mut c, pfx, ev)?
+            if !m.is_mem { fail .InvalidModRm { rip: c.rip } }
+            let (_, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, true, .Only128, false, .None)?
+            scale_evex_disp8(mut m, 8u8)
+            let mn: x86_ir.Mnemonic = match (op == 0x17u8, pp == 1u8) {
+                (false, false) => .Vmovlps
+                (false, true) => .Vmovlpd
+                (true, false) => .Vmovhps
+                _ => .Vmovhpd
+            }
+            let d = draft_core(mn, 64u16)
+            apply_evex_flags(c.rip, ev, .None, is_bcast, is_sae, rc, mut d)?
+            let mem = evex_rm_vec(m, 0u8, 8u8)
+            set_op2(mut d, mem, x86_ir.Operand.reg(xmm_reg(m.reg_vec)))
+            note_read(mut d, mem)
+            evex_finish(c, pfx, d)?
+        }
+        0x14u8 | 0x15u8 | 0x54u8 | 0x55u8 | 0x56u8 | 0x57u8 => {
+            if pp > 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
+            if pp == 1u8 { req_evex_w1(c.rip, ev)? } else { req_evex_w0(c.rip, ev)? }
+            let pd = pp == 1u8
+            let mn: x86_ir.Mnemonic = match op {
+                0x14u8 => if pd { .Vunpcklpd } else { .Vunpcklps }
+                0x15u8 => if pd { .Vunpckhpd } else { .Vunpckhps }
+                0x54u8 => if pd { .Vandpd } else { .Vandps }
+                0x55u8 => if pd { .Vandnpd } else { .Vandnps }
+                0x56u8 => if pd { .Vorpd } else { .Vorps }
+                _ => if pd { .Vxorpd } else { .Vxorps }
+            }
+            ev_alu(mut c, pfx, ev, mn, .Any, if pd { 8u8 } else { 4u8 }, true, .None, .Any, false)?
+        }
+        0x28u8 | 0x29u8 => {
+            if pp > 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
+            if pp == 1u8 { req_evex_w1(c.rip, ev)? } else { req_evex_w0(c.rip, ev)? }
+            ev_rm2(mut c, pfx, ev, if pp == 0u8 { .Vmovaps } else { .Vmovapd }, .Any, if pp == 0u8 { 4u8 } else { 8u8 }, false, .None, .Any, op == 0x29u8, false, false, 0u8)?
+        }
+        0x2Au8 => {
+            if pp != 2u8 && pp != 3u8 { fail evex_fail(c.rip, pfx, ev, op) }
+            ev_cvt_from_gpr(mut c, pfx, ev, if pp == 2u8 { .Vcvtsi2ss } else { .Vcvtsi2sd }, pp == 2u8 || w1)?
+        }
+        0x2Bu8 => {
+            if pp > 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
+            if pp == 1u8 { req_evex_w1(c.rip, ev)? } else { req_evex_w0(c.rip, ev)? }
+            ev_rm2(mut c, pfx, ev, if pp == 0u8 { .Vmovntps } else { .Vmovntpd }, .Any, if pp == 0u8 { 4u8 } else { 8u8 }, false, .None, .None, true, true, false, 0u8)?
+        }
+        0x2Cu8 | 0x2Du8 => {
+            if pp != 2u8 && pp != 3u8 { fail evex_fail(c.rip, pfx, ev, op) }
+            let is_sd = pp == 3u8
+            let is_t = op == 0x2Cu8
+            let mn: x86_ir.Mnemonic = match (is_t, is_sd) {
+                (true, false) => .Vcvttss2si
+                (true, true) => .Vcvttsd2si
+                (false, false) => .Vcvtss2si
+                _ => .Vcvtsd2si
+            }
+            ev_cvt_to_gpr(mut c, pfx, ev, mn, if is_sd { 8u8 } else { 4u8 }, if is_t { .SaeOnly } else { .Rounding })?
+        }
+        0x2Eu8 | 0x2Fu8 => {
+            if pp > 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
+            if pp == 1u8 { req_evex_w1(c.rip, ev)? } else { req_evex_w0(c.rip, ev)? }
+            req_evex_v0(c.rip, ev)?
+            let is_sd = pp == 1u8
+            let eb: u8 = if is_sd { 8u8 } else { 4u8 }
+            let mn: x86_ir.Mnemonic = match (op == 0x2Fu8, is_sd) {
+                (false, false) => .Vucomiss
+                (false, true) => .Vucomisd
+                (true, false) => .Vcomiss
+                _ => .Vcomisd
+            }
+            let m = decode_evex_modrm(mut c, pfx, ev)?
+            let (_, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .ScalarLig, false, .SaeOnly)?
+            scale_evex_disp8(mut m, eb)
+            let d = draft_core(mn, eb.to_u16() * 8u16)
+            apply_evex_flags(c.rip, ev, .None, is_bcast, is_sae, rc, mut d)?
+            let src = evex_rm_vec(m, 0u8, eb)
+            set_op2(mut d, x86_ir.Operand.reg(xmm_reg(m.reg_vec)), src)
+            note_read(mut d, src)
+            d.flag_write = FM_OSZAPC
+            evex_finish(c, pfx, d)?
+        }
+        0x51u8 => match pp {
+            0u8 => { req_evex_w0(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vsqrtps, .Any, 4u8, true, .Rounding, .Any, false, false, false, 0u8)? }
+            1u8 => { req_evex_w1(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vsqrtpd, .Any, 8u8, true, .Rounding, .Any, false, false, false, 0u8)? }
+            2u8 => { req_evex_w0(c.rip, ev)?; ev_scalar3(mut c, pfx, ev, .Vsqrtss, 4u8, .Rounding, .Any, false)? }
+            _ => { req_evex_w1(c.rip, ev)?; ev_scalar3(mut c, pfx, ev, .Vsqrtsd, 8u8, .Rounding, .Any, false)? }
+        }
+        0x58u8 => ev_alu_fp4(mut c, pfx, ev, .Vaddps, .Vaddpd, .Vaddss, .Vaddsd, .Rounding)?
+        0x59u8 => ev_alu_fp4(mut c, pfx, ev, .Vmulps, .Vmulpd, .Vmulss, .Vmulsd, .Rounding)?
+        0x5Cu8 => ev_alu_fp4(mut c, pfx, ev, .Vsubps, .Vsubpd, .Vsubss, .Vsubsd, .Rounding)?
+        0x5Du8 => ev_alu_fp4(mut c, pfx, ev, .Vminps, .Vminpd, .Vminss, .Vminsd, .SaeOnly)?
+        0x5Eu8 => ev_alu_fp4(mut c, pfx, ev, .Vdivps, .Vdivpd, .Vdivss, .Vdivsd, .Rounding)?
+        0x5Fu8 => ev_alu_fp4(mut c, pfx, ev, .Vmaxps, .Vmaxpd, .Vmaxss, .Vmaxsd, .SaeOnly)?
+        0x5Au8 => match pp {
+            0u8 => { req_evex_w0(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vcvtps2pd, 2u8, 4u8, true, .SaeOnly, false, false, false)? }
+            1u8 => { req_evex_w1(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vcvtpd2ps, 2u8, 8u8, true, .Rounding, true, false, false)? }
+            2u8 => { req_evex_w0(c.rip, ev)?; ev_scalar3(mut c, pfx, ev, .Vcvtss2sd, 4u8, .SaeOnly, .Any, false)? }
+            _ => { req_evex_w1(c.rip, ev)?; ev_scalar3(mut c, pfx, ev, .Vcvtsd2ss, 8u8, .Rounding, .Any, false)? }
+        }
+        0x5Bu8 => match pp {
+            0u8 => if w1 {
+                ev_widen_narrow(mut c, pfx, ev, .Vcvtqq2ps, 2u8, 8u8, true, .Rounding, true, false, false)?
+            } else {
+                ev_rm2(mut c, pfx, ev, .Vcvtdq2ps, .Any, 4u8, true, .Rounding, .Any, false, false, false, 0u8)?
+            }
+            1u8 => { req_evex_w0(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vcvtps2dq, .Any, 4u8, true, .Rounding, .Any, false, false, false, 0u8)? }
+            2u8 => { req_evex_w0(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vcvttps2dq, .Any, 4u8, true, .SaeOnly, .Any, false, false, false, 0u8)? }
+            _ => fail evex_fail(c.rip, pfx, ev, op)
+        }
+        0x6Eu8 => {
+            if pp != 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
+            req_evex_v0(c.rip, ev)?
+            let m = decode_evex_modrm(mut c, pfx, ev)?
+            let (_, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .Only128, false, .None)?
+            let gbits: u16 = if w1 { 64u16 } else { 32u16 }
+            let eb: u8 = if w1 { 8u8 } else { 4u8 }
+            scale_evex_disp8(mut m, eb)
+            let d = draft_core(if w1 { .Vmovq } else { .Vmovd }, gbits)
+            apply_evex_flags(c.rip, ev, .None, is_bcast, is_sae, rc, mut d)?
+            let src = evex_rm_gpr(m, gbits, eb)
+            set_op2(mut d, x86_ir.Operand.reg(xmm_reg(m.reg_vec)), src)
+            note_read(mut d, src)
+            evex_finish(c, pfx, d)?
+        }
+        0x6Fu8 | 0x7Fu8 => {
+            let mn: x86_ir.Mnemonic = match (pp, w1) {
+                (1u8, false) => .Vmovdqa32
+                (1u8, true) => .Vmovdqa64
+                (2u8, false) => .Vmovdqu32
+                (2u8, true) => .Vmovdqu64
+                (3u8, false) => .Vmovdqu8
+                (3u8, true) => .Vmovdqu16
+                _ => fail evex_fail(c.rip, pfx, ev, op)
+            }
+            ev_rm2(mut c, pfx, ev, mn, .Any, 4u8, false, .None, .Any, op == 0x7Fu8, false, false, 0u8)?
+        }
+        0x70u8 => match pp {
+            1u8 => { req_evex_w0(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vpshufd, .Any, 4u8, true, .None, .Any, false, false, true, 0u8)? }
+            2u8 => ev_rm2(mut c, pfx, ev, .Vpshufhw, .Any, 2u8, false, .None, .Any, false, false, true, 0u8)?
+            3u8 => ev_rm2(mut c, pfx, ev, .Vpshuflw, .Any, 2u8, false, .None, .Any, false, false, true, 0u8)?
+            _ => fail evex_fail(c.rip, pfx, ev, op)
+        }
+        0x71u8 | 0x72u8 | 0x73u8 => {
+            if pp != 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
+            let m = decode_evex_modrm(mut c, pfx, ev)?
+            let (mn, eb, allow_bc, mm): (x86_ir.Mnemonic, u8, bool, MaskMode) = match (op, m.reg_op, w1) {
+                (0x71u8, 2u8, _) => (.Vpsrlw, 2u8, false, .Any)
+                (0x71u8, 4u8, _) => (.Vpsraw, 2u8, false, .Any)
+                (0x71u8, 6u8, _) => (.Vpsllw, 2u8, false, .Any)
+                (0x72u8, 0u8, false) => (.Vprord, 4u8, true, .Any)
+                (0x72u8, 0u8, true) => (.Vprorq, 8u8, true, .Any)
+                (0x72u8, 1u8, false) => (.Vprold, 4u8, true, .Any)
+                (0x72u8, 1u8, true) => (.Vprolq, 8u8, true, .Any)
+                (0x72u8, 2u8, false) => (.Vpsrld, 4u8, true, .Any)
+                (0x72u8, 4u8, false) => (.Vpsrad, 4u8, true, .Any)
+                (0x72u8, 4u8, true) => (.Vpsraq, 8u8, true, .Any)
+                (0x72u8, 6u8, false) => (.Vpslld, 4u8, true, .Any)
+                (0x73u8, 2u8, true) => (.Vpsrlq, 8u8, true, .Any)
+                (0x73u8, 3u8, _) => (.Vpsrldq, 1u8, false, .None)
+                (0x73u8, 6u8, true) => (.Vpsllq, 8u8, true, .Any)
+                (0x73u8, 7u8, _) => (.Vpslldq, 1u8, false, .None)
+                _ => fail fail_unsup(c.rip, pfx, op, m.raw, true)
+            }
+            let (vl, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .Any, allow_bc, .None)?
+            let mb = if is_bcast { eb } else { vec_bytes(vl) }
+            scale_evex_disp8(mut m, mb)
+            let imm = x86_ir.Operand.imm(cur_u8(mut c)?.to_u64(), 8u16)
+            let d = draft_core(mn, vec_bits(vl))
+            apply_evex_flags(c.rip, ev, mm, is_bcast, is_sae, rc, mut d)?
+            let src = evex_rm_vec(m, vl, mb)
+            set_op3(mut d, x86_ir.Operand.reg(vec_reg(ev.vvvv, vl)), src, imm)
+            note_read(mut d, src)
+            evex_finish(c, pfx, d)?
+        }
+        0x64u8 | 0x65u8 | 0x66u8 | 0x74u8 | 0x75u8 | 0x76u8 => {
+            if pp != 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
+            let is_d = op == 0x66u8 || op == 0x76u8
+            if is_d { req_evex_w0(c.rip, ev)? }
+            let mn: x86_ir.Mnemonic = match op {
+                0x64u8 => .Vpcmpgtb
+                0x65u8 => .Vpcmpgtw
+                0x66u8 => .Vpcmpgtd
+                0x74u8 => .Vpcmpeqb
+                0x75u8 => .Vpcmpeqw
+                _ => .Vpcmpeqd
+            }
+            ev_cmp_k(mut c, pfx, ev, mn, .Any, if is_d { 4u8 } else if op == 0x65u8 || op == 0x75u8 { 2u8 } else { 1u8 }, is_d, .None, true, false)?
+        }
+        0x78u8 | 0x79u8 => {
+            let is_t = op == 0x78u8
+            let sae = if is_t { SaeMode.SaeOnly } else { SaeMode.Rounding }
+            match pp {
+                0u8 => if w1 {
+                    ev_widen_narrow(mut c, pfx, ev, if is_t { .Vcvttpd2udq } else { .Vcvtpd2udq }, 2u8, 8u8, true, sae, true, false, false)?
+                } else {
+                    ev_rm2(mut c, pfx, ev, if is_t { .Vcvttps2udq } else { .Vcvtps2udq }, .Any, 4u8, true, sae, .Any, false, false, false, 0u8)?
+                }
+                1u8 => if w1 {
+                    ev_rm2(mut c, pfx, ev, if is_t { .Vcvttpd2uqq } else { .Vcvtpd2uqq }, .Any, 8u8, true, sae, .Any, false, false, false, 0u8)?
+                } else {
+                    ev_widen_narrow(mut c, pfx, ev, if is_t { .Vcvttps2uqq } else { .Vcvtps2uqq }, 2u8, 4u8, true, sae, false, false, false)?
+                }
+                2u8 => ev_cvt_to_gpr(mut c, pfx, ev, if is_t { .Vcvttss2usi } else { .Vcvtss2usi }, 4u8, sae)?
+                _ => ev_cvt_to_gpr(mut c, pfx, ev, if is_t { .Vcvttsd2usi } else { .Vcvtsd2usi }, 8u8, sae)?
+            }
+        }
+        0x7Au8 | 0x7Bu8 => {
+            let is_a = op == 0x7Au8
+            let sae = if is_a { SaeMode.SaeOnly } else { SaeMode.Rounding }
+            match pp {
+                1u8 => if w1 {
+                    ev_rm2(mut c, pfx, ev, if is_a { .Vcvttpd2qq } else { .Vcvtpd2qq }, .Any, 8u8, true, sae, .Any, false, false, false, 0u8)?
+                } else {
+                    ev_widen_narrow(mut c, pfx, ev, if is_a { .Vcvttps2qq } else { .Vcvtps2qq }, 2u8, 4u8, true, sae, false, false, false)?
+                }
+                2u8 => if is_a {
+                    if w1 {
+                        ev_rm2(mut c, pfx, ev, .Vcvtuqq2pd, .Any, 8u8, true, .Rounding, .Any, false, false, false, 0u8)?
+                    } else {
+                        ev_widen_narrow(mut c, pfx, ev, .Vcvtudq2pd, 2u8, 4u8, true, .None, false, false, false)?
+                    }
+                } else {
+                    ev_cvt_from_gpr(mut c, pfx, ev, .Vcvtusi2ss, true)?
+                }
+                3u8 => if is_a {
+                    if w1 {
+                        ev_widen_narrow(mut c, pfx, ev, .Vcvtuqq2ps, 2u8, 8u8, true, .Rounding, true, false, false)?
+                    } else {
+                        ev_rm2(mut c, pfx, ev, .Vcvtudq2ps, .Any, 4u8, true, .Rounding, .Any, false, false, false, 0u8)?
+                    }
+                } else {
+                    ev_cvt_from_gpr(mut c, pfx, ev, .Vcvtusi2sd, w1)?
+                }
+                _ => fail evex_fail(c.rip, pfx, ev, op)
+            }
+        }
+        0x7Cu8 | 0x7Du8 => fail evex_fail(c.rip, pfx, ev, op)
+        0x7Eu8 => match pp {
+            1u8 => {
+                req_evex_v0(c.rip, ev)?
+                let m = decode_evex_modrm(mut c, pfx, ev)?
+                let (_, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .Only128, false, .None)?
+                let gbits: u16 = if w1 { 64u16 } else { 32u16 }
+                let eb: u8 = if w1 { 8u8 } else { 4u8 }
+                scale_evex_disp8(mut m, eb)
+                let d = draft_core(if w1 { .Vmovq } else { .Vmovd }, gbits)
+                apply_evex_flags(c.rip, ev, .None, is_bcast, is_sae, rc, mut d)?
+                let dst = evex_rm_gpr(m, gbits, eb)
+                set_op2(mut d, dst, x86_ir.Operand.reg(xmm_reg(m.reg_vec)))
+                note_write(mut d, dst)
+                evex_finish(c, pfx, d)?
+            }
+            2u8 => {
+                req_evex_w1(c.rip, ev)?
+                req_evex_v0(c.rip, ev)?
+                let m = decode_evex_modrm(mut c, pfx, ev)?
+                let (_, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .Only128, false, .None)?
+                scale_evex_disp8(mut m, 8u8)
+                let d = draft_core(.Vmovq, 64u16)
+                apply_evex_flags(c.rip, ev, .None, is_bcast, is_sae, rc, mut d)?
+                let src = evex_rm_vec(m, 0u8, 8u8)
+                set_op2(mut d, x86_ir.Operand.reg(xmm_reg(m.reg_vec)), src)
+                note_read(mut d, src)
+                evex_finish(c, pfx, d)?
+            }
+            _ => fail evex_fail(c.rip, pfx, ev, op)
+        }
+        0xC2u8 => match pp {
+            0u8 => { req_evex_w0(c.rip, ev)?; ev_cmp_k(mut c, pfx, ev, .Vcmpps, .Any, 4u8, true, .SaeOnly, true, true)? }
+            1u8 => { req_evex_w1(c.rip, ev)?; ev_cmp_k(mut c, pfx, ev, .Vcmppd, .Any, 8u8, true, .SaeOnly, true, true)? }
+            2u8 => { req_evex_w0(c.rip, ev)?; ev_cmp_k(mut c, pfx, ev, .Vcmpss, .ScalarLig, 4u8, false, .SaeOnly, true, true)? }
+            _ => { req_evex_w1(c.rip, ev)?; ev_cmp_k(mut c, pfx, ev, .Vcmpsd, .ScalarLig, 8u8, false, .SaeOnly, true, true)? }
+        }
+        0xC4u8 => {
+            if pp != 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
+            ev_pinsr(mut c, pfx, ev, .Vpinsrw, 32u16, 2u8)?
+        }
+        0xC5u8 => {
+            if pp != 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
+            req_evex_v0(c.rip, ev)?
+            let m = decode_evex_modrm(mut c, pfx, ev)?
+            if m.is_mem { fail .InvalidModRm { rip: c.rip } }
+            let gidx = req_evex_gpr_reg(c.rip, ev, m)?
+            let (_, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, false, .Only128, false, .None)?
+            let imm = x86_ir.Operand.imm(cur_u8(mut c)?.to_u64(), 8u16)
+            let dst = x86_ir.Operand.reg(gpr_reg(gidx, 32u16, true))
+            let d = draft_core(.Vpextrw, 32u16)
+            apply_evex_flags(c.rip, ev, .None, is_bcast, is_sae, rc, mut d)?
+            set_op3(mut d, dst, x86_ir.Operand.reg(xmm_reg(m.rm_vec)), imm)
+            note_write(mut d, dst)
+            evex_finish(c, pfx, d)?
+        }
+        0xC6u8 => {
+            if pp > 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
+            if pp == 1u8 { req_evex_w1(c.rip, ev)? } else { req_evex_w0(c.rip, ev)? }
+            ev_alu(mut c, pfx, ev, if pp == 0u8 { .Vshufps } else { .Vshufpd }, .Any, if pp == 0u8 { 4u8 } else { 8u8 }, true, .None, .Any, true)?
+        }
+        0xD1u8 | 0xD2u8 | 0xD3u8 | 0xE1u8 | 0xE2u8 | 0xF1u8 | 0xF2u8 | 0xF3u8 => {
+            if pp != 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
+            let mn: x86_ir.Mnemonic = match op {
+                0xD1u8 => .Vpsrlw
+                0xD2u8 => { req_evex_w0(c.rip, ev)?; .Vpsrld }
+                0xD3u8 => { req_evex_w1(c.rip, ev)?; .Vpsrlq }
+                0xE1u8 => .Vpsraw
+                0xE2u8 => if w1 { .Vpsraq } else { .Vpsrad }
+                0xF1u8 => .Vpsllw
+                0xF2u8 => { req_evex_w0(c.rip, ev)?; .Vpslld }
+                _ => { req_evex_w1(c.rip, ev)?; .Vpsllq }
+            }
+            let m = decode_evex_modrm(mut c, pfx, ev)?
+            let (vl, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .Any, false, .None)?
+            scale_evex_disp8(mut m, 16u8)
+            let d = draft_core(mn, vec_bits(vl))
+            apply_evex_flags(c.rip, ev, .Any, is_bcast, is_sae, rc, mut d)?
+            let src = evex_rm_vec(m, 0u8, 16u8)
+            set_op3(mut d, x86_ir.Operand.reg(vec_reg(m.reg_vec, vl)), x86_ir.Operand.reg(vec_reg(ev.vvvv, vl)), src)
+            note_read(mut d, src)
+            evex_finish(c, pfx, d)?
+        }
+        0xD6u8 => {
+            if pp != 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
+            req_evex_w1(c.rip, ev)?
+            req_evex_v0(c.rip, ev)?
+            let m = decode_evex_modrm(mut c, pfx, ev)?
+            let (_, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .Only128, false, .None)?
+            scale_evex_disp8(mut m, 8u8)
+            let d = draft_core(.Vmovq, 64u16)
+            apply_evex_flags(c.rip, ev, .None, is_bcast, is_sae, rc, mut d)?
+            let dst = evex_rm_vec(m, 0u8, 8u8)
+            set_op2(mut d, dst, x86_ir.Operand.reg(xmm_reg(m.reg_vec)))
+            note_read(mut d, dst)
+            evex_finish(c, pfx, d)?
+        }
+        0xDBu8 | 0xDFu8 | 0xEBu8 | 0xEFu8 => {
+            if pp != 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
+            let mn: x86_ir.Mnemonic = match (op, w1) {
+                (0xDBu8, false) => .Vpandd
+                (0xDBu8, true) => .Vpandq
+                (0xDFu8, false) => .Vpandnd
+                (0xDFu8, true) => .Vpandnq
+                (0xEBu8, false) => .Vpord
+                (0xEBu8, true) => .Vporq
+                (0xEFu8, false) => .Vpxord
+                _ => .Vpxorq
+            }
+            ev_alu(mut c, pfx, ev, mn, .Any, evex_elem_bytes(ev), true, .None, .Any, false)?
+        }
+        0xE6u8 => match pp {
+            1u8 => { req_evex_w1(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vcvttpd2dq, 2u8, 8u8, true, .SaeOnly, true, false, false)? }
+            2u8 => if w1 {
+                ev_rm2(mut c, pfx, ev, .Vcvtqq2pd, .Any, 8u8, true, .Rounding, .Any, false, false, false, 0u8)?
+            } else {
+                ev_widen_narrow(mut c, pfx, ev, .Vcvtdq2pd, 2u8, 4u8, true, .None, false, false, false)?
+            }
+            3u8 => { req_evex_w1(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vcvtpd2dq, 2u8, 8u8, true, .Rounding, true, false, false)? }
+            _ => fail evex_fail(c.rip, pfx, ev, op)
+        }
+        0xE7u8 => {
+            if pp != 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
+            req_evex_w0(c.rip, ev)?
+            ev_rm2(mut c, pfx, ev, .Vmovntdq, .Any, 4u8, false, .None, .None, true, true, false, 0u8)?
+        }
+        0x62u8 | 0x6Au8 | 0x6Bu8 | 0x6Cu8 | 0x6Du8 | 0xD4u8 | 0xF4u8 | 0xFAu8 | 0xFBu8 | 0xFEu8 => {
+            if pp != 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
+            let is_q = op == 0x6Cu8 || op == 0x6Du8 || op == 0xD4u8 || op == 0xF4u8 || op == 0xFBu8
+            if is_q { req_evex_w1(c.rip, ev)? } else { req_evex_w0(c.rip, ev)? }
+            let mn: x86_ir.Mnemonic = match op {
+                0x62u8 => .Vpunpckldq
+                0x6Au8 => .Vpunpckhdq
+                0x6Bu8 => .Vpackssdw
+                0x6Cu8 => .Vpunpcklqdq
+                0x6Du8 => .Vpunpckhqdq
+                0xD4u8 => .Vpaddq
+                0xF4u8 => .Vpmuludq
+                0xFAu8 => .Vpsubd
+                0xFBu8 => .Vpsubq
+                _ => .Vpaddd
+            }
+            ev_alu(mut c, pfx, ev, mn, .Any, if is_q { 8u8 } else { 4u8 }, true, .None, .Any, false)?
+        }
+        _ => {
+            if pp != 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
+            let mn: x86_ir.Mnemonic = match op {
+                0x60u8 => .Vpunpcklbw
+                0x61u8 => .Vpunpcklwd
+                0x63u8 => .Vpacksswb
+                0x67u8 => .Vpackuswb
+                0x68u8 => .Vpunpckhbw
+                0x69u8 => .Vpunpckhwd
+                0xD5u8 => .Vpmullw
+                0xD8u8 => .Vpsubusb
+                0xD9u8 => .Vpsubusw
+                0xDAu8 => .Vpminub
+                0xDCu8 => .Vpaddusb
+                0xDDu8 => .Vpaddusw
+                0xDEu8 => .Vpmaxub
+                0xE0u8 => .Vpavgb
+                0xE3u8 => .Vpavgw
+                0xE4u8 => .Vpmulhuw
+                0xE5u8 => .Vpmulhw
+                0xE8u8 => .Vpsubsb
+                0xE9u8 => .Vpsubsw
+                0xEAu8 => .Vpminsw
+                0xECu8 => .Vpaddsb
+                0xEDu8 => .Vpaddsw
+                0xEEu8 => .Vpmaxsw
+                0xF5u8 => .Vpmaddwd
+                0xF6u8 => .Vpsadbw
+                0xF8u8 => .Vpsubb
+                0xF9u8 => .Vpsubw
+                0xFCu8 => .Vpaddb
+                0xFDu8 => .Vpaddw
+                _ => fail evex_fail(c.rip, pfx, ev, op)
+            }
+            ev_alu(mut c, pfx, ev, mn, .Any, 1u8, false, .None, .Any, false)?
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// EVEX map 2 (`0x0F 0x38`)
+// -----------------------------------------------------------------------------
+
+priv fn decode_evex_fma3(mut c: Cursor, pfx: Prefixes, ev: EvexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
+    let dbl = ev.w == 1u8
+    let lo = op & 0x0Fu8
+    let ord = (op - 0x90u8) >> 4
+    let is_scalar = (lo & 1u8) == 1u8 && lo >= 0x09u8
+    let mn = fma3_mnemonic(ord, lo, dbl)
+    if is_scalar {
+        ev_scalar3(mut c, pfx, ev, mn, if dbl { 8u8 } else { 4u8 }, .Rounding, .Any, false)?
+    } else {
+        ev_alu(mut c, pfx, ev, mn, .Any, if dbl { 8u8 } else { 4u8 }, true, .Rounding, .Any, false)?
+    }
+}
+
+priv fn decode_evex_map2(mut c: Cursor, pfx: Prefixes, ev: EvexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
+    let pp = ev.pp
+    let w1 = ev.w == 1u8
+    // `pp = F3 (2)` map 2: `vpmov*` narrowing (0x10..0x35), `vpmovm2*`/`vpmov*2m` (0x28/0x29/0x38/0x39), `vptestnm*` (0x26/0x27), `vpbroadcastm*`, `vcvtneps2bf16`/`vdpbf16ps`.
+    if pp == 2u8 {
+        return match op {
+            0x10u8 | 0x20u8 | 0x30u8 => {
+                req_evex_w0(c.rip, ev)?
+                let mn: x86_ir.Mnemonic = if op == 0x10u8 { .Vpmovuswb } else if op == 0x20u8 { .Vpmovswb } else { .Vpmovwb }
+                ev_widen_narrow(mut c, pfx, ev, mn, 2u8, 1u8, false, .None, true, true, false)?
+            }
+            0x11u8 | 0x21u8 | 0x31u8 => {
+                req_evex_w0(c.rip, ev)?
+                let mn: x86_ir.Mnemonic = if op == 0x11u8 { .Vpmovusdb } else if op == 0x21u8 { .Vpmovsdb } else { .Vpmovdb }
+                ev_widen_narrow(mut c, pfx, ev, mn, 4u8, 1u8, false, .None, true, true, false)?
+            }
+            0x12u8 | 0x22u8 | 0x32u8 => {
+                req_evex_w0(c.rip, ev)?
+                let mn: x86_ir.Mnemonic = if op == 0x12u8 { .Vpmovusqb } else if op == 0x22u8 { .Vpmovsqb } else { .Vpmovqb }
+                ev_widen_narrow(mut c, pfx, ev, mn, 8u8, 1u8, false, .None, true, true, false)?
+            }
+            0x13u8 | 0x23u8 | 0x33u8 => {
+                req_evex_w0(c.rip, ev)?
+                let mn: x86_ir.Mnemonic = if op == 0x13u8 { .Vpmovusdw } else if op == 0x23u8 { .Vpmovsdw } else { .Vpmovdw }
+                ev_widen_narrow(mut c, pfx, ev, mn, 2u8, 2u8, false, .None, true, true, false)?
+            }
+            0x14u8 | 0x24u8 | 0x34u8 => {
+                req_evex_w0(c.rip, ev)?
+                let mn: x86_ir.Mnemonic = if op == 0x14u8 { .Vpmovusqw } else if op == 0x24u8 { .Vpmovsqw } else { .Vpmovqw }
+                ev_widen_narrow(mut c, pfx, ev, mn, 4u8, 2u8, false, .None, true, true, false)?
+            }
+            0x15u8 | 0x25u8 | 0x35u8 => {
+                req_evex_w0(c.rip, ev)?
+                let mn: x86_ir.Mnemonic = if op == 0x15u8 { .Vpmovusqd } else if op == 0x25u8 { .Vpmovsqd } else { .Vpmovqd }
+                ev_widen_narrow(mut c, pfx, ev, mn, 2u8, 4u8, false, .None, true, true, false)?
+            }
+            0x26u8 => ev_cmp_k(mut c, pfx, ev, if w1 { .Vptestnmw } else { .Vptestnmb }, .Any, if w1 { 2u8 } else { 1u8 }, false, .None, true, false)?
+            0x27u8 => ev_cmp_k(mut c, pfx, ev, if w1 { .Vptestnmq } else { .Vptestnmd }, .Any, evex_elem_bytes(ev), true, .None, true, false)?
+            0x28u8 | 0x38u8 | 0x2Au8 | 0x3Au8 => {
+                req_evex_v0(c.rip, ev)?
+                let mn: x86_ir.Mnemonic = match (op, w1) {
+                    (0x28u8, false) => .Vpmovm2b
+                    (0x28u8, true) => .Vpmovm2w
+                    (0x38u8, false) => .Vpmovm2d
+                    (0x38u8, true) => .Vpmovm2q
+                    (0x2Au8, true) => .Vpbroadcastmb2q
+                    (0x3Au8, false) => .Vpbroadcastmw2d
+                    _ => fail evex_fail(c.rip, pfx, ev, op)
+                }
+                let m = decode_evex_modrm(mut c, pfx, ev)?
+                if m.is_mem { fail .InvalidModRm { rip: c.rip } }
+                let ks = req_evex_k(c.rip, m.rm_vec)?
+                let (vl, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, false, .Any, false, .None)?
+                let d = draft_core(mn, vec_bits(vl))
+                apply_evex_flags(c.rip, ev, .None, is_bcast, is_sae, rc, mut d)?
+                set_op2(mut d, x86_ir.Operand.reg(vec_reg(m.reg_vec, vl)), x86_ir.Operand.reg(ks))
+                evex_finish(c, pfx, d)?
+            }
+            0x29u8 | 0x39u8 => {
+                req_evex_v0(c.rip, ev)?
+                let mn: x86_ir.Mnemonic = match (op, w1) {
+                    (0x29u8, false) => .Vpmovb2m
+                    (0x29u8, true) => .Vpmovw2m
+                    (0x39u8, false) => .Vpmovd2m
+                    _ => .Vpmovq2m
+                }
+                let m = decode_evex_modrm(mut c, pfx, ev)?
+                if m.is_mem { fail .InvalidModRm { rip: c.rip } }
+                let kd = req_evex_k(c.rip, m.reg_vec)?
+                let (vl, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, false, .Any, false, .None)?
+                let d = draft_core(mn, vec_bits(vl))
+                apply_evex_flags(c.rip, ev, .None, is_bcast, is_sae, rc, mut d)?
+                set_op2(mut d, x86_ir.Operand.reg(kd), x86_ir.Operand.reg(vec_reg(m.rm_vec, vl)))
+                evex_finish(c, pfx, d)?
+            }
+            0x52u8 => { req_evex_w0(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vdpbf16ps, .Any, 4u8, true, .None, .Any, false)? }
+            0x72u8 => { req_evex_w0(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vcvtneps2bf16, 2u8, 4u8, true, .None, true, false, false)? }
+            _ => fail evex_fail(c.rip, pfx, ev, op)
+        }
+    }
+    if pp == 3u8 {
+        if op == 0x72u8 {
+            req_evex_w0(c.rip, ev)?
+            return ev_alu(mut c, pfx, ev, .Vcvtne2ps2bf16, .Any, 4u8, true, .None, .Any, false)?
+        }
+        if op == 0x68u8 {
+            return ev_cmp_k(mut c, pfx, ev, if w1 { .Vp2intersectq } else { .Vp2intersectd }, .Any, evex_elem_bytes(ev), true, .None, true, false)?
+        }
+        fail evex_fail(c.rip, pfx, ev, op)
+    }
+    if pp != 1u8 {
+        fail evex_fail(c.rip, pfx, ev, op)
+    }
+    // FMA3 (`0x96..=0x9F`, `0xA6..=0xAF`, `0xB6..=0xBF`)
+    if (op >= 0x96u8 && op <= 0x9Fu8) || (op >= 0xA6u8 && op <= 0xAFu8) || (op >= 0xB6u8 && op <= 0xBFu8) {
+        return decode_evex_fma3(mut c, pfx, ev, op)?
+    }
+    match op {
+        0x00u8 => ev_alu(mut c, pfx, ev, .Vpshufb, .Any, 1u8, false, .None, .Any, false)?
+        0x04u8 => ev_alu(mut c, pfx, ev, .Vpmaddubsw, .Any, 1u8, false, .None, .Any, false)?
+        0x0Bu8 => ev_alu(mut c, pfx, ev, .Vpmulhrsw, .Any, 2u8, false, .None, .Any, false)?
+        0x0Cu8 => { req_evex_w0(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vpermilps, .Any, 4u8, true, .None, .Any, false)? }
+        0x0Du8 => { req_evex_w1(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vpermilpd, .Any, 8u8, true, .None, .Any, false)? }
+        0x10u8 | 0x11u8 | 0x12u8 => {
+            req_evex_w1(c.rip, ev)?
+            let mn: x86_ir.Mnemonic = if op == 0x10u8 { .Vpsrlvw } else if op == 0x11u8 { .Vpsravw } else { .Vpsllvw }
+            ev_alu(mut c, pfx, ev, mn, .Any, 2u8, false, .None, .Any, false)?
+        }
+        0x13u8 => { req_evex_w0(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vcvtph2ps, 2u8, 2u8, false, .SaeOnly, false, false, false)? }
+        0x16u8 => ev_alu(mut c, pfx, ev, if w1 { .Vpermpd } else { .Vpermps }, .Only256_512, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x18u8 => { req_evex_w0(c.rip, ev)?; ev_bcast_fixed(mut c, pfx, ev, .Vbroadcastss, .Any, 0u8, 4u8, false)? }
+        0x19u8 => ev_bcast_fixed(mut c, pfx, ev, if w1 { .Vbroadcastsd } else { .Vbroadcastf32x2 }, .Only256_512, 0u8, 8u8, false)?
+        0x1Au8 => ev_bcast_fixed(mut c, pfx, ev, if w1 { .Vbroadcastf64x2 } else { .Vbroadcastf32x4 }, .Only256_512, 0u8, 16u8, true)?
+        0x1Bu8 => ev_bcast_fixed(mut c, pfx, ev, if w1 { .Vbroadcastf64x4 } else { .Vbroadcastf32x8 }, .Only512, 1u8, 32u8, true)?
+        0x1Cu8 => ev_rm2(mut c, pfx, ev, .Vpabsb, .Any, 1u8, false, .None, .Any, false, false, false, 0u8)?
+        0x1Du8 => ev_rm2(mut c, pfx, ev, .Vpabsw, .Any, 2u8, false, .None, .Any, false, false, false, 0u8)?
+        0x1Eu8 => { req_evex_w0(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vpabsd, .Any, 4u8, true, .None, .Any, false, false, false, 0u8)? }
+        0x1Fu8 => { req_evex_w1(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vpabsq, .Any, 8u8, true, .None, .Any, false, false, false, 0u8)? }
+        0x20u8 => ev_widen_narrow(mut c, pfx, ev, .Vpmovsxbw, 2u8, 1u8, false, .None, false, false, false)?
+        0x21u8 => ev_widen_narrow(mut c, pfx, ev, .Vpmovsxbd, 4u8, 1u8, false, .None, false, false, false)?
+        0x22u8 => ev_widen_narrow(mut c, pfx, ev, .Vpmovsxbq, 8u8, 1u8, false, .None, false, false, false)?
+        0x23u8 => ev_widen_narrow(mut c, pfx, ev, .Vpmovsxwd, 2u8, 2u8, false, .None, false, false, false)?
+        0x24u8 => ev_widen_narrow(mut c, pfx, ev, .Vpmovsxwq, 4u8, 2u8, false, .None, false, false, false)?
+        0x25u8 => { req_evex_w0(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vpmovsxdq, 2u8, 4u8, false, .None, false, false, false)? }
+        0x26u8 => ev_cmp_k(mut c, pfx, ev, if w1 { .Vptestmw } else { .Vptestmb }, .Any, if w1 { 2u8 } else { 1u8 }, false, .None, true, false)?
+        0x27u8 => ev_cmp_k(mut c, pfx, ev, if w1 { .Vptestmq } else { .Vptestmd }, .Any, evex_elem_bytes(ev), true, .None, true, false)?
+        0x28u8 => { req_evex_w1(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vpmuldq, .Any, 8u8, true, .None, .Any, false)? }
+        0x29u8 => { req_evex_w1(c.rip, ev)?; ev_cmp_k(mut c, pfx, ev, .Vpcmpeqq, .Any, 8u8, true, .None, true, false)? }
+        0x2Au8 => { req_evex_w0(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vmovntdqa, .Any, 4u8, false, .None, .None, false, true, false, 0u8)? }
+        0x2Bu8 => { req_evex_w0(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vpackusdw, .Any, 4u8, true, .None, .Any, false)? }
+        0x2Cu8 => ev_alu(mut c, pfx, ev, if w1 { .Vscalefpd } else { .Vscalefps }, .Any, evex_elem_bytes(ev), true, .Rounding, .Any, false)?
+        0x2Du8 => ev_scalar3(mut c, pfx, ev, if w1 { .Vscalefsd } else { .Vscalefss }, evex_elem_bytes(ev), .Rounding, .Any, false)?
+        0x30u8 => ev_widen_narrow(mut c, pfx, ev, .Vpmovzxbw, 2u8, 1u8, false, .None, false, false, false)?
+        0x31u8 => ev_widen_narrow(mut c, pfx, ev, .Vpmovzxbd, 4u8, 1u8, false, .None, false, false, false)?
+        0x32u8 => ev_widen_narrow(mut c, pfx, ev, .Vpmovzxbq, 8u8, 1u8, false, .None, false, false, false)?
+        0x33u8 => ev_widen_narrow(mut c, pfx, ev, .Vpmovzxwd, 2u8, 2u8, false, .None, false, false, false)?
+        0x34u8 => ev_widen_narrow(mut c, pfx, ev, .Vpmovzxwq, 4u8, 2u8, false, .None, false, false, false)?
+        0x35u8 => { req_evex_w0(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vpmovzxdq, 2u8, 4u8, false, .None, false, false, false)? }
+        0x36u8 => ev_alu(mut c, pfx, ev, if w1 { .Vpermq } else { .Vpermd }, .Only256_512, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x37u8 => { req_evex_w1(c.rip, ev)?; ev_cmp_k(mut c, pfx, ev, .Vpcmpgtq, .Any, 8u8, true, .None, true, false)? }
+        0x38u8 => ev_alu(mut c, pfx, ev, .Vpminsb, .Any, 1u8, false, .None, .Any, false)?
+        0x39u8 => ev_alu(mut c, pfx, ev, if w1 { .Vpminsq } else { .Vpminsd }, .Any, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x3Au8 => ev_alu(mut c, pfx, ev, .Vpminuw, .Any, 2u8, false, .None, .Any, false)?
+        0x3Bu8 => ev_alu(mut c, pfx, ev, if w1 { .Vpminuq } else { .Vpminud }, .Any, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x3Cu8 => ev_alu(mut c, pfx, ev, .Vpmaxsb, .Any, 1u8, false, .None, .Any, false)?
+        0x3Du8 => ev_alu(mut c, pfx, ev, if w1 { .Vpmaxsq } else { .Vpmaxsd }, .Any, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x3Eu8 => ev_alu(mut c, pfx, ev, .Vpmaxuw, .Any, 2u8, false, .None, .Any, false)?
+        0x3Fu8 => ev_alu(mut c, pfx, ev, if w1 { .Vpmaxuq } else { .Vpmaxud }, .Any, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x40u8 => ev_alu(mut c, pfx, ev, if w1 { .Vpmullq } else { .Vpmulld }, .Any, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x42u8 => ev_rm2(mut c, pfx, ev, if w1 { .Vgetexppd } else { .Vgetexpps }, .Any, evex_elem_bytes(ev), true, .SaeOnly, .Any, false, false, false, 0u8)?
+        0x43u8 => ev_scalar3(mut c, pfx, ev, if w1 { .Vgetexpsd } else { .Vgetexpss }, evex_elem_bytes(ev), .SaeOnly, .Any, false)?
+        0x44u8 => ev_rm2(mut c, pfx, ev, if w1 { .Vplzcntq } else { .Vplzcntd }, .Any, evex_elem_bytes(ev), true, .None, .Any, false, false, false, 0u8)?
+        0x45u8 => ev_alu(mut c, pfx, ev, if w1 { .Vpsrlvq } else { .Vpsrlvd }, .Any, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x46u8 => ev_alu(mut c, pfx, ev, if w1 { .Vpsravq } else { .Vpsravd }, .Any, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x47u8 => ev_alu(mut c, pfx, ev, if w1 { .Vpsllvq } else { .Vpsllvd }, .Any, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x4Cu8 => ev_rm2(mut c, pfx, ev, if w1 { .Vrcp14pd } else { .Vrcp14ps }, .Any, evex_elem_bytes(ev), true, .None, .Any, false, false, false, 0u8)?
+        0x4Du8 => ev_scalar3(mut c, pfx, ev, if w1 { .Vrcp14sd } else { .Vrcp14ss }, evex_elem_bytes(ev), .None, .Any, false)?
+        0x4Eu8 => ev_rm2(mut c, pfx, ev, if w1 { .Vrsqrt14pd } else { .Vrsqrt14ps }, .Any, evex_elem_bytes(ev), true, .None, .Any, false, false, false, 0u8)?
+        0x4Fu8 => ev_scalar3(mut c, pfx, ev, if w1 { .Vrsqrt14sd } else { .Vrsqrt14ss }, evex_elem_bytes(ev), .None, .Any, false)?
+        0x50u8 => { req_evex_w0(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vpdpbusd, .Any, 4u8, true, .None, .Any, false)? }
+        0x51u8 => { req_evex_w0(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vpdpbusds, .Any, 4u8, true, .None, .Any, false)? }
+        0x52u8 => { req_evex_w0(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vpdpwssd, .Any, 4u8, true, .None, .Any, false)? }
+        0x53u8 => { req_evex_w0(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vpdpwssds, .Any, 4u8, true, .None, .Any, false)? }
+        0x54u8 => ev_rm2(mut c, pfx, ev, if w1 { .Vpopcntw } else { .Vpopcntb }, .Any, if w1 { 2u8 } else { 1u8 }, false, .None, .Any, false, false, false, 0u8)?
+        0x55u8 => ev_rm2(mut c, pfx, ev, if w1 { .Vpopcntq } else { .Vpopcntd }, .Any, evex_elem_bytes(ev), true, .None, .Any, false, false, false, 0u8)?
+        0x58u8 => { req_evex_w0(c.rip, ev)?; ev_bcast_fixed(mut c, pfx, ev, .Vpbroadcastd, .Any, 0u8, 4u8, false)? }
+        0x59u8 => ev_bcast_fixed(mut c, pfx, ev, if w1 { .Vpbroadcastq } else { .Vbroadcasti32x2 }, .Any, 0u8, 8u8, false)?
+        0x5Au8 => ev_bcast_fixed(mut c, pfx, ev, if w1 { .Vbroadcasti64x2 } else { .Vbroadcasti32x4 }, .Only256_512, 0u8, 16u8, true)?
+        0x5Bu8 => ev_bcast_fixed(mut c, pfx, ev, if w1 { .Vbroadcasti64x4 } else { .Vbroadcasti32x8 }, .Only512, 1u8, 32u8, true)?
+        0x62u8 => ev_rm2(mut c, pfx, ev, if w1 { .Vpexpandw } else { .Vpexpandb }, .Any, if w1 { 2u8 } else { 1u8 }, false, .None, .Any, false, false, false, if w1 { 2u8 } else { 1u8 })?
+        0x63u8 => ev_rm2(mut c, pfx, ev, if w1 { .Vpcompressw } else { .Vpcompressb }, .Any, if w1 { 2u8 } else { 1u8 }, false, .None, .Any, true, false, false, if w1 { 2u8 } else { 1u8 })?
+        0x64u8 => ev_alu(mut c, pfx, ev, if w1 { .Vpblendmq } else { .Vpblendmd }, .Any, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x65u8 => ev_alu(mut c, pfx, ev, if w1 { .Vblendmpd } else { .Vblendmps }, .Any, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x66u8 => ev_alu(mut c, pfx, ev, if w1 { .Vpblendmw } else { .Vpblendmb }, .Any, if w1 { 2u8 } else { 1u8 }, false, .None, .Any, false)?
+        0x70u8 => { req_evex_w1(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vpshldvw, .Any, 2u8, false, .None, .Any, false)? }
+        0x71u8 => ev_alu(mut c, pfx, ev, if w1 { .Vpshldvq } else { .Vpshldvd }, .Any, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x72u8 => { req_evex_w1(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vpshrdvw, .Any, 2u8, false, .None, .Any, false)? }
+        0x73u8 => ev_alu(mut c, pfx, ev, if w1 { .Vpshrdvq } else { .Vpshrdvd }, .Any, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x75u8 => ev_alu(mut c, pfx, ev, if w1 { .Vpermi2w } else { .Vpermi2b }, .Any, if w1 { 2u8 } else { 1u8 }, false, .None, .Any, false)?
+        0x76u8 => ev_alu(mut c, pfx, ev, if w1 { .Vpermi2q } else { .Vpermi2d }, .Any, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x77u8 => ev_alu(mut c, pfx, ev, if w1 { .Vpermi2pd } else { .Vpermi2ps }, .Any, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x78u8 => { req_evex_w0(c.rip, ev)?; ev_bcast_fixed(mut c, pfx, ev, .Vpbroadcastb, .Any, 0u8, 1u8, false)? }
+        0x79u8 => { req_evex_w0(c.rip, ev)?; ev_bcast_fixed(mut c, pfx, ev, .Vpbroadcastw, .Any, 0u8, 2u8, false)? }
+        0x7Au8 | 0x7Bu8 | 0x7Cu8 => {
+            if op != 0x7Cu8 { req_evex_w0(c.rip, ev)? }
+            req_evex_v0(c.rip, ev)?
+            let m = decode_evex_modrm(mut c, pfx, ev)?
+            if m.is_mem { fail .InvalidModRm { rip: c.rip } }
+            let (vl, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, false, .Any, false, .None)?
+            let mn: x86_ir.Mnemonic = match (op, w1) {
+                (0x7Au8, _) => .Vpbroadcastb
+                (0x7Bu8, _) => .Vpbroadcastw
+                (0x7Cu8, false) => .Vpbroadcastd
+                _ => .Vpbroadcastq
+            }
+            let gbits: u16 = if op == 0x7Cu8 && w1 { 64u16 } else { 32u16 }
+            let src = x86_ir.Operand.reg(gpr_reg(m.rm_gpr, gbits, true))
+            let d = draft_core(mn, vec_bits(vl))
+            apply_evex_flags(c.rip, ev, .Any, is_bcast, is_sae, rc, mut d)?
+            set_op2(mut d, x86_ir.Operand.reg(vec_reg(m.reg_vec, vl)), src)
+            note_read(mut d, src)
+            evex_finish(c, pfx, d)?
+        }
+        0x7Du8 => ev_alu(mut c, pfx, ev, if w1 { .Vpermt2w } else { .Vpermt2b }, .Any, if w1 { 2u8 } else { 1u8 }, false, .None, .Any, false)?
+        0x7Eu8 => ev_alu(mut c, pfx, ev, if w1 { .Vpermt2q } else { .Vpermt2d }, .Any, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x7Fu8 => ev_alu(mut c, pfx, ev, if w1 { .Vpermt2pd } else { .Vpermt2ps }, .Any, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x83u8 => { req_evex_w1(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vpmultishiftqb, .Any, 8u8, true, .None, .Any, false)? }
+        0x88u8 => ev_rm2(mut c, pfx, ev, if w1 { .Vexpandpd } else { .Vexpandps }, .Any, evex_elem_bytes(ev), false, .None, .Any, false, false, false, evex_elem_bytes(ev))?
+        0x89u8 => ev_rm2(mut c, pfx, ev, if w1 { .Vpexpandq } else { .Vpexpandd }, .Any, evex_elem_bytes(ev), false, .None, .Any, false, false, false, evex_elem_bytes(ev))?
+        0x8Au8 => ev_rm2(mut c, pfx, ev, if w1 { .Vcompresspd } else { .Vcompressps }, .Any, evex_elem_bytes(ev), false, .None, .Any, true, false, false, evex_elem_bytes(ev))?
+        0x8Bu8 => ev_rm2(mut c, pfx, ev, if w1 { .Vpcompressq } else { .Vpcompressd }, .Any, evex_elem_bytes(ev), false, .None, .Any, true, false, false, evex_elem_bytes(ev))?
+        0x8Du8 => ev_alu(mut c, pfx, ev, if w1 { .Vpermw } else { .Vpermb }, .Any, if w1 { 2u8 } else { 1u8 }, false, .None, .Any, false)?
+        0x8Fu8 => { req_evex_w0(c.rip, ev)?; ev_cmp_k(mut c, pfx, ev, .Vpshufbitqmb, .Any, 1u8, false, .None, true, false)? }
+        0x14u8 => ev_alu(mut c, pfx, ev, if w1 { .Vprorvq } else { .Vprorvd }, .Any, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x15u8 => ev_alu(mut c, pfx, ev, if w1 { .Vprolvq } else { .Vprolvd }, .Any, evex_elem_bytes(ev), true, .None, .Any, false)?
+        0x90u8 | 0x91u8 | 0x92u8 | 0x93u8 | 0xA0u8 | 0xA1u8 | 0xA2u8 | 0xA3u8 => decode_evex_vsib(mut c, pfx, ev, op)?
+        0xB4u8 => { req_evex_w1(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vpmadd52luq, .Any, 8u8, true, .None, .Any, false)? }
+        0xB5u8 => { req_evex_w1(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vpmadd52huq, .Any, 8u8, true, .None, .Any, false)? }
+        0xC4u8 => ev_rm2(mut c, pfx, ev, if w1 { .Vpconflictq } else { .Vpconflictd }, .Any, evex_elem_bytes(ev), true, .None, .Any, false, false, false, 0u8)?
+        0xCFu8 => { req_evex_w0(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vgf2p8mulb, .Any, 1u8, false, .None, .Any, false)? }
+        0xDCu8 => ev_alu(mut c, pfx, ev, .Vaesenc, .Any, 16u8, false, .None, .None, false)?
+        0xDDu8 => ev_alu(mut c, pfx, ev, .Vaesenclast, .Any, 16u8, false, .None, .None, false)?
+        0xDEu8 => ev_alu(mut c, pfx, ev, .Vaesdec, .Any, 16u8, false, .None, .None, false)?
+        0xDFu8 => ev_alu(mut c, pfx, ev, .Vaesdeclast, .Any, 16u8, false, .None, .None, false)?
+        0xCAu8 => ev_rm2(mut c, pfx, ev, if w1 { .Vrcp28pd } else { .Vrcp28ps }, .Only512, evex_elem_bytes(ev), true, .SaeOnly, .Any, false, false, false, 0u8)?
+        0xCBu8 => ev_scalar3(mut c, pfx, ev, if w1 { .Vrcp28sd } else { .Vrcp28ss }, evex_elem_bytes(ev), .SaeOnly, .Any, false)?
+        0xCCu8 => ev_rm2(mut c, pfx, ev, if w1 { .Vrsqrt28pd } else { .Vrsqrt28ps }, .Only512, evex_elem_bytes(ev), true, .SaeOnly, .Any, false, false, false, 0u8)?
+        0xCDu8 => ev_scalar3(mut c, pfx, ev, if w1 { .Vrsqrt28sd } else { .Vrsqrt28ss }, evex_elem_bytes(ev), .SaeOnly, .Any, false)?
+        0xC8u8 => ev_rm2(mut c, pfx, ev, if w1 { .Vexp2pd } else { .Vexp2ps }, .Only512, evex_elem_bytes(ev), true, .SaeOnly, .Any, false, false, false, 0u8)?
+        _ => fail evex_fail(c.rip, pfx, ev, op)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// EVEX map 3 (`0x0F 0x3A`)
+// -----------------------------------------------------------------------------
+
+priv fn decode_evex_map3(mut c: Cursor, pfx: Prefixes, ev: EvexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
+    if ev.pp != 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
+    let w1 = ev.w == 1u8
+    match op {
+        0x00u8 => { req_evex_w1(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vpermq, .Only256_512, 8u8, true, .None, .Any, false, false, true, 0u8)? }
+        0x01u8 => { req_evex_w1(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vpermpd, .Only256_512, 8u8, true, .None, .Any, false, false, true, 0u8)? }
+        0x03u8 => ev_alu(mut c, pfx, ev, if w1 { .Valignq } else { .Valignd }, .Any, evex_elem_bytes(ev), true, .None, .Any, true)?
+        0x04u8 => { req_evex_w0(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vpermilps, .Any, 4u8, true, .None, .Any, false, false, true, 0u8)? }
+        0x05u8 => { req_evex_w1(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vpermilpd, .Any, 8u8, true, .None, .Any, false, false, true, 0u8)? }
+        0x08u8 => { req_evex_w0(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vrndscaleps, .Any, 4u8, true, .SaeOnly, .Any, false, false, true, 0u8)? }
+        0x09u8 => { req_evex_w1(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vrndscalepd, .Any, 8u8, true, .SaeOnly, .Any, false, false, true, 0u8)? }
+        0x0Au8 => { req_evex_w0(c.rip, ev)?; ev_scalar3(mut c, pfx, ev, .Vrndscaless, 4u8, .SaeOnly, .Any, true)? }
+        0x0Bu8 => { req_evex_w1(c.rip, ev)?; ev_scalar3(mut c, pfx, ev, .Vrndscalesd, 8u8, .SaeOnly, .Any, true)? }
+        0x0Fu8 => ev_alu(mut c, pfx, ev, .Vpalignr, .Any, 1u8, false, .None, .Any, true)?
+        0x14u8 => ev_pextr(mut c, pfx, ev, .Vpextrb, 32u16, 1u8)?
+        0x15u8 => ev_pextr(mut c, pfx, ev, .Vpextrw, 32u16, 2u8)?
+        0x16u8 => ev_pextr(mut c, pfx, ev, if w1 { .Vpextrq } else { .Vpextrd }, if w1 { 64u16 } else { 32u16 }, if w1 { 8u8 } else { 4u8 })?
+        0x17u8 => ev_pextr(mut c, pfx, ev, .Vextractps, 32u16, 4u8)?
+        0x18u8 => ev_ins_ext(mut c, pfx, ev, if w1 { .Vinsertf64x2 } else { .Vinsertf32x4 }, .Only256_512, 0u8, 16u8, false)?
+        0x19u8 => ev_ins_ext(mut c, pfx, ev, if w1 { .Vextractf64x2 } else { .Vextractf32x4 }, .Only256_512, 0u8, 16u8, true)?
+        0x1Au8 => ev_ins_ext(mut c, pfx, ev, if w1 { .Vinsertf64x4 } else { .Vinsertf32x8 }, .Only512, 1u8, 32u8, false)?
+        0x1Bu8 => ev_ins_ext(mut c, pfx, ev, if w1 { .Vextractf64x4 } else { .Vextractf32x8 }, .Only512, 1u8, 32u8, true)?
+        0x1Du8 => { req_evex_w0(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vcvtps2ph, 2u8, 2u8, false, .SaeOnly, true, true, true)? }
+        0x1Eu8 => ev_cmp_k(mut c, pfx, ev, if w1 { .Vpcmpuq } else { .Vpcmpud }, .Any, evex_elem_bytes(ev), true, .None, true, true)?
+        0x1Fu8 => ev_cmp_k(mut c, pfx, ev, if w1 { .Vpcmpq } else { .Vpcmpd }, .Any, evex_elem_bytes(ev), true, .None, true, true)?
+        0x20u8 => ev_pinsr(mut c, pfx, ev, .Vpinsrb, 32u16, 1u8)?
+        0x21u8 => { req_evex_w0(c.rip, ev)?; ev_scalar3(mut c, pfx, ev, .Vinsertps, 4u8, .None, .None, true)? }
+        0x22u8 => ev_pinsr(mut c, pfx, ev, if w1 { .Vpinsrq } else { .Vpinsrd }, if w1 { 64u16 } else { 32u16 }, if w1 { 8u8 } else { 4u8 })?
+        0x23u8 => ev_alu(mut c, pfx, ev, if w1 { .Vshuff64x2 } else { .Vshuff32x4 }, .Only256_512, evex_elem_bytes(ev), true, .None, .Any, true)?
+        0x25u8 => ev_alu(mut c, pfx, ev, if w1 { .Vpternlogq } else { .Vpternlogd }, .Any, evex_elem_bytes(ev), true, .None, .Any, true)?
+        0x26u8 => ev_rm2(mut c, pfx, ev, if w1 { .Vgetmantpd } else { .Vgetmantps }, .Any, evex_elem_bytes(ev), true, .SaeOnly, .Any, false, false, true, 0u8)?
+        0x27u8 => ev_scalar3(mut c, pfx, ev, if w1 { .Vgetmantsd } else { .Vgetmantss }, evex_elem_bytes(ev), .SaeOnly, .Any, true)?
+        0x38u8 => ev_ins_ext(mut c, pfx, ev, if w1 { .Vinserti64x2 } else { .Vinserti32x4 }, .Only256_512, 0u8, 16u8, false)?
+        0x39u8 => ev_ins_ext(mut c, pfx, ev, if w1 { .Vextracti64x2 } else { .Vextracti32x4 }, .Only256_512, 0u8, 16u8, true)?
+        0x3Au8 => ev_ins_ext(mut c, pfx, ev, if w1 { .Vinserti64x4 } else { .Vinserti32x8 }, .Only512, 1u8, 32u8, false)?
+        0x3Bu8 => ev_ins_ext(mut c, pfx, ev, if w1 { .Vextracti64x4 } else { .Vextracti32x8 }, .Only512, 1u8, 32u8, true)?
+        0x3Eu8 => ev_cmp_k(mut c, pfx, ev, if w1 { .Vpcmpuw } else { .Vpcmpub }, .Any, if w1 { 2u8 } else { 1u8 }, false, .None, true, true)?
+        0x3Fu8 => ev_cmp_k(mut c, pfx, ev, if w1 { .Vpcmpw } else { .Vpcmpb }, .Any, if w1 { 2u8 } else { 1u8 }, false, .None, true, true)?
+        0x42u8 => { req_evex_w0(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vdbpsadbw, .Any, 1u8, false, .None, .Any, true)? }
+        0x43u8 => ev_alu(mut c, pfx, ev, if w1 { .Vshufi64x2 } else { .Vshufi32x4 }, .Only256_512, evex_elem_bytes(ev), true, .None, .Any, true)?
+        0x44u8 => ev_alu(mut c, pfx, ev, .Vpclmulqdq, .Any, 16u8, false, .None, .None, true)?
+        0x50u8 => ev_alu(mut c, pfx, ev, if w1 { .Vrangepd } else { .Vrangeps }, .Any, evex_elem_bytes(ev), true, .SaeOnly, .Any, true)?
+        0x51u8 => ev_scalar3(mut c, pfx, ev, if w1 { .Vrangesd } else { .Vrangess }, evex_elem_bytes(ev), .SaeOnly, .Any, true)?
+        0x54u8 => ev_alu(mut c, pfx, ev, if w1 { .Vfixupimmpd } else { .Vfixupimmps }, .Any, evex_elem_bytes(ev), true, .SaeOnly, .Any, true)?
+        0x55u8 => ev_scalar3(mut c, pfx, ev, if w1 { .Vfixupimmsd } else { .Vfixupimmss }, evex_elem_bytes(ev), .SaeOnly, .Any, true)?
+        0x56u8 => ev_rm2(mut c, pfx, ev, if w1 { .Vreducepd } else { .Vreduceps }, .Any, evex_elem_bytes(ev), true, .SaeOnly, .Any, false, false, true, 0u8)?
+        0x57u8 => ev_scalar3(mut c, pfx, ev, if w1 { .Vreducesd } else { .Vreducess }, evex_elem_bytes(ev), .SaeOnly, .Any, true)?
+        0x66u8 => ev_cmp_k(mut c, pfx, ev, if w1 { .Vfpclasspd } else { .Vfpclassps }, .Any, evex_elem_bytes(ev), true, .None, false, true)?
+        0x67u8 => ev_cmp_k(mut c, pfx, ev, if w1 { .Vfpclasssd } else { .Vfpclassss }, .ScalarLig, evex_elem_bytes(ev), false, .None, false, true)?
+        0x70u8 => { req_evex_w1(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vpshldw, .Any, 2u8, false, .None, .Any, true)? }
+        0x71u8 => ev_alu(mut c, pfx, ev, if w1 { .Vpshldq } else { .Vpshldd }, .Any, evex_elem_bytes(ev), true, .None, .Any, true)?
+        0x72u8 => { req_evex_w1(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vpshrdw, .Any, 2u8, false, .None, .Any, true)? }
+        0x73u8 => ev_alu(mut c, pfx, ev, if w1 { .Vpshrdq } else { .Vpshrdd }, .Any, evex_elem_bytes(ev), true, .None, .Any, true)?
+        0xCEu8 => { req_evex_w1(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vgf2p8affineqb, .Any, 8u8, true, .None, .Any, true)? }
+        0xCFu8 => { req_evex_w1(c.rip, ev)?; ev_alu(mut c, pfx, ev, .Vgf2p8affineinvqb, .Any, 8u8, true, .None, .Any, true)? }
+        _ => fail evex_fail(c.rip, pfx, ev, op)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// EVEX maps 5 & 6 (AVX-512 FP16 core subset)
+// -----------------------------------------------------------------------------
+
+priv fn decode_evex_map5(mut c: Cursor, pfx: Prefixes, ev: EvexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
+    let pp = ev.pp
+    if pp == 0u8 {
+        req_evex_w0(c.rip, ev)?
+        match op {
+            0x51u8 => ev_rm2(mut c, pfx, ev, .Vsqrtph, .Any, 2u8, true, .Rounding, .Any, false, false, false, 0u8)?
+            0x58u8 => ev_alu(mut c, pfx, ev, .Vaddph, .Any, 2u8, true, .Rounding, .Any, false)?
+            0x59u8 => ev_alu(mut c, pfx, ev, .Vmulph, .Any, 2u8, true, .Rounding, .Any, false)?
+            0x5Cu8 => ev_alu(mut c, pfx, ev, .Vsubph, .Any, 2u8, true, .Rounding, .Any, false)?
+            0x5Du8 => ev_alu(mut c, pfx, ev, .Vminph, .Any, 2u8, true, .SaeOnly, .Any, false)?
+            0x5Eu8 => ev_alu(mut c, pfx, ev, .Vdivph, .Any, 2u8, true, .Rounding, .Any, false)?
+            0x5Fu8 => ev_alu(mut c, pfx, ev, .Vmaxph, .Any, 2u8, true, .SaeOnly, .Any, false)?
+            0x5Au8 => ev_widen_narrow(mut c, pfx, ev, .Vcvtph2pd, 4u8, 2u8, true, .SaeOnly, false, false, false)?
+            0xC2u8 => ev_cmp_k(mut c, pfx, ev, .Vcmpph, .Any, 2u8, true, .SaeOnly, true, true)?
+            _ => fail evex_fail(c.rip, pfx, ev, op)
+        }
+    } else if pp == 2u8 {
+        req_evex_w0(c.rip, ev)?
+        match op {
+            0x10u8 => ev_scalar3(mut c, pfx, ev, .Vmovsh, 2u8, .None, .Any, false)?
+            0x51u8 => ev_scalar3(mut c, pfx, ev, .Vsqrtsh, 2u8, .Rounding, .Any, false)?
+            0x58u8 => ev_scalar3(mut c, pfx, ev, .Vaddsh, 2u8, .Rounding, .Any, false)?
+            0x59u8 => ev_scalar3(mut c, pfx, ev, .Vmulsh, 2u8, .Rounding, .Any, false)?
+            0x5Cu8 => ev_scalar3(mut c, pfx, ev, .Vsubsh, 2u8, .Rounding, .Any, false)?
+            0x5Du8 => ev_scalar3(mut c, pfx, ev, .Vminsh, 2u8, .SaeOnly, .Any, false)?
+            0x5Eu8 => ev_scalar3(mut c, pfx, ev, .Vdivsh, 2u8, .Rounding, .Any, false)?
+            0x5Fu8 => ev_scalar3(mut c, pfx, ev, .Vmaxsh, 2u8, .SaeOnly, .Any, false)?
+            0xC2u8 => ev_cmp_k(mut c, pfx, ev, .Vcmpsh, .ScalarLig, 2u8, false, .SaeOnly, true, true)?
+            _ => fail evex_fail(c.rip, pfx, ev, op)
+        }
+    } else if pp == 1u8 {
+        match op {
+            0x1Du8 => { req_evex_w0(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vcvtps2phx, 2u8, 4u8, true, .Rounding, true, false, false)? }
+            0x5Au8 => { req_evex_w1(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vcvtpd2ph, 4u8, 8u8, true, .Rounding, true, false, false)? }
+            0x6Eu8 => {
+                req_evex_w0(c.rip, ev)?
+                req_evex_v0(c.rip, ev)?
+                let m = decode_evex_modrm(mut c, pfx, ev)?
+                let (_, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .Only128, false, .None)?
+                scale_evex_disp8(mut m, 2u8)
+                let d = draft_core(.Vmovw, 16u16)
+                apply_evex_flags(c.rip, ev, .None, is_bcast, is_sae, rc, mut d)?
+                let src = evex_rm_gpr(m, 32u16, 2u8)
+                set_op2(mut d, x86_ir.Operand.reg(xmm_reg(m.reg_vec)), src)
+                note_read(mut d, src)
+                evex_finish(c, pfx, d)?
+            }
+            _ => fail evex_fail(c.rip, pfx, ev, op)
+        }
+    } else {
+        fail evex_fail(c.rip, pfx, ev, op)
+    }
+}
+
+priv fn decode_evex_map6(mut c: Cursor, pfx: Prefixes, ev: EvexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
+    req_evex_w0(c.rip, ev)?
+    if ev.pp == 1u8 {
+        match op {
+            0x13u8 => ev_widen_narrow(mut c, pfx, ev, .Vcvtph2psx, 2u8, 2u8, true, .SaeOnly, false, false, false)?
+            0x98u8 => ev_alu(mut c, pfx, ev, .Vfmadd132ph, .Any, 2u8, true, .Rounding, .Any, false)?
+            0xA8u8 => ev_alu(mut c, pfx, ev, .Vfmadd213ph, .Any, 2u8, true, .Rounding, .Any, false)?
+            0xB8u8 => ev_alu(mut c, pfx, ev, .Vfmadd231ph, .Any, 2u8, true, .Rounding, .Any, false)?
+            _ => fail evex_fail(c.rip, pfx, ev, op)
+        }
+    } else {
+        fail evex_fail(c.rip, pfx, ev, op)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// VEX-encoded opmask (`k0..k7`) instructions
+// -----------------------------------------------------------------------------
+
+priv fn req_vex_k(rip: u64, idx: u8) -> x86_ir.Reg fails { DecodeError } {
+    if idx >= 8u8 {
+        fail .InvalidModRm { rip }
+    }
+    k_reg(idx)
+}
+
+priv fn kmask_width(v: VexInfo) -> u8 {
+    match (v.vex_pp, v.vex_w) {
+        (0u8, 0u8) => 16u8
+        (1u8, 0u8) => 8u8
+        (1u8, 1u8) => 32u8
+        (0u8, 1u8) => 64u8
+        _ => 0u8
+    }
+}
+
+/// Decode VEX map 1 (`0x0F`) opmask instructions (`0x41/42/44/45/46/47/4A/4B`, `0x90..=0x93`, `0x98/99`).
+priv fn decode_vex_kmask_map1(mut c: Cursor, pfx: Prefixes, v: VexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
+    match op {
+        0x41u8 | 0x42u8 | 0x45u8 | 0x46u8 | 0x47u8 | 0x4Au8 => {
+            req_l1(c.rip, v)?
+            let wbits = kmask_width(v)
+            if wbits == 0u8 { fail vex_fail(c.rip, pfx, v, op) }
+            let mn: x86_ir.Mnemonic = match (op, wbits) {
+                (0x41u8, 8u8) => .Kandb
+                (0x41u8, 16u8) => .Kandw
+                (0x41u8, 32u8) => .Kandd
+                (0x41u8, _) => .Kandq
+                (0x42u8, 8u8) => .Kandnb
+                (0x42u8, 16u8) => .Kandnw
+                (0x42u8, 32u8) => .Kandnd
+                (0x42u8, _) => .Kandnq
+                (0x45u8, 8u8) => .Korb
+                (0x45u8, 16u8) => .Korw
+                (0x45u8, 32u8) => .Kord
+                (0x45u8, _) => .Korq
+                (0x46u8, 8u8) => .Kxnorb
+                (0x46u8, 16u8) => .Kxnorw
+                (0x46u8, 32u8) => .Kxnord
+                (0x46u8, _) => .Kxnorq
+                (0x47u8, 8u8) => .Kxorb
+                (0x47u8, 16u8) => .Kxorw
+                (0x47u8, 32u8) => .Kxord
+                (0x47u8, _) => .Kxorq
+                (0x4Au8, 8u8) => .Kaddb
+                (0x4Au8, 16u8) => .Kaddw
+                (0x4Au8, 32u8) => .Kaddd
+                _ => .Kaddq
+            }
+            let m = decode_modrm(mut c, pfx)?
+            if m.is_mem { fail .InvalidModRm { rip: c.rip } }
+            let kd = req_vex_k(c.rip, m.reg)?
+            let k1 = req_vex_k(c.rip, v.vex_vvvv)?
+            let k2 = req_vex_k(c.rip, m.rm)?
+            let d = draft_core(mn, wbits.to_u16())
+            set_op3(mut d, x86_ir.Operand.reg(kd), x86_ir.Operand.reg(k1), x86_ir.Operand.reg(k2))
+            finish(c, pfx, v, d)?
+        }
+        0x4Bu8 => {
+            req_l1(c.rip, v)?
+            let (mn, obits): (x86_ir.Mnemonic, u16) = match (v.vex_pp, v.vex_w) {
+                (1u8, 0u8) => (.Kunpckbw, 16u16)
+                (0u8, 0u8) => (.Kunpckwd, 32u16)
+                (0u8, 1u8) => (.Kunpckdq, 64u16)
+                _ => fail vex_fail(c.rip, pfx, v, op)
+            }
+            let m = decode_modrm(mut c, pfx)?
+            if m.is_mem { fail .InvalidModRm { rip: c.rip } }
+            let kd = req_vex_k(c.rip, m.reg)?
+            let k1 = req_vex_k(c.rip, v.vex_vvvv)?
+            let k2 = req_vex_k(c.rip, m.rm)?
+            let d = draft_core(mn, obits)
+            set_op3(mut d, x86_ir.Operand.reg(kd), x86_ir.Operand.reg(k1), x86_ir.Operand.reg(k2))
+            finish(c, pfx, v, d)?
+        }
+        0x44u8 | 0x98u8 | 0x99u8 => {
+            req_l0(c.rip, v)?
+            req_v0(c.rip, v)?
+            let wbits = kmask_width(v)
+            if wbits == 0u8 { fail vex_fail(c.rip, pfx, v, op) }
+            let mn: x86_ir.Mnemonic = match (op, wbits) {
+                (0x44u8, 8u8) => .Knotb
+                (0x44u8, 16u8) => .Knotw
+                (0x44u8, 32u8) => .Knotd
+                (0x44u8, _) => .Knotq
+                (0x98u8, 8u8) => .Kortestb
+                (0x98u8, 16u8) => .Kortestw
+                (0x98u8, 32u8) => .Kortestd
+                (0x98u8, _) => .Kortestq
+                (0x99u8, 8u8) => .Ktestb
+                (0x99u8, 16u8) => .Ktestw
+                (0x99u8, 32u8) => .Ktestd
+                _ => .Ktestq
+            }
+            let m = decode_modrm(mut c, pfx)?
+            if m.is_mem { fail .InvalidModRm { rip: c.rip } }
+            let k0 = req_vex_k(c.rip, m.reg)?
+            let k1 = req_vex_k(c.rip, m.rm)?
+            let d = draft_core(mn, wbits.to_u16())
+            set_op2(mut d, x86_ir.Operand.reg(k0), x86_ir.Operand.reg(k1))
+            if op != 0x44u8 { d.flag_write = FM_OSZAPC }
+            finish(c, pfx, v, d)?
+        }
+        0x90u8 | 0x91u8 => {
+            req_l0(c.rip, v)?
+            req_v0(c.rip, v)?
+            let wbits = kmask_width(v)
+            if wbits == 0u8 { fail vex_fail(c.rip, pfx, v, op) }
+            let mn: x86_ir.Mnemonic = match wbits {
+                8u8 => .Kmovb
+                16u8 => .Kmovw
+                32u8 => .Kmovd
+                _ => .Kmovq
+            }
+            let mbytes = wbits >> 3
+            let m = decode_modrm(mut c, pfx)?
+            let kr = req_vex_k(c.rip, m.reg)?
+            let d = draft_core(mn, wbits.to_u16())
+            if op == 0x91u8 {
+                let mem = rm_mem_only(c.rip, m, mbytes)?
+                set_op2(mut d, mem, x86_ir.Operand.reg(kr))
+                note_read(mut d, mem)
+            } else if m.is_mem {
+                let mem = rm_mem_only(c.rip, m, mbytes)?
+                set_op2(mut d, x86_ir.Operand.reg(kr), mem)
+                note_read(mut d, mem)
+            } else {
+                let ks = req_vex_k(c.rip, m.rm)?
+                set_op2(mut d, x86_ir.Operand.reg(kr), x86_ir.Operand.reg(ks))
+            }
+            finish(c, pfx, v, d)?
+        }
+        _ => {
+            // `0x92` (`kmov* k, r32/64`) and `0x93` (`kmov* r32/64, k`)
+            req_l0(c.rip, v)?
+            req_v0(c.rip, v)?
+            let (mn, gbits): (x86_ir.Mnemonic, u16) = match (v.vex_pp, v.vex_w) {
+                (1u8, 0u8) => (.Kmovb, 32u16)
+                (0u8, 0u8) => (.Kmovw, 32u16)
+                (3u8, 0u8) => (.Kmovd, 32u16)
+                (3u8, 1u8) => (.Kmovq, 64u16)
+                _ => fail vex_fail(c.rip, pfx, v, op)
+            }
+            let m = decode_modrm(mut c, pfx)?
+            if m.is_mem { fail .InvalidModRm { rip: c.rip } }
+            let d = draft_core(mn, gbits)
+            if op == 0x92u8 {
+                let kd = req_vex_k(c.rip, m.reg)?
+                let src = x86_ir.Operand.reg(gpr_reg(m.rm, gbits, true))
+                set_op2(mut d, x86_ir.Operand.reg(kd), src)
+                note_read(mut d, src)
+            } else {
+                let ks = req_vex_k(c.rip, m.rm)?
+                let dst = x86_ir.Operand.reg(gpr_reg(m.reg, gbits, true))
+                set_op2(mut d, dst, x86_ir.Operand.reg(ks))
+                note_write(mut d, dst)
+            }
+            finish(c, pfx, v, d)?
+        }
+    }
+}
+
+/// Decode VEX map 3 (`0x0F 0x3A`, `pp=1`) `kshift{l,r}{b,w,d,q}` (`0x30..=0x33`).
+priv fn decode_vex_kmask_map3(mut c: Cursor, pfx: Prefixes, v: VexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
+    req_l0(c.rip, v)?
+    req_v0(c.rip, v)?
+    let w1 = v.vex_w == 1u8
+    let (mn, obits): (x86_ir.Mnemonic, u16) = match (op, w1) {
+        (0x30u8, false) => (.Kshiftrb, 8u16)
+        (0x30u8, true) => (.Kshiftrw, 16u16)
+        (0x31u8, false) => (.Kshiftrd, 32u16)
+        (0x31u8, true) => (.Kshiftrq, 64u16)
+        (0x32u8, false) => (.Kshiftlb, 8u16)
+        (0x32u8, true) => (.Kshiftlw, 16u16)
+        (0x33u8, false) => (.Kshiftld, 32u16)
+        _ => (.Kshiftlq, 64u16)
+    }
+    let m = decode_modrm(mut c, pfx)?
+    if m.is_mem { fail .InvalidModRm { rip: c.rip } }
+    let kd = req_vex_k(c.rip, m.reg)?
+    let ks = req_vex_k(c.rip, m.rm)?
+    let imm = x86_ir.Operand.imm(cur_u8(mut c)?.to_u64(), 8u16)
+    let d = draft_core(mn, obits)
+    set_op3(mut d, x86_ir.Operand.reg(kd), x86_ir.Operand.reg(ks), imm)
+    finish(c, pfx, v, d)?
+}
+
+// -----------------------------------------------------------------------------
+// AMD XOP (`0x8F`) decoder (`vprot{b,w,d,q}`)
+// -----------------------------------------------------------------------------
+
+/// Decode AMD XOP (`0x8F b1 b2`, where `b1[4:0] >= 8`).
+priv fn decode_xop(mut c: Cursor, mut pfx: Prefixes, saw_rex: bool) -> ExtDecoded fails { DecodeError } {
+    if pfx.has_lock {
+        fail .InvalidEvex { rip: c.rip, reason: .LockBeforeEvex }
+    }
+    if saw_rex {
+        fail .InvalidEvex { rip: c.rip, reason: .RexBeforeEvex }
+    }
+    if pfx.has_66 || pfx.rep_prefix != 0u8 {
+        fail .InvalidEvex { rip: c.rip, reason: .MandatoryPrefixBeforeEvex }
+    }
+    c.pos += 1 // consume 0x8F
+    let b1 = cur_u8(mut c)?
+    let b2 = cur_u8(mut c)?
+    let map = b1 & 0x1Fu8
+    let w = (b2 >> 7) & 0x01u8
+    let vvvv = ((b2 >> 3) ^ 0x0Fu8) & 0x0Fu8
+    let l = (b2 >> 2) & 0x01u8
+    let pp = b2 & 0x03u8
+    pfx.rex_r = if (b1 & 0x80u8) == 0u8 { 8u8 } else { 0u8 }
+    pfx.rex_x = if (b1 & 0x40u8) == 0u8 { 8u8 } else { 0u8 }
+    pfx.rex_b = if (b1 & 0x20u8) == 0u8 { 8u8 } else { 0u8 }
+    pfx.rex_w = w != 0u8
+    pfx.mand_prefix = pp_to_mand(pp)
+    pfx.prefix_len = c.pos.to_u8()
+    let op = cur_u8(mut c)?
+    if pp != 0u8 {
+        fail fail_unsup(c.rip, pfx, map, op, false)
+    }
+    if map == 8u8 && op >= 0xC0u8 && op <= 0xC3u8 {
+        if l != 0u8 { fail .InvalidEvex { rip: c.rip, reason: .InvalidVectorLength } }
+        if w != 0u8 { fail .InvalidEvex { rip: c.rip, reason: .InvalidW } }
+        if vvvv != 0u8 { fail .InvalidEvex { rip: c.rip, reason: .InvalidVvvv } }
+        let mn: x86_ir.Mnemonic = match op {
+            0xC0u8 => .Vprotb
+            0xC1u8 => .Vprotw
+            0xC2u8 => .Vprotd
+            _ => .Vprotq
+        }
+        let m = decode_modrm(mut c, pfx)?
+        let imm = x86_ir.Operand.imm(cur_u8(mut c)?.to_u64(), 8u16)
+        let rm = rm_vec(m, 0u8, 16u8)
+        let d = draft_core(mn, 128u16)
+        d.extra_flags |= x86_ir.InsnFlags.XOP
+        set_op3(mut d, x86_ir.Operand.reg(xmm_reg(m.reg)), rm, imm)
+        note_read(mut d, rm)
+        return finish(c, pfx, VexInfo.none(), d)?
+    }
+    if map == 9u8 && op >= 0x90u8 && op <= 0x93u8 {
+        if l != 0u8 { fail .InvalidEvex { rip: c.rip, reason: .InvalidVectorLength } }
+        let mn: x86_ir.Mnemonic = match op {
+            0x90u8 => .Vprotb
+            0x91u8 => .Vprotw
+            0x92u8 => .Vprotd
+            _ => .Vprotq
+        }
+        let m = decode_modrm(mut c, pfx)?
+        let rm = rm_vec(m, 0u8, 16u8)
+        let rv = x86_ir.Operand.reg(xmm_reg(vvvv))
+        let d = draft_core(mn, 128u16)
+        d.extra_flags |= x86_ir.InsnFlags.XOP
+        if w == 1u8 {
+            set_op3(mut d, x86_ir.Operand.reg(xmm_reg(m.reg)), rv, rm)
+        } else {
+            set_op3(mut d, x86_ir.Operand.reg(xmm_reg(m.reg)), rm, rv)
+        }
+        note_read(mut d, rm)
+        return finish(c, pfx, VexInfo.none(), d)?
+    }
+    fail fail_unsup(c.rip, pfx, map, op, false)
+}

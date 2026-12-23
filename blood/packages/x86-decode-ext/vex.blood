@@ -223,6 +223,10 @@ priv fn decode_vex(mut c: Cursor, pfx: Prefixes, v: VexInfo) -> ExtDecoded fails
 // -----------------------------------------------------------------------------
 
 priv fn decode_vex_map1(mut c: Cursor, pfx: Prefixes, v: VexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
+    if op == 0x41u8 || op == 0x42u8 || (op >= 0x44u8 && op <= 0x47u8) || op == 0x4Au8 || op == 0x4Bu8
+        || (op >= 0x90u8 && op <= 0x93u8) || op == 0x98u8 || op == 0x99u8 {
+        return decode_vex_kmask_map1(mut c, pfx, v, op)?
+    }
     let pp = v.vex_pp
     let l = v.vex_l
     match op {
@@ -768,12 +772,8 @@ priv fn decode_vex_bmi(mut c: Cursor, pfx: Prefixes, v: VexInfo, op: u8) -> ExtD
     }
 }
 
-priv fn decode_vex_fma3(mut c: Cursor, pfx: Prefixes, v: VexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
-    let dbl = v.vex_w == 1u8
-    let lo = op & 0x0Fu8
-    let ord = (op - 0x90u8) >> 4
-    let is_scalar = (lo & 1u8) == 1u8 && lo >= 0x09u8
-    let mn: x86_ir.Mnemonic = match (ord, lo, dbl) {
+priv fn fma3_mnemonic(ord: u8, lo: u8, dbl: bool) -> x86_ir.Mnemonic {
+    match (ord, lo, dbl) {
         (0u8, 6u8, false) => .Vfmaddsub132ps
         (0u8, 6u8, true) => .Vfmaddsub132pd
         (0u8, 7u8, false) => .Vfmsubadd132ps
@@ -835,6 +835,14 @@ priv fn decode_vex_fma3(mut c: Cursor, pfx: Prefixes, v: VexInfo, op: u8) -> Ext
         (2u8, 15u8, false) => .Vfnmsub231ss
         _ => .Vfnmsub231sd
     }
+}
+
+priv fn decode_vex_fma3(mut c: Cursor, pfx: Prefixes, v: VexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
+    let dbl = v.vex_w == 1u8
+    let lo = op & 0x0Fu8
+    let ord = (op - 0x90u8) >> 4
+    let is_scalar = (lo & 1u8) == 1u8 && lo >= 0x09u8
+    let mn = fma3_mnemonic(ord, lo, dbl)
     if is_scalar {
         v_rvrm(mut c, pfx, v, mn, 0u8, 0u8, if dbl { 64u16 } else { 32u16 }, if dbl { 8u8 } else { 4u8 })?
     } else {
@@ -1099,6 +1107,7 @@ priv fn decode_vex_map3(mut c: Cursor, pfx: Prefixes, v: VexInfo, op: u8) -> Ext
         } else {
             v_pinsr(mut c, pfx, v, .Vpinsrd, 32u16, 4u8)?
         }
+        0x30u8 | 0x31u8 | 0x32u8 | 0x33u8 => decode_vex_kmask_map3(mut c, pfx, v, op)?
         0x38u8 => { req_w0(c.rip, v)?; req_l1(c.rip, v)?; v_rvrm_i8(mut c, pfx, v, .Vinserti128, 1u8, 0u8, 256u16, 16u8)? }
         0x39u8 => { req_w0(c.rip, v)?; req_l1(c.rip, v)?; v_rm2_i8(mut c, pfx, v, .Vextracti128, 1u8, 0u8, 16u8, true, 0u16, 0u16, 0u8)? }
         0x40u8 => v_rvrm_i8(mut c, pfx, v, .Vdpps, l, l, vec_bits(l), vec_bytes(l))?

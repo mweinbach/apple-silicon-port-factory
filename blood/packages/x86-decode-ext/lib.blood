@@ -86,6 +86,7 @@ pub enum DecodeError {
     InvalidModRm { rip: u64 }
     InvalidLock { rip: u64 }
     InvalidVex { rip: u64, reason: VexError }
+    InvalidEvex { rip: u64, reason: EvexError }
 }
 
 /// Decoded legacy and `REX` prefix state (with `rex_r`/`rex_x`/`rex_b` normalized to `0` or `8`).
@@ -171,6 +172,7 @@ pub struct ExtDecoded {
     pub rip_relative: bool
     pub prefixes: Prefixes
     pub vex: VexInfo
+    pub rounding_control: u8 = x86_ir.ROUNDING_NONE
 }
 
 /// Read operand `index`, returning `Operand.none()` when out of range.
@@ -213,7 +215,7 @@ pub fn ExtDecoded.to_ir(ins: ExtDecoded) -> Result<x86_ir.DecodedInsn, DecodeErr
         gpr_write_mask: ins.reg_write
         flag_read_mask: ins.flag_read
         flag_write_mask: ins.flag_write
-        rounding_control: x86_ir.ROUNDING_NONE
+        rounding_control: ins.rounding_control
     }
     .Ok(move out)
 }
@@ -312,6 +314,7 @@ priv fn delegate_mini(bytes: [u8], rip: u64, pfx: Prefixes) -> ExtDecoded fails 
         rip_relative: rip_rel
         prefixes: pfx
         vex: VexInfo.none()
+        rounding_control: ins.rounding_control
     }
 }
 
@@ -320,9 +323,20 @@ priv fn decode_inner(bytes: [u8], rip: u64) -> ExtDecoded fails { DecodeError } 
         fail .Empty
     }
     let cur = cur_new(bytes, rip)
-    let (pfx, vex) = read_prefixes_and_vex(mut cur)?
-    if vex.is_vex {
+    let (pfx, saw_rex) = scan_legacy_prefixes(mut cur)?
+    cur_need(cur, 1)?
+    let lead = cur.data[cur.pos]
+    if lead == 0xC4u8 || lead == 0xC5u8 {
+        let vex = parse_vex_prefix(mut cur, mut pfx, saw_rex, lead)?
         return decode_vex(mut cur, pfx, vex)?
+    }
+    if lead == 0x62u8 {
+        return decode_evex(mut cur, mut pfx, saw_rex)?
+    }
+    if lead == 0x8Fu8 && cur.pos + 1 < MAX_INSN_LEN && cur.pos + 1 < cur.data.len() {
+        if (cur.data[cur.pos + 1] & 0x1Fu8) >= 8u8 {
+            return decode_xop(mut cur, mut pfx, saw_rex)?
+        }
     }
     let op = cur_u8(mut cur)?
     if op == 0x9Bu8 {
@@ -467,13 +481,7 @@ priv fn pp_to_mand(pp: u8) -> u8 {
     }
 }
 
-priv fn read_prefixes_and_vex(mut c: Cursor) -> (Prefixes, VexInfo) fails { DecodeError } {
-    let (p, saw_rex) = scan_legacy_prefixes(mut c)?
-    cur_need(c, 1)?
-    let lead = c.data[c.pos]
-    if lead != 0xC4u8 && lead != 0xC5u8 {
-        return (p, VexInfo.none())
-    }
+priv fn parse_vex_prefix(mut c: Cursor, mut p: Prefixes, saw_rex: bool, lead: u8) -> VexInfo fails { DecodeError } {
     if p.has_lock {
         fail .InvalidVex { rip: c.rip, reason: .LockBeforeVex }
     }
@@ -526,7 +534,7 @@ priv fn read_prefixes_and_vex(mut c: Cursor) -> (Prefixes, VexInfo) fails { Deco
             vex_mmmmm: mmmmm
         }
     }
-    (p, vex)
+    vex
 }
 
 // -----------------------------------------------------------------------------
@@ -579,16 +587,20 @@ priv fn ymm_reg(idx: u8) -> x86_ir.Reg {
     x86_ir.Reg.ymm(idx) ?? .None
 }
 
+priv fn zmm_reg(idx: u8) -> x86_ir.Reg {
+    x86_ir.Reg.zmm(idx) ?? .None
+}
+
 priv fn vec_reg(idx: u8, l: u8) -> x86_ir.Reg {
-    if l == 1u8 { ymm_reg(idx) } else { xmm_reg(idx) }
+    if l == 2u8 { zmm_reg(idx) } else if l == 1u8 { ymm_reg(idx) } else { xmm_reg(idx) }
 }
 
 priv fn vec_bits(l: u8) -> u16 {
-    if l == 1u8 { 256u16 } else { 128u16 }
+    if l == 2u8 { 512u16 } else if l == 1u8 { 256u16 } else { 128u16 }
 }
 
 priv fn vec_bytes(l: u8) -> u8 {
-    if l == 1u8 { 32u8 } else { 16u8 }
+    if l == 2u8 { 64u8 } else if l == 1u8 { 32u8 } else { 16u8 }
 }
 
 priv fn st_reg(idx: u8) -> x86_ir.Reg {
@@ -786,6 +798,7 @@ priv struct Draft {
     gpr_write: u16
     flag_read: u8
     flag_write: u8
+    rounding_control: u8
     lock_ok: bool
 }
 
@@ -805,6 +818,7 @@ priv fn draft_core(mn: x86_ir.Mnemonic, op_size_bits: u16) -> Draft {
         gpr_write: 0u16
         flag_read: 0u8
         flag_write: 0u8
+        rounding_control: x86_ir.ROUNDING_NONE
         lock_ok: false
     }
 }
@@ -924,6 +938,7 @@ priv fn finish(c: Cursor, pfx: Prefixes, vex: VexInfo, d: Draft) -> ExtDecoded f
         rip_relative: rip_rel
         prefixes: pfx
         vex
+        rounding_control: d.rounding_control
     }
 }
 

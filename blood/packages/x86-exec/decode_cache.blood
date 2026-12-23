@@ -301,9 +301,28 @@ priv fn vex_error_tag(reason: x86_decode_ext.VexError) -> u8 {
     }
 }
 
+priv fn evex_error_tag(reason: x86_decode_ext.EvexError) -> u8 {
+    match reason {
+        .RexBeforeEvex => 17u8
+        .MandatoryPrefixBeforeEvex => 18u8
+        .LockBeforeEvex => 19u8
+        .InvalidMap => 20u8
+        .InvalidFixedBits => 21u8
+        .InvalidVvvv => 22u8
+        .InvalidVectorLength => 23u8
+        .InvalidW => 24u8
+        .InvalidBroadcast => 25u8
+        .ZeroingWithoutMask => 26u8
+        .ZeroingNotAllowed => 27u8
+        .MaskNotAllowed => 28u8
+        .MaskRequired => 29u8
+        .InvalidOpmaskReg => 30u8
+    }
+}
+
 priv fn find_vex_lead(bytes: [u8]) -> u8 {
     for b in bytes {
-        if b == 0xC4u8 || b == 0xC5u8 {
+        if b == 0xC4u8 || b == 0xC5u8 || b == 0x62u8 || b == 0x8Fu8 {
             return b
         }
     }
@@ -335,6 +354,15 @@ priv fn map_ext_decode_err(
                 prefix: 0u8
                 opcode: find_vex_lead(bytes)
                 opcode2: vex_error_tag(reason)
+                has_0f: false
+            }
+        }
+        .InvalidEvex { rip, reason } => {
+            .UnsupportedOpcode {
+                rip
+                prefix: 0u8
+                opcode: find_vex_lead(bytes)
+                opcode2: evex_error_tag(reason)
                 has_0f: false
             }
         }

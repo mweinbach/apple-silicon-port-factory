@@ -260,6 +260,14 @@ pub const InsnFlags.VEX: u32 = 1u32 << 8
 pub const InsnFlags.EVEX: u32 = 1u32 << 9
 pub const InsnFlags.XOP: u32 = 1u32 << 10
 pub const InsnFlags.REX: u32 = 1u32 << 11
+/// Bit shift and 3-bit mask packing EVEX opmask register index `aaa` (`0..=7`) inside `flags`.
+pub const InsnFlags.OPMASK_SHIFT: u32 = 12u32
+pub const InsnFlags.OPMASK_MASK: u32 = 7u32 << 12
+
+/// Encode a 3-bit EVEX opmask register index (`0..=7`) into `DecodedInsn.flags` bits.
+pub fn InsnFlags.opmask_bits(k: u8) -> u32 {
+    (k & 7u8).to_u32() << InsnFlags.OPMASK_SHIFT
+}
 
 /// Return `true` iff every bit set in `mask` is also set in `flags`.
 pub fn InsnFlags.has(flags: u32, mask: u32) -> bool {
@@ -390,4 +398,20 @@ pub fn DecodedInsn.is_vex(ins: DecodedInsn) -> bool {
 
 pub fn DecodedInsn.is_evex(ins: DecodedInsn) -> bool {
     ins.has_flag(InsnFlags.EVEX)
+}
+
+/// Return the 3-bit EVEX opmask register index (`0` = unmasked/`k0`, `1..=7` = `k1..=k7`).
+pub fn DecodedInsn.opmask_index(ins: DecodedInsn) -> u8 {
+    ((ins.flags & InsnFlags.OPMASK_MASK) >> InsnFlags.OPMASK_SHIFT).to_u8()
+}
+
+/// Return the EVEX opmask register (`Reg.None` when unmasked, `Reg.K1..=Reg.K7` when masked).
+pub fn DecodedInsn.opmask(ins: DecodedInsn) -> Reg {
+    let idx = ins.opmask_index()
+    if idx == 0u8 { .None } else { Reg.k(idx) ?? .None }
+}
+
+/// Set the 3-bit EVEX opmask register index (`0..=7`) on `ins.flags`.
+pub fn DecodedInsn.set_opmask(mut ins: DecodedInsn, k: u8) {
+    ins.flags = (ins.flags & (InsnFlags.OPMASK_MASK ^ 0xFFFF_FFFFu32)) | InsnFlags.opmask_bits(k)
 }

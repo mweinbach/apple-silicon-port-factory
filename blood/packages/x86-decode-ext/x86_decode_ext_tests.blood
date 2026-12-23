@@ -65,6 +65,7 @@ priv fn dummy_decoded(rip: u64) -> ExtDecoded {
         rip_relative: false
         prefixes: Prefixes.none()
         vex: VexInfo.none()
+        rounding_control: x86_ir.ROUNDING_NONE
     }
 }
 
@@ -629,7 +630,11 @@ test "rejects invalid prefixes, vex combinations, lengths, and modrm" {
     assert check_err("de d8", 0x1000u64) == .UnsupportedOpcode { rip: 0x1000u64, prefix: 0u8, opcode: 0xDEu8, opcode2: 0xD8u8, has_0f: false }
     assert check_err("df e1", 0x1000u64) == .UnsupportedOpcode { rip: 0x1000u64, prefix: 0u8, opcode: 0xDFu8, opcode2: 0xE1u8, has_0f: false }
     assert check_err("66 f3 0f 38 f6 c1", 0x1000u64) == .UnsupportedOpcode { rip: 0x1000u64, prefix: 0xF3u8, opcode: 0x38u8, opcode2: 0xF6u8, has_0f: true }
-    assert check_err("62 f1 7c 48 58 c0", 0x1000u64) == .UnsupportedOpcode { rip: 0x1000u64, prefix: 0u8, opcode: 0x62u8, opcode2: 0u8, has_0f: false }
+    let ev = check_ok("62 f1 7c 48 58 c0", 0x1000u64, .Vaddps, 3u8)
+    assert ev.has_flag(x86_ir.InsnFlags.EVEX)
+    assert ev.operand(0u8).reg == .ZMM0
+    assert ev.operand(1u8).reg == .ZMM0
+    assert ev.operand(2u8).reg == .ZMM0
 }
 
 // -----------------------------------------------------------------------------
@@ -1339,4 +1344,257 @@ test "clang golden sweep part 6" {
     check_mn("c4 e2 f5 b6 c2", .Vfmaddsub231pd, 3u8)
     check_mn("c4 e2 75 b7 c2", .Vfmsubadd231ps, 3u8)
     check_mn("c4 e2 f5 b7 c2", .Vfmsubadd231pd, 3u8)
+}
+
+test "evex vex opmask and xop golden sweep" {
+    // VEX opmask kmov/kand/kor/kxor/kxnor/kandn/kadd/knot/kortest/ktest/kunpck/kshift
+    let km = check_ok("c5 f8 90 ca", 0x2000u64, .Kmovw, 2u8)
+    assert km.operand(0u8).reg == .K1 && km.operand(1u8).reg == .K2
+    let kmm = check_ok("c5 f8 90 48 02", 0x2000u64, .Kmovw, 2u8)
+    assert kmm.operand(0u8).reg == .K1 && kmm.operand(1u8).mem.disp == 2i64 && kmm.operand(1u8).mem.size_bytes == 2u8
+    check_mn("c5 f8 91 18", .Kmovw, 2u8)
+    let kmr = check_ok("c5 f8 92 c8", 0x2000u64, .Kmovw, 2u8)
+    assert kmr.operand(0u8).reg == .K1 && kmr.operand(1u8).reg == .EAX
+    let kmrk = check_ok("c5 f8 93 c1", 0x2000u64, .Kmovw, 2u8)
+    assert kmrk.operand(0u8).reg == .EAX && kmrk.operand(1u8).reg == .K1
+    check_mn("c5 f9 90 ca", .Kmovb, 2u8)
+    check_mn("c5 f9 90 08", .Kmovb, 2u8)
+    check_mn("c5 f9 91 08", .Kmovb, 2u8)
+    check_mn("c5 f9 92 c8", .Kmovb, 2u8)
+    check_mn("c5 f9 93 c1", .Kmovb, 2u8)
+    check_mn("c4 e1 f9 90 ca", .Kmovd, 2u8)
+    check_mn("c4 e1 f9 90 08", .Kmovd, 2u8)
+    check_mn("c4 e1 f9 91 08", .Kmovd, 2u8)
+    check_mn("c5 fb 92 c8", .Kmovd, 2u8)
+    check_mn("c5 fb 93 c1", .Kmovd, 2u8)
+    check_mn("c4 e1 f8 90 ca", .Kmovq, 2u8)
+    check_mn("c4 e1 f8 90 08", .Kmovq, 2u8)
+    check_mn("c4 e1 f8 91 08", .Kmovq, 2u8)
+    let kmq = check_ok("c4 e1 fb 92 c8", 0x2000u64, .Kmovq, 2u8)
+    assert kmq.operand(0u8).reg == .K1 && kmq.operand(1u8).reg == .RAX
+    let kmqr = check_ok("c4 e1 fb 93 c1", 0x2000u64, .Kmovq, 2u8)
+    assert kmqr.operand(0u8).reg == .RAX && kmqr.operand(1u8).reg == .K1
+    check_mn("c5 ec 41 cb", .Kandw, 3u8)
+    check_mn("c5 ed 41 cb", .Kandb, 3u8)
+    check_mn("c4 e1 ed 41 cb", .Kandd, 3u8)
+    check_mn("c4 e1 ec 41 cb", .Kandq, 3u8)
+    check_mn("c5 ec 42 cb", .Kandnw, 3u8)
+    check_mn("c5 ec 45 cb", .Korw, 3u8)
+    check_mn("c5 ec 46 cb", .Kxnorw, 3u8)
+    check_mn("c5 ec 47 cb", .Kxorw, 3u8)
+    check_mn("c5 ec 4a cb", .Kaddw, 3u8)
+    check_mn("c5 f8 44 ca", .Knotw, 2u8)
+    let kot = check_ok("c5 f8 98 ca", 0x2000u64, .Kortestw, 2u8)
+    assert kot.flag_write == x86_ir.FLAG_MASK_OSZAPC
+    let kt = check_ok("c5 f8 99 ca", 0x2000u64, .Ktestw, 2u8)
+    assert kt.flag_write == x86_ir.FLAG_MASK_OSZAPC
+    check_mn("c5 ed 4b cb", .Kunpckbw, 3u8)
+    check_mn("c5 ec 4b cb", .Kunpckwd, 3u8)
+    check_mn("c4 e1 ec 4b cb", .Kunpckdq, 3u8)
+    check_mn("c4 e3 79 32 ca 03", .Kshiftlb, 3u8)
+    check_mn("c4 e3 f9 32 ca 03", .Kshiftlw, 3u8)
+    check_mn("c4 e3 79 33 ca 03", .Kshiftld, 3u8)
+    check_mn("c4 e3 f9 33 ca 03", .Kshiftlq, 3u8)
+    check_mn("c4 e3 79 30 ca 03", .Kshiftrb, 3u8)
+    check_mn("c4 e3 f9 30 ca 03", .Kshiftrw, 3u8)
+    check_mn("c4 e3 79 31 ca 03", .Kshiftrd, 3u8)
+    check_mn("c4 e3 f9 31 ca 03", .Kshiftrq, 3u8)
+
+    // Exact AVX-512VL 128-bit integer min/max qword vectors
+    let m1 = check_ok("62 f2 f5 08 3b c8", 0x2000u64, .Vpminuq, 3u8)
+    assert m1.operand(0u8).reg == .XMM1 && m1.operand(1u8).reg == .XMM1 && m1.operand(2u8).reg == .XMM0
+    check_mn("62 f2 f5 08 3f c8", .Vpmaxuq, 3u8)
+    check_mn("62 f2 f5 08 39 c8", .Vpminsq, 3u8)
+    check_mn("62 f2 f5 08 3d c8", .Vpmaxsq, 3u8)
+
+    // ZMM16..31, {k2}{z}, broadcast {1to8}, disp8*8
+    let m5 = check_ok("62 e2 ed d2 3b 48 01", 0x2000u64, .Vpminuq, 3u8)
+    assert m5.operand(0u8).reg == .ZMM17 && m5.operand(1u8).reg == .ZMM18
+    assert m5.operand(2u8).mem.disp == 8i64 && m5.operand(2u8).mem.size_bytes == 8u8
+    assert m5.has_flag(x86_ir.InsnFlags.EVEX | x86_ir.InsnFlags.ZEROING | x86_ir.InsnFlags.BROADCAST)
+    assert (m5.flags & x86_ir.InsnFlags.OPMASK_MASK) == x86_ir.InsnFlags.opmask_bits(2u8)
+
+    // disp8*N scaling across VL, sub-vectors, and T1S compress/expand
+    let d32 = check_ok("62 f2 ed 29 40 49 01", 0x2000u64, .Vpmullq, 3u8)
+    assert d32.operand(0u8).reg == .YMM1 && d32.operand(2u8).mem.disp == 32i64 && d32.operand(2u8).mem.size_bytes == 32u8
+    let d64 = check_ok("62 f1 7d 48 6f 48 01", 0x2000u64, .Vmovdqa32, 2u8)
+    assert d64.operand(1u8).mem.disp == 64i64 && d64.operand(1u8).mem.size_bytes == 64u8
+    let dx = check_ok("62 e1 7d 08 6f 40 01", 0x2000u64, .Vmovdqa32, 2u8)
+    assert dx.operand(0u8).reg == .XMM16 && dx.operand(1u8).mem.disp == 16i64
+    let dy = check_ok("62 e1 7d 28 6f 40 01", 0x2000u64, .Vmovdqa32, 2u8)
+    assert dy.operand(0u8).reg == .YMM16 && dy.operand(1u8).mem.disp == 32i64
+    let cmp = check_ok("62 f2 7d 49 8b 48 01", 0x2000u64, .Vpcompressd, 2u8)
+    assert cmp.operand(0u8).mem.disp == 4i64 && cmp.operand(0u8).mem.size_bytes == 64u8
+    let exp = check_ok("62 f2 7d 49 89 48 01", 0x2000u64, .Vpexpandd, 2u8)
+    assert exp.operand(1u8).mem.disp == 4i64 && exp.operand(1u8).mem.size_bytes == 64u8
+
+    // ER/SAE rounding control
+    let rn = check_ok("62 f1 6c 9b 58 cb", 0x2000u64, .Vaddps, 3u8)
+    assert rn.rounding_control == x86_ir.ROUNDING_RN && rn.has_flag(x86_ir.InsnFlags.SUPPRESS_ALL_EXCEPTIONS | x86_ir.InsnFlags.ZEROING)
+    assert rn.operand(0u8).reg == .ZMM1 && rn.operand(2u8).reg == .ZMM3
+    let rz = check_ok("62 f1 6c 78 58 cb", 0x2000u64, .Vaddps, 3u8)
+    assert rz.rounding_control == x86_ir.ROUNDING_RZ
+    let rd = check_ok("62 f1 ed 38 58 cb", 0x2000u64, .Vaddpd, 3u8)
+    assert rd.rounding_control == x86_ir.ROUNDING_RM
+    let ru = check_ok("62 f2 ed 58 b8 cb", 0x2000u64, .Vfmadd231pd, 3u8)
+    assert ru.rounding_control == x86_ir.ROUNDING_RP
+    let ss = check_ok("62 e1 76 00 58 40 01", 0x2000u64, .Vaddss, 3u8)
+    assert ss.operand(0u8).reg == .XMM16 && ss.operand(1u8).reg == .XMM17 && ss.operand(2u8).mem.disp == 4i64
+    let sd = check_ok("62 e1 f7 00 58 40 01", 0x2000u64, .Vaddsd, 3u8)
+    assert sd.operand(0u8).reg == .XMM16 && sd.operand(1u8).reg == .XMM17 && sd.operand(2u8).mem.disp == 8i64
+
+    // Core EVEX integer, shuffle, IFMA, VNNI, CD, VPOPCNTDQ, BITALG, CVT, VSIB
+    check_mn("62 f2 ed 48 40 cb", .Vpmullq, 3u8)
+    check_mn("62 f1 75 48 72 ca 05", .Vprold, 3u8)
+    check_mn("62 f1 f5 48 72 ca 07", .Vprolq, 3u8)
+    check_mn("62 f1 75 48 72 c2 05", .Vprord, 3u8)
+    check_mn("62 f1 f5 48 72 c2 07", .Vprorq, 3u8)
+    check_mn("62 f2 6d 48 15 cb", .Vprolvd, 3u8)
+    check_mn("62 f2 ed 48 15 cb", .Vprolvq, 3u8)
+    check_mn("62 f2 6d 48 14 cb", .Vprorvd, 3u8)
+    check_mn("62 f2 ed 48 14 cb", .Vprorvq, 3u8)
+    check_mn("62 f1 6d 48 ef cb", .Vpxord, 3u8)
+    check_mn("62 f1 ed 48 ef cb", .Vpxorq, 3u8)
+    check_mn("62 f1 6d 48 db cb", .Vpandd, 3u8)
+    check_mn("62 f1 ed 48 db cb", .Vpandq, 3u8)
+    check_mn("62 f1 6d 48 df cb", .Vpandnd, 3u8)
+    check_mn("62 f1 ed 48 df cb", .Vpandnq, 3u8)
+    check_mn("62 f1 6d 48 eb cb", .Vpord, 3u8)
+    check_mn("62 f1 ed 48 eb cb", .Vporq, 3u8)
+    check_mn("62 f1 fd 49 7f 48 01", .Vmovdqa64, 2u8)
+    check_mn("62 f1 7e 48 6f 48 01", .Vmovdqu32, 2u8)
+    check_mn("62 f1 fe 48 7f 48 01", .Vmovdqu64, 2u8)
+    check_mn("62 f1 7f 48 6f 48 01", .Vmovdqu8, 2u8)
+    check_mn("62 f1 ff 48 6f 48 01", .Vmovdqu16, 2u8)
+    let sh = check_ok("62 f3 6d 48 43 48 01 01", 0x2000u64, .Vshufi32x4, 4u8)
+    assert sh.operand(2u8).mem.disp == 64i64
+    check_mn("62 f3 ed 48 43 cb 02", .Vshufi64x2, 4u8)
+    let ex4 = check_ok("62 f3 7d 48 39 48 01 01", 0x2000u64, .Vextracti32x4, 3u8)
+    assert ex4.operand(0u8).mem.disp == 16i64
+    let ex8 = check_ok("62 f3 fd 48 3b 48 01 01", 0x2000u64, .Vextracti64x4, 3u8)
+    assert ex8.operand(0u8).mem.disp == 32i64
+    let in4 = check_ok("62 f3 6d 48 38 48 01 01", 0x2000u64, .Vinserti32x4, 4u8)
+    assert in4.operand(2u8).mem.disp == 16i64
+    let in8 = check_ok("62 f3 ed 48 3a 48 01 01", 0x2000u64, .Vinserti64x4, 4u8)
+    assert in8.operand(2u8).mem.disp == 32i64
+    check_mn("62 f2 7d 48 5a 48 01", .Vbroadcasti32x4, 2u8)
+    check_mn("62 f2 fd 48 5b 48 01", .Vbroadcasti64x4, 2u8)
+    check_mn("62 f2 ed 48 b4 cb", .Vpmadd52luq, 3u8)
+    check_mn("62 f2 ed 48 b5 cb", .Vpmadd52huq, 3u8)
+    check_mn("62 f3 6d 48 25 cb 96", .Vpternlogd, 4u8)
+    check_mn("62 f3 ed 48 25 cb 96", .Vpternlogq, 4u8)
+    let mq = check_ok("62 e1 fd 08 6e d0", 0x2000u64, .Vmovq, 2u8)
+    assert mq.operand(0u8).reg == .XMM18 && mq.operand(1u8).reg == .RAX
+    check_mn("62 e1 fd 08 7e d2", .Vmovq, 2u8)
+    check_mn("62 e1 fe 08 7e 50 01", .Vmovq, 2u8)
+    check_mn("62 e1 7d 08 6e d0", .Vmovd, 2u8)
+    check_mn("62 e1 7d 08 7e d0", .Vmovd, 2u8)
+    check_mn("62 f1 6d 48 fe cb", .Vpaddd, 3u8)
+    check_mn("62 f1 ed 48 d4 cb", .Vpaddq, 3u8)
+    check_mn("62 f1 ed 48 f4 cb", .Vpmuludq, 3u8)
+    check_mn("62 f1 f5 48 73 d2 04", .Vpsrlq, 3u8)
+    check_mn("62 f1 f5 48 73 f2 04", .Vpsllq, 3u8)
+    check_mn("62 f1 75 48 72 f2 04", .Vpslld, 3u8)
+    check_mn("62 f1 75 48 72 d2 04", .Vpsrld, 3u8)
+    check_mn("62 f1 75 48 73 da 04", .Vpsrldq, 3u8)
+    check_mn("62 f2 ed 48 45 cb", .Vpsrlvq, 3u8)
+    check_mn("62 f2 ed 48 47 cb", .Vpsllvq, 3u8)
+    check_mn("62 f1 7d 48 70 ca 1b", .Vpshufd, 3u8)
+    check_mn("62 f3 fd 48 00 ca 1b", .Vpermq, 3u8)
+    check_mn("62 f2 6d 48 36 cb", .Vpermd, 3u8)
+    check_mn("62 f1 ed 48 6c cb", .Vpunpcklqdq, 3u8)
+    check_mn("62 f1 ed 48 6d cb", .Vpunpckhqdq, 3u8)
+    check_mn("62 f1 6d 48 62 cb", .Vpunpckldq, 3u8)
+    check_mn("62 f1 6d 48 6a cb", .Vpunpckhdq, 3u8)
+    check_mn("62 f2 7d 48 7c c8", .Vpbroadcastd, 2u8)
+    check_mn("62 f2 fd 48 7c c8", .Vpbroadcastq, 2u8)
+    check_mn("62 f2 7d 48 58 48 01", .Vpbroadcastd, 2u8)
+    check_mn("62 f2 fd 48 59 48 01", .Vpbroadcastq, 2u8)
+    check_mn("62 f2 6d 58 a8 48 01", .Vfmadd213ps, 3u8)
+    let cp = check_ok("62 f1 6c 4a c2 cb 01", 0x2000u64, .Vcmpps, 4u8)
+    assert cp.operand(0u8).reg == .K1
+    check_mn("62 f3 6d 4a 1f cb 01", .Vpcmpd, 4u8)
+    check_mn("62 f3 6d 48 1e cb 02", .Vpcmpud, 4u8)
+    check_mn("62 f1 6d 48 76 cb", .Vpcmpeqd, 3u8)
+    check_mn("62 f2 6d 48 27 cb", .Vptestmd, 3u8)
+    check_mn("62 f2 6e 48 27 cb", .Vptestnmd, 3u8)
+    check_mn("62 f2 7e 48 38 c9", .Vpmovm2d, 2u8)
+    check_mn("62 f2 7e 48 39 c9", .Vpmovd2m, 2u8)
+    check_mn("62 f2 6d 49 64 cb", .Vpblendmd, 3u8)
+    check_mn("62 f2 6d 49 65 cb", .Vblendmps, 3u8)
+    check_mn("62 f3 6d 48 03 cb 03", .Valignd, 4u8)
+    check_mn("62 f3 ed 48 03 cb 01", .Valignq, 4u8)
+    check_mn("62 f2 7d 48 44 ca", .Vplzcntd, 2u8)
+    check_mn("62 f2 fd 48 44 ca", .Vplzcntq, 2u8)
+    check_mn("62 f2 7d 48 54 ca", .Vpopcntb, 2u8)
+    check_mn("62 f2 fd 48 54 ca", .Vpopcntw, 2u8)
+    check_mn("62 f2 7d 48 55 ca", .Vpopcntd, 2u8)
+    check_mn("62 f2 fd 48 55 ca", .Vpopcntq, 2u8)
+    check_mn("62 f2 6d 48 50 cb", .Vpdpbusd, 3u8)
+    check_mn("62 f2 6d 48 52 cb", .Vpdpwssd, 3u8)
+    check_mn("62 f2 6d 48 76 cb", .Vpermi2d, 3u8)
+    check_mn("62 f2 6d 48 7e cb", .Vpermt2d, 3u8)
+    check_mn("62 f2 7d 48 c4 ca", .Vpconflictd, 2u8)
+    let cqq = check_ok("62 f1 fc 48 5b ca", 0x2000u64, .Vcvtqq2ps, 2u8)
+    assert cqq.operand(0u8).reg == .YMM1 && cqq.operand(1u8).reg == .ZMM2
+    check_mn("62 f1 fd 48 7b ca", .Vcvtpd2qq, 2u8)
+    check_mn("62 f1 7c 48 79 ca", .Vcvtps2udq, 2u8)
+    check_mn("62 f1 fc 48 78 ca", .Vcvttpd2udq, 2u8)
+    check_mn("62 f1 7d 48 78 ca", .Vcvttps2uqq, 2u8)
+    check_mn("62 f1 fd 48 79 ca", .Vcvtpd2uqq, 2u8)
+    check_mn("62 f1 7d 48 7a ca", .Vcvttps2qq, 2u8)
+    check_mn("62 f1 7f 48 7a ca", .Vcvtudq2ps, 2u8)
+    check_mn("62 f1 7e 48 7a ca", .Vcvtudq2pd, 2u8)
+    check_mn("62 f1 fe 48 7a ca", .Vcvtuqq2pd, 2u8)
+    check_mn("62 f1 ff 48 7a ca", .Vcvtuqq2ps, 2u8)
+    check_mn("62 f1 7e 08 78 c2", .Vcvttss2usi, 2u8)
+    check_mn("62 f1 ee 08 7b c8", .Vcvtusi2ss, 3u8)
+    check_mn("62 f2 ed 48 10 cb", .Vpsrlvw, 3u8)
+    check_mn("62 f2 ed 48 11 cb", .Vpsravw, 3u8)
+    check_mn("62 f2 ed 48 12 cb", .Vpsllvw, 3u8)
+    check_mn("62 f2 6d 08 2d cb", .Vscalefss, 3u8)
+    check_mn("62 f2 fe 48 2a ca", .Vpbroadcastmb2q, 2u8)
+    check_mn("62 f2 7e 48 3a ca", .Vpbroadcastmw2d, 2u8)
+    check_mn("62 f2 7e 48 72 ca", .Vcvtneps2bf16, 2u8)
+    check_mn("62 f5 6c 48 58 cb", .Vaddph, 3u8)
+    check_mn("62 f5 fd 48 5a ca", .Vcvtpd2ph, 2u8)
+    check_mn("62 f6 7d 48 13 ca", .Vcvtph2psx, 2u8)
+    check_mn("62 f6 6d 48 a8 cb", .Vfmadd213ph, 3u8)
+    let pmdb = check_ok("62 f2 7e 48 31 d1", 0x2000u64, .Vpmovdb, 2u8)
+    assert pmdb.operand(0u8).reg == .XMM1 && pmdb.operand(1u8).reg == .ZMM2
+    check_mn("62 f2 7e 48 35 d1", .Vpmovqd, 2u8)
+    check_mn("62 f2 7e 48 34 d1", .Vpmovqw, 2u8)
+    check_mn("62 f2 7e 48 32 d1", .Vpmovqb, 2u8)
+    check_mn("62 f3 7d 48 08 ca 03", .Vrndscaleps, 3u8)
+    check_mn("62 f3 7d 48 66 ca 01", .Vfpclassps, 3u8)
+    let vg = check_ok("62 f2 7d 49 90 4c 90 01", 0x2000u64, .Vpgatherdd, 2u8)
+    assert vg.operand(0u8).reg == .ZMM1 && vg.operand(1u8).mem.index == .ZMM2 && vg.operand(1u8).mem.disp == 4i64
+    let vs = check_ok("62 f2 7d 49 a0 4c 90 01", 0x2000u64, .Vpscatterdd, 2u8)
+    assert vs.operand(0u8).mem.index == .ZMM2 && vs.operand(1u8).reg == .ZMM1
+
+    // AMD XOP vprotd/vprotq
+    let xd = check_ok("8f e8 78 c2 ca 05", 0x2000u64, .Vprotd, 3u8)
+    assert xd.has_flag(x86_ir.InsnFlags.XOP)
+    assert xd.operand(0u8).reg == .XMM1 && xd.operand(1u8).reg == .XMM2 && xd.operand(2u8).imm == 5u64
+    check_mn("8f e8 78 c3 ca 07", .Vprotq, 3u8)
+    check_mn("8f e9 60 92 ca", .Vprotd, 3u8)
+    check_mn("8f e9 60 93 ca", .Vprotq, 3u8)
+    // Legacy `pop qword ptr [rax]` (`8f 00`, map 0 < 8) still delegates to mini
+    check_mn("8f 00", .Pop, 1u8)
+
+    // EVEX #UD rejections
+    assert check_err("40 62 f1 7c 48 58 c0", 0x2000u64) == .InvalidEvex { rip: 0x2000u64, reason: .RexBeforeEvex }
+    assert check_err("66 62 f1 7c 48 58 c0", 0x2000u64) == .InvalidEvex { rip: 0x2000u64, reason: .MandatoryPrefixBeforeEvex }
+    assert check_err("f0 62 f1 7c 48 58 c0", 0x2000u64) == .InvalidEvex { rip: 0x2000u64, reason: .LockBeforeEvex }
+    assert check_err("62 f9 7c 48 58 c0", 0x2000u64) == .InvalidEvex { rip: 0x2000u64, reason: .InvalidFixedBits }
+    assert check_err("62 f1 78 48 58 c0", 0x2000u64) == .InvalidEvex { rip: 0x2000u64, reason: .InvalidFixedBits }
+    assert check_err("62 f4 7c 48 58 c0", 0x2000u64) == .InvalidEvex { rip: 0x2000u64, reason: .InvalidMap }
+    assert check_err("62 f1 7c 68 58 c0", 0x2000u64) == .InvalidEvex { rip: 0x2000u64, reason: .InvalidVectorLength }
+    assert check_err("62 f1 7c c8 58 c0", 0x2000u64) == .InvalidEvex { rip: 0x2000u64, reason: .ZeroingWithoutMask }
+    assert check_err("62 f1 fd c9 7f 48 01", 0x2000u64) == .InvalidEvex { rip: 0x2000u64, reason: .ZeroingNotAllowed }
+    assert check_err("62 f1 fd 09 6e d0", 0x2000u64) == .InvalidEvex { rip: 0x2000u64, reason: .MaskNotAllowed }
+    assert check_err("62 f2 7d 48 90 4c 90 01", 0x2000u64) == .InvalidEvex { rip: 0x2000u64, reason: .MaskRequired }
+    assert check_err("62 f2 7d 58 6f 00", 0x2000u64) == .UnsupportedOpcode { rip: 0x2000u64, prefix: 0x66u8, opcode: 0x38u8, opcode2: 0x6Fu8, has_0f: true }
+    assert check_err("62 f1 7d 58 6f 00", 0x2000u64) == .InvalidEvex { rip: 0x2000u64, reason: .InvalidBroadcast }
+    assert check_err("62 f2 7d 49 90 4c 88 01", 0x2000u64) == .InvalidModRm { rip: 0x2000u64 }
 }
