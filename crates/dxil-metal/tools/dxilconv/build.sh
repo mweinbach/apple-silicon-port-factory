@@ -18,6 +18,7 @@ DXC_COMMIT=${DXC_COMMIT:-aa001f3f5445ac062e59f209b6f1f8652b8474f3}
 SRC=${SRC:-$HOME/.local/src/DirectXShaderCompiler}
 PREFIX=${PREFIX:-$HOME/.local}
 ARCH=${ARCH:-arm64}
+MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-27.0}
 HERE=$(cd "$(dirname "$0")" && pwd)
 PATCH=$HERE/dxilconv-macos.patch
 
@@ -52,6 +53,7 @@ cmake -S "$SRC" -B "$SRC/build" -G Ninja \
     -C "$SRC/cmake/caches/PredefinedParams.cmake" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_OSX_ARCHITECTURES="$ARCH" \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
     -DCMAKE_INSTALL_PREFIX="$PREFIX" \
     -DHLSL_BUILD_DXILCONV=ON \
     -DENABLE_SPIRV_CODEGEN=OFF -DSPIRV_BUILD_TESTS=OFF \
