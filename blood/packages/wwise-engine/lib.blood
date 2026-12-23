@@ -1,0 +1,259 @@
+/// Game-agnostic Wwise 2022.1 (v145) runtime engine: project registry, parameter
+/// resolution, FX wrapper, RanSeq selection, interactive music scheduling,
+/// offline/quantum renderer, and command-queued runtime.
+namespace wwise_engine
+
+/// Default engine quantum size in sample frames (`AkInitSettings::uNumSamplesPerFrame`).
+pub const FRAME: u64 = 512u64
+
+/// Default engine sample rate in Hz.
+pub const RATE: u32 = 48_000u32
+
+/// Hard limit on simultaneously scheduled voices in a single renderer instance.
+pub const MAX_VOICES: u64 = 20_000u64
+
+/// Wwise sentinel representing an invalid or global game object (`AK_INVALID_GAME_OBJECT`).
+pub const INVALID_GAME_OBJECT: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// Typed error returned by `wwise_engine` project, FX, renderer, and runtime operations.
+@derive(Eq, Show)
+pub enum EngineError {
+    /// Underlying SoundBank or WEM container / data-source error.
+    Format(wwise_format.WwiseFormatError)
+    /// Underlying PCM16 or Wwise Vorbis decode error.
+    Codec(wwise_vorbis.CodecError)
+    /// Underlying DSP or impulse-response error.
+    Dsp(wwise_dsp.DspError)
+    /// Bounds-checked binary decoding error.
+    Bytes(port_bytes.BytesError)
+    /// No `AudioDataSource` was configured for a bank or streamed media read.
+    NoDataSource
+    /// Referenced HIRC object, bus, event, or media entry was not found.
+    NotFound { kind: str, id: u32 }
+    /// Named asset or external source was not found.
+    AssetNotFound { detail: str }
+    /// HIRC object existed in the registry with a different body variant than required.
+    InvalidNodeType { id: u32, expected: str, actual: u8 }
+    /// SoundBank payload was empty or malformed.
+    InvalidBank { name: str, detail: str }
+    /// Actor-mixer, bus, or container hierarchy exceeded its nesting limit.
+    NestingTooDeep { kind: str, limit: u64 }
+    /// Sound had no output bus in its actor-mixer parent chain.
+    NoOutputBus { sound_id: u32 }
+    /// Renderer voice count cap (`MAX_VOICES`) was reached.
+    VoiceLimitExceeded { limit: u64 }
+    /// Source codec plugin is not supported by the renderer.
+    UnsupportedSource { detail: str }
+    /// Trace buffer did not start with the expected 8-byte wire magic.
+    InvalidTraceMagic
+    /// Trace stream ended mid-header or mid-record payload.
+    TruncatedRecord { offset: u64, needed: u64, available: u64 }
+    /// Numeric calculation overflowed its integer width.
+    Overflow { detail: str }
+    /// Invalid argument passed to an engine API.
+    InvalidArgument { detail: str }
+}
+
+/// Short machine-readable tag identifying an `EngineError` variant for diagnostic notes.
+pub fn EngineError.kind_tag(e: EngineError) -> str {
+    match e {
+        .Format(_) => "format"
+        .Codec(_) => "codec"
+        .Dsp(_) => "dsp"
+        .Bytes(_) => "bytes"
+        .NoDataSource => "no_data_source"
+        .NotFound { .. } => "not_found"
+        .AssetNotFound { .. } => "asset_not_found"
+        .InvalidNodeType { .. } => "invalid_node_type"
+        .InvalidBank { .. } => "invalid_bank"
+        .NestingTooDeep { .. } => "nesting_too_deep"
+        .NoOutputBus { .. } => "no_output_bus"
+        .VoiceLimitExceeded { .. } => "voice_limit"
+        .UnsupportedSource { .. } => "unsupported_source"
+        .InvalidTraceMagic => "invalid_trace_magic"
+        .TruncatedRecord { .. } => "truncated_record"
+        .Overflow { .. } => "overflow"
+        .InvalidArgument { .. } => "invalid_argument"
+    }
+}
+
+/// Format an unsigned value as `0x`-prefixed lowercase hex with minimum `width` digits.
+pub fn format_hex(value: u64, width: u64) -> str {
+    let s: str = "0x"
+    std.text.push_hex_u64(mut s, value, width)
+    s
+}
+
+/// Clamp `x` to `[lo, hi]`, returning `fallback` when `x` is `NaN`.
+pub fn clamp_f64(x: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if std.f64.is_nan(x) {
+        fallback
+    } else if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+/// Return the smaller of `a` and `b`.
+pub fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// Return the larger of `a` and `b`.
+pub fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// Return the larger of `a` and `b` (`f32`), returning `a` if `b` is `NaN`.
+pub fn max_f32(a: f32, b: f32) -> f32 {
+    if b > a { b } else { a }
+}
+
+/// Return the smaller of `a` and `b` (`f32`), returning `a` if `b` is `NaN`.
+pub fn min_f32(a: f32, b: f32) -> f32 {
+    if b < a { b } else { a }
+}
+
+/// Return the larger of `a` and `b` (`f64`), returning `a` if `b` is `NaN`.
+pub fn max_f64(a: f64, b: f64) -> f64 {
+    if b > a { b } else { a }
+}
+
+/// Return the smaller of `a` and `b` (`f64`), returning `a` if `b` is `NaN`.
+pub fn min_f64(a: f64, b: f64) -> f64 {
+    if b < a { b } else { a }
+}
+
+/// Largest IEEE-754 `f64` strictly less than `2^64`.
+priv const MAX_F64_TO_U64: f64 = std.f64.from_bits(0x43ef_ffff_ffff_ffffu64)
+
+/// Largest IEEE-754 `f64` strictly less than `2^63`.
+priv const MAX_F64_TO_I64: f64 = std.f64.from_bits(0x43df_ffff_ffff_ffffu64)
+
+/// Convert `x` to `u64`, clamping non-positive / `NaN` to `0` and huge values to `u64.MAX`.
+pub fn f64_to_u64_clamped(x: f64) -> u64 {
+    if !(x > 0.0f64) {
+        return 0u64
+    }
+    if x >= MAX_F64_TO_U64 {
+        return std.u64.MAX
+    }
+    x.to_u64()
+}
+
+/// Convert `x` to `i64`, clamping `NaN` to `0` and out-of-range values to `[i64.MIN, i64.MAX]`.
+pub fn f64_to_i64_clamped(x: f64) -> i64 {
+    if std.f64.is_nan(x) {
+        return 0i64
+    }
+    if x <= -9_223_372_036_854_775_808.0f64 {
+        return std.i64.MIN
+    }
+    if x >= MAX_F64_TO_I64 {
+        return std.i64.MAX
+    }
+    x.to_i64()
+}
+
+/// Convert `x` to `i32`, clamping `NaN` to `0` and out-of-range values to `[i32.MIN, i32.MAX]`.
+pub fn f64_to_i32_clamped(x: f64) -> i32 {
+    if std.f64.is_nan(x) {
+        return 0i32
+    }
+    if x <= -2_147_483_648.0f64 {
+        return std.i32.MIN
+    }
+    if x >= 2_147_483_647.0f64 {
+        return std.i32.MAX
+    }
+    x.to_i32()
+}
+
+/// Convert `x` to `u32`, clamping non-positive / `NaN` to `0` and huge values to `u32.MAX`.
+pub fn f32_to_u32_clamped(x: f32) -> u32 {
+    if !(x > 0.0f32) {
+        return 0u32
+    }
+    if x >= 4_294_967_040.0f32 {
+        return std.u32.MAX
+    }
+    x.to_u32()
+}
+
+/// Convert `x` to `u16`, clamping non-positive / `NaN` to `0` and huge values to `u16.MAX`.
+pub fn f32_to_u16_clamped(x: f32) -> u16 {
+    if !(x > 0.0f32) {
+        return 0u16
+    }
+    if x >= 65_535.0f32 {
+        return std.u16.MAX
+    }
+    x.to_u16()
+}
+
+/// Convert `x` to `u64`, clamping non-positive / `NaN` to `0` and huge values to `u64.MAX`.
+pub fn f32_to_u64_clamped(x: f32) -> u64 {
+    f64_to_u64_clamped(x.to_f64())
+}
+
+/// Convert `i32` to `u64`, clamping negative values to `0`.
+pub fn i32_to_u64_pos(x: i32) -> u64 {
+    if x <= 0i32 { 0u64 } else { x.to_u64() }
+}
+
+/// Convert `i16` to `u64`, clamping negative values to `0`.
+pub fn i16_to_u64_pos(x: i16) -> u64 {
+    if x <= 0i16 { 0u64 } else { x.to_u64() }
+}
+
+/// Add a signed `i64` offset to a `u64` base, clamping at `0` and `u64.MAX`.
+pub fn add_u64_i64_sat(base: u64, delta: i64) -> u64 {
+    if delta >= 0i64 {
+        std.u64.saturating_add(base, delta.to_u64())
+    } else if delta == std.i64.MIN {
+        std.u64.saturating_sub(base, 0x8000_0000_0000_0000u64)
+    } else {
+        std.u64.saturating_sub(base, (-delta).to_u64())
+    }
+}
+
+/// Convert a `u32` pair into a hashable key struct for `Map` / `Set`.
+@derive(Copy, Eq, Hash)
+pub struct PairU32 {
+    pub a: u32
+    pub b: u32
+}
+
+/// Convert a `(u64, u32)` pair into a hashable key struct for `Map` / `Set`.
+@derive(Copy, Eq, Hash)
+pub struct PairU64U32 {
+    pub a: u64
+    pub b: u32
+}
+
+/// Convert a `(u64, u64)` pair into a hashable key struct for `Map` / `Set`.
+@derive(Copy, Eq, Hash)
+pub struct PairU64 {
+    pub a: u64
+    pub b: u64
+}
+
+/// Convert a `(u32, u8)` pair into a hashable key struct for `Map` / `Set`.
+@derive(Copy, Eq, Hash)
+pub struct PairU32U8 {
+    pub a: u32
+    pub b: u8
+}
+
+/// Build an empty `Positioning` (`override_parent == false`, no automation).
+pub fn empty_positioning() -> wwise_format.bnk.hirc.Positioning {
+    wwise_format.bnk.hirc.Positioning {
+        bits: 0u8
+        bits_3d: 0u8
+        automation: .None
+        span: (0u64, 0u64)
+    }
+}

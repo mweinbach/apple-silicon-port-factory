@@ -1,0 +1,528 @@
+/// Runtime HIRC object and media registry across loaded Wwise v145 SoundBanks.
+///
+/// Generic over `wwise_format.data.AudioDataSource` so callers supply in-memory
+/// (`MemoryAudioSource`), archive-backed, or filesystem-backed assets without
+/// granting `wwise_engine` the `.Fs` capability.
+namespace wwise_engine.project
+
+/// One slot in `Project.banks`. Unloaded banks stay as tombstones so existing
+/// `MediaSource.Bank { bank, .. }` indices are never invalidated silently.
+pub struct LoadedBank {
+    pub id: u32
+    pub name: str
+    pub bytes: Vec<u8>
+    pub bank: wwise_format.bnk.Bank
+    pub active: bool
+    pub ref_count: u32
+}
+
+/// Wwise keeps one index per object family (`CAkIndexItem` tables), so the same
+/// ShortID may simultaneously name e.g. a bus and an audio device.
+@derive(Copy, Eq, Hash, Show)
+pub enum Family {
+    Node
+    Bus
+    Action
+    Event
+    State
+    Attenuation
+    Fx
+    Modulator
+    Device
+    Dialogue
+}
+
+/// Composite lookup key `(family, short_id)` for `Project.index`.
+@derive(Copy, Eq, Hash)
+priv struct IndexKey {
+    fam: Family
+    id: u32
+}
+
+/// Map a HIRC section type byte to its `CAkIndexItem` family.
+pub fn family(hirc_type: u8) -> Family {
+    match hirc_type {
+        0x01u8 => .State
+        0x03u8 => .Action
+        0x04u8 => .Event
+        0x08u8 | 0x12u8 => .Bus
+        0x0eu8 => .Attenuation
+        0x0fu8 => .Dialogue
+        0x10u8 | 0x11u8 => .Fx
+        0x13u8 | 0x14u8 | 0x16u8 => .Modulator
+        0x15u8 => .Device
+        _ => .Node
+    }
+}
+
+/// Location of a source's complete `.wem` media payload.
+pub enum MediaSource {
+    Bank { bank: u64, entry: wwise_format.bnk.MediaEntry }
+    Stream(str)
+}
+
+/// Objects and embedded/streamed media across all loaded SoundBanks.
+///
+/// Matches Wwise's `CAkIndexable` reuse rule: an ID already registered keeps
+/// the first loaded definition; later banks increment `ref_count` (if matching
+/// `bank_id`) or stay shadowed until the earlier bank unloads.
+///
+/// `bank_generation` increments monotonically whenever the effective bank, HIRC,
+/// or standalone media registry changes (allowing FX instances such as
+/// Convolution Reverb to cache IR-lookup misses until the next bank mutation).
+pub struct Project<S> {
+    pub banks: Vec<LoadedBank>
+    priv index: Map<IndexKey, (u64, u64)>
+    priv media: Map<u32, (u64, wwise_format.bnk.MediaEntry)>
+    priv extra_media: Map<u32, Vec<u8>>
+    priv source_slot: Vec<S>
+    /// Game parameter ID -> default value (from `STMG` `RtpcRamping`).
+    pub param_defaults: Map<u32, f32>
+    pub volume_threshold_db: f32
+    /// Monotonic generation bumped on bank load/unload, `insert_hirc`, and `insert_media`.
+    pub bank_generation: u64
+    priv empty_env_curves: Vec<wwise_format.bnk.EnvCurve>
+}
+
+/// Create a new `Project` backed by an optional `AudioDataSource`.
+pub fn Project.new<S>(move source: Option<S>) -> Project<S> {
+    let source_slot: Vec<S> = []
+    if move source is .Some(s) {
+        source_slot.push(move s)
+    }
+    Project {
+        banks: []
+        index: Map.new()
+        media: Map.new()
+        extra_media: Map.new()
+        source_slot
+        param_defaults: Map.new()
+        volume_threshold_db: -96.3f32
+        bank_generation: 0u64
+        empty_env_curves: []
+    }
+}
+
+/// Borrow the attached `AudioDataSource` as a 0- or 1-element slice without cloning `S`.
+pub fn Project.source_slice<S>(p: Project<S>) -> [S] from { p } {
+    p.source_slot.view_of()
+}
+
+/// Return `true` when an `AudioDataSource` is attached.
+pub fn Project.has_source<S>(p: Project<S>) -> bool {
+    !p.source_slot.is_empty()
+}
+
+/// Replace or clear the attached `AudioDataSource`.
+pub fn Project.set_source<S>(mut p: Project<S>, move source: Option<S>) {
+    p.source_slot.clear()
+    if move source is .Some(s) {
+        p.source_slot.push(move s)
+    }
+}
+
+/// Remove and return the attached `AudioDataSource`, if any.
+pub fn Project.take_source<S>(mut p: Project<S>) -> Option<S> {
+    p.source_slot.try_pop()
+}
+
+/// Create an empty `Project` with no backing `AudioDataSource`.
+pub fn Project.empty() -> Project<wwise_format.data.MemoryAudioSource> {
+    Project.new(.None)
+}
+
+/// Create a `Project` backed by a `MemoryAudioSource`.
+pub fn Project.with_memory(
+    move src: wwise_format.data.MemoryAudioSource
+) -> Project<wwise_format.data.MemoryAudioSource> {
+    Project.new(.Some(move src))
+}
+
+priv fn bump_generation<S>(mut p: Project<S>) {
+    p.bank_generation = std.u64.wrapping_add(p.bank_generation, 1u64)
+}
+
+priv fn apply_global_settings<S>(mut p: Project<S>, gs: wwise_format.bnk.GlobalSettings) {
+    p.volume_threshold_db = gs.volume_threshold
+    for i in 0u64..gs.rtpc_ramping.len() {
+        let r = gs.rtpc_ramping[i]
+        p.param_defaults.insert(r.rtpc_id, r.default_value)
+    }
+}
+
+priv fn rebuild_index<S>(mut p: Project<S>) {
+    p.index.clear()
+    p.media.clear()
+    for bi in 0u64..p.banks.len() {
+        if !p.banks[bi].active {
+            continue
+        }
+        let h_len = p.banks[bi].bank.hirc.len()
+        for oi in 0u64..h_len {
+            let key = IndexKey {
+                fam: family(p.banks[bi].bank.hirc[oi].hirc_type)
+                id: p.banks[bi].bank.hirc[oi].id
+            }
+            if !p.index.contains(key) {
+                p.index.insert(key, (bi, oi))
+            }
+        }
+        let m_len = p.banks[bi].bank.media_index.len()
+        for mi in 0u64..m_len {
+            let e = p.banks[bi].bank.media_index[mi]
+            if !p.media.contains(e.id) {
+                p.media.insert(e.id, (bi, e))
+            }
+        }
+    }
+}
+
+/// Read the raw bytes of a bank spec via `p.source` without loading it.
+pub fn Project.read_bank<S: wwise_format.data.AudioDataSource>(
+    p: Project<S>,
+    spec: str
+) -> (str, Vec<u8>) fails { wwise_engine.EngineError } {
+    if p.source_slot.is_empty() {
+        fail .NoDataSource
+    }
+    let v = p.source_slot[0].bank_vpath(spec)
+    let bytes = try {
+        wwise_format.data.AudioDataSource.read(p.source_slot[0], v)?
+    } catch {
+        e => fail .Format(e)
+    }
+    (v, move bytes)
+}
+
+/// Load a bank by spec via `p.source`, returning its index in `p.banks`.
+pub fn Project.load_bank<S: wwise_format.data.AudioDataSource>(
+    mut p: Project<S>,
+    spec: str
+) -> u64 fails { wwise_engine.EngineError } {
+    let (name, bytes) = p.read_bank(spec)?
+    p.load_bank_bytes(move name, move bytes)?
+}
+
+/// Load a bank by spec via `p.source`, returning its Wwise `bank_id`.
+pub fn Project.load_bank_with_id<S: wwise_format.data.AudioDataSource>(
+    mut p: Project<S>,
+    spec: str
+) -> u32 fails { wwise_engine.EngineError } {
+    let bi = p.load_bank(spec)?
+    p.banks[bi].id
+}
+
+/// Parse and register a v145 SoundBank from raw bytes, returning its slot index.
+pub fn Project.load_bank_bytes<S>(
+    mut p: Project<S>,
+    move name: str,
+    move bytes: Vec<u8>
+) -> u64 fails { wwise_engine.EngineError } {
+    let len = bytes.len()
+    if len < 16u64 {
+        fail .InvalidBank { name: name.clone(), detail: "placeholder or empty bank ($len bytes)" }
+    }
+    let bank = try {
+        wwise_format.bnk.Bank.parse(bytes.view_of())?
+    } catch {
+        e => fail .Format(e)
+    }
+    let bank_id = if bank.header.bank_id != 0u32 {
+        bank.header.bank_id
+    } else {
+        wwise_format.fnv1_32_lower(name)
+    }
+    if bank_id != 0u32 {
+        for bi in 0u64..p.banks.len() {
+            if p.banks[bi].active && p.banks[bi].id == bank_id {
+                p.banks[bi].ref_count = std.u32.saturating_add(p.banks[bi].ref_count, 1u32)
+                return bi
+            }
+        }
+    }
+    let bi = p.banks.len()
+    for oi in 0u64..bank.hirc.len() {
+        let key = IndexKey {
+            fam: family(bank.hirc[oi].hirc_type)
+            id: bank.hirc[oi].id
+        }
+        if !p.index.contains(key) {
+            p.index.insert(key, (bi, oi))
+        }
+    }
+    for mi in 0u64..bank.media_index.len() {
+        let e = bank.media_index[mi]
+        if !p.media.contains(e.id) {
+            p.media.insert(e.id, (bi, e))
+        }
+    }
+    if bank.global_settings is .Some(gs) {
+        apply_global_settings(mut p, gs)
+    }
+    p.banks.push(LoadedBank {
+        id: bank_id
+        name
+        bytes
+        bank
+        active: true
+        ref_count: 1u32
+    })
+    bump_generation(mut p)
+    bi
+}
+
+/// Decrement `bank_id`'s reference count; when it reaches 0, drop its HIRC and
+/// DIDX entries, expose shadowed definitions from remaining banks, and advance
+/// `bank_generation`. Returns `false` if `bank_id` is not currently active.
+pub fn Project.unload_bank<S>(mut p: Project<S>, bank_id: u32) -> bool {
+    let found: Option<u64> = .None
+    for bi in 0u64..p.banks.len() {
+        if p.banks[bi].active && p.banks[bi].id == bank_id {
+            found = .Some(bi)
+            break
+        }
+    }
+    let .Some(bi) = found else { return false }
+    if p.banks[bi].ref_count > 1u32 {
+        p.banks[bi].ref_count -= 1u32
+        return true
+    }
+    p.banks[bi].ref_count = 0u32
+    p.banks[bi].active = false
+    p.banks[bi].bytes.clear()
+    p.banks[bi].bank.hirc.clear()
+    p.banks[bi].bank.media_index.clear()
+    p.banks[bi].bank.env_curves.clear()
+    p.banks[bi].bank.global_settings = .None
+    rebuild_index(mut p)
+    bump_generation(mut p)
+    true
+}
+
+/// Force-unload every active bank regardless of `ref_count`.
+pub fn Project.clear_banks<S>(mut p: Project<S>) {
+    let changed = false
+    for bi in 0u64..p.banks.len() {
+        if p.banks[bi].active {
+            p.banks[bi].ref_count = 0u32
+            p.banks[bi].active = false
+            p.banks[bi].bytes.clear()
+            p.banks[bi].bank.hirc.clear()
+            p.banks[bi].bank.media_index.clear()
+            p.banks[bi].bank.env_curves.clear()
+            p.banks[bi].bank.global_settings = .None
+            changed = true
+        }
+    }
+    if changed {
+        p.index.clear()
+        p.media.clear()
+        bump_generation(mut p)
+    }
+}
+
+/// Insert a single synthetic HIRC object directly into the project registry.
+pub fn Project.insert_hirc<S>(mut p: Project<S>, move obj: wwise_format.bnk.hirc.HircObject) {
+    if p.banks.is_empty() {
+        p.banks.push(LoadedBank {
+            id: 0u32
+            name: "synthetic"
+            bytes: []
+            bank: wwise_format.bnk.Bank.empty()
+            active: true
+            ref_count: 1u32
+        })
+    }
+    let bi = 0u64
+    p.banks[bi].active = true
+    if p.banks[bi].ref_count == 0u32 {
+        p.banks[bi].ref_count = 1u32
+    }
+    let oi = p.banks[bi].bank.hirc.len()
+    let key = IndexKey { fam: family(obj.hirc_type), id: obj.id }
+    p.index.insert(key, (bi, oi))
+    p.banks[bi].bank.hirc.push(move obj)
+    bump_generation(mut p)
+}
+
+/// Register raw binary media bytes directly by `media_id` (e.g. plugin IR media
+/// without constructing a full `.bnk` `DIDX` chunk). Advances `bank_generation`.
+pub fn Project.insert_media<S>(mut p: Project<S>, media_id: u32, move bytes: Vec<u8>) {
+    p.extra_media.insert(media_id, move bytes)
+    bump_generation(mut p)
+}
+
+/// Look up a HIRC object by `(fam, id)` without cloning.
+pub fn Project.get<S>(
+    p: Project<S>,
+    fam: Family,
+    id: u32
+) -> Option<view wwise_format.bnk.hirc.HircObject> from { p } {
+    let .Some(loc) = p.index.lookup(IndexKey { fam, id }) else {
+        return .None
+    }
+    p.banks[loc.0].bank.hirc.get_view(loc.1)
+}
+
+pub fn Project.node<S>(p: Project<S>, id: u32) -> Option<view wwise_format.bnk.hirc.HircObject> from { p } {
+    p.get(.Node, id)
+}
+
+pub fn Project.bus<S>(p: Project<S>, id: u32) -> Option<view wwise_format.bnk.hirc.HircObject> from { p } {
+    p.get(.Bus, id)
+}
+
+pub fn Project.action<S>(p: Project<S>, id: u32) -> Option<view wwise_format.bnk.hirc.HircObject> from { p } {
+    p.get(.Action, id)
+}
+
+pub fn Project.event<S>(p: Project<S>, id: u32) -> Option<view wwise_format.bnk.hirc.HircObject> from { p } {
+    p.get(.Event, id)
+}
+
+pub fn Project.fx<S>(p: Project<S>, id: u32) -> Option<view wwise_format.bnk.hirc.HircObject> from { p } {
+    p.get(.Fx, id)
+}
+
+pub fn Project.attenuation<S>(p: Project<S>, id: u32) -> Option<view wwise_format.bnk.hirc.HircObject> from { p } {
+    p.get(.Attenuation, id)
+}
+
+pub fn Project.state<S>(p: Project<S>, id: u32) -> Option<view wwise_format.bnk.hirc.HircObject> from { p } {
+    p.get(.State, id)
+}
+
+/// Borrow the first active bank's `ENVS` obstruction/occlusion curves, or empty slice.
+pub fn Project.env_curves<S>(p: Project<S>) -> [wwise_format.bnk.EnvCurve] from { p } {
+    for bi in 0u64..p.banks.len() {
+        if p.banks[bi].active && !p.banks[bi].bank.env_curves.is_empty() {
+            return p.banks[bi].bank.env_curves.view_of()
+        }
+    }
+    p.empty_env_curves.view_of()
+}
+
+/// Locate the complete media payload for a `Source`: in-memory sources come from
+/// a loaded bank's `DIDX`; prefetch/streamed sources come from `p.source` (with
+/// in-bank `DIDX` fallback when no `AudioDataSource` is attached).
+pub fn Project.locate_media<S: wwise_format.data.AudioDataSource>(
+    p: Project<S>,
+    src: wwise_format.bnk.hirc.Source
+) -> Option<MediaSource> {
+    if src.stream_type == 0u8 {
+        if p.media.lookup(src.source_id) is .Some(me) {
+            return .Some(.Bank { bank: me.0, entry: me.1 })
+        }
+    }
+    if !p.source_slot.is_empty() {
+        return .Some(.Stream(p.source_slot[0].media_vpath(src.source_id)))
+    }
+    if p.media.lookup(src.source_id) is .Some(me) {
+        return .Some(.Bank { bank: me.0, entry: me.1 })
+    }
+    .None
+}
+
+/// Read the raw media bytes for a previously located `MediaSource`.
+pub fn Project.read_media<S: wwise_format.data.AudioDataSource>(
+    p: Project<S>,
+    m: MediaSource
+) -> Vec<u8> fails { wwise_engine.EngineError } {
+    match m {
+        .Bank { bank, entry } => {
+            if bank >= p.banks.len() || !p.banks[bank].active {
+                fail .NotFound { kind: "media_bank", id: entry.id }
+            }
+            let raw = p.banks[bank].bytes.view_of()
+            match p.banks[bank].bank.media(raw, entry.id) {
+                .Some(slice) => {
+                    let out: Vec<u8> = Vec.with_capacity(slice.len())
+                    out.push_bytes(slice)
+                    out
+                }
+                .None => fail .NotFound { kind: "media", id: entry.id }
+            }
+        }
+        .Stream(vpath) => {
+            if p.source_slot.is_empty() {
+                fail .NoDataSource
+            }
+            try {
+                wwise_format.data.AudioDataSource.read(p.source_slot[0], vpath)?
+            } catch {
+                e => fail .Format(e)
+            }
+        }
+    }
+}
+
+/// Read raw embedded (`DIDX`), registered (`extra_media`), or streamed media
+/// bytes by `media_id` (used for FX assets such as Convolution Reverb IRs).
+pub fn Project.read_media_by_id<S: wwise_format.data.AudioDataSource>(
+    p: Project<S>,
+    media_id: u32
+) -> Option<Vec<u8>> {
+    if p.media.lookup(media_id) is .Some(me) {
+        let bi = me.0
+        let entry = me.1
+        if bi < p.banks.len() && p.banks[bi].active {
+            let raw = p.banks[bi].bytes.view_of()
+            if p.banks[bi].bank.media(raw, entry.id) is .Some(slice) {
+                let out: Vec<u8> = Vec.with_capacity(slice.len())
+                out.push_bytes(slice)
+                return .Some(move out)
+            }
+        }
+    }
+    if p.extra_media.get_cloned(media_id) is .Some(bytes) {
+        return .Some(move bytes)
+    }
+    if !p.source_slot.is_empty() {
+        let vpath = p.source_slot[0].media_vpath(media_id)
+        if (try wwise_format.data.AudioDataSource.read(p.source_slot[0], vpath)).ok() is .Some(bytes) {
+            return .Some(move bytes)
+        }
+    }
+    .None
+}
+
+/// Return all distinct Event ShortIDs currently registered across active banks, sorted ascending.
+pub fn Project.events<S>(p: Project<S>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for bi in 0u64..p.banks.len() {
+        if !p.banks[bi].active {
+            continue
+        }
+        let hirc = p.banks[bi].bank.hirc.view_of()
+        for oi in 0u64..hirc.len() {
+            if hirc[oi].body is .Event(_) {
+                out.push(hirc[oi].id)
+            }
+        }
+    }
+    out.sort_unstable()
+    out.dedup()
+    out
+}
+
+/// Return the default value for RTPC `id` from `STMG`, or `0.0` if absent.
+pub fn Project.param_default<S>(p: Project<S>, id: u32) -> f32 {
+    p.param_defaults.lookup(id) ?? 0.0f32
+}
+
+/// Return the `AkBuiltInParam` binding (`0` = none) for `rtpc_id` from active `STMG` chunks.
+pub fn Project.rtpc_builtin<S>(p: Project<S>, rtpc_id: u32) -> u8 {
+    for bi in 0u64..p.banks.len() {
+        if !p.banks[bi].active {
+            continue
+        }
+        if p.banks[bi].bank.global_settings is .Some(gs) {
+            for ri in 0u64..gs.rtpc_ramping.len() {
+                if gs.rtpc_ramping[ri].rtpc_id == rtpc_id {
+                    return gs.rtpc_ramping[ri].bind_to_builtin
+                }
+            }
+        }
+    }
+    0u8
+}

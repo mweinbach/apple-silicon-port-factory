@@ -1,0 +1,457 @@
+/// FIFO command queue, RTPC ramping (unified on `wwise_dsp.math.ak_interpolate`),
+/// and bounds-checked binary `AkWorldTransform` decoding.
+namespace wwise_engine.runtime
+
+priv enum Command {
+    RegisterGameObj { obj_id: u64, name: Option<str> }
+    UnregisterGameObj { obj_id: u64 }
+    UnregisterAllGameObj
+    SetPosition { obj_id: u64, transform: wwise_dsp.spatial.atten.WorldTransform }
+    SetDefaultListeners { listeners: Vec<u64> }
+    SetListeners { emitter: u64, listeners: Vec<u64> }
+    SetDistanceProbe { listener: u64, probe: u64 }
+    SetScalingFactor { obj_id: u64, factor: f32 }
+    SetObjectObstructionAndOcclusion { emitter: u64, listener: u64, obs: f32, occ: f32 }
+    SetGameObjectAuxSendValues { obj_id: u64, sends: Vec<(u64, u32, f32)> }
+    SetGameObjectOutputBusVolume { emitter: u64, listener: u64, volume_linear: f32 }
+    SetRtpcValue {
+        rtpc_id: u32
+        value: f32
+        obj_id: u64
+        transition_ms: i32
+        curve: i32
+        bypass_interp: bool
+    }
+    SetRtpcValueByPlayingId {
+        rtpc_id: u32
+        value: f32
+        playing_id: u32
+        transition_ms: i32
+        curve: i32
+        bypass_interp: bool
+    }
+    ResetRtpcValue {
+        rtpc_id: u32
+        obj_id: u64
+        transition_ms: i32
+        curve: i32
+        bypass_interp: bool
+    }
+    SetSwitch { group_id: u32, switch_id: u32, obj_id: u64 }
+    SetState { group_id: u32, state_id: u32 }
+    PostTrigger { trigger_id: u32 }
+    PostEvent {
+        playing_id: u32
+        event_id: u32
+        game_obj_id: u64
+        flags: u32
+        callback_va: u64
+        cookie: u64
+        external_sources: Vec<wwise_engine.render.ExternalSourceDesc>
+        ext_decoded: Vec<Option<wwise_engine.render.MediaAsset>>
+    }
+    ExecuteActionOnEvent {
+        event_id: u32
+        action_type: i32
+        game_obj_id: u64
+        transition_ms: i32
+        curve: i32
+        playing_id: u32
+    }
+    SeekOnEvent {
+        event_id: u32
+        game_obj_id: u64
+        position_ms: Option<i32>
+        percent: Option<f32>
+        playing_id: u32
+    }
+    StopAll { game_obj_id: u64 }
+    StopPlayingId { playing_id: u32, transition_ms: i32, curve: i32 }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum RtpcTarget {
+    Global
+    GameObject(u64)
+    PlayingId(u32)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct RtpcRampKey {
+    rtpc_id: u32
+    target: RtpcTarget
+}
+
+@derive(Copy)
+priv struct RtpcRamp {
+    rtpc_id: u32
+    target: RtpcTarget
+    start_val: f32
+    end_val: f32
+    start_sample: u64
+    duration_samples: u64
+    curve: u8
+}
+
+priv fn clamp_curve_u32(curve: i32) -> u32 {
+    if curve <= 0i32 {
+        0u32
+    } else if curve >= 9i32 {
+        9u32
+    } else {
+        curve.to_u32()
+    }
+}
+
+priv fn linear_to_db(v: f32) -> f32 {
+    if !(v > 0.0f32) {
+        -96.3f32
+    } else {
+        wwise_dsp.math.fast_pow_to_db(v * v)
+    }
+}
+
+priv fn drain_commands<S: wwise_format.data.AudioDataSource>(
+    mut r: wwise_engine.render.RendererState,
+    project: wwise_engine.project.Project<S>,
+    move commands: Vec<Command>,
+    mut rtpc_ramps: Map<RtpcRampKey, RtpcRamp>,
+    mut playing: Map<u32, PlayingTracker>
+) {
+    let sr = wwise_engine.RATE.to_f64()
+    let now = r.now()
+    let rtpc_dirty = false
+
+    for cmd in move commands {
+        match move cmd {
+            .RegisterGameObj { obj_id, name } => {
+                r.gs.registered_objects.insert(obj_id, name ?? "")
+            }
+            .UnregisterGameObj { obj_id } => {
+                let _ = r.gs.registered_objects.remove(obj_id)
+                let _ = r.gs.obj_transforms.remove(obj_id)
+                let _ = r.gs.obj_scaling.remove(obj_id)
+                let _ = r.gs.obj_aux_sends.remove(obj_id)
+                let _ = r.gs.obj_listeners.remove(obj_id)
+                r.gs.obj_params.retain { k, _ => k.a != obj_id }
+                r.gs.obj_switches.retain { k, _ => k.a != obj_id }
+            }
+            .UnregisterAllGameObj => {
+                r.gs.registered_objects.clear()
+                r.gs.obj_transforms.clear()
+                r.gs.obj_scaling.clear()
+                r.gs.obj_aux_sends.clear()
+                r.gs.obj_listeners.clear()
+                r.gs.obj_params.clear()
+                r.gs.obj_switches.clear()
+            }
+            .SetPosition { obj_id, transform } => {
+                r.gs.obj_transforms.insert(obj_id, transform)
+                if r.gs.default_listeners.contains(obj_id) || r.gs.default_listeners.is_empty() {
+                    r.gs.listener = transform
+                }
+                rtpc_dirty = true
+            }
+            .SetDefaultListeners { listeners } => {
+                if !listeners.is_empty() {
+                    if r.gs.obj_transforms.lookup(listeners[0]) is .Some(t) {
+                        r.gs.listener = t
+                    }
+                }
+                r.gs.default_listeners = move listeners
+                rtpc_dirty = true
+            }
+            .SetListeners { emitter, listeners } => {
+                r.gs.obj_listeners.insert(emitter, move listeners)
+                rtpc_dirty = true
+            }
+            .SetDistanceProbe { listener, probe } => {
+                r.gs.distance_probes.insert(listener, probe)
+            }
+            .SetScalingFactor { obj_id, factor } => {
+                r.gs.obj_scaling.insert(obj_id, factor)
+                rtpc_dirty = true
+            }
+            .SetObjectObstructionAndOcclusion { emitter, listener, obs, occ } => {
+                r.gs.obj_obs_occ.insert(wwise_engine.PairU64 { a: emitter, b: listener }, (obs, occ))
+                rtpc_dirty = true
+            }
+            .SetGameObjectAuxSendValues { obj_id, sends } => {
+                let send_dbs: Vec<(u32, f32)> = Vec.with_capacity(sends.len())
+                for i in 0u64..sends.len() {
+                    let s = sends[i]
+                    send_dbs.push((s.1, linear_to_db(s.2)))
+                }
+                r.gs.obj_aux_sends.insert(obj_id, move send_dbs)
+                rtpc_dirty = true
+            }
+            .SetGameObjectOutputBusVolume { emitter, listener, volume_linear } => {
+                let db = linear_to_db(volume_linear)
+                r.gs.obj_output_bus_volume_db.insert(wwise_engine.PairU64 { a: emitter, b: listener }, db)
+                if listener != 0u64 {
+                    r.gs.obj_output_bus_volume_db.insert(wwise_engine.PairU64 { a: emitter, b: 0u64 }, db)
+                }
+                rtpc_dirty = true
+            }
+            .SetRtpcValue { rtpc_id, value, obj_id, transition_ms, curve, bypass_interp } => {
+                let target: RtpcTarget = if obj_id == wwise_engine.INVALID_GAME_OBJECT || obj_id == 0u64 {
+                    .Global
+                } else {
+                    .GameObject(obj_id)
+                }
+                schedule_rtpc_change(mut r, project, mut rtpc_ramps, rtpc_id, target, value, transition_ms, curve, bypass_interp, now, sr)
+                rtpc_dirty = true
+            }
+            .SetRtpcValueByPlayingId { rtpc_id, value, playing_id, transition_ms, curve, bypass_interp } => {
+                schedule_rtpc_change(mut r, project, mut rtpc_ramps, rtpc_id, .PlayingId(playing_id), value, transition_ms, curve, bypass_interp, now, sr)
+                rtpc_dirty = true
+            }
+            .ResetRtpcValue { rtpc_id, obj_id, transition_ms, curve, bypass_interp } => {
+                let default_val = project.param_default(rtpc_id)
+                let target: RtpcTarget = if obj_id == wwise_engine.INVALID_GAME_OBJECT || obj_id == 0u64 {
+                    .Global
+                } else {
+                    .GameObject(obj_id)
+                }
+                schedule_rtpc_change(mut r, project, mut rtpc_ramps, rtpc_id, target, default_val, transition_ms, curve, bypass_interp, now, sr)
+                rtpc_dirty = true
+            }
+            .SetSwitch { group_id, switch_id, obj_id } => {
+                let obj_opt: Option<u64> = if obj_id != 0u64 && obj_id != wwise_engine.INVALID_GAME_OBJECT {
+                    .Some(obj_id)
+                } else {
+                    .None
+                }
+                if (try r.set_switch(project, group_id, switch_id, obj_opt)).err() is .Some(e) {
+                    r.record_note("cmd_set_switch_${e.kind_tag()}_$group_id")
+                }
+            }
+            .SetState { group_id, state_id } => {
+                if (try r.set_state(project, group_id, state_id)).err() is .Some(e) {
+                    r.record_note("cmd_set_state_${e.kind_tag()}_$group_id")
+                }
+            }
+            .PostTrigger { trigger_id } => {
+                if (try r.post_trigger(project, trigger_id)).err() is .Some(e) {
+                    r.record_note("cmd_post_trigger_${e.kind_tag()}_$trigger_id")
+                }
+            }
+            .PostEvent {
+                playing_id,
+                event_id,
+                game_obj_id,
+                flags,
+                callback_va,
+                cookie,
+                external_sources,
+                ext_decoded
+            } => {
+                let post_res = try r.post_event_with_decoded(
+                    project,
+                    event_id,
+                    now,
+                    playing_id,
+                    game_obj_id,
+                    move external_sources,
+                    move ext_decoded
+                )
+                if move post_res is .Err(e) {
+                    r.record_note("cmd_post_event_${e.kind_tag()}_$event_id")
+                }
+                playing.insert(
+                    playing_id,
+                    PlayingTracker {
+                        playing_id
+                        event_id
+                        game_obj_id
+                        flags
+                        callback_va
+                        cookie
+                        duration_sent: false
+                        music_seg_prev_sec: Map.new()
+                    }
+                )
+            }
+            .ExecuteActionOnEvent { event_id, action_type, game_obj_id, transition_ms, curve, playing_id } => {
+                let obj_opt: Option<u64> = if game_obj_id != 0u64 && game_obj_id != wwise_engine.INVALID_GAME_OBJECT {
+                    .Some(game_obj_id)
+                } else {
+                    .None
+                }
+                r.execute_action_on_event(
+                    project,
+                    event_id,
+                    action_type,
+                    obj_opt,
+                    transition_ms,
+                    clamp_curve_u32(curve),
+                    playing_id
+                )
+            }
+            .SeekOnEvent { event_id, game_obj_id, position_ms, percent, playing_id } => {
+                let obj_opt: Option<u64> = if game_obj_id != 0u64 && game_obj_id != wwise_engine.INVALID_GAME_OBJECT {
+                    .Some(game_obj_id)
+                } else {
+                    .None
+                }
+                if percent is .Some(pct) {
+                    r.seek_on_event(event_id, obj_opt, pct, true, playing_id)
+                } else if position_ms is .Some(ms) {
+                    r.seek_on_event(event_id, obj_opt, ms.to_f32(), false, playing_id)
+                }
+            }
+            .StopAll { game_obj_id } => {
+                let obj_opt: Option<u64> = if game_obj_id != 0u64 && game_obj_id != wwise_engine.INVALID_GAME_OBJECT {
+                    .Some(game_obj_id)
+                } else {
+                    .None
+                }
+                r.stop_all(obj_opt)
+            }
+            .StopPlayingId { playing_id, transition_ms, curve } => {
+                r.stop_playing_id(playing_id, transition_ms, clamp_curve_u32(curve))
+            }
+        }
+    }
+
+    if rtpc_dirty {
+        r.refresh_voices_rtpc(project)
+    }
+}
+
+priv fn current_rtpc_for_target<S>(
+    gs: wwise_engine.params.GameState,
+    project: wwise_engine.project.Project<S>,
+    rtpc_id: u32,
+    target: RtpcTarget
+) -> f32 {
+    match target {
+        .Global => gs.params.lookup(rtpc_id) ?? project.param_default(rtpc_id)
+        .GameObject(obj) => gs.obj_params.lookup(wwise_engine.PairU64U32 { a: obj, b: rtpc_id })
+            ?? (gs.params.lookup(rtpc_id) ?? project.param_default(rtpc_id))
+        .PlayingId(pid) => gs.playing_id_params.lookup(wwise_engine.PairU32 { a: pid, b: rtpc_id })
+            ?? (gs.params.lookup(rtpc_id) ?? project.param_default(rtpc_id))
+    }
+}
+
+priv fn schedule_rtpc_change<S>(
+    mut r: wwise_engine.render.RendererState,
+    project: wwise_engine.project.Project<S>,
+    mut rtpc_ramps: Map<RtpcRampKey, RtpcRamp>,
+    rtpc_id: u32,
+    target: RtpcTarget,
+    value: f32,
+    transition_ms: i32,
+    curve: i32,
+    bypass_interp: bool,
+    now: u64,
+    sr: f64
+) {
+    let cur = current_rtpc_for_target(r.gs, project, rtpc_id, target)
+    let key = RtpcRampKey { rtpc_id, target }
+    if transition_ms <= 0i32 || bypass_interp || std.f32.abs(value - cur) <= 1e-7f32 {
+        let _ = rtpc_ramps.remove(key)
+        apply_rtpc_target(mut r.gs, rtpc_id, target, value)
+    } else {
+        let dur_samples = wwise_engine.max_u64(
+            wwise_engine.f64_to_u64_clamped(std.f64.round(transition_ms.to_f64() * 0.001f64 * sr)),
+            1u64
+        )
+        rtpc_ramps.insert(
+            key,
+            RtpcRamp {
+                rtpc_id
+                target
+                start_val: cur
+                end_val: value
+                start_sample: now
+                duration_samples: dur_samples
+                curve: clamp_curve_u32(curve).to_u8()
+            }
+        )
+    }
+}
+
+priv fn apply_rtpc_target(
+    mut gs: wwise_engine.params.GameState,
+    rtpc_id: u32,
+    target: RtpcTarget,
+    val: f32
+) {
+    match target {
+        .Global => gs.params.insert(rtpc_id, val)
+        .GameObject(obj) => gs.obj_params.insert(wwise_engine.PairU64U32 { a: obj, b: rtpc_id }, val)
+        .PlayingId(pid) => gs.playing_id_params.insert(wwise_engine.PairU32 { a: pid, b: rtpc_id }, val)
+    }
+}
+
+/// Evaluate one normalized RTPC ramp sample using Wwise's exact polynomial
+/// transition curve (`wwise_dsp.math.ak_interpolate`, matching quadratic Log1/Exp1
+/// rather than the `t^1.41` approximation). Curve `9` (`Constant`) holds `start_val`.
+pub fn eval_rtpc_ramp(t: f32, start_val: f32, end_val: f32, curve: u32) -> f32 {
+    let ct = wwise_dsp.clamp_f32(t, 0.0f32, 1.0f32, 0.0f32)
+    if curve == 9u32 {
+        start_val
+    } else if curve <= 8u32 {
+        wwise_dsp.math.ak_interpolate(ct, start_val, end_val, curve)
+    } else {
+        wwise_dsp.math.ak_interpolate(ct, start_val, end_val, 4u32)
+    }
+}
+
+priv fn step_rtpc_ramps<S: wwise_format.data.AudioDataSource>(
+    mut r: wwise_engine.render.RendererState,
+    project: wwise_engine.project.Project<S>,
+    mut rtpc_ramps: Map<RtpcRampKey, RtpcRamp>
+) {
+    if rtpc_ramps.is_empty() {
+        return
+    }
+    let now = std.u64.saturating_add(r.now(), wwise_engine.FRAME)
+    let finished: Vec<RtpcRampKey> = []
+    let keys = rtpc_ramps.keys_view()
+    let vals = rtpc_ramps.values_view()
+    for i in 0u64..keys.len() {
+        let ramp = vals[i]
+        let elapsed = std.u64.saturating_sub(now, ramp.start_sample)
+        if elapsed >= ramp.duration_samples {
+            apply_rtpc_target(mut r.gs, ramp.rtpc_id, ramp.target, ramp.end_val)
+            finished.push(keys[i])
+        } else {
+            let denom = wwise_engine.max_u64(ramp.duration_samples, 1u64)
+            let t = wwise_dsp.clamp_f32((elapsed.to_f64() / denom.to_f64()).to_f32(), 0.0f32, 1.0f32, 0.0f32)
+            let val = eval_rtpc_ramp(t, ramp.start_val, ramp.end_val, ramp.curve.to_u32())
+            apply_rtpc_target(mut r.gs, ramp.rtpc_id, ramp.target, val)
+        }
+    }
+    for i in 0u64..finished.len() {
+        let _ = rtpc_ramps.remove(finished[i])
+    }
+    r.refresh_voices_rtpc(project)
+}
+
+/// Parse a `0x30`-byte little-endian `AkWorldTransform`:
+/// `front` (`3 x f32` @ `+0x00`), `top` (`3 x f32` @ `+0x0c`), `pos` (`3 x f64` @ `+0x18`).
+pub fn parse_ak_world_transform(raw: [u8]) -> Option<wwise_dsp.spatial.atten.WorldTransform> {
+    if raw.len() < 0x30u64 {
+        return .None
+    }
+    let r = port_bytes.Reader.new(raw)
+    let res = try {
+        let f0 = r.f32_le()?
+        let f1 = r.f32_le()?
+        let f2 = r.f32_le()?
+        let t0 = r.f32_le()?
+        let t1 = r.f32_le()?
+        let t2 = r.f32_le()?
+        let p0 = r.f64_le()?
+        let p1 = r.f64_le()?
+        let p2 = r.f64_le()?
+        wwise_dsp.spatial.atten.WorldTransform {
+            front: [f0, f1, f2]
+            top: [t0, t1, t2]
+            pos: [p0, p1, p2]
+        }
+    }
+    res.ok()
+}

@@ -1,0 +1,858 @@
+/// `AkSyncType` synchronization points for music transitions and stingers.
+namespace wwise_engine.music.sync_type
+
+pub const IMMEDIATE: u32 = 0u32
+pub const NEXT_GRID: u32 = 1u32
+pub const NEXT_BAR: u32 = 2u32
+pub const NEXT_BEAT: u32 = 3u32
+pub const NEXT_MARKER: u32 = 4u32
+pub const NEXT_USER_MARKER: u32 = 5u32
+pub const ENTRY_MARKER: u32 = 6u32
+pub const EXIT_MARKER: u32 = 7u32
+pub const EXIT_NEVER: u32 = 8u32
+pub const LAST_EXIT_POSITION: u32 = 9u32
+
+/// `AkClipAutomationType` constants (SoundBank generator v112+).
+namespace wwise_engine.music.clip_auto
+
+pub const VOLUME: u32 = 0u32
+pub const LPF: u32 = 1u32
+pub const HPF: u32 = 2u32
+pub const FADE_IN: u32 = 3u32
+pub const FADE_OUT: u32 = 4u32
+
+/// Interactive music scheduling helpers for `MusicTrack`, `MusicSegment`,
+/// `MusicRanSeqCntr`, `MusicSwitchCntr`, transition rules, and stingers.
+namespace wwise_engine.music
+
+/// Known Wwise Entry marker cue IDs.
+pub const MARKER_ENTRY_IDS: [u32; 4] = [43_573_010u32, 1_408_807_229u32, 2_184_290_995u32, 0u32]
+
+/// Known Wwise Exit marker cue IDs.
+pub const MARKER_EXIT_IDS: [u32; 4] = [1_539_036_744u32, 1_652_161_569u32, 26_822_469u32, 1u32]
+
+/// Return `true` if `id` is a recognized Wwise Entry marker cue ID.
+pub fn is_entry_marker_id(id: u32) -> bool {
+    for i in 0u64..4u64 {
+        if MARKER_ENTRY_IDS[i] == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Return `true` if `id` is a recognized Wwise Exit marker cue ID.
+pub fn is_exit_marker_id(id: u32) -> bool {
+    for i in 0u64..4u64 {
+        if MARKER_EXIT_IDS[i] == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Convert milliseconds (`f64`) to engine samples at 48 kHz (`i64`, preserving sign).
+pub fn ms_to_samples_i64(ms: f64) -> i64 {
+    wwise_engine.f64_to_i64_clamped(std.f64.round(ms * wwise_engine.RATE.to_f64() / 1000.0f64))
+}
+
+/// Convert non-negative milliseconds (`f64`) to engine samples at 48 kHz (`u64`).
+pub fn ms_to_samples_u64(ms: f64) -> u64 {
+    if !(ms > 0.0f64) {
+        return 0u64
+    }
+    wwise_engine.f64_to_u64_clamped(std.f64.round(ms * wwise_engine.RATE.to_f64() / 1000.0f64))
+}
+
+/// Entry, exit, and total duration bounds (ms and 48 kHz samples) for a `MusicSegment`.
+@derive(Copy)
+pub struct SegmentBounds {
+    pub entry_ms: f64
+    pub exit_ms: f64
+    pub duration_ms: f64
+    pub entry_samples: u64
+    pub exit_samples: u64
+    pub duration_samples: u64
+}
+
+/// Extract entry, exit, and duration bounds from `seg`.
+pub fn SegmentBounds.from_segment(seg: wwise_format.bnk.hirc.MusicSegment) -> SegmentBounds {
+    let dur_ms = wwise_engine.max_f64(seg.duration_ms, 0.0f64)
+    let entry_ms = 0.0f64
+    let found_entry = for i in 0u64..seg.markers.len() {
+        let m = seg.markers[i]
+        if is_entry_marker_id(m.id) {
+            entry_ms = wwise_engine.clamp_f64(m.position_ms, 0.0f64, dur_ms, 0.0f64)
+            break true
+        }
+    } else {
+        false
+    }
+    if !found_entry && !seg.markers.is_empty() {
+        entry_ms = wwise_engine.clamp_f64(seg.markers[0].position_ms, 0.0f64, dur_ms, 0.0f64)
+    }
+
+    let exit_ms = dur_ms
+    let n = seg.markers.len()
+    let found_exit = for rev in 0u64..n {
+        let m = seg.markers[n - 1u64 - rev]
+        if is_exit_marker_id(m.id) {
+            exit_ms = wwise_engine.clamp_f64(m.position_ms, entry_ms, dur_ms, dur_ms)
+            break true
+        }
+    } else {
+        false
+    }
+    if !found_exit && n > 0u64 {
+        exit_ms = wwise_engine.clamp_f64(seg.markers[n - 1u64].position_ms, entry_ms, dur_ms, dur_ms)
+    }
+
+    let entry_samples = ms_to_samples_u64(entry_ms)
+    let exit_samples = wwise_engine.max_u64(ms_to_samples_u64(exit_ms), entry_samples)
+    let duration_samples = wwise_engine.max_u64(ms_to_samples_u64(dur_ms), exit_samples)
+    SegmentBounds {
+        entry_ms
+        exit_ms
+        duration_ms: dur_ms
+        entry_samples
+        exit_samples
+        duration_samples
+    }
+}
+
+/// Length of the active segment body (`exit - entry`) in samples.
+pub fn SegmentBounds.active_len_samples(b: SegmentBounds) -> u64 {
+    std.u64.saturating_sub(b.exit_samples, b.entry_samples)
+}
+
+/// Compute the next synchronization sample (`>= now`) for a segment whose
+/// timeline origin (`t = 0`) sits at `seg_origin_sample`.
+pub fn compute_sync_point(
+    seg: wwise_format.bnk.hirc.MusicSegment,
+    meter_override: Option<wwise_format.bnk.hirc.MeterInfo>,
+    seg_origin_sample: u64,
+    now: u64,
+    sync_play_at: u32,
+    cue_filter_hash: u32
+) -> Option<u64> {
+    let bounds = SegmentBounds.from_segment(seg)
+    let entry_abs = std.u64.saturating_add(seg_origin_sample, bounds.entry_samples)
+    let exit_abs = std.u64.saturating_add(seg_origin_sample, bounds.exit_samples)
+    let meter = meter_override ?? seg.music.meter
+
+    match sync_play_at {
+        sync_type.IMMEDIATE => .Some(now)
+        sync_type.ENTRY_MARKER => .Some(if now <= entry_abs { entry_abs } else { exit_abs })
+        sync_type.EXIT_MARKER | sync_type.LAST_EXIT_POSITION => .Some(wwise_engine.max_u64(exit_abs, now))
+        sync_type.EXIT_NEVER => .None
+        sync_type.NEXT_GRID | sync_type.NEXT_BEAT | sync_type.NEXT_BAR => {
+            let tempo = if meter.tempo > 0.0f32 { meter.tempo.to_f64() } else { 120.0f64 }
+            let beat_val = if meter.time_sig_beat_value > 0u8 { meter.time_sig_beat_value.to_f64() } else { 4.0f64 }
+            let num_beats = if meter.time_sig_num_beats > 0u8 { meter.time_sig_num_beats.to_f64() } else { 4.0f64 }
+            let beat_ms = (60_000.0f64 / tempo) * (4.0f64 / beat_val)
+            let bar_ms = beat_ms * num_beats
+            let grid_ms = if meter.grid_period > 0.0f64 { meter.grid_period } else { beat_ms }
+            let step_ms = match sync_play_at {
+                sync_type.NEXT_GRID => grid_ms
+                sync_type.NEXT_BAR => bar_ms
+                _ => beat_ms
+            }
+            let step_samples = wwise_engine.max_u64(ms_to_samples_u64(step_ms), 1u64)
+            let offset_samples = ms_to_samples_u64(wwise_engine.max_f64(meter.grid_offset, 0.0f64))
+            let anchor = std.u64.saturating_add(entry_abs, offset_samples)
+            if now <= anchor {
+                .Some(anchor)
+            } else {
+                let elapsed = now - anchor
+                let k = (elapsed - 1u64) / step_samples + 1u64
+                .Some(std.u64.saturating_add(anchor, std.u64.saturating_mul(k, step_samples)))
+            }
+        }
+        sync_type.NEXT_MARKER | sync_type.NEXT_USER_MARKER => {
+            let user_only = sync_play_at == sync_type.NEXT_USER_MARKER
+            let best: Option<u64> = .None
+            for i in 0u64..seg.markers.len() {
+                let m = seg.markers[i]
+                if user_only && (is_entry_marker_id(m.id) || is_exit_marker_id(m.id)) {
+                    continue
+                }
+                if cue_filter_hash != 0u32 && m.id != cue_filter_hash {
+                    continue
+                }
+                let m_abs = std.u64.saturating_add(seg_origin_sample, ms_to_samples_u64(m.position_ms))
+                if m_abs >= now {
+                    let take = match best {
+                        .Some(b) => m_abs < b
+                        .None => true
+                    }
+                    if take {
+                        best = .Some(m_abs)
+                    }
+                }
+            }
+            match best {
+                .Some(b) => .Some(b)
+                .None => .Some(wwise_engine.max_u64(exit_abs, now))
+            }
+        }
+        _ => .Some(now)
+    }
+}
+
+/// Computed schedule and source frame slices for a `TrackSrcInfo` clip.
+pub struct ScheduledClip {
+    pub clip_index: u64
+    pub track_id: u32
+    pub source_id: u32
+    pub event_id: u32
+    pub start_sample: u64
+    pub end_sample: u64
+    pub clip_origin_sample: u64
+    pub pcm_segments: Vec<(u64, u64)>
+    pub automations: Vec<wwise_format.bnk.hirc.ClipAutomation>
+}
+
+priv fn ms_to_src_frames(ms: f64, src_rate: u32, pcm_frames: u64) -> u64 {
+    if !(ms > 0.0f64) {
+        return 0u64
+    }
+    let f = wwise_engine.f64_to_u64_clamped(std.f64.round(ms * src_rate.to_f64() / 1000.0f64))
+    wwise_engine.min_u64(f, pcm_frames)
+}
+
+/// Schedule a `TrackSrcInfo` clip within a segment window `[window_start_ms, window_end_ms]`.
+pub fn schedule_track_clip(
+    clip_index: u64,
+    clip: wwise_format.bnk.hirc.TrackSrcInfo,
+    pcm_frames: u64,
+    src_rate: u32,
+    seg_origin_sample: u64,
+    window_start_ms: f64,
+    window_end_ms: f64,
+    all_automations: [wwise_format.bnk.hirc.ClipAutomation]
+) -> Option<ScheduledClip> {
+    if pcm_frames == 0u64 || src_rate == 0u32 || !(clip.src_duration > 0.0f64) {
+        return .None
+    }
+    let threshold = 1.0f64 / wwise_engine.RATE.to_f64()
+    let fbt = clip.begin_trim_offset
+    let fet = clip.end_trim_offset
+    if fbt < 0.0f64 && fbt > -threshold {
+        fbt = 0.0f64
+        if fet > 0.0f64 && fet < threshold {
+            fet = 0.0f64
+        }
+    }
+    let clip_start_ms = wwise_engine.max_f64(clip.play_at + fbt, 0.0f64)
+    let clip_end_ms = clip.play_at + clip.src_duration + fet
+    if !(clip_end_ms > clip_start_ms) {
+        return .None
+    }
+    let eff_start_ms = wwise_engine.max_f64(clip_start_ms, window_start_ms)
+    let eff_end_ms = wwise_engine.min_f64(clip_end_ms, window_end_ms)
+    if !(eff_end_ms > eff_start_ms) {
+        return .None
+    }
+    let base_src_offset_ms = if fbt >= 0.0f64 {
+        fbt
+    } else {
+        std.f64.rem_euclid(fbt, clip.src_duration)
+    }
+    let window_skip_ms = eff_start_ms - clip_start_ms
+    let play_dur_ms = eff_end_ms - eff_start_ms
+
+    let total_src_needed = wwise_engine.max_u64(
+        wwise_engine.f64_to_u64_clamped(std.f64.round(play_dur_ms * src_rate.to_f64() / 1000.0f64)),
+        1u64
+    )
+    let wrapped_ms = std.f64.rem_euclid(base_src_offset_ms + window_skip_ms, clip.src_duration)
+    let cur_src_pos = ms_to_src_frames(wrapped_ms, src_rate, pcm_frames)
+    if cur_src_pos >= pcm_frames {
+        cur_src_pos = 0u64
+    }
+
+    let remaining = total_src_needed
+    let pcm_segments: Vec<(u64, u64)> = []
+    while remaining > 0u64 {
+        let avail = std.u64.saturating_sub(pcm_frames, cur_src_pos)
+        if avail == 0u64 {
+            cur_src_pos = 0u64
+            continue
+        }
+        let take = wwise_engine.min_u64(remaining, avail)
+        pcm_segments.push((cur_src_pos, cur_src_pos + take))
+        remaining -= take
+        cur_src_pos = 0u64
+    }
+
+    let clip_origin_sample = std.u64.saturating_add(seg_origin_sample, ms_to_samples_u64(clip_start_ms))
+    let start_sample = std.u64.saturating_add(seg_origin_sample, ms_to_samples_u64(eff_start_ms))
+    let end_sample = std.u64.saturating_add(seg_origin_sample, ms_to_samples_u64(eff_end_ms))
+    if end_sample <= start_sample {
+        return .None
+    }
+
+    let automations: Vec<wwise_format.bnk.hirc.ClipAutomation> = []
+    for i in 0u64..all_automations.len() {
+        if all_automations[i].clip_index.to_u64() == clip_index {
+            automations.push(all_automations[i].clone())
+        }
+    }
+
+    .Some(ScheduledClip {
+        clip_index
+        track_id: clip.track_id
+        source_id: clip.source_id
+        event_id: clip.event_id
+        start_sample
+        end_sample
+        clip_origin_sample
+        pcm_segments
+        automations
+    })
+}
+
+/// Evaluate `ClipAutomation` curves at absolute sample `sample_at`.
+/// Returns `(linear_gain_multiplier, lpf_add, hpf_add)`.
+pub fn eval_clip_automations(
+    automations: [wwise_format.bnk.hirc.ClipAutomation],
+    clip_origin_sample: u64,
+    sample_at: u64
+) -> (f32, f32, f32) {
+    if automations.is_empty() {
+        return (1.0f32, 0.0f32, 0.0f32)
+    }
+    let t_sec = (std.u64.saturating_sub(sample_at, clip_origin_sample).to_f64() / wwise_engine.RATE.to_f64()).to_f32()
+    let gain = 1.0f32
+    let lpf = 0.0f32
+    let hpf = 0.0f32
+    for i in 0u64..automations.len() {
+        let auto = automations[i]
+        if auto.points.is_empty() {
+            continue
+        }
+        match auto.auto_type {
+            clip_auto.VOLUME => {
+                let is_raw_db = for pi in 0u64..auto.points.len() {
+                    if auto.points[pi].to < -1.001f32 {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                let y = wwise_dsp.math.eval_graph(auto.points.view_of(), 0u8, t_sec)
+                if is_raw_db {
+                    gain *= wwise_dsp.math.db_to_lin(y)
+                } else {
+                    gain *= wwise_dsp.clamp_f32(1.0f32 + y, 0.0f32, 4.0f32, 1.0f32)
+                }
+            }
+            clip_auto.FADE_IN | clip_auto.FADE_OUT => {
+                let y = wwise_dsp.math.eval_graph(auto.points.view_of(), 0u8, t_sec)
+                gain *= wwise_dsp.clamp_f32(y, 0.0f32, 1.0f32, 0.0f32)
+            }
+            clip_auto.LPF => lpf += wwise_dsp.math.eval_graph(auto.points.view_of(), 0u8, t_sec)
+            clip_auto.HPF => hpf += wwise_dsp.math.eval_graph(auto.points.view_of(), 0u8, t_sec)
+            _ => {}
+        }
+    }
+    (
+        gain,
+        wwise_dsp.clamp_f32(lpf, 0.0f32, 100.0f32, 0.0f32),
+        wwise_dsp.clamp_f32(hpf, 0.0f32, 100.0f32, 0.0f32)
+    )
+}
+
+priv fn find_u32_index(slice: [u32], needle: u32) -> Option<u32> {
+    for i in 0u64..slice.len() {
+        if slice[i] == needle {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Select the active sub-track index (`0..num_sub_track`) for a `MusicTrack`.
+pub fn select_sub_track(
+    track_id: u32,
+    track: wwise_format.bnk.hirc.MusicTrack,
+    gs: wwise_engine.params.GameState,
+    mut rng: wwise_dsp.rng.AkRng,
+    mut seq_state: Map<u32, u32>
+) -> Option<u32> {
+    let n = track.num_sub_track
+    if n == 0u32 {
+        return .None
+    }
+    match track.track_type {
+        0u8 => .Some(0u32)
+        1u8 => {
+            if n == 1u32 {
+                .Some(0u32)
+            } else {
+                let r = ((rng.next().to_u64() * n.to_u64()) >> 31u64).to_u32()
+                .Some(if r < n { r } else { n - 1u32 })
+            }
+        }
+        2u8 => {
+            let cur = seq_state.lookup(track_id) ?? 0u32
+            let picked = cur % n
+            seq_state.insert(track_id, (cur + 1u32) % n)
+            .Some(picked)
+        }
+        3u8 => {
+            let .Some(sw) = track.switch_info else { return .Some(0u32) }
+            let val_opt: Option<u32> = if sw.group_type == 1u8 {
+                gs.states.lookup(sw.group_id)
+            } else {
+                gs.switch_value(sw.group_id)
+            }
+            let val = val_opt ?? sw.default_switch
+            match find_u32_index(sw.switch_assoc.view_of(), val) {
+                .Some(idx) => .Some(idx)
+                .None => find_u32_index(sw.switch_assoc.view_of(), sw.default_switch)
+            }
+        }
+        _ => .Some(0u32)
+    }
+}
+
+@derive(Copy)
+priv struct TreeCandidate {
+    audio_id: u32
+    wildcards: u64
+    weight: u32
+    order: u64
+}
+
+priv fn collect_tree_candidates(
+    tree: wwise_format.bnk.hirc.DecisionTree,
+    arg_vals: [u32],
+    depth: u64,
+    idx: u64,
+    count: u64,
+    wildcards: u64,
+    parent_weight: u32,
+    mut out: Vec<TreeCandidate>
+) {
+    let n_nodes = tree.nodes.len()
+    let end = wwise_engine.min_u64(std.u64.saturating_add(idx, count), n_nodes)
+    if idx >= end || depth >= arg_vals.len() {
+        return
+    }
+    let target_key = arg_vals[depth]
+    let is_last = depth + 1u64 == arg_vals.len()
+
+    for i in idx..end {
+        let node = tree.nodes[i]
+        let matches_exact = target_key != 0u32 && node.key == target_key
+        let matches_wildcard = node.key == 0u32
+        if !matches_exact && !matches_wildcard {
+            continue
+        }
+        if node.weight == 0u16 || node.probability == 0u16 {
+            continue
+        }
+        let next_wildcards = wildcards + (if matches_exact { 0u64 } else { 1u64 })
+        let prod = (parent_weight.to_u64() * node.weight.to_u64()) / 50u64
+        let eff_weight = if prod == 0u64 {
+            1u32
+        } else if prod > std.u32.MAX.to_u64() {
+            std.u32.MAX
+        } else {
+            prod.to_u32()
+        }
+        let packed = node.child_or_audio
+        let ch_idx = (packed & 0xFFFFu32).to_u64()
+        let ch_cnt = (packed >> 16u32).to_u64()
+        let is_leaf = is_last
+            || ch_cnt == 0u64
+            || ch_idx >= n_nodes
+            || ch_cnt > n_nodes - ch_idx
+        if is_leaf {
+            out.push(TreeCandidate {
+                audio_id: packed
+                wildcards: next_wildcards
+                weight: eff_weight
+                order: out.len()
+            })
+        } else {
+            collect_tree_candidates(
+                tree,
+                arg_vals,
+                depth + 1u64,
+                ch_idx,
+                ch_cnt,
+                next_wildcards,
+                eff_weight,
+                mut out
+            )
+        }
+    }
+}
+
+/// Resolve a `DecisionTree` (`MusicSwitchCntr` / `DialogueEvent`) to a leaf audio node ID.
+pub fn resolve_decision_tree(
+    tree: wwise_format.bnk.hirc.DecisionTree,
+    gs: wwise_engine.params.GameState,
+    mut rng: wwise_dsp.rng.AkRng
+) -> Option<u32> {
+    if tree.nodes.is_empty() {
+        return .None
+    }
+    let max_depth = tree.arguments.len()
+    if max_depth == 0u64 {
+        return .Some(tree.nodes[0].child_or_audio)
+    }
+    let arg_vals: Vec<u32> = Vec.with_capacity(max_depth)
+    for i in 0u64..max_depth {
+        let arg = tree.arguments[i]
+        let val = if arg.1 == 1u8 {
+            gs.states.lookup(arg.0) ?? 0u32
+        } else {
+            gs.switch_value(arg.0) ?? 0u32
+        }
+        arg_vals.push(val)
+    }
+    let root_packed = tree.nodes[0].child_or_audio
+    let root_idx = (root_packed & 0xFFFFu32).to_u64()
+    let root_cnt = (root_packed >> 16u32).to_u64()
+    let n_nodes = tree.nodes.len()
+    let start_idx = root_idx
+    let start_cnt = root_cnt
+    if max_depth == 1u64 && (root_idx == 0u64 || root_cnt == 0u64 || root_idx > n_nodes || root_cnt > n_nodes - root_idx) {
+        start_idx = 0u64
+        start_cnt = n_nodes
+    }
+
+    let candidates: Vec<TreeCandidate> = []
+    collect_tree_candidates(
+        tree,
+        arg_vals.view_of(),
+        0u64,
+        start_idx,
+        start_cnt,
+        0u64,
+        50u32,
+        mut candidates
+    )
+    if candidates.is_empty() {
+        return .None
+    }
+    if tree.mode == 1u8 && candidates.len() > 1u64 {
+        let total_w = 0u64
+        for i in 0u64..candidates.len() {
+            total_w += candidates[i].weight.to_u64()
+        }
+        if total_w > 0u64 {
+            let draw = (rng.next().to_u64() * total_w) >> 31u64
+            let acc = 0u64
+            for i in 0u64..candidates.len() {
+                acc += candidates[i].weight.to_u64()
+                if draw < acc {
+                    return .Some(candidates[i].audio_id)
+                }
+            }
+        }
+    }
+    let best = candidates[0]
+    for i in 1u64..candidates.len() {
+        let c = candidates[i]
+        if c.wildcards < best.wildcards || (c.wildcards == best.wildcards && c.order < best.order) {
+            best = c
+        }
+    }
+    .Some(best.audio_id)
+}
+
+priv fn rule_matches_node<S>(
+    project: wwise_engine.project.Project<S>,
+    rule_ids: [u32],
+    target: u32
+) -> (bool, bool) {
+    if rule_ids.is_empty() {
+        return (true, false)
+    }
+    let any = false
+    for i in 0u64..rule_ids.len() {
+        let rid = rule_ids[i]
+        if rid == 0xFFFF_FFFFu32 || rid == 0u32 {
+            any = true
+            continue
+        }
+        if rid == target {
+            return (true, true)
+        }
+        let cur = target
+        let depth = 0u64
+        while cur != 0u32 && depth < 16u64 {
+            if cur == rid {
+                return (true, true)
+            }
+            cur = match project.node(cur) {
+                .Some(o) => o.with_node_base { n => n.direct_parent_id } ?? 0u32
+                .None => 0u32
+            }
+            depth += 1u64
+        }
+    }
+    (any, false)
+}
+
+/// Match the best `TransitionRule` index in `rules` for `src_id -> dst_id`.
+pub fn match_transition_rule_index<S>(
+    project: wwise_engine.project.Project<S>,
+    rules: [wwise_format.bnk.hirc.TransitionRule],
+    src_id: u32,
+    dst_id: u32
+) -> Option<u64> {
+    let best_idx: Option<u64> = .None
+    let best_spec = 0u8
+    for i in 0u64..rules.len() {
+        let rule = rules[i]
+        let (src_ok, src_exact) = rule_matches_node(project, rule.src_ids.view_of(), src_id)
+        let (dst_ok, dst_exact) = rule_matches_node(project, rule.dst_ids.view_of(), dst_id)
+        if !src_ok || !dst_ok {
+            continue
+        }
+        let spec: u8 = (if src_exact { 2u8 } else { 0u8 }) | (if dst_exact { 1u8 } else { 0u8 })
+        let take = match best_idx {
+            .None => true
+            .Some(_) => spec >= best_spec
+        }
+        if take {
+            best_idx = .Some(i)
+            best_spec = spec
+        }
+    }
+    best_idx
+}
+
+/// Runtime state for a `MusicRanSeqCntr` playlist tree.
+pub struct PlaylistRunnerState {
+    pub seq_index: Map<u32, u64>
+    pub recent: Map<u32, Vec<u64>>
+}
+
+pub fn PlaylistRunnerState.default() -> PlaylistRunnerState {
+    PlaylistRunnerState {
+        seq_index: Map.new()
+        recent: Map.new()
+    }
+}
+
+priv fn vec_u64_contains(xs: [u64], v: u64) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == v {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pick_random_child(
+    mut st: PlaylistRunnerState,
+    item: wwise_format.bnk.hirc.MusicPlaylistItem,
+    mut rng: wwise_dsp.rng.AkRng
+) -> u64 {
+    let n = item.children.len()
+    if n <= 1u64 {
+        return 0u64
+    }
+    let avoid = wwise_engine.min_u64(item.avoid_repeat_count.to_u64(), n - 1u64)
+    let history = st.recent.get_cloned(item.playlist_item_id) ?? []
+    let candidates: Vec<u64> = []
+    for i in 0u64..n {
+        if !vec_u64_contains(history.view_of(), i) {
+            candidates.push(i)
+        }
+    }
+    let pool: Vec<u64> = if candidates.is_empty() {
+        let all: Vec<u64> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            all.push(i)
+        }
+        all
+    } else {
+        candidates
+    }
+    let chosen = pool[0]
+    if item.is_using_weight {
+        let total_w = 0u64
+        for pi in 0u64..pool.len() {
+            let w = item.children[pool[pi]].weight.to_u64()
+            total_w += if w > 0u64 { w } else { 1u64 }
+        }
+        let draw = (rng.next().to_u64() * total_w) >> 31u64
+        let acc = 0u64
+        for pi in 0u64..pool.len() {
+            let ci = pool[pi]
+            let w = item.children[ci].weight.to_u64()
+            acc += if w > 0u64 { w } else { 1u64 }
+            if draw < acc {
+                chosen = ci
+                break
+            }
+        }
+    } else {
+        let k = (rng.next().to_u64() * pool.len()) >> 31u64
+        chosen = pool[wwise_engine.min_u64(k, pool.len() - 1u64)]
+    }
+    if avoid > 0u64 {
+        history.push(chosen)
+        if history.len() > avoid {
+            history.drop_front(history.len() - avoid)
+        }
+        st.recent.insert(item.playlist_item_id, move history)
+    }
+    chosen
+}
+
+priv fn collect_playlist_item(
+    mut st: PlaylistRunnerState,
+    item: wwise_format.bnk.hirc.MusicPlaylistItem,
+    mut rng: wwise_dsp.rng.AkRng,
+    max_segments: u64,
+    mut out: Vec<u32>
+) {
+    if out.len() >= max_segments {
+        return
+    }
+    let loops: u64 = if item.loop_count <= 0i16 {
+        wwise_engine.max_u64(max_segments, 1u64)
+    } else {
+        item.loop_count.to_u64()
+    }
+    let is_leaf = item.rs_type == 0xFFFF_FFFFu32 || item.children.is_empty()
+    if is_leaf {
+        if item.segment_id != 0u32 {
+            for _ in 0u64..loops {
+                if out.len() >= max_segments {
+                    break
+                }
+                out.push(item.segment_id)
+            }
+        }
+        return
+    }
+    let n = item.children.len()
+    for _ in 0u64..loops {
+        if out.len() >= max_segments {
+            break
+        }
+        match item.rs_type {
+            0u32 => {
+                for ci in 0u64..n {
+                    collect_playlist_item(mut st, item.children[ci], mut rng, max_segments, mut out)
+                    if out.len() >= max_segments {
+                        break
+                    }
+                }
+            }
+            1u32 => {
+                let cur = st.seq_index.lookup(item.playlist_item_id) ?? 0u64
+                let idx = cur % n
+                st.seq_index.insert(item.playlist_item_id, (cur + 1u64) % n)
+                collect_playlist_item(mut st, item.children[idx], mut rng, max_segments, mut out)
+                break
+            }
+            2u32 => {
+                for _ in 0u64..n {
+                    if out.len() >= max_segments {
+                        break
+                    }
+                    let idx = pick_random_child(mut st, item, mut rng)
+                    collect_playlist_item(mut st, item.children[idx], mut rng, max_segments, mut out)
+                }
+            }
+            3u32 => {
+                let idx = pick_random_child(mut st, item, mut rng)
+                collect_playlist_item(mut st, item.children[idx], mut rng, max_segments, mut out)
+                break
+            }
+            _ => {
+                for ci in 0u64..n {
+                    collect_playlist_item(mut st, item.children[ci], mut rng, max_segments, mut out)
+                    if out.len() >= max_segments {
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Expand a `MusicRanSeqCntr` playlist into up to `max_segments` segment IDs.
+pub fn PlaylistRunnerState.next_segments(
+    mut st: PlaylistRunnerState,
+    root: [wwise_format.bnk.hirc.MusicPlaylistItem],
+    mut rng: wwise_dsp.rng.AkRng,
+    max_segments: u64
+) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..root.len() {
+        collect_playlist_item(mut st, root[i], mut rng, max_segments, mut out)
+        if out.len() >= max_segments {
+            break
+        }
+    }
+    out
+}
+
+/// Look up stingers attached to `node_id` or its music ancestors matching `trigger_id`.
+pub fn find_stingers<S>(
+    project: wwise_engine.project.Project<S>,
+    node_id: u32,
+    trigger_id: u32
+) -> Vec<(u32, wwise_format.bnk.hirc.Stinger)> {
+    let out: Vec<(u32, wwise_format.bnk.hirc.Stinger)> = []
+    let cur = node_id
+    let depth = 0u64
+    while cur != 0u32 && depth < 16u64 {
+        let .Some(o) = project.node(cur) else { break }
+        match o.body {
+            .MusicSegment(s) => {
+                for i in 0u64..s.music.stingers.len() {
+                    let st = s.music.stingers[i]
+                    if st.trigger_id == trigger_id && st.segment_id != 0u32 {
+                        out.push((cur, st))
+                    }
+                }
+            }
+            .MusicRanSeqCntr(r) => {
+                for i in 0u64..r.trans.music.stingers.len() {
+                    let st = r.trans.music.stingers[i]
+                    if st.trigger_id == trigger_id && st.segment_id != 0u32 {
+                        out.push((cur, st))
+                    }
+                }
+            }
+            .MusicSwitchCntr(s) => {
+                for i in 0u64..s.trans.music.stingers.len() {
+                    let st = s.trans.music.stingers[i]
+                    if st.trigger_id == trigger_id && st.segment_id != 0u32 {
+                        out.push((cur, st))
+                    }
+                }
+            }
+            _ => {}
+        }
+        cur = o.with_node_base { n => n.direct_parent_id } ?? 0u32
+        depth += 1u64
+    }
+    out
+}
+
+/// Compute fade window `(start_sample, len_samples, curve)` from a `MusicFade`.
+pub fn music_fade_window(fade: wwise_format.bnk.hirc.MusicFade, anchor_sample: u64) -> Option<(u64, u64, u32)> {
+    if fade.transition_time <= 0i32 {
+        return .None
+    }
+    let len = ms_to_samples_u64(fade.transition_time.to_f64())
+    if len == 0u64 {
+        return .None
+    }
+    let off = ms_to_samples_i64(fade.fade_offset.to_f64())
+    let start = wwise_engine.add_u64_i64_sat(anchor_sample, off)
+    .Some((start, len, fade.fade_curve))
+}

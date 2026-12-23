@@ -1,0 +1,627 @@
+/// Pure in-memory renderer tests ported from `engine/render/tests.rs` plus
+/// Bug 3 regression tests for missing actions/nodes without trapping.
+namespace wwise_engine_tests
+
+test "switch cntr continuous validation and set_switch" {
+    let p = wwise_engine.project.Project.empty()
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x08u8
+        id: 1u32
+        offset: 0u64
+        size: 0u64
+        body: .Bus(empty_bus(0u32))
+    })
+    p.insert_hirc(make_sound_obj(101u32, 100u32, 0u32, 1001u32, 0.0f32))
+    p.insert_hirc(make_sound_obj(102u32, 100u32, 0u32, 1002u32, 0.0f32))
+    p.insert_hirc(make_sound_obj(103u32, 100u32, 0u32, 1003u32, 0.0f32))
+    let sw_node = empty_node_base()
+    sw_node.override_bus_id = 1u32
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x06u8
+        id: 100u32
+        offset: 0u64
+        size: 0u64
+        body: .SwitchCntr(wwise_format.bnk.hirc.SwitchCntr {
+            node: sw_node
+            group_type: 0u8
+            group_id: 50u32
+            default_switch: 1u32
+            continuous_validation: true
+            children: [101u32, 102u32, 103u32]
+            switches: [(1u32, [101u32, 103u32]), (2u32, [102u32, 103u32])]
+            params: [
+                wwise_format.bnk.hirc.SwitchNodeParams { node_id: 101u32, bits: 1u8, on_switch_mode: 1u8, fade_out_ms: 0i32, fade_in_ms: 0i32 },
+                wwise_format.bnk.hirc.SwitchNodeParams { node_id: 102u32, bits: 0u8, on_switch_mode: 1u8, fade_out_ms: 0i32, fade_in_ms: 0i32 },
+                wwise_format.bnk.hirc.SwitchNodeParams { node_id: 103u32, bits: 2u8, on_switch_mode: 1u8, fade_out_ms: 0i32, fade_in_ms: 0i32 },
+            ]
+        })
+    })
+    p.insert_hirc(make_play_action_obj(200u32, 100u32, 0u32, 0u32))
+    p.insert_hirc(make_event_obj(300u32, [200u32]))
+
+    let r = wwise_engine.render.RendererState.default()
+    r.insert_pcm(1001u32, make_pcm_mono(wwise_engine.FRAME * 4u64, 0.25f32))
+    r.insert_pcm(1002u32, make_pcm_mono(wwise_engine.FRAME * 4u64, 0.5f32))
+    r.insert_pcm(1003u32, make_pcm_mono(wwise_engine.FRAME * 4u64, 0.125f32))
+    r.post_event(p, 300u32, 0u64)?
+    let out: Vec<f32> = []
+    provide { wwise_dsp.VdspFfi } {
+        r.render_frame(p, mut out)?
+    }
+    assert r.voice_count() == 2u64
+
+    r.set_switch(p, 50u32, 2u32, .None)?
+    assert r.voice_count() == 3u64
+    assert r.voice_stop_at(0u64).is_some()
+    assert r.voice_stop_at(1u64).is_none()
+    assert r.voice_sound_id(2u64) == .Some(102u32)
+
+    r.set_switch(p, 50u32, 1u32, .None)?
+    assert r.voice_count() == 3u64
+}
+
+test "bus ducking and recovery" {
+    let p = wwise_engine.project.Project.empty()
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject { hirc_type: 0x08u8, id: 1u32, offset: 0u64, size: 0u64, body: .Bus(empty_bus(0u32)) })
+    let music_bus = empty_bus(1u32)
+    music_bus.max_duck_volume = -12.0f32
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject { hirc_type: 0x08u8, id: 2u32, offset: 0u64, size: 0u64, body: .Bus(move music_bus) })
+    let vo_bus = empty_bus(1u32)
+    vo_bus.ducks = [wwise_format.bnk.hirc.DuckInfo {
+        bus_id: 2u32
+        duck_volume: -6.0206f32
+        fade_out_ms: 0i32
+        fade_in_ms: 0i32
+        fade_curve: 4u8
+        target_prop: wwise_format.bnk.hirc.prop.BUS_VOLUME
+    }]
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject { hirc_type: 0x08u8, id: 3u32, offset: 0u64, size: 0u64, body: .Bus(move vo_bus) })
+    p.insert_hirc(make_sound_obj(101u32, 0u32, 2u32, 1001u32, 0.0f32))
+    p.insert_hirc(make_sound_obj(102u32, 0u32, 3u32, 1002u32, 0.0f32))
+    p.insert_hirc(make_play_action_obj(201u32, 101u32, 0u32, 0u32))
+    p.insert_hirc(make_play_action_obj(202u32, 102u32, 0u32, 0u32))
+    p.insert_hirc(make_event_obj(301u32, [201u32, 202u32]))
+
+    let r = wwise_engine.render.RendererState.new(
+        wwise_engine.params.GameState.default(),
+        wwise_engine.render.RenderOptions { out_channels: 1u64 }
+    )
+    r.insert_pcm(1001u32, make_pcm_mono(wwise_engine.FRAME * 3u64, 1.0f32))
+    r.insert_pcm(1002u32, make_pcm_mono(wwise_engine.FRAME, 0.0f32))
+    r.post_event(p, 301u32, 0u64)?
+
+    let f0: Vec<f32> = []
+    let f1: Vec<f32> = []
+    provide { wwise_dsp.VdspFfi } {
+        r.render_frame(p, mut f0)?
+        r.render_frame(p, mut f1)?
+    }
+    assert approx(f0[f0.len() - 1u64], 0.5f32, 0.02f32)
+    assert approx(f1[f1.len() - 1u64], 1.0f32, 0.02f32)
+}
+
+test "aux bus user and game sends mix into master" {
+    let p = wwise_engine.project.Project.empty()
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject { hirc_type: 0x08u8, id: 1u32, offset: 0u64, size: 0u64, body: .Bus(empty_bus(0u32)) })
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject { hirc_type: 0x12u8, id: 10u32, offset: 0u64, size: 0u64, body: .AuxBus(empty_bus(1u32)) })
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject { hirc_type: 0x12u8, id: 11u32, offset: 0u64, size: 0u64, body: .AuxBus(empty_bus(1u32)) })
+
+    let node = empty_node_base()
+    node.override_bus_id = 1u32
+    node.props = wwise_format.bnk.hirc.Props {
+        entries: [(wwise_format.bnk.hirc.prop.USER_AUX_SEND_VOLUME0, std.f32.to_bits(-6.0206f32))]
+    }
+    node.aux = wwise_format.bnk.hirc.AuxParams {
+        bits: 0x3Cu8
+        aux_ids: .Some([10u32, 0u32, 0u32, 0u32])
+        reflections_aux_bus: 0u32
+        span: (0u64, 0u64)
+    }
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x02u8
+        id: 101u32
+        offset: 0u64
+        size: 0u64
+        body: .Sound(wwise_format.bnk.hirc.Sound {
+            source: wwise_format.bnk.hirc.Source {
+                plugin_id: 0x0001_0001u32
+                stream_type: 0u8
+                source_id: 1001u32
+                in_memory_media_size: 0u32
+                source_bits: 0u8
+                plugin_params: .None
+            }
+            node
+        })
+    })
+    p.insert_hirc(make_play_action_obj(201u32, 101u32, 0u32, 0u32))
+    p.insert_hirc(make_event_obj(301u32, [201u32]))
+
+    let gs = wwise_engine.params.GameState.default()
+    gs.set_game_aux_sends([(11u32, -12.0412f32)])
+    let r = wwise_engine.render.RendererState.new(move gs, wwise_engine.render.RenderOptions { out_channels: 1u64 })
+    r.insert_pcm(1001u32, make_pcm_mono(wwise_engine.FRAME, 0.4f32))
+    r.post_event(p, 301u32, 0u64)?
+    let out: Vec<f32> = []
+    provide { wwise_dsp.VdspFfi } {
+        out = r.render(p)?
+    }
+    assert approx(out[wwise_engine.FRAME / 2u64], 0.70f32, 0.02f32)
+}
+
+test "max_num_instance virtualizes oldest voice and wakes on completion" {
+    let p = wwise_engine.project.Project.empty()
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject { hirc_type: 0x08u8, id: 1u32, offset: 0u64, size: 0u64, body: .Bus(empty_bus(0u32)) })
+    let node = empty_node_base()
+    node.override_bus_id = 1u32
+    node.props = wwise_format.bnk.hirc.Props { entries: [(wwise_format.bnk.hirc.prop.PRIORITY, std.f32.to_bits(50.0f32))] }
+    node.adv = wwise_format.bnk.hirc.AdvSettings {
+        bits: 0x12u8
+        virtual_queue_behavior: 2u8
+        max_num_instance: 1u16
+        below_threshold_behavior: 2u8
+        hdr_bits: 0u8
+    }
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x02u8
+        id: 101u32
+        offset: 0u64
+        size: 0u64
+        body: .Sound(wwise_format.bnk.hirc.Sound {
+            source: wwise_format.bnk.hirc.Source {
+                plugin_id: 0x0001_0001u32
+                stream_type: 0u8
+                source_id: 1001u32
+                in_memory_media_size: 0u32
+                source_bits: 0u8
+                plugin_params: .None
+            }
+            node
+        })
+    })
+    p.insert_hirc(make_play_action_obj(201u32, 101u32, 0u32, 0u32))
+    p.insert_hirc(make_event_obj(301u32, [201u32]))
+
+    let r = wwise_engine.render.RendererState.new(
+        wwise_engine.params.GameState.default(),
+        wwise_engine.render.RenderOptions { out_channels: 1u64 }
+    )
+    r.insert_pcm(1001u32, make_pcm_mono(wwise_engine.FRAME * 2u64, 0.5f32))
+    r.post_event(p, 301u32, 0u64)?
+    r.post_event(p, 301u32, 0u64)?
+
+    let f0: Vec<f32> = []
+    let f1: Vec<f32> = []
+    let f2: Vec<f32> = []
+    provide { wwise_dsp.VdspFfi } {
+        r.render_frame(p, mut f0)?
+        assert r.voice_slot_count() == 2u64
+        assert r.voice_state(0u64) == .Some(.Virtual)
+        assert r.voice_state(1u64) == .Some(.Playing)
+        assert approx(f0[wwise_engine.FRAME - 1u64], 0.5f32, 0.02f32)
+
+        r.render_frame(p, mut f1)?
+        assert r.voice_state(1u64) == .Some(.Done)
+
+        r.render_frame(p, mut f2)?
+        assert r.voice_state(0u64) == .Some(.Playing)
+        assert approx(f2[wwise_engine.FRAME - 1u64], 0.5f32, 0.02f32)
+    }
+}
+
+test "below threshold virtual voice advances cursor from elapsed time" {
+    let p = wwise_engine.project.Project.empty()
+    p.volume_threshold_db = -20.0f32
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject { hirc_type: 0x08u8, id: 1u32, offset: 0u64, size: 0u64, body: .Bus(empty_bus(0u32)) })
+    let node = empty_node_base()
+    node.override_bus_id = 1u32
+    node.props = wwise_format.bnk.hirc.Props { entries: [(wwise_format.bnk.hirc.prop.VOLUME, std.f32.to_bits(-30.0f32))] }
+    node.adv = wwise_format.bnk.hirc.AdvSettings {
+        bits: 0x10u8
+        virtual_queue_behavior: 1u8
+        max_num_instance: 0u16
+        below_threshold_behavior: 2u8
+        hdr_bits: 0u8
+    }
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x02u8
+        id: 101u32
+        offset: 0u64
+        size: 0u64
+        body: .Sound(wwise_format.bnk.hirc.Sound {
+            source: wwise_format.bnk.hirc.Source {
+                plugin_id: 0x0001_0001u32
+                stream_type: 0u8
+                source_id: 1001u32
+                in_memory_media_size: 0u32
+                source_bits: 0u8
+                plugin_params: .None
+            }
+            node
+        })
+    })
+    p.insert_hirc(make_play_action_obj(201u32, 101u32, 0u32, 0u32))
+    p.insert_hirc(make_event_obj(301u32, [201u32]))
+
+    let r = wwise_engine.render.RendererState.new(
+        wwise_engine.params.GameState.default(),
+        wwise_engine.render.RenderOptions { out_channels: 1u64 }
+    )
+    let samples = Vec.filled(wwise_engine.FRAME, 0.25f32)
+    samples.append_copy(Vec.filled(wwise_engine.FRAME, 0.75f32))
+    r.insert_pcm(1001u32, wwise_engine.render.Pcm {
+        rate: wwise_engine.RATE
+        layout: wwise_dsp.speakers.MONO
+        data: [move samples]
+        loop_points: .None
+        akd_gain: 1.0f32
+    })
+    r.post_event(p, 301u32, 0u64)?
+    let f0: Vec<f32> = []
+    let f1: Vec<f32> = []
+    provide { wwise_dsp.VdspFfi } {
+        r.render_frame(p, mut f0)?
+        assert r.voice_state(0u64) == .Some(.Virtual)
+        for i in 0u64..f0.len() {
+            assert f0[i] == 0.0f32
+        }
+        assert r.voice_seg_pos(0u64) == .Some(wwise_engine.FRAME)
+        r.set_voice_volume_and_gain(0u64, 0.0f32, 1.0f32)
+        r.render_frame(p, mut f1)?
+        assert r.voice_state(0u64) == .Some(.Done)
+        assert approx(f1[wwise_engine.FRAME - 1u64], 0.75f32, 0.02f32)
+    }
+}
+
+priv fn make_test_music_track(tid: u32, seg_id: u32, sid: u32) -> wwise_format.bnk.hirc.HircObject {
+    let n = empty_node_base()
+    n.override_bus_id = 1u32
+    n.direct_parent_id = seg_id
+    wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x0bu8
+        id: tid
+        offset: 0u64
+        size: 0u64
+        body: .MusicTrack(wwise_format.bnk.hirc.MusicTrack {
+            flags: 0u8
+            sources: [wwise_format.bnk.hirc.Source {
+                plugin_id: 0x0001_0001u32
+                stream_type: 0u8
+                source_id: sid
+                in_memory_media_size: 0u32
+                source_bits: 0u8
+                plugin_params: .None
+            }]
+            playlist: [wwise_format.bnk.hirc.TrackSrcInfo {
+                track_id: 0u32
+                source_id: sid
+                event_id: 0u32
+                play_at: 0.0f64
+                begin_trim_offset: 0.0f64
+                end_trim_offset: 0.0f64
+                src_duration: 30.0f64
+            }]
+            num_sub_track: 1u32
+            clip_automation: []
+            node: n
+            track_type: 0u8
+            switch_info: .None
+            look_ahead_time: 0i32
+        })
+    }
+}
+
+priv fn make_test_music_seg(sid: u32, tid: u32, entry_ms: f64, exit_ms: f64) -> wwise_format.bnk.hirc.HircObject {
+    let n = empty_node_base()
+    n.override_bus_id = 1u32
+    n.direct_parent_id = 100u32
+    wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x0au8
+        id: sid
+        offset: 0u64
+        size: 0u64
+        body: .MusicSegment(wwise_format.bnk.hirc.MusicSegment {
+            music: wwise_format.bnk.hirc.MusicNode {
+                flags: 0u8
+                node: n
+                children: [tid]
+                meter: empty_meter()
+                stingers: []
+            }
+            duration_ms: 30.0f64
+            markers: [
+                wwise_format.bnk.hirc.MusicMarker { id: 43_573_010u32, position_ms: entry_ms, name: "" },
+                wwise_format.bnk.hirc.MusicMarker { id: 1_539_036_744u32, position_ms: exit_ms, name: "" },
+            ]
+        })
+    }
+}
+
+test "music ranseq chains segments with pre-entry and post-exit overlap" {
+    let p = wwise_engine.project.Project.empty()
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject { hirc_type: 0x08u8, id: 1u32, offset: 0u64, size: 0u64, body: .Bus(empty_bus(0u32)) })
+    p.insert_hirc(make_test_music_track(11u32, 10u32, 1001u32))
+    p.insert_hirc(make_test_music_seg(10u32, 11u32, 0.0f64, 20.0f64))
+    p.insert_hirc(make_test_music_track(21u32, 20u32, 1002u32))
+    p.insert_hirc(make_test_music_seg(20u32, 21u32, 10.0f64, 30.0f64))
+
+    let rs_node = empty_node_base()
+    rs_node.override_bus_id = 1u32
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x0du8
+        id: 100u32
+        offset: 0u64
+        size: 0u64
+        body: .MusicRanSeqCntr(wwise_format.bnk.hirc.MusicRanSeqCntr {
+            trans: wwise_format.bnk.hirc.MusicTransNode {
+                music: wwise_format.bnk.hirc.MusicNode {
+                    flags: 0u8
+                    node: rs_node
+                    children: [10u32, 20u32]
+                    meter: empty_meter()
+                    stingers: []
+                }
+                rules: []
+            }
+            num_playlist_items: 3u32
+            playlist: [wwise_format.bnk.hirc.MusicPlaylistItem {
+                segment_id: 0u32
+                playlist_item_id: 1u32
+                rs_type: 0u32
+                loop_count: 1i16
+                loop_min: 0i16
+                loop_max: 0i16
+                weight: 50_000u32
+                avoid_repeat_count: 0u16
+                is_using_weight: false
+                is_shuffle: false
+                children: [
+                    wwise_format.bnk.hirc.MusicPlaylistItem {
+                        segment_id: 10u32
+                        playlist_item_id: 2u32
+                        rs_type: 0xFFFF_FFFFu32
+                        loop_count: 1i16
+                        loop_min: 0i16
+                        loop_max: 0i16
+                        weight: 50_000u32
+                        avoid_repeat_count: 0u16
+                        is_using_weight: false
+                        is_shuffle: false
+                        children: []
+                    },
+                    wwise_format.bnk.hirc.MusicPlaylistItem {
+                        segment_id: 20u32
+                        playlist_item_id: 3u32
+                        rs_type: 0xFFFF_FFFFu32
+                        loop_count: 1i16
+                        loop_min: 0i16
+                        loop_max: 0i16
+                        weight: 50_000u32
+                        avoid_repeat_count: 0u16
+                        is_using_weight: false
+                        is_shuffle: false
+                        children: []
+                    },
+                ]
+            }]
+        })
+    })
+    p.insert_hirc(make_play_action_obj(200u32, 100u32, 0u32, 0u32))
+    p.insert_hirc(make_event_obj(300u32, [200u32]))
+
+    let r = wwise_engine.render.RendererState.new(
+        wwise_engine.params.GameState.default(),
+        wwise_engine.render.RenderOptions { out_channels: 1u64 }
+    )
+    r.insert_pcm(1001u32, make_pcm_mono(1440u64, 0.4f32))
+    r.insert_pcm(1002u32, make_pcm_mono(1440u64, 0.3f32))
+    r.post_event(p, 300u32, 0u64)?
+    let out: Vec<f32> = []
+    provide { wwise_dsp.VdspFfi } {
+        out = r.render(p)?
+    }
+    // [0..480]: seg1 only (~0.4); [480..1440]: seg1+seg2 overlap (~0.7); [1440..1920]: seg2 only (~0.3).
+    assert out.len() >= 1920u64
+    assert approx(out[100u64], 0.4f32, 0.02f32)
+    assert approx(out[700u64], 0.7f32, 0.02f32)
+    assert approx(out[1600u64], 0.3f32, 0.02f32)
+}
+
+test "node and bus fx gain applies and offline render retires done voices" {
+    let p = wwise_engine.project.Project.empty()
+    let gain_raw = std.bytes.Bytes.new()
+    port_bytes.append_f32_le(mut gain_raw, -6.0206f32)
+    port_bytes.append_f32_le(mut gain_raw, 0.0f32)
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x10u8
+        id: 800u32
+        offset: 0u64
+        size: 0u64
+        body: .FxShareSet(wwise_format.bnk.hirc.FxBase {
+            plugin_id: wwise_dsp.fx.plugin_id.GAIN
+            params: .Some(std.bytes.Bytes.into_vec(move gain_raw))
+            media: []
+            rtpcs: []
+            states: wwise_format.bnk.hirc.StateChunk.empty()
+            property_values: []
+        })
+    })
+    let bus = empty_bus(0u32)
+    bus.fx = wwise_format.bnk.hirc.FxChain {
+        override_parent: false
+        bypass_bits: 0u8
+        bypass_pos: .None
+        slots: [wwise_format.bnk.hirc.FxSlot { index: 0u8, fx_id: 800u32, is_shareset: true, is_rendered: false }]
+    }
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject { hirc_type: 0x08u8, id: 1u32, offset: 0u64, size: 0u64, body: .Bus(move bus) })
+    p.insert_hirc(make_sound_obj(101u32, 0u32, 1u32, 1001u32, 0.0f32))
+    p.insert_hirc(make_play_action_obj(201u32, 101u32, 0u32, 0u32))
+    p.insert_hirc(make_event_obj(301u32, [201u32]))
+
+    let r = wwise_engine.render.RendererState.new(
+        wwise_engine.params.GameState.default(),
+        wwise_engine.render.RenderOptions { out_channels: 1u64, bus_fx: true }
+    )
+    r.insert_pcm(1001u32, make_pcm_mono(wwise_engine.FRAME * 2u64, 0.8f32))
+    r.post_event(p, 301u32, 0u64)?
+    let out: Vec<f32> = []
+    provide { wwise_dsp.VdspFfi } {
+        out = r.render(p)?
+    }
+    assert approx(out[100u64], 0.4f32, 0.02f32)
+    assert r.voice_slot_count() == 0u64
+    assert r.retired_voices().len() == 1u64
+    assert r.planned_end() == .Some(wwise_engine.FRAME * 2u64)
+}
+
+test "fade in to fade out handoff starts from current ratio" {
+    let p = wwise_engine.project.Project.empty()
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject { hirc_type: 0x08u8, id: 1u32, offset: 0u64, size: 0u64, body: .Bus(empty_bus(0u32)) })
+    p.insert_hirc(make_sound_obj(101u32, 0u32, 1u32, 1001u32, 0.0f32))
+    // 100 ms linear fade-in (10 ticks)
+    p.insert_hirc(make_play_action_obj(201u32, 101u32, 0u32, 100u32))
+    p.insert_hirc(make_event_obj(301u32, [201u32]))
+
+    let r = wwise_engine.render.RendererState.new(
+        wwise_engine.params.GameState.default(),
+        wwise_engine.render.RenderOptions { out_channels: 1u64 }
+    )
+    r.insert_pcm(1001u32, make_pcm_mono(wwise_engine.FRAME * 20u64, 1.0f32))
+    r.post_event(p, 301u32, 0u64)?
+    let out: Vec<f32> = []
+    provide { wwise_dsp.VdspFfi } {
+        for _ in 0u64..4u64 {
+            r.render_frame(p, mut out)?
+        }
+        let .Some(ratio_before) = r.voice_fade_ratio_at(0u64, r.now()) else { assert false; return }
+        assert ratio_before > 0.3f32 && ratio_before < 0.5f32
+        r.execute_action_on_event(p, 301u32, 0i32, .None, 100i32, 4u32, 0u32)
+        let .Some(fo) = r.voice_fade_out(0u64) else { assert false; return }
+        assert approx(fo.1, ratio_before, 1e-5f32)
+    }
+}
+
+test "passthrough bus gain staging matches exact stage counts" {
+    let vg = wwise_engine.render.voice_gain(0.0f32, 0.0f32, -3.0f32)
+    let expected = wwise_dsp.math.db_to_lin(0.0f32) * wwise_dsp.math.db_to_lin(0.0f32) * wwise_dsp.math.db_to_lin(-3.0f32)
+    assert vg == expected
+    assert wwise_engine.render.bus_gain(-3.0f32, -6.0f32, .Passthrough) == 1.0f32
+    assert wwise_engine.render.bus_gain(-3.0f32, -6.0f32, .Master) == wwise_dsp.math.db_to_lin(-3.0f32)
+    assert wwise_engine.render.bus_gain(-3.0f32, -6.0f32, .SubMix)
+        == wwise_dsp.math.db_to_lin(-3.0f32) * wwise_dsp.math.db_to_lin(-6.0f32)
+}
+
+// ---------------------------------------------------------------------------
+// Bug 3 regression: missing action / missing or wrong node returns cleanly
+// ---------------------------------------------------------------------------
+
+test "unloaded delayed action skips cleanly without panicking" {
+    let p = wwise_engine.project.Project.empty()
+    let bank = build_synthetic_bank(0x1111u32, 0x2222u32, 0x3333u32, 0x4444u32, 0x5555u32, 0x0001_0001u32, 0u32, 30u32)
+    let _ = p.load_bank_bytes("delayed.bnk", move bank)?
+    let r = wwise_engine.render.RendererState.default()
+    r.post_event(p, 0x2222u32, 0u64)?
+    // Unload bank before the delayed action fires!
+    assert p.unload_bank(0x1111u32)
+    assert r.missing_action_count == 0u64
+    let out: Vec<f32> = []
+    provide { wwise_dsp.VdspFfi } {
+        for _ in 0u64..5u64 {
+            r.render_frame(p, mut out)?
+        }
+    }
+    assert r.missing_action_count == 1u64
+    assert r.notes.contains("missing_action_${0x3333u32}")
+}
+
+test "probe_sound_pcm returns typed error on missing or non-sound node" {
+    let p = wwise_engine.project.Project.empty()
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x07u8
+        id: 77u32
+        offset: 0u64
+        size: 0u64
+        body: .ActorMixer(wwise_format.bnk.hirc.ActorMixer { node: empty_node_base(), children: [] })
+    })
+    let r = wwise_engine.render.RendererState.default()
+    let missing = try r.probe_sound_pcm(p, 9999u32)
+    assert missing is .Err(.NotFound { .. })
+    let wrong = try r.probe_sound_pcm(p, 77u32)
+    assert wrong is .Err(.InvalidNodeType { .. })
+}
+
+test "voice connection filter updates via rtpc and attenuates nyquist signal" {
+    let p = wwise_engine.project.Project.empty()
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x08u8
+        id: 1u32
+        offset: 0u64
+        size: 0u64
+        body: .Bus(empty_bus(0u32))
+    })
+    let n = empty_node_base()
+    n.override_bus_id = 1u32
+    n.rtpcs = [wwise_format.bnk.hirc.Rtpc {
+        rtpc_id: 900u32
+        rtpc_type: 0u8
+        accum: wwise_engine.params.rtpc_accum.EXCLUSIVE
+        param_id: wwise_engine.params.rtpc_param.LPF
+        curve_id: 1u32
+        scaling: 0u8
+        points: [
+            wwise_format.bnk.hirc.GraphPoint { from: 0.0f32, to: 10.0f32, interp: 4u32 },
+            wwise_format.bnk.hirc.GraphPoint { from: 1.0f32, to: 85.0f32, interp: 4u32 },
+        ]
+    }]
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x02u8
+        id: 10u32
+        offset: 0u64
+        size: 0u64
+        body: .Sound(wwise_format.bnk.hirc.Sound {
+            source: wwise_format.bnk.hirc.Source {
+                plugin_id: 0x0001_0001u32
+                stream_type: 0u8
+                source_id: 9001u32
+                in_memory_media_size: 0u32
+                source_bits: 0u8
+                plugin_params: .None
+            }
+            node: n
+        })
+    })
+    p.insert_hirc(make_play_action_obj(20u32, 10u32, 0u32, 0u32))
+    p.insert_hirc(make_event_obj(30u32, [20u32]))
+
+    let len = wwise_engine.FRAME * 4u64
+    let sig: Vec<f32> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        sig.push(if (i & 1u64) == 0u64 { 0.8f32 } else { -0.8f32 })
+    }
+    let r = wwise_engine.render.RendererState.default()
+    r.insert_pcm(9001u32, wwise_engine.render.Pcm {
+        rate: wwise_engine.RATE
+        layout: wwise_dsp.speakers.MONO
+        data: [move sig]
+        loop_points: .None
+        akd_gain: 1.0f32
+    })
+    r.gs.set_rtpc(900u32, 0.0f32)
+    r.post_event(p, 30u32, 0u64)?
+    let f_mild: Vec<f32> = []
+    let f_heavy1: Vec<f32> = []
+    let f_heavy2: Vec<f32> = []
+    provide { wwise_dsp.VdspFfi } {
+        r.render_frame(p, mut f_mild)?
+        r.set_rtpc_value(p, 900u32, 1.0f32, .None)
+        r.render_frame(p, mut f_heavy1)?
+        r.render_frame(p, mut f_heavy2)?
+    }
+    let e_mild = 0.0f64
+    let e_heavy2 = 0.0f64
+    for i in 0u64..f_mild.len() {
+        e_mild += (f_mild[i] * f_mild[i]).to_f64()
+        e_heavy2 += (f_heavy2[i] * f_heavy2[i]).to_f64()
+    }
+    assert e_mild > e_heavy2 * 10.0f64
+}

@@ -1,0 +1,670 @@
+/// Interactive music hierarchy playback (`MusicTrack`, `MusicSegment`,
+/// `MusicRanSeqCntr`, `MusicSwitchCntr`, transition rules, and stingers).
+namespace wwise_engine.render
+
+priv fn post_trigger_at<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    trigger_id: u32,
+    at: u64
+) fails { wwise_engine.EngineError } {
+    let active_segs: Vec<ActiveMusicSegment> = []
+    for i in 0u64..r.active_music_segments.len() {
+        let s = r.active_music_segments[i]
+        if s.origin_sample <= at && at < s.end_sample {
+            active_segs.push(s.clone())
+        }
+    }
+    if active_segs.is_empty() && !r.active_music_segments.is_empty() {
+        let last = r.active_music_segments.len() - 1u64
+        active_segs.push(r.active_music_segments[last].clone())
+    }
+    let fired_owners: Set<wwise_engine.PairU32> = Set.new()
+    for si in 0u64..active_segs.len() {
+        let aseg = active_segs[si]
+        let .Some(seg_obj) = project.node(aseg.segment_id) else { continue }
+        let .MusicSegment(seg) = seg_obj.body else { continue }
+        let candidates = wwise_engine.music.find_stingers(project, aseg.segment_id, trigger_id)
+        for oi in 0u64..aseg.owner_chain.len() {
+            let owner = aseg.owner_chain[oi]
+            let more = wwise_engine.music.find_stingers(project, owner, trigger_id)
+            for mi in 0u64..more.len() {
+                let st = more[mi]
+                let dup = for ci in 0u64..candidates.len() {
+                    if candidates[ci].0 == st.0 && candidates[ci].1.segment_id == st.1.segment_id {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !dup {
+                    candidates.push(st)
+                }
+            }
+        }
+        for ci in 0u64..candidates.len() {
+            let owner_id = candidates[ci].0
+            let stinger = candidates[ci].1
+            let fire_key = wwise_engine.PairU32 { a: owner_id, b: stinger.segment_id }
+            if fired_owners.contains(fire_key) {
+                continue
+            }
+            let dont_repeat_samples = wwise_engine.music.ms_to_samples_u64(
+                if stinger.dont_repeat_time > 0i32 { stinger.dont_repeat_time.to_f64() } else { 0.0f64 }
+            )
+            let trig_key = wwise_engine.PairU32 { a: owner_id, b: trigger_id }
+            if r.stinger_last_fired.lookup(trig_key) is .Some(last_at) {
+                if at < std.u64.saturating_add(last_at, dont_repeat_samples) {
+                    continue
+                }
+            }
+            let .Some(sync_at) = wwise_engine.music.compute_sync_point(
+                seg,
+                .None,
+                aseg.origin_sample,
+                at,
+                stinger.sync_play_at,
+                stinger.cue_filter_hash
+            ) else { continue }
+            r.stinger_last_fired.insert(trig_key, at)
+            fired_owners.insert(fire_key)
+            let stinger_entry_samples = match project.node(stinger.segment_id) {
+                .Some(o) => match o.body {
+                    .MusicSegment(ms) => wwise_engine.music.SegmentBounds.from_segment(ms).entry_samples
+                    _ => 0u64
+                }
+                .None => 0u64
+            }
+            let stinger_start = std.u64.saturating_sub(sync_at, stinger_entry_samples)
+            let play_pre_entry = sync_at >= stinger_entry_samples
+            let extra = [owner_id]
+            let _ = play_music_segment(
+                mut r,
+                project,
+                stinger.segment_id,
+                stinger_start,
+                play_pre_entry,
+                true,
+                .None,
+                extra
+            )?
+        }
+    }
+}
+
+priv fn build_node_chain<S>(project: wwise_engine.project.Project<S>, start_id: u32, extra_chain: [u32]) -> Vec<u32> {
+    let chain: Vec<u32> = []
+    let nid = start_id
+    while nid != 0u32 && chain.len() < 64u64 {
+        chain.push(nid)
+        nid = match project.node(nid) {
+            .Some(o) => o.with_node_base { n => n.direct_parent_id } ?? 0u32
+            .None => 0u32
+        }
+    }
+    for i in 0u64..extra_chain.len() {
+        let ec = extra_chain[i]
+        if !vec_u32_contains(chain.view_of(), ec) {
+            chain.push(ec)
+        }
+    }
+    chain
+}
+
+priv fn extend_chain(head: u32, extra_chain: [u32]) -> Vec<u32> {
+    let chain: Vec<u32> = [head]
+    for i in 0u64..extra_chain.len() {
+        let ec = extra_chain[i]
+        if !vec_u32_contains(chain.view_of(), ec) {
+            chain.push(ec)
+        }
+    }
+    chain
+}
+
+priv fn instantiate_node_fx<S: wwise_format.data.AudioDataSource>(
+    project: wwise_engine.project.Project<S>,
+    specs: [(u8, u32, u32)]
+) -> Vec<(u8, wwise_engine.fx.FxInstance)> {
+    let out: Vec<(u8, wwise_engine.fx.FxInstance)> = []
+    for i in 0u64..specs.len() {
+        let s = specs[i]
+        if wwise_engine.fx.FxInstance.from_project(project, s.1) is .Some(inst) {
+            out.push((s.0, move inst))
+        }
+    }
+    out
+}
+
+priv fn play_music_track<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    track_id: u32,
+    seg_origin_sample: u64,
+    window_start_ms: f64,
+    window_end_ms: f64,
+    fade: Option<Fade>,
+    extra_chain: [u32]
+) -> Option<u64> fails { wwise_engine.EngineError } {
+    let .Some(o) = project.node(track_id) else {
+        fail .NotFound { kind: "music_track", id: track_id }
+    }
+    let .MusicTrack(track) = o.body else {
+        fail .InvalidNodeType { id: track_id, expected: "MusicTrack", actual: o.hirc_type }
+    }
+    let .Some(sub_track) = wwise_engine.music.select_sub_track(
+        track_id,
+        track,
+        r.gs,
+        mut r.rng,
+        mut r.music_track_seq
+    ) else {
+        return .Some(seg_origin_sample)
+    }
+    let params = wwise_engine.params.resolve(project, r.gs, track_id, mut r.rng)?
+    let pnotes = params.notes.items_view()
+    for ni in 0u64..pnotes.len() {
+        r.notes.insert(pnotes[ni].clone())
+    }
+    let base_chain = build_node_chain(project, track_id, extra_chain)
+    let max_end: Option<u64> = .Some(seg_origin_sample)
+
+    for clip_idx in 0u64..track.playlist.len() {
+        let clip = track.playlist[clip_idx]
+        if clip.track_id != sub_track {
+            continue
+        }
+        if clip.event_id != 0u32 {
+            let ev_at = std.u64.saturating_add(
+                seg_origin_sample,
+                wwise_engine.music.ms_to_samples_u64(wwise_engine.max_f64(clip.play_at, 0.0f64))
+            )
+            if (try r.post_event(project, clip.event_id, ev_at)).err() is .Some(e) {
+                add_note(mut r, "clip_event_${e.kind_tag()}_${clip.event_id}")
+            }
+        }
+        let src_opt: Option<u64> = .None
+        for si in 0u64..track.sources.len() {
+            if track.sources[si].source_id == clip.source_id {
+                src_opt = .Some(si)
+                break
+            }
+        }
+        let .Some(si) = src_opt else { continue }
+        let src_res = try load_source_pcm(mut r, project, track.sources[si])
+        let (meta, media) = match move src_res {
+            .Ok(pair) => move pair
+            .Err(e) => {
+                add_note(mut r, "unsupported_source: $e")
+                continue
+            }
+        }
+        let .Some(sched) = wwise_engine.music.schedule_track_clip(
+            clip_idx,
+            clip,
+            meta.frames,
+            meta.rate,
+            seg_origin_sample,
+            window_start_ms,
+            window_end_ms,
+            track.clip_automation.view_of()
+        ) else { continue }
+        if r.voices.len() >= wwise_engine.MAX_VOICES {
+            fail .VoiceLimitExceeded { limit: wwise_engine.MAX_VOICES }
+        }
+        let ch = meta.channels
+        let res = wwise_dsp.resample.Resampler.new(ch, meta.rate, r.opts.resampler_fma)
+        res.set_pitch(params.pitch_cents, false)
+        let (matrix, ray_dry, ray_user_aux, ray_game_aux, ray_lpf, ray_hpf) =
+            spatial_eval(mut r, project, meta.layout, params)
+        let (folded_out_vol, folded_out_lpf, folded_out_hpf) =
+            params.fold_passthrough_buses(r.opts.bus_fx)
+        let base_lin = voice_gain(params.volume_db, params.makeup_db, folded_out_vol) * meta.akd_gain * ray_dry
+        let conn_lpf = wwise_dsp.clamp_f32(
+            wwise_engine.max_f32(params.lpf + folded_out_lpf, ray_lpf),
+            0.0f32,
+            100.0f32,
+            0.0f32
+        )
+        let conn_hpf = wwise_dsp.clamp_f32(
+            wwise_engine.max_f32(params.hpf + folded_out_hpf, ray_hpf),
+            0.0f32,
+            100.0f32,
+            0.0f32
+        )
+        let filter: Option<wwise_dsp.filter.ConnectionFilter> = if conn_lpf > 0.0f32 || conn_hpf > 0.0f32 {
+            .Some(wwise_dsp.filter.ConnectionFilter.new(conn_lpf, conn_hpf, ch, wwise_engine.RATE))
+        } else {
+            .None
+        }
+        let f_in: Option<Fade> = match fade {
+            .Some(f) => if f.len == 0u64 { .None } else { .Some(f) }
+            .None => .None
+        }
+        let end: Option<u64> = .Some(sched.end_sample)
+        max_end = combine_end(max_end, end)
+        let node_fx = instantiate_node_fx(project, params.node_fx.view_of())
+        let clip_start = sched.start_sample
+        let clip_origin = sched.clip_origin_sample
+        r.voices.push(Voice {
+            sound_id: track_id
+            playing_id: r.cur_playing_id
+            event_id: r.cur_event_id
+            game_object_id: r.cur_game_obj
+            chain: base_chain.clone()
+            params: params.clone()
+            meta
+            media
+            start: clip_start
+            state: .Scheduled
+            evicted_by_limit: false
+            segments: move sched.pcm_segments
+            seg: 0u64
+            seg_pos: 0u64
+            res
+            base_lin
+            ray_user_aux
+            ray_game_aux
+            ray_lpf
+            ray_hpf
+            prev_gain: .None
+            aux_prev_gain: Map.new()
+            aux_filters: Map.new()
+            node_fx
+            fade_in: f_in
+            fade_out: .None
+            stop_at: .None
+            end
+            matrix
+            filter
+            pause_fade: .None
+            clip_origin_sample: clip_origin
+            clip_automations: move sched.automations
+        })
+        r.bus_order_dirty = true
+    }
+    max_end
+}
+
+priv fn play_music_segment<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    segment_id: u32,
+    seg_origin_sample: u64,
+    play_pre_entry: bool,
+    play_post_exit: bool,
+    fade: Option<Fade>,
+    extra_chain: [u32]
+) -> Option<u64> fails { wwise_engine.EngineError } {
+    let .Some(o) = project.node(segment_id) else {
+        fail .NotFound { kind: "music_segment", id: segment_id }
+    }
+    let .MusicSegment(seg) = o.body else {
+        fail .InvalidNodeType { id: segment_id, expected: "MusicSegment", actual: o.hirc_type }
+    }
+    let bounds = wwise_engine.music.SegmentBounds.from_segment(seg)
+    let win_start_ms = if play_pre_entry { 0.0f64 } else { bounds.entry_ms }
+    let win_end_ms = if play_post_exit { bounds.duration_ms } else { bounds.exit_ms }
+    let chain = extend_chain(segment_id, extra_chain)
+    let entry_sample = std.u64.saturating_add(seg_origin_sample, bounds.entry_samples)
+    let exit_sample = std.u64.saturating_add(seg_origin_sample, bounds.exit_samples)
+    let end_sample = std.u64.saturating_add(seg_origin_sample, wwise_engine.music.ms_to_samples_u64(win_end_ms))
+    r.active_music_segments.push(ActiveMusicSegment {
+        owner_chain: chain.clone()
+        segment_id
+        playing_id: r.cur_playing_id
+        event_id: r.cur_event_id
+        game_object_id: r.cur_game_obj
+        origin_sample: seg_origin_sample
+        entry_sample
+        exit_sample
+        end_sample
+    })
+    let max_end: Option<u64> = .Some(end_sample)
+    for ci in 0u64..seg.music.children.len() {
+        let e = play_music_track(
+            mut r,
+            project,
+            seg.music.children[ci],
+            seg_origin_sample,
+            win_start_ms,
+            win_end_ms,
+            fade,
+            chain.view_of()
+        )?
+        max_end = combine_end(max_end, e)
+    }
+    max_end
+}
+
+priv fn play_music_ranseq<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    ranseq_id: u32,
+    at: u64,
+    fade: Option<Fade>,
+    extra_chain: [u32]
+) -> Option<u64> fails { wwise_engine.EngineError } {
+    let .Some(o) = project.node(ranseq_id) else {
+        fail .NotFound { kind: "music_ranseq", id: ranseq_id }
+    }
+    let .MusicRanSeqCntr(cntr) = o.body else {
+        fail .InvalidNodeType { id: ranseq_id, expected: "MusicRanSeqCntr", actual: o.hirc_type }
+    }
+    let runner = match r.music_playlists.remove(ranseq_id) {
+        .Some(st) => st
+        .None => wwise_engine.music.PlaylistRunnerState.default()
+    }
+    let seg_ids = runner.next_segments(cntr.playlist.view_of(), mut r.rng, 32u64)
+    r.music_playlists.insert(ranseq_id, move runner)
+    if seg_ids.is_empty() {
+        return .Some(at)
+    }
+    let chain = extend_chain(ranseq_id, extra_chain)
+    let horizon = render_horizon(r)
+    let cur_entry_sample = at
+    let max_end: Option<u64> = .Some(at)
+    let prev_seg_id = 0u32
+    for i in 0u64..seg_ids.len() {
+        let seg_id = seg_ids[i]
+        let .Some(so) = project.node(seg_id) else { continue }
+        let .MusicSegment(seg) = so.body else { continue }
+        let bounds = wwise_engine.music.SegmentBounds.from_segment(seg)
+        let rule_idx = wwise_engine.music.match_transition_rule_index(
+            project,
+            cntr.trans.rules.view_of(),
+            prev_seg_id,
+            seg_id
+        )
+        let play_pre_entry = match rule_idx {
+            .Some(ri) => cntr.trans.rules[ri].play_pre_entry
+            .None => true
+        }
+        let play_post_exit = match rule_idx {
+            .Some(ri) => cntr.trans.rules[ri].play_post_exit
+            .None => true
+        }
+        let seg_origin = if i == 0u64 {
+            if play_pre_entry && cur_entry_sample >= bounds.entry_samples {
+                cur_entry_sample - bounds.entry_samples
+            } else {
+                cur_entry_sample
+            }
+        } else {
+            std.u64.saturating_sub(cur_entry_sample, bounds.entry_samples)
+        }
+        if seg_origin >= horizon && i > 0u64 {
+            break
+        }
+        let anchor = if i == 0u64 { seg_origin } else { cur_entry_sample }
+        let rule_fade: Option<Fade> = match rule_idx {
+            .Some(ri) => match wwise_engine.music.music_fade_window(cntr.trans.rules[ri].dst_fade, anchor) {
+                .Some(w) => .Some(Fade { start: w.0, len: w.1, curve: w.2 })
+                .None => .None
+            }
+            .None => .None
+        }
+        let seg_fade: Option<Fade> = if i == 0u64 {
+            match fade {
+                .Some(f) => .Some(f)
+                .None => rule_fade
+            }
+        } else {
+            rule_fade
+        }
+        let end = play_music_segment(
+            mut r,
+            project,
+            seg_id,
+            seg_origin,
+            play_pre_entry || i == 0u64,
+            play_post_exit,
+            seg_fade,
+            chain.view_of()
+        )?
+        max_end = combine_end(max_end, end)
+        let next_exit = std.u64.saturating_add(seg_origin, bounds.exit_samples)
+        if next_exit <= cur_entry_sample && bounds.duration_samples == 0u64 {
+            break
+        }
+        cur_entry_sample = wwise_engine.max_u64(next_exit, std.u64.saturating_add(cur_entry_sample, 1u64))
+        prev_seg_id = seg_id
+        if cur_entry_sample >= horizon {
+            break
+        }
+    }
+    max_end
+}
+
+priv fn play_music_switch<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    switch_cntr_id: u32,
+    at: u64,
+    fade: Option<Fade>,
+    depth: u64,
+    extra_chain: [u32]
+) -> Option<u64> fails { wwise_engine.EngineError } {
+    if depth > 32u64 {
+        fail .NestingTooDeep { kind: "music_switch", limit: 32u64 }
+    }
+    let .Some(o) = project.node(switch_cntr_id) else {
+        fail .NotFound { kind: "music_switch", id: switch_cntr_id }
+    }
+    let .MusicSwitchCntr(cntr) = o.body else {
+        fail .InvalidNodeType { id: switch_cntr_id, expected: "MusicSwitchCntr", actual: o.hirc_type }
+    }
+    let resolved = wwise_engine.music.resolve_decision_tree(cntr.tree, r.gs, mut r.rng) ?? 0u32
+    let updated = for ai in 0u64..r.active_music_switches.len() {
+        if r.active_music_switches[ai].cntr_id == switch_cntr_id {
+            r.active_music_switches[ai].active_child = resolved
+            r.active_music_switches[ai].playing_id = r.cur_playing_id
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated {
+        r.active_music_switches.push(ActiveMusicSwitchCntr {
+            cntr_id: switch_cntr_id
+            active_child: resolved
+            depth
+            playing_id: r.cur_playing_id
+        })
+    }
+    if resolved == 0u32 {
+        return .Some(at)
+    }
+    let chain = extend_chain(switch_cntr_id, extra_chain)
+    let rule_idx = wwise_engine.music.match_transition_rule_index(
+        project,
+        cntr.trans.rules.view_of(),
+        0u32,
+        resolved
+    )
+    let init_fade: Option<Fade> = match fade {
+        .Some(f) => .Some(f)
+        .None => match rule_idx {
+            .Some(ri) => match wwise_engine.music.music_fade_window(cntr.trans.rules[ri].dst_fade, at) {
+                .Some(w) => .Some(Fade { start: w.0, len: w.1, curve: w.2 })
+                .None => .None
+            }
+            .None => .None
+        }
+    }
+    play_music_child(mut r, project, resolved, at, init_fade, depth + 1u64, chain.view_of())?
+}
+
+priv fn play_music_child<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    node_id: u32,
+    at: u64,
+    fade: Option<Fade>,
+    depth: u64,
+    extra_chain: [u32]
+) -> Option<u64> fails { wwise_engine.EngineError } {
+    let .Some(o) = project.node(node_id) else {
+        return .Some(at)
+    }
+    match o.body {
+        .MusicSegment(_) => play_music_segment(mut r, project, node_id, at, true, true, fade, extra_chain)?
+        .MusicRanSeqCntr(_) => play_music_ranseq(mut r, project, node_id, at, fade, extra_chain)?
+        .MusicSwitchCntr(_) => play_music_switch(mut r, project, node_id, at, fade, depth, extra_chain)?
+        .MusicTrack(_) => play_music_track(mut r, project, node_id, at, 0.0f64, std.f64.INFINITY, fade, extra_chain)?
+        _ => play_node(mut r, project, node_id, at, fade, depth)?
+    }
+}
+
+priv fn update_music_switch_cntrs<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    at: u64
+) fails { wwise_engine.EngineError } {
+    let count = r.active_music_switches.len()
+    for idx in 0u64..count {
+        let cntr_id = r.active_music_switches[idx].cntr_id
+        let old_child = r.active_music_switches[idx].active_child
+        let depth = r.active_music_switches[idx].depth
+        let .Some(o) = project.node(cntr_id) else { continue }
+        let .MusicSwitchCntr(cntr) = o.body else { continue }
+        let new_child = wwise_engine.music.resolve_decision_tree(cntr.tree, r.gs, mut r.rng) ?? 0u32
+        if new_child == old_child && cntr.continue_playback {
+            continue
+        }
+        r.active_music_switches[idx].active_child = new_child
+
+        let rule_idx = wwise_engine.music.match_transition_rule_index(
+            project,
+            cntr.trans.rules.view_of(),
+            old_child,
+            new_child
+        )
+        let sync_t = match rule_idx {
+            .Some(ri) => cntr.trans.rules[ri].src_sync_type
+            .None => wwise_engine.music.sync_type.IMMEDIATE
+        }
+        let cue_hash = match rule_idx {
+            .Some(ri) => cntr.trans.rules[ri].src_cue_filter_hash
+            .None => 0u32
+        }
+
+        // Locate currently playing segment under `cntr_id` at `at` (earliest active, else last).
+        let cur_seg: Option<ActiveMusicSegment> = .None
+        for si in 0u64..r.active_music_segments.len() {
+            let s = r.active_music_segments[si]
+            if vec_u32_contains(s.owner_chain.view_of(), cntr_id) && s.origin_sample <= at && at <= s.end_sample {
+                let take = match cur_seg {
+                    .Some(prev) => s.origin_sample < prev.origin_sample
+                    .None => true
+                }
+                if take {
+                    cur_seg = .Some(s.clone())
+                }
+            }
+        }
+        if cur_seg.is_none() {
+            let n = r.active_music_segments.len()
+            for rev in 0u64..n {
+                let s = r.active_music_segments[n - 1u64 - rev]
+                if vec_u32_contains(s.owner_chain.view_of(), cntr_id) {
+                    cur_seg = .Some(s.clone())
+                    break
+                }
+            }
+        }
+
+        let sync_opt: Option<u64> = match cur_seg {
+            .Some(aseg) => match project.node(aseg.segment_id) {
+                .Some(so) => match so.body {
+                    .MusicSegment(ms) => {
+                        let meter_ovr: Option<wwise_format.bnk.hirc.MeterInfo> =
+                            if cntr.trans.music.meter.override_flag != 0u8 {
+                                .Some(cntr.trans.music.meter)
+                            } else {
+                                .None
+                            }
+                        wwise_engine.music.compute_sync_point(ms, meter_ovr, aseg.origin_sample, at, sync_t, cue_hash)
+                    }
+                    _ => .Some(at)
+                }
+                .None => .Some(at)
+            }
+            .None => .Some(at)
+        }
+        let .Some(sync_sample) = sync_opt else { continue }
+
+        let src_fade: Option<(u64, u64, u32)> = match rule_idx {
+            .Some(ri) => wwise_engine.music.music_fade_window(cntr.trans.rules[ri].src_fade, sync_sample)
+            .None => .None
+        }
+        for vi in 0u64..r.voices.len() {
+            if r.voices[vi].state == .Done || !vec_u32_contains(r.voices[vi].chain.view_of(), cntr_id) {
+                continue
+            }
+            if old_child != 0u32 && !vec_u32_contains(r.voices[vi].chain.view_of(), old_child) {
+                continue
+            }
+            if r.voices[vi].start >= sync_sample {
+                r.voices[vi].state = .Done
+                continue
+            }
+            if src_fade is .Some(sf) {
+                let f = Fade { start: sf.0, len: sf.1, curve: sf.2 }
+                start_fade_out(mut r.voices[vi], f)
+                r.voices[vi].stop_at = .Some(f.end())
+            } else {
+                stop_voice(mut r.voices[vi], sync_sample, 0u64, 4u32)
+            }
+        }
+        r.active_music_segments.retain { s =>
+            !(vec_u32_contains(s.owner_chain.view_of(), cntr_id) && s.origin_sample >= sync_sample)
+        }
+        if new_child == 0u32 {
+            continue
+        }
+        let chain = [cntr_id]
+        let dst_anchor = sync_sample
+        if rule_idx is .Some(ri) {
+            if cntr.trans.rules[ri].transition_object is .Some(trans_obj) {
+                if trans_obj.segment_id != 0u32 {
+                    if project.node(trans_obj.segment_id) is .Some(tso) {
+                        if tso.body is .MusicSegment(ts) {
+                            let ts_bounds = wwise_engine.music.SegmentBounds.from_segment(ts)
+                            let play_pre = trans_obj.play_pre_entry
+                            let play_post = trans_obj.play_post_exit
+                            let ts_origin = if play_pre && sync_sample >= ts_bounds.entry_samples {
+                                sync_sample - ts_bounds.entry_samples
+                            } else {
+                                sync_sample
+                            }
+                            let ts_fade: Option<Fade> = match wwise_engine.music.music_fade_window(trans_obj.fade_in, sync_sample) {
+                                .Some(w) => .Some(Fade { start: w.0, len: w.1, curve: w.2 })
+                                .None => .None
+                            }
+                            let _ = play_music_segment(
+                                mut r,
+                                project,
+                                trans_obj.segment_id,
+                                ts_origin,
+                                play_pre,
+                                play_post,
+                                ts_fade,
+                                chain
+                            )?
+                            dst_anchor = std.u64.saturating_add(ts_origin, ts_bounds.exit_samples)
+                        }
+                    }
+                }
+            }
+        }
+        let dst_fade: Option<Fade> = match rule_idx {
+            .Some(ri) => match wwise_engine.music.music_fade_window(cntr.trans.rules[ri].dst_fade, dst_anchor) {
+                .Some(w) => .Some(Fade { start: w.0, len: w.1, curve: w.2 })
+                .None => .None
+            }
+            .None => .None
+        }
+        let _ = play_music_child(mut r, project, new_child, dst_anchor, dst_fade, depth + 1u64, chain)?
+    }
+}

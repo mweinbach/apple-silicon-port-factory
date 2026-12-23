@@ -1,0 +1,899 @@
+/// Core unit tests for `wwise_engine` (`project`, `params`, `ranseq`, `music`,
+/// `fx_rtpc`, `fx_instance`) plus shared test fixture builders.
+namespace wwise_engine_tests
+
+priv fn approx(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= tol
+}
+
+priv fn empty_node_base() -> wwise_format.bnk.hirc.NodeBase {
+    wwise_format.bnk.hirc.NodeBase {
+        fx: wwise_format.bnk.hirc.FxChain.empty()
+        metadata: wwise_format.bnk.hirc.MetadataFx { override_parent: false, slots: [] }
+        override_attachment_params: 0u8
+        override_bus_id: 0u32
+        direct_parent_id: 0u32
+        priority_bits: 0u8
+        props: wwise_format.bnk.hirc.Props.empty()
+        ranged: wwise_format.bnk.hirc.RangedProps.empty()
+        positioning: wwise_engine.empty_positioning()
+        aux: wwise_format.bnk.hirc.AuxParams {
+            bits: 0u8
+            aux_ids: .None
+            reflections_aux_bus: 0u32
+            span: (0u64, 0u64)
+        }
+        adv: wwise_format.bnk.hirc.AdvSettings {
+            bits: 0u8
+            virtual_queue_behavior: 0u8
+            max_num_instance: 0u16
+            below_threshold_behavior: 0u8
+            hdr_bits: 0u8
+        }
+        states: wwise_format.bnk.hirc.StateChunk.empty()
+        rtpcs: []
+    }
+}
+
+priv fn empty_bus(override_bus_id: u32) -> wwise_format.bnk.hirc.Bus {
+    wwise_format.bnk.hirc.Bus {
+        override_bus_id
+        device_shareset_id: if override_bus_id == 0u32 { .Some(0u32) } else { .None }
+        props: wwise_format.bnk.hirc.Props.empty()
+        positioning: wwise_engine.empty_positioning()
+        aux: wwise_format.bnk.hirc.AuxParams {
+            bits: 0u8
+            aux_ids: .None
+            reflections_aux_bus: 0u32
+            span: (0u64, 0u64)
+        }
+        bits: 0u8
+        max_num_instance: 0u16
+        channel_config: 0u32
+        hdr_bits: 0u8
+        recovery_time_ms: 0i32
+        max_duck_volume: 0.0f32
+        ducks: []
+        fx: wwise_format.bnk.hirc.FxChain.empty()
+        mixer_fx_id: 0u32
+        mixer_is_shareset: false
+        override_attachment_params: 0u8
+        metadata: []
+        rtpcs: []
+        states: wwise_format.bnk.hirc.StateChunk.empty()
+    }
+}
+
+priv fn empty_meter() -> wwise_format.bnk.hirc.MeterInfo {
+    wwise_format.bnk.hirc.MeterInfo {
+        grid_period: 0.0f64
+        grid_offset: 0.0f64
+        tempo: 120.0f32
+        time_sig_num_beats: 4u8
+        time_sig_beat_value: 4u8
+        override_flag: 0u8
+    }
+}
+
+priv fn empty_fade() -> wwise_format.bnk.hirc.MusicFade {
+    wwise_format.bnk.hirc.MusicFade { transition_time: 0i32, fade_curve: 4u32, fade_offset: 0i32 }
+}
+
+priv fn make_sound_obj(id: u32, parent: u32, bus: u32, src_id: u32, vol_db: f32) -> wwise_format.bnk.hirc.HircObject {
+    let node = empty_node_base()
+    node.override_bus_id = bus
+    node.direct_parent_id = parent
+    node.props = wwise_format.bnk.hirc.Props {
+        entries: [(wwise_format.bnk.hirc.prop.VOLUME, std.f32.to_bits(vol_db))]
+    }
+    wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x02u8
+        id
+        offset: 0u64
+        size: 0u64
+        body: .Sound(wwise_format.bnk.hirc.Sound {
+            source: wwise_format.bnk.hirc.Source {
+                plugin_id: 0x0001_0001u32
+                stream_type: 0u8
+                source_id: src_id
+                in_memory_media_size: 0u32
+                source_bits: 0u8
+                plugin_params: .None
+            }
+            node
+        })
+    }
+}
+
+priv fn make_play_action_obj(id: u32, target_id: u32, delay_ms: u32, fade_ms: u32) -> wwise_format.bnk.hirc.HircObject {
+    let entries: Vec<(u8, u32)> = []
+    if delay_ms > 0u32 {
+        entries.push((wwise_format.bnk.hirc.prop.DELAY_TIME, delay_ms))
+    }
+    if fade_ms > 0u32 {
+        entries.push((wwise_format.bnk.hirc.prop.TRANSITION_TIME, fade_ms))
+    }
+    wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x03u8
+        id
+        offset: 0u64
+        size: 0u64
+        body: .Action(wwise_format.bnk.hirc.Action {
+            action_type: 0x0403u16
+            kind: .Play
+            target_id
+            target_is_bus: false
+            props: wwise_format.bnk.hirc.Props { entries }
+            ranged: wwise_format.bnk.hirc.RangedProps.empty()
+            params: .Play { fade_curve: 4u8, bank_id: 0u32, bank_type: 0u32 }
+        })
+    }
+}
+
+priv fn make_event_obj(id: u32, move actions: Vec<u32>) -> wwise_format.bnk.hirc.HircObject {
+    wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x04u8
+        id
+        offset: 0u64
+        size: 0u64
+        body: .Event(wwise_format.bnk.hirc.Event { actions })
+    }
+}
+
+priv fn make_pcm_mono(frames: u64, amp: f32) -> wwise_engine.render.Pcm {
+    wwise_engine.render.Pcm {
+        rate: wwise_engine.RATE
+        layout: wwise_dsp.speakers.MONO
+        data: [Vec.filled(frames, amp)]
+        loop_points: .None
+        akd_gain: 1.0f32
+    }
+}
+
+priv fn make_pcm16_wem(sample_rate: u32, channels: u16, frames: u64, amp: f32) -> Vec<u8> {
+    let block_align = channels * 2u16
+    let data_len = (frames * block_align.to_u64()).to_u32()
+    let b = std.bytes.Bytes.with_capacity(46u64 + data_len.to_u64())
+    b.push_str("RIFF")
+    port_bytes.append_u32_le(mut b, 38u32 + data_len)
+    b.push_str("WAVEfmt ")
+    port_bytes.append_u32_le(mut b, 18u32)
+    port_bytes.append_u16_le(mut b, 1u16)
+    port_bytes.append_u16_le(mut b, channels)
+    port_bytes.append_u32_le(mut b, sample_rate)
+    port_bytes.append_u32_le(mut b, sample_rate * block_align.to_u32())
+    port_bytes.append_u16_le(mut b, block_align)
+    port_bytes.append_u16_le(mut b, 16u16)
+    port_bytes.append_u16_le(mut b, 0u16)
+    b.push_str("data")
+    port_bytes.append_u32_le(mut b, data_len)
+    let clamped = wwise_dsp.clamp_f32(amp, -1.0f32, 1.0f32, 0.0f32)
+    let s = (clamped * 32767.0f32).to_i16().to_u16()
+    let total = frames * channels.to_u64()
+    for _ in 0u64..total {
+        port_bytes.append_u16_le(mut b, s)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_impulse_wav(sample_rate: u32, frames: u64) -> Vec<u8> {
+    let samples = Vec.filled(frames, 0.0f32)
+    if frames > 0u64 {
+        samples[0] = 1.0f32
+    }
+    let out = std.bytes.Bytes.new()
+    let _ = try wwise_format.wav.write_wav_into(mut out, 1u16, sample_rate, samples.view_of(), false)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_chunk(mut out: std.bytes.Bytes, tag: str, body: [u8]) {
+    out.push_str(tag)
+    port_bytes.append_u32_le(mut out, body.len().to_u32())
+    out.push_bytes(body)
+}
+
+priv fn build_synthetic_bank(
+    bank_id: u32,
+    event_id: u32,
+    action_id: u32,
+    sound_id: u32,
+    media_id: u32,
+    plugin_id: u32,
+    cookie: u32,
+    delay_ms: u32
+) -> Vec<u8> {
+    let wem = make_pcm16_wem(48_000u32, 1u16, 2048u64, 0.5f32)
+    let bkhd = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut bkhd, 145u32)
+    port_bytes.append_u32_le(mut bkhd, bank_id)
+    port_bytes.append_u32_le(mut bkhd, 0u32)
+    port_bytes.append_u32_le(mut bkhd, 0u32)
+    port_bytes.append_u32_le(mut bkhd, 0u32)
+    port_bytes.append_u32_le(mut bkhd, 0u32)
+    for _ in 0u64..16u64 {
+        bkhd.push_byte(0u8)
+    }
+
+    let didx = std.bytes.Bytes.new()
+    if plugin_id != 0x0008_0001u32 {
+        port_bytes.append_u32_le(mut didx, media_id)
+        port_bytes.append_u32_le(mut didx, 0u32)
+        port_bytes.append_u32_le(mut didx, wem.len().to_u32())
+    }
+
+    let bus_id = 0x8888u32
+    let bus = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut bus, bus_id)
+    port_bytes.append_u32_le(mut bus, 0u32) // master
+    port_bytes.append_u32_le(mut bus, 0u32) // device_shareset_id
+    bus.push_byte(0u8) // props
+    bus.push_byte(0u8) // positioning
+    bus.push_byte(0u8) // aux_bits
+    port_bytes.append_u32_le(mut bus, 0u32) // reflections_aux_bus
+    bus.push_byte(0u8) // bits
+    port_bytes.append_u16_le(mut bus, 0u16) // max_num_instance
+    port_bytes.append_u32_le(mut bus, 0x0000_3102u32) // stereo
+    bus.push_byte(0u8) // hdr_bits
+    port_bytes.append_u32_le(mut bus, 0u32) // recovery_time_ms
+    port_bytes.append_f32_le(mut bus, 0.0f32) // max_duck_volume
+    port_bytes.append_u32_le(mut bus, 0u32) // ducks count
+    bus.push_byte(0u8) // fx count
+    port_bytes.append_u32_le(mut bus, 0u32) // mixer_fx_id
+    bus.push_byte(0u8) // mixer_is_shareset
+    bus.push_byte(0u8) // override_attachment_params
+    bus.push_byte(0u8) // metadata count
+    port_bytes.append_u16_le(mut bus, 0u16) // rtpcs count
+    bus.push_byte(0u8) // state_props count
+    bus.push_byte(0u8) // state_groups count
+
+    let snd = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut snd, sound_id)
+    port_bytes.append_u32_le(mut snd, plugin_id)
+    snd.push_byte(0u8) // Data
+    let src_id = if plugin_id == 0x0008_0001u32 { cookie } else { media_id }
+    port_bytes.append_u32_le(mut snd, src_id)
+    port_bytes.append_u32_le(mut snd, wem.len().to_u32())
+    snd.push_byte(0u8) // source_bits
+    if (plugin_id & 0x0Fu32) == 2u32 {
+        port_bytes.append_u32_le(mut snd, 0u32)
+    }
+    snd.push_byte(0u8) // fx override
+    snd.push_byte(0u8) // num_fx
+    snd.push_byte(0u8) // meta override
+    snd.push_byte(0u8) // num_meta
+    snd.push_byte(0u8) // override_attachment_params
+    port_bytes.append_u32_le(mut snd, bus_id)
+    port_bytes.append_u32_le(mut snd, 0u32) // direct_parent_id
+    snd.push_byte(0u8) // priority_bits
+    snd.push_byte(0u8) // num_props
+    snd.push_byte(0u8) // num_ranged
+    snd.push_byte(0u8) // positioning_bits
+    snd.push_byte(0u8) // aux_bits
+    port_bytes.append_u32_le(mut snd, 0u32) // reflections_aux_bus
+    snd.push_byte(0u8) // adv_bits
+    snd.push_byte(0u8) // virtual_queue_behavior
+    port_bytes.append_u16_le(mut snd, 0u16) // max_num_instance
+    snd.push_byte(0u8) // below_threshold_behavior
+    snd.push_byte(0u8) // hdr_bits
+    snd.push_byte(0u8) // num_state_props
+    snd.push_byte(0u8) // num_state_groups
+    port_bytes.append_u16_le(mut snd, 0u16) // num_rtpc
+
+    let act = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut act, action_id)
+    port_bytes.append_u16_le(mut act, 0x0403u16)
+    port_bytes.append_u32_le(mut act, sound_id)
+    act.push_byte(0u8) // is_bus
+    if delay_ms > 0u32 {
+        act.push_byte(1u8) // num_props
+        act.push_byte(wwise_format.bnk.hirc.prop.DELAY_TIME)
+        port_bytes.append_u32_le(mut act, delay_ms)
+    } else {
+        act.push_byte(0u8) // num_props
+    }
+    act.push_byte(0u8) // num_ranged
+    act.push_byte(4u8) // fade_curve
+    port_bytes.append_u32_le(mut act, bank_id)
+    port_bytes.append_u32_le(mut act, 0u32)
+
+    let ev = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut ev, event_id)
+    ev.push_byte(1u8) // action count
+    port_bytes.append_u32_le(mut ev, action_id)
+
+    let hirc = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut hirc, 4u32)
+    hirc.push_byte(8u8)
+    port_bytes.append_u32_le(mut hirc, bus.len().to_u32())
+    hirc.push_bytes(bus.view_of())
+    hirc.push_byte(2u8)
+    port_bytes.append_u32_le(mut hirc, snd.len().to_u32())
+    hirc.push_bytes(snd.view_of())
+    hirc.push_byte(3u8)
+    port_bytes.append_u32_le(mut hirc, act.len().to_u32())
+    hirc.push_bytes(act.view_of())
+    hirc.push_byte(4u8)
+    port_bytes.append_u32_le(mut hirc, ev.len().to_u32())
+    hirc.push_bytes(ev.view_of())
+
+    let bank = std.bytes.Bytes.new()
+    push_chunk(mut bank, "BKHD", bkhd.view_of())
+    if !didx.is_empty() {
+        push_chunk(mut bank, "DIDX", didx.view_of())
+        push_chunk(mut bank, "DATA", wem.view_of())
+    }
+    push_chunk(mut bank, "HIRC", hirc.view_of())
+    std.bytes.Bytes.into_vec(move bank)
+}
+
+priv fn make_conv_reverb_params_bytes() -> Vec<u8> {
+    let raw = std.bytes.Bytes.new()
+    port_bytes.append_f32_le(mut raw, 0.0f32)
+    port_bytes.append_f32_le(mut raw, 0.0f32)
+    port_bytes.append_f32_le(mut raw, 180.0f32)
+    port_bytes.append_f32_le(mut raw, 0.0f32)
+    port_bytes.append_f32_le(mut raw, -96.3f32)
+    port_bytes.append_f32_le(mut raw, 180.0f32)
+    port_bytes.append_f32_le(mut raw, 0.0f32)
+    port_bytes.append_f32_le(mut raw, 0.0f32)
+    port_bytes.append_f32_le(mut raw, 0.0f32)
+    port_bytes.append_f32_le(mut raw, -96.3f32)
+    port_bytes.append_f32_le(mut raw, -96.3f32)
+    port_bytes.append_f32_le(mut raw, 0.0f32)
+    port_bytes.append_u32_le(mut raw, 1u32)
+    port_bytes.append_f32_le(mut raw, -60.0f32)
+    raw.push_byte(2u8)
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+// ---------------------------------------------------------------------------
+// params.blood tests
+// ---------------------------------------------------------------------------
+
+test "rtpc curve shapes and accumulation" {
+    let p = wwise_engine.project.Project.empty()
+    p.param_defaults.insert(100u32, 50.0f32)
+    let rtpcs: Vec<wwise_format.bnk.hirc.Rtpc> = [
+        wwise_format.bnk.hirc.Rtpc {
+            rtpc_id: 100u32
+            rtpc_type: 0u8
+            accum: wwise_engine.params.rtpc_accum.ADDITIVE
+            param_id: wwise_engine.params.rtpc_param.VOLUME
+            curve_id: 1u32
+            scaling: 0u8
+            points: [
+                wwise_format.bnk.hirc.GraphPoint { from: 0.0f32, to: -12.0f32, interp: 4u32 },
+                wwise_format.bnk.hirc.GraphPoint { from: 100.0f32, to: 0.0f32, interp: 4u32 },
+            ]
+        },
+        wwise_format.bnk.hirc.Rtpc {
+            rtpc_id: 100u32
+            rtpc_type: 0u8
+            accum: wwise_engine.params.rtpc_accum.ADDITIVE
+            param_id: wwise_engine.params.rtpc_param.PITCH
+            curve_id: 2u32
+            scaling: 0u8
+            points: [
+                wwise_format.bnk.hirc.GraphPoint { from: 0.0f32, to: -200.0f32, interp: 5u32 },
+                wwise_format.bnk.hirc.GraphPoint { from: 100.0f32, to: 200.0f32, interp: 5u32 },
+            ]
+        },
+        wwise_format.bnk.hirc.Rtpc {
+            rtpc_id: 100u32
+            rtpc_type: 0u8
+            accum: wwise_engine.params.rtpc_accum.MAXIMUM
+            param_id: wwise_engine.params.rtpc_param.LPF
+            curve_id: 3u32
+            scaling: 0u8
+            points: [
+                wwise_format.bnk.hirc.GraphPoint { from: 0.0f32, to: 0.0f32, interp: 6u32 },
+                wwise_format.bnk.hirc.GraphPoint { from: 100.0f32, to: 60.0f32, interp: 6u32 },
+            ]
+        },
+        wwise_format.bnk.hirc.Rtpc {
+            rtpc_id: 100u32
+            rtpc_type: 0u8
+            accum: wwise_engine.params.rtpc_accum.ADDITIVE
+            param_id: wwise_engine.params.rtpc_param.HPF
+            curve_id: 4u32
+            scaling: 0u8
+            points: [
+                wwise_format.bnk.hirc.GraphPoint { from: 0.0f32, to: 0.0f32, interp: 2u32 },
+                wwise_format.bnk.hirc.GraphPoint { from: 100.0f32, to: 40.0f32, interp: 2u32 },
+            ]
+        },
+    ]
+
+    let gs = wwise_engine.params.GameState.default()
+    let vp = wwise_engine.params.VoiceParams.default()
+    wwise_engine.params.apply_rtpcs(p, gs, rtpcs.view_of(), mut vp)
+    assert approx(vp.volume_db, -6.0f32, 1e-4f32)
+    assert approx(vp.pitch_cents, 0.0f32, 1.0f32)
+    assert vp.lpf > 10.0f32 && vp.lpf < 50.0f32
+    assert vp.hpf > 10.0f32 && vp.hpf < 40.0f32
+
+    gs.set_rtpc(100u32, 100.0f32)
+    let vp2 = wwise_engine.params.VoiceParams.default()
+    wwise_engine.params.apply_rtpcs(p, gs, rtpcs.view_of(), mut vp2)
+    assert approx(vp2.volume_db, 0.0f32, 1e-4f32)
+    assert approx(vp2.pitch_cents, 200.0f32, 1e-4f32)
+    assert approx(vp2.lpf, 60.0f32, 1e-4f32)
+    assert approx(vp2.hpf, 40.0f32, 1e-4f32)
+
+    gs.set_rtpc_for_object(42u64, 100u32, 0.0f32)
+    gs.game_object_id = 42u64
+    let vp_obj = wwise_engine.params.VoiceParams.default()
+    wwise_engine.params.apply_rtpcs(p, gs, rtpcs.view_of(), mut vp_obj)
+    assert approx(vp_obj.volume_db, -12.0f32, 1e-4f32)
+    assert approx(vp_obj.pitch_cents, -200.0f32, 1.0f32)
+
+    let mul_rtpc: Vec<wwise_format.bnk.hirc.Rtpc> = [
+        wwise_format.bnk.hirc.Rtpc {
+            rtpc_id: 100u32
+            rtpc_type: 0u8
+            accum: wwise_engine.params.rtpc_accum.MULTIPLY
+            param_id: wwise_engine.params.rtpc_param.VOLUME
+            curve_id: 5u32
+            scaling: 0u8
+            points: [
+                wwise_format.bnk.hirc.GraphPoint { from: 0.0f32, to: 0.5f32, interp: 4u32 },
+                wwise_format.bnk.hirc.GraphPoint { from: 100.0f32, to: 1.0f32, interp: 4u32 },
+            ]
+        },
+    ]
+    let vp_mul = wwise_engine.params.VoiceParams.default()
+    vp_mul.volume_db = -3.0f32
+    wwise_engine.params.apply_rtpcs(p, gs, mul_rtpc.view_of(), mut vp_mul)
+    assert approx(vp_mul.volume_db, -9.0206f32, 0.05f32)
+}
+
+test "state chunk overrides voice and bus" {
+    let p = wwise_engine.project.Project.empty()
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x01u8
+        id: 500u32
+        offset: 0u64
+        size: 0u64
+        body: .State(wwise_format.bnk.hirc.State {
+            props: [
+                (wwise_engine.params.rtpc_param.VOLUME.to_u16(), -6.0f32),
+                (wwise_engine.params.rtpc_param.LPF.to_u16(), 25.0f32),
+                (wwise_engine.params.rtpc_param.BUS_VOLUME.to_u16(), -3.0f32),
+            ]
+        })
+    })
+    let chunk = wwise_format.bnk.hirc.StateChunk {
+        props: [
+            wwise_format.bnk.hirc.StateProp {
+                property_id: wwise_engine.params.rtpc_param.VOLUME
+                accum: wwise_engine.params.rtpc_accum.ADDITIVE
+                in_db: 1u8
+            },
+            wwise_format.bnk.hirc.StateProp {
+                property_id: wwise_engine.params.rtpc_param.LPF
+                accum: wwise_engine.params.rtpc_accum.ADDITIVE
+                in_db: 0u8
+            },
+            wwise_format.bnk.hirc.StateProp {
+                property_id: wwise_engine.params.rtpc_param.BUS_VOLUME
+                accum: wwise_engine.params.rtpc_accum.ADDITIVE
+                in_db: 1u8
+            },
+        ]
+        groups: [
+            wwise_format.bnk.hirc.StateGroupChunk {
+                group_id: 10u32
+                sync_type: 0u8
+                states: [(1u32, 500u32)]
+            },
+        ]
+    }
+    let gs = wwise_engine.params.GameState.default()
+    let vp = wwise_engine.params.VoiceParams.default()
+    vp.volume_db = -2.0f32
+    vp.lpf = 10.0f32
+    let bus = wwise_engine.params.BusLink.default()
+    bus.id = 99u32
+    bus.bus_volume_db = -1.0f32
+
+    wwise_engine.params.apply_states_bus(p, gs, chunk, mut vp, mut bus)
+    assert approx(vp.volume_db, -2.0f32, 1e-5f32)
+    assert approx(vp.lpf, 10.0f32, 1e-5f32)
+    assert approx(bus.bus_volume_db, -1.0f32, 1e-5f32)
+
+    gs.set_state(10u32, 1u32)
+    wwise_engine.params.apply_states_bus(p, gs, chunk, mut vp, mut bus)
+    assert approx(vp.volume_db, -8.0f32, 1e-5f32)
+    assert approx(vp.lpf, 35.0f32, 1e-5f32)
+    assert approx(bus.bus_volume_db, -4.0f32, 1e-5f32)
+}
+
+test "passthrough bus static volume and filter fold without mix node" {
+    let p = wwise_engine.project.Project.empty()
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x08u8
+        id: 100u32
+        offset: 0u64
+        size: 0u64
+        body: .Bus(empty_bus(0u32))
+    })
+    let b150 = empty_bus(100u32)
+    b150.channel_config = 0x3102u32
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x08u8
+        id: 150u32
+        offset: 0u64
+        size: 0u64
+        body: .Bus(move b150)
+    })
+    let b201 = empty_bus(150u32)
+    b201.props = wwise_format.bnk.hirc.Props {
+        entries: [
+            (wwise_format.bnk.hirc.prop.BUS_VOLUME, std.f32.to_bits(-3.0f32)),
+            (wwise_format.bnk.hirc.prop.OUTPUT_BUS_LPF, std.f32.to_bits(17.0f32)),
+        ]
+    }
+    b201.fx = wwise_format.bnk.hirc.FxChain {
+        override_parent: false
+        bypass_bits: 0u8
+        bypass_pos: .None
+        slots: [wwise_format.bnk.hirc.FxSlot { index: 3u8, fx_id: 999u32, is_shareset: false, is_rendered: false }]
+    }
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x08u8
+        id: 201u32
+        offset: 0u64
+        size: 0u64
+        body: .Bus(move b201)
+    })
+
+    let gs = wwise_engine.params.GameState.default()
+    let chain = wwise_engine.params.resolve_bus_chain(p, gs, 201u32)?
+    assert chain.len() == 3u64
+    assert !chain[0].mix_node_static
+    assert !chain[0].mix_node(false)
+    assert chain[0].mix_node(true)
+    assert chain[1].mix_node_static
+    assert chain[2].mix_node_static
+
+    let vp = wwise_engine.params.VoiceParams.default()
+    vp.buses = move chain
+    let (vol_no_fx, lpf_no_fx, hpf_no_fx) = vp.fold_passthrough_buses(false)
+    assert approx(vol_no_fx, -3.0f32, 1e-5f32)
+    assert approx(lpf_no_fx, 17.0f32, 1e-5f32)
+    assert hpf_no_fx == 0.0f32
+
+    let (vol_with_fx, lpf_with_fx, _) = vp.fold_passthrough_buses(true)
+    assert vol_with_fx == 0.0f32
+    assert lpf_with_fx == 0.0f32
+}
+
+// ---------------------------------------------------------------------------
+// ranseq.blood tests
+// ---------------------------------------------------------------------------
+
+priv fn make_ranseq(n: u64, random_mode: u8, avoid: u16, bits: u8) -> wwise_format.bnk.hirc.RanSeqCntr {
+    let children: Vec<u32> = []
+    let playlist: Vec<(u32, i32)> = []
+    for i in 0u64..n {
+        children.push(i.to_u32())
+        playlist.push((i.to_u32(), 50_000i32))
+    }
+    wwise_format.bnk.hirc.RanSeqCntr {
+        node: empty_node_base()
+        loop_count: 1u16
+        loop_mod_min: 0u16
+        loop_mod_max: 0u16
+        transition_time: 0.0f32
+        transition_time_mod_min: 0.0f32
+        transition_time_mod_max: 0.0f32
+        avoid_repeat_count: avoid
+        transition_mode: 0u8
+        random_mode
+        mode: 0u8
+        bits
+        children
+        playlist
+    }
+}
+
+test "ranseq shuffle plays each item once per cycle" {
+    let c = make_ranseq(5u64, 1u8, 0u16, 0u8)
+    let ri = wwise_engine.ranseq.RandomInfo.new(c)
+    let rng = wwise_dsp.rng.AkRng.new(0x5eedu32)
+    let seen: Vec<u64> = []
+    for _ in 0u64..5u64 {
+        let .Some(idx) = ri.select_step(c, mut rng) else { assert false; return }
+        seen.push(idx)
+    }
+    seen.sort()
+    assert seen == [0u64, 1u64, 2u64, 3u64, 4u64]
+    assert rng.draws == 5u64
+}
+
+test "ranseq avoid repeat blocks previous selection" {
+    let c = make_ranseq(3u64, 0u8, 1u16, 0u8)
+    let ri = wwise_engine.ranseq.RandomInfo.new(c)
+    let rng = wwise_dsp.rng.AkRng.new(1u32)
+    let .Some(last) = ri.select_step(c, mut rng) else { assert false; return }
+    for _ in 0u64..50u64 {
+        let .Some(s) = ri.select_step(c, mut rng) else { assert false; return }
+        assert s != last
+        last = s
+    }
+}
+
+test "ranseq sequence ping pong restart backward" {
+    let c = make_ranseq(3u64, 0u8, 0u16, 0x04u8)
+    let s = wwise_engine.ranseq.SeqInfo.default()
+    let got: Vec<u64> = []
+    for _ in 0u64..7u64 {
+        let .Some(idx) = s.next_step(c) else { assert false; return }
+        got.push(idx)
+    }
+    assert got == [0u64, 1u64, 2u64, 1u64, 0u64, 1u64, 2u64]
+}
+
+// ---------------------------------------------------------------------------
+// music.blood tests
+// ---------------------------------------------------------------------------
+
+test "music segment bounds and sync points" {
+    let seg = wwise_format.bnk.hirc.MusicSegment {
+        music: wwise_format.bnk.hirc.MusicNode {
+            flags: 0u8
+            node: empty_node_base()
+            children: []
+            meter: wwise_format.bnk.hirc.MeterInfo {
+                grid_period: 250.0f64
+                grid_offset: 0.0f64
+                tempo: 120.0f32
+                time_sig_num_beats: 4u8
+                time_sig_beat_value: 4u8
+                override_flag: 0u8
+            }
+            stingers: []
+        }
+        duration_ms: 3000.0f64
+        markers: [
+            wwise_format.bnk.hirc.MusicMarker { id: 43_573_010u32, position_ms: 500.0f64, name: "" },
+            wwise_format.bnk.hirc.MusicMarker { id: 9999u32, position_ms: 1250.0f64, name: "cue" },
+            wwise_format.bnk.hirc.MusicMarker { id: 1_539_036_744u32, position_ms: 2500.0f64, name: "" },
+        ]
+    }
+    let b = wwise_engine.music.SegmentBounds.from_segment(seg)
+    assert b.entry_samples == 24_000u64
+    assert b.exit_samples == 120_000u64
+    assert b.duration_samples == 144_000u64
+    assert b.active_len_samples() == 96_000u64
+
+    assert wwise_engine.music.compute_sync_point(seg, .None, 0u64, 30_000u64, wwise_engine.music.sync_type.IMMEDIATE, 0u32) == .Some(30_000u64)
+    assert wwise_engine.music.compute_sync_point(seg, .None, 0u64, 30_000u64, wwise_engine.music.sync_type.NEXT_GRID, 0u32) == .Some(36_000u64)
+    assert wwise_engine.music.compute_sync_point(seg, .None, 0u64, 30_000u64, wwise_engine.music.sync_type.NEXT_BEAT, 0u32) == .Some(48_000u64)
+    assert wwise_engine.music.compute_sync_point(seg, .None, 0u64, 30_000u64, wwise_engine.music.sync_type.NEXT_BAR, 0u32) == .Some(120_000u64)
+    assert wwise_engine.music.compute_sync_point(seg, .None, 0u64, 30_000u64, wwise_engine.music.sync_type.NEXT_USER_MARKER, 0u32) == .Some(60_000u64)
+    assert wwise_engine.music.compute_sync_point(seg, .None, 0u64, 30_000u64, wwise_engine.music.sync_type.EXIT_MARKER, 0u32) == .Some(120_000u64)
+    assert wwise_engine.music.compute_sync_point(seg, .None, 0u64, 30_000u64, wwise_engine.music.sync_type.EXIT_NEVER, 0u32) == .None
+}
+
+test "music track clip trimming and automation" {
+    let clip = wwise_format.bnk.hirc.TrackSrcInfo {
+        track_id: 0u32
+        source_id: 10u32
+        event_id: 0u32
+        play_at: 100.0f64
+        begin_trim_offset: 200.0f64
+        end_trim_offset: -300.0f64
+        src_duration: 1000.0f64
+    }
+    let autos: Vec<wwise_format.bnk.hirc.ClipAutomation> = [
+        wwise_format.bnk.hirc.ClipAutomation {
+            clip_index: 0u32
+            auto_type: wwise_engine.music.clip_auto.FADE_IN
+            points: [
+                wwise_format.bnk.hirc.GraphPoint { from: 0.0f32, to: 0.0f32, interp: 4u32 },
+                wwise_format.bnk.hirc.GraphPoint { from: 0.25f32, to: 1.0f32, interp: 4u32 },
+            ]
+        },
+        wwise_format.bnk.hirc.ClipAutomation {
+            clip_index: 0u32
+            auto_type: wwise_engine.music.clip_auto.VOLUME
+            points: [
+                wwise_format.bnk.hirc.GraphPoint { from: 0.0f32, to: -0.5f32, interp: 4u32 },
+                wwise_format.bnk.hirc.GraphPoint { from: 0.5f32, to: -0.5f32, interp: 4u32 },
+            ]
+        },
+    ]
+    let .Some(sched) = wwise_engine.music.schedule_track_clip(
+        0u64, clip, 48_000u64, 48_000u32, 1_000u64, 0.0f64, 2000.0f64, autos.view_of()
+    ) else { assert false; return }
+    assert sched.start_sample == 15_400u64
+    assert sched.end_sample == 39_400u64
+    assert sched.pcm_segments == [(9_600u64, 33_600u64)]
+
+    let (g_mid, _, _) = wwise_engine.music.eval_clip_automations(
+        sched.automations.view_of(), sched.clip_origin_sample, sched.clip_origin_sample + 6_000u64
+    )
+    assert approx(g_mid, 0.25f32, 1e-3f32)
+    let (g_full, _, _) = wwise_engine.music.eval_clip_automations(
+        sched.automations.view_of(), sched.clip_origin_sample, sched.clip_origin_sample + 14_400u64
+    )
+    assert approx(g_full, 0.5f32, 1e-3f32)
+}
+
+test "music decision tree wildcard precedence and subtrack modes" {
+    let tree = wwise_format.bnk.hirc.DecisionTree {
+        mode: 0u8
+        arguments: [(10u32, 1u8), (20u32, 0u8)]
+        nodes: [
+            wwise_format.bnk.hirc.DecisionNode { key: 0u32, child_or_audio: 1u32 | (2u32 << 16u32), weight: 50u16, probability: 100u16 },
+            wwise_format.bnk.hirc.DecisionNode { key: 0u32, child_or_audio: 3u32 | (1u32 << 16u32), weight: 50u16, probability: 100u16 },
+            wwise_format.bnk.hirc.DecisionNode { key: 101u32, child_or_audio: 4u32 | (2u32 << 16u32), weight: 50u16, probability: 100u16 },
+            wwise_format.bnk.hirc.DecisionNode { key: 0u32, child_or_audio: 1000u32, weight: 50u16, probability: 100u16 },
+            wwise_format.bnk.hirc.DecisionNode { key: 0u32, child_or_audio: 2000u32, weight: 50u16, probability: 100u16 },
+            wwise_format.bnk.hirc.DecisionNode { key: 202u32, child_or_audio: 2002u32, weight: 50u16, probability: 100u16 },
+        ]
+    }
+    let gs = wwise_engine.params.GameState.default()
+    let rng = wwise_dsp.rng.AkRng.new(1u32)
+    assert wwise_engine.music.resolve_decision_tree(tree, gs, mut rng) == .Some(1000u32)
+    gs.set_state(10u32, 101u32)
+    assert wwise_engine.music.resolve_decision_tree(tree, gs, mut rng) == .Some(2000u32)
+    gs.set_switch(20u32, 202u32)
+    assert wwise_engine.music.resolve_decision_tree(tree, gs, mut rng) == .Some(2002u32)
+
+    let seq: Map<u32, u32> = Map.new()
+    let seq_track = wwise_format.bnk.hirc.MusicTrack {
+        flags: 0u8
+        sources: []
+        playlist: []
+        num_sub_track: 3u32
+        clip_automation: []
+        node: empty_node_base()
+        track_type: 2u8
+        switch_info: .None
+        look_ahead_time: 0i32
+    }
+    assert wwise_engine.music.select_sub_track(500u32, seq_track, gs, mut rng, mut seq) == .Some(0u32)
+    assert wwise_engine.music.select_sub_track(500u32, seq_track, gs, mut rng, mut seq) == .Some(1u32)
+    assert wwise_engine.music.select_sub_track(500u32, seq_track, gs, mut rng, mut seq) == .Some(2u32)
+    assert wwise_engine.music.select_sub_track(500u32, seq_track, gs, mut rng, mut seq) == .Some(0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Bug 1 regression: StereoDelay duplicate param_id 12 / 16
+// ---------------------------------------------------------------------------
+
+priv fn make_const_rtpc_curve(rid: u32, pid: u32, val: f32) -> wwise_format.bnk.hirc.Rtpc {
+    wwise_format.bnk.hirc.Rtpc {
+        rtpc_id: rid
+        rtpc_type: 0u8
+        accum: wwise_engine.params.rtpc_accum.EXCLUSIVE
+        param_id: pid
+        curve_id: pid
+        scaling: 0u8
+        points: [
+            wwise_format.bnk.hirc.GraphPoint { from: 0.0f32, to: val, interp: 4u32 },
+            wwise_format.bnk.hirc.GraphPoint { from: 1.0f32, to: val, interp: 4u32 },
+        ]
+    }
+}
+
+test "stereo delay rtpc ignores unverified param ids 12 and 16 without clobbering feedback" {
+    let p = wwise_engine.project.Project.empty()
+    let gs = wwise_engine.params.GameState.default()
+    gs.set_rtpc(10u32, 1.0f32)
+    gs.set_rtpc(12u32, 1.0f32)
+    gs.set_rtpc(14u32, 1.0f32)
+    gs.set_rtpc(16u32, 1.0f32)
+
+    let rtpcs: Vec<wwise_format.bnk.hirc.Rtpc> = [
+        make_const_rtpc_curve(10u32, 10u32, -6.0f32),
+        make_const_rtpc_curve(12u32, 12u32, -48.0f32),
+        make_const_rtpc_curve(14u32, 14u32, -9.0f32),
+        make_const_rtpc_curve(16u32, 16u32, -60.0f32),
+    ]
+    let fx_params = wwise_dsp.fx.FxParams.StereoDelay(wwise_dsp.fx.StereoDelayParams {
+        channels: [
+            wwise_dsp.fx.StereoDelayChannelParams { delay_time_s: 0.1f32, feedback_db: -12.0f32, crossfeed_db: -20.0f32 },
+            wwise_dsp.fx.StereoDelayChannelParams { delay_time_s: 0.2f32, feedback_db: -12.0f32, crossfeed_db: -20.0f32 },
+        ]
+        filter_type: 0u32
+        filter_gain_db: 0.0f32
+        filter_freq_hz: 1000.0f32
+        filter_q: 1.0f32
+        dry_level_db: 0.0f32
+        wet_level_db: 0.0f32
+        front_rear_balance: 0.0f32
+        enable_feedback: true
+        enable_crossfeed: false
+    })
+    wwise_engine.fx.apply_fx_rtpcs(p, gs, rtpcs.view_of(), mut fx_params)
+    if fx_params is .StereoDelay(sd) {
+        assert approx(sd.channels[0].feedback_db, -6.0f32, 1e-5f32)
+        assert approx(sd.channels[1].feedback_db, -9.0f32, 1e-5f32)
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fx_instance.blood: ir_bank_gen miss caching & parse_ir_media
+// ---------------------------------------------------------------------------
+
+priv struct CountingSource {
+    reads: std.sync.Atomic<u64>
+    inner: wwise_format.data.MemoryAudioSource
+}
+
+impl wwise_format.data.AudioDataSource for CountingSource {
+    fn read(src: CountingSource, vpath: str) -> Vec<u8> fails { wwise_format.WwiseFormatError } {
+        let _ = src.reads.fetch_add(1u64, .SeqCst)
+        src.inner.read(vpath)?
+    }
+}
+
+priv fn counting_reads(p: wwise_engine.project.Project<CountingSource>) -> u64 {
+    let ss = p.source_slice()
+    if !ss.is_empty() {
+        return ss[0].reads.load(.SeqCst)
+    }
+    0u64
+}
+
+test "convolution reverb caches IR miss until bank_generation advances" {
+    let cs = CountingSource {
+        reads: std.sync.Atomic.new(0u64)
+        inner: wwise_format.data.MemoryAudioSource.new()
+    }
+    let p = wwise_engine.project.Project.new(.Some(move cs))
+    p.insert_hirc(wwise_format.bnk.hirc.HircObject {
+        hirc_type: 0x10u8
+        id: 700u32
+        offset: 0u64
+        size: 0u64
+        body: .FxShareSet(wwise_format.bnk.hirc.FxBase {
+            plugin_id: wwise_dsp.fx.plugin_id.CONVOLUTION_REVERB
+            params: .Some(make_conv_reverb_params_bytes())
+            media: [(0u8, 4242u32)]
+            rtpcs: []
+            states: wwise_format.bnk.hirc.StateChunk.empty()
+            property_values: []
+        })
+    })
+    let .Some(inst) = wwise_engine.fx.FxInstance.from_project(p, 700u32) else {
+        assert false
+        return
+    }
+    assert !inst.has_convolution_ir()
+    assert inst.ir_bank_gen() == .Some(p.bank_generation)
+    assert counting_reads(p) == 1u64
+
+    let gs = wwise_engine.params.GameState.default()
+    let buf: Vec<Vec<f32>> = [Vec.filled(64u64, 0.25f32), Vec.filled(64u64, 0.25f32)]
+    provide { wwise_dsp.VdspFfi } {
+        for _ in 0u64..8u64 {
+            let _ = inst.process(p, gs, mut buf, .None)
+        }
+    }
+    // Cached miss: zero additional probes while bank_generation is unchanged.
+    assert counting_reads(p) == 1u64
+
+    // Now insert the IR media -> advances bank_generation -> next process hydrates IR.
+    let wav = make_impulse_wav(48_000u32, 256u64)
+    p.insert_media(4242u32, move wav)
+    provide { wwise_dsp.VdspFfi } {
+        let _ = inst.process(p, gs, mut buf, .None)
+    }
+    assert inst.has_convolution_ir()
+    assert inst.ir_bank_gen() == .Some(p.bank_generation)
+}
+
+test "parse_ir_media accepts wav and rejects invalid bytes" {
+    let wav = make_impulse_wav(48_000u32, 128u64)
+    let ir = wwise_engine.fx.parse_ir_media(wav.view_of())?
+    assert ir.total_samples() > 0u64
+    let bad: [u8; 4] = b"NOPE"
+    let bad_res = try wwise_engine.fx.parse_ir_media(bad)
+    assert bad_res.is_err()
+}

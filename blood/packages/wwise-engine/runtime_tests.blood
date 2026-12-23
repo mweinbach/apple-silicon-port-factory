@@ -1,0 +1,470 @@
+/// Pure in-memory runtime tests ported from `runtime/tests.rs` plus regression
+/// tests for Bug 2 (`ak_interpolate` RTPC ramps), Bug 4 (`@repr(C, nopad)`
+/// callback payload layouts & `drain_callbacks`), and Bug 5 (strict truncated
+/// trace record rejection).
+namespace wwise_engine_tests
+
+priv fn push_trace_rec(mut buf: std.bytes.Bytes, op: u8, ret: u32, payload: [u8]) {
+    buf.push_byte(op)
+    buf.push_byte(0u8)
+    port_bytes.append_u32_le(mut buf, 0u32)
+    port_bytes.append_u32_le(mut buf, ret)
+    port_bytes.append_u32_le(mut buf, payload.len().to_u32())
+    buf.push_bytes(payload)
+}
+
+priv fn fnv1a_64(data: [u8]) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    for i in 0u64..data.len() {
+        h ^= data[i].to_u64()
+        h = std.u64.wrapping_mul(h, 0x0000_0100_0000_01b3u64)
+    }
+    h
+}
+
+priv fn trace_bank_filename(id: u32, size: u64, hash: u64) -> str {
+    let s: str = "bank_"
+    std.text.push_hex_u64(mut s, id.to_u64(), 8u64)
+    s.push("_")
+    std.text.push_u64(mut s, size)
+    s.push("_")
+    std.text.push_hex_u64(mut s, hash, 16u64)
+    s.push(".bnk")
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Bug 4 regression: exact @repr(C, nopad) ABI layouts & queued guest-VA callbacks
+// ---------------------------------------------------------------------------
+
+test "win64 callback structs match exact size_of, align_of, and byte packing" {
+    assert std.mem.size_of<wwise_engine.runtime.AkEventCallbackInfo>() == 0x18u64
+    assert std.mem.align_of<wwise_engine.runtime.AkEventCallbackInfo>() == 8u64
+
+    assert std.mem.size_of<wwise_engine.runtime.AkDurationCallbackInfo>() == 0x30u64
+    assert std.mem.align_of<wwise_engine.runtime.AkDurationCallbackInfo>() == 8u64
+
+    assert std.mem.size_of<wwise_engine.runtime.AkMusicSyncCallbackInfo>() == 0x48u64
+    assert std.mem.align_of<wwise_engine.runtime.AkMusicSyncCallbackInfo>() == 8u64
+
+    assert std.mem.size_of<wwise_engine.runtime.AkSegmentInfo>() == 0x24u64
+    assert std.mem.align_of<wwise_engine.runtime.AkSegmentInfo>() == 4u64
+
+    let ev = wwise_engine.runtime.AkEventCallbackInfo {
+        p_cookie: 0x1122_3344_5566_7788u64
+        game_obj_id: 0x8877_6655_4433_2211u64
+        playing_id: 7u32
+        event_id: 0x2222u32
+    }
+    let ev_bytes = ev.to_bytes()
+    assert ev_bytes.len() == 0x18u64
+    assert port_bytes.read_u64_le(ev_bytes.view_of(), 0x00u64)? == 0x1122_3344_5566_7788u64
+    assert port_bytes.read_u64_le(ev_bytes.view_of(), 0x08u64)? == 0x8877_6655_4433_2211u64
+    assert port_bytes.read_u32_le(ev_bytes.view_of(), 0x10u64)? == 7u32
+    assert port_bytes.read_u32_le(ev_bytes.view_of(), 0x14u64)? == 0x2222u32
+
+    let dur = wwise_engine.runtime.AkDurationCallbackInfo {
+        event: ev
+        f_duration: 123.5f32
+        f_estimated_duration: 124.0f32
+        audio_node_id: 0x4444u32
+        media_id: 0x5555u32
+        b_streaming: 1u8
+        pad: [0u8; 7]
+    }
+    let dur_bytes = dur.to_bytes()
+    assert dur_bytes.len() == 0x30u64
+    assert port_bytes.read_u32_le(dur_bytes.view_of(), 0x20u64)? == 0x4444u32
+    assert port_bytes.read_u8(dur_bytes.view_of(), 0x28u64)? == 1u8
+
+    let ms = wwise_engine.runtime.AkMusicSyncCallbackInfo {
+        p_cookie: 0x10u64
+        game_obj_id: 0x20u64
+        playing_id: 3u32
+        i_current_position: 100i32
+        i_pre_entry_duration: 200i32
+        i_active_duration: 300i32
+        i_post_exit_duration: 400i32
+        i_remaining_look_ahead_time: 0i32
+        f_beat_duration: 0.5f32
+        f_bar_duration: 2.0f32
+        f_grid_duration: 0.25f32
+        f_grid_offset: 0.0f32
+        music_sync_type: wwise_engine.runtime.AK_MUSIC_SYNC_USER_CUE
+        pad: 0u32
+        psz_user_cue_name: 0x7FFF_0000_1234u64
+    }
+    let ms_bytes = ms.to_bytes()
+    assert ms_bytes.len() == 0x48u64
+    assert port_bytes.read_u32_le(ms_bytes.view_of(), 0x38u64)? == wwise_engine.runtime.AK_MUSIC_SYNC_USER_CUE
+    assert port_bytes.read_u64_le(ms_bytes.view_of(), 0x40u64)? == 0x7FFF_0000_1234u64
+
+    let seg = wwise_engine.runtime.AkSegmentInfo {
+        i_current_position: 1i32
+        i_pre_entry_duration: 2i32
+        i_active_duration: 3i32
+        i_post_exit_duration: 4i32
+        i_remaining_look_ahead_time: 5i32
+        f_beat_duration: 0.5f32
+        f_bar_duration: 2.0f32
+        f_grid_duration: 0.25f32
+        f_grid_offset: 0.1f32
+    }
+    assert seg.to_bytes().len() == 0x24u64
+}
+
+test "bank load post event and drain guest-VA callbacks" {
+    let eng = wwise_engine.runtime.NativeSoundEngine.default()
+    let bank = build_synthetic_bank(0x1111u32, 0x2222u32, 0x3333u32, 0x4444u32, 0x5555u32, 0x0001_0001u32, 0u32, 0u32)
+    let bank_id = eng.load_bank_bytes("test.bnk", move bank)?
+    assert bank_id == 0x1111u32
+
+    let _ = eng.register_game_obj(100u64, .Some("Emitter"))
+    let _ = eng.set_default_listeners([100u64])
+    assert eng.register_global_callback(
+        0x0000_7000_0000_1000u64,
+        wwise_engine.runtime.LOC_BEGIN_RENDER | wwise_engine.runtime.LOC_END_RENDER,
+        0xCAFEu64
+    ) == wwise_engine.runtime.AK_SUCCESS
+
+    let pid = eng.post_event(
+        0x2222u32,
+        100u64,
+        wwise_engine.runtime.AK_END_OF_EVENT
+            | wwise_engine.runtime.AK_DURATION
+            | wwise_engine.runtime.AK_ENABLE_GET_SOURCE_PLAY_POSITION,
+        0x0000_7000_0000_2000u64,
+        0xDEAD_BEEFu64,
+        [],
+        0u32
+    )
+    assert pid > 0u32
+
+    let total_energy = 0.0f64
+    provide { wwise_dsp.VdspFfi } {
+        for i in 0u64..6u64 {
+            let samples = eng.render_audio(true)?
+            for si in 0u64..samples.len() {
+                let x = samples[si].to_f64()
+                total_energy += x * x
+            }
+            if i == 0u64 {
+                assert eng.get_source_play_position(pid).is_ok()
+            }
+        }
+    }
+    assert total_energy > 1.0f64
+
+    let drained = eng.drain_callbacks()
+    assert eng.pending_callback_count() == 0u64
+    let dur_count = 0u64
+    let end_count = 0u64
+    let begin_count = 0u64
+    let end_render_count = 0u64
+    for i in 0u64..drained.len() {
+        let ev = drained[i]
+        match ev.payload {
+            .Duration { .. } => {
+                assert ev.callback_va == 0x0000_7000_0000_2000u64
+                assert ev.cookie == 0xDEAD_BEEFu64
+                assert ev.pack_payload(0u64).len() == 0x30u64
+                dur_count += 1u64
+            }
+            .EndOfEvent => {
+                assert ev.callback_va == 0x0000_7000_0000_2000u64
+                assert ev.cookie == 0xDEAD_BEEFu64
+                assert ev.pack_payload(0u64).len() == 0x18u64
+                end_count += 1u64
+            }
+            .Global { location } => {
+                assert ev.callback_va == 0x0000_7000_0000_1000u64
+                assert ev.cookie == 0xCAFEu64
+                if location == wwise_engine.runtime.LOC_BEGIN_RENDER {
+                    begin_count += 1u64
+                } else if location == wwise_engine.runtime.LOC_END_RENDER {
+                    end_render_count += 1u64
+                }
+            }
+            _ => {}
+        }
+    }
+    assert dur_count == 1u64
+    assert end_count == 1u64
+    assert begin_count == 6u64
+    assert end_render_count == 6u64
+    assert eng.unload_bank(bank_id)
+}
+
+test "external source resolves via inline bytes and MemoryAudioSource" {
+    let cookie = 0x1234_5678u32
+    let bank = build_synthetic_bank(0xAAAAu32, 0xBBBBu32, 0xCCCCu32, 0xDDDDu32, 0u32, 0x0008_0001u32, cookie, 0u32)
+    let mem = wwise_format.data.MemoryAudioSource.new()
+    mem.insert("lines/greeting.wem", make_pcm16_wem(48_000u32, 1u16, 1024u64, 0.75f32))
+    let eng = wwise_engine.runtime.NativeSoundEngine.with_source(
+        wwise_engine.render.RenderOptions { bus_fx: true },
+        .Some(move mem)
+    )
+    let _ = eng.load_bank_bytes("ext.bnk", move bank)?
+    let pid = eng.post_event(
+        0xBBBBu32,
+        1u64,
+        wwise_engine.runtime.AK_END_OF_EVENT,
+        0x0000_5000_0000_0000u64,
+        42u64,
+        [wwise_engine.render.ExternalSourceDesc {
+            cookie
+            codec: 1u32
+            file_id: 0u32
+            path: .Some("LINES\\GREETING")
+            bytes: .None
+        }],
+        0u32
+    )
+    assert pid > 0u32
+    let _ = eng.start_output_capture()
+    let samples: Vec<f32> = []
+    provide { wwise_dsp.VdspFfi } {
+        samples = eng.render_frames(4u64)?
+    }
+    let peak = 0.0f32
+    for i in 0u64..samples.len() {
+        peak = wwise_engine.max_f32(peak, std.f32.abs(samples[i]))
+    }
+    assert peak > 0.1f32
+    let drained = eng.drain_callbacks()
+    assert drained.len() == 1u64
+    assert drained[0].callback_type == wwise_engine.runtime.AK_END_OF_EVENT
+
+    let .Some(cap) = eng.stop_output_capture() else { assert false; return }
+    assert cap.samples.len() == samples.len()
+    let wav16 = cap.to_wav_pcm16()?
+    let wav32 = cap.to_wav_f32()?
+    assert wav16.len() > 44u64
+    assert wav32.len() > wav16.len()
+}
+
+// ---------------------------------------------------------------------------
+// Bug 2 regression: step_rtpc_ramps uses ak_interpolate (quadratic Log1/Exp1)
+// ---------------------------------------------------------------------------
+
+test "rtpc ramp matches ak_interpolate for log1 exp1 linear and constant" {
+    let eng = wwise_engine.runtime.NativeSoundEngine.default()
+    // 40 ms at 48 kHz = 1920 samples. After 1 frame (512 samples), t = 512 / 1920 = 0.26666668.
+    let t = (512.0f64 / 1920.0f64).to_f32()
+    let exp_log1 = wwise_dsp.math.ak_interpolate(t, 0.0f32, 100.0f32, 2u32)
+    let exp_exp1 = wwise_dsp.math.ak_interpolate(t, 0.0f32, 100.0f32, 6u32)
+    let exp_lin = wwise_dsp.math.ak_interpolate(t, 0.0f32, 100.0f32, 4u32)
+
+    // Sanity check: confirm ak_interpolate differs significantly from interp_shape at t = 512/1920.
+    assert std.f32.abs(exp_log1 - wwise_dsp.math.interp_shape(2u32, t) * 100.0f32) > 0.5f32
+    assert std.f32.abs(exp_exp1 - wwise_dsp.math.interp_shape(6u32, t) * 100.0f32) > 0.5f32
+
+    let _ = eng.set_rtpc_value(1u32, 0.0f32, 0u64, 0i32, 4i32, true)
+    let _ = eng.set_rtpc_value(2u32, 0.0f32, 0u64, 0i32, 4i32, true)
+    let _ = eng.set_rtpc_value(3u32, 0.0f32, 0u64, 0i32, 4i32, true)
+    let _ = eng.set_rtpc_value(4u32, 10.0f32, 0u64, 0i32, 4i32, true)
+
+    let _ = eng.set_rtpc_value(1u32, 100.0f32, 0u64, 40i32, 2i32, false) // Log1
+    let _ = eng.set_rtpc_value(2u32, 100.0f32, 0u64, 40i32, 6i32, false) // Exp1
+    let _ = eng.set_rtpc_value(3u32, 100.0f32, 0u64, 40i32, 4i32, false) // Linear
+    let _ = eng.set_rtpc_value(4u32, 90.0f32, 0u64, 40i32, 9i32, false)  // Constant
+
+    provide { wwise_dsp.VdspFfi } {
+        let _ = eng.render_audio(true)?
+    }
+    let (v_log1, _) = eng.get_rtpc_value(1u32, 0u64, 0u32)
+    let (v_exp1, _) = eng.get_rtpc_value(2u32, 0u64, 0u32)
+    let (v_lin, _) = eng.get_rtpc_value(3u32, 0u64, 0u32)
+    let (v_const, _) = eng.get_rtpc_value(4u32, 0u64, 0u32)
+
+    assert approx(v_log1, exp_log1, 1e-3f32)
+    assert approx(v_exp1, exp_exp1, 1e-3f32)
+    assert approx(v_lin, exp_lin, 1e-3f32)
+    assert approx(v_const, 10.0f32, 1e-3f32)
+
+    provide { wwise_dsp.VdspFfi } {
+        let _ = eng.render_frames(3u64)?
+    }
+    assert approx(eng.get_rtpc_value(1u32, 0u64, 0u32).0, 100.0f32, 1e-3f32)
+    assert approx(eng.get_rtpc_value(4u32, 0u64, 0u32).0, 90.0f32, 1e-3f32)
+}
+
+// ---------------------------------------------------------------------------
+// Bug 5 regression: trace replay in memory + strict truncation errors
+// ---------------------------------------------------------------------------
+
+test "trace replay succeeds in memory and rejects truncated trailing records" {
+    let bank_id = 0x1122_3344u32
+    let event_id = 0x5566_7788u32
+    let bank_bytes = build_synthetic_bank(bank_id, event_id, 0x3333u32, 0x4444u32, 0x5555u32, 0x0001_0001u32, 0u32, 0u32)
+    let blen = bank_bytes.len()
+    let h = fnv1a_64(bank_bytes.view_of())
+    let fname = trace_bank_filename(bank_id, blen, h)
+    let banks = wwise_format.data.MemoryAudioSource.new()
+    banks.insert(move fname, move bank_bytes)
+
+    let trace = std.bytes.Bytes.new()
+    trace.push_bytes(wwise_engine.runtime.TRACE_MAGIC)
+
+    let p_load = std.bytes.Bytes.new()
+    port_bytes.append_u64_le(mut p_load, 0x1000u64)
+    port_bytes.append_u32_le(mut p_load, blen.to_u32())
+    port_bytes.append_u32_le(mut p_load, bank_id)
+    port_bytes.append_u64_le(mut p_load, h)
+    push_trace_rec(mut trace, 50u8, 1u32, p_load.view_of())
+
+    let p_reg = std.bytes.Bytes.new()
+    port_bytes.append_u64_le(mut p_reg, 100u64)
+    push_trace_rec(mut trace, 11u8, 1u32, p_reg.view_of())
+
+    let p_post = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut p_post, event_id)
+    port_bytes.append_u64_le(mut p_post, 100u64)
+    port_bytes.append_u32_le(mut p_post, wwise_engine.runtime.AK_END_OF_EVENT)
+    port_bytes.append_u64_le(mut p_post, 0u64)
+    port_bytes.append_u64_le(mut p_post, 0u64)
+    port_bytes.append_u32_le(mut p_post, 0u32)
+    port_bytes.append_u32_le(mut p_post, 0u32)
+    push_trace_rec(mut trace, 40u8, 77u32, p_post.view_of())
+
+    let one_byte: [u8; 1] = [1u8]
+    for _ in 0u64..3u64 {
+        push_trace_rec(mut trace, 10u8, 1u32, one_byte)
+    }
+
+    let eng = wwise_engine.runtime.NativeSoundEngine.default()
+    provide { wwise_dsp.VdspFfi } {
+        let report = eng.replay_trace(trace.view_of(), banks, 3u64)?
+        assert report.banks_loaded == 1u64
+        assert report.events_posted == 1u64
+        assert report.frames_rendered == 6u32
+        assert report.callbacks_fired == 1u64
+        let peak = 0.0f32
+        for i in 0u64..report.samples.len() {
+            peak = wwise_engine.max_f32(peak, std.f32.abs(report.samples[i]))
+        }
+        assert peak > 0.1f32
+
+        // Bad magic -> InvalidTraceMagic
+        let eng_bad = wwise_engine.runtime.NativeSoundEngine.default()
+        let bad_magic: [u8; 8] = b"BADMAGIC"
+        let r_bad = try eng_bad.replay_trace(bad_magic, banks, 0u64)
+        assert r_bad is .Err(.InvalidTraceMagic)
+
+        // Truncated trailing record payload -> TruncatedRecord
+        let trunc_payload = std.bytes.Bytes.new()
+        trunc_payload.push_bytes(wwise_engine.runtime.TRACE_MAGIC)
+        trunc_payload.push_byte(11u8)
+        trunc_payload.push_byte(0u8)
+        port_bytes.append_u32_le(mut trunc_payload, 0u32)
+        port_bytes.append_u32_le(mut trunc_payload, 1u32)
+        port_bytes.append_u32_le(mut trunc_payload, 8u32) // claims 8 bytes
+        trunc_payload.push_byte(1u8)                      // only 3 bytes present
+        trunc_payload.push_byte(2u8)
+        trunc_payload.push_byte(3u8)
+        let eng_tp = wwise_engine.runtime.NativeSoundEngine.default()
+        let r_tp = try eng_tp.replay_trace(trunc_payload.view_of(), banks, 0u64)
+        assert r_tp is .Err(.TruncatedRecord { .. })
+
+        // Truncated trailing record header (5 bytes < 14) -> TruncatedRecord
+        let trunc_hdr = std.bytes.Bytes.new()
+        trunc_hdr.push_bytes(wwise_engine.runtime.TRACE_MAGIC)
+        let hdr_stub: [u8; 5] = [10u8, 0u8, 0u8, 0u8, 0u8]
+        trunc_hdr.push_bytes(hdr_stub)
+        let eng_th = wwise_engine.runtime.NativeSoundEngine.default()
+        let r_th = try eng_th.replay_trace(trunc_hdr.view_of(), banks, 0u64)
+        assert r_th is .Err(.TruncatedRecord { .. })
+    }
+}
+
+test "cancel callbacks, queries, clear banks, and invalid bytes API safety" {
+    let eng = wwise_engine.runtime.NativeSoundEngine.default()
+    assert eng.current_language() == "en(US)"
+    assert eng.set_current_language("fr(FR)") == wwise_engine.runtime.AK_SUCCESS
+    assert eng.current_language() == "fr(FR)"
+
+    // Overflowing/short counts return AK_INVALID_PARAMETER without panicking.
+    let empty: [u8] = []
+    assert eng.set_position_bytes(1u64, empty) == wwise_engine.runtime.AK_INVALID_PARAMETER
+    assert eng.set_multiple_positions_bytes(1u64, empty, std.u64.MAX, 0i32) == wwise_engine.runtime.AK_INVALID_PARAMETER
+    assert eng.set_game_object_aux_send_bytes(1u64, empty, std.u64.MAX) == wwise_engine.runtime.AK_INVALID_PARAMETER
+    assert eng.set_scaling_factor(1u64, -1.0f32) == wwise_engine.runtime.AK_INVALID_PARAMETER
+    assert eng.set_scaling_factor(1u64, std.f32.NAN) == wwise_engine.runtime.AK_INVALID_PARAMETER
+
+    let bank = build_synthetic_bank(0x7001u32, 0x7002u32, 0x7003u32, 0x7004u32, 0x7005u32, 0x0001_0001u32, 0u32, 0u32)
+    let _ = eng.load_bank_bytes("cancel.bnk", move bank)?
+    let _ = eng.register_game_obj(500u64, .Some("Obj"))
+    let _ = eng.set_default_listeners([500u64])
+    let _ = eng.set_state(0x100u32, 0x200u32)
+    let _ = eng.set_switch(0x300u32, 0x400u32, 500u64)
+    assert eng.get_state(0x100u32) == 0x200u32
+    assert eng.get_switch(0x300u32, 500u64) == 0x400u32
+    assert eng.active_game_objects() == [500u64]
+
+    let pid1 = eng.post_event(
+        0x7002u32, 500u64,
+        wwise_engine.runtime.AK_END_OF_EVENT | wwise_engine.runtime.AK_DURATION,
+        0x1000u64, 0xAAAAu64, [], 0u32
+    )
+    eng.cancel_event_callback(pid1)
+    let _ = eng.post_event(
+        0x7002u32, 500u64,
+        wwise_engine.runtime.AK_END_OF_EVENT | wwise_engine.runtime.AK_DURATION,
+        0x1000u64, 0xBBBBu64, [], 0u32
+    )
+    eng.cancel_event_callback_cookie(0xBBBBu64)
+    provide { wwise_dsp.VdspFfi } {
+        let _ = eng.render_frames(6u64)?
+    }
+    assert eng.drain_callbacks().is_empty()
+    assert eng.clear_banks() == wwise_engine.runtime.AK_SUCCESS
+    assert eng.loaded_event_ids().is_empty()
+}
+
+test "done voices pruned and callback history bounded" {
+    let eng = wwise_engine.runtime.NativeSoundEngine.default()
+    let bank = build_synthetic_bank(0x1111u32, 0x2222u32, 0x3333u32, 0x4444u32, 0x5555u32, 0x0001_0001u32, 0u32, 0u32)
+    let _ = eng.load_bank_bytes("test.bnk", move bank)?
+    let _ = eng.register_game_obj(100u64, .Some("Emitter"))
+    let _ = eng.set_default_listeners([100u64])
+
+    let _ = eng.post_event(
+        0x2222u32, 100u64,
+        wwise_engine.runtime.AK_END_OF_EVENT | wwise_engine.runtime.AK_DURATION,
+        0u64, 1u64, [], 0u32
+    )
+    provide { wwise_dsp.VdspFfi } {
+        let _ = eng.render_frames(6u64)?
+        assert eng.voice_count() == 0u64
+        let _ = eng.post_event(0x2222u32, 100u64, wwise_engine.runtime.AK_END_OF_EVENT, 0u64, 2u64, [], 0u32)
+        let samples = eng.render_audio(true)?
+        let any_nz = false
+        for i in 0u64..samples.len() {
+            if samples[i] != 0.0f32 {
+                any_nz = true
+                break
+            }
+        }
+        assert any_nz
+        let _ = eng.render_frames(5u64)?
+        assert eng.voice_count() == 0u64
+
+        let before = eng.callbacks_fired_total()
+        for i in 0u64..150u64 {
+            let _ = eng.post_event(0x9999_9999u32, 100u64, wwise_engine.runtime.AK_END_OF_EVENT, 0u64, 1000u64 + i, [], 0u32)
+        }
+        let _ = eng.render_audio(true)?
+        let _ = eng.drain_callbacks()
+        for i in 0u64..wwise_engine.runtime.MAX_CALLBACK_HISTORY {
+            let _ = eng.post_event(0x9999_9999u32, 100u64, wwise_engine.runtime.AK_END_OF_EVENT, 0u64, 10_000u64 + i, [], 0u32)
+        }
+        let _ = eng.render_audio(true)?
+        let _ = eng.drain_callbacks()
+        assert eng.callbacks_fired_total() == before + 150u64 + wwise_engine.runtime.MAX_CALLBACK_HISTORY
+        let hist = eng.callback_history()
+        assert hist.len() == wwise_engine.runtime.MAX_CALLBACK_HISTORY
+        for i in 0u64..hist.len() {
+            assert hist[i].cookie >= 10_000u64
+        }
+    }
+}

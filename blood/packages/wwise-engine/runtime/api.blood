@@ -1,0 +1,568 @@
+/// Game-object, spatial, game-sync, event, action, and query APIs on `NativeSoundEngine`.
+namespace wwise_engine.runtime
+
+// --- Game Objects & Spatial ---
+
+pub fn NativeSoundEngine.register_game_obj<S>(
+    mut eng: NativeSoundEngine<S>,
+    obj_id: u64,
+    name: Option<str>
+) -> i32 {
+    let name_str = match name {
+        .Some(s) => s.clone()
+        .None => ""
+    }
+    eng.renderer.gs.registered_objects.insert(obj_id, name_str.clone())
+    eng.commands.push(.RegisterGameObj { obj_id, name: .Some(move name_str) })
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.unregister_game_obj<S>(mut eng: NativeSoundEngine<S>, obj_id: u64) -> i32 {
+    eng.commands.push(.UnregisterGameObj { obj_id })
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.unregister_all_game_obj<S>(mut eng: NativeSoundEngine<S>) -> i32 {
+    eng.commands.push(.UnregisterAllGameObj)
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.set_world_transform<S>(
+    mut eng: NativeSoundEngine<S>,
+    obj_id: u64,
+    transform: wwise_dsp.spatial.atten.WorldTransform
+) -> i32 {
+    eng.renderer.gs.obj_transforms.insert(obj_id, transform)
+    eng.commands.push(.SetPosition { obj_id, transform })
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.set_position<S>(
+    mut eng: NativeSoundEngine<S>,
+    obj_id: u64,
+    pos: [f64; 3],
+    front: [f32; 3],
+    top: [f32; 3]
+) -> i32 {
+    eng.set_world_transform(obj_id, wwise_dsp.spatial.atten.WorldTransform { front, top, pos })
+}
+
+/// Parse a `0x30`-byte `AkWorldTransform` and queue `SetPosition`.
+pub fn NativeSoundEngine.set_position_bytes<S>(mut eng: NativeSoundEngine<S>, obj_id: u64, raw: [u8]) -> i32 {
+    let .Some(transform) = parse_ak_world_transform(raw) else {
+        return AK_INVALID_PARAMETER
+    }
+    eng.set_world_transform(obj_id, transform)
+}
+
+pub fn NativeSoundEngine.set_multiple_positions_bytes<S>(
+    mut eng: NativeSoundEngine<S>,
+    obj_id: u64,
+    raw: [u8],
+    count: u64,
+    _multi_type: i32
+) -> i32 {
+    if count == 0u64 {
+        return AK_SUCCESS
+    }
+    let .Ok(needed) = try port_bytes.checked_mul_u64(count, 0x30u64) else {
+        return AK_INVALID_PARAMETER
+    }
+    if raw.len() < needed {
+        return AK_INVALID_PARAMETER
+    }
+    eng.set_position_bytes(obj_id, raw[0u64..0x30u64])
+}
+
+pub fn NativeSoundEngine.set_default_listeners<S>(mut eng: NativeSoundEngine<S>, listeners: [u64]) -> i32 {
+    let copy: Vec<u64> = Vec.with_capacity(listeners.len())
+    for i in 0u64..listeners.len() {
+        copy.push(listeners[i])
+    }
+    eng.renderer.gs.default_listeners = copy.clone()
+    eng.commands.push(.SetDefaultListeners { listeners: move copy })
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.set_listeners<S>(
+    mut eng: NativeSoundEngine<S>,
+    emitter: u64,
+    listeners: [u64]
+) -> i32 {
+    let copy: Vec<u64> = Vec.with_capacity(listeners.len())
+    for i in 0u64..listeners.len() {
+        copy.push(listeners[i])
+    }
+    eng.renderer.gs.obj_listeners.insert(emitter, copy.clone())
+    eng.commands.push(.SetListeners { emitter, listeners: move copy })
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.set_distance_probe<S>(
+    mut eng: NativeSoundEngine<S>,
+    listener: u64,
+    probe: u64
+) -> i32 {
+    eng.renderer.gs.distance_probes.insert(listener, probe)
+    eng.commands.push(.SetDistanceProbe { listener, probe })
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.set_scaling_factor<S>(
+    mut eng: NativeSoundEngine<S>,
+    obj_id: u64,
+    factor: f32
+) -> i32 {
+    if !std.f32.is_finite(factor) || !(factor > 0.0f32) {
+        return AK_INVALID_PARAMETER
+    }
+    eng.renderer.gs.obj_scaling.insert(obj_id, factor)
+    eng.commands.push(.SetScalingFactor { obj_id, factor })
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.set_object_obstruction_and_occlusion<S>(
+    mut eng: NativeSoundEngine<S>,
+    emitter: u64,
+    listener: u64,
+    obs: f32,
+    occ: f32
+) -> i32 {
+    eng.renderer.gs.obj_obs_occ.insert(wwise_engine.PairU64 { a: emitter, b: listener }, (obs, occ))
+    eng.commands.push(.SetObjectObstructionAndOcclusion { emitter, listener, obs, occ })
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.set_game_object_aux_send_values<S>(
+    mut eng: NativeSoundEngine<S>,
+    obj_id: u64,
+    move sends: Vec<(u64, u32, f32)>
+) -> i32 {
+    let send_dbs: Vec<(u32, f32)> = Vec.with_capacity(sends.len())
+    for i in 0u64..sends.len() {
+        let s = sends[i]
+        send_dbs.push((s.1, linear_to_db(s.2)))
+    }
+    eng.renderer.gs.obj_aux_sends.insert(obj_id, move send_dbs)
+    eng.commands.push(.SetGameObjectAuxSendValues { obj_id, sends })
+    AK_SUCCESS
+}
+
+/// Parse `count` `AkAuxSendValue` structs (`0x10` bytes each: `listener: u64`,
+/// `aux_bus_id: u32`, `control_value: f32`).
+pub fn NativeSoundEngine.set_game_object_aux_send_bytes<S>(
+    mut eng: NativeSoundEngine<S>,
+    obj_id: u64,
+    raw: [u8],
+    count: u64
+) -> i32 {
+    let .Ok(needed) = try port_bytes.checked_mul_u64(count, 0x10u64) else {
+        return AK_INVALID_PARAMETER
+    }
+    if raw.len() < needed {
+        return AK_INVALID_PARAMETER
+    }
+    let sends: Vec<(u64, u32, f32)> = Vec.with_capacity(count)
+    let r = port_bytes.Reader.new(raw)
+    for _ in 0u64..count {
+        let .Ok(listener) = try r.u64_le() else { return AK_INVALID_PARAMETER }
+        let .Ok(bus) = try r.u32_le() else { return AK_INVALID_PARAMETER }
+        let .Ok(val) = try r.f32_le() else { return AK_INVALID_PARAMETER }
+        sends.push((listener, bus, val))
+    }
+    eng.set_game_object_aux_send_values(obj_id, move sends)
+}
+
+pub fn NativeSoundEngine.set_game_object_output_bus_volume<S>(
+    mut eng: NativeSoundEngine<S>,
+    emitter: u64,
+    listener: u64,
+    volume_linear: f32
+) -> i32 {
+    let db = linear_to_db(volume_linear)
+    eng.renderer.gs.obj_output_bus_volume_db.insert(wwise_engine.PairU64 { a: emitter, b: listener }, db)
+    if listener != 0u64 {
+        eng.renderer.gs.obj_output_bus_volume_db.insert(wwise_engine.PairU64 { a: emitter, b: 0u64 }, db)
+    }
+    eng.commands.push(.SetGameObjectOutputBusVolume { emitter, listener, volume_linear })
+    AK_SUCCESS
+}
+
+// --- Game Syncs ---
+
+pub fn NativeSoundEngine.set_rtpc_value<S>(
+    mut eng: NativeSoundEngine<S>,
+    rtpc_id: u32,
+    value: f32,
+    obj_id: u64,
+    transition_ms: i32,
+    curve: i32,
+    bypass_interp: bool
+) -> i32 {
+    if transition_ms <= 0i32 || bypass_interp {
+        if obj_id == wwise_engine.INVALID_GAME_OBJECT || obj_id == 0u64 {
+            eng.renderer.gs.params.insert(rtpc_id, value)
+        } else {
+            eng.renderer.gs.obj_params.insert(wwise_engine.PairU64U32 { a: obj_id, b: rtpc_id }, value)
+        }
+    }
+    eng.commands.push(.SetRtpcValue { rtpc_id, value, obj_id, transition_ms, curve, bypass_interp })
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.set_rtpc_value_by_playing_id<S>(
+    mut eng: NativeSoundEngine<S>,
+    rtpc_id: u32,
+    value: f32,
+    playing_id: u32,
+    transition_ms: i32,
+    curve: i32,
+    bypass_interp: bool
+) -> i32 {
+    if transition_ms <= 0i32 || bypass_interp {
+        eng.renderer.gs.playing_id_params.insert(wwise_engine.PairU32 { a: playing_id, b: rtpc_id }, value)
+    }
+    eng.commands.push(.SetRtpcValueByPlayingId { rtpc_id, value, playing_id, transition_ms, curve, bypass_interp })
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.reset_rtpc_value<S>(
+    mut eng: NativeSoundEngine<S>,
+    rtpc_id: u32,
+    obj_id: u64,
+    transition_ms: i32,
+    curve: i32,
+    bypass_interp: bool
+) -> i32 {
+    eng.commands.push(.ResetRtpcValue { rtpc_id, obj_id, transition_ms, curve, bypass_interp })
+    AK_SUCCESS
+}
+
+/// Query the current value of an RTPC (`(value, value_type)` where `value_type`
+/// is `1` Global, `2` GameObject, `3` PlayingID).
+pub fn NativeSoundEngine.get_rtpc_value<S>(
+    eng: NativeSoundEngine<S>,
+    rtpc_id: u32,
+    obj_id: u64,
+    playing_id: u32
+) -> (f32, i32) {
+    if playing_id != 0u32 {
+        if eng.renderer.gs.playing_id_params.lookup(wwise_engine.PairU32 { a: playing_id, b: rtpc_id }) is .Some(v) {
+            return (v, 3i32)
+        }
+    }
+    if obj_id != 0u64 && obj_id != wwise_engine.INVALID_GAME_OBJECT {
+        if eng.renderer.gs.obj_params.lookup(wwise_engine.PairU64U32 { a: obj_id, b: rtpc_id }) is .Some(v) {
+            return (v, 2i32)
+        }
+    }
+    if eng.renderer.gs.params.lookup(rtpc_id) is .Some(v) {
+        return (v, 1i32)
+    }
+    (eng.project.param_default(rtpc_id), 1i32)
+}
+
+pub fn NativeSoundEngine.set_switch<S>(
+    mut eng: NativeSoundEngine<S>,
+    group_id: u32,
+    switch_id: u32,
+    obj_id: u64
+) -> i32 {
+    if obj_id == wwise_engine.INVALID_GAME_OBJECT || obj_id == 0u64 {
+        eng.renderer.gs.switches.insert(group_id, switch_id)
+    } else {
+        eng.renderer.gs.obj_switches.insert(wwise_engine.PairU64U32 { a: obj_id, b: group_id }, switch_id)
+    }
+    eng.commands.push(.SetSwitch { group_id, switch_id, obj_id })
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.set_state<S>(
+    mut eng: NativeSoundEngine<S>,
+    group_id: u32,
+    state_id: u32
+) -> i32 {
+    eng.renderer.gs.states.insert(group_id, state_id)
+    eng.commands.push(.SetState { group_id, state_id })
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.post_trigger<S>(
+    mut eng: NativeSoundEngine<S>,
+    trigger_id: u32,
+    _obj_id: u64
+) -> i32 {
+    eng.commands.push(.PostTrigger { trigger_id })
+    AK_SUCCESS
+}
+
+// --- Events & Actions ---
+
+priv fn alloc_playing_id<S>(mut eng: NativeSoundEngine<S>, requested: u32) -> u32 {
+    if requested != 0u32 {
+        if eng.next_playing_id <= requested {
+            let bumped = std.u32.wrapping_add(requested, 1u32)
+            eng.next_playing_id = if bumped == 0u32 { 1u32 } else { bumped }
+        }
+        requested
+    } else {
+        let id = eng.next_playing_id
+        let next = std.u32.wrapping_add(id, 1u32)
+        if id == 0u32 {
+            eng.next_playing_id = 2u32
+            1u32
+        } else {
+            eng.next_playing_id = if next == 0u32 { 1u32 } else { next }
+            id
+        }
+    }
+}
+
+/// Queue an event (`AK::SoundEngine::PostEvent`), returning the assigned `AkPlayingID`
+/// (`0` if `event_id == 0`). `callback_va` and `cookie` are guest virtual addresses.
+pub fn NativeSoundEngine.post_event<S: wwise_format.data.AudioDataSource>(
+    mut eng: NativeSoundEngine<S>,
+    event_id: u32,
+    game_obj_id: u64,
+    flags: u32,
+    callback_va: u64,
+    cookie: u64,
+    move external_sources: Vec<wwise_engine.render.ExternalSourceDesc>,
+    custom_playing_id: u32
+) -> u32 {
+    if event_id == 0u32 {
+        return 0u32
+    }
+    let ext_decoded: Vec<Option<wwise_engine.render.MediaAsset>> = if external_sources.is_empty() {
+        []
+    } else {
+        predecode_external_sources(eng.project.source_slice(), mut eng.ext_pcm_cache, mut external_sources)
+    }
+    let playing_id = alloc_playing_id(mut eng, custom_playing_id)
+    eng.commands.push(.PostEvent {
+        playing_id
+        event_id
+        game_obj_id
+        flags
+        callback_va
+        cookie
+        external_sources
+        ext_decoded
+    })
+    playing_id
+}
+
+pub fn NativeSoundEngine.execute_action_on_event<S>(
+    mut eng: NativeSoundEngine<S>,
+    event_id: u32,
+    action_type: i32,
+    game_obj_id: u64,
+    transition_ms: i32,
+    curve: i32,
+    playing_id: u32
+) -> i32 {
+    eng.commands.push(.ExecuteActionOnEvent {
+        event_id
+        action_type
+        game_obj_id
+        transition_ms
+        curve
+        playing_id
+    })
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.execute_action_on_event_name<S>(
+    mut eng: NativeSoundEngine<S>,
+    event_name: str,
+    action_type: i32,
+    game_obj_id: u64,
+    transition_ms: i32,
+    curve: i32,
+    playing_id: u32
+) -> i32 {
+    let event_id = wwise_format.fnv1_32_lower(event_name)
+    eng.execute_action_on_event(event_id, action_type, game_obj_id, transition_ms, curve, playing_id)
+}
+
+pub fn NativeSoundEngine.seek_on_event<S>(
+    mut eng: NativeSoundEngine<S>,
+    event_id: u32,
+    game_obj_id: u64,
+    position_ms: i32,
+    _to_nearest_marker: bool,
+    playing_id: u32
+) -> i32 {
+    eng.commands.push(.SeekOnEvent {
+        event_id
+        game_obj_id
+        position_ms: .Some(position_ms)
+        percent: .None
+        playing_id
+    })
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.seek_on_event_percent<S>(
+    mut eng: NativeSoundEngine<S>,
+    event_id: u32,
+    game_obj_id: u64,
+    percent: f32,
+    _to_nearest_marker: bool,
+    playing_id: u32
+) -> i32 {
+    eng.commands.push(.SeekOnEvent {
+        event_id
+        game_obj_id
+        position_ms: .None
+        percent: .Some(percent)
+        playing_id
+    })
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.stop_all<S>(mut eng: NativeSoundEngine<S>, game_obj_id: u64) {
+    eng.commands.push(.StopAll { game_obj_id })
+}
+
+pub fn NativeSoundEngine.stop_playing_id<S>(
+    mut eng: NativeSoundEngine<S>,
+    playing_id: u32,
+    transition_ms: i32,
+    curve: i32
+) {
+    eng.commands.push(.StopPlayingId { playing_id, transition_ms, curve })
+}
+
+// --- Queries ---
+
+/// `AK::SoundEngine::GetSourcePlayPosition`, returning `.Err(AK_FAIL)` if absent or disabled.
+pub fn NativeSoundEngine.get_source_play_position<S>(
+    eng: NativeSoundEngine<S>,
+    playing_id: u32
+) -> Result<i32, i32> {
+    let .Some(tracker) = eng.playing.get_view(playing_id) else {
+        return .Err(AK_FAIL)
+    }
+    if (tracker.flags & AK_ENABLE_GET_SOURCE_PLAY_POSITION) == 0u32 {
+        return .Err(AK_FAIL)
+    }
+    match eng.renderer.source_play_position_ms(playing_id) {
+        .Some(ms) => .Ok(ms)
+        .None => .Err(AK_FAIL)
+    }
+}
+
+/// `AK::SoundEngine::Query::GetPosition`: writes `AkWorldTransform` (`0x30` bytes) into `out`.
+pub fn NativeSoundEngine.get_position_bytes<S>(
+    eng: NativeSoundEngine<S>,
+    obj_id: u64,
+    mut out: [u8]
+) -> i32 {
+    if out.len() < 0x30u64 {
+        return AK_INVALID_PARAMETER
+    }
+    let wt = eng.renderer.gs.obj_transforms.lookup(obj_id) ?? wwise_dsp.spatial.atten.WorldTransform.default()
+    let ok = (try {
+        port_bytes.write_f32_le(mut out, 0x00u64, wt.front[0])?
+        port_bytes.write_f32_le(mut out, 0x04u64, wt.front[1])?
+        port_bytes.write_f32_le(mut out, 0x08u64, wt.front[2])?
+        port_bytes.write_f32_le(mut out, 0x0Cu64, wt.top[0])?
+        port_bytes.write_f32_le(mut out, 0x10u64, wt.top[1])?
+        port_bytes.write_f32_le(mut out, 0x14u64, wt.top[2])?
+        port_bytes.write_f64_le(mut out, 0x18u64, wt.pos[0])?
+        port_bytes.write_f64_le(mut out, 0x20u64, wt.pos[1])?
+        port_bytes.write_f64_le(mut out, 0x28u64, wt.pos[2])?
+    }).is_ok()
+    if ok { AK_SUCCESS } else { AK_FAIL }
+}
+
+pub fn NativeSoundEngine.get_playing_ids_from_game_object<S>(
+    eng: NativeSoundEngine<S>,
+    obj_id: u64
+) -> Vec<u32> {
+    eng.renderer.playing_ids_for_game_object(eng.project, obj_id)
+}
+
+pub fn NativeSoundEngine.active_game_objects<S>(eng: NativeSoundEngine<S>) -> Vec<u64> {
+    let keys = eng.renderer.gs.registered_objects.keys_view()
+    let out: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        out.push(keys[i])
+    }
+    out.sort_unstable()
+    out
+}
+
+pub fn NativeSoundEngine.get_state<S>(eng: NativeSoundEngine<S>, group_id: u32) -> u32 {
+    eng.renderer.gs.states.lookup(group_id) ?? 0u32
+}
+
+pub fn NativeSoundEngine.get_switch<S>(eng: NativeSoundEngine<S>, group_id: u32, obj_id: u64) -> u32 {
+    if obj_id != 0u64 && obj_id != wwise_engine.INVALID_GAME_OBJECT {
+        if eng.renderer.gs.obj_switches.lookup(wwise_engine.PairU64U32 { a: obj_id, b: group_id }) is .Some(s) {
+            return s
+        }
+    }
+    eng.renderer.gs.switches.lookup(group_id) ?? 0u32
+}
+
+pub fn NativeSoundEngine.get_event_id_from_playing_id<S>(eng: NativeSoundEngine<S>, playing_id: u32) -> u32 {
+    match eng.playing.get_view(playing_id) {
+        .Some(t) => t.event_id
+        .None => 0u32
+    }
+}
+
+pub fn NativeSoundEngine.get_game_object_from_playing_id<S>(eng: NativeSoundEngine<S>, playing_id: u32) -> u64 {
+    match eng.playing.get_view(playing_id) {
+        .Some(t) => t.game_obj_id
+        .None => wwise_engine.INVALID_GAME_OBJECT
+    }
+}
+
+pub fn NativeSoundEngine.is_game_object_active<S>(eng: NativeSoundEngine<S>, obj_id: u64) -> bool {
+    !eng.get_playing_ids_from_game_object(obj_id).is_empty()
+}
+
+/// `AK::MusicEngine::GetPlayingSegmentInfo`.
+pub fn NativeSoundEngine.get_playing_segment_info<S>(
+    eng: NativeSoundEngine<S>,
+    playing_id: u32
+) -> Option<AkSegmentInfo> {
+    let now_sample = eng.renderer.now()
+    let segs = eng.renderer.active_music_segments_for_playing_id(playing_id)
+    for i in 0u64..segs.len() {
+        let seg = segs[i]
+        let .Some(seg_obj) = eng.project.node(seg.segment_id) else { continue }
+        let .MusicSegment(m) = seg_obj.body else { continue }
+        let (info, _, _, _, _, _, _) = build_segment_info(m, now_sample, seg.origin_sample)
+        return .Some(info)
+    }
+    .None
+}
+
+pub fn NativeSoundEngine.pin_event<S>(_eng: NativeSoundEngine<S>, _event_id: u32, _priority: i8, _active: i8) -> i32 {
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.unpin_event<S>(_eng: NativeSoundEngine<S>, _event_id: u32) -> i32 {
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.add_output<S>(_eng: NativeSoundEngine<S>, _settings: [u8], _listeners: [u64]) -> (i32, u64) {
+    (AK_SUCCESS, 1u64)
+}
+
+pub fn NativeSoundEngine.remove_output<S>(_eng: NativeSoundEngine<S>, _output_id: u64) -> i32 {
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.set_speaker_angles<S>(
+    _eng: NativeSoundEngine<S>,
+    _angles: [f32],
+    _height: f32,
+    _dev: u64
+) -> i32 {
+    AK_SUCCESS
+}

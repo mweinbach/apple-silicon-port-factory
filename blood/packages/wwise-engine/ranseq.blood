@@ -1,0 +1,326 @@
+/// Random and Sequence container (`CAkRanSeqCntr`) selection state.
+///
+/// Implements standard/shuffle weighted random draws with avoid-repeat history,
+/// forward/ping-pong sequence stepping, and continuous-play loop counters.
+namespace wwise_engine.ranseq
+
+/// Per-container random selection state (`CAkRandomInfo`).
+pub struct RandomInfo {
+    /// Total weight (`n * 50000`, or the playlist weight sum when using weights).
+    pub total_w: u32
+    /// Weight currently selectable.
+    pub rem_w: u32
+    /// Count of items currently selectable.
+    pub rem_cnt: u16
+    /// Selections remaining in the current cycle (reset to `n` at 0).
+    pub cycle: u16
+    /// Avoid-repeat history (oldest first).
+    pub hist: Vec<u16>
+    /// Items already played in the current cycle.
+    pub played: Vec<bool>
+    /// Items currently blocked by `hist`.
+    pub blocked: Vec<bool>
+}
+
+/// Loop counter for a continuous `RanSeqCntr` play.
+@derive(Copy, Eq)
+pub struct LoopInfo {
+    pub count: i16
+    pub looping: bool
+    pub infinite: bool
+}
+
+/// Construct a `LoopInfo` when a continuous container begins playing.
+pub fn LoopInfo.new(c: wwise_format.bnk.hirc.RanSeqCntr, mut rng: wwise_dsp.rng.AkRng) -> LoopInfo {
+    if c.loop_count != 0u16 {
+        let lo = c.loop_mod_min.to_i16()
+        let hi = c.loop_mod_max.to_i16()
+        let off = rng.loop_offset(std.i16.wrapping_sub(hi, lo))
+        let n = std.i16.wrapping_add(std.i16.wrapping_add(lo, c.loop_count.to_i16()), off)
+        let clamped = if n < 1i16 { 1i16 } else { n }
+        LoopInfo { count: clamped, looping: n > 1i16, infinite: false }
+    } else {
+        LoopInfo { count: 1i16, looping: true, infinite: true }
+    }
+}
+
+/// End-of-cycle check: returns `false` when the play is complete.
+pub fn LoopInfo.next_cycle(mut li: LoopInfo) -> bool {
+    if !li.looping {
+        return false
+    }
+    if !li.infinite {
+        li.count = std.i16.wrapping_sub(li.count, 1i16)
+        if li.count <= 0i16 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn item_weight(c: wwise_format.bnk.hirc.RanSeqCntr, i: u64) -> u32 {
+    c.playlist[i].1.to_u32()
+}
+
+priv fn using_weight(c: wwise_format.bnk.hirc.RanSeqCntr) -> bool {
+    (c.bits & 0x01u8) != 0u8
+}
+
+priv fn is_shuffle(c: wwise_format.bnk.hirc.RanSeqCntr) -> bool {
+    c.random_mode == 1u8
+}
+
+/// Create initial random-selection state for `c`.
+pub fn RandomInfo.new(c: wwise_format.bnk.hirc.RanSeqCntr) -> RandomInfo {
+    let n = c.playlist.len()
+    let total = 0u32
+    if using_weight(c) {
+        for i in 0u64..n {
+            total = std.u32.wrapping_add(total, item_weight(c, i))
+        }
+    } else {
+        total = std.u32.wrapping_mul(n.to_u32(), 50_000u32)
+    }
+    let nu16 = n.to_u16()
+    RandomInfo {
+        total_w: total
+        rem_w: total
+        rem_cnt: nu16
+        cycle: nu16
+        hist: []
+        played: Vec.filled(n, false)
+        blocked: Vec.filled(n, false)
+    }
+}
+
+priv fn is_available(ri: RandomInfo, c: wwise_format.bnk.hirc.RanSeqCntr, i: u64) -> bool {
+    if is_shuffle(c) {
+        !ri.played[i] && !ri.blocked[i]
+    } else if c.avoid_repeat_count == 0u16 {
+        true
+    } else {
+        !ri.blocked[i]
+    }
+}
+
+priv fn avoid_repeat_standard(mut ri: RandomInfo, c: wwise_format.bnk.hirc.RanSeqCntr, sel: u64) {
+    if c.avoid_repeat_count == 0u16 {
+        return
+    }
+    let n = c.playlist.len()
+    if n == 0u64 {
+        return
+    }
+    ri.rem_cnt = std.u16.wrapping_sub(ri.rem_cnt, 1u16)
+    ri.hist.push(sel.to_u16())
+    ri.blocked[sel] = true
+    ri.rem_w = std.u32.wrapping_sub(ri.rem_w, item_weight(c, sel))
+    let maxh = wwise_engine.min_u64(c.avoid_repeat_count.to_u64(), n - 1u64)
+    if ri.hist.len() > maxh {
+        let h0 = ri.hist[0].to_u64()
+        ri.hist.drop_front(1u64)
+        if h0 < ri.blocked.len() {
+            ri.blocked[h0] = false
+            ri.rem_w = std.u32.wrapping_add(ri.rem_w, item_weight(c, h0))
+            ri.rem_cnt = std.u16.wrapping_add(ri.rem_cnt, 1u16)
+        }
+    }
+}
+
+priv fn select_inner(
+    mut ri: RandomInfo,
+    c: wwise_format.bnk.hirc.RanSeqCntr,
+    mut rng: wwise_dsp.rng.AkRng
+) -> Option<u64> {
+    let n = c.playlist.len()
+    if n == 0u64 {
+        return .None
+    }
+    if ri.cycle == 0u16 {
+        ri.cycle = n.to_u16()
+        for p in mut ri.played {
+            p = false
+        }
+        let w = ri.total_w
+        let cnt = n.to_u16()
+        for i in 0u64..ri.hist.len() {
+            let h = ri.hist[i].to_u64()
+            if h < n {
+                w = std.u32.wrapping_sub(w, item_weight(c, h))
+                cnt = std.u16.wrapping_sub(cnt, 1u16)
+                ri.blocked[h] = true
+            }
+        }
+        if is_shuffle(c) {
+            ri.rem_w = w
+        }
+        ri.rem_cnt = cnt
+    }
+    let idx = 0u64
+    if !using_weight(c) {
+        let r = rng.next()
+        let denom = if ri.rem_cnt > 1u16 { ri.rem_cnt.to_u32() } else { 1u32 }
+        let target = ((r % denom).to_u16()).to_i32()
+        let acc = -1i32
+        while idx < n {
+            if is_available(ri, c, idx) {
+                acc += 1i32
+            }
+            idx += 1u64
+            if acc >= target {
+                break
+            }
+        }
+    } else {
+        let r = rng.next()
+        let denom = if ri.rem_w > 1u32 { ri.rem_w.to_u64() } else { 1u64 }
+        let target = (r.to_u64() % denom).to_i32()
+        let acc = -1i32
+        while idx < n {
+            if is_available(ri, c, idx) {
+                acc = std.i32.wrapping_add(acc, item_weight(c, idx).to_i32())
+            }
+            idx += 1u64
+            if acc >= target {
+                break
+            }
+        }
+    }
+    let sel = if idx > 0u64 { idx - 1u64 } else { 0u64 }
+    if !is_shuffle(c) {
+        if !ri.played[sel] {
+            ri.played[sel] = true
+            ri.cycle = std.u16.wrapping_sub(ri.cycle, 1u16)
+        }
+        avoid_repeat_standard(mut ri, c, sel)
+    } else {
+        let avoid = if c.avoid_repeat_count != 0u16 { c.avoid_repeat_count.to_u64() } else { 1u64 }
+        ri.rem_cnt = std.u16.wrapping_sub(ri.rem_cnt, 1u16)
+        ri.rem_w = std.u32.wrapping_sub(ri.rem_w, item_weight(c, sel))
+        ri.cycle = std.u16.wrapping_sub(ri.cycle, 1u16)
+        ri.played[sel] = true
+        ri.hist.push(sel.to_u16())
+        ri.blocked[sel] = true
+        let maxh = wwise_engine.min_u64(avoid, n - 1u64)
+        if ri.hist.len() > maxh {
+            let h0 = ri.hist[0].to_u64()
+            ri.hist.drop_front(1u64)
+            if h0 < n {
+                ri.blocked[h0] = false
+                if !ri.played[h0] {
+                    ri.rem_w = std.u32.wrapping_add(ri.rem_w, item_weight(c, h0))
+                    ri.rem_cnt = std.u16.wrapping_add(ri.rem_cnt, 1u16)
+                }
+            }
+        }
+    }
+    .Some(sel)
+}
+
+/// Pick the next playlist index in step mode (no loop counter).
+pub fn RandomInfo.select_step(
+    mut ri: RandomInfo,
+    c: wwise_format.bnk.hirc.RanSeqCntr,
+    mut rng: wwise_dsp.rng.AkRng
+) -> Option<u64> {
+    select_inner(mut ri, c, mut rng)
+}
+
+/// Pick the next playlist index in continuous mode, returning `.None` when `li` ends.
+pub fn RandomInfo.select_cont(
+    mut ri: RandomInfo,
+    c: wwise_format.bnk.hirc.RanSeqCntr,
+    mut rng: wwise_dsp.rng.AkRng,
+    mut li: LoopInfo
+) -> Option<u64> {
+    if c.playlist.is_empty() {
+        return .None
+    }
+    if ri.cycle == 0u16 && !li.next_cycle() {
+        return .None
+    }
+    select_inner(mut ri, c, mut rng)
+}
+
+/// Sequence container state (`forward = true`, `idx = -1`).
+@derive(Copy, Eq)
+pub struct SeqInfo {
+    pub forward: bool
+    pub idx: i16
+}
+
+pub fn SeqInfo.default() -> SeqInfo {
+    SeqInfo { forward: true, idx: -1i16 }
+}
+
+/// Advance sequence state; returns `(index, wrapped)`.
+priv fn seq_advance(mut s: SeqInfo, c: wwise_format.bnk.hirc.RanSeqCntr) -> Option<(u64, bool)> {
+    let n = c.playlist.len().to_i64()
+    if n <= 0i64 {
+        return .None
+    }
+    if s.forward {
+        if s.idx.to_i64() + 1i64 != n {
+            s.idx = std.i16.wrapping_add(s.idx, 1i16)
+            return .Some((wwise_engine.i16_to_u64_pos(s.idx), false))
+        }
+        if (c.bits & 0x04u8) != 0u8 {
+            s.forward = false
+            s.idx = std.i16.wrapping_sub(s.idx, 1i16)
+            let clamped = if s.idx < 0i16 { 0i16 } else { s.idx }
+            return .Some((clamped.to_u64(), false))
+        }
+        s.idx = 0i16
+    } else {
+        if s.idx > 0i16 {
+            s.idx = std.i16.wrapping_sub(s.idx, 1i16)
+            return .Some((s.idx.to_u64(), false))
+        }
+        s.idx = if n > 1i64 { 1i16 } else { 0i16 }
+        s.forward = true
+    }
+    .Some((wwise_engine.i16_to_u64_pos(s.idx), true))
+}
+
+/// Pick the next playlist index in step sequence mode.
+pub fn SeqInfo.next_step(mut s: SeqInfo, c: wwise_format.bnk.hirc.RanSeqCntr) -> Option<u64> {
+    match seq_advance(mut s, c) {
+        .Some(pair) => .Some(pair.0)
+        .None => .None
+    }
+}
+
+/// Pick the next playlist index in continuous sequence mode, returning `.None`
+/// when wrapping finishes `li`.
+pub fn SeqInfo.next_cont(
+    mut s: SeqInfo,
+    c: wwise_format.bnk.hirc.RanSeqCntr,
+    mut li: LoopInfo
+) -> Option<u64> {
+    let .Some(pair) = seq_advance(mut s, c) else {
+        return .None
+    }
+    if pair.1 {
+        if !li.looping {
+            return .None
+        }
+        if !li.infinite {
+            li.count = std.i16.wrapping_sub(li.count, 1i16)
+            if li.count <= 0i16 {
+                return .None
+            }
+        }
+    }
+    .Some(pair.0)
+}
+
+/// Single-item continuous container (`n == 1`): emits index `0` until `li.count` expires.
+pub fn single_item_next(mut li: LoopInfo) -> Option<u64> {
+    if li.count < 1i16 {
+        return .None
+    }
+    if !li.infinite {
+        li.count = std.i16.wrapping_sub(li.count, 1i16)
+    }
+    .Some(0u64)
+}

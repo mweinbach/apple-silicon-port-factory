@@ -1,0 +1,346 @@
+/// RTPC modulation for Wwise v145 FX plugin parameters.
+namespace wwise_engine.fx
+
+priv fn eval_fx_rtpc<S>(
+    project: wwise_engine.project.Project<S>,
+    gs: wwise_engine.params.GameState,
+    r: wwise_format.bnk.hirc.Rtpc,
+    mut dst: f32,
+    is_db: bool
+) {
+    if r.rtpc_type != 0u8 {
+        return
+    }
+    let x = gs.rtpc_value(project, r.rtpc_id)
+    let y = wwise_dsp.math.eval_graph(r.points.view_of(), r.scaling, x)
+    let eff_accum = if (r.scaling == 4u8 || r.scaling == 3u8)
+        && r.accum == wwise_engine.params.rtpc_accum.ADDITIVE
+        && is_db
+    {
+        wwise_engine.params.rtpc_accum.MULTIPLY
+    } else {
+        r.accum
+    }
+    wwise_engine.params.accum_value(mut dst, y, eff_accum, is_db)
+}
+
+priv fn eq_filter_to_u32(ft: wwise_dsp.fx.EqFilterType) -> u32 {
+    match ft {
+        .LowPass => 0u32
+        .HighPass => 1u32
+        .BandPass => 2u32
+        .Notch => 3u32
+        .LowShelf => 4u32
+        .HighShelf => 5u32
+        .Peaking => 6u32
+    }
+}
+
+/// Apply an FX object's RTPC curves (`FxBase.rtpcs`) to its parsed `FxParams`.
+pub fn apply_fx_rtpcs<S>(
+    project: wwise_engine.project.Project<S>,
+    gs: wwise_engine.params.GameState,
+    rtpcs: [wwise_format.bnk.hirc.Rtpc],
+    mut params: wwise_dsp.fx.FxParams
+) {
+    if rtpcs.is_empty() {
+        return
+    }
+    let cur = std.mem.replace(mut params, .Passthrough { plugin_id: 0u32, raw_len: 0u64 })
+    match move cur {
+        .Gain(p) => {
+            for i in 0u64..rtpcs.len() {
+                let r = rtpcs[i]
+                match r.param_id {
+                    0u32 => eval_fx_rtpc(project, gs, r, mut p.fullband_gain_db, true)
+                    1u32 => eval_fx_rtpc(project, gs, r, mut p.lfe_gain_db, true)
+                    _ => {}
+                }
+            }
+            params = .Gain(p)
+        }
+        .ParametricEq(p) => {
+            for i in 0u64..rtpcs.len() {
+                let r = rtpcs[i]
+                if r.param_id <= 14u32 {
+                    let band = (r.param_id / 5u32).to_u64()
+                    let field = r.param_id % 5u32
+                    match field {
+                        0u32 => {
+                            let v = eq_filter_to_u32(p.bands[band].filter_type).to_f32()
+                            eval_fx_rtpc(project, gs, r, mut v, false)
+                            p.bands[band].filter_type = wwise_dsp.fx.EqFilterType.from_u32(
+                                wwise_engine.f32_to_u32_clamped(std.f32.round(v))
+                            )
+                        }
+                        1u32 => eval_fx_rtpc(project, gs, r, mut p.bands[band].gain_db, true)
+                        2u32 => eval_fx_rtpc(project, gs, r, mut p.bands[band].freq_hz, false)
+                        3u32 => eval_fx_rtpc(project, gs, r, mut p.bands[band].q_factor, false)
+                        4u32 => {
+                            let v = if p.bands[band].on_off { 1.0f32 } else { 0.0f32 }
+                            eval_fx_rtpc(project, gs, r, mut v, false)
+                            p.bands[band].on_off = v >= 0.5f32
+                        }
+                        _ => {}
+                    }
+                } else if r.param_id == 15u32 {
+                    eval_fx_rtpc(project, gs, r, mut p.output_level_db, true)
+                }
+            }
+            params = .ParametricEq(p)
+        }
+        .Delay(p) => {
+            for i in 0u64..rtpcs.len() {
+                let r = rtpcs[i]
+                match r.param_id {
+                    0u32 => eval_fx_rtpc(project, gs, r, mut p.delay_time_s, false)
+                    1u32 => eval_fx_rtpc(project, gs, r, mut p.feedback, false)
+                    2u32 => eval_fx_rtpc(project, gs, r, mut p.wet_dry_mix, false)
+                    3u32 => eval_fx_rtpc(project, gs, r, mut p.output_level_db, true)
+                    _ => {}
+                }
+            }
+            params = .Delay(p)
+        }
+        .StereoDelay(p) => {
+            for i in 0u64..rtpcs.len() {
+                let r = rtpcs[i]
+                // Note: `wwise_dsp.fx.params` defines only the binary wire-order layout
+                // of `StereoDelayParams`, not numeric `AkPluginParamID` RTPC bindings.
+                // Param IDs `12` and `16` are unverified against Wwise `AkStereoDelayFXParams`
+                // and are intentionally ignored here instead of duplicating/clobbering
+                // `channels[0].feedback_db` (`10`) and `channels[1].feedback_db` (`14`).
+                match r.param_id {
+                    1u32 => eval_fx_rtpc(project, gs, r, mut p.dry_level_db, true)
+                    2u32 => eval_fx_rtpc(project, gs, r, mut p.wet_level_db, true)
+                    3u32 => eval_fx_rtpc(project, gs, r, mut p.front_rear_balance, false)
+                    9u32 => eval_fx_rtpc(project, gs, r, mut p.channels[0].delay_time_s, false)
+                    10u32 => eval_fx_rtpc(project, gs, r, mut p.channels[0].feedback_db, true)
+                    11u32 => eval_fx_rtpc(project, gs, r, mut p.channels[0].crossfeed_db, true)
+                    12u32 => {}
+                    13u32 => eval_fx_rtpc(project, gs, r, mut p.channels[1].delay_time_s, false)
+                    14u32 => eval_fx_rtpc(project, gs, r, mut p.channels[1].feedback_db, true)
+                    15u32 => eval_fx_rtpc(project, gs, r, mut p.channels[1].crossfeed_db, true)
+                    16u32 => {}
+                    _ => {}
+                }
+            }
+            params = .StereoDelay(p)
+        }
+        .Dynamics(p) => {
+            for i in 0u64..rtpcs.len() {
+                let r = rtpcs[i]
+                match r.param_id {
+                    0u32 => eval_fx_rtpc(project, gs, r, mut p.threshold_db, true)
+                    1u32 => eval_fx_rtpc(project, gs, r, mut p.ratio, false)
+                    2u32 => eval_fx_rtpc(project, gs, r, mut p.attack_or_lookahead_s, false)
+                    3u32 => eval_fx_rtpc(project, gs, r, mut p.release_s, false)
+                    4u32 => eval_fx_rtpc(project, gs, r, mut p.output_level_db, true)
+                    _ => {}
+                }
+            }
+            params = .Dynamics(p)
+        }
+        .Tremolo(p) => {
+            for i in 0u64..rtpcs.len() {
+                let r = rtpcs[i]
+                match r.param_id {
+                    0u32 | 1u32 => eval_fx_rtpc(project, gs, r, mut p.mod_depth, false)
+                    2u32 => eval_fx_rtpc(project, gs, r, mut p.lfo_freq_hz, false)
+                    8u32 => eval_fx_rtpc(project, gs, r, mut p.output_level_db, true)
+                    _ => {}
+                }
+            }
+            params = .Tremolo(p)
+        }
+        .Flanger(p) => {
+            for i in 0u64..rtpcs.len() {
+                let r = rtpcs[i]
+                match r.param_id {
+                    0u32 => eval_fx_rtpc(project, gs, r, mut p.delay_time_ms, false)
+                    1u32 => eval_fx_rtpc(project, gs, r, mut p.mod_depth, false)
+                    2u32 | 6u32 => eval_fx_rtpc(project, gs, r, mut p.fback_level, false)
+                    5u32 | 9u32 => eval_fx_rtpc(project, gs, r, mut p.lfo_freq_hz, false)
+                    12u32 => eval_fx_rtpc(project, gs, r, mut p.output_level_db, true)
+                    13u32 => eval_fx_rtpc(project, gs, r, mut p.wet_dry_mix, false)
+                    _ => {}
+                }
+            }
+            params = .Flanger(p)
+        }
+        .GuitarDistortion(p) => {
+            for i in 0u64..rtpcs.len() {
+                let r = rtpcs[i]
+                match r.param_id {
+                    60u32 => {
+                        let v = p.distortion_type.to_f32()
+                        eval_fx_rtpc(project, gs, r, mut v, false)
+                        p.distortion_type = wwise_engine.f32_to_u32_clamped(std.f32.round(v))
+                    }
+                    61u32 => eval_fx_rtpc(project, gs, r, mut p.drive, false)
+                    62u32 => eval_fx_rtpc(project, gs, r, mut p.tone, false)
+                    63u32 => eval_fx_rtpc(project, gs, r, mut p.rectification, false)
+                    64u32 => eval_fx_rtpc(project, gs, r, mut p.output_level_db, true)
+                    65u32 => eval_fx_rtpc(project, gs, r, mut p.wet_dry_mix, false)
+                    _ => {}
+                }
+            }
+            params = .GuitarDistortion(move p)
+        }
+        .RoomVerb(p) => {
+            for i in 0u64..rtpcs.len() {
+                let r = rtpcs[i]
+                match r.param_id {
+                    0u32 => eval_fx_rtpc(project, gs, r, mut p.decay_time_s, false)
+                    1u32 => eval_fx_rtpc(project, gs, r, mut p.hf_damping, false)
+                    2u32 => eval_fx_rtpc(project, gs, r, mut p.diffusion, false)
+                    3u32 => eval_fx_rtpc(project, gs, r, mut p.stereo_width, false)
+                    60u32 => eval_fx_rtpc(project, gs, r, mut p.er_level_db, true)
+                    61u32 => eval_fx_rtpc(project, gs, r, mut p.reverb_level_db, true)
+                    62u32 => eval_fx_rtpc(project, gs, r, mut p.dry_level_db, true)
+                    _ => {}
+                }
+            }
+            params = .RoomVerb(move p)
+        }
+        .MatrixReverb(p) => {
+            for i in 0u64..rtpcs.len() {
+                let r = rtpcs[i]
+                match r.param_id {
+                    0u32 => eval_fx_rtpc(project, gs, r, mut p.reverb_time_s, false)
+                    1u32 => eval_fx_rtpc(project, gs, r, mut p.hf_ratio, false)
+                    3u32 => eval_fx_rtpc(project, gs, r, mut p.dry_level_db, true)
+                    4u32 => eval_fx_rtpc(project, gs, r, mut p.wet_level_db, true)
+                    5u32 => eval_fx_rtpc(project, gs, r, mut p.pre_delay_s, false)
+                    _ => {}
+                }
+            }
+            params = .MatrixReverb(move p)
+        }
+        .PitchShifter(p) => {
+            for i in 0u64..rtpcs.len() {
+                let r = rtpcs[i]
+                match r.param_id {
+                    3u32 => eval_fx_rtpc(project, gs, r, mut p.dry_level_db, true)
+                    4u32 => eval_fx_rtpc(project, gs, r, mut p.wet_level_db, true)
+                    5u32 => eval_fx_rtpc(project, gs, r, mut p.delay_time_ms, false)
+                    6u32 => eval_fx_rtpc(project, gs, r, mut p.pitch_cents, false)
+                    8u32 => eval_fx_rtpc(project, gs, r, mut p.filter_gain_db, true)
+                    9u32 => eval_fx_rtpc(project, gs, r, mut p.filter_freq_hz, false)
+                    10u32 => eval_fx_rtpc(project, gs, r, mut p.filter_q, false)
+                    _ => {}
+                }
+            }
+            params = .PitchShifter(p)
+        }
+        .Harmonizer(p) => {
+            for i in 0u64..rtpcs.len() {
+                let r = rtpcs[i]
+                match r.param_id {
+                    3u32 => eval_fx_rtpc(project, gs, r, mut p.dry_level_db, true)
+                    4u32 => eval_fx_rtpc(project, gs, r, mut p.wet_level_db, true)
+                    7u32 => eval_fx_rtpc(project, gs, r, mut p.voices[0].pitch_cents, false)
+                    8u32 => eval_fx_rtpc(project, gs, r, mut p.voices[0].gain_db, true)
+                    10u32 => eval_fx_rtpc(project, gs, r, mut p.voices[0].filter_gain_db, true)
+                    11u32 => eval_fx_rtpc(project, gs, r, mut p.voices[0].filter_freq_hz, false)
+                    12u32 => eval_fx_rtpc(project, gs, r, mut p.voices[0].filter_q, false)
+                    14u32 => eval_fx_rtpc(project, gs, r, mut p.voices[1].pitch_cents, false)
+                    15u32 => eval_fx_rtpc(project, gs, r, mut p.voices[1].gain_db, true)
+                    17u32 => eval_fx_rtpc(project, gs, r, mut p.voices[1].filter_gain_db, true)
+                    18u32 => eval_fx_rtpc(project, gs, r, mut p.voices[1].filter_freq_hz, false)
+                    19u32 => eval_fx_rtpc(project, gs, r, mut p.voices[1].filter_q, false)
+                    _ => {}
+                }
+            }
+            params = .Harmonizer(move p)
+        }
+        .TimeStretch(p) => {
+            for i in 0u64..rtpcs.len() {
+                let r = rtpcs[i]
+                match r.param_id {
+                    1u32 => eval_fx_rtpc(project, gs, r, mut p.time_stretch, false)
+                    2u32 => eval_fx_rtpc(project, gs, r, mut p.output_gain_db, true)
+                    4u32 => eval_fx_rtpc(project, gs, r, mut p.pitch_shift_cents, false)
+                    _ => {}
+                }
+            }
+            params = .TimeStretch(p)
+        }
+        .ConvolutionReverb(p) => {
+            for i in 0u64..rtpcs.len() {
+                let r = rtpcs[i]
+                match r.param_id {
+                    0u32 => eval_fx_rtpc(project, gs, r, mut p.pre_delay_ms, false)
+                    1u32 => eval_fx_rtpc(project, gs, r, mut p.front_rear_delay_ms, false)
+                    2u32 => eval_fx_rtpc(project, gs, r, mut p.stereo_width, false)
+                    20u32 => eval_fx_rtpc(project, gs, r, mut p.front_level_db, true)
+                    21u32 => eval_fx_rtpc(project, gs, r, mut p.rear_level_db, true)
+                    30u32 => eval_fx_rtpc(project, gs, r, mut p.dry_level_db, true)
+                    31u32 => eval_fx_rtpc(project, gs, r, mut p.wet_level_db, true)
+                    34u32 => eval_fx_rtpc(project, gs, r, mut p.threshold_db, true)
+                    _ => {}
+                }
+            }
+            params = .ConvolutionReverb(p)
+        }
+        .McDspFutzBox(p) => {
+            for i in 0u64..rtpcs.len() {
+                let r = rtpcs[i]
+                match r.param_id {
+                    1u32 => {
+                        let v = p.dist_mode.to_f32()
+                        eval_fx_rtpc(project, gs, r, mut v, false)
+                        p.dist_mode = wwise_engine.f32_to_u32_clamped(std.f32.round(v))
+                    }
+                    2u32 => eval_fx_rtpc(project, gs, r, mut p.dist_amount, false)
+                    3u32 => eval_fx_rtpc(project, gs, r, mut p.dist_intensity, false)
+                    4u32 => eval_fx_rtpc(project, gs, r, mut p.dist_rectify, false)
+                    40u32 => eval_fx_rtpc(project, gs, r, mut p.input_gain_db, true)
+                    41u32 => eval_fx_rtpc(project, gs, r, mut p.output_gain_db, true)
+                    42u32 => eval_fx_rtpc(project, gs, r, mut p.balance_pct, false)
+                    52u32 => eval_fx_rtpc(project, gs, r, mut p.lpf_freq_hz, false)
+                    55u32 => eval_fx_rtpc(project, gs, r, mut p.hpf_freq_hz, false)
+                    62u32 => eval_fx_rtpc(project, gs, r, mut p.eq_freq_hz, false)
+                    63u32 => eval_fx_rtpc(project, gs, r, mut p.eq_gain_db, true)
+                    _ => {}
+                }
+            }
+            params = .McDspFutzBox(move p)
+        }
+        .IzotopeTrash(p) => {
+            for i in 0u64..rtpcs.len() {
+                let r = rtpcs[i]
+                match r.param_id {
+                    0u32 => eval_fx_rtpc(project, gs, r, mut p.stages[0].input_gain_db, true)
+                    1u32 => eval_fx_rtpc(project, gs, r, mut p.stages[0].overdrive, false)
+                    2u32 => eval_fx_rtpc(project, gs, r, mut p.stages[0].trash, false)
+                    3u32 => eval_fx_rtpc(project, gs, r, mut p.stages[0].mix_pct, false)
+                    4u32 => eval_fx_rtpc(project, gs, r, mut p.stages[0].output_gain_db, true)
+                    6u32 => eval_fx_rtpc(project, gs, r, mut p.stages[1].input_gain_db, true)
+                    7u32 => eval_fx_rtpc(project, gs, r, mut p.stages[1].overdrive, false)
+                    8u32 => eval_fx_rtpc(project, gs, r, mut p.stages[1].trash, false)
+                    9u32 => eval_fx_rtpc(project, gs, r, mut p.stages[1].mix_pct, false)
+                    10u32 => eval_fx_rtpc(project, gs, r, mut p.stages[1].output_gain_db, true)
+                    _ => {}
+                }
+            }
+            params = .IzotopeTrash(p)
+        }
+        .MasteringSuite(p) => {
+            for i in 0u64..rtpcs.len() {
+                let r = rtpcs[i]
+                match r.param_id {
+                    200u32 => eval_fx_rtpc(project, gs, r, mut p.stereo_width, false)
+                    400u32 => eval_fx_rtpc(project, gs, r, mut p.limiter_threshold_db, true)
+                    403u32 => eval_fx_rtpc(project, gs, r, mut p.limiter_ceiling_db, true)
+                    404u32 => eval_fx_rtpc(project, gs, r, mut p.master_output_gain_db, true)
+                    _ => {}
+                }
+            }
+            params = .MasteringSuite(move p)
+        }
+        other => {
+            params = move other
+        }
+    }
+}

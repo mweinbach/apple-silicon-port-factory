@@ -1,0 +1,499 @@
+/// Win64 ABI callback payload structs (`@repr(C, nopad)`), byte packers, queued
+/// typed `CallbackEvent`s with guest VA targets, and per-frame callback collectors.
+///
+/// Raw native/Win64 function-pointer invocation is intentionally absent: callers
+/// (`win32-rt` / `port-runner`) drain queued `CallbackEvent`s via
+/// `NativeSoundEngine.drain_callbacks` and dispatch guest VA targets safely.
+namespace wwise_engine.runtime
+
+/// `AkEventCallbackInfo` (`0x18` bytes, align `8` on Win64).
+@repr(C, nopad)
+@derive(Copy, Eq)
+pub struct AkEventCallbackInfo {
+    pub p_cookie: u64
+    pub game_obj_id: u64
+    pub playing_id: u32
+    pub event_id: u32
+}
+
+/// `AkDurationCallbackInfo` (`0x30` bytes, align `8` on Win64).
+@repr(C, nopad)
+@derive(Copy)
+pub struct AkDurationCallbackInfo {
+    pub event: AkEventCallbackInfo
+    pub f_duration: f32
+    pub f_estimated_duration: f32
+    pub audio_node_id: u32
+    pub media_id: u32
+    pub b_streaming: u8
+    pub pad: [u8; 7]
+}
+
+/// `AkMusicSyncCallbackInfo` (`0x48` bytes, align `8` on Win64).
+///
+/// Intentionally non-`Copy` because its size (`72` bytes) exceeds `64` bytes.
+@repr(C, nopad)
+pub struct AkMusicSyncCallbackInfo {
+    pub p_cookie: u64
+    pub game_obj_id: u64
+    pub playing_id: u32
+    pub i_current_position: i32
+    pub i_pre_entry_duration: i32
+    pub i_active_duration: i32
+    pub i_post_exit_duration: i32
+    pub i_remaining_look_ahead_time: i32
+    pub f_beat_duration: f32
+    pub f_bar_duration: f32
+    pub f_grid_duration: f32
+    pub f_grid_offset: f32
+    pub music_sync_type: u32
+    pub pad: u32
+    pub psz_user_cue_name: u64
+}
+
+/// `AkSegmentInfo` (`0x24` bytes, align `4` on Win64).
+@repr(C, nopad)
+@derive(Copy)
+pub struct AkSegmentInfo {
+    pub i_current_position: i32
+    pub i_pre_entry_duration: i32
+    pub i_active_duration: i32
+    pub i_post_exit_duration: i32
+    pub i_remaining_look_ahead_time: i32
+    pub f_beat_duration: f32
+    pub f_bar_duration: f32
+    pub f_grid_duration: f32
+    pub f_grid_offset: f32
+}
+
+/// Append the `0x18`-byte little-endian Win64 layout of `AkEventCallbackInfo`.
+pub fn AkEventCallbackInfo.pack_into(info: AkEventCallbackInfo, mut out: std.bytes.Bytes) {
+    port_bytes.append_u64_le(mut out, info.p_cookie)
+    port_bytes.append_u64_le(mut out, info.game_obj_id)
+    port_bytes.append_u32_le(mut out, info.playing_id)
+    port_bytes.append_u32_le(mut out, info.event_id)
+}
+
+/// Pack `AkEventCallbackInfo` into a `0x18`-byte little-endian vector.
+pub fn AkEventCallbackInfo.to_bytes(info: AkEventCallbackInfo) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(0x18u64)
+    info.pack_into(mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Append the `0x30`-byte little-endian Win64 layout of `AkDurationCallbackInfo`.
+pub fn AkDurationCallbackInfo.pack_into(info: AkDurationCallbackInfo, mut out: std.bytes.Bytes) {
+    info.event.pack_into(mut out)
+    port_bytes.append_f32_le(mut out, info.f_duration)
+    port_bytes.append_f32_le(mut out, info.f_estimated_duration)
+    port_bytes.append_u32_le(mut out, info.audio_node_id)
+    port_bytes.append_u32_le(mut out, info.media_id)
+    port_bytes.append_u8(mut out, info.b_streaming)
+    for i in 0u64..7u64 {
+        port_bytes.append_u8(mut out, info.pad[i])
+    }
+}
+
+/// Pack `AkDurationCallbackInfo` into a `0x30`-byte little-endian vector.
+pub fn AkDurationCallbackInfo.to_bytes(info: AkDurationCallbackInfo) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(0x30u64)
+    info.pack_into(mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Append the `0x48`-byte little-endian Win64 layout of `AkMusicSyncCallbackInfo`.
+pub fn AkMusicSyncCallbackInfo.pack_into(info: AkMusicSyncCallbackInfo, mut out: std.bytes.Bytes) {
+    port_bytes.append_u64_le(mut out, info.p_cookie)
+    port_bytes.append_u64_le(mut out, info.game_obj_id)
+    port_bytes.append_u32_le(mut out, info.playing_id)
+    port_bytes.append_u32_le(mut out, info.i_current_position.to_u32())
+    port_bytes.append_u32_le(mut out, info.i_pre_entry_duration.to_u32())
+    port_bytes.append_u32_le(mut out, info.i_active_duration.to_u32())
+    port_bytes.append_u32_le(mut out, info.i_post_exit_duration.to_u32())
+    port_bytes.append_u32_le(mut out, info.i_remaining_look_ahead_time.to_u32())
+    port_bytes.append_f32_le(mut out, info.f_beat_duration)
+    port_bytes.append_f32_le(mut out, info.f_bar_duration)
+    port_bytes.append_f32_le(mut out, info.f_grid_duration)
+    port_bytes.append_f32_le(mut out, info.f_grid_offset)
+    port_bytes.append_u32_le(mut out, info.music_sync_type)
+    port_bytes.append_u32_le(mut out, info.pad)
+    port_bytes.append_u64_le(mut out, info.psz_user_cue_name)
+}
+
+/// Pack `AkMusicSyncCallbackInfo` into a `0x48`-byte little-endian vector.
+pub fn AkMusicSyncCallbackInfo.to_bytes(info: AkMusicSyncCallbackInfo) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(0x48u64)
+    info.pack_into(mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Append the `0x24`-byte little-endian Win64 layout of `AkSegmentInfo`.
+pub fn AkSegmentInfo.pack_into(info: AkSegmentInfo, mut out: std.bytes.Bytes) {
+    port_bytes.append_u32_le(mut out, info.i_current_position.to_u32())
+    port_bytes.append_u32_le(mut out, info.i_pre_entry_duration.to_u32())
+    port_bytes.append_u32_le(mut out, info.i_active_duration.to_u32())
+    port_bytes.append_u32_le(mut out, info.i_post_exit_duration.to_u32())
+    port_bytes.append_u32_le(mut out, info.i_remaining_look_ahead_time.to_u32())
+    port_bytes.append_f32_le(mut out, info.f_beat_duration)
+    port_bytes.append_f32_le(mut out, info.f_bar_duration)
+    port_bytes.append_f32_le(mut out, info.f_grid_duration)
+    port_bytes.append_f32_le(mut out, info.f_grid_offset)
+}
+
+/// Pack `AkSegmentInfo` into a `0x24`-byte little-endian vector.
+pub fn AkSegmentInfo.to_bytes(info: AkSegmentInfo) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(0x24u64)
+    info.pack_into(mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Typed payload of a queued `CallbackEvent`.
+pub enum CallbackPayload {
+    EndOfEvent
+    Duration {
+        duration_ms: f32
+        estimated_duration_ms: f32
+        audio_node_id: u32
+        media_id: u32
+        streaming: bool
+    }
+    MusicSync {
+        current_position_ms: i32
+        pre_entry_duration_ms: i32
+        active_duration_ms: i32
+        post_exit_duration_ms: i32
+        beat_duration_s: f32
+        bar_duration_s: f32
+        grid_duration_s: f32
+        grid_offset_s: f32
+        user_cue_name: Option<str>
+    }
+    /// Global render callback (`LOC_BEGIN_RENDER` or `LOC_END_RENDER`).
+    Global {
+        location: u32
+    }
+}
+
+/// Queued Wwise callback emitted by `NativeSoundEngine.render_audio`.
+///
+/// `callback_va` and `cookie` hold raw guest virtual addresses (`0` if unset);
+/// callers dispatch guest code through their execution bridge using the packed
+/// Win64 ABI payload from `CallbackEvent.pack_payload`.
+pub struct CallbackEvent {
+    pub callback_va: u64
+    pub callback_type: u32
+    pub cookie: u64
+    pub game_obj_id: u64
+    pub playing_id: u32
+    pub event_id: u32
+    pub payload: CallbackPayload
+}
+
+/// Pack the Win64 ABI callback info struct for `ev` into little-endian bytes.
+///
+/// `user_cue_name_va` supplies the guest virtual address of the NUL-terminated
+/// UTF-8 cue name when `ev.payload` is `.MusicSync` (`0` if absent). Returns an
+/// empty vector for `.Global` callbacks (which take `(ctx, location, cookie)`
+/// directly with no info struct).
+pub fn CallbackEvent.pack_payload(ev: CallbackEvent, user_cue_name_va: u64) -> Vec<u8> {
+    match ev.payload {
+        .EndOfEvent => AkEventCallbackInfo {
+            p_cookie: ev.cookie
+            game_obj_id: ev.game_obj_id
+            playing_id: ev.playing_id
+            event_id: ev.event_id
+        }.to_bytes()
+        .Duration {
+            duration_ms,
+            estimated_duration_ms,
+            audio_node_id,
+            media_id,
+            streaming
+        } => AkDurationCallbackInfo {
+            event: AkEventCallbackInfo {
+                p_cookie: ev.cookie
+                game_obj_id: ev.game_obj_id
+                playing_id: ev.playing_id
+                event_id: ev.event_id
+            }
+            f_duration: duration_ms
+            f_estimated_duration: estimated_duration_ms
+            audio_node_id
+            media_id
+            b_streaming: if streaming { 1u8 } else { 0u8 }
+            pad: [0u8; 7]
+        }.to_bytes()
+        .MusicSync {
+            current_position_ms,
+            pre_entry_duration_ms,
+            active_duration_ms,
+            post_exit_duration_ms,
+            beat_duration_s,
+            bar_duration_s,
+            grid_duration_s,
+            grid_offset_s,
+            user_cue_name: _
+        } => AkMusicSyncCallbackInfo {
+            p_cookie: ev.cookie
+            game_obj_id: ev.game_obj_id
+            playing_id: ev.playing_id
+            i_current_position: current_position_ms
+            i_pre_entry_duration: pre_entry_duration_ms
+            i_active_duration: active_duration_ms
+            i_post_exit_duration: post_exit_duration_ms
+            i_remaining_look_ahead_time: 0i32
+            f_beat_duration: beat_duration_s
+            f_bar_duration: bar_duration_s
+            f_grid_duration: grid_duration_s
+            f_grid_offset: grid_offset_s
+            music_sync_type: ev.callback_type
+            pad: 0u32
+            psz_user_cue_name: user_cue_name_va
+        }.to_bytes()
+        .Global { location: _ } => []
+    }
+}
+
+priv struct PlayingTracker {
+    playing_id: u32
+    event_id: u32
+    game_obj_id: u64
+    flags: u32
+    callback_va: u64
+    cookie: u64
+    duration_sent: bool
+    music_seg_prev_sec: Map<u32, f64>
+}
+
+@derive(Copy, Eq)
+priv struct GlobalCallbackEntry {
+    callback_va: u64
+    location_mask: u32
+    cookie: u64
+}
+
+priv fn build_segment_info(
+    m: wwise_format.bnk.hirc.MusicSegment,
+    now_sample: u64,
+    origin_sample: u64
+) -> (AkSegmentInfo, f64, f64, f64, f64, f64, f64) {
+    let sr = wwise_engine.RATE.to_f64()
+    let bounds = wwise_engine.music.SegmentBounds.from_segment(m)
+    let cur_sec = std.u64.saturating_sub(now_sample, origin_sample).to_f64() / sr
+    let entry_sec = bounds.entry_ms * 0.001f64
+    let exit_sec = bounds.exit_ms * 0.001f64
+    let pre_entry_ms = wwise_engine.f64_to_i32_clamped(std.f64.round(bounds.entry_ms))
+    let active_ms = wwise_engine.f64_to_i32_clamped(std.f64.round(wwise_engine.max_f64(bounds.exit_ms - bounds.entry_ms, 0.0f64)))
+    let post_exit_ms = wwise_engine.f64_to_i32_clamped(std.f64.round(wwise_engine.max_f64(bounds.duration_ms - bounds.exit_ms, 0.0f64)))
+    let cur_pos_ms = wwise_engine.f64_to_i32_clamped(std.f64.round((cur_sec - entry_sec) * 1000.0f64))
+
+    let tempo = if m.music.meter.tempo > 0.0f32 { m.music.meter.tempo.to_f64() } else { 120.0f64 }
+    let beat_val = if m.music.meter.time_sig_beat_value > 0u8 { m.music.meter.time_sig_beat_value.to_f64() } else { 4.0f64 }
+    let beats_per_bar = if m.music.meter.time_sig_num_beats > 0u8 { m.music.meter.time_sig_num_beats.to_f64() } else { 4.0f64 }
+    let beat_sec = (60.0f64 / tempo) * (4.0f64 / beat_val)
+    let bar_sec = beat_sec * beats_per_bar
+    let grid_sec = if m.music.meter.grid_period > 0.0f64 {
+        wwise_engine.max_f64(m.music.meter.grid_period * 0.001f64, 0.001f64)
+    } else {
+        wwise_engine.max_f64(beat_sec, 0.001f64)
+    }
+    let info = AkSegmentInfo {
+        i_current_position: cur_pos_ms
+        i_pre_entry_duration: pre_entry_ms
+        i_active_duration: active_ms
+        i_post_exit_duration: post_exit_ms
+        i_remaining_look_ahead_time: 0i32
+        f_beat_duration: beat_sec.to_f32()
+        f_bar_duration: bar_sec.to_f32()
+        f_grid_duration: grid_sec.to_f32()
+        f_grid_offset: (m.music.meter.grid_offset * 0.001f64).to_f32()
+    }
+    (info, cur_sec, entry_sec, exit_sec, beat_sec, bar_sec, grid_sec)
+}
+
+priv fn collect_duration_callbacks<S>(
+    r: wwise_engine.render.RendererState,
+    project: wwise_engine.project.Project<S>,
+    mut playing: Map<u32, PlayingTracker>,
+    mut out: Vec<CallbackEvent>
+) {
+    let vals = playing.values_view_mut()
+    for tr in mut vals {
+        if tr.duration_sent {
+            continue
+        }
+        if (tr.flags & AK_DURATION) != 0u32 {
+            if r.playing_id_duration_info(project, tr.playing_id) is .Some(info) {
+                tr.duration_sent = true
+                out.push(CallbackEvent {
+                    callback_va: tr.callback_va
+                    callback_type: AK_DURATION
+                    cookie: tr.cookie
+                    game_obj_id: tr.game_obj_id
+                    playing_id: tr.playing_id
+                    event_id: tr.event_id
+                    payload: .Duration {
+                        duration_ms: info.0
+                        estimated_duration_ms: info.0
+                        audio_node_id: info.1
+                        media_id: info.2
+                        streaming: false
+                    }
+                })
+            }
+        } else {
+            tr.duration_sent = true
+        }
+    }
+}
+
+priv fn push_music_sync(
+    mut out: Vec<CallbackEvent>,
+    callback_va: u64,
+    cookie: u64,
+    game_obj_id: u64,
+    playing_id: u32,
+    event_id: u32,
+    sync_type: u32,
+    info: AkSegmentInfo,
+    move user_cue_name: Option<str>
+) {
+    out.push(CallbackEvent {
+        callback_va
+        callback_type: sync_type
+        cookie
+        game_obj_id
+        playing_id
+        event_id
+        payload: .MusicSync {
+            current_position_ms: info.i_current_position
+            pre_entry_duration_ms: info.i_pre_entry_duration
+            active_duration_ms: info.i_active_duration
+            post_exit_duration_ms: info.i_post_exit_duration
+            beat_duration_s: info.f_beat_duration
+            bar_duration_s: info.f_bar_duration
+            grid_duration_s: info.f_grid_duration
+            grid_offset_s: info.f_grid_offset
+            user_cue_name
+        }
+    })
+}
+
+priv fn collect_music_sync_callbacks<S>(
+    r: wwise_engine.render.RendererState,
+    project: wwise_engine.project.Project<S>,
+    mut playing: Map<u32, PlayingTracker>,
+    mut out: Vec<CallbackEvent>
+) {
+    let sr = wwise_engine.RATE.to_f64()
+    let dt_sec = wwise_engine.FRAME.to_f64() / sr
+    let now_sample = r.now()
+    let vals = playing.values_view_mut()
+    for tr in mut vals {
+        let sync_mask = tr.flags & AK_MUSIC_SYNC_ALL
+        if sync_mask == 0u32 {
+            continue
+        }
+        let pid = tr.playing_id
+        let cb_va = tr.callback_va
+        let cookie = tr.cookie
+        let obj_id = tr.game_obj_id
+        let ev_id = tr.event_id
+        let segs = r.active_music_segments_for_playing_id(pid)
+        for si in 0u64..segs.len() {
+            let seg = segs[si]
+            if now_sample < seg.origin_sample || now_sample > std.u64.saturating_add(seg.end_sample, wwise_engine.FRAME) {
+                continue
+            }
+            let .Some(seg_obj) = project.node(seg.segment_id) else { continue }
+            let .MusicSegment(m) = seg_obj.body else { continue }
+            let (info, cur_sec, entry_sec, exit_sec, beat_sec, bar_sec, grid_sec) =
+                build_segment_info(m, now_sample, seg.origin_sample)
+            let prev_sec = match tr.music_seg_prev_sec.replace(seg.segment_id, cur_sec) {
+                .Some(p) => p
+                .None => wwise_engine.max_f64(cur_sec - dt_sec, 0.0f64)
+            }
+            if (sync_mask & AK_MUSIC_SYNC_ENTRY) != 0u32 && prev_sec <= entry_sec && cur_sec >= entry_sec {
+                push_music_sync(mut out, cb_va, cookie, obj_id, pid, ev_id, AK_MUSIC_SYNC_ENTRY, info, .None)
+            }
+            if (sync_mask & AK_MUSIC_SYNC_BEAT) != 0u32 {
+                let b0 = wwise_engine.f64_to_i64_clamped(std.f64.floor((prev_sec - entry_sec) / beat_sec))
+                let b1 = wwise_engine.f64_to_i64_clamped(std.f64.floor((cur_sec - entry_sec) / beat_sec))
+                if b1 > b0 && cur_sec >= entry_sec {
+                    push_music_sync(mut out, cb_va, cookie, obj_id, pid, ev_id, AK_MUSIC_SYNC_BEAT, info, .None)
+                }
+            }
+            if (sync_mask & AK_MUSIC_SYNC_BAR) != 0u32 {
+                let b0 = wwise_engine.f64_to_i64_clamped(std.f64.floor((prev_sec - entry_sec) / bar_sec))
+                let b1 = wwise_engine.f64_to_i64_clamped(std.f64.floor((cur_sec - entry_sec) / bar_sec))
+                if b1 > b0 && cur_sec >= entry_sec {
+                    push_music_sync(mut out, cb_va, cookie, obj_id, pid, ev_id, AK_MUSIC_SYNC_BAR, info, .None)
+                }
+            }
+            if (sync_mask & AK_MUSIC_SYNC_GRID) != 0u32 {
+                let b0 = wwise_engine.f64_to_i64_clamped(std.f64.floor((prev_sec - entry_sec) / grid_sec))
+                let b1 = wwise_engine.f64_to_i64_clamped(std.f64.floor((cur_sec - entry_sec) / grid_sec))
+                if b1 > b0 && cur_sec >= entry_sec {
+                    push_music_sync(mut out, cb_va, cookie, obj_id, pid, ev_id, AK_MUSIC_SYNC_GRID, info, .None)
+                }
+            }
+            if (sync_mask & AK_MUSIC_SYNC_USER_CUE) != 0u32 {
+                for mi in 0u64..m.markers.len() {
+                    let marker = m.markers[mi]
+                    if !wwise_engine.music.is_entry_marker_id(marker.id)
+                        && !wwise_engine.music.is_exit_marker_id(marker.id)
+                    {
+                        let m_sec = marker.position_ms * 0.001f64
+                        if prev_sec < m_sec && cur_sec >= m_sec {
+                            push_music_sync(
+                                mut out,
+                                cb_va,
+                                cookie,
+                                obj_id,
+                                pid,
+                                ev_id,
+                                AK_MUSIC_SYNC_USER_CUE,
+                                info,
+                                .Some(marker.name.clone())
+                            )
+                        }
+                    }
+                }
+            }
+            if (sync_mask & AK_MUSIC_SYNC_EXIT) != 0u32 && prev_sec < exit_sec && cur_sec >= exit_sec {
+                push_music_sync(mut out, cb_va, cookie, obj_id, pid, ev_id, AK_MUSIC_SYNC_EXIT, info, .None)
+            }
+        }
+    }
+}
+
+priv fn collect_end_of_event_callbacks<S>(
+    r: wwise_engine.render.RendererState,
+    project: wwise_engine.project.Project<S>,
+    mut playing: Map<u32, PlayingTracker>,
+    mut out: Vec<CallbackEvent>
+) {
+    let finished: Vec<u32> = []
+    let keys = playing.keys_view()
+    let vals = playing.values_view()
+    for i in 0u64..keys.len() {
+        let pid = keys[i]
+        if !r.is_playing_id_active(project, pid) {
+            finished.push(pid)
+            if (vals[i].flags & AK_END_OF_EVENT) != 0u32 {
+                out.push(CallbackEvent {
+                    callback_va: vals[i].callback_va
+                    callback_type: AK_END_OF_EVENT
+                    cookie: vals[i].cookie
+                    game_obj_id: vals[i].game_obj_id
+                    playing_id: vals[i].playing_id
+                    event_id: vals[i].event_id
+                    payload: .EndOfEvent
+                })
+            }
+        }
+    }
+    for i in 0u64..finished.len() {
+        let _ = playing.remove(finished[i])
+    }
+}

@@ -1,0 +1,984 @@
+/// Offline and quantum renderer: event/action engine, containers, voices, and bus mix.
+namespace wwise_engine.render
+
+/// External source descriptor (`AkExternalSourceInfo`) supplied to `PostEvent`.
+pub struct ExternalSourceDesc {
+    pub cookie: u32 = 0u32
+    pub codec: u32 = 0u32
+    pub file_id: u32 = 0u32
+    pub path: Option<str> = .None
+    pub bytes: Option<Vec<u8>> = .None
+}
+
+pub fn ExternalSourceDesc.default() -> ExternalSourceDesc {
+    ExternalSourceDesc {}
+}
+
+/// Linear gain of a voice's dry mix connection across Wwise's three separate
+/// `FastPow10` stages (`Volume`, `MakeUpGain`, and `OutputBusVolume` including
+/// folded leading pass-through buses).
+pub fn voice_gain(volume_db: f32, makeup_db: f32, output_bus_volume_db: f32) -> f32 {
+    wwise_dsp.math.db_to_lin(volume_db)
+        * wwise_dsp.math.db_to_lin(makeup_db)
+        * wwise_dsp.math.db_to_lin(output_bus_volume_db)
+}
+
+/// Role of a bus in Wwise's gain-staging hierarchy.
+@derive(Copy, Eq)
+pub enum BusGainRole {
+    /// Pass-through bus: parameters are folded into the child connection (`1.0`).
+    Passthrough
+    /// Top-level / master mixing bus: applies `db_to_lin(bus_volume_db)`.
+    Master
+    /// Non-master mixing bus: applies `db_to_lin(bus_volume_db) * db_to_lin(output_bus_volume_db)`.
+    SubMix
+}
+
+/// Linear gain of a bus-to-parent mix connection for `role`.
+pub fn bus_gain(bus_volume_db: f32, output_bus_volume_db: f32, role: BusGainRole) -> f32 {
+    match role {
+        .Passthrough => 1.0f32
+        .Master => wwise_dsp.math.db_to_lin(bus_volume_db)
+        .SubMix => wwise_dsp.math.db_to_lin(bus_volume_db) * wwise_dsp.math.db_to_lin(output_bus_volume_db)
+    }
+}
+
+/// Configuration for `RendererState` / `Renderer`.
+@derive(Copy)
+pub struct RenderOptions {
+    pub resampler_fma: bool = true
+    pub mixer_fma: bool = false
+    pub bus_fx: bool = false
+    pub seed: u32 = 0x5eedu32
+    pub max_seconds: f32 = 60.0f32
+    pub start_ramp: bool = false
+    pub end_ramp: bool = false
+    pub out_channels: u64 = 2u64
+    pub tail_frames: u64 = 0u64
+}
+
+pub fn RenderOptions.default() -> RenderOptions {
+    RenderOptions {}
+}
+
+/// Decoded source media stored in planar channel layout.
+pub struct Pcm {
+    pub rate: u32
+    pub layout: wwise_dsp.speakers.Layout
+    pub data: Vec<Vec<f32>>
+    pub loop_points: Option<(u32, u32)>
+    pub akd_gain: f32
+}
+
+pub fn Pcm.frames(p: Pcm) -> u64 {
+    if p.data.is_empty() { 0u64 } else { p.data[0].len() }
+}
+
+/// Reusable streaming template for large Wwise Vorbis tracks.
+pub struct StreamMedia {
+    pub source: wwise_vorbis.vorbis.VorbisStreamSource
+    pub layout: wwise_dsp.speakers.Layout
+    pub loop_points: Option<(u32, u32)>
+    pub akd_gain: f32
+}
+
+/// Decoded or streamable media asset (used by caches and predecoded external sources).
+pub enum MediaAsset {
+    Buffered(Pcm)
+    Stream(StreamMedia)
+}
+
+/// Self-owning incremental Vorbis stream used for uncached external sources.
+priv struct StreamedVorbis {
+    stream: wwise_vorbis.vorbis.VorbisStream
+    layout: wwise_dsp.speakers.Layout
+    loop_points: Option<(u32, u32)>
+    akd_gain: f32
+}
+
+/// Cached per-voice audio metadata (<= 64 bytes).
+@derive(Copy)
+priv struct PcmMeta {
+    rate: u32
+    channels: u64
+    frames: u64
+    layout: wwise_dsp.speakers.Layout
+    loop_points: Option<(u32, u32)>
+    akd_gain: f32
+}
+
+priv enum VoiceMedia {
+    CachedPcm(u32)
+    CachedStream { id: u32, cursor: wwise_vorbis.vorbis.VorbisStreamCursor }
+    OwnedPcm(Pcm)
+    OwnedStream(StreamedVorbis)
+}
+
+/// Lightweight summary retained for voices retired during offline rendering.
+@derive(Copy, Eq)
+pub struct RetiredVoice {
+    pub sound_id: u32
+    pub start: u64
+    pub end: Option<u64>
+    pub had_filter: bool
+}
+
+/// Playback lifecycle state of a voice.
+@derive(Copy, Eq, Show)
+pub enum VState {
+    Scheduled
+    Playing
+    Virtual
+    Paused
+    Done
+}
+
+/// Active transition envelope (start sample, nominal duration in samples, curve ID).
+@derive(Copy)
+pub struct Fade {
+    pub start: u64
+    pub len: u64
+    pub curve: u32
+}
+
+/// Duration of `f` in nominal buffer ticks (`ceil(ms / 10)`).
+pub fn Fade.ticks(f: Fade) -> u64 {
+    wwise_dsp.math.transition_ticks(f.len)
+}
+
+/// Buffer ticks elapsed when the frame ending at `f1` renders.
+pub fn Fade.elapsed(f: Fade, f1: u64) -> u64 {
+    std.u64.saturating_sub(f1 / wwise_engine.FRAME, f.start / wwise_engine.FRAME)
+}
+
+/// Evaluate `from -> to` at the frame ending at `f1`.
+pub fn Fade.value(f: Fade, from: f32, to: f32, f1: u64) -> f32 {
+    let e = f.elapsed(f1)
+    if e == 0u64 {
+        from
+    } else {
+        wwise_dsp.math.transition_value(from, to, f.curve, e, f.ticks())
+    }
+}
+
+/// First sample after the frame in which the transition reaches its target.
+pub fn Fade.end(f: Fade) -> u64 {
+    let t = wwise_engine.max_u64(f.ticks(), 1u64)
+    std.u64.saturating_mul(std.u64.saturating_add(f.start / wwise_engine.FRAME, t), wwise_engine.FRAME)
+}
+
+priv struct Voice {
+    sound_id: u32
+    playing_id: u32
+    event_id: u32
+    game_object_id: u64
+    chain: Vec<u32>
+    params: wwise_engine.params.VoiceParams
+    meta: PcmMeta
+    media: VoiceMedia
+    start: u64
+    state: VState
+    evicted_by_limit: bool
+    segments: Vec<(u64, u64)>
+    seg: u64
+    seg_pos: u64
+    res: wwise_dsp.resample.Resampler
+    base_lin: f32
+    ray_user_aux: f32
+    ray_game_aux: f32
+    ray_lpf: f32
+    ray_hpf: f32
+    prev_gain: Option<f32>
+    aux_prev_gain: Map<u32, f32>
+    aux_filters: Map<u32, wwise_dsp.filter.ConnectionFilter>
+    node_fx: Vec<(u8, wwise_engine.fx.FxInstance)>
+    fade_in: Option<Fade>
+    fade_out: Option<(Fade, f32)>
+    stop_at: Option<u64>
+    end: Option<u64>
+    matrix: Vec<Vec<f32>>
+    filter: Option<wwise_dsp.filter.ConnectionFilter>
+    pause_fade: Option<(Fade, f32, bool)>
+    clip_origin_sample: u64
+    clip_automations: Vec<wwise_format.bnk.hirc.ClipAutomation>
+}
+
+@derive(Copy)
+priv struct DuckState {
+    active: bool
+    current_db: f32
+    from_db: f32
+    to_db: f32
+    trans_start: u64
+    trans_len: u64
+    curve: u32
+}
+
+/// Pending scheduled action stored in `RendererState.pending` (sorted descending
+/// by `at`, with earlier-inserted ties closer to the tail so `pop()` is O(1) FIFO).
+priv struct Pending {
+    at: u64
+    action: u32
+    playing_id: u32
+    event_id: u32
+    game_object_id: u64
+    ext_sources: Vec<ExternalSourceDesc>
+    ext_decoded: Vec<Option<MediaAsset>>
+}
+
+priv struct CntrState {
+    random: Option<wwise_engine.ranseq.RandomInfo>
+    seq: wwise_engine.ranseq.SeqInfo
+}
+
+priv fn cntr_state_default() -> CntrState {
+    CntrState { random: .None, seq: wwise_engine.ranseq.SeqInfo.default() }
+}
+
+priv struct ActiveSwitchCntr {
+    cntr_id: u32
+    group_type: u8
+    group_id: u32
+    active_switch: u32
+    active_children: Vec<u32>
+    depth: u64
+    playing_id: u32
+}
+
+@derive(Copy)
+priv struct ActiveMusicSwitchCntr {
+    cntr_id: u32
+    active_child: u32
+    depth: u64
+    playing_id: u32
+}
+
+/// Active or queued `MusicSegment` timeline entry used for sync points and callbacks.
+pub struct ActiveMusicSegment {
+    pub owner_chain: Vec<u32>
+    pub segment_id: u32
+    pub playing_id: u32
+    pub event_id: u32
+    pub game_object_id: u64
+    pub origin_sample: u64
+    pub entry_sample: u64
+    pub exit_sample: u64
+    pub end_sample: u64
+}
+
+priv struct BusNode {
+    id: u32
+    parent: u32
+    parent_idx: Option<u64>
+    depth: u64
+    layout: wwise_dsp.speakers.Layout
+    to_parent: Vec<Vec<f32>>
+    gain_db: f32
+    out_vol_db: f32
+    mix_node: bool
+    out_lpf: f32
+    out_hpf: f32
+    fx: Vec<(u8, u32, u32)>
+    ducks: Vec<wwise_format.bnk.hirc.DuckInfo>
+    recovery_time_ms: i32
+    max_duck_volume: f32
+}
+
+@derive(Copy)
+priv struct AuxSendItem {
+    aux_id: u32
+    vol_db: f32
+    lpf: f32
+    hpf: f32
+    is_game: bool
+}
+
+priv struct RenderScratch {
+    bus_buf: Vec<Vec<Vec<f32>>>
+    active_buses: Vec<bool>
+    vbuf_raw: Vec<Vec<f32>>
+    vbuf_flt: Vec<Vec<f32>>
+    sbuf: Vec<Vec<f32>>
+    sends: Vec<AuxSendItem>
+    master: Vec<Vec<f32>>
+    meter_updates: Vec<(u32, f32)>
+}
+
+priv fn render_scratch_default() -> RenderScratch {
+    RenderScratch {
+        bus_buf: []
+        active_buses: []
+        vbuf_raw: []
+        vbuf_flt: []
+        sbuf: []
+        sends: []
+        master: []
+        meter_updates: []
+    }
+}
+
+/// Owned renderer state without a borrowed `Project` reference, enabling
+/// `NativeSoundEngine` to hold `Project<S>` and `RendererState` side by side
+/// while loading and unloading banks dynamically.
+pub struct RendererState {
+    pub gs: wwise_engine.params.GameState
+    pub opts: RenderOptions
+    priv rng: wwise_dsp.rng.AkRng
+    priv now: u64
+    priv pending: Vec<Pending>
+    priv voices: Vec<Voice>
+    priv retired_voices: Vec<RetiredVoice>
+    priv max_planned_end: Option<u64>
+    priv pcm_cache: Map<u32, Pcm>
+    priv stream_cache: Map<u32, StreamMedia>
+    priv cntr: Map<u32, CntrState>
+    priv switch_played_once: Set<wwise_engine.PairU32>
+    priv active_switch_cntrs: Vec<ActiveSwitchCntr>
+    priv music_track_seq: Map<u32, u32>
+    priv music_playlists: Map<u32, wwise_engine.music.PlaylistRunnerState>
+    priv active_music_switches: Vec<ActiveMusicSwitchCntr>
+    priv active_music_segments: Vec<ActiveMusicSegment>
+    priv stinger_last_fired: Map<wwise_engine.PairU32, u64>
+    pub notes: Set<str>
+    pub log: Vec<str>
+    /// Diagnostic counter incremented whenever a scheduled pending action is missing
+    /// when executed (e.g. its SoundBank was unloaded while the action was delayed).
+    pub missing_action_count: u64
+    priv bus_order: Vec<BusNode>
+    priv bus_index: Map<u32, u64>
+    priv bus_voices_seen: u64
+    priv bus_order_dirty: bool
+    priv bus_prev_gain: Map<u32, f32>
+    priv bus_filters: Map<u32, wwise_dsp.filter.ConnectionFilter>
+    priv bus_fx_instances: Map<wwise_engine.PairU32U8, wwise_engine.fx.FxInstance>
+    priv duck_states: Map<wwise_engine.PairU32, DuckState>
+    priv cur_playing_id: u32
+    priv cur_event_id: u32
+    priv cur_game_obj: u64
+    priv cur_ext_sources: Vec<ExternalSourceDesc>
+    priv cur_ext_decoded: Vec<Option<MediaAsset>>
+    priv scratch: RenderScratch
+}
+
+/// Construct a new `RendererState` from `gs` and `opts`.
+pub fn RendererState.new(move gs: wwise_engine.params.GameState, opts: RenderOptions) -> RendererState {
+    let cur_game_obj = gs.game_object_id
+    RendererState {
+        gs
+        opts
+        rng: wwise_dsp.rng.AkRng.new(opts.seed)
+        now: 0u64
+        pending: []
+        voices: []
+        retired_voices: []
+        max_planned_end: .Some(0u64)
+        pcm_cache: Map.new()
+        stream_cache: Map.new()
+        cntr: Map.new()
+        switch_played_once: Set.new()
+        active_switch_cntrs: []
+        music_track_seq: Map.new()
+        music_playlists: Map.new()
+        active_music_switches: []
+        active_music_segments: []
+        stinger_last_fired: Map.new()
+        notes: Set.new()
+        log: []
+        missing_action_count: 0u64
+        bus_order: []
+        bus_index: Map.new()
+        bus_voices_seen: std.u64.MAX
+        bus_order_dirty: true
+        bus_prev_gain: Map.new()
+        bus_filters: Map.new()
+        bus_fx_instances: Map.new()
+        duck_states: Map.new()
+        cur_playing_id: 0u32
+        cur_event_id: 0u32
+        cur_game_obj
+        cur_ext_sources: []
+        cur_ext_decoded: []
+        scratch: render_scratch_default()
+    }
+}
+
+pub fn RendererState.default() -> RendererState {
+    RendererState.new(wwise_engine.params.GameState.default(), RenderOptions.default())
+}
+
+pub fn RendererState.now(r: RendererState) -> u64 {
+    r.now
+}
+
+pub fn RendererState.has_cached_media(r: RendererState, source_id: u32) -> bool {
+    r.pcm_cache.contains(source_id) || r.stream_cache.contains(source_id)
+}
+
+pub fn RendererState.insert_media_if_absent(mut r: RendererState, source_id: u32, move media: MediaAsset) {
+    if r.has_cached_media(source_id) {
+        return
+    }
+    match move media {
+        .Buffered(pcm) => r.pcm_cache.insert(source_id, move pcm)
+        .Stream(sm) => r.stream_cache.insert(source_id, move sm)
+    }
+}
+
+/// Pre-populate decoded PCM for `source_id` (used for synthetic waveforms).
+pub fn RendererState.insert_pcm(mut r: RendererState, source_id: u32, move pcm: Pcm) {
+    let _ = r.stream_cache.remove(source_id)
+    r.pcm_cache.insert(source_id, move pcm)
+}
+
+/// Return the action IDs of all pending actions with `at < f1` in FIFO order.
+pub fn RendererState.due_pending_actions(r: RendererState, f1: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = r.pending.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if r.pending[i].at < f1 {
+            out.push(r.pending[i].action)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Reset voices, buses, time, and notes while reseeding the RNG and preserving
+/// persistent container selection state (`cntr`, `music_track_seq`, `music_playlists`).
+pub fn RendererState.next_event(mut r: RendererState) {
+    let cntr = std.mem.replace(mut r.cntr, Map.new())
+    let music_track_seq = std.mem.replace(mut r.music_track_seq, Map.new())
+    let music_playlists = std.mem.replace(mut r.music_playlists, Map.new())
+    let gs = std.mem.replace(mut r.gs, wwise_engine.params.GameState.default())
+    let opts = r.opts
+    r = RendererState.new(move gs, opts)
+    r.cntr = move cntr
+    r.music_track_seq = move music_track_seq
+    r.music_playlists = move music_playlists
+}
+
+priv fn add_note(mut r: RendererState, move s: str) {
+    let _ = r.notes.insert(move s)
+}
+
+/// Record a non-fatal diagnostic note on the renderer (used for skipped commands/actions).
+pub fn RendererState.record_note(mut r: RendererState, move s: str) {
+    let _ = r.notes.insert(move s)
+}
+
+priv fn render_horizon(r: RendererState) -> u64 {
+    wwise_engine.f64_to_u64_clamped(r.opts.max_seconds.to_f64() * wwise_engine.RATE.to_f64())
+}
+
+/// Update an RTPC value (global when `game_object_id.is_none()`) and refresh active voices.
+pub fn RendererState.set_rtpc_value<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    rtpc_id: u32,
+    value: f32,
+    game_object_id: Option<u64>
+) {
+    match game_object_id {
+        .Some(obj) => r.gs.set_rtpc_for_object(obj, rtpc_id, value)
+        .None => r.gs.set_rtpc(rtpc_id, value)
+    }
+    r.refresh_voices_rtpc(project)
+}
+
+/// Set a global State at the current render sample.
+pub fn RendererState.set_state<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    group_id: u32,
+    state_id: u32
+) fails { wwise_engine.EngineError } {
+    set_state_at(mut r, project, group_id, state_id, r.now)?
+}
+
+/// Set a Switch (global or per-game-object) at the current render sample.
+pub fn RendererState.set_switch<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    group_id: u32,
+    switch_id: u32,
+    game_object_id: Option<u64>
+) fails { wwise_engine.EngineError } {
+    set_switch_at(mut r, project, group_id, switch_id, game_object_id, r.now)?
+}
+
+/// Post a Wwise Music Trigger at the current render sample.
+pub fn RendererState.post_trigger<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    trigger_id: u32
+) fails { wwise_engine.EngineError } {
+    post_trigger_at(mut r, project, trigger_id, r.now)?
+}
+
+/// Sample at which the last voice ends, or `.None` if any voice is infinite.
+pub fn RendererState.planned_end(r: RendererState) -> Option<u64> {
+    let .Some(e) = r.max_planned_end else { return .None }
+    for i in 0u64..r.voices.len() {
+        let .Some(ve) = r.voices[i].end else { return .None }
+        if ve > e {
+            e = ve
+        }
+    }
+    .Some(e)
+}
+
+/// Total tracked voices (live entries in `voices` plus retired offline summaries).
+pub fn RendererState.voice_count(r: RendererState) -> u64 {
+    r.voices.len() + r.retired_voices.len()
+}
+
+/// Number of slots currently retained in `voices` (including `Done` finished this frame).
+pub fn RendererState.voice_slot_count(r: RendererState) -> u64 {
+    r.voices.len()
+}
+
+/// Number of currently live (non-`Done`, non-retired) voices.
+pub fn RendererState.active_voice_count(r: RendererState) -> u64 {
+    let c = 0u64
+    for i in 0u64..r.voices.len() {
+        if r.voices[i].state != .Done {
+            c += 1u64
+        }
+    }
+    c
+}
+
+/// Snapshot inspection helpers for a live voice slot `idx`.
+pub fn RendererState.voice_sound_id(r: RendererState, idx: u64) -> Option<u32> {
+    if idx < r.voices.len() { .Some(r.voices[idx].sound_id) } else { .None }
+}
+
+pub fn RendererState.voice_state(r: RendererState, idx: u64) -> Option<VState> {
+    if idx < r.voices.len() { .Some(r.voices[idx].state) } else { .None }
+}
+
+pub fn RendererState.voice_stop_at(r: RendererState, idx: u64) -> Option<u64> {
+    if idx < r.voices.len() { r.voices[idx].stop_at } else { .None }
+}
+
+pub fn RendererState.voice_seg_pos(r: RendererState, idx: u64) -> Option<u64> {
+    if idx < r.voices.len() { .Some(r.voices[idx].seg_pos) } else { .None }
+}
+
+pub fn RendererState.voice_fade_in(r: RendererState, idx: u64) -> Option<Fade> {
+    if idx < r.voices.len() { r.voices[idx].fade_in } else { .None }
+}
+
+pub fn RendererState.voice_fade_out(r: RendererState, idx: u64) -> Option<(Fade, f32)> {
+    if idx < r.voices.len() { r.voices[idx].fade_out } else { .None }
+}
+
+pub fn RendererState.voice_fade_ratio_at(r: RendererState, idx: u64, t: u64) -> Option<f32> {
+    if idx < r.voices.len() { .Some(voice_fade_ratio(r.voices[idx], t)) } else { .None }
+}
+
+/// Directly adjust a live voice's `volume_db` and `base_lin` (useful in tests).
+pub fn RendererState.set_voice_volume_and_gain(mut r: RendererState, idx: u64, volume_db: f32, base_lin: f32) {
+    if idx < r.voices.len() {
+        r.voices[idx].params.volume_db = volume_db
+        r.voices[idx].base_lin = base_lin
+    }
+}
+
+/// Directly run `load_pcm` for `sound_id` (exposes typed error path for tests).
+pub fn RendererState.probe_sound_pcm<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    sound_id: u32
+) -> u64 fails { wwise_engine.EngineError } {
+    let (meta, _) = load_pcm(mut r, project, sound_id)?
+    meta.frames
+}
+
+/// Borrow retired voice summaries recorded during offline rendering.
+pub fn RendererState.retired_voices(r: RendererState) -> [RetiredVoice] from { r } {
+    r.retired_voices.view_of()
+}
+
+/// Whether any voices or pending actions remain active.
+pub fn RendererState.is_active<S>(r: RendererState, project: wwise_engine.project.Project<S>) -> bool {
+    is_renderer_active(r, project)
+}
+
+/// Reseed the internal Wwise PRNG.
+pub fn RendererState.set_random_seed(mut r: RendererState, seed: u32) {
+    r.opts.seed = seed
+    r.rng = wwise_dsp.rng.AkRng.new(seed)
+}
+
+/// Mark cached bus order dirty after bank loads/unloads or bus changes.
+pub fn RendererState.invalidate_bus_order(mut r: RendererState) {
+    r.bus_voices_seen = std.u64.MAX
+    r.bus_order_dirty = true
+}
+
+priv fn drain_done_voices(mut r: RendererState, record_retired: bool) -> u64 {
+    let old = std.mem.replace(mut r.voices, [])
+    let before = old.len()
+    let kept: Vec<Voice> = Vec.with_capacity(before)
+    let removed = 0u64
+    for v in move old {
+        if v.state != .Done {
+            kept.push(move v)
+        } else {
+            removed += 1u64
+            let new_max: Option<u64> = match r.max_planned_end {
+                .Some(a) => match v.end {
+                    .Some(b) => .Some(wwise_engine.max_u64(a, b))
+                    .None => .None
+                }
+                .None => .None
+            }
+            r.max_planned_end = new_max
+            if record_retired {
+                r.retired_voices.push(RetiredVoice {
+                    sound_id: v.sound_id
+                    start: v.start
+                    end: v.end
+                    had_filter: v.filter.is_some()
+                })
+            }
+        }
+    }
+    r.voices = move kept
+    if removed > 0u64 {
+        r.bus_order_dirty = true
+    }
+    removed
+}
+
+priv fn retire_done_voices(mut r: RendererState) -> u64 {
+    drain_done_voices(mut r, true)
+}
+
+/// Remove all finished (`Done`) voices and clear `retired_voices`.
+pub fn RendererState.prune_done_voices(mut r: RendererState) -> u64 {
+    let removed = drain_done_voices(mut r, false)
+    r.retired_voices.clear()
+    removed
+}
+
+/// Whether `playing_id` still has active voices, pending actions, or music segments.
+pub fn RendererState.is_playing_id_active<S>(
+    r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    playing_id: u32
+) -> bool {
+    if playing_id == 0u32 {
+        return false
+    }
+    for i in 0u64..r.pending.len() {
+        if r.pending[i].playing_id == playing_id && pending_keeps_alive(r, project, r.pending[i]) {
+            return true
+        }
+    }
+    for i in 0u64..r.voices.len() {
+        if r.voices[i].playing_id == playing_id && r.voices[i].state != .Done {
+            return true
+        }
+    }
+    for i in 0u64..r.active_music_segments.len() {
+        let s = r.active_music_segments[i]
+        if s.playing_id == playing_id && r.now < s.end_sample {
+            return true
+        }
+    }
+    false
+}
+
+/// Stop all voices and pending actions for `playing_id`.
+pub fn RendererState.stop_playing_id(mut r: RendererState, playing_id: u32, transition_ms: i32, curve: u32) {
+    if playing_id == 0u32 {
+        return
+    }
+    let at = r.now
+    let len = ms_to_samples(if transition_ms > 0i32 { transition_ms.to_f32() } else { 0.0f32 })
+    r.pending.retain { p => p.playing_id != playing_id }
+    for i in 0u64..r.voices.len() {
+        if r.voices[i].state != .Done && r.voices[i].playing_id == playing_id {
+            stop_voice(mut r.voices[i], at, len, curve)
+        }
+    }
+    if len == 0u64 {
+        r.active_music_segments.retain { s => s.playing_id != playing_id }
+        r.active_music_switches.retain { s => s.playing_id != playing_id }
+        r.active_switch_cntrs.retain { s => s.playing_id != playing_id }
+    }
+}
+
+priv fn matches_game_obj_strict(obj: u64, filter: Option<u64>) -> bool {
+    match filter {
+        .None => true
+        .Some(t) => t == wwise_engine.INVALID_GAME_OBJECT || obj == t
+    }
+}
+
+priv fn matches_game_obj_loose(obj: u64, filter: Option<u64>) -> bool {
+    match filter {
+        .None => true
+        .Some(t) => t == wwise_engine.INVALID_GAME_OBJECT || t == 0u64 || obj == t || obj == 0u64
+    }
+}
+
+/// Stop all voices and pending actions globally or for a single game object.
+pub fn RendererState.stop_all(mut r: RendererState, game_object_id: Option<u64>) {
+    r.pending.retain { p => !matches_game_obj_strict(p.game_object_id, game_object_id) }
+    for i in 0u64..r.voices.len() {
+        if r.voices[i].state != .Done && matches_game_obj_strict(r.voices[i].game_object_id, game_object_id) {
+            r.voices[i].state = .Done
+        }
+    }
+    r.active_music_segments.retain { s => !matches_game_obj_strict(s.game_object_id, game_object_id) }
+    let is_global = match game_object_id {
+        .None => true
+        .Some(t) => t == wwise_engine.INVALID_GAME_OBJECT
+    }
+    if is_global {
+        r.active_music_switches.clear()
+        r.active_switch_cntrs.clear()
+    }
+}
+
+priv fn vec_u32_contains(xs: [u32], needle: u32) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Execute an action on active voices spawned by `event_id`.
+/// `action_type`: `0` Stop, `1` Pause, `2` Resume, `3` Break, `4` ReleaseEnvelope.
+pub fn RendererState.execute_action_on_event<S>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    event_id: u32,
+    action_type: i32,
+    game_object_id: Option<u64>,
+    transition_ms: i32,
+    curve: u32,
+    playing_id: u32
+) {
+    let at = r.now
+    let len = ms_to_samples(if transition_ms > 0i32 { transition_ms.to_f32() } else { 0.0f32 })
+    if action_type == 0i32 {
+        r.pending.retain { p =>
+            !(p.event_id == event_id
+                && matches_game_obj_loose(p.game_object_id, game_object_id)
+                && (playing_id == 0u32 || p.playing_id == playing_id))
+        }
+    }
+    for i in 0u64..r.voices.len() {
+        if r.voices[i].state == .Done {
+            continue
+        }
+        if !matches_game_obj_loose(r.voices[i].game_object_id, game_object_id) {
+            continue
+        }
+        if playing_id != 0u32 && r.voices[i].playing_id != playing_id {
+            continue
+        }
+        let event_matches = r.voices[i].event_id == event_id
+        if !event_matches {
+            if project.event(event_id) is .Some(eo) {
+                if eo.body is .Event(ev) {
+                    for ai in 0u64..ev.actions.len() {
+                        if project.action(ev.actions[ai]) is .Some(ao) {
+                            if ao.body is .Action(act) {
+                                if vec_u32_contains(r.voices[i].chain.view_of(), act.target_id) {
+                                    event_matches = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !event_matches {
+            continue
+        }
+        match action_type {
+            0i32 | 3i32 | 4i32 => stop_voice(mut r.voices[i], at, len, curve)
+            1i32 => if r.voices[i].state == .Playing {
+                pause_voice(mut r.voices[i], at, len, curve)
+            }
+            2i32 => resume_voice(mut r.voices[i], at, len, curve)
+            _ => {}
+        }
+    }
+}
+
+/// Seek active voices belonging to `event_id`.
+pub fn RendererState.seek_on_event(
+    mut r: RendererState,
+    event_id: u32,
+    game_object_id: Option<u64>,
+    value: f32,
+    relative_to_duration: bool,
+    playing_id: u32
+) {
+    for i in 0u64..r.voices.len() {
+        if r.voices[i].state == .Done || r.voices[i].event_id != event_id {
+            continue
+        }
+        if !matches_game_obj_loose(r.voices[i].game_object_id, game_object_id) {
+            continue
+        }
+        if playing_id != 0u32 && r.voices[i].playing_id != playing_id {
+            continue
+        }
+        let n = r.voices[i].meta.frames.to_f64()
+        let pos_f = if relative_to_duration {
+            wwise_engine.clamp_f64(value.to_f64(), 0.0f64, 1.0f64, 0.0f64) * n
+        } else {
+            value.to_f64() * r.voices[i].meta.rate.to_f64() / 1000.0f64
+        }
+        seek_voice(mut r.voices[i], wwise_engine.f64_to_u64_clamped(pos_f))
+    }
+}
+
+/// Current source playback position in milliseconds for `playing_id`.
+pub fn RendererState.source_play_position_ms(r: RendererState, playing_id: u32) -> Option<i32> {
+    if playing_id == 0u32 {
+        return .None
+    }
+    for i in 0u64..r.voices.len() {
+        let v = r.voices[i]
+        if v.playing_id == playing_id && v.state != .Done {
+            let sample_in_seg = if v.seg < v.segments.len() {
+                std.u64.saturating_add(v.segments[v.seg].0, v.seg_pos)
+            } else {
+                0u64
+            }
+            let rate = if v.meta.rate > 1u32 { v.meta.rate } else { 1u32 }
+            let ms = wwise_engine.f64_to_i32_clamped(
+                std.f64.round(sample_in_seg.to_f64() * 1000.0f64 / rate.to_f64())
+            )
+            return .Some(ms)
+        }
+    }
+    .None
+}
+
+/// Duration info `(duration_ms, audio_node_id, media_id)` for the first voice of `playing_id`.
+pub fn RendererState.playing_id_duration_info<S>(
+    r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    playing_id: u32
+) -> Option<(f32, u32, u32)> {
+    if playing_id == 0u32 {
+        return .None
+    }
+    for i in 0u64..r.voices.len() {
+        let v = r.voices[i]
+        if v.playing_id == playing_id {
+            let dur_samples = match v.end {
+                .Some(e) => std.u64.saturating_sub(e, v.start)
+                .None => v.meta.frames
+            }
+            let dur_ms = (dur_samples.to_f64() * 1000.0f64 / wwise_engine.RATE.to_f64()).to_f32()
+            let media_id = match project.node(v.sound_id) {
+                .Some(o) => match o.body {
+                    .Sound(s) => s.source.source_id
+                    _ => 0u32
+                }
+                .None => 0u32
+            }
+            return .Some((dur_ms, v.sound_id, media_id))
+        }
+    }
+    .None
+}
+
+/// Active music segments belonging to `playing_id`.
+pub fn RendererState.active_music_segments_for_playing_id(
+    r: RendererState,
+    playing_id: u32
+) -> Vec<ActiveMusicSegment> {
+    let out: Vec<ActiveMusicSegment> = []
+    for i in 0u64..r.active_music_segments.len() {
+        if r.active_music_segments[i].playing_id == playing_id {
+            out.push(r.active_music_segments[i].clone())
+        }
+    }
+    out
+}
+
+/// Active playing IDs on `game_object_id`, sorted ascending with duplicates removed.
+pub fn RendererState.playing_ids_for_game_object<S>(
+    r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    game_object_id: u64
+) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..r.pending.len() {
+        let p = r.pending[i]
+        if p.game_object_id == game_object_id && p.playing_id != 0u32 && pending_keeps_alive(r, project, p) {
+            out.push(p.playing_id)
+        }
+    }
+    for i in 0u64..r.voices.len() {
+        let v = r.voices[i]
+        if v.game_object_id == game_object_id && v.playing_id != 0u32 && v.state != .Done {
+            out.push(v.playing_id)
+        }
+    }
+    for i in 0u64..r.active_music_segments.len() {
+        let s = r.active_music_segments[i]
+        if s.game_object_id == game_object_id && s.playing_id != 0u32 && r.now < s.end_sample {
+            out.push(s.playing_id)
+        }
+    }
+    out.sort_unstable()
+    out.dedup()
+    out
+}
+
+/// Convenience owning wrapper pairing a `Project<S>` with a `RendererState`.
+pub struct Renderer<S> {
+    pub project: wwise_engine.project.Project<S>
+    pub state: RendererState
+}
+
+pub fn Renderer.new<S>(
+    move project: wwise_engine.project.Project<S>,
+    move gs: wwise_engine.params.GameState,
+    opts: RenderOptions
+) -> Renderer<S> {
+    Renderer { project, state: RendererState.new(move gs, opts) }
+}
+
+pub fn Renderer.into_parts<S>(move r: Renderer<S>) -> (wwise_engine.project.Project<S>, RendererState) {
+    (move r.project, move r.state)
+}
+
+pub fn Renderer.insert_pcm<S>(mut r: Renderer<S>, source_id: u32, move pcm: Pcm) {
+    r.state.insert_pcm(source_id, move pcm)
+}
+
+pub fn Renderer.post_event<S>(mut r: Renderer<S>, event_id: u32, at: u64) fails { wwise_engine.EngineError } {
+    r.state.post_event(r.project, event_id, at)?
+}
+
+pub fn Renderer.render_frame<S: wwise_format.data.AudioDataSource>(
+    mut r: Renderer<S>,
+    mut out: Vec<f32>
+) needs { wwise_dsp.VdspFfi } fails { wwise_engine.EngineError } {
+    r.state.render_frame(r.project, mut out)?
+}
+
+pub fn Renderer.render<S: wwise_format.data.AudioDataSource>(
+    mut r: Renderer<S>
+) -> Vec<f32> needs { wwise_dsp.VdspFfi } fails { wwise_engine.EngineError } {
+    r.state.render(r.project)?
+}

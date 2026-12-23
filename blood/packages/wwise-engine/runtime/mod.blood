@@ -1,0 +1,665 @@
+/// Command-queued Wwise 2022.1 SoundEngine runtime (`NativeSoundEngine`).
+///
+/// Wraps `Project<S>` and `RendererState` with an explicit FIFO command queue,
+/// RTPC ramping, bounded external-source media cache, in-memory WAV capture,
+/// and a guest-VA `CallbackEvent` queue drained by callers via `drain_callbacks`.
+///
+/// Owned value with zero internal `Mutex` (eliminating lock-poisoning panics and
+/// allowing direct use with `needs { wwise_dsp.VdspFfi }`). Callers sharing an
+/// engine across tasks wrap it in `std.sync.Mutex` / `Shared` at their boundary.
+namespace wwise_engine.runtime
+
+// ---------------------------------------------------------------------------
+// AKRESULT & AkCallbackType Constants
+// ---------------------------------------------------------------------------
+
+pub const AK_NOT_IMPLEMENTED: i32 = 0i32
+pub const AK_SUCCESS: i32 = 1i32
+pub const AK_FAIL: i32 = 2i32
+pub const AK_INVALID_PARAMETER: i32 = 31i32
+pub const AK_UNKNOWN_BANK_ID: i32 = 54i32
+pub const AK_BANK_READ_ERROR: i32 = 56i32
+pub const AK_FILE_NOT_FOUND: i32 = 66i32
+pub const AK_NOT_INITIALIZED: i32 = 102i32
+
+pub const AK_END_OF_EVENT: u32 = 0x0001u32
+pub const AK_END_OF_DYNAMIC_SEQUENCE_ITEM: u32 = 0x0002u32
+pub const AK_MARKER: u32 = 0x0004u32
+pub const AK_DURATION: u32 = 0x0008u32
+pub const AK_SPEAKER_VOLUME_MATRIX: u32 = 0x0010u32
+pub const AK_STARVATION: u32 = 0x0020u32
+pub const AK_MUSIC_PLAYLIST_SELECT: u32 = 0x0040u32
+pub const AK_MUSIC_PLAY_STARTED: u32 = 0x0080u32
+pub const AK_MUSIC_SYNC_BEAT: u32 = 0x0100u32
+pub const AK_MUSIC_SYNC_BAR: u32 = 0x0200u32
+pub const AK_MUSIC_SYNC_ENTRY: u32 = 0x0400u32
+pub const AK_MUSIC_SYNC_EXIT: u32 = 0x0800u32
+pub const AK_MUSIC_SYNC_GRID: u32 = 0x1000u32
+pub const AK_MUSIC_SYNC_USER_CUE: u32 = 0x2000u32
+pub const AK_MUSIC_SYNC_POINT: u32 = 0x4000u32
+pub const AK_MUSIC_SYNC_ALL: u32 = 0x7F00u32
+pub const AK_MIDI_EVENT: u32 = 0x1_0000u32
+pub const AK_CALLBACK_BITS: u32 = 0xF_FFFFu32
+pub const AK_ENABLE_GET_SOURCE_PLAY_POSITION: u32 = 0x10_0000u32
+pub const AK_ENABLE_GET_MUSIC_PLAY_POSITION: u32 = 0x20_0000u32
+pub const AK_ENABLE_GET_SOURCE_STREAM_BUFFERING: u32 = 0x40_0000u32
+
+/// `AkGlobalCallbackLocation_BeginRender` (`1 << 4`).
+pub const LOC_BEGIN_RENDER: u32 = 0x10u32
+/// `AkGlobalCallbackLocation_EndRender` (`1 << 5`).
+pub const LOC_END_RENDER: u32 = 0x20u32
+
+/// Maximum recent event callbacks retained in `NativeSoundEngine.callback_history`.
+pub const MAX_CALLBACK_HISTORY: u64 = 1024u64
+
+priv const MAX_EXT_PCM_CACHE: u64 = 64u64
+
+/// In-memory captured audio buffer returned by `stop_output_capture`.
+pub struct CapturedOutput {
+    pub channels: u16
+    pub sample_rate: u32
+    pub samples: Vec<f32>
+}
+
+/// Encode `cap` as an in-memory PCM16 RIFF WAVE buffer.
+pub fn CapturedOutput.to_wav_pcm16(cap: CapturedOutput) -> Vec<u8> fails { wwise_engine.EngineError } {
+    let out = std.bytes.Bytes.new()
+    try {
+        wwise_format.wav.write_wav_into(mut out, cap.channels, cap.sample_rate, cap.samples.view_of(), false)?
+    } catch {
+        e => fail .Format(e)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode `cap` as an in-memory IEEE float32 RIFF WAVE buffer.
+pub fn CapturedOutput.to_wav_f32(cap: CapturedOutput) -> Vec<u8> fails { wwise_engine.EngineError } {
+    let out = std.bytes.Bytes.new()
+    try {
+        wwise_format.wav.write_wav_into(mut out, cap.channels, cap.sample_rate, cap.samples.view_of(), true)?
+    } catch {
+        e => fail .Format(e)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Bounded FIFO cache for decoded external `.wem` media keyed by virtual path.
+priv struct ExtPcmCache {
+    order: Vec<str>
+    entries: Map<str, wwise_engine.render.MediaAsset>
+}
+
+priv fn ext_cache_new() -> ExtPcmCache {
+    ExtPcmCache { order: [], entries: Map.new() }
+}
+
+priv fn ext_cache_get(cache: ExtPcmCache, key: str) -> Option<wwise_engine.render.MediaAsset> {
+    cache.entries.get_cloned_str(key)
+}
+
+priv fn ext_cache_insert(mut cache: ExtPcmCache, move key: str, move asset: wwise_engine.render.MediaAsset) {
+    if cache.entries.contains(key) {
+        cache.entries.insert(move key, move asset)
+        return
+    }
+    if cache.order.len() >= MAX_EXT_PCM_CACHE {
+        let old = cache.order[0].clone()
+        cache.order.drop_front(1u64)
+        let _ = cache.entries.remove(old)
+    }
+    cache.order.push(key.clone())
+    cache.entries.insert(move key, move asset)
+}
+
+/// Owned Wwise 2022.1 SoundEngine runtime backed by an optional `AudioDataSource`.
+pub struct NativeSoundEngine<S> {
+    pub project: wwise_engine.project.Project<S>
+    pub renderer: wwise_engine.render.RendererState
+    priv commands: Vec<Command>
+    priv rtpc_ramps: Map<RtpcRampKey, RtpcRamp>
+    priv playing: Map<u32, PlayingTracker>
+    priv global_callbacks: Vec<GlobalCallbackEntry>
+    priv pending_callbacks: Vec<CallbackEvent>
+    priv callback_history: Vec<CallbackEvent>
+    priv callbacks_fired_total: u64
+    priv capture: Option<Vec<f32>>
+    priv ext_pcm_cache: ExtPcmCache
+    priv language: str
+    priv panning_rule: i32
+    priv output_volume: f32
+    priv initialized: bool
+    priv music_initialized: bool
+    priv next_playing_id: u32
+    priv frames_rendered: u32
+}
+
+/// Construct a `NativeSoundEngine` with an explicit optional `AudioDataSource`.
+pub fn NativeSoundEngine.with_source<S>(
+    opts: wwise_engine.render.RenderOptions,
+    move source: Option<S>
+) -> NativeSoundEngine<S> {
+    NativeSoundEngine {
+        project: wwise_engine.project.Project.new(move source)
+        renderer: wwise_engine.render.RendererState.new(wwise_engine.params.GameState.default(), opts)
+        commands: []
+        rtpc_ramps: Map.new()
+        playing: Map.new()
+        global_callbacks: []
+        pending_callbacks: []
+        callback_history: []
+        callbacks_fired_total: 0u64
+        capture: .None
+        ext_pcm_cache: ext_cache_new()
+        language: "en(US)"
+        panning_rule: 0i32
+        output_volume: 1.0f32
+        initialized: true
+        music_initialized: false
+        next_playing_id: 1u32
+        frames_rendered: 0u32
+    }
+}
+
+/// Construct a `NativeSoundEngine` with no backing `AudioDataSource`.
+pub fn NativeSoundEngine.new(
+    opts: wwise_engine.render.RenderOptions
+) -> NativeSoundEngine<wwise_format.data.MemoryAudioSource> {
+    NativeSoundEngine.with_source(opts, .None)
+}
+
+/// Construct a `NativeSoundEngine` with default options (`bus_fx = true`).
+pub fn NativeSoundEngine.default() -> NativeSoundEngine<wwise_format.data.MemoryAudioSource> {
+    NativeSoundEngine.new(wwise_engine.render.RenderOptions { bus_fx: true })
+}
+
+// --- Lifecycle ---
+
+pub fn NativeSoundEngine.init<S>(mut eng: NativeSoundEngine<S>) -> i32 {
+    eng.initialized = true
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.term<S>(mut eng: NativeSoundEngine<S>) {
+    eng.capture = .None
+    eng.commands.clear()
+    eng.playing.clear()
+    eng.rtpc_ramps.clear()
+    eng.initialized = false
+}
+
+pub fn NativeSoundEngine.is_initialized<S>(eng: NativeSoundEngine<S>) -> bool {
+    eng.initialized
+}
+
+pub fn NativeSoundEngine.music_init<S>(mut eng: NativeSoundEngine<S>) -> i32 {
+    eng.music_initialized = true
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.music_term<S>(mut eng: NativeSoundEngine<S>) {
+    eng.music_initialized = false
+}
+
+pub fn NativeSoundEngine.frames_rendered<S>(eng: NativeSoundEngine<S>) -> u32 {
+    eng.frames_rendered
+}
+
+pub fn NativeSoundEngine.sample_tick<S>(eng: NativeSoundEngine<S>) -> u64 {
+    eng.frames_rendered.to_u64() * wwise_engine.FRAME
+}
+
+pub fn NativeSoundEngine.set_random_seed<S>(mut eng: NativeSoundEngine<S>, seed: u32) {
+    eng.renderer.set_random_seed(seed)
+}
+
+pub fn NativeSoundEngine.get_id_from_string<S>(_eng: NativeSoundEngine<S>, name: str) -> u32 {
+    wwise_format.fnv1_32_lower(name)
+}
+
+pub fn NativeSoundEngine.set_current_language<S>(mut eng: NativeSoundEngine<S>, lang: str) -> i32 {
+    eng.language = lang.clone()
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.current_language<S>(eng: NativeSoundEngine<S>) -> str {
+    eng.language.clone()
+}
+
+pub fn NativeSoundEngine.set_panning_rule<S>(mut eng: NativeSoundEngine<S>, rule: i32, _output_id: u64) -> i32 {
+    eng.panning_rule = rule
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.panning_rule<S>(eng: NativeSoundEngine<S>, _output_id: u64) -> i32 {
+    eng.panning_rule
+}
+
+pub fn NativeSoundEngine.set_output_volume<S>(mut eng: NativeSoundEngine<S>, _output_id: u64, volume: f32) -> i32 {
+    eng.output_volume = volume
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.output_volume<S>(eng: NativeSoundEngine<S>) -> f32 {
+    eng.output_volume
+}
+
+pub fn NativeSoundEngine.voice_count<S>(eng: NativeSoundEngine<S>) -> u64 {
+    eng.renderer.voice_count()
+}
+
+pub fn NativeSoundEngine.active_voice_count<S>(eng: NativeSoundEngine<S>) -> u64 {
+    eng.renderer.active_voice_count()
+}
+
+// --- Bank Management ---
+
+/// Load a SoundBank from raw bytes, returning its `dwSoundBankID`.
+pub fn NativeSoundEngine.load_bank_bytes<S>(
+    mut eng: NativeSoundEngine<S>,
+    move label: str,
+    move bytes: Vec<u8>
+) -> u32 fails { wwise_engine.EngineError } {
+    let bi = eng.project.load_bank_bytes(move label, move bytes)?
+    let bank_id = eng.project.banks[bi].id
+    eng.renderer.invalidate_bus_order()
+    bank_id
+}
+
+/// Load a SoundBank by name/spec via `eng.project.source`, returning its `dwSoundBankID`.
+pub fn NativeSoundEngine.load_bank_name<S: wwise_format.data.AudioDataSource>(
+    mut eng: NativeSoundEngine<S>,
+    spec: str
+) -> u32 fails { wwise_engine.EngineError } {
+    let id = eng.project.load_bank_with_id(spec)?
+    eng.renderer.invalidate_bus_order()
+    id
+}
+
+/// Unload a previously loaded SoundBank by `bank_id`.
+pub fn NativeSoundEngine.unload_bank<S>(mut eng: NativeSoundEngine<S>, bank_id: u32) -> bool {
+    let unloaded = eng.project.unload_bank(bank_id)
+    if unloaded {
+        eng.renderer.invalidate_bus_order()
+    }
+    unloaded
+}
+
+/// Force-unload all active SoundBanks (`AK::SoundEngine::ClearBanks`).
+pub fn NativeSoundEngine.clear_banks<S>(mut eng: NativeSoundEngine<S>) -> i32 {
+    eng.project.clear_banks()
+    eng.renderer.invalidate_bus_order()
+    AK_SUCCESS
+}
+
+/// Return all distinct Event ShortIDs registered across active banks.
+pub fn NativeSoundEngine.loaded_event_ids<S>(eng: NativeSoundEngine<S>) -> Vec<u32> {
+    eng.project.events()
+}
+
+// --- In-Memory Output Capture ---
+
+pub fn NativeSoundEngine.start_output_capture<S>(mut eng: NativeSoundEngine<S>) -> i32 {
+    eng.capture = .Some([])
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.stop_output_capture<S>(mut eng: NativeSoundEngine<S>) -> Option<CapturedOutput> {
+    let samples = match std.mem.replace(mut eng.capture, .None) {
+        .Some(s) => s
+        .None => return .None
+    }
+    .Some(CapturedOutput {
+        channels: eng.renderer.opts.out_channels.to_u16()
+        sample_rate: wwise_engine.RATE
+        samples
+    })
+}
+
+// --- Callback Registration, Cancellation & Draining ---
+
+/// Register a guest VA global callback (`LOC_BEGIN_RENDER` / `LOC_END_RENDER`).
+pub fn NativeSoundEngine.register_global_callback<S>(
+    mut eng: NativeSoundEngine<S>,
+    callback_va: u64,
+    location_mask: u32,
+    cookie: u64
+) -> i32 {
+    if callback_va == 0u64 || location_mask == 0u32 {
+        return AK_INVALID_PARAMETER
+    }
+    eng.global_callbacks.push(GlobalCallbackEntry { callback_va, location_mask, cookie })
+    AK_SUCCESS
+}
+
+/// Unregister `location_mask` bits for a guest VA global callback.
+pub fn NativeSoundEngine.unregister_global_callback<S>(
+    mut eng: NativeSoundEngine<S>,
+    callback_va: u64,
+    location_mask: u32
+) -> i32 {
+    let inv = std.u32.MAX ^ location_mask
+    for i in 0u64..eng.global_callbacks.len() {
+        if eng.global_callbacks[i].callback_va == callback_va {
+            eng.global_callbacks[i].location_mask &= inv
+        }
+    }
+    eng.global_callbacks.retain { e => e.location_mask != 0u32 }
+    AK_SUCCESS
+}
+
+pub fn NativeSoundEngine.cancel_event_callback<S>(mut eng: NativeSoundEngine<S>, playing_id: u32) {
+    let inv = std.u32.MAX ^ AK_CALLBACK_BITS
+    if eng.playing.index_of_opt(playing_id) is .Some(idx) {
+        let vals = eng.playing.values_view_mut()
+        vals[idx].callback_va = 0u64
+        vals[idx].flags &= inv
+    }
+    for i in 0u64..eng.commands.len() {
+        if eng.commands[i] is .PostEvent { playing_id: pid, .. } {
+            if pid == playing_id {
+                let cmd = std.mem.replace(mut eng.commands[i], .UnregisterAllGameObj)
+                if move cmd is .PostEvent {
+                    playing_id: p,
+                    event_id,
+                    game_obj_id,
+                    flags,
+                    callback_va: _,
+                    cookie,
+                    external_sources,
+                    ext_decoded
+                } {
+                    eng.commands[i] = .PostEvent {
+                        playing_id: p
+                        event_id
+                        game_obj_id
+                        flags: flags & inv
+                        callback_va: 0u64
+                        cookie
+                        external_sources
+                        ext_decoded
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn NativeSoundEngine.cancel_event_callback_cookie<S>(mut eng: NativeSoundEngine<S>, cookie: u64) {
+    let inv = std.u32.MAX ^ AK_CALLBACK_BITS
+    let vals = eng.playing.values_view_mut()
+    for tr in mut vals {
+        if tr.cookie == cookie {
+            tr.callback_va = 0u64
+            tr.flags &= inv
+        }
+    }
+    for i in 0u64..eng.commands.len() {
+        if eng.commands[i] is .PostEvent { cookie: c, .. } {
+            if c == cookie {
+                let cmd = std.mem.replace(mut eng.commands[i], .UnregisterAllGameObj)
+                if move cmd is .PostEvent {
+                    playing_id,
+                    event_id,
+                    game_obj_id,
+                    flags,
+                    callback_va: _,
+                    cookie: ck,
+                    external_sources,
+                    ext_decoded
+                } {
+                    eng.commands[i] = .PostEvent {
+                        playing_id
+                        event_id
+                        game_obj_id
+                        flags: flags & inv
+                        callback_va: 0u64
+                        cookie: ck
+                        external_sources
+                        ext_decoded
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn NativeSoundEngine.cancel_event_callback_game_object<S>(mut eng: NativeSoundEngine<S>, game_obj_id: u64) {
+    let inv = std.u32.MAX ^ AK_CALLBACK_BITS
+    let vals = eng.playing.values_view_mut()
+    for tr in mut vals {
+        if tr.game_obj_id == game_obj_id {
+            tr.callback_va = 0u64
+            tr.flags &= inv
+        }
+    }
+    for i in 0u64..eng.commands.len() {
+        if eng.commands[i] is .PostEvent { game_obj_id: obj, .. } {
+            if obj == game_obj_id {
+                let cmd = std.mem.replace(mut eng.commands[i], .UnregisterAllGameObj)
+                if move cmd is .PostEvent {
+                    playing_id,
+                    event_id,
+                    game_obj_id: gobj,
+                    flags,
+                    callback_va: _,
+                    cookie,
+                    external_sources,
+                    ext_decoded
+                } {
+                    eng.commands[i] = .PostEvent {
+                        playing_id
+                        event_id
+                        game_obj_id: gobj
+                        flags: flags & inv
+                        callback_va: 0u64
+                        cookie
+                        external_sources
+                        ext_decoded
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Drain and return all queued `CallbackEvent`s (global + event) in emission order.
+pub fn NativeSoundEngine.drain_callbacks<S>(mut eng: NativeSoundEngine<S>) -> Vec<CallbackEvent> {
+    std.mem.replace(mut eng.pending_callbacks, [])
+}
+
+/// Return the number of currently queued, undrained `CallbackEvent`s.
+pub fn NativeSoundEngine.pending_callback_count<S>(eng: NativeSoundEngine<S>) -> u64 {
+    eng.pending_callbacks.len()
+}
+
+/// Return a snapshot of the bounded recent event-callback history (oldest first).
+pub fn NativeSoundEngine.callback_history<S>(eng: NativeSoundEngine<S>) -> Vec<CallbackEvent> {
+    eng.callback_history.clone()
+}
+
+/// Total number of event callbacks emitted since engine creation (including evicted entries).
+pub fn NativeSoundEngine.callbacks_fired_total<S>(eng: NativeSoundEngine<S>) -> u64 {
+    eng.callbacks_fired_total
+}
+
+// --- External Source Predecode ---
+
+priv fn load_cached_vfs_ext<S: wwise_format.data.AudioDataSource>(
+    mut cache: ExtPcmCache,
+    ga: S,
+    vpath: str
+) -> Option<wwise_engine.render.MediaAsset> {
+    if ext_cache_get(cache, vpath) is .Some(asset) {
+        return .Some(move asset)
+    }
+    let bytes = (try wwise_format.data.AudioDataSource.read(ga, vpath)).ok()?
+    let asset = (try wwise_engine.render.load_wem_media(move bytes)).ok()?
+    ext_cache_insert(mut cache, vpath.clone(), asset.clone())
+    .Some(move asset)
+}
+
+priv fn predecode_external_sources<S: wwise_format.data.AudioDataSource>(
+    sources: [S],
+    mut cache: ExtPcmCache,
+    mut external_sources: Vec<wwise_engine.render.ExternalSourceDesc>
+) -> Vec<Option<wwise_engine.render.MediaAsset>> {
+    let out: Vec<Option<wwise_engine.render.MediaAsset>> = Vec.with_capacity(external_sources.len())
+    for i in 0u64..external_sources.len() {
+        let decoded: Option<wwise_engine.render.MediaAsset> = .None
+        if external_sources[i].bytes is .Some(b) {
+            decoded = (try wwise_engine.render.load_wem_media(b.clone())).ok()
+        } else if !sources.is_empty() {
+            if external_sources[i].path is .Some(raw_path) {
+                let norm = wwise_engine.render.normalize_external_path(raw_path)
+                if !norm.is_empty() {
+                    let cands = sources[0].external_candidates(norm)
+                    for ci in 0u64..cands.len() {
+                        if load_cached_vfs_ext(mut cache, sources[0], cands[ci]) is .Some(asset) {
+                            decoded = .Some(move asset)
+                            break
+                        }
+                    }
+                }
+            }
+            if decoded.is_none() && external_sources[i].file_id != 0u32 {
+                let vpath = sources[0].media_vpath(external_sources[i].file_id)
+                decoded = load_cached_vfs_ext(mut cache, sources[0], vpath)
+            }
+        }
+        if decoded.is_some() {
+            external_sources[i].bytes = .None
+        }
+        out.push(move decoded)
+    }
+    out
+}
+
+// --- Frame Rendering ---
+
+/// Drain queued commands, step RTPC ramps, render one 512-sample quantum frame
+/// into `frame_samples`, append to capture buffer (if active), and enqueue
+/// typed `CallbackEvent`s for retrieval via `drain_callbacks`.
+pub fn NativeSoundEngine.render_audio_into<S: wwise_format.data.AudioDataSource>(
+    mut eng: NativeSoundEngine<S>,
+    mut frame_samples: Vec<f32>
+) needs { wwise_dsp.VdspFfi } fails { wwise_engine.EngineError } {
+    frame_samples.clear()
+
+    // 1. Snapshot BeginRender / EndRender global callbacks before rendering.
+    let end_globals: Vec<CallbackEvent> = []
+    for i in 0u64..eng.global_callbacks.len() {
+        let gc = eng.global_callbacks[i]
+        if (gc.location_mask & LOC_BEGIN_RENDER) != 0u32 {
+            eng.pending_callbacks.push(CallbackEvent {
+                callback_va: gc.callback_va
+                callback_type: LOC_BEGIN_RENDER
+                cookie: gc.cookie
+                game_obj_id: wwise_engine.INVALID_GAME_OBJECT
+                playing_id: 0u32
+                event_id: 0u32
+                payload: .Global { location: LOC_BEGIN_RENDER }
+            })
+        }
+        if (gc.location_mask & LOC_END_RENDER) != 0u32 {
+            end_globals.push(CallbackEvent {
+                callback_va: gc.callback_va
+                callback_type: LOC_END_RENDER
+                cookie: gc.cookie
+                game_obj_id: wwise_engine.INVALID_GAME_OBJECT
+                playing_id: 0u32
+                event_id: 0u32
+                payload: .Global { location: LOC_END_RENDER }
+            })
+        }
+    }
+
+    // 2. Drain queued commands in FIFO order.
+    let cmds = std.mem.replace(mut eng.commands, [])
+    drain_commands(mut eng.renderer, eng.project, move cmds, mut eng.rtpc_ramps, mut eng.playing)
+
+    // 3. Step active RTPC ramps.
+    step_rtpc_ramps(mut eng.renderer, eng.project, mut eng.rtpc_ramps)
+
+    // 4. Render one quantum frame.
+    eng.renderer.render_frame(eng.project, mut frame_samples)?
+
+    // 5. Collect duration, music sync, and end-of-event callbacks.
+    let frame_events: Vec<CallbackEvent> = []
+    collect_duration_callbacks(eng.renderer, eng.project, mut eng.playing, mut frame_events)
+    collect_music_sync_callbacks(eng.renderer, eng.project, mut eng.playing, mut frame_events)
+    collect_end_of_event_callbacks(eng.renderer, eng.project, mut eng.playing, mut frame_events)
+
+    // 6. Prune finished voices now that callbacks have inspected them.
+    let _ = eng.renderer.prune_done_voices()
+
+    // 7. Record event callbacks in bounded history and append to pending queue.
+    let n_ev = frame_events.len()
+    eng.callbacks_fired_total += n_ev
+    for ev in move frame_events {
+        eng.callback_history.push(ev.clone())
+        eng.pending_callbacks.push(move ev)
+    }
+    if eng.callback_history.len() > MAX_CALLBACK_HISTORY {
+        eng.callback_history.drop_front(eng.callback_history.len() - MAX_CALLBACK_HISTORY)
+    }
+
+    // 8. Append EndRender global callbacks after event callbacks.
+    eng.pending_callbacks.append_move(move end_globals)
+
+    // 9. Append samples to in-memory capture buffer when enabled.
+    let cap_opt = std.mem.replace(mut eng.capture, .None)
+    if move cap_opt is .Some(cap) {
+        cap.append_copy(frame_samples)
+        eng.capture = .Some(move cap)
+    }
+
+    eng.frames_rendered = std.u32.wrapping_add(eng.frames_rendered, 1u32)
+}
+
+/// Render one audio frame (`FRAME` samples per channel) and return interleaved samples.
+pub fn NativeSoundEngine.render_audio<S: wwise_format.data.AudioDataSource>(
+    mut eng: NativeSoundEngine<S>,
+    _allow_sync: bool
+) -> Vec<f32> needs { wwise_dsp.VdspFfi } fails { wwise_engine.EngineError } {
+    let frame_samples: Vec<f32> = Vec.with_capacity(wwise_engine.FRAME * eng.renderer.opts.out_channels)
+    eng.render_audio_into(mut frame_samples)?
+    frame_samples
+}
+
+/// Render `count` consecutive audio frames and concatenate their interleaved samples.
+pub fn NativeSoundEngine.render_frames<S: wwise_format.data.AudioDataSource>(
+    mut eng: NativeSoundEngine<S>,
+    count: u64
+) -> Vec<f32> needs { wwise_dsp.VdspFfi } fails { wwise_engine.EngineError } {
+    let stride = wwise_engine.FRAME * eng.renderer.opts.out_channels
+    let all: Vec<f32> = Vec.with_capacity(count * stride)
+    let frame_buf: Vec<f32> = Vec.with_capacity(stride)
+    for _ in 0u64..count {
+        eng.render_audio_into(mut frame_buf)?
+        all.append_copy(frame_buf)
+    }
+    all
+}
+
+/// Mix 512-sample stereo frames (`FRAME * 2` floats per quantum) into `out`,
+/// returning the number of stereo sample frames written.
+pub fn NativeSoundEngine.mix_stereo_interleaved<S: wwise_format.data.AudioDataSource>(
+    mut eng: NativeSoundEngine<S>,
+    mut out: [f32]
+) -> u64 needs { wwise_dsp.VdspFfi } fails { wwise_engine.EngineError } {
+    let quantum = wwise_engine.FRAME * 2u64
+    let written = 0u64
+    let frame: Vec<f32> = Vec.with_capacity(quantum)
+    while written + quantum <= out.len() {
+        eng.render_audio_into(mut frame)?
+        let n = wwise_engine.min_u64(frame.len(), quantum)
+        for i in 0u64..n {
+            out[written + i] = frame[i]
+        }
+        for i in n..quantum {
+            out[written + i] = 0.0f32
+        }
+        written += quantum
+    }
+    written / 2u64
+}

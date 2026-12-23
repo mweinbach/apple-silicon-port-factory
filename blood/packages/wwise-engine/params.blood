@@ -1,0 +1,1295 @@
+/// `AkRTPC_ParameterID` constants (SoundBank generator v135+).
+namespace wwise_engine.params.rtpc_param
+
+pub const VOLUME: u32 = 0x00u32
+pub const LFE: u32 = 0x01u32
+pub const PITCH: u32 = 0x02u32
+pub const LPF: u32 = 0x03u32
+pub const HPF: u32 = 0x04u32
+pub const BUS_VOLUME: u32 = 0x05u32
+pub const INITIAL_DELAY: u32 = 0x06u32
+pub const MAKE_UP_GAIN: u32 = 0x07u32
+pub const PLAYBACK_SPEED: u32 = 0x0Du32
+pub const MUTE_RATIO: u32 = 0x0Eu32
+pub const PLAY_MECHANISM_SPECIAL_TRANSITIONS_VALUE: u32 = 0x0Fu32
+pub const MAX_NUM_INSTANCES: u32 = 0x10u32
+pub const PRIORITY: u32 = 0x11u32
+pub const POSITION_PAN_X_2D: u32 = 0x12u32
+pub const POSITION_PAN_Y_2D: u32 = 0x13u32
+pub const POSITION_PAN_X_3D: u32 = 0x14u32
+pub const POSITION_PAN_Y_3D: u32 = 0x15u32
+pub const POSITION_PAN_Z_3D: u32 = 0x16u32
+pub const POSITIONING_TYPE_BLEND: u32 = 0x17u32
+pub const POSITIONING_DIVERGENCE_CENTER_PCT: u32 = 0x18u32
+pub const CONE_ATTENUATION_ON_OFF: u32 = 0x19u32
+pub const CONE_ATTENUATION: u32 = 0x1Au32
+pub const CONE_LPF: u32 = 0x1Bu32
+pub const CONE_HPF: u32 = 0x1Cu32
+pub const BYPASS_FX0: u32 = 0x1Du32
+pub const BYPASS_FX1: u32 = 0x1Eu32
+pub const BYPASS_FX2: u32 = 0x1Fu32
+pub const BYPASS_FX3: u32 = 0x20u32
+pub const BYPASS_ALL_FX: u32 = 0x21u32
+pub const GAME_AUX_SEND_VOLUME: u32 = 0x26u32
+pub const USER_AUX_SEND_VOLUME0: u32 = 0x27u32
+pub const USER_AUX_SEND_VOLUME1: u32 = 0x28u32
+pub const USER_AUX_SEND_VOLUME2: u32 = 0x29u32
+pub const USER_AUX_SEND_VOLUME3: u32 = 0x2Au32
+pub const OUTPUT_BUS_VOLUME: u32 = 0x2Bu32
+pub const OUTPUT_BUS_HPF: u32 = 0x2Cu32
+pub const OUTPUT_BUS_LPF: u32 = 0x2Du32
+pub const POSITIONING_ENABLE_ATTENUATION: u32 = 0x2Eu32
+pub const REFLECTIONS_VOLUME: u32 = 0x2Fu32
+pub const USER_AUX_SEND_LPF0: u32 = 0x30u32
+pub const USER_AUX_SEND_LPF1: u32 = 0x31u32
+pub const USER_AUX_SEND_LPF2: u32 = 0x32u32
+pub const USER_AUX_SEND_LPF3: u32 = 0x33u32
+pub const USER_AUX_SEND_HPF0: u32 = 0x34u32
+pub const USER_AUX_SEND_HPF1: u32 = 0x35u32
+pub const USER_AUX_SEND_HPF2: u32 = 0x36u32
+pub const USER_AUX_SEND_HPF3: u32 = 0x37u32
+pub const GAME_AUX_SEND_LPF: u32 = 0x38u32
+pub const GAME_AUX_SEND_HPF: u32 = 0x39u32
+pub const POSITION_PAN_Z_2D: u32 = 0x3Au32
+
+/// `AkRtpcAccum` constants (SoundBank generator v128+).
+namespace wwise_engine.params.rtpc_accum
+
+pub const NONE: u8 = 0u8
+pub const EXCLUSIVE: u8 = 1u8
+pub const ADDITIVE: u8 = 2u8
+pub const MULTIPLY: u8 = 3u8
+pub const BOOLEAN: u8 = 4u8
+pub const MAXIMUM: u8 = 5u8
+pub const FILTER: u8 = 6u8
+
+/// Static and RTPC/State parameter resolution for a single voice and its bus chain.
+namespace wwise_engine.params
+
+priv const RAD_TO_DEG: f32 = 57.295_78f32
+
+/// Apply an RTPC or State value `y` to `dst` according to `accum` (`AkRtpcAccum`).
+///
+/// For `MULTIPLY`, when `dst_is_db` is true, a linear multiplier `y` adds
+/// `20 * log10(y)` (`fast_pow_to_db(y * y)`) in dB (clamping `y <= 0` to `-96.3`).
+pub fn accum_value(mut dst: f32, y: f32, accum: u8, dst_is_db: bool) {
+    match accum {
+        rtpc_accum.EXCLUSIVE => dst = y
+        rtpc_accum.MULTIPLY => if dst_is_db {
+            if !(y > 0.0f32) {
+                dst = -96.3f32
+            } else {
+                dst += wwise_dsp.math.fast_pow_to_db(y * y)
+            }
+        } else {
+            dst *= y
+        }
+        rtpc_accum.MAXIMUM => dst = wwise_engine.max_f32(dst, y)
+        rtpc_accum.BOOLEAN => dst = if y != 0.0f32 { 1.0f32 } else { 0.0f32 }
+        _ => dst += y
+    }
+}
+
+/// Game-side state driving the Wwise graph: switches, states, game parameters,
+/// 3D transforms, aux sends, and dynamic FX bypass overrides.
+pub struct GameState {
+    pub params: Map<u32, f32>
+    pub obj_params: Map<wwise_engine.PairU64U32, f32>
+    pub playing_id_params: Map<wwise_engine.PairU32, f32>
+    pub game_object_id: u64
+    pub active_playing_id: u32
+    pub switches: Map<u32, u32>
+    pub obj_switches: Map<wwise_engine.PairU64U32, u32>
+    pub states: Map<u32, u32>
+    pub game_aux_sends: Vec<(u32, f32)>
+    pub listener: wwise_dsp.spatial.atten.WorldTransform
+    pub listener_scaling: f32
+    pub emitter: Option<wwise_dsp.spatial.atten.WorldTransform>
+    pub emitter_scaling: f32
+    pub occlusion: f32
+    pub obstruction: f32
+    pub diffraction: f32
+    pub transmission: f32
+    pub fx_bypass_overrides: Map<u32, u8>
+    pub registered_objects: Map<u64, str>
+    pub obj_transforms: Map<u64, wwise_dsp.spatial.atten.WorldTransform>
+    pub obj_scaling: Map<u64, f32>
+    pub obj_obs_occ: Map<wwise_engine.PairU64, (f32, f32)>
+    pub obj_aux_sends: Map<u64, Vec<(u32, f32)>>
+    pub obj_output_bus_volume_db: Map<wwise_engine.PairU64, f32>
+    pub default_listeners: Vec<u64>
+    pub obj_listeners: Map<u64, Vec<u64>>
+    pub distance_probes: Map<u64, u64>
+}
+
+pub fn GameState.default() -> GameState {
+    GameState {
+        params: Map.new()
+        obj_params: Map.new()
+        playing_id_params: Map.new()
+        game_object_id: 0u64
+        active_playing_id: 0u32
+        switches: Map.new()
+        obj_switches: Map.new()
+        states: Map.new()
+        game_aux_sends: []
+        listener: wwise_dsp.spatial.atten.WorldTransform.default()
+        listener_scaling: 1.0f32
+        emitter: .None
+        emitter_scaling: 1.0f32
+        occlusion: 0.0f32
+        obstruction: 0.0f32
+        diffraction: 0.0f32
+        transmission: 0.0f32
+        fx_bypass_overrides: Map.new()
+        registered_objects: Map.new()
+        obj_transforms: Map.new()
+        obj_scaling: Map.new()
+        obj_obs_occ: Map.new()
+        obj_aux_sends: Map.new()
+        obj_output_bus_volume_db: Map.new()
+        default_listeners: []
+        obj_listeners: Map.new()
+        distance_probes: Map.new()
+    }
+}
+
+/// Synchronize active `listener`, `emitter`, `obstruction`, `occlusion`, and
+/// `game_aux_sends` from the per-object tables for `(obj_id, playing_id)`.
+pub fn GameState.sync_for_object(mut gs: GameState, obj_id: u64, playing_id: u32) {
+    gs.game_object_id = obj_id
+    gs.active_playing_id = playing_id
+    if obj_id == 0u64 || obj_id == wwise_engine.INVALID_GAME_OBJECT {
+        return
+    }
+    let listener_id: Option<u64> = .None
+    if gs.obj_listeners.get_view(obj_id) is .Some(ls) {
+        if !ls.is_empty() {
+            listener_id = .Some(ls[0])
+        }
+    }
+    if listener_id.is_none() && !gs.default_listeners.is_empty() {
+        listener_id = .Some(gs.default_listeners[0])
+    }
+    if listener_id is .Some(lid) {
+        if gs.obj_transforms.lookup(lid) is .Some(lt) {
+            gs.listener = lt
+        }
+        if gs.obj_scaling.lookup(lid) is .Some(ls) {
+            gs.listener_scaling = ls
+        }
+    }
+    if gs.obj_transforms.lookup(obj_id) is .Some(et) {
+        gs.emitter = .Some(et)
+    }
+    if gs.obj_scaling.lookup(obj_id) is .Some(es) {
+        gs.emitter_scaling = es
+    }
+    let obs_occ: Option<(f32, f32)> = .None
+    if listener_id is .Some(lid) {
+        if gs.obj_obs_occ.lookup(wwise_engine.PairU64 { a: obj_id, b: lid }) is .Some(v) {
+            obs_occ = .Some(v)
+        }
+    }
+    if obs_occ.is_none() {
+        if gs.obj_obs_occ.lookup(wwise_engine.PairU64 { a: obj_id, b: 0u64 }) is .Some(v) {
+            obs_occ = .Some(v)
+        }
+    }
+    if obs_occ is .Some(oo) {
+        gs.obstruction = oo.0
+        gs.occlusion = oo.1
+    }
+    if gs.obj_aux_sends.get_cloned(obj_id) is .Some(sends) {
+        gs.game_aux_sends = move sends
+    }
+}
+
+pub fn GameState.set_rtpc(mut gs: GameState, rtpc_id: u32, val: f32) {
+    gs.params.insert(rtpc_id, val)
+}
+
+pub fn GameState.set_rtpc_for_object(mut gs: GameState, game_obj: u64, rtpc_id: u32, val: f32) {
+    gs.obj_params.insert(wwise_engine.PairU64U32 { a: game_obj, b: rtpc_id }, val)
+}
+
+/// Look up an RTPC value for the active playing ID / game object, falling back
+/// to global `params`, built-in spatial bindings, and `project.param_default`.
+pub fn GameState.rtpc_value<S>(
+    gs: GameState,
+    project: wwise_engine.project.Project<S>,
+    rtpc_id: u32
+) -> f32 {
+    if gs.active_playing_id != 0u32 {
+        if gs.playing_id_params.lookup(wwise_engine.PairU32 { a: gs.active_playing_id, b: rtpc_id }) is .Some(v) {
+            return v
+        }
+    }
+    if gs.obj_params.lookup(wwise_engine.PairU64U32 { a: gs.game_object_id, b: rtpc_id }) is .Some(v) {
+        return v
+    }
+    if gs.params.lookup(rtpc_id) is .Some(v) {
+        return v
+    }
+    let builtin = project.rtpc_builtin(rtpc_id)
+    if builtin != 0u8 {
+        if gs.emitter is .Some(em) {
+            let ray = wwise_dsp.spatial.atten.ray_geometry(
+                gs.listener,
+                gs.listener_scaling,
+                em,
+                gs.emitter_scaling
+            )
+            match builtin {
+                1u8 => return ray.distance
+                2u8 => return std.f32.atan2(ray.pos_l[0], ray.pos_l[2]) * RAD_TO_DEG
+                3u8 => {
+                    let h = std.f32.sqrt(ray.pos_l[0] * ray.pos_l[0] + ray.pos_l[2] * ray.pos_l[2])
+                    return std.f32.atan2(ray.pos_l[1], h) * RAD_TO_DEG
+                }
+                4u8 => return ray.emitter_angle * RAD_TO_DEG
+                5u8 => return gs.obstruction * 100.0f32
+                6u8 => return gs.occlusion * 100.0f32
+                7u8 => return ray.listener_angle * RAD_TO_DEG
+                8u8 => return gs.diffraction * 100.0f32
+                9u8 => return gs.transmission * 100.0f32
+                _ => {}
+            }
+        }
+    }
+    project.param_default(rtpc_id)
+}
+
+pub fn GameState.set_state(mut gs: GameState, group_id: u32, state_id: u32) {
+    gs.states.insert(group_id, state_id)
+}
+
+pub fn GameState.set_switch(mut gs: GameState, group_id: u32, switch_id: u32) {
+    gs.switches.insert(group_id, switch_id)
+}
+
+pub fn GameState.set_switch_for_object(mut gs: GameState, game_obj: u64, group_id: u32, switch_id: u32) {
+    gs.obj_switches.insert(wwise_engine.PairU64U32 { a: game_obj, b: group_id }, switch_id)
+}
+
+pub fn GameState.switch_value(gs: GameState, group_id: u32) -> Option<u32> {
+    if gs.obj_switches.lookup(wwise_engine.PairU64U32 { a: gs.game_object_id, b: group_id }) is .Some(v) {
+        return .Some(v)
+    }
+    gs.switches.lookup(group_id)
+}
+
+pub fn GameState.set_game_aux_sends(mut gs: GameState, move sends: Vec<(u32, f32)>) {
+    gs.game_aux_sends = move sends
+}
+
+/// One bus entry in a resolved voice or aux-bus routing chain.
+pub struct BusLink {
+    pub id: u32
+    pub bus_volume_db: f32
+    pub output_bus_volume_db: f32
+    /// Active (not rendered, not bypassed) FX slots: `(slot_index, fx_id, plugin_id)`.
+    pub fx: Vec<(u8, u32, u32)>
+    pub channel_config: u32
+    pub mix_node_static: bool
+    pub center_pct: f32
+    pub panner_type: u8
+    pub pan_lr: f32
+    pub pan_fr: f32
+    pub out_lpf: f32
+    pub out_hpf: f32
+    pub ducks: Vec<wwise_format.bnk.hirc.DuckInfo>
+    pub recovery_time_ms: i32
+    pub max_duck_volume: f32
+}
+
+pub fn BusLink.default() -> BusLink {
+    BusLink {
+        id: 0u32
+        bus_volume_db: 0.0f32
+        output_bus_volume_db: 0.0f32
+        fx: []
+        channel_config: 0u32
+        mix_node_static: false
+        center_pct: 0.0f32
+        panner_type: 0u8
+        pan_lr: 0.0f32
+        pan_fr: 0.0f32
+        out_lpf: 0.0f32
+        out_hpf: 0.0f32
+        ducks: []
+        recovery_time_ms: 0i32
+        max_duck_volume: 0.0f32
+    }
+}
+
+/// Whether the bus allocates its own mixing stage (`CAkBus::IsMixingBus`).
+pub fn BusLink.mix_node(b: BusLink, bus_fx: bool) -> bool {
+    b.mix_node_static || (bus_fx && !b.fx.is_empty())
+}
+
+/// Static half of `CAkBus::IsMixingBus`. Static `BusVolume` and static
+/// `OutputBusLPF`/`OutputBusHPF` alone do not create a mixing bus; they fold
+/// into the child voice or child mixing bus connection.
+pub fn bus_is_mix_node_static(is_aux: bool, b: wwise_format.bnk.hirc.Bus) -> bool {
+    if is_aux
+        || b.override_bus_id == 0u32
+        || b.channel_config != 0u32
+        || (b.hdr_bits & 1u8) != 0u8
+        || b.mixer_fx_id != 0u32
+        || b.positioning.has_listener_relative_routing()
+        || (b.positioning.override_parent() && b.positioning.panner_type() != 0u8)
+        || (b.aux.bits & 0x02u8) != 0u8
+    {
+        return true
+    }
+    if b.aux.aux_ids is .Some(ids) {
+        if ids[0] != 0u32 || ids[1] != 0u32 || ids[2] != 0u32 || ids[3] != 0u32 {
+            return true
+        }
+    }
+    for i in 0u64..b.rtpcs.len() {
+        let pid = b.rtpcs[i].param_id
+        if pid == rtpc_param.BUS_VOLUME
+            || pid == rtpc_param.OUTPUT_BUS_VOLUME
+            || pid == rtpc_param.OUTPUT_BUS_HPF
+            || pid == rtpc_param.OUTPUT_BUS_LPF
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Instance limit enforced by a node or bus (`max_num_instance > 0`).
+@derive(Copy, Eq)
+pub struct InstanceLimit {
+    pub scope_id: u32
+    pub is_bus: bool
+    pub max_instances: u16
+    pub kill_newest: bool
+    pub use_virtual_behavior: bool
+}
+
+/// Resolved user-defined auxiliary send `(aux_bus_id, volume_db, lpf, hpf)`.
+@derive(Copy)
+pub struct UserAuxSend {
+    pub aux_bus_id: u32
+    pub volume_db: f32
+    pub lpf: f32
+    pub hpf: f32
+}
+
+/// Accumulated voice parameters resolved across the actor-mixer and bus chains.
+pub struct VoiceParams {
+    pub volume_db: f32
+    pub makeup_db: f32
+    pub output_bus_volume_db: f32
+    pub pitch_cents: f32
+    pub lpf: f32
+    pub hpf: f32
+    pub output_bus_lpf: f32
+    pub output_bus_hpf: f32
+    pub buses: Vec<BusLink>
+    pub positioning_node: u32
+    pub positioning: wwise_format.bnk.hirc.Positioning
+    pub attenuation_id: u32
+    pub spat_mix: f32
+    pub pan_lr: f32
+    pub pan_fr: f32
+    pub center_pct: f32
+    pub cone_volume: Option<f32>
+    pub cone_lpf: Option<f32>
+    pub cone_hpf: Option<f32>
+    pub user_aux_sends: Vec<UserAuxSend>
+    pub use_game_aux: bool
+    pub game_aux_volume_db: f32
+    pub game_aux_lpf: f32
+    pub game_aux_hpf: f32
+    pub priority: f32
+    pub priority_dist_offset: f32
+    pub instance_limits: Vec<InstanceLimit>
+    pub below_threshold_behavior: u8
+    pub virtual_queue_behavior: u8
+    pub node_fx: Vec<(u8, u32, u32)>
+    pub notes: Set<str>
+}
+
+pub fn VoiceParams.default() -> VoiceParams {
+    VoiceParams {
+        volume_db: 0.0f32
+        makeup_db: 0.0f32
+        output_bus_volume_db: 0.0f32
+        pitch_cents: 0.0f32
+        lpf: 0.0f32
+        hpf: 0.0f32
+        output_bus_lpf: 0.0f32
+        output_bus_hpf: 0.0f32
+        buses: []
+        positioning_node: 0u32
+        positioning: wwise_engine.empty_positioning()
+        attenuation_id: 0u32
+        spat_mix: 0.0f32
+        pan_lr: 0.0f32
+        pan_fr: 0.0f32
+        center_pct: 0.0f32
+        cone_volume: .None
+        cone_lpf: .None
+        cone_hpf: .None
+        user_aux_sends: []
+        use_game_aux: false
+        game_aux_volume_db: 0.0f32
+        game_aux_lpf: 0.0f32
+        game_aux_hpf: 0.0f32
+        priority: 0.0f32
+        priority_dist_offset: 0.0f32
+        instance_limits: []
+        below_threshold_behavior: 0u8
+        virtual_queue_behavior: 0u8
+        node_fx: []
+        notes: Set.new()
+    }
+}
+
+pub fn VoiceParams.is_3d(vp: VoiceParams) -> bool {
+    vp.positioning.has_listener_relative_routing()
+}
+
+/// Fold `BusVolume`, `OutputBusVolume`, `OutputBusLPF`, and `OutputBusHPF` of
+/// leading pass-through buses (`!b.mix_node(bus_fx)`) into the voice's direct
+/// connection to its first mixing bus.
+pub fn VoiceParams.fold_passthrough_buses(vp: VoiceParams, bus_fx: bool) -> (f32, f32, f32) {
+    let out_vol = vp.output_bus_volume_db
+    let out_lpf = vp.output_bus_lpf
+    let out_hpf = vp.output_bus_hpf
+    for i in 0u64..vp.buses.len() {
+        if vp.buses[i].mix_node(bus_fx) {
+            break
+        }
+        out_vol += vp.buses[i].bus_volume_db + vp.buses[i].output_bus_volume_db
+        out_lpf += vp.buses[i].out_lpf
+        out_hpf += vp.buses[i].out_hpf
+    }
+    (out_vol, out_lpf, out_hpf)
+}
+
+/// Effective priority of the voice (`priority + distance_ratio * priority_dist_offset` when 3D).
+pub fn VoiceParams.effective_priority<S>(
+    vp: VoiceParams,
+    project: wwise_engine.project.Project<S>,
+    gs: GameState
+) -> f32 {
+    let p = vp.priority
+    if vp.priority_dist_offset != 0.0f32 && vp.is_3d() {
+        if gs.emitter is .Some(em) {
+            let ray = wwise_dsp.spatial.atten.ray_geometry(
+                gs.listener,
+                gs.listener_scaling,
+                em,
+                gs.emitter_scaling
+            )
+            let max_d = 100.0f32
+            if project.attenuation(vp.attenuation_id) is .Some(ao) {
+                if ao.body is .Attenuation(a) {
+                    if !a.curves.is_empty() && !a.curves[0].points.is_empty() {
+                        let last_idx = a.curves[0].points.len() - 1u64
+                        max_d = a.curves[0].points[last_idx].from
+                    }
+                }
+            }
+            if max_d > 0.0f32 {
+                let ratio = wwise_dsp.clamp_f32(ray.distance / max_d, 0.0f32, 1.0f32, 0.0f32)
+                p += ratio * vp.priority_dist_offset
+            }
+        }
+    }
+    wwise_dsp.clamp_f32(p, 0.0f32, 100.0f32, 0.0f32)
+}
+
+/// Ranged property draw order per node (child -> parent).
+priv const RANGED_DRAW_ORDER: [u8; 5] = [
+    wwise_format.bnk.hirc.prop.VOLUME,
+    wwise_format.bnk.hirc.prop.MAKE_UP_GAIN,
+    wwise_format.bnk.hirc.prop.PITCH,
+    wwise_format.bnk.hirc.prop.LPF,
+    wwise_format.bnk.hirc.prop.HPF,
+]
+
+priv fn acc_prop(id: u8, v: f32, mut vp: VoiceParams) {
+    match id {
+        wwise_format.bnk.hirc.prop.VOLUME => vp.volume_db += v
+        wwise_format.bnk.hirc.prop.OUTPUT_BUS_VOLUME => vp.output_bus_volume_db += v
+        wwise_format.bnk.hirc.prop.MAKE_UP_GAIN => vp.makeup_db += v
+        wwise_format.bnk.hirc.prop.PITCH => vp.pitch_cents += v
+        wwise_format.bnk.hirc.prop.LPF => vp.lpf += v
+        wwise_format.bnk.hirc.prop.OUTPUT_BUS_LPF => vp.output_bus_lpf += v
+        wwise_format.bnk.hirc.prop.HPF => vp.hpf += v
+        wwise_format.bnk.hirc.prop.OUTPUT_BUS_HPF => vp.output_bus_hpf += v
+        wwise_format.bnk.hirc.prop.GAME_AUX_SEND_VOLUME => vp.game_aux_volume_db += v
+        0x44u8 => vp.game_aux_lpf += v
+        0x45u8 => vp.game_aux_hpf += v
+        k if k >= 0x13u8 && k <= 0x16u8 => {
+            let idx = (k - 0x13u8).to_u64()
+            if idx < vp.user_aux_sends.len() {
+                vp.user_aux_sends[idx].volume_db += v
+            }
+        }
+        k if k >= 0x3Cu8 && k <= 0x3Fu8 => {
+            let idx = (k - 0x3Cu8).to_u64()
+            if idx < vp.user_aux_sends.len() {
+                vp.user_aux_sends[idx].lpf += v
+            }
+        }
+        k if k >= 0x40u8 && k <= 0x43u8 => {
+            let idx = (k - 0x40u8).to_u64()
+            if idx < vp.user_aux_sends.len() {
+                vp.user_aux_sends[idx].hpf += v
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn is_ranged_drawn(id: u8) -> bool {
+    for i in 0u64..5u64 {
+        if RANGED_DRAW_ORDER[i] == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn add_props(
+    p: wwise_format.bnk.hirc.Props,
+    r: wwise_format.bnk.hirc.RangedProps,
+    mut rng: wwise_dsp.rng.AkRng,
+    mut vp: VoiceParams
+) {
+    for i in 0u64..p.entries.len() {
+        let entry = p.entries[i]
+        let v = std.f32.from_bits(entry.1)
+        acc_prop(entry.0, v, mut vp)
+        if v != 0.0f32 {
+            if entry.0 == wwise_format.bnk.hirc.prop.OUTPUT_BUS_LPF {
+                vp.notes.insert("output_bus_lpf")
+            } else if entry.0 == wwise_format.bnk.hirc.prop.OUTPUT_BUS_HPF {
+                vp.notes.insert("output_bus_hpf")
+            }
+        }
+    }
+    for wi in 0u64..5u64 {
+        let want = RANGED_DRAW_ORDER[wi]
+        for ri in 0u64..r.entries.len() {
+            let re = r.entries[ri]
+            if re.0 == want {
+                let lo = std.f32.from_bits(re.1)
+                let hi = std.f32.from_bits(re.2)
+                if lo != hi {
+                    let pname = wwise_format.bnk.hirc.prop.name(want)
+                    vp.notes.insert("random_$pname")
+                }
+                let v = rng.ranged_offset(lo, hi) + lo
+                acc_prop(want, v, mut vp)
+                break
+            }
+        }
+    }
+    for ri in 0u64..r.entries.len() {
+        let re = r.entries[ri]
+        if !is_ranged_drawn(re.0)
+            && re.0 != wwise_format.bnk.hirc.prop.INITIAL_DELAY
+            && (re.1 != 0u32 || re.2 != 0u32)
+        {
+            let pname = wwise_format.bnk.hirc.prop.name(re.0)
+            vp.notes.insert("random_unmodelled_$pname")
+        }
+    }
+}
+
+/// Initial delay contributed by one played node (prop `0x3B` + RTPC `6` + ranged
+/// `0x3B`), returned in 48 kHz samples rounded half away from zero.
+pub fn node_initial_delay<S>(
+    project: wwise_engine.project.Project<S>,
+    gs: GameState,
+    node: wwise_format.bnk.hirc.NodeBase,
+    mut rng: wwise_dsp.rng.AkRng,
+    mut notes: Set<str>
+) -> u64 {
+    let d = node.props.get_f32(wwise_format.bnk.hirc.prop.INITIAL_DELAY) ?? 0.0f32
+    let rt = 0.0f32
+    for i in 0u64..node.rtpcs.len() {
+        let r = node.rtpcs[i]
+        if r.rtpc_type == 0u8 && r.param_id == rtpc_param.INITIAL_DELAY {
+            let x = gs.rtpc_value(project, r.rtpc_id)
+            let y = wwise_dsp.math.eval_graph(r.points.view_of(), r.scaling, x)
+            accum_value(mut rt, y, r.accum, false)
+            notes.insert("initial_delay_rtpc")
+        }
+    }
+    d += rt
+    for ri in 0u64..node.ranged.entries.len() {
+        let re = node.ranged.entries[ri]
+        if re.0 == wwise_format.bnk.hirc.prop.INITIAL_DELAY {
+            let lo = std.f32.from_bits(re.1)
+            let hi = std.f32.from_bits(re.2)
+            if lo != hi {
+                notes.insert("random_InitialDelay")
+            }
+            let off = rng.ranged_offset(lo, hi)
+            d = d + off + lo
+            break
+        }
+    }
+    if d > 0.0f32 {
+        notes.insert("initial_delay")
+        wwise_engine.f64_to_u64_clamped(wwise_engine.RATE.to_f64() * d.to_f64() + 0.5f64)
+    } else {
+        0u64
+    }
+}
+
+priv fn active_fx<S>(
+    project: wwise_engine.project.Project<S>,
+    gs: GameState,
+    owner_id: u32,
+    fx: wwise_format.bnk.hirc.FxChain,
+    rtpcs: [wwise_format.bnk.hirc.Rtpc]
+) -> Vec<(u8, u32, u32)> {
+    let bypass = gs.fx_bypass_overrides.lookup(owner_id) ?? fx.bypass_bits
+    for i in 0u64..rtpcs.len() {
+        let r = rtpcs[i]
+        if r.rtpc_type != 0u8 {
+            continue
+        }
+        if r.param_id >= rtpc_param.BYPASS_FX0 && r.param_id <= rtpc_param.BYPASS_ALL_FX {
+            let x = gs.rtpc_value(project, r.rtpc_id)
+            let y = wwise_dsp.math.eval_graph(r.points.view_of(), r.scaling, x)
+            let bit: u8 = match r.param_id {
+                rtpc_param.BYPASS_FX0 => 1u8
+                rtpc_param.BYPASS_FX1 => 2u8
+                rtpc_param.BYPASS_FX2 => 4u8
+                rtpc_param.BYPASS_FX3 => 8u8
+                _ => 0x10u8
+            }
+            if y >= 0.5f32 {
+                bypass |= bit
+            } else {
+                bypass &= (0xFFu8 ^ bit)
+            }
+        }
+    }
+    if (bypass & 0x10u8) != 0u8 {
+        return []
+    }
+    let out: Vec<(u8, u32, u32)> = []
+    for i in 0u64..fx.slots.len() {
+        let s = fx.slots[i]
+        let slot_bypassed = if s.index < 8u8 {
+            (bypass & (1u8 << s.index)) != 0u8
+        } else {
+            false
+        }
+        if !s.is_rendered && !slot_bypassed {
+            let plugin = match project.fx(s.fx_id) {
+                .Some(o) => match o.body {
+                    .FxShareSet(f) | .FxCustom(f) => f.plugin_id
+                    _ => 0u32
+                }
+                .None => 0u32
+            }
+            out.push((s.index, s.fx_id, plugin))
+        }
+    }
+    out
+}
+
+priv fn apply_param_to_voice(
+    pid: u32,
+    y: f32,
+    accum: u8,
+    eff_accum: u8,
+    mut vp: VoiceParams,
+    record_unknown: bool
+) {
+    match pid {
+        rtpc_param.VOLUME => accum_value(mut vp.volume_db, y, eff_accum, true)
+        rtpc_param.OUTPUT_BUS_VOLUME => accum_value(mut vp.output_bus_volume_db, y, eff_accum, true)
+        rtpc_param.MAKE_UP_GAIN => accum_value(mut vp.makeup_db, y, eff_accum, true)
+        rtpc_param.PITCH => accum_value(mut vp.pitch_cents, y, accum, false)
+        rtpc_param.LPF => accum_value(mut vp.lpf, y, accum, false)
+        rtpc_param.HPF => accum_value(mut vp.hpf, y, accum, false)
+        rtpc_param.OUTPUT_BUS_LPF => accum_value(mut vp.output_bus_lpf, y, accum, false)
+        rtpc_param.OUTPUT_BUS_HPF => accum_value(mut vp.output_bus_hpf, y, accum, false)
+        rtpc_param.INITIAL_DELAY => {}
+        rtpc_param.BUS_VOLUME => accum_value(mut vp.volume_db, y, eff_accum, true)
+        rtpc_param.POSITIONING_TYPE_BLEND => accum_value(mut vp.spat_mix, y, accum, false)
+        rtpc_param.POSITIONING_DIVERGENCE_CENTER_PCT => accum_value(mut vp.center_pct, y, accum, false)
+        rtpc_param.POSITION_PAN_X_2D | rtpc_param.POSITION_PAN_X_3D => accum_value(mut vp.pan_lr, y, accum, false)
+        rtpc_param.POSITION_PAN_Y_2D | rtpc_param.POSITION_PAN_Y_3D => accum_value(mut vp.pan_fr, y, accum, false)
+        rtpc_param.PRIORITY => accum_value(mut vp.priority, y, accum, false)
+        rtpc_param.CONE_ATTENUATION => {
+            let c = vp.cone_volume ?? 0.0f32
+            accum_value(mut c, y, eff_accum, true)
+            vp.cone_volume = .Some(c)
+        }
+        rtpc_param.CONE_LPF => {
+            let c = vp.cone_lpf ?? 0.0f32
+            accum_value(mut c, y, accum, false)
+            vp.cone_lpf = .Some(c)
+        }
+        rtpc_param.CONE_HPF => {
+            let c = vp.cone_hpf ?? 0.0f32
+            accum_value(mut c, y, accum, false)
+            vp.cone_hpf = .Some(c)
+        }
+        rtpc_param.GAME_AUX_SEND_VOLUME => accum_value(mut vp.game_aux_volume_db, y, eff_accum, true)
+        rtpc_param.GAME_AUX_SEND_LPF => accum_value(mut vp.game_aux_lpf, y, accum, false)
+        rtpc_param.GAME_AUX_SEND_HPF => accum_value(mut vp.game_aux_hpf, y, accum, false)
+        k if k >= rtpc_param.USER_AUX_SEND_VOLUME0 && k <= rtpc_param.USER_AUX_SEND_VOLUME3 => {
+            let idx = (k - rtpc_param.USER_AUX_SEND_VOLUME0).to_u64()
+            if idx < vp.user_aux_sends.len() {
+                accum_value(mut vp.user_aux_sends[idx].volume_db, y, eff_accum, true)
+            }
+        }
+        k if k >= rtpc_param.USER_AUX_SEND_LPF0 && k <= rtpc_param.USER_AUX_SEND_LPF3 => {
+            let idx = (k - rtpc_param.USER_AUX_SEND_LPF0).to_u64()
+            if idx < vp.user_aux_sends.len() {
+                accum_value(mut vp.user_aux_sends[idx].lpf, y, accum, false)
+            }
+        }
+        k if k >= rtpc_param.USER_AUX_SEND_HPF0 && k <= rtpc_param.USER_AUX_SEND_HPF3 => {
+            let idx = (k - rtpc_param.USER_AUX_SEND_HPF0).to_u64()
+            if idx < vp.user_aux_sends.len() {
+                accum_value(mut vp.user_aux_sends[idx].hpf, y, accum, false)
+            }
+        }
+        k if k >= rtpc_param.BYPASS_FX0 && k <= rtpc_param.BYPASS_ALL_FX => {}
+        rtpc_param.PLAY_MECHANISM_SPECIAL_TRANSITIONS_VALUE => {}
+        p => if record_unknown {
+            let tag = wwise_engine.format_hex(p.to_u64(), 1u64)
+            let _ = vp.notes.insert("rtpc_param_$tag")
+        }
+    }
+}
+
+priv fn apply_param_to_bus_or_voice(
+    pid: u32,
+    y: f32,
+    accum: u8,
+    eff_accum: u8,
+    mut vp: VoiceParams,
+    mut bus: BusLink,
+    record_unknown: bool
+) {
+    match pid {
+        rtpc_param.OUTPUT_BUS_VOLUME => accum_value(mut bus.output_bus_volume_db, y, eff_accum, true)
+        rtpc_param.OUTPUT_BUS_LPF => accum_value(mut bus.out_lpf, y, accum, false)
+        rtpc_param.OUTPUT_BUS_HPF => accum_value(mut bus.out_hpf, y, accum, false)
+        rtpc_param.BUS_VOLUME => accum_value(mut bus.bus_volume_db, y, eff_accum, true)
+        rtpc_param.POSITIONING_DIVERGENCE_CENTER_PCT => accum_value(mut bus.center_pct, y, accum, false)
+        rtpc_param.POSITION_PAN_X_2D | rtpc_param.POSITION_PAN_X_3D => accum_value(mut bus.pan_lr, y, accum, false)
+        rtpc_param.POSITION_PAN_Y_2D | rtpc_param.POSITION_PAN_Y_3D => accum_value(mut bus.pan_fr, y, accum, false)
+        _ => apply_param_to_voice(pid, y, accum, eff_accum, mut vp, record_unknown)
+    }
+}
+
+/// Apply RTPC curves to a voice (no bus target).
+pub fn apply_rtpcs<S>(
+    project: wwise_engine.project.Project<S>,
+    gs: GameState,
+    rtpcs: [wwise_format.bnk.hirc.Rtpc],
+    mut vp: VoiceParams
+) {
+    for i in 0u64..rtpcs.len() {
+        let r = rtpcs[i]
+        if r.rtpc_type != 0u8 {
+            vp.notes.insert(if r.rtpc_type == 2u8 { "modulator_rtpc" } else { "midi_rtpc" })
+            continue
+        }
+        let builtin = project.rtpc_builtin(r.rtpc_id)
+        if builtin != 0u8 && gs.emitter.is_none() {
+            vp.notes.insert("builtin_rtpc_$builtin")
+        }
+        let x = gs.rtpc_value(project, r.rtpc_id)
+        let y = wwise_dsp.math.eval_graph(r.points.view_of(), r.scaling, x)
+        let eff_accum = if (r.scaling == 4u8 || r.scaling == 3u8) && r.accum == rtpc_accum.ADDITIVE {
+            rtpc_accum.MULTIPLY
+        } else {
+            r.accum
+        }
+        apply_param_to_voice(r.param_id, y, r.accum, eff_accum, mut vp, true)
+    }
+}
+
+/// Apply RTPC curves to a bus link and its owning voice accumulator.
+pub fn apply_rtpcs_bus<S>(
+    project: wwise_engine.project.Project<S>,
+    gs: GameState,
+    rtpcs: [wwise_format.bnk.hirc.Rtpc],
+    mut vp: VoiceParams,
+    mut bus: BusLink
+) {
+    for i in 0u64..rtpcs.len() {
+        let r = rtpcs[i]
+        if r.rtpc_type != 0u8 {
+            vp.notes.insert(if r.rtpc_type == 2u8 { "modulator_rtpc" } else { "midi_rtpc" })
+            continue
+        }
+        let builtin = project.rtpc_builtin(r.rtpc_id)
+        if builtin != 0u8 && gs.emitter.is_none() {
+            vp.notes.insert("builtin_rtpc_$builtin")
+        }
+        let x = gs.rtpc_value(project, r.rtpc_id)
+        let y = wwise_dsp.math.eval_graph(r.points.view_of(), r.scaling, x)
+        let eff_accum = if (r.scaling == 4u8 || r.scaling == 3u8) && r.accum == rtpc_accum.ADDITIVE {
+            rtpc_accum.MULTIPLY
+        } else {
+            r.accum
+        }
+        apply_param_to_bus_or_voice(r.param_id, y, r.accum, eff_accum, mut vp, mut bus, true)
+    }
+}
+
+priv fn state_prop_info(chunk: wwise_format.bnk.hirc.StateChunk, pid: u32) -> (u8, bool) {
+    for i in 0u64..chunk.props.len() {
+        let sp = chunk.props[i]
+        if sp.property_id == pid {
+            return (sp.accum, sp.in_db != 0u8)
+        }
+    }
+    (rtpc_accum.ADDITIVE, true)
+}
+
+priv fn state_is_volume_pid(pid: u32) -> bool {
+    pid == rtpc_param.VOLUME
+        || pid == rtpc_param.BUS_VOLUME
+        || pid == rtpc_param.OUTPUT_BUS_VOLUME
+        || pid == rtpc_param.MAKE_UP_GAIN
+}
+
+priv fn find_state_obj_id(grp: wwise_format.bnk.hirc.StateGroupChunk, active_state_id: u32) -> Option<u32> {
+    for i in 0u64..grp.states.len() {
+        let pair = grp.states[i]
+        if pair.0 == active_state_id {
+            return .Some(pair.1)
+        }
+    }
+    .None
+}
+
+/// Apply `StateChunk` overrides to a voice.
+pub fn apply_states<S>(
+    project: wwise_engine.project.Project<S>,
+    gs: GameState,
+    chunk: wwise_format.bnk.hirc.StateChunk,
+    mut vp: VoiceParams
+) {
+    for gi in 0u64..chunk.groups.len() {
+        let grp = chunk.groups[gi]
+        let .Some(active_state_id) = gs.states.lookup(grp.group_id) else { continue }
+        let .Some(state_obj_id) = find_state_obj_id(grp, active_state_id) else { continue }
+        let .Some(so) = project.state(state_obj_id) else { continue }
+        let .State(st) = so.body else { continue }
+        for pi in 0u64..st.props.len() {
+            let pair = st.props[pi]
+            let pid = pair.0.to_u32()
+            let val = pair.1
+            let (accum, in_db) = state_prop_info(chunk, pid)
+            let eff_accum = if !in_db && accum == rtpc_accum.ADDITIVE && state_is_volume_pid(pid) {
+                rtpc_accum.MULTIPLY
+            } else {
+                accum
+            }
+            apply_param_to_voice(pid, val, accum, eff_accum, mut vp, false)
+        }
+    }
+}
+
+/// Apply `StateChunk` overrides to a bus link and its owning voice accumulator.
+pub fn apply_states_bus<S>(
+    project: wwise_engine.project.Project<S>,
+    gs: GameState,
+    chunk: wwise_format.bnk.hirc.StateChunk,
+    mut vp: VoiceParams,
+    mut bus: BusLink
+) {
+    for gi in 0u64..chunk.groups.len() {
+        let grp = chunk.groups[gi]
+        let .Some(active_state_id) = gs.states.lookup(grp.group_id) else { continue }
+        let .Some(state_obj_id) = find_state_obj_id(grp, active_state_id) else { continue }
+        let .Some(so) = project.state(state_obj_id) else { continue }
+        let .State(st) = so.body else { continue }
+        for pi in 0u64..st.props.len() {
+            let pair = st.props[pi]
+            let pid = pair.0.to_u32()
+            let val = pair.1
+            let (accum, in_db) = state_prop_info(chunk, pid)
+            let eff_accum = if !in_db && accum == rtpc_accum.ADDITIVE && state_is_volume_pid(pid) {
+                rtpc_accum.MULTIPLY
+            } else {
+                accum
+            }
+            apply_param_to_bus_or_voice(pid, val, accum, eff_accum, mut vp, mut bus, false)
+        }
+    }
+}
+
+/// Resolve a bus chain (`[start_bus, parent, ..., master]`) for an `AuxBus` or `Bus`.
+pub fn resolve_bus_chain<S>(
+    project: wwise_engine.project.Project<S>,
+    gs: GameState,
+    start_bus_id: u32
+) -> Vec<BusLink> fails { wwise_engine.EngineError } {
+    let chain: Vec<BusLink> = []
+    let dummy_vp = VoiceParams.default()
+    let bus_id = start_bus_id
+    let depth = 0u64
+    while bus_id != 0u32 {
+        depth += 1u64
+        if depth > 32u64 {
+            fail .NestingTooDeep { kind: "bus_chain", limit: 32u64 }
+        }
+        let .Some(o) = project.bus(bus_id) else {
+            fail .NotFound { kind: "bus", id: bus_id }
+        }
+        let is_aux = o.body is .AuxBus(_)
+        let b = match o.body {
+            .Bus(bus) | .AuxBus(bus) => bus
+            _ => fail .InvalidNodeType { id: bus_id, expected: "Bus", actual: o.hirc_type }
+        }
+        let link = BusLink {
+            id: bus_id
+            bus_volume_db: 0.0f32
+            output_bus_volume_db: 0.0f32
+            fx: []
+            channel_config: b.channel_config
+            mix_node_static: false
+            center_pct: b.props.get_f32(wwise_format.bnk.hirc.prop.CENTER_PCT) ?? 0.0f32
+            panner_type: b.positioning.panner_type()
+            pan_lr: b.props.get_f32(wwise_format.bnk.hirc.prop.PAN_LR) ?? 0.0f32
+            pan_fr: b.props.get_f32(wwise_format.bnk.hirc.prop.PAN_FR) ?? 0.0f32
+            out_lpf: 0.0f32
+            out_hpf: 0.0f32
+            ducks: b.ducks.clone()
+            recovery_time_ms: b.recovery_time_ms
+            max_duck_volume: b.max_duck_volume
+        }
+        for i in 0u64..b.props.entries.len() {
+            let entry = b.props.entries[i]
+            let fv = std.f32.from_bits(entry.1)
+            match entry.0 {
+                wwise_format.bnk.hirc.prop.BUS_VOLUME | wwise_format.bnk.hirc.prop.VOLUME => link.bus_volume_db += fv
+                wwise_format.bnk.hirc.prop.OUTPUT_BUS_VOLUME => link.output_bus_volume_db += fv
+                wwise_format.bnk.hirc.prop.OUTPUT_BUS_LPF | wwise_format.bnk.hirc.prop.LPF => link.out_lpf += fv
+                wwise_format.bnk.hirc.prop.OUTPUT_BUS_HPF | wwise_format.bnk.hirc.prop.HPF => link.out_hpf += fv
+                _ => {}
+            }
+        }
+        apply_rtpcs_bus(project, gs, b.rtpcs.view_of(), mut dummy_vp, mut link)
+        apply_states_bus(project, gs, b.states, mut dummy_vp, mut link)
+        link.fx = active_fx(project, gs, bus_id, b.fx, b.rtpcs.view_of())
+        link.mix_node_static = bus_is_mix_node_static(is_aux, b)
+        let next_bus = b.override_bus_id
+        chain.push(move link)
+        bus_id = next_bus
+    }
+    chain
+}
+
+priv fn apply_positioning_from_node(node_id: u32, n: wwise_format.bnk.hirc.NodeBase, mut vp: VoiceParams) {
+    vp.positioning = n.positioning.clone()
+    vp.positioning_node = node_id
+    vp.pan_lr = n.props.get_f32(wwise_format.bnk.hirc.prop.PAN_LR) ?? 0.0f32
+    vp.pan_fr = n.props.get_f32(wwise_format.bnk.hirc.prop.PAN_FR) ?? 0.0f32
+    vp.center_pct = n.props.get_f32(wwise_format.bnk.hirc.prop.CENTER_PCT) ?? 0.0f32
+    vp.attenuation_id = n.props.get_raw(wwise_format.bnk.hirc.prop.ATTENUATION_ID) ?? 0u32
+    vp.spat_mix = n.props.get_f32(wwise_format.bnk.hirc.prop.POSITIONING_TYPE_BLEND) ?? 100.0f32
+}
+
+/// Resolve the full parameters of a voice playing `sound_id`.
+pub fn resolve<S>(
+    project: wwise_engine.project.Project<S>,
+    gs: GameState,
+    sound_id: u32,
+    mut rng: wwise_dsp.rng.AkRng
+) -> VoiceParams fails { wwise_engine.EngineError } {
+    let vp = VoiceParams.default()
+    vp.spat_mix = 100.0f32
+    vp.priority = 50.0f32
+    vp.user_aux_sends = [
+        UserAuxSend { aux_bus_id: 0u32, volume_db: 0.0f32, lpf: 0.0f32, hpf: 0.0f32 },
+        UserAuxSend { aux_bus_id: 0u32, volume_db: 0.0f32, lpf: 0.0f32, hpf: 0.0f32 },
+        UserAuxSend { aux_bus_id: 0u32, volume_db: 0.0f32, lpf: 0.0f32, hpf: 0.0f32 },
+        UserAuxSend { aux_bus_id: 0u32, volume_db: 0.0f32, lpf: 0.0f32, hpf: 0.0f32 },
+    ]
+    let node_id = sound_id
+    let prev_child_id = 0u32
+    let output_bus = 0u32
+    let have_pos = false
+    let have_fx = false
+    let have_prio = false
+    let have_user_aux = false
+    let have_game_aux = false
+    let have_vvoice_opts = false
+    let stop_max_inst = false
+    let depth = 0u64
+    let last_id = 0u32
+
+    while node_id != 0u32 {
+        depth += 1u64
+        if depth > 64u64 {
+            fail .NestingTooDeep { kind: "actor_mixer", limit: 64u64 }
+        }
+        let .Some(o) = project.node(node_id) else {
+            fail .NotFound { kind: "node", id: node_id }
+        }
+        let .Some(n) = o.node_base() else {
+            fail .InvalidNodeType { id: node_id, expected: "ParameterNode", actual: o.hirc_type }
+        }
+        if !have_user_aux && ((n.aux.bits & 0x04u8) != 0u8 || n.aux.aux_ids.is_some() || n.direct_parent_id == 0u32) {
+            if (n.aux.bits & 0x04u8) != 0u8 || n.direct_parent_id == 0u32 {
+                have_user_aux = true
+            }
+            if n.aux.aux_ids is .Some(ids) {
+                for i in 0u64..4u64 {
+                    if vp.user_aux_sends[i].aux_bus_id == 0u32 {
+                        vp.user_aux_sends[i].aux_bus_id = ids[i]
+                    }
+                }
+            }
+        }
+        if !have_game_aux && ((n.aux.bits & 0x10u8) != 0u8 || n.direct_parent_id == 0u32) {
+            have_game_aux = true
+            vp.use_game_aux = (n.aux.bits & 0x20u8) != 0u8
+        }
+        if !have_vvoice_opts && ((n.adv.bits & 0x10u8) != 0u8 || n.direct_parent_id == 0u32) {
+            have_vvoice_opts = true
+            vp.below_threshold_behavior = n.adv.below_threshold_behavior
+            vp.virtual_queue_behavior = n.adv.virtual_queue_behavior
+        }
+        if !stop_max_inst {
+            let max_inst = n.adv.max_num_instance.to_f32()
+            for i in 0u64..n.rtpcs.len() {
+                let r = n.rtpcs[i]
+                if r.rtpc_type == 0u8 && r.param_id == rtpc_param.MAX_NUM_INSTANCES {
+                    let x = gs.rtpc_value(project, r.rtpc_id)
+                    let y = wwise_dsp.math.eval_graph(r.points.view_of(), r.scaling, x)
+                    accum_value(mut max_inst, y, r.accum, false)
+                }
+            }
+            let max_u16 = wwise_engine.f32_to_u16_clamped(std.f32.round(max_inst))
+            if max_u16 > 0u16 {
+                vp.instance_limits.push(InstanceLimit {
+                    scope_id: node_id
+                    is_bus: false
+                    max_instances: max_u16
+                    kill_newest: (n.adv.bits & 0x01u8) != 0u8
+                    use_virtual_behavior: (n.adv.bits & 0x02u8) != 0u8
+                })
+            }
+            if (n.adv.bits & 0x08u8) != 0u8 {
+                stop_max_inst = true
+            }
+        }
+        add_props(n.props, n.ranged, mut rng, mut vp)
+        apply_rtpcs(project, gs, n.rtpcs.view_of(), mut vp)
+        apply_states(project, gs, n.states, mut vp)
+        if o.body is .LayerCntr(lc) {
+            for li in 0u64..lc.layers.len() {
+                let layer = lc.layers[li]
+                let matches_child = layer.assocs.is_empty()
+                if !matches_child {
+                    for ai in 0u64..layer.assocs.len() {
+                        if layer.assocs[ai].0 == prev_child_id {
+                            matches_child = true
+                            break
+                        }
+                    }
+                }
+                if !matches_child {
+                    continue
+                }
+                if layer.crossfade_rtpc_id != 0u32 {
+                    let x = gs.rtpc_value(project, layer.crossfade_rtpc_id)
+                    for ai in 0u64..layer.assocs.len() {
+                        let assoc = layer.assocs[ai]
+                        if assoc.0 == prev_child_id && !assoc.1.is_empty() {
+                            let y = wwise_dsp.math.eval_graph(assoc.1.view_of(), 2u8, x)
+                            vp.volume_db += y
+                        }
+                    }
+                }
+                apply_rtpcs(project, gs, layer.rtpcs.view_of(), mut vp)
+            }
+        }
+        if output_bus == 0u32 && n.override_bus_id != 0u32 {
+            output_bus = n.override_bus_id
+        }
+        if !have_prio && ((n.priority_bits & 1u8) != 0u8 || n.direct_parent_id == 0u32) {
+            have_prio = true
+            if n.props.get_f32(wwise_format.bnk.hirc.prop.PRIORITY) is .Some(pv) {
+                vp.priority = pv
+            }
+            if (n.priority_bits & 2u8) != 0u8 {
+                vp.priority_dist_offset = n.props.get_f32(wwise_format.bnk.hirc.prop.PRIORITY_DISTANCE_OFFSET) ?? 0.0f32
+            }
+        }
+        if !have_pos && n.positioning.override_parent() {
+            have_pos = true
+            apply_positioning_from_node(node_id, n, mut vp)
+        }
+        if !have_fx && (n.fx.override_parent || n.direct_parent_id == 0u32) {
+            have_fx = true
+            vp.node_fx = active_fx(project, gs, node_id, n.fx, n.rtpcs.view_of())
+        }
+        if n.aux.aux_ids is .Some(ids) {
+            if ids[0] != 0u32 || ids[1] != 0u32 || ids[2] != 0u32 || ids[3] != 0u32 {
+                vp.notes.insert("user_aux_send")
+            }
+        }
+        last_id = node_id
+        prev_child_id = node_id
+        node_id = n.direct_parent_id
+    }
+
+    if last_id != 0u32 && (!have_pos || !have_fx) {
+        if project.node(last_id) is .Some(lo) {
+            if lo.node_base() is .Some(ln) {
+                if !have_pos {
+                    apply_positioning_from_node(last_id, ln, mut vp)
+                }
+                if !have_fx {
+                    vp.node_fx = active_fx(project, gs, last_id, ln.fx, ln.rtpcs.view_of())
+                }
+            }
+        }
+    }
+
+    if vp.attenuation_id != 0u32 {
+        if project.attenuation(vp.attenuation_id) is .Some(ao) {
+            if ao.body is .Attenuation(a) {
+                if a.cone is .Some(c) {
+                    if vp.cone_volume.is_none() { vp.cone_volume = .Some(c.outside_volume) }
+                    if vp.cone_lpf.is_none() { vp.cone_lpf = .Some(c.lo_pass) }
+                    if vp.cone_hpf.is_none() { vp.cone_hpf = .Some(c.hi_pass) }
+                }
+                apply_rtpcs(project, gs, a.rtpcs.view_of(), mut vp)
+            }
+        }
+    }
+
+    if vp.positioning.panner_type() != 0u8 && (vp.pan_lr != 0.0f32 || vp.pan_fr != 0.0f32) {
+        vp.notes.insert("pan")
+    }
+    if vp.is_3d() {
+        vp.notes.insert("3d")
+    }
+    if !vp.node_fx.is_empty() {
+        vp.notes.insert("node_fx")
+    }
+    if output_bus == 0u32 {
+        fail .NoOutputBus { sound_id }
+    }
+
+    // Walk bus chain from output_bus to master.
+    let bus_id = output_bus
+    let stop_bus_max_inst = false
+    let bdepth = 0u64
+    let empty_ranged = wwise_format.bnk.hirc.RangedProps.empty()
+    while bus_id != 0u32 {
+        bdepth += 1u64
+        if bdepth > 32u64 {
+            fail .NestingTooDeep { kind: "bus_chain", limit: 32u64 }
+        }
+        let .Some(o) = project.bus(bus_id) else {
+            fail .NotFound { kind: "bus", id: bus_id }
+        }
+        let is_aux = o.body is .AuxBus(_)
+        let b = match o.body {
+            .Bus(bus) | .AuxBus(bus) => bus
+            _ => fail .InvalidNodeType { id: bus_id, expected: "Bus", actual: o.hirc_type }
+        }
+        if !stop_bus_max_inst {
+            let max_inst = b.max_num_instance.to_f32()
+            for i in 0u64..b.rtpcs.len() {
+                let r = b.rtpcs[i]
+                if r.rtpc_type == 0u8 && r.param_id == rtpc_param.MAX_NUM_INSTANCES {
+                    let x = gs.rtpc_value(project, r.rtpc_id)
+                    let y = wwise_dsp.math.eval_graph(r.points.view_of(), r.scaling, x)
+                    accum_value(mut max_inst, y, r.accum, false)
+                }
+            }
+            let max_u16 = wwise_engine.f32_to_u16_clamped(std.f32.round(max_inst))
+            if max_u16 > 0u16 {
+                vp.instance_limits.push(InstanceLimit {
+                    scope_id: bus_id
+                    is_bus: true
+                    max_instances: max_u16
+                    kill_newest: (b.bits & 0x01u8) != 0u8
+                    use_virtual_behavior: (b.bits & 0x02u8) != 0u8
+                })
+            }
+            if (b.bits & 0x04u8) != 0u8 {
+                stop_bus_max_inst = true
+            }
+        }
+        let link = BusLink {
+            id: bus_id
+            bus_volume_db: 0.0f32
+            output_bus_volume_db: 0.0f32
+            fx: []
+            channel_config: b.channel_config
+            mix_node_static: false
+            center_pct: b.props.get_f32(wwise_format.bnk.hirc.prop.CENTER_PCT) ?? 0.0f32
+            panner_type: b.positioning.panner_type()
+            pan_lr: b.props.get_f32(wwise_format.bnk.hirc.prop.PAN_LR) ?? 0.0f32
+            pan_fr: b.props.get_f32(wwise_format.bnk.hirc.prop.PAN_FR) ?? 0.0f32
+            out_lpf: 0.0f32
+            out_hpf: 0.0f32
+            ducks: b.ducks.clone()
+            recovery_time_ms: b.recovery_time_ms
+            max_duck_volume: b.max_duck_volume
+        }
+        let voice_props = wwise_format.bnk.hirc.Props.empty()
+        for i in 0u64..b.props.entries.len() {
+            let entry = b.props.entries[i]
+            match entry.0 {
+                wwise_format.bnk.hirc.prop.BUS_VOLUME => link.bus_volume_db += std.f32.from_bits(entry.1)
+                wwise_format.bnk.hirc.prop.OUTPUT_BUS_VOLUME => link.output_bus_volume_db += std.f32.from_bits(entry.1)
+                wwise_format.bnk.hirc.prop.CENTER_PCT
+                | wwise_format.bnk.hirc.prop.PAN_LR
+                | wwise_format.bnk.hirc.prop.PAN_FR
+                | wwise_format.bnk.hirc.prop.PAN_UD => {}
+                wwise_format.bnk.hirc.prop.OUTPUT_BUS_LPF => link.out_lpf += std.f32.from_bits(entry.1)
+                wwise_format.bnk.hirc.prop.OUTPUT_BUS_HPF => link.out_hpf += std.f32.from_bits(entry.1)
+                _ => voice_props.entries.push(entry)
+            }
+        }
+        add_props(voice_props, empty_ranged, mut rng, mut vp)
+        apply_rtpcs_bus(project, gs, b.rtpcs.view_of(), mut vp, mut link)
+        apply_states_bus(project, gs, b.states, mut vp, mut link)
+        link.fx = active_fx(project, gs, bus_id, b.fx, b.rtpcs.view_of())
+        link.mix_node_static = bus_is_mix_node_static(is_aux, b)
+        if (b.hdr_bits & 1u8) != 0u8 {
+            vp.notes.insert("hdr_bus")
+        }
+        if !b.ducks.is_empty() {
+            vp.notes.insert("ducking_bus")
+        }
+        if b.mixer_fx_id != 0u32 {
+            vp.notes.insert("bus_mixer_plugin")
+        }
+        let next_bus = b.override_bus_id
+        vp.buses.push(move link)
+        bus_id = next_bus
+    }
+
+    vp.user_aux_sends.retain { s => s.aux_bus_id != 0u32 }
+    if vp.lpf > 0.0f32 {
+        vp.notes.insert("lpf")
+    }
+    if vp.hpf > 0.0f32 {
+        vp.notes.insert("hpf")
+    }
+    vp
+}

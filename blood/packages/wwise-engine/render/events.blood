@@ -1,0 +1,795 @@
+/// Event posting, action execution, and actor-mixer container expansion
+/// (`RanSeqCntr`, `SwitchCntr`, `LayerCntr`).
+namespace wwise_engine.render
+
+priv fn insert_pending_sorted(mut pending: Vec<Pending>, move item: Pending) {
+    // Store descending by `at`; for equal `at`, earlier-inserted items stay
+    // closer to the tail so `pop()` drains in FIFO order in O(1).
+    let at = item.at
+    let pos = pending.len()
+    while pos > 0u64 && pending[pos - 1u64].at <= at {
+        pos -= 1u64
+    }
+    if pos == pending.len() {
+        pending.push(move item)
+    } else {
+        let _ok = (try pending.insert(pos, move item)).is_ok()
+    }
+}
+
+/// Post an event at absolute sample `at` (actions run in bank order).
+pub fn RendererState.post_event<S>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    event_id: u32,
+    at: u64
+) fails { wwise_engine.EngineError } {
+    let pid = r.cur_playing_id
+    let obj = r.gs.game_object_id
+    let ext = r.cur_ext_sources.clone()
+    r.post_event_ex(project, event_id, at, pid, obj, move ext)?
+}
+
+/// Post an event with explicit `playing_id`, `game_object_id`, and `ext_sources`.
+pub fn RendererState.post_event_ex<S>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    event_id: u32,
+    at: u64,
+    playing_id: u32,
+    game_object_id: u64,
+    move ext_sources: Vec<ExternalSourceDesc>
+) fails { wwise_engine.EngineError } {
+    r.post_event_with_decoded(project, event_id, at, playing_id, game_object_id, move ext_sources, [])?
+}
+
+/// Post an event with predecoded external source media assets.
+pub fn RendererState.post_event_with_decoded<S>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    event_id: u32,
+    at: u64,
+    playing_id: u32,
+    game_object_id: u64,
+    move ext_sources: Vec<ExternalSourceDesc>,
+    move ext_decoded: Vec<Option<MediaAsset>>
+) fails { wwise_engine.EngineError } {
+    let .Some(o) = project.event(event_id) else {
+        fail .NotFound { kind: "event", id: event_id }
+    }
+    let .Event(ev) = o.body else {
+        fail .InvalidNodeType { id: event_id, expected: "Event", actual: o.hirc_type }
+    }
+    for i in 0u64..ev.actions.len() {
+        let a = ev.actions[i]
+        let .Some(ao) = project.action(a) else {
+            add_note(mut r, "missing_action_$a")
+            r.missing_action_count += 1u64
+            continue
+        }
+        let .Action(act) = ao.body else { continue }
+        let delay_ms = (act.props.get_raw(wwise_format.bnk.hirc.prop.DELAY_TIME) ?? 0u32).to_i32()
+        for ri in 0u64..act.ranged.entries.len() {
+            let re = act.ranged.entries[ri]
+            if re.0 == wwise_format.bnk.hirc.prop.DELAY_TIME && (re.1 != 0u32 || re.2 != 0u32) {
+                add_note(mut r, "random_action_delay")
+                break
+            }
+        }
+        let delay_f = if delay_ms > 0i32 { delay_ms.to_f32() } else { 0.0f32 }
+        let fire_at = std.u64.saturating_add(at, ms_to_samples(delay_f))
+        insert_pending_sorted(
+            mut r.pending,
+            Pending {
+                at: fire_at
+                action: a
+                playing_id
+                event_id
+                game_object_id
+                ext_sources: ext_sources.clone()
+                ext_decoded: ext_decoded.clone()
+            }
+        )
+    }
+}
+
+priv fn run_action<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    move p: Pending
+) fails { wwise_engine.EngineError } {
+    let at = p.at
+    let action_id = p.action
+    let playing_id = p.playing_id
+    let event_id = p.event_id
+    let game_object_id = p.game_object_id
+    let prev_pid = r.cur_playing_id
+    let prev_ev = r.cur_event_id
+    let prev_obj = r.cur_game_obj
+    let prev_ext = std.mem.replace(mut r.cur_ext_sources, move p.ext_sources)
+    let prev_dec = std.mem.replace(mut r.cur_ext_decoded, move p.ext_decoded)
+    r.cur_playing_id = playing_id
+    r.cur_event_id = event_id
+    r.cur_game_obj = game_object_id
+    r.gs.sync_for_object(game_object_id, playing_id)
+
+    let res = try run_action_inner(mut r, project, at, action_id, game_object_id)
+
+    r.cur_playing_id = prev_pid
+    r.cur_event_id = prev_ev
+    r.cur_game_obj = prev_obj
+    r.cur_ext_sources = move prev_ext
+    r.cur_ext_decoded = move prev_dec
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail move e
+    }
+}
+
+priv fn run_action_inner<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    at: u64,
+    action_id: u32,
+    game_object_id: u64
+) fails { wwise_engine.EngineError } {
+    // A pending delayed action's SoundBank may have been unloaded before it fired;
+    // skip it cleanly and record a diagnostic counter + note instead of trapping.
+    let .Some(o) = project.action(action_id) else {
+        add_note(mut r, "missing_action_$action_id")
+        r.missing_action_count += 1u64
+        return
+    }
+    let .Action(act) = o.body else { return }
+    let fade_ms = (act.props.get_raw(wwise_format.bnk.hirc.prop.TRANSITION_TIME) ?? 0u32).to_i32().to_f32()
+    let bus_tag = if act.target_is_bus { " (bus)" } else { "" }
+    let type_hex = wwise_engine.format_hex(act.action_type.to_u64(), 4u64)
+    r.log.push("t=$at action $action_id ${act.kind} ($type_hex) target ${act.target_id}$bus_tag")
+    match act.kind {
+        .Play => if act.params is .Play { fade_curve, .. } {
+            if act.props.get_raw(wwise_format.bnk.hirc.prop.PROBABILITY).is_some() {
+                add_note(mut r, "play_probability")
+            }
+            let fade: Option<Fade> = if fade_ms > 0.0f32 {
+                .Some(Fade {
+                    start: at
+                    len: ms_to_samples(fade_ms)
+                    curve: fade_curve.to_u32()
+                })
+            } else {
+                .None
+            }
+            let _ = play_node(mut r, project, act.target_id, at, fade, 0u64)?
+        }
+        .Stop | .Pause | .Resume => if act.params is .Active { fade_curve, specific: _, exceptions } {
+            let scope = act.action_type & 0xFFu16
+            let all = (scope & 0x0Cu16) != 0u16
+            let scope_obj = (scope & 0x02u16) != 0u16
+                && game_object_id != 0u64
+                && game_object_id != wwise_engine.INVALID_GAME_OBJECT
+            let exc: Vec<u32> = []
+            if (scope & 0x08u16) != 0u16 {
+                for ei in 0u64..exceptions.len() {
+                    exc.push(exceptions[ei].0)
+                }
+            }
+            let target = act.target_id
+            let target_is_bus = act.target_is_bus
+            let len = ms_to_samples(fade_ms)
+            let curve = fade_curve.to_u32()
+            for vi in 0u64..r.voices.len() {
+                if r.voices[vi].state == .Done {
+                    continue
+                }
+                if scope_obj && r.voices[vi].game_object_id != 0u64 && r.voices[vi].game_object_id != game_object_id {
+                    continue
+                }
+                let hit = false
+                if all {
+                    hit = true
+                    for ei in 0u64..exc.len() {
+                        if vec_u32_contains(r.voices[vi].chain.view_of(), exc[ei]) {
+                            hit = false
+                            break
+                        }
+                    }
+                } else if target_is_bus {
+                    for bi in 0u64..r.voices[vi].params.buses.len() {
+                        if r.voices[vi].params.buses[bi].id == target {
+                            hit = true
+                            break
+                        }
+                    }
+                } else {
+                    hit = vec_u32_contains(r.voices[vi].chain.view_of(), target)
+                }
+                if !hit {
+                    continue
+                }
+                match act.kind {
+                    .Stop => stop_voice(mut r.voices[vi], at, len, curve)
+                    .Pause => if r.voices[vi].state == .Playing {
+                        pause_voice(mut r.voices[vi], at, len, curve)
+                    } else if r.voices[vi].state == .Scheduled {
+                        r.notes.insert("pause_scheduled_voice")
+                    }
+                    _ => resume_voice(mut r.voices[vi], at, len, curve)
+                }
+            }
+        }
+        .Seek => if act.params is .Seek { relative_to_duration, value, snap_to_marker: _, exceptions: _ } {
+            add_note(mut r, "seek")
+            if value.1 != value.2 {
+                add_note(mut r, "random_seek")
+            }
+            let v_seek = value.0 + r.rng.ranged_offset(value.1, value.2) + value.1
+            let target = act.target_id
+            for vi in 0u64..r.voices.len() {
+                if r.voices[vi].state == .Done || !vec_u32_contains(r.voices[vi].chain.view_of(), target) {
+                    continue
+                }
+                let n = r.voices[vi].meta.frames.to_f64()
+                let pos_f = if relative_to_duration {
+                    wwise_engine.clamp_f64(v_seek.to_f64(), 0.0f64, 1.0f64, 0.0f64) * n
+                } else {
+                    v_seek.to_f64() * r.voices[vi].meta.rate.to_f64() / 1000.0f64
+                }
+                seek_voice(mut r.voices[vi], wwise_engine.f64_to_u64_clamped(pos_f))
+            }
+        }
+        .SetGameParameter => if act.params is .SetGameParameter { fade_curve: _, bypass_transition: _, value, exceptions: _ } {
+            let rtpc_id = act.target_id
+            let off = if value.min != 0.0f32 || value.max != 0.0f32 {
+                r.rng.ranged_offset(value.min, value.max) + value.min
+            } else {
+                0.0f32
+            }
+            let v = value.base + off
+            let scope_obj = (act.action_type & 0x01u16) != 0u16
+            let cur = r.gs.rtpc_value(project, rtpc_id)
+            let hi = act.action_type & 0xFF00u16
+            let next = if hi == 0x1400u16 || value.meaning == 0u8 {
+                project.param_default(rtpc_id) + off
+            } else if value.meaning == 2u8 {
+                cur + v
+            } else {
+                v
+            }
+            if scope_obj {
+                let obj = r.gs.game_object_id
+                r.gs.set_rtpc_for_object(obj, rtpc_id, next)
+            } else {
+                r.gs.set_rtpc(rtpc_id, next)
+            }
+            r.refresh_voices_rtpc(project)
+        }
+        .SetState => if act.params is .SetState { group_id, state_id } {
+            set_state_at(mut r, project, group_id, state_id, at)?
+        }
+        .SetSwitch => if act.params is .SetSwitch { group_id, switch_id } {
+            let scope_obj = (act.action_type & 0x01u16) != 0u16
+            let obj: Option<u64> = if scope_obj { .Some(r.gs.game_object_id) } else { .None }
+            set_switch_at(mut r, project, group_id, switch_id, obj, at)?
+        }
+        .Trigger => post_trigger_at(mut r, project, act.target_id, at)?
+        .BypassFx => if act.params is .BypassFx { bypass, target_mask, exceptions: _ } {
+            let target = act.target_id
+            let hi = act.action_type & 0xFF00u16
+            let reset = hi == 0x1B00u16 || (hi >= 0x3500u16 && hi <= 0x3700u16)
+            if reset {
+                let _ = r.gs.fx_bypass_overrides.remove(target)
+            } else {
+                let base_bits: u8 = if act.target_is_bus {
+                    match project.bus(target) {
+                        .Some(bo) => match bo.body {
+                            .Bus(b) | .AuxBus(b) => b.fx.bypass_bits
+                            _ => 0u8
+                        }
+                        .None => 0u8
+                    }
+                } else {
+                    match project.node(target) {
+                        .Some(no) => no.with_node_base { n => n.fx.bypass_bits } ?? 0u8
+                        .None => 0u8
+                    }
+                }
+                let cur = r.gs.fx_bypass_overrides.lookup(target) ?? base_bits
+                let next = if bypass { cur | target_mask } else { cur & (0xFFu8 ^ target_mask) }
+                r.gs.fx_bypass_overrides.insert(target, next)
+            }
+            r.refresh_voices_rtpc(project)
+        }
+        k => add_note(mut r, "action_$k")
+    }
+}
+
+priv fn combine_end(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => .Some(wwise_engine.max_u64(x, y))
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn find_switch_children(c: wwise_format.bnk.hirc.SwitchCntr, val: u32) -> Vec<u32> {
+    for i in 0u64..c.switches.len() {
+        if c.switches[i].0 == val {
+            return c.switches[i].1.clone()
+        }
+    }
+    for i in 0u64..c.switches.len() {
+        if c.switches[i].0 == c.default_switch {
+            return c.switches[i].1.clone()
+        }
+    }
+    []
+}
+
+priv fn find_switch_params(
+    c: wwise_format.bnk.hirc.SwitchCntr,
+    node_id: u32
+) -> Option<wwise_format.bnk.hirc.SwitchNodeParams> {
+    for i in 0u64..c.params.len() {
+        if c.params[i].node_id == node_id {
+            return .Some(c.params[i])
+        }
+    }
+    .None
+}
+
+priv fn play_node<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    id: u32,
+    at_in: u64,
+    fade_in: Option<Fade>,
+    depth: u64
+) -> Option<u64> fails { wwise_engine.EngineError } {
+    if depth > 32u64 {
+        fail .NestingTooDeep { kind: "container", limit: 32u64 }
+    }
+    let .Some(o) = project.node(id) else {
+        fail .NotFound { kind: "node", id }
+    }
+    let fade = fade_in
+    let at = at_in
+    if o.node_base() is .Some(n) {
+        let d = wwise_engine.params.node_initial_delay(project, r.gs, n, mut r.rng, mut r.notes)
+        if d > 0u64 {
+            if fade is .Some(f) {
+                let shifted = std.u64.saturating_sub(std.u64.saturating_add(f.start, d), wwise_engine.FRAME)
+                fade = .Some(Fade {
+                    start: wwise_engine.max_u64(shifted, f.start)
+                    len: f.len
+                    curve: f.curve
+                })
+            }
+        }
+        at = std.u64.saturating_add(at, d)
+    }
+    let hirc_type = o.hirc_type
+    match o.body {
+        .Sound(_) => start_sound(mut r, project, id, at, fade)?
+        .RanSeqCntr(c) => {
+            if c.playlist.is_empty() {
+                return .Some(at)
+            }
+            let continuous = (c.bits & 0x08u8) != 0u8
+            if !continuous {
+                let idx = step_select(mut r, id, c)
+                let child = c.playlist[idx].0
+                return play_node(mut r, project, child, at, fade, depth + 1u64)?
+            }
+            add_note(mut r, "continuous_ranseq_transition_${c.transition_mode}")
+            let li = wwise_engine.ranseq.LoopInfo.new(c, mut r.rng)
+            let st = cntr_state_default()
+            if c.loop_mod_min != 0u16 || c.loop_mod_max != 0u16 {
+                add_note(mut r, "random_loop_count")
+            }
+            if c.transition_time_mod_min != 0.0f32 || c.transition_time_mod_max != 0.0f32 {
+                add_note(mut r, "random_transition_time")
+            }
+            if li.infinite {
+                add_note(mut r, "infinite_ranseq")
+            }
+            let xfade_curve: u32 = if c.transition_mode == 2u8 { 1u32 } else { 4u32 }
+            let t = at
+            let end_max: Option<u64> = .Some(at)
+            let first = true
+            let cur = cont_select(mut r, c, mut st, mut li)
+            let items = 0u64
+            let last_progress = at
+            let xfade_len = 0u64
+            let plen = wwise_engine.max_u64(c.playlist.len(), 1u64)
+            let horizon = render_horizon(r)
+            while cur is .Some(idx) {
+                if t >= horizon {
+                    end_max = .None
+                    break
+                }
+                items += 1u64
+                if (items % plen) == 0u64 {
+                    if t <= last_progress && items > c.playlist.len() {
+                        add_note(mut r, "zero_length_ranseq_pass")
+                        break
+                    }
+                    last_progress = t
+                }
+                let child = c.playlist[idx].0
+                if c.transition_mode == 5u8 {
+                    let next = cont_select(mut r, c, mut st, mut li)
+                    let cf: Option<Fade> = if first { fade } else { .None }
+                    let end = play_node(mut r, project, child, t, cf, depth + 1u64)?
+                    first = false
+                    end_max = combine_end(end_max, end)
+                    if next.is_none() {
+                        break
+                    }
+                    let tt = transition_time_ms(mut r, project, c)
+                    let dt = wwise_engine.f64_to_u64_clamped(
+                        wwise_engine.RATE.to_f64() * (tt / 1000.0f32).to_f64() + 0.5f64
+                    )
+                    t = std.u64.saturating_add(t, dt)
+                    cur = next
+                    continue
+                }
+                let item_fade: Option<Fade> = if (c.transition_mode == 1u8 || c.transition_mode == 2u8) && !first {
+                    .Some(Fade { start: t, len: xfade_len, curve: xfade_curve })
+                } else if first {
+                    fade
+                } else {
+                    .None
+                }
+                let first_voice = r.voices.len()
+                let end_opt = play_node(mut r, project, child, t, item_fade, depth + 1u64)?
+                first = false
+                let .Some(end) = end_opt else {
+                    end_max = .None
+                    break
+                }
+                end_max = combine_end(end_max, .Some(end))
+                let next = cont_select(mut r, c, mut st, mut li)
+                if next.is_none() {
+                    break
+                }
+                let tt_ms = transition_time_ms(mut r, project, c)
+                let tt = ms_to_samples(tt_ms)
+                let next_t = if c.transition_mode == 1u8 || c.transition_mode == 2u8 {
+                    let s = wwise_engine.max_u64(std.u64.saturating_sub(end, tt), t)
+                    for vi in first_voice..r.voices.len() {
+                        start_fade_out(
+                            mut r.voices[vi],
+                            Fade { start: s, len: std.u64.saturating_sub(end, s), curve: xfade_curve }
+                        )
+                    }
+                    s
+                } else if c.transition_mode == 3u8 {
+                    std.u64.saturating_add(end, tt)
+                } else {
+                    end
+                }
+                xfade_len = std.u64.saturating_sub(end, next_t)
+                t = next_t
+                cur = next
+            }
+            end_max
+        }
+        .SwitchCntr(c) => {
+            let val_opt: Option<u32> = if c.group_type == 1u8 {
+                r.gs.states.lookup(c.group_id)
+            } else {
+                r.gs.switch_value(c.group_id)
+            }
+            let val = val_opt ?? c.default_switch
+            let nodes = find_switch_children(c, val)
+            if c.continuous_validation {
+                let updated = for ai in 0u64..r.active_switch_cntrs.len() {
+                    if r.active_switch_cntrs[ai].cntr_id == id {
+                        r.active_switch_cntrs[ai].active_switch = val
+                        r.active_switch_cntrs[ai].active_children = nodes.clone()
+                        r.active_switch_cntrs[ai].playing_id = r.cur_playing_id
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !updated {
+                    r.active_switch_cntrs.push(ActiveSwitchCntr {
+                        cntr_id: id
+                        group_type: c.group_type
+                        group_id: c.group_id
+                        active_switch: val
+                        active_children: nodes.clone()
+                        depth
+                        playing_id: r.cur_playing_id
+                    })
+                }
+            }
+            let end: Option<u64> = .Some(at)
+            for ni in 0u64..nodes.len() {
+                let n = nodes[ni]
+                let sp = find_switch_params(c, n)
+                let is_first_only = match sp {
+                    .Some(p) => (p.bits & 1u8) != 0u8
+                    .None => false
+                }
+                let key = wwise_engine.PairU32 { a: id, b: n }
+                if is_first_only && r.switch_played_once.contains(key) {
+                    continue
+                }
+                r.switch_played_once.insert(key)
+                let child_fade: Option<Fade> = match fade {
+                    .Some(f) => .Some(f)
+                    .None => match sp {
+                        .Some(p) => if p.fade_in_ms > 0i32 {
+                            .Some(Fade { start: at, len: ms_to_samples(p.fade_in_ms.to_f32()), curve: 4u32 })
+                        } else {
+                            .None
+                        }
+                        .None => .None
+                    }
+                }
+                let e = play_node(mut r, project, n, at, child_fade, depth + 1u64)?
+                end = combine_end(end, e)
+            }
+            end
+        }
+        .LayerCntr(c) => {
+            for li in 0u64..c.layers.len() {
+                if c.layers[li].crossfade_rtpc_id != 0u32 {
+                    add_note(mut r, "layer_crossfade_rtpc")
+                    break
+                }
+            }
+            let end: Option<u64> = .Some(at)
+            for ci in 0u64..c.children.len() {
+                let e = play_node(mut r, project, c.children[ci], at, fade, depth + 1u64)?
+                end = combine_end(end, e)
+            }
+            end
+        }
+        .MusicTrack(_) => {
+            let empty: [u32] = []
+            play_music_track(mut r, project, id, at, 0.0f64, std.f64.INFINITY, fade, empty)?
+        }
+        .MusicSegment(_) => {
+            let empty: [u32] = []
+            play_music_segment(mut r, project, id, at, true, true, fade, empty)?
+        }
+        .MusicRanSeqCntr(_) => {
+            let empty: [u32] = []
+            play_music_ranseq(mut r, project, id, at, fade, empty)?
+        }
+        .MusicSwitchCntr(_) => {
+            let empty: [u32] = []
+            play_music_switch(mut r, project, id, at, fade, depth, empty)?
+        }
+        _ => {
+            let tag = wwise_engine.format_hex(hirc_type.to_u64(), 1u64)
+            add_note(mut r, "play_target_type_$tag")
+            .Some(at)
+        }
+    }
+}
+
+priv fn step_select(mut r: RendererState, id: u32, c: wwise_format.bnk.hirc.RanSeqCntr) -> u64 {
+    let n = c.playlist.len()
+    if n <= 1u64 {
+        return 0u64
+    }
+    let st = match r.cntr.remove(id) {
+        .Some(s) => s
+        .None => cntr_state_default()
+    }
+    let idx = if c.mode == 1u8 {
+        st.seq.next_step(c) ?? 0u64
+    } else {
+        r.notes.insert("random_container")
+        let ri = match std.mem.replace(mut st.random, .None) {
+            .Some(existing) => existing
+            .None => wwise_engine.ranseq.RandomInfo.new(c)
+        }
+        let picked = ri.select_step(c, mut r.rng) ?? 0u64
+        st.random = .Some(move ri)
+        picked
+    }
+    r.cntr.insert(id, move st)
+    wwise_engine.min_u64(idx, n - 1u64)
+}
+
+priv fn cont_select(
+    mut r: RendererState,
+    c: wwise_format.bnk.hirc.RanSeqCntr,
+    mut st: CntrState,
+    mut li: wwise_engine.ranseq.LoopInfo
+) -> Option<u64> {
+    let n = c.playlist.len()
+    if n == 0u64 {
+        return .None
+    }
+    let picked = if n == 1u64 {
+        wwise_engine.ranseq.single_item_next(mut li)
+    } else if c.mode == 1u8 {
+        st.seq.next_cont(c, mut li)
+    } else {
+        r.notes.insert("random_container")
+        let ri = match std.mem.replace(mut st.random, .None) {
+            .Some(existing) => existing
+            .None => wwise_engine.ranseq.RandomInfo.new(c)
+        }
+        let res = ri.select_cont(c, mut r.rng, mut li)
+        st.random = .Some(move ri)
+        res
+    }
+    match picked {
+        .Some(i) => .Some(wwise_engine.min_u64(i, n - 1u64))
+        .None => .None
+    }
+}
+
+priv fn transition_time_ms<S>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    c: wwise_format.bnk.hirc.RanSeqCntr
+) -> f32 {
+    let d = c.transition_time_mod_max - c.transition_time_mod_min
+    let rv = if d != 0.0f32 {
+        r.rng.next().to_f32() * wwise_dsp.rng.INV_2_31_F32 * d
+    } else {
+        0.0f32
+    }
+    let rt = 0.0f32
+    for i in 0u64..c.node.rtpcs.len() {
+        let rtpc = c.node.rtpcs[i]
+        if rtpc.rtpc_type == 0u8
+            && rtpc.param_id == wwise_engine.params.rtpc_param.PLAY_MECHANISM_SPECIAL_TRANSITIONS_VALUE
+        {
+            let x = r.gs.rtpc_value(project, rtpc.rtpc_id)
+            let y = wwise_dsp.math.eval_graph(rtpc.points.view_of(), rtpc.scaling, x) * 1000.0f32
+            wwise_engine.params.accum_value(mut rt, y, rtpc.accum, false)
+        }
+    }
+    wwise_engine.max_f32(rv + c.transition_time_mod_min + c.transition_time + rt, 0.0f32)
+}
+
+priv fn set_state_at<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    group_id: u32,
+    state_id: u32,
+    at: u64
+) fails { wwise_engine.EngineError } {
+    r.gs.set_state(group_id, state_id)
+    r.refresh_voices_rtpc(project)
+    update_continuous_switch_cntrs(mut r, project, 1u8, group_id, at)?
+    update_music_switch_cntrs(mut r, project, at)?
+}
+
+priv fn set_switch_at<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    group_id: u32,
+    switch_id: u32,
+    game_object_id: Option<u64>,
+    at: u64
+) fails { wwise_engine.EngineError } {
+    match game_object_id {
+        .Some(obj) => r.gs.set_switch_for_object(obj, group_id, switch_id)
+        .None => r.gs.set_switch(group_id, switch_id)
+    }
+    update_continuous_switch_cntrs(mut r, project, 0u8, group_id, at)?
+    update_music_switch_cntrs(mut r, project, at)?
+}
+
+priv fn update_continuous_switch_cntrs<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    group_type: u8,
+    group_id: u32,
+    at: u64
+) fails { wwise_engine.EngineError } {
+    let count = r.active_switch_cntrs.len()
+    for idx in 0u64..count {
+        if r.active_switch_cntrs[idx].group_type != group_type
+            || r.active_switch_cntrs[idx].group_id != group_id
+        {
+            continue
+        }
+        let cntr_id = r.active_switch_cntrs[idx].cntr_id
+        let old_switch = r.active_switch_cntrs[idx].active_switch
+        let old_children = r.active_switch_cntrs[idx].active_children.clone()
+        let depth = r.active_switch_cntrs[idx].depth
+        let .Some(o) = project.node(cntr_id) else { continue }
+        let .SwitchCntr(c) = o.body else { continue }
+        let new_val_opt: Option<u32> = if c.group_type == 1u8 {
+            r.gs.states.lookup(c.group_id)
+        } else {
+            r.gs.switch_value(c.group_id)
+        }
+        let new_val = new_val_opt ?? c.default_switch
+        if new_val == old_switch {
+            continue
+        }
+        let new_nodes = find_switch_children(c, new_val)
+        r.active_switch_cntrs[idx].active_switch = new_val
+        r.active_switch_cntrs[idx].active_children = new_nodes.clone()
+
+        for oi in 0u64..old_children.len() {
+            let old_ch = old_children[oi]
+            let sp = find_switch_params(c, old_ch)
+            let continue_playback = match sp {
+                .Some(p) => (p.bits & 2u8) != 0u8
+                .None => false
+            }
+            let on_switch_mode = match sp {
+                .Some(p) => p.on_switch_mode
+                .None => 0u8
+            }
+            let fade_out_ms = match sp {
+                .Some(p) => p.fade_out_ms
+                .None => 0i32
+            }
+            if continue_playback && vec_u32_contains(new_nodes.view_of(), old_ch) {
+                continue
+            }
+            if on_switch_mode == 1u8 {
+                let len = ms_to_samples(if fade_out_ms > 0i32 { fade_out_ms.to_f32() } else { 0.0f32 })
+                for vi in 0u64..r.voices.len() {
+                    if r.voices[vi].state != .Done
+                        && vec_u32_contains(r.voices[vi].chain.view_of(), cntr_id)
+                        && vec_u32_contains(r.voices[vi].chain.view_of(), old_ch)
+                    {
+                        stop_voice(mut r.voices[vi], at, len, 4u32)
+                    }
+                }
+            }
+        }
+
+        for ni in 0u64..new_nodes.len() {
+            let new_ch = new_nodes[ni]
+            let sp = find_switch_params(c, new_ch)
+            let is_first_only = match sp {
+                .Some(p) => (p.bits & 1u8) != 0u8
+                .None => false
+            }
+            let continue_playback = match sp {
+                .Some(p) => (p.bits & 2u8) != 0u8
+                .None => false
+            }
+            let fade_in_ms = match sp {
+                .Some(p) => p.fade_in_ms
+                .None => 0i32
+            }
+            if continue_playback && vec_u32_contains(old_children.view_of(), new_ch) {
+                let still_playing = for vi in 0u64..r.voices.len() {
+                    let v = r.voices[vi]
+                    if v.state != .Done
+                        && v.stop_at.is_none()
+                        && vec_u32_contains(v.chain.view_of(), cntr_id)
+                        && vec_u32_contains(v.chain.view_of(), new_ch)
+                    {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if still_playing {
+                    continue
+                }
+            }
+            let key = wwise_engine.PairU32 { a: cntr_id, b: new_ch }
+            if is_first_only && r.switch_played_once.contains(key) {
+                continue
+            }
+            r.switch_played_once.insert(key)
+            let fade_in: Option<Fade> = if fade_in_ms > 0i32 {
+                .Some(Fade { start: at, len: ms_to_samples(fade_in_ms.to_f32()), curve: 4u32 })
+            } else {
+                .None
+            }
+            let _ = play_node(mut r, project, new_ch, at, fade_in, depth + 1u64)?
+        }
+    }
+}

@@ -1,0 +1,222 @@
+/// Engine-level wrapper around `wwise_dsp.fx.FxProcessor` adding RTPC evaluation,
+/// `Project` lookup, and generation-cached lazy Convolution Reverb IR hydration.
+namespace wwise_engine.fx
+
+/// Default convolution partition block length when converting decoded `.wem` IRs.
+pub const DEFAULT_IR_BLOCK_LENGTH: u64 = 1024u64
+
+priv fn is_riff_wave(bytes: [u8]) -> bool {
+    if bytes.len() < 12u64 {
+        return false
+    }
+    bytes[0] == 'R'
+        && bytes[1] == 'I'
+        && bytes[2] == 'F'
+        && bytes[3] == 'F'
+        && bytes[8] == 'W'
+        && bytes[9] == 'A'
+        && bytes[10] == 'V'
+        && bytes[11] == 'E'
+}
+
+/// Parse Convolution Reverb IR media bytes.
+///
+/// Tries `wwise_dsp.convolver.PreprocessedIr.parse` first (Wwise preprocessed
+/// float32/bfloat16 spectral IRs and uncompressed RIFF/WAVE PCM), then falls
+/// back to `wwise_vorbis.decode_wem` -> `PreprocessedIr.from_time_domain` for
+/// codec-compressed `.wem` impulse responses.
+pub fn parse_ir_media(bytes: [u8]) -> wwise_dsp.convolver.PreprocessedIr fails { wwise_engine.EngineError } {
+    let first = try wwise_dsp.convolver.PreprocessedIr.parse(bytes)
+    match move first {
+        .Ok(ir) => return ir
+        .Err(dsp_err) => {
+            let dec_res = try wwise_vorbis.decode_wem(bytes)
+            match move dec_res {
+                .Ok(dec) => {
+                    let ch = dec.channels.to_u64()
+                    if ch == 0u64 || dec.samples.is_empty() {
+                        fail .InvalidArgument { detail: "decoded IR media is empty" }
+                    }
+                    let frames = dec.samples.len() / ch
+                    if frames == 0u64 {
+                        fail .InvalidArgument { detail: "decoded IR media has zero frames" }
+                    }
+                    let planar: Vec<Vec<f32>> = Vec.with_capacity(ch)
+                    for _ in 0u64..ch {
+                        planar.push(Vec.with_capacity(frames))
+                    }
+                    for f in 0u64..frames {
+                        let base = f * ch
+                        for c in 0u64..ch {
+                            planar[c].push(dec.samples[base + c])
+                        }
+                    }
+                    try {
+                        wwise_dsp.convolver.PreprocessedIr.from_time_domain(
+                            dec.sample_rate,
+                            DEFAULT_IR_BLOCK_LENGTH,
+                            planar.view_of(),
+                            .Float32
+                        )?
+                    } catch {
+                        e => fail .Dsp(e)
+                    }
+                }
+                .Err(codec_err) => {
+                    if is_riff_wave(bytes) {
+                        fail .Codec(codec_err)
+                    }
+                    fail .Dsp(dsp_err)
+                }
+            }
+        }
+    }
+}
+
+/// Stateful runtime instance of a single Wwise FX slot (`FxCustom` or `FxShareSet`).
+pub struct FxInstance {
+    pub fx_id: u32
+    pub plugin_id: u32
+    pub base_params: wwise_dsp.fx.FxParams
+    pub rtpcs: Vec<wwise_format.bnk.hirc.Rtpc>
+    priv processor: wwise_dsp.fx.FxProcessor
+    /// Last `Project.bank_generation` at which IR media was probed (avoids
+    /// re-probing missing IR assets on every audio block until banks change).
+    priv ir_bank_gen: Option<u64>
+}
+
+/// Construct an `FxInstance` from parsed `FxParams` and RTPC curves.
+pub fn FxInstance.new(
+    fx_id: u32,
+    plugin_id: u32,
+    move base_params: wwise_dsp.fx.FxParams,
+    move rtpcs: Vec<wwise_format.bnk.hirc.Rtpc>
+) -> FxInstance {
+    let processor = wwise_dsp.fx.FxProcessor.new(plugin_id, base_params)
+    FxInstance {
+        fx_id
+        plugin_id
+        base_params
+        rtpcs
+        processor
+        ir_bank_gen: .None
+    }
+}
+
+/// Construct an `FxInstance` from an `FxBase` HIRC object.
+pub fn FxInstance.from_fx_base(
+    fx_id: u32,
+    fx: wwise_format.bnk.hirc.FxBase
+) -> FxInstance fails { wwise_engine.EngineError } {
+    let (base_params, processor) = try {
+        wwise_dsp.fx.FxProcessor.from_fx_base(fx)?
+    } catch {
+        e => fail .Dsp(e)
+    }
+    FxInstance {
+        fx_id
+        plugin_id: fx.plugin_id
+        base_params
+        rtpcs: fx.rtpcs.clone()
+        processor
+        ir_bank_gen: .None
+    }
+}
+
+priv fn try_hydrate_ir<S: wwise_format.data.AudioDataSource>(
+    mut inst: FxInstance,
+    project: wwise_engine.project.Project<S>
+) {
+    if inst.processor.has_convolution_ir() {
+        return
+    }
+    let .Some(mid) = inst.processor.ir_media_id() else {
+        return
+    }
+    let gen = project.bank_generation
+    if inst.ir_bank_gen == .Some(gen) {
+        return
+    }
+    inst.ir_bank_gen = .Some(gen)
+    if project.read_media_by_id(mid) is .Some(bytes) {
+        if (try parse_ir_media(bytes.view_of())).ok() is .Some(ir) {
+            // Keep ir_bank_gen latched on mismatch so a bad IR is not re-probed until banks change.
+            let _attached = (try inst.processor.set_convolution_ir(move ir)).is_ok()
+        }
+    }
+}
+
+/// Look up `fx_id` in `project`, instantiate its `FxInstance`, and perform an
+/// initial IR hydration attempt if it is a Convolution Reverb.
+pub fn FxInstance.from_project<S: wwise_format.data.AudioDataSource>(
+    project: wwise_engine.project.Project<S>,
+    fx_id: u32
+) -> Option<FxInstance> {
+    let .Some(o) = project.fx(fx_id) else {
+        return .None
+    }
+    let res = match o.body {
+        .FxShareSet(fx) | .FxCustom(fx) => try FxInstance.from_fx_base(fx_id, fx)
+        _ => return .None
+    }
+    let .Ok(inst) = move res else {
+        return .None
+    }
+    try_hydrate_ir(mut inst, project)
+    .Some(move inst)
+}
+
+/// Return `true` when this instance is a Convolution Reverb with a loaded IR.
+pub fn FxInstance.has_convolution_ir(inst: FxInstance) -> bool {
+    inst.processor.has_convolution_ir()
+}
+
+/// Return the IR media ID configured on this instance (Convolution Reverb only).
+pub fn FxInstance.ir_media_id(inst: FxInstance) -> Option<u32> {
+    inst.processor.ir_media_id()
+}
+
+/// Return the `Project.bank_generation` at which IR media was last probed.
+pub fn FxInstance.ir_bank_gen(inst: FxInstance) -> Option<u64> {
+    inst.ir_bank_gen
+}
+
+/// Attach a `PreprocessedIr` directly to a Convolution Reverb instance.
+pub fn FxInstance.set_convolution_ir(
+    mut inst: FxInstance,
+    move ir: wwise_dsp.convolver.PreprocessedIr
+) fails { wwise_engine.EngineError } {
+    try {
+        inst.processor.set_convolution_ir(move ir)?
+    } catch {
+        e => fail .Dsp(e)
+    }
+}
+
+/// Pre-populate cached FFT tables for an attached Convolution Reverb IR.
+pub fn FxInstance.warmup(mut inst: FxInstance) needs { wwise_dsp.VdspFfi } {
+    inst.processor.warmup()
+}
+
+/// Process a planar multi-channel audio block in place.
+///
+/// For `Wwise Meter` with a non-zero `game_param_id`, returns
+/// `.Some((game_param_id, meter_output_db))`.
+pub fn FxInstance.process<S: wwise_format.data.AudioDataSource>(
+    mut inst: FxInstance,
+    project: wwise_engine.project.Project<S>,
+    gs: wwise_engine.params.GameState,
+    mut buf: [Vec<f32>],
+    lfe_channel: Option<u64>
+) -> Option<(u32, f32)> needs { wwise_dsp.VdspFfi } {
+    if buf.is_empty() || buf[0].is_empty() {
+        return .None
+    }
+    try_hydrate_ir(mut inst, project)
+    if inst.rtpcs.is_empty() {
+        return inst.processor.process(inst.base_params, mut buf, lfe_channel)
+    }
+    let eff_params = inst.base_params.clone()
+    apply_fx_rtpcs(project, gs, inst.rtpcs.view_of(), mut eff_params)
+    inst.processor.process(eff_params, mut buf, lfe_channel)
+}

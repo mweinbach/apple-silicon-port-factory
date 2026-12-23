@@ -1,0 +1,735 @@
+/// Bus graph construction, auto-ducking, auxiliary routing, and frame mixing.
+namespace wwise_engine.render
+
+priv fn ensure_zero_planar(mut buf: Vec<Vec<f32>>, ch: u64) {
+    while buf.len() < ch {
+        buf.push(Vec.filled(wwise_engine.FRAME, 0.0f32))
+    }
+    for c in 0u64..ch {
+        if buf[c].len() != wwise_engine.FRAME {
+            buf[c] = Vec.filled(wwise_engine.FRAME, 0.0f32)
+        } else {
+            for s in mut buf[c] {
+                s = 0.0f32
+            }
+        }
+    }
+}
+
+priv fn copy_planar_into(src: [Vec<f32>], ch: u64, mut dst: Vec<Vec<f32>>) {
+    while dst.len() < ch {
+        dst.push(Vec.filled(wwise_engine.FRAME, 0.0f32))
+    }
+    for c in 0u64..ch {
+        let slen = src[c].len()
+        if dst[c].len() != slen {
+            dst[c] = Vec.filled(slen, 0.0f32)
+        }
+        for i in 0u64..slen {
+            dst[c][i] = src[c][i]
+        }
+    }
+}
+
+priv fn compute_bus_order<S>(mut r: RendererState, project: wwise_engine.project.Project<S>) {
+    if !r.bus_order_dirty && r.voices.len() == r.bus_voices_seen {
+        return
+    }
+    r.bus_order_dirty = false
+    r.bus_voices_seen = r.voices.len()
+    let seen: Map<u32, BusNode> = Map.new()
+    let device = device_layout(r)
+    let notes: Vec<str> = []
+    let chains: Vec<Vec<wwise_engine.params.BusLink>> = []
+    let extra_buses: Set<u32> = Set.new()
+
+    for vi in 0u64..r.voices.len() {
+        chains.push(r.voices[vi].params.buses.clone())
+        let us = r.voices[vi].params.user_aux_sends.view_of()
+        for ui in 0u64..us.len() {
+            extra_buses.insert(us[ui].aux_bus_id)
+        }
+        if r.voices[vi].params.use_game_aux {
+            let gs_sends = r.gs.game_aux_sends.view_of()
+            for gi in 0u64..gs_sends.len() {
+                extra_buses.insert(gs_sends[gi].0)
+            }
+        }
+    }
+    if r.opts.bus_fx {
+        let keys = r.bus_fx_instances.keys_view()
+        for ki in 0u64..keys.len() {
+            extra_buses.insert(keys[ki].a)
+        }
+    }
+    let dkeys = r.duck_states.keys_view()
+    let dvals = r.duck_states.values_view()
+    for di in 0u64..dkeys.len() {
+        if dvals[di].active || dvals[di].current_db != 0.0f32 {
+            extra_buses.insert(dkeys[di].a)
+        }
+    }
+    let extra_items = extra_buses.items_view()
+    for ei in 0u64..extra_items.len() {
+        if (try wwise_engine.params.resolve_bus_chain(project, r.gs, extra_items[ei])).ok() is .Some(ch) {
+            chains.push(move ch)
+        }
+    }
+
+    for ci in 0u64..chains.len() {
+        let buses = chains[ci].view_of()
+        let n = buses.len()
+        for i in 0u64..n {
+            let b = buses[i]
+            if seen.contains(b.id) {
+                continue
+            }
+            let parent = if i + 1u64 < n { buses[i + 1u64].id } else { 0u32 }
+            let layout = bus_layout(r, buses, i)
+            let parent_layout = if parent == 0u32 { device } else { bus_layout(r, buses, i + 1u64) }
+            if b.panner_type != 0u8 && (b.pan_lr != 0.0f32 || b.pan_fr != 0.0f32) {
+                notes.push("bus_panner_type_${b.panner_type}")
+            }
+            let (m, ns) = wwise_dsp.speakers.direct_matrix(layout, parent_layout, b.center_pct / 100.0f32)
+            for ni in 0u64..ns.len() {
+                notes.push("bus_${ns[ni]}")
+            }
+            let mix_node = b.mix_node(r.opts.bus_fx)
+            let out_vol_db = 0.0f32
+            let out_lpf = 0.0f32
+            let out_hpf = 0.0f32
+            if mix_node {
+                out_vol_db = b.output_bus_volume_db
+                out_lpf = b.out_lpf
+                out_hpf = b.out_hpf
+                for ai in (i + 1u64)..n {
+                    let anc = buses[ai]
+                    if anc.mix_node(r.opts.bus_fx) {
+                        break
+                    }
+                    out_vol_db += anc.bus_volume_db + anc.output_bus_volume_db
+                    out_lpf += anc.out_lpf
+                    out_hpf += anc.out_hpf
+                }
+            }
+            seen.insert(
+                b.id,
+                BusNode {
+                    id: b.id
+                    parent
+                    parent_idx: .None
+                    depth: n - 1u64 - i
+                    layout
+                    to_parent: move m
+                    gain_db: b.bus_volume_db
+                    out_vol_db
+                    mix_node
+                    out_lpf
+                    out_hpf
+                    fx: b.fx.clone()
+                    ducks: b.ducks.clone()
+                    recovery_time_ms: b.recovery_time_ms
+                    max_duck_volume: b.max_duck_volume
+                }
+            )
+        }
+    }
+    for ni in 0u64..notes.len() {
+        add_note(mut r, notes[ni].clone())
+    }
+    let entries = seen.into_entries()
+    let order: Vec<BusNode> = Vec.with_capacity(entries.len())
+    for pair in move entries {
+        order.push(move pair.1)
+    }
+    order.sort_by { a, b =>
+        if a.depth > b.depth {
+            .Less
+        } else if a.depth < b.depth {
+            .Greater
+        } else if a.id < b.id {
+            .Less
+        } else if a.id > b.id {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    r.bus_index.clear()
+    for i in 0u64..order.len() {
+        r.bus_index.insert(order[i].id, i)
+    }
+    for i in 0u64..order.len() {
+        let pid = order[i].parent
+        if pid != 0u32 {
+            if r.bus_index.lookup(pid) is .Some(pidx) {
+                if pidx != i {
+                    order[i].parent_idx = .Some(pidx)
+                }
+            }
+        }
+    }
+    r.bus_order = move order
+}
+
+priv fn pending_keeps_alive<S>(
+    r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    p: Pending
+) -> bool {
+    let is_play = match project.action(p.action) {
+        .Some(o) => match o.body {
+            .Action(a) => a.kind == .Play
+            _ => false
+        }
+        .None => false
+    }
+    is_play || (p.at / wwise_engine.FRAME) > (r.now / wwise_engine.FRAME)
+}
+
+priv fn is_renderer_active<S>(r: RendererState, project: wwise_engine.project.Project<S>) -> bool {
+    for i in 0u64..r.pending.len() {
+        if pending_keeps_alive(r, project, r.pending[i]) {
+            return true
+        }
+    }
+    for i in 0u64..r.voices.len() {
+        if r.voices[i].state != .Done {
+            return true
+        }
+    }
+    false
+}
+
+/// Render one 512-sample quantum frame, appending interleaved `out_channels` samples to `out`.
+pub fn RendererState.render_frame<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    mut out: Vec<f32>
+) needs { wwise_dsp.VdspFfi } fails { wwise_engine.EngineError } {
+    let _ = retire_done_voices(mut r)
+    let f0 = r.now
+    let f1 = f0 + wwise_engine.FRAME
+
+    // Drain due pending actions in O(1) FIFO order from the tail of `r.pending`.
+    while !r.pending.is_empty() && r.pending[r.pending.len() - 1u64].at < f1 {
+        if r.pending.try_pop() is .Some(p) {
+            run_action(mut r, project, move p)?
+        }
+    }
+
+    enforce_voice_limits_and_thresholds(mut r, project, f0, f1)
+    compute_bus_order(mut r, project)
+
+    let oc = r.opts.out_channels
+    let fma = r.opts.mixer_fma
+    let start_ramp = r.opts.start_ramp
+    let end_ramp = r.opts.end_ramp
+    let bus_fx_enabled = r.opts.bus_fx
+
+    let scratch = std.mem.replace(mut r.scratch, render_scratch_default())
+    let num_buses = r.bus_order.len()
+    if scratch.bus_buf.len() < num_buses {
+        scratch.bus_buf.reserve(num_buses - scratch.bus_buf.len())
+        while scratch.bus_buf.len() < num_buses {
+            scratch.bus_buf.push([])
+        }
+    }
+    for bi in 0u64..num_buses {
+        let bch = r.bus_order[bi].layout.channels
+        ensure_zero_planar(mut scratch.bus_buf[bi], bch)
+    }
+    scratch.active_buses.clear()
+    for _ in 0u64..num_buses {
+        scratch.active_buses.push(false)
+    }
+    scratch.meter_updates.clear()
+
+    // 1. Render and mix all active voices into their target buses and aux sends.
+    for vi in 0u64..r.voices.len() {
+        let vstate = r.voices[vi].state
+        if vstate == .Done || vstate == .Paused || r.voices[vi].start >= f1 {
+            continue
+        }
+        if r.voices[vi].stop_at is .Some(s) {
+            if s <= f0 {
+                r.voices[vi].state = .Done
+                continue
+            }
+        }
+        let offset = std.u64.saturating_sub(r.voices[vi].start, f0)
+        let want = wwise_engine.FRAME - offset
+        let ch = r.voices[vi].meta.channels
+        if vstate == .Virtual {
+            let vqb = r.voices[vi].params.virtual_queue_behavior
+            if vqb == 1u8 {
+                let produced = advance_voice(mut r.voices[vi], r.pcm_cache, r.stream_cache, want)
+                let reached_end = match r.voices[vi].end {
+                    .Some(e) => e <= f1
+                    .None => false
+                }
+                if produced < want || reached_end {
+                    r.voices[vi].state = .Done
+                }
+            } else if r.voices[vi].end is .Some(e) {
+                r.voices[vi].end = .Some(std.u64.saturating_add(e, want))
+            }
+            continue
+        }
+        r.voices[vi].state = .Playing
+        for bi in 0u64..r.voices[vi].params.buses.len() {
+            let bid = r.voices[vi].params.buses[bi].id
+            if r.bus_index.lookup(bid) is .Some(idx) {
+                scratch.active_buses[idx] = true
+            }
+        }
+        ensure_zero_planar(mut scratch.vbuf_raw, ch)
+        let produced = pull_voice(
+            mut r.voices[vi],
+            r.pcm_cache,
+            r.stream_cache,
+            mut scratch.vbuf_raw,
+            ch,
+            offset,
+            want
+        )
+        if !r.voices[vi].node_fx.is_empty() {
+            let lfe_ch: Option<u64> = if (r.voices[vi].meta.layout.mask & wwise_dsp.speakers.LFE) != 0u32 && ch > 0u64 {
+                .Some(ch - 1u64)
+            } else {
+                .None
+            }
+            let raw_slice = scratch.vbuf_raw.slice_mut(0u64, ch)
+            for fi in 0u64..r.voices[vi].node_fx.len() {
+                if r.voices[vi].node_fx[fi].1.process(project, r.gs, mut raw_slice, lfe_ch) is .Some(upd) {
+                    scratch.meter_updates.push(upd)
+                }
+            }
+        }
+        if !r.voices[vi].clip_automations.is_empty() {
+            let (_, auto_lpf, auto_hpf) = wwise_engine.music.eval_clip_automations(
+                r.voices[vi].clip_automations.view_of(),
+                r.voices[vi].clip_origin_sample,
+                f1
+            )
+            if auto_lpf > 0.0f32 || auto_hpf > 0.0f32 {
+                let eff_lpf = wwise_dsp.clamp_f32(
+                    wwise_engine.max_f32(r.voices[vi].params.lpf + auto_lpf, r.voices[vi].ray_lpf),
+                    0.0f32,
+                    100.0f32,
+                    0.0f32
+                )
+                let eff_hpf = wwise_dsp.clamp_f32(
+                    wwise_engine.max_f32(r.voices[vi].params.hpf + auto_hpf, r.voices[vi].ray_hpf),
+                    0.0f32,
+                    100.0f32,
+                    0.0f32
+                )
+                let prev_flt = std.mem.replace(mut r.voices[vi].filter, .None)
+                if move prev_flt is .Some(flt) {
+                    flt.set_params(eff_lpf, eff_hpf, ch, wwise_engine.RATE)
+                    r.voices[vi].filter = .Some(move flt)
+                } else {
+                    r.voices[vi].filter = .Some(wwise_dsp.filter.ConnectionFilter.new(eff_lpf, eff_hpf, ch, wwise_engine.RATE))
+                }
+            }
+        }
+        let has_aux = !r.voices[vi].params.user_aux_sends.is_empty()
+            || (r.voices[vi].params.use_game_aux && !r.gs.game_aux_sends.is_empty())
+        let use_flt_buf = false
+        let cur_flt = std.mem.replace(mut r.voices[vi].filter, .None)
+        if move cur_flt is .Some(flt) {
+            if has_aux {
+                copy_planar_into(scratch.vbuf_raw.view_of(), ch, mut scratch.vbuf_flt)
+                for c in 0u64..ch {
+                    flt.process(c, mut scratch.vbuf_flt[c].view_of_mut())
+                }
+                use_flt_buf = true
+            } else {
+                for c in 0u64..ch {
+                    flt.process(c, mut scratch.vbuf_raw[c].view_of_mut())
+                }
+            }
+            r.voices[vi].filter = .Some(move flt)
+        }
+        let reached_end = match r.voices[vi].end {
+            .Some(e) => e <= f1
+            .None => false
+        }
+        let finished = produced < want || reached_end
+        let env_f0 = voice_envelope(r.voices[vi], f0)
+        let env_f1 = voice_envelope(r.voices[vi], f1)
+        let base_lin = r.voices[vi].base_lin
+        let nominal = base_lin * env_f1
+        let target = if finished && end_ramp { 0.0f32 } else { nominal }
+        let prev = match r.voices[vi].prev_gain {
+            .Some(p) => p
+            .None => if start_ramp { 0.0f32 } else { base_lin * env_f0 }
+        }
+        if r.voices[vi].pause_fade is .Some(pf) {
+            if pf.2 && f1 >= pf.0.end() {
+                r.voices[vi].state = .Paused
+                r.voices[vi].prev_gain = .Some(0.0f32)
+            }
+        }
+        let bus = if !r.voices[vi].params.buses.is_empty() {
+            r.voices[vi].params.buses[0].id
+        } else {
+            0u32
+        }
+        if r.bus_index.lookup(bus) is .Some(bi) {
+            let bb_ch = r.bus_order[bi].layout.channels
+            let rows = r.voices[vi].matrix.len()
+            for ic in 0u64..rows {
+                if ic >= ch {
+                    break
+                }
+                let cols = r.voices[vi].matrix[ic].len()
+                let in_slice = if use_flt_buf {
+                    scratch.vbuf_flt[ic].view_of()
+                } else {
+                    scratch.vbuf_raw[ic].view_of()
+                }
+                for o in 0u64..cols {
+                    if o < bb_ch {
+                        let m = r.voices[vi].matrix[ic][o]
+                        wwise_dsp.mixer.mix_channel(
+                            in_slice,
+                            mut scratch.bus_buf[bi][o].view_of_mut(),
+                            m * prev,
+                            m * target,
+                            fma
+                        )
+                    }
+                }
+            }
+        }
+
+        if has_aux {
+            let voice_pre_dry = wwise_dsp.math.db_to_lin(r.voices[vi].params.volume_db)
+                * wwise_dsp.math.db_to_lin(r.voices[vi].params.makeup_db)
+                * r.voices[vi].meta.akd_gain
+            scratch.sends.clear()
+            for ui in 0u64..r.voices[vi].params.user_aux_sends.len() {
+                let u = r.voices[vi].params.user_aux_sends[ui]
+                scratch.sends.push(AuxSendItem {
+                    aux_id: u.aux_bus_id
+                    vol_db: u.volume_db
+                    lpf: u.lpf
+                    hpf: u.hpf
+                    is_game: false
+                })
+            }
+            if r.voices[vi].params.use_game_aux {
+                for gi in 0u64..r.gs.game_aux_sends.len() {
+                    let g_entry = r.gs.game_aux_sends[gi]
+                    scratch.sends.push(AuxSendItem {
+                        aux_id: g_entry.0
+                        vol_db: g_entry.1 + r.voices[vi].params.game_aux_volume_db
+                        lpf: r.voices[vi].params.game_aux_lpf
+                        hpf: r.voices[vi].params.game_aux_hpf
+                        is_game: true
+                    })
+                }
+            }
+            for si in 0u64..scratch.sends.len() {
+                let snd = scratch.sends[si]
+                let .Some(ai) = r.bus_index.lookup(snd.aux_id) else { continue }
+                scratch.active_buses[ai] = true
+                let abuf_ch = r.bus_order[ai].layout.channels
+                let ray_aux = if snd.is_game { r.voices[vi].ray_game_aux } else { r.voices[vi].ray_user_aux }
+                let send_base = voice_pre_dry * wwise_dsp.math.db_to_lin(snd.vol_db) * ray_aux
+                let send_nom = send_base * env_f1
+                let send_tgt = if finished && end_ramp { 0.0f32 } else { send_nom }
+                let send_prv = match r.voices[vi].aux_prev_gain.lookup(snd.aux_id) {
+                    .Some(p) => p
+                    .None => if start_ramp { 0.0f32 } else { send_base * env_f0 }
+                }
+                let eff_lpf = wwise_dsp.clamp_f32(
+                    wwise_engine.max_f32(snd.lpf, r.voices[vi].ray_lpf),
+                    0.0f32,
+                    100.0f32,
+                    0.0f32
+                )
+                let eff_hpf = wwise_dsp.clamp_f32(
+                    wwise_engine.max_f32(snd.hpf, r.voices[vi].ray_hpf),
+                    0.0f32,
+                    100.0f32,
+                    0.0f32
+                )
+                let filtered_aux = eff_lpf > 0.0f32 || eff_hpf > 0.0f32
+                if filtered_aux {
+                    copy_planar_into(scratch.vbuf_raw.view_of(), ch, mut scratch.sbuf)
+                    let flt_idx = r.voices[vi].aux_filters.ensure(
+                        snd.aux_id,
+                        wwise_dsp.filter.ConnectionFilter.new(eff_lpf, eff_hpf, ch, wwise_engine.RATE)
+                    )
+                    let fvals = r.voices[vi].aux_filters.values_view_mut()
+                    fvals[flt_idx].set_params(eff_lpf, eff_hpf, ch, wwise_engine.RATE)
+                    for c in 0u64..ch {
+                        fvals[flt_idx].process(c, mut scratch.sbuf[c].view_of_mut())
+                    }
+                }
+                let rows = r.voices[vi].matrix.len()
+                for ic in 0u64..rows {
+                    if ic >= ch {
+                        break
+                    }
+                    let cols = r.voices[vi].matrix[ic].len()
+                    let in_slice = if filtered_aux {
+                        scratch.sbuf[ic].view_of()
+                    } else {
+                        scratch.vbuf_raw[ic].view_of()
+                    }
+                    for o in 0u64..cols {
+                        if o < abuf_ch {
+                            let m = r.voices[vi].matrix[ic][o]
+                            wwise_dsp.mixer.mix_channel(
+                                in_slice,
+                                mut scratch.bus_buf[ai][o].view_of_mut(),
+                                m * send_prv,
+                                m * send_tgt,
+                                fma
+                            )
+                        }
+                    }
+                }
+                if r.voices[vi].state != .Paused {
+                    r.voices[vi].aux_prev_gain.insert(snd.aux_id, send_tgt)
+                }
+            }
+        }
+        if r.voices[vi].state != .Paused {
+            r.voices[vi].prev_gain = .Some(target)
+        }
+        let stopped_now = match r.voices[vi].stop_at {
+            .Some(s) => target == 0.0f32 && s <= f1
+            .None => false
+        }
+        if finished || stopped_now {
+            r.voices[vi].state = .Done
+        }
+        if r.voices[vi].fade_out is .Some(fo) {
+            if f1 >= fo.0.end() {
+                r.voices[vi].state = .Done
+            }
+        }
+    }
+
+    // 2. Update auto-ducking states.
+    for bi in 0u64..num_buses {
+        let bn_id = r.bus_order[bi].id
+        let rec_ms = r.bus_order[bi].recovery_time_ms
+        let is_active = scratch.active_buses[bi]
+        let nducks = r.bus_order[bi].ducks.len()
+        for di in 0u64..nducks {
+            let d = r.bus_order[bi].ducks[di]
+            let key = wwise_engine.PairU32 { a: bn_id, b: d.bus_id }
+            let st_idx = r.duck_states.ensure(
+                key,
+                DuckState {
+                    active: false
+                    current_db: 0.0f32
+                    from_db: 0.0f32
+                    to_db: 0.0f32
+                    trans_start: 0u64
+                    trans_len: 0u64
+                    curve: d.fade_curve.to_u32()
+                }
+            )
+            let dvals_mut = r.duck_states.values_view_mut()
+            if is_active && !dvals_mut[st_idx].active {
+                dvals_mut[st_idx].active = true
+                dvals_mut[st_idx].from_db = dvals_mut[st_idx].current_db
+                dvals_mut[st_idx].to_db = d.duck_volume
+                dvals_mut[st_idx].trans_start = f0
+                dvals_mut[st_idx].trans_len = ms_to_samples(if d.fade_out_ms > 0i32 { d.fade_out_ms.to_f32() } else { 0.0f32 })
+                dvals_mut[st_idx].curve = d.fade_curve.to_u32()
+            } else if !is_active && dvals_mut[st_idx].active {
+                dvals_mut[st_idx].active = false
+                dvals_mut[st_idx].from_db = dvals_mut[st_idx].current_db
+                dvals_mut[st_idx].to_db = 0.0f32
+                let rec = ms_to_samples(if rec_ms > 0i32 { rec_ms.to_f32() } else { 0.0f32 })
+                dvals_mut[st_idx].trans_start = std.u64.saturating_add(f0, rec)
+                dvals_mut[st_idx].trans_len = ms_to_samples(if d.fade_in_ms > 0i32 { d.fade_in_ms.to_f32() } else { 0.0f32 })
+                dvals_mut[st_idx].curve = d.fade_curve.to_u32()
+            }
+            let st = dvals_mut[st_idx]
+            if f1 <= st.trans_start {
+                dvals_mut[st_idx].current_db = st.from_db
+            } else if st.trans_len == 0u64 {
+                dvals_mut[st_idx].current_db = st.to_db
+            } else {
+                let fade = Fade { start: st.trans_start, len: st.trans_len, curve: st.curve }
+                dvals_mut[st_idx].current_db = fade.value(st.from_db, st.to_db, f1)
+            }
+        }
+    }
+
+    // 3. Mix buses child-to-parent into master output.
+    ensure_zero_planar(mut scratch.master, oc)
+    for bi in 0u64..num_buses {
+        let bn_id = r.bus_order[bi].id
+        let bch = r.bus_order[bi].layout.channels
+        let bmask = r.bus_order[bi].layout.mask
+        if bus_fx_enabled && !r.bus_order[bi].fx.is_empty() {
+            let lfe_ch: Option<u64> = if (bmask & wwise_dsp.speakers.LFE) != 0u32 && bch > 0u64 {
+                .Some(bch - 1u64)
+            } else {
+                .None
+            }
+            let nfx = r.bus_order[bi].fx.len()
+            for fi in 0u64..nfx {
+                let entry = r.bus_order[bi].fx[fi]
+                let key = wwise_engine.PairU32U8 { a: bn_id, b: entry.0 }
+                let fx_id = entry.1
+                let needs_init = match r.bus_fx_instances.get_view(key) {
+                    .Some(inst) => inst.fx_id != fx_id
+                    .None => true
+                }
+                if needs_init {
+                    if wwise_engine.fx.FxInstance.from_project(project, fx_id) is .Some(inst) {
+                        r.bus_fx_instances.insert(key, move inst)
+                    } else {
+                        let _ = r.bus_fx_instances.remove(key)
+                    }
+                }
+                if r.bus_fx_instances.index_of_opt(key) is .Some(idx) {
+                    let ivals = r.bus_fx_instances.values_view_mut()
+                    let bslice = scratch.bus_buf[bi].slice_mut(0u64, bch)
+                    if ivals[idx].process(project, r.gs, mut bslice, lfe_ch) is .Some(upd) {
+                        scratch.meter_updates.push(upd)
+                    }
+                }
+            }
+        }
+        let out_lpf = r.bus_order[bi].out_lpf
+        let out_hpf = r.bus_order[bi].out_hpf
+        if out_lpf != 0.0f32 || out_hpf != 0.0f32 {
+            let fidx = r.bus_filters.ensure(
+                bn_id,
+                wwise_dsp.filter.ConnectionFilter.new(out_lpf, out_hpf, bch, wwise_engine.RATE)
+            )
+            let fvals = r.bus_filters.values_view_mut()
+            for c in 0u64..bch {
+                fvals[fidx].process(c, mut scratch.bus_buf[bi][c].view_of_mut())
+            }
+        }
+        let duck_db = 0.0f32
+        let dk = r.duck_states.keys_view()
+        let dv = r.duck_states.values_view()
+        for di in 0u64..dk.len() {
+            if dk[di].b == bn_id {
+                duck_db += dv[di].current_db
+            }
+        }
+        let max_duck = r.bus_order[bi].max_duck_volume
+        if duck_db != 0.0f32 && max_duck < 0.0f32 && duck_db < max_duck {
+            duck_db = max_duck
+        }
+        let role: BusGainRole = if !r.bus_order[bi].mix_node {
+            .Passthrough
+        } else if r.bus_order[bi].parent == 0u32 {
+            .Master
+        } else {
+            .SubMix
+        }
+        let g = bus_gain(r.bus_order[bi].gain_db, r.bus_order[bi].out_vol_db, role)
+        if duck_db != 0.0f32 {
+            g *= wwise_dsp.math.db_to_lin(duck_db)
+        }
+        let gp = r.bus_prev_gain.lookup(bn_id) ?? g
+        r.bus_prev_gain.insert(bn_id, g)
+
+        let rows = r.bus_order[bi].to_parent.len()
+        if r.bus_order[bi].parent_idx is .Some(pidx) {
+            let pch = r.bus_order[pidx].layout.channels
+            let src = std.mem.replace(mut scratch.bus_buf[bi], [])
+            for ic in 0u64..rows {
+                if ic >= bch {
+                    break
+                }
+                let cols = r.bus_order[bi].to_parent[ic].len()
+                for o in 0u64..cols {
+                    if o < pch {
+                        let m = r.bus_order[bi].to_parent[ic][o]
+                        wwise_dsp.mixer.mix_channel(
+                            src[ic].view_of(),
+                            mut scratch.bus_buf[pidx][o].view_of_mut(),
+                            m * gp,
+                            m * g,
+                            fma
+                        )
+                    }
+                }
+            }
+            scratch.bus_buf[bi] = move src
+        } else {
+            for ic in 0u64..rows {
+                if ic >= bch {
+                    break
+                }
+                let cols = r.bus_order[bi].to_parent[ic].len()
+                for o in 0u64..cols {
+                    if o < oc {
+                        let m = r.bus_order[bi].to_parent[ic][o]
+                        wwise_dsp.mixer.mix_channel(
+                            scratch.bus_buf[bi][ic].view_of(),
+                            mut scratch.master[o].view_of_mut(),
+                            m * gp,
+                            m * g,
+                            fma
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    let rtpc_changed = false
+    for mi in 0u64..scratch.meter_updates.len() {
+        let upd = scratch.meter_updates[mi]
+        let changed = match r.gs.params.lookup(upd.0) {
+            .Some(prev_v) => std.f32.abs(prev_v - upd.1) > 1e-4f32
+            .None => true
+        }
+        if changed {
+            r.gs.set_rtpc(upd.0, upd.1)
+            rtpc_changed = true
+        }
+    }
+    out.reserve(wwise_engine.FRAME * oc)
+    for n in 0u64..wwise_engine.FRAME {
+        for c in 0u64..oc {
+            out.push(scratch.master[c][n])
+        }
+    }
+    r.scratch = move scratch
+    if rtpc_changed {
+        r.refresh_voices_rtpc(project)
+    }
+    r.now = f1
+}
+
+/// Render until every voice and pending action has finished (or `max_seconds`),
+/// returning interleaved `out_channels` samples.
+pub fn RendererState.render<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>
+) -> Vec<f32> needs { wwise_dsp.VdspFfi } fails { wwise_engine.EngineError } {
+    let out: Vec<f32> = []
+    let horizon = render_horizon(r)
+    while is_renderer_active(r, project) {
+        if r.now >= horizon {
+            add_note(mut r, "truncated_at_max_seconds")
+            break
+        }
+        r.render_frame(project, mut out)?
+        let _ = retire_done_voices(mut r)
+    }
+    for _ in 0u64..r.opts.tail_frames {
+        r.render_frame(project, mut out)?
+        let _ = retire_done_voices(mut r)
+    }
+    out
+}

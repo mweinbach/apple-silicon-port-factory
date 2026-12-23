@@ -1,0 +1,450 @@
+/// Binary SoundEngine API trace replayer for `NativeSoundEngine`.
+///
+/// Accepts raw trace byte slices and an `AudioDataSource` (e.g.
+/// `MemoryAudioSource`) for bank payloads referenced by load-bank records so
+/// replay stays completely free of filesystem capabilities.
+namespace wwise_engine.runtime
+
+/// Legacy 8-byte wire tag kept strictly for compatibility with existing trace captures.
+pub const TRACE_MAGIC: [u8; 8] = b"AW2AKT01"
+
+priv const TRACE_HEADER_LEN: u64 = 14u64
+
+/// Summary returned by `NativeSoundEngine.replay_trace`.
+pub struct TraceReplayReport {
+    pub records_total: u64
+    pub records_applied: u64
+    pub frames_rendered: u32
+    pub banks_loaded: u64
+    pub events_posted: u64
+    pub callbacks_fired: u64
+    pub samples: Vec<f32>
+}
+
+priv fn map_trace_bytes_err(
+    err: port_bytes.BytesError,
+    base_offset: u64,
+    needed: u64,
+    available: u64
+) -> wwise_engine.EngineError {
+    match err {
+        .UnexpectedEof | .OutOfBounds => .TruncatedRecord { offset: base_offset, needed, available }
+        .Overflow => .Overflow { detail: "trace payload length overflow" }
+        other => .Bytes(other)
+    }
+}
+
+priv fn tr_take(mut r: port_bytes.Reader, n: u64, rec_off: u64) -> [u8] from { r } fails { wwise_engine.EngineError } {
+    let rem = r.remaining()
+    try {
+        r.take(n)?
+    } catch {
+        e => fail map_trace_bytes_err(e, rec_off + r.pos(), n, rem)
+    }
+}
+
+priv fn tr_u8(mut r: port_bytes.Reader, rec_off: u64) -> u8 fails { wwise_engine.EngineError } {
+    let rem = r.remaining()
+    try { r.u8()? } catch { e => fail map_trace_bytes_err(e, rec_off + r.pos(), 1u64, rem) }
+}
+
+priv fn tr_bool(mut r: port_bytes.Reader, rec_off: u64) -> bool fails { wwise_engine.EngineError } {
+    tr_u8(mut r, rec_off)? != 0u8
+}
+
+priv fn tr_u16(mut r: port_bytes.Reader, rec_off: u64) -> u16 fails { wwise_engine.EngineError } {
+    let rem = r.remaining()
+    try { r.u16_le()? } catch { e => fail map_trace_bytes_err(e, rec_off + r.pos(), 2u64, rem) }
+}
+
+priv fn tr_u32(mut r: port_bytes.Reader, rec_off: u64) -> u32 fails { wwise_engine.EngineError } {
+    let rem = r.remaining()
+    try { r.u32_le()? } catch { e => fail map_trace_bytes_err(e, rec_off + r.pos(), 4u64, rem) }
+}
+
+priv fn tr_i32(mut r: port_bytes.Reader, rec_off: u64) -> i32 fails { wwise_engine.EngineError } {
+    tr_u32(mut r, rec_off)?.to_i32()
+}
+
+priv fn tr_u64(mut r: port_bytes.Reader, rec_off: u64) -> u64 fails { wwise_engine.EngineError } {
+    let rem = r.remaining()
+    try { r.u64_le()? } catch { e => fail map_trace_bytes_err(e, rec_off + r.pos(), 8u64, rem) }
+}
+
+priv fn tr_f32(mut r: port_bytes.Reader, rec_off: u64) -> f32 fails { wwise_engine.EngineError } {
+    std.f32.from_bits(tr_u32(mut r, rec_off)?)
+}
+
+priv fn tr_mul(a: u64, b: u64) -> u64 fails { wwise_engine.EngineError } {
+    try {
+        port_bytes.checked_mul_u64(a, b)?
+    } catch {
+        _ => fail .Overflow { detail: "trace count overflow" }
+    }
+}
+
+priv fn tr_wstr(mut r: port_bytes.Reader, rec_off: u64) -> str fails { wwise_engine.EngineError } {
+    let n = tr_u32(mut r, rec_off)?.to_u64()
+    let byte_len = tr_mul(n, 2u64)?
+    let rem = r.remaining()
+    try {
+        r.utf16_le_lossy(byte_len)?
+    } catch {
+        e => fail map_trace_bytes_err(e, rec_off + r.pos(), byte_len, rem)
+    }
+}
+
+priv fn tr_ext(mut r: port_bytes.Reader, rec_off: u64) -> wwise_engine.render.ExternalSourceDesc fails { wwise_engine.EngineError } {
+    let cookie = tr_u32(mut r, rec_off)?
+    let codec = tr_u32(mut r, rec_off)?
+    let file_id = tr_u32(mut r, rec_off)?
+    let _mem_size = tr_u32(mut r, rec_off)?
+    let _has_mem = tr_bool(mut r, rec_off)?
+    let path_s = tr_wstr(mut r, rec_off)?
+    let path_opt: Option<str> = if path_s.is_empty() { .None } else { .Some(move path_s) }
+    wwise_engine.render.ExternalSourceDesc {
+        cookie
+        codec
+        file_id
+        path: move path_opt
+        bytes: .None
+    }
+}
+
+priv fn map_pid(pid_map: Map<u32, u32>, pid: u32) -> u32 {
+    pid_map.lookup(pid) ?? pid
+}
+
+priv fn format_trace_bank_name(id: u32, size: u32, hash: u64) -> str {
+    let s: str = "bank_"
+    std.text.push_hex_u64(mut s, id.to_u64(), 8u64)
+    s.push("_")
+    std.text.push_u64(mut s, size.to_u64())
+    s.push("_")
+    std.text.push_hex_u64(mut s, hash, 16u64)
+    s.push(".bnk")
+    s
+}
+
+/// Replay a binary trace capture against `eng`, fetching bank blobs referenced
+/// by load-bank records (`op` `50` / `51`) from `bank_source` under the name
+/// `bank_<id:08x>_<size>_<hash:016x>.bnk`.
+///
+/// Fails with `EngineError.InvalidTraceMagic` on a bad header, or
+/// `EngineError.TruncatedRecord` if the trailing bytes contain an incomplete
+/// 14-byte record header or truncated record payload (never truncates silently).
+pub fn NativeSoundEngine.replay_trace<S: wwise_format.data.AudioDataSource, B: wwise_format.data.AudioDataSource>(
+    mut eng: NativeSoundEngine<S>,
+    trace_bytes: [u8],
+    bank_source: B,
+    tail_frames: u64
+) -> TraceReplayReport needs { wwise_dsp.VdspFfi } fails { wwise_engine.EngineError } {
+    if trace_bytes.len() < 8u64 {
+        fail .InvalidTraceMagic
+    }
+    for i in 0u64..8u64 {
+        if trace_bytes[i] != TRACE_MAGIC[i] {
+            fail .InvalidTraceMagic
+        }
+    }
+    let p = 8u64
+    let records_total = 0u64
+    let records_applied = 0u64
+    let banks_loaded = 0u64
+    let events_posted = 0u64
+    let samples: Vec<f32> = []
+    let pid_map: Map<u32, u32> = Map.new()
+
+    while p < trace_bytes.len() {
+        let avail = trace_bytes.len() - p
+        if avail < TRACE_HEADER_LEN {
+            fail .TruncatedRecord { offset: p, needed: TRACE_HEADER_LEN, available: avail }
+        }
+        let op = trace_bytes[p]
+        let ret = try {
+            port_bytes.read_u32_le(trace_bytes, p + 6u64)?
+        } catch {
+            e => fail .Bytes(e)
+        }
+        let len = (try {
+            port_bytes.read_u32_le(trace_bytes, p + 10u64)?
+        } catch {
+            e => fail .Bytes(e)
+        }).to_u64()
+        let payload_off = p + TRACE_HEADER_LEN
+        let payload_avail = trace_bytes.len() - payload_off
+        if len > payload_avail {
+            let needed = try {
+                port_bytes.checked_add_u64(TRACE_HEADER_LEN, len)?
+            } catch {
+                _ => fail .Overflow { detail: "trace record size overflow" }
+            }
+            fail .TruncatedRecord { offset: p, needed, available: avail }
+        }
+        let payload = trace_bytes[payload_off..payload_off + len]
+        p = payload_off + len
+        records_total += 1u64
+
+        let d = port_bytes.Reader.new(payload)
+        match op {
+            // Init, Term, MusicInit, MusicTerm, RegisterGlobalCallback, RegisterBusVolumeCallback
+            1u8 | 2u8 | 3u8 | 4u8 | 5u8 | 6u8 | 47u8 | 48u8 | 60u8 | 61u8 | 62u8 => {}
+            10u8 => {
+                let allow_sync = if d.remaining() >= 1u64 { tr_bool(mut d, payload_off)? } else { true }
+                let f = eng.render_audio(allow_sync)?
+                samples.append_copy(f)
+                records_applied += 1u64
+            }
+            11u8 => {
+                let _ = eng.register_game_obj(tr_u64(mut d, payload_off)?, .None)
+                records_applied += 1u64
+            }
+            12u8 => {
+                let _ = eng.unregister_game_obj(tr_u64(mut d, payload_off)?)
+                records_applied += 1u64
+            }
+            13u8 => {
+                let _ = eng.unregister_all_game_obj()
+                records_applied += 1u64
+            }
+            14u8 => {
+                let obj = tr_u64(mut d, payload_off)?
+                if d.remaining() < 0x34u64 {
+                    fail .TruncatedRecord {
+                        offset: payload_off + d.pos()
+                        needed: 0x34u64
+                        available: d.remaining()
+                    }
+                }
+                let raw = tr_take(mut d, 0x30u64, payload_off)?
+                let _ = eng.set_position_bytes(obj, raw)
+                let _flags = tr_i32(mut d, payload_off)?
+                records_applied += 1u64
+            }
+            15u8 => {
+                let obj = tr_u64(mut d, payload_off)?
+                let n = tr_u16(mut d, payload_off)?.to_u64()
+                let ty = tr_i32(mut d, payload_off)?
+                let _flags = tr_i32(mut d, payload_off)?
+                let raw = tr_take(mut d, tr_mul(n, 0x30u64)?, payload_off)?
+                let _ = eng.set_multiple_positions_bytes(obj, raw, n, ty)
+                records_applied += 1u64
+            }
+            16u8 => {
+                let n = tr_u32(mut d, payload_off)?.to_u64()
+                let _ = tr_mul(n, 8u64)?
+                if n > d.remaining() / 8u64 {
+                    fail .TruncatedRecord {
+                        offset: payload_off + d.pos()
+                        needed: n * 8u64
+                        available: d.remaining()
+                    }
+                }
+                let listeners: Vec<u64> = Vec.with_capacity(n)
+                for _ in 0u64..n {
+                    listeners.push(tr_u64(mut d, payload_off)?)
+                }
+                let _ = eng.set_default_listeners(listeners.view_of())
+                records_applied += 1u64
+            }
+            17u8 => {
+                let listener = tr_u64(mut d, payload_off)?
+                let probe = tr_u64(mut d, payload_off)?
+                let _ = eng.set_distance_probe(listener, probe)
+                records_applied += 1u64
+            }
+            18u8 => {
+                let obj = tr_u64(mut d, payload_off)?
+                let factor = tr_f32(mut d, payload_off)?
+                let _ = eng.set_scaling_factor(obj, factor)
+                records_applied += 1u64
+            }
+            19u8 => {
+                let em = tr_u64(mut d, payload_off)?
+                let li = tr_u64(mut d, payload_off)?
+                let obs = tr_f32(mut d, payload_off)?
+                let occ = tr_f32(mut d, payload_off)?
+                let _ = eng.set_object_obstruction_and_occlusion(em, li, obs, occ)
+                records_applied += 1u64
+            }
+            20u8 => {
+                let obj = tr_u64(mut d, payload_off)?
+                let n = tr_u32(mut d, payload_off)?.to_u64()
+                let raw = tr_take(mut d, tr_mul(n, 0x10u64)?, payload_off)?
+                let _ = eng.set_game_object_aux_send_bytes(obj, raw, n)
+                records_applied += 1u64
+            }
+            21u8 => {
+                let em = tr_u64(mut d, payload_off)?
+                let li = tr_u64(mut d, payload_off)?
+                let vol = tr_f32(mut d, payload_off)?
+                let _ = eng.set_game_object_output_bus_volume(em, li, vol)
+                records_applied += 1u64
+            }
+            30u8 => {
+                let id = tr_u32(mut d, payload_off)?
+                let val = tr_f32(mut d, payload_off)?
+                let obj = tr_u64(mut d, payload_off)?
+                let ms = tr_i32(mut d, payload_off)?
+                let curve = tr_i32(mut d, payload_off)?
+                let bypass = tr_bool(mut d, payload_off)?
+                let _ = eng.set_rtpc_value(id, val, obj, ms, curve, bypass)
+                records_applied += 1u64
+            }
+            31u8 => {
+                let id = tr_u32(mut d, payload_off)?
+                let val = tr_f32(mut d, payload_off)?
+                let pid = tr_u32(mut d, payload_off)?
+                let ms = tr_i32(mut d, payload_off)?
+                let curve = tr_i32(mut d, payload_off)?
+                let bypass = tr_bool(mut d, payload_off)?
+                let _ = eng.set_rtpc_value_by_playing_id(id, val, map_pid(pid_map, pid), ms, curve, bypass)
+                records_applied += 1u64
+            }
+            32u8 => {
+                let id = tr_u32(mut d, payload_off)?
+                let obj = tr_u64(mut d, payload_off)?
+                let ms = tr_i32(mut d, payload_off)?
+                let curve = tr_i32(mut d, payload_off)?
+                let bypass = tr_bool(mut d, payload_off)?
+                let _ = eng.reset_rtpc_value(id, obj, ms, curve, bypass)
+                records_applied += 1u64
+            }
+            33u8 => {
+                let grp = tr_u32(mut d, payload_off)?
+                let sw = tr_u32(mut d, payload_off)?
+                let obj = tr_u64(mut d, payload_off)?
+                let _ = eng.set_switch(grp, sw, obj)
+                records_applied += 1u64
+            }
+            34u8 => {
+                let grp = tr_u32(mut d, payload_off)?
+                let st = tr_u32(mut d, payload_off)?
+                let _ = eng.set_state(grp, st)
+                records_applied += 1u64
+            }
+            35u8 => {
+                let trig = tr_u32(mut d, payload_off)?
+                let obj = tr_u64(mut d, payload_off)?
+                let _ = eng.post_trigger(trig, obj)
+                records_applied += 1u64
+            }
+            40u8 => {
+                let ev = tr_u32(mut d, payload_off)?
+                let obj = tr_u64(mut d, payload_off)?
+                let flags = tr_u32(mut d, payload_off)?
+                let cb_va = tr_u64(mut d, payload_off)?
+                let cookie = tr_u64(mut d, payload_off)?
+                let custom_pid = tr_u32(mut d, payload_off)?
+                let n = tr_u32(mut d, payload_off)?.to_u64()
+                if n > d.remaining() / 21u64 {
+                    fail .TruncatedRecord {
+                        offset: payload_off + d.pos()
+                        needed: tr_mul(n, 21u64)?
+                        available: d.remaining()
+                    }
+                }
+                let exts: Vec<wwise_engine.render.ExternalSourceDesc> = Vec.with_capacity(n)
+                for _ in 0u64..n {
+                    exts.push(tr_ext(mut d, payload_off)?)
+                }
+                let req_pid = if ret != 0u32 { ret } else { custom_pid }
+                let assigned = eng.post_event(ev, obj, flags, cb_va, cookie, move exts, req_pid)
+                if ret != 0u32 && assigned != 0u32 {
+                    pid_map.insert(ret, assigned)
+                }
+                events_posted += 1u64
+                records_applied += 1u64
+            }
+            41u8 => {
+                let ev = tr_u32(mut d, payload_off)?
+                let act = tr_i32(mut d, payload_off)?
+                let obj = tr_u64(mut d, payload_off)?
+                let ms = tr_i32(mut d, payload_off)?
+                let curve = tr_i32(mut d, payload_off)?
+                let pid = tr_u32(mut d, payload_off)?
+                let _ = eng.execute_action_on_event(ev, act, obj, ms, curve, map_pid(pid_map, pid))
+                records_applied += 1u64
+            }
+            42u8 => {
+                let blen = tr_u32(mut d, payload_off)?.to_u64()
+                let raw_name = tr_take(mut d, blen, payload_off)?
+                let name = std.text.from_utf8_lossy(raw_name)
+                let act = tr_i32(mut d, payload_off)?
+                let obj = tr_u64(mut d, payload_off)?
+                let ms = tr_i32(mut d, payload_off)?
+                let curve = tr_i32(mut d, payload_off)?
+                let pid = tr_u32(mut d, payload_off)?
+                let _ = eng.execute_action_on_event_name(name, act, obj, ms, curve, map_pid(pid_map, pid))
+                records_applied += 1u64
+            }
+            43u8 => {
+                let ev = tr_u32(mut d, payload_off)?
+                let obj = tr_u64(mut d, payload_off)?
+                let ms = tr_i32(mut d, payload_off)?
+                let near = tr_bool(mut d, payload_off)?
+                let pid = tr_u32(mut d, payload_off)?
+                let _ = eng.seek_on_event(ev, obj, ms, near, map_pid(pid_map, pid))
+                records_applied += 1u64
+            }
+            44u8 => {
+                let ev = tr_u32(mut d, payload_off)?
+                let obj = tr_u64(mut d, payload_off)?
+                let pct = tr_f32(mut d, payload_off)?
+                let near = tr_bool(mut d, payload_off)?
+                let pid = tr_u32(mut d, payload_off)?
+                let _ = eng.seek_on_event_percent(ev, obj, pct, near, map_pid(pid_map, pid))
+                records_applied += 1u64
+            }
+            45u8 => {
+                eng.stop_all(tr_u64(mut d, payload_off)?)
+                records_applied += 1u64
+            }
+            46u8 => {
+                let pid = tr_u32(mut d, payload_off)?
+                let ms = tr_i32(mut d, payload_off)?
+                let curve = tr_i32(mut d, payload_off)?
+                eng.stop_playing_id(map_pid(pid_map, pid), ms, curve)
+                records_applied += 1u64
+            }
+            50u8 | 51u8 => {
+                let _ptr = tr_u64(mut d, payload_off)?
+                let size = tr_u32(mut d, payload_off)?
+                let id = tr_u32(mut d, payload_off)?
+                let hash = tr_u64(mut d, payload_off)?
+                let fname = format_trace_bank_name(id, size, hash)
+                let bytes = try {
+                    wwise_format.data.AudioDataSource.read(bank_source, fname)?
+                } catch {
+                    e => fail .Format(e)
+                }
+                let _ = eng.load_bank_bytes(move fname, move bytes)?
+                banks_loaded += 1u64
+                records_applied += 1u64
+            }
+            52u8 => {
+                let id = tr_u32(mut d, payload_off)?
+                let _ptr = tr_u64(mut d, payload_off)?
+                let _ty = tr_u32(mut d, payload_off)?
+                let _ = eng.unload_bank(id)
+                records_applied += 1u64
+            }
+            _ => {}
+        }
+    }
+
+    if tail_frames > 0u64 {
+        let tail = eng.render_frames(tail_frames)?
+        samples.append_copy(tail)
+    }
+
+    TraceReplayReport {
+        records_total
+        records_applied
+        frames_rendered: eng.frames_rendered()
+        banks_loaded
+        events_posted
+        callbacks_fired: eng.callbacks_fired_total()
+        samples
+    }
+}

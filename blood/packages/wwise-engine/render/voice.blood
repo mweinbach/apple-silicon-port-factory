@@ -1,0 +1,1135 @@
+/// Voice instantiation, media loading, spatialization, fade envelopes,
+/// virtual-voice limiting, and sample pulling.
+namespace wwise_engine.render
+
+/// Decode a `.wem` buffer into a buffered `Pcm` or streamable `StreamMedia`.
+pub fn load_wem_media(move buf: Vec<u8>) -> MediaAsset fails { wwise_engine.EngineError } {
+    let wem = try {
+        wwise_format.wem.Wem.parse(buf.view_of())?
+    } catch {
+        e => fail .Format(e)
+    }
+    if wwise_vorbis.vorbis.should_stream_vorbis(wem) {
+        let layout = wwise_dsp.speakers.Layout.from_wem(wem.channels, wem.channel_config_type, wem.channel_mask)
+        let loop_points = wem.loop_points
+        let akd_gain = wem.akd_gain()
+        let source = try {
+            wwise_vorbis.vorbis.VorbisStreamSource.new(move buf, wem)?
+        } catch {
+            e => fail .Codec(e)
+        }
+        return .Stream(StreamMedia { source, layout, loop_points, akd_gain })
+    }
+    .Buffered(decode_wem_to_pcm(buf.view_of())?)
+}
+
+/// Decode a `.wem` buffer completely into planar `Pcm`.
+pub fn decode_wem_to_pcm(buf: [u8]) -> Pcm fails { wwise_engine.EngineError } {
+    let wem = try {
+        wwise_format.wem.Wem.parse(buf)?
+    } catch {
+        e => fail .Format(e)
+    }
+    let d = try {
+        wwise_vorbis.decode_wem(buf)?
+    } catch {
+        e => fail .Codec(e)
+    }
+    let ch = d.channels.to_u64()
+    let denom = if ch > 0u64 { ch } else { 1u64 }
+    let frames = d.samples.len() / denom
+    let data: Vec<Vec<f32>> = Vec.with_capacity(ch)
+    for _ in 0u64..ch {
+        data.push(Vec.with_capacity(frames))
+    }
+    for f in 0u64..frames {
+        let base = f * ch
+        for c in 0u64..ch {
+            data[c].push(d.samples[base + c])
+        }
+    }
+    let layout = wwise_dsp.speakers.Layout.from_wem(wem.channels, wem.channel_config_type, wem.channel_mask)
+    Pcm {
+        rate: d.sample_rate
+        layout
+        data
+        loop_points: wem.loop_points
+        akd_gain: wem.akd_gain()
+    }
+}
+
+/// Normalize an external source virtual path: trim ASCII whitespace/NUL, convert
+/// backslashes to forward slashes, ASCII-lowercase, strip leading slashes, and
+/// append `.wem` if absent.
+pub fn normalize_external_path(raw: str) -> str {
+    let bytes: [u8] = raw
+    let start = 0u64
+    let end = bytes.len()
+    while start < end && is_trim_byte(bytes[start]) {
+        start += 1u64
+    }
+    while end > start && is_trim_byte(bytes[end - 1u64]) {
+        end -= 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start + 4u64)
+    let skipping_slash = true
+    for i in start..end {
+        let b = bytes[i]
+        let mapped = if b == '\\' {
+            '/'
+        } else if b >= 'A' && b <= 'Z' {
+            b + 32u8
+        } else {
+            b
+        }
+        if skipping_slash && mapped == '/' {
+            continue
+        }
+        skipping_slash = false
+        out.push_byte(mapped)
+    }
+    if out.is_empty() {
+        return ""
+    }
+    let s = std.text.from_utf8_lossy(out.view_of())
+    if !s.ends_with(".wem") {
+        s.push(".wem")
+    }
+    s
+}
+
+priv fn is_trim_byte(b: u8) -> bool {
+    b == 0u8 || b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn resolve_external_wem_bytes<S: wwise_format.data.AudioDataSource>(
+    sources: [S],
+    ext: ExternalSourceDesc
+) -> Vec<u8> fails { wwise_engine.EngineError } {
+    if ext.bytes is .Some(b) {
+        return b.clone()
+    }
+    if !sources.is_empty() {
+        if ext.path is .Some(raw_path) {
+            let norm = normalize_external_path(raw_path)
+            if !norm.is_empty() {
+                let cands = sources[0].external_candidates(norm)
+                for i in 0u64..cands.len() {
+                    if (try wwise_format.data.AudioDataSource.read(sources[0], cands[i])).ok() is .Some(b) {
+                        return b
+                    }
+                }
+            }
+        }
+        if ext.file_id != 0u32 {
+            let vpath = sources[0].media_vpath(ext.file_id)
+            if (try wwise_format.data.AudioDataSource.read(sources[0], vpath)).ok() is .Some(b) {
+                return b
+            }
+        }
+    }
+    let hex = wwise_engine.format_hex(ext.cookie.to_u64(), 1u64)
+    fail .AssetNotFound { detail: "external_source cookie=$hex file_id=${ext.file_id} not found" }
+}
+
+priv fn meta_of_pcm(p: Pcm) -> PcmMeta {
+    PcmMeta {
+        rate: p.rate
+        channels: p.data.len()
+        frames: p.frames()
+        layout: p.layout
+        loop_points: p.loop_points
+        akd_gain: p.akd_gain
+    }
+}
+
+priv fn meta_of_stream(sm: StreamMedia) -> PcmMeta {
+    PcmMeta {
+        rate: sm.source.sample_rate()
+        channels: sm.source.channels().to_u64()
+        frames: sm.source.total_frames()
+        layout: sm.layout
+        loop_points: sm.loop_points
+        akd_gain: sm.akd_gain
+    }
+}
+
+priv fn asset_into_owned_voice(move asset: MediaAsset) -> (PcmMeta, VoiceMedia) {
+    match move asset {
+        .Buffered(pcm) => {
+            let meta = meta_of_pcm(pcm)
+            (meta, .OwnedPcm(move pcm))
+        }
+        .Stream(sm) => {
+            let meta = meta_of_stream(sm)
+            let stream = sm.source.open(wwise_vorbis.vorbis.default_floor())
+            (meta, .OwnedStream(StreamedVorbis {
+                stream
+                layout: sm.layout
+                loop_points: sm.loop_points
+                akd_gain: sm.akd_gain
+            }))
+        }
+    }
+}
+
+/// Re-evaluate RTPCs, states, spatial matrices, filters, and node FX on all live voices.
+pub fn RendererState.refresh_voices_rtpc<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>
+) {
+    let saved_obj = r.gs.game_object_id
+    let saved_pid = r.gs.active_playing_id
+    let dummy_rng = wwise_dsp.rng.AkRng.new(0x1234u32)
+    for i in 0u64..r.voices.len() {
+        if r.voices[i].state == .Done {
+            continue
+        }
+        let sid = r.voices[i].sound_id
+        let v_obj = r.voices[i].game_object_id
+        let v_pid = r.voices[i].playing_id
+        r.gs.sync_for_object(v_obj, v_pid)
+        if (try wwise_engine.params.resolve(project, r.gs, sid, mut dummy_rng)).ok() is .Some(vp) {
+            let layout = r.voices[i].meta.layout
+            let (matrix, ray_dry, ray_user_aux, ray_game_aux, ray_lpf, ray_hpf) =
+                spatial_eval(mut r, project, layout, vp)
+            let out_bus_vol_db = r.gs.obj_output_bus_volume_db.lookup(wwise_engine.PairU64 { a: v_obj, b: 0u64 }) ?? 0.0f32
+            let (folded_out_vol, folded_out_lpf, folded_out_hpf) =
+                vp.fold_passthrough_buses(r.opts.bus_fx)
+            let akd_gain = r.voices[i].meta.akd_gain
+            r.voices[i].base_lin = voice_gain(vp.volume_db, vp.makeup_db, folded_out_vol + out_bus_vol_db)
+                * akd_gain
+                * ray_dry
+            r.voices[i].ray_user_aux = ray_user_aux
+            r.voices[i].ray_game_aux = ray_game_aux
+            r.voices[i].ray_lpf = ray_lpf
+            r.voices[i].ray_hpf = ray_hpf
+            r.voices[i].res.set_pitch(vp.pitch_cents, true)
+            r.voices[i].matrix = move matrix
+            let conn_lpf = wwise_dsp.clamp_f32(
+                wwise_engine.max_f32(vp.lpf + folded_out_lpf, ray_lpf),
+                0.0f32,
+                100.0f32,
+                0.0f32
+            )
+            let conn_hpf = wwise_dsp.clamp_f32(
+                wwise_engine.max_f32(vp.hpf + folded_out_hpf, ray_hpf),
+                0.0f32,
+                100.0f32,
+                0.0f32
+            )
+            if conn_lpf > 0.0f32 || conn_hpf > 0.0f32 {
+                let ch = r.voices[i].meta.channels
+                let prev_flt = std.mem.replace(mut r.voices[i].filter, .None)
+                if move prev_flt is .Some(flt) {
+                    flt.set_params(conn_lpf, conn_hpf, ch, wwise_engine.RATE)
+                    r.voices[i].filter = .Some(move flt)
+                } else {
+                    r.voices[i].filter = .Some(wwise_dsp.filter.ConnectionFilter.new(conn_lpf, conn_hpf, ch, wwise_engine.RATE))
+                }
+            } else {
+                r.voices[i].filter = .None
+            }
+            let old_fx = std.mem.replace(mut r.voices[i].node_fx, [])
+            let new_fx: Vec<(u8, wwise_engine.fx.FxInstance)> = Vec.with_capacity(vp.node_fx.len())
+            for fi in 0u64..vp.node_fx.len() {
+                let slot = vp.node_fx[fi].0
+                let fx_id = vp.node_fx[fi].1
+                let matched_pos: Option<u64> = .None
+                for oi in 0u64..old_fx.len() {
+                    if old_fx[oi].0 == slot && old_fx[oi].1.fx_id == fx_id {
+                        matched_pos = .Some(oi)
+                        break
+                    }
+                }
+                if matched_pos is .Some(pos) {
+                    if old_fx.try_remove(pos) is .Some(pair) {
+                        new_fx.push(move pair)
+                    }
+                } else if wwise_engine.fx.FxInstance.from_project(project, fx_id) is .Some(inst) {
+                    new_fx.push((slot, move inst))
+                }
+            }
+            r.voices[i].node_fx = move new_fx
+            r.voices[i].params = move vp
+        }
+    }
+    r.gs.game_object_id = saved_obj
+    r.gs.active_playing_id = saved_pid
+    r.bus_voices_seen = std.u64.MAX
+    r.bus_order_dirty = true
+}
+
+priv fn load_pcm<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    sound_id: u32
+) -> (PcmMeta, VoiceMedia) fails { wwise_engine.EngineError } {
+    let .Some(o) = project.node(sound_id) else {
+        fail .NotFound { kind: "node", id: sound_id }
+    }
+    let .Sound(s) = o.body else {
+        fail .InvalidNodeType { id: sound_id, expected: "Sound", actual: o.hirc_type }
+    }
+    load_source_pcm(mut r, project, s.source)?
+}
+
+priv fn open_cached_voice(r: RendererState, source_id: u32) -> Option<(PcmMeta, VoiceMedia)> {
+    if r.pcm_cache.get_view(source_id) is .Some(p) {
+        return .Some((meta_of_pcm(p), .CachedPcm(source_id)))
+    }
+    if r.stream_cache.get_view(source_id) is .Some(sm) {
+        let meta = meta_of_stream(sm)
+        let cursor = sm.source.open_cursor(wwise_vorbis.vorbis.default_floor())
+        return .Some((meta, .CachedStream { id: source_id, cursor }))
+    }
+    .None
+}
+
+priv fn load_source_pcm<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    src: wwise_format.bnk.hirc.Source
+) -> (PcmMeta, VoiceMedia) fails { wwise_engine.EngineError } {
+    if src.plugin_id == 0x0008_0001u32 {
+        let ext_idx: Option<u64> = .None
+        for i in 0u64..r.cur_ext_sources.len() {
+            let e = r.cur_ext_sources[i]
+            if e.cookie == src.source_id || e.cookie == 0u32 {
+                ext_idx = .Some(i)
+                break
+            }
+        }
+        if ext_idx.is_none() && !r.cur_ext_sources.is_empty() {
+            ext_idx = .Some(0u64)
+        }
+        if ext_idx is .Some(idx) {
+            if idx < r.cur_ext_decoded.len() {
+                if r.cur_ext_decoded[idx] is .Some(media) {
+                    return asset_into_owned_voice(media.clone())
+                }
+            }
+            let buf = resolve_external_wem_bytes(project.source_slice(), r.cur_ext_sources[idx])?
+            let asset = load_wem_media(move buf)?
+            return asset_into_owned_voice(move asset)
+        }
+        if open_cached_voice(r, src.source_id) is .Some(pair) {
+            return move pair
+        }
+        fail .UnsupportedSource { detail: "external_source without descriptor at PostEvent" }
+    }
+    if open_cached_voice(r, src.source_id) is .Some(pair) {
+        return move pair
+    }
+    if src.plugin_type() != 1u32 {
+        let pname = wwise_format.bnk.plugin_name(src.plugin_id)
+        let phex = wwise_engine.format_hex(src.plugin_id.to_u64(), 1u64)
+        fail .UnsupportedSource { detail: "source plugin $pname ($phex)" }
+    }
+    let .Some(loc) = project.locate_media(src) else {
+        fail .NotFound { kind: "media", id: src.source_id }
+    }
+    let buf = project.read_media(loc)?
+    let media = load_wem_media(move buf)?
+    r.insert_media_if_absent(src.source_id, move media)
+    if open_cached_voice(r, src.source_id) is .Some(pair) {
+        return move pair
+    }
+    fail .NotFound { kind: "media_cache", id: src.source_id }
+}
+
+priv fn start_sound<S: wwise_format.data.AudioDataSource>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    id: u32,
+    at: u64,
+    fade: Option<Fade>
+) -> Option<u64> fails { wwise_engine.EngineError } {
+    if r.voices.len() >= wwise_engine.MAX_VOICES {
+        fail .VoiceLimitExceeded { limit: wwise_engine.MAX_VOICES }
+    }
+    let .Some(o) = project.node(id) else {
+        fail .NotFound { kind: "node", id }
+    }
+    let .Sound(s) = o.body else {
+        fail .InvalidNodeType { id, expected: "Sound", actual: o.hirc_type }
+    }
+    let source_id = s.source.source_id
+    let loops = s.node.props.get_raw(wwise_format.bnk.hirc.prop.LOOP) ?? 1u32
+    let has_random_loop = for ri in 0u64..s.node.ranged.entries.len() {
+        if s.node.ranged.entries[ri].0 == wwise_format.bnk.hirc.prop.LOOP {
+            break true
+        }
+    } else {
+        false
+    }
+    let params = wwise_engine.params.resolve(project, r.gs, id, mut r.rng)?
+    let pnotes = params.notes.items_view()
+    for ni in 0u64..pnotes.len() {
+        r.notes.insert(pnotes[ni].clone())
+    }
+    let pcm_res = try load_pcm(mut r, project, id)
+    let (meta, media) = match move pcm_res {
+        .Ok(pair) => move pair
+        .Err(e) => {
+            add_note(mut r, "unsupported_source: $e")
+            return .Some(at)
+        }
+    }
+    if has_random_loop {
+        add_note(mut r, "random_loop")
+    }
+    let n = meta.frames
+    let ls = 0u64
+    let le = n
+    if loops != 1u32 {
+        if meta.loop_points is .Some(lp) {
+            ls = lp.0.to_u64()
+            le = wwise_engine.min_u64(lp.1.to_u64(), n)
+            add_note(mut r, "smpl_loop")
+        }
+    }
+    let segments: Vec<(u64, u64)> = [(0u64, le)]
+    if loops == 0u32 {
+        segments.push((ls, le))
+        add_note(mut r, "infinite_loop")
+    } else {
+        let li = 1u32
+        while li < loops {
+            segments.push((ls, le))
+            li += 1u32
+        }
+        if le < n {
+            segments.push((le, n))
+        }
+    }
+    let ch = meta.channels
+    let rate = meta.rate
+    let res = wwise_dsp.resample.Resampler.new(ch, rate, r.opts.resampler_fma)
+    res.set_pitch(params.pitch_cents, false)
+    if params.pitch_cents != 0.0f32 {
+        add_note(mut r, "pitch")
+    }
+    let total_in = 0u64
+    for si in 0u64..segments.len() {
+        total_in = std.u64.saturating_add(total_in, std.u64.saturating_sub(segments[si].1, segments[si].0))
+    }
+    let out_len = if res.mode == .Bypass {
+        total_in
+    } else {
+        wwise_dsp.resample.Resampler.output_len(total_in, res.step)
+    }
+    let end: Option<u64> = if loops == 0u32 { .None } else { .Some(std.u64.saturating_add(at, out_len)) }
+    let (matrix, ray_dry, ray_user_aux, ray_game_aux, ray_lpf, ray_hpf) =
+        spatial_eval(mut r, project, meta.layout, params)
+    let out_bus_vol_db = r.gs.obj_output_bus_volume_db.lookup(wwise_engine.PairU64 { a: r.cur_game_obj, b: 0u64 }) ?? 0.0f32
+    let (folded_out_vol, folded_out_lpf, folded_out_hpf) =
+        params.fold_passthrough_buses(r.opts.bus_fx)
+    let akd_gain = meta.akd_gain
+    let base_lin = voice_gain(params.volume_db, params.makeup_db, folded_out_vol + out_bus_vol_db) * akd_gain * ray_dry
+    if akd_gain != 1.0f32 {
+        add_note(mut r, "akd_gain")
+    }
+    let conn_lpf = wwise_dsp.clamp_f32(
+        wwise_engine.max_f32(params.lpf + folded_out_lpf, ray_lpf),
+        0.0f32,
+        100.0f32,
+        0.0f32
+    )
+    let conn_hpf = wwise_dsp.clamp_f32(
+        wwise_engine.max_f32(params.hpf + folded_out_hpf, ray_hpf),
+        0.0f32,
+        100.0f32,
+        0.0f32
+    )
+    let filter: Option<wwise_dsp.filter.ConnectionFilter> = if conn_lpf > 0.0f32 || conn_hpf > 0.0f32 {
+        .Some(wwise_dsp.filter.ConnectionFilter.new(conn_lpf, conn_hpf, ch, wwise_engine.RATE))
+    } else {
+        .None
+    }
+    let empty_extra: [u32] = []
+    let chain = build_node_chain(project, id, empty_extra)
+    let f_in: Option<Fade> = match fade {
+        .Some(f) => if f.len == 0u64 { .None } else { .Some(f) }
+        .None => .None
+    }
+    r.log.push("t=$at sound $id src $source_id ${ch}ch ${rate}Hz $n frames loops=$loops")
+    let node_fx = instantiate_node_fx(project, params.node_fx.view_of())
+    r.voices.push(Voice {
+        sound_id: id
+        playing_id: r.cur_playing_id
+        event_id: r.cur_event_id
+        game_object_id: r.cur_game_obj
+        chain
+        params
+        meta
+        media
+        start: at
+        state: .Scheduled
+        evicted_by_limit: false
+        segments
+        seg: 0u64
+        seg_pos: 0u64
+        res
+        base_lin
+        ray_user_aux
+        ray_game_aux
+        ray_lpf
+        ray_hpf
+        prev_gain: .None
+        aux_prev_gain: Map.new()
+        aux_filters: Map.new()
+        node_fx
+        fade_in: f_in
+        fade_out: .None
+        stop_at: .None
+        end
+        matrix
+        filter
+        pause_fade: .None
+        clip_origin_sample: 0u64
+        clip_automations: []
+    })
+    r.bus_order_dirty = true
+    end
+}
+
+priv fn bus_layout(r: RendererState, buses: [wwise_engine.params.BusLink], start_i: u64) -> wwise_dsp.speakers.Layout {
+    for i in start_i..buses.len() {
+        if wwise_dsp.speakers.Layout.from_config(buses[i].channel_config) is .Some(l) {
+            return l
+        }
+    }
+    device_layout(r)
+}
+
+priv fn device_layout(r: RendererState) -> wwise_dsp.speakers.Layout {
+    if r.opts.out_channels == 1u64 {
+        wwise_dsp.speakers.MONO
+    } else {
+        wwise_dsp.speakers.STEREO
+    }
+}
+
+priv fn spatial_eval<S>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    layout: wwise_dsp.speakers.Layout,
+    vp: wwise_engine.params.VoiceParams
+) -> (Vec<Vec<f32>>, f32, f32, f32, f32, f32) {
+    if vp.positioning.panner_type() != 0u8 {
+        add_note(mut r, "panner_type_${vp.positioning.panner_type()}")
+    }
+    if r.opts.out_channels != 2u64 {
+        add_note(mut r, "non_stereo_output")
+    }
+    let out = bus_layout(r, vp.buses.view_of(), 0u64)
+    if layout.channels > 2u64 {
+        let mhex = wwise_engine.format_hex(layout.mask.to_u64(), 1u64)
+        add_note(mut r, "multichannel_${layout.channels}ch_$mhex")
+    }
+    let (m2d, notes) = wwise_dsp.speakers.direct_matrix(layout, out, vp.center_pct / 100.0f32)
+    for ni in 0u64..notes.len() {
+        add_note(mut r, notes[ni].clone())
+    }
+    let .Some(emitter) = r.gs.emitter else {
+        return (move m2d, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32)
+    }
+    if !vp.is_3d() {
+        return (move m2d, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32)
+    }
+    let ray = wwise_dsp.spatial.atten.ray_geometry(
+        r.gs.listener,
+        r.gs.listener_scaling,
+        emitter,
+        r.gs.emitter_scaling
+    )
+    ray.occlusion = r.gs.occlusion
+    ray.obstruction = r.gs.obstruction
+    ray.diffraction = r.gs.diffraction
+    ray.transmission = r.gs.transmission
+    let att: Option<wwise_dsp.spatial.atten.AttenModel> =
+        if vp.positioning.enable_attenuation() && vp.attenuation_id != 0u32 {
+            match project.attenuation(vp.attenuation_id) {
+                .Some(o) => match o.body {
+                    .Attenuation(a) => .Some(wwise_dsp.spatial.atten.AttenModel.new(a))
+                    _ => .None
+                }
+                .None => .None
+            }
+        } else {
+            .None
+        }
+    let proj = wwise_dsp.spatial.atten.ProjectCurves.from_env(project.env_curves())
+    let cone_ovr = wwise_dsp.spatial.atten.ConeOverride {
+        volume: vp.cone_volume
+        lpf: vp.cone_lpf
+        hpf: vp.cone_hpf
+    }
+    let spread = 0.0f32
+    let focus = 0.0f32
+    let height_spread = false
+    if att is .Some(a) {
+        wwise_dsp.spatial.atten.ray_gains_with(mut ray, a, proj, cone_ovr, true)
+        spread = (a.eval_slot(wwise_dsp.spatial.atten.slot.SPREAD, ray.distance) ?? 0.0f32) * 0.01f32
+        focus = (a.eval_slot(wwise_dsp.spatial.atten.slot.FOCUS, ray.distance) ?? 0.0f32) * 0.01f32
+        height_spread = a.height_spread
+    } else {
+        wwise_dsp.spatial.atten.ray_gains_without(mut ray, proj, true)
+    }
+    let ray3d = wwise_dsp.spatial.panner.Ray3d {
+        front: ray.front_l
+        top: ray.top_l
+        pos: ray.pos_l
+        spread: wwise_dsp.clamp_f32(spread, 0.0f32, 1.0f32, 0.0f32)
+        focus: wwise_dsp.clamp_f32(focus, 0.0f32, 1.0f32, 0.0f32)
+        mask: std.u32.MAX
+    }
+    let pp = wwise_dsp.spatial.panner.PanParams {
+        center: vp.center_pct * 0.01f32
+        pan_lr: vp.pan_lr
+        pan_bf: vp.pan_fr
+        pan_du: 0.0f32
+        spat_mix: wwise_dsp.clamp_f32(vp.spat_mix * 0.01f32, 0.0f32, 1.0f32, 1.0f32)
+        spat_mode: vp.positioning.spatialization_mode()
+        panner_type: vp.positioning.panner_type()
+        height_spread
+    }
+    let setup = wwise_dsp.spatial.vbap.SpeakerSetup.standard_surround()
+    let in_cfg = wwise_dsp.spatial.panner.Cfg {
+        n: layout.channels.to_u32()
+        kind: layout.kind.to_u32()
+        mask: layout.mask
+    }
+    let out_cfg = wwise_dsp.spatial.panner.Cfg {
+        n: out.channels.to_u32()
+        kind: out.kind.to_u32()
+        mask: out.mask
+    }
+    let m3d = wwise_dsp.spatial.panner.positioning_matrix(setup, ray3d, pp, in_cfg, out_cfg, m2d.view_of())
+    (move m3d, ray.dry, ray.user_aux, ray.game_aux, ray.lpf, ray.hpf)
+}
+
+/// Active transition fade ratio (`0..1`) modeling single-transition handoff precedence:
+/// `fade_out` > `pause_fade` > `fade_in`.
+priv fn voice_fade_ratio(v: Voice, t: u64) -> f32 {
+    if v.fade_out is .Some(fo) {
+        if fo.0.elapsed(t) > 0u64 {
+            return fo.0.value(fo.1, 0.0f32, t)
+        }
+    }
+    if v.pause_fade is .Some(pf) {
+        if pf.0.elapsed(t) > 0u64 {
+            return pf.0.value(pf.1, if pf.2 { 0.0f32 } else { 1.0f32 }, t)
+        }
+    }
+    if v.fade_in is .Some(fi) {
+        return fi.value(0.0f32, 1.0f32, t)
+    }
+    1.0f32
+}
+
+priv fn voice_envelope(v: Voice, t: u64) -> f32 {
+    let g = voice_fade_ratio(v, t)
+    if !v.clip_automations.is_empty() {
+        let (auto_gain, _, _) = wwise_engine.music.eval_clip_automations(
+            v.clip_automations.view_of(),
+            v.clip_origin_sample,
+            t
+        )
+        g *= auto_gain
+    }
+    if v.stop_at is .Some(s) {
+        if t >= s {
+            g = 0.0f32
+        }
+    }
+    g
+}
+
+priv fn voice_in_limit_scope(v: Voice, lim: wwise_engine.params.InstanceLimit) -> bool {
+    if lim.is_bus {
+        for i in 0u64..v.params.buses.len() {
+            if v.params.buses[i].id == lim.scope_id {
+                return true
+            }
+        }
+        false
+    } else {
+        vec_u32_contains(v.chain.view_of(), lim.scope_id)
+    }
+}
+
+priv fn virtualize_voice(mut v: Voice, evicted: bool) {
+    v.state = .Virtual
+    v.evicted_by_limit = evicted
+    v.prev_gain = .Some(0.0f32)
+    if v.params.virtual_queue_behavior == 0u8 {
+        v.seg = 0u64
+        v.seg_pos = 0u64
+        v.res.reset()
+    }
+}
+
+priv fn enforce_voice_limits_and_thresholds<S>(
+    mut r: RendererState,
+    project: wwise_engine.project.Project<S>,
+    f0: u64,
+    f1: u64
+) {
+    let thresh_db = project.volume_threshold_db
+    for vi in 0u64..r.voices.len() {
+        let st = r.voices[vi].state
+        if st == .Done || st == .Paused || r.voices[vi].start >= f1 {
+            continue
+        }
+        if r.voices[vi].stop_at is .Some(s) {
+            if s <= f0 {
+                r.voices[vi].state = .Done
+                continue
+            }
+        }
+        if st == .Scheduled {
+            r.voices[vi].state = .Playing
+        }
+        let btb = r.voices[vi].params.below_threshold_behavior
+        if btb != 0u8 {
+            let bl = r.voices[vi].base_lin
+            let eff_db = if bl <= 0.0f32 {
+                -96.3f32
+            } else {
+                wwise_dsp.math.fast_pow_to_db(bl * bl)
+            }
+            if eff_db < thresh_db {
+                if btb == 1u8 {
+                    r.voices[vi].state = .Done
+                } else if btb == 2u8 {
+                    if r.voices[vi].state != .Virtual {
+                        virtualize_voice(mut r.voices[vi], false)
+                    }
+                } else if btb == 3u8 {
+                    if r.voices[vi].end.is_some() {
+                        r.voices[vi].state = .Done
+                    } else if r.voices[vi].state != .Virtual {
+                        virtualize_voice(mut r.voices[vi], false)
+                    }
+                }
+            } else if r.voices[vi].state == .Virtual && !r.voices[vi].evicted_by_limit {
+                r.voices[vi].state = .Playing
+                if r.voices[vi].params.virtual_queue_behavior == 0u8 {
+                    r.voices[vi].seg = 0u64
+                    r.voices[vi].seg_pos = 0u64
+                    r.voices[vi].res.reset()
+                }
+            }
+        }
+    }
+
+    let limits: Vec<wwise_engine.params.InstanceLimit> = []
+    for vi in 0u64..r.voices.len() {
+        let v = r.voices[vi]
+        if v.state == .Done || v.state == .Paused || v.start >= f1 {
+            continue
+        }
+        for li in 0u64..v.params.instance_limits.len() {
+            let lim = v.params.instance_limits[li]
+            let exists = for ei in 0u64..limits.len() {
+                if limits[ei].scope_id == lim.scope_id && limits[ei].is_bus == lim.is_bus {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !exists {
+                limits.push(lim)
+            }
+        }
+    }
+    if limits.is_empty() {
+        return
+    }
+
+    for li in 0u64..limits.len() {
+        let lim = limits[li]
+        let max_inst = lim.max_instances.to_u64()
+        loop {
+            let playing_indices: Vec<u64> = []
+            for vi in 0u64..r.voices.len() {
+                if r.voices[vi].state == .Playing && r.voices[vi].start < f1 && voice_in_limit_scope(r.voices[vi], lim) {
+                    playing_indices.push(vi)
+                }
+            }
+            if playing_indices.len() <= max_inst {
+                break
+            }
+            let victim = playing_indices[0]
+            let victim_prio = r.voices[victim].params.effective_priority(project, r.gs)
+            for pi in 1u64..playing_indices.len() {
+                let idx = playing_indices[pi]
+                let prio = r.voices[idx].params.effective_priority(project, r.gs)
+                let is_worse = if std.f32.abs(prio - victim_prio) > 1e-4f32 {
+                    prio < victim_prio
+                } else if lim.kill_newest {
+                    r.voices[idx].start > r.voices[victim].start
+                        || (r.voices[idx].start == r.voices[victim].start && idx > victim)
+                } else {
+                    r.voices[idx].start < r.voices[victim].start
+                        || (r.voices[idx].start == r.voices[victim].start && idx < victim)
+                }
+                if is_worse {
+                    victim = idx
+                    victim_prio = prio
+                }
+            }
+            let btb = r.voices[victim].params.below_threshold_behavior
+            let is_inf = r.voices[victim].end.is_none()
+            if lim.use_virtual_behavior && (btb == 0u8 || btb == 2u8 || (btb == 3u8 && is_inf)) {
+                virtualize_voice(mut r.voices[victim], true)
+            } else {
+                r.voices[victim].state = .Done
+            }
+        }
+        loop {
+            let playing_count = 0u64
+            for vi in 0u64..r.voices.len() {
+                if r.voices[vi].state == .Playing && r.voices[vi].start < f1 && voice_in_limit_scope(r.voices[vi], lim) {
+                    playing_count += 1u64
+                }
+            }
+            if playing_count >= max_inst {
+                break
+            }
+            let best_idx: Option<u64> = .None
+            let best_prio = -1.0f32
+            for vi in 0u64..r.voices.len() {
+                let v = r.voices[vi]
+                if v.state == .Virtual && v.evicted_by_limit && v.start < f1 && voice_in_limit_scope(v, lim) {
+                    let prio = v.params.effective_priority(project, r.gs)
+                    let take = match best_idx {
+                        .None => true
+                        .Some(bi) => prio > best_prio || (prio == best_prio && vi < bi)
+                    }
+                    if take {
+                        best_idx = .Some(vi)
+                        best_prio = prio
+                    }
+                }
+            }
+            let .Some(idx) = best_idx else { break }
+            r.voices[idx].state = .Playing
+            r.voices[idx].evicted_by_limit = false
+            if r.voices[idx].params.virtual_queue_behavior == 0u8 {
+                r.voices[idx].seg = 0u64
+                r.voices[idx].seg_pos = 0u64
+                r.voices[idx].res.reset()
+            }
+        }
+    }
+}
+
+priv fn ms_to_samples(ms: f32) -> u64 {
+    if !(ms > 0.0f32) {
+        return 0u64
+    }
+    wwise_engine.f64_to_u64_clamped(std.f64.round(ms.to_f64() * wwise_engine.RATE.to_f64() / 1000.0f64))
+}
+
+priv fn start_fade_out(mut v: Voice, f: Fade) {
+    let prev_end = (f.start / wwise_engine.FRAME) * wwise_engine.FRAME
+    let from = if v.state == .Paused {
+        0.0f32
+    } else {
+        voice_fade_ratio(v, prev_end)
+    }
+    v.fade_out = .Some((f, wwise_dsp.clamp_f32(from, 0.0f32, 1.0f32, 0.0f32)))
+}
+
+priv fn stop_voice(mut v: Voice, at: u64, len: u64, curve: u32) {
+    if (v.state == .Scheduled && v.start >= at) || v.state == .Paused {
+        v.state = .Done
+        return
+    }
+    let f = Fade { start: at, len, curve }
+    start_fade_out(mut v, f)
+    v.stop_at = .Some(f.end())
+}
+
+priv fn pause_voice(mut v: Voice, at: u64, len: u64, curve: u32) {
+    let prev_end = (at / wwise_engine.FRAME) * wwise_engine.FRAME
+    let from = wwise_dsp.clamp_f32(voice_fade_ratio(v, prev_end), 0.0f32, 1.0f32, 0.0f32)
+    let eff_len = wwise_engine.max_u64(len, wwise_engine.FRAME)
+    v.pause_fade = .Some((Fade { start: at, len: eff_len, curve }, from, true))
+}
+
+priv fn resume_voice(mut v: Voice, at: u64, len: u64, curve: u32) {
+    if v.state == .Paused {
+        v.state = .Playing
+        v.pause_fade = .Some((Fade { start: at, len, curve }, 0.0f32, false))
+    } else if v.state == .Playing {
+        if v.pause_fade is .Some(pf) {
+            if pf.2 {
+                let prev_end = (at / wwise_engine.FRAME) * wwise_engine.FRAME
+                let from = wwise_dsp.clamp_f32(voice_fade_ratio(v, prev_end), 0.0f32, 1.0f32, 0.0f32)
+                v.pause_fade = .Some((Fade { start: at, len, curve }, from, false))
+            }
+        }
+    }
+}
+
+priv fn seek_voice(mut v: Voice, pos: u64) {
+    let acc = 0u64
+    for i in 0u64..v.segments.len() {
+        let seg = v.segments[i]
+        let len = std.u64.saturating_sub(seg.1, seg.0)
+        if pos >= acc && pos - acc < len {
+            v.seg = i
+            v.seg_pos = pos - acc
+            return
+        }
+        acc = std.u64.saturating_add(acc, len)
+    }
+    v.seg = v.segments.len()
+}
+
+priv fn pull_voice(
+    mut v: Voice,
+    pcm_cache: Map<u32, Pcm>,
+    stream_cache: Map<u32, StreamMedia>,
+    mut buf: Vec<Vec<f32>>,
+    ch: u64,
+    offset: u64,
+    n: u64
+) -> u64 {
+    let produced = 0u64
+    let infinite_last = v.end.is_none()
+    let media = std.mem.replace(mut v.media, .CachedPcm(0u32))
+    while produced < n {
+        if v.seg >= v.segments.len() {
+            if infinite_last && !v.segments.is_empty() {
+                v.seg = v.segments.len() - 1u64
+                v.seg_pos = 0u64
+            } else {
+                break
+            }
+        }
+        let seg_pair = v.segments[v.seg]
+        let s = seg_pair.0 + v.seg_pos
+        let b = seg_pair.1
+        if s >= b {
+            v.seg += 1u64
+            v.seg_pos = 0u64
+            continue
+        }
+        let in_len = b - s
+        let out_slice = buf.slice_mut(0u64, ch)
+        let consumed = 0u64
+        let p = 0u64
+        let stop_loop = false
+        match move media {
+            .CachedPcm(id) => {
+                if pcm_cache.get_view(id) is .Some(pcm) {
+                    let (c, pr) = v.res.process(pcm.data.view_of(), s, in_len, mut out_slice, offset + produced, n - produced)
+                    consumed = c
+                    p = pr
+                } else {
+                    stop_loop = true
+                }
+                media = .CachedPcm(id)
+            }
+            .OwnedPcm(pcm) => {
+                let (c, pr) = v.res.process(pcm.data.view_of(), s, in_len, mut out_slice, offset + produced, n - produced)
+                consumed = c
+                p = pr
+                media = .OwnedPcm(move pcm)
+            }
+            .CachedStream { id, cursor } => {
+                if stream_cache.get_view(id) is .Some(sm) {
+                    let ok = true
+                    if cursor.position() != s {
+                        ok = (try cursor.seek(sm.source, s)).is_ok()
+                    }
+                    if ok {
+                        let peek_res = try cursor.peek_buffered(sm.source)
+                        if peek_res is .Ok(triple) {
+                            let cs = triple.1
+                            let ce = triple.2
+                            if cs == ce {
+                                stop_loop = true
+                            } else {
+                                let avail = wwise_engine.min_u64(ce - cs, in_len)
+                                let (c, pr) = v.res.process(triple.0, cs, avail, mut out_slice, offset + produced, n - produced)
+                                cursor.consume(c)
+                                consumed = c
+                                p = pr
+                            }
+                        } else {
+                            stop_loop = true
+                        }
+                    } else {
+                        stop_loop = true
+                    }
+                } else {
+                    stop_loop = true
+                }
+                media = .CachedStream { id, cursor }
+            }
+            .OwnedStream(sv) => {
+                let ok = true
+                if sv.stream.position() != s {
+                    ok = (try sv.stream.seek(s)).is_ok()
+                }
+                if ok {
+                    let peek_res = try sv.stream.peek_buffered()
+                    if peek_res is .Ok(triple) {
+                        let cs = triple.1
+                        let ce = triple.2
+                        if cs == ce {
+                            stop_loop = true
+                        } else {
+                            let avail = wwise_engine.min_u64(ce - cs, in_len)
+                            let (c, pr) = v.res.process(triple.0, cs, avail, mut out_slice, offset + produced, n - produced)
+                            sv.stream.consume(c)
+                            consumed = c
+                            p = pr
+                        }
+                    } else {
+                        stop_loop = true
+                    }
+                } else {
+                    stop_loop = true
+                }
+                media = .OwnedStream(move sv)
+            }
+        }
+        v.seg_pos += consumed
+        produced += p
+        if stop_loop || (consumed == 0u64 && p == 0u64) {
+            break
+        }
+    }
+    v.media = move media
+    produced
+}
+
+priv fn advance_voice(
+    mut v: Voice,
+    pcm_cache: Map<u32, Pcm>,
+    stream_cache: Map<u32, StreamMedia>,
+    n: u64
+) -> u64 {
+    let produced = 0u64
+    let infinite_last = v.end.is_none()
+    let media = std.mem.replace(mut v.media, .CachedPcm(0u32))
+    while produced < n {
+        if v.seg >= v.segments.len() {
+            if infinite_last && !v.segments.is_empty() {
+                v.seg = v.segments.len() - 1u64
+                v.seg_pos = 0u64
+            } else {
+                break
+            }
+        }
+        let seg_pair = v.segments[v.seg]
+        let s = seg_pair.0 + v.seg_pos
+        let b = seg_pair.1
+        if s >= b {
+            v.seg += 1u64
+            v.seg_pos = 0u64
+            continue
+        }
+        let in_len = b - s
+        let want = n - produced
+        let consumed = 0u64
+        let p = 0u64
+        let stop_loop = false
+        if v.res.mode == .Bypass {
+            let step = wwise_engine.min_u64(in_len, want)
+            consumed = step
+            p = step
+        } else {
+            match move media {
+                .CachedPcm(id) => {
+                    if pcm_cache.get_view(id) is .Some(pcm) {
+                        let (c, pr) = v.res.skip(pcm.data.view_of(), s, in_len, want)
+                        consumed = c
+                        p = pr
+                    } else {
+                        stop_loop = true
+                    }
+                    media = .CachedPcm(id)
+                }
+                .OwnedPcm(pcm) => {
+                    let (c, pr) = v.res.skip(pcm.data.view_of(), s, in_len, want)
+                    consumed = c
+                    p = pr
+                    media = .OwnedPcm(move pcm)
+                }
+                .CachedStream { id, cursor } => {
+                    if stream_cache.get_view(id) is .Some(sm) {
+                        let ok = true
+                        if cursor.position() != s {
+                            ok = (try cursor.seek(sm.source, s)).is_ok()
+                        }
+                        if ok {
+                            let peek_res = try cursor.peek_buffered(sm.source)
+                            if peek_res is .Ok(triple) {
+                                let cs = triple.1
+                                let ce = triple.2
+                                if cs == ce {
+                                    stop_loop = true
+                                } else {
+                                    let avail = wwise_engine.min_u64(ce - cs, in_len)
+                                    let (c, pr) = v.res.skip(triple.0, cs, avail, want)
+                                    cursor.consume(c)
+                                    consumed = c
+                                    p = pr
+                                }
+                            } else {
+                                stop_loop = true
+                            }
+                        } else {
+                            stop_loop = true
+                        }
+                    } else {
+                        stop_loop = true
+                    }
+                    media = .CachedStream { id, cursor }
+                }
+                .OwnedStream(sv) => {
+                    let ok = true
+                    if sv.stream.position() != s {
+                        ok = (try sv.stream.seek(s)).is_ok()
+                    }
+                    if ok {
+                        let peek_res = try sv.stream.peek_buffered()
+                        if peek_res is .Ok(triple) {
+                            let cs = triple.1
+                            let ce = triple.2
+                            if cs == ce {
+                                stop_loop = true
+                            } else {
+                                let avail = wwise_engine.min_u64(ce - cs, in_len)
+                                let (c, pr) = v.res.skip(triple.0, cs, avail, want)
+                                sv.stream.consume(c)
+                                consumed = c
+                                p = pr
+                            }
+                        } else {
+                            stop_loop = true
+                        }
+                    } else {
+                        stop_loop = true
+                    }
+                    media = .OwnedStream(move sv)
+                }
+            }
+        }
+        v.seg_pos += consumed
+        produced += p
+        if stop_loop || (consumed == 0u64 && p == 0u64) {
+            break
+        }
+    }
+    v.media = move media
+    produced
+}
