@@ -356,6 +356,21 @@ pub fn co_create_guid(pguid: u64) -> i32 needs { BcryptRngSys, port_guest_mem.Gu
     S_OK
 }
 
+/// `UuidCreate(puuid)` / `UuidCreateSequential(puuid)` — writes an RFC 4122/9562
+/// v4 UUID using the OS CSPRNG and returns an `RPC_STATUS` (`RPC_S_OK = 0` or
+/// `RPC_S_INVALID_ARG = 87`).
+pub fn uuid_create(puuid: u64) -> u32 needs { BcryptRngSys, port_guest_mem.GuestMemSys } {
+    if co_create_guid(puuid) == S_OK { 0u32 } else { 87u32 }
+}
+
+/// `UuidCreateNil(puuid)` — writes the all-zero nil UUID (16 bytes).
+pub fn uuid_create_nil(puuid: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if puuid == 0 || !is_valid_guest_span(puuid, 16) {
+        return 87u32
+    }
+    if guest_write_guid(puuid, port_bytes.Guid.nil()) { 0u32 } else { 87u32 }
+}
+
 /// Parse a strictly braced Win32 GUID string `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`
 /// (38 ASCII characters, case-insensitive hex) via `port_bytes.Guid.parse`.
 priv fn guid_from_braced_wstr(

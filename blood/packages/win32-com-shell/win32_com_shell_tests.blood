@@ -411,6 +411,15 @@ test "guid v4 bits and unaligned string round trip" {
         assert is_equal_guid(g1_va, g1_va) == 1
         assert is_equal_guid(0, g1_va) == 0
 
+        assert uuid_create(0) == 87u32
+        assert uuid_create(g3_va) == 0u32
+        assert is_equal_guid(g3_va, g1_va) == 0
+        let g3 = guest_read_guid(g3_va) ?? port_bytes.Guid.nil()
+        assert ((g3.data3 >> 12) & 0xFu16) == 4u16
+        assert (g3.data4[0] & 0xC0u8) == 0x80u8
+        assert uuid_create_nil(g3_va) == 0u32
+        assert (guest_read_guid(g3_va) ?? g3) == port_bytes.Guid.nil()
+
         let g1 = guest_read_guid(g1_va) ?? port_bytes.Guid.nil()
         assert ((g1.data3 >> 12) & 0xFu16) == 4u16
         assert ((guest_rd_u8(g1_va + 7) ?? 0u8) & 0xF0u8) == 0x40u8
@@ -1062,10 +1071,10 @@ test "dispatch registration across eight dlls host call stack args and destroy" 
         let stride: u64 = 16
         let total = register_exports_table(mut reg, base, stride)?
         assert total == COM_SHELL_TOTAL_EXPORT_COUNT.to_u64()
-        assert total == 82
-        assert reg.builtin_count() == 88
-        // bcryptprimitives.dll canonicalizes into bcrypt.dll (7 canonical DLLs, 8 source DLL names).
-        assert reg.dll_count() == 7
+        assert total == 85
+        assert reg.builtin_count() == 91
+        // bcryptprimitives.dll canonicalizes into bcrypt.dll (8 canonical DLLs, 9 source DLL names).
+        assert reg.dll_count() == 8
 
         for i in 0u64..COM_SHELL_UNIQUE_EXPORT_COUNT.to_u64() {
             let id = i.to_u32()

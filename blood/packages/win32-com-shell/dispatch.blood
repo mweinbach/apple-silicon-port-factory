@@ -208,6 +208,9 @@ pub const EXP_PATH_BUILD_ROOT_W: u32 = 65
 pub const EXP_PATH_GET_DRIVE_NUMBER_W: u32 = 66
 pub const EXP_PATH_ADD_EXTENSION_W: u32 = 67
 pub const EXP_PATH_RENAME_EXTENSION_W: u32 = 68
+pub const EXP_UUID_CREATE: u32 = 69
+pub const EXP_UUID_CREATE_SEQUENTIAL: u32 = 70
+pub const EXP_UUID_CREATE_NIL: u32 = 71
 
 pub const OLE32_EXPORT_COUNT: u32 = 15
 pub const COMBASE_EXPORT_COUNT: u32 = 13
@@ -217,14 +220,15 @@ pub const SHLWAPI_EXPORT_COUNT: u32 = 24
 pub const BCRYPT_EXPORT_COUNT: u32 = 3
 pub const BCRYPTPRIMITIVES_EXPORT_COUNT: u32 = 1
 pub const VERSION_EXPORT_COUNT: u32 = 6
+pub const RPCRT4_EXPORT_COUNT: u32 = 3
 
-/// Number of unique dispatch IDs (`0..69`).
-pub const COM_SHELL_UNIQUE_EXPORT_COUNT: u32 = 69
-/// Total `(dll, symbol)` registrations across all 8 DLLs (`15+13+15+5+24+3+1+6 = 82`).
-pub const COM_SHELL_TOTAL_EXPORT_COUNT: u32 = 82
+/// Number of unique dispatch IDs (`0..72`).
+pub const COM_SHELL_UNIQUE_EXPORT_COUNT: u32 = 72
+/// Total `(dll, symbol)` registrations across all 9 DLLs (`15+13+15+5+24+3+1+6+3 = 85`).
+pub const COM_SHELL_TOTAL_EXPORT_COUNT: u32 = 85
 
-/// Canonical unique export names indexed by `EXP_*` (`0..61`).
-pub const COM_SHELL_EXPORT_NAMES: [str; 69] = [
+/// Canonical unique export names indexed by `EXP_*` (`0..72`).
+pub const COM_SHELL_EXPORT_NAMES: [str; 72] = [
     "CoInitialize",
     "CoInitializeEx",
     "CoUninitialize",
@@ -294,6 +298,9 @@ pub const COM_SHELL_EXPORT_NAMES: [str; 69] = [
     "PathGetDriveNumberW",
     "PathAddExtensionW",
     "PathRenameExtensionW",
+    "UuidCreate",
+    "UuidCreateSequential",
+    "UuidCreateNil",
 ]
 
 /// The 13 `ole32.dll` export IDs also exported directly by `combase.dll` on Windows 10/11.
@@ -324,6 +331,7 @@ pub fn primary_dll_for_id(id: u32) -> Option<str> {
     if id < 60 { return .Some(VERSION_DLL) }
     if id >= 60 && id <= 64 { return .Some(OLEAUT32_DLL) }
     if id >= 65 && id <= 68 { return .Some(SHLWAPI_DLL) }
+    if id >= 69 && id <= 71 { return .Some(RPCRT4_DLL) }
     .None
 }
 
@@ -571,6 +579,8 @@ pub fn dispatch_com_shell_by_id(
         EXP_PATH_GET_DRIVE_NUMBER_W => .Return(path_get_drive_number_w(args.arg(0)).cast_unsigned())
         EXP_PATH_ADD_EXTENSION_W => .Return(path_add_extension_w(args.arg(0), args.arg(1)).cast_unsigned())
         EXP_PATH_RENAME_EXTENSION_W => .Return(path_rename_extension_w(args.arg(0), args.arg(1)).cast_unsigned())
+        EXP_UUID_CREATE | EXP_UUID_CREATE_SEQUENTIAL => .Return(uuid_create(args.arg(0)))
+        EXP_UUID_CREATE_NIL => .Return(uuid_create_nil(args.arg(0)))
 
         _ => .Unimplemented
     }
