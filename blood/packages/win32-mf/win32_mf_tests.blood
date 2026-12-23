@@ -1,0 +1,1057 @@
+/// Unit and integration tests for `win32_mf`.
+///
+/// Covers `MF_VERSION`, `MF_E_*` `HRESULT`s, `MF_ATTRIBUTE_TYPE`, exact IIDs
+/// and `MF_MT_*` GUIDs, COM vtable slot counts on `PROT_RW` pages,
+/// `MFStartup`/`MFShutdown`/`MFLockPlatform`/`MFUnlockPlatform` lifecycle and
+/// `MF_E_PLATFORM_NOT_INITIALIZED` guard, `IMFAttributes` (all 7 types,
+/// `PROPVARIANT` `GetItem`/`SetItem`, `CompareItem`, all 5 `Compare` modes,
+/// `GetItemByIndex`, `CopyAllItems`, `DeleteItem`, `DeleteAllItems`,
+/// `GetAllocatedString`/`GetAllocatedBlob`, `xmm2` `SetDouble`),
+/// `IMFMediaType` + `MFInitMediaTypeFromWaveFormatEx` /
+/// `MFCreateWaveFormatExFromMFMediaType` round-trips, frame-rate conversions,
+/// `IMFMediaBuffer` + `MFCreateAlignedMemoryBuffer`, `IMFSample` multi-buffer
+/// `GetTotalLength`/`CopyToBuffer`/`ConvertToContiguousBuffer`,
+/// `MFCreateMediaEvent` + `MFCreateEventQueue` (sync + async + shutdown),
+/// `MFCreateAsyncResult` (incl. `GetStateNoAddRef`), work queues,
+/// `MFTRegisterLocal`/`MFTEnumEx`, `MFGetSystemTime`, `IMFDXGIDeviceManager`,
+/// `mfreadwrite.dll` & `mf.dll` honest failure exports, `DllRegistry` +
+/// `dispatch_va` `[rsp + 0x20 + k * 8]`, unaligned `+1` guest buffers,
+/// stale-pointer rejection, retired-VA quarantine, and idempotent `destroy()`.
+namespace win32_mf
+
+priv const TEST_BUF_LEN: u64 = 65_536
+priv const SENTINEL_PTR: u64 = 0xDEAD_BEEF_CAFE_BABE
+priv const SENTINEL_U32: u32 = 0xCAFE_1234
+
+priv fn alloc_scratch() -> u64 needs { port_guest_mem.GuestMemSys } {
+    match (try port_guest_mem.vm_alloc(0u64, TEST_BUF_LEN, port_guest_mem.PROT_RW, false)) {
+        .Ok(va) => va
+        .Err(_) => {
+            assert false
+            0u64
+        }
+    }
+}
+
+priv fn free_scratch(va: u64) needs { port_guest_mem.GuestMemSys } {
+    assert (try port_guest_mem.vm_free(va, TEST_BUF_LEN)).is_ok()
+}
+
+priv fn call_vtbl(
+    mut st: MfState,
+    obj_va: u64,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(vtbl) = guest_rd_u64(obj_va) else {
+        assert false
+        return 0u64
+    }
+    let .Some(thunk) = guest_rd_u64(vtbl + slot * 8u64) else {
+        assert false
+        return 0u64
+    }
+    match dispatch_va(mut st, thunk, args) {
+        .Some(rax) => rax
+        .None => {
+            assert false
+            0u64
+        }
+    }
+}
+
+priv fn call_vtbl_hr(
+    mut st: MfState,
+    obj_va: u64,
+    slot: u64,
+    args: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(call_vtbl(mut st, obj_va, slot, args)).cast_signed()
+}
+
+priv fn call_export(
+    mut st: MfState,
+    name: str,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(va) = export_va(name) else {
+        assert false
+        return 0u64
+    }
+    match dispatch_va(mut st, va, args) {
+        .Some(rax) => rax
+        .None => {
+            assert false
+            0u64
+        }
+    }
+}
+
+priv fn call_export_hr(
+    mut st: MfState,
+    name: str,
+    args: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(call_export(mut st, name, args)).cast_signed()
+}
+
+priv fn write_utf16_ascii(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..text.len() {
+        assert guest_wr_u16(va + i * 2u64, text.byte(i).to_u16())
+    }
+    assert guest_wr_u16(va + text.len() * 2u64, 0u16)
+}
+
+test "media foundation constants hresults iids and guids match spec" {
+    assert ABI_VERSION == 1u32
+    assert MF_VERSION == 0x0002_0070u32
+    assert ((MF_SDK_VERSION << 16) | MF_API_VERSION) == MF_VERSION
+    assert DISPATCH_BASE == 0xFFFF_4D46_5000_0000u64
+    assert DISPATCH_STRIDE == 16u64
+
+    assert MF_ATTRIBUTE_DOUBLE == 5u32
+    assert MF_ATTRIBUTE_IUNKNOWN == 13u32
+    assert MF_ATTRIBUTE_UINT32 == 19u32
+    assert MF_ATTRIBUTE_UINT64 == 21u32
+    assert MF_ATTRIBUTE_STRING == 31u32
+    assert MF_ATTRIBUTE_GUID == 72u32
+    assert MF_ATTRIBUTE_BLOB == 4113u32
+
+    assert MF_E_PLATFORM_NOT_INITIALIZED.cast_unsigned() == 0xC00D_36B0u32
+    assert MF_E_BUFFERTOOSMALL.cast_unsigned() == 0xC00D_36B1u32
+    assert MF_E_INVALIDREQUEST.cast_unsigned() == 0xC00D_36B2u32
+    assert MF_E_UNSUPPORTED_REPRESENTATION.cast_unsigned() == 0xC00D_36B7u32
+    assert MF_E_NO_MORE_TYPES.cast_unsigned() == 0xC00D_36B9u32
+    assert MF_E_INVALIDTYPE.cast_unsigned() == 0xC00D_36BDu32
+    assert MF_E_UNSUPPORTED_BYTESTREAM_TYPE.cast_unsigned() == 0xC00D_36C4u32
+    assert MF_E_NO_SAMPLE_TIMESTAMP.cast_unsigned() == 0xC00D_36C8u32
+    assert MF_E_NO_SAMPLE_DURATION.cast_unsigned() == 0xC00D_36C9u32
+    assert MF_E_INVALID_STREAM_DATA.cast_unsigned() == 0xC00D_36CBu32
+    assert MF_E_NOT_FOUND.cast_unsigned() == 0xC00D_36D5u32
+    assert MF_E_BAD_STARTUP_VERSION.cast_unsigned() == 0xC00D_36E3u32
+    assert MF_E_ATTRIBUTENOTFOUND.cast_unsigned() == 0xC00D_36E6u32
+    assert MF_E_INVALID_WORKQUEUE.cast_unsigned() == 0xC00D_36FFu32
+    assert MF_E_OUT_OF_RANGE.cast_unsigned() == 0xC00D_3702u32
+    assert MF_E_NO_EVENTS_AVAILABLE.cast_unsigned() == 0xC00D_3E80u32
+    assert MF_E_END_OF_STREAM.cast_unsigned() == 0xC00D_3E84u32
+    assert MF_E_SHUTDOWN.cast_unsigned() == 0xC00D_3E85u32
+    assert MF_E_TOPO_CODEC_NOT_FOUND.cast_unsigned() == 0xC00D_5212u32
+    assert MF_E_DXGI_DEVICE_NOT_INITIALIZED.cast_unsigned() == 0x8004_1000u32
+    assert MF_E_DXGI_NEW_VIDEO_DEVICE.cast_unsigned() == 0x8004_1001u32
+    assert MF_E_DXGI_VIDEO_DEVICE_LOCKED.cast_unsigned() == 0x8004_1002u32
+    assert E_NOT_SUFFICIENT_BUFFER.cast_unsigned() == 0x8007_007Au32
+
+    assert IID_IUNKNOWN.to_string() == "00000000-0000-0000-c000-000000000046"
+    assert IID_IMFATTRIBUTES.to_string() == "2cd2d921-c447-44a7-a13c-4adabfc247e3"
+    assert IID_IMFMEDIATYPE.to_string() == "44ae0fa8-ea31-4109-8d2e-4cae4997c555"
+    assert IID_IMFMEDIABUFFER.to_string() == "045fa593-8799-42b8-bc8d-8968c6453507"
+    assert IID_IMFSAMPLE.to_string() == "c40a00f2-b93a-4d80-ae8c-5a1c634f58e4"
+    assert IID_IMFMEDIAEVENT.to_string() == "df598932-f10c-4e39-bba2-c308f101daa3"
+    assert IID_IMFMEDIAEVENTQUEUE.to_string() == "36f846fc-2256-48b6-b58e-e2b638316581"
+    assert IID_IMFASYNCRESULT.to_string() == "ac6b7889-0740-4d51-8619-905994a55cc6"
+    assert IID_IMFDXGIDEVICEMANAGER.to_string() == "eb533d5d-2db6-40f8-97a9-494692014f07"
+    assert IID_IMFSOURCEREADER.to_string() == "70ae66f2-c809-4e4f-8915-bdcb406b7993"
+
+    let attr_le = IID_IMFATTRIBUTES.to_le_bytes()
+    assert attr_le[0] == 0x21u8 && attr_le[1] == 0xD9u8 && attr_le[2] == 0xD2u8 && attr_le[3] == 0x2Cu8
+    assert attr_le[4] == 0x47u8 && attr_le[5] == 0xC4u8 && attr_le[6] == 0xA7u8 && attr_le[7] == 0x44u8
+
+    assert MF_MT_MAJOR_TYPE.to_string() == "48eba18e-f8c9-4687-bf11-0a74c9f96a8f"
+    assert MF_MT_SUBTYPE.to_string() == "f7e34c9a-42e8-4714-b74b-cb29d72c35e5"
+    assert MF_MT_FRAME_SIZE.to_string() == "1652c33d-d6b2-4012-b834-72030849a37d"
+    assert MF_MT_FRAME_RATE.to_string() == "c459a2e8-3d2c-4e44-b132-fee5156c7bb0"
+    assert MF_MT_PIXEL_ASPECT_RATIO.to_string() == "c6376a1e-8d0a-4027-be45-6d9a0ad39bb6"
+    assert MF_MT_INTERLACE_MODE.to_string() == "e2724bb8-e676-4806-b4b2-a8d6efb44ccd"
+    assert MF_MT_AUDIO_NUM_CHANNELS.to_string() == "37e48bf5-645e-4c5b-89de-ada9e29b696a"
+    assert MF_MT_AUDIO_SAMPLES_PER_SECOND.to_string() == "5faeeae7-0290-4c31-9e8a-c534f68d9dba"
+    assert MF_MT_AUDIO_BITS_PER_SAMPLE.to_string() == "f2deb57f-40fa-4764-aa33-ed4f2d1ff669"
+    assert MF_MT_AUDIO_BLOCK_ALIGNMENT.to_string() == "322de230-9eeb-43bd-ab7a-ff412251541d"
+    assert MF_MT_AUDIO_AVG_BYTES_PER_SECOND.to_string() == "1aab75c8-cfef-451c-ab95-ac034b8e1731"
+    assert MF_MEDIA_TYPE_AUDIO.to_string() == "73647561-0000-0010-8000-00aa00389b71"
+    assert MF_MEDIA_TYPE_VIDEO.to_string() == "73646976-0000-0010-8000-00aa00389b71"
+
+    assert IMFATTRIBUTES_VTABLE_SLOTS == 33u32
+    assert IMFMEDIATYPE_VTABLE_SLOTS == 38u32
+    assert IMFMEDIABUFFER_VTABLE_SLOTS == 8u32
+    assert IMFSAMPLE_VTABLE_SLOTS == 47u32
+    assert IMFMEDIAEVENT_VTABLE_SLOTS == 37u32
+    assert IMFMEDIAEVENTQUEUE_VTABLE_SLOTS == 10u32
+    assert IMFASYNCRESULT_VTABLE_SLOTS == 8u32
+    assert IMFDXGIDEVICEMANAGER_VTABLE_SLOTS == 10u32
+    assert IMFSOURCEREADER_VTABLE_SLOTS == 14u32
+}
+
+test "startup shutdown refcount lock platform and not initialized guard" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = MfState.new()
+        let mem = alloc_scratch()
+        let out_va = mem + 0x10
+
+        assert st.startup_count() == 0u32
+        assert !st.is_platform_active()
+        assert guest_wr_u64(out_va, SENTINEL_PTR)
+        assert mf_create_attributes(mut st, out_va, 4) == MF_E_PLATFORM_NOT_INITIALIZED
+        assert guest_rd_u64(out_va) == .Some(0u64)
+        assert mf_allocate_work_queue(mut st, out_va) == MF_E_PLATFORM_NOT_INITIALIZED
+        assert mf_lock_platform(mut st) == MF_E_PLATFORM_NOT_INITIALIZED
+        assert mf_unlock_platform(mut st) == MF_E_PLATFORM_NOT_INITIALIZED
+        assert mf_create_event_queue(mut st, out_va) == MF_E_PLATFORM_NOT_INITIALIZED
+
+        // Invalid startup versions are rejected.
+        assert mf_startup(mut st, 0x0002_006Fu32, MFSTARTUP_FULL) == MF_E_BAD_STARTUP_VERSION
+        assert mf_startup(mut st, 0x0003_0070u32, MFSTARTUP_FULL) == MF_E_BAD_STARTUP_VERSION
+        assert st.startup_count() == 0u32
+
+        // Nested startup refcounting (incl. Vista compatibility version).
+        assert mf_startup(mut st, MF_VERSION, MFSTARTUP_FULL) == S_OK
+        assert mf_startup(mut st, MF_VERSION_VISTA, MFSTARTUP_LITE) == S_OK
+        assert st.startup_count() == 2u32
+        assert st.is_platform_active()
+
+        // MFLockPlatform keeps platform active across MFShutdown until unlocked.
+        assert mf_lock_platform(mut st) == S_OK
+        assert st.platform_locks() == 1u32
+        assert mf_shutdown(mut st) == S_OK
+        assert st.startup_count() == 1u32
+        assert mf_shutdown(mut st) == S_OK
+        assert st.startup_count() == 0u32
+        assert st.is_platform_active()
+        assert mf_unlock_platform(mut st) == S_OK
+        assert !st.is_platform_active()
+        assert mf_create_attributes(mut st, out_va, 1) == MF_E_PLATFORM_NOT_INITIALIZED
+
+        // Extra shutdown while stopped is a safe no-op.
+        assert mf_shutdown(mut st) == S_OK
+        assert st.startup_count() == 0u32
+
+        st.destroy()
+        assert st.is_destroyed()
+        assert mf_startup(mut st, MF_VERSION, 0) == MF_E_SHUTDOWN
+        st.destroy()
+        free_scratch(mem)
+    }
+}
+
+test "attributes all seven types compare copy index and delete with unaligned buffers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = MfState.new()
+        assert mf_startup(mut st, MF_VERSION, 0) == S_OK
+        let mem = alloc_scratch()
+        // Intentionally use +1 unaligned addresses across all guest buffers.
+        let pp1 = mem + 0x01
+        let pp2 = mem + 0x11
+        let key_u32 = mem + 0x101
+        let key_u64 = mem + 0x111
+        let key_dbl = mem + 0x121
+        let key_guid = mem + 0x131
+        let key_str = mem + 0x141
+        let key_blob = mem + 0x151
+        let key_unk = mem + 0x161
+        let key_miss = mem + 0x171
+        let out_va = mem + 0x201
+        let str_in = mem + 0x301
+        let str_out = mem + 0x401
+        let blob_in = mem + 0x501
+        let blob_out = mem + 0x601
+        let pv_va = mem + 0x701
+        let rsp = mem + 0x1001
+
+        assert guest_write_guid(key_u32, MF_MT_AUDIO_NUM_CHANNELS)
+        assert guest_write_guid(key_u64, MF_MT_FRAME_SIZE)
+        assert guest_write_guid(key_dbl, MF_MT_FRAME_RATE)
+        assert guest_write_guid(key_guid, MF_MT_MAJOR_TYPE)
+        assert guest_write_guid(key_str, MF_MT_PIXEL_ASPECT_RATIO)
+        assert guest_write_guid(key_blob, MF_MT_USER_DATA)
+        assert guest_write_guid(key_unk, MF_MT_INTERLACE_MODE)
+        assert guest_write_guid(key_miss, MF_MT_SUBTYPE)
+
+        assert call_export_hr(mut st, "MFCreateAttributes", Win64Args.from_host_call(pp1, 4, 0, 0, 0)) == S_OK
+        assert call_export_hr(mut st, "MFCreateAttributes", Win64Args.from_host_call(pp2, 2, 0, 0, 0)) == S_OK
+        let a1 = guest_rd_u64(pp1) ?? 0u64
+        let a2 = guest_rd_u64(pp2) ?? 0u64
+        assert a1 != 0 && a2 != 0 && a1 != a2
+
+        // Missing attribute probe via GetItem(key, NULL).
+        assert call_vtbl_hr(mut st, a1, 3, Win64Args.from_host_call(a1, key_u32, 0, 0, 0)) == MF_E_ATTRIBUTENOTFOUND
+
+        // Set all 7 attribute types (SetDouble via xmm2).
+        assert call_vtbl_hr(mut st, a1, 21, Win64Args.from_host_call(a1, key_u32, 6, 0, 0)) == S_OK
+        let frame_sz: u64 = (1920u64 << 32) | 1080u64
+        assert call_vtbl_hr(mut st, a1, 22, Win64Args.from_host_call(a1, key_u64, frame_sz, 0, 0)) == S_OK
+        let pi: f64 = 3.141592653589793
+        assert call_vtbl_hr(mut st, a1, 23, Win64Args.from_host_call_xmm2(a1, key_dbl, pi, 0, 0)) == S_OK
+        assert guest_write_guid(out_va, MF_MEDIA_TYPE_VIDEO)
+        assert call_vtbl_hr(mut st, a1, 24, Win64Args.from_host_call(a1, key_guid, out_va, 0, 0)) == S_OK
+        write_utf16_ascii(str_in, "HelloMF")
+        assert call_vtbl_hr(mut st, a1, 25, Win64Args.from_host_call(a1, key_str, str_in, 0, 0)) == S_OK
+        let raw_blob: [u8; 5] = [0x10u8, 0x22, 0x33, 0x44, 0x55]
+        assert guest_write_bytes(blob_in, raw_blob)
+        assert call_vtbl_hr(mut st, a1, 26, Win64Args.from_host_call(a1, key_blob, blob_in, 5, 0)) == S_OK
+        assert call_vtbl_hr(mut st, a1, 27, Win64Args.from_host_call(a1, key_unk, a2, 0, 0)) == S_OK
+
+        // Verify types, existence, values, and wrong-type rejection.
+        assert call_vtbl_hr(mut st, a1, 3, Win64Args.from_host_call(a1, key_u32, 0, 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, a1, 4, Win64Args.from_host_call(a1, key_dbl, out_va, 0, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(MF_ATTRIBUTE_DOUBLE)
+        assert call_vtbl_hr(mut st, a1, 7, Win64Args.from_host_call(a1, key_u64, out_va, 0, 0)) == MF_E_INVALIDTYPE
+        assert call_vtbl_hr(mut st, a1, 7, Win64Args.from_host_call(a1, key_u32, out_va, 0, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(6u32)
+        assert call_vtbl_hr(mut st, a1, 8, Win64Args.from_host_call(a1, key_u64, out_va, 0, 0)) == S_OK
+        assert guest_rd_u64(out_va) == .Some(frame_sz)
+        assert call_vtbl_hr(mut st, a1, 9, Win64Args.from_host_call(a1, key_dbl, out_va, 0, 0)) == S_OK
+        assert guest_rd_u64(out_va) == .Some(std.f64.to_bits(pi))
+        assert call_vtbl_hr(mut st, a1, 10, Win64Args.from_host_call(a1, key_guid, out_va, 0, 0)) == S_OK
+        assert guest_read_guid(out_va) == .Some(MF_MEDIA_TYPE_VIDEO)
+
+        // String length, GetString (too small & exact via [rsp + 0x20]), GetAllocatedString.
+        assert call_vtbl_hr(mut st, a1, 11, Win64Args.from_host_call(a1, key_str, out_va, 0, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(7u32)
+        assert guest_wr_u64(rsp + 0x20, out_va)
+        assert call_vtbl_hr(mut st, a1, 12, Win64Args.from_host_call(a1, key_str, str_out, 7, rsp)) == E_NOT_SUFFICIENT_BUFFER
+        assert call_vtbl_hr(mut st, a1, 12, Win64Args.from_host_call(a1, key_str, str_out, 8, rsp)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(7u32)
+        assert guest_rd_u16(str_out) == .Some(0x0048u16)
+        assert guest_rd_u16(str_out + 14) == .Some(0u16)
+        let alloc_str_ptr = mem + 0x221
+        assert call_vtbl_hr(mut st, a1, 13, Win64Args.from_host_call(a1, key_str, alloc_str_ptr, out_va, 0)) == S_OK
+        let sptr = guest_rd_u64(alloc_str_ptr) ?? 0u64
+        assert sptr != 0 && guest_rd_u32(out_va) == .Some(7u32)
+        assert st.task_mem_free(sptr)
+
+        // Blob size, GetBlob (too small & exact via [rsp + 0x20]), GetAllocatedBlob.
+        assert call_vtbl_hr(mut st, a1, 14, Win64Args.from_host_call(a1, key_blob, out_va, 0, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(5u32)
+        assert call_vtbl_hr(mut st, a1, 15, Win64Args.from_host_call(a1, key_blob, blob_out, 4, rsp)) == MF_E_BUFFERTOOSMALL
+        assert guest_rd_u32(out_va) == .Some(5u32)
+        assert call_vtbl_hr(mut st, a1, 15, Win64Args.from_host_call(a1, key_blob, blob_out, 5, rsp)) == S_OK
+        let got_blob = guest_read_bytes(blob_out, 5) ?? Vec.new()
+        assert got_blob.len() == 5 && got_blob[0] == 0x10u8 && got_blob[4] == 0x55u8
+        let alloc_blob_ptr = mem + 0x231
+        assert call_vtbl_hr(mut st, a1, 16, Win64Args.from_host_call(a1, key_blob, alloc_blob_ptr, out_va, 0)) == S_OK
+        let bptr = guest_rd_u64(alloc_blob_ptr) ?? 0u64
+        assert bptr != 0 && guest_rd_u32(out_va) == .Some(5u32)
+        assert st.task_mem_free(bptr)
+
+        // GetUnknown QI + refcount check.
+        let iid_va = mem + 0x241
+        assert guest_write_guid(iid_va, IID_IMFATTRIBUTES)
+        let got_unk_va = mem + 0x261
+        assert call_vtbl_hr(mut st, a1, 17, Win64Args.from_host_call(a1, key_unk, iid_va, got_unk_va, 0)) == S_OK
+        assert guest_rd_u64(got_unk_va) == .Some(a2)
+        assert call_vtbl(mut st, a2, 2, Win64Args.from_host_call(a2, 0, 0, 0, 0)) == 2u64
+
+        // SetItem / GetItem / CompareItem (and reject unsupported VT_I4).
+        assert guest_zero(pv_va, PROPVARIANT_SIZE)
+        assert guest_wr_u16(pv_va, VT_I4) && guest_wr_i32(pv_va + 8, -7)
+        assert call_vtbl_hr(mut st, a1, 18, Win64Args.from_host_call(a1, key_miss, pv_va, 0, 0)) == E_INVALIDARG
+        assert call_vtbl_hr(mut st, a1, 3, Win64Args.from_host_call(a1, key_u32, pv_va, 0, 0)) == S_OK
+        assert guest_rd_u16(pv_va) == .Some(VT_UI4) && guest_rd_u32(pv_va + 8) == .Some(6u32)
+        assert call_vtbl_hr(mut st, a1, 5, Win64Args.from_host_call(a1, key_u32, pv_va, out_va, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(1u32)
+        assert call_vtbl_hr(mut st, a1, 5, Win64Args.from_host_call(a1, key_miss, pv_va, out_va, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(0u32)
+
+        // LockStore / UnlockStore / GetCount / GetItemByIndex.
+        assert call_vtbl_hr(mut st, a1, 28, Win64Args.from_host_call(a1, 0, 0, 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, a1, 30, Win64Args.from_host_call(a1, out_va, 0, 0, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(7u32)
+        let idx_key = mem + 0x281
+        assert call_vtbl_hr(mut st, a1, 31, Win64Args.from_host_call(a1, 0, idx_key, 0, 0)) == S_OK
+        assert guest_read_guid(idx_key) == .Some(MF_MT_AUDIO_NUM_CHANNELS)
+        assert call_vtbl_hr(mut st, a1, 31, Win64Args.from_host_call(a1, 7, idx_key, 0, 0)) == E_INVALIDARG
+        assert call_vtbl_hr(mut st, a1, 29, Win64Args.from_host_call(a1, 0, 0, 0, 0)) == S_OK
+
+        // CopyAllItems, Compare (all 5 modes), DeleteItem (incl. absent), DeleteAllItems.
+        let pp3 = mem + 0x21
+        assert call_export_hr(mut st, "MFCreateAttributes", Win64Args.from_host_call(pp3, 0, 0, 0, 0)) == S_OK
+        let a3 = guest_rd_u64(pp3) ?? 0u64
+        assert call_vtbl_hr(mut st, a3, 21, Win64Args.from_host_call(a3, key_miss, 99, 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, a1, 32, Win64Args.from_host_call(a1, a3, 0, 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, a1, 6, Win64Args.from_host_call(a1, a3, MF_ATTRIBUTES_MATCH_ALL_ITEMS.to_u64(), out_va, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(1u32)
+        // Self-copy is a safe no-op.
+        assert call_vtbl_hr(mut st, a3, 32, Win64Args.from_host_call(a3, a3, 0, 0, 0)) == S_OK
+        // Add extra item to a3 and check OUR_ITEMS / THEIR_ITEMS / SMALLER / INTERSECTION.
+        assert call_vtbl_hr(mut st, a3, 21, Win64Args.from_host_call(a3, key_miss, 123, 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, a1, 6, Win64Args.from_host_call(a1, a3, MF_ATTRIBUTES_MATCH_OUR_ITEMS.to_u64(), out_va, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(1u32)
+        assert call_vtbl_hr(mut st, a1, 6, Win64Args.from_host_call(a1, a3, MF_ATTRIBUTES_MATCH_THEIR_ITEMS.to_u64(), out_va, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(0u32)
+        assert call_vtbl_hr(mut st, a1, 6, Win64Args.from_host_call(a1, a3, MF_ATTRIBUTES_MATCH_SMALLER.to_u64(), out_va, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(1u32)
+        assert call_vtbl_hr(mut st, a1, 6, Win64Args.from_host_call(a1, a3, MF_ATTRIBUTES_MATCH_INTERSECTION.to_u64(), out_va, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(1u32)
+
+        assert call_vtbl_hr(mut st, a3, 19, Win64Args.from_host_call(a3, key_miss, 0, 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, a3, 19, Win64Args.from_host_call(a3, key_miss, 0, 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, a3, 20, Win64Args.from_host_call(a3, 0, 0, 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, a3, 30, Win64Args.from_host_call(a3, out_va, 0, 0, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(0u32)
+
+        // Release all and verify live count drops to 0.
+        assert com_release(mut st, a1) == 0u32
+        assert com_release(mut st, a2) == 0u32
+        assert com_release(mut st, a3) == 0u32
+        assert st.live_object_count() == 0u32
+        assert st.retired_va_count() == 3u64
+
+        st.destroy()
+        free_scratch(mem)
+    }
+}
+
+test "media type waveformatex round trip is equal and frame rate math" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = MfState.new()
+        assert mf_startup(mut st, MF_VERSION, 0) == S_OK
+        let mem = alloc_scratch()
+        let wf_va = mem + 0x03
+        let pp_mt1 = mem + 0x100
+        let pp_mt2 = mem + 0x110
+        let pp_wf = mem + 0x120
+        let pcb_wf = mem + 0x130
+        let out_va = mem + 0x140
+
+        // 18-byte stereo 16-bit 48 kHz PCM WAVEFORMATEX at unaligned +3 offset.
+        assert guest_wr_u16(wf_va + 0, WAVE_FORMAT_PCM)
+        assert guest_wr_u16(wf_va + 2, 2u16)
+        assert guest_wr_u32(wf_va + 4, 48_000u32)
+        assert guest_wr_u32(wf_va + 8, 192_000u32)
+        assert guest_wr_u16(wf_va + 12, 4u16)
+        assert guest_wr_u16(wf_va + 14, 16u16)
+        assert guest_wr_u16(wf_va + 16, 0u16)
+
+        assert mf_create_media_type(mut st, pp_mt1) == S_OK
+        let mt1 = guest_rd_u64(pp_mt1) ?? 0u64
+        assert mf_init_media_type_from_wave_format_ex(mut st, mt1, wf_va, 17u32) == E_INVALIDARG
+        assert mf_init_media_type_from_wave_format_ex(mut st, mt1, wf_va, 18u32) == S_OK
+
+        // Verify GetMajorType, IsCompressedFormat, and GetRepresentation.
+        assert call_vtbl_hr(mut st, mt1, 33, Win64Args.from_host_call(mt1, out_va, 0, 0, 0)) == S_OK
+        assert guest_read_guid(out_va) == .Some(MF_MEDIA_TYPE_AUDIO)
+        assert call_vtbl_hr(mut st, mt1, 34, Win64Args.from_host_call(mt1, out_va, 0, 0, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(0u32)
+        assert guest_wr_u64(out_va, SENTINEL_PTR)
+        assert call_vtbl_hr(mut st, mt1, 36, Win64Args.from_host_call(mt1, mem + 0x200, out_va, 0, 0)) == MF_E_UNSUPPORTED_REPRESENTATION
+        assert guest_rd_u64(out_va) == .Some(0u64)
+
+        // Round-trip back to WAVEFORMATEX (normal 18 B and ForceExtensible 40 B).
+        assert mf_create_wave_format_ex_from_media_type(mut st, mt1, pp_wf, pcb_wf, MFWAVEFORMATEX_CONVERT_NORMAL) == S_OK
+        let out_wf = guest_rd_u64(pp_wf) ?? 0u64
+        assert out_wf != 0 && guest_rd_u32(pcb_wf) == .Some(18u32)
+        assert guest_rd_u16(out_wf + 0) == .Some(WAVE_FORMAT_PCM)
+        assert guest_rd_u16(out_wf + 2) == .Some(2u16)
+        assert guest_rd_u32(out_wf + 4) == .Some(48_000u32)
+        assert guest_rd_u32(out_wf + 8) == .Some(192_000u32)
+        assert guest_rd_u16(out_wf + 12) == .Some(4u16)
+        assert guest_rd_u16(out_wf + 14) == .Some(16u16)
+        assert guest_rd_u16(out_wf + 16) == .Some(0u16)
+
+        assert mf_create_media_type(mut st, pp_mt2) == S_OK
+        let mt2 = guest_rd_u64(pp_mt2) ?? 0u64
+        assert mf_init_media_type_from_wave_format_ex(mut st, mt2, out_wf, 18u32) == S_OK
+        assert st.task_mem_free(out_wf)
+
+        // IsEqual across identical types vs differing user data.
+        assert call_vtbl_hr(mut st, mt1, 35, Win64Args.from_host_call(mt1, mt2, out_va, 0, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(15u32)
+        let key_ud = mem + 0x180
+        assert guest_write_guid(key_ud, MF_MT_USER_DATA)
+        let ud: [u8; 2] = [0xAAu8, 0xBB]
+        assert guest_write_bytes(mem + 0x190, ud)
+        assert attr_set_blob(mut st, mt2, key_ud, mem + 0x190, 2u32) == S_OK
+        assert call_vtbl_hr(mut st, mt1, 35, Win64Args.from_host_call(mt1, mt2, out_va, 0, 0)) == S_FALSE
+        assert guest_rd_u32(out_va) == .Some(7u32)
+
+        // ForceExtensible with 2-byte user data -> 42 bytes.
+        assert mf_create_wave_format_ex_from_media_type(mut st, mt2, pp_wf, pcb_wf, MFWAVEFORMATEX_CONVERT_FORCE_EXTENSIBLE) == S_OK
+        let ext_wf = guest_rd_u64(pp_wf) ?? 0u64
+        assert guest_rd_u32(pcb_wf) == .Some(42u32)
+        assert guest_rd_u16(ext_wf) == .Some(WAVE_FORMAT_EXTENSIBLE)
+        assert guest_rd_u16(ext_wf + 16) == .Some(24u16)
+        assert guest_read_guid(ext_wf + 24) == .Some(MF_AUDIO_FORMAT_PCM)
+        assert st.task_mem_free(ext_wf)
+
+        // Frame-rate conversions (NTSC 30000/1001, film 24000/1001, 60/1, 25/1, zero).
+        let avg_va = mem + 0x201
+        let num_va = mem + 0x211
+        let den_va = mem + 0x221
+        assert mf_frame_rate_to_average_time_per_frame(30_000, 1_001, avg_va) == S_OK
+        assert guest_rd_u64(avg_va) == .Some(333_667u64)
+        assert mf_average_time_per_frame_to_frame_rate(333_667u64, num_va, den_va) == S_OK
+        assert guest_rd_u32(num_va) == .Some(30_000u32) && guest_rd_u32(den_va) == .Some(1_001u32)
+        assert mf_frame_rate_to_average_time_per_frame(25, 1, avg_va) == S_OK
+        assert guest_rd_u64(avg_va) == .Some(400_000u64)
+        assert mf_average_time_per_frame_to_frame_rate(400_000u64, num_va, den_va) == S_OK
+        assert guest_rd_u32(num_va) == .Some(25u32) && guest_rd_u32(den_va) == .Some(1u32)
+        assert mf_frame_rate_to_average_time_per_frame(0, 1, avg_va) == E_INVALIDARG
+        assert mf_average_time_per_frame_to_frame_rate(0u64, num_va, den_va) == E_INVALIDARG
+
+        assert guest_wr_u64(out_va, SENTINEL_PTR)
+        assert mf_create_media_type_from_properties(0, out_va) == E_NOTIMPL
+        assert guest_rd_u64(out_va) == .Some(0u64)
+
+        assert com_release(mut st, mt1) == 0u32
+        assert com_release(mut st, mt2) == 0u32
+        st.destroy()
+        free_scratch(mem)
+    }
+}
+
+test "media buffer alignment lock and sample multi buffer contiguous conversion" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = MfState.new()
+        assert mf_startup(mut st, MF_VERSION, 0) == S_OK
+        let mem = alloc_scratch()
+        let out_va = mem + 0x05
+        let pp_b1 = mem + 0x20
+        let pp_b2 = mem + 0x30
+        let pp_s = mem + 0x40
+        let pp_c = mem + 0x50
+        let pp_d = mem + 0x60
+
+        // Invalid alignment mask (not 2^k - 1).
+        assert mf_create_aligned_memory_buffer(mut st, 64, 16u32, pp_b1) == E_INVALIDARG
+        assert mf_create_aligned_memory_buffer(mut st, 64, MF_64_BYTE_ALIGNMENT, pp_b1) == S_OK
+        assert mf_create_memory_buffer(mut st, 32, pp_b2) == S_OK
+        let b1 = guest_rd_u64(pp_b1) ?? 0u64
+        let b2 = guest_rd_u64(pp_b2) ?? 0u64
+
+        // Lock, check 64-byte alignment, bounds on SetCurrentLength, write bytes.
+        let pmax = mem + 0x70
+        let pcur = mem + 0x78
+        assert call_vtbl_hr(mut st, b1, 3, Win64Args.from_host_call(b1, out_va, pmax, pcur, 0)) == S_OK
+        let ptr1 = guest_rd_u64(out_va) ?? 0u64
+        assert ptr1 != 0 && (ptr1 & 63u64) == 0u64
+        assert guest_rd_u32(pmax) == .Some(64u32) && guest_rd_u32(pcur) == .Some(0u32)
+        assert guest_write_bytes(ptr1, [1u8, 2, 3, 4])
+        assert call_vtbl_hr(mut st, b1, 6, Win64Args.from_host_call(b1, 65, 0, 0, 0)) == E_INVALIDARG
+        assert call_vtbl_hr(mut st, b1, 6, Win64Args.from_host_call(b1, 4, 0, 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, b1, 5, Win64Args.from_host_call(b1, out_va, 0, 0, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(4u32)
+        assert call_vtbl_hr(mut st, b1, 7, Win64Args.from_host_call(b1, out_va, 0, 0, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(64u32)
+        assert call_vtbl_hr(mut st, b1, 4, Win64Args.from_host_call(b1, 0, 0, 0, 0)) == S_OK
+
+        assert buf_lock(mut st, b2, out_va, 0, 0) == S_OK
+        let ptr2 = guest_rd_u64(out_va) ?? 0u64
+        assert guest_write_bytes(ptr2, [5u8, 6, 7])
+        assert buf_set_current_length(mut st, b2, 3u32) == S_OK
+        assert buf_unlock(mut st, b2) == S_OK
+
+        // Sample metadata & empty ConvertToContiguousBuffer -> E_UNEXPECTED.
+        assert mf_create_sample(mut st, pp_s) == S_OK
+        let s = guest_rd_u64(pp_s) ?? 0u64
+        assert call_vtbl_hr(mut st, s, 35, Win64Args.from_host_call(s, out_va, 0, 0, 0)) == MF_E_NO_SAMPLE_TIMESTAMP
+        assert call_vtbl_hr(mut st, s, 37, Win64Args.from_host_call(s, out_va, 0, 0, 0)) == MF_E_NO_SAMPLE_DURATION
+        assert call_vtbl_hr(mut st, s, 34, Win64Args.from_host_call(s, 0xA5, 0, 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, s, 36, Win64Args.from_host_call(s, 10_000_000u64, 0, 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, s, 38, Win64Args.from_host_call(s, 333_333u64, 0, 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, s, 33, Win64Args.from_host_call(s, out_va, 0, 0, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(0xA5u32)
+        assert call_vtbl_hr(mut st, s, 35, Win64Args.from_host_call(s, out_va, 0, 0, 0)) == S_OK
+        assert guest_rd_u64(out_va) == .Some(10_000_000u64)
+        assert call_vtbl_hr(mut st, s, 37, Win64Args.from_host_call(s, out_va, 0, 0, 0)) == S_OK
+        assert guest_rd_u64(out_va) == .Some(333_333u64)
+        assert call_vtbl_hr(mut st, s, 41, Win64Args.from_host_call(s, pp_c, 0, 0, 0)) == E_UNEXPECTED
+
+        // Add two buffers, verify count & total length, CopyToBuffer, and ConvertToContiguousBuffer.
+        assert call_vtbl_hr(mut st, s, 42, Win64Args.from_host_call(s, b1, 0, 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, s, 42, Win64Args.from_host_call(s, b2, 0, 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, s, 39, Win64Args.from_host_call(s, out_va, 0, 0, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(2u32)
+        assert call_vtbl_hr(mut st, s, 45, Win64Args.from_host_call(s, out_va, 0, 0, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(7u32)
+
+        // CopyToBuffer into too-small destination fails with MF_E_BUFFERTOOSMALL.
+        assert mf_create_memory_buffer(mut st, 6, pp_d) == S_OK
+        let small = guest_rd_u64(pp_d) ?? 0u64
+        assert call_vtbl_hr(mut st, s, 46, Win64Args.from_host_call(s, small, 0, 0, 0)) == MF_E_BUFFERTOOSMALL
+        assert com_release(mut st, small) == 0u32
+
+        // ConvertToContiguousBuffer merges [1,2,3,4] + [5,6,7] -> [1..=7] and replaces sample buffers.
+        assert call_vtbl_hr(mut st, s, 41, Win64Args.from_host_call(s, pp_c, 0, 0, 0)) == S_OK
+        let contig = guest_rd_u64(pp_c) ?? 0u64
+        assert contig != 0 && contig != b1 && contig != b2
+        assert call_vtbl_hr(mut st, s, 39, Win64Args.from_host_call(s, out_va, 0, 0, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(1u32)
+        assert buf_lock(mut st, contig, out_va, 0, pcur) == S_OK
+        let ptr_c = guest_rd_u64(out_va) ?? 0u64
+        assert guest_rd_u32(pcur) == .Some(7u32)
+        let bytes = guest_read_bytes(ptr_c, 7) ?? Vec.new()
+        assert bytes[0] == 1u8 && bytes[3] == 4u8 && bytes[4] == 5u8 && bytes[6] == 7u8
+
+        // Drop caller's refs on b1, b2, contig, s -> 0 live objects.
+        assert com_release(mut st, b1) == 0u32
+        assert com_release(mut st, b2) == 0u32
+        assert com_release(mut st, contig) == 1u32
+        assert com_release(mut st, s) == 0u32
+        assert st.live_object_count() == 0u32
+
+        st.destroy()
+        free_scratch(mem)
+    }
+}
+
+test "event queue async result work queues mft enum and system time" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = MfState.new()
+        assert mf_startup(mut st, MF_VERSION, 0) == S_OK
+        let mem = alloc_scratch()
+        let out_va = mem + 0x10
+        let ext_va = mem + 0x20
+        let pv_va = mem + 0x40
+        let rsp = mem + 0x1000
+        assert guest_write_guid(ext_va, port_bytes.Guid.nil())
+
+        // Event queue empty -> MF_E_NO_EVENTS_AVAILABLE.
+        assert mf_create_event_queue(mut st, out_va) == S_OK
+        let q = guest_rd_u64(out_va) ?? 0u64
+        let pp_ev = mem + 0x80
+        assert call_vtbl_hr(mut st, q, 3, Win64Args.from_host_call(q, MF_EVENT_FLAG_NO_WAIT.to_u64(), pp_ev, 0, 0)) == MF_E_NO_EVENTS_AVAILABLE
+
+        // Queue via MFCreateMediaEvent (5th stack arg) and QueueEventParamVar (5th stack arg).
+        assert guest_zero(pv_va, PROPVARIANT_SIZE)
+        assert guest_wr_u16(pv_va, VT_UI4) && guest_wr_u32(pv_va + 8, 777u32)
+        assert guest_wr_u64(rsp + 0x20, pp_ev)
+        assert call_export_hr(mut st, "MFCreateMediaEvent", Win64Args.from_host_call(101, ext_va, hresult_to_rax(S_OK), pv_va, rsp)) == S_OK
+        let ev1 = guest_rd_u64(pp_ev) ?? 0u64
+        assert call_vtbl_hr(mut st, q, 6, Win64Args.from_host_call(q, ev1, 0, 0, 0)) == S_OK
+        assert com_release(mut st, ev1) == 1u32
+
+        assert guest_wr_u64(rsp + 0x20, 0u64)
+        assert call_vtbl_hr(mut st, q, 7, Win64Args.from_host_call(q, 202, ext_va, hresult_to_rax(S_FALSE), rsp)) == S_OK
+
+        // Pop FIFO and inspect GetType / GetStatus / GetValue.
+        assert call_vtbl_hr(mut st, q, 3, Win64Args.from_host_call(q, MF_EVENT_FLAG_NO_WAIT.to_u64(), pp_ev, 0, 0)) == S_OK
+        let got1 = guest_rd_u64(pp_ev) ?? 0u64
+        assert got1 == ev1
+        assert call_vtbl_hr(mut st, got1, 33, Win64Args.from_host_call(got1, out_va, 0, 0, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(101u32)
+        let pv_out = mem + 0xA0
+        assert call_vtbl_hr(mut st, got1, 36, Win64Args.from_host_call(got1, pv_out, 0, 0, 0)) == S_OK
+        assert guest_rd_u16(pv_out) == .Some(VT_UI4) && guest_rd_u32(pv_out + 8) == .Some(777u32)
+        assert com_release(mut st, got1) == 0u32
+
+        assert call_vtbl_hr(mut st, q, 3, Win64Args.from_host_call(q, MF_EVENT_FLAG_NO_WAIT.to_u64(), pp_ev, 0, 0)) == S_OK
+        let got2 = guest_rd_u64(pp_ev) ?? 0u64
+        assert call_vtbl_hr(mut st, got2, 33, Win64Args.from_host_call(got2, out_va, 0, 0, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(202u32)
+        assert call_vtbl_hr(mut st, got2, 35, Win64Args.from_host_call(got2, out_va, 0, 0, 0)) == S_OK
+        assert guest_rd_u32(out_va) == .Some(1u32)
+        assert com_release(mut st, got2) == 0u32
+
+        // BeginGetEvent + QueueEventParamUnk + EndGetEvent via work item pump.
+        assert call_vtbl_hr(mut st, q, 4, Win64Args.from_host_call(q, 0x1_0000u64, 0x2_0000u64, 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, q, 4, Win64Args.from_host_call(q, 0x1_0000u64, 0, 0, 0)) == MF_E_MULTIPLE_BEGIN
+        assert guest_wr_u64(rsp + 0x20, 0x3_0000u64)
+        assert call_vtbl_hr(mut st, q, 8, Win64Args.from_host_call(q, 303, ext_va, 0, rsp)) == S_OK
+        let .Some(wi) = st.pop_work_item() else {
+            assert false
+            st.destroy()
+            free_scratch(mem)
+            return
+        }
+        assert wi.callback_va == 0x1_0000u64
+        // IMFAsyncResult::GetStateNoAddRef returns full 64-bit state VA without AddRef.
+        assert call_vtbl(mut st, wi.result_va, 7, Win64Args.from_host_call(wi.result_va, 0, 0, 0, 0)) == 0x2_0000u64
+        assert call_vtbl_hr(mut st, q, 5, Win64Args.from_host_call(q, wi.result_va, pp_ev, 0, 0)) == S_OK
+        let got3 = guest_rd_u64(pp_ev) ?? 0u64
+        assert event_get_type(st, got3, out_va) == S_OK && guest_rd_u32(out_va) == .Some(303u32)
+        assert com_release(mut st, got3) == 1u32
+        assert com_release(mut st, wi.result_va) == 0u32
+
+        // Shutdown rejects subsequent GetEvent/QueueEvent.
+        assert call_vtbl_hr(mut st, q, 9, Win64Args.from_host_call(q, 0, 0, 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, q, 3, Win64Args.from_host_call(q, 0, pp_ev, 0, 0)) == MF_E_SHUTDOWN
+        assert com_release(mut st, q) == 0u32
+
+        // Work queue allocate / lock / put / unlock lifecycle.
+        let pq = mem + 0xC0
+        assert mf_allocate_work_queue(mut st, pq) == S_OK
+        let qid = guest_rd_u32(pq) ?? 0u32
+        assert (qid & MFASYNC_CALLBACK_QUEUE_PRIVATE_MASK) != 0u32
+        assert st.work_queue_count() == 1u64
+        assert mf_lock_work_queue(mut st, qid) == S_OK
+        assert mf_put_work_item_2(mut st, qid, -1i32, 0x4_0000u64, 0u64) == S_OK
+        let .Some(wi2) = st.pop_work_item() else {
+            assert false
+            st.destroy()
+            free_scratch(mem)
+            return
+        }
+        assert wi2.queue_id == qid && wi2.priority == -1i32
+        assert com_release(mut st, wi2.result_va) == 0u32
+        assert mf_unlock_work_queue(mut st, qid) == S_OK
+        assert st.work_queue_count() == 1u64
+        assert mf_unlock_work_queue(mut st, qid) == S_OK
+        assert st.work_queue_count() == 0u64
+        assert mf_unlock_work_queue(mut st, qid) == MF_E_INVALID_WORKQUEUE
+
+        // MFTRegisterLocal & MFTEnumEx (5th & 6th stack args).
+        let name_va = mem + 0xD0
+        write_utf16_ascii(name_va, "TestMFT")
+        assert mf_mft_register_local(mut st, 0x5_0000u64, ext_va, name_va, 0, 0, 0, 0, 0) == S_OK
+        assert st.local_mft_count() == 1u64
+        let ppp_act = mem + 0x100
+        let pnum_act = mem + 0x110
+        assert guest_wr_u64(ppp_act, SENTINEL_PTR)
+        assert guest_wr_u32(pnum_act, SENTINEL_U32)
+        assert guest_wr_u64(rsp + 0x20, ppp_act)
+        assert guest_wr_u64(rsp + 0x28, pnum_act)
+        assert call_export_hr(mut st, "MFTEnumEx", Win64Args.from_host_call(ext_va, 0, 0, 0, rsp)) == S_OK
+        assert guest_rd_u64(ppp_act) == .Some(0u64)
+        assert guest_rd_u32(pnum_act) == .Some(0u32)
+
+        // Monotonic MFGetSystemTime.
+        let t1 = call_export(mut st, "MFGetSystemTime", Win64Args.default()).cast_signed()
+        let t2 = call_export(mut st, "MFGetSystemTime", Win64Args.default()).cast_signed()
+        assert t1 >= 0i64 && t2 >= t1
+
+        st.destroy()
+        free_scratch(mem)
+    }
+}
+
+test "dxgi device manager alphabetical vtable lifecycle and reset invalidation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = MfState.new()
+        assert mf_startup(mut st, MF_VERSION, 0) == S_OK
+        let mem = alloc_scratch()
+        let ptok = mem + 0x10
+        let ppmgr = mem + 0x20
+        let ph1 = mem + 0x30
+        let ph2 = mem + 0x40
+        let ppdev = mem + 0x50
+        let iid_va = mem + 0x60
+        let rsp = mem + 0x1000
+        assert guest_write_guid(iid_va, IID_IUNKNOWN)
+
+        assert mf_create_dxgi_device_manager(mut st, ptok, ppmgr) == S_OK
+        let tok = guest_rd_u32(ptok) ?? 0u32
+        let mgr = guest_rd_u64(ppmgr) ?? 0u64
+        assert tok != 0u32 && mgr != 0u64
+
+        // Slot 6 = OpenDeviceHandle before ResetDevice -> MF_E_DXGI_DEVICE_NOT_INITIALIZED.
+        assert call_vtbl_hr(mut st, mgr, 6, Win64Args.from_host_call(mgr, ph1, 0, 0, 0)) == MF_E_DXGI_DEVICE_NOT_INITIALIZED
+        // Slot 7 = ResetDevice rejects wrong token.
+        assert call_vtbl_hr(mut st, mgr, 7, Win64Args.from_host_call(mgr, 0x9_0000u64, (tok ^ 1u32).to_u64(), 0, 0)) == E_INVALIDARG
+        assert call_vtbl_hr(mut st, mgr, 7, Win64Args.from_host_call(mgr, 0x9_0000u64, tok.to_u64(), 0, 0)) == S_OK
+
+        assert call_vtbl_hr(mut st, mgr, 6, Win64Args.from_host_call(mgr, ph1, 0, 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, mgr, 6, Win64Args.from_host_call(mgr, ph2, 0, 0, 0)) == S_OK
+        let h1 = guest_rd_u64(ph1) ?? 0u64
+        let h2 = guest_rd_u64(ph2) ?? 0u64
+        assert h1 != 0 && h2 != 0 && h1 != h2
+
+        // Slot 8 = TestDevice, Slot 4 = GetVideoService, Slot 5 = LockDevice, Slot 9 = UnlockDevice.
+        assert call_vtbl_hr(mut st, mgr, 8, Win64Args.from_host_call(mgr, h1, 0, 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, mgr, 4, Win64Args.from_host_call(mgr, h1, iid_va, ppdev, 0)) == E_NOINTERFACE
+        assert guest_wr_u64(rsp + 0x20, 0u64)
+        assert call_vtbl_hr(mut st, mgr, 5, Win64Args.from_host_call(mgr, h1, iid_va, ppdev, rsp)) == S_OK
+        assert guest_rd_u64(ppdev) == .Some(0x9_0000u64)
+        assert call_vtbl_hr(mut st, mgr, 5, Win64Args.from_host_call(mgr, h2, iid_va, ppdev, rsp)) == MF_E_DXGI_VIDEO_DEVICE_LOCKED
+        assert call_vtbl_hr(mut st, mgr, 9, Win64Args.from_host_call(mgr, h1, 0, 0, 0)) == S_OK
+
+        // ResetDevice bumps device generation so old handles return MF_E_DXGI_NEW_VIDEO_DEVICE.
+        assert call_vtbl_hr(mut st, mgr, 7, Win64Args.from_host_call(mgr, 0xA_0000u64, tok.to_u64(), 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, mgr, 8, Win64Args.from_host_call(mgr, h1, 0, 0, 0)) == MF_E_DXGI_NEW_VIDEO_DEVICE
+
+        // Slot 3 = CloseDeviceHandle; double close -> E_HANDLE.
+        assert call_vtbl_hr(mut st, mgr, 3, Win64Args.from_host_call(mgr, h1, 0, 0, 0)) == S_OK
+        assert call_vtbl_hr(mut st, mgr, 3, Win64Args.from_host_call(mgr, h1, 0, 0, 0)) == E_HANDLE
+        assert call_vtbl_hr(mut st, mgr, 3, Win64Args.from_host_call(mgr, h2, 0, 0, 0)) == S_OK
+        assert com_release(mut st, mgr) == 0u32
+
+        st.destroy()
+        free_scratch(mem)
+    }
+}
+
+test "mfreadwrite and mf stubs registry routing and stale pointer rejection" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = MfState.new()
+        let mem = alloc_scratch()
+        let out_va = mem + 0x10
+
+        let reg = win32_abi_core.DllRegistry.new()
+        register_exports(mut reg)
+        assert (try reg.resolve_name("MFPLAT.DLL", "MFStartup")) is .Ok(.FnPtr(DISPATCH_BASE))
+        let .Some(ev_va) = export_va("MFCreateMediaEvent") else {
+            assert false
+            st.destroy()
+            free_scratch(mem)
+            return
+        }
+        assert (try reg.resolve_name("mfplat.dll", "MFCreateMediaEvent")) is .Ok(.FnPtr(v)) && v == ev_va
+        let .Some(sr_va) = export_va("MFCreateSourceResolver") else {
+            assert false
+            st.destroy()
+            free_scratch(mem)
+            return
+        }
+        assert (try reg.resolve_name("mf.dll", "MFCreateSourceResolver")) is .Ok(.FnPtr(v)) && v == sr_va
+        assert (try reg.resolve_name("mfplat.dll", "MFCreateSourceResolver")) is .Ok(.FnPtr(v)) && v == sr_va
+        assert (try reg.resolve_name("MFREADWRITE.DLL", "MFCreateSourceReaderFromURL")).is_ok()
+
+        // Invalid dispatch addresses return None.
+        assert !is_dispatch_va(DISPATCH_BASE - 16)
+        assert !is_dispatch_va(DISPATCH_BASE + 1)
+        assert dispatch_va(mut st, DISPATCH_BASE + 1, Win64Args.default()).is_none()
+        assert dispatch_va(mut st, DISPATCH_END, Win64Args.default()).is_none()
+
+        // mfreadwrite.dll exports zero *pp and return honest failures.
+        assert guest_wr_u64(out_va, SENTINEL_PTR)
+        assert call_export_hr(mut st, "MFCreateSourceReaderFromURL", Win64Args.from_host_call(0, 0, out_va, 0, 0)) == MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        assert guest_rd_u64(out_va) == .Some(0u64)
+        assert guest_wr_u64(out_va, SENTINEL_PTR)
+        assert call_export_hr(mut st, "MFCreateSourceReaderFromByteStream", Win64Args.from_host_call(0, 0, out_va, 0, 0)) == MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        assert guest_rd_u64(out_va) == .Some(0u64)
+        assert guest_wr_u64(out_va, SENTINEL_PTR)
+        assert call_export_hr(mut st, "MFCreateSourceReaderFromMediaSource", Win64Args.from_host_call(0, 0, out_va, 0, 0)) == MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        assert guest_rd_u64(out_va) == .Some(0u64)
+        assert guest_wr_u64(out_va, SENTINEL_PTR)
+        assert call_export_hr(mut st, "MFCreateSinkWriterFromURL", Win64Args.from_host_call(0, 0, 0, out_va, 0)) == E_NOTIMPL
+        assert guest_rd_u64(out_va) == .Some(0u64)
+
+        // mf.dll exports zero *pp and return honest E_NOTIMPL.
+        assert guest_wr_u64(out_va, SENTINEL_PTR)
+        assert call_export_hr(mut st, "MFCreateSourceResolver", Win64Args.from_host_call(out_va, 0, 0, 0, 0)) == E_NOTIMPL
+        assert guest_rd_u64(out_va) == .Some(0u64)
+        assert guest_wr_u64(out_va, SENTINEL_PTR)
+        assert call_export_hr(mut st, "MFCreateMediaSession", Win64Args.from_host_call(0, out_va, 0, 0, 0)) == E_NOTIMPL
+        assert guest_rd_u64(out_va) == .Some(0u64)
+        assert guest_wr_u64(out_va, SENTINEL_PTR)
+        assert call_export_hr(mut st, "MFCreateTopology", Win64Args.from_host_call(out_va, 0, 0, 0, 0)) == E_NOTIMPL
+        assert guest_rd_u64(out_va) == .Some(0u64)
+        assert guest_wr_u64(out_va, SENTINEL_PTR)
+        assert call_export_hr(mut st, "MFCreateTopologyNode", Win64Args.from_host_call(0, out_va, 0, 0, 0)) == E_NOTIMPL
+        assert guest_rd_u64(out_va) == .Some(0u64)
+        assert guest_wr_u64(out_va, SENTINEL_PTR)
+        assert call_export_hr(mut st, "MFCreateAudioRendererActivate", Win64Args.from_host_call(out_va, 0, 0, 0, 0)) == E_NOTIMPL
+        assert guest_rd_u64(out_va) == .Some(0u64)
+
+        // Stale pointer rejection & wrong-interface vtable dispatch rejection.
+        assert mf_startup(mut st, MF_VERSION, 0) == S_OK
+        assert mf_create_sample(mut st, out_va) == S_OK
+        let sample_va = guest_rd_u64(out_va) ?? 0u64
+        let .Some(mt_thunk) = vtable_slot_va(.MediaType, 33) else {
+            assert false
+            st.destroy()
+            free_scratch(mem)
+            return
+        }
+        assert dispatch_va(mut st, mt_thunk, Win64Args.from_host_call(sample_va, out_va, 0, 0, 0)) == .Some(hresult_to_rax(E_INVALIDARG))
+        assert com_release(mut st, sample_va) == 0u32
+        assert guest_rd_u64(sample_va) == .Some(0u64)
+        assert com_add_ref(mut st, sample_va) == 0u32
+        assert mf_create_sample(mut st, out_va) == S_OK
+        let sample_va2 = guest_rd_u64(out_va) ?? 0u64
+        assert sample_va2 != sample_va
+
+        st.destroy()
+        assert st.live_object_count() == 0u32
+        free_scratch(mem)
+    }
+}
+
+priv fn verify_vtable(st: MfState, obj_va: u64, kind: ComKind, slots: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(vtbl) = guest_rd_u64(obj_va) else {
+        assert false
+        return
+    }
+    assert vtbl == st.vtable_va(kind)
+    for i in 0u32..slots {
+        let .Some(want) = vtable_slot_va(kind, i) else {
+            assert false
+            return
+        }
+        assert guest_rd_u64(vtbl + i.to_u64() * 8u64) == .Some(want)
+    }
+    assert vtable_slot_va(kind, slots).is_none()
+}
+
+test "vtable layouts context dispatch aligned 4k aliasing and propvariant round trip" {
+    provide { port_guest_mem.GuestMemSys } {
+        // Atomic rejection in register_exports_at leaves DllRegistry unmodified.
+        let bad_reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut bad_reg, 0u64, 16u64)).is_err()
+        assert (try register_exports_at(mut bad_reg, DISPATCH_BASE, 0u64)).is_err()
+        assert (try register_exports_at(mut bad_reg, std.u64.MAX - 8u64, 16u64)).is_err()
+        assert bad_reg.builtin_count() == 0u64
+
+        let st = MfState.new()
+        assert mf_startup(mut st, MF_VERSION, 0) == S_OK
+        let mem = alloc_scratch()
+        let out = mem + 0x10
+        let ext = mem + 0x30
+        let rsp = mem + 0x1000
+        assert guest_write_guid(ext, port_bytes.Guid.nil())
+
+        // Instantiate all 8 COM interfaces and verify every single vtable slot pointer.
+        assert mf_create_attributes(mut st, out, 0) == S_OK
+        let o_attr = guest_rd_u64(out) ?? 0u64
+        assert mf_create_media_type(mut st, out) == S_OK
+        let o_mt = guest_rd_u64(out) ?? 0u64
+        assert mf_create_aligned_memory_buffer(mut st, 128, MF_4096_BYTE_ALIGNMENT, out) == S_OK
+        let o_buf = guest_rd_u64(out) ?? 0u64
+        assert mf_create_sample(mut st, out) == S_OK
+        let o_smp = guest_rd_u64(out) ?? 0u64
+        assert mf_create_media_event(mut st, 1, ext, S_OK, 0, out) == S_OK
+        let o_ev = guest_rd_u64(out) ?? 0u64
+        assert mf_create_event_queue(mut st, out) == S_OK
+        let o_eq = guest_rd_u64(out) ?? 0u64
+        assert mf_create_async_result(mut st, o_attr, 0, 0, out) == S_OK
+        let o_ar = guest_rd_u64(out) ?? 0u64
+        let ptok = mem + 0x50
+        assert mf_create_dxgi_device_manager(mut st, ptok, out) == S_OK
+        let o_dm = guest_rd_u64(out) ?? 0u64
+
+        verify_vtable(st, o_attr, .Attributes, IMFATTRIBUTES_VTABLE_SLOTS)
+        verify_vtable(st, o_mt, .MediaType, IMFMEDIATYPE_VTABLE_SLOTS)
+        verify_vtable(st, o_buf, .MediaBuffer, IMFMEDIABUFFER_VTABLE_SLOTS)
+        verify_vtable(st, o_smp, .Sample, IMFSAMPLE_VTABLE_SLOTS)
+        verify_vtable(st, o_ev, .MediaEvent, IMFMEDIAEVENT_VTABLE_SLOTS)
+        verify_vtable(st, o_eq, .MediaEventQueue, IMFMEDIAEVENTQUEUE_VTABLE_SLOTS)
+        verify_vtable(st, o_ar, .AsyncResult, IMFASYNCRESULT_VTABLE_SLOTS)
+        verify_vtable(st, o_dm, .DxgiDeviceManager, IMFDXGIDEVICEMANAGER_VTABLE_SLOTS)
+
+        // 4096-byte alignment check.
+        assert buf_lock(mut st, o_buf, out, 0, 0) == S_OK
+        let p4k = guest_rd_u64(out) ?? 0u64
+        assert p4k != 0 && (p4k & 4095u64) == 0u64
+        assert buf_unlock(mut st, o_buf) == S_OK
+
+        // Self-aliased CopyToBuffer: [b2=[3,4], b1=[1,2]] -> b1 must yield [3,4,1,2].
+        let pp_b1 = mem + 0x60
+        let pp_b2 = mem + 0x70
+        assert mf_create_memory_buffer(mut st, 16, pp_b1) == S_OK
+        assert mf_create_memory_buffer(mut st, 16, pp_b2) == S_OK
+        let b1 = guest_rd_u64(pp_b1) ?? 0u64
+        let b2 = guest_rd_u64(pp_b2) ?? 0u64
+        assert buf_lock(mut st, b1, out, 0, 0) == S_OK
+        let pb1 = guest_rd_u64(out) ?? 0u64
+        assert guest_write_bytes(pb1, [1u8, 2])
+        assert buf_set_current_length(mut st, b1, 2) == S_OK
+        assert buf_lock(mut st, b2, out, 0, 0) == S_OK
+        let pb2 = guest_rd_u64(out) ?? 0u64
+        assert guest_write_bytes(pb2, [3u8, 4])
+        assert buf_set_current_length(mut st, b2, 2) == S_OK
+        assert sample_add_buffer(mut st, o_smp, b2) == S_OK
+        assert sample_add_buffer(mut st, o_smp, b1) == S_OK
+        assert sample_copy_to_buffer(mut st, o_smp, b1) == S_OK
+        let aliased = guest_read_bytes(pb1, 4) ?? Vec.new()
+        assert aliased[0] == 3u8 && aliased[1] == 4u8 && aliased[2] == 1u8 && aliased[3] == 2u8
+        assert sample_remove_buffer_by_index(mut st, o_smp, 0) == S_OK
+        assert sample_get_buffer_by_index(mut st, o_smp, 0, out) == S_OK
+        assert guest_rd_u64(out) == .Some(b1)
+        assert com_release(mut st, b1) == 2u32
+        assert sample_convert_to_contiguous_buffer(mut st, o_smp, out) == S_OK
+        assert guest_rd_u64(out) == .Some(b1)
+        assert com_release(mut st, b1) == 2u32
+        assert sample_remove_all_buffers(mut st, o_smp) == S_OK
+
+        // IMFAsyncResult GetState (null -> E_POINTER), GetObject, GetStatus/SetStatus.
+        assert ar_get_state(mut st, o_ar, out) == E_POINTER
+        assert ar_get_object(mut st, o_ar, out) == S_OK && guest_rd_u64(out) == .Some(o_attr)
+        assert com_release(mut st, o_attr) == 2u32
+        assert ar_set_status(mut st, o_ar, MF_E_END_OF_STREAM) == S_OK
+        assert ar_get_status(st, o_ar) == MF_E_END_OF_STREAM
+
+        // GetItem / SetItem round-trip for VT_CLSID, VT_LPWSTR, VT_VECTOR|VT_UI1 + self-reference.
+        let k_g = mem + 0x100
+        let k_s = mem + 0x110
+        let k_b = mem + 0x120
+        let pv = mem + 0x140
+        assert guest_write_guid(k_g, MF_MT_SUBTYPE)
+        assert guest_write_guid(k_s, MF_MT_FRAME_RATE)
+        assert guest_write_guid(k_b, MF_MT_USER_DATA)
+        assert guest_write_guid(out, MF_AUDIO_FORMAT_FLOAT)
+        assert attr_set_guid(mut st, o_attr, k_g, out) == S_OK
+        write_utf16_ascii(mem + 0x200, "AB")
+        assert attr_set_string(mut st, o_attr, k_s, mem + 0x200) == S_OK
+        assert guest_write_bytes(mem + 0x220, [9u8, 8, 7])
+        assert attr_set_blob(mut st, o_attr, k_b, mem + 0x220, 3) == S_OK
+        assert attr_get_item(mut st, o_attr, k_g, pv) == S_OK
+        assert attr_set_item(mut st, o_mt, k_g, pv) == S_OK
+        assert st.task_mem_free(guest_rd_u64(pv + 8) ?? 0u64)
+        assert attr_get_item(mut st, o_attr, k_s, pv) == S_OK
+        assert attr_set_item(mut st, o_mt, k_s, pv) == S_OK
+        assert st.task_mem_free(guest_rd_u64(pv + 8) ?? 0u64)
+        assert attr_get_item(mut st, o_attr, k_b, pv) == S_OK
+        assert attr_set_item(mut st, o_mt, k_b, pv) == S_OK
+        assert st.task_mem_free(guest_rd_u64(pv + 16) ?? 0u64)
+        assert attr_set_unknown(mut st, o_attr, k_g, o_attr) == S_OK
+        assert attr_delete_item(mut st, o_attr, k_g) == S_OK
+
+        // MFAllocateWorkQueueEx + MFTRegisterLocal with input/output type arrays via dispatch_va.
+        assert mf_allocate_work_queue_ex(mut st, 99u32, out) == E_INVALIDARG
+        assert mf_allocate_work_queue_ex(mut st, MF_MULTITHREADED_WORKQUEUE, out) == S_OK
+        let mt_qid = guest_rd_u32(out) ?? 0u32
+        assert (mt_qid & 0xFFFFu32) == MFASYNC_CALLBACK_QUEUE_MULTITHREADED
+        assert mf_unlock_work_queue(mut st, mt_qid) == S_OK
+
+        let ti_va = mem + 0x300
+        assert guest_write_guid(ti_va, MF_MEDIA_TYPE_AUDIO)
+        assert guest_write_guid(ti_va + 16, MF_AUDIO_FORMAT_PCM)
+        assert guest_wr_u64(rsp + 0x20, 1u64)
+        assert guest_wr_u64(rsp + 0x28, ti_va)
+        assert guest_wr_u64(rsp + 0x30, 1u64)
+        assert guest_wr_u64(rsp + 0x38, ti_va)
+        assert call_export_hr(mut st, "MFTRegisterLocal", Win64Args.from_host_call(0x7000, ext, mem + 0x200, 0, rsp)) == S_OK
+        assert st.local_mft_count() == 1u64
+
+        // Win64Args.from_callee_entry reads 5th arg at [rsp + 0x28].
+        let callee_rsp = mem + 0x1200
+        assert guest_wr_u64(callee_rsp + 0x28, 0x1234_5678u64)
+        let ca = Win64Args.from_callee_entry(0, 0, 0, 0, callee_rsp)
+        assert read_stack_arg(ca.rsp, 0) == 0x1234_5678u64
+
+        // WAVEFORMATEXTENSIBLE 5.1 24-in-32 PCM round-trip.
+        let wfe = mem + 0x400
+        assert guest_wr_u16(wfe + 0, WAVE_FORMAT_EXTENSIBLE)
+        assert guest_wr_u16(wfe + 2, 6u16)
+        assert guest_wr_u32(wfe + 4, 48_000u32)
+        assert guest_wr_u32(wfe + 8, 1_152_000u32)
+        assert guest_wr_u16(wfe + 12, 24u16)
+        assert guest_wr_u16(wfe + 14, 32u16)
+        assert guest_wr_u16(wfe + 16, WAVEFORMATEXTENSIBLE_CB_SIZE)
+        assert guest_wr_u16(wfe + 18, 24u16)
+        assert guest_wr_u32(wfe + 20, 0x3Fu32)
+        assert guest_write_guid(wfe + 24, MF_AUDIO_FORMAT_PCM)
+        assert mf_init_media_type_from_wave_format_ex(mut st, o_mt, wfe, 40u32) == S_OK
+        let pp_wf = mem + 0x440
+        let pcb = mem + 0x450
+        assert mf_create_wave_format_ex_from_media_type(mut st, o_mt, pp_wf, pcb, MFWAVEFORMATEX_CONVERT_NORMAL) == S_OK
+        let got_wf = guest_rd_u64(pp_wf) ?? 0u64
+        assert guest_rd_u32(pcb) == .Some(40u32)
+        assert guest_rd_u16(got_wf + 18) == .Some(24u16)
+        assert guest_rd_u32(got_wf + 20) == .Some(0x3Fu32)
+        assert st.task_mem_free(got_wf)
+
+        // dispatch_context exercises Win64Args.from_context with xmm2.
+        let ctx = win32_abi_core.Context.zeroed()
+        ctx.gpr[win32_abi_core.RCX] = o_attr
+        ctx.gpr[win32_abi_core.RDX] = k_s
+        ctx.set_xmm(2u64, win32_abi_core.M128A { low: std.f64.to_bits(-42.5), high: 0u64 })
+        let .Some(set_dbl_va) = vtable_slot_va(.Attributes, 23) else {
+            assert false
+            st.destroy()
+            free_scratch(mem)
+            return
+        }
+        assert dispatch_context(mut st, set_dbl_va, ctx) == .Some(0u64)
+        assert attr_get_double(st, o_attr, k_s, out) == S_OK
+        assert guest_rd_u64(out) == .Some(std.f64.to_bits(-42.5))
+
+        // Wrapping out-pointer near u64.MAX does not leak a refcount in QueryInterface.
+        let iid_unk = mem + 0x500
+        assert guest_write_guid(iid_unk, IID_IUNKNOWN)
+        assert com_query_interface(mut st, b2, iid_unk, std.u64.MAX - 2u64) == E_POINTER
+        assert com_release(mut st, b2) == 0u32
+
+        st.destroy()
+        assert st.live_object_count() == 0u32
+        free_scratch(mem)
+    }
+}

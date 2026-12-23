@@ -1,0 +1,884 @@
+/// Clean-room MIT/Apache-2.0 DLL export implementations for `mfplat.dll` (27),
+/// `mfreadwrite.dll` (4), and `mf.dll` (5).
+///
+/// Platform lifecycle note: `MFStartup` increments `MfState.startup_refcount`
+/// and platform calls (`MFCreateAttributes`, `MFCreateMediaType`,
+/// `MFCreateMemoryBuffer`, `MFCreateAlignedMemoryBuffer`, `MFCreateSample`,
+/// `MFCreateMediaEvent`, `MFCreateEventQueue`, `MFCreateAsyncResult`,
+/// `MFCreateDXGIDeviceManager`, work queues, local MFT registration/enum, and
+/// `MFLockPlatform`/`MFUnlockPlatform`) return `MF_E_PLATFORM_NOT_INITIALIZED`
+/// whenever the platform is neither started nor locked (zeroing non-null output
+/// pointers first).
+///
+/// Spec note: the canonical `mfplat.dll` export for creating an `IMFMediaEvent`
+/// is `MFCreateMediaEvent` (`mfapi.h`).
+namespace win32_mf
+
+// ---------------------------------------------------------------------------
+// Platform lifecycle (`mfplat.dll`)
+// ---------------------------------------------------------------------------
+
+/// `mfplat.dll!MFStartup(Version, dwFlags)`.
+pub fn mf_startup(mut state: MfState, version: u32, _dw_flags: u32) -> i32 {
+    if state.destroyed {
+        return MF_E_SHUTDOWN
+    }
+    let sdk = version >> 16
+    let api = version & 0xFFFFu32
+    if api != MF_API_VERSION || sdk < MF_SDK_VERSION_VISTA || sdk > MF_SDK_VERSION {
+        return MF_E_BAD_STARTUP_VERSION
+    }
+    if state.startup_refcount == std.u32.MAX {
+        return E_OUTOFMEMORY
+    }
+    state.startup_refcount += 1u32
+    S_OK
+}
+
+/// `mfplat.dll!MFShutdown()`.
+pub fn mf_shutdown(mut state: MfState) -> i32 {
+    if state.destroyed {
+        return MF_E_SHUTDOWN
+    }
+    if state.startup_refcount > 0u32 {
+        state.startup_refcount -= 1u32
+    }
+    S_OK
+}
+
+/// `mfplat.dll!MFLockPlatform()`.
+pub fn mf_lock_platform(mut state: MfState) -> i32 {
+    if !state.is_platform_active() {
+        return MF_E_PLATFORM_NOT_INITIALIZED
+    }
+    if state.platform_lock_count == std.u32.MAX {
+        return E_OUTOFMEMORY
+    }
+    state.platform_lock_count += 1u32
+    S_OK
+}
+
+/// `mfplat.dll!MFUnlockPlatform()`.
+pub fn mf_unlock_platform(mut state: MfState) -> i32 {
+    if !state.is_platform_active() {
+        return MF_E_PLATFORM_NOT_INITIALIZED
+    }
+    if state.platform_lock_count > 0u32 {
+        state.platform_lock_count -= 1u32
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Object factories (`mfplat.dll`)
+// ---------------------------------------------------------------------------
+
+/// `mfplat.dll!MFCreateAttributes(ppMFAttributes, cInitialSize)`.
+pub fn mf_create_attributes(
+    mut state: MfState,
+    pp_attrs_va: u64,
+    initial_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_attrs_va)
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if pp_attrs_va == 0 { return E_POINTER }
+    let .Some(va) = create_attributes_obj(mut state, .Attributes, initial_size) else {
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(pp_attrs_va, va) {
+        maybe_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// `mfplat.dll!MFCreateMediaType(ppMFType)`.
+pub fn mf_create_media_type(
+    mut state: MfState,
+    pp_type_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_type_va)
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if pp_type_va == 0 { return E_POINTER }
+    let .Some(va) = create_attributes_obj(mut state, .MediaType, 8u32) else {
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(pp_type_va, va) {
+        maybe_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// `mfplat.dll!MFCreateMemoryBuffer(cbMaxLength, ppBuffer)`.
+pub fn mf_create_memory_buffer(
+    mut state: MfState,
+    cb_max_length: u32,
+    pp_buf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    mf_create_aligned_memory_buffer(mut state, cb_max_length, MF_16_BYTE_ALIGNMENT, pp_buf_va)
+}
+
+/// `mfplat.dll!MFCreateAlignedMemoryBuffer(cbMaxLength, cbAligment, ppBuffer)`.
+///
+/// Per `mfapi.h`, `cb_alignment` is an alignment mask (`N - 1`, where `N` is a
+/// power of two, e.g. `MF_16_BYTE_ALIGNMENT = 15`).
+pub fn mf_create_aligned_memory_buffer(
+    mut state: MfState,
+    cb_max_length: u32,
+    cb_alignment: u32,
+    pp_buf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_buf_va)
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if pp_buf_va == 0 { return E_POINTER }
+    if cb_alignment > MAX_BUFFER_ALIGN_MASK {
+        return E_INVALIDARG
+    }
+    let align_u32 = cb_alignment + 1u32
+    if (cb_alignment & align_u32) != 0u32 {
+        return E_INVALIDARG
+    }
+    if cb_max_length.to_u64() > MAX_MEDIA_BUFFER_BYTES {
+        return E_OUTOFMEMORY
+    }
+    let .Some(va) = create_media_buffer_obj(mut state, cb_max_length, align_u32.to_u64()) else {
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(pp_buf_va, va) {
+        maybe_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// `mfplat.dll!MFCreateSample(ppIMFSample)`.
+pub fn mf_create_sample(
+    mut state: MfState,
+    pp_sample_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_sample_va)
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if pp_sample_va == 0 { return E_POINTER }
+    let .Some(va) = create_sample_obj(mut state) else { return E_OUTOFMEMORY }
+    if !guest_wr_u64(pp_sample_va, va) {
+        maybe_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// `mfplat.dll!MFCreateMediaEvent(met, guidExtendedType, hrStatus, pvValue, ppEvent)`.
+pub fn mf_create_media_event(
+    mut state: MfState,
+    met: u32,
+    ext_guid_va: u64,
+    hr_status: i32,
+    pval_va: u64,
+    pp_event_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_event_va)
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if pp_event_va == 0 || ext_guid_va == 0 { return E_POINTER }
+    let .Some(ext) = guest_read_guid(ext_guid_va) else { return E_POINTER }
+    let val = if pval_va == 0 {
+        MfPropValue.Empty
+    } else {
+        let .Some(v) = read_propvariant(pval_va, true) else { return E_INVALIDARG }
+        move v
+    }
+    let unk = if val is .Unknown(p) { p } else { 0u64 }
+    let .Some(va) = create_media_event_obj(mut state, met, ext, hr_status, move val) else {
+        return E_OUTOFMEMORY
+    }
+    if unk != 0 { maybe_add_ref(mut state, unk) }
+    if !guest_wr_u64(pp_event_va, va) {
+        maybe_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// `mfplat.dll!MFCreateEventQueue(ppMediaEventQueue)`.
+pub fn mf_create_event_queue(
+    mut state: MfState,
+    pp_queue_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_queue_va)
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if pp_queue_va == 0 { return E_POINTER }
+    let .Some(va) = create_event_queue_obj(mut state) else { return E_OUTOFMEMORY }
+    if !guest_wr_u64(pp_queue_va, va) {
+        maybe_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// `mfplat.dll!MFCreateAsyncResult(punkObject, pCallback, punkState, ppAsyncResult)`.
+pub fn mf_create_async_result(
+    mut state: MfState,
+    object_va: u64,
+    callback_va: u64,
+    state_va: u64,
+    pp_result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_result_va)
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if pp_result_va == 0 { return E_POINTER }
+    let .Some(va) = create_async_result_obj(mut state, object_va, callback_va, state_va) else {
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(pp_result_va, va) {
+        maybe_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// `mfplat.dll!MFCreateDXGIDeviceManager(resetToken, ppDeviceManager)`.
+pub fn mf_create_dxgi_device_manager(
+    mut state: MfState,
+    ptoken_va: u64,
+    pp_mgr_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_u32(ptoken_va)
+    zero_out_ptr(pp_mgr_va)
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if ptoken_va == 0 || pp_mgr_va == 0 { return E_POINTER }
+    let .Some((token, va)) = create_dxgi_manager_obj(mut state) else { return E_OUTOFMEMORY }
+    if !guest_wr_u32(ptoken_va, token) || !guest_wr_u64(pp_mgr_va, va) {
+        maybe_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Work queues (`mfplat.dll`)
+// ---------------------------------------------------------------------------
+
+priv fn is_builtin_work_queue(dw_queue: u32) -> bool {
+    match dw_queue {
+        MFASYNC_CALLBACK_QUEUE_STANDARD
+        | MFASYNC_CALLBACK_QUEUE_RT
+        | MFASYNC_CALLBACK_QUEUE_IO
+        | MFASYNC_CALLBACK_QUEUE_TIMER
+        | MFASYNC_CALLBACK_QUEUE_MULTITHREADED
+        | MFASYNC_CALLBACK_QUEUE_LONG_FUNCTION => true
+        _ => false
+    }
+}
+
+priv fn alloc_work_queue_id(mut state: MfState, base_kind: u32) -> Option<u32> {
+    for _ in 0u32..0xFFFEu32 {
+        let seq = state.next_work_queue_seq
+        state.next_work_queue_seq = if seq >= 0xFFFEu32 { 1u32 } else { seq + 1u32 }
+        let candidate = (seq << 16) | base_kind
+        if state.work_queues.lookup(candidate).is_none() {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// `mfplat.dll!MFAllocateWorkQueue(pdwWorkQueue)`.
+pub fn mf_allocate_work_queue(
+    mut state: MfState,
+    pdw_queue_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    mf_allocate_work_queue_ex(mut state, MF_STANDARD_WORKQUEUE, pdw_queue_va)
+}
+
+/// `mfplat.dll!MFAllocateWorkQueueEx(WorkQueueType, pdwWorkQueue)`.
+pub fn mf_allocate_work_queue_ex(
+    mut state: MfState,
+    work_queue_type: u32,
+    pdw_queue_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_u32(pdw_queue_va)
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if pdw_queue_va == 0 { return E_POINTER }
+    let base_kind = match work_queue_type {
+        MF_STANDARD_WORKQUEUE => MFASYNC_CALLBACK_QUEUE_STANDARD
+        MF_WINDOW_WORKQUEUE => MFASYNC_CALLBACK_QUEUE_STANDARD
+        MF_MULTITHREADED_WORKQUEUE => MFASYNC_CALLBACK_QUEUE_MULTITHREADED
+        _ => return E_INVALIDARG
+    }
+    let .Some(id) = alloc_work_queue_id(mut state, base_kind) else { return E_OUTOFMEMORY }
+    if !guest_wr_u32(pdw_queue_va, id) {
+        return E_POINTER
+    }
+    state.work_queues.insert(id, WorkQueueEntry { kind: work_queue_type, refcount: 1u32 })
+    S_OK
+}
+
+/// `mfplat.dll!MFLockWorkQueue(dwWorkQueue)`.
+pub fn mf_lock_work_queue(mut state: MfState, dw_queue: u32) -> i32 {
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if is_builtin_work_queue(dw_queue) {
+        return S_OK
+    }
+    let .Some(entry) = state.work_queues.lookup(dw_queue) else {
+        return MF_E_INVALID_WORKQUEUE
+    }
+    let next = if entry.refcount == std.u32.MAX { std.u32.MAX } else { entry.refcount + 1u32 }
+    state.work_queues.insert(dw_queue, WorkQueueEntry { kind: entry.kind, refcount: next })
+    S_OK
+}
+
+/// `mfplat.dll!MFUnlockWorkQueue(dwWorkQueue)`.
+pub fn mf_unlock_work_queue(mut state: MfState, dw_queue: u32) -> i32 {
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if is_builtin_work_queue(dw_queue) {
+        return S_OK
+    }
+    let .Some(entry) = state.work_queues.lookup(dw_queue) else {
+        return MF_E_INVALID_WORKQUEUE
+    }
+    if entry.refcount <= 1u32 {
+        let _ = state.work_queues.remove(dw_queue)
+    } else {
+        state.work_queues.insert(dw_queue, WorkQueueEntry { kind: entry.kind, refcount: entry.refcount - 1u32 })
+    }
+    S_OK
+}
+
+/// `mfplat.dll!MFPutWorkItem(dwQueue, pCallback, pState)`.
+///
+/// Enqueues a `QueuedWorkItem` inside `state` for an external execution pump
+/// (retrieve via `MfState.pop_work_item()`).
+pub fn mf_put_work_item(
+    mut state: MfState,
+    dw_queue: u32,
+    callback_va: u64,
+    state_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    mf_put_work_item_2(mut state, dw_queue, 0i32, callback_va, state_va)
+}
+
+/// `mfplat.dll!MFPutWorkItem2(dwQueue, Priority, pCallback, pState)`.
+pub fn mf_put_work_item_2(
+    mut state: MfState,
+    dw_queue: u32,
+    priority: i32,
+    callback_va: u64,
+    state_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if callback_va == 0 { return E_INVALIDARG }
+    if !is_builtin_work_queue(dw_queue) && state.work_queues.lookup(dw_queue).is_none() {
+        return MF_E_INVALID_WORKQUEUE
+    }
+    let .Some(res_va) = create_async_result_obj(mut state, 0u64, callback_va, state_va) else {
+        return E_OUTOFMEMORY
+    }
+    state.pending_work_items.push(QueuedWorkItem {
+        queue_id: dw_queue
+        priority
+        callback_va
+        result_va: res_va
+    })
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Local MFT registration & enumeration (`mfplat.dll`)
+// ---------------------------------------------------------------------------
+
+priv fn read_mft_type_array(
+    count: u32,
+    arr_va: u64,
+) -> Option<Vec<MftTypeInfo>> needs { port_guest_mem.GuestMemSys } {
+    if count == 0u32 {
+        return .Some(Vec.new())
+    }
+    if count > MAX_MFT_TYPES || arr_va == 0 {
+        return .None
+    }
+    let .Ok(total) = (try port_bytes.checked_mul_u64(count.to_u64(), MFT_REGISTER_TYPE_INFO_SIZE)) else {
+        return .None
+    }
+    if !check_guest_span(arr_va, total) {
+        return .None
+    }
+    let out: Vec<MftTypeInfo> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let off = arr_va + i * MFT_REGISTER_TYPE_INFO_SIZE
+        let .Some(maj) = guest_read_guid(off) else { return .None }
+        let .Some(sub) = guest_read_guid(off + GUID_SIZE) else { return .None }
+        out.push(MftTypeInfo { major_type: maj, subtype: sub })
+    }
+    .Some(move out)
+}
+
+/// `mfplat.dll!MFTRegisterLocal`.
+///
+/// Validates arguments and records the metadata in `MfState` (queryable via
+/// `local_mft_count()`). `MFTEnumEx` still honestly reports `0` `IMFActivate`
+/// items because `IMFActivate` instantiation is not provided in this slice.
+pub fn mf_mft_register_local(
+    mut state: MfState,
+    class_factory_va: u64,
+    category_va: u64,
+    name_va: u64,
+    flags: u32,
+    c_in: u32,
+    p_in_va: u64,
+    c_out: u32,
+    p_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if class_factory_va == 0 || category_va == 0 || name_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(cat) = guest_read_guid(category_va) else { return E_POINTER }
+    let .Some(name) = guest_read_wstr_units(name_va, MAX_ATTR_STRING_UNITS) else { return E_INVALIDARG }
+    let .Some(in_types) = read_mft_type_array(c_in, p_in_va) else { return E_INVALIDARG }
+    let .Some(out_types) = read_mft_type_array(c_out, p_out_va) else { return E_INVALIDARG }
+    if state.local_mfts.len() >= MAX_LOCAL_MFTS {
+        return E_OUTOFMEMORY
+    }
+    state.local_mfts.push(LocalMftRecord {
+        class_factory_va
+        category: cat
+        name: move name
+        flags
+        input_types: move in_types
+        output_types: move out_types
+    })
+    S_OK
+}
+
+/// `mfplat.dll!MFTEnumEx` — honestly returns `S_OK` with `0` count and `NULL` array.
+/// Note: under the Win64 ABI, by-value `GUID guidCategory` (16 B) is passed by pointer in `rcx`.
+pub fn mf_mft_enum_ex(
+    state: MfState,
+    category_va: u64,
+    _flags: u32,
+    _p_in_va: u64,
+    _p_out_va: u64,
+    ppp_activate_va: u64,
+    pnum_activate_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(ppp_activate_va)
+    zero_out_u32(pnum_activate_va)
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if category_va == 0 || ppp_activate_va == 0 || pnum_activate_va == 0 {
+        return E_POINTER
+    }
+    if guest_read_guid(category_va).is_none() {
+        return E_POINTER
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Monotonic clock (`mfplat.dll`)
+// ---------------------------------------------------------------------------
+
+/// `mfplat.dll!MFGetSystemTime()` — monotonic 100-nanosecond ticks (`MFTIME`).
+pub fn mf_get_system_time(mut state: MfState) -> i64 needs { port_guest_mem.GuestMemSys } {
+    let freq = port_guest_mem.cntfrq()
+    if freq == 0u64 {
+        return state.last_system_time
+    }
+    let ticks = port_guest_mem.cntvct_ordered()
+    let secs = ticks / freq
+    let rem = ticks % freq
+    let wide_rem = std.u64.mul_wide(rem, MF_TICKS_PER_SECOND)
+    let sub_opt: Option<(u64, u64)> = try std.u64.div_rem_wide(wide_rem, freq)
+    let sub = match sub_opt {
+        .Some((q, _)) => q
+        .None => 0u64
+    }
+    let max_i64_u = std.i64.MAX.cast_unsigned()
+    let max_secs = max_i64_u / MF_TICKS_PER_SECOND
+    let computed_u = if secs > max_secs {
+        max_i64_u
+    } else {
+        let base = secs * MF_TICKS_PER_SECOND
+        let sum = std.u64.saturating_add(base, sub)
+        if sum > max_i64_u { max_i64_u } else { sum }
+    }
+    let computed = computed_u.cast_signed()
+    if computed > state.last_system_time {
+        state.last_system_time = computed
+    }
+    state.last_system_time
+}
+
+// ---------------------------------------------------------------------------
+// `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` conversion (`mfplat.dll`)
+// ---------------------------------------------------------------------------
+
+/// `mfplat.dll!MFInitMediaTypeFromWaveFormatEx(pMFType, pWaveFormat, cbBufSize)`.
+pub fn mf_init_media_type_from_wave_format_ex(
+    mut state: MfState,
+    mt_va: u64,
+    wf_va: u64,
+    cb_buf_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if mt_va == 0 || wf_va == 0 { return E_POINTER }
+    let .Some(slot) = resolve_kind(state, mt_va, .MediaType) else { return E_INVALIDARG }
+    if cb_buf_size.to_u64() < WAVEFORMATEX_SIZE { return E_INVALIDARG }
+    if !check_guest_span(wf_va, cb_buf_size.to_u64()) { return E_POINTER }
+    let .Some(tag) = guest_rd_u16(wf_va) else { return E_POINTER }
+    let .Some(channels) = guest_rd_u16(wf_va + 2) else { return E_POINTER }
+    let .Some(sample_rate) = guest_rd_u32(wf_va + 4) else { return E_POINTER }
+    let .Some(avg_bytes) = guest_rd_u32(wf_va + 8) else { return E_POINTER }
+    let .Some(block_align) = guest_rd_u16(wf_va + 12) else { return E_POINTER }
+    let .Some(bits_per_sample) = guest_rd_u16(wf_va + 14) else { return E_POINTER }
+    let .Some(cb_size) = guest_rd_u16(wf_va + 16) else { return E_POINTER }
+
+    if channels == 0u16 || sample_rate == 0u32 {
+        return E_INVALIDARG
+    }
+    if WAVEFORMATEX_SIZE + cb_size.to_u64() > cb_buf_size.to_u64() {
+        return E_INVALIDARG
+    }
+
+    let subtype = audio_subtype_from_tag(tag)
+    let has_ext = false
+    let valid_bits: u16 = 0u16
+    let channel_mask: u32 = 0u32
+    let extra_va: u64 = wf_va + WAVEFORMATEX_SIZE
+    let extra_len: u64 = cb_size.to_u64()
+
+    if tag == WAVE_FORMAT_EXTENSIBLE {
+        if cb_size < WAVEFORMATEXTENSIBLE_CB_SIZE || cb_buf_size.to_u64() < WAVEFORMATEXTENSIBLE_SIZE {
+            return E_INVALIDARG
+        }
+        let .Some(vb) = guest_rd_u16(wf_va + 18) else { return E_POINTER }
+        let .Some(mask) = guest_rd_u32(wf_va + 20) else { return E_POINTER }
+        let .Some(sf) = guest_read_guid(wf_va + 24) else { return E_POINTER }
+        has_ext = true
+        valid_bits = vb
+        channel_mask = mask
+        subtype = sf
+        extra_va = wf_va + WAVEFORMATEXTENSIBLE_SIZE
+        extra_len = (cb_size - WAVEFORMATEXTENSIBLE_CB_SIZE).to_u64()
+    } else if tag == WAVE_FORMAT_PCM && cb_size == 0u16 {
+        extra_len = 0u64
+    }
+
+    let extra_bytes: Option<Vec<u8>> = if extra_len > 0u64 {
+        let .Some(b) = guest_read_bytes(extra_va, extra_len) else { return E_POINTER }
+        .Some(move b)
+    } else {
+        .None
+    }
+
+    let aidx = slot.attr_idx
+    attr_clear_store(mut state, aidx)
+    attr_set_value(mut state, aidx, MF_MT_MAJOR_TYPE, .Guid(MF_MEDIA_TYPE_AUDIO))
+    attr_set_value(mut state, aidx, MF_MT_SUBTYPE, .Guid(subtype))
+    attr_set_value(mut state, aidx, MF_MT_AUDIO_NUM_CHANNELS, .U32(channels.to_u32()))
+    attr_set_value(mut state, aidx, MF_MT_AUDIO_SAMPLES_PER_SECOND, .U32(sample_rate))
+    attr_set_value(mut state, aidx, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, .U32(avg_bytes))
+    attr_set_value(mut state, aidx, MF_MT_AUDIO_BLOCK_ALIGNMENT, .U32(block_align.to_u32()))
+    if bits_per_sample != 0u16 || subtype == MF_AUDIO_FORMAT_PCM || subtype == MF_AUDIO_FORMAT_FLOAT {
+        attr_set_value(mut state, aidx, MF_MT_AUDIO_BITS_PER_SAMPLE, .U32(bits_per_sample.to_u32()))
+    }
+    if subtype == MF_AUDIO_FORMAT_PCM || subtype == MF_AUDIO_FORMAT_FLOAT {
+        attr_set_value(mut state, aidx, MF_MT_ALL_SAMPLES_INDEPENDENT, .U32(1u32))
+        attr_set_value(mut state, aidx, MF_MT_FIXED_SIZE_SAMPLES, .U32(1u32))
+        attr_set_value(mut state, aidx, MF_MT_COMPRESSED, .U32(0u32))
+        if block_align != 0u16 {
+            attr_set_value(mut state, aidx, MF_MT_SAMPLE_SIZE, .U32(block_align.to_u32()))
+        }
+    }
+    if has_ext {
+        if channel_mask != 0u32 {
+            attr_set_value(mut state, aidx, MF_MT_AUDIO_CHANNEL_MASK, .U32(channel_mask))
+        }
+        if valid_bits != 0u16 {
+            attr_set_value(mut state, aidx, MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, .U32(valid_bits.to_u32()))
+        }
+    }
+    if extra_bytes is .Some(eb) {
+        attr_set_value(mut state, aidx, MF_MT_USER_DATA, .Blob(move eb))
+    }
+    S_OK
+}
+
+/// `mfplat.dll!MFCreateWaveFormatExFromMFMediaType(pMFType, ppWF, pcbSize, Flags)`.
+///
+/// Allocates the returned `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` from `state`'s
+/// owned `GuestHeap` (releasable via `MfState.task_mem_free` or `MfState.destroy`).
+pub fn mf_create_wave_format_ex_from_media_type(
+    mut state: MfState,
+    mt_va: u64,
+    pp_wf_va: u64,
+    pcb_size_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_wf_va)
+    zero_out_u32(pcb_size_va)
+    if mt_va == 0 || pp_wf_va == 0 { return E_POINTER }
+    let .Some(slot) = resolve_kind(state, mt_va, .MediaType) else { return E_INVALIDARG }
+    let aidx = slot.attr_idx
+
+    let .Some(.Guid(major)) = attr_get_dup(state, aidx, MF_MT_MAJOR_TYPE) else { return E_INVALIDARG }
+    if major != MF_MEDIA_TYPE_AUDIO { return E_INVALIDARG }
+    let .Some(.Guid(subtype)) = attr_get_dup(state, aidx, MF_MT_SUBTYPE) else { return E_INVALIDARG }
+    let .Some(.U32(ch_u32)) = attr_get_dup(state, aidx, MF_MT_AUDIO_NUM_CHANNELS) else { return E_INVALIDARG }
+    let .Some(.U32(rate)) = attr_get_dup(state, aidx, MF_MT_AUDIO_SAMPLES_PER_SECOND) else { return E_INVALIDARG }
+    let .Some(.U32(avg_bytes)) = attr_get_dup(state, aidx, MF_MT_AUDIO_AVG_BYTES_PER_SECOND) else { return E_INVALIDARG }
+    let .Some(.U32(align_u32)) = attr_get_dup(state, aidx, MF_MT_AUDIO_BLOCK_ALIGNMENT) else { return E_INVALIDARG }
+    let bits_u32 = match attr_get_dup(state, aidx, MF_MT_AUDIO_BITS_PER_SAMPLE) {
+        .Some(.U32(b)) => b
+        .None => if subtype == MF_AUDIO_FORMAT_PCM || subtype == MF_AUDIO_FORMAT_FLOAT {
+            return E_INVALIDARG
+        } else {
+            0u32
+        }
+        _ => return E_INVALIDARG
+    }
+    if ch_u32 == 0u32 || ch_u32 > 0xFFFFu32 || rate == 0u32 || align_u32 > 0xFFFFu32 || bits_u32 > 0xFFFFu32 {
+        return E_INVALIDARG
+    }
+    let ch = ch_u32.to_u16()
+    let block_align = align_u32.to_u16()
+    let bits = bits_u32.to_u16()
+    let channel_mask = if attr_get_dup(state, aidx, MF_MT_AUDIO_CHANNEL_MASK) is .Some(.U32(m)) { m } else { 0u32 }
+    let valid_bits = if attr_get_dup(state, aidx, MF_MT_AUDIO_VALID_BITS_PER_SAMPLE) is .Some(.U32(vb)) {
+        if vb > 0xFFFFu32 { return E_INVALIDARG }
+        vb.to_u16()
+    } else {
+        0u16
+    }
+    let user_data: Vec<u8> = if attr_get_dup(state, aidx, MF_MT_USER_DATA) is .Some(.Blob(b)) {
+        move b
+    } else {
+        Vec.new()
+    }
+
+    let base_tag = audio_tag_from_subtype(subtype)
+    let force_ext = (flags & MFWAVEFORMATEX_CONVERT_FORCE_EXTENSIBLE) != 0u32
+    let use_ext = force_ext
+        || base_tag.is_none()
+        || ch > 2u16
+        || (subtype == MF_AUDIO_FORMAT_PCM && bits > 16u16)
+        || (valid_bits != 0u16 && valid_bits != bits)
+        || channel_mask != 0u32
+
+    let ud_len = user_data.len()
+    let total_size = if use_ext { WAVEFORMATEXTENSIBLE_SIZE + ud_len } else { WAVEFORMATEX_SIZE + ud_len }
+    let cb_size_u64 = total_size - WAVEFORMATEX_SIZE
+    if cb_size_u64 > 0xFFFFu64 {
+        return E_INVALIDARG
+    }
+    let .Some(out_va) = heap_alloc_bytes(mut state, total_size) else { return E_OUTOFMEMORY }
+    let out_tag = if use_ext { WAVE_FORMAT_EXTENSIBLE } else { base_tag ?? WAVE_FORMAT_EXTENSIBLE }
+    let ok = guest_wr_u16(out_va, out_tag)
+        && guest_wr_u16(out_va + 2, ch)
+        && guest_wr_u32(out_va + 4, rate)
+        && guest_wr_u32(out_va + 8, avg_bytes)
+        && guest_wr_u16(out_va + 12, block_align)
+        && guest_wr_u16(out_va + 14, bits)
+        && guest_wr_u16(out_va + 16, cb_size_u64.to_u16())
+    if !ok {
+        let _ = heap_free_bytes(mut state, out_va)
+        return E_POINTER
+    }
+    let extra_dst = out_va + WAVEFORMATEX_SIZE
+    if use_ext {
+        let eff_vb = if valid_bits != 0u16 { valid_bits } else { bits }
+        let ext_ok = guest_wr_u16(out_va + 18, eff_vb)
+            && guest_wr_u32(out_va + 20, channel_mask)
+            && guest_write_guid(out_va + 24, subtype)
+        if !ext_ok {
+            let _ = heap_free_bytes(mut state, out_va)
+            return E_POINTER
+        }
+        extra_dst = out_va + WAVEFORMATEXTENSIBLE_SIZE
+    }
+    if ud_len > 0u64 && !guest_write_bytes(extra_dst, user_data.view_of()) {
+        let _ = heap_free_bytes(mut state, out_va)
+        return E_POINTER
+    }
+    if !guest_wr_u64(pp_wf_va, out_va) {
+        let _ = heap_free_bytes(mut state, out_va)
+        return E_POINTER
+    }
+    if pcb_size_va != 0 && !guest_wr_u32(pcb_size_va, total_size.to_u32()) {
+        let _ = heap_free_bytes(mut state, out_va)
+        zero_out_ptr(pp_wf_va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Exact frame-rate <-> average-time-per-frame conversions (`mfplat.dll`)
+// ---------------------------------------------------------------------------
+
+/// `mfplat.dll!MFFrameRateToAverageTimePerFrame(unNumerator, unDenominator, punAverageTimePerFrame)`.
+pub fn mf_frame_rate_to_average_time_per_frame(
+    numerator: u32,
+    denominator: u32,
+    p_avg_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(p_avg_va)
+    if p_avg_va == 0 { return E_POINTER }
+    if numerator == 0u32 || denominator == 0u32 { return E_INVALIDARG }
+    let num_u64 = numerator.to_u64()
+    let prod = std.u64.mul_wide(denominator.to_u64(), MF_TICKS_PER_SECOND)
+    let (lo, carry) = std.u64.add_carry(prod.lo, num_u64 >> 1, 0u64)
+    let rounded = std.u64.Wide { hi: prod.hi + carry, lo }
+    let q_opt: Option<(u64, u64)> = try std.u64.div_rem_wide(rounded, num_u64)
+    let .Some((q, _)) = q_opt else { return E_INVALIDARG }
+    if guest_wr_u64(p_avg_va, q) { S_OK } else { E_POINTER }
+}
+
+priv fn gcd_u64(a_in: u64, b_in: u64) -> u64 {
+    let a = a_in
+    let b = b_in
+    while b != 0u64 {
+        let r = a % b
+        a = b
+        b = r
+    }
+    a
+}
+
+/// `mfplat.dll!MFAverageTimePerFrameToFrameRate(unAverageTimePerFrame, punNumerator, punDenominator)`.
+pub fn mf_average_time_per_frame_to_frame_rate(
+    avg_time: u64,
+    p_num_va: u64,
+    p_den_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_u32(p_num_va)
+    zero_out_u32(p_den_va)
+    if p_num_va == 0 || p_den_va == 0 { return E_POINTER }
+    if avg_time == 0u64 { return E_INVALIDARG }
+    let (num, den) = match avg_time {
+        333_667u64 => (30_000u64, 1_001u64)
+        166_833u64 => (60_000u64, 1_001u64)
+        83_417u64 => (120_000u64, 1_001u64)
+        417_083u64 | 417_084u64 => (24_000u64, 1_001u64)
+        667_333u64 | 667_334u64 => (15_000u64, 1_001u64)
+        166_666u64 | 166_667u64 => (60u64, 1u64)
+        333_333u64 | 333_334u64 => (30u64, 1u64)
+        416_666u64 | 416_667u64 => (24u64, 1u64)
+        666_666u64 | 666_667u64 => (15u64, 1u64)
+        83_333u64 => (120u64, 1u64)
+        _ => {
+            let g = gcd_u64(MF_TICKS_PER_SECOND, avg_time)
+            (MF_TICKS_PER_SECOND / g, avg_time / g)
+        }
+    }
+    if num > std.u32.MAX.to_u64() || den > std.u32.MAX.to_u64() {
+        return E_INVALIDARG
+    }
+    if guest_wr_u32(p_num_va, num.to_u32()) && guest_wr_u32(p_den_va, den.to_u32()) {
+        S_OK
+    } else {
+        E_POINTER
+    }
+}
+
+/// `mfplat.dll!MFCreateMediaTypeFromProperties(punkStream, ppMediaType)` -> `E_NOTIMPL`.
+pub fn mf_create_media_type_from_properties(
+    _punk_stream_va: u64,
+    pp_type_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_type_va)
+    if pp_type_va == 0 { return E_POINTER }
+    E_NOTIMPL
+}
+
+// ---------------------------------------------------------------------------
+// `mfreadwrite.dll` (4 honest unsupported / unimplemented exports)
+// ---------------------------------------------------------------------------
+
+/// `mfreadwrite.dll!MFCreateSourceReaderFromURL(pwszURL, pAttributes, ppSourceReader)`.
+pub fn mf_create_source_reader_from_url(
+    _url_va: u64,
+    _attrs_va: u64,
+    pp_reader_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_reader_va)
+    if pp_reader_va == 0 { return E_POINTER }
+    MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+}
+
+/// `mfreadwrite.dll!MFCreateSourceReaderFromByteStream(pByteStream, pAttributes, ppSourceReader)`.
+pub fn mf_create_source_reader_from_byte_stream(
+    _stream_va: u64,
+    _attrs_va: u64,
+    pp_reader_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_reader_va)
+    if pp_reader_va == 0 { return E_POINTER }
+    MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+}
+
+/// `mfreadwrite.dll!MFCreateSourceReaderFromMediaSource(pMediaSource, pAttributes, ppSourceReader)`.
+pub fn mf_create_source_reader_from_media_source(
+    _source_va: u64,
+    _attrs_va: u64,
+    pp_reader_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_reader_va)
+    if pp_reader_va == 0 { return E_POINTER }
+    MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+}
+
+/// `mfreadwrite.dll!MFCreateSinkWriterFromURL(pwszOutputURL, pByteStream, pAttributes, ppSinkWriter)`.
+pub fn mf_create_sink_writer_from_url(
+    _url_va: u64,
+    _stream_va: u64,
+    _attrs_va: u64,
+    pp_writer_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_writer_va)
+    if pp_writer_va == 0 { return E_POINTER }
+    E_NOTIMPL
+}
+
+// ---------------------------------------------------------------------------
+// `mf.dll` (5 honest `E_NOTIMPL` exports; zeroing `*pp`)
+// ---------------------------------------------------------------------------
+
+/// `mf.dll!MFCreateSourceResolver(ppISourceResolver)` (also forwarded from `mfplat.dll`).
+pub fn mf_create_source_resolver(pp_resolver_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_resolver_va)
+    if pp_resolver_va == 0 { return E_POINTER }
+    E_NOTIMPL
+}
+
+/// `mf.dll!MFCreateMediaSession(pConfiguration, ppMediaSession)`.
+pub fn mf_create_media_session(
+    _cfg_va: u64,
+    pp_session_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_session_va)
+    if pp_session_va == 0 { return E_POINTER }
+    E_NOTIMPL
+}
+
+/// `mf.dll!MFCreateTopology(ppTopo)`.
+pub fn mf_create_topology(pp_topo_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_topo_va)
+    if pp_topo_va == 0 { return E_POINTER }
+    E_NOTIMPL
+}
+
+/// `mf.dll!MFCreateTopologyNode(NodeType, ppNode)`.
+pub fn mf_create_topology_node(
+    _node_type: u32,
+    pp_node_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_node_va)
+    if pp_node_va == 0 { return E_POINTER }
+    E_NOTIMPL
+}
+
+/// `mf.dll!MFCreateAudioRendererActivate(ppActivate)`.
+pub fn mf_create_audio_renderer_activate(pp_act_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_act_va)
+    if pp_act_va == 0 { return E_POINTER }
+    E_NOTIMPL
+}

@@ -1,0 +1,593 @@
+/// `DllRegistry` export registration and Win64 ABI dispatch for `mfplat.dll`,
+/// `mfreadwrite.dll`, `mf.dll`, and all 8 instantiated Media Foundation COM
+/// interface vtables.
+///
+/// Follows the workspace `x86_interp.InterpStop.HostCall` convention:
+/// - Arguments `0..=3` arrive in `rcx`, `rdx`, `r8`, `r9`.
+/// - Floating-point `double` argument 2 of `IMFAttributes::SetDouble` arrives
+///   in the low 64 bits of `xmm2` (IEEE-754 binary64).
+/// - By-value 16-byte `GUID` parameters (`MFTEnumEx`, `GetRepresentation`,
+///   `FreeRepresentation`) arrive by pointer in their integer register slot.
+/// - Win64 stack argument `4 + k` (`k >= 0`) lives at `[rsp + 0x20 + k * 8]`,
+///   read unaligned-safely through `port_guest_mem`.
+namespace win32_mf
+
+/// Canonical lowercase DLL names registered into `win32_abi_core.DllRegistry`.
+pub const DLL_MFPLAT: str = "mfplat.dll"
+pub const DLL_MFREADWRITE: str = "mfreadwrite.dll"
+pub const DLL_MF: str = "mf.dll"
+
+/// Direct export counts per DLL (`mfplat.dll` also forwards `MFCreateSourceResolver` to `mf.dll`).
+pub const MFPLAT_EXPORT_COUNT: u64 = 27
+pub const MFREADWRITE_EXPORT_COUNT: u64 = 4
+pub const MF_EXPORT_COUNT: u64 = 5
+pub const TOTAL_EXPORT_COUNT: u64 = MFPLAT_EXPORT_COUNT + MFREADWRITE_EXPORT_COUNT + MF_EXPORT_COUNT
+
+/// Byte offset from `rsp` to the 5th Win64 argument (`k = 0`) at host-call intercept.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+
+/// Exact case-sensitive `mfplat.dll` export names (slots `0..27`).
+pub const MFPLAT_EXPORT_NAMES: [str; 27] = [
+    "MFStartup"
+    "MFShutdown"
+    "MFCreateAttributes"
+    "MFCreateMediaType"
+    "MFCreateMemoryBuffer"
+    "MFCreateAlignedMemoryBuffer"
+    "MFCreateSample"
+    "MFCreateMediaEvent"
+    "MFCreateEventQueue"
+    "MFCreateAsyncResult"
+    "MFAllocateWorkQueue"
+    "MFAllocateWorkQueueEx"
+    "MFLockWorkQueue"
+    "MFUnlockWorkQueue"
+    "MFPutWorkItem"
+    "MFPutWorkItem2"
+    "MFTRegisterLocal"
+    "MFTEnumEx"
+    "MFGetSystemTime"
+    "MFCreateDXGIDeviceManager"
+    "MFCreateWaveFormatExFromMFMediaType"
+    "MFInitMediaTypeFromWaveFormatEx"
+    "MFFrameRateToAverageTimePerFrame"
+    "MFAverageTimePerFrameToFrameRate"
+    "MFCreateMediaTypeFromProperties"
+    "MFLockPlatform"
+    "MFUnlockPlatform"
+]
+
+/// Exact case-sensitive `mfreadwrite.dll` export names (slots `27..31`).
+pub const MFREADWRITE_EXPORT_NAMES: [str; 4] = [
+    "MFCreateSourceReaderFromURL"
+    "MFCreateSourceReaderFromByteStream"
+    "MFCreateSourceReaderFromMediaSource"
+    "MFCreateSinkWriterFromURL"
+]
+
+/// Exact case-sensitive `mf.dll` export names (slots `31..36`).
+pub const MF_EXPORT_NAMES: [str; 5] = [
+    "MFCreateSourceResolver"
+    "MFCreateMediaSession"
+    "MFCreateTopology"
+    "MFCreateTopologyNode"
+    "MFCreateAudioRendererActivate"
+]
+
+/// Return the default synthetic dispatch VA for `name` if exported by this package.
+pub fn export_va(name: str) -> Option<u64> {
+    for i in 0u64..MFPLAT_EXPORT_COUNT {
+        if MFPLAT_EXPORT_NAMES[i] == name {
+            return .Some(DISPATCH_BASE + i * DISPATCH_STRIDE)
+        }
+    }
+    for i in 0u64..MFREADWRITE_EXPORT_COUNT {
+        if MFREADWRITE_EXPORT_NAMES[i] == name {
+            return .Some(DISPATCH_BASE + (MFPLAT_EXPORT_COUNT + i) * DISPATCH_STRIDE)
+        }
+    }
+    for i in 0u64..MF_EXPORT_COUNT {
+        if MF_EXPORT_NAMES[i] == name {
+            return .Some(DISPATCH_BASE + (MFPLAT_EXPORT_COUNT + MFREADWRITE_EXPORT_COUNT + i) * DISPATCH_STRIDE)
+        }
+    }
+    .None
+}
+
+/// Return the synthetic thunk VA for COM interface `kind` vtable `slot`.
+pub fn vtable_slot_va(kind: ComKind, slot: u32) -> Option<u64> {
+    let (base, count) = match kind {
+        .Attributes => (VTBL_ATTRIBUTES_BASE, IMFATTRIBUTES_VTABLE_SLOTS)
+        .MediaType => (VTBL_MEDIA_TYPE_BASE, IMFMEDIATYPE_VTABLE_SLOTS)
+        .MediaBuffer => (VTBL_MEDIA_BUFFER_BASE, IMFMEDIABUFFER_VTABLE_SLOTS)
+        .Sample => (VTBL_SAMPLE_BASE, IMFSAMPLE_VTABLE_SLOTS)
+        .MediaEvent => (VTBL_MEDIA_EVENT_BASE, IMFMEDIAEVENT_VTABLE_SLOTS)
+        .MediaEventQueue => (VTBL_EVENT_QUEUE_BASE, IMFMEDIAEVENTQUEUE_VTABLE_SLOTS)
+        .AsyncResult => (VTBL_ASYNC_RESULT_BASE, IMFASYNCRESULT_VTABLE_SLOTS)
+        .DxgiDeviceManager => (VTBL_DXGI_MGR_BASE, IMFDXGIDEVICEMANAGER_VTABLE_SLOTS)
+    }
+    if slot >= count {
+        return .None
+    }
+    .Some(base + slot.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Return `true` iff `va` falls inside `[DISPATCH_BASE, DISPATCH_END)` on a 16-byte boundary.
+pub fn is_dispatch_va(va: u64) -> bool {
+    if va < DISPATCH_BASE || va >= DISPATCH_END {
+        return false
+    }
+    ((va - DISPATCH_BASE) % DISPATCH_STRIDE) == 0u64
+}
+
+/// Register all 36 Media Foundation exports across `mfplat.dll` (27 + forward
+/// for `MFCreateSourceResolver`), `mfreadwrite.dll` (4), and `mf.dll` (5) at
+/// `base + i * stride`. Validates the range atomically before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { port_bytes.BytesError } {
+    if base == 0u64 || stride == 0u64 {
+        fail .InvalidAlignment
+    }
+    let span = port_bytes.checked_mul_u64(TOTAL_EXPORT_COUNT - 1u64, stride)?
+    let _ = port_bytes.checked_add_u64(base, span)?
+    let idx: u64 = 0u64
+    for i in 0u64..MFPLAT_EXPORT_COUNT {
+        let name = MFPLAT_EXPORT_NAMES[i]
+        reg.register_export(DLL_MFPLAT, .Name(name.clone()), .FnPtr(base + idx * stride))
+        idx += 1u64
+    }
+    for i in 0u64..MFREADWRITE_EXPORT_COUNT {
+        let name = MFREADWRITE_EXPORT_NAMES[i]
+        reg.register_export(DLL_MFREADWRITE, .Name(name.clone()), .FnPtr(base + idx * stride))
+        idx += 1u64
+    }
+    for i in 0u64..MF_EXPORT_COUNT {
+        let name = MF_EXPORT_NAMES[i]
+        reg.register_export(DLL_MF, .Name(name.clone()), .FnPtr(base + idx * stride))
+        idx += 1u64
+    }
+    // Windows 8+ also exports `MFCreateSourceResolver` from `mfplat.dll`.
+    reg.register_forward(DLL_MFPLAT, .Name("MFCreateSourceResolver"), DLL_MF, .Name("MFCreateSourceResolver"))
+}
+
+/// Register all Media Foundation exports using `DISPATCH_BASE` and `DISPATCH_STRIDE` (16).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Win64 call-frame arguments (72 bytes > 64, intentionally omits `Copy`)
+// ---------------------------------------------------------------------------
+
+/// Win64 integer call registers (`rcx`, `rdx`, `r8`, `r9`, `rsp`) plus the low
+/// 64 IEEE-754 bits of `xmm0..xmm3` (72 bytes total; intentionally non-`Copy`).
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+    pub xmm0: u64 = 0
+    pub xmm1: u64 = 0
+    pub xmm2: u64 = 0
+    pub xmm3: u64 = 0
+}
+
+/// Construct `Win64Args` from `x86_interp.InterpStop.HostCall` integer registers
+/// (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0: 0, xmm1: 0, xmm2: 0, xmm3: 0 }
+}
+
+/// Construct `Win64Args` with an explicit `xmm2` `f64` value (for `IMFAttributes::SetDouble`).
+pub fn Win64Args.from_host_call_xmm2(
+    rcx: u64,
+    rdx: u64,
+    xmm2_val: f64,
+    r9: u64,
+    rsp: u64,
+) -> Win64Args {
+    Win64Args {
+        rcx
+        rdx
+        r8: 0u64
+        r9
+        rsp
+        xmm0: 0u64
+        xmm1: 0u64
+        xmm2: std.f64.to_bits(xmm2_val)
+        xmm3: 0u64
+    }
+}
+
+/// Construct `Win64Args` from a raw Win64 callee entry (`5th arg = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp == 0u64 {
+        0u64
+    } else {
+        (try port_bytes.checked_add_u64(rsp, 8u64)).ok() ?? 0u64
+    }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj, xmm0: 0, xmm1: 0, xmm2: 0, xmm3: 0 }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context` (capturing `xmm0..xmm3` low 64 bits).
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+        xmm0: ctx.xmm(0u64).low
+        xmm1: ctx.xmm(1u64).low
+        xmm2: ctx.xmm(2u64).low
+        xmm3: ctx.xmm(3u64).low
+    }
+}
+
+/// Read Win64 stack argument `k` (`k = 0` is the 5th argument) at `[rsp + 0x20 + k * 8]`.
+/// Returns `0` when `rsp == 0` or on address overflow.
+pub fn read_stack_arg(rsp: u64, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if rsp == 0u64 {
+        return 0u64
+    }
+    let .Ok(slot_off) = (try port_bytes.checked_mul_u64(k, 8u64)) else { return 0u64 }
+    let .Ok(total_off) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, slot_off)) else { return 0u64 }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(rsp, total_off)) else { return 0u64 }
+    guest_rd_u64(addr) ?? 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Internal slot decoding & interface dispatch
+// ---------------------------------------------------------------------------
+
+priv fn decode_slot(va: u64, base: u64, count: u32) -> Option<u32> {
+    if va < base {
+        return .None
+    }
+    let delta = va - base
+    if (delta % DISPATCH_STRIDE) != 0u64 {
+        return .None
+    }
+    let slot = delta / DISPATCH_STRIDE
+    if slot >= count.to_u64() {
+        return .None
+    }
+    .Some(slot.to_u32())
+}
+
+priv fn dispatch_iunknown(
+    mut state: MfState,
+    slot: u32,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u32 => hresult_to_rax(com_query_interface(mut state, args.rcx, args.rdx, args.r8))
+        1u32 => com_add_ref(mut state, args.rcx).to_u64()
+        2u32 => com_release(mut state, args.rcx).to_u64()
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_attributes_slot(
+    mut state: MfState,
+    slot: u32,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if slot < 3u32 {
+        return dispatch_iunknown(mut state, slot, args)
+    }
+    let hr = match slot {
+        3u32 => attr_get_item(mut state, args.rcx, args.rdx, args.r8)
+        4u32 => attr_get_item_type(state, args.rcx, args.rdx, args.r8)
+        5u32 => attr_compare_item(state, args.rcx, args.rdx, args.r8, args.r9)
+        6u32 => attr_compare(state, args.rcx, args.rdx, low_u32(args.r8), args.r9)
+        7u32 => attr_get_u32(state, args.rcx, args.rdx, args.r8)
+        8u32 => attr_get_u64(state, args.rcx, args.rdx, args.r8)
+        9u32 => attr_get_double(state, args.rcx, args.rdx, args.r8)
+        10u32 => attr_get_guid(state, args.rcx, args.rdx, args.r8)
+        11u32 => attr_get_string_length(state, args.rcx, args.rdx, args.r8)
+        12u32 => attr_get_string(state, args.rcx, args.rdx, args.r8, low_u32(args.r9), read_stack_arg(args.rsp, 0))
+        13u32 => attr_get_allocated_string(mut state, args.rcx, args.rdx, args.r8, args.r9)
+        14u32 => attr_get_blob_size(state, args.rcx, args.rdx, args.r8)
+        15u32 => attr_get_blob(state, args.rcx, args.rdx, args.r8, low_u32(args.r9), read_stack_arg(args.rsp, 0))
+        16u32 => attr_get_allocated_blob(mut state, args.rcx, args.rdx, args.r8, args.r9)
+        17u32 => attr_get_unknown(mut state, args.rcx, args.rdx, args.r8, args.r9)
+        18u32 => attr_set_item(mut state, args.rcx, args.rdx, args.r8)
+        19u32 => attr_delete_item(mut state, args.rcx, args.rdx)
+        20u32 => attr_delete_all_items(mut state, args.rcx)
+        21u32 => attr_set_u32(mut state, args.rcx, args.rdx, low_u32(args.r8))
+        22u32 => attr_set_u64(mut state, args.rcx, args.rdx, args.r8)
+        23u32 => attr_set_double_bits(mut state, args.rcx, args.rdx, args.xmm2)
+        24u32 => attr_set_guid(mut state, args.rcx, args.rdx, args.r8)
+        25u32 => attr_set_string(mut state, args.rcx, args.rdx, args.r8)
+        26u32 => attr_set_blob(mut state, args.rcx, args.rdx, args.r8, low_u32(args.r9))
+        27u32 => attr_set_unknown(mut state, args.rcx, args.rdx, args.r8)
+        28u32 => attr_lock_store(mut state, args.rcx)
+        29u32 => attr_unlock_store(mut state, args.rcx)
+        30u32 => attr_get_count(state, args.rcx, args.rdx)
+        31u32 => attr_get_item_by_index(mut state, args.rcx, low_u32(args.rdx), args.r8, args.r9)
+        32u32 => attr_copy_all_items(mut state, args.rcx, args.rdx)
+        _ => E_NOTIMPL
+    }
+    hresult_to_rax(hr)
+}
+
+priv fn reject_invalid_this(slot: u32, kind: ComKind, args: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if slot == 0u32 {
+        zero_out_ptr(args.r8)
+    } else if slot == 1u32 || slot == 2u32 {
+        return 0u64
+    } else if kind == .AsyncResult && slot == 7u32 {
+        return 0u64
+    }
+    hresult_to_rax(E_INVALIDARG)
+}
+
+priv fn dispatch_com(
+    mut state: MfState,
+    kind: ComKind,
+    slot: u32,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !handle_accepts_vtable(state, args.rcx, kind) {
+        return reject_invalid_this(slot, kind, args)
+    }
+    match kind {
+        .Attributes => dispatch_attributes_slot(mut state, slot, args)
+        .MediaType => {
+            if slot < IMFATTRIBUTES_VTABLE_SLOTS {
+                return dispatch_attributes_slot(mut state, slot, args)
+            }
+            let hr = match slot {
+                33u32 => mt_get_major_type(state, args.rcx, args.rdx)
+                34u32 => mt_is_compressed_format(state, args.rcx, args.rdx)
+                35u32 => mt_is_equal(state, args.rcx, args.rdx, args.r8)
+                36u32 => mt_get_representation(state, args.rcx, args.rdx, args.r8)
+                37u32 => mt_free_representation(state, args.rcx, args.rdx, args.r8)
+                _ => E_NOTIMPL
+            }
+            hresult_to_rax(hr)
+        }
+        .MediaBuffer => {
+            if slot < 3u32 { return dispatch_iunknown(mut state, slot, args) }
+            let hr = match slot {
+                3u32 => buf_lock(mut state, args.rcx, args.rdx, args.r8, args.r9)
+                4u32 => buf_unlock(mut state, args.rcx)
+                5u32 => buf_get_current_length(state, args.rcx, args.rdx)
+                6u32 => buf_set_current_length(mut state, args.rcx, low_u32(args.rdx))
+                7u32 => buf_get_max_length(state, args.rcx, args.rdx)
+                _ => E_NOTIMPL
+            }
+            hresult_to_rax(hr)
+        }
+        .Sample => {
+            if slot < IMFATTRIBUTES_VTABLE_SLOTS {
+                return dispatch_attributes_slot(mut state, slot, args)
+            }
+            let hr = match slot {
+                33u32 => sample_get_flags(state, args.rcx, args.rdx)
+                34u32 => sample_set_flags(mut state, args.rcx, low_u32(args.rdx))
+                35u32 => sample_get_time(state, args.rcx, args.rdx)
+                36u32 => sample_set_time(mut state, args.rcx, args.rdx.cast_signed())
+                37u32 => sample_get_duration(state, args.rcx, args.rdx)
+                38u32 => sample_set_duration(mut state, args.rcx, args.rdx.cast_signed())
+                39u32 => sample_get_buffer_count(state, args.rcx, args.rdx)
+                40u32 => sample_get_buffer_by_index(mut state, args.rcx, low_u32(args.rdx), args.r8)
+                41u32 => sample_convert_to_contiguous_buffer(mut state, args.rcx, args.rdx)
+                42u32 => sample_add_buffer(mut state, args.rcx, args.rdx)
+                43u32 => sample_remove_buffer_by_index(mut state, args.rcx, low_u32(args.rdx))
+                44u32 => sample_remove_all_buffers(mut state, args.rcx)
+                45u32 => sample_get_total_length(state, args.rcx, args.rdx)
+                46u32 => sample_copy_to_buffer(mut state, args.rcx, args.rdx)
+                _ => E_NOTIMPL
+            }
+            hresult_to_rax(hr)
+        }
+        .MediaEvent => {
+            if slot < IMFATTRIBUTES_VTABLE_SLOTS {
+                return dispatch_attributes_slot(mut state, slot, args)
+            }
+            let hr = match slot {
+                33u32 => event_get_type(state, args.rcx, args.rdx)
+                34u32 => event_get_extended_type(state, args.rcx, args.rdx)
+                35u32 => event_get_status(state, args.rcx, args.rdx)
+                36u32 => event_get_value(mut state, args.rcx, args.rdx)
+                _ => E_NOTIMPL
+            }
+            hresult_to_rax(hr)
+        }
+        .MediaEventQueue => {
+            if slot < 3u32 { return dispatch_iunknown(mut state, slot, args) }
+            let hr = match slot {
+                3u32 => eq_get_event(mut state, args.rcx, low_u32(args.rdx), args.r8)
+                4u32 => eq_begin_get_event(mut state, args.rcx, args.rdx, args.r8)
+                5u32 => eq_end_get_event(mut state, args.rcx, args.rdx, args.r8)
+                6u32 => eq_queue_event(mut state, args.rcx, args.rdx)
+                7u32 => eq_queue_event_param_var(
+                    mut state,
+                    args.rcx,
+                    low_u32(args.rdx),
+                    args.r8,
+                    low_u32(args.r9).cast_signed(),
+                    read_stack_arg(args.rsp, 0),
+                )
+                8u32 => eq_queue_event_param_unk(
+                    mut state,
+                    args.rcx,
+                    low_u32(args.rdx),
+                    args.r8,
+                    low_u32(args.r9).cast_signed(),
+                    read_stack_arg(args.rsp, 0),
+                )
+                9u32 => eq_shutdown(mut state, args.rcx)
+                _ => E_NOTIMPL
+            }
+            hresult_to_rax(hr)
+        }
+        .AsyncResult => {
+            if slot < 3u32 { return dispatch_iunknown(mut state, slot, args) }
+            if slot == 7u32 {
+                return ar_get_state_no_add_ref(state, args.rcx)
+            }
+            let hr = match slot {
+                3u32 => ar_get_state(mut state, args.rcx, args.rdx)
+                4u32 => ar_get_status(state, args.rcx)
+                5u32 => ar_set_status(mut state, args.rcx, low_u32(args.rdx).cast_signed())
+                6u32 => ar_get_object(mut state, args.rcx, args.rdx)
+                _ => E_NOTIMPL
+            }
+            hresult_to_rax(hr)
+        }
+        .DxgiDeviceManager => {
+            if slot < 3u32 { return dispatch_iunknown(mut state, slot, args) }
+            let hr = match slot {
+                3u32 => dxgi_close_device_handle(mut state, args.rcx, args.rdx)
+                4u32 => dxgi_get_video_service(mut state, args.rcx, args.rdx, args.r8, args.r9)
+                5u32 => dxgi_lock_device(
+                    mut state,
+                    args.rcx,
+                    args.rdx,
+                    args.r8,
+                    args.r9,
+                    low_u32(read_stack_arg(args.rsp, 0)),
+                )
+                6u32 => dxgi_open_device_handle(mut state, args.rcx, args.rdx)
+                7u32 => dxgi_reset_device(mut state, args.rcx, args.rdx, low_u32(args.r8))
+                8u32 => dxgi_test_device(state, args.rcx, args.rdx)
+                9u32 => dxgi_unlock_device(mut state, args.rcx, args.rdx, low_u32(args.r8))
+                _ => E_NOTIMPL
+            }
+            hresult_to_rax(hr)
+        }
+    }
+}
+
+priv fn dispatch_export_slot(
+    mut state: MfState,
+    exp: u32,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if exp == 18u32 {
+        return mf_get_system_time(mut state).cast_unsigned()
+    }
+    let hr = match exp {
+        0u32 => mf_startup(mut state, low_u32(args.rcx), low_u32(args.rdx))
+        1u32 => mf_shutdown(mut state)
+        2u32 => mf_create_attributes(mut state, args.rcx, low_u32(args.rdx))
+        3u32 => mf_create_media_type(mut state, args.rcx)
+        4u32 => mf_create_memory_buffer(mut state, low_u32(args.rcx), args.rdx)
+        5u32 => mf_create_aligned_memory_buffer(mut state, low_u32(args.rcx), low_u32(args.rdx), args.r8)
+        6u32 => mf_create_sample(mut state, args.rcx)
+        7u32 => mf_create_media_event(
+            mut state,
+            low_u32(args.rcx),
+            args.rdx,
+            low_u32(args.r8).cast_signed(),
+            args.r9,
+            read_stack_arg(args.rsp, 0),
+        )
+        8u32 => mf_create_event_queue(mut state, args.rcx)
+        9u32 => mf_create_async_result(mut state, args.rcx, args.rdx, args.r8, args.r9)
+        10u32 => mf_allocate_work_queue(mut state, args.rcx)
+        11u32 => mf_allocate_work_queue_ex(mut state, low_u32(args.rcx), args.rdx)
+        12u32 => mf_lock_work_queue(mut state, low_u32(args.rcx))
+        13u32 => mf_unlock_work_queue(mut state, low_u32(args.rcx))
+        14u32 => mf_put_work_item(mut state, low_u32(args.rcx), args.rdx, args.r8)
+        15u32 => mf_put_work_item_2(mut state, low_u32(args.rcx), low_u32(args.rdx).cast_signed(), args.r8, args.r9)
+        16u32 => mf_mft_register_local(
+            mut state,
+            args.rcx,
+            args.rdx,
+            args.r8,
+            low_u32(args.r9),
+            low_u32(read_stack_arg(args.rsp, 0)),
+            read_stack_arg(args.rsp, 1),
+            low_u32(read_stack_arg(args.rsp, 2)),
+            read_stack_arg(args.rsp, 3),
+        )
+        17u32 => mf_mft_enum_ex(
+            state,
+            args.rcx,
+            low_u32(args.rdx),
+            args.r8,
+            args.r9,
+            read_stack_arg(args.rsp, 0),
+            read_stack_arg(args.rsp, 1),
+        )
+        19u32 => mf_create_dxgi_device_manager(mut state, args.rcx, args.rdx)
+        20u32 => mf_create_wave_format_ex_from_media_type(mut state, args.rcx, args.rdx, args.r8, low_u32(args.r9))
+        21u32 => mf_init_media_type_from_wave_format_ex(mut state, args.rcx, args.rdx, low_u32(args.r8))
+        22u32 => mf_frame_rate_to_average_time_per_frame(low_u32(args.rcx), low_u32(args.rdx), args.r8)
+        23u32 => mf_average_time_per_frame_to_frame_rate(args.rcx, args.rdx, args.r8)
+        24u32 => mf_create_media_type_from_properties(args.rcx, args.rdx)
+        25u32 => mf_lock_platform(mut state)
+        26u32 => mf_unlock_platform(mut state)
+        27u32 => mf_create_source_reader_from_url(args.rcx, args.rdx, args.r8)
+        28u32 => mf_create_source_reader_from_byte_stream(args.rcx, args.rdx, args.r8)
+        29u32 => mf_create_source_reader_from_media_source(args.rcx, args.rdx, args.r8)
+        30u32 => mf_create_sink_writer_from_url(args.rcx, args.rdx, args.r8, args.r9)
+        31u32 => mf_create_source_resolver(args.rcx)
+        32u32 => mf_create_media_session(args.rcx, args.rdx)
+        33u32 => mf_create_topology(args.rcx)
+        34u32 => mf_create_topology_node(low_u32(args.rcx), args.rdx)
+        35u32 => mf_create_audio_renderer_activate(args.rcx)
+        _ => E_NOTIMPL
+    }
+    hresult_to_rax(hr)
+}
+
+/// Dispatch a synthetic `mfplat.dll` / `mfreadwrite.dll` / `mf.dll` export VA
+/// or Media Foundation COM vtable thunk VA under the Win64 `HostCall` convention.
+///
+/// Returns `.Some(rax)` when `va` belongs to `win32_mf`, or `.None` otherwise.
+pub fn dispatch_va(
+    mut state: MfState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if va < DISPATCH_BASE || va >= DISPATCH_END {
+        return .None
+    }
+    if decode_slot(va, DISPATCH_BASE, TOTAL_EXPORT_COUNT.to_u32()) is .Some(exp) {
+        return .Some(dispatch_export_slot(mut state, exp, args))
+    }
+    if decode_slot(va, VTBL_ATTRIBUTES_BASE, IMFATTRIBUTES_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_com(mut state, .Attributes, slot, args))
+    }
+    if decode_slot(va, VTBL_MEDIA_TYPE_BASE, IMFMEDIATYPE_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_com(mut state, .MediaType, slot, args))
+    }
+    if decode_slot(va, VTBL_MEDIA_BUFFER_BASE, IMFMEDIABUFFER_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_com(mut state, .MediaBuffer, slot, args))
+    }
+    if decode_slot(va, VTBL_SAMPLE_BASE, IMFSAMPLE_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_com(mut state, .Sample, slot, args))
+    }
+    if decode_slot(va, VTBL_MEDIA_EVENT_BASE, IMFMEDIAEVENT_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_com(mut state, .MediaEvent, slot, args))
+    }
+    if decode_slot(va, VTBL_EVENT_QUEUE_BASE, IMFMEDIAEVENTQUEUE_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_com(mut state, .MediaEventQueue, slot, args))
+    }
+    if decode_slot(va, VTBL_ASYNC_RESULT_BASE, IMFASYNCRESULT_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_com(mut state, .AsyncResult, slot, args))
+    }
+    if decode_slot(va, VTBL_DXGI_MGR_BASE, IMFDXGIDEVICEMANAGER_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_com(mut state, .DxgiDeviceManager, slot, args))
+    }
+    .None
+}
+
+/// Dispatch `va` directly from a `win32_abi_core.Context` snapshot (including `xmm0..xmm3`).
+pub fn dispatch_context(
+    mut state: MfState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, Win64Args.from_context(ctx))
+}
