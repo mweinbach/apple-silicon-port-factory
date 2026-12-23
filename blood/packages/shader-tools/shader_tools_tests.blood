@@ -330,6 +330,88 @@ test "discover metal toolchain fails cleanly on missing env override and accepts
     }
 }
 
+test "discover metal toolchain resolves symlinks and retains symlink path" {
+    // MemFs: symlink to regular file passes while retaining the symlink path;
+    // symlink to directory and dangling symlink fail.
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/bin/subdir")?
+        std.sys.Fs.write("/bin/metal", slice_to_vec(b"bin"))?
+        std.sys.Fs.write("/bin/air-lld", slice_to_vec(b"bin"))?
+        std.sys.Fs.symlink("/bin/air-lld", "/bin/metallib")?
+        std.sys.Fs.symlink("/bin/subdir", "/bin/link-dir")?
+        std.sys.Fs.symlink("/bin/missing", "/bin/dangling")?
+
+        std.sys.Env.Test.set(ENV_METAL_BIN, "/bin/metal")
+        std.sys.Env.Test.set(ENV_METALLIB_BIN, "/bin/metallib")
+        let tc = discover_metal_toolchain()?
+        assert tc.metallib_bin == "/bin/metallib"
+
+        std.sys.Env.Test.set(ENV_METALLIB_BIN, "/bin/link-dir")
+        assert (try discover_metal_toolchain()) is .Err(.ToolchainUnavailable { .. })
+
+        std.sys.Env.Test.set(ENV_METALLIB_BIN, "/bin/dangling")
+        assert (try discover_metal_toolchain()) is .Err(.ToolchainUnavailable { .. })
+    }
+
+    // SystemFs: relative multicall symlink (`metallib -> air-lld`) passes,
+    // preserves `argv[0]`, and rejects non-executable/dir/dangling targets.
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess } {
+        std.r#test.with_temp_dir("shader-tools-sym-") { td =>
+            let scratch = std.path.join(td, "scratch")
+            std.sys.Fs.make_dir_all(scratch)?
+            let sub = std.path.join(td, "subdir")
+            std.sys.Fs.make_dir_all(sub)?
+
+            let rec = make_mtlb_fn_record("main0", 2u8, .None, .None, .None, .None, .None)
+            let valid_mtlb = make_synthetic_mtlb(0x8001u16, 2u16, 9u16, 0u8, 0x81u8, 26u16, 0u16, [rec], b"", b"", b"BC\xC0\xDE")
+            let fixture_lib = std.path.join(td, "fixture.metallib")
+            std.sys.Fs.write(fixture_lib, valid_mtlb)?
+
+            let metal_bin = make_executable_script(td, "metal", "#!/bin/sh\nexit 0\n")?
+            let air_lld = make_executable_script(
+                td,
+                "air-lld",
+                "#!/bin/sh\nif [ \"$$(basename \"$$0\")\" != 'metallib' ]; then echo \"bad argv0: $$0\" >&2; exit 9; fi\nout=''\nwhile [ $$# -gt 0 ]; do\n  if [ \"$$1\" = '-o' ]; then out=\"$$2\"; shift 2; else shift; fi\ndone\ncp '$fixture_lib' \"$$out\"\n",
+            )?
+            let _ = air_lld
+            let metallib_link = std.path.join(td, "metallib")
+            std.sys.Fs.symlink("air-lld", metallib_link)?
+
+            let nonexec = std.path.join(td, "nonexec")
+            std.sys.write_text(nonexec, "#!/bin/sh\nexit 0\n")?
+            let chmod_cmd = std.sys.command("/bin/chmod")
+            std.sys.arg(mut chmod_cmd, "0644")
+            std.sys.arg(mut chmod_cmd, nonexec)
+            let _ = std.sys.Process.run(chmod_cmd)?
+
+            let nonexec_link = std.path.join(td, "nonexec-link")
+            std.sys.Fs.symlink(nonexec, nonexec_link)?
+            let dir_link = std.path.join(td, "dir-link")
+            std.sys.Fs.symlink(sub, dir_link)?
+            let dangling_link = std.path.join(td, "dangling-link")
+            std.sys.Fs.symlink("does-not-exist", dangling_link)?
+
+            std.sys.Env.Test.set(ENV_METAL_BIN, metal_bin)
+            std.sys.Env.Test.set(ENV_METALLIB_BIN, metallib_link)
+            let tc = discover_metal_toolchain()?
+            assert tc.metallib_bin == metallib_link
+            let spec = plan_metallib_link(tc, ["a.air"], "out.metallib")?
+            assert spec.program == metallib_link
+            let linked = link_air_to_metallib(tc, [slice_to_vec(b"AIR0")], scratch)?
+            assert linked == valid_mtlb
+
+            std.sys.Env.Test.set(ENV_METALLIB_BIN, nonexec)
+            assert (try discover_metal_toolchain()) is .Err(.ToolchainUnavailable { .. })
+            std.sys.Env.Test.set(ENV_METALLIB_BIN, nonexec_link)
+            assert (try discover_metal_toolchain()) is .Err(.ToolchainUnavailable { .. })
+            std.sys.Env.Test.set(ENV_METALLIB_BIN, dir_link)
+            assert (try discover_metal_toolchain()) is .Err(.ToolchainUnavailable { .. })
+            std.sys.Env.Test.set(ENV_METALLIB_BIN, dangling_link)
+            assert (try discover_metal_toolchain()) is .Err(.ToolchainUnavailable { .. })
+        }?
+    }
+}
+
 test "discover metal toolchain probes host xcrun honestly" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
         // On CLT-only macOS hosts this returns ToolchainUnavailable.

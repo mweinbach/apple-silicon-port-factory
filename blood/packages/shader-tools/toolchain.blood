@@ -246,17 +246,27 @@ pub fn plan_metallib_link(
     CommandSpec.new(tc.metallib_bin, move args)
 }
 
-/// Return `true` iff `path` exists as a regular file (and has an execute bit on POSIX).
+/// Return `true` iff `path` exists as an executable regular file, or as a
+/// symlink resolving to one (rejecting dangling symlinks, loops, directories,
+/// and non-executable targets). Callers retain the original `path` as `argv[0]`
+/// so multicall tools such as `metallib -> air-lld` observe their invoked name.
 priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
     if path.is_empty() || has_nul_byte(path) {
         return false
     }
     let .Ok(st) = try std.sys.Fs.stat(path) else { return false }
-    if st.kind != .File {
+    let final_st = if st.kind == .Symlink {
+        let .Ok(resolved) = try std.sys.Fs.resolve(path) else { return false }
+        let .Ok(target_st) = try std.sys.Fs.stat(resolved) else { return false }
+        target_st
+    } else {
+        st
+    }
+    if final_st.kind != .File {
         return false
     }
     // Virtual in-memory filesystems report mode 0 (no POSIX mode bits tracked).
-    st.mode == 0u16 || (st.mode & 0x0049u16) != 0u16
+    final_st.mode == 0u16 || (final_st.mode & 0x0049u16) != 0u16
 }
 
 priv fn run_spec(spec: CommandSpec) -> std.sys.Output needs { std.sys.Process } fails { ToolError } {

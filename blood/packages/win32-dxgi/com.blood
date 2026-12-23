@@ -556,7 +556,7 @@ priv fn com_finalize_entry(
     mut dev: d3d12_resources.D3d12Device,
     move entry: ComEntry,
     mut to_release: Vec<u64>,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { metal_core.GpuSys, port_guest_mem.GuestMemSys } {
     if entry.parent_va != 0 {
         to_release.push(entry.parent_va)
     }
@@ -599,7 +599,7 @@ priv fn com_drain_release_queue(
     mut st: DxgiState,
     mut dev: d3d12_resources.D3d12Device,
     mut queue: Vec<u64>,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { metal_core.GpuSys, port_guest_mem.GuestMemSys } {
     let cursor: u64 = 0
     while cursor < queue.len() {
         let target_va = queue[cursor]
@@ -624,7 +624,7 @@ pub fn com_release(
     mut st: DxgiState,
     mut dev: d3d12_resources.D3d12Device,
     this_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { metal_core.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(h) = st.resolve_handle(this_va) else { return 0 }
     let .Some(entry) = com_take_entry(mut st,h) else { return 0 }
     if entry.ref_count > 1 {
@@ -708,7 +708,7 @@ pub fn dxgi_object_set_private_data(
     name_va: u64,
     data_size: u32,
     data_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { metal_core.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(key) = Guid.read_guest(name_va) else { return E_INVALIDARG }
     let sz = data_size.to_u64()
     if sz > 0 && (data_va == 0 || !guest_range_ok(data_va, sz)) {
@@ -755,7 +755,7 @@ pub fn dxgi_object_set_private_data_interface(
     this_va: u64,
     name_va: u64,
     unknown_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { metal_core.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(key) = Guid.read_guest(name_va) else { return E_INVALIDARG }
     let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
     if unknown_va != 0 {

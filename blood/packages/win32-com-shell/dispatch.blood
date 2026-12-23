@@ -1,7 +1,7 @@
 /// Export registry registration and Win64 ABI dispatcher across all 8 DLLs:
-/// `ole32.dll` (15), `combase.dll` (13), `oleaut32.dll` (10), `shell32.dll` (5),
+/// `ole32.dll` (15), `combase.dll` (13), `oleaut32.dll` (11), `shell32.dll` (5),
 /// `shlwapi.dll` (20), `bcrypt.dll` (3), `bcryptprimitives.dll` (1), and
-/// `version.dll` (6) — 60 unique export IDs, 73 total DLL registrations.
+/// `version.dll` (6) — 61 unique export IDs, 74 total DLL registrations.
 ///
 /// Note: `port_manifest.dll_map.canonical_dll` maps `bcryptprimitives.dll` ->
 /// `bcrypt.dll` (so `ProcessPrng` resolves under both names inside `DllRegistry`),
@@ -20,7 +20,8 @@ pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20
 /// Offset from `RSP` to the 5th Win64 argument on raw callee entry (return address at `[RSP]`).
 pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28
 
-/// Win64 integer/pointer argument reader for a single inbound call.
+/// Win64 integer/pointer/floating-point argument reader for a single inbound call
+/// (48 bytes total, preserving `Copy`).
 @derive(Copy, Default, Eq, Show)
 pub struct Win64Args {
     pub rcx: u64 = 0
@@ -29,13 +30,34 @@ pub struct Win64Args {
     pub r9: u64 = 0
     /// Guest VA of the 5th argument (`index == 4`, i.e. first stack slot past shadow space).
     pub stack_args_va: u64 = 0
+    /// Low 64 IEEE-754 bits of `XMM0` (first Win64 floating-point argument slot).
+    pub xmm0: u64 = 0
 }
 
 /// Construct `Win64Args` from an `x86_interp.InterpStop.HostCall` state
 /// (`5th arg = [rsp + 0x20 + 0 * 8]`, overflow-checked so wrapping `rsp` yields `0`).
 pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
     let stack_va = if rsp == 0 { 0 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0 }
-    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va, xmm0: 0 }
+}
+
+/// Construct `Win64Args` from an `x86_interp.InterpStop.HostCall` state including
+/// the low 64 bits of `XMM0` (for exports such as `oleaut32!VarI4FromR8`).
+pub fn Win64Args.from_host_call_xmm0(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+) -> Win64Args {
+    let stack_va = if rsp == 0 { 0 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va, xmm0 }
+}
+
+/// Return a copy of `a` with `xmm0` set to the given IEEE-754 64-bit payload.
+pub fn Win64Args.with_xmm0(a: Win64Args, xmm0: u64) -> Win64Args {
+    Win64Args { rcx: a.rcx, rdx: a.rdx, r8: a.r8, r9: a.r9, stack_args_va: a.stack_args_va, xmm0 }
 }
 
 /// Construct `Win64Args` from a raw Win64 callee entry frame (`5th arg = [rsp + 0x28]`).
@@ -75,6 +97,11 @@ pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.Gue
     a.u32(index).cast_signed()
 }
 
+/// Decode the low 64 bits of `XMM0` as an IEEE-754 `f64`.
+pub fn Win64Args.xmm0_f64(a: Win64Args) -> f64 {
+    std.f64.from_bits(a.xmm0)
+}
+
 /// Return outcome produced by `dispatch_com_shell` / `dispatch_com_shell_by_id`.
 @derive(Copy, Eq, Show)
 pub enum CallOutcome {
@@ -104,7 +131,7 @@ pub enum RegisterError {
 }
 
 // ---------------------------------------------------------------------------
-// Unique export IDs (0..60)
+// Unique export IDs (0..61; appended exports keep earlier IDs stable)
 // ---------------------------------------------------------------------------
 
 pub const EXP_CO_INITIALIZE: u32 = 0
@@ -172,23 +199,24 @@ pub const EXP_GET_FILE_VERSION_INFO_A: u32 = 56
 pub const EXP_GET_FILE_VERSION_INFO_W: u32 = 57
 pub const EXP_VER_QUERY_VALUE_A: u32 = 58
 pub const EXP_VER_QUERY_VALUE_W: u32 = 59
+pub const EXP_VAR_I4_FROM_R8: u32 = 60
 
 pub const OLE32_EXPORT_COUNT: u32 = 15
 pub const COMBASE_EXPORT_COUNT: u32 = 13
-pub const OLEAUT32_EXPORT_COUNT: u32 = 10
+pub const OLEAUT32_EXPORT_COUNT: u32 = 11
 pub const SHELL32_EXPORT_COUNT: u32 = 5
 pub const SHLWAPI_EXPORT_COUNT: u32 = 20
 pub const BCRYPT_EXPORT_COUNT: u32 = 3
 pub const BCRYPTPRIMITIVES_EXPORT_COUNT: u32 = 1
 pub const VERSION_EXPORT_COUNT: u32 = 6
 
-/// Number of unique dispatch IDs (`0..60`).
-pub const COM_SHELL_UNIQUE_EXPORT_COUNT: u32 = 60
-/// Total `(dll, symbol)` registrations across all 8 DLLs (`15+13+10+5+20+3+1+6 = 73`).
-pub const COM_SHELL_TOTAL_EXPORT_COUNT: u32 = 73
+/// Number of unique dispatch IDs (`0..61`).
+pub const COM_SHELL_UNIQUE_EXPORT_COUNT: u32 = 61
+/// Total `(dll, symbol)` registrations across all 8 DLLs (`15+13+11+5+20+3+1+6 = 74`).
+pub const COM_SHELL_TOTAL_EXPORT_COUNT: u32 = 74
 
-/// Canonical unique export names indexed by `EXP_*` (`0..60`).
-pub const COM_SHELL_EXPORT_NAMES: [str; 60] = [
+/// Canonical unique export names indexed by `EXP_*` (`0..61`).
+pub const COM_SHELL_EXPORT_NAMES: [str; 61] = [
     "CoInitialize",
     "CoInitializeEx",
     "CoUninitialize",
@@ -249,6 +277,7 @@ pub const COM_SHELL_EXPORT_NAMES: [str; 60] = [
     "GetFileVersionInfoW",
     "VerQueryValueA",
     "VerQueryValueW",
+    "VarI4FromR8",
 ]
 
 /// The 13 `ole32.dll` export IDs also exported directly by `combase.dll` on Windows 10/11.
@@ -277,10 +306,11 @@ pub fn primary_dll_for_id(id: u32) -> Option<str> {
     if id < 53 { return .Some(BCRYPT_DLL) }
     if id == 53 { return .Some(BCRYPTPRIMITIVES_DLL) }
     if id < 60 { return .Some(VERSION_DLL) }
+    if id == EXP_VAR_I4_FROM_R8 { return .Some(OLEAUT32_DLL) }
     .None
 }
 
-/// Look up the numeric export ID (`0..60`) for an exact Win32 export name.
+/// Look up the numeric export ID (`0..61`) for an exact Win32 export name.
 pub fn export_id_by_name(name: str) -> Option<u32> {
     for i in 0u64..COM_SHELL_UNIQUE_EXPORT_COUNT.to_u64() {
         if COM_SHELL_EXPORT_NAMES[i] == name {
@@ -298,8 +328,8 @@ pub fn export_name_by_id(id: u32) -> Option<str> {
     .Some(COM_SHELL_EXPORT_NAMES[id.to_u64()].clone())
 }
 
-/// Register all 73 `(dll, symbol)` exports across all 8 DLLs into `reg` using
-/// `stub_va_for(id)`. Returns the total registration count (`73`).
+/// Register all 74 `(dll, symbol)` exports across all 8 DLLs into `reg` using
+/// `stub_va_for(id)`. Returns the total registration count (`74`).
 pub fn register_exports(
     mut reg: win32_abi_core.DllRegistry,
     stub_va_for: u32 -> u64,
@@ -415,6 +445,9 @@ pub fn dispatch_com_shell_by_id(
         EXP_VARIANT_COPY => .Return(hresult_to_u32(
             variant_copy(mut state, args.arg(0), args.arg(1)),
         ))
+        EXP_VAR_I4_FROM_R8 => .Return(hresult_to_u32(
+            var_i4_from_r8(args.xmm0_f64(), args.arg(1)),
+        ))
 
         // shell32.dll
         EXP_COMMAND_LINE_TO_ARGV_W => .Return64(
@@ -501,7 +534,7 @@ pub fn dispatch_com_shell_by_id(
     }
 }
 
-/// Dispatch an export by exact Win32 symbol `name` (all 60 export names are unique).
+/// Dispatch an export by exact Win32 symbol `name` (all 61 export names are unique).
 pub fn dispatch_com_shell(
     mut state: ComShellState,
     name: str,

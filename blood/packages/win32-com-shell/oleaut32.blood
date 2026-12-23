@@ -1,7 +1,7 @@
 /// Clean-room MIT/Apache-2.0 Windows OLE Automation (`oleaut32.dll`) routines:
 /// - `SysAllocString`, `SysAllocStringLen`, `SysAllocStringByteLen`,
 ///   `SysReAllocString`, `SysFreeString`, `SysStringLen`, `SysStringByteLen`
-/// - `VariantInit`, `VariantClear`, `VariantCopy`
+/// - `VariantInit`, `VariantClear`, `VariantCopy`, `VarI4FromR8`
 ///
 /// # True Win32 `BSTR` layout
 /// Each allocated `BSTR` points immediately past a 4-byte little-endian `u32`
@@ -348,5 +348,39 @@ pub fn variant_copy(
         std.bytes.store_u64_le_slice(mut src_buf, VARIANT_OFF_DATA, dup_bstr)
     }
     let _ = guest_write_bytes(pvarg_dest, src_buf)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Numeric coercion helpers (`oleauto.h`)
+// ---------------------------------------------------------------------------
+
+/// `VarI4FromR8(dblIn, plOut)` — converts an IEEE-754 `f64` (`XMM0`) to a
+/// signed 32-bit integer (`RDX`) using round-half-to-even (banker's rounding).
+///
+/// Per Microsoft Learn (`oleauto.h`):
+/// - Returns `E_INVALIDARG` when `pl_out` is null or wraps the address space.
+/// - Returns `DISP_E_OVERFLOW` (`0x8002_000A`) on `NaN`, infinity, or values
+///   whose round-half-to-even result falls outside `[i32.MIN, i32.MAX]`
+///   (`-2147483648.5` rounds to even `-2147483648`; `2147483647.5` rounds to
+///   `2147483648` and overflows), leaving `*pl_out` untouched.
+/// - Otherwise writes the little-endian `i32` (unaligned-safe) and returns `S_OK`.
+pub fn var_i4_from_r8(
+    dbl_in: f64,
+    pl_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pl_out == 0 || !is_valid_guest_span(pl_out, 4) {
+        return E_INVALIDARG
+    }
+    if dbl_in.is_nan() {
+        return DISP_E_OVERFLOW
+    }
+    let rounded = std.f64.round_ties_even(dbl_in)
+    if rounded.is_nan() || rounded < -2147483648.0f64 || rounded >= 2147483648.0f64 {
+        return DISP_E_OVERFLOW
+    }
+    if !guest_wr_u32(pl_out, rounded.to_i32().cast_unsigned()) {
+        return E_INVALIDARG
+    }
     S_OK
 }

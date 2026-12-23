@@ -5,7 +5,8 @@
 /// - Returns typed `BundleError.InvalidVdf` on unterminated strings, trailing `\`,
 ///   embedded NUL bytes, stray `}`, unclosed `{`, or keys without values (instead of
 ///   silently swallowing errors).
-/// - Iterative stack parser with a strict nesting-depth cap (`VDF_MAX_DEPTH = 64`).
+/// - Delegates lexing, parsing, and serialization to `factory_store.vdf_text`
+///   with a strict nesting-depth cap (`VDF_MAX_DEPTH = 64`).
 /// - Handles multibyte UTF-8 (including emoji) safely inside keys, values, comments,
 ///   and after `\` escapes without splitting UTF-8 code points or panicking.
 /// - Preserves unknown `\X` escapes literally (matching Valve KeyValues behavior).
@@ -15,7 +16,7 @@
 namespace factory_bundle
 
 /// Default maximum `{ ... }` nesting depth accepted by `parse_vdf`.
-pub const VDF_MAX_DEPTH: u64 = 64
+pub const VDF_MAX_DEPTH: u64 = factory_store.MAX_DEPTH
 
 /// Ordered list of `(key, value)` entries in a Valve KeyValues object (or document root).
 pub struct VdfNode {
@@ -163,196 +164,47 @@ pub fn get_obj(node: VdfNode, key: str) -> Option<view VdfNode> from { node } {
     node.get_obj(key)
 }
 
-// --- Lexer & iterative parser ---
-
-priv enum VdfTokKind {
-    LBrace
-    RBrace
-    Text(str)
-}
-
-priv struct VdfTok {
-    pub line: u64
-    pub kind: VdfTokKind
-}
-
-priv fn is_vdf_ws(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0Bu8 || b == 0x0Cu8
-}
+// --- Parser & serializer (delegated to `factory_store.vdf_text`) ---
 
 priv fn vdf_err(line: u64, msg: str) -> BundleError {
     BundleError.InvalidVdf { line, message: msg.clone() }
 }
 
-priv fn utf8_seq_len(lead: u8) -> u64 {
-    if lead < 0x80u8 {
-        1
-    } else if (lead & 0xE0u8) == 0xC0u8 {
-        2
-    } else if (lead & 0xF0u8) == 0xE0u8 {
-        3
-    } else {
-        4
+priv fn map_store_vdf_err(err: factory_store.StoreError) -> BundleError {
+    let line: u64 = match err {
+        .Syntax { line, .. }
+        | .UnterminatedString { line, .. }
+        | .UnterminatedObject { line, .. }
+        | .UnexpectedCloseBrace { line, .. }
+        | .InvalidEscape { line, .. } => line
+        _ => 0
     }
+    BundleError.InvalidVdf { line, message: err.to_string() }
 }
 
-priv fn tokenize_vdf(input: str) -> Vec<VdfTok> fails { BundleError } {
-    let n = input.len()
-    let i: u64 = 0
-    let line: u64 = 1
-    // Skip optional UTF-8 BOM (EF BB BF).
-    if n >= 3 && input.byte(0) == 0xEFu8 && input.byte(1) == 0xBBu8 && input.byte(2) == 0xBFu8 {
-        i = 3
+priv fn from_store_entries(move entries: Vec<factory_store.vdf_text.VdfEntry>) -> VdfNode {
+    let out: Vec<(str, VdfValue)> = Vec.with_capacity(entries.len())
+    for entry in move entries {
+        let val = match entry.value {
+            .Str { value } => VdfValue.Str(move value)
+            .Map { entries: children } => VdfValue.Obj(from_store_entries(move children))
+        }
+        out.push((move entry.key, move val))
     }
-    let out: Vec<VdfTok> = []
-    while i < n {
-        let b = input.byte(i)
-        if b == 0u8 {
-            fail vdf_err(line, "unexpected NUL byte")
+    VdfNode { entries: move out }
+}
+
+priv fn to_store_entries(node: VdfNode) -> Vec<factory_store.vdf_text.VdfEntry> {
+    let out: Vec<factory_store.vdf_text.VdfEntry> = Vec.with_capacity(node.entries.len())
+    for i in 0..node.entries.len() {
+        let key = node.entries[i].0.clone()
+        let val = match node.entries[i].1 {
+            .Str(s) => factory_store.vdf_text.VdfValue.Str { value: s.clone() }
+            .Obj(child) => factory_store.vdf_text.VdfValue.Map { entries: to_store_entries(child) }
         }
-        if is_vdf_ws(b) {
-            if b == '\n' { line += 1 }
-            i += 1
-            continue
-        }
-        if b == '/' && i + 1 < n && input.byte(i + 1) == '/' {
-            i += 2
-            while i < n && input.byte(i) != '\n' {
-                if input.byte(i) == 0u8 {
-                    fail vdf_err(line, "unexpected NUL byte in comment")
-                }
-                i += 1
-            }
-            continue
-        }
-        if b == '{' {
-            out.push(VdfTok { line, kind: .LBrace })
-            i += 1
-            continue
-        }
-        if b == '}' {
-            out.push(VdfTok { line, kind: .RBrace })
-            i += 1
-            continue
-        }
-        if b == '"' {
-            let start_line = line
-            i += 1
-            let buf = std.bytes.Bytes.new()
-            let closed = false
-            while i < n {
-                let c = input.byte(i)
-                if c == 0u8 {
-                    fail vdf_err(line, "unexpected NUL byte in string literal")
-                }
-                if c == '\\' {
-                    if i + 1 >= n {
-                        fail vdf_err(line, "unterminated escape sequence in string literal")
-                    }
-                    let esc = input.byte(i + 1)
-                    if esc == 0u8 {
-                        fail vdf_err(line, "unexpected NUL byte in escape sequence")
-                    }
-                    match esc {
-                        'n' => {
-                            buf.push_byte('\n')
-                            i += 2
-                        }
-                        'r' => {
-                            buf.push_byte('\r')
-                            i += 2
-                        }
-                        't' => {
-                            buf.push_byte('\t')
-                            i += 2
-                        }
-                        '\\' => {
-                            buf.push_byte('\\')
-                            i += 2
-                        }
-                        '"' => {
-                            buf.push_byte('"')
-                            i += 2
-                        }
-                        _ => {
-                            // Preserve unknown escapes literally without splitting UTF-8 scalars.
-                            buf.push_byte('\\')
-                            let seq = utf8_seq_len(esc)
-                            let end = if i + 1 + seq <= n { i + 1 + seq } else { n }
-                            for k in (i + 1)..end {
-                                let kb = input.byte(k)
-                                if kb == '\n' { line += 1 }
-                                buf.push_byte(kb)
-                            }
-                            i = end
-                        }
-                    }
-                    continue
-                }
-                if c == '"' {
-                    i += 1
-                    closed = true
-                    break
-                }
-                if c == '\n' {
-                    line += 1
-                }
-                if c < 0x80u8 {
-                    buf.push_byte(c)
-                    i += 1
-                } else {
-                    let seq = utf8_seq_len(c)
-                    let end = if i + seq <= n { i + seq } else { n }
-                    for k in i..end {
-                        buf.push_byte(input.byte(k))
-                    }
-                    i = end
-                }
-            }
-            if !closed {
-                fail vdf_err(start_line, "unterminated quoted string")
-            }
-            let text = try {
-                std.bytes.Bytes.into_str(move buf)?
-            } catch {
-                std.Malformed { .. } => fail vdf_err(start_line, "invalid UTF-8 in quoted string")
-            }
-            out.push(VdfTok { line: start_line, kind: .Text(move text) })
-            continue
-        }
-        // Unquoted token: ends at whitespace, `{`, `}`, `"`, `//`, or EOF.
-        let tok_line = line
-        let start = i
-        while i < n {
-            let c = input.byte(i)
-            if c == 0u8 {
-                fail vdf_err(line, "unexpected NUL byte")
-            }
-            if is_vdf_ws(c) || c == '{' || c == '}' || c == '"' {
-                break
-            }
-            if c == '/' && i + 1 < n && input.byte(i + 1) == '/' {
-                break
-            }
-            if c < 0x80u8 {
-                i += 1
-            } else {
-                let seq = utf8_seq_len(c)
-                i = if i + seq <= n { i + seq } else { n }
-            }
-        }
-        let .Some(tok_view) = safe_slice(input, start, i) else {
-            fail vdf_err(tok_line, "invalid UTF-8 boundary in token")
-        }
-        out.push(VdfTok { line: tok_line, kind: .Text(tok_view.to_owned()) })
+        out.push(factory_store.vdf_text.VdfEntry { key: move key, value: move val })
     }
     out
-}
-
-priv struct OpenVdfFrame {
-    pub key: str
-    pub open_line: u64
-    pub entries: Vec<(str, VdfValue)>
 }
 
 /// Parse a Valve KeyValues text VDF document using the default depth cap (`VDF_MAX_DEPTH = 64`).
@@ -361,140 +213,31 @@ pub fn parse_vdf(input: str) -> VdfNode fails { BundleError } {
 }
 
 /// Parse a Valve KeyValues text VDF document, rejecting `{ ... }` nesting deeper than `max_depth`.
+///
+/// Delegates lexing, UTF-8/NUL validation, depth capping, and parsing to
+/// `factory_store.vdf_text.parse_with` with `allow_unknown_escapes: true` to
+/// preserve literal unknown `\X` escapes (matching Valve KeyValues behavior).
 pub fn parse_vdf_with_max_depth(input: str, max_depth: u64) -> VdfNode fails { BundleError } {
-    let tokens = tokenize_vdf(input)?
-    let n = tokens.len()
-    let pos: u64 = 0
-    let cur_entries: Vec<(str, VdfValue)> = []
-    let stack: Vec<OpenVdfFrame> = []
-
-    while pos < n {
-        let tok_line = tokens[pos].line
-        match tokens[pos].kind {
-            .RBrace => {
-                let frame = try {
-                    stack.pop()?
-                } catch {
-                    NotFound { .. } => fail vdf_err(tok_line, "unexpected '}'")
-                }
-                let finished = VdfNode { entries: std.mem.take(mut cur_entries) }
-                cur_entries = frame.entries
-                cur_entries.push((frame.key, .Obj(move finished)))
-                pos += 1
-            }
-            .LBrace => {
-                fail vdf_err(tok_line, "unexpected '{' without preceding key")
-            }
-            .Text(key) => {
-                let key_owned = key.clone()
-                pos += 1
-                if pos >= n {
-                    fail vdf_err(tok_line, "missing value for key '$key_owned'")
-                }
-                let val_line = tokens[pos].line
-                match tokens[pos].kind {
-                    .LBrace => {
-                        let next_depth = stack.len() + 1
-                        if next_depth > max_depth {
-                            fail vdf_err(val_line, "nesting depth exceeds limit ($max_depth)")
-                        }
-                        let parent_entries = std.mem.take(mut cur_entries)
-                        stack.push(OpenVdfFrame {
-                            key: move key_owned
-                            open_line: val_line
-                            entries: move parent_entries
-                        })
-                        pos += 1
-                    }
-                    .Text(val) => {
-                        cur_entries.push((move key_owned, .Str(val.clone())))
-                        pos += 1
-                    }
-                    .RBrace => {
-                        fail vdf_err(val_line, "missing value for key '$key_owned' before '}'")
-                    }
-                }
-            }
-        }
+    let opts = factory_store.vdf_text.VdfOptions {
+        max_depth
+        allow_unknown_escapes: true
     }
-
-    if !stack.is_empty() {
-        let top = stack[stack.len() - 1]
-        fail vdf_err(top.open_line, "unclosed '{' for key '${top.key}'")
+    let parsed = try {
+        factory_store.vdf_text.parse_with(input, opts)?
+    } catch {
+        e => fail map_store_vdf_err(e)
     }
-
-    VdfNode { entries: move cur_entries }
-}
-
-// --- Serializer ---
-
-priv fn push_vdf_quoted(mut out: std.text.Builder, s: str) {
-    out.push_byte('"')
-    let n = s.len()
-    let pos: u64 = 0
-    while pos < n {
-        let run_start = pos
-        while pos < n {
-            let b = s.byte(pos)
-            if b == '"' || b == '\\' || b == '\n' || b == '\r' || b == '\t' {
-                break
-            }
-            pos += 1
-        }
-        if pos > run_start {
-            out.push_str(s[run_start..pos])
-        }
-        if pos < n {
-            match s.byte(pos) {
-                '"' => out.push_str("\\\"")
-                '\\' => out.push_str("\\\\")
-                '\n' => out.push_str("\\n")
-                '\r' => out.push_str("\\r")
-                '\t' => out.push_str("\\t")
-                _ => {}
-            }
-            pos += 1
-        }
-    }
-    out.push_byte('"')
-}
-
-priv fn push_tabs(mut out: std.text.Builder, depth: u64) {
-    for _ in 0..depth {
-        out.push_byte('\t')
+    match parsed {
+        .Map { entries } => from_store_entries(move entries)
+        .Str { .. } => fail vdf_err(0, "expected root VDF object")
     }
 }
 
-priv fn write_vdf_node(mut out: std.text.Builder, node: VdfNode, depth: u64) {
-    for i in 0..node.entries.len() {
-        let key = node.entries[i].0
-        match node.entries[i].1 {
-            .Str(val) => {
-                push_tabs(mut out, depth)
-                push_vdf_quoted(mut out, key)
-                out.push_str("\t\t")
-                push_vdf_quoted(mut out, val)
-                out.push_byte('\n')
-            }
-            .Obj(child) => {
-                push_tabs(mut out, depth)
-                push_vdf_quoted(mut out, key)
-                out.push_byte('\n')
-                push_tabs(mut out, depth)
-                out.push_line("{")
-                write_vdf_node(mut out, child, depth + 1)
-                push_tabs(mut out, depth)
-                out.push_line("}")
-            }
-        }
-    }
-}
-
-/// Serialize a `VdfNode` back into canonical tab-indented Valve KeyValues text.
+/// Serialize a `VdfNode` back into canonical tab-indented Valve KeyValues text
+/// via `factory_store.vdf_text.serialize`.
 pub fn serialize_vdf(node: VdfNode) -> str {
-    let out = std.text.Builder.new()
-    write_vdf_node(mut out, node, 0)
-    out.finish()
+    let doc = factory_store.vdf_text.VdfValue.Map { entries: to_store_entries(node) }
+    factory_store.vdf_text.serialize(doc) ?? ""
 }
 
 /// Serialize `node` as Valve KeyValues text.

@@ -63,7 +63,7 @@ priv fn call_vtbl(
     r8: u64,
     r9: u64,
     rsp: u64,
-) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook, DxgiResourceHook } {
+) -> u64 needs { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiSurfaceHook, DxgiResourceHook } {
     let va = read_vtbl_slot(obj_va, slot)
     let args = Win64Args.from_host_call(obj_va, rdx, r8, r9, rsp)
     dispatch_va(mut st, mut dev, va, args) ?? 0xDEAD_BEEF
@@ -204,7 +204,7 @@ test "abi struct sizes vtable slot counts and registry wiring" {
 // ---------------------------------------------------------------------------
 
 test "factory creation query interface refcount and stale rejection" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, DxgiResourceHook.Standalone } {
+    provide { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, DxgiResourceHook.Standalone } {
         let dev = d3d12_resources.D3d12Device.open()?
         defer dev.destroy()
         let st = DxgiState.new(AdapterInfo.from_device(dev)?)?
@@ -331,7 +331,7 @@ test "factory creation query interface refcount and stale rejection" {
 // ---------------------------------------------------------------------------
 
 test "adapter enum desc video memory info private data and unaligned buffers" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, DxgiResourceHook.Standalone } {
+    provide { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, DxgiResourceHook.Standalone } {
         let dev = d3d12_resources.D3d12Device.open()?
         defer dev.destroy()
         let info = AdapterInfo.from_device(dev)?
@@ -476,7 +476,7 @@ test "adapter enum desc video memory info private data and unaligned buffers" {
 // ---------------------------------------------------------------------------
 
 test "output enum desc mode list closest match and allow tearing" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, DxgiResourceHook.Standalone } {
+    provide { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, DxgiResourceHook.Standalone } {
         let dev = d3d12_resources.D3d12Device.open()?
         defer dev.destroy()
         let st = DxgiState.new(AdapterInfo.default_headless())?
@@ -595,7 +595,7 @@ test "output enum desc mode list closest match and allow tearing" {
 // ---------------------------------------------------------------------------
 
 test "swapchain headless lifecycle present resize colorspace and parent" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, DxgiResourceHook.Standalone } {
+    provide { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, DxgiResourceHook.Standalone } {
         let dev = d3d12_resources.D3d12Device.open()?
         defer dev.destroy()
         let st = DxgiState.new(AdapterInfo.from_device(dev)?)?
@@ -740,7 +740,7 @@ test "swapchain headless lifecycle present resize colorspace and parent" {
 }
 
 test "swapchain state accessors containing output legacy create and ownership" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, DxgiResourceHook.Standalone } {
+    provide { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, DxgiResourceHook.Standalone } {
         let dev = d3d12_resources.D3d12Device.open()?
         defer dev.destroy()
         let st = DxgiState.new(AdapterInfo.default_headless())?
@@ -856,7 +856,7 @@ test "swapchain state accessors containing output legacy create and ownership" {
 // ---------------------------------------------------------------------------
 
 test "custom surface and resource hooks plus idempotent owned destroy" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, TestWindowSurface, TestWrapBufferHook } {
+    provide { metal_core.GpuSys, port_guest_mem.GuestMemSys, TestWindowSurface, TestWrapBufferHook } {
         let dev = d3d12_resources.D3d12Device.open()?
         defer dev.destroy()
         let st = DxgiState.new(AdapterInfo.default_headless())?
@@ -914,7 +914,7 @@ test "custom surface and resource hooks plus idempotent owned destroy" {
     }
 
     // Queue rejection hook & owned-device destroy.
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, TestRejectQueueHook } {
+    provide { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, TestRejectQueueHook } {
         let dev = d3d12_resources.D3d12Device.open()?
         defer dev.destroy()
         let st = DxgiState.new(AdapterInfo.default_headless())?
@@ -935,7 +935,7 @@ test "custom surface and resource hooks plus idempotent owned destroy" {
         assert swapchain_create_for_hwnd(mut st, mut dev, fac, 0x1000, 0x1, desc_va, 0, 0, out_va) == DXGI_ERROR_INVALID_CALL
     }
 
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    provide { metal_core.GpuSys, port_guest_mem.GuestMemSys } {
         let owned = d3d12_resources.D3d12Device.open()?
         let st = DxgiState.new_owned(move owned, AdapterInfo.default_headless())?
         st.destroy()

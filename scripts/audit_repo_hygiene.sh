@@ -32,7 +32,7 @@ ok()   { echo "  [OK]   $*"; }
 echo "=== Apple Silicon Port Factory — Repo Hygiene Audit ==="
 
 # 1. Zero git submodules / gitlinks & third_party untracked
-echo "[1/7] Checking submodules, gitlinks, third_party, and legal notices..."
+echo "[1/8] Checking submodules, gitlinks, third_party, and legal notices..."
 if [[ -f .gitmodules ]]; then
     fail ".gitmodules exists (repo must stay single-repo with zero submodules)"
 else
@@ -58,7 +58,7 @@ done
 
 # 2. db/*.tsv storage: catalogs are plain text (reviewable diffs, no Git LFS needed to build,
 #    test or run doctor); only large analysis tables go to Git LFS.
-echo "[2/7] Checking db/*.tsv storage (plain-text catalogs, Git LFS for large tables)..."
+echo "[2/8] Checking db/*.tsv storage (plain-text catalogs, Git LFS for large tables)..."
 LFS_BAD=0
 LFS_LIMIT=$((1024 * 1024))
 PLAIN_CATALOGS=" db/ops_x86_to_arm64.tsv db/isa_coverage.tsv db/win32_apis.tsv db/shader_formats.tsv db/game_profiles.tsv db/stub_inventory.tsv "
@@ -84,7 +84,7 @@ done < <(git ls-files 'db/*.tsv')
 [[ $LFS_BAD -eq 0 ]] && ok "db catalogs are plain text; tables over 1 MiB are in Git LFS"
 
 # 3. Hard crate boundaries & banned platform footguns
-echo "[3/7] Checking crate architectural boundaries & banned platform footguns..."
+echo "[3/8] Checking crate architectural boundaries & banned platform footguns..."
 BOUNDARY_HITS="$(python3 - <<'PY'
 import glob, re
 hits = []
@@ -169,7 +169,7 @@ else
 fi
 
 # 4. Copyrighted game binaries, assets, bundles & captures
-echo "[4/7] Checking for tracked game binaries, assets, bundles, or captures..."
+echo "[4/8] Checking for tracked game binaries, assets, bundles, or captures..."
 if [[ $STAGED -eq 1 ]]; then
     FILE_LIST_CMD=(git diff --cached --name-only --diff-filter=ACMR)
 else
@@ -184,7 +184,7 @@ else
 fi
 
 # 5. Hardcoded personal paths & Steam64 IDs (excluding doc placeholders, /Users/Shared, and .agents/mcp_config.json)
-echo "[5/7] Scanning tracked text files for hardcoded personal paths & Steam64 IDs..."
+echo "[5/8] Scanning tracked text files for hardcoded personal paths & Steam64 IDs..."
 PATH_HITS="$(python3 - "$STAGED" <<'PY'
 import re, subprocess, sys
 staged = sys.argv[1] == "1"
@@ -230,7 +230,7 @@ else
 fi
 
 # 6. Zero-new-stub regression guard against db/stub_inventory.tsv
-echo "[6/7] Checking zero-new-stub policy against db/stub_inventory.tsv..."
+echo "[6/8] Checking zero-new-stub policy against db/stub_inventory.tsv..."
 if [[ -f db/stub_inventory.tsv ]]; then
     NEW_STUBS="$(python3 - <<'PY'
 import glob, re
@@ -483,14 +483,54 @@ fi
 
 # 7. Optional catalog drift check
 if [[ $RUN_DOCTOR -eq 1 ]]; then
-    echo "[7/7] Running cargo opsdb -- doctor..."
+    echo "[7/8] Running cargo opsdb -- doctor..."
     if cargo opsdb -- doctor; then
         ok "All canonical db/*.tsv catalogs are in sync"
     else
         fail "cargo opsdb -- doctor reported drift (run cargo opsdb -- doctor --fix)"
     fi
 else
-    echo "[7/7] Skipping cargo opsdb -- doctor (pass --doctor to include)"
+    echo "[7/8] Skipping cargo opsdb -- doctor (pass --doctor to include)"
+fi
+
+# 8. Blood win32-* package manifests must remain free of direct Metal/objc2 references
+echo "[8/8] Checking blood/packages/win32-*/package.blood for direct Metal/objc2 references..."
+WIN32_METAL_HITS="$(python3 - <<'PY'
+import glob, re
+
+def strip_line_comment(line):
+    in_s, esc = False, False
+    for i, ch in enumerate(line):
+        if in_s:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_s = False
+        elif ch == '"':
+            in_s = True
+        elif ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
+            return line[:i]
+    return line
+
+banned_re = re.compile(r"(?:port_metal4|MetalFX|Metal|objc2)")
+hits = []
+for f in sorted(glob.glob("blood/packages/win32-*/package.blood")):
+    with open(f, encoding="utf-8", errors="ignore") as fh:
+        for idx, line in enumerate(fh, 1):
+            code = strip_line_comment(line)
+            if banned_re.search(code):
+                hits.append(f"{f}:{idx}: {line.strip()}")
+for h in hits[:30]:
+    print(h)
+PY
+)"
+if [[ -n "$WIN32_METAL_HITS" ]]; then
+    fail "Direct port_metal4/Metal/MetalFX/objc2 reference(s) in win32-*/package.blood:"
+    echo "$WIN32_METAL_HITS" | sed 's/^/         /'
+else
+    ok "Zero non-comment port_metal4/Metal/MetalFX/objc2 lines in blood/packages/win32-*/package.blood"
 fi
 
 echo

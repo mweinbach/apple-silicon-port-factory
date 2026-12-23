@@ -14,63 +14,16 @@
 namespace factory_doctor.anticheat
 
 /// Shannon entropy threshold (bits/byte) above which an executable section is
-/// flagged as likely packed or encrypted.
-pub const PACKED_ENTROPY_THRESHOLD: f64 = 7.25
+/// flagged as likely packed or encrypted (shared with `x86_audit`).
+pub const PACKED_ENTROPY_THRESHOLD: f64 = x86_audit.PACKED_ENTROPY_THRESHOLD
 
-/// Known Windows 10 22H2 (Build 19045) x64 System Service Numbers (`SSNs`).
-pub const KNOWN_WIN10_SSNS: [(u32, str); 42] = [
-    (0x0000, "NtAccessCheck"),
-    (0x0004, "NtWaitForSingleObject"),
-    (0x0006, "NtReadFile"),
-    (0x0007, "NtDeviceIoControlFile"),
-    (0x0008, "NtWriteFile"),
-    (0x0009, "NtRemoveIoCompletion"),
-    (0x000A, "NtReleaseSemaphore"),
-    (0x000D, "NtSetInformationThread"),
-    (0x000E, "NtSetEvent"),
-    (0x000F, "NtClose"),
-    (0x0012, "NtOpenKey"),
-    (0x0018, "NtAllocateVirtualMemory"),
-    (0x0019, "NtQueryInformationProcess"),
-    (0x001C, "NtSetInformationProcess"),
-    (0x001E, "NtFreeVirtualMemory"),
-    (0x0023, "NtQueryVirtualMemory"),
-    (0x0025, "NtQueryInformationThread"),
-    (0x0026, "NtOpenProcess"),
-    (0x0028, "NtMapViewOfSection"),
-    (0x002A, "NtUnmapViewOfSection"),
-    (0x002C, "NtTerminateProcess"),
-    (0x002E, "NtClearEvent"),
-    (0x0031, "NtQueryPerformanceCounter"),
-    (0x0033, "NtOpenFile"),
-    (0x0034, "NtDelayExecution"),
-    (0x0036, "NtQuerySystemInformation"),
-    (0x003A, "NtWriteVirtualMemory"),
-    (0x003C, "NtDuplicateObject"),
-    (0x003F, "NtReadVirtualMemory"),
-    (0x0043, "NtContinue"),
-    (0x0046, "NtYieldExecution"),
-    (0x0048, "NtCreateEvent"),
-    (0x0050, "NtProtectVirtualMemory"),
-    (0x0055, "NtCreateFile"),
-    (0x005B, "NtWaitForMultipleObjects"),
-    (0x00B5, "NtFlushInstructionCache"),
-    (0x00F2, "NtGetContextThread"),
-    (0x012E, "NtOpenThread"),
-    (0x0158, "NtQueryTimerResolution"),
-    (0x016E, "NtRaiseException"),
-    (0x018B, "NtSetContextThread"),
-    (0x01B2, "NtSetTimerResolution"),
-]
+/// Known Windows 10 22H2 (Build 19045) x64 System Service Numbers (`SSNs`),
+/// shared with `x86_audit`.
+pub const KNOWN_WIN10_SSNS: [(u32, str); 42] = x86_audit.KNOWN_WIN10_SSNS
 
 /// Look up the Windows 10 22H2 x64 syscall name for `ssn`.
 pub fn lookup_ssn_name(ssn: u32) -> Option<str> {
-    for pair in KNOWN_WIN10_SSNS {
-        if pair.0 == ssn {
-            return .Some(pair.1.clone())
-        }
-    }
-    .None
+    x86_audit.lookup_win10_ssn_name(ssn)
 }
 
 /// High-level static anti-cheat compatibility verdict.
@@ -147,30 +100,20 @@ pub struct AntiCheatAuditReport {
     pub artifact_hits: Vec<AntiCheatArtifactHit>
 }
 
-/// Compute Shannon entropy (`0.0..=8.0` bits/byte) of a byte slice.
+/// Compute Shannon entropy (`0.0..=8.0` bits/byte) of a byte slice
+/// (delegated to `x86_audit.shannon_entropy`).
 pub fn shannon_entropy(bytes: [u8]) -> f64 {
-    if bytes.is_empty() {
-        return 0.0
-    }
-    let counts: [u64; 256] = [0; 256]
-    for i in 0..bytes.len() {
-        let idx = bytes[i].to_u64()
-        counts[idx] += 1
-    }
-    let len = bytes.len().to_f64()
-    let ent: f64 = 0.0
-    for i in 0u64..256 {
-        let c = counts[i]
-        if c > 0 {
-            let p = c.to_f64() / len
-            ent -= p * std.f64.log2(p)
-        }
-    }
-    if ent < 0.0 { 0.0 } else { ent }
+    x86_audit.shannon_entropy(bytes)
 }
 
 /// Classify a single lowercase or mixed-case filename or directory name against
 /// known generic anti-cheat middleware signatures.
+///
+/// Kept distinct from `x86_audit`'s internal matcher because `factory_doctor`
+/// exposes `kind` as `"kernel_driver"`/`"user_mode"`/`"directory"` with a
+/// boolean `is_kernel_driver` (and case-preserving import lists with
+/// `instruction_scan_performed: false` below), whereas `x86_audit` emits
+/// 4-level `AnticheatSeverity` findings with normalized lowercase indicators.
 pub fn classify_anticheat_name(name: str, is_dir: bool) -> Option<AntiCheatSignature> {
     let lower = port_manifest.to_ascii_lower(name)
     if is_dir {

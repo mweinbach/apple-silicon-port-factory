@@ -7,8 +7,8 @@
 ///   RNG algorithm handles)
 /// - `ProcessPrng` (`bcryptprimitives.dll`)
 ///
-/// All random bytes come directly from the OS CSPRNG (`arc4random_buf`) via the
-/// tiny `native/bcrypt_rng.c` wrapper; zero unaudited Blood PRNGs are used.
+/// All random bytes are delegated to `win32_bcrypt` (backed by the OS CSPRNG
+/// `arc4random_buf`); zero unaudited Blood PRNGs or duplicate C shims are used.
 namespace win32_com_shell
 
 /// Canonical CNG RNG algorithm identifier (`BCRYPT_RNG_ALGORITHM`).
@@ -32,23 +32,33 @@ pub struct RngProvider {
     pub flags: u32
 }
 
-/// Raw C11 FFI service wrapping `arc4random_buf` (`native/bcrypt_rng.c`).
-pub shareable extern service BcryptRngSys {
-    fn gen_random(@ptr mut buf: [u8], len: u64) -> i32 = "aspf_bcrypt_gen_random"
+/// Service/layer bundle aliasing `win32_bcrypt.BcryptAppleFfi` so callers
+/// providing `win32_com_shell.BcryptRngSys` stay source-compatible without a
+/// duplicate C RNG wrapper.
+pub bundle BcryptRngSys = {
+    win32_bcrypt.BcryptAppleFfi,
 }
 
 /// Fill `dst` with cryptographically secure random bytes from the OS CSPRNG.
-/// Returns `true` on success, `false` if the native helper reports an error.
+/// Returns `true` on success, `false` if `win32_bcrypt` reports an error.
 pub fn fill_os_random_bytes(mut dst: [u8]) -> bool needs { BcryptRngSys } {
     let n = dst.len()
-    if n == 0 {
-        return true
+    let done: u64 = 0
+    while done < n {
+        let rem = n - done
+        let take = if rem < RNG_CHUNK_BYTES { rem } else { RNG_CHUNK_BYTES }
+        if win32_bcrypt.BcryptAppleFfi.random(mut dst[done..done + take], take.to_u32())
+            != win32_bcrypt.SHIM_OK
+        {
+            return false
+        }
+        done += take
     }
-    BcryptRngSys.gen_random(mut dst, n) == 0
+    true
 }
 
-/// Fill `[addr, addr + len)` in guest memory with OS CSPRNG bytes in bounded chunks
-/// using unaligned-safe `port_guest_mem` writes.
+/// Fill `[addr, addr + len)` in guest memory with OS CSPRNG bytes via
+/// `win32_bcrypt.process_prng` (bounded chunks, zeroed staging buffer).
 priv fn fill_guest_random(
     addr: u64,
     len: u64,
@@ -59,21 +69,7 @@ priv fn fill_guest_random(
     if addr == 0 || !is_valid_guest_span(addr, len) {
         return false
     }
-    let chunk_cap = if len < RNG_CHUNK_BYTES { len } else { RNG_CHUNK_BYTES }
-    let chunk = Vec.zeroed_u8(chunk_cap)
-    let done: u64 = 0
-    while done < len {
-        let rem = len - done
-        let take = if rem < chunk_cap { rem } else { chunk_cap }
-        if BcryptRngSys.gen_random(mut chunk.view_of_mut(), take) != 0 {
-            return false
-        }
-        if !guest_write_bytes(addr + done, chunk.view_range(0, take)) {
-            return false
-        }
-        done += take
-    }
-    true
+    win32_bcrypt.process_prng(addr, len) != 0
 }
 
 /// `BCryptOpenAlgorithmProvider(phAlgorithm, pszAlgId, pszImplementation, dwFlags)`.

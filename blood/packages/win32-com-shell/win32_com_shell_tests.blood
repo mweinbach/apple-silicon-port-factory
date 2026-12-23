@@ -1062,8 +1062,8 @@ test "dispatch registration across eight dlls host call stack args and destroy" 
         let stride: u64 = 16
         let total = register_exports_table(mut reg, base, stride)?
         assert total == COM_SHELL_TOTAL_EXPORT_COUNT.to_u64()
-        assert total == 73
-        assert reg.builtin_count() == 73
+        assert total == 74
+        assert reg.builtin_count() == 74
         // bcryptprimitives.dll canonicalizes into bcrypt.dll (7 canonical DLLs, 8 source DLL names).
         assert reg.dll_count() == 7
 
@@ -1133,5 +1133,92 @@ test "dispatch registration across eight dlls host call stack args and destroy" 
         assert state.heap_stats().mapped_bytes == 0
         assert co_task_mem_alloc(mut state, 16) == 0
         assert co_initialize_ex(mut state, 0, 0) == E_INVALIDARG
+    }
+}
+
+test "var i4 from r8 rounds ties to even checks bounds and reads xmm0" {
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.Fs.Empty } {
+        let tls = save_tls()
+        let state = ComShellState.with_drive_c("/tmp")?
+        let scratch = alloc_scratch(4096)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 4096)
+            state.destroy()
+            restore_tls(tls)
+        }
+        assert DISP_E_OVERFLOW.cast_unsigned() == 0x8002_000Au32
+        let out_va = scratch + 1 // unaligned guest pointer
+
+        let cases: [(f64, i32); 16] = [
+            (0.0f64, 0),
+            (-0.0f64, 0),
+            (0.5f64, 0),
+            (-0.5f64, 0),
+            (1.5f64, 2),
+            (-1.5f64, -2),
+            (2.5f64, 2),
+            (3.5f64, 4),
+            (-2.5f64, -2),
+            (-3.5f64, -4),
+            (42.25f64, 42),
+            (-42.75f64, -43),
+            (2147483647.0f64, 2147483647),
+            (std.f64.from_bits(std.f64.to_bits(2147483647.5f64) - 1u64), 2147483647),
+            (-2147483648.0f64, std.i32.MIN),
+            (-2147483648.5f64, std.i32.MIN),
+        ]
+        for pair in cases {
+            let _ = guest_wr_u32(out_va, 0xCAFE_BABEu32)
+            assert var_i4_from_r8(pair.0, out_va) == S_OK
+            assert (guest_rd_u32(out_va) ?? 0u32).cast_signed() == pair.1
+        }
+
+        let sentinel: u32 = 0x1357_2468u32
+        let overflows: [f64; 8] = [
+            2147483647.5f64,
+            2147483648.0f64,
+            std.f64.from_bits(std.f64.to_bits(-2147483648.5f64) + 1u64),
+            -2147483649.0f64,
+            std.f64.NAN,
+            std.f64.from_bits(0x7FF0_0000_0000_0001u64), // sNaN
+            std.f64.INFINITY,
+            std.f64.NEG_INFINITY,
+        ]
+        for bad in overflows {
+            let _ = guest_wr_u32(out_va, sentinel)
+            assert var_i4_from_r8(bad, out_va) == DISP_E_OVERFLOW
+            assert guest_rd_u32(out_va) == .Some(sentinel)
+        }
+
+        // Null and wrapping output pointers return E_INVALIDARG.
+        assert var_i4_from_r8(1.0f64, 0) == E_INVALIDARG
+        assert var_i4_from_r8(std.f64.NAN, 0) == E_INVALIDARG
+        assert var_i4_from_r8(1.0f64, std.u64.MAX - 1) == E_INVALIDARG
+
+        // Win64 dispatch reads dblIn from XMM0 (ignoring RCX) and plOut from RDX.
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_exports_table(mut reg, 0x1_0000u64, 16u64)?
+        assert reg.resolve_name(OLEAUT32_DLL, "VarI4FromR8")?
+            == .FnPtr(0x1_0000u64 + EXP_VAR_I4_FROM_R8.to_u64() * 16u64)
+
+        let args_ok = Win64Args.from_host_call_xmm0(
+            std.f64.to_bits(999.0f64),
+            out_va,
+            0,
+            0,
+            0,
+            std.f64.to_bits(3.5f64),
+        )
+        assert dispatch_com_shell(mut state, "VarI4FromR8", args_ok) == .Return(0)
+        assert (guest_rd_u32(out_va) ?? 0u32).cast_signed() == 4
+
+        let args_neg = Win64Args.from_host_call(0, out_va, 0, 0, 0).with_xmm0(std.f64.to_bits(-2.5f64))
+        assert dispatch_com_shell_by_id(mut state, EXP_VAR_I4_FROM_R8, args_neg) == .Return(0)
+        assert (guest_rd_u32(out_va) ?? 0u32).cast_signed() == -2
+
+        let args_ovf = Win64Args.from_host_call(0, out_va, 0, 0, 0).with_xmm0(std.f64.to_bits(2147483647.5f64))
+        assert dispatch_com_shell(mut state, "VarI4FromR8", args_ovf)
+            == .Return(hresult_to_u32(DISP_E_OVERFLOW))
     }
 }
