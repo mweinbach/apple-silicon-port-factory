@@ -1,0 +1,1232 @@
+/// Clean-room MIT/Apache-2.0 extended `kernel32.dll` / `kernelbase.dll` APIs:
+/// - `CONDITION_VARIABLE` (`InitializeConditionVariable`,
+///   `SleepConditionVariableSRW`, `WakeConditionVariable`, `WakeAllConditionVariable`)
+/// - Directory enumeration (`FindFirstFile{A,W}`, `FindFirstFileExW`,
+///   `FindNextFile{A,W}`, `FindClose`, `'8'`-tagged handle table)
+/// - Thread/module/process helpers (`DisableThreadLibraryCalls`, `ResumeThread`,
+///   `FlushProcessWriteBuffers`, `GetCurrentProcessorNumber`, `AreFileApisANSI`,
+///   `RtlCaptureStackBackTrace`, `FreeLibraryWhenCallbackReturns`,
+///   `SetErrorMode`, `GetLargePageMinimum`, `GetNumaHighestNodeNumber`,
+///   `GetNumaNodeProcessorMask`, `GetSystemDirectoryW`, `GetComputerNameW`,
+///   `GetUserDefaultLocaleName`, `MulDiv`, `ProcessIdToSessionId`,
+///   `SetThreadPriority`, `SetProcessAffinityMask`, `VerSetConditionMask`,
+///   `VerifyVersionInfoW`, `OpenThread`, `OpenProcess`)
+/// - Locale / string / formatting (`GetLocaleInfoEx`, `CompareStringEx`,
+///   `LCMapStringEx`, `GetStringTypeW`, `FormatMessage{A,W}`)
+/// - File metadata & mutations (`GetDiskFreeSpaceExW`,
+///   `GetFileInformationByHandle`, `SetFileTime`, `SetFileAttributesW`,
+///   `CopyFileW`, `MoveFileExW`, `CreateSymbolicLinkW`, `CreateHardLinkW`,
+///   `GetLongPathNameW`, `GetFinalPathNameByHandleW`)
+namespace win32_kernel32
+
+priv const CONDITION_VARIABLE_LOCKMODE_SHARED: u32 = 0x1u32
+priv const ERROR_NO_MORE_FILES: u32 = 18u32
+priv const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314u32
+priv const ERROR_OLD_WIN_VERSION: u32 = 1150u32
+
+priv const CSTR_LESS_THAN: i32 = 1
+priv const CSTR_EQUAL: i32 = 2
+priv const CSTR_GREATER_THAN: i32 = 3
+priv const NORM_IGNORECASE: u32 = 0x0000_0001u32
+priv const LCMAP_LOWERCASE: u32 = 0x0000_0100u32
+priv const LCMAP_UPPERCASE: u32 = 0x0000_0200u32
+
+priv const FORMAT_MESSAGE_FROM_SYSTEM: u32 = 0x0000_1000u32
+priv const FORMAT_MESSAGE_ALLOCATE_BUFFER: u32 = 0x0000_0100u32
+priv const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001u32
+priv const MOVEFILE_COPY_ALLOWED: u32 = 0x0000_0002u32
+
+priv const WIN32_FIND_DATAA_SIZE: u64 = 320
+priv const WIN32_FIND_DATAW_SIZE: u64 = 592
+priv const BY_HANDLE_FILE_INFO_SIZE: u64 = 52
+
+/// One materialized entry held inside an active `FindFirstFile*` enumerator.
+priv struct FindEntry {
+    name: str
+    attrs: u32
+    ctime: u64
+    atime: u64
+    mtime: u64
+    size: u64
+}
+
+/// Active `FindFirstFile*` enumerator stored in `Kernel32State.find_handles` (`'8'` tag).
+priv struct FindEnumObj {
+    entries: Vec<FindEntry>
+    cursor: u64
+}
+
+/// Return `true` iff `h` carries `FIND_HANDLE_TAG` (`'8' << 56`).
+pub fn is_find_handle(h: u64) -> bool {
+    (h & TP_HANDLE_TAG_MASK) == FIND_HANDLE_TAG
+}
+
+// ---------------------------------------------------------------------------
+// `CONDITION_VARIABLE` (stateless 8-byte guest generation word + `WaitOnAddress` table)
+// ---------------------------------------------------------------------------
+
+pub fn initialize_condition_variable(cv_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if cv_va == 0 || checked_add64(cv_va, 8).is_none() { return }
+    let _ = (try port_guest_mem.atomic_store_u64(cv_va, 0u64, .Release)).is_ok()
+}
+
+@overflow(wrap)
+pub fn wake_condition_variable(cv_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if cv_va == 0 || checked_add64(cv_va, 8).is_none() { return }
+    let _ = (try port_guest_mem.atomic_fetch_add_u64(cv_va, 1u64, .Release)).is_ok()
+}
+
+pub fn wake_all_condition_variable(cv_va: u64) needs { port_guest_mem.GuestMemSys } {
+    wake_condition_variable(cv_va)
+}
+
+/// Lock-free `SleepConditionVariableSRW` that does not hold `Kernel32State` across the wait.
+pub fn sleep_condition_variable_srw_unlocked(
+    cv_va: u64,
+    srw_va: u64,
+    timeout_ms: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if cv_va == 0 || srw_va == 0 || checked_add64(cv_va, 8).is_none() || checked_add64(srw_va, 8).is_none() {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let shared = (flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0u32
+    let .Ok(seq) = (try port_guest_mem.atomic_load_u64(cv_va, .Acquire)) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if shared {
+        release_srw_lock_shared(srw_va)
+    } else {
+        release_srw_lock_exclusive(srw_va)
+    }
+    let woke = false
+    if timeout_ms > 0u32 {
+        let has_dl = timeout_ms != INFINITE
+        let freq = port_guest_mem.cntfrq()
+        let start = port_guest_mem.cntvct_ordered()
+        let dl_ticks = if has_dl && freq != 0 {
+            start + (timeout_ms.to_u64() * freq + 999u64) / 1000u64
+        } else {
+            0u64
+        }
+        let spins: u32 = 0u32
+        loop {
+            let .Ok(cur) = (try port_guest_mem.atomic_load_u64(cv_va, .Acquire)) else { break }
+            if cur != seq {
+                woke = true
+                break
+            }
+            if has_dl && freq != 0 && port_guest_mem.cntvct_ordered() >= dl_ticks {
+                break
+            }
+            if spins < 32u32 {
+                port_guest_mem.fence(.Acquire)
+                spins += 1u32
+            } else {
+                let wf = std.sync.WaitFlag.new()
+                let _ = wf.wait_timeout(150_000u64)
+                wf.close()
+            }
+        }
+    }
+    if shared {
+        acquire_srw_lock_shared(srw_va)
+    } else {
+        acquire_srw_lock_exclusive(srw_va)
+    }
+    if !woke {
+        set_last_error_raw(ERROR_TIMEOUT)
+        return 0
+    }
+    1
+}
+
+// ---------------------------------------------------------------------------
+// Directory enumeration (`FindFirstFile*`, `FindNextFile*`, `FindClose`)
+// ---------------------------------------------------------------------------
+
+priv fn ascii_lower_u8(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn wildcard_match_ci(pat: [u8], text: [u8]) -> bool {
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_p: u64 = std.u64.MAX
+    let star_t: u64 = 0
+    while ti < text.len() {
+        if pi < pat.len() && (pat[pi] == '?' || ascii_lower_u8(pat[pi]) == ascii_lower_u8(text[ti])) {
+            pi += 1
+            ti += 1
+        } else if pi < pat.len() && pat[pi] == '*' {
+            star_p = pi
+            star_t = ti
+            pi += 1
+        } else if star_p != std.u64.MAX {
+            pi = star_p + 1
+            star_t += 1
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' { pi += 1 }
+    pi == pat.len()
+}
+
+priv fn split_win_dir_pattern(norm: str) -> (str, str) {
+    let raw = std.bytes.of_str(norm)
+    let sep: u64 = std.u64.MAX
+    for i in 0u64..raw.len() {
+        if raw[i] == '\\' || raw[i] == '/' { sep = i }
+    }
+    if sep == std.u64.MAX {
+        return (".", norm.clone())
+    }
+    let dir_s = match (try std.text.from_utf8_slice(raw[0..sep + 1])) {
+        .Ok(t) => t
+        .Err(_) => "."
+    }
+    let pat_s = match (try std.text.from_utf8_slice(raw[sep + 1..raw.len()])) {
+        .Ok(t) => t
+        .Err(_) => ""
+    }
+    (dir_s, pat_s)
+}
+
+priv fn write_find_data_a(out_va: u64, ent: FindEntry) -> bool needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || checked_add64(out_va, WIN32_FIND_DATAA_SIZE).is_none() { return false }
+    let buf: [u8; 320] = [0u8; 320]
+    std.bytes.store_u32_le_slice(mut buf, 0, ent.attrs)
+    std.bytes.store_u64_le_slice(mut buf, 4, ent.ctime)
+    std.bytes.store_u64_le_slice(mut buf, 12, ent.atime)
+    std.bytes.store_u64_le_slice(mut buf, 20, ent.mtime)
+    std.bytes.store_u32_le_slice(mut buf, 28, ((ent.size >> 32) & 0xFFFF_FFFFu64).to_u32())
+    std.bytes.store_u32_le_slice(mut buf, 32, (ent.size & 0xFFFF_FFFFu64).to_u32())
+    let nb = std.bytes.of_str(ent.name)
+    let copy_n = std.num.min(nb.len(), MAX_PATH - 1)
+    for i in 0u64..copy_n { buf[44 + i] = nb[i] }
+    buf[44 + copy_n] = 0u8
+    guest_write_bytes(out_va, buf)
+}
+
+priv fn write_find_data_w(out_va: u64, ent: FindEntry) -> bool needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || checked_add64(out_va, WIN32_FIND_DATAW_SIZE).is_none() { return false }
+    let hdr: [u8; 44] = [0u8; 44]
+    std.bytes.store_u32_le_slice(mut hdr, 0, ent.attrs)
+    std.bytes.store_u64_le_slice(mut hdr, 4, ent.ctime)
+    std.bytes.store_u64_le_slice(mut hdr, 12, ent.atime)
+    std.bytes.store_u64_le_slice(mut hdr, 20, ent.mtime)
+    std.bytes.store_u32_le_slice(mut hdr, 28, ((ent.size >> 32) & 0xFFFF_FFFFu64).to_u32())
+    std.bytes.store_u32_le_slice(mut hdr, 32, (ent.size & 0xFFFF_FFFFu64).to_u32())
+    if !guest_write_bytes(out_va, hdr) { return false }
+    let _ = (try port_guest_mem.zero(out_va + 44, WIN32_FIND_DATAW_SIZE - 44)).is_ok()
+    let utf16 = win32_rt_base.utf8_to_utf16le_z(ent.name)
+    let units = (utf16.len() / 2) - 1
+    let copy_u = std.num.min(units, MAX_PATH - 1)
+    if copy_u > 0 {
+        let _ = guest_write_bytes(out_va + 44, utf16[0..copy_u * 2])
+    }
+    let _ = guest_write_u16(out_va + 44 + copy_u * 2, 0u16)
+    true
+}
+
+priv fn find_first_common(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    pattern_in: str,
+    out_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if state.destroyed || out_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return INVALID_HANDLE_VALUE
+    }
+    let norm = match (try nt.vfs.normalize(pattern_in)) {
+        .Ok(n) => n
+        .Err(e) => {
+            fail_vfs(e)
+            return INVALID_HANDLE_VALUE
+        }
+    }
+    let (dir_win, pat) = split_win_dir_pattern(norm)
+    let dir_host = match (try nt.vfs.resolve_case_insensitive(dir_win)) {
+        .Ok(h) => h
+        .Err(e) => {
+            fail_vfs(e)
+            return INVALID_HANDLE_VALUE
+        }
+    }
+    let listed = match (try std.sys.Fs.list(dir_host)) {
+        .Ok(v) => v
+        .Err(e) => {
+            set_last_error_raw(map_io_error(e))
+            return INVALID_HANDLE_VALUE
+        }
+    }
+    let pat_bytes = std.bytes.of_str(pat)
+    let matches: Vec<FindEntry> = []
+    for i in 0u64..listed.len() {
+        let nm = listed[i].name.clone()
+        let nb = std.bytes.of_str(nm)
+        if !wildcard_match_ci(pat_bytes.view_of(), nb.view_of()) { continue }
+        let full_host = std.path.join(dir_host, nm)
+        let attrs: u32 = if listed[i].kind is .Dir { win32_ntdll.FILE_ATTRIBUTE_DIRECTORY } else { win32_ntdll.FILE_ATTRIBUTE_NORMAL }
+        let ctime: u64 = 0u64
+        let mtime: u64 = 0u64
+        let size: u64 = 0u64
+        if (try std.sys.Fs.stat(full_host)) is .Ok(meta) {
+            attrs = file_attrs_from_stat(meta)
+            mtime = win32_ntdll.timestamp_to_filetime(meta.modified)
+            ctime = if meta.changed.ns != 0 { win32_ntdll.timestamp_to_filetime(meta.changed) } else { mtime }
+            size = if meta.kind is .Dir { 0u64 } else { meta.len }
+        }
+        matches.push(FindEntry { name: move nm, attrs, ctime, atime: mtime, mtime, size })
+    }
+    if matches.is_empty() {
+        set_last_error_raw(ERROR_FILE_NOT_FOUND)
+        return INVALID_HANDLE_VALUE
+    }
+    let first = FindEntry {
+        name: matches[0].name.clone()
+        attrs: matches[0].attrs
+        ctime: matches[0].ctime
+        atime: matches[0].atime
+        mtime: matches[0].mtime
+        size: matches[0].size
+    }
+    let ok = if wide { write_find_data_w(out_va, first) } else { write_find_data_a(out_va, first) }
+    if !ok {
+        set_last_error_raw(ERROR_NOACCESS)
+        return INVALID_HANDLE_VALUE
+    }
+    let obj = FindEnumObj { entries: move matches, cursor: 1 }
+    let raw_h = match (try state.find_handles.insert(.Other, move obj)) {
+        .Ok(h) => h
+        .Err(_) => {
+            set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+            return INVALID_HANDLE_VALUE
+        }
+    }
+    FIND_HANDLE_TAG | (raw_h & (std.u64.MAX ^ TP_HANDLE_TAG_MASK))
+}
+
+pub fn find_first_file_a(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    pat_va: u64,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(pat) = read_guest_cstr(pat_va, ERROR_PATH_NOT_FOUND) else { return INVALID_HANDLE_VALUE }
+    find_first_common(mut state, nt, pat, out_va, false)
+}
+
+pub fn find_first_file_w(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    pat_va: u64,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(pat) = read_guest_wstr(pat_va, ERROR_PATH_NOT_FOUND) else { return INVALID_HANDLE_VALUE }
+    find_first_common(mut state, nt, pat, out_va, true)
+}
+
+priv fn find_next_common(
+    mut state: Kernel32State,
+    h_find: u64,
+    out_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || !is_find_handle(h_find) || out_va == 0 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let raw = h_find & (std.u64.MAX ^ TP_HANDLE_TAG_MASK)
+    let next_ent: Option<FindEntry> = .None
+    let found = false
+    let _ = state.find_handles.get_mut(raw) { mut obj =>
+        found = true
+        if obj.cursor < obj.entries.len() {
+            let idx = obj.cursor
+            next_ent = .Some(FindEntry {
+                name: obj.entries[idx].name.clone()
+                attrs: obj.entries[idx].attrs
+                ctime: obj.entries[idx].ctime
+                atime: obj.entries[idx].atime
+                mtime: obj.entries[idx].mtime
+                size: obj.entries[idx].size
+            })
+            obj.cursor += 1
+        }
+    }
+    if !found {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let .Some(ent) = move next_ent else {
+        set_last_error_raw(ERROR_NO_MORE_FILES)
+        return 0
+    }
+    let ok = if wide { write_find_data_w(out_va, ent) } else { write_find_data_a(out_va, ent) }
+    if !ok {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    1
+}
+
+pub fn find_next_file_a(
+    mut state: Kernel32State,
+    h_find: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    find_next_common(mut state, h_find, out_va, false)
+}
+
+pub fn find_next_file_w(
+    mut state: Kernel32State,
+    h_find: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    find_next_common(mut state, h_find, out_va, true)
+}
+
+pub fn find_close(mut state: Kernel32State, h_find: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || !is_find_handle(h_find) {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let raw = h_find & (std.u64.MAX ^ TP_HANDLE_TAG_MASK)
+    match (try state.find_handles.close(raw)) {
+        .Ok(_) => 1
+        .Err(_) => {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            0
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Locale / string / `FormatMessage` helpers (clean-room C / en-US subset)
+// ---------------------------------------------------------------------------
+
+priv fn read_wstr_slice(va: u64, cch: i32) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys } {
+    if va == 0 { return .None }
+    let out: Vec<u16> = []
+    if cch < 0 {
+        let i: u64 = 0
+        while i < MAX_GUEST_STRING_UNITS {
+            let .Some(w) = guest_read_u16(va + i * 2) else { return .None }
+            if w == 0u16 { break }
+            out.push(w)
+            i += 1
+        }
+    } else {
+        let n = std.num.min(cch.cast_unsigned().to_u64(), MAX_GUEST_STRING_UNITS)
+        for i in 0u64..n {
+            let .Some(w) = guest_read_u16(va + i * 2) else { return .None }
+            out.push(w)
+        }
+    }
+    .Some(move out)
+}
+
+pub fn compare_string_ex(
+    _locale_va: u64,
+    flags: u32,
+    s1_va: u64,
+    cch1: i32,
+    s2_va: u64,
+    cch2: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(a) = read_wstr_slice(s1_va, cch1) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(b) = read_wstr_slice(s2_va, cch2) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let ci = (flags & NORM_IGNORECASE) != 0u32
+    let n = std.num.min(a.len(), b.len())
+    for i in 0u64..n {
+        let ca = if ci && a[i] >= 65u16 && a[i] <= 90u16 { a[i] + 32u16 } else { a[i] }
+        let cb = if ci && b[i] >= 65u16 && b[i] <= 90u16 { b[i] + 32u16 } else { b[i] }
+        if ca < cb { return CSTR_LESS_THAN }
+        if ca > cb { return CSTR_GREATER_THAN }
+    }
+    if a.len() < b.len() { return CSTR_LESS_THAN }
+    if a.len() > b.len() { return CSTR_GREATER_THAN }
+    CSTR_EQUAL
+}
+
+pub fn lcmap_string_ex(
+    _locale_va: u64,
+    flags: u32,
+    src_va: u64,
+    cch_src: i32,
+    dst_va: u64,
+    cch_dst: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(src) = read_wstr_slice(src_va, cch_src) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let include_nul = cch_src < 0
+    let need = src.len() + (if include_nul { 1 } else { 0 })
+    if cch_dst == 0 { return need.to_i32() }
+    if dst_va == 0 || cch_dst < 0 || cch_dst.cast_unsigned().to_u64() < need {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0
+    }
+    let to_lower = (flags & LCMAP_LOWERCASE) != 0u32
+    let to_upper = (flags & LCMAP_UPPERCASE) != 0u32
+    for i in 0u64..src.len() {
+        let w = src[i]
+        let out_w = if to_lower && w >= 65u16 && w <= 90u16 {
+            w + 32u16
+        } else if to_upper && w >= 97u16 && w <= 122u16 {
+            w - 32u16
+        } else {
+            w
+        }
+        let _ = guest_write_u16(dst_va + i * 2, out_w)
+    }
+    if include_nul {
+        let _ = guest_write_u16(dst_va + src.len() * 2, 0u16)
+    }
+    need.to_i32()
+}
+
+pub fn get_locale_info_ex(
+    _locale_va: u64,
+    lctype: u32,
+    data_va: u64,
+    cch_data: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let base = lctype & 0x0000_FFFFu32
+    let as_num = (lctype & 0x2000_0000u32) != 0u32 // LOCALE_RETURN_NUMBER
+    if as_num {
+        if cch_data == 0 { return 2 }
+        if data_va == 0 || cch_data < 2 {
+            set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+            return 0
+        }
+        let val: u32 = match base {
+            0x0000_1004u32 => 1252u32 // LOCALE_IDEFAULTANSICODEPAGE
+            0x0000_000Bu32 => 437u32  // LOCALE_IDEFAULTCODEPAGE
+            0x0000_0001u32 => 0x0409u32 // LOCALE_ILANGUAGE
+            0x0000_0011u32 => 2u32 // LOCALE_IDIGITS
+            0x0000_0019u32 => 2u32 // LOCALE_ICURRDIGITS
+            _ => 0u32
+        }
+        let _ = guest_write_u32(data_va, val)
+        return 2
+    }
+    let text: str = match base {
+        0x0000_000Eu32 => "."    // LOCALE_SDECIMAL
+        0x0000_000Fu32 => ","    // LOCALE_STHOUSAND
+        0x0000_0010u32 => "3;0"  // LOCALE_SGROUPING
+        0x0000_0014u32 => "$"    // LOCALE_SCURRENCY
+        0x0000_0015u32 => "USD"  // LOCALE_SINTLSYMBOL
+        0x0000_0016u32 => "."    // LOCALE_SMONDECIMALSEP
+        0x0000_0017u32 => ","    // LOCALE_SMONTHOUSANDSEP
+        0x0000_0018u32 => "3;0"  // LOCALE_SMONGROUPING
+        0x0000_0050u32 => ""     // LOCALE_SPOSITIVESIGN
+        0x0000_0051u32 => "-"    // LOCALE_SNEGATIVESIGN
+        0x0000_005Cu32 => "en-US" // LOCALE_SNAME
+        0x0000_0059u32 => "en"   // LOCALE_SISO639LANGNAME
+        0x0000_005Au32 => "US"   // LOCALE_SISO3166CTRYNAME
+        0x0000_1004u32 => "1252"
+        0x0000_000Bu32 => "437"
+        _ => ""
+    }
+    let utf16 = win32_rt_base.utf8_to_utf16le_z(text)
+    let need = utf16.len() / 2
+    if cch_data == 0 { return need.to_i32() }
+    if data_va == 0 || cch_data < 0 || cch_data.cast_unsigned().to_u64() < need {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0
+    }
+    let _ = guest_write_bytes(data_va, utf16.view_of())
+    need.to_i32()
+}
+
+pub fn get_string_type_w(
+    info_type: u32,
+    src_va: u64,
+    cch_src: i32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || info_type != 1u32 { // CT_CTYPE1
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(src) = read_wstr_slice(src_va, cch_src) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    for i in 0u64..src.len() {
+        let w = src[i]
+        let m: u16 = if w >= 0x41u16 && w <= 0x46u16 { 0x0181u16 }
+            else if w >= 0x47u16 && w <= 0x5Au16 { 0x0101u16 }
+            else if w >= 0x61u16 && w <= 0x66u16 { 0x0182u16 }
+            else if w >= 0x67u16 && w <= 0x7Au16 { 0x0102u16 }
+            else if w >= 0x30u16 && w <= 0x39u16 { 0x0084u16 }
+            else if w == 0x20u16 { 0x0048u16 }
+            else if w == 0x09u16 { 0x0068u16 }
+            else if w >= 0x0Au16 && w <= 0x0Du16 { 0x0028u16 }
+            else if w < 0x20u16 || w == 0x7Fu16 { 0x0020u16 }
+            else if w < 0x7Fu16 { 0x0010u16 }
+            else { 0u16 }
+        let _ = guest_write_u16(out_va + i * 2, m)
+    }
+    if cch_src < 0 {
+        let _ = guest_write_u16(out_va + src.len() * 2, 0x0020u16)
+    }
+    1
+}
+
+priv fn format_win32_error_text(code: u32) -> str {
+    match code {
+        0 => "The operation completed successfully."
+        2 => "The system cannot find the file specified."
+        3 => "The system cannot find the path specified."
+        5 => "Access is denied."
+        6 => "The handle is invalid."
+        8 => "Not enough memory resources are available to process this command."
+        50 => "The request is not supported."
+        87 => "The parameter is incorrect."
+        122 => "The data area passed to a system call is too small."
+        183 => "Cannot create a file when that file already exists."
+        _ => "Win32 error $code"
+    }
+}
+
+pub fn format_message_a(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    flags: u32,
+    msg_id: u32,
+    buf_va: u64,
+    size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if (flags & FORMAT_MESSAGE_FROM_SYSTEM) == 0u32 || buf_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let msg = format_win32_error_text(msg_id)
+    let raw = std.bytes.of_str(msg)
+    if (flags & FORMAT_MESSAGE_ALLOCATE_BUFFER) != 0u32 {
+        let need = std.num.max(raw.len() + 1, size.to_u64())
+        let alloc = global_alloc_ex(mut state, mut nt, LPTR, need)
+        if alloc == 0 { return 0 }
+        let _ = guest_write_bytes(alloc, raw.view_of())
+        let _ = guest_write_u8(alloc + raw.len(), 0u8)
+        let _ = guest_write_u64(buf_va, alloc)
+        return raw.len().to_u32()
+    }
+    if size.to_u64() < raw.len() + 1 {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0
+    }
+    let _ = guest_write_bytes(buf_va, raw.view_of())
+    let _ = guest_write_u8(buf_va + raw.len(), 0u8)
+    raw.len().to_u32()
+}
+
+pub fn format_message_w(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    flags: u32,
+    msg_id: u32,
+    buf_va: u64,
+    size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if (flags & FORMAT_MESSAGE_FROM_SYSTEM) == 0u32 || buf_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let msg = format_win32_error_text(msg_id)
+    let utf16 = win32_rt_base.utf8_to_utf16le_z(msg)
+    let units = (utf16.len() / 2) - 1
+    if (flags & FORMAT_MESSAGE_ALLOCATE_BUFFER) != 0u32 {
+        let need_u = std.num.max(units + 1, size.to_u64())
+        let alloc = global_alloc_ex(mut state, mut nt, LPTR, need_u * 2)
+        if alloc == 0 { return 0 }
+        let _ = guest_write_bytes(alloc, utf16.view_of())
+        let _ = guest_write_u64(buf_va, alloc)
+        return units.to_u32()
+    }
+    if size.to_u64() < units + 1 {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0
+    }
+    let _ = guest_write_bytes(buf_va, utf16.view_of())
+    units.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// File metadata / mutations & system query helpers
+// ---------------------------------------------------------------------------
+
+pub fn get_file_information_by_handle(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if out_va == 0 || checked_add64(out_va, BY_HANDLE_FILE_INFO_SIZE).is_none() {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(scratch) = ensure_scratch(mut state, 128) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let iosb = scratch
+    let basic = scratch + 16
+    let stdi = scratch + 64
+    let st1 = win32_ntdll.nt_query_information_file(
+        nt, h_file, iosb, basic, win32_ntdll.FILE_BASIC_INFORMATION_SIZE.to_u32(), win32_ntdll.FILE_BASIC_INFORMATION_CLASS,
+    )
+    if st1 < 0 { set_last_error_from_nt(st1); return 0 }
+    let st2 = win32_ntdll.nt_query_information_file(
+        nt, h_file, iosb, stdi, win32_ntdll.FILE_STANDARD_INFORMATION_SIZE.to_u32(), win32_ntdll.FILE_STANDARD_INFORMATION_CLASS,
+    )
+    if st2 < 0 { set_last_error_from_nt(st2); return 0 }
+    let ctime = guest_read_u64(basic + 0) ?? 0u64
+    let atime = guest_read_u64(basic + 8) ?? 0u64
+    let mtime = guest_read_u64(basic + 16) ?? 0u64
+    let attrs = guest_read_u32(basic + 32) ?? 0u32
+    let eof = guest_read_u64(stdi + 8) ?? 0u64
+    let links = guest_read_u32(stdi + 16) ?? 1u32
+    let buf: [u8; 52] = [0u8; 52]
+    std.bytes.store_u32_le_slice(mut buf, 0, attrs)
+    std.bytes.store_u64_le_slice(mut buf, 4, ctime)
+    std.bytes.store_u64_le_slice(mut buf, 12, atime)
+    std.bytes.store_u64_le_slice(mut buf, 20, mtime)
+    std.bytes.store_u32_le_slice(mut buf, 28, 1u32) // dwVolumeSerialNumber
+    std.bytes.store_u32_le_slice(mut buf, 32, ((eof >> 32) & 0xFFFF_FFFFu64).to_u32())
+    std.bytes.store_u32_le_slice(mut buf, 36, (eof & 0xFFFF_FFFFu64).to_u32())
+    std.bytes.store_u32_le_slice(mut buf, 40, links)
+    std.bytes.store_u32_le_slice(mut buf, 44, ((h_file >> 32) & 0xFFFF_FFFFu64).to_u32())
+    std.bytes.store_u32_le_slice(mut buf, 48, (h_file & 0xFFFF_FFFFu64).to_u32())
+    if !guest_write_bytes(out_va, buf) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    1
+}
+
+pub fn get_disk_free_space_ex_w(
+    avail_va: u64,
+    total_va: u64,
+    free_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    // Honest failure: `std.sys.Fs` does not expose `statvfs` capacity queries.
+    let _ = avail_va
+    let _ = total_va
+    let _ = free_va
+    set_last_error_raw(ERROR_NOT_SUPPORTED)
+    0
+}
+
+pub fn copy_file_w(
+    nt: win32_ntdll.NtdllState,
+    src_va: u64,
+    dst_va: u64,
+    fail_if_exists: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(src) = read_guest_wstr(src_va, ERROR_PATH_NOT_FOUND) else { return 0 }
+    let .Some(dst) = read_guest_wstr(dst_va, ERROR_PATH_NOT_FOUND) else { return 0 }
+    let src_host = match (try nt.vfs.resolve_case_insensitive(src)) {
+        .Ok(h) => h
+        .Err(e) => { fail_vfs(e); return 0 }
+    }
+    let dst_host = match (try nt.vfs.resolve_case_insensitive(dst)) {
+        .Ok(h) => h
+        .Err(e) => { fail_vfs(e); return 0 }
+    }
+    if fail_if_exists != 0u32 && (try std.sys.Fs.stat(dst_host)).is_ok() {
+        set_last_error_raw(ERROR_FILE_EXISTS)
+        return 0
+    }
+    match (try std.sys.Fs.copy_file(src_host, dst_host)) {
+        .Ok(_) => 1
+        .Err(e) => { set_last_error_raw(map_io_error(e)); 0 }
+    }
+}
+
+pub fn move_file_ex_w(
+    nt: win32_ntdll.NtdllState,
+    src_va: u64,
+    dst_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(src) = read_guest_wstr(src_va, ERROR_PATH_NOT_FOUND) else { return 0 }
+    let .Some(dst) = read_guest_wstr(dst_va, ERROR_PATH_NOT_FOUND) else { return 0 }
+    let src_host = match (try nt.vfs.resolve_case_insensitive(src)) {
+        .Ok(h) => h
+        .Err(e) => { fail_vfs(e); return 0 }
+    }
+    let dst_host = match (try nt.vfs.resolve_case_insensitive(dst)) {
+        .Ok(h) => h
+        .Err(e) => { fail_vfs(e); return 0 }
+    }
+    let replace = (flags & MOVEFILE_REPLACE_EXISTING) != 0u32
+    if !replace && (try std.sys.Fs.stat(dst_host)).is_ok() {
+        set_last_error_raw(ERROR_ALREADY_EXISTS)
+        return 0
+    }
+    match (try std.sys.Fs.rename(src_host, dst_host)) {
+        .Ok(_) => 1
+        .Err(e) => {
+            if (flags & MOVEFILE_COPY_ALLOWED) != 0u32 {
+                if (try std.sys.Fs.copy_file(src_host, dst_host)).is_ok() {
+                    let _ = (try std.sys.Fs.remove(src_host)).is_ok()
+                    return 1
+                }
+            }
+            set_last_error_raw(map_io_error(e))
+            0
+        }
+    }
+}
+
+pub fn set_file_attributes_w(
+    nt: win32_ntdll.NtdllState,
+    path_va: u64,
+    _attrs: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_wstr(path_va, ERROR_PATH_NOT_FOUND) else { return 0 }
+    let host = match (try nt.vfs.resolve_case_insensitive(path)) {
+        .Ok(h) => h
+        .Err(e) => { fail_vfs(e); return 0 }
+    }
+    match (try std.sys.Fs.stat(host)) {
+        .Ok(_) => 1
+        .Err(e) => { set_last_error_raw(map_io_error(e)); 0 }
+    }
+}
+
+pub fn set_file_time(
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if file_handle_is_dir(nt, h_file).is_none() {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    1
+}
+
+pub fn create_symbolic_link_w() -> u32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error_raw(ERROR_PRIVILEGE_NOT_HELD)
+    0
+}
+
+pub fn create_hard_link_w() -> u32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error_raw(ERROR_NOT_SUPPORTED)
+    0
+}
+
+pub fn get_system_directory_w(buf_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    write_sized_wstr(buf_va, cap, "C:\\Windows\\System32", false)
+}
+
+pub fn get_user_default_locale_name(buf_va: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let utf16 = win32_rt_base.utf8_to_utf16le_z("en-US")
+    let need = utf16.len() / 2
+    if cap <= 0 || buf_va == 0 || cap.cast_unsigned().to_u64() < need {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0
+    }
+    let _ = guest_write_bytes(buf_va, utf16.view_of())
+    need.to_i32()
+}
+
+pub fn get_computer_name_w(buf_va: u64, size_inout: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if size_inout == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let cap = (guest_read_u32(size_inout) ?? 0u32).to_u64()
+    let utf16 = win32_rt_base.utf8_to_utf16le_z("ASPF")
+    let units = (utf16.len() / 2) - 1
+    if buf_va == 0 || cap < units + 1 {
+        let _ = guest_write_u32(size_inout, (units + 1).to_u32())
+        set_last_error_raw(ERROR_BUFFER_OVERFLOW)
+        return 0
+    }
+    let _ = guest_write_bytes(buf_va, utf16.view_of())
+    let _ = guest_write_u32(size_inout, units.to_u32())
+    1
+}
+
+pub fn mul_div(num: i32, mul: i32, den: i32) -> i32 {
+    if den == 0 { return -1 }
+    let prod = num.to_i64() * mul.to_i64()
+    let d = den.to_i64()
+    let neg = (prod < 0i64) != (d < 0i64)
+    let ap = if prod < 0i64 { -prod } else { prod }
+    let ad = if d < 0i64 { -d } else { d }
+    let q = (ap + ad / 2i64) / ad
+    let signed = if neg { -q } else { q }
+    if signed < std.i32.MIN.to_i64() || signed > std.i32.MAX.to_i64() { -1 } else { signed.to_i32() }
+}
+
+pub fn get_long_path_name_w(
+    nt: win32_ntdll.NtdllState,
+    src_va: u64,
+    dst_va: u64,
+    cap: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(path) = read_guest_wstr(src_va, ERROR_PATH_NOT_FOUND) else { return 0 }
+    let norm = (try nt.vfs.normalize(path)).ok() ?? path
+    write_sized_wstr(dst_va, cap, norm, false)
+}
+
+pub fn get_final_path_name_by_handle_w(
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    dst_va: u64,
+    cap: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    match nt.handles.get(h_file) {
+        .Some(.File(f)) => write_sized_wstr(dst_va, cap, f.win_path, false)
+        _ => {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            0
+        }
+    }
+}
+
+pub fn ver_set_condition_mask(mask: u64, type_bit: u32, cond: u8) -> u64 {
+    let c = (cond & 0x7u8).to_u64()
+    let shift: u64 = match type_bit {
+        0x0000_0001u32 => 0u64  // VER_MINORVERSION
+        0x0000_0002u32 => 3u64  // VER_MAJORVERSION
+        0x0000_0004u32 => 6u64  // VER_BUILDNUMBER
+        0x0000_0008u32 => 9u64  // VER_PLATFORMID
+        0x0000_0010u32 => 12u64 // VER_SERVICEPACKMINOR
+        0x0000_0020u32 => 15u64 // VER_SERVICEPACKMAJOR
+        0x0000_0040u32 => 18u64 // VER_SUITENAME
+        0x0000_0080u32 => 21u64 // VER_PRODUCT_TYPE
+        _ => return mask
+    }
+    (mask & (std.u64.MAX ^ (0x7u64 << shift))) | (c << shift)
+}
+
+priv fn cmp_ver_cond(actual: u32, want: u32, cond: u64) -> bool {
+    match cond {
+        1u64 => actual == want // VER_EQUAL
+        2u64 => actual > want  // VER_GREATER
+        3u64 => actual >= want // VER_GREATER_EQUAL
+        4u64 => actual < want  // VER_LESS
+        5u64 => actual <= want // VER_LESS_EQUAL
+        _ => true
+    }
+}
+
+pub fn verify_version_info_w(
+    info_va: u64,
+    type_mask: u32,
+    cond_mask: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if info_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let maj = guest_read_u32(info_va + 4) ?? 0u32
+    let min = guest_read_u32(info_va + 8) ?? 0u32
+    let bld = guest_read_u32(info_va + 12) ?? 0u32
+    let plat = guest_read_u32(info_va + 16) ?? 0u32
+    // Report Windows 10.0.19045 (Win32 NT = 2).
+    if (type_mask & 0x2u32) != 0u32 && !cmp_ver_cond(10u32, maj, (cond_mask >> 3) & 7u64) {
+        set_last_error_raw(ERROR_OLD_WIN_VERSION)
+        return 0
+    }
+    if (type_mask & 0x1u32) != 0u32 && !cmp_ver_cond(0u32, min, cond_mask & 7u64) {
+        set_last_error_raw(ERROR_OLD_WIN_VERSION)
+        return 0
+    }
+    if (type_mask & 0x4u32) != 0u32 && !cmp_ver_cond(19045u32, bld, (cond_mask >> 6) & 7u64) {
+        set_last_error_raw(ERROR_OLD_WIN_VERSION)
+        return 0
+    }
+    if (type_mask & 0x8u32) != 0u32 && !cmp_ver_cond(2u32, plat, (cond_mask >> 9) & 7u64) {
+        set_last_error_raw(ERROR_OLD_WIN_VERSION)
+        return 0
+    }
+    1
+}
+
+pub fn set_error_mode(mut state: Kernel32State, mode: u32) -> u32 {
+    let prev = state.error_mode
+    state.error_mode = mode
+    prev
+}
+
+pub fn sleep_condition_variable_cs_unlocked(
+    cv_va: u64,
+    cs_va: u64,
+    timeout_ms: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if cv_va == 0 || cs_va == 0 || checked_add64(cv_va, 8).is_none() {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Ok(seq) = (try port_guest_mem.atomic_load_u64(cv_va, .Acquire)) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    leave_critical_section(cs_va)
+    let woke = false
+    if timeout_ms > 0u32 {
+        let has_dl = timeout_ms != INFINITE
+        let freq = port_guest_mem.cntfrq()
+        let start = port_guest_mem.cntvct_ordered()
+        let dl_ticks = if has_dl && freq != 0 {
+            start + (timeout_ms.to_u64() * freq + 999u64) / 1000u64
+        } else {
+            0u64
+        }
+        let spins: u32 = 0u32
+        loop {
+            let .Ok(cur) = (try port_guest_mem.atomic_load_u64(cv_va, .Acquire)) else { break }
+            if cur != seq { woke = true; break }
+            if has_dl && freq != 0 && port_guest_mem.cntvct_ordered() >= dl_ticks { break }
+            if spins < 32u32 {
+                port_guest_mem.fence(.Acquire)
+                spins += 1u32
+            } else {
+                let wf = std.sync.WaitFlag.new()
+                let _ = wf.wait_timeout(150_000u64)
+                wf.close()
+            }
+        }
+    }
+    enter_critical_section(cs_va)
+    if !woke {
+        set_last_error_raw(ERROR_TIMEOUT)
+        return 0
+    }
+    1
+}
+
+pub fn get_time_zone_information(out_va: u64, dynamic: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0xFFFF_FFFFu32
+    }
+    let size: u64 = if dynamic { 432 } else { 172 }
+    let _ = (try port_guest_mem.zero(out_va, size)).is_ok()
+    let utc = win32_rt_base.utf8_to_utf16le_z("UTC")
+    let _ = guest_write_bytes(out_va + 4, utc.view_of())
+    let _ = guest_write_bytes(out_va + 88, utc.view_of())
+    if dynamic {
+        let _ = guest_write_bytes(out_va + 172, utc.view_of())
+    }
+    0u32 // TIME_ZONE_ID_UNKNOWN
+}
+
+pub fn get_system_directory_a(buf_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    write_sized_cstr(buf_va, cap, "C:\\Windows\\System32", false)
+}
+
+pub fn get_geo_info_w(
+    geo_type: u32,
+    out_va: u64,
+    cch: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let text = match geo_type {
+        4u32 => "US" // GEO_ISO2
+        5u32 => "USA" // GEO_ISO3
+        8u32 => "United States" // GEO_FRIENDLYNAME
+        _ => "US"
+    }
+    let utf16 = win32_rt_base.utf8_to_utf16le_z(text)
+    let need = utf16.len() / 2
+    if cch == 0 { return need.to_i32() }
+    if out_va == 0 || cch < 0 || cch.cast_unsigned().to_u64() < need {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0
+    }
+    let _ = guest_write_bytes(out_va, utf16.view_of())
+    need.to_i32()
+}
+
+pub fn expand_environment_strings_a(
+    state: Kernel32State,
+    src_va: u64,
+    dst_va: u64,
+    cap: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(src) = read_guest_cstr(src_va, ERROR_INVALID_PARAMETER) else { return 0 }
+    let raw = std.bytes.of_str(src)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '%' {
+            let j = i + 1
+            while j < raw.len() && raw[j] != '%' { j += 1 }
+            if j < raw.len() && j > i + 1 {
+                if (try std.text.from_utf8_slice(raw[i + 1..j])) is .Ok(k) {
+                    if env_find_index(state, k) is .Some(idx) {
+                        out.push_str(state.env[idx].1)
+                        i = j + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1
+    }
+    let s = (try out.to_str()).ok() ?? src
+    let req = s.len() + 1
+    if cap.to_u64() < req { return req.to_u32() }
+    let written = write_sized_cstr(dst_va, cap, s, false)
+    if written > 0 { written + 1 } else { 1 }
+}
+
+// ---------------------------------------------------------------------------
+// PE32+ `.rsrc` directory lookup (`FindResource*`, `LoadResource`, `LockResource`, `SizeofResource`)
+// ---------------------------------------------------------------------------
+
+priv const ERROR_RESOURCE_DATA_NOT_FOUND: u32 = 1812u32
+priv const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814u32
+
+priv fn rsrc_dir_find_id(rsrc_va: u64, dir_off: u64, id: u32, any_first: bool) -> Option<(u32, bool)> needs { port_guest_mem.GuestMemSys } {
+    let dir_va = rsrc_va + dir_off
+    let n_named = (guest_read_u16(dir_va + 12) ?? 0u16).to_u64()
+    let n_id = (guest_read_u16(dir_va + 14) ?? 0u16).to_u64()
+    if any_first && (n_named + n_id) > 0 {
+        let off = guest_read_u32(dir_va + 16 + 4) ?? 0u32
+        return .Some((off & 0x7FFF_FFFFu32, (off & 0x8000_0000u32) != 0u32))
+    }
+    let start = dir_va + 16 + n_named * 8
+    for i in 0u64..std.num.min(n_id, 4096) {
+        let eid = guest_read_u32(start + i * 8) ?? 0u32
+        if eid == id {
+            let off = guest_read_u32(start + i * 8 + 4) ?? 0u32
+            return .Some((off & 0x7FFF_FFFFu32, (off & 0x8000_0000u32) != 0u32))
+        }
+    }
+    .None
+}
+
+priv fn rsrc_dir_find_name(rsrc_va: u64, dir_off: u64, want: str) -> Option<(u32, bool)> needs { port_guest_mem.GuestMemSys } {
+    let dir_va = rsrc_va + dir_off
+    let n_named = (guest_read_u16(dir_va + 12) ?? 0u16).to_u64()
+    let start = dir_va + 16
+    for i in 0u64..std.num.min(n_named, 4096) {
+        let name_field = guest_read_u32(start + i * 8) ?? 0u32
+        if (name_field & 0x8000_0000u32) == 0u32 { continue }
+        let s_va = rsrc_va + (name_field & 0x7FFF_FFFFu32).to_u64()
+        let slen = (guest_read_u16(s_va) ?? 0u16).to_u64()
+        if slen > 256 { continue }
+        let raw: Vec<u8> = Vec.with_capacity(slen * 2)
+        for j in 0u64..slen {
+            let w = guest_read_u16(s_va + 2 + j * 2) ?? 0u16
+            raw.push((w & 0xFFu16).to_u8())
+            raw.push((w >> 8).to_u8())
+        }
+        if (try win32_rt_base.utf16le_to_utf8(raw.view_of())) is .Ok(nm) {
+            if win32_rt_base.ascii_eq_ignore_case(nm, want) {
+                let off = guest_read_u32(start + i * 8 + 4) ?? 0u32
+                return .Some((off & 0x7FFF_FFFFu32, (off & 0x8000_0000u32) != 0u32))
+            }
+        }
+    }
+    .None
+}
+
+priv fn rsrc_dir_find_key(rsrc_va: u64, dir_off: u64, key_va: u64, wide: bool) -> Option<(u32, bool)> needs { port_guest_mem.GuestMemSys } {
+    if key_va < 0x10000u64 {
+        return rsrc_dir_find_id(rsrc_va, dir_off, key_va.to_u32(), false)
+    }
+    let want = if wide {
+        read_guest_wstr(key_va, ERROR_INVALID_PARAMETER)?
+    } else {
+        read_guest_cstr(key_va, ERROR_INVALID_PARAMETER)?
+    }
+    rsrc_dir_find_name(rsrc_va, dir_off, want)
+}
+
+pub fn find_resource_ex(
+    state: Kernel32State,
+    h_mod_in: u64,
+    lp_type: u64,
+    lp_name: u64,
+    w_lang: u16,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let base = if h_mod_in == 0u64 { state.config.image_base } else { h_mod_in & (std.u64.MAX ^ 3u64) }
+    if base == 0u64 || (guest_read_u16(base) ?? 0u16) != 0x5A4Du16 {
+        set_last_error_raw(ERROR_RESOURCE_DATA_NOT_FOUND)
+        return 0
+    }
+    let e_lfanew = (guest_read_u32(base + 0x3C) ?? 0u32).to_u64()
+    if e_lfanew == 0 || e_lfanew > 0x10000 || (guest_read_u32(base + e_lfanew) ?? 0u32) != 0x0000_4550u32 {
+        set_last_error_raw(ERROR_RESOURCE_DATA_NOT_FOUND)
+        return 0
+    }
+    let magic = guest_read_u16(base + e_lfanew + 24) ?? 0u16
+    if magic != 0x020Bu16 {
+        set_last_error_raw(ERROR_RESOURCE_DATA_NOT_FOUND)
+        return 0
+    }
+    // DataDirectory[2] (IMAGE_DIRECTORY_ENTRY_RESOURCE) at OptionalHeader + 112 + 16 = +128 -> PE + 152.
+    let rsrc_rva = (guest_read_u32(base + e_lfanew + 152) ?? 0u32).to_u64()
+    let rsrc_sz = (guest_read_u32(base + e_lfanew + 156) ?? 0u32).to_u64()
+    if rsrc_rva == 0 || rsrc_sz < 16 {
+        set_last_error_raw(ERROR_RESOURCE_DATA_NOT_FOUND)
+        return 0
+    }
+    let rsrc_va = base + rsrc_rva
+    let .Some((t_off, t_is_dir)) = rsrc_dir_find_key(rsrc_va, 0, lp_type, wide) else {
+        set_last_error_raw(ERROR_RESOURCE_NAME_NOT_FOUND)
+        return 0
+    }
+    if !t_is_dir { set_last_error_raw(ERROR_RESOURCE_NAME_NOT_FOUND); return 0 }
+    let .Some((n_off, n_is_dir)) = rsrc_dir_find_key(rsrc_va, t_off.to_u64(), lp_name, wide) else {
+        set_last_error_raw(ERROR_RESOURCE_NAME_NOT_FOUND)
+        return 0
+    }
+    if !n_is_dir { set_last_error_raw(ERROR_RESOURCE_NAME_NOT_FOUND); return 0 }
+    let lang_hit = if w_lang != 0u16 {
+        rsrc_dir_find_id(rsrc_va, n_off.to_u64(), w_lang.to_u32(), false)
+    } else {
+        rsrc_dir_find_id(rsrc_va, n_off.to_u64(), 0u32, true)
+    }
+    let .Some((d_off, d_is_dir)) = lang_hit else {
+        set_last_error_raw(ERROR_RESOURCE_NAME_NOT_FOUND)
+        return 0
+    }
+    if d_is_dir { set_last_error_raw(ERROR_RESOURCE_NAME_NOT_FOUND); return 0 }
+    rsrc_va + d_off.to_u64()
+}
+
+pub fn load_resource(
+    state: Kernel32State,
+    h_mod_in: u64,
+    h_res_info: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if h_res_info == 0 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let base = if h_mod_in == 0u64 { state.config.image_base } else { h_mod_in & (std.u64.MAX ^ 3u64) }
+    let data_rva = (guest_read_u32(h_res_info) ?? 0u32).to_u64()
+    if data_rva == 0 { return 0 }
+    base + data_rva
+}
+
+pub fn sizeof_resource(h_res_info: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h_res_info == 0 { return 0 }
+    guest_read_u32(h_res_info + 4) ?? 0u32
+}

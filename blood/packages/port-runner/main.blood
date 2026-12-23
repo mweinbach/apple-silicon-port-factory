@@ -1,31 +1,14 @@
 /// Executable entry point for the standalone native ARM64 Blood M1 `port-runner`.
 namespace port_runner
 
-priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
-    if text.is_empty() { return true }
-    let bytes: [u8] = text
-    try {
-        std.sys.Stdio.write_out(bytes)?
-        true
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .BrokenPipe {
-                true
-            } else {
-                std.sys.Stdio.eprintln("error: failed writing stdout ($kind)")
-                false
-            }
-        }
+priv layer StdioOutputSink: OutputSink needs { std.sys.Stdio } {
+    fn write_stdout(bytes: [u8]) {
+        if bytes.is_empty() { return }
+        let _ = (try std.sys.Stdio.write_out(bytes)).is_ok()
     }
-}
-
-priv fn write_stderr(text: str) needs { std.sys.Stdio } {
-    if text.is_empty() { return }
-    let bytes: [u8] = text
-    try {
-        std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)?
-    } catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln(text)
+    fn write_stderr(bytes: [u8]) {
+        if bytes.is_empty() { return }
+        let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)).is_ok()
     }
 }
 
@@ -47,16 +30,11 @@ pub fn main() -> u8 {
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
         RunnerSyms,
+        StdioOutputSink,
     } {
         let args = std.os.args()
         let env = RunnerEnv.from_host()
-        let out = run_args(args.view_of(), env)
-        let stdout_ok = write_stdout(out.stdout)
-        write_stderr(out.stderr)
-        if !stdout_ok && out.exit_code == EXIT_OK {
-            EXIT_ERROR
-        } else {
-            out.exit_code
-        }
+        let out = run_args_streaming(args.view_of(), env)
+        out.exit_code
     }
 }

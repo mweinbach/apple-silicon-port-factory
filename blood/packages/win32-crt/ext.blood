@@ -1,0 +1,1907 @@
+/// Clean-room MIT/Apache-2.0 extended UCRT / MSVCRT / VCRuntime140 routines:
+/// - `_get_stream_buffer_pointers` and sentinel stdio query/read/seek helpers
+/// - `_callnewh`, `_seh_filter_{dll,exe}`, `_invalid_parameter_noinfo{,_noreturn}`, `_control87`
+/// - Annex K safe string copy/cat (`strcpy_s`, `strcat_s`, `strncpy_s`, `strncat_s`,
+///   `wcscpy_s`, `wcsncpy_s`, `wcsncat_s`), scan/token (`strcspn`, `strspn`,
+///   `strpbrk`, `strtok`, `strtok_s`, `__strncnt`), duplication (`_strdup`, `_wcsdup`)
+/// - C-locale `ctype` / `wctype` predicates and `__pctype_func` / `localeconv` /
+///   `___lc_*_func` / `___mb_cur_max_func` / `btowc` / `wctob`
+/// - Floating-point parsing (`strtod`, `strtof`, `atof`, `wcstod`, `wcstof`),
+///   multibyte/wide conversion (`mbstowcs{,_s}`, `wcstombs{,_s}`), `rand`/`srand`
+/// - Extended IEEE-754 math (`copysign*`, `ldexp`, `frexp`, `modf*`, `fmod*`,
+///   `fmax*`, `fmin*`, `hypot*`, `acos*`, `asin*`, `atan*`, `cosf`, `sinf`,
+///   `tanf`, `cosh*`, `sinh*`, `tanh*`, `expf`, `exp2*`, `logf`, `log10f`,
+///   `log2*`, `powf`) and MSVC FP classification (`_dclass`, `_ldclass`,
+///   `_fdclass`, `_dsign`, `_fdsign`, `_dtest`, `_fpclass`)
+/// - Environment (`getenv`, `getenv_s`), command line (`_get_*_winmain_command_line`),
+///   `strerror{,_s}`, and C-locale calendar/time helpers (`_Getdays`, `_Getmonths`,
+///   `_Gettnames`, `_W_Get*`, `_Strftime`, `_Wcsftime`, `strftime`, `_difftime64`,
+///   `_mkgmtime64`, `_gmtime64{,_s}`, `_localtime64{,_s}`)
+namespace win32_crt
+
+// MSVC `STATUS_INVALID_CRUNTIME_PARAMETER`
+pub const STATUS_INVALID_CRUNTIME_PARAMETER_U32: u32 = 0xC000_0417u32
+
+// MSVC `<ctype.h>` bit masks
+priv const CT_UPPER: u16 = 0x0001u16
+priv const CT_LOWER: u16 = 0x0002u16
+priv const CT_DIGIT: u16 = 0x0004u16
+priv const CT_SPACE: u16 = 0x0008u16
+priv const CT_PUNCT: u16 = 0x0010u16
+priv const CT_CONTROL: u16 = 0x0020u16
+priv const CT_BLANK: u16 = 0x0040u16
+priv const CT_HEX: u16 = 0x0080u16
+priv const CT_ALPHA: u16 = 0x0100u16 | CT_UPPER | CT_LOWER
+
+// MSVC `<math.h>` classification codes (`_dclass`, `_ldclass`, `_fdclass`, `_dtest`)
+priv const FP_NORMAL_MSVC: i32 = -1
+priv const FP_SUBNORMAL_MSVC: i32 = -2
+priv const FP_ZERO_MSVC: i32 = 0
+priv const FP_INFINITE_MSVC: i32 = 1
+priv const FP_NAN_MSVC: i32 = 2
+
+// MSVC `<float.h>` `_fpclass` constants
+priv const FPCLASS_SNAN: i32 = 0x0001
+priv const FPCLASS_QNAN: i32 = 0x0002
+priv const FPCLASS_NINF: i32 = 0x0004
+priv const FPCLASS_NN: i32 = 0x0008
+priv const FPCLASS_ND: i32 = 0x0010
+priv const FPCLASS_NZ: i32 = 0x0020
+priv const FPCLASS_PZ: i32 = 0x0040
+priv const FPCLASS_PD: i32 = 0x0080
+priv const FPCLASS_PN: i32 = 0x0100
+priv const FPCLASS_PINF: i32 = 0x0200
+
+priv const WEOF_U16: u16 = 0xFFFFu16
+priv const C_DAYS_STR: str = ":Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday"
+priv const C_MONTHS_STR: str = ":Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August:Sep:September:Oct:October:Nov:November:Dec:December"
+
+// ---------------------------------------------------------------------------
+// Stdio buffer pointers & sentinel stream helpers
+// ---------------------------------------------------------------------------
+
+/// UCRT `_get_stream_buffer_pointers(stream, base, ptr, count)`.
+/// Writes the guest addresses of the stream's `_base`, `_ptr`, and `_cnt`
+/// slots inside its 48-byte `_iobuf` descriptor and returns `0` (`EINVAL` on null).
+pub fn crt_get_stream_buffer_pointers(
+    mut state: CrtState,
+    stream_va: u64,
+    base_out: u64,
+    ptr_out: u64,
+    count_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || stream_va == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    if resolve_stream_id(state, stream_va).is_none() {
+        let _ = crt_set_errno(mut state, EBADF)
+        return EBADF
+    }
+    if base_out != 0 {
+        let _ = guest_write_u64(base_out, stream_va + IOB_OFF_BASE)
+    }
+    if ptr_out != 0 {
+        let _ = guest_write_u64(ptr_out, stream_va + IOB_OFF_PTR)
+    }
+    if count_out != 0 {
+        let _ = guest_write_u64(count_out, stream_va + IOB_OFF_CNT)
+    }
+    0
+}
+
+pub fn crt_fileno(mut state: CrtState, stream_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match resolve_stream_id(state, stream_va) {
+        .Some(sid) => sid.cast_signed()
+        .None => {
+            let _ = crt_set_errno(mut state, EINVAL)
+            -1
+        }
+    }
+}
+
+pub fn crt_feof(mut state: CrtState, stream_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match resolve_stream_id(state, stream_va) {
+        .Some(STREAM_STDIN) => if state.stdin_eof { 1 } else { 0 }
+        .Some(_) => 0
+        .None => {
+            let _ = crt_set_errno(mut state, EINVAL)
+            0
+        }
+    }
+}
+
+pub fn crt_ferror(mut state: CrtState, stream_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match resolve_stream_id(state, stream_va) {
+        .Some(_) => 0
+        .None => {
+            let _ = crt_set_errno(mut state, EINVAL)
+            0
+        }
+    }
+}
+
+pub fn crt_clearerr(mut state: CrtState, stream_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if resolve_stream_id(state, stream_va) is .Some(STREAM_STDIN) {
+        state.stdin_eof = false
+        state.stdin_ungetc = -1
+    }
+}
+
+pub fn crt_setvbuf(
+    mut state: CrtState,
+    stream_va: u64,
+    _buf: u64,
+    mode: i32,
+    _size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_stream_id(state, stream_va).is_none() || (mode != 0 && mode != 4 && mode != 64) {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return -1
+    }
+    0
+}
+
+pub fn crt_fgetc(mut state: CrtState, stream_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match resolve_stream_id(state, stream_va) {
+        .Some(STREAM_STDIN) => {
+            if state.stdin_ungetc >= 0 {
+                let c = state.stdin_ungetc
+                state.stdin_ungetc = -1
+                state.stdin_eof = false
+                return c
+            }
+            state.stdin_eof = true
+            EOF
+        }
+        _ => {
+            let _ = crt_set_errno(mut state, EBADF)
+            EOF
+        }
+    }
+}
+
+pub fn crt_ungetc(mut state: CrtState, ch: i32, stream_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ch == EOF { return EOF }
+    match resolve_stream_id(state, stream_va) {
+        .Some(STREAM_STDIN) => {
+            let b = (ch.cast_unsigned() & 0xFFu32).cast_signed()
+            state.stdin_ungetc = b
+            state.stdin_eof = false
+            b
+        }
+        _ => {
+            let _ = crt_set_errno(mut state, EBADF)
+            EOF
+        }
+    }
+}
+
+pub fn crt_fread(
+    mut state: CrtState,
+    ptr: u64,
+    size: u64,
+    count: u64,
+    stream_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if size == 0 || count == 0 { return 0 }
+    if ptr == 0 || stream_va == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return 0
+    }
+    match resolve_stream_id(state, stream_va) {
+        .Some(STREAM_STDIN) => {
+            if state.stdin_ungetc >= 0 && size == 1 {
+                let _ = guest_write_u8(ptr, (state.stdin_ungetc.cast_unsigned() & 0xFFu32).to_u8())
+                state.stdin_ungetc = -1
+                return 1
+            }
+            state.stdin_eof = true
+            0
+        }
+        _ => {
+            let _ = crt_set_errno(mut state, EBADF)
+            0
+        }
+    }
+}
+
+pub fn crt_fseek64(
+    mut state: CrtState,
+    stream_va: u64,
+    _offset: i64,
+    origin: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_stream_id(state, stream_va).is_none() || origin < 0 || origin > 2 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return -1
+    }
+    // Sentinel console streams are non-seekable.
+    let _ = crt_set_errno(mut state, EINVAL)
+    -1
+}
+
+pub fn crt_ftell64(mut state: CrtState, stream_va: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    let _ = resolve_stream_id(state, stream_va)
+    let _ = crt_set_errno(mut state, EINVAL)
+    -1i64
+}
+
+pub fn crt_fgetpos(mut state: CrtState, stream_va: u64, pos_out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pos_out == 0 || resolve_stream_id(state, stream_va).is_none() {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return -1
+    }
+    let _ = guest_write_u64(pos_out, 0u64)
+    let _ = crt_set_errno(mut state, EINVAL)
+    -1
+}
+
+pub fn crt_fsetpos(mut state: CrtState, stream_va: u64, pos_in: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pos_in == 0 || resolve_stream_id(state, stream_va).is_none() {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return -1
+    }
+    let _ = crt_set_errno(mut state, EINVAL)
+    -1
+}
+
+pub fn crt_fclose(mut state: CrtState, stream_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, CrtStdio } {
+    match resolve_stream_id(state, stream_va) {
+        .Some(STREAM_STDIN) => 0
+        .Some(sid) => CrtStdio.flush(sid)
+        .None => {
+            let _ = crt_set_errno(mut state, EINVAL)
+            EOF
+        }
+    }
+}
+
+pub fn crt_fgetwc(mut state: CrtState, stream_va: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    match resolve_stream_id(state, stream_va) {
+        .Some(STREAM_STDIN) => {
+            if state.stdin_ungetc >= 0 {
+                let c = (state.stdin_ungetc.cast_unsigned() & 0xFFFFu32).to_u16()
+                state.stdin_ungetc = -1
+                state.stdin_eof = false
+                return c
+            }
+            state.stdin_eof = true
+            WEOF_U16
+        }
+        _ => {
+            let _ = crt_set_errno(mut state, EBADF)
+            WEOF_U16
+        }
+    }
+}
+
+pub fn crt_fputwc(
+    mut state: CrtState,
+    wc: u16,
+    stream_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, CrtStdio } {
+    match resolve_stream_id(state, stream_va) {
+        .Some(STREAM_STDOUT) | .Some(STREAM_STDERR) => {
+            let sid = if resolve_stream_id(state, stream_va) is .Some(STREAM_STDOUT) { STREAM_STDOUT } else { STREAM_STDERR }
+            if wc < 0x80u16 {
+                let b: [u8; 1] = [wc.to_u8()]
+                if CrtStdio.write(sid, b) == 1 { wc } else { WEOF_U16 }
+            } else {
+                let q: [u8; 1] = ['?']
+                if CrtStdio.write(sid, q) == 1 { wc } else { WEOF_U16 }
+            }
+        }
+        _ => {
+            let _ = crt_set_errno(mut state, EBADF)
+            WEOF_U16
+        }
+    }
+}
+
+pub fn crt_ungetwc(mut state: CrtState, wc: u16, stream_va: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    if wc == WEOF_U16 { return WEOF_U16 }
+    match resolve_stream_id(state, stream_va) {
+        .Some(STREAM_STDIN) => {
+            state.stdin_ungetc = wc.to_u32().cast_signed()
+            state.stdin_eof = false
+            wc
+        }
+        _ => {
+            let _ = crt_set_errno(mut state, EBADF)
+            WEOF_U16
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime hooks: `_callnewh`, `_seh_filter_*`, `_invalid_parameter_noinfo*`, `_control87`
+// ---------------------------------------------------------------------------
+
+pub fn crt_callnewh(
+    state: CrtState,
+    size: u64,
+) -> i32 needs { x86_eh.GuestDispatch } {
+    if state.destroyed || state.new_handler == 0 { return 0 }
+    match (try x86_eh.GuestDispatch.call_guest4(state.new_handler, size, 0, 0, 0)) {
+        .Ok(v) => if (v & 0xFFFF_FFFFu64) != 0 { 1 } else { 0 }
+        .Err(_) => 0
+    }
+}
+
+pub fn crt_invalid_parameter_noinfo(
+    state: CrtState,
+) needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let tid = current_tid_u64()
+    let handler = state.tls_invalid_param_handlers.get_cloned(tid) ?? state.invalid_param_handler
+    if handler != 0 {
+        let _ = (try x86_eh.GuestDispatch.call_guest4(handler, 0, 0, 0, 0)).is_ok()
+    }
+}
+
+pub fn crt_invalid_parameter_noinfo_noreturn(
+    mut state: CrtState,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    crt_invalid_parameter_noinfo(state)
+    state.exit_code = .Some(STATUS_INVALID_CRUNTIME_PARAMETER_U32)
+    .ExitProcess(STATUS_INVALID_CRUNTIME_PARAMETER_U32)
+}
+
+pub fn crt_control87(mut state: CrtState, new_val: u32, mask: u32) -> u32 {
+    if state.destroyed { return 0u32 }
+    let eff = mask & (CRT_MCW_EM | CRT_MCW_RC | CRT_MCW_DN)
+    if eff != 0u32 {
+        state.fp_control_word = (state.fp_control_word & (eff ^ std.u32.MAX)) | (new_val & eff)
+    }
+    state.fp_control_word
+}
+
+// ---------------------------------------------------------------------------
+// Safe string copy/cat, span/token, and duplication
+// ---------------------------------------------------------------------------
+
+pub fn crt_strcpy_s(
+    mut state: CrtState,
+    dst: u64,
+    dst_size: u64,
+    src: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0 || dst_size == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    if src == 0 {
+        let _ = guest_write_u8(dst, 0u8)
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let slen = crt_strnlen(src, dst_size)
+    if slen >= dst_size {
+        let _ = guest_write_u8(dst, 0u8)
+        let _ = crt_set_errno(mut state, ERANGE)
+        return ERANGE
+    }
+    let _ = crt_memmove(dst, src, slen)
+    let _ = guest_write_u8(dst + slen, 0u8)
+    0
+}
+
+pub fn crt_strcat_s(
+    mut state: CrtState,
+    dst: u64,
+    dst_size: u64,
+    src: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0 || dst_size == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    if src == 0 {
+        let _ = guest_write_u8(dst, 0u8)
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let dlen = crt_strnlen(dst, dst_size)
+    if dlen >= dst_size {
+        let _ = guest_write_u8(dst, 0u8)
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let rem = dst_size - dlen
+    let slen = crt_strnlen(src, rem)
+    if slen >= rem {
+        let _ = guest_write_u8(dst, 0u8)
+        let _ = crt_set_errno(mut state, ERANGE)
+        return ERANGE
+    }
+    let _ = crt_memmove(dst + dlen, src, slen)
+    let _ = guest_write_u8(dst + dlen + slen, 0u8)
+    0
+}
+
+pub fn crt_strncpy_s(
+    mut state: CrtState,
+    dst: u64,
+    dst_size: u64,
+    src: u64,
+    count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if count == 0 && dst == 0 && dst_size == 0 { return 0 }
+    if dst == 0 || dst_size == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    if count == 0 {
+        let _ = guest_write_u8(dst, 0u8)
+        return 0
+    }
+    if src == 0 {
+        let _ = guest_write_u8(dst, 0u8)
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let truncate = count == CRT_TRUNCATE
+    let limit = if truncate { dst_size } else { std.num.min(count, dst_size) }
+    let slen = crt_strnlen(src, limit)
+    if slen >= dst_size {
+        if truncate {
+            let copy_n = dst_size - 1
+            let _ = crt_memmove(dst, src, copy_n)
+            let _ = guest_write_u8(dst + copy_n, 0u8)
+            return STRUNCATE
+        }
+        let _ = guest_write_u8(dst, 0u8)
+        let _ = crt_set_errno(mut state, ERANGE)
+        return ERANGE
+    }
+    let _ = crt_memmove(dst, src, slen)
+    let _ = guest_write_u8(dst + slen, 0u8)
+    0
+}
+
+pub fn crt_strncat_s(
+    mut state: CrtState,
+    dst: u64,
+    dst_size: u64,
+    src: u64,
+    count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if count == 0 && dst == 0 && dst_size == 0 { return 0 }
+    if dst == 0 || dst_size == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let dlen = crt_strnlen(dst, dst_size)
+    if dlen >= dst_size {
+        let _ = guest_write_u8(dst, 0u8)
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    if count == 0 { return 0 }
+    if src == 0 {
+        let _ = guest_write_u8(dst, 0u8)
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let rem = dst_size - dlen
+    let truncate = count == CRT_TRUNCATE
+    let limit = if truncate { rem } else { std.num.min(count, rem) }
+    let slen = crt_strnlen(src, limit)
+    if slen >= rem {
+        if truncate {
+            let copy_n = rem - 1
+            let _ = crt_memmove(dst + dlen, src, copy_n)
+            let _ = guest_write_u8(dst + dlen + copy_n, 0u8)
+            return STRUNCATE
+        }
+        let _ = guest_write_u8(dst, 0u8)
+        let _ = crt_set_errno(mut state, ERANGE)
+        return ERANGE
+    }
+    let _ = crt_memmove(dst + dlen, src, slen)
+    let _ = guest_write_u8(dst + dlen + slen, 0u8)
+    0
+}
+
+pub fn crt_wcscpy_s(
+    mut state: CrtState,
+    dst: u64,
+    dst_units: u64,
+    src: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0 || dst_units == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    if src == 0 {
+        let _ = guest_write_u16(dst, 0u16)
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let slen = crt_wcsnlen(src, dst_units)
+    if slen >= dst_units {
+        let _ = guest_write_u16(dst, 0u16)
+        let _ = crt_set_errno(mut state, ERANGE)
+        return ERANGE
+    }
+    let _ = crt_memmove(dst, src, slen * 2)
+    let _ = guest_write_u16(dst + slen * 2, 0u16)
+    0
+}
+
+pub fn crt_wcsncpy_s(
+    mut state: CrtState,
+    dst: u64,
+    dst_units: u64,
+    src: u64,
+    count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if count == 0 && dst == 0 && dst_units == 0 { return 0 }
+    if dst == 0 || dst_units == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    if count == 0 {
+        let _ = guest_write_u16(dst, 0u16)
+        return 0
+    }
+    if src == 0 {
+        let _ = guest_write_u16(dst, 0u16)
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let truncate = count == CRT_TRUNCATE
+    let limit = if truncate { dst_units } else { std.num.min(count, dst_units) }
+    let slen = crt_wcsnlen(src, limit)
+    if slen >= dst_units {
+        if truncate {
+            let copy_n = dst_units - 1
+            let _ = crt_memmove(dst, src, copy_n * 2)
+            let _ = guest_write_u16(dst + copy_n * 2, 0u16)
+            return STRUNCATE
+        }
+        let _ = guest_write_u16(dst, 0u16)
+        let _ = crt_set_errno(mut state, ERANGE)
+        return ERANGE
+    }
+    let _ = crt_memmove(dst, src, slen * 2)
+    let _ = guest_write_u16(dst + slen * 2, 0u16)
+    0
+}
+
+pub fn crt_wcsncat_s(
+    mut state: CrtState,
+    dst: u64,
+    dst_units: u64,
+    src: u64,
+    count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if count == 0 && dst == 0 && dst_units == 0 { return 0 }
+    if dst == 0 || dst_units == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let dlen = crt_wcsnlen(dst, dst_units)
+    if dlen >= dst_units {
+        let _ = guest_write_u16(dst, 0u16)
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    if count == 0 { return 0 }
+    if src == 0 {
+        let _ = guest_write_u16(dst, 0u16)
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let rem = dst_units - dlen
+    let truncate = count == CRT_TRUNCATE
+    let limit = if truncate { rem } else { std.num.min(count, rem) }
+    let slen = crt_wcsnlen(src, limit)
+    if slen >= rem {
+        if truncate {
+            let copy_n = rem - 1
+            let _ = crt_memmove(dst + dlen * 2, src, copy_n * 2)
+            let _ = guest_write_u16(dst + (dlen + copy_n) * 2, 0u16)
+            return STRUNCATE
+        }
+        let _ = guest_write_u16(dst, 0u16)
+        let _ = crt_set_errno(mut state, ERANGE)
+        return ERANGE
+    }
+    let _ = crt_memmove(dst + dlen * 2, src, slen * 2)
+    let _ = guest_write_u16(dst + (dlen + slen) * 2, 0u16)
+    0
+}
+
+priv fn build_byte_set(va: u64) -> [u8; 256] needs { port_guest_mem.GuestMemSys } {
+    let set: [u8; 256] = [0u8; 256]
+    if va == 0 { return set }
+    let i: u64 = 0
+    while i < MAX_STR_SCAN {
+        let .Some(b) = guest_read_u8(va + i) else { break }
+        if b == 0u8 { break }
+        set[b.to_u64()] = 1u8
+        i += 1
+    }
+    set
+}
+
+pub fn crt_strcspn(s: u64, reject: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0 { return 0 }
+    let rej = build_byte_set(reject)
+    let i: u64 = 0
+    while i < MAX_STR_SCAN {
+        let .Some(b) = guest_read_u8(s + i) else { break }
+        if b == 0u8 || rej[b.to_u64()] != 0u8 { break }
+        i += 1
+    }
+    i
+}
+
+pub fn crt_strspn(s: u64, accept: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0 || accept == 0 { return 0 }
+    let acc = build_byte_set(accept)
+    let i: u64 = 0
+    while i < MAX_STR_SCAN {
+        let .Some(b) = guest_read_u8(s + i) else { break }
+        if b == 0u8 || acc[b.to_u64()] == 0u8 { break }
+        i += 1
+    }
+    i
+}
+
+pub fn crt_strpbrk(s: u64, accept: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0 || accept == 0 { return 0 }
+    let acc = build_byte_set(accept)
+    let i: u64 = 0
+    while i < MAX_STR_SCAN {
+        let .Some(b) = guest_read_u8(s + i) else { return 0 }
+        if b == 0u8 { return 0 }
+        if acc[b.to_u64()] != 0u8 { return s + i }
+        i += 1
+    }
+    0
+}
+
+pub fn crt_strtok_s(
+    mut state: CrtState,
+    str_va: u64,
+    delim_va: u64,
+    ctx_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if delim_va == 0 || ctx_va == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return 0
+    }
+    let cur = if str_va != 0 { str_va } else { guest_read_u64(ctx_va) ?? 0 }
+    if cur == 0 {
+        let _ = guest_write_u64(ctx_va, 0)
+        return 0
+    }
+    let del = build_byte_set(delim_va)
+    let p = cur
+    let scanned: u64 = 0
+    while scanned < MAX_STR_SCAN {
+        let .Some(b) = guest_read_u8(p) else {
+            let _ = guest_write_u64(ctx_va, 0)
+            return 0
+        }
+        if b == 0u8 {
+            let _ = guest_write_u64(ctx_va, 0)
+            return 0
+        }
+        if del[b.to_u64()] == 0u8 { break }
+        p += 1
+        scanned += 1
+    }
+    let tok = p
+    while scanned < MAX_STR_SCAN {
+        let .Some(b) = guest_read_u8(p) else {
+            let _ = guest_write_u64(ctx_va, 0)
+            return tok
+        }
+        if b == 0u8 {
+            let _ = guest_write_u64(ctx_va, 0)
+            return tok
+        }
+        if del[b.to_u64()] != 0u8 {
+            let _ = guest_write_u8(p, 0u8)
+            let _ = guest_write_u64(ctx_va, p + 1)
+            return tok
+        }
+        p += 1
+        scanned += 1
+    }
+    let _ = guest_write_u64(ctx_va, 0)
+    tok
+}
+
+pub fn crt_strtok(
+    mut state: CrtState,
+    str_va: u64,
+    delim_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || delim_va == 0 { return 0 }
+    let tid = current_tid_u64()
+    let slot_va = match state.strtok_slots.get_cloned(tid) {
+        .Some(va) => va
+        .None => {
+            let .Some(va) = arena_alloc(mut state, 8, 8) else { return 0 }
+            let _ = guest_write_u64(va, 0)
+            state.strtok_slots.insert(tid, va)
+            va
+        }
+    }
+    crt_strtok_s(mut state, str_va, delim_va, slot_va)
+}
+
+pub fn crt_strncnt(s: u64, count: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0 { return 0 }
+    crt_strnlen(s, count)
+}
+
+pub fn crt_strdup(
+    mut state: CrtState,
+    s: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    if s == 0 { return 0 }
+    let n = crt_strlen(s)
+    let .Some(need) = checked_add64(n, 1) else {
+        let _ = crt_set_errno(mut state, ENOMEM)
+        return 0
+    }
+    let p = crt_malloc(mut state, need)
+    if p == 0 { return 0 }
+    let _ = crt_memcpy(p, s, n)
+    let _ = guest_write_u8(p + n, 0u8)
+    p
+}
+
+pub fn crt_wcsdup(
+    mut state: CrtState,
+    s: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    if s == 0 { return 0 }
+    let n = crt_wcslen(s)
+    let .Some(units) = checked_add64(n, 1) else {
+        let _ = crt_set_errno(mut state, ENOMEM)
+        return 0
+    }
+    let .Some(bytes) = checked_mul64(units, 2) else {
+        let _ = crt_set_errno(mut state, ENOMEM)
+        return 0
+    }
+    let p = crt_malloc(mut state, bytes)
+    if p == 0 { return 0 }
+    let _ = crt_memcpy(p, s, n * 2)
+    let _ = guest_write_u16(p + n * 2, 0u16)
+    p
+}
+
+// ---------------------------------------------------------------------------
+// C-locale `ctype` / `wctype` and locale tables
+// ---------------------------------------------------------------------------
+
+priv fn ctype_mask_ascii(c: u32) -> u16 {
+    if c > 0x7Fu32 { return 0u16 }
+    if c >= 0x41u32 && c <= 0x46u32 { return CT_UPPER | CT_HEX | CT_ALPHA }
+    if c >= 0x47u32 && c <= 0x5Au32 { return CT_UPPER | CT_ALPHA }
+    if c >= 0x61u32 && c <= 0x66u32 { return CT_LOWER | CT_HEX | CT_ALPHA }
+    if c >= 0x67u32 && c <= 0x7Au32 { return CT_LOWER | CT_ALPHA }
+    if c >= 0x30u32 && c <= 0x39u32 { return CT_DIGIT | CT_HEX }
+    if c == 0x20u32 { return CT_SPACE | CT_BLANK }
+    if c == 0x09u32 { return CT_SPACE | CT_CONTROL | CT_BLANK }
+    if c >= 0x0Au32 && c <= 0x0Du32 { return CT_SPACE | CT_CONTROL }
+    if c < 0x20u32 || c == 0x7Fu32 { return CT_CONTROL }
+    CT_PUNCT
+}
+
+pub fn crt_ctype_test(ch: i32, mask: u16) -> i32 {
+    if ch < 0 || ch > 255 { return 0 }
+    (ctype_mask_ascii(ch.cast_unsigned()) & mask).to_u32().cast_signed()
+}
+
+pub fn crt_wctype_test(wc: u16, mask: u16) -> i32 {
+    (ctype_mask_ascii(wc.to_u32()) & mask).to_u32().cast_signed()
+}
+
+pub fn crt_tolower(ch: i32) -> i32 {
+    if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+}
+
+pub fn crt_toupper(ch: i32) -> i32 {
+    if ch >= 97 && ch <= 122 { ch - 32 } else { ch }
+}
+
+pub fn crt_towlower(wc: u16) -> u16 {
+    if wc >= 65u16 && wc <= 90u16 { wc + 32u16 } else { wc }
+}
+
+pub fn crt_towupper(wc: u16) -> u16 {
+    if wc >= 97u16 && wc <= 122u16 { wc - 32u16 } else { wc }
+}
+
+pub fn crt_pctype_func(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0 }
+    if state.pctype_va != 0 { return state.pctype_va }
+    // Allocate 257 entries with index -1 (`EOF`) leading for MSVC `__pctype_func`.
+    let .Some(base) = arena_alloc(mut state, 257 * 2, 16) else { return 0 }
+    let _ = guest_write_u16(base, 0u16)
+    for i in 0u32..256u32 {
+        let _ = guest_write_u16(base + (i.to_u64() + 1) * 2, ctype_mask_ascii(i))
+    }
+    state.pctype_va = base + 2
+    state.pctype_va
+}
+
+pub fn crt_lc_locale_name_func(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0 }
+    if state.locale_name_arr_va != 0 { return state.locale_name_arr_va }
+    let .Some(va) = arena_alloc(mut state, 6 * 8, 8) else { return 0 }
+    state.locale_name_arr_va = va
+    va
+}
+
+pub fn crt_localeconv(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0 }
+    if state.lconv_va != 0 { return state.lconv_va }
+    let .Some(dot_a) = arena_alloc_cstr(mut state, ".") else { return 0 }
+    let .Some(emp_a) = arena_alloc_cstr(mut state, "") else { return 0 }
+    let .Some(dot_w) = arena_alloc_wstr(mut state, ".") else { return 0 }
+    let .Some(emp_w) = arena_alloc_wstr(mut state, "") else { return 0 }
+    let .Some(va) = arena_alloc(mut state, 152, 8) else { return 0 }
+    let _ = guest_write_u64(va + 0, dot_a)
+    for i in 1u64..10u64 {
+        let _ = guest_write_u64(va + i * 8, emp_a)
+    }
+    for i in 0u64..8u64 {
+        let _ = guest_write_u8(va + 80 + i, 127u8)
+    }
+    let _ = guest_write_u64(va + 88, dot_w)
+    for i in 1u64..8u64 {
+        let _ = guest_write_u64(va + 88 + i * 8, emp_w)
+    }
+    state.lconv_va = va
+    va
+}
+
+pub fn crt_btowc(c: i32) -> u16 {
+    if c == EOF || c < 0 || c > 0x7F { WEOF_U16 } else { c.cast_unsigned().to_u16() }
+}
+
+pub fn crt_wctob(wc: u16) -> i32 {
+    if wc == WEOF_U16 || wc > 0x7Fu16 { EOF } else { wc.to_u32().cast_signed() }
+}
+
+// ---------------------------------------------------------------------------
+// Float parsing, `rand`/`srand`, multibyte/wide conversion
+// ---------------------------------------------------------------------------
+
+priv fn scan_float_token_len(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n && (bytes[i] == ' ' || (bytes[i] >= 9u8 && bytes[i] <= 13u8)) { i += 1 }
+    let start_num = i
+    if i < n && (bytes[i] == '+' || bytes[i] == '-') { i += 1 }
+    let saw_digit = false
+    while i < n && bytes[i] >= '0' && bytes[i] <= '9' { saw_digit = true; i += 1 }
+    if i < n && bytes[i] == '.' {
+        i += 1
+        while i < n && bytes[i] >= '0' && bytes[i] <= '9' { saw_digit = true; i += 1 }
+    }
+    if !saw_digit {
+        // Check `inf` / `infinity` / `nan`.
+        if n - start_num >= 3 {
+            let off = if bytes[start_num] == '+' || bytes[start_num] == '-' { start_num + 1 } else { start_num }
+            if n - off >= 3 {
+                let c0 = crt_tolower(bytes[off].to_i32())
+                let c1 = crt_tolower(bytes[off + 1].to_i32())
+                let c2 = crt_tolower(bytes[off + 2].to_i32())
+                if c0 == 105 && c1 == 110 && c2 == 102 {
+                    if n - off >= 8
+                        && crt_tolower(bytes[off + 3].to_i32()) == 105
+                        && crt_tolower(bytes[off + 4].to_i32()) == 110
+                        && crt_tolower(bytes[off + 5].to_i32()) == 105
+                        && crt_tolower(bytes[off + 6].to_i32()) == 116
+                        && crt_tolower(bytes[off + 7].to_i32()) == 121
+                    {
+                        return off + 8
+                    }
+                    return off + 3
+                }
+                if c0 == 110 && c1 == 97 && c2 == 110 {
+                    return off + 3
+                }
+            }
+        }
+        return 0
+    }
+    if i < n && (bytes[i] == 'e' || bytes[i] == 'E') {
+        let save = i
+        i += 1
+        if i < n && (bytes[i] == '+' || bytes[i] == '-') { i += 1 }
+        let exp_digits = false
+        while i < n && bytes[i] >= '0' && bytes[i] <= '9' { exp_digits = true; i += 1 }
+        if !exp_digits { i = save }
+    }
+    i
+}
+
+priv fn parse_f64_prefix(
+    mut state: CrtState,
+    bytes: [u8],
+) -> (f64, u64) needs { port_guest_mem.GuestMemSys } {
+    let tok_len = scan_float_token_len(bytes)
+    if tok_len == 0 { return (0.0, 0) }
+    let s = match (try std.text.from_utf8_slice(bytes[0..tok_len])) {
+        .Ok(t) => t
+        .Err(_) => return (0.0, 0)
+    }
+    let trimmed = s.trim()
+    let lower_bytes = std.bytes.of_str(trimmed)
+    let neg = !lower_bytes.is_empty() && lower_bytes[0] == '-'
+    let body = if !lower_bytes.is_empty() && (lower_bytes[0] == '+' || lower_bytes[0] == '-') {
+        lower_bytes.slice(1, lower_bytes.len())
+    } else {
+        lower_bytes
+    }
+    if body.len() >= 3 {
+        let b0 = crt_tolower(body[0].to_i32())
+        let b1 = crt_tolower(body[1].to_i32())
+        let b2 = crt_tolower(body[2].to_i32())
+        if b0 == 105 && b1 == 110 && b2 == 102 {
+            return (if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }, tok_len)
+        }
+        if b0 == 110 && b1 == 97 && b2 == 110 {
+            return (std.f64.NAN, tok_len)
+        }
+    }
+    match (try std.num.parse_f64(trimmed)) {
+        .Ok(v) => {
+            if std.f64.is_infinite(v) {
+                let _ = crt_set_errno(mut state, ERANGE)
+            }
+            (v, tok_len)
+        }
+        .Err(_) => (0.0, 0)
+    }
+}
+
+pub fn crt_strtod(
+    mut state: CrtState,
+    s_va: u64,
+    endptr_va: u64,
+) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0 {
+        if endptr_va != 0 { let _ = guest_write_u64(endptr_va, 0) }
+        return 0.0
+    }
+    let raw: Vec<u8> = []
+    let i: u64 = 0
+    while i < 1024 {
+        let .Some(b) = guest_read_u8(s_va + i) else { break }
+        if b == 0u8 { break }
+        raw.push(b)
+        i += 1
+    }
+    let (v, used) = parse_f64_prefix(mut state, raw.view_of())
+    if endptr_va != 0 {
+        let _ = guest_write_u64(endptr_va, s_va + used)
+    }
+    v
+}
+
+pub fn crt_strtof(
+    mut state: CrtState,
+    s_va: u64,
+    endptr_va: u64,
+) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let v = crt_strtod(mut state, s_va, endptr_va)
+    let f = v.to_f32()
+    if std.f64.is_finite(v) && std.f32.is_infinite(f) {
+        let _ = crt_set_errno(mut state, ERANGE)
+    }
+    f
+}
+
+pub fn crt_wcstod(
+    mut state: CrtState,
+    s_va: u64,
+    endptr_va: u64,
+) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0 {
+        if endptr_va != 0 { let _ = guest_write_u64(endptr_va, 0) }
+        return 0.0
+    }
+    let raw: Vec<u8> = []
+    let i: u64 = 0
+    while i < 1024 {
+        let .Some(w) = guest_read_u16(s_va + i * 2) else { break }
+        if w == 0u16 || w > 0x7Fu16 { break }
+        raw.push(w.to_u8())
+        i += 1
+    }
+    let (v, used) = parse_f64_prefix(mut state, raw.view_of())
+    if endptr_va != 0 {
+        let _ = guest_write_u64(endptr_va, s_va + used * 2)
+    }
+    v
+}
+
+pub fn crt_srand(mut state: CrtState, seed: u32) {
+    state.rand_seed = seed
+}
+
+@overflow(wrap)
+pub fn crt_rand(mut state: CrtState) -> i32 {
+    state.rand_seed = state.rand_seed * 214013u32 + 2531011u32
+    ((state.rand_seed >> 16) & 0x7FFFu32).cast_signed()
+}
+
+pub fn crt_mbstowcs(
+    mut state: CrtState,
+    dst: u64,
+    src: u64,
+    max_units: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if src == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return std.u64.MAX
+    }
+    let n = crt_strlen(src)
+    let raw: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        raw.push(guest_read_u8(src + i) ?? 0u8)
+    }
+    let s = match (try std.text.from_utf8(raw)) {
+        .Ok(t) => t
+        .Err(_) => {
+            let _ = crt_set_errno(mut state, EILSEQ)
+            return std.u64.MAX
+        }
+    }
+    let utf16 = win32_rt_base.utf8_to_utf16le_z(s)
+    let total_units = (utf16.len() / 2) - 1
+    if dst == 0 { return total_units }
+    let to_copy = std.num.min(total_units, max_units)
+    for i in 0u64..to_copy {
+        let lo = utf16[i * 2].to_u16()
+        let hi = utf16[i * 2 + 1].to_u16()
+        let _ = guest_write_u16(dst + i * 2, lo | (hi << 8))
+    }
+    if to_copy < max_units {
+        let _ = guest_write_u16(dst + to_copy * 2, 0u16)
+    }
+    to_copy
+}
+
+pub fn crt_mbstowcs_s(
+    mut state: CrtState,
+    ret_val_va: u64,
+    dst: u64,
+    dst_units: u64,
+    src: u64,
+    max_count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if ret_val_va != 0 { let _ = guest_write_u64(ret_val_va, 0) }
+    if (dst == 0 && dst_units != 0) || (dst != 0 && dst_units == 0) || src == 0 {
+        if dst != 0 && dst_units > 0 { let _ = guest_write_u16(dst, 0u16) }
+        let _ = crt_set_errno(mut state, EINVAL)
+        crt_invalid_parameter_noinfo(state)
+        return EINVAL
+    }
+    let n = crt_strlen(src)
+    let raw: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        raw.push(guest_read_u8(src + i) ?? 0u8)
+    }
+    let s = match (try std.text.from_utf8(raw)) {
+        .Ok(t) => t
+        .Err(_) => {
+            if dst != 0 && dst_units > 0 { let _ = guest_write_u16(dst, 0u16) }
+            let _ = crt_set_errno(mut state, EILSEQ)
+            return EILSEQ
+        }
+    }
+    let utf16 = win32_rt_base.utf8_to_utf16le_z(s)
+    let total_units = (utf16.len() / 2) - 1
+    if dst == 0 {
+        if ret_val_va != 0 { let _ = guest_write_u64(ret_val_va, total_units + 1) }
+        return 0
+    }
+    let truncate = max_count == CRT_TRUNCATE
+    let want = if truncate { total_units } else { std.num.min(total_units, max_count) }
+    if want + 1 > dst_units {
+        if truncate {
+            let copy_n = dst_units - 1
+            for i in 0u64..copy_n {
+                let lo = utf16[i * 2].to_u16()
+                let hi = utf16[i * 2 + 1].to_u16()
+                let _ = guest_write_u16(dst + i * 2, lo | (hi << 8))
+            }
+            let _ = guest_write_u16(dst + copy_n * 2, 0u16)
+            if ret_val_va != 0 { let _ = guest_write_u64(ret_val_va, dst_units) }
+            return STRUNCATE
+        }
+        let _ = guest_write_u16(dst, 0u16)
+        let _ = crt_set_errno(mut state, ERANGE)
+        crt_invalid_parameter_noinfo(state)
+        return ERANGE
+    }
+    for i in 0u64..want {
+        let lo = utf16[i * 2].to_u16()
+        let hi = utf16[i * 2 + 1].to_u16()
+        let _ = guest_write_u16(dst + i * 2, lo | (hi << 8))
+    }
+    let _ = guest_write_u16(dst + want * 2, 0u16)
+    if ret_val_va != 0 { let _ = guest_write_u64(ret_val_va, want + 1) }
+    0
+}
+
+pub fn crt_wcstombs(
+    mut state: CrtState,
+    dst: u64,
+    src: u64,
+    max_bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if src == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return std.u64.MAX
+    }
+    let s = match (try win32_rt_base.read_wstr_u16(src, 1_048_576)) {
+        .Ok(t) => t
+        .Err(_) => {
+            let _ = crt_set_errno(mut state, EILSEQ)
+            return std.u64.MAX
+        }
+    }
+    let raw = std.bytes.of_str(s)
+    if dst == 0 { return raw.len() }
+    let to_copy = std.num.min(raw.len(), max_bytes)
+    if to_copy > 0 {
+        let _ = guest_write_bytes(dst, raw[0..to_copy])
+    }
+    if to_copy < max_bytes {
+        let _ = guest_write_u8(dst + to_copy, 0u8)
+    }
+    to_copy
+}
+
+pub fn crt_wcstombs_s(
+    mut state: CrtState,
+    ret_val_va: u64,
+    dst: u64,
+    dst_bytes: u64,
+    src: u64,
+    max_count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if ret_val_va != 0 { let _ = guest_write_u64(ret_val_va, 0) }
+    if (dst == 0 && dst_bytes != 0) || (dst != 0 && dst_bytes == 0) || src == 0 {
+        if dst != 0 && dst_bytes > 0 { let _ = guest_write_u8(dst, 0u8) }
+        let _ = crt_set_errno(mut state, EINVAL)
+        crt_invalid_parameter_noinfo(state)
+        return EINVAL
+    }
+    let s = match (try win32_rt_base.read_wstr_u16(src, 1_048_576)) {
+        .Ok(t) => t
+        .Err(_) => {
+            if dst != 0 && dst_bytes > 0 { let _ = guest_write_u8(dst, 0u8) }
+            let _ = crt_set_errno(mut state, EILSEQ)
+            return EILSEQ
+        }
+    }
+    let raw = std.bytes.of_str(s)
+    if dst == 0 {
+        if ret_val_va != 0 { let _ = guest_write_u64(ret_val_va, raw.len() + 1) }
+        return 0
+    }
+    let truncate = max_count == CRT_TRUNCATE
+    let want = if truncate { raw.len() } else { std.num.min(raw.len(), max_count) }
+    if want + 1 > dst_bytes {
+        if truncate {
+            let copy_n = dst_bytes - 1
+            if copy_n > 0 { let _ = guest_write_bytes(dst, raw[0..copy_n]) }
+            let _ = guest_write_u8(dst + copy_n, 0u8)
+            if ret_val_va != 0 { let _ = guest_write_u64(ret_val_va, dst_bytes) }
+            return STRUNCATE
+        }
+        let _ = guest_write_u8(dst, 0u8)
+        let _ = crt_set_errno(mut state, ERANGE)
+        crt_invalid_parameter_noinfo(state)
+        return ERANGE
+    }
+    if want > 0 { let _ = guest_write_bytes(dst, raw[0..want]) }
+    let _ = guest_write_u8(dst + want, 0u8)
+    if ret_val_va != 0 { let _ = guest_write_u64(ret_val_va, want + 1) }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Extended IEEE-754 math & MSVC FP classification
+// ---------------------------------------------------------------------------
+
+pub fn crt_dclass(x: f64) -> i32 {
+    let bits = x.to_bits()
+    let exp = (bits >> 52) & 0x7FFu64
+    let frac = bits & 0x000F_FFFF_FFFF_FFFFu64
+    if exp == 0u64 {
+        return if frac == 0u64 { FP_ZERO_MSVC } else { FP_SUBNORMAL_MSVC }
+    }
+    if exp == 0x7FFu64 {
+        return if frac == 0u64 { FP_INFINITE_MSVC } else { FP_NAN_MSVC }
+    }
+    FP_NORMAL_MSVC
+}
+
+pub fn crt_fdclass(x: f32) -> i32 {
+    let bits = x.to_bits()
+    let exp = (bits >> 23) & 0xFFu32
+    let frac = bits & 0x007F_FFFFu32
+    if exp == 0u32 {
+        return if frac == 0u32 { FP_ZERO_MSVC } else { FP_SUBNORMAL_MSVC }
+    }
+    if exp == 0xFFu32 {
+        return if frac == 0u32 { FP_INFINITE_MSVC } else { FP_NAN_MSVC }
+    }
+    FP_NORMAL_MSVC
+}
+
+pub fn crt_dsign(x: f64) -> i32 {
+    if (x.to_bits() & 0x8000_0000_0000_0000u64) != 0u64 { 0x8000 } else { 0 }
+}
+
+pub fn crt_fdsign(x: f32) -> i32 {
+    if (x.to_bits() & 0x8000_0000u32) != 0u32 { 0x8000 } else { 0 }
+}
+
+pub fn crt_dtest(ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bits) = guest_read_u64(ptr) else { return FP_NAN_MSVC }
+    crt_dclass(std.f64.from_bits(bits))
+}
+
+pub fn crt_fpclass(x: f64) -> i32 {
+    let bits = x.to_bits()
+    let neg = (bits & 0x8000_0000_0000_0000u64) != 0u64
+    let exp = (bits >> 52) & 0x7FFu64
+    let frac = bits & 0x000F_FFFF_FFFF_FFFFu64
+    if exp == 0x7FFu64 {
+        if frac == 0u64 { return if neg { FPCLASS_NINF } else { FPCLASS_PINF } }
+        return if (frac & 0x0008_0000_0000_0000u64) != 0u64 { FPCLASS_QNAN } else { FPCLASS_SNAN }
+    }
+    if exp == 0u64 {
+        if frac == 0u64 { return if neg { FPCLASS_NZ } else { FPCLASS_PZ } }
+        return if neg { FPCLASS_ND } else { FPCLASS_PD }
+    }
+    if neg { FPCLASS_NN } else { FPCLASS_PN }
+}
+
+pub fn crt_frexp(x: f64, exp_out: u64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    let bits = x.to_bits()
+    let sign = bits & 0x8000_0000_0000_0000u64
+    let exp = (bits >> 52) & 0x7FFu64
+    let frac = bits & 0x000F_FFFF_FFFF_FFFFu64
+    if exp == 0u64 && frac == 0u64 {
+        if exp_out != 0 { let _ = guest_write_u32(exp_out, 0u32) }
+        return x
+    }
+    if exp == 0x7FFu64 {
+        if exp_out != 0 { let _ = guest_write_u32(exp_out, 0u32) }
+        return x
+    }
+    let e: i32 = 0
+    let norm_bits = bits
+    if exp == 0u64 {
+        let scaled = x * std.f64.from_bits(0x4350_0000_0000_0000u64) // 2^54
+        norm_bits = scaled.to_bits()
+        e = ((norm_bits >> 52) & 0x7FFu64).to_i32() - 1022 - 54
+    } else {
+        e = exp.to_i32() - 1022
+    }
+    if exp_out != 0 { let _ = guest_write_u32(exp_out, e.cast_unsigned()) }
+    std.f64.from_bits(sign | (0x3FEu64 << 52) | (norm_bits & 0x000F_FFFF_FFFF_FFFFu64))
+}
+
+pub fn crt_ldexp(mut state: CrtState, x: f64, exp_in: i32) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if !std.f64.is_finite(x) || x == 0.0 || exp_in == 0 { return x }
+    let cur = x
+    let rem = exp_in
+    while rem > 1023 {
+        cur = cur * std.f64.from_bits(0x7FE0_0000_0000_0000u64) // 2^1023
+        rem -= 1023
+        if std.f64.is_infinite(cur) {
+            let _ = crt_set_errno(mut state, ERANGE)
+            return cur
+        }
+    }
+    while rem < -1022 {
+        cur = cur * std.f64.from_bits(0x0010_0000_0000_0000u64) // 2^-1022
+        rem += 1022
+        if cur == 0.0 {
+            let _ = crt_set_errno(mut state, ERANGE)
+            return cur
+        }
+    }
+    let scale = std.f64.from_bits(((rem + 1023).cast_unsigned().to_u64()) << 52)
+    let out = cur * scale
+    if std.f64.is_infinite(out) || out == 0.0 {
+        let _ = crt_set_errno(mut state, ERANGE)
+    }
+    out
+}
+
+pub fn crt_fmod(mut state: CrtState, x: f64, y: f64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if std.f64.is_nan(x) || std.f64.is_nan(y) { return std.f64.NAN }
+    if std.f64.is_infinite(x) || y == 0.0 {
+        let _ = crt_set_errno(mut state, EDOM)
+        return std.f64.NAN
+    }
+    if std.f64.is_infinite(y) { return x }
+    x % y
+}
+
+pub fn crt_fmodf(mut state: CrtState, x: f32, y: f32) -> f32 needs { port_guest_mem.GuestMemSys } {
+    if std.f32.is_nan(x) || std.f32.is_nan(y) { return std.f32.NAN }
+    if std.f32.is_infinite(x) || y == 0.0f32 {
+        let _ = crt_set_errno(mut state, EDOM)
+        return std.f32.NAN
+    }
+    if std.f32.is_infinite(y) { return x }
+    x % y
+}
+
+pub fn crt_modf(x: f64, iptr: u64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if std.f64.is_nan(x) {
+        if iptr != 0 { let _ = guest_write_u64(iptr, x.to_bits()) }
+        return x
+    }
+    if std.f64.is_infinite(x) {
+        if iptr != 0 { let _ = guest_write_u64(iptr, x.to_bits()) }
+        return std.f64.copysign(0.0, x)
+    }
+    let ip = std.f64.trunc(x)
+    if iptr != 0 { let _ = guest_write_u64(iptr, ip.to_bits()) }
+    std.f64.copysign(x - ip, x)
+}
+
+pub fn crt_modff(x: f32, iptr: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    if std.f32.is_nan(x) {
+        if iptr != 0 { let _ = guest_write_u32(iptr, x.to_bits()) }
+        return x
+    }
+    if std.f32.is_infinite(x) {
+        if iptr != 0 { let _ = guest_write_u32(iptr, x.to_bits()) }
+        return std.f32.copysign(0.0f32, x)
+    }
+    let ip = std.f32.trunc(x)
+    if iptr != 0 { let _ = guest_write_u32(iptr, ip.to_bits()) }
+    std.f32.copysign(x - ip, x)
+}
+
+// ---------------------------------------------------------------------------
+// Environment, command line, `strerror`, and time helpers
+// ---------------------------------------------------------------------------
+
+pub fn crt_get_narrow_winmain_command_line(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0 }
+    if state.winmain_cmd_a_va != 0 { return state.winmain_cmd_a_va }
+    let s = std.text.join(state.raw_args, " ")
+    let .Some(va) = arena_alloc_cstr(mut state, s) else { return 0 }
+    state.winmain_cmd_a_va = va
+    va
+}
+
+pub fn crt_get_wide_winmain_command_line(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0 }
+    if state.winmain_cmd_w_va != 0 { return state.winmain_cmd_w_va }
+    let s = std.text.join(state.raw_args, " ")
+    let .Some(va) = arena_alloc_wstr(mut state, s) else { return 0 }
+    state.winmain_cmd_w_va = va
+    va
+}
+
+priv fn errno_message(err: i32) -> str {
+    match err {
+        0 => "No error"
+        EPERM => "Operation not permitted"
+        ENOENT => "No such file or directory"
+        ESRCH => "No such process"
+        EINTR => "Interrupted function call"
+        EIO => "Input/output error"
+        EBADF => "Bad file descriptor"
+        EAGAIN => "Resource temporarily unavailable"
+        ENOMEM => "Not enough space"
+        EACCES => "Permission denied"
+        EFAULT => "Bad address"
+        EEXIST => "File exists"
+        EINVAL => "Invalid argument"
+        EDOM => "Domain error"
+        ERANGE => "Result too large"
+        ENOSYS => "Function not implemented"
+        EILSEQ => "Illegal byte sequence"
+        _ => "Unknown error"
+    }
+}
+
+pub fn crt_strerror(mut state: CrtState, err: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0 }
+    let .Some(va) = arena_alloc_cstr(mut state, errno_message(err)) else { return 0 }
+    va
+}
+
+pub fn crt_strerror_s(
+    mut state: CrtState,
+    buf: u64,
+    buf_size: u64,
+    err: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if buf == 0 || buf_size == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let raw = std.bytes.of_str(errno_message(err))
+    let copy_n = std.num.min(raw.len(), buf_size - 1)
+    if copy_n > 0 { let _ = guest_write_bytes(buf, raw[0..copy_n]) }
+    let _ = guest_write_u8(buf + copy_n, 0u8)
+    0
+}
+
+priv fn lookup_env_value(state: CrtState, name: str) -> Option<str> {
+    let nlen = name.len()
+    for i in 0u64..state.raw_env.len() {
+        let entry = state.raw_env[i].clone()
+        let eb = std.bytes.of_str(entry)
+        if eb.len() > nlen && eb[nlen] == '=' {
+            let prefix = match (try std.text.from_utf8_slice(eb[0..nlen])) {
+                .Ok(t) => t
+                .Err(_) => continue
+            }
+            if win32_rt_base.ascii_eq_ignore_case(prefix, name) {
+                if (try std.text.from_utf8_slice(eb[nlen + 1..eb.len()])) is .Ok(val) {
+                    return .Some(val)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn crt_getenv(mut state: CrtState, name_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || name_va == 0 { return 0 }
+    let .Ok(name) = (try win32_rt_base.read_cstr_u8(name_va, 32_768)) else { return 0 }
+    if state.getenv_cache.get_cloned(name) is .Some(cached) { return cached }
+    let .Some(val) = lookup_env_value(state, name) else { return 0 }
+    let .Some(va) = arena_alloc_cstr(mut state, val) else { return 0 }
+    state.getenv_cache.insert(name, va)
+    va
+}
+
+pub fn crt_getenv_s(
+    mut state: CrtState,
+    req_out: u64,
+    buf: u64,
+    buf_size: u64,
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if req_out == 0 || (buf == 0 && buf_size != 0) || (buf != 0 && buf_size == 0) || name_va == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let .Ok(name) = (try win32_rt_base.read_cstr_u8(name_va, 32_768)) else {
+        let _ = guest_write_u64(req_out, 0)
+        return EINVAL
+    }
+    let .Some(val) = lookup_env_value(state, name) else {
+        let _ = guest_write_u64(req_out, 0)
+        if buf != 0 { let _ = guest_write_u8(buf, 0u8) }
+        return 0
+    }
+    let raw = std.bytes.of_str(val)
+    let need = raw.len() + 1
+    let _ = guest_write_u64(req_out, need)
+    if buf == 0 { return 0 }
+    if buf_size < need {
+        let _ = guest_write_u8(buf, 0u8)
+        let _ = crt_set_errno(mut state, ERANGE)
+        return ERANGE
+    }
+    if !raw.is_empty() { let _ = guest_write_bytes(buf, raw.view_of()) }
+    let _ = guest_write_u8(buf + raw.len(), 0u8)
+    0
+}
+
+priv fn malloc_cstr(
+    mut state: CrtState,
+    s: str,
+) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    let raw = std.bytes.of_str(s)
+    let p = crt_malloc(mut state, raw.len() + 1)
+    if p == 0 { return 0 }
+    if !raw.is_empty() { let _ = guest_write_bytes(p, raw.view_of()) }
+    let _ = guest_write_u8(p + raw.len(), 0u8)
+    p
+}
+
+priv fn malloc_wstr(
+    mut state: CrtState,
+    s: str,
+) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let p = crt_malloc(mut state, raw.len())
+    if p == 0 { return 0 }
+    let _ = guest_write_bytes(p, raw.view_of())
+    p
+}
+
+pub fn crt_getdays(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    malloc_cstr(mut state, C_DAYS_STR)
+}
+
+pub fn crt_getmonths(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    malloc_cstr(mut state, C_MONTHS_STR)
+}
+
+pub fn crt_gettnames(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    crt_calloc(mut state, 1, 256)
+}
+
+pub fn crt_w_getdays(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    malloc_wstr(mut state, C_DAYS_STR)
+}
+
+pub fn crt_w_getmonths(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    malloc_wstr(mut state, C_MONTHS_STR)
+}
+
+pub fn crt_w_gettnames(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    crt_calloc(mut state, 1, 256)
+}
+
+// Civil-from-days / days-from-civil (Howard Hinnant's public-domain algorithm).
+priv fn civil_from_days(z_in: i64) -> (i64, u32, u32) {
+    let z = z_in + 719468i64
+    let era = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe = (z - era * 146097i64).cast_unsigned()
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y = yoe.cast_signed() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year = y + (if m <= 2u64 { 1i64 } else { 0i64 })
+    (year, m.to_u32(), d.to_u32())
+}
+
+priv fn days_from_civil(y_in: i64, m_in: i64, d_in: i64) -> i64 {
+    let y = y_in - (if m_in <= 2i64 { 1i64 } else { 0i64 })
+    let era = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe = y - era * 400i64
+    let mp = m_in + (if m_in > 2i64 { -3i64 } else { 9i64 })
+    let doy = (153i64 * mp + 2i64) / 5i64 + d_in - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+pub fn crt_gmtime64_s(
+    mut state: CrtState,
+    tm_out: u64,
+    time_in: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if tm_out == 0 || time_in == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let t = (guest_read_u64(time_in) ?? 0u64).cast_signed()
+    if t < 0i64 || t > 32536771199i64 {
+        for i in 0u64..9u64 { let _ = guest_write_u32(tm_out + i * 4, 0xFFFF_FFFFu32) }
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let days = t / 86400i64
+    let rem = (t % 86400i64).to_u32()
+    let hour = rem / 3600u32
+    let min = (rem % 3600u32) / 60u32
+    let sec = rem % 60u32
+    let (year, mon, mday) = civil_from_days(days)
+    let wday = ((days + 4i64) % 7i64).to_u32()
+    let yday = (days - days_from_civil(year, 1i64, 1i64)).to_u32()
+    let _ = guest_write_u32(tm_out + 0, sec)
+    let _ = guest_write_u32(tm_out + 4, min)
+    let _ = guest_write_u32(tm_out + 8, hour)
+    let _ = guest_write_u32(tm_out + 12, mday)
+    let _ = guest_write_u32(tm_out + 16, mon - 1u32)
+    let _ = guest_write_u32(tm_out + 20, (year - 1900i64).to_i32().cast_unsigned())
+    let _ = guest_write_u32(tm_out + 24, wday)
+    let _ = guest_write_u32(tm_out + 28, yday)
+    let _ = guest_write_u32(tm_out + 32, 0u32)
+    0
+}
+
+pub fn crt_gmtime64(
+    mut state: CrtState,
+    time_in: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0 }
+    if state.tm_buf_va == 0 {
+        let .Some(va) = arena_alloc(mut state, 36, 8) else { return 0 }
+        state.tm_buf_va = va
+    }
+    if crt_gmtime64_s(mut state, state.tm_buf_va, time_in) != 0 { return 0 }
+    state.tm_buf_va
+}
+
+pub fn crt_mkgmtime64(tm_va: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if tm_va == 0 { return -1i64 }
+    let sec = (guest_read_u32(tm_va + 0) ?? 0u32).cast_signed().to_i64()
+    let min = (guest_read_u32(tm_va + 4) ?? 0u32).cast_signed().to_i64()
+    let hour = (guest_read_u32(tm_va + 8) ?? 0u32).cast_signed().to_i64()
+    let mday = (guest_read_u32(tm_va + 12) ?? 1u32).cast_signed().to_i64()
+    let mon = (guest_read_u32(tm_va + 16) ?? 0u32).cast_signed().to_i64() + 1i64
+    let year = (guest_read_u32(tm_va + 20) ?? 0u32).cast_signed().to_i64() + 1900i64
+    let adj_y = year + (mon - 1i64) / 12i64
+    let adj_m = ((mon - 1i64) % 12i64 + 12i64) % 12i64 + 1i64
+    let days = days_from_civil(adj_y, adj_m, mday)
+    days * 86400i64 + hour * 3600i64 + min * 60i64 + sec
+}
+
+priv fn push_pad2(mut out: std.bytes.Bytes, v: u32) {
+    let c = v % 100u32
+    out.push_byte((48u32 + c / 10u32).to_u8())
+    out.push_byte((48u32 + c % 10u32).to_u8())
+}
+
+priv fn push_pad4(mut out: std.bytes.Bytes, v: u32) {
+    let c = v % 10000u32
+    out.push_byte((48u32 + c / 1000u32).to_u8())
+    out.push_byte((48u32 + (c / 100u32) % 10u32).to_u8())
+    out.push_byte((48u32 + (c / 10u32) % 10u32).to_u8())
+    out.push_byte((48u32 + c % 10u32).to_u8())
+}
+
+priv fn format_strftime_bytes(
+    fmt: [u8],
+    tm_va: u64,
+) -> std.bytes.Bytes needs { port_guest_mem.GuestMemSys } {
+    let sec = guest_read_u32(tm_va + 0) ?? 0u32
+    let min = guest_read_u32(tm_va + 4) ?? 0u32
+    let hour = guest_read_u32(tm_va + 8) ?? 0u32
+    let mday = guest_read_u32(tm_va + 12) ?? 1u32
+    let mon = guest_read_u32(tm_va + 16) ?? 0u32
+    let year = (guest_read_u32(tm_va + 20) ?? 0u32) + 1900u32
+    let wday = guest_read_u32(tm_va + 24) ?? 0u32
+    let yday = guest_read_u32(tm_va + 28) ?? 0u32
+    let wdays: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let wdays_full: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    let mons: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let mons_full: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < fmt.len() {
+        if fmt[i] == '%' && i + 1 < fmt.len() {
+            i += 1
+            if fmt[i] == '#' && i + 1 < fmt.len() { i += 1 }
+            let spec = fmt[i]
+            match spec {
+                '%' => out.push_byte('%')
+                'Y' => push_pad4(mut out, year)
+                'y' => push_pad2(mut out, year)
+                'm' => push_pad2(mut out, mon + 1u32)
+                'd' | 'e' => push_pad2(mut out, mday)
+                'H' => push_pad2(mut out, hour)
+                'I' => {
+                    let h12 = hour % 12u32
+                    push_pad2(mut out, if h12 == 0u32 { 12u32 } else { h12 })
+                }
+                'M' => push_pad2(mut out, min)
+                'S' => push_pad2(mut out, sec)
+                'p' => out.push_str(if hour < 12u32 { "AM" } else { "PM" })
+                'a' => out.push_str(wdays[(wday % 7u32).to_u64()])
+                'A' => out.push_str(wdays_full[(wday % 7u32).to_u64()])
+                'b' | 'h' => out.push_str(mons[(mon % 12u32).to_u64()])
+                'B' => out.push_str(mons_full[(mon % 12u32).to_u64()])
+                'F' => {
+                    push_pad4(mut out, year)
+                    out.push_byte('-')
+                    push_pad2(mut out, mon + 1u32)
+                    out.push_byte('-')
+                    push_pad2(mut out, mday)
+                }
+                'T' | 'X' => {
+                    push_pad2(mut out, hour)
+                    out.push_byte(':')
+                    push_pad2(mut out, min)
+                    out.push_byte(':')
+                    push_pad2(mut out, sec)
+                }
+                'R' => {
+                    push_pad2(mut out, hour)
+                    out.push_byte(':')
+                    push_pad2(mut out, min)
+                }
+                'x' | 'D' => {
+                    push_pad2(mut out, mon + 1u32)
+                    out.push_byte('/')
+                    push_pad2(mut out, mday)
+                    out.push_byte('/')
+                    push_pad2(mut out, year)
+                }
+                'Z' => out.push_str("UTC")
+                'z' => out.push_str("+0000")
+                'n' => out.push_byte('\n')
+                't' => out.push_byte('\t')
+                'j' => {
+                    let j = (yday + 1u32) % 1000u32
+                    out.push_byte((48u32 + j / 100u32).to_u8())
+                    push_pad2(mut out, j)
+                }
+                _ => {
+                    out.push_byte('%')
+                    out.push_byte(spec)
+                }
+            }
+        } else {
+            out.push_byte(fmt[i])
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn crt_strftime(
+    buf: u64,
+    max_size: u64,
+    fmt_va: u64,
+    tm_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if buf == 0 || max_size == 0 || fmt_va == 0 || tm_va == 0 { return 0 }
+    let flen = crt_strnlen(fmt_va, 4096)
+    let fmt: Vec<u8> = Vec.with_capacity(flen)
+    for i in 0u64..flen { fmt.push(guest_read_u8(fmt_va + i) ?? 0u8) }
+    let out = format_strftime_bytes(fmt.view_of(), tm_va)
+    if out.len() + 1 > max_size { return 0 }
+    if !out.is_empty() { let _ = guest_write_bytes(buf, out.view_of()) }
+    let _ = guest_write_u8(buf + out.len(), 0u8)
+    out.len()
+}
+
+pub fn crt_wcsftime(
+    buf: u64,
+    max_units: u64,
+    fmt_va: u64,
+    tm_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if buf == 0 || max_units == 0 || fmt_va == 0 || tm_va == 0 { return 0 }
+    let flen = crt_wcsnlen(fmt_va, 4096)
+    let fmt: Vec<u8> = Vec.with_capacity(flen)
+    for i in 0u64..flen {
+        let w = guest_read_u16(fmt_va + i * 2) ?? 0u16
+        fmt.push(if w < 0x80u16 { w.to_u8() } else { '?' })
+    }
+    let out = format_strftime_bytes(fmt.view_of(), tm_va)
+    if out.len() + 1 > max_units { return 0 }
+    let v = out.view_of()
+    for i in 0u64..v.len() {
+        let _ = guest_write_u16(buf + i * 2, v[i].to_u16())
+    }
+    let _ = guest_write_u16(buf + v.len() * 2, 0u16)
+    v.len()
+}
+
+pub fn crt_tz_zero_cell(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0 }
+    if state.tz_cell_va == 0 {
+        let .Some(va) = arena_alloc(mut state, 8, 8) else { return 0 }
+        let _ = guest_write_u64(va, 0u64)
+        state.tz_cell_va = va
+    }
+    state.tz_cell_va
+}
+
+pub fn crt_tzname(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0 }
+    if state.tzname_arr_va == 0 {
+        let .Some(utc) = arena_alloc_cstr(mut state, "UTC") else { return 0 }
+        let .Some(arr) = arena_alloc(mut state, 16, 8) else { return 0 }
+        let _ = guest_write_u64(arr + 0, utc)
+        let _ = guest_write_u64(arr + 8, utc)
+        state.tzname_arr_va = arr
+    }
+    state.tzname_arr_va
+}
+
+pub fn crt_sys_nerr(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0 }
+    if state.sys_nerr_va == 0 {
+        let .Some(va) = arena_alloc(mut state, 4, 4) else { return 0 }
+        let _ = guest_write_u32(va, 43u32)
+        state.sys_nerr_va = va
+    }
+    state.sys_nerr_va
+}
+
+pub fn crt_wcspbrk(s: u64, accept: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0 || accept == 0 { return 0 }
+    let i: u64 = 0
+    while i < MAX_STR_SCAN {
+        let .Some(c) = guest_read_u16(s + i * 2) else { return 0 }
+        if c == 0u16 { return 0 }
+        if crt_wcschr(accept, c) != 0 { return s + i * 2 }
+        i += 1
+    }
+    0
+}
+
+priv fn wstr_to_narrow_tmp(mut state: CrtState, s_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0 { return 0 }
+    let raw: Vec<u8> = []
+    let i: u64 = 0
+    while i < 128 {
+        let .Some(w) = guest_read_u16(s_va + i * 2) else { break }
+        if w == 0u16 || w > 0x7Fu16 { break }
+        raw.push(w.to_u8())
+        i += 1
+    }
+    let s = (try std.text.from_utf8(raw)).ok() ?? ""
+    arena_alloc_cstr(mut state, s) ?? 0
+}
+
+pub fn crt_wcstoi64(
+    mut state: CrtState,
+    s_va: u64,
+    endptr_va: u64,
+    base: i32,
+) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0 {
+        if endptr_va != 0 { let _ = guest_write_u64(endptr_va, 0) }
+        return 0i64
+    }
+    let tmp = wstr_to_narrow_tmp(mut state, s_va)
+    if tmp == 0 { return 0i64 }
+    let ep_cell = arena_alloc(mut state, 8, 8) ?? 0
+    let v = crt_strtoll(mut state, tmp, ep_cell, base)
+    if endptr_va != 0 {
+        let used = if ep_cell != 0 { (guest_read_u64(ep_cell) ?? tmp) - tmp } else { 0u64 }
+        let _ = guest_write_u64(endptr_va, s_va + used * 2)
+    }
+    v
+}
+
+pub fn crt_wcstoui64(
+    mut state: CrtState,
+    s_va: u64,
+    endptr_va: u64,
+    base: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0 {
+        if endptr_va != 0 { let _ = guest_write_u64(endptr_va, 0) }
+        return 0u64
+    }
+    let tmp = wstr_to_narrow_tmp(mut state, s_va)
+    if tmp == 0 { return 0u64 }
+    let ep_cell = arena_alloc(mut state, 8, 8) ?? 0
+    let v = crt_strtoull(mut state, tmp, ep_cell, base)
+    if endptr_va != 0 {
+        let used = if ep_cell != 0 { (guest_read_u64(ep_cell) ?? tmp) - tmp } else { 0u64 }
+        let _ = guest_write_u64(endptr_va, s_va + used * 2)
+    }
+    v
+}
+
+pub fn crt_dpcomp(x: f64, y: f64) -> i32 {
+    if std.f64.is_nan(x) || std.f64.is_nan(y) { return 0 }
+    if x < y { return 1 }
+    if x == y { return 2 }
+    4
+}
+
+pub fn crt_ilogbf(x: f32) -> i32 {
+    let bits = x.to_bits()
+    let exp = (bits >> 23) & 0xFFu32
+    let frac = bits & 0x007F_FFFFu32
+    if exp == 0u32 && frac == 0u32 { return std.i32.MIN } // FP_ILOGB0
+    if exp == 0xFFu32 { return if frac == 0u32 { std.i32.MAX } else { std.i32.MIN } }
+    if exp == 0u32 {
+        let scaled = x * std.f32.from_bits(0x4B80_0000u32) // 2^24
+        return ((scaled.to_bits() >> 23) & 0xFFu32).to_i32() - 127 - 24
+    }
+    exp.to_i32() - 127
+}

@@ -108,12 +108,12 @@ priv struct CaptureInner {
 }
 
 /// Linear shared handle for capturing guest and runner stdout/stderr in tests.
-pub linear struct OutputCapture {
+priv linear struct OutputCapture {
     priv inner: std.sync.Shared<std.sync.Mutex<CaptureInner>>
 }
 
 /// Create an empty `OutputCapture`.
-pub fn OutputCapture.new() -> OutputCapture {
+priv fn OutputCapture.new() -> OutputCapture {
     OutputCapture {
         inner: std.sync.Shared.new_mutex(CaptureInner {
             stdout: Vec.new()
@@ -123,12 +123,12 @@ pub fn OutputCapture.new() -> OutputCapture {
 }
 
 /// Share a reference to the same underlying `OutputCapture`.
-pub fn OutputCapture.share(c: OutputCapture) -> OutputCapture {
+priv fn OutputCapture.share(c: OutputCapture) -> OutputCapture {
     OutputCapture { inner: std.sync.Shared.share(c.inner) }
 }
 
 /// Append raw bytes to captured stdout.
-pub fn OutputCapture.push_stdout(c: OutputCapture, bytes: [u8]) {
+priv fn OutputCapture.push_stdout(c: OutputCapture, bytes: [u8]) {
     if bytes.is_empty() { return }
     std.sync.Shared.with_mutex(c.inner) { mut st =>
         for b in bytes { st.stdout.push(b) }
@@ -136,7 +136,7 @@ pub fn OutputCapture.push_stdout(c: OutputCapture, bytes: [u8]) {
 }
 
 /// Append raw bytes to captured stderr.
-pub fn OutputCapture.push_stderr(c: OutputCapture, bytes: [u8]) {
+priv fn OutputCapture.push_stderr(c: OutputCapture, bytes: [u8]) {
     if bytes.is_empty() { return }
     std.sync.Shared.with_mutex(c.inner) { mut st =>
         for b in bytes { st.stderr.push(b) }
@@ -144,7 +144,7 @@ pub fn OutputCapture.push_stderr(c: OutputCapture, bytes: [u8]) {
 }
 
 /// Snapshot captured stdout and stderr as lossy UTF-8 strings.
-pub fn OutputCapture.snapshot(c: OutputCapture) -> (str, str) {
+priv fn OutputCapture.snapshot(c: OutputCapture) -> (str, str) {
     std.sync.Shared.with_mutex(c.inner) { mut st =>
         (
             std.text.from_utf8_lossy(st.stdout.view_of()),
@@ -154,7 +154,7 @@ pub fn OutputCapture.snapshot(c: OutputCapture) -> (str, str) {
 }
 
 /// Release this `OutputCapture` handle.
-pub fn OutputCapture.close(move c: OutputCapture) {
+priv fn OutputCapture.close(move c: OutputCapture) {
     let OutputCapture { inner } = c
     std.sync.Shared.release_mutex(move inner)
 }
@@ -165,7 +165,7 @@ priv fn close_output_capture_mutex(move m: std.sync.Mutex<OutputCapture>) {
 }
 
 /// `OutputSink` layer writing stdout and stderr into an `OutputCapture`.
-pub layer OutputSink.Capture(move cap: std.sync.Mutex<OutputCapture>): OutputSink {
+priv layer OutputSink.Capture(move cap: std.sync.Mutex<OutputCapture>): OutputSink {
     defer close_output_capture_mutex(move cap)
 
     fn write_stdout(bytes: [u8]) { cap.with { c => c.push_stdout(bytes) } }
@@ -278,4 +278,34 @@ pub fn write_report_json_file(path: str, json: str) needs { std.sys.Fs, OutputSi
             emit_stderr_line("warning: failed to write report json '$path': $kind")
         }
     }
+}
+
+/// Parse and execute `args` against `env`, capturing stdout and stderr into the
+/// returned `RunOutput` (does not require `std.sys.Stdio`; ideal for unit tests).
+priv fn run_args(
+    args: [str],
+    env: RunnerEnv,
+) -> RunOutput needs {
+    port_guest_mem.GuestMemSys,
+    port_signals.SignalSyms,
+    x86_eh.EhCallbackSyms,
+    RunnerSyms,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    win32_ws2.Ws2Sys,
+    win32_bcrypt.BcryptAppleFfi,
+    win32_crypt32.Crypt32AppleFfi,
+    win32_audio.CoreAudioSys,
+    port_zlib.Zlib,
+} {
+    let cap = OutputCapture.new()
+    defer cap.close()
+    let out = provide { OutputSink.Capture(std.sync.Mutex.new(cap.share())) } {
+        run_args_streaming(args, env)
+    }
+    let (so, se) = cap.snapshot()
+    out.stdout = so
+    out.stderr = se
+    out
 }

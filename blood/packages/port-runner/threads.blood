@@ -33,6 +33,7 @@ priv struct GuestThreadInfo {
     resume_event: u64
     tid: u32
     suspend_count: u32
+    refcount: u32
     exited: bool
     exit_code: u32
     closed: bool
@@ -495,6 +496,7 @@ priv fn spawn_guest_thread(
             resume_event
             tid: assigned_tid
             suspend_count: if suspended { 1u32 } else { 0u32 }
+            refcount: 1u32
             exited: false
             exit_code: STILL_ACTIVE_U32
             closed: false
@@ -523,16 +525,45 @@ priv fn spawn_guest_thread(
     }
 }
 
+priv fn open_guest_thread(h: RunnerHandle, tid: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if tid == win32_kernel32.get_current_thread_id() || tid == 1u32 {
+        return win32_kernel32.CURRENT_THREAD_HANDLE
+    }
+    let found = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        let keys = m.threads.keys()
+        let hit: u64 = 0u64
+        for th in keys {
+            if m.threads.get_cloned(th) is .Some(info) && info.tid == tid && !info.closed {
+                let ni = info
+                ni.refcount += 1u32
+                m.threads.insert(th, ni)
+                hit = th
+                break
+            }
+        }
+        hit
+    }
+    if found == 0u64 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    found
+}
+
 priv fn close_thread_handle(h: RunnerHandle, th: u64) -> u32 needs { RunnerHostServices } {
     let cleanup_events: Option<(u64, u64)> = .None
     let found = std.sync.Shared.with_mutex(h.meta) { mut m =>
         match m.threads.get_cloned(th) {
             .Some(info) => {
-                if info.exited {
+                if info.refcount > 1u32 {
+                    let ni = info
+                    ni.refcount -= 1u32
+                    m.threads.insert(th, ni)
+                } else if info.exited {
                     cleanup_events = .Some((info.done_event, info.resume_event))
                     let _ = m.threads.remove(th)
                 } else {
                     let ni = info
+                    ni.refcount = 0u32
                     ni.closed = true
                     m.threads.insert(th, ni)
                 }

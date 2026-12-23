@@ -150,6 +150,26 @@ pub fn ws2_export_from_index(idx: u64) -> Option<win32_ws2.Ws2Export> {
     }
 }
 
+priv fn ws2_export_ordinal(exp: win32_ws2.Ws2Export) -> Option<u16> {
+    match exp {
+        .Bind => .Some(2u16)
+        .CloseSocket => .Some(3u16)
+        .GetSockName => .Some(6u16)
+        .GetSockOpt => .Some(7u16)
+        .Htonl => .Some(8u16)
+        .Htons => .Some(9u16)
+        .Ntohl => .Some(14u16)
+        .Ntohs => .Some(15u16)
+        .SetSockOpt => .Some(21u16)
+        .Socket => .Some(23u16)
+        .WsaGetLastError => .Some(111u16)
+        .WsaSetLastError => .Some(112u16)
+        .WsaStartup => .Some(115u16)
+        .WsaCleanup => .Some(116u16)
+        _ => .None
+    }
+}
+
 /// Return the synthetic dispatch VA for `exp`.
 pub fn ws2_export_va(exp: win32_ws2.Ws2Export) -> u64 {
     BAND_WS2_BASE + ws2_export_index(exp) * BAND_STRIDE
@@ -406,6 +426,11 @@ pub fn register_builtin_bands_with_msvcp(
         e => fail BandRegisterError { message: "failed to register win32-user-gdi-advapi: $e" }
     }
     let ws2_thunks = win32_ws2.register_exports(mut reg) { exp => ws2_export_va(exp) }
+    for exp in win32_ws2.direct_exports() {
+        if ws2_export_ordinal(exp) is .Some(ord) {
+            reg.register_export("ws2_32.dll", .Ordinal(ord), .FnPtr(ws2_export_va(exp)))
+        }
+    }
     try {
         win32_registry.register_exports_at(mut reg, BAND_REGISTRY_BASE, BAND_STRIDE)?
     } catch {
@@ -675,10 +700,14 @@ pub fn register_mapper_builtin_exports_with_msvcp(
         }
     }
 
-    // 6. ws2_32.dll (17 direct exports)
+    // 6. ws2_32.dll (17 direct exports + canonical Winsock 1/2 ordinals)
     let ws2_direct = win32_ws2.direct_exports()
     for exp in ws2_direct {
-        append_builtin_export(mut lists, "ws2_32.dll", port_builtin_pe.ImageExport.code(exp.name(), ws2_export_va(exp)))
+        let va = ws2_export_va(exp)
+        match ws2_export_ordinal(exp) {
+            .Some(ord) => append_builtin_export(mut lists, "ws2_32.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some(exp.name()), [ord], va))
+            .None => append_builtin_export(mut lists, "ws2_32.dll", port_builtin_pe.ImageExport.code(exp.name(), va))
+        }
     }
 
     // 7. advapi32.dll (21 Reg*) + kernelbase.dll (19 Reg*)

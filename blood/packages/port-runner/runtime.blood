@@ -1945,6 +1945,83 @@ priv fn dispatch_kernel32_call(
     if id == win32_kernel32.EXP_SWITCH_TO_THREAD {
         return .Continue { rax: win32_kernel32.switch_to_thread().to_u64() }
     }
+    if id == win32_kernel32.EXP_DISABLE_THREAD_LIBRARY_CALLS {
+        let hmod = args.arg(0u64)
+        if hmod == 0u64 {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+            return .Continue { rax: 0u64 }
+        }
+        std.sync.Shared.with_mutex(h.meta) { mut m =>
+            let _ = m.disabled_thread_notify.insert(hmod)
+        }
+        return .Continue { rax: 1u64 }
+    }
+    if id == win32_kernel32.EXP_RESUME_THREAD {
+        let th = args.arg(0u64)
+        if is_thread_handle(th) {
+            return .Continue { rax: resume_guest_thread(h, th).to_u64() }
+        }
+        return .Continue { rax: 0u64 }
+    }
+    if id == win32_kernel32.EXP_OPEN_THREAD {
+        return .Continue { rax: open_guest_thread(h, args.u32(2u64)) }
+    }
+    if id == win32_kernel32.EXP_SET_THREAD_AFFINITY_MASK && is_thread_handle(args.arg(0u64)) {
+        return .Continue { rax: 1u64 }
+    }
+    if id == win32_kernel32.EXP_SET_THREAD_GROUP_AFFINITY && is_thread_handle(args.arg(0u64)) {
+        return .Continue { rax: 1u64 }
+    }
+    if id == win32_kernel32.EXP_ACQUIRE_SRW_EXCL {
+        win32_kernel32.acquire_srw_lock_exclusive(args.arg(0u64))
+        return .Continue { rax: 0u64 }
+    }
+    if id == win32_kernel32.EXP_ACQUIRE_SRW_SHARED {
+        win32_kernel32.acquire_srw_lock_shared(args.arg(0u64))
+        return .Continue { rax: 0u64 }
+    }
+    if id == win32_kernel32.EXP_TRY_ACQUIRE_SRW_EXCL {
+        return .Continue { rax: win32_kernel32.try_acquire_srw_lock_exclusive(args.arg(0u64)).to_u64() }
+    }
+    if id == win32_kernel32.EXP_TRY_ACQUIRE_SRW_SHARED {
+        return .Continue { rax: win32_kernel32.try_acquire_srw_lock_shared(args.arg(0u64)).to_u64() }
+    }
+    if id == win32_kernel32.EXP_RELEASE_SRW_EXCL {
+        win32_kernel32.release_srw_lock_exclusive(args.arg(0u64))
+        return .Continue { rax: 0u64 }
+    }
+    if id == win32_kernel32.EXP_RELEASE_SRW_SHARED {
+        win32_kernel32.release_srw_lock_shared(args.arg(0u64))
+        return .Continue { rax: 0u64 }
+    }
+    if id == win32_kernel32.EXP_INIT_CONDITION_VARIABLE {
+        win32_kernel32.initialize_condition_variable(args.arg(0u64))
+        return .Continue { rax: 0u64 }
+    }
+    if id == win32_kernel32.EXP_WAKE_CONDITION_VARIABLE {
+        win32_kernel32.wake_condition_variable(args.arg(0u64))
+        return .Continue { rax: 0u64 }
+    }
+    if id == win32_kernel32.EXP_WAKE_ALL_CONDITION_VARIABLE {
+        win32_kernel32.wake_all_condition_variable(args.arg(0u64))
+        return .Continue { rax: 0u64 }
+    }
+    if id == win32_kernel32.EXP_SLEEP_CONDITION_VARIABLE_SRW {
+        return .Continue { rax: win32_kernel32.sleep_condition_variable_srw_unlocked(args.arg(0u64), args.arg(1u64), args.u32(2u64), args.u32(3u64)).to_u64() }
+    }
+    if id == win32_kernel32.EXP_SLEEP_CONDITION_VARIABLE_CS {
+        return .Continue { rax: win32_kernel32.sleep_condition_variable_cs_unlocked(args.arg(0u64), args.arg(1u64), args.u32(2u64)).to_u64() }
+    }
+    if id == win32_kernel32.EXP_WAIT_ON_ADDRESS {
+        let tbl: u64 = if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
+            let v = k32.ensure_wait_addr_table()
+            put_slot_mt(h, SLOT_K32, h.k32, move k32)
+            v
+        } else {
+            0u64
+        }
+        return .Continue { rax: win32_kernel32.wait_on_address_with_table(tbl, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.u32(3u64)).to_u64() }
+    }
 
     // 1b. Blocking wait/sleep & thread-handle exports (release `k32`/`nt` while waiting
     //     so concurrent threads can call `SetEvent`, `ReleaseMutex`, `ExitThread`, etc.).
@@ -2218,10 +2295,15 @@ priv fn dispatch_crt_call(
     // Stateless CRT routines that invoke guest callbacks or may run inside `qsort`/`atexit`.
     if id == win32_crt.EXP_INITTERM {
         win32_crt.crt_initterm(args.rcx, args.rdx)
+        let ps = meta_get_pending(h)
+        if !(ps is .None) { return .Stop(ps) }
         return .Continue { rax: 0u64 }
     }
     if id == win32_crt.EXP_INITTERM_E {
-        return .Continue { rax: win32_crt.crt_initterm_e(args.rcx, args.rdx).cast_unsigned().to_u64() }
+        let rc = win32_crt.crt_initterm_e(args.rcx, args.rdx)
+        let ps = meta_get_pending(h)
+        if !(ps is .None) { return .Stop(ps) }
+        return .Continue { rax: rc.cast_unsigned().to_u64() }
     }
     if id == win32_crt.EXP_ATEXIT || id == win32_crt.EXP_CRT_ATEXIT {
         if args.rcx != 0u64 {
@@ -2251,6 +2333,69 @@ priv fn dispatch_crt_call(
         drain_crt_atexit(h)
         mark_process_exiting(h)
         return .Stop(.Exit { code, reason: "exit($code)" })
+    }
+    if id == win32_crt.EXP_ENDTHREADEX {
+        return .Stop(.ThreadExit { code: args.u32(0u64) })
+    }
+    if id == win32_crt.EXP_ENDTHREAD {
+        return .Stop(.ThreadExit { code: 0u32 })
+    }
+    if id == win32_crt.EXP_BEGINTHREADEX {
+        let req = win32_kernel32.SpawnThreadRequest {
+            security_attrs_va: args.rcx
+            stack_size: args.u32(1u64).to_u64()
+            start_va: args.r8
+            param: args.r9
+            flags: args.u32(4u64)
+            thread_id_out_va: args.arg(5u64)
+        }
+        return .Continue { rax: spawn_guest_thread(h, req) }
+    }
+    if id == win32_crt.EXP_BEGINTHREAD {
+        let req = win32_kernel32.SpawnThreadRequest {
+            security_attrs_va: 0u64
+            stack_size: args.u32(1u64).to_u64()
+            start_va: args.rcx
+            param: args.r8
+            flags: 0u32
+            thread_id_out_va: 0u64
+        }
+        let th = spawn_guest_thread(h, req)
+        return .Continue { rax: if th == 0u64 { std.u64.MAX } else { th } }
+    }
+    if id == win32_crt.EXP_RAND_S {
+        if args.rcx == 0u64 {
+            return .Continue { rax: win32_crt.EINVAL.cast_unsigned().to_u64() }
+        }
+        let buf: [u8; 4] = [0u8; 4]
+        let rc = win32_bcrypt.BcryptAppleFfi.random(mut buf, 4u32)
+        if rc != 0i32 {
+            return .Continue { rax: win32_crt.ENOSYS.cast_unsigned().to_u64() }
+        }
+        let val = buf[0].to_u32() | (buf[1].to_u32() << 8) | (buf[2].to_u32() << 16) | (buf[3].to_u32() << 24)
+        port_guest_mem.GuestMemSys.wr_u32(args.rcx, val)
+        return .Continue { rax: 0u64 }
+    }
+    if id == win32_crt.EXP_TIME64 {
+        let secs = std.sys.Clock.now() / 1_000_000_000u64
+        if args.rcx != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u64(args.rcx, secs)
+        }
+        return .Continue { rax: secs }
+    }
+    if id == win32_crt.EXP_CLOCK {
+        let ms = (std.sys.Clock.now() / 1_000_000u64) & 0xFFFF_FFFFu64
+        return .Continue { rax: ms }
+    }
+    if id == win32_crt.EXP_FTIME64 {
+        if args.rcx != 0u64 {
+            let now = std.sys.Clock.now()
+            port_guest_mem.GuestMemSys.wr_u64(args.rcx + 0u64, now / 1_000_000_000u64)
+            port_guest_mem.GuestMemSys.wr_u16(args.rcx + 8u64, ((now / 1_000_000u64) % 1000u64).to_u16())
+            port_guest_mem.GuestMemSys.wr_u16(args.rcx + 10u64, 0u16)
+            port_guest_mem.GuestMemSys.wr_u16(args.rcx + 12u64, 0u16)
+        }
+        return .Continue { rax: 0u64 }
     }
     if id == win32_crt.EXP_MEMCPY { return .Continue { rax: win32_crt.crt_memcpy(args.rcx, args.rdx, args.r8) } }
     if id == win32_crt.EXP_MEMMOVE { return .Continue { rax: win32_crt.crt_memmove(args.rcx, args.rdx, args.r8) } }
@@ -3886,34 +4031,4 @@ pub fn run_args_streaming(
         }
         .Ok(.Run(cfg)) => run_config(cfg, env)
     }
-}
-
-/// Parse and execute `args` against `env`, capturing stdout and stderr into the
-/// returned `RunOutput` (does not require `std.sys.Stdio`; ideal for unit tests).
-pub fn run_args(
-    args: [str],
-    env: RunnerEnv,
-) -> RunOutput needs {
-    port_guest_mem.GuestMemSys,
-    port_signals.SignalSyms,
-    x86_eh.EhCallbackSyms,
-    RunnerSyms,
-    std.sys.Fs,
-    std.sys.Clock,
-    std.tasks.Tasks,
-    win32_ws2.Ws2Sys,
-    win32_bcrypt.BcryptAppleFfi,
-    win32_crypt32.Crypt32AppleFfi,
-    win32_audio.CoreAudioSys,
-    port_zlib.Zlib,
-} {
-    let cap = OutputCapture.new()
-    defer cap.close()
-    let out = provide { OutputSink.Capture(std.sync.Mutex.new(cap.share())) } {
-        run_args_streaming(args, env)
-    }
-    let (so, se) = cap.snapshot()
-    out.stdout = so
-    out.stderr = se
-    out
 }

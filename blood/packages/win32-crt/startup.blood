@@ -176,6 +176,22 @@ pub struct CrtState {
     priv quick_exited: bool
     priv stream_locks: [u32; 3]
     priv c_locale_va: u64
+    priv raw_args: Vec<str>
+    priv raw_env: Vec<str>
+    priv rand_seed: u32
+    priv stdin_ungetc: i32
+    priv stdin_eof: bool
+    priv strtok_slots: Map<u64, u64>
+    priv getenv_cache: Map<str, u64>
+    priv pctype_va: u64
+    priv locale_name_arr_va: u64
+    priv lconv_va: u64
+    priv winmain_cmd_a_va: u64
+    priv winmain_cmd_w_va: u64
+    priv tm_buf_va: u64
+    priv tz_cell_va: u64
+    priv tzname_arr_va: u64
+    priv sys_nerr_va: u64
     priv destroyed: bool
 }
 
@@ -209,6 +225,18 @@ priv fn alloc_wide_str_array(
     }
     let _ = guest_write_u64(arr_va + n * 8, 0)
     .Some(arr_va)
+}
+
+priv fn arena_alloc(mut state: CrtState, bytes: u64, align: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    state.arena.alloc(bytes, align)
+}
+
+priv fn arena_alloc_cstr(mut state: CrtState, text: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    state.arena.alloc_cstr(text)
+}
+
+priv fn arena_alloc_wstr(mut state: CrtState, text: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    state.arena.alloc_wstr(text)
 }
 
 priv fn arena_alloc_or_oom(
@@ -325,6 +353,22 @@ pub fn CrtState.new(
         quick_exited: false
         stream_locks: [0u32; 3]
         c_locale_va
+        raw_args: move config.args
+        raw_env: move config.env
+        rand_seed: 1u32
+        stdin_ungetc: -1
+        stdin_eof: false
+        strtok_slots: Map.new()
+        getenv_cache: Map.new()
+        pctype_va: 0
+        locale_name_arr_va: 0
+        lconv_va: 0
+        winmain_cmd_a_va: 0
+        winmain_cmd_w_va: 0
+        tm_buf_va: 0
+        tz_cell_va: 0
+        tzname_arr_va: 0
+        sys_nerr_va: 0
         destroyed: false
     }
 }
@@ -375,6 +419,19 @@ pub fn CrtState.destroy(mut s: CrtState) needs { port_guest_mem.GuestMemSys } {
     s.signal_handlers = [0u64; 8]
     s.stream_locks = [0u32; 3]
     s.c_locale_va = 0
+    s.raw_args.clear()
+    s.raw_env.clear()
+    s.strtok_slots.clear()
+    s.getenv_cache.clear()
+    s.pctype_va = 0
+    s.locale_name_arr_va = 0
+    s.lconv_va = 0
+    s.winmain_cmd_a_va = 0
+    s.winmain_cmd_w_va = 0
+    s.tm_buf_va = 0
+    s.tz_cell_va = 0
+    s.tzname_arr_va = 0
+    s.sys_nerr_va = 0
     s.arena.destroy()
     s.iob_base = 0
     s.argc_va = 0
@@ -495,7 +552,9 @@ pub fn crt_initterm(
         if next > last { return }
         let fn_va = port_guest_mem.GuestMemSys.rd_u64(p)
         if fn_va != 0 {
-            let _ = (try CrtCallbackRunner.call_void(fn_va)).is_ok()
+            if (try CrtCallbackRunner.call_void(fn_va)) is .Err(.Fault { .. }) {
+                return
+            }
         }
         p = next
     }
@@ -1096,7 +1155,9 @@ pub fn crt_cexit(
     while !state.atexit_stack.is_empty() {
         let fn_va = state.atexit_stack.try_pop() ?? 0
         if fn_va != 0 {
-            let _ = (try CrtCallbackRunner.call_void(fn_va)).is_ok()
+            if (try CrtCallbackRunner.call_void(fn_va)) is .Err(.Fault { .. }) {
+                return
+            }
         }
     }
     let _ = CrtStdio.flush(STREAM_STDOUT)

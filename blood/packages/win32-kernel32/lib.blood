@@ -184,6 +184,8 @@ pub const TP_HANDLE_TAG: u64 = 0x5100_0000_0000_0000
 pub const FILE_MAP_HANDLE_TAG: u64 = 0x5900_0000_0000_0000
 /// Top-byte tag (`'Z' << 56`) for moveable `GlobalAlloc`/`LocalAlloc` (`HGLOBAL`/`HLOCAL`) handles.
 pub const HGLOBAL_HANDLE_TAG: u64 = 0x5A00_0000_0000_0000
+/// Top-byte tag (`'8' << 56`) for `FindFirstFile*` directory-search handles.
+pub const FIND_HANDLE_TAG: u64 = 0x3800_0000_0000_0000
 pub const TP_CALLBACK_ENVIRON_V1_SIZE: u64 = 64
 pub const TP_CALLBACK_ENVIRON_V3_SIZE: u64 = 72
 pub const TP_CALLBACK_PRIORITY_HIGH: u32 = 0
@@ -604,6 +606,10 @@ pub struct Kernel32State {
     priv global_handles: win32_rt_base.HandleTable<GlobalMemObj>
     /// Reverse lookup `heap_ptr -> tagged HGLOBAL` for `GlobalHandle`/`LocalHandle`.
     priv global_ptr_to_handle: Map<u64, u64>
+    /// Active `FindFirstFile*` enumerators (`'8'`-tagged handles).
+    priv find_handles: win32_rt_base.HandleTable<FindEnumObj>
+    /// Process error mode mask tracked by `SetErrorMode`.
+    priv error_mode: u32
     priv destroyed: bool
 }
 
@@ -668,6 +674,8 @@ pub fn Kernel32State.new(move config: Kernel32Config) -> Kernel32State {
         named_mappings: Map.new()
         global_handles: win32_rt_base.HandleTable.with_capacity(8)
         global_ptr_to_handle: Map.new()
+        find_handles: win32_rt_base.HandleTable.with_capacity(8)
+        error_mode: 0u32
         destroyed: false
     }
 }
@@ -805,6 +813,7 @@ pub fn Kernel32State.destroy(
     state.file_mappings = win32_rt_base.HandleTable.new()
     state.global_ptr_to_handle.clear()
     state.global_handles = win32_rt_base.HandleTable.new()
+    state.find_handles = win32_rt_base.HandleTable.new()
     if state.scratch_va != 0 {
         let _ = guest_vm_free(state.scratch_va, state.scratch_len)
         state.scratch_va = 0
