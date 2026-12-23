@@ -1,0 +1,901 @@
+/// Clean-room MIT/Apache-2.0 Win32 synchronization primitives backed by
+/// `port_guest_mem` raw-VA atomics and ARM64 monotonic counter deadlines.
+///
+/// Primitives:
+/// - `Event` (`EVENT_STATE_SIZE = 4`): manual-reset and auto-reset Win32 event.
+/// - `Mutex` (`MUTEX_STATE_SIZE = 16`): recursive owner-tracked mutex with
+///   lock-free `Abandoned` handoff sentinel.
+/// - `Semaphore` (`SEMAPHORE_STATE_SIZE = 8`): bounded counting semaphore.
+/// - `CritSec` (`CRITSEC_SIZE = 40`): standard Win64 `RTL_CRITICAL_SECTION`
+///   layout (`LockCount = -1` unlocked, `0` locked, `RecursionCount`, `OwningThread`,
+///   `SpinCount`).
+/// - `SrwLock` (`SRWLOCK_SIZE = 8`): standard zero-initialized Win64 `SRWLOCK`
+///   supporting shared and exclusive acquisition.
+/// - `WaitResult`: `Object0(u32)`, `Abandoned(u32)`, `Timeout`, `Failed`.
+///
+/// Deadlines use `port_guest_mem.cntvct()` / `cntfrq()` (monotonic hardware
+/// counter, no `.Clock` capability required) paired with a bounded spin followed
+/// by short `std.sync.WaitFlag.wait_timeout` sleeps so waits respect timeouts
+/// honestly without busy-spinning indefinitely or deadlocking.
+namespace win32_rt_base
+
+/// Win32 infinite wait timeout sentinel (`0xFFFF_FFFF`).
+pub const INFINITE: u32 = win32_abi_core.INFINITE
+
+/// Byte size of an atomic `Event` backing slot (4-byte aligned recommended).
+pub const EVENT_STATE_SIZE: u64 = 4
+/// Byte size of an atomic `Mutex` backing slot (`owner: u64`, `recursion: u32`, `pad: u32`).
+pub const MUTEX_STATE_SIZE: u64 = 16
+/// Byte size of an atomic `Semaphore` backing slot (`count: u32`, `max_count: u32`).
+pub const SEMAPHORE_STATE_SIZE: u64 = 8
+
+/// Win64 `RTL_CRITICAL_SECTION` total byte size.
+pub const CRITSEC_SIZE: u64 = 40
+/// Win64 `RTL_CRITICAL_SECTION.DebugInfo` offset.
+pub const CRITSEC_OFF_DEBUG_INFO: u64 = 0x00
+/// Win64 `RTL_CRITICAL_SECTION.LockCount` offset (`i32`: `-1` unlocked, `0` locked).
+pub const CRITSEC_OFF_LOCK_COUNT: u64 = 0x08
+/// Win64 `RTL_CRITICAL_SECTION.RecursionCount` offset (`i32`).
+pub const CRITSEC_OFF_RECURSION_COUNT: u64 = 0x0C
+/// Win64 `RTL_CRITICAL_SECTION.OwningThread` offset (`u64`).
+pub const CRITSEC_OFF_OWNING_THREAD: u64 = 0x10
+/// Win64 `RTL_CRITICAL_SECTION.LockSemaphore` offset (`u64`).
+pub const CRITSEC_OFF_LOCK_SEMAPHORE: u64 = 0x18
+/// Win64 `RTL_CRITICAL_SECTION.SpinCount` offset (`u64`).
+pub const CRITSEC_OFF_SPIN_COUNT: u64 = 0x20
+
+/// Win64 `RTL_SRWLOCK` total byte size (zero-initialized = unlocked).
+pub const SRWLOCK_SIZE: u64 = 8
+/// Initial unlocked `SRWLOCK` word value.
+pub const SRWLOCK_INIT: u64 = 0
+
+priv const MUTEX_OFF_OWNER: u64 = 0
+priv const MUTEX_OFF_RECURSION: u64 = 8
+priv const MUTEX_ABANDONED: u64 = std.u64.MAX
+
+priv const SEM_OFF_COUNT: u64 = 0
+priv const SEM_OFF_MAX: u64 = 4
+
+priv const CS_UNLOCKED_U32: u32 = 0xFFFF_FFFF // -1i32
+priv const CS_LOCKED_U32: u32 = 0
+priv const CS_SPIN_MASK: u32 = 0x00FF_FFFF
+
+priv const SRW_EXCLUSIVE_BIT: u64 = 0x8000_0000_0000_0000
+priv const SRW_WRITER_WAIT_BIT: u64 = 0x4000_0000_0000_0000
+priv const SRW_READER_MASK: u64 = 0x3FFF_FFFF_FFFF_FFFF
+
+priv const SPIN_ITERS_BEFORE_SLEEP: u32 = 64
+priv const MAX_SLEEP_SLICE_NS: u64 = 200_000
+
+priv const ORD_ACQUIRE: u32 = 1
+priv const ORD_RELEASE: u32 = 2
+priv const ORD_ACQ_REL: u32 = 3
+
+/// Outcome of a Win32 wait operation.
+@derive(Copy, Eq, Show)
+pub enum WaitResult {
+    /// Object at index `idx` was acquired cleanly (`WAIT_OBJECT_0 + idx`).
+    Object0(u32)
+    /// Abandoned mutex at index `idx` was acquired (`WAIT_ABANDONED_0 + idx`).
+    Abandoned(u32)
+    /// Wait deadline elapsed before the object became signaled (`WAIT_TIMEOUT`).
+    Timeout
+    /// Wait failed due to invalid backing address or invalid argument (`WAIT_FAILED`).
+    Failed
+}
+
+/// Encode `WaitResult` as its raw Win32 `DWORD` return code.
+@overflow(wrap)
+pub fn WaitResult.to_win32(r: WaitResult) -> u32 {
+    match r {
+        .Object0(idx) => win32_abi_core.WAIT_OBJECT_0 + idx
+        .Abandoned(idx) => win32_abi_core.WAIT_ABANDONED_0 + idx
+        .Timeout => win32_abi_core.WAIT_TIMEOUT
+        .Failed => win32_abi_core.WAIT_FAILED
+    }
+}
+
+/// Errors returned by synchronization primitive operations.
+@derive(Copy, Eq, Show)
+pub enum SyncError {
+    /// Backing address was `0`.
+    InvalidAddress
+    /// Semaphore count or release increment was invalid (`max == 0`, `initial > max`, or `release == 0`).
+    InvalidCount
+    /// Caller does not own the mutex or critical section being released.
+    NotOwner
+    /// Releasing the semaphore would exceed its maximum count (`ERROR_TOO_MANY_POSTS`).
+    TooManyPosts
+    /// Recursive lock acquisition count would overflow.
+    RecursionOverflow
+    /// Lock is not currently held in the requested mode (exclusive or shared).
+    NotLocked
+    /// Underlying `port_guest_mem` allocation or atomic access failed.
+    Memory { pub cause: port_guest_mem.MemError }
+}
+
+/// Convert a `SyncError` to its corresponding Win32 error code.
+pub fn SyncError.win32_code(e: SyncError) -> u32 {
+    match e {
+        .InvalidAddress => win32_abi_core.ERROR_INVALID_PARAMETER
+        .InvalidCount => win32_abi_core.ERROR_INVALID_PARAMETER
+        .NotOwner => win32_abi_core.ERROR_NOT_OWNER
+        .TooManyPosts => win32_abi_core.ERROR_TOO_MANY_POSTS
+        .RecursionOverflow => win32_abi_core.ERROR_NOT_ENOUGH_QUOTA
+        .NotLocked => win32_abi_core.ERROR_NOT_OWNER
+        .Memory { .. } => win32_abi_core.ERROR_NOACCESS
+    }
+}
+
+priv fn current_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.thr_self_id()
+    // Ensure a valid non-zero owner ID distinct from `MUTEX_ABANDONED`.
+    if tid == 0 || tid == MUTEX_ABANDONED { 1 } else { tid }
+}
+
+/// Compute `(has_deadline, deadline_ticks, freq)` for `timeout_ms`.
+@overflow(wrap)
+priv fn make_deadline(timeout_ms: u32) -> (bool, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    if timeout_ms == INFINITE {
+        return (false, 0, port_guest_mem.cntfrq())
+    }
+    let freq = port_guest_mem.cntfrq()
+    let now = port_guest_mem.cntvct_ordered()
+    if freq == 0 {
+        return (true, now, 1)
+    }
+    let ms = timeout_ms.to_u64()
+    let secs = ms / 1000
+    let rem_ms = ms % 1000
+    let delta = (secs * freq) + (((rem_ms * freq) + 999) / 1000)
+    (true, now + delta, freq)
+}
+
+@overflow(wrap)
+priv fn remaining_ns(has_deadline: bool, deadline: u64, freq: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !has_deadline {
+        return .Some(MAX_SLEEP_SLICE_NS)
+    }
+    let now = port_guest_mem.cntvct_ordered()
+    let diff = deadline.to_i64() - now.to_i64()
+    if diff <= 0 {
+        return .None
+    }
+    let ticks = diff.to_u64()
+    let whole_s = ticks / freq
+    let rem_t = ticks % freq
+    if whole_s > 10_000_000 {
+        return .Some(MAX_SLEEP_SLICE_NS)
+    }
+    let ns = (whole_s * 1_000_000_000) + ((rem_t * 1_000_000_000) / freq)
+    .Some(if ns == 0 { 1 } else { ns })
+}
+
+priv fn wait_backoff(has_deadline: bool, deadline: u64, freq: u64, spin: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(rem) = remaining_ns(has_deadline, deadline, freq) else {
+        return false
+    }
+    if spin < SPIN_ITERS_BEFORE_SLEEP {
+        port_guest_mem.fence(.Acquire)
+        return true
+    }
+    let slice = if rem < MAX_SLEEP_SLICE_NS { rem } else { MAX_SLEEP_SLICE_NS }
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(slice)
+    flag.close()
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Event
+// ---------------------------------------------------------------------------
+
+/// Reset behavior of a Win32 `Event`.
+@derive(Copy, Eq, Show)
+pub enum EventReset {
+    /// Automatically clears back to unsignaled when a single wait succeeds.
+    Auto
+    /// Remains signaled until `Event.reset` (or `Event.pulse`) is called.
+    Manual
+}
+
+/// Atomic Win32 `Event` handle referencing a 4-byte state word at `addr`.
+@derive(Copy, Eq, Show)
+pub struct Event {
+    pub addr: u64
+    pub reset_mode: EventReset
+}
+
+/// Initialize a Win32 `Event` at `addr` (4 bytes).
+pub fn Event.init_at(
+    addr: u64,
+    reset_mode: EventReset,
+    initial_signaled: bool,
+) -> Event needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if addr == 0 { fail .InvalidAddress }
+    let v: u32 = if initial_signaled { 1 } else { 0 }
+    port_guest_mem.GuestMemSys.atomic_store_u32(addr, v, ORD_RELEASE)
+    Event { addr, reset_mode }
+}
+
+/// Wrap an already-initialized `Event` backing word at `addr`.
+pub fn Event.from_addr(addr: u64, reset_mode: EventReset) -> Event fails { SyncError } {
+    if addr == 0 { fail .InvalidAddress }
+    Event { addr, reset_mode }
+}
+
+/// True iff this event is manual-reset.
+pub fn Event.is_manual_reset(ev: Event) -> bool {
+    ev.reset_mode is .Manual
+}
+
+/// Signal the event (`SetEvent`). Returns `true` if it was previously unsignaled.
+pub fn Event.set(ev: Event) -> bool needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if ev.addr == 0 { fail .InvalidAddress }
+    let prev = try { port_guest_mem.atomic_xchg_u32(ev.addr, 1, .AcqRel)? } catch { e => fail .Memory { cause: e } }
+    prev == 0
+}
+
+/// Reset the event to unsignaled (`ResetEvent`).
+pub fn Event.reset(ev: Event) needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if ev.addr == 0 { fail .InvalidAddress }
+    port_guest_mem.GuestMemSys.atomic_store_u32(ev.addr, 0, ORD_RELEASE)
+}
+
+/// Pulse the event (`PulseEvent`): marks signaled then resets back to unsignaled.
+pub fn Event.pulse(ev: Event) needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    let _ = ev.set()?
+    port_guest_mem.fence(.SeqCst)
+    ev.reset()?
+}
+
+/// Return `true` iff the event is currently signaled (non-consuming).
+pub fn Event.is_signaled(ev: Event) -> bool needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if ev.addr == 0 { fail .InvalidAddress }
+    port_guest_mem.GuestMemSys.atomic_load_u32(ev.addr, ORD_ACQUIRE) != 0
+}
+
+priv fn event_try_wait_nonnull(ev: Event) -> bool needs { port_guest_mem.GuestMemSys } {
+    if ev.reset_mode is .Manual {
+        return port_guest_mem.GuestMemSys.atomic_load_u32(ev.addr, ORD_ACQUIRE) != 0
+    }
+    let expected: u32 = 1
+    port_guest_mem.GuestMemSys.atomic_cas_u32(ev.addr, mut expected, 0, ORD_ACQ_REL, ORD_ACQUIRE) != 0
+}
+
+/// Attempt to satisfy a wait immediately without blocking.
+/// Consumes the signal on auto-reset events; leaves manual-reset events signaled.
+pub fn Event.try_wait(ev: Event) -> bool needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if ev.addr == 0 { fail .InvalidAddress }
+    event_try_wait_nonnull(ev)
+}
+
+/// Wait until the event is signaled or `timeout_ms` elapses (`INFINITE` waits indefinitely).
+pub fn Event.wait(ev: Event, timeout_ms: u32) -> WaitResult needs { port_guest_mem.GuestMemSys } {
+    if ev.addr == 0 { return .Failed }
+    if event_try_wait_nonnull(ev) { return .Object0(0) }
+    if timeout_ms == 0 { return .Timeout }
+    let (has_dl, dl, freq) = make_deadline(timeout_ms)
+    let spin: u32 = 0
+    while wait_backoff(has_dl, dl, freq, spin) {
+        spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
+        if event_try_wait_nonnull(ev) { return .Object0(0) }
+    }
+    .Timeout
+}
+
+// ---------------------------------------------------------------------------
+// Mutex (recursive, owner-tracked, abandonment-aware)
+// ---------------------------------------------------------------------------
+
+/// Atomic Win32 `Mutex` referencing a 16-byte backing slot at `addr`.
+@derive(Copy, Eq, Show)
+pub struct Mutex {
+    pub addr: u64
+}
+
+/// Initialize a `Mutex` at `addr`, optionally owned by `initial_owner_tid` (`0` = unowned).
+pub fn Mutex.init_at_tid(
+    addr: u64,
+    initial_owner_tid: u64,
+) -> Mutex needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if addr == 0 { fail .InvalidAddress }
+    let owner = if initial_owner_tid == MUTEX_ABANDONED { 0 } else { initial_owner_tid }
+    let rec: u32 = if owner != 0 { 1 } else { 0 }
+    try {
+        port_guest_mem.wr_u32(addr + MUTEX_OFF_RECURSION, rec)?
+        port_guest_mem.atomic_store_u64(addr + MUTEX_OFF_OWNER, owner, .Release)?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+    Mutex { addr }
+}
+
+/// Initialize a `Mutex` at `addr`, optionally owned by the calling OS thread.
+pub fn Mutex.init_at(
+    addr: u64,
+    initial_owner: bool,
+) -> Mutex needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    let tid = if initial_owner { current_tid() } else { 0 }
+    Mutex.init_at_tid(addr, tid)?
+}
+
+/// Wrap an already-initialized `Mutex` backing slot at `addr`.
+pub fn Mutex.from_addr(addr: u64) -> Mutex fails { SyncError } {
+    if addr == 0 { fail .InvalidAddress }
+    Mutex { addr }
+}
+
+/// Return the current owning thread ID (`0` if unowned or abandoned).
+pub fn Mutex.owner_tid(m: Mutex) -> u64 needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if m.addr == 0 { fail .InvalidAddress }
+    let v = try { port_guest_mem.atomic_load_u64(m.addr + MUTEX_OFF_OWNER, .Acquire)? } catch { e => fail .Memory { cause: e } }
+    if v == MUTEX_ABANDONED { 0 } else { v }
+}
+
+/// Return `true` iff the mutex is currently in the abandoned state awaiting its next owner.
+pub fn Mutex.is_abandoned(m: Mutex) -> bool needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if m.addr == 0 { fail .InvalidAddress }
+    let v = try { port_guest_mem.atomic_load_u64(m.addr + MUTEX_OFF_OWNER, .Acquire)? } catch { e => fail .Memory { cause: e } }
+    v == MUTEX_ABANDONED
+}
+
+/// Return the current recursion depth (`0` when unowned).
+pub fn Mutex.recursion_count(m: Mutex) -> u32 needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if m.addr == 0 { fail .InvalidAddress }
+    try { port_guest_mem.atomic_load_u32(m.addr + MUTEX_OFF_RECURSION, .Acquire)? } catch { e => fail .Memory { cause: e } }
+}
+
+/// Non-blocking mutex acquisition on behalf of `tid` (supports recursion and abandonment).
+pub fn Mutex.try_acquire_as(m: Mutex, tid: u64) -> WaitResult needs { port_guest_mem.GuestMemSys } {
+    if m.addr == 0 || tid == 0 || tid == MUTEX_ABANDONED { return .Failed }
+    let cur = port_guest_mem.GuestMemSys.atomic_load_u64(m.addr + MUTEX_OFF_OWNER, ORD_ACQUIRE)
+    if cur == tid {
+        let rec = port_guest_mem.GuestMemSys.rd_u32(m.addr + MUTEX_OFF_RECURSION)
+        if rec == std.u32.MAX { return .Failed }
+        port_guest_mem.GuestMemSys.atomic_store_u32(m.addr + MUTEX_OFF_RECURSION, rec + 1, ORD_RELEASE)
+        return .Object0(0)
+    }
+    if cur == 0 || cur == MUTEX_ABANDONED {
+        let was_abandoned = cur == MUTEX_ABANDONED
+        let expected = cur
+        let ok = port_guest_mem.GuestMemSys.atomic_cas_u64(
+            m.addr + MUTEX_OFF_OWNER,
+            mut expected,
+            tid,
+            ORD_ACQ_REL,
+            ORD_ACQUIRE,
+        )
+        if ok != 0 {
+            port_guest_mem.GuestMemSys.atomic_store_u32(m.addr + MUTEX_OFF_RECURSION, 1, ORD_RELEASE)
+            return if was_abandoned { .Abandoned(0) } else { .Object0(0) }
+        }
+    }
+    .Timeout
+}
+
+/// Non-blocking mutex acquisition for the calling OS thread.
+pub fn Mutex.try_acquire(m: Mutex) -> WaitResult needs { port_guest_mem.GuestMemSys } {
+    m.try_acquire_as(current_tid())
+}
+
+/// Wait up to `timeout_ms` to acquire the mutex on behalf of `tid`.
+pub fn Mutex.wait_as(m: Mutex, tid: u64, timeout_ms: u32) -> WaitResult needs { port_guest_mem.GuestMemSys } {
+    let r0 = m.try_acquire_as(tid)
+    if !(r0 is .Timeout) || timeout_ms == 0 {
+        return r0
+    }
+    let (has_dl, dl, freq) = make_deadline(timeout_ms)
+    let spin: u32 = 0
+    while wait_backoff(has_dl, dl, freq, spin) {
+        spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
+        let r = m.try_acquire_as(tid)
+        if !(r is .Timeout) {
+            return r
+        }
+    }
+    .Timeout
+}
+
+/// Wait up to `timeout_ms` to acquire the mutex for the calling OS thread.
+pub fn Mutex.wait(m: Mutex, timeout_ms: u32) -> WaitResult needs { port_guest_mem.GuestMemSys } {
+    m.wait_as(current_tid(), timeout_ms)
+}
+
+/// Release one recursion level on behalf of `tid` (`ReleaseMutex`).
+pub fn Mutex.release_as(m: Mutex, tid: u64) needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if m.addr == 0 { fail .InvalidAddress }
+    let cur = try { port_guest_mem.atomic_load_u64(m.addr + MUTEX_OFF_OWNER, .Acquire)? } catch { e => fail .Memory { cause: e } }
+    if cur != tid || tid == 0 {
+        fail .NotOwner
+    }
+    let rec = try { port_guest_mem.rd_u32(m.addr + MUTEX_OFF_RECURSION)? } catch { e => fail .Memory { cause: e } }
+    if rec > 1 {
+        try { port_guest_mem.atomic_store_u32(m.addr + MUTEX_OFF_RECURSION, rec - 1, .Release)? } catch { e => fail .Memory { cause: e } }
+        return
+    }
+    try {
+        port_guest_mem.atomic_store_u32(m.addr + MUTEX_OFF_RECURSION, 0, .Relaxed)?
+        port_guest_mem.atomic_store_u64(m.addr + MUTEX_OFF_OWNER, 0, .Release)?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+}
+
+/// Release one recursion level for the calling OS thread.
+pub fn Mutex.release(m: Mutex) needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    m.release_as(current_tid())?
+}
+
+/// Mark the mutex abandoned if currently owned by exiting thread `tid`.
+/// The next waiter receives `WaitResult.Abandoned(0)`.
+pub fn Mutex.mark_abandoned(m: Mutex, tid: u64) -> bool needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if m.addr == 0 { fail .InvalidAddress }
+    if tid == 0 || tid == MUTEX_ABANDONED { return false }
+    let cas = try {
+        port_guest_mem.atomic_cas_u64(m.addr + MUTEX_OFF_OWNER, tid, MUTEX_ABANDONED, .AcqRel, .Acquire)?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+    if cas.exchanged {
+        try { port_guest_mem.atomic_store_u32(m.addr + MUTEX_OFF_RECURSION, 0, .Release)? } catch { e => fail .Memory { cause: e } }
+    }
+    cas.exchanged
+}
+
+// ---------------------------------------------------------------------------
+// Semaphore
+// ---------------------------------------------------------------------------
+
+/// Atomic Win32 `Semaphore` referencing an 8-byte backing slot at `addr`.
+@derive(Copy, Eq, Show)
+pub struct Semaphore {
+    pub addr: u64
+}
+
+/// Initialize a `Semaphore` at `addr` with `0 <= initial_count <= max_count` (`max_count > 0`).
+pub fn Semaphore.init_at(
+    addr: u64,
+    initial_count: u32,
+    max_count: u32,
+) -> Semaphore needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if addr == 0 { fail .InvalidAddress }
+    if max_count == 0 || initial_count > max_count {
+        fail .InvalidCount
+    }
+    try {
+        port_guest_mem.atomic_store_u32(addr + SEM_OFF_MAX, max_count, .Relaxed)?
+        port_guest_mem.atomic_store_u32(addr + SEM_OFF_COUNT, initial_count, .Release)?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+    Semaphore { addr }
+}
+
+/// Wrap an already-initialized `Semaphore` backing slot at `addr`.
+pub fn Semaphore.from_addr(addr: u64) -> Semaphore fails { SyncError } {
+    if addr == 0 { fail .InvalidAddress }
+    Semaphore { addr }
+}
+
+/// Return the current available permit count.
+pub fn Semaphore.count(s: Semaphore) -> u32 needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if s.addr == 0 { fail .InvalidAddress }
+    try { port_guest_mem.atomic_load_u32(s.addr + SEM_OFF_COUNT, .Acquire)? } catch { e => fail .Memory { cause: e } }
+}
+
+/// Return the configured maximum permit count.
+pub fn Semaphore.max_count(s: Semaphore) -> u32 needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if s.addr == 0 { fail .InvalidAddress }
+    try { port_guest_mem.atomic_load_u32(s.addr + SEM_OFF_MAX, .Acquire)? } catch { e => fail .Memory { cause: e } }
+}
+
+priv fn sem_try_acquire_nonnull(s: Semaphore) -> bool needs { port_guest_mem.GuestMemSys } {
+    loop {
+        let cur = port_guest_mem.GuestMemSys.atomic_load_u32(s.addr + SEM_OFF_COUNT, ORD_ACQUIRE)
+        if cur == 0 { return false }
+        let expected = cur
+        if port_guest_mem.GuestMemSys.atomic_cas_u32(s.addr + SEM_OFF_COUNT, mut expected, cur - 1, ORD_ACQ_REL, ORD_ACQUIRE) != 0 {
+            return true
+        }
+    }
+}
+
+/// Atomically consume one permit if available, returning `true` on success.
+pub fn Semaphore.try_acquire(s: Semaphore) -> bool needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if s.addr == 0 { fail .InvalidAddress }
+    sem_try_acquire_nonnull(s)
+}
+
+/// Wait up to `timeout_ms` to acquire one semaphore permit.
+pub fn Semaphore.wait(s: Semaphore, timeout_ms: u32) -> WaitResult needs { port_guest_mem.GuestMemSys } {
+    if s.addr == 0 { return .Failed }
+    if sem_try_acquire_nonnull(s) { return .Object0(0) }
+    if timeout_ms == 0 { return .Timeout }
+    let (has_dl, dl, freq) = make_deadline(timeout_ms)
+    let spin: u32 = 0
+    while wait_backoff(has_dl, dl, freq, spin) {
+        spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
+        if sem_try_acquire_nonnull(s) { return .Object0(0) }
+    }
+    .Timeout
+}
+
+/// Release `release_count` permits (`ReleaseSemaphore`), returning the previous count.
+/// Fails with `TooManyPosts` without modifying the count if it would exceed `max_count`.
+pub fn Semaphore.release(
+    s: Semaphore,
+    release_count: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if s.addr == 0 { fail .InvalidAddress }
+    if release_count == 0 { fail .InvalidCount }
+    let max_c = s.max_count()?
+    loop {
+        let cur = try { port_guest_mem.atomic_load_u32(s.addr + SEM_OFF_COUNT, .Acquire)? } catch { e => fail .Memory { cause: e } }
+        if release_count > max_c - cur {
+            fail .TooManyPosts
+        }
+        let next = cur + release_count
+        let cas = try {
+            port_guest_mem.atomic_cas_u32(s.addr + SEM_OFF_COUNT, cur, next, .AcqRel, .Acquire)?
+        } catch {
+            e => fail .Memory { cause: e }
+        }
+        if cas.exchanged { return cur }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CritSec (Win64 RTL_CRITICAL_SECTION, 40 bytes)
+// ---------------------------------------------------------------------------
+
+/// Atomic Win64 `CRITICAL_SECTION` wrapper over guest memory at `addr` (40 bytes).
+@derive(Copy, Eq, Show)
+pub struct CritSec {
+    pub addr: u64
+}
+
+/// Initialize a `CRITICAL_SECTION` at `addr` (`InitializeCriticalSectionAndSpinCount`).
+pub fn CritSec.init(addr: u64, spin_count: u32) -> CritSec needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if addr == 0 { fail .InvalidAddress }
+    try {
+        port_guest_mem.wr_u64(addr + CRITSEC_OFF_DEBUG_INFO, 0)?
+        port_guest_mem.wr_u32(addr + CRITSEC_OFF_RECURSION_COUNT, 0)?
+        port_guest_mem.wr_u64(addr + CRITSEC_OFF_OWNING_THREAD, 0)?
+        port_guest_mem.wr_u64(addr + CRITSEC_OFF_LOCK_SEMAPHORE, 0)?
+        port_guest_mem.wr_u64(addr + CRITSEC_OFF_SPIN_COUNT, (spin_count & CS_SPIN_MASK).to_u64())?
+        port_guest_mem.atomic_store_u32(addr + CRITSEC_OFF_LOCK_COUNT, CS_UNLOCKED_U32, .Release)?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+    CritSec { addr }
+}
+
+/// Wrap an already-initialized `CRITICAL_SECTION` at `addr`.
+pub fn CritSec.from_addr(addr: u64) -> CritSec fails { SyncError } {
+    if addr == 0 { fail .InvalidAddress }
+    CritSec { addr }
+}
+
+/// Read `LockCount` (`-1` when unlocked, `0` when locked).
+pub fn CritSec.lock_count(cs: CritSec) -> i32 needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if cs.addr == 0 { fail .InvalidAddress }
+    let raw = try { port_guest_mem.atomic_load_u32(cs.addr + CRITSEC_OFF_LOCK_COUNT, .Acquire)? } catch { e => fail .Memory { cause: e } }
+    raw.cast_signed()
+}
+
+/// Read `RecursionCount`.
+pub fn CritSec.recursion_count(cs: CritSec) -> i32 needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if cs.addr == 0 { fail .InvalidAddress }
+    let raw = try { port_guest_mem.atomic_load_u32(cs.addr + CRITSEC_OFF_RECURSION_COUNT, .Acquire)? } catch { e => fail .Memory { cause: e } }
+    raw.cast_signed()
+}
+
+/// Read `OwningThread` (`0` when unlocked).
+pub fn CritSec.owning_thread(cs: CritSec) -> u64 needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if cs.addr == 0 { fail .InvalidAddress }
+    try { port_guest_mem.atomic_load_u64(cs.addr + CRITSEC_OFF_OWNING_THREAD, .Acquire)? } catch { e => fail .Memory { cause: e } }
+}
+
+/// Read the configured low-24-bit `SpinCount`.
+pub fn CritSec.spin_count(cs: CritSec) -> u32 needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if cs.addr == 0 { fail .InvalidAddress }
+    let raw = try { port_guest_mem.rd_u64(cs.addr + CRITSEC_OFF_SPIN_COUNT)? } catch { e => fail .Memory { cause: e } }
+    (raw & CS_SPIN_MASK.to_u64()).to_u32()
+}
+
+/// Attempt to enter the critical section on behalf of `tid` without blocking.
+pub fn CritSec.try_enter_as(cs: CritSec, tid: u64) -> bool needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if cs.addr == 0 { fail .InvalidAddress }
+    if tid == 0 { return false }
+    let owner = try { port_guest_mem.atomic_load_u64(cs.addr + CRITSEC_OFF_OWNING_THREAD, .Relaxed)? } catch { e => fail .Memory { cause: e } }
+    if owner == tid {
+        let rec = cs.recursion_count()?
+        if rec == std.i32.MAX { fail .RecursionOverflow }
+        try {
+            port_guest_mem.atomic_store_u32(cs.addr + CRITSEC_OFF_RECURSION_COUNT, (rec + 1).cast_unsigned(), .Release)?
+        } catch {
+            e => fail .Memory { cause: e }
+        }
+        return true
+    }
+    let cas = try {
+        port_guest_mem.atomic_cas_u32(cs.addr + CRITSEC_OFF_LOCK_COUNT, CS_UNLOCKED_U32, CS_LOCKED_U32, .AcqRel, .Acquire)?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+    if cas.exchanged {
+        try {
+            port_guest_mem.atomic_store_u64(cs.addr + CRITSEC_OFF_OWNING_THREAD, tid, .Relaxed)?
+            port_guest_mem.atomic_store_u32(cs.addr + CRITSEC_OFF_RECURSION_COUNT, 1, .Release)?
+        } catch {
+            e => fail .Memory { cause: e }
+        }
+        return true
+    }
+    false
+}
+
+/// Attempt to enter the critical section for the calling OS thread without blocking.
+pub fn CritSec.try_enter(cs: CritSec) -> bool needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    cs.try_enter_as(current_tid())?
+}
+
+/// Enter the critical section for `tid`, timing out after `timeout_ms` (returns `false` on timeout).
+pub fn CritSec.enter_timeout_as(
+    cs: CritSec,
+    tid: u64,
+    timeout_ms: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if cs.try_enter_as(tid)? { return true }
+    if timeout_ms == 0 { return false }
+    let (has_dl, dl, freq) = make_deadline(timeout_ms)
+    let spin: u32 = 0
+    while wait_backoff(has_dl, dl, freq, spin) {
+        spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
+        if cs.try_enter_as(tid)? { return true }
+    }
+    false
+}
+
+/// Enter the critical section for the calling OS thread (`EnterCriticalSection`).
+pub fn CritSec.enter(cs: CritSec) needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    let _ = cs.enter_timeout_as(current_tid(), INFINITE)?
+}
+
+/// Leave one recursion level on behalf of `tid` (`LeaveCriticalSection`).
+pub fn CritSec.leave_as(cs: CritSec, tid: u64) needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if cs.addr == 0 { fail .InvalidAddress }
+    let owner = try { port_guest_mem.atomic_load_u64(cs.addr + CRITSEC_OFF_OWNING_THREAD, .Acquire)? } catch { e => fail .Memory { cause: e } }
+    if owner != tid || tid == 0 {
+        fail .NotOwner
+    }
+    let rec = cs.recursion_count()?
+    if rec > 1 {
+        try {
+            port_guest_mem.atomic_store_u32(cs.addr + CRITSEC_OFF_RECURSION_COUNT, (rec - 1).cast_unsigned(), .Release)?
+        } catch {
+            e => fail .Memory { cause: e }
+        }
+        return
+    }
+    try {
+        port_guest_mem.atomic_store_u32(cs.addr + CRITSEC_OFF_RECURSION_COUNT, 0, .Relaxed)?
+        port_guest_mem.atomic_store_u64(cs.addr + CRITSEC_OFF_OWNING_THREAD, 0, .Relaxed)?
+        port_guest_mem.atomic_store_u32(cs.addr + CRITSEC_OFF_LOCK_COUNT, CS_UNLOCKED_U32, .Release)?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+}
+
+/// Leave one recursion level for the calling OS thread.
+pub fn CritSec.leave(cs: CritSec) needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    cs.leave_as(current_tid())?
+}
+
+/// Clear all 40 bytes of a `CRITICAL_SECTION` (`DeleteCriticalSection`).
+pub fn CritSec.delete(cs: CritSec) needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if cs.addr == 0 { fail .InvalidAddress }
+    try { port_guest_mem.zero(cs.addr, CRITSEC_SIZE)? } catch { e => fail .Memory { cause: e } }
+}
+
+// ---------------------------------------------------------------------------
+// SrwLock (Win64 RTL_SRWLOCK, 8 bytes, non-recursive)
+// ---------------------------------------------------------------------------
+
+/// Atomic Win64 slim reader/writer lock referencing an 8-byte word at `addr`.
+@derive(Copy, Eq, Show)
+pub struct SrwLock {
+    pub addr: u64
+}
+
+/// Initialize an `SRWLOCK` at `addr` to `SRWLOCK_INIT` (`0`).
+pub fn SrwLock.init(addr: u64) -> SrwLock needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if addr == 0 { fail .InvalidAddress }
+    try { port_guest_mem.atomic_store_u64(addr, SRWLOCK_INIT, .Release)? } catch { e => fail .Memory { cause: e } }
+    SrwLock { addr }
+}
+
+/// Wrap an already-initialized `SRWLOCK` word at `addr`.
+pub fn SrwLock.from_addr(addr: u64) -> SrwLock fails { SyncError } {
+    if addr == 0 { fail .InvalidAddress }
+    SrwLock { addr }
+}
+
+/// True iff currently held exclusively.
+pub fn SrwLock.is_exclusive(l: SrwLock) -> bool needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if l.addr == 0 { fail .InvalidAddress }
+    let v = try { port_guest_mem.atomic_load_u64(l.addr, .Acquire)? } catch { e => fail .Memory { cause: e } }
+    (v & SRW_EXCLUSIVE_BIT) != 0
+}
+
+/// Return the number of active shared readers (`0` when unlocked or held exclusively).
+pub fn SrwLock.shared_count(l: SrwLock) -> u64 needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if l.addr == 0 { fail .InvalidAddress }
+    let v = try { port_guest_mem.atomic_load_u64(l.addr, .Acquire)? } catch { e => fail .Memory { cause: e } }
+    if (v & SRW_EXCLUSIVE_BIT) != 0 { return 0 }
+    v & SRW_READER_MASK
+}
+
+/// Attempt to acquire the lock exclusively without blocking (`TryAcquireSRWLockExclusive`).
+pub fn SrwLock.try_acquire_exclusive(l: SrwLock) -> bool needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if l.addr == 0 { fail .InvalidAddress }
+    let cas = try {
+        port_guest_mem.atomic_cas_u64(l.addr, 0, SRW_EXCLUSIVE_BIT, .AcqRel, .Acquire)?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+    cas.exchanged
+}
+
+/// Acquire exclusively, returning `false` if `timeout_ms` expires.
+pub fn SrwLock.acquire_exclusive_timeout(
+    l: SrwLock,
+    timeout_ms: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if l.try_acquire_exclusive()? { return true }
+    if timeout_ms == 0 { return false }
+    let (has_dl, dl, freq) = make_deadline(timeout_ms)
+    let spin: u32 = 0
+    while wait_backoff(has_dl, dl, freq, spin) {
+        spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
+        if l.try_acquire_exclusive()? { return true }
+    }
+    false
+}
+
+/// Acquire exclusively (`AcquireSRWLockExclusive`).
+pub fn SrwLock.acquire_exclusive(l: SrwLock) needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    let _ = l.acquire_exclusive_timeout(INFINITE)?
+}
+
+/// Release exclusive ownership (`ReleaseSRWLockExclusive`).
+pub fn SrwLock.release_exclusive(l: SrwLock) needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if l.addr == 0 { fail .InvalidAddress }
+    loop {
+        let cur = try { port_guest_mem.atomic_load_u64(l.addr, .Acquire)? } catch { e => fail .Memory { cause: e } }
+        if (cur & SRW_EXCLUSIVE_BIT) == 0 {
+            fail .NotLocked
+        }
+        let next = cur & (std.u64.MAX ^ SRW_EXCLUSIVE_BIT)
+        let cas = try {
+            port_guest_mem.atomic_cas_u64(l.addr, cur, next, .AcqRel, .Acquire)?
+        } catch {
+            e => fail .Memory { cause: e }
+        }
+        if cas.exchanged { return }
+    }
+}
+
+/// Attempt to acquire shared ownership without blocking (`TryAcquireSRWLockShared`).
+pub fn SrwLock.try_acquire_shared(l: SrwLock) -> bool needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if l.addr == 0 { fail .InvalidAddress }
+    loop {
+        let cur = try { port_guest_mem.atomic_load_u64(l.addr, .Acquire)? } catch { e => fail .Memory { cause: e } }
+        if (cur & (SRW_EXCLUSIVE_BIT | SRW_WRITER_WAIT_BIT)) != 0 {
+            return false
+        }
+        let readers = cur & SRW_READER_MASK
+        if readers == SRW_READER_MASK {
+            fail .RecursionOverflow
+        }
+        let cas = try {
+            port_guest_mem.atomic_cas_u64(l.addr, cur, cur + 1, .AcqRel, .Acquire)?
+        } catch {
+            e => fail .Memory { cause: e }
+        }
+        if cas.exchanged { return true }
+    }
+}
+
+/// Acquire shared ownership, returning `false` if `timeout_ms` expires.
+pub fn SrwLock.acquire_shared_timeout(
+    l: SrwLock,
+    timeout_ms: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if l.try_acquire_shared()? { return true }
+    if timeout_ms == 0 { return false }
+    let (has_dl, dl, freq) = make_deadline(timeout_ms)
+    let spin: u32 = 0
+    while wait_backoff(has_dl, dl, freq, spin) {
+        spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
+        if l.try_acquire_shared()? { return true }
+    }
+    false
+}
+
+/// Acquire shared ownership (`AcquireSRWLockShared`).
+pub fn SrwLock.acquire_shared(l: SrwLock) needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    let _ = l.acquire_shared_timeout(INFINITE)?
+}
+
+/// Release one shared reader count (`ReleaseSRWLockShared`).
+pub fn SrwLock.release_shared(l: SrwLock) needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if l.addr == 0 { fail .InvalidAddress }
+    loop {
+        let cur = try { port_guest_mem.atomic_load_u64(l.addr, .Acquire)? } catch { e => fail .Memory { cause: e } }
+        let readers = cur & SRW_READER_MASK
+        if (cur & SRW_EXCLUSIVE_BIT) != 0 || readers == 0 {
+            fail .NotLocked
+        }
+        let cas = try {
+            port_guest_mem.atomic_cas_u64(l.addr, cur, cur - 1, .AcqRel, .Acquire)?
+        } catch {
+            e => fail .Memory { cause: e }
+        }
+        if cas.exchanged { return }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SyncRegion: lightweight PROT_RW bump allocator for atomic state slots
+// ---------------------------------------------------------------------------
+
+/// `PROT_RW` backing slab for allocating aligned `Event`/`Mutex`/`Semaphore`/
+/// `CritSec`/`SrwLock` state slots without mapping one page per primitive.
+@derive(Copy, Eq, Show)
+pub struct SyncRegion {
+    priv base: u64
+    priv len: u64
+    priv cursor: u64
+    priv freed: bool
+}
+
+/// Map a zero-initialized `PROT_RW` sync-state region of at least `min_bytes`.
+pub fn SyncRegion.create(min_bytes: u64) -> SyncRegion needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0 { 4096 } else { ps }
+    let want = if min_bytes == 0 { eff_ps } else { min_bytes }
+    let len = try { port_bytes.align_up_u64(want, eff_ps)? } catch { _ => fail .InvalidCount }
+    let base = try {
+        port_guest_mem.vm_alloc(0, len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+    try { port_guest_mem.zero(base, len)? } catch { e => fail .Memory { cause: e } }
+    SyncRegion { base, len, cursor: 0, freed: false }
+}
+
+/// Bump-allocate an aligned slot of `bytes` (`align` power of two, default >= 8).
+pub fn SyncRegion.alloc_slot(mut r: SyncRegion, bytes: u64, align: u64) -> u64 fails { SyncError } {
+    if r.freed { fail .InvalidAddress }
+    if bytes == 0 { fail .InvalidCount }
+    let eff_align = if align < 8 { 8 } else { align }
+    let start = try { port_bytes.align_up_u64(r.cursor, eff_align)? } catch { _ => fail .InvalidCount }
+    let end = try { port_bytes.checked_add_u64(start, bytes)? } catch { _ => fail .InvalidCount }
+    if end > r.len { fail .InvalidCount }
+    r.cursor = end
+    r.base + start
+}
+
+/// Unmap the `SyncRegion`. Safe to call more than once.
+pub fn SyncRegion.destroy(mut r: SyncRegion) needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    if r.freed { return }
+    r.freed = true
+    if r.base != 0 && r.len != 0 {
+        try { port_guest_mem.vm_free(r.base, r.len)? } catch { e => fail .Memory { cause: e } }
+    }
+    r.base = 0
+    r.len = 0
+    r.cursor = 0
+}

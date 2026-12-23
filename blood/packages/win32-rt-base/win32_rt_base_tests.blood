@@ -1,0 +1,799 @@
+/// Unit and integration tests for `win32_rt_base`.
+namespace win32_rt_base
+
+@overflow(wrap)
+priv fn decode_b_target(pc: u64, word: u32) -> u64 {
+    let imm26 = (word & 0x03FF_FFFFu32).to_i64()
+    let signed_words = if (imm26 & 0x0200_0000) != 0 { imm26 - 0x0400_0000 } else { imm26 }
+    (pc.to_i64() + (signed_words * 4)).to_u64()
+}
+
+@overflow(wrap)
+priv fn elapsed_ms_since(start_ticks: u64, freq: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if freq == 0 { return 0 }
+    let now = port_guest_mem.cntvct_ordered()
+    let diff = now - start_ticks
+    (diff * 1000) / freq
+}
+
+priv fn assert_str_err<T>(res: Result<T, StringError>, expected: StringError) {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn assert_heap_err<T>(res: Result<T, HeapError>, expected: HeapError) {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn assert_vfs_err<T>(res: Result<T, VfsError>, expected: VfsError) {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn assert_handle_err<T>(res: Result<T, HandleError>, expected: HandleError) {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn assert_sync_err<T>(res: Result<T, SyncError>, expected: SyncError) {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn assert_stub_err<T>(res: Result<T, StubError>, expected: StubError) {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+test "tls slot reservations and app identity defaults" {
+    assert ABI_VERSION == 1
+    assert TLS_SLOT_TEB == 0
+    assert TLS_SLOT_CUR_CPU == 1
+    assert TLS_SLOT_CALL_CTX == 2
+    assert TLS_SLOT_LAST_ERROR == 3
+    assert TLS_SLOT_EH_FIRST == 8
+    assert TLS_SLOT_EH_LAST == 9
+
+    let id = AppIdentity.default_identity()
+    assert id.app_name == "Translator"
+    assert id.computer_name == "WIN64PORT"
+    assert id.log_dir_name == "Translator"
+
+    provide { port_guest_mem.GuestMemSys } {
+        let teb = port_guest_mem.vm_alloc(0, win32_abi_core.TEB_SIZE, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(teb, win32_abi_core.TEB_SIZE)?
+
+        tls_set_teb(teb)
+        tls_set_cur_cpu(0x1111_2222)
+        tls_set_call_ctx(0x3333_4444)
+        tls_set_last_error(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+
+        assert tls_get_teb() == teb
+        assert tls_get_cur_cpu() == 0x1111_2222
+        assert tls_get_call_ctx() == 0x3333_4444
+        assert tls_get_last_error() == 122
+        assert port_guest_mem.rd_u32(teb + win32_abi_core.TEB_LAST_ERROR)? == 122
+
+        tls_set_teb(0)
+        tls_set_cur_cpu(0)
+        tls_set_call_ctx(0)
+        tls_set_last_error(0)
+        port_guest_mem.vm_free(teb, win32_abi_core.TEB_SIZE)?
+    }
+}
+
+test "handle table insert get dup close stale and invalid" {
+    assert HANDLE_BASE == 0x100
+    assert CURRENT_PROCESS == 0xFFFF_FFFF_FFFF_FFFF
+    assert CURRENT_THREAD == 0xFFFF_FFFF_FFFF_FFFE
+    assert INVALID_HANDLE_VALUE == 0xFFFF_FFFF_FFFF_FFFF
+    assert is_pseudo_handle(CURRENT_PROCESS)
+    assert is_pseudo_handle(CURRENT_THREAD)
+    assert !is_pseudo_handle(0)
+    assert !is_pseudo_handle(0x100)
+
+    let table: HandleTable<u64> = HandleTable.with_capacity(8)
+    assert table.handle_count() == 0
+    assert table.object_count() == 0
+
+    // Reject null, invalid, pseudo-handles, unaligned, and below-base values.
+    for bad in [0u64, 4, 0xFC, 0x101, 0x102, 0x103, INVALID_HANDLE_VALUE, CURRENT_THREAD, 0x0100_0000_0000_0100] {
+        assert !is_valid_handle_bits(bad)
+        assert !table.is_live(bad)
+        assert table.get(bad).is_none()
+        assert table.refcount(bad) == 0
+        assert_handle_err(try table.close(bad), .InvalidHandle)
+        assert_handle_err(try table.duplicate(bad, false), .InvalidHandle)
+    }
+
+    let h1 = table.insert(.File, 10)?
+    let h2 = table.insert(.Event, 20)?
+    assert h1 == 0x100
+    assert h2 == 0x104
+    assert (h1 & 3) == 0 && (h2 & 3) == 0
+    assert table.handle_count() == 2
+    assert table.object_count() == 2
+    assert table.kind_of(h1) == .Some(.File)
+    assert table.contains_kind(h2, .Event)
+    assert !table.contains_kind(h2, .Mutex)
+    assert table.refcount(h1) == 1
+
+    // Exercise get and get_mut + duplicate sharing.
+    assert table.get(h1) is .Some(v1) && v1 == 10
+    let dup = table.duplicate(h1, true)?
+    assert dup == 0x108
+    assert table.flags(dup) == .Some(HANDLE_FLAG_INHERIT)
+    assert table.flags(h1) == .Some(0)
+    assert table.refcount(h1) == 2
+    assert table.refcount(dup) == 2
+    assert table.handle_count() == 3
+    assert table.object_count() == 2
+
+    let prev = table.get_mut(h1) { (mut x: u64) -> u64 =>
+        let old = x
+        x = 99
+        old
+    }
+    assert prev == .Some(10)
+    assert table.get(dup) is .Some(vd) && vd == 99
+
+    // Protect-from-close flag blocks closing until cleared.
+    table.set_flags(h1, HANDLE_FLAG_PROTECT_FROM_CLOSE, HANDLE_FLAG_PROTECT_FROM_CLOSE)?
+    assert_handle_err(try table.close(h1), .ProtectedFromClose)
+    assert table.is_live(h1)
+    table.set_flags(h1, HANDLE_FLAG_PROTECT_FROM_CLOSE, 0)?
+
+    // Closing h1 invalidates h1 while keeping dup alive.
+    let out1 = table.close(h1)?
+    assert out1 == .Released { kind: .File, remaining_refs: 1 }
+    assert !table.is_live(h1)
+    assert table.get(h1).is_none()
+    assert_handle_err(try table.close(h1), .InvalidHandle)
+    assert table.is_live(dup)
+    assert table.refcount(dup) == 1
+
+    // Reusing slot 0 increments its generation so stale h1 (0x100) stays rejected.
+    let h3 = table.insert(.Mutex, 30)?
+    assert h3 != h1
+    assert (h3 & 0x00FF_FFFF) == 0x100
+    assert (h3 >> 24) == 1
+    assert !table.is_live(h1)
+    assert table.is_live(h3)
+    assert table.get(h3) is .Some(v3) && v3 == 30
+
+    // Closing dup destroys the shared payload and returns it.
+    let out_dup = table.close(dup)?
+    assert out_dup == .Destroyed { kind: .File, value: 99 }
+    assert table.handle_count() == 2
+    assert table.object_count() == 2
+
+    // Cover every HandleKind variant.
+    let kinds: [HandleKind; 12] = [
+        .File, .Event, .Mutex, .Semaphore, .Timer, .Thread,
+        .Process, .Section, .Find, .Heap, .Key, .Other,
+    ]
+    for i in 0..12 {
+        let hk = table.insert(kinds[i], i)?
+        assert table.kind_of(hk) == .Some(kinds[i])
+        let _ = table.close(hk)?
+    }
+    assert HandleError.InvalidHandle.win32_code() == win32_abi_core.ERROR_INVALID_HANDLE
+
+    // Non-Copy owned payload (`str`) works with get/get_mut/duplicate/close.
+    let st: HandleTable<str> = HandleTable.new()
+    let hs = st.insert(.Key, "alpha-value-longer-than-23-bytes")?
+    let hs_dup = st.duplicate(hs, false)?
+    let _ = st.get_mut(hs) { (mut s: str) -> () => s.push("-ok") }
+    assert st.get(hs_dup) is .Some(vs) && vs == "alpha-value-longer-than-23-bytes-ok"
+    assert st.close(hs)? == .Released { kind: .Key, remaining_refs: 1 }
+    assert st.close(hs_dup)? == .Destroyed { kind: .Key, value: "alpha-value-longer-than-23-bytes-ok" }
+}
+
+test "guest heap alloc zero realloc free alignment large validate and destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        // Executable heaps must be refused.
+        assert_heap_err(try GuestHeap.create(HEAP_CREATE_ENABLE_EXECUTE, 0, 0), .ExecuteDisallowed)
+        assert_heap_err(try GuestHeap.create(0, 65536, 4096), .InvalidLimits)
+
+        let heap = GuestHeap.create(0, 65536, 0)?
+        assert heap.validate(0)
+        assert !heap.is_destroyed()
+
+        // Zero-byte allocation produces a unique 16-byte-aligned non-null pointer.
+        let z0 = heap.alloc(0, 0)?
+        let z1 = heap.alloc(0, 0)?
+        assert z0 != 0 && z1 != 0 && z0 != z1
+        assert port_bytes.is_aligned_u64(z0, 16)
+        assert port_bytes.is_aligned_u64(z1, 16)
+        assert heap.size(z0)? == 0
+        heap.free(z0)?
+        heap.free(z1)?
+
+        // 16-byte alignment across slab, boundary, and medium sizes.
+        let sizes: [u64; 10] = [1, 3, 15, 16, 17, 31, 4079, 4080, 4081, 32769]
+        let ptrs: Vec<u64> = Vec.new()
+        for sz in sizes {
+            let p = heap.alloc(HEAP_ZERO_MEMORY, sz)?
+            assert p != 0 && (p & 15) == 0
+            assert heap.size(p)? == sz
+            assert heap.validate(p)
+            assert port_guest_mem.rd_u8(p)? == 0u8
+            assert port_guest_mem.rd_u8(p + sz - 1)? == 0u8
+            port_guest_mem.wr_u8(p, 0x5Au8)?
+            ptrs.push(p)
+        }
+        assert heap.validate(0)
+
+        // Slab reuse + HEAP_ZERO_MEMORY wipes previous payload bytes.
+        let recycled_target = ptrs[2] // 15 bytes (slot 32)
+        port_guest_mem.fill(recycled_target, 0xEEu8, 15)?
+        heap.free(recycled_target)?
+        let recycled = heap.alloc(HEAP_ZERO_MEMORY, 15)?
+        assert recycled == recycled_target
+        for i in 0..15 {
+            assert port_guest_mem.rd_u8(recycled + i)? == 0u8
+        }
+        heap.free(recycled)?
+        for i in 0..ptrs.len() {
+            if i != 2 {
+                heap.free(ptrs[i])?
+            }
+        }
+        assert heap.stats().live_blocks == 0
+        assert heap.validate(0)
+
+        // Realloc: in-place within slot, in-place grow into free space, fail in-place, relocate.
+        let m1 = heap.alloc(0, 8192)?
+        let m2 = heap.alloc(0, 8192)?
+        port_guest_mem.wr_u64(m1, 0x1122_3344_5566_7788)?
+        port_guest_mem.wr_u64(m1 + 8184, 0xAABB_CCDD_EEFF_0011)?
+
+        // Blocked by m2 -> HEAP_REALLOC_IN_PLACE_ONLY fails leaving m1 intact.
+        assert_heap_err(try heap.realloc(HEAP_REALLOC_IN_PLACE_ONLY, m1, 16384), .CannotReallocInPlace)
+        assert heap.size(m1)? == 8192
+        assert port_guest_mem.rd_u64(m1)? == 0x1122_3344_5566_7788
+
+        // Relocating realloc preserves bytes and zeroes added tail.
+        let m1_moved = heap.realloc(HEAP_ZERO_MEMORY, m1, 16384)?
+        assert m1_moved != m1 && (m1_moved & 15) == 0
+        assert heap.size(m1_moved)? == 16384
+        assert port_guest_mem.rd_u64(m1_moved)? == 0x1122_3344_5566_7788
+        assert port_guest_mem.rd_u64(m1_moved + 8184)? == 0xAABB_CCDD_EEFF_0011
+        assert port_guest_mem.rd_u64(m1_moved + 8192)? == 0
+        assert port_guest_mem.rd_u64(m1_moved + 16376)? == 0
+
+        // Free m2, allocate m3 then free bump tail and grow m1_moved in place (at segment bump).
+        let m1_grown = heap.realloc(HEAP_REALLOC_IN_PLACE_ONLY | HEAP_ZERO_MEMORY, m1_moved, 24576)?
+        assert m1_grown == m1_moved
+        assert heap.size(m1_grown)? == 24576
+        assert port_guest_mem.rd_u64(m1_grown + 24568)? == 0
+
+        // Shrink keeps pointer and updates exact requested size.
+        let m1_shrunk = heap.realloc(0, m1_grown, 5000)?
+        assert m1_shrunk == m1_grown
+        assert heap.size(m1_shrunk)? == 5000
+        heap.free(m2)?
+        heap.free(m1_shrunk)?
+
+        // Large allocation (> 256 KiB) uses dedicated vm_alloc and unmaps on free.
+        let mapped_before = heap.stats().mapped_bytes
+        let big_size = HEAP_LARGE_THRESHOLD + 4096
+        let big = heap.alloc(HEAP_ZERO_MEMORY, big_size)?
+        assert (big & 15) == 0
+        assert heap.stats().large_count == 1
+        assert heap.stats().mapped_bytes > mapped_before
+        assert port_guest_mem.rd_u64(big + big_size - 8)? == 0
+        heap.free(big)?
+        assert heap.stats().large_count == 0
+        assert heap.stats().mapped_bytes == mapped_before
+
+        // Double free, interior pointer, and header corruption detection.
+        assert_heap_err(try heap.free(big), .InvalidPointer)
+        let guard = heap.alloc(0, 64)?
+        assert_heap_err(try heap.free(guard + 16), .InvalidPointer)
+        assert !heap.validate(guard + 16)
+        let saved_magic = port_guest_mem.rd_u32(guard - 16)?
+        port_guest_mem.wr_u32(guard - 16, 0xBAD0_BAD0)?
+        assert !heap.validate(guard)
+        assert !heap.validate(0)
+        port_guest_mem.wr_u32(guard - 16, saved_magic)?
+        assert heap.validate(guard)
+        heap.free(guard)?
+        heap.free(0)? // NULL free is a Win32 no-op.
+
+        // Destroy is idempotent and blocks subsequent allocations.
+        heap.destroy()?
+        assert heap.is_destroyed()
+        assert !heap.validate(0)
+        assert_heap_err(try heap.alloc(0, 16), .Destroyed)
+        heap.destroy()?
+
+        // Fixed max_size heap enforces budget honestly.
+        let capped = GuestHeap.create(0, 4096, 4096)?
+        assert_heap_err(try capped.alloc(0, 8192), .OutOfMemory)
+        capped.destroy()?
+    }
+}
+
+test "strings utf16le surrogate pairs sizing truncation and unaligned guest va" {
+    assert StringError.InsufficientBuffer { required: 5 }.win32_code() == win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+    assert win32_abi_core.ERROR_INSUFFICIENT_BUFFER == 122
+
+    // Pure UTF-16LE round-trip with BMP and supplementary-plane surrogate pairs (U+1F680).
+    let sample = "Hi\u{00E9}\u{1F680}!"
+    assert utf16_code_unit_len(sample) == 6 // H, i, é, D83D, DE80, !
+    let enc = utf8_to_utf16le(sample)
+    assert enc.len() == 12
+    assert std.bytes.load_u16_le(enc.view_of(), 6) == 0xD83Du16
+    assert std.bytes.load_u16_le(enc.view_of(), 8) == 0xDE80u16
+    assert utf16le_to_utf8(enc.view_of())? == sample
+
+    // Reject odd length and unpaired surrogates; lossy replaces with U+FFFD.
+    let odd: [u8; 3] = [0x41, 0x00, 0x42]
+    assert_str_err(try utf16le_to_utf8(odd), .InvalidUtf16)
+    let lone_hi: [u8; 4] = [0x41, 0x00, 0x00, 0xD8]
+    assert_str_err(try utf16le_to_utf8(lone_hi), .InvalidUtf16)
+    assert utf16le_to_utf8_lossy(lone_hi)? == "A\u{FFFD}"
+
+    provide { port_guest_mem.GuestMemSys } {
+        let page = port_guest_mem.vm_alloc(0, 4096, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.fill(page, 0xCCu8, 256)?
+
+        // Exact sizing (ERROR_INSUFFICIENT_BUFFER) leaves buffer untouched.
+        assert_str_err(try write_cstr_u8(0, 0, "abc"), .InsufficientBuffer { required: 4 })
+        assert_str_err(try write_cstr_u8(0, 4, "abc"), .NullPointer)
+        assert_str_err(try write_cstr_u8(page, 3, "abc"), .InsufficientBuffer { required: 4 })
+        assert port_guest_mem.rd_u8(page)? == 0xCCu8
+
+        assert_str_err(try write_wstr_u16(0, 0, sample), .InsufficientBuffer { required: 7 })
+        assert_str_err(try write_wstr_u16(page + 1, 6, sample), .InsufficientBuffer { required: 7 })
+        assert port_guest_mem.rd_u8(page + 1)? == 0xCCu8
+
+        // Odd-aligned guest address round-trip for both narrow and wide strings.
+        let wn = write_cstr_u8(page + 1, 4, "abc")?
+        assert wn == 3
+        assert cstr_len_u8(page + 1, 4)? == 3
+        assert read_cstr_u8(page + 1, 4)? == "abc"
+        assert_str_err(try read_cstr_u8(page + 1, 3), .Unterminated)
+
+        let ww = write_wstr_u16(page + 17, 7, sample)?
+        assert ww == 6
+        assert wstr_len_u16(page + 17, 7)? == 6
+        assert read_wstr_u16(page + 17, 7)? == sample
+        assert_str_err(try read_wstr_u16(page + 17, 6), .Unterminated)
+
+        // Truncation: never splits a UTF-16 surrogate pair or UTF-8 multibyte sequence.
+        // sample units: [0]=H, [1]=i, [2]=é, [3]=D83D, [4]=DE80, [5]=!
+        // cap_units = 5 -> max_payload = 4 -> index 3 is high surrogate -> drops to 3 units + NUL.
+        let tw = write_wstr_u16_trunc(page + 64, 5, sample)?
+        assert tw == WriteOutcome { written: 3, required: 7, truncated: true }
+        assert read_wstr_u16(page + 64, 5)? == "Hi\u{00E9}"
+
+        // cap_units = 6 -> max_payload = 5 -> full surrogate pair fits!
+        let tw2 = write_wstr_u16_trunc(page + 64, 6, sample)?
+        assert tw2 == WriteOutcome { written: 5, required: 7, truncated: true }
+        assert read_wstr_u16(page + 64, 6)? == "Hi\u{00E9}\u{1F680}"
+
+        let tc = write_cstr_u8_trunc(page + 128, 4, "A\u{1F680}B")?
+        assert tc == WriteOutcome { written: 1, required: 7, truncated: true }
+        assert read_cstr_u8(page + 128, 4)? == "A"
+
+        // UNICODE_STRING & ANSI_STRING readers.
+        let hdr_u = Vec.zeroed_u8(win32_abi_core.UNICODE_STRING_SIZE)
+        let us = win32_abi_core.UnicodeString { length: 12, maximum_length: 14, reserved: 0, buffer: page + 17 }
+        us.write_le(mut hdr_u.view_of_mut(), 0)?
+        port_guest_mem.write_from(page + 192, hdr_u.view_of())?
+        assert read_unicode_string(page + 192, 16)? == sample
+
+        let hdr_a = Vec.zeroed_u8(win32_abi_core.ANSI_STRING_SIZE)
+        let ans = win32_abi_core.AnsiString { length: 3, maximum_length: 4, reserved: 0, buffer: page + 1 }
+        ans.write_le(mut hdr_a.view_of_mut(), 0)?
+        port_guest_mem.write_from(page + 224, hdr_a.view_of())?
+        assert read_ansi_string(page + 224, 16)? == "abc"
+
+        port_guest_mem.vm_free(page, 4096)?
+    }
+}
+
+test "vfs normalization env resolution drive routing traversal blocking and ci lookup" {
+    // Pure precedence: TRANSLATOR_HOME > AW2_DRIVE_C > HOME/Translator.
+    assert resolve_drive_c_from(.Some("/opt/primary"), .Some("/opt/legacy"), .Some("/opt/home")) == .Some("/opt/primary")
+    assert resolve_drive_c_from(.None, .Some("/opt/legacy"), .Some("/opt/home")) == .Some("/opt/legacy")
+    assert resolve_drive_c_from(.Some(""), .None, .Some("/opt/home")) == .Some("/opt/home/Translator")
+    assert resolve_drive_c_from(.None, .None, .None).is_none()
+
+    let env_map = std.sys.EnvMap.from([
+        ("TRANSLATOR_HOME", "/opt/tr_root"),
+        ("AW2_DRIVE_C", "/opt/legacy_root"),
+    ])?
+    provide { std.sys.Env.Fixed(move env_map) } {
+        let cfg = VfsConfig.from_env("/opt/fb", "C:\\", .None)?
+        assert cfg.drive_c == "/opt/tr_root"
+    }
+    let env_legacy = std.sys.EnvMap.from([("AW2_DRIVE_C", "/opt/legacy_root")])?
+    provide { std.sys.Env.Fixed(move env_legacy) } {
+        let cfg = VfsConfig.from_env("/opt/fb", "C:\\", .None)?
+        assert cfg.drive_c == "/opt/legacy_root"
+    }
+    provide { std.sys.Env.Empty } {
+        let cfg = VfsConfig.from_env("/opt/fb", "C:\\", .None)?
+        assert cfg.drive_c == "/opt/fb/Translator"
+    }
+
+    // Normalization & verbatim/device prefixes.
+    assert normalize_win_path("c:/Windows//System32/./kernel32.dll", "C:\\")? == "C:\\Windows\\System32\\kernel32.dll"
+    assert normalize_win_path("\\\\?\\C:\\Foo\\Bar\\..\\Baz.txt", "C:\\")? == "C:\\Foo\\Baz.txt"
+    assert normalize_win_path("\\\\.\\c:\\Temp\\file.bin", "C:\\")? == "C:\\Temp\\file.bin"
+    assert normalize_win_path("\\??\\C:\\Windows\\..", "C:\\")? == "C:\\"
+    assert normalize_win_path("//?/C:/Alpha/Beta", "C:\\")? == "C:\\Alpha\\Beta"
+    assert normalize_win_path("sub\\..\\data.bin", "C:\\Game\\Bin")? == "C:\\Game\\Bin\\data.bin"
+    assert normalize_win_path("\\RootFile.txt", "D:\\Work")? == "D:\\RootFile.txt"
+    assert normalize_win_path("D:rel.txt", "D:\\Work")? == "D:\\Work\\rel.txt"
+    assert normalize_win_path("D:rel.txt", "C:\\Work")? == "D:\\rel.txt"
+    assert ascii_eq_ignore_case("Kernel32.DLL", "kernel32.dll")
+    assert win_path_eq("c:/windows/SYSTEM32", "\\\\?\\C:\\Windows\\System32", "C:\\")?
+
+    // Traversal escapes & invalid/unsupported paths blocked.
+    assert_vfs_err(try normalize_win_path("C:\\..\\etc\\passwd", "C:\\"), .EscapesRoot)
+    assert_vfs_err(try normalize_win_path("C:\\a\\..\\..\\secret", "C:\\"), .EscapesRoot)
+    assert_vfs_err(try normalize_win_path("..\\..\\secret", "C:\\a"), .EscapesRoot)
+    assert_vfs_err(try normalize_win_path("\\\\?\\C:\\..\\etc", "C:\\"), .EscapesRoot)
+    assert_vfs_err(try normalize_win_path("\\..\\etc", "C:\\dir"), .EscapesRoot)
+    assert_vfs_err(try normalize_win_path("\\\\server\\share\\file", "C:\\"), .UnsupportedPath)
+    assert_vfs_err(try normalize_win_path("\\\\?\\UNC\\server\\share", "C:\\"), .UnsupportedPath)
+    assert_vfs_err(try normalize_win_path("", "C:\\"), .EmptyPath)
+
+    // Mount & drive-letter routing + host_to_win.
+    let cfg = VfsConfig {
+        drive_c: "/tmp/vfs_drive_c"
+        cwd_win: "C:\\Game"
+        game_dir: .Some("/tmp/vfs_game_root")
+    }
+    let vfs = Vfs.new(move cfg)?
+    vfs.mount_drive('d', "/tmp/vfs_data_d")?
+    assert vfs.cwd() == "C:\\Game"
+    assert vfs.resolve("C:\\Windows\\System32\\ntdll.dll")? == "/tmp/vfs_drive_c/Windows/System32/ntdll.dll"
+    assert vfs.resolve("assets\\pack.bin")? == "/tmp/vfs_game_root/assets/pack.bin"
+    assert vfs.resolve("c:\\game\\SUB\\File.Txt")? == "/tmp/vfs_game_root/SUB/File.Txt"
+    assert vfs.resolve("\\\\?\\D:\\Saves\\slot1.sav")? == "/tmp/vfs_data_d/Saves/slot1.sav"
+    assert_vfs_err(try vfs.resolve("E:\\missing.txt"), .UnmountedDrive { drive: 'E' })
+    assert_vfs_err(try vfs.resolve("C:\\Game\\..\\..\\etc\\passwd"), .EscapesRoot)
+
+    assert vfs.host_to_win("/tmp/vfs_game_root/assets/pack.bin") == .Some("C:\\Game\\assets\\pack.bin")
+    assert vfs.host_to_win("/tmp/vfs_drive_c/Windows") == .Some("C:\\Windows")
+    assert vfs.host_to_win("/tmp/vfs_data_d") == .Some("D:\\")
+    assert vfs.host_to_win("/etc/passwd").is_none()
+
+    vfs.set_cwd("..\\Windows")?
+    assert vfs.cwd() == "C:\\Windows"
+
+    // Case-insensitive resolution against a real temporary directory.
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("win32_rt_base_vfs_")?
+        let root = tmp.path().clone()
+        let ok = try {
+            std.sys.Fs.make_dir_all(std.path.join(root, "SubDir"))?
+            std.sys.write_text(std.path.join(root, "SubDir/Config.INI"), "[ok]\n")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let ci_res: Result<(str, str), VfsError> = if ok {
+            try {
+                let fs_vfs = Vfs.new(VfsConfig { drive_c: root.clone(), cwd_win: "C:\\", game_dir: .None })?
+                let hit = fs_vfs.resolve_case_insensitive("C:\\subdir\\config.ini")?
+                // Non-existent trailing file preserves caller casing.
+                let miss = fs_vfs.resolve_case_insensitive("C:\\subdir\\NewSave.Dat")?
+                (hit, miss)
+            }
+        } else {
+            .Err(.Io)
+        }
+        tmp.close()?
+        assert ok
+        let (hit, miss) = ci_res?
+        assert hit == std.path.join(root, "SubDir/Config.INI")
+        assert miss == std.path.join(root, "SubDir/NewSave.Dat")
+    }
+}
+
+test "sync event mutex semaphore critsec srwlock and timeout" {
+    assert WaitResult.Object0(2).to_win32() == win32_abi_core.WAIT_OBJECT_0 + 2
+    assert WaitResult.Abandoned(1).to_win32() == win32_abi_core.WAIT_ABANDONED_0 + 1
+    assert WaitResult.Timeout.to_win32() == win32_abi_core.WAIT_TIMEOUT
+    assert WaitResult.Failed.to_win32() == win32_abi_core.WAIT_FAILED
+    assert CRITSEC_SIZE == 40
+    assert CRITSEC_OFF_LOCK_COUNT == 0x08
+    assert CRITSEC_OFF_RECURSION_COUNT == 0x0C
+    assert CRITSEC_OFF_OWNING_THREAD == 0x10
+    assert SRWLOCK_SIZE == 8
+
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = SyncRegion.create(4096)?
+
+        // Auto-reset Event.
+        let ev_auto = Event.init_at(arena.alloc_slot(EVENT_STATE_SIZE, 4)?, .Auto, false)?
+        assert !ev_auto.is_manual_reset()
+        assert !ev_auto.is_signaled()?
+        assert ev_auto.wait(0) == .Timeout
+        assert ev_auto.set()?
+        assert !ev_auto.set()?
+        assert ev_auto.wait(0) == .Object0(0)
+        assert !ev_auto.is_signaled()?
+        assert ev_auto.wait(0) == .Timeout
+
+        // Manual-reset Event.
+        let ev_man = Event.init_at(arena.alloc_slot(EVENT_STATE_SIZE, 4)?, .Manual, true)?
+        assert ev_man.is_manual_reset()
+        assert ev_man.wait(0) == .Object0(0)
+        assert ev_man.wait(0) == .Object0(0)
+        ev_man.reset()?
+        assert ev_man.wait(0) == .Timeout
+        ev_man.pulse()?
+        assert !ev_man.is_signaled()?
+
+        // Honest finite timeout (~10 ms).
+        let freq = port_guest_mem.cntfrq()
+        let t0 = port_guest_mem.cntvct_ordered()
+        assert ev_auto.wait(10) == .Timeout
+        let elapsed = elapsed_ms_since(t0, freq)
+        assert elapsed >= 8 && elapsed < 2000
+
+        // Mutex: recursion, contention, NotOwner, abandonment.
+        let mtx = Mutex.init_at_tid(arena.alloc_slot(MUTEX_STATE_SIZE, 8)?, 101)?
+        assert mtx.owner_tid()? == 101
+        assert mtx.recursion_count()? == 1
+        assert mtx.try_acquire_as(101) == .Object0(0)
+        assert mtx.recursion_count()? == 2
+        assert mtx.try_acquire_as(202) == .Timeout
+        assert_sync_err(try mtx.release_as(202), .NotOwner)
+        mtx.release_as(101)?
+        assert mtx.recursion_count()? == 1
+        assert mtx.try_acquire_as(202) == .Timeout
+        assert mtx.mark_abandoned(101)?
+        assert mtx.is_abandoned()?
+        assert mtx.try_acquire_as(202) == .Abandoned(0)
+        assert mtx.owner_tid()? == 202
+        assert mtx.recursion_count()? == 1
+        mtx.release_as(202)?
+        assert mtx.owner_tid()? == 0
+
+        // Semaphore: counts, acquire, release, TooManyPosts, InvalidCount.
+        let sem_addr = arena.alloc_slot(SEMAPHORE_STATE_SIZE, 4)?
+        assert_sync_err(try Semaphore.init_at(sem_addr, 0, 0), .InvalidCount)
+        assert_sync_err(try Semaphore.init_at(sem_addr, 3, 2), .InvalidCount)
+        let sem = Semaphore.init_at(sem_addr, 1, 3)?
+        assert sem.count()? == 1 && sem.max_count()? == 3
+        assert sem.try_acquire()?
+        assert !sem.try_acquire()?
+        assert sem.wait(0) == .Timeout
+        assert sem.release(2)? == 0
+        assert sem.count()? == 2
+        assert_sync_err(try sem.release(0), .InvalidCount)
+        assert_sync_err(try sem.release(2), .TooManyPosts)
+        assert sem.count()? == 2
+        assert sem.release(1)? == 2
+        assert sem.count()? == 3
+
+        // CritSec: Win64 offsets, recursion, foreign rejection, delete.
+        let cs = CritSec.init(arena.alloc_slot(CRITSEC_SIZE, 8)?, 4000)?
+        assert cs.lock_count()? == -1
+        assert cs.recursion_count()? == 0
+        assert cs.owning_thread()? == 0
+        assert cs.spin_count()? == 4000
+        assert cs.try_enter_as(7)?
+        assert cs.lock_count()? == 0
+        assert cs.owning_thread()? == 7
+        assert cs.try_enter_as(7)?
+        assert cs.recursion_count()? == 2
+        assert !cs.try_enter_as(8)?
+        assert_sync_err(try cs.leave_as(8), .NotOwner)
+        cs.leave_as(7)?
+        assert cs.recursion_count()? == 1
+        cs.leave_as(7)?
+        assert cs.lock_count()? == -1
+        assert cs.owning_thread()? == 0
+        cs.delete()?
+
+        // SrwLock: shared concurrency, exclusive exclusion, NotLocked.
+        let srw = SrwLock.init(arena.alloc_slot(SRWLOCK_SIZE, 8)?)?
+        assert !srw.is_exclusive()? && srw.shared_count()? == 0
+        assert_sync_err(try srw.release_exclusive(), .NotLocked)
+        assert_sync_err(try srw.release_shared(), .NotLocked)
+        assert srw.try_acquire_shared()?
+        assert srw.try_acquire_shared()?
+        assert srw.shared_count()? == 2
+        assert !srw.try_acquire_exclusive()?
+        srw.release_shared()?
+        srw.release_shared()?
+        assert srw.shared_count()? == 0
+        assert srw.try_acquire_exclusive()?
+        assert srw.is_exclusive()?
+        assert !srw.try_acquire_shared()?
+        assert !srw.try_acquire_exclusive()?
+        srw.release_exclusive()?
+        assert !srw.is_exclusive()?
+
+        arena.destroy()?
+        arena.destroy()?
+    }
+}
+
+test "registry loader loads checked in versioned forwards and wine12 exports" {
+    provide { std.sys.SystemFs } {
+        // Run from blood/ directory -> repo root is "..".
+        let (reg, stats) = load_default_registry("..")?
+        assert stats.versioned_forwards_rows == 7916
+        assert stats.forward_entries_added == 7958 // 7916 names + 42 ordinals
+        assert stats.wine_stats.total_rows == 4585
+        assert stats.wine_stats.stubs_added == 693
+        assert stats.wine_stats.syscalls_added == 272
+        assert stats.wine_stats.forwards_added == 3620
+        assert stats.wine_stats.skipped_existing == 0
+        assert stats.builtins_before == 0
+        assert stats.builtins_after_forwards == 7958
+        assert stats.builtins_after == reg.builtin_count()
+        assert stats.total_dlls == reg.dll_count()
+        assert stats.total_dlls > 100
+
+        // Spot-check real forwards by name, ordinal, and renamed target.
+        reg.register_export("xinput1_4.dll", .Name("XInputGetState"), .FnPtr(0xA001))
+        reg.register_export("xaudio2_9redist.dll", .Name("X3DAudioInitialize"), .FnPtr(0xA002))
+        reg.register_export("d3dcompiler_47.dll", .Name("D3DCompile"), .FnPtr(0xA003))
+        reg.register_export("d3d10.dll", .Name("D3D10DisassembleEffect"), .FnPtr(0xA004))
+        reg.register_export("d3dx10_37.dll", .Name("D3DX10CreateReduction"), .FnPtr(0xA005))
+        reg.register_export("kernel32.dll", .Name("EnterCriticalSection"), .FnPtr(0xA006))
+        reg.register_export("d3dx9_24.dll", .Name("D3DXGetTargetDescByName"), .FnPtr(0xA007))
+        reg.register_export("msvcp140.dll", .Name("_Mtx_lock"), .FnPtr(0xA008))
+
+        assert reg.resolve_name("xinput1_1.dll", "XInputGetState")? == .FnPtr(0xA001)
+        assert reg.resolve_ordinal("xinput1_1.dll", 5)? == .FnPtr(0xA001)
+        assert reg.resolve_ordinal("xaudio2_8.dll", 6)? == .FnPtr(0xA002)
+        assert reg.resolve_name("d3dcompiler_33.dll", "D3DCompileFromMemory")? == .FnPtr(0xA003)
+        assert reg.resolve_name("d3dcompiler_33.dll", "D3DDisassembleEffect")? == .FnPtr(0xA004)
+        assert reg.resolve_ordinal("d3dx10_38.dll", 1)? == .FnPtr(0xA005)
+        assert reg.resolve_name("msvcp_win.dll", "_Mtxlock")? == .FnPtr(0xA006)
+        assert reg.resolve_name("d3dx9_25.dll", "D3DXGetTargetDescByName")? == .FnPtr(0xA007)
+        assert reg.resolve_name("msvcp_win.dll", "_Mtx_lock")? == .FnPtr(0xA008)
+
+        // Pre-registered explicit export is preserved over both TSVs.
+        let reg2 = win32_abi_core.DllRegistry.new()
+        reg2.register_export("xinput1_1.dll", .Name("XInputGetState"), .FnPtr(0xDEAD))
+        let _ = load_registry_files(mut reg2, "data/versioned_forwards.tsv", "../db/wine12_exports.tsv")?
+        assert reg2.resolve_name("xinput1_1.dll", "XInputGetState")? == .FnPtr(0xDEAD)
+
+        // Missing file reports typed Io error.
+        let reg3 = win32_abi_core.DllRegistry.new()
+        assert (try load_versioned_forwards_file(mut reg3, "data/does_not_exist.tsv")) is .Err(.Io { .. })
+    }
+}
+
+test "stub slab emits arm64 thunks toggles wx verifies words and frees" {
+    assert STUB_EXCEPTION_CODE == 0x8000_0100
+    assert STUB_EXCEPTION_FLAGS == 0x1
+    assert STUB_INDEX_REG == 16
+    assert STUB_SCRATCH_REG == 17
+    assert stub_thunk_bytes(0) == 8
+    assert stub_thunk_bytes(65535) == 8
+    assert stub_thunk_bytes(65536) == 12
+
+    provide { port_guest_mem.GuestMemSys } {
+        assert_stub_err(try StubSlab.create(4096, 0), .InvalidHandler)
+        assert_stub_err(try StubSlab.create(4096, 0x1002), .InvalidHandler)
+        assert_stub_err(try StubSlab.create(STUB_SLAB_MAX_BYTES + 4096, 0x1000), .InvalidCapacity)
+
+        let handler: u64 = 0x0000_1234_5678_9ABC
+        let slab = StubSlab.create(16384, handler)?
+        assert !slab.is_freed()
+        assert slab.base_va() != 0
+        assert slab.common_stub_va() == slab.base_va()
+        assert slab.handler_va() == handler
+        assert slab.len() == 0
+        // Verify host supports MAP_JIT.
+        assert port_guest_mem.jit_probe_writable()
+
+        // Verify veneer ends with `br x17` (0xD61F_0220).
+        let expected_veneer = encode_common_stub_veneer(slab.base_va(), handler)?
+        for i in 0..expected_veneer.len() {
+            assert port_guest_mem.rd_u32(slab.base_va() + (i * 4))? == expected_veneer[i]
+        }
+        assert expected_veneer[expected_veneer.len() - 1] == 0xD61F_0220u32
+
+        let (i0, va0) = slab.alloc_stub("advapi32.dll", .Name("StubA"), false)?
+        let (i1, va1) = slab.alloc_stub("ntdll.dll", .Name("NtStubB"), true)?
+        assert i0 == 0 && i1 == 1
+        assert va1 == va0 + 8 // 2-instruction compact entry
+
+        // Decode emitted ARM64 words for entry 0 and entry 1.
+        // movz x16, #imm16 => 0xD280_0010 | (imm16 << 5)
+        let w0_0 = port_guest_mem.rd_u32(va0)?
+        let w0_1 = port_guest_mem.rd_u32(va0 + 4)?
+        assert w0_0 == 0xD280_0010u32
+        assert (w0_1 & 0xFC00_0000u32) == 0x1400_0000u32
+        assert decode_b_target(va0 + 4, w0_1) == slab.common_stub_va()
+
+        let w1_0 = port_guest_mem.rd_u32(va1)?
+        let w1_1 = port_guest_mem.rd_u32(va1 + 4)?
+        assert w1_0 == (0xD280_0010u32 | (1u32 << 5))
+        assert decode_b_target(va1 + 4, w1_1) == slab.common_stub_va()
+
+        // Lookup and reverse lookup.
+        assert slab.stub_va(0) == .Some(va0)
+        assert slab.stub_va(1) == .Some(va1)
+        assert slab.stub_va(2).is_none()
+        assert slab.index_of_va(va0) == .Some(0)
+        assert slab.index_of_va(va1) == .Some(1)
+        assert slab.index_of_va(va0 + 4).is_none()
+        assert slab.descriptor(1) is .Some(d1) && d1.module == "ntdll.dll" && d1.syscall
+
+        // intern_stub deduplicates case-insensitively on DLL name.
+        let (idup, vadup) = slab.intern_stub("ADVAPI32.DLL", .Name("StubA"), false)?
+        assert idup == 0 && vadup == va0
+        assert slab.len() == 2
+
+        // Batch emission emits multiple entries under a single W^X toggle.
+        let batch: Vec<StubDescriptor> = [
+            StubDescriptor { module: "comctl32.dll", key: .Ordinal(163), syscall: false },
+            StubDescriptor { module: "user32.dll", key: .Name("StubC"), syscall: false },
+        ]
+        let emitted = slab.emit_batch(move batch)?
+        assert emitted.len() == 2
+        assert emitted[0] == (2, va1 + 8)
+        assert emitted[1] == (3, va1 + 16)
+        assert slab.len() == 4
+
+        // Boundary slab crossing 65535 -> 65536 (movz + movk + b, 3 instructions = 12 bytes).
+        let hi_slab = StubSlab.create_at_base_index(16384, handler, 65535u32)?
+        let (h0, hva0) = hi_slab.alloc_stub("m.dll", .Name("S65535"), false)?
+        let (h1, hva1) = hi_slab.alloc_stub("m.dll", .Name("S65536"), false)?
+        let (h2, hva2) = hi_slab.alloc_stub("m.dll", .Name("S65537"), false)?
+        assert h0 == 65535 && h1 == 65536 && h2 == 65537
+        assert hva1 == hva0 + 8
+        assert hva2 == hva1 + 12
+        assert port_guest_mem.rd_u32(hva0)? == (0xD280_0010u32 | (0xFFFFu32 << 5))
+        assert decode_b_target(hva0 + 4, port_guest_mem.rd_u32(hva0 + 4)?) == hi_slab.common_stub_va()
+        // movz x16, #0 ; movk x16, #1, lsl #16 (0xF2A0_0010 | (1 << 5)) ; b common_stub
+        assert port_guest_mem.rd_u32(hva1)? == 0xD280_0010u32
+        assert port_guest_mem.rd_u32(hva1 + 4)? == (0xF2A0_0010u32 | (1u32 << 5))
+        assert decode_b_target(hva1 + 8, port_guest_mem.rd_u32(hva1 + 8)?) == hi_slab.common_stub_va()
+        assert hi_slab.stub_va(65536) == .Some(hva1)
+        assert hi_slab.index_of_va(hva1) == .Some(65536)
+        assert hi_slab.stub_va(65534).is_none()
+
+        // Actually execute a stub thunk through `call_plain` against a tiny `mov x0, x16; ret` handler!
+        let echo_page = port_guest_mem.jit_alloc(16384)?
+        port_guest_mem.jit_write_protect(false)
+        // mov x0, x16 (0xAA10_03E0) ; ret (0xD65F_03C0)
+        port_guest_mem.wr_u32(echo_page, 0xAA10_03E0u32)?
+        port_guest_mem.wr_u32(echo_page + 4, 0xD65F_03C0u32)?
+        port_guest_mem.jit_icache_invalidate(echo_page, 8)
+        port_guest_mem.jit_write_protect(true)
+
+        let exec_slab = StubSlab.create_at_base_index(16384, echo_page, 0x0001_2345u32)?
+        let (_, exec_va) = exec_slab.alloc_stub("exec.dll", .Name("Ping"), false)?
+        let frame = port_guest_mem.CallFrame.zero()
+        port_guest_mem.call_plain(exec_va, mut frame, false)?
+        assert frame.gpr[0] == 0x0001_2345
+
+        exec_slab.free()?
+        port_guest_mem.jit_free(echo_page, 16384)?
+        hi_slab.free()?
+        slab.free()?
+        assert slab.is_freed()
+        assert_stub_err(try slab.alloc_stub("x.dll", .Name("Y"), false), .Freed)
+        slab.free()?
+    }
+}

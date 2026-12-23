@@ -1,0 +1,445 @@
+/// Generational, 4-byte-aligned Win32-style kernel handle table (clean-room).
+///
+/// Handle encoding (64-bit `HANDLE`):
+/// - bits `0..2`: always `0` (4-byte aligned, guaranteeing disjointness from
+///   `CURRENT_PROCESS` = `-1` and `CURRENT_THREAD` = `-2`).
+/// - bits `0..24`: `HANDLE_BASE + slot_index * HANDLE_STRIDE`, starting at `0x100`
+///   (`0x100`, `0x104`, `0x108`, ... for generation `0`).
+/// - bits `24..56`: 32-bit generation counter incremented on every `close`.
+/// - bits `56..64`: always `0`.
+///
+/// `duplicate` creates a distinct handle slot sharing the same reference-counted
+/// payload slot without requiring `T: Clone`. Closing one handle immediately
+/// invalidates it (stale-handle rejection via generation bump) while keeping
+/// duplicates alive until the last reference closes. Once a slot's 32-bit
+/// generation reaches `u32.MAX`, the slot is permanently retired so closed
+/// handles can never alias a later allocation.
+namespace win32_rt_base
+
+/// First allocated real Win32-style handle value.
+pub const HANDLE_BASE: u64 = 0x100
+/// Byte alignment stride between adjacent handle slot encodings.
+pub const HANDLE_STRIDE: u64 = 4
+/// Win32 `HANDLE_FLAG_INHERIT`.
+pub const HANDLE_FLAG_INHERIT: u32 = 0x1
+/// Win32 `HANDLE_FLAG_PROTECT_FROM_CLOSE`.
+pub const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = 0x2
+/// Mask of valid public Win32 handle information flags.
+pub const HANDLE_FLAGS_MASK: u32 = HANDLE_FLAG_INHERIT | HANDLE_FLAG_PROTECT_FROM_CLOSE
+
+/// Win32 pseudo-handle for the current process (`-1`).
+pub const CURRENT_PROCESS: u64 = win32_abi_core.CURRENT_PROCESS_HANDLE
+/// Win32 pseudo-handle for the current thread (`-2`).
+pub const CURRENT_THREAD: u64 = win32_abi_core.CURRENT_THREAD_HANDLE
+/// Win32 `INVALID_HANDLE_VALUE` (`0xFFFF_FFFF_FFFF_FFFF`).
+pub const INVALID_HANDLE_VALUE: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+
+priv const HANDLE_LOW_MASK: u64 = 0x00FF_FFFF
+priv const HANDLE_GEN_SHIFT: u32 = 24
+priv const HANDLE_GEN_MASK: u64 = 0xFFFF_FFFF
+priv const MAX_HANDLE_SLOTS: u64 = (0x0100_0000 - HANDLE_BASE) / HANDLE_STRIDE
+
+/// Kernel object classification stored alongside each handle payload.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum HandleKind {
+    File
+    Event
+    Mutex
+    Semaphore
+    Timer
+    Thread
+    Process
+    Section
+    Find
+    Heap
+    Key
+    Other
+}
+
+/// Errors returned by `HandleTable` operations.
+@derive(Copy, Eq, Show)
+pub enum HandleError {
+    /// Handle is `0`, `INVALID_HANDLE_VALUE`, a pseudo-handle, unaligned, out of
+    /// range, already closed, or carries a stale generation.
+    InvalidHandle
+    /// Handle has `HANDLE_FLAG_PROTECT_FROM_CLOSE` set.
+    ProtectedFromClose
+    /// No free handle slots remain within the 22-bit slot space.
+    TableFull
+    /// Duplicating the handle would overflow the object's reference count.
+    RefCountOverflow
+}
+
+/// Convert a `HandleError` to its corresponding Win32 error code.
+pub fn HandleError.win32_code(e: HandleError) -> u32 {
+    match e {
+        .InvalidHandle => win32_abi_core.ERROR_INVALID_HANDLE
+        .ProtectedFromClose => win32_abi_core.ERROR_ACCESS_DENIED
+        .TableFull => win32_abi_core.ERROR_TOO_MANY_OPEN_FILES
+        .RefCountOverflow => win32_abi_core.ERROR_NOT_ENOUGH_QUOTA
+    }
+}
+
+/// Result returned by `HandleTable.close`.
+@derive(Copy, Eq, Show)
+pub enum CloseOutcome<T> {
+    /// Closed handle was one of multiple references; payload stays alive.
+    Released { pub kind: HandleKind, pub remaining_refs: u64 }
+    /// Closed handle was the final reference; returns the owned payload.
+    Destroyed { pub kind: HandleKind, pub value: T }
+}
+
+@derive(Copy, Eq, Show)
+priv struct HandleSlot {
+    generation: u32
+    object_idx: u32
+    flags: u32
+    live: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct ObjectMeta {
+    kind: HandleKind
+    refcount: u64
+    val_idx: u32
+    alive: bool
+}
+
+priv fn empty_object_meta() -> ObjectMeta {
+    ObjectMeta { kind: .Other, refcount: 0, val_idx: 0, alive: false }
+}
+
+/// True iff `raw` is a Win32 pseudo-handle (`CURRENT_PROCESS` or `CURRENT_THREAD`).
+pub fn is_pseudo_handle(raw: u64) -> bool {
+    raw == CURRENT_PROCESS || raw == CURRENT_THREAD
+}
+
+/// True iff `raw` has the syntactic bit pattern of an allocated table handle
+/// (non-zero, not `INVALID_HANDLE_VALUE`, 4-byte aligned, low 24 bits `>= 0x100`,
+/// top 8 bits clear).
+pub fn is_valid_handle_bits(raw: u64) -> bool {
+    if raw == 0 || raw == INVALID_HANDLE_VALUE || raw == CURRENT_THREAD {
+        return false
+    }
+    if (raw & 0xFF00_0000_0000_0000) != 0 {
+        return false
+    }
+    let low = raw & HANDLE_LOW_MASK
+    if low < HANDLE_BASE || (low & 3) != 0 {
+        return false
+    }
+    true
+}
+
+priv fn encode_handle(slot_idx: u64, generation: u32) -> u64 {
+    let low = HANDLE_BASE + (slot_idx * HANDLE_STRIDE)
+    (generation.to_u64() << HANDLE_GEN_SHIFT) | low
+}
+
+priv fn decode_handle(raw: u64) -> Option<(u64, u32)> {
+    if !is_valid_handle_bits(raw) {
+        return .None
+    }
+    let low = raw & HANDLE_LOW_MASK
+    let slot_idx = (low - HANDLE_BASE) / HANDLE_STRIDE
+    let generation = ((raw >> HANDLE_GEN_SHIFT) & HANDLE_GEN_MASK).to_u32()
+    .Some((slot_idx, generation))
+}
+
+/// Generational handle table mapping 64-bit Win32-style handles to owned payloads.
+/// Uses a dense `values` sparse set so payloads require neither `Clone` nor `Default`.
+pub struct HandleTable<T> {
+    priv slots: Vec<HandleSlot>
+    priv free_slots: Vec<u32>
+    priv objects: Vec<ObjectMeta>
+    priv free_objects: Vec<u32>
+    priv values: Vec<T>
+    priv val_to_obj: Vec<u32>
+    priv live_handles: u64
+}
+
+/// Create an empty `HandleTable`.
+pub fn HandleTable.new<T>() -> HandleTable<T> {
+    HandleTable {
+        slots: Vec.new()
+        free_slots: Vec.new()
+        objects: Vec.new()
+        free_objects: Vec.new()
+        values: Vec.new()
+        val_to_obj: Vec.new()
+        live_handles: 0
+    }
+}
+
+/// Create an empty `HandleTable` pre-sized for `cap` handles.
+pub fn HandleTable.with_capacity<T>(cap: u64) -> HandleTable<T> {
+    HandleTable {
+        slots: Vec.with_capacity(cap)
+        free_slots: Vec.new()
+        objects: Vec.with_capacity(cap)
+        free_objects: Vec.new()
+        values: Vec.with_capacity(cap)
+        val_to_obj: Vec.with_capacity(cap)
+        live_handles: 0
+    }
+}
+
+priv fn resolve_slot_idx<T>(t: HandleTable<T>, handle: u64) -> Option<u64> {
+    let .Some((slot_idx, generation)) = decode_handle(handle) else { return .None }
+    let .Some(slot) = t.slots.get_view(slot_idx) else { return .None }
+    if !slot.live || slot.generation != generation {
+        return .None
+    }
+    .Some(slot_idx)
+}
+
+priv fn alloc_handle_slot<T>(mut t: HandleTable<T>, object_idx: u32, flags: u32) -> u64 fails { HandleError } {
+    let masked_flags = flags & HANDLE_FLAGS_MASK
+    if t.free_slots.try_pop() is .Some(reused_u32) {
+        let idx = reused_u32.to_u64()
+        let prev = try {
+            t.slots.replace(idx, HandleSlot { generation: 0, object_idx: 0, flags: 0, live: false })?
+        } catch {
+            NotFound => fail .TableFull
+        }
+        let gen = prev.generation
+        let _ = try {
+            t.slots.replace(idx, HandleSlot { generation: gen, object_idx, flags: masked_flags, live: true })?
+        } catch {
+            NotFound => fail .TableFull
+        }
+        return encode_handle(idx, gen)
+    }
+    let idx = t.slots.len()
+    if idx >= MAX_HANDLE_SLOTS {
+        fail .TableFull
+    }
+    t.slots.push(HandleSlot { generation: 0, object_idx, flags: masked_flags, live: true })
+    encode_handle(idx, 0)
+}
+
+priv fn alloc_object_slot<T>(mut t: HandleTable<T>, kind: HandleKind, move value: T) -> u32 fails { HandleError } {
+    let val_idx = t.values.len().to_u32()
+    if t.free_objects.try_pop() is .Some(reused_u32) {
+        let idx = reused_u32.to_u64()
+        t.objects[idx] = ObjectMeta { kind, refcount: 1, val_idx, alive: true }
+        t.values.push(move value)
+        t.val_to_obj.push(reused_u32)
+        return reused_u32
+    }
+    let idx = t.objects.len()
+    if idx >= MAX_HANDLE_SLOTS {
+        fail .TableFull
+    }
+    let idx_u32 = idx.to_u32()
+    t.objects.push(ObjectMeta { kind, refcount: 1, val_idx, alive: true })
+    t.values.push(move value)
+    t.val_to_obj.push(idx_u32)
+    idx_u32
+}
+
+/// Insert `value` with `kind` and default (zero) handle flags.
+pub fn HandleTable.insert<T>(mut t: HandleTable<T>, kind: HandleKind, move value: T) -> u64 fails { HandleError } {
+    t.insert_with_flags(kind, 0, move value)?
+}
+
+/// Insert `value` with `kind` and explicit Win32 handle flags (`HANDLE_FLAG_*`).
+pub fn HandleTable.insert_with_flags<T>(
+    mut t: HandleTable<T>,
+    kind: HandleKind,
+    flags: u32,
+    move value: T,
+) -> u64 fails { HandleError } {
+    if t.free_slots.is_empty() && t.slots.len() >= MAX_HANDLE_SLOTS {
+        fail .TableFull
+    }
+    let obj_idx = alloc_object_slot(mut t, kind, move value)?
+    let handle = alloc_handle_slot(mut t, obj_idx, flags)?
+    t.live_handles += 1
+    handle
+}
+
+/// Borrow the live payload referenced by `handle`, or `.None` if invalid/stale.
+pub fn HandleTable.get<T>(t: HandleTable<T>, handle: u64) -> Option<view T> from { t } {
+    let .Some(slot_idx) = resolve_slot_idx(t, handle) else { return .None }
+    let .Some(slot) = t.slots.get_view(slot_idx) else { return .None }
+    let .Some(meta) = t.objects.get_cloned(slot.object_idx.to_u64()) else { return .None }
+    if !meta.alive { return .None }
+    t.values.get_view(meta.val_idx.to_u64())
+}
+
+/// Return the `HandleKind` of a live `handle`, or `.None` if invalid/stale.
+pub fn HandleTable.kind_of<T>(t: HandleTable<T>, handle: u64) -> Option<HandleKind> {
+    let .Some(slot_idx) = resolve_slot_idx(t, handle) else { return .None }
+    let .Some(slot) = t.slots.get_view(slot_idx) else { return .None }
+    let .Some(meta) = t.objects.get_cloned(slot.object_idx.to_u64()) else { return .None }
+    if !meta.alive { return .None }
+    .Some(meta.kind)
+}
+
+/// True iff `handle` is currently live and has kind `kind`.
+pub fn HandleTable.contains_kind<T>(t: HandleTable<T>, handle: u64, kind: HandleKind) -> bool {
+    t.kind_of(handle) == .Some(kind)
+}
+
+/// Mutably visit the live payload referenced by `handle` without copying `T`.
+/// Returns `.None` if `handle` is invalid or stale.
+pub fn HandleTable.get_mut<T, R>(
+    mut t: HandleTable<T>,
+    handle: u64,
+    f: (mut T) -> R,
+) -> Option<R> {
+    let .Some(slot_idx) = resolve_slot_idx(t, handle) else { return .None }
+    let .Some(slot) = t.slots.get_view(slot_idx) else { return .None }
+    let .Some(meta) = t.objects.get_cloned(slot.object_idx.to_u64()) else { return .None }
+    if !meta.alive { return .None }
+    let vidx = meta.val_idx.to_u64()
+    if vidx >= t.values.len() { return .None }
+    .Some(f(mut t.values[vidx]))
+}
+
+/// Create a new handle pointing to the same underlying object as `handle`.
+pub fn HandleTable.duplicate<T>(mut t: HandleTable<T>, handle: u64, inherit: bool) -> u64 fails { HandleError } {
+    let flags = if inherit { HANDLE_FLAG_INHERIT } else { 0 }
+    t.duplicate_with_flags(handle, flags)?
+}
+
+/// Create a new handle pointing to the same underlying object as `handle` with explicit flags.
+pub fn HandleTable.duplicate_with_flags<T>(
+    mut t: HandleTable<T>,
+    handle: u64,
+    flags: u32,
+) -> u64 fails { HandleError } {
+    let .Some(slot_idx) = resolve_slot_idx(t, handle) else { fail .InvalidHandle }
+    let .Some(slot) = t.slots.get_view(slot_idx) else { fail .InvalidHandle }
+    let obj_idx_u32 = slot.object_idx
+    let obj_idx = obj_idx_u32.to_u64()
+    let .Some(meta) = t.objects.get_cloned(obj_idx) else { fail .InvalidHandle }
+    if !meta.alive { fail .InvalidHandle }
+    if meta.refcount == std.u64.MAX {
+        fail .RefCountOverflow
+    }
+    let new_handle = alloc_handle_slot(mut t, obj_idx_u32, flags)?
+    t.objects[obj_idx] = ObjectMeta {
+        kind: meta.kind
+        refcount: meta.refcount + 1
+        val_idx: meta.val_idx
+        alive: true
+    }
+    t.live_handles += 1
+    new_handle
+}
+
+/// Query the public Win32 flags (`HANDLE_FLAG_*`) of a live handle.
+pub fn HandleTable.flags<T>(t: HandleTable<T>, handle: u64) -> Option<u32> {
+    let .Some(slot_idx) = resolve_slot_idx(t, handle) else { return .None }
+    let .Some(slot) = t.slots.get_view(slot_idx) else { return .None }
+    .Some(slot.flags)
+}
+
+/// Update bits selected by `mask` to `flags` (Win32 `SetHandleInformation`).
+pub fn HandleTable.set_flags<T>(mut t: HandleTable<T>, handle: u64, mask: u32, flags: u32) fails { HandleError } {
+    let .Some(slot_idx) = resolve_slot_idx(t, handle) else { fail .InvalidHandle }
+    let slot = try {
+        t.slots.replace(slot_idx, HandleSlot { generation: 0, object_idx: 0, flags: 0, live: false })?
+    } catch {
+        NotFound => fail .InvalidHandle
+    }
+    let m = mask & HANDLE_FLAGS_MASK
+    let next_flags = (slot.flags & (HANDLE_FLAGS_MASK ^ m)) | (flags & m)
+    let _ = try {
+        t.slots.replace(slot_idx, HandleSlot {
+            generation: slot.generation
+            object_idx: slot.object_idx
+            flags: next_flags
+            live: true
+        })?
+    } catch {
+        NotFound => fail .InvalidHandle
+    }
+}
+
+/// Close `handle`, bumping its slot generation so subsequent accesses fail as stale.
+/// Rejects `0`, `INVALID_HANDLE_VALUE`, pseudo-handles, stale handles, and handles
+/// marked with `HANDLE_FLAG_PROTECT_FROM_CLOSE`.
+pub fn HandleTable.close<T>(mut t: HandleTable<T>, handle: u64) -> CloseOutcome<T> fails { HandleError } {
+    let .Some(slot_idx) = resolve_slot_idx(t, handle) else { fail .InvalidHandle }
+    let slot = match t.slots.get_view(slot_idx) {
+        .Some(s) => s
+        .None => fail .InvalidHandle
+    }
+    if (slot.flags & HANDLE_FLAG_PROTECT_FROM_CLOSE) != 0 {
+        fail .ProtectedFromClose
+    }
+    let obj_idx = slot.object_idx
+    let old_gen = slot.generation
+    let can_recycle = old_gen < std.u32.MAX
+    let next_gen = if can_recycle { old_gen + 1 } else { std.u32.MAX }
+    let _ = try {
+        t.slots.replace(slot_idx, HandleSlot {
+            generation: next_gen
+            object_idx: 0
+            flags: 0
+            live: false
+        })?
+    } catch {
+        NotFound => fail .InvalidHandle
+    }
+    if can_recycle {
+        t.free_slots.push(slot_idx.to_u32())
+    }
+    t.live_handles -= 1
+
+    let obj_u64 = obj_idx.to_u64()
+    let .Some(meta) = t.objects.get_cloned(obj_u64) else { fail .InvalidHandle }
+    if !meta.alive { fail .InvalidHandle }
+    if meta.refcount > 1 {
+        let remaining = meta.refcount - 1
+        t.objects[obj_u64] = ObjectMeta {
+            kind: meta.kind
+            refcount: remaining
+            val_idx: meta.val_idx
+            alive: true
+        }
+        return .Released { kind: meta.kind, remaining_refs: remaining }
+    }
+    let vidx = meta.val_idx.to_u64()
+    let val = try { t.values.swap_remove(vidx)? } catch { NotFound => fail .InvalidHandle }
+    let _ = try { t.val_to_obj.swap_remove(vidx)? } catch { NotFound => 0u32 }
+    if vidx < t.val_to_obj.len() {
+        let moved_obj = t.val_to_obj[vidx].to_u64()
+        let moved_meta = t.objects[moved_obj]
+        t.objects[moved_obj] = ObjectMeta {
+            kind: moved_meta.kind
+            refcount: moved_meta.refcount
+            val_idx: vidx.to_u32()
+            alive: true
+        }
+    }
+    t.objects[obj_u64] = empty_object_meta()
+    t.free_objects.push(obj_idx)
+    .Destroyed { kind: meta.kind, value: move val }
+}
+
+/// Number of open handles referencing the same object as `handle` (`0` if invalid/stale).
+pub fn HandleTable.refcount<T>(t: HandleTable<T>, handle: u64) -> u64 {
+    let .Some(slot_idx) = resolve_slot_idx(t, handle) else { return 0 }
+    let .Some(slot) = t.slots.get_view(slot_idx) else { return 0 }
+    let .Some(meta) = t.objects.get_cloned(slot.object_idx.to_u64()) else { return 0 }
+    if meta.alive { meta.refcount } else { 0 }
+}
+
+/// True iff `handle` is currently live and matches its slot generation.
+pub fn HandleTable.is_live<T>(t: HandleTable<T>, handle: u64) -> bool {
+    resolve_slot_idx(t, handle).is_some()
+}
+
+/// Total number of currently open handles (including duplicates).
+pub fn HandleTable.handle_count<T>(t: HandleTable<T>) -> u64 {
+    t.live_handles
+}
+
+/// Total number of distinct live objects referenced by one or more open handles.
+pub fn HandleTable.object_count<T>(t: HandleTable<T>) -> u64 {
+    t.values.len()
+}

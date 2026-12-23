@@ -1,0 +1,590 @@
+/// Virtual Windows `C:\` path translator with mount routing and traversal blocking.
+///
+/// Clean-room, game-agnostic path translation:
+/// - `VfsConfig { drive_c, cwd_win, game_dir }` holds the caller-supplied host
+///   roots (never hardcodes personal home-directory paths).
+/// - `VfsConfig.from_env` resolves `drive_c` via `TRANSLATOR_HOME`, falling back
+///   to legacy `AW2_DRIVE_C`, then `<home>/Translator` (where `<home>` comes
+///   from `HOME` or the caller-supplied fallback).
+/// - Strips Windows verbatim/NT device prefixes (`\\?\`, `\\.\`, `\??\`, `//?/`),
+///   normalizes `/` and `\` to `\`, collapses repeated separators and `.`, and
+///   resolves `..` while strictly rejecting any `..` traversal that would escape
+///   above the drive root (and verifying the resulting host path remains under
+///   its mount root).
+/// - Longest-prefix, ASCII-case-insensitive mount matching routes drive letters
+///   (e.g. `C:\`, `D:\`, `C:\Game`) to their configured host directories, failing
+///   honestly with `UnmountedDrive` for unmounted drives.
+namespace win32_rt_base
+
+/// Primary environment variable overriding the virtual Translator root directory.
+pub const ENV_TRANSLATOR_HOME: str = "TRANSLATOR_HOME"
+/// Legacy compatibility environment variable alias for `TRANSLATOR_HOME`.
+pub const ENV_LEGACY_DRIVE_C: str = "AW2_DRIVE_C"
+/// Default Windows mount point used when `VfsConfig.game_dir` is `.Some(...)`.
+pub const DEFAULT_GAME_MOUNT_WIN: str = "C:\\Game"
+
+/// Errors returned by VFS normalization, mount configuration, and resolution.
+@derive(Copy, Eq, Show)
+pub enum VfsError {
+    /// Input path was empty.
+    EmptyPath
+    /// Path contained a NUL byte or malformed drive prefix.
+    InvalidPath
+    /// `..` segment attempted to traverse above the Windows drive root or mount root.
+    EscapesRoot
+    /// Path used an unsupported form (such as a UNC network share `\\server\share`).
+    UnsupportedPath
+    /// Drive letter is valid ASCII `A`..=`Z` but has no configured host mount.
+    UnmountedDrive { pub drive: u8 }
+    /// Mount host root path was empty or invalid.
+    InvalidMountRoot
+    /// Host filesystem lookup failed during case-insensitive resolution.
+    Io
+}
+
+/// Convert a `VfsError` to its Win32 `GetLastError` value.
+pub fn VfsError.win32_code(e: VfsError) -> u32 {
+    match e {
+        .EmptyPath => win32_abi_core.ERROR_INVALID_NAME
+        .InvalidPath => win32_abi_core.ERROR_INVALID_NAME
+        .EscapesRoot => win32_abi_core.ERROR_ACCESS_DENIED
+        .UnsupportedPath => win32_abi_core.ERROR_NOT_SUPPORTED
+        .UnmountedDrive { .. } => win32_abi_core.ERROR_PATH_NOT_FOUND
+        .InvalidMountRoot => win32_abi_core.ERROR_INVALID_PARAMETER
+        .Io => win32_abi_core.ERROR_GEN_FAILURE
+    }
+}
+
+/// Configuration for a virtual Windows filesystem root.
+@derive(Eq, Show)
+pub struct VfsConfig {
+    /// Host directory backing `C:\`.
+    pub drive_c: str
+    /// Initial Windows current working directory (e.g. `C:\` or `C:\Game`).
+    pub cwd_win: str
+    /// Optional host directory mounted at `DEFAULT_GAME_MOUNT_WIN` (`C:\Game`).
+    pub game_dir: Option<str>
+}
+
+/// Construct a `VfsConfig` from explicit paths.
+pub fn VfsConfig.new(drive_c: str, cwd_win: str, game_dir: Option<str>) -> VfsConfig {
+    VfsConfig { drive_c: drive_c.clone(), cwd_win: cwd_win.clone(), game_dir: game_dir.clone() }
+}
+
+/// Pure helper resolving the `drive_c` root from optional environment values:
+/// `translator_home` -> `legacy_drive_c` -> `<home>/Translator`.
+pub fn resolve_drive_c_from(
+    translator_home: Option<str>,
+    legacy_drive_c: Option<str>,
+    home: Option<str>,
+) -> Option<str> {
+    if translator_home is .Some(v) && !v.is_empty() {
+        return .Some(v.clone())
+    }
+    if legacy_drive_c is .Some(v) && !v.is_empty() {
+        return .Some(v.clone())
+    }
+    if home is .Some(h) && !h.is_empty() {
+        return .Some(std.path.join(h, "Translator"))
+    }
+    .None
+}
+
+/// Build a `VfsConfig` by consulting `TRANSLATOR_HOME`, `AW2_DRIVE_C`, and `HOME`
+/// (falling back to `home_fallback` when `HOME` is unset or empty).
+pub fn VfsConfig.from_env(
+    home_fallback: str,
+    cwd_win: str,
+    game_dir: Option<str>,
+) -> VfsConfig needs { std.sys.Env } fails { VfsError } {
+    let t_home = std.sys.Env.var_non_empty(ENV_TRANSLATOR_HOME)
+    let legacy = std.sys.Env.var_non_empty(ENV_LEGACY_DRIVE_C)
+    let env_home: Option<str> = match std.sys.Env.var_non_empty("HOME") {
+        .Some(h) => .Some(h)
+        .None => if home_fallback.is_empty() { .None } else { .Some(home_fallback.clone()) }
+    }
+    let .Some(drive_c) = resolve_drive_c_from(t_home, legacy, env_home) else {
+        fail .InvalidMountRoot
+    }
+    VfsConfig { drive_c, cwd_win: cwd_win.clone(), game_dir: game_dir.clone() }
+}
+
+/// One Windows-prefix to host-directory mount entry.
+@derive(Eq, Show)
+pub struct VfsMount {
+    /// Uppercased normalized Windows prefix without trailing backslash (e.g. `C:` or `C:\GAME`).
+    pub key_upper: str
+    /// Case-preserving normalized Windows prefix (e.g. `C:\` or `C:\Game`).
+    pub win_prefix: str
+    /// Normalized host POSIX directory path (no trailing `/` except for `/`).
+    pub host_root: str
+}
+
+/// Virtual Windows path translator and mount table.
+pub struct Vfs {
+    priv config: VfsConfig
+    priv cwd_win: str
+    priv mounts: Vec<VfsMount>
+}
+
+priv fn is_sep(b: u8) -> bool {
+    b == '\\' || b == '/'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+/// Compare two UTF-8 strings for equality ignoring ASCII letter case.
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_upper_byte(a.byte(i)) != ascii_upper_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Compare two Windows paths for equality after normalization, ignoring ASCII case.
+pub fn win_path_eq(a: str, b: str, cwd_win: str) -> bool fails { VfsError } {
+    let na = normalize_win_path(a, cwd_win)?
+    let nb = normalize_win_path(b, cwd_win)?
+    ascii_eq_ignore_case(na, nb)
+}
+
+priv fn contains_nul(s: str) -> bool {
+    std.text.find_byte_in(s, 0, s.len(), 0u8) != s.len()
+}
+
+priv fn trim_trailing_posix_slashes(raw: str) -> str {
+    let norm = std.path.normalize(raw)
+    let end = norm.len()
+    while end > 1 && norm.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == norm.len() { norm } else { norm[0..end].clone() }
+}
+
+priv fn strip_win_device_prefix_end(raw: str) -> (bool, u64) {
+    let n = raw.len()
+    if n >= 4 && is_sep(raw.byte(0)) && is_sep(raw.byte(1)) && (raw.byte(2) == '?' || raw.byte(2) == '.') && is_sep(raw.byte(3)) {
+        return (true, 4)
+    }
+    if n >= 4 && is_sep(raw.byte(0)) && raw.byte(1) == '?' && raw.byte(2) == '?' && is_sep(raw.byte(3)) {
+        return (true, 4)
+    }
+    (false, 0)
+}
+
+priv fn parse_drive_prefix(s: str) -> Option<(u8, bool, u64)> {
+    if s.len() >= 2 && is_ascii_alpha(s.byte(0)) && s.byte(1) == ':' {
+        let drive = ascii_upper_byte(s.byte(0))
+        if s.len() >= 3 && is_sep(s.byte(2)) {
+            return .Some((drive, true, 3))
+        }
+        return .Some((drive, false, 2))
+    }
+    .None
+}
+
+priv fn push_normalized_segments(mut parts: Vec<str>, rest: str) fails { VfsError } {
+    let n = rest.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_sep(rest.byte(i)) {
+            i += 1
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_sep(rest.byte(i)) {
+            i += 1
+        }
+        let seg: view str = rest[start..i]
+        if seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if parts.is_empty() {
+                fail .EscapesRoot
+            }
+            let _ = parts.try_pop()
+            continue
+        }
+        parts.push(seg.to_owned())
+    }
+}
+
+priv fn format_win_path(drive: u8, parts: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(drive)
+    out.push_byte(':')
+    out.push_byte('\\')
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push_byte('\\')
+        }
+        out.push_str(parts[i])
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "C:\\" }
+}
+
+priv fn parse_cwd(cwd_win: str) -> (u8, Vec<str>) fails { VfsError } {
+    if cwd_win.is_empty() {
+        return ('C', Vec.new())
+    }
+    if contains_nul(cwd_win) { fail .InvalidPath }
+    let (_, pref_end) = strip_win_device_prefix_end(cwd_win)
+    let stripped: view str = cwd_win[pref_end..cwd_win.len()]
+    let .Some((drive, rooted, rest_off)) = parse_drive_prefix(stripped) else {
+        fail .InvalidPath
+    }
+    if !rooted && rest_off != stripped.len() {
+        fail .InvalidPath
+    }
+    let parts: Vec<str> = Vec.new()
+    if rest_off < stripped.len() {
+        push_normalized_segments(mut parts, stripped[rest_off..stripped.len()])?
+    }
+    (drive, parts)
+}
+
+/// Normalize `raw` into a canonical, case-preserving Windows path (`X:\seg\...`).
+///
+/// Strips `\\?\`, `\\.\`, `\??\`, and `//?/`, converts `/` to `\`, collapses `.`
+/// and duplicate separators, resolves relative paths against `cwd_win`, and fails
+/// with `VfsError.EscapesRoot` if any `..` would step above the drive root.
+pub fn normalize_win_path(raw: str, cwd_win: str) -> str fails { VfsError } {
+    if raw.is_empty() { fail .EmptyPath }
+    if contains_nul(raw) { fail .InvalidPath }
+    let (had_prefix, pref_end) = strip_win_device_prefix_end(raw)
+    let body: view str = raw[pref_end..raw.len()]
+    if body.is_empty() { fail .InvalidPath }
+
+    if had_prefix {
+        // Reject UNC extended paths like `\\?\UNC\server\share` and raw device names.
+        if body.len() >= 4 && ascii_eq_ignore_case(body[0..3], "UNC") && is_sep(body.byte(3)) {
+            fail .UnsupportedPath
+        }
+        let .Some((drive, rooted, rest_off)) = parse_drive_prefix(body) else {
+            fail .UnsupportedPath
+        }
+        if !rooted && rest_off != body.len() {
+            fail .InvalidPath
+        }
+        let parts: Vec<str> = Vec.new()
+        if rest_off < body.len() {
+            push_normalized_segments(mut parts, body[rest_off..body.len()])?
+        }
+        return format_win_path(drive, parts.view_of())
+    }
+
+    // Reject UNC paths (`\\server\share` or `//server/share`).
+    if body.len() >= 2 && is_sep(body.byte(0)) && is_sep(body.byte(1)) {
+        fail .UnsupportedPath
+    }
+
+    // Explicit drive prefix (`C:\...`, `C:/...`, `C:`, or drive-relative `C:foo`).
+    if parse_drive_prefix(body) is .Some((drive, rooted, rest_off)) {
+        if rooted || rest_off == body.len() {
+            let parts: Vec<str> = Vec.new()
+            if rest_off < body.len() {
+                push_normalized_segments(mut parts, body[rest_off..body.len()])?
+            }
+            return format_win_path(drive, parts.view_of())
+        }
+        // Drive-relative path (`X:foo`): attach to `cwd_win` if same drive, else `X:\`.
+        let (cwd_drive, cwd_parts) = parse_cwd(cwd_win)?
+        let parts = if cwd_drive == drive { cwd_parts } else { Vec.new() }
+        push_normalized_segments(mut parts, body[rest_off..body.len()])?
+        return format_win_path(drive, parts.view_of())
+    }
+
+    let (cwd_drive, cwd_parts) = parse_cwd(cwd_win)?
+    // Rooted without drive (`\Windows\System32`): anchor at current drive root.
+    if is_sep(body.byte(0)) {
+        let parts: Vec<str> = Vec.new()
+        push_normalized_segments(mut parts, body[1..body.len()])?
+        return format_win_path(cwd_drive, parts.view_of())
+    }
+
+    // Plain relative path (`foo\bar`): anchor at `cwd_win`.
+    push_normalized_segments(mut cwd_parts, body)?
+    format_win_path(cwd_drive, cwd_parts.view_of())
+}
+
+priv fn mount_key_from_win(norm_win: str) -> str {
+    let end = norm_win.len()
+    while end > 2 && norm_win.byte(end - 1) == '\\' {
+        end -= 1
+    }
+    let prefix = norm_win[0..end].clone()
+    let up = port_manifest.to_ascii_upper(prefix)
+    up.clone()
+}
+
+priv fn make_mount(win_prefix: str, host_root: str) -> VfsMount fails { VfsError } {
+    if host_root.is_empty() || contains_nul(host_root) {
+        fail .InvalidMountRoot
+    }
+    let norm_win = normalize_win_path(win_prefix, "C:\\")?
+    let key_upper = mount_key_from_win(norm_win)
+    let norm_host = trim_trailing_posix_slashes(host_root)
+    if norm_host.is_empty() {
+        fail .InvalidMountRoot
+    }
+    VfsMount { key_upper, win_prefix: norm_win, host_root: norm_host }
+}
+
+priv fn insert_mount_sorted(mut mounts: Vec<VfsMount>, move mount: VfsMount) {
+    let key = mount.key_upper.clone()
+    let kept: Vec<VfsMount> = Vec.with_capacity(mounts.len() + 1)
+    let inserted = false
+    for m in mounts.view_of() {
+        if m.key_upper == key {
+            continue
+        }
+        if !inserted && mount.key_upper.len() > m.key_upper.len() {
+            kept.push(VfsMount {
+                key_upper: mount.key_upper.clone()
+                win_prefix: mount.win_prefix.clone()
+                host_root: mount.host_root.clone()
+            })
+            inserted = true
+        }
+        kept.push(VfsMount {
+            key_upper: m.key_upper.clone()
+            win_prefix: m.win_prefix.clone()
+            host_root: m.host_root.clone()
+        })
+    }
+    if !inserted {
+        kept.push(move mount)
+    }
+    mounts = move kept
+}
+
+/// Construct a new `Vfs` mounting `C:\` to `config.drive_c` (and `C:\Game` to
+/// `config.game_dir` when present).
+pub fn Vfs.new(move config: VfsConfig) -> Vfs fails { VfsError } {
+    let cwd = normalize_win_path(if config.cwd_win.is_empty() { "C:\\" } else { config.cwd_win }, "C:\\")?
+    let mounts: Vec<VfsMount> = Vec.with_capacity(4)
+    let c_mount = make_mount("C:\\", config.drive_c)?
+    insert_mount_sorted(mut mounts, move c_mount)
+    if config.game_dir is .Some(gd) {
+        let g_mount = make_mount(DEFAULT_GAME_MOUNT_WIN, gd)?
+        insert_mount_sorted(mut mounts, move g_mount)
+    }
+    Vfs { config, cwd_win: cwd, mounts }
+}
+
+/// Add or replace a mount mapping `win_prefix` (e.g. `D:\` or `C:\Windows`) to `host_root`.
+/// Longest prefix wins during resolution.
+pub fn Vfs.add_mount(mut vfs: Vfs, win_prefix: str, host_root: str) fails { VfsError } {
+    let mount = make_mount(win_prefix, host_root)?
+    insert_mount_sorted(mut vfs.mounts, move mount)
+}
+
+/// Mount a single ASCII drive letter (`'A'`..=`'Z'` or `'a'`..=`'z'`) to `host_root`.
+pub fn Vfs.mount_drive(mut vfs: Vfs, letter: u8, host_root: str) fails { VfsError } {
+    if !is_ascii_alpha(letter) { fail .InvalidPath }
+    let b = std.bytes.Bytes.with_capacity(3)
+    b.push_byte(ascii_upper_byte(letter))
+    b.push_byte(':')
+    b.push_byte('\\')
+    let prefix = try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => fail .InvalidPath }
+    vfs.add_mount(prefix, host_root)?
+}
+
+/// Return the normalized current Windows working directory.
+pub fn Vfs.cwd(vfs: Vfs) -> view str from { vfs } {
+    vfs.cwd_win
+}
+
+/// Update the current Windows working directory (normalized against the prior CWD).
+pub fn Vfs.set_cwd(mut vfs: Vfs, win_path: str) fails { VfsError } {
+    let next = normalize_win_path(win_path, vfs.cwd_win)?
+    vfs.cwd_win = next
+}
+
+/// Borrow the original `VfsConfig`.
+pub fn Vfs.config(vfs: Vfs) -> view VfsConfig from { vfs } {
+    vfs.config
+}
+
+/// Borrow the registered mounts ordered from longest prefix to shortest.
+pub fn Vfs.mounts(vfs: Vfs) -> [VfsMount] from { vfs } {
+    vfs.mounts.view_of()
+}
+
+/// Normalize `win_path` relative to `vfs`'s current working directory.
+pub fn Vfs.normalize(vfs: Vfs, win_path: str) -> str fails { VfsError } {
+    normalize_win_path(win_path, vfs.cwd_win)?
+}
+
+priv fn mount_matches_upper(key_upper: str, path_upper: str) -> bool {
+    let kn = key_upper.len()
+    let pn = path_upper.len()
+    if pn < kn || !path_upper.starts_with(key_upper) {
+        return false
+    }
+    pn == kn || path_upper.byte(kn) == '\\'
+}
+
+priv fn is_within_root(host_path: str, host_root: str) -> bool {
+    if host_root == "/" {
+        return host_path.starts_with("/")
+    }
+    let rn = host_root.len()
+    let pn = host_path.len()
+    if pn < rn || !host_path.starts_with(host_root) {
+        return false
+    }
+    pn == rn || host_path.byte(rn) == '/'
+}
+
+priv fn find_mount_and_rel(vfs: Vfs, win_path: str) -> (u64, str) fails { VfsError } {
+    let norm = normalize_win_path(win_path, vfs.cwd_win)?
+    let upper = port_manifest.to_ascii_upper(norm)
+    for i in 0..vfs.mounts.len() {
+        let m = vfs.mounts[i]
+        if mount_matches_upper(m.key_upper, upper) {
+            let kn = m.key_upper.len()
+            let rel: str = if norm.len() <= kn {
+                ""
+            } else if norm.byte(kn) == '\\' {
+                norm[kn + 1..norm.len()].clone()
+            } else {
+                norm[kn..norm.len()].clone()
+            }
+            return (i, rel)
+        }
+    }
+    let drive = if norm.len() >= 1 { norm.byte(0) } else { 'C' }
+    fail .UnmountedDrive { drive }
+}
+
+priv fn join_host_segments(host_root: str, rel_win: str) -> str fails { VfsError } {
+    if rel_win.is_empty() {
+        return host_root.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(host_root.len() + 1 + rel_win.len())
+    out.push_str(host_root)
+    if host_root != "/" {
+        out.push_byte('/')
+    }
+    for i in 0..rel_win.len() {
+        let b = rel_win.byte(i)
+        out.push_byte(if b == '\\' { '/' } else { b })
+    }
+    let candidate = try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => fail .InvalidPath }
+    let normalized = trim_trailing_posix_slashes(candidate)
+    if !is_within_root(normalized, host_root) {
+        fail .EscapesRoot
+    }
+    normalized
+}
+
+/// Translate `win_path` to its case-preserving host POSIX path without touching disk.
+/// Blocks any `..` escape outside the drive/mount root and rejects unmounted drives.
+pub fn Vfs.resolve(vfs: Vfs, win_path: str) -> str fails { VfsError } {
+    let (mount_idx, rel_win) = find_mount_and_rel(vfs, win_path)?
+    let m = vfs.mounts[mount_idx]
+    join_host_segments(m.host_root, rel_win)?
+}
+
+/// Translate `win_path` to a host POSIX path, scanning existing directories
+/// ASCII-case-insensitively so the returned path matches the true on-disk casing
+/// on both case-sensitive and case-insensitive host filesystems.
+/// Preserves the caller's casing for any non-existent trailing component.
+pub fn Vfs.resolve_case_insensitive(vfs: Vfs, win_path: str) -> str needs { std.sys.Fs } fails { VfsError } {
+    let (mount_idx, rel_win) = find_mount_and_rel(vfs, win_path)?
+    let host_root = vfs.mounts[mount_idx].host_root.clone()
+    let exact = join_host_segments(host_root, rel_win)?
+    if rel_win.is_empty() {
+        return exact
+    }
+    let cur = host_root.clone()
+    let n = rel_win.len()
+    let pos: u64 = 0
+    while pos < n {
+        let sep = std.text.find_byte_in(rel_win, pos, n, '\\')
+        let seg: view str = rel_win[pos..sep]
+        pos = if sep < n { sep + 1 } else { n }
+        if seg.is_empty() { continue }
+        let direct = std.path.join(cur, seg.to_owned())
+        let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+            .Some(std.sys.Fs.list(cur)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let matched: Option<str> = .None
+        if entries_opt is .Some(entries) {
+            for entry in entries.view_of() {
+                if entry.name == seg {
+                    matched = .Some(entry.name.clone())
+                    break
+                }
+                if matched.is_none() && ascii_eq_ignore_case(entry.name, seg) {
+                    matched = .Some(entry.name.clone())
+                }
+            }
+        }
+        cur = match matched {
+            .Some(found) => std.path.join(cur, found)
+            .None => direct
+        }
+    }
+    let final_path = trim_trailing_posix_slashes(cur)
+    if !is_within_root(final_path, host_root) {
+        fail .EscapesRoot
+    }
+    final_path
+}
+
+/// Map a host POSIX path back to its canonical Windows path using the longest
+/// matching mount root, returning `.None` if outside all configured mounts.
+pub fn Vfs.host_to_win(vfs: Vfs, host_path: str) -> Option<str> {
+    if host_path.is_empty() || contains_nul(host_path) {
+        return .None
+    }
+    let norm_host = trim_trailing_posix_slashes(host_path)
+    let best_idx: Option<u64> = .None
+    let best_len: u64 = 0
+    for i in 0..vfs.mounts.len() {
+        let m = vfs.mounts[i]
+        if is_within_root(norm_host, m.host_root) {
+            let rlen = m.host_root.len()
+            if best_idx.is_none() || rlen > best_len {
+                best_idx = .Some(i)
+                best_len = rlen
+            }
+        }
+    }
+    let .Some(idx) = best_idx else { return .None }
+    let m = vfs.mounts[idx]
+    let suffix: view str = if m.host_root == "/" {
+        norm_host[1..norm_host.len()]
+    } else if norm_host.len() <= m.host_root.len() {
+        norm_host[0..0]
+    } else {
+        norm_host[m.host_root.len() + 1..norm_host.len()]
+    }
+    if suffix.is_empty() {
+        return .Some(m.win_prefix.clone())
+    }
+    let out = std.bytes.Bytes.with_capacity(m.win_prefix.len() + 1 + suffix.len())
+    out.push_str(m.win_prefix)
+    if !m.win_prefix.ends_with("\\") {
+        out.push_byte('\\')
+    }
+    for i in 0..suffix.len() {
+        let b = suffix.byte(i)
+        out.push_byte(if b == '/' { '\\' } else { b })
+    }
+    try { .Some(std.bytes.Bytes.into_str(move out)?) } catch { std.Malformed { .. } => .None }
+}

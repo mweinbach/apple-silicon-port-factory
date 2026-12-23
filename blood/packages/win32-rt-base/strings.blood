@@ -1,0 +1,381 @@
+/// Guest raw-VA UTF-16LE and ASCII/UTF-8 string codecs and bounded readers/writers.
+///
+/// Reuses `port_bytes` for UTF-16LE encoding/decoding and `port_guest_mem` for
+/// alignment-safe raw-VA memory transfers (avoiding naturally-aligned `Ptr` UB).
+/// All narrow (`*A`) helpers treat `CP_ACP` as `CP_UTF8` (65001).
+namespace win32_rt_base
+
+/// Windows `CP_ACP` selector (mapped to UTF-8 in this runtime).
+pub const CP_ACP: u32 = 0
+/// Windows `CP_UTF8` code page identifier.
+pub const CP_UTF8: u32 = 65001
+
+/// Errors returned by guest string helpers.
+@derive(Copy, Eq, Show)
+pub enum StringError {
+    /// Non-empty access targeted raw guest address `0`.
+    NullPointer
+    /// Bounded scan reached its element limit before finding a NUL terminator.
+    Unterminated
+    /// Input bytes were not valid UTF-8.
+    InvalidUtf8
+    /// Input bytes had odd length or contained an unpaired UTF-16 surrogate.
+    InvalidUtf16
+    /// Output buffer was too small (`ERROR_INSUFFICIENT_BUFFER`). `required` is
+    /// the exact element count (bytes for `u8`, `u16` code units for UTF-16)
+    /// **including** the trailing NUL terminator.
+    InsufficientBuffer { pub required: u64 }
+    /// Byte/element length arithmetic overflowed `u64`.
+    Overflow
+    /// Underlying `port_guest_mem` transfer failed.
+    Memory { pub cause: port_guest_mem.MemError }
+}
+
+/// Map a `StringError` to its Win32 `GetLastError` value.
+pub fn StringError.win32_code(e: StringError) -> u32 {
+    match e {
+        .NullPointer => win32_abi_core.ERROR_INVALID_PARAMETER
+        .Unterminated => win32_abi_core.ERROR_INVALID_DATA
+        .InvalidUtf8 => win32_abi_core.ERROR_NO_UNICODE_TRANSLATION
+        .InvalidUtf16 => win32_abi_core.ERROR_NO_UNICODE_TRANSLATION
+        .InsufficientBuffer { .. } => win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+        .Overflow => win32_abi_core.ERROR_BAD_LENGTH
+        .Memory { .. } => win32_abi_core.ERROR_NOACCESS
+    }
+}
+
+/// Result of a truncating write (`write_cstr_u8_trunc` / `write_wstr_u16_trunc`).
+@derive(Copy, Eq, Show)
+pub struct WriteOutcome {
+    /// Elements written excluding the trailing NUL terminator.
+    pub written: u64
+    /// Total elements required (including the trailing NUL terminator) for an untruncated write.
+    pub required: u64
+    /// `true` iff the string did not fit and was truncated.
+    pub truncated: bool
+}
+
+/// Compute the exact number of UTF-16 code units needed to encode `text` (excluding NUL).
+pub fn utf16_code_unit_len(text: str) -> u64 {
+    let units: u64 = 0
+    for cp in text.chars() {
+        if cp <= 0xFFFFu32 {
+            units += 1
+        } else {
+            units += 2
+        }
+    }
+    units
+}
+
+/// Encode `text` as UTF-16LE bytes without a trailing NUL terminator.
+pub fn utf8_to_utf16le(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2)
+    port_bytes.encode_utf16_le_into(text, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode `text` as UTF-16LE bytes followed by a 2-byte `0x0000` NUL terminator.
+pub fn utf8_to_utf16le_z(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity((text.len() + 1) * 2)
+    port_bytes.encode_utf16_le_into(text, mut out)
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode `text` as native-order UTF-16 code units without a trailing NUL.
+pub fn utf8_to_utf16_units(text: str) -> Vec<u16> {
+    let raw = utf8_to_utf16le(text)
+    let count = raw.len() >> 1
+    let units: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count {
+        units.push(std.bytes.load_u16_le(raw.view_of(), i * 2))
+    }
+    units
+}
+
+/// Decode a UTF-16LE byte slice strictly into UTF-8 (rejects odd length and unpaired surrogates).
+pub fn utf16le_to_utf8(bytes: [u8]) -> str fails { StringError } {
+    try {
+        port_bytes.decode_utf16_le(bytes)?
+    } catch {
+        port_bytes.BytesError.InvalidUtf16 => fail .InvalidUtf16
+        port_bytes.BytesError.UnexpectedEof => fail .InvalidUtf16
+        _ => fail .InvalidUtf8
+    }
+}
+
+/// Decode a UTF-16LE byte slice into UTF-8, replacing unpaired surrogates with U+FFFD.
+/// Still rejects an odd byte count with `StringError.InvalidUtf16`.
+pub fn utf16le_to_utf8_lossy(bytes: [u8]) -> str fails { StringError } {
+    try {
+        port_bytes.decode_utf16_le_lossy(bytes)?
+    } catch {
+        _ => fail .InvalidUtf16
+    }
+}
+
+/// Bounded scan returning the byte length before the first `0` byte (excluding NUL).
+pub fn cstr_len_u8(addr: u64, max_bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } fails { StringError } {
+    if addr == 0 { fail .NullPointer }
+    for i in 0..max_bytes {
+        let cur = try { std.u64.checked_add(addr, i)? } catch { std.Overflow { .. } => fail .Overflow }
+        if port_guest_mem.GuestMemSys.rd_u8(cur) == 0u8 {
+            return i
+        }
+    }
+    fail .Unterminated
+}
+
+/// Bounded scan returning the `u16` code-unit length before the first `0x0000` (excluding NUL).
+pub fn wstr_len_u16(addr: u64, max_units: u64) -> u64 needs { port_guest_mem.GuestMemSys } fails { StringError } {
+    if addr == 0 { fail .NullPointer }
+    for i in 0..max_units {
+        let off = try { std.u64.checked_mul(i, 2)? } catch { std.Overflow { .. } => fail .Overflow }
+        let cur = try { std.u64.checked_add(addr, off)? } catch { std.Overflow { .. } => fail .Overflow }
+        if port_guest_mem.GuestMemSys.rd_u16(cur) == 0u16 {
+            return i
+        }
+    }
+    fail .Unterminated
+}
+
+/// Read raw bytes of a NUL-terminated narrow string at `addr`, inspecting at most `max_bytes`.
+pub fn read_cstr_bytes(addr: u64, max_bytes: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } fails { StringError } {
+    if addr == 0 { fail .NullPointer }
+    let out = std.bytes.Bytes.new()
+    for i in 0..max_bytes {
+        let cur = try { std.u64.checked_add(addr, i)? } catch { std.Overflow { .. } => fail .Overflow }
+        let b = port_guest_mem.GuestMemSys.rd_u8(cur)
+        if b == 0u8 {
+            return std.bytes.Bytes.into_vec(move out)
+        }
+        out.push_byte(b)
+    }
+    fail .Unterminated
+}
+
+/// Read a NUL-terminated UTF-8/ASCII string from raw guest address `addr` (strict UTF-8).
+/// Inspects at most `max_bytes` bytes (including the NUL terminator).
+pub fn read_cstr_u8(addr: u64, max_bytes: u64) -> str needs { port_guest_mem.GuestMemSys } fails { StringError } {
+    let raw = read_cstr_bytes(addr, max_bytes)?
+    try { std.text.from_utf8(raw)? } catch { std.Malformed { .. } => fail .InvalidUtf8 }
+}
+
+/// Read a NUL-terminated narrow string from `addr`, replacing invalid UTF-8 with U+FFFD.
+pub fn read_cstr_u8_lossy(addr: u64, max_bytes: u64) -> str needs { port_guest_mem.GuestMemSys } fails { StringError } {
+    let raw = read_cstr_bytes(addr, max_bytes)?
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// Read UTF-16LE bytes (excluding the trailing `0x0000`) from `addr`, inspecting at most
+/// `max_units` code units (including the NUL terminator). Safe on unaligned addresses.
+priv fn read_wstr_bytes(addr: u64, max_units: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } fails { StringError } {
+    if addr == 0 { fail .NullPointer }
+    let out = std.bytes.Bytes.new()
+    for i in 0..max_units {
+        let off = try { std.u64.checked_mul(i, 2)? } catch { std.Overflow { .. } => fail .Overflow }
+        let cur = try { std.u64.checked_add(addr, off)? } catch { std.Overflow { .. } => fail .Overflow }
+        let unit = port_guest_mem.GuestMemSys.rd_u16(cur)
+        if unit == 0u16 {
+            return std.bytes.Bytes.into_vec(move out)
+        }
+        out.push_u16_le(unit)
+    }
+    fail .Unterminated
+}
+
+/// Read a NUL-terminated UTF-16LE string from raw guest address `addr` (strict surrogates).
+/// Inspects at most `max_units` 16-bit code units (including the NUL terminator).
+pub fn read_wstr_u16(addr: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys } fails { StringError } {
+    let raw = read_wstr_bytes(addr, max_units)?
+    utf16le_to_utf8(raw.view_of())?
+}
+
+/// Read a NUL-terminated UTF-16LE string from `addr`, replacing unpaired surrogates with U+FFFD.
+pub fn read_wstr_u16_lossy(addr: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys } fails { StringError } {
+    let raw = read_wstr_bytes(addr, max_units)?
+    utf16le_to_utf8_lossy(raw.view_of())?
+}
+
+/// Write `text` plus a trailing NUL byte to `addr` (`cap_bytes` total capacity).
+///
+/// Matches Win32 `ERROR_INSUFFICIENT_BUFFER` sizing:
+/// - On success, returns `text.len()` (bytes written excluding NUL).
+/// - If `addr == 0 && cap_bytes > 0`, fails with `NullPointer`.
+/// - If `cap_bytes < text.len() + 1` (including size-query calls with `addr == 0, cap_bytes == 0`),
+///   writes nothing and fails with `InsufficientBuffer { required: text.len() + 1 }`.
+pub fn write_cstr_u8(
+    addr: u64,
+    cap_bytes: u64,
+    text: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { StringError } {
+    let n = text.len()
+    let required = try { std.u64.checked_add(n, 1)? } catch { std.Overflow { .. } => fail .Overflow }
+    if addr == 0 && cap_bytes > 0 { fail .NullPointer }
+    if addr == 0 || cap_bytes < required {
+        fail .InsufficientBuffer { required }
+    }
+    if n > 0 {
+        let raw = std.bytes.of_str(text)
+        try {
+            port_guest_mem.write_from(addr, raw.view_of())?
+        } catch {
+            e => fail .Memory { cause: e }
+        }
+    }
+    let nul_addr = try { std.u64.checked_add(addr, n)? } catch { std.Overflow { .. } => fail .Overflow }
+    try { port_guest_mem.wr_u8(nul_addr, 0u8)? } catch { e => fail .Memory { cause: e } }
+    n
+}
+
+/// Write `text` as UTF-16LE plus a trailing `0x0000` NUL to `addr` (`cap_units` code units).
+///
+/// Matches Win32 `ERROR_INSUFFICIENT_BUFFER` sizing:
+/// - On success, returns the UTF-16 code unit count written excluding NUL.
+/// - If `addr == 0 && cap_units > 0`, fails with `NullPointer`.
+/// - If `cap_units < units + 1` (including size-query calls with `addr == 0, cap_units == 0`),
+///   writes nothing and fails with `InsufficientBuffer { required: units + 1 }`.
+pub fn write_wstr_u16(
+    addr: u64,
+    cap_units: u64,
+    text: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { StringError } {
+    let units = utf16_code_unit_len(text)
+    let required = try { std.u64.checked_add(units, 1)? } catch { std.Overflow { .. } => fail .Overflow }
+    if addr == 0 && cap_units > 0 { fail .NullPointer }
+    if addr == 0 || cap_units < required {
+        fail .InsufficientBuffer { required }
+    }
+    let encoded = utf8_to_utf16le_z(text)
+    try {
+        port_guest_mem.write_from(addr, encoded.view_of())?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+    units
+}
+
+/// Write `text` as NUL-terminated UTF-8, truncating on a valid UTF-8 boundary when needed.
+pub fn write_cstr_u8_trunc(
+    addr: u64,
+    cap_bytes: u64,
+    text: str,
+) -> WriteOutcome needs { port_guest_mem.GuestMemSys } fails { StringError } {
+    let n = text.len()
+    let required = try { std.u64.checked_add(n, 1)? } catch { std.Overflow { .. } => fail .Overflow }
+    if cap_bytes > 0 && addr == 0 { fail .NullPointer }
+    if cap_bytes == 0 {
+        return WriteOutcome { written: 0, required, truncated: true }
+    }
+    let max_payload = cap_bytes - 1
+    let cut = if n <= max_payload { n } else { text.floor_char_boundary(max_payload) }
+    if cut > 0 {
+        let prefix = std.bytes.of_str(text[0..cut])
+        try {
+            port_guest_mem.write_from(addr, prefix.view_of())?
+        } catch {
+            e => fail .Memory { cause: e }
+        }
+    }
+    let nul_addr = try { std.u64.checked_add(addr, cut)? } catch { std.Overflow { .. } => fail .Overflow }
+    try { port_guest_mem.wr_u8(nul_addr, 0u8)? } catch { e => fail .Memory { cause: e } }
+    WriteOutcome { written: cut, required, truncated: cut < n }
+}
+
+/// Write `text` as NUL-terminated UTF-16LE, truncating cleanly without splitting a
+/// surrogate pair when `cap_units` is smaller than the full string.
+pub fn write_wstr_u16_trunc(
+    addr: u64,
+    cap_units: u64,
+    text: str,
+) -> WriteOutcome needs { port_guest_mem.GuestMemSys } fails { StringError } {
+    let total_units = utf16_code_unit_len(text)
+    let required = try { std.u64.checked_add(total_units, 1)? } catch { std.Overflow { .. } => fail .Overflow }
+    if cap_units > 0 && addr == 0 { fail .NullPointer }
+    if cap_units == 0 {
+        return WriteOutcome { written: 0, required, truncated: true }
+    }
+    let encoded = utf8_to_utf16le(text)
+    let max_payload = cap_units - 1
+    let take_units = if total_units <= max_payload { total_units } else { max_payload }
+    // Never leave an orphaned high surrogate at the truncation boundary.
+    if take_units > 0 && take_units < total_units {
+        let last_unit = std.bytes.load_u16_le(encoded.view_of(), (take_units - 1) * 2)
+        if last_unit >= 0xD800u16 && last_unit <= 0xDBFFu16 {
+            take_units -= 1
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity((take_units + 1) * 2)
+    if take_units > 0 {
+        out.push_bytes(encoded.view_range(0, take_units * 2))
+    }
+    out.push_u16_le(0u16)
+    try {
+        port_guest_mem.write_from(addr, out.view_of())?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+    WriteOutcome { written: take_units, required, truncated: take_units < total_units }
+}
+
+/// Read a Win64 `UNICODE_STRING` descriptor at `desc_va` and decode its UTF-16LE buffer.
+pub fn read_unicode_string(
+    desc_va: u64,
+    max_units: u64,
+) -> str needs { port_guest_mem.GuestMemSys } fails { StringError } {
+    if desc_va == 0 { fail .NullPointer }
+    let hdr = Vec.zeroed_u8(win32_abi_core.UNICODE_STRING_SIZE)
+    try {
+        port_guest_mem.read_into(desc_va, mut hdr.view_of_mut())?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+    let us = try {
+        win32_abi_core.UnicodeString.read_le(hdr.view_of(), 0)?
+    } catch {
+        _ => fail .InvalidUtf16
+    }
+    if us.length == 0 { return "" }
+    if (us.length & 1u16) != 0u16 { fail .InvalidUtf16 }
+    let units = us.code_unit_len().to_u64()
+    if units > max_units { fail .Unterminated }
+    if us.buffer == 0 { fail .NullPointer }
+    let buf = Vec.zeroed_u8(us.length.to_u64())
+    try {
+        port_guest_mem.read_into(us.buffer, mut buf.view_of_mut())?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+    utf16le_to_utf8(buf.view_of())?
+}
+
+/// Read a Win64 `ANSI_STRING` descriptor at `desc_va` and decode its UTF-8 buffer.
+pub fn read_ansi_string(
+    desc_va: u64,
+    max_bytes: u64,
+) -> str needs { port_guest_mem.GuestMemSys } fails { StringError } {
+    if desc_va == 0 { fail .NullPointer }
+    let hdr = Vec.zeroed_u8(win32_abi_core.ANSI_STRING_SIZE)
+    try {
+        port_guest_mem.read_into(desc_va, mut hdr.view_of_mut())?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+    let a = try {
+        win32_abi_core.AnsiString.read_le(hdr.view_of(), 0)?
+    } catch {
+        _ => fail .InvalidUtf8
+    }
+    if a.length == 0 { return "" }
+    let n = a.length.to_u64()
+    if n > max_bytes { fail .Unterminated }
+    if a.buffer == 0 { fail .NullPointer }
+    let buf = Vec.zeroed_u8(n)
+    try {
+        port_guest_mem.read_into(a.buffer, mut buf.view_of_mut())?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+    try { std.text.from_utf8(buf)? } catch { std.Malformed { .. } => fail .InvalidUtf8 }
+}

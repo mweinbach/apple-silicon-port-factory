@@ -1,0 +1,156 @@
+/// Loader for `blood/data/versioned_forwards.tsv` and `db/wine12_exports.tsv`
+/// into `win32_abi_core.DllRegistry`, returning exact load counts.
+///
+/// Loading order:
+/// 1. `versioned_forwards.tsv` first, so explicit versioned wrapper forwards take
+///    precedence over Wine stub supplements (without overwriting any previously
+///    registered explicit builtin exports).
+/// 2. `wine12_exports.tsv` second, supplementing remaining Wine stubs, syscalls,
+///    and forwards without overwriting existing entries.
+namespace win32_rt_base
+
+/// Repository-relative default path to the generated versioned forwarder table.
+pub const DEFAULT_VERSIONED_FORWARDS_REL: str = "blood/data/versioned_forwards.tsv"
+/// Repository-relative default path to the Wine 12 export supplement catalog.
+pub const DEFAULT_WINE_EXPORTS_REL: str = "db/wine12_exports.tsv"
+
+/// Exact counts returned after loading `versioned_forwards.tsv` and `wine12_exports.tsv`.
+@derive(Default, Eq, Show)
+pub struct RegistryLoadStats {
+    /// Data rows parsed from `versioned_forwards.tsv` (excluding header).
+    pub versioned_forwards_rows: u64 = 0
+    /// New builtin `(dll, key)` slots inserted by `versioned_forwards.tsv`
+    /// (a row carrying both a symbol name and an ordinal inserts two slots).
+    pub forward_entries_added: u64 = 0
+    /// Exact breakdown returned by `DllRegistry.load_wine_exports_tsv`.
+    pub wine_stats: win32_abi_core.WineLoadStats = win32_abi_core.WineLoadStats {}
+    /// Total builtin `(dll, key)` count before loading either TSV.
+    pub builtins_before: u64 = 0
+    /// Total builtin `(dll, key)` count immediately after loading `versioned_forwards.tsv`.
+    pub builtins_after_forwards: u64 = 0
+    /// Total builtin `(dll, key)` count after loading both TSVs.
+    pub builtins_after: u64 = 0
+    /// Distinct canonical DLLs present in `DllRegistry` after loading both TSVs.
+    pub total_dlls: u64 = 0
+}
+
+/// Errors returned while reading or parsing registry TSV files.
+@derive(Eq, Show)
+pub enum RegistryLoadError {
+    /// Reading the file from `std.sys.Fs` failed.
+    Io { pub path: str, pub detail: str }
+    /// File contents were not valid UTF-8.
+    MalformedUtf8 { pub path: str }
+    /// TSV header, column count, ordinal, or field validation failed.
+    Parse { pub path: str, pub line: u64, pub message: str }
+}
+
+priv fn read_tsv_file(path: str) -> str needs { std.sys.Fs } fails { RegistryLoadError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), detail: "$kind" }
+        std.Malformed { .. } => fail .MalformedUtf8 { path: path.clone() }
+    }
+}
+
+/// Read and load `versioned_forwards.tsv` from `path` into `reg`, returning row count.
+pub fn load_versioned_forwards_file(
+    mut reg: win32_abi_core.DllRegistry,
+    path: str,
+) -> u64 needs { std.sys.Fs } fails { RegistryLoadError } {
+    let raw = read_tsv_file(path)?
+    try {
+        reg.load_versioned_forwards_tsv(raw)?
+    } catch {
+        win32_abi_core.TsvLoadError { line, message } => {
+            fail .Parse { path: path.clone(), line, message }
+        }
+    }
+}
+
+/// Read and load `wine12_exports.tsv` from `path` into `reg`, returning exact stats.
+pub fn load_wine_exports_file(
+    mut reg: win32_abi_core.DllRegistry,
+    path: str,
+) -> win32_abi_core.WineLoadStats needs { std.sys.Fs } fails { RegistryLoadError } {
+    let raw = read_tsv_file(path)?
+    try {
+        reg.load_wine_exports_tsv(raw)?
+    } catch {
+        win32_abi_core.TsvLoadError { line, message } => {
+            fail .Parse { path: path.clone(), line, message }
+        }
+    }
+}
+
+/// Named in-memory TSV text paired with its diagnostic source path or label.
+@derive(Eq, Show)
+pub struct RegistryTsvSource {
+    pub label: str
+    pub text: str
+}
+
+/// Load in-memory `versioned_forwards.tsv` and `wine12_exports.tsv` text into `reg`.
+/// Pure helper (requires no filesystem capability).
+pub fn load_registry_from_text(
+    mut reg: win32_abi_core.DllRegistry,
+    forwards: RegistryTsvSource,
+    wine: RegistryTsvSource,
+) -> RegistryLoadStats fails { RegistryLoadError } {
+    let builtins_before = reg.builtin_count()
+    let versioned_forwards_rows = try {
+        reg.load_versioned_forwards_tsv(forwards.text)?
+    } catch {
+        win32_abi_core.TsvLoadError { line, message } => {
+            fail .Parse { path: forwards.label.clone(), line, message }
+        }
+    }
+    let builtins_after_forwards = reg.builtin_count()
+    let wine_stats = try {
+        reg.load_wine_exports_tsv(wine.text)?
+    } catch {
+        win32_abi_core.TsvLoadError { line, message } => {
+            fail .Parse { path: wine.label.clone(), line, message }
+        }
+    }
+    let builtins_after = reg.builtin_count()
+    RegistryLoadStats {
+        versioned_forwards_rows
+        forward_entries_added: builtins_after_forwards - builtins_before
+        wine_stats
+        builtins_before
+        builtins_after_forwards
+        builtins_after
+        total_dlls: reg.dll_count()
+    }
+}
+
+/// Read both `versioned_forwards_path` and `wine_exports_path` and load them into `reg`.
+pub fn load_registry_files(
+    mut reg: win32_abi_core.DllRegistry,
+    versioned_forwards_path: str,
+    wine_exports_path: str,
+) -> RegistryLoadStats needs { std.sys.Fs } fails { RegistryLoadError } {
+    let forwards = RegistryTsvSource {
+        label: versioned_forwards_path.clone()
+        text: read_tsv_file(versioned_forwards_path)?
+    }
+    let wine = RegistryTsvSource {
+        label: wine_exports_path.clone()
+        text: read_tsv_file(wine_exports_path)?
+    }
+    load_registry_from_text(mut reg, forwards, wine)?
+}
+
+/// Create a fresh `DllRegistry` populated from `<repo_root>/blood/data/versioned_forwards.tsv`
+/// and `<repo_root>/db/wine12_exports.tsv`.
+pub fn load_default_registry(
+    repo_root: str,
+) -> (win32_abi_core.DllRegistry, RegistryLoadStats) needs { std.sys.Fs } fails { RegistryLoadError } {
+    let reg = win32_abi_core.DllRegistry.new()
+    let fwd_path = std.path.join(repo_root, DEFAULT_VERSIONED_FORWARDS_REL)
+    let wine_path = std.path.join(repo_root, DEFAULT_WINE_EXPORTS_REL)
+    let stats = load_registry_files(mut reg, fwd_path, wine_path)?
+    (move reg, stats)
+}

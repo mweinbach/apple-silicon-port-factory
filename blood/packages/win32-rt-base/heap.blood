@@ -1,0 +1,731 @@
+/// Clean-room `vm_alloc`-backed Win64 guest heap allocator (MIT/Apache-2.0).
+///
+/// Layout & invariants:
+/// - Every user allocation is strictly 16-byte aligned (Win64 ABI requirement).
+/// - All backing memory is mapped `PROT_RW` via `port_guest_mem.vm_alloc`;
+///   executable heaps (`HEAP_CREATE_ENABLE_EXECUTE`) are rejected so mutable data
+///   never shares a page with executable code.
+/// - Each live block is preceded by a 16-byte in-band header (`magic`, `state`,
+///   `requested_size`) mirrored by a host-side `Map<u64, BlockRecord>` so guests
+///   cannot forge arbitrary/interior frees and `validate` detects header corruption.
+/// - Small allocations (`<= 4080` bytes payload) are served from 8 power-of-two
+///   slab size classes (`32..=4096` byte slots incl. 16-byte header) carved out of
+///   `PROT_RW` segments for O(1) reuse.
+/// - Medium allocations (up to `HEAP_LARGE_THRESHOLD` = 256 KiB payload) use
+///   bump + sorted coalescing free-list segments (supporting in-place `realloc`
+///   expansion into trailing free or bump space).
+/// - Large allocations (`> 256 KiB` payload) receive dedicated page-aligned
+///   `vm_alloc` mappings released back to the OS immediately on `free`.
+namespace win32_rt_base
+
+/// Win32 `HEAP_NO_SERIALIZE`.
+pub const HEAP_NO_SERIALIZE: u32 = 0x1
+/// Win32 `HEAP_GENERATE_EXCEPTIONS`.
+pub const HEAP_GENERATE_EXCEPTIONS: u32 = 0x4
+/// Win32 `HEAP_ZERO_MEMORY`.
+pub const HEAP_ZERO_MEMORY: u32 = 0x8
+/// Win32 `HEAP_REALLOC_IN_PLACE_ONLY`.
+pub const HEAP_REALLOC_IN_PLACE_ONLY: u32 = 0x10
+/// Win32 `HEAP_CREATE_ENABLE_EXECUTE` (rejected to enforce W^X).
+pub const HEAP_CREATE_ENABLE_EXECUTE: u32 = 0x0004_0000
+
+/// Minimum user-pointer alignment (Win64 ABI).
+pub const HEAP_ALIGN: u64 = 16
+/// In-band header size immediately preceding each user pointer.
+pub const HEAP_HEADER_SIZE: u64 = 16
+/// Default initial segment size (1 MiB).
+pub const HEAP_DEFAULT_SEGMENT_SIZE: u64 = 1024 * 1024
+/// Payload sizes strictly greater than this use dedicated `vm_alloc` mappings.
+pub const HEAP_LARGE_THRESHOLD: u64 = 256 * 1024
+
+priv const HEAP_MAGIC_LIVE: u32 = 0x5733_3248 // "W32H"
+priv const HEAP_MAGIC_FREE: u32 = 0xDEAD_F4EE
+priv const BLOCK_TAG_SLAB: u32 = 1
+priv const BLOCK_TAG_SEG: u32 = 2
+priv const BLOCK_TAG_LARGE: u32 = 3
+priv const NUM_SLAB_CLASSES: u64 = 8
+priv const SLAB_MAX_SLOT: u64 = 4096
+priv const SLAB_MIN_SLOT: u64 = 32
+priv const MAX_ALLOC_BYTES: u64 = 0x0000_FFFF_FFFF_0000
+
+/// Errors returned by `GuestHeap` operations.
+@derive(Copy, Eq, Show)
+pub enum HeapError {
+    /// Executable heap creation (`HEAP_CREATE_ENABLE_EXECUTE`) is forbidden.
+    ExecuteDisallowed
+    /// Heap has already been destroyed.
+    Destroyed
+    /// Supplied user pointer does not refer to a live allocation in this heap.
+    InvalidPointer
+    /// Requested allocation size overflows address/header arithmetic.
+    SizeOverflow
+    /// Allocation would exceed `max_size` or the OS returned no memory.
+    OutOfMemory
+    /// `HEAP_REALLOC_IN_PLACE_ONLY` was requested and the block could not grow in place.
+    CannotReallocInPlace
+    /// `initial_size` exceeded non-zero `max_size`.
+    InvalidLimits
+    /// Underlying `port_guest_mem` VM or memory operation failed.
+    Memory { pub cause: port_guest_mem.MemError }
+}
+
+/// Convert a `HeapError` to its corresponding Win32 error code.
+pub fn HeapError.win32_code(e: HeapError) -> u32 {
+    match e {
+        .ExecuteDisallowed => win32_abi_core.ERROR_ACCESS_DENIED
+        .Destroyed => win32_abi_core.ERROR_INVALID_HANDLE
+        .InvalidPointer => win32_abi_core.ERROR_INVALID_ADDRESS
+        .SizeOverflow => win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+        .OutOfMemory => win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+        .CannotReallocInPlace => win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+        .InvalidLimits => win32_abi_core.ERROR_INVALID_PARAMETER
+        .Memory { .. } => win32_abi_core.ERROR_GEN_FAILURE
+    }
+}
+
+/// Accounting snapshot for a `GuestHeap`.
+@derive(Copy, Default, Eq, Show)
+pub struct HeapStats {
+    pub live_blocks: u64 = 0
+    pub live_requested_bytes: u64 = 0
+    pub live_slot_bytes: u64 = 0
+    pub segment_count: u64 = 0
+    pub large_count: u64 = 0
+    pub mapped_bytes: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv struct FreeRange {
+    offset: u64
+    len: u64
+}
+
+priv struct HeapSegment {
+    base: u64
+    len: u64
+    bump: u64
+    free_ranges: Vec<FreeRange>
+}
+
+priv struct SlabBin {
+    slot_size: u64
+    free_ptrs: Vec<u64>
+}
+
+@derive(Copy, Eq, Show)
+priv struct BlockRecord {
+    tag: u32
+    /// Segment index (`BLOCK_TAG_SEG`) or slab class index (`BLOCK_TAG_SLAB`).
+    owner_idx: u32
+    /// Total slot span starting at `user_va - HEAP_HEADER_SIZE` (page-aligned for large).
+    slot_len: u64
+    /// Exact byte count requested by the caller (`HeapSize`).
+    requested_size: u64
+}
+
+/// Instance-scoped, 16-byte-aligned Win64 guest heap backed by `port_guest_mem.vm_alloc`.
+pub struct GuestHeap {
+    priv flags: u32
+    priv max_size: u64
+    priv page_size: u64
+    priv destroyed: bool
+    priv segments: Vec<HeapSegment>
+    priv slab_bins: Vec<SlabBin>
+    priv blocks: Map<u64, BlockRecord>
+    priv live_requested_bytes: u64
+    priv live_slot_bytes: u64
+    priv large_count: u64
+    priv mapped_bytes: u64
+}
+
+priv fn align_up(value: u64, align: u64) -> u64 fails { HeapError } {
+    try {
+        port_bytes.align_up_u64(value, align)?
+    } catch {
+        port_bytes.BytesError.Overflow => fail .SizeOverflow
+        _ => fail .InvalidLimits
+    }
+}
+
+priv fn checked_add(a: u64, b: u64) -> u64 fails { HeapError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch { _ => fail .SizeOverflow }
+}
+
+priv fn slab_class_for(slot_len: u64) -> Option<u64> {
+    if slot_len > SLAB_MAX_SLOT {
+        return .None
+    }
+    let size = SLAB_MIN_SLOT
+    for cls in 0..NUM_SLAB_CLASSES {
+        if slot_len <= size {
+            return .Some(cls)
+        }
+        size = size << 1
+    }
+    .None
+}
+
+priv fn write_header(user_va: u64, tag: u32, requested_size: u64) needs { port_guest_mem.GuestMemSys } fails { HeapError } {
+    let hdr = user_va - HEAP_HEADER_SIZE
+    try {
+        port_guest_mem.wr_u32(hdr, HEAP_MAGIC_LIVE)?
+        port_guest_mem.wr_u32(hdr + 4, tag)?
+        port_guest_mem.wr_u64(hdr + 8, requested_size)?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+}
+
+priv fn poison_header(user_va: u64) needs { port_guest_mem.GuestMemSys } fails { HeapError } {
+    let hdr = user_va - HEAP_HEADER_SIZE
+    try {
+        port_guest_mem.wr_u32(hdr, HEAP_MAGIC_FREE)?
+        port_guest_mem.wr_u32(hdr + 4, 0)?
+        port_guest_mem.wr_u64(hdr + 8, 0)?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+}
+
+priv fn check_header(user_va: u64, rec: BlockRecord) -> bool needs { port_guest_mem.GuestMemSys } {
+    if user_va < HEAP_HEADER_SIZE || !port_bytes.is_aligned_u64(user_va, HEAP_ALIGN) {
+        return false
+    }
+    let hdr = user_va - HEAP_HEADER_SIZE
+    let magic = port_guest_mem.GuestMemSys.rd_u32(hdr)
+    let tag = port_guest_mem.GuestMemSys.rd_u32(hdr + 4)
+    let req = port_guest_mem.GuestMemSys.rd_u64(hdr + 8)
+    magic == HEAP_MAGIC_LIVE && tag == rec.tag && req == rec.requested_size
+}
+
+priv fn check_budget(h: GuestHeap, add_slot_bytes: u64) fails { HeapError } {
+    if h.max_size == 0 {
+        return
+    }
+    let next = checked_add(h.live_slot_bytes, add_slot_bytes)?
+    if next > h.max_size {
+        fail .OutOfMemory
+    }
+}
+
+priv fn map_rw(len: u64) -> u64 needs { port_guest_mem.GuestMemSys } fails { HeapError } {
+    try {
+        port_guest_mem.vm_alloc(0, len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        port_guest_mem.MemError.Os { .. } => fail .OutOfMemory
+        e => fail .Memory { cause: e }
+    }
+}
+
+priv fn unmap_rw(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } fails { HeapError } {
+    try {
+        port_guest_mem.vm_free(addr, len)?
+    } catch {
+        e => fail .Memory { cause: e }
+    }
+}
+
+priv fn make_slab_bins() -> Vec<SlabBin> {
+    let bins: Vec<SlabBin> = Vec.with_capacity(NUM_SLAB_CLASSES)
+    let size = SLAB_MIN_SLOT
+    for _ in 0..NUM_SLAB_CLASSES {
+        bins.push(SlabBin { slot_size: size, free_ptrs: Vec.new() })
+        size = size << 1
+    }
+    bins
+}
+
+/// Create a new `GuestHeap` (`max_size == 0` creates a growable heap).
+/// Rejects `HEAP_CREATE_ENABLE_EXECUTE` to enforce W^X.
+pub fn GuestHeap.create(
+    flags: u32,
+    initial_size: u64,
+    max_size: u64,
+) -> GuestHeap needs { port_guest_mem.GuestMemSys } fails { HeapError } {
+    if (flags & HEAP_CREATE_ENABLE_EXECUTE) != 0 {
+        fail .ExecuteDisallowed
+    }
+    if max_size != 0 && initial_size > max_size {
+        fail .InvalidLimits
+    }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0 { 4096 } else { ps }
+    let init_len_raw = if initial_size == 0 {
+        if max_size != 0 && max_size < HEAP_DEFAULT_SEGMENT_SIZE { max_size } else { HEAP_DEFAULT_SEGMENT_SIZE }
+    } else {
+        initial_size
+    }
+    let init_len = align_up(init_len_raw, eff_ps)?
+    let base = map_rw(init_len)?
+    let segments: Vec<HeapSegment> = Vec.with_capacity(4)
+    segments.push(HeapSegment { base, len: init_len, bump: 0, free_ranges: Vec.new() })
+    GuestHeap {
+        flags: flags & (HEAP_NO_SERIALIZE | HEAP_GENERATE_EXCEPTIONS | HEAP_ZERO_MEMORY)
+        max_size
+        page_size: eff_ps
+        destroyed: false
+        segments
+        slab_bins: make_slab_bins()
+        blocks: Map.new()
+        live_requested_bytes: 0
+        live_slot_bytes: 0
+        large_count: 0
+        mapped_bytes: init_len
+    }
+}
+
+priv fn insert_and_coalesce(mut seg: HeapSegment, offset: u64, len: u64) {
+    let n = seg.free_ranges.len()
+    let ins: u64 = 0
+    while ins < n && seg.free_ranges[ins].offset < offset {
+        ins += 1
+    }
+    seg.free_ranges.push(FreeRange { offset, len })
+    let shift = n
+    while shift > ins {
+        seg.free_ranges.swap(shift - 1, shift)
+        shift -= 1
+    }
+
+    // Coalesce with next range if adjacent.
+    if ins + 1 < seg.free_ranges.len() {
+        let cur = seg.free_ranges[ins]
+        let nxt = seg.free_ranges[ins + 1]
+        if cur.offset + cur.len == nxt.offset {
+            seg.free_ranges[ins] = FreeRange { offset: cur.offset, len: cur.len + nxt.len }
+            let _ = try { seg.free_ranges.remove(ins + 1)? } catch { NotFound => FreeRange { offset: 0, len: 0 } }
+        }
+    }
+    // Coalesce with previous range if adjacent.
+    if ins > 0 {
+        let prev = seg.free_ranges[ins - 1]
+        let cur = seg.free_ranges[ins]
+        if prev.offset + prev.len == cur.offset {
+            seg.free_ranges[ins - 1] = FreeRange { offset: prev.offset, len: prev.len + cur.len }
+            let _ = try { seg.free_ranges.remove(ins)? } catch { NotFound => FreeRange { offset: 0, len: 0 } }
+        }
+    }
+    // Rewind bump pointer if the trailing free range reaches `seg.bump`.
+    while !seg.free_ranges.is_empty() {
+        let last_idx = seg.free_ranges.len() - 1
+        let last = seg.free_ranges[last_idx]
+        if last.offset + last.len == seg.bump {
+            seg.bump = last.offset
+            let _ = seg.free_ranges.try_pop()
+        } else {
+            break
+        }
+    }
+}
+
+priv fn try_alloc_from_segment(mut seg: HeapSegment, slot_len: u64) -> Option<u64> {
+    // First-fit from sorted coalesced free list.
+    for i in 0..seg.free_ranges.len() {
+        let r = seg.free_ranges[i]
+        if r.len >= slot_len {
+            let addr = seg.base + r.offset
+            if r.len == slot_len {
+                let _ = try { seg.free_ranges.remove(i)? } catch { NotFound => FreeRange { offset: 0, len: 0 } }
+            } else {
+                seg.free_ranges[i] = FreeRange { offset: r.offset + slot_len, len: r.len - slot_len }
+            }
+            return .Some(addr)
+        }
+    }
+    // Bump allocate from the top of the segment.
+    if seg.len - seg.bump >= slot_len {
+        let addr = seg.base + seg.bump
+        seg.bump += slot_len
+        return .Some(addr)
+    }
+    .None
+}
+
+priv fn alloc_in_segments(mut h: GuestHeap, slot_len: u64) -> (u32, u64) needs { port_guest_mem.GuestMemSys } fails { HeapError } {
+    for i in 0..h.segments.len() {
+        let seg = try {
+            h.segments.replace(i, HeapSegment { base: 0, len: 0, bump: 0, free_ranges: Vec.new() })?
+        } catch {
+            NotFound => fail .OutOfMemory
+        }
+        let hit = try_alloc_from_segment(mut seg, slot_len)
+        let _ = try {
+            h.segments.replace(i, move seg)?
+        } catch {
+            NotFound => HeapSegment { base: 0, len: 0, bump: 0, free_ranges: Vec.new() }
+        }
+        if hit is .Some(hdr_va) {
+            return (i.to_u32(), hdr_va)
+        }
+    }
+    // Grow by mapping a fresh `PROT_RW` segment (doubling up to 16 MiB).
+    let prev_len = if h.segments.is_empty() { HEAP_DEFAULT_SEGMENT_SIZE } else { h.segments[h.segments.len() - 1].len }
+    let doubled = if prev_len < (16 * 1024 * 1024) { prev_len * 2 } else { prev_len }
+    let want = if slot_len > doubled { slot_len } else { doubled }
+    let seg_len = align_up(want, h.page_size)?
+    let base = map_rw(seg_len)?
+    let new_seg = HeapSegment { base, len: seg_len, bump: slot_len, free_ranges: Vec.new() }
+    let seg_idx = h.segments.len().to_u32()
+    h.segments.push(move new_seg)
+    h.mapped_bytes += seg_len
+    (seg_idx, base)
+}
+
+/// Allocate `size` bytes (strictly 16-byte aligned; `size == 0` yields a valid
+/// unique non-null pointer with `size(ptr) == 0`). Zeroes payload when
+/// `HEAP_ZERO_MEMORY` is set in `flags` or the heap's creation flags.
+pub fn GuestHeap.alloc(
+    mut h: GuestHeap,
+    flags: u32,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { HeapError } {
+    if h.destroyed { fail .Destroyed }
+    if size > MAX_ALLOC_BYTES { fail .SizeOverflow }
+    let eff_flags = flags | h.flags
+    let want_zero = (eff_flags & HEAP_ZERO_MEMORY) != 0
+    let min_total = checked_add(HEAP_HEADER_SIZE, if size == 0 { 1 } else { size })?
+    let aligned_total = align_up(min_total, HEAP_ALIGN)?
+
+    if size > HEAP_LARGE_THRESHOLD {
+        let map_len = align_up(aligned_total, h.page_size)?
+        check_budget(h, map_len)?
+        let base = map_rw(map_len)?
+        let user_va = base + HEAP_HEADER_SIZE
+        write_header(user_va, BLOCK_TAG_LARGE, size)?
+        if want_zero && size > 0 {
+            try { port_guest_mem.zero(user_va, size)? } catch { e => fail .Memory { cause: e } }
+        }
+        h.blocks.insert(user_va, BlockRecord {
+            tag: BLOCK_TAG_LARGE
+            owner_idx: 0
+            slot_len: map_len
+            requested_size: size
+        })
+        h.live_requested_bytes += size
+        h.live_slot_bytes += map_len
+        h.large_count += 1
+        h.mapped_bytes += map_len
+        return user_va
+    }
+
+    if slab_class_for(aligned_total) is .Some(cls) {
+        let bin = try {
+            h.slab_bins.replace(cls, SlabBin { slot_size: 0, free_ptrs: Vec.new() })?
+        } catch {
+            NotFound => fail .OutOfMemory
+        }
+        let slot_size = bin.slot_size
+        let recycled = bin.free_ptrs.try_pop()
+        let _ = try {
+            h.slab_bins.replace(cls, move bin)?
+        } catch {
+            NotFound => SlabBin { slot_size: 0, free_ptrs: Vec.new() }
+        }
+        check_budget(h, slot_size)?
+        let hdr_va = match recycled {
+            .Some(va) => va
+            .None => {
+                let (_, fresh_va) = alloc_in_segments(mut h, slot_size)?
+                fresh_va
+            }
+        }
+        let user_va = hdr_va + HEAP_HEADER_SIZE
+        write_header(user_va, BLOCK_TAG_SLAB, size)?
+        if want_zero && size > 0 {
+            try { port_guest_mem.zero(user_va, size)? } catch { e => fail .Memory { cause: e } }
+        }
+        h.blocks.insert(user_va, BlockRecord {
+            tag: BLOCK_TAG_SLAB
+            owner_idx: cls.to_u32()
+            slot_len: slot_size
+            requested_size: size
+        })
+        h.live_requested_bytes += size
+        h.live_slot_bytes += slot_size
+        return user_va
+    }
+
+    check_budget(h, aligned_total)?
+    let (seg_idx, hdr_va) = alloc_in_segments(mut h, aligned_total)?
+    let user_va = hdr_va + HEAP_HEADER_SIZE
+    write_header(user_va, BLOCK_TAG_SEG, size)?
+    if want_zero && size > 0 {
+        try { port_guest_mem.zero(user_va, size)? } catch { e => fail .Memory { cause: e } }
+    }
+    h.blocks.insert(user_va, BlockRecord {
+        tag: BLOCK_TAG_SEG
+        owner_idx: seg_idx
+        slot_len: aligned_total
+        requested_size: size
+    })
+    h.live_requested_bytes += size
+    h.live_slot_bytes += aligned_total
+    user_va
+}
+
+priv fn try_grow_segment_block(
+    mut h: GuestHeap,
+    seg_idx: u64,
+    hdr_va: u64,
+    old_slot: u64,
+    need_slot: u64,
+) -> bool {
+    let extra = need_slot - old_slot
+    let seg = try {
+        h.segments.replace(seg_idx, HeapSegment { base: 0, len: 0, bump: 0, free_ranges: Vec.new() })?
+    } catch {
+        NotFound => return false
+    }
+    let end_off = (hdr_va - seg.base) + old_slot
+    let grew = false
+    if end_off == seg.bump && (seg.len - seg.bump) >= extra {
+        seg.bump += extra
+        grew = true
+    } else {
+        for i in 0..seg.free_ranges.len() {
+            let r = seg.free_ranges[i]
+            if r.offset == end_off && r.len >= extra {
+                if r.len == extra {
+                    let _ = try { seg.free_ranges.remove(i)? } catch { NotFound => FreeRange { offset: 0, len: 0 } }
+                } else {
+                    seg.free_ranges[i] = FreeRange { offset: r.offset + extra, len: r.len - extra }
+                }
+                grew = true
+                break
+            }
+            if r.offset > end_off {
+                break
+            }
+        }
+    }
+    let _ = try {
+        h.segments.replace(seg_idx, move seg)?
+    } catch {
+        NotFound => HeapSegment { base: 0, len: 0, bump: 0, free_ranges: Vec.new() }
+    }
+    grew
+}
+
+/// Resize a live allocation. On failure, the original block remains valid and intact.
+pub fn GuestHeap.realloc(
+    mut h: GuestHeap,
+    flags: u32,
+    ptr: u64,
+    new_size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { HeapError } {
+    if h.destroyed { fail .Destroyed }
+    if ptr == 0 { fail .InvalidPointer }
+    if new_size > MAX_ALLOC_BYTES { fail .SizeOverflow }
+    let .Some(rec) = h.blocks.get_cloned(ptr) else { fail .InvalidPointer }
+    if !check_header(ptr, rec) { fail .InvalidPointer }
+
+    let eff_flags = flags | h.flags
+    let want_zero = (eff_flags & HEAP_ZERO_MEMORY) != 0
+    let in_place_only = (flags & HEAP_REALLOC_IN_PLACE_ONLY) != 0
+    let old_size = rec.requested_size
+    let cur_payload_cap = rec.slot_len - HEAP_HEADER_SIZE
+
+    // Fast path: fits inside the already-allocated slot capacity.
+    if new_size <= cur_payload_cap {
+        write_header(ptr, rec.tag, new_size)?
+        if want_zero && new_size > old_size {
+            try {
+                port_guest_mem.zero(ptr + old_size, new_size - old_size)?
+            } catch {
+                e => fail .Memory { cause: e }
+            }
+        }
+        h.blocks.insert(ptr, BlockRecord {
+            tag: rec.tag
+            owner_idx: rec.owner_idx
+            slot_len: rec.slot_len
+            requested_size: new_size
+        })
+        h.live_requested_bytes = (h.live_requested_bytes - old_size) + new_size
+        return ptr
+    }
+
+    // Try in-place expansion for medium segment blocks.
+    let need_total = align_up(checked_add(HEAP_HEADER_SIZE, new_size)?, HEAP_ALIGN)?
+    if rec.tag == BLOCK_TAG_SEG && new_size <= HEAP_LARGE_THRESHOLD {
+        let extra = need_total - rec.slot_len
+        if h.max_size == 0 || checked_add(h.live_slot_bytes, extra)? <= h.max_size {
+            let hdr_va = ptr - HEAP_HEADER_SIZE
+            if try_grow_segment_block(mut h, rec.owner_idx.to_u64(), hdr_va, rec.slot_len, need_total) {
+                write_header(ptr, rec.tag, new_size)?
+                if want_zero && new_size > old_size {
+                    try {
+                        port_guest_mem.zero(ptr + old_size, new_size - old_size)?
+                    } catch {
+                        e => fail .Memory { cause: e }
+                    }
+                }
+                h.blocks.insert(ptr, BlockRecord {
+                    tag: rec.tag
+                    owner_idx: rec.owner_idx
+                    slot_len: need_total
+                    requested_size: new_size
+                })
+                h.live_requested_bytes = (h.live_requested_bytes - old_size) + new_size
+                h.live_slot_bytes += extra
+                return ptr
+            }
+        }
+    }
+
+    if in_place_only {
+        fail .CannotReallocInPlace
+    }
+
+    // Allocate-copy-free fallback; zero only the newly added tail.
+    let new_ptr = h.alloc(flags & (std.u32.MAX ^ HEAP_ZERO_MEMORY), new_size)?
+    let copy_len = if old_size < new_size { old_size } else { new_size }
+    if copy_len > 0 {
+        try { port_guest_mem.copy(new_ptr, ptr, copy_len)? } catch { e => fail .Memory { cause: e } }
+    }
+    if want_zero && new_size > old_size {
+        try { port_guest_mem.zero(new_ptr + old_size, new_size - old_size)? } catch { e => fail .Memory { cause: e } }
+    }
+    h.free(ptr)?
+    new_ptr
+}
+
+/// Free a previously allocated block (`ptr == 0` is a no-op matching Win32 `HeapFree`).
+pub fn GuestHeap.free(mut h: GuestHeap, ptr: u64) needs { port_guest_mem.GuestMemSys } fails { HeapError } {
+    if h.destroyed { fail .Destroyed }
+    if ptr == 0 { return }
+    let .Some(rec) = h.blocks.get_cloned(ptr) else { fail .InvalidPointer }
+    if !check_header(ptr, rec) { fail .InvalidPointer }
+    let _ = h.blocks.remove(ptr)
+    poison_header(ptr)?
+
+    h.live_requested_bytes -= rec.requested_size
+    h.live_slot_bytes -= rec.slot_len
+    let hdr_va = ptr - HEAP_HEADER_SIZE
+
+    if rec.tag == BLOCK_TAG_LARGE {
+        h.large_count -= 1
+        h.mapped_bytes -= rec.slot_len
+        unmap_rw(hdr_va, rec.slot_len)?
+        return
+    }
+    if rec.tag == BLOCK_TAG_SLAB {
+        let cls = rec.owner_idx.to_u64()
+        let bin = try {
+            h.slab_bins.replace(cls, SlabBin { slot_size: 0, free_ptrs: Vec.new() })?
+        } catch {
+            NotFound => fail .InvalidPointer
+        }
+        bin.free_ptrs.push(hdr_va)
+        let _ = try {
+            h.slab_bins.replace(cls, move bin)?
+        } catch {
+            NotFound => SlabBin { slot_size: 0, free_ptrs: Vec.new() }
+        }
+        return
+    }
+    let seg_idx = rec.owner_idx.to_u64()
+    let seg = try {
+        h.segments.replace(seg_idx, HeapSegment { base: 0, len: 0, bump: 0, free_ranges: Vec.new() })?
+    } catch {
+        NotFound => fail .InvalidPointer
+    }
+    let offset = hdr_va - seg.base
+    insert_and_coalesce(mut seg, offset, rec.slot_len)
+    let _ = try {
+        h.segments.replace(seg_idx, move seg)?
+    } catch {
+        NotFound => HeapSegment { base: 0, len: 0, bump: 0, free_ranges: Vec.new() }
+    }
+}
+
+/// Return the exact requested byte size of a live allocation (Win32 `HeapSize`).
+pub fn GuestHeap.size(h: GuestHeap, ptr: u64) -> u64 needs { port_guest_mem.GuestMemSys } fails { HeapError } {
+    if h.destroyed { fail .Destroyed }
+    if ptr == 0 { fail .InvalidPointer }
+    let .Some(rec) = h.blocks.get_cloned(ptr) else { fail .InvalidPointer }
+    if !check_header(ptr, rec) { fail .InvalidPointer }
+    rec.requested_size
+}
+
+/// Validate a single block (`ptr != 0`) or every live block and free list in the
+/// heap (`ptr == 0`, matching Win32 `HeapValidate`).
+pub fn GuestHeap.validate(h: GuestHeap, ptr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if h.destroyed { return false }
+    if ptr != 0 {
+        let .Some(rec) = h.blocks.get_cloned(ptr) else { return false }
+        return check_header(ptr, rec)
+    }
+    let sum_req: u64 = 0
+    let sum_slot: u64 = 0
+    for key in h.blocks.keys_view() {
+        let .Some(rec) = h.blocks.get_cloned(key) else { return false }
+        if !check_header(key, rec) { return false }
+        sum_req += rec.requested_size
+        sum_slot += rec.slot_len
+    }
+    if sum_req != h.live_requested_bytes || sum_slot != h.live_slot_bytes {
+        return false
+    }
+    for seg in h.segments.view_of() {
+        if seg.bump > seg.len { return false }
+        let prev_end: u64 = 0
+        for i in 0..seg.free_ranges.len() {
+            let r = seg.free_ranges[i]
+            if r.len == 0 || r.offset + r.len > seg.bump { return false }
+            if i > 0 && r.offset <= prev_end { return false }
+            prev_end = r.offset + r.len
+        }
+    }
+    true
+}
+
+/// Unmap all segments and large-block allocations belonging to this heap.
+/// Subsequent operations fail with `HeapError.Destroyed`.
+pub fn GuestHeap.destroy(mut h: GuestHeap) needs { port_guest_mem.GuestMemSys } fails { HeapError } {
+    if h.destroyed { return }
+    h.destroyed = true
+    let keys = h.blocks.keys()
+    for ptr in keys {
+        if h.blocks.get_cloned(ptr) is .Some(rec) && rec.tag == BLOCK_TAG_LARGE {
+            unmap_rw(ptr - HEAP_HEADER_SIZE, rec.slot_len)?
+        }
+    }
+    h.blocks.clear()
+    for i in 0..h.segments.len() {
+        let seg = h.segments[i]
+        if seg.base != 0 && seg.len != 0 {
+            unmap_rw(seg.base, seg.len)?
+        }
+    }
+    h.segments.clear()
+    for i in 0..h.slab_bins.len() {
+        let bin = try {
+            h.slab_bins.replace(i, SlabBin { slot_size: 0, free_ptrs: Vec.new() })?
+        } catch {
+            NotFound => SlabBin { slot_size: 0, free_ptrs: Vec.new() }
+        }
+        bin.free_ptrs.clear()
+    }
+    h.live_requested_bytes = 0
+    h.live_slot_bytes = 0
+    h.large_count = 0
+    h.mapped_bytes = 0
+}
+
+/// Return current accounting counters for `h`.
+pub fn GuestHeap.stats(h: GuestHeap) -> HeapStats {
+    HeapStats {
+        live_blocks: h.blocks.len()
+        live_requested_bytes: h.live_requested_bytes
+        live_slot_bytes: h.live_slot_bytes
+        segment_count: h.segments.len()
+        large_count: h.large_count
+        mapped_bytes: h.mapped_bytes
+    }
+}
+
+/// True after `GuestHeap.destroy` has been called.
+pub fn GuestHeap.is_destroyed(h: GuestHeap) -> bool {
+    h.destroyed
+}

@@ -1,0 +1,93 @@
+/// Clean-room MIT/Apache-2.0 foundation primitives for the Win32 runtime layer.
+///
+/// Fast per-thread `_Thread_local` TLS slot reservations inside `port_guest_mem`'s
+/// 32-slot bank (`0..31`):
+/// - slot `0`: `TLS_SLOT_TEB` — current thread's Win64 TEB virtual address
+/// - slot `1`: `TLS_SLOT_CUR_CPU` — active guest `Cpu` state pointer (if any)
+/// - slot `2`: `TLS_SLOT_CALL_CTX` — active inbound Win64 call context pointer
+/// - slot `3`: `TLS_SLOT_LAST_ERROR` — cached Win32 `GetLastError` value
+/// - slots `4..7`: reserved for future `win32-rt` core state
+/// - slots `8..9`: reserved for `x86-eh` (`TLS_SLOT_EH_FIRST..=TLS_SLOT_EH_LAST`)
+namespace win32_rt_base
+
+/// Package contract version for `win32_rt_base`.
+pub const ABI_VERSION: u32 = 1
+
+/// Fast TLS slot `0`: current thread's Win64 TEB virtual address.
+pub const TLS_SLOT_TEB: u32 = 0
+/// Fast TLS slot `1`: current thread's active guest CPU pointer.
+pub const TLS_SLOT_CUR_CPU: u32 = 1
+/// Fast TLS slot `2`: current thread's active inbound call-context pointer.
+pub const TLS_SLOT_CALL_CTX: u32 = 2
+/// Fast TLS slot `3`: current thread's Win32 `LastError` code.
+pub const TLS_SLOT_LAST_ERROR: u32 = 3
+/// First fast TLS slot reserved by `x86-eh` (do not assign here).
+pub const TLS_SLOT_EH_FIRST: u32 = 8
+/// Last fast TLS slot (inclusive) reserved by `x86-eh`.
+pub const TLS_SLOT_EH_LAST: u32 = 9
+
+/// Read the calling thread's TEB virtual address from fast TLS slot `0`.
+pub fn tls_get_teb() -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_TEB)
+}
+
+/// Store the calling thread's TEB virtual address into fast TLS slot `0`.
+pub fn tls_set_teb(teb_va: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_TEB, teb_va)
+}
+
+/// Read the calling thread's active guest CPU pointer from fast TLS slot `1`.
+pub fn tls_get_cur_cpu() -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CUR_CPU)
+}
+
+/// Store the calling thread's active guest CPU pointer into fast TLS slot `1`.
+pub fn tls_set_cur_cpu(cpu_va: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CUR_CPU, cpu_va)
+}
+
+/// Read the calling thread's active call-context pointer from fast TLS slot `2`.
+pub fn tls_get_call_ctx() -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_CTX)
+}
+
+/// Store the calling thread's active call-context pointer into fast TLS slot `2`.
+pub fn tls_set_call_ctx(ctx_va: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_CTX, ctx_va)
+}
+
+/// Read the calling thread's Win32 `LastError` code from fast TLS slot `3`.
+pub fn tls_get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    (port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_LAST_ERROR) & 0xFFFF_FFFF).to_u32()
+}
+
+/// Store the calling thread's Win32 `LastError` code into fast TLS slot `3`.
+/// When a non-zero TEB is installed in `TLS_SLOT_TEB`, also mirrors the value to
+/// `TEB + TEB_LAST_ERROR` (`0x68`).
+pub fn tls_set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_LAST_ERROR, code.to_u64())
+    let teb_va = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_TEB)
+    if teb_va != 0 {
+        port_guest_mem.GuestMemSys.wr_u32(teb_va + win32_abi_core.TEB_LAST_ERROR, code)
+    }
+}
+
+/// Game-agnostic host identity values reported to guest Win32 APIs.
+@derive(Eq, Show)
+pub struct AppIdentity {
+    /// Human-readable display name for window titles and menus.
+    pub app_name: str
+    /// Windows `COMPUTERNAME` reported to the guest.
+    pub computer_name: str
+    /// Subdirectory name under the host log root.
+    pub log_dir_name: str
+}
+
+/// Return the default game-agnostic `AppIdentity`.
+pub fn AppIdentity.default_identity() -> AppIdentity {
+    AppIdentity {
+        app_name: "Translator"
+        computer_name: "WIN64PORT"
+        log_dir_name: "Translator"
+    }
+}

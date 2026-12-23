@@ -1,0 +1,372 @@
+/// Single dynamic `EXCEPTION_WINE_STUB` ARM64 thunk slab (clean-room, MIT/Apache-2.0).
+///
+/// Code layout inside one `MAP_JIT` executable slab (zero mutable data on exec pages):
+/// - Offset `0` (`common_stub_va`): immutable ARM64 veneer emitted once at slab
+///   creation using `a64_encode.Asm`:
+///   ```text
+///   movz/movk x17, #<handler_va>   // 1..4 instructions, no literal-pool data
+///   br        x17                  // leaves stub index in x16 intact
+///   ```
+///   Keeping `common_stub_va` at offset `0` guarantees every stub thunk inside
+///   the slab reaches it with a single unconditional 26-bit PC-relative `b`
+///   (`±128 MiB`), even when `handler_va` lies gigabytes away from `MAP_JIT`.
+/// - Subsequent entries:
+///   - `idx < 65536` (8 bytes, 2 instructions):
+///     ```text
+///     movz x16, #idx
+///     b    common_stub
+///     ```
+///   - `idx >= 65536` (12 bytes, 3 instructions):
+///     ```text
+///     movz x16, #(idx & 0xFFFF)
+///     movk x16, #(idx >> 16), lsl #16
+///     b    common_stub
+///     ```
+///
+/// W^X invariant:
+/// - `port_guest_mem.jit_write_protect(false)` is enabled strictly during the
+///   instruction-word write window, followed immediately by
+///   `port_guest_mem.jit_icache_invalidate` and `jit_write_protect(true)` before
+///   returning (including on every error path).
+/// - All stub metadata (`StubDescriptor`, VA arrays, deduplication index) lives
+///   in normal host heap memory — never inside the `MAP_JIT` slab.
+///
+/// Fast TLS slot contract (see `lib.blood`):
+/// - `0` = `TLS_SLOT_TEB`, `1` = `TLS_SLOT_CUR_CPU`, `2` = `TLS_SLOT_CALL_CTX`,
+///   `3` = `TLS_SLOT_LAST_ERROR` (`x86-eh` reserves slots `8..9`).
+namespace win32_rt_base
+
+/// Win32 exception code raised when a guest invokes an unimplemented stub thunk.
+pub const STUB_EXCEPTION_CODE: u32 = win32_abi_core.EXCEPTION_WINE_STUB
+/// Exception flags for `EXCEPTION_WINE_STUB` (noncontinuable).
+pub const STUB_EXCEPTION_FLAGS: u32 = win32_abi_core.EXCEPTION_NONCONTINUABLE
+/// ARM64 register holding the dispatched stub index (`x16` / `a64_encode.XA`).
+pub const STUB_INDEX_REG: u32 = a64_encode.XA
+/// ARM64 scratch register used by the `common_stub` veneer (`x17` / `a64_encode.XS`).
+pub const STUB_SCRATCH_REG: u32 = a64_encode.XS
+/// Maximum slab byte size (128 MiB, matching ARM64 `b imm26` backward range).
+pub const STUB_SLAB_MAX_BYTES: u64 = 128 * 1024 * 1024
+/// Default slab byte size (64 KiB; holds ~8,189 compact 2-instruction stubs).
+pub const STUB_SLAB_DEFAULT_BYTES: u64 = 64 * 1024
+
+priv const INSN_BYTES: u64 = 4
+priv const VENEER_ALIGN: u64 = 8
+priv const MAX_VENEER_WORDS: u64 = 8
+priv const MAX_THUNK_WORDS: u64 = 4
+
+/// Metadata describing one registered `EXCEPTION_WINE_STUB` thunk.
+@derive(Eq, Show)
+pub struct StubDescriptor {
+    pub module: str
+    pub key: win32_abi_core.ExportKey
+    pub syscall: bool
+}
+
+/// Errors returned by `StubSlab` operations.
+@derive(Copy, Eq, Show)
+pub enum StubError {
+    /// `handler_va` was `0` or not 4-byte aligned.
+    InvalidHandler
+    /// Requested capacity was invalid or exceeded `STUB_SLAB_MAX_BYTES` (128 MiB).
+    InvalidCapacity
+    /// Slab has no remaining space for another thunk.
+    SlabFull
+    /// Stub index counter overflowed `u32.MAX`.
+    IndexOverflow
+    /// Slab has already been freed.
+    Freed
+    /// ARM64 encoder unexpectedly overflowed its scratch buffer.
+    EncodeFailed
+    /// Underlying `port_guest_mem` JIT or memory call failed.
+    Memory { pub cause: port_guest_mem.MemError }
+}
+
+/// Single dynamic `MAP_JIT` ARM64 thunk slab for `EXCEPTION_WINE_STUB` dispatch.
+pub struct StubSlab {
+    priv base: u64
+    priv capacity: u64
+    priv cursor: u64
+    priv common_stub: u64
+    priv handler: u64
+    priv base_index: u32
+    priv freed: bool
+    priv entry_vas: Vec<u64>
+    priv entries: Vec<StubDescriptor>
+    priv intern_map: Map<str, u32>
+}
+
+/// Pure encoder for the `common_stub` veneer (`mov_imm x17, handler_va; br x17`).
+pub fn encode_common_stub_veneer(vbase: u64, handler_va: u64) -> Vec<u32> fails { StubError } {
+    let asm = a64_encode.Asm.new(vbase, MAX_VENEER_WORDS)
+    asm.mov_imm(true, STUB_SCRATCH_REG, handler_va)
+    asm.br(STUB_SCRATCH_REG)
+    if asm.overflow() { fail .EncodeFailed }
+    asm.into_words()
+}
+
+/// Pure encoder for one stub thunk entry at `entry_va` targeting `common_stub_va`.
+/// Emits 2 instructions (8 bytes) for `idx < 65536`, or 3 instructions (12 bytes)
+/// for `idx >= 65536`.
+pub fn encode_stub_thunk(entry_va: u64, common_stub_va: u64, idx: u32) -> Vec<u32> fails { StubError } {
+    let asm = a64_encode.Asm.new(entry_va, MAX_THUNK_WORDS)
+    asm.movz(true, STUB_INDEX_REG, idx & 0xFFFFu32, 0u32)
+    if idx >= 65536u32 {
+        asm.movk(true, STUB_INDEX_REG, idx >> 16u32, 1u32)
+    }
+    asm.b_to(common_stub_va)
+    if asm.overflow() { fail .EncodeFailed }
+    asm.into_words()
+}
+
+/// Return the encoded byte length of a single thunk for `idx` (`8` or `12`).
+pub fn stub_thunk_bytes(idx: u32) -> u64 {
+    if idx < 65536u32 { 8 } else { 12 }
+}
+
+priv fn write_jit_words(dst_va: u64, words: [u32]) needs { port_guest_mem.GuestMemSys } fails { StubError } {
+    let n = words.len()
+    if n == 0 { return }
+    let byte_len = n * INSN_BYTES
+    port_guest_mem.jit_write_protect(false)
+    let failed: Option<port_guest_mem.MemError> = .None
+    for i in 0..n {
+        try {
+            port_guest_mem.wr_u32(dst_va + (i * INSN_BYTES), words[i])?
+        } catch {
+            e => {
+                failed = .Some(e)
+                break
+            }
+        }
+    }
+    port_guest_mem.jit_icache_invalidate(dst_va, byte_len)
+    port_guest_mem.jit_write_protect(true)
+    if failed is .Some(err) {
+        fail .Memory { cause: err }
+    }
+}
+
+priv fn intern_key_of(module: str, key: win32_abi_core.ExportKey) -> str {
+    let norm_mod = port_manifest.normalize_dll_name(module)
+    let out: str = ""
+    out.push(norm_mod)
+    out.push("!")
+    match key {
+        .Name(name) => {
+            out.push("n:")
+            out.push(name)
+        }
+        .Ordinal(ord) => {
+            out.push("o:")
+            std.text.push_u64(mut out, ord.to_u64())
+        }
+    }
+    out
+}
+
+/// Allocate a new `StubSlab` of at least `min_bytes` (rounded up to page size,
+/// default `STUB_SLAB_DEFAULT_BYTES` when `0`), dispatching to `handler_va`, with
+/// sequential stub indices starting at `base_index`.
+pub fn StubSlab.create_at_base_index(
+    min_bytes: u64,
+    handler_va: u64,
+    base_index: u32,
+) -> StubSlab needs { port_guest_mem.GuestMemSys } fails { StubError } {
+    if handler_va == 0 || !port_bytes.is_aligned_u64(handler_va, INSN_BYTES) {
+        fail .InvalidHandler
+    }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0 { 4096 } else { ps }
+    let want = if min_bytes == 0 { STUB_SLAB_DEFAULT_BYTES } else { min_bytes }
+    let capacity = try { port_bytes.align_up_u64(want, eff_ps)? } catch { _ => fail .InvalidCapacity }
+    if capacity == 0 || capacity > STUB_SLAB_MAX_BYTES {
+        fail .InvalidCapacity
+    }
+    let base = try { port_guest_mem.jit_alloc(capacity)? } catch { e => fail .Memory { cause: e } }
+    let init_res: Result<u64, StubError> = try {
+        let veneer = encode_common_stub_veneer(base, handler_va)?
+        let veneer_bytes = veneer.len() * INSN_BYTES
+        let aligned_cursor = try { port_bytes.align_up_u64(veneer_bytes, VENEER_ALIGN)? } catch { _ => fail .InvalidCapacity }
+        if aligned_cursor > capacity {
+            fail .InvalidCapacity
+        }
+        write_jit_words(base, veneer.view_of())?
+        aligned_cursor
+    }
+    let aligned_cursor = match init_res {
+        .Ok(c) => c
+        .Err(e) => {
+            // Best-effort rollback of the freshly mapped page before returning the primary error.
+            let _ = port_guest_mem.GuestMemSys.jit_free(base, capacity)
+            fail e
+        }
+    }
+    StubSlab {
+        base
+        capacity
+        cursor: aligned_cursor
+        common_stub: base
+        handler: handler_va
+        base_index
+        freed: false
+        entry_vas: Vec.new()
+        entries: Vec.new()
+        intern_map: Map.new()
+    }
+}
+
+/// Allocate a new `StubSlab` starting at stub index `0`.
+pub fn StubSlab.create(
+    min_bytes: u64,
+    handler_va: u64,
+) -> StubSlab needs { port_guest_mem.GuestMemSys } fails { StubError } {
+    StubSlab.create_at_base_index(min_bytes, handler_va, 0u32)?
+}
+
+/// Emit a single new stub entry and return `(stub_index, stub_va)`.
+pub fn StubSlab.alloc_stub(
+    mut slab: StubSlab,
+    move module: str,
+    move key: win32_abi_core.ExportKey,
+    syscall: bool,
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys } fails { StubError } {
+    if slab.freed { fail .Freed }
+    let offset_u64 = slab.entries.len()
+    let max_span = (std.u32.MAX - slab.base_index).to_u64()
+    if offset_u64 > max_span {
+        fail .IndexOverflow
+    }
+    let idx = slab.base_index + offset_u64.to_u32()
+    let need = stub_thunk_bytes(idx)
+    if slab.capacity - slab.cursor < need {
+        fail .SlabFull
+    }
+    let entry_va = slab.base + slab.cursor
+    let words = encode_stub_thunk(entry_va, slab.common_stub, idx)?
+    write_jit_words(entry_va, words.view_of())?
+    slab.cursor += need
+    let ikey = intern_key_of(module, key)
+    slab.intern_map.insert(move ikey, offset_u64.to_u32())
+    slab.entry_vas.push(entry_va)
+    slab.entries.push(StubDescriptor { module: move module, key: move key, syscall })
+    (idx, entry_va)
+}
+
+/// Return an existing `(stub_index, stub_va)` for `(module, key)` if already emitted,
+/// otherwise emit a new stub thunk.
+pub fn StubSlab.intern_stub(
+    mut slab: StubSlab,
+    move module: str,
+    move key: win32_abi_core.ExportKey,
+    syscall: bool,
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys } fails { StubError } {
+    if slab.freed { fail .Freed }
+    let ikey = intern_key_of(module, key)
+    if slab.intern_map.get_cloned_str(ikey) is .Some(slot) {
+        let idx = slab.base_index + slot
+        let va = slab.entry_vas[slot.to_u64()]
+        return (idx, va)
+    }
+    slab.alloc_stub(move module, move key, syscall)?
+}
+
+/// Emit a batch of stub descriptors under a single W^X write-protect toggle and
+/// single `sys_icache_invalidate` covering the newly appended slice.
+pub fn StubSlab.emit_batch(
+    mut slab: StubSlab,
+    move descs: Vec<StubDescriptor>,
+) -> Vec<(u32, u64)> needs { port_guest_mem.GuestMemSys } fails { StubError } {
+    if slab.freed { fail .Freed }
+    let count = descs.len()
+    if count == 0 { return Vec.new() }
+    let start_offset = slab.entries.len()
+    let max_span = (std.u32.MAX - slab.base_index).to_u64()
+    if start_offset > max_span || (count - 1) > (max_span - start_offset) {
+        fail .IndexOverflow
+    }
+    let total_bytes: u64 = 0
+    for i in 0..count {
+        let idx = slab.base_index + (start_offset + i).to_u32()
+        total_bytes += stub_thunk_bytes(idx)
+    }
+    if slab.capacity - slab.cursor < total_bytes {
+        fail .SlabFull
+    }
+    let all_words: Vec<u32> = Vec.with_capacity(total_bytes / INSN_BYTES)
+    let results: Vec<(u32, u64)> = Vec.with_capacity(count)
+    let cur = slab.cursor
+    for i in 0..count {
+        let idx = slab.base_index + (start_offset + i).to_u32()
+        let entry_va = slab.base + cur
+        let words = encode_stub_thunk(entry_va, slab.common_stub, idx)?
+        for w in words.view_of() {
+            all_words.push(w)
+        }
+        results.push((idx, entry_va))
+        cur += stub_thunk_bytes(idx)
+    }
+    write_jit_words(slab.base + slab.cursor, all_words.view_of())?
+    slab.cursor = cur
+    for i in 0..count {
+        let desc = descs[i].clone()
+        let ikey = intern_key_of(desc.module, desc.key)
+        slab.intern_map.insert(move ikey, (start_offset + i).to_u32())
+        slab.entry_vas.push(results[i].1)
+        slab.entries.push(move desc)
+    }
+    results
+}
+
+/// Look up the executable thunk VA for stub index `idx`, or `.None` if out of range.
+pub fn StubSlab.stub_va(slab: StubSlab, idx: u32) -> Option<u64> {
+    if slab.freed || idx < slab.base_index { return .None }
+    let slot = (idx - slab.base_index).to_u64()
+    slab.entry_vas.get_cloned(slot)
+}
+
+/// Look up the `StubDescriptor` for stub index `idx`, or `.None` if out of range.
+pub fn StubSlab.descriptor(slab: StubSlab, idx: u32) -> Option<view StubDescriptor> from { slab } {
+    if slab.freed || idx < slab.base_index { return .None }
+    let slot = (idx - slab.base_index).to_u64()
+    slab.entries.get_view(slot)
+}
+
+/// Reverse-lookup the stub index whose entry starts at `va` (binary search, O(log N)).
+pub fn StubSlab.index_of_va(slab: StubSlab, va: u64) -> Option<u32> {
+    if slab.freed { return .None }
+    let slot = try { slab.entry_vas.binary_search(va)? } catch { NotFound => return .None }
+    .Some(slab.base_index + slot.to_u32())
+}
+
+/// Base virtual address of the `MAP_JIT` slab.
+pub fn StubSlab.base_va(slab: StubSlab) -> u64 { slab.base }
+/// Virtual address of the slab-local `common_stub` veneer (`b` target of every thunk).
+pub fn StubSlab.common_stub_va(slab: StubSlab) -> u64 { slab.common_stub }
+/// Target dispatch handler virtual address invoked by `common_stub`.
+pub fn StubSlab.handler_va(slab: StubSlab) -> u64 { slab.handler }
+/// Total byte capacity of the `MAP_JIT` mapping.
+pub fn StubSlab.capacity_bytes(slab: StubSlab) -> u64 { slab.capacity }
+/// Bytes currently emitted (including the `common_stub` veneer).
+pub fn StubSlab.used_bytes(slab: StubSlab) -> u64 { slab.cursor }
+/// First stub index assigned by this slab.
+pub fn StubSlab.base_index_value(slab: StubSlab) -> u32 { slab.base_index }
+/// Total number of stub thunks currently emitted in this slab.
+pub fn StubSlab.len(slab: StubSlab) -> u64 { slab.entries.len() }
+/// True after `StubSlab.free` has released the `MAP_JIT` mapping.
+pub fn StubSlab.is_freed(slab: StubSlab) -> bool { slab.freed }
+
+/// Release the `MAP_JIT` slab mapping and clear host-side metadata. Safe to call twice.
+pub fn StubSlab.free(mut slab: StubSlab) needs { port_guest_mem.GuestMemSys } fails { StubError } {
+    if slab.freed { return }
+    slab.freed = true
+    if slab.base != 0 && slab.capacity != 0 {
+        try { port_guest_mem.jit_free(slab.base, slab.capacity)? } catch { e => fail .Memory { cause: e } }
+    }
+    slab.base = 0
+    slab.capacity = 0
+    slab.cursor = 0
+    slab.common_stub = 0
+    slab.entry_vas.clear()
+    slab.entries.clear()
+    slab.intern_map.clear()
+}
