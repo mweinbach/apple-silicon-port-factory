@@ -70,6 +70,7 @@ priv struct BatchMark {
     next_tls: u32
     init_count: u64
     unresolved_count: u64
+    next_trap_id: u64
     thunk_count: u64
     undo_count: u64
     had_exe: bool
@@ -122,9 +123,10 @@ pub fn ImageMapper.new(
         create_process_env(config, mut arena)?
     } catch {
         e => {
-            if pa.is_vm_owned() {
-                best_effort_vm_free(pa.start(), pa.capacity())
-            }
+            // Release via `PlacementArena.release` so untrimmed leading/trailing
+            // alignment slack (`raw_base`, `raw_len`) is freed rather than leaked.
+            let _ = (try pa.release()).is_ok()
+            release_arena_best_effort(mut arena)
             fail e
         }
     }
@@ -190,6 +192,7 @@ pub fn ImageMapper.ldr_va(m: ImageMapper) -> u64 { m.state.env.ldr_va }
 pub fn ImageMapper.process_params_va(m: ImageMapper) -> u64 { m.state.env.process_params_va }
 pub fn ImageMapper.teb_va(m: ImageMapper) -> u64 { m.state.env.teb_va }
 pub fn ImageMapper.kuser_shared_data_va(m: ImageMapper) -> u64 { m.state.env.kuser_va }
+pub fn ImageMapper.kuser_is_direct(m: ImageMapper) -> bool { m.state.env.kuser_is_direct }
 pub fn ImageMapper.tls_array_va(m: ImageMapper) -> u64 { m.state.env.tls_array_va }
 pub fn ImageMapper.is_unloaded(m: ImageMapper) -> bool { m.state.unloaded }
 pub fn ImageMapper.exe_entry_va(m: ImageMapper) -> Option<u64> { m.state.exe_entry_va() }
@@ -202,6 +205,47 @@ pub fn ImageMapper.unresolved_imports(m: ImageMapper) -> view Vec<UnresolvedImpo
 }
 pub fn ImageMapper.thunk_table(m: ImageMapper) -> view port_builtin_pe.ThunkTable from { m } {
     m.state.thunk_table
+}
+
+/// Return the `ntdll.dll` `.mrdata` `Wow64PrepareForException` slot VA once
+/// `ntdll.dll` has been materialized, or `.None` otherwise.
+pub fn ImageMapper.wow64_prepare_slot(m: ImageMapper) -> Option<u64> {
+    let .Some(nt) = m.find_module("ntdll.dll") else { return .None }
+    nt.wow64_prepare_slot
+}
+
+/// Read a contiguous snapshot of `[m.base, m.base + m.size_of_image)` (the live,
+/// relocated, IAT-patched mapped image bytes) via `port_guest_mem.read_into`.
+pub fn LoadedModule.snapshot_bytes(
+    m: LoadedModule,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys } fails { MapperError } {
+    if m.base == 0 || m.size_of_image == 0u32 {
+        fail .EmptyImage
+    }
+    let len = m.size_of_image.to_u64()
+    if m.r#region.size != 0 && len > m.r#region.size {
+        fail .BuiltinPe(.RegionTooSmall { required: len, available: m.r#region.size })
+    }
+    let _ = checked_add(m.base, len)?
+    let buf = std.bytes.Bytes.zeroed(len)
+    try {
+        port_guest_mem.read_into(m.base, mut buf.slice_mut(0, len))?
+    } catch {
+        e => fail mem_err(e)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Snapshot the live relocated/IAT-patched mapped bytes of `m.modules()[module_index]`.
+pub fn ImageMapper.snapshot_module_bytes(
+    m: ImageMapper,
+    module_index: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys } fails { MapperError } {
+    if m.state.unloaded { fail .UnloadedMapper }
+    if module_index >= m.state.modules.len() {
+        fail .ModuleNotFoundByBase { base: 0 }
+    }
+    m.state.modules[module_index].snapshot_bytes()?
 }
 
 /// Return the loaded main executable module, if any.
@@ -516,6 +560,7 @@ pub fn ImageMapper.unload_all(
     m.by_name.clear()
     m.by_base.clear()
     m.next_tls = 0u32
+    m.next_trap_id = 1
     m.undo_depth = 0u32
     m.undo_log.clear()
 
@@ -1005,7 +1050,10 @@ priv fn map_single_guest_pe(
                 }
             }
             if s.is_exec() {
-                let end_rva = std.u32.saturating_add(s.rva, std.num.max(s.mem_size(), s.raw_size))
+                let end_rva = std.num.min(
+                    std.u32.saturating_add(s.rva, std.num.max(s.mem_size(), s.raw_size)),
+                    h.size_of_image,
+                )
                 if end_rva > s.rva {
                     exec_ranges.push((s.rva, end_rva))
                 }
@@ -1370,6 +1418,7 @@ priv fn materialize_builtin(
     let build_opts = port_builtin_pe.BuildOptions {
         stub_arch: m.config.stub_arch
         ntdll_ssns: m.config.ntdll_ssns.clone()
+        strict_builtin_data_rva: m.config.strict_builtin_data_rva
     }
     let pa_opt = std.mem.replace(mut m.placement_arena, .None)
     let .Some(pa) = move pa_opt else { fail .UnloadedMapper }
@@ -1588,7 +1637,6 @@ priv fn alloc_trap_thunk(
 ) -> u64 needs { port_guest_mem.GuestMemSys } fails { MapperError } {
     let sym_name = std.text.show(key)
     let trap_id = m.next_trap_id
-    m.next_trap_id += 1
     let (va, size): (u64, u32) = match m.config.stub_arch {
         .Arm64Dispatch => {
             let stub = port_builtin_pe.encode_arm64_placeholder_thunk()
@@ -1607,6 +1655,7 @@ priv fn alloc_trap_thunk(
         dll: dll.clone()
         name: move sym_name
         importer: importer.clone()
+        is_wine_stub
     }
     let _ = try {
         m.state.thunk_table.register(va, size, label, .Trap { import_id: move import_id })?
@@ -1620,6 +1669,7 @@ priv fn alloc_trap_thunk(
         trap_va: va
         is_wine_stub
     })
+    m.next_trap_id += 1
     va
 }
 
@@ -1853,6 +1903,7 @@ priv fn begin_batch(mut m: ImageMapper) -> BatchMark needs { port_guest_mem.Gues
         next_tls: m.next_tls
         init_count: m.state.init_plan.len()
         unresolved_count: m.state.unresolved.len()
+        next_trap_id: m.next_trap_id
         thunk_count: m.state.thunk_table.len()
         undo_count: m.undo_log.len()
         had_exe: m.state.exe_index.is_some()
@@ -1950,6 +2001,7 @@ priv fn rollback_batch(
     m.next_tls = mark.next_tls
     m.state.init_plan.truncate(mark.init_count)
     m.state.unresolved.truncate(mark.unresolved_count)
+    m.next_trap_id = mark.next_trap_id
     m.state.exe_index = if mark.had_exe { mark.old_exe_index } else { .None }
     let peb = m.state.env.peb_va
     if peb != 0 {

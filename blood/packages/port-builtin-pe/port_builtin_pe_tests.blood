@@ -894,3 +894,160 @@ test "thunk encoders ThunkTable FixedThunkPage and ThunkArena" {
         page.release()?
     }
 }
+
+test "checked_ordinal_index guards u16 truncation and underflow" {
+    assert checked_ordinal_index(10u32, 10u32)? == 0u16
+    assert checked_ordinal_index(0x1_0000u32, 1u32)? == 0xFFFFu16
+    assert checked_ordinal_index(std.u32.MAX, std.u32.MAX - 0xFFFFu32)? == 0xFFFFu16
+    assert_err(try checked_ordinal_index(0u32, 1u32), .OrdinalRangeOverflow)
+    assert_err(try checked_ordinal_index(9u32, 10u32), .OrdinalRangeOverflow)
+    assert_err(try checked_ordinal_index(0x1_0001u32, 1u32), .OrdinalRangeOverflow)
+    assert_err(try checked_ordinal_index(std.u32.MAX, 0u32), .OrdinalRangeOverflow)
+
+    assert_err(
+        try build("user32.dll", 0, [
+            ImageExport.code_with_ordinals(.Some("Top"), [65535u16], 1),
+            ImageExport.code("Auto", 2),
+        ]),
+        .OrdinalRangeOverflow,
+    )
+    let edge = build("alias_edge.dll", 0x1_0000_0000, [
+        ImageExport.code_with_ordinals(.Some("Edge"), [65535u16, 1u16], 0x5555),
+    ])?
+    let tbl = pe_image.Pe.parse_mapped(edge.bytes)?.exports()?
+    let .Some(e_named) = tbl.by_name("Edge") else { assert false; return }
+    let .Some(e_alias) = tbl.by_ordinal(1u32) else { assert false; return }
+    assert e_named.ordinal == 65535u32
+    assert e_named.target == e_alias.target
+}
+
+test "strict_builtin_data_rva rejects unmapped or out-of-range data exports" {
+    let base: u64 = 0x1_0000_0000
+    let strict_opts = BuildOptions {
+        stub_arch: .Arm64Dispatch
+        ntdll_ssns: Map.new()
+        strict_builtin_data_rva: true
+    }
+    let bad_targets: [u64; 4] = [0u64, base - 1, base + PAGE_SIZE, base + std.u32.MAX_U64 + 1]
+    for tgt in bad_targets {
+        assert (try build_with_options("strict.dll", base, [ImageExport.data("G", tgt)], strict_opts))
+            is .Err(.DataOutOfRvaRange { .. })
+    }
+    // Unmapped base (0) cannot produce a valid RVA in strict mode.
+    assert (try build_with_options("strict.dll", 0, [ImageExport.data("G", 0x10_0000)], strict_opts))
+        is .Err(.DataOutOfRvaRange { .. })
+
+    let sz = measure_size("strict.dll", [ImageExport.data("G", base + ALLOC_GRANULARITY)])?
+    assert (try build_with_options("strict.dll", base, [ImageExport.data("G", base + sz - 1)], strict_opts))
+        is .Err(.DataOutOfRvaRange { .. })
+
+    let ok_lo = build_with_options("strict.dll", base, [ImageExport.data("G", base + sz)], strict_opts)?
+    assert ok_lo.unreachable_data.is_empty()
+    let lo_tbl = pe_image.Pe.parse_mapped(ok_lo.bytes)?.exports()?
+    assert lo_tbl.by_name("G") is .Some(eg) && eg.target == .Rva(sz.to_u32())
+
+    let ok_hi = build_with_options("strict.dll", base, [ImageExport.data("G", base + std.u32.MAX_U64)], strict_opts)?
+    assert ok_hi.unreachable_data.is_empty()
+    let hi_tbl = pe_image.Pe.parse_mapped(ok_hi.bytes)?.exports()?
+    assert hi_tbl.by_name("G") is .Some(eh) && eh.target == .Rva(std.u32.MAX)
+}
+
+test "arm64 dispatch ntdll and normal builtin metadata snapshot and slack release" {
+    let base: u64 = 0x2_0000_0000
+    let opts = BuildOptions.default()
+    opts.ntdll_ssns.insert("NtClose", 0x0Fu32)
+    opts.ntdll_ssns.insert("ZwClose", 0x0Fu32)
+    opts.ntdll_ssns.insert("CloseHandle", 0x99u32)
+
+    let nt_exports: Vec<ImageExport> = [
+        ImageExport.code("KiUserExceptionDispatcher", 0x9001),
+        ImageExport.code("NtClose", 0x9002),
+        ImageExport.code("ZwClose", 0x9002),
+        ImageExport.code("RtlMoveMemory", 0x9003),
+    ]
+    // Normalized ntdll names (uppercase and extensionless) both emit `.mrdata` and stubs.
+    for nt_name in ["NTDLL.DLL", "ntdll"] {
+        let img = build_with_options(nt_name, base, nt_exports, opts)?
+        assert img.wow64_prepare_slot_va() == img.wow64_prepare_slot
+        assert img.wow64_prepare_slot.is_some()
+        assert img.thunk_bindings.len() == 4
+        let t_start = img.text.start.to_u64()
+        let t_end = img.text.end.to_u64()
+        let p = t_start
+        while p < t_end {
+            // No embedded `jmp [rip+0]` host pointers.
+            assert !(img.bytes[p] == 0xFFu8 && img.bytes[p + 1] == 0x25u8)
+            p += THUNK_SIZE
+        }
+        let tbl = ThunkTable.new()
+        assert tbl.register_builtin_image("ntdll.dll", img)? == 4
+        let .Some(nt_va) = img.by_name.get_cloned_str("NtClose") else { assert false; return }
+        let .Some(zw_va) = img.by_name.get_cloned_str("ZwClose") else { assert false; return }
+        assert nt_va != zw_va
+        assert tbl.target_for(nt_va) == .Some(0x9002)
+        assert tbl.target_for(zw_va) == .Some(0x9002)
+    }
+
+    // Normal builtin DLL deduplicates shared targets, ignores `ntdll_ssns`, and emits no `.mrdata`.
+    let k32 = build_with_options("kernel32.dll", base, [
+        ImageExport.code("CloseHandle", 0xA001),
+        ImageExport.code("AliasA", 0xA002),
+        ImageExport.code("AliasB", 0xA002),
+    ], opts)?
+    assert k32.wow64_prepare_slot.is_none()
+    assert k32.wow64_prepare_slot_rva.is_none()
+    assert k32.thunk_bindings.len() == 2
+    assert k32.by_name.get_cloned_str("AliasA") == k32.by_name.get_cloned_str("AliasB")
+    let .Some(ch_va) = k32.by_name.get_cloned_str("CloseHandle") else { assert false; return }
+    let ch_off = ch_va - base
+    let placeholder = encode_arm64_placeholder_thunk()
+    for i in 0u64..THUNK_SIZE {
+        assert k32.bytes[ch_off + i] == placeholder[i]
+    }
+    let ktbl = ThunkTable.new()
+    assert ktbl.register_builtin_image("kernel32.dll", k32)? == 2
+    assert ktbl.target_for(ch_va) == .Some(0xA001)
+
+    // `ImportId.is_wine_stub` defaults to `false` and accepts explicit `true`.
+    let id_default = ImportId { dll: "x.dll", name: "F", importer: "a.exe" }
+    let id_stub = ImportId { dll: "x.dll", name: "F", importer: "a.exe", is_wine_stub: true }
+    assert !id_default.is_wine_stub
+    assert id_stub.is_wine_stub
+    assert id_default != id_stub
+
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = PlacementArena.with_capacity(2 * ALLOC_GRANULARITY)?
+        defer { let _ = (try arena.release()).is_ok() }
+        let mapped = build_and_map(mut arena, "ntdll.dll", nt_exports, opts)?
+        defer { let _ = (try unmap_region(mapped.mapping)).is_ok() }
+        assert mapped.base() == mapped.mapping.base
+        assert mapped.image_size() == mapped.image.size
+        assert mapped.mapped_size() == mapped.mapping.size
+        assert mapped.exec_ranges() == [(mapped.image.text.start, mapped.image.text.end)]
+        let .Some(slot_va) = mapped.wow64_prepare_slot() else { assert false; return }
+        let .Some(slot_rva) = mapped.wow64_prepare_slot_rva() else { assert false; return }
+        assert slot_va == mapped.base() + slot_rva.to_u64()
+        port_guest_mem.wr_u64(slot_va, 0xDEAD_BEEF_CAFE_0001)?
+        let snap = mapped.snapshot_bytes()?
+        assert snap.len() == mapped.image_size()
+        assert port_bytes.read_u64_le(snap.view_of(), slot_rva.to_u64())? == 0xDEAD_BEEF_CAFE_0001
+
+        // `PlacementArena.release` frees `(raw_base, raw_len)` including untrimmed slack.
+        let slack_reg = map_anonymous_rw(2 * ALLOC_GRANULARITY)?
+        let slack_arena = PlacementArena {
+            raw_base: slack_reg.base
+            raw_len: slack_reg.size
+            start: slack_reg.base + ALLOC_GRANULARITY
+            end: slack_reg.base + slack_reg.size
+            free_start: slack_reg.base + ALLOC_GRANULARITY
+            free_end: slack_reg.base + slack_reg.size
+            owned_vm: true
+            slots: []
+        }
+        assert slack_arena.raw_range() == (slack_reg.base, slack_reg.size)
+        assert slack_arena.capacity() == ALLOC_GRANULARITY
+        slack_arena.release()?
+        assert slack_arena.raw_range() == (0, 0)
+        slack_arena.release()?
+    }
+}

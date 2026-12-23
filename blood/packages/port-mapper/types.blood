@@ -99,7 +99,8 @@ pub struct UnresolvedImport {
     pub dll: str
     pub key: win32_abi_core.ExportKey
     pub trap_va: u64
-    pub is_wine_stub: bool
+    /// `true` when routed from an explicit `ExportTarget.WineStub` rather than a missing export.
+    pub is_wine_stub: bool = false
 }
 
 /// Metadata for a single mapped guest PE32+ image or synthesized builtin DLL.
@@ -210,6 +211,44 @@ pub fn LoadedModule.has_static_tls(m: LoadedModule) -> bool {
     m.tls_index.is_some()
 }
 
+/// Return the module's mapped base VA (`HMODULE`).
+pub fn LoadedModule.mapped_base(m: LoadedModule) -> u64 {
+    m.base
+}
+
+/// Return the module's `SizeOfImage` widened to `u64`.
+pub fn LoadedModule.image_size(m: LoadedModule) -> u64 {
+    m.size_of_image.to_u64()
+}
+
+/// Borrow the module's half-open executable section RVA ranges `[start, end)`.
+pub fn LoadedModule.exec_rva_ranges(m: LoadedModule) -> view Vec<(u32, u32)> from { m } {
+    m.exec_ranges
+}
+
+/// Return the module's half-open executable section absolute VA ranges `[start_va, end_va)`.
+pub fn LoadedModule.exec_va_ranges(m: LoadedModule) -> Vec<(u64, u64)> {
+    if m.base == 0 {
+        return []
+    }
+    let out: Vec<(u64, u64)> = Vec.with_capacity(m.exec_ranges.len())
+    for r in m.exec_ranges {
+        if r.1 > r.0 {
+            let start = std.u64.saturating_add(m.base, r.0.to_u64())
+            let end = std.u64.saturating_add(m.base, r.1.to_u64())
+            if end > start {
+                out.push((start, end))
+            }
+        }
+    }
+    out
+}
+
+/// Borrow the module's logical Windows 4 KiB-aligned section protection ranges.
+pub fn LoadedModule.section_protections(m: LoadedModule) -> view Vec<SectionProtection> from { m } {
+    m.section_prots
+}
+
 /// Guest virtual addresses and owning regions for the core Windows process/thread blocks.
 @derive(Default, Eq, Show)
 pub struct ProcessEnv {
@@ -223,6 +262,9 @@ pub struct ProcessEnv {
     pub teb_size: u64 = 0
     pub kuser_va: u64 = 0
     pub kuser_size: u64 = 0
+    /// `true` when `kuser_va` was mapped directly at `KUSER_SHARED_DATA_VA` (`0x7FFE_0000`);
+    /// `false` when backed by an out-of-band shadow page (e.g. inside Darwin `__PAGEZERO`).
+    pub kuser_is_direct: bool = false
     pub tls_array_va: u64 = 0
     pub tls_array_size: u64 = 0
 }
@@ -328,7 +370,11 @@ pub struct MapperStats {
     pub builtin_module_count: u64 = 0
     pub tls_module_count: u64 = 0
     pub thunk_count: u64 = 0
+    /// True unresolved imports recorded in `LoaderState.unresolved` (`!is_wine_stub`).
+    /// `unresolved_count + wine_stub_count == LoaderState.unresolved.len()`.
     pub unresolved_count: u64 = 0
+    /// Explicit `ExportTarget.WineStub` trap entries recorded in `LoaderState.unresolved`.
+    pub wine_stub_count: u64 = 0
     pub init_entry_count: u64 = 0
     pub total_relocations: u64 = 0
     pub total_iat_patches: u64 = 0
@@ -383,13 +429,23 @@ pub fn LoaderState.stats(state: LoaderState) -> MapperStats {
         relocs += m.relocations_applied
         iat += m.iat_slots_patched
     }
+    let unresolved: u64 = 0
+    let wine_stubs: u64 = 0
+    for u in state.unresolved {
+        if u.is_wine_stub {
+            wine_stubs += 1
+        } else {
+            unresolved += 1
+        }
+    }
     MapperStats {
         module_count: state.modules.len()
         guest_module_count: guest
         builtin_module_count: builtin
         tls_module_count: state.tls_modules.len()
         thunk_count: state.thunk_table.len()
-        unresolved_count: state.unresolved.len()
+        unresolved_count: unresolved
+        wine_stub_count: wine_stubs
         init_entry_count: state.init_plan.len()
         total_relocations: relocs
         total_iat_patches: iat

@@ -1527,3 +1527,303 @@ test "audit 142 rollback force_empty delay_import forwarders tls relocs_stripped
         assert (try m_rs.load_exe("rs.exe", "C:\\App\\rs.exe", rs_pe.bytes.view_of()) { _ => .None }) is .Err(.RelocationsStripped { .. })
     }
 }
+
+test "rollback_batch restores next_trap_id across load_dll and delay_import failures" {
+    provide { port_guest_mem.GuestMemSys } {
+        // 1. Non-strict x64 trap thunks: OOB IAT failure rolls back `next_trap_id` alongside `unresolved`.
+        let cfg = MapperConfig.default()
+        cfg.strict = false
+        cfg.stub_arch = .X64DirectJump
+        cfg.trap_handler_va = 0x7FFF_9999_0000
+        let m = ImageMapper.new(move cfg, port_manifest.dll_map.DllRoutingTable.new(), win32_abi_core.DllRegistry.new())?
+        defer { let _ = (try m.unload_all()).is_ok() }
+
+        let exe_b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        exe_b.imports = [TestImportGroup { dll: "a.dll", syms: [.ByName("First")], delay: false, override_iat_rva: .None }]
+        let exe_pe = build_test_pe(exe_b)?
+        let exe_idx = m.load_exe("app.exe", "C:\\App\\app.exe", exe_pe.bytes.view_of()) { _ => .None }?
+        let exe_base = m.modules()[exe_idx].base
+        assert m.unresolved_imports().len() == 1
+        assert m.next_trap_id == 2
+        let trap0 = port_guest_mem.rd_u64(exe_base + exe_pe.iat_rvas[0][0].to_u64())?
+        assert port_guest_mem.rd_u64(trap0 + 33)? == 1
+
+        let bad_b = TestPeBuilder.new(true, RELOC_TRIGGER_BASE, 0x1000u32)
+        bad_b.dll_name = "bad.dll"
+        bad_b.imports = [
+            TestImportGroup { dll: "b.dll", syms: [.ByName("Drop1")], delay: false, override_iat_rva: .None },
+            TestImportGroup { dll: "b.dll", syms: [.ByName("Drop2")], delay: false, override_iat_rva: .Some(TEST_IMAGE_SIZE - 4u32) },
+        ]
+        let bad_pe = build_test_pe(bad_b)?
+        assert (try m.load_dll("bad.dll", "C:\\App\\bad.dll", bad_pe.bytes.view_of()) { _ => .None }) is .Err(.ImportOutOfBounds { .. })
+        assert m.unresolved_imports().len() == 1
+        assert m.next_trap_id == 2
+
+        let good_b = TestPeBuilder.new(true, RELOC_TRIGGER_BASE, 0x1000u32)
+        good_b.dll_name = "good.dll"
+        good_b.imports = [TestImportGroup { dll: "c.dll", syms: [.ByName("Second")], delay: false, override_iat_rva: .None }]
+        let good_pe = build_test_pe(good_b)?
+        let good_idx = m.load_dll("good.dll", "C:\\App\\good.dll", good_pe.bytes.view_of()) { _ => .None }?
+        let good_base = m.modules()[good_idx].base
+        assert m.unresolved_imports().len() == 2
+        assert m.next_trap_id == 3
+        let trap1 = port_guest_mem.rd_u64(good_base + good_pe.iat_rvas[0][0].to_u64())?
+        let tid1 = port_guest_mem.rd_u64(trap1 + 33)?
+        assert tid1 == 2
+        assert m.unresolved_imports()[tid1 - 1].dll == "c.dll"
+        assert m.unresolved_imports()[tid1 - 1].key == .Name("Second")
+
+        // 2. Strict + allow_wine_stubs: failed `resolve_delay_import` restores `next_trap_id`.
+        let reg = win32_abi_core.DllRegistry.new()
+        reg.register_export("w.dll", .Name("WineStub1"), .WineStub { module: "w", key: .Name("WineStub1"), syscall: false })
+        reg.register_export("w.dll", .Name("WineStub2"), .WineStub { module: "w", key: .Name("WineStub2"), syscall: false })
+        let cfg2 = MapperConfig.default()
+        cfg2.strict = true
+        cfg2.allow_wine_stubs = true
+        cfg2.stub_arch = .X64DirectJump
+        cfg2.trap_handler_va = 0x7FFF_9999_0000
+        let m2 = ImageMapper.new(move cfg2, port_manifest.dll_map.DllRoutingTable.new(), move reg)?
+        defer { let _ = (try m2.unload_all()).is_ok() }
+
+        let dl_b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        dl_b.imports = [
+            TestImportGroup { dll: "w.dll", syms: [.ByName("WineStub1"), .ByName("MissingNoStub")], delay: true, override_iat_rva: .None },
+            TestImportGroup { dll: "w.dll", syms: [.ByName("WineStub2")], delay: true, override_iat_rva: .None },
+        ]
+        let dl_pe = build_test_pe(dl_b)?
+        let dl_idx = m2.load_exe("dl.exe", "C:\\App\\dl.exe", dl_pe.bytes.view_of()) { _ => .None }?
+        let dl_base = m2.modules()[dl_idx].base
+        assert (try m2.resolve_delay_import(dl_base, 0) { _ => .None }) is .Err(.UnresolvedImport { .. })
+        assert m2.unresolved_imports().is_empty()
+        assert m2.next_trap_id == 1
+
+        let _ = m2.resolve_delay_import(dl_base, 1) { _ => .None }?
+        assert m2.unresolved_imports().len() == 1
+        assert m2.next_trap_id == 2
+        let w_trap = port_guest_mem.rd_u64(dl_base + dl_pe.delay_iat_rvas[1].1[0].to_u64())?
+        let w_tid = port_guest_mem.rd_u64(w_trap + 33)?
+        assert w_tid == 1
+        assert m2.unresolved_imports()[w_tid - 1].key == .Name("WineStub2")
+        assert m2.unresolved_imports()[w_tid - 1].is_wine_stub
+    }
+}
+
+test "wine stub flag preserved in ThunkTable and separated in MapperStats" {
+    provide { port_guest_mem.GuestMemSys } {
+        let reg = win32_abi_core.DllRegistry.new()
+        reg.register_export("kernel32.dll", .Name("RealFn"), .FnPtr(0x7FFF_0010_0000))
+        reg.register_export("kernel32.dll", .Name("StubDirect"), .WineStub { module: "kernel32", key: .Name("StubDirect"), syscall: false })
+        reg.register_forward("kernel32.dll", .Name("StubFwd"), "ntdll.dll", .Name("StubTarget"))
+        reg.register_export("ntdll.dll", .Name("StubTarget"), .WineStub { module: "ntdll", key: .Name("StubTarget"), syscall: true })
+
+        let cfg = MapperConfig.default()
+        cfg.strict = false
+        cfg.stub_arch = .Arm64Dispatch
+        let m = ImageMapper.new(move cfg, port_manifest.dll_map.DllRoutingTable.new(), move reg)?
+        defer { let _ = (try m.unload_all()).is_ok() }
+
+        let b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        b.imports = [
+            TestImportGroup {
+                dll: "kernel32.dll"
+                syms: [.ByName("RealFn"), .ByName("StubDirect"), .ByName("StubFwd"), .ByName("MissingFn")]
+                delay: false
+                override_iat_rva: .None
+            },
+            TestImportGroup {
+                dll: "ghost.dll"
+                syms: [.ByOrdinal(9u16)]
+                delay: false
+                override_iat_rva: .None
+            },
+        ]
+        let pe = build_test_pe(b)?
+        let exe_idx = m.load_exe("ws.exe", "C:\\App\\ws.exe", pe.bytes.view_of()) { _ => .None }?
+        let exe_base = m.modules()[exe_idx].base
+
+        assert m.unresolved_imports().len() == 4
+        let st = m.stats()
+        assert st.wine_stub_count == 2
+        assert st.unresolved_count == 2
+        assert st.wine_stub_count + st.unresolved_count == m.unresolved_imports().len()
+
+        let va_direct = port_guest_mem.rd_u64(exe_base + pe.iat_rvas[0][1].to_u64())?
+        let va_fwd = port_guest_mem.rd_u64(exe_base + pe.iat_rvas[0][2].to_u64())?
+        let va_miss = port_guest_mem.rd_u64(exe_base + pe.iat_rvas[0][3].to_u64())?
+        let va_ghost = port_guest_mem.rd_u64(exe_base + pe.iat_rvas[1][0].to_u64())?
+
+        assert m.thunk_table().lookup_exact(va_direct) is .Some(d1) && d1.kind is .Trap { import_id: id1 } && id1.is_wine_stub
+        assert m.thunk_table().lookup_exact(va_fwd) is .Some(d2) && d2.kind is .Trap { import_id: id2 } && id2.is_wine_stub
+        assert m.thunk_table().lookup_exact(va_miss) is .Some(d3) && d3.kind is .Trap { import_id: id3 } && !id3.is_wine_stub
+        assert m.thunk_table().lookup_exact(va_ghost) is .Some(d4) && d4.kind is .Trap { import_id: id4 } && !id4.is_wine_stub
+
+        // `UnresolvedImport.is_wine_stub` defaults to `false`.
+        let u_def = UnresolvedImport { importer: "a.exe", dll: "b.dll", key: .Name("X"), trap_va: 0x1000 }
+        assert !u_def.is_wine_stub
+    }
+}
+
+test "ImageMapper.new releases PlacementArena cleanly on create_process_env failure" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg1 = MapperConfig.default()
+        cfg1.command_line = repeat_char('x', MAX_UNICODE_STRING_BYTES / 2 + 16)
+        assert (try ImageMapper.new(move cfg1, port_manifest.dll_map.DllRoutingTable.new(), win32_abi_core.DllRegistry.new()))
+            is .Err(.StringTooLong { .. })
+
+        let cfg2 = MapperConfig.default()
+        cfg2.kuser_system_root = repeat_char('z', 300)
+        assert (try ImageMapper.new(move cfg2, port_manifest.dll_map.DllRoutingTable.new(), win32_abi_core.DllRegistry.new()))
+            is .Err(.Bytes(.OutOfBounds))
+    }
+}
+
+test "KUSER_SHARED_DATA standalone map init seqlock update and mapper defaults" {
+    assert KUSER_SHARED_DATA_VA == 0x7FFE_0000
+    assert KUSER_SHARED_DATA_SIZE == 0x1000
+    let def_pf = default_kuser_processor_features()
+    assert def_pf[2] == 1u8 && def_pf[10] == 1u8 && def_pf[14] == 1u8 && def_pf[40] == 1u8
+    assert def_pf[55] == 0u8
+
+    provide { port_guest_mem.GuestMemSys } {
+        let km = map_kuser_shared_data(true)?
+        defer { let _ = (try km.release()).is_ok() }
+        assert km.va != 0 && km.size >= KUSER_SHARED_DATA_SIZE
+        if !km.is_direct {
+            assert (try map_kuser_shared_data(false))
+                == .Err(.KuserFixedMapUnavailable { requested: KUSER_SHARED_DATA_VA })
+        } else {
+            assert km.va == KUSER_SHARED_DATA_VA
+        }
+
+        let kcfg = win32_abi_core.KuserInit {
+            num_processors: 6u32
+            physical_pages: 0x20_0000u32
+            cookie: 0x1357_9BDFu32
+            interrupt_time_100ns: win32_abi_core.KUSER_TICK_100NS * 5
+            system_time_filetime: 0x01DA_0000_0000_1234
+            processor_features: def_pf
+            system_root: "C:\\WinCustom"
+        }
+        init_kuser_shared_data(km.va, kcfg)?
+
+        assert port_guest_mem.rd_u32(km.va + win32_abi_core.KUSER_NT_MAJOR_VERSION)? == 10u32
+        assert port_guest_mem.rd_u32(km.va + win32_abi_core.KUSER_NT_MINOR_VERSION)? == 0u32
+        assert port_guest_mem.rd_u32(km.va + win32_abi_core.KUSER_NT_BUILD_NUMBER)? == 19045u32
+        assert port_guest_mem.rd_u32(km.va + win32_abi_core.KUSER_TICK_COUNT_MULTIPLIER)? == win32_abi_core.KUSER_TICK_COUNT_MULTIPLIER_DEFAULT
+        assert port_guest_mem.rd_u32(km.va + win32_abi_core.KUSER_ACTIVE_PROCESSOR_COUNT)? == 6u32
+        assert port_guest_mem.rd_u32(km.va + win32_abi_core.KUSER_COOKIE)? == 0x1357_9BDFu32
+        assert port_guest_mem.rd_u64(km.va + win32_abi_core.KUSER_TICK_COUNT)? == 5
+        assert port_guest_mem.rd_u8(km.va + win32_abi_core.KUSER_PROCESSOR_FEATURES + 10)? == 1u8
+        assert port_guest_mem.rd_u8(km.va + win32_abi_core.KUSER_PROCESSOR_FEATURES + 40)? == 1u8
+        assert port_guest_mem.rd_u8(km.va + win32_abi_core.KUSER_PROCESSOR_FEATURES + 55)? == 0u8
+        // Check UTF-16LE `C:\WinCustom` prefix and NUL terminator.
+        assert port_guest_mem.rd_u16(km.va + win32_abi_core.KUSER_NT_SYSTEM_ROOT)? == 0x0043u16
+        assert port_guest_mem.rd_u16(km.va + win32_abi_core.KUSER_NT_SYSTEM_ROOT + 2)? == 0x003Au16
+        assert port_guest_mem.rd_u16(km.va + win32_abi_core.KUSER_NT_SYSTEM_ROOT + 4)? == 0x005Cu16
+        assert port_guest_mem.rd_u16(km.va + win32_abi_core.KUSER_NT_SYSTEM_ROOT + 24)? == 0u16
+
+        // `update_kuser_shared_data_time` preserves unrelated fields and writes full 64-bit KSYSTEM_TIME triples.
+        let sentinel_va = km.va + win32_abi_core.KUSER_CONSOLE_SESSION_FOREGROUND_PROCESS_ID
+        port_guest_mem.wr_u32(sentinel_va, 0x55AA_1234u32)?
+        let big_ticks: u64 = (1u64 << 33) + 7
+        let big_intr: u64 = big_ticks * win32_abi_core.KUSER_TICK_100NS + 42
+        let big_sys: u64 = 0x01DB_1234_5678_9ABC
+        update_kuser_shared_data_time(km.va, big_intr, big_sys)?
+
+        let page = std.bytes.Bytes.zeroed(KUSER_SHARED_DATA_SIZE)
+        port_guest_mem.read_into(km.va, mut page.slice_mut(0, KUSER_SHARED_DATA_SIZE))?
+        assert win32_abi_core.read_ksystem_time(page.view_of(), win32_abi_core.KUSER_INTERRUPT_TIME)? == .Some(big_intr)
+        assert win32_abi_core.read_ksystem_time(page.view_of(), win32_abi_core.KUSER_SYSTEM_TIME)? == .Some(big_sys)
+        assert win32_abi_core.read_ksystem_time(page.view_of(), win32_abi_core.KUSER_TICK_COUNT)? == .Some(big_ticks)
+        assert port_guest_mem.rd_u64(km.va + win32_abi_core.KUSER_TICK_COUNT)? == big_ticks
+        assert port_guest_mem.rd_u32(km.va + win32_abi_core.KUSER_TICK_COUNT_LOW_DEPRECATED)? == 7u32
+        assert port_guest_mem.rd_u32(sentinel_va)? == 0x55AA_1234u32
+
+        // Null and overflow rejection.
+        assert (try init_kuser_shared_data(0, win32_abi_core.KuserInit {})) is .Err(.Mem(.NullAddress))
+        assert (try update_kuser_shared_data_time(0, 1, 2)) is .Err(.Mem(.NullAddress))
+        assert (try update_kuser_shared_data_time(std.u64.MAX - 0x100, 1, 2)) is .Err(.AddressOverflow)
+
+        km.release()?
+        km.release()?
+
+        // `ImageMapper.default()` populates default `ProcessorFeatures` and `kuser_is_direct()`.
+        let m = ImageMapper.default()?
+        defer { let _ = (try m.unload_all()).is_ok() }
+        let kv = m.kuser_shared_data_va()
+        assert m.kuser_is_direct() == (kv == KUSER_SHARED_DATA_VA)
+        assert port_guest_mem.rd_u8(kv + win32_abi_core.KUSER_PROCESSOR_FEATURES + 10)? == 1u8
+        assert port_guest_mem.rd_u8(kv + win32_abi_core.KUSER_PROCESSOR_FEATURES + 40)? == 1u8
+    }
+}
+
+test "arm64 dispatch mapper integration wow64 slot and LoadedModule snapshot helpers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = MapperConfig.default()
+        cfg.stub_arch = .Arm64Dispatch
+        cfg.ntdll_ssns.insert("NtClose", 0x0Fu32)
+        cfg.ntdll_ssns.insert("ZwClose", 0x0Fu32)
+        let m = ImageMapper.new(move cfg, port_manifest.dll_map.DllRoutingTable.new(), win32_abi_core.DllRegistry.new())?
+        defer { let _ = (try m.unload_all()).is_ok() }
+
+        m.register_builtin_exports("ntdll.dll", [
+            port_builtin_pe.ImageExport.code("KiUserExceptionDispatcher", 0x7FFF_1000_0000),
+            port_builtin_pe.ImageExport.code("NtClose", 0x7FFF_1000_0010),
+            port_builtin_pe.ImageExport.code("ZwClose", 0x7FFF_1000_0010),
+        ])
+        m.register_builtin_exports("kernel32.dll", [
+            port_builtin_pe.ImageExport.code("ExitProcess", 0x7FFF_2000_0000),
+        ])
+        assert m.wow64_prepare_slot().is_none()
+        let nt_idx = m.load_builtin("ntdll.dll")?
+        let .Some(slot_va) = m.wow64_prepare_slot() else { assert false; return }
+        let nt_base = m.modules()[nt_idx].mapped_base()
+        let .Some(ki_va) = m.resolve_export(nt_base, .Name("KiUserExceptionDispatcher"))? else { assert false; return }
+        let disp = port_guest_mem.rd_u32(ki_va + 4)?.cast_signed()
+        assert (ki_va.to_i64() + 8 + disp.to_i64()).to_u64() == slot_va
+
+        port_guest_mem.wr_u64(slot_va, 0x1234_5678_9ABC_DEF0)?
+        let nt_snap = m.snapshot_module_bytes(nt_idx)?
+        assert port_bytes.read_u64_le(nt_snap.view_of(), slot_va - nt_base)? == 0x1234_5678_9ABC_DEF0
+
+        let exe_b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        let orig_ptr = RELOC_TRIGGER_BASE + 0x1234
+        let ptr_bytes: Vec<u8> = [
+            (orig_ptr & 0xFF).to_u8(), ((orig_ptr >> 8) & 0xFF).to_u8(),
+            ((orig_ptr >> 16) & 0xFF).to_u8(), ((orig_ptr >> 24) & 0xFF).to_u8(),
+            ((orig_ptr >> 32) & 0xFF).to_u8(), ((orig_ptr >> 40) & 0xFF).to_u8(),
+            ((orig_ptr >> 48) & 0xFF).to_u8(), ((orig_ptr >> 56) & 0xFF).to_u8(),
+        ]
+        exe_b.data_writes = [(0x2000u32, move ptr_bytes)]
+        exe_b.relocs = [TestReloc { rva: 0x2000u32, kind: pe_image.consts.IMAGE_REL_BASED_DIR64 }]
+        exe_b.imports = [TestImportGroup { dll: "kernel32.dll", syms: [.ByName("ExitProcess")], delay: false, override_iat_rva: .None }]
+        let exe_pe = build_test_pe(exe_b)?
+        let exe_idx = m.load_exe("snap.exe", "C:\\App\\snap.exe", exe_pe.bytes.view_of()) { _ => .None }?
+
+        let lm = m.modules()[exe_idx]
+        assert lm.mapped_base() == lm.base
+        assert lm.image_size() == TEST_IMAGE_SIZE.to_u64()
+        assert !lm.exec_rva_ranges().is_empty()
+        let ev = lm.exec_va_ranges()
+        assert ev.len() == lm.exec_rva_ranges().len()
+        assert ev[0] == (lm.base + lm.exec_rva_ranges()[0].0.to_u64(), lm.base + lm.exec_rva_ranges()[0].1.to_u64())
+        assert !lm.section_protections().is_empty()
+        for r in lm.exec_rva_ranges().view_of() {
+            assert r.1 <= lm.size_of_image
+        }
+
+        let snap = m.snapshot_module_bytes(exe_idx)?
+        let snap2 = lm.snapshot_bytes()?
+        assert snap == snap2
+        assert snap.len() == TEST_IMAGE_SIZE.to_u64()
+        let parsed_snap = pe_image.Pe.parse_mapped(snap.view_of())?
+        assert parsed_snap.headers.image_base == lm.base
+        assert port_bytes.read_u64_le(snap.view_of(), 0x2000)? == lm.base + 0x1234
+        let iat_rva = exe_pe.iat_rvas[0][0].to_u64()
+        assert port_bytes.read_u64_le(snap.view_of(), iat_rva)? == port_guest_mem.rd_u64(lm.base + iat_rva)?
+
+        assert (try m.snapshot_module_bytes(999)) == .Err(.ModuleNotFoundByBase { base: 0 })
+        m.unload_all()?
+        assert (try m.snapshot_module_bytes(0)) == .Err(.UnloadedMapper)
+    }
+}

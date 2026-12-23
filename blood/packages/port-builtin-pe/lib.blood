@@ -179,15 +179,22 @@ pub fn ImageExport.from_registry_target(
 
 /// Options controlling thunk stub generation inside `build_with_options`.
 pub struct BuildOptions {
-    pub stub_arch: StubArch
+    pub stub_arch: StubArch = .Arm64Dispatch
     /// Optional export name -> Windows x64 syscall number (SSN) map used only when
     /// building `ntdll.dll` under `StubArch.Arm64Dispatch`.
-    pub ntdll_ssns: Map<str, u32>
+    pub ntdll_ssns: Map<str, u32> = Map.new()
+    /// When `true`, fail with `BuiltinPeError.DataOutOfRvaRange` if any data export
+    /// cannot be encoded as an unsigned 32-bit RVA in `[size, u32.MAX]` instead of
+    /// emitting EAT RVA `0` and appending its label to `BuiltImage.unreachable_data`.
+    /// Defaults to `false` for compatibility with direct `build()` callers inspecting
+    /// `unreachable_data`; `port_mapper.MapperConfig.strict_builtin_data_rva` defaults
+    /// to `true` and forwards its value here.
+    pub strict_builtin_data_rva: bool = false
 }
 
 /// Default options: `StubArch.Arm64Dispatch` with no custom `ntdll.dll` SSNs.
 pub fn BuildOptions.default() -> BuildOptions {
-    BuildOptions { stub_arch: .Arm64Dispatch, ntdll_ssns: Map.new() }
+    BuildOptions {}
 }
 
 /// Half-open RVA range `[start, end)` inside a synthesized PE32+ image.
@@ -237,10 +244,39 @@ pub struct BuiltImage {
     /// Data exports whose target could not be encoded as an RVA in `[size, u32.MAX]`.
     pub unreachable_data: Vec<str>
     /// Optional 8-byte `Wow64PrepareForException` VA inside `ntdll.dll`'s `.mrdata`
-    /// section (`.Some(base + mrdata)` only when `dll_name` is `ntdll.dll` and `base != 0`).
+    /// section (`.Some(base + mrdata)` only when `dll_name` normalizes to `ntdll.dll`
+    /// and `base != 0`). Callers that invoke `seal_region_readonly` should populate this
+    /// 8-byte slot before sealing the mapping.
     pub wow64_prepare_slot: Option<u64>
-    /// RVA of the `ntdll.dll` `.mrdata` slot when `dll_name` is `ntdll.dll`.
+    /// RVA of the `ntdll.dll` `.mrdata` slot when `dll_name` normalizes to `ntdll.dll`.
     pub wow64_prepare_slot_rva: Option<u32>
+}
+
+/// Return the absolute `Wow64PrepareForException` slot VA for a mapped `ntdll.dll`
+/// image (`.None` for other DLLs or when synthesized with `base == 0`).
+pub fn BuiltImage.wow64_prepare_slot_va(img: BuiltImage) -> Option<u64> {
+    img.wow64_prepare_slot
+}
+
+/// Compute the checked 0-based EAT ordinal index `ord - base`, verifying
+/// `ord >= base` and `ord - base <= std.u16.MAX` (`0xFFFF`) without truncation.
+pub fn checked_ordinal_index(ord: u32, base: u32) -> u16 fails { BuiltinPeError } {
+    if ord < base {
+        fail .OrdinalRangeOverflow
+    }
+    let diff = ord - base
+    if diff > std.u16.MAX.to_u32() {
+        fail .OrdinalRangeOverflow
+    }
+    diff.to_u16()
+}
+
+priv fn checked_eat_index(ord: u32, base: u32, n_funcs: u64) -> u64 fails { BuiltinPeError } {
+    let idx = checked_ordinal_index(ord, base)?.to_u64()
+    if idx >= n_funcs {
+        fail .OrdinalRangeOverflow
+    }
+    idx
 }
 
 priv fn has_nul(s: str) -> bool {
@@ -420,9 +456,19 @@ priv fn plan_layout(dll_name: str, exports: [ImageExport]) -> PlannedLayout fail
         }
     }
 
+    if next < ord_base {
+        fail .OrdinalRangeOverflow
+    }
     let n_funcs = (next - ord_base).to_u64()
     if n_funcs > MAX_EAT_FUNCTIONS || (next > 0u32 && next - 1u32 > MAX_ORDINAL) {
         fail .OrdinalRangeOverflow
+    }
+    for i in 0u64..ords.len() {
+        let _ = checked_eat_index(ords[i], ord_base, n_funcs)?
+        let alias_ords = exps[i].ordinals
+        for j in 0u64..alias_ords.len() {
+            let _ = checked_eat_index(alias_ords[j].to_u32(), ord_base, n_funcs)?
+        }
     }
 
     // ---- .rdata layout ----------------------------------------------------
@@ -465,7 +511,7 @@ priv fn plan_layout(dll_name: str, exports: [ImageExport]) -> PlannedLayout fail
 
     let export_end = strings
     let text = align_up(export_end, PAGE_SIZE)?
-    let is_ntdll = std.text.eq_ignore_ascii_case(dll_name, "ntdll.dll")
+    let is_ntdll = pe_image.normalize_dll_name(dll_name) == "ntdll.dll"
     let n_code: u64 = 0
     if is_ntdll {
         for i in 0u64..exps.len() {
@@ -640,7 +686,7 @@ pub fn build_with_options(
     for i in 0u64..plan.exps.len() {
         let e = plan.exps[i]
         let primary_ord = plan.ords[i]
-        let idx = (primary_ord - plan.ord_base).to_u64()
+        let idx = checked_eat_index(primary_ord, plan.ord_base, plan.n_funcs)?
         let label = match e.name {
             .Some(n) => n.clone()
             .None => "#$primary_ord"
@@ -656,24 +702,36 @@ pub fn build_with_options(
                 for j in 0u64..e.ordinals.len() {
                     let o = e.ordinals[j]
                     forwarders_by_ordinal.insert(o, fwd_target.clone())
-                    let alias_idx = (o.to_u32() - plan.ord_base).to_u64()
+                    let alias_idx = checked_eat_index(o.to_u32(), plan.ord_base, plan.n_funcs)?
                     if alias_idx != idx {
                         w32(mut img, plan.funcs + 4 * alias_idx, fwd_rva)?
                     }
                 }
             }
             .Data { target } => {
-                let rva: u32 = if target >= base {
+                let rva_opt: Option<u32> = if base != 0 && target >= base {
                     let rel = target - base
                     if rel >= plan.size && rel <= std.u32.MAX_U64 {
-                        rel.to_u32()
+                        .Some(rel.to_u32())
                     } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                let rva: u32 = match rva_opt {
+                    .Some(v) => v
+                    .None => {
+                        if options.strict_builtin_data_rva {
+                            let (df, dl) = match DataRange.of(plan.exps.view_of()) {
+                                .Some(r) => (r.first, r.last)
+                                .None => (target, target)
+                            }
+                            fail .DataOutOfRvaRange { size: plan.size, data_first: df, data_last: dl }
+                        }
                         unreachable_data.push(label.clone())
                         0u32
                     }
-                } else {
-                    unreachable_data.push(label.clone())
-                    0u32
                 }
                 w32(mut img, plan.funcs + 4 * idx, rva)?
                 if e.name is .Some(n) {
@@ -682,7 +740,7 @@ pub fn build_with_options(
                 for j in 0u64..e.ordinals.len() {
                     let o = e.ordinals[j]
                     by_ordinal.insert(o, target)
-                    let alias_idx = (o.to_u32() - plan.ord_base).to_u64()
+                    let alias_idx = checked_eat_index(o.to_u32(), plan.ord_base, plan.n_funcs)?
                     if alias_idx != idx {
                         w32(mut img, plan.funcs + 4 * alias_idx, rva)?
                     }
@@ -702,7 +760,11 @@ pub fn build_with_options(
                                 && e.name is .Some(n)
                                 && n == "KiUserExceptionDispatcher"
                             if is_ki {
-                                let disp = (plan.mrdata - (thunk + 8)).to_u32().cast_signed()
+                                let next_rip = add_u64(thunk, 8)?
+                                if next_rip > plan.mrdata || plan.mrdata - next_rip > MAX_I32_U64 {
+                                    fail .ImageTooLarge
+                                }
+                                let disp = (plan.mrdata - next_rip).to_u32().cast_signed()
                                 encode_ki_user_exception_dispatcher(disp)
                             } else if plan.is_ntdll && e.name is .Some(n)
                                 && options.ntdll_ssns.get_view_str(n) is .Some(ssn)
@@ -737,7 +799,7 @@ pub fn build_with_options(
                 for j in 0u64..e.ordinals.len() {
                     let o = e.ordinals[j]
                     by_ordinal.insert(o, addr)
-                    let alias_idx = (o.to_u32() - plan.ord_base).to_u64()
+                    let alias_idx = checked_eat_index(o.to_u32(), plan.ord_base, plan.n_funcs)?
                     if alias_idx != idx {
                         w32(mut img, plan.funcs + 4 * alias_idx, rva)?
                     }
@@ -751,7 +813,7 @@ pub fn build_with_options(
         let idx = plan.named[k]
         if plan.exps[idx].name is .Some(n) {
             let name_rva = plan.name_rvas[k]
-            let ord_index = (plan.ords[idx] - plan.ord_base).to_u16()
+            let ord_index = checked_ordinal_index(plan.ords[idx], plan.ord_base)?
             w32(mut img, plan.names + 4 * k, name_rva.to_u32())?
             w16(mut img, plan.name_ords + 2 * k, ord_index)?
             let nb: [u8] = n

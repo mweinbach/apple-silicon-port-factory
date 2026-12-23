@@ -87,6 +87,58 @@ pub struct MappedImage {
     pub image: BuiltImage
 }
 
+/// Base virtual address (`HMODULE`) of the mapped builtin image.
+pub fn MappedImage.base(m: MappedImage) -> u64 { m.mapping.base }
+
+/// Logical PE32+ `SizeOfImage` (page-aligned, `<= mapped_size()`).
+pub fn MappedImage.image_size(m: MappedImage) -> u64 { m.image.size }
+
+/// Total size of the backing `MappedRegion` (may include trailing alignment slack).
+pub fn MappedImage.mapped_size(m: MappedImage) -> u64 { m.mapping.size }
+
+/// Half-open executable section RVA ranges `[start, end)` for this mapped image.
+pub fn MappedImage.exec_ranges(m: MappedImage) -> Vec<(u32, u32)> {
+    if m.image.text.len() > 0u32 {
+        [(m.image.text.start, m.image.text.end)]
+    } else {
+        []
+    }
+}
+
+/// `ntdll.dll` `.mrdata` `Wow64PrepareForException` slot VA, if applicable.
+pub fn MappedImage.wow64_prepare_slot(m: MappedImage) -> Option<u64> {
+    m.image.wow64_prepare_slot
+}
+
+/// `ntdll.dll` `.mrdata` `Wow64PrepareForException` slot RVA, if applicable.
+pub fn MappedImage.wow64_prepare_slot_rva(m: MappedImage) -> Option<u32> {
+    m.image.wow64_prepare_slot_rva
+}
+
+/// Snapshot the live mapped bytes `[base, base + image_size)` via `port_guest_mem`.
+pub fn MappedImage.snapshot_bytes(
+    m: MappedImage,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
+    if m.mapping.base == 0 {
+        fail .UnmappedBase
+    }
+    let len = m.image.size
+    if len == 0 {
+        fail .EmptyImage
+    }
+    if len > m.mapping.size {
+        fail .RegionTooSmall { required: len, available: m.mapping.size }
+    }
+    let _ = add_u64(m.mapping.base, len)?
+    let buf = std.bytes.Bytes.zeroed(len)
+    try {
+        port_guest_mem.read_into(m.mapping.base, mut buf.slice_mut(0, len))?
+    } catch {
+        e => fail map_mem_err(e)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
 /// Bounded double-ended bump allocator over a 64 KiB-aligned RW non-executable
 /// reservation (at most `ARENA_CAPACITY` = 16 MiB).
 ///
@@ -269,6 +321,10 @@ pub fn PlacementArena.used(a: PlacementArena) -> u64 { (a.end - a.start) - (a.fr
 pub fn PlacementArena.slot_count(a: PlacementArena) -> u64 { a.slots.len() }
 pub fn PlacementArena.is_empty(a: PlacementArena) -> bool { a.free_start == a.free_end }
 pub fn PlacementArena.is_vm_owned(a: PlacementArena) -> bool { a.owned_vm }
+
+/// Return `(raw_base, raw_len)` of the underlying OS reservation, including any
+/// untrimmed leading/trailing alignment slack freed by `PlacementArena.release`.
+pub fn PlacementArena.raw_range(a: PlacementArena) -> (u64, u64) { (a.raw_base, a.raw_len) }
 
 /// Release the underlying OS VM mapping if this arena owns one (idempotent).
 /// Invalidates all non-owned `MappedRegion` handles previously carved from it.
