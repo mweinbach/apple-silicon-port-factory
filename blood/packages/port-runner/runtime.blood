@@ -521,6 +521,8 @@ priv struct SharedMeta {
     jit_enabled: bool
     windowed: bool
     live_audio: bool
+    trace_gpu: bool
+    v8_jitless: bool
     win_pump_active: bool
     jit_synced_hooks: Map<u64, u64>
     limits: RunLimits
@@ -531,6 +533,8 @@ priv struct SharedMeta {
     synced_fn_tables: u64
     init_cursor: u64
     thunk_map: Map<u64, u64>
+    leaf_k32_thunks: Vec<(u64, u32)>
+    d3d12_thunks: Vec<u64>
     trap_map: Map<u64, TrapInfo>
     unresolved_labels: Vec<str>
     hook_vas: Vec<u64>
@@ -565,6 +569,20 @@ priv struct SharedMeta {
     win_cmd_results: Map<u64, u64>
     next_win_cmd_id: u64
     wsa_events: Map<u64, (u64, u32)>
+    gpu_err_logged: Set<str>
+    gpu_exec_lists: u64
+    gpu_pso_ok: u64
+    gpu_pso_err: u64
+    gpu_presents: u64
+    call_counts: Map<u64, u64>
+}
+
+priv struct RunnerJitSlot {
+    eng: x86_exec.ExecEngine
+    leaf_k32: Map<u64, u32>
+    d3d12_thunks: Set<u64>
+    leaf_synced: u64
+    d3d12_synced: u64
 }
 
 priv linear struct RunnerHandle {
@@ -578,7 +596,7 @@ priv linear struct RunnerHandle {
     reg_state: std.sync.Shared<std.sync.Mutex<Option<win32_registry.RegistryState>>>
     com: std.sync.Shared<std.sync.Mutex<Option<win32_com_shell.ComShellState>>>
     ext: ExtStates
-    jit_engines: std.sync.Shared<std.sync.Mutex<Map<u64, x86_exec.ExecEngine>>>
+    jit_engines: std.sync.Shared<std.sync.Mutex<Map<u64, RunnerJitSlot>>>
     mapper: std.sync.Shared<std.sync.Mutex<Option<port_mapper.ImageMapper>>>
     meta: std.sync.Shared<std.sync.Mutex<SharedMeta>>
     spawn_tx: std.sync.Sink<SpawnMsg>
@@ -746,6 +764,10 @@ priv fn meta_is_verbose(h: RunnerHandle) -> bool {
     std.sync.Shared.with_mutex(h.meta) { mut m => m.verbose }
 }
 
+priv fn meta_trace_gpu(h: RunnerHandle) -> bool {
+    std.sync.Shared.with_mutex(h.meta) { mut m => m.trace_gpu }
+}
+
 priv fn meta_set_pending_if_none(h: RunnerHandle, move stop: PendingStop) {
     std.sync.Shared.with_mutex(h.meta) { mut m =>
         if m.pending_stop is .None {
@@ -871,6 +893,14 @@ priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSy
                 if !meta.thunk_map.contains(pair.0) {
                     meta.hook_vas.push(pair.0)
                     meta.hook_dirty = true
+                    if band_slot(pair.1, BAND_KERNEL32_BASE, win32_kernel32.KERNEL32_EXPORT_COUNT.to_u64()) is .Some(kid) {
+                        let kid32 = kid.to_u32()
+                        if is_fast_leaf_k32_id(kid32) {
+                            meta.leaf_k32_thunks.push((pair.0, kid32))
+                        }
+                    } else if win32_d3d12_com.is_d3d12_va(pair.1) {
+                        meta.d3d12_thunks.push(pair.0)
+                    }
                 }
                 meta.thunk_map.insert(pair.0, pair.1)
             }
@@ -1488,6 +1518,50 @@ priv fn attach_tls_to_all_live_threads(h: RunnerHandle) needs { port_guest_mem.G
     }
 }
 
+priv fn maybe_apply_v8_jitless(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    module_index: u64,
+    base: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let (enabled, verbose, trace_gpu) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        (m.v8_jitless, m.verbose, m.trace_gpu)
+    }
+    if !enabled || base == 0u64 {
+        return
+    }
+    let resolved: Option<(u64, u64)> = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+        let .Some(m) = std.mem.take(mut slot) else { return .None }
+        let out: Option<(u64, u64)> = if module_index < m.modules().len()
+            && !m.modules()[module_index].is_builtin
+            && m.modules()[module_index].name == "v8.dll"
+        {
+            let sf = (try m.resolve_export(base, .Name("?SetFlagsFromString@V8@v8@@SAXPEBD_K@Z"))).ok() ?? .None
+            let fl = (try m.resolve_export(base, .Name("?FLAG_jitless@internal@v8@@3_NA"))).ok() ?? .None
+            match (sf, fl) {
+                (.Some(a), .Some(b)) => if a != 0u64 && b != 0u64 { .Some((a, b)) } else { .None }
+                _ => .None
+            }
+        } else {
+            .None
+        }
+        slot = .Some(move m)
+        out
+    }
+    let .Some((set_flags_va, flag_va)) = resolved else { return }
+    let ps = host_page_bytes()
+    let .Ok(arg_va) = try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false) else { return }
+    defer { let _ = (try port_guest_mem.vm_free(arg_va, ps)).is_ok() }
+    let flag_bytes: [u8; 10] = ['-', '-', 'j', 'i', 't', 'l', 'e', 's', 's', 0u8]
+    if (try port_guest_mem.write_from(arg_va, flag_bytes)).is_err() {
+        return
+    }
+    let args = x86_exec.GuestArgs.regs(arg_va, 9u64, 0u64, 0u64)
+    let _ = run_guest_call(h, mut cpu, set_flags_va, move args)
+    let v = (try port_guest_mem.rd_u8(flag_va)).ok() ?? 0u8
+    log_verbose(verbose || trace_gpu, "v8.dll: --jitless applied via SetFlagsFromString (FLAG_jitless=$v)")
+}
+
 priv fn run_pending_init_entries(
     h: RunnerHandle,
     mut cpu: x86_cpu.Cpu,
@@ -1529,6 +1603,9 @@ priv fn run_pending_init_entries(
                     })
                 }
                 if ent.kind is .DllMain {
+                    if ent.reason == x86_exec.DLL_PROCESS_ATTACH {
+                        maybe_apply_v8_jitless(h, mut cpu, ent.module_index, ent.base)
+                    }
                     std.sync.Shared.with_mutex(h.mapper) { mut slot =>
                         if slot is .Some(m) {
                             let _ = (try m.mark_module_initialized(ent.module_index)).is_ok()
@@ -1555,8 +1632,8 @@ priv layer RunnerLoaderHooks(
         if !is_safe_dll_basename(base_name) {
             fail .InvalidParameter
         }
-        let (win_dir, dirs, verbose) = std.sync.Shared.with_mutex(h.meta) { mut m =>
-            (m.win_dir.clone(), m.search_dirs.clone(), m.verbose)
+        let (win_dir, dirs, verbose, trace_gpu) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+            (m.win_dir.clone(), m.search_dirs.clone(), m.verbose, m.trace_gpu)
         }
         // Resolve explicit guest paths and guest `search_path` entries strictly through
         // `Vfs` — never pass raw guest strings directly to host `std.sys.Fs`.
@@ -1610,7 +1687,9 @@ priv layer RunnerLoaderHooks(
             let res: Result<(u64, u32, str, str, bool), str> = match bytes_opt {
                 .Some(data) => {
                     let win_full = join_win_dir_file(win_dir, base_name)
-                    try {
+                    let prev_sm = m.config.strict_missing_modules
+                    m.config.strict_missing_modules = true
+                    let out = try {
                         let idx = m.load_dll(base_name, win_full, data.view_of()) { dep =>
                             if has_path_sep_or_colon(dep) { .None } else { read_guest_dll_bytes(dirs.view_of(), dep) }
                         }?
@@ -1619,6 +1698,8 @@ priv layer RunnerLoaderHooks(
                     } catch {
                         e => .Err(e.to_string())
                     }
+                    m.config.strict_missing_modules = prev_sm
+                    out
                 }
                 .None => {
                     if is_wired_builtin_dll(base_name) {
@@ -1640,11 +1721,11 @@ priv layer RunnerLoaderHooks(
         let info = match move load_res {
             .Ok(v) => v
             .Err(msg) => {
-                log_verbose(verbose, "load_dll($base_name) failed: $msg")
+                log_verbose(verbose || trace_gpu, "load_dll($base_name) failed: $msg")
                 fail .DllNotFound
             }
         }
-        log_verbose(verbose, "load_dll($base_name) -> ${win32_abi_core.format_hex_u64(info.0)} (builtin=${info.4})")
+        log_verbose(verbose || trace_gpu, "load_dll($base_name) -> ${win32_abi_core.format_hex_u64(info.0)} (builtin=${info.4})")
         sync_mapper_artifacts(h)
         if !info.4 {
             attach_tls_to_all_live_threads(h)
@@ -2006,6 +2087,9 @@ priv fn dispatch_kernel32_call(
     }
     if id == win32_kernel32.EXP_ENTER_CRITSEC {
         return acquire_guest_lock_unlocked(h, 0u8, args.arg(0u64), "EnterCriticalSection")
+    }
+    if id == win32_kernel32.EXP_GET_CURRENT_THREAD_ID {
+        return .Continue { rax: win32_kernel32.get_current_thread_id().to_u64() }
     }
     if id == win32_kernel32.EXP_TRY_ENTER_CRITSEC {
         return .Continue { rax: win32_kernel32.try_enter_critical_section(args.arg(0u64)).to_u64() }
@@ -2804,7 +2888,7 @@ priv fn dispatch_uga_call(
     if id == win32_user_gdi_advapi.EXPORT_PEEK_MESSAGE_W {
         maybe_pump_host_events(h, mut uga)
     }
-    if id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_W && meta_is_verbose(h) {
+    if id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_W && (meta_is_verbose(h) || meta_trace_gpu(h)) {
         let cls_s = if rdx > 0xFFFFu64 { (try win32_rt_base.read_wstr_u16_lossy(rdx, 128u64)).ok() ?? "" } else { "#$rdx" }
         let ttl_s = if r8 != 0u64 { (try win32_rt_base.read_wstr_u16_lossy(r8, 512u64)).ok() ?? "" } else { "" }
         emit_stderr_line("[CreateWindowExW] class=\"$cls_s\" title=\"$ttl_s\"")
@@ -2836,38 +2920,43 @@ priv fn dispatch_host_call(
     call_rip: u64,
     mut cpu: x86_cpu.Cpu,
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
-    std.sync.Shared.with_mutex(h.meta) { mut m =>
-        m.host_calls += 1u64
-    }
-    set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
-    let verbose = meta_is_verbose(h)
     let rcx = cpu.gpr[x86_cpu.GPR_RCX]
     let rdx = cpu.gpr[x86_cpu.GPR_RDX]
     let r8 = cpu.gpr[x86_cpu.GPR_R8]
     let r9 = cpu.gpr[x86_cpu.GPR_R9]
     let rsp = cpu.gpr[x86_cpu.GPR_RSP]
-
-    // Map synthesized builtin thunk VA -> `0xFFFF_57..` dispatch VA (or trap).
-    let resolved_va = target_va
-    if !is_in_dispatch_range(target_va) {
-        let lookup: (u64, Option<TrapInfo>) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+    let in_band = is_in_dispatch_range(target_va)
+    let os_tid = port_guest_mem.thr_self_id()
+    let (verbose, resolved_va, trap_opt): (bool, u64, Option<TrapInfo>) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        m.host_calls += 1u64
+        match m.thread_frames.get_cloned(os_tid) {
+            .Some(f) => {
+                let nf = f
+                nf.active_rsp = rsp
+                m.thread_frames.insert(os_tid, nf)
+            }
+            .None => m.active_rsp = rsp
+        }
+        let rva = target_va
+        let tr: Option<TrapInfo> = .None
+        if !in_band {
             if m.thunk_map.get_cloned(target_va) is .Some(t) {
-                return (t, Option<TrapInfo>.None)
+                if t != 0u64 { rva = t }
+            } else if m.trap_map.get_cloned(target_va) is .Some(ti) {
+                tr = .Some(ti)
             }
-            if m.trap_map.get_cloned(target_va) is .Some(tr) {
-                return (0u64, .Some(tr))
-            }
-            (0u64, Option<TrapInfo>.None)
         }
-        if lookup.1 is .Some(tr) {
-            let label = "${tr.dll}!${tr.name}"
-            let caller = win32_abi_core.format_hex_u64(call_rip)
-            emit_stderr_line("UNIMPLEMENTED $label (from ${tr.importer}, rip=$caller)")
-            return .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPLEMENTED $label" })
+        if m.trace_gpu && tr.is_none() {
+            let prev = m.call_counts.lookup(rva) ?? 0u64
+            m.call_counts.insert(rva, prev + 1u64)
         }
-        if lookup.0 != 0u64 {
-            resolved_va = lookup.0
-        }
+        (m.verbose, rva, tr)
+    }
+    if trap_opt is .Some(tr) {
+        let label = "${tr.dll}!${tr.name}"
+        let caller = win32_abi_core.format_hex_u64(call_rip)
+        emit_stderr_line("UNIMPLEMENTED $label (from ${tr.importer}, rip=$caller)")
+        return .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPLEMENTED $label" })
     }
 
     let .Some(target) = resolve_dispatch_va(resolved_va) else {
@@ -3049,21 +3138,31 @@ priv fn has_jit_engine(h: RunnerHandle) -> bool needs { port_guest_mem.GuestMemS
     std.sync.Shared.with_mutex(h.jit_engines) { mut tbl => tbl.contains(tid) }
 }
 
-priv fn take_jit_engine(h: RunnerHandle) -> Option<x86_exec.ExecEngine> needs { port_guest_mem.GuestMemSys } {
+priv fn take_jit_engine(h: RunnerHandle) -> Option<RunnerJitSlot> needs { port_guest_mem.GuestMemSys } {
     let tid = current_jit_tid()
     std.sync.Shared.with_mutex(h.jit_engines) { mut tbl => tbl.remove(tid) }
 }
 
-priv fn put_jit_engine(h: RunnerHandle, move eng: x86_exec.ExecEngine) needs { port_guest_mem.GuestMemSys } {
+priv fn put_jit_slot(h: RunnerHandle, move slot: RunnerJitSlot) needs { port_guest_mem.GuestMemSys } {
     let tid = current_jit_tid()
-    let box_eng = std.sync.Shared.new_mutex(Option<x86_exec.ExecEngine>.Some(move eng))
+    let box_slot = std.sync.Shared.new_mutex(Option<RunnerJitSlot>.Some(move slot))
     std.sync.Shared.with_mutex(h.jit_engines) { mut tbl =>
-        let got = std.sync.Shared.with_mutex(box_eng) { mut b => std.mem.take(mut b) }
-        if got is .Some(e) {
-            tbl.insert(tid, move e)
+        let got = std.sync.Shared.with_mutex(box_slot) { mut b => std.mem.take(mut b) }
+        if got is .Some(s) {
+            tbl.insert(tid, move s)
         }
     }
-    std.sync.Shared.release_mutex(move box_eng)
+    std.sync.Shared.release_mutex(move box_slot)
+}
+
+priv fn put_jit_engine(h: RunnerHandle, move eng: x86_exec.ExecEngine) needs { port_guest_mem.GuestMemSys } {
+    put_jit_slot(h, RunnerJitSlot {
+        eng: move eng
+        leaf_k32: Map.new()
+        d3d12_thunks: Set.new()
+        leaf_synced: 0u64
+        d3d12_synced: 0u64
+    })
 }
 
 priv fn make_runner_jit_engine(
@@ -3114,8 +3213,8 @@ priv fn destroy_jit_engine(
     let tid = current_jit_tid()
     let eng_opt = std.sync.Shared.with_mutex(h.jit_engines) { mut tbl => tbl.remove(tid) }
     std.sync.Shared.with_mutex(h.meta) { mut m => let _ = m.jit_synced_hooks.remove(tid) }
-    if eng_opt is .Some(eng) {
-        let _ = (try eng.destroy_jit()).is_ok()
+    if eng_opt is .Some(slot) {
+        let _ = (try slot.eng.destroy_jit()).is_ok()
     }
 }
 
@@ -3197,6 +3296,79 @@ priv fn runner_cpuid_features() -> x86_cpu.HostFeatures {
     x86_cpu.HostFeatures.from_bits(x86_cpu.HostFeatures.CRC32)
 }
 
+/// Execute the hottest lock-free, callback-free `kernel32.dll` leaf exports
+/// directly inside `run_guest_call_jit` without dropping `ExecEngine`, copying
+/// `x87`/`avx512` state, calling `Clock.now()`, or taking `h.meta`. Returns
+/// `.None` for contended locks or any other export so the full path runs.
+priv fn try_fast_leaf_k32(
+    id: u32,
+    rcx: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if id == win32_kernel32.EXP_RELEASE_SRW_EXCL {
+        win32_kernel32.release_srw_lock_exclusive(rcx)
+        return .Some(0u64)
+    }
+    if id == win32_kernel32.EXP_ACQUIRE_SRW_EXCL {
+        return if win32_kernel32.try_acquire_srw_lock_exclusive(rcx) != 0u32 { .Some(0u64) } else { .None }
+    }
+    if id == win32_kernel32.EXP_QUERY_PERF_COUNTER {
+        return .Some(win32_kernel32.query_performance_counter(rcx).to_u64())
+    }
+    if id == win32_kernel32.EXP_GET_CURRENT_THREAD_ID {
+        return .Some(win32_kernel32.get_current_thread_id().to_u64())
+    }
+    if id == win32_kernel32.EXP_LEAVE_CRITSEC {
+        win32_kernel32.leave_critical_section(rcx)
+        return .Some(0u64)
+    }
+    if id == win32_kernel32.EXP_ENTER_CRITSEC {
+        return if win32_kernel32.try_enter_critical_section(rcx) != 0u32 { .Some(0u64) } else { .None }
+    }
+    if id == win32_kernel32.EXP_TRY_ACQUIRE_SRW_EXCL {
+        return .Some(win32_kernel32.try_acquire_srw_lock_exclusive(rcx).to_u64())
+    }
+    if id == win32_kernel32.EXP_TRY_ENTER_CRITSEC {
+        return .Some(win32_kernel32.try_enter_critical_section(rcx).to_u64())
+    }
+    if id == win32_kernel32.EXP_RELEASE_SRW_SHARED {
+        win32_kernel32.release_srw_lock_shared(rcx)
+        return .Some(0u64)
+    }
+    if id == win32_kernel32.EXP_ACQUIRE_SRW_SHARED {
+        return if win32_kernel32.try_acquire_srw_lock_shared(rcx) != 0u32 { .Some(0u64) } else { .None }
+    }
+    if id == win32_kernel32.EXP_TRY_ACQUIRE_SRW_SHARED {
+        return .Some(win32_kernel32.try_acquire_srw_lock_shared(rcx).to_u64())
+    }
+    if id == win32_kernel32.EXP_GET_TICK_COUNT {
+        return .Some(win32_kernel32.get_tick_count().to_u64())
+    }
+    if id == win32_kernel32.EXP_GET_TICK_COUNT64 {
+        return .Some(win32_kernel32.get_tick_count64())
+    }
+    if id == win32_kernel32.EXP_SWITCH_TO_THREAD {
+        return .Some(win32_kernel32.switch_to_thread().to_u64())
+    }
+    .None
+}
+
+priv fn is_fast_leaf_k32_id(id: u32) -> bool {
+    id == win32_kernel32.EXP_RELEASE_SRW_EXCL
+        || id == win32_kernel32.EXP_ACQUIRE_SRW_EXCL
+        || id == win32_kernel32.EXP_QUERY_PERF_COUNTER
+        || id == win32_kernel32.EXP_GET_CURRENT_THREAD_ID
+        || id == win32_kernel32.EXP_LEAVE_CRITSEC
+        || id == win32_kernel32.EXP_ENTER_CRITSEC
+        || id == win32_kernel32.EXP_TRY_ACQUIRE_SRW_EXCL
+        || id == win32_kernel32.EXP_TRY_ENTER_CRITSEC
+        || id == win32_kernel32.EXP_RELEASE_SRW_SHARED
+        || id == win32_kernel32.EXP_ACQUIRE_SRW_SHARED
+        || id == win32_kernel32.EXP_TRY_ACQUIRE_SRW_SHARED
+        || id == win32_kernel32.EXP_GET_TICK_COUNT
+        || id == win32_kernel32.EXP_GET_TICK_COUNT64
+        || id == win32_kernel32.EXP_SWITCH_TO_THREAD
+}
+
 priv fn run_guest_call_jit(
     h: RunnerHandle,
     mut cpu: x86_cpu.Cpu,
@@ -3224,22 +3396,31 @@ priv fn run_guest_call_jit(
     let entered = false
     let init_args_opt: Option<x86_exec.GuestArgs> = .Some(move args)
     let avx_addr = x87_addr + (BP_OFF_AVX512 - BP_OFF_X87)
-    let held_eng: Option<x86_exec.ExecEngine> = .None
+    let verbose_mode = meta_is_verbose(h)
+    let pending_steps: u64 = 0u64
+    let pending_calls: u64 = 0u64
+    let held_slot: Option<RunnerJitSlot> = .None
     defer {
-        if std.mem.take(mut held_eng) is .Some(e) {
+        if pending_steps > 0u64 || pending_calls > 0u64 {
+            std.sync.Shared.with_mutex(h.meta) { mut m =>
+                if pending_steps > 0u64 { m.limits.record_steps(pending_steps) }
+                m.host_calls += pending_calls
+            }
+        }
+        if std.mem.take(mut held_slot) is .Some(s) {
             if cpu.jx.x87_state == x87_addr {
                 if (try x86_interp.read_x87_raw(x87_addr)) is .Ok(st) {
-                    e.set_x87_state(move st)
+                    s.eng.set_x87_state(move st)
                 }
                 cpu.jx.x87_state = 0u64
             }
             if cpu.jx.avx512_state == avx_addr {
                 if (try x86_avx512.read_avx512_raw(avx_addr)) is .Ok(ast) {
-                    e.set_avx512_state(move ast)
+                    s.eng.set_avx512_state(move ast)
                 }
                 cpu.jx.avx512_state = 0u64
             }
-            put_jit_engine(h, move e)
+            put_jit_slot(h, move s)
         }
     }
 
@@ -3298,19 +3479,51 @@ priv fn run_guest_call_jit(
             }
         }
 
-        let eng = match std.mem.take(mut held_eng) {
-            .Some(e) => move e
+        let jslot = match std.mem.take(mut held_slot) {
+            .Some(s) => move s
             .None => {
-                let .Some(e) = take_jit_engine(h) else {
+                let .Some(s) = take_jit_engine(h) else {
                     emit_stderr_line("error: JIT ExecEngine unavailable")
                     return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "jit engine unavailable" })
                 }
-                move e
+                move s
             }
         }
         for va in hook_delta {
-            if !eng.hooks.is_host_target(va) {
-                let _ = (try eng.hooks.register(va, "thunk", "dispatch", x86_exec.HOOK_FLAG_NONE)).is_ok()
+            if !jslot.eng.hooks.is_host_target(va) {
+                let _ = (try jslot.eng.hooks.register(va, "thunk", "dispatch", x86_exec.HOOK_FLAG_NONE)).is_ok()
+            }
+        }
+        if !verbose_mode {
+            let (need_leaf, need_d3d) = (jslot.leaf_synced, jslot.d3d12_synced)
+            let (leaf_delta, d3d_delta) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+                let ld: Vec<(u64, u32)> = if need_leaf < m.leaf_k32_thunks.len() {
+                    let out: Vec<(u64, u32)> = Vec.with_capacity(m.leaf_k32_thunks.len() - need_leaf)
+                    let i = need_leaf
+                    while i < m.leaf_k32_thunks.len() {
+                        out.push(m.leaf_k32_thunks[i])
+                        i += 1u64
+                    }
+                    out
+                } else { [] }
+                let dd: Vec<u64> = if need_d3d < m.d3d12_thunks.len() {
+                    let out: Vec<u64> = Vec.with_capacity(m.d3d12_thunks.len() - need_d3d)
+                    let i = need_d3d
+                    while i < m.d3d12_thunks.len() {
+                        out.push(m.d3d12_thunks[i])
+                        i += 1u64
+                    }
+                    out
+                } else { [] }
+                (ld, dd)
+            }
+            for pair in leaf_delta {
+                jslot.leaf_k32.insert(pair.0, pair.1)
+                jslot.leaf_synced += 1u64
+            }
+            for va in d3d_delta {
+                let _ = jslot.d3d12_thunks.insert(va)
+                jslot.d3d12_synced += 1u64
             }
         }
 
@@ -3318,11 +3531,11 @@ priv fn run_guest_call_jit(
             entered = true
             let ga = std.mem.take(mut init_args_opt) ?? x86_exec.GuestArgs.empty()
             let hc_opt: Option<x86_exec.HostCall> = .None
-            let exec_res = try eng.call_guest_jit(mut cpu, entry_rip, ga, burst_cap) { call, mut _c =>
+            let exec_res = try jslot.eng.call_guest_jit(mut cpu, entry_rip, ga, burst_cap) { call, mut _c =>
                 hc_opt = .Some(call)
                 .Exit { code: JIT_HOST_CALL_STOP_CODE }
             }
-            held_eng = .Some(move eng)
+            held_slot = .Some(move jslot)
 
             match exec_res {
                 .Err(e) => {
@@ -3341,8 +3554,8 @@ priv fn run_guest_call_jit(
                 .Ok(.Exited { code, steps }) => {
                     std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(steps) }
                     if code == JIT_HOST_CALL_STOP_CODE && hc_opt is .Some(hc) {
-                        if std.mem.take(mut held_eng) is .Some(e) {
-                            put_jit_engine(h, move e)
+                        if std.mem.take(mut held_slot) is .Some(s) {
+                            put_jit_slot(h, move s)
                         }
                         if handle_host_call_result(h, hc.target_va, hc.return_rip, hc.call_rip, cpu_addr, sentinel, orig_rsp, mut cpu) is .Some(done) {
                             return done
@@ -3402,13 +3615,13 @@ priv fn run_guest_call_jit(
         ictx.tso = true
         ictx.features = runner_cpuid_features()
         if cpu.jx.x87_state == 0u64 {
-            let x87_copy = eng.x87_state()
+            let x87_copy = jslot.eng.x87_state()
             if (try x86_interp.write_x87_raw(x87_addr, x87_copy)).is_ok() {
                 cpu.jx.x87_state = x87_addr
             }
         }
         if cpu.jx.avx512_state == 0u64 {
-            let avx_copy = eng.avx512_state()
+            let avx_copy = jslot.eng.avx512_state()
             if (try x86_avx512.write_avx512_raw(avx_addr, avx_copy)).is_ok() {
                 cpu.jx.avx512_state = avx_addr
             }
@@ -3418,11 +3631,77 @@ priv fn run_guest_call_jit(
             ictx,
             burst_cap,
             cpu_addr,
-            mut eng.cache,
-            mut eng.jit,
-            eng.hooks,
+            mut jslot.eng.cache,
+            mut jslot.eng.jit,
+            jslot.eng.hooks,
         )
-        held_eng = .Some(move eng)
+        // Fast-path uncontended, lock-free kernel32 leaf calls (both direct band
+        // VAs and mapped IAT thunk VAs) without leaving the burst or touching
+        // `h.meta` / `h.jit_engines` / `x87` / `avx512`.
+        if !verbose_mode {
+            let rem = burst_cap
+            loop {
+                match burst {
+                    .Stopped { stop: .HostCall { target_va, return_rip }, stats, .. } => {
+                        let kid_opt: Option<u32> = match jslot.leaf_k32.lookup(target_va) {
+                            .Some(k) => .Some(k)
+                            .None => if band_slot(target_va, BAND_KERNEL32_BASE, win32_kernel32.KERNEL32_EXPORT_COUNT.to_u64()) is .Some(kid) {
+                                let k32 = kid.to_u32()
+                                if is_fast_leaf_k32_id(k32) { .Some(k32) } else { .None }
+                            } else { .None }
+                        }
+                        let leaf_res: Option<u64> = if kid_opt is .Some(kid32) {
+                            try_fast_leaf_k32(kid32, cpu.gpr[x86_cpu.GPR_RCX])
+                        } else {
+                            .None
+                        }
+                        if leaf_res is .Some(rax) {
+                            pending_steps += stats.steps
+                            pending_calls += 1u64
+                            cpu.write_gpr(.RAX, rax)
+                            cpu.rip = return_rip
+                            if return_rip == sentinel {
+                                held_slot = .Some(move jslot)
+                                cpu.write_gpr(.RSP, orig_rsp)
+                                return .Returned { rax }
+                            }
+                            if pending_calls >= 4096u64 || stats.steps >= rem {
+                                std.sync.Shared.with_mutex(h.meta) { mut m =>
+                                    m.limits.record_steps(pending_steps)
+                                    m.host_calls += pending_calls
+                                }
+                                pending_steps = 0u64
+                                pending_calls = 0u64
+                                burst = .Stopped { stop: .StepLimit, call_rip: 0u64, stats: x86_exec.JitBurstStats.zero() }
+                                break
+                            }
+                            rem -= stats.steps
+                            burst = x86_exec.JitRunner.run_burst(
+                                mut cpu,
+                                ictx,
+                                rem,
+                                cpu_addr,
+                                mut jslot.eng.cache,
+                                mut jslot.eng.jit,
+                                jslot.eng.hooks,
+                            )
+                            continue
+                        }
+                        break
+                    }
+                    _ => break
+                }
+            }
+            if pending_steps > 0u64 || pending_calls > 0u64 {
+                std.sync.Shared.with_mutex(h.meta) { mut m =>
+                    if pending_steps > 0u64 { m.limits.record_steps(pending_steps) }
+                    m.host_calls += pending_calls
+                }
+                pending_steps = 0u64
+                pending_calls = 0u64
+            }
+        }
+        held_slot = .Some(move jslot)
 
         match burst {
             .NullRip { stats } => {
@@ -3461,20 +3740,29 @@ priv fn run_guest_call_jit(
                         return .Returned { rax: cpu.gpr[x86_cpu.GPR_RAX] }
                     }
                     .HostCall { target_va, return_rip } => {
-                        if std.mem.take(mut held_eng) is .Some(e) {
-                            if cpu.jx.x87_state == x87_addr {
-                                if (try x86_interp.read_x87_raw(x87_addr)) is .Ok(st) {
-                                    e.set_x87_state(move st)
-                                }
-                                cpu.jx.x87_state = 0u64
+                        // `win32-d3d12-com` never invokes nested guest callbacks, so keep
+                        // `held_slot` and `x87`/`avx512` attached across D3D12 COM calls.
+                        let is_d3d = win32_d3d12_com.is_d3d12_va(target_va)
+                            || match held_slot {
+                                .Some(s) => s.d3d12_thunks.contains(target_va)
+                                .None => false
                             }
-                            if cpu.jx.avx512_state == avx_addr {
-                                if (try x86_avx512.read_avx512_raw(avx_addr)) is .Ok(ast) {
-                                    e.set_avx512_state(move ast)
+                        if !is_d3d {
+                            if std.mem.take(mut held_slot) is .Some(s) {
+                                if cpu.jx.x87_state == x87_addr {
+                                    if (try x86_interp.read_x87_raw(x87_addr)) is .Ok(st) {
+                                        s.eng.set_x87_state(move st)
+                                    }
+                                    cpu.jx.x87_state = 0u64
                                 }
-                                cpu.jx.avx512_state = 0u64
+                                if cpu.jx.avx512_state == avx_addr {
+                                    if (try x86_avx512.read_avx512_raw(avx_addr)) is .Ok(ast) {
+                                        s.eng.set_avx512_state(move ast)
+                                    }
+                                    cpu.jx.avx512_state = 0u64
+                                }
+                                put_jit_slot(h, move s)
                             }
-                            put_jit_engine(h, move e)
                         }
                         if handle_host_call_result(h, target_va, return_rip, call_rip, cpu_addr, sentinel, orig_rsp, mut cpu) is .Some(done) {
                             return done
@@ -3837,6 +4125,8 @@ priv fn make_empty_meta(
         jit_enabled
         windowed
         live_audio: false
+        trace_gpu: false
+        v8_jitless: false
         win_pump_active: false
         jit_synced_hooks: Map.new()
         limits
@@ -3847,6 +4137,8 @@ priv fn make_empty_meta(
         synced_fn_tables: 0u64
         init_cursor: 0u64
         thunk_map: Map.new()
+        leaf_k32_thunks: []
+        d3d12_thunks: []
         trap_map: Map.new()
         unresolved_labels: []
         hook_vas: []
@@ -3879,6 +4171,12 @@ priv fn make_empty_meta(
         win_cmd_results: Map.new()
         next_win_cmd_id: 1u64
         wsa_events: Map.new()
+        gpu_err_logged: Set.new()
+        gpu_exec_lists: 0u64
+        gpu_pso_ok: 0u64
+        gpu_pso_err: 0u64
+        gpu_presents: 0u64
+        call_counts: Map.new()
     }
 }
 
@@ -3912,7 +4210,7 @@ priv fn run_main_guest_body(
                         put_jit_engine(handle, move eng)
                         defer destroy_jit_engine(handle)
                         let run_res = execute_mapped_guest(handle, teb_va, stack_base, entry_va)
-                        if verbose {
+                        if verbose || meta_trace_gpu(handle) {
                             let jt = jit_obs.totals()
                             let jc = jit_obs.cache_stats()
                             let je = jit_obs.ext_stats()
@@ -4337,6 +4635,11 @@ pub fn run_config(
         limits,
     )
     meta.live_audio = live_audio
+    meta.trace_gpu = env.trace_gpu ?? false
+    meta.v8_jitless = env.v8_jitless ?? match target_opt {
+        .Some(t) => t.manifest.v8_jitless ?? false
+        .None => false
+    }
     let spawn_ch: std.sync.Channel<SpawnMsg> = std.sync.Channel.new(0u64)
     let spawn_tx = spawn_ch.sink()
     let handle = RunnerHandle {
@@ -4356,6 +4659,7 @@ pub fn run_config(
         spawn_tx: move spawn_tx
     }
     defer {
+        emit_gpu_and_call_summary(handle)
         destroy_runner_state(handle)
         handle.close()
     }

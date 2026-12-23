@@ -599,6 +599,100 @@ priv fn close_ext_states(move e: ExtStates) {
     std.sync.Shared.release_mutex(move shell_misc)
 }
 
+priv fn d3d12_va_label(va: u64) -> str {
+    let idx = (va - win32_d3d12_com.DISPATCH_BASE) / win32_d3d12_com.DISPATCH_STRIDE
+    if idx < win32_d3d12_com.METHOD_DEVICE_BASE { return "D3D12.Export#$idx" }
+    if idx < win32_d3d12_com.METHOD_QUEUE_BASE { return "Device#${idx - win32_d3d12_com.METHOD_DEVICE_BASE}" }
+    if idx < win32_d3d12_com.METHOD_ALLOCATOR_BASE { return "Queue#${idx - win32_d3d12_com.METHOD_QUEUE_BASE}" }
+    if idx < win32_d3d12_com.METHOD_CMDLIST_BASE { return "Allocator#${idx - win32_d3d12_com.METHOD_ALLOCATOR_BASE}" }
+    if idx < win32_d3d12_com.METHOD_RESOURCE_BASE { return "CmdList#${idx - win32_d3d12_com.METHOD_CMDLIST_BASE}" }
+    if idx < win32_d3d12_com.METHOD_HEAP_BASE { return "Resource#${idx - win32_d3d12_com.METHOD_RESOURCE_BASE}" }
+    if idx < win32_d3d12_com.METHOD_DESC_HEAP_BASE { return "Heap#${idx - win32_d3d12_com.METHOD_HEAP_BASE}" }
+    if idx < win32_d3d12_com.METHOD_FENCE_BASE { return "DescHeap#${idx - win32_d3d12_com.METHOD_DESC_HEAP_BASE}" }
+    if idx < win32_d3d12_com.METHOD_PSO_BASE { return "Fence#${idx - win32_d3d12_com.METHOD_FENCE_BASE}" }
+    if idx < win32_d3d12_com.METHOD_ROOT_SIG_BASE { return "Pso#${idx - win32_d3d12_com.METHOD_PSO_BASE}" }
+    if idx < win32_d3d12_com.METHOD_BLOB_BASE { return "RootSig#${idx - win32_d3d12_com.METHOD_ROOT_SIG_BASE}" }
+    if idx < win32_d3d12_com.METHOD_ROOT_SIG_DESER_BASE { return "Blob#${idx - win32_d3d12_com.METHOD_BLOB_BASE}" }
+    if idx < win32_d3d12_com.METHOD_VERSIONED_ROOT_SIG_DESER_BASE { return "RsDeser#${idx - win32_d3d12_com.METHOD_ROOT_SIG_DESER_BASE}" }
+    if idx < win32_d3d12_com.METHOD_QUERY_HEAP_BASE { return "VRsDeser#${idx - win32_d3d12_com.METHOD_VERSIONED_ROOT_SIG_DESER_BASE}" }
+    if idx < win32_d3d12_com.METHOD_COMMAND_SIG_BASE { return "QueryHeap#${idx - win32_d3d12_com.METHOD_QUERY_HEAP_BASE}" }
+    "CmdSig#${idx - win32_d3d12_com.METHOD_COMMAND_SIG_BASE}"
+}
+
+priv fn log_gpu_err_once(h: RunnerHandle, label: str, hr: u64, call_rip: u64, detail: str) needs { OutputSink } {
+    let hr_hex = win32_abi_core.format_hex_u64(hr)
+    let key = "$label:$hr_hex"
+    let first = std.sync.Shared.with_mutex(h.meta) { mut m => m.gpu_err_logged.insert(key) }
+    if first {
+        let sym = symbolize_addr(h, call_rip)
+        if detail.is_empty() {
+            emit_stderr_line("[gpu-err] $label -> $hr_hex @ $sym")
+        } else {
+            emit_stderr_line("[gpu-err] $label -> $hr_hex @ $sym ($detail)")
+        }
+    }
+}
+
+priv fn emit_gpu_and_call_summary(h: RunnerHandle) needs { OutputSink } {
+    let (show, trace, execs, pso_ok, pso_err, pres_calls, counts) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        let pairs: Vec<(u64, u64)> = []
+        if m.trace_gpu {
+            for k in m.call_counts.keys_view() {
+                if m.call_counts.lookup(k) is .Some(c) {
+                    pairs.push((c, k))
+                }
+            }
+        }
+        (m.verbose || m.trace_gpu, m.trace_gpu, m.gpu_exec_lists, m.gpu_pso_ok, m.gpu_pso_err, m.gpu_presents, pairs)
+    }
+    if !show { return }
+    let dxgi_pres: u32 = std.sync.Shared.with_mutex(h.ext.dxgi) { mut slot =>
+        match slot {
+            .Ready(st) => st.global_presents
+            _ => 0u32
+        }
+    }
+    let audio_init: bool = std.sync.Shared.with_mutex(h.ext.audio) { mut slot => slot is .Ready(_) }
+    let d3d_line: str = std.sync.Shared.with_mutex(h.ext.d3d12) { mut slot =>
+        match slot {
+            .Ready(st) => match st.backend {
+                .Some(be) => {
+                    let ds = be.dev.stats()
+                    let cs = be.cmd.stats()
+                    let ps = be.psos.stats()
+                    "res=${ds.resources} heaps=${ds.heaps} desc_heaps=${ds.desc_heaps} fences=${ds.fences} sc=${ds.swapchains} q=${cs.queues} alloc=${cs.allocators} cl=${cs.cmdlists} rs=${ps.root_sig_count}(+${ps.root_sig_hits}) gfx_pso=${ps.graphics_pso_count}(+${ps.graphics_pso_hits}) cs_pso=${ps.compute_pso_count}(+${ps.compute_pso_hits})"
+                }
+                .None => "no-backend"
+            }
+            _ => "uninit"
+        }
+    }
+    emit_stderr_line("[gpu-summary] dxgi_presents=$dxgi_pres present_calls=$pres_calls exec_lists=$execs pso_ok=$pso_ok pso_err=$pso_err audio_init=$audio_init $d3d_line")
+    if trace && !counts.is_empty() {
+        let top = std.num.min(counts.len(), 20u64)
+        for i in 0u64..top {
+            let best = i
+            let j = i + 1u64
+            while j < counts.len() {
+                if counts[j].0 > counts[best].0 { best = j }
+                j += 1u64
+            }
+            if best != i {
+                let tmp = counts[i]
+                counts[i] = counts[best]
+                counts[best] = tmp
+            }
+            let va = counts[i].1
+            let lbl = match resolve_dispatch_va(va) {
+                .Some(.D3d12(dva)) => "d3d12.${d3d12_va_label(dva)}"
+                .Some(t) => dispatch_target_label(t)
+                .None => win32_abi_core.format_hex_u64(va)
+            }
+            emit_stderr_line("[top-call] ${counts[i].0} $lbl")
+        }
+    }
+}
+
 priv fn destroy_ext_states(
     e: ExtStates,
 ) needs {
@@ -1706,6 +1800,20 @@ priv fn dispatch_ext_target(
                 release_lazy_uninit(h.ext.d3d12)
             }
             put_lazy(h.ext.dxgi, move dxgi_st)
+            if meta_trace_gpu(h) {
+                if va == sc_present_va || va == sc_present1_va {
+                    let n = std.sync.Shared.with_mutex(h.meta) { mut m =>
+                        m.gpu_presents += 1u64
+                        m.gpu_presents
+                    }
+                    if n <= 5u64 || (n % 60u64) == 0u64 {
+                        emit_stderr_line("[gpu] DXGI Present #$n hr=${win32_abi_core.format_hex_u64(res ?? 0u64)}")
+                    }
+                } else if res is .Some(v) && v >= 0x8000_0000u64 && v <= 0xFFFF_FFFFu64 {
+                    let off = (va - win32_dxgi.DISPATCH_BASE) / win32_dxgi.DISPATCH_STRIDE
+                    log_gpu_err_once(h, "dxgi#$off", v, cpu.rip, "rdx=${win32_abi_core.format_hex_u64(rdx)} r8=${win32_abi_core.format_hex_u64(r8)}")
+                }
+            }
             finish_opt_u64(h, target, res)
         }
         .D3d12(va) => {
@@ -1723,6 +1831,24 @@ priv fn dispatch_ext_target(
             put_lazy(h.ext.d3d12, move st)
             if va == win32_d3d12_com.com_slot_va(.Fence, 10u64) {
                 wake_fence_watcher(h)
+            }
+            if meta_trace_gpu(h) {
+                let is_exec = va == win32_d3d12_com.com_slot_va(.Queue, 10u64)
+                let is_pso = va == win32_d3d12_com.com_slot_va(.Device, 10u64)
+                    || va == win32_d3d12_com.com_slot_va(.Device, 11u64)
+                    || va == win32_d3d12_com.com_slot_va(.Device, 47u64)
+                if is_exec {
+                    std.sync.Shared.with_mutex(h.meta) { mut m => m.gpu_exec_lists += 1u64 }
+                }
+                if is_pso {
+                    let ok = res is .Some(0u64)
+                    std.sync.Shared.with_mutex(h.meta) { mut m =>
+                        if ok { m.gpu_pso_ok += 1u64 } else { m.gpu_pso_err += 1u64 }
+                    }
+                }
+                if res is .Some(v) && v >= 0x8000_0000u64 && v <= 0xFFFF_FFFFu64 {
+                    log_gpu_err_once(h, d3d12_va_label(va), v, cpu.rip, "rdx=${win32_abi_core.format_hex_u64(rdx)} r8=${win32_abi_core.format_hex_u64(r8)} r9=${win32_abi_core.format_hex_u64(r9)}")
+                }
             }
             finish_opt_u64(h, target, res)
         }
