@@ -264,6 +264,7 @@ pub fn emu_callout_enter(
     arg: u64,
 ) -> CalloutOutcome needs { port_guest_mem.GuestMemSys, CallCtxState } fails { EhError } {
     require_aligned(rec_addr, ANCHOR_ALIGN)?
+    let _ = add_u64(rec_addr, EMU_ENTRY_SIZE)?
     if f.is_null() || host_fn == 0 {
         fail .InvalidArgument
     }
@@ -280,9 +281,19 @@ pub fn emu_callout_enter(
     }
     emu_entry_set_callout_fn(rec_addr, host_fn)?
     let snap = Snapshot.take_with(cpu_addr, emu_sp)
-    snap.write_raw(rec_addr + EMU_ENTRY_OFF_SNAP)?
+    if (try snap.write_raw(rec_addr + EMU_ENTRY_OFF_SNAP)) is .Err(e) {
+        port_guest_mem.GuestMemSys.wr_u64(rec_addr + EMU_ENTRY_OFF_CALLOUT_FN, 0)
+        fail e
+    }
     let anchor_addr = rec_addr + EMU_ENTRY_OFF_ANCHOR
-    let landed = anchor_enter_chained(anchor_addr, f, arg)?
+    let anchor_res = try anchor_enter_chained(anchor_addr, f, arg)
+    let landed = match anchor_res {
+        .Ok(v) => v
+        .Err(e) => {
+            port_guest_mem.GuestMemSys.wr_u64(rec_addr + EMU_ENTRY_OFF_CALLOUT_FN, 0)
+            fail e
+        }
+    }
     emu_entry_set_callout_fn(rec_addr, 0)?
     if landed == 0 {
         return .Returned

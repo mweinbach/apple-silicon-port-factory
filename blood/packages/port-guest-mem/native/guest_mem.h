@@ -204,6 +204,13 @@ void aspf_asm_call_fenced(uint64_t host_fn, aspf_call_frame_t *frame);
 // Fast leaf call (no callee-saved fence). Copies stack_args iff with_stack != 0.
 void aspf_asm_call_plain(uint64_t host_fn, aspf_call_frame_t *frame, int32_t with_stack);
 
+// Fast leaf call with a zero-initialized 16-byte (2 x u64) stack scratch buffer
+// passed in `frame->gpr[out_gpr]` (when `out_gpr < 8`), copied back to `out0`/`out1`
+// only after `host_fn` returns (so caller-owned state stays untouched on decline/jump).
+void aspf_asm_call_plain_out2(
+    uint64_t host_fn, aspf_call_frame_t *frame, uint32_t out_gpr, uint64_t *out0, uint64_t *out1
+);
+
 // Inbound trampoline target jumped to by JIT/signal dispatch with target VA in x16.
 typedef void (*aspf_bridge_dispatch_fn)(uint64_t raw_pc, aspf_call_frame_t *frame, uint64_t caller_sp);
 void     aspf_asm_set_bridge_dispatch(aspf_bridge_dispatch_fn fn);

@@ -94,7 +94,9 @@ Package {
 
 ### Consumer of an FFI package (app or library)
 
-Even for a **local workspace member**, any package that calls into an FFI member must set `allow_ffi: true` on its `Dep` (it does **not** need its own `ffi:` field to `provide` the dependency's `extern service` or build an executable):
+Even for a **local workspace member**, any package that calls into an FFI member must set `allow_ffi: true` on its `Dep` (it does **not** need its own `ffi:` field to `provide` the dependency's `extern service` or build an executable — **while it remains a workspace root**).
+
+- **Non-root FFI-consuming workspace members:** once **any** other workspace member lists `P` in `deps`, Blood `0.0.19` stops treating `P` as a root; if `P`'s tests `provide` a dependency's `extern service` (e.g. `port_guest_mem.GuestMemSys`), `P` must also declare `ffi: Ffi { symbols: [] }` (keeps `caps: []`, zero C symbols, zero `libs`/`frameworks`, `--emit staticlib`-safe; `test_caps: [.Ffi]` is invalid) **and** be reachable from a workspace root via `Dep { ..., allow_ffi: true }` edges (set `allow_ffi: true` on every dependent's `Dep` to `P`).
 
 ```blood
 Package {

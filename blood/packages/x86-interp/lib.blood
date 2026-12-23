@@ -169,7 +169,10 @@ pub fn step_with(
         return .Unimplemented { rip: cur_ip, mnemonic: mn }
     }
     let next_ip = insn.next_ip()
-    cpu.rip = next_ip
+    // Keep `cpu.rip` pointing at the faulting instruction if a `MemError` or a host
+    // `SIGSEGV` caught via `anchor_jump` aborts execution before completion.
+    // RIP-relative addressing always uses `next_ip = insn.ip + insn.len`.
+    cpu.rip = cur_ip
 
     match mn {
         .Int3 => {
@@ -235,6 +238,7 @@ pub fn step_with(
             let target = branch_target(cpu, insn, 0, next_ip, ctx)?
             return handle_tail_target(mut cpu, target, ctx, is_host_target)?
         }
+        cpu.rip = next_ip
         return .Step
     }
 
@@ -242,9 +246,11 @@ pub fn step_with(
         return stop
     }
     if exec_string(mut cpu, insn, ctx)? {
+        cpu.rip = next_ip
         return .Step
     }
     if exec_sse(mut cpu, insn, next_ip, ctx)? {
+        cpu.rip = next_ip
         return .Step
     }
 

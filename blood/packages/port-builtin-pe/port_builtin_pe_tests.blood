@@ -59,6 +59,12 @@ test "empty export list synthesizes valid mapped PE32+ image" {
     assert pe.sections.len() == 2
     assert pe.sections[0].name == ".rdata"
     assert pe.sections[1].name == ".text"
+    // When n_code == 0, OptionalHeader.SizeOfCode matches `.text` VirtualSize == SizeOfRawData == 0.
+    let oh_off = 0x80u64 + 4 + 20
+    assert port_bytes.read_u32_le(img.bytes, oh_off + 4)? == 0u32
+    let text_sh = oh_off + 0xF0 + 40
+    assert port_bytes.read_u32_le(img.bytes, text_sh + 8)? == 0u32
+    assert port_bytes.read_u32_le(img.bytes, text_sh + 16)? == 0u32
     assert_names_strictly_sorted(pe, 0u32)?
 
     let table = pe.exports()?
@@ -426,33 +432,63 @@ test "builder rejects invalid ordinals embedded nuls and address overflow" {
         ]),
         .DuplicateOrdinal { ordinal: 7u16 },
     )
-    // Duplicate name is ignored before ordinal checks.
+    // Duplicate-named exports validate their explicit ordinals before being skipped,
+    // without claiming unused slots in `seen_ords`.
+    assert_err(
+        try build("ok.dll", 0, [
+            ImageExport.code_with_ordinals(.Some("A"), [7u16], 1),
+            ImageExport.code_with_ordinals(.Some("A"), [7u16], 2),
+        ]),
+        .DuplicateOrdinal { ordinal: 7u16 },
+    )
+    assert_err(
+        try build("ok.dll", 0, [
+            ImageExport.code_with_ordinals(.Some("A"), [7u16], 1),
+            ImageExport.code_with_ordinals(.Some("A"), [0u16], 2),
+        ]),
+        .InvalidOrdinal { ordinal: 0u16 },
+    )
+    assert_err(
+        try build("ok.dll", 0, [
+            ImageExport.code_with_ordinals(.Some("A"), [7u16], 1),
+            ImageExport.code_with_ordinals(.Some("A"), [8u16, 8u16], 2),
+        ]),
+        .DuplicateOrdinal { ordinal: 8u16 },
+    )
     let dup_ok = build("ok.dll", 0, [
         ImageExport.code_with_ordinals(.Some("A"), [7u16], 1),
-        ImageExport.code_with_ordinals(.Some("A"), [7u16], 2),
+        ImageExport.code_with_ordinals(.Some("A"), [8u16], 2),
+        ImageExport.code_with_ordinals(.Some("B"), [8u16], 3),
     ])?
-    assert dup_ok.by_ordinal.len() == 1
+    assert dup_ok.by_ordinal.len() == 2
 
-    // AddressOfNameOrdinals is 16-bit: spanning > 65536 EAT slots must fail honestly.
+    // Windows export ordinals are bounded by 16-bit MAKEINTRESOURCEA (<= 65535).
     assert_err(
         try build("wide.dll", 0, [
             ImageExport.code_with_ordinals(.Some("Low"), [1u16], 1),
             ImageExport.code_with_ordinals(.Some("High"), [65535u16], 2),
             ImageExport.code("Extra1", 3),
-            ImageExport.code("Extra2", 4),
         ]),
         .OrdinalRangeOverflow,
     )
-    // Exactly 65536 slots (indices 0..=65535) succeeds and round-trips!
-    let max_span = build("wide_ok.dll", 0, [
+    let max_fixed_ok = build("wide_fixed.dll", 0, [
         ImageExport.code_with_ordinals(.Some("Low"), [1u16], 1),
         ImageExport.code_with_ordinals(.Some("High"), [65535u16], 2),
+    ])?
+    let wft = pe_image.Pe.parse_mapped(max_fixed_ok.bytes)?.exports()?
+    assert wft.entries.len() == 2
+    let .Some(e_high) = wft.by_name("High") else { assert false; return }
+    assert e_high.ordinal == 65535u32
+
+    let max_span = build("wide_ok.dll", 0, [
+        ImageExport.code_with_ordinals(.Some("Low"), [1u16], 1),
+        ImageExport.code_with_ordinals(.Some("High"), [65534u16], 2),
         ImageExport.code("Extra1", 3),
     ])?
     let wt = pe_image.Pe.parse_mapped(max_span.bytes)?.exports()?
     assert wt.entries.len() == 3
     let .Some(e_extra) = wt.by_name("Extra1") else { assert false; return }
-    assert e_extra.ordinal == 65536u32
+    assert e_extra.ordinal == 65535u32
 
     // base + size overflow.
     assert_err(try build("ov.dll", std.u64.MAX - 0x100, []), .AddressOverflow)
@@ -833,6 +869,27 @@ test "thunk encoders ThunkTable FixedThunkPage and ThunkArena" {
         arena.release()?
         arena.release()?
         assert arena.chunk_count() == 0
+
+        // Mid-loop `vm_free` failure drains all pools (preventing double-free on retry),
+        // sweeps later pools, and reports the first error.
+        let ps = port_guest_mem.page_size()
+        let good_far = port_guest_mem.vm_alloc(0, ps, port_guest_mem.PROT_RW, false)?
+        let good_data = port_guest_mem.vm_alloc(0, ps, port_guest_mem.PROT_RW, false)?
+        let bad_arena = ThunkArena {
+            far: [
+                BumpChunk { base: good_far, len: ps, cur: good_far, end: good_far + ps }
+                BumpChunk { base: 1, len: ps, cur: 1, end: 1 + ps }
+            ]
+            near: []
+            near_data: [
+                BumpChunk { base: good_data, len: ps, cur: good_data, end: good_data + ps }
+            ]
+        }
+        assert (try bad_arena.release()).is_err()
+        assert bad_arena.chunk_count() == 0
+        assert bad_arena.mapped_bytes() == 0
+        // Retry is a clean no-op (no double-free of `good_far` or `good_data`).
+        bad_arena.release()?
         page.release()?
         page.release()?
     }

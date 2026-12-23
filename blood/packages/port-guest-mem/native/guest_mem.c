@@ -17,6 +17,10 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#if !defined(__aarch64__) && !defined(__arm__) && !defined(__x86_64__) && !defined(__i386__)
+#include <sched.h>
+#endif
+
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #include <dlfcn.h>
@@ -34,6 +38,8 @@ _Static_assert(_Alignof(_Atomic uint8_t) == 1, "_Atomic uint8_t align");
 _Static_assert(_Alignof(_Atomic uint16_t) == 2, "_Atomic uint16_t align");
 _Static_assert(_Alignof(_Atomic uint32_t) == 4, "_Atomic uint32_t align");
 _Static_assert(_Alignof(_Atomic uint64_t) == 8, "_Atomic uint64_t align");
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "lock-free 32-bit atomics required for signal safety");
+_Static_assert(ATOMIC_POINTER_LOCK_FREE == 2, "lock-free pointer atomics required for signal safety");
 _Static_assert(sizeof(aspf_call_frame_t) == 0xC0, "aspf_call_frame_t size");
 _Static_assert(_Alignof(aspf_call_frame_t) == 16, "aspf_call_frame_t align");
 _Static_assert(offsetof(aspf_call_frame_t, gpr) == 0x00, "call_frame.gpr offset");
@@ -813,6 +819,25 @@ void    aspf_asm_caspal128(uint64_t addr, uint64_t *lo, uint64_t *hi, uint64_t r
 }
 #endif
 
+void aspf_asm_call_plain_out2(
+    uint64_t host_fn, aspf_call_frame_t *frame, uint32_t out_gpr, uint64_t *out0, uint64_t *out1
+) {
+    if (frame == NULL) {
+        return;
+    }
+    uint64_t buf[2] = {0, 0};
+    if (out_gpr < 8u) {
+        frame->gpr[out_gpr] = (uint64_t)(uintptr_t)&buf[0];
+    }
+    aspf_asm_call_plain(host_fn, frame, 0);
+    if (out0 != NULL) {
+        *out0 = buf[0];
+    }
+    if (out1 != NULL) {
+        *out1 = buf[1];
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 7. Signal altstack & sigaction helpers
 // ---------------------------------------------------------------------------
@@ -839,14 +864,17 @@ static void aspf_altstack_dtor(void *ptr) {
     if (rec->base != NULL) {
         stack_t cur = {0};
         int cur_rc = sigaltstack(NULL, &cur);
-        if (cur_rc == 0 && (cur.ss_flags & SS_ONSTACK) != 0) {
+        if (cur_rc != 0 || ((cur.ss_flags & SS_ONSTACK) != 0 && cur.ss_sp == rec->base)) {
             free(rec);
             return;
         }
-        if (cur_rc == 0 && cur.ss_sp == rec->base && (cur.ss_flags & SS_DISABLE) == 0) {
+        if (cur.ss_sp == rec->base && (cur.ss_flags & SS_DISABLE) == 0) {
             stack_t dis = {0};
             dis.ss_flags = SS_DISABLE;
-            (void)sigaltstack(&dis, NULL);
+            if (sigaltstack(&dis, NULL) != 0) {
+                free(rec);
+                return;
+            }
         }
         (void)munmap(rec->base, rec->len);
     }
@@ -857,22 +885,62 @@ static void aspf_altstack_key_init(void) {
     g_altstack_key_rc = pthread_key_create(&g_altstack_key, aspf_altstack_dtor);
 }
 
+enum {
+    ASPF_SIG_EMPTY = 0u,
+    ASPF_SIG_INSTALLED = 1u,
+    ASPF_SIG_BUSY = 2u
+};
+
 static pthread_mutex_t       g_sig_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uintptr_t     g_sig_handlers[ASPF_MAX_SIG];
 static struct sigaction      g_sig_prev[ASPF_MAX_SIG];
-// 0 = empty, 1 = g_sig_prev[sig] valid, 2 = restorer copying g_sig_prev[sig].
-static _Atomic uint32_t      g_sig_has_prev[ASPF_MAX_SIG];
+// Per-signal async-signal-safe state:
+//   0 = empty (unlocked), 1 = installed & g_sig_prev[sig] valid (unlocked),
+//   2 = locked by an in-flight install/restore on this signal.
+static _Atomic uint32_t      g_sig_state[ASPF_MAX_SIG];
 
-static int aspf_sig_block_one(int32_t sig, sigset_t *prev_mask) {
+static void aspf_cpu_yield(void) {
+#if defined(__aarch64__) || defined(__arm__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("pause" ::: "memory");
+#else
+    (void)sched_yield();
+#endif
+}
+
+// Block all catchable signals while holding a per-signal atomic slot lock so an
+// async signal on the same thread cannot re-enter `aspf_sig_restore_async` and
+// self-deadlock on its own slot. Uses only POSIX async-signal-safe routines.
+static int aspf_sig_block_all(sigset_t *prev_mask) {
     sigset_t mask;
-    (void)sigemptyset(&mask);
-    (void)sigaddset(&mask, (int)sig);
+    if (sigfillset(&mask) != 0) {
+        return 0;
+    }
     return pthread_sigmask(SIG_BLOCK, &mask, prev_mask) == 0;
 }
 
 static void aspf_sig_unblock_restore(int masked, const sigset_t *prev_mask) {
     if (masked) {
         (void)pthread_sigmask(SIG_SETMASK, prev_mask, NULL);
+    }
+}
+
+// Acquire `g_sig_state[sig]` (`ASPF_SIG_EMPTY` or `ASPF_SIG_INSTALLED` -> `ASPF_SIG_BUSY`).
+// Strictly async-signal-safe: lock-free atomics and CPU yield only (no mutexes).
+static uint32_t aspf_sig_slot_lock(int32_t sig) {
+    uint32_t cur = atomic_load_explicit(&g_sig_state[sig], memory_order_relaxed);
+    for (;;) {
+        while (cur == ASPF_SIG_BUSY) {
+            aspf_cpu_yield();
+            cur = atomic_load_explicit(&g_sig_state[sig], memory_order_relaxed);
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &g_sig_state[sig], &cur, ASPF_SIG_BUSY,
+                memory_order_acquire, memory_order_relaxed)) {
+            return cur;
+        }
+        aspf_cpu_yield();
     }
 }
 
@@ -984,39 +1052,49 @@ static int aspf_sig_valid(int32_t sig) {
     return 1;
 }
 
+static int aspf_sig_is_trampoline(const struct sigaction *sa) {
+    return (sa->sa_flags & SA_SIGINFO) != 0 && sa->sa_sigaction == aspf_sig_trampoline;
+}
+
+static int aspf_sig_set_default(int32_t sig) {
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    (void)sigemptyset(&dfl.sa_mask);
+    return sigaction((int)sig, &dfl, NULL);
+}
+
 static int32_t aspf_sig_restore_one_locked(int32_t sig) {
     if (!aspf_sig_valid(sig)) {
         return -EINVAL;
     }
     sigset_t prev_mask;
-    int masked = aspf_sig_block_one(sig, &prev_mask);
-    uint32_t expected = 1u;
-    if (atomic_compare_exchange_strong_explicit(
-            &g_sig_has_prev[sig], &expected, 2u,
-            memory_order_acq_rel, memory_order_acquire)) {
+    int masked = aspf_sig_block_all(&prev_mask);
+    uint32_t prev_state = aspf_sig_slot_lock(sig);
+    if (prev_state == ASPF_SIG_INSTALLED) {
         struct sigaction prev = g_sig_prev[sig];
         if (sigaction((int)sig, &prev, NULL) != 0) {
             int err = errno;
-            atomic_store_explicit(&g_sig_has_prev[sig], 1u, memory_order_release);
+            atomic_store_explicit(&g_sig_state[sig], ASPF_SIG_INSTALLED, memory_order_release);
             aspf_sig_unblock_restore(masked, &prev_mask);
             return -err;
         }
-        atomic_store_explicit(&g_sig_has_prev[sig], 0u, memory_order_release);
     } else {
-        while (expected == 2u) {
-            expected = atomic_load_explicit(&g_sig_has_prev[sig], memory_order_acquire);
-        }
-        struct sigaction dfl;
-        memset(&dfl, 0, sizeof(dfl));
-        dfl.sa_handler = SIG_DFL;
-        (void)sigemptyset(&dfl.sa_mask);
-        if (sigaction((int)sig, &dfl, NULL) != 0) {
-            int err = errno;
-            aspf_sig_unblock_restore(masked, &prev_mask);
-            return -err;
+        // Leave a handler already restored by a concurrent `restore_async` intact
+        // instead of blindly overwriting it with `SIG_DFL`.
+        struct sigaction cur;
+        memset(&cur, 0, sizeof(cur));
+        if (sigaction((int)sig, NULL, &cur) == 0 && aspf_sig_is_trampoline(&cur)) {
+            if (aspf_sig_set_default(sig) != 0) {
+                int err = errno;
+                atomic_store_explicit(&g_sig_state[sig], ASPF_SIG_EMPTY, memory_order_release);
+                aspf_sig_unblock_restore(masked, &prev_mask);
+                return -err;
+            }
         }
     }
     atomic_store_explicit(&g_sig_handlers[sig], 0u, memory_order_release);
+    atomic_store_explicit(&g_sig_state[sig], ASPF_SIG_EMPTY, memory_order_release);
     aspf_sig_unblock_restore(masked, &prev_mask);
     return 0;
 }
@@ -1029,26 +1107,9 @@ static int32_t aspf_sig_install_one_locked(int32_t sig, aspf_sig_handler_fn hand
         return aspf_sig_restore_one_locked(sig);
     }
     sigset_t prev_mask;
-    int masked = aspf_sig_block_one(sig, &prev_mask);
-
-    uint32_t state = atomic_load_explicit(&g_sig_has_prev[sig], memory_order_acquire);
-    while (state == 2u) {
-        state = atomic_load_explicit(&g_sig_has_prev[sig], memory_order_acquire);
-    }
-    uint32_t had_prev = (state == 1u) ? 1u : 0u;
-    uintptr_t prev_fn = atomic_load_explicit(&g_sig_handlers[sig], memory_order_acquire);
-
-    if (!had_prev) {
-        struct sigaction old;
-        memset(&old, 0, sizeof(old));
-        if (sigaction((int)sig, NULL, &old) != 0) {
-            int err = errno;
-            aspf_sig_unblock_restore(masked, &prev_mask);
-            return -err;
-        }
-        g_sig_prev[sig] = old;
-        atomic_store_explicit(&g_sig_has_prev[sig], 1u, memory_order_release);
-    }
+    int masked = aspf_sig_block_all(&prev_mask);
+    uint32_t prev_state = aspf_sig_slot_lock(sig);
+    uintptr_t prev_fn = atomic_load_explicit(&g_sig_handlers[sig], memory_order_relaxed);
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -1056,19 +1117,31 @@ static int32_t aspf_sig_install_one_locked(int32_t sig, aspf_sig_handler_fn hand
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
     (void)sigemptyset(&sa.sa_mask);
 
+    // Publish `handler` before installing the trampoline so another thread taking
+    // the signal immediately observes it; the slot stays `ASPF_SIG_BUSY` until
+    // `sigaction` completes and `g_sig_prev[sig]` is saved.
     atomic_store_explicit(&g_sig_handlers[sig], (uintptr_t)handler, memory_order_release);
-    if (sigaction((int)sig, &sa, NULL) != 0) {
-        int err = errno;
-        atomic_store_explicit(&g_sig_handlers[sig], prev_fn, memory_order_release);
-        if (!had_prev) {
-            uint32_t expected = 1u;
-            (void)atomic_compare_exchange_strong_explicit(
-                &g_sig_has_prev[sig], &expected, 0u,
-                memory_order_acq_rel, memory_order_acquire);
+    if (prev_state == ASPF_SIG_EMPTY) {
+        struct sigaction old;
+        memset(&old, 0, sizeof(old));
+        if (sigaction((int)sig, &sa, &old) != 0) {
+            int err = errno;
+            atomic_store_explicit(&g_sig_handlers[sig], prev_fn, memory_order_release);
+            atomic_store_explicit(&g_sig_state[sig], ASPF_SIG_EMPTY, memory_order_release);
+            aspf_sig_unblock_restore(masked, &prev_mask);
+            return -err;
         }
-        aspf_sig_unblock_restore(masked, &prev_mask);
-        return -err;
+        g_sig_prev[sig] = old;
+    } else {
+        if (sigaction((int)sig, &sa, NULL) != 0) {
+            int err = errno;
+            atomic_store_explicit(&g_sig_handlers[sig], prev_fn, memory_order_release);
+            atomic_store_explicit(&g_sig_state[sig], ASPF_SIG_INSTALLED, memory_order_release);
+            aspf_sig_unblock_restore(masked, &prev_mask);
+            return -err;
+        }
     }
+    atomic_store_explicit(&g_sig_state[sig], ASPF_SIG_INSTALLED, memory_order_release);
     aspf_sig_unblock_restore(masked, &prev_mask);
     return 0;
 }
@@ -1111,24 +1184,29 @@ void aspf_sig_restore_async(int32_t sig) {
     if (!aspf_sig_valid(sig)) {
         return;
     }
+    int saved_errno = errno;
     sigset_t prev_mask;
-    int masked = aspf_sig_block_one(sig, &prev_mask);
-    uint32_t expected = 1u;
-    if (atomic_compare_exchange_strong_explicit(
-            &g_sig_has_prev[sig], &expected, 2u,
-            memory_order_acq_rel, memory_order_acquire)) {
+    int masked = aspf_sig_block_all(&prev_mask);
+    uint32_t prev_state = aspf_sig_slot_lock(sig);
+    if (prev_state == ASPF_SIG_INSTALLED) {
         struct sigaction prev = g_sig_prev[sig];
-        atomic_store_explicit(&g_sig_has_prev[sig], 0u, memory_order_release);
-        (void)sigaction((int)sig, &prev, NULL);
+        if (aspf_sig_is_trampoline(&prev) || sigaction((int)sig, &prev, NULL) != 0) {
+            (void)aspf_sig_set_default(sig);
+        }
     } else {
-        struct sigaction dfl;
-        memset(&dfl, 0, sizeof(dfl));
-        dfl.sa_handler = SIG_DFL;
-        (void)sigemptyset(&dfl.sa_mask);
-        (void)sigaction((int)sig, &dfl, NULL);
+        // Serialized by `aspf_sig_slot_lock`: do not overwrite a previously restored
+        // handler with `SIG_DFL`; only reset to `SIG_DFL` if our trampoline is still
+        // installed (preventing an unhandled synchronous fault loop).
+        struct sigaction cur;
+        memset(&cur, 0, sizeof(cur));
+        if (sigaction((int)sig, NULL, &cur) == 0 && aspf_sig_is_trampoline(&cur)) {
+            (void)aspf_sig_set_default(sig);
+        }
     }
     atomic_store_explicit(&g_sig_handlers[sig], 0u, memory_order_release);
+    atomic_store_explicit(&g_sig_state[sig], ASPF_SIG_EMPTY, memory_order_release);
     aspf_sig_unblock_restore(masked, &prev_mask);
+    errno = saved_errno;
 }
 
 int32_t aspf_sig_probe_fixup(uint64_t *ss_regs) {

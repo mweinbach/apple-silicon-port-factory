@@ -310,7 +310,7 @@ pub fn decode_ip_to_state_map4(data: [u8]) -> Vec<IpToStateEntry4> fails { EhErr
     if count64 > r.remaining() / 2 {
         fail .UnexpectedEof
     }
-    let out: Vec<IpToStateEntry4> = Vec.with_capacity(count64)
+    let out: Vec<IpToStateEntry4> = Vec.with_capacity(std.num.min(count64, 256))
     let cur_off: u32 = 0u32
     for _ in 0u64..count64 {
         let delta = fh4_read_unsigned(mut r)?
@@ -468,7 +468,7 @@ pub fn decode_unwind_map4(data: [u8]) -> Vec<UnwindMapEntry4> fails { EhError } 
     if count > r.remaining() {
         fail .UnexpectedEof
     }
-    let out: Vec<UnwindMapEntry4> = Vec.with_capacity(count)
+    let out: Vec<UnwindMapEntry4> = Vec.with_capacity(std.num.min(count, 256))
     for _ in 0u64..count {
         let start = r.pos()
         let v = fh4_read_unsigned(mut r)?
@@ -495,6 +495,9 @@ pub fn decode_unwind_map4_prefix_with(
     let needed = up_to_state.cast_unsigned().to_u64() + 1
     if needed > count {
         fail .Fh4StateOutOfRange { state: up_to_state }
+    }
+    if needed > MAX_FH4_RECORDS.to_u64() {
+        fail .OutOfBounds
     }
     let out: Vec<UnwindMapEntry4> = Vec.with_capacity(std.num.min(needed, 256))
     let p = start_p
@@ -645,7 +648,7 @@ pub fn decode_try_block_map4(data: [u8]) -> Vec<TryBlockMapEntry4> fails { EhErr
     if count > r.remaining() / 7 {
         fail .UnexpectedEof
     }
-    let out: Vec<TryBlockMapEntry4> = Vec.with_capacity(count)
+    let out: Vec<TryBlockMapEntry4> = Vec.with_capacity(std.num.min(count, 256))
     for _ in 0u64..count {
         let try_low = fh4_read_unsigned(mut r)?.cast_signed()
         let try_high = fh4_read_unsigned(mut r)?.cast_signed()

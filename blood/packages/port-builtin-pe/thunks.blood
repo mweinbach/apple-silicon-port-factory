@@ -399,26 +399,40 @@ pub fn ThunkArena.mapped_bytes(arena: ThunkArena) -> u64 {
 
 priv fn free_chunk_pool(
     mut pool: Vec<BumpChunk>,
-) needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
-    for c in pool {
+) -> Option<BuiltinPeError> needs { port_guest_mem.GuestMemSys } {
+    // Drain before freeing so a mid-loop `vm_free` error cannot double-free
+    // already-released chunks on retry, and continue freeing all remaining chunks.
+    let drained = std.mem.replace(mut pool, [])
+    let first_err: Option<BuiltinPeError> = .None
+    for c in drained {
         if c.base != 0 && c.len != 0 {
-            try {
-                port_guest_mem.vm_free(c.base, c.len)?
-            } catch {
-                e => fail .Mem(e)
+            if (try port_guest_mem.vm_free(c.base, c.len)) is .Err(e) {
+                if first_err.is_none() {
+                    first_err = .Some(.Mem(e))
+                }
             }
         }
     }
-    pool.clear()
+    first_err
 }
 
 /// Release every OS VM chunk owned by this arena (idempotent).
+/// Attempts every pool even if an earlier chunk fails to unmap and returns the first error.
 pub fn ThunkArena.release(
     mut arena: ThunkArena,
 ) needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
-    free_chunk_pool(mut arena.far)?
-    free_chunk_pool(mut arena.near)?
-    free_chunk_pool(mut arena.near_data)?
+    let first_err = free_chunk_pool(mut arena.far)
+    let near_err = free_chunk_pool(mut arena.near)
+    if first_err.is_none() {
+        first_err = near_err
+    }
+    let data_err = free_chunk_pool(mut arena.near_data)
+    if first_err.is_none() {
+        first_err = data_err
+    }
+    if first_err is .Some(e) {
+        fail e
+    }
 }
 
 // ---------------------------------------------------------------------------

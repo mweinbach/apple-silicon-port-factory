@@ -439,34 +439,50 @@ pub fn virtual_unwind_with(
         last_flags = parsed.header.flags
         last_tail = parsed.tail
 
+        let fbegin = add_u64(image_base, func.begin_rva.to_u64())?
+        let prolog_end = add_u64(fbegin, parsed.header.size_of_prolog.to_u64())?
+        let in_prolog = control_pc >= fbegin && control_pc < prolog_end
+        let prolog_offset: u64 = if in_prolog { control_pc - fbegin } else { std.u64.MAX }
+
         if parsed.header.frame_register != 0u8 {
             let freg = parsed.header.frame_register.to_u64()
             if freg >= 16 {
                 fail .InvalidUnwindCode
             }
-            let foff = parsed.header.frame_offset.to_u64() * 16
-            frame = std.u64.wrapping_sub(ctx.gpr[freg], foff)
-        }
-        let fbegin = add_u64(image_base, func.begin_rva.to_u64())?
-        let prolog_end = add_u64(fbegin, parsed.header.size_of_prolog.to_u64())?
-        let in_prolog = control_pc >= fbegin && control_pc < prolog_end
-        let prolog_offset: u64 = if in_prolog {
-            control_pc - fbegin
-        } else {
-            if first && allow_epilog && is_inside_epilog_with(control_pc, image_base, func, read_mem) {
-                interpret_epilog_with(control_pc, mut ctx, read_mem)?
-                return UnwindResult {
-                    handler: .None
-                    handler_data: 0
-                    establisher_frame: frame
-                    in_prolog: false
-                    in_epilog: true
-                    mach_frame: false
-                    chain_depth: depth
-                    last_flags
+            // In a prolog before `UWOP_SET_FPREG` has executed, `freg` still holds
+            // the caller's value, so earlier saves/offsets remain relative to `RSP`.
+            let fpreg_active = !in_prolog
+            if in_prolog {
+                for uc in parsed.codes {
+                    if uc.op is .SetFpreg && prolog_offset >= uc.code_offset.to_u64() {
+                        fpreg_active = true
+                        break
+                    }
                 }
             }
-            std.u64.MAX
+            if fpreg_active {
+                let foff = parsed.header.frame_offset.to_u64() * 16
+                frame = std.u64.wrapping_sub(ctx.gpr[freg], foff)
+            } else {
+                frame = ctx.gpr[win32_abi_core.RSP]
+            }
+        } else {
+            // Reset across `UNW_FLAG_CHAININFO` when a chained parent has no frame register.
+            frame = ctx.gpr[win32_abi_core.RSP]
+        }
+
+        if !in_prolog && first && allow_epilog && is_inside_epilog_with(control_pc, image_base, func, read_mem) {
+            interpret_epilog_with(control_pc, mut ctx, read_mem)?
+            return UnwindResult {
+                handler: .None
+                handler_data: 0
+                establisher_frame: frame
+                in_prolog: false
+                in_epilog: true
+                mach_frame: false
+                chain_depth: depth
+                last_flags
+            }
         }
         if first {
             in_primary_prolog = in_prolog
@@ -890,8 +906,9 @@ pub fn c_specific_search_dispatch(
 }
 
 /// Collect `__finally` handlers covering `rel_pc` from `start_index` onward.
-/// When `target_rva` is `.Some(tgt)` and falls inside a scope `[begin, end)`,
-/// stops scanning because control remains inside that enclosing `__try`.
+/// When `target_rva` is `.Some(tgt)` and either falls inside a scope `[begin, end)`
+/// or equals its non-zero `__except` `jump_target_rva`, stops scanning because
+/// control remains inside (or transfers to the handler of) that enclosing scope.
 pub fn c_specific_collect_finally(
     table: ScopeTable,
     image_base: u64,
@@ -905,7 +922,7 @@ pub fn c_specific_collect_finally(
         let s = table.entries[i]
         if s.contains_rva(rel_pc) {
             if target_rva is .Some(tgt) {
-                if s.contains_rva(tgt) {
+                if s.contains_rva(tgt) || (s.jump_target_rva != 0u32 && s.jump_target_rva == tgt) {
                     break
                 }
             }

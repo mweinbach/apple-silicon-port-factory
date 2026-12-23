@@ -1,13 +1,16 @@
 /// Clean-room MIT/Apache-2.0 foundation primitives for the Win32 runtime layer.
 ///
 /// Fast per-thread `_Thread_local` TLS slot reservations inside `port_guest_mem`'s
-/// 32-slot bank (`0..31`):
-/// - slot `0`: `TLS_SLOT_TEB` — current thread's Win64 TEB virtual address
-/// - slot `1`: `TLS_SLOT_CUR_CPU` — active guest `Cpu` state pointer (if any)
-/// - slot `2`: `TLS_SLOT_CALL_CTX` — active inbound Win64 call context pointer
-/// - slot `3`: `TLS_SLOT_LAST_ERROR` — cached Win32 `GetLastError` value
-/// - slots `4..7`: reserved for future `win32-rt` core state
-/// - slots `8..9`: reserved for `x86-eh` (`TLS_SLOT_EH_FIRST..=TLS_SLOT_EH_LAST`)
+/// 32-slot bank (`0..31`) — workspace-wide map:
+/// - slots `0..3`: `win32_rt_base`
+///   - slot `0`: `TLS_SLOT_TEB` — current thread's Win64 TEB virtual address
+///   - slot `1`: `TLS_SLOT_CUR_CPU` — active guest `Cpu` state pointer (if any)
+///   - slot `2`: `TLS_SLOT_CALL_CTX` — active inbound Win64 call context pointer
+///   - slot `3`: `TLS_SLOT_LAST_ERROR` — cached Win32 `GetLastError` value
+/// - slots `4..7`: `x86_exec`
+/// - slots `8..10`: `x86_eh` (`TLS_SLOT_EH_FIRST..=TLS_SLOT_EH_LAST`)
+/// - slots `12..13`: `port_signals`
+/// - slot `16`: `metal_core`
 namespace win32_rt_base
 
 /// Package contract version for `win32_rt_base`.
@@ -24,7 +27,7 @@ pub const TLS_SLOT_LAST_ERROR: u32 = 3
 /// First fast TLS slot reserved by `x86-eh` (do not assign here).
 pub const TLS_SLOT_EH_FIRST: u32 = 8
 /// Last fast TLS slot (inclusive) reserved by `x86-eh`.
-pub const TLS_SLOT_EH_LAST: u32 = 9
+pub const TLS_SLOT_EH_LAST: u32 = 10
 
 /// Read the calling thread's TEB virtual address from fast TLS slot `0`.
 pub fn tls_get_teb() -> u64 needs { port_guest_mem.GuestMemSys } {

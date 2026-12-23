@@ -305,7 +305,7 @@ pub fn DllRegistry.load_wine_exports_tsv(
     }
     let stats = WineLoadStats { total_rows: rows.len() }
     for row in rows {
-        let canon = port_manifest.dll_map.canonical_dll(row.dll)
+        let canon = reg.canonical_dll(row.dll)
         let hidden = port_manifest.dll_map.ordinal_only_key(row.key, row.ordinal)
         let (target, is_stub, is_syscall) = match row.route {
             .Stub { syscall, name } => {
@@ -324,7 +324,13 @@ pub fn DllRegistry.load_wine_exports_tsv(
                 (ExportTarget.WineStub { module: row.module.clone(), key: move stub_key, syscall }, true, syscall)
             }
             .Forward { dll: target_dll, name: target_name } => {
-                (ExportTarget.Forward { dll: target_dll.clone(), key: .Name(target_name.clone()) }, false, false)
+                let .Some(target_key) = ExportKey.parse(target_name) else {
+                    fail TsvLoadError {
+                        line: 0
+                        message: "invalid forward target key in wine export row"
+                    }
+                }
+                (ExportTarget.Forward { dll: target_dll.clone(), key: move target_key }, false, false)
             }
         }
 

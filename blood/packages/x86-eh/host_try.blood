@@ -105,6 +105,12 @@ priv fn host_try_handler_cb(
     if rec_addr == 0 || frame == 0 {
         return cont
     }
+    // Re-entrancy guard: if this boundary already claimed an exception (e.g. a
+    // nested/collided exception raised inside `unwind_fn`), leave its recorded
+    // `CAUGHT_REC`, `NOTE0`/`NOTE1`, and `CAUGHT_FLAG` untouched.
+    if port_guest_mem.GuestMemSys.rd_u32(frame + HOST_TRY_OFF_CAUGHT_FLAG) != 0u32 {
+        return cont
+    }
     let .Ok(rec) = try read_exception_record_raw(rec_addr) else {
         return cont
     }
@@ -117,17 +123,17 @@ priv fn host_try_handler_cb(
     if match_any == 0 && rec.code != want_code {
         return cont
     }
-    let note_addr = frame + HOST_TRY_OFF_NOTE0
-    port_guest_mem.GuestMemSys.wr_u64(note_addr, 0)
-    port_guest_mem.GuestMemSys.wr_u64(note_addr + 8, 0)
+    // Pass a separate zero-initialized stack scratch buffer to `claim_fn` so
+    // `NOTE0`/`NOTE1` on `frame` are never modified until `claim_fn` claims.
+    let note0: u64 = 0
+    let note1: u64 = 0
     let claim_fn = port_guest_mem.GuestMemSys.rd_u64(frame + HOST_TRY_OFF_CLAIM_FN)
     if claim_fn != 0 {
         let claim_ctx = port_guest_mem.GuestMemSys.rd_u64(frame + HOST_TRY_OFF_CLAIM_CTX)
         let cf = port_guest_mem.CallFrame.zero()
         cf.gpr[0] = rec_addr
         cf.gpr[1] = claim_ctx
-        cf.gpr[2] = note_addr
-        port_guest_mem.GuestMemSys.call_plain(claim_fn, mut cf, 0)
+        port_guest_mem.GuestMemSys.call_plain_out2(claim_fn, mut cf, 2u32, mut note0, mut note1)
         if cf.gpr[0] == 0 {
             return cont
         }
@@ -135,6 +141,9 @@ priv fn host_try_handler_cb(
     let .Ok(_) = try write_exception_record_raw(frame + HOST_TRY_OFF_CAUGHT_REC, rec) else {
         return cont
     }
+    let note_addr = frame + HOST_TRY_OFF_NOTE0
+    port_guest_mem.GuestMemSys.wr_u64(note_addr, note0)
+    port_guest_mem.GuestMemSys.wr_u64(note_addr + 8, note1)
     port_guest_mem.GuestMemSys.wr_u32(frame + HOST_TRY_OFF_CAUGHT_FLAG, 1u32)
 
     let unwind_fn = port_guest_mem.GuestMemSys.rd_u64(frame + HOST_TRY_OFF_UNWIND_FN)
@@ -221,6 +230,9 @@ pub fn host_try_eval_dispatch(
 ) -> HostTryDispatch needs { port_guest_mem.GuestMemSys } fails { EhError } {
     require_aligned(frame_addr, ANCHOR_ALIGN)?
     let _ = add_u64(frame_addr, HOST_TRY_FRAME_SIZE)?
+    if port_guest_mem.GuestMemSys.rd_u32(frame_addr + HOST_TRY_OFF_CAUGHT_FLAG) != 0u32 {
+        return .ContinueSearch
+    }
     let unw_flags = win32_abi_core.EXCEPTION_UNWINDING | win32_abi_core.EXCEPTION_EXIT_UNWIND
     if (rec.flags & unw_flags) != 0 {
         return .ContinueSearch

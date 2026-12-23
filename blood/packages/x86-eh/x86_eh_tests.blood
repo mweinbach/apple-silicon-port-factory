@@ -350,6 +350,51 @@ priv shareable extern service TestEhSyms {
     @c_symbol("aspf_eh_test_unwind_returns") fn unwind_returns() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> u64>
     @c_symbol("aspf_eh_test_host_try_body") fn host_try_body() -> std.ffi.CFn<fn(u64) -> ()>
     @c_symbol("aspf_eh_test_host_try_nested_outer") fn host_try_nested_outer() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_eh_test_claim_dirty_decline") fn claim_dirty_decline() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("aspf_eh_test_unwind_reenter") fn unwind_reenter() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> u64>
+}
+
+// Claim callback that writes into `out_note_addr` and then returns 0 (decline).
+@c_fn("aspf_eh_test_claim_dirty_decline")
+priv fn test_claim_dirty_decline(
+    _rec_addr: u64,
+    _claim_ctx: u64,
+    out_note_addr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(out_note_addr, 0xBAD1)
+    port_guest_mem.GuestMemSys.wr_u64(out_note_addr + 8, 0xBAD2)
+    0
+}
+
+// Unwind hook that re-enters `host_try_handler_cb` on the same `target_frame`
+// with a second matching exception record stored at `ctx_addr`, then lands.
+// Writes the nested dispatch return value into `ctx_addr + 0x100`.
+@c_fn("aspf_eh_test_unwind_reenter")
+priv fn test_unwind_reenter(
+    target_frame: u64,
+    _target_ip: u64,
+    _rec_addr: u64,
+    _ret_val: u64,
+    ctx_addr: u64,
+    _history: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(hf) = try eh_read_host_frame(target_frame) else { return 0 }
+    if ctx_addr != 0 {
+        let cf = port_guest_mem.CallFrame.zero()
+        cf.gpr[0] = ctx_addr
+        cf.gpr[1] = target_frame
+        cf.gpr[2] = 0
+        cf.gpr[3] = 0
+        port_guest_mem.GuestMemSys.call_plain(hf.handler, mut cf, 0)
+        port_guest_mem.GuestMemSys.wr_u64(ctx_addr + 0x100, cf.gpr[0])
+    }
+    if hf.land != 0 {
+        let lcf = port_guest_mem.CallFrame.zero()
+        lcf.gpr[0] = target_frame
+        lcf.gpr[1] = 0
+        port_guest_mem.GuestMemSys.call_plain(hf.land, mut lcf, 0)
+    }
+    0
 }
 
 // ---------------------------------------------------------------------------
@@ -1668,6 +1713,262 @@ test "step chain epilog variants scope dispatch fh4 primary frame and caller con
             assert f1.handler == .Some(0x7000_0001) && f1.handler_data == 0x7000_0002
             assert f1.establisher == host_rec && f1.next_cursor == .Visit(0)
         }
+        reset_eh_tls()
+        port_guest_mem.vm_free(mem, ps * 2)?
+    }
+}
+
+test "audit regressions unwind frame reg fh4 cap table bounds host try and cycles" {
+    // 1. `virtual_unwind_with`:
+    //    (a) frame_register != 0 (RBP, offset 2 -> 0x20) in prolog BEFORE UWOP_SET_FPREG
+    //        uses RSP rather than caller's RBP for earlier SAVE_NONVOL.
+    let img_base: u64 = 0x2400_0000
+    let stk_base: u64 = 0x000C_0000
+    let img: [u8; 0x200] = [0x90u8; 0x200]
+    let stk: [u8; 0x300] = [0u8; 0x300]
+
+    // Prolog (size 14):
+    //   0x04: ALLOC_SMALL 0x40 (info = (0x40-8)/8 = 7)
+    //   0x09: SAVE_NONVOL RBX, offset 0x48 (scaled = 9)
+    //   0x0E: SET_FPREG
+    let h_pre = make_uw_header(1u8, 0u32, 14u8, 4u8, 5u8, 2u8)
+    for i in 0u64..4 { img[0x080 + i] = h_pre[i] }
+    put_code(mut img, 0x084, 14u8, UWOP_SET_FPREG, 0u8)
+    put_code(mut img, 0x086, 9u8, UWOP_SAVE_NONVOL, 3u8)
+    put_u16(mut img, 0x088, 9u16)
+    put_code(mut img, 0x08A, 4u8, UWOP_ALLOC_SMALL, 7u8)
+    put_u64(mut stk, 0x100 + 0x48, 0x1111_2222_3333_4444) // saved RBX relative to RSP
+    put_u64(mut stk, 0x100 + 0x40, 0x5555_6666_7777_8888) // return RIP at RSP + 0x40
+
+    //    (b) UNW_FLAG_CHAININFO from frame-pointer child (RBP, offset 1 -> 0x10)
+    //        to a parent with frame_register == 0 resets `frame` to post-child RSP.
+    // Child at 0x0A0: SET_FPREG, ALLOC_SMALL 0x20 (info=3) -> chains to parent at 0x0C0.
+    let h_ch = make_uw_header(1u8, win32_abi_core.UNW_FLAG_CHAININFO, 8u8, 2u8, 5u8, 1u8)
+    for i in 0u64..4 { img[0x0A0 + i] = h_ch[i] }
+    put_code(mut img, 0x0A4, 8u8, UWOP_SET_FPREG, 0u8)
+    put_code(mut img, 0x0A6, 4u8, UWOP_ALLOC_SMALL, 3u8)
+    put_rf(mut img, 0x0A8, 0x00u32, 0x40u32, 0x0C0u32)
+
+    // Parent at 0x0C0 (frame_register == 0): SAVE_NONVOL RSI, offset 0x08 (scaled = 1), ALLOC_SMALL 0x10 (info=1).
+    let h_pa = make_uw_header(1u8, 0u32, 6u8, 3u8, 0u8, 0u8)
+    for i in 0u64..4 { img[0x0C0 + i] = h_pa[i] }
+    put_code(mut img, 0x0C4, 6u8, UWOP_SAVE_NONVOL, 6u8)
+    put_u16(mut img, 0x0C6, 1u16)
+    put_code(mut img, 0x0C8, 2u8, UWOP_ALLOC_SMALL, 1u8)
+
+    // Child frame = RBP - 0x10 = stk_base + 0x200; after child ALLOC_SMALL 0x20, RSP = stk_base + 0x220.
+    // Parent SAVE_NONVOL reads post-child RSP + 0x08 = stk_base + 0x228 (NOT stale child frame + 0x08 = 0x208!).
+    put_u64(mut stk, 0x208, 0xDEAD_DEAD_DEAD_DEAD)
+    put_u64(mut stk, 0x228, 0x7777_8888_9999_AAAA)
+    put_u64(mut stk, 0x230, 0xCCCC_DDDD_EEEE_FFFF) // return RIP at 0x220 + 0x10
+
+    let spans: [MappedSpan; 2] = [
+        MappedSpan { base: img_base, data: img }
+        MappedSpan { base: stk_base, data: stk }
+    ]
+
+    let rf_pre = pe_image.RuntimeFunction { begin_rva: 0x00u32, end_rva: 0x40u32, unwind_rva: 0x080u32 }
+    let ctx_pre = win32_abi_core.Context.zeroed()
+    ctx_pre.rip = img_base + 9 // after SAVE_NONVOL, before SET_FPREG (14)
+    ctx_pre.gpr[win32_abi_core.RSP] = stk_base + 0x100
+    ctx_pre.gpr[win32_abi_core.RBP] = 0x0000_0000_0000_1000 // unmapped caller RBP
+    let r_pre = virtual_unwind_with(0u32, img_base, ctx_pre.rip, rf_pre, mut ctx_pre, false) { a, mut b =>
+        read_from_spans(spans, a, mut b)
+    }?
+    assert r_pre.in_prolog
+    assert ctx_pre.gpr[win32_abi_core.RBX] == 0x1111_2222_3333_4444
+    assert ctx_pre.rip == 0x5555_6666_7777_8888
+    assert ctx_pre.gpr[win32_abi_core.RSP] == stk_base + 0x148
+
+    let rf_ch = pe_image.RuntimeFunction { begin_rva: 0x40u32, end_rva: 0x60u32, unwind_rva: 0x0A0u32 }
+    let ctx_ch = win32_abi_core.Context.zeroed()
+    ctx_ch.rip = img_base + 0x50
+    ctx_ch.gpr[win32_abi_core.RSP] = stk_base + 0x1E0 // dynamic alloca below frame
+    ctx_ch.gpr[win32_abi_core.RBP] = stk_base + 0x210 // frame = 0x200
+    let r_ch = virtual_unwind_with(0u32, img_base, ctx_ch.rip, rf_ch, mut ctx_ch, false) { a, mut b =>
+        read_from_spans(spans, a, mut b)
+    }?
+    assert r_ch.chain_depth == 2u32
+    assert ctx_ch.gpr[win32_abi_core.RSI] == 0x7777_8888_9999_AAAA
+    assert ctx_ch.rip == 0xCCCC_DDDD_EEEE_FFFF
+    assert ctx_ch.gpr[win32_abi_core.RSP] == stk_base + 0x238
+
+    // 2. `decode_unwind_map4_prefix_with` caps `needed <= MAX_FH4_RECORDS`.
+    //    FH4 unsigned `0xFFFF_FFFF` encodes as 5 bytes: `0x0F, 0xFF, 0xFF, 0xFF, 0xFF`.
+    assert_eh_err(
+        try decode_unwind_map4_prefix_with(0x1000, std.i32.MAX) { addr, mut dst =>
+            for i in 0u64..dst.len() {
+                dst[i] = if addr + i == 0x1000 { 0x0Fu8 } else { 0xFFu8 }
+            }
+            true
+        },
+        .OutOfBounds,
+    )
+
+    // 3. `FunctionTableRegistry`: alignment mask & growable `range_end` enforcement.
+    let reg = FunctionTableRegistry.new()
+    let tbuf: [u8; 32] = [0u8; 32]
+    let tva: u64 = 0x5100_0000
+    put_rf(mut tbuf, 0, 0x10u32, 0x200u32, 0x300u32)
+    let tspans: [MappedSpan; 1] = [MappedSpan { base: tva, data: tbuf }]
+    assert !reg.add_function_table(tva + 1, 1u32, 0x6100_0000)
+    assert !reg.add_function_table(tva + 2, 1u32, 0x6100_0000)
+    assert !reg.add_function_table(tva + 3, 1u32, 0x6100_0000)
+    assert reg.add_growable_function_table(tva + 3, 1u32, 1u32, 0x6100_0000, 0x6100_0100) == win32_abi_core.STATUS_INVALID_PARAMETER
+    assert reg.add_growable_function_table(tva, 1u32, 1u32, 0x6100_0000, 0x6100_0080) == win32_abi_core.STATUS_SUCCESS
+    assert reg.lookup_no_callbacks_with(0x6100_007F) { a, mut b => read_from_spans(tspans, a, mut b) }.is_some()
+    // Entry covers up to 0x200, but growable `range_end` stops at 0x80 (exclusive).
+    assert reg.lookup_no_callbacks_with(0x6100_0080) { a, mut b => read_from_spans(tspans, a, mut b) }.is_none()
+    assert reg.lookup_no_callbacks_with(0x6100_0100) { a, mut b => read_from_spans(tspans, a, mut b) }.is_none()
+    assert reg.delete_growable_function_table(tva)
+    // Empty growable range (`range_end == range_base`) matches nothing.
+    assert reg.add_growable_function_table(tva, 1u32, 1u32, 0x6100_0000, 0x6100_0000) == win32_abi_core.STATUS_SUCCESS
+    assert reg.lookup_no_callbacks_with(0x6100_0010) { a, mut b => read_from_spans(tspans, a, mut b) }.is_none()
+    assert reg.delete_growable_function_table(tva)
+
+    // 4. `c_specific_collect_finally` stops on `s.jump_target_rva == tgt` outside `[begin, end)`.
+    let scope_tbl = ScopeTable {
+        entries: [
+            ScopeRecord { begin_rva: 0x100u32, end_rva: 0x140u32, handler_rva: 0x500u32, jump_target_rva: 0u32 }
+            ScopeRecord { begin_rva: 0x0F0u32, end_rva: 0x150u32, handler_rva: 1u32, jump_target_rva: 0x300u32 }
+            ScopeRecord { begin_rva: 0x0E0u32, end_rva: 0x160u32, handler_rva: 0x600u32, jump_target_rva: 0u32 }
+        ]
+    }
+    let collected = c_specific_collect_finally(scope_tbl, img_base, 0x120u32, .Some(0x300u32), 0u32)?
+    assert collected.len() == 1
+    assert collected[0].handler_va == img_base + 0x500
+
+    // Live memory regressions: host_try, Snapshot.restore ls_lo, emu_callout_enter, self-repush.
+    provide { port_guest_mem.GuestMemSys, EhCallbackSyms, TestEhSyms } {
+        reset_eh_tls()
+        let ps = port_guest_mem.page_size()
+        let mem = port_guest_mem.vm_alloc(0, ps * 2, port_guest_mem.PROT_RW, false)?
+        let frame = mem
+        let exc1 = mem + 0x400
+        let exc2 = mem + 0x500
+        let emu_rec = mem + 0x800
+        let cc_state = mem + 0xC00
+        let lstack_buf = mem + 0xD00
+
+        // 5. `host_try_handler_cb`: declining `claim_fn` leaves NOTE0/NOTE1 untouched even if it writes out_note.
+        let rec1 = win32_abi_core.ExceptionRecord.for_guest(win32_abi_core.CXX_EXCEPTION, 0x1000_1111, [])
+        let rec2 = win32_abi_core.ExceptionRecord.for_guest(win32_abi_core.CXX_EXCEPTION, 0x1000_2222, [])
+        write_exception_record_raw(exc1, rec1)?
+        write_exception_record_raw(exc2, rec2)?
+        port_guest_mem.GuestMemSys.zero(frame, HOST_TRY_FRAME_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(frame + HOST_TRY_OFF_CODE, win32_abi_core.CXX_EXCEPTION)
+        port_guest_mem.GuestMemSys.wr_u64(frame + HOST_TRY_OFF_CLAIM_FN, TestEhSyms.claim_dirty_decline().raw())
+        port_guest_mem.GuestMemSys.wr_u64(frame + HOST_TRY_OFF_NOTE0, 0xAA01)
+        port_guest_mem.GuestMemSys.wr_u64(frame + HOST_TRY_OFF_NOTE1, 0xAA02)
+        let cf_dec = port_guest_mem.CallFrame.zero()
+        cf_dec.gpr[0] = exc1
+        cf_dec.gpr[1] = frame
+        port_guest_mem.GuestMemSys.call_plain(host_try_handler_addr(), mut cf_dec, 0)
+        assert cf_dec.gpr[0] == win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(frame + HOST_TRY_OFF_NOTE0) == 0xAA01
+        assert port_guest_mem.GuestMemSys.rd_u64(frame + HOST_TRY_OFF_NOTE1) == 0xAA02
+        assert port_guest_mem.GuestMemSys.rd_u32(frame + HOST_TRY_OFF_CAUGHT_FLAG) == 0u32
+
+        // Re-entrancy: when CAUGHT_FLAG != 0 (e.g. nested exception inside unwind_fn),
+        // returns EXCEPTION_CONTINUE_SEARCH_DISP and leaves CAUGHT_REC/NOTE0/NOTE1/CAUGHT_FLAG intact.
+        let arg = mem + 0xE00
+        port_guest_mem.GuestMemSys.zero(arg, 64)
+        port_guest_mem.GuestMemSys.wr_u64(exc2 + 0x100, 0)
+        let cfg_re = HostTryConfig {
+            code: win32_abi_core.CXX_EXCEPTION
+            match_any: false
+            claim_fn: TestEhSyms.claim_fn().raw()
+            claim_ctx: 0xBEEF
+            unwind_fn: TestEhSyms.unwind_reenter().raw()
+            pc: 0
+        }
+        // Pass `exc2` via `ctx_addr` by invoking `host_try_handler` through a direct check on `frame`.
+        port_guest_mem.GuestMemSys.zero(frame, HOST_TRY_FRAME_SIZE)
+        eh_write_host_frame(frame, EhHostFrame {
+            link: win32_abi_core.EhLink { next: 0, kind: win32_abi_core.EH_HOST_FRAME, flags: 0 }
+            handler: host_try_handler_addr()
+            data: frame
+            land: 0
+            pc: 0
+        })?
+        port_guest_mem.GuestMemSys.wr_u32(frame + HOST_TRY_OFF_CODE, cfg_re.code)
+        port_guest_mem.GuestMemSys.wr_u64(frame + HOST_TRY_OFF_CLAIM_FN, cfg_re.claim_fn)
+        port_guest_mem.GuestMemSys.wr_u64(frame + HOST_TRY_OFF_CLAIM_CTX, cfg_re.claim_ctx)
+        port_guest_mem.GuestMemSys.wr_u64(frame + HOST_TRY_OFF_UNWIND_FN, cfg_re.unwind_fn)
+        let cf_re = port_guest_mem.CallFrame.zero()
+        cf_re.gpr[0] = exc1
+        cf_re.gpr[1] = frame
+        cf_re.gpr[2] = exc2
+        port_guest_mem.GuestMemSys.call_plain(host_try_handler_addr(), mut cf_re, 0)
+        assert port_guest_mem.GuestMemSys.rd_u64(exc2 + 0x100) == win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(frame + HOST_TRY_OFF_NOTE0) == 0xBEEF
+        assert port_guest_mem.GuestMemSys.rd_u64(frame + HOST_TRY_OFF_NOTE1) == 0x1000_1111
+        assert read_exception_record_raw(frame + HOST_TRY_OFF_CAUGHT_REC)?.address == 0x1000_1111
+
+        // Direct re-entry while CAUGHT_FLAG == 1 leaves flag = 1 and notes/rec unchanged.
+        port_guest_mem.GuestMemSys.wr_u32(frame + HOST_TRY_OFF_CAUGHT_FLAG, 1u32)
+        let cf_dup = port_guest_mem.CallFrame.zero()
+        cf_dup.gpr[0] = exc2
+        cf_dup.gpr[1] = frame
+        port_guest_mem.GuestMemSys.call_plain(host_try_handler_addr(), mut cf_dup, 0)
+        assert cf_dup.gpr[0] == win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(frame + HOST_TRY_OFF_CAUGHT_FLAG) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u64(frame + HOST_TRY_OFF_NOTE0) == 0xBEEF
+        assert read_exception_record_raw(frame + HOST_TRY_OFF_CAUGHT_REC)?.address == 0x1000_1111
+        assert host_try_eval_dispatch(frame, rec2) { _ => .Some([1, 2]) }? is .ContinueSearch
+
+        // 6. `Snapshot.restore` skips `zero_lstack` when `ls_lo != 0` and `cur_top < ls_lo`.
+        port_guest_mem.GuestMemSys.fill(lstack_buf, 0x5Au8, 64)
+        let snap = Snapshot.zeroed()
+        snap.callctx.ls_lo = lstack_buf + 32
+        snap.callctx.ls_top = lstack_buf + 64
+        let cur_snap = Snapshot.zeroed()
+        cur_snap.callctx.ls_top = lstack_buf // below ls_lo!
+        cur_snap.write_raw(cc_state)?
+        provide { RawCallCtxState(cc_state) } {
+            snap.restore()
+        }
+        assert port_guest_mem.GuestMemSys.rd_u8(lstack_buf) == 0x5Au8
+        assert port_guest_mem.GuestMemSys.rd_u8(lstack_buf + 32) == 0x5Au8
+
+        // 7. `eh_push` and `anchor_enter_chained` reject self-repush (`head == rec_addr`).
+        reset_eh_tls()
+        eh_write_barrier(emu_rec, EhBarrier.new(0x1))?
+        eh_push(emu_rec)?
+        assert_eh_err(try eh_push(emu_rec), .ChainCycle)
+        assert eh_head() == emu_rec
+        assert eh_pop(emu_rec)? == .Top
+
+        let node = mem + 0x1000
+        anchor_set_head(node)
+        assert_eh_err(try anchor_enter_chained(node, TestEhSyms.anchor_noop(), 0), .ChainCycle)
+        anchor_set_head(0)
+
+        // 8. `emu_callout_enter` rejects wrapping `rec_addr` and clears `callout_fn` on error.
+        assert_eh_err(
+            try {
+                provide { CallCtxState.Noop } {
+                    emu_callout_enter(std.u64.MAX - 15, 0x1000, 0x2000, 0x3000, TestEhSyms.anchor_noop(), 0)?
+                }
+            },
+            .Overflow,
+        )
+        emu_entry_init(emu_rec, 0x1000, 0x2000, false)?
+        eh_push(emu_rec)?
+        // Force `anchor_enter_chained` to fail with `.ChainCycle` by pre-setting head to embedded anchor.
+        anchor_set_head(emu_rec + EMU_ENTRY_OFF_ANCHOR)
+        assert_eh_err(
+            try {
+                provide { CallCtxState.Noop } {
+                    emu_callout_enter(emu_rec, 0x1000, 0x2000, 0x3000, TestEhSyms.anchor_noop(), 0)?
+                }
+            },
+            .ChainCycle,
+        )
+        assert emu_entry_callout_fn(emu_rec)? == 0
+        anchor_set_head(0)
+        assert emu_entry_pop(emu_rec)? == .Top
+
         reset_eh_tls()
         port_guest_mem.vm_free(mem, ps * 2)?
     }

@@ -1,24 +1,26 @@
 namespace llvm_bitcode
 
-// Fixed dual XXH64 seeds matching `crates/dxil-metal/src/hash.rs::hash128` (and `native_sm13`).
-// Swap `Hash128` / `hash128` to `shader_types.hash128` once W1-F (`shader-types`) lands.
-priv const HASH128_SEED_HI: u64 = 0x4157_3253_4841_4452
-priv const HASH128_SEED_LO: u64 = 0x6177_3273_6861_6472
-
-/// 128-bit non-cryptographic content digest matching `crates/dxil-metal/src/hash.rs::hash128`
-/// (`(hi << 64) | lo`). Swap to `shader_types` once W1-F (`shader-types`) merges.
+/// 128-bit non-cryptographic content digest matching `shader_types.Hash128`
+/// (`(hi << 64) | lo`). Hashing and formatting delegate directly to `shader_types`.
 @derive(Copy, Eq, Hash)
 pub struct Hash128 {
     pub hi: u64
     pub lo: u64
 }
 
+/// Convert a `shader_types.Hash128` into `llvm_bitcode.Hash128`.
+pub fn Hash128.from_shader_types(h: shader_types.Hash128) -> Hash128 {
+    Hash128 { hi: h.hi, lo: h.lo }
+}
+
+/// Convert `h` into `shader_types.Hash128`.
+pub fn Hash128.to_shader_types(h: Hash128) -> shader_types.Hash128 {
+    shader_types.Hash128.from_parts(h.hi, h.lo)
+}
+
 /// Format `h` as 32 lowercase hexadecimal digits (`hi` then `lo`).
 pub fn Hash128.to_hex(h: Hash128) -> str {
-    let s: str = ""
-    std.text.push_hex_u64(mut s, h.hi, 16)
-    std.text.push_hex_u64(mut s, h.lo, 16)
-    s
+    h.to_shader_types().to_hex()
 }
 
 impl std.Show for Hash128 {
@@ -27,13 +29,9 @@ impl std.Show for Hash128 {
     }
 }
 
-/// Compute the 128-bit content hash (two seeded XXH64 lanes) matching `dxil_metal::hash::hash128`.
-/// Swap to `shader_types.hash128` once W1-F (`shader-types`) merges.
+/// Compute the 128-bit content hash via `shader_types.hash128`.
 pub fn hash128(data: [u8]) -> Hash128 {
-    Hash128 {
-        hi: std.hash.xxh64(data, HASH128_SEED_HI)
-        lo: std.hash.xxh64(data, HASH128_SEED_LO)
-    }
+    Hash128.from_shader_types(shader_types.hash128(data))
 }
 
 /// Caller-owned memoization cache for `needs_fp64_lowering_for_hash`, replacing Rust's process-wide

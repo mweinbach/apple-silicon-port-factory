@@ -644,6 +644,7 @@ pub fn exec_int(
     ctx: InterpCtx,
 ) -> Option<InterpStop> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
     let mn = insn.mnemonic
+    let branched = false
     match mn {
         .Nop | .Reservednop | .Pause | .Endbr64 | .Endbr32 | .Wait
         | .Clflush | .Clflushopt | .Prefetch | .Prefetcht0 | .Prefetcht1
@@ -689,7 +690,7 @@ pub fn exec_int(
             cpu.write_gpr(.RBP, saved)
         }
         .Push => {
-            let bits = if op_bits(insn, 0) == 16u32 { 16u32 } else { 64u32 }
+            let bits = if insn.op_size_bits == 16u16 || op_bits(insn, 0) == 16u32 { 16u32 } else { 64u32 }
             let op0 = insn.op(0)
             if op0.kind == .Reg && !op0.reg.is_gpr() {
                 return .None
@@ -1119,6 +1120,7 @@ pub fn exec_int(
             }
             if count == 0u64 {
                 cpu.rip = branch_target(cpu, insn, 0, next_ip, ctx)?
+                branched = true
             }
         }
         .Loop | .Loope | .Loopne => {
@@ -1140,6 +1142,7 @@ pub fn exec_int(
             }
             if next_rcx != 0u64 && cond_ok {
                 cpu.rip = branch_target(cpu, insn, 0, next_ip, ctx)?
+                branched = true
             }
         }
         _ => {
@@ -1154,16 +1157,21 @@ pub fn exec_int(
                     let cur = read_op(cpu, insn, 0, 32u32, next_ip, ctx)?
                     write_op(mut cpu, insn, 0, 32u32, cur, next_ip, ctx)?
                 }
+                cpu.rip = next_ip
                 return .Some(.Step)
             }
             let set_cc = setcc_cond(mn)
             if !set_cc.is_none() {
                 let v = if cpu.eval_cond(set_cc) { 1u64 } else { 0u64 }
                 write_op(mut cpu, insn, 0, 8u32, v, next_ip, ctx)?
+                cpu.rip = next_ip
                 return .Some(.Step)
             }
             return .None
         }
+    }
+    if !branched {
+        cpu.rip = next_ip
     }
     .Some(.Step)
 }

@@ -671,6 +671,16 @@ test "guarded probes and signal safe sigaction delivery" {
         assert global_load(60)? == 2
         assert global_load(61)? == SIG_USR1.to_u64()
 
+        // Async restore followed by idempotent restore_one and reinstall delivers cleanly.
+        sig_install_one(SIG_USR1, .Some(TestCbSyms.sig_usr1()))?
+        sig_restore_async(SIG_USR1)
+        sig_restore_async(SIG_USR1)
+        sig_restore_one(SIG_USR1)?
+        sig_install_one(SIG_USR1, .Some(TestCbSyms.sig_usr1()))?
+        sig_raise(SIG_USR1)?
+        sig_restore_one(SIG_USR1)?
+        assert global_load(60)? == 3
+
         // Guarded probe fault recovery via sig_install (and restore via .None)
         let none_page = vm_reserve(0, ps, false)?
         global_store(62, 0)?

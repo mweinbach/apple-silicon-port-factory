@@ -35,6 +35,8 @@ priv const COFF_CHARS_DLL64: u16 = 0x2022 // EXECUTABLE_IMAGE | LARGE_ADDRESS_AW
 priv const DLL_CHARS_BUILTIN: u16 = 0x0160 // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
 priv const SUBSYSTEM_CUI: u16 = 3
 priv const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040
+/// Maximum 16-bit Windows PE export ordinal reachable via `MAKEINTRESOURCEA`.
+priv const MAX_ORDINAL: u32 = 65_535
 priv const MAX_EAT_FUNCTIONS: u64 = 0x1_0000
 priv const MAX_I32_U64: u64 = 0x7FFF_FFFF
 
@@ -321,6 +323,7 @@ priv fn plan_layout(dll_name: str, exports: [ImageExport]) -> PlannedLayout fail
     let seen_ords: Set<u16> = Set.new()
     for i in 0u64..exports.len() {
         let e = exports[i]
+        let is_dup_name = false
         if e.name is .Some(n) {
             if n.is_empty() {
                 fail .EmptyExportName
@@ -329,10 +332,25 @@ priv fn plan_layout(dll_name: str, exports: [ImageExport]) -> PlannedLayout fail
                 fail .InteriorNul
             }
             if !seen_names.insert(n.clone()) {
-                continue
+                is_dup_name = true
             }
         } else if e.ordinals.is_empty() {
             fail .UnnamedExportWithoutOrdinal
+        }
+        if is_dup_name {
+            // Validate explicit ordinals before skipping the duplicate-named entry,
+            // without claiming slots in `seen_ords` for an export that is not emitted.
+            let dup_ords: Set<u16> = Set.new()
+            for j in 0u64..e.ordinals.len() {
+                let ord = e.ordinals[j]
+                if ord == 0u16 {
+                    fail .InvalidOrdinal { ordinal: 0u16 }
+                }
+                if seen_ords.contains(ord) || !dup_ords.insert(ord) {
+                    fail .DuplicateOrdinal { ordinal: ord }
+                }
+            }
+            continue
         }
         if e.kind is .Forwarder(target) {
             if target.is_empty() {
@@ -394,7 +412,7 @@ priv fn plan_layout(dll_name: str, exports: [ImageExport]) -> PlannedLayout fail
             ords.push(e.ordinals[0].to_u32())
         } else {
             let auto = next
-            if next == std.u32.MAX {
+            if auto > MAX_ORDINAL {
                 fail .OrdinalRangeOverflow
             }
             next += 1u32
@@ -403,7 +421,7 @@ priv fn plan_layout(dll_name: str, exports: [ImageExport]) -> PlannedLayout fail
     }
 
     let n_funcs = (next - ord_base).to_u64()
-    if n_funcs > MAX_EAT_FUNCTIONS {
+    if n_funcs > MAX_EAT_FUNCTIONS || (next > 0u32 && next - 1u32 > MAX_ORDINAL) {
         fail .OrdinalRangeOverflow
     }
 
@@ -565,9 +583,10 @@ pub fn build_with_options(
     w16(mut img, fh + 18, COFF_CHARS_DLL64)?
 
     let oh = fh + 20
+    let size_of_code = if plan.n_code == 0 { 0u32 } else { (plan.text_end - plan.text).to_u32() }
     let init_data_size = (plan.text - plan.rdata) + if plan.is_ntdll { PAGE_SIZE } else { 0 }
     w16(mut img, oh, pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC)?
-    w32(mut img, oh + 4, (plan.text_end - plan.text).to_u32())?
+    w32(mut img, oh + 4, size_of_code)?
     w32(mut img, oh + 8, init_data_size.to_u32())?
     w32(mut img, oh + 20, plan.text.to_u32())?
     w64(mut img, oh + 24, base)?

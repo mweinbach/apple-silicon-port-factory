@@ -94,6 +94,9 @@ pub fn anchor_enter_chained(
         fail .InvalidArgument
     }
     let prev_anchor = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_ANCHOR_HEAD)
+    if prev_anchor == node_addr {
+        fail .ChainCycle
+    }
     let saved_eh = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_EH_CHAIN)
     let saved_fh4 = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_FH4_STATE_OVERRIDE)
     port_guest_mem.GuestMemSys.wr_u64(node_addr + ANCHOR_NODE_OFF_PREV, prev_anchor)
@@ -216,7 +219,8 @@ pub fn Snapshot.take_with(
 /// `TLS_SLOT_EH_CHAIN`, `TLS_SLOT_ANCHOR_HEAD`, and `TLS_SLOT_FH4_STATE_OVERRIDE`.
 pub fn Snapshot.restore(snap: Snapshot) needs { port_guest_mem.GuestMemSys, CallCtxState } {
     let cur_top = CallCtxState.current_ls_top()
-    if snap.callctx.ls_top != 0 && cur_top != 0 && cur_top < snap.callctx.ls_top {
+    let above_lo = snap.callctx.ls_lo == 0 || cur_top >= snap.callctx.ls_lo
+    if snap.callctx.ls_top != 0 && cur_top != 0 && above_lo && cur_top < snap.callctx.ls_top {
         CallCtxState.zero_lstack(cur_top, snap.callctx.ls_top - cur_top)
     }
     CallCtxState.restore(snap.callctx)

@@ -915,3 +915,83 @@ test "flags sahf lahf pushfq popfq cpuid rdtsc rdtscp and fences" {
         free_scratch(base, len)?
     }
 }
+
+test "step preserves faulting rip on mem error keeps rip relative next_ip and handles pushw imm8" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch()?
+        let cpu = x86_cpu.Cpu.new()
+        let ctx = InterpCtx.default()
+
+        // 1. Null-pointer read/write/call/ret/push fail with MemError and leave cpu.rip == cur_ip.
+        let bad_ip = 0x50_2000u64
+        cpu.rip = 0xDEAD_BEEFu64
+        cpu.write_gpr(.RBX, 0u64)
+        let bad_load = mk_insn(bad_ip, 7u8, .Mov, 2u8, op_r(.RAX), op_mb(.RBX, 8u8), x86_ir.Operand.none())
+        assert (try step(mut cpu, bad_load, ctx)).is_err()
+        assert cpu.rip == bad_ip
+
+        let bad_store = mk_insn(bad_ip + 0x10u64, 5u8, .Mov, 2u8, op_mb(.RBX, 8u8), op_r(.RAX), x86_ir.Operand.none())
+        assert (try step(mut cpu, bad_store, ctx)).is_err()
+        assert cpu.rip == bad_ip + 0x10u64
+
+        let bad_call = mk_insn(bad_ip + 0x20u64, 2u8, .Call, 1u8, op_mb(.RBX, 8u8), x86_ir.Operand.none(), x86_ir.Operand.none())
+        assert (try step(mut cpu, bad_call, ctx)).is_err()
+        assert cpu.rip == bad_ip + 0x20u64
+
+        cpu.write_gpr(.RSP, 0u64)
+        let bad_ret = mk_insn(bad_ip + 0x30u64, 1u8, .Ret, 0u8, x86_ir.Operand.none(), x86_ir.Operand.none(), x86_ir.Operand.none())
+        assert (try step(mut cpu, bad_ret, ctx)).is_err()
+        assert cpu.rip == bad_ip + 0x30u64
+
+        cpu.write_gpr(.RSP, 8u64)
+        let bad_push = mk_insn(bad_ip + 0x40u64, 1u8, .Push, 1u8, op_r(.RAX), x86_ir.Operand.none(), x86_ir.Operand.none())
+        assert (try step(mut cpu, bad_push, ctx)).is_err()
+        assert cpu.rip == bad_ip + 0x40u64
+
+        // 2. RIP-relative reads and LEA still resolve against next_ip = cur_ip + len.
+        let slot = base + 0x200u64
+        port_guest_mem.wr_u64(slot, 0x0123_4567_89AB_CDEFu64)?
+        let rip_ip = base + 0x100u64
+        let rip_len: u8 = 7u8
+        let disp = (slot - (rip_ip + rip_len.to_u64())).cast_signed()
+        cpu.rip = 0u64
+        let rip_load = mk_insn(rip_ip, rip_len, .Mov, 2u8, op_r(.RAX), op_mbd(.RIP, disp, 8u8), x86_ir.Operand.none())
+        assert step(mut cpu, rip_load, ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0x0123_4567_89AB_CDEFu64
+        assert cpu.rip == rip_ip + rip_len.to_u64()
+
+        let rip_lea = mk_insn(rip_ip, rip_len, .Lea, 2u8, op_r(.RCX), op_mbd(.RIP, disp, 8u8), x86_ir.Operand.none())
+        assert step(mut cpu, rip_lea, ctx)? == .Step
+        assert cpu.read_gpr(.RCX) == slot
+        assert cpu.rip == rip_ip + rip_len.to_u64()
+
+        // 3. `66 6A imm8` (`pushw imm8`, width_bits=8, op_size_bits=16) pushes 2 bytes, sign-extended.
+        let stk = base + 0x400u64
+        port_guest_mem.wr_u64(stk - 8u64, 0xAA55_AA55_AA55_AA55u64)?
+        cpu.write_gpr(.RSP, stk)
+        let pushw_neg = mk1(.Push, op_i8(0xFEu8))
+        pushw_neg.op_size_bits = 16u16
+        assert step(mut cpu, pushw_neg, ctx)? == .Step
+        assert cpu.read_gpr(.RSP) == stk - 2u64
+        assert port_guest_mem.rd_u16(stk - 2u64)? == 0xFFFEu16
+        // Adjacent bytes below the 2-byte push remain untouched.
+        assert port_guest_mem.rd_u16(stk - 4u64)? == 0xAA55u16
+        assert port_guest_mem.rd_u32(stk - 8u64)? == 0xAA55_AA55u32
+
+        let pushw_pos = mk1(.Push, op_i8(0x2Au8))
+        pushw_pos.op_size_bits = 16u16
+        assert step(mut cpu, pushw_pos, ctx)? == .Step
+        assert cpu.read_gpr(.RSP) == stk - 4u64
+        assert port_guest_mem.rd_u16(stk - 4u64)? == 0x002Au16
+        assert port_guest_mem.rd_u16(stk - 6u64)? == 0xAA55u16
+
+        // `6A FE` (op_size_bits=64) still pushes 8 sign-extended bytes.
+        let pushq_neg = mk1(.Push, op_i8(0xFEu8))
+        pushq_neg.op_size_bits = 64u16
+        assert step(mut cpu, pushq_neg, ctx)? == .Step
+        assert cpu.read_gpr(.RSP) == stk - 12u64
+        assert port_guest_mem.rd_u64(stk - 12u64)? == 0xFFFF_FFFF_FFFF_FFFEu64
+
+        free_scratch(base, len)?
+    }
+}

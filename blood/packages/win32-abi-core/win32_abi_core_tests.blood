@@ -649,6 +649,33 @@ test "dll registry loads checked in wine12 exports tsv" {
     }
 }
 
+test "peb tls expansion offset kuser active group count context flags and wine alias" {
+    // Win64 PEB.ApiSetMap occupies 0x68..0x6F; TlsExpansionCounter is ULONG at 0x70.
+    assert PEB_TLS_EXPANSION_COUNTER == 0x70
+
+    // KUSER_SHARED_DATA.ActiveGroupCount is USHORT at 0x3C4.
+    let page = new_kuser_buffer()
+    init_kuser_shared_data(mut page.view_of_mut(), KuserInit {})?
+    assert port_bytes.read_u16_le(page.view_of(), KUSER_ACTIVE_GROUP_COUNT)? == 1
+
+    // CONTEXT_LONGJMP does not collide with WinSDK CONTEXT_UNWOUND_TO_CALL or other flags.
+    assert CONTEXT_UNWOUND_TO_CALL == 0x2000_0000
+    assert CONTEXT_LONGJMP != 0
+    assert (CONTEXT_LONGJMP & (CONTEXT_ALL | CONTEXT_XSTATE | CONTEXT_UNWOUND_TO_CALL)) == 0
+
+    // load_wine_exports_tsv routes through reg.canonical_dll (honoring dynamic aliases).
+    let reg = DllRegistry.new()
+    reg.register_alias("alias_src.dll", "alias_dst.dll")
+    let tsv = "module\tsymbol\tordinal\troute\ttarget\nalias_src.dll\tSampleFn\t-\tstub\t=\n"
+    let stats = reg.load_wine_exports_tsv(tsv)?
+    assert stats.stubs_added == 1
+    assert reg.resolve_name("alias_dst.dll", "SampleFn")? == .WineStub {
+        module: "alias_src.dll"
+        key: .Name("SampleFn")
+        syscall: false
+    }
+}
+
 priv fn exercise_runtime_hooks() -> (str, u32, u64, bool, bool) needs { RuntimeHooks } {
     ExitHooks.register_exit_hook("cleanup", 0x1000, 0)
     ShadowHooks.shadow_on_map(0x10000, 0x1000, 4)

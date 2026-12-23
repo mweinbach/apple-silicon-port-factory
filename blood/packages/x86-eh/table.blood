@@ -44,6 +44,8 @@ pub struct RawFunctionTable {
     pub max_count: u32
     pub base: u64
     pub growable: bool
+    /// Exclusive upper address bound for growable tables (`0` when `!growable`).
+    pub range_end: u64 = 0
 }
 
 /// Dynamically registered range-callback function table (`table_id & 3 == 3`).
@@ -134,7 +136,9 @@ pub fn FunctionTableRegistry.add_function_table(
     count: u32,
     base: u64,
 ) -> bool {
-    if table_addr == 0 || count == 0u32 {
+    // Reject unaligned addresses (`RUNTIME_FUNCTION` is 4-byte aligned, and low
+    // bits `0b11` are reserved for callback-table identifiers on delete).
+    if table_addr == 0 || (table_addr & 3) != 0 || count == 0u32 {
         return false
     }
     r.raw_tables.push(RawFunctionTable {
@@ -143,6 +147,7 @@ pub fn FunctionTableRegistry.add_function_table(
         max_count: count
         base
         growable: false
+        range_end: 0
     })
     true
 }
@@ -156,7 +161,7 @@ pub fn FunctionTableRegistry.add_growable_function_table(
     range_base: u64,
     range_end: u64,
 ) -> i32 {
-    if table_addr == 0 || entry_count > max_entry_count || range_end < range_base {
+    if table_addr == 0 || (table_addr & 3) != 0 || entry_count > max_entry_count || range_end < range_base {
         return win32_abi_core.STATUS_INVALID_PARAMETER
     }
     r.raw_tables.push(RawFunctionTable {
@@ -165,6 +170,7 @@ pub fn FunctionTableRegistry.add_growable_function_table(
         max_count: max_entry_count
         base: range_base
         growable: true
+        range_end
     })
     win32_abi_core.STATUS_SUCCESS
 }
@@ -326,6 +332,9 @@ priv fn lookup_raw_tables_with(
 ) -> Option<FunctionLookup> {
     for d in raw_tables {
         if d.table_addr == 0 || d.count == 0u32 || pc < d.base {
+            continue
+        }
+        if d.growable && pc >= d.range_end {
             continue
         }
         let rel = pc - d.base
